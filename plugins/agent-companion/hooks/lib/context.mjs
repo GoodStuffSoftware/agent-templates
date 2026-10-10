@@ -915,6 +915,43 @@ export function taskTypeNames({ profile = true, state } = {}) {
   return names;
 }
 
+// The alias table (config taskTypeAliases): alias -> type, valid entries only.
+// An alias whose target is not a known type, or whose name is itself a shipped
+// or local type, is ignored: an alias is another spelling, never a new route.
+function validAliases({ profile = true, state } = {}) {
+  const cfg = modelTiers();
+  const raw = cfg.taskTypeAliases;
+  if (!isPlainObj(raw)) return {};
+  const known = new Set(taskTypeNames({ profile, state }));
+  const out = {};
+  for (const [a, target] of Object.entries(raw)) {
+    if (typeof target === 'string' && known.has(target) && !known.has(a)) out[a] = target;
+  }
+  return out;
+}
+
+// `TYPE: <name>` canonical form, shared by recommend.mjs and the spawn
+// guard. Returns { name, via } with via 'shipped' | 'local' | 'alias', or null
+// when the name is no type and no alias. Order: a shipped type wins, then a
+// valid local type, then an alias.
+export function canonicalTaskType(name, { profile = true, state } = {}) {
+  if (!name || typeof name !== 'string') return null;
+  const n = name.toLowerCase();
+  const def = taskTypeDef(n, { profile, state });
+  if (def) return { name: n, via: def.origin };
+  const al = validAliases({ profile, state });
+  if (hasOwn(al, n)) return { name: al[n], via: 'alias' };
+  return null;
+}
+
+// The one sentence every unknown-TYPE message uses.
+export function unknownTypeHint(name, { profile = true, state } = {}) {
+  const al = Object.entries(validAliases({ profile, state })).map(([a, t]) => `${a} -> ${t}`);
+  return `"${name}" is not a task type. Valid types: ${taskTypeNames({ profile, state }).join(', ')}.` +
+    (al.length ? ` Aliases: ${al.join(', ')}.` : '') +
+    ' TYPE is the task kind, ROLE is the deliverable.';
+}
+
 // THE row check, shared by the writer (mode 'write': refuse) and the
 // resolver (mode 'read': ignore). Returns '' when the row can run as
 // written, else the reason. `typeDef` is the resolved preset (shipped or

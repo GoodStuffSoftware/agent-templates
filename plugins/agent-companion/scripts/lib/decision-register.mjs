@@ -266,6 +266,10 @@ export function emptyState() {
   };
 }
 
+// The task type a spawn row routed as: the canonical type when the brief used an alias
+// (declared_type_resolved), else the header value as written.
+const typeOf = (r) => r.declared_type_resolved ?? r.declared_type;
+
 function atomicWrite(file, data) {
   mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
@@ -538,8 +542,8 @@ function metricDayStat(t, rec, rows) {
       return { num: hit, den: lead.length, scale: 1, sample: lead.length };
     }
     case 'reviewsPerWriter': {
-      const reviews = (rows || []).filter((r) => r.declared_type === 'code-review' && nonEmpty(r.caller_tool_use_id)).length;
-      const writers = (rows || []).filter((r) => r.declared_type === p.writerType).length;
+      const reviews = (rows || []).filter((r) => typeOf(r) === 'code-review' && nonEmpty(r.caller_tool_use_id)).length;
+      const writers = (rows || []).filter((r) => typeOf(r) === p.writerType).length;
       return { num: reviews, den: writers, scale: 1, sample: writers };
     }
     case 'haikuSpawns': {
@@ -670,7 +674,7 @@ export function matchesWhere(row, where, ctx = {}) {
       }
       case 'repeatForSameCaller': {
         const id = nonEmpty(row.caller_tool_use_id);
-        const rep = row.declared_type === 'code-review' && id !== null && (ctx.reviewCounts?.get(id) || 0) >= 2;
+        const rep = typeOf(row) === 'code-review' && id !== null && (ctx.reviewCounts?.get(id) || 0) >= 2;
         if (rep !== v) return false;
         break;
       }
@@ -692,7 +696,7 @@ export function evalExercise(ctx) {
     });
     const reviewCounts = new Map();
     for (const r of after) {
-      const id = r.declared_type === 'code-review' ? nonEmpty(r.caller_tool_use_id) : null;
+      const id = typeOf(r) === 'code-review' ? nonEmpty(r.caller_tool_use_id) : null;
       if (id) reviewCounts.set(id, (reviewCounts.get(id) || 0) + 1);
     }
     const hits = after.filter((r) => matchesWhere(r, t.where, { reviewCounts }));

@@ -198,6 +198,12 @@
       "description": "A spawn brief should carry a ROLE: line (reviewer, fixer, lander, writer, docs, lookup, operate or other: what its main deliverable is), next to TYPE:. It tags the spawn for usage measurement and changes no routing. When the line is missing or not one of those words, the spawn guard adds one short line of context (never a deny, never a block) saying so. Turn this off to silence the nudge; the line is still read and recorded as declared_role in the spawn telemetry.",
       "default": true
     },
+    "type_line_nudge": {
+      "type": "boolean",
+      "title": "Nudge when a brief's TYPE: line is not a task type",
+      "description": "A brief's TYPE: value must be a task type or one of its aliases (see the routing table). When it is neither, the spawn guard adds one short line of context naming the valid types (never a deny, never a block), because an unknown TYPE routes and measures nothing. Turn this off to silence the nudge; the raw value is still recorded as declared_type in the spawn telemetry.",
+      "default": true
+    },
     "fit_autofill": {
       "type": "boolean",
       "title": "Best-fit autofill",
