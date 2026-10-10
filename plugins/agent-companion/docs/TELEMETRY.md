@@ -518,6 +518,7 @@ Written by `scripts/daily-checkup.mjs` (the scout starts it in the background; s
 | `spawns` | `total`, and `byType`, `byRole`, `byRung`: per class `n` (subagent files whose first prompt is in the day), `units` (consumed in the day) and `unitsPerSpawn`. Type and role come from the prompt's `TYPE:`/`ROLE:` lines (`none` when absent), the rung from the agent type (`sonnet/high`, `opus/medium`, `haiku`, else the type name) |
 | `subagent` | `compactions`, `compactionsPer100Spawns`, `unitsOver150k` and `shareOver150kPct` (of subagent units, requests with more than 150K context) |
 | `ceilingNudges` | rows of `telemetry/context-ceiling.jsonl` in the day (0 when the log is missing) |
+| `limit` | `hits` and `firstAt`: the synthetic "hit your ... limit" messages in the day's transcripts, each counted once (`hits` 0 and `firstAt` null when none). A day with 0 units and `hits` above 0 is a usage lockout, not a scan gap. Records written before 0.31.12 have no `limit` field and are not rewritten |
 | `changes` | `active` (`{id, activeFrom}` for every `rollout.json` entry in force by the end of the day) and `switchedOn` (ids whose time fell inside the day); both empty without a rollout file |
 | `scanFrom` | where the scan began (the first run looks back at most 8 days) |
 
