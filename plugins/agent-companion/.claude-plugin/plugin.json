@@ -461,6 +461,12 @@
       "description": "Deny a Read of lines this agent already read, when the file is unchanged since and the read is at least 2,000 characters. Fills the gap Claude Code's own 'file unchanged' stub leaves: a range inside an earlier larger read, or a repeat of an earlier range after another one. The denial says so in one sentence and the same call, repeated, runs. Per agent; cleared by an edit, any change of the file, and compaction. Off = every Read runs. Also CLAUDE_PLUGIN_OPTION_READ_DEDUPE=0.",
       "default": true
     },
+    "routine_placement_note": {
+      "type": "boolean",
+      "title": "Routine placement note",
+      "description": "On the desktop scheduled-task create/update tools, add a short note on the folder effort pin, the start effort and the /ac recommend placement rule. Advisory only; never blocks.",
+      "default": true
+    },
     "poll_guard": {
       "type": "boolean",
       "title": "Polling-wake guard",

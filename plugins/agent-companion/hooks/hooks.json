@@ -70,6 +70,19 @@
         ]
       },
       {
+        "matcher": "^mcp__scheduled-tasks__(create|update)_scheduled_task$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/routine-placement.mjs"
+            ],
+            "timeout": 5
+          }
+        ]
+      },
+      {
         "matcher": "^(ScheduleWakeup|Monitor)$",
         "hooks": [
           {
