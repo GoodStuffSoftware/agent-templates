@@ -152,7 +152,7 @@ function buildReleaseLine() {
   const oldest = pending.versions[pending.versions.length - 1];
   const range = pending.versions.length > 1 ? `${oldest} to ${pending.versions[0]}` : pending.versions[0];
   return `[agent-companion] Claude Code ${pending.latest} is out (installed ${pending.installed}): ${pending.releases} new release(s) (${range}), `
-    + `${pending.items} changelog item(s) on agents, hooks, cache, compaction, effort, plugins and related. `
+    + `${pending.items} changelog item(s) on subagents, hooks, cache, compaction, effort, models, transcripts, plugins and related. `
     + `Details: ${stateFile('cli-release-details.md')}`;
 }
 
