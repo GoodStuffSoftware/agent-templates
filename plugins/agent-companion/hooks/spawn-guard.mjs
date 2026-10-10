@@ -65,6 +65,7 @@ import {
 import { parseRepoGlobs, DEFAULT_REPO_GLOBS } from './lib/memory-index.mjs';
 import { buildContract, noteContractAppended } from './lib/brevity.mjs';
 import { matchRules, renderRules } from './lib/rules.mjs';
+import { leadEffortLive, mergeLeadEffort } from './lib/lead-effort-live.mjs';
 import {
   buildCandidateName, sessionSpawnNames, reserveUniqueName, buildNamegateBrief,
 } from './lib/namegate.mjs';
@@ -91,6 +92,7 @@ const RECOMMEND_CMD = (() => {
 // updatedInput and no permissionBehavior yields hookUpdatedInput), so the
 // model fill-in does not need one.
 function allowWith(systemMessage, updatedInput, additionalContext) {
+  ({ systemMessage, additionalContext } = mergeLeadEffort(systemMessage, additionalContext)); // lead-effort live check (text only)
   // Text that is empty or only whitespace is no text. When there is nothing at
   // all to say or change, emit nothing: a bare {hookSpecificOutput:
   // {hookEventName}} object shows the lead an empty "PreToolUse:Agent says:".
@@ -405,6 +407,7 @@ try {
   const callerMeta = callerTranscript ? lastAssistantMeta(callerTranscript) : null;
   const callerModel = (callerMeta && callerMeta.model) || null;
   const callerEffort = p.effort?.level || (callerMeta && callerMeta.effort) || null;
+  const leadLive = leadEffortLive({ sid, subagentCaller, callerEffort, isCanary }); // telemetry fields; text goes out via allowWith
   let writerInferred = null;     // the caller-derived writer, while it is the one in use
   let writerInferProblem = null; // why inference was tried and yielded no writer
   // What the calling subagent was seen running, for inference: its model only
@@ -1478,6 +1481,7 @@ try {
     appendLog('spawns.jsonl', {
       at: new Date().toISOString(),
       session_id: sid,
+      ...leadLive,
       // Which copy of the guard wrote this row (plugin version, cache,
       // checkout or bundle, install scope key) and when this session last
       // loaded its plugins. The daily scout reads these across sessions to

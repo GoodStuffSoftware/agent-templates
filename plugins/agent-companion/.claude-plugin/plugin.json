@@ -198,6 +198,12 @@
       "description": "A spawn brief should carry a ROLE: line (reviewer, fixer, lander, writer, docs, lookup, operate or other: what its main deliverable is), next to TYPE:. It tags the spawn for usage measurement and changes no routing. When the line is missing or not one of those words, the spawn guard adds one short line of context (never a deny, never a block) saying so. Turn this off to silence the nudge; the line is still read and recorded as declared_role in the spawn telemetry.",
       "default": true
     },
+    "lead_effort_live_check": {
+      "type": "boolean",
+      "title": "Check the lead's live effort at its first spawn",
+      "description": "While the lead-effort-check standing rule is enabled, the first Agent spawn of a main session compares the live effort in the hook payload (get_session shows only the effort the session was created at) with the lead target. Below the target: one non-blocking note to the lead. Above it: one informational message to the operator, asking the lead for nothing. Equal: nothing. Once per session, never a deny, never a rewrite. Recorded as lead_effort_live and lead_effort_target in the spawn telemetry. Turn this off to skip the check.",
+      "default": true
+    },
     "fit_autofill": {
       "type": "boolean",
       "title": "Best-fit autofill",
