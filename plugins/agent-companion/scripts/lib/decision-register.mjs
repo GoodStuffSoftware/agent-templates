@@ -28,10 +28,10 @@
 //
 // Fail open everywhere: nothing here throws to a caller.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, statSync, unlinkSync, openSync, readSync, closeSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, unlinkSync, openSync, readSync, closeSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
-import { configDir, stateFile as stateFilePath, telemetryDir, rolloutTable, rolloutStartMs, compareVersions } from '../../hooks/lib/context.mjs';
+import { configDir, stateFile as stateFilePath, telemetryDir, rolloutTable, rolloutStartMs, compareVersions, writeTextAtomic } from '../../hooks/lib/context.mjs';
 import { readHistory, checkupPaths, nowMs, SURFACE_MAX_AGE_MS, DAY_MS, DAY_OFFSET_MS, dayStartMs, dayKeyOf } from './daily-checkup.mjs';
 
 // --- 1. constants and paths ------------------------------------------------------
@@ -270,16 +270,13 @@ export function emptyState() {
 // (declared_type_resolved), else the header value as written.
 const typeOf = (r) => r.declared_type_resolved ?? r.declared_type;
 
+// Temp file + rename with the bounded retry and direct-write fallback of
+// context.mjs writeTextAtomic (a Windows reader holding the file would
+// otherwise make the rename fail and the write be lost). Throws when the file
+// could not be written at all, so callers keep their boolean/null results.
 function atomicWrite(file, data) {
   mkdirSync(dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  try {
-    writeFileSync(tmp, data);
-    renameSync(tmp, file);
-  } catch (e) {
-    try { unlinkSync(tmp); } catch { /* nothing to remove */ }
-    throw e;
-  }
+  if (!writeTextAtomic(file, data)) throw new Error(`could not write ${file}`);
 }
 
 // A missing, corrupt or wrong-shaped file reads as an empty state; fields of the wrong type
@@ -403,7 +400,9 @@ function addFlag(state, key, info, nowT) {
 // of the item's first characters, so it says what changed.
 export const CLAUSE_CHARS = 72;
 export function clauseAround(item, re) {
-  const text = String(item).replace(/\s+/g, ' ').trim();
+  // Fetched text reaches model context through the SessionStart line: no control characters
+  // (newlines included) and no backticks, so a hostile item cannot break out of the quoted clause.
+  const text = String(item).replace(/[\u0000-\u001f\u007f`]/g, ' ').replace(/\s+/g, ' ').trim();
   let m = null;
   try { m = re.exec(text); } catch { m = null; }
   if (!m || text.length <= CLAUSE_CHARS) return text.slice(0, CLAUSE_CHARS);

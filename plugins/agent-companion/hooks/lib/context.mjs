@@ -2690,24 +2690,29 @@ function sleepSync(ms) {
   try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* no wait: retry at once */ }
 }
 
-// writeJson through a temp file renamed over the target, so a reader never
+// Write text through a temp file renamed over the target, so a reader never
 // sees a half-written file. On Windows a reader holding the target open for
 // the instant of its read makes the replace fail with EPERM/EBUSY, so the
-// rename is retried briefly, then falls back to a direct write. Never throws.
-export function writeJsonAtomic(file, value) {
-  const text = JSON.stringify(value);
+// rename is retried briefly, then falls back to a direct write. Never throws;
+// returns whether the file now holds `text`.
+export function writeTextAtomic(file, text) {
   const tmp = `${file}.${process.pid}.${Math.random().toString(16).slice(2, 10)}.tmp`;
   try {
     writeFileSync(tmp, text);
     for (let i = 0; ; i += 1) {
-      try { renameSync(tmp, file); return; } catch (e) {
+      try { renameSync(tmp, file); return true; } catch (e) {
         if (i >= 20 || !['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) break;
         sleepSync(10);
       }
     }
   } catch { /* temp write failed: fall through to the direct write */ }
   try { unlinkSync(tmp); } catch { /* already renamed or never written */ }
-  writeJson(file, value);
+  try { writeFileSync(file, text); return true; } catch { return false; }
+}
+
+// writeJson through writeTextAtomic. Never throws.
+export function writeJsonAtomic(file, value) {
+  writeTextAtomic(file, JSON.stringify(value));
 }
 
 // Emitted telemetry is a PUBLIC CONTRACT, not an internal detail — other tools
