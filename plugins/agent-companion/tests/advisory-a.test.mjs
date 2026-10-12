@@ -73,7 +73,8 @@ test('signoffQuestion matcher precision', () => {
 
 // ---- F11 ----
 test('addsUnhiddenSpawn: flags and passes', () => {
-  const cp = "import { spawn } from 'node:child_process';\n";
+  const mod = 'node:child_process'; // not a literal import line: the windowsHide scan would read one as a real import
+  const cp = `import { spawn } from '${mod}';\n`;
   assert.equal(addsUnhiddenSpawn(`${cp}spawn('git', ['status']);`), true);
   assert.equal(addsUnhiddenSpawn(`${cp}spawn('git', ['status'], { stdio: 'ignore' });`), true);
   assert.equal(addsUnhiddenSpawn(`${cp}execSync('ls');`), true);
