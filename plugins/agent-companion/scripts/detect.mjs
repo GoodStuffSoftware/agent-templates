@@ -16,7 +16,7 @@ import { join, basename, dirname } from 'node:path';
 import { userInfo } from 'node:os';
 import {
   modelTiers, telemetryDir as resolveTelemetryDir, stateFile, claudeDir, opt, parseSemver, semverBelow,
-  homeRoot, stateRoot, resolveRoute, isLadderAgentName,
+  homeRoot, stateRoot, resolveRoute, isLadderAgentName, routingProfileState,
   readInstalledPlugins, pluginEntries, scopeKey, versionBelow, compareVersions,
   LOAD_SETTLE_MS, TRUSTED_LOAD_SOURCES, scoutSuppressed,
 } from '../hooks/lib/context.mjs';
@@ -34,7 +34,7 @@ import { projectAgentDrift, driftCounts } from './lib/agent-drift.mjs';
 import { churnVerdict, churnFreshness } from './lib/session-churn.mjs';
 import { runReleaseWatch } from './lib/release-watch.mjs';
 import { launchCheckup } from './lib/daily-checkup.mjs';
-import { loadRegister, readState as readRegisterState, openFlags, scanChangelogToState } from './lib/decision-register.mjs';
+import { loadRegister, readState as readRegisterState, openFlags, scanChangelogToState, scanDatesToState } from './lib/decision-register.mjs';
 import { deriveTokens } from './lib/leak-scan-core.mjs';
 import { makeScrubber } from './lib/scrub.mjs';
 import { checkWindowDrift, settingForms } from './lib/cache-advisor.mjs';
@@ -281,6 +281,7 @@ if (opt('decision_register', true)) {
     if (!loaded.ok && !loaded.absent) {
       sig('decision_register_invalid', `decision register invalid: ${(loaded.errors || []).slice(0, 3).join('; ').slice(0, 300)}. Run node scripts/decision-register.mjs --check`, 'none');
     } else if (loaded.ok) {
+      scanDatesToState({ nowT: nowDate().getTime() });
       const flagged = [...new Set(openFlags(readRegisterState(), loaded.register, nowDate().getTime()).map((f) => f.decision))];
       if (flagged.length) sig('decision_review_due', `decision review due: ${flagged.join(', ')}`, 'none');
     }
@@ -576,6 +577,26 @@ try {
     }
   }
 } catch { /* config unreadable: the audit reports that separately */ }
+
+// The operator's own profile rows (/ac routing set) are trials too: a row in
+// state "trial" whose reviewBy has passed raises the same signal. A settled
+// row (state adopted, no reviewBy) and a retired row never do.
+try {
+  const ps = routingProfileState();
+  const n = nowDate();
+  const todayUtc = Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate());
+  if (ps.status === 'ok') {
+    for (const [name, row] of Object.entries(ps.profile.rows || {})) {
+      if (!row || row.state !== 'trial' || !row.reviewBy) continue;
+      const reviewUtc = Date.parse(row.reviewBy);
+      if (Number.isNaN(reviewUtc) || todayUtc < reviewUtc) continue;
+      sig('routing_trial_review_due',
+        `${name} routing trial due for review: compare spawn telemetry outcomes and escalation rates since ${row.since || 'trial start'} (profile row, reviewBy ${row.reviewBy} has passed)`,
+        'routing-review');
+      suggestModelBenchmark(`${name}'s routing profile trial reviewBy (${row.reviewBy}) has passed`);
+    }
+  }
+} catch { /* profile unreadable: the profile reader reports that separately */ }
 
 // --- 6. Plugin version behind ------------------------------------------
 // The copy that is INSTALLED is not always the copy that is CURRENT. Locally

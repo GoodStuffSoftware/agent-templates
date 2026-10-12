@@ -8,7 +8,7 @@
 //   2. validateRegister / loadRegister          (schema, every rule, never throws)
 //   3. state file: read, atomic write, rev sync, seen-set, flags
 //   4. changelog triggers: scanChangelog        (kind 'changelog', complete here)
-//   5. EVALUATORS: dispatch by trigger kind     (changelog, metric catalog, exercise)
+//   5. EVALUATORS: dispatch by trigger kind     (changelog, metric catalog, exercise, date)
 //   6. evaluateTriggers: folds evaluator verdicts into streaks, flags, seen-set
 //   7. detail file writer
 //   8. what the SessionStart hook calls: pendingFlags, pendingLine, markFlagsSurfaced
@@ -49,7 +49,7 @@ export const DETAIL_ROWS = 5;
 export const SPAWNS_MAX_BYTES = 32 * 1024 * 1024;
 export { SURFACE_MAX_AGE_MS, nowMs };
 
-export const TRIGGER_KINDS = ['changelog', 'metric', 'exercise'];
+export const TRIGGER_KINDS = ['changelog', 'metric', 'exercise', 'date'];
 export const OPS = ['>', '<', '>=', '<='];
 // The metric catalog: name -> the source it reads. Section 1.3 of the build spec.
 export const METRIC_CATALOG = {
@@ -173,6 +173,12 @@ function validateTrigger(t, where, decision, rollout, errors, premiseIds) {
       if (!isObj(t.expect)) err('expect must be an object (may be empty)');
       else for (const [k, v] of Object.entries(t.expect)) if (!['string', 'number', 'boolean'].includes(typeof v)) err(`expect.${k} must be a string, number or boolean`);
       needsRollout('an exercise trigger');
+      break;
+    }
+    case 'date': {
+      const s = typeof t.due === 'string' ? t.due : '';
+      const d = /^\d{4}-\d{2}-\d{2}$/.test(s) ? new Date(`${s}T00:00:00Z`) : null;
+      if (!d || Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== s) err('due must be a real date as YYYY-MM-DD');
       break;
     }
     default:
@@ -862,7 +868,20 @@ export function evalExercise(ctx) {
   } catch { return null; }
 }
 
-export const EVALUATORS = { changelog: evalChangelog, metric: evalMetric, exercise: evalExercise };
+// Date triggers: a fact, not a measurement. Once the due day (UTC) has begun, one flag per
+// (trigger, due date). The flag stops counting once the decision leaves "active" (the
+// loops here only visit active decisions, and openFlags drops the rest).
+export function evalDate(ctx) {
+  try {
+    const t = ctx && ctx.trigger;
+    if (!isObj(t) || t.kind !== 'date' || typeof t.due !== 'string') return null;
+    const dueMs = Date.parse(`${t.due}T00:00:00Z`);
+    if (!Number.isFinite(dueMs) || !(ctx.nowT >= dueMs)) return { events: [] };
+    return { events: [{ suffix: t.due, severity: 'due', summary: `review date ${t.due} has passed` }] };
+  } catch { return null; }
+}
+
+export const EVALUATORS = { changelog: evalChangelog, metric: evalMetric, exercise: evalExercise, date: evalDate };
 
 // --- 6. folding verdicts into streaks, flags and the seen-set -----------------------------
 
@@ -931,9 +950,9 @@ export function evaluateTriggers({ register, history = [], spawnRows = [], denia
             const key = `${tkey}@${e.suffix}`;
             const made = addFlag(state, key, {
               decision: d.id, title: d.title, trigger: t.id, premise: t.premise, kind: t.kind,
-              severity: e.severity === 'wrong' ? 'wrong' : 'unexercised',
+              severity: e.severity === 'wrong' ? 'wrong' : (e.severity === 'due' ? 'due' : 'unexercised'),
               summary: String(e.summary || e.suffix).slice(0, 200),
-              detail: { afterDays: t.afterDays, rows: Array.isArray(e.rows) ? e.rows.slice(0, DETAIL_ROWS) : [] },
+              detail: { afterDays: t.afterDays, ...(t.kind === 'date' ? { due: t.due } : {}), rows: Array.isArray(e.rows) ? e.rows.slice(0, DETAIL_ROWS) : [] },
             }, nowT);
             if (made) { rec.flagged = isoDay(nowT); rec.flagKey = key; newFlags.push(key); }
           }
@@ -950,6 +969,7 @@ const TRIGGER_DESC = (t) => {
   if (!t) return '(trigger no longer in the register)';
   if (t.kind === 'changelog') return `changelog, pattern /${t.pattern}/${t.flags || ''}, newer than ${t.sinceVersion}`;
   if (t.kind === 'metric') return `metric ${t.metric} ${t.op} ${t.threshold} (minSample ${t.minSample}, minDays ${t.minDays || 2})`;
+  if (t.kind === 'date') return `date, due ${t.due}`;
   return `exercise, after ${t.afterDays} days, where ${JSON.stringify(t.where)}, expect ${JSON.stringify(t.expect)}`;
 };
 
@@ -1008,7 +1028,7 @@ export function writeDetail(state, register, file = detailPath(), nowT = nowMs()
 
 // --- 8. what the SessionStart hook calls -------------------------------------------------
 
-const SEVERITY_RANK = { wrong: 0, metric: 1, changelog: 2, unexercised: 3 };
+const SEVERITY_RANK = { wrong: 0, metric: 1, changelog: 2, due: 3, unexercised: 4 };
 
 // Unsurfaced open flags, fresh within 72 h, ordered: wrong > metric > changelog > unexercised,
 // then by decision order in the register.
@@ -1134,6 +1154,25 @@ export function scanChangelogToState(parsed, { nowT = nowMs(), registerFile, sta
       writeDetail(state, loaded.register, detailFile || detailPath(), nowT);
     }
     return { ok: true, newFlags: fresh };
+  } catch { return { ok: false }; }
+}
+
+// The scout's date check: evaluate only the date triggers (no history or spawns read) so a
+// review date that passed between checkups still flags. Writes state and the detail file only
+// when a new flag appeared. Never throws.
+export function scanDatesToState({ nowT = nowMs(), registerFile, stateFile, detailFile } = {}) {
+  try {
+    const loaded = loadRegister(registerFile || registerPath());
+    if (!loaded.ok) return { ok: false };
+    const sFile = stateFile || statePath();
+    const state = readState(sFile);
+    const snap = snapshotState(state);
+    const { newFlags } = evaluateTriggers({ register: loaded.register, nowT, state, evaluators: { date: evalDate } });
+    if (newFlags.length) {
+      writeStateMerged(state, snap, sFile);
+      writeDetail(state, loaded.register, detailFile || detailPath(), nowT);
+    }
+    return { ok: true, newFlags };
   } catch { return { ok: false }; }
 }
 
