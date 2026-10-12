@@ -255,3 +255,24 @@ test('F10: no note for a name listed in known_peers; other targets still warn', 
     assert.match(send('coordinator', { CLAUDE_PLUGIN_OPTION_KNOWN_PEERS: 'not json' }), /another session/);
   } finally { fx.cleanup(); }
 });
+
+test('F10: replies to the three real sender forms raise no note', () => {
+  const fx = makeFixture();
+  try {
+    const { transcript, subDir } = layout(fx);
+    name(subDir, 'a1', 'worker-one');
+    const rec = (content) => JSON.stringify({ type: 'user', isMeta: true, origin: { kind: 'peer' }, message: { role: 'user', content } });
+    writeFileSync(transcript, [
+      rec('Another Claude session sent a message:\n<agent-message from="cg-gaps">\nstatus?\n</agent-message>'),
+      rec('Another Claude session sent a message:\n<cross-session-message from="uds:\\\\.\\pipe\\LOCAL\\cc-msg-9" from-session="local_7a1" from-name="Sudoku agent coordinator">\nping\n</cross-session-message>'),
+      rec('Another Claude session sent a message:\n<teammate-message teammate_id="deployer-2" color="red">\ndone\n</teammate-message>'),
+    ].join('\n') + '\n');
+    start('a1');
+    const send = (to) => ctx(run('send', { session_id: SID, transcript_path: transcript, tool_input: { to } }));
+    assert.equal(send('cg-gaps'), '');
+    assert.equal(send('Sudoku agent coordinator'), '');
+    assert.equal(send('local_7a1'), '');
+    assert.equal(send('deployer-2'), '');
+    assert.match(send('not-a-sender'), /another session/);
+  } finally { fx.cleanup(); }
+});

@@ -324,3 +324,21 @@ test('hook: cross-session messages never fire the detector or enter the window',
     assert.equal(rows.length, 2, 'only operator prompts are logged');
   } finally { fx.cleanup(); }
 });
+
+test('hook: stored state holds no readable words of a real prompt (stems are hashed) and the repeat check still works', () => {
+  const fx = makeFixture();
+  try {
+    const prompt = 'Please rotate the production database password immediately tonight, then email hunter the new credentials.';
+    send(prompt);
+    const dir = join(fx.stateDir, 'state', 'struggle');
+    const body = readFileSync(join(dir, readdirSync(dir)[0]), 'utf8');
+    for (const w of ['pleas', 'rotat', 'produ', 'datab', 'passw', 'hunte', 'crede']) assert.ok(!body.includes(w), w);
+    assert.ok(JSON.parse(body).sentences.length >= 1, 'something is stored for the repeat check');
+    // the same sentence again is a repeat (score >= 2) -> counts as flagged
+    send(prompt);
+    const rows = readFileSync(join(fx.stateDir, 'telemetry', 'struggle.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.ok(rows[1].score >= 2);
+    assert.equal(rows[1].v, 2, 'written through appendLog');
+    assert.ok(!JSON.stringify(rows).includes('hunter'));
+  } finally { fx.cleanup(); }
+});

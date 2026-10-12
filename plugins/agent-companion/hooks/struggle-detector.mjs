@@ -5,10 +5,9 @@
 // under state/struggle/, one telemetry row per prompt in telemetry/struggle.jsonl
 // (scores only, no prompt text). Main session only; unattended runs log but
 // say nothing. Fail-open. Kill switch: plugin option `struggle_detector`.
-import { appendFileSync } from 'node:fs';
 import { isCrossSessionMessage } from './lib/cross-session.mjs';
 import { join } from 'node:path';
-import { readStdin, opt, passthrough, callerIsSubagent, telemetryDir } from './lib/context.mjs';
+import { readStdin, opt, passthrough, callerIsSubagent, telemetryDir, appendLog } from './lib/context.mjs';
 import {
   scorePrompt, step, loadState, saveState, loadUserPatterns, lastLeadText, liveEffort,
   operatorMessage, leadMessage,
@@ -36,10 +35,10 @@ try {
   const unattended = process.env.CLAUDE_CODE_SESSION_ATTENDED === '0';
   const effort = r.fire ? liveEffort(p, join(telemetryDir(), 'spawns.jsonl'), sid) : null;
   try {
-    appendFileSync(join(telemetryDir(), 'struggle.jsonl'), JSON.stringify({
-      ts: new Date().toISOString(), sid, n: state.count, score: scored.n, flagged: r.flagged,
+    appendLog('struggle.jsonl', {
+      ts: new Date().toISOString(), session_id: sid, n: state.count, score: scored.n, flagged: r.flagged,
       fired: r.fire && !unattended, effort,
-    }) + '\n');
+    });
   } catch { /* fail open */ }
 
   if (!r.fire || unattended) passthrough();

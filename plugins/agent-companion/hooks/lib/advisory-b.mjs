@@ -17,7 +17,7 @@ import {
 import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { stateDir, telemetryDir, claudeDir, tailRecords } from './context.mjs';
-import { crossSessionSenders } from './cross-session.mjs';
+import { crossSessionSenders, startsWithCrossSessionMessage, TAGS } from './cross-session.mjs';
 
 export const LIVE_WINDOW_MS = 2 * 3600 * 1000;
 export const MAX_LISTED = 6;
@@ -180,12 +180,12 @@ export function receivedPeers(transcriptPath) {
     const buf = Buffer.alloc(size - start);
     readSync(fd, buf, 0, buf.length, start);
     for (const line of buf.toString('utf8').split('\n')) {
-      if (!line.includes('cross-session-message') && !line.includes('teammate-message')) continue;
+      if (!TAGS.some((tg) => line.includes(tg))) continue;
       let rec; try { rec = JSON.parse(line); } catch { continue; }
       if (!rec || rec.type !== 'user') continue;
       const c = rec.message && rec.message.content;
       const text = typeof c === 'string' ? c : Array.isArray(c) ? c.map((b) => (b && b.text) || '').join('\n') : '';
-      if (!/^\s*(Another Claude session sent a message|<(cross-session|teammate)-message)/.test(text)) continue;
+      if (!startsWithCrossSessionMessage(text)) continue;
       for (const s of crossSessionSenders(text)) out.add(norm(s));
     }
   } catch { /* fail open: unknown */ } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* ignore */ } }

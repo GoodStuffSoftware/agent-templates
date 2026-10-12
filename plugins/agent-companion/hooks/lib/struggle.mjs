@@ -80,8 +80,11 @@ export function loadUserPatterns(dir) {
 }
 
 // --- scoring ----------------------------------------------------------------
+// Stems are stored as short hashes, so the state file holds no readable words; the repeat
+// check only needs set intersection.
+const stemHash = (w) => createHash('sha256').update(w).digest('hex').slice(0, 6);
 const stems = (t) => new Set((String(t).toLowerCase().match(/[a-z][a-z']{2,}/g) || [])
-  .filter((w) => !STOP.has(w)).map((w) => w.slice(0, 5)));
+  .filter((w) => !STOP.has(w)).map((w) => stemHash(w.slice(0, 5))));
 // Sentences of 4-20 content words, as stem arrays.
 export function sentenceStems(text) {
   return String(text).split(/[.!?\n]+/).map(stems).filter((w) => w.size >= 4 && w.size <= 20).map((w) => [...w]);
