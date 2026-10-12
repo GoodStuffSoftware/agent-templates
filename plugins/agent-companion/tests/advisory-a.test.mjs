@@ -97,7 +97,8 @@ test('addsUnhiddenSpawn: flags and passes', () => {
 test('window-check: Write fires once per file; subagent also; option off silent', () => {
   const fx = makeFixture();
   try {
-    const content = "import { spawn } from 'node:child_process';\nspawn('node', ['a.js']);\n";
+    const mod = 'node:child_process';
+    const content = `import { spawn } from '${mod}';\nspawn('node', ['a.js']);\n`;
     const p = { session_id: 's1', tool_name: 'Write', tool_input: { file_path: 'C:/fake/a.mjs', content } };
     const r = runHook('hooks/window-check.mjs', p);
     assert.equal(note(r), WINDOW_NOTE);
