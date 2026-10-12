@@ -491,6 +491,12 @@
       "description": "On the desktop scheduled-task create/update tools, add a short note on the folder effort pin, the start effort and the /ac recommend placement rule. Advisory only; never blocks.",
       "default": true
     },
+    "struggle_detector": {
+      "type": "boolean",
+      "title": "Struggle detector",
+      "description": "On each operator prompt, score it for corrections and repeats; when 2 of the last 6 prompts score 2 or more, tell the operator and give the lead one line. Zero tokens otherwise; at most 2 per session.",
+      "default": true
+    },
     "poll_guard": {
       "type": "boolean",
       "title": "Polling-wake guard",
