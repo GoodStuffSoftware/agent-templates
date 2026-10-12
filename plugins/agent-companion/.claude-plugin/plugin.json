@@ -497,6 +497,24 @@
       "description": "On the desktop scheduled-task create/update tools, add a short note on the folder effort pin, the start effort and the /ac recommend placement rule. Advisory only; never blocks.",
       "default": true
     },
+    "publish_check": {
+      "type": "boolean",
+      "title": "UI sign-off check",
+      "description": "Before an Artifact call, or a question asking the operator to approve UI work, add one short note: capture a narrow-width screenshot, try each input once, attach a screenshot or dev URL to the sign-off. Advisory only; never blocks.",
+      "default": true
+    },
+    "window_check": {
+      "type": "boolean",
+      "title": "windowsHide check",
+      "description": "When a Write or Edit of a JS or TS file adds a child_process spawn, exec, execFile or fork call without windowsHide in that call, add one short note. Advisory only; never blocks.",
+      "default": true
+    },
+    "chip_check": {
+      "type": "boolean",
+      "title": "Chip check",
+      "description": "Before the desktop spawn_task (chip) tool, add one short note: an idle lead that holds the context should do the follow-up itself. Advisory only; never blocks.",
+      "default": true
+    },
     "poll_guard": {
       "type": "boolean",
       "title": "Polling-wake guard",
