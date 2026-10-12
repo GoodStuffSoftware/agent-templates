@@ -7,6 +7,7 @@
 // labelled data. Extra patterns come from the user-scope file
 // <config>/struggle-patterns.json (example: config/struggle-patterns.example.json).
 import { createHash } from 'node:crypto';
+import { isCrossSessionMessage } from './cross-session.mjs';
 import {
   closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
   renameSync, statSync, unlinkSync, writeFileSync,
@@ -98,7 +99,8 @@ function repeatOf(mine, earlier) {
 // of this session; `prevLead` the lead's previous text (may be empty).
 export function scorePrompt(text, { prevLead = '', earlier = [], user = { strong: [], weak: [] } } = {}) {
   const raw = String(text || '');
-  if (/^\s*</.test(raw)) return { n: 0, skipped: true, sentences: [] }; // task notification, scheduled task, pasted block
+  // task notification, scheduled task, pasted block, or a message from another session
+  if (/^\s*</.test(raw) || isCrossSessionMessage(raw)) return { n: 0, skipped: true, sentences: [] };
   const t = raw.replace(/```[\s\S]*?```/g, ' ').replace(/<pasted_content[\s\S]*?<\/pasted_content>/g, ' ').slice(0, 1500);
   const strong = STRONG.some((r) => r.test(t)) || user.strong.some((r) => r.test(t));
   const weak = WEAK.filter((r) => r.test(t)).length + user.weak.filter((r) => r.test(t)).length;

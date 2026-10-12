@@ -46,7 +46,7 @@ test('F10: warns once for a non-subagent target while own subagents run, names t
     const r = run('send', payload);
     assert.equal(r.status, 0);
     const c = ctx(r);
-    assert.match(c, /ANOTHER SESSION \("peer-session"\)/);
+    assert.match(c, /another session \("peer-session"\)/);
     assert.match(c, /worker-one/);
     assert.equal(r.json.hookSpecificOutput.permissionDecision, undefined);
     assert.equal(ctx(run('send', payload)), '', 'second send to the same target is silent');
@@ -205,4 +205,53 @@ test('registration: hooks.json wires the events and plugin.json declares the opt
   for (const k of ['live_sessions', 'peer_message_warning', 'overdue_worker_warning']) assert.equal(o[k].default, true, k);
   assert.equal(o.overdue_worker_minutes.default, 22);
   assert.equal(o.related_repos.default, '');
+});
+
+// ---- F10 known peers (0.31.15 amendment) ----
+test('F10: new wording does not discourage peer traffic', () => {
+  const fx = makeFixture();
+  try {
+    const { transcript, subDir } = layout(fx);
+    name(subDir, 'a1', 'worker-one');
+    start('a1');
+    const c = ctx(run('send', { session_id: SID, transcript_path: transcript, tool_input: { to: 'stranger' } }));
+    assert.equal(c, 'This message goes to another session ("stranger"), not your own workers (worker-one). Fine if it is meant for a peer or coordinator; to reach a worker, use its name.');
+  } finally { fx.cleanup(); }
+});
+
+test('F10: no note for a target that already sent this session a cross-session message (a reply)', () => {
+  const fx = makeFixture();
+  try {
+    const { transcript, subDir } = layout(fx);
+    name(subDir, 'a1', 'worker-one');
+    const rec = (content) => JSON.stringify({ type: 'user', message: { role: 'user', content } });
+    writeFileSync(transcript, [
+      rec('Another Claude session sent a message:\n<cross-session-message from="local_fb2426d3" name="Build routing profiles">\nhello\n</cross-session-message>\n\nNot typed by your user.'),
+      rec('Another Claude session sent a message:\n<cross-session-message from="uds:\\\\.\\pipe\\LOCAL\\cc-msg-1">\nping\n</cross-session-message>'),
+      // text that only quotes a name does not make it a peer
+      rec('please tell stranger-quoted about the plan <cross-session-message from="stranger-quoted">x</cross-session-message>'),
+    ].join('\n') + '\n');
+    start('a1');
+    const send = (to) => ctx(run('send', { session_id: SID, transcript_path: transcript, tool_input: { to } }));
+    assert.equal(send('local_fb2426d3'), '', 'reply by from id');
+    assert.equal(send('Build routing profiles'), '', 'reply by name');
+    assert.equal(send('uds:\\\\.\\pipe\\LOCAL\\cc-msg-1'), '', 'reply by uds id');
+    assert.match(send('stranger-quoted'), /another session/, 'a quoted tag in an operator turn is not a received message');
+  } finally { fx.cleanup(); }
+});
+
+test('F10: no note for a name listed in known_peers; other targets still warn', () => {
+  const fx = makeFixture();
+  try {
+    const { transcript, subDir } = layout(fx);
+    name(subDir, 'a1', 'worker-one');
+    start('a1');
+    const env = { CLAUDE_PLUGIN_OPTION_KNOWN_PEERS: '["Coordinator", "scribe"]' };
+    const send = (to, e = env) => ctx(run('send', { session_id: SID, transcript_path: transcript, tool_input: { to } }, e));
+    assert.equal(send('coordinator'), '');
+    assert.equal(send('scribe [3fa9c1]'), '');
+    assert.match(send('someone-else'), /another session \("someone-else"\)/);
+    // garbage option value: fail open to "warn"
+    assert.match(send('coordinator', { CLAUDE_PLUGIN_OPTION_KNOWN_PEERS: 'not json' }), /another session/);
+  } finally { fx.cleanup(); }
 });

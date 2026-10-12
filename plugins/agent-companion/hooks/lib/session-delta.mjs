@@ -9,6 +9,7 @@ import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { claudeDir, stateDir, writeJsonAtomic, readJson } from './context.mjs';
 import { readRules, rulesPath } from './rules.mjs';
+import { isCrossSessionMessage } from './cross-session.mjs';
 
 export const NOTE_CAP = 2000;
 export const CLAUDE_MD_CAP = 1200;
@@ -140,6 +141,8 @@ function operatorText(rec) {
   }
   t = t.trim();
   if (!t || t[0] === '<' || t[0] === '[') return '';
+  // A message from another session is not operator-typed, whatever else the turn holds.
+  if (isCrossSessionMessage(t) || /<(cross-session-message|teammate-message)/.test(t)) return '';
   return t;
 }
 function tailLines(path) {

@@ -9,7 +9,7 @@
 
 import { readStdin, opt, passthrough, callerIsSubagent, sessionIsSubagent } from './lib/context.mjs';
 import {
-  ledgerWrite, overdueNotices, peerMessageNote, liveSessionsNote, parseRelated, OVERDUE_DEFAULT_MINUTES,
+  ledgerWrite, overdueNotices, peerMessageNote, parseKnownPeers, liveSessionsNote, parseRelated, OVERDUE_DEFAULT_MINUTES,
 } from './lib/advisory-b.mjs';
 
 const i = process.argv.indexOf('--event');
@@ -34,7 +34,7 @@ try {
 
   if (EVENT === 'send') {
     if (!wantF10) passthrough();
-    const note = peerMessageNote(p);
+    const note = peerMessageNote(p, { knownPeers: parseKnownPeers(opt('known_peers', '')) });
     if (note) emit('PreToolUse', note);
     passthrough();
   }

@@ -6,6 +6,7 @@
 // (scores only, no prompt text). Main session only; unattended runs log but
 // say nothing. Fail-open. Kill switch: plugin option `struggle_detector`.
 import { appendFileSync } from 'node:fs';
+import { isCrossSessionMessage } from './lib/cross-session.mjs';
 import { join } from 'node:path';
 import { readStdin, opt, passthrough, callerIsSubagent, telemetryDir } from './lib/context.mjs';
 import {
@@ -20,7 +21,8 @@ try {
   const sid = p.session_id;
   const prompt = p.prompt ?? p.user_input ?? '';
   if (!sid || typeof prompt !== 'string' || !prompt.trim()) passthrough();
-  if (/^\s*</.test(prompt)) passthrough(); // task notification, scheduled task, pasted block
+  // task notification, scheduled task, pasted block, or a message from another session
+  if (/^\s*</.test(prompt) || isCrossSessionMessage(prompt)) passthrough();
 
   const state = loadState(sid);
   const scored = scorePrompt(prompt, {

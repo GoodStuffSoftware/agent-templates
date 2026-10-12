@@ -294,3 +294,33 @@ test('plugin.json declares the option, default true', () => {
   assert.ok(o, 'option present');
   assert.equal(o.default, true);
 });
+
+// --- messages from other sessions (0.31.15 amendment) -----------------------
+const XS = (body) => `Another Claude session sent a message:\n<cross-session-message from="local_abc" name="peer">\n${body}\n</cross-session-message>\n\nThis came from another Claude session.`;
+
+test('a cross-session message is not an operator prompt: not scored, not counted', () => {
+  for (const t of [XS('That is not true, I meant the other one.'), '<cross-session-message from="x">No, use the old one.</cross-session-message>', '  Another Claude session sent a message: no, I meant the other file']) {
+    const s = scorePrompt(t);
+    assert.equal(s.skipped, true, t);
+    assert.equal(s.n, 0);
+  }
+  const st = emptyState();
+  step(st, scorePrompt(XS('That is not true.')));
+  assert.equal(st.count, 0);
+  assert.equal(st.scores.length, 0);
+  // an ordinary prompt that merely mentions the phrase later is still scored
+  assert.equal(scorePrompt('That is not true, as the other session said.').skipped, false);
+});
+
+test('hook: cross-session messages never fire the detector or enter the window', () => {
+  const fx = makeFixture();
+  try {
+    send(CORRECT[0]);
+    assert.equal(send(XS(CORRECT[1])).stdout.trim(), '');
+    assert.equal(send(XS(CORRECT[2])).stdout.trim(), '');
+    // the two relayed corrections did not count: the next operator correction is only the 2nd flagged prompt
+    assert.ok(send(CORRECT[1]).json.systemMessage, 'second operator correction fires');
+    const rows = existsSync(join(fx.stateDir, 'telemetry', 'struggle.jsonl')) ? readFileSync(join(fx.stateDir, 'telemetry', 'struggle.jsonl'), 'utf8').trim().split('\n') : [];
+    assert.equal(rows.length, 2, 'only operator prompts are logged');
+  } finally { fx.cleanup(); }
+});

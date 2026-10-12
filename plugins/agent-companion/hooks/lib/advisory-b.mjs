@@ -17,6 +17,7 @@ import {
 import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { stateDir, telemetryDir, claudeDir, tailRecords } from './context.mjs';
+import { crossSessionSenders } from './cross-session.mjs';
 
 export const LIVE_WINDOW_MS = 2 * 3600 * 1000;
 export const MAX_LISTED = 6;
@@ -155,9 +156,46 @@ export function overdueNotices(p, { minutes = OVERDUE_DEFAULT_MINUTES, now = Dat
 // --- F10 ---------------------------------------------------------------------
 const stripRef = (to) => String(to || '').trim().replace(/\s*\[[^\]]*\]\s*$/, '');
 
-export function peerMessageNote(p) {
+const PEER_SCAN_BYTES = 4 * 1024 * 1024;
+const norm = (s) => String(s || '').trim().toLowerCase();
+
+// Parse the known_peers option: a JSON array of names. Anything else is empty.
+export function parseKnownPeers(raw) {
+  try {
+    const v = JSON.parse(String(raw || '').trim() || '[]');
+    return Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x.trim()).map(norm) : [];
+  } catch { return []; }
+}
+
+// Senders of cross-session messages this session has received (the `from` and
+// `name` attributes), read from the tail of its transcript. A target that is in
+// this set is a reply, not a stray message to a stranger.
+export function receivedPeers(transcriptPath) {
+  const out = new Set();
+  let fd;
+  try {
+    fd = openSync(transcriptPath, 'r');
+    const { size } = fstatSync(fd);
+    const start = Math.max(0, size - PEER_SCAN_BYTES);
+    const buf = Buffer.alloc(size - start);
+    readSync(fd, buf, 0, buf.length, start);
+    for (const line of buf.toString('utf8').split('\n')) {
+      if (!line.includes('cross-session-message') && !line.includes('teammate-message')) continue;
+      let rec; try { rec = JSON.parse(line); } catch { continue; }
+      if (!rec || rec.type !== 'user') continue;
+      const c = rec.message && rec.message.content;
+      const text = typeof c === 'string' ? c : Array.isArray(c) ? c.map((b) => (b && b.text) || '').join('\n') : '';
+      if (!/^\s*(Another Claude session sent a message|<(cross-session|teammate)-message)/.test(text)) continue;
+      for (const s of crossSessionSenders(text)) out.add(norm(s));
+    }
+  } catch { /* fail open: unknown */ } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* ignore */ } }
+  return out;
+}
+
+export function peerMessageNote(p, { knownPeers = [] } = {}) {
   const to = stripRef((p.tool_input || {}).to || (p.tool_input || {}).recipient);
   if (!to || to === '*' || to.toLowerCase() === 'main') return null;
+  if (knownPeers.includes(norm(to))) return null; // (b) listed in known_peers
   const workers = readWorkers(p.session_id);
   const running = [...workers].filter(([, w]) => w.running).map(([id]) => id);
   if (!running.length) return null;
@@ -165,9 +203,11 @@ export function peerMessageNote(p) {
   // Own subagent, running or not: not a peer session.
   for (const id of workers.keys()) if (id === to || names.get(id) === to) return null;
   for (const n of names.values()) if (n === to) return null;
+  // (a) the target wrote to this session: sending to it is a reply.
+  if (p.transcript_path && receivedPeers(p.transcript_path).has(norm(to))) return null;
   if (!claimOnce('peer-warned', p.session_id, to)) return null;
   const list = running.map((id) => names.get(id) || workers.get(id).agent_type || id);
-  return `This message goes to ANOTHER SESSION ("${to}"), not to your own workers. Your running subagents: ${[...new Set(list)].join(', ')}. If you meant them, address one of those names.`;
+  return `This message goes to another session ("${to}"), not your own workers (${[...new Set(list)].join(', ')}). Fine if it is meant for a peer or coordinator; to reach a worker, use its name.`;
 }
 
 // --- F9 ----------------------------------------------------------------------

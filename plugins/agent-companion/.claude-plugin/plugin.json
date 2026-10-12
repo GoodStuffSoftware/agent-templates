@@ -533,6 +533,12 @@
       "description": "Advisory only, never blocks: before SendMessage to a target that is not one of this session's own subagents (and not main) while this session has subagents still running, say the message goes to another session and name the running subagents. Once per target per session.",
       "default": true
     },
+    "known_peers": {
+      "type": "string",
+      "title": "Peer message warning: known peers",
+      "description": "JSON array of session names that SendMessage may address without the peer message warning, for example [\"coordinator\"]. A session that has already sent this session a cross-session message is known automatically. Empty warns for every non-worker target.",
+      "default": ""
+    },
     "overdue_worker_warning": {
       "type": "boolean",
       "title": "Overdue worker notice",
