@@ -545,6 +545,12 @@
       "description": "Minutes a background worker may run before the overdue notice (1.5 x the 15-minute worker size). 0 turns the notice off.",
       "default": 22
     },
+    "struggle_detector": {
+      "type": "boolean",
+      "title": "Struggle detector",
+      "description": "On each operator prompt, score it for corrections and repeats; when 2 of the last 6 prompts score 2 or more, tell the operator and give the lead one line. Zero tokens otherwise; at most 2 per session.",
+      "default": true
+    },
     "poll_guard": {
       "type": "boolean",
       "title": "Polling-wake guard",
