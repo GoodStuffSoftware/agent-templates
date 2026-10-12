@@ -206,3 +206,41 @@ test('garbage stdin fails open', () => {
     assert.equal(r.stdout.trim(), '');
   } finally { fx.cleanup(); }
 });
+
+// Integration with the rules CLI (0.31.15): `rules.mjs add` stamps `added` on the raw
+// file entry; compileRule() drops it, so the catch-up hook must read it from the raw file.
+import { runScript } from './helpers.mjs';
+
+test('a rule added through rules.mjs add after session start is reported (snapshot path)', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx);
+    runHook(HOOK, { ...s.payload, source: 'startup' }, { args: SNAP });
+    const a = runScript('scripts/rules.mjs', ['add', '--id', 'cli-added', '--scope', 'session-start', '--then', 'Rule added by the CLI after start.']);
+    assert.equal(a.status, 0, a.stderr);
+    const n = ctx(runHook(HOOK, s.payload, { args: DIFF }));
+    assert.ok(n && n.includes('Rule added by the CLI after start.'));
+    assert.equal(runHook(HOOK, s.payload, { args: DIFF }).stdout.trim(), '');
+  } finally { fx.cleanup(); }
+});
+
+test('a rule added through rules.mjs add is reported by a session with no snapshot (added stamp read from the raw file)', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx); // transcript starts "now"; no snapshot is taken
+    const cfg = join(fx.stateDir, 'config');
+    mkdirSync(cfg, { recursive: true });
+    writeFileSync(join(cfg, 'standing-rules.json'), JSON.stringify({ version: 1, rules: [
+      { id: 'hand-written', enabled: true, scope: 'session-start', audience: 'lead', then: 'Hand written rule, no stamp.' },
+      { id: 'old-stamped', enabled: true, scope: 'session-start', audience: 'lead', then: 'Stamped before the session.', added: '2020-01-01T00:00:00.000Z' },
+    ] }));
+    const a = runScript('scripts/rules.mjs', ['add', '--id', 'cli-added', '--scope', 'session-start', '--then', 'Rule added by the CLI after start.']);
+    assert.equal(a.status, 0, a.stderr);
+    const raw = JSON.parse(readFileSync(join(cfg, 'standing-rules.json'), 'utf8'));
+    assert.match(raw.rules.find((r) => r.id === 'cli-added').added, /^\d{4}-\d\d-\d\dT/);
+    const n = ctx(runHook(HOOK, s.payload, { args: DIFF }));
+    assert.ok(n && n.includes('Rule added by the CLI after start.'));
+    assert.ok(!n.includes('Hand written rule'), 'an entry with no added stamp is not new');
+    assert.ok(!n.includes('Stamped before the session'));
+  } finally { fx.cleanup(); }
+});
