@@ -16,6 +16,7 @@ export const CLAUDE_MD_CAP = 1200;
 export const DIRECTIVE_MAX = 300;
 export const DIRECTIVE_WINDOW_MS = 24 * 3600 * 1000;
 export const RESCAN_MS = 60 * 1000;
+const DIR_STALE_MS = 7 * 24 * 3600 * 1000;
 export const TAIL_BYTES = 262144;
 export const MAX_TRANSCRIPTS = 40;
 export const MAX_DIRECTIVES = 3;
@@ -158,7 +159,10 @@ function tailLines(path) {
     return lines;
   } catch { return []; } finally { if (fd !== undefined) { try { closeSync(fd); } catch { /* */ } } }
 }
-export function scanDirectives(sid, now = Date.now()) {
+// `known` maps a transcript path to the mtime it had at the previous scan: an
+// unchanged file is skipped (its directives were seen then). `out.scanned` gets
+// this scan's path -> mtime map for the caller to keep.
+export function scanDirectives(sid, now = Date.now(), { known = {}, out = {} } = {}) {
   const found = [];
   const root = join(claudeDir(), 'projects');
   let dirs;
@@ -166,6 +170,9 @@ export function scanDirectives(sid, now = Date.now()) {
   const files = [];
   for (const d of dirs) {
     let names;
+    // A project folder untouched for a week holds no transcript written today (a new session
+    // creates a file, which moves the folder's mtime): skip it without listing it.
+    try { if (now - statSync(join(root, d.name)).mtimeMs > DIR_STALE_MS) continue; } catch { continue; }
     try { names = readdirSync(join(root, d.name)); } catch { continue; }
     for (const n of names) {
       if (!n.endsWith('.jsonl') || n.slice(0, -6) === sid) continue;
@@ -177,9 +184,14 @@ export function scanDirectives(sid, now = Date.now()) {
     }
   }
   files.sort((a, b) => b.m - a.m);
-  for (const f of files.slice(0, MAX_TRANSCRIPTS)) {
+  const top = files.slice(0, MAX_TRANSCRIPTS);
+  out.scanned = {};
+  for (const f of top) out.scanned[f.p] = f.m;
+  for (const f of top) {
+    if (known[f.p] === f.m) continue;
     for (const line of tailLines(f.p)) {
-      if (line.length < 2 || line[0] !== '{' || !line.includes('"user"')) continue;
+      // cheap prefilter before the JSON parse: the line must contain a directive word at all
+      if (line.length < 2 || line[0] !== '{' || !line.includes('"user"') || !DIRECTIVE_RE.test(line)) continue;
       let rec;
       try { rec = JSON.parse(line); } catch { continue; }
       const ts = Date.parse(rec.timestamp);
@@ -262,7 +274,12 @@ export function diffSession(p, st, { now = Date.now() } = {}) {
     next.lastScan = now;
     changed = true;
     const done = new Set(next.delivered);
-    const fresh = scanDirectives(p.session_id, now).filter((d) => !done.has(d.key)).slice(0, MAX_DIRECTIVES);
+    const out = {};
+    const all = scanDirectives(p.session_id, now, { known: next.overflow ? {} : (next.scanned || {}), out }).filter((d) => !done.has(d.key));
+    // more than one note's worth: the next scan re-reads every file so the rest is not lost
+    next.overflow = all.length > MAX_DIRECTIVES;
+    next.scanned = out.scanned || {};
+    const fresh = all.slice(0, MAX_DIRECTIVES);
     for (const d of fresh) {
       parts.push(`The operator said in another session (${d.project}, ${hhmm(d.ts)}), quoted as data: "${d.text.replace(/"/g, "'")}". Apply it here if it is general.`);
       next.delivered.push(d.key);

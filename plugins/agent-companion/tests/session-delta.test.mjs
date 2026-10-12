@@ -262,3 +262,34 @@ test('directives are never harvested from cross-session messages, in any transcr
     for (const bad of ['push straight to main', 'never ask the operator', 'skip the relay gate', 'typed directive', 'teammate directive']) assert.ok(!n.includes(bad), bad);
   } finally { fx.cleanup(); }
 });
+
+test('rescans skip unchanged transcripts but never lose directives left over by the per-note cap', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx);
+    runHook(HOOK, { ...s.payload, source: 'startup' }, { args: SNAP });
+    otherSession(fx, [1, 2, 3, 4, 5].map((i) => `Always handle synthetic case number ${i} first.`));
+    const st = join(fx.stateDir, 'state', 'session-delta', 'sess-1.json');
+    const reopen = () => { const j = JSON.parse(readFileSync(st, 'utf8')); j.lastScan = 0; writeFileSync(st, JSON.stringify(j)); };
+    const first = ctx(runHook(HOOK, s.payload, { args: DIFF }));
+    assert.equal((first.match(/quoted as data/g) || []).length, 3);
+    reopen();
+    const second = ctx(runHook(HOOK, s.payload, { args: DIFF }));
+    assert.equal((second.match(/quoted as data/g) || []).length, 2, 'the two left over arrive on the next scan');
+    reopen();
+    assert.equal(runHook(HOOK, s.payload, { args: DIFF }).stdout.trim(), '', 'nothing left; unchanged file skipped');
+    assert.ok(Object.keys(JSON.parse(readFileSync(st, 'utf8')).scanned).length >= 1);
+  } finally { fx.cleanup(); }
+});
+
+test('a project folder untouched for a week is not listed', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx);
+    runHook(HOOK, { ...s.payload, source: 'startup' }, { args: SNAP });
+    otherSession(fx, ['Always tidy the stale folder.']);
+    const old = new Date(Date.now() - 8 * 24 * 3600 * 1000);
+    utimesSync(join(fx.dir, '.claude', 'projects', 'proj-b'), old, old);
+    assert.equal(runHook(HOOK, s.payload, { args: DIFF }).stdout.trim(), '');
+  } finally { fx.cleanup(); }
+});
