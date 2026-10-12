@@ -110,6 +110,20 @@
     ],
     "SessionStart": [
       {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/session-delta.mjs",
+              "--event",
+              "snapshot"
+            ],
+            "timeout": 5
+          }
+        ]
+      },
+      {
         "matcher": "^(compact|clear)$",
         "hooks": [
           {
@@ -207,6 +221,16 @@
               "${CLAUDE_PLUGIN_ROOT}/hooks/standing-rules.mjs",
               "--event",
               "user-prompt"
+            ],
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/session-delta.mjs",
+              "--event",
+              "diff"
             ],
             "timeout": 5
           },
