@@ -1,5 +1,7 @@
 {
-  "modules": ["./compact-floor.mjs"],
+  "modules": [
+    "./compact-floor.mjs"
+  ],
   "hooks": {
     "PreToolUse": [
       {
@@ -145,6 +147,21 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "^SendMessage$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/advisory-b.mjs",
+              "--event",
+              "send"
+            ],
+            "timeout": 5
+          }
+        ]
       }
     ],
     "SessionStart": [
@@ -240,6 +257,20 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/advisory-b.mjs",
+              "--event",
+              "session-start"
+            ],
+            "timeout": 5
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
@@ -282,6 +313,20 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/advisory-b.mjs",
+              "--event",
+              "user-prompt"
+            ],
+            "timeout": 5
+          }
+        ]
       }
     ],
     "SubagentStart": [
@@ -312,6 +357,20 @@
               "${CLAUDE_PLUGIN_ROOT}/hooks/git-brief.mjs",
               "--event",
               "subagent-start"
+            ],
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/advisory-b.mjs",
+              "--event",
+              "worker-start"
             ],
             "timeout": 5
           }
@@ -390,6 +449,20 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/advisory-b.mjs",
+              "--event",
+              "worker-stop"
+            ],
+            "timeout": 5
+          }
+        ]
       }
     ],
     "PostToolUse": [
@@ -461,6 +534,20 @@
               "invalidate"
             ],
             "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/advisory-b.mjs",
+              "--event",
+              "tick"
+            ],
+            "timeout": 5
           }
         ]
       }
