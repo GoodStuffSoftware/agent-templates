@@ -33,6 +33,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, unlinkSyn
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 import { configDir, stateFile as stateFilePath, telemetryDir, rolloutTable, rolloutStartMs, compareVersions, writeTextAtomic } from '../../hooks/lib/context.mjs';
+import { METRIC_CATALOG, LEAD_LEVEL_METRICS, metricDayStat, buildLeadIndex } from './usage/metrics/index.mjs';
 import { readHistory, checkupPaths, nowMs, SURFACE_MAX_AGE_MS, DAY_MS, DAY_OFFSET_MS, dayStartMs, dayKeyOf } from './daily-checkup.mjs';
 
 // --- 1. constants and paths ------------------------------------------------------
@@ -52,25 +53,9 @@ export { SURFACE_MAX_AGE_MS, nowMs };
 
 export const TRIGGER_KINDS = ['changelog', 'metric', 'exercise', 'signal', 'date'];
 export const OPS = ['>', '<', '>=', '<='];
-// The metric catalog: name -> the source it reads. Section 1.3 of the build spec.
-export const METRIC_CATALOG = {
-  unitsPerSpawn: 'history',
-  mainUnitsPerDay: 'history',
-  shareOver150kPct: 'history',
-  compactionsPer100Spawns: 'history',
-  ceilingNudgesPerDay: 'history',
-  leadEffortShare: 'spawns',
-  reviewsPerWriter: 'spawns',
-  haikuSpawns: 'spawns',
-  // Lead-effort metrics (decision leads-at-high). Zero token: local telemetry only.
-  leadRebriefsPer100Spawns: 'spawns',
-  reviewFixShareByLeadEffort: 'spawns',
-  leadRoutingDeniesPer100Spawns: 'spawns', // also reads denials.jsonl
-  leadUnderProvisionedShare: 'spawns',
-  mainUnitsPerLeadSpawn: 'history',
-};
-// The lead-effort metrics that need params.levels (the lead efforts counted).
-const LEAD_LEVEL_METRICS = new Set(['leadRebriefsPer100Spawns', 'reviewFixShareByLeadEffort', 'leadRoutingDeniesPer100Spawns', 'leadUnderProvisionedShare']);
+// The metric catalog (name -> the source it reads) is a projection of the usage metric registry,
+// scripts/lib/usage/metrics/. The 13 ids are frozen; see FROZEN_REGISTER_IDS there.
+export { METRIC_CATALOG };
 // Evaluator-defined predicates on an exercise `where` (everything else is a raw row field).
 const WHERE_PREDICATES = {
   declaredWriterModel: 'string',
@@ -566,7 +551,6 @@ const nonEmpty = (x) => (typeof x === 'string' && x.trim() !== '' ? x : null);
 const dayStartOfKey = (day) => Date.parse(`${day}T00:00:00Z`) + DAY_OFFSET_MS; // a checkup day starts at 08:00Z
 const PRE_LOOKBACK_DAYS = 8; // closed days looked at before the switch (spec 1.4)
 const PRE_MIN_DAYS = 3; // a baseline needs at least this many qualifying pre days
-const PER_DAY_TOTALS = new Set(['mainUnitsPerDay', 'ceilingNudgesPerDay']); // a limit-hit day is a gap for these
 
 function cmp(v, op, thr) {
   switch (op) {
@@ -589,184 +573,6 @@ function rowsByDay(spawnRows) {
     by.get(k).push(r);
   }
   return by;
-}
-
-// --- lead-effort metric helpers (decision leads-at-high) ----------------------------------
-const REBRIEF_WINDOW_MS = 6 * 3600 * 1000;
-const DENY_GUARDS = new Set(['fit', 'warrant', 'premium-cap', 'inherit']); // routing-guard denials
-const isLeadRow = (r) => r && r.caller_is_subagent === false && nonEmpty(r.caller_effort) !== null;
-const tsOf = (r) => (r && typeof r.at === 'string' ? Date.parse(r.at) : NaN);
-
-// Base name of a spawn: the name with trailing -N / -fix / -review / -retry / -rerun removed, so
-// "scout-copy-fix" and "scout-copy-fix-2" both give "scout-copy".
-function baseName(n) {
-  let s = String(n || '').toLowerCase();
-  for (let i = 0; i < 4; i++) {
-    const m = s.replace(/-(?:\d+|fix|review|retry|rerun)$/, '');
-    if (m === s) break;
-    s = m;
-  }
-  return s;
-}
-
-// Index over ALL spawn rows (a re-brief can cross a day boundary): lead rows per session sorted
-// by time, the set of rows that are re-briefs, and tool_use_id -> row for the review join. Built
-// once per evaluation, only by the metrics that need it.
-//   Re-brief: the same heuristic as the 2026-10-10 lead-effort evidence (section 1, "re-brief
-//   heuristic"): a lead spawn row whose session spawned from the main thread, within the 6 h
-//   before it, the same description hash (desc_sha) or the same base name. That heuristic is
-//   unvalidated (E): it also catches planned fix-then-review chains, so read the rate as a figure
-//   to compare across lead efforts, not as a count of mistakes. A row with the `redone` flag
-//   set (the evidence's redo flag; no current telemetry writes it) counts too.
-function buildLeadIndex(all) {
-  const list0 = Array.isArray(all) ? all : [];
-  const rows = list0.filter((r) => isLeadRow(r) && Number.isFinite(tsOf(r)));
-  const bySession = new Map();
-  const byToolUse = new Map();
-  for (const r of list0) if (r && nonEmpty(r.tool_use_id)) byToolUse.set(r.tool_use_id, r);
-  for (const r of rows) {
-    const k = nonEmpty(r.session_id);
-    if (k === null) continue;
-    if (!bySession.has(k)) bySession.set(k, []);
-    bySession.get(k).push(r);
-  }
-  const rebrief = new Set();
-  for (const list of bySession.values()) {
-    list.sort((a, b) => tsOf(a) - tsOf(b));
-    const lastSha = new Map(); const lastBase = new Map();
-    for (const r of list) {
-      const t = tsOf(r);
-      const sha = nonEmpty(r.desc_sha);
-      const base = baseName(r.name_effective || r.name) || null;
-      const near = (m, key) => key !== null && m.has(key) && t - m.get(key) <= REBRIEF_WINDOW_MS;
-      if (near(lastSha, sha) || near(lastBase, base) || r.redone === true) rebrief.add(r);
-      if (sha !== null) lastSha.set(sha, t);
-      if (base !== null) lastBase.set(base, t);
-    }
-  }
-  return { bySession, rebrief, byToolUse };
-}
-
-// The lead effort a routing denial belongs to: the caller_effort of the session's first lead spawn
-// row at or after the denial, else its last one before (denials carry no effort themselves).
-function denialEffort(idx, d) {
-  const list = idx.bySession.get(nonEmpty(d && d.session_id));
-  const t = tsOf(d);
-  if (!list || !list.length || !Number.isFinite(t)) return null;
-  const next = list.find((r) => tsOf(r) >= t);
-  return (next || list[list.length - 1]).caller_effort;
-}
-
-// A reviewer row's verdict, from the optional `review_verdict` field: 'fix' (FIX or BLOCK),
-// 'pass', or null (absent or unreadable).
-const verdictOf = (r) => {
-  const v = typeof r.review_verdict === 'string' ? r.review_verdict.toUpperCase() : '';
-  if (/\b(FIX|BLOCK)/.test(v)) return 'fix';
-  if (/\bPASS/.test(v)) return 'pass';
-  return null;
-};
-
-// One checkup day of one metric: { num, den, scale, sample } (value = num/den*scale; sample =
-// the day's n for minSample) or { gap:true }. A zero-unit day (usage lockout) is a gap, and so
-// is a limit-hit day (history `limit.hits > 0`) for the per-day total metrics; ratio metrics
-// keep a limit-hit day when it meets the sample.
-function metricDayStat(t, rec, rows, x = {}) {
-  const p = isObj(t.params) ? t.params : {};
-  if (rec) {
-    const total = rec.units ? finite(rec.units.total) : null;
-    if (total === 0) return { gap: true };
-    if (PER_DAY_TOTALS.has(t.metric) && rec.limit && finite(rec.limit.hits) > 0) return { gap: true };
-  }
-  switch (t.metric) {
-    case 'unitsPerSpawn': {
-      if (!rec || !rec.spawns) return { gap: true };
-      const cls = nonEmpty(p.type) ? (rec.spawns.byType || {})[p.type] : (rec.spawns.byRung || {})[p.rung];
-      const units = cls ? finite(cls.units) : null;
-      const n = cls ? finite(cls.n) : null;
-      if (units === null || n === null || n <= 0) return { gap: true };
-      return { num: units, den: n, scale: 1, sample: n };
-    }
-    case 'mainUnitsPerDay': {
-      const main = rec && rec.units ? finite(rec.units.main) : null;
-      const total = rec && rec.units ? finite(rec.units.total) : null;
-      if (main === null || total === null) return { gap: true };
-      return { num: main, den: 1, scale: 1, sample: total };
-    }
-    case 'shareOver150kPct': {
-      const over = rec && rec.subagent ? finite(rec.subagent.unitsOver150k) : null;
-      const sub = rec && rec.units ? finite(rec.units.subagent) : null;
-      if (over === null || sub === null || sub <= 0) return { gap: true };
-      return { num: over, den: sub, scale: 100, sample: sub };
-    }
-    case 'compactionsPer100Spawns': {
-      const comp = rec && rec.subagent ? finite(rec.subagent.compactions) : null;
-      const sp = rec && rec.spawns ? finite(rec.spawns.total) : null;
-      if (comp === null || sp === null || sp <= 0) return { gap: true };
-      return { num: comp, den: sp, scale: 100, sample: sp };
-    }
-    case 'ceilingNudgesPerDay': {
-      const nud = rec ? finite(rec.ceilingNudges) : null;
-      const sp = rec && rec.spawns ? finite(rec.spawns.total) : null;
-      if (nud === null || sp === null) return { gap: true };
-      return { num: nud, den: 1, scale: 1, sample: sp };
-    }
-    case 'leadEffortShare': {
-      const lead = (rows || []).filter((r) => r.caller_is_subagent === false && nonEmpty(r.caller_effort));
-      const levels = Array.isArray(p.levels) ? p.levels : [];
-      const hit = lead.filter((r) => levels.includes(r.caller_effort)).length;
-      return { num: hit, den: lead.length, scale: 1, sample: lead.length };
-    }
-    case 'reviewsPerWriter': {
-      const reviews = (rows || []).filter((r) => typeOf(r) === 'code-review' && nonEmpty(r.caller_tool_use_id)).length;
-      const writers = (rows || []).filter((r) => typeOf(r) === p.writerType).length;
-      return { num: reviews, den: writers, scale: 1, sample: writers };
-    }
-    case 'haikuSpawns': {
-      const all = rows || [];
-      return { num: all.filter((r) => r.model === 'haiku').length, den: 1, scale: 1, sample: all.length };
-    }
-    case 'mainUnitsPerLeadSpawn': {
-      const main = rec && rec.units ? finite(rec.units.main) : null;
-      const sp = rec && rec.spawns ? finite(rec.spawns.total) : null;
-      if (main === null || sp === null || sp <= 0) return { gap: true };
-      return { num: main, den: sp, scale: 1, sample: sp };
-    }
-    case 'leadRebriefsPer100Spawns': {
-      const levels = Array.isArray(p.levels) ? p.levels : [];
-      const lead = (rows || []).filter((r) => isLeadRow(r) && levels.includes(r.caller_effort));
-      const idx = x.idx && x.idx();
-      return { num: idx ? lead.filter((r) => idx.rebrief.has(r)).length : 0, den: lead.length, scale: 100, sample: lead.length };
-    }
-    case 'reviewFixShareByLeadEffort': {
-      const levels = Array.isArray(p.levels) ? p.levels : [];
-      const idx = x.idx && x.idx();
-      let fix = 0; let all = 0;
-      for (const r of rows || []) {
-        if (typeOf(r) !== 'code-review') continue;
-        const v = verdictOf(r);
-        if (v === null) continue; // no verdict in telemetry: not a sample
-        // The writer that spawned the reviewer; a reviewer a lead spawned itself counts for that lead.
-        const w = idx && nonEmpty(r.caller_tool_use_id) ? idx.byToolUse.get(r.caller_tool_use_id) : null;
-        const lr = w ? (isLeadRow(w) ? w : null) : (isLeadRow(r) ? r : null);
-        if (!lr || !levels.includes(lr.caller_effort)) continue;
-        all += 1; if (v === 'fix') fix += 1;
-      }
-      return { num: fix, den: all, scale: 100, sample: all };
-    }
-    case 'leadRoutingDeniesPer100Spawns': {
-      const levels = Array.isArray(p.levels) ? p.levels : [];
-      const lead = (rows || []).filter((r) => isLeadRow(r) && levels.includes(r.caller_effort));
-      const idx = x.idx && x.idx();
-      const n = (x.denials || []).filter((d) => d && d.outcome === 'deny' && DENY_GUARDS.has(d.guard) && idx && levels.includes(denialEffort(idx, d))).length;
-      return { num: n, den: lead.length, scale: 100, sample: lead.length };
-    }
-    case 'leadUnderProvisionedShare': {
-      const levels = Array.isArray(p.levels) ? p.levels : [];
-      const scored = (rows || []).filter((r) => isLeadRow(r) && levels.includes(r.caller_effort) && nonEmpty(r.declared_type) !== null && ['fit', 'over', 'under'].includes(r.fit));
-      return { num: scored.filter((r) => r.fit === 'under').length, den: scored.length, scale: 100, sample: scored.length };
-    }
-    default: return { gap: true };
-  }
 }
 
 const qualifying = (ds, min) => !ds.gap && ds.den > 0 && ds.sample >= min;
