@@ -7,7 +7,7 @@ import { exitOf, cmdKey, originalCommand } from './lib/bash-exit.mjs';
 try {
   if (!opt('bash_exit_telemetry', true) || !opt('spawn_telemetry', true)) passthrough();
   const p = readStdin();
-  if (p.tool_name !== 'Bash') passthrough();
+  if (p.tool_name !== 'Bash' && p.tool_name !== 'PowerShell') passthrough();
   const cmd = p.tool_input && typeof p.tool_input.command === 'string' ? p.tool_input.command : '';
   if (!cmd) passthrough();
   const e = exitOf(p);
@@ -27,6 +27,7 @@ try {
     cmd_key: cmdKey(cmd),
     exit: e.exit,
     failed: e.failed,
+    ...(e.background ? { background: true } : {}),
     ...(e.interrupted ? { interrupted: true } : {}),
   });
 } catch {

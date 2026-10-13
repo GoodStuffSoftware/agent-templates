@@ -42,7 +42,9 @@ export function cmdKey(command) {
 const asNum = (v) => (typeof v === 'number' && Number.isInteger(v) ? v : (typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : null));
 
 // -> { exit: number|null, failed: boolean, interrupted: boolean }
+// A run_in_background call returns at once: recorded as background (exit null), never as a finished 0.
 export function exitOf(p) {
+  if (p?.tool_input?.run_in_background === true) return { exit: null, failed: false, interrupted: false, background: true };
   const ev = String(p?.hook_event_name ?? '');
   const err = typeof p?.error === 'string' ? p.error : (p?.error != null ? String(p.error?.message ?? '') : '');
   const r = p?.tool_response && typeof p.tool_response === 'object' ? p.tool_response : null;
