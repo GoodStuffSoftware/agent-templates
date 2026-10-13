@@ -64,11 +64,30 @@ export function writerOf(prompt, cwd) {
   } catch { return { model: null, effort: null }; }
 }
 
-// The branch a reviewer's brief names: the first token shaped like a conventional branch, else null.
+// The branch a reviewer's brief names, else null. Candidates are conventional branch tokens
+// (feat|fix|chore|docs|refactor|release|wip/<name>). A token with a file extension (docs/TELEMETRY.md)
+// is not a branch; a range a..b or a...b keys on its head side b. Preference: an explicit BRANCH: line,
+// the token right after review/Review/reviewing, a range head, then the first remaining token (0.31.17).
+const BR_TOKEN = String.raw`(?:feat|fix|chore|docs|refactor|release|wip)\/[A-Za-z0-9._/-]+`;
+const BR_LOOKBEHIND = String.raw`(?<![A-Za-z0-9_/-]|[^.]\.)`;
+function branchKey(tok) {
+  const parts = String(tok).split(/\.{2,3}/);
+  const head = parts[parts.length - 1].replace(/[._/-]+$/, '');
+  if (!new RegExp('^' + BR_TOKEN + '$').test(head)) return null;
+  if (/\.[A-Za-z][A-Za-z0-9]{0,4}$/.test(head)) return null;
+  return head;
+}
 export function branchOf(prompt) {
   try {
-    const m = /(?<![A-Za-z0-9._/-])((?:feat|fix|chore|docs|refactor|release|wip)\/[A-Za-z0-9._/-]+)/.exec(String(prompt || ''));
-    return m ? m[1].replace(/[._/-]+$/, '') : null;
+    const text = String(prompt || '');
+    const explicit = new RegExp('^[\\s>*_-]*BRANCH\\s*[:=][\\s*_`\'"]*(' + BR_TOKEN + ')', 'im').exec(text);
+    if (explicit) { const k = branchKey(explicit[1]); if (k) return k; }
+    const target = new RegExp('\\breview(?:ing)?\\b[\\s:]*(?:of\\s+)?(?:the\\s+)?(?:branch\\s+)?[`\'"]?' + BR_LOOKBEHIND + '(' + BR_TOKEN + ')', 'i').exec(text);
+    if (target) { const k = branchKey(target[1]); if (k) return k; }
+    const all = [...text.matchAll(new RegExp(BR_LOOKBEHIND + '(' + BR_TOKEN + ')', 'g'))].map((m) => m[1]);
+    for (const t of all) if (/\.{2,3}/.test(t)) { const k = branchKey(t); if (k) return k; }
+    for (const t of all) { const k = branchKey(t); if (k) return k; }
+    return null;
   } catch { return null; }
 }
 

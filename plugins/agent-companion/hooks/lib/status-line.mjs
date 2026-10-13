@@ -8,7 +8,7 @@ import { tailRecords } from './context.mjs';
 const HEAD_CHARS = 8192;
 const MAX_LINES = 12;
 // Leading quote/bold/heading/list/table/code marks, STATUS, separators, then the word.
-const STATUS_RE = /^[\s>*_#|`-]*STATUS(?![A-Za-z0-9])[\s:*_`=|-]*(done|blocked|partial)\b/i;
+const STATUS_RE = /^[\s>*_#|`-]*STATUS(?![A-Za-z0-9])[\s:*_`=|-]*(done|blocked|partial)\b(?!\s*[|/]\s*(?:done|blocked|partial)\b)/i;
 
 // 'done' | 'blocked' | 'partial' | null. First match wins.
 export function parseStatus(text) {
