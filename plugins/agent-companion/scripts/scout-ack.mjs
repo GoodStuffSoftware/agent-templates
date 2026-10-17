@@ -83,7 +83,11 @@ if (cmd === 'add') {
   for (const f of ['expires', 'match', 'days']) if (flag(f) === '') usage(`--${f} needs a value`);
   const exp = parseExpiry(flag('expires'), nowMs, { days: flag('days') });
   if (exp.error) usage(exp.error);
-  const state = readState(dir) || { kinds: {} };
+  const state = readState(dir);
+  if (!state) {
+    process.stderr.write('scout-ack: no scout hand-off state yet, so an ack now would remember nothing and be voided by the first run; run the scout once first, then add the ack.\n');
+    process.exit(1);
+  }
   let ack;
   try {
     ack = withAcksLock(dir, () => {
