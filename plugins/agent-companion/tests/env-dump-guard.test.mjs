@@ -32,6 +32,19 @@ const DENY_BASH = [
   'cd /tmp && env',
   'echo start; printenv',
   'FOO=1 env',
+  // env -S STRING, judged like the words it splits into
+  'env -S "printenv"',
+  'env -S printenv',
+  'env -S env',
+  "env -S 'FOO=1 printenv'",
+  'env -S "-i printenv"',
+  'env -iS printenv',
+  'env --split-string=printenv',
+  'env -S "printenv GITHUB_TOKEN"',
+  'env -S ""',
+  'env -S "FOO=1"',
+  'env printenv',
+  'env FOO=1 printenv',
   'printenv CLAUDE_CODE_MESSAGING_TOKEN',
   'printenv GITHUB_TOKEN',
   'printenv API_KEY',
@@ -117,6 +130,13 @@ const DENY_PS = [
   'if ($true) { gci env: }',
 ];
 const ALLOW_BASH = [
+  // env -S STRING: the string is split into the words it stands for; a benign command stays allowed
+  'env -S "ls -l"',
+  'env -S "FOO=1 ls"',
+  "env -S 'node script.js'",
+  'env --split-string="echo hi"',
+  'env -S "printenv HOME"',
+  'env -S "printenv PATH"',
   'env | cut -d= -f1',
   'env | cut -d= -f1 | sort',
   "env | cut -d '=' -f 1",

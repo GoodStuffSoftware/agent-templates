@@ -161,15 +161,27 @@ function classify(cmd, shell) {
   }
 
   if (prog === 'env') {
+    // `env -S STRING` splits STRING into words (also -SSTRING, -iS STRING, --split-string=STRING): those words are options,
+    // NAME=value words or the command, as if written out. A command that follows is judged as that command.
+    const ws = rest.slice();
     let j = 0;
-    while (j < args.length) {
-      const a = args[j];
+    while (j < ws.length) {
+      const a = ws[j].t;
       if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) { j++; continue; }
       if (a === '--') { j++; break; }
-      if (a.length > 1 && a[0] === '-') { j += /^-(u|C|S|-unset|-chdir)$/.test(a) ? 2 : 1; continue; }
+      const sm = /^--split-string(?:=([\s\S]*))?$/.exec(a) || /^-[i0v]*S([\s\S]*)$/.exec(a);
+      if (sm) {
+        const v = sm[1] !== undefined && sm[1] !== '' ? sm[1] : (ws[j + 1] ? ws[j + 1].t : '');
+        const used = sm[1] !== undefined && sm[1] !== '' ? 1 : 2;
+        const toks = v.trim().split(/\s+/).filter(Boolean).map((t) => ({ t, q: false }));
+        ws.splice(j, used, ...toks);
+        continue;
+      }
+      if (a.length > 1 && a[0] === '-') { j += /^-(u|C|-unset|-chdir)$/.test(a) ? 2 : 1; continue; }
       break;
     }
-    return j >= args.length ? 'dump' : null;
+    if (j >= ws.length) return 'dump';
+    return classify({ ...cmd, words: ws.slice(j) }, shell);
   }
   if (prog === 'printenv') {
     const names = args.filter((a) => a[0] !== '-');
