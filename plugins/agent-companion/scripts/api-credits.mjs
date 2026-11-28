@@ -11,6 +11,7 @@
 //   node api-credits.mjs record-fallback <review id> [--reason <r>]  marks a review as redone on the plan (the id api-review.mjs printed)
 //   node api-credits.mjs reviews [--since <ISO date>] [--until <ISO date>]  real reviews only (no probe or measure rows): count, spend, median, stopped or fallen back
 //   node api-credits.mjs summary                        one line: "API credits: reviews $X of the review share of the budget, cycle day N"
+//   node api-credits.mjs clear [<category>|all] [--target <name>]  re-open a tripped workspace (a category) or every trip and the lane breaker (all)
 //   node api-credits.mjs probe                         one tiny haiku Messages call on the key; reports tokens and dollar cost, books it
 //
 // Categories: review, overflow, rater, workers (API worker runs, scripts/api-worker.mjs). Any error, a missing key or an unreadable ledger
@@ -18,7 +19,7 @@
 // options (see README "API credits"). Exit codes: 0 ok, 2 bad usage, 1 probe failed.
 
 import { isMain } from './lib/is-main.mjs';
-import { CATEGORIES, TargetError, namedTargets, resolveTargets, targetLines, decide, record, recordSpend, recordFallback, reviewStats, reviewSummaryLine, reviewShareLines, status, summaryLine, billingStatusLines } from './lib/api-credits.mjs';
+import { CATEGORIES, TargetError, namedTargets, resolveTargets, targetLines, decide, record, recordSpend, clearTrips, recordFallback, reviewStats, reviewSummaryLine, reviewShareLines, status, summaryLine, billingStatusLines } from './lib/api-credits.mjs';
 import { creditsView, creditsLines, readAnchor, readAnchors, writeAnchor } from './lib/api-credits.mjs';
 import { runApi, reviewLimitsLine } from './lib/api-run.mjs';
 import { getBilling, getTargetOrgs, loadSpendConfig } from './lib/api-spend.mjs';
@@ -83,12 +84,25 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
     const bi = rest.indexOf('--already-booked');
     const already = bi >= 0 ? Number(rest[bi + 1]) : 0;
     if (bi >= 0 && !(already >= 0)) { out('--already-booked needs a non-negative number'); return 2; }
-    const drop = new Set([...(ki >= 0 ? [ki, ki + 1] : []), ...(bi >= 0 ? [bi, bi + 1] : [])]);
+    // 0.31.82: --failed books the run without counting it as a success (a failed or stopped run never re-opens a tripped workspace);
+    // --started-at <ISO> keeps a trip newer than the run's start in place.
+    const fi = rest.indexOf('--failed');
+    const si = rest.indexOf('--started-at');
+    const startedAt = si >= 0 ? Date.parse(rest[si + 1]) : null;
+    if (si >= 0 && !Number.isFinite(startedAt)) { out('--started-at needs an ISO date'); return 2; }
+    const drop = new Set([...(ki >= 0 ? [ki, ki + 1] : []), ...(bi >= 0 ? [bi, bi + 1] : []), ...(fi >= 0 ? [fi] : []), ...(si >= 0 ? [si, si + 1] : [])]);
     const rr = rest.filter((_, i) => !drop.has(i));
     if (!CATEGORIES.includes(rr[0]) || rr[1] === undefined) { out('usage: api-credits.mjs record <review|overflow|rater|workers> <usd> <meta> --api-key-source ANTHROPIC_API_KEY'); return 2; }
     const tgt = targetArg === null ? null : String(targetArg).toLowerCase();
     if (tgt !== null && !(cfg.targets || { primary: 1 })[tgt]) { out(`unknown target "${String(targetArg).slice(0, 40)}" (known: ${Object.keys(cfg.targets || { primary: 1 }).join(', ')})`); return 2; }
-    try { const r = record(rr[0], rr[1], rr.slice(2).join(' '), { now, cfg, apiKeySource, target: tgt, alreadyBooked: already }); out(`recorded; ${rr[0]} total $${r.spent.toFixed(2)} in ${r.n} item(s)`); return 0; } catch (e) { out(`record failed: ${e.message}`); return 2; }
+    try { const r = record(rr[0], rr[1], rr.slice(2).join(' '), { now, cfg, apiKeySource, target: tgt, alreadyBooked: already, success: fi < 0, startedAt }); out(`recorded; ${rr[0]} total $${r.spent.toFixed(2)} in ${r.n} item(s)`); return 0; } catch (e) { out(`record failed: ${e.message}`); return 2; }
+  }
+  if (cmd === 'clear') {
+    const what = rest[0] || 'all';
+    if (what !== 'all' && !CATEGORIES.includes(what)) { out('usage: api-credits.mjs clear [<review|overflow|rater|workers>|all] [--target <name>]  (a category re-opens its workspace; all re-opens every tripped workspace and the lane breaker)'); return 2; }
+    const tgt = targetArg === null ? null : String(targetArg).toLowerCase();
+    if (tgt !== null && !(cfg.targets || { primary: 1 })[tgt]) { out(`unknown target "${String(targetArg).slice(0, 40)}" (known: ${Object.keys(cfg.targets || { primary: 1 }).join(', ')})`); return 2; }
+    try { const r = clearTrips(what === 'all' ? null : what, { now, cfg, target: tgt, all: what === 'all' }); out(r.length ? `cleared: ${r.join(', ')}` : 'nothing was tripped there'); return 0; } catch (e) { out(`clear failed: ${e.message}`); return 2; }
   }
   if (cmd === 'spend') {
     if (!CATEGORIES.includes(rest[0]) || !(Number(rest[1]) > 0)) { out('usage: api-credits.mjs spend <review|overflow|rater|workers> <usd> [--target <name>]'); return 2; }
@@ -133,13 +147,13 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
     });
     if (r.ok) {
       const tin = r.tokens.input + r.tokens.cacheRead + r.tokens.cacheWrite;
-      out(`probe ok: HTTP 200 from the Messages API, ${r.model}, ${tin} tokens in, ${r.tokens.output} out, cost $${r.usd.toFixed(5)} (usage x list price), answered "${r.text.trim().slice(0, 40)}". Compare with the Console credit balance; a successful probe also clears a tripped breaker.`);
+      out(`probe ok: HTTP 200 from the Messages API, ${r.model}, ${tin} tokens in, ${r.tokens.output} out, cost $${r.usd.toFixed(5)} (usage x list price), answered "${r.text.trim().slice(0, 40)}". Compare with the Console credit balance; a successful probe clears the tripped review workspace and the lane breaker; another category re-opens on its own successful run or with 'clear <category>'.`);
       return 0;
     }
     out(r.unavailable ? `API review unavailable: ${r.reason}` : `probe failed: ${r.reason}`);
     return 1;
   }
-  out('usage: api-credits.mjs decide <category> | record <category> <usd> <meta> --api-key-source ANTHROPIC_API_KEY | record-fallback <review id> [--reason <r>] | reviews [--since <date>] [--until <date>] | status | credits [--json] | credits anchor <usd> [--date <ISO>] | summary | probe');
+  out('usage: api-credits.mjs decide <category> | record <category> <usd> <meta> --api-key-source ANTHROPIC_API_KEY | clear [<category>|all] | record-fallback <review id> [--reason <r>] | reviews [--since <date>] [--until <date>] | status | credits [--json] | credits anchor <usd> [--date <ISO>] | summary | probe');
   return 2;
 }
 

@@ -88,7 +88,8 @@ for (const [name, resp, primaryCalls] of [['a spend-limit 400', SPEND400, 1], ['
       const l = t.ledger();
       assert.equal(l.spent.review || 0, 0, 'nothing booked on the primary lane');
       assert.ok(l.lanes.a.spent.review > 0, 'booked on a');
-      if (resp !== CREDIT) assert.ok(l.tripped, 'a wall trips the primary lane at once (credit exhausted counts toward the two-in-a-row breaker)');
+      if (resp === SPEND400) assert.ok(l.wsTrips && Object.values(l.wsTrips).length === 1 && Object.values(l.wsTrips)[0].category === 'review' && !l.tripped, 'a workspace limit trips only the review workspace on the primary lane');
+      else if (resp !== CREDIT) assert.ok(l.tripped, 'a wall trips the primary lane at once (credit exhausted counts toward the two-in-a-row breaker)');
       assert.equal(l.entries.filter((e) => e.target === 'a' && e.usd > 0).length, 1, 'the booked entry carries its target');
       if (resp !== CREDIT) assert.equal(decide('review', { cfg: CFG_LIST, env: ENV, target: 'primary' }).target, 'a');
     } finally { t.fx.cleanup(); }
@@ -275,6 +276,6 @@ test('credit mode with an anchored balance: a real spend-limit 400 is the unavai
     assert.match(r.out, /^API review unavailable/);
     const d = decide('review', { cfg, env: ENV });
     assert.equal(d.decision, 'plan');
-    assert.match(d.reason, /API runs failed/);
+    assert.match(d.reason, /workspace hit its limit/);
   } finally { t.fx.cleanup(); }
 });

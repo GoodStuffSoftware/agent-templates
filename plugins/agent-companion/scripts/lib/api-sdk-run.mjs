@@ -58,7 +58,7 @@ import { loadConfig, resolveKey, record, recordFailure, recordSpend, targetOf, P
 import { spawnSyncHidden } from './proc.mjs';
 import { buildUserGuards } from './api-sdk-guards.mjs';
 import {
-  validKeyShape, scrub, resolveModel, isUnavailable, isSpendLimit, isCreditExhausted, isWorkspaceMissing, hasVerdict, WORKSPACE_ENV, WORKSPACE_HINT, workspaceHint,
+  validKeyShape, scrub, resolveModel, isUnavailable, isSpendLimit, isWorkspaceLimit, isCreditExhausted, isWorkspaceMissing, hasVerdict, WORKSPACE_ENV, WORKSPACE_HINT, workspaceHint,
   SLOW_REVIEW_MS, HUNG_MS, SOFT_USD, DEFAULT_HARD_USD, slowNote, softUsdNote, logSlowReview,
 } from './api-run.mjs';
 
@@ -277,8 +277,8 @@ export async function runApiSdk({
       });
     } catch (e) { ledgerFailed(`$${(usd - booked).toFixed(4)} not recorded`, e); }
   };
-  const noteFailure = (reason, hard = false) => {
-    try { recordFailure(reason, { cfg, now, hard, target: tn }); } catch (e) { ledgerFailed('the failure count was not recorded', e); }
+  const noteFailure = (reason, hard = false, workspace = false) => {
+    try { recordFailure(reason, { cfg, now, hard, target: tn, category, workspace }); } catch (e) { ledgerFailed('the failure count was not recorded', e); }
   };
   const fail = (unavailable, reason, capped = false) => {
     const r = scrub(reason, key).slice(0, 200);
@@ -432,7 +432,7 @@ export async function runApiSdk({
       const errs = Array.isArray(result.errors) ? result.errors.join('; ') : '';
       const why = scrub(errs || (result.subtype === 'success' ? text : '') || `${result.subtype}${lastAssistantError ? ` (${lastAssistantError})` : ''}`, key).replace(/\s+/g, ' ').trim();
       if (isWorkspaceMissing({ text: why })) { noteFailure(workspaceHint(tn)); return fail(true, workspaceHint(tn)); }
-      if (isSpendLimit({ status: 400, text: why })) { const r = `workspace limit: ${why}`.slice(0, 200); noteFailure(r, true); return fail(true, r, true); }
+      if (isSpendLimit({ status: 400, text: why })) { const wsl = isWorkspaceLimit({ status: 400, text: why }); const r = `${wsl ? 'workspace limit' : 'spend limit'}: ${why}`.slice(0, 200); noteFailure(r, true, wsl); return fail(true, r, true); }
       if (/enforced_spend_limit_reached/.test(why)) { const r = `org spend cap: ${why}`.slice(0, 200); noteFailure(r, true); return fail(true, r, true); }
       if ((lastAssistantError && AUTH_ERRORS.has(lastAssistantError)) || isUnavailable({ text: why })) { const r = `SDK: ${why}`.slice(0, 200); noteFailure(r); return fail(true, r, lastAssistantError === 'billing_error' || isCreditExhausted({ text: why })); }
       return fail(false, `SDK: ${why}`.slice(0, 200));

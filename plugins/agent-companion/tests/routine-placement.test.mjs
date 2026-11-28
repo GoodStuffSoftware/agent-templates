@@ -134,3 +134,62 @@ test('registered in hooks.json with a matcher for both tools, and declared in pl
   const o = pj.userConfig ? pj.userConfig.routine_placement_note : null;
   assert.equal(o && o.default, true);
 });
+
+// Worktree guard: create_scheduled_task from a .claude/worktrees/ cwd is denied.
+const GUARD_OPT = 'CLAUDE_PLUGIN_OPTION_SCHEDULED_TASK_WORKTREE_GUARD';
+const denied = (r) => r.json && r.json.hookSpecificOutput && r.json.hookSpecificOutput.permissionDecision === 'deny';
+
+test('worktree guard: a worktree cwd is denied (both separators, mixed case)', () => {
+  const fx = makeFixture();
+  try {
+    for (const cwd of [
+      'C:/dev/repo/.claude/worktrees/agent-1',
+      'C:\\dev\\repo\\.claude\\worktrees\\agent-1',
+      'C:\\Dev\\Repo\\.CLAUDE\\Worktrees\\agent-1\\sub',
+      '/srv/repo/.claude/worktrees/x',
+    ]) {
+      const r = runHook(HOOK, { tool_name: CREATE, tool_input: { prompt: 'x' }, cwd });
+      assert.equal(r.status, 0);
+      assert.ok(denied(r), cwd);
+      assert.ok(r.json.hookSpecificOutput.permissionDecisionReason.includes('worktree'));
+    }
+  } finally { fx.cleanup(); }
+});
+
+test('worktree guard: a stable cwd passes, a lookalike name passes', () => {
+  const fx = makeFixture();
+  try {
+    for (const cwd of ['C:/dev/repo', 'C:\\dev\\repo\\.claude', 'C:/dev/repo/.claude/worktrees-old/x', 'C:/dev/repo/claude/worktrees/x']) {
+      const r = runHook(HOOK, { tool_name: CREATE, tool_input: { prompt: 'x' }, cwd });
+      assert.equal(r.status, 0);
+      assert.ok(!denied(r), cwd);
+    }
+  } finally { fx.cleanup(); }
+});
+
+test('worktree guard: option off lets the call pass', () => {
+  const fx = makeFixture();
+  try {
+    const r = runHook(HOOK, { tool_name: CREATE, tool_input: { prompt: 'x' }, cwd: 'C:/dev/repo/.claude/worktrees/a' }, { env: { [GUARD_OPT]: 'false' } });
+    assert.equal(r.status, 0);
+    assert.ok(!denied(r));
+  } finally { fx.cleanup(); }
+});
+
+test('worktree guard: update and other tools are unaffected', () => {
+  const fx = makeFixture();
+  try {
+    const cwd = 'C:/dev/repo/.claude/worktrees/a';
+    const u = runHook(HOOK, { tool_name: UPDATE, tool_input: { taskId: 't', prompt: 'x' }, cwd });
+    assert.ok(!denied(u));
+    const o = runHook(HOOK, { tool_name: 'mcp__scheduled-tasks__list_scheduled_tasks', tool_input: {}, cwd });
+    assert.ok(!denied(o));
+    const b = runHook(HOOK, { tool_name: 'Bash', tool_input: { command: 'ls' }, cwd });
+    assert.ok(!denied(b));
+  } finally { fx.cleanup(); }
+});
+
+test('worktree guard: option is declared, default on', () => {
+  const pj = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8'));
+  assert.equal(pj.userConfig.scheduled_task_worktree_guard.default, true);
+});

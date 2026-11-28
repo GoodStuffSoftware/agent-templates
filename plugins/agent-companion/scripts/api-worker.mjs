@@ -30,7 +30,7 @@ import { spawnSyncHidden } from './lib/proc.mjs';
 import { priceUsage } from './lib/pricing.mjs';
 import { opt, stateFile, REVIEWER_SESSION_ENV } from '../hooks/lib/context.mjs';
 import { loadConfig, resolveKey, resolveTargets, targetOf, recordFailure, TargetError, PRIMARY } from './lib/api-credits.mjs';
-import { validKeyShape, scrub, resolveModel, isCapFailure, isEnforcedSpendCap } from './lib/api-run.mjs';
+import { validKeyShape, scrub, resolveModel, isCapFailure, isEnforcedSpendCap, isWorkspaceLimit } from './lib/api-run.mjs';
 import { parseCommands, baseName } from '../hooks/lib/process-kill-guard.mjs';
 import { envDumpHits } from '../hooks/lib/env-dump-guard.mjs';
 import { accessReason, bashPathReason, normDirs, validateAllowDir, normPath, expandHome, staticDir, claudeDir, isUnder, denyNameReason, WRITE_BLOCKED } from './lib/api-worker-paths.mjs';
@@ -352,8 +352,8 @@ export function cliCredits(baseEnv = process.env, workspaceId = '') {
       return { decision, reason: why.join(' '), ...(t ? { target: t[1] } : {}) };
     },
     // alreadyBooked: the sum already booked turn by turn with spend(); the entry carries the whole run, the lane total only the rest.
-    record: (category, usd, meta, target = null, alreadyBooked = 0) => {
-      const [first] = call(['record', category, String(usd), meta, '--api-key-source', 'ANTHROPIC_API_KEY', ...(alreadyBooked > 0 ? ['--already-booked', String(alreadyBooked)] : []), ...(target && target !== PRIMARY ? ['--target', target] : [])]);
+    record: (category, usd, meta, target = null, alreadyBooked = 0, { success = true, startedAt = null } = {}) => {
+      const [first] = call(['record', category, String(usd), meta, '--api-key-source', 'ANTHROPIC_API_KEY', ...(alreadyBooked > 0 ? ['--already-booked', String(alreadyBooked)] : []), ...(success ? [] : ['--failed']), ...(startedAt ? ['--started-at', new Date(startedAt).toISOString()] : []), ...(target && target !== PRIMARY ? ['--target', target] : [])]);
       if (!/^recorded/.test(first || '')) throw new Error(String(first || 'no answer').slice(0, 80));
     },
     // One paid turn, booked as it happens so a run that is killed partway still leaves its cost in the ledger.
@@ -481,7 +481,7 @@ export async function runWorker({
 
     const seen = new Map();
     let usd = 0; let turns = 0; let lastText = ''; let result = null; let apiKeySource = null; let authFailed = false;
-    let booked = 0; let loopError = null; let spendNote = '';
+    const runStartedAt = Date.now(); let booked = 0; let loopError = null; let spendNote = '';
     // 0.31.81: spend is booked turn by turn (as lib/api-sdk-run.mjs does), so an exception or a kill partway keeps its cost in the ledger.
     // A credits object without spend() (an older stub) books once at the end, as before.
     const bookTurn = (delta) => {
@@ -550,7 +550,7 @@ ${prompt}` : prompt, options });
     let isBooked = false;
     let bookNote = spendNote;
     if (usd > 0 || booked > 0) {
-      try { cr.record(CATEGORY, usd, `${meta} ${basename(resolve(cwd))}`.trim(), named ? tgt : null, booked); isBooked = true; } catch (e) { bookNote += ` (booking failed: ${String((e && e.message) || e).slice(0, 80)})`; isBooked = booked > 0; }
+      try { cr.record(CATEGORY, usd, `${meta} ${basename(resolve(cwd))}`.trim(), named ? tgt : null, booked, { success: !loopError && !abortReason && !!result && result.subtype === 'success' && !result.is_error, startedAt: runStartedAt }); isBooked = true; } catch (e) { bookNote += ` (booking failed: ${String((e && e.message) || e).slice(0, 80)})`; isBooked = booked > 0; }
     }
     const base = { usd, turns, apiKeySource, booked: isBooked, denied: state.denied, model: m.id };
     if (loopError) return out('failed', { ...base, text: lastText, reason: `the SDK run threw: ${String((loopError && loopError.message) || loopError).slice(0, 160)}${bookNote}` });
@@ -565,7 +565,7 @@ ${prompt}` : prompt, options });
     const why = `${errs} ${text}`;
     const capped = status === 'failed' && !(usd > 0) && (isCapFailure({ status: 400, text: why, raw: why }) || isEnforcedSpendCap({ status: 429, raw: why }));
     // Only with named targets in play (a named lane, or a list with a later target to fail over to): with the options unset nothing is tripped, as 0.31.71.
-    if (capped && (named || chain.length > 1)) { try { recordFailure(`worker run capped: ${why.replace(/\s+/g, ' ').slice(0, 80)}`, { cfg, hard: true, target: named ? tgt : null }); } catch { /* the loop still moves on */ } }
+    if (capped && (named || chain.length > 1)) { try { recordFailure(`worker run capped: ${why.replace(/\s+/g, ' ').slice(0, 80)}`, { cfg, hard: true, target: named ? tgt : null, category: CATEGORY, workspace: isWorkspaceLimit({ status: 400, text: why }) }); } catch { /* the loop still moves on */ } }
     return out(status, { ...base, text, ...(capped ? { capped: true } : {}), reason: `${result.subtype}${errs ? `: ${errs}` : ''}${bookNote}` });
     };
     // The first target (primary only with the options unset); a capped run goes to the next target the governor still answers api for. Past the last, the refusal is the plan, as today.

@@ -500,6 +500,40 @@ export function decide(category, { now = Date.now(), cfg = loadConfig(), path = 
 
 // A named target's lane in the cycle (the primary lane is the cycle's top level, so existing ledgers read unchanged).
 export const laneOf = (c, name) => (!name || name === PRIMARY ? c : ((c.lanes ||= {})[name] ||= { spent: {}, n: {}, fails: 0, tripped: null }));
+
+// 0.31.82: a workspace-limit rejection trips only the workspace of the category that hit it (lane.wsTrips[<workspace>]); any other hard
+// failure trips the whole lane (lane.tripped, scope 'target'). The workspace key is the category's workspace NAME (never an id).
+// LEGACY (before 0.31.82): a lane-level trip with no `scope` whose reason starts "workspace limit:" is a workspace trip that was
+// recorded for the whole target. On the PRIMARY lane it no longer blocks a category whose workspace carries a "!" (hard) limit: that
+// category is gated on its own workspace's billed spend (spendView), and a wrong guess costs one rejected request, which re-trips the
+// right workspace. A plain limit is advisory in credit mode, so a category whose workspace has no "!" limit has no such gate and the
+// legacy trip still blocks it (`clear` re-opens it). Named targets never take the exemption: their lanes have no category-workspace
+// map, so a legacy trip blocks the whole lane. Every other legacy trip (org cap, credit, key, anything else, and a trip written on
+// the fetch path as "HTTP 400: ..." or by the worker as "worker run capped: ...") blocks the whole target.
+// Known limit: categories mapped to one wrkspc_ id (not a name) do not share a trip, because the trip key is the category's
+// workspace name and an id maps to the category name; each of them wastes one rejected request before it trips.
+const wsNameOf = (cfg, category) => { const r = String(((cfg && cfg.categoryWorkspaces) || {})[category] || ''); return r && !/^wrkspc_/.test(r) ? r : category; };
+const wsKeyOf = (cfg, category) => wsNameOf(cfg, category).toLowerCase();
+export const isLegacyWorkspaceTrip = (t) => !!t && !t.scope && /^workspace limit:/i.test(String(t.reason || ''));
+// A legacy workspace trip does not block `category` on the primary lane when its workspace has a "!" limit.
+const legacyExempt = (cfg, category) => { const ref = ((cfg && cfg.categoryWorkspaces) || {})[category]; return !!ref && limitHardFor(cfg, ref, ref, [category]); };
+// The trip that blocks `category` on lane L (primary: the primary lane), or null.
+function blockingTrip(L, cfg, category, primary = false) {
+  const w = (L.wsTrips || {})[wsKeyOf(cfg, category)];
+  if (w) return { kind: 'workspace', ...w };
+  if (L.tripped && !(primary && isLegacyWorkspaceTrip(L.tripped) && legacyExempt(cfg, category))) return { kind: 'target', ...L.tripped };
+  return null;
+}
+const tripPlan = (L, trip, category) => (trip.kind === 'workspace'
+  ? { api: false, reason: `the ${trip.workspace} workspace hit its limit this cycle (${trip.reason}); ${category} stays on the plan until the cycle ends, a successful ${category} run, or \`api-credits.mjs clear ${category}\`` }
+  : { api: false, reason: `API runs failed ${L.fails} ${L.fails === 1 ? 'time' : 'times'} in a row this cycle (${trip.reason}); plan until the cycle ends or a probe succeeds` });
+// Breaker text for status lines.
+function breakerParts(L, primary = false) {
+  const out = [];
+  if (L.tripped) out.push(primary && isLegacyWorkspaceTrip(L.tripped) ? `legacy workspace-limit trip ${L.tripped.at} (does not block a category whose workspace has a "!" limit on the primary; blocks the rest; clear re-opens): ${L.tripped.reason}` : `BREAKER TRIPPED ${L.tripped.at}: ${L.tripped.reason}`);
+  for (const w of Object.values(L.wsTrips || {})) out.push(`WORKSPACE TRIPPED ${w.workspace} (${w.category}) ${w.at}: ${w.reason}; re-opens on a successful ${w.category} run or \`clear ${w.category}\``);
+  return out;
+}
 export const entriesOf = (entries, name) => (entries || []).filter((e) => (e.target || PRIMARY) === (name || PRIMARY));
 
 // The primary lane: the governor as it was before targets (billing snapshot, pace, reserve, workspace limit, breaker).
@@ -519,7 +553,7 @@ function creditGate({ cfg, anchor, snap, entries, avg, label }) {
 
 function evalPrimary(category, { cfg, c, cy, billing, now, anchor = null, led = null }) {
   const plan = (reason) => ({ api: false, reason });
-  if (c.tripped) return plan(`API runs failed ${c.fails} ${c.fails === 1 ? 'time' : 'times'} in a row this cycle (${c.tripped.reason}); plan until the cycle ends or a probe succeeds`);
+  { const trip = blockingTrip(c, cfg, category, true); if (trip) return tripPlan(c, trip, category); }
   const sh = cfg.shares;
   const view = spendView(billing, category, { cfg, cy, entries: entriesOf(c.entries, PRIMARY), now });
   const tag = view.verified ? '' : ` (${BOOKED_ONLY})`;
@@ -551,7 +585,7 @@ function evalPrimary(category, { cfg, c, cy, billing, now, anchor = null, led = 
 // is for the runs the earlier targets could not take). No budget set: only its breaker and the provider's own limits bound it.
 function evalNamed(category, t, { c, cfg = {}, led = null, anchor = null, snap = null }) {
   const L = laneOf(c, t.name);
-  if (L.tripped) return { api: false, reason: `API runs failed ${L.fails} ${L.fails === 1 ? 'time' : 'times'} in a row this cycle (${L.tripped.reason}); plan until the cycle ends or a probe succeeds` };
+  { const trip = blockingTrip(L, cfg, category); if (trip) return tripPlan(L, trip, category); }
   const total = sum(L.spent);
   const spent = L.spent[category] || 0;
   if (creditMode(cfg, anchor)) {
@@ -618,7 +652,7 @@ export function rejectsInCycle({ now = Date.now(), cfg = loadConfig(), path = le
   return n;
 }
 
-export function record(category, usd, meta = '', { now = Date.now(), cfg = loadConfig(), path = ledgerPath(), success = true, detail = null, alreadyBooked = 0, count = true, id = null, apiKeySource = null, target = null } = {}) {
+export function record(category, usd, meta = '', { now = Date.now(), cfg = loadConfig(), path = ledgerPath(), success = true, detail = null, alreadyBooked = 0, count = true, id = null, apiKeySource = null, target = null, startedAt = null } = {}) {
   if (!CATEGORIES.includes(category)) throw new Error(`unknown category "${category}"`);
   if (apiKeySource !== REQUIRED_API_KEY_SOURCE) {
     const reason = apiKeySource ? `api key source "${String(apiKeySource).slice(0, 40)}" is not ${REQUIRED_API_KEY_SOURCE}` : 'no api key source: the record carries no proof that the run billed the API key';
@@ -638,7 +672,31 @@ export function record(category, usd, meta = '', { now = Date.now(), cfg = loadC
     });
     if (c.entries.length > MAX_ENTRIES) c.entries.splice(0, c.entries.length - MAX_ENTRIES);
     if (success && category !== 'workers') { L.fails = 0; L.tripped = null; }
+    // A run that worked proves the workspace takes work again, unless the trip is newer than the run's start: a run that began before
+    // the trip and ended after it proves nothing about the limit that tripped meanwhile.
+    if (success && L.wsTrips) {
+      const k = wsKeyOf(cfg, category);
+      const w = L.wsTrips[k];
+      const newer = w && Number.isFinite(startedAt) && Date.parse(w.at) > startedAt;
+      if (w && !newer) delete L.wsTrips[k];
+    }
     return { spent: L.spent[category], n: L.n[category] };
+  });
+}
+
+// Re-open tripped workspace lanes by hand. category: one category's workspace; null: every workspace trip on the lane. A legacy or
+// target-level trip on the lane is cleared too when `all` is true. Returns the workspaces re-opened.
+export function clearTrips(category = null, { now = Date.now(), cfg = loadConfig(), path = ledgerPath(), target = null, all = false } = {}) {
+  if (category && !CATEGORIES.includes(category)) throw new Error(`unknown category "${category}"`);
+  return mutate(now, cfg, path, (c) => {
+    const L = laneOf(c, target && target !== PRIMARY ? String(target) : null);
+    const cleared = [];
+    for (const [k, w] of Object.entries(L.wsTrips || {})) {
+      if (category && wsKeyOf(cfg, category) !== k) continue;
+      cleared.push(w.workspace || k); delete L.wsTrips[k];
+    }
+    if (all && L.tripped) { cleared.push('target'); L.tripped = null; L.fails = 0; }
+    return cleared;
   });
 }
 
@@ -701,12 +759,21 @@ export function reviewStats({ since = null, until = null, path = ledgerPath() } 
 
 // A billing or auth failure of an API run. Two in a row trip the breaker for the cycle; a hard
 // failure (the workspace spend limit) trips it at once, so nothing retries against a wall.
-export function recordFailure(reason, { now = Date.now(), cfg = loadConfig(), path = ledgerPath(), hard = false, target = null } = {}) {
+// 0.31.82: `workspace: true` (the workspace spend limit, HTTP 400) with a `category` trips only that category's workspace on the lane;
+// every other hard failure, and a workspace failure with no known category, trips the whole lane. The record names category and workspace.
+export function recordFailure(reason, { now = Date.now(), cfg = loadConfig(), path = ledgerPath(), hard = false, target = null, category = null, workspace = false } = {}) {
   return mutate(now, cfg, path, (c) => {
     const L = laneOf(c, target);
+    const at = new Date(now).toISOString();
+    const cat = category && CATEGORIES.includes(category) ? category : null;
+    // Named targets keep the whole-lane trip: a named target is its own key and org, and the category-workspace map describes the primary's workspaces.
+    if (hard && workspace && cat && (!target || target === PRIMARY)) {
+      (L.wsTrips ||= {})[wsKeyOf(cfg, cat)] = { at, reason: String(reason).slice(0, 120), category: cat, workspace: wsNameOf(cfg, cat) };
+      return { fails: L.fails || 0, tripped: true, scope: 'workspace' };
+    }
     L.fails = (L.fails || 0) + 1;
-    if (hard || L.fails >= TRIP_AFTER) L.tripped = { at: new Date(now).toISOString(), reason: String(reason).slice(0, 120) };
-    return { fails: L.fails, tripped: !!L.tripped };
+    if (hard || L.fails >= TRIP_AFTER) L.tripped = { at, reason: String(reason).slice(0, 120), scope: 'target', ...(cat ? { category: cat, workspace: wsNameOf(cfg, cat) } : {}) };
+    return { fails: L.fails, tripped: !!L.tripped, scope: 'target' };
   });
 }
 
@@ -731,8 +798,10 @@ export function status({ now = Date.now(), cfg = loadConfig(), path = ledgerPath
   if (!unreadable) lines.push(`real reviews this cycle: ${reviewSummaryLine(summarizeReviews(c.entries))}`);
   lines.push(`total spent $${total.toFixed(2)} of the plugin's own $${cfg.budget} budget (${cfg.budgetSource || 'api_credits_budget_usd'}; not an Anthropic cap, not credit); budget mode ${cfg.budgetMode || 'fixed'}${cfg.budgetMode === 'credit' ? `: an account with a balance anchor is gated on its remaining credit minus a $${Number.isFinite(cfg.reserveUsd) ? cfg.reserveUsd : DEFAULT_RESERVE_USD} reserve, not on this budget` : ''}; budget left $${(cfg.budget - total).toFixed(2)} (budget reserve $${((sh.reserve || 0) * cfg.budget).toFixed(2)})`);
   { const w = sharesWarning(sh); if (w) lines.push(w); }
-  if (c.tripped) lines.push(`BREAKER TRIPPED ${c.tripped.at}: ${c.tripped.reason}; decide answers plan until the cycle ends or a probe succeeds`);
-  else if (c.fails) lines.push(`${c.fails} billing/auth failure(s) in a row (trips at ${TRIP_AFTER})`);
+  if (c.tripped && !isLegacyWorkspaceTrip(c.tripped)) lines.push(`BREAKER TRIPPED ${c.tripped.at}: ${c.tripped.reason}; decide answers plan until the cycle ends, a successful run, or \`clear\` (a review probe clears it too)`);
+  for (const w of Object.values(c.wsTrips || {})) lines.push(`WORKSPACE TRIPPED ${w.workspace} (${w.category}) ${w.at}: ${w.reason}; ${w.category} answers plan on primary until the cycle ends, a successful ${w.category} run, or \`api-credits.mjs clear ${w.category}\` (\`probe\` runs as review, so it re-opens the review workspace only)`);
+  if (c.tripped && isLegacyWorkspaceTrip(c.tripped)) lines.push(`legacy workspace-limit trip ${c.tripped.at} (does not block a category whose workspace has a "!" limit; blocks the rest; \`clear\` re-opens): ${c.tripped.reason}`);
+  if (!c.tripped && c.fails) lines.push(`${c.fails} billing/auth failure(s) in a row (trips at ${TRIP_AFTER})`);
   // The primary lane's entries only (named targets are reported by targetLines); allEntries has every lane.
   return { text: lines.join('\n'), total, cycle: cy, ledger: { ...c, entries: entriesOf(c.entries, PRIMARY), allEntries: c.entries } };
 }
@@ -747,7 +816,8 @@ function laneLine(t, c) {
   const spent = sum(L.spent);
   const n = sum(L.n);
   const budget = t.name === PRIMARY ? null : t.budget;
-  const brk = L.tripped ? `BREAKER TRIPPED ${L.tripped.at}: ${L.tripped.reason}` : (L.fails ? `${L.fails} failure(s) in a row (trips at ${TRIP_AFTER})` : 'breaker ok');
+  const parts = breakerParts(L, t.name === PRIMARY);
+  const brk = parts.length ? parts.join('; ') : (L.fails ? `${L.fails} failure(s) in a row (trips at ${TRIP_AFTER})` : 'breaker ok');
   return `${t.name}: booked $${spent.toFixed(2)} in ${n} item(s)${budget ? ` of its $${budget} budget` : ''}; ${brk}`;
 }
 

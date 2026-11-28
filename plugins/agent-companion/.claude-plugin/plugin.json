@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.31.81",
+  "version": "0.31.82",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
     "name": "Good Stuff Software"
@@ -1042,6 +1042,12 @@
       "type": "boolean",
       "title": "Routine placement note",
       "description": "On the desktop scheduled-task create/update tools, add a short note on the folder effort pin, the start effort and the /ac recommend placement rule. Advisory only; never blocks.",
+      "default": true
+    },
+    "scheduled_task_worktree_guard": {
+      "type": "boolean",
+      "title": "Scheduled-task worktree guard",
+      "description": "Deny the desktop create_scheduled_task tool when the session's working folder is under a .claude/worktrees/ path. The app records the creating session's folder as the task's folder (the tool has no folder input), so the task, its plan run and its API fallback run break once the worktree is removed. Create the task from a session in a stable folder instead. Default on; off = no check. Part of hooks/routine-placement.mjs.",
       "default": true
     },
     "routine_pin_rule": {
