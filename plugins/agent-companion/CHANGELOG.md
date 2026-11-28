@@ -2,6 +2,10 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## Unreleased
+
+- **The API review result line names the target that ran and says when failover happened (scripts/api-review.mjs).** It now ends `..., $X, target primary)`; after a failover it reads `target <name> after <first> was capped (<reason>); failover is configured`, so a lead no longer takes the stderr failover note for a fault and asks the operator. The runner prompt already returns the line unchanged. docs/SELF-REVIEW.md, the generated self-review text (hooks/lib/self-review.mjs, agents/ac-sonnet-high.md) and the README "API targets" section now cover `API: target=<name>` and say failover across configured targets is normal.
+
 ## 0.31.80 — 2026-11-28
 
 - **A repeat worker wait whose text merely says "worktree" is rewritten, not refused (hooks/lib/worker-wait-rewrite.mjs).** `tailOwnsCommand` matched `/worktree/` anywhere (a `.claude/worktrees/...` path, a heredoc note), so bash-tail left the wait alone and poll-guard denied it (2 of 3 real Bash refusals in the first hours of 0.31.79). It now asks the worktree-remove decision itself, so only a `git worktree remove` bash-tail rewrites or denies stays owned.

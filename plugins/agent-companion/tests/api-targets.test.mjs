@@ -95,6 +95,21 @@ for (const [name, resp, primaryCalls] of [['a spend-limit 400', SPEND400, 1], ['
   });
 }
 
+test('result line: names the target that ran; after a failover it gives the reason and says failover is configured, on one line', async () => {
+  const t = rig();
+  try {
+    const plain = await t.run(keyed({}));
+    assert.equal(plain.code, 0, plain.out);
+    assert.match(plain.out, /\(review path: API credits, fetch, [^)]*, target primary\)$/);
+    assert.doesNotMatch(plain.out, /failover is configured/);
+    const over = await t.run(keyed({ [K0]: SPEND400 }));
+    assert.equal(over.code, 0, over.out);
+    const last = over.out.split('\n').pop();
+    assert.match(last, /^\(review path: API credits, fetch, .*, target a after primary was capped \(.+\); failover is configured\)$/);
+    assert.doesNotMatch(last, /regain access/);
+  } finally { t.fx.cleanup(); }
+});
+
 test('an ordinary 429 is retried and does not fail over', async () => {
   const t = rig();
   try {
