@@ -130,12 +130,15 @@ export function readAppFiles() {
 
 const matches = (rec, task) => !!rec && typeof rec === 'object' && (rec.id === task || (typeof rec.filePath === 'string' && basename(dirname(rec.filePath.replace(/\\/g, '/'))) === task));
 
-// What the app knows about one task: the schedule, the last plan run, the recorded limit skips (current account only).
+// What the app knows about one task: the schedule, the last plan run, the recorded limit skips. With a current account, only that account's
+// records count (it is the account that would run the task, and the one at its limit); a task that exists only under another account's
+// folder is "found: false, otherAccount: true". Without an account (none signed in) every record counts, as the check command needs.
 export function appFacts(files, task, account) {
-  const recs = [];
-  for (const f of files) for (const r of (Array.isArray(f.data && f.data.scheduledTasks) ? f.data.scheduledTasks : [])) if (matches(r, task)) recs.push({ rec: r, acct: f.acct, file: f.file });
-  const mine = account ? recs.filter((r) => r.acct === String(account).toLowerCase()) : [];
-  const primary = mine.find((r) => r.rec.cronExpression || r.rec.fireAt) || recs.find((r) => r.rec.cronExpression || r.rec.fireAt) || mine[0] || recs[0] || null;
+  const all = [];
+  for (const f of files) for (const r of (Array.isArray(f.data && f.data.scheduledTasks) ? f.data.scheduledTasks : [])) if (matches(r, task)) all.push({ rec: r, acct: f.acct, file: f.file });
+  const recs = account ? all.filter((r) => r.acct === String(account).toLowerCase()) : all;
+  const otherAccount = !!account && !recs.length && all.length > 0;
+  const primary = recs.find((r) => r.rec.cronExpression || r.rec.fireAt) || recs[0] || null;
   const runs = recs.map((r) => tms(r.rec.lastRunAt)).filter((v) => v !== null);
   const ids = new Set([task, ...recs.map((r) => r.rec.id).filter(Boolean)]);
   const skips = [];
@@ -146,7 +149,7 @@ export function appFacts(files, task, account) {
       for (const id of ids) for (const s of (Array.isArray(rs[id]) ? rs[id] : [])) if (s && s.reason === 'global_limit' && tms(s.at) !== null) skips.push(tms(s.at));
     }
   }
-  return { found: recs.length > 0, rec: primary && primary.rec, enabled: recs.length > 0 && recs.every((r) => r.rec.enabled !== false), lastRunAt: runs.length ? Math.max(...runs) : null, skips: skips.sort((a, b) => a - b) };
+  return { found: recs.length > 0, otherAccount, rec: primary && primary.rec, enabled: recs.length > 0 && recs.every((r) => r.rec.enabled !== false), lastRunAt: runs.length ? Math.max(...runs) : null, skips: skips.sort((a, b) => a - b) };
 }
 
 // --- the limit signal -----------------------------------------------------------------------------------------------------
@@ -202,9 +205,14 @@ export function needsReason(front, body) {
 const dirOf = (...p) => join(stateRootPath(), 'state', 'api-task', ...p);
 const claimPath = (task, slot) => dirOf('claims', `${task}@${slot}`);
 export const hasClaim = (task, slot) => existsSync(claimPath(task, slot));
+// 'ok' (claimed now), 'claimed' (the file exists: another run has the slot), or 'error:<code>' (the claim could not be written: not a claim).
 export function tryClaim(task, slot, now) {
-  try { mkdirSync(dirOf('claims'), { recursive: true }); writeFileSync(claimPath(task, slot), JSON.stringify({ t: new Date(now).toISOString(), pid: process.pid }), { flag: 'wx' }); return true; } catch { return false; }
+  const err = (e) => `error:${(e && e.code) || 'unknown'}`;
+  try { mkdirSync(dirOf('claims'), { recursive: true }); } catch (e) { return err(e); }
+  try { writeFileSync(claimPath(task, slot), JSON.stringify({ t: new Date(now).toISOString(), pid: process.pid }), { flag: 'wx' }); return 'ok'; } catch (e) { return e && e.code === 'EEXIST' ? 'claimed' : err(e); }
 }
+// Own-key lookup in the opt-in map: a task named "constructor" or "toString" is not opted in by inheritance.
+export const isOptedIn = (tasks, task) => Object.hasOwn(tasks, task);
 export function releaseClaim(task, slot) { try { unlinkSync(claimPath(task, slot)); } catch { /* gone already */ } }
 
 const RUNS = () => dirOf('runs.jsonl');
@@ -237,6 +245,7 @@ export function evaluate(task, entry, ctx) {
   const { now, set, force = false } = ctx;
   const out = (verdict, code, reason, extra = {}) => ({ task, verdict, code, reason, slot: null, signal: null, ...extra });
   const facts = appFacts(ctx.files, task, ctx.account);
+  if (facts.otherAccount) return out('refuse', 'other-account', "the task is only in another account's scheduled tasks; it runs from the signed-in account's folder only");
   if (!facts.found) return out('skip', 'no-schedule', "the task is not in the app's scheduled tasks");
   if (!facts.enabled) return out('skip', 'disabled', 'the task is disabled in the app');
   const rec = facts.rec || {};
@@ -300,7 +309,13 @@ export async function execute(task, entry, ev, ctx, { dry = false } = {}) {
   const row = { task, slot: ev.slot, model };
   if (!cwd) { if (!dry) logRun({ ...row, action: 'refuse', outcome: 'refused_cwd', reason: 'no working directory: the app has none for the task and the opt-in has no cwd' }, now); return { action: 'refuse', outcome: 'refused_cwd', reason: 'no working directory (set cwd in the api_task_fallback entry)', exit: 3 }; }
   if (dry) return { action: 'dry-run', outcome: 'would-run', reason: `would run on ${model}, cap $${maxUsd}${entry.allowPush ? ', push allowed' : ''}, cwd ${cwd}`, slot: ev.slot, model, maxUsd, exit: 0 };
-  if (!tryClaim(task, ev.slot, now)) return { action: 'skip', outcome: 'claimed', reason: 'the slot was claimed by another run', exit: 0 };
+  const claim = tryClaim(task, ev.slot, now);
+  if (claim === 'claimed') return { action: 'skip', outcome: 'claimed', reason: 'the slot was claimed by another run', exit: 0 };
+  if (claim !== 'ok') {
+    const reason = `the slot's claim could not be written (${claim.slice(6)}); not run`;
+    logRun({ ...row, action: 'skip', outcome: 'claim_error', reason }, now);
+    return { action: 'skip', outcome: 'claim_error', reason, exit: 4 };
+  }
   const run = ctx.runWorker || runWorker;
   let r;
   try {
@@ -314,7 +329,7 @@ export async function execute(task, entry, ev, ctx, { dry = false } = {}) {
   const notes = Array.isArray(r.notes) && r.notes.length ? ` [${r.notes.join('; ')}]` : '';
   logRun({ ...row, model: r.model || model, action: 'run', outcome: r.status, target: r.target || 'primary', usd, reason: `${r.reason || ''}${notes}` }, now);
   if (r.text) { try { mkdirSync(dirOf('results'), { recursive: true }); writeFileSync(dirOf('results', `${task}@${ev.slot}.txt`), r.text); } catch { /* the row stands */ } }
-  return { action: 'run', outcome: r.status, reason: `${r.reason || ''}${notes}`.trim(), usd, target: r.target || 'primary', model: r.model || model, exit: r.exit ?? (r.ok ? 0 : 4), slot: ev.slot };
+  return { action: 'run', outcome: r.status, reason: `${r.reason || ''}${notes}`.trim(), usd, target: r.target || 'primary', model: r.model || model, exit: r.exit ?? (r.ok ? 0 : 4), slot: ev.slot, ...(r.signaled ? { signaled: true } : {}) };
 }
 
 export function context({ now = Date.now(), force = false, env = process.env, runWorker: rw = null, workerInject = null } = {}) {
@@ -338,6 +353,14 @@ export async function sweep(ctx, { dry = false } = {}) {
     if (ev.verdict === 'refuse') { if (!dry) logRun({ task, slot: ev.slot, action: 'refuse', outcome: `refused_${ev.code}`, reason: ev.reason }, ctx.now); results.push({ task, ...ev, action: 'refuse', outcome: `refused_${ev.code}` }); continue; }
     const ex = await execute(task, tasks[task], ev, ctx, { dry });
     results.push({ task, ...ev, ...ex, body: undefined, rec: undefined, front: undefined });
+    // A run stopped by SIGINT/SIGTERM/SIGHUP/SIGBREAK: the worker's listener replaced Node's default exit, so the sweep itself stops here,
+    // starts no further task, records why and lets the caller exit non-zero.
+    if (ex.signaled) {
+      const rest = names.slice(names.indexOf(task) + 1);
+      const reason = `the sweep was stopped by a signal during ${task}; ${rest.length ? `not started: ${rest.join(', ')}` : 'no task was left'}`;
+      if (!dry) logRun({ task, slot: ev.slot, action: 'stop', outcome: 'stopped_signal', reason }, ctx.now);
+      return { errors, results, optedIn: names.length, limit: ctx.limit, stopped: 'signal', stoppedReason: reason };
+    }
   }
   return { errors, results, optedIn: names.length, limit: ctx.limit };
 }

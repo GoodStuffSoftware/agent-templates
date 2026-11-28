@@ -10,7 +10,7 @@
 // option value, 3 refused, 4 a run failed (the codes of api-worker.mjs). `--now <ISO time>` is a test seam.
 
 import { isMain } from './lib/is-main.mjs';
-import { parseOptIn, context, sweep, evaluate, execute, statusOf, checkTask } from './lib/api-task.mjs';
+import { parseOptIn, context, sweep, evaluate, execute, statusOf, checkTask, isOptedIn } from './lib/api-task.mjs';
 
 const USAGE = 'usage: api-task.mjs sweep [--dry-run] | run <task> [--dry-run] | status [--json] | check <task>';
 const iso = (ms) => (ms === null || ms === undefined ? '-' : new Date(ms).toISOString());
@@ -45,17 +45,18 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
     const s = await sweep(ctx, { dry });
     for (const e of s.errors) out(`option problem: ${e}`);
     const acted = s.results.filter((r) => r.verdict !== 'skip');
-    if (!acted.length) { out(`api-task sweep: nothing to do (${s.optedIn} task${s.optedIn === 1 ? '' : 's'} opted in)`); return 0; }
+    if (!acted.length && !s.stopped) { out(`api-task sweep: nothing to do (${s.optedIn} task${s.optedIn === 1 ? '' : 's'} opted in)`); return 0; }
     let code = 0;
     for (const r of acted) {
       out(`${r.task}: ${r.action || r.verdict}${r.outcome ? ` ${r.outcome}` : ''}${r.usd ? ` $${r.usd.toFixed(4)}` : ''}${r.target ? ` on ${r.target}` : ''}; ${r.reason}`.slice(0, 300));
       if (r.exit === 4) code = 4;
     }
+    if (s.stopped) { out(`api-task sweep: ${s.stoppedReason}`); return 4; }
     return code;
   }
 
   // run <task>
-  if (!tasks[task]) { out(`${task}: not opted in (add it to the api_task_fallback option)${errors.length ? `; ${errors.join('; ')}` : ''}`); return 3; }
+  if (!isOptedIn(tasks, task)) { out(`${task}: not opted in (add it to the api_task_fallback option)${errors.length ? `; ${errors.join('; ')}` : ''}`); return 3; }
   const ev = evaluate(task, tasks[task], { ...ctx, force: true });
   if (ev.verdict !== 'run') { out(`${task}: ${ev.verdict === 'refuse' ? 'refused' : 'not run'}: ${ev.reason}`); return ev.verdict === 'refuse' ? 3 : 0; }
   const r = await execute(task, tasks[task], ev, ctx, { dry });

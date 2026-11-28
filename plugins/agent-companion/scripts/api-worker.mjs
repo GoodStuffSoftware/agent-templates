@@ -57,6 +57,9 @@ export const WORKER_BASH_DENY = [
   ...['push', 'push --force', 'push -f', 'reset --hard', 'clean'].map((s) => `Bash(git ${s}:*)`),
   'Bash(git -C * push:*)', 'Bash(git -C * reset --hard:*)', 'Bash(git -C * clean:*)',
 ];
+// 0.31.81: with allowPush only these two (a plain push) are lifted; every other entry above, the force forms included, stays denied. The hook
+// (pushFormReason) judges the rest of the push forms: force, delete, +refspec, :ref and --mirror stay refused whatever the option order.
+export const PUSH_ALLOW_LIFTS = ['Bash(git push:*)', 'Bash(git -C * push:*)'];
 // Walk each parsed simple command: env assignments, control keywords and sudo are skipped; wrapper commands are unwrapped with their
 // option arguments (WRAP_ARGS); the string payload of eval, sh -c and find -exec is scanned again. Unsure = deny: after any wrapper, a
 // git word anywhere later is judged too.
@@ -78,9 +81,22 @@ function skipLead(words, i) {
   return i;
 }
 // Config keys that can hide or re-route a push (aliases, URL rewrites, push URLs, hooks, ssh/credential commands, includes).
-const RISKY_KEY = /^(?:alias\.|url\.|remote\.[^.]+\.(?:push)?url|core\.(?:sshcommand|hookspath|fsmonitor|gitproxy)|credential|include|protocol|pushinsteadof)/i;
+const RISKY_KEY = /^(?:alias\.|url\.|remote\.[^.]+\.(?:push|url|mirror)|core\.(?:sshcommand|hookspath|fsmonitor|gitproxy)|credential|include|protocol|pushinsteadof)/i;
 // Set only for the duration of one synchronous gitDenyReason call with allowPush (a task whose opt-in allows git push).
 let pushOk = false;
+// A task that may push still may not force, delete or mirror: force flags (--force, -f, --force-with-lease, --force-if-includes), --delete / -d /
+// --prune, --mirror, a +refspec and a :ref refspec (git accepts any unique abbreviation of a long option, so every prefix of those names counts).
+const PUSH_LONG_DENY = ['force', 'force-with-lease', 'force-if-includes', 'delete', 'mirror', 'prune'];
+export function pushFormReason(args) {
+  for (const a of args) {
+    if (a.startsWith('--')) {
+      const name = a.slice(2).split('=')[0].toLowerCase();
+      if (name.length >= 1 && PUSH_LONG_DENY.some((n) => n.startsWith(name))) return 'a force, delete or mirror push stays with the lead';
+    } else if (/^-[A-Za-z0-9]+$/.test(a) && /[fd]/.test(a)) return 'a force or delete push (-f, -d) stays with the lead';
+    else if (a.startsWith('+') || a.startsWith(':')) return 'a push of a +refspec or a :ref (force or delete) stays with the lead';
+  }
+  return null;
+}
 function gitSub(rest) {
   let i = 0;
   while (i < rest.length && rest[i].startsWith('-')) {
@@ -91,7 +107,11 @@ function gitSub(rest) {
   }
   const sub = (rest[i] || '').toLowerCase();
   if (sub === 'config' && rest.slice(i + 1).some((a) => RISKY_KEY.test(a))) return 'git config of aliases, URL rewrites, push URLs or hooks can hide a git push';
-  if (!pushOk && (sub === 'push' || sub === 'send-pack' || sub === 'http-push')) return 'git push stays with the lead';
+  if (sub === 'push' || sub === 'send-pack' || sub === 'http-push') {
+    if (!pushOk) return 'git push stays with the lead';
+    const form = pushFormReason(rest.slice(i + 1));
+    if (form) return form;
+  }
   if (sub === 'reset' && rest.slice(i + 1).some((a) => a === '--hard')) return 'git reset --hard stays with the lead';
   if (sub === 'clean') return 'git clean stays with the lead';
   return null;
@@ -177,7 +197,11 @@ function gitReasonIn(text, depth = 0) {
   }
   // `echo git push | sh`: a shell that reads its command from stdin or a script file has no text to unwrap; a push named anywhere beside it is refused.
   const bareShell = cmds.some((c) => { const k = skipLead(c.words, 0); const w = c.words.slice(k); return w.length && SHELLS.has(bname(w[0].t)) && !w.slice(1).some((x) => /^-[a-z]*c[a-z]*$/i.test(x.t)); });
-  if (bareShell && !pushOk && PUSH_TEXT.test(String(text))) return 'git push stays with the lead (a shell fed a push on stdin)';
+  if (bareShell && PUSH_TEXT.test(String(text))) {
+    if (!pushOk) return 'git push stays with the lead (a shell fed a push on stdin)';
+    const after = String(text).split(/\bpush\b/i).slice(1).join(' ').split(/\s+/).filter(Boolean);
+    if (pushFormReason(after)) return 'a force, delete or mirror push stays with the lead (a shell fed a push on stdin)';
+  }
   return null;
 }
 // Backstop that does not read the command text: every git the worker runs gets url.<x>.pushInsteadOf entries (git's own env config,
@@ -369,7 +393,7 @@ export function workerOptions({ cwd, modelId, key, workspace, base = process.env
     cwd, model: modelId, env: workerEnv({ key, workspace, base, configDir, allowPush }),
     settingSources: ['project'], plugins: [], skills: [], mcpServers: {}, strictMcpConfig: true,
     systemPrompt: { type: 'preset', preset: 'claude_code', append: system || (plan ? planSystem : workerSystem)(maxTurns) },
-    tools, allowedTools: [...tools, ...(plan ? [] : allowWrite.flatMap((d) => { const r = String(d).replace(/^([a-z]):/i, (m, l) => `//${l.toLowerCase()}`).replace(/^\/(?!\/)/, '//'); return ['Write', 'Edit'].map((t) => `${t}(${r}/**)`); }))], disallowedTools: [...(plan ? PLAN_DISALLOWED : []), ...WORKER_DISALLOWED, ...(allowRead.length || allowWrite.length ? ALLOW_READ_DENY : SDK_READ_DENY), ...(allowPush ? [] : WORKER_BASH_DENY)],
+    tools, allowedTools: [...tools, ...(plan ? [] : allowWrite.flatMap((d) => { const r = String(d).replace(/^([a-z]):/i, (m, l) => `//${l.toLowerCase()}`).replace(/^\/(?!\/)/, '//'); return ['Write', 'Edit'].map((t) => `${t}(${r}/**)`); }))], disallowedTools: [...(plan ? PLAN_DISALLOWED : []), ...WORKER_DISALLOWED, ...(allowRead.length || allowWrite.length ? ALLOW_READ_DENY : SDK_READ_DENY), ...WORKER_BASH_DENY.filter((r) => !(allowPush && PUSH_ALLOW_LIFTS.includes(r)))],
     permissionMode: 'dontAsk', maxTurns, maxBudgetUsd: maxUsd, persistSession: false,
     settings: { env: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' } }, // a project settings `env` block must not redirect the key
     ...(abortController ? { abortController } : {}), ...(hooks ? { hooks } : {}),
@@ -466,13 +490,15 @@ export async function runWorker({
     };
     const STOP_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK'];
     const onSig = () => abort('signal');
-    if (signals) for (const sn of STOP_SIGNALS) { try { process.once(sn, onSig); } catch { /* not available here */ } }
-    armHung();
-    const q = sdk.query({ prompt: plan ? `Plan file (write the plan here, the only file you may Write): ${planAbs}
+    let it = null;
+    // Registered inside the try: a synchronous throw from sdk.query still reaches the finally that removes them.
+    try {
+      if (signals) for (const sn of STOP_SIGNALS) { try { process.once(sn, onSig); } catch { /* not available here */ } }
+      armHung();
+      const q = sdk.query({ prompt: plan ? `Plan file (write the plan here, the only file you may Write): ${planAbs}
 
 ${prompt}` : prompt, options });
-    const it = q[Symbol.asyncIterator]();
-    try {
+      it = q[Symbol.asyncIterator]();
       for (;;) {
         const nxt = it.next();
         nxt.catch(() => {});
@@ -507,7 +533,7 @@ ${prompt}` : prompt, options });
     } finally {
       clearTimeout(hungTimer);
       if (signals) for (const sn of STOP_SIGNALS) { try { process.removeListener(sn, onSig); } catch { /* ignore */ } }
-      if (typeof it.return === 'function') {
+      if (it && typeof it.return === 'function') {
         let t2;
         await Promise.race([Promise.resolve().then(() => it.return()).catch(() => {}), new Promise((r) => { t2 = setTimeout(r, 2000); if (t2.unref) t2.unref(); })]);
         clearTimeout(t2);
@@ -528,7 +554,7 @@ ${prompt}` : prompt, options });
     }
     const base = { usd, turns, apiKeySource, booked: isBooked, denied: state.denied, model: m.id };
     if (loopError) return out('failed', { ...base, text: lastText, reason: `the SDK run threw: ${String((loopError && loopError.message) || loopError).slice(0, 160)}${bookNote}` });
-    if (abortReason === 'signal') return out('failed', { ...base, text: lastText, reason: `the run was stopped by a signal; the spend so far is booked${bookNote}` });
+    if (abortReason === 'signal') return out('failed', { ...base, signaled: true, text: lastText, reason: `the run was stopped by a signal; the spend so far is booked${bookNote}` });
     if (abortReason === 'hung') return out('failed', { ...base, text: lastText, reason: `no message for ${Math.round(hungMs / 60000)} minutes; stopped${bookNote}` });
     if (!result) return out('failed', { ...base, text: lastText, reason: `the SDK run ended without a result${bookNote}` });
     const text = (result.subtype === 'success' && typeof result.result === 'string' && result.result.trim()) || lastText;

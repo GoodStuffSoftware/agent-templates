@@ -359,3 +359,80 @@ test('parseOptIn: true, objects, false and bad entries; limitState tail', () => 
   assert.equal(st.atLimit, true); assert.equal(st.limitSince, NOW - 3 * H); assert.equal(st.prevOkAt, NOW - 5 * H);
   assert.equal(limitState([mk(NOW - 1 * H, 100, iso(NOW - 1000))], null, NOW, 99).atLimit, false);
 });
+
+// 0.31.81 review fixes. Adds a second task record (and its task file) under an account's app folder.
+function addTask(w, acct, name, org = 'org2') {
+  const d = join(process.env.AGENT_COMPANION_DESKTOP_DIR, 'claude-code-sessions', acct, org);
+  mkdirSync(d, { recursive: true });
+  writeFileSync(join(d, 'scheduled-tasks.json'), JSON.stringify({ scheduledTasks: [{ id: name, filePath: join(w.fx.dir, '.claude', 'scheduled-tasks', name, 'SKILL.md'), cronExpression: '0 8 * * *', enabled: true, cwd: join(w.fx.dir, 'work'), lastRunAt: null }], recordedSkips: {} }));
+  mkdirSync(join(w.fx.dir, '.claude', 'scheduled-tasks', name), { recursive: true });
+  writeFileSync(join(w.fx.dir, '.claude', 'scheduled-tasks', name, 'SKILL.md'), SKILL());
+}
+
+test('a signal during a run stops the sweep: no further task starts, the reason is logged, the exit is non-zero', async () => {
+  const w = world({ optin: { alpha: true, beta: true } });
+  addTask(w, ACCT, 'beta');
+  try {
+    const code = await w.cli(['sweep'], { runWorker: w.stub({ status: 'failed', ok: false, exit: 4, usd: 0.2, signaled: true, reason: 'the run was stopped by a signal' }) });
+    assert.equal(code, 4);
+    assert.equal(w.calls.length, 1, 'beta never started');
+    const text = w.out.join('\n');
+    assert.match(text, /stopped by a signal during alpha/);
+    assert.match(text, /not started: beta/);
+    const rows = w.runs();
+    assert.ok(rows.some((r) => r.action === 'stop' && r.outcome === 'stopped_signal' && /beta/.test(r.reason)));
+    assert.equal(rows.some((r) => r.task === 'beta'), false);
+  } finally { w.done(); }
+});
+
+test('account scoping: a task that exists only under another account is refused, never run, even when this account is at its limit', async () => {
+  const w = world({ optin: { gamma: true } });
+  addTask(w, OTHER, 'gamma');
+  try {
+    assert.equal(await w.cli(['sweep'], { runWorker: w.stub() }), 0);
+    assert.equal(w.calls.length, 0);
+    assert.match(w.out.join('\n'), /gamma: refuse refused_other-account; .*another account/);
+    assert.ok(w.runs().some((r) => r.task === 'gamma' && r.outcome === 'refused_other-account'));
+    w.out.length = 0;
+    assert.equal(await w.cli(['run', 'gamma'], { runWorker: w.stub() }), 3);
+    assert.match(w.out.join('\n'), /another account/);
+    assert.equal(w.calls.length, 0);
+  } finally { w.done(); }
+});
+
+test('account scoping: another account\'s plan run of the same task does not hide this account\'s missed slot', async () => {
+  const w = world({ otherSkips: {}, lastRunAt: null });
+  const f = join(process.env.AGENT_COMPANION_DESKTOP_DIR, 'claude-code-sessions', OTHER, 'org1', 'scheduled-tasks.json');
+  const j = JSON.parse(readFileSync(f, 'utf8')); j.scheduledTasks[0].lastRunAt = SLOT + 60000; writeFileSync(f, JSON.stringify(j));
+  try {
+    assert.equal(await w.cli(['sweep'], { runWorker: w.stub() }), 0);
+    assert.equal(w.calls.length, 1);
+  } finally { w.done(); }
+});
+
+test('a claim that cannot be written is logged with its error code and skipped, not treated as claimed', async () => {
+  const w = world();
+  mkdirSync(join(w.fx.stateDir, 'state', 'api-task'), { recursive: true });
+  writeFileSync(join(w.fx.stateDir, 'state', 'api-task', 'claims'), 'a file where the claims folder should be');
+  try {
+    const code = await w.cli(['sweep'], { runWorker: w.stub() });
+    assert.equal(code, 4);
+    assert.equal(w.calls.length, 0);
+    const row = w.runs().find((r) => r.task === 'alpha');
+    assert.equal(row.outcome, 'claim_error');
+    assert.match(row.reason, /claim could not be written \([A-Z]+\)/);
+    assert.doesNotMatch(row.reason, /another run/);
+  } finally { w.done(); }
+});
+
+test('a task named like an Object.prototype member is not opted in', async () => {
+  const w = world({ optin: { alpha: true } });
+  try {
+    for (const n of ['constructor', 'toString', 'hasOwnProperty']) {
+      w.out.length = 0;
+      assert.equal(await w.cli(['run', n], { runWorker: w.stub() }), 3, n);
+      assert.match(w.out.join('\n'), /not opted in/);
+    }
+    assert.equal(w.calls.length, 0);
+  } finally { w.done(); }
+});
