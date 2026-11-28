@@ -1388,6 +1388,33 @@ Example (names only): target `second-org-workers` = `bws:<your-workers-key-name>
 - **Secrets.** Key values are read in-process only and are never logged or printed.
 - **Undo.** Unset both options.
 
+## Scheduled tasks on the API when the plan is at its limit (0.31.81)
+
+The Claude desktop app skips a scheduled task when the plan is at its weekly limit (it records a `global_limit` skip). With this opt-in, `scripts/api-task.mjs` runs such a missed task once, on an API worker (category `workers`, the `api_targets` chain, the credit governor, the spend caps below). It is off until you name a task. **Nothing schedules the sweep**: call `node "<plugin>/scripts/api-task.mjs" sweep` from whatever timer you already run (every 15 to 30 minutes is enough; with no task opted in, or no limit signal, it reads nothing and prints one line).
+
+**Opt in (option `api_task_fallback`, a JSON object keyed by the task's folder name).** `{"my-task": true}`, or per task `{"my-task": {"allowPush": false, "maxUsd": 2, "model": "sonnet", "cwd": "/path/to/repo", "allowRead": [], "allowWrite": []}}`. `false` or `null` is off. All fields are optional: `allowPush` (default `false`: the worker can commit but git push is denied; `true` lets that task push, for a task whose whole job is to push), `maxUsd` (cap for this task), `model` (else the task file's `model:` line, else sonnet), `cwd` (used only when the app has none for the task), `allowRead` and `allowWrite` (extra directories, the same rules as `api-worker.mjs --allow-read` and `--allow-write`). A bad entry is dropped and named by `sweep` and `status`; names are letters, digits, `.`, `_`, `-`.
+
+**Other options (our values, shipped defaults).** `api_task_fallback_limit_pct` 99 (the current account's newest plan-meter reading at or over this, its weekly reset still ahead, counts as at the limit; a recorded `global_limit` skip counts regardless), `api_task_fallback_max_usd` 3 (cap per run, the same as `api_workers_max_usd`; a task's `maxUsd` overrides it), `api_task_fallback_grace_min` 30 (a slot is taken over only this long after its time, so a run the plan is about to make is not doubled), `api_task_fallback_max_age_hours` 24 (an older missed slot is left alone). Where these numbers come from: `docs/DEFAULTS-ENVIRONMENT.md`.
+
+**Commands.**
+
+| Command | What it does |
+|---|---|
+| `sweep [--dry-run]` | For every opted-in task: find its latest slot, check that the plan did not run it, that the plan is at its limit and that nothing was claimed, then run it. `--dry-run` says what would run and writes nothing. |
+| `run <task> [--dry-run]` | Run one opted-in task now for its latest slot: ignores the limit signal and the plan-ran test, still refuses on an existing claim, a needs refusal or a missing cwd. |
+| `status [--json]` | The limit state, each opted-in task's verdict and the latest log rows. |
+| `check <task>` | Exit 1 (and print `api-task: slot <time> already ran on the API (stop)`) only when the API already ran this task's current slot; exit 0 and `no API run for this slot (continue)` in every other case, including any error. |
+
+Exit codes of the others: 0 ok, 2 usage or an unusable option value, 3 refused, 4 a run failed.
+
+**For task authors: the one-liner.** If a task could run twice (the plan's run and the API's), start its prompt with: `Run node "<plugin>/scripts/api-task.mjs" check <task-name> first; if it exits 1, stop: this slot already ran on the API.` The API run is told to skip that line, because its slot is already claimed. A claim file is written before the run and kept when the run spent anything, so a slot never runs on the API twice.
+
+**Which tasks are refused, and why.** The API worker has only Read, Grep, Glob, Edit, Write and Bash, no connectors, no browser, no web tools. A task whose text (outside a findings-report block) names `mcp__` tools, Artifact, `claude-in-chrome`, `Claude_Browser`, `computer-use`, PushNotification, SendMessage, WebFetch or WebSearch is refused with `refused_needs` and a reason in the log. In the task file's frontmatter `api-fallback: no` always vetoes, and `api-needs: shell, files` vouches that the task needs nothing else (the scan is skipped; any other word, such as `browser`, refuses). A task that needs a connector without naming an `mcp__` tool is not detected: veto it. A task the app has disabled, does not list, or that has no working directory is skipped, as is one whose cron expression uses names (`mon`) or `@daily` forms.
+
+**Spend caps.** A run stops at its cap (`maxUsd`, else `api_task_fallback_max_usd`, default $3) or 60 turns. Spend is booked turn by turn in the `workers` ledger category, so a run that throws or is killed (SIGINT, SIGTERM, SIGHUP) still records what it cost. The credit governor's pace limits and the `api_targets` chain apply as for any worker: when every target is capped the run is refused (`refused_budget`), the claim is released and the reason is logged once. The log is `state/api-task/runs.jsonl` (fields in `docs/TELEMETRY.md`).
+
+**Undo.** Unset `api_task_fallback`.
+
 ## API spend watch (what the credits actually billed)
 
 The governor's ledger is the plugin's own record of API-credit spend. The spend watch checks it against the organization's cost report, so a runaway or an unrelated user of the same key does not go unnoticed. It needs an organization (only an organization has an Admin API) and an Admin API key (`sk-ant-admin...`); without one it reports `unavailable` and nothing else changes.

@@ -717,6 +717,12 @@ Written by `hooks/poll-guard.mjs` on a subagent's Bash or PowerShell call that l
 
 Count matches per week against the 1,145 worker poll requests that cost 2.6% of the weekly limit in one measured week.
 
+### `api-task/runs.jsonl` (in `state/`, not `telemetry/`) — the scheduled-task API fallback (0.31.81)
+
+Written by `scripts/lib/api-task.mjs` (`api-task.mjs sweep` and `run`): one row per decision to run or refuse an opted-in scheduled task. Fields: `t` (ISO), `task` (string), `slot` (ISO of the scheduled slot, or null), `action` (`run` or `refuse`), `outcome` (the worker's status: `done`, `failed`, `stopped_budget`, `stopped_turns`, `refused_budget`, `refused_key`, `refused_workspace`, `refused_model`, `refused_auth`, `refused_target`; or `refused_needs` for a task that needs connectors, a browser or web tools, `refused_no-task-file`, `refused_cwd`), `target` (`primary` or the named target that ran it; null on a refusal), `model` (string or null), `usd` (number, four decimals), `reason` (string, at most 300 characters; worker notes such as a capped target are appended in brackets). A row identical to the task's previous row (apart from `t`) is not written again, so a task refused every sweep is logged once. `--dry-run` writes nothing. There is no `v` field.
+
+Two sibling paths under `state/api-task/`: `claims/<task>@<slotMs>` (JSON `{t, pid}`, written before a run so a slot never runs twice; removed when the run was refused or failed having spent nothing) and `results/<task>@<slotMs>.txt` (the run's final text). The spend of a run is not written here: it is booked turn by turn in the api-credits ledger under category `workers`.
+
 ### `scope-tripwire.jsonl` — the new-file tripwire
 
 Written by `hooks/scope-tripwire.mjs` when a helper's Write of a new file the brief does not name reaches a threshold: a row for the note and for each deny. Nothing for files under the threshold, for the lead, or for a brief the tripwire does not judge. Toggles: `scope_tripwire`, `scope_tripwire_lookup_deny`, `scope_tripwire_writer_note`, `scope_tripwire_writer_deny`.
