@@ -45,7 +45,7 @@ const msOf = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : typeof v 
 const readJson = (file) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
 
 // The folder that holds the desktop app's config.json, or null.
-function appDataDir() {
+export function appDataDir() {
   if (process.env.AGENT_COMPANION_DESKTOP_DIR) return process.env.AGENT_COMPANION_DESKTOP_DIR;
   const home = homeRoot();
   if (process.platform === 'win32') return join(home, 'AppData', 'Roaming', 'Claude');

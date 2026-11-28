@@ -300,6 +300,36 @@
       "description": "The Agent SDK stops an API worker run when its cost estimate reaches this value (default 3). The --max-usd flag of api-worker.mjs overrides it for one run.",
       "default": 3
     },
+    "api_task_fallback": {
+      "type": "string",
+      "title": "API task fallback: tasks that may run on the API at the plan limit",
+      "description": "Shipped default: empty (off). A JSON object keyed by scheduled-task name, e.g. {\"my-task\": true} or {\"my-task\": {\"allowPush\": false, \"maxUsd\": 2, \"model\": \"sonnet\", \"cwd\": \"/path/to/repo\", \"allowRead\": [], \"allowWrite\": []}}. When the plan is at its weekly limit and the app missed the task's slot, `node scripts/api-task.mjs sweep` runs the task once on an API worker (category workers, the api_targets chain, the credit governor). allowPush defaults to false (commit only); cwd is used when the app has none for the task. A task that needs connectors, MCP, Artifact, a browser or web tools is refused. Nothing schedules the sweep: call it from whatever timer you already run.",
+      "default": ""
+    },
+    "api_task_fallback_limit_pct": {
+      "type": "number",
+      "title": "API task fallback: weekly meter percent that counts as the limit",
+      "description": "Our value, shipped default 99: the newest plan-meter sample of the current account at or over this percent, with its weekly reset still ahead, counts as at the limit. The app's own recorded global_limit skips count regardless.",
+      "default": 99
+    },
+    "api_task_fallback_max_usd": {
+      "type": "number",
+      "title": "API task fallback: spend cap per run (USD)",
+      "description": "Our value, shipped default 3 (the same as api_workers_max_usd): the Agent SDK stops a task run at this cost estimate. A task entry's maxUsd overrides it.",
+      "default": 3
+    },
+    "api_task_fallback_grace_min": {
+      "type": "number",
+      "title": "API task fallback: minutes to wait after a slot",
+      "description": "Our value, shipped default 30: a slot is only taken over this many minutes after its scheduled time, so a task the plan is about to run is not doubled.",
+      "default": 30
+    },
+    "api_task_fallback_max_age_hours": {
+      "type": "number",
+      "title": "API task fallback: oldest slot to take over (hours)",
+      "description": "Our value, shipped default 24: a missed slot older than this is left alone.",
+      "default": 24
+    },
     "api_credits_workspace_limits": {
       "type": "string",
       "title": "API credits: monthly spend limit per workspace (USD)",
