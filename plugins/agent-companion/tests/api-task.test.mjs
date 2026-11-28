@@ -230,6 +230,19 @@ test('a recorded global_limit skip of this account runs the task without a meter
   try { await c.cli(['sweep'], { runWorker: c.stub() }); assert.equal(c.calls.length, 0); } finally { c.done(); }
 });
 
+// The real shape of the app's scheduled-tasks.json (checked 2026-11-28): lastRunAt and lastScheduledFor are ISO strings, fireAt (one-shot
+// tasks, no cronExpression) and recordedSkips[].at are epoch milliseconds numbers.
+test('the app file as written: ISO lastRunAt/lastScheduledFor, numeric fireAt and skip times', async () => {
+  const a = world({ lastRunAt: iso(SLOT + 60000), app: { lastScheduledFor: iso(SLOT) } });
+  try { await a.cli(['sweep'], { runWorker: a.stub() }); assert.equal(a.calls.length, 0, 'an ISO lastRunAt after the slot, before the limit: the plan ran it'); } finally { a.done(); }
+  const b = world({ lastRunAt: iso(NOW - 30 * 60000) });
+  try { await b.cli(['sweep'], { runWorker: b.stub() }); assert.equal(b.calls.length, 1, 'an ISO lastRunAt inside the limit window is a limited run'); } finally { b.done(); }
+  const c = world({ app: { cronExpression: undefined, fireAt: SLOT } });
+  try { await c.cli(['sweep'], { runWorker: c.stub() }); assert.equal(c.calls.length, 1, 'a one-shot task with a numeric fireAt'); assert.equal(c.runs()[0].slot, iso(SLOT)); } finally { c.done(); }
+  const d = world({ app: { lastScheduledFor: iso(SLOT) } });
+  try { await d.cli(['check', 'alpha']); assert.equal(await d.cli(['check', 'alpha']), 0); mkdirSync(join(d.claim(SLOT), '..'), { recursive: true }); writeFileSync(d.claim(SLOT), '{}'); assert.equal(await d.cli(['check', 'alpha']), 1, 'the ISO lastScheduledFor slot is read'); } finally { d.done(); }
+});
+
 test('run <task>: needs the opt-in; runs the latest slot without a limit signal', async () => {
   const w = world({ samples: 'below', optin: { beta: true } });
   try {
