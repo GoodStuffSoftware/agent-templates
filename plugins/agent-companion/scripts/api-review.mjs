@@ -213,6 +213,11 @@ function parse(argv) {
   return o;
 }
 
+// The result line names the target that ran; after a failover it gives the reason and says failover is configured (sanctioned), so a lead does not read the stderr line as a fault.
+export function targetNote(name, failedOver) {
+  return failedOver ? `target ${name} after ${failedOver.from} ${failedOver.why}; failover is configured` : `target ${name}`;
+}
+
 export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), err = (s) => process.stderr.write(`${s}\n`), env = process.env, fetchImpl, endpoint, sleep, now, cfg, clock, sdk, loadSdk } = {}) {
   const o = parse(argv);
   const usage = 'usage: api-review.mjs run --brief-file <f> --diff-ref <base>..<head> --model <alias> [--effort <e>] --cwd <worktree> [--writer <model/effort>] [--risk low|mid|high] [--review-file <f>] [--session-id <id>] [--tool-use-id <id>] [--branch <b>] [--runner sdk|fetch] [--target <name>] [--max-usd N] [--max-turns N] [--max-tokens N]';
@@ -315,6 +320,7 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
   // exhausted) goes to the next target the governor still answers api for. Past the last, it is the unavailable result below: the plan, as today.
   let tgt = chain[0].name === PRIMARY ? null : chain[0].name;
   let attempts = 1;
+  let failedOver = null; // {from, why}: the last failover, named on the result line
   let r = await runOnce(tgt);
   while (!r.ok && (r.capped || r.keyFailed)) {
     const at = chain.findIndex((t) => t.name === (tgt || PRIMARY));
@@ -327,6 +333,7 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
     if (r.ledgerError) err(`target ${tgt || PRIMARY}: ${r.ledgerError}`);
     for (const n of r.notes || []) err(`API review note: target ${tgt || PRIMARY}: ${n}`);
     err(r.keyFailed ? `API review note: target ${tgt || PRIMARY} has no usable key (${String(r.reason).slice(0, 80)}); skipping to ${nd.target || PRIMARY}` : `API review note: target ${tgt || PRIMARY} is capped (${String(r.reason).slice(0, 80)}); failing over to ${nd.target || PRIMARY}`);
+    failedOver = { from: tgt || PRIMARY, why: r.keyFailed ? 'had no usable key' : `was capped (${String(r.reason).split(':')[0].trim().slice(0, 40)})` };
     tgt = nd.target && nd.target !== PRIMARY ? nd.target : null;
     attempts += 1;
     reviewId = `${baseReviewId}-${attempts}`;
@@ -340,7 +347,7 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
     routeRow(false, r.unavailable ? EXIT_UNAVAILABLE : EXIT_FAILED, null, r.reason);
     return r.unavailable ? EXIT_UNAVAILABLE : EXIT_FAILED;
   }
-  const text = `${r.text}\n\n(review path: API credits, ${r.path || runner}, ${r.model}, ${r.turns} turn${r.turns === 1 ? '' : 's'}, $${r.usd.toFixed(2)}${(r.notes || []).length ? `; ${r.notes.join('; ')}` : ''}${r.ledgerError ? `; ${r.ledgerError}` : ''})`;
+  const text = `${r.text}\n\n(review path: API credits, ${r.path || runner}, ${r.model}, ${r.turns} turn${r.turns === 1 ? '' : 's'}, $${r.usd.toFixed(2)}, ${targetNote(tgt || PRIMARY, failedOver)}${(r.notes || []).length ? `; ${r.notes.join('; ')}` : ''}${r.ledgerError ? `; ${r.ledgerError}` : ''})`;
   if (o['review-file']) {
     try { writeFileSync(o['review-file'], `${text}\n`); } catch (e) { out(`API review failed: cannot write the review file (${e.code || 'error'})`); return EXIT_FAILED; }
   }

@@ -425,7 +425,7 @@ test('api-review: --runner sdk runs the SDK engine, inlines the brief and the di
     const r = await t.go(['--runner', 'sdk'], { sdk, fetchImpl: async () => { throw new Error('fetch must not run'); } });
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /^VERDICT: PASS/);
-    assert.match(r.out, /\(review path: API credits, sdk, claude-sonnet-5-5, 1 turn, \$0\.00\)$/);
+    assert.match(r.out, /\(review path: API credits, sdk, claude-sonnet-5-5, 1 turn, \$0\.00, target primary\)$/);
     const p = sdk.calls[0].prompt;
     assert.match(p, /^TYPE: code-review\nWRITER: sonnet\/high\nROLE: reviewer/);
     assert.match(p, /the lead brief, verbatim/);

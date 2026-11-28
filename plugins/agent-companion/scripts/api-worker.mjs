@@ -57,6 +57,9 @@ export const WORKER_BASH_DENY = [
   ...['push', 'push --force', 'push -f', 'reset --hard', 'clean'].map((s) => `Bash(git ${s}:*)`),
   'Bash(git -C * push:*)', 'Bash(git -C * reset --hard:*)', 'Bash(git -C * clean:*)',
 ];
+// 0.31.81: with allowPush only these two (a plain push) are lifted; every other entry above, the force forms included, stays denied. The hook
+// (pushFormReason) judges the rest of the push forms: force, delete, +refspec, :ref and --mirror stay refused whatever the option order.
+export const PUSH_ALLOW_LIFTS = ['Bash(git push:*)', 'Bash(git -C * push:*)'];
 // Walk each parsed simple command: env assignments, control keywords and sudo are skipped; wrapper commands are unwrapped with their
 // option arguments (WRAP_ARGS); the string payload of eval, sh -c and find -exec is scanned again. Unsure = deny: after any wrapper, a
 // git word anywhere later is judged too.
@@ -78,7 +81,22 @@ function skipLead(words, i) {
   return i;
 }
 // Config keys that can hide or re-route a push (aliases, URL rewrites, push URLs, hooks, ssh/credential commands, includes).
-const RISKY_KEY = /^(?:alias\.|url\.|remote\.[^.]+\.(?:push)?url|core\.(?:sshcommand|hookspath|fsmonitor|gitproxy)|credential|include|protocol|pushinsteadof)/i;
+const RISKY_KEY = /^(?:alias\.|url\.|remote\.[^.]+\.(?:push|url|mirror)|core\.(?:sshcommand|hookspath|fsmonitor|gitproxy)|credential|include|protocol|pushinsteadof)/i;
+// Set only for the duration of one synchronous gitDenyReason call with allowPush (a task whose opt-in allows git push).
+let pushOk = false;
+// A task that may push still may not force, delete or mirror: force flags (--force, -f, --force-with-lease, --force-if-includes), --delete / -d /
+// --prune, --mirror, a +refspec and a :ref refspec (git accepts any unique abbreviation of a long option, so every prefix of those names counts).
+const PUSH_LONG_DENY = ['force', 'force-with-lease', 'force-if-includes', 'delete', 'mirror', 'prune'];
+export function pushFormReason(args) {
+  for (const a of args) {
+    if (a.startsWith('--')) {
+      const name = a.slice(2).split('=')[0].toLowerCase();
+      if (name.length >= 1 && PUSH_LONG_DENY.some((n) => n.startsWith(name))) return 'a force, delete or mirror push stays with the lead';
+    } else if (/^-[A-Za-z0-9]+$/.test(a) && /[fd]/.test(a)) return 'a force or delete push (-f, -d) stays with the lead';
+    else if (a.startsWith('+') || a.startsWith(':')) return 'a push of a +refspec or a :ref (force or delete) stays with the lead';
+  }
+  return null;
+}
 function gitSub(rest) {
   let i = 0;
   while (i < rest.length && rest[i].startsWith('-')) {
@@ -89,7 +107,11 @@ function gitSub(rest) {
   }
   const sub = (rest[i] || '').toLowerCase();
   if (sub === 'config' && rest.slice(i + 1).some((a) => RISKY_KEY.test(a))) return 'git config of aliases, URL rewrites, push URLs or hooks can hide a git push';
-  if (sub === 'push' || sub === 'send-pack' || sub === 'http-push') return 'git push stays with the lead';
+  if (sub === 'push' || sub === 'send-pack' || sub === 'http-push') {
+    if (!pushOk) return 'git push stays with the lead';
+    const form = pushFormReason(rest.slice(i + 1));
+    if (form) return form;
+  }
   if (sub === 'reset' && rest.slice(i + 1).some((a) => a === '--hard')) return 'git reset --hard stays with the lead';
   if (sub === 'clean') return 'git clean stays with the lead';
   return null;
@@ -175,7 +197,11 @@ function gitReasonIn(text, depth = 0) {
   }
   // `echo git push | sh`: a shell that reads its command from stdin or a script file has no text to unwrap; a push named anywhere beside it is refused.
   const bareShell = cmds.some((c) => { const k = skipLead(c.words, 0); const w = c.words.slice(k); return w.length && SHELLS.has(bname(w[0].t)) && !w.slice(1).some((x) => /^-[a-z]*c[a-z]*$/i.test(x.t)); });
-  if (bareShell && PUSH_TEXT.test(String(text))) return 'git push stays with the lead (a shell fed a push on stdin)';
+  if (bareShell && PUSH_TEXT.test(String(text))) {
+    if (!pushOk) return 'git push stays with the lead (a shell fed a push on stdin)';
+    const after = String(text).split(/\bpush\b/i).slice(1).join(' ').split(/\s+/).filter(Boolean);
+    if (pushFormReason(after)) return 'a force, delete or mirror push stays with the lead (a shell fed a push on stdin)';
+  }
   return null;
 }
 // Backstop that does not read the command text: every git the worker runs gets url.<x>.pushInsteadOf entries (git's own env config,
@@ -190,10 +216,11 @@ export function gitPushBlockEnv() {
   return e;
 }
 // null when the command is fine; else the reason. Backs the PreToolUse hook (permission rules alone miss option-order variants).
-export function gitDenyReason(command) {
+export function gitDenyReason(command, { allowPush = false } = {}) {
   // The backstop lives in GIT_CONFIG_*; a command that names it (to unset or change it) is refused.
   if (/GIT_CONFIG/i.test(String(command ?? ''))) return 'GIT_CONFIG_* is part of the push block and may not be touched';
-  try { return gitReasonIn(command); } catch { return 'the git command could not be checked'; }
+  pushOk = !!allowPush;
+  try { return gitReasonIn(command); } catch { return 'the git command could not be checked'; } finally { pushOk = false; }
 }
 const STRIP_ENV = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', REVIEWER_SESSION_ENV];
 
@@ -294,8 +321,8 @@ export function makeGuardHooks(state) {
     if (SHELL_TOOLS.has(name)) {
       const pr = bashPathReason(input.tool_input && input.tool_input.command, state.cwd, allow);
       if (pr) { state.denied.push(pr); return deny(`blocked: ${pr}`); }
-      const git = gitDenyReason(input.tool_input && input.tool_input.command);
-      if (git) { state.denied.push(git); return deny(`blocked: ${git}. Commit only; the lead pushes.`); }
+      const git = gitDenyReason(input.tool_input && input.tool_input.command, { allowPush: !!state.allowPush });
+      if (git) { state.denied.push(git); return deny(`blocked: ${git}. ${state.allowPush ? 'Only the git operations the brief asks for.' : 'Commit only; the lead pushes.'}`); }
       const why = envDumpReason(input.tool_input && input.tool_input.command, name === 'PowerShell' ? 'powershell' : 'bash');
       if (why) { state.denied.push(why); return deny(`blocked: ${why}. Do not print the environment or any secret.`); }
     }
@@ -324,19 +351,25 @@ export function cliCredits(baseEnv = process.env, workspaceId = '') {
       const t = lines.map((l) => /^target: (.+)$/.exec(l)).find(Boolean);
       return { decision, reason: why.join(' '), ...(t ? { target: t[1] } : {}) };
     },
-    record: (category, usd, meta, target = null) => {
-      const [first] = call(['record', category, String(usd), meta, '--api-key-source', 'ANTHROPIC_API_KEY', ...(target && target !== PRIMARY ? ['--target', target] : [])]);
+    // alreadyBooked: the sum already booked turn by turn with spend(); the entry carries the whole run, the lane total only the rest.
+    record: (category, usd, meta, target = null, alreadyBooked = 0) => {
+      const [first] = call(['record', category, String(usd), meta, '--api-key-source', 'ANTHROPIC_API_KEY', ...(alreadyBooked > 0 ? ['--already-booked', String(alreadyBooked)] : []), ...(target && target !== PRIMARY ? ['--target', target] : [])]);
       if (!/^recorded/.test(first || '')) throw new Error(String(first || 'no answer').slice(0, 80));
+    },
+    // One paid turn, booked as it happens so a run that is killed partway still leaves its cost in the ledger.
+    spend: (category, usd, target = null) => {
+      const [first] = call(['spend', category, String(usd), ...(target && target !== PRIMARY ? ['--target', target] : [])]);
+      if (!/^spent/.test(first || '')) throw new Error(String(first || 'no answer').slice(0, 80));
     },
   };
 }
 
 // --- environment and options -----------------------------------------------------------------
 
-export function workerEnv({ key, workspace, base = process.env, configDir = '' }) {
+export function workerEnv({ key, workspace, base = process.env, configDir = '', allowPush = false }) {
   const e = sdkEnv({ key, workspace, base, configDir });
   for (const k of Object.keys(e)) if (STRIP_ENV.includes(k.toUpperCase()) || /^GIT_CONFIG_/i.test(k)) delete e[k];
-  return { ...e, ...gitPushBlockEnv() };
+  return allowPush ? e : { ...e, ...gitPushBlockEnv() };
 }
 
 export const planSystem = (maxTurns) => [
@@ -353,14 +386,14 @@ export const workerSystem = (maxTurns) => [
   'Your final message is the report the lead reads: say what you did, the files changed, the commands you ran and their results, and anything you could not finish.',
 ].join(' ');
 
-export function workerOptions({ cwd, modelId, key, workspace, base = process.env, configDir = '', maxUsd, maxTurns, abortController, hooks, mode = 'write', allowRead = [], allowWrite = [] }) {
+export function workerOptions({ cwd, modelId, key, workspace, base = process.env, configDir = '', maxUsd, maxTurns, abortController, hooks, mode = 'write', allowRead = [], allowWrite = [], allowPush = false, system = '' }) {
   const plan = mode === 'plan';
   const tools = [...(plan ? PLAN_TOOLS : WORKER_TOOLS)];
   return {
-    cwd, model: modelId, env: workerEnv({ key, workspace, base, configDir }),
+    cwd, model: modelId, env: workerEnv({ key, workspace, base, configDir, allowPush }),
     settingSources: ['project'], plugins: [], skills: [], mcpServers: {}, strictMcpConfig: true,
-    systemPrompt: { type: 'preset', preset: 'claude_code', append: (plan ? planSystem : workerSystem)(maxTurns) },
-    tools, allowedTools: [...tools, ...(plan ? [] : allowWrite.flatMap((d) => { const r = String(d).replace(/^([a-z]):/i, (m, l) => `//${l.toLowerCase()}`).replace(/^\/(?!\/)/, '//'); return ['Write', 'Edit'].map((t) => `${t}(${r}/**)`); }))], disallowedTools: [...(plan ? PLAN_DISALLOWED : []), ...WORKER_DISALLOWED, ...(allowRead.length || allowWrite.length ? ALLOW_READ_DENY : SDK_READ_DENY), ...WORKER_BASH_DENY],
+    systemPrompt: { type: 'preset', preset: 'claude_code', append: system || (plan ? planSystem : workerSystem)(maxTurns) },
+    tools, allowedTools: [...tools, ...(plan ? [] : allowWrite.flatMap((d) => { const r = String(d).replace(/^([a-z]):/i, (m, l) => `//${l.toLowerCase()}`).replace(/^\/(?!\/)/, '//'); return ['Write', 'Edit'].map((t) => `${t}(${r}/**)`); }))], disallowedTools: [...(plan ? PLAN_DISALLOWED : []), ...WORKER_DISALLOWED, ...(allowRead.length || allowWrite.length ? ALLOW_READ_DENY : SDK_READ_DENY), ...WORKER_BASH_DENY.filter((r) => !(allowPush && PUSH_ALLOW_LIFTS.includes(r)))],
     permissionMode: 'dontAsk', maxTurns, maxBudgetUsd: maxUsd, persistSession: false,
     settings: { env: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' } }, // a project settings `env` block must not redirect the key
     ...(abortController ? { abortController } : {}), ...(hooks ? { hooks } : {}),
@@ -380,7 +413,7 @@ const textOf = (m) => (m && Array.isArray(m.content) ? m.content.filter((b) => b
 export async function runWorker({
   prompt, cwd = process.cwd(), model = null, mode = 'write', planFile = '', maxUsd = DEFAULT_MAX_USD, maxTurns = DEFAULT_MAX_TURNS, workspaceId = '', meta = 'worker',
   env = process.env, cfg = null, credits = null, sdk = null, load = loadSdk, sdkVersion = DEFAULT_SDK_VERSION,
-  opusPolicy = null, hungMs = HUNG_MS, configDir = null, allowRead = [], allowWrite = [], target = null,
+  opusPolicy = null, hungMs = HUNG_MS, configDir = null, allowRead = [], allowWrite = [], target = null, allowPush = false, system = '', onSpend = null, signals = true,
 }) {
   const allowR = normDirs(allowRead, cwd);
   const allowW = normDirs(allowWrite, cwd);
@@ -434,7 +467,7 @@ export async function runWorker({
     // 5. The SDK.
     try { sdk = sdk || await load({ version: sdkVersion }); } catch (e) { return out('refused_auth', { reason: `the Agent SDK is not available: ${String((e && e.message) || e)}`.slice(0, 200) }); }
 
-    const state = { authOk: false, denied: [], cwd, mode: plan ? 'plan' : 'write', planFile: planAbs, allowRead: allowR, allowWrite: allowW };
+    const state = { authOk: false, denied: [], cwd, mode: plan ? 'plan' : 'write', planFile: planAbs, allowRead: allowR, allowWrite: allowW, allowPush: !!allowPush };
     const ac = new AbortController();
     let abortReason = null;
     let wake = () => {};
@@ -444,16 +477,28 @@ export async function runWorker({
     const armHung = () => { clearTimeout(hungTimer); hungTimer = setTimeout(() => abort('hung'), Math.max(1, hungMs)); if (hungTimer.unref) hungTimer.unref(); };
     let cd = configDir;
     if (cd === null) { try { cd = stateFile(join('sdk', 'config-worker')); mkdirSync(cd, { recursive: true }); } catch { cd = ''; } }
-    const options = workerOptions({ cwd, modelId: m.id, key, workspace: ws, base: env, configDir: cd, maxUsd, maxTurns, abortController: ac, hooks: makeGuardHooks(state), mode: plan ? 'plan' : 'write', allowRead: allowR, allowWrite: allowW });
+    const options = workerOptions({ cwd, modelId: m.id, key, workspace: ws, base: env, configDir: cd, maxUsd, maxTurns, abortController: ac, hooks: makeGuardHooks(state), mode: plan ? 'plan' : 'write', allowRead: allowR, allowWrite: allowW, allowPush: !!allowPush, system });
 
     const seen = new Map();
     let usd = 0; let turns = 0; let lastText = ''; let result = null; let apiKeySource = null; let authFailed = false;
-    armHung();
-    const q = sdk.query({ prompt: plan ? `Plan file (write the plan here, the only file you may Write): ${planAbs}
+    let booked = 0; let loopError = null; let spendNote = '';
+    // 0.31.81: spend is booked turn by turn (as lib/api-sdk-run.mjs does), so an exception or a kill partway keeps its cost in the ledger.
+    // A credits object without spend() (an older stub) books once at the end, as before.
+    const bookTurn = (delta) => {
+      if (!(delta > 0) || !cr || typeof cr.spend !== 'function') return;
+      try { cr.spend(CATEGORY, delta, named ? tgt : null); booked += delta; } catch (e) { spendNote = ` (turn booking failed: ${String((e && e.message) || e).slice(0, 60)})`; }
+    };
+    const STOP_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK'];
+    const onSig = () => abort('signal');
+    let it = null;
+    // Registered inside the try: a synchronous throw from sdk.query still reaches the finally that removes them.
+    try {
+      if (signals) for (const sn of STOP_SIGNALS) { try { process.once(sn, onSig); } catch { /* not available here */ } }
+      armHung();
+      const q = sdk.query({ prompt: plan ? `Plan file (write the plan here, the only file you may Write): ${planAbs}
 
 ${prompt}` : prompt, options });
-    const it = q[Symbol.asyncIterator]();
-    try {
+      it = q[Symbol.asyncIterator]();
       for (;;) {
         const nxt = it.next();
         nxt.catch(() => {});
@@ -476,14 +521,19 @@ ${prompt}` : prompt, options });
           seen.set(id, nw);
           const p = priceUsage(dlt, m.id);
           usd += p ? p.usd : 0;
+          if (p) bookTurn(p.usd);
+          if (typeof onSpend === 'function') { try { onSpend(usd); } catch { /* a progress callback never stops the run */ } }
           turns = seen.size;
           const t = textOf(am);
           if (t) lastText = t;
         } else if (msg.type === 'result') { result = msg; break; }
       }
+    } catch (e) {
+      loopError = e;
     } finally {
       clearTimeout(hungTimer);
-      if (typeof it.return === 'function') {
+      if (signals) for (const sn of STOP_SIGNALS) { try { process.removeListener(sn, onSig); } catch { /* ignore */ } }
+      if (it && typeof it.return === 'function') {
         let t2;
         await Promise.race([Promise.resolve().then(() => it.return()).catch(() => {}), new Promise((r) => { t2 = setTimeout(r, 2000); if (t2.unref) t2.unref(); })]);
         clearTimeout(t2);
@@ -497,12 +547,14 @@ ${prompt}` : prompt, options });
     if (authFailed || apiKeySource !== REQUIRED_KEY_SOURCE) return out('refused_auth', { apiKeySource, denied: state.denied, reason: apiKeySource === null ? `no init message arrived, so the auth source (${REQUIRED_KEY_SOURCE}) was never verified: refused, nothing booked` : `the SDK run authenticates with "${apiKeySource}", not ${REQUIRED_KEY_SOURCE}: it would not be billed to the API credits; aborted before any tool ran` });
 
     // Book what was spent, whatever the outcome.
-    let booked = false;
-    let bookNote = '';
-    if (usd > 0) {
-      try { cr.record(CATEGORY, usd, `${meta} ${basename(resolve(cwd))}`.trim(), named ? tgt : null); booked = true; } catch (e) { bookNote = ` (booking failed: ${String((e && e.message) || e).slice(0, 80)})`; }
+    let isBooked = false;
+    let bookNote = spendNote;
+    if (usd > 0 || booked > 0) {
+      try { cr.record(CATEGORY, usd, `${meta} ${basename(resolve(cwd))}`.trim(), named ? tgt : null, booked); isBooked = true; } catch (e) { bookNote += ` (booking failed: ${String((e && e.message) || e).slice(0, 80)})`; isBooked = booked > 0; }
     }
-    const base = { usd, turns, apiKeySource, booked, denied: state.denied, model: m.id };
+    const base = { usd, turns, apiKeySource, booked: isBooked, denied: state.denied, model: m.id };
+    if (loopError) return out('failed', { ...base, text: lastText, reason: `the SDK run threw: ${String((loopError && loopError.message) || loopError).slice(0, 160)}${bookNote}` });
+    if (abortReason === 'signal') return out('failed', { ...base, signaled: true, text: lastText, reason: `the run was stopped by a signal; the spend so far is booked${bookNote}` });
     if (abortReason === 'hung') return out('failed', { ...base, text: lastText, reason: `no message for ${Math.round(hungMs / 60000)} minutes; stopped${bookNote}` });
     if (!result) return out('failed', { ...base, text: lastText, reason: `the SDK run ended without a result${bookNote}` });
     const text = (result.subtype === 'success' && typeof result.result === 'string' && result.result.trim()) || lastText;

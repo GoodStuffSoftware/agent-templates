@@ -684,3 +684,126 @@ test('allow dirs: a parent of the home dir is refused; plan mode denies credenti
   for (const [tool, input] of [['Read', { file_path: '.env' }], ['Read', { file_path: 'cfg/server.pem' }], ['Read', { file_path: 'a/my-token.txt' }], ['Glob', { pattern: '**/.env*' }]]) assert.equal(await isDeny(cb, tool, input), true, tool + JSON.stringify(input));
   assert.equal(await isDeny(cb, 'Read', { file_path: 'src/a.mjs' }), false);
 });
+
+// 0.31.81 ledger fix: spend is booked turn by turn, so a thrown iterator or a kill keeps its cost; allowPush is a per-run opt-in.
+function spendCredits() {
+  const log = { decide: [], spend: [], record: [] };
+  return { log, decide: (c) => { log.decide.push(c); return { decision: 'api', reason: 'ok' }; }, spend: (c, usd, target) => { log.spend.push({ c, usd, target }); }, record: (c, usd, meta, target, booked) => { log.record.push({ c, usd, meta, target, booked }); } };
+}
+const sumUsd = (rows) => rows.reduce((a, r) => a + r.usd, 0);
+const usage = (input, output) => ({ input_tokens: input, output_tokens: output });
+
+test('ledger: spend is booked at every paid turn, before the next message arrives', async () => {
+  const credits = spendCredits();
+  let seenBeforeSecond = -1;
+  const sdk = fakeSdk(async function* () {
+    yield init();
+    yield assistant('m1', 'one', usage(2000, 300));
+    seenBeforeSecond = credits.log.spend.length;
+    yield assistant('m2', 'two', usage(4000, 500));
+    yield result({ total_cost_usd: 0.0123 });
+  });
+  const r = await run(sdk, { credits });
+  assert.equal(r.status, 'done');
+  assert.equal(seenBeforeSecond, 1, 'the first turn was in the ledger while the run was still going');
+  assert.equal(credits.log.spend.length, 2);
+  assert.ok(credits.log.spend.every((s) => s.c === 'workers' && s.usd > 0));
+  assert.equal(credits.log.record.length, 1, 'one closing record');
+  assert.ok(Math.abs(credits.log.record[0].booked - sumUsd(credits.log.spend)) < 1e-9, 'the record names the part already booked');
+});
+
+test('ledger: a thrown SDK iterator still books the spend so far and returns failed', async () => {
+  const credits = spendCredits();
+  const sdk = fakeSdk(async function* () {
+    yield init();
+    yield assistant('m1', 'half way', usage(3000, 400));
+    throw new Error('stream broke');
+  });
+  const r = await run(sdk, { credits });
+  assert.equal(r.status, 'failed');
+  assert.match(r.reason, /stream broke/);
+  assert.equal(r.text, 'half way');
+  assert.equal(credits.log.spend.length, 1);
+  assert.ok(credits.log.spend[0].usd > 0);
+  assert.equal(r.booked, true);
+  assert.equal(credits.log.record.length, 1);
+});
+
+test('ledger: a SIGTERM aborts the run and books the spend so far; the listener is removed afterwards', async () => {
+  const credits = spendCredits();
+  const before = process.listenerCount('SIGTERM');
+  const sdk = fakeSdk(async function* () {
+    yield init();
+    yield assistant('m1', 'working', usage(3000, 400));
+    process.emit('SIGTERM');
+    await new Promise((res) => setTimeout(res, 100));
+  });
+  const r = await run(sdk, { credits });
+  assert.equal(r.status, 'failed');
+  assert.match(r.reason, /signal/);
+  assert.equal(credits.log.spend.length, 1);
+  assert.ok(r.usd > 0 && r.booked === true);
+  assert.equal(process.listenerCount('SIGTERM'), before, 'no signal listener is left behind');
+});
+
+test('allowPush: git push passes the guard only when the run opts in; the default still denies it', async () => {
+  for (const c of ['git push', 'git push origin main', 'git -C x push origin HEAD']) {
+    assert.ok(gitDenyReason(c), `default denies: ${c}`);
+    assert.equal(gitDenyReason(c, { allowPush: true }), null, `allowPush passes: ${c}`);
+  }
+  assert.ok(gitDenyReason('git reset --hard HEAD~1', { allowPush: true }), 'allowPush does not lift the other git rules');
+  assert.ok(gitDenyReason('git push'), 'the allowance does not stick after the call');
+  const hook = (state) => makeGuardHooks({ authOk: true, denied: [], ...state }).PreToolUse[0].hooks[0];
+  const push = { tool_name: 'Bash', tool_input: { command: 'git push origin main' } };
+  const allowed = await hook({ allowPush: true })(push);
+  assert.notEqual(allowed && allowed.hookSpecificOutput && allowed.hookSpecificOutput.permissionDecision, 'deny');
+  assert.equal((await hook({})(push)).hookSpecificOutput.permissionDecision, 'deny');
+  const on = workerOptions({ cwd: '.', modelId: 'm', key: KEY, workspace: WS, maxUsd: 1, maxTurns: 5, allowPush: true });
+  const off = workerOptions({ cwd: '.', modelId: 'm', key: KEY, workspace: WS, maxUsd: 1, maxTurns: 5 });
+  assert.ok(!on.disallowedTools.includes('Bash(git push:*)') && off.disallowedTools.includes('Bash(git push:*)'));
+  assert.ok(!('GIT_CONFIG_COUNT' in on.env) && 'GIT_CONFIG_COUNT' in off.env, 'the env push block is off only with allowPush');
+});
+
+// 0.31.81 review fix: allowPush lifts a plain push only; force, delete, +refspec, :ref and mirror stay denied in every option order.
+test('allowPush: plain pushes pass, every force, delete, +refspec, :ref and mirror form stays denied', () => {
+  const plain = ['git push', 'git push origin main', 'git push -u origin HEAD', 'git push origin HEAD:refs/heads/work', 'git -C x push origin HEAD', 'git push --dry-run', 'git push --follow-tags origin main', 'git push --set-upstream origin work', 'git push -- origin work'];
+  for (const c of plain) assert.equal(gitDenyReason(c, { allowPush: true }), null, `plain push allowed: ${c}`);
+  const denied = [
+    'git push --force', 'git push -f', 'git push origin main --force', 'git push -fu origin main', 'git push -uf origin main', 'git push --force-with-lease', 'git push --force-with-lease=main:abc',
+    'git push --force-if-includes', 'git push --forc origin main', 'git push --delete origin work', 'git push -d origin work', 'git push origin --delete work', 'git push origin :work', 'git push origin +HEAD:main',
+    'git push origin +main', 'git push --mirror', 'git push origin --mirror', 'git -C x push --force', 'git -C x push -f origin main', 'git -c user.name=x push --force', 'git push --prune origin',
+    'env git push --force', 'nice git push origin :work', 'sh -c "git push --force"', 'bash -c "git push origin +main"', 'eval "git push --mirror"', 'echo git push --force | sh', 'echo git push origin :work | bash',
+    'git send-pack --force', 'git config remote.origin.mirror true', 'git config remote.origin.push +refs/heads/*:refs/heads/*', 'git -c remote.origin.mirror=true push',
+  ];
+  for (const c of denied) assert.ok(gitDenyReason(c, { allowPush: true }), `still denied with allowPush: ${c}`);
+  assert.ok(gitDenyReason('git push origin main'), 'the default still denies a plain push');
+  for (const c of ['git reset --hard', 'git clean -fd', 'git -C x reset --hard', 'git -C x clean -f', 'git config alias.p push', 'git -c url.x.pushInsteadOf=y push']) assert.ok(gitDenyReason(c, { allowPush: true }), `other rule kept: ${c}`);
+});
+
+test('allowPush: the permission list lifts only the plain push entries; the force forms and the other denials stay', async () => {
+  const on = workerOptions({ cwd: '.', modelId: 'm', key: KEY, workspace: WS, maxUsd: 1, maxTurns: 5, allowPush: true }).disallowedTools;
+  const off = workerOptions({ cwd: '.', modelId: 'm', key: KEY, workspace: WS, maxUsd: 1, maxTurns: 5 }).disallowedTools;
+  for (const r of ['Bash(git push:*)', 'Bash(git -C * push:*)']) { assert.ok(off.includes(r)); assert.ok(!on.includes(r), `lifted: ${r}`); }
+  for (const r of ['Bash(git push --force:*)', 'Bash(git push -f:*)', 'Bash(git reset --hard:*)', 'Bash(git clean:*)', 'Bash(git -C * reset --hard:*)', 'Bash(git -C * clean:*)']) assert.ok(on.includes(r), `kept with allowPush: ${r}`);
+  const hook = makeGuardHooks({ authOk: true, denied: [], allowPush: true }).PreToolUse[0].hooks[0];
+  const denies = async (command) => ((await hook({ tool_name: 'Bash', tool_input: { command } })).hookSpecificOutput || {}).permissionDecision === 'deny';
+  assert.equal(await denies('git push origin main'), false);
+  assert.equal(await denies('git push --force origin main'), true);
+  assert.equal(await denies('git push origin :work'), true);
+});
+
+test('signal: the aborted result is marked signaled so a sweep can stop', async () => {
+  const sdk = fakeSdk(async function* () { yield init(); yield assistant('m1', 'working', usage(3000, 400)); process.emit('SIGTERM'); await new Promise((res) => setTimeout(res, 100)); });
+  const r = await run(sdk, { credits: spendCredits() });
+  assert.equal(r.status, 'failed');
+  assert.equal(r.signaled, true);
+  assert.notEqual((await run(fakeSdk([init(), result()]), { credits: spendCredits() })).signaled, true);
+});
+
+test('signal handlers are removed when sdk.query throws synchronously', async () => {
+  const before = ['SIGINT', 'SIGTERM', 'SIGHUP'].map((s) => process.listenerCount(s));
+  const sdk = { query() { throw new Error('boom'); } };
+  const r = await run(sdk, { credits: spendCredits() });
+  assert.notEqual(r.status, 'done'); // no init message arrived, so the run is refused (fail closed)
+  assert.deepEqual(['SIGINT', 'SIGTERM', 'SIGHUP'].map((s) => process.listenerCount(s)), before, 'no stale handler');
+});

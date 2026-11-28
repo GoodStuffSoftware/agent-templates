@@ -3,6 +3,8 @@
 //
 //   node api-credits.mjs decide <category> [--peek] [--target <name>]  (--target: a named API target, with failover to the targets after it; a non-primary api answer adds a line "target: <name>")     (--peek: do not advance the review alternation counter) prints "api" or "plan", then one reason line (billed spend from the Admin API plus booked spend after the last complete day; "booked only, not verified against billing" without an admin key or network)
 //   node api-credits.mjs record <category> <usd> <meta> --api-key-source ANTHROPIC_API_KEY [--target <name>]  appends spend; without the flag it is refused (exit 2, nothing booked, a line in api-credits-rejects.jsonl)
+//   node api-credits.mjs record ... --already-booked <usd>  the entry carries the whole run; the lane total only the rest (the part booked turn by turn with spend)
+//   node api-credits.mjs spend <category> <usd> [--target <name>]  books one paid turn as it happens (a killed run keeps its cost); the run's final record passes --already-booked
 //   node api-credits.mjs status                         spend by category, the pace, what is left, the review limits in force, then billed spend (month and cycle, by workspace, key and model), the booked figure beside it, gaps, credits left (estimate), workspace limits
 //   node api-credits.mjs credits [--json]               used this cycle (billed per workspace and model, booked not yet billed), remaining (Console balance anchor minus billed since), caps
 //   node api-credits.mjs credits anchor <usd> [--date <ISO>] [--target <name>]  records the Console balance and its date for the primary account or a named target (agent-companion state); replaces that account's last anchor
@@ -16,7 +18,7 @@
 // options (see README "API credits"). Exit codes: 0 ok, 2 bad usage, 1 probe failed.
 
 import { isMain } from './lib/is-main.mjs';
-import { CATEGORIES, TargetError, namedTargets, resolveTargets, targetLines, decide, record, recordFallback, reviewStats, reviewSummaryLine, reviewShareLines, status, summaryLine, billingStatusLines } from './lib/api-credits.mjs';
+import { CATEGORIES, TargetError, namedTargets, resolveTargets, targetLines, decide, record, recordSpend, recordFallback, reviewStats, reviewSummaryLine, reviewShareLines, status, summaryLine, billingStatusLines } from './lib/api-credits.mjs';
 import { creditsView, creditsLines, readAnchor, readAnchors, writeAnchor } from './lib/api-credits.mjs';
 import { runApi, reviewLimitsLine } from './lib/api-run.mjs';
 import { getBilling, getTargetOrgs, loadSpendConfig } from './lib/api-spend.mjs';
@@ -78,11 +80,21 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
   if (cmd === 'record') {
     const ki = rest.indexOf('--api-key-source');
     const apiKeySource = ki >= 0 ? (rest[ki + 1] ?? '') : null;
-    const rr = ki >= 0 ? rest.filter((_, i) => i !== ki && i !== ki + 1) : rest;
+    const bi = rest.indexOf('--already-booked');
+    const already = bi >= 0 ? Number(rest[bi + 1]) : 0;
+    if (bi >= 0 && !(already >= 0)) { out('--already-booked needs a non-negative number'); return 2; }
+    const drop = new Set([...(ki >= 0 ? [ki, ki + 1] : []), ...(bi >= 0 ? [bi, bi + 1] : [])]);
+    const rr = rest.filter((_, i) => !drop.has(i));
     if (!CATEGORIES.includes(rr[0]) || rr[1] === undefined) { out('usage: api-credits.mjs record <review|overflow|rater|workers> <usd> <meta> --api-key-source ANTHROPIC_API_KEY'); return 2; }
     const tgt = targetArg === null ? null : String(targetArg).toLowerCase();
     if (tgt !== null && !(cfg.targets || { primary: 1 })[tgt]) { out(`unknown target "${String(targetArg).slice(0, 40)}" (known: ${Object.keys(cfg.targets || { primary: 1 }).join(', ')})`); return 2; }
-    try { const r = record(rr[0], rr[1], rr.slice(2).join(' '), { now, cfg, apiKeySource, target: tgt }); out(`recorded; ${rr[0]} total $${r.spent.toFixed(2)} in ${r.n} item(s)`); return 0; } catch (e) { out(`record failed: ${e.message}`); return 2; }
+    try { const r = record(rr[0], rr[1], rr.slice(2).join(' '), { now, cfg, apiKeySource, target: tgt, alreadyBooked: already }); out(`recorded; ${rr[0]} total $${r.spent.toFixed(2)} in ${r.n} item(s)`); return 0; } catch (e) { out(`record failed: ${e.message}`); return 2; }
+  }
+  if (cmd === 'spend') {
+    if (!CATEGORIES.includes(rest[0]) || !(Number(rest[1]) > 0)) { out('usage: api-credits.mjs spend <review|overflow|rater|workers> <usd> [--target <name>]'); return 2; }
+    const tgt = targetArg === null ? null : String(targetArg).toLowerCase();
+    if (tgt !== null && !(cfg.targets || { primary: 1 })[tgt]) { out(`unknown target "${String(targetArg).slice(0, 40)}" (known: ${Object.keys(cfg.targets || { primary: 1 }).join(', ')})`); return 2; }
+    try { recordSpend(rest[0], rest[1], { now, cfg, target: tgt && tgt !== 'primary' ? tgt : null }); out(`spent; ${rest[0]} +$${Number(rest[1]).toFixed(4)}`); return 0; } catch (e) { out(`spend failed: ${e.message}`); return 2; }
   }
   if (cmd === 'record-fallback') {
     const ri = rest.indexOf('--reason');
