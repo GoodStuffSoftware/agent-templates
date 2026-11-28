@@ -434,11 +434,12 @@ test('runner: the workspace spend limit (400) trips the breaker at once; a 429 i
     assert.equal(wall.code, 3);
     assert.match(wall.out, /^API review unavailable: HTTP 400: You have reached your specified workspace API usage limits/);
     assert.equal(g.calls.length, 1, 'no retry against a hard wall');
-    assert.ok(t.ledger().tripped);
+    assert.ok(t.ledger().wsTrips.review, "the workspace limit trips its own workspace lane");
+    assert.equal(t.ledger().tripped, null);
     const d = decide('review', { cfg: CFG, env: KEYENV });
     assert.equal(d.decision, 'plan');
-    assert.match(d.reason, /failed 1 time in a row/);
-    assert.match(status({ cfg: CFG, env: KEYENV }).text, /BREAKER TRIPPED/);
+    assert.match(d.reason, /review workspace hit its limit/);
+    assert.match(status({ cfg: CFG, env: KEYENV }).text, /WORKSPACE TRIPPED review \(review\)/);
   } finally { t.fx.cleanup(); }
 });
 
@@ -1448,5 +1449,90 @@ test('rejects log is capped: past 64 KiB it is cut back to its newest lines with
     assert.throws(() => record('review', 1, 'a', { cfg: CFG, path: small, now: T('2026-11-16T00:00:00Z') }), /refused/);
     assert.throws(() => record('review', 2, 'b', { cfg: CFG, path: small, now: T('2026-11-16T00:00:01Z') }), /refused/);
     assert.equal(readRejects(small).length, 2);
+  } finally { fx.cleanup(); }
+});
+
+// --- 0.31.82: a workspace-limit trip is scoped to its workspace ---------------------------
+
+const WSCFG = { ...CFG, categoryWorkspaces: { review: 'reviewers', workers: 'workers' } };
+const WSNOW = '2026-11-16T00:00:00Z';
+const decWs = (fx, cat, cfg = WSCFG) => decide(cat, { now: T(WSNOW), cfg, env: KEYENV, path: ledgerIn(fx) });
+const readCycle = (fx) => Object.values(JSON.parse(readFileSync(ledgerIn(fx), 'utf8')).cycles)[0];
+
+test('workspace trip: a reviewers-workspace limit blocks review, workers keeps routing on primary', () => {
+  const fx = makeFixture();
+  try {
+    const r = recordFailure('workspace limit: API Error: 400 usage limits', { now: T(WSNOW), cfg: WSCFG, path: ledgerIn(fx), hard: true, category: 'review', workspace: true });
+    assert.equal(r.tripped, true);
+    const rv = decWs(fx, 'review');
+    assert.equal(rv.decision, 'plan');
+    assert.match(rv.reason, /reviewers workspace hit its limit/);
+    assert.equal(decWs(fx, 'workers').decision, 'api');
+    const c = readCycle(fx);
+    assert.equal(c.tripped, null);
+    assert.deepEqual(Object.keys(c.wsTrips), ['reviewers']);
+    assert.equal(c.wsTrips.reviewers.category, 'review');
+    assert.equal(c.wsTrips.reviewers.workspace, 'reviewers');
+    assert.match(status({ now: T(WSNOW), cfg: WSCFG, path: ledgerIn(fx) }).text, /WORKSPACE TRIPPED reviewers \(review\)/);
+    // a successful review run in that workspace re-opens it
+    record('review', 1, 'r', { apiKeySource: 'ANTHROPIC_API_KEY', now: T(WSNOW), cfg: WSCFG, path: ledgerIn(fx) });
+    assert.equal(readCycle(fx).wsTrips.reviewers, undefined);
+  } finally { fx.cleanup(); }
+});
+
+test('workspace trip: a workspace id mapping never lands in the record (category name instead)', () => {
+  const fx = makeFixture();
+  try {
+    const cfg = { ...WSCFG, categoryWorkspaces: { review: 'wrkspc_abc123', workers: 'workers' } };
+    recordFailure('workspace limit: x', { now: T(WSNOW), cfg, path: ledgerIn(fx), hard: true, category: 'review', workspace: true });
+    assert.doesNotMatch(JSON.stringify(readCycle(fx).wsTrips), /wrkspc_/);
+    assert.equal(Object.values(readCycle(fx).wsTrips)[0].workspace, 'review');
+  } finally { fx.cleanup(); }
+});
+
+test('target trip: any other hard failure (org credit, key) still blocks every category on the target', () => {
+  const fx = makeFixture();
+  const fx2 = makeFixture();
+  try {
+    recordFailure('HTTP 402: credit balance too low', { now: T(WSNOW), cfg: WSCFG, path: ledgerIn(fx), hard: true, category: 'review' });
+    assert.equal(decWs(fx, 'review').decision, 'plan');
+    assert.equal(decWs(fx, 'workers').decision, 'plan');
+    assert.match(decWs(fx, 'workers').reason, /API runs failed/);
+    assert.equal(readCycle(fx).tripped.scope, 'target');
+    assert.equal(readCycle(fx).tripped.category, 'review');
+    // a workspace failure with no known category cannot be scoped: whole target
+    recordFailure('workspace limit: x', { now: T(WSNOW), cfg: WSCFG, path: ledgerIn(fx2), hard: true, workspace: true });
+    assert.equal(decWs(fx2, 'workers').decision, 'plan');
+  } finally { fx.cleanup(); fx2.cleanup(); }
+});
+
+test('legacy trip: a target-level "workspace limit:" trip without scope no longer blocks other categories; other legacy trips still do', () => {
+  const fx = makeFixture();
+  try {
+    const seed = (reason) => {
+      mkdirSync(dirname(ledgerIn(fx)), { recursive: true });
+      writeFileSync(ledgerIn(fx), JSON.stringify({ cycles: { '2026-11-01': { spent: {}, n: {}, turn: {}, fails: 1, tripped: { at: '2026-11-15T00:00:00.000Z', reason }, entries: [] } } }));
+    };
+    seed('workspace limit: API Error: 400 usage limit');
+    assert.equal(decWs(fx, 'workers').decision, 'api');
+    const st = status({ now: T(WSNOW), cfg: WSCFG, path: ledgerIn(fx) }).text;
+    assert.match(st, /legacy workspace-limit trip/);
+    assert.doesNotMatch(st, /BREAKER TRIPPED/);
+    seed('org spend cap: enforced_spend_limit_reached');
+    assert.equal(decWs(fx, 'workers').decision, 'plan');
+    seed('HTTP 402: credit balance too low');
+    assert.equal(decWs(fx, 'review').decision, 'plan');
+  } finally { fx.cleanup(); }
+});
+
+test('workspace trip: a named target lane keeps the whole-lane trip (its own key and org)', () => {
+  const fx = makeFixture();
+  try {
+    const cfg = { ...WSCFG, targets: { primary: { name: 'primary', keySource: 'env:AC_API_KEY', builtin: true }, spare: { name: 'spare', keySource: 'env:AC_KEY_A', workspace: '', admin: '' } }, categoryTargets: { review: ['spare'], workers: ['spare'] } };
+    const env = { ...KEYENV, AC_KEY_A: 'present' };
+    recordFailure('workspace limit: x', { now: T(WSNOW), cfg, path: ledgerIn(fx), hard: true, target: 'spare', category: 'review', workspace: true });
+    assert.equal(decide('review', { now: T(WSNOW), cfg, env, path: ledgerIn(fx) }).decision, 'plan');
+    assert.equal(decide('workers', { now: T(WSNOW), cfg, env, path: ledgerIn(fx) }).decision, 'plan');
+    assert.ok(readCycle(fx).lanes.spare.tripped);
   } finally { fx.cleanup(); }
 });

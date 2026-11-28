@@ -254,8 +254,8 @@ export async function runApi({
       });
     } catch (e) { ledgerFailed(`$${(usd - booked).toFixed(4)} not recorded`, e); }
   };
-  const noteFailure = (reason, hard = false) => {
-    try { recordFailure(reason, { cfg, now, hard, target: tn }); } catch (e) { ledgerFailed('the failure count was not recorded', e); }
+  const noteFailure = (reason, hard = false, workspace = false) => {
+    try { recordFailure(reason, { cfg, now, hard, target: tn, category, workspace }); } catch (e) { ledgerFailed('the failure count was not recorded', e); }
   };
   const fail = (unavailable, reason, capped = false) => {
     const r = scrub(reason, key).slice(0, 200);
@@ -329,7 +329,8 @@ export async function runApi({
         const cap = isCapFailure({ status, text: msg, raw });
         if (isUnavailable({ status, text: msg }) || cap) {
           const reason = `HTTP ${status || '?'}: ${msg}`.slice(0, 200);
-          noteFailure(reason, isSpendLimit({ status, text: msg }) || isEnforcedSpendCap({ status, raw }));
+          const wsLimit = isSpendLimit({ status, text: msg });
+          noteFailure(reason, wsLimit || isEnforcedSpendCap({ status, raw }), wsLimit);
           return fail(true, reason, cap);
         }
         return fail(false, `HTTP ${status || '?'}: ${msg}`);

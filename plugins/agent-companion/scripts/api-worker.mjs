@@ -30,7 +30,7 @@ import { spawnSyncHidden } from './lib/proc.mjs';
 import { priceUsage } from './lib/pricing.mjs';
 import { opt, stateFile, REVIEWER_SESSION_ENV } from '../hooks/lib/context.mjs';
 import { loadConfig, resolveKey, resolveTargets, targetOf, recordFailure, TargetError, PRIMARY } from './lib/api-credits.mjs';
-import { validKeyShape, scrub, resolveModel, isCapFailure, isEnforcedSpendCap } from './lib/api-run.mjs';
+import { validKeyShape, scrub, resolveModel, isCapFailure, isEnforcedSpendCap, isSpendLimit } from './lib/api-run.mjs';
 import { parseCommands, baseName } from '../hooks/lib/process-kill-guard.mjs';
 import { envDumpHits } from '../hooks/lib/env-dump-guard.mjs';
 import { accessReason, bashPathReason, normDirs, validateAllowDir, normPath, expandHome, staticDir, claudeDir, isUnder, denyNameReason, WRITE_BLOCKED } from './lib/api-worker-paths.mjs';
@@ -565,7 +565,7 @@ ${prompt}` : prompt, options });
     const why = `${errs} ${text}`;
     const capped = status === 'failed' && !(usd > 0) && (isCapFailure({ status: 400, text: why, raw: why }) || isEnforcedSpendCap({ status: 429, raw: why }));
     // Only with named targets in play (a named lane, or a list with a later target to fail over to): with the options unset nothing is tripped, as 0.31.71.
-    if (capped && (named || chain.length > 1)) { try { recordFailure(`worker run capped: ${why.replace(/\s+/g, ' ').slice(0, 80)}`, { cfg, hard: true, target: named ? tgt : null }); } catch { /* the loop still moves on */ } }
+    if (capped && (named || chain.length > 1)) { try { recordFailure(`worker run capped: ${why.replace(/\s+/g, ' ').slice(0, 80)}`, { cfg, hard: true, target: named ? tgt : null, category: CATEGORY, workspace: isSpendLimit({ status: 400, text: why }) }); } catch { /* the loop still moves on */ } }
     return out(status, { ...base, text, ...(capped ? { capped: true } : {}), reason: `${result.subtype}${errs ? `: ${errs}` : ''}${bookNote}` });
     };
     // The first target (primary only with the options unset); a capped run goes to the next target the governor still answers api for. Past the last, the refusal is the plan, as today.
