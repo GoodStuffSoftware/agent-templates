@@ -76,6 +76,10 @@ export function isSpendLimit({ status, text }) {
   return Number(status) === 400 && SPEND_LIMIT_RE.test(String(text || ''));
 }
 
+// 0.31.82: only an error text that names the workspace is scoped to one workspace's lane. The same regex also matches org-level
+// wordings ("usage limit", "spend limit", "monthly limit", "specified ... limit"); those trip the whole target.
+export const isWorkspaceLimit = ({ status, text }) => isSpendLimit({ status, text }) && /workspace/i.test(String(text || ''));
+
 // 0.31.72: the org tier cap answers 429 rate_limit_error with error.details.error_code enforced_spend_limit_reached. Unlike an
 // ordinary 429 it is a wall until the next month: never retried, the lane trips at once, and a job with a later target fails over.
 export function isEnforcedSpendCap({ status, raw }) {
@@ -329,8 +333,9 @@ export async function runApi({
         const cap = isCapFailure({ status, text: msg, raw });
         if (isUnavailable({ status, text: msg }) || cap) {
           const reason = `HTTP ${status || '?'}: ${msg}`.slice(0, 200);
-          const wsLimit = isSpendLimit({ status, text: msg });
-          noteFailure(reason, wsLimit || isEnforcedSpendCap({ status, raw }), wsLimit);
+          const spendLim = isSpendLimit({ status, text: msg });
+          const wsLimit = isWorkspaceLimit({ status, text: msg });
+          noteFailure(reason, spendLim || isEnforcedSpendCap({ status, raw }), wsLimit);
           return fail(true, reason, cap);
         }
         return fail(false, `HTTP ${status || '?'}: ${msg}`);

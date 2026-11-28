@@ -688,7 +688,7 @@ test('allow dirs: a parent of the home dir is refused; plan mode denies credenti
 // 0.31.81 ledger fix: spend is booked turn by turn, so a thrown iterator or a kill keeps its cost; allowPush is a per-run opt-in.
 function spendCredits() {
   const log = { decide: [], spend: [], record: [] };
-  return { log, decide: (c) => { log.decide.push(c); return { decision: 'api', reason: 'ok' }; }, spend: (c, usd, target) => { log.spend.push({ c, usd, target }); }, record: (c, usd, meta, target, booked) => { log.record.push({ c, usd, meta, target, booked }); } };
+  return { log, decide: (c) => { log.decide.push(c); return { decision: 'api', reason: 'ok' }; }, spend: (c, usd, target) => { log.spend.push({ c, usd, target }); }, record: (c, usd, meta, target, booked, opts) => { log.record.push({ c, usd, meta, target, booked, opts }); } };
 }
 const sumUsd = (rows) => rows.reduce((a, r) => a + r.usd, 0);
 const usage = (input, output) => ({ input_tokens: input, output_tokens: output });
@@ -710,6 +710,17 @@ test('ledger: spend is booked at every paid turn, before the next message arrive
   assert.ok(credits.log.spend.every((s) => s.c === 'workers' && s.usd > 0));
   assert.equal(credits.log.record.length, 1, 'one closing record');
   assert.ok(Math.abs(credits.log.record[0].booked - sumUsd(credits.log.spend)) < 1e-9, 'the record names the part already booked');
+});
+
+test('ledger: a run books its real outcome, so a failed run cannot re-open a tripped workspace; the start time rides along', async () => {
+  const ok = spendCredits();
+  const t0 = Date.now();
+  await run(fakeSdk(async function* () { yield init(); yield assistant('m1', 'one', usage(2000, 300)); yield result({ total_cost_usd: 0.01 }); }), { credits: ok });
+  assert.equal(ok.log.record[0].opts.success, true);
+  assert.ok(ok.log.record[0].opts.startedAt >= t0 && ok.log.record[0].opts.startedAt <= Date.now());
+  const bad = spendCredits();
+  await run(fakeSdk(async function* () { yield init(); yield assistant('m1', 'half', usage(2000, 300)); throw new Error('stream broke'); }), { credits: bad });
+  assert.equal(bad.log.record[0].opts.success, false);
 });
 
 test('ledger: a thrown SDK iterator still books the spend so far and returns failed', async () => {

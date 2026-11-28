@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { makeFixture, runScript, PLUGIN_ROOT } from './helpers.mjs';
 import {
   DEFAULT_SHARES, reviewShareLines, decide, record, recordFailure, recordFallback, reviewStats, summarizeReviews, reviewSummaryLine, status, summaryLine, cycleOf,
-  keyConfigured, rejectsPath, rejectsInCycle, REJECTS_MAX_BYTES, billingStatusLines, billingGaps, parseKeySource, parseShares, sharesWarning,
+  keyConfigured, rejectsPath, rejectsInCycle, REJECTS_MAX_BYTES, billingStatusLines, billingGaps, parseKeySource, parseShares, sharesWarning, clearTrips, ledgerPath,
 } from '../scripts/lib/api-credits.mjs';
 import { runApi, validKeyShape, isUnavailable, isWorkspaceMissing, isSpendLimit, hardUsdFrom, softUsdFrom, reviewLimits, reviewLimitsLine, OFFICIAL_ENDPOINT, SLOW_REVIEW_MS, HUNG_MS, SOFT_USD, DEFAULT_HARD_USD } from '../scripts/lib/api-run.mjs';
 import { makeTools } from '../scripts/lib/api-tools.mjs';
@@ -1456,7 +1456,7 @@ test('rejects log is capped: past 64 KiB it is cut back to its newest lines with
 
 const WSCFG = { ...CFG, categoryWorkspaces: { review: 'reviewers', workers: 'workers' } };
 const WSNOW = '2026-11-16T00:00:00Z';
-const decWs = (fx, cat, cfg = WSCFG) => decide(cat, { now: T(WSNOW), cfg, env: KEYENV, path: ledgerIn(fx) });
+const decWs = (fx, cat, cfg = WSCFG) => decide(cat, { now: T(WSNOW), cfg, env: KEYENV, path: ledgerIn(fx), peek: true });
 const readCycle = (fx) => Object.values(JSON.parse(readFileSync(ledgerIn(fx), 'utf8')).cycles)[0];
 
 test('workspace trip: a reviewers-workspace limit blocks review, workers keeps routing on primary', () => {
@@ -1514,14 +1514,123 @@ test('legacy trip: a target-level "workspace limit:" trip without scope no longe
       writeFileSync(ledgerIn(fx), JSON.stringify({ cycles: { '2026-11-01': { spent: {}, n: {}, turn: {}, fails: 1, tripped: { at: '2026-11-15T00:00:00.000Z', reason }, entries: [] } } }));
     };
     seed('workspace limit: API Error: 400 usage limit');
-    assert.equal(decWs(fx, 'workers').decision, 'api');
-    const st = status({ now: T(WSNOW), cfg: WSCFG, path: ledgerIn(fx) }).text;
+    const HARD = { ...WSCFG, workspaceLimits: { workers: 50 }, workspaceLimitHard: { workers: true } };
+    assert.equal(decWs(fx, 'workers', HARD).decision, 'api');
+    const st = status({ now: T(WSNOW), cfg: HARD, path: ledgerIn(fx) }).text;
     assert.match(st, /legacy workspace-limit trip/);
     assert.doesNotMatch(st, /BREAKER TRIPPED/);
     seed('org spend cap: enforced_spend_limit_reached');
     assert.equal(decWs(fx, 'workers').decision, 'plan');
     seed('HTTP 402: credit balance too low');
     assert.equal(decWs(fx, 'review').decision, 'plan');
+  } finally { fx.cleanup(); }
+});
+
+// --- 0.31.82 fix round: scope only on a text that names the workspace, legacy exemption, manual re-open, late runs ---
+
+const WSHARD = { ...WSCFG, workspaceLimits: { reviewers: 50, workers: 50 }, workspaceLimitHard: { reviewers: true, workers: true } };
+const seedLegacy = (fx, reason = 'workspace limit: API Error: 400 usage limit') => {
+  mkdirSync(dirname(ledgerIn(fx)), { recursive: true });
+  writeFileSync(ledgerIn(fx), JSON.stringify({ cycles: { '2026-11-01': { spent: {}, n: {}, turn: {}, fails: 1, tripped: { at: '2026-11-15T00:00:00.000Z', reason }, entries: [] } } }));
+};
+
+test('isWorkspaceLimit: only a 400 spend-limit text that names the workspace is workspace-scoped', async () => {
+  const { isWorkspaceLimit } = await import('../scripts/lib/api-run.mjs');
+  assert.equal(isWorkspaceLimit({ status: 400, text: 'You have reached your specified workspace API usage limits.' }), true);
+  assert.equal(isWorkspaceLimit({ status: 400, text: 'You have reached your specified API usage limits.' }), false);
+  assert.equal(isWorkspaceLimit({ status: 400, text: 'monthly limit reached' }), false);
+  assert.equal(isWorkspaceLimit({ status: 429, text: 'workspace usage limit' }), false);
+  assert.equal(isSpendLimit({ status: 400, text: 'You have reached your specified API usage limits.' }), true, 'still a hard wall');
+});
+
+test('runner: an org-level usage-limit 400 (no workspace named) trips the whole target, not one workspace', async () => {
+  const t = rig();
+  try {
+    const g = stubFetch([apiError(400, 'You have reached your specified API usage limits. You will regain access on 2026-12-01 at 00:00 UTC')]);
+    const wall = await t.run(g);
+    assert.equal(wall.code, 3);
+    assert.equal(g.calls.length, 1, 'no retry against a hard wall');
+    const l = t.ledger();
+    assert.ok(l.tripped && l.tripped.scope === 'target', 'the whole target trips');
+    assert.ok(!l.wsTrips || Object.keys(l.wsTrips).length === 0, 'no workspace lane trips');
+  } finally { t.fx.cleanup(); }
+});
+
+test('legacy trip: exempt on the primary only for a category whose workspace has a "!" limit; blocks the rest and every named lane', () => {
+  const fx = makeFixture();
+  try {
+    seedLegacy(fx);
+    // both categories have "!" limits: not blocking
+    assert.equal(decWs(fx, 'workers', WSHARD).decision, 'api');
+    assert.equal(decWs(fx, 'review', WSHARD).decision, 'api');
+    // only reviewers has one: workers (plain or no limit) is blocked
+    const half = { ...WSHARD, workspaceLimits: { reviewers: 50, workers: 50 }, workspaceLimitHard: { reviewers: true } };
+    assert.equal(decWs(fx, 'review', half).decision, 'api');
+    assert.equal(decWs(fx, 'workers', half).decision, 'plan');
+    assert.equal(decWs(fx, 'workers', WSCFG).decision, 'plan', 'no limit at all: blocked');
+    const st = status({ now: T(WSNOW), cfg: half, path: ledgerIn(fx) }).text;
+    assert.match(st, /legacy workspace-limit trip/);
+    assert.match(st, /clear/);
+    // a named lane never takes the exemption
+    mkdirSync(dirname(ledgerIn(fx)), { recursive: true });
+    writeFileSync(ledgerIn(fx), JSON.stringify({ cycles: { '2026-11-01': { spent: {}, n: {}, turn: {}, fails: 0, tripped: null, entries: [], lanes: { spare: { spent: {}, n: {}, fails: 1, tripped: { at: '2026-11-15T00:00:00.000Z', reason: 'workspace limit: x' } } } } } }));
+    const cfg = { ...WSHARD, targets: { primary: { name: 'primary', keySource: 'env:AC_API_KEY', builtin: true }, spare: { name: 'spare', keySource: 'env:AC_KEY_A', workspace: '', admin: '' } }, categoryTargets: { review: ['spare'], workers: ['spare'] } };
+    assert.equal(decide('workers', { now: T(WSNOW), cfg, env: { ...KEYENV, AC_KEY_A: 'present' }, path: ledgerIn(fx) }).decision, 'plan');
+  } finally { fx.cleanup(); }
+});
+
+test('clear: re-opens one category\'s workspace, or every trip and the lane breaker; workers has a way back with no successful run', () => {
+  const fx = makeFixture();
+  try {
+    const o = { now: T(WSNOW), cfg: WSCFG, path: ledgerIn(fx) };
+    recordFailure('workspace limit: w', { ...o, hard: true, category: 'workers', workspace: true });
+    recordFailure('workspace limit: r', { ...o, hard: true, category: 'review', workspace: true });
+    assert.equal(decWs(fx, 'workers').decision, 'plan');
+    assert.match(status(o).text, /clear workers/);
+    assert.deepEqual(clearTrips('workers', o), ['workers']);
+    assert.equal(decWs(fx, 'workers').decision, 'api');
+    assert.equal(decWs(fx, 'review').decision, 'plan', 'review stays tripped');
+    assert.deepEqual(clearTrips(null, { ...o, all: true }), ['reviewers']);
+    assert.equal(decWs(fx, 'review').decision, 'api');
+    recordFailure('credit', { ...o, hard: true });
+    assert.equal(decWs(fx, 'review').decision, 'plan');
+    assert.deepEqual(clearTrips('review', o), [], 'a category clear leaves the lane breaker');
+    assert.deepEqual(clearTrips(null, { ...o, all: true }), ['target']);
+    assert.equal(decWs(fx, 'review').decision, 'api');
+  } finally { fx.cleanup(); }
+});
+
+test('CLI: record --failed and --started-at keep a tripped workspace; clear <category> re-opens it', async () => {
+  const fx = makeFixture();
+  try {
+    const o = { now: T(WSNOW), cfg: WSCFG };
+    const cyc = () => Object.values(JSON.parse(readFileSync(ledgerPath(), 'utf8')).cycles)[0];
+    recordFailure('workspace limit: w', { ...o, hard: true, category: 'workers', workspace: true });
+    const go = async (args) => { const lines = []; const code = await creditsMain([...args, '--now', WSNOW], { out: (x) => lines.push(x), cfg: WSCFG, env: KEYENV }); return { code, out: lines.join('\n') }; };
+    const rec = ['record', 'workers', '1', 'late', '--api-key-source', 'ANTHROPIC_API_KEY'];
+    assert.equal((await go([...rec, '--failed'])).code, 0);
+    assert.ok(cyc().wsTrips.workers, '--failed keeps the trip');
+    assert.equal((await go([...rec, '--started-at', '2026-11-15T00:00:00Z'])).code, 0);
+    assert.ok(cyc().wsTrips.workers, 'a run that started before the trip keeps it');
+    const c = await go(['clear', 'workers']);
+    assert.match(c.out, /cleared: workers/);
+    assert.equal(cyc().wsTrips.workers, undefined);
+    assert.equal((await go(['clear', 'nope'])).code, 2);
+  } finally { fx.cleanup(); }
+});
+
+test('workers trip: a failed run, or a run that began before the trip, does not re-open the workspace; a later success does', () => {
+  const fx = makeFixture();
+  try {
+    const o = { now: T(WSNOW), cfg: WSCFG, path: ledgerIn(fx), apiKeySource: 'ANTHROPIC_API_KEY' };
+    const tripAt = T(WSNOW);
+    recordFailure('workspace limit: w', { now: tripAt, cfg: WSCFG, path: ledgerIn(fx), hard: true, category: 'workers', workspace: true });
+    record('workers', 1, 'late', { ...o, success: false });
+    assert.ok(readCycle(fx).wsTrips.workers, 'a failed run books spend but does not clear');
+    record('workers', 1, 'late', { ...o, startedAt: tripAt - 60000 });
+    assert.ok(readCycle(fx).wsTrips.workers, 'a run that started before the trip does not clear');
+    record('workers', 1, 'later', { ...o, startedAt: tripAt + 1000 });
+    assert.equal(readCycle(fx).wsTrips.workers, undefined, 'a run that started after the trip and worked does');
   } finally { fx.cleanup(); }
 });
 
