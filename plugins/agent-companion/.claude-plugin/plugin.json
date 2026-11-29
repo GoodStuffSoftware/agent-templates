@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.31.82",
+  "version": "0.31.83",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
     "name": "Good Stuff Software"
@@ -382,6 +382,12 @@
       "type": "string",
       "title": "API targets: named keys (and workspaces) work can be sent to",
       "description": "JSON object naming extra API targets: {\"name\":{\"key\":\"bws:<secret>\" or \"env:<NAME>\",\"workspace\":\"<workspace id, optional>\",\"admin\":\"<Admin API key source, optional>\",\"budget\":<USD, optional>}}. Names are a-z, 0-9, _ and -; \"primary\" is built in (api_credits_key_source) and cannot be redefined. Each target has its own breaker and budget lane, and every booked run records its target; status, credits and the cost report list them grouped by organization id, and a target whose admin key is missing or failing shows \"no cost data\". A job can name a target with `--target <name>` (api-review.mjs, api-worker.mjs) or the brief line `API: target=<name>`. Key values are read in-process only. In budget mode \"credit\" an anchored target (`credits anchor <usd> --target <name>`) is gated on its remaining credit minus api_credits_reserve_usd, and its budget field applies only without an anchor. Empty (default) = no extra targets and behaviour is unchanged.",
+      "default": ""
+    },
+    "api_target_groups": {
+      "type": "string",
+      "title": "API targets: group targets that share one org's spend limit",
+      "description": "Shipped default: empty (no groups; every target is its own budget and trip lane, as before). JSON object of groups: {\"org-b\":{\"targets\":[\"reviewers-b\",\"workers-b\"],\"budget\":100,\"resetDay\":15,\"resetHour\":0}}. targets: names from api_targets (not primary; a target is in at most one group). budget: the org's shared spend limit in USD; spend booked on any member counts against it, and a member's own api_targets budget still applies as a per-target ceiling inside the period. resetDay (1-28) and resetHour (0-23, optional, default 0), UTC: when that org's own period starts; the group's budget, status figures and trips use the period from its latest reset to the next, not api_credits_cycle_day. A hard failure (an org spend limit, the enforced cap, or credit exhaustion) on one member blocks every member until the group's next reset, a successful run on any member (one that started before the trip does not count) or `api-credits.mjs clear all --target <member>`; a trip made before a reset stops blocking after it. A workspace-limit 400 or a bad key trips only that member. Spend booked this plugin cycle on the members counts in the group period its timestamp falls in.",
       "default": ""
     },
     "api_category_targets": {

@@ -165,6 +165,55 @@ export function parseCategoryTargets(raw) {
   return out;
 }
 
+// --- target groups (0.31.83) ---------------------------------------------------------------
+// Named targets that live in ONE org can be grouped (option api_target_groups, JSON):
+//   {"org-b":{"targets":["reviewers-b","workers-b"],"budget":100,"resetDay":15,"resetHour":0}}
+// budget: the org's shared spend limit in USD (spend booked on any member counts); resetDay 1-28 and resetHour 0-23 (optional, default 0)
+// are UTC and say when the org's own period starts. A target belongs to at most one group; "primary" cannot be grouped. With the option
+// unset there are no groups and nothing below runs.
+export function parseGroups(raw, targets = {}) {
+  const groups = {};
+  const errors = [];
+  const s = String(raw ?? '').trim();
+  if (!s) return { groups, errors };
+  let j = null;
+  try { j = JSON.parse(s); } catch { errors.push('api_target_groups is not valid JSON'); }
+  if (j && typeof j === 'object' && !Array.isArray(j)) {
+    const taken = new Set();
+    for (const [k, v] of Object.entries(j)) {
+      const name = String(k).trim().toLowerCase();
+      if (!TARGET_NAME_RE.test(name)) { errors.push(`group name "${String(k).slice(0, 40)}" is not allowed (a-z, 0-9, _ -)`); continue; }
+      const list = [...new Set((Array.isArray(v && v.targets) ? v.targets : []).map((x) => String(x).trim().toLowerCase()).filter(Boolean))];
+      const bad = list.find((n) => !targets[n] || taken.has(n));
+      if (!list.length) { errors.push(`group ${name}: targets must list at least one api_targets name`); continue; }
+      if (bad) { errors.push(`group ${name}: target "${bad.slice(0, 40)}" is not a named api_targets entry, or is already in another group`); continue; }
+      if (groups[name]) { errors.push(`group ${name}: another group has the same name apart from letter case`); continue; }
+      const budget = v.budget;
+      const day = v.resetDay;
+      const hour = v.resetHour === undefined || v.resetHour === null ? 0 : v.resetHour;
+      if (!(typeof budget === 'number' && Number.isFinite(budget) && budget > 0)) { errors.push(`group ${name}: budget must be a positive number of USD`); continue; }
+      if (typeof day !== 'number' || !Number.isInteger(day) || day < 1 || day > 28) { errors.push(`group ${name}: resetDay must be a whole number 1-28`); continue; }
+      if (typeof hour !== 'number' || !Number.isInteger(hour) || hour < 0 || hour > 23) { errors.push(`group ${name}: resetHour must be a whole number 0-23`); continue; }
+      for (const n of list) taken.add(n);
+      groups[name] = { name, targets: list, budget, resetDay: day, resetHour: hour };
+    }
+  } else if (j !== null) errors.push('api_target_groups must be a JSON object of groups');
+  return { groups, errors };
+}
+
+export const groupOf = (cfg, target) => Object.values((cfg && cfg.groups) || {}).find((g) => g.targets.includes(target)) || null;
+
+// The group's period that holds nowMs: from its latest reset to the next one (UTC).
+export function groupPeriod(nowMs, g) {
+  const d = new Date(nowMs);
+  let y = d.getUTCFullYear();
+  let m = d.getUTCMonth();
+  if (nowMs < Date.UTC(y, m, g.resetDay, g.resetHour)) { m -= 1; if (m < 0) { m = 11; y -= 1; } }
+  const start = Date.UTC(y, m, g.resetDay, g.resetHour);
+  const end = Date.UTC(m === 11 ? y + 1 : y, (m + 1) % 12, g.resetDay, g.resetHour);
+  return { start, end };
+}
+
 const builtinPrimary = (cfg) => ({ name: PRIMARY, keySource: cfg.keySource, workspace: '', admin: '', budget: cfg.budget, builtin: true });
 
 // The ordered targets a job of `category` may use. `explicit` (--target, or an `API: target=` brief line) starts the list at that
@@ -193,6 +242,7 @@ export function loadConfig(o = opt) {
   const ratio = Number(o('api_credits_review_ratio', 0.5));
   const est = Number(o('api_credits_item_estimate_usd', 2));
   const tp = parseTargets(o('api_targets', ''));
+  const tg = parseGroups(o('api_target_groups', ''), tp.targets);
   return {
     budget: Number.isFinite(budget) && budget > 0 ? budget : 200,
     cycleDay: day >= 1 && day <= 28 ? day : 1,
@@ -211,7 +261,8 @@ export function loadConfig(o = opt) {
     targets: { [PRIMARY]: { name: PRIMARY, keySource: String(o('api_credits_key_source', DEFAULT_KEY_SOURCE) || '').trim(), workspace: '', admin: '', budget: Number.isFinite(budget) && budget > 0 ? budget : 200, builtin: true }, ...tp.targets },
     bwsTokenSource: String(o('api_bws_token_source', DEFAULT_BWS_TOKEN_SOURCE) || '').trim() || DEFAULT_BWS_TOKEN_SOURCE,
     categoryTargets: parseCategoryTargets(o('api_category_targets', '')),
-    targetErrors: tp.errors,
+    groups: tg.groups,
+    targetErrors: [...tp.errors, ...tg.errors],
   };
 }
 
@@ -474,7 +525,7 @@ export function decide(category, { now = Date.now(), cfg = loadConfig(), path = 
       for (const t of usable) {
         const r = t.name === PRIMARY
           ? evalPrimary(category, { cfg, c, cy, billing, now, anchor: anchorMap[PRIMARY] || null, led })
-          : evalNamed(category, t, { c, cfg, led, anchor: anchorMap[String(t.name).toLowerCase()] || null, snap: (targetBilling || {})[t.name] || null });
+          : evalNamed(category, t, { c, cfg, led, now, anchor: anchorMap[String(t.name).toLowerCase()] || null, snap: (targetBilling || {})[t.name] || null });
         if (r.api) { hit = { t, tail: r.tail }; break; }
         reasons.push(t.name === PRIMARY ? r.reason : `target ${t.name}: ${r.reason}`);
       }
@@ -583,10 +634,84 @@ function evalPrimary(category, { cfg, c, cy, billing, now, anchor = null, led = 
 
 // A named target's lane: its own breaker and booked spend; its optional budget is a plain ceiling (no pacing: a failover target
 // is for the runs the earlier targets could not take). No budget set: only its breaker and the provider's own limits bound it.
-function evalNamed(category, t, { c, cfg = {}, led = null, anchor = null, snap = null }) {
+// --- group figures (0.31.83) ---------------------------------------------------------------
+// Ledger cycles in play: every kept cycle of the ledger (a group's period can start in the previous plugin cycle), else just `c`.
+const cyclesOf = (led, c) => (led && led.cycles ? Object.entries(led.cycles) : [['', c]]);
+// Booked spend of the group's members in [p.start, p.end) (only: one member). Entries carry their own timestamp, so spend counts in the
+// period it was booked in whatever plugin cycle holds it. Spend with no entry (recordSpend of a run that never closed) carries the
+// time it was booked (L.stamps) and counts in the period that holds it; an old untimed remainder (no stamp) counts toward the current
+// period when its plugin cycle overlaps that period (a safe over-count; it ends with the cycle).
+export function groupSpend(led, c, g, p, only = null) {
+  const names = only ? [only] : g.targets;
+  let usd = 0;
+  for (const [key, cyc] of cyclesOf(led, c)) {
+    for (const n of names) {
+      let entered = 0;
+      for (const e of entriesOf((cyc && cyc.entries) || [], n)) { entered += Number(e.usd) || 0; const at = tOf(e); if (at >= p.start && at < p.end) usd += Number(e.usd) || 0; }
+      const L = ((cyc && cyc.lanes) || {})[n];
+      const res = sum(L && L.spent) - entered;
+      if (!(res > 1e-9)) continue;
+      // Spend booked without an entry: recordSpend stamps its time (L.stamps), so it counts in the period that holds that time.
+      let stampedAll = 0;
+      let stampedIn = 0;
+      for (const s of (L && L.stamps) || []) { const u = Number(s.usd) || 0; stampedAll += u; const at = Date.parse(s.t); if (at >= p.start && at < p.end) stampedIn += u; }
+      usd += Math.min(stampedIn, res);
+      const legacy = res - stampedAll; // old untimed spend: the overlap rule
+      if (legacy > 1e-9 && key && ledgerCycleOverlaps(key, p)) usd += legacy;
+    }
+  }
+  return usd;
+}
+// A ledger cycle key is the cycle's start date; its length is a month (the day it starts on is the key's own day).
+function ledgerCycleOverlaps(key, p) {
+  const s = Date.parse(key);
+  if (!Number.isFinite(s)) return false;
+  const d = new Date(s);
+  const e = Date.UTC(d.getUTCMonth() === 11 ? d.getUTCFullYear() + 1 : d.getUTCFullYear(), (d.getUTCMonth() + 1) % 12, d.getUTCDate());
+  return s < p.end && e > p.start;
+}
+// The trip that blocks target `self` of group g in period p, or null: its own lane's trip, or a HARD trip of another member (the org's
+// limit or credit, not that member's own key), made at or after the period start, in any kept cycle. { at, reason, by, own }.
+export function groupTrip(led, c, g, p, self) {
+  let best = null;
+  for (const [, cyc] of cyclesOf(led, c)) {
+    for (const n of g.targets) {
+      const tr = (((cyc && cyc.lanes) || {})[n] || {}).tripped;
+      if (!tr || !(Date.parse(tr.at) >= p.start) || (n !== self && !tr.hard)) continue;
+      if (!best || Date.parse(tr.at) > Date.parse(best.at)) best = { at: tr.at, reason: tr.reason, by: n, own: n === self, hard: !!tr.hard };
+    }
+  }
+  return best;
+}
+// With no opts (the manual clear) every trip goes. After a success on member `self`: another member's trip goes only when it is hard (the
+// org takes work again; a member's bad key is its own), the member's own trip goes when ownSoft, and a trip made after the run started stays.
+function clearGroupTrips(led, c, g, { self = null, startedAt = null, ownSoft = true } = {}) {
+  for (const [, cyc] of cyclesOf(led, c)) for (const n of g.targets) {
+    const L = ((cyc && cyc.lanes) || {})[n];
+    if (!L) continue;
+    if (self !== null) {
+      const tr = L.tripped;
+      if (!tr && n !== self) continue;
+      if (tr && Number.isFinite(startedAt) && Date.parse(tr.at) > startedAt) continue;
+      if (tr && !tr.hard && !(n === self && ownSoft)) continue;
+    }
+    L.tripped = null; L.fails = 0;
+  }
+}
+
+function evalNamed(category, t, { c, cfg = {}, led = null, anchor = null, snap = null, now = Date.now() }) {
   const L = laneOf(c, t.name);
-  { const trip = blockingTrip(L, cfg, category); if (trip) return tripPlan(L, trip, category); }
-  const total = sum(L.spent);
+  const g = groupOf(cfg, t.name);
+  const p = g ? groupPeriod(now, g) : null;
+  if (g) {
+    const gt = groupTrip(led, c, g, p, t.name);
+    if (gt) return { api: false, reason: `${gt.own ? '' : `member ${gt.by} of group ${g.name} hit the org limit: `}tripped ${gt.at} (${gt.reason}); the whole group stays on the plan until its reset ${new Date(p.end).toISOString().slice(0, 16)}Z, a successful run, or \`api-credits.mjs clear all --target ${t.name}\`` };
+    const used = groupSpend(led, c, g, p);
+    const own = Math.max(0, L.n[category] || 0);
+    const avgG = own > 0 ? (L.spent[category] || 0) / own : 0;
+    if (g.budget - used <= avgG) return { api: false, reason: `group ${g.name}: $${Math.max(0, g.budget - used).toFixed(2)} left of its $${g.budget} budget this period (booked, reset ${new Date(p.end).toISOString().slice(0, 16)}Z)` };
+  } else { const trip = blockingTrip(L, cfg, category); if (trip) return tripPlan(L, trip, category); }
+  const total = g ? groupSpend(led, c, g, p, t.name) : sum(L.spent);
   const spent = L.spent[category] || 0;
   if (creditMode(cfg, anchor)) {
     const cnt = L.n[category] || 0;
@@ -662,16 +787,34 @@ export function record(category, usd, meta = '', { now = Date.now(), cfg = loadC
   const n = Number(usd);
   if (!Number.isFinite(n) || n < 0) throw new Error('usd must be a non-negative number');
   const tn = target && target !== PRIMARY ? String(target) : null;
-  return mutate(now, cfg, path, (c) => {
+  return mutate(now, cfg, path, (c, cy, led) => {
     const L = laneOf(c, tn);
-    L.spent[category] = (L.spent[category] || 0) + n - (Number(alreadyBooked) || 0);
+    // alreadyBooked is spend that recordSpend stamped: take those stamps back (this cycle first, then an older kept cycle). A run that
+    // straddles the plugin month boundary counts its early spend once: the older lane gives it up and this cycle books the whole run.
+    const already = Number(alreadyBooked) || 0;
+    let booked = n - already;
+    if (already > 0) {
+      let left = already - consumeStamps(L, category, already);
+      for (const oc of Object.values(led.cycles)) {
+        if (oc === c || left <= 1e-9) continue;
+        if (tn && !(oc.lanes && oc.lanes[tn])) continue;
+        const OL = laneOf(oc, tn);
+        const got = consumeStamps(OL, category, left);
+        if (got > 0) { OL.spent[category] = Math.max(0, (OL.spent[category] || 0) - got); booked += got; left -= got; }
+      }
+    }
+    L.spent[category] = (L.spent[category] || 0) + booked;
     if (count) L.n[category] = (L.n[category] || 0) + 1;
     c.entries.push({
       ...(id ? { id: String(id).slice(0, 40) } : {}), t: new Date(now).toISOString(), cat: category, ...(tn ? { target: tn.slice(0, 40) } : {}), usd: n, meta: String(meta).slice(0, 200),
       ...(detail ? { project: String(detail.project || '').slice(0, 80), model: String(detail.model || '').slice(0, 80), tokens: detail.tokens || null, turns: detail.turns ?? null, ...(detail.path ? { path: String(detail.path).slice(0, 20) } : {}), ...(detail.error ? { error: String(detail.error).slice(0, 200) } : {}), ...(Array.isArray(detail.notes) && detail.notes.length ? { notes: detail.notes.slice(0, 5).map((x) => String(x).slice(0, 120)) } : {}) } : {}),
     });
     if (c.entries.length > MAX_ENTRIES) c.entries.splice(0, c.entries.length - MAX_ENTRIES);
-    if (success && category !== 'workers') { L.fails = 0; L.tripped = null; }
+    // A grouped member: a success on any category re-opens the group (a workers run on the key proves the org takes work again), skipping
+    // trips made after the run started. The lane rule (a workers success never clears its own trip) holds for the member's own soft trip.
+    const grp = success && tn && groupOf(cfg, tn);
+    if (grp) clearGroupTrips(led, c, grp, { self: tn, startedAt, ownSoft: category !== 'workers' });
+    else if (success && category !== 'workers') { L.fails = 0; L.tripped = null; }
     // A run that worked proves the workspace takes work again, unless the trip is newer than the run's start: a run that began before
     // the trip and ended after it proves nothing about the limit that tripped meanwhile.
     if (success && L.wsTrips) {
@@ -688,7 +831,7 @@ export function record(category, usd, meta = '', { now = Date.now(), cfg = loadC
 // target-level trip on the lane is cleared too when `all` is true. Returns the workspaces re-opened.
 export function clearTrips(category = null, { now = Date.now(), cfg = loadConfig(), path = ledgerPath(), target = null, all = false } = {}) {
   if (category && !CATEGORIES.includes(category)) throw new Error(`unknown category "${category}"`);
-  return mutate(now, cfg, path, (c) => {
+  return mutate(now, cfg, path, (c, cy, led) => {
     const L = laneOf(c, target && target !== PRIMARY ? String(target) : null);
     const cleared = [];
     for (const [k, w] of Object.entries(L.wsTrips || {})) {
@@ -696,6 +839,12 @@ export function clearTrips(category = null, { now = Date.now(), cfg = loadConfig
       cleared.push(w.workspace || k); delete L.wsTrips[k];
     }
     if (all && L.tripped) { cleared.push('target'); L.tripped = null; L.fails = 0; }
+    // A group's trips are shared: clearing one member re-opens the whole group (every member, every kept cycle).
+    const g = all && target && target !== PRIMARY ? groupOf(cfg, String(target)) : null;
+    if (g) {
+      for (const [, cyc] of cyclesOf(led, c)) for (const n of g.targets) { const lbl = n === target ? 'target' : n; if ((((cyc && cyc.lanes) || {})[n] || {}).tripped && !cleared.includes(lbl)) cleared.push(lbl); }
+      clearGroupTrips(led, c, g);
+    }
     return cleared;
   });
 }
@@ -705,7 +854,31 @@ export function clearTrips(category = null, { now = Date.now(), cfg = loadConfig
 export function recordSpend(category, usd, { now = Date.now(), cfg = loadConfig(), path = ledgerPath(), target = null } = {}) {
   const n = Number(usd);
   if (!CATEGORIES.includes(category) || !Number.isFinite(n) || n <= 0) return;
-  mutate(now, cfg, path, (c) => { const L = laneOf(c, target); L.spent[category] = (L.spent[category] || 0) + n; });
+  mutate(now, cfg, path, (c) => {
+    const L = laneOf(c, target);
+    L.spent[category] = (L.spent[category] || 0) + n;
+    // The booking time, so a killed run's spend counts in the group period that holds it (see groupSpend).
+    const st = (L.stamps ||= []);
+    st.push({ t: new Date(now).toISOString(), cat: category, usd: n });
+    if (st.length > MAX_STAMPS) st.splice(0, st.length - MAX_STAMPS);
+  });
+}
+
+const MAX_STAMPS = 500;
+// Take back up to `amount` of a lane's stamped spend in `cat` (oldest first); returns how much was taken.
+function consumeStamps(L, cat, amount) {
+  let left = amount;
+  const keep = [];
+  for (const s of L.stamps || []) {
+    if (left > 1e-12 && s.cat === cat) {
+      const u = Number(s.usd) || 0;
+      if (u <= left + 1e-12) { left -= u; continue; }
+      keep.push({ ...s, usd: u - left }); left = 0; continue;
+    }
+    keep.push(s);
+  }
+  if (L.stamps) L.stamps = keep;
+  return amount - left;
 }
 
 // A review that ended partial, failed or stopped and was redone as a plan review: marks its ledger entry (looked up by the id
@@ -761,8 +934,13 @@ export function reviewStats({ since = null, until = null, path = ledgerPath() } 
 // failure (the workspace spend limit) trips it at once, so nothing retries against a wall.
 // 0.31.82: `workspace: true` (the workspace spend limit, HTTP 400) with a `category` trips only that category's workspace on the lane;
 // every other hard failure, and a workspace failure with no known category, trips the whole lane. The record names category and workspace.
-export function recordFailure(reason, { now = Date.now(), cfg = loadConfig(), path = ledgerPath(), hard = false, target = null, category = null, workspace = false } = {}) {
+export function recordFailure(reason, { now = Date.now(), cfg = loadConfig(), path = ledgerPath(), hard = false, target = null, category = null, workspace = false, credit = false } = {}) {
   return mutate(now, cfg, path, (c) => {
+    // 0.31.83, grouped members: a workspace-limit failure is the member's own workspace, so it trips that member only (never hard); credit
+    // exhaustion is the org's, so it is hard. A bad key stays soft.
+    const grouped = !!(target && target !== PRIMARY && groupOf(cfg, target));
+    const memberOnly = grouped && hard && workspace;
+    if (grouped && credit && !memberOnly) hard = true;
     const L = laneOf(c, target);
     const at = new Date(now).toISOString();
     const cat = category && CATEGORIES.includes(category) ? category : null;
@@ -772,7 +950,7 @@ export function recordFailure(reason, { now = Date.now(), cfg = loadConfig(), pa
       return { fails: L.fails || 0, tripped: true, scope: 'workspace' };
     }
     L.fails = (L.fails || 0) + 1;
-    if (hard || L.fails >= TRIP_AFTER) L.tripped = { at, reason: String(reason).slice(0, 120), scope: 'target', ...(cat ? { category: cat, workspace: wsNameOf(cfg, cat) } : {}) };
+    if (hard || L.fails >= TRIP_AFTER) L.tripped = { at, reason: String(reason).slice(0, 120), scope: 'target', ...(hard && !memberOnly ? { hard: true } : {}), ...(cat ? { category: cat, workspace: wsNameOf(cfg, cat) } : {}) };
     return { fails: L.fails, tripped: !!L.tripped, scope: 'target' };
   });
 }
@@ -783,7 +961,8 @@ export function status({ now = Date.now(), cfg = loadConfig(), path = ledgerPath
   let c = emptyCycle();
   let unreadable = null;
   const cy = cycleOf(now, cfg.cycleDay);
-  try { c = { ...emptyCycle(), ...(readLedger(path).cycles[cy.key] || {}) }; } catch (e) { unreadable = String((e && e.message) || e); }
+  let allCycles = null;
+  try { const l = readLedger(path); allCycles = l.cycles; c = { ...emptyCycle(), ...(l.cycles[cy.key] || {}) }; } catch (e) { unreadable = String((e && e.message) || e); }
   const total = sum(c.spent);
   const sh = cfg.shares;
   const lines = [];
@@ -803,7 +982,7 @@ export function status({ now = Date.now(), cfg = loadConfig(), path = ledgerPath
   if (c.tripped && isLegacyWorkspaceTrip(c.tripped)) lines.push(`legacy workspace-limit trip ${c.tripped.at} (does not block a category whose workspace has a "!" limit; blocks the rest; \`clear\` re-opens): ${c.tripped.reason}`);
   if (!c.tripped && c.fails) lines.push(`${c.fails} billing/auth failure(s) in a row (trips at ${TRIP_AFTER})`);
   // The primary lane's entries only (named targets are reported by targetLines); allEntries has every lane.
-  return { text: lines.join('\n'), total, cycle: cy, ledger: { ...c, entries: entriesOf(c.entries, PRIMARY), allEntries: c.entries } };
+  return { text: lines.join('\n'), total, cycle: cy, ledger: { ...c, entries: entriesOf(c.entries, PRIMARY), allEntries: c.entries, ...(allCycles && Object.keys(cfg.groups || {}).length ? { allCycles } : {}) } };
 }
 
 /// --- per-target report (0.31.72) --------------------------------------------------------------
@@ -811,14 +990,36 @@ export function status({ now = Date.now(), cfg = loadConfig(), path = ledgerPath
 export const namedTargets = (cfg) => Object.values((cfg && cfg.targets) || {}).filter((t) => !t.builtin);
 
 // One lane's booked figures and breaker, as a line for target `t`.
-function laneLine(t, c) {
+// A grouped member's figure is its own booked spend over the group period, the same figure the gate uses (evalNamed), not its plugin cycle.
+function laneLine(t, c, { cfg = null, now = Date.now() } = {}) {
   const L = laneOf(c, t.name);
-  const spent = sum(L.spent);
+  const g = cfg && t.name !== PRIMARY ? groupOf(cfg, t.name) : null;
+  const p = g ? groupPeriod(now, g) : null;
+  const spent = g ? groupSpend(c.allCycles ? { cycles: c.allCycles } : null, c, g, p, t.name) : sum(L.spent);
   const n = sum(L.n);
   const budget = t.name === PRIMARY ? null : t.budget;
   const parts = breakerParts(L, t.name === PRIMARY);
   const brk = parts.length ? parts.join('; ') : (L.fails ? `${L.fails} failure(s) in a row (trips at ${TRIP_AFTER})` : 'breaker ok');
-  return `${t.name}: booked $${spent.toFixed(2)} in ${n} item(s)${budget ? ` of its $${budget} budget` : ''}; ${brk}`;
+  const items = g ? `in the group period since ${new Date(p.start).toISOString().slice(0, 16)}Z (${n} item(s) this plugin cycle)` : `in ${n} item(s)`;
+  return `${t.name}: booked $${spent.toFixed(2)} ${items}${budget ? ` of its $${budget} budget` : ''}; ${brk}`;
+}
+
+// 0.31.83: one line per target group: shared budget, spend in its current period (from its own reset), next reset, members, breaker.
+// Booked figures from the ledger (every kept cycle; `cycle.allCycles` when status read it, else the one cycle given).
+export function groupLines({ cfg, cycle = emptyCycle(), now = Date.now() }) {
+  const lines = [];
+  const led = cycle.allCycles ? { cycles: cycle.allCycles } : null;
+  for (const g of Object.values((cfg && cfg.groups) || {})) {
+    const p = groupPeriod(now, g);
+    const used = groupSpend(led, cycle, g, p);
+    const trips = g.targets.map((n) => groupTrip(led, cycle, g, p, n)).filter(Boolean).sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+    const trip = trips.find((x) => x.hard); // only a hard trip blocks the group
+    const soft = [...new Map(trips.filter((x) => !x.hard).map((x) => [x.by, x])).values()];
+    const softText = soft.map((x) => `; member ${x.by} only: tripped ${x.at} (${x.reason}), the other members stay open`).join('');
+    const when = (ms) => new Date(ms).toISOString().slice(0, 16) + 'Z';
+    lines.push(`  group ${g.name}: budget $${g.budget}, spent $${used.toFixed(2)} (booked) in the period ${when(p.start)} to ${when(p.end)}, $${Math.max(0, g.budget - used).toFixed(2)} left; next reset ${when(p.end)}; members: ${g.targets.join(', ')}; ${trip ? `BREAKER TRIPPED ${trip.at} on ${trip.by}: ${trip.reason} (blocks until the reset or \`clear all --target <member>\`)` : 'breaker ok'}${softText}`);
+  }
+  return lines;
 }
 
 // cycle: the ledger cycle (top level = primary lane, lanes = named). orgs: getTargetOrgs() result ([] before it is fetched), grouped
@@ -847,11 +1048,12 @@ export function targetLines({ cfg, cycle = emptyCycle(), orgs = [], now = Date.n
       if (!t) continue;
       seen.add(name);
       const ws = g.ok && g.snapshot && t.workspace ? `; workspace ${workspaceName(g.snapshot, t.workspace)} billed $${billedSince(g.snapshot, cy.start, t.workspace).toFixed(2)}` : '';
-      lines.push(`    ${laneLine(t, cycle)}${ws}`);
+      lines.push(`    ${laneLine(t, cycle, { cfg, now })}${ws}`);
       lines.push(`      ${accountCreditLine(t.name, { cfg, anchor: anchorMap[String(t.name).toLowerCase()] || null, snap: g.ok ? g.snapshot : null, entries: entriesOf(cycle.allEntries || cycle.entries || [], t.name) })}`);
     }
   }
-  for (const t of all) if (!seen.has(t.name)) { lines.push(`    ${laneLine(t, cycle)}`); lines.push(`      ${accountCreditLine(t.name, { cfg, anchor: anchorMap[String(t.name).toLowerCase()] || null, entries: entriesOf(cycle.allEntries || cycle.entries || [], t.name) })}`); }
+  for (const t of all) if (!seen.has(t.name)) { lines.push(`    ${laneLine(t, cycle, { cfg, now })}`); lines.push(`      ${accountCreditLine(t.name, { cfg, anchor: anchorMap[String(t.name).toLowerCase()] || null, entries: entriesOf(cycle.allEntries || cycle.entries || [], t.name) })}`); }
+  lines.push(...groupLines({ cfg, cycle, now }));
   return lines;
 }
 

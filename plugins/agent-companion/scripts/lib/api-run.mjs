@@ -253,13 +253,13 @@ export async function runApi({
   const bookCost = (ok, error = null) => {
     try {
       record(category, usd, `${meta} ${ok ? 'ok' : 'partial'}`.trim(), {
-        cfg, now, success: ok, alreadyBooked: booked, count: usd > 0 || ok, id: reviewId, apiKeySource: 'ANTHROPIC_API_KEY', target: tn,
+        cfg, now, success: ok, alreadyBooked: booked, count: usd > 0 || ok, id: reviewId, apiKeySource: 'ANTHROPIC_API_KEY', target: tn, startedAt: tn ? startedAt : null,
         detail: { project: basename(resolve(cwd)), model: modelId, tokens: { ...tokens }, turns: turnCount, path: 'fetch', error: ok ? null : error, notes },
       });
     } catch (e) { ledgerFailed(`$${(usd - booked).toFixed(4)} not recorded`, e); }
   };
-  const noteFailure = (reason, hard = false, workspace = false) => {
-    try { recordFailure(reason, { cfg, now, hard, target: tn, category, workspace }); } catch (e) { ledgerFailed('the failure count was not recorded', e); }
+  const noteFailure = (reason, hard = false, workspace = false, credit = false) => {
+    try { recordFailure(reason, { cfg, now, hard, target: tn, category, workspace, credit }); } catch (e) { ledgerFailed('the failure count was not recorded', e); }
   };
   const fail = (unavailable, reason, capped = false) => {
     const r = scrub(reason, key).slice(0, 200);
@@ -335,7 +335,7 @@ export async function runApi({
           const reason = `HTTP ${status || '?'}: ${msg}`.slice(0, 200);
           const spendLim = isSpendLimit({ status, text: msg });
           const wsLimit = isWorkspaceLimit({ status, text: msg });
-          noteFailure(reason, spendLim || isEnforcedSpendCap({ status, raw }), wsLimit);
+          noteFailure(reason, spendLim || isEnforcedSpendCap({ status, raw }), wsLimit, isCreditExhausted({ status, text: msg }));
           return fail(true, reason, cap);
         }
         return fail(false, `HTTP ${status || '?'}: ${msg}`);
