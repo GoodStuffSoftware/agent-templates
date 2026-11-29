@@ -1389,6 +1389,21 @@ Example (names only): target `second-org-workers` = `bws:<your-workers-key-name>
 - **Secrets.** Key values are read in-process only and are never logged or printed.
 - **Undo.** Unset both options.
 
+### Target groups: one org budget over several targets (0.31.83)
+
+Targets that sit in one organization share that organization's spend limit. The option `api_target_groups` (shipped default: empty, so no groups and every target gates on its own, exactly as before) names them:
+
+`{"org-b":{"targets":["rev-b","work-b"],"budget":100,"resetDay":15,"resetHour":0}}`
+
+- `targets`: names from `api_targets` (not `primary`; a target belongs to at most one group). `budget`: the org's shared limit in USD. `resetDay` (1-28) and `resetHour` (0-23, default 0): when the org's own period starts, UTC. A group with a bad entry (unknown target, a target already in another group, `primary`, a bad number, invalid JSON) is not applied; the reason is a line at the top of the target report (`api_targets: group ...`) and in `targetErrors`.
+- **Period and reset.** The period runs from the latest reset day and hour to the next one, independent of the plugin's own cycle (`api_credits_cycle_day`). At the reset the group is empty and any group trip no longer blocks, with no action needed.
+- **Ledger rule.** A booked entry counts in the group period that holds its own timestamp, in any kept plugin cycle (spend on the 10th counts in the period that ends on the 15th). Spend booked without an entry (`recordSpend` of a run that never closed) has no time: it counts in the current period when its plugin cycle overlaps that period. Group spend is booked figures only, never Admin API figures. A member's own `budget` in `api_targets` still caps that member, over the same period.
+- **Gating.** Every member is blocked (the decision is `plan`) once the pooled spend leaves less than one average item of the group budget, or while the group has a trip.
+- **Hard versus soft trips.** A hard failure (the org's spend limit, credit, or a bad key) on any member trips the whole group until the reset, a success, or `clear`. The soft two-strike trip (repeated ordinary failures) stays on its own member.
+- **Clear.** `node scripts/api-credits.mjs clear all --target <member>` re-opens every member of the group, as does a successful run booked on any member. Plain `clear` without `all` does not touch a target-level trip.
+- **Status.** `api-credits.mjs status` adds one line per group: `group org-b: budget $100, spent $X (booked) in the period <start> to <end>, $Y left; next reset <time>; members: ...; breaker ok` (or `BREAKER TRIPPED <time> on <member>: <reason>`).
+- **Undo.** Unset `api_target_groups`.
+
 ## Scheduled tasks on the API when the plan is at its limit (0.31.81)
 
 The Claude desktop app skips a scheduled task when the plan is at its weekly limit (it records a `global_limit` skip). With this opt-in, `scripts/api-task.mjs` runs such a missed task once, on an API worker (category `workers`, the `api_targets` chain, the credit governor, the spend caps below). It is off until you name a task. **Nothing schedules the sweep**: call `node "<plugin>/scripts/api-task.mjs" sweep` from whatever timer you already run (every 15 to 30 minutes is enough; with no task opted in, or no limit signal, it reads nothing and prints one line).

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture } from './helpers.mjs';
-import { loadConfig, resolveTargets, TargetError, decide, record, recordFailure, targetLines, writeAnchor, PRIMARY } from '../scripts/lib/api-credits.mjs';
+import { loadConfig, resolveTargets, TargetError, decide, record, recordFailure, targetLines, writeAnchor, PRIMARY, clearTrips, recordSpend, status, groupPeriod, TRIP_AFTER } from '../scripts/lib/api-credits.mjs';
 import { getTargetOrgs, loadSpendConfig } from '../scripts/lib/api-spend.mjs';
 import { main as reviewMain } from '../scripts/api-review.mjs';
 import { runWorker } from '../scripts/api-worker.mjs';
@@ -278,4 +278,173 @@ test('credit mode with an anchored balance: a real spend-limit 400 is the unavai
     assert.equal(d.decision, 'plan');
     assert.match(d.reason, /workspace hit its limit/);
   } finally { t.fx.cleanup(); }
+});
+
+// ---- 0.31.83: target groups (api_target_groups) ----------------------------------------------
+const GT = JSON.stringify({ a: { key: 'env:AC_KEY_A' }, b: { key: 'env:AC_KEY_B', budget: 20 }, c: { key: 'env:AC_KEY_A' } });
+const GG = JSON.stringify({ orgb: { targets: ['a', 'b'], budget: 100, resetDay: 15 } });
+const GCFG = mk({ api_targets: GT, api_target_groups: GG });
+const AK = 'ANTHROPIC_API_KEY';
+const D = (s) => Date.parse(s);
+function gfx() { const t = makeFixture(); return { t, path: join(t.dir, 'ledger', 'api-credits.json') }; }
+const book = (path, usd, target, now, cfg = GCFG) => record('review', usd, 'x', { cfg, path, apiKeySource: AK, target, now: D(now) });
+const dec = (path, target, now, cfg = GCFG) => decide('review', { cfg, env: ENV, path, target, now: D(now) });
+
+test('groups: option unset means no groups; bad config lands in targetErrors and is not applied', () => {
+  assert.deepEqual(mk({ api_targets: GT }).groups, {});
+  assert.deepEqual(mk({ api_targets: GT, api_target_groups: '' }).targetErrors, []);
+  const bad = (raw) => mk({ api_targets: GT, api_target_groups: JSON.stringify(raw) });
+  let c = bad({ g: { targets: ['a', 'nope'], budget: 100, resetDay: 15 } });
+  assert.deepEqual(c.groups, {});
+  assert.ok(c.targetErrors.some((e) => /group g/.test(e) && /nope/.test(e)), 'unknown target');
+  c = bad({ g: { targets: ['a'], budget: 100, resetDay: 15 }, h: { targets: ['a', 'b'], budget: 50, resetDay: 1 } });
+  assert.deepEqual(Object.keys(c.groups), ['g']);
+  assert.ok(c.targetErrors.some((e) => /group h/.test(e) && /already in another group/.test(e)), 'a target in two groups');
+  c = bad({ g: { targets: ['primary', 'a'], budget: 100, resetDay: 15 } });
+  assert.deepEqual(c.groups, {});
+  assert.ok(c.targetErrors.some((e) => /group g/.test(e)), 'primary cannot be grouped');
+  assert.ok(mk({ api_targets: GT, api_target_groups: '{nope' }).targetErrors.some((e) => /not valid JSON/.test(e)));
+  assert.ok(bad({ g: { targets: ['a'], budget: 100, resetDay: 31 } }).targetErrors.some((e) => /resetDay/.test(e)));
+  assert.ok(targetLines({ cfg: c }).some((l) => /api_targets: group g/.test(l)), 'the report shows the error');
+});
+
+test('groups: the period runs from the reset day and hour (UTC)', () => {
+  const g = GCFG.groups.orgb;
+  assert.deepEqual(groupPeriod(D('2026-11-14T23:59:00Z'), g), { start: D('2026-10-15T00:00:00Z'), end: D('2026-11-15T00:00:00Z') });
+  assert.deepEqual(groupPeriod(D('2026-11-15T00:00:00Z'), g), { start: D('2026-11-15T00:00:00Z'), end: D('2026-12-15T00:00:00Z') });
+  assert.deepEqual(groupPeriod(D('2026-01-03T00:00:00Z'), g), { start: D('2025-12-15T00:00:00Z'), end: D('2026-01-15T00:00:00Z') });
+  const h = { resetDay: 15, resetHour: 6 };
+  assert.equal(groupPeriod(D('2026-11-15T05:00:00Z'), h).end, D('2026-11-15T06:00:00Z'));
+  assert.equal(groupPeriod(D('2026-11-15T06:00:00Z'), h).start, D('2026-11-15T06:00:00Z'));
+});
+
+test('groups: the budget is pooled across members; an ungrouped target is unaffected', () => {
+  const { t, path } = gfx();
+  try {
+    book(path, 60, 'a', '2026-11-10T12:00:00Z');
+    book(path, 5, 'b', '2026-11-10T13:00:00Z');
+    assert.equal(dec(path, 'b', '2026-11-14T12:00:00Z').decision, 'api', '$65 of $100 used: still open');
+    book(path, 30, 'a', '2026-11-11T12:00:00Z');
+    const d = dec(path, 'b', '2026-11-14T12:00:00Z');
+    assert.equal(d.decision, 'plan', '$95 pooled leaves less than one more run');
+    assert.match(d.reason, /group orgb/);
+    assert.equal(dec(path, 'a', '2026-11-14T12:00:00Z').decision, 'plan');
+    assert.equal(dec(path, 'c', '2026-11-14T12:00:00Z').decision, 'api', 'c is not in the group');
+  } finally { t.cleanup(); }
+});
+
+test('groups: a member own budget still caps it inside the group', () => {
+  const { t, path } = gfx();
+  try {
+    book(path, 18, 'b', '2026-11-10T12:00:00Z');
+    const d = dec(path, 'b', '2026-11-12T12:00:00Z');
+    assert.equal(d.decision, 'plan');
+    assert.match(d.reason, /\$20/);
+    assert.equal(dec(path, 'a', '2026-11-12T12:00:00Z').decision, 'api', 'the group still has room for a');
+  } finally { t.cleanup(); }
+});
+
+test('groups: spend counts in the period holding its time; the reset on the 15th empties the pool with no action', () => {
+  const { t, path } = gfx();
+  try {
+    book(path, 100, 'a', '2026-11-10T12:00:00Z');
+    assert.equal(dec(path, 'b', '2026-11-14T12:00:00Z').decision, 'plan', 'spend on the 10th counts in the period ending the 15th');
+    assert.equal(dec(path, 'b', '2026-11-16T12:00:00Z').decision, 'api', 'the new period starts empty');
+    // ledger rule: entries in an older period never count; one timestamped in the current period does, whatever plugin cycle holds it
+    book(path, 100, 'a', '2026-12-02T12:00:00Z');
+    assert.equal(dec(path, 'b', '2026-12-10T12:00:00Z').decision, 'plan', 'the 2 Dec entry sits in the 15 Nov to 15 Dec period');
+    assert.equal(dec(path, 'b', '2026-12-16T12:00:00Z').decision, 'api');
+  } finally { t.cleanup(); }
+});
+
+test('groups: ledger rule - untimed recordSpend counts in the current period only when its plugin cycle overlaps it', () => {
+  const { t, path } = gfx();
+  try {
+    recordSpend('review', 100, { cfg: GCFG, path, target: 'a', now: D('2026-11-20T12:00:00Z') });
+    assert.equal(dec(path, 'b', '2026-11-25T12:00:00Z').decision, 'plan');
+    assert.equal(dec(path, 'b', '2026-12-16T12:00:00Z').decision, 'api', 'the Nov plugin cycle ended before the 15 Dec period');
+    const st = status({ cfg: GCFG, path, now: D('2026-11-25T12:00:00Z') });
+    assert.match(targetLines({ cfg: GCFG, cycle: st.ledger, orgs: [], now: D('2026-11-25T12:00:00Z') }).join('\n'), /group orgb: .*spent \$100\.00/);
+  } finally { t.cleanup(); }
+});
+
+test('groups: a hard org-limit trip on one member blocks both until the reset, with no action', () => {
+  const { t, path } = gfx();
+  try {
+    book(path, 1, 'a', '2026-11-13T12:00:00Z');
+    recordFailure('org limit', { cfg: GCFG, path, hard: true, target: 'a', now: D('2026-11-14T12:00:00Z') });
+    const b = dec(path, 'b', '2026-11-14T13:00:00Z');
+    assert.equal(b.decision, 'plan');
+    assert.match(b.reason, /member a of group orgb hit the org limit/);
+    assert.equal(dec(path, 'a', '2026-11-14T13:00:00Z').decision, 'plan');
+    assert.equal(dec(path, 'c', '2026-11-14T13:00:00Z').decision, 'api', 'c is outside the group');
+    assert.equal(dec(path, 'b', '2026-11-16T12:00:00Z').decision, 'api', 'a trip from the 14th no longer blocks on the 16th');
+    assert.equal(dec(path, 'a', '2026-11-16T12:00:00Z').decision, 'api');
+  } finally { t.cleanup(); }
+});
+
+test('groups: a trip made on 20 Nov still blocks on 10 Dec (next plugin cycle), not on 16 Dec', () => {
+  const { t, path } = gfx();
+  try {
+    recordFailure('org limit', { cfg: GCFG, path, hard: true, target: 'a', now: D('2026-11-20T12:00:00Z') });
+    assert.equal(dec(path, 'b', '2026-12-10T12:00:00Z').decision, 'plan');
+    assert.equal(dec(path, 'b', '2026-12-16T12:00:00Z').decision, 'api');
+  } finally { t.cleanup(); }
+});
+
+test('groups: a soft (two-strike) trip stays on its own member', () => {
+  const { t, path } = gfx();
+  try {
+    for (let i = 0; i < TRIP_AFTER; i++) recordFailure('flaky', { cfg: GCFG, path, target: 'a', now: D('2026-11-14T12:00:00Z') });
+    assert.equal(dec(path, 'a', '2026-11-14T13:00:00Z').decision, 'plan', 'a is tripped');
+    assert.equal(dec(path, 'b', '2026-11-14T13:00:00Z').decision, 'api', 'b is not');
+  } finally { t.cleanup(); }
+});
+
+test('groups: clear all --target <member>, and a success on a member, re-open the whole group', () => {
+  const { t, path } = gfx();
+  try {
+    recordFailure('org limit', { cfg: GCFG, path, hard: true, target: 'a', now: D('2026-11-14T12:00:00Z') });
+    assert.equal(dec(path, 'b', '2026-11-14T13:00:00Z').decision, 'plan');
+    const cleared = clearTrips(null, { cfg: GCFG, path, target: 'b', all: true, now: D('2026-11-14T14:00:00Z') });
+    assert.ok(cleared.includes('a'), 'clearing b names the member that held the trip');
+    assert.equal(dec(path, 'a', '2026-11-14T15:00:00Z').decision, 'api');
+    assert.equal(dec(path, 'b', '2026-11-14T15:00:00Z').decision, 'api');
+    recordFailure('org limit', { cfg: GCFG, path, hard: true, target: 'a', now: D('2026-11-14T16:00:00Z') });
+    assert.equal(dec(path, 'b', '2026-11-14T16:30:00Z').decision, 'plan');
+    book(path, 1, 'b', '2026-11-14T17:00:00Z'); // a run on b worked: the org takes work again
+    assert.equal(dec(path, 'a', '2026-11-14T17:30:00Z').decision, 'api');
+  } finally { t.cleanup(); }
+});
+
+test('groups: status shows one group line (budget, spent, next reset, members, breaker); none without groups', () => {
+  const { t, path } = gfx();
+  try {
+    book(path, 12.5, 'a', '2026-11-10T12:00:00Z');
+    const now = D('2026-11-12T12:00:00Z');
+    const lines = targetLines({ cfg: GCFG, cycle: status({ cfg: GCFG, path, now }).ledger, orgs: [], now });
+    const g = lines.filter((l) => /group orgb:/.test(l));
+    assert.equal(g.length, 1);
+    assert.match(g[0], /budget \$100, spent \$12\.50 \(booked\)/);
+    assert.match(g[0], /\$87\.50 left; next reset 2026-11-15T00:00Z; members: a, b; breaker ok/);
+    recordFailure('org limit', { cfg: GCFG, path, hard: true, target: 'b', now: D('2026-11-13T12:00:00Z') });
+    const l2 = targetLines({ cfg: GCFG, cycle: status({ cfg: GCFG, path, now: D('2026-11-13T13:00:00Z') }).ledger, orgs: [], now: D('2026-11-13T13:00:00Z') });
+    assert.match(l2.find((l) => /group orgb:/.test(l)), /BREAKER TRIPPED .* on b/);
+    const plain = mk({ api_targets: GT });
+    assert.ok(!targetLines({ cfg: plain, cycle: status({ cfg: plain, path, now }).ledger, orgs: [], now }).some((l) => /group /.test(l)));
+  } finally { t.cleanup(); }
+});
+
+test('groups: with no groups configured the targets gate exactly as before', () => {
+  const { t, path } = gfx();
+  const plain = mk({ api_targets: GT });
+  try {
+    book(path, 100, 'a', '2026-11-10T12:00:00Z', plain);
+    assert.equal(dec(path, 'b', '2026-11-14T12:00:00Z', plain).decision, 'api', 'a spend on a does not touch b');
+    book(path, 18, 'b', '2026-11-10T12:00:00Z', plain);
+    assert.equal(dec(path, 'b', '2026-11-14T12:00:00Z', plain).decision, 'plan', 'b own $20 budget');
+    recordFailure('org limit', { cfg: plain, path, hard: true, target: 'a', now: D('2026-11-14T12:00:00Z') });
+    assert.equal(dec(path, 'c', '2026-11-14T13:00:00Z', plain).decision, 'api');
+    assert.equal(dec(path, 'a', '2026-11-14T13:00:00Z', plain).decision, 'plan');
+  } finally { t.cleanup(); }
 });
