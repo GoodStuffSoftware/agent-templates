@@ -272,13 +272,13 @@ export async function runApiSdk({
   const bookCost = (ok, error = null) => {
     try {
       record(category, usd, `${meta} ${ok ? 'ok' : 'partial'}`.trim(), {
-        cfg, now, success: ok, alreadyBooked: booked, count: usd > 0 || ok, id: reviewId, apiKeySource: REQUIRED_KEY_SOURCE, target: tn,
+        cfg, now, success: ok, alreadyBooked: booked, count: usd > 0 || ok, id: reviewId, apiKeySource: REQUIRED_KEY_SOURCE, target: tn, startedAt: tn ? startedAt : null,
         detail: { project: basename(resolve(cwd)), model: modelId, tokens: { ...tokens }, turns: turnCount, path: 'sdk', error: ok ? null : error, notes },
       });
     } catch (e) { ledgerFailed(`$${(usd - booked).toFixed(4)} not recorded`, e); }
   };
-  const noteFailure = (reason, hard = false, workspace = false) => {
-    try { recordFailure(reason, { cfg, now, hard, target: tn, category, workspace }); } catch (e) { ledgerFailed('the failure count was not recorded', e); }
+  const noteFailure = (reason, hard = false, workspace = false, credit = false) => {
+    try { recordFailure(reason, { cfg, now, hard, target: tn, category, workspace, credit }); } catch (e) { ledgerFailed('the failure count was not recorded', e); }
   };
   const fail = (unavailable, reason, capped = false) => {
     const r = scrub(reason, key).slice(0, 200);
@@ -434,7 +434,7 @@ export async function runApiSdk({
       if (isWorkspaceMissing({ text: why })) { noteFailure(workspaceHint(tn)); return fail(true, workspaceHint(tn)); }
       if (isSpendLimit({ status: 400, text: why })) { const wsl = isWorkspaceLimit({ status: 400, text: why }); const r = `${wsl ? 'workspace limit' : 'spend limit'}: ${why}`.slice(0, 200); noteFailure(r, true, wsl); return fail(true, r, true); }
       if (/enforced_spend_limit_reached/.test(why)) { const r = `org spend cap: ${why}`.slice(0, 200); noteFailure(r, true); return fail(true, r, true); }
-      if ((lastAssistantError && AUTH_ERRORS.has(lastAssistantError)) || isUnavailable({ text: why })) { const r = `SDK: ${why}`.slice(0, 200); noteFailure(r); return fail(true, r, lastAssistantError === 'billing_error' || isCreditExhausted({ text: why })); }
+      if ((lastAssistantError && AUTH_ERRORS.has(lastAssistantError)) || isUnavailable({ text: why })) { const r = `SDK: ${why}`.slice(0, 200); const credit = lastAssistantError === 'billing_error' || isCreditExhausted({ text: why }); noteFailure(r, false, false, credit); return fail(true, r, credit); }
       return fail(false, `SDK: ${why}`.slice(0, 200));
     }
     const stop = result.stop_reason || lastStop;

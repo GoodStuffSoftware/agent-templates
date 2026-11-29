@@ -10,6 +10,7 @@ import { loadConfig, resolveTargets, TargetError, decide, record, recordFailure,
 import { getTargetOrgs, loadSpendConfig } from '../scripts/lib/api-spend.mjs';
 import { main as reviewMain } from '../scripts/api-review.mjs';
 import { runWorker } from '../scripts/api-worker.mjs';
+import { runApiSdk, SDK_TOOLS } from '../scripts/lib/api-sdk-run.mjs';
 import { briefDeclarations } from '../hooks/lib/brief-directives.mjs';
 import { routeReview, apiTarget, apiMarker, runnerPrompt } from '../hooks/lib/sg-review-route.mjs';
 import { spawnSyncHidden } from '../scripts/lib/proc.mjs';
@@ -446,5 +447,112 @@ test('groups: with no groups configured the targets gate exactly as before', () 
     recordFailure('org limit', { cfg: plain, path, hard: true, target: 'a', now: D('2026-11-14T12:00:00Z') });
     assert.equal(dec(path, 'c', '2026-11-14T13:00:00Z', plain).decision, 'api');
     assert.equal(dec(path, 'a', '2026-11-14T13:00:00Z', plain).decision, 'plan');
+  } finally { t.cleanup(); }
+});
+
+// ---- 0.31.83 fix round: what trips a group and what re-opens it ---------------------------------
+const WSMSG = 'workspace wrk_x monthly limit reached';
+
+test('groups: a workspace-limit failure on member a trips a only; b stays open', () => {
+  const { t, path } = gfx();
+  try {
+    recordFailure(WSMSG, { cfg: GCFG, path, hard: true, workspace: true, target: 'a', category: 'review', now: D('2026-11-14T12:00:00Z') });
+    assert.equal(dec(path, 'a', '2026-11-14T13:00:00Z').decision, 'plan', 'a is tripped');
+    assert.equal(dec(path, 'b', '2026-11-14T13:00:00Z').decision, 'api', 'b is in another workspace');
+    // an ungrouped named target keeps its hard lane trip, so a trip there is still hard
+    recordFailure(WSMSG, { cfg: GCFG, path, hard: true, workspace: true, target: 'c', category: 'review', now: D('2026-11-14T12:00:00Z') });
+    assert.equal(dec(path, 'c', '2026-11-14T13:00:00Z').decision, 'plan');
+  } finally { t.cleanup(); }
+});
+
+test('groups: credit exhaustion on the review path blocks both members; a 401 stays on its member', async () => {
+  const cfg = mk({ api_targets: GT, api_target_groups: GG, api_category_targets: 'review=a' });
+  const t = rig();
+  try {
+    const credit = await t.run(keyed({ [KA]: CREDIT }), { cfg });
+    assert.equal(credit.code, 3, credit.out);
+    assert.equal(decide('review', { cfg, env: ENV, target: 'a' }).decision, 'plan');
+    assert.equal(decide('review', { cfg, env: ENV, target: 'b' }).decision, 'plan', 'credit is the org: b is blocked too');
+  } finally { t.fx.cleanup(); }
+  const u = rig();
+  try {
+    for (let i = 0; i < TRIP_AFTER; i++) await u.run(keyed({ [KA]: err(401, 'invalid x-api-key', 'authentication_error') }), { cfg });
+    assert.equal(decide('review', { cfg, env: ENV, target: 'a' }).decision, 'plan', 'a, the bad key, is tripped');
+    assert.equal(decide('review', { cfg, env: ENV, target: 'b' }).decision, 'api', 'b is not');
+  } finally { u.fx.cleanup(); }
+});
+
+function sdkFailing({ assistantError = null, text }) {
+  return {
+    query() {
+      const gen = (async function* () {
+        yield { type: 'system', subtype: 'init', apiKeySource: 'ANTHROPIC_API_KEY', tools: SDK_TOOLS, plugins: [{ name: 'agent-companion', version: '1', source: 'agent-companion@inline' }], mcp_servers: [] };
+        if (assistantError) yield { type: 'assistant', error: assistantError, message: { id: 'm1', content: [{ type: 'text', text }], usage: { input_tokens: 1, output_tokens: 1 }, stop_reason: 'end_turn' } };
+        yield { type: 'result', subtype: 'error_during_execution', is_error: true, result: text, stop_reason: 'end_turn', total_cost_usd: 0, errors: [text] };
+      })();
+      const it = gen[Symbol.asyncIterator]();
+      return { [Symbol.asyncIterator]() { return this; }, next: () => it.next(), return: async () => { await it.return(); return { done: true, value: undefined }; } };
+    },
+  };
+}
+
+test('groups: on the SDK path credit exhaustion blocks both members, a workspace limit and a bad key stay on the member', async () => {
+  const sdkRun = async (cfg, target, sdk) => runApiSdk({ prompt: 'p', model: 'sonnet', cwd: process.cwd(), cfg, env: ENV, requireVerdict: true, sdk, userGuards: false, target });
+  const cfg = GCFG;
+  let fx = makeFixture();
+  try {
+    const r = await sdkRun(cfg, 'a', sdkFailing({ assistantError: 'billing_error', text: 'Your credit balance is too low to access the Anthropic API.' }));
+    assert.equal(r.ok, false); assert.equal(r.unavailable, true);
+    assert.equal(decide('review', { cfg, env: ENV, target: 'b' }).decision, 'plan', 'credit: both members');
+  } finally { fx.cleanup(); }
+  fx = makeFixture();
+  try {
+    await sdkRun(cfg, 'a', sdkFailing({ text: SPEND400.body.error.message }));
+    assert.equal(decide('review', { cfg, env: ENV, target: 'a' }).decision, 'plan');
+    assert.equal(decide('review', { cfg, env: ENV, target: 'b' }).decision, 'api', 'a workspace limit is a only');
+  } finally { fx.cleanup(); }
+  fx = makeFixture();
+  try {
+    for (let i = 0; i < TRIP_AFTER; i++) await sdkRun(cfg, 'a', sdkFailing({ assistantError: 'authentication_failed', text: 'invalid x-api-key' }));
+    assert.equal(decide('review', { cfg, env: ENV, target: 'a' }).decision, 'plan');
+    assert.equal(decide('review', { cfg, env: ENV, target: 'b' }).decision, 'api', 'a bad key is a only');
+  } finally { fx.cleanup(); }
+});
+
+test('groups: a success on a workers member re-opens the group (a hard trip), but not the member own soft trip', () => {
+  const { t, path } = gfx();
+  try {
+    recordFailure('org limit', { cfg: GCFG, path, hard: true, target: 'a', now: D('2026-11-14T12:00:00Z') });
+    record('workers', 1, 'x', { cfg: GCFG, path, apiKeySource: AK, target: 'b', now: D('2026-11-14T13:00:00Z') });
+    assert.equal(dec(path, 'a', '2026-11-14T14:00:00Z').decision, 'api');
+    assert.equal(dec(path, 'b', '2026-11-14T14:00:00Z').decision, 'api');
+    for (let i = 0; i < TRIP_AFTER; i++) recordFailure('flaky', { cfg: GCFG, path, target: 'a', now: D('2026-11-14T15:00:00Z') });
+    record('workers', 1, 'x', { cfg: GCFG, path, apiKeySource: AK, target: 'b', now: D('2026-11-14T16:00:00Z') });
+    assert.equal(dec(path, 'a', '2026-11-14T17:00:00Z').decision, 'plan', 'a soft trip is the key of a: b success proves nothing');
+    record('review', 1, 'x', { cfg: GCFG, path, apiKeySource: AK, target: 'a', now: D('2026-11-14T18:00:00Z') });
+    assert.equal(dec(path, 'a', '2026-11-14T19:00:00Z').decision, 'api', 'its own review success clears it');
+  } finally { t.cleanup(); }
+});
+
+test('groups: a run that started before a trip on another member does not clear it', () => {
+  const { t, path } = gfx();
+  try {
+    const startedAt = D('2026-11-14T10:00:00Z');
+    recordFailure('org limit', { cfg: GCFG, path, hard: true, target: 'a', now: D('2026-11-14T10:05:00Z') });
+    record('review', 1, 'x', { cfg: GCFG, path, apiKeySource: AK, target: 'b', now: D('2026-11-14T10:06:00Z'), startedAt });
+    assert.equal(dec(path, 'b', '2026-11-14T10:30:00Z').decision, 'plan', 'the trip made after the start stays');
+    record('review', 1, 'x', { cfg: GCFG, path, apiKeySource: AK, target: 'b', now: D('2026-11-14T11:00:00Z'), startedAt: D('2026-11-14T10:40:00Z') });
+    assert.equal(dec(path, 'a', '2026-11-14T11:30:00Z').decision, 'api', 'a run that started after the trip clears it');
+  } finally { t.cleanup(); }
+});
+
+test('groups: the primary per-workspace breaker is unaffected in a config that also has groups', () => {
+  const { t, path } = gfx();
+  try {
+    recordFailure(WSMSG, { cfg: GCFG, path, hard: true, workspace: true, category: 'review', now: D('2026-11-14T12:00:00Z') });
+    const led = status({ cfg: GCFG, path, now: D('2026-11-14T13:00:00Z') }).ledger;
+    assert.ok(led.wsTrips && led.wsTrips.reviewers, 'the primary trip is a workspace trip');
+    assert.ok(!led.tripped, 'not a whole-lane trip');
+    assert.equal(dec(path, 'a', '2026-11-14T13:00:00Z').decision, 'api', 'the groups are untouched');
   } finally { t.cleanup(); }
 });

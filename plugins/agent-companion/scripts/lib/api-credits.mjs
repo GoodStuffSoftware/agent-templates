@@ -674,9 +674,20 @@ export function groupTrip(led, c, g, p, self) {
   }
   return best;
 }
-// A success on a member proves the org takes work again: re-open every member's lane, in every kept cycle.
-function clearGroupTrips(led, c, g) {
-  for (const [, cyc] of cyclesOf(led, c)) for (const n of g.targets) { const L = ((cyc && cyc.lanes) || {})[n]; if (L) { L.tripped = null; L.fails = 0; } }
+// With no opts (the manual clear) every trip goes. After a success on member `self`: another member's trip goes only when it is hard (the
+// org takes work again; a member's bad key is its own), the member's own trip goes when ownSoft, and a trip made after the run started stays.
+function clearGroupTrips(led, c, g, { self = null, startedAt = null, ownSoft = true } = {}) {
+  for (const [, cyc] of cyclesOf(led, c)) for (const n of g.targets) {
+    const L = ((cyc && cyc.lanes) || {})[n];
+    if (!L) continue;
+    if (self !== null) {
+      const tr = L.tripped;
+      if (!tr && n !== self) continue;
+      if (tr && Number.isFinite(startedAt) && Date.parse(tr.at) > startedAt) continue;
+      if (tr && !tr.hard && !(n === self && ownSoft)) continue;
+    }
+    L.tripped = null; L.fails = 0;
+  }
 }
 
 function evalNamed(category, t, { c, cfg = {}, led = null, anchor = null, snap = null, now = Date.now() }) {
@@ -776,7 +787,11 @@ export function record(category, usd, meta = '', { now = Date.now(), cfg = loadC
       ...(detail ? { project: String(detail.project || '').slice(0, 80), model: String(detail.model || '').slice(0, 80), tokens: detail.tokens || null, turns: detail.turns ?? null, ...(detail.path ? { path: String(detail.path).slice(0, 20) } : {}), ...(detail.error ? { error: String(detail.error).slice(0, 200) } : {}), ...(Array.isArray(detail.notes) && detail.notes.length ? { notes: detail.notes.slice(0, 5).map((x) => String(x).slice(0, 120)) } : {}) } : {}),
     });
     if (c.entries.length > MAX_ENTRIES) c.entries.splice(0, c.entries.length - MAX_ENTRIES);
-    if (success && category !== 'workers') { L.fails = 0; L.tripped = null; const g = tn && groupOf(cfg, tn); if (g) clearGroupTrips(led, c, g); }
+    // A grouped member: a success on any category re-opens the group (a workers run on the key proves the org takes work again), skipping
+    // trips made after the run started. The lane rule (a workers success never clears its own trip) holds for the member's own soft trip.
+    const grp = success && tn && groupOf(cfg, tn);
+    if (grp) clearGroupTrips(led, c, grp, { self: tn, startedAt, ownSoft: category !== 'workers' });
+    else if (success && category !== 'workers') { L.fails = 0; L.tripped = null; }
     // A run that worked proves the workspace takes work again, unless the trip is newer than the run's start: a run that began before
     // the trip and ended after it proves nothing about the limit that tripped meanwhile.
     if (success && L.wsTrips) {
@@ -872,8 +887,13 @@ export function reviewStats({ since = null, until = null, path = ledgerPath() } 
 // failure (the workspace spend limit) trips it at once, so nothing retries against a wall.
 // 0.31.82: `workspace: true` (the workspace spend limit, HTTP 400) with a `category` trips only that category's workspace on the lane;
 // every other hard failure, and a workspace failure with no known category, trips the whole lane. The record names category and workspace.
-export function recordFailure(reason, { now = Date.now(), cfg = loadConfig(), path = ledgerPath(), hard = false, target = null, category = null, workspace = false } = {}) {
+export function recordFailure(reason, { now = Date.now(), cfg = loadConfig(), path = ledgerPath(), hard = false, target = null, category = null, workspace = false, credit = false } = {}) {
   return mutate(now, cfg, path, (c) => {
+    // 0.31.83, grouped members: a workspace-limit failure is the member's own workspace, so it trips that member only (never hard); credit
+    // exhaustion is the org's, so it is hard. A bad key stays soft.
+    const grouped = !!(target && target !== PRIMARY && groupOf(cfg, target));
+    const memberOnly = grouped && hard && workspace;
+    if (grouped && credit && !memberOnly) hard = true;
     const L = laneOf(c, target);
     const at = new Date(now).toISOString();
     const cat = category && CATEGORIES.includes(category) ? category : null;
@@ -883,7 +903,7 @@ export function recordFailure(reason, { now = Date.now(), cfg = loadConfig(), pa
       return { fails: L.fails || 0, tripped: true, scope: 'workspace' };
     }
     L.fails = (L.fails || 0) + 1;
-    if (hard || L.fails >= TRIP_AFTER) L.tripped = { at, reason: String(reason).slice(0, 120), scope: 'target', ...(hard ? { hard: true } : {}), ...(cat ? { category: cat, workspace: wsNameOf(cfg, cat) } : {}) };
+    if (hard || L.fails >= TRIP_AFTER) L.tripped = { at, reason: String(reason).slice(0, 120), scope: 'target', ...(hard && !memberOnly ? { hard: true } : {}), ...(cat ? { category: cat, workspace: wsNameOf(cfg, cat) } : {}) };
     return { fails: L.fails, tripped: !!L.tripped, scope: 'target' };
   });
 }
