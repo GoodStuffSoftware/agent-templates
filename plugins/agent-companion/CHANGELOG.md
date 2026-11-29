@@ -2,7 +2,7 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
-## Unreleased
+## 0.31.83 — 2026-11-29
 
 - **Target groups: several API targets in one org share one budget and one breaker (scripts/lib/api-credits.mjs; option `api_target_groups`, default empty).** `{"org-b":{"targets":["rev-b","work-b"],"budget":100,"resetDay":15,"resetHour":0}}`. Spend booked on any member counts toward the group's budget, over the group's own period (reset day and hour, UTC); a member's own budget still caps it. A hard org failure (org spend limit, enforced cap, credit exhaustion) on one member blocks every member until the reset, a success on any member that started after the trip, or `clear all --target <member>`; a workspace-limit 400, a bad key and the soft two-strike trip stay on their member. Entries count in the period holding their timestamp, and so does spend booked by `recordSpend` for a run that never closed (it is stamped with the booking time; an older untimed remainder keeps the cycle-overlap rule); a run whose `recordSpend` and final `record` fall in different plugin cycles counts once. `status` shows one group line per group (only a hard trip is shown as blocking; a member's soft trip is labelled member-only) and a grouped member's own line shows its spend over the group period, the figure the gate uses. Bad group config is reported in `targetErrors` and not applied: `resetDay` must be an integer 1-28, `resetHour` an integer 0-23, `budget` a positive number, and names that differ only by case collide. `clear all --target <member>` also names a trip held in an older kept cycle. With the option unset nothing changes. Tests in tests/api-targets.test.mjs.
 
