@@ -325,9 +325,9 @@ test('groups: the budget is pooled across members; an ungrouped target is unaffe
     book(path, 60, 'a', '2026-11-10T12:00:00Z');
     book(path, 5, 'b', '2026-11-10T13:00:00Z');
     assert.equal(dec(path, 'b', '2026-11-14T12:00:00Z').decision, 'api', '$65 of $100 used: still open');
-    book(path, 30, 'a', '2026-11-11T12:00:00Z');
+    book(path, 32, 'a', '2026-11-11T12:00:00Z');
     const d = dec(path, 'b', '2026-11-14T12:00:00Z');
-    assert.equal(d.decision, 'plan', '$95 pooled leaves less than one more run');
+    assert.equal(d.decision, 'plan', '$97 pooled leaves $3, below the average $5 run of b (margin, not equality)');
     assert.match(d.reason, /group orgb/);
     assert.equal(dec(path, 'a', '2026-11-14T12:00:00Z').decision, 'plan');
     assert.equal(dec(path, 'c', '2026-11-14T12:00:00Z').decision, 'api', 'c is not in the group');
@@ -358,10 +358,13 @@ test('groups: spend counts in the period holding its time; the reset on the 15th
   } finally { t.cleanup(); }
 });
 
-test('groups: ledger rule - untimed recordSpend counts in the current period only when its plugin cycle overlaps it', () => {
+test('groups: ledger rule - an old untimed remainder (no stamp) counts in the current period only when its plugin cycle overlaps it', () => {
   const { t, path } = gfx();
   try {
     recordSpend('review', 100, { cfg: GCFG, path, target: 'a', now: D('2026-11-20T12:00:00Z') });
+    const led = JSON.parse(readFileSync(path, 'utf8')); // an entry written before 0.31.83 carries no time
+    for (const cyc of Object.values(led.cycles)) for (const L of Object.values(cyc.lanes || {})) delete L.stamps;
+    writeFileSync(path, JSON.stringify(led));
     assert.equal(dec(path, 'b', '2026-11-25T12:00:00Z').decision, 'plan');
     assert.equal(dec(path, 'b', '2026-12-16T12:00:00Z').decision, 'api', 'the Nov plugin cycle ended before the 15 Dec period');
     const st = status({ cfg: GCFG, path, now: D('2026-11-25T12:00:00Z') });
@@ -554,5 +557,94 @@ test('groups: the primary per-workspace breaker is unaffected in a config that a
     assert.ok(led.wsTrips && led.wsTrips.reviewers, 'the primary trip is a workspace trip');
     assert.ok(!led.tripped, 'not a whole-lane trip');
     assert.equal(dec(path, 'a', '2026-11-14T13:00:00Z').decision, 'api', 'the groups are untouched');
+  } finally { t.cleanup(); }
+});
+
+// ---- 0.31.83 fix round, leg B ----
+test('groups: the status line of a grouped member shows the group-period figure the gate uses', () => {
+  const { t, path } = gfx();
+  try {
+    book(path, 15, 'b', '2026-10-20T12:00:00Z'); // previous plugin cycle, inside the group period 15 Oct to 15 Nov
+    book(path, 3, 'b', '2026-11-10T12:00:00Z');
+    const now = D('2026-11-12T12:00:00Z');
+    const d = dec(path, 'b', '2026-11-12T12:00:00Z');
+    assert.equal(d.decision, 'plan');
+    assert.match(d.reason, /\$2\.00 left of \$20/);
+    const lines = targetLines({ cfg: GCFG, cycle: status({ cfg: GCFG, path, now }).ledger, orgs: [], now });
+    assert.match(lines.find((l) => /^\s+b: booked/.test(l)), /b: booked \$18\.00 in the group period since 2026-10-15T00:00Z/);
+    assert.match(lines.find((l) => /^\s+c: booked/.test(l)), /c: booked \$0\.00 in 0 item\(s\)/, 'an ungrouped lane keeps its line');
+  } finally { t.cleanup(); }
+});
+
+test('groups: the group line shows only a hard trip as blocking; a soft member trip is labelled member-only', () => {
+  const { t, path } = gfx();
+  try {
+    for (let i = 0; i < TRIP_AFTER; i++) recordFailure('flaky', { cfg: GCFG, path, target: 'a', now: D('2026-11-14T12:00:00Z') });
+    const now = D('2026-11-14T13:00:00Z');
+    const line = () => targetLines({ cfg: GCFG, cycle: status({ cfg: GCFG, path, now }).ledger, orgs: [], now }).find((l) => /group orgb:/.test(l));
+    assert.doesNotMatch(line(), /BREAKER TRIPPED/);
+    assert.match(line(), /breaker ok; member a only: tripped .*the other members stay open/);
+    recordFailure('org limit', { cfg: GCFG, path, hard: true, target: 'b', now: D('2026-11-14T12:30:00Z') });
+    assert.match(line(), /BREAKER TRIPPED .* on b/);
+  } finally { t.cleanup(); }
+});
+
+test('groups: a timestamped recordSpend counts in its own period only, and a record in the next plugin cycle does not count it twice', () => {
+  const { t, path } = gfx();
+  try {
+    recordSpend('review', 100, { cfg: GCFG, path, target: 'a', now: D('2026-11-10T12:00:00Z') });
+    assert.equal(dec(path, 'b', '2026-11-14T12:00:00Z').decision, 'plan', 'counts in the period ending the 15th');
+    assert.equal(dec(path, 'b', '2026-11-16T12:00:00Z').decision, 'api', 'does not re-count in the next period');
+  } finally { t.cleanup(); }
+  const g2 = gfx();
+  try {
+    recordSpend('review', 40, { cfg: GCFG, path: g2.path, target: 'a', now: D('2026-11-28T12:00:00Z') });
+    record('review', 40, 'x', { cfg: GCFG, path: g2.path, apiKeySource: AK, target: 'a', alreadyBooked: 40, now: D('2026-12-02T12:00:00Z') });
+    const now = D('2026-12-03T12:00:00Z');
+    const g = targetLines({ cfg: GCFG, cycle: status({ cfg: GCFG, path: g2.path, now }).ledger, orgs: [], now }).find((l) => /group orgb:/.test(l));
+    assert.match(g, /spent \$40\.00 \(booked\)/, 'the run is counted once across the month boundary');
+  } finally { g2.t.cleanup(); }
+});
+
+test('groups: decide at the exact reset hour - an entry at the period start counts, one a second earlier does not', () => {
+  const { t, path } = gfx();
+  try {
+    const H = mk({ api_targets: GT, api_target_groups: JSON.stringify({ orgb: { targets: ['a', 'b'], budget: 100, resetDay: 15, resetHour: 6 } }) });
+    book(path, 100, 'a', '2026-11-15T05:59:59Z', H);
+    assert.equal(dec(path, 'b', '2026-11-15T05:59:59Z', H).decision, 'plan');
+    assert.equal(dec(path, 'b', '2026-11-15T06:00:00Z', H).decision, 'api', 'the entry belongs to the period that ended at 06:00');
+    book(path, 100, 'a', '2026-11-15T06:00:00Z', H);
+    assert.equal(dec(path, 'b', '2026-11-15T06:00:00Z', H).decision, 'plan', 'an entry at the start counts in the new period');
+    assert.equal(dec(path, 'b', '2026-12-15T05:59:59Z', H).decision, 'plan');
+    assert.equal(dec(path, 'b', '2026-12-15T06:00:00Z', H).decision, 'api', 'the period end is exclusive');
+  } finally { t.cleanup(); }
+});
+
+test('groups: strict parsing - day 0 or 29, hour 24, decimals, true, empty, a bad budget and case-colliding names are rejected', () => {
+  const one = (extra) => mk({ api_targets: GT, api_target_groups: JSON.stringify({ g: { targets: ['a'], budget: 100, resetDay: 15, ...extra } }) });
+  for (const [what, extra, re] of [
+    ['day 0', { resetDay: 0 }, /resetDay/], ['day 29', { resetDay: 29 }, /resetDay/], ['day 1.5', { resetDay: 1.5 }, /resetDay/],
+    ['day true', { resetDay: true }, /resetDay/], ['day string', { resetDay: '15' }, /resetDay/],
+    ['hour 24', { resetHour: 24 }, /resetHour/], ['hour 1.5', { resetHour: 1.5 }, /resetHour/], ['hour true', { resetHour: true }, /resetHour/],
+    ['hour empty', { resetHour: '' }, /resetHour/], ['hour false', { resetHour: false }, /resetHour/],
+    ['budget 0', { budget: 0 }, /budget/], ['budget -5', { budget: -5 }, /budget/], ['budget true', { budget: true }, /budget/],
+  ]) {
+    const c = one(extra);
+    assert.deepEqual(c.groups, {}, `${what} is not applied`);
+    assert.ok(c.targetErrors.some((e) => re.test(e)), `${what} is reported`);
+  }
+  assert.deepEqual(Object.keys(one({ resetDay: 28, resetHour: 23 }).groups), ['g'], 'the edges 28 and 23 pass');
+  const c = mk({ api_targets: GT, api_target_groups: JSON.stringify({ Org: { targets: ['a'], budget: 10, resetDay: 1 }, org: { targets: ['b'], budget: 20, resetDay: 2 } }) });
+  assert.deepEqual(Object.keys(c.groups), ['org']);
+  assert.equal(c.groups.org.budget, 10, 'the first group stays; the second does not overwrite it');
+  assert.ok(c.targetErrors.some((e) => /letter case/.test(e)));
+});
+
+test('groups: clear all --target <member> names a trip that sits in an older kept cycle', () => {
+  const { t, path } = gfx();
+  try {
+    recordFailure('org limit', { cfg: GCFG, path, hard: true, target: 'a', now: D('2026-10-20T12:00:00Z') });
+    const cleared = clearTrips(null, { cfg: GCFG, path, target: 'a', all: true, now: D('2026-11-12T12:00:00Z') });
+    assert.deepEqual(cleared, ['target']);
   } finally { t.cleanup(); }
 });
