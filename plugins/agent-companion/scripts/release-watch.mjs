@@ -801,7 +801,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
   if (inst && !(rs && rs.releases.some((r) => r.T === inst.T))) pending = { version: inst.version, T: iso(inst.T), armBy: iso(Math.floor(Math.max(at, inst.T) / 600e3) * 600e3 + 600e3) }; const flag = S.readFlag(); const hold = S.readHold();
   const rows = rs ? checkRows(rs.baseAnchor) : [];
   const standing = S.readJson(S.paths().standing);
-  if (json) return JSON.stringify({ run: rs, checks: rows.slice(-20), flag: S.flagIsOpen(flag) ? flag : null, hold: hold && !hold.clearedAt ? hold : null, standing: standing || null, pending }, null, 1);
+  if (json) return JSON.stringify({ run: rs, checks: rows.slice(-20), flag: S.flagIsOpen(flag) ? flag : null, dismissal: flag && flag.dismissal ? flag.dismissal : null, episodes: S.episodes(), episodesWithoutVerdict: S.episodes().filter((e) => !e.verdict).length, hold: hold && !hold.clearedAt ? hold : null, standing: standing || null, pending }, null, 1);
   const lines = [];
   if (pending) lines.push(`release ${pending.version || '?'} installed ${pending.T}: not armed yet; the 10-minute job arms it by ${hhmm(Date.parse(pending.armBy))}`);
   if (!rs) lines.push('no watch armed (no tick has seen an install yet)');
@@ -836,6 +836,18 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
       : `unanswered${(() => { const d = Number(opt('release_watch_hold_minutes', 30)); const n = Date.parse(flag.notifiedAt); return d > 0 && n > 0 && S.holdableFlags(flag.flags).length ? `, hold at ${iso(n + d * 60e3)}` : ''; })()}`;
     lines.push(`flag open since ${flag.openedAt}, ${flag.notifiedAt ? `notified ${flag.notifiedAt}` : 'not yet shown'}, ${who}: ${flag.flags.map((x) => `${x.name}=${x.value}${x.detail ? ' (' + x.detail + ')' : ''}`).join('; ')}`);
   } else lines.push('no open flag');
+  if (flag && flag.dismissal) {
+    const d = flag.dismissal;
+    lines.push(d.reopenedAt ? `dismissal of the flag opened ${flag.openedAt} was overturned ${d.reopenedAt} by the operator ("reopen flag")`
+      : `flag DISMISSED ${d.at} by a lead (${d.cause}): ${d.reason}${d.duringHold ? ' [recorded during a hold: the hold stays until the operator says "clear hold"]' : ''}. To overturn it the operator says "reopen flag".`);
+  }
+  const eps = S.episodes();
+  if (eps.length) {
+    const n = (v) => eps.filter((e) => e.verdict && e.verdict.verdict === v).length;
+    const none = eps.filter((e) => !e.verdict).length;
+    for (const e of (all ? eps : eps.slice(-5))) lines.push(`  episode ${e.episode} ${e.version || '?'} ${e.flags.map((x) => `${x.name}=${x.value}`).join(', ') || '-'}: ${e.verdict ? `verdict ${e.verdict.verdict.toUpperCase()}${e.verdict.cause ? ` (${e.verdict.cause})` : ''} by ${e.verdict.by || '?'}` : 'NO VERDICT yet'}`);
+    lines.push(`episodes ${eps.length}: false ${n('false')}, real ${n('real')}, unknown ${n('unknown')}, without a verdict ${none}${none ? ' (a lead records one with: release-watch.mjs verdict --real|--false --cause "<text>")' : ''}`);
+  }
   lines.push(hold && !hold.clearedAt ? `HOLD since ${hold.since}: ${hold.reason}` : 'hold: none');
   if (hold && !hold.clearedAt && flag && flag.clearedBy === 'v2-migration') lines.push('the hold stays for the operator: its flag was closed as superseded by v2 evidence rules, and a hold is never lifted by the migration (run: release-watch.mjs clear)');
   if (standing && standing.verdict) lines.push(`standing: ${standing.at || ''} ${standing.verdict} ${(standing.findings || []).map((x) => (typeof x === 'string' ? x : x.detail || x.name)).join('; ')}`.trim());
@@ -862,6 +874,18 @@ export function main(A = process.argv.slice(2)) {
       console.log(A.includes('--json') ? JSON.stringify({ flagCleared: r.flagCleared, holdCleared: r.holdCleared, heldSessions: r.heldSessions }, null, 1) : r.holdCleared ? `${head}\n${S.heldText(r.heldSessions)}` : head);
       return 0;
     }
+    // A lead that analysed an open flag and found it designed behaviour or a counting error dismisses it here (0.31.84). Never lifts a hold.
+    if (cmd === 'dismiss') {
+      const r = S.dismissFlag({ cause: argOf(A, '--cause'), reason: argOf(A, '--reason') });
+      (r.ok ? console.log : console.error)(r.message);
+      return r.ok ? 0 : 2;
+    }
+    if (cmd === 'verdict') {
+      const real = A.includes('--real'); const fals = A.includes('--false');
+      const r = real && fals ? { ok: false, message: 'refused: give --real or --false, not both.' } : S.recordVerdict({ verdict: real ? 'real' : fals ? 'false' : null, cause: argOf(A, '--cause') });
+      (r.ok ? console.log : console.error)(r.message);
+      return r.ok ? 0 : 2;
+    }
     if (cmd === 'check') {
       const T = Date.parse(argOf(A, '--since')); if (!(T > 0)) { console.error('check needs --since <ISO>'); return 2; }
       const bf = argOf(A, '--base-from');
@@ -870,7 +894,7 @@ export function main(A = process.argv.slice(2)) {
       const verdict = e.verdict === 'flag' ? `FLAG ${e.flags.map((x) => x.name).join(', ')}` : e.verdict;
       console.log(JSON.stringify({ ...m, verdict, flags: e.flags, metrics: e.metrics }, null, 1)); return 0;
     }
-    console.error('usage: release-watch.mjs tick | status [--all] [--json] | clear [--by <who>] [--json] | held [--json] | check --since <ISO> [--base-from <ISO>] [--days N] [--sample N]');
+    console.error('usage: release-watch.mjs tick | status [--all] [--json] | clear [--by <who>] [--json] | held [--json] | dismiss --cause designed|miscount --reason "<evidence>" | verdict --real|--false --cause "<text>" | check --since <ISO> [--base-from <ISO>] [--days N] [--sample N]');
     return 2;
   } catch (e) { console.error(String(e && e.message || e)); return cmd === 'tick' ? 0 : 1; }
 }
