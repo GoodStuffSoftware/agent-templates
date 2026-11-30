@@ -134,7 +134,8 @@ export function findOutages({ telTimes = [], calls = [], startFails = [], from, 
   const ts = telTimes.filter((t) => t >= from && t <= to).sort((a, b) => a - b);
   let prev = -Infinity; for (const t of telTimes) if (t < from && t > prev) prev = t;
   const edges = [prev > -Infinity ? prev : from, ...ts, to];
-  for (let i = 1; i < edges.length; i++) {
+  // No telemetry rows anywhere: telemetry was never written here, so the window is not a gap.
+  for (let i = 1; i < edges.length && telTimes.length; i++) {
     const a = edges[i - 1]; const b = edges[i];
     if (b - a < gapMs) continue;
     let n = 0; const who = new Set(); for (const c of calls) if (c.t > a && c.t < b) { n++; who.add(c.id); }

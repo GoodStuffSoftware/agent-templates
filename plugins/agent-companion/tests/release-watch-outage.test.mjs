@@ -210,3 +210,7 @@ test('status and the check row say "hooks down <from>-<to>, N workers excluded";
   S.noteOutages([{ from: iso(OUT_B + 5 * HOUR), to: iso(OUT_B + 6 * HOUR), signals: ['gap'], workers: 2 }], at + 4000);
   assert.match(S.outageLine({ at: at + 5000 }), /Hooks were down/);
 });
+
+test('findOutages: no telemetry at all is not an outage, whoever made calls', () => {
+  assert.deepEqual(W.findOutages({ telTimes: [], calls: callsIn(FROM, NOW), from: FROM, to: NOW, gapMinutes: 15 }), []);
+});
