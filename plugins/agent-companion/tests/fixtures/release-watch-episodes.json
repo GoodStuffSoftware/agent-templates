@@ -964,7 +964,7 @@
        "limit": 17.9,
        "value": 19,
        "fixed": {
-        "by": "0.31.84 leg A",
+        "by": "0.31.84 refusal/crash split",
         "ev": 0
        }
       }

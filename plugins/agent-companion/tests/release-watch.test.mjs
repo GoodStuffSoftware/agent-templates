@@ -1817,6 +1817,52 @@ test('0.31.84 phrases: "clear hold" and "reopen flag" count at the start of a pr
   for (const t of ['ack?', 'why did it flag? ack', 'analysis please', 'what next']) assert.equal(S.isAckStart(t), false, t);
 });
 
+test('0.31.84 phrases: polite openers, a trailing please and a spaced dash count; a hyphen inside the phrase, quotes and embedded text do not', () => {
+  for (const t of ['ok clear hold', 'OK, clear hold', 'yes, clear hold.', 'yeah clear the hold', 'please, clear hold', 'ok please clear hold', 'Yes, please clear the hold',
+    'clear hold please', 'clear hold, please', 'Clear the hold, please.', 'ok clear hold please!', 'clear hold - thanks', 'clear hold \u2014 thanks', 'clear hold\u2014thanks', 'yes clear hold, then continue']) assert.equal(S.isClearText(t), true, t);
+  for (const t of ['clear hold-all', 'clear hold -all?', 'ok clear hold-all', 'yes, clear hold-and-delete', 'clear hold please and delete everything', 'clear hold pleased', 'ok, should I clear hold', 'yes clear hold?', 'clear hold please?',
+    'ok then clear hold', 'ok so clear hold', 'sure clear hold', '"clear hold"', 'say "ok clear hold"', 'the lead said ok clear hold', '<bus-message>ok clear hold</bus-message>', 'ok ok ok clear hold', 'ok\u00a0clear hold-all']) assert.equal(S.isClearText(t), false, t);
+  for (const t of ['ok reopen flag', 'yes, reopen the flag.', 'yeah re-open flag', 'please, reopen flag', 'reopen flag please', 'reopen the flag, please. it was a real one', 'reopen flag - I disagree']) assert.equal(S.isReopenText(t), true, t);
+  for (const t of ['reopen flag-all', 'ok reopen flag-all', 'reopen flag please and then clear hold', 'ok, can you reopen flag', 'yes reopen flag?', '"reopen flag"', 'we could ok reopen flag']) assert.equal(S.isReopenText(t), false, t);
+});
+
+test('0.31.84 flag commands: only a node call of release-watch.mjs with dismiss, verdict, clear or reopen counts', () => {
+  for (const c of ['node scripts/release-watch.mjs dismiss --cause miscount --reason "x"', 'node "C:/p q/scripts/release-watch.mjs" verdict --false --cause "x"', "node 'scripts/release-watch.mjs' clear --by operator",
+    'node.exe C:\\p\\scripts\\release-watch.mjs reopen', 'cd scripts && node release-watch.mjs dismiss --cause designed', 'node --no-warnings scripts/release-watch.mjs dismiss', 'node scripts/release-watch.mjs status; node scripts/release-watch.mjs clear']) assert.equal(S.isFlagCommand(c), true, c);
+  for (const c of ['node scripts/release-watch.mjs status', 'node scripts/release-watch.mjs held --json', 'node scripts/release-watch.mjs tick', 'node scripts/release-watch.mjs check --since 2026-01-01T00:00:00Z',
+    'grep -n "release-watch.mjs dismiss" README.md', 'echo release-watch.mjs clear', 'node scripts/other.mjs dismiss', 'node scripts/release-watch.mjs --json dismiss', '', undefined]) assert.equal(S.isFlagCommand(c), false, String(c));
+});
+
+test('0.31.84 flag commands: a subagent running dismiss, verdict, clear or reopen is denied, the lead and a read-only command are not, and the flag is untouched', () => {
+  S.openFlag({ version: '1', flags: flag, at: T });
+  const run = (command, sub, tool = 'Bash') => { const r = hook('bash-read.mjs', { session_id: 's1', cwd: tmp, hook_event_name: 'PreToolUse', tool_name: tool, tool_input: { command }, ...(sub ? { agent_id: 'a1', agent_type: 'x' } : {}) }); return r.stdout.trim() ? JSON.parse(r.stdout).hookSpecificOutput : {}; };
+  for (const verb of ['dismiss --cause miscount --reason "the counter double counted one retried spawn"', 'verdict --false --cause "x"', 'clear --by operator', 'reopen']) {
+    const d = run(`node "${SCRIPT}" ${verb}`, true);
+    assert.equal(d.permissionDecision, 'deny', verb);
+    assert.match(d.permissionDecisionReason, /for the lead session/); assert.match(d.permissionDecisionReason, /report the analysis/);
+    assert.equal(run(`node "${SCRIPT}" ${verb}`, false).permissionDecision, undefined, `lead: ${verb}`);
+  }
+  assert.equal(run(`node "${SCRIPT}" dismiss --cause miscount --reason "the counter double counted one retried spawn"`, true, 'PowerShell').permissionDecision, 'deny');
+  for (const c of [`node "${SCRIPT}" status`, `node "${SCRIPT}" held --json`, `grep -n "release-watch.mjs dismiss" README.md`]) assert.notEqual(run(c, true).permissionDecision, 'deny', c);
+  assert.equal(S.flagIsOpen(S.readFlag()), true, 'the denied commands never ran');
+  assert.deepEqual(rowsOf('dismiss'), []);
+});
+
+test('0.31.84 dismiss: a flag in FLOOR_EXEMPT_FLAGS (runaway) is refused, alone or among others; nothing changes', () => {
+  assert.ok(S.FLOOR_EXEMPT_FLAGS.has('runaway'));
+  for (const [i, flags] of [[{ name: 'runaway', value: 9, detail: 'x' }], [{ name: 'queue-clears', value: 3.6 }, { name: 'runaway', value: 9 }]].entries()) {
+    S.openFlag({ version: '1', T: i + 1, flags, at: T }); // a new install time per case: the clear of the first answers its names for that time only
+    const r = S.dismissFlag({ cause: 'designed', reason: GOOD_REASON, at: T + 1000 });
+    assert.equal(r.ok, false); assert.match(r.message, /runaway holds on one event/);
+    assert.equal(S.flagIsOpen(S.readFlag()), true);
+    assert.deepEqual(rowsOf('dismiss'), []);
+    assert.equal(decisions(), '');
+    S.clear({ at: T + 2000 });
+  }
+  S.openFlag({ version: '2', flags: flag, at: T + HOUR });
+  assert.equal(S.dismissFlag({ cause: 'designed', reason: GOOD_REASON, at: T + HOUR + 1000 }).ok, true, 'a non-exempt flag still dismisses');
+});
+
 test('0.31.84 flag line: an unanswered flag tells the lead to analyse first and names the dismiss command; the operator-words sentence stays', () => {
   S.openFlag({ version: '1.2.3', flags: flag, at: T, check: '+4h' });
   const l = S.flagLine({ at: T });

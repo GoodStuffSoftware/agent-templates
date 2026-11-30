@@ -10,6 +10,8 @@
 //   - the first read of a file over 400 lines                                   -> allow, with a compact outline as additionalContext
 // A denial names the equivalent Read call (file_path, offset, limit); the identical command, repeated, runs (dedupe's escape hatch).
 //
+// Also (0.31.84): a subagent's `node release-watch.mjs dismiss|verdict|clear|reopen` is denied (lead-only flag commands; see isFlagCommand).
+//
 // Untouched: the main thread (payloads from a subagent carry agent_id), a command that is not a plain read of one file (a search piped
 // into grep, a list of commands, a redirect, a glob, several files), binary files, files outside the agent's cwd and repository, logs
 // and tool output (*.log, *.out, tmp directories), and a file over 2 MB. Fails open: any error lets the command run.
@@ -25,8 +27,21 @@ if (!raw.includes('"agent_id"')) pass(); // main thread: nothing to do, and no f
 let p;
 try { p = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw); } catch { pass(); }
 
-const { mayBeShellRead } = await import('./lib/read-shell.mjs');
 const command = p && p.tool_input && typeof p.tool_input.command === 'string' ? p.tool_input.command : '';
+
+// Flag commands of the release watch (dismiss, verdict, clear, reopen) are for the lead session (0.31.84). A subagent that runs one would
+// dismiss an open flag before the hold timer starts; it reports its analysis to the lead instead. Costs one substring test per subagent call.
+if (p && p.agent_id && (p.tool_name === 'Bash' || p.tool_name === 'PowerShell') && command.includes('release-watch')) {
+  try {
+    const { isFlagCommand } = await import('./lib/release-watch-state.mjs');
+    if (isFlagCommand(command)) {
+      const ctx = await import('./lib/context.mjs');
+      ctx.deny('The release-watch dismiss, verdict, clear and reopen commands are for the lead session: report the analysis (what the flag is, the evidence, designed behaviour or a counting error) to the lead instead of running them.');
+    }
+  } catch { /* fails open */ }
+}
+
+const { mayBeShellRead } = await import('./lib/read-shell.mjs');
 if (!p || !p.agent_id || (p.tool_name !== 'Bash' && p.tool_name !== 'PowerShell') || !mayBeShellRead(command)) pass();
 
 try {
