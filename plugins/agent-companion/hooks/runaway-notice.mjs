@@ -27,7 +27,7 @@
 import { readStdin, passthrough, callerIsSubagent, opt, stateRootPath } from './lib/context.mjs';
 import {
   flagLine as releaseWatchLine, isHoldActive, clear as clearWatch, now as nowMs, noteShown, noteHeld, clearedNotice, markNoticed, noteCandidate, confirmCandidates,
-  matchHumanPrompt, promptSha, isClearText, isReopenText, reopenFlag, confirmReopen, notePendingMessages, takeOwedMessages, owedText,
+  withdrawalLine, matchHumanPrompt, promptSha, isClearText, isReopenText, reopenFlag, confirmReopen, notePendingMessages, takeOwedMessages, owedText,
 } from './lib/release-watch-state.mjs';
 import { unattendedReason } from '../scripts/lib/usage/surface.mjs';
 import { drainNotices, renderNotices } from './lib/runaway.mjs';
@@ -80,6 +80,7 @@ try {
         if (wantsClear && typedNow()) {
           clearWatch({ by: 'prompt' });
           markNoticed(p.session_id, at);
+          withdrawalLine({ sessionId: p.session_id, transcriptPath: p.transcript_path, at, silent: true }); // this session typed the words: it knows
           watch = '[agent-companion] The release hold is lifted on the operator\'s word: new agents, heavy jobs and running workers carry on.';
           const extra = owedInstruction();
           if (extra) watch += ' ' + extra;
@@ -91,6 +92,7 @@ try {
             if (wantsReopen && !reopened && typedNow()) reopened = !!reopenFlag({ at }); // typed now: the dismissal is overturned at once
             else noteCandidate({ sessionId: p.session_id, transcriptPath: p.transcript_path, prompt, payloadOrigin: p.origin, at });
           }
+          const withdrawn = withdrawalLine({ sessionId: p.session_id, transcriptPath: p.transcript_path, at }); // once, after a flag or hold this session was shown is resolved
           watch = releaseWatchLine({ at, sessionId: p.session_id });
           const flagShown = !!watch;                      // only the flag line itself starts the countdown, not a cleared, reopen or owed notice
           if (reopened) watch = ['[agent-companion] The dismissed release-watch flag is open again on the operator\'s word. Its hold countdown restarts at its next showing to a lead.', watch].filter(Boolean).join(' ');
@@ -99,6 +101,7 @@ try {
           if (!watch) watch = clearedNotice(p.session_id, at);
           if (!isHoldActive()) { const extra = owedInstruction(); if (extra) watch = [watch, extra].filter(Boolean).join(' '); }
           if (flagShown) noteShown(p.session_id, at);         // after the candidate: this turn's prompt was typed before the line was shown
+          if (withdrawn) watch = [withdrawn, watch].filter(Boolean).join(' ');
         }
       }
     } catch { watch = null; }
