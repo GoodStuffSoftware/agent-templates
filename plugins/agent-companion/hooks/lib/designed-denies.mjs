@@ -42,6 +42,29 @@ export const isDesignedDeny = (text) => {
   return designedDenyPrefixes().some((p) => (p instanceof RegExp ? p.test(t) : p.length > 0 && t.startsWith(p)));
 };
 
+// What the harness writes when a hook refuses a tool call versus when a hook breaks (checked on real subagent transcripts, 2026-11).
+// REFUSAL (deliberate: a JSON deny, or exit code 2): a tool_result with is_error and the text "PreToolUse:<Tool> hook error: <reason>", and on the
+//   same user record toolDenialKind "permission-rule" and permissionDecision {decision: "reject", source: "hook", reasonType: "hook"}. Older
+//   harness versions wrote the same text with neither field, so for those records only the wording (designedDenyPrefixes) tells a refusal apart.
+//   A blocking exit (code 2) from a non-tool event shows as an attachment of type "hook_blocking_error" (seen on SubagentStop: the hand-off
+//   block); no PreToolUse exit-2 record turned up in the sample, so none is assumed to differ: it would carry the same refusal fields, or
+//   the attachment, and neither is counted as a failure.
+// FAILURE (a hook that broke): never a tool_result. An attachment record of type "hook_non_blocking_error" (a non-zero exit other than 2,
+//   crash, unparseable output: "Failed with non-blocking status code") or "hook_cancelled" with timedOut true (the hook ran out of time).
+//   A "hook_cancelled" without timedOut is the harness abandoning a hook whose tool call finished first, not a failure.
+export const isStructuredRefusal = (rec) => {
+  if (!rec || typeof rec !== 'object') return false;
+  const pd = rec.permissionDecision;
+  if (pd && typeof pd === 'object') return pd.source === 'hook' && !/^(accept|allow)/i.test(String(pd.decision || ''));
+  return rec.toolDenialKind === 'permission-rule';
+};
+export const hookFailureKind = (att) => {
+  if (!att || typeof att !== 'object') return null;
+  if (att.type === 'hook_non_blocking_error') return 'non-blocking error';
+  if (att.type === 'hook_cancelled' && att.timedOut === true) return 'timeout';
+  return null;
+};
+
 // The variable parts of a signature (paths, box and other numbers) collapse, so one kind of error is one signature.
 export const normalizeSignature = (text) => String(text || '')
   .replace(/[A-Za-z]:[\\/][^\s)'"]*|(?:\/[\w.@~-]+){2,}/g, '<path>')
