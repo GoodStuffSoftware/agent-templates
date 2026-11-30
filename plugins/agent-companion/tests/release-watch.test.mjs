@@ -1790,3 +1790,75 @@ test('0.31.76 replay: the real defect of E3 (hand-off guard end-blocks on valid 
   const m = replayFixture({ spawns: 37, handoffRows: rows, planned: 10, done: 20 });
   assert.ok(W.evaluate(m).flags.map((f) => f.name).includes('handoff-end-block'));
 });
+
+// ---- 0.31.84 hook errors: refusals are not hook errors; timeouts are their own metric; new metrics are report-only ----
+const hookRec = (id, min, text, fields) => ({ type: 'user', timestamp: wts(min), ...fields, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: true, content: text }] } });
+const attach = (min, a) => ({ type: 'attachment', timestamp: wts(min), attachment: { toolUseID: `tu-${min}`, hookName: 'PreToolUse:Bash', ...a } });
+const REFUSAL = { toolDenialKind: 'permission-rule', permissionDecision: { decision: 'reject', source: 'hook', reasonType: 'hook' } };
+
+test('0.31.84 a structured refusal (hook, reject) is never a hook error, and keeps its signature view', () => {
+  putWorker('ref', [prompt71(0), hookRec('r1', 1, 'PreToolUse:Bash hook error: Invented new guard says no here', REFUSAL)]);
+  putWorker('crash', [prompt71(0), hookRec('c1', 1, 'PreToolUse:Bash hook error: Invented new guard says no here')]);
+  const m = W.analyze({ T, nowMs: T + 3 * HOUR });
+  assert.equal(m.workers.since.hookErrorWorkersPct, 50, 'only the record without the refusal fields counts as a hook error');
+  assert.equal(m.hookSignatures.since['PreToolUse:Bash Invented new guard says no here'], 2, 'both feed the signature view');
+});
+
+test('0.31.84 an old record of a designed deny (no structured fields) is still a refusal by its wording', () => {
+  putWorker('old', [prompt71(0), hookRec('o1', 1, 'PreToolUse:Bash hook error: DESTRUCTIVE GIT (backup rule) invented')]);
+  const m = W.analyze({ T, nowMs: T + 3 * HOUR });
+  assert.equal(m.workers.since.hookErrorWorkersPct, 0);
+  assert.deepEqual(m.hookSignatures.since, {});
+});
+
+test('0.31.84 a non-blocking hook error counts once per run; a cancelled hook that did not time out does not count', () => {
+  const nb = { type: 'hook_non_blocking_error', command: 'node invented.mjs', stderr: 'x', exitCode: 1 };
+  putWorker('nb', [prompt71(0), attach(1, nb), attach(1, nb), attach(2, { type: 'hook_cancelled', command: 'node invented.mjs', timedOut: false }), attach(3, { type: 'hook_blocking_error', command: 'node invented.mjs' })]);
+  const m = W.analyze({ T, nowMs: T + 3 * HOUR });
+  assert.equal(m.workers.since.hookErrorWorkersPct, 100);
+  assert.equal(m.workers.since.hookTimeoutWorkersPct, 0);
+  assert.deepEqual(Object.values(m.hookSignatureEvents.since), [1]);
+});
+
+test('0.31.84 a timed-out hook is hook-timeout-share, not hook-error-share, and makes no signature', () => {
+  putWorker('to', [prompt71(0), attach(1, { type: 'hook_cancelled', command: 'node invented.mjs', timedOut: true })]);
+  putWorker('ok', [prompt71(0)]);
+  const m = W.analyze({ T, nowMs: T + 3 * HOUR });
+  assert.equal(m.workers.since.hookErrorWorkersPct, 0);
+  assert.equal(m.workers.since.hookTimeoutWorkersPct, 50);
+  assert.deepEqual(m.hookSignatures.since, {});
+});
+
+test('0.31.84 hook-timeout-share is judged like hook-error-share (same windows), report-only in its first days', () => {
+  const w = (pct) => ({ n: 40, finished: 40, unitsPerWorker: { mean: 1, p50: 1, p90: 2 }, peakCtxP90: 1, over110kPct: 0, over150kPct: 0, noStatusPct: 0, partialPct: 0, blockedPct: 0, hookErrorWorkersPct: 0, hookTimeoutWorkersPct: pct, apiErrorWorkers: 0, apiNonUsageWorkers: 0 });
+  const over = metrics({ workers: { since: w(60), base: w(10) } });
+  const x = W.evaluate(over).metrics.find((y) => y.name === 'hook-timeout-share');
+  assert.equal(x.status, 'flag', 'without dates it is judged (no install time on invented metrics)');
+  const first = Date.parse('2026-11-30T00:00:00Z');
+  const y = W.evaluate({ ...over, T: new Date(first + HOUR).toISOString() }).metrics.find((z) => z.name === 'hook-timeout-share');
+  assert.equal(y.status, 'ok'); assert.equal(y.newUntil, '2026-12-07');
+  const late = W.evaluate({ ...over, T: new Date(first + 8 * 24 * HOUR).toISOString() }).metrics.find((z) => z.name === 'hook-timeout-share');
+  assert.equal(late.status, 'flag'); assert.equal(late.newUntil, undefined);
+});
+
+test('0.31.84 new guard and signature keys are report-only for release_watch_new_metric_days; the option is read', () => {
+  const Tn = Date.parse('2026-11-20T00:00:00Z');
+  const seen = { 'hook-signature:PreToolUse:Bash invented fresh boom': Tn - 2 * 24 * HOUR, 'hook-signature:PreToolUse:Bash invented old boom': Tn - 20 * 24 * HOUR };
+  const m = metrics({ T: new Date(Tn).toISOString(), firstSeen: seen, hookSignatures: { since: { 'PreToolUse:Bash invented fresh boom': 6, 'PreToolUse:Bash invented old boom': 6 }, base: {} } });
+  const ev = (o) => W.evaluate(m, o).metrics;
+  const fresh = ev().find((x) => x.name === 'hook-signature:PreToolUse:Bash invented fresh boom'); const old = ev().find((x) => x.name === 'hook-signature:PreToolUse:Bash invented old boom');
+  assert.equal(fresh.status, 'ok'); assert.equal(fresh.newUntil, '2026-11-25');
+  assert.equal(old.status, 'flag'); assert.equal(old.newUntil, undefined);
+  assert.equal(ev({ newMetricDays: 1 }).find((x) => x.name === fresh.name).status, 'flag', 'a shorter grace window ends it');
+  assert.equal(W.floors().newMetricDays, 7, 'default');
+  assert.ok(!W.evaluate(m).flags.some((f) => f.name === fresh.name), 'never a flag while new');
+  const late = metrics({ T: new Date(Tn).toISOString(), firstSeen: { 'hook-signature:PreToolUse:Bash invented late boom': Tn + HOUR }, hookSignatures: { since: { 'PreToolUse:Bash invented late boom': 6 }, base: {} } });
+  assert.ok(W.evaluate(late).flags.some((f) => f.name.endsWith('late boom')), 'a key first seen after the install is still judged');
+});
+
+test('0.31.84 analyze dates a guard key from the denial log; the start of the log itself is not "new"', () => {
+  putRows('denials.jsonl', [{ at: T - 6 * 24 * HOUR, guard: 'old-guard', outcome: 'deny', session_id: 'L0' }, { at: T - 2 * 24 * HOUR, guard: 'fresh-guard', outcome: 'deny', session_id: 'L0' }, { at: T + HOUR, guard: 'fresh-guard', outcome: 'deny', session_id: 'L0' }]);
+  const m = W.analyze({ T, nowMs: T + 4 * HOUR });
+  assert.equal(m.firstSeen['guard:fresh-guard/deny'], T - 2 * 24 * HOUR);
+  assert.equal(m.firstSeen['guard:old-guard/deny'], undefined, 'first row of the log: its age is unknown');
+});

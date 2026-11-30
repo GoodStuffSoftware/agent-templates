@@ -1,6 +1,8 @@
 // Deny texts of agent-companion guards that are working as designed. A worker transcript shows a guard deny as
-// "PreToolUse:<Tool> hook error: <text>", the same shape as a crash, so release-watch recognises a designed deny by its wording:
-// a prefix of the text (after "hook error: ") listed here. A deny listed here is never a hook error and never a new signature.
+// "PreToolUse:<Tool> hook error: <text>". Newer harness records tell a refusal by structured fields (isStructuredRefusal below); this list is the
+// FALLBACK for older records that carry neither field: release-watch recognises a designed deny by its wording, a prefix of the text
+// (after "hook error: ") listed here. A deny listed here is never a hook error and never a new signature (also on newer records, so old and new
+// transcripts give the same signatures).
 // Each prefix is taken from the guard's own text or constant, so the list cannot drift from the guard. A new guard deny that tells
 // the worker what to do instead: export its text or constant and add it below (tests/release-watch.test.mjs fails on an exported *_MSG constant that is missing).
 import { HEAVY_DENY_PREFIX } from './resource-gate.mjs';

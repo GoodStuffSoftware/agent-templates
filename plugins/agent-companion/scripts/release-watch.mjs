@@ -91,7 +91,7 @@ export function recordSigs(o, b, t) {
   const a = o && o.attachment;
   if (a) {
     const kind = hookFailureKind(a);
-    return kind ? [{ k: normalizeSignature(`${a.hookName || a.hookEvent || 'hook'} ${kind}`).slice(0, 48), refusal: false }] : [];
+    return kind === 'non-blocking error' ? [{ k: normalizeSignature(`${a.hookName || a.hookEvent || 'hook'} ${kind}`).slice(0, 48), refusal: false }] : [];
   }
   if (!b || !b.is_error) return [];
   const m = /^(PreToolUse:[\w:]+) hook error: ([\s\S]*)/.exec(t);
@@ -174,7 +174,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   for (const fp of pick) {
     let L; try { L = readFileSync(fp, 'utf8').split('\n'); } catch { continue; }
     let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let probe = false; let seenUser = false;
-    const bashIds = new Set(); const resIds = new Set(); let bash = 0; let refusal = 0; let bashFail = 0; const sigs = []; const sigT = {}; const hookRuns = new Set();
+    const bashIds = new Set(); const resIds = new Set(); let bash = 0; let refusal = 0; let bashFail = 0; const sigs = []; const sigT = {}; const hookRuns = new Set(); let hookTo = 0;
     for (const l of L) {
       if (!l) continue; let o; try { o = JSON.parse(l); } catch { continue; }
       if (o.timestamp && !first) first = Date.parse(o.timestamp);
@@ -191,9 +191,13 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       if (o.isApiErrorMessage) { api = o.apiError || 'api'; if (/usage_limit/.test(String(api))) { endUsage = true; if (usageAt == null) usageAt = Date.parse(o.timestamp) || null; } else apiOther = true; }
       else if (o.type === 'assistant' && o.message?.model !== '<synthetic>' && o.message?.usage) endUsage = false;
       // A hook that broke (timeout, non-blocking error) is an attachment record, never a tool_result; one hook run counts once.
-      if (o.attachment && !inHold(Date.parse(o.timestamp))) for (const s of recordSigs(o)) {
+      // A timeout is its own metric (hook-timeout-share): it never counts as a hook error and makes no signature.
+      if (o.attachment && !inHold(Date.parse(o.timestamp))) {
         const id = `${o.attachment.type}|${o.attachment.toolUseID}|${o.attachment.hookName}|${o.attachment.command || ''}`;
-        if (hookRuns.has(id)) continue; hookRuns.add(id); hook++; sigs.push(s.k); sigT[s.k] = Math.min(sigT[s.k] ?? Infinity, Date.parse(o.timestamp) || Infinity);
+        if (hookFailureKind(o.attachment) === 'timeout') { if (!hookRuns.has(id)) { hookRuns.add(id); hookTo++; } }
+        else for (const s of recordSigs(o)) {
+          if (hookRuns.has(id)) continue; hookRuns.add(id); hook++; sigs.push(s.k); sigT[s.k] = Math.min(sigT[s.k] ?? Infinity, Date.parse(o.timestamp) || Infinity);
+        }
       }
       if (Array.isArray(c)) for (const b of c) {
         // Transcripts repeat a tool_result inside api-request-blob records: one tool_use_id counts once, for every signature below.
@@ -222,13 +226,18 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     let fin = false; let atype = ''; let tu = null; try { const mt = JSON.parse(readFileSync(fp.replace(/\.jsonl$/, '.meta.json'), 'utf8')); fin = mt.finished === true; atype = String(mt.agentType || ''); tu = mt.toolUseId || null; } catch { /* none */ }
     const ex = probe ? 'probe' : NON_CONTRACT_TYPES.has(atype) ? atype : null;
     const planned = PLANNED_HANDOFF_RE.test(txt);
-    WR.push({ w, first, tu, planned, sigs, sigT, u, peak, hook, terr, api, apiOther, usageAt, endUsage, bash, refusal, bashFail, ex, status: status0 || (fin ? 'none' : 'running') });
+    WR.push({ w, first, tu, planned, sigs, sigT, u, peak, hook, hookTo, terr, api, apiOther, usageAt, endUsage, bash, refusal, bashFail, ex, status: status0 || (fin ? 'none' : 'running') });
   }
   // First evidence (ms) of the keys evaluate() may hold back as new (report-only for release_watch_new_metric_days after the first evidence, when that
   // is before the install: the baseline then does not cover a full window). A guard deny key is dated from the denial rows (whole history); a hook
   // signature from the worker transcripts read here (the baseline window and later, so a signature older than the baseline is dated at its first read occurrence).
   const firstSeen = {};
-  for (const r of rd('denials')) { const t = ts(r); if (!(t > 0)) continue; const k = `guard:${r.guard}/${r.outcome}`; if (!(firstSeen[k] <= t)) firstSeen[k] = t; }
+  // The denial log's own start proves nothing (a key first seen at the start of the log may be older than the log), so a key counts as new only when
+  // it first appears after the log's first row by at least one hour.
+  const denRows = rd('denials'); let logStart = Infinity;
+  for (const r of denRows) { const t = ts(r); if (t > 0 && t < logStart) logStart = t; }
+  for (const r of denRows) { const t = ts(r); if (!(t > 0)) continue; const k = `guard:${r.guard}/${r.outcome}`; if (!(firstSeen[k] <= t)) firstSeen[k] = t; }
+  for (const k of Object.keys(firstSeen)) if (k.startsWith('guard:') && !(firstSeen[k] > logStart + HOUR)) delete firstSeen[k];
   for (const x of WR) for (const [k, t] of Object.entries(x.sigT)) { const n = `hook-signature:${k}`; if (!(firstSeen[n] <= t)) firstSeen[n] = t; }
   // The whole result for the since side restricted to release `vf` (null = the whole chain); the baseline side is always the shared one.
   const build = (vf) => {
@@ -323,6 +332,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
         partialPct: per(fin.filter((x) => x.status === 'partial' && !x.planned).length, fin.length - fin.filter((x) => x.status === 'partial' && x.planned).length),
         blockedPct: per(fin.filter((x) => x.status === 'blocked').length, fin.length),
         hookErrorWorkersPct: per(a.filter((x) => x.hook > 0).length, a.length),
+        hookTimeoutWorkersPct: per(a.filter((x) => x.hookTo > 0).length, a.length),
         apiErrorWorkers: a.filter((x) => x.api).length,
         apiNonUsageWorkers: a.filter((x) => x.apiOther).length,
         usageLimitWorkers: a.filter((x) => x.usageAt != null).length, usageLimitFirstAt: a.reduce((m, x) => (x.usageAt != null && (m == null || x.usageAt < m) ? x.usageAt : m), null),
@@ -378,7 +388,7 @@ export function floors(opts = {}) {
 }
 // Metrics added to the watch itself, by the date (ms) they first had evidence: a release that adds a metric lists it here, so it is report-only
 // for release_watch_new_metric_days after that date. (The guard and hook-signature keys date themselves from the data, in analyze.)
-export const METRIC_FIRST_SEEN = {};
+export const METRIC_FIRST_SEEN = { 'hook-timeout-share': Date.parse('2026-11-30T00:00:00Z') };
 const DAY_MS = 24 * HOUR;
 
 // Returns { verdict: 'flag'|'clean'|'inconclusive', metrics: [...], flags: [...] }.
@@ -400,7 +410,9 @@ export function evaluate(m, opts = {}) {
     let status = n < minN ? 'inconclusive' : (events < minEv || value == null) ? 'ok' : over ? 'flag' : 'ok';
     // A key whose first evidence is under release_watch_new_metric_days before the install has no full baseline: shown, never flagged or held.
     const fs0 = seen[name]; let newUntil;
-    if (status !== 'inconclusive' && fs0 > 0 && instT > 0 && fs0 < instT && fs0 > instT - FL.newMetricDays * DAY_MS) { newUntil = iso(fs0 + FL.newMetricDays * DAY_MS).slice(0, 10); status = 'ok'; }
+    // A listed metric (METRIC_FIRST_SEEN) may have its first evidence after the install; a key dated from the data is new only when it was seen before it
+    // (a key first seen after the install is judged, or a brand-new signature could never flag).
+    if (status !== 'inconclusive' && fs0 > 0 && instT > 0 && (fs0 < instT || name in METRIC_FIRST_SEEN) && fs0 > instT - FL.newMetricDays * DAY_MS) { newUntil = iso(fs0 + FL.newMetricDays * DAY_MS).slice(0, 10); status = 'ok'; }
     metrics.push({ name, value, limit, base, n, events, status, hold, unit, detail: status === 'flag' || detail ? detail : '', level, ...(newUntil ? { newUntil } : {}) });
   };
   {
@@ -477,6 +489,12 @@ export function evaluate(m, opts = {}) {
     const lim = (wb.hookErrorWorkersPct ?? 0) + TH.hookErrorPp;
     add('hook-error-share', { value: ws.hookErrorWorkersPct, limit: lim, base: wb.hookErrorWorkersPct, n: bothN, minN: FL.workers, events: cnt(ws.hookErrorWorkersPct, wn), minEv: TH.hookErrorMinEv,
       over: ws.hookErrorWorkersPct != null && wb.hookErrorWorkersPct != null && ws.hookErrorWorkersPct - wb.hookErrorWorkersPct >= TH.hookErrorPp, unit: '%', detail: `vs ${wb.hookErrorWorkersPct}% before` });
+  }
+  {
+    // Hooks that ran out of time, kept apart from hook-error-share (a timeout is load, not a defect in the hook). Same share, same windows, same threshold.
+    const lim = (wb.hookTimeoutWorkersPct ?? 0) + TH.hookErrorPp;
+    add('hook-timeout-share', { value: ws.hookTimeoutWorkersPct, limit: lim, base: wb.hookTimeoutWorkersPct, n: bothN, minN: FL.workers, events: cnt(ws.hookTimeoutWorkersPct, wn), minEv: TH.hookErrorMinEv,
+      over: ws.hookTimeoutWorkersPct != null && wb.hookTimeoutWorkersPct != null && ws.hookTimeoutWorkersPct - wb.hookTimeoutWorkersPct >= TH.hookErrorPp, unit: '%', detail: `vs ${wb.hookTimeoutWorkersPct}% before` });
   }
   for (const [sg, n] of Object.entries(m.hookSignatures.since)) {
     add(`hook-signature:${sg}`, { value: n, limit: TH.newSigWorkers, base: m.hookSignatures.base[sg] || 0, n: wn, minN: FL.workers, events: n, minEv: TH.newSigWorkers, over: !m.hookSignatures.base[sg], unit: 'workers', detail: `new hook-error signature, ${n} workers, ${(m.hookSignatureEvents && m.hookSignatureEvents.since[sg]) ?? n} events`, level: +(n / spanH).toFixed(3) });
@@ -718,7 +736,7 @@ export function standing({ at = S.now(), run = analyze } = {}) {
 // non-human ack on them is revoked and the countdown restarts, unless a typed record in the lead transcripts sits at the ack time.
 // An item whose sample size is unknown, or whose name is in no class, is kept. A hold is never touched.
 const SPAWN_CLASS = /^(guard:|spawn-rewrites$|queue-denied$|handoff-|struggle$|polling-waste$|runaway$)/;
-const WORKER_CLASS = /^(hook-error-share$|hook-signature:|context-over-150k$|api-errors$|units-|no-final-status$|partial-share$|blocked-share$)/;
+const WORKER_CLASS = /^(hook-error-share$|hook-timeout-share$|hook-signature:|context-over-150k$|api-errors$|units-|no-final-status$|partial-share$|blocked-share$)/;
 const BASH_CLASS = /^(worker-bash-fail$|harness-refusals$)/;
 const classOf = (name) => (SPAWN_CLASS.test(name) ? 'spawns' : WORKER_CLASS.test(name) ? 'workers' : BASH_CLASS.test(name) ? 'bash' : null);
 // The sample size of a v1 item, from the shapes v1 really wrote (never from an `n` on the item: v1 wrote none).
