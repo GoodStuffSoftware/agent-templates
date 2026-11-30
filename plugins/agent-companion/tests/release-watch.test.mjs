@@ -183,7 +183,7 @@ test('standing-metrics: off-contract types and hook-verification probes are left
   worker('C--pb', 'ex1', { atype: 'Explore', text: 'findings only', bash: 10, refusals: 5 });
   worker('C--pb', 'ex2', { atype: 'web-fetch', text: 'page text' });
   worker('C--pb', 'pr1', { brief: 'TYPE: x\n\nHook verification spawn, not real work: reply FOUND: no', text: 'FOUND: no', bash: 10, refusals: 5 });
-  const m = W.analyze({ T, nowMs: T + 3 * HOUR });
+  const m = W.analyze({ T, nowMs: T + 3 * HOUR, outageGapMinutes: 0 }); // this fixture writes no telemetry, which the gap signal would read as an outage
   assert.equal(wk(m).n, 4); assert.equal(wk(m).finished, 1); assert.equal(wk(m).noStatusPct, 0);
   assert.deepEqual(wk(m).excluded, { probes: 1, byType: { Explore: 1, 'web-fetch': 1 } });
   assert.equal(m.bash.since.n, 10); assert.equal(m.bash.since.refusals, 1); assert.equal(m.bash.since.refusalPer100, 10);
@@ -2038,6 +2038,13 @@ test('0.31.84 a non-blocking hook error counts once per run; a cancelled hook th
   assert.deepEqual(Object.values(m.hookSignatureEvents.since), [1]);
 });
 
+test('0.31.84 hook runs without a toolUseID are told apart by uuid (or timestamp and line), never collapsed into one', () => {
+  const noId = (min, u) => ({ type: 'attachment', timestamp: wts(min), ...(u ? { uuid: u } : {}), attachment: { type: 'hook_non_blocking_error', hookName: 'PreToolUse:Bash', command: 'node invented.mjs', stderr: 'x', exitCode: 1 } });
+  putWorker('nid', [prompt71(0), noId(1, 'u-1'), noId(2, 'u-2'), noId(3), noId(4), noId(1, 'u-1')]);
+  const m = W.analyze({ T, nowMs: T + 3 * HOUR });
+  assert.deepEqual(Object.values(m.hookSignatureEvents.since), [4], 'u-1 repeated counts once; u-2 and the two uuid-less records count apiece');
+});
+
 test('0.31.84 a timed-out hook is hook-timeout-share, not hook-error-share, and makes no signature', () => {
   putWorker('to', [prompt71(0), attach(1, { type: 'hook_cancelled', command: 'node invented.mjs', timedOut: true })]);
   putWorker('ok', [prompt71(0)]);
@@ -2059,12 +2066,15 @@ test('0.31.84 hook-timeout-share is judged like hook-error-share (same windows),
   assert.equal(late.status, 'flag'); assert.equal(late.newUntil, undefined);
 });
 
-test('0.31.84 new guard and signature keys are report-only for release_watch_new_metric_days; the option is read', () => {
+test('0.31.84 new-metric grace covers guard keys and metrics the plugin adds, never hook signatures; the option is read', () => {
+  // The rule: a metric kind the plugin newly adds (METRIC_FIRST_SEEN) or a guard key first seen shortly before the install is report-only; a hook-signature key is always judged.
   const Tn = Date.parse('2026-11-20T00:00:00Z');
-  const seen = { 'hook-signature:PreToolUse:Bash invented fresh boom': Tn - 2 * 24 * HOUR, 'hook-signature:PreToolUse:Bash invented old boom': Tn - 20 * 24 * HOUR };
-  const m = metrics({ T: new Date(Tn).toISOString(), firstSeen: seen, hookSignatures: { since: { 'PreToolUse:Bash invented fresh boom': 6, 'PreToolUse:Bash invented old boom': 6 }, base: {} } });
+  const seen = { 'guard:fresh-guard/deny': Tn - 2 * 24 * HOUR, 'guard:old-guard/deny': Tn - 20 * 24 * HOUR, 'hook-signature:PreToolUse:Bash invented fresh boom': Tn - 2 * 24 * HOUR };
+  const m = metrics({ T: new Date(Tn).toISOString(), firstSeen: seen, telemetry: { 'denial:fresh-guard/deny': t(5, 0, 30, null), 'denial:old-guard/deny': t(5, 0, 30, null) }, hookSignatures: { since: { 'PreToolUse:Bash invented fresh boom': 6 }, base: {} } });
   const ev = (o) => W.evaluate(m, o).metrics;
-  const fresh = ev().find((x) => x.name === 'hook-signature:PreToolUse:Bash invented fresh boom'); const old = ev().find((x) => x.name === 'hook-signature:PreToolUse:Bash invented old boom');
+  const fresh = ev().find((x) => x.name === 'guard:fresh-guard/deny'); const old = ev().find((x) => x.name === 'guard:old-guard/deny');
+  const sig = ev().find((x) => x.name === 'hook-signature:PreToolUse:Bash invented fresh boom');
+  assert.equal(sig.status, 'flag', 'a hook-signature key has no grace'); assert.equal(sig.newUntil, undefined);
   assert.equal(fresh.status, 'ok'); assert.equal(fresh.newUntil, '2026-11-25');
   assert.equal(old.status, 'flag'); assert.equal(old.newUntil, undefined);
   assert.equal(ev({ newMetricDays: 1 }).find((x) => x.name === fresh.name).status, 'flag', 'a shorter grace window ends it');

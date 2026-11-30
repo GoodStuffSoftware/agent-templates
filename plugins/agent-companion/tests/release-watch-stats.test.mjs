@@ -57,6 +57,24 @@ test('significance: each unit, and the baseline floors keep a zero baseline from
   assert.equal(W.significance({ unit: 'units/worker', n: 20, events: 3, base: 1, value: 5 }), null);
 });
 
+test('significance: a zero baseline over baseN workers uses half an event in the baseline (never below 0.1%), so the metric minimum of 5 can flag', () => {
+  // the flat 1% floor gave p = 0.014 for 5 of 140, so a new hook signature could never flag at its own minimum
+  assert.ok(W.significance({ unit: 'workers', n: 140, events: 5, base: 0, value: 5, baseN: 140 }) < 0.01);
+  assert.ok(W.significance({ unit: 'workers', n: 130, events: 5, base: 0, value: 5, baseN: 130 }) < 0.01, 'api-errors shape');
+  assert.ok(W.significance({ unit: '%', trials: 140, n: 140, events: 5, base: 0, value: 3.6, baseN: 140 }) < 0.01, 'hook-error-share shape');
+  assert.ok(W.significance({ unit: 'workers', n: 140, events: 5, base: 0, value: 5 }) > 0.01, 'without baseN the 1% floor stays');
+  assert.ok(W.significance({ unit: 'workers', n: 140, events: 1, base: 0, value: 1, baseN: 140 }) > 0.01, 'one event is still not conclusive');
+  assert.ok(W.significance({ unit: 'workers', n: 140, events: 5, base: 2, value: 5, baseN: 140 }) > 0.01, 'a non-zero baseline is unchanged');
+  assert.equal(W.significance({ unit: 'workers', n: 5000, events: 10, base: 0, value: 10, baseN: 5000 }), +W.binomUpper(10, 5000, 0.001).toPrecision(3), 'a huge baseline floors the null rate at 0.1%');
+  // end to end through evaluate: a new signature with 5 workers of 140 flags
+  const w = { n: 140, finished: 140, unitsPerWorker: { mean: 1, p50: 0.8, p90: 2 }, peakCtxP90: 100000, over110kPct: 0, over150kPct: 0, noStatusPct: 0, partialPct: 0, blockedPct: 0, hookErrorWorkersPct: 0, apiErrorWorkers: 0, apiNonUsageWorkers: 0 };
+  const m = { spawns: { since: 100, base: 700, perHour: { since: 10, base: 10 } }, span: { since: 10, base: 168 }, telemetry: {}, bash: { since: { n: 300, realFails: 0, realFailPct: 0, refusals: 0, refusalPer100: 0 }, base: { n: 500, realFails: 0, realFailPct: 0, refusals: 0, refusalPer100: 0 } }, bashExit: {}, activeHours: { since: 10, base: 100 },
+    queueClears: { since: 0, base: 0, perHour: { since: 0, base: 0 } }, workers: { since: { ...w }, base: { ...w } }, hookSignatures: { since: { 'PreToolUse:Bash invented new boom': 5 }, base: {} } };
+  assert.ok(W.evaluate(m).flags.some((f) => f.name === 'hook-signature:PreToolUse:Bash invented new boom'));
+  m.workers.since.apiNonUsageWorkers = 5; m.workers.base.apiNonUsageWorkers = 0;
+  assert.ok(W.evaluate(m).flags.some((f) => f.name === 'api-errors'));
+});
+
 test('release_watch_alpha: default 0.01, the option replaces it, nonsense falls back', () => {
   assert.equal(W.ALPHA_DEFAULT, 0.01);
   assert.equal(W.alphaOf(), 0.01);

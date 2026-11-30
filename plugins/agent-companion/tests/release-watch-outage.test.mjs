@@ -27,63 +27,63 @@ const S = await import('../hooks/lib/release-watch-state.mjs');
 
 // ---- pure detection ----
 const every = (a, b, step) => { const o = []; for (let t = a; t < b; t += step) o.push(t); return o; };
-const minutes = (a, b) => new Set(every(a, b, MIN).map((t) => Math.floor(t / MIN)));
+const callsIn = (a, b) => every(a, b, MIN).map((t, i) => ({ t, id: 'w' + (i % 3) }));
 const tel = [...every(FROM, OUT_A, 2 * MIN), OUT_A, ...every(OUT_B, NOW, 2 * MIN)];
 
 test('gap: no telemetry row for 15 minutes while workers call tools is an outage, bounded by the rows around it', () => {
-  const r = W.findOutages({ telTimes: tel, actMinutes: minutes(FROM, NOW), from: FROM, to: NOW, gapMinutes: 15 });
+  const r = W.findOutages({ telTimes: tel, calls: callsIn(FROM, NOW), from: FROM, to: NOW, gapMinutes: 15 });
   assert.equal(r.length, 1);
   assert.deepEqual(r[0].signals, ['gap']);
   assert.equal(r[0].from, OUT_A); assert.equal(r[0].to, OUT_B);
 });
 
 test('gap: a quiet stretch (no tool calls in it) is not an outage; a gap under the limit is not one', () => {
-  assert.deepEqual(W.findOutages({ telTimes: tel, actMinutes: minutes(FROM, OUT_A - HOUR), from: FROM, to: NOW, gapMinutes: 15 }), []);
+  assert.deepEqual(W.findOutages({ telTimes: tel, calls: callsIn(FROM, OUT_A - HOUR), from: FROM, to: NOW, gapMinutes: 15 }), []);
   const shortGap = [...every(FROM, OUT_A, 2 * MIN), OUT_A, ...every(OUT_A + 14 * MIN, NOW, 2 * MIN)];
-  assert.deepEqual(W.findOutages({ telTimes: shortGap, actMinutes: minutes(FROM, NOW), from: FROM, to: NOW, gapMinutes: 15 }), []);
+  assert.deepEqual(W.findOutages({ telTimes: shortGap, calls: callsIn(FROM, NOW), from: FROM, to: NOW, gapMinutes: 15 }), []);
 });
 
 test('gap: an outage still running at the end of the window is found (the trailing gap)', () => {
-  const r = W.findOutages({ telTimes: every(FROM, OUT_A, 2 * MIN), actMinutes: minutes(FROM, NOW), from: FROM, to: NOW, gapMinutes: 15 });
+  const r = W.findOutages({ telTimes: every(FROM, OUT_A, 2 * MIN), calls: callsIn(FROM, NOW), from: FROM, to: NOW, gapMinutes: 15 });
   assert.equal(r.length, 1); assert.equal(r[0].to, NOW);
 });
 
 const fails = (ids, at, step = MIN) => ids.map((id, i) => ({ t: at + i * step, id }));
 test('start failures: two workers in one cluster make an outage; one worker, or two far apart, do not', () => {
   const dense = every(FROM, NOW, 2 * MIN);
-  const two = W.findOutages({ telTimes: dense, actMinutes: new Set(), startFails: fails(['a', 'b', 'a'], OUT_A), from: FROM, to: NOW, gapMinutes: 15 });
+  const two = W.findOutages({ telTimes: dense, calls: [], startFails: fails(['a', 'b', 'a'], OUT_A), from: FROM, to: NOW, gapMinutes: 15 });
   assert.equal(two.length, 1); assert.deepEqual(two[0].signals, ['start-failures']);
   assert.deepEqual(W.findOutages({ telTimes: dense, startFails: fails(['a', 'a', 'a'], OUT_A), from: FROM, to: NOW, gapMinutes: 15 }), []);
   assert.deepEqual(W.findOutages({ telTimes: dense, startFails: [{ t: OUT_A, id: 'a' }, { t: OUT_A + 3 * HOUR, id: 'b' }], from: FROM, to: NOW, gapMinutes: 15 }), []);
 });
 
 test('both signals over the same span merge into one interval that keeps both', () => {
-  const r = W.findOutages({ telTimes: tel, actMinutes: minutes(FROM, NOW), startFails: fails(['a', 'b'], OUT_A + 10 * MIN), from: FROM, to: NOW, gapMinutes: 15 });
+  const r = W.findOutages({ telTimes: tel, calls: callsIn(FROM, NOW), startFails: fails(['a', 'b'], OUT_A + 10 * MIN), from: FROM, to: NOW, gapMinutes: 15 });
   assert.equal(r.length, 1); assert.deepEqual(r[0].signals.sort(), ['gap', 'start-failures']);
   assert.deepEqual(W.mergeSpans([{ from: 1, to: 5, signals: ['gap'] }, { from: 4, to: 9, signals: ['start-failures'] }, { from: 20, to: 30, signals: ['gap'] }]).map((x) => [x.from, x.to]), [[1, 9], [20, 30]]);
 });
 
 test('option 0 switches both signals off', () => {
-  assert.deepEqual(W.findOutages({ telTimes: tel, actMinutes: minutes(FROM, NOW), startFails: fails(['a', 'b'], OUT_A), from: FROM, to: NOW, gapMinutes: 0 }), []);
+  assert.deepEqual(W.findOutages({ telTimes: tel, calls: callsIn(FROM, NOW), startFails: fails(['a', 'b'], OUT_A), from: FROM, to: NOW, gapMinutes: 0 }), []);
 });
 
 // ---- analyze on invented transcripts and telemetry ----
 const row = (o) => JSON.stringify(o) + '\n';
 // One worker: a start, tool calls at the given times, an end; `peak` is its context size.
-function worker(id, start, end, { peak = 50000, failing = false, tools = [] } = {}) {
+function worker(id, start, end, { peak = 50000, failing = false, tools = [], tool = 'Read', failText = 'Failed with non-blocking status code: Error occurred while executing hook command: its program could not be started (ENOENT)' } = {}) {
   const sd = join(projDir, 'p1', 'sess', 'subagents'); mkdirSync(sd, { recursive: true });
   const ts = (t) => iso(t);
   const a = (t, content, usage) => ({ type: 'assistant', timestamp: ts(t), requestId: `${id}-${t}`, message: { model: 'claude-sonnet', usage: usage || { input_tokens: 10, output_tokens: 5 }, content } });
   const L = [{ type: 'user', timestamp: ts(start), message: { role: 'user', content: 'Do the invented task.' } },
     a(start + MIN, [{ type: 'text', text: 'STATUS: done' }], { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: peak })];
-  for (const t of tools) L.push(a(t, [{ type: 'tool_use', id: `${id}-${t}`, name: 'Read', input: {} }]));
-  if (failing) L.push({ type: 'attachment', timestamp: ts(start + 2 * MIN), attachment: { type: 'hook_non_blocking_error', hookName: 'PreToolUse:Bash', toolUseID: `${id}-f`, stderr: 'Failed with non-blocking status code: Error occurred while executing hook command: its program could not be started (ENOENT)', command: 'x' } });
+  for (const t of tools) L.push(a(t, [{ type: 'tool_use', id: `${id}-${t}`, name: tool, input: {} }]));
+  if (failing) L.push({ type: 'attachment', timestamp: ts(start + 2 * MIN), attachment: { type: 'hook_non_blocking_error', hookName: 'PreToolUse:Bash', toolUseID: `${id}-f`, stderr: failText, command: 'x' } });
   L.push(a(end, [{ type: 'text', text: 'STATUS: done' }]));
   writeFileSync(join(sd, `agent-${id}.jsonl`), L.map((l) => JSON.stringify(l)).join('\n'));
   writeFileSync(join(sd, `agent-${id}.meta.json`), JSON.stringify({ agentType: 'agent-companion:ac-sonnet-low', finished: true }));
 }
 // 51 workers in the window: 43 outside the outage, 8 inside it (5 of them past 150K context, 3 with start failures).
-function fixture({ outage = true } = {}) {
+function fixture({ outage = true, tool = 'Bash', failing = true } = {}) {
   let rows = '';
   for (const t of every(FROM, NOW, 2 * MIN)) if (!outage || t < OUT_A || t >= OUT_B) rows += row({ v: 2, at: iso(t), hook: 'x' });
   writeFileSync(join(telDir, 'hook-timing.jsonl'), rows);
@@ -91,7 +91,7 @@ function fixture({ outage = true } = {}) {
   for (let i = 0; i < 43; i++) { const s = FROM + (i % 12) * 5 * MIN + (i < 20 ? 0 : 2 * HOUR + 20 * MIN); worker(`n${i}`, s, s + 8 * MIN, { tools: [s + 3 * MIN] }); }
   for (let i = 0; i < 8; i++) {
     const s = OUT_A + (i + 1) * 4 * MIN;
-    worker(`o${i}`, s, s + 20 * MIN, { peak: i < 5 ? 200000 : 50000, failing: outage && i >= 5, tools: every(s + 2 * MIN, s + 18 * MIN, 4 * MIN) });
+    worker(`o${i}`, s, s + 20 * MIN, { peak: i < 5 ? 200000 : 50000, failing: outage && failing && i >= 5, tools: every(s + 2 * MIN, s + 18 * MIN, 4 * MIN), tool });
   }
 }
 const run = (extra = {}) => W.analyze({ T, nowMs: NOW, baseFrom: T - 7 * 24 * HOUR, baseTo: T, winFrom: FROM, telDir, projectsDir: projDir, ...extra });
@@ -122,6 +122,49 @@ test('analyze: a window with no gap and no start failures is exactly what it was
   const a = run(); const b = run({ outageGapMinutes: 0 });
   assert.equal(a.outages, undefined);
   assert.deepEqual(a, b);
+});
+
+test('start failures: only the harness wording counts; ENOENT from a hook that ran, in 3 workers, opens no outage and stays a hook error', () => {
+  assert.equal(W.OUTAGE_START_RE.test("Error occurred while executing hook command: its program could not be started (ENOENT)"), true);
+  assert.equal(W.OUTAGE_START_RE.test("ENOENT: no such file or directory, open 'state.json'"), false);
+  fixture({ outage: false });
+  for (let i = 0; i < 3; i++) { const s = FROM + (30 + i) * MIN; worker(`e${i}`, s, s + 8 * MIN, { failing: true, failText: "Failed with non-blocking status code: ENOENT: no such file or directory, open 'state.json'", tools: [s + 3 * MIN] }); }
+  const m = run();
+  assert.equal(m.outages, undefined);
+  assert.equal(m.workers.since.n, 54); assert.ok(m.workers.since.hookErrorWorkersPct > 0, 'the crash still counts toward hook-error-share');
+});
+
+test('gap: needs at least 5 Bash/PowerShell calls from at least 2 workers inside it; a quiet Read/Edit spell is not an outage', () => {
+  const dense = [...every(FROM, OUT_A, 2 * MIN), OUT_A, ...every(OUT_B, NOW, 2 * MIN)];
+  const at = (n, ids) => Array.from({ length: n }, (_, i) => ({ t: OUT_A + (i + 1) * MIN, id: ids[i % ids.length] }));
+  const find = (calls) => W.findOutages({ telTimes: dense, calls, from: FROM, to: NOW, gapMinutes: 15 });
+  assert.equal(find(at(5, ['a', 'b'])).length, 1);
+  assert.deepEqual(find(at(4, ['a', 'b'])), [], '4 calls');
+  assert.deepEqual(find(at(9, ['a'])), [], 'one worker');
+  assert.deepEqual(find([]), [], 'no Bash calls (only Read/Edit)');
+  // end to end: the telemetry gap and workers that only Read inside it
+  fixture({ tool: 'Read', failing: false });
+  const m = run();
+  assert.equal(m.outages, undefined); assert.equal(m.workers.since.n, 51);
+});
+
+test('gap: measured from the last telemetry row before the window start', () => {
+  const calls = Array.from({ length: 6 }, (_, i) => ({ t: FROM + (i + 1) * MIN, id: i % 2 ? 'a' : 'b' }));
+  const tl = [FROM - 10 * MIN, ...every(FROM + 12 * MIN, NOW, 2 * MIN)]; // 22 minutes without a row, 10 of them before the window
+  const r = W.findOutages({ telTimes: tl, calls, from: FROM, to: NOW, gapMinutes: 15 });
+  assert.equal(r.length, 1); assert.equal(r[0].from, FROM - 10 * MIN); assert.equal(r[0].to, FROM + 12 * MIN);
+  assert.deepEqual(W.findOutages({ telTimes: tl.slice(1), calls, from: FROM, to: NOW, gapMinutes: 15 }), [], 'from the window start the gap is only 12 minutes');
+});
+
+test('analyze: a long-lived worker with no call inside the outage is kept; one with a call inside is left out', () => {
+  fixture();
+  // Alive across the whole outage, calls only before and after it.
+  worker('long', OUT_A - 30 * MIN, OUT_B + 30 * MIN, { tool: 'Bash', tools: [OUT_A - 20 * MIN, OUT_B + 20 * MIN] });
+  const a = run();
+  assert.equal(a.outages.excluded, 8); assert.equal(a.workers.since.n, 44);
+  worker('long2', OUT_A - 30 * MIN, OUT_B + 30 * MIN, { tool: 'Bash', tools: [OUT_A - 20 * MIN, OUT_A + 20 * MIN] });
+  const b = run();
+  assert.equal(b.outages.excluded, 9); assert.equal(b.workers.since.n, 44);
 });
 
 test('analyze: with too few workers left after the exclusion the metric is inconclusive, as today', () => {

@@ -102,13 +102,18 @@ export function recordSigs(o, b, t) {
 // ---------- hook outages (0.31.84) ----------
 // While the hooks cannot start (node missing from PATH, a broken install) no guard runs, no telemetry row is written and workers run unguarded, so
 // a worker metric measured over that span (context-over-150k, hook errors) blames the release for the outage. Two signals, merged into intervals:
-//   gap:            no row in any telemetry file for at least release_watch_outage_gap_minutes while worker transcripts show tool calls inside the gap;
+//   gap:            no row in any telemetry file for at least release_watch_outage_gap_minutes (measured from the last row before the window start) while
+//                   worker transcripts show at least 5 Bash/PowerShell calls from at least 2 workers inside it (bash-exit.jsonl gets a row on every such call
+//                   when hooks run; a quiet Read/Edit spell writes none, so it is not evidence);
 //   start-failures: hook_non_blocking_error records whose text says the program could not be started, from 2 or more workers within one cluster.
-// Workers whose run overlaps an interval are left out of that check's worker metrics (usage metrics keep them). The outage is reported as its own
+// Workers that made a tool call inside an interval, or whose hook failed to start, are left out of that check's worker metrics (usage metrics keep them). The outage is reported as its own
 // fact (check row, status, a one-time lead notice) and never flags or holds a release. The option 0 switches the detection off.
 export const OUTAGE_GAP_MINUTES = 15;
-export const OUTAGE_START_RE = /could not be started|\bENOENT\b/i;
-export const OUTAGE_MIN_ACTIVE_MINUTES = 2; // distinct minutes with a worker tool call inside a gap before it counts
+// Only the harness's own start-failure wording: a hook that ran and read a missing file also says ENOENT, and must stay visible to hook-error-share.
+export const OUTAGE_START_RE = /could not be started/i;
+export const OUTAGE_MIN_CALLS = 5; // Bash/PowerShell tool calls inside a gap before it counts
+export const OUTAGE_MIN_CALL_WORKERS = 2; // ... from at least this many workers
+export const OUTAGE_CALL_TOOLS = new Set(['Bash', 'PowerShell']);
 export const OUTAGE_MIN_FAIL_WORKERS = 2;
 export const outageGapMinutes = () => { const v = Number(opt('release_watch_outage_gap_minutes', OUTAGE_GAP_MINUTES)); return Number.isFinite(v) && v >= 0 ? v : OUTAGE_GAP_MINUTES; };
 // Overlapping or touching spans become one; each keeps the signals that found it.
@@ -121,18 +126,19 @@ export function mergeSpans(spans) {
   }
   return out;
 }
-// telTimes: ms of every telemetry row; actMinutes: Set of minute numbers (floor(ms / 60000)) with a worker tool call; startFails: [{ t, id }];
+// telTimes: ms of every telemetry row (rows before `from` anchor the first gap); calls: [{ t, id }] worker Bash/PowerShell tool calls; startFails: [{ t, id }];
 // from..to: the check window. Returns merged [{ from, to, signals }].
-export function findOutages({ telTimes = [], actMinutes = new Set(), startFails = [], from, to, gapMinutes = OUTAGE_GAP_MINUTES } = {}) {
+export function findOutages({ telTimes = [], calls = [], startFails = [], from, to, gapMinutes = OUTAGE_GAP_MINUTES } = {}) {
   if (!(gapMinutes > 0) || !(to > from)) return [];
   const gapMs = gapMinutes * 60e3; const spans = [];
   const ts = telTimes.filter((t) => t >= from && t <= to).sort((a, b) => a - b);
-  const edges = [from, ...ts, to];
+  let prev = -Infinity; for (const t of telTimes) if (t < from && t > prev) prev = t;
+  const edges = [prev > -Infinity ? prev : from, ...ts, to];
   for (let i = 1; i < edges.length; i++) {
     const a = edges[i - 1]; const b = edges[i];
     if (b - a < gapMs) continue;
-    let n = 0; for (let m = Math.floor(a / 60e3) + 1; m < Math.floor(b / 60e3); m++) if (actMinutes.has(m)) n++;
-    if (n >= OUTAGE_MIN_ACTIVE_MINUTES) spans.push({ from: a, to: b, signals: ['gap'] });
+    let n = 0; const who = new Set(); for (const c of calls) if (c.t > a && c.t < b) { n++; who.add(c.id); }
+    if (n >= OUTAGE_MIN_CALLS && who.size >= OUTAGE_MIN_CALL_WORKERS) spans.push({ from: a, to: b, signals: ['gap'] });
   }
   const f = startFails.filter((x) => x.t >= from && x.t <= to).sort((a, b) => a.t - b.t);
   let cl = [];
@@ -141,14 +147,16 @@ export function findOutages({ telTimes = [], actMinutes = new Set(), startFails 
   if (cl.length) close();
   return mergeSpans(spans);
 }
-// Row times (ms) of every telemetry file touched since `from`, read from the end of each file until a row older than `from` shows up.
+// Row times (ms) of every telemetry file touched since `from`, read from the end of each file until a row older than `from` shows up;
+// each file also gives its last row before `from` (the anchor for a gap that began before the window).
 export function telemetryTimes(telDir, from) {
   const out = [];
   let names = []; try { names = readdirSync(telDir).filter((n) => /\.jsonl$/.test(n)); } catch { return out; }
   for (const n of names) {
     const fp = join(telDir, n); let fd = null;
     try {
-      const st = statSync(fp); if (st.mtimeMs < from || !st.size) continue;
+      const st = statSync(fp); if (!st.size) continue;
+      if (st.mtimeMs < from) { out.push(st.mtimeMs); continue; } // untouched since before the window: its last write stands in for its last row
       fd = openSync(fp, 'r');
       for (let chunk = 4 << 20; ; chunk *= 4) {
         const len = Math.min(chunk, st.size); const buf = Buffer.alloc(len); readSync(fd, buf, 0, len, st.size - len);
@@ -160,7 +168,7 @@ export function telemetryTimes(telDir, from) {
           const v = m[2] ? Number(m[2]) : Date.parse(m[1]); if (!(v > 0)) continue;
           t.push(v); if (v < oldest) oldest = v;
         }
-        if (oldest <= from || len >= st.size || chunk >= 1 << 30) { for (const v of t) if (v >= from) out.push(v); break; }
+        if (oldest <= from || len >= st.size || chunk >= 1 << 30) { let pre = 0; for (const v of t) { if (v >= from) out.push(v); else if (v > pre) pre = v; } if (pre) out.push(pre); break; }
       }
     } catch { /* unreadable file: no rows from it */ } finally { if (fd != null) try { closeSync(fd); } catch { /* closed */ } }
   }
@@ -239,12 +247,13 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   fresh.sort((a, b) => b.m - a.m);
   const pick = [...fresh.slice(0, scanCap).map((f) => f.fp), ...old.filter((_, i) => i % step === 0).map((f) => f.fp)];
   const seen = new Set(); const WRall = [];
-  const gapMin = gapOpt ?? outageGapMinutes(); const actMinutes = new Set(); const startFails = [];
+  const gapMin = gapOpt ?? outageGapMinutes(); const calls = []; const startFails = [];
   for (const fp of pick) {
     let L; try { L = readFileSync(fp, 'utf8').split('\n'); } catch { continue; }
     let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let probe = false; let seenUser = false; let lastT = 0;
-    const bashIds = new Set(); const resIds = new Set(); let bash = 0; let refusal = 0; let bashFail = 0; const sigs = []; const sigT = {}; const hookRuns = new Set(); let hookTo = 0;
-    for (const l of L) {
+    const bashIds = new Set(); const resIds = new Set(); let bash = 0; let refusal = 0; let bashFail = 0; const sigs = []; const hookRuns = new Set(); let hookTo = 0; const acts = [];
+    for (let li = 0; li < L.length; li++) {
+      const l = L[li];
       if (!l) continue; let o; try { o = JSON.parse(l); } catch { continue; }
       if (o.timestamp && !first) first = Date.parse(o.timestamp);
       const tm = o.timestamp ? Date.parse(o.timestamp) : 0; if (tm > lastT) lastT = tm;
@@ -262,16 +271,17 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       else if (o.type === 'assistant' && o.message?.model !== '<synthetic>' && o.message?.usage) endUsage = false;
       // A hook that broke (timeout, non-blocking error) is an attachment record, never a tool_result; one hook run counts once.
       // A timeout is its own metric (hook-timeout-share): it never counts as a hook error and makes no signature.
-      if (gapMin > 0 && o.attachment && tm >= W0 && hookFailureKind(o.attachment) === 'non-blocking error' && OUTAGE_START_RE.test(`${o.attachment.stderr || ''} ${o.attachment.stdout || ''}`)) startFails.push({ t: tm, id: fp });
+      if (gapMin > 0 && o.attachment && tm >= W0 && hookFailureKind(o.attachment) === 'non-blocking error' && OUTAGE_START_RE.test(`${o.attachment.stderr || ''} ${o.attachment.stdout || ''}`)) { startFails.push({ t: tm, id: fp }); acts.push(tm); }
       if (o.attachment && !inHold(Date.parse(o.timestamp))) {
-        const id = `${o.attachment.type}|${o.attachment.toolUseID}|${o.attachment.hookName}|${o.attachment.command || ''}`;
+        // One hook run is one toolUseID; a record without one is told apart by its own uuid, else its timestamp and line (never one shared "undefined" key).
+        const id = `${o.attachment.type}|${o.attachment.toolUseID ?? o.uuid ?? `${o.timestamp}#${li}`}|${o.attachment.hookName}|${o.attachment.command || ''}`;
         if (hookFailureKind(o.attachment) === 'timeout') { if (!hookRuns.has(id)) { hookRuns.add(id); hookTo++; } }
         else for (const s of recordSigs(o)) {
-          if (hookRuns.has(id)) continue; hookRuns.add(id); hook++; sigs.push(s.k); sigT[s.k] = Math.min(sigT[s.k] ?? Infinity, Date.parse(o.timestamp) || Infinity);
+          if (hookRuns.has(id)) continue; hookRuns.add(id); hook++; sigs.push(s.k);
         }
       }
       if (Array.isArray(c)) for (const b of c) {
-        if (gapMin > 0 && b && b.type === 'tool_use' && o.type === 'assistant' && tm >= W0 && tm <= nowMs) actMinutes.add(Math.floor(tm / 60e3));
+        if (gapMin > 0 && b && b.type === 'tool_use' && o.type === 'assistant' && tm >= W0 && tm <= nowMs) { acts.push(tm); if (OUTAGE_CALL_TOOLS.has(b.name)) calls.push({ t: tm, id: fp }); }
         // Transcripts repeat a tool_result inside api-request-blob records: one tool_use_id counts once, for every signature below.
         if (b && b.type === 'tool_result' && b.tool_use_id) { if (resIds.has(b.tool_use_id)) continue; resIds.add(b.tool_use_id); }
         if (b.type === 'tool_use' && b.name === 'Bash' && o.type === 'assistant' && b.id && !bashIds.has(b.id)) { bashIds.add(b.id); if (!inHold(Date.parse(o.timestamp))) bash++; }
@@ -286,7 +296,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
         }
         if (b.type === 'tool_result' && b.is_error) {
           terr++; const t = typeof b.content === 'string' ? b.content : JSON.stringify(b.content);
-          if (!inHold(Date.parse(o.timestamp))) for (const s of recordSigs(o, b, t)) { if (!s.refusal) hook++; sigs.push(s.k); sigT[s.k] = Math.min(sigT[s.k] ?? Infinity, Date.parse(o.timestamp) || Infinity); }
+          if (!inHold(Date.parse(o.timestamp))) for (const s of recordSigs(o, b, t)) { if (!s.refusal) hook++; sigs.push(s.k); }
         }
       }
     }
@@ -298,21 +308,22 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     let fin = false; let atype = ''; let tu = null; try { const mt = JSON.parse(readFileSync(fp.replace(/\.jsonl$/, '.meta.json'), 'utf8')); fin = mt.finished === true; atype = String(mt.agentType || ''); tu = mt.toolUseId || null; } catch { /* none */ }
     const ex = probe ? 'probe' : NON_CONTRACT_TYPES.has(atype) ? atype : null;
     const planned = PLANNED_HANDOFF_RE.test(txt);
-    WRall.push({ w, first, last: lastT || first, tu, planned, sigs, sigT, u, peak, hook, hookTo, terr, api, apiOther, usageAt, endUsage, bash, refusal, bashFail, ex, status: status0 || (fin ? 'none' : 'running') });
+    WRall.push({ w, acts, first, last: lastT || first, tu, planned, sigs, u, peak, hook, hookTo, terr, api, apiOther, usageAt, endUsage, bash, refusal, bashFail, ex, status: status0 || (fin ? 'none' : 'running') });
   }
   // Hook outages in the check window (0.31.84): workers that ran while the hooks were down are left out of the worker metrics below; usage keeps them.
   let WR = WRall; let outages = null;
   if (gapMin > 0) {
-    const iv = findOutages({ telTimes: telemetryTimes(telDir, W0), actMinutes, startFails, from: W0, to: nowMs, gapMinutes: gapMin });
-    const over = (x, v) => x.first <= v.to && x.last >= v.from;
+    const iv = findOutages({ telTimes: telemetryTimes(telDir, W0), calls, startFails, from: W0, to: nowMs, gapMinutes: gapMin });
+    // A worker is left out of an outage only when it made a tool call (or had a hook fail to start) inside the interval; a worker merely alive across it ran no hook-dependent work there.
+    const over = (x, v) => x.acts.some((t) => t >= v.from && t <= v.to);
     if (iv.length) {
       WR = WRall.filter((x) => !iv.some((v) => over(x, v)));
       outages = { gapMinutes: gapMin, excluded: WRall.length - WR.length, intervals: iv.map((v) => ({ from: new Date(v.from).toISOString(), to: new Date(v.to).toISOString(), signals: v.signals, workers: WRall.filter((x) => over(x, v)).length })) };
     }
   }
   // First evidence (ms) of the keys evaluate() may hold back as new (report-only for release_watch_new_metric_days after the first evidence, when that
-  // is before the install: the baseline then does not cover a full window). A guard deny key is dated from the denial rows (whole history); a hook
-  // signature from the worker transcripts read here (the baseline window and later, so a signature older than the baseline is dated at its first read occurrence).
+  // is before the install: the baseline then does not cover a full window). Only a guard deny key is dated, from the denial rows (whole history); a hook-signature
+  // key is never held back (a signature first seen after the install is the regression signal; one seen before it is in the baseline, so it cannot be new).
   const firstSeen = {};
   // The denial log's own start proves nothing (a key first seen at the start of the log may be older than the log), so a key counts as new only when
   // it first appears after the log's first row by at least one hour.
@@ -320,7 +331,6 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   for (const r of denRows) { const t = ts(r); if (t > 0 && t < logStart) logStart = t; }
   for (const r of denRows) { const t = ts(r); if (!(t > 0)) continue; const k = `guard:${r.guard}/${r.outcome}`; if (!(firstSeen[k] <= t)) firstSeen[k] = t; }
   for (const k of Object.keys(firstSeen)) if (k.startsWith('guard:') && !(firstSeen[k] > logStart + HOUR)) delete firstSeen[k];
-  for (const x of WR) for (const [k, t] of Object.entries(x.sigT)) { const n = `hook-signature:${k}`; if (!(firstSeen[n] <= t)) firstSeen[n] = t; }
   // The whole result for the since side restricted to release `vf` (null = the whole chain); the baseline side is always the shared one.
   const build = (vf) => {
     const N = { since: 0, base: 0 };
@@ -475,7 +485,7 @@ export function floors(opts = {}) {
   };
 }
 // Metrics added to the watch itself, by the date (ms) they first had evidence: a release that adds a metric lists it here, so it is report-only
-// for release_watch_new_metric_days after that date. (The guard and hook-signature keys date themselves from the data, in analyze.)
+// for release_watch_new_metric_days after that date. (Guard deny keys date themselves from the denial log, in analyze; hook-signature keys never get grace.)
 export const METRIC_FIRST_SEEN = { 'hook-timeout-share': Date.parse('2026-11-30T00:00:00Z') };
 const DAY_MS = 24 * HOUR;
 
@@ -505,23 +515,26 @@ export function poisUpper(k, mean) {
   for (let i = k; i < k + 5000; i++) { const t = Math.exp(-mean + i * Math.log(mean) - logFact(i)); s += t; if (i > mean && t < s * 1e-16) break; }
   return Math.min(1, s);
 }
+// A zero baseline over baseN workers: the null rate is half an event in that baseline, never below 0.1% (the flat 1% floor made 5 of 140 workers p~0.014, so
+// a metric with a 5-event minimum could never flag). Null when the baseline is not zero or its size is unknown: the plain floors apply.
+const zeroBaseRate = (x) => (x.base != null && Number(x.base) === 0 && x.baseN > 0 ? Math.max(0.5 / x.baseN, 0.001) : null);
 // The p-value of one metric row from its logged numbers: { unit, n, events, base, value, exposure?, trials?, baseN? } or null when the metric is not testable.
-//   '%'                      binomial: events of trials (default n) against the base share, floored
+//   '%'                      binomial: events of trials (default n) against the base share, floored (a zero base with baseN: half an event in baseN)
 //   '/100', '/100 bash'      Poisson: mean = n * base rate per 100, floored
 //   '/h', '/lead-h'          Poisson: mean = exposure hours * base rate per hour, floored (exposure defaults to events / value)
-//   'workers'                binomial: events of trials against base / baseN workers, floored (without baseN: the floor)
+//   'workers'                binomial: events of trials against base / baseN workers, floored (without baseN: the floor; a zero base: half an event in baseN)
 export function significance(x) {
   try {
     const k = Number(x.events); const unit = x.unit || ''; const base = Number(x.base) > 0 ? Number(x.base) : 0;
     if (!Number.isFinite(k) || k < 0 || x.value == null) return null;
     let p = null;
-    if (unit === '%') p = binomUpper(k, x.trials ?? x.n, Math.max(base / 100, RATE_FLOOR.share));
+    if (unit === '%') p = binomUpper(k, x.trials ?? x.n, zeroBaseRate(x) ?? Math.max(base / 100, RATE_FLOOR.share));
     else if (unit === '/100' || unit === '/100 bash') p = poisUpper(k, x.n * Math.max(base, RATE_FLOOR.per100) / 100);
     else if (unit === '/h' || unit === '/lead-h') {
       const ex = x.exposure ?? (x.value > 0 ? k / x.value : null);
       if (!(ex > 0)) return null;
       p = poisUpper(k, ex * Math.max(base, RATE_FLOOR.perHour));
-    } else if (unit === 'workers') p = binomUpper(k, x.trials ?? x.n, Math.max(x.baseN > 0 ? base / x.baseN : 0, RATE_FLOOR.share));
+    } else if (unit === 'workers') p = binomUpper(k, x.trials ?? x.n, zeroBaseRate(x) ?? Math.max(x.baseN > 0 ? base / x.baseN : 0, RATE_FLOOR.share));
     return p == null || !Number.isFinite(p) ? null : +p.toPrecision(3);
   } catch { return null; }
 }
@@ -547,9 +560,9 @@ export function evaluate(m, opts = {}) {
     let status = n < minN ? 'inconclusive' : (events < minEv || value == null) ? 'ok' : over ? 'flag' : 'ok';
     // A key whose first evidence is under release_watch_new_metric_days before the install has no full baseline: shown, never flagged or held.
     const fs0 = seen[name]; let newUntil;
-    // A listed metric (METRIC_FIRST_SEEN) may have its first evidence after the install; a key dated from the data is new only when it was seen before it
-    // (a key first seen after the install is judged, or a brand-new signature could never flag).
-    if (status !== 'inconclusive' && fs0 > 0 && instT > 0 && (fs0 < instT || name in METRIC_FIRST_SEEN) && fs0 > instT - FL.newMetricDays * DAY_MS) { newUntil = iso(fs0 + FL.newMetricDays * DAY_MS).slice(0, 10); status = 'ok'; }
+    // A listed metric (METRIC_FIRST_SEEN) may have its first evidence after the install; a guard key dated from the data is new only when it was seen before it
+    // (a key first seen after the install is judged). A hook-signature key has no grace: seen after the install it is the regression signal, seen before it it is in the baseline.
+    if (status !== 'inconclusive' && fs0 > 0 && instT > 0 && !name.startsWith('hook-signature:') && (fs0 < instT || name in METRIC_FIRST_SEEN) && fs0 > instT - FL.newMetricDays * DAY_MS) { newUntil = iso(fs0 + FL.newMetricDays * DAY_MS).slice(0, 10); status = 'ok'; }
     // Significance (0.31.84): a flag must also be unlikely under the baseline rate (p < alpha); a breach that is not is judged ok and says so.
     const p = status === 'inconclusive' ? null : significance({ name, unit, n, events, base, value, ...stat });
     let notSignificant = false;
@@ -628,13 +641,13 @@ export function evaluate(m, opts = {}) {
   const wn = ws.n; const bothN = Math.min(ws.n, wb.n);
   {
     const lim = (wb.hookErrorWorkersPct ?? 0) + TH.hookErrorPp;
-    add('hook-error-share', { value: ws.hookErrorWorkersPct, limit: lim, base: wb.hookErrorWorkersPct, n: bothN, minN: FL.workers, events: cnt(ws.hookErrorWorkersPct, wn), minEv: TH.hookErrorMinEv, stat: { trials: wn },
+    add('hook-error-share', { value: ws.hookErrorWorkersPct, limit: lim, base: wb.hookErrorWorkersPct, n: bothN, minN: FL.workers, events: cnt(ws.hookErrorWorkersPct, wn), minEv: TH.hookErrorMinEv, stat: { trials: wn, baseN: wb.n },
       over: ws.hookErrorWorkersPct != null && wb.hookErrorWorkersPct != null && ws.hookErrorWorkersPct - wb.hookErrorWorkersPct >= TH.hookErrorPp, unit: '%', detail: `vs ${wb.hookErrorWorkersPct}% before` });
   }
   {
     // Hooks that ran out of time, kept apart from hook-error-share (a timeout is load, not a defect in the hook). Same share, same windows, same threshold.
     const lim = (wb.hookTimeoutWorkersPct ?? 0) + TH.hookErrorPp;
-    add('hook-timeout-share', { value: ws.hookTimeoutWorkersPct, limit: lim, base: wb.hookTimeoutWorkersPct, n: bothN, minN: FL.workers, events: cnt(ws.hookTimeoutWorkersPct, wn), minEv: TH.hookErrorMinEv, stat: { trials: wn },
+    add('hook-timeout-share', { value: ws.hookTimeoutWorkersPct, limit: lim, base: wb.hookTimeoutWorkersPct, n: bothN, minN: FL.workers, events: cnt(ws.hookTimeoutWorkersPct, wn), minEv: TH.hookErrorMinEv, stat: { trials: wn, baseN: wb.n },
       over: ws.hookTimeoutWorkersPct != null && wb.hookTimeoutWorkersPct != null && ws.hookTimeoutWorkersPct - wb.hookTimeoutWorkersPct >= TH.hookErrorPp, unit: '%', detail: `vs ${wb.hookTimeoutWorkersPct}% before` });
   }
   for (const [sg, n] of Object.entries(m.hookSignatures.since)) {
