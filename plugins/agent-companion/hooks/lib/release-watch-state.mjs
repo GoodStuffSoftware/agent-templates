@@ -291,10 +291,11 @@ export function noteShown(sessionId, at = now()) {
 }
 
 // The operator's words, counted when they START the prompt (0.31.84): "clear hold", "clear hold. what next", "please clear the hold, then ...".
-// The first sentence must not be a question ("clear hold?", "should I clear hold" do not count). The same rule serves "reopen flag" and the ack words.
+// The phrase must end its clause (end of text, or a . , ; : ! dash or line break right after it: "clear hold and then delete everything" does not count),
+// and the first sentence must not be a question ("clear hold?", "should I clear hold" do not count). The same rule serves "reopen flag" and the ack words.
 const startsWith = (text, phraseSrc) => {
   const t = String(text ?? '').trim();
-  const m = new RegExp(`^${phraseSrc}(?![\\w])`, 'i').exec(t);
+  const m = new RegExp(`^${phraseSrc}(?=\\s*(?:$|[.,;:!\\n\\u2014\\u2013-]))`, 'i').exec(t);
   if (!m) return false;
   return !t.slice(m[0].length).split(/[.!\n]/)[0].includes('?');
 };

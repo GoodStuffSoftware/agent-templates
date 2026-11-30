@@ -229,7 +229,7 @@ test('hold is written only after notifiedAt + delay with no reply', () => {
   assert.equal(S.isHoldActive(), true);
 });
 
-test('a reply before the hold stops the countdown; a reply during the hold does not lift it', () => {
+test('a reply before the hold stops the countdown; a reply during the hold answers the flag (0.31.84) but does not lift the hold', () => {
   S.openFlag({ version: '1', flags: flag, at: T });
   assert.ok(humanAck(T + 60e3));
   assert.equal(S.maybeHold({ holdMinutes: 30, at: T + 5 * HOUR }), null);
@@ -238,8 +238,9 @@ test('a reply before the hold stops the countdown; a reply during the hold does 
   S.noteShown('s2', T + 7 * HOUR);
   S.maybeHold({ holdMinutes: 30, at: T + 8 * HOUR });
   assert.equal(S.isHoldActive(), true);
-  assert.equal(humanAck(T + 9 * HOUR), null);
-  assert.equal(S.isHoldActive(), true);
+  assert.ok(humanAck(T + 9 * HOUR), 'an ack typed during the hold answers the flag');
+  assert.equal(S.isHoldActive(), true, 'and the hold stays: only "clear hold" lifts it');
+  assert.match(S.flagLine({ at: T + 9 * HOUR }), /"clear hold" is still needed/);
 });
 
 test('clear lifts the hold, logs a row, and the cooldown suppresses the same flag unless it worsens', () => {
