@@ -12,7 +12,7 @@
 import { readFileSync, writeFileSync, appendFileSync, existsSync, unlinkSync, renameSync, mkdirSync, openSync, fstatSync, readSync, closeSync, readdirSync, statSync } from 'node:fs';
 import { join, resolve as resolvePath } from 'node:path';
 import { createHash } from 'node:crypto';
-import { stateDir, opt } from './context.mjs';
+import { stateDir, opt, claudeDir } from './context.mjs';
 import { createRequire } from 'node:module';
 import { normalizeSignature } from './designed-denies.mjs';
 
@@ -288,8 +288,16 @@ export function noteShown(sessionId, at = now()) {
   } catch { return false; }
 }
 
-// The operator's words that lift a hold: a short prompt saying "clear hold" or "release hold".
-export const CLEAR_WORDS_RE = /^(please\s+)?(clear|release)\s+(the\s+)?hold[.!]*$/i;
+// The operator's words, counted when they START the prompt (0.31.84): "clear hold", "clear hold. what next", "please clear the hold, then ...".
+// The first sentence must not be a question ("clear hold?", "should I clear hold" do not count). The same rule serves "reopen flag" and the ack words.
+const startsWith = (text, phraseSrc) => {
+  const t = String(text ?? '').trim();
+  const m = new RegExp(`^${phraseSrc}(?![\\w])`, 'i').exec(t);
+  if (!m) return false;
+  return !t.slice(m[0].length).split(/[.!\n]/)[0].includes('?');
+};
+export const isClearText = (text) => startsWith(text, '(?:please\\s+)?(?:clear|release)\\s+(?:the\\s+)?hold');
+export const isReopenText = (text) => startsWith(text, '(?:please\\s+)?re-?open\\s+(?:the\\s+)?flag');
 // Ack intent: a reply answers the flag only when it SAYS so. The notice asks for "ack" (or "keep it" / "no rollback"); a plain
 // equivalent counts too. Every clause of the reply must be an ack phrase or filler, and a question never counts, so "Well analysis
 // please" or "why did it flag?" leaves the flag open and the countdown running.
@@ -314,59 +322,212 @@ export function isAckText(text) {
   } catch { return false; }
 }
 
-const ackWrite = (f, { session, promptAt, confirmedAt, signal }) => {
-  const ack = { session, promptAt: iso(promptAt), confirmedAt: iso(confirmedAt), signal, shownAt: (f.shownTo || {})[session] ?? null };
-  const next = { ...f, ackedAt: iso(promptAt), ack, candidates: [], cooldown: answerLevels(f, promptAt, f.cooldown) };
-  return writeJson(paths().flag, next) ? ack : null;
+// The ack words at the START of the prompt: the first sentence is an ack ("ack. what next" counts; "ack?" and "why did it flag?" do not).
+export function isAckStart(text) {
+  try {
+    const t = String(text ?? '').trim().replace(/(\d)\.(?=\d)/g, '$1\u0001');
+    return isAckText(t.split(/[.!\n]/)[0].replace(/\u0001/g, '.'));
+  } catch { return false; }
+}
+
+// ---- episodes and verdicts (0.31.84) ----
+// An episode is one flag from its opening to its end; its id is the flag's openedAt. Rows carry it: 'flag-open' when it opens, 'dismiss' (a lead,
+// verdict false), 'verdict' (an operator ack or clear = unknown; a lead's later real|false), 'reopen' (the operator overturns a dismissal).
+export const VERDICTS = ['false', 'real', 'unknown'];
+export function verdictOf(episode, rows = readRows()) {
+  let v = null;
+  for (const r of rows) {
+    if (!r || r.episode !== episode) continue;
+    if (r.event === 'dismiss') v = { verdict: 'false', cause: r.cause ?? null, by: 'lead' };
+    else if (r.event === 'verdict' && VERDICTS.includes(r.verdict)) { if (r.by === 'operator' && r.verdict === 'unknown' && v) continue; v = { verdict: r.verdict, cause: r.cause ?? null, by: r.by ?? null }; }
+    else if (r.event === 'reopen') v = null;
+  }
+  return v;
+}
+export function episodes(rows = readRows()) {
+  const out = [];
+  for (const r of rows) if (r && r.event === 'flag-open' && r.episode && !out.some((e) => e.episode === r.episode)) out.push({ episode: r.episode, version: r.version ?? null, flags: r.flags ?? [] });
+  return out.map((e) => ({ ...e, verdict: verdictOf(e.episode, rows) }));
+}
+// An operator's answer (ack, clear hold) ends the episode as unknown unless a verdict is already there.
+const operatorVerdict = (f, cause, at) => {
+  try { if (f && f.openedAt && !verdictOf(f.openedAt)) appendRow({ at: iso(at), event: 'verdict', episode: f.openedAt, version: f.version ?? null, verdict: 'unknown', cause, by: 'operator' }); } catch { /* never throws */ }
 };
 
+const ackWrite = (f, { session, promptAt, confirmedAt, signal, candidates = [] }) => {
+  const ack = { session, promptAt: iso(promptAt), confirmedAt: iso(confirmedAt), signal, shownAt: (f.shownTo || {})[session] ?? null };
+  const next = { ...f, ackedAt: iso(promptAt), ack, candidates, cooldown: answerLevels(f, promptAt, f.cooldown) };
+  if (!writeJson(paths().flag, next)) return null;
+  operatorVerdict(f, 'ack', confirmedAt);
+  return ack;
+};
+
+// A dismissed flag the operator can still overturn: closed, carrying its dismissal, not yet reopened.
+const canReopen = (f) => !!(f && f.dismissal && !f.dismissal.reopenedAt && f.clearedAt);
+
 // A prompt typed in a session that was shown the flag on an earlier turn. A payload origin of 'human' acks at once; anything else
-// becomes a candidate that confirmCandidates() checks against the transcript. During a hold only the clear-hold words are recorded
-// (a confirmed typed "clear hold" ends the hold). Never stores prompt text, only a sha.
+// becomes a candidate that confirmCandidates() checks against the transcript. During a hold the clear-hold words are recorded (a confirmed
+// typed "clear hold" ends the hold), and an ack answers the flag but never lifts the hold (0.31.84). "reopen flag" is recorded for a dismissed
+// flag (confirmReopen). The words count at the START of the prompt (isClearText, isAckStart). Never stores prompt text, only a sha.
 export function noteCandidate({ sessionId, transcriptPath, prompt, payloadOrigin, at = now() } = {}) {
   try {
     const f = readFlag();
-    if (!flagIsOpen(f) || f.ackedAt || !sessionId) return false;
+    if (!f || !sessionId) return false;
     const text = String(prompt ?? '').trim();
     const held = isHoldActive();
-    if (held && !CLEAR_WORDS_RE.test(text)) return false;
-    if (!held && !isAckText(text)) return false; // a question or a request for analysis is not an ack: the flag stays open
+    const humanPayload = !!(payloadOrigin && payloadOrigin.kind === 'human');
+    const cands = Array.isArray(f.candidates) ? [...f.candidates] : [];
+    const rec = { session: sessionId, transcriptPath: transcriptPath || null, at: iso(at), sha: promptSha(text), len: text.length };
+    if (isReopenText(text)) {
+      if (!canReopen(f)) return false;
+      if (humanPayload) return !!reopenFlag({ at });
+      cands.push({ ...rec, reopen: true });
+      return writeJson(paths().flag, { ...f, candidates: cands.slice(-20) });
+    }
+    let kind = null;
+    if (held && isClearText(text)) kind = 'clear';
+    else if (flagIsOpen(f) && !f.ackedAt && isAckStart(text)) kind = 'ack'; // a question or a request for analysis is not an ack: the flag stays open
+    if (!kind) return false;
     const shown = Date.parse((f.shownTo || {})[sessionId]);
     if (!(shown > 0) || !(shown < at)) return false;
-    if (!held && payloadOrigin && payloadOrigin.kind === 'human') {
-      return !!ackWrite(f, { session: sessionId, promptAt: at, confirmedAt: at, signal: HUMAN_SIGNAL.payload });
+    if (kind === 'ack' && humanPayload) {
+      return !!ackWrite(f, { session: sessionId, promptAt: at, confirmedAt: at, signal: HUMAN_SIGNAL.payload, candidates: held ? cands : [] });
     }
-    const cands = Array.isArray(f.candidates) ? [...f.candidates] : [];
-    cands.push({ session: sessionId, transcriptPath: transcriptPath || null, at: iso(at), sha: promptSha(text), len: text.length, ...(held ? { clear: true } : {}) });
+    cands.push({ ...rec, ...(kind === 'clear' ? { clear: true } : {}) });
     return writeJson(paths().flag, { ...f, candidates: cands.slice(-20) });
   } catch { return false; }
 }
 
 // Checks every candidate against its transcript tail. A match acks (ackedAt = the prompt time); a candidate past the TTL with no
-// match is dropped and logged. Acts only on an open, unanswered flag. During a hold only a clear-hold candidate is looked at, and a
-// match ends the hold. Returns the ack (or the clear result) or null.
+// match is dropped and logged. During a hold a clear-hold match ends the hold, and an ack match answers the flag and leaves the hold on.
+// Returns the ack (or the clear result) or null.
 export function confirmCandidates({ at = now(), readTail = defaultTail } = {}) {
   try {
-    const f = readFlag();
-    if (!flagIsOpen(f) || f.ackedAt) return null;
+    const f0 = readFlag();
+    if (!f0) return null;
     const held = isHoldActive();
-    const cands = Array.isArray(f.candidates) ? f.candidates : [];
+    if (!held && (!flagIsOpen(f0) || f0.ackedAt)) return null;
+    const cands = Array.isArray(f0.candidates) ? f0.candidates : [];
     if (!cands.length) return null;
     const ttl = Number(opt('release_watch_ack_ttl_minutes', 10)) * 60e3 || CANDIDATE_TTL_MS;
     const keep = [];
+    let answered = null;
     for (const c of cands) {
+      if (c.reopen) { keep.push(c); continue; } // confirmReopen's
       if (c.clear && !held) continue; // the hold it was for is gone
-      if (held && !c.clear) { keep.push(c); continue; }
+      if (!c.clear && held && (answered || f0.ackedAt || !flagIsOpen(f0))) continue; // the flag is already answered
       const ct = Date.parse(c.at);
       if (matchHumanPrompt(c.transcriptPath, c.sha, ct - MATCH_BEFORE_MS, ct + MATCH_AFTER_MS, readTail)) {
         // The lift records the sessions to message (clear -> markHoldCleared, owed); the next lead prompt claims them (takeOwedMessages).
-        if (held) { const lifted = clear({ by: 'prompt', at }); return { signal: HUMAN_SIGNAL.transcript, cleared: true, heldSessions: lifted.heldSessions }; }
-        return ackWrite(f, { session: c.session, promptAt: ct, confirmedAt: at, signal: HUMAN_SIGNAL.transcript });
+        if (c.clear) { const lifted = clear({ by: 'prompt', at }); return { signal: HUMAN_SIGNAL.transcript, cleared: true, heldSessions: lifted.heldSessions }; }
+        if (!held) return ackWrite(f0, { session: c.session, promptAt: ct, confirmedAt: at, signal: HUMAN_SIGNAL.transcript });
+        answered = ackWrite(f0, { session: c.session, promptAt: ct, confirmedAt: at, signal: HUMAN_SIGNAL.transcript, candidates: [] });
+        continue;
       }
       if (at - ct > ttl) appendRow({ at: iso(at), event: 'ack-rejected', session: c.session, reason: 'no human record' });
       else keep.push(c);
     }
-    if (keep.length !== cands.length) writeJson(paths().flag, { ...f, candidates: keep });
+    if (answered || keep.length !== cands.length) { const cur = readFlag() || f0; writeJson(paths().flag, { ...cur, candidates: keep }); }
+    return answered;
+  } catch { return null; }
+}
+
+// ---- dismissal (0.31.84) ----
+// A lead that analysed an open flag and found it designed behaviour or a counting error dismisses it through the CLI. It closes the flag
+// (no hold starts from it), writes a row (origin lead, verdict false) and one line in the operator's decision log. It never lifts a hold.
+export const DISMISS_CAUSES = ['designed', 'miscount'];
+export const DISMISS_MIN_REASON = 20;
+const oneLine = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+const flagNames = (f) => (f.flags || []).map((x) => `${x.name}=${x.value}`).join(', ');
+
+// One line under the first "Pending review" heading of <claude dir>/DECISIONS.md (the operator's decision log). Honours the home override
+// (claudeDir). Returns the path written or null (never throws).
+export function logDecisionLine(line) {
+  try {
+    const file = join(claudeDir(), 'DECISIONS.md');
+    let text = existsSync(file) ? readFileSync(file, 'utf8') : '';
+    const eol = text.includes('\r\n') ? '\r\n' : '\n';
+    const m = /^##[ \t]+Pending review[^\r\n]*(?:\r?\n)?/mi.exec(text);
+    if (m) {
+      const end = m.index + m[0].length;
+      const blank = /^\r?\n/.exec(text.slice(end));
+      const pos = end + (blank ? blank[0].length : 0);
+      text = text.slice(0, pos) + (m[0].endsWith("\n") ? "" : eol) + (blank ? "" : eol) + line + eol + text.slice(pos);
+    } else {
+      text += (text && !text.endsWith("\n") ? eol : "") + (text ? eol : "") + "## Pending review" + eol + eol + line + eol;
+    }
+    mkdirSync(join(file, '..'), { recursive: true });
+    writeFileSync(file, text);
+    return file;
+  } catch { return null; }
+}
+
+export function dismissFlag({ cause, reason, at = now() } = {}) {
+  try {
+    const c = String(cause ?? '').trim().toLowerCase();
+    if (!DISMISS_CAUSES.includes(c)) return { ok: false, message: `refused: --cause must be one of ${DISMISS_CAUSES.join(', ')} (got "${oneLine(cause)}"). A flag that is neither designed behaviour nor a counting error stays with the operator: push-notify them.` };
+    const r = oneLine(reason);
+    if (!r) return { ok: false, message: 'refused: --reason is empty. Give the evidence (status, which workers and events, what in the code or the transcripts shows it).' };
+    if (r.length < DISMISS_MIN_REASON) return { ok: false, message: `refused: --reason is ${r.length} characters; at least ${DISMISS_MIN_REASON} are needed. Give the evidence, not a label.` };
+    const f = readFlag();
+    if (!flagIsOpen(f)) return { ok: false, message: 'refused: there is no open flag to dismiss.' };
+    const held = isHoldActive();
+    const dismissal = { at: iso(at), by: 'lead', cause: c, reason: r, duringHold: held, prevCooldown: f.cooldown || {}, noticed: {} };
+    const next = { ...f, clearedAt: iso(at), clearedBy: 'dismiss', candidates: [], dismissal, cooldown: answerLevels(f, at, f.cooldown) };
+    if (!writeJson(paths().flag, next)) return { ok: false, message: 'refused: the flag file could not be written.' };
+    appendRow({ at: iso(at), event: 'dismiss', origin: 'lead', by: 'lead', verdict: 'false', cause: c, reason: r, episode: f.openedAt ?? null, version: f.version ?? null, flags: (f.flags || []).map((x) => ({ name: x.name, value: x.value })), duringHold: held });
+    if (held) { try { unlinkSync(paths().scopeNotice); } catch { /* sessions see the hold notice once more, with the finding */ } }
+    const line = `- [ ] ${iso(at).slice(0, 10)} agent-companion | DISMISSED release-watch flag ${flagNames(f)} on ${f.version || '?'} (${c}): ${r.replace(/[.\s]+$/, '')}. Reverse: say "reopen flag".`;
+    const logged = logDecisionLine(line);
+    const message = `dismissed (${c}): ${flagNames(f)} on ${f.version || '?'}. ${held ? 'The hold stays: only the operator\'s "clear hold" lifts it. ' : 'No hold will start from it. '}${logged ? 'Logged in the operator\'s decision log.' : 'The decision log could not be written: tell the operator.'} The operator can overturn it by saying "reopen flag".`;
+    return { ok: true, message, duringHold: held, logged: !!logged, line };
+  } catch (e) { return { ok: false, message: `refused: ${String(e && e.message || e)}` }; }
+}
+
+// The lead's verdict on the latest flag episode: real or false, with the cause in words.
+export function recordVerdict({ verdict, cause, at = now() } = {}) {
+  try {
+    const v = String(verdict ?? '').trim().toLowerCase();
+    if (v !== 'real' && v !== 'false') return { ok: false, message: 'refused: give --real or --false.' };
+    const c = oneLine(cause);
+    if (!c) return { ok: false, message: 'refused: --cause "<text>" is required (what the flag turned out to be).' };
+    const f = readFlag();
+    if (!f || !f.openedAt) return { ok: false, message: 'refused: no flag episode on record.' };
+    appendRow({ at: iso(at), event: 'verdict', episode: f.openedAt, version: f.version ?? null, verdict: v, cause: c, by: 'lead' });
+    return { ok: true, message: `verdict recorded for the episode opened ${f.openedAt}: ${v} (${c}).` };
+  } catch (e) { return { ok: false, message: `refused: ${String(e && e.message || e)}` }; }
+}
+
+// The operator's "reopen flag": the dismissal is overturned. The flag is open and unanswered again, its answered levels go back to what
+// they were before the dismissal, and the hold countdown restarts at its next showing to a lead (notifiedAt null).
+export function reopenFlag({ at = now() } = {}) {
+  try {
+    const f = readFlag();
+    if (!canReopen(f)) return null;
+    const next = { ...f, clearedAt: null, clearedBy: null, ackedAt: null, ack: null, notifiedAt: null, shownTo: {}, candidates: (f.candidates || []).filter((c) => !c.reopen), cooldown: f.dismissal.prevCooldown || {}, dismissal: { ...f.dismissal, reopenedAt: iso(at) } };
+    if (!writeJson(paths().flag, next)) return null;
+    appendRow({ at: iso(at), event: 'reopen', episode: f.openedAt ?? null, version: f.version ?? null, by: 'operator' });
+    return next;
+  } catch { return null; }
+}
+
+// A "reopen flag" candidate whose typed record is now in the transcript reopens the flag.
+export function confirmReopen({ at = now(), readTail = defaultTail } = {}) {
+  try {
+    const f = readFlag();
+    if (!canReopen(f)) return null;
+    const all = Array.isArray(f.candidates) ? f.candidates : [];
+    const mine = all.filter((c) => c.reopen);
+    if (!mine.length) return null;
+    const ttl = Number(opt('release_watch_ack_ttl_minutes', 10)) * 60e3 || CANDIDATE_TTL_MS;
+    const rest = [];
+    for (const c of mine) {
+      const ct = Date.parse(c.at);
+      if (matchHumanPrompt(c.transcriptPath, c.sha, ct - MATCH_BEFORE_MS, ct + MATCH_AFTER_MS, readTail)) return reopenFlag({ at });
+      if (at - ct > ttl) appendRow({ at: iso(at), event: 'ack-rejected', session: c.session, reason: 'no human record (reopen)' });
+      else rest.push(c);
+    }
+    if (rest.length !== mine.length) writeJson(paths().flag, { ...f, candidates: [...all.filter((c) => !c.reopen), ...rest] });
     return null;
   } catch { return null; }
 }
