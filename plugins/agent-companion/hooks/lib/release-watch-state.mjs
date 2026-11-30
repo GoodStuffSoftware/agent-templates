@@ -448,7 +448,7 @@ export const DISMISS_MIN_REASON = 20;
 const oneLine = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 const flagNames = (f) => (f.flags || []).map((x) => `${x.name}=${x.value}`).join(', ');
 
-// One line under the first "Pending review" heading of <claude dir>/DECISIONS.md (the operator's decision log). Honours the home override
+// One line under the first "Pending review" heading of <claude dir>/DECISIONS.md (the operator's decision log). Honours the home directory setting
 // (claudeDir). Returns the path written or null (never throws).
 export function logDecisionLine(line) {
   try {
