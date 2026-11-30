@@ -391,6 +391,54 @@ export function floors(opts = {}) {
 export const METRIC_FIRST_SEEN = { 'hook-timeout-share': Date.parse('2026-11-30T00:00:00Z') };
 const DAY_MS = 24 * HOUR;
 
+// ---------- significance (0.31.84) ----------
+// A metric that breaches its limit and meets its minimums flags only when the breach is also unlikely to be chance: a one-sided exact test of
+// the window's events against the baseline rate (binomial for shares, Poisson for per-100, per-hour and count metrics), p < release_watch_alpha
+// (default 0.01). The test is only an extra condition; it never adds a flag. A baseline of 0 (or none) would make any single event
+// "impossible", so the baseline rate is floored at half an event in a typical baseline: a share of 1% (about 50 workers), 0.1 per 100 spawns
+// (500 spawns), 0.003 per hour (a 7-day baseline). Mean and share metrics (units-*) and one-event triggers (runaway, usage-source-empty) are not tested.
+export const RATE_FLOOR = { share: 0.01, per100: 0.1, perHour: 0.003 };
+export const ALPHA_DEFAULT = 0.01;
+const LOGF = [0];
+const logFact = (n) => { for (let i = LOGF.length; i <= n; i++) LOGF[i] = LOGF[i - 1] + Math.log(i); return LOGF[n]; };
+// P(X >= k), X ~ Binomial(n, p): the upper-tail terms summed directly (no cancellation at small p).
+export function binomUpper(k, n, p) {
+  k = Math.round(k); n = Math.round(n);
+  if (!(n > 0) || !(k > 0)) return 1; if (k > n) return 0; if (!(p > 0)) return 0; if (p >= 1) return 1;
+  const lp = Math.log(p); const lq = Math.log1p(-p); let s = 0;
+  for (let i = k; i <= n; i++) s += Math.exp(logFact(n) - logFact(i) - logFact(n - i) + i * lp + (n - i) * lq);
+  return Math.min(1, s);
+}
+// P(X >= k), X ~ Poisson(mean).
+export function poisUpper(k, mean) {
+  k = Math.round(k);
+  if (!(k > 0)) return 1; if (!(mean > 0)) return 0;
+  let s = 0;
+  for (let i = k; i < k + 5000; i++) { const t = Math.exp(-mean + i * Math.log(mean) - logFact(i)); s += t; if (i > mean && t < s * 1e-16) break; }
+  return Math.min(1, s);
+}
+// The p-value of one metric row from its logged numbers: { unit, n, events, base, value, exposure?, trials?, baseN? } or null when the metric is not testable.
+//   '%'                      binomial: events of trials (default n) against the base share, floored
+//   '/100', '/100 bash'      Poisson: mean = n * base rate per 100, floored
+//   '/h', '/lead-h'          Poisson: mean = exposure hours * base rate per hour, floored (exposure defaults to events / value)
+//   'workers'                binomial: events of trials against base / baseN workers, floored (without baseN: the floor)
+export function significance(x) {
+  try {
+    const k = Number(x.events); const unit = x.unit || ''; const base = Number(x.base) > 0 ? Number(x.base) : 0;
+    if (!Number.isFinite(k) || k < 0 || x.value == null) return null;
+    let p = null;
+    if (unit === '%') p = binomUpper(k, x.trials ?? x.n, Math.max(base / 100, RATE_FLOOR.share));
+    else if (unit === '/100' || unit === '/100 bash') p = poisUpper(k, x.n * Math.max(base, RATE_FLOOR.per100) / 100);
+    else if (unit === '/h' || unit === '/lead-h') {
+      const ex = x.exposure ?? (x.value > 0 ? k / x.value : null);
+      if (!(ex > 0)) return null;
+      p = poisUpper(k, ex * Math.max(base, RATE_FLOOR.perHour));
+    } else if (unit === 'workers') p = binomUpper(k, x.trials ?? x.n, Math.max(x.baseN > 0 ? base / x.baseN : 0, RATE_FLOOR.share));
+    return p == null || !Number.isFinite(p) ? null : +p.toPrecision(3);
+  } catch { return null; }
+}
+export const alphaOf = (opts = {}) => { const v = Number(opts.alpha ?? opt('release_watch_alpha', ALPHA_DEFAULT)); return v > 0 && v < 1 ? v : ALPHA_DEFAULT; };
+
 // Returns { verdict: 'flag'|'clean'|'inconclusive', metrics: [...], flags: [...] }.
 //   metric: { name, value, limit, base, n, events, status: 'flag'|'ok'|'inconclusive', hold, unit, detail, level }
 //   flags:  the metrics with status 'flag', in the shape callers (tick, the flag file) always had, plus n, events, base.
@@ -406,14 +454,19 @@ export function evaluate(m, opts = {}) {
   const active = m.activeHours ? m.activeHours.since : Math.round(spanH);
   const cnt = (pct, n) => Math.round((pct || 0) * (n || 0) / 100);
   // level: the rate the flag is judged on later (per hour, per 100 spawns, a share). A count flag carries count / window hours.
-  const add = (name, { value, limit = null, base = null, n, minN = 0, events, minEv = 0, over, unit = '', detail = '', level = value, hold = !S.NO_HOLD_FLAGS.has(name) }) => {
+  const alpha = alphaOf(opts);
+  const add = (name, { value, limit = null, base = null, n, minN = 0, events, minEv = 0, over, unit = '', detail = '', level = value, hold = !S.NO_HOLD_FLAGS.has(name), stat = {} }) => {
     let status = n < minN ? 'inconclusive' : (events < minEv || value == null) ? 'ok' : over ? 'flag' : 'ok';
     // A key whose first evidence is under release_watch_new_metric_days before the install has no full baseline: shown, never flagged or held.
     const fs0 = seen[name]; let newUntil;
     // A listed metric (METRIC_FIRST_SEEN) may have its first evidence after the install; a key dated from the data is new only when it was seen before it
     // (a key first seen after the install is judged, or a brand-new signature could never flag).
     if (status !== 'inconclusive' && fs0 > 0 && instT > 0 && (fs0 < instT || name in METRIC_FIRST_SEEN) && fs0 > instT - FL.newMetricDays * DAY_MS) { newUntil = iso(fs0 + FL.newMetricDays * DAY_MS).slice(0, 10); status = 'ok'; }
-    metrics.push({ name, value, limit, base, n, events, status, hold, unit, detail: status === 'flag' || detail ? detail : '', level, ...(newUntil ? { newUntil } : {}) });
+    // Significance (0.31.84): a flag must also be unlikely under the baseline rate (p < alpha); a breach that is not is judged ok and says so.
+    const p = status === 'inconclusive' ? null : significance({ name, unit, n, events, base, value, ...stat });
+    let notSignificant = false;
+    if (status === 'flag' && p != null && !(p < alpha)) { status = 'ok'; notSignificant = true; }
+    metrics.push({ name, value, limit, base, n, events, status, hold, unit, detail: status === 'flag' || detail ? detail : '', level, ...(p != null ? { p } : {}), ...(notSignificant ? { notSignificant } : {}), ...(newUntil ? { newUntil } : {}) });
   };
   {
     // The token-bleed half of the watch has nothing to judge when the usage source is empty: that is an error, never a quiet "clean".
@@ -434,7 +487,7 @@ export function evaluate(m, opts = {}) {
       // Per active lead-hour (leads with a spawn in the window); an analysis without lead-hours falls back to clock hours.
       const lh = m.leadHours && m.leadHours.since > 0 && m.leadHours.base > 0 ? m.leadHours : null;
       const hs = v.since / (lh ? lh.since : spanH); const hb = v.base / (lh ? lh.base : m.span.base);
-      add(`guard:${k.slice(7)}`, { value: +hs.toFixed(2), limit: +(TH.guardFactor * hb).toFixed(2), base: +hb.toFixed(2), n: active, minN: TH.minActiveHours, events: v.since, minEv: TH.guardMinN,
+      add(`guard:${k.slice(7)}`, { value: +hs.toFixed(2), limit: +(TH.guardFactor * hb).toFixed(2), base: +hb.toFixed(2), n: active, minN: TH.minActiveHours, events: v.since, minEv: TH.guardMinN, stat: { exposure: lh ? lh.since : spanH },
         over: hb > 0 && hs > TH.guardFactor * hb, unit: lh ? '/lead-h' : '/h', detail: lh ? `per active lead-hour ${hs.toFixed(2)} vs ${hb.toFixed(2)} (${lh.since} lead-hours, ${lh.base} before)` : `per hour ${hs.toFixed(1)} vs ${hb.toFixed(1)}` });
       continue;
     }
@@ -477,7 +530,7 @@ export function evaluate(m, opts = {}) {
   {
     // Failure clears per hour against the pooled 7-day rate (floor: one clear in the baseline), never a fixed rate.
     const qc = m.queueClears; const baseRate = Math.max(qc.base, 1) / m.span.base; const lim = TH.clearsFactor * baseRate;
-    add('queue-clears', { value: +(qc.since / spanH).toFixed(2), limit: +lim.toFixed(2), base: +baseRate.toFixed(2), n: active, minN: TH.minActiveHours, events: qc.since, minEv: TH.clearsMin, over: qc.since / spanH > lim, unit: '/h', detail: `${qc.since} failure clears, baseline ${qc.perHour.base}/h` });
+    add('queue-clears', { stat: { exposure: spanH }, value: +(qc.since / spanH).toFixed(2), limit: +lim.toFixed(2), base: +baseRate.toFixed(2), n: active, minN: TH.minActiveHours, events: qc.since, minEv: TH.clearsMin, over: qc.since / spanH > lim, unit: '/h', detail: `${qc.since} failure clears, baseline ${qc.perHour.base}/h` });
   }
   {
     const baseFail = bb.realFailPct ?? 0; const lim = Math.max(TH.bashFailPct, TH.guardFactor * baseFail);
@@ -487,17 +540,17 @@ export function evaluate(m, opts = {}) {
   const wn = ws.n; const bothN = Math.min(ws.n, wb.n);
   {
     const lim = (wb.hookErrorWorkersPct ?? 0) + TH.hookErrorPp;
-    add('hook-error-share', { value: ws.hookErrorWorkersPct, limit: lim, base: wb.hookErrorWorkersPct, n: bothN, minN: FL.workers, events: cnt(ws.hookErrorWorkersPct, wn), minEv: TH.hookErrorMinEv,
+    add('hook-error-share', { value: ws.hookErrorWorkersPct, limit: lim, base: wb.hookErrorWorkersPct, n: bothN, minN: FL.workers, events: cnt(ws.hookErrorWorkersPct, wn), minEv: TH.hookErrorMinEv, stat: { trials: wn },
       over: ws.hookErrorWorkersPct != null && wb.hookErrorWorkersPct != null && ws.hookErrorWorkersPct - wb.hookErrorWorkersPct >= TH.hookErrorPp, unit: '%', detail: `vs ${wb.hookErrorWorkersPct}% before` });
   }
   {
     // Hooks that ran out of time, kept apart from hook-error-share (a timeout is load, not a defect in the hook). Same share, same windows, same threshold.
     const lim = (wb.hookTimeoutWorkersPct ?? 0) + TH.hookErrorPp;
-    add('hook-timeout-share', { value: ws.hookTimeoutWorkersPct, limit: lim, base: wb.hookTimeoutWorkersPct, n: bothN, minN: FL.workers, events: cnt(ws.hookTimeoutWorkersPct, wn), minEv: TH.hookErrorMinEv,
+    add('hook-timeout-share', { value: ws.hookTimeoutWorkersPct, limit: lim, base: wb.hookTimeoutWorkersPct, n: bothN, minN: FL.workers, events: cnt(ws.hookTimeoutWorkersPct, wn), minEv: TH.hookErrorMinEv, stat: { trials: wn },
       over: ws.hookTimeoutWorkersPct != null && wb.hookTimeoutWorkersPct != null && ws.hookTimeoutWorkersPct - wb.hookTimeoutWorkersPct >= TH.hookErrorPp, unit: '%', detail: `vs ${wb.hookTimeoutWorkersPct}% before` });
   }
   for (const [sg, n] of Object.entries(m.hookSignatures.since)) {
-    add(`hook-signature:${sg}`, { value: n, limit: TH.newSigWorkers, base: m.hookSignatures.base[sg] || 0, n: wn, minN: FL.workers, events: n, minEv: TH.newSigWorkers, over: !m.hookSignatures.base[sg], unit: 'workers', detail: `new hook-error signature, ${n} workers, ${(m.hookSignatureEvents && m.hookSignatureEvents.since[sg]) ?? n} events`, level: +(n / spanH).toFixed(3) });
+    add(`hook-signature:${sg}`, { stat: { baseN: wb.n }, value: n, limit: TH.newSigWorkers, base: m.hookSignatures.base[sg] || 0, n: wn, minN: FL.workers, events: n, minEv: TH.newSigWorkers, over: !m.hookSignatures.base[sg], unit: 'workers', detail: `new hook-error signature, ${n} workers, ${(m.hookSignatureEvents && m.hookSignatureEvents.since[sg]) ?? n} events`, level: +(n / spanH).toFixed(3) });
   }
   {
     const lim150 = Math.max(TH.over150Pct, wb.n >= FL.workers ? 1.5 * (wb.over150kPct || 0) : 0);
@@ -511,7 +564,7 @@ export function evaluate(m, opts = {}) {
   add('blocked-share', { value: ws.blockedPct, limit: TH.blockedPct, base: wb.blockedPct, n: ws.finished, minN: TH.partialMinFinished, events: cnt(ws.blockedPct, ws.finished), minEv: TH.blockedMinEv, over: ws.blockedPct > TH.blockedPct, unit: '%' });
   // Usage-limit errors never count; they show only as an info line.
   const apiN = ws.apiNonUsageWorkers ?? 0; const ul = ws.usageLimitWorkers || 0;
-  add('api-errors', { value: apiN, limit: TH.apiNonUsage, base: wb.apiNonUsageWorkers ?? null, n: wn, minN: FL.workers, events: apiN, minEv: 1,
+  add('api-errors', { stat: { baseN: wb.n }, value: apiN, limit: TH.apiNonUsage, base: wb.apiNonUsageWorkers ?? null, n: wn, minN: FL.workers, events: apiN, minEv: 1,
     over: apiN >= TH.apiNonUsage, unit: 'workers', detail: `${apiN} non-usage-limit${ul ? `; usage limit hit at ${new Date(ws.usageLimitFirstAt).toISOString().slice(0, 16)}Z (${ul} workers)` : ''}`, level: +(apiN / spanH).toFixed(3) });
   {
     const lim = wb.n >= FL.workers ? TH.unitsFactor * wb.unitsPerWorker.mean : TH.unitsAbs;
@@ -519,7 +572,7 @@ export function evaluate(m, opts = {}) {
     const bp = wb.unitsPerWorker.p90;
     add('units-p90', { value: ws.unitsPerWorker.p90, limit: bp ? +(TH.unitsFactor * bp).toFixed(2) : null, base: bp, n: bothN, minN: FL.workers, events: wn, minEv: TH.unitsMinEv, over: !!bp && ws.unitsPerWorker.p90 > TH.unitsFactor * bp, unit: 'units', detail: 'p90 per worker' });
   }
-  const flags = metrics.filter((x) => x.status === 'flag').map((x) => ({ name: x.name, value: x.value, level: x.level, limit: x.limit, detail: x.detail, n: x.n, events: x.events, base: x.base }));
+  const flags = metrics.filter((x) => x.status === 'flag').map((x) => ({ name: x.name, value: x.value, level: x.level, limit: x.limit, detail: x.detail, n: x.n, events: x.events, base: x.base, ...(x.p != null ? { p: x.p } : {}) }));
   const conclusive = sp.since >= FL.spawns && wn >= FL.workers && bs.n >= FL.bash;
   return { verdict: flags.length ? 'flag' : conclusive ? 'clean' : 'inconclusive', metrics, flags };
 }
@@ -543,7 +596,7 @@ const chainWinFrom = (rs) => Math.max(0, ...rs.releases.map((r) => r.lastConclus
 const iso = (t) => new Date(t).toISOString();
 const D7 = 7 * 24 * HOUR;
 const hoursOf = (r, i) => Math.round((r.due[i] - r.T) / HOUR);
-const mrow = (x) => ({ name: x.name, value: x.value, limit: x.limit, base: x.base, n: x.n, events: x.events, status: x.status, unit: x.unit, hold: x.hold, ...(x.newUntil ? { newUntil: x.newUntil } : {}), ...(x.status === 'flag' && x.detail ? { detail: x.detail } : {}) });
+const mrow = (x) => ({ name: x.name, value: x.value, limit: x.limit, base: x.base, n: x.n, events: x.events, status: x.status, unit: x.unit, hold: x.hold, ...(x.p != null ? { p: x.p } : {}), ...(x.notSignificant ? { notSignificant: true } : {}), ...(x.newUntil ? { newUntil: x.newUntil } : {}), ...(x.status === 'flag' && x.detail ? { detail: x.detail } : {}) });
 // Per-version rows keep only what carries a signal: a conclusive metric with events or a flag, never the watch-health or noisy-by-nature ones.
 const keepForVersion = (x) => x.status !== 'inconclusive' && (x.events > 0 || x.status === 'flag') && x.name !== 'usage-source-empty' && x.name !== 'queue-clears' && !x.name.startsWith('hook-signature:');
 
@@ -842,8 +895,8 @@ export function tick({ at = S.now(), installed, holdMinutes, run: analyzeFn = an
 const f1 = (x) => (typeof x === 'number' ? (Number.isInteger(x) ? String(x) : x.toFixed(1)) : x == null ? '-' : String(x));
 const hhmm = (t) => iso(t).slice(11, 16) + 'Z';
 const metricLine = (x) => {
-  const why = x.newUntil ? `new, report-only until ${x.newUntil}` : x.status === 'inconclusive' ? 'INCONCLUSIVE (n<min)' : x.status === 'flag' ? 'FLAG' : 'ok';
-  return `       ${String(x.name).padEnd(20)} ${f1(x.value)}${x.unit && x.unit !== 'flag' ? ' ' + x.unit : ''}  limit ${f1(x.limit)}  base ${f1(x.base)}  n=${x.n} ev=${x.events}  ${why}`;
+  const why = x.newUntil ? `new, report-only until ${x.newUntil}` : x.status === 'inconclusive' ? 'INCONCLUSIVE (n<min)' : x.status === 'flag' ? 'FLAG' : x.notSignificant ? 'ok (over the limit, not significant)' : 'ok';
+  return `       ${String(x.name).padEnd(20)} ${f1(x.value)}${x.unit && x.unit !== 'flag' ? ' ' + x.unit : ''}  limit ${f1(x.limit)}  base ${f1(x.base)}  n=${x.n} ev=${x.events}${x.p != null ? `  p=${x.p < 0.001 ? x.p.toExponential(1) : x.p}` : ''}  ${why}`;
 };
 const checkRows = (anchor) => S.readRows().filter((r) => r.event === 'check' && (anchor == null || Date.parse(r.chain || r.T) === anchor));
 const verdictWord = (r) => String(r.verdict || (r.flags && r.flags.length ? 'flag' : 'clean')).toUpperCase();
