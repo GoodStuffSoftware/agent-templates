@@ -82,3 +82,51 @@ test('a changed unit gets the new-metric grace: report-only for newMetricDays af
   const g = find({ ...run(), T: '2026-12-03T00:00:00.000Z' }); // installed inside the grace after the unit changed: shown, never flagged
   assert.equal(g.status, 'ok'); assert.ok(g.newUntil, 'carries the date the grace ends');
 });
+
+// ---- review fix (finding 2): the default gate mode is deny, where no `rewritten` row ever follows a denial; the queue-wrapped retry is a `queued` row ----
+// A denial every 5 minutes in session x; `retry` ([event, minutes after the denial]) adds the retry row that follows each.
+const denials = (n, retry = null, classes = ['vitest']) => gate(FROM, Array.from({ length: n }, (_, i) => [['denied', 'x', classes, i * 5], ...(retry ? [[retry[0], 'x', classes, i * 5 + retry[1]]] : [])]).flat());
+
+test('deny mode, deny rows only and no retries: the rate is high and flags', () => {
+  put(denials(30), baseRows(), 3);
+  const m = run();
+  assert.deepEqual([m.queueDenied.since.denied, m.queueDenied.since.handled, m.queueDenied.since.decisions], [30, 0, 30]);
+  const q = qd(m);
+  assert.equal(q.value, 100); assert.equal(q.status, 'flag');
+});
+
+test('deny mode, each denial followed by a `queued` retry: handled, the rate falls, and `queued` is a gate decision', () => {
+  put(denials(30, ['queued', 2]), baseRows(), 3);
+  const m = run();
+  assert.deepEqual([m.queueDenied.since.denied, m.queueDenied.since.handled, m.queueDenied.since.decisions], [0, 30, 60]);
+  const q = qd(m);
+  assert.equal(q.value, 0); assert.equal(q.status, 'ok'); assert.match(q.detail, /0 denied of 60 gate decisions, 30 more handled by a queued retry/);
+  // the same limits as a rewrite retry: after 6 minutes, in another session, or a class the denial did not name does not handle it
+  put(gate(FROM, [['denied', 'x', ['vitest'], 0], ['queued', 'x', ['vitest'], 6], ['denied', 'x', ['vitest'], 20], ['queued', 'z', ['vitest'], 22], ['denied', 'x', ['lint'], 40], ['queued', 'x', ['vitest'], 42]]), '');
+  const late = run();
+  assert.deepEqual([late.queueDenied.since.denied, late.queueDenied.since.handled], [3, 0]);
+  // a wrapper names one class and the denial may name several: they match when they share one
+  put(gate(FROM, [['denied', 'x', ['vitest', 'lint'], 0], ['queued', 'x', ['lint'], 2]]), '');
+  const shared = run();
+  assert.deepEqual([shared.queueDenied.since.denied, shared.queueDenied.since.handled], [0, 1]);
+});
+
+test('a mix of rewrite-mode and deny-mode rows: both retry rows handle, an unhandled denial counts', () => {
+  const list = [];
+  for (let i = 0; i < 10; i++) list.push(['denied', 'x', ['vitest'], i * 5], ['rewritten', 'x', ['vitest'], i * 5 + 2]); // rewrite mode: denied, then rewritten
+  for (let i = 0; i < 10; i++) list.push(['denied', 'y', ['vitest'], 60 + i * 5], ['queued', 'y', ['vitest'], 60 + i * 5 + 2]); // deny mode: denied, then queued
+  for (let i = 0; i < 10; i++) list.push(['denied', 'w', ['vitest'], 120 + i * 5]); // no retry
+  for (let i = 0; i < 10; i++) list.push(['rewritten', 'v', ['vitest'], 180 + i * 5]); // plain rewrite mode, no denial
+  put(gate(FROM, list), baseRows(), 3);
+  const m = run();
+  assert.deepEqual([m.queueDenied.since.denied, m.queueDenied.since.handled, m.queueDenied.since.decisions], [10, 20, 60]);
+  assert.equal(qd(m).value, +(10 / 60 * 100).toFixed(1));
+});
+
+test('the standing look is quiet about queue-denied during the new-metric grace, and reports the ceiling once it is over', () => {
+  put(denials(30), baseRows(), 3);
+  const found = (m) => (W.standing({ at: NOW, run: () => m }).findings || []).find((x) => x.name === 'queue-denied');
+  assert.equal(found({ ...run(), T: '2026-12-03T00:00:00.000Z' }), undefined, 'inside the grace: nothing, however high the rate');
+  const f = found(run());
+  assert.ok(f, 'after the grace the same rows are over the ceiling'); assert.equal(f.kind, 'ceiling'); assert.equal(f.value, 100);
+});
