@@ -14,7 +14,7 @@ const T = Date.parse('2026-03-01T10:00:00Z');
 process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_SCOPE = 'all'; // these tests cover the all-calls hold (0.31.75: the default scope is releases)
 
 let tmp; let state; let claude;
-const env = () => ({ ...process.env, AGENT_COMPANION_DESKTOP_SESSIONS_DIR: join(tmp, 'desk'), CLAUDE_CONFIG_DIR: claude, AGENT_COMPANION_STATE_DIR: state, AGENT_COMPANION_FAKE_NOW: '', CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_MINUTES: '', CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_SCOPE: 'all' });
+const env = () => ({ ...process.env, AGENT_COMPANION_DESKTOP_SESSIONS_DIR: join(tmp, 'desk'), CLAUDE_CONFIG_DIR: claude, AGENT_COMPANION_STATE_DIR: state, AGENT_COMPANION_FAKE_NOW: '', CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_MINUTES: '', CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_SCOPE: 'all', CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_OWNER_PROJECT: '*' });
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), 'rw-'));
   state = join(tmp, 'ac'); claude = join(tmp, 'claude');
@@ -294,14 +294,14 @@ test('flag line during a hold names flags raised later, and is unchanged without
 function hook(name, payload) {
   return spawnSync(process.execPath, [join(ROOT, 'hooks', name)], { input: JSON.stringify(payload), env: { ...env(), AC_ATTENDED: '1' }, encoding: 'utf8', windowsHide: true, cwd: tmp });
 }
-test('hooks: lead sees the line on every prompt, a subagent never does, a prompt acks', () => {
+test('hooks: lead sees the line on its first prompt only, a subagent never does, a prompt acks', () => {
   S.openFlag({ version: '9', flags: flag, at: Date.now() });
   const sub = hook('runaway-notice.mjs', { hook_event_name: 'UserPromptSubmit', session_id: 's', agent_id: 'a1', prompt: 'x', cwd: tmp });
   assert.equal(sub.stdout, '');
   const lead = hook('runaway-notice.mjs', { hook_event_name: 'UserPromptSubmit', session_id: 's', prompt: 'hello', cwd: tmp });
   assert.match(lead.stdout, /RELEASE WATCH 9/);
   const plain = hook('runaway-notice.mjs', { hook_event_name: 'UserPromptSubmit', session_id: 's', prompt: 'again', cwd: tmp });
-  assert.match(plain.stdout, /RELEASE WATCH/, 'a prompt with no human origin proof no longer acks');
+  assert.doesNotMatch(plain.stdout, /RELEASE WATCH/, 'shown once per session (0.31.85)');
   const after = hook('runaway-notice.mjs', { hook_event_name: 'UserPromptSubmit', session_id: 's', prompt: 'ack', origin: { kind: 'human' }, cwd: tmp });
   assert.doesNotMatch(after.stdout, /RELEASE WATCH/, 'answered by the typed prompt');
 });
@@ -347,7 +347,7 @@ test('delivery: a later prompt of the same session shows the shrinking countdown
   S.openFlag({ version: '7.7.7', flags: [{ name: 'queue-clears', value: 3, level: 3, detail: 'x' }], at: T });
   hookAt(['--watch'], { session_id: 'lead-a', prompt: 'one' }, T + HOUR);
   const later = ctxOf(hookAt(['--watch'], { session_id: 'lead-a', prompt: 'ack' }, T + HOUR + 10 * 60e3));
-  assert.match(later, /Hold countdown: 20 min left/);
+  assert.equal(later, '', 'shown once per session (0.31.85): no repeat of the countdown on a later prompt');
   assert.equal(S.readFlag().notifiedAt, iso(T + HOUR)); assert.equal(S.readFlag().ackedAt, null);
   // a flag that is new, or has more than doubled, is a new notification: unseen again until a session shows it
   S.openFlag({ version: '7.7.7', flags: [{ name: 'another-flag', value: 2, level: 2 }], at: T + 2 * HOUR });
@@ -365,7 +365,7 @@ test('hook modes: --watch prints the flag line and leaves queued notices alone; 
   const nw = ctxOf(hookAt(['--no-watch'], { session_id: 'lead-m', prompt: 'p2' }, T + HOUR));
   assert.match(nw, /invented queued notice/); assert.doesNotMatch(nw, /RELEASE WATCH/);
   assert.equal(ctxOf(hookAt(['--no-watch'], { session_id: 'lead-m', prompt: 'p3' }, T + HOUR)), '', 'drained once');
-  const both = ctxOf(hookAt([], { session_id: 'lead-m', prompt: 'p4' }, T + HOUR));
+  const both = ctxOf(hookAt([], { session_id: 'lead-m4', prompt: 'p4' }, T + HOUR));
   assert.match(both, /RELEASE WATCH 7\.7\.7/, 'no argument still runs the release watch');
   // --no-watch never shows the flag, so it never starts the countdown
   S.clear({ at: T + 2 * HOUR });
@@ -1715,7 +1715,7 @@ const holdAfter = (flags) => { S.openFlag({ version: '1', flags, at: T, check: '
 test('floor: a flag below 8 events or 30 samples notifies but never holds; at the floor it holds', () => {
   assert.equal(holdAfter([{ name: 'spawn-rewrites', value: 11, events: 4, n: 34 }]), null, '4 events over 34 spawns: no hold');
   assert.equal(S.flagIsOpen(), true, 'the flag is still open and shown');
-  assert.match(S.flagLine({ at: T + 60e3, sessionId: 's1' }) || '', /below the hold floor/);
+  assert.match(S.flagLine({ at: T + 60e3, sessionId: 's9' }) || '', /below the hold floor/);
   assert.equal(S.isHoldActive(), false);
 });
 test('floor: n under 30 never holds; exactly at the floor holds', () => {

@@ -65,7 +65,7 @@ test('withdrawal: a lead dismissal and a lead false verdict resolve it, a real v
   assert.ok(S.dismissFlag({ cause: 'designed', reason: 'the queue clears are the designed drain', at: T + HOUR + 5000 }).ok);
   const l = S.withdrawalLine({ sessionId: 's2', at: T + HOUR + 6000 });
   assert.match(l, /by a lead \(dismissed\)/);
-  assert.match(S.withdrawalLine({ sessionId: 's1', at: T + HOUR + 6000 }), /by a lead \(dismissed\)/);
+  assert.equal(S.withdrawalLine({ sessionId: 's1', at: T + HOUR + 6000 }), null, 's1 was told the flag was resolved above and, shown once per session, was not shown it again');
 });
 
 test('withdrawal: a reopened flag is not resolved, and a new showing is withdrawn again', () => {
@@ -231,4 +231,120 @@ test('owner: state files from before this version (no notices file) still work',
   S.openFlag({ version: '9', flags: flag, at: T });
   assert.equal(existsSync(file('release-watch-notices.json')), false);
   assert.match(showAt('s', own, T + 1000), /RELEASE WATCH 9/);
+});
+
+// ---- once per session (item 3) ----
+const lineFor = (sid, at, extra = {}) => { const l = S.flagLine({ at, sessionId: sid, ...extra }); if (l) S.noteShown(sid, at); return l; };
+
+test('once: a session is shown the flag once, the next prompts get nothing, another session still gets it', () => {
+  S.openFlag({ version: '9', flags: flag, at: T });
+  assert.match(lineFor('a', T + 1000), /RELEASE WATCH 9/);
+  assert.equal(lineFor('a', T + 2000), null);
+  assert.equal(lineFor('a', T + 3000), null);
+  assert.match(lineFor('b', T + 4000), /RELEASE WATCH 9/);
+  assert.match(S.flagLine({ at: T + 5000 }), /RELEASE WATCH 9/, 'no session id (status): always the text');
+});
+
+test('once: an event turn is never shown the flag and does not use up the showing', () => {
+  S.openFlag({ version: '9', flags: flag, at: T });
+  assert.equal(lineFor('a', T + 1000, { eventTurn: true }), null);
+  assert.equal(S.readFlag().shownTo.a, undefined);
+  assert.match(lineFor('a', T + 2000), /RELEASE WATCH 9/, 'the next typed prompt gets it');
+});
+
+test('once: isEventTurn reads the payload origin first, then the automated markers', () => {
+  assert.equal(S.isEventTurn('hello', { kind: 'human' }), false);
+  assert.equal(S.isEventTurn('<system-reminder>x', { kind: 'human' }), false, 'a typed prompt is never an event');
+  assert.equal(S.isEventTurn('hello', { kind: 'task-notification' }), true);
+  assert.equal(S.isEventTurn('<task-notification>done</task-notification>'), true);
+  assert.equal(S.isEventTurn('[ok] looks fine'), false);
+});
+
+test('once: one reminder after 12 hours, then never again; a renotify starts over', () => {
+  S.openFlag({ version: '9', flags: flag, at: T });
+  assert.match(lineFor('a', T + 1000), /RELEASE WATCH 9 check/);
+  assert.equal(lineFor('a', T + 11 * HOUR), null, 'before 12 h');
+  assert.match(lineFor('a', T + 13 * HOUR), /reminder: the flag/, 'one reminder');
+  assert.equal(lineFor('a', T + 14 * HOUR), null);
+  assert.equal(lineFor('a', T + 40 * HOUR), null, 'never a second');
+  S.openFlag({ version: '9', flags: [...flag, { name: 'worker-bash-fail', value: 9 }], at: T + 41 * HOUR });
+  assert.match(lineFor('a', T + 41 * HOUR + 1000), /RELEASE WATCH 9 check/, 'a new flag name restarts the countdown and shows again');
+});
+
+for (const scope of ['all', 'releases']) {
+  test(`once: hold scope ${scope}: shown once, not on an event turn, one reminder after 12 hours, another session still gets it`, () => {
+    process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_SCOPE = scope;
+    S.openFlag({ version: '9', flags: holdFlag, at: T });
+    S.noteShown('seed', T);
+    assert.ok(S.maybeHold({ holdMinutes: 30, at: T + HOUR }));
+    assert.match(S.flagLine({ at: T + HOUR, sessionId: 'h1' }), /RELEASE HOLD since/);
+    assert.equal(S.flagLine({ at: T + HOUR + 1000, sessionId: 'h1' }), null, 'once');
+    assert.equal(S.flagLine({ at: T + HOUR + 2000, sessionId: 'h1', eventTurn: true }), null, 'event turn');
+    assert.match(S.flagLine({ at: T + 14 * HOUR, sessionId: 'h1' }), /RELEASE HOLD reminder/, 'reminder');
+    assert.equal(S.flagLine({ at: T + 15 * HOUR, sessionId: 'h1' }), null, 'one reminder');
+    assert.match(S.flagLine({ at: T + 15 * HOUR, sessionId: 'h2' }), /RELEASE HOLD since/, 'another session');
+  });
+}
+
+test('once: a lead dismissal during a hold shows the hold notice once more, with the new sentence', () => {
+  process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_SCOPE = 'all';
+  S.openFlag({ version: '9', flags: holdFlag, at: T });
+  S.noteShown('seed', T);
+  assert.ok(S.maybeHold({ holdMinutes: 30, at: T + HOUR }));
+  assert.match(S.flagLine({ at: T + HOUR, sessionId: 'h1' }), /RELEASE HOLD since/);
+  assert.ok(S.dismissFlag({ cause: 'designed', reason: 'the worker bash failures are the designed drain', at: T + HOUR + 5000 }).ok);
+  const again = S.flagLine({ at: T + HOUR + 6000, sessionId: 'h1' });
+  assert.match(again, /found it a false alarm/);
+  assert.equal(S.flagLine({ at: T + HOUR + 7000, sessionId: 'h1' }), null, 'only once more');
+});
+
+test('hook: a prompt turn shows the flag once; a task-notification turn never shows it', () => {
+  S.openFlag({ version: '9', flags: flag, at: Date.now() });
+  const ev = runHook('runaway-notice.mjs', { hook_event_name: 'UserPromptSubmit', session_id: 'e1', prompt: 'plain text with no marker', origin: { kind: 'task-notification' }, cwd: tmp });
+  assert.doesNotMatch(ev.stdout, /RELEASE WATCH/);
+  assert.match(prompt('e1', 'hello').stdout, /RELEASE WATCH 9/);
+  assert.doesNotMatch(prompt('e1', 'hello again').stdout, /RELEASE WATCH/);
+});
+
+// ---- ack from any session (item 4) ----
+test('ack: a session shown the flag keeps the broad matcher ("noted" acks)', () => {
+  S.openFlag({ version: '9', flags: flag, at: T });
+  assert.match(show('s1', T + 1000), /RELEASE WATCH 9/);
+  S.noteCandidate({ sessionId: 's1', transcriptPath: 'fake', prompt: 'noted', at: T + 60e3 });
+  assert.ok(S.confirmCandidates({ at: T + 61e3, readTail: () => [humanRec(T + 60e3, 'noted')] }), 'noted acks in the session that was shown the flag');
+  assert.ok(S.readFlag().ackedAt);
+});
+
+test('ack: a session never shown the flag does not ack on ordinary words', () => {
+  S.openFlag({ version: '9', flags: flag, at: T });
+  for (const text of ['noted', 'looks good', 'keep it', 'no rollback', "it's fine", 'ok thanks', 'ack?', 'ack and then delete the old branches', 'why did it ack', 'ok']) {
+    assert.equal(S.noteCandidate({ sessionId: 'other', transcriptPath: 'fake', prompt: text, at: T + 60e3 }), false, `"${text}" must not ack from an unrelated session`);
+    assert.equal(S.noteCandidate({ sessionId: 'other', transcriptPath: 'fake', prompt: text, payloadOrigin: { kind: 'human' }, at: T + 60e3 }), false, `"${text}" typed by a human in an unrelated session still does not ack`);
+  }
+  assert.deepEqual(S.readFlag().candidates || [], []);
+  assert.ok(!S.readFlag().ackedAt);
+});
+
+test('ack: a session never shown the flag acks on an explicit "ack" first sentence (human payload or confirmed transcript)', () => {
+  S.openFlag({ version: '9', flags: flag, at: T });
+  for (const text of ['ack', 'Ack.', 'ok, ack please', 'yes ack the flag', 'ack v0.31.85', 'ack release thanks', 'ack. what is next']) {
+    assert.equal(S.isExplicitAckStart(text), true, text);
+  }
+  assert.equal(S.noteCandidate({ sessionId: 'other', transcriptPath: 'fake', prompt: 'ok, ack the flag please', at: T + 60e3 }), true, 'recorded as a candidate');
+  assert.ok(!S.readFlag().ackedAt, 'not yet: the transcript must confirm a human typed it');
+  assert.ok(S.confirmCandidates({ at: T + 61e3, readTail: () => [humanRec(T + 60e3, 'ok, ack the flag please')] }));
+  assert.ok(S.readFlag().ackedAt);
+});
+
+test('ack: an explicit ack with a human payload origin from an unrelated session answers at once', () => {
+  S.openFlag({ version: '9', flags: flag, at: T });
+  assert.equal(S.noteCandidate({ sessionId: 'other', transcriptPath: 'fake', prompt: 'ack', payloadOrigin: { kind: 'human' }, at: T + 61e3 }), true);
+  assert.ok(S.readFlag().ackedAt);
+});
+
+test('ack: with no human record in the transcript an explicit ack from an unrelated session is rejected', () => {
+  S.openFlag({ version: '9', flags: flag, at: T });
+  assert.equal(S.noteCandidate({ sessionId: 'other', transcriptPath: 'fake', prompt: 'ack', at: T + 60e3 }), true);
+  assert.equal(S.confirmCandidates({ at: T + 61e3, readTail: () => [] }), null);
+  assert.ok(!S.readFlag().ackedAt);
 });

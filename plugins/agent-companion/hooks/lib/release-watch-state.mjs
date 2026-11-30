@@ -341,6 +341,18 @@ export function isAckStart(text) {
   } catch { return false; }
 }
 
+// 0.31.85: a session that was never shown the flag may still carry the operator's answer (the operator types it where they are). It counts only
+// when it is explicit: the FIRST sentence is the word "ack", optionally followed by "flag", "release" or a version, with polite openers (ok, yes,
+// please) and closers (please, thanks). "noted", "looks good", "keep it" and the like are ordinary words in an unrelated session.
+const EXPLICIT_ACK = /^(?:(?:ok|okay|yes|yep|yeah|please)\b(?:,\s*|\s+)){0,2}ack(?:\s+(?:the\s+)?(?:flag|release|v?\d+\.\d+\.\d+))?(?:\s*,?\s*(?:please|thanks|thank you))?$/i;
+export function isExplicitAckStart(text) {
+  try {
+    const t = String(text ?? '').trim().replace(/(\d)\.(?=\d)/g, '$1\u0001'); // a version number is not a sentence end
+    const first = t.split(/[.!\n]/)[0].replace(/\u0001/g, '.').trim();
+    return !first.includes('?') && EXPLICIT_ACK.test(first);
+  } catch { return false; }
+}
+
 // ---- episodes and verdicts (0.31.84) ----
 // An episode is one flag from its opening to its end; its id is the flag's openedAt. Rows carry it: 'flag-open' when it opens, 'dismiss' (a lead,
 // verdict false), 'verdict' (an operator ack or clear = unknown; a lead's later real|false), 'reopen' (the operator overturns a dismissal).
@@ -400,7 +412,8 @@ export function noteCandidate({ sessionId, transcriptPath, prompt, payloadOrigin
     else if (flagIsOpen(f) && !f.ackedAt && isAckStart(text)) kind = 'ack'; // a question or a request for analysis is not an ack: the flag stays open
     if (!kind) return false;
     const shown = Date.parse((f.shownTo || {})[sessionId]);
-    if (!(shown > 0) || !(shown < at)) return false;
+    // A session shown the flag on an earlier turn answers it with any ack phrase; any other session only with an explicit ack (isExplicitAckStart).
+    if (!(shown > 0) || !(shown < at)) { if (!(kind === 'ack' && isExplicitAckStart(text))) return false; }
     if (kind === 'ack' && humanPayload) {
       return !!ackWrite(f, { session: sessionId, promptAt: at, confirmedAt: at, signal: HUMAN_SIGNAL.payload, candidates: held ? cands : [] });
     }
