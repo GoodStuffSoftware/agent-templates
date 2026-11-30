@@ -492,6 +492,38 @@ test('hook: in a cloud session (CLAUDE_CODE_REMOTE=true) a heavy install passes 
   } finally { fx.cleanup(); }
 });
 
+test('hook: a queue-wrapped run writes one `queued` row in every gate mode (the handled signal of a denial in deny mode); ordinary commands write none', () => {
+  const queued = "node 'C:/x/resource-queue.mjs' run --class vitest-full --label vitest-full --shell bash -- 'npx vitest run'";
+  const fx = makeFixture();
+  try {
+    for (const mode of ['deny', 'rewrite', 'hint']) {
+      const before = gateRows(fx).length;
+      const r = runHook('hooks/bash-tail.mjs', pl(queued), { env: env(fx, { CLAUDE_PLUGIN_OPTION_BASH_TAIL: '0', CLAUDE_PLUGIN_OPTION_RESOURCE_GATE: mode }) });
+      assert.equal(r.json, null, `${mode}: the command passes untouched`);
+      const rows = gateRows(fx).slice(before);
+      assert.equal(rows.length, 1, `${mode}: one row`);
+      assert.equal(rows[0].event, 'queued'); assert.equal(rows[0].mode, mode); assert.deepEqual(rows[0].classes, ['vitest-full']);
+      assert.equal(rows[0].tool, 'Bash'); assert.equal(rows[0].command_chars, queued.length); assert.equal(rows[0].run_in_background, false);
+      assert.ok(!JSON.stringify(rows).includes('npx vitest'), 'the command text is never logged');
+    }
+    const before = gateRows(fx).length;
+    for (const c of ['ls -la', 'git status', 'echo "npm ci"', 'RESOURCE_QUEUE=0 npm ci', 'node scripts/ci-local.mjs']) runHook('hooks/bash-tail.mjs', pl(c), { env: env(fx, { CLAUDE_PLUGIN_OPTION_BASH_TAIL: '0' }) });
+    assert.equal(gateRows(fx).length, before, 'ordinary commands write no gate row');
+    // off: the gate does nothing at all, so no row
+    runHook('hooks/bash-tail.mjs', pl(queued), { env: env(fx, { CLAUDE_PLUGIN_OPTION_BASH_TAIL: '0', CLAUDE_PLUGIN_OPTION_RESOURCE_GATE: 'off' }) });
+    assert.equal(gateRows(fx).length, before);
+  } finally { fx.cleanup(); }
+});
+
+test('decision: a queue-wrapped command is { action: none, queued: true } with the wrapper classes; a heavy command is not queued', async () => {
+  const d = await dec("node 'C:/x/resource-queue.mjs' run --class vitest-full --label vitest-full --shell bash -- 'npx vitest run'", { mode: 'deny' });
+  assert.deepEqual([d.action, d.queued, d.classes], ['none', true, ['vitest-full']]);
+  const ps = await dec("$env:AC_RQ_COMMAND = 'cargo test'; node 'C:/x/resource-queue.mjs' run --class test-suite --label test-suite --shell powershell", { mode: 'deny', shell: 'powershell' });
+  assert.deepEqual([ps.action, ps.queued, ps.classes], ['none', true, ['test-suite']]);
+  assert.equal((await dec("node 'C:/x/resource-queue.mjs' run --resource box:8 -- npm test", { mode: 'deny' })).queued, true);
+  assert.equal((await dec('ls -la', { mode: 'deny' })).queued, undefined);
+});
+
 test('hook: never touches a command that is not heavy, one already queued, ci-local, or an opt-out', () => {
   const fx = makeFixture();
   try {

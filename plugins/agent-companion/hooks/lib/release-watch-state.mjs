@@ -10,7 +10,8 @@
 // AGENT_COMPANION_FAKE_NOW moves the clock for tests. Nothing here throws.
 
 import { readFileSync, writeFileSync, appendFileSync, existsSync, unlinkSync, renameSync, mkdirSync, openSync, fstatSync, readSync, closeSync, readdirSync, statSync } from 'node:fs';
-import { join, resolve as resolvePath } from 'node:path';
+import { join, resolve as resolvePath, dirname, basename } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { stateDir, opt, claudeDir } from './context.mjs';
 import { createRequire } from 'node:module';
@@ -48,6 +49,7 @@ export const paths = () => {
     messagePending: join(d, 'release-hold-message-pending.json'),
     owner: join(d, 'release-owner.json'),
     scopeNotice: join(d, 'release-hold-scope-notice.json'),
+    notices: join(d, 'release-watch-notices.json'),
   };
 };
 
@@ -161,6 +163,7 @@ export function openFlag({ version, T, chain, check, flags, at = now() } = {}) {
       notifiedAt: renotify ? null : (old.notifiedAt ?? null),
       ackedAt: renotify ? null : old.ackedAt ?? null,
       shownTo: (open && !renotify && old.shownTo) || {},
+      remindedTo: (open && !renotify && old.remindedTo) || {}, // the one reminder per session (0.31.85); a renotify shows the flag again, so it starts over
       candidates: (open && !renotify && Array.isArray(old.candidates)) ? old.candidates : [],
       ack: (open && !renotify && old.ack) || null,
       clearedAt: null,
@@ -338,6 +341,18 @@ export function isAckStart(text) {
   } catch { return false; }
 }
 
+// 0.31.85: a session that was never shown the flag may still carry the operator's answer (the operator types it where they are). It counts only
+// when it is explicit: the FIRST sentence is the word "ack", optionally followed by "flag", "release" or a version, with polite openers (ok, yes,
+// please) and closers (please, thanks). "noted", "looks good", "keep it" and the like are ordinary words in an unrelated session.
+const EXPLICIT_ACK = /^(?:(?:ok|okay|yes|yep|yeah|please)\b(?:,\s*|\s+)){0,2}ack(?:\s+(?:the\s+)?(?:flag|release|v?\d+\.\d+\.\d+))?(?:\s*,?\s*(?:please|thanks|thank you))?$/i;
+export function isExplicitAckStart(text) {
+  try {
+    const t = String(text ?? '').trim().replace(/(\d)\.(?=\d)/g, '$1\u0001'); // a version number is not a sentence end
+    const first = t.split(/[.!\n]/)[0].replace(/\u0001/g, '.').trim();
+    return !first.includes('?') && EXPLICIT_ACK.test(first);
+  } catch { return false; }
+}
+
 // ---- episodes and verdicts (0.31.84) ----
 // An episode is one flag from its opening to its end; its id is the flag's openedAt. Rows carry it: 'flag-open' when it opens, 'dismiss' (a lead,
 // verdict false), 'verdict' (an operator ack or clear = unknown; a lead's later real|false), 'reopen' (the operator overturns a dismissal).
@@ -397,7 +412,8 @@ export function noteCandidate({ sessionId, transcriptPath, prompt, payloadOrigin
     else if (flagIsOpen(f) && !f.ackedAt && isAckStart(text)) kind = 'ack'; // a question or a request for analysis is not an ack: the flag stays open
     if (!kind) return false;
     const shown = Date.parse((f.shownTo || {})[sessionId]);
-    if (!(shown > 0) || !(shown < at)) return false;
+    // A session shown the flag on an earlier turn answers it with any ack phrase; any other session only with an explicit ack (isExplicitAckStart).
+    if (!(shown > 0) || !(shown < at)) { if (!(kind === 'ack' && isExplicitAckStart(text))) return false; }
     if (kind === 'ack' && humanPayload) {
       return !!ackWrite(f, { session: sessionId, promptAt: at, confirmedAt: at, signal: HUMAN_SIGNAL.payload, candidates: held ? cands : [] });
     }
@@ -519,7 +535,7 @@ export function reopenFlag({ at = now() } = {}) {
   try {
     const f = readFlag();
     if (!canReopen(f)) return null;
-    const next = { ...f, clearedAt: null, clearedBy: null, ackedAt: null, ack: null, notifiedAt: null, shownTo: {}, candidates: (f.candidates || []).filter((c) => !c.reopen), cooldown: f.dismissal.prevCooldown || {}, dismissal: { ...f.dismissal, reopenedAt: iso(at) } };
+    const next = { ...f, clearedAt: null, clearedBy: null, ackedAt: null, ack: null, notifiedAt: null, shownTo: {}, remindedTo: {}, candidates: (f.candidates || []).filter((c) => !c.reopen), cooldown: f.dismissal.prevCooldown || {}, dismissal: { ...f.dismissal, reopenedAt: iso(at) } };
     if (!writeJson(paths().flag, next)) return null;
     appendRow({ at: iso(at), event: 'reopen', episode: f.openedAt ?? null, version: f.version ?? null, by: 'operator' });
     return next;
@@ -930,6 +946,259 @@ export function mayShowFlag(f, sessionId, at = now()) {
   } catch { return true; }
 }
 
+// ---- who was told, and the withdrawal (0.31.85) ----
+// release-watch-notices.json: every session shown a flag or hold notice is recorded at that moment (records[].shown). When the flag or hold is
+// resolved, each recorded session gets ONE line on its next prompt or session start telling it to drop any pending ask about it; sessions told
+// by an older version (in no record) get one sweep line for release_watch_withdraw_legacy_hours. Resolution is derived from the flag, hold and
+// checks files on every call (no hook in each resolver), so a reopen or renotify un-resolves it. Fail open everywhere.
+const HOUR_MS = 3600e3;
+const NOTICE_CAP = 30;
+const readNoticeFile = () => {
+  const f = readJson(paths().notices) || {};
+  const obj = (x) => (x && typeof x === 'object' && !Array.isArray(x) ? x : {});
+  return { v: 1, firstRunAt: f.firstRunAt || null, ownerSeen: obj(f.ownerSeen), records: Array.isArray(f.records) ? f.records.filter((r) => r && r.kind && r.key) : [], fallback: obj(f.fallback), legacyDone: obj(f.legacyDone) };
+};
+const pruneNotices = (f) => {
+  while (f.records.length > NOTICE_CAP) {
+    const i = f.records.findIndex((r) => r.shown && Object.keys(r.shown).every((s) => r.withdrawn && r.withdrawn[s]));
+    f.records.splice(i >= 0 ? i : 0, 1);
+  }
+  const cap = (o, n) => { const k = Object.keys(o); if (k.length > n) for (const x of k.sort((a, b) => String(o[a] && o[a].at || o[a]).localeCompare(String(o[b] && o[b].at || o[b]))).slice(0, k.length - n)) delete o[x]; };
+  cap(f.legacyDone, 500); cap(f.ownerSeen, 200); cap(f.fallback, 60);
+};
+// fn(file) mutates the notices file and returns { dirty, value }; written under the lock only when dirty (or on the very first run, which stamps firstRunAt).
+// A write that fails returns null. Callers fail open: flagLine still shows the notice when its record fails (a lost record costs only the later withdrawal line, never the notice).
+const withNotices = (at, fn) => {
+  try {
+    return locked(paths().notices, () => {
+      const f = readNoticeFile();
+      const fresh = !f.firstRunAt;
+      if (fresh) f.firstRunAt = iso(at);
+      const r = fn(f) || {};
+      if (!r.dirty && !fresh) return r.value ?? null;
+      pruneNotices(f);
+      return writeJson(paths().notices, f) ? (r.value ?? null) : null;
+    });
+  } catch { return null; }
+};
+
+// The session was shown the flag (kind 'flag', key = the episode's openedAt) or the hold (kind 'hold', key = its since). Every showing resets its withdrawal.
+export function recordShown(kind, key, sessionId, { label = '', version = null, at = now() } = {}) {
+  try {
+    if (!sessionId || !key) return false;
+    return !!withNotices(at, (f) => {
+      let r = f.records.find((x) => x.kind === kind && x.key === key);
+      if (!r) { r = { kind, key, label, version, shown: {}, withdrawn: {} }; f.records.push(r); }
+      r.shown = r.shown || {}; r.withdrawn = r.withdrawn || {};
+      if (label) r.label = label;
+      r.shown[sessionId] = iso(at); delete r.withdrawn[sessionId];
+      return { dirty: true, value: true };
+    });
+  } catch { return false; }
+}
+
+const whoText = (by) => (by === 'operator' || by === 'prompt' ? 'the operator' : by === 'lead' || by === 'dismiss' ? 'a lead' : null);
+// A file that exists but cannot be read or parsed (a reader caught the tmp+rename on Windows, a half-written or corrupt file) is UNKNOWN, not gone.
+const unreadable = (file) => { try { return existsSync(file) && readJson(file) === null; } catch { return true; } };
+// How a recorded notice ended, or null while it is still open or cannot be told this turn (unreadable flag or hold file). { at, by, how, typedBy? }
+function resolutionOf(r, sid, at, getRows) {
+  if (unreadable(r.kind === 'hold' ? paths().hold : paths().flag)) return null;
+  if (r.kind === 'hold') {
+    if (isHoldActive()) { const h = readHold(); if (h && h.since === r.key) return null; }
+    const k = Date.parse(r.key) || 0;
+    const hit = getRows().find((x) => x && x.event === 'clear' && x.holdCleared && Date.parse(x.at) >= k);
+    return { at: hit ? hit.at : iso(at), by: hit ? whoText(hit.by) : null, how: 'lifted' };
+  }
+  const f = readFlag();
+  if (f && f.openedAt === r.key) {
+    if (flagIsOpen(f) && !f.ackedAt) {
+      const v = verdictOf(r.key, getRows()); // a lead's "false" verdict closes the ask though the flag stays on file; "real" does not
+      return v && v.verdict === 'false' ? { at: iso(at), by: v.by === 'operator' ? 'the operator' : 'a lead', how: 'judged a false alarm' } : null;
+    }
+    if (f.ackedAt) return { at: f.ackedAt, by: 'the operator', how: 'ack', typedBy: f.ack && f.ack.session };
+    return { at: f.clearedAt || iso(at), by: whoText(f.clearedBy), how: f.clearedBy === 'dismiss' ? 'dismissed' : 'cleared' };
+  }
+  let hit = null; // the episode was replaced or the file is gone: what the checks file recorded for it
+  for (const x of getRows()) {
+    if (!x || x.episode !== r.key) continue;
+    if (x.event === 'dismiss') hit = { at: x.at, by: 'a lead', how: 'dismissed' };
+    else if (x.event === 'verdict' && x.verdict !== 'real') hit = { at: x.at, by: x.by === 'operator' ? 'the operator' : 'a lead', how: x.verdict === 'false' ? 'judged a false alarm' : (x.cause || 'answered') };
+    else if (x.event === 'reopen') hit = null;
+  }
+  return hit || { at: iso(at), by: null, how: 'closed' };
+}
+const withdrawalText = (items, holdOn = false) => {
+  const parts = items.map(({ r, res }) => {
+    const tail = `${res.at}${res.by ? ` by ${res.by}` : ''}${res.how ? ` (${res.how})` : ''}`;
+    return r.kind === 'hold' ? `the post-release hold (since ${r.key}) was lifted at ${tail}` : `the release-watch flag ${r.label || ''} (release ${r.version || '?'}) was closed at ${tail}`;
+  });
+  if (holdOn) return `[agent-companion] Release watch: ${parts.join('; ')}. That one is resolved: drop any pending ask to the operator about it ("ack"), remove it from your recap and your next-step box, and do not relay it again. This does not touch the post-release hold that is still on: its notice stands, keep telling the operator about it, and only the operator's "clear hold" lifts it. This is said once.`;
+  return `[agent-companion] Release watch: ${parts.join('; ')}. It is resolved: drop any pending ask to the operator about it ("ack", "clear hold"), remove it from your recap and your next-step box, and do not relay it again. This is said once.`;
+};
+const sessionStartMs = (transcriptPath) => {
+  let fd;
+  try {
+    fd = openSync(transcriptPath, 'r');
+    const buf = Buffer.alloc(8192);
+    const n = readSync(fd, buf, 0, 8192, 0);
+    const m = TS_RE.exec(buf.toString('utf8', 0, n));
+    const t = m && Date.parse(m[1]);
+    if (t > 0) return t;
+    return statSync(transcriptPath).birthtimeMs || 0;
+  } catch { return 0; } finally { if (fd !== undefined) { try { closeSync(fd); } catch { /* */ } } }
+};
+const latestResolutionMs = (f, rows) => {
+  let t = 0;
+  const up = (x) => { const v = Date.parse(x); if (v > t) t = v; };
+  if (f) { up(f.clearedAt); up(f.ackedAt); }
+  for (const x of rows) if (x && ((x.event === 'clear' && (x.flagCleared || x.holdCleared)) || x.event === 'dismiss' || (x.event === 'verdict' && x.verdict !== 'real'))) up(x.at);
+  return t;
+};
+// Sessions told by an older version are in no record. For release_watch_withdraw_legacy_hours after this version first ran, a lead session that
+// started before the latest resolution gets one line, once, and only while nothing is open (no hold, no open unanswered flag).
+function legacySweep(n, sid, transcriptPath, at, getRows) {
+  const hours = optNum('release_watch_withdraw_legacy_hours', 72);
+  if (!(hours > 0) || n.legacyDone[sid]) return { value: null };
+  const first = Date.parse(n.firstRunAt);
+  if (!(first > 0) || at - first > hours * HOUR_MS) return { value: null };
+  if (unreadable(paths().flag) || unreadable(paths().hold)) return { value: null }; // cannot tell what is open: not marked, asked again later
+  const f = readFlag();
+  if (isHoldActive() || (flagIsOpen(f) && !f.ackedAt)) return { value: null }; // something is open: not marked, asked again later
+  n.legacyDone[sid] = iso(at);
+  if (n.records.some((r) => r.shown && r.shown[sid])) return { dirty: true, value: null }; // recorded sessions are withdrawn through their records
+  const last = latestResolutionMs(f, getRows());
+  const start = last > 0 && transcriptPath ? sessionStartMs(transcriptPath) : 0;
+  if (!(start > 0) || start >= last) return { dirty: true, value: null };
+  return { dirty: true, value: `[agent-companion] Release watch: nothing is open now (no hold, no open flag); the last one was resolved at ${iso(last)}. If an earlier notice in this session asked you to tell the operator to say "ack" or "clear hold" (or you relayed it), drop that ask: remove it from your recap and your next-step box, and do not relay it again. This is said once.` };
+}
+// The one withdrawal line for this session, or null. Marked before it is returned (a record that cannot be written shows nothing). silent: mark only.
+export function withdrawalLine({ sessionId, transcriptPath = null, at = now(), silent = false } = {}) {
+  try {
+    if (!sessionId) return null;
+    const sid = String(sessionId);
+    let rows = null; const getRows = () => (rows || (rows = readRows()));
+    return withNotices(at, (n) => {
+      const due = [];
+      for (const r of n.records) {
+        if (!r.shown || !r.shown[sid] || (r.withdrawn && r.withdrawn[sid])) continue;
+        const res = resolutionOf(r, sid, at, getRows);
+        if (res) due.push({ r, res });
+      }
+      if (!due.length) return legacySweep(n, sid, transcriptPath, at, getRows);
+      for (const d of due) { d.r.withdrawn = d.r.withdrawn || {}; d.r.withdrawn[sid] = iso(at); }
+      const told = due.filter((d) => !(d.res.typedBy && d.res.typedBy === sid)); // the session that typed the ack knows
+      return { dirty: true, value: told.length && !silent ? withdrawalText(told, isHoldActive()) : null };
+    });
+  } catch { return null; }
+}
+
+// Text the harness injects as a prompt. A reply that merely starts with "[" or "<" is not in this list and still gets checked.
+export const AUTOMATED_MARKER_RE = /^\s*<(task-notification|teammate-message|bus-message|system-reminder|scheduled-task|local-command-(stdout|stderr|caveat)|command-(name|message))\b/i;
+// An event turn: the harness started the turn itself (a worker result, a peer message, a timer), so nobody typed anything. The payload origin decides when
+// it names a kind (anything but 'human' is an event); without one, the automated markers do. Flag and hold notices are never shown on such a turn.
+export function isEventTurn(prompt, origin) {
+  try {
+    if (origin && typeof origin === 'object' && origin.kind) return origin.kind !== 'human';
+    return AUTOMATED_MARKER_RE.test(String(prompt ?? ''));
+  } catch { return false; }
+}
+
+// ---- one owner (0.31.85) ----
+// The flag and hold notices go to the leads of the project that develops this plugin, not to every lead on the machine. A session is an owner when
+// its project (the git root of its cwd, else the cwd) holds a plugin.json named like this plugin (<root>/.claude-plugin/plugin.json or
+// <root>/plugins/*/.claude-plugin/plugin.json), or it is the live installer (releaseOwner). Option release_watch_owner_project replaces the
+// detection: '*' = every lead (the old behaviour), a name = the git root's folder name, an entry with a slash or colon = a path prefix of the git
+// root or cwd (comma or semicolon separated). If no owner session has prompted for release_watch_owner_idle_hours, ONE other session per flag or hold
+// claims the notice (fallback), so it is never lost. Unknown cwd (a script, an old caller) counts as owner: fail open.
+let ownName;
+const pluginOwnName = () => {
+  if (ownName === undefined) { try { ownName = (readJson(join(dirname(fileURLToPath(import.meta.url)), '..', '..', '.claude-plugin', 'plugin.json')) || {}).name || null; } catch { ownName = null; } }
+  return ownName;
+};
+const slashPath = (s) => String(s).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+const gitRootOf = (cwd) => {
+  let d = resolvePath(String(cwd));
+  for (let i = 0; i < 40; i++) {
+    if (existsSync(join(d, '.git'))) return d;
+    const up = dirname(d);
+    if (up === d) return null;
+    d = up;
+  }
+  return null;
+};
+const holdsOwnPlugin = (dir, name) => {
+  const named = (f) => { const j = readJson(f); return !!(j && j.name === name); };
+  if (named(join(dir, '.claude-plugin', 'plugin.json'))) return true;
+  let subs = [];
+  try { subs = readdirSync(join(dir, 'plugins'), { withFileTypes: true }); } catch { return false; }
+  return subs.some((e) => e.isDirectory() && named(join(dir, 'plugins', e.name, '.claude-plugin', 'plugin.json')));
+};
+export function isOwnerProject(cwd) {
+  try {
+    if (cwd == null || cwd === '') return true;
+    const cfg = String(opt('release_watch_owner_project', '')).trim();
+    const root = gitRootOf(cwd);
+    if (cfg) {
+      for (const e of cfg.split(/[,;]/).map((x) => x.trim()).filter(Boolean)) {
+        if (e === '*') return true;
+        if (/[\\/:]/.test(e)) {
+          const pre = slashPath(e);
+          for (const q of [root, cwd]) { if (!q) continue; const n = slashPath(q); if (n === pre || n.startsWith(pre + '/')) return true; }
+        } else if (basename(root || resolvePath(String(cwd))).toLowerCase() === e.toLowerCase()) return true;
+      }
+      return false;
+    }
+    const name = pluginOwnName();
+    return name ? holdsOwnPlugin(root || resolvePath(String(cwd)), name) : true;
+  } catch { return true; }
+}
+// An owner session: its project is an owner project, it is the live installer, or it claimed THIS fallback notice (claim = 'flag:<openedAt>' or
+// 'hold:<since>'; a claim from an earlier flag or hold confers nothing, and with no claim named the fallback never counts).
+export function isOwnerSession({ sessionId = null, cwd = null, at = now(), claim = null } = {}) {
+  try {
+    if (cwd == null || cwd === '') return true;
+    if (isOwnerProject(cwd)) return true;
+    if (!sessionId) return false;
+    const o = releaseOwner(at);
+    if (o && o.session === sessionId) return true;
+    if (!claim) return false;
+    const c = readNoticeFile().fallback[claim];
+    return !!(c && c.session === sessionId);
+  } catch { return true; }
+}
+const OWNER_SEEN_THROTTLE_MS = 60e3;
+// An owner session is alive: stamped at most once a minute.
+export function noteOwnerSeen(sessionId, cwd, at = now()) {
+  try {
+    if (!sessionId || !cwd || !isOwnerProject(cwd)) return false;
+    return !!withNotices(at, (f) => {
+      const prev = Date.parse(f.ownerSeen[sessionId]);
+      if (prev > 0 && at >= prev && at - prev < OWNER_SEEN_THROTTLE_MS) return { value: true };
+      f.ownerSeen[sessionId] = iso(at);
+      return { dirty: true, value: true };
+    });
+  } catch { return false; }
+}
+// May this session be shown the notice for this flag or hold (kind 'flag' | 'hold', key = openedAt | since)? Owners always; any other session
+// only as the single fallback claimant after the owners have been idle for release_watch_owner_idle_hours (0 turns the fallback off).
+export function mayNotify(kind, key, sessionId, cwd, at = now()) {
+  try {
+    if (!sessionId || cwd == null || cwd === '') return true;
+    const k = `${kind}:${key}`;
+    if (isOwnerSession({ sessionId, cwd, at, claim: k })) return true;
+    const hours = optNum('release_watch_owner_idle_hours', 2);
+    if (!(hours > 0)) return false;
+    return withNotices(at, (f) => {
+      const c = f.fallback[k];
+      if (c && c.session) return { value: c.session === sessionId };
+      const last = Math.max(Date.parse(f.firstRunAt) || 0, ...Object.values(f.ownerSeen).map((x) => Date.parse(x) || 0)); // before any owner was seen, the clock starts at the first run
+      if (at - last < hours * HOUR_MS) return { value: false };
+      f.fallback[k] = { session: sessionId, at: iso(at) };
+      return { dirty: true, value: true };
+    }) === true;
+  } catch { return false; }
+}
+
 // ---- the line shown to lead sessions ----
 // Open and unanswered flag: tell the lead to analyse it first (dismiss through the CLI if designed or a miscount), else push-notify the operator and relay the answer.
 // Held: say so and how to lift it. Open and answered: silence. Dismissed: one notice per session naming the cause and how to overturn it. Returns null when there is nothing to say.
@@ -945,8 +1214,17 @@ function holdNote() {
     return '';
   } catch { return ''; }
 }
+// Which sentence holdNote() adds right now ('' none), so a change shows the hold notice once more.
+function holdNoteKind() {
+  try {
+    const f = readFlag();
+    return !f ? '' : f.dismissal && !f.dismissal.reopenedAt ? 'dismissal' : f.ackedAt ? 'ack' : '';
+  } catch { return ''; }
+}
+// A reminder is due release_watch_reminder_hours after the session was last shown the notice (0 = never).
+const reminderDue = (shownMs, at) => { const h = optNum('release_watch_reminder_hours', 12); return h > 0 && at - shownMs >= h * HOUR_MS; };
 // Once per session, within DISMISSAL_NOTICE_TTL_MS of the dismissal: the operator's chance to see it and overturn it.
-function dismissalNotice(f, sessionId, at) {
+function dismissalNotice(f, sessionId, at, gate = () => true) {
   try {
     const d = f.dismissal;
     const da = Date.parse(d.at);
@@ -955,15 +1233,26 @@ function dismissalNotice(f, sessionId, at) {
     if (!sessionId) return text;
     const noticed = d.noticed || {};
     if (noticed[sessionId]) return null;
+    if (!gate()) return null;
     writeJson(paths().flag, { ...f, dismissal: { ...d, noticed: { ...noticed, [sessionId]: iso(at) } } });
     return text;
   } catch { return null; }
 }
-export function flagLine({ at = now(), sessionId = null } = {}) {
+// 0.31.85: with a sessionId the notice is shown ONCE per session (a stamp per flag or hold), plus one short reminder after release_watch_reminder_hours,
+// only to an owner (mayNotify), and never on an event turn (eventTurn: the harness started the turn itself). Without a sessionId (status, scripts): the full text, ungated.
+export function flagLine({ at = now(), sessionId = null, cwd = null, eventTurn = false } = {}) {
   try {
+    if (sessionId && cwd && !eventTurn) noteOwnerSeen(sessionId, cwd, at); // only a turn somebody typed: task results, peer messages and timers say nothing about the owner being at the keyboard
     if (isHoldActive()) {
       const h = readHold();
-      if (holdScope() !== 'all') return scopedHoldNotice(h, sessionId, at);
+      if (sessionId) {
+        if (eventTurn) return null;
+        const mode = holdTurn(h, sessionId, at, holdNoteKind(), () => mayNotify('hold', h.since, sessionId, cwd, at)); // null: shown already, or not this session's to show
+        if (!mode) return null;
+        if (mode === 'remind') return `[agent-companion] RELEASE HOLD reminder: the post-release hold since ${h.since} (${h.reason}) is still on. If you have not told the operator, do so now. Only the operator lifts it, by saying "clear hold".${holdNote()}`;
+        recordShown('hold', h.since, sessionId, { at });
+      }
+      if (holdScope() !== 'all') return scopedHoldText(h);
       const held = new Set((Array.isArray(h.flags) ? h.flags : []).map((x) => x && x.name));
       const ff = readFlag();
       const later = flagIsOpen(ff) ? ff.flags.filter((x) => x && x.name && !held.has(x.name)) : [];
@@ -971,9 +1260,19 @@ export function flagLine({ at = now(), sessionId = null } = {}) {
       return `[agent-companion] RELEASE HOLD since ${h.since}: ${h.reason}. New agents and heavy jobs are blocked and running workers hand off. Tell the operator now.${laterTxt} Only the operator lifts it, by saying "clear hold"; run \`node <plugin>/scripts/release-watch.mjs clear --by operator\` only after they have said so.${holdNote()}${holdWaitText('lead')}`;
     }
     const f = readFlag();
-    if (canReopen(f)) return dismissalNotice(f, sessionId, at);
+    if (canReopen(f)) return sessionId && eventTurn ? null : dismissalNotice(f, sessionId, at, () => !sessionId || mayNotify('flag', f.openedAt, sessionId, cwd, at));
     if (!flagIsOpen(f) || f.ackedAt) return null;
     if (!mayShowFlag(f, sessionId, at)) return null; // the release owner sees it first
+    let remind = false;
+    if (sessionId) {
+      if (eventTurn) return null;
+      const seen = Date.parse((f.shownTo || {})[sessionId]);
+      if (seen > 0) { // shown to this session already (noteShown): nothing, except one reminder later
+        if ((f.remindedTo || {})[sessionId] || !reminderDue(seen, at)) return null;
+        remind = true;
+      }
+      if (!mayNotify('flag', f.openedAt, sessionId, cwd, at)) return null; // another project's lead: the owner handles the flag
+    }
     const names = f.flags.map((x) => x.name + (x.detail ? ` (${x.detail})` : '') + (x.confirmed === false ? ' [unconfirmed: flagged in this check only, will not hold]' : '')).join('; ');
     let when = '';
     if (holdable(f.flags).length) {
@@ -984,11 +1283,25 @@ export function flagLine({ at = now(), sessionId = null } = {}) {
         when = `Hold countdown: ${left} min left; unanswered, ${holdScope() === 'all' ? 'new agents and heavy jobs' : 'agent-companion release and install actions'} are held at ${iso(start + d * 60e3)} (options release_watch_hold_minutes, release_watch_hold_scope). `;
       }
     }
+    if (remind) {
+      // Re-read under the flag's lock: an ack, a dismissal or another session's stamp that landed since must not be overwritten (and an answered flag gets no reminder).
+      const still = locked(paths().flag, () => {
+        const cur = readFlag();
+        if (!cur || cur.openedAt !== f.openedAt || !flagIsOpen(cur) || cur.ackedAt) return false;
+        writeJson(paths().flag, { ...cur, remindedTo: { ...(cur.remindedTo || {}), [sessionId]: iso(at) } });
+        return true;
+      });
+      if (still === false) return null;
+      return `[agent-companion] RELEASE WATCH ${f.version || ''} reminder: the flag ${names} (opened ${f.openedAt}) is still open and unanswered. If you have not told the operator, push-notify them now and relay their answer. ${when}Only the operator's words answer it ("ack", "keep it", "no rollback" at the start of the reply).`;
+    }
+    if (sessionId) recordShown('flag', f.openedAt, sessionId, { label: f.flags.map((x) => x.name).join(', '), version: f.version ?? null, at });
     return `[agent-companion] RELEASE WATCH ${f.version || ''} check ${f.check ?? '?'}: ${names}. Analyse it first: run \`node <plugin>/scripts/release-watch.mjs status\` and read the flagged workers' transcripts. If the flagged events are designed behaviour or a counting error, dismiss it: \`node <plugin>/scripts/release-watch.mjs dismiss --cause designed|miscount --reason "<evidence>"\` (the reason is at least ${DISMISS_MIN_REASON} characters; it is logged in the operator's decision log and the operator can overturn it by saying "reopen flag"). Otherwise push-notify the operator at once (PushNotification) and relay their answer. Only the operator's words answer the flag: "ack", "keep it", "no rollback" at the start of the reply; a question or a request for analysis leaves it open and the countdown running. ${when || (holdable(f.flags).length ? `Unanswered, ${holdScope() === 'all' ? 'new agents and heavy jobs' : 'agent-companion release and install actions'} are held after the delay (option release_watch_hold_minutes); ` : (f.flags.some((x) => x && !NO_HOLD_FLAGS.has(x.name) && x.confirmed === false && meetsHoldFloor(x)) ? 'This flag is unconfirmed (one check so far; it holds only when a second check of this release flags it again, or the since-install window also breaches it): it notifies but will not hold; ' : f.flags.some((x) => x && !NO_HOLD_FLAGS.has(x.name)) ? 'This flag is below the hold floor (options release_watch_hold_min_events, release_watch_hold_min_n): it notifies but never holds; ' : 'This flag never starts a hold; '))}run \`node <plugin>/scripts/release-watch.mjs status\` for detail.`;
   } catch { return null; }
 }
 
 // ---- the hold as seen by the guards ----
+// What a session outside the owning project is told: the hold is the agent-companion lead's business, there is nothing for it to relay or ask.
+const NON_OWNER_HOLD_TEXT = 'This is an agent-companion release matter that its own lead handles: there is nothing for you to relay or ask the operator, and do not try to lift it. Leases already granted keep running.';
 // One message for every guard that refuses work while held. null when no hold (or on any read error: fail open).
 export function holdDenyMessage(what = 'new work', p = null) {
   try {
@@ -996,6 +1309,7 @@ export function holdDenyMessage(what = 'new work', p = null) {
     noteHeld(p);
     const h = readHold() || {};
     const names = Array.isArray(h.flags) && h.flags.length ? h.flags.map((x) => x && x.name).filter(Boolean).join(', ') : 'unspecified';
+    if (p && !isOwnerSession({ sessionId: p.session_id, cwd: p.cwd, claim: `hold:${h.since}` })) return `[agent-companion] A post-release hold is on since ${h.since || '?'} (release ${h.version || '?'}; flags: ${names}), so ${what} is refused. ${NON_OWNER_HOLD_TEXT}${holdWaitText(kindOf(p))}`;
     return `[agent-companion] A post-release hold is on since ${h.since || '?'} (release ${h.version || '?'}; flags: ${names}), so ${what} is refused. `
       + 'Tell the operator at once. Only the operator lifts it, by saying "clear hold"; do not try to lift it yourself. The lead may still answer the operator; leases already granted keep running.'
       + holdWaitText(kindOf(p));
@@ -1004,19 +1318,28 @@ export function holdDenyMessage(what = 'new work', p = null) {
 
 // ---- hold scope 'releases' ----
 // One notice per session while such a hold is on (a stamp file keyed by the hold's start). null for every later call.
-function scopedHoldNotice(h, sessionId, at) {
+const scopedHoldText = (h) => `[agent-companion] RELEASE HOLD since ${h.since}: ${h.reason}. Scope "releases" (option release_watch_hold_scope): only agent-companion release and install actions are refused (plugin install or update, plugin marketplace update, pushes or merges to release/* branches); all other work, agents and heavy jobs continue. Tell the operator once. Only the operator lifts it, by saying "clear hold".${holdNote()}`;
+// What the hold notice may say next for this session, decided and stamped under one lock (a stamp file keyed by the hold's start, both scopes):
+// 'first' (never shown), 'again' (a lead's dismissal or the operator's ack since: shown once more, as it adds a sentence), 'remind' (one short
+// reminder release_watch_reminder_hours after the last showing), or null. gate() runs only when something would be shown: it may refuse it (not this session's).
+function holdTurn(h, sessionId, at, variant, gate) {
   try {
-    const text = `[agent-companion] RELEASE HOLD since ${h.since}: ${h.reason}. Scope "releases" (option release_watch_hold_scope): only agent-companion release and install actions are refused (plugin install or update, plugin marketplace update, pushes or merges to release/* branches); all other work, agents and heavy jobs continue. Tell the operator once. Only the operator lifts it, by saying "clear hold".${holdNote()}`;
-    if (!sessionId) return text;
-    const shown = locked(paths().scopeNotice, () => {
+    return locked(paths().scopeNotice, () => {
       let f = readJson(paths().scopeNotice);
       if (!f || f.holdSince !== h.since) f = { holdSince: h.since, sessions: {} };
-      if (f.sessions[sessionId]) return true;
-      f.sessions[sessionId] = iso(at);
-      writeJson(paths().scopeNotice, f);
-      return false;
+      f.variants = f.variants || {}; f.reminded = f.reminded || {};
+      const seen = Date.parse(f.sessions[sessionId]);
+      let mode;
+      if (!(seen > 0)) mode = 'first';
+      else if (variant && f.variants[sessionId] !== variant) mode = 'again';
+      else if (!f.reminded[sessionId] && reminderDue(seen, at)) mode = 'remind';
+      else return null;
+      if (!gate()) return null;
+      if (mode === 'remind') f.reminded[sessionId] = iso(at);
+      else { f.sessions[sessionId] = iso(at); f.variants[sessionId] = variant || ''; delete f.reminded[sessionId]; }
+      writeJson(paths().scopeNotice, f); // a stamp that cannot be written means the notice may repeat; never a lost one
+      return mode;
     });
-    return shown === true ? null : text;
   } catch { return null; }
 }
 // A Bash/PowerShell command that releases or installs agent-companion: a plugin install/update, a marketplace update, a push to a release/*
@@ -1286,6 +1609,7 @@ export function releaseActionDeny(cmd, lookup = prHeadLookup, opts = {}) {
     const h = readHold() || {};
     const names = Array.isArray(h.flags) && h.flags.length ? h.flags.map((x) => x && x.name).filter(Boolean).join(', ') : 'unspecified';
     const why = kind === 'opaque' ? ' (part of it could not be parsed with confidence, so it is treated as a release command)' : kind === 'unverified' ? ' (the head branch of that PR could not be looked up in time, so it is treated as a release merge)' : '';
+    if (opts.cwd && !isOwnerSession({ sessionId: opts.sessionId, cwd: opts.cwd, claim: `hold:${h.since}` })) return `[agent-companion] A post-release hold is on since ${h.since || '?'} (release ${h.version || '?'}; flags: ${names}), so this agent-companion release or install command is refused${why}. All other work continues. ${NON_OWNER_HOLD_TEXT}`;
     return `[agent-companion] A post-release hold is on since ${h.since || '?'} (release ${h.version || '?'}; flags: ${names}), so this agent-companion release or install command is refused${why}. All other work continues. Tell the operator at once. Only the operator lifts it, by saying "clear hold"; do not try to lift it yourself.`;
   } catch { return null; }
 }

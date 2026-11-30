@@ -919,12 +919,20 @@ const isClass = (rules, id) => {
   return Boolean(c && ((c.box ?? 0) > 0 || Object.keys(c.resources ?? {}).length));
 };
 
+/** The `--class` ids of the queue wrappers in a command (`resource-queue.mjs run --class vitest-full ...`); none for `--resource`-only runs. */
+function queuedClasses(command) {
+  const ids = [];
+  for (const m of String(command).matchAll(/(?:resource-queue|ci-budget)(?:\.mjs)?['"]?\s+run\b[^\n]*?--class[ =]+['"]?([A-Za-z0-9._-]+)/g)) if (!ids.includes(m[1])) ids.push(m[1]);
+  return ids;
+}
+
 /**
  * What the gate does with a Bash command.
  *   mode: 'rewrite' | 'deny' | 'hint' | 'off'
  *   rewriteAllowed: false (or a function of the wrapped command returning false) when the
  *     permission mode or a permission rule makes a rewrite unsafe; rewrite mode then denies
- * Returns { action: 'none' | 'deny' | 'hint' | 'rewrite', classes, command?, text? }.
+ * Returns { action: 'none' | 'deny' | 'hint' | 'rewrite', classes, command?, text?, queued? }; `queued: true` (action 'none') = the command
+ * already runs through the queue wrapper, `classes` the wrapper's --class ids.
  * Never throws; any error is { action: 'none' }.
  */
 export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env = process.env, rewriteAllowed = true, exists, read, rulesInline = null, shell = 'bash', payload = null } = {}) {
@@ -937,7 +945,12 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     if (gateDisabledByEnv(env)) return none;
     if (shell === 'powershell' && /\$env:RESOURCE_QUEUE\s*=\s*['"]?0['"]?/i.test(command)) return none;
     const found = classifyCommand(command, { cwd, exists, read, shell });
-    if (!found.heavy.length) return none;
+    if (!found.heavy.length) {
+      // A command that already runs through the queue wrapper passes untouched; say so, so the hook can write a `queued` row
+      // (in deny mode this is the only trace that a denial was followed by a queue-wrapped retry).
+      if (found.passed.includes('wrapped')) return { action: 'none', classes: queuedClasses(command), queued: true };
+      return none;
+    }
     const loaded = rulesInline ? { rules: rulesInline, claudeHome: rulesInline.claudeHome ?? '' } : await loadRulesSafe(env);
     if (!loaded) return none;
     const { rules } = loaded;

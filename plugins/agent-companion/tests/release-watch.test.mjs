@@ -14,7 +14,7 @@ const T = Date.parse('2026-03-01T10:00:00Z');
 process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_SCOPE = 'all'; // these tests cover the all-calls hold (0.31.75: the default scope is releases)
 
 let tmp; let state; let claude;
-const env = () => ({ ...process.env, AGENT_COMPANION_DESKTOP_SESSIONS_DIR: join(tmp, 'desk'), CLAUDE_CONFIG_DIR: claude, AGENT_COMPANION_STATE_DIR: state, AGENT_COMPANION_FAKE_NOW: '', CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_MINUTES: '', CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_SCOPE: 'all' });
+const env = () => ({ ...process.env, AGENT_COMPANION_DESKTOP_SESSIONS_DIR: join(tmp, 'desk'), CLAUDE_CONFIG_DIR: claude, AGENT_COMPANION_STATE_DIR: state, AGENT_COMPANION_FAKE_NOW: '', CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_MINUTES: '', CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_SCOPE: 'all', CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_OWNER_PROJECT: '*' });
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), 'rw-'));
   state = join(tmp, 'ac'); claude = join(tmp, 'claude');
@@ -105,6 +105,8 @@ function metrics(over = {}) {
 const rich = () => { const m = metrics(); m.workers.since.n = 60; m.workers.since.finished = 60; m.bash.since.n = 600; return m; };
 const names = (m) => W.evaluate(m).flags.map((f) => f.name);
 const t = (since, base, ps, pb) => ({ since, base, per100spawns: { since: ps, base: pb } });
+// 0.31.85 queue-denied telemetry: `denied` of `decisions` resource-gate calls in the window, against a baseline of 10 denied of 40 (25%).
+const gt = (denied, decisions, bd = 10, bdec = 40) => ({ 'gate:denied': t(denied, bd, 0, 0), 'gate:rewritten': t(decisions - denied, bdec - bd, 0, 0) });
 
 test('evaluate: a quiet release flags nothing', () => assert.deepEqual(names(metrics()), []));
 test('evaluate: worker guard over 2x its pooled rate (n>=10), new guard (>=3), lead guard per hour', () => {
@@ -115,7 +117,7 @@ test('evaluate: worker guard over 2x its pooled rate (n>=10), new guard (>=3), l
 });
 test('evaluate: spawn rewrites, queue, context, status, bash, api, runaway, bleed', () => {
   assert.ok(names(metrics({ telemetry: { 'denial:fit/deny': t(4, 1, 4, 0.1) } })).includes('spawn-rewrites'));
-  assert.ok(names(metrics({ telemetry: { 'gate:denied': t(25, 40, 25, 6) } })).includes('queue-denied'));
+  assert.ok(names(metrics({ telemetry: gt(25, 40) })).includes('queue-denied'));
   assert.ok(names(metrics({ queueClears: { since: 31, base: 5, perHour: { since: 3.6, base: 0.06 } } })).includes('queue-clears'));
   assert.ok(names(metrics({ telemetry: { 'handoff:hard/deny': t(3, 0, 3, 0) } })).includes('handoff-hard-deny'));
   const m = metrics(); m.workers.since = { ...m.workers.since, over150kPct: 8, noStatusPct: 20, partialPct: 40, blockedPct: 15, hookErrorWorkersPct: 60, apiErrorWorkers: 3, apiNonUsageWorkers: 4, unitsPerWorker: { mean: 2, p50: 1, p90: 4 } }; // 0.31.84: 2 of 40 workers against the 1% floor is p=0.06, no longer a flag (see release-watch-stats.test.mjs); 4 of 40 is p=0.0006
@@ -292,14 +294,14 @@ test('flag line during a hold names flags raised later, and is unchanged without
 function hook(name, payload) {
   return spawnSync(process.execPath, [join(ROOT, 'hooks', name)], { input: JSON.stringify(payload), env: { ...env(), AC_ATTENDED: '1' }, encoding: 'utf8', windowsHide: true, cwd: tmp });
 }
-test('hooks: lead sees the line on every prompt, a subagent never does, a prompt acks', () => {
+test('hooks: lead sees the line on its first prompt only, a subagent never does, a prompt acks', () => {
   S.openFlag({ version: '9', flags: flag, at: Date.now() });
   const sub = hook('runaway-notice.mjs', { hook_event_name: 'UserPromptSubmit', session_id: 's', agent_id: 'a1', prompt: 'x', cwd: tmp });
   assert.equal(sub.stdout, '');
   const lead = hook('runaway-notice.mjs', { hook_event_name: 'UserPromptSubmit', session_id: 's', prompt: 'hello', cwd: tmp });
   assert.match(lead.stdout, /RELEASE WATCH 9/);
   const plain = hook('runaway-notice.mjs', { hook_event_name: 'UserPromptSubmit', session_id: 's', prompt: 'again', cwd: tmp });
-  assert.match(plain.stdout, /RELEASE WATCH/, 'a prompt with no human origin proof no longer acks');
+  assert.doesNotMatch(plain.stdout, /RELEASE WATCH/, 'shown once per session (0.31.85)');
   const after = hook('runaway-notice.mjs', { hook_event_name: 'UserPromptSubmit', session_id: 's', prompt: 'ack', origin: { kind: 'human' }, cwd: tmp });
   assert.doesNotMatch(after.stdout, /RELEASE WATCH/, 'answered by the typed prompt');
 });
@@ -345,7 +347,7 @@ test('delivery: a later prompt of the same session shows the shrinking countdown
   S.openFlag({ version: '7.7.7', flags: [{ name: 'queue-clears', value: 3, level: 3, detail: 'x' }], at: T });
   hookAt(['--watch'], { session_id: 'lead-a', prompt: 'one' }, T + HOUR);
   const later = ctxOf(hookAt(['--watch'], { session_id: 'lead-a', prompt: 'ack' }, T + HOUR + 10 * 60e3));
-  assert.match(later, /Hold countdown: 20 min left/);
+  assert.equal(later, '', 'shown once per session (0.31.85): no repeat of the countdown on a later prompt');
   assert.equal(S.readFlag().notifiedAt, iso(T + HOUR)); assert.equal(S.readFlag().ackedAt, null);
   // a flag that is new, or has more than doubled, is a new notification: unseen again until a session shows it
   S.openFlag({ version: '7.7.7', flags: [{ name: 'another-flag', value: 2, level: 2 }], at: T + 2 * HOUR });
@@ -363,7 +365,7 @@ test('hook modes: --watch prints the flag line and leaves queued notices alone; 
   const nw = ctxOf(hookAt(['--no-watch'], { session_id: 'lead-m', prompt: 'p2' }, T + HOUR));
   assert.match(nw, /invented queued notice/); assert.doesNotMatch(nw, /RELEASE WATCH/);
   assert.equal(ctxOf(hookAt(['--no-watch'], { session_id: 'lead-m', prompt: 'p3' }, T + HOUR)), '', 'drained once');
-  const both = ctxOf(hookAt([], { session_id: 'lead-m', prompt: 'p4' }, T + HOUR));
+  const both = ctxOf(hookAt([], { session_id: 'lead-m4', prompt: 'p4' }, T + HOUR));
   assert.match(both, /RELEASE WATCH 7\.7\.7/, 'no argument still runs the release watch');
   // --no-watch never shows the flag, so it never starts the countdown
   S.clear({ at: T + 2 * HOUR });
@@ -786,10 +788,10 @@ test('low-sample-inconclusive', () => {
 });
 
 test('queue-denied-relative', () => {
-  const q = (denied) => W.evaluate(metrics({ spawns: { since: 40, base: 700, perHour: { since: 4, base: 10 } }, telemetry: { 'gate:denied': t(denied, 42, denied * 2.5, 6) } })).metrics.find((x) => x.name === 'queue-denied');
-  const ok = q(8);
-  assert.equal(ok.value, 20); assert.equal(ok.limit, 20); assert.equal(ok.status, 'ok');
-  assert.equal(q(9).status, 'flag');
+  const q = (denied) => W.evaluate(metrics({ spawns: { since: 40, base: 700, perHour: { since: 4, base: 10 } }, telemetry: gt(denied, 40) })).metrics.find((x) => x.name === 'queue-denied');
+  const ok = q(20);
+  assert.equal(ok.value, 50); assert.equal(ok.limit, 50); assert.equal(ok.status, 'ok'); assert.equal(ok.unit, '%');
+  assert.equal(q(21).status, 'flag');
 });
 
 test('refusals-split', () => {
@@ -834,7 +836,7 @@ test('inconclusive-rolls', () => {
 });
 
 test('status-lines', () => {
-  W.tick({ at: T + HOUR, installed: installed(), run: () => metrics({ telemetry: { 'gate:denied': t(25, 40, 25, 6) } }), holdMinutes: 30 });
+  W.tick({ at: T + HOUR, installed: installed(), run: () => metrics({ telemetry: gt(25, 40) }), holdMinutes: 30 });
   W.tick({ at: T + 2 * HOUR, installed: installed(), run: () => metrics({ spawns: { since: 2, base: 700, perHour: { since: 0.5, base: 10 } } }), holdMinutes: 30 });
   const out = W.status(T + 2 * HOUR + 1000);
   assert.match(out, /FLAG/); assert.match(out, /INCONCLUSIVE/);
@@ -855,7 +857,7 @@ const none = () => null;
 const instV = (version, at) => ({ plugins: { 'agent-companion@x': [{ version, lastUpdated: iso(at) }] } });
 const runFile = () => JSON.parse(readFileSync(file('release-watch-run.json'), 'utf8'));
 const allRows = () => S.readRows();
-const flagged = () => metrics({ telemetry: { 'gate:denied': t(25, 40, 25, 6) } });
+const flagged = () => metrics({ telemetry: gt(25, 40) });
 
 test('migrate-v1: a run file from before v2 becomes a one-release chain and keeps its done checks', () => {
   const old = { version: '1.2.3', T, due: W.CHECK_HOURS.map((h) => T + h * HOUR), done: [0], lastAt: T + HOUR, lastConclusiveAt: T + HOUR, closed: false };
@@ -1021,8 +1023,8 @@ test('finish-open-flag-at-cap: an unanswered open flag blocks the finish to the 
   assert.match(text, /unanswered flag was still open at the cap/);
 });
 
-// A standing-health stub: 2116 spawns and 127 queue denials in the week is 6.0 per 100, over the ceiling of 5.
-const standingStub = (over = {}) => () => metrics({ spawns: { since: 2116, base: 8000, perHour: { since: 12.6, base: 7 } }, telemetry: { 'gate:denied': t(127, 400, 6, 5) }, activeDays: { since: 7, base: 28 }, ...over });
+// A standing-health stub: 2116 spawns and 280 queue denials of 400 gate decisions in the week is 70%, over the ceiling of 50.
+const standingStub = (over = {}) => () => metrics({ spawns: { since: 2116, base: 8000, perHour: { since: 12.6, base: 7 } }, telemetry: gt(280, 400, 100, 400), activeDays: { since: 7, base: 28 }, ...over });
 const standingRows = () => allRows().filter((x) => x.event === 'standing');
 
 test('standing-ceiling: a metric over its fixed ceiling is a finding; it is only reported and never touches the flag, the hold or the chain', () => {
@@ -1030,7 +1032,7 @@ test('standing-ceiling: a metric over its fixed ceiling is a finding; it is only
   assert.equal(r.standing, 'findings');
   const st = JSON.parse(readFileSync(file('release-watch-standing.json'), 'utf8'));
   const q = st.findings.find((x) => x.name === 'queue-denied');
-  assert.ok(q); assert.equal(q.kind, 'ceiling'); assert.equal(q.value, 6); assert.equal(q.ceiling, 5);
+  assert.ok(q); assert.equal(q.kind, 'ceiling'); assert.equal(q.value, 70); assert.equal(q.ceiling, 50);
   assert.equal(st.shownOn, null);
   assert.equal(standingRows().length, 1); assert.equal(standingRows()[0].findings[0].name, 'queue-denied');
   assert.equal(existsSync(file('release-watch-flag.json')), false, 'no flag');
@@ -1713,7 +1715,7 @@ const holdAfter = (flags) => { S.openFlag({ version: '1', flags, at: T, check: '
 test('floor: a flag below 8 events or 30 samples notifies but never holds; at the floor it holds', () => {
   assert.equal(holdAfter([{ name: 'spawn-rewrites', value: 11, events: 4, n: 34 }]), null, '4 events over 34 spawns: no hold');
   assert.equal(S.flagIsOpen(), true, 'the flag is still open and shown');
-  assert.match(S.flagLine({ at: T + 60e3, sessionId: 's1' }) || '', /below the hold floor/);
+  assert.match(S.flagLine({ at: T + 60e3, sessionId: 's9' }) || '', /below the hold floor/);
   assert.equal(S.isHoldActive(), false);
 });
 test('floor: n under 30 never holds; exactly at the floor holds', () => {
