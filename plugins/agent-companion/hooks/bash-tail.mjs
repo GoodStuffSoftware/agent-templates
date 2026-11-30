@@ -46,8 +46,8 @@
 // `result` rows (written by the wrapper itself when the command finishes:
 // exit code, lines, bytes, characters returned). `skipped` rows only for a
 // command that WAS a known runner and was left alone, with the reason.
-// The gate writes telemetry/resource-gate.jsonl (denied | hinted | rewritten |
-// fallback rows: class, mode, command length; never the command text). The worktree-remove
+// The gate writes telemetry/resource-gate.jsonl (denied | hinted | rewritten | queued |
+// fallback rows; `queued` = the command already runs through the queue wrapper, e.g. a retry after a denial: class, mode, command length; never the command text). The worktree-remove
 // step writes `worktree-remove-denied` and `worktree-remove-rewritten` rows to the same stream
 // (tool, command_chars, count; no mode or classes).
 
@@ -213,6 +213,7 @@ try {
         // wrapped command.
         rewriteAllowed: (wrapped) => permOk && !permissionHit(p, origCommand ?? input.command) && !permissionHit(p, input.command) && !permissionHit(p, wrapped),
       });
+      if (d.queued) gateRow(p, { event: 'queued', mode, classes: d.classes, tool: p.tool_name, command_chars: input.command.length, run_in_background: Boolean(input.run_in_background) });
       if (d.action === 'deny') {
         gateRow(p, { event: 'denied', mode, classes: d.classes, tool: p.tool_name, command_chars: input.command.length });
         // The reason carries the wrapped command (tests/resource-gate.test.mjs), so it can be as large as the command.

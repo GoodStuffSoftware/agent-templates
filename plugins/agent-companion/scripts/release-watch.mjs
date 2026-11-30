@@ -372,22 +372,24 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       out.bashExit = { since: { n: f.since + o.since, failPct: per(f.since, f.since + o.since) }, base: { n: f.base + o.base, failPct: per(f.base, f.base + o.base) } };
     }
     {
-      // Resource-gate decisions (0.31.85): bash-tail writes `denied`, `rewritten` and `hinted` for the gate; other events in that file belong to other guards
-      // (worktree-remove-denied, node-switch-rewritten, ...) and are not the gate. The rate is denied over all gate decisions. A denial followed by a
-      // `rewritten` row of the same session and command class within 5 minutes was handled (the deny text hands over the queue-wrapped command): it stays
-      // in the decisions, not in the denied count.
+      // Resource-gate decisions (0.31.85): bash-tail writes `denied`, `rewritten`, `hinted` and `queued` for the gate; other events in that file belong to other
+      // guards (worktree-remove-denied, node-switch-rewritten, ...) and are not the gate. The rate is denied over all gate decisions. A denial followed by a
+      // `rewritten` row (rewrite mode) or a `queued` row (any mode: the retry through the queue wrapper, the only trace in the default deny mode) of the same
+      // session and command class within 5 minutes was handled (the deny text hands over the queue-wrapped command): it stays in the decisions, not in the
+      // denied count. A wrapper names one class, a denial may name several, so the classes match when they share one (or both name none).
       const q = { since: { denied: 0, handled: 0, decisions: 0, cdPrefix: 0 }, base: { denied: 0, handled: 0, decisions: 0, cdPrefix: 0 } };
       const gRows = rd('resource-gate');
-      const gKey = (r) => `${r.session_id || ''}|${[].concat(r.classes || []).map(String).sort().join(',')}`;
-      const rewrites = {};
-      for (const r of gRows) if (r.event === 'rewritten') (rewrites[gKey(r)] ??= []).push(ts(r));
+      const gClasses = (r) => [].concat(r.classes || []).map(String);
+      const handledRows = {};
+      for (const r of gRows) if (GATE_HANDLED_EVENTS.has(r.event)) (handledRows[r.session_id || ''] ??= []).push({ t: ts(r), cl: gClasses(r) });
+      const sameClass = (a, b) => (!a.length && !b.length) || a.some((c) => b.includes(c));
       for (const r of gRows) {
         if (!GATE_DECISION_EVENTS.has(r.event)) continue;
         const w = win(r, vf); if (!w) continue;
         q[w].decisions++;
         if (r.event !== 'denied') continue;
-        const t = ts(r);
-        if ((rewrites[gKey(r)] || []).some((x) => x > t && x - t <= GATE_HANDLED_MS)) { q[w].handled++; continue; }
+        const t = ts(r); const cl = gClasses(r);
+        if ((handledRows[r.session_id || ''] || []).some((x) => x.t > t && x.t - t <= GATE_HANDLED_MS && sameClass(cl, x.cl))) { q[w].handled++; continue; }
         q[w].denied++; if (r.reason === 'cd-prefix' || /changes directory after its first step/.test(String(r.reason || r.detail || ''))) q[w].cdPrefix++;
       }
       out.queueDenied = q;
@@ -501,7 +503,10 @@ export function floors(opts = {}) {
 // for release_watch_new_metric_days after that date. (Guard deny keys date themselves from the denial log, in analyze; hook-signature keys never get grace.)
 // queue-denied (0.31.85) changed its unit from per 100 spawns to the share of resource-gate decisions denied: report-only for the same days, so a stored per-spawn level is never judged against it.
 export const METRIC_FIRST_SEEN = { 'hook-timeout-share': Date.parse('2026-11-30T00:00:00Z'), 'queue-denied': Date.parse('2026-11-30T00:00:00Z') };
-const GATE_DECISION_EVENTS = new Set(['denied', 'rewritten', 'hinted']);
+// `queued`: a command that already ran through the queue wrapper (bash-tail writes it in every gate mode; in the default deny mode it is the only
+// trace of a denied command's retry, since only rewrite mode writes `rewritten`). A decision, and the handled signal for an earlier denial.
+const GATE_DECISION_EVENTS = new Set(['denied', 'rewritten', 'hinted', 'queued']);
+const GATE_HANDLED_EVENTS = new Set(['rewritten', 'queued']);
 const GATE_HANDLED_MS = 5 * 60e3;
 const DAY_MS = 24 * HOUR;
 
@@ -625,11 +630,11 @@ export function evaluate(m, opts = {}) {
     per100(c, TH.rewriteMinEv, 'spawn-rewrites', TH.rewritePer100, `${c} ${ra ? 'agents refused or rewritten' : 'rewrites/denials'} per ${sp.since} spawns`, cb);
   }
   {
-    // 0.31.85: the share of resource-gate decisions (denied, rewritten, hinted) that were denials not followed by a queue-wrapped retry; not per spawn, not the
+    // 0.31.85: the share of resource-gate decisions (denied, rewritten, hinted, queued) that were denials not followed by a queue-wrapped retry; not per spawn, not the
     // other guards' `*-denied` events. An analysis without the decision counts (stored before 0.31.85) falls back to the gate telemetry, handled denials unknown.
     const qd = m.queueDenied;
     const g = qd && qd.since && qd.since.decisions != null ? qd
-      : { since: { denied: sumTel(/^gate:denied$/), handled: 0, decisions: sumTel(/^gate:(denied|rewritten|hinted)$/), cdPrefix: qd && qd.since ? qd.since.cdPrefix : 0 }, base: { denied: sumTelBase(/^gate:denied$/), decisions: sumTelBase(/^gate:(denied|rewritten|hinted)$/) } };
+      : { since: { denied: sumTel(/^gate:denied$/), handled: 0, decisions: sumTel(/^gate:(denied|rewritten|hinted|queued)$/), cdPrefix: qd && qd.since ? qd.since.cdPrefix : 0 }, base: { denied: sumTelBase(/^gate:denied$/), decisions: sumTelBase(/^gate:(denied|rewritten|hinted|queued)$/) } };
     const gs = g.since; const gb = g.base || {};
     const vs = per(gs.denied, gs.decisions); const vb = per(gb.denied, gb.decisions);
     const lim = Math.max(TH.gateDeniedPct, Math.min(95, TH.guardFactor * (vb || 0)));
@@ -900,7 +905,8 @@ export function standing({ at = S.now(), run = analyze } = {}) {
     const qd = evaluate(m).metrics.find((x) => x.name === 'queue-denied');
     let usage = null; try { usage = usageOf(m); } catch { /* no usage block */ }
     const rows = [
-      { name: 'queue-denied', value: qd && qd.value, ok: qd && qd.events >= STANDING_MIN_EV, events: qd ? qd.events : 0, prior: qd && qd.base, priorEvents: m.queueDenied && m.queueDenied.base && m.queueDenied.base.denied != null ? m.queueDenied.base.denied : 0, unit: '% of gate decisions', detail: qd && qd.detail },
+      // newUntil: evaluate's new-metric grace (METRIC_FIRST_SEEN); the unit changed in 0.31.85, so the standing look reports but does not judge it meanwhile.
+      { name: 'queue-denied', grace: Boolean(qd && qd.newUntil) || (METRIC_FIRST_SEEN['queue-denied'] > Date.parse(m.T) - floors().newMetricDays * DAY_MS), value: qd && qd.value, ok: qd && qd.events >= STANDING_MIN_EV, events: qd ? qd.events : 0, prior: qd && qd.base, priorEvents: m.queueDenied && m.queueDenied.base && m.queueDenied.base.denied != null ? m.queueDenied.base.denied : 0, unit: '% of gate decisions', detail: qd && qd.detail },
       { name: 'worker-bash-fail', value: bs.realFailPct, ok: bs.realFails >= 50, events: bs.realFails || 0, prior: bb.realFailPct, priorEvents: bb.realFails || 0, unit: '%' },
       { name: 'harness-refusals', value: bs.refusalPer100, ok: bs.refusals >= 50, events: bs.refusals || 0, prior: bb.refusalPer100, priorEvents: bb.refusals || 0, unit: '/100 bash' },
       { name: 'hook-error-share', value: ws.hookErrorWorkersPct, ok: ws.n >= 30, events: cnt(ws.hookErrorWorkersPct, ws.n), prior: wb.hookErrorWorkersPct, priorEvents: cnt(wb.hookErrorWorkersPct, wb.n), unit: '%' },
@@ -912,7 +918,7 @@ export function standing({ at = S.now(), run = analyze } = {}) {
     const shortHistory = !(m.activeDays && m.activeDays.base >= STANDING_HISTORY_DAYS);
     const findings = [];
     for (const r of rows) {
-      if (typeof r.value !== 'number') continue;
+      if (typeof r.value !== 'number' || r.grace) continue;
       const ceiling = STANDING_CEILINGS[r.name];
       if (r.ok && r.value > ceiling) findings.push({ name: r.name, kind: 'ceiling', value: r.value, ceiling, events: r.events, unit: r.unit, ...(r.detail ? { detail: r.detail } : {}) });
       else if (!shortHistory && r.events >= STANDING_MIN_EV && r.priorEvents >= STANDING_MIN_EV && typeof r.prior === 'number' && r.prior > 0 && r.value > STANDING_TREND * r.prior) {
