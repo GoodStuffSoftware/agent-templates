@@ -846,6 +846,12 @@
       "description": "On by default. A `git worktree remove` of a tree that holds a Windows junction or a directory symlink (a shared node_modules, for instance) is rewritten to scripts/worktree-remove-safe.mjs, which removes each link as a link first, because git follows a junction and empties its target. A PowerShell command is denied with the rewritten command in the text unless resource_gate_powershell_rewrite is true. Not seen: bash -c, xargs, aliases and a prefix that takes a value (sudo -u user git). Off = the command runs exactly as written.",
       "default": true
     },
+    "node_switch_command": {
+      "type": "string",
+      "title": "Safe node version switch command",
+      "description": "Default empty = off. On nvm for Windows, `nvm use` removes the node link and then waits on a UAC prompt, and every hook that runs bare `node` fails to start meanwhile (a failed start is non-blocking, so every guard is silently absent). Set this to the command that switches versions safely, with {version} where the version goes (for example a script that swaps the link without a gap). Each `nvm use <version>` (program nvm or nvm.exe; version 24, 24.1, 26.13.1, v26.13.1 or lts) in a Bash or PowerShell command, alone or as one segment of a ; && or || chain, is then replaced by it, silently (no note), by the bash-tail.mjs hook; the other segments stay. `nvm use` with no version, `nvm list`, `nvm install` and every other nvm command pass through. A deny or ask permission rule that could match leaves the command alone. Not seen: bash -c \"nvm use 24\", $(nvm use 24), aliases. Needs the {version} placeholder, else nothing is rewritten. The PowerShell tool is assumed to honour a PreToolUse updatedInput (the hooks docs do not say). Telemetry: node-switch-rewritten rows in telemetry/resource-gate.jsonl.",
+      "default": ""
+    },
     "wait_loop_cap_minutes": {
       "type": "number",
       "title": "Wait-loop cap (minutes)",

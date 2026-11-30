@@ -9,6 +9,8 @@
 //      a denial carrying the rewritten command unless resource_gate_powershell_rewrite.
 //      A line it cannot rewrite cleanly is denied. Option worktree_remove_safe (default
 //      true). Not seen: `bash -c "..."`, `xargs git worktree remove`, aliases and functions.
+//   0-nvm. `nvm use <version>` (hooks/lib/node-switch.mjs): each such segment is replaced in place, silently, by
+//      the command in option node_switch_command ({version} placeholder; default empty = off), in both tools.
 //   0b. wait-loop cap (hooks/lib/wait-cap.mjs): a background command's unbounded `until/while ... sleep`
 //      loop gets a $SECONDS deadline (option wait_loop_cap_minutes, default 60, 0 = off).
 //   1. resource gate (hooks/lib/resource-gate.mjs): a heavy command (full test
@@ -56,6 +58,7 @@ import {
 } from './lib/bash-tail.mjs';
 import { diffCapTarget, diffCapWrap } from './lib/diff-cap.mjs';
 import { worktreeRemoveDecision } from './lib/worktree-remove.mjs';
+import { nodeSwitchRewrite } from './lib/node-switch.mjs';
 import { waitCapRewrite, WAIT_REWRITE_NOTE } from './lib/wait-cap.mjs';
 import { tailWaitApplies, tailRewritesWait, tailStampKey, windowMinutesOpt, permissionHit } from './lib/worker-wait-rewrite.mjs';
 import { readStamp, writeStamp } from './lib/subagent-context.mjs';
@@ -129,6 +132,23 @@ try {
         // still gets both rewrites (a heavy command next to the remove is queued or denied as usual).
         origCommand = input.command;
         input = { ...input, command: w.command };
+      }
+    }
+  } catch { /* fails open: the command runs as written */ }
+
+  // ---- step 0-nvm: `nvm use <version>` to a safe switch command (hooks/lib/node-switch.mjs) ---------
+  // On nvm for Windows `nvm use` removes the node link and then waits on a UAC prompt, and every hook that runs bare
+  // `node` fails to start meanwhile. With option node_switch_command set (default empty = off; {version} marks the
+  // version) each `nvm use <version>` segment is replaced in place, in both tools, silently (no note). A deny or ask
+  // rule that could match the original or the rewrite leaves the command alone. Steps 1 and 2 see the rewritten text.
+  try {
+    const tpl = String(opt('node_switch_command', '') ?? '');
+    if (tpl && /nvm/i.test(input.command)) {
+      const r = nodeSwitchRewrite(input.command, tpl);
+      if (r && !permissionHit(p, origCommand ?? input.command) && !permissionHit(p, input.command) && !permissionHit(p, r.command)) {
+        gateRow(p, { event: 'node-switch-rewritten', tool: p.tool_name, command_chars: input.command.length, count: r.count });
+        origCommand = origCommand ?? input.command;
+        input = { ...input, command: r.command };
       }
     }
   } catch { /* fails open: the command runs as written */ }
