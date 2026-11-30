@@ -967,7 +967,7 @@ const pruneNotices = (f) => {
   cap(f.legacyDone, 500); cap(f.ownerSeen, 200); cap(f.fallback, 60);
 };
 // fn(file) mutates the notices file and returns { dirty, value }; written under the lock only when dirty (or on the very first run, which stamps firstRunAt).
-// A write that fails returns null: the caller then shows nothing it could not record.
+// A write that fails returns null. Callers fail open: flagLine still shows the notice when its record fails (a lost record costs only the later withdrawal line, never the notice).
 const withNotices = (at, fn) => {
   try {
     return locked(paths().notices, () => {
@@ -998,8 +998,11 @@ export function recordShown(kind, key, sessionId, { label = '', version = null, 
 }
 
 const whoText = (by) => (by === 'operator' || by === 'prompt' ? 'the operator' : by === 'lead' || by === 'dismiss' ? 'a lead' : null);
-// How a recorded notice ended, or null while it is still open. { at, by, how, typedBy? }
+// A file that exists but cannot be read or parsed (a reader caught the tmp+rename on Windows, a half-written or corrupt file) is UNKNOWN, not gone.
+const unreadable = (file) => { try { return existsSync(file) && readJson(file) === null; } catch { return true; } };
+// How a recorded notice ended, or null while it is still open or cannot be told this turn (unreadable flag or hold file). { at, by, how, typedBy? }
 function resolutionOf(r, sid, at, getRows) {
+  if (unreadable(r.kind === 'hold' ? paths().hold : paths().flag)) return null;
   if (r.kind === 'hold') {
     if (isHoldActive()) { const h = readHold(); if (h && h.since === r.key) return null; }
     const k = Date.parse(r.key) || 0;
@@ -1024,11 +1027,12 @@ function resolutionOf(r, sid, at, getRows) {
   }
   return hit || { at: iso(at), by: null, how: 'closed' };
 }
-const withdrawalText = (items) => {
+const withdrawalText = (items, holdOn = false) => {
   const parts = items.map(({ r, res }) => {
     const tail = `${res.at}${res.by ? ` by ${res.by}` : ''}${res.how ? ` (${res.how})` : ''}`;
     return r.kind === 'hold' ? `the post-release hold (since ${r.key}) was lifted at ${tail}` : `the release-watch flag ${r.label || ''} (release ${r.version || '?'}) was closed at ${tail}`;
   });
+  if (holdOn) return `[agent-companion] Release watch: ${parts.join('; ')}. That one is resolved: drop any pending ask to the operator about it ("ack"), remove it from your recap and your next-step box, and do not relay it again. This does not touch the post-release hold that is still on: its notice stands, keep telling the operator about it, and only the operator's "clear hold" lifts it. This is said once.`;
   return `[agent-companion] Release watch: ${parts.join('; ')}. It is resolved: drop any pending ask to the operator about it ("ack", "clear hold"), remove it from your recap and your next-step box, and do not relay it again. This is said once.`;
 };
 const sessionStartMs = (transcriptPath) => {
@@ -1057,6 +1061,7 @@ function legacySweep(n, sid, transcriptPath, at, getRows) {
   if (!(hours > 0) || n.legacyDone[sid]) return { value: null };
   const first = Date.parse(n.firstRunAt);
   if (!(first > 0) || at - first > hours * HOUR_MS) return { value: null };
+  if (unreadable(paths().flag) || unreadable(paths().hold)) return { value: null }; // cannot tell what is open: not marked, asked again later
   const f = readFlag();
   if (isHoldActive() || (flagIsOpen(f) && !f.ackedAt)) return { value: null }; // something is open: not marked, asked again later
   n.legacyDone[sid] = iso(at);
@@ -1082,7 +1087,7 @@ export function withdrawalLine({ sessionId, transcriptPath = null, at = now(), s
       if (!due.length) return legacySweep(n, sid, transcriptPath, at, getRows);
       for (const d of due) { d.r.withdrawn = d.r.withdrawn || {}; d.r.withdrawn[sid] = iso(at); }
       const told = due.filter((d) => !(d.res.typedBy && d.res.typedBy === sid)); // the session that typed the ack knows
-      return { dirty: true, value: told.length && !silent ? withdrawalText(told) : null };
+      return { dirty: true, value: told.length && !silent ? withdrawalText(told, isHoldActive()) : null };
     });
   } catch { return null; }
 }
@@ -1147,15 +1152,18 @@ export function isOwnerProject(cwd) {
     return name ? holdsOwnPlugin(root || resolvePath(String(cwd)), name) : true;
   } catch { return true; }
 }
-// An owner session: its project is an owner project, it is the live installer, or it claimed a fallback notice (those sessions relay it too).
-export function isOwnerSession({ sessionId = null, cwd = null, at = now() } = {}) {
+// An owner session: its project is an owner project, it is the live installer, or it claimed THIS fallback notice (claim = 'flag:<openedAt>' or
+// 'hold:<since>'; a claim from an earlier flag or hold confers nothing, and with no claim named the fallback never counts).
+export function isOwnerSession({ sessionId = null, cwd = null, at = now(), claim = null } = {}) {
   try {
     if (cwd == null || cwd === '') return true;
     if (isOwnerProject(cwd)) return true;
     if (!sessionId) return false;
     const o = releaseOwner(at);
     if (o && o.session === sessionId) return true;
-    return Object.values(readNoticeFile().fallback).some((c) => c && c.session === sessionId);
+    if (!claim) return false;
+    const c = readNoticeFile().fallback[claim];
+    return !!(c && c.session === sessionId);
   } catch { return true; }
 }
 const OWNER_SEEN_THROTTLE_MS = 60e3;
@@ -1176,10 +1184,10 @@ export function noteOwnerSeen(sessionId, cwd, at = now()) {
 export function mayNotify(kind, key, sessionId, cwd, at = now()) {
   try {
     if (!sessionId || cwd == null || cwd === '') return true;
-    if (isOwnerSession({ sessionId, cwd, at })) return true;
+    const k = `${kind}:${key}`;
+    if (isOwnerSession({ sessionId, cwd, at, claim: k })) return true;
     const hours = optNum('release_watch_owner_idle_hours', 2);
     if (!(hours > 0)) return false;
-    const k = `${kind}:${key}`;
     return withNotices(at, (f) => {
       const c = f.fallback[k];
       if (c && c.session) return { value: c.session === sessionId };
@@ -1234,7 +1242,7 @@ function dismissalNotice(f, sessionId, at, gate = () => true) {
 // only to an owner (mayNotify), and never on an event turn (eventTurn: the harness started the turn itself). Without a sessionId (status, scripts): the full text, ungated.
 export function flagLine({ at = now(), sessionId = null, cwd = null, eventTurn = false } = {}) {
   try {
-    if (sessionId && cwd) noteOwnerSeen(sessionId, cwd, at);
+    if (sessionId && cwd && !eventTurn) noteOwnerSeen(sessionId, cwd, at); // only a turn somebody typed: task results, peer messages and timers say nothing about the owner being at the keyboard
     if (isHoldActive()) {
       const h = readHold();
       if (sessionId) {
@@ -1276,7 +1284,14 @@ export function flagLine({ at = now(), sessionId = null, cwd = null, eventTurn =
       }
     }
     if (remind) {
-      writeJson(paths().flag, { ...f, remindedTo: { ...(f.remindedTo || {}), [sessionId]: iso(at) } });
+      // Re-read under the flag's lock: an ack, a dismissal or another session's stamp that landed since must not be overwritten (and an answered flag gets no reminder).
+      const still = locked(paths().flag, () => {
+        const cur = readFlag();
+        if (!cur || cur.openedAt !== f.openedAt || !flagIsOpen(cur) || cur.ackedAt) return false;
+        writeJson(paths().flag, { ...cur, remindedTo: { ...(cur.remindedTo || {}), [sessionId]: iso(at) } });
+        return true;
+      });
+      if (still === false) return null;
       return `[agent-companion] RELEASE WATCH ${f.version || ''} reminder: the flag ${names} (opened ${f.openedAt}) is still open and unanswered. If you have not told the operator, push-notify them now and relay their answer. ${when}Only the operator's words answer it ("ack", "keep it", "no rollback" at the start of the reply).`;
     }
     if (sessionId) recordShown('flag', f.openedAt, sessionId, { label: f.flags.map((x) => x.name).join(', '), version: f.version ?? null, at });
@@ -1294,7 +1309,7 @@ export function holdDenyMessage(what = 'new work', p = null) {
     noteHeld(p);
     const h = readHold() || {};
     const names = Array.isArray(h.flags) && h.flags.length ? h.flags.map((x) => x && x.name).filter(Boolean).join(', ') : 'unspecified';
-    if (p && !isOwnerSession({ sessionId: p.session_id, cwd: p.cwd })) return `[agent-companion] A post-release hold is on since ${h.since || '?'} (release ${h.version || '?'}; flags: ${names}), so ${what} is refused. ${NON_OWNER_HOLD_TEXT}${holdWaitText(kindOf(p))}`;
+    if (p && !isOwnerSession({ sessionId: p.session_id, cwd: p.cwd, claim: `hold:${h.since}` })) return `[agent-companion] A post-release hold is on since ${h.since || '?'} (release ${h.version || '?'}; flags: ${names}), so ${what} is refused. ${NON_OWNER_HOLD_TEXT}${holdWaitText(kindOf(p))}`;
     return `[agent-companion] A post-release hold is on since ${h.since || '?'} (release ${h.version || '?'}; flags: ${names}), so ${what} is refused. `
       + 'Tell the operator at once. Only the operator lifts it, by saying "clear hold"; do not try to lift it yourself. The lead may still answer the operator; leases already granted keep running.'
       + holdWaitText(kindOf(p));
@@ -1594,7 +1609,7 @@ export function releaseActionDeny(cmd, lookup = prHeadLookup, opts = {}) {
     const h = readHold() || {};
     const names = Array.isArray(h.flags) && h.flags.length ? h.flags.map((x) => x && x.name).filter(Boolean).join(', ') : 'unspecified';
     const why = kind === 'opaque' ? ' (part of it could not be parsed with confidence, so it is treated as a release command)' : kind === 'unverified' ? ' (the head branch of that PR could not be looked up in time, so it is treated as a release merge)' : '';
-    if (opts.cwd && !isOwnerSession({ sessionId: opts.sessionId, cwd: opts.cwd })) return `[agent-companion] A post-release hold is on since ${h.since || '?'} (release ${h.version || '?'}; flags: ${names}), so this agent-companion release or install command is refused${why}. All other work continues. ${NON_OWNER_HOLD_TEXT}`;
+    if (opts.cwd && !isOwnerSession({ sessionId: opts.sessionId, cwd: opts.cwd, claim: `hold:${h.since}` })) return `[agent-companion] A post-release hold is on since ${h.since || '?'} (release ${h.version || '?'}; flags: ${names}), so this agent-companion release or install command is refused${why}. All other work continues. ${NON_OWNER_HOLD_TEXT}`;
     return `[agent-companion] A post-release hold is on since ${h.since || '?'} (release ${h.version || '?'}; flags: ${names}), so this agent-companion release or install command is refused${why}. All other work continues. Tell the operator at once. Only the operator lifts it, by saying "clear hold"; do not try to lift it yourself.`;
   } catch { return null; }
 }

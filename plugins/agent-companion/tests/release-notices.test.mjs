@@ -2,7 +2,7 @@
 // Every test runs in a temp home (state dir, Claude config dir).
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, utimesSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, utimesSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -347,4 +347,98 @@ test('ack: with no human record in the transcript an explicit ack from an unrela
   assert.equal(S.noteCandidate({ sessionId: 'other', transcriptPath: 'fake', prompt: 'ack', at: T + 60e3 }), true);
   assert.equal(S.confirmCandidates({ at: T + 61e3, readTail: () => [] }), null);
   assert.ok(!S.readFlag().ackedAt);
+});
+
+// ---- review fixes (0.31.85) ----
+const noticesJson = () => JSON.parse(readFileSync(file('release-watch-notices.json'), 'utf8'));
+const hold = (at = T + HOUR) => { S.noteShown('seed', T); assert.ok(S.maybeHold({ holdMinutes: 30, at })); };
+
+test('owner: an event turn does not refresh the owner-seen stamp, a typed turn does', () => {
+  const own = mkRepo('dev-plugin', 'agent-companion');
+  S.noteOwnerSeen('owner', own, T);
+  S.flagLine({ at: T + 10 * 60e3, sessionId: 'owner', cwd: own, eventTurn: true });
+  assert.equal(noticesJson().ownerSeen.owner, iso(T), 'an event turn leaves the stamp alone');
+  S.flagLine({ at: T + 20 * 60e3, sessionId: 'owner', cwd: own });
+  assert.equal(noticesJson().ownerSeen.owner, iso(T + 20 * 60e3), 'a typed turn stamps it');
+});
+
+test('owner: the idle fallback still fires when the owner session only receives event turns', () => {
+  const own = mkRepo('dev-plugin', 'agent-companion'); const other = mkRepo('other-app', null);
+  S.openFlag({ version: '9', flags: flag, at: T });
+  S.noteOwnerSeen('owner', own, T + 1000);
+  for (let m = 1; m <= 200; m += 1) S.flagLine({ at: T + m * 60e3, sessionId: 'owner', cwd: own, eventTurn: true }); // 3 h 20 min of timers and worker results
+  assert.match(showAt('o1', other, T + 3.1 * HOUR), /RELEASE WATCH 9/, 'the owner was last at the keyboard over 2 h ago');
+});
+
+test('withdrawal: an unreadable flag file is unknown, not resolved: nothing is said or marked, and the line comes once it can be read', () => {
+  S.openFlag({ version: '9', flags: flag, at: T });
+  show('s1', T + 1000);
+  assert.ok(S.dismissFlag({ cause: 'designed', reason: 'the queue clears are the designed drain', at: T + 5000 }).ok);
+  const good = readFileSync(file('release-watch-flag.json'), 'utf8');
+  writeFileSync(file('release-watch-flag.json'), '{ "openedAt": "half written');
+  assert.equal(S.withdrawalLine({ sessionId: 's1', at: T + 6000 }), null);
+  assert.equal(noticesJson().records[0].withdrawn.s1, undefined, 'not marked withdrawn');
+  writeFileSync(file('release-watch-flag.json'), good);
+  assert.match(S.withdrawalLine({ sessionId: 's1', at: T + 7000 }), /dismissed/);
+});
+
+test('withdrawal: an unreadable hold file is unknown, not lifted; a missing one is lifted', () => {
+  S.openFlag({ version: '9', flags: holdFlag, at: T });
+  hold();
+  assert.match(S.flagLine({ at: T + HOUR, sessionId: 's1' }), /RELEASE HOLD since/);
+  const good = readFileSync(file('release-hold.json'), 'utf8');
+  writeFileSync(file('release-hold.json'), 'not json {');
+  assert.equal(S.withdrawalLine({ sessionId: 's1', at: T + HOUR + 1000 }), null);
+  assert.equal(noticesJson().records.find((r) => r.kind === 'hold').withdrawn.s1, undefined, 'not marked withdrawn');
+  writeFileSync(file('release-hold.json'), good);
+  assert.equal(S.withdrawalLine({ sessionId: 's1', at: T + HOUR + 2000 }), null, 'readable and still active');
+  unlinkSync(file('release-hold.json'));
+  assert.match(S.withdrawalLine({ sessionId: 's1', at: T + HOUR + 3000 }), /post-release hold \(since .*\) was lifted/);
+});
+
+test('withdrawal: dismissing the flag during a hold withdraws only the flag ask, the hold stays on and its notice stands', () => {
+  S.openFlag({ version: '9', flags: holdFlag, at: T });
+  assert.match(lineFor('a', T + 1000), /RELEASE WATCH 9/);
+  hold();
+  const d = S.dismissFlag({ cause: 'designed', reason: 'the bash failures are the designed drain here', at: T + HOUR + 1000 });
+  assert.ok(d.ok && d.duringHold);
+  assert.ok(S.isHoldActive(), 'the hold stays');
+  const l = S.withdrawalLine({ sessionId: 'a', at: T + HOUR + 2000 });
+  assert.match(l, /release-watch flag worker-bash-fail .* was closed/);
+  assert.doesNotMatch(l, /"clear hold"\)/, 'no instruction to drop the clear-hold ask');
+  assert.match(l, /post-release hold that is still on/);
+  assert.match(l, /only the operator's "clear hold" lifts it/);
+  assert.match(S.flagLine({ at: T + HOUR + 3000, sessionId: 'a' }), /RELEASE HOLD since/, 'the hold notice still shows');
+});
+
+test('owner: a fallback claim confers ownership for its own flag only, not for the next flag or hold', () => {
+  const own = mkRepo('dev-plugin', 'agent-companion'); const other = mkRepo('other-app', null);
+  S.openFlag({ version: '9', flags: flag, at: T });
+  S.noteOwnerSeen('owner', own, T + 1000);
+  const key1 = S.readFlag().openedAt;
+  assert.match(showAt('o1', other, T + 3.1 * HOUR), /RELEASE WATCH 9/, 'o1 claims the first flag');
+  assert.equal(S.isOwnerSession({ sessionId: 'o1', cwd: other, claim: `flag:${key1}` }), true);
+  assert.equal(S.isOwnerSession({ sessionId: 'o1', cwd: other }), false, 'no claim named: not an owner');
+  assert.ok(S.dismissFlag({ cause: 'designed', reason: 'the queue clears are the designed drain', at: T + 4 * HOUR }).ok);
+  S.openFlag({ version: '9', flags: holdFlag, at: T + 5 * HOUR });
+  const key2 = S.readFlag().openedAt;
+  assert.notEqual(key2, key1);
+  assert.equal(S.isOwnerSession({ sessionId: 'o1', cwd: other, claim: `flag:${key2}` }), false, 'the earlier claim does not carry over');
+  assert.match(showAt('o2', other, T + 9 * HOUR), /RELEASE WATCH 9/, 'o2 claims the next flag');
+  assert.equal(showAt('o1', other, T + 9.1 * HOUR), null, 'o1 is not told the next flag');
+});
+
+test('owner: an earlier claimant gets the non-owner guard text for a later hold', () => {
+  const own = mkRepo('dev-plugin', 'agent-companion'); const other = mkRepo('other-app', null);
+  S.openFlag({ version: '9', flags: flag, at: T });
+  S.noteOwnerSeen('owner', own, T + 1000);
+  assert.match(showAt('o1', other, T + 3.1 * HOUR), /RELEASE WATCH 9/);
+  assert.ok(S.dismissFlag({ cause: 'designed', reason: 'the queue clears are the designed drain', at: T + 4 * HOUR }).ok);
+  S.openFlag({ version: '9', flags: holdFlag, at: T + 5 * HOUR });
+  S.noteShown('seed', T + 5 * HOUR);
+  assert.ok(S.maybeHold({ holdMinutes: 30, at: T + 6 * HOUR }));
+  process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_SCOPE = 'all';
+  const msg = S.holdDenyMessage('starting a new agent', { session_id: 'o1', cwd: other });
+  assert.match(msg, /nothing for you to relay or ask the operator/);
+  assert.doesNotMatch(msg, /Tell the operator|clear hold/);
 });
