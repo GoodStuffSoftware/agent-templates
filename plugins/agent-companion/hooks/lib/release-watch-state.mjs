@@ -163,6 +163,7 @@ export function openFlag({ version, T, chain, check, flags, at = now() } = {}) {
       notifiedAt: renotify ? null : (old.notifiedAt ?? null),
       ackedAt: renotify ? null : old.ackedAt ?? null,
       shownTo: (open && !renotify && old.shownTo) || {},
+      remindedTo: (open && !renotify && old.remindedTo) || {}, // the one reminder per session (0.31.85); a renotify shows the flag again, so it starts over
       candidates: (open && !renotify && Array.isArray(old.candidates)) ? old.candidates : [],
       ack: (open && !renotify && old.ack) || null,
       clearedAt: null,
@@ -521,7 +522,7 @@ export function reopenFlag({ at = now() } = {}) {
   try {
     const f = readFlag();
     if (!canReopen(f)) return null;
-    const next = { ...f, clearedAt: null, clearedBy: null, ackedAt: null, ack: null, notifiedAt: null, shownTo: {}, candidates: (f.candidates || []).filter((c) => !c.reopen), cooldown: f.dismissal.prevCooldown || {}, dismissal: { ...f.dismissal, reopenedAt: iso(at) } };
+    const next = { ...f, clearedAt: null, clearedBy: null, ackedAt: null, ack: null, notifiedAt: null, shownTo: {}, remindedTo: {}, candidates: (f.candidates || []).filter((c) => !c.reopen), cooldown: f.dismissal.prevCooldown || {}, dismissal: { ...f.dismissal, reopenedAt: iso(at) } };
     if (!writeJson(paths().flag, next)) return null;
     appendRow({ at: iso(at), event: 'reopen', episode: f.openedAt ?? null, version: f.version ?? null, by: 'operator' });
     return next;
@@ -1073,6 +1074,17 @@ export function withdrawalLine({ sessionId, transcriptPath = null, at = now(), s
   } catch { return null; }
 }
 
+// Text the harness injects as a prompt. A reply that merely starts with "[" or "<" is not in this list and still gets checked.
+export const AUTOMATED_MARKER_RE = /^\s*<(task-notification|teammate-message|bus-message|system-reminder|scheduled-task|local-command-(stdout|stderr|caveat)|command-(name|message))\b/i;
+// An event turn: the harness started the turn itself (a worker result, a peer message, a timer), so nobody typed anything. The payload origin decides when
+// it names a kind (anything but 'human' is an event); without one, the automated markers do. Flag and hold notices are never shown on such a turn.
+export function isEventTurn(prompt, origin) {
+  try {
+    if (origin && typeof origin === 'object' && origin.kind) return origin.kind !== 'human';
+    return AUTOMATED_MARKER_RE.test(String(prompt ?? ''));
+  } catch { return false; }
+}
+
 // ---- one owner (0.31.85) ----
 // The flag and hold notices go to the leads of the project that develops this plugin, not to every lead on the machine. A session is an owner when
 // its project (the git root of its cwd, else the cwd) holds a plugin.json named like this plugin (<root>/.claude-plugin/plugin.json or
@@ -1181,6 +1193,15 @@ function holdNote() {
     return '';
   } catch { return ''; }
 }
+// Which sentence holdNote() adds right now ('' none), so a change shows the hold notice once more.
+function holdNoteKind() {
+  try {
+    const f = readFlag();
+    return !f ? '' : f.dismissal && !f.dismissal.reopenedAt ? 'dismissal' : f.ackedAt ? 'ack' : '';
+  } catch { return ''; }
+}
+// A reminder is due release_watch_reminder_hours after the session was last shown the notice (0 = never).
+const reminderDue = (shownMs, at) => { const h = optNum('release_watch_reminder_hours', 12); return h > 0 && at - shownMs >= h * HOUR_MS; };
 // Once per session, within DISMISSAL_NOTICE_TTL_MS of the dismissal: the operator's chance to see it and overturn it.
 function dismissalNotice(f, sessionId, at, gate = () => true) {
   try {
@@ -1196,25 +1217,41 @@ function dismissalNotice(f, sessionId, at, gate = () => true) {
     return text;
   } catch { return null; }
 }
-export function flagLine({ at = now(), sessionId = null, cwd = null } = {}) {
+// 0.31.85: with a sessionId the notice is shown ONCE per session (a stamp per flag or hold), plus one short reminder after release_watch_reminder_hours,
+// only to an owner (mayNotify), and never on an event turn (eventTurn: the harness started the turn itself). Without a sessionId (status, scripts): the full text, ungated.
+export function flagLine({ at = now(), sessionId = null, cwd = null, eventTurn = false } = {}) {
   try {
     if (sessionId && cwd) noteOwnerSeen(sessionId, cwd, at);
     if (isHoldActive()) {
       const h = readHold();
-      if (sessionId && !mayNotify('hold', h.since, sessionId, cwd, at)) return null; // another project's lead: the owner handles the hold
-      if (holdScope() !== 'all') { const t = scopedHoldNotice(h, sessionId, at); if (t && sessionId) recordShown('hold', h.since, sessionId, { at }); return t; }
+      if (sessionId) {
+        if (eventTurn) return null;
+        const mode = holdTurn(h, sessionId, at, holdNoteKind(), () => mayNotify('hold', h.since, sessionId, cwd, at)); // null: shown already, or not this session's to show
+        if (!mode) return null;
+        if (mode === 'remind') return `[agent-companion] RELEASE HOLD reminder: the post-release hold since ${h.since} (${h.reason}) is still on. If you have not told the operator, do so now. Only the operator lifts it, by saying "clear hold".${holdNote()}`;
+        recordShown('hold', h.since, sessionId, { at });
+      }
+      if (holdScope() !== 'all') return scopedHoldText(h);
       const held = new Set((Array.isArray(h.flags) ? h.flags : []).map((x) => x && x.name));
       const ff = readFlag();
       const later = flagIsOpen(ff) ? ff.flags.filter((x) => x && x.name && !held.has(x.name)) : [];
       const laterTxt = later.length ? ` Later checks also flagged: ${later.map((x) => x.name + (x.detail ? ` (${x.detail})` : '')).join('; ')}.` : '';
-      if (sessionId) recordShown('hold', h.since, sessionId, { at });
       return `[agent-companion] RELEASE HOLD since ${h.since}: ${h.reason}. New agents and heavy jobs are blocked and running workers hand off. Tell the operator now.${laterTxt} Only the operator lifts it, by saying "clear hold"; run \`node <plugin>/scripts/release-watch.mjs clear --by operator\` only after they have said so.${holdNote()}${holdWaitText('lead')}`;
     }
     const f = readFlag();
-    if (canReopen(f)) return dismissalNotice(f, sessionId, at, () => !sessionId || mayNotify('flag', f.openedAt, sessionId, cwd, at));
+    if (canReopen(f)) return sessionId && eventTurn ? null : dismissalNotice(f, sessionId, at, () => !sessionId || mayNotify('flag', f.openedAt, sessionId, cwd, at));
     if (!flagIsOpen(f) || f.ackedAt) return null;
     if (!mayShowFlag(f, sessionId, at)) return null; // the release owner sees it first
-    if (sessionId && !mayNotify('flag', f.openedAt, sessionId, cwd, at)) return null; // another project's lead: the owner handles the flag
+    let remind = false;
+    if (sessionId) {
+      if (eventTurn) return null;
+      const seen = Date.parse((f.shownTo || {})[sessionId]);
+      if (seen > 0) { // shown to this session already (noteShown): nothing, except one reminder later
+        if ((f.remindedTo || {})[sessionId] || !reminderDue(seen, at)) return null;
+        remind = true;
+      }
+      if (!mayNotify('flag', f.openedAt, sessionId, cwd, at)) return null; // another project's lead: the owner handles the flag
+    }
     const names = f.flags.map((x) => x.name + (x.detail ? ` (${x.detail})` : '') + (x.confirmed === false ? ' [unconfirmed: flagged in this check only, will not hold]' : '')).join('; ');
     let when = '';
     if (holdable(f.flags).length) {
@@ -1224,6 +1261,10 @@ export function flagLine({ at = now(), sessionId = null, cwd = null } = {}) {
         const left = Math.max(0, Math.ceil((start + d * 60e3 - at) / 60e3));
         when = `Hold countdown: ${left} min left; unanswered, ${holdScope() === 'all' ? 'new agents and heavy jobs' : 'agent-companion release and install actions'} are held at ${iso(start + d * 60e3)} (options release_watch_hold_minutes, release_watch_hold_scope). `;
       }
+    }
+    if (remind) {
+      writeJson(paths().flag, { ...f, remindedTo: { ...(f.remindedTo || {}), [sessionId]: iso(at) } });
+      return `[agent-companion] RELEASE WATCH ${f.version || ''} reminder: the flag ${names} (opened ${f.openedAt}) is still open and unanswered. If you have not told the operator, push-notify them now and relay their answer. ${when}Only the operator's words answer it ("ack", "keep it", "no rollback" at the start of the reply).`;
     }
     if (sessionId) recordShown('flag', f.openedAt, sessionId, { label: f.flags.map((x) => x.name).join(', '), version: f.version ?? null, at });
     return `[agent-companion] RELEASE WATCH ${f.version || ''} check ${f.check ?? '?'}: ${names}. Analyse it first: run \`node <plugin>/scripts/release-watch.mjs status\` and read the flagged workers' transcripts. If the flagged events are designed behaviour or a counting error, dismiss it: \`node <plugin>/scripts/release-watch.mjs dismiss --cause designed|miscount --reason "<evidence>"\` (the reason is at least ${DISMISS_MIN_REASON} characters; it is logged in the operator's decision log and the operator can overturn it by saying "reopen flag"). Otherwise push-notify the operator at once (PushNotification) and relay their answer. Only the operator's words answer the flag: "ack", "keep it", "no rollback" at the start of the reply; a question or a request for analysis leaves it open and the countdown running. ${when || (holdable(f.flags).length ? `Unanswered, ${holdScope() === 'all' ? 'new agents and heavy jobs' : 'agent-companion release and install actions'} are held after the delay (option release_watch_hold_minutes); ` : (f.flags.some((x) => x && !NO_HOLD_FLAGS.has(x.name) && x.confirmed === false && meetsHoldFloor(x)) ? 'This flag is unconfirmed (one check so far; it holds only when a second check of this release flags it again, or the since-install window also breaches it): it notifies but will not hold; ' : f.flags.some((x) => x && !NO_HOLD_FLAGS.has(x.name)) ? 'This flag is below the hold floor (options release_watch_hold_min_events, release_watch_hold_min_n): it notifies but never holds; ' : 'This flag never starts a hold; '))}run \`node <plugin>/scripts/release-watch.mjs status\` for detail.`;
@@ -1249,19 +1290,28 @@ export function holdDenyMessage(what = 'new work', p = null) {
 
 // ---- hold scope 'releases' ----
 // One notice per session while such a hold is on (a stamp file keyed by the hold's start). null for every later call.
-function scopedHoldNotice(h, sessionId, at) {
+const scopedHoldText = (h) => `[agent-companion] RELEASE HOLD since ${h.since}: ${h.reason}. Scope "releases" (option release_watch_hold_scope): only agent-companion release and install actions are refused (plugin install or update, plugin marketplace update, pushes or merges to release/* branches); all other work, agents and heavy jobs continue. Tell the operator once. Only the operator lifts it, by saying "clear hold".${holdNote()}`;
+// What the hold notice may say next for this session, decided and stamped under one lock (a stamp file keyed by the hold's start, both scopes):
+// 'first' (never shown), 'again' (a lead's dismissal or the operator's ack since: shown once more, as it adds a sentence), 'remind' (one short
+// reminder release_watch_reminder_hours after the last showing), or null. gate() runs only when something would be shown: it may refuse it (not this session's).
+function holdTurn(h, sessionId, at, variant, gate) {
   try {
-    const text = `[agent-companion] RELEASE HOLD since ${h.since}: ${h.reason}. Scope "releases" (option release_watch_hold_scope): only agent-companion release and install actions are refused (plugin install or update, plugin marketplace update, pushes or merges to release/* branches); all other work, agents and heavy jobs continue. Tell the operator once. Only the operator lifts it, by saying "clear hold".${holdNote()}`;
-    if (!sessionId) return text;
-    const shown = locked(paths().scopeNotice, () => {
+    return locked(paths().scopeNotice, () => {
       let f = readJson(paths().scopeNotice);
       if (!f || f.holdSince !== h.since) f = { holdSince: h.since, sessions: {} };
-      if (f.sessions[sessionId]) return true;
-      f.sessions[sessionId] = iso(at);
-      writeJson(paths().scopeNotice, f);
-      return false;
+      f.variants = f.variants || {}; f.reminded = f.reminded || {};
+      const seen = Date.parse(f.sessions[sessionId]);
+      let mode;
+      if (!(seen > 0)) mode = 'first';
+      else if (variant && f.variants[sessionId] !== variant) mode = 'again';
+      else if (!f.reminded[sessionId] && reminderDue(seen, at)) mode = 'remind';
+      else return null;
+      if (!gate()) return null;
+      if (mode === 'remind') f.reminded[sessionId] = iso(at);
+      else { f.sessions[sessionId] = iso(at); f.variants[sessionId] = variant || ''; delete f.reminded[sessionId]; }
+      writeJson(paths().scopeNotice, f); // a stamp that cannot be written means the notice may repeat; never a lost one
+      return mode;
     });
-    return shown === true ? null : text;
   } catch { return null; }
 }
 // A Bash/PowerShell command that releases or installs agent-companion: a plugin install/update, a marketplace update, a push to a release/*
