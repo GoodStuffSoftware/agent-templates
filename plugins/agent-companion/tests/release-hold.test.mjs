@@ -703,3 +703,31 @@ test('scope releases: the head lookup runs where the command runs (cd, Set-Locat
   assert.equal(decisionOf(holdPre('cd "$SOMEWHERE" && gh pr merge 5', env)), 'deny', 'an unresolvable directory: the repo is unknown, refused');
   assert.notEqual(decisionOf(holdPre('gh pr merge 5 --repo o/other', env)), 'deny', '--repo needs no directory');
 }, null));
+
+// ---- 0.31.84 hook: dismissal notice, "reopen flag", ack during a hold ----
+test('hook: a dismissed flag is shown once to a lead, a typed "reopen flag" reopens it; a question does not', () => withFx(() => {
+  const t0 = Date.now();
+  S.openFlag({ version: '9', flags: freshFlag(), at: t0 - 60e3 });
+  assert.equal(S.dismissFlag({ cause: 'miscount', reason: 'the counter double counted one retried spawn, a counting error', at: t0 - 30e3 }).ok, true);
+  const first = promptHook('lead-d', 'carry on', { origin: { kind: 'human' } });
+  assert.match(first.stdout, /DISMISSED/); assert.match(first.stdout, /reopen flag/);
+  assert.doesNotMatch(promptHook('lead-d', 'and now', { origin: { kind: 'human' } }).stdout || '', /DISMISSED/, 'once per session');
+  promptHook('lead-d', 'reopen flag?', { origin: { kind: 'human' } });
+  assert.equal(S.flagIsOpen(readFlagNow()), false, 'a question does not reopen it');
+  const r = promptHook('lead-d', 'Reopen flag. I disagree.', { origin: { kind: 'human' } });
+  assert.match(r.stdout, /open again/);
+  assert.equal(S.flagIsOpen(readFlagNow()), true);
+}));
+
+test('hook: an ack typed during a hold answers the flag and the hold stays; "clear hold. what next" then lifts it', () => withFx(() => {
+  const t0 = Date.now();
+  S.openFlag({ version: '9', flags: freshFlag(), at: t0 - 3 * 3600e3 });
+  S.noteShown('lead-h', t0 - 3 * 3600e3);
+  putHold({ ...HOLD, since: iso(t0 - 3600e3) });
+  const a = promptHook('lead-h', 'ack', { origin: { kind: 'human' } });
+  assert.equal(existsSync(holdFile()), true, 'the ack never lifts the hold');
+  assert.ok(readFlagNow().ackedAt, 'the ack answered the flag');
+  assert.match(ctxOf(a), /"clear hold" is still needed/);
+  promptHook('lead-h', 'clear hold. what next', { origin: { kind: 'human' } });
+  assert.equal(existsSync(holdFile()), false);
+}));

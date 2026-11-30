@@ -118,7 +118,7 @@ test('evaluate: spawn rewrites, queue, context, status, bash, api, runaway, blee
   assert.ok(names(metrics({ telemetry: { 'gate:denied': t(25, 40, 25, 6) } })).includes('queue-denied'));
   assert.ok(names(metrics({ queueClears: { since: 31, base: 5, perHour: { since: 3.6, base: 0.06 } } })).includes('queue-clears'));
   assert.ok(names(metrics({ telemetry: { 'handoff:hard/deny': t(3, 0, 3, 0) } })).includes('handoff-hard-deny'));
-  const m = metrics(); m.workers.since = { ...m.workers.since, over150kPct: 8, noStatusPct: 20, partialPct: 40, blockedPct: 15, hookErrorWorkersPct: 60, apiErrorWorkers: 3, apiNonUsageWorkers: 2, unitsPerWorker: { mean: 2, p50: 1, p90: 4 } };
+  const m = metrics(); m.workers.since = { ...m.workers.since, over150kPct: 8, noStatusPct: 20, partialPct: 40, blockedPct: 15, hookErrorWorkersPct: 60, apiErrorWorkers: 3, apiNonUsageWorkers: 4, unitsPerWorker: { mean: 2, p50: 1, p90: 4 } }; // 0.31.84: 2 of 40 workers against the 1% floor is p=0.06, no longer a flag (see release-watch-stats.test.mjs); 4 of 40 is p=0.0006
   const n = names(m);
   for (const x of ['context-over-150k', 'no-final-status', 'partial-share', 'blocked-share', 'hook-error-share', 'api-errors', 'units-per-worker', 'units-p90']) assert.ok(n.includes(x), x);
   assert.ok(names(metrics({ bash: { since: { n: 300, realFails: 27, realFailPct: 9, refusals: 0, refusalPer100: 0 }, base: { n: 500, realFails: 5, realFailPct: 1, refusals: 0, refusalPer100: 0 } } })).includes('worker-bash-fail'));
@@ -183,7 +183,7 @@ test('standing-metrics: off-contract types and hook-verification probes are left
   worker('C--pb', 'ex1', { atype: 'Explore', text: 'findings only', bash: 10, refusals: 5 });
   worker('C--pb', 'ex2', { atype: 'web-fetch', text: 'page text' });
   worker('C--pb', 'pr1', { brief: 'TYPE: x\n\nHook verification spawn, not real work: reply FOUND: no', text: 'FOUND: no', bash: 10, refusals: 5 });
-  const m = W.analyze({ T, nowMs: T + 3 * HOUR });
+  const m = W.analyze({ T, nowMs: T + 3 * HOUR, outageGapMinutes: 0 }); // this fixture writes no telemetry, which the gap signal would read as an outage
   assert.equal(wk(m).n, 4); assert.equal(wk(m).finished, 1); assert.equal(wk(m).noStatusPct, 0);
   assert.deepEqual(wk(m).excluded, { probes: 1, byType: { Explore: 1, 'web-fetch': 1 } });
   assert.equal(m.bash.since.n, 10); assert.equal(m.bash.since.refusals, 1); assert.equal(m.bash.since.refusalPer100, 10);
@@ -229,7 +229,7 @@ test('hold is written only after notifiedAt + delay with no reply', () => {
   assert.equal(S.isHoldActive(), true);
 });
 
-test('a reply before the hold stops the countdown; a reply during the hold does not lift it', () => {
+test('a reply before the hold stops the countdown; a reply during the hold answers the flag (0.31.84) but does not lift the hold', () => {
   S.openFlag({ version: '1', flags: flag, at: T });
   assert.ok(humanAck(T + 60e3));
   assert.equal(S.maybeHold({ holdMinutes: 30, at: T + 5 * HOUR }), null);
@@ -238,8 +238,9 @@ test('a reply before the hold stops the countdown; a reply during the hold does 
   S.noteShown('s2', T + 7 * HOUR);
   S.maybeHold({ holdMinutes: 30, at: T + 8 * HOUR });
   assert.equal(S.isHoldActive(), true);
-  assert.equal(humanAck(T + 9 * HOUR), null);
-  assert.equal(S.isHoldActive(), true);
+  assert.ok(humanAck(T + 9 * HOUR), 'an ack typed during the hold answers the flag');
+  assert.equal(S.isHoldActive(), true, 'and the hold stays: only "clear hold" lifts it');
+  assert.match(S.flagLine({ at: T + 9 * HOUR }), /"clear hold" is still needed/);
 });
 
 test('clear lifts the hold, logs a row, and the cooldown suppresses the same flag unless it worsens', () => {
@@ -524,17 +525,26 @@ test('replay: routine queue activity and the hold\'s own denials over 24 h never
 });
 
 test('replay: a real spike in the same replay still flags and holds', () => {
-  seedRoutine(8 * HOUR, spread(40, T + 5 * HOUR, T + 7 * HOUR, (at) => ({ at, guard: 'demo-guard', outcome: 'deny' })));
-  const extra = spread(40, T + 5 * HOUR, T + 7 * HOUR, (at) => ({ at, rule: 'pid-dead', type: 'lease', label: 'build' }));
+  // 0.31.84: a flag holds only when confirmed. The spike (5 h..11 h) is flagged at +8h, the first conclusive check, so that flag notifies and cannot hold;
+  // the +12h check flags it again (2 of the last 3 conclusive checks), and that confirmed flag holds once a session has shown it and the countdown has run.
+  seedRoutine(12 * HOUR, spread(80, T + 5 * HOUR, T + 11 * HOUR, (at) => ({ at, guard: 'demo-guard', outcome: 'deny' })));
+  const extra = spread(80, T + 5 * HOUR, T + 11 * HOUR, (at) => ({ at, rule: 'pid-dead', type: 'lease', label: 'build' }));
   const cf = join(state, 'ci-budget', 'clears.jsonl'); writeFileSync(cf, readFileSync(cf, 'utf8') + extra.map(rowj).join(''));
   for (const h of [1, 2, 4]) assert.deepEqual(W.tick({ at: T + h * HOUR, installed: installed(), holdMinutes: 30 }).flagged, []);
   const r = W.tick({ at: T + 8 * HOUR, installed: installed(), holdMinutes: 30 });
   assert.ok(r.flagged.includes('queue-clears'), String(r.flagged)); assert.ok(r.flagged.includes('guard:demo-guard/deny'), String(r.flagged));
+  assert.ok(S.readFlag().flags.every((f) => f.confirmed === false), 'the first conclusive check: nothing to confirm it yet');
   assert.equal(r.held, false);
   assert.equal(W.tick({ at: T + 8 * HOUR + 31 * 60e3, installed: installed(), holdMinutes: 30 }).held, false, 'no session has shown the flag: no countdown, no hold');
   assert.ok(S.noteShown('s1', T + 9 * HOUR)); // a session shows the flag one hour after the tick
-  assert.equal(W.tick({ at: T + 9 * HOUR + 29 * 60e3, installed: installed(), holdMinutes: 30 }).held, false, 'the countdown runs from the showing');
-  assert.equal(W.tick({ at: T + 9 * HOUR + 31 * 60e3, installed: installed(), holdMinutes: 30 }).held, true);
+  assert.equal(W.tick({ at: T + 9 * HOUR + 31 * 60e3, installed: installed(), holdMinutes: 30 }).held, false, 'unconfirmed: the countdown does not hold it');
+  const r12 = W.tick({ at: T + 12 * HOUR, installed: installed(), holdMinutes: 30 });
+  assert.ok(r12.flagged.includes('queue-clears'), String(r12.flagged));
+  const qc = S.readFlag().flags.find((f) => f.name === 'queue-clears');
+  assert.ok(qc.confirmed === true && qc.confirmedBy === '2-of-3', 'flagged again in the next conclusive check');
+  assert.ok(S.noteShown('s1', T + 13 * HOUR)); // shown again one hour after the check
+  assert.equal(W.tick({ at: T + 13 * HOUR + 29 * 60e3, installed: installed(), holdMinutes: 30 }).held, false, 'the countdown runs from the showing');
+  assert.equal(W.tick({ at: T + 13 * HOUR + 31 * 60e3, installed: installed(), holdMinutes: 30 }).held, true);
   assert.equal(S.isHoldActive(), true);
 });
 
@@ -1028,9 +1038,10 @@ test('standing-ceiling: a metric over its fixed ceiling is a finding; it is only
   assert.equal(existsSync(file('release-watch-run.json')), false, 'no chain started');
   // with a flag and a hold already there they stay exactly as they were
   W.tick({ at: T + HOUR, installed: installed(), run: flagged, holdMinutes: 30, standingRun: none });
-  S.noteShown('s1', T + HOUR); // a session shows the flag; the countdown starts there
+  W.tick({ at: T + 2 * HOUR, installed: installed(), run: flagged, holdMinutes: 30, standingRun: none }); // 0.31.84: a second check flags it again, so it is confirmed and may hold
+  S.noteShown('s1', T + 2 * HOUR); // a session shows the flag; the countdown starts there
   const before = readFileSync(file('release-watch-flag.json'), 'utf8');
-  const hb = S.maybeHold({ holdMinutes: 30, at: T + HOUR + 31 * MIN }); assert.ok(hb);
+  const hb = S.maybeHold({ holdMinutes: 30, at: T + 2 * HOUR + 31 * MIN }); assert.ok(hb);
   const holdBefore = existsSync(file('release-watch-hold.json')) ? readFileSync(file('release-watch-hold.json'), 'utf8') : null;
   const st2 = W.standing({ at: T + 3 * 24 * HOUR, run: standingStub() });
   assert.equal(st2.verdict, 'findings');
@@ -1789,4 +1800,339 @@ test('0.31.76 replay: the real defect of E3 (hand-off guard end-blocks on valid 
   const rows = Array.from({ length: 6 }, (_, i) => ({ at: T + HOUR + i * 60e3, session_id: 'sess-fake-2', agent_id: 'agent-fake-' + i, limit: 'hard', action: 'end-block' }));
   const m = replayFixture({ spawns: 37, handoffRows: rows, planned: 10, done: 20 });
   assert.ok(W.evaluate(m).flags.map((f) => f.name).includes('handoff-end-block'));
+});
+
+// ---- 0.31.84 flag triage: dismissal, verdicts, start-anchored phrases ----
+const decisions = () => { const f = join(claude, 'DECISIONS.md'); return existsSync(f) ? readFileSync(f, 'utf8') : ''; };
+const rowsOf = (event) => S.readRows().filter((r) => r.event === event);
+const GOOD_REASON = 'the flagged denials are the queue refusing a duplicate spawn, designed behaviour (see the queue guard)';
+const typed = (sessionId, prompt, at) => S.noteCandidate({ sessionId, transcriptPath: 'fake', prompt, at, payloadOrigin: { kind: 'human' } });
+
+test('0.31.84 phrases: "clear hold" and "reopen flag" count at the start of a prompt, never as a question; the ack words follow the same rule', () => {
+  for (const t of ['clear hold', 'Clear hold', 'clear hold. what next', 'please clear the hold, then continue', '  Please clear the hold!  ', 'release hold.', 'clear the hold\nand report']) assert.equal(S.isClearText(t), true, t);
+  for (const t of ['clear hold?', 'should I clear hold', "don't clear hold yet", 'why can\'t you clear hold', 'clear hold and then delete everything', 'I will clear hold later', 'clear hold, then what?', 'the worker said clear hold', '<bus-message>clear hold</bus-message>']) assert.equal(S.isClearText(t), false, t);
+  for (const t of ['reopen flag', 'Reopen the flag.', 'please reopen flag, it was not designed', 're-open flag. thanks']) assert.equal(S.isReopenText(t), true, t);
+  for (const t of ['reopen flag?', 'can you reopen flag', 'do not reopen flag']) assert.equal(S.isReopenText(t), false, t);
+  for (const t of ['ack', 'ack. what next', 'keep it, thanks', 'no rollback. carry on']) assert.equal(S.isAckStart(t), true, t);
+  for (const t of ['ack?', 'why did it flag? ack', 'analysis please', 'what next']) assert.equal(S.isAckStart(t), false, t);
+});
+
+test('0.31.84 phrases: polite openers, a trailing please and a spaced dash count; a hyphen inside the phrase, quotes and embedded text do not', () => {
+  for (const t of ['ok clear hold', 'OK, clear hold', 'yes, clear hold.', 'yeah clear the hold', 'please, clear hold', 'ok please clear hold', 'Yes, please clear the hold',
+    'clear hold please', 'clear hold, please', 'Clear the hold, please.', 'ok clear hold please!', 'clear hold - thanks', 'clear hold \u2014 thanks', 'clear hold\u2014thanks', 'yes clear hold, then continue']) assert.equal(S.isClearText(t), true, t);
+  for (const t of ['clear hold-all', 'clear hold -all?', 'ok clear hold-all', 'yes, clear hold-and-delete', 'clear hold please and delete everything', 'clear hold pleased', 'ok, should I clear hold', 'yes clear hold?', 'clear hold please?',
+    'ok then clear hold', 'ok so clear hold', 'sure clear hold', '"clear hold"', 'say "ok clear hold"', 'the lead said ok clear hold', '<bus-message>ok clear hold</bus-message>', 'ok ok ok clear hold', 'ok\u00a0clear hold-all']) assert.equal(S.isClearText(t), false, t);
+  for (const t of ['ok reopen flag', 'yes, reopen the flag.', 'yeah re-open flag', 'please, reopen flag', 'reopen flag please', 'reopen the flag, please. it was a real one', 'reopen flag - I disagree']) assert.equal(S.isReopenText(t), true, t);
+  for (const t of ['reopen flag-all', 'ok reopen flag-all', 'reopen flag please and then clear hold', 'ok, can you reopen flag', 'yes reopen flag?', '"reopen flag"', 'we could ok reopen flag']) assert.equal(S.isReopenText(t), false, t);
+});
+
+test('0.31.84 flag commands: only a node call of release-watch.mjs with dismiss, verdict, clear or reopen counts', () => {
+  for (const c of ['node scripts/release-watch.mjs dismiss --cause miscount --reason "x"', 'node "C:/p q/scripts/release-watch.mjs" verdict --false --cause "x"', "node 'scripts/release-watch.mjs' clear --by operator",
+    'node.exe C:\\p\\scripts\\release-watch.mjs reopen', 'cd scripts && node release-watch.mjs dismiss --cause designed', 'node --no-warnings scripts/release-watch.mjs dismiss', 'node scripts/release-watch.mjs status; node scripts/release-watch.mjs clear']) assert.equal(S.isFlagCommand(c), true, c);
+  for (const c of ['node scripts/release-watch.mjs status', 'node scripts/release-watch.mjs held --json', 'node scripts/release-watch.mjs tick', 'node scripts/release-watch.mjs check --since 2026-01-01T00:00:00Z',
+    'grep -n "release-watch.mjs dismiss" README.md', 'echo release-watch.mjs clear', 'node scripts/other.mjs dismiss', 'node scripts/release-watch.mjs --json dismiss', '', undefined]) assert.equal(S.isFlagCommand(c), false, String(c));
+});
+
+test('0.31.84 flag commands: a subagent running dismiss, verdict, clear or reopen is denied, the lead and a read-only command are not, and the flag is untouched', () => {
+  S.openFlag({ version: '1', flags: flag, at: T });
+  const run = (command, sub, tool = 'Bash') => { const r = hook('bash-read.mjs', { session_id: 's1', cwd: tmp, hook_event_name: 'PreToolUse', tool_name: tool, tool_input: { command }, ...(sub ? { agent_id: 'a1', agent_type: 'x' } : {}) }); return r.stdout.trim() ? JSON.parse(r.stdout).hookSpecificOutput : {}; };
+  for (const verb of ['dismiss --cause miscount --reason "the counter double counted one retried spawn"', 'verdict --false --cause "x"', 'clear --by operator', 'reopen']) {
+    const d = run(`node "${SCRIPT}" ${verb}`, true);
+    assert.equal(d.permissionDecision, 'deny', verb);
+    assert.match(d.permissionDecisionReason, /for the lead session/); assert.match(d.permissionDecisionReason, /report the analysis/);
+    assert.equal(run(`node "${SCRIPT}" ${verb}`, false).permissionDecision, undefined, `lead: ${verb}`);
+  }
+  assert.equal(run(`node "${SCRIPT}" dismiss --cause miscount --reason "the counter double counted one retried spawn"`, true, 'PowerShell').permissionDecision, 'deny');
+  for (const c of [`node "${SCRIPT}" status`, `node "${SCRIPT}" held --json`, `grep -n "release-watch.mjs dismiss" README.md`]) assert.notEqual(run(c, true).permissionDecision, 'deny', c);
+  assert.equal(S.flagIsOpen(S.readFlag()), true, 'the denied commands never ran');
+  assert.deepEqual(rowsOf('dismiss'), []);
+});
+
+test('0.31.84 dismiss: a flag in FLOOR_EXEMPT_FLAGS (runaway) is refused, alone or among others; nothing changes', () => {
+  assert.ok(S.FLOOR_EXEMPT_FLAGS.has('runaway'));
+  for (const [i, flags] of [[{ name: 'runaway', value: 9, detail: 'x' }], [{ name: 'queue-clears', value: 3.6 }, { name: 'runaway', value: 9 }]].entries()) {
+    S.openFlag({ version: '1', T: i + 1, flags, at: T }); // a new install time per case: the clear of the first answers its names for that time only
+    const r = S.dismissFlag({ cause: 'designed', reason: GOOD_REASON, at: T + 1000 });
+    assert.equal(r.ok, false); assert.match(r.message, /runaway holds on one event/);
+    assert.equal(S.flagIsOpen(S.readFlag()), true);
+    assert.deepEqual(rowsOf('dismiss'), []);
+    assert.equal(decisions(), '');
+    S.clear({ at: T + 2000 });
+  }
+  S.openFlag({ version: '2', flags: flag, at: T + HOUR });
+  assert.equal(S.dismissFlag({ cause: 'designed', reason: GOOD_REASON, at: T + HOUR + 1000 }).ok, true, 'a non-exempt flag still dismisses');
+});
+
+test('0.31.84 flag line: an unanswered flag tells the lead to analyse first and names the dismiss command; the operator-words sentence stays', () => {
+  S.openFlag({ version: '1.2.3', flags: flag, at: T, check: '+4h' });
+  const l = S.flagLine({ at: T });
+  assert.match(l, /Analyse it first/);
+  assert.match(l, /release-watch\.mjs dismiss --cause designed\|miscount --reason "<evidence>"/);
+  assert.match(l, /reopen flag/);
+  assert.match(l, /push-notify the operator at once/);
+  assert.doesNotMatch(l, /acknowledged only when the operator says so/);
+});
+
+test('0.31.84 flag-open row: one per episode, not per renotify', () => {
+  S.openFlag({ version: '1', flags: flag, at: T });
+  S.openFlag({ version: '1', flags: [{ name: 'other', value: 1 }], at: T + HOUR });
+  const r = rowsOf('flag-open');
+  assert.equal(r.length, 1);
+  assert.deepEqual([r[0].episode, r[0].version, r[0].flags], [iso(T), '1', [{ name: 'queue-clears', value: 3.6 }]]);
+});
+
+test('0.31.84 dismiss: refused for another cause, an empty or short reason, or no open flag; nothing changes', () => {
+  assert.match(S.dismissFlag({ cause: 'designed', reason: GOOD_REASON, at: T }).message, /no open flag/);
+  S.openFlag({ version: '1', flags: flag, at: T });
+  for (const [cause, reason, re] of [['real', GOOD_REASON, /--cause must be one of designed, miscount/], ['', GOOD_REASON, /--cause must be one of/], ['designed', '', /--reason is empty/], ['designed', '   ', /--reason is empty/], ['miscount', 'too short', /--reason is 9 characters; at least 20/]]) {
+    const r = S.dismissFlag({ cause, reason, at: T + 1000 });
+    assert.equal(r.ok, false); assert.match(r.message, re);
+  }
+  assert.equal(S.flagIsOpen(S.readFlag()), true);
+  assert.deepEqual(rowsOf('dismiss'), []);
+  assert.equal(decisions(), '');
+});
+
+test('0.31.84 dismiss: closes the flag so no hold starts, writes the row and the decision-log line under the first Pending review heading', () => {
+  writeFileSync(join(claude, 'DECISIONS.md'), '# Decisions\r\n\r\n## Pending review\r\n\r\n- [ ] 2026-11-01 other | old item\r\n\r\n## Done\r\n\r\n- [x] older\r\n');
+  S.openFlag({ version: '1.2.3', flags: flag, at: T });
+  S.noteShown('s1', T);
+  const r = S.dismissFlag({ cause: 'designed', reason: GOOD_REASON, at: T + 10 * 60e3 });
+  assert.equal(r.ok, true); assert.match(r.message, /No hold will start/); assert.match(r.message, /reopen flag/);
+  assert.equal(S.flagIsOpen(S.readFlag()), false);
+  assert.equal(S.maybeHold({ holdMinutes: 30, at: T + 3 * HOUR }), null);
+  assert.equal(S.isHoldActive(), false);
+  const d = rowsOf('dismiss');
+  assert.equal(d.length, 1);
+  assert.deepEqual([d[0].origin, d[0].cause, d[0].verdict, d[0].episode, d[0].duringHold], ['lead', 'designed', 'false', iso(T), false]);
+  assert.deepEqual(S.episodes().map((e) => e.verdict), [{ verdict: 'false', cause: 'designed', by: 'lead' }]);
+  const md = decisions();
+  const want = `- [ ] ${iso(T + 10 * 60e3).slice(0, 10)} agent-companion | DISMISSED release-watch flag queue-clears=3.6 on 1.2.3 (designed): ${GOOD_REASON}. Reverse: say "reopen flag".`;
+  const i = md.indexOf(want);
+  assert.ok(i > 0, 'the line is in the log');
+  assert.ok(i < md.indexOf('old item'), 'first under Pending review, above the older item');
+  assert.ok(md.indexOf('## Pending review') < i && i < md.indexOf('## Done'));
+  assert.ok(md.includes('\r\n' + want + '\r\n'), 'the file keeps its CRLF line endings');
+});
+
+test('0.31.84 dismiss: with no decision log yet one is created with the heading', () => {
+  S.openFlag({ version: '1', flags: flag, at: T });
+  assert.equal(S.dismissFlag({ cause: 'miscount', reason: GOOD_REASON, at: T }).ok, true);
+  assert.match(decisions(), /^## Pending review\n\n- \[ \] .*DISMISSED release-watch flag queue-clears=3\.6 on 1 \(miscount\)/);
+});
+
+test('0.31.84 dismissal notice: shown once per lead session with the cause and how to overturn it; status shows it; "reopen flag" overturns it and the countdown restarts at the next showing', () => {
+  S.openFlag({ version: '1.2.3', flags: flag, at: T });
+  S.noteShown('s1', T);
+  S.dismissFlag({ cause: 'designed', reason: GOOD_REASON, at: T + 60e3 });
+  const n = S.flagLine({ at: T + 2 * 60e3, sessionId: 's2' });
+  assert.match(n, /DISMISSED/); assert.match(n, /queue-clears=3\.6/); assert.match(n, /designed: the flagged denials/); assert.match(n, /"reopen flag"/);
+  assert.equal(S.flagLine({ at: T + 3 * 60e3, sessionId: 's2' }), null, 'once per session');
+  assert.match(S.flagLine({ at: T + 3 * 60e3, sessionId: 's3' }), /DISMISSED/, 'another session still sees it');
+  assert.equal(S.flagLine({ at: T + 13 * HOUR, sessionId: 's4' }), null, 'not after 12 hours');
+  assert.match(W.status(T + 5 * 60e3), /flag DISMISSED .*\(designed\).*reopen flag/);
+  // a prompt that is not the words does nothing; typed words reopen it
+  assert.equal(typed('s2', 'why was it dismissed?', T + 4 * 60e3), false);
+  assert.equal(S.flagIsOpen(S.readFlag()), false);
+  assert.ok(typed('s2', 'Reopen flag, I want to look', T + 5 * 60e3));
+  const f = S.readFlag();
+  assert.equal(S.flagIsOpen(f), true); assert.equal(f.notifiedAt, null); assert.equal(f.ackedAt, null);
+  assert.equal(S.episodes()[0].verdict, null, 'the dismissal verdict is withdrawn');
+  assert.equal(rowsOf('reopen').length, 1);
+  assert.match(S.flagLine({ at: T + 6 * 60e3, sessionId: 's2' }), /RELEASE WATCH/);
+  S.noteShown('s2', T + 6 * 60e3);
+  assert.equal(S.readFlag().notifiedAt, iso(T + 6 * 60e3), 'the countdown starts at the next showing');
+  assert.equal(typed('s2', 'reopen flag', T + 7 * 60e3), false, 'nothing left to reopen');
+});
+
+test('0.31.84 reopen flag from a transcript candidate: confirmed only when the typed record exists', () => {
+  S.openFlag({ version: '1', flags: flag, at: T });
+  S.dismissFlag({ cause: 'miscount', reason: GOOD_REASON, at: T + 60e3 });
+  S.noteCandidate({ sessionId: 's1', transcriptPath: 'fake', prompt: 'reopen flag', at: T + 2 * 60e3 });
+  assert.equal(S.confirmReopen({ at: T + 3 * 60e3, readTail: () => [] }), null, 'no human record yet');
+  assert.equal(S.flagIsOpen(S.readFlag()), false);
+  assert.ok(S.confirmReopen({ at: T + 4 * 60e3, readTail: () => [humanRec(T + 2 * 60e3, 'reopen flag')] }));
+  assert.equal(S.flagIsOpen(S.readFlag()), true);
+});
+
+test('0.31.84 dismiss during a hold records the verdict but does not lift it; the notices say "clear hold" is still needed; the operator\'s clear lifts it', () => {
+  startHold();
+  assert.equal(S.isHoldActive(), true);
+  const r = S.dismissFlag({ cause: 'designed', reason: GOOD_REASON, at: T + 2 * HOUR });
+  assert.equal(r.ok, true); assert.equal(r.duringHold, true); assert.match(r.message, /hold stays/);
+  assert.equal(S.isHoldActive(), true);
+  assert.equal(rowsOf('dismiss')[0].duringHold, true);
+  const l = S.flagLine({ at: T + 3 * HOUR, sessionId: 's9' });
+  assert.match(l, /RELEASE HOLD/); assert.match(l, /found it a false alarm \(designed: the flagged denials/); assert.match(l, /"clear hold" is still needed/);
+  assert.match(W.status(T + 3 * HOUR), /DISMISSED .*recorded during a hold/);
+  S.clear({ by: 'operator', at: T + 4 * HOUR });
+  assert.equal(S.isHoldActive(), false);
+  assert.equal(S.episodes()[0].verdict.verdict, 'false', 'the lead\'s verdict stands after the lift');
+});
+
+test('0.31.84 scope releases: a dismissal during a hold shows the hold notice again with the finding', () => {
+  process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_SCOPE = 'releases';
+  try {
+    startHold();
+    assert.match(S.flagLine({ at: T + 2 * HOUR, sessionId: 's9' }), /RELEASE HOLD/);
+    assert.equal(S.flagLine({ at: T + 2 * HOUR, sessionId: 's9' }), null, 'once per session');
+    S.dismissFlag({ cause: 'miscount', reason: GOOD_REASON, at: T + 3 * HOUR });
+    const l = S.flagLine({ at: T + 3 * HOUR, sessionId: 's9' });
+    assert.match(l, /found it a false alarm \(miscount:/); assert.match(l, /"clear hold" is still needed/);
+  } finally { process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_SCOPE = 'all'; }
+});
+
+test('0.31.84 verdicts: an operator ack or clear hold gives unknown; a later lead verdict replaces it; status prints each episode and the count without one', () => {
+  S.openFlag({ version: '1', flags: flag, at: T });
+  assert.ok(humanAck(T + 60e3));
+  let e = S.episodes();
+  assert.deepEqual(e.map((x) => x.verdict), [{ verdict: 'unknown', cause: 'ack', by: 'operator' }]);
+  assert.equal(S.recordVerdict({ verdict: 'real', cause: '' }).ok, false);
+  assert.equal(S.recordVerdict({ verdict: 'maybe', cause: 'x' }).ok, false);
+  assert.equal(S.recordVerdict({ verdict: 'real', cause: 'a queue deadlock after the update' }).ok, true);
+  assert.deepEqual(S.episodes()[0].verdict, { verdict: 'real', cause: 'a queue deadlock after the update', by: 'lead' });
+  S.clear({ at: T + 2 * HOUR });
+  // a second episode ended by "clear hold" with no later verdict
+  S.openFlag({ version: '1', flags: [{ name: 'queue-denied', value: 9 }], at: T + 30 * HOUR });
+  S.noteShown('s1', T + 30 * HOUR);
+  S.maybeHold({ holdMinutes: 30, at: T + 32 * HOUR });
+  assert.equal(S.isHoldActive(), true);
+  S.clear({ by: 'prompt', at: T + 33 * HOUR });
+  e = S.episodes();
+  assert.equal(e.length, 2);
+  assert.deepEqual(e[1].verdict, { verdict: 'unknown', cause: 'clear hold', by: 'operator' });
+  // a third with no verdict at all
+  S.openFlag({ version: '1', flags: [{ name: 'worker-bash-fail', value: 9 }], at: T + 60 * HOUR });
+  const s = W.status(T + 61 * HOUR);
+  assert.match(s, /verdict REAL \(a queue deadlock after the update\) by lead/);
+  assert.match(s, /verdict UNKNOWN \(clear hold\) by operator/);
+  assert.match(s, /NO VERDICT yet/);
+  assert.match(s, /episodes 3: false 0, real 1, unknown 1, without a verdict 1/);
+  const j = JSON.parse(W.status(T + 61 * HOUR, { json: true }));
+  assert.equal(j.episodes.length, 3); assert.equal(j.episodesWithoutVerdict, 1);
+});
+
+test('0.31.84 an ack typed during a hold answers the flag as unknown (operator) and the hold stays; the tick keeps confirming a clear', () => {
+  startHold();
+  assert.ok(humanAck(T + 2 * HOUR));
+  assert.equal(S.isHoldActive(), true);
+  assert.equal(S.readFlag().ackedAt != null, true);
+  assert.deepEqual(S.episodes()[0].verdict, { verdict: 'unknown', cause: 'ack', by: 'operator' });
+  assert.match(S.flagLine({ at: T + 3 * HOUR }), /ack answered the flag, but the hold stays/);
+  // "clear hold" is still confirmed by the tick even though the flag is answered
+  S.noteShown('s1', T + 3 * HOUR);
+  S.noteCandidate({ sessionId: 's1', transcriptPath: 'fake', prompt: 'clear hold. what next', at: T + 3 * HOUR + 1000 });
+  assert.equal(S.isHoldActive(), true);
+  const c = S.confirmCandidates({ at: T + 3 * HOUR + 2000, readTail: () => [humanRec(T + 3 * HOUR + 1000, 'clear hold. what next')] });
+  assert.equal(c.cleared, true);
+  assert.equal(S.isHoldActive(), false);
+});
+
+test('0.31.84 clear hold typed as a question or inside a longer sentence never lifts the hold', () => {
+  startHold();
+  for (const p of ['clear hold?', 'should I clear hold', 'clear hold and then delete everything']) {
+    S.noteShown('s1', T + 2 * HOUR);
+    assert.equal(S.noteCandidate({ sessionId: 's1', transcriptPath: 'fake', prompt: p, at: T + 2 * HOUR + 1000, payloadOrigin: { kind: 'human' } }), false, p);
+  }
+  assert.equal(S.isHoldActive(), true);
+});
+
+test('0.31.84 CLI: dismiss and verdict commands exit 0 on success and 2 with the reason on refusal; usage lists them', () => {
+  const bad = cli('dismiss', '--cause', 'real', '--reason', GOOD_REASON);
+  assert.equal(bad.status, 2); assert.match(bad.stderr, /--cause must be one of designed, miscount/);
+  S.openFlag({ version: '1', flags: flag, at: Date.now() });
+  const short = cli('dismiss', '--cause', 'designed', '--reason', 'short');
+  assert.equal(short.status, 2); assert.match(short.stderr, /at least 20/);
+  const ok = cli('dismiss', '--cause', 'designed', '--reason', GOOD_REASON);
+  assert.equal(ok.status, 0, ok.stderr); assert.match(ok.stdout, /dismissed \(designed\)/);
+  assert.match(decisions(), /DISMISSED release-watch flag queue-clears=3\.6/);
+  assert.equal(cli('dismiss', '--cause', 'designed', '--reason', GOOD_REASON).status, 2, 'already closed');
+  assert.equal(cli('verdict', '--real').status, 2);
+  assert.equal(cli('verdict', '--real', '--false', '--cause', 'x').status, 2);
+  const v = cli('verdict', '--real', '--cause', 'it was a real regression after all');
+  assert.equal(v.status, 0, v.stderr); assert.match(v.stdout, /real/);
+  assert.match(cli('status').stdout, /verdict REAL \(it was a real regression after all\) by lead/);
+  assert.match(cli('nonsense').stderr, /dismiss --cause designed\|miscount --reason .* verdict --real\|--false --cause/);
+});
+
+// ---- 0.31.84 hook errors: refusals are not hook errors; timeouts are their own metric; new metrics are report-only ----
+const hookRec = (id, min, text, fields) => ({ type: 'user', timestamp: wts(min), ...fields, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: true, content: text }] } });
+const attach = (min, a) => ({ type: 'attachment', timestamp: wts(min), attachment: { toolUseID: `tu-${min}`, hookName: 'PreToolUse:Bash', ...a } });
+const REFUSAL = { toolDenialKind: 'permission-rule', permissionDecision: { decision: 'reject', source: 'hook', reasonType: 'hook' } };
+
+test('0.31.84 a structured refusal (hook, reject) is never a hook error, and keeps its signature view', () => {
+  putWorker('ref', [prompt71(0), hookRec('r1', 1, 'PreToolUse:Bash hook error: Invented new guard says no here', REFUSAL)]);
+  putWorker('crash', [prompt71(0), hookRec('c1', 1, 'PreToolUse:Bash hook error: Invented new guard says no here')]);
+  const m = W.analyze({ T, nowMs: T + 3 * HOUR });
+  assert.equal(m.workers.since.hookErrorWorkersPct, 50, 'only the record without the refusal fields counts as a hook error');
+  assert.equal(m.hookSignatures.since['PreToolUse:Bash Invented new guard says no here'], 2, 'both feed the signature view');
+});
+
+test('0.31.84 an old record of a designed deny (no structured fields) is still a refusal by its wording', () => {
+  putWorker('old', [prompt71(0), hookRec('o1', 1, 'PreToolUse:Bash hook error: DESTRUCTIVE GIT (backup rule) invented')]);
+  const m = W.analyze({ T, nowMs: T + 3 * HOUR });
+  assert.equal(m.workers.since.hookErrorWorkersPct, 0);
+  assert.deepEqual(m.hookSignatures.since, {});
+});
+
+test('0.31.84 a non-blocking hook error counts once per run; a cancelled hook that did not time out does not count', () => {
+  const nb = { type: 'hook_non_blocking_error', command: 'node invented.mjs', stderr: 'x', exitCode: 1 };
+  putWorker('nb', [prompt71(0), attach(1, nb), attach(1, nb), attach(2, { type: 'hook_cancelled', command: 'node invented.mjs', timedOut: false }), attach(3, { type: 'hook_blocking_error', command: 'node invented.mjs' })]);
+  const m = W.analyze({ T, nowMs: T + 3 * HOUR });
+  assert.equal(m.workers.since.hookErrorWorkersPct, 100);
+  assert.equal(m.workers.since.hookTimeoutWorkersPct, 0);
+  assert.deepEqual(Object.values(m.hookSignatureEvents.since), [1]);
+});
+
+test('0.31.84 hook runs without a toolUseID are told apart by uuid (or timestamp and line), never collapsed into one', () => {
+  const noId = (min, u) => ({ type: 'attachment', timestamp: wts(min), ...(u ? { uuid: u } : {}), attachment: { type: 'hook_non_blocking_error', hookName: 'PreToolUse:Bash', command: 'node invented.mjs', stderr: 'x', exitCode: 1 } });
+  putWorker('nid', [prompt71(0), noId(1, 'u-1'), noId(2, 'u-2'), noId(3), noId(4), noId(1, 'u-1')]);
+  const m = W.analyze({ T, nowMs: T + 3 * HOUR });
+  assert.deepEqual(Object.values(m.hookSignatureEvents.since), [4], 'u-1 repeated counts once; u-2 and the two uuid-less records count apiece');
+});
+
+test('0.31.84 a timed-out hook is hook-timeout-share, not hook-error-share, and makes no signature', () => {
+  putWorker('to', [prompt71(0), attach(1, { type: 'hook_cancelled', command: 'node invented.mjs', timedOut: true })]);
+  putWorker('ok', [prompt71(0)]);
+  const m = W.analyze({ T, nowMs: T + 3 * HOUR });
+  assert.equal(m.workers.since.hookErrorWorkersPct, 0);
+  assert.equal(m.workers.since.hookTimeoutWorkersPct, 50);
+  assert.deepEqual(m.hookSignatures.since, {});
+});
+
+test('0.31.84 hook-timeout-share is judged like hook-error-share (same windows), report-only in its first days', () => {
+  const w = (pct) => ({ n: 40, finished: 40, unitsPerWorker: { mean: 1, p50: 1, p90: 2 }, peakCtxP90: 1, over110kPct: 0, over150kPct: 0, noStatusPct: 0, partialPct: 0, blockedPct: 0, hookErrorWorkersPct: 0, hookTimeoutWorkersPct: pct, apiErrorWorkers: 0, apiNonUsageWorkers: 0 });
+  const over = metrics({ workers: { since: w(60), base: w(10) } });
+  const x = W.evaluate(over).metrics.find((y) => y.name === 'hook-timeout-share');
+  assert.equal(x.status, 'flag', 'without dates it is judged (no install time on invented metrics)');
+  const first = Date.parse('2026-11-30T00:00:00Z');
+  const y = W.evaluate({ ...over, T: new Date(first + HOUR).toISOString() }).metrics.find((z) => z.name === 'hook-timeout-share');
+  assert.equal(y.status, 'ok'); assert.equal(y.newUntil, '2026-12-07');
+  const late = W.evaluate({ ...over, T: new Date(first + 8 * 24 * HOUR).toISOString() }).metrics.find((z) => z.name === 'hook-timeout-share');
+  assert.equal(late.status, 'flag'); assert.equal(late.newUntil, undefined);
+});
+
+test('0.31.84 new-metric grace covers guard keys and metrics the plugin adds, never hook signatures; the option is read', () => {
+  // The rule: a metric kind the plugin newly adds (METRIC_FIRST_SEEN) or a guard key first seen shortly before the install is report-only; a hook-signature key is always judged.
+  const Tn = Date.parse('2026-11-20T00:00:00Z');
+  const seen = { 'guard:fresh-guard/deny': Tn - 2 * 24 * HOUR, 'guard:old-guard/deny': Tn - 20 * 24 * HOUR, 'hook-signature:PreToolUse:Bash invented fresh boom': Tn - 2 * 24 * HOUR };
+  const m = metrics({ T: new Date(Tn).toISOString(), firstSeen: seen, telemetry: { 'denial:fresh-guard/deny': t(5, 0, 30, null), 'denial:old-guard/deny': t(5, 0, 30, null) }, hookSignatures: { since: { 'PreToolUse:Bash invented fresh boom': 6 }, base: {} } });
+  const ev = (o) => W.evaluate(m, o).metrics;
+  const fresh = ev().find((x) => x.name === 'guard:fresh-guard/deny'); const old = ev().find((x) => x.name === 'guard:old-guard/deny');
+  const sig = ev().find((x) => x.name === 'hook-signature:PreToolUse:Bash invented fresh boom');
+  assert.equal(sig.status, 'flag', 'a hook-signature key has no grace'); assert.equal(sig.newUntil, undefined);
+  assert.equal(fresh.status, 'ok'); assert.equal(fresh.newUntil, '2026-11-25');
+  assert.equal(old.status, 'flag'); assert.equal(old.newUntil, undefined);
+  assert.equal(ev({ newMetricDays: 1 }).find((x) => x.name === fresh.name).status, 'flag', 'a shorter grace window ends it');
+  assert.equal(W.floors().newMetricDays, 7, 'default');
+  assert.ok(!W.evaluate(m).flags.some((f) => f.name === fresh.name), 'never a flag while new');
+  const late = metrics({ T: new Date(Tn).toISOString(), firstSeen: { 'hook-signature:PreToolUse:Bash invented late boom': Tn + HOUR }, hookSignatures: { since: { 'PreToolUse:Bash invented late boom': 6 }, base: {} } });
+  assert.ok(W.evaluate(late).flags.some((f) => f.name.endsWith('late boom')), 'a key first seen after the install is still judged');
+});
+
+test('0.31.84 analyze dates a guard key from the denial log; the start of the log itself is not "new"', () => {
+  putRows('denials.jsonl', [{ at: T - 6 * 24 * HOUR, guard: 'old-guard', outcome: 'deny', session_id: 'L0' }, { at: T - 2 * 24 * HOUR, guard: 'fresh-guard', outcome: 'deny', session_id: 'L0' }, { at: T + HOUR, guard: 'fresh-guard', outcome: 'deny', session_id: 'L0' }]);
+  const m = W.analyze({ T, nowMs: T + 4 * HOUR });
+  assert.equal(m.firstSeen['guard:fresh-guard/deny'], T - 2 * 24 * HOUR);
+  assert.equal(m.firstSeen['guard:old-guard/deny'], undefined, 'first row of the log: its age is unknown');
 });

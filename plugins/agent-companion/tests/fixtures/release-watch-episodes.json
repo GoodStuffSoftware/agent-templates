@@ -1,0 +1,976 @@
+{
+ "note": "Numbers from the release watch check log, one entry per conclusive check: only the metrics that flagged, plus the 2 conclusive checks before each flag of the same version (for confirmation). Hook signatures carry a generic label. fixed = a documented correction.",
+ "episodes": [
+  {
+   "id": 1,
+   "cause": "small-n",
+   "start": "2026-11-22T22:20Z",
+   "hold": null,
+   "v1": true,
+   "checks": [
+    {
+     "at": "2026-11-22T22:20Z",
+     "version": "0.31.63",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "spawn-rewrites",
+       "unit": "/100",
+       "n": 26,
+       "ev": 1,
+       "base": null,
+       "limit": 3,
+       "value": 3.8
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": 2,
+   "cause": "small-n",
+   "start": "2026-11-23T17:00Z",
+   "hold": "2026-11-23T17:40:00Z",
+   "checks": [
+    {
+     "at": "2026-11-23T17:00Z",
+     "version": "0.31.64",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "blocked-share",
+       "unit": "%",
+       "n": 39,
+       "ev": 3,
+       "base": 1.8,
+       "limit": 6,
+       "value": 7.7
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": 3,
+   "cause": "real",
+   "start": "2026-11-23T23:00Z",
+   "hold": null,
+   "checks": [
+    {
+     "at": "2026-11-23T23:00Z",
+     "version": "0.31.65",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "handoff-hard-deny",
+       "unit": "/100",
+       "n": 38,
+       "ev": 6,
+       "base": 0.2,
+       "limit": 2,
+       "value": 15.8
+      },
+      {
+       "name": "handoff-end-block",
+       "unit": "/100",
+       "n": 38,
+       "ev": 5,
+       "base": 1.5,
+       "limit": 10,
+       "value": 13.2
+      },
+      {
+       "name": "hook-signature:designed-handoff-limit",
+       "unit": "workers",
+       "n": 38,
+       "ev": 8,
+       "base": 0,
+       "limit": 5,
+       "value": 8
+      },
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 37,
+       "ev": 19,
+       "base": 14.2,
+       "limit": 35,
+       "value": 51.4
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": 4,
+   "cause": "designed",
+   "start": "2026-11-23T23:40Z",
+   "hold": null,
+   "checks": [
+    {
+     "at": "2026-11-23T23:00Z",
+     "version": "0.31.65",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "handoff-hard-deny",
+       "unit": "/100",
+       "n": 38,
+       "ev": 6,
+       "base": 0.2,
+       "limit": 2,
+       "value": 15.8
+      },
+      {
+       "name": "handoff-end-block",
+       "unit": "/100",
+       "n": 38,
+       "ev": 5,
+       "base": 1.5,
+       "limit": 10,
+       "value": 13.2
+      },
+      {
+       "name": "hook-signature:designed-handoff-limit",
+       "unit": "workers",
+       "n": 38,
+       "ev": 8,
+       "base": 0,
+       "limit": 5,
+       "value": 8
+      },
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 37,
+       "ev": 19,
+       "base": 14.2,
+       "limit": 35,
+       "value": 51.4
+      }
+     ]
+    },
+    {
+     "at": "2026-11-23T23:40Z",
+     "version": "0.31.65",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "hook-signature:harness-isolated-worktree",
+       "unit": "workers",
+       "n": 20,
+       "ev": 10,
+       "base": 0,
+       "limit": 5,
+       "value": 10
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": 5,
+   "cause": "designed",
+   "start": "2026-11-24T05:50Z",
+   "hold": "2026-11-25T03:50:00Z",
+   "checks": [
+    {
+     "at": "2026-11-24T04:10Z",
+     "version": "0.31.68",
+     "verdict": "clean",
+     "flags": []
+    },
+    {
+     "at": "2026-11-24T05:10Z",
+     "version": "0.31.68",
+     "verdict": "clean",
+     "flags": []
+    },
+    {
+     "at": "2026-11-24T05:50Z",
+     "version": "0.31.68",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 23,
+       "ev": 11,
+       "base": 15.8,
+       "limit": 35,
+       "value": 47.8
+      }
+     ]
+    },
+    {
+     "at": "2026-11-24T17:20Z",
+     "version": "0.31.68",
+     "verdict": "clean",
+     "flags": []
+    },
+    {
+     "at": "2026-11-24T19:10Z",
+     "version": "0.31.68",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 36,
+       "ev": 13,
+       "base": 18.4,
+       "limit": 35,
+       "value": 36.1
+      }
+     ]
+    },
+    {
+     "at": "2026-11-24T21:20Z",
+     "version": "0.31.68",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "blocked-share",
+       "unit": "%",
+       "n": 76,
+       "ev": 5,
+       "base": 1.9,
+       "limit": 6,
+       "value": 6.6
+      }
+     ]
+    },
+    {
+     "at": "2026-11-25T01:20Z",
+     "version": "0.31.68",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 83,
+       "ev": 35,
+       "base": 8.9,
+       "limit": 35,
+       "value": 42.2
+      }
+     ]
+    },
+    {
+     "at": "2026-11-25T03:10Z",
+     "version": "0.31.68",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "hook-signature:designed-resource-gate",
+       "unit": "workers",
+       "n": 94,
+       "ev": 6,
+       "base": 0,
+       "limit": 5,
+       "value": 6
+      },
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 90,
+       "ev": 43,
+       "base": 10.3,
+       "limit": 35,
+       "value": 47.8
+      }
+     ]
+    },
+    {
+     "at": "2026-11-25T03:50Z",
+     "version": "0.31.68",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 20,
+       "ev": 11,
+       "base": 10.7,
+       "limit": 35,
+       "value": 55
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": 6,
+   "cause": "miscount",
+   "start": "2026-11-25T19:40Z",
+   "hold": null,
+   "checks": [
+    {
+     "at": "2026-11-25T19:40Z",
+     "version": "0.31.70",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "api-errors",
+       "unit": "workers",
+       "n": 124,
+       "ev": 2,
+       "base": 1,
+       "limit": 3,
+       "value": 2
+      }
+     ]
+    },
+    {
+     "at": "2026-11-25T19:50Z",
+     "version": "0.31.70",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "api-errors",
+       "unit": "workers",
+       "n": 134,
+       "ev": 2,
+       "base": 1,
+       "limit": 3,
+       "value": 2
+      }
+     ]
+    },
+    {
+     "at": "2026-11-25T22:40Z",
+     "version": "0.31.70",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "hook-signature:designed-scope-tripwire",
+       "unit": "workers",
+       "n": 140,
+       "ev": 5,
+       "base": 0,
+       "limit": 5,
+       "value": 5
+      },
+      {
+       "name": "no-final-status",
+       "unit": "%",
+       "n": 140,
+       "ev": 23,
+       "base": 3.5,
+       "limit": 15,
+       "value": 16.4
+      },
+      {
+       "name": "api-errors",
+       "unit": "workers",
+       "n": 140,
+       "ev": 16,
+       "base": 3,
+       "limit": 3,
+       "value": 16
+      }
+     ]
+    },
+    {
+     "at": "2026-11-26T02:40Z",
+     "version": "0.31.70",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "guard:delegation/deny",
+       "unit": "/h",
+       "n": 5,
+       "ev": 30,
+       "base": 2.9,
+       "limit": 5.9,
+       "value": 7.5,
+       "hoursN": true
+      },
+      {
+       "name": "hook-signature:designed-resource-gate",
+       "unit": "workers",
+       "n": 148,
+       "ev": 6,
+       "base": 0,
+       "limit": 5,
+       "value": 6
+      },
+      {
+       "name": "hook-signature:designed-worktree-remove",
+       "unit": "workers",
+       "n": 148,
+       "ev": 5,
+       "base": 0,
+       "limit": 5,
+       "value": 5
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": 7,
+   "cause": "unrecorded",
+   "start": "2026-11-26T13:50Z",
+   "hold": null,
+   "checks": [
+    {
+     "at": "2026-11-26T13:50Z",
+     "version": "0.31.71",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "guard:delegation/deny",
+       "unit": "/lead-h",
+       "n": 3,
+       "ev": 17,
+       "base": 1.15,
+       "limit": 2.31,
+       "value": 2.43,
+       "hoursN": true
+      }
+     ]
+    },
+    {
+     "at": "2026-11-26T15:00Z",
+     "version": "0.31.71",
+     "verdict": "clean",
+     "flags": []
+    },
+    {
+     "at": "2026-11-26T17:50Z",
+     "version": "0.31.71",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 51,
+       "ev": 21,
+       "base": 10.7,
+       "limit": 35,
+       "value": 41.2
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": 8,
+   "cause": "miscount",
+   "start": "2026-11-26T21:50Z",
+   "hold": "2026-11-27T10:10:00Z",
+   "checks": [
+    {
+     "at": "2026-11-26T21:50Z",
+     "version": "0.31.74",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 113,
+       "ev": 47,
+       "base": 9.7,
+       "limit": 35,
+       "value": 41.6
+      }
+     ]
+    },
+    {
+     "at": "2026-11-26T22:50Z",
+     "version": "0.31.74",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 47,
+       "ev": 24,
+       "base": 15,
+       "limit": 35,
+       "value": 51.1
+      }
+     ]
+    },
+    {
+     "at": "2026-11-26T23:10Z",
+     "version": "0.31.74",
+     "verdict": "clean",
+     "flags": []
+    },
+    {
+     "at": "2026-11-26T23:30Z",
+     "version": "0.31.74",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 44,
+       "ev": 16,
+       "base": 9.2,
+       "limit": 35,
+       "value": 36.4
+      }
+     ]
+    },
+    {
+     "at": "2026-11-27T00:50Z",
+     "version": "0.31.74",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 124,
+       "ev": 53,
+       "base": 13.1,
+       "limit": 35,
+       "value": 42.7
+      }
+     ]
+    },
+    {
+     "at": "2026-11-27T01:10Z",
+     "version": "0.31.74",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 39,
+       "ev": 15,
+       "base": 12.7,
+       "limit": 35,
+       "value": 38.5
+      }
+     ]
+    },
+    {
+     "at": "2026-11-27T01:50Z",
+     "version": "0.31.74",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 39,
+       "ev": 20,
+       "base": 17.5,
+       "limit": 35,
+       "value": 51.3
+      }
+     ]
+    },
+    {
+     "at": "2026-11-27T04:50Z",
+     "version": "0.31.74",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 142,
+       "ev": 62,
+       "base": 9.7,
+       "limit": 35,
+       "value": 43.7
+      }
+     ]
+    },
+    {
+     "at": "2026-11-27T05:50Z",
+     "version": "0.31.74",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 26,
+       "ev": 12,
+       "base": 17.9,
+       "limit": 35,
+       "value": 46.2
+      }
+     ]
+    },
+    {
+     "at": "2026-11-27T08:50Z",
+     "version": "0.31.74",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 72,
+       "ev": 31,
+       "base": 14.1,
+       "limit": 35,
+       "value": 43.1
+      }
+     ]
+    },
+    {
+     "at": "2026-11-27T09:30Z",
+     "version": "0.31.74",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "spawn-rewrites",
+       "unit": "/100",
+       "n": 34,
+       "ev": 4,
+       "base": 0.7,
+       "limit": 3,
+       "value": 11.8
+      },
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 24,
+       "ev": 13,
+       "base": 11.1,
+       "limit": 35,
+       "value": 54.2
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": 9,
+   "cause": "unrecorded",
+   "start": "2026-11-27T18:20Z",
+   "hold": null,
+   "checks": [
+    {
+     "at": "2026-11-27T18:20Z",
+     "version": "0.31.76",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "handoff-hard-deny",
+       "unit": "/100",
+       "n": 57,
+       "ev": 3,
+       "base": 0.4,
+       "limit": 2,
+       "value": 5.3
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": 10,
+   "cause": "unrecorded",
+   "start": "2026-11-27T23:20Z",
+   "hold": null,
+   "checks": [
+    {
+     "at": "2026-11-27T23:20Z",
+     "version": "0.31.79",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "handoff-hard-deny",
+       "unit": "/100",
+       "n": 116,
+       "ev": 3,
+       "base": 0.6,
+       "limit": 2,
+       "value": 2.6
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": 11,
+   "cause": "miscount",
+   "start": "2026-11-28T00:30Z",
+   "hold": "2026-11-28T01:20:00Z",
+   "checks": [
+    {
+     "at": "2026-11-27T23:20Z",
+     "version": "0.31.79",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "handoff-hard-deny",
+       "unit": "/100",
+       "n": 116,
+       "ev": 3,
+       "base": 0.6,
+       "limit": 2,
+       "value": 2.6
+      }
+     ]
+    },
+    {
+     "at": "2026-11-28T00:30Z",
+     "version": "0.31.79",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "polling-waste",
+       "unit": "/100",
+       "n": 68,
+       "ev": 19,
+       "base": 5.2,
+       "limit": 18,
+       "value": 27.9
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": 12,
+   "cause": "unrecorded",
+   "start": "2026-11-28T07:10Z",
+   "hold": null,
+   "checks": [
+    {
+     "at": "2026-11-28T07:10Z",
+     "version": "0.31.80",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "guard:delegation/deny",
+       "unit": "/lead-h",
+       "n": 4,
+       "ev": 37,
+       "base": 1.01,
+       "limit": 2.02,
+       "value": 2.06,
+       "hoursN": true
+      },
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 29,
+       "ev": 11,
+       "base": 11,
+       "limit": 35,
+       "value": 37.9
+      }
+     ]
+    },
+    {
+     "at": "2026-11-28T08:40Z",
+     "version": "0.31.80",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "guard:delegation/deny",
+       "unit": "/lead-h",
+       "n": 2,
+       "ev": 21,
+       "base": 1.01,
+       "limit": 2.02,
+       "value": 2.1,
+       "hoursN": true
+      },
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 50,
+       "ev": 18,
+       "base": 13,
+       "limit": 35,
+       "value": 36
+      }
+     ]
+    },
+    {
+     "at": "2026-11-28T09:50Z",
+     "version": "0.31.80",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "guard:delegation/deny",
+       "unit": "/lead-h",
+       "n": 2,
+       "ev": 27,
+       "base": 1.01,
+       "limit": 2.02,
+       "value": 2.45,
+       "hoursN": true
+      }
+     ]
+    },
+    {
+     "at": "2026-11-28T11:10Z",
+     "version": "0.31.80",
+     "verdict": "clean",
+     "flags": []
+    },
+    {
+     "at": "2026-11-28T12:40Z",
+     "version": "0.31.80",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "guard:delegation/deny",
+       "unit": "/lead-h",
+       "n": 2,
+       "ev": 16,
+       "base": 1.01,
+       "limit": 2.02,
+       "value": 3.2,
+       "hoursN": true
+      },
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 25,
+       "ev": 13,
+       "base": 13.1,
+       "limit": 35,
+       "value": 52
+      }
+     ]
+    },
+    {
+     "at": "2026-11-28T14:20Z",
+     "version": "0.31.80",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "partial-share",
+       "unit": "%",
+       "n": 23,
+       "ev": 11,
+       "base": 14.5,
+       "limit": 35,
+       "value": 47.8
+      }
+     ]
+    },
+    {
+     "at": "2026-11-28T15:30Z",
+     "version": "0.31.80",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "guard:delegation/deny",
+       "unit": "/lead-h",
+       "n": 2,
+       "ev": 40,
+       "base": 1.01,
+       "limit": 2.02,
+       "value": 6.67,
+       "hoursN": true
+      }
+     ]
+    },
+    {
+     "at": "2026-11-28T16:40Z",
+     "version": "0.31.80",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "guard:delegation/deny",
+       "unit": "/lead-h",
+       "n": 2,
+       "ev": 62,
+       "base": 1.01,
+       "limit": 2.02,
+       "value": 7.75,
+       "hoursN": true
+      }
+     ]
+    },
+    {
+     "at": "2026-11-28T17:40Z",
+     "version": "0.31.80",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "guard:delegation/deny",
+       "unit": "/lead-h",
+       "n": 2,
+       "ev": 18,
+       "base": 1.01,
+       "limit": 2.02,
+       "value": 2.25,
+       "hoursN": true
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": 13,
+   "cause": "unrecorded",
+   "start": "2026-11-29T09:30Z",
+   "hold": null,
+   "checks": [
+    {
+     "at": "2026-11-29T09:30Z",
+     "version": "0.31.83",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "guard:delegation/deny",
+       "unit": "/lead-h",
+       "n": 3,
+       "ev": 12,
+       "base": 1.47,
+       "limit": 2.95,
+       "value": 3,
+       "hoursN": true
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": 14,
+   "cause": "miscount",
+   "start": "2026-11-29T18:20Z",
+   "hold": "2026-11-29T19:00:00Z",
+   "checks": [
+    {
+     "at": "2026-11-29T09:30Z",
+     "version": "0.31.83",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "guard:delegation/deny",
+       "unit": "/lead-h",
+       "n": 3,
+       "ev": 12,
+       "base": 1.47,
+       "limit": 2.95,
+       "value": 3,
+       "hoursN": true
+      }
+     ]
+    },
+    {
+     "at": "2026-11-29T18:20Z",
+     "version": "0.31.83",
+     "verdict": "flag",
+     "flags": [
+      {
+       "name": "hook-error-share",
+       "unit": "%",
+       "n": 42,
+       "ev": 8,
+       "base": 2.9,
+       "limit": 17.9,
+       "value": 19,
+       "fixed": {
+        "by": "0.31.84 refusal/crash split",
+        "ev": 0
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

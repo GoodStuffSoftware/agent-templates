@@ -12,7 +12,7 @@
 import { readFileSync, writeFileSync, appendFileSync, existsSync, unlinkSync, renameSync, mkdirSync, openSync, fstatSync, readSync, closeSync, readdirSync, statSync } from 'node:fs';
 import { join, resolve as resolvePath } from 'node:path';
 import { createHash } from 'node:crypto';
-import { stateDir, opt } from './context.mjs';
+import { stateDir, opt, claudeDir } from './context.mjs';
 import { createRequire } from 'node:module';
 import { normalizeSignature } from './designed-denies.mjs';
 
@@ -43,6 +43,7 @@ export const paths = () => {
     hold: join(d, 'release-hold.json'),
     checks: join(d, 'release-watch-checks.jsonl'),
     standing: join(d, 'release-watch-standing.json'),
+    outages: join(d, 'release-watch-outages.json'),
     heldSessions: join(d, 'release-hold-sessions.json'),
     messagePending: join(d, 'release-hold-message-pending.json'),
     owner: join(d, 'release-owner.json'),
@@ -115,7 +116,9 @@ export function meetsHoldFloor(x) {
 export function holdScope() {
   try { return String(opt('release_watch_hold_scope', 'releases')).trim().toLowerCase() === 'all' ? 'all' : 'releases'; } catch { return 'releases'; }
 }
-const holdable = (flags) => (Array.isArray(flags) ? flags : []).filter((x) => x && !NO_HOLD_FLAGS.has(x.name) && meetsHoldFloor(x));
+// 0.31.84: a flag holds only when it is confirmed (chainChecks sets confirmed: the same metric flagged in 2 of the last 3 conclusive checks of the release,
+// or the since-install window breaches it too). A flag without the field (written before 0.31.84) is treated as confirmed, so an old open flag still holds.
+const holdable = (flags) => (Array.isArray(flags) ? flags : []).filter((x) => x && !NO_HOLD_FLAGS.has(x.name) && x.confirmed !== false && meetsHoldFloor(x));
 export const holdableFlags = holdable;
 const levelOf = (f) => (typeof f.level === 'number' ? f.level : typeof f.value === 'number' ? f.value : null);
 // 0.31.70 named a hook-signature flag with the raw error text; 0.31.71 collapses paths and numbers first. An answer stored under the old name still holds for the new one, so the upgrade does not raise it again.
@@ -163,7 +166,9 @@ export function openFlag({ version, T, chain, check, flags, at = now() } = {}) {
       clearedAt: null,
       cooldown: cool,
     };
-    return writeJson(paths().flag, next) ? next : null;
+    if (!writeJson(paths().flag, next)) return null;
+    if (!open) appendRow({ at: iso(at), event: 'flag-open', episode: next.openedAt, version: next.version, flags: fresh.map((x) => ({ name: x.name, value: x.value })) }); // one row per episode: verdicts attach to it
+    return next;
   } catch { return null; }
 }
 
@@ -288,8 +293,19 @@ export function noteShown(sessionId, at = now()) {
   } catch { return false; }
 }
 
-// The operator's words that lift a hold: a short prompt saying "clear hold" or "release hold".
-export const CLEAR_WORDS_RE = /^(please\s+)?(clear|release)\s+(the\s+)?hold[.!]*$/i;
+// The operator's words, counted when they START the prompt (0.31.84): "clear hold", "clear hold. what next", "please clear the hold, then ...".
+// Up to two polite openers may come first ("ok", "yes", "yeah", "please", each with an optional comma) and one "please" may follow the phrase
+// ("clear hold please", "clear hold, please."). The phrase must end its clause (end of text, or a . , ; : ! em/en dash or line break right after it,
+// or a dash after whitespace: "clear hold and then delete everything" and "clear hold-all" do not count), and the first sentence must not be a
+// question ("clear hold?", "should I clear hold" do not count). The same rule serves "reopen flag".
+const startsWith = (text, phraseSrc) => {
+  const t = String(text ?? '').trim();
+  const m = new RegExp(`^(?:(?:ok|yes|yeah|please)\\b(?:,\\s*|\\s+)){0,2}${phraseSrc}(?:\\s*,?\\s*please)?(?=\\s*(?:$|[.,;:!\\n\\u2014\\u2013])|\\s+-)`, 'i').exec(t);
+  if (!m) return false;
+  return !t.slice(m[0].length).split(/[.!\n]/)[0].includes('?');
+};
+export const isClearText = (text) => startsWith(text, '(?:clear|release)\\s+(?:the\\s+)?hold');
+export const isReopenText = (text) => startsWith(text, 're-?open\\s+(?:the\\s+)?flag');
 // Ack intent: a reply answers the flag only when it SAYS so. The notice asks for "ack" (or "keep it" / "no rollback"); a plain
 // equivalent counts too. Every clause of the reply must be an ack phrase or filler, and a question never counts, so "Well analysis
 // please" or "why did it flag?" leaves the flag open and the countdown running.
@@ -314,59 +330,219 @@ export function isAckText(text) {
   } catch { return false; }
 }
 
-const ackWrite = (f, { session, promptAt, confirmedAt, signal }) => {
-  const ack = { session, promptAt: iso(promptAt), confirmedAt: iso(confirmedAt), signal, shownAt: (f.shownTo || {})[session] ?? null };
-  const next = { ...f, ackedAt: iso(promptAt), ack, candidates: [], cooldown: answerLevels(f, promptAt, f.cooldown) };
-  return writeJson(paths().flag, next) ? ack : null;
+// The ack words at the START of the prompt: the first sentence is an ack ("ack. what next" counts; "ack?" and "why did it flag?" do not).
+export function isAckStart(text) {
+  try {
+    const t = String(text ?? '').trim().replace(/(\d)\.(?=\d)/g, '$1\u0001');
+    return isAckText(t.split(/[.!\n]/)[0].replace(/\u0001/g, '.'));
+  } catch { return false; }
+}
+
+// ---- episodes and verdicts (0.31.84) ----
+// An episode is one flag from its opening to its end; its id is the flag's openedAt. Rows carry it: 'flag-open' when it opens, 'dismiss' (a lead,
+// verdict false), 'verdict' (an operator ack or clear = unknown; a lead's later real|false), 'reopen' (the operator overturns a dismissal).
+export const VERDICTS = ['false', 'real', 'unknown'];
+export function verdictOf(episode, rows = readRows()) {
+  let v = null;
+  for (const r of rows) {
+    if (!r || r.episode !== episode) continue;
+    if (r.event === 'dismiss') v = { verdict: 'false', cause: r.cause ?? null, by: 'lead' };
+    else if (r.event === 'verdict' && VERDICTS.includes(r.verdict)) { if (r.by === 'operator' && r.verdict === 'unknown' && v) continue; v = { verdict: r.verdict, cause: r.cause ?? null, by: r.by ?? null }; }
+    else if (r.event === 'reopen') v = null;
+  }
+  return v;
+}
+export function episodes(rows = readRows()) {
+  const out = [];
+  for (const r of rows) if (r && r.event === 'flag-open' && r.episode && !out.some((e) => e.episode === r.episode)) out.push({ episode: r.episode, version: r.version ?? null, flags: r.flags ?? [] });
+  return out.map((e) => ({ ...e, verdict: verdictOf(e.episode, rows) }));
+}
+// An operator's answer (ack, clear hold) ends the episode as unknown unless a verdict is already there.
+const operatorVerdict = (f, cause, at) => {
+  try { if (f && f.openedAt && !verdictOf(f.openedAt)) appendRow({ at: iso(at), event: 'verdict', episode: f.openedAt, version: f.version ?? null, verdict: 'unknown', cause, by: 'operator' }); } catch { /* never throws */ }
 };
 
+const ackWrite = (f, { session, promptAt, confirmedAt, signal, candidates = [] }) => {
+  const ack = { session, promptAt: iso(promptAt), confirmedAt: iso(confirmedAt), signal, shownAt: (f.shownTo || {})[session] ?? null };
+  const next = { ...f, ackedAt: iso(promptAt), ack, candidates, cooldown: answerLevels(f, promptAt, f.cooldown) };
+  if (!writeJson(paths().flag, next)) return null;
+  operatorVerdict(f, 'ack', confirmedAt);
+  return ack;
+};
+
+// A dismissed flag the operator can still overturn: closed, carrying its dismissal, not yet reopened.
+const canReopen = (f) => !!(f && f.dismissal && !f.dismissal.reopenedAt && f.clearedAt);
+
 // A prompt typed in a session that was shown the flag on an earlier turn. A payload origin of 'human' acks at once; anything else
-// becomes a candidate that confirmCandidates() checks against the transcript. During a hold only the clear-hold words are recorded
-// (a confirmed typed "clear hold" ends the hold). Never stores prompt text, only a sha.
+// becomes a candidate that confirmCandidates() checks against the transcript. During a hold the clear-hold words are recorded (a confirmed
+// typed "clear hold" ends the hold), and an ack answers the flag but never lifts the hold (0.31.84). "reopen flag" is recorded for a dismissed
+// flag (confirmReopen). The words count at the START of the prompt (isClearText, isAckStart). Never stores prompt text, only a sha.
 export function noteCandidate({ sessionId, transcriptPath, prompt, payloadOrigin, at = now() } = {}) {
   try {
     const f = readFlag();
-    if (!flagIsOpen(f) || f.ackedAt || !sessionId) return false;
+    if (!f || !sessionId) return false;
     const text = String(prompt ?? '').trim();
     const held = isHoldActive();
-    if (held && !CLEAR_WORDS_RE.test(text)) return false;
-    if (!held && !isAckText(text)) return false; // a question or a request for analysis is not an ack: the flag stays open
+    const humanPayload = !!(payloadOrigin && payloadOrigin.kind === 'human');
+    const cands = Array.isArray(f.candidates) ? [...f.candidates] : [];
+    const rec = { session: sessionId, transcriptPath: transcriptPath || null, at: iso(at), sha: promptSha(text), len: text.length };
+    if (isReopenText(text)) {
+      if (!canReopen(f)) return false;
+      if (humanPayload) return !!reopenFlag({ at });
+      cands.push({ ...rec, reopen: true });
+      return writeJson(paths().flag, { ...f, candidates: cands.slice(-20) });
+    }
+    let kind = null;
+    if (held && isClearText(text)) kind = 'clear';
+    else if (flagIsOpen(f) && !f.ackedAt && isAckStart(text)) kind = 'ack'; // a question or a request for analysis is not an ack: the flag stays open
+    if (!kind) return false;
     const shown = Date.parse((f.shownTo || {})[sessionId]);
     if (!(shown > 0) || !(shown < at)) return false;
-    if (!held && payloadOrigin && payloadOrigin.kind === 'human') {
-      return !!ackWrite(f, { session: sessionId, promptAt: at, confirmedAt: at, signal: HUMAN_SIGNAL.payload });
+    if (kind === 'ack' && humanPayload) {
+      return !!ackWrite(f, { session: sessionId, promptAt: at, confirmedAt: at, signal: HUMAN_SIGNAL.payload, candidates: held ? cands : [] });
     }
-    const cands = Array.isArray(f.candidates) ? [...f.candidates] : [];
-    cands.push({ session: sessionId, transcriptPath: transcriptPath || null, at: iso(at), sha: promptSha(text), len: text.length, ...(held ? { clear: true } : {}) });
+    cands.push({ ...rec, ...(kind === 'clear' ? { clear: true } : {}) });
     return writeJson(paths().flag, { ...f, candidates: cands.slice(-20) });
   } catch { return false; }
 }
 
 // Checks every candidate against its transcript tail. A match acks (ackedAt = the prompt time); a candidate past the TTL with no
-// match is dropped and logged. Acts only on an open, unanswered flag. During a hold only a clear-hold candidate is looked at, and a
-// match ends the hold. Returns the ack (or the clear result) or null.
+// match is dropped and logged. During a hold a clear-hold match ends the hold, and an ack match answers the flag and leaves the hold on.
+// Returns the ack (or the clear result) or null.
 export function confirmCandidates({ at = now(), readTail = defaultTail } = {}) {
   try {
-    const f = readFlag();
-    if (!flagIsOpen(f) || f.ackedAt) return null;
+    const f0 = readFlag();
+    if (!f0) return null;
     const held = isHoldActive();
-    const cands = Array.isArray(f.candidates) ? f.candidates : [];
+    if (!held && (!flagIsOpen(f0) || f0.ackedAt)) return null;
+    const cands = Array.isArray(f0.candidates) ? f0.candidates : [];
     if (!cands.length) return null;
     const ttl = Number(opt('release_watch_ack_ttl_minutes', 10)) * 60e3 || CANDIDATE_TTL_MS;
     const keep = [];
+    let answered = null;
     for (const c of cands) {
+      if (c.reopen) { keep.push(c); continue; } // confirmReopen's
       if (c.clear && !held) continue; // the hold it was for is gone
-      if (held && !c.clear) { keep.push(c); continue; }
+      if (!c.clear && held && (answered || f0.ackedAt || !flagIsOpen(f0))) continue; // the flag is already answered
       const ct = Date.parse(c.at);
       if (matchHumanPrompt(c.transcriptPath, c.sha, ct - MATCH_BEFORE_MS, ct + MATCH_AFTER_MS, readTail)) {
         // The lift records the sessions to message (clear -> markHoldCleared, owed); the next lead prompt claims them (takeOwedMessages).
-        if (held) { const lifted = clear({ by: 'prompt', at }); return { signal: HUMAN_SIGNAL.transcript, cleared: true, heldSessions: lifted.heldSessions }; }
-        return ackWrite(f, { session: c.session, promptAt: ct, confirmedAt: at, signal: HUMAN_SIGNAL.transcript });
+        if (c.clear) { const lifted = clear({ by: 'prompt', at }); return { signal: HUMAN_SIGNAL.transcript, cleared: true, heldSessions: lifted.heldSessions }; }
+        if (!held) return ackWrite(f0, { session: c.session, promptAt: ct, confirmedAt: at, signal: HUMAN_SIGNAL.transcript });
+        answered = ackWrite(f0, { session: c.session, promptAt: ct, confirmedAt: at, signal: HUMAN_SIGNAL.transcript, candidates: [] });
+        continue;
       }
       if (at - ct > ttl) appendRow({ at: iso(at), event: 'ack-rejected', session: c.session, reason: 'no human record' });
       else keep.push(c);
     }
-    if (keep.length !== cands.length) writeJson(paths().flag, { ...f, candidates: keep });
+    if (answered || keep.length !== cands.length) { const cur = readFlag() || f0; writeJson(paths().flag, { ...cur, candidates: keep }); }
+    return answered;
+  } catch { return null; }
+}
+
+// ---- dismissal (0.31.84) ----
+// A lead that analysed an open flag and found it designed behaviour or a counting error dismisses it through the CLI. It closes the flag
+// (no hold starts from it), writes a row (origin lead, verdict false) and one line in the operator's decision log. It never lifts a hold.
+export const DISMISS_CAUSES = ['designed', 'miscount'];
+export const DISMISS_MIN_REASON = 20;
+const oneLine = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+const flagNames = (f) => (f.flags || []).map((x) => `${x.name}=${x.value}`).join(', ');
+
+// One line under the first "Pending review" heading of <claude dir>/DECISIONS.md (the operator's decision log). Honours the home directory setting
+// (claudeDir). Returns the path written or null (never throws).
+export function logDecisionLine(line) {
+  try {
+    const file = join(claudeDir(), 'DECISIONS.md');
+    let text = existsSync(file) ? readFileSync(file, 'utf8') : '';
+    const eol = text.includes('\r\n') ? '\r\n' : '\n';
+    const m = /^##[ \t]+Pending review[^\r\n]*(?:\r?\n)?/mi.exec(text);
+    if (m) {
+      const end = m.index + m[0].length;
+      const blank = /^\r?\n/.exec(text.slice(end));
+      const pos = end + (blank ? blank[0].length : 0);
+      text = text.slice(0, pos) + (m[0].endsWith("\n") ? "" : eol) + (blank ? "" : eol) + line + eol + text.slice(pos);
+    } else {
+      text += (text && !text.endsWith("\n") ? eol : "") + (text ? eol : "") + "## Pending review" + eol + eol + line + eol;
+    }
+    mkdirSync(join(file, '..'), { recursive: true });
+    writeFileSync(file, text);
+    return file;
+  } catch { return null; }
+}
+
+// A shell command that runs a flag command of the release-watch CLI (dismiss, verdict, clear, reopen). These belong to the lead session:
+// hooks/bash-read.mjs denies them to a subagent. Only `node [flags] <path>release-watch.mjs <verb>` counts, so grep or echo of the words does not.
+const FLAG_COMMAND_RE = /\bnode(?:\.exe)?['"]?(?:\s+-{1,2}[\w-]+(?:=\S+)?)*\s+(?:"[^"]*release-watch\.mjs"|'[^']*release-watch\.mjs'|[^\s;|&"']*release-watch\.mjs)\s+(?:dismiss|verdict|clear|reopen)\b/i;
+export const isFlagCommand = (command) => FLAG_COMMAND_RE.test(String(command ?? ''));
+
+export function dismissFlag({ cause, reason, at = now() } = {}) {
+  try {
+    const c = String(cause ?? '').trim().toLowerCase();
+    if (!DISMISS_CAUSES.includes(c)) return { ok: false, message: `refused: --cause must be one of ${DISMISS_CAUSES.join(', ')} (got "${oneLine(cause)}"). A flag that is neither designed behaviour nor a counting error stays with the operator: push-notify them.` };
+    const r = oneLine(reason);
+    if (!r) return { ok: false, message: 'refused: --reason is empty. Give the evidence (status, which workers and events, what in the code or the transcripts shows it).' };
+    if (r.length < DISMISS_MIN_REASON) return { ok: false, message: `refused: --reason is ${r.length} characters; at least ${DISMISS_MIN_REASON} are needed. Give the evidence, not a label.` };
+    const f = readFlag();
+    if (!flagIsOpen(f)) return { ok: false, message: 'refused: there is no open flag to dismiss.' };
+    const exempt = (f.flags || []).filter((x) => x && FLOOR_EXEMPT_FLAGS.has(x.name)).map((x) => x.name);
+    if (exempt.length) return { ok: false, message: `refused: ${exempt.join(', ')} holds on one event and is the operator's to settle: push-notify them instead of dismissing it.` };
+    const held = isHoldActive();
+    const dismissal = { at: iso(at), by: 'lead', cause: c, reason: r, duringHold: held, prevCooldown: f.cooldown || {}, noticed: {} };
+    const next = { ...f, clearedAt: iso(at), clearedBy: 'dismiss', candidates: [], dismissal, cooldown: answerLevels(f, at, f.cooldown) };
+    if (!writeJson(paths().flag, next)) return { ok: false, message: 'refused: the flag file could not be written.' };
+    appendRow({ at: iso(at), event: 'dismiss', origin: 'lead', by: 'lead', verdict: 'false', cause: c, reason: r, episode: f.openedAt ?? null, version: f.version ?? null, flags: (f.flags || []).map((x) => ({ name: x.name, value: x.value })), duringHold: held });
+    if (held) { try { unlinkSync(paths().scopeNotice); } catch { /* sessions see the hold notice once more, with the finding */ } }
+    const line = `- [ ] ${iso(at).slice(0, 10)} agent-companion | DISMISSED release-watch flag ${flagNames(f)} on ${f.version || '?'} (${c}): ${r.replace(/[.\s]+$/, '')}. Reverse: say "reopen flag".`;
+    const logged = logDecisionLine(line);
+    const message = `dismissed (${c}): ${flagNames(f)} on ${f.version || '?'}. ${held ? 'The hold stays: only the operator\'s "clear hold" lifts it. ' : 'No hold will start from it. '}${logged ? 'Logged in the operator\'s decision log.' : 'The decision log could not be written: tell the operator.'} The operator can overturn it by saying "reopen flag".`;
+    return { ok: true, message, duringHold: held, logged: !!logged, line };
+  } catch (e) { return { ok: false, message: `refused: ${String(e && e.message || e)}` }; }
+}
+
+// The lead's verdict on the latest flag episode: real or false, with the cause in words.
+export function recordVerdict({ verdict, cause, at = now() } = {}) {
+  try {
+    const v = String(verdict ?? '').trim().toLowerCase();
+    if (v !== 'real' && v !== 'false') return { ok: false, message: 'refused: give --real or --false.' };
+    const c = oneLine(cause);
+    if (!c) return { ok: false, message: 'refused: --cause "<text>" is required (what the flag turned out to be).' };
+    const f = readFlag();
+    if (!f || !f.openedAt) return { ok: false, message: 'refused: no flag episode on record.' };
+    appendRow({ at: iso(at), event: 'verdict', episode: f.openedAt, version: f.version ?? null, verdict: v, cause: c, by: 'lead' });
+    return { ok: true, message: `verdict recorded for the episode opened ${f.openedAt}: ${v} (${c}).` };
+  } catch (e) { return { ok: false, message: `refused: ${String(e && e.message || e)}` }; }
+}
+
+// The operator's "reopen flag": the dismissal is overturned. The flag is open and unanswered again, its answered levels go back to what
+// they were before the dismissal, and the hold countdown restarts at its next showing to a lead (notifiedAt null).
+export function reopenFlag({ at = now() } = {}) {
+  try {
+    const f = readFlag();
+    if (!canReopen(f)) return null;
+    const next = { ...f, clearedAt: null, clearedBy: null, ackedAt: null, ack: null, notifiedAt: null, shownTo: {}, candidates: (f.candidates || []).filter((c) => !c.reopen), cooldown: f.dismissal.prevCooldown || {}, dismissal: { ...f.dismissal, reopenedAt: iso(at) } };
+    if (!writeJson(paths().flag, next)) return null;
+    appendRow({ at: iso(at), event: 'reopen', episode: f.openedAt ?? null, version: f.version ?? null, by: 'operator' });
+    return next;
+  } catch { return null; }
+}
+
+// A "reopen flag" candidate whose typed record is now in the transcript reopens the flag.
+export function confirmReopen({ at = now(), readTail = defaultTail } = {}) {
+  try {
+    const f = readFlag();
+    if (!canReopen(f)) return null;
+    const all = Array.isArray(f.candidates) ? f.candidates : [];
+    const mine = all.filter((c) => c.reopen);
+    if (!mine.length) return null;
+    const ttl = Number(opt('release_watch_ack_ttl_minutes', 10)) * 60e3 || CANDIDATE_TTL_MS;
+    const rest = [];
+    for (const c of mine) {
+      const ct = Date.parse(c.at);
+      if (matchHumanPrompt(c.transcriptPath, c.sha, ct - MATCH_BEFORE_MS, ct + MATCH_AFTER_MS, readTail)) return reopenFlag({ at });
+      if (at - ct > ttl) appendRow({ at: iso(at), event: 'ack-rejected', session: c.session, reason: 'no human record (reopen)' });
+      else rest.push(c);
+    }
+    if (rest.length !== mine.length) writeJson(paths().flag, { ...f, candidates: [...all.filter((c) => !c.reopen), ...rest] });
     return null;
   } catch { return null; }
 }
@@ -418,9 +594,10 @@ export function maybeHold({ holdMinutes, at = now() } = {}) {
   try {
     const delay = Number(holdMinutes);
     const f = readFlag();
-    if (!flagIsOpen(f) || f.ackedAt) return null;
-    // During a hold the tick still confirms a pending "clear hold" candidate, so the operator need not repeat the words.
+    if (!f) return null;
+    // During a hold the tick still confirms a pending "clear hold" candidate, so the operator need not repeat the words (also after an ack answered the flag).
     if (isHoldActive()) { confirmCandidates({ at }); return null; }
+    if (!flagIsOpen(f) || f.ackedAt) return null;
     if (!(delay > 0)) return null;
     if (confirmCandidates({ at })) return null; // a typed reply found in the transcript: answered, no hold
     const hf = holdable(f.flags);
@@ -449,6 +626,7 @@ export function clear({ by = 'operator', at = now() } = {}) {
     out.heldSessions = withLocalIds(heldSessions());
     const f = readFlag();
     if (f && !f.clearedAt) {
+      if (by === 'operator' || by === 'prompt') operatorVerdict(f, 'clear hold', at); // an operator's clear ends the episode as unknown unless a verdict is there
       writeJson(paths().flag, { ...f, clearedAt: iso(at), clearedBy: by, cooldown: answerLevels(f, at, f.cooldown) });
       let back = readFlag();
       if (!(back && back.clearedAt)) { try { unlinkSync(paths().flag); } catch { /* fail open */ } back = readFlag(); }
@@ -683,6 +861,38 @@ export function standingLine({ at = now() } = {}) {
   } catch { return null; }
 }
 
+// ---- hook outages (0.31.84) ----
+// The watch found a span in which the hooks did not run (node missing, a broken install): guards and the context hand-off stop were off, so
+// workers in it ran unguarded. Recorded per outage (an overlapping later detection extends the record), shown to one attended lead once.
+// A notice only: it never opens a flag and never starts a hold.
+export const OUTAGE_KEEP = 20;
+export function noteOutages(list, at = now()) {
+  try {
+    if (!Array.isArray(list) || !list.length) return false;
+    const f = readJson(paths().outages) || {}; const rec = Array.isArray(f.outages) ? f.outages : [];
+    for (const x of list) {
+      const a = Date.parse(x.from); const b = Date.parse(x.to); if (!(a > 0) || !(b >= a)) continue;
+      const hit = rec.find((r) => a <= Date.parse(r.to) && b >= Date.parse(r.from));
+      if (hit) { hit.from = iso(Math.min(a, Date.parse(hit.from))); hit.to = iso(Math.max(b, Date.parse(hit.to))); hit.workers = Math.max(hit.workers || 0, x.workers || 0); hit.signals = [...new Set([...(hit.signals || []), ...(x.signals || [])])]; }
+      else rec.push({ from: x.from, to: x.to, workers: x.workers || 0, signals: x.signals || [], foundAt: iso(at), shownAt: null });
+    }
+    return writeJson(paths().outages, { outages: rec.slice(-OUTAGE_KEEP) });
+  } catch { return false; }
+}
+const hhmmZ = (s) => String(s).slice(11, 16) + 'Z';
+// One line per recorded outage not yet shown; marks them shown. The caller asks only when the session is attended (like standingLine).
+export function outageLine({ at = now() } = {}) {
+  try {
+    const f = readJson(paths().outages);
+    const fresh = f && Array.isArray(f.outages) ? f.outages.filter((r) => r && !r.shownAt) : [];
+    if (!fresh.length) return null;
+    for (const r of fresh) r.shownAt = iso(at);
+    writeJson(paths().outages, f);
+    const sp = fresh.map((r) => `${String(r.from).slice(0, 10)} ${hhmmZ(r.from)}-${hhmmZ(r.to)} (${r.workers} worker${r.workers === 1 ? '' : 's'} ran in it)`).join('; ');
+    return `[agent-companion] Hooks were down ${sp}: no guard and no context hand-off stop ran in that span, so workers in it ran unguarded. Release watch leaves those workers out of its worker metrics and shows the outage as its own fact; it flags and holds nothing for it. Check what stopped the hooks (node missing from PATH, a broken install). Shown once per outage; details: release-watch.mjs status.`;
+  } catch { return null; }
+}
+
 // ---- the release owner ----
 // Who installed the release is the one session that ran `claude plugin install|update agent-companion` (hooks/hold-message.mjs notes it
 // after that Bash call). Without that record (an auto-update, an install outside a session) there is no owner and every lead gets the
@@ -721,8 +931,34 @@ export function mayShowFlag(f, sessionId, at = now()) {
 }
 
 // ---- the line shown to lead sessions ----
-// Open and unanswered flag: tell the lead to push-notify the operator at once and relay the answer.
-// Held: say so and how to lift it. Open and answered: silence. Returns null when there is nothing to say.
+// Open and unanswered flag: tell the lead to analyse it first (dismiss through the CLI if designed or a miscount), else push-notify the operator and relay the answer.
+// Held: say so and how to lift it. Open and answered: silence. Dismissed: one notice per session naming the cause and how to overturn it. Returns null when there is nothing to say.
+export const DISMISSAL_NOTICE_TTL_MS = 12 * 3600e3;
+const dismissalText = (f) => `${f.dismissal.cause}: ${f.dismissal.reason}`;
+// What the hold notices add once the flag behind the hold has been answered without lifting it (0.31.84): a lead's dismissal or an operator's ack.
+function holdNote() {
+  try {
+    const f = readFlag();
+    if (!f) return '';
+    if (f.dismissal && !f.dismissal.reopenedAt) return ` A lead analysed the flag and found it a false alarm (${dismissalText(f)}). The hold stays: the operator's "clear hold" is still needed to lift it.`;
+    if (f.ackedAt) return ' The operator\'s ack answered the flag, but the hold stays: "clear hold" is still needed to lift it.';
+    return '';
+  } catch { return ''; }
+}
+// Once per session, within DISMISSAL_NOTICE_TTL_MS of the dismissal: the operator's chance to see it and overturn it.
+function dismissalNotice(f, sessionId, at) {
+  try {
+    const d = f.dismissal;
+    const da = Date.parse(d.at);
+    if (!(da > 0) || at - da > DISMISSAL_NOTICE_TTL_MS) return null;
+    const text = `[agent-companion] RELEASE WATCH ${f.version || ''}: a lead analysed the flag ${flagNames(f)} and DISMISSED it (${dismissalText(f)}). No hold will start from it; it is logged in the operator's decision log. To overturn it the operator says "reopen flag": the flag opens again and its hold countdown restarts at its next showing to a lead.`;
+    if (!sessionId) return text;
+    const noticed = d.noticed || {};
+    if (noticed[sessionId]) return null;
+    writeJson(paths().flag, { ...f, dismissal: { ...d, noticed: { ...noticed, [sessionId]: iso(at) } } });
+    return text;
+  } catch { return null; }
+}
 export function flagLine({ at = now(), sessionId = null } = {}) {
   try {
     if (isHoldActive()) {
@@ -732,12 +968,13 @@ export function flagLine({ at = now(), sessionId = null } = {}) {
       const ff = readFlag();
       const later = flagIsOpen(ff) ? ff.flags.filter((x) => x && x.name && !held.has(x.name)) : [];
       const laterTxt = later.length ? ` Later checks also flagged: ${later.map((x) => x.name + (x.detail ? ` (${x.detail})` : '')).join('; ')}.` : '';
-      return `[agent-companion] RELEASE HOLD since ${h.since}: ${h.reason}. New agents and heavy jobs are blocked and running workers hand off. Tell the operator now.${laterTxt} Only the operator lifts it, by saying "clear hold"; run \`node <plugin>/scripts/release-watch.mjs clear --by operator\` only after they have said so.${holdWaitText('lead')}`;
+      return `[agent-companion] RELEASE HOLD since ${h.since}: ${h.reason}. New agents and heavy jobs are blocked and running workers hand off. Tell the operator now.${laterTxt} Only the operator lifts it, by saying "clear hold"; run \`node <plugin>/scripts/release-watch.mjs clear --by operator\` only after they have said so.${holdNote()}${holdWaitText('lead')}`;
     }
     const f = readFlag();
+    if (canReopen(f)) return dismissalNotice(f, sessionId, at);
     if (!flagIsOpen(f) || f.ackedAt) return null;
     if (!mayShowFlag(f, sessionId, at)) return null; // the release owner sees it first
-    const names = f.flags.map((x) => x.name + (x.detail ? ` (${x.detail})` : '')).join('; ');
+    const names = f.flags.map((x) => x.name + (x.detail ? ` (${x.detail})` : '') + (x.confirmed === false ? ' [unconfirmed: flagged in this check only, will not hold]' : '')).join('; ');
     let when = '';
     if (holdable(f.flags).length) {
       const d = Number(opt('release_watch_hold_minutes', 30));
@@ -747,7 +984,7 @@ export function flagLine({ at = now(), sessionId = null } = {}) {
         when = `Hold countdown: ${left} min left; unanswered, ${holdScope() === 'all' ? 'new agents and heavy jobs' : 'agent-companion release and install actions'} are held at ${iso(start + d * 60e3)} (options release_watch_hold_minutes, release_watch_hold_scope). `;
       }
     }
-    return `[agent-companion] RELEASE WATCH ${f.version || ''} check ${f.check ?? '?'}: ${names}. Push-notify the operator at once (PushNotification) and relay their answer. The flag is acknowledged only when the operator says so ("ack", "keep it", "no rollback"); a question or a request for analysis leaves it open and the countdown running. ${when || (holdable(f.flags).length ? `Unanswered, ${holdScope() === 'all' ? 'new agents and heavy jobs' : 'agent-companion release and install actions'} are held after the delay (option release_watch_hold_minutes); ` : (f.flags.some((x) => x && !NO_HOLD_FLAGS.has(x.name)) ? 'This flag is below the hold floor (options release_watch_hold_min_events, release_watch_hold_min_n): it notifies but never holds; ' : 'This flag never starts a hold; '))}run \`node <plugin>/scripts/release-watch.mjs status\` for detail.`;
+    return `[agent-companion] RELEASE WATCH ${f.version || ''} check ${f.check ?? '?'}: ${names}. Analyse it first: run \`node <plugin>/scripts/release-watch.mjs status\` and read the flagged workers' transcripts. If the flagged events are designed behaviour or a counting error, dismiss it: \`node <plugin>/scripts/release-watch.mjs dismiss --cause designed|miscount --reason "<evidence>"\` (the reason is at least ${DISMISS_MIN_REASON} characters; it is logged in the operator's decision log and the operator can overturn it by saying "reopen flag"). Otherwise push-notify the operator at once (PushNotification) and relay their answer. Only the operator's words answer the flag: "ack", "keep it", "no rollback" at the start of the reply; a question or a request for analysis leaves it open and the countdown running. ${when || (holdable(f.flags).length ? `Unanswered, ${holdScope() === 'all' ? 'new agents and heavy jobs' : 'agent-companion release and install actions'} are held after the delay (option release_watch_hold_minutes); ` : (f.flags.some((x) => x && !NO_HOLD_FLAGS.has(x.name) && x.confirmed === false && meetsHoldFloor(x)) ? 'This flag is unconfirmed (one check so far; it holds only when a second check of this release flags it again, or the since-install window also breaches it): it notifies but will not hold; ' : f.flags.some((x) => x && !NO_HOLD_FLAGS.has(x.name)) ? 'This flag is below the hold floor (options release_watch_hold_min_events, release_watch_hold_min_n): it notifies but never holds; ' : 'This flag never starts a hold; '))}run \`node <plugin>/scripts/release-watch.mjs status\` for detail.`;
   } catch { return null; }
 }
 
@@ -769,7 +1006,7 @@ export function holdDenyMessage(what = 'new work', p = null) {
 // One notice per session while such a hold is on (a stamp file keyed by the hold's start). null for every later call.
 function scopedHoldNotice(h, sessionId, at) {
   try {
-    const text = `[agent-companion] RELEASE HOLD since ${h.since}: ${h.reason}. Scope "releases" (option release_watch_hold_scope): only agent-companion release and install actions are refused (plugin install or update, plugin marketplace update, pushes or merges to release/* branches); all other work, agents and heavy jobs continue. Tell the operator once. Only the operator lifts it, by saying "clear hold".`;
+    const text = `[agent-companion] RELEASE HOLD since ${h.since}: ${h.reason}. Scope "releases" (option release_watch_hold_scope): only agent-companion release and install actions are refused (plugin install or update, plugin marketplace update, pushes or merges to release/* branches); all other work, agents and heavy jobs continue. Tell the operator once. Only the operator lifts it, by saying "clear hold".${holdNote()}`;
     if (!sessionId) return text;
     const shown = locked(paths().scopeNotice, () => {
       let f = readJson(paths().scopeNotice);

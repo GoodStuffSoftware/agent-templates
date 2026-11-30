@@ -1,6 +1,8 @@
 // Deny texts of agent-companion guards that are working as designed. A worker transcript shows a guard deny as
-// "PreToolUse:<Tool> hook error: <text>", the same shape as a crash, so release-watch recognises a designed deny by its wording:
-// a prefix of the text (after "hook error: ") listed here. A deny listed here is never a hook error and never a new signature.
+// "PreToolUse:<Tool> hook error: <text>". Newer harness records tell a refusal by structured fields (isStructuredRefusal below); this list is the
+// FALLBACK for older records that carry neither field: release-watch recognises a designed deny by its wording, a prefix of the text
+// (after "hook error: ") listed here. A deny listed here is never a hook error and never a new signature (also on newer records, so old and new
+// transcripts give the same signatures).
 // Each prefix is taken from the guard's own text or constant, so the list cannot drift from the guard. A new guard deny that tells
 // the worker what to do instead: export its text or constant and add it below (tests/release-watch.test.mjs fails on an exported *_MSG constant that is missing).
 import { HEAVY_DENY_PREFIX } from './resource-gate.mjs';
@@ -40,6 +42,29 @@ export const designedDenyPrefixes = () => cached || (cached = [
 export const isDesignedDeny = (text) => {
   const t = String(text || '').trimStart();
   return designedDenyPrefixes().some((p) => (p instanceof RegExp ? p.test(t) : p.length > 0 && t.startsWith(p)));
+};
+
+// What the harness writes when a hook refuses a tool call versus when a hook breaks (checked on real subagent transcripts, 2026-11).
+// REFUSAL (deliberate: a JSON deny, or exit code 2): a tool_result with is_error and the text "PreToolUse:<Tool> hook error: <reason>", and on the
+//   same user record toolDenialKind "permission-rule" and permissionDecision {decision: "reject", source: "hook", reasonType: "hook"}. Older
+//   harness versions wrote the same text with neither field, so for those records only the wording (designedDenyPrefixes) tells a refusal apart.
+//   A blocking exit (code 2) from a non-tool event shows as an attachment of type "hook_blocking_error" (seen on SubagentStop: the hand-off
+//   block); no PreToolUse exit-2 record turned up in the sample, so none is assumed to differ: it would carry the same refusal fields, or
+//   the attachment, and neither is counted as a failure.
+// FAILURE (a hook that broke): never a tool_result. An attachment record of type "hook_non_blocking_error" (a non-zero exit other than 2,
+//   crash, unparseable output: "Failed with non-blocking status code") or "hook_cancelled" with timedOut true (the hook ran out of time).
+//   A "hook_cancelled" without timedOut is the harness abandoning a hook whose tool call finished first, not a failure.
+export const isStructuredRefusal = (rec) => {
+  if (!rec || typeof rec !== 'object') return false;
+  const pd = rec.permissionDecision;
+  if (pd && typeof pd === 'object') return pd.source === 'hook' && !/^(accept|allow)/i.test(String(pd.decision || ''));
+  return rec.toolDenialKind === 'permission-rule';
+};
+export const hookFailureKind = (att) => {
+  if (!att || typeof att !== 'object') return null;
+  if (att.type === 'hook_non_blocking_error') return 'non-blocking error';
+  if (att.type === 'hook_cancelled' && att.timedOut === true) return 'timeout';
+  return null;
 };
 
 // The variable parts of a signature (paths, box and other numbers) collapse, so one kind of error is one signature.

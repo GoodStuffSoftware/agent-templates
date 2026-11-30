@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.31.83",
+  "version": "0.31.84",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
     "name": "Good Stuff Software"
@@ -939,7 +939,7 @@
     "release_watch_hold_minutes": {
       "type": "number",
       "title": "Release watch: hold delay (minutes)",
-      "description": "The post-release watch (scripts/release-watch.mjs tick, run every 10 minutes by a scheduled job) checks the newest install at +1, +2, +4, +8, +12, +16, +20 and +24 hours. A flagged check opens a flag shown to lead sessions at SessionStart and on every prompt until the operator answers. If nobody answers within this many minutes of the notice, a hold is written (release-hold.json), except for a flag that only says the watch had nothing to measure (usage-source-empty), which never holds. 0 = notify only, never hold. The hold lifts only with `release-watch.mjs clear` or the words 'clear hold' / 'release hold'.",
+      "description": "The post-release watch (scripts/release-watch.mjs tick, run every 10 minutes by a scheduled job) checks the newest install at +1, +2, +4, +8, +12, +16, +20 and +24 hours. A flagged check opens a flag shown to lead sessions at SessionStart and on every prompt until the operator answers or a lead dismisses it (`release-watch.mjs dismiss`, only for a designed behaviour or a counting error, logged in the operator's decision log; the operator overturns it with 'reopen flag'). If nobody answers within this many minutes of the notice, a hold is written (release-hold.json), except for a flag that only says the watch had nothing to measure (usage-source-empty), which never holds. 0 = notify only, never hold. The hold lifts only with `release-watch.mjs clear` or the operator's words 'clear hold' / 'release hold' at the start of a prompt; a lead's dismissal or an ack never lifts it.",
       "default": 30
     },
     "release_watch_hold_scope": {
@@ -983,6 +983,24 @@
       "title": "Release watch: minimum worker Bash calls for a verdict",
       "description": "A watch window with fewer worker Bash calls than this cannot judge the Bash-failure and queue-denial metrics (inconclusive). Default 200, measured on one busy single-operator machine: 44,992 worker Bash calls over 7 days = 268 per hour.",
       "default": 200
+    },
+    "release_watch_new_metric_days": {
+      "type": "number",
+      "title": "Release watch: days a new metric is report-only",
+      "description": "A metric key whose first evidence is less than this many days before a release's install time has no full baseline: the watch shows it as \"new, report-only until <date>\" and never flags or holds on it. Covers new hook-signature and guard keys and metrics added to the watch itself (hook-timeout-share). Default 7, the length of the baseline window.",
+      "default": 7
+    },
+    "release_watch_alpha": {
+      "type": "number",
+      "title": "Release watch: significance level for a flag",
+      "description": "A metric flags only when it breaches its limit, meets its minimums, and a one-sided exact test of the window's events against the baseline rate (binomial for shares, Poisson for per-100, per-hour and count metrics) gives p below this level. A smaller value flags less often. A baseline of 0 is floored at half an event in a typical baseline (share 1%, 0.1 per 100 spawns, 0.003 per hour). Default 0.01. Must be between 0 and 1.",
+      "default": 0.01
+    },
+    "release_watch_outage_gap_minutes": {
+      "type": "number",
+      "title": "Release watch: telemetry gap that counts as a hook outage (minutes)",
+      "description": "A watch window with no row in any agent-companion telemetry file for at least this many minutes, while worker transcripts show tool calls inside the gap, is a hook outage (guards and telemetry did not run). Workers that ran during an outage are left out of that check's worker metrics; usage metrics keep them. The outage is shown on its own and never flags or holds a release. A second signal, hook start failures (hook_non_blocking_error saying the program could not be started) in 2 or more workers, also marks an outage. 0 turns off both signals. Default 15.",
+      "default": 15
     },
     "release_watch_ack_ttl_minutes": {
       "type": "number",
