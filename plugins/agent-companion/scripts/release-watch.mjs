@@ -12,7 +12,7 @@
 // newest installed agent-companion copy. After sleep, every due check is covered by ONE run and marked done.
 // Hold: option release_watch_hold_minutes (default 30; 0 = notify only).
 
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { claudeDir, stateRootPath, opt } from '../hooks/lib/context.mjs';
@@ -99,6 +99,74 @@ export function recordSigs(o, b, t) {
   return [{ k: `${m[1]} ${normalizeSignature(m[2]).slice(0, 48)}`, refusal: isStructuredRefusal(o) }];
 }
 
+// ---------- hook outages (0.31.84) ----------
+// While the hooks cannot start (node missing from PATH, a broken install) no guard runs, no telemetry row is written and workers run unguarded, so
+// a worker metric measured over that span (context-over-150k, hook errors) blames the release for the outage. Two signals, merged into intervals:
+//   gap:            no row in any telemetry file for at least release_watch_outage_gap_minutes while worker transcripts show tool calls inside the gap;
+//   start-failures: hook_non_blocking_error records whose text says the program could not be started, from 2 or more workers within one cluster.
+// Workers whose run overlaps an interval are left out of that check's worker metrics (usage metrics keep them). The outage is reported as its own
+// fact (check row, status, a one-time lead notice) and never flags or holds a release. The option 0 switches the detection off.
+export const OUTAGE_GAP_MINUTES = 15;
+export const OUTAGE_START_RE = /could not be started|\bENOENT\b/i;
+export const OUTAGE_MIN_ACTIVE_MINUTES = 2; // distinct minutes with a worker tool call inside a gap before it counts
+export const OUTAGE_MIN_FAIL_WORKERS = 2;
+export const outageGapMinutes = () => { const v = Number(opt('release_watch_outage_gap_minutes', OUTAGE_GAP_MINUTES)); return Number.isFinite(v) && v >= 0 ? v : OUTAGE_GAP_MINUTES; };
+// Overlapping or touching spans become one; each keeps the signals that found it.
+export function mergeSpans(spans) {
+  const s = spans.filter((x) => x && x.to >= x.from).map((x) => ({ ...x, signals: [...x.signals] })).sort((a, b) => a.from - b.from);
+  const out = [];
+  for (const x of s) {
+    const l = out[out.length - 1];
+    if (l && x.from <= l.to) { l.to = Math.max(l.to, x.to); for (const g of x.signals) if (!l.signals.includes(g)) l.signals.push(g); } else out.push(x);
+  }
+  return out;
+}
+// telTimes: ms of every telemetry row; actMinutes: Set of minute numbers (floor(ms / 60000)) with a worker tool call; startFails: [{ t, id }];
+// from..to: the check window. Returns merged [{ from, to, signals }].
+export function findOutages({ telTimes = [], actMinutes = new Set(), startFails = [], from, to, gapMinutes = OUTAGE_GAP_MINUTES } = {}) {
+  if (!(gapMinutes > 0) || !(to > from)) return [];
+  const gapMs = gapMinutes * 60e3; const spans = [];
+  const ts = telTimes.filter((t) => t >= from && t <= to).sort((a, b) => a - b);
+  const edges = [from, ...ts, to];
+  for (let i = 1; i < edges.length; i++) {
+    const a = edges[i - 1]; const b = edges[i];
+    if (b - a < gapMs) continue;
+    let n = 0; for (let m = Math.floor(a / 60e3) + 1; m < Math.floor(b / 60e3); m++) if (actMinutes.has(m)) n++;
+    if (n >= OUTAGE_MIN_ACTIVE_MINUTES) spans.push({ from: a, to: b, signals: ['gap'] });
+  }
+  const f = startFails.filter((x) => x.t >= from && x.t <= to).sort((a, b) => a.t - b.t);
+  let cl = [];
+  const close = () => { if (new Set(cl.map((x) => x.id)).size >= OUTAGE_MIN_FAIL_WORKERS) spans.push({ from: cl[0].t, to: cl[cl.length - 1].t, signals: ['start-failures'] }); cl = []; };
+  for (const x of f) { if (cl.length && x.t - cl[cl.length - 1].t > gapMs) close(); cl.push(x); }
+  if (cl.length) close();
+  return mergeSpans(spans);
+}
+// Row times (ms) of every telemetry file touched since `from`, read from the end of each file until a row older than `from` shows up.
+export function telemetryTimes(telDir, from) {
+  const out = [];
+  let names = []; try { names = readdirSync(telDir).filter((n) => /\.jsonl$/.test(n)); } catch { return out; }
+  for (const n of names) {
+    const fp = join(telDir, n); let fd = null;
+    try {
+      const st = statSync(fp); if (st.mtimeMs < from || !st.size) continue;
+      fd = openSync(fp, 'r');
+      for (let chunk = 4 << 20; ; chunk *= 4) {
+        const len = Math.min(chunk, st.size); const buf = Buffer.alloc(len); readSync(fd, buf, 0, len, st.size - len);
+        let lines = buf.toString('utf8').split('\n'); if (len < st.size) lines = lines.slice(1);
+        const t = []; let oldest = Infinity;
+        for (const l of lines) {
+          if (!l || l.includes('"session_id":"live-check"')) continue;
+          const m = /"(?:at|ts)":\s*(?:"([^"]+)"|(\d+))/.exec(l); if (!m) continue;
+          const v = m[2] ? Number(m[2]) : Date.parse(m[1]); if (!(v > 0)) continue;
+          t.push(v); if (v < oldest) oldest = v;
+        }
+        if (oldest <= from || len >= st.size || chunk >= 1 << 30) { for (const v of t) if (v >= from) out.push(v); break; }
+      }
+    } catch { /* unreadable file: no rows from it */ } finally { if (fd != null) try { closeSync(fd); } catch { /* closed */ } }
+  }
+  return out;
+}
+
 // Queue clears that mean something went wrong: a lease whose holder died or went stale, a holder past the ceiling, a stuck release.
 // Waiting tickets whose requester left, idle clears, the operator's manual clear, and rows written by test runs are routine.
 export const CLEAR_FAILURE_RULES = new Set(['pid-dead', 'heartbeat-stale', 'live-holder-ceiling', 'stuck-holder', 'stuck-release']);
@@ -115,7 +183,7 @@ export function isFailureClear(r) {
 // so an earlier release's own hours never fall into a later release's baseline, and the window starts no earlier than that install). winFrom: start of the window measured now (default baseTo; the tick passes the last
 // conclusive check's time, so each check is a rate over its own window, not a running count since install). releases: [{version, T}] of a
 // chain (two or more): the result then carries byVersion[version], one full metrics object per release with only the since side split by version.
-export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, releases, days = 7, sample = 500, scanCap = WORKER_SCAN_CAP, telDir, projectsDir, clearsFiles, holds } = {}) {
+export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, releases, days = 7, sample = 500, scanCap = WORKER_SCAN_CAP, telDir, projectsDir, clearsFiles, holds, outageGapMinutes: gapOpt } = {}) {
   const root = stateRootPath();
   telDir = telDir || join(dataRoot(), 'telemetry');
   projectsDir = projectsDir || join(claudeDir(), 'projects');
@@ -170,14 +238,16 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   // Newest first: the safety cap (WORKER_SCAN_CAP, above a full busy week: 5676 files seen) then drops the oldest files, never whole projects.
   fresh.sort((a, b) => b.m - a.m);
   const pick = [...fresh.slice(0, scanCap).map((f) => f.fp), ...old.filter((_, i) => i % step === 0).map((f) => f.fp)];
-  const seen = new Set(); const WR = [];
+  const seen = new Set(); const WRall = [];
+  const gapMin = gapOpt ?? outageGapMinutes(); const actMinutes = new Set(); const startFails = [];
   for (const fp of pick) {
     let L; try { L = readFileSync(fp, 'utf8').split('\n'); } catch { continue; }
-    let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let probe = false; let seenUser = false;
+    let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let probe = false; let seenUser = false; let lastT = 0;
     const bashIds = new Set(); const resIds = new Set(); let bash = 0; let refusal = 0; let bashFail = 0; const sigs = []; const sigT = {}; const hookRuns = new Set(); let hookTo = 0;
     for (const l of L) {
       if (!l) continue; let o; try { o = JSON.parse(l); } catch { continue; }
       if (o.timestamp && !first) first = Date.parse(o.timestamp);
+      const tm = o.timestamp ? Date.parse(o.timestamp) : 0; if (tm > lastT) lastT = tm;
       const c = o.message?.content;
       if (o.type === 'user' && !seenUser) { seenUser = true; const t0 = typeof c === 'string' ? c : Array.isArray(c) ? (c.find((b) => b && b.type === 'text') || {}).text : ''; probe = PROBE_RE.test(String(t0 || '')); }
       if (o.type === 'assistant' && o.message?.usage && o.message.model !== '<synthetic>') {
@@ -192,6 +262,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       else if (o.type === 'assistant' && o.message?.model !== '<synthetic>' && o.message?.usage) endUsage = false;
       // A hook that broke (timeout, non-blocking error) is an attachment record, never a tool_result; one hook run counts once.
       // A timeout is its own metric (hook-timeout-share): it never counts as a hook error and makes no signature.
+      if (gapMin > 0 && o.attachment && tm >= W0 && hookFailureKind(o.attachment) === 'non-blocking error' && OUTAGE_START_RE.test(`${o.attachment.stderr || ''} ${o.attachment.stdout || ''}`)) startFails.push({ t: tm, id: fp });
       if (o.attachment && !inHold(Date.parse(o.timestamp))) {
         const id = `${o.attachment.type}|${o.attachment.toolUseID}|${o.attachment.hookName}|${o.attachment.command || ''}`;
         if (hookFailureKind(o.attachment) === 'timeout') { if (!hookRuns.has(id)) { hookRuns.add(id); hookTo++; } }
@@ -200,6 +271,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
         }
       }
       if (Array.isArray(c)) for (const b of c) {
+        if (gapMin > 0 && b && b.type === 'tool_use' && o.type === 'assistant' && tm >= W0 && tm <= nowMs) actMinutes.add(Math.floor(tm / 60e3));
         // Transcripts repeat a tool_result inside api-request-blob records: one tool_use_id counts once, for every signature below.
         if (b && b.type === 'tool_result' && b.tool_use_id) { if (resIds.has(b.tool_use_id)) continue; resIds.add(b.tool_use_id); }
         if (b.type === 'tool_use' && b.name === 'Bash' && o.type === 'assistant' && b.id && !bashIds.has(b.id)) { bashIds.add(b.id); if (!inHold(Date.parse(o.timestamp))) bash++; }
@@ -226,7 +298,17 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     let fin = false; let atype = ''; let tu = null; try { const mt = JSON.parse(readFileSync(fp.replace(/\.jsonl$/, '.meta.json'), 'utf8')); fin = mt.finished === true; atype = String(mt.agentType || ''); tu = mt.toolUseId || null; } catch { /* none */ }
     const ex = probe ? 'probe' : NON_CONTRACT_TYPES.has(atype) ? atype : null;
     const planned = PLANNED_HANDOFF_RE.test(txt);
-    WR.push({ w, first, tu, planned, sigs, sigT, u, peak, hook, hookTo, terr, api, apiOther, usageAt, endUsage, bash, refusal, bashFail, ex, status: status0 || (fin ? 'none' : 'running') });
+    WRall.push({ w, first, last: lastT || first, tu, planned, sigs, sigT, u, peak, hook, hookTo, terr, api, apiOther, usageAt, endUsage, bash, refusal, bashFail, ex, status: status0 || (fin ? 'none' : 'running') });
+  }
+  // Hook outages in the check window (0.31.84): workers that ran while the hooks were down are left out of the worker metrics below; usage keeps them.
+  let WR = WRall; let outages = null;
+  if (gapMin > 0) {
+    const iv = findOutages({ telTimes: telemetryTimes(telDir, W0), actMinutes, startFails, from: W0, to: nowMs, gapMinutes: gapMin });
+    const over = (x, v) => x.first <= v.to && x.last >= v.from;
+    if (iv.length) {
+      WR = WRall.filter((x) => !iv.some((v) => over(x, v)));
+      outages = { gapMinutes: gapMin, excluded: WRall.length - WR.length, intervals: iv.map((v) => ({ from: new Date(v.from).toISOString(), to: new Date(v.to).toISOString(), signals: v.signals, workers: WRall.filter((x) => over(x, v)).length })) };
+    }
   }
   // First evidence (ms) of the keys evaluate() may hold back as new (report-only for release_watch_new_metric_days after the first evidence, when that
   // is before the install: the baseline then does not cover a full window). A guard deny key is dated from the denial rows (whole history); a hook
@@ -307,6 +389,9 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       W[x.w].push(x); for (const k of x.sigs) sigEv[x.w][k] = (sigEv[x.w][k] || 0) + 1; for (const k of new Set(x.sigs)) sig[x.w][k] = (sig[x.w][k] || 0) + 1;
     }
     out.workers = {}; out.bash = {};
+    // With an outage the worker metrics leave its workers out, the usage numbers keep every worker (the spend happened).
+    const WU = { since: [], base: [] };
+    if (outages) for (const x of WRall) { if (x.w === 'since' && vf != null && workerVer(x).v !== vf) continue; WU[x.w].push(x); }
     for (const w of ['since', 'base']) {
       const cw = W[w].filter((x) => !x.ex);
       const bn = sum(cw, (x) => x.bash); const rf = sum(cw, (x) => x.refusal); const bf = sum(cw, (x) => x.bashFail);
@@ -322,6 +407,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       out.workers[w] = {
         n: a.length, finished: fin.length, excluded,
         unitsPerWorker: { mean: +(sum(a, (x) => x.u) / Math.max(1, a.length)).toFixed(2), p50: quant(a.map((x) => x.u), 0.5), p90: quant(a.map((x) => x.u), 0.9) },
+        ...(outages ? { usageUnitsMean: +(sum(WU[w], (x) => x.u) / Math.max(1, WU[w].length)).toFixed(2), usageN: WU[w].length } : {}),
         peakCtxP90: quant(a.map((x) => x.peak), 0.9),
         over110kPct: per(a.filter((x) => x.peak > 110000).length, a.length), over150kPct: per(a.filter((x) => x.peak > 150000).length, a.length),
         noStatusFinished: finNs.length, usageLimitEnded: usageEnded,
@@ -338,7 +424,8 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
         usageLimitWorkers: a.filter((x) => x.usageAt != null).length, usageLimitFirstAt: a.reduce((m, x) => (x.usageAt != null && (m == null || x.usageAt < m) ? x.usageAt : m), null),
       };
     }
-    out.estUnitsPerHour = { since: +(out.spawns.perHour.since * out.workers.since.unitsPerWorker.mean).toFixed(2), base: +(out.spawns.perHour.base * out.workers.base.unitsPerWorker.mean).toFixed(2) };
+    const um = (w) => out.workers[w].usageUnitsMean ?? out.workers[w].unitsPerWorker.mean;
+    out.estUnitsPerHour = { since: +(out.spawns.perHour.since * um('since')).toFixed(2), base: +(out.spawns.perHour.base * um('base')).toFixed(2) };
     out.usage = usageOf(out);
     // hookSignatures counts distinct workers (the unit the thresholds are labelled in); hookSignatureEvents counts occurrences.
     out.hookSignatures = { since: sig.since, base: sig.base };
@@ -346,6 +433,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     return out;
   };
   const out = build(null);
+  if (outages) out.outages = outages;
   if (rel) { const by = { spawn: 0, time: 0 }; for (const x of WR) if (x.w === 'since') by[workerVer(x).by]++; out.workerVersionBasis = by; }
   if (rel) { out.byVersion = {}; for (const r of rel) out.byVersion[r.v] = build(r.v); }
   return out;
@@ -356,8 +444,8 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
 export function usageOf(m, unitsPerPct = unitsPerPercent()) {
   const side = (w) => {
     const sp = m.spawns.perHour[w]; const wk = m.workers[w];
-    const u = +(sp * wk.unitsPerWorker.mean).toFixed(2);
-    const why = [m.spawns[w] === 0 ? 'no spawn rows in telemetry' : null, wk.n === 0 ? 'no worker transcripts' : null].filter(Boolean);
+    const u = +(sp * (wk.usageUnitsMean ?? wk.unitsPerWorker.mean)).toFixed(2);
+    const why = [m.spawns[w] === 0 ? 'no spawn rows in telemetry' : null, (wk.usageN ?? wk.n) === 0 ? 'no worker transcripts' : null].filter(Boolean);
     return { unitsPerHour: u, pctPerHour: +(u / unitsPerPct).toFixed(3), empty: !(u > 0), why };
   };
   return { unitsPerPercent: unitsPerPct, since: side('since'), base: side('base') };
@@ -604,6 +692,7 @@ function checkRow({ at, rs, newest, lead, last, due, late, verdict, flags, evald
   const row = { at: iso(at), event: 'check', T: iso(newest.T), chain: iso(rs.baseAnchor), version: newest.version, check: last + 1, label: `+${hoursOf(lead, last)}h`, covered: due.find((d) => d.r === lead).idx.map((i) => i + 1), late, verdict, flags,
     releases: due.map((d) => ({ version: d.r.version, covered: d.idx.map((i) => i + 1) })), window: { from: iso(Math.max(winFrom, newest.T)), to: iso(at) } };
   if (byVersion) row.byVersion = byVersion;
+  if (metrics && metrics.outages) row.outages = { intervals: metrics.outages.intervals, excluded: metrics.outages.excluded };
   if (evald) row.metrics = evald.metrics.map(mrow);
   if (metrics && metrics.spawns) {
     row.sample = { spawns: metrics.spawns.since, workers: metrics.workers && metrics.workers.since && metrics.workers.since.n, bash: metrics.bash && metrics.bash.since && metrics.bash.since.n };
@@ -736,6 +825,7 @@ function chainChecks({ rs, P, at, analyzeFn, res }) {
   const fin = finishStep({ rs, at, verdict, analyzeFn });
   S.writeJson(P.run, rs);
   const row = checkRow({ at, rs, newest, lead, last, due, late, verdict, flags, evald, metrics, winFrom, byVersion });
+  if (metrics && metrics.outages) S.noteOutages(metrics.outages.intervals, at);
   if (fin.extendedTo) row.extendedTo = iso(fin.extendedTo);
   S.appendRow(row);
   res.ran = true; res.checks = due.find((d) => d.r === lead).idx.map((i) => i + 1); res.flagged = flags.map((x) => x.name); res.verdict = verdict;
@@ -925,6 +1015,8 @@ const metricLine = (x) => {
   const why = x.newUntil ? `new, report-only until ${x.newUntil}` : x.status === 'inconclusive' ? 'INCONCLUSIVE (n<min)' : x.status === 'flag' ? 'FLAG' : x.notSignificant ? 'ok (over the limit, not significant)' : 'ok';
   return `       ${String(x.name).padEnd(20)} ${f1(x.value)}${x.unit && x.unit !== 'flag' ? ' ' + x.unit : ''}  limit ${f1(x.limit)}  base ${f1(x.base)}  n=${x.n} ev=${x.events}${x.p != null ? `  p=${x.p < 0.001 ? x.p.toExponential(1) : x.p}` : ''}  ${why}`;
 };
+// "hooks down 04:44Z-05:36Z, 5 workers excluded": the outage as its own fact (it never flags or holds).
+export const outageText = (o) => `hooks down ${o.intervals.map((v) => `${hhmm(Date.parse(v.from))}–${hhmm(Date.parse(v.to))}`).join(' and ')}, ${o.excluded} worker${o.excluded === 1 ? '' : 's'} excluded`;
 const checkRows = (anchor) => S.readRows().filter((r) => r.event === 'check' && (anchor == null || Date.parse(r.chain || r.T) === anchor));
 const verdictWord = (r) => String(r.verdict || (r.flags && r.flags.length ? 'flag' : 'clean')).toUpperCase();
 
@@ -957,6 +1049,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
       const s = r.sample || {}; const u = r.usage;
       const us = u ? `  usage ${f1(u.pctPerHour.since)} %/h (base ${f1(u.pctPerHour.base)}), ${(+u.pctWindow).toFixed(2)} % window` : '';
       lines.push(`  ${r.label || `+${CHECK_HOURS[r.check - 1] ?? '?'}h`}  ${hhmm(Date.parse(r.at))}  ${verdictWord(r).padEnd(12)} spawns ${s.spawns ?? '-'}  workers ${s.workers ?? '-'}  bash ${s.bash ?? '-'}${us}${r.late ? '  (late)' : ''}${Array.isArray(r.flags) && r.flags.some((x) => x && x.confirmed === false) ? `  unconfirmed: ${r.flags.filter((x) => x && x.confirmed === false).map((x) => x.name).join(', ')}` : ''}`);
+      if (r.outages && Array.isArray(r.outages.intervals)) lines.push(`       ${outageText(r.outages)}`);
       // A v1 check row carries `metrics` as the old analysis object, not the v2 metric rows: it has no rows to print.
       for (const x of (Array.isArray(r.metrics) ? r.metrics : []).filter((y) => all || y.status !== 'ok' || y.events > 0)) lines.push(metricLine(x));
       for (const [v, b] of Object.entries(r.byVersion || {})) {

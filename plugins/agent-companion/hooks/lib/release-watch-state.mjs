@@ -43,6 +43,7 @@ export const paths = () => {
     hold: join(d, 'release-hold.json'),
     checks: join(d, 'release-watch-checks.jsonl'),
     standing: join(d, 'release-watch-standing.json'),
+    outages: join(d, 'release-watch-outages.json'),
     heldSessions: join(d, 'release-hold-sessions.json'),
     messagePending: join(d, 'release-hold-message-pending.json'),
     owner: join(d, 'release-owner.json'),
@@ -848,6 +849,38 @@ export function standingLine({ at = now() } = {}) {
     if (f.shownOn === day) return null;
     writeJson(paths().standing, { ...f, shownOn: day });
     return `[agent-companion] Standing health ${day}: ${f.findings.length} finding(s): ${f.findings.map((x) => x.detail || x.name).join('; ')}. Reported only; it starts no hold. Details: release-watch.mjs status.`;
+  } catch { return null; }
+}
+
+// ---- hook outages (0.31.84) ----
+// The watch found a span in which the hooks did not run (node missing, a broken install): guards and the context hand-off stop were off, so
+// workers in it ran unguarded. Recorded per outage (an overlapping later detection extends the record), shown to one attended lead once.
+// A notice only: it never opens a flag and never starts a hold.
+export const OUTAGE_KEEP = 20;
+export function noteOutages(list, at = now()) {
+  try {
+    if (!Array.isArray(list) || !list.length) return false;
+    const f = readJson(paths().outages) || {}; const rec = Array.isArray(f.outages) ? f.outages : [];
+    for (const x of list) {
+      const a = Date.parse(x.from); const b = Date.parse(x.to); if (!(a > 0) || !(b >= a)) continue;
+      const hit = rec.find((r) => a <= Date.parse(r.to) && b >= Date.parse(r.from));
+      if (hit) { hit.from = iso(Math.min(a, Date.parse(hit.from))); hit.to = iso(Math.max(b, Date.parse(hit.to))); hit.workers = Math.max(hit.workers || 0, x.workers || 0); hit.signals = [...new Set([...(hit.signals || []), ...(x.signals || [])])]; }
+      else rec.push({ from: x.from, to: x.to, workers: x.workers || 0, signals: x.signals || [], foundAt: iso(at), shownAt: null });
+    }
+    return writeJson(paths().outages, { outages: rec.slice(-OUTAGE_KEEP) });
+  } catch { return false; }
+}
+const hhmmZ = (s) => String(s).slice(11, 16) + 'Z';
+// One line per recorded outage not yet shown; marks them shown. The caller asks only when the session is attended (like standingLine).
+export function outageLine({ at = now() } = {}) {
+  try {
+    const f = readJson(paths().outages);
+    const fresh = f && Array.isArray(f.outages) ? f.outages.filter((r) => r && !r.shownAt) : [];
+    if (!fresh.length) return null;
+    for (const r of fresh) r.shownAt = iso(at);
+    writeJson(paths().outages, f);
+    const sp = fresh.map((r) => `${String(r.from).slice(0, 10)} ${hhmmZ(r.from)}-${hhmmZ(r.to)} (${r.workers} worker${r.workers === 1 ? '' : 's'} ran in it)`).join('; ');
+    return `[agent-companion] Hooks were down ${sp}: no guard and no context hand-off stop ran in that span, so workers in it ran unguarded. Release watch leaves those workers out of its worker metrics and shows the outage as its own fact; it flags and holds nothing for it. Check what stopped the hooks (node missing from PATH, a broken install). Shown once per outage; details: release-watch.mjs status.`;
   } catch { return null; }
 }
 

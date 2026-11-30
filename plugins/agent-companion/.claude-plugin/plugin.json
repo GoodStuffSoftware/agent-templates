@@ -996,6 +996,12 @@
       "description": "A metric flags only when it breaches its limit, meets its minimums, and a one-sided exact test of the window's events against the baseline rate (binomial for shares, Poisson for per-100, per-hour and count metrics) gives p below this level. A smaller value flags less often. A baseline of 0 is floored at half an event in a typical baseline (share 1%, 0.1 per 100 spawns, 0.003 per hour). Default 0.01. Must be between 0 and 1.",
       "default": 0.01
     },
+    "release_watch_outage_gap_minutes": {
+      "type": "number",
+      "title": "Release watch: telemetry gap that counts as a hook outage (minutes)",
+      "description": "A watch window with no row in any agent-companion telemetry file for at least this many minutes, while worker transcripts show tool calls inside the gap, is a hook outage (guards and telemetry did not run). Workers that ran during an outage are left out of that check's worker metrics; usage metrics keep them. The outage is shown on its own and never flags or holds a release. A second signal, hook start failures (hook_non_blocking_error saying the program could not be started) in 2 or more workers, also marks an outage. 0 turns off both signals. Default 15.",
+      "default": 15
+    },
     "release_watch_ack_ttl_minutes": {
       "type": "number",
       "title": "Release watch: pending-acknowledgement lifetime (minutes)",

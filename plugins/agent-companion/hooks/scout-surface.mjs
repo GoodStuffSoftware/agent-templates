@@ -37,7 +37,7 @@ import { pendingLine, markFlagsSurfaced } from '../scripts/lib/decision-register
 import {
   readState as readHandoffState, readAcks, evaluate as evaluateHandoff, triageLine, parseTriagePatterns, isTriageCwd, ackCommandFor, paths as handoffPaths, DEFAULT_REPEAT_DAYS,
 } from '../scripts/lib/scout-handoff.mjs';
-import { flagLine as releaseWatchLine, standingLine, noteShown, noteHeld } from './lib/release-watch-state.mjs';
+import { flagLine as releaseWatchLine, standingLine, outageLine, noteShown, noteHeld } from './lib/release-watch-state.mjs';
 import { pendingUsageSummary, markUsageSurfaced, unattendedReason } from '../scripts/lib/usage/surface.mjs';
 
 const MAX_AGE_DAYS = 7;
@@ -299,11 +299,14 @@ try {
   // Standing health: one attended line per day when the daily look has findings (reports only, never a hold).
   let standingPart = null;
   try { standingPart = unattended() ? null : standingLine(); } catch { standingPart = null; }
+  // Hook outage: one attended notice per outage (guards did not run in that span); a notice only, never a flag or a hold.
+  let outagePart = null;
+  try { outagePart = unattended() ? null : outageLine(); } catch { outagePart = null; }
 
-  if (!ciLine && !scoutBlock && !releaseLine && !checkupLine && !registerLine && !usageLine && !watchLine && !standingPart) passthrough();
+  if (!ciLine && !scoutBlock && !releaseLine && !checkupLine && !registerLine && !usageLine && !watchLine && !standingPart && !outagePart) passthrough();
 
-  const contextParts = [watchLine, standingPart, ciLine, scoutBlock?.context, releaseLine, checkupLine, usageLine, registerLine].filter(Boolean);
-  const summary = watchLine || standingPart || scoutBlock?.summary || ciLine || releaseLine || checkupLine || usagePiece?.lines[0] || registerLine;
+  const contextParts = [watchLine, outagePart, standingPart, ciLine, scoutBlock?.context, releaseLine, checkupLine, usageLine, registerLine].filter(Boolean);
+  const summary = watchLine || outagePart || standingPart || scoutBlock?.summary || ciLine || releaseLine || checkupLine || usagePiece?.lines[0] || registerLine;
 
   // Last, so a hook that dies before printing has not marked anything surfaced.
   if (registerPiece) { try { markFlagsSurfaced(registerPiece.keys); } catch { /* advisory */ } }
