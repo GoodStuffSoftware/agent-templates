@@ -990,6 +990,12 @@
       "description": "A metric key whose first evidence is less than this many days before a release's install time has no full baseline: the watch shows it as \"new, report-only until <date>\" and never flags or holds on it. Covers new hook-signature and guard keys and metrics added to the watch itself (hook-timeout-share). Default 7, the length of the baseline window.",
       "default": 7
     },
+    "release_watch_alpha": {
+      "type": "number",
+      "title": "Release watch: significance level for a flag",
+      "description": "A metric flags only when it breaches its limit, meets its minimums, and a one-sided exact test of the window's events against the baseline rate (binomial for shares, Poisson for per-100, per-hour and count metrics) gives p below this level. A smaller value flags less often. A baseline of 0 is floored at half an event in a typical baseline (share 1%, 0.1 per 100 spawns, 0.003 per hour). Default 0.01. Must be between 0 and 1.",
+      "default": 0.01
+    },
     "release_watch_ack_ttl_minutes": {
       "type": "number",
       "title": "Release watch: pending-acknowledgement lifetime (minutes)",

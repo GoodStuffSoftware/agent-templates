@@ -115,7 +115,9 @@ export function meetsHoldFloor(x) {
 export function holdScope() {
   try { return String(opt('release_watch_hold_scope', 'releases')).trim().toLowerCase() === 'all' ? 'all' : 'releases'; } catch { return 'releases'; }
 }
-const holdable = (flags) => (Array.isArray(flags) ? flags : []).filter((x) => x && !NO_HOLD_FLAGS.has(x.name) && meetsHoldFloor(x));
+// 0.31.84: a flag holds only when it is confirmed (chainChecks sets confirmed: the same metric flagged in 2 of the last 3 conclusive checks of the release,
+// or the since-install window breaches it too). A flag without the field (written before 0.31.84) is treated as confirmed, so an old open flag still holds.
+const holdable = (flags) => (Array.isArray(flags) ? flags : []).filter((x) => x && !NO_HOLD_FLAGS.has(x.name) && x.confirmed !== false && meetsHoldFloor(x));
 export const holdableFlags = holdable;
 const levelOf = (f) => (typeof f.level === 'number' ? f.level : typeof f.value === 'number' ? f.value : null);
 // 0.31.70 named a hook-signature flag with the raw error text; 0.31.71 collapses paths and numbers first. An answer stored under the old name still holds for the new one, so the upgrade does not raise it again.
@@ -930,7 +932,7 @@ export function flagLine({ at = now(), sessionId = null } = {}) {
     if (canReopen(f)) return dismissalNotice(f, sessionId, at);
     if (!flagIsOpen(f) || f.ackedAt) return null;
     if (!mayShowFlag(f, sessionId, at)) return null; // the release owner sees it first
-    const names = f.flags.map((x) => x.name + (x.detail ? ` (${x.detail})` : '')).join('; ');
+    const names = f.flags.map((x) => x.name + (x.detail ? ` (${x.detail})` : '') + (x.confirmed === false ? ' [unconfirmed: flagged in this check only, will not hold]' : '')).join('; ');
     let when = '';
     if (holdable(f.flags).length) {
       const d = Number(opt('release_watch_hold_minutes', 30));
@@ -940,7 +942,7 @@ export function flagLine({ at = now(), sessionId = null } = {}) {
         when = `Hold countdown: ${left} min left; unanswered, ${holdScope() === 'all' ? 'new agents and heavy jobs' : 'agent-companion release and install actions'} are held at ${iso(start + d * 60e3)} (options release_watch_hold_minutes, release_watch_hold_scope). `;
       }
     }
-    return `[agent-companion] RELEASE WATCH ${f.version || ''} check ${f.check ?? '?'}: ${names}. Analyse it first: run \`node <plugin>/scripts/release-watch.mjs status\` and read the flagged workers' transcripts. If the flagged events are designed behaviour or a counting error, dismiss it: \`node <plugin>/scripts/release-watch.mjs dismiss --cause designed|miscount --reason "<evidence>"\` (the reason is at least ${DISMISS_MIN_REASON} characters; it is logged in the operator's decision log and the operator can overturn it by saying "reopen flag"). Otherwise push-notify the operator at once (PushNotification) and relay their answer. Only the operator's words answer the flag: "ack", "keep it", "no rollback" at the start of the reply; a question or a request for analysis leaves it open and the countdown running. ${when || (holdable(f.flags).length ? `Unanswered, ${holdScope() === 'all' ? 'new agents and heavy jobs' : 'agent-companion release and install actions'} are held after the delay (option release_watch_hold_minutes); ` : (f.flags.some((x) => x && !NO_HOLD_FLAGS.has(x.name)) ? 'This flag is below the hold floor (options release_watch_hold_min_events, release_watch_hold_min_n): it notifies but never holds; ' : 'This flag never starts a hold; '))}run \`node <plugin>/scripts/release-watch.mjs status\` for detail.`;
+    return `[agent-companion] RELEASE WATCH ${f.version || ''} check ${f.check ?? '?'}: ${names}. Analyse it first: run \`node <plugin>/scripts/release-watch.mjs status\` and read the flagged workers' transcripts. If the flagged events are designed behaviour or a counting error, dismiss it: \`node <plugin>/scripts/release-watch.mjs dismiss --cause designed|miscount --reason "<evidence>"\` (the reason is at least ${DISMISS_MIN_REASON} characters; it is logged in the operator's decision log and the operator can overturn it by saying "reopen flag"). Otherwise push-notify the operator at once (PushNotification) and relay their answer. Only the operator's words answer the flag: "ack", "keep it", "no rollback" at the start of the reply; a question or a request for analysis leaves it open and the countdown running. ${when || (holdable(f.flags).length ? `Unanswered, ${holdScope() === 'all' ? 'new agents and heavy jobs' : 'agent-companion release and install actions'} are held after the delay (option release_watch_hold_minutes); ` : (f.flags.some((x) => x && !NO_HOLD_FLAGS.has(x.name) && x.confirmed === false && meetsHoldFloor(x)) ? 'This flag is unconfirmed (one check so far; it holds only when a second check of this release flags it again, or the since-install window also breaches it): it notifies but will not hold; ' : f.flags.some((x) => x && !NO_HOLD_FLAGS.has(x.name)) ? 'This flag is below the hold floor (options release_watch_hold_min_events, release_watch_hold_min_n): it notifies but never holds; ' : 'This flag never starts a hold; '))}run \`node <plugin>/scripts/release-watch.mjs status\` for detail.`;
   } catch { return null; }
 }
 

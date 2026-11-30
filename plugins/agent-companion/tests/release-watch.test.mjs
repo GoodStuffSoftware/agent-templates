@@ -118,7 +118,7 @@ test('evaluate: spawn rewrites, queue, context, status, bash, api, runaway, blee
   assert.ok(names(metrics({ telemetry: { 'gate:denied': t(25, 40, 25, 6) } })).includes('queue-denied'));
   assert.ok(names(metrics({ queueClears: { since: 31, base: 5, perHour: { since: 3.6, base: 0.06 } } })).includes('queue-clears'));
   assert.ok(names(metrics({ telemetry: { 'handoff:hard/deny': t(3, 0, 3, 0) } })).includes('handoff-hard-deny'));
-  const m = metrics(); m.workers.since = { ...m.workers.since, over150kPct: 8, noStatusPct: 20, partialPct: 40, blockedPct: 15, hookErrorWorkersPct: 60, apiErrorWorkers: 3, apiNonUsageWorkers: 2, unitsPerWorker: { mean: 2, p50: 1, p90: 4 } };
+  const m = metrics(); m.workers.since = { ...m.workers.since, over150kPct: 8, noStatusPct: 20, partialPct: 40, blockedPct: 15, hookErrorWorkersPct: 60, apiErrorWorkers: 3, apiNonUsageWorkers: 4, unitsPerWorker: { mean: 2, p50: 1, p90: 4 } }; // 0.31.84: 2 of 40 workers against the 1% floor is p=0.06, no longer a flag (see release-watch-stats.test.mjs); 4 of 40 is p=0.0006
   const n = names(m);
   for (const x of ['context-over-150k', 'no-final-status', 'partial-share', 'blocked-share', 'hook-error-share', 'api-errors', 'units-per-worker', 'units-p90']) assert.ok(n.includes(x), x);
   assert.ok(names(metrics({ bash: { since: { n: 300, realFails: 27, realFailPct: 9, refusals: 0, refusalPer100: 0 }, base: { n: 500, realFails: 5, realFailPct: 1, refusals: 0, refusalPer100: 0 } } })).includes('worker-bash-fail'));
@@ -525,17 +525,26 @@ test('replay: routine queue activity and the hold\'s own denials over 24 h never
 });
 
 test('replay: a real spike in the same replay still flags and holds', () => {
-  seedRoutine(8 * HOUR, spread(40, T + 5 * HOUR, T + 7 * HOUR, (at) => ({ at, guard: 'demo-guard', outcome: 'deny' })));
-  const extra = spread(40, T + 5 * HOUR, T + 7 * HOUR, (at) => ({ at, rule: 'pid-dead', type: 'lease', label: 'build' }));
+  // 0.31.84: a flag holds only when confirmed. The spike (5 h..11 h) is flagged at +8h, the first conclusive check, so that flag notifies and cannot hold;
+  // the +12h check flags it again (2 of the last 3 conclusive checks), and that confirmed flag holds once a session has shown it and the countdown has run.
+  seedRoutine(12 * HOUR, spread(80, T + 5 * HOUR, T + 11 * HOUR, (at) => ({ at, guard: 'demo-guard', outcome: 'deny' })));
+  const extra = spread(80, T + 5 * HOUR, T + 11 * HOUR, (at) => ({ at, rule: 'pid-dead', type: 'lease', label: 'build' }));
   const cf = join(state, 'ci-budget', 'clears.jsonl'); writeFileSync(cf, readFileSync(cf, 'utf8') + extra.map(rowj).join(''));
   for (const h of [1, 2, 4]) assert.deepEqual(W.tick({ at: T + h * HOUR, installed: installed(), holdMinutes: 30 }).flagged, []);
   const r = W.tick({ at: T + 8 * HOUR, installed: installed(), holdMinutes: 30 });
   assert.ok(r.flagged.includes('queue-clears'), String(r.flagged)); assert.ok(r.flagged.includes('guard:demo-guard/deny'), String(r.flagged));
+  assert.ok(S.readFlag().flags.every((f) => f.confirmed === false), 'the first conclusive check: nothing to confirm it yet');
   assert.equal(r.held, false);
   assert.equal(W.tick({ at: T + 8 * HOUR + 31 * 60e3, installed: installed(), holdMinutes: 30 }).held, false, 'no session has shown the flag: no countdown, no hold');
   assert.ok(S.noteShown('s1', T + 9 * HOUR)); // a session shows the flag one hour after the tick
-  assert.equal(W.tick({ at: T + 9 * HOUR + 29 * 60e3, installed: installed(), holdMinutes: 30 }).held, false, 'the countdown runs from the showing');
-  assert.equal(W.tick({ at: T + 9 * HOUR + 31 * 60e3, installed: installed(), holdMinutes: 30 }).held, true);
+  assert.equal(W.tick({ at: T + 9 * HOUR + 31 * 60e3, installed: installed(), holdMinutes: 30 }).held, false, 'unconfirmed: the countdown does not hold it');
+  const r12 = W.tick({ at: T + 12 * HOUR, installed: installed(), holdMinutes: 30 });
+  assert.ok(r12.flagged.includes('queue-clears'), String(r12.flagged));
+  const qc = S.readFlag().flags.find((f) => f.name === 'queue-clears');
+  assert.ok(qc.confirmed === true && qc.confirmedBy === '2-of-3', 'flagged again in the next conclusive check');
+  assert.ok(S.noteShown('s1', T + 13 * HOUR)); // shown again one hour after the check
+  assert.equal(W.tick({ at: T + 13 * HOUR + 29 * 60e3, installed: installed(), holdMinutes: 30 }).held, false, 'the countdown runs from the showing');
+  assert.equal(W.tick({ at: T + 13 * HOUR + 31 * 60e3, installed: installed(), holdMinutes: 30 }).held, true);
   assert.equal(S.isHoldActive(), true);
 });
 
@@ -1029,9 +1038,10 @@ test('standing-ceiling: a metric over its fixed ceiling is a finding; it is only
   assert.equal(existsSync(file('release-watch-run.json')), false, 'no chain started');
   // with a flag and a hold already there they stay exactly as they were
   W.tick({ at: T + HOUR, installed: installed(), run: flagged, holdMinutes: 30, standingRun: none });
-  S.noteShown('s1', T + HOUR); // a session shows the flag; the countdown starts there
+  W.tick({ at: T + 2 * HOUR, installed: installed(), run: flagged, holdMinutes: 30, standingRun: none }); // 0.31.84: a second check flags it again, so it is confirmed and may hold
+  S.noteShown('s1', T + 2 * HOUR); // a session shows the flag; the countdown starts there
   const before = readFileSync(file('release-watch-flag.json'), 'utf8');
-  const hb = S.maybeHold({ holdMinutes: 30, at: T + HOUR + 31 * MIN }); assert.ok(hb);
+  const hb = S.maybeHold({ holdMinutes: 30, at: T + 2 * HOUR + 31 * MIN }); assert.ok(hb);
   const holdBefore = existsSync(file('release-watch-hold.json')) ? readFileSync(file('release-watch-hold.json'), 'utf8') : null;
   const st2 = W.standing({ at: T + 3 * 24 * HOUR, run: standingStub() });
   assert.equal(st2.verdict, 'findings');

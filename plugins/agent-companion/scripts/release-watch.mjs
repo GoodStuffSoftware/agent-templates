@@ -666,6 +666,26 @@ const lackText = (act, FL) => (act
   ? [['spawns', act.spawns, FL.spawns], ['workers', act.workers, FL.workers], ['Bash calls', act.bash, FL.bash], ['active hours', act.activeHours, FL.activeHours]].map(([k, a, f]) => `${k} ${a}/${f}${a >= f ? '' : ' short'}`).join(', ')
   : 'activity could not be read');
 
+// ---------- confirmation (0.31.84) ----------
+// A flag may start a hold only when it is confirmed: the same metric also flagged in at least one of the previous 2 conclusive checks of this release
+// (so 2 of the last 3), or the since-install window (every worker since the install, not only since the last check) breaches it too, with the same
+// significance test. An unconfirmed flag still notifies, and its notice says it will not hold. `runaway` (one event is a real fault) is exempt.
+// prior: the release's earlier verdict entries { verdict, flags: [names] } in order; cumulative: names flagged by the since-install window, or null (not read).
+export function confirmFlags({ flags, prior = [], cumulative = null }) {
+  const last = (Array.isArray(prior) ? prior : []).filter((v) => v && v.verdict !== 'inconclusive').slice(-2);
+  return (flags || []).map((f) => {
+    if (S.FLOOR_EXEMPT_FLAGS.has(f.name)) return { ...f, confirmed: true, confirmedBy: 'exempt' };
+    if (last.some((v) => Array.isArray(v.flags) && v.flags.includes(f.name))) return { ...f, confirmed: true, confirmedBy: '2-of-3' };
+    if (Array.isArray(cumulative) && cumulative.includes(f.name)) return { ...f, confirmed: true, confirmedBy: 'since-install' };
+    return { ...f, confirmed: false };
+  });
+}
+// The since-install window only adds evidence when it differs from the check's own window (the check window starts later than the install); a failed read is "not confirmed".
+function sinceInstallFlags({ newest, at, analyzeFn, winFrom }) {
+  if (!(winFrom > newest.T)) return null;
+  try { return evaluate(analyzeFn({ T: newest.T, nowMs: at, baseFrom: newest.T - D7, baseTo: newest.T, winFrom: newest.T })).flags.map((x) => x.name); } catch { return null; }
+}
+
 function chainChecks({ rs, P, at, analyzeFn, res }) {
   if (rs.status !== 'watching') return;
   const due = rs.releases.filter((r) => r.status === 'watching').map((r) => ({ r, idx: dueIndexes(r, at) })).filter((x) => x.idx.length);
@@ -697,12 +717,19 @@ function chainChecks({ rs, P, at, analyzeFn, res }) {
   // The per-release split of a worker metric is the spawn row's guard_version; workers with no matching spawn row are placed by time and the flag says so.
   const vb = metrics && metrics.workerVersionBasis;
   const basis = !vb ? null : vb.time === 0 ? 'guard_version of the spawn row' : vb.spawn === 0 ? 'time-attributed' : `${vb.spawn} by spawn guard_version, ${vb.time} time-attributed`;
-  const flags = evald.flags.map((f) => (verOf[f.name] ? { ...f, versions: verOf[f.name], ...(basis && WORKER_CLASS.test(f.name) ? { versionsBasis: basis } : {}) } : f)); const verdict = evald.verdict;
+  let flags = evald.flags.map((f) => (verOf[f.name] ? { ...f, versions: verOf[f.name], ...(basis && WORKER_CLASS.test(f.name) ? { versionsBasis: basis } : {}) } : f)); const verdict = evald.verdict;
+  // Confirmation: the previous conclusive checks of the lead release, then (only for a flag they do not confirm) the since-install window.
+  if (flags.length) {
+    const prior = lead.verdicts || [];
+    let c = confirmFlags({ flags, prior });
+    if (c.some((f) => f.confirmed === false && !S.NO_HOLD_FLAGS.has(f.name))) c = confirmFlags({ flags, prior, cumulative: sinceInstallFlags({ newest, at, analyzeFn, winFrom }) });
+    flags = c;
+  }
   const late = at - lead.due[last] > LATE_MS;
   for (const { r, idx } of due) {
     r.done = [...r.done, ...idx]; r.lastAt = at;
     r.lastConclusiveAt = verdict === 'inconclusive' ? (r.lastConclusiveAt ?? null) : at;
-    (r.verdicts ??= []).push({ at: iso(at), check: Math.max(...idx) + 1, verdict });
+    (r.verdicts ??= []).push({ at: iso(at), check: Math.max(...idx) + 1, verdict, flags: flags.map((x) => x.name) });
   }
   rs.everFlagged = !!rs.everFlagged || flags.length > 0;
   if (verdict === 'clean') { const c = clearAnswered(P, at); if (c) res.flagCleared = true; }
@@ -929,7 +956,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
     for (const r of rows) {
       const s = r.sample || {}; const u = r.usage;
       const us = u ? `  usage ${f1(u.pctPerHour.since)} %/h (base ${f1(u.pctPerHour.base)}), ${(+u.pctWindow).toFixed(2)} % window` : '';
-      lines.push(`  ${r.label || `+${CHECK_HOURS[r.check - 1] ?? '?'}h`}  ${hhmm(Date.parse(r.at))}  ${verdictWord(r).padEnd(12)} spawns ${s.spawns ?? '-'}  workers ${s.workers ?? '-'}  bash ${s.bash ?? '-'}${us}${r.late ? '  (late)' : ''}`);
+      lines.push(`  ${r.label || `+${CHECK_HOURS[r.check - 1] ?? '?'}h`}  ${hhmm(Date.parse(r.at))}  ${verdictWord(r).padEnd(12)} spawns ${s.spawns ?? '-'}  workers ${s.workers ?? '-'}  bash ${s.bash ?? '-'}${us}${r.late ? '  (late)' : ''}${Array.isArray(r.flags) && r.flags.some((x) => x && x.confirmed === false) ? `  unconfirmed: ${r.flags.filter((x) => x && x.confirmed === false).map((x) => x.name).join(', ')}` : ''}`);
       // A v1 check row carries `metrics` as the old analysis object, not the v2 metric rows: it has no rows to print.
       for (const x of (Array.isArray(r.metrics) ? r.metrics : []).filter((y) => all || y.status !== 'ok' || y.events > 0)) lines.push(metricLine(x));
       for (const [v, b] of Object.entries(r.byVersion || {})) {
@@ -942,7 +969,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
     const a = flag.ack;
     const who = flag.ackedAt ? `answered ${flag.ackedAt}${a ? ` in session ${String(a.session || '').slice(0, 8)} (signal ${a.signal}, shown ${a.shownAt || '?'})` : ''}`
       : `unanswered${(() => { const d = Number(opt('release_watch_hold_minutes', 30)); const n = Date.parse(flag.notifiedAt); return d > 0 && n > 0 && S.holdableFlags(flag.flags).length ? `, hold at ${iso(n + d * 60e3)}` : ''; })()}`;
-    lines.push(`flag open since ${flag.openedAt}, ${flag.notifiedAt ? `notified ${flag.notifiedAt}` : 'not yet shown'}, ${who}: ${flag.flags.map((x) => `${x.name}=${x.value}${x.detail ? ' (' + x.detail + ')' : ''}`).join('; ')}`);
+    lines.push(`flag open since ${flag.openedAt}, ${flag.notifiedAt ? `notified ${flag.notifiedAt}` : 'not yet shown'}, ${who}: ${flag.flags.map((x) => `${x.name}=${x.value}${x.detail ? ' (' + x.detail + ')' : ''}${x.confirmed === false ? ' [unconfirmed: will not hold]' : ''}`).join('; ')}`);
   } else lines.push('no open flag');
   if (flag && flag.dismissal) {
     const d = flag.dismissal;
