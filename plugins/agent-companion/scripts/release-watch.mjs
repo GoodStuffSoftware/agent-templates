@@ -372,11 +372,23 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       out.bashExit = { since: { n: f.since + o.since, failPct: per(f.since, f.since + o.since) }, base: { n: f.base + o.base, failPct: per(f.base, f.base + o.base) } };
     }
     {
-      // Heavy-command denials split by reason when the row carries one: a command that changes directory after its first step cannot be queued.
-      const q = { since: { n: 0, cdPrefix: 0 }, base: { n: 0, cdPrefix: 0 } };
-      for (const r of rd('resource-gate')) {
-        const w = win(r, vf); if (!w || !/denied/.test(String(r.event || ''))) continue;
-        q[w].n++; if (r.reason === 'cd-prefix' || /changes directory after its first step/.test(String(r.reason || r.detail || ''))) q[w].cdPrefix++;
+      // Resource-gate decisions (0.31.85): bash-tail writes `denied`, `rewritten` and `hinted` for the gate; other events in that file belong to other guards
+      // (worktree-remove-denied, node-switch-rewritten, ...) and are not the gate. The rate is denied over all gate decisions. A denial followed by a
+      // `rewritten` row of the same session and command class within 5 minutes was handled (the deny text hands over the queue-wrapped command): it stays
+      // in the decisions, not in the denied count.
+      const q = { since: { denied: 0, handled: 0, decisions: 0, cdPrefix: 0 }, base: { denied: 0, handled: 0, decisions: 0, cdPrefix: 0 } };
+      const gRows = rd('resource-gate');
+      const gKey = (r) => `${r.session_id || ''}|${[].concat(r.classes || []).map(String).sort().join(',')}`;
+      const rewrites = {};
+      for (const r of gRows) if (r.event === 'rewritten') (rewrites[gKey(r)] ??= []).push(ts(r));
+      for (const r of gRows) {
+        if (!GATE_DECISION_EVENTS.has(r.event)) continue;
+        const w = win(r, vf); if (!w) continue;
+        q[w].decisions++;
+        if (r.event !== 'denied') continue;
+        const t = ts(r);
+        if ((rewrites[gKey(r)] || []).some((x) => x > t && x - t <= GATE_HANDLED_MS)) { q[w].handled++; continue; }
+        q[w].denied++; if (r.reason === 'cd-prefix' || /changes directory after its first step/.test(String(r.reason || r.detail || ''))) q[w].cdPrefix++;
       }
       out.queueDenied = q;
       // Active hours: distinct clock hours of the window that hold at least one spawn row. Active days: distinct UTC days (the standing trend's history check).
@@ -469,7 +481,7 @@ export const TH = {
   minSpawns: 30, minWorkers: 20, minBash: 200, guardFactor: 2, guardMinN: 10, newGuardMin: 5,
   rewritePer100: 3, rewriteMinEv: 3, hookErrorPp: 15, newSigWorkers: 5, over150Pct: 5, over150MinEv: 3, handoffHardPer100: 2, handoffHardMinEv: 3, handoffEndBlockPer100: 10, handoffEndBlockMinEv: 5,
   noStatusPct: 15, noStatusMinFinished: 30, noStatusPp: 10, noStatusMinEv: 5, partialPct: 35, partialMinFinished: 20, partialMinEv: 5, blockedPct: 6, blockedMinEv: 5,
-  bashFailPct: 7, bashFailMinEv: 10, refusalPer100: 10, refusalMinEv: 10, gateDeniedPer100: 20, gateDeniedMinEv: 5, clearsFactor: 2, clearsMin: 10, minActiveHours: 2,
+  bashFailPct: 7, bashFailMinEv: 10, refusalPer100: 10, refusalMinEv: 10, gateDeniedPct: 50, gateMinDecisions: 30, gateDeniedMinEv: 5, clearsFactor: 2, clearsMin: 10, minActiveHours: 2,
   apiWorkers: 3, apiNonUsage: 2, newGuardPer100: 10, hookErrorMinEv: 5, newMetricDays: 7,
   struggle100: 2, struggleMinEv: 3, unitsFactor: 1.5, unitsAbs: 1.9, unitsMinEv: 5, pollDeny100: 18, pollMinEv: 5,
 };
@@ -487,7 +499,10 @@ export function floors(opts = {}) {
 }
 // Metrics added to the watch itself, by the date (ms) they first had evidence: a release that adds a metric lists it here, so it is report-only
 // for release_watch_new_metric_days after that date. (Guard deny keys date themselves from the denial log, in analyze; hook-signature keys never get grace.)
-export const METRIC_FIRST_SEEN = { 'hook-timeout-share': Date.parse('2026-11-30T00:00:00Z') };
+// queue-denied (0.31.85) changed its unit from per 100 spawns to the share of resource-gate decisions denied: report-only for the same days, so a stored per-spawn level is never judged against it.
+export const METRIC_FIRST_SEEN = { 'hook-timeout-share': Date.parse('2026-11-30T00:00:00Z'), 'queue-denied': Date.parse('2026-11-30T00:00:00Z') };
+const GATE_DECISION_EVENTS = new Set(['denied', 'rewritten', 'hinted']);
+const GATE_HANDLED_MS = 5 * 60e3;
 const DAY_MS = 24 * HOUR;
 
 // ---------- significance (0.31.84) ----------
@@ -610,10 +625,16 @@ export function evaluate(m, opts = {}) {
     per100(c, TH.rewriteMinEv, 'spawn-rewrites', TH.rewritePer100, `${c} ${ra ? 'agents refused or rewritten' : 'rewrites/denials'} per ${sp.since} spawns`, cb);
   }
   {
-    const gd = sumTel(/^gate:.*denied/); const gb = sumTelBase(/^gate:.*denied/);
-    const baseRate = per(gb, sp.base) || 0; const lim = Math.max(TH.gateDeniedPer100, TH.guardFactor * baseRate);
-    const cd = m.queueDenied ? m.queueDenied.since.cdPrefix : 0;
-    add('queue-denied', { value: per(gd, sp.since), limit: +lim.toFixed(1), base: per(gb, sp.base), n: n30, minN: FL.spawns, events: gd, minEv: TH.gateDeniedMinEv, over: per(gd, sp.since) > lim, unit: '/100', detail: `${gd} denied${cd ? `, ${cd} cd-prefix` : ''}` });
+    // 0.31.85: the share of resource-gate decisions (denied, rewritten, hinted) that were denials not followed by a queue-wrapped retry; not per spawn, not the
+    // other guards' `*-denied` events. An analysis without the decision counts (stored before 0.31.85) falls back to the gate telemetry, handled denials unknown.
+    const qd = m.queueDenied;
+    const g = qd && qd.since && qd.since.decisions != null ? qd
+      : { since: { denied: sumTel(/^gate:denied$/), handled: 0, decisions: sumTel(/^gate:(denied|rewritten|hinted)$/), cdPrefix: qd && qd.since ? qd.since.cdPrefix : 0 }, base: { denied: sumTelBase(/^gate:denied$/), decisions: sumTelBase(/^gate:(denied|rewritten|hinted)$/) } };
+    const gs = g.since; const gb = g.base || {};
+    const vs = per(gs.denied, gs.decisions); const vb = per(gb.denied, gb.decisions);
+    const lim = Math.max(TH.gateDeniedPct, Math.min(95, TH.guardFactor * (vb || 0)));
+    add('queue-denied', { value: vs, limit: +lim.toFixed(1), base: vb, n: gs.decisions, minN: TH.gateMinDecisions, events: gs.denied, minEv: TH.gateDeniedMinEv, over: vs > lim, unit: '%', stat: { trials: gs.decisions },
+      detail: `${gs.denied} denied of ${gs.decisions} gate decisions${gs.handled ? `, ${gs.handled} more handled by a queued retry` : ''}${gs.cdPrefix ? `, ${gs.cdPrefix} cd-prefix` : ''}` });
   }
   {
     // Distinct workers when the analysis carries them (older stored analyses only have rows); the row count stays in the detail.
@@ -860,7 +881,7 @@ function chainChecks({ rs, P, at, analyzeFn, res }) {
 // A daily look at the last 7 days against fixed ceilings and against the 28 days before them, independent of any release. It REPORTS only:
 // it writes the standing file and a 'standing' row, never the flag, the hold or the chain. Floors are event counts (bash, refusals, denials)
 // or denominators (workers, finished workers), as the spec lists them.
-const STANDING_CEILINGS = { 'queue-denied': 5, 'worker-bash-fail': 5, 'harness-refusals': 3, 'hook-error-share': 50, 'no-final-status': 15, 'partial-share': 30, 'units-per-worker': 1.9, 'worker-usage': 25 };
+const STANDING_CEILINGS = { 'queue-denied': 50, 'worker-bash-fail': 5, 'harness-refusals': 3, 'hook-error-share': 50, 'no-final-status': 15, 'partial-share': 30, 'units-per-worker': 1.9, 'worker-usage': 25 };
 const STANDING_TREND = 1.5; const STANDING_MIN_EV = 20; const STANDING_HISTORY_DAYS = 14;
 export function standingDue(rs, at = S.now()) {
   if (!opt('release_watch_standing', true)) return false;
@@ -879,7 +900,7 @@ export function standing({ at = S.now(), run = analyze } = {}) {
     const qd = evaluate(m).metrics.find((x) => x.name === 'queue-denied');
     let usage = null; try { usage = usageOf(m); } catch { /* no usage block */ }
     const rows = [
-      { name: 'queue-denied', value: qd && qd.value, ok: qd && qd.events >= STANDING_MIN_EV, events: qd ? qd.events : 0, prior: qd && qd.base, priorEvents: qd && qd.base != null ? Math.round(qd.base * (m.spawns.base || 0) / 100) : 0, unit: '/100 spawns', detail: qd && qd.detail },
+      { name: 'queue-denied', value: qd && qd.value, ok: qd && qd.events >= STANDING_MIN_EV, events: qd ? qd.events : 0, prior: qd && qd.base, priorEvents: m.queueDenied && m.queueDenied.base && m.queueDenied.base.denied != null ? m.queueDenied.base.denied : 0, unit: '% of gate decisions', detail: qd && qd.detail },
       { name: 'worker-bash-fail', value: bs.realFailPct, ok: bs.realFails >= 50, events: bs.realFails || 0, prior: bb.realFailPct, priorEvents: bb.realFails || 0, unit: '%' },
       { name: 'harness-refusals', value: bs.refusalPer100, ok: bs.refusals >= 50, events: bs.refusals || 0, prior: bb.refusalPer100, priorEvents: bb.refusals || 0, unit: '/100 bash' },
       { name: 'hook-error-share', value: ws.hookErrorWorkersPct, ok: ws.n >= 30, events: cnt(ws.hookErrorWorkersPct, ws.n), prior: wb.hookErrorWorkersPct, priorEvents: cnt(wb.hookErrorWorkersPct, wb.n), unit: '%' },

@@ -105,6 +105,8 @@ function metrics(over = {}) {
 const rich = () => { const m = metrics(); m.workers.since.n = 60; m.workers.since.finished = 60; m.bash.since.n = 600; return m; };
 const names = (m) => W.evaluate(m).flags.map((f) => f.name);
 const t = (since, base, ps, pb) => ({ since, base, per100spawns: { since: ps, base: pb } });
+// 0.31.85 queue-denied telemetry: `denied` of `decisions` resource-gate calls in the window, against a baseline of 10 denied of 40 (25%).
+const gt = (denied, decisions, bd = 10, bdec = 40) => ({ 'gate:denied': t(denied, bd, 0, 0), 'gate:rewritten': t(decisions - denied, bdec - bd, 0, 0) });
 
 test('evaluate: a quiet release flags nothing', () => assert.deepEqual(names(metrics()), []));
 test('evaluate: worker guard over 2x its pooled rate (n>=10), new guard (>=3), lead guard per hour', () => {
@@ -115,7 +117,7 @@ test('evaluate: worker guard over 2x its pooled rate (n>=10), new guard (>=3), l
 });
 test('evaluate: spawn rewrites, queue, context, status, bash, api, runaway, bleed', () => {
   assert.ok(names(metrics({ telemetry: { 'denial:fit/deny': t(4, 1, 4, 0.1) } })).includes('spawn-rewrites'));
-  assert.ok(names(metrics({ telemetry: { 'gate:denied': t(25, 40, 25, 6) } })).includes('queue-denied'));
+  assert.ok(names(metrics({ telemetry: gt(25, 40) })).includes('queue-denied'));
   assert.ok(names(metrics({ queueClears: { since: 31, base: 5, perHour: { since: 3.6, base: 0.06 } } })).includes('queue-clears'));
   assert.ok(names(metrics({ telemetry: { 'handoff:hard/deny': t(3, 0, 3, 0) } })).includes('handoff-hard-deny'));
   const m = metrics(); m.workers.since = { ...m.workers.since, over150kPct: 8, noStatusPct: 20, partialPct: 40, blockedPct: 15, hookErrorWorkersPct: 60, apiErrorWorkers: 3, apiNonUsageWorkers: 4, unitsPerWorker: { mean: 2, p50: 1, p90: 4 } }; // 0.31.84: 2 of 40 workers against the 1% floor is p=0.06, no longer a flag (see release-watch-stats.test.mjs); 4 of 40 is p=0.0006
@@ -786,10 +788,10 @@ test('low-sample-inconclusive', () => {
 });
 
 test('queue-denied-relative', () => {
-  const q = (denied) => W.evaluate(metrics({ spawns: { since: 40, base: 700, perHour: { since: 4, base: 10 } }, telemetry: { 'gate:denied': t(denied, 42, denied * 2.5, 6) } })).metrics.find((x) => x.name === 'queue-denied');
-  const ok = q(8);
-  assert.equal(ok.value, 20); assert.equal(ok.limit, 20); assert.equal(ok.status, 'ok');
-  assert.equal(q(9).status, 'flag');
+  const q = (denied) => W.evaluate(metrics({ spawns: { since: 40, base: 700, perHour: { since: 4, base: 10 } }, telemetry: gt(denied, 40) })).metrics.find((x) => x.name === 'queue-denied');
+  const ok = q(20);
+  assert.equal(ok.value, 50); assert.equal(ok.limit, 50); assert.equal(ok.status, 'ok'); assert.equal(ok.unit, '%');
+  assert.equal(q(21).status, 'flag');
 });
 
 test('refusals-split', () => {
@@ -834,7 +836,7 @@ test('inconclusive-rolls', () => {
 });
 
 test('status-lines', () => {
-  W.tick({ at: T + HOUR, installed: installed(), run: () => metrics({ telemetry: { 'gate:denied': t(25, 40, 25, 6) } }), holdMinutes: 30 });
+  W.tick({ at: T + HOUR, installed: installed(), run: () => metrics({ telemetry: gt(25, 40) }), holdMinutes: 30 });
   W.tick({ at: T + 2 * HOUR, installed: installed(), run: () => metrics({ spawns: { since: 2, base: 700, perHour: { since: 0.5, base: 10 } } }), holdMinutes: 30 });
   const out = W.status(T + 2 * HOUR + 1000);
   assert.match(out, /FLAG/); assert.match(out, /INCONCLUSIVE/);
@@ -855,7 +857,7 @@ const none = () => null;
 const instV = (version, at) => ({ plugins: { 'agent-companion@x': [{ version, lastUpdated: iso(at) }] } });
 const runFile = () => JSON.parse(readFileSync(file('release-watch-run.json'), 'utf8'));
 const allRows = () => S.readRows();
-const flagged = () => metrics({ telemetry: { 'gate:denied': t(25, 40, 25, 6) } });
+const flagged = () => metrics({ telemetry: gt(25, 40) });
 
 test('migrate-v1: a run file from before v2 becomes a one-release chain and keeps its done checks', () => {
   const old = { version: '1.2.3', T, due: W.CHECK_HOURS.map((h) => T + h * HOUR), done: [0], lastAt: T + HOUR, lastConclusiveAt: T + HOUR, closed: false };
@@ -1021,8 +1023,8 @@ test('finish-open-flag-at-cap: an unanswered open flag blocks the finish to the 
   assert.match(text, /unanswered flag was still open at the cap/);
 });
 
-// A standing-health stub: 2116 spawns and 127 queue denials in the week is 6.0 per 100, over the ceiling of 5.
-const standingStub = (over = {}) => () => metrics({ spawns: { since: 2116, base: 8000, perHour: { since: 12.6, base: 7 } }, telemetry: { 'gate:denied': t(127, 400, 6, 5) }, activeDays: { since: 7, base: 28 }, ...over });
+// A standing-health stub: 2116 spawns and 280 queue denials of 400 gate decisions in the week is 70%, over the ceiling of 50.
+const standingStub = (over = {}) => () => metrics({ spawns: { since: 2116, base: 8000, perHour: { since: 12.6, base: 7 } }, telemetry: gt(280, 400, 100, 400), activeDays: { since: 7, base: 28 }, ...over });
 const standingRows = () => allRows().filter((x) => x.event === 'standing');
 
 test('standing-ceiling: a metric over its fixed ceiling is a finding; it is only reported and never touches the flag, the hold or the chain', () => {
@@ -1030,7 +1032,7 @@ test('standing-ceiling: a metric over its fixed ceiling is a finding; it is only
   assert.equal(r.standing, 'findings');
   const st = JSON.parse(readFileSync(file('release-watch-standing.json'), 'utf8'));
   const q = st.findings.find((x) => x.name === 'queue-denied');
-  assert.ok(q); assert.equal(q.kind, 'ceiling'); assert.equal(q.value, 6); assert.equal(q.ceiling, 5);
+  assert.ok(q); assert.equal(q.kind, 'ceiling'); assert.equal(q.value, 70); assert.equal(q.ceiling, 50);
   assert.equal(st.shownOn, null);
   assert.equal(standingRows().length, 1); assert.equal(standingRows()[0].findings[0].name, 'queue-denied');
   assert.equal(existsSync(file('release-watch-flag.json')), false, 'no flag');
