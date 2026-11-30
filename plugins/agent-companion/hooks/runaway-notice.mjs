@@ -27,7 +27,7 @@
 import { readStdin, passthrough, callerIsSubagent, opt, stateRootPath } from './lib/context.mjs';
 import {
   flagLine as releaseWatchLine, isHoldActive, clear as clearWatch, now as nowMs, noteShown, noteHeld, clearedNotice, markNoticed, noteCandidate, confirmCandidates,
-  matchHumanPrompt, promptSha, CLEAR_WORDS_RE, notePendingMessages, takeOwedMessages, owedText,
+  matchHumanPrompt, promptSha, isClearText, isReopenText, reopenFlag, confirmReopen, notePendingMessages, takeOwedMessages, owedText,
 } from './lib/release-watch-state.mjs';
 import { unattendedReason } from '../scripts/lib/usage/surface.mjs';
 import { drainNotices, renderNotices } from './lib/runaway.mjs';
@@ -67,7 +67,8 @@ try {
         // kept and the hold stays; the next prompt confirms it.
         const typedNow = () => (p.origin && p.origin.kind === 'human')
           || matchHumanPrompt(p.transcript_path, promptSha(prompt), at - 120e3, at + 10e3);
-        const wantsClear = isHoldActive() && CLEAR_WORDS_RE.test(prompt.trim());
+        const wantsClear = isHoldActive() && isClearText(prompt);
+        const wantsReopen = isReopenText(prompt);
         // The held sessions owed a local message after ANY lift (this prompt, a confirmed candidate, the tick) are recorded by clear();
         // the first lead prompt after it claims them and is told to send them (its Stop hook blocks once until it has), like the CLI clear.
         const owedInstruction = () => {
@@ -84,12 +85,15 @@ try {
           if (extra) watch += ' ' + extra;
         } else {
           confirmCandidates({ at });                      // a candidate from an earlier turn of any session
+          let reopened = !!confirmReopen({ at });         // "reopen flag" typed on an earlier turn
           // Skip only exact automated markers with no human origin in the payload; the origin or transcript check is the real gate.
-          if (wantsClear || (p.origin && p.origin.kind === 'human') || !AUTOMATED_MARKER_RE.test(prompt)) {
-            noteCandidate({ sessionId: p.session_id, transcriptPath: p.transcript_path, prompt, payloadOrigin: p.origin, at });
+          if (wantsClear || wantsReopen || (p.origin && p.origin.kind === 'human') || !AUTOMATED_MARKER_RE.test(prompt)) {
+            if (wantsReopen && !reopened && typedNow()) reopened = !!reopenFlag({ at }); // typed now: the dismissal is overturned at once
+            else noteCandidate({ sessionId: p.session_id, transcriptPath: p.transcript_path, prompt, payloadOrigin: p.origin, at });
           }
           watch = releaseWatchLine({ at, sessionId: p.session_id });
-          const flagShown = !!watch;                      // only the flag line itself starts the countdown, not a cleared or owed notice
+          const flagShown = !!watch;                      // only the flag line itself starts the countdown, not a cleared, reopen or owed notice
+          if (reopened) watch = ['[agent-companion] The dismissed release-watch flag is open again on the operator\'s word. Its hold countdown restarts at its next showing to a lead.', watch].filter(Boolean).join(' ');
           if (watch && wantsClear) watch += ' The "clear hold" words could not be confirmed as typed by the operator yet: ask the operator to repeat "clear hold", or run the clear command after the operator says so.';
           if (watch && isHoldActive()) noteHeld(p, at);
           if (!watch) watch = clearedNotice(p.session_id, at);

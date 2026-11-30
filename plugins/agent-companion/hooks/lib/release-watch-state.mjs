@@ -163,7 +163,9 @@ export function openFlag({ version, T, chain, check, flags, at = now() } = {}) {
       clearedAt: null,
       cooldown: cool,
     };
-    return writeJson(paths().flag, next) ? next : null;
+    if (!writeJson(paths().flag, next)) return null;
+    if (!open) appendRow({ at: iso(at), event: 'flag-open', episode: next.openedAt, version: next.version, flags: fresh.map((x) => ({ name: x.name, value: x.value })) }); // one row per episode: verdicts attach to it
+    return next;
   } catch { return null; }
 }
 
@@ -579,9 +581,10 @@ export function maybeHold({ holdMinutes, at = now() } = {}) {
   try {
     const delay = Number(holdMinutes);
     const f = readFlag();
-    if (!flagIsOpen(f) || f.ackedAt) return null;
-    // During a hold the tick still confirms a pending "clear hold" candidate, so the operator need not repeat the words.
+    if (!f) return null;
+    // During a hold the tick still confirms a pending "clear hold" candidate, so the operator need not repeat the words (also after an ack answered the flag).
     if (isHoldActive()) { confirmCandidates({ at }); return null; }
+    if (!flagIsOpen(f) || f.ackedAt) return null;
     if (!(delay > 0)) return null;
     if (confirmCandidates({ at })) return null; // a typed reply found in the transcript: answered, no hold
     const hf = holdable(f.flags);
@@ -610,6 +613,7 @@ export function clear({ by = 'operator', at = now() } = {}) {
     out.heldSessions = withLocalIds(heldSessions());
     const f = readFlag();
     if (f && !f.clearedAt) {
+      if (by === 'operator' || by === 'prompt') operatorVerdict(f, 'clear hold', at); // an operator's clear ends the episode as unknown unless a verdict is there
       writeJson(paths().flag, { ...f, clearedAt: iso(at), clearedBy: by, cooldown: answerLevels(f, at, f.cooldown) });
       let back = readFlag();
       if (!(back && back.clearedAt)) { try { unlinkSync(paths().flag); } catch { /* fail open */ } back = readFlag(); }
@@ -882,8 +886,34 @@ export function mayShowFlag(f, sessionId, at = now()) {
 }
 
 // ---- the line shown to lead sessions ----
-// Open and unanswered flag: tell the lead to push-notify the operator at once and relay the answer.
-// Held: say so and how to lift it. Open and answered: silence. Returns null when there is nothing to say.
+// Open and unanswered flag: tell the lead to analyse it first (dismiss through the CLI if designed or a miscount), else push-notify the operator and relay the answer.
+// Held: say so and how to lift it. Open and answered: silence. Dismissed: one notice per session naming the cause and how to overturn it. Returns null when there is nothing to say.
+export const DISMISSAL_NOTICE_TTL_MS = 12 * 3600e3;
+const dismissalText = (f) => `${f.dismissal.cause}: ${f.dismissal.reason}`;
+// What the hold notices add once the flag behind the hold has been answered without lifting it (0.31.84): a lead's dismissal or an operator's ack.
+function holdNote() {
+  try {
+    const f = readFlag();
+    if (!f) return '';
+    if (f.dismissal && !f.dismissal.reopenedAt) return ` A lead analysed the flag and found it a false alarm (${dismissalText(f)}). The hold stays: the operator's "clear hold" is still needed to lift it.`;
+    if (f.ackedAt) return ' The operator\'s ack answered the flag, but the hold stays: "clear hold" is still needed to lift it.';
+    return '';
+  } catch { return ''; }
+}
+// Once per session, within DISMISSAL_NOTICE_TTL_MS of the dismissal: the operator's chance to see it and overturn it.
+function dismissalNotice(f, sessionId, at) {
+  try {
+    const d = f.dismissal;
+    const da = Date.parse(d.at);
+    if (!(da > 0) || at - da > DISMISSAL_NOTICE_TTL_MS) return null;
+    const text = `[agent-companion] RELEASE WATCH ${f.version || ''}: a lead analysed the flag ${flagNames(f)} and DISMISSED it (${dismissalText(f)}). No hold will start from it; it is logged in the operator's decision log. To overturn it the operator says "reopen flag": the flag opens again and its hold countdown restarts at its next showing to a lead.`;
+    if (!sessionId) return text;
+    const noticed = d.noticed || {};
+    if (noticed[sessionId]) return null;
+    writeJson(paths().flag, { ...f, dismissal: { ...d, noticed: { ...noticed, [sessionId]: iso(at) } } });
+    return text;
+  } catch { return null; }
+}
 export function flagLine({ at = now(), sessionId = null } = {}) {
   try {
     if (isHoldActive()) {
@@ -893,9 +923,10 @@ export function flagLine({ at = now(), sessionId = null } = {}) {
       const ff = readFlag();
       const later = flagIsOpen(ff) ? ff.flags.filter((x) => x && x.name && !held.has(x.name)) : [];
       const laterTxt = later.length ? ` Later checks also flagged: ${later.map((x) => x.name + (x.detail ? ` (${x.detail})` : '')).join('; ')}.` : '';
-      return `[agent-companion] RELEASE HOLD since ${h.since}: ${h.reason}. New agents and heavy jobs are blocked and running workers hand off. Tell the operator now.${laterTxt} Only the operator lifts it, by saying "clear hold"; run \`node <plugin>/scripts/release-watch.mjs clear --by operator\` only after they have said so.${holdWaitText('lead')}`;
+      return `[agent-companion] RELEASE HOLD since ${h.since}: ${h.reason}. New agents and heavy jobs are blocked and running workers hand off. Tell the operator now.${laterTxt} Only the operator lifts it, by saying "clear hold"; run \`node <plugin>/scripts/release-watch.mjs clear --by operator\` only after they have said so.${holdNote()}${holdWaitText('lead')}`;
     }
     const f = readFlag();
+    if (canReopen(f)) return dismissalNotice(f, sessionId, at);
     if (!flagIsOpen(f) || f.ackedAt) return null;
     if (!mayShowFlag(f, sessionId, at)) return null; // the release owner sees it first
     const names = f.flags.map((x) => x.name + (x.detail ? ` (${x.detail})` : '')).join('; ');
@@ -908,7 +939,7 @@ export function flagLine({ at = now(), sessionId = null } = {}) {
         when = `Hold countdown: ${left} min left; unanswered, ${holdScope() === 'all' ? 'new agents and heavy jobs' : 'agent-companion release and install actions'} are held at ${iso(start + d * 60e3)} (options release_watch_hold_minutes, release_watch_hold_scope). `;
       }
     }
-    return `[agent-companion] RELEASE WATCH ${f.version || ''} check ${f.check ?? '?'}: ${names}. Push-notify the operator at once (PushNotification) and relay their answer. The flag is acknowledged only when the operator says so ("ack", "keep it", "no rollback"); a question or a request for analysis leaves it open and the countdown running. ${when || (holdable(f.flags).length ? `Unanswered, ${holdScope() === 'all' ? 'new agents and heavy jobs' : 'agent-companion release and install actions'} are held after the delay (option release_watch_hold_minutes); ` : (f.flags.some((x) => x && !NO_HOLD_FLAGS.has(x.name)) ? 'This flag is below the hold floor (options release_watch_hold_min_events, release_watch_hold_min_n): it notifies but never holds; ' : 'This flag never starts a hold; '))}run \`node <plugin>/scripts/release-watch.mjs status\` for detail.`;
+    return `[agent-companion] RELEASE WATCH ${f.version || ''} check ${f.check ?? '?'}: ${names}. Analyse it first: run \`node <plugin>/scripts/release-watch.mjs status\` and read the flagged workers' transcripts. If the flagged events are designed behaviour or a counting error, dismiss it: \`node <plugin>/scripts/release-watch.mjs dismiss --cause designed|miscount --reason "<evidence>"\` (the reason is at least ${DISMISS_MIN_REASON} characters; it is logged in the operator's decision log and the operator can overturn it by saying "reopen flag"). Otherwise push-notify the operator at once (PushNotification) and relay their answer. Only the operator's words answer the flag: "ack", "keep it", "no rollback" at the start of the reply; a question or a request for analysis leaves it open and the countdown running. ${when || (holdable(f.flags).length ? `Unanswered, ${holdScope() === 'all' ? 'new agents and heavy jobs' : 'agent-companion release and install actions'} are held after the delay (option release_watch_hold_minutes); ` : (f.flags.some((x) => x && !NO_HOLD_FLAGS.has(x.name)) ? 'This flag is below the hold floor (options release_watch_hold_min_events, release_watch_hold_min_n): it notifies but never holds; ' : 'This flag never starts a hold; '))}run \`node <plugin>/scripts/release-watch.mjs status\` for detail.`;
   } catch { return null; }
 }
 
@@ -930,7 +961,7 @@ export function holdDenyMessage(what = 'new work', p = null) {
 // One notice per session while such a hold is on (a stamp file keyed by the hold's start). null for every later call.
 function scopedHoldNotice(h, sessionId, at) {
   try {
-    const text = `[agent-companion] RELEASE HOLD since ${h.since}: ${h.reason}. Scope "releases" (option release_watch_hold_scope): only agent-companion release and install actions are refused (plugin install or update, plugin marketplace update, pushes or merges to release/* branches); all other work, agents and heavy jobs continue. Tell the operator once. Only the operator lifts it, by saying "clear hold".`;
+    const text = `[agent-companion] RELEASE HOLD since ${h.since}: ${h.reason}. Scope "releases" (option release_watch_hold_scope): only agent-companion release and install actions are refused (plugin install or update, plugin marketplace update, pushes or merges to release/* branches); all other work, agents and heavy jobs continue. Tell the operator once. Only the operator lifts it, by saying "clear hold".${holdNote()}`;
     if (!sessionId) return text;
     const shown = locked(paths().scopeNotice, () => {
       let f = readJson(paths().scopeNotice);
