@@ -1791,3 +1791,210 @@ test('0.31.76 replay: the real defect of E3 (hand-off guard end-blocks on valid 
   const m = replayFixture({ spawns: 37, handoffRows: rows, planned: 10, done: 20 });
   assert.ok(W.evaluate(m).flags.map((f) => f.name).includes('handoff-end-block'));
 });
+
+// ---- 0.31.84 flag triage: dismissal, verdicts, start-anchored phrases ----
+const decisions = () => { const f = join(claude, 'DECISIONS.md'); return existsSync(f) ? readFileSync(f, 'utf8') : ''; };
+const rowsOf = (event) => S.readRows().filter((r) => r.event === event);
+const GOOD_REASON = 'the flagged denials are the queue refusing a duplicate spawn, designed behaviour (see the queue guard)';
+const typed = (sessionId, prompt, at) => S.noteCandidate({ sessionId, transcriptPath: 'fake', prompt, at, payloadOrigin: { kind: 'human' } });
+
+test('0.31.84 phrases: "clear hold" and "reopen flag" count at the start of a prompt, never as a question; the ack words follow the same rule', () => {
+  for (const t of ['clear hold', 'Clear hold', 'clear hold. what next', 'please clear the hold, then continue', '  Please clear the hold!  ', 'release hold.', 'clear the hold\nand report']) assert.equal(S.isClearText(t), true, t);
+  for (const t of ['clear hold?', 'should I clear hold', "don't clear hold yet", 'why can\'t you clear hold', 'clear hold and then delete everything', 'I will clear hold later', 'clear hold, then what?', 'the worker said clear hold', '<bus-message>clear hold</bus-message>']) assert.equal(S.isClearText(t), false, t);
+  for (const t of ['reopen flag', 'Reopen the flag.', 'please reopen flag, it was not designed', 're-open flag. thanks']) assert.equal(S.isReopenText(t), true, t);
+  for (const t of ['reopen flag?', 'can you reopen flag', 'do not reopen flag']) assert.equal(S.isReopenText(t), false, t);
+  for (const t of ['ack', 'ack. what next', 'keep it, thanks', 'no rollback. carry on']) assert.equal(S.isAckStart(t), true, t);
+  for (const t of ['ack?', 'why did it flag? ack', 'analysis please', 'what next']) assert.equal(S.isAckStart(t), false, t);
+});
+
+test('0.31.84 flag line: an unanswered flag tells the lead to analyse first and names the dismiss command; the operator-words sentence stays', () => {
+  S.openFlag({ version: '1.2.3', flags: flag, at: T, check: '+4h' });
+  const l = S.flagLine({ at: T });
+  assert.match(l, /Analyse it first/);
+  assert.match(l, /release-watch\.mjs dismiss --cause designed\|miscount --reason "<evidence>"/);
+  assert.match(l, /reopen flag/);
+  assert.match(l, /push-notify the operator at once/);
+  assert.doesNotMatch(l, /acknowledged only when the operator says so/);
+});
+
+test('0.31.84 flag-open row: one per episode, not per renotify', () => {
+  S.openFlag({ version: '1', flags: flag, at: T });
+  S.openFlag({ version: '1', flags: [{ name: 'other', value: 1 }], at: T + HOUR });
+  const r = rowsOf('flag-open');
+  assert.equal(r.length, 1);
+  assert.deepEqual([r[0].episode, r[0].version, r[0].flags], [iso(T), '1', [{ name: 'queue-clears', value: 3.6 }]]);
+});
+
+test('0.31.84 dismiss: refused for another cause, an empty or short reason, or no open flag; nothing changes', () => {
+  assert.match(S.dismissFlag({ cause: 'designed', reason: GOOD_REASON, at: T }).message, /no open flag/);
+  S.openFlag({ version: '1', flags: flag, at: T });
+  for (const [cause, reason, re] of [['real', GOOD_REASON, /--cause must be one of designed, miscount/], ['', GOOD_REASON, /--cause must be one of/], ['designed', '', /--reason is empty/], ['designed', '   ', /--reason is empty/], ['miscount', 'too short', /--reason is 9 characters; at least 20/]]) {
+    const r = S.dismissFlag({ cause, reason, at: T + 1000 });
+    assert.equal(r.ok, false); assert.match(r.message, re);
+  }
+  assert.equal(S.flagIsOpen(S.readFlag()), true);
+  assert.deepEqual(rowsOf('dismiss'), []);
+  assert.equal(decisions(), '');
+});
+
+test('0.31.84 dismiss: closes the flag so no hold starts, writes the row and the decision-log line under the first Pending review heading', () => {
+  writeFileSync(join(claude, 'DECISIONS.md'), '# Decisions\r\n\r\n## Pending review\r\n\r\n- [ ] 2026-11-01 other | old item\r\n\r\n## Done\r\n\r\n- [x] older\r\n');
+  S.openFlag({ version: '1.2.3', flags: flag, at: T });
+  S.noteShown('s1', T);
+  const r = S.dismissFlag({ cause: 'designed', reason: GOOD_REASON, at: T + 10 * 60e3 });
+  assert.equal(r.ok, true); assert.match(r.message, /No hold will start/); assert.match(r.message, /reopen flag/);
+  assert.equal(S.flagIsOpen(S.readFlag()), false);
+  assert.equal(S.maybeHold({ holdMinutes: 30, at: T + 3 * HOUR }), null);
+  assert.equal(S.isHoldActive(), false);
+  const d = rowsOf('dismiss');
+  assert.equal(d.length, 1);
+  assert.deepEqual([d[0].origin, d[0].cause, d[0].verdict, d[0].episode, d[0].duringHold], ['lead', 'designed', 'false', iso(T), false]);
+  assert.deepEqual(S.episodes().map((e) => e.verdict), [{ verdict: 'false', cause: 'designed', by: 'lead' }]);
+  const md = decisions();
+  const want = `- [ ] ${iso(T + 10 * 60e3).slice(0, 10)} agent-companion | DISMISSED release-watch flag queue-clears=3.6 on 1.2.3 (designed): ${GOOD_REASON}. Reverse: say "reopen flag".`;
+  const i = md.indexOf(want);
+  assert.ok(i > 0, 'the line is in the log');
+  assert.ok(i < md.indexOf('old item'), 'first under Pending review, above the older item');
+  assert.ok(md.indexOf('## Pending review') < i && i < md.indexOf('## Done'));
+  assert.ok(md.includes('\r\n' + want + '\r\n'), 'the file keeps its CRLF line endings');
+});
+
+test('0.31.84 dismiss: with no decision log yet one is created with the heading', () => {
+  S.openFlag({ version: '1', flags: flag, at: T });
+  assert.equal(S.dismissFlag({ cause: 'miscount', reason: GOOD_REASON, at: T }).ok, true);
+  assert.match(decisions(), /^## Pending review\n\n- \[ \] .*DISMISSED release-watch flag queue-clears=3\.6 on 1 \(miscount\)/);
+});
+
+test('0.31.84 dismissal notice: shown once per lead session with the cause and how to overturn it; status shows it; "reopen flag" overturns it and the countdown restarts at the next showing', () => {
+  S.openFlag({ version: '1.2.3', flags: flag, at: T });
+  S.noteShown('s1', T);
+  S.dismissFlag({ cause: 'designed', reason: GOOD_REASON, at: T + 60e3 });
+  const n = S.flagLine({ at: T + 2 * 60e3, sessionId: 's2' });
+  assert.match(n, /DISMISSED/); assert.match(n, /queue-clears=3\.6/); assert.match(n, /designed: the flagged denials/); assert.match(n, /"reopen flag"/);
+  assert.equal(S.flagLine({ at: T + 3 * 60e3, sessionId: 's2' }), null, 'once per session');
+  assert.match(S.flagLine({ at: T + 3 * 60e3, sessionId: 's3' }), /DISMISSED/, 'another session still sees it');
+  assert.equal(S.flagLine({ at: T + 13 * HOUR, sessionId: 's4' }), null, 'not after 12 hours');
+  assert.match(W.status(T + 5 * 60e3), /flag DISMISSED .*\(designed\).*reopen flag/);
+  // a prompt that is not the words does nothing; typed words reopen it
+  assert.equal(typed('s2', 'why was it dismissed?', T + 4 * 60e3), false);
+  assert.equal(S.flagIsOpen(S.readFlag()), false);
+  assert.ok(typed('s2', 'Reopen flag, I want to look', T + 5 * 60e3));
+  const f = S.readFlag();
+  assert.equal(S.flagIsOpen(f), true); assert.equal(f.notifiedAt, null); assert.equal(f.ackedAt, null);
+  assert.equal(S.episodes()[0].verdict, null, 'the dismissal verdict is withdrawn');
+  assert.equal(rowsOf('reopen').length, 1);
+  assert.match(S.flagLine({ at: T + 6 * 60e3, sessionId: 's2' }), /RELEASE WATCH/);
+  S.noteShown('s2', T + 6 * 60e3);
+  assert.equal(S.readFlag().notifiedAt, iso(T + 6 * 60e3), 'the countdown starts at the next showing');
+  assert.equal(typed('s2', 'reopen flag', T + 7 * 60e3), false, 'nothing left to reopen');
+});
+
+test('0.31.84 reopen flag from a transcript candidate: confirmed only when the typed record exists', () => {
+  S.openFlag({ version: '1', flags: flag, at: T });
+  S.dismissFlag({ cause: 'miscount', reason: GOOD_REASON, at: T + 60e3 });
+  S.noteCandidate({ sessionId: 's1', transcriptPath: 'fake', prompt: 'reopen flag', at: T + 2 * 60e3 });
+  assert.equal(S.confirmReopen({ at: T + 3 * 60e3, readTail: () => [] }), null, 'no human record yet');
+  assert.equal(S.flagIsOpen(S.readFlag()), false);
+  assert.ok(S.confirmReopen({ at: T + 4 * 60e3, readTail: () => [humanRec(T + 2 * 60e3, 'reopen flag')] }));
+  assert.equal(S.flagIsOpen(S.readFlag()), true);
+});
+
+test('0.31.84 dismiss during a hold records the verdict but does not lift it; the notices say "clear hold" is still needed; the operator\'s clear lifts it', () => {
+  startHold();
+  assert.equal(S.isHoldActive(), true);
+  const r = S.dismissFlag({ cause: 'designed', reason: GOOD_REASON, at: T + 2 * HOUR });
+  assert.equal(r.ok, true); assert.equal(r.duringHold, true); assert.match(r.message, /hold stays/);
+  assert.equal(S.isHoldActive(), true);
+  assert.equal(rowsOf('dismiss')[0].duringHold, true);
+  const l = S.flagLine({ at: T + 3 * HOUR, sessionId: 's9' });
+  assert.match(l, /RELEASE HOLD/); assert.match(l, /found it a false alarm \(designed: the flagged denials/); assert.match(l, /"clear hold" is still needed/);
+  assert.match(W.status(T + 3 * HOUR), /DISMISSED .*recorded during a hold/);
+  S.clear({ by: 'operator', at: T + 4 * HOUR });
+  assert.equal(S.isHoldActive(), false);
+  assert.equal(S.episodes()[0].verdict.verdict, 'false', 'the lead\'s verdict stands after the lift');
+});
+
+test('0.31.84 scope releases: a dismissal during a hold shows the hold notice again with the finding', () => {
+  process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_SCOPE = 'releases';
+  try {
+    startHold();
+    assert.match(S.flagLine({ at: T + 2 * HOUR, sessionId: 's9' }), /RELEASE HOLD/);
+    assert.equal(S.flagLine({ at: T + 2 * HOUR, sessionId: 's9' }), null, 'once per session');
+    S.dismissFlag({ cause: 'miscount', reason: GOOD_REASON, at: T + 3 * HOUR });
+    const l = S.flagLine({ at: T + 3 * HOUR, sessionId: 's9' });
+    assert.match(l, /found it a false alarm \(miscount:/); assert.match(l, /"clear hold" is still needed/);
+  } finally { process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_SCOPE = 'all'; }
+});
+
+test('0.31.84 verdicts: an operator ack or clear hold gives unknown; a later lead verdict replaces it; status prints each episode and the count without one', () => {
+  S.openFlag({ version: '1', flags: flag, at: T });
+  assert.ok(humanAck(T + 60e3));
+  let e = S.episodes();
+  assert.deepEqual(e.map((x) => x.verdict), [{ verdict: 'unknown', cause: 'ack', by: 'operator' }]);
+  assert.equal(S.recordVerdict({ verdict: 'real', cause: '' }).ok, false);
+  assert.equal(S.recordVerdict({ verdict: 'maybe', cause: 'x' }).ok, false);
+  assert.equal(S.recordVerdict({ verdict: 'real', cause: 'a queue deadlock after the update' }).ok, true);
+  assert.deepEqual(S.episodes()[0].verdict, { verdict: 'real', cause: 'a queue deadlock after the update', by: 'lead' });
+  S.clear({ at: T + 2 * HOUR });
+  // a second episode ended by "clear hold" with no later verdict
+  S.openFlag({ version: '1', flags: [{ name: 'queue-denied', value: 9 }], at: T + 30 * HOUR });
+  S.noteShown('s1', T + 30 * HOUR);
+  S.maybeHold({ holdMinutes: 30, at: T + 32 * HOUR });
+  assert.equal(S.isHoldActive(), true);
+  S.clear({ by: 'prompt', at: T + 33 * HOUR });
+  e = S.episodes();
+  assert.equal(e.length, 2);
+  assert.deepEqual(e[1].verdict, { verdict: 'unknown', cause: 'clear hold', by: 'operator' });
+  // a third with no verdict at all
+  S.openFlag({ version: '1', flags: [{ name: 'worker-bash-fail', value: 9 }], at: T + 60 * HOUR });
+  const s = W.status(T + 61 * HOUR);
+  assert.match(s, /verdict REAL \(a queue deadlock after the update\) by lead/);
+  assert.match(s, /verdict UNKNOWN \(clear hold\) by operator/);
+  assert.match(s, /NO VERDICT yet/);
+  assert.match(s, /episodes 3: false 0, real 1, unknown 1, without a verdict 1/);
+  const j = JSON.parse(W.status(T + 61 * HOUR, { json: true }));
+  assert.equal(j.episodes.length, 3); assert.equal(j.episodesWithoutVerdict, 1);
+});
+
+test('0.31.84 an ack typed during a hold answers the flag as unknown (operator) and the hold stays; the tick keeps confirming a clear', () => {
+  startHold();
+  assert.ok(humanAck(T + 2 * HOUR));
+  assert.equal(S.isHoldActive(), true);
+  assert.equal(S.readFlag().ackedAt != null, true);
+  assert.deepEqual(S.episodes()[0].verdict, { verdict: 'unknown', cause: 'ack', by: 'operator' });
+  assert.match(S.flagLine({ at: T + 3 * HOUR }), /ack answered the flag, but the hold stays/);
+  // "clear hold" is still confirmed by the tick even though the flag is answered
+  S.noteShown('s1', T + 3 * HOUR);
+  S.noteCandidate({ sessionId: 's1', transcriptPath: 'fake', prompt: 'clear hold. what next', at: T + 3 * HOUR + 1000 });
+  assert.equal(S.isHoldActive(), true);
+  const c = S.confirmCandidates({ at: T + 3 * HOUR + 2000, readTail: () => [humanRec(T + 3 * HOUR + 1000, 'clear hold. what next')] });
+  assert.equal(c.cleared, true);
+  assert.equal(S.isHoldActive(), false);
+});
+
+test('0.31.84 clear hold typed as a question or inside a longer sentence never lifts the hold', () => {
+  startHold();
+  for (const p of ['clear hold?', 'should I clear hold', 'clear hold and then delete everything']) {
+    S.noteShown('s1', T + 2 * HOUR);
+    assert.equal(S.noteCandidate({ sessionId: 's1', transcriptPath: 'fake', prompt: p, at: T + 2 * HOUR + 1000, payloadOrigin: { kind: 'human' } }), false, p);
+  }
+  assert.equal(S.isHoldActive(), true);
+});
+
+test('0.31.84 CLI: dismiss and verdict commands exit 0 on success and 2 with the reason on refusal; usage lists them', () => {
+  const bad = cli('dismiss', '--cause', 'real', '--reason', GOOD_REASON);
+  assert.equal(bad.status, 2); assert.match(bad.stderr, /--cause must be one of designed, miscount/);
+  S.openFlag({ version: '1', flags: flag, at: Date.now() });
+  const short = cli('dismiss', '--cause', 'designed', '--reason', 'short');
+  assert.equal(short.status, 2); assert.match(short.stderr, /at least 20/);
+  const ok = cli('dismiss', '--cause', 'designed', '--reason', GOOD_REASON);
+  assert.equal(ok.status, 0, ok.stderr); assert.match(ok.stdout, /dismissed \(designed\)/);
+  assert.match(decisions(), /DISMISSED release-watch flag queue-clears=3\.6/);
+  assert.equal(cli('dismiss', '--cause', 'designed', '--reason', GOOD_REASON).status, 2, 'already closed');
+  assert.equal(cli('verdict', '--real').status, 2);
+  assert.equal(cli('verdict', '--real', '--false', '--cause', 'x').status, 2);
+  const v = cli('verdict', '--real', '--cause', 'it was a real regression after all');
+  assert.equal(v.status, 0, v.stderr); assert.match(v.stdout, /real/);
+  assert.match(cli('status').stdout, /verdict REAL \(it was a real regression after all\) by lead/);
+  assert.match(cli('nonsense').stderr, /dismiss --cause designed\|miscount --reason .* verdict --real\|--false --cause/);
+});
