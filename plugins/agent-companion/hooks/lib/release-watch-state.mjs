@@ -1106,7 +1106,7 @@ export function isEventTurn(prompt, origin) {
 // ---- one owner (0.31.85) ----
 // The flag and hold notices go to the leads of the project that develops this plugin, not to every lead on the machine. A session is an owner when
 // its project (the git root of its cwd, else the cwd) holds a plugin.json named like this plugin (<root>/.claude-plugin/plugin.json or
-// <root>/plugins/*/.claude-plugin/plugin.json), or it is the live installer (releaseOwner). Option release_watch_owner_project overrides the
+// <root>/plugins/*/.claude-plugin/plugin.json), or it is the live installer (releaseOwner). Option release_watch_owner_project replaces the
 // detection: '*' = every lead (the old behaviour), a name = the git root's folder name, an entry with a slash or colon = a path prefix of the git
 // root or cwd (comma or semicolon separated). If no owner session has prompted for release_watch_owner_idle_hours, ONE other session per flag or hold
 // claims the notice (fallback), so it is never lost. Unknown cwd (a script, an old caller) counts as owner: fail open.
