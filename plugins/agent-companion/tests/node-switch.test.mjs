@@ -86,6 +86,42 @@ test('hook: off by default, and other nvm commands print nothing', () => {
   } finally { fx.cleanup(); }
 });
 
+// Review fix (finding 8): quotes are read by the shell's own rules. PowerShell has no backslash escape; its escape is the backtick.
+const PS = 'powershell';
+const BT = String.fromCharCode(96);
+
+test('nodeSwitchRewrite, PowerShell: a path ending in a backslash does not swallow the rest, so the nvm segment is rewritten', () => {
+  const cmd = 'Set-Location "C:\\proj\\"; nvm use 24';
+  assert.equal(nodeSwitchRewrite(cmd, TPL, PS).command, `Set-Location "C:\\proj\\"; ${sw('24')}`);
+  assert.equal(nodeSwitchRewrite(cmd, TPL, PS).count, 1);
+  assert.equal(nodeSwitchRewrite(cmd, TPL, 'bash'), null, 'bash reads the backslash as an escape: the quote stays open (unchanged bash rule)');
+  assert.equal(nodeSwitchRewrite(`Set-Location 'C:\\proj\\'; nvm use lts`, TPL, PS).command, `Set-Location 'C:\\proj\\'; ${sw('lts')}`);
+});
+
+test('nodeSwitchRewrite, PowerShell: a backtick-escaped quote stays inside the string, so text in it is not rewritten', () => {
+  const inString = `echo "a${BT}"; nvm use 24;"`;
+  assert.equal(nodeSwitchRewrite(inString, TPL, PS), null, 'one string, nothing to rewrite');
+  assert.equal(nodeSwitchRewrite(inString, TPL, 'bash').count, 1, 'bash has no backtick escape: the quote closes there (unchanged bash rule)');
+  // the backtick also protects a separator outside quotes, and the rewrite still reaches a real segment after a quoted one
+  assert.equal(nodeSwitchRewrite(`echo a${BT}; nvm use 24`, TPL, PS), null, 'an escaped ; separates nothing');
+  assert.equal(nodeSwitchRewrite(`echo "x${BT}"y"; nvm use 24`, TPL, PS).command, `echo "x${BT}"y"; ${sw('24')}`);
+  // a bash-style \" inside a PowerShell string closes it (the string ends at that quote)
+  assert.equal(nodeSwitchRewrite('echo "a\\"; nvm use 24', TPL, PS).command, `echo "a\\"; ${sw('24')}`);
+});
+
+test('hook: the PowerShell tool reads quotes the PowerShell way, Bash the bash way', () => {
+  const fx = makeFixture();
+  try {
+    const cmd = 'Set-Location "C:\\proj\\"; nvm use 24';
+    const ps = runHook('hooks/bash-tail.mjs', payload(cmd, 'PowerShell'), { env: env(fx) });
+    assert.equal(ps.json.hookSpecificOutput.updatedInput.command, `Set-Location "C:\\proj\\"; ${sw('24')}`);
+    const str = runHook('hooks/bash-tail.mjs', payload(`echo "a${BT}"; nvm use 24;"`, 'PowerShell'), { env: env(fx) });
+    assert.equal(str.json, null, 'inside one PowerShell string');
+    const bash = runHook('hooks/bash-tail.mjs', payload(cmd, 'Bash'), { env: env(fx) });
+    assert.equal(bash.json, null, 'bash: the quote stays open');
+  } finally { fx.cleanup(); }
+});
+
 test('hook: runs inside a subagent too', () => {
   const fx = makeFixture();
   try {

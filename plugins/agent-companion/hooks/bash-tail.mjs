@@ -144,7 +144,7 @@ try {
   try {
     const tpl = String(opt('node_switch_command', '') ?? '');
     if (tpl && /nvm/i.test(input.command)) {
-      const r = nodeSwitchRewrite(input.command, tpl);
+      const r = nodeSwitchRewrite(input.command, tpl, isPs ? 'powershell' : 'bash');
       if (r && !permissionHit(p, origCommand ?? input.command) && !permissionHit(p, input.command) && !permissionHit(p, r.command)) {
         gateRow(p, { event: 'node-switch-rewritten', tool: p.tool_name, command_chars: input.command.length, count: r.count });
         origCommand = origCommand ?? input.command;

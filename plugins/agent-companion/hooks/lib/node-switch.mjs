@@ -7,7 +7,7 @@
 // (updatedInput, no note), for each `nvm use <version>` segment. Pure text logic; bash-tail.mjs wires it
 // (only one PreToolUse hook's updatedInput survives a call, so the rewrite lives in the hook that owns them).
 //
-//   nodeSwitchRewrite(command, template) -> { command, count } | null     (null: nothing to rewrite)
+//   nodeSwitchRewrite(command, template, shell = 'bash' | 'powershell') -> { command, count } | null     (null: nothing to rewrite)
 //
 // A segment is one piece between `;`, `&&`, `||` or a line break, outside quotes. It qualifies only when the
 // WHOLE segment is `nvm use <version>` (program `nvm` or `nvm.exe`, any case; version `24`, `24.1`,
@@ -18,10 +18,14 @@
 // `$(nvm use 24)`, aliases, a program given by path.
 
 const BACKSLASH = String.fromCharCode(92);
+const BACKTICK = String.fromCharCode(96);
 const SEGMENT = /^(\s*)(?:nvm|nvm\.exe)\s+use\s+(v?\d+(?:\.\d+){0,2}|lts)(\s*)$/i;
 
 // Split into [text, separator, text, separator, ..., text] at `;`, `&&`, `||` and line breaks outside quotes.
-function split(command) {
+// Quote rules follow the shell. bash: a backslash escapes the next character inside double quotes. PowerShell has no
+// backslash escape (`"C:\proj\"` is a closed string); its escape is the backtick, inside double quotes and outside
+// quotes alike (`` `" `` opens nothing, `` `; `` separates nothing). Single quotes escape nothing in either shell.
+function split(command, ps = false) {
   const out = [];
   let cur = '';
   let quote = null;
@@ -29,10 +33,11 @@ function split(command) {
     const c = command[i];
     if (quote) {
       cur += c;
-      if (c === BACKSLASH && quote === '"' && i + 1 < command.length) { cur += command[++i]; continue; }
+      if (c === (ps ? BACKTICK : BACKSLASH) && quote === '"' && i + 1 < command.length) { cur += command[++i]; continue; }
       if (c === quote) quote = null;
       continue;
     }
+    if (ps && c === BACKTICK && i + 1 < command.length) { cur += c + command[++i]; continue; }
     if (c === '"' || c === "'") { quote = c; cur += c; continue; }
     const two = command.slice(i, i + 2);
     if (two === '&&' || two === '||') { out.push(cur, two); cur = ''; i++; continue; }
@@ -43,13 +48,14 @@ function split(command) {
   return out;
 }
 
-export function nodeSwitchRewrite(command, template) {
+/** `shell`: 'bash' (default) or 'powershell' (the caller knows it from the tool name); it decides how quotes and escapes are read. */
+export function nodeSwitchRewrite(command, template, shell = 'bash') {
   try {
     if (typeof command !== 'string' || typeof template !== 'string') return null;
     if (!template.trim() || !template.includes('{version}')) return null;
     if (!/nvm/i.test(command)) return null;
     if (/<<|@['"]/.test(command)) return null;
-    const parts = split(command);
+    const parts = split(command, shell === 'powershell');
     let count = 0;
     for (let i = 0; i < parts.length; i += 2) {
       const m = SEGMENT.exec(parts[i]);
