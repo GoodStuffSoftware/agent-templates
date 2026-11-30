@@ -984,6 +984,12 @@
       "description": "A watch window with fewer worker Bash calls than this cannot judge the Bash-failure and queue-denial metrics (inconclusive). Default 200, measured on one busy single-operator machine: 44,992 worker Bash calls over 7 days = 268 per hour.",
       "default": 200
     },
+    "release_watch_new_metric_days": {
+      "type": "number",
+      "title": "Release watch: days a new metric is report-only",
+      "description": "A metric key whose first evidence is less than this many days before a release's install time has no full baseline: the watch shows it as \"new, report-only until <date>\" and never flags or holds on it. Covers new hook-signature and guard keys and metrics added to the watch itself (hook-timeout-share). Default 7, the length of the baseline window.",
+      "default": 7
+    },
     "release_watch_ack_ttl_minutes": {
       "type": "number",
       "title": "Release watch: pending-acknowledgement lifetime (minutes)",
