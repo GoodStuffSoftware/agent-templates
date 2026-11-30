@@ -147,3 +147,88 @@ test('hook: the withdrawal line reaches the session on a task-notification turn 
   assert.doesNotMatch(prompt('s1', 'next').stdout, /drop any pending ask/);
   assert.match(runHook('scout-surface.mjs', { hook_event_name: 'SessionStart', session_id: 's2', source: 'resume', cwd: tmp }).stdout, /drop any pending ask to the operator/);
 });
+
+// ---- one owner (item 2) ----
+const mkRepo = (name, plugin) => {
+  const d = join(tmp, name); mkdirSync(join(d, '.git'), { recursive: true });
+  if (plugin) { mkdirSync(join(d, 'plugins', 'x', '.claude-plugin'), { recursive: true }); writeFileSync(join(d, 'plugins', 'x', '.claude-plugin', 'plugin.json'), JSON.stringify({ name: plugin })); }
+  mkdirSync(join(d, 'src'), { recursive: true });
+  return join(d, 'src');
+};
+const showAt = (sid, cwd, at) => { const l = S.flagLine({ at, sessionId: sid, cwd }); if (l) S.noteShown(sid, at); return l; };
+const holdFlag = [{ name: 'worker-bash-fail', value: 9 }];
+
+test('owner: only a session whose git root holds this plugin is told; others get nothing', () => {
+  const own = mkRepo('dev-plugin', 'agent-companion'); const other = mkRepo('other-app', 'something-else');
+  S.openFlag({ version: '9', flags: flag, at: T });
+  assert.equal(showAt('lead-x', other, T + 1000), null, 'another project');
+  assert.match(showAt('lead-own', own, T + 2000), /RELEASE WATCH 9/, 'the plugin project (found from a subfolder)');
+  assert.equal(S.isOwnerProject(undefined), true, 'unknown folder fails open');
+});
+
+test('owner: the option overrides detection (*, folder name, path prefix)', () => {
+  const other = mkRepo('other-app', null);
+  const set = (v) => { process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_OWNER_PROJECT = v; };
+  assert.equal(S.isOwnerProject(other), false);
+  set('*'); assert.equal(S.isOwnerProject(other), true);
+  set('other-app'); assert.equal(S.isOwnerProject(other), true, 'git root folder name');
+  set('nope; elsewhere'); assert.equal(S.isOwnerProject(other), false, 'set => overrides detection');
+  set(join(tmp, 'other-app').replace(/\\/g, '/')); assert.equal(S.isOwnerProject(other), true, 'path prefix');
+  const own = mkRepo('dev-plugin', 'agent-companion');
+  set('other-app'); assert.equal(S.isOwnerProject(own), false, 'the option wins over detection');
+});
+
+test('owner: a live installer session counts as owner', () => {
+  const other = mkRepo('other-app', null);
+  const tp = join(tmp, 'inst.jsonl'); writeFileSync(tp, '{}\n');
+  S.openFlag({ version: '9', T, flags: flag, at: T });
+  writeFileSync(join(state, 'state', 'release-watch-run.json'), JSON.stringify({ releases: [{ T }] }));
+  assert.ok(S.noteInstaller('inst', tp, T + 60e3));
+  utimesSync(tp, new Date(T + 60e3), new Date(T + 60e3));
+  assert.match(showAt('inst', other, T + 120e3), /RELEASE WATCH 9/);
+});
+
+test('owner: after the owners were idle 2 h exactly one other session is told (fallback), never a second', () => {
+  const own = mkRepo('dev-plugin', 'agent-companion'); const other = mkRepo('other-app', null);
+  S.openFlag({ version: '9', flags: flag, at: T });
+  assert.equal(showAt('o1', other, T + 1000), null);
+  S.noteOwnerSeen('owner', own, T + 1000);
+  assert.equal(showAt('o1', other, T + 1.5 * HOUR), null, 'the owner was seen 1.5 h ago');
+  assert.match(showAt('o1', other, T + 3.1 * HOUR), /RELEASE WATCH 9/, 'idle > 2 h: first claimant');
+  assert.equal(showAt('o2', other, T + 3.2 * HOUR), null, 'a second session is never told');
+  assert.equal(showAt('o3', other, T + 9 * HOUR), null);
+});
+
+test('owner: a hold notice is owner-only too', () => {
+  const own = mkRepo('dev-plugin', 'agent-companion'); const other = mkRepo('other-app', null);
+  S.openFlag({ version: '9', flags: holdFlag, at: T });
+  S.noteShown('seed', T);
+  assert.ok(S.maybeHold({ holdMinutes: 30, at: T + HOUR }));
+  assert.equal(S.flagLine({ at: T + HOUR, sessionId: 'x', cwd: other }), null);
+  assert.match(S.flagLine({ at: T + HOUR, sessionId: 'y', cwd: own }), /RELEASE HOLD since/);
+});
+
+test('owner: the guard text for a non-owner session has no relay text, the owner keeps it', () => {
+  const own = mkRepo('dev-plugin', 'agent-companion'); const other = mkRepo('other-app', null);
+  S.openFlag({ version: '9', flags: holdFlag, at: T });
+  S.noteShown('seed', T);
+  assert.ok(S.maybeHold({ holdMinutes: 30, at: T + HOUR }));
+  process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_SCOPE = 'all';
+  const non = S.holdDenyMessage('starting a new agent', { session_id: 'x', cwd: other });
+  assert.match(non, /post-release hold is on since/);
+  assert.match(non, /nothing for you to relay or ask the operator/);
+  assert.doesNotMatch(non, /Tell the operator|clear hold/);
+  assert.match(S.holdDenyMessage('starting a new agent', { session_id: 'y', cwd: own }), /Tell the operator at once/);
+  process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_SCOPE = 'releases';
+  const cmd = 'claude plugin install agent-companion@agent-templates';
+  const d = S.releaseActionDeny(cmd, undefined, { cwd: other, sessionId: 'x', shell: 'bash' });
+  assert.match(d, /post-release hold is on since/); assert.doesNotMatch(d, /Tell the operator|clear hold/);
+  assert.match(S.releaseActionDeny(cmd, undefined, { cwd: own, sessionId: 'y', shell: 'bash' }), /Tell the operator at once/);
+});
+
+test('owner: state files from before this version (no notices file) still work', () => {
+  const own = mkRepo('dev-plugin', 'agent-companion');
+  S.openFlag({ version: '9', flags: flag, at: T });
+  assert.equal(existsSync(file('release-watch-notices.json')), false);
+  assert.match(showAt('s', own, T + 1000), /RELEASE WATCH 9/);
+});

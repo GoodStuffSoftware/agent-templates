@@ -10,7 +10,8 @@
 // AGENT_COMPANION_FAKE_NOW moves the clock for tests. Nothing here throws.
 
 import { readFileSync, writeFileSync, appendFileSync, existsSync, unlinkSync, renameSync, mkdirSync, openSync, fstatSync, readSync, closeSync, readdirSync, statSync } from 'node:fs';
-import { join, resolve as resolvePath } from 'node:path';
+import { join, resolve as resolvePath, dirname, basename } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { stateDir, opt, claudeDir } from './context.mjs';
 import { createRequire } from 'node:module';
@@ -1072,6 +1073,99 @@ export function withdrawalLine({ sessionId, transcriptPath = null, at = now(), s
   } catch { return null; }
 }
 
+// ---- one owner (0.31.85) ----
+// The flag and hold notices go to the leads of the project that develops this plugin, not to every lead on the machine. A session is an owner when
+// its project (the git root of its cwd, else the cwd) holds a plugin.json named like this plugin (<root>/.claude-plugin/plugin.json or
+// <root>/plugins/*/.claude-plugin/plugin.json), or it is the live installer (releaseOwner). Option release_watch_owner_project overrides the
+// detection: '*' = every lead (the old behaviour), a name = the git root's folder name, an entry with a slash or colon = a path prefix of the git
+// root or cwd (comma or semicolon separated). If no owner session has prompted for release_watch_owner_idle_hours, ONE other session per flag or hold
+// claims the notice (fallback), so it is never lost. Unknown cwd (a script, an old caller) counts as owner: fail open.
+let ownName;
+const pluginOwnName = () => {
+  if (ownName === undefined) { try { ownName = (readJson(join(dirname(fileURLToPath(import.meta.url)), '..', '..', '.claude-plugin', 'plugin.json')) || {}).name || null; } catch { ownName = null; } }
+  return ownName;
+};
+const slashPath = (s) => String(s).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+const gitRootOf = (cwd) => {
+  let d = resolvePath(String(cwd));
+  for (let i = 0; i < 40; i++) {
+    if (existsSync(join(d, '.git'))) return d;
+    const up = dirname(d);
+    if (up === d) return null;
+    d = up;
+  }
+  return null;
+};
+const holdsOwnPlugin = (dir, name) => {
+  const named = (f) => { const j = readJson(f); return !!(j && j.name === name); };
+  if (named(join(dir, '.claude-plugin', 'plugin.json'))) return true;
+  let subs = [];
+  try { subs = readdirSync(join(dir, 'plugins'), { withFileTypes: true }); } catch { return false; }
+  return subs.some((e) => e.isDirectory() && named(join(dir, 'plugins', e.name, '.claude-plugin', 'plugin.json')));
+};
+export function isOwnerProject(cwd) {
+  try {
+    if (cwd == null || cwd === '') return true;
+    const cfg = String(opt('release_watch_owner_project', '')).trim();
+    const root = gitRootOf(cwd);
+    if (cfg) {
+      for (const e of cfg.split(/[,;]/).map((x) => x.trim()).filter(Boolean)) {
+        if (e === '*') return true;
+        if (/[\\/:]/.test(e)) {
+          const pre = slashPath(e);
+          for (const q of [root, cwd]) { if (!q) continue; const n = slashPath(q); if (n === pre || n.startsWith(pre + '/')) return true; }
+        } else if (basename(root || resolvePath(String(cwd))).toLowerCase() === e.toLowerCase()) return true;
+      }
+      return false;
+    }
+    const name = pluginOwnName();
+    return name ? holdsOwnPlugin(root || resolvePath(String(cwd)), name) : true;
+  } catch { return true; }
+}
+// An owner session: its project is an owner project, it is the live installer, or it claimed a fallback notice (those sessions relay it too).
+export function isOwnerSession({ sessionId = null, cwd = null, at = now() } = {}) {
+  try {
+    if (cwd == null || cwd === '') return true;
+    if (isOwnerProject(cwd)) return true;
+    if (!sessionId) return false;
+    const o = releaseOwner(at);
+    if (o && o.session === sessionId) return true;
+    return Object.values(readNoticeFile().fallback).some((c) => c && c.session === sessionId);
+  } catch { return true; }
+}
+const OWNER_SEEN_THROTTLE_MS = 60e3;
+// An owner session is alive: stamped at most once a minute.
+export function noteOwnerSeen(sessionId, cwd, at = now()) {
+  try {
+    if (!sessionId || !cwd || !isOwnerProject(cwd)) return false;
+    return !!withNotices(at, (f) => {
+      const prev = Date.parse(f.ownerSeen[sessionId]);
+      if (prev > 0 && at >= prev && at - prev < OWNER_SEEN_THROTTLE_MS) return { value: true };
+      f.ownerSeen[sessionId] = iso(at);
+      return { dirty: true, value: true };
+    });
+  } catch { return false; }
+}
+// May this session be shown the notice for this flag or hold (kind 'flag' | 'hold', key = openedAt | since)? Owners always; any other session
+// only as the single fallback claimant after the owners have been idle for release_watch_owner_idle_hours (0 turns the fallback off).
+export function mayNotify(kind, key, sessionId, cwd, at = now()) {
+  try {
+    if (!sessionId || cwd == null || cwd === '') return true;
+    if (isOwnerSession({ sessionId, cwd, at })) return true;
+    const hours = optNum('release_watch_owner_idle_hours', 2);
+    if (!(hours > 0)) return false;
+    const k = `${kind}:${key}`;
+    return withNotices(at, (f) => {
+      const c = f.fallback[k];
+      if (c && c.session) return { value: c.session === sessionId };
+      const last = Math.max(Date.parse(f.firstRunAt) || 0, ...Object.values(f.ownerSeen).map((x) => Date.parse(x) || 0)); // before any owner was seen, the clock starts at the first run
+      if (at - last < hours * HOUR_MS) return { value: false };
+      f.fallback[k] = { session: sessionId, at: iso(at) };
+      return { dirty: true, value: true };
+    }) === true;
+  } catch { return false; }
+}
+
 // ---- the line shown to lead sessions ----
 // Open and unanswered flag: tell the lead to analyse it first (dismiss through the CLI if designed or a miscount), else push-notify the operator and relay the answer.
 // Held: say so and how to lift it. Open and answered: silence. Dismissed: one notice per session naming the cause and how to overturn it. Returns null when there is nothing to say.
@@ -1088,7 +1182,7 @@ function holdNote() {
   } catch { return ''; }
 }
 // Once per session, within DISMISSAL_NOTICE_TTL_MS of the dismissal: the operator's chance to see it and overturn it.
-function dismissalNotice(f, sessionId, at) {
+function dismissalNotice(f, sessionId, at, gate = () => true) {
   try {
     const d = f.dismissal;
     const da = Date.parse(d.at);
@@ -1097,14 +1191,17 @@ function dismissalNotice(f, sessionId, at) {
     if (!sessionId) return text;
     const noticed = d.noticed || {};
     if (noticed[sessionId]) return null;
+    if (!gate()) return null;
     writeJson(paths().flag, { ...f, dismissal: { ...d, noticed: { ...noticed, [sessionId]: iso(at) } } });
     return text;
   } catch { return null; }
 }
-export function flagLine({ at = now(), sessionId = null } = {}) {
+export function flagLine({ at = now(), sessionId = null, cwd = null } = {}) {
   try {
+    if (sessionId && cwd) noteOwnerSeen(sessionId, cwd, at);
     if (isHoldActive()) {
       const h = readHold();
+      if (sessionId && !mayNotify('hold', h.since, sessionId, cwd, at)) return null; // another project's lead: the owner handles the hold
       if (holdScope() !== 'all') { const t = scopedHoldNotice(h, sessionId, at); if (t && sessionId) recordShown('hold', h.since, sessionId, { at }); return t; }
       const held = new Set((Array.isArray(h.flags) ? h.flags : []).map((x) => x && x.name));
       const ff = readFlag();
@@ -1114,9 +1211,10 @@ export function flagLine({ at = now(), sessionId = null } = {}) {
       return `[agent-companion] RELEASE HOLD since ${h.since}: ${h.reason}. New agents and heavy jobs are blocked and running workers hand off. Tell the operator now.${laterTxt} Only the operator lifts it, by saying "clear hold"; run \`node <plugin>/scripts/release-watch.mjs clear --by operator\` only after they have said so.${holdNote()}${holdWaitText('lead')}`;
     }
     const f = readFlag();
-    if (canReopen(f)) return dismissalNotice(f, sessionId, at);
+    if (canReopen(f)) return dismissalNotice(f, sessionId, at, () => !sessionId || mayNotify('flag', f.openedAt, sessionId, cwd, at));
     if (!flagIsOpen(f) || f.ackedAt) return null;
     if (!mayShowFlag(f, sessionId, at)) return null; // the release owner sees it first
+    if (sessionId && !mayNotify('flag', f.openedAt, sessionId, cwd, at)) return null; // another project's lead: the owner handles the flag
     const names = f.flags.map((x) => x.name + (x.detail ? ` (${x.detail})` : '') + (x.confirmed === false ? ' [unconfirmed: flagged in this check only, will not hold]' : '')).join('; ');
     let when = '';
     if (holdable(f.flags).length) {
@@ -1133,6 +1231,8 @@ export function flagLine({ at = now(), sessionId = null } = {}) {
 }
 
 // ---- the hold as seen by the guards ----
+// What a session outside the owning project is told: the hold is the agent-companion lead's business, there is nothing for it to relay or ask.
+const NON_OWNER_HOLD_TEXT = 'This is an agent-companion release matter that its own lead handles: there is nothing for you to relay or ask the operator, and do not try to lift it. Leases already granted keep running.';
 // One message for every guard that refuses work while held. null when no hold (or on any read error: fail open).
 export function holdDenyMessage(what = 'new work', p = null) {
   try {
@@ -1140,6 +1240,7 @@ export function holdDenyMessage(what = 'new work', p = null) {
     noteHeld(p);
     const h = readHold() || {};
     const names = Array.isArray(h.flags) && h.flags.length ? h.flags.map((x) => x && x.name).filter(Boolean).join(', ') : 'unspecified';
+    if (p && !isOwnerSession({ sessionId: p.session_id, cwd: p.cwd })) return `[agent-companion] A post-release hold is on since ${h.since || '?'} (release ${h.version || '?'}; flags: ${names}), so ${what} is refused. ${NON_OWNER_HOLD_TEXT}${holdWaitText(kindOf(p))}`;
     return `[agent-companion] A post-release hold is on since ${h.since || '?'} (release ${h.version || '?'}; flags: ${names}), so ${what} is refused. `
       + 'Tell the operator at once. Only the operator lifts it, by saying "clear hold"; do not try to lift it yourself. The lead may still answer the operator; leases already granted keep running.'
       + holdWaitText(kindOf(p));
@@ -1430,6 +1531,7 @@ export function releaseActionDeny(cmd, lookup = prHeadLookup, opts = {}) {
     const h = readHold() || {};
     const names = Array.isArray(h.flags) && h.flags.length ? h.flags.map((x) => x && x.name).filter(Boolean).join(', ') : 'unspecified';
     const why = kind === 'opaque' ? ' (part of it could not be parsed with confidence, so it is treated as a release command)' : kind === 'unverified' ? ' (the head branch of that PR could not be looked up in time, so it is treated as a release merge)' : '';
+    if (opts.cwd && !isOwnerSession({ sessionId: opts.sessionId, cwd: opts.cwd })) return `[agent-companion] A post-release hold is on since ${h.since || '?'} (release ${h.version || '?'}; flags: ${names}), so this agent-companion release or install command is refused${why}. All other work continues. ${NON_OWNER_HOLD_TEXT}`;
     return `[agent-companion] A post-release hold is on since ${h.since || '?'} (release ${h.version || '?'}; flags: ${names}), so this agent-companion release or install command is refused${why}. All other work continues. Tell the operator at once. Only the operator lifts it, by saying "clear hold"; do not try to lift it yourself.`;
   } catch { return null; }
 }

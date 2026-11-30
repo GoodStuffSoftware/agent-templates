@@ -93,7 +93,7 @@ try {
             else noteCandidate({ sessionId: p.session_id, transcriptPath: p.transcript_path, prompt, payloadOrigin: p.origin, at });
           }
           const withdrawn = withdrawalLine({ sessionId: p.session_id, transcriptPath: p.transcript_path, at }); // once, after a flag or hold this session was shown is resolved
-          watch = releaseWatchLine({ at, sessionId: p.session_id });
+          watch = releaseWatchLine({ at, sessionId: p.session_id, cwd: p.cwd });
           const flagShown = !!watch;                      // only the flag line itself starts the countdown, not a cleared, reopen or owed notice
           if (reopened) watch = ['[agent-companion] The dismissed release-watch flag is open again on the operator\'s word. Its hold countdown restarts at its next showing to a lead.', watch].filter(Boolean).join(' ');
           if (watch && wantsClear) watch += ' The "clear hold" words could not be confirmed as typed by the operator yet: ask the operator to repeat "clear hold", or run the clear command after the operator says so.';

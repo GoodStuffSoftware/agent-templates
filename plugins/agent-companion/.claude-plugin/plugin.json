@@ -954,6 +954,30 @@
       "description": "'releases' (default): a hold refuses only agent-companion plugin install, plugin update, plugin marketplace update, and git push or merge of a release/ branch (git merge release/x or origin/release/x, and gh pr merge of a PR whose head is a release/ branch, looked up with a 3 s gh call; a lookup that fails is refused); quoted text (echo, commit messages, heredocs) is never a command; all other agent work continues. 'all': the 0.31.63 behaviour, a hold also refuses new agents, resumes, queue admissions and heavy commands, and tells running workers to hand off.",
       "default": "releases"
     },
+    "release_watch_owner_project": {
+      "type": "string",
+      "title": "Release watch: which project owns the notices",
+      "description": "The release-watch flag and hold notices go to the leads of the project that develops this plugin, not to every lead on the machine. Empty (default) = detect it: a session owns the notices when the git root of its folder holds a plugin.json named like this plugin (`<root>/.claude-plugin/plugin.json` or `<root>/plugins/*/.claude-plugin/plugin.json`), or when it ran the newest install. Set it to override the detection: `*` = every lead (the old behaviour), a folder name (matches the git root's folder name), or a path prefix (an entry containing a slash or colon matches the git root or the folder), several separated by commas or semicolons. Sessions outside the owner get no notice and, while a hold is on, a guard text that says the agent-companion lead handles it.",
+      "default": ""
+    },
+    "release_watch_owner_idle_hours": {
+      "type": "number",
+      "title": "Release watch: owner idle hours before a fallback",
+      "description": "If no owner session has prompted for this many hours (counted from the first run of this version when none was seen yet), ONE other lead session claims each flag or hold notice, so it is never lost. That session alone sees it. 0 = no fallback.",
+      "default": 2
+    },
+    "release_watch_reminder_hours": {
+      "type": "number",
+      "title": "Release watch: reminder after hours",
+      "description": "Each session is shown a release-watch flag or hold notice once (never on a turn the harness started itself: a worker result, a peer message, a timer). If it is still open this many hours after a session was shown it, that session gets ONE short reminder. 0 = no reminder.",
+      "default": 12
+    },
+    "release_watch_withdraw_legacy_hours": {
+      "type": "number",
+      "title": "Release watch: withdrawal sweep for older sessions (hours)",
+      "description": "Every session shown a flag or hold notice is recorded; when it is resolved (acked, dismissed, judged a false alarm, or the hold lifted) each recorded session gets ONE line telling it to drop any pending ask about it. Sessions told by an older version are in no record: for this many hours after this version first ran, a lead session that started before the latest resolution gets one such line, once, and only while nothing is open. 0 = off.",
+      "default": 72
+    },
     "release_watch_hold_min_events": {
       "type": "number",
       "title": "Release watch: hold floor, events",

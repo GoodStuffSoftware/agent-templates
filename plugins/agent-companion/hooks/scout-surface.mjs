@@ -295,7 +295,7 @@ try {
 
   // Release watch: an open unanswered flag or a hold shows at every session start until answered or cleared (never marked seen).
   let watchLine = null;
-  try { watchLine = unattended() ? null : releaseWatchLine({ sessionId: p.session_id }); } catch { watchLine = null; }
+  try { watchLine = unattended() ? null : releaseWatchLine({ sessionId: p.session_id, cwd: p.cwd }); } catch { watchLine = null; }
   // A flag or hold this session was shown has since been resolved: one line, once (it drops the pending ask).
   let withdrawPart = null;
   try { withdrawPart = unattended() ? null : withdrawalLine({ sessionId: p.session_id, transcriptPath: p.transcript_path }); } catch { withdrawPart = null; }
