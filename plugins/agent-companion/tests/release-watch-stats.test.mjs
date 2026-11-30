@@ -93,7 +93,7 @@ test('confirmFlags: 2 of the last 3 checks, the since-install window, the exempt
 
 // ---------- the replay ----------
 
-// One check of an episode through the new rules, per flag: the stage that stops it ('leg-a', 'not-significant', 'unconfirmed', 'hold-floor') or 'holds'.
+// One check of an episode through the new rules, per flag: the stage that stops it ('refusal-split', 'not-significant', 'unconfirmed', 'hold-floor') or 'holds'.
 // prior = the verdict entries of the earlier conclusive checks of the same release (what chainChecks stores: the names that flagged).
 function replayCheck(c, prior) {
   const alpha = W.alphaOf();
@@ -106,7 +106,7 @@ function replayCheck(c, prior) {
   const conf = W.confirmFlags({ flags: sig, prior: prior.filter((v) => v.version === c.version).slice(-2) });
   const out = rows.map((r) => {
     const k = conf.find((x) => x.name === r.name);
-    const stop = r.leg ? 'leg-a' : !k ? 'not-significant' : !k.confirmed ? 'unconfirmed' : !S.meetsHoldFloor({ name: r.name, n: r.n, events: r.events }) ? 'hold-floor' : 'holds';
+    const stop = r.leg ? 'refusal-split' : !k ? 'not-significant' : !k.confirmed ? 'unconfirmed' : !S.meetsHoldFloor({ name: r.name, n: r.n, events: r.events }) ? 'hold-floor' : 'holds';
     return { name: r.name, p: r.p, stop, flagged: !!k };
   });
   return { out, entry: { verdict: c.verdict, version: c.version, flags: sig.map((r) => r.name) } };
@@ -179,21 +179,21 @@ test('replay episode 11 (polling-waste, first flagged): stopped by confirmation'
   assert.equal(replayCheck(episode(11).checks[0], []).out[0].stop, 'not-significant');
 });
 
-test('replay episode 14 (hook-error-share counting refusals as errors): stopped by the refusal/crash split; leg A recorded 0 broken hooks', () => {
+test('replay episode 14 (hook-error-share counting refusals as errors): stopped by the refusal/crash split; the split recorded 0 broken hooks', () => {
   const e = episode(14);
   const r = replay(e);
-  assert.deepEqual(r.mechanisms, ['leg-a']);
+  assert.deepEqual(r.mechanisms, ['refusal-split']);
   assert.equal(r.holdsEarlier, false);
   const f = e.checks[e.checks.length - 1].flags[0];
   assert.equal(f.name, 'hook-error-share');
   assert.equal(f.ev, 8, 'the logged count');
-  assert.equal(f.fixed.ev, 0, 'the count after leg A, which stops counting designed refusals as errors');
+  assert.equal(f.fixed.ev, 0, 'the count after the split, which stops counting designed refusals as errors');
   // the earlier delegation/deny flag of the same release (12 events, p = 0.0175) was not significant either
   assert.deepEqual(replayCheck(e.checks[0], []).out.map((o) => o.stop), ['not-significant']);
 });
 
 test('every episode that held is stopped by a named mechanism, none by "holds"', () => {
-  const expected = { 2: ['not-significant'], 5: ['dismissable'], 8: ['dismissable'], 11: ['unconfirmed'], 14: ['leg-a'] };
+  const expected = { 2: ['not-significant'], 5: ['dismissable'], 8: ['dismissable'], 11: ['unconfirmed'], 14: ['refusal-split'] };
   for (const e of FIX.episodes.filter((x) => x.hold)) assert.deepEqual(mechanismOf(e), expected[e.id], `episode ${e.id}`);
 });
 

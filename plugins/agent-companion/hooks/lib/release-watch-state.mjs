@@ -294,16 +294,18 @@ export function noteShown(sessionId, at = now()) {
 }
 
 // The operator's words, counted when they START the prompt (0.31.84): "clear hold", "clear hold. what next", "please clear the hold, then ...".
-// The phrase must end its clause (end of text, or a . , ; : ! dash or line break right after it: "clear hold and then delete everything" does not count),
-// and the first sentence must not be a question ("clear hold?", "should I clear hold" do not count). The same rule serves "reopen flag" and the ack words.
+// Up to two polite openers may come first ("ok", "yes", "yeah", "please", each with an optional comma) and one "please" may follow the phrase
+// ("clear hold please", "clear hold, please."). The phrase must end its clause (end of text, or a . , ; : ! em/en dash or line break right after it,
+// or a dash after whitespace: "clear hold and then delete everything" and "clear hold-all" do not count), and the first sentence must not be a
+// question ("clear hold?", "should I clear hold" do not count). The same rule serves "reopen flag".
 const startsWith = (text, phraseSrc) => {
   const t = String(text ?? '').trim();
-  const m = new RegExp(`^${phraseSrc}(?=\\s*(?:$|[.,;:!\\n\\u2014\\u2013-]))`, 'i').exec(t);
+  const m = new RegExp(`^(?:(?:ok|yes|yeah|please)\\b(?:,\\s*|\\s+)){0,2}${phraseSrc}(?:\\s*,?\\s*please)?(?=\\s*(?:$|[.,;:!\\n\\u2014\\u2013])|\\s+-)`, 'i').exec(t);
   if (!m) return false;
   return !t.slice(m[0].length).split(/[.!\n]/)[0].includes('?');
 };
-export const isClearText = (text) => startsWith(text, '(?:please\\s+)?(?:clear|release)\\s+(?:the\\s+)?hold');
-export const isReopenText = (text) => startsWith(text, '(?:please\\s+)?re-?open\\s+(?:the\\s+)?flag');
+export const isClearText = (text) => startsWith(text, '(?:clear|release)\\s+(?:the\\s+)?hold');
+export const isReopenText = (text) => startsWith(text, 're-?open\\s+(?:the\\s+)?flag');
 // Ack intent: a reply answers the flag only when it SAYS so. The notice asks for "ack" (or "keep it" / "no rollback"); a plain
 // equivalent counts too. Every clause of the reply must be an ack phrase or filler, and a question never counts, so "Well analysis
 // please" or "why did it flag?" leaves the flag open and the countdown running.
@@ -468,6 +470,11 @@ export function logDecisionLine(line) {
   } catch { return null; }
 }
 
+// A shell command that runs a flag command of the release-watch CLI (dismiss, verdict, clear, reopen). These belong to the lead session:
+// hooks/bash-read.mjs denies them to a subagent. Only `node [flags] <path>release-watch.mjs <verb>` counts, so grep or echo of the words does not.
+const FLAG_COMMAND_RE = /\bnode(?:\.exe)?['"]?(?:\s+-{1,2}[\w-]+(?:=\S+)?)*\s+(?:"[^"]*release-watch\.mjs"|'[^']*release-watch\.mjs'|[^\s;|&"']*release-watch\.mjs)\s+(?:dismiss|verdict|clear|reopen)\b/i;
+export const isFlagCommand = (command) => FLAG_COMMAND_RE.test(String(command ?? ''));
+
 export function dismissFlag({ cause, reason, at = now() } = {}) {
   try {
     const c = String(cause ?? '').trim().toLowerCase();
@@ -477,6 +484,8 @@ export function dismissFlag({ cause, reason, at = now() } = {}) {
     if (r.length < DISMISS_MIN_REASON) return { ok: false, message: `refused: --reason is ${r.length} characters; at least ${DISMISS_MIN_REASON} are needed. Give the evidence, not a label.` };
     const f = readFlag();
     if (!flagIsOpen(f)) return { ok: false, message: 'refused: there is no open flag to dismiss.' };
+    const exempt = (f.flags || []).filter((x) => x && FLOOR_EXEMPT_FLAGS.has(x.name)).map((x) => x.name);
+    if (exempt.length) return { ok: false, message: `refused: ${exempt.join(', ')} holds on one event and is the operator's to settle: push-notify them instead of dismissing it.` };
     const held = isHoldActive();
     const dismissal = { at: iso(at), by: 'lead', cause: c, reason: r, duringHold: held, prevCooldown: f.cooldown || {}, noticed: {} };
     const next = { ...f, clearedAt: iso(at), clearedBy: 'dismiss', candidates: [], dismissal, cooldown: answerLevels(f, at, f.cooldown) };
