@@ -4,7 +4,7 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 
 ## Unreleased
 
-- **Leak check: ordinary English words taken from local folder names no longer fail the scan (scripts/leak-check.mjs, scripts/lib/leak-scan-core.mjs).** "platform", "family" and "delete" joined the generic-word list, so a folder named like one, or a cluster of folders sharing it as a first word, no longer becomes a derived project name. Full distinctive folder names are still matched.
+- **Leak check: ordinary English words taken from local folder names no longer fail the scan (scripts/leak-check.mjs at the repo root, scripts/lib/leak-scan-core.mjs under the plugin).** "platform", "family" and "delete" joined the generic-word list, so a folder named like one, or a cluster of folders sharing it as a first word, no longer becomes a derived project name. Full distinctive folder names are still matched. Side effect: a name made only of generic words (such as platform-api), and an agent prefix or user handle equal to one of these words, is no longer derived; list such a private name in the private token file.
 
 ## 0.31.85 — 2026-11-30
 
