@@ -135,6 +135,7 @@ tool tools util utils helper helpers common core shared local remote public
 private home user users agent agents plugin plugins template templates skill
 skills hook hooks memory claude git github gitlab image images voice audio video
 isolation best report reports export exports import stats log logs cache
+platform family delete deleted
 contrib product products page pages mobile desktop android ios windows linux
 mac downloads documents pictures music videos appdata onedrive icloud dropbox
 `.split(/\s+/).filter(Boolean));
