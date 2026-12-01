@@ -135,6 +135,19 @@ for (const [name, m] of COPIES) {
     assert.deepEqual(hits.map((h) => h.token), ["zorbl-internal"]);
   });
 
+  test(`${name} common English words from folder names are not derived; full distinctive names still are`, () => {
+    const dev = tmp("common");
+    // folders named like ordinary words, a word-prefixed cluster, and a leading-underscore leftover
+    for (const d of ["platform", "family-glimmer", "family-ostrich", "_to_delete", "zorbl-alpha", "zorbl-beta"]) mkdirSync(join(dev, d));
+    const t = m.deriveTokens({ devRoots: [dev] });
+    const lower = t.names.map((n) => n.toLowerCase());
+    for (const w of ["platform", "family", "delete", "to_delete"]) assert.ok(!lower.includes(w), `${w} must not be a derived name: ${lower}`);
+    assert.equal(hitsOf(m, "any platform; a family of tools; safe to delete", t).length, 0, "prose is not a hit");
+    assert.ok(lower.includes("zorbl"), "a distinctive cluster root is still derived");
+    assert.ok(lower.includes("family-glimmer") && lower.includes("family-ostrich"), "full folder names are still derived");
+    assert.equal(hitsOf(m, "see family-glimmer", t).length, 1, "the full distinctive name is still a hit");
+  });
+
   test(`${name} H2: ZorblApi / FrobnicatorService match, Zorbls does not, zorblapi only as a derived joined name`, () => {
     const tokens = { names: ["zorbl", "frobnicator"] };
     assert.equal(hitsOf(m, "ZorblApi", tokens).length, 1);
