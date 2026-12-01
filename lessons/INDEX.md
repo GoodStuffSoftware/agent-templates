@@ -28,10 +28,13 @@ One line per lesson: `id — title — [scope] — status`.
 - `a-fact-check-with-zero-tool-uses-is-fabricated` — A fact-check answered with zero tool uses is fabricated — read the usage record before the answer, and demand raw output — [agent-process] — active
 - `a-fail-open-guard-must-finish-inside-its-timeout` — A guard that fails open on timeout turns a deny into an allow on large input — make its matchers linear and test the worst shapes — [universal] — active
 - `a-failed-pre-commit-hook-leaves-the-index-staged` — A failed pre-commit hook leaves the index staged, so the next commit lints a stale copy — reset before re-staging — [universal] — active
+- `a-fallback-for-a-missing-field-must-not-be-saved-as-real` — A fallback for a missing field must not be saved back as the real value — [universal] — active
+- `a-fixed-hostname-mapped-to-a-port-is-not-bound-to-your-app` — A fixed hostname mapped to a port number serves whichever build holds the port — [universal] — active
 - `a-fresh-grant-403s-during-propagation` — An access error immediately after setup is not proof the setup was wrong — and a name inferred from the wrong identifier 404s like a missing resource — [universal] — active
 - `a-freshness-guard-belongs-at-record-time-not-spend-time` — A freshness guard belongs where the pass is RECORDED, not where it is spent — and strictness should be asymmetric by cost — [universal] — active
 - `a-gate-that-exists-vs-a-gate-that-covers` — Verify a guard's COVERAGE, not just its ability to fail — grep for the underlying command, never the declared script aliases — [universal] — active
 - `a-green-deploy-is-not-a-live-feature` — A green deploy is not a live feature — confirm by reading the deployed artifact or a runtime signal, never an exit code — [universal] — active
+- `a-green-that-skipped-a-check-cannot-sign-off-where-it-would-run` — A green run that skipped a check must not satisfy a gate that would have run it — [universal] — active
 - `a-guard-reused-across-contexts-can-invert` — A guard's rule can invert in a neighbouring context — a check that fails a correct outcome teaches people to ignore red — [universal] — active
 - `a-guard-that-reads-ambient-state-is-not-reading-the-target` — A guard that reads ambient state is not reading the thing being promoted — pass the target explicitly — [universal] — active
 - `a-health-check-asserts-the-invariant-not-the-age` — A health check asserts the invariant, not the age — and triggers on the block that changed, not the file it lives in — [universal] — active
@@ -60,6 +63,7 @@ One line per lesson: `id — title — [scope] — status`.
 - `a-read-that-opens-an-edit-is-a-write` — A read that opens a server-side edit session is a write — quiesce your monitors during a mutation window — [universal] — active
 - `a-recorded-commit-id-dies-at-rebase` — A recorded commit id dies at rebase — verify shipped work by branch tip and commit subject — [universal, stack:git] — active
 - `a-recurrence-before-the-fix-ships-is-not-a-regression` — A recurring error is a regression only if its fix has shipped — check the fix against the release branch first — [agent-process] — active
+- `a-rejection-on-a-promise-you-never-got-cannot-be-caught` — try/catch cannot catch a rejection on a promise the library never hands you — [stack:web] — active
 - `a-right-conclusion-does-not-vouch-for-its-premise` — A wrong premise that yields the right conclusion is the hardest to catch — the outcome vouches for it, so check premises on their own — [agent-process] — active
 - `a-scaffold-default-asset-passes-every-existence-check` — A scaffold's default asset passes every existence check — verify provenance, and never allowlist a new default — [universal] — active
 - `a-scheduled-job-needs-a-registered-but-unobserved-state` — A scheduled job needs a "deployed, unconfirmed" state and a two-timestamp heartbeat, or it gets marked done on deploy day — [universal] — active
@@ -313,6 +317,7 @@ One line per lesson: `id — title — [scope] — status`.
 - `verify-tools-then-fall-back-to-a-builtin-agent-type` — A custom agent type can come up missing its declared tools — verify tools as the literal first instruction, then respawn as a built-in type — [agent-process] — active
 - `version-bump-at-integration` — Version bumps happen at the integration point, not on feature branches — [universal, stack:git] — active
 - `wait-for-ci-in-one-background-script-and-track-its-error-rate` — A CI wait is one background script that returns a verdict — and its permanent-error rate is the number to watch — [agent-process] — active
+- `warm-a-shared-download-once-before-parallel-workers-boot` — Fetch a download-on-first-use tool once, before parallel workers boot — [universal] — active
 - `widening-a-timing-margin-does-not-remove-a-race` — Widening a timing margin does not remove a race condition — [universal] — active
 - `windows-home-config-glob` — On Windows, the agent tool's Glob may not traverse the user-profile config dir — [env:windows, vendor:anthropic] — active
 - `windows-shell-layers-mangle-your-arguments` — Every shell layer between you and the tool rewrites your arguments — leading slashes, carets and drive paths — [env:windows] — active

@@ -12,4 +12,5 @@ Agents that drive an app in a browser (preview pane, test harness, experiment ma
 
 **How to apply:**
 - Launch the browser muted (Chromium: `--mute-audio`) AND turn the app's own sound setting off before playing.
+- A built-in preview pane may have no launch flag: the app's own sound setting is then the only mute, so make it step 1 of every browser brief. Sound came back when briefs left that line out.
 - Put both in the shared runner script and runbook so cheap runner agents inherit them instead of each brief repeating it.
