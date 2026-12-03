@@ -525,7 +525,8 @@ test('pluginIdentity reads the running copy; initMismatch passes the expected in
   const ok = initProof({ apiKeySource: 'ANTHROPIC_API_KEY', plugins: [{ name: 'agent-companion', version: '1' }, { name: 'cc-plugin-agents-md', source: 'cc-plugin-agents-md@builtin' }], mcp_servers: [], tools: ['Read'], skills: [] });
   assert.equal(initMismatch(ok, id), null, 'built-in cc-plugin-* entries are the binary, not a loaded plugin');
   assert.equal(isBuiltinPlugin({ name: 'cc-plugin-agents-md', version: null, source: 'cc-plugin-agents-md@builtin' }), true);
-  assert.equal(isBuiltinPlugin({ name: 'cc-plugin-agents-md', version: null }), false, 'no @builtin mark, no built-in');
+  assert.equal(isBuiltinPlugin({ name: 'cc-plugin-agents-md', version: null }), true, 'no source but a known built-in name');
+  assert.equal(isBuiltinPlugin({ name: 'cc-plugin-agents-md', version: '1.0.0' }), false, 'a version is never a built-in');
   assert.equal(isBuiltinPlugin({ name: 'cc-plugin-x', version: '1.0.0', source: 'cc-plugin-x@builtin' }), false, 'a built-in has no version');
   assert.equal(isBuiltinPlugin({ name: 'cc-plugin-fake', version: null }), false, 'no source, not marked built-in');
   assert.equal(isBuiltinPlugin({ name: 'cc-plugin-verbs', version: null, source: 'cc-plugin-sec-default@builtin' }), false, 'the mark names another plugin');

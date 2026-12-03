@@ -192,8 +192,10 @@ export function initProof(msg) {
 // null when the init shows what a review is meant to load; else why not. Checked before the first API call.
 // The binary's own built-in plugins are loaded in every session, plugin-less and settings-less ones too (measured), and cannot be switched off from the options: they are not counted.
 // Any plugin the init marks built-in is accepted, so a bump that adds some does not abort every review (0.3.316 had two, 0.3.319 three, 0.3.336 ships about twenty).
-// The mark is the init entry's source `<name>@builtin` with no version. Anything else (a version, no source, or a source that is not `<its name>@builtin`) is not built in and still aborts the run.
-export const isBuiltinPlugin = (p) => !!p && !p.version && p.source != null && String(p.source) === `${String(p.name)}@builtin`;
+// The mark is the init entry's source `<name>@builtin` with no version. Anything else (a version, a source that is not `<its name>@builtin`, or no source on an unknown name) is not built in and still aborts the run.
+// An entry with no source (the 0.3.336 list was never measured) is accepted only when its name is on this known list.
+export const BUILTIN_PLUGINS = Object.freeze(['cc-plugin-agents-md', 'cc-plugin-plugin-authoring', 'cc-plugin-privacy']);
+export const isBuiltinPlugin = (p) => !!p && !p.version && (p.source != null ? String(p.source) === `${String(p.name)}@builtin` : BUILTIN_PLUGINS.includes(String(p.name)));
 // This plugin as the run loads it: by name, and (when the init reports a source) as an inline plugin from the path given to the options.
 export const isOwnPlugin = (p, identity) => !!identity && !!p && p.name === identity.name && (p.source == null || /@inline$/.test(String(p.source)));
 export function initMismatch(proof, identity = pluginIdentity()) {
