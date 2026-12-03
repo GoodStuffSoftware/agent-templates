@@ -313,6 +313,10 @@ from `hooks/hooks.json`. Nothing else depends on it: the telemetry stream and
 report are read-only, and the files under `<tmp>/ac-bash-tail/` are pruned
 after 3 days.
 
+## Size cap (0.31.87)
+
+The wrapper embeds the command twice plus about 2.3K of fixed text, and the resource gate wraps it once more, so a gated long-runner grows to about 2x + 2.3K. Windows Claude Code 2.1.334 cuts a Bash command above about 32K; 2.1.335 and later may refuse one (the split change; no threshold is documented). Option `max_wrapped_command_chars` (default 30000, 0 = no cap): above it the tail and diff cap are not applied (`skipped`, reason `size-cap`) and the gate denies with the queue command instead of rewriting (`size-capped` row). The default was chosen from the largest gated command seen on one Windows machine, 24,735 characters (Claude Code 2.1.336); the measured refusal threshold itself is not recorded here yet.
+
 ## What would show this was wrong
 
 The 10-16 review should read `bash-tail-report.mjs`: (a) a high share of

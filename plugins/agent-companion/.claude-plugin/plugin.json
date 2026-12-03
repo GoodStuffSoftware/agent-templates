@@ -864,6 +864,12 @@
       "description": "Default empty = off. On nvm for Windows, `nvm use` removes the node link and then waits on a UAC prompt, and every hook that runs bare `node` fails to start meanwhile (a failed start is non-blocking, so every guard is silently absent). Set this to the command that switches versions safely, with {version} where the version goes (for example a script that swaps the link without a gap). Each `nvm use <version>` (program nvm or nvm.exe; version 24, 24.1, 26.13.1, v26.13.1 or lts) in a Bash or PowerShell command, alone or as one segment of a ; && or || chain, is then replaced by it, silently (no note), by the bash-tail.mjs hook; the other segments stay. `nvm use` with no version, `nvm list`, `nvm install` and every other nvm command pass through. A deny or ask permission rule that could match leaves the command alone. Not seen: bash -c \"nvm use 24\", $(nvm use 24), aliases. Needs the {version} placeholder, else nothing is rewritten. The PowerShell tool is assumed to honour a PreToolUse updatedInput (the hooks docs do not say). Telemetry: node-switch-rewritten rows in telemetry/resource-gate.jsonl.",
       "default": ""
     },
+    "max_wrapped_command_chars": {
+      "type": "number",
+      "title": "Largest rewritten Bash command (characters)",
+      "description": "Default 30000; 0 = no cap. The largest Bash command the hooks will produce by rewriting. The output tail embeds the command twice plus about 2.3K of fixed text, and the resource gate adds about 150-250 characters; Windows Claude Code 2.1.334 cuts commands above about 32K and 2.1.335 and later may refuse them. Above this size the output tail and diff cap are skipped (the command runs as written) and the resource gate denies with the queue command in the text instead of rewriting. Telemetry: `skipped` rows with reason size-cap in telemetry/bash-tail.jsonl and `size-capped` rows in telemetry/resource-gate.jsonl. Default measured on one Windows machine, Claude Code 2.1.336: the largest gated command seen in 10,546 gate rows was 24,735 characters, so 30000 leaves it untouched and stays under the 32,767-character process limit.",
+      "default": 30000
+    },
     "wait_loop_cap_minutes": {
       "type": "number",
       "title": "Wait-loop cap (minutes)",
@@ -887,6 +893,12 @@
       "title": "Keep-warm cap (minutes)",
       "description": "How long one idle stretch is kept warm: pings are 55 minutes apart, so the default 180 allows 3 (55, 110 and 165 minutes). A new background spawn starts the count over. Past the cap the cache is let go, because a gap that long is cheaper to rebuild once than to ping through. Below 55, or 0, turns keep-warm off.",
       "default": 180
+    },
+    "keep_warm_engine_cache": {
+      "type": "boolean",
+      "title": "Keep-warm from the engine's prompt-cache state",
+      "description": "Time keep-warm from Claude Code's own prompt-cache state (2.1.333+, function hooks on): no wakeup on a 5-minute cache, the first wakeup timed from the reported expiry, each ping logged as early, on time or late (prompt-cache-keep-warm.jsonl in the plugin state root; miss causes in prompt-cache-misses.jsonl). Off, or the state unavailable, stale or from another session = the fixed 55-minute timer. Default on: chosen on a Windows desktop session, Claude Code 2.1.33x, 1-hour caches; the 15-minute early line and the 2-hour staleness limit are local choices.",
+      "default": true
     },
     "scope_tripwire": {
       "type": "boolean",

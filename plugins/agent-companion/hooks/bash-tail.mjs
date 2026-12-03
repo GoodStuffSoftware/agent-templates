@@ -54,7 +54,7 @@
 import { isReviewerSession, recordDenial, readStdin, opt, passthrough, noteAgentType, appendLog, telemetryDir, callerIsSubagent, isFixtureSession, writeAndExit } from './lib/context.mjs';
 import { isServedCall } from './lib/delegation.mjs';
 import {
-  analyze, wrapCommand, outputTarget, pruneOldOutputs, modeAllowed, shellPath, TELEMETRY_STREAM,
+  analyze, wrapCommand, outputTarget, pruneOldOutputs, modeAllowed, shellPath, TELEMETRY_STREAM, WRAP_MAX_CHARS_DEFAULT,
 } from './lib/bash-tail.mjs';
 import { diffCapTarget, diffCapWrap } from './lib/diff-cap.mjs';
 import { worktreeRemoveDecision } from './lib/worktree-remove.mjs';
@@ -111,6 +111,12 @@ try {
   input = p.tool_input;
   if (!input || typeof input.command !== 'string') passthrough();
   if (isServedCall(p)) passthrough();
+
+  // Size cap: a rewrite that would grow a command past this is not made (the Windows CLI cuts or refuses very long
+  // Bash commands). 0 = no cap. Option max_wrapped_command_chars.
+  const capNum = Number(opt('max_wrapped_command_chars', WRAP_MAX_CHARS_DEFAULT));
+  const capChars = Number.isFinite(capNum) && capNum > 0 ? capNum : 0;
+  let sizeCapped = 0; // the wrapped length when the gate's rewrite was refused for size
 
   // ---- step 0: worktree remove over junctions (scripts/worktree-remove-safe.mjs) ---------
   // A `git worktree remove` of a tree that holds junctions or directory symlinks is rewritten to the
@@ -211,9 +217,10 @@ try {
         // that RUNS, so a rewrite is allowed only when no rule could match the
         // original (a rewrite must not step around `Bash(git push:*)`) or the
         // wrapped command.
-        rewriteAllowed: (wrapped) => permOk && !permissionHit(p, origCommand ?? input.command) && !permissionHit(p, input.command) && !permissionHit(p, wrapped),
+        rewriteAllowed: (wrapped) => (capChars && wrapped.length > capChars ? !(sizeCapped = wrapped.length) : true) && permOk && !permissionHit(p, origCommand ?? input.command) && !permissionHit(p, input.command) && !permissionHit(p, wrapped),
       });
       if (d.queued) gateRow(p, { event: 'queued', mode, classes: d.classes, tool: p.tool_name, command_chars: input.command.length, run_in_background: Boolean(input.run_in_background) });
+      if (sizeCapped) gateRow(p, { event: 'size-capped', step: 'gate', mode, tool: p.tool_name, command_chars: input.command.length, wrapped_chars: sizeCapped });
       if (d.action === 'deny') {
         gateRow(p, { event: 'denied', mode, classes: d.classes, tool: p.tool_name, command_chars: input.command.length });
         // The reason carries the wrapped command (tests/resource-gate.test.mjs), so it can be as large as the command.
@@ -247,7 +254,9 @@ try {
       const t = outputTarget();
       pruneOldOutputs(t.dir);
       const wrapped = diffCapWrap(input.command, { file: t.file });
-      if (!permissionHit(p, input.command) && !permissionHit(p, wrapped)) {
+      if (capChars && wrapped.length > capChars) {
+        row(p, { event: 'skipped', reason: 'size-cap', step: 'diff-cap', wrapped_chars: wrapped.length });
+      } else if (!permissionHit(p, input.command) && !permissionHit(p, wrapped)) {
         row(p, { event: 'diff-capped', id: t.id, command_chars: input.command.length });
         finish(wrapped);
       }
@@ -291,6 +300,10 @@ try {
   // (appendLog redirects its own rows; the wrapper's shell write cannot).
   const resultLog = isFixtureSession(p.session_id) ? '' : shellPath(`${telemetryDir()}/${TELEMETRY_STREAM}`);
   const command = wrapCommand(toRun, { file: t.file, dir: t.dir, resultLog, id: t.id });
+  if (capChars && command.length > capChars) {
+    row(p, { event: 'skipped', runner: a.runner, reason: 'size-cap', wrapped_chars: command.length });
+    finish();
+  }
   row(p, { event: 'wrapped', id: t.id, runner: a.runner, command_chars: input.command.length });
   finish(command);
 } catch {

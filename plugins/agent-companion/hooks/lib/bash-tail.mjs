@@ -56,6 +56,8 @@ export const SUMMARY_MAX_LINES = 5;
 export const SUMMARY_LINE_CHARS = 300;
 export const KEEP_FILES_MS = 3 * 24 * 60 * 60 * 1000;
 export const TELEMETRY_STREAM = 'bash-tail.jsonl';
+// Largest command text the hooks produce by rewriting (option max_wrapped_command_chars; 0 = no cap). See docs/adr/0004.
+export const WRAP_MAX_CHARS_DEFAULT = 30000;
 // Matches the usual "how did it go" lines of test runners and package managers.
 export const SUMMARY_PATTERN = 'FAIL|[Ff]ailed|[Ff]ailing|[Pp]assed|[Pp]assing|Tests:|Test Suites:|ERR!|SUMMARY|[Ss]ummary';
 

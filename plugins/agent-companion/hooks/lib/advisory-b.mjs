@@ -17,6 +17,7 @@ import {
 import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { stateDir, telemetryDir, claudeDir, tailRecords } from './context.mjs';
+import { prunePromptCacheFiles } from './prompt-cache.mjs';
 import { resolveAgentTranscript } from './runaway.mjs';
 import { parseStatus, lastAssistantText } from './status-line.mjs';
 import { crossSessionSenders, startsWithCrossSessionMessage, TAGS } from './cross-session.mjs';
@@ -108,6 +109,7 @@ export function pruneState(now = Date.now()) {
     try { if (now - statSync(gate).mtimeMs < PRUNE_EVERY_MS) return; } catch { /* first run */ }
     writeFileSync(gate, String(now));
     for (const d of ['worker-ledger', 'peer-warned', 'peer-known', 'overdue-flagged', 'live-sessions', 'keep-warm', 'keep-warm-told', 'event-turn-told', 'interrupted-told', 'interrupted-scan']) pruneOld(d);
+    prunePromptCacheFiles(STATE_TTL_MS, { now });
   } catch { /* best effort */ }
 }
 

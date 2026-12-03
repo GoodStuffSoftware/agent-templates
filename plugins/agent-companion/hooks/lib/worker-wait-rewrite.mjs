@@ -9,7 +9,7 @@
 // Known limits (the hooks can still answer differently in these cases; neither is a crash, and the first fails toward a refusal):
 //  - Sibling parallel waits: two waits in one assistant turn, each with its own id. The stamp holds one call back only, so if bash-tail(B)
 //    overwrites it before poll-guard(A) reads it, poll-guard reads B as a previous call.
-//  - No tool_use_id on the payload: this call's own stamp is recognised by time alone (written within a second of now or later), so a real
+//  - No tool_use_id on the payload (the hooks docs list it for PreToolUse, so this is only the fallback; stampBeforeThisCall uses the id whenever it is present): this call's own stamp is recognised by time alone (written within a second of now or later), so a real
 //    previous wait about 0.5 s earlier reads as this call's own (poll-guard refuses while bash-tail rewrites). With an id the race is closed.
 
 import { homedir } from 'node:os';
