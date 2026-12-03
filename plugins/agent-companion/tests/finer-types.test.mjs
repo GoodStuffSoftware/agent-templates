@@ -29,12 +29,17 @@ for (const [t, route] of Object.entries(ROUTES)) {
   });
 }
 
-test('explore stays a real type on the Haiku trial row; analysis still aliases it', () => {
+test('explore stays a real type on the Haiku trial row; analysis aliases research, not it', () => {
   const cfg = modelTiers();
   assert.ok(cfg.taskTypes.explore.override);
-  assert.equal(cfg.taskTypeAliases.analysis, 'explore');
+  assert.equal(cfg.taskTypeAliases.analysis, 'research');
   const e = rec('--type', 'explore', '--json');
   assert.equal(`${e.json.model}/${e.json.effort}`, 'haiku/medium');
+  // analysis (cross-referencing, root-causing) takes the research route, not the Haiku explore route.
+  const a = rec('--type', 'analysis', '--json');
+  const r = rec('--type', 'research', '--json');
+  assert.equal(`${a.json.model}/${a.json.effort}`, `${r.json.model}/${r.json.effort}`);
+  assert.notEqual(`${a.json.model}/${a.json.effort}`, 'haiku/medium');
 });
 
 function spawn(prompt, sid, model) {

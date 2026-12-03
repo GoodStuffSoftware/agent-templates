@@ -3,7 +3,7 @@
 // spawn row (silent_fixes, fit_before_fix, gate1_action) is where the fix is visible. Fixture state only.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, readJsonl } from './helpers.mjs';
 import { inferRole, BRIEF_ROLES, rungStated } from '../hooks/lib/brief-directives.mjs';
@@ -17,11 +17,12 @@ function seedStart(stateDir, sessionId, agentType) {
 
 // One main-session spawn through the guard. `started` seeds ladder rungs the session has "started", which is
 // what lets the guard rewrite to them (the harness has shown them registered).
-function spawn(toolInput, { started = [], extra = {}, env } = {}) {
+function spawn(toolInput, { started = [], extra = {}, env, seed } = {}) {
   const { dir, stateDir, cleanup } = makeFixture();
   try {
     const sid = 'sess-silent';
     for (const a of started) seedStart(stateDir, sid, a);
+    if (seed) seed(stateDir, sid);
     const res = runHook('hooks/spawn-guard.mjs', { session_id: sid, agent_type: 'main', cwd: dir, tool_input: toolInput, ...extra }, { env });
     assert.equal(res.status, 0, res.stderr);
     const rows = readJsonl(join(stateDir, 'telemetry', 'spawns.jsonl'));
@@ -290,4 +291,60 @@ test('lookup routing: the default (warn) only logs; rewrite re-routes a declared
   assert.notEqual(stated.ui?.subagent_type, 'agent-companion:ac-haiku');
   const effOff = spawn({ ...med, prompt: brief }, { started: RUNGS, env: { ...REW, CLAUDE_PLUGIN_OPTION_EFFORT_FIT_POLICY: 'off' } });
   assert.equal(effOff.ui?.subagent_type, 'agent-companion:ac-haiku', 'effort_fit_policy off does not switch lookup routing off');
+});
+
+// --- stale "rewrite ignored" mark: expires and clears on a plugin reload (0.31.87) ---
+const HOUR = 60 * 60 * 1000;
+function seedIgnored(agoMs, loadedAgoMs = null) {
+  return (stateDir, sid) => {
+    const st = join(stateDir, 'state');
+    mkdirSync(st, { recursive: true });
+    const now = Date.now();
+    writeFileSync(join(st, 'ladder-rewrites.json'), JSON.stringify({
+      [sid]: { armedAt: now - 30 * 24 * HOUR, pending: [], started: [], touched: now,
+        ignored: { at: now - agoMs, wanted: 'agent-companion:ac-sonnet-medium', ranAs: 'agent-companion:ac-opus-medium' } },
+    }));
+    if (loadedAgoMs !== null) {
+      writeFileSync(join(st, 'version-notice-state.json'), JSON.stringify({
+        [sid]: { loadedAt: now - loadedAgoMs, loadedAtFrom: 'reload' },
+      }));
+    }
+  };
+}
+const OVER_EXPLORE = { subagent_type: 'agent-companion:ac-sonnet-low', model: 'sonnet', name: 'w', run_in_background: true, prompt: 'TYPE: explore\nfind where x is set' };
+
+test('ignored rewrite mark: a fresh one still suppresses the downgrade; an expired one, or one from before a plugin reload, no longer does', () => {
+  const fresh = spawn(OVER_EXPLORE, { started: RUNGS, seed: seedIgnored(1 * HOUR) });
+  assert.equal(fresh.ui?.subagent_type, 'agent-companion:ac-sonnet-low', 'a fresh mark: no rewrite');
+  assert.ok(!(fresh.row.silent_fixes || []).some((x) => x.startsWith('fit_over_rewrite')));
+  const freshAfterReload = spawn(OVER_EXPLORE, { started: RUNGS, seed: seedIgnored(1 * HOUR, 2 * HOUR) });
+  assert.equal(freshAfterReload.ui?.subagent_type, 'agent-companion:ac-sonnet-low', 'a mark set after the load still counts');
+  const expired = spawn(OVER_EXPLORE, { started: RUNGS, seed: seedIgnored(30 * 24 * HOUR) });
+  assert.equal(expired.ui?.subagent_type, 'agent-companion:ac-haiku', 'an expired mark: rewritten to the routed rung');
+  assert.equal(expired.row.fit_before_fix, 'over');
+  const reloaded = spawn(OVER_EXPLORE, { started: RUNGS, seed: seedIgnored(2 * HOUR, 1 * HOUR) });
+  assert.equal(reloaded.ui?.subagent_type, 'agent-companion:ac-haiku', 'a mark from before the plugin reload is cleared');
+});
+
+// --- a stated rung the guard honoured, and the route the fit was judged against (0.31.87) ---
+test('rung_override: a Rung: line on an over-provisioned explore is recorded and silences the haiku leak note; without it the note shows', () => {
+  const base = { subagent_type: 'agent-companion:ac-sonnet-high', model: 'sonnet', name: 'w', run_in_background: true };
+  const stated = spawn({ ...base, prompt: 'Rung: needs cross-referencing, not the explore default\nTYPE: explore\nfind where x is set' }, { started: RUNGS });
+  assert.equal(stated.row.rung_override, true);
+  assert.equal(stated.row.fit, 'fit');
+  assert.doesNotMatch(`${stated.msg}${stated.ctx}`, /trial leak/i);
+  const plain = spawn({ ...base, prompt: 'TYPE: explore\nfind where x is set' }, { started: RUNGS, env: { CLAUDE_PLUGIN_OPTION_FIT_OVER_AUTOFIX: 'false' } });
+  assert.equal(plain.row.rung_override, false);
+  assert.match(`${plain.msg}${plain.ctx}`, /trial leak/i, 'control: no Rung line, the note shows');
+});
+
+test('fit_route: ROLE: lookup under TYPE verify is recorded against the lookup route the guard judged, not the verify route', () => {
+  const r = spawn({ subagent_type: 'agent-companion:ac-haiku', name: 'w', run_in_background: true, prompt: 'TYPE: verify\nROLE: lookup\ncheck that x exists' }, { started: RUNGS });
+  assert.equal(r.row.fit, 'fit');
+  assert.equal(r.row.fit_route, 'haiku/medium');
+  assert.equal(r.row.lookup_routed, true);
+  assert.equal(r.row.fit_expected, 'sonnet/low', 'fit_expected keeps the TYPE route');
+  const plain = spawn({ subagent_type: 'agent-companion:ac-sonnet-low', name: 'w', run_in_background: true, prompt: 'TYPE: verify\ncheck that x exists' }, { started: RUNGS });
+  assert.equal(plain.row.fit_route, 'sonnet/low');
+  assert.equal(plain.row.lookup_routed, false);
 });

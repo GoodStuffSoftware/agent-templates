@@ -608,6 +608,8 @@ function haikuFitLeak(rows, nowT, minCount = 3) {
     // A grid row records a weight the lead declared, not a routing decision: its haiku
     // expectation is not a route the lead then left, so it is not a leak.
     if (s.route_layer === 'grid') return false;
+    // The brief stated its rung (`Rung: <why>`) and the guard honoured it: a choice, not a leak.
+    if (s.rung_override === true) return false;
     return !/haiku/i.test(String(s.model || ''));
   });
   if (leaked.length < minCount) return null;

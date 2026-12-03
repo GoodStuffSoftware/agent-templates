@@ -41,6 +41,17 @@ test('counts haiku-routed spawns that ran elsewhere and names the top agent type
   } finally { cleanup(); }
 });
 
+test('a spawn whose stated rung the guard honoured (rung_override) is not a leak', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const rows = [row({ rung_override: true }), row({ rung_override: true }), row({ rung_override: true }), row({ rung_override: false })];
+    assert.equal(kind(run(dir, rows)).length, 0, 'three honoured rungs and one leak: below the threshold');
+    const hit = kind(run(dir, [...rows, row({}), row({})]));
+    assert.equal(hit.length, 1);
+    assert.match(hit[0].detail, /^3 spawn\(s\) in 7 days/, 'only the rows without rung_override count');
+  } finally { cleanup(); }
+});
+
 test('no leaks: no signal', () => {
   const { dir, cleanup } = makeFixture();
   try {
