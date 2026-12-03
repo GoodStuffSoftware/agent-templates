@@ -45,7 +45,7 @@
 
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { stateFile, readJson, writeJsonAtomic, telemetryDir, isFixtureSession } from './context.mjs';
+import { stateFile, readJson, writeJsonAtomic, telemetryDir, isFixtureSession, IGNORED_TTL_MS, ignoredActive } from './context.mjs';
 import { withStateLock, premiumAgentType, PREMIUM_PENDING_MS } from './premium-window.mjs';
 
 export const REWRITE_FILE = 'ladder-rewrites.json';
@@ -56,7 +56,7 @@ const KEEP_MS = 7 * 24 * 60 * 60 * 1000;
 // (an over-provisioned rung ran unfixed, 2026-11). After the wait the next spawn tries a
 // rewrite again (half-open); if the harness ignores that one too, the mark is set afresh.
 // A plugin reload (a new loadedAt for the session) clears it at once.
-export const IGNORED_TTL_MS = 6 * 60 * 60 * 1000;
+export { IGNORED_TTL_MS };
 const STARTED_MAX = 500; // agent_ids kept per session; the start log covers the rest
 
 // Has this agent_id already started in this session, per the start log?
@@ -107,8 +107,7 @@ export function rewriteState(sid, now = Date.now(), loadedAtMs = null) {
   try {
     const all = load(stateFile(REWRITE_FILE), now);
     const s = all[String(sid)] || null;
-    if (s && s.ignored && Number.isFinite(loadedAtMs) && loadedAtMs > 0
-      && !(typeof s.ignored.at === 'number' && s.ignored.at >= loadedAtMs)) return { ...s, ignored: null };
+    if (s && s.ignored && !ignoredActive(s.ignored, now, loadedAtMs)) return { ...s, ignored: null };
     return s;
   } catch {
     return null;

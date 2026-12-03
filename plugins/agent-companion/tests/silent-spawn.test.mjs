@@ -326,6 +326,16 @@ test('ignored rewrite mark: a fresh one still suppresses the downgrade; an expir
   assert.equal(reloaded.ui?.subagent_type, 'agent-companion:ac-haiku', 'a mark from before the plugin reload is cleared');
 });
 
+test('ignoredActive: one predicate for both readers (ladder-rewrite and opus-writer): TTL and plugin reload', async () => {
+  const { ignoredActive, IGNORED_TTL_MS } = await import('../hooks/lib/context.mjs');
+  const now = 1_000_000_000_000;
+  assert.equal(ignoredActive({ at: now - HOUR }, now, null), true);
+  assert.equal(ignoredActive({ at: now - IGNORED_TTL_MS - 1 }, now, null), false, 'expired');
+  assert.equal(ignoredActive({ at: now - 2 * HOUR }, now, now - HOUR), false, 'set before the plugin load');
+  assert.equal(ignoredActive({ at: now - HOUR }, now, now - 2 * HOUR), true, 'set after the load');
+  assert.equal(ignoredActive(null, now, null), false);
+});
+
 // --- a stated rung the guard honoured, and the route the fit was judged against (0.31.87) ---
 test('rung_override: a Rung: line on an over-provisioned explore is recorded and silences the haiku leak note; without it the note shows', () => {
   const base = { subagent_type: 'agent-companion:ac-sonnet-high', model: 'sonnet', name: 'w', run_in_background: true };

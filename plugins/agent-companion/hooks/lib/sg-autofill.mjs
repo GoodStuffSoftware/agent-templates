@@ -93,7 +93,7 @@ export async function autofillAndModelNotes({
             ? 'the fit_autofill_ladder option is off'
             : ignored
               ? `an earlier rewrite in this session ran as "${ignored.ranAs}" instead of "${ignored.wanted}", so the ` +
-                'harness did not honour it; rewriting is off for the rest of this session (6 hours at most; a plugin reload clears it)'
+                'harness did not honour it; rewriting is off for up to 6 hours in this session (a plugin reload clears it)'
               : pick.why;
         // A browser brief points at the browser variant on the routed model,
         // not the plain rung (which has no browser).
