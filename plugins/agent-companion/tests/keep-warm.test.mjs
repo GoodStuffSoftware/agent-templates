@@ -412,3 +412,89 @@ describe('lead count', () => {
     });
   });
 });
+
+describe('keep-warm with the engine cache state (item 28)', () => {
+  const bridge = (fx, over = {}, sid = SID) => {
+    mkdirSync(fx.stateDir, { recursive: true });
+    writeFileSync(join(fx.stateDir, `prompt-cache-${sid}.json`), JSON.stringify({
+      v: 1, sid, at: Date.now(), ttl: '1h', expiresAt: Date.now() + 3600_000, isWarm: true, lastMissCauses: null, recacheTokens: 90000, host: 'mod', ...over,
+    }));
+  };
+  const telemetry = (fx) => {
+    const f = join(fx.stateDir, 'prompt-cache-keep-warm.jsonl');
+    return existsSync(f) ? readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+  };
+
+  test('no bridge file: the exact current text (regression pin)', () => {
+    const fx = makeFixture();
+    try {
+      startWorker('a1');
+      const t = ctx(run('tick', bgSpawn()));
+      assert.equal(t, `Keep-warm: 1 helper running. Arm ONE CronCreate wakeup 55 min out (recurring false, prompt "${KEEP_WARM_PROMPT}"); the cache expires after 1 h idle.`);
+      assert.ok(t.length < 160);
+    } finally { fx.cleanup(); }
+  });
+
+  test('a 5m cache arms nothing, says so once, and records skipped', () => {
+    const fx = makeFixture();
+    try {
+      bridge(fx, { ttl: '5m', expiresAt: Date.now() + 200_000 });
+      startWorker('a1');
+      assert.match(ctx(run('tick', bgSpawn())), /Keep-warm off: .*5-minute TTL/);
+      const st = JSON.parse(readFileSync(join(fx.stateDir, 'state', 'keep-warm', `${SID}.json`), 'utf8'));
+      assert.equal(st.skipped, '5m');
+      assert.equal(ctx(run('tick', bgSpawn())), '', 'told once');
+      assert.equal(telemetry(fx).filter((r) => r.kind === 'skip-5m').length, 1);
+    } finally { fx.cleanup(); }
+  });
+
+  test('expiry 30 min out: the arm line says 25 min', () => {
+    const fx = makeFixture();
+    try {
+      bridge(fx, { expiresAt: Date.now() + 30 * 60_000 });
+      startWorker('a1');
+      assert.match(ctx(run('tick', bgSpawn())), /wakeup 25 min out/);
+    } finally { fx.cleanup(); }
+  });
+
+  test('the option off ignores the bridge', () => {
+    const fx = makeFixture();
+    try {
+      bridge(fx, { ttl: '5m', expiresAt: Date.now() + 200_000 });
+      startWorker('a1');
+      assert.match(ctx(run('tick', bgSpawn(), { CLAUDE_PLUGIN_OPTION_KEEP_WARM_ENGINE_CACHE: 'false' })), /wakeup 55 min out/);
+    } finally { fx.cleanup(); }
+  });
+
+  test('a foreign or stale bridge is ignored', () => {
+    const fx = makeFixture();
+    try {
+      bridge(fx, { sid: 'other', ttl: '5m' });
+      startWorker('a1');
+      assert.match(ctx(run('tick', bgSpawn())), /wakeup 55 min out/);
+    } finally { fx.cleanup(); }
+    const fx2 = makeFixture();
+    try {
+      bridge(fx2, { ttl: '5m', at: Date.now() - 3 * 3600_000 });
+      startWorker('a1');
+      assert.match(ctx(run('tick', bgSpawn())), /wakeup 55 min out/);
+    } finally { fx2.cleanup(); }
+  });
+
+  test('an early ping is recorded and still re-arms; a 5m ping does not re-arm; cap unchanged', () => {
+    const fx = makeFixture();
+    try {
+      bridge(fx, { expiresAt: Date.now() + 40 * 60_000 });
+      startWorker('a1');
+      const r = ctx(ping());
+      assert.match(r, /Keep-warm ping 1 of 3/);
+      assert.match(r, /then arm ONE more/);
+      assert.equal(telemetry(fx).find((x) => x.kind === 'ping').timing, 'early');
+      bridge(fx, { ttl: '5m', expiresAt: Date.now() - 1000 });
+      assert.match(ctx(ping()), /do not re-arm; this session's prompt cache is on a 5-minute TTL/);
+      assert.equal(telemetry(fx).filter((x) => x.kind === 'ping').at(-1).timing, 'late');
+      bridge(fx);
+      assert.match(ctx(ping()), /Cap reached \(3 pings/);
+    } finally { fx.cleanup(); }
+  });
+});

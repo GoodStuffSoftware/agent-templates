@@ -27,6 +27,7 @@ import { join } from 'node:path';
 import { stateDir, readJson, writeJsonAtomic, canonicalTaskType } from './context.mjs';
 import { readWorkers, agentNames, claimOnce } from './advisory-b.mjs';
 import { briefStepInfo } from './step-budget.mjs';
+import { readCacheState, armDelaySeconds, pingTiming, recordKeepWarm } from './prompt-cache.mjs';
 
 export const KEEP_WARM_DELAY_S = 3300; // 55 min: inside the 1 h cache window with a 5 min margin
 export const KEEP_WARM_MAX_DEFAULT_MIN = 180; // the sim's best cap: pings past 3 h of one idle stretch lose money
@@ -117,23 +118,28 @@ const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
 // One short line (under 160 characters): it reaches the lead as additionalContext, which the app shows.
 // 0.31.36: the full instruction is gone; the ping notes below still carry the re-arm wording.
-export function armText(n) {
-  return `Keep-warm: ${plural(n, 'helper')} running. Arm ONE CronCreate wakeup 55 min out (recurring false, prompt "${KEEP_WARM_PROMPT}"); the cache expires after 1 h idle.`;
+export function armText(n, minutes = 55) {
+  return `Keep-warm: ${plural(n, 'helper')} running. Arm ONE CronCreate wakeup ${minutes} min out (recurring false, prompt "${KEEP_WARM_PROMPT}"); the cache expires after 1 h idle.`;
 }
+
+export const SKIP_5M_TEXT = 'Keep-warm off: this session\'s prompt cache is on a 5-minute TTL; a 55-minute wakeup would arrive cold.';
 
 /**
  * PostToolUse, lead only. A background Agent spawn: the arm instruction when no wakeup is pending (or null).
  * A ScheduleWakeup / CronCreate call carrying the marker: records the pending wakeup (returns null).
  */
-export function keepWarmToolNote(p, { now = Date.now(), maxMinutes = KEEP_WARM_MAX_DEFAULT_MIN } = {}) {
+export function keepWarmToolNote(p, { now = Date.now(), maxMinutes = KEEP_WARM_MAX_DEFAULT_MIN, engineCache = true } = {}) {
   try {
     if (!p || !p.session_id || maxPings(maxMinutes) < 1) return null;
+    // The engine's own cache state (null = fixed 55 min, as before); the option off never reads it.
+    const cs = engineCache ? readCacheState(p.session_id, { now }) : null;
     if (ARM_TOOL_RE.test(String(p.tool_name || ''))) {
       const input = p.tool_input && typeof p.tool_input === 'object' ? p.tool_input : {};
       if (!MARKER_RE.test(JSON.stringify(input))) return null;
       const delay = Number(input.delaySeconds);
       const st = readState(p.session_id);
-      writeState(p.session_id, { ...st, dueAt: now + (Number.isFinite(delay) && delay > 0 ? delay * 1000 : KEEP_WARM_DELAY_S * 1000), cronId: cronIdOf(p.tool_response) });
+      writeState(p.session_id, { ...st, dueAt: now + (Number.isFinite(delay) && delay > 0 ? delay * 1000 : KEEP_WARM_DELAY_S * 1000), cronId: cronIdOf(p.tool_response), src: cs ? 'engine' : 'fixed' });
+      if (cs) recordKeepWarm(p.session_id, 'arm', { src: 'engine', delayS: Number.isFinite(delay) && delay > 0 ? delay : null, ttl: cs.ttl, msLeft: cs.msLeft, recacheTokens: cs.recacheTokens }, { now });
       return null;
     }
     if (!isBackgroundSpawn(p)) return null;
@@ -145,6 +151,14 @@ export function keepWarmToolNote(p, { now = Date.now(), maxMinutes = KEEP_WARM_M
     const pending = Number(st.dueAt) > now;
     writeState(p.session_id, next);
     if (pending) return null;
+    // A 5-minute cache is cold long before any 55-minute wakeup: arm nothing, say so once.
+    if (cs && cs.ttl === '5m') {
+      writeState(p.session_id, { ...next, skipped: '5m', src: 'engine' });
+      if (st.skipped === '5m') return null;
+      recordKeepWarm(p.session_id, 'skip-5m', { src: 'engine', ttl: cs.ttl, msLeft: cs.msLeft, recacheTokens: cs.recacheTokens }, { now });
+      return SKIP_5M_TEXT;
+    }
+    if (st.skipped) next.skipped = null;
     // 0.31.36: told only on the 0-to-N helpers transition. Another helper already running means the lead has
     // been told, but only when the state says so (toldAt within one wakeup delay): a parallel batch whose starts
     // all land before the first tick has every helper "running", and its first tick must still be the one that
@@ -156,7 +170,8 @@ export function keepWarmToolNote(p, { now = Date.now(), maxMinutes = KEEP_WARM_M
     if (!claimOnce('keep-warm-told', p.session_id, Math.floor(now / INSTRUCT_DEDUPE_MS))) return null;
     writeState(p.session_id, { ...next, toldAt: now });
     // The spawn's own SubagentStart row may not be written yet: at least this one helper is running.
-    return armText(Math.max(1, running(p, now).length));
+    const delayS = armDelaySeconds(cs, now);
+    return armText(Math.max(1, running(p, now).length), Math.round(delayS / 60));
   } catch { return null; }
 }
 
@@ -164,7 +179,7 @@ export function keepWarmToolNote(p, { now = Date.now(), maxMinutes = KEEP_WARM_M
  * UserPromptSubmit, lead only: the decision at a keep-warm ping. Null for any other prompt.
  * Helpers running and ping count under the cap -> re-arm one; none running -> stop; cap reached -> stop.
  */
-export function keepWarmPingNote(p, { now = Date.now(), maxMinutes = KEEP_WARM_MAX_DEFAULT_MIN } = {}) {
+export function keepWarmPingNote(p, { now = Date.now(), maxMinutes = KEEP_WARM_MAX_DEFAULT_MIN, engineCache = true } = {}) {
   try {
     if (!p || !p.session_id) return null;
     const limit = maxPings(maxMinutes);
@@ -181,6 +196,13 @@ export function keepWarmPingNote(p, { now = Date.now(), maxMinutes = KEEP_WARM_M
     const st = readState(p.session_id);
     const pings = (Number(st.pings) || 0) + 1;
     const live = running(p, now);
+    // Where the ping landed against the engine's reported expiry (the reading is from before this ping's own request).
+    const cs = engineCache ? readCacheState(p.session_id, { now }) : null;
+    const timing = pingTiming(cs, now);
+    if (cs) {
+      recordKeepWarm(p.session_id, 'ping', { src: 'engine', timing, ttl: cs.ttl, msLeft: cs.msLeft, recacheTokens: cs.recacheTokens, causes: cs.lastMissCauses }, { now });
+      st.lastTiming = timing;
+    }
     if (!live.length) {
       writeState(p.session_id, { ...st, pings: 0, dueAt: 0 });
       return 'Keep-warm ping: no helpers running. Reply "ok" in one word and do not re-arm; nothing keeps this session warm now.';
@@ -189,6 +211,9 @@ export function keepWarmPingNote(p, { now = Date.now(), maxMinutes = KEEP_WARM_M
     const who = [...new Set(live)].slice(0, 4).join(', ');
     if (pings >= limit) {
       return `Keep-warm ping ${pings} of ${limit}: ${plural(live.length, 'helper')} still running (${who}). Cap reached (${limit} pings, about 3 h idle): reply "ok" in one word and do not re-arm; the cache goes cold unless a helper reports first.`;
+    }
+    if (cs && cs.ttl === '5m') {
+      return `Keep-warm ping ${pings} of ${limit}: ${plural(live.length, 'helper')} still running (${who}). Reply "ok" in one word and do not re-arm; this session's prompt cache is on a 5-minute TTL, so a later wakeup would arrive cold.`;
     }
     return `Keep-warm ping ${pings} of ${limit}: ${plural(live.length, 'helper')} still running (${who}). Reply "ok" in one word, then arm ONE more wakeup: CronCreate recurring false, a cron for now + 55 minutes in local time, prompt "${KEEP_WARM_PROMPT}" (or ScheduleWakeup delaySeconds ${KEEP_WARM_DELAY_S} where it exists).`;
   } catch { return null; }
