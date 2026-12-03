@@ -51,6 +51,10 @@ It was built after two observed failures:
 | `memory_doctor` | Detects memory files on disk that the index does not link — **unreachable rules** — plus broken index links. Repairs non-destructively. | no |
 | `spawn_telemetry` | Records every spawn (model, agent type, effort) for the calibration routine. | no |
 | `bash_exit_telemetry` | Records each Bash call's exit status and a hash of the normalised command (no command text) in `telemetry/bash-exit.jsonl`, so "the same gate failed 3 times in a row" can be counted later. Record only; off when `spawn_telemetry` is off. Default on. | no |
+| `mcp_failure_hint` | Adds reconnect guidance when an MCP call fails with a connection error (see [MCP failure hint](#mcp-failure-hint)). On by default; `false` turns it off. | no |
+| `mcp_failure_cooldown_min` | Minutes to stay silent about the same server for the same agent after a hint. Default 30. | no |
+| `mcp_failure_ignore_servers` | Servers the hint never speaks about, comma-separated, `*` allowed. Empty uses the built-in app-internal list. | no |
+| `mcp_failure_extra_hints` | JSON object: server-name regex to a sentence appended to the hint. Empty adds nothing. | no |
 | `hook_timing_telemetry` | Records one row per hook process this plugin starts (hook, event, tool, tool-call id, session, the process's own CPU ms and its wall ms from process start to exit, Node startup included) in `telemetry/hook-timing.jsonl`, so the cost of one Node process per registered hook can be measured from normal use. Passive: never changes a hook's decision, output or exit code; any failure is silent. Capped at 8 MB and rotated once (about 16 MB at most). Read it with `node scripts/hook-timing.mjs` (`--day`, `--days`, `--since`/`--until`, `--json`): processes per tool call by tool, CPU and wall per call (median, p90), per-day totals, whether each event's hooks ran in parallel or in sequence, and an estimate (E) of what one process per event would save. Default on; independent of `spawn_telemetry`. | no |
 | `scout_surface` | At session start, surfaces unresolved signals from the last locally scheduled scout run. Silent on a quiet day. | no |
 | `release_watch` | The daily scout reads the public Claude Code changelog (one request, at most once per 24 hours, 3 s limit, silent offline) and, for releases not yet surfaced, keeps the items on subagents, hooks, cache, compaction, effort, models, transcripts, SendMessage, worktrees, workflows and plugins. A `cli_release_available` scout signal, a details file under the scout state dir, and ONE short line at the next main-session start (pointing to the morning brief; subagents get nothing). See [Claude Code release watch](#claude-code-release-watch). | no |
@@ -241,6 +245,16 @@ A 7-day transcript count (2026-09-27 to 10-04) found about 5,100 Bash calls that
 - **Switch:** `git_brief` (default **on** for the trial). Off = `git_brief: false` in the plugin options, or `CLAUDE_PLUGIN_OPTION_GIT_BRIEF=0` in the environment (unless the settings home sets that option: it wins, see [Settings](#settings)): the hook then does nothing, with no git call, no output and no telemetry row. The script itself still works when called by name.
 - **Measure it:** every hook injection and every script run appends a row to `telemetry/git-brief.jsonl` (fields in `docs/TELEMETRY.md`): characters injected or returned, whether a fetch ran and how it ended, the outcome (so "nothing to say" is told from "could not say"), time per git step, and for `landed` the answer and whether a NOT survived a fresh fetch. Compare the count of Bash git-read calls per agent with the switch on and off.
 - **Not a duplicate of the coordination server's `branch_status` MCP tool:** it reports branch state across machines (and is a deferred tool plus a few KB of result). This reads only the repository the agent is in, locally, in about 100 bytes.
+
+## MCP failure hint
+
+When a call to an MCP server fails with a connection error (server down, disconnected, a 502-class gateway error, "not connected"), `hooks/mcp-failure.mjs` (PostToolUseFailure on `^mcp__`) adds a short note next to the error: re-dial the server through ToolSearch with its name; in a main session check the session connectors and reconnect the failed ones; otherwise use a connected server that serves the same thing; otherwise report the server name and status (a subagent reports to its lead). Main sessions and subagents get different wording, because workers have no connector tools.
+
+- **Silent for:** hook denials, rate limits, validation errors, a server that needs sign-in (the operator's to fix), interrupts, and app-internal or self-retrying servers (`ccd_*`, the Chrome and computer-use servers, scheduled tasks; change the list with `mcp_failure_ignore_servers`).
+- **Repeat control:** once per (session, agent, server), then a cooldown (`mcp_failure_cooldown_min`, 30), at most 3 notices per agent per hour, and a lock file so a batch of parallel failures gives one notice.
+- **Not covered:** a tool that is not in the tool list at all (server not connected at start, needs sign-in, or a mistyped name) fires no hook. That case relies on the harness's own failed-server note and the operator's rules.
+- **Measure it:** `telemetry/mcp-failure.jsonl` has one row per classified failure (class and whether a notice was given; never the error text).
+- **Opt out:** `mcp_failure_hint: false`. Advisory only: it never blocks and fails open.
 
 ## Read dedupe
 

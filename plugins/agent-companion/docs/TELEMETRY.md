@@ -484,6 +484,18 @@ Written by `hooks/subagent-context.mjs` (`hooks/lib/step-budget.mjs`). By defaul
 | `kind` | string | `checkpoint` (default), or with `step_budget_deny` on `warn` or `stop`; `soft-stop` on rows from before 0.31.50 |
 | `why` | string; `stop` only | `steps` (the stop value was reached) or `compactions` (the `step_budget_compaction_stop`th compaction) |
 
+### `mcp-failure.jsonl` — failed MCP calls
+
+One row per failed `mcp__` tool call, written by `hooks/mcp-failure.mjs` (PostToolUseFailure, `^mcp__`). The error text is never stored, only its class. Option `mcp_failure_hint`.
+
+| field | type | meaning |
+|---|---|---|
+| `v`, `at` | number, ISO 8601 | schema version, when written |
+| `session_id`, `agent_id` | string, string \| null | who made the call |
+| `server` | string | the MCP server name |
+| `class` | string | `connection`, `auth`, `other`, `silent-interrupt`, `silent-hook` or `silent-ignored` |
+| `told` | boolean | whether a notice was given |
+
 ### `bash-exit.jsonl` — Bash exit status
 
 One row per Bash call, written by `hooks/bash-exit.mjs` (record only; nothing is printed or blocked).
