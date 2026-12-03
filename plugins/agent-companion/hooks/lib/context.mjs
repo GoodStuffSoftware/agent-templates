@@ -294,6 +294,18 @@ function pruneProcessLoads(now) {
 // from a copy older than this one carries no source at all.
 export const TRUSTED_LOAD_SOURCES = new Set(['startup', 'resume', 'resume-in-process', 'reload']);
 
+// How long an "ignored" ladder-rewrite mark suppresses rewriting (see hooks/lib/ladder-rewrite.mjs).
+export const IGNORED_TTL_MS = 6 * 60 * 60 * 1000;
+// Is an "ignored" mark ({ at, ... }) still in force? Not after the TTL, and not when it predates this session's plugin load.
+// One predicate for both readers (ladder-rewrite.mjs and opus-writer.mjs); pure, so a plain spawn may load it.
+export function ignoredActive(mark, now = Date.now(), loadedAtMs = null) {
+  if (!mark || typeof mark !== 'object') return false;
+  const at = typeof mark.at === 'number' ? mark.at : null;
+  if (at !== null && now - at > IGNORED_TTL_MS) return false;
+  if (Number.isFinite(loadedAtMs) && loadedAtMs > 0 && !(at !== null && at >= loadedAtMs)) return false;
+  return true;
+}
+
 // When THIS session last loaded its plugins, as ms, or null when unknown:
 // the self-update record if its source is trusted, else this process's own
 // load record (CLAUDE_PID), only while that record says it is running this
@@ -2282,6 +2294,7 @@ export const KNOWN_CONFIG_FILES = Object.freeze([
   { name: 'leak-tokens.txt', note: 'private tokens fed into every publication sweep' },
   { name: 'routing-profile.json', note: 'routing profile rows' },
   { name: 'standing-rules.json', note: 'standing rules, merged by id' },
+  { name: 'host-version-gates.json', note: 'host-version gates, merged by id with the shipped (empty) list' },
   { name: 'brevity.json', note: 'brevity toggles' },
   { name: 'decision-register.json', note: 'decision register' },
   { name: 'routine-pins.json', note: 'routine placement pins' },

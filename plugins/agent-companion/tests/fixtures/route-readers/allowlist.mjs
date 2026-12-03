@@ -119,6 +119,7 @@ export const ALLOWED = {
     "// against it directly instead of recomputing an override-blind",
   ],
   "hooks/lib/sg-telemetry.mjs": [
+    "rung_override: !!(fit && fit.statedRung),",
     "fit_trial: route?.trial ? true : false, // true when the fit judgement used a ROUTING TRIAL override, not the plain grid",
   ],
   // FS9 fix (2026-09-24 round-2 family-split review, HIGH): scripts/benchmark.mjs
@@ -164,6 +165,7 @@ export const ALLOWED = {
     "// Same env-isolation convention as guardCanary: no override is set here, so",
   ],
   "scripts/detect.mjs": [
+    "if (s.rung_override === true) return false;",
     "// location) IF it exists; the option overrides the path. Never required —",
     "// backing taskTypes.*.override actually covers it.\" Same freshness pattern",
     "// A taskType's `override` (config/model-tiers.json's routing trial: a",

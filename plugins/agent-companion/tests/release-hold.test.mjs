@@ -518,6 +518,27 @@ test('held records: parallel writers (separate processes) lose no record', () =>
   assert.deepEqual(ids, Array.from({ length: N }, (_, i) => 'par-' + i).sort(), 'every writer\'s record is kept');
 }));
 
+test('flag file: an ack (noteCandidate, human payload) and a noteShown in separate processes never lose the ack', () => withFx(async () => {
+  const stateDir = process.env.AGENT_COMPANION_STATE_DIR;
+  const mod = pathToFileURL(join(PLUGIN_ROOT, 'hooks', 'lib', 'release-watch-state.mjs')).href;
+  const T = Date.now();
+  const codeAck = `const S = await import(process.argv[1]); S.noteCandidate({ sessionId: 's1', transcriptPath: 'fake', prompt: 'looks fine', payloadOrigin: { kind: 'human' }, at: ${T} + 300000 });`;
+  const codeShown = `const S = await import(process.argv[1]); S.noteShown('s2', ${T} + 60000);`;
+  const runOne = (code) => new Promise((res, rej) => {
+    const c = spawn(process.execPath, ['--input-type=module', '-e', code, mod], { env: { ...process.env, AGENT_COMPANION_STATE_DIR: stateDir }, windowsHide: true, stdio: 'ignore' });
+    c.on('error', rej); c.on('exit', res);
+  });
+  for (let round = 0; round < 6; round++) {
+    S.openFlag({ version: '1', flags: freshFlag(), at: T });
+    assert.ok(S.noteShown('s1', T), 's1 is shown the flag first');
+    await Promise.all([runOne(codeAck), runOne(codeShown)]);
+    const f = S.readFlag();
+    assert.equal(f.ackedAt, iso(T + 300000), `round ${round}: the ack survives the concurrent noteShown`);
+    assert.ok(f.shownTo.s1, 'the earlier showing is kept');
+    S.dismissFlag({ cause: 'test', reason: 'round done', at: T + 400000 });
+  }
+}));
+
 // ---- 0.31.75: scope releases (the default) ----
 const bashPayload = (command) => ({ hook_event_name: 'PreToolUse', session_id: 's1', tool_name: 'Bash', tool_input: { command } });
 function holdMessagePre(command) {

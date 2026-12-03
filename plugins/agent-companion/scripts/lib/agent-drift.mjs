@@ -9,8 +9,10 @@
 // so the key costs the agent nothing at load time.
 //
 // For each mapped agent the definition's model/effort is compared with
-// resolveRoute({ type }) (shipped table only, profile: false — one machine's
-// routing profile must not decide whether a committed file has drifted):
+// resolveRoute({ type }) (the effective table: shipped table plus this machine's
+// adopted routing-profile rows). An agent that differs from the shipped default
+// but matches the adopted profile row is profile-match (info), not drift:
+//   profile-match  matches the routing profile, differs from the shipped default
 //   below   the definition is a lower model tier, or the same tier at a lower effort
 //   above   the reverse
 //   match   same tier and effort (or the route takes no effort)
@@ -117,8 +119,13 @@ export function projectAgentDrift(projectDir, { agents = readProjectAgents(proje
     if (td.def.weight === 'parity') { out.agents.push({ ...a, verdict: 'parity', route: null }); continue; }
     const r = resolveRoute({ type: a.routingType, profile: false });
     if (!r || !r.model) { out.agents.push({ ...a, verdict: 'unknown-type', route: null }); continue; }
-    const route = { model: r.model, effort: r.effort || '' };
-    out.agents.push({ ...a, verdict: compare(a, route), route });
+    const shipped = { model: r.model, effort: r.effort || '' };
+    if (compare(a, shipped) === 'match') { out.agents.push({ ...a, verdict: 'match', route: shipped }); continue; }
+    // Not the shipped default: judge against the effective table (adopted profile applied).
+    const e = resolveRoute({ type: a.routingType });
+    const route = e && e.model ? { model: e.model, effort: e.effort || '' } : shipped;
+    const v = compare(a, route);
+    out.agents.push({ ...a, verdict: v === 'match' ? 'profile-match' : v, route, shipped });
   }
   const reviewers = out.agents.filter((a) => a.verdict === 'parity');
   if (reviewers.length) {
@@ -143,6 +150,8 @@ export function driftFindings(d) {
       f.push(`${a.rel}: routingType ${a.routingType} routes to ${label(a.route.model, a.route.effort)}; this definition names no model — below the table (inherits the lead's)`);
     } else if (a.verdict === 'inherits') {
       f.push(`${a.rel}: routingType ${a.routingType} routes to ${label(a.route.model, a.route.effort)}; this definition sets no effort, so it inherits its caller's`);
+    } else if (a.verdict === 'profile-match') {
+      f.push(`info: ${a.rel}: routingType ${a.routingType} matches your routing profile (${label(a.route.model, a.route.effort)}), differs from shipped default (${label(a.shipped.model, a.shipped.effort)})`);
     } else if (a.verdict === 'unknown-type') {
       f.push(`${a.rel}: routingType "${a.routingType}" is not a task type in config/model-tiers.json`);
     }
@@ -164,6 +173,7 @@ export function driftCounts(d) {
   return {
     mapped: d.agents.length,
     match: n('match'),
+    profileMatch: n('profile-match'),
     below: n('below') + n('below-unpinned'),
     above: n('above'),
     inherits: n('inherits'),

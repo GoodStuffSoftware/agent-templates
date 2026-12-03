@@ -51,7 +51,8 @@ Only for signals that fired:
 
 | Signal | Run |
 |---|---|
-| `harness_version_changed` | harness-surface diff, then the canary |
+| `harness_version_changed` | harness-surface diff, then the canary (the CLI or the desktop app bundle moved) |
+| `host_version_gate_reached` | info: every host reached a version a pending decision waits for; quote the gate note once |
 | `new_agent_type` | harness-surface diff |
 | `zero_denials` | canary — guards may have stopped matching |
 | `attended_env_missing` | harness-surface diff (`CLAUDE_CODE_SESSION_ATTENDED` below) — main-thread calls were counted for a day and no session's hooks saw the variable, so `delegation_guard_scope: attended` can no longer tell a headless worker from the operator's lead |

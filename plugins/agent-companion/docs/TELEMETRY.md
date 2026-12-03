@@ -193,6 +193,9 @@ whose.
 | `declared_consequence` | string or null | consequence declared in the brief (`CONSEQUENCE:` routine, elevated, critical) |
 | `fit` | `over`, `under`, `fit`, `unknown`, or null | the spawn compared to the routing table for its declared weight; null when no weight was declared. A parity-sized type (`code-review`) with a usable `WRITER:` line is compared to its parity route (the writer's model and effort, after the floors; effort above it is `fit`, never `over`). With no writer, one declared `CONSEQUENCE: critical` is `under` below the F1 floor (opus/xhigh) and null otherwise |
 | `fit_expected` | string or null | what the table routed that weight to, e.g. `sonnet/high`; for a review with a writer, its parity route; for the critical parity case above, the F1 floor it fell below |
+| `fit_route` | string or null | the route the fit verdict was judged against, as `<model>/<effort>`: the TYPE's route, or the lookup route when the brief declared `ROLE: lookup` under another TYPE and the guard judged it that way (`fit_expected` still names the TYPE's route). Null when no route was in play. Count spawns on a cheap model from this field, falling back to `fit_expected` on older rows. Absent on rows written before 0.31.87 |
+| `lookup_routed` | boolean | true when the fit was judged against the lookup route (`fit_route`) instead of the TYPE's own. Absent on rows written before 0.31.87 |
+| `rung_override` | boolean | true when the brief stated its rung (`Rung: <why>`) and the guard honoured it: an over-provision it would otherwise have rewritten or noted was accepted. The `haiku_fit_leak` scout signal does not count these rows, and the haiku-trial leak note is not shown for them. Absent on rows written before 0.31.87 |
 | `routed` | boolean | true when the spawn's model came from a routing choice: the model a resolved route names (or one the guard filled in from it), a ladder rung's or other agent definition's own pin (not overridden by a different model on the spawn), or a reviewer on its parity route (its `WRITER:`'s model after the floors, never merely the raw writer's). false when the model was inherited from the lead or set per-spawn with no route naming it, and always false for fable (nothing routes to fable, whatever pinned it) and for a model the tier table does not know. A provenance fact, broader than the premium cap's exemptions: the cap still counts `ac-opus-max`, another plugin's agent and a definition named like a built-in type, all of which are `routed`. Absent on rows written before 0.29.19 |
 | `declared_writer` | string or null | the brief's `WRITER:` line resolved to `<model>/<effort>` (just `<model>` when no effort is stated or the effort could not be read), whether it was written that way (`opus/xhigh`, `opus xhigh`, `opus at xhigh`) or as an agent name read from its definition; null when there is no such line, it could not be used, or the brief's `TYPE:` is not parity-sized (the line is read only on a review). Only the resolved pair is logged, never the line's text. A writer inferred from the caller is in `inferred_writer`, never here |
 | `inferred_writer` | string or null | for a parity-sized review spawned by a subagent with no `WRITER:` line: the writer read from the caller's own definition (`agent_type` -> its agent file's `model`/`effort`), as `<model>/<effort>` or just `<model>`; null when a `WRITER:` line was present, the caller is the main thread, or nothing could be inferred (a built-in or missing `agent_type`, a definition that pins no model or `model: inherit`, or the caller's own transcript shows it running on a different model than its definition). A definition with no effort takes the effort the caller was seen running at, when known. Absent on rows written before the self-review change (2026-09-28) |
@@ -480,6 +483,18 @@ Written by `hooks/subagent-context.mjs` (`hooks/lib/step-budget.mjs`). By defaul
 | `caps` | object | `warn`, `stop` and `kind` (`writer`, `lookup` or `brief` when a `BUDGET:` line set the stop); only enforced while `step_budget_deny` is on |
 | `kind` | string | `checkpoint` (default), or with `step_budget_deny` on `warn` or `stop`; `soft-stop` on rows from before 0.31.50 |
 | `why` | string; `stop` only | `steps` (the stop value was reached) or `compactions` (the `step_budget_compaction_stop`th compaction) |
+
+### `mcp-failure.jsonl` — failed MCP calls
+
+One row per failed `mcp__` tool call, written by `hooks/mcp-failure.mjs` (PostToolUseFailure, `^mcp__`). The error text is never stored, only its class. Option `mcp_failure_hint`.
+
+| field | type | meaning |
+|---|---|---|
+| `v`, `at` | number, ISO 8601 | schema version, when written |
+| `session_id`, `agent_id` | string, string \| null | who made the call |
+| `server` | string | the MCP server name |
+| `class` | string | `connection`, `auth`, `other`, `silent-interrupt`, `silent-hook` or `silent-ignored` |
+| `told` | boolean | whether a notice was given |
 
 ### `bash-exit.jsonl` — Bash exit status
 

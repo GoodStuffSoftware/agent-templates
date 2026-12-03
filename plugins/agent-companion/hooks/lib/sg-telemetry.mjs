@@ -35,7 +35,7 @@ export function writeSpawnRow({
   routed, writer, writerInferred, selfReviewSpawn, reviewBySubagent, selfReviewExpected, selfReviewInjected,
   pinned, pin, pinModelOverridden, callerRow, callerDeclaredType, consequenceFromCaller, memoryFacts,
   silentFixes, fitBeforeFix, gate1Mode, gate1Applicable, gate1Exempt, gate1Action, gate2Fired, gate3Fired,
-  gate4Applicable, gate4Action,
+  gate4Applicable, gate4Action, fitRoute = null, lookupRouted = false,
 }) {
 
   if (opt('spawn_telemetry', true) && !isCanary) {
@@ -138,6 +138,14 @@ export function writeSpawnRow({
       route_profile_rev: route?.layer === 'profile' ? (route.profileRevision ?? null) : null, // routing-profile revision behind a profile answer; null for every other layer. The row's content is never logged.
       fit: autofilled ? 'fit' : fit ? fit.verdict : null, // over | under | fit | unknown, when a weight was declared
       fit_expected: routeLabel || (fit?.parityFloor ? parityFloorLabel : null),
+      // The route the fit verdict was judged against, as "model/effort": the TYPE's route, or the lookup route
+      // for a ROLE: lookup brief the guard judged that way (fit_expected keeps the TYPE's route); null when
+      // no route was in play. Counts of spawns on a cheap model should read this, not fit_expected.
+      fit_route: fitRoute && fitRoute.model ? `${fitRoute.model}${fitRoute.effort ? '/' + fitRoute.effort : ''}` : null,
+      lookup_routed: !!lookupRouted,     // true when the fit was judged against the lookup route (ROLE: lookup under another TYPE)
+      // true when the brief stated its rung (`Rung: <why>`) and the guard honoured it: an over-provision it would
+      // otherwise have rewritten or noted was accepted. The haiku_fit_leak signal does not count these.
+      rung_override: !!(fit && fit.statedRung),
       // true when the model came from a routing choice (a matching route or
       // autofill, a ladder rung or other definition pin, or a reviewer on
       // its floored parity route); false when it was inherited or set

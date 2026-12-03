@@ -332,6 +332,6 @@ export function fitAndParity({
     fit, premiumDeclared, fitBeforeFix, routed, capCounts, parityRungName, parityNote, parityInheritedEffort,
     writerNote, writerInferredNote, writerInferNote, writerEffortNote, parityNoWriter, parityNoWriterNote,
     recursionDeny, srCfg, reviewBySubagent, selfReviewSpawn, writerBelowCallerNote, updatedInput,
-    ladderRewrite, def, model, spawnAlias, isPremiumForSpawn,
+    ladderRewrite, def, model, spawnAlias, isPremiumForSpawn, fitRoute, lookupRouted,
   };
 }

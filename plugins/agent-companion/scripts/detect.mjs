@@ -50,7 +50,7 @@ import { checkRepoCiStatus, githubOwnerRepoFromUrl, repoCacheKey } from './lib/c
 import { STREAK_FILE, attendedCoverage } from '../hooks/lib/delegation.mjs';
 import { collect as collectCopies, staleBeyondGrace, STALE_GRACE_MS, strayCopies, STRAY_RULE } from './version.mjs';
 import {
-  desktopRoots, newestDesktopBuild, buildMtimeMs, scanMarkers, teamEvidence, versionKey as teammatesKey, decide as decideTeammates,
+  resolveDesktopBuild, buildMtimeMs, scanMarkers, teamEvidence, versionKey as teammatesKey, decide as decideTeammates,
 } from './lib/teammates-watch.mjs';
 
 // The operator's raw OS handle(s), for scrubbing signal text.
@@ -184,18 +184,86 @@ const originUrlHere = () => {
 // --- 1. Harness version ------------------------------------------------
 // The highest-value check. A renamed matcher or a new hook event does not
 // error — the guards just stop firing, silently.
+// Two version sources: the CLI on PATH (`claude --version`) and the Claude Code
+// build the desktop app bundles (what desktop sessions run). A change in either
+// raises ONE harness_version_changed naming each source. The first sighting of
+// the desktop version is silent. A harness build does not change what a model
+// alias resolves to, so a version change raises no model_benchmark_suggested.
+// AGENT_COMPANION_FAKE_CLI_VERSION replaces the `claude --version` output (tests).
+const bareVersion = (s) => String(s || '').replace(/\s*\(Claude Code\)\s*$/, '');
+let cliVersionNow = null;
 try {
-  const v = execSyncHidden('claude --version', { encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  const v = process.env.AGENT_COMPANION_FAKE_CLI_VERSION
+    || execSyncHidden('claude --version', { encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   next.version = v;
-  if (baseline.version && baseline.version !== v) {
-    sig('harness_version_changed', `${baseline.version} -> ${v}`,
-      'harness-surface-diff + guardrail-canary');
-    suggestModelBenchmark(`Claude Code version changed (${baseline.version} -> ${v})`);
-  }
+  cliVersionNow = v;
 } catch {
   next.version = baseline.version ?? null;
   sig('harness_version_unreadable', 'could not run `claude --version`', 'manual-check');
 }
+// The cloud run has no desktop app: skip the read entirely.
+const desktopBuild = process.env.CLAUDE_CODE_REMOTE_SESSION_ID ? null : resolveDesktopBuild();
+next.desktopVersion = desktopBuild?.version ?? baseline.desktopVersion ?? null;
+next.desktopVersionSource = desktopBuild?.source ?? baseline.desktopVersionSource ?? null;
+// The two sources (EXECPATH, the newest build folder) can read different versions at the same time, so each one is
+// remembered on its own: a change counts only when the SAME source reports a different version than it did last time.
+const desktopBySource = { ...(baseline.desktopVersionBySource && typeof baseline.desktopVersionBySource === 'object' ? baseline.desktopVersionBySource : {}) };
+// An older baseline has one version and maybe no source: treat it as the current source's last reading.
+if (!Object.keys(desktopBySource).length && baseline.desktopVersion) {
+  const src = baseline.desktopVersionSource || desktopBuild?.source;
+  if (src) desktopBySource[src] = baseline.desktopVersion;
+}
+const prevSameSource = desktopBuild ? (desktopBySource[desktopBuild.source] ?? null) : null;
+if (desktopBuild) desktopBySource[desktopBuild.source] = desktopBuild.version;
+next.desktopVersionBySource = desktopBySource;
+// The highest version any source reported: stable while the sources alternate (the teammates rescan key uses it).
+const desktopKeyVersion = Object.values(desktopBySource).reduce((hi, v) => (!hi || semverBelow(parseSemver(hi) || [0], parseSemver(v) || [0]) ? v : hi), null);
+{
+  const cliChanged = cliVersionNow !== null && !!baseline.version && baseline.version !== cliVersionNow;
+  const deskChanged = !!desktopBuild && !!prevSameSource && prevSameSource !== desktopBuild.version;
+  if (cliChanged || deskChanged) {
+    const cliText = cliChanged
+      ? `CLI on PATH ${bareVersion(baseline.version)} -> ${bareVersion(cliVersionNow)}`
+      : `CLI on PATH unchanged (${bareVersion(next.version)})`;
+    const deskText = deskChanged
+      ? `desktop app bundle ${prevSameSource} -> ${desktopBuild.version} (what desktop sessions run)`
+      : `desktop app bundle unchanged (${next.desktopVersion ?? 'not seen'})`;
+    sig('harness_version_changed', deskChanged ? `${deskText}; ${cliText}` : `${cliText}; ${deskText}`,
+      'harness-surface-diff + guardrail-canary');
+  }
+}
+
+// --- 1a. Host-version gates ---------------------------------------------
+// config/host-version-gates.json (shipped, empty) and the user's own file of the same name list decisions that wait until EVERY host
+// (the CLI and the desktop bundle) runs at least `minVersion`. When the lowest
+// known version reaches it, raise one info finding per gate, once; the ids
+// already raised are kept in baseline.hostVersionGatesRaised. An unknown
+// desktop version (no app, or the cloud run) raises nothing.
+try {
+  const cliV = parseSemver(next.version);
+  const deskV = parseSemver(next.desktopVersion);
+  if (cliV && deskV) {
+    const lowest = semverBelow(cliV, deskV) ? cliV : deskV;
+    const lowestHost = lowest === cliV ? 'CLI' : 'desktop app bundle';
+    // The shipped list (empty) plus the user's own file under <state root>/config/, merged by id (the user's entry wins).
+    const readGates = (f) => { try { const g = JSON.parse(readFileSync(f, 'utf8')); return Array.isArray(g) ? g : []; } catch { return []; } };
+    const byId = new Map();
+    for (const g of [...readGates(join(import.meta.dirname, '..', 'config', 'host-version-gates.json')), ...readGates(configFilePath('host-version-gates.json'))]) {
+      if (g && g.id) byId.set(g.id, g);
+    }
+    const gates = [...byId.values()];
+    const raised = Array.isArray(baseline.hostVersionGatesRaised) ? [...baseline.hostVersionGatesRaised] : [];
+    for (const g of gates) {
+      const min = parseSemver(g && g.minVersion);
+      if (!g || !g.id || !min || raised.includes(g.id) || semverBelow(lowest, min)) continue;
+      sig('host_version_gate_reached',
+        `gate "${g.id}": every host is at Claude Code ${g.minVersion} or newer (lowest: ${lowest.join('.')}, the ${lowestHost}). ${g.note || ''}`.trim(),
+        'manual-check', 'info');
+      raised.push(g.id);
+    }
+    next.hostVersionGatesRaised = raised;
+  }
+} catch { /* gate config unreadable: not a signal */ }
 
 // --- 1b. Alias-resolution version floor ---------------------------------
 // config/model-tiers.json's `aliasResolution.minClaudeCodeVersion` records
@@ -216,13 +284,15 @@ try {
   const cfg = modelTiers();
   const floor = cfg.aliasResolution?.minClaudeCodeVersion;
   const floorParsed = parseSemver(floor);
-  const running = parseSemver(next.version);
-  if (floor && floorParsed && running && semverBelow(running, floorParsed)) {
-    sig('alias_resolution_below_version_floor',
-      `running Claude Code ${next.version} is below the ${floor} floor config/model-tiers.json's alias facts assume — ` +
-      (cfg.aliasResolution.note || 'aliases (e.g. `opus`) may still resolve to an OLDER model than the routing table claims'),
-      'routing-review');
-    suggestModelBenchmark(`running Claude Code ${next.version} is below the alias-resolution floor ${floor}`);
+  for (const [label, ver] of [['CLI', next.version], ['desktop app bundle', next.desktopVersion]]) {
+    const running = parseSemver(ver);
+    if (floor && floorParsed && running && semverBelow(running, floorParsed)) {
+      sig('alias_resolution_below_version_floor',
+        `running Claude Code ${ver} (${label}) is below the ${floor} floor config/model-tiers.json's alias facts assume — ` +
+        (cfg.aliasResolution.note || 'aliases (e.g. `opus`) may still resolve to an OLDER model than the routing table claims'),
+        'routing-review');
+      suggestModelBenchmark(`running Claude Code ${ver} (${label}) is below the alias-resolution floor ${floor}`);
+    }
   }
   // floor present but running version unreadable this run: section 1 above
   // already raised harness_version_unreadable — nothing further to add here.
@@ -239,8 +309,8 @@ try {
 // a change hint (they exist while teammates do not work). All logic and the
 // evidence rule are in scripts/lib/teammates-watch.mjs.
 try {
-  const build = newestDesktopBuild(desktopRoots());
-  const key = teammatesKey({ cli: next.version, desktop: build && build.version });
+  const build = process.env.CLAUDE_CODE_REMOTE_SESSION_ID ? null : resolveDesktopBuild();
+  const key = teammatesKey({ cli: next.version, desktop: desktopKeyVersion });
   const prevTm = baseline.teammates;
   const needScan = !prevTm || prevTm.versionKey !== key || !prevTm.markers;
   const markers = needScan ? (build ? scanMarkers(build.binary) : null) : prevTm.markers;
@@ -266,7 +336,12 @@ try {
 if (opt('release_watch', true) && !suppressedKinds.has('cli_release_available')) {
   try {
     const rw = await runReleaseWatch({
-      installed: process.env.AGENT_COMPANION_RELEASE_WATCH_INSTALLED || next.version,
+      // the newer of the CLI and the desktop bundle: a release already running in the app is not "available"
+      installed: process.env.AGENT_COMPANION_RELEASE_WATCH_INSTALLED || (() => {
+        // Only a desktop build read in THIS run counts: a remembered version from an app that is gone would hide releases.
+        const c = parseSemver(next.version); const d = parseSemver(desktopBuild && desktopBuild.version);
+        return c && d && semverBelow(c, d) ? desktopBuild.version : next.version;
+      })(),
       stateFilePath: stateFile('release-watch.json'),
       detailsFilePath: stateFile('cli-release-details.md'),
       claudeDirPath: claudeDir(),
@@ -593,7 +668,12 @@ try {
 // haiku rung but whose effective model was something else (a lead model change, a pinned project
 // agent, an inherited model). spawns.jsonl carries no plan units per row, so the count and the
 // top agent types are what is reported. Fail open.
-function haikuFitLeak(rows, nowT) {
+// Fires at haiku_fit_leak_min_count or more leaks (shipped default 3).
+function haikuLeakMin() {
+  const n = Number(opt('haiku_fit_leak_min_count', 3));
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 3;
+}
+function haikuFitLeak(rows, nowT, minCount = 3) {
   const since = nowT - 7 * 86400000;
   const leaked = rows.filter((s) => {
     if (!s || typeof s !== 'object') return false;
@@ -603,9 +683,11 @@ function haikuFitLeak(rows, nowT) {
     // A grid row records a weight the lead declared, not a routing decision: its haiku
     // expectation is not a route the lead then left, so it is not a leak.
     if (s.route_layer === 'grid') return false;
+    // The brief stated its rung (`Rung: <why>`) and the guard honoured it: a choice, not a leak.
+    if (s.rung_override === true) return false;
     return !/haiku/i.test(String(s.model || ''));
   });
-  if (!leaked.length) return null;
+  if (leaked.length < minCount) return null;
   const by = new Map();
   for (const s of leaked) {
     const k = String(s.subagent_type || s.spawned_by_agent_type || '(unknown)').slice(0, 60);
@@ -620,7 +702,7 @@ function haikuFitLeak(rows, nowT) {
   return { count: leaked.length, top };
 }
 try {
-  const leak = haikuFitLeak(spawns, nowDate().getTime());
+  const leak = haikuFitLeak(spawns, nowDate().getTime(), haikuLeakMin());
   if (leak) {
     sig('haiku_fit_leak',
       `${leak.count} spawn(s) in 7 days routed to haiku ran on another model; top agent types: ${leak.top.join('; ')}. Plan units per spawn are not in spawns.jsonl; fix pinned agents (add effort: medium, drop the sonnet pin) or the lead model choice`,

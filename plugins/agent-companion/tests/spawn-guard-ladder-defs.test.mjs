@@ -247,7 +247,7 @@ test('an ignored rewrite is detected at SubagentStart and turns rewriting off fo
     // Next spawn: advisory, not another rewrite.
     const second = guard(dir, 'sess-ignored', { subagent_type: 'general-purpose', prompt: 'TYPE: debug-root-cause' });
     assert.equal(updated(second)?.subagent_type, 'general-purpose');
-    assert.match(msgOf(second), /an earlier rewrite in this session ran as "general-purpose" instead of "agent-companion:ac-opus-medium", so the harness did not honour it; rewriting is off for the rest of this session/);
+    assert.match(msgOf(second), /an earlier rewrite in this session ran as "general-purpose" instead of "agent-companion:ac-opus-medium", so the harness did not honour it; rewriting is off for up to 6 hours in this session/);
     assert.equal(rowFor(stateDir, 'sess-ignored').subagent_type_rewritten_to, null);
     // Another session is unaffected.
     seedStart(stateDir, 'sess-other-ok', 'agent-companion:ac-sonnet-low');

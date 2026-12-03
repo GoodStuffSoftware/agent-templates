@@ -963,7 +963,10 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     const heaviest = (cs) => cs.slice().sort((a, b) => boxOf(rules, b) - boxOf(rules, a))[0];
     const wrapped = rewriteCommand(command, heavy, found.flags, launcher, heaviest, shell);
     const weight = classes.map((c) => `${c} (box ${boxOf(rules, c)})`).join(', ');
-    const canRewrite = typeof rewriteAllowed === 'function' ? Boolean(rewriteAllowed(wrapped)) : Boolean(rewriteAllowed);
+    const ra = typeof rewriteAllowed === 'function' ? rewriteAllowed(wrapped) : rewriteAllowed;
+    // A caller may answer with { ok, why, chars, cap } so the denial can name the real reason.
+    const raObj = ra && typeof ra === 'object' ? ra : null;
+    const canRewrite = raObj ? raObj.ok !== false : Boolean(ra);
     const losesCwd = mode === 'rewrite' && canRewrite && wrapLosesCwd(command, shell);
     const effective = mode === 'rewrite' && (!canRewrite || losesCwd) ? 'deny' : mode;
     if (effective === 'rewrite') {
@@ -977,6 +980,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     }
     const why = !(mode === 'rewrite') ? ''
       : losesCwd ? ' (not rewritten: it changes directory after its first step, and inside the queue that change would not last past this call)'
+        : raObj && raObj.why === 'size' ? ` (not rewritten: the wrapped command is ${raObj.chars} characters, above the ${raObj.cap}-character limit on commands the hooks produce; see max_wrapped_command_chars)`
         : ' (rewrite does not apply in this permission mode or next to a permission rule, so it is a denial)';
     // The project's own listed command for this kind of job (lib/project-commands.mjs), when it has a list.
     let listed = '';

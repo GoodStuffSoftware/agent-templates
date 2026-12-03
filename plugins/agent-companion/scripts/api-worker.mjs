@@ -34,7 +34,7 @@ import { validKeyShape, scrub, resolveModel, isCapFailure, isEnforcedSpendCap, i
 import { parseCommands, baseName } from '../hooks/lib/process-kill-guard.mjs';
 import { envDumpHits } from '../hooks/lib/env-dump-guard.mjs';
 import { accessReason, bashPathReason, normDirs, validateAllowDir, normPath, expandHome, staticDir, claudeDir, isUnder, denyNameReason, WRITE_BLOCKED } from './lib/api-worker-paths.mjs';
-import { loadSdk, sdkEnv, initProof, DEFAULT_SDK_VERSION, REQUIRED_KEY_SOURCE, SDK_READ_DENY } from './lib/api-sdk-run.mjs';
+import { loadSdk, sdkEnv, initProof, DEFAULT_SDK_VERSION, DEFAULT_COMPACT_WINDOW, compactWindowOption, sdkSettings, REQUIRED_KEY_SOURCE, SDK_READ_DENY } from './lib/api-sdk-run.mjs';
 
 export const WORKSPACE_ENV = 'AC_API_WORKERS_WORKSPACE_ID';
 export const CATEGORY = 'workers';
@@ -386,7 +386,7 @@ export const workerSystem = (maxTurns) => [
   'Your final message is the report the lead reads: say what you did, the files changed, the commands you ran and their results, and anything you could not finish.',
 ].join(' ');
 
-export function workerOptions({ cwd, modelId, key, workspace, base = process.env, configDir = '', maxUsd, maxTurns, abortController, hooks, mode = 'write', allowRead = [], allowWrite = [], allowPush = false, system = '' }) {
+export function workerOptions({ cwd, modelId, key, workspace, base = process.env, configDir = '', maxUsd, maxTurns, abortController, hooks, mode = 'write', allowRead = [], allowWrite = [], allowPush = false, system = '', compactWindow = DEFAULT_COMPACT_WINDOW }) {
   const plan = mode === 'plan';
   const tools = [...(plan ? PLAN_TOOLS : WORKER_TOOLS)];
   return {
@@ -395,7 +395,7 @@ export function workerOptions({ cwd, modelId, key, workspace, base = process.env
     systemPrompt: { type: 'preset', preset: 'claude_code', append: system || (plan ? planSystem : workerSystem)(maxTurns) },
     tools, allowedTools: [...tools, ...(plan ? [] : allowWrite.flatMap((d) => { const r = String(d).replace(/^([a-z]):/i, (m, l) => `//${l.toLowerCase()}`).replace(/^\/(?!\/)/, '//'); return ['Write', 'Edit'].map((t) => `${t}(${r}/**)`); }))], disallowedTools: [...(plan ? PLAN_DISALLOWED : []), ...WORKER_DISALLOWED, ...(allowRead.length || allowWrite.length ? ALLOW_READ_DENY : SDK_READ_DENY), ...WORKER_BASH_DENY.filter((r) => !(allowPush && PUSH_ALLOW_LIFTS.includes(r)))],
     permissionMode: 'dontAsk', maxTurns, maxBudgetUsd: maxUsd, persistSession: false,
-    settings: { env: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' } }, // a project settings `env` block must not redirect the key
+    settings: sdkSettings(compactWindow), // a project settings `env` block must not redirect the key; the compaction window is explicit (api_auto_compact_window)
     ...(abortController ? { abortController } : {}), ...(hooks ? { hooks } : {}),
   };
 }
@@ -412,7 +412,7 @@ const textOf = (m) => (m && Array.isArray(m.content) ? m.content.filter((b) => b
 // status: done | stopped_budget | stopped_turns | failed | refused_key | refused_workspace | refused_model | refused_budget | refused_auth
 export async function runWorker({
   prompt, cwd = process.cwd(), model = null, mode = 'write', planFile = '', maxUsd = DEFAULT_MAX_USD, maxTurns = DEFAULT_MAX_TURNS, workspaceId = '', meta = 'worker',
-  env = process.env, cfg = null, credits = null, sdk = null, load = loadSdk, sdkVersion = DEFAULT_SDK_VERSION,
+  env = process.env, cfg = null, credits = null, sdk = null, load = loadSdk, sdkVersion = String(opt('api_sdk_version', DEFAULT_SDK_VERSION)), compactWindow = compactWindowOption(),
   opusPolicy = null, hungMs = HUNG_MS, configDir = null, allowRead = [], allowWrite = [], target = null, allowPush = false, system = '', onSpend = null, signals = true,
 }) {
   const allowR = normDirs(allowRead, cwd);
@@ -477,7 +477,7 @@ export async function runWorker({
     const armHung = () => { clearTimeout(hungTimer); hungTimer = setTimeout(() => abort('hung'), Math.max(1, hungMs)); if (hungTimer.unref) hungTimer.unref(); };
     let cd = configDir;
     if (cd === null) { try { cd = stateFile(join('sdk', 'config-worker')); mkdirSync(cd, { recursive: true }); } catch { cd = ''; } }
-    const options = workerOptions({ cwd, modelId: m.id, key, workspace: ws, base: env, configDir: cd, maxUsd, maxTurns, abortController: ac, hooks: makeGuardHooks(state), mode: plan ? 'plan' : 'write', allowRead: allowR, allowWrite: allowW, allowPush: !!allowPush, system });
+    const options = workerOptions({ cwd, modelId: m.id, key, workspace: ws, base: env, configDir: cd, maxUsd, maxTurns, abortController: ac, hooks: makeGuardHooks(state), mode: plan ? 'plan' : 'write', allowRead: allowR, allowWrite: allowW, allowPush: !!allowPush, system, compactWindow });
 
     const seen = new Map();
     let usd = 0; let turns = 0; let lastText = ''; let result = null; let apiKeySource = null; let authFailed = false;

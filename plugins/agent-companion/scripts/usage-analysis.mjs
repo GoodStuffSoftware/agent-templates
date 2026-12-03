@@ -176,7 +176,7 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`) }
       if (f.force && !f['dry-run'] && f.day) {
         try {
           const refused = [];
-          dc.rebuildHistoryDays([f.day], { nowT, refused });
+          dc.rebuildHistoryDays([f.day], { nowT, refused, lockHeld: true });
           for (const r of refused) (f.json ? (m) => process.stderr.write(`${m}\n`) : out)(`note: the checkup history line of ${r.day} is left as it is: ${r.why}`);
         } catch { /* the analysis still runs */ }
       }

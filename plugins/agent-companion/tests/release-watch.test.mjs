@@ -1204,6 +1204,18 @@ test('legacy-ack-revoked: an ack written by a build without human records is rev
   assert.equal(W.migrateFlag({ at: T + 4 * HOUR }), null, 'a v2 flag is never migrated again');
 });
 
+test('legacy-flag migration keeps a stamp written after it read the flag (item 26)', () => {
+  putV1Check();
+  putFlag(legacyFlag());
+  let fired = false;
+  const run = () => { fired = true; S.updateFlag((cur) => ({ ...cur, stampedDuringMigration: 'kept' })); return null; };
+  assert.deepEqual(W.migrateFlag({ at: T + 3 * HOUR, run }), { kept: ['queue-denied'] });
+  assert.equal(fired, true, 'the re-run happened between the read and the write');
+  const f = S.readFlag();
+  assert.equal(f.v, 2);
+  assert.equal(f.stampedDuringMigration, 'kept');
+});
+
 test('legacy-ack-kept: a legacy ack with a typed record at its time stays, as an ack object naming the session', () => {
   const ackedAt = T + 2 * HOUR;
   putV1Check();

@@ -76,10 +76,10 @@ test('unit maths: the Sonnet price vector times the plan weight', () => {
   // (1000*2 + 500*10 + 2000*2.5 + 1000*4 + 100000*0.2) / 1e6 = 0.036 on Sonnet
   const u = { input: 1000, output: 500, cacheRead: 100000, cacheWrite: 3000, cacheWrite5m: 2000, cacheWrite1h: 1000 };
   assert.ok(Math.abs(unitsOf(u, SONNET) - 0.036) < 1e-9);
-  assert.ok(Math.abs(unitsOf(u, OPUS) - 0.036 * 1.38) < 1e-9, 'Opus is 1.38x (plan-weights.json)');
+  assert.ok(Math.abs(unitsOf(u, OPUS) - 0.036 * 1.36) < 1e-9, 'Opus is 1.36x (plan-weights.json)');
   assert.ok(Math.abs(unitsOf(u, 'claude-haiku-4-5') - 0.018) < 1e-9, 'Haiku is 0.5x (plan-weights.json)');
   assert.ok(Math.abs(unitsOf(u, 'claude-fable-5-1') - 0.036 * 2.75) < 1e-9, 'Fable is 2.75x (plan-weights.json)');
-  assert.ok(Math.abs(unitsOf(u, 'claude-mystery-9') - 0.036 * 1.38) < 1e-9, 'an unplaced model counts as Opus');
+  assert.ok(Math.abs(unitsOf(u, 'claude-mystery-9') - 0.036 * 1.36) < 1e-9, 'an unplaced model counts as Opus');
   // a flat cache write with no 5m/1h split is priced as 5m
   const flat = { input: 0, output: 0, cacheRead: 0, cacheWrite: 4_000_000, cacheWrite5m: 0, cacheWrite1h: 0 };
   assert.ok(Math.abs(unitsOf(flat, SONNET) - 10) < 1e-9);
@@ -120,22 +120,22 @@ test('a request belongs to the day its own timestamp is in; the week resets Frid
       asst('a1', '2026-10-09T07:59:59Z', SONNET, TEN_M), // previous day (2.0)
       asst('a2', '2026-10-09T08:00:00Z', SONNET, TEN_M), // this day, before the week reset (2.0)
       asst('a3', '2026-10-09T15:59:59Z', SONNET, TEN_M), // this day, last second of the old week (2.0)
-      asst('a4', '2026-10-09T16:00:00Z', OPUS, TEN_M), // this day, first second of the new week (2.76)
+      asst('a4', '2026-10-09T16:00:00Z', OPUS, TEN_M), // this day, first second of the new week (2.72)
       asst('a5', '2026-10-10T07:59:59Z', SONNET, TEN_M), // this day, new week (2.0)
       asst('a6', '2026-10-10T08:00:00Z', SONNET, TEN_M), // next day (2.0)
     ]);
     run(root);
     const r = record();
     assert.ok(r, 'the 2026-10-09 line was written');
-    assert.equal(r.units.main, 8.8);
+    assert.equal(r.units.main, 8.7);
     assert.equal(r.units.subagent, 0);
     assert.equal(r.from, '2026-10-09T08:00:00.000Z');
     assert.equal(r.to, '2026-10-10T08:00:00.000Z');
     assert.equal(r.week.start, '2026-10-09T16:00:00.000Z');
-    assert.equal(r.week.units, 4.8, 'week so far counts from the 16:00Z reset only (2.76 Opus + 2)');
-    assert.equal(r.pct.total, Math.round((8.76 / 2860) * 10000) / 100);
+    assert.equal(r.week.units, 4.7, 'week so far counts from the 16:00Z reset only (2.72 Opus + 2)');
+    assert.equal(r.pct.total, Math.round((8.72 / 2860) * 10000) / 100);
     assert.equal(r.targetPct, 14);
-    // 4.8 units (rounded) is 0.17% of 2860; the week is 16 of 168 hours old at the end of the day
+    // 4.7 units (rounded) is 0.17% of 2860; the week is 16 of 168 hours old at the end of the day
     assert.equal(r.week.elapsedPct, 9.5);
     assert.equal(r.week.paceAtResetPct, Math.round(((4.8 / 2860) * 100 / (16 / 168)) * 10) / 10);
     assert.equal(record('2026-10-08').units.total, 2, 'the 07:59:59Z request is in the previous day');
@@ -209,7 +209,7 @@ test('incremental cursor: a later run reads only the new bytes, and no line is w
     assert.equal(second.filesRead, 1);
     assert.equal(second.bytesRead, added, 'exactly the appended bytes');
     assert.deepEqual(second.written, ['2026-10-10']);
-    assert.equal(record('2026-10-10').units.total, 4.8);
+    assert.equal(record('2026-10-10').units.total, 4.7);
     assert.equal(record('2026-10-09').units.total, 2, 'an earlier line is untouched');
     assert.equal(readHistory().length, before + 1);
     const state = JSON.parse(readFileSync(checkupPaths().state, 'utf8'));
@@ -319,13 +319,13 @@ test('spawns by TYPE:/ROLE:/rung with units per spawn; compactions and the share
     assert.equal(r.spawns.byRung.Explore.n, 1);
     assert.equal(r.spawns.byRung['sonnet/high'].units, 20);
     assert.equal(r.spawns.byRung['sonnet/high'].unitsPerSpawn, 20.01);
-    assert.equal(r.spawns.byRung['opus/medium'].unitsPerSpawn, 2.76);
-    assert.equal(r.spawns.byType['code-review'].units, 2.8);
+    assert.equal(r.spawns.byRung['opus/medium'].unitsPerSpawn, 2.72);
+    assert.equal(r.spawns.byType['code-review'].units, 2.7);
     assert.equal(r.subagent.compactions, 1);
     assert.equal(r.subagent.compactionsPer100Spawns, 33.3);
-    // above 150K: w1a (20) and r1a (2.76) of 22.78 subagent units
-    assert.equal(r.subagent.unitsOver150k, 22.8);
-    assert.equal(r.subagent.shareOver150kPct, Math.round((22.76 / 22.78) * 1000) / 10);
+    // above 150K: w1a (20) and r1a (2.72) of 22.74 subagent units
+    assert.equal(r.subagent.unitsOver150k, 22.7);
+    assert.equal(r.subagent.shareOver150kPct, Math.round((22.72 / 22.74) * 1000) / 10);
   } finally { fx.cleanup(); }
 });
 
@@ -980,6 +980,31 @@ test('accounts: rebuildHistoryDays leaves a day the saved scan state cannot full
     const lines = readFileSync(p.history, 'utf8').split('\n').filter(Boolean);
     assert.equal(lines[0], oldLine, 'the old line is untouched');
     assert.ok(JSON.parse(lines[1]).weeks, 'the day at the edge was rebuilt with its per-account weeks');
+  } finally { fx.cleanup(); }
+}));
+
+test('accounts: rebuildHistoryDays takes the checkup lock: a live holder blocks the rewrite, its own lock is released, lockHeld skips the take', withAccounts(async () => {
+  const { fx } = mk();
+  try {
+    const { SCHEMA, takeLock, dropLock } = await import('../scripts/lib/daily-checkup.mjs');
+    const p = checkupPaths();
+    mkdirSync(dirname(p.state), { recursive: true });
+    writeFileSync(p.state, JSON.stringify({ v: SCHEMA, scanFromMs: T('2026-08-01T00:00:00Z'), lastScanMs: NOW, dataThroughMs: NOW, days: {}, facts: {}, hours: { [T('2026-10-09T10:00:00Z') / 3600000]: [10, 0, 0, 0, 0] } }));
+    writeFileSync(p.history, `${JSON.stringify({ v: 1, day: DAY, units: { total: 99 } })}
+`);
+    const before = readFileSync(p.history, 'utf8');
+    assert.equal(takeLock(), true);
+    const refused = [];
+    assert.deepEqual(rebuildHistoryDays([DAY], { nowT: NOW, refused }), [], 'a held lock: nothing is rewritten');
+    assert.equal(readFileSync(p.history, 'utf8'), before);
+    assert.match(refused[0].why, /lock is held/);
+    assert.ok(existsSync(p.lock), 'the holder lock is left alone');
+    assert.deepEqual(rebuildHistoryDays([DAY], { nowT: NOW, lockHeld: true }), [DAY], 'a caller that holds the lock rebuilds without taking it');
+    assert.ok(existsSync(p.lock), 'and does not release it');
+    dropLock();
+    writeFileSync(p.history, before);
+    assert.deepEqual(rebuildHistoryDays([DAY], { nowT: NOW }), [DAY]);
+    assert.ok(!existsSync(p.lock), 'the lock it took is released');
   } finally { fx.cleanup(); }
 }));
 

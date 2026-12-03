@@ -59,7 +59,8 @@ try {
     if (opt('keep_warm', true) && !sessionIsSubagent(p) && !isCloudSession()) {
       try {
         const maxMinutes = opt('keep_warm_max_minutes', KEEP_WARM_MAX_DEFAULT_MIN);
-        const n = EVENT === 'tick' ? keepWarmToolNote(p, { maxMinutes }) : EVENT === 'user-prompt' ? keepWarmPingNote(p, { maxMinutes }) : null;
+        const engineCache = opt('keep_warm_engine_cache', true) !== false;
+        const n = EVENT === 'tick' ? keepWarmToolNote(p, { maxMinutes, engineCache }) : EVENT === 'user-prompt' ? keepWarmPingNote(p, { maxMinutes, engineCache }) : null;
         if (n) parts.push(n);
       } catch { /* advisory */ }
     }

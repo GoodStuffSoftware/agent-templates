@@ -11,7 +11,7 @@ import { priceUsage } from '../scripts/lib/pricing.mjs';
 import { spawnSyncHidden } from '../scripts/lib/proc.mjs';
 import {
   runApiSdk, loadSdk, sdkEnv, SDK_TOOLS, SDK_DISALLOWED, SDK_BASH_DENY, SDK_READ_DENY, DEFAULT_SDK_VERSION,
-  sdkToolsFor, sdkSystem, sdkOptions, initProof, initMismatch, pluginIdentity, isBuiltinPlugin, PLUGIN_ROOT,
+  sdkToolsFor, sdkSystem, sdkOptions, initProof, initMismatch, pluginIdentity, isBuiltinPlugin, PLUGIN_ROOT, DEFAULT_COMPACT_WINDOW, compactWindowOption,
 } from '../scripts/lib/api-sdk-run.mjs';
 import { SLOW_REVIEW_MS, HUNG_MS, SOFT_USD, DEFAULT_HARD_USD } from '../scripts/lib/api-run.mjs';
 import { main as reviewMain, DEFAULT_RUNNER, chooseRunner, buildPrompt } from '../scripts/api-review.mjs';
@@ -350,7 +350,7 @@ test('loadSdk: installs the pinned version once into the given dir, validates th
     assert.match(seen[0], /^file:\/\/\/.*claude-agent-sdk\/sdk\.mjs$/);
     await assert.rejects(loadSdk({ version: '1.0.0 && calc', dir, install, importer }), /not a plain version number/);
     await assert.rejects(loadSdk({ version: '9.9.8', dir: join(fx.dir, 'sdk', '9.9.8'), install: () => {}, importer }), /is not 9\.9\.8/);
-    assert.equal(DEFAULT_SDK_VERSION, '0.3.319');
+    assert.equal(DEFAULT_SDK_VERSION, '0.3.336');
   } finally { fx.cleanup(); }
 });
 
@@ -522,17 +522,24 @@ test('pluginIdentity reads the running copy; initMismatch passes the expected in
   const id = pluginIdentity();
   assert.equal(id.name, 'agent-companion');
   assert.equal(id.root, PLUGIN_ROOT);
-  const ok = initProof({ apiKeySource: 'ANTHROPIC_API_KEY', plugins: [{ name: 'agent-companion', version: '1' }, { name: 'cc-plugin-agents-md' }], mcp_servers: [], tools: ['Read'], skills: [] });
+  const ok = initProof({ apiKeySource: 'ANTHROPIC_API_KEY', plugins: [{ name: 'agent-companion', version: '1' }, { name: 'cc-plugin-agents-md', source: 'cc-plugin-agents-md@builtin' }], mcp_servers: [], tools: ['Read'], skills: [] });
   assert.equal(initMismatch(ok, id), null, 'built-in cc-plugin-* entries are the binary, not a loaded plugin');
-  assert.equal(isBuiltinPlugin({ name: 'cc-plugin-agents-md', version: null }), true);
-  assert.equal(isBuiltinPlugin({ name: 'cc-plugin-x', version: '1.0.0' }), false);
-  assert.equal(isBuiltinPlugin({ name: 'cc-plugin-fake', version: null }), false, 'only the known built-ins');
+  assert.equal(isBuiltinPlugin({ name: 'cc-plugin-agents-md', version: null, source: 'cc-plugin-agents-md@builtin' }), true);
+  assert.equal(isBuiltinPlugin({ name: 'cc-plugin-agents-md', version: null }), true, 'no source but a known built-in name');
+  assert.equal(isBuiltinPlugin({ name: 'cc-plugin-agents-md', version: '1.0.0' }), false, 'a version is never a built-in');
+  assert.equal(isBuiltinPlugin({ name: 'cc-plugin-x', version: '1.0.0', source: 'cc-plugin-x@builtin' }), false, 'a built-in has no version');
+  assert.equal(isBuiltinPlugin({ name: 'cc-plugin-fake', version: null }), false, 'no source, not marked built-in');
+  assert.equal(isBuiltinPlugin({ name: 'cc-plugin-verbs', version: null, source: 'cc-plugin-sec-default@builtin' }), false, 'the mark names another plugin');
+  assert.equal(isBuiltinPlugin({ name: 'sec-default', version: null, source: 'sec-default@builtin' }), true, 'any name, not a fixed list or prefix');
   assert.equal(isBuiltinPlugin({ name: 'cc-plugin-agents-md', version: null, source: 'cc-plugin-agents-md@builtin' }), true);
   assert.equal(isBuiltinPlugin({ name: 'cc-plugin-agents-md', version: null, source: 'cc-plugin-agents-md@market' }), false, 'a built-in name from another source');
   const own = { name: 'agent-companion', version: '1', source: 'agent-companion@inline' };
   assert.equal(initMismatch(initProof({ plugins: [own, { name: 'cc-plugin-agents-md', source: 'cc-plugin-agents-md@builtin' }, { name: 'cc-plugin-plugin-authoring', source: 'cc-plugin-plugin-authoring@builtin' }, { name: 'cc-plugin-privacy', source: 'cc-plugin-privacy@builtin' }] }), id), null, 'the three built-ins of the 0.3.319 binary');
+  const many = ['cc-plugin-verbs', 'cc-plugin-diff', 'cc-plugin-mermaid', 'cc-plugin-tips', 'cc-plugin-telemetry'].map((name) => ({ name, source: name + '@builtin' }));
+  assert.equal(initMismatch(initProof({ plugins: [own, ...many] }), id), null, 'built-ins a future binary adds are accepted without a list');
   assert.equal(isBuiltinPlugin({ name: 'cc-plugin-privacy', version: null, source: 'cc-plugin-privacy@market' }), false, 'privacy from another source is not the built-in');
-  assert.match(initMismatch(initProof({ plugins: [own, { name: 'cc-plugin-fake' }] }), id), /cc-plugin-fake/, 'a third cc-plugin-* is not tolerated');
+  assert.match(initMismatch(initProof({ plugins: [own, ...many, { name: 'cc-plugin-fake' }] }), id), /cc-plugin-fake/, 'a plugin not marked @builtin is not tolerated');
+  assert.match(initMismatch(initProof({ plugins: [own, ...many, { name: 'other-plugin', version: '2', source: 'other-plugin@market' }] }), id), /other-plugin/, 'a non-built-in aborts beside built-ins');
   assert.match(initMismatch(initProof({ plugins: [{ name: 'agent-companion', version: '1', source: 'agent-companion@market' }] }), id), /agent-companion \(agent-companion@market\)/, 'the own name from another source is another plugin');
   assert.match(initMismatch(initProof({ plugins: [{ name: 'agent-companion' }, { name: 'other-plugin', version: '2' }] }), id), /other-plugin/);
   assert.match(initMismatch(initProof({ plugins: [{ name: 'agent-companion' }], mcp_servers: [{ name: 'fixture', status: 'connected' }] }), id), /MCP servers.*fixture/);
@@ -588,4 +595,24 @@ test('api-review: the sdk engine takes the soft note from api_review_soft_usd, a
 
 test('SDK_READ_DENY covers the credential files the Bash patterns cover', () => {
   for (const t of ['Read(~/.netrc)', 'Read(~/.git-credentials)', 'Read(~/.npmrc)', 'Read(~/.pypirc)', 'Read(~/.aws/**)', 'Read(~/.ssh/**)']) assert.ok(SDK_READ_DENY.includes(t), t);
+});
+
+test('compaction window: sdkOptions carries autoCompactWindow 250000 by default, a given value, and omits it at 0', () => {
+  const base = { cwd: '.', modelId: 'm', key: 'sk-ant-api03-x' };
+  assert.equal(DEFAULT_COMPACT_WINDOW, 250000);
+  const d = sdkOptions(base);
+  assert.equal(d.settings.autoCompactWindow, 250000);
+  assert.equal(d.settings.env.ANTHROPIC_BASE_URL, 'https://api.anthropic.com', 'the host pin stays');
+  assert.equal(sdkOptions({ ...base, compactWindow: 400000 }).settings.autoCompactWindow, 400000);
+  assert.ok(!('autoCompactWindow' in sdkOptions({ ...base, compactWindow: 0 }).settings), '0 leaves the binary default');
+});
+
+test('compactWindowOption: 0 or a window of at least 100000; anything else is the default', () => {
+  assert.equal(compactWindowOption(0), 0);
+  assert.equal(compactWindowOption(-5), 0);
+  assert.equal(compactWindowOption('300000'), 300000);
+  assert.equal(compactWindowOption(100000), 100000);
+  assert.equal(compactWindowOption(50000), 250000, 'below the settings minimum');
+  assert.equal(compactWindowOption('abc'), 250000);
+  assert.equal(compactWindowOption(undefined), 250000);
 });

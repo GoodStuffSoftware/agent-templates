@@ -37,7 +37,7 @@
 import {
   appendLog, agentDefinition, briefNeedsDroppedTools, callerIsSubagent, callerTranscriptPath,
   canonicalTaskType, classifyModel, effortSupported, isLadderAgentName, ladderVariants, lastAssistantMeta,
-  opt, readJson, rungFor, sessionLoadedAt, stateFile,
+  opt, readJson, rungFor, sessionLoadedAt, stateFile, ignoredActive,
 } from './context.mjs';
 import { BRIEF_ROLES, briefDeclarations, briefMarksPlanLeg, declarationValue } from './brief-directives.mjs';
 import { SCOPE_WRITER_TYPES } from './scope-rule.mjs';
@@ -92,8 +92,9 @@ function opusVia(p, input, def, pinned) {
 
 // Did the harness ignore a ladder rewrite in this session? Read from the state file directly: lib/ladder-rewrite.mjs pulls in the
 // premium window, which a plain spawn must not load (tests/premium-window-lock.test.mjs).
+// The same expiry and plugin-reload rule as ladder-rewrite.mjs (ignoredActive, in context.mjs).
 function sessionIgnoredRewrite(sid) {
-  try { return Boolean(readJson(stateFile('ladder-rewrites.json'), null)?.[String(sid)]?.ignored); } catch { return false; }
+  try { return ignoredActive(readJson(stateFile('ladder-rewrites.json'), null)?.[String(sid)]?.ignored, Date.now(), sessionLoadedAt(sid)); } catch { return false; }
 }
 
 // { input, ladderRewrite, record, via } when this spawn is rewritten; null when it is not (or the policy is "allow").

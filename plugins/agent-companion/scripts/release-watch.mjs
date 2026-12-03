@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Post-release watch. Read-only against telemetry and transcripts, no network, no model call.
 //
-//   release-watch.mjs tick                    run the checks that are due (a local-services job runs this every 10 min);
+//   release-watch.mjs tick                    run the checks that are due (a scheduled job runs this every 10 min);
 //                                             also writes the hold when a flag went unanswered. Exits 0 always.
 //   release-watch.mjs status [--all] [--json]  print the schedule, each check's verdict and metrics, the flag and the hold
 //   release-watch.mjs clear [--by <who>] [--json]  clear the flag and lift the hold; prints the sessions the hold held (message each)
@@ -786,7 +786,9 @@ function clearAnswered(P, at) {
   try {
     const f = S.readFlag();
     if (!S.flagIsOpen(f) || !f.ackedAt || Date.parse(f.ackedAt) > at) return false;
-    S.writeJson(P.flag, { ...f, clearedAt: iso(at), clearedBy: 'v2-watch', clearedReason: 'clean after ack' });
+    // Re-read under the flag's lock: an ack, a reopen or a new flag that landed since is not overwritten.
+    const done = S.updateFlag((cur) => (S.flagIsOpen(cur) && cur.openedAt === f.openedAt && cur.ackedAt && Date.parse(cur.ackedAt) <= at ? { ...cur, clearedAt: iso(at), clearedBy: 'v2-watch', clearedReason: 'clean after ack' } : null));
+    if (!done) return false;
     S.appendRow({ at: iso(at), event: 'flag-cleared', version: f.version ?? null, flags: f.flags.map((x) => x.name), reason: 'clean after ack', ackedAt: f.ackedAt });
     return true;
   } catch { return false; }
@@ -994,11 +996,13 @@ export function migrateFlag({ at = S.now(), projectsDir, run = analyze } = {}) {
     };
     const kept = f.flags.filter((x) => { const row = rowOf(x); const re = reanalyzed(x, row); return re != null ? re : legacyStillFlags(x, row, FL); });
     if (!kept.length) {
-      S.writeJson(S.paths().flag, { ...f, v: 2, clearedAt: iso(at), clearedBy: 'v2-migration', supersededReason: 'superseded by v2 evidence rules' });
+      // Under the flag's lock; a flag that changed since it was read is left for the next tick (v is still not 2).
+      if (!S.updateFlag((cur) => (cur && cur.openedAt === f.openedAt && cur.ackedAt === f.ackedAt ? { ...cur, v: 2, clearedAt: iso(at), clearedBy: 'v2-migration', supersededReason: 'superseded by v2 evidence rules' } : null))) return null;
       S.appendRow({ at: iso(at), event: 'flag-superseded', version: f.version ?? null, flags: f.flags.map((x) => x.name), reason: 'superseded by v2 evidence rules', ackKept: !!f.ackedAt });
       return { superseded: true };
     }
-    const next = { ...f, v: 2, flags: kept };
+    // Only the fields this migration changes; applied to the flag as it is under the lock, so a stamp written since the read survives.
+    const next = { v: 2, flags: kept };
     let out = { kept: kept.map((x) => x.name) };
     if (f.ackedAt && !f.ack) {
       const ackAt = Date.parse(f.ackedAt);
@@ -1010,7 +1014,7 @@ export function migrateFlag({ at = S.now(), projectsDir, run = analyze } = {}) {
         out = { ...out, revoked: true };
       }
     }
-    S.writeJson(S.paths().flag, next);
+    if (!S.updateFlag((cur) => (cur && cur.openedAt === f.openedAt && cur.ackedAt === f.ackedAt ? { ...cur, ...next } : null))) return null;
     return out;
   } catch { return null; }
 }
