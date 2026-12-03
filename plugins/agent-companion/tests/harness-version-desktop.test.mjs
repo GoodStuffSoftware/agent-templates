@@ -169,3 +169,30 @@ test('newestDesktopBuild requireVerified skips an unmarked folder; resolveDeskto
   const cli = resolveDesktopBuild({ env: { CLAUDE_CODE_ENTRYPOINT: 'cli', CLAUDE_CODE_EXECPATH: join(root, 'claude-code', '2.1.340', 'h', 'claude.exe') }, roots: [root] });
   assert.equal(cli.source, 'folder');
 }));
+
+test('item 37: a change of reading source alone raises nothing and keeps the teammates key stable', () => withRoot((root) => {
+  build(root, '2.1.336'); build(root, '2.1.337');
+  const { dir, cleanup } = makeFixture();
+  try {
+    writeBaseline({ version: CLI('2.1.336') });
+    const folderEnv = { AGENT_COMPANION_FAKE_CLI_VERSION: CLI('2.1.336'), AGENT_COMPANION_CLAUDE_CODE_DIRS: root };
+    const execEnv = { ...folderEnv, CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', CLAUDE_CODE_EXECPATH: join(root, '2.1.336', 'abc123', 'claude.exe') };
+    run(dir, folderEnv);
+    run(dir, execEnv);
+    const key1 = baselineNow().teammates.versionKey;
+    for (const env of [folderEnv, execEnv, folderEnv]) {
+      assert.equal(kind(run(dir, env), 'harness_version_changed').length, 0);
+    }
+    assert.equal(baselineNow().teammates.versionKey, key1);
+  } finally { cleanup(); }
+}));
+
+test('item 37: the same source reporting a new version still raises', () => withRoot((root) => {
+  build(root, '2.1.336'); build(root, '2.1.337');
+  const { dir, cleanup } = makeFixture();
+  try {
+    writeBaseline({ version: CLI('2.1.336'), desktopVersion: '2.1.336', desktopVersionSource: 'folder', desktopVersionBySource: { folder: '2.1.336' } });
+    const sigs = run(dir, { AGENT_COMPANION_FAKE_CLI_VERSION: CLI('2.1.336'), AGENT_COMPANION_CLAUDE_CODE_DIRS: root });
+    assert.equal(kind(sigs, 'harness_version_changed').length, 1);
+  } finally { cleanup(); }
+}));

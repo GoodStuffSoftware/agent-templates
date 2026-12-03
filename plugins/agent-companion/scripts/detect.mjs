@@ -205,15 +205,28 @@ try {
 const desktopBuild = process.env.CLAUDE_CODE_REMOTE_SESSION_ID ? null : resolveDesktopBuild();
 next.desktopVersion = desktopBuild?.version ?? baseline.desktopVersion ?? null;
 next.desktopVersionSource = desktopBuild?.source ?? baseline.desktopVersionSource ?? null;
+// The two sources (EXECPATH, the newest build folder) can read different versions at the same time, so each one is
+// remembered on its own: a change counts only when the SAME source reports a different version than it did last time.
+const desktopBySource = { ...(baseline.desktopVersionBySource && typeof baseline.desktopVersionBySource === 'object' ? baseline.desktopVersionBySource : {}) };
+// An older baseline has one version and maybe no source: treat it as the current source's last reading.
+if (!Object.keys(desktopBySource).length && baseline.desktopVersion) {
+  const src = baseline.desktopVersionSource || desktopBuild?.source;
+  if (src) desktopBySource[src] = baseline.desktopVersion;
+}
+const prevSameSource = desktopBuild ? (desktopBySource[desktopBuild.source] ?? null) : null;
+if (desktopBuild) desktopBySource[desktopBuild.source] = desktopBuild.version;
+next.desktopVersionBySource = desktopBySource;
+// The highest version any source reported: stable while the sources alternate (the teammates rescan key uses it).
+const desktopKeyVersion = Object.values(desktopBySource).reduce((hi, v) => (!hi || semverBelow(parseSemver(hi) || [0], parseSemver(v) || [0]) ? v : hi), null);
 {
   const cliChanged = cliVersionNow !== null && !!baseline.version && baseline.version !== cliVersionNow;
-  const deskChanged = !!desktopBuild && !!baseline.desktopVersion && baseline.desktopVersion !== desktopBuild.version;
+  const deskChanged = !!desktopBuild && !!prevSameSource && prevSameSource !== desktopBuild.version;
   if (cliChanged || deskChanged) {
     const cliText = cliChanged
       ? `CLI on PATH ${bareVersion(baseline.version)} -> ${bareVersion(cliVersionNow)}`
       : `CLI on PATH unchanged (${bareVersion(next.version)})`;
     const deskText = deskChanged
-      ? `desktop app bundle ${baseline.desktopVersion} -> ${desktopBuild.version} (what desktop sessions run)`
+      ? `desktop app bundle ${prevSameSource} -> ${desktopBuild.version} (what desktop sessions run)`
       : `desktop app bundle unchanged (${next.desktopVersion ?? 'not seen'})`;
     sig('harness_version_changed', deskChanged ? `${deskText}; ${cliText}` : `${cliText}; ${deskText}`,
       'harness-surface-diff + guardrail-canary');
@@ -292,7 +305,7 @@ try {
 // evidence rule are in scripts/lib/teammates-watch.mjs.
 try {
   const build = process.env.CLAUDE_CODE_REMOTE_SESSION_ID ? null : resolveDesktopBuild();
-  const key = teammatesKey({ cli: next.version, desktop: build && build.version });
+  const key = teammatesKey({ cli: next.version, desktop: desktopKeyVersion });
   const prevTm = baseline.teammates;
   const needScan = !prevTm || prevTm.versionKey !== key || !prevTm.markers;
   const markers = needScan ? (build ? scanMarkers(build.binary) : null) : prevTm.markers;
