@@ -338,8 +338,9 @@ if (opt('release_watch', true) && !suppressedKinds.has('cli_release_available'))
     const rw = await runReleaseWatch({
       // the newer of the CLI and the desktop bundle: a release already running in the app is not "available"
       installed: process.env.AGENT_COMPANION_RELEASE_WATCH_INSTALLED || (() => {
-        const c = parseSemver(next.version); const d = parseSemver(next.desktopVersion);
-        return c && d && semverBelow(c, d) ? next.desktopVersion : next.version;
+        // Only a desktop build read in THIS run counts: a remembered version from an app that is gone would hide releases.
+        const c = parseSemver(next.version); const d = parseSemver(desktopBuild && desktopBuild.version);
+        return c && d && semverBelow(c, d) ? desktopBuild.version : next.version;
       })(),
       stateFilePath: stateFile('release-watch.json'),
       detailsFilePath: stateFile('cli-release-details.md'),
