@@ -1001,7 +1001,8 @@ export function migrateFlag({ at = S.now(), projectsDir, run = analyze } = {}) {
       S.appendRow({ at: iso(at), event: 'flag-superseded', version: f.version ?? null, flags: f.flags.map((x) => x.name), reason: 'superseded by v2 evidence rules', ackKept: !!f.ackedAt });
       return { superseded: true };
     }
-    const next = { ...f, v: 2, flags: kept };
+    // Only the fields this migration changes; applied to the flag as it is under the lock, so a stamp written since the read survives.
+    const next = { v: 2, flags: kept };
     let out = { kept: kept.map((x) => x.name) };
     if (f.ackedAt && !f.ack) {
       const ackAt = Date.parse(f.ackedAt);
@@ -1013,7 +1014,7 @@ export function migrateFlag({ at = S.now(), projectsDir, run = analyze } = {}) {
         out = { ...out, revoked: true };
       }
     }
-    if (!S.updateFlag((cur) => (cur && cur.openedAt === f.openedAt && cur.ackedAt === f.ackedAt ? next : null))) return null;
+    if (!S.updateFlag((cur) => (cur && cur.openedAt === f.openedAt && cur.ackedAt === f.ackedAt ? { ...cur, ...next } : null))) return null;
     return out;
   } catch { return null; }
 }
