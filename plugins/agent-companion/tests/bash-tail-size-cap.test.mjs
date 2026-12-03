@@ -45,6 +45,8 @@ test('size cap: a 31K gated command in rewrite mode is denied with the queue com
     assert.equal(out.permissionDecision, 'deny');
     assert.match(out.permissionDecisionReason, /resource-queue\.mjs' run --class install/);
     assert.equal(out.updatedInput, undefined);
+    assert.match(out.permissionDecisionReason, /above the 30000-character limit/);
+    assert.doesNotMatch(out.permissionDecisionReason, /permission mode/);
     const g = rows(fx, 'resource-gate.jsonl');
     assert.equal(g.some((x) => x.event === 'size-capped' && x.step === 'gate' && x.wrapped_chars > 30000), true);
     assert.equal(g.some((x) => x.event === 'denied'), true);

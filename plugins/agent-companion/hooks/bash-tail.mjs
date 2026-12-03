@@ -217,7 +217,11 @@ try {
         // that RUNS, so a rewrite is allowed only when no rule could match the
         // original (a rewrite must not step around `Bash(git push:*)`) or the
         // wrapped command.
-        rewriteAllowed: (wrapped) => (capChars && wrapped.length > capChars ? !(sizeCapped = wrapped.length) : true) && permOk && !permissionHit(p, origCommand ?? input.command) && !permissionHit(p, input.command) && !permissionHit(p, wrapped),
+        rewriteAllowed: (wrapped) => {
+          // Over the size cap: refuse with a reason the denial text can state (not the permission-mode one).
+          if (capChars && wrapped.length > capChars) { sizeCapped = wrapped.length; return { ok: false, why: 'size', chars: wrapped.length, cap: capChars }; }
+          return permOk && !permissionHit(p, origCommand ?? input.command) && !permissionHit(p, input.command) && !permissionHit(p, wrapped);
+        },
       });
       if (d.queued) gateRow(p, { event: 'queued', mode, classes: d.classes, tool: p.tool_name, command_chars: input.command.length, run_in_background: Boolean(input.run_in_background) });
       if (sizeCapped) gateRow(p, { event: 'size-capped', step: 'gate', mode, tool: p.tool_name, command_chars: input.command.length, wrapped_chars: sizeCapped });
