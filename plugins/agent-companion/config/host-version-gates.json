@@ -1,12 +1,1 @@
-[
-  {
-    "id": "interrupt-hook",
-    "minVersion": "2.1.335",
-    "note": "The Interrupt hook can replace the transcript scan in interrupted-workers.mjs."
-  },
-  {
-    "id": "reload-workaround",
-    "minVersion": "2.1.336",
-    "note": "The /reload-plugins workaround can be dropped (ladder-check, sg-helpers, self-update, staleness shim, CONTRIBUTING R10)."
-  }
-]
+[]

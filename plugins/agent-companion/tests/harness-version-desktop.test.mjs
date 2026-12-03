@@ -8,13 +8,20 @@ import { mkdirSync, writeFileSync, mkdtempSync, rmSync, readFileSync } from 'nod
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { makeFixture, runScript } from './helpers.mjs';
-import { stateFile } from '../hooks/lib/context.mjs';
+import { stateFile, configDir } from '../hooks/lib/context.mjs';
 import { newestDesktopBuild, resolveDesktopBuild } from '../scripts/lib/teammates-watch.mjs';
 
 const CLI = (v) => `${v} (Claude Code)`;
 
 function writeBaseline(extra) {
   writeFileSync(stateFile('baseline.json'), JSON.stringify({ checkedAt: '2026-01-01T00:00:00.000Z', ...extra }));
+}
+// The shipped gate list is empty; the gates under test live in the user's own file under <state root>/config/.
+function writeGates() {
+  writeFileSync(join(configDir(), 'host-version-gates.json'), JSON.stringify([
+    { id: 'interrupt-hook', minVersion: '2.1.335', note: 'The Interrupt hook can replace the transcript scan in interrupted-workers.mjs.' },
+    { id: 'reload-workaround', minVersion: '2.1.336', note: 'The reload workaround can be dropped.' },
+  ]));
 }
 function build(root, version, { verified = true } = {}) {
   const d = join(root, version, 'abc123');
@@ -120,6 +127,7 @@ test('alias floor: the desktop bundle below the floor fires and names it', () =>
 test('host gate: raised once per gate when every host has reached it', () => withRoot((root) => {
   build(root, '2.1.335');
   const { dir, cleanup } = makeFixture();
+  writeGates();
   try {
     writeBaseline({ version: CLI('2.1.336'), desktopVersion: '2.1.335' });
     const env = { AGENT_COMPANION_FAKE_CLI_VERSION: CLI('2.1.336'), AGENT_COMPANION_CLAUDE_CODE_DIRS: root };
@@ -136,6 +144,7 @@ test('host gate: raised once per gate when every host has reached it', () => wit
 test('host gate: the lower host decides; both gates once the desktop catches up', () => withRoot((root) => {
   build(root, '2.1.334');
   const { dir, cleanup } = makeFixture();
+  writeGates();
   try {
     writeBaseline({ version: CLI('2.1.336'), desktopVersion: '2.1.334' });
     const env = { AGENT_COMPANION_FAKE_CLI_VERSION: CLI('2.1.336'), AGENT_COMPANION_CLAUDE_CODE_DIRS: root };
@@ -143,6 +152,15 @@ test('host gate: the lower host decides; both gates once the desktop catches up'
     build(root, '2.1.336');
     const g = kind(run(dir, env), 'host_version_gate_reached');
     assert.deepEqual(g.map((s) => /gate "([^"]+)"/.exec(s.detail)[1]).sort(), ['interrupt-hook', 'reload-workaround']);
+  } finally { cleanup(); }
+}));
+
+test('host gate: the shipped list is empty, so no user file raises nothing', () => withRoot((root) => {
+  build(root, '2.1.340');
+  const { dir, cleanup } = makeFixture();
+  try {
+    writeBaseline({ version: CLI('2.1.340'), desktopVersion: '2.1.340' });
+    assert.equal(kind(run(dir, { AGENT_COMPANION_FAKE_CLI_VERSION: CLI('2.1.340'), AGENT_COMPANION_CLAUDE_CODE_DIRS: root }), 'host_version_gate_reached').length, 0);
   } finally { cleanup(); }
 }));
 

@@ -234,7 +234,7 @@ const desktopKeyVersion = Object.values(desktopBySource).reduce((hi, v) => (!hi 
 }
 
 // --- 1a. Host-version gates ---------------------------------------------
-// config/host-version-gates.json lists decisions that wait until EVERY host
+// config/host-version-gates.json (shipped, empty) and the user's own file of the same name list decisions that wait until EVERY host
 // (the CLI and the desktop bundle) runs at least `minVersion`. When the lowest
 // known version reaches it, raise one info finding per gate, once; the ids
 // already raised are kept in baseline.hostVersionGatesRaised. An unknown
@@ -245,8 +245,13 @@ try {
   if (cliV && deskV) {
     const lowest = semverBelow(cliV, deskV) ? cliV : deskV;
     const lowestHost = lowest === cliV ? 'CLI' : 'desktop app bundle';
-    const gates = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'config', 'host-version-gates.json'), 'utf8'));
-    if (!Array.isArray(gates)) throw new Error('host-version-gates.json must be a list');
+    // The shipped list (empty) plus the user's own file under <state root>/config/, merged by id (the user's entry wins).
+    const readGates = (f) => { try { const g = JSON.parse(readFileSync(f, 'utf8')); return Array.isArray(g) ? g : []; } catch { return []; } };
+    const byId = new Map();
+    for (const g of [...readGates(join(import.meta.dirname, '..', 'config', 'host-version-gates.json')), ...readGates(configFilePath('host-version-gates.json'))]) {
+      if (g && g.id) byId.set(g.id, g);
+    }
+    const gates = [...byId.values()];
     const raised = Array.isArray(baseline.hostVersionGatesRaised) ? [...baseline.hostVersionGatesRaised] : [];
     for (const g of gates) {
       const min = parseSemver(g && g.minVersion);

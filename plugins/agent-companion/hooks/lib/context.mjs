@@ -2294,6 +2294,7 @@ export const KNOWN_CONFIG_FILES = Object.freeze([
   { name: 'leak-tokens.txt', note: 'private tokens fed into every publication sweep' },
   { name: 'routing-profile.json', note: 'routing profile rows' },
   { name: 'standing-rules.json', note: 'standing rules, merged by id' },
+  { name: 'host-version-gates.json', note: 'host-version gates, merged by id with the shipped (empty) list' },
   { name: 'brevity.json', note: 'brevity toggles' },
   { name: 'decision-register.json', note: 'decision register' },
   { name: 'routine-pins.json', note: 'routine placement pins' },
