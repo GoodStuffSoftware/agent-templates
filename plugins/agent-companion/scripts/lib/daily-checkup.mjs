@@ -1056,6 +1056,8 @@ export function checkupScriptPath() {
 // Start the checkup as a detached, hidden background process and return at
 // once. The scout and the main-session SessionStart hook both call this; the
 // attempt stamp and the lock keep two callers from running it twice.
+// Claude Code 2.1.336 stops a Bash call's whole process tree, so a scout call that is stopped can kill this run; the attempt stamp (written
+// before the spawn) and the 3 h retry cover it: the next SessionStart launches it again.
 export function launchCheckup({ nowT = nowMs(), spawnFn = spawn } = {}) {
   if (process.env.AGENT_COMPANION_DAILY_CHECKUP_NO_LAUNCH) return { launched: false, reason: 'disabled-by-env' };
   if (!opt('daily_checkup', true)) return { launched: false, reason: 'option-off' };

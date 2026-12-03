@@ -85,6 +85,16 @@ export function readRows() {
 // ---- flag ----
 export function readFlag() { return readJson(paths().flag); }
 export function flagIsOpen(f = readFlag()) { return !!(f && Array.isArray(f.flags) && f.flags.length && !f.clearedAt); }
+// 0.31.87: every write of the flag file is a read-modify-write under the flag's lock (the same lock the reminder stamp takes), with the read INSIDE the lock:
+// an ack, a noteShown, a dismissal and a candidate stamp from other processes would otherwise overwrite one another from a stale read. The lock does not nest
+// (a second take of the same path waits out its 1.5 s and then runs unlocked), so no function holding it calls another that takes it. Fails open like locked().
+// mutate(cur) gets the fresh flag (or null) and returns the next flag, or null/undefined to write nothing; the result is the written flag, or null.
+export const updateFlag = (mutate) => locked(paths().flag, () => {
+  const next = mutate(readFlag());
+  if (!next) return null;
+  return writeJson(paths().flag, next) ? next : null;
+});
+const candKey = (c) => `${c.session}|${c.at}|${c.sha}|${c.reopen ? 'r' : c.clear ? 'c' : 'a'}`;
 
 // A flag the operator answered (reply or clear) stays answered for the rest of that install: its signal level is stored in
 // cooldown[name] = { level, T, at }, and the flag comes back only when a later window's level is more than WORSEN_FACTOR
@@ -131,7 +141,13 @@ const answeredFor = (cool, name, T) => {
   return c && c.T === T ? c : null;
 };
 // T is the install time of the release that produced the flags; `chain` (optional) is the key the cooldown uses, so an answer given for one release of a chain holds for the next.
-export function openFlag({ version, T, chain, check, flags, at = now() } = {}) {
+export function openFlag(args = {}) {
+  try {
+    // The read of the old flag, the merge and the write all run under the flag's lock.
+    return locked(paths().flag, () => openFlagLocked(args));
+  } catch { return null; }
+}
+function openFlagLocked({ version, T, chain, check, flags, at = now() } = {}) {
   try {
     const old = readFlag();
     const cool = (old && old.cooldown) || {};
@@ -286,13 +302,14 @@ export function findHumanRecordNear({ projectsDir, since = 0, near, withinMs = 3
 export function noteShown(sessionId, at = now()) {
   try {
     if (!sessionId) return false;
-    const f = readFlag();
-    if (!flagIsOpen(f) || f.ackedAt) return false;
-    const shownTo = { ...(f.shownTo || {}) };
-    const first = !f.notifiedAt; // the first real showing of this notification starts the hold countdown
-    if (shownTo[sessionId] && !first) return false;
-    if (!shownTo[sessionId]) shownTo[sessionId] = iso(at);
-    return writeJson(paths().flag, { ...f, shownTo, notifiedAt: f.notifiedAt || iso(at) });
+    return !!updateFlag((f) => {
+      if (!flagIsOpen(f) || f.ackedAt) return null; // read inside the lock: an ack that landed first is never reopened
+      const shownTo = { ...(f.shownTo || {}) };
+      const first = !f.notifiedAt; // the first real showing of this notification starts the hold countdown
+      if (shownTo[sessionId] && !first) return null;
+      if (!shownTo[sessionId]) shownTo[sessionId] = iso(at);
+      return { ...f, shownTo, notifiedAt: f.notifiedAt || iso(at) };
+    });
   } catch { return false; }
 }
 
@@ -377,11 +394,18 @@ const operatorVerdict = (f, cause, at) => {
   try { if (f && f.openedAt && !verdictOf(f.openedAt)) appendRow({ at: iso(at), event: 'verdict', episode: f.openedAt, version: f.version ?? null, verdict: 'unknown', cause, by: 'operator' }); } catch { /* never throws */ }
 };
 
-const ackWrite = (f, { session, promptAt, confirmedAt, signal, candidates = [] }) => {
-  const ack = { session, promptAt: iso(promptAt), confirmedAt: iso(confirmedAt), signal, shownAt: (f.shownTo || {})[session] ?? null };
-  const next = { ...f, ackedAt: iso(promptAt), ack, candidates, cooldown: answerLevels(f, promptAt, f.cooldown) };
-  if (!writeJson(paths().flag, next)) return null;
-  operatorVerdict(f, 'ack', confirmedAt);
+// `candidates` is an array or a function of the fresh flag (the list to keep). The flag is re-read under the lock, so a noteShown or a candidate
+// stamp from another process is carried over, and an ack that already landed is not overwritten (the first ack wins).
+const ackWrite = (f0, { session, promptAt, confirmedAt, signal, candidates = [] }) => {
+  let ack = null; let fresh = null;
+  const wrote = updateFlag((f) => {
+    if (!f || f.ackedAt) return null;
+    fresh = f;
+    ack = { session, promptAt: iso(promptAt), confirmedAt: iso(confirmedAt), signal, shownAt: (f.shownTo || {})[session] ?? null };
+    return { ...f, ackedAt: iso(promptAt), ack, candidates: typeof candidates === 'function' ? candidates(f) : candidates, cooldown: answerLevels(f, promptAt, f.cooldown) };
+  });
+  if (!wrote || !ack) return null;
+  operatorVerdict(fresh || f0, 'ack', confirmedAt);
   return ack;
 };
 
@@ -399,13 +423,13 @@ export function noteCandidate({ sessionId, transcriptPath, prompt, payloadOrigin
     const text = String(prompt ?? '').trim();
     const held = isHoldActive();
     const humanPayload = !!(payloadOrigin && payloadOrigin.kind === 'human');
-    const cands = Array.isArray(f.candidates) ? [...f.candidates] : [];
     const rec = { session: sessionId, transcriptPath: transcriptPath || null, at: iso(at), sha: promptSha(text), len: text.length };
+    // The candidate list is extended from the fresh flag under the lock, so a concurrent stamp is kept.
+    const withCand = (c) => (cur) => ({ ...cur, candidates: [...(Array.isArray(cur.candidates) ? cur.candidates : []), c].slice(-20) });
     if (isReopenText(text)) {
       if (!canReopen(f)) return false;
       if (humanPayload) return !!reopenFlag({ at });
-      cands.push({ ...rec, reopen: true });
-      return writeJson(paths().flag, { ...f, candidates: cands.slice(-20) });
+      return !!updateFlag((cur) => (cur ? withCand({ ...rec, reopen: true })(cur) : null));
     }
     let kind = null;
     if (held && isClearText(text)) kind = 'clear';
@@ -415,10 +439,9 @@ export function noteCandidate({ sessionId, transcriptPath, prompt, payloadOrigin
     // A session shown the flag on an earlier turn answers it with any ack phrase; any other session only with an explicit ack (isExplicitAckStart).
     if (!(shown > 0) || !(shown < at)) { if (!(kind === 'ack' && isExplicitAckStart(text))) return false; }
     if (kind === 'ack' && humanPayload) {
-      return !!ackWrite(f, { session: sessionId, promptAt: at, confirmedAt: at, signal: HUMAN_SIGNAL.payload, candidates: held ? cands : [] });
+      return !!ackWrite(f, { session: sessionId, promptAt: at, confirmedAt: at, signal: HUMAN_SIGNAL.payload, candidates: held ? (cur) => [...(Array.isArray(cur.candidates) ? cur.candidates : []), rec] : [] });
     }
-    cands.push({ ...rec, ...(kind === 'clear' ? { clear: true } : {}) });
-    return writeJson(paths().flag, { ...f, candidates: cands.slice(-20) });
+    return !!updateFlag((cur) => (cur ? withCand({ ...rec, ...(kind === 'clear' ? { clear: true } : {}) })(cur) : null));
   } catch { return false; }
 }
 
@@ -445,13 +468,18 @@ export function confirmCandidates({ at = now(), readTail = defaultTail } = {}) {
         // The lift records the sessions to message (clear -> markHoldCleared, owed); the next lead prompt claims them (takeOwedMessages).
         if (c.clear) { const lifted = clear({ by: 'prompt', at }); return { signal: HUMAN_SIGNAL.transcript, cleared: true, heldSessions: lifted.heldSessions }; }
         if (!held) return ackWrite(f0, { session: c.session, promptAt: ct, confirmedAt: at, signal: HUMAN_SIGNAL.transcript });
-        answered = ackWrite(f0, { session: c.session, promptAt: ct, confirmedAt: at, signal: HUMAN_SIGNAL.transcript, candidates: [] });
+        answered = ackWrite(f0, { session: c.session, promptAt: ct, confirmedAt: at, signal: HUMAN_SIGNAL.transcript, candidates: (cur) => (Array.isArray(cur.candidates) ? cur.candidates : []) }); // the pass drops what it settled below
         continue;
       }
       if (at - ct > ttl) appendRow({ at: iso(at), event: 'ack-rejected', session: c.session, reason: 'no human record' });
       else keep.push(c);
     }
-    if (answered || keep.length !== cands.length) { const cur = readFlag() || f0; writeJson(paths().flag, { ...cur, candidates: keep }); }
+    if (answered || keep.length !== cands.length) {
+      // Drop only the candidates this pass settled, from the fresh flag: one stamped by another process since the read stays.
+      const kept = new Set(keep.map(candKey));
+      const dropped = new Set(cands.filter((c) => !kept.has(candKey(c))).map(candKey));
+      updateFlag((cur) => (cur ? { ...cur, candidates: (Array.isArray(cur.candidates) ? cur.candidates : []).filter((c) => !dropped.has(candKey(c))) } : null));
+    }
     return answered;
   } catch { return null; }
 }
@@ -498,14 +526,19 @@ export function dismissFlag({ cause, reason, at = now() } = {}) {
     const r = oneLine(reason);
     if (!r) return { ok: false, message: 'refused: --reason is empty. Give the evidence (status, which workers and events, what in the code or the transcripts shows it).' };
     if (r.length < DISMISS_MIN_REASON) return { ok: false, message: `refused: --reason is ${r.length} characters; at least ${DISMISS_MIN_REASON} are needed. Give the evidence, not a label.` };
-    const f = readFlag();
-    if (!flagIsOpen(f)) return { ok: false, message: 'refused: there is no open flag to dismiss.' };
-    const exempt = (f.flags || []).filter((x) => x && FLOOR_EXEMPT_FLAGS.has(x.name)).map((x) => x.name);
-    if (exempt.length) return { ok: false, message: `refused: ${exempt.join(', ')} holds on one event and is the operator's to settle: push-notify them instead of dismissing it.` };
     const held = isHoldActive();
-    const dismissal = { at: iso(at), by: 'lead', cause: c, reason: r, duringHold: held, prevCooldown: f.cooldown || {}, noticed: {} };
-    const next = { ...f, clearedAt: iso(at), clearedBy: 'dismiss', candidates: [], dismissal, cooldown: answerLevels(f, at, f.cooldown) };
-    if (!writeJson(paths().flag, next)) return { ok: false, message: 'refused: the flag file could not be written.' };
+    // The check and the write run under the flag's lock on a fresh read: an ack or a showing that landed first is carried over.
+    let f = null; let refusal = null;
+    const wrote = updateFlag((cur) => {
+      f = cur;
+      if (!flagIsOpen(f)) { refusal = 'refused: there is no open flag to dismiss.'; return null; }
+      const exempt = (f.flags || []).filter((x) => x && FLOOR_EXEMPT_FLAGS.has(x.name)).map((x) => x.name);
+      if (exempt.length) { refusal = `refused: ${exempt.join(', ')} holds on one event and is the operator's to settle: push-notify them instead of dismissing it.`; return null; }
+      const dismissal = { at: iso(at), by: 'lead', cause: c, reason: r, duringHold: held, prevCooldown: f.cooldown || {}, noticed: {} };
+      return { ...f, clearedAt: iso(at), clearedBy: 'dismiss', candidates: [], dismissal, cooldown: answerLevels(f, at, f.cooldown) };
+    });
+    if (refusal) return { ok: false, message: refusal };
+    if (!wrote) return { ok: false, message: 'refused: the flag file could not be written.' };
     appendRow({ at: iso(at), event: 'dismiss', origin: 'lead', by: 'lead', verdict: 'false', cause: c, reason: r, episode: f.openedAt ?? null, version: f.version ?? null, flags: (f.flags || []).map((x) => ({ name: x.name, value: x.value })), duringHold: held });
     if (held) { try { unlinkSync(paths().scopeNotice); } catch { /* sessions see the hold notice once more, with the finding */ } }
     const line = `- [ ] ${iso(at).slice(0, 10)} agent-companion | DISMISSED release-watch flag ${flagNames(f)} on ${f.version || '?'} (${c}): ${r.replace(/[.\s]+$/, '')}. Reverse: say "reopen flag".`;
@@ -533,10 +566,13 @@ export function recordVerdict({ verdict, cause, at = now() } = {}) {
 // they were before the dismissal, and the hold countdown restarts at its next showing to a lead (notifiedAt null).
 export function reopenFlag({ at = now() } = {}) {
   try {
-    const f = readFlag();
-    if (!canReopen(f)) return null;
-    const next = { ...f, clearedAt: null, clearedBy: null, ackedAt: null, ack: null, notifiedAt: null, shownTo: {}, remindedTo: {}, candidates: (f.candidates || []).filter((c) => !c.reopen), cooldown: f.dismissal.prevCooldown || {}, dismissal: { ...f.dismissal, reopenedAt: iso(at) } };
-    if (!writeJson(paths().flag, next)) return null;
+    let f = null;
+    const next = updateFlag((cur) => {
+      if (!canReopen(cur)) return null;
+      f = cur;
+      return { ...cur, clearedAt: null, clearedBy: null, ackedAt: null, ack: null, notifiedAt: null, shownTo: {}, remindedTo: {}, candidates: (cur.candidates || []).filter((c) => !c.reopen), cooldown: cur.dismissal.prevCooldown || {}, dismissal: { ...cur.dismissal, reopenedAt: iso(at) } };
+    });
+    if (!next) return null;
     appendRow({ at: iso(at), event: 'reopen', episode: f.openedAt ?? null, version: f.version ?? null, by: 'operator' });
     return next;
   } catch { return null; }
@@ -558,7 +594,11 @@ export function confirmReopen({ at = now(), readTail = defaultTail } = {}) {
       if (at - ct > ttl) appendRow({ at: iso(at), event: 'ack-rejected', session: c.session, reason: 'no human record (reopen)' });
       else rest.push(c);
     }
-    if (rest.length !== mine.length) writeJson(paths().flag, { ...f, candidates: [...all.filter((c) => !c.reopen), ...rest] });
+    if (rest.length !== mine.length) {
+      const left = new Set(rest.map(candKey));
+      const dropped = new Set(mine.filter((c) => !left.has(candKey(c))).map(candKey));
+      updateFlag((cur) => (cur ? { ...cur, candidates: (Array.isArray(cur.candidates) ? cur.candidates : []).filter((c) => !dropped.has(candKey(c))) } : null));
+    }
     return null;
   } catch { return null; }
 }
@@ -640,14 +680,16 @@ export function clear({ by = 'operator', at = now() } = {}) {
   const out = { flagCleared: false, holdCleared: false, heldSessions: [] };
   try {
     out.heldSessions = withLocalIds(heldSessions());
-    const f = readFlag();
-    if (f && !f.clearedAt) {
-      if (by === 'operator' || by === 'prompt') operatorVerdict(f, 'clear hold', at); // an operator's clear ends the episode as unknown unless a verdict is there
-      writeJson(paths().flag, { ...f, clearedAt: iso(at), clearedBy: by, cooldown: answerLevels(f, at, f.cooldown) });
-      let back = readFlag();
-      if (!(back && back.clearedAt)) { try { unlinkSync(paths().flag); } catch { /* fail open */ } back = readFlag(); }
-      out.flagCleared = !flagIsOpen(back);
-    }
+    locked(paths().flag, () => { // read, write and read-back under the flag's lock
+      const f = readFlag();
+      if (f && !f.clearedAt) {
+        if (by === 'operator' || by === 'prompt') operatorVerdict(f, 'clear hold', at); // an operator's clear ends the episode as unknown unless a verdict is there
+        writeJson(paths().flag, { ...f, clearedAt: iso(at), clearedBy: by, cooldown: answerLevels(f, at, f.cooldown) });
+        let back = readFlag();
+        if (!(back && back.clearedAt)) { try { unlinkSync(paths().flag); } catch { /* fail open */ } back = readFlag(); }
+        out.flagCleared = !flagIsOpen(back);
+      }
+    });
     const h = readHold();
     if (h && !h.clearedAt) {
       writeJson(paths().hold, { ...h, clearedAt: iso(at), clearedBy: by });
@@ -1234,7 +1276,8 @@ function dismissalNotice(f, sessionId, at, gate = () => true) {
     const noticed = d.noticed || {};
     if (noticed[sessionId]) return null;
     if (!gate()) return null;
-    writeJson(paths().flag, { ...f, dismissal: { ...d, noticed: { ...noticed, [sessionId]: iso(at) } } });
+    // Stamp on a fresh read under the lock: an ack, a reopen or another session's stamp that landed since is kept.
+    updateFlag((cur) => (cur && cur.dismissal && cur.dismissal.at === d.at && !cur.dismissal.reopenedAt ? { ...cur, dismissal: { ...cur.dismissal, noticed: { ...(cur.dismissal.noticed || {}), [sessionId]: iso(at) } } } : null));
     return text;
   } catch { return null; }
 }
