@@ -49,6 +49,8 @@ export function validateAllowDir(value, cwd, home = homedir()) {
   const raw = String(value ?? '').trim();
   if (!raw) return 'an empty directory';
   if (/[*?[{]/.test(raw)) return `${raw}: a directory, not a pattern`;
+  // The SDK joins the allow rules into one comma-separated --allowedTools value, so a comma in a path would split the rule (Claude Code 2.1.333 also refuses some multi-value lists).
+  if (raw.includes(',')) return `${raw}: a directory name with a comma is refused (the SDK joins tool rules with commas)`;
   if (/^(?:\/|~\/?|[A-Za-z]:[\\/]?)$/.test(raw.replace(/\\/g, '/')) || /^(?:\/|~)[\\/]*$/.test(raw)) return `${raw}: /, ~ and a drive root are refused`;
   const n = normPath(raw, cwd, home);
   if (isUnder(normPath('~', '/', home), n)) return `${raw}: /, ~, a drive root and any parent of the home dir are refused`;

@@ -52,7 +52,7 @@ import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { priceUsage } from './pricing.mjs';
-import { stateFile, REVIEWER_SESSION_ENV } from '../../hooks/lib/context.mjs';
+import { opt, stateFile, REVIEWER_SESSION_ENV } from '../../hooks/lib/context.mjs';
 import { withFileLock } from '../../hooks/lib/file-lock.mjs';
 import { loadConfig, resolveKey, record, recordFailure, recordSpend, targetOf, PRIMARY } from './api-credits.mjs';
 import { spawnSyncHidden } from './proc.mjs';
@@ -63,7 +63,20 @@ import {
 } from './api-run.mjs';
 
 export const SDK_PACKAGE = '@anthropic-ai/claude-agent-sdk';
-export const DEFAULT_SDK_VERSION = '0.3.319';
+export const DEFAULT_SDK_VERSION = '0.3.336';
+// Auto-compact window in tokens, set explicitly so a bump never changes it silently (0.3.334 made the binary default near 400K on 1M models, rolling out).
+// `autoCompactWindow` is a settings key in the 0.3.336 types (minimum 100000), passed through the flag settings. 0 = leave the binary default.
+export const DEFAULT_COMPACT_WINDOW = 250000;
+export const MIN_COMPACT_WINDOW = 100000;
+// The api_auto_compact_window option as a safe number: 0 (binary default), or a window of at least MIN_COMPACT_WINDOW; anything else falls back to the default.
+export function compactWindowOption(raw = opt('api_auto_compact_window', DEFAULT_COMPACT_WINDOW)) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_COMPACT_WINDOW;
+  if (n <= 0) return 0;
+  return n >= MIN_COMPACT_WINDOW ? Math.floor(n) : DEFAULT_COMPACT_WINDOW;
+}
+// The flag-settings block both engines pass: the API host pin, plus the compaction window when one is set.
+export const sdkSettings = (compactWindow = DEFAULT_COMPACT_WINDOW) => ({ env: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' }, ...(compactWindow > 0 ? { autoCompactWindow: compactWindow } : {}) });
 export const REQUIRED_KEY_SOURCE = 'ANTHROPIC_API_KEY';
 
 export const SDK_TOOLS = ['Read', 'Grep', 'Glob', 'WebSearch', 'WebFetch'];
@@ -143,7 +156,7 @@ export function pluginIdentity(root = PLUGIN_ROOT) {
 // The SDK query() options for one review. Exported so the tests and the init-message proof use the exact set a review uses.
 export function sdkOptions({
   cwd, modelId, effortOption = null, key, workspace = '', base = process.env, configDir = '', platform = process.platform,
-  system, maxTurns = 30, maxUsd = 0, abortController, pluginRoot = PLUGIN_ROOT, hooks = null,
+  system, maxTurns = 30, maxUsd = 0, abortController, pluginRoot = PLUGIN_ROOT, hooks = null, compactWindow = DEFAULT_COMPACT_WINDOW,
 }) {
   const tools = sdkToolsFor(platform);
   const plugin = pluginIdentity(pluginRoot);
@@ -158,7 +171,7 @@ export function sdkOptions({
     // The spend backstop (maxUsd) is the runner's own check between messages, which keeps a final reply that ends the turn. It is NOT passed as the SDK's
     // maxBudgetUsd: the SDK enforces that after the final reply too and then reports an error, discarding a review that was already paid for.
     // The API host is pinned: a project .claude/settings.json `env` block must not be able to send the review key elsewhere (flag settings beat project settings).
-    settings: { env: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' } }, ...(abortController ? { abortController } : {}),
+    settings: sdkSettings(compactWindow), ...(abortController ? { abortController } : {}),
     // The user's own PreToolUse command hooks as programmatic SDK hooks (scripts/lib/api-sdk-guards.mjs): guards only, no user settings loaded.
     ...(hooks ? { hooks } : {}),
     ...(effortOption ? { effort: effortOption } : {}), // the routed effort: the SDK passes it to the binary as --effort
@@ -177,11 +190,10 @@ export function initProof(msg) {
   };
 }
 // null when the init shows what a review is meant to load; else why not. Checked before the first API call.
-// The binary's own built-in plugins (names cc-plugin-*, no version: agents-md, plugin-authoring as of 0.3.316; privacy joined in 0.3.319, no tool or skill) are loaded in every
-// session, plugin-less and settings-less ones too (measured), and cannot be switched off from the options: they are not counted.
-// Exactly these three, and (when the init reports a source) only from the binary itself (`<name>@builtin`).
-export const BUILTIN_PLUGINS = Object.freeze(['cc-plugin-agents-md', 'cc-plugin-plugin-authoring', 'cc-plugin-privacy']);
-export const isBuiltinPlugin = (p) => !!p && BUILTIN_PLUGINS.includes(String(p.name)) && !p.version && (p.source == null || String(p.source) === `${p.name}@builtin`);
+// The binary's own built-in plugins are loaded in every session, plugin-less and settings-less ones too (measured), and cannot be switched off from the options: they are not counted.
+// Any plugin the init marks built-in is accepted, so a bump that adds some does not abort every review (0.3.316 had two, 0.3.319 three, 0.3.336 ships about twenty).
+// The mark is the init entry's source `<name>@builtin` with no version. Anything else (a version, no source, or a source that is not `<its name>@builtin`) is not built in and still aborts the run.
+export const isBuiltinPlugin = (p) => !!p && !p.version && p.source != null && String(p.source) === `${String(p.name)}@builtin`;
 // This plugin as the run loads it: by name, and (when the init reports a source) as an inline plugin from the path given to the options.
 export const isOwnPlugin = (p, identity) => !!identity && !!p && p.name === identity.name && (p.source == null || /@inline$/.test(String(p.source)));
 export function initMismatch(proof, identity = pluginIdentity()) {
@@ -253,7 +265,7 @@ function usageFromApi(u) {
 export async function runApiSdk({
   prompt, model, effort = null, cwd = process.cwd(), category = 'review', meta = '', system = null,
   maxUsd = DEFAULT_HARD_USD, softUsd = SOFT_USD, maxTurns = 30, requireVerdict = false, reviewId = null,
-  hungMs = HUNG_MS, slowMs = SLOW_REVIEW_MS, logRow = null, sdkVersion = DEFAULT_SDK_VERSION, platform = process.platform,
+  hungMs = HUNG_MS, slowMs = SLOW_REVIEW_MS, logRow = null, sdkVersion = DEFAULT_SDK_VERSION, platform = process.platform, compactWindow = compactWindowOption(),
   cfg = loadConfig(), env = process.env, now = Date.now(),
   sdk = null, load = loadSdk, userGuards = true, userConfigDir = null, target = null,
 }) {
@@ -317,7 +329,7 @@ export async function runApiSdk({
 
     const options = sdkOptions({
       cwd, modelId, effortOption: effort && m.effort ? effort : null, key, workspace: ws, base: env, configDir: configDirOf(sdkVersion), platform,
-      system, maxTurns, maxUsd, abortController: ac,
+      system, maxTurns, maxUsd, abortController: ac, compactWindow,
     });
     // The operator's user-level PreToolUse command hooks, wrapped as SDK hook callbacks (option api_review_user_guards, default on).
     let guards = null;
