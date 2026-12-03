@@ -983,6 +983,31 @@ test('accounts: rebuildHistoryDays leaves a day the saved scan state cannot full
   } finally { fx.cleanup(); }
 }));
 
+test('accounts: rebuildHistoryDays takes the checkup lock: a live holder blocks the rewrite, its own lock is released, lockHeld skips the take', withAccounts(async () => {
+  const { fx } = mk();
+  try {
+    const { SCHEMA, takeLock, dropLock } = await import('../scripts/lib/daily-checkup.mjs');
+    const p = checkupPaths();
+    mkdirSync(dirname(p.state), { recursive: true });
+    writeFileSync(p.state, JSON.stringify({ v: SCHEMA, scanFromMs: T('2026-08-01T00:00:00Z'), lastScanMs: NOW, dataThroughMs: NOW, days: {}, facts: {}, hours: { [T('2026-10-09T10:00:00Z') / 3600000]: [10, 0, 0, 0, 0] } }));
+    writeFileSync(p.history, `${JSON.stringify({ v: 1, day: DAY, units: { total: 99 } })}
+`);
+    const before = readFileSync(p.history, 'utf8');
+    assert.equal(takeLock(), true);
+    const refused = [];
+    assert.deepEqual(rebuildHistoryDays([DAY], { nowT: NOW, refused }), [], 'a held lock: nothing is rewritten');
+    assert.equal(readFileSync(p.history, 'utf8'), before);
+    assert.match(refused[0].why, /lock is held/);
+    assert.ok(existsSync(p.lock), 'the holder lock is left alone');
+    assert.deepEqual(rebuildHistoryDays([DAY], { nowT: NOW, lockHeld: true }), [DAY], 'a caller that holds the lock rebuilds without taking it');
+    assert.ok(existsSync(p.lock), 'and does not release it');
+    dropLock();
+    writeFileSync(p.history, before);
+    assert.deepEqual(rebuildHistoryDays([DAY], { nowT: NOW }), [DAY]);
+    assert.ok(!existsSync(p.lock), 'the lock it took is released');
+  } finally { fx.cleanup(); }
+}));
+
 test('accounts unset: rebuildHistoryDays never touches the history file (--force --day is a no-op for the checkup)', async () => {
   const saved = process.env.CLAUDE_PLUGIN_OPTION_CLAUDE_ACCOUNTS;
   delete process.env.CLAUDE_PLUGIN_OPTION_CLAUDE_ACCOUNTS;

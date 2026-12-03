@@ -988,8 +988,15 @@ export function runCheckup({ root = transcriptsRoot(), nowT = nowMs(), holdMs = 
 // with a week (the main one, or any account's) that starts before the oldest hour the state keeps (the scan prunes hours older than
 // KEEP_DAYS from its last run), since rebuilding it would write zeros or a week missing its early hours.
 // Returns the days rebuilt. Fail-open: [] when there is no state or no history line.
-export function rebuildHistoryDays(days, { nowT = nowMs(), refused = null } = {}) {
+// The rewrite takes the checkup lock (takeLock) so a concurrent daily append cannot be lost between the read and the replace; pass
+// lockHeld: true when the caller already holds it (usage-analysis does). Lock busy: nothing is rewritten and the reason goes to `refused`.
+export function rebuildHistoryDays(days, { nowT = nowMs(), refused = null, lockHeld = false } = {}) {
+  let took = false;
   try {
+    if (!lockHeld) {
+      if (!takeLock(nowT)) { if (Array.isArray(refused)) for (const d of days) refused.push({ day: d, why: 'the checkup lock is held by a running checkup; retry when it finishes' }); return []; }
+      took = true;
+    }
     const { limit, target, accounts, history } = checkupOptions();
     if (!accounts || !accounts.length) return [];
     const p = checkupPaths();
@@ -1014,7 +1021,7 @@ export function rebuildHistoryDays(days, { nowT = nowMs(), refused = null } = {}
     });
     if (done.length) atomicWrite(p.history, lines.join('\n'));
     return done;
-  } catch { return []; }
+  } catch { return []; } finally { if (took) dropLock(); }
 }
 
 // --- Lock, launch ----------------------------------------------------------------------

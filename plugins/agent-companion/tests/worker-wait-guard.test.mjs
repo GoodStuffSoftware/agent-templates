@@ -340,7 +340,24 @@ test('stamp: the write is atomic (it goes through a temp file renamed over the s
   } finally { if (prev === undefined) delete process.env.CLAUDE_PLUGIN_DATA; else process.env.CLAUDE_PLUGIN_DATA = prev; cleanup(); }
 });
 
-// Both hooks, one call with no tool_use_id, 0.5 s after the previous wait, poll-guard first.
+// Both hooks, one call carrying a tool_use_id (the hooks docs list it for PreToolUse), 0.5 s after the previous wait, poll-guard first.
+test('rewrite: a repeat with a tool_use_id 0.5 s after the previous wait gets the same answer from both hooks (poll-guard first)', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const id = 'g-id';
+    const p = (c) => payload({ agent_id: id, tool_use_id: 'call-' + c, tool_input: { command: 'sleep 30' } });
+    const e = (x) => ({ CLAUDE_PLUGIN_DATA: join(dir, '.claude', 'plugins', 'data', 'agent-companion-x'), ...REWRITE, ...x });
+    both(dir, p(1), { ...at(0), ...REWRITE });
+    const half = { AGENT_COMPANION_FAKE_NOW: new Date(T0 + 500).toISOString() };
+    const poll = runHook('hooks/poll-guard.mjs', p(2), { env: e(half) });
+    const tail = runHook('hooks/bash-tail.mjs', p(2), { env: e(half) });
+    const rewritten = tail.json?.hookSpecificOutput?.updatedInput?.run_in_background === true;
+    const denied = decisionOf(poll) === 'deny';
+    assert.equal(denied, !rewritten, 'one hook refuses exactly when the other does not rewrite');
+  } finally { cleanup(); }
+});
+
+// Fallback (no tool_use_id on the payload), 0.5 s after the previous wait, poll-guard first.
 test('rewrite: an id-less repeat 0.5 s after the previous wait gets the same answer from both hooks (poll-guard first)', { todo: 'known limit: without a tool_use_id a stamp written 0.5 s earlier cannot be told from the stamp of this call (hook start skew), so poll-guard refuses while bash-tail rewrites' }, () => {
   const { dir, cleanup } = makeFixture();
   try {
