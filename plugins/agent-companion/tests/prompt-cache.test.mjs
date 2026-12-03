@@ -1,6 +1,7 @@
 // The prompt-cache bridge (item 28): the hooks module hooks/prompt-cache-probe.mjs against a fake engine, and
 // the reader hooks/lib/prompt-cache.mjs. Synthetic fixtures only.
 
+import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
