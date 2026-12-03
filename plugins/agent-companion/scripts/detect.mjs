@@ -50,7 +50,7 @@ import { checkRepoCiStatus, githubOwnerRepoFromUrl, repoCacheKey } from './lib/c
 import { STREAK_FILE, attendedCoverage } from '../hooks/lib/delegation.mjs';
 import { collect as collectCopies, staleBeyondGrace, STALE_GRACE_MS, strayCopies, STRAY_RULE } from './version.mjs';
 import {
-  desktopRoots, newestDesktopBuild, buildMtimeMs, scanMarkers, teamEvidence, versionKey as teammatesKey, decide as decideTeammates,
+  resolveDesktopBuild, buildMtimeMs, scanMarkers, teamEvidence, versionKey as teammatesKey, decide as decideTeammates,
 } from './lib/teammates-watch.mjs';
 
 // The operator's raw OS handle(s), for scrubbing signal text.
@@ -184,18 +184,68 @@ const originUrlHere = () => {
 // --- 1. Harness version ------------------------------------------------
 // The highest-value check. A renamed matcher or a new hook event does not
 // error — the guards just stop firing, silently.
+// Two version sources: the CLI on PATH (`claude --version`) and the Claude Code
+// build the desktop app bundles (what desktop sessions run). A change in either
+// raises ONE harness_version_changed naming each source. The first sighting of
+// the desktop version is silent. A harness build does not change what a model
+// alias resolves to, so a version change raises no model_benchmark_suggested.
+// AGENT_COMPANION_FAKE_CLI_VERSION replaces the `claude --version` output (tests).
+const bareVersion = (s) => String(s || '').replace(/\s*\(Claude Code\)\s*$/, '');
+let cliVersionNow = null;
 try {
-  const v = execSyncHidden('claude --version', { encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  const v = process.env.AGENT_COMPANION_FAKE_CLI_VERSION
+    || execSyncHidden('claude --version', { encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   next.version = v;
-  if (baseline.version && baseline.version !== v) {
-    sig('harness_version_changed', `${baseline.version} -> ${v}`,
-      'harness-surface-diff + guardrail-canary');
-    suggestModelBenchmark(`Claude Code version changed (${baseline.version} -> ${v})`);
-  }
+  cliVersionNow = v;
 } catch {
   next.version = baseline.version ?? null;
   sig('harness_version_unreadable', 'could not run `claude --version`', 'manual-check');
 }
+// The cloud run has no desktop app: skip the read entirely.
+const desktopBuild = process.env.CLAUDE_CODE_REMOTE_SESSION_ID ? null : resolveDesktopBuild();
+next.desktopVersion = desktopBuild?.version ?? baseline.desktopVersion ?? null;
+next.desktopVersionSource = desktopBuild?.source ?? baseline.desktopVersionSource ?? null;
+{
+  const cliChanged = cliVersionNow !== null && !!baseline.version && baseline.version !== cliVersionNow;
+  const deskChanged = !!desktopBuild && !!baseline.desktopVersion && baseline.desktopVersion !== desktopBuild.version;
+  if (cliChanged || deskChanged) {
+    const cliText = cliChanged
+      ? `CLI on PATH ${bareVersion(baseline.version)} -> ${bareVersion(cliVersionNow)}`
+      : `CLI on PATH unchanged (${bareVersion(next.version)})`;
+    const deskText = deskChanged
+      ? `desktop app bundle ${baseline.desktopVersion} -> ${desktopBuild.version} (what desktop sessions run)`
+      : `desktop app bundle unchanged (${next.desktopVersion ?? 'not seen'})`;
+    sig('harness_version_changed', deskChanged ? `${deskText}; ${cliText}` : `${cliText}; ${deskText}`,
+      'harness-surface-diff + guardrail-canary');
+  }
+}
+
+// --- 1a. Host-version gates ---------------------------------------------
+// config/host-version-gates.json lists decisions that wait until EVERY host
+// (the CLI and the desktop bundle) runs at least `minVersion`. When the lowest
+// known version reaches it, raise one info finding per gate, once; the ids
+// already raised are kept in baseline.hostVersionGatesRaised. An unknown
+// desktop version (no app, or the cloud run) raises nothing.
+try {
+  const cliV = parseSemver(next.version);
+  const deskV = parseSemver(next.desktopVersion);
+  if (cliV && deskV) {
+    const lowest = semverBelow(cliV, deskV) ? cliV : deskV;
+    const lowestHost = lowest === cliV ? 'CLI' : 'desktop app bundle';
+    const gates = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'config', 'host-version-gates.json'), 'utf8'));
+    if (!Array.isArray(gates)) throw new Error('host-version-gates.json must be a list');
+    const raised = Array.isArray(baseline.hostVersionGatesRaised) ? [...baseline.hostVersionGatesRaised] : [];
+    for (const g of gates) {
+      const min = parseSemver(g && g.minVersion);
+      if (!g || !g.id || !min || raised.includes(g.id) || semverBelow(lowest, min)) continue;
+      sig('host_version_gate_reached',
+        `gate "${g.id}": every host is at Claude Code ${g.minVersion} or newer (lowest: ${lowest.join('.')}, the ${lowestHost}). ${g.note || ''}`.trim(),
+        'manual-check', 'info');
+      raised.push(g.id);
+    }
+    next.hostVersionGatesRaised = raised;
+  }
+} catch { /* gate config unreadable: not a signal */ }
 
 // --- 1b. Alias-resolution version floor ---------------------------------
 // config/model-tiers.json's `aliasResolution.minClaudeCodeVersion` records
@@ -216,13 +266,15 @@ try {
   const cfg = modelTiers();
   const floor = cfg.aliasResolution?.minClaudeCodeVersion;
   const floorParsed = parseSemver(floor);
-  const running = parseSemver(next.version);
-  if (floor && floorParsed && running && semverBelow(running, floorParsed)) {
-    sig('alias_resolution_below_version_floor',
-      `running Claude Code ${next.version} is below the ${floor} floor config/model-tiers.json's alias facts assume — ` +
-      (cfg.aliasResolution.note || 'aliases (e.g. `opus`) may still resolve to an OLDER model than the routing table claims'),
-      'routing-review');
-    suggestModelBenchmark(`running Claude Code ${next.version} is below the alias-resolution floor ${floor}`);
+  for (const [label, ver] of [['CLI', next.version], ['desktop app bundle', next.desktopVersion]]) {
+    const running = parseSemver(ver);
+    if (floor && floorParsed && running && semverBelow(running, floorParsed)) {
+      sig('alias_resolution_below_version_floor',
+        `running Claude Code ${ver} (${label}) is below the ${floor} floor config/model-tiers.json's alias facts assume — ` +
+        (cfg.aliasResolution.note || 'aliases (e.g. `opus`) may still resolve to an OLDER model than the routing table claims'),
+        'routing-review');
+      suggestModelBenchmark(`running Claude Code ${ver} (${label}) is below the alias-resolution floor ${floor}`);
+    }
   }
   // floor present but running version unreadable this run: section 1 above
   // already raised harness_version_unreadable — nothing further to add here.
@@ -239,7 +291,7 @@ try {
 // a change hint (they exist while teammates do not work). All logic and the
 // evidence rule are in scripts/lib/teammates-watch.mjs.
 try {
-  const build = newestDesktopBuild(desktopRoots());
+  const build = process.env.CLAUDE_CODE_REMOTE_SESSION_ID ? null : resolveDesktopBuild();
   const key = teammatesKey({ cli: next.version, desktop: build && build.version });
   const prevTm = baseline.teammates;
   const needScan = !prevTm || prevTm.versionKey !== key || !prevTm.markers;
@@ -266,7 +318,11 @@ try {
 if (opt('release_watch', true) && !suppressedKinds.has('cli_release_available')) {
   try {
     const rw = await runReleaseWatch({
-      installed: process.env.AGENT_COMPANION_RELEASE_WATCH_INSTALLED || next.version,
+      // the newer of the CLI and the desktop bundle: a release already running in the app is not "available"
+      installed: process.env.AGENT_COMPANION_RELEASE_WATCH_INSTALLED || (() => {
+        const c = parseSemver(next.version); const d = parseSemver(next.desktopVersion);
+        return c && d && semverBelow(c, d) ? next.desktopVersion : next.version;
+      })(),
       stateFilePath: stateFile('release-watch.json'),
       detailsFilePath: stateFile('cli-release-details.md'),
       claudeDirPath: claudeDir(),

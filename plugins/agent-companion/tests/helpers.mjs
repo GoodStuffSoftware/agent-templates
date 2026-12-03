@@ -129,6 +129,8 @@ export function childEnv(env = {}) {
   // off: a suite run from a desktop session must not decide that for every test.
   delete base.CLAUDE_CODE_ENTRYPOINT;
   delete base.CLAUDE_CODE_EXECPATH;
+  // No desktop app builds unless a test points at some: detect.mjs reads the desktop-bundled version too.
+  base.AGENT_COMPANION_CLAUDE_CODE_DIRS = '';
   // A cloud session sets CLAUDE_CODE_REMOTE=true, which switches the resource gate and the machine-local
   // session lines off: a suite run from one must not do that to every test (tests set it when they mean it).
   delete base.CLAUDE_CODE_REMOTE;

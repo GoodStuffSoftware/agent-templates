@@ -30,6 +30,7 @@
 import { readdirSync, readFileSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
 import { homedir } from 'node:os';
+import { cliVersionFromPath } from '../../hooks/lib/harness-bg.mjs';
 
 // The last day a desktop session created a teammate (21 desktop team sessions,
 // 2026-05-31 to 2026-06-21). Evidence older than this proves nothing about a
@@ -68,7 +69,7 @@ export function desktopRoots(env = process.env) {
 }
 
 // The newest desktop-bundled build: { version, binary } or null. Never throws.
-export function newestDesktopBuild(roots = desktopRoots()) {
+export function newestDesktopBuild(roots = desktopRoots(), { requireVerified = false } = {}) {
   let best = null;
   for (const root of roots) {
     let versions;
@@ -78,6 +79,11 @@ export function newestDesktopBuild(roots = desktopRoots()) {
       let hashes;
       try { hashes = readdirSync(join(root, v)); } catch { continue; }
       for (const h of hashes) {
+        if (requireVerified) {
+          let ok = false;
+          try { ok = statSync(join(root, v, h, '.verified')).isFile(); } catch { /* no marker */ }
+          if (!ok) continue;
+        }
         for (const exe of ['claude.exe', 'claude']) {
           const binary = join(root, v, h, exe);
           try {
@@ -89,6 +95,26 @@ export function newestDesktopBuild(roots = desktopRoots()) {
     }
   }
   return best;
+}
+
+// The Claude Code build the desktop app runs: { version, binary, source } or null.
+// execpath: this process is a desktop session (CLAUDE_CODE_ENTRYPOINT starts with
+// claude-desktop) and CLAUDE_CODE_EXECPATH sits under claude-code/<x.y.z>/.
+// folder: the newest build with a .verified marker (highest semver, complete
+// builds only); with no verified build anywhere, the newest unverified one.
+// Never throws.
+export function resolveDesktopBuild({ env = process.env, roots } = {}) {
+  try {
+    const exe = env.CLAUDE_CODE_EXECPATH;
+    if (String(env.CLAUDE_CODE_ENTRYPOINT || '').startsWith('claude-desktop') && exe) {
+      const parts = String(exe).split(/[\\/]+/);
+      const i = parts.findIndex((p, k) => k > 0 && parts[k - 1] === 'claude-code' && /^\d+\.\d+\.\d+$/.test(p));
+      if (i > 0 && cliVersionFromPath(exe)) return { version: parts[i], binary: exe, source: 'execpath' };
+    }
+    const r = roots || desktopRoots(env);
+    const b = newestDesktopBuild(r, { requireVerified: true }) || newestDesktopBuild(r);
+    return b ? { version: b.version, binary: b.binary, source: 'folder' } : null;
+  } catch { return null; }
 }
 
 // Occurrences of each marker string in a (large) binary, read in chunks with

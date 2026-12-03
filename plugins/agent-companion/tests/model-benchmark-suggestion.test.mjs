@@ -1,6 +1,6 @@
 // detect.mjs suggests the model-benchmark skill on three conditions: a new
-// model alias in the routing table's lineup, an alias-floor/harness-version
-// drift signal, or a routing trial past its reviewBy. Advisory only — the
+// model alias in the routing table's lineup, an alias-floor drift signal, or
+// a routing trial past its reviewBy. A harness version change does not. Advisory only — the
 // scout never runs the benchmark itself (real model calls, real plan
 // usage). See scripts/detect.mjs's suggestModelBenchmark().
 import test from 'node:test';
@@ -87,15 +87,13 @@ test('routing_trial_review_due also fires the benchmark suggestion (reuses the e
   } finally { cleanup(); }
 });
 
-test('harness_version_changed also fires the benchmark suggestion', () => {
+test('harness_version_changed raises NO benchmark suggestion (a harness build does not move what an alias resolves to)', () => {
   const { dir, cleanup } = makeFixture();
   try {
-    writeBaseline({ version: 'v-definitely-not-the-real-one' });
-    const res = runScript('scripts/detect.mjs', [], { cwd: dir });
+    writeBaseline({ version: '2.1.1 (Claude Code)' });
+    const res = runScript('scripts/detect.mjs', [], { cwd: dir, env: { AGENT_COMPANION_FAKE_CLI_VERSION: '2.1.999 (Claude Code)' } });
     assert.equal(res.status, 0, res.stderr);
-    const versionSig = res.json.signals.find((s) => s.kind === 'harness_version_changed');
-    if (!versionSig) return; // `claude --version` unreadable in this environment: nothing to assert
-    const benchSig = res.json.signals.find((s) => s.kind === 'model_benchmark_suggested' && s.detail.includes('version changed'));
-    assert.ok(benchSig, `expected a benchmark suggestion alongside harness_version_changed; got: ${JSON.stringify(res.json.signals)}`);
+    assert.ok(res.json.signals.find((s) => s.kind === 'harness_version_changed'), JSON.stringify(res.json.signals));
+    assert.equal(res.json.signals.find((s) => s.kind === 'model_benchmark_suggested' && s.detail.includes('version changed')), undefined);
   } finally { cleanup(); }
 });

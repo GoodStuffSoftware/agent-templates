@@ -298,7 +298,8 @@ Not a summary, not a confirmation. Silence is the success case. (A STEP 2.7 find
 
 | Signal | Do |
 |---|---|
-| `harness_version_changed` | run the canary (below) and report the version delta; matchers may have been renamed |
+| `harness_version_changed` | run the canary (below) and report the version delta; the detail names the source that moved (CLI on PATH or the desktop app bundle), and the canary runs for either; matchers may have been renamed |
+| `host_version_gate_reached` | info: every host (the CLI and the desktop bundle) reached the Claude Code version a pending decision waits for (`config/host-version-gates.json`); quote the gate and its note once, no other action |
 | `new_agent_type` | report the type; enforcement fails open on it and is quietly narrower than intended |
 | `zero_denials` | run the canary — zero across real spawn activity means guards may have stopped matching, not that behaviour is perfect |
 | `model_retirement_approaching` | report which alias, in how many days, and which routing rows depend on it; recommend a replacement decision. The date is a "no sooner than" date: the table falls back to the replacement only when `tiers.<alias>.retired` is `true`, which the operator sets after confirming the alias no longer resolves |
