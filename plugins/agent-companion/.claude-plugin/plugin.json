@@ -894,6 +894,12 @@
       "description": "How long one idle stretch is kept warm: pings are 55 minutes apart, so the default 180 allows 3 (55, 110 and 165 minutes). A new background spawn starts the count over. Past the cap the cache is let go, because a gap that long is cheaper to rebuild once than to ping through. Below 55, or 0, turns keep-warm off.",
       "default": 180
     },
+    "keep_warm_engine_cache": {
+      "type": "boolean",
+      "title": "Keep-warm from the engine's prompt-cache state",
+      "description": "Time keep-warm from Claude Code's own prompt-cache state (2.1.333+, function hooks on): no wakeup on a 5-minute cache, the first wakeup timed from the reported expiry, each ping logged as early, on time or late (prompt-cache-keep-warm.jsonl in the plugin state root; miss causes in prompt-cache-misses.jsonl). Off, or the state unavailable, stale or from another session = the fixed 55-minute timer. Default on: chosen on a Windows desktop session, Claude Code 2.1.33x, 1-hour caches; the 15-minute early line and the 2-hour staleness limit are local choices.",
+      "default": true
+    },
     "scope_tripwire": {
       "type": "boolean",
       "title": "New-file tripwire",
