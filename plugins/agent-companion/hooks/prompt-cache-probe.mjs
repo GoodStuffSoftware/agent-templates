@@ -59,9 +59,16 @@ async function stateRoot($) {
 }
 
 async function sessionId($) {
-  const i = await $.session.info();
-  const id = i && typeof i === 'object' ? (i.id ?? i.sessionId ?? i.session_id) : null;
-  return typeof id === 'string' && id ? id : null;
+  try {
+    const id = await $.session.id();
+    if (typeof id === 'string' && id) return id;
+  } catch {}
+  try {
+    const i = await $.session.info();
+    const tp = i && typeof i === 'object' ? i.transcriptPath : null;
+    const base = typeof tp === 'string' ? tp.split(/[\\/]/).pop().replace(/\.jsonl$/, '') : '';
+    return base || null;
+  } catch { return null; }
 }
 
 function record($, state, e) {

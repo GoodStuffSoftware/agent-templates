@@ -448,6 +448,20 @@ describe('keep-warm with the engine cache state (item 28)', () => {
     } finally { fx.cleanup(); }
   });
 
+  test('the 5m skipped flag is cleared on disk when the next spawn reads a 1h cache', () => {
+    const fx = makeFixture();
+    try {
+      bridge(fx, { ttl: '5m', expiresAt: Date.now() + 200_000 });
+      startWorker('a1');
+      run('tick', bgSpawn());
+      const f = join(fx.stateDir, 'state', 'keep-warm', `${SID}.json`);
+      assert.equal(JSON.parse(readFileSync(f, 'utf8')).skipped, '5m');
+      bridge(fx, { ttl: '1h' });
+      run('tick', bgSpawn());
+      assert.ok(!JSON.parse(readFileSync(f, 'utf8')).skipped);
+    } finally { fx.cleanup(); }
+  });
+
   test('expiry 30 min out: the arm line says 25 min', () => {
     const fx = makeFixture();
     try {

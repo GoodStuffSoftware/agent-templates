@@ -148,6 +148,7 @@ export function keepWarmToolNote(p, { now = Date.now(), maxMinutes = KEEP_WARM_M
     const st = readState(p.session_id);
     // A new spawn is real activity: the idle stretch (and its ping cap) starts over.
     const next = { ...st, pings: 0 };
+    if (st.skipped && !(cs && cs.ttl === '5m')) next.skipped = null; // the 5m flag never outlives a non-5m reading
     const pending = Number(st.dueAt) > now;
     writeState(p.session_id, next);
     if (pending) return null;
@@ -158,7 +159,6 @@ export function keepWarmToolNote(p, { now = Date.now(), maxMinutes = KEEP_WARM_M
       recordKeepWarm(p.session_id, 'skip-5m', { src: 'engine', ttl: cs.ttl, msLeft: cs.msLeft, recacheTokens: cs.recacheTokens }, { now });
       return SKIP_5M_TEXT;
     }
-    if (st.skipped) next.skipped = null;
     // 0.31.36: told only on the 0-to-N helpers transition. Another helper already running means the lead has
     // been told, but only when the state says so (toldAt within one wakeup delay): a parallel batch whose starts
     // all land before the first tick has every helper "running", and its first tick must still be the one that

@@ -16,13 +16,14 @@ const MODULE_PATH = join(HERE, '..', 'hooks', 'prompt-cache-probe.mjs');
 const ROOT = '/state/ac';
 const PC = { isWarm: true, expiresAt: 1_700_003_600_000, ttl: '1h', recacheTokens: 80000 };
 
-function fakeEngine({ sid = 'sess-1', infoThrows = false, writeThrows = false, clockThrows = false, usagePc } = {}) {
+function fakeEngine({ sid = 'sess-1', infoThrows = false, writeThrows = false, clockThrows = false, idMissing = false, usagePc } = {}) {
   const files = new Map();
   const $ = {
     env: { get: async (n) => (n === 'AGENT_COMPANION_STATE_DIR' ? ROOT : undefined) },
     clock: { now: async () => { if (clockThrows) throw new Error('clock'); return 1_700_000_000_000; } },
     session: {
-      info: async () => { if (infoThrows) throw new Error('info'); return sid ? { id: sid } : {}; },
+      id: async () => { if (infoThrows) throw new Error('id'); if (idMissing) throw new Error('no session.id'); return sid ?? ''; },
+      info: async () => { if (infoThrows) throw new Error('info'); return sid ? { transcriptPath: `/t/proj/${sid}.jsonl` } : {}; },
       usage: async () => ({ promptCache: usagePc }),
     },
     fs: {
@@ -77,6 +78,12 @@ test('next is called exactly once even when write, info or clock throws', async 
     assert.deepEqual(r, { ok: { promptCache: PC } });
     assert.equal(t.nexted(), 1, JSON.stringify(opts));
   }
+});
+
+test('the id falls back to the transcript file name when session.id is unavailable', async () => {
+  const t = fakeEngine({ idMissing: true });
+  await t.fire({ promptCache: PC });
+  assert.ok(t.files.has(`${ROOT}/prompt-cache-sess-1.json`));
 });
 
 test('no session id gives no file', async () => {
