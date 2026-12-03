@@ -35,7 +35,9 @@ try {
   const sid = String(p.session_id ?? '').replace(/[^\w-]/g, '_').slice(0, 80) || 'nosession';
   const agentId = p.agent_id ? String(p.agent_id) : null;
   const now = Date.now();
-  const cooldownMs = Math.max(0, Number(opt('mcp_failure_cooldown_min', 30)) || 30) * 60000;
+  const cdRaw = opt('mcp_failure_cooldown_min', 30);
+  const cdMin = cdRaw === '' || cdRaw == null ? NaN : Number(cdRaw);
+  const cooldownMs = (Number.isFinite(cdMin) && cdMin >= 0 ? cdMin : 30) * 60000; // 0 = no cooldown (the hour cap still holds)
   let told = false;
   let text = '';
   if (cls === 'connection') {
@@ -46,10 +48,23 @@ try {
     const lock = join(dir, `${sid}.${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
     if (takeLock(lock, now, cooldownMs)) {
       const file = join(dir, `${sid}.json`);
+      // The per-agent hour list is shared across servers: read-modify-write it under one short lock.
+      const slock = `${file}.lock`;
+      let held = false;
+      for (let i = 0; i < 20 && !held; i += 1) {
+        try { writeFileSync(slock, String(now), { flag: 'wx' }); held = true; } catch (e) {
+          if (e?.code !== 'EEXIST') break;
+          try { if (Date.now() - statSync(slock).mtimeMs > 2000) unlinkSync(slock); } catch { /* gone */ }
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+        }
+      }
       let state = {};
-      try { state = JSON.parse(readFileSync(file, 'utf8')); } catch { /* first failure */ }
-      const d = decide({ state, key, agentKey: agentId || 'main', nowMs: now, cooldownMs, hourCap: 3 });
-      writeTextAtomic(file, JSON.stringify(d.state));
+      let d;
+      try {
+        try { state = JSON.parse(readFileSync(file, 'utf8')); } catch { /* first failure */ }
+        d = decide({ state, key, agentKey: agentId || 'main', nowMs: now, cooldownMs, hourCap: 3 });
+        writeTextAtomic(file, JSON.stringify(d.state));
+      } finally { if (held) { try { unlinkSync(slock); } catch { /* ignore */ } } }
       if (d.tell) {
         let hints = DEFAULT_EXTRA_HINTS;
         const raw = String(opt('mcp_failure_extra_hints', '') ?? '').trim();

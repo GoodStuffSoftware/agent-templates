@@ -38,6 +38,17 @@ test('classifier table', () => {
   assert.equal(c('claude-in-chrome', 'Claude in Chrome is not connected'), 'silent-ignored');
 });
 
+test('classifier: status codes count only in an HTTP or transport context', () => {
+  const c = (error) => classify(fail('srv', error));
+  assert.equal(c('row 503 not found'), 'other');
+  assert.equal(c('expected 504 items, got 3'), 'other');
+  assert.equal(c('page 530 of 900 is empty'), 'other');
+  assert.equal(c('HTTP 530'), 'connection');
+  assert.equal(c('request failed with status 503'), 'connection');
+  assert.equal(c('Error POSTing to endpoint: Error 1033: Cloudflare Tunnel error, status 530'), 'connection');
+  assert.equal(c('Error POSTing to https://x.example/rpc: 530'), 'connection');
+});
+
 test('serverOf and displayName', () => {
   assert.equal(serverOf({ tool_name: 'mcp__plugin_acme_bus__send', mcp_server: { name: 'zed' } }), 'zed');
   assert.equal(serverOf({ tool_name: 'mcp__plugin_acme_bus__send' }), 'plugin_acme_bus');
@@ -77,6 +88,17 @@ test('after the cooldown it tells again', () => {
     assert.notEqual(ctx(run(fx, fail('srv-a', E502), env)), '');
     const t = Date.now(); while (Date.now() - t < 80) { /* wait past 6 ms */ }
     assert.notEqual(ctx(run(fx, fail('srv-a', E502), env)), '');
+  } finally { fx.cleanup(); }
+});
+
+test('cooldown 0 means no cooldown (the hour cap still holds)', () => {
+  const fx = makeFixture();
+  try {
+    const env = { CLAUDE_PLUGIN_OPTION_MCP_FAILURE_COOLDOWN_MIN: '0' };
+    assert.notEqual(ctx(run(fx, fail('srv-z', E502), env)), '');
+    assert.notEqual(ctx(run(fx, fail('srv-z', E502), env)), '');
+    assert.notEqual(ctx(run(fx, fail('srv-z', E502), env)), '');
+    assert.equal(ctx(run(fx, fail('srv-z', E502), env)), '', 'the fourth in the hour is capped');
   } finally { fx.cleanup(); }
 });
 

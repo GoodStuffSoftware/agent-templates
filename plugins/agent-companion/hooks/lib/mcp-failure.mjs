@@ -7,7 +7,7 @@ export const DEFAULT_IGNORE = ['ccd_*', 'claude-in-chrome', 'Claude_in_Chrome', 
 export const DEFAULT_EXTRA_HINTS = {};
 
 const AUTH_RE = /needs?[_ ]?auth|authenticat|unauthori[sz]ed|\b401\b|\b403\b|oauth|\/mcp\b|sign[- ]?in|token (has )?expired|invalid[_ ]token/i;
-const CONNECTION_RE = /not connected|connection (closed|refused|reset|lost)|CONNECTION_CLOSED|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|socket hang up|Error POSTing to endpoint|Streamable HTTP error|SSE (error|stream disconnected)|transport (closed|error)|server (isn'?t|is not) responding|server (disconnected|not running|unavailable)|failed to connect|MCP error -3200[01]|\b(502|503|504|521|522|523|530)\b|Bad gateway|Service Unavailable|Cloudflare Tunnel error/i;
+const CONNECTION_RE = /not connected|connection (closed|refused|reset|lost)|CONNECTION_CLOSED|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|socket hang up|Error POSTing to endpoint|Streamable HTTP error|SSE (error|stream disconnected)|transport (closed|error)|server (isn'?t|is not) responding|server (disconnected|not running|unavailable)|failed to connect|MCP error -3200[01]|\b(?:HTTP\/?[\d.]*|status(?: code)?|code|error)\s*[:=]?\s*(?:502|503|504|521|522|523|530)\b|\b(?:502|503|504|521|522|523|530)\s+(?:Bad gateway|Service Unavailable|Gateway Time-?out)|Error POSTing[^\n]{0,200}?\b(?:502|503|504|521|522|523|530)\b|Bad gateway|Service Unavailable|Cloudflare Tunnel error/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // The server name: the payload's mcp_server.name, else the middle of mcp__<server>__<tool>.

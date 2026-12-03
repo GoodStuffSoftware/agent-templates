@@ -123,7 +123,7 @@
     "mcp_failure_cooldown_min": {
       "type": "number",
       "title": "MCP failure hint cooldown (minutes)",
-      "description": "Minutes to stay silent about the same server for the same agent after one MCP failure hint.",
+      "description": "Minutes to stay silent about the same server for the same agent after one MCP failure hint. 0 means no cooldown (the 3-an-hour cap still applies).",
       "default": 30
     },
     "mcp_failure_ignore_servers": {
