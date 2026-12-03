@@ -134,6 +134,9 @@ export const SANDBOX_DIR = sandbox;
 process.env.AGENT_COMPANION_HOME_OVERRIDE = sandbox;
 process.env.AGENT_COMPANION_STATE_DIR = join(sandbox, '.claude', 'agent-companion');
 process.env.AGENT_COMPANION_DESKTOP_DIR = join(sandbox, 'desktop');
+// The desktop session store (hooks/lib/release-watch-state.mjs desktopStoreDir) otherwise resolves to the real %APPDATA%/Claude/claude-code-sessions,
+// which every hold-notice hook call walks; a test that means a store sets its own AGENT_COMPANION_DESKTOP_SESSIONS_DIR.
+process.env.AGENT_COMPANION_DESKTOP_SESSIONS_DIR = join(sandbox, 'desktop-sessions');
 delete process.env.CLAUDE_PLUGIN_DATA;
 // A suite run by an SDK reviewer inherits its marker (AC_REVIEWER_SESSION, hooks/lib/context.mjs), which would silence the lead-only hooks under test.
 // A test that means a reviewer session sets it in the `env` of its own hook call.
