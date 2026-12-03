@@ -593,7 +593,12 @@ try {
 // haiku rung but whose effective model was something else (a lead model change, a pinned project
 // agent, an inherited model). spawns.jsonl carries no plan units per row, so the count and the
 // top agent types are what is reported. Fail open.
-function haikuFitLeak(rows, nowT) {
+// Fires at haiku_fit_leak_min_count or more leaks (shipped default 3).
+function haikuLeakMin() {
+  const n = Number(opt('haiku_fit_leak_min_count', 3));
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 3;
+}
+function haikuFitLeak(rows, nowT, minCount = 3) {
   const since = nowT - 7 * 86400000;
   const leaked = rows.filter((s) => {
     if (!s || typeof s !== 'object') return false;
@@ -603,9 +608,11 @@ function haikuFitLeak(rows, nowT) {
     // A grid row records a weight the lead declared, not a routing decision: its haiku
     // expectation is not a route the lead then left, so it is not a leak.
     if (s.route_layer === 'grid') return false;
+    // The brief stated its rung (`Rung: <why>`) and the guard honoured it: a choice, not a leak.
+    if (s.rung_override === true) return false;
     return !/haiku/i.test(String(s.model || ''));
   });
-  if (!leaked.length) return null;
+  if (leaked.length < minCount) return null;
   const by = new Map();
   for (const s of leaked) {
     const k = String(s.subagent_type || s.spawned_by_agent_type || '(unknown)').slice(0, 60);
@@ -620,7 +627,7 @@ function haikuFitLeak(rows, nowT) {
   return { count: leaked.length, top };
 }
 try {
-  const leak = haikuFitLeak(spawns, nowDate().getTime());
+  const leak = haikuFitLeak(spawns, nowDate().getTime(), haikuLeakMin());
   if (leak) {
     sig('haiku_fit_leak',
       `${leak.count} spawn(s) in 7 days routed to haiku ran on another model; top agent types: ${leak.top.join('; ')}. Plan units per spawn are not in spawns.jsonl; fix pinned agents (add effort: medium, drop the sonnet pin) or the lead model choice`,

@@ -350,9 +350,15 @@
     },
     "api_sdk_version": {
       "type": "string",
-      "title": "API reviews: pinned Agent SDK version",
-      "description": "The @anthropic-ai/claude-agent-sdk version the sdk engine installs on demand into <state dir>/sdk/<version>/ (a plain x.y.z version).",
-      "default": "0.3.319"
+      "title": "API reviews and workers: pinned Agent SDK version",
+      "description": "The @anthropic-ai/claude-agent-sdk version the sdk review engine and the API workers install on demand into <state dir>/sdk/<version>/ (a plain x.y.z version).",
+      "default": "0.3.336"
+    },
+    "api_auto_compact_window": {
+      "type": "number",
+      "title": "API reviews and workers: auto-compact window (tokens)",
+      "description": "Passed to the Agent SDK run as the autoCompactWindow setting, so a version bump does not change when a run compacts its conversation. At least 100000; 0 leaves the binary's own default (about 400K on 1M-context models from Claude Code 2.1.334).",
+      "default": 250000
     },
     "api_review_user_guards": {
       "type": "boolean",
@@ -437,6 +443,12 @@
       "title": "Main-branch CI status signal",
       "description": "Suggestion-only: detects when a repo's default branch has a red (failure/cancelled/timed_out) latest completed workflow run via `gh`, and surfaces it — as a `main_ci_red` signal in the daily scout, and as a cheap SessionStart note (read from a 10-minute cache only; never a network call from SessionStart itself) when the current project's cached status is red. Never re-runs, cancels, or fixes anything. Silent when `gh` is missing, unauthenticated, or offline. Scope: the current project's own repo, plus any repo already confirmed public by the publication-leak sweep (see `publication_leak_sweep`) — never a repo of unknown or private visibility beyond the current project itself.",
       "default": true
+    },
+    "haiku_fit_leak_min_count": {
+      "type": "number",
+      "title": "Haiku fit leak threshold (spawns in 7 days)",
+      "description": "The daily scout raises `haiku_fit_leak` when at least this many spawns in the last 7 days were routed to a haiku rung but ran on another model. Shipped default 3 (one operator's choice, 2026-12: a single leak in a week was noise there). A value that is not a number of 1 or more falls back to 3.",
+      "default": 3
     },
     "compact_window_drift_pct": {
       "type": "number",

@@ -61,7 +61,7 @@ export async function autofillAndModelNotes({
   // Read without loading the module: the file is absent until a rewrite happens.
   try {
     const all = readJson(stateFile('ladder-rewrites.json'), null);
-    if (all && all[sid]) rewriteState = (await rewriteModule()).rewriteState(sid);
+    if (all && all[sid]) rewriteState = (await rewriteModule()).rewriteState(sid, Date.now(), loadedAtMs);
   } catch { rewriteState = null; }
   if (fitOn && trulyInherited && route?.model && opt('fit_autofill', true) && !isLadderSpawn && !writerPartial && !pinned) {
     model = route.model;
@@ -93,7 +93,7 @@ export async function autofillAndModelNotes({
             ? 'the fit_autofill_ladder option is off'
             : ignored
               ? `an earlier rewrite in this session ran as "${ignored.ranAs}" instead of "${ignored.wanted}", so the ` +
-                'harness did not honour it; rewriting is off for the rest of this session'
+                'harness did not honour it; rewriting is off for the rest of this session (6 hours at most; a plugin reload clears it)'
               : pick.why;
         // A browser brief points at the browser variant on the routed model,
         // not the plain rung (which has no browser).

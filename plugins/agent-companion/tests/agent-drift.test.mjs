@@ -152,3 +152,50 @@ test('scout: project_agent_drift fires for a listed project with drift, silent w
     assert.match(s.detail, /1 below/);
   } finally { fx.cleanup(); }
 });
+
+// --- adopted routing-profile rows -------------------------------------------------
+const DAY = (d) => new Date(Date.now() + d * 86400000).toISOString().slice(0, 10);
+function writeProfile(fx, type, model, effort) {
+  mkdirSync(join(fx.stateDir, 'config'), { recursive: true });
+  writeFileSync(join(fx.stateDir, 'config', 'routing-profile.json'), JSON.stringify({
+    schema: 'agent-companion/routing-profile', schemaVersion: 1, revision: 3,
+    basedOn: { tableVersion: 7, tableUpdated: '2026-09-23' }, objective: 'api-cost', planUsageMultipliers: null,
+    types: {}, rows: { [type]: { state: 'trial', model, effort, cacheTtl: null, source: 'operator-observed', since: DAY(-1), reviewBy: DAY(80), waivesFloor: null, note: null, provenance: null } },
+  }));
+}
+
+test('adopted profile row: an agent matching the profile but not the shipped default is info, not drift', () => {
+  const fx = makeFixture();
+  try {
+    const shipped = route('explore');
+    const alt = shipped.model === 'sonnet' ? 'haiku' : 'sonnet';
+    writeProfile(fx, 'explore', alt, 'medium');
+    const eff = resolveRoute({ type: 'explore' });
+    assert.equal(eff.model, alt, 'the profile row is the effective route');
+    agent(fx.dir, 'prof', { model: eff.model, effort: eff.effort, routingType: 'explore' });
+    const d = projectAgentDrift(fx.dir);
+    assert.equal(d.agents[0].verdict, 'profile-match');
+    const f = driftFindings(d);
+    assert.ok(f.some((x) => x.startsWith('info:') && /matches your routing profile.*differs from shipped default/.test(x)));
+    assert.ok(!f.some((x) => !x.startsWith('info:')), 'no drift finding');
+  } finally { fx.cleanup(); }
+});
+
+test('adopted profile row: an agent on the shipped default still matches', () => {
+  const fx = makeFixture();
+  try {
+    const shipped = route('explore');
+    writeProfile(fx, 'explore', shipped.model === 'sonnet' ? 'haiku' : 'sonnet', 'medium');
+    agent(fx.dir, 'ship', { model: shipped.model, effort: shipped.effort, routingType: 'explore' });
+    assert.equal(projectAgentDrift(fx.dir).agents[0].verdict, 'match');
+  } finally { fx.cleanup(); }
+});
+
+test('adopted profile row: an agent matching neither is still drift', () => {
+  const fx = makeFixture();
+  try {
+    writeProfile(fx, 'explore', 'haiku', 'medium');
+    agent(fx.dir, 'off', { model: 'opus', effort: 'max', routingType: 'explore' });
+    assert.equal(projectAgentDrift(fx.dir).agents[0].verdict, 'above');
+  } finally { fx.cleanup(); }
+});

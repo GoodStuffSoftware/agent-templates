@@ -10,6 +10,7 @@ import { DEFAULT_SHARES, CATEGORIES } from '../scripts/lib/api-credits.mjs';
 import { priceUsage } from '../scripts/lib/pricing.mjs';
 import { normPath } from '../scripts/lib/api-worker-paths.mjs';
 import { runWorker, envDumpReason, gitDenyReason, makeGuardHooks, workerOptions, workerEnv, cliCredits, main, WORKER_TOOLS, DEFAULT_MAX_USD } from '../scripts/api-worker.mjs';
+import { DEFAULT_SDK_VERSION } from '../scripts/lib/api-sdk-run.mjs';
 
 const CFG = { budget: 200, cycleDay: 1, shares: { ...DEFAULT_SHARES }, keySource: 'env:AC_API_KEY', reviewRatio: 0.5, itemEstimate: 2 };
 const KEY = 'sk-ant-api03-SENTINEL-worker-do-not-leak-0123456789';
@@ -680,6 +681,7 @@ import { validateAllowDir } from '../scripts/lib/api-worker-paths.mjs';
 test('allow dirs: a parent of the home dir is refused; plan mode denies credential-like names everywhere', async () => {
   for (const d of [dirname(homedir()), '~/..']) assert.ok(validateAllowDir(d, tmpdir()), d);
   assert.equal(validateAllowDir(join(homedir(), '.claude', 'x'), tmpdir()), null);
+  assert.match(validateAllowDir(join(tmpdir(), 'a,b'), tmpdir()), /comma/, 'a comma would split the SDK allowedTools value');
   const cb = makeGuardHooks({ authOk: true, denied: [], cwd: join(tmpdir(), 'ac-wt'), mode: 'plan', planFile: join(tmpdir(), 'ac-wt', 'plan.md') }).PreToolUse[0].hooks[0];
   for (const [tool, input] of [['Read', { file_path: '.env' }], ['Read', { file_path: 'cfg/server.pem' }], ['Read', { file_path: 'a/my-token.txt' }], ['Glob', { pattern: '**/.env*' }]]) assert.equal(await isDeny(cb, tool, input), true, tool + JSON.stringify(input));
   assert.equal(await isDeny(cb, 'Read', { file_path: 'src/a.mjs' }), false);
@@ -817,4 +819,25 @@ test('signal handlers are removed when sdk.query throws synchronously', async ()
   const r = await run(sdk, { credits: spendCredits() });
   assert.notEqual(r.status, 'done'); // no init message arrived, so the run is refused (fail closed)
   assert.deepEqual(['SIGINT', 'SIGTERM', 'SIGHUP'].map((s) => process.listenerCount(s)), before, 'no stale handler');
+});
+
+test('workers: api_sdk_version reaches load({version}); the compaction window is in workerOptions and the run', async () => {
+  const KEYNAME = 'CLAUDE_PLUGIN_OPTION_API_SDK_VERSION';
+  const saved = process.env[KEYNAME];
+  try {
+    const seen = [];
+    const sdk = fakeSdk([init(), result()]);
+    const load = async (a) => { seen.push(a.version); return sdk; };
+    await runWorker({ prompt: 'x', cfg: CFG, env: ENV, load, credits: fakeCredits(), configDir: '' });
+    assert.deepEqual(seen, [DEFAULT_SDK_VERSION], 'default pin');
+    assert.equal(sdk.calls[0].options.settings.autoCompactWindow, 250000);
+    process.env[KEYNAME] = '1.2.3';
+    const sdk2 = fakeSdk([init(), result()]);
+    await runWorker({ prompt: 'x', cfg: CFG, env: ENV, load: async (a) => { seen.push(a.version); return sdk2; }, credits: fakeCredits(), configDir: '', compactWindow: 0 });
+    assert.equal(seen[1], '1.2.3', 'the option is honoured');
+    assert.ok(!('autoCompactWindow' in sdk2.calls[0].options.settings), 'window 0 is omitted');
+  } finally { if (saved === undefined) delete process.env[KEYNAME]; else process.env[KEYNAME] = saved; }
+  const o = workerOptions({ cwd: '.', modelId: 'm', key: KEY, workspace: WS, maxUsd: 1, maxTurns: 5 });
+  assert.equal(o.settings.autoCompactWindow, 250000);
+  assert.ok(!('autoCompactWindow' in workerOptions({ cwd: '.', modelId: 'm', key: KEY, workspace: WS, maxUsd: 1, maxTurns: 5, compactWindow: 0 }).settings));
 });

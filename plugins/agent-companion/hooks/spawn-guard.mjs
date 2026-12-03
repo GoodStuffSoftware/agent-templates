@@ -139,6 +139,7 @@ try {
     fit, fitBeforeFix, parityNote, parityInheritedEffort, writerEffortNote, srCfg, writerBelowCallerNote,
   } = fitAndParityOut;
   ({ updatedInput, ladderRewrite, def, model, spawnAlias, isPremiumForSpawn } = fitAndParityOut);
+  const { fitRoute, lookupRouted } = fitAndParityOut;
   const projectRouteAndSelfReviewOut = projectRouteAndSelfReview({
     pin, fromDef, spawnAlias, route, parityYardstick, declaredType, decls, model, updatedInput, input,
     typeIsParity, srCfg, brief, ladderRewrite, def, pinned, consequenceWasDeclared, declaredConsequence,
@@ -164,7 +165,7 @@ try {
     parityFloorLabel, routed, writer, writerInferred, selfReviewSpawn, reviewBySubagent, selfReviewExpected,
     selfReviewInjected, pinned, pin, pinModelOverridden, callerRow, callerDeclaredType, consequenceFromCaller,
     memoryFacts, silentFixes, fitBeforeFix, gate1Mode, gate1Applicable, gate1Exempt, gate1Action, gate2Fired,
-    gate3Fired, gate4Applicable, gate4Action,
+    gate3Fired, gate4Applicable, gate4Action, fitRoute, lookupRouted,
   });
   hardDenials({
     gate1Action, p, input, typeRequiredMissing, typeRequiredMode, subagentCaller, inheritBlock, callerAlias,

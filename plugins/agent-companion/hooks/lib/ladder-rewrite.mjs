@@ -50,6 +50,13 @@ import { withStateLock, premiumAgentType, PREMIUM_PENDING_MS } from './premium-w
 
 export const REWRITE_FILE = 'ladder-rewrites.json';
 const KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+// How long an "ignored" mark (a rewrite the harness ran as the original type) suppresses
+// rewriting. Shipped default 6 hours, a judgement call (no measurement): the mark is a
+// circuit breaker, and one that never closed kept a long session unrewritten for a month
+// (an over-provisioned rung ran unfixed, 2026-11). After the wait the next spawn tries a
+// rewrite again (half-open); if the harness ignores that one too, the mark is set afresh.
+// A plugin reload (a new loadedAt for the session) clears it at once.
+export const IGNORED_TTL_MS = 6 * 60 * 60 * 1000;
 const STARTED_MAX = 500; // agent_ids kept per session; the start log covers the rest
 
 // Has this agent_id already started in this session, per the start log?
@@ -84,7 +91,8 @@ function load(f, now) {
     out[sid] = {
       armedAt: typeof s.armedAt === 'number' ? s.armedAt : null,
       pending,
-      ignored: s.ignored && typeof s.ignored === 'object' ? s.ignored : null,
+      ignored: s.ignored && typeof s.ignored === 'object'
+        && !(typeof s.ignored.at === 'number' && now - s.ignored.at > IGNORED_TTL_MS) ? s.ignored : null,
       started: Array.isArray(s.started) ? s.started.filter((x) => typeof x === 'string').slice(-STARTED_MAX) : [],
       touched: s.touched,
     };
@@ -92,11 +100,16 @@ function load(f, now) {
   return out;
 }
 
-// Guard side, cheap and lock-free: the session's recorded state, or null.
-export function rewriteState(sid, now = Date.now()) {
+// Guard side, cheap and lock-free: the session's recorded state, or null. `loadedAtMs` is
+// when this session last loaded the plugins: an "ignored" mark from before it is dropped
+// (a reload is a new process, so the old verdict on the harness no longer applies).
+export function rewriteState(sid, now = Date.now(), loadedAtMs = null) {
   try {
     const all = load(stateFile(REWRITE_FILE), now);
-    return all[String(sid)] || null;
+    const s = all[String(sid)] || null;
+    if (s && s.ignored && Number.isFinite(loadedAtMs) && loadedAtMs > 0
+      && !(typeof s.ignored.at === 'number' && s.ignored.at >= loadedAtMs)) return { ...s, ignored: null };
+    return s;
   } catch {
     return null;
   }
