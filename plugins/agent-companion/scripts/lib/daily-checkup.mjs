@@ -21,7 +21,7 @@
 //   scripts/lib/pricing.mjs. The plan WEIGHT of every model comes from one place,
 //   config/plan-weights.json (shipped plus the per-user file), through modelWeight()
 //   in hooks/lib/plan-allowance.mjs, like the allowance note and the session notice:
-//   Sonnet 1, Opus 1.38, Haiku 0.5, Fable 2.75 as shipped; a model that matches no
+//   Sonnet 1, Opus 1.36, Haiku 0.5, Fable 2.75 as shipped; a model that matches no
 //   family counts as Opus, as the study did. 100% = the weekly limit option (default: 100 x units per 1% in plan-weights.json, 2860 units).
 //
 // --- Incremental scan ------------------------------------------------------------

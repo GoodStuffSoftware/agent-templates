@@ -85,8 +85,8 @@ test('the shipped weights file carries every figure with its date, source and st
   for (const [name, v] of [['unitsPerPercent', w.unitsPerPercent], ['cacheReadFactor', w.cacheReadFactor], ...Object.entries(w.models).map(([a, m]) => [a, m])]) {
     assert.ok(v.date && v.source && v.status, `${name} has date, source and status`);
   }
-  assert.equal(w.models.opus.weight, 1.38);
-  assert.deepEqual(w.models.opus.interval, [1.26, 1.51]);
+  assert.equal(w.models.opus.weight, 1.36);
+  assert.deepEqual(w.models.opus.interval, [1.31, 1.41]);
   assert.equal(w.models.opus.status, 'measured');
   assert.equal(w.models.haiku.weight, 0.5);
   assert.equal(w.models.haiku.status, 'assumed');
@@ -109,7 +109,7 @@ test('conversion: tokens to plan units, weighted per model', () => {
   // (1000 in + 10000 cw5 x 1.25 + 100000 cr x 0.1 + 100 out x 5) = 24000 token-equivalents x $2/M = 0.048 units
   const u = { input: 1000, output: 100, cacheRead: 100000, cacheWrite: 10000, cacheWrite5m: 10000, cacheWrite1h: 0 };
   near(requestUnits(u, 'claude-sonnet-5-5'), 0.048);
-  near(requestUnits(u, 'claude-opus-5-5'), 0.048 * 1.38);
+  near(requestUnits(u, 'claude-opus-5-5'), 0.048 * 1.36);
   near(requestUnits(u, 'claude-haiku-5-5'), 0.048 * 0.5);
   near(requestUnits(u, 'claude-fable-5-1'), 0.048 * 2.75);
   // a 1-hour cache write counts 2x, not 1.25x
@@ -127,10 +127,10 @@ test('calls per allowance: the median call per model and effort', () => {
   near(perCallPct('sonnet', 'medium').pct, 0.00090);
   near(perCallPct('sonnet', 'high').pct, 0.00115);
   near(perCallPct('sonnet', 'xhigh').pct, 0.00129);
-  // opus cells were computed at weight 1.5 and rescale to the current 1.38
-  near(perCallPct('opus', 'medium').pct, 0.00169 * 1.38 / 1.5);
-  near(perCallPct('opus', 'high').pct, 0.00181 * 1.38 / 1.5);
-  near(perCallPct('opus', 'xhigh').pct, 0.00228 * 1.38 / 1.5);
+  // opus cells were computed at weight 1.5 and rescale to the current 1.36
+  near(perCallPct('opus', 'medium').pct, 0.00169 * 1.36 / 1.5);
+  near(perCallPct('opus', 'high').pct, 0.00181 * 1.36 / 1.5);
+  near(perCallPct('opus', 'xhigh').pct, 0.00228 * 1.36 / 1.5);
   near(perCallPct('haiku', 'medium').pct, 0.00054);
   near(perCallPct('fable', 'high').pct, 0.01107 * 2.75 / 5);
   // measured cells are not flagged; a missing cell falls back to the nearest effort and says estimated
@@ -344,7 +344,7 @@ test('self-check: counts only its own transcript and its own subagents, not a pa
     layout(fx, [
       // A: the asker, 2 Sonnet requests (one written as two lines: counted once) and a 3% allowance
       { id: 'agent-A', text: user('BUDGET: 3%\nwork') + turn('a1', 'claude-sonnet-5-5', ONE) + turn('a1', 'claude-sonnet-5-5', ONE) + turn('a2', 'claude-sonnet-5-5', ONE) },
-      // C: a subagent A spawned (parentAgentId A), 1 Opus request: 0.2 x 1.38 units
+      // C: a subagent A spawned (parentAgentId A), 1 Opus request: 0.2 x 1.36 units
       { id: 'agent-C', parent: 'agent-A', text: user('sub') + turn('c1', 'claude-opus-5-5', ONE) },
       // D: a grandchild (C spawned it), 1 Sonnet request
       { id: 'agent-D', parent: 'agent-C', text: user('subsub') + turn('d1', 'claude-sonnet-5-5', ONE) },
@@ -355,14 +355,14 @@ test('self-check: counts only its own transcript and its own subagents, not a pa
     ]);
     const r = check(fx, 'agent-A');
     assert.equal(r.status, 0, r.stderr);
-    const units = 2 * UNITS_ONE_SONNET + UNITS_ONE_SONNET * 1.38 + UNITS_ONE_SONNET; // A (2) + C (opus) + D
+    const units = 2 * UNITS_ONE_SONNET + UNITS_ONE_SONNET * 1.36 + UNITS_ONE_SONNET; // A (2) + C (opus) + D
     const pct = units / 28.6;
     assert.match(r.stdout, new RegExp(`^Spent ${f(pct)}% of the weekly limit \\(${f(units)} units\\) = ${f(pct / 3 * 100)}% of your 3% allowance\\.`));
     assert.match(r.stdout, /Own: 2 calls, 0\.014%\. Subagents \(2\): 2 calls, 0\.017%\./);
-    assert.match(r.stdout, /opus 1\.38 \(measured\)/);
+    assert.match(r.stdout, /opus 1.36 \(measured\)/);
     // B alone: 50 Opus requests + its child E, and its own 9% allowance
     const rb = check(fx, 'agent-B');
-    const ub = 50 * UNITS_ONE_SONNET * 1.38 + UNITS_ONE_SONNET;
+    const ub = 50 * UNITS_ONE_SONNET * 1.36 + UNITS_ONE_SONNET;
     assert.match(rb.stdout, new RegExp(`of your 9% allowance`));
     assert.match(rb.stdout, new RegExp(`\\(${f(ub)} units\\)`));
   } finally { fx.cleanup(); }

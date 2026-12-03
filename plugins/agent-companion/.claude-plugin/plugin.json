@@ -438,6 +438,12 @@
       "description": "Suggestion-only: detects when a repo's default branch has a red (failure/cancelled/timed_out) latest completed workflow run via `gh`, and surfaces it — as a `main_ci_red` signal in the daily scout, and as a cheap SessionStart note (read from a 10-minute cache only; never a network call from SessionStart itself) when the current project's cached status is red. Never re-runs, cancels, or fixes anything. Silent when `gh` is missing, unauthenticated, or offline. Scope: the current project's own repo, plus any repo already confirmed public by the publication-leak sweep (see `publication_leak_sweep`) — never a repo of unknown or private visibility beyond the current project itself.",
       "default": true
     },
+    "haiku_fit_leak_min_count": {
+      "type": "number",
+      "title": "Haiku fit leak threshold (spawns in 7 days)",
+      "description": "The daily scout raises `haiku_fit_leak` when at least this many spawns in the last 7 days were routed to a haiku rung but ran on another model. Shipped default 3 (one operator's choice, 2026-12: a single leak in a week was noise there). A value that is not a number of 1 or more falls back to 3.",
+      "default": 3
+    },
     "compact_window_drift_pct": {
       "type": "number",
       "title": "Auto-compact window drift threshold (%)",

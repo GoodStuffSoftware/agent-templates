@@ -51,7 +51,7 @@ test('no leaks: no signal', () => {
 test('fails open on rows with no model, no fit_expected, or junk', () => {
   const { dir, cleanup } = makeFixture();
   try {
-    const res = run(dir, [{ at: ago(1) }, { at: 'junk', fit_expected: 'haiku/low' }, row({ model: undefined })]);
+    const res = run(dir, [{ at: ago(1) }, { at: 'junk', fit_expected: 'haiku/low' }, row({ model: undefined }), row({}), row({})]);
     assert.equal(kind(res).length, 1, 'a missing model counts as not haiku; the junk-dated row is skipped');
   } finally { cleanup(); }
 });
@@ -59,6 +59,22 @@ test('fails open on rows with no model, no fit_expected, or junk', () => {
 test('scout_suppress drops the signal', () => {
   const { dir, cleanup } = makeFixture();
   try {
-    assert.equal(kind(run(dir, [row({})], { CLAUDE_PLUGIN_OPTION_SCOUT_SUPPRESS: 'haiku_fit_leak' })).length, 0);
+    assert.equal(kind(run(dir, [row({}), row({}), row({})], { CLAUDE_PLUGIN_OPTION_SCOUT_SUPPRESS: 'haiku_fit_leak' })).length, 0);
+  } finally { cleanup(); }
+});
+
+test('threshold: 2 leaks in 7 days stay quiet, 3 fire (shipped default 3)', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    assert.equal(kind(run(dir, [row({}), row({})])).length, 0);
+    assert.equal(kind(run(dir, [row({}), row({}), row({})])).length, 1);
+  } finally { cleanup(); }
+});
+
+test('threshold is configurable: haiku_fit_leak_min_count=1 fires on one leak; junk falls back to 3', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    assert.equal(kind(run(dir, [row({})], { CLAUDE_PLUGIN_OPTION_HAIKU_FIT_LEAK_MIN_COUNT: '1' })).length, 1);
+    assert.equal(kind(run(dir, [row({}), row({})], { CLAUDE_PLUGIN_OPTION_HAIKU_FIT_LEAK_MIN_COUNT: 'abc' })).length, 0);
   } finally { cleanup(); }
 });
