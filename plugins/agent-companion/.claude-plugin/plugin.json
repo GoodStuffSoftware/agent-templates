@@ -350,9 +350,15 @@
     },
     "api_sdk_version": {
       "type": "string",
-      "title": "API reviews: pinned Agent SDK version",
-      "description": "The @anthropic-ai/claude-agent-sdk version the sdk engine installs on demand into <state dir>/sdk/<version>/ (a plain x.y.z version).",
-      "default": "0.3.319"
+      "title": "API reviews and workers: pinned Agent SDK version",
+      "description": "The @anthropic-ai/claude-agent-sdk version the sdk review engine and the API workers install on demand into <state dir>/sdk/<version>/ (a plain x.y.z version).",
+      "default": "0.3.336"
+    },
+    "api_auto_compact_window": {
+      "type": "number",
+      "title": "API reviews and workers: auto-compact window (tokens)",
+      "description": "Passed to the Agent SDK run as the autoCompactWindow setting, so a version bump does not change when a run compacts its conversation. At least 100000; 0 leaves the binary's own default (about 400K on 1M-context models from Claude Code 2.1.334).",
+      "default": 250000
     },
     "api_review_user_guards": {
       "type": "boolean",
