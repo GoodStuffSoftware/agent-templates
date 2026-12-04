@@ -2,6 +2,12 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.31.88 — 2026-12-03
+
+- **Cloud test runs: gate and rules (hooks/lib/cloud-runners.mjs, hooks/lib/rules.mjs).** New gate `cloud-test-runners`: open when the private registry `config/cloud-test-runners.json` parses and lists at least one trigger; a missing, empty or corrupt file closes it. Two new built-in standing rules behind it: `cloud-test-lead` (session start, lead: how to handle a worker's `CLOUD-TEST:` line) and `cloud-test-worker` (spawn scope, a brief that runs tests or a full regression test: when the worker needs the full test it commits, pushes, sends the lead `CLOUD-TEST: <branch> <sha40> [suite]` and waits; the runner commits its result onto the tested branch). Sixteen built-in rules.
+- **`CLOUD-TEST:` is a coordinator message tag (hooks/lib/coordinator-gate.mjs).** The coordinator message gate now accepts seven tags; a child session's `CLOUD-TEST:` request to its lead is no longer denied as untagged.
+- **Resource queue hint (scripts/ci-budget.mjs; option `cloud_test_hint_min`, default 10, 0 = off).** A job that has waited this many minutes in the queue, in a repo with a registered cloud runner, gets one line per wait suggesting the same flow (commit, push, `CLOUD-TEST: <branch> <sha40>` to the lead). No registry file: no git call.
+
 ## 0.31.87 — 2026-12-03
 
 - **Opus plan weight 1.36, haiku fit leak threshold 3 (config, scripts/detect.mjs; option `haiku_fit_leak_min_count`).** The shipped Opus plan weight is 1.36 (95% interval 1.31-1.41, fit of 2026-11-30), labelled with its environment and date. `haiku_fit_leak` now fires at 3 or more leaks in 7 days; the threshold is the new option `haiku_fit_leak_min_count` (shipped default 3).

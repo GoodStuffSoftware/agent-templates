@@ -82,6 +82,7 @@ import {
   PROG_DEFAULTS, progFile, readProg, writeProg, procIo, makeProgressTracker, stuckOf,
 } from './lib/live-capacity.mjs';
 import { opt } from '../hooks/lib/context.mjs';
+import { cloudQueueHint } from '../hooks/lib/cloud-runners.mjs';
 import { join, basename, dirname, resolve } from 'node:path';
 import {
   tmpdir, availableParallelism, cpus, constants as osConstants, getPriority, setPriority, freemem, totalmem,
@@ -2070,6 +2071,8 @@ export async function acquireResources(opts = {}) {
   const unregister = register(ctx, dropTicket);
   let lastAnnounce = -Infinity; let lastPos = -1; let announced = false;
   let exclusiveLogged = false;
+  // cloud_test_hint_min: one line per wait, once the queue has held this job that long (0 = off).
+  const hintMs = Math.max(0, Number(opt('cloud_test_hint_min', 10)) || 0) * 60_000; let hinted = false;
   let excluded = 0; let lastTick = begin; let lastPolicy = false; // time held or passed over does not count toward the bounded wait
   try {
     for (;;) {
@@ -2152,6 +2155,11 @@ export async function acquireResources(opts = {}) {
         if (exclusiveWait) exclusiveLogged = true;
         lastPos = pos; lastAnnounce = ctx.now(); announced = true;
         ctx.log(`resource-queue: waiting, position ${pos + 1} of ${state.tickets.length || 1} (needs ${wantsText(req)}): ${exclusiveWait}${reasons.map((r) => r.text).join('; ')}`);
+      }
+      if (hintMs > 0 && !hinted && waited >= hintMs) {
+        hinted = true; // decided once: no registry means no git call, now or on a later poll
+        const hint = cloudQueueHint(ctx.worktree, waited);
+        if (hint) ctx.log(hint);
       }
       await ctx.delay(ctx.pollMs);
     }
