@@ -104,9 +104,9 @@ test('confirmFlags: 2 of the last 3 checks, the since-install window, the exempt
   assert.equal(W.confirmFlags({ flags: [{ name: 'b' }], prior, cumulative: [] })[0].confirmed, false);
   // an unconfirmed flag is not holdable; a confirmed one is, and so is one written before 0.31.84 (no field)
   const row = { n: 100, events: 20 };
-  assert.equal(S.holdableFlags([{ name: 'a', ...row, confirmed: false }]).length, 0);
-  assert.equal(S.holdableFlags([{ name: 'a', ...row, confirmed: true }]).length, 1);
-  assert.equal(S.holdableFlags([{ name: 'a', ...row }]).length, 1);
+  assert.equal(S.holdableFlags([{ name: 'partial-share', ...row, confirmed: false }]).length, 0);
+  assert.equal(S.holdableFlags([{ name: 'partial-share', ...row, confirmed: true }]).length, 1);
+  assert.equal(S.holdableFlags([{ name: 'partial-share', ...row }]).length, 1);
 });
 
 // ---------- the replay ----------
