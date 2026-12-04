@@ -1073,7 +1073,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
   if (inst && !(rs && rs.releases.some((r) => r.T === inst.T))) pending = { version: inst.version, T: iso(inst.T), armBy: iso(Math.floor(Math.max(at, inst.T) / 600e3) * 600e3 + 600e3) }; const flag = S.readFlag(); const hold = S.readHold();
   const rows = rs ? checkRows(rs.baseAnchor) : [];
   const standing = S.readJson(S.paths().standing);
-  if (json) return JSON.stringify({ run: rs, checks: rows.slice(-20), flag: S.flagIsOpen(flag) ? flag : null, dismissal: flag && flag.dismissal ? flag.dismissal : null, episodes: S.episodes(), episodesWithoutVerdict: S.episodes().filter((e) => !e.verdict).length, hold: hold && !hold.clearedAt ? hold : null, standing: standing || null, pending }, null, 1);
+  if (json) return JSON.stringify({ run: rs, checks: rows.slice(-20), flag: S.flagIsOpen(flag) ? flag : null, dismissal: flag && flag.dismissal ? flag.dismissal : null, episodes: S.episodes(), episodesWithoutVerdict: S.episodes().filter((e) => !e.verdict).length, hold: hold && !hold.clearedAt && S.isOwnHold(hold) ? hold : null, standing: standing || null, pending }, null, 1);
   const lines = [];
   if (pending) lines.push(`release ${pending.version || '?'} installed ${pending.T}: not armed yet; the 10-minute job arms it by ${hhmm(Date.parse(pending.armBy))}`);
   if (!rs) lines.push('no watch armed (no tick has seen an install yet)');
@@ -1121,8 +1121,8 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
     for (const e of (all ? eps : eps.slice(-5))) lines.push(`  episode ${e.episode} ${e.version || '?'} ${e.flags.map((x) => `${x.name}=${x.value}`).join(', ') || '-'}: ${e.verdict ? `verdict ${e.verdict.verdict.toUpperCase()}${e.verdict.cause ? ` (${e.verdict.cause})` : ''} by ${e.verdict.by || '?'}` : 'NO VERDICT yet'}`);
     lines.push(`episodes ${eps.length}: false ${n('false')}, real ${n('real')}, unknown ${n('unknown')}, without a verdict ${none}${none ? ' (a lead records one with: release-watch.mjs verdict --real|--false --cause "<text>")' : ''}`);
   }
-  lines.push(hold && !hold.clearedAt ? `HOLD since ${hold.since}: ${hold.reason}` : 'hold: none');
-  if (hold && !hold.clearedAt && flag && flag.clearedBy === 'v2-migration') lines.push('the hold stays for the operator: its flag was closed as superseded by v2 evidence rules, and a hold is never lifted by the migration (run: release-watch.mjs clear)');
+  lines.push(hold && !hold.clearedAt ? (S.isOwnHold(hold) ? `HOLD since ${hold.since}: ${hold.reason}` : `ignored hold file not written by the release-watch check${hold.reason ? ': ' + hold.reason : ''}`) : 'hold: none');
+  if (hold && !hold.clearedAt && S.isOwnHold(hold) && flag && flag.clearedBy === 'v2-migration') lines.push('the hold stays for the operator: its flag was closed as superseded by v2 evidence rules, and a hold is never lifted by the migration (run: release-watch.mjs clear)');
   if (standing && standing.verdict) lines.push(`standing: ${standing.at || ''} ${standing.verdict} ${(standing.findings || []).map((x) => (typeof x === 'string' ? x : x.detail || x.name)).join('; ')}`.trim());
   return lines.join('\n');
 }

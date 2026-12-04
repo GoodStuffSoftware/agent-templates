@@ -15,7 +15,7 @@ import { evaluate } from '../scripts/release-watch.mjs';
 
 const holdFile = () => join(process.env.AGENT_COMPANION_STATE_DIR, 'state', 'release-hold.json');
 const putHold = (obj) => { mkdirSync(join(process.env.AGENT_COMPANION_STATE_DIR, 'state'), { recursive: true }); writeFileSync(holdFile(), typeof obj === 'string' ? obj : JSON.stringify(obj)); };
-const HOLD = { since: '2026-03-01T12:00:00.000Z', version: '9.9.9', reason: 'test', flags: [{ name: 'guard:demo/deny' }], workers: 'handoff', clearedAt: null };
+const HOLD = { since: '2026-03-01T12:00:00.000Z', version: '9.9.9', reason: 'test', flags: [{ name: 'guard:demo/deny' }], workers: 'handoff', clearedAt: null, writtenBy: 'release-watch' };
 const reason = (r) => r.json?.hookSpecificOutput?.permissionDecisionReason || '';
 
 // These tests cover the all-calls hold; since 0.31.75 that is release_watch_hold_scope=all (the default scope is releases).
@@ -751,4 +751,58 @@ test('hook: an ack typed during a hold answers the flag and the hold stays; "cle
   assert.match(ctxOf(a), /"clear hold" is still needed/);
   promptHook('lead-h', 'clear hold. what next', { origin: { kind: 'human' } });
   assert.equal(existsSync(holdFile()), false);
+}));
+
+// ---- 0.31.89: only the check's own holds count; usage-cost flags never hold
+test('inert hold file: a hand-written record (with or without scope) is no hold and blocks nothing', () => withFx(() => {
+  for (const rec of [{ at: '2026-03-01T12:00:00.000Z', reason: 'weekly usage 2%/h' }, { at: '2026-03-01T12:00:00.000Z', reason: 'weekly usage 2%/h', scope: 'all' }]) {
+    putHold(rec);
+    assert.equal(S.isHoldActive(), false);
+    assert.equal(S.holdDenyMessage('new work', { session_id: 's1' }), null);
+    const r = runHook('hooks/spawn-guard.mjs', spawnPayload);
+    assert.notEqual(decisionOf(r.json), 'deny');
+    assert.doesNotMatch(reason(r), /post-release hold/);
+  }
+}));
+
+test('inert hold file: status shows the ignored line, and clear removes the record without announcing a lift', () => withFx(() => {
+  putHold({ at: '2026-03-01T12:00:00.000Z', reason: 'weekly usage 2%/h' });
+  const r = spawnSync(process.execPath, [join(PLUGIN_ROOT, 'scripts', 'release-watch.mjs'), 'status'], { encoding: 'utf8', env: { ...process.env }, windowsHide: true });
+  assert.match(r.stdout, /ignored hold file not written by the release-watch check: weekly usage 2%\/h/);
+  assert.doesNotMatch(r.stdout, /HOLD since/);
+  const c = S.clear({ by: 'operator' });
+  assert.equal(c.holdCleared, false);
+  assert.equal(existsSync(holdFile()), false);
+}));
+
+test('own hold: a maybeHold-written record carries the marker and is active; a legacy maybeHold-shaped record is active too', () => withFx(() => {
+  const T = Date.parse('2026-03-01T12:00:00Z'); const MIN = 60e3;
+  S.openFlag({ version: '1', flags: [{ name: 'runaway', value: 1, level: 1, events: 1, n: 5 }], at: T }); S.noteShown('s1', T);
+  const h = S.maybeHold({ holdMinutes: 30, at: T + 40 * MIN });
+  assert.ok(h, 'a runaway flag still holds');
+  assert.equal(h.writtenBy, 'release-watch');
+  assert.equal(JSON.parse(readFileSync(holdFile(), 'utf8')).writtenBy, 'release-watch');
+  assert.equal(S.isHoldActive(), true);
+  const { writtenBy, ...legacy } = h;
+  putHold({ ...legacy, reason: 'release watch flagged runaway and nobody answered within 30 min' });
+  assert.equal(S.isHoldActive(), true, 'a record from before the marker, with every maybeHold field');
+  putHold({ at: legacy.since, reason: 'release watch flagged runaway and nobody answered within 30 min' });
+  assert.equal(S.isHoldActive(), false, 'the reason text alone is not enough');
+}));
+
+test('cost flags: a confirmed units-per-worker or units-p90 flag over every floor never holds', () => withFx(() => {
+  const T = Date.parse('2026-03-01T12:00:00Z'); const MIN = 60e3;
+  const flags = [{ name: 'units-per-worker', value: 9, level: 9, events: 500, n: 500, confirmed: true }, { name: 'units-p90', value: 20, level: 20, events: 500, n: 500, confirmed: true }];
+  assert.ok(S.openFlag({ version: '1', flags, at: T }));
+  S.noteShown('s1', T);
+  assert.equal(S.maybeHold({ holdMinutes: 30, at: T + 600 * MIN }), null);
+  assert.equal(S.isHoldActive(), false);
+  assert.match(S.flagLine({ at: T + 600 * MIN }), /usage-cost flag: it notifies but never holds/);
+}));
+
+test('flag notice tells agents the check holds by itself and that they never write the hold file', () => withFx(() => {
+  const T = Date.parse('2026-03-01T12:00:00Z');
+  S.openFlag({ version: '1', flags: [{ name: 'runaway', value: 1, level: 1, events: 1, n: 5 }], at: T });
+  const text = S.flagLine({ at: T });
+  assert.match(text, /The check starts any hold by itself; agents never write release-hold\.json and never stop work over usage speed\./);
 }));

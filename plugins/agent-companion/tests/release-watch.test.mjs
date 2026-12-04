@@ -467,7 +467,7 @@ test('B3: per-window rates; answered flag quiet unless its rate more than double
 });
 
 test('refusal text carries no clear command; clear() leaves the hold off even when the delete fails', () => {
-  S.writeJson(S.paths().hold, { since: new Date(T).toISOString(), version: '1', reason: 'r', flags: [{ name: 'a' }], clearedAt: null });
+  S.writeJson(S.paths().hold, { since: new Date(T).toISOString(), version: '1', reason: 'r', flags: [{ name: 'a' }], clearedAt: null, writtenBy: 'release-watch' });
   const msg = S.holdDenyMessage('new work');
   assert.match(msg, /clear hold/); assert.doesNotMatch(msg, /release-watch|--by|node /);
   S.openFlag({ version: '1', T: new Date(T).toISOString(), check: '+1h', flags: flag, at: T });
@@ -1536,7 +1536,7 @@ test('clear: removes a stale hold-session list; keeps one that still owes messag
   S.openFlag({ version: '1', flags: flag, at: T });
   S.clear({ by: 'operator', at: T + MIN });
   assert.equal(existsSync(listF), false, 'the stale list of an earlier hold is gone');
-  S.writeJson(S.paths().hold, { since: iso(T), version: '1', reason: 'x', flags: [], clearedAt: null });
+  S.writeJson(S.paths().hold, { since: iso(T), version: '1', reason: 'x', flags: [], clearedAt: null, writtenBy: 'release-watch' });
   S.writeJson(listF, { holdSince: iso(T), sessions: [{ sessionId: 'lead-a', agentId: null, cwd: '/w' }], clearedAt: null, noticed: {} });
   S.clear({ by: 'operator', at: T + 2 * MIN });
   assert.ok(S.readJson(listF).owed, 'a lift keeps the list: its messages are owed to the next lead');
@@ -1551,7 +1551,7 @@ test('clear: removes a stale hold-session list; keeps one that still owes messag
 
 test('clear: a second clear after the claim does not take the cleared notice from a held lead (review scenario)', () => {
   const listF = S.paths().heldSessions;
-  S.writeJson(S.paths().hold, { since: iso(T), version: '1', reason: 'x', flags: [], clearedAt: null });
+  S.writeJson(S.paths().hold, { since: iso(T), version: '1', reason: 'x', flags: [], clearedAt: null, writtenBy: 'release-watch' });
   S.writeJson(listF, { holdSince: iso(T), sessions: [{ sessionId: 'lead-a', agentId: null, cwd: '/w' }], clearedAt: null, noticed: {} });
   S.clear({ by: 'operator', at: T + MIN });                 // the lift: the list is kept and owes messages
   S.takeOwedMessages('lead-b', T + 2 * MIN);                // the CLI clear's own hook claims them at once
@@ -1562,7 +1562,7 @@ test('clear: a second clear after the claim does not take the cleared notice fro
 test('clear: a list from an earlier hold is dropped when a new hold is lifted', () => {
   const listF = S.paths().heldSessions;
   S.writeJson(listF, { holdSince: iso(T - 5 * HOUR), sessions: [{ sessionId: 'old', agentId: null }], clearedAt: null, noticed: {} });
-  S.writeJson(S.paths().hold, { since: iso(T), version: '1', reason: 'x', flags: [], clearedAt: null });
+  S.writeJson(S.paths().hold, { since: iso(T), version: '1', reason: 'x', flags: [], clearedAt: null, writtenBy: 'release-watch' });
   const r = S.clear({ by: 'operator', at: T + MIN });
   assert.equal(r.holdCleared, true);
   assert.equal(existsSync(listF), false);
