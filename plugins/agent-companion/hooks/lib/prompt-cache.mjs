@@ -1,4 +1,4 @@
-// Reader side of the prompt-cache bridge (item 28). hooks/prompt-cache-probe.mjs (a hooks module) writes
+// Reader side of the prompt-cache bridge (item 28). hooks/compact-floor.mjs (a hooks module) writes
 // <state root>/prompt-cache-<session>.json from the engine's own promptCache state; keep-warm reads it here.
 // Every reader fails open: a missing, unreadable, stale, foreign or malformed file is null, and keep-warm then
 // behaves as before (fixed 55-minute wakeup). Never throws.

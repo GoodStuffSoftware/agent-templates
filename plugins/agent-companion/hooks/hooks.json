@@ -1,7 +1,6 @@
 {
   "modules": [
-    "./compact-floor.mjs",
-    "./prompt-cache-probe.mjs"
+    "./compact-floor.mjs"
   ],
   "hooks": {
     "PreToolUse": [
