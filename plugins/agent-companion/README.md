@@ -302,6 +302,34 @@ node scripts/pr-wait.mjs <sha>  (or --sha <commit>)  [--repo owner/repo] [--time
 - **Discoverability, and the trial toggle:** the plugin adds one standing line at session start, to the lead session (the `pr-wait-hint` rule), with the script's real absolute path and the advice that matters: launch it with `run_in_background`, because a foreground call dies at the two-minute limit. The wording is 125 characters or fewer; the whole line is longer by the length of the plugin path. `pr_wait: false` or `CLAUDE_PLUGIN_OPTION_PR_WAIT=0` (unless the settings home sets that option: it wins, see [Settings](#settings)) hides that line, and so does `standing_rules: false` (the hint is a built-in standing rule, so the master switch removes it too); the script itself keeps working either way.
 - **Measure it:** each run appends a `start` and an `end` row to `telemetry/pr-wait.jsonl` (mode, polls, cycles, settle waits, duration, outcome, exit code, head commit; see `docs/TELEMETRY.md`). A `start` with no `end` is a run the harness cut off. Compare the `gh` and sleep call counts in transcripts with the line on and off.
 
+## Cloud test runs
+
+A repo's heavy test suite can run in a claude.ai cloud session instead of on the local machine. `scripts/cloud-test.mjs` is the local half: a worker asks its lead, the lead fires a per-repo "runner" cloud task, the cloud session checks out that exact commit, runs install and test, and commits the result onto the branch it tested; the lead waits for that commit with a local script. No per-poll model calls are involved, and no branch is created: the result is one small file `.cloud-test/<B>--<S>.json` (B = the branch with `/` replaced by `_`, S = the suite with every character outside `A-Za-z0-9._-` replaced by `-`), overwritten by each run on that branch and suite.
+
+**The flow.**
+
+1. A worker that needs the full regression test commits, **pushes** (the runner tests the commit as pushed), and messages its lead: `CLOUD-TEST: <branch> <sha40> [suite]`.
+2. The lead (main thread) looks the runner up: `node scripts/cloud-test.mjs lookup <repo-dir> [--suite <name>]` (exit 0 found, 4 none; `--json` for a machine-readable list).
+3. The lead calls RemoteTrigger `run` on that task with body `{"text": "<branch> <sha40>"}`. On a 404 or not-found, try the next trigger `lookup` lists (see Limits).
+4. The lead starts `node scripts/cloud-test.mjs wait <repo-dir> <branch> <sha40> --suite <name> [--timeout-min N] [--interval-s N] [--any]` with `run_in_background`. It polls `git ls-remote origin refs/heads/<branch>`, fetches only a changed tip (no FETCH_HEAD write, no local ref, no work-tree change), reads `.cloud-test/<B>--<S>.json` from it and accepts it only when its `sha` is the requested sha (a result for an older commit is ignored and the wait continues) and it is fresh: `startedAt` no earlier than 5 minutes before the wait started; `--any` waives freshness, never the sha. It prints the result and the result commit's id. Exit codes: 0 checkout, install and test all passed, 1 a stage failed, 2 timeout (default 20 minutes), 3 bad arguments (`--suite` is required).
+5. The lead replies to the worker with the outcome (the result carries `summary`, `installLogTail`, `durationS`; `testLogTail` is empty on a pass). The result arrives as a commit on the worker's own branch, so the worker **merges it before its next push** (`git pull --no-rebase`, or fetch and merge).
+
+The result commit is a normal push, so the branch's CI runs on it like on any push. The `.cloud-test/` files travel with the branch when it merges: one small file per branch and suite. A repo whose deploy watcher deploys every new commit on a branch should make it skip commits that touch only `.cloud-test/` before cloud tests run on that branch; otherwise a result commit triggers a deploy.
+
+**Setting up a repo** (once per repo, suite and claude.ai account).
+
+1. `node scripts/cloud-test.mjs body --repo <https github url> --env <environment id> --suite <name> --install "<cmd>" --test "<cmd>" [--model haiku] [--name <text>]` prints the JSON body. The environment id comes from RemoteTrigger `list` or the schedule skill. Values may not contain a single quote, a newline or `__` (exit 3). The task is created with a far-future `run_once_at`, so it fires only when run on demand; its prompt is `scripts/cloud-test-runner-prompt.txt` with the suite, install and test commands filled in (the branch and commit arrive in the run payload, validated by the prompt).
+2. The lead calls RemoteTrigger `create` with that body and notes the returned `trig_...` id.
+3. `node scripts/cloud-test.mjs register --repo <owner/repo or url> --suite <name> --trigger <trig_...> --account <account uuid or label>` records it in the private registry `config/cloud-test-runners.json` under the state root (shape `{"repos": {"<owner>/<repo>": {"suites": {"<suite>": {"triggers": [{"account", "id"}]}}}}}`). The same account again replaces its id; unknown fields are kept; the write is atomic; a corrupt file is refused, never overwritten. The file holds trigger ids, so it stays on the machine and is never committed.
+
+**Limits.**
+
+- Only the main thread can call RemoteTrigger (it is refused for worker credentials), so workers always ask their lead.
+- Rate limits: 30 fires per hour per task and 100 per hour per account.
+- A task belongs to one claude.ai account. Create and register a matching runner on each account the leads use; `lookup` lists them all, so try the next on a 404 or not-found.
+- The runner pushes to the branch it tested, so that branch must accept a push from the cloud session; a push that races a worker's own push is retried by the runner on top of the new tip.
+- The cloud machine is Linux with about 4 vCPU and 16 GB. A suite that needs Windows, a GPU, a display or private network access stays local.
+
 ## Brevity — the reporting contract
 
 The operator's token spend is dominated by subagents narrating their journey — tool-by-tool recaps, resolved dead ends, restatements of the brief — when the caller wanted a status line, blockers, and an outcome stated as fact. `brevity` appends a short reporting contract to every spawned agent's brief: STATUS (done/blocked/partial), blockers in full and never compressed, then the outcome as facts, with long output moved to a file instead of inlined. A separate peer-brevity clause covers agent-to-agent messages: one screen at most, no recap of context the recipient already has.
@@ -1776,6 +1804,7 @@ Drift is judged against the machine's adopted routing profile row when one exist
 |---|---|---|
 | `config/brevity.json` | state root | operator's runtime global override and per-agent overrides for the reporting contract |
 | `config/standing-rules.json` | state root | operator's rule additions and overrides; built-ins stay in code, so only a diff is written |
+| `config/cloud-test-runners.json` | state root | private registry of cloud test runner trigger ids per repo, suite and claude.ai account; written by `scripts/cloud-test.mjs register`, read by `lookup` (see [Cloud test runs](#cloud-test-runs)) |
 | `config/host-version-gates.json` | state root | optional list of `{"id", "minVersion", "note"}` gates, merged by id with the shipped list (empty). When every host (the CLI and the desktop app bundle) runs `minVersion` or newer, the daily scout raises one info finding per gate, once. Gates are decisions of the one who writes them, so the plugin ships none |
 | `telemetry/spawns.jsonl` | state root | every `Agent` spawn: model, subagent type, caller/spawn effort (v2) |
 | `telemetry/subagent-starts.jsonl` | state root | post-spawn confirmation |
