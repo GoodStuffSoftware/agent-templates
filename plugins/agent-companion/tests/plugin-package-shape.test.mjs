@@ -74,3 +74,33 @@ test('bash-exit hook files ship and are wired on PostToolUse and PostToolUseFail
   const manifest = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8'));
   assert.equal(manifest.userConfig?.bash_exit_telemetry?.default ?? manifest.options?.bash_exit_telemetry?.default, true);
 });
+
+// Claude Code refuses to load a plugin whose hooks.json "modules" names more than one hooks module
+// (zod too_big, maximum 1): 0.31.87 shipped two and no hook ran until it was fixed. One module file
+// carries every function hook; each command hook path must also resolve to a shipped file.
+test('hooks.json names exactly one hooks module and every hook path resolves to a file', () => {
+  const files = pluginFiles();
+  const cfg = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8'));
+  assert.ok(Array.isArray(cfg.modules), 'hooks.json must have a modules array');
+  assert.ok(cfg.modules.length <= 1, `hooks.json "modules" may name at most one module, got ${cfg.modules.length}`);
+  assert.equal(cfg.modules.length, 1, 'the function hooks live in one module');
+  for (const m of cfg.modules) {
+    const rel = `hooks/${String(m).replace(/^\.\//, '')}`;
+    assert.ok(files.includes(rel), `module ${m} must exist at ${rel}`);
+  }
+  const root = '${CLAUDE_PLUGIN_ROOT}/';
+  const missing = [];
+  for (const entries of Object.values(cfg.hooks || {})) {
+    for (const entry of entries) {
+      for (const h of entry.hooks || []) {
+        for (const a of [h.command, ...(h.args || [])]) {
+          const s = String(a ?? '');
+          if (!s.includes(root)) continue;
+          const rel = s.slice(s.indexOf(root) + root.length);
+          if (!files.includes(rel)) missing.push(rel);
+        }
+      }
+    }
+  }
+  assert.deepEqual(missing, [], 'hook command paths that do not exist');
+});

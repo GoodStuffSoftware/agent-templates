@@ -288,7 +288,7 @@ test('register: a trailing backslash or slash on the state dir is stripped befor
 
 test('hooks.json names the module and still carries the classic hooks', () => {
   const j = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8'));
-  assert.deepEqual(j.modules, ['./compact-floor.mjs', './prompt-cache-probe.mjs']);
+  assert.deepEqual(j.modules, ['./compact-floor.mjs']);
   assert.ok(j.hooks && Object.keys(j.hooks).length >= 5, 'classic hooks survive the merge');
   assert.ok(Array.isArray(j.hooks.PreCompact), 'the existing PreCompact command hook is intact');
 });

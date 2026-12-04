@@ -1,4 +1,4 @@
-// The prompt-cache bridge (item 28): the hooks module hooks/prompt-cache-probe.mjs against a fake engine, and
+// The prompt-cache bridge (item 28): the hooks module hooks/compact-floor.mjs against a fake engine, and
 // the reader hooks/lib/prompt-cache.mjs. Synthetic fixtures only.
 
 import './isolate.mjs';
@@ -9,11 +9,11 @@ import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { register, bridgeRecord, isNewMiss, MISSES_MAX_LINES } from '../hooks/prompt-cache-probe.mjs';
+import { register, bridgeRecord, isNewMiss, MISSES_MAX_LINES } from '../hooks/compact-floor.mjs';
 import { readCacheState, armDelaySeconds, pingTiming, EARLY_MS } from '../hooks/lib/prompt-cache.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const MODULE_PATH = join(HERE, '..', 'hooks', 'prompt-cache-probe.mjs');
+const MODULE_PATH = join(HERE, '..', 'hooks', 'compact-floor.mjs');
 const ROOT = '/state/ac';
 const PC = { isWarm: true, expiresAt: 1_700_003_600_000, ttl: '1h', recacheTokens: 80000 };
 
@@ -120,7 +120,7 @@ test('pure helpers: bridgeRecord and isNewMiss', () => {
   assert.equal(isNewMiss('', {}), false);
 });
 
-test('static scan: every on() gets a string literal, every env.get a literal, hooks.json lists both modules', () => {
+test('static scan: every on() gets a string literal, every env.get a literal, hooks.json lists the one module', () => {
   const src = readFileSync(MODULE_PATH, 'utf8').split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n').replace(/register = \(on\)/, '');
   const onCalls = src.match(/\bon\(/g) || [];
   const literalOn = src.match(/\bon\('[a-z]+(?:\.[a-z]+)*',/g) || [];
@@ -131,7 +131,7 @@ test('static scan: every on() gets a string literal, every env.get a literal, ho
   const literalEnv = src.match(/\$\.env\.get\('[A-Z_]+'\)/g) || [];
   assert.equal(literalEnv.length, envCalls.length);
   const mods = JSON.parse(readFileSync(join(HERE, '..', 'hooks', 'hooks.json'), 'utf8')).modules;
-  assert.deepEqual(mods, ['./compact-floor.mjs', './prompt-cache-probe.mjs']);
+  assert.deepEqual(mods, ['./compact-floor.mjs']);
 });
 
 // ---- reader ----------------------------------------------------------------
