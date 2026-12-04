@@ -26,7 +26,7 @@
 
 import { readStdin, passthrough, callerIsSubagent, opt, stateRootPath } from './lib/context.mjs';
 import {
-  flagLine as releaseWatchLine, isHoldActive, clear as clearWatch, now as nowMs, noteShown, noteHeld, clearedNotice, markNoticed, noteCandidate, confirmCandidates,
+  flagLine as releaseWatchLine, isHoldActive, ignoredHold, IGNORED_HOLD_MESSAGE, clear as clearWatch, now as nowMs, noteShown, noteHeld, clearedNotice, markNoticed, noteCandidate, confirmCandidates,
   withdrawalLine, AUTOMATED_MARKER_RE, isEventTurn, matchHumanPrompt, promptSha, isClearText, isReopenText, reopenFlag, confirmReopen, notePendingMessages, takeOwedMessages, owedText,
 } from './lib/release-watch-state.mjs';
 import { unattendedReason } from '../scripts/lib/usage/surface.mjs';
@@ -65,7 +65,7 @@ try {
         // kept and the hold stays; the next prompt confirms it.
         const typedNow = () => (p.origin && p.origin.kind === 'human')
           || matchHumanPrompt(p.transcript_path, promptSha(prompt), at - 120e3, at + 10e3);
-        const wantsClear = isHoldActive() && isClearText(prompt);
+        const wantsClear = (isHoldActive() || !!ignoredHold()) && isClearText(prompt); // an ignored hold file is cleared by the same words (it blocks nothing; this removes it)
         const wantsReopen = isReopenText(prompt);
         // The held sessions owed a local message after ANY lift (this prompt, a confirmed candidate, the tick) are recorded by clear();
         // the first lead prompt after it claims them and is told to send them (its Stop hook blocks once until it has), like the CLI clear.
@@ -76,10 +76,12 @@ try {
           return owedText(owed);
         };
         if (wantsClear && typedNow()) {
-          clearWatch({ by: 'prompt' });
+          const cleared = clearWatch({ by: 'prompt' });
           markNoticed(p.session_id, at);
           withdrawalLine({ sessionId: p.session_id, transcriptPath: p.transcript_path, at, silent: true }); // this session typed the words: it knows
-          watch = '[agent-companion] The release hold is lifted on the operator\'s word: new agents, heavy jobs and running workers carry on.';
+          watch = cleared && cleared.ignoredRemoved && !cleared.holdCleared
+            ? `[agent-companion] ${IGNORED_HOLD_MESSAGE.charAt(0).toUpperCase()}${IGNORED_HOLD_MESSAGE.slice(1)} (it blocked nothing). No release hold was active.`
+            : '[agent-companion] The release hold is lifted on the operator\'s word: new agents, heavy jobs and running workers carry on.';
           const extra = owedInstruction();
           if (extra) watch += ' ' + extra;
         } else {

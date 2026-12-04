@@ -4,17 +4,24 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, appendFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, appendFileSync, existsSync, mkdtempSync, rmSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync, spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { makeFixture, runHook, decisionOf, PLUGIN_ROOT, queueFreeEnv } from './helpers.mjs';
 import { gateDecision } from '../hooks/lib/resource-gate.mjs';
-import { evaluate } from '../scripts/release-watch.mjs';
+import { evaluate, tick } from '../scripts/release-watch.mjs';
 
 const holdFile = () => join(process.env.AGENT_COMPANION_STATE_DIR, 'state', 'release-hold.json');
-const putHold = (obj) => { mkdirSync(join(process.env.AGENT_COMPANION_STATE_DIR, 'state'), { recursive: true }); writeFileSync(holdFile(), typeof obj === 'string' ? obj : JSON.stringify(obj)); };
+// Writes a hold record. A record with `since` and the release-watch marker also gets the 'hold' row the check writes beside it (isOwnHold needs both);
+// pass row=false for a hand-written record that has the file and no row.
+const checksFile = () => join(process.env.AGENT_COMPANION_STATE_DIR, 'state', 'release-watch-checks.jsonl');
+const putHold = (obj, row = true) => {
+  mkdirSync(join(process.env.AGENT_COMPANION_STATE_DIR, 'state'), { recursive: true });
+  writeFileSync(holdFile(), typeof obj === 'string' ? obj : JSON.stringify(obj));
+  if (row && obj && typeof obj === 'object' && obj.writtenBy === 'release-watch' && typeof obj.since === 'string') appendFileSync(checksFile(), JSON.stringify({ at: obj.since, event: 'hold', flags: (obj.flags || []).map((x) => x.name) }) + '\n');
+};
 const HOLD = { since: '2026-03-01T12:00:00.000Z', version: '9.9.9', reason: 'test', flags: [{ name: 'guard:demo/deny' }], workers: 'handoff', clearedAt: null, writtenBy: 'release-watch' };
 const reason = (r) => r.json?.hookSpecificOutput?.permissionDecisionReason || '';
 
@@ -219,9 +226,9 @@ test('evaluate: warn and autofix outcomes never flag; a new deny guard flags on 
 // ---- 0.31.64 ack fixes: transcript scan depth, fresh-session ack, tick confirms "clear hold", legacy-ack window
 import * as S from '../hooks/lib/release-watch-state.mjs';
 
-const FLAG = [{ name: 'queue-clears', value: 3.6, detail: 'x' }];
+const FLAG = [{ name: 'spawn-rewrites', value: 3.6, detail: 'x' }];
 let flagSeq = 0;
-const freshFlag = () => [{ name: `queue-flag-${++flagSeq}`, value: 3.6, detail: 'x' }]; // a new name each time: an answered name is on cooldown
+const freshFlag = () => [{ name: `guard:demo/q${++flagSeq}`, value: 3.6, detail: 'x' }]; // a new name each time: an answered name is on cooldown
 const iso = (t) => new Date(t).toISOString();
 const urec = (at, text, origin = { kind: 'human' }) => JSON.stringify({ type: 'user', ...(origin ? { origin } : {}), timestamp: iso(at), message: { content: text } });
 const filler = (at, bytes) => JSON.stringify({ type: 'assistant', timestamp: iso(at), message: { content: [{ type: 'text', text: 'x'.repeat(bytes) }] } });
@@ -630,8 +637,8 @@ test('scope releases: quoted text is not a command (echo, printf, commit message
 
 test('floor crossing: a flag first shown below the hold floor that later meets it restarts the countdown; no hold with zero grace', () => withFx(() => {
   const T = Date.parse('2026-03-01T12:00:00Z'); const MIN = 60e3;
-  const below = [{ name: 'demo-rate', value: 3, level: 3, events: 3, n: 10 }];
-  const above = [{ name: 'demo-rate', value: 3, level: 3, events: 12, n: 40 }];
+  const below = [{ name: 'api-errors', value: 3, level: 3, events: 3, n: 10 }];
+  const above = [{ name: 'api-errors', value: 3, level: 3, events: 12, n: 40 }];
   assert.ok(S.openFlag({ version: '1', flags: below, at: T, check: '+1h' }));
   S.noteShown('s1', T);
   assert.equal(S.maybeHold({ holdMinutes: 30, at: T + 90 * MIN }), null, 'below the floor never holds');
@@ -646,7 +653,7 @@ test('floor crossing: a flag first shown below the hold floor that later meets i
 
 test('floor crossing: a flag already above the floor is not restarted by a re-check, nor by a watch-health flag joining', () => withFx(() => {
   const T = Date.parse('2026-03-01T12:00:00Z'); const MIN = 60e3;
-  const above = [{ name: 'demo-rate', value: 3, level: 3, events: 12, n: 40 }];
+  const above = [{ name: 'api-errors', value: 3, level: 3, events: 12, n: 40 }];
   S.openFlag({ version: '1', flags: above, at: T }); S.noteShown('s1', T);
   S.openFlag({ version: '1', flags: above, at: T + 10 * MIN });
   assert.equal(S.readFlag().notifiedAt, new Date(T).toISOString(), 'same flag, still above: countdown untouched');
@@ -797,7 +804,9 @@ test('cost flags: a confirmed units-per-worker or units-p90 flag over every floo
   S.noteShown('s1', T);
   assert.equal(S.maybeHold({ holdMinutes: 30, at: T + 600 * MIN }), null);
   assert.equal(S.isHoldActive(), false);
-  assert.match(S.flagLine({ at: T + 600 * MIN }), /usage-cost flag: it notifies but never holds/);
+  assert.match(S.flagLine({ at: T + 600 * MIN }), /units-per-worker \[notifies only\]; units-p90 \[notifies only\]/);
+  assert.match(S.flagLine({ at: T + 600 * MIN }), /no countdown is running/);
+  assert.doesNotMatch(S.flagLine({ at: T + 600 * MIN }), /countdown running|usage-cost flag/);
 }));
 
 test('flag notice tells agents the check holds by itself and that they never write the hold file', () => withFx(() => {
@@ -805,4 +814,140 @@ test('flag notice tells agents the check holds by itself and that they never wri
   S.openFlag({ version: '1', flags: [{ name: 'runaway', value: 1, level: 1, events: 1, n: 5 }], at: T });
   const text = S.flagLine({ at: T });
   assert.match(text, /The check starts any hold by itself; agents never write release-hold\.json and never stop work over usage speed\./);
+}));
+
+// ---- 0.31.89 fix round: allow-list, hold-row check, notice text, ignored files ----
+const putRow = (at, flags = []) => { mkdirSync(join(process.env.AGENT_COMPANION_STATE_DIR, 'state'), { recursive: true }); appendFileSync(checksFile(), JSON.stringify({ at, event: 'hold', flags }) + '\n'); };
+const SINCE = '2026-03-01T12:00:00.000Z';
+
+test('allow-list: every holding flag holds, every other flag (and any new one) only notifies', () => {
+  for (const n of ['runaway', 'struggle', 'polling-waste', 'spawn-rewrites', 'queue-denied', 'no-final-status', 'partial-share', 'blocked-share', 'api-errors', 'hook-error-share', 'worker-bash-fail', 'handoff-hard-deny', 'handoff-end-block', 'guard:demo/deny', 'hook-signature:Pre x']) assert.equal(S.canHold(n), true, n);
+  for (const n of ['units-per-worker', 'units-p90', 'context-over-150k', 'queue-clears', 'hook-timeout-share', 'worker-usage', 'usage-source-empty', 'harness-refusals', 'insufficient-data', 'weekly-usage', 'brand-new-flag']) assert.equal(S.canHold(n), false, n);
+  assert.deepEqual(S.holdableFlags([{ name: 'weekly-usage' }, { name: 'queue-clears' }, { name: 'runaway', events: 1, n: 1 }]).map((x) => x.name), ['runaway']);
+});
+
+test('isOwnHold: a hand-written record that copies writtenBy stays inert (no checks row)', () => withFx(() => {
+  putHold({ ...HOLD, since: SINCE }, false);
+  assert.equal(S.isOwnHold(S.readHold()), false);
+  assert.equal(S.isHoldActive(), false);
+  assert.equal(S.holdDenyMessage('new work', { session_id: 's1' }), null);
+}));
+
+test('isOwnHold: an older-shaped record naming a flag off the allow-list (weekly-usage) with no checks row stays inert', () => withFx(() => {
+  putHold({ since: SINCE, version: '1', reason: 'release watch flagged weekly-usage and nobody answered within 30 min', flags: [{ name: 'weekly-usage' }], workers: 'handoff', clearedAt: null });
+  assert.equal(S.isHoldActive(), false);
+}));
+
+test('isOwnHold: an older-shaped cost-flag record (units-per-worker) that has a checks row stays inert', () => withFx(() => {
+  putHold({ since: SINCE, version: '1', reason: 'release watch flagged units-per-worker and nobody answered within 30 min', flags: [{ name: 'units-per-worker' }], workers: 'handoff', clearedAt: null });
+  putRow(SINCE, ['units-per-worker']);
+  assert.equal(S.isHoldActive(), false);
+  putHold({ ...HOLD, since: SINCE, flags: [{ name: 'units-p90' }, { name: 'queue-clears' }] });
+  assert.equal(S.isHoldActive(), false, 'with the marker and a row, still no allow-listed flag');
+}));
+
+test('isOwnHold: an older-shaped record naming an allowed flag with a checks row is active; the row must match since', () => withFx(() => {
+  putHold({ since: SINCE, version: '1', reason: 'release watch flagged runaway and nobody answered within 30 min', flags: [{ name: 'runaway' }], workers: 'handoff', clearedAt: null });
+  assert.equal(S.isHoldActive(), false, 'no row yet');
+  putRow('2026-03-01T11:00:00.000Z', ['runaway']);
+  assert.equal(S.isHoldActive(), false, 'a row at another time does not count');
+  putRow(SINCE, ['runaway']);
+  assert.equal(S.isHoldActive(), true);
+}));
+
+test('isOwnHold: a hold the check really wrote (maybeHold) stays active and blocks', () => withFx(() => {
+  const T = Date.parse('2026-03-01T12:00:00Z'); const MIN = 60e3;
+  S.openFlag({ version: '1', flags: [{ name: 'runaway', value: 1, level: 1, events: 1, n: 5 }], at: T }); S.noteShown('s1', T);
+  assert.ok(S.maybeHold({ holdMinutes: 30, at: T + 40 * MIN }));
+  assert.equal(S.isHoldActive(), true);
+  assert.equal(decisionOf(runHook('hooks/spawn-guard.mjs', spawnPayload).json), 'deny');
+}));
+
+test('notice: notify-only flags are tagged; a mixed set counts down only for the flags that can hold', () => withFx(() => {
+  const T = Date.parse('2026-03-01T12:00:00Z');
+  S.openFlag({ version: '1', flags: [{ name: 'runaway', value: 1, level: 1, events: 1, n: 5 }, { name: 'units-p90', value: 20, level: 20, events: 500, n: 500, confirmed: true }], at: T });
+  const mixed = S.flagLine({ at: T });
+  assert.match(mixed, /units-p90 \[notifies only\]/);
+  assert.doesNotMatch(mixed, /runaway[^;]*\[notifies only\]/);
+  assert.match(mixed, /Hold countdown: 30 min left for runaway;/);
+  assert.match(mixed, /The other flags in this set notify only/);
+  assert.doesNotMatch(mixed, /usage-cost flag/);
+}));
+
+test('notice: a notify-only set has no countdown; the reminder carries the no-hold-file sentence; minutes=0 says nothing is held', () => withFx(() => {
+  const T = Date.parse('2026-03-01T12:00:00Z');
+  S.openFlag({ version: '1', flags: [{ name: 'worker-usage', value: 3, level: 3 }], at: T });
+  const first = S.flagLine({ at: T, sessionId: 'sA' });
+  assert.match(first, /worker-usage \[notifies only\]/);
+  assert.match(first, /no countdown is running/);
+  assert.doesNotMatch(first, /countdown running|Hold countdown|held at/);
+  S.noteShown('sA', T);
+  const rem = S.flagLine({ at: T + 13 * 3600e3, sessionId: 'sA' });
+  assert.match(rem, /reminder/);
+  assert.match(rem, /The check starts any hold by itself; agents never write release-hold\.json and never stop work over usage speed\./);
+  const was = process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_MINUTES;
+  process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_MINUTES = '0';
+  try {
+    S.openFlag({ version: '2', flags: [{ name: 'runaway', value: 1, level: 1, events: 1, n: 5 }], at: T + 10 * 3600e3 });
+    const off = S.flagLine({ at: T + 10 * 3600e3, sessionId: 'sB' });
+    assert.match(off, /release_watch_hold_minutes=0/);
+    assert.doesNotMatch(off, /held after the delay|Hold countdown|countdown running/);
+  } finally { if (was === undefined) delete process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_MINUTES; else process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_MINUTES = was; }
+}));
+
+// An ignored hold file blocks nothing, at every gate and at both scopes.
+test('ignored hold file, scope all: spawn, resume, queue admission and the hand-off gate all pass', () => withFx((fx) => {
+  putHold({ ...HOLD, since: SINCE }, false); // carries the marker, has no checks row
+  assert.notEqual(decisionOf(runHook('hooks/spawn-guard.mjs', spawnPayload).json), 'deny');
+  const root = mkdtempSync(join(tmpdir(), 'ac-ih-'));
+  try { assert.notEqual(decisionOf(resume(idleWorker(root, 10 * 60e3)).json), 'deny'); } finally { rmSync(root, { recursive: true, force: true }); }
+  const q = queueRun({ AGENT_COMPANION_STATE_DIR: process.env.AGENT_COMPANION_STATE_DIR });
+  assert.equal(q.r.status, 0, q.r.stderr); assert.equal(q.ran, true);
+  const lead = agentLayout(fx);
+  assert.notEqual(decisionOf(sub(lead, 'Bash', { command: 'ls' }).json), 'deny');
+  assert.equal(S.holdDenyMessage('new work', { session_id: 's1' }), null);
+}));
+
+test('ignored hold file, default scope releases: plugin install and update, release push and merge all pass', () => withFx(() => {
+  putHold({ ...HOLD, since: SINCE }, false);
+  for (const c of ['claude plugin install agent-companion@x', 'claude plugin update agent-companion', 'claude plugin marketplace update', 'git push origin HEAD:release/0.31.89', 'git merge origin/release/0.31.89', 'gh pr merge 5 --repo o/agent-templates']) assert.notEqual(decisionOf(holdMessagePre(c)), 'deny', c);
+  // the same commands are refused under a real hold
+  putHold(HOLD);
+  for (const c of ['claude plugin update agent-companion', 'git push origin HEAD:release/0.31.89']) assert.equal(decisionOf(holdMessagePre(c)), 'deny', c);
+}, null));
+
+test('ignored hold file: the tick removes it, keeps a dated .ignored copy and logs a row; a real hold is left alone', () => withFx(() => {
+  const T = Date.parse('2026-03-01T12:00:00Z');
+  putHold({ ...HOLD, since: SINCE }, false);
+  const r = tick({ at: T, installed: { plugins: {} }, holdMinutes: 30 });
+  assert.equal(r.ignoredHoldRemoved, true);
+  assert.equal(existsSync(holdFile()), false);
+  const dir = join(process.env.AGENT_COMPANION_STATE_DIR, 'state');
+  const copies = readdirSync(dir).filter((f) => f.startsWith('release-hold.json.') && f.endsWith('.ignored'));
+  assert.equal(copies.length, 1);
+  assert.equal(JSON.parse(readFileSync(join(dir, copies[0]), 'utf8')).version, '9.9.9');
+  assert.ok(S.readRows().some((x) => x.event === 'hold-ignored-removed'));
+  putHold(HOLD);
+  assert.equal(tick({ at: T, installed: { plugins: {} }, holdMinutes: 30 }).ignoredHoldRemoved, undefined);
+  assert.equal(existsSync(holdFile()), true, 'a hold with its row is kept');
+}));
+
+test('ignored hold file: status --json shows ignoredHold; CLI clear removes it and says so', () => withFx(() => {
+  putHold({ at: SINCE, reason: 'weekly usage 2%/h' });
+  const script = join(PLUGIN_ROOT, 'scripts', 'release-watch.mjs');
+  const run = (a) => spawnSync(process.execPath, [script, ...a], { encoding: 'utf8', env: { ...process.env }, windowsHide: true });
+  const j = JSON.parse(run(['status', '--json']).stdout);
+  assert.equal(j.hold, null);
+  assert.equal(j.ignoredHold.reason, 'weekly usage 2%/h');
+  assert.match(run(['clear']).stdout, /removed a hold file the release-watch check did not write/);
+  assert.equal(existsSync(holdFile()), false);
+  assert.equal(JSON.parse(run(['status', '--json']).stdout).ignoredHold, null);
+}));
+
+test('ignored hold file: the operator typing "clear hold" removes it and the notice says the check did not write it', () => withFx(() => {
+  putHold({ ...HOLD, since: SINCE }, false);
+  const ok = prompt('clear hold');
+  assert.equal(existsSync(holdFile()), false);
+  assert.match(ctxOf(ok), /removed a hold file the release-watch check did not write/i);
+  assert.doesNotMatch(ctxOf(ok), /hold is lifted/);
 }));
