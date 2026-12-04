@@ -2,6 +2,11 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.31.89 — 2026-12-04
+
+- **Release hold trips only on waste (hooks/lib/release-watch-state.mjs, scripts/release-watch.mjs).** A hold now starts only on waste or broken-worker flags. The usage-cost flags `units-per-worker` and `units-p90` (the new `COST_FLAGS` set) still flag and notify but never hold; usage speed was already report-only. The flag notice says so.
+- **Only the check's own hold records count.** `maybeHold` stamps `writtenBy: 'release-watch'` on its record. A hold file without the marker, and not shaped like an older `maybeHold` record, is inert for every gate: it blocks nothing, `release-watch.mjs status` reports it as ignored, and `clear` removes it without announcing a lift. The flag notice tells agents the check starts any hold by itself and that they never write `release-hold.json` or stop work over usage speed.
+
 ## 0.31.88 — 2026-12-03
 
 - **Cloud test runs (scripts/cloud-test.mjs, scripts/cloud-test-runner-prompt.txt, config file `cloud-test-runners.json`).** Local tooling to run a repo's heavy test suite in a claude.ai cloud session. The runner commits its result onto the branch it tested, as `.cloud-test/<branch>--<suite>.json` (no results branch): `wait` polls that branch for a result whose sha is the requested one, without touching FETCH_HEAD, local refs or the work tree (exit 0 pass, 1 fail, 2 timeout, 3 bad args) and tells the worker to merge the result commit before its next push; `body` prints the RemoteTrigger `create` body for a per-repo runner task; `register` and `lookup` keep a private registry of runner trigger ids per repo, suite and claude.ai account. The README section "Cloud test runs" gives the worker message (`CLOUD-TEST: <branch> <sha40> [suite]`), the lead steps and the limits. Tests: `tests/cloud-test.test.mjs`.
