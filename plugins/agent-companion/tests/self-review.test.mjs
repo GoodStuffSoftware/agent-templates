@@ -273,6 +273,7 @@ function harness(extraEnv = {}) {
   const env = {
     CLAUDE_PLUGIN_DATA: join(fx.dir, '.claude', 'plugins', 'data', 'agent-companion-x'),
     CLAUDE_PLUGIN_OPTION_PREMIUM_MAX_CONCURRENT: '50',
+    CLAUDE_PLUGIN_OPTION_REVIEW_ROUND_GUARD: 'off', // these tests spawn many reviews from one session; review-round-guard.test.mjs covers the guard
     ...extraEnv,
   };
   const sid = 'sess-self-review';
