@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.31.88",
+  "version": "0.31.89",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
     "name": "Good Stuff Software"
@@ -999,7 +999,7 @@
     "release_watch_hold_minutes": {
       "type": "number",
       "title": "Release watch: hold delay (minutes)",
-      "description": "The post-release watch (scripts/release-watch.mjs tick, run every 10 minutes by a scheduled job) checks the newest install at +1, +2, +4, +8, +12, +16, +20 and +24 hours. A flagged check opens a flag shown to lead sessions at SessionStart and on every prompt until the operator answers or a lead dismisses it (`release-watch.mjs dismiss`, only for a designed behaviour or a counting error, logged in the operator's decision log; the operator overturns it with 'reopen flag'). If nobody answers within this many minutes of the notice, a hold is written (release-hold.json), except for a flag that only says the watch had nothing to measure (usage-source-empty), which never holds. 0 = notify only, never hold. The hold lifts only with `release-watch.mjs clear` or the operator's words 'clear hold' / 'release hold' at the start of a prompt; a lead's dismissal or an ack never lifts it.",
+      "description": "The post-release watch (scripts/release-watch.mjs tick, run every 10 minutes by a scheduled job) checks the newest install at +1, +2, +4, +8, +12, +16, +20 and +24 hours. A flagged check opens a flag shown to lead sessions at SessionStart and on every prompt until the operator answers or a lead dismisses it (`release-watch.mjs dismiss`, only for a designed behaviour or a counting error, logged in the operator's decision log; the operator overturns it with 'reopen flag'). If nobody answers within this many minutes of the notice, a hold is written (release-hold.json), but only for waste or broken-worker flags (an explicit allow-list: runaway, struggle, polling-waste, spawn-rewrites, queue-denied, no-final-status, partial-share, blocked-share, api-errors, hook-error-share, worker-bash-fail, handoff-hard-deny, handoff-end-block, guard:* and hook-signature:*). Every other flag only notifies and never holds: units-per-worker, units-p90, context-over-150k, queue-clears, hook-timeout-share, worker-usage, usage-source-empty, harness-refusals, insufficient-data, and any flag added later. A hold file the check did not write has no effect. 0 = notify only, never hold. The hold lifts only with `release-watch.mjs clear` or the operator's words 'clear hold' / 'release hold' at the start of a prompt; a lead's dismissal or an ack never lifts it.",
       "default": 30
     },
     "release_watch_hold_scope": {

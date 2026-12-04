@@ -181,6 +181,7 @@ The same principle governs cutting a versioned release (e.g. the `agent-companio
    Run it in a checkout with `core.autocrlf` false, and note the tree id (`git rev-parse HEAD^{tree}`) with the result: an unchanged tree is not run twice. Wait in the background, with `gh run list --commit <sha>` and then `gh run watch <id> --exit-status` for each run, or with `node plugins/agent-companion/scripts/pr-wait.mjs` `<sha>` (it waits for every workflow run of that commit, including runs that have not registered yet).
 3. **Then fast-forward `main` to that same sha** (`git push origin <sha>:main`). The tree was tested as it stands, so no new merge commit and no second full run is needed; after the push, confirm the runs on `main` start and go green.
 4. **Install only after green** (rules R7 to R10 below). Red CI, or a red local Windows run, is a failed release step.
+5. **Check the install loaded.** After installing, `claude plugin list --json` must show no `errors` for agent-companion. The suites cannot see a manifest the host refuses (0.31.87 shipped two `modules` entries and no hook ran), so a load error is a failed release step.
 
 **After landing (the agent-companion plugin): check every installed copy.** Landing on `main` does not update any installed copy. Run `claude plugin marketplace update agent-templates`, then `claude plugin update agent-companion@agent-templates --scope user`, then check all the copies with the plugin's own script:
 

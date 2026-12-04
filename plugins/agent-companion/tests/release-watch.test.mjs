@@ -11,6 +11,8 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SCRIPT = join(ROOT, 'scripts', 'release-watch.mjs');
 const HOUR = 3600e3;
 const T = Date.parse('2026-03-01T10:00:00Z');
+// A hold record the check itself would have written: the record plus the 'hold' row maybeHold appends beside it.
+const putOwn = (rec) => { S.writeJson(S.paths().hold, rec); S.appendRow({ at: rec.since, event: 'hold', flags: (rec.flags || []).map((x) => x.name) }); };
 process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_SCOPE = 'all'; // these tests cover the all-calls hold (0.31.75: the default scope is releases)
 
 let tmp; let state; let claude;
@@ -26,7 +28,7 @@ const W = await import('../scripts/release-watch.mjs');
 const S = await import('../hooks/lib/release-watch-state.mjs');
 const installed = (t = T) => ({ plugins: { 'agent-companion@x': [{ version: '1.2.3', lastUpdated: new Date(t).toISOString() }] } });
 const file = (n) => join(state, 'state', n);
-const flag = [{ name: 'queue-clears', value: 3.6, detail: 'x' }];
+const flag = [{ name: 'spawn-rewrites', value: 3.6, detail: 'x' }];
 const iso = (t) => new Date(t).toISOString();
 // A reply the way the hook records it: the flag was shown to the session, then a typed prompt (origin human in the transcript) is confirmed.
 const humanRec = (at, prompt) => JSON.stringify({ type: 'user', origin: { kind: 'human' }, timestamp: iso(at), message: { content: prompt } });
@@ -236,7 +238,7 @@ test('a reply before the hold stops the countdown; a reply during the hold answe
   assert.ok(humanAck(T + 60e3));
   assert.equal(S.maybeHold({ holdMinutes: 30, at: T + 5 * HOUR }), null);
   S.clear({ at: T + 6 * HOUR });
-  S.openFlag({ version: '1', flags: [{ name: 'other', value: 1 }], at: T + 7 * HOUR });
+  S.openFlag({ version: '1', flags: [{ name: 'partial-share', value: 1 }], at: T + 7 * HOUR });
   S.noteShown('s2', T + 7 * HOUR);
   S.maybeHold({ holdMinutes: 30, at: T + 8 * HOUR });
   assert.equal(S.isHoldActive(), true);
@@ -250,13 +252,13 @@ test('clear lifts the hold, logs a row, and the cooldown suppresses the same fla
   S.noteShown('s1', T);
   S.maybeHold({ holdMinutes: 30, at: T + HOUR });
   const r = S.clear({ by: 'test', at: T + 2 * HOUR });
-  assert.deepEqual(r, { flagCleared: true, holdCleared: true, heldSessions: [] });
+  assert.deepEqual(r, { flagCleared: true, holdCleared: true, heldSessions: [], ignoredRemoved: false });
   assert.equal(S.isHoldActive(), false); assert.equal(existsSync(file('release-hold.json')), false);
   assert.equal(S.flagLine(), null);
-  assert.equal(S.openFlag({ version: '1', flags: [{ name: 'queue-clears', value: 4 }], at: T + 3 * HOUR }), null, 'inside the 4 h cooldown, same size');
-  assert.ok(S.openFlag({ version: '1', flags: [{ name: 'queue-clears', value: 9 }], at: T + 3 * HOUR }), 'worsened more than 2x');
+  assert.equal(S.openFlag({ version: '1', flags: [{ name: 'spawn-rewrites', value: 4 }], at: T + 3 * HOUR }), null, 'inside the 4 h cooldown, same size');
+  assert.ok(S.openFlag({ version: '1', flags: [{ name: 'spawn-rewrites', value: 9 }], at: T + 3 * HOUR }), 'worsened more than 2x');
   S.clear({ at: T + 3.5 * HOUR });
-  assert.equal(S.openFlag({ version: '1', flags: [{ name: 'queue-clears', value: 9 }], at: T + 30 * HOUR }), null, 'answered stays answered, however much later');
+  assert.equal(S.openFlag({ version: '1', flags: [{ name: 'spawn-rewrites', value: 9 }], at: T + 30 * HOUR }), null, 'answered stays answered, however much later');
   const rows = readFileSync(file('release-watch-checks.jsonl'), 'utf8').trim().split('\n');
   assert.ok(rows.length >= 2);
 });
@@ -265,23 +267,23 @@ test('flag line: open unanswered flag and hold, silent when answered', () => {
   assert.equal(S.flagLine(), null);
   S.openFlag({ version: '1.2.3', flags: flag, at: T, check: '+4h' });
   const l = S.flagLine();
-  assert.match(l, /RELEASE WATCH 1\.2\.3/); assert.match(l, /PushNotification/); assert.match(l, /queue-clears/);
+  assert.match(l, /RELEASE WATCH 1\.2\.3/); assert.match(l, /PushNotification/); assert.match(l, /spawn-rewrites/);
   assert.ok(humanAck(T + 1));
   assert.equal(S.flagLine(), null);
   S.clear({ at: T - 1 });
-  S.openFlag({ version: '1.2.3', flags: [{ name: 'z', value: 1 }], at: T });
+  S.openFlag({ version: '1.2.3', flags: [{ name: 'api-errors', value: 1 }], at: T });
   S.noteShown('s1', T);
   S.maybeHold({ holdMinutes: 1, at: T + HOUR });
   assert.match(S.flagLine(), /RELEASE HOLD/);
 });
 
 test('flag line during a hold names flags raised later, and is unchanged without any', () => {
-  S.openFlag({ version: '1', flags: [{ name: 'z', value: 1 }], at: T });
+  S.openFlag({ version: '1', flags: [{ name: 'api-errors', value: 1 }], at: T });
   S.noteShown('s1', T);
   S.maybeHold({ holdMinutes: 1, at: T + HOUR });
   const before = S.flagLine();
   assert.match(before, /RELEASE HOLD/); assert.doesNotMatch(before, /Later checks/);
-  S.openFlag({ version: '1', flags: [{ name: 'z', value: 1 }], at: T + 2 * HOUR });
+  S.openFlag({ version: '1', flags: [{ name: 'api-errors', value: 1 }], at: T + 2 * HOUR });
   assert.equal(S.flagLine(), before, 'same flags: line unchanged');
   S.openFlag({ version: '1', flags: [{ name: 'worker-bash-fail', value: 10.7, detail: '10.7 vs limit 7' }], at: T + 3 * HOUR });
   const after = S.flagLine();
@@ -344,13 +346,13 @@ test('delivery timeline: the tick writes the flag, the lead is idle for 2 h, the
 });
 
 test('delivery: a later prompt of the same session shows the shrinking countdown without moving the start; showing never acks; a worse flag restarts it', () => {
-  S.openFlag({ version: '7.7.7', flags: [{ name: 'queue-clears', value: 3, level: 3, detail: 'x' }], at: T });
+  S.openFlag({ version: '7.7.7', flags: [{ name: 'spawn-rewrites', value: 3, level: 3, detail: 'x' }], at: T });
   hookAt(['--watch'], { session_id: 'lead-a', prompt: 'one' }, T + HOUR);
   const later = ctxOf(hookAt(['--watch'], { session_id: 'lead-a', prompt: 'ack' }, T + HOUR + 10 * 60e3));
   assert.equal(later, '', 'shown once per session (0.31.85): no repeat of the countdown on a later prompt');
   assert.equal(S.readFlag().notifiedAt, iso(T + HOUR)); assert.equal(S.readFlag().ackedAt, null);
   // a flag that is new, or has more than doubled, is a new notification: unseen again until a session shows it
-  S.openFlag({ version: '7.7.7', flags: [{ name: 'another-flag', value: 2, level: 2 }], at: T + 2 * HOUR });
+  S.openFlag({ version: '7.7.7', flags: [{ name: 'blocked-share', value: 2, level: 2 }], at: T + 2 * HOUR });
   assert.equal(S.readFlag().notifiedAt, null, 'renotify clears the first-showing time');
   assert.deepEqual(S.readFlag().shownTo, {});
   assert.equal(S.maybeHold({ holdMinutes: 30, at: T + 5 * HOUR }), null);
@@ -369,7 +371,7 @@ test('hook modes: --watch prints the flag line and leaves queued notices alone; 
   assert.match(both, /RELEASE WATCH 7\.7\.7/, 'no argument still runs the release watch');
   // --no-watch never shows the flag, so it never starts the countdown
   S.clear({ at: T + 2 * HOUR });
-  S.openFlag({ version: '7.7.7', flags: [{ name: 'fresh-one', value: 5 }], at: T + 3 * HOUR });
+  S.openFlag({ version: '7.7.7', flags: [{ name: 'hook-error-share', value: 5 }], at: T + 3 * HOUR });
   hookAt(['--no-watch'], { session_id: 'lead-n', prompt: 'p5' }, T + 4 * HOUR);
   assert.equal(S.readFlag().notifiedAt, null);
 });
@@ -446,7 +448,7 @@ test('B3: per-window rates; answered flag quiet unless its rate more than double
   const m = W.analyze({ T, nowMs: T + 2 * HOUR, winFrom: T + HOUR });
   assert.equal(m.spawns.base, 1, 'baseline is the 7 days before T'); assert.equal(m.spawns.since, 1);
   // answered: same level stays quiet, up to 2x stays quiet, over 2x comes back
-  const fl = (level) => [{ name: 'queue-clears', value: level, level, detail: 'x' }];
+  const fl = (level) => [{ name: 'spawn-rewrites', value: level, level, detail: 'x' }];
   const a = new Date(T).toISOString();
   assert.ok(S.openFlag({ version: '1', T: a, check: '+1h', flags: fl(3), at: T }));
   assert.ok(humanAck(T + 60e3));
@@ -467,7 +469,7 @@ test('B3: per-window rates; answered flag quiet unless its rate more than double
 });
 
 test('refusal text carries no clear command; clear() leaves the hold off even when the delete fails', () => {
-  S.writeJson(S.paths().hold, { since: new Date(T).toISOString(), version: '1', reason: 'r', flags: [{ name: 'a' }], clearedAt: null });
+  putOwn({ since: new Date(T).toISOString(), version: '1', reason: 'r', flags: [{ name: 'runaway' }], clearedAt: null, writtenBy: 'release-watch' });
   const msg = S.holdDenyMessage('new work');
   assert.match(msg, /clear hold/); assert.doesNotMatch(msg, /release-watch|--by|node /);
   S.openFlag({ version: '1', T: new Date(T).toISOString(), check: '+1h', flags: flag, at: T });
@@ -526,7 +528,7 @@ test('replay: routine queue activity and the hold\'s own denials over 24 h never
   assert.equal(S.flagIsOpen(), false);
 });
 
-test('replay: a real spike in the same replay still flags and holds', () => {
+test('replay: a real spike in the same replay still flags; queue-clears is notify-only and never holds', () => {
   // 0.31.84: a flag holds only when confirmed. The spike (5 h..11 h) is flagged at +8h, the first conclusive check, so that flag notifies and cannot hold;
   // the +12h check flags it again (2 of the last 3 conclusive checks), and that confirmed flag holds once a session has shown it and the countdown has run.
   seedRoutine(12 * HOUR, spread(80, T + 5 * HOUR, T + 11 * HOUR, (at) => ({ at, guard: 'demo-guard', outcome: 'deny' })));
@@ -544,10 +546,10 @@ test('replay: a real spike in the same replay still flags and holds', () => {
   assert.ok(r12.flagged.includes('queue-clears'), String(r12.flagged));
   const qc = S.readFlag().flags.find((f) => f.name === 'queue-clears');
   assert.ok(qc.confirmed === true && qc.confirmedBy === '2-of-3', 'flagged again in the next conclusive check');
-  assert.ok(S.noteShown('s1', T + 13 * HOUR)); // shown again one hour after the check
-  assert.equal(W.tick({ at: T + 13 * HOUR + 29 * 60e3, installed: installed(), holdMinutes: 30 }).held, false, 'the countdown runs from the showing');
-  assert.equal(W.tick({ at: T + 13 * HOUR + 31 * 60e3, installed: installed(), holdMinutes: 30 }).held, true);
-  assert.equal(S.isHoldActive(), true);
+  // queue-clears is notify-only (0.31.89 allow-list): confirmed and shown, it never starts a hold. The unconfirmed guard flag cannot hold either.
+  S.noteShown('s1', T + 13 * HOUR);
+  assert.equal(W.tick({ at: T + 13 * HOUR + 31 * 60e3, installed: installed(), holdMinutes: 30 }).held, false);
+  assert.equal(S.isHoldActive(), false);
 });
 
 // A routine week with enough activity to be conclusive: 12 spawns/h, 6 workers/h each running 15 Bash calls (none fail), denials at the baseline rate (1 per 5 h).
@@ -767,7 +769,7 @@ test('payload-origin', () => {
 });
 
 test('clear-words-need-typed', () => {
-  S.openFlag({ version: '1', flags: [{ name: 'z', value: 1 }], at: T });
+  S.openFlag({ version: '1', flags: [{ name: 'api-errors', value: 1 }], at: T });
   assert.ok(S.noteShown('s1', T)); // a session sees the flag: the countdown starts
   assert.ok(S.maybeHold({ holdMinutes: 1, at: T + HOUR }));
   assert.equal(S.noteCandidate({ sessionId: 's1', transcriptPath: 'fake', prompt: 'build is green', at: T + HOUR + MIN }), false, 'during a hold only the clear words are recorded');
@@ -1298,7 +1300,7 @@ test('a new hold starts a new list, and a stale cleared notice is not shown duri
   startHold();
   S.noteHeld({ session_id: 'lead-a' }, T + 2 * HOUR);
   S.clear({ at: T + 3 * HOUR });
-  S.openFlag({ version: '2', flags: [{ name: 'other', value: 1 }], at: T + 10 * HOUR });
+  S.openFlag({ version: '2', flags: [{ name: 'partial-share', value: 1 }], at: T + 10 * HOUR });
   S.noteShown('s9', T + 10 * HOUR);
   S.maybeHold({ holdMinutes: 30, at: T + 12 * HOUR });
   assert.equal(S.clearedNotice('lead-a', T + 12 * HOUR), null, 'held again: no cleared notice');
@@ -1521,12 +1523,12 @@ test('isAckText: ordinary acks match, near-misses and questions do not', () => {
 
 test('compat: a 0.31.70 flag with no chain field still matches its cooldown keys; an old hook-signature key holds for the normalised name', () => {
   const raw = 'hook-signature:PreToolUse:Bash exit 12 in /a/b/c.mjs';
-  S.openFlag({ version: '1', T, chain: T, flags: [{ name: 'queue-clears', value: 3.6, level: 3.6 }, { name: raw, value: 3, level: 3 }], at: T + MIN });
+  S.openFlag({ version: '1', T, chain: T, flags: [{ name: 'spawn-rewrites', value: 3.6, level: 3.6 }, { name: raw, value: 3, level: 3 }], at: T + MIN });
   S.clear({ by: 'operator', at: T + 2 * MIN });
   const f = S.readFlag();
   delete f.chain; // 0.31.70 shape: no chain field, the cooldown key is the baseline anchor
   S.writeJson(S.paths().flag, f);
-  assert.equal(S.openFlag({ version: '1', T, chain: T, flags: [{ name: 'queue-clears', value: 3.6, level: 3.6 }], at: T + 3 * MIN }), null, 'the old cooldown key still answers');
+  assert.equal(S.openFlag({ version: '1', T, chain: T, flags: [{ name: 'spawn-rewrites', value: 3.6, level: 3.6 }], at: T + 3 * MIN }), null, 'the old cooldown key still answers');
   assert.equal(S.openFlag({ version: '1', T, chain: T, flags: [{ name: 'hook-signature:PreToolUse:Bash exit N in <path>', value: 3, level: 3 }], at: T + 3 * MIN }), null, 'the old raw signature name answers the normalised one');
 });
 
@@ -1536,7 +1538,7 @@ test('clear: removes a stale hold-session list; keeps one that still owes messag
   S.openFlag({ version: '1', flags: flag, at: T });
   S.clear({ by: 'operator', at: T + MIN });
   assert.equal(existsSync(listF), false, 'the stale list of an earlier hold is gone');
-  S.writeJson(S.paths().hold, { since: iso(T), version: '1', reason: 'x', flags: [], clearedAt: null });
+  putOwn({ since: iso(T), version: '1', reason: 'x', flags: [{ name: 'runaway' }], clearedAt: null, writtenBy: 'release-watch' });
   S.writeJson(listF, { holdSince: iso(T), sessions: [{ sessionId: 'lead-a', agentId: null, cwd: '/w' }], clearedAt: null, noticed: {} });
   S.clear({ by: 'operator', at: T + 2 * MIN });
   assert.ok(S.readJson(listF).owed, 'a lift keeps the list: its messages are owed to the next lead');
@@ -1551,7 +1553,7 @@ test('clear: removes a stale hold-session list; keeps one that still owes messag
 
 test('clear: a second clear after the claim does not take the cleared notice from a held lead (review scenario)', () => {
   const listF = S.paths().heldSessions;
-  S.writeJson(S.paths().hold, { since: iso(T), version: '1', reason: 'x', flags: [], clearedAt: null });
+  putOwn({ since: iso(T), version: '1', reason: 'x', flags: [{ name: 'runaway' }], clearedAt: null, writtenBy: 'release-watch' });
   S.writeJson(listF, { holdSince: iso(T), sessions: [{ sessionId: 'lead-a', agentId: null, cwd: '/w' }], clearedAt: null, noticed: {} });
   S.clear({ by: 'operator', at: T + MIN });                 // the lift: the list is kept and owes messages
   S.takeOwedMessages('lead-b', T + 2 * MIN);                // the CLI clear's own hook claims them at once
@@ -1562,7 +1564,7 @@ test('clear: a second clear after the claim does not take the cleared notice fro
 test('clear: a list from an earlier hold is dropped when a new hold is lifted', () => {
   const listF = S.paths().heldSessions;
   S.writeJson(listF, { holdSince: iso(T - 5 * HOUR), sessions: [{ sessionId: 'old', agentId: null }], clearedAt: null, noticed: {} });
-  S.writeJson(S.paths().hold, { since: iso(T), version: '1', reason: 'x', flags: [], clearedAt: null });
+  putOwn({ since: iso(T), version: '1', reason: 'x', flags: [{ name: 'runaway' }], clearedAt: null, writtenBy: 'release-watch' });
   const r = S.clear({ by: 'operator', at: T + MIN });
   assert.equal(r.holdCleared, true);
   assert.equal(existsSync(listF), false);
@@ -1740,12 +1742,12 @@ test('floor: exactly 8 events over 30 samples holds', () => {
 test('floor: severity flags (runaway) hold on one event; options move or switch off the floor', () => {
   assert.ok(holdAfter([{ name: 'runaway', value: 1, events: 1, n: 0 }]), 'runaway with 1 event still starts a hold');
   assert.equal(S.meetsHoldFloor({ name: 'runaway', events: 1, n: 1 }), true);
-  assert.equal(S.meetsHoldFloor({ name: 'other', events: 1, n: 1 }), false);
-  assert.equal(S.meetsHoldFloor({ name: 'other', value: 3 }), true, 'a flag with no counts cannot be judged small');
+  assert.equal(S.meetsHoldFloor({ name: 'partial-share', events: 1, n: 1 }), false);
+  assert.equal(S.meetsHoldFloor({ name: 'partial-share', value: 3 }), true, 'a flag with no counts cannot be judged small');
   assert.equal(S.meetsHoldFloor({ name: 'guard:x/deny', events: 30, n: 5 }), true, 'n is active hours for guard:* and queue-clears: only the event floor applies');
   assert.equal(S.meetsHoldFloor({ name: 'guard:x/deny', events: 3, n: 5 }), false);
   process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_MIN_EVENTS = '0'; process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_MIN_N = '0';
-  try { assert.equal(S.meetsHoldFloor({ name: 'other', events: 1, n: 1 }), true, 'floor 0 = off'); }
+  try { assert.equal(S.meetsHoldFloor({ name: 'partial-share', events: 1, n: 1 }), true, 'floor 0 = off'); }
   finally { delete process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_MIN_EVENTS; delete process.env.CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_HOLD_MIN_N; }
 });
 
@@ -1806,7 +1808,8 @@ test('0.31.76 partial-share: a planned hand-off ending is not a partial; unplann
 test('0.31.76 replay: the E7 window (4 retries of one agent, 54% partial that is hand-offs) gives no flag and no hold', () => {
   const m = replayFixture({ denials: [0, 1, 2, 3].map((i) => denial('agent-fake-a', 'type-required', i)), planned: 12, unplanned: 1, done: 11 });
   const e = W.evaluate(m);
-  assert.deepEqual(e.flags.map((f) => f.name).filter((x) => x !== 'usage-source-empty'), [], 'the fixture has no usage source, which never holds');
+  assert.deepEqual(e.flags.map((f) => f.name).filter((x) => S.canHold(x)), [], 'no flag that can hold; the fixture has no usage source, and usage-source-empty is notify-only');
+  assert.ok(e.metrics.every((x) => x.hold === S.canHold(x.name)), 'a metric holds only when its flag is on the allow-list');
   assert.ok(!e.metrics.some((x) => x.hold && x.status === 'flag'));
 });
 
@@ -1864,7 +1867,7 @@ test('0.31.84 flag commands: a subagent running dismiss, verdict, clear or reope
 
 test('0.31.84 dismiss: a flag in FLOOR_EXEMPT_FLAGS (runaway) is refused, alone or among others; nothing changes', () => {
   assert.ok(S.FLOOR_EXEMPT_FLAGS.has('runaway'));
-  for (const [i, flags] of [[{ name: 'runaway', value: 9, detail: 'x' }], [{ name: 'queue-clears', value: 3.6 }, { name: 'runaway', value: 9 }]].entries()) {
+  for (const [i, flags] of [[{ name: 'runaway', value: 9, detail: 'x' }], [{ name: 'spawn-rewrites', value: 3.6 }, { name: 'runaway', value: 9 }]].entries()) {
     S.openFlag({ version: '1', T: i + 1, flags, at: T }); // a new install time per case: the clear of the first answers its names for that time only
     const r = S.dismissFlag({ cause: 'designed', reason: GOOD_REASON, at: T + 1000 });
     assert.equal(r.ok, false); assert.match(r.message, /runaway holds on one event/);
@@ -1889,10 +1892,10 @@ test('0.31.84 flag line: an unanswered flag tells the lead to analyse first and 
 
 test('0.31.84 flag-open row: one per episode, not per renotify', () => {
   S.openFlag({ version: '1', flags: flag, at: T });
-  S.openFlag({ version: '1', flags: [{ name: 'other', value: 1 }], at: T + HOUR });
+  S.openFlag({ version: '1', flags: [{ name: 'partial-share', value: 1 }], at: T + HOUR });
   const r = rowsOf('flag-open');
   assert.equal(r.length, 1);
-  assert.deepEqual([r[0].episode, r[0].version, r[0].flags], [iso(T), '1', [{ name: 'queue-clears', value: 3.6 }]]);
+  assert.deepEqual([r[0].episode, r[0].version, r[0].flags], [iso(T), '1', [{ name: 'spawn-rewrites', value: 3.6 }]]);
 });
 
 test('0.31.84 dismiss: refused for another cause, an empty or short reason, or no open flag; nothing changes', () => {
@@ -1921,7 +1924,7 @@ test('0.31.84 dismiss: closes the flag so no hold starts, writes the row and the
   assert.deepEqual([d[0].origin, d[0].cause, d[0].verdict, d[0].episode, d[0].duringHold], ['lead', 'designed', 'false', iso(T), false]);
   assert.deepEqual(S.episodes().map((e) => e.verdict), [{ verdict: 'false', cause: 'designed', by: 'lead' }]);
   const md = decisions();
-  const want = `- [ ] ${iso(T + 10 * 60e3).slice(0, 10)} agent-companion | DISMISSED release-watch flag queue-clears=3.6 on 1.2.3 (designed): ${GOOD_REASON}. Reverse: say "reopen flag".`;
+  const want = `- [ ] ${iso(T + 10 * 60e3).slice(0, 10)} agent-companion | DISMISSED release-watch flag spawn-rewrites=3.6 on 1.2.3 (designed): ${GOOD_REASON}. Reverse: say "reopen flag".`;
   const i = md.indexOf(want);
   assert.ok(i > 0, 'the line is in the log');
   assert.ok(i < md.indexOf('old item'), 'first under Pending review, above the older item');
@@ -1932,7 +1935,7 @@ test('0.31.84 dismiss: closes the flag so no hold starts, writes the row and the
 test('0.31.84 dismiss: with no decision log yet one is created with the heading', () => {
   S.openFlag({ version: '1', flags: flag, at: T });
   assert.equal(S.dismissFlag({ cause: 'miscount', reason: GOOD_REASON, at: T }).ok, true);
-  assert.match(decisions(), /^## Pending review\n\n- \[ \] .*DISMISSED release-watch flag queue-clears=3\.6 on 1 \(miscount\)/);
+  assert.match(decisions(), /^## Pending review\n\n- \[ \] .*DISMISSED release-watch flag spawn-rewrites=3\.6 on 1 \(miscount\)/);
 });
 
 test('0.31.84 dismissal notice: shown once per lead session with the cause and how to overturn it; status shows it; "reopen flag" overturns it and the countdown restarts at the next showing', () => {
@@ -1940,7 +1943,7 @@ test('0.31.84 dismissal notice: shown once per lead session with the cause and h
   S.noteShown('s1', T);
   S.dismissFlag({ cause: 'designed', reason: GOOD_REASON, at: T + 60e3 });
   const n = S.flagLine({ at: T + 2 * 60e3, sessionId: 's2' });
-  assert.match(n, /DISMISSED/); assert.match(n, /queue-clears=3\.6/); assert.match(n, /designed: the flagged denials/); assert.match(n, /"reopen flag"/);
+  assert.match(n, /DISMISSED/); assert.match(n, /spawn-rewrites=3\.6/); assert.match(n, /designed: the flagged denials/); assert.match(n, /"reopen flag"/);
   assert.equal(S.flagLine({ at: T + 3 * 60e3, sessionId: 's2' }), null, 'once per session');
   assert.match(S.flagLine({ at: T + 3 * 60e3, sessionId: 's3' }), /DISMISSED/, 'another session still sees it');
   assert.equal(S.flagLine({ at: T + 13 * HOUR, sessionId: 's4' }), null, 'not after 12 hours');
@@ -2059,7 +2062,7 @@ test('0.31.84 CLI: dismiss and verdict commands exit 0 on success and 2 with the
   assert.equal(short.status, 2); assert.match(short.stderr, /at least 20/);
   const ok = cli('dismiss', '--cause', 'designed', '--reason', GOOD_REASON);
   assert.equal(ok.status, 0, ok.stderr); assert.match(ok.stdout, /dismissed \(designed\)/);
-  assert.match(decisions(), /DISMISSED release-watch flag queue-clears=3\.6/);
+  assert.match(decisions(), /DISMISSED release-watch flag spawn-rewrites=3\.6/);
   assert.equal(cli('dismiss', '--cause', 'designed', '--reason', GOOD_REASON).status, 2, 'already closed');
   assert.equal(cli('verdict', '--real').status, 2);
   assert.equal(cli('verdict', '--real', '--false', '--cause', 'x').status, 2);

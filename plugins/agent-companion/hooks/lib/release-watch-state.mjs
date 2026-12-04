@@ -3,7 +3,10 @@
 // Files, all under <state root>/state/ (fail open on a missing or unparseable file):
 //   release-watch-run.json    the schedule for the newest install: T, version, due[], done[], prevT
 //   release-watch-flag.json   the open flag: flags[], notifiedAt, ackedAt, clearedAt, cooldown{}
-//   release-hold.json         the hold: { since, version, reason, flags, workers, clearedAt }
+//   release-hold.json         the hold: { since, version, reason, flags, workers, clearedAt, writtenBy }. Only the check writes it (maybeHold), and a record counts only when
+//                             (1) release-watch-checks.jsonl has a 'hold' row whose `at` equals its `since` and (2) a flag in it is on the HOLD_FLAGS allow-list today.
+//                             Only waste and broken-worker flags are on that list; every other flag (usage cost and speed, watch health, anything added later) notifies and never holds.
+//                             Any other hold file is ignored everywhere; the tick (or the operator's clear) copies it to a dated .ignored file and removes it.
 //   release-hold-sessions.json  sessions shown the hold notice or refused by it: { holdSince, sessions[], clearedAt, noticed{} }
 //   release-owner.json          the session that last ran `claude plugin install|update agent-companion`: { session, at, transcriptPath }
 //   release-watch-checks.jsonl  one row per check and per clear
@@ -100,9 +103,12 @@ const candKey = (c) => `${c.session}|${c.at}|${c.sha}|${c.reopen ? 'r' : c.clear
 // cooldown[name] = { level, T, at }, and the flag comes back only when a later window's level is more than WORSEN_FACTOR
 // times the answered level. Levels are rates (per hour, per 100 spawns or a share), so a count that merely grows cannot get around it.
 // flags: [{ name, value, level?, detail? }]. Returns the flag object written, or null when nothing new.
-// Flags that report on the watch itself, not on the release: they show in the check, the tick and the flag line, but never start a hold
-// (a fresh install with no telemetry would otherwise hold all work).
-export const NO_HOLD_FLAGS = new Set(['usage-source-empty', 'harness-refusals', 'insufficient-data']);
+// Allow-list (0.31.89 fix round): only these flags can ever start a hold. They are waste or broken-worker evidence. Every other flag, including any flag added later,
+// notifies and never holds: usage speed and usage cost are never a reason, and watch-health flags (usage-source-empty, harness-refusals, insufficient-data) report on the watch itself.
+// Notify-only today: units-per-worker, units-p90, context-over-150k, queue-clears, hook-timeout-share, worker-usage, usage-source-empty, harness-refusals, insufficient-data.
+export const HOLD_FLAGS = new Set(['runaway', 'struggle', 'polling-waste', 'spawn-rewrites', 'queue-denied', 'no-final-status', 'partial-share', 'blocked-share', 'api-errors', 'hook-error-share', 'worker-bash-fail', 'handoff-hard-deny', 'handoff-end-block']);
+export const HOLD_FLAG_PREFIXES = ['guard:', 'hook-signature:'];
+export const canHold = (name) => { const n = String(name || ''); return HOLD_FLAGS.has(n) || HOLD_FLAG_PREFIXES.some((p) => n.startsWith(p)); };
 // Sample floor (0.31.75): a flag starts a hold only when it carries at least release_watch_hold_min_events events AND release_watch_hold_min_n
 // samples (n: spawns, workers or finished workers, whatever the flag's rate is over). Below it the flag still notifies, never holds. 0 turns a floor off.
 // A flag that carries no count (a legacy v1 row) cannot be judged small and passes. Defaults come from the check history (README, 0.31.75).
@@ -130,7 +136,7 @@ export function holdScope() {
 }
 // 0.31.84: a flag holds only when it is confirmed (chainChecks sets confirmed: the same metric flagged in 2 of the last 3 conclusive checks of the release,
 // or the since-install window breaches it too). A flag without the field (written before 0.31.84) is treated as confirmed, so an old open flag still holds.
-const holdable = (flags) => (Array.isArray(flags) ? flags : []).filter((x) => x && !NO_HOLD_FLAGS.has(x.name) && x.confirmed !== false && meetsHoldFloor(x));
+const holdable = (flags) => (Array.isArray(flags) ? flags : []).filter((x) => x && canHold(x.name) && x.confirmed !== false && meetsHoldFloor(x));
 export const holdableFlags = holdable;
 const levelOf = (f) => (typeof f.level === 'number' ? f.level : typeof f.value === 'number' ? f.value : null);
 // 0.31.70 named a hook-signature flag with the raw error text; 0.31.71 collapses paths and numbers first. An answer stored under the old name still holds for the new one, so the upgrade does not raise it again.
@@ -162,7 +168,7 @@ function openFlagLocked({ version, T, chain, check, flags, at = now() } = {}) {
     const open = flagIsOpen(old);
     const oldByName = new Map(open ? old.flags.map((o) => [o.name, o]) : []);
     // Renotify (restart the countdown) only for a name not already in the open flag, or one that doubled since it was raised.
-    // A watch-health flag (NO_HOLD_FLAGS) joining an answered flag never restarts the countdown: it could not hold, and it must not re-open the hold path of the flag already answered.
+    // A watch-health flag (not on the HOLD_FLAGS allow-list) joining an answered flag never restarts the countdown: it could not hold, and it must not re-open the hold path of the flag already answered.
     // 0.31.77: also when a flag first notified below the hold floor now meets it (the old copy is not holdable): the grace runs from when the flag first
     // meets the floor, not from the earlier showing. An answered flag (ackedAt) stays answered.
     const renotify = !open || holdable(fresh).some((f) => { const o = oldByName.get(f.name); const lo = o && levelOf(o); const l = levelOf(f); return !o || (lo > 0 && l > lo * WORSEN_FACTOR) || (!old.ackedAt && !holdable([o]).length); });
@@ -609,8 +615,59 @@ export function noteReply() { return false; }
 // ---- hold ----
 export function readHold() { return readJson(paths().hold); }
 // Held only while the file exists with neither clearedAt nor ackedAt: a failed delete can't leave a stuck hold.
+// 0.31.89: only a hold the release-watch check wrote counts. A record counts only when (1) release-watch-checks.jsonl has a 'hold' row whose `at` equals the record's `since`
+// (maybeHold writes that row with the record), and (2) at least one flag named in the record is on the HOLD_FLAGS allow-list today, and (3) it carries the writtenBy marker or,
+// for a hold written before the marker existed, every field maybeHold writes. The marker alone is never enough: a hand-written record can copy it.
+export const HOLD_WRITER = 'release-watch';
+let holdRowCache = { key: null, set: null };
+const holdRowTimes = () => {
+  try {
+    const f = paths().checks; const st = statSync(f); const key = `${f}|${st.mtimeMs}|${st.size}`;
+    if (holdRowCache.key === key) return holdRowCache.set;
+    const set = new Set();
+    for (const l of readFileSync(f, 'utf8').split('\n')) { if (!l || !l.includes('"hold"')) continue; try { const r = JSON.parse(l); if (r && r.event === 'hold' && typeof r.at === 'string') set.add(r.at); } catch { /* skip */ } }
+    holdRowCache = { key, set };
+    return set;
+  } catch { return new Set(); }
+};
+export function isOwnHold(h) {
+  try {
+    if (!h || typeof h !== 'object') return false;
+    if (!Array.isArray(h.flags) || !h.flags.some((x) => x && typeof x.name === 'string' && canHold(x.name))) return false;
+    if (typeof h.since !== 'string' || !holdRowTimes().has(h.since)) return false;
+    if (h.writtenBy === HOLD_WRITER) return true;
+    return Date.parse(h.since) > 0 && typeof h.reason === 'string' && h.reason.startsWith('release watch flagged ')
+      && h.flags.every((x) => x && typeof x.name === 'string')
+      && h.workers === 'handoff' && 'version' in h && 'clearedAt' in h;
+  } catch { return false; }
+}
+// A hold file the check did not write (hand-written, or not matching the check's own rows): it has no effect anywhere. The tick and the operator's clear remove it.
+export function ignoredHold() {
+  try { const h = readHold(); return h && typeof h === 'object' && !isOwnHold(h) ? h : null; } catch { return null; }
+}
+export const IGNORED_HOLD_MESSAGE = 'removed a hold file the release-watch check did not write';
+// Copies the file to a dated .ignored file beside it, deletes it and logs a row. Returns true when a file was removed.
+// A file younger than IGNORED_HOLD_MIN_AGE_MS is never removed: maybeHold writes the file before its 'hold' row and another process may be mid temp-file rename
+// (readHold returns null for an instant), so a legitimate hold can look foreign for a moment. Older files that fail isOwnHold, unparseable ones included, are backed up and removed.
+// Rule for the gates: isHoldActive is true only for a hold that passes isOwnHold, so an unreadable, hand-written or too-new file never blocks anything (fail open),
+// and removal needs a file that has stayed non-own for the whole age window, so a legitimate hold is never deleted.
+export const IGNORED_HOLD_MIN_AGE_MS = 60e3;
+export function removeIgnoredHold({ at = now(), by = 'tick' } = {}) {
+  try {
+    const f = paths().hold;
+    if (!existsSync(f)) return false;
+    let mtime; try { mtime = statSync(f).mtimeMs; } catch { return false; }
+    if (!(Date.now() - mtime >= IGNORED_HOLD_MIN_AGE_MS)) return false; // fresh (or a future mtime): left for a later tick
+    const h = readHold();
+    if (h && typeof h === 'object' && isOwnHold(h)) return false;
+    try { writeFileSync(`${f}.${iso(at).replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}.ignored`, readFileSync(f)); } catch { /* the copy is best effort */ }
+    try { unlinkSync(f); } catch { return false; }
+    appendRow({ at: iso(at), event: 'hold-ignored-removed', by, reason: h && typeof h === 'object' && typeof h.reason === 'string' ? h.reason.slice(0, 200) : null, note: IGNORED_HOLD_MESSAGE });
+    return true;
+  } catch { return false; }
+}
 export function isHoldActive() {
-  try { const h = readHold(); return !!(h && !h.clearedAt && !h.ackedAt); } catch { return false; }
+  try { const h = readHold(); return !!(h && isOwnHold(h) && !h.clearedAt && !h.ackedAt); } catch { return false; }
 }
 
 const lastRow = (event) => {
@@ -639,7 +696,7 @@ export function holdIntervals(nowMs = now()) {
     } catch { /* no rows */ }
     if (from != null) out.push([from, nowMs + HOLD_GRACE_MS]);
     const h = readHold();
-    const hs = h && Date.parse(h.since);
+    const hs = h && isOwnHold(h) && Date.parse(h.since);
     if (hs > 0 && !out.some(([a]) => a === hs)) { const ce = Date.parse(h.clearedAt || h.ackedAt); out.push([hs, (ce > 0 ? ce : nowMs) + HOLD_GRACE_MS]); }
   } catch { /* fail open: no intervals */ }
   return out;
@@ -665,7 +722,7 @@ export function maybeHold({ holdMinutes, at = now() } = {}) {
     const hold = {
       since: iso(at), version: f.version ?? null,
       reason: `release watch flagged ${hf.map((x) => x.name).join(', ')} and nobody answered within ${delay} min`,
-      flags: hf, workers: 'handoff', clearedAt: null,
+      flags: hf, workers: 'handoff', clearedAt: null, writtenBy: HOLD_WRITER,
     };
     if (!writeJson(paths().hold, hold)) return null;
     appendRow({ at: iso(at), event: 'hold', version: hold.version, flags: hf.map((x) => x.name) });
@@ -677,7 +734,7 @@ export function maybeHold({ holdMinutes, at = now() } = {}) {
 // Writes the cleared state first (atomic temp + rename) and checks it by reading it back; the file delete is best effort.
 // The hold reader honours clearedAt, so a failed delete cannot leave the hold stuck or bring it back.
 export function clear({ by = 'operator', at = now() } = {}) {
-  const out = { flagCleared: false, holdCleared: false, heldSessions: [] };
+  const out = { flagCleared: false, holdCleared: false, ignoredRemoved: false, heldSessions: [] };
   try {
     out.heldSessions = withLocalIds(heldSessions());
     locked(paths().flag, () => { // read, write and read-back under the flag's lock
@@ -691,7 +748,9 @@ export function clear({ by = 'operator', at = now() } = {}) {
       }
     });
     const h = readHold();
-    if (h && !h.clearedAt) {
+    if (h && !isOwnHold(h)) out.ignoredRemoved = removeIgnoredHold({ at, by }); // an ignored record: copied aside and removed, but there is no hold to lift or announce
+    else if (!h && existsSync(paths().hold)) out.ignoredRemoved = removeIgnoredHold({ at, by }); // an unparseable file: the same
+    else if (h && !h.clearedAt) {
       writeJson(paths().hold, { ...h, clearedAt: iso(at), clearedBy: by });
       try { unlinkSync(paths().hold); } catch { /* fail open: the cleared state written above already lifts it */ }
       out.holdCleared = !isHoldActive();
@@ -1316,15 +1375,28 @@ export function flagLine({ at = now(), sessionId = null, cwd = null, eventTurn =
       }
       if (!mayNotify('flag', f.openedAt, sessionId, cwd, at)) return null; // another project's lead: the owner handles the flag
     }
-    const names = f.flags.map((x) => x.name + (x.detail ? ` (${x.detail})` : '') + (x.confirmed === false ? ' [unconfirmed: flagged in this check only, will not hold]' : '')).join('; ');
+    const names = f.flags.map((x) => x.name + (x.detail ? ` (${x.detail})` : '') + (!canHold(x.name) ? ' [notifies only]' : x.confirmed === false ? ' [unconfirmed: flagged in this check only, will not hold]' : '')).join('; ');
+    // The countdown sentence covers only the flags that can hold; every other flag in the set is named as notify-only.
+    const hf = holdable(f.flags);
+    const d = Number(opt('release_watch_hold_minutes', 30));
+    const counting = hf.length > 0 && d > 0;
+    const notifyOnly = f.flags.filter((x) => x && !canHold(x.name));
+    const unconfirmed = f.flags.filter((x) => x && canHold(x.name) && x.confirmed === false && meetsHoldFloor(x));
+    const belowFloor = f.flags.filter((x) => x && canHold(x.name) && !meetsHoldFloor(x));
+    const others = notifyOnly.length || unconfirmed.length || belowFloor.length;
     let when = '';
-    if (holdable(f.flags).length) {
-      const d = Number(opt('release_watch_hold_minutes', 30));
-      if (d > 0) {
-        const n = Date.parse(f.notifiedAt); const start = n > 0 ? n : at; // never shown yet: this showing starts the countdown
-        const left = Math.max(0, Math.ceil((start + d * 60e3 - at) / 60e3));
-        when = `Hold countdown: ${left} min left; unanswered, ${holdScope() === 'all' ? 'new agents and heavy jobs' : 'agent-companion release and install actions'} are held at ${iso(start + d * 60e3)} (options release_watch_hold_minutes, release_watch_hold_scope). `;
-      }
+    if (counting) {
+      const n = Date.parse(f.notifiedAt); const start = n > 0 ? n : at; // never shown yet: this showing starts the countdown
+      const left = Math.max(0, Math.ceil((start + d * 60e3 - at) / 60e3));
+      when = `Hold countdown: ${left} min left for ${hf.map((x) => x.name).join(', ')}; unanswered, ${holdScope() === 'all' ? 'new agents and heavy jobs' : 'agent-companion release and install actions'} are held at ${iso(start + d * 60e3)} (options release_watch_hold_minutes, release_watch_hold_scope).${others ? ' The other flags in this set notify only.' : ''} `;
+    } else if (hf.length) {
+      when = 'The hold is switched off (release_watch_hold_minutes=0): this flag notifies only and no work is held. ';
+    } else {
+      const parts = [];
+      if (notifyOnly.length) parts.push(`${notifyOnly.map((x) => x.name).join(', ')}: notify-only, never starts a hold`);
+      if (unconfirmed.length) parts.push('an unconfirmed flag (one check so far) holds only when a second check of this release flags it again, or the since-install window also breaches it: it notifies but will not hold');
+      if (belowFloor.length) parts.push('a flag below the hold floor (options release_watch_hold_min_events, release_watch_hold_min_n) notifies but never holds');
+      when = `${parts.join('; ')}; no countdown is running. `;
     }
     if (remind) {
       // Re-read under the flag's lock: an ack, a dismissal or another session's stamp that landed since must not be overwritten (and an answered flag gets no reminder).
@@ -1335,10 +1407,10 @@ export function flagLine({ at = now(), sessionId = null, cwd = null, eventTurn =
         return true;
       });
       if (still === false) return null;
-      return `[agent-companion] RELEASE WATCH ${f.version || ''} reminder: the flag ${names} (opened ${f.openedAt}) is still open and unanswered. If you have not told the operator, push-notify them now and relay their answer. ${when}Only the operator's words answer it ("ack", "keep it", "no rollback" at the start of the reply).`;
+      return `[agent-companion] RELEASE WATCH ${f.version || ''} reminder: the flag ${names} (opened ${f.openedAt}) is still open and unanswered. If you have not told the operator, push-notify them now and relay their answer. ${when}Only the operator's words answer it ("ack", "keep it", "no rollback" at the start of the reply). The check starts any hold by itself; agents never write release-hold.json and never stop work over usage speed.`;
     }
     if (sessionId) recordShown('flag', f.openedAt, sessionId, { label: f.flags.map((x) => x.name).join(', '), version: f.version ?? null, at });
-    return `[agent-companion] RELEASE WATCH ${f.version || ''} check ${f.check ?? '?'}: ${names}. Analyse it first: run \`node <plugin>/scripts/release-watch.mjs status\` and read the flagged workers' transcripts. If the flagged events are designed behaviour or a counting error, dismiss it: \`node <plugin>/scripts/release-watch.mjs dismiss --cause designed|miscount --reason "<evidence>"\` (the reason is at least ${DISMISS_MIN_REASON} characters; it is logged in the operator's decision log and the operator can overturn it by saying "reopen flag"). Otherwise push-notify the operator at once (PushNotification) and relay their answer. Only the operator's words answer the flag: "ack", "keep it", "no rollback" at the start of the reply; a question or a request for analysis leaves it open and the countdown running. ${when || (holdable(f.flags).length ? `Unanswered, ${holdScope() === 'all' ? 'new agents and heavy jobs' : 'agent-companion release and install actions'} are held after the delay (option release_watch_hold_minutes); ` : (f.flags.some((x) => x && !NO_HOLD_FLAGS.has(x.name) && x.confirmed === false && meetsHoldFloor(x)) ? 'This flag is unconfirmed (one check so far; it holds only when a second check of this release flags it again, or the since-install window also breaches it): it notifies but will not hold; ' : f.flags.some((x) => x && !NO_HOLD_FLAGS.has(x.name)) ? 'This flag is below the hold floor (options release_watch_hold_min_events, release_watch_hold_min_n): it notifies but never holds; ' : 'This flag never starts a hold; '))}run \`node <plugin>/scripts/release-watch.mjs status\` for detail.`;
+    return `[agent-companion] RELEASE WATCH ${f.version || ''} check ${f.check ?? '?'}: ${names}. Analyse it first: run \`node <plugin>/scripts/release-watch.mjs status\` and read the flagged workers' transcripts. If the flagged events are designed behaviour or a counting error, dismiss it: \`node <plugin>/scripts/release-watch.mjs dismiss --cause designed|miscount --reason "<evidence>"\` (the reason is at least ${DISMISS_MIN_REASON} characters; it is logged in the operator's decision log and the operator can overturn it by saying "reopen flag"). Otherwise push-notify the operator at once (PushNotification) and relay their answer. Only the operator's words answer the flag: "ack", "keep it", "no rollback" at the start of the reply; a question or a request for analysis leaves it open${counting ? ' and the countdown running' : ''}. ${when}run \`node <plugin>/scripts/release-watch.mjs status\` for detail. The check starts any hold by itself; agents never write release-hold.json and never stop work over usage speed.`;
   } catch { return null; }
 }
 

@@ -13,7 +13,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const HOUR = 3600e3;
 const T = Date.parse('2026-03-01T10:00:00Z');
 const iso = (t) => new Date(t).toISOString();
-const flag = [{ name: 'queue-clears', value: 3.6, detail: 'x' }];
+const flag = [{ name: 'spawn-rewrites', value: 3.6, detail: 'x' }];
 
 let tmp; let state; let claude;
 beforeEach(() => {
@@ -43,7 +43,7 @@ test('withdrawal: after an operator ack every other session shown the flag gets 
   assert.ok(ackFrom('s1', T + 60e3));
   assert.equal(S.withdrawalLine({ sessionId: 's1', at: T + 70e3 }), null, 'the session that typed the ack knows');
   const l = S.withdrawalLine({ sessionId: 's2', at: T + 80e3 });
-  assert.match(l, /release-watch flag queue-clears \(release 9\) was closed at .* by the operator \(ack\)/);
+  assert.match(l, /release-watch flag spawn-rewrites \(release 9\) was closed at .* by the operator \(ack\)/);
   assert.match(l, /drop any pending ask to the operator about it \("ack", "clear hold"\)/);
   assert.match(l, /recap and your next-step box/);
   assert.match(l, /do not relay it again/);

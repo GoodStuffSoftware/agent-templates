@@ -577,7 +577,7 @@ export function evaluate(m, opts = {}) {
   const cnt = (pct, n) => Math.round((pct || 0) * (n || 0) / 100);
   // level: the rate the flag is judged on later (per hour, per 100 spawns, a share). A count flag carries count / window hours.
   const alpha = alphaOf(opts);
-  const add = (name, { value, limit = null, base = null, n, minN = 0, events, minEv = 0, over, unit = '', detail = '', level = value, hold = !S.NO_HOLD_FLAGS.has(name), stat = {} }) => {
+  const add = (name, { value, limit = null, base = null, n, minN = 0, events, minEv = 0, over, unit = '', detail = '', level = value, hold = S.canHold(name), stat = {} }) => {
     let status = n < minN ? 'inconclusive' : (events < minEv || value == null) ? 'ok' : over ? 'flag' : 'ok';
     // A key whose first evidence is under release_watch_new_metric_days before the install has no full baseline: shown, never flagged or held.
     const fs0 = seen[name]; let newUntil;
@@ -853,7 +853,7 @@ function chainChecks({ rs, P, at, analyzeFn, res }) {
   if (flags.length) {
     const prior = lead.verdicts || [];
     let c = confirmFlags({ flags, prior });
-    if (c.some((f) => f.confirmed === false && !S.NO_HOLD_FLAGS.has(f.name))) c = confirmFlags({ flags, prior, cumulative: sinceInstallFlags({ newest, at, analyzeFn, winFrom }) });
+    if (c.some((f) => f.confirmed === false && S.canHold(f.name))) c = confirmFlags({ flags, prior, cumulative: sinceInstallFlags({ newest, at, analyzeFn, winFrom }) });
     flags = c;
   }
   const late = at - lead.due[last] > LATE_MS;
@@ -1023,6 +1023,7 @@ export function tick({ at = S.now(), installed, holdMinutes, run: analyzeFn = an
   const res = { ran: false, checks: [], flagged: [], held: false, installed: false, verdict: null };
   try {
     const P = S.paths();
+    if (S.removeIgnoredHold({ at, by: 'tick' })) res.ignoredHoldRemoved = true; // a hold file the check did not write is ignored everywhere; the tick removes it (a copy is kept beside it)
     const mig = migrateFlag({ at, run: analyzeFn });
     if (mig) res.migrated = mig;
     // Standing health: independent of any install, reports only (never the flag, the hold or the chain).
@@ -1073,7 +1074,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
   if (inst && !(rs && rs.releases.some((r) => r.T === inst.T))) pending = { version: inst.version, T: iso(inst.T), armBy: iso(Math.floor(Math.max(at, inst.T) / 600e3) * 600e3 + 600e3) }; const flag = S.readFlag(); const hold = S.readHold();
   const rows = rs ? checkRows(rs.baseAnchor) : [];
   const standing = S.readJson(S.paths().standing);
-  if (json) return JSON.stringify({ run: rs, checks: rows.slice(-20), flag: S.flagIsOpen(flag) ? flag : null, dismissal: flag && flag.dismissal ? flag.dismissal : null, episodes: S.episodes(), episodesWithoutVerdict: S.episodes().filter((e) => !e.verdict).length, hold: hold && !hold.clearedAt ? hold : null, standing: standing || null, pending }, null, 1);
+  if (json) return JSON.stringify({ run: rs, checks: rows.slice(-20), flag: S.flagIsOpen(flag) ? flag : null, dismissal: flag && flag.dismissal ? flag.dismissal : null, episodes: S.episodes(), episodesWithoutVerdict: S.episodes().filter((e) => !e.verdict).length, hold: hold && !hold.clearedAt && S.isOwnHold(hold) ? hold : null, ignoredHold: hold && !hold.clearedAt && !S.isOwnHold(hold) ? hold : null, standing: standing || null, pending }, null, 1);
   const lines = [];
   if (pending) lines.push(`release ${pending.version || '?'} installed ${pending.T}: not armed yet; the 10-minute job arms it by ${hhmm(Date.parse(pending.armBy))}`);
   if (!rs) lines.push('no watch armed (no tick has seen an install yet)');
@@ -1121,8 +1122,8 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
     for (const e of (all ? eps : eps.slice(-5))) lines.push(`  episode ${e.episode} ${e.version || '?'} ${e.flags.map((x) => `${x.name}=${x.value}`).join(', ') || '-'}: ${e.verdict ? `verdict ${e.verdict.verdict.toUpperCase()}${e.verdict.cause ? ` (${e.verdict.cause})` : ''} by ${e.verdict.by || '?'}` : 'NO VERDICT yet'}`);
     lines.push(`episodes ${eps.length}: false ${n('false')}, real ${n('real')}, unknown ${n('unknown')}, without a verdict ${none}${none ? ' (a lead records one with: release-watch.mjs verdict --real|--false --cause "<text>")' : ''}`);
   }
-  lines.push(hold && !hold.clearedAt ? `HOLD since ${hold.since}: ${hold.reason}` : 'hold: none');
-  if (hold && !hold.clearedAt && flag && flag.clearedBy === 'v2-migration') lines.push('the hold stays for the operator: its flag was closed as superseded by v2 evidence rules, and a hold is never lifted by the migration (run: release-watch.mjs clear)');
+  lines.push(hold && !hold.clearedAt ? (S.isOwnHold(hold) ? `HOLD since ${hold.since}: ${hold.reason}` : `ignored hold file not written by the release-watch check${hold.reason ? ': ' + hold.reason : ''}`) : 'hold: none');
+  if (hold && !hold.clearedAt && S.isOwnHold(hold) && flag && flag.clearedBy === 'v2-migration') lines.push('the hold stays for the operator: its flag was closed as superseded by v2 evidence rules, and a hold is never lifted by the migration (run: release-watch.mjs clear)');
   if (standing && standing.verdict) lines.push(`standing: ${standing.at || ''} ${standing.verdict} ${(standing.findings || []).map((x) => (typeof x === 'string' ? x : x.detail || x.name)).join('; ')}`.trim());
   return lines.join('\n');
 }
@@ -1143,8 +1144,8 @@ export function main(A = process.argv.slice(2)) {
     }
     if (cmd === 'clear') {
       const r = S.clear({ by: argOf(A, '--by') || 'operator' });
-      const head = r.flagCleared || r.holdCleared ? `cleared (flag ${r.flagCleared}, hold ${r.holdCleared})` : 'nothing to clear';
-      console.log(A.includes('--json') ? JSON.stringify({ flagCleared: r.flagCleared, holdCleared: r.holdCleared, heldSessions: r.heldSessions }, null, 1) : r.holdCleared ? `${head}\n${S.heldText(r.heldSessions)}` : head);
+      const head = (r.flagCleared || r.holdCleared ? `cleared (flag ${r.flagCleared}, hold ${r.holdCleared})` : 'nothing to clear') + (r.ignoredRemoved ? `; ${S.IGNORED_HOLD_MESSAGE}` : '');
+      console.log(A.includes('--json') ? JSON.stringify({ flagCleared: r.flagCleared, holdCleared: r.holdCleared, ignoredRemoved: r.ignoredRemoved, heldSessions: r.heldSessions }, null, 1) : r.holdCleared ? `${head}\n${S.heldText(r.heldSessions)}` : head);
       return 0;
     }
     // A lead that analysed an open flag and found it designed behaviour or a counting error dismisses it here (0.31.84). Never lifts a hold.
