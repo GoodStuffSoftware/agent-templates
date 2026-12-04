@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.31.89",
+  "version": "0.31.90",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
     "name": "Good Stuff Software"
@@ -539,6 +539,12 @@
       "title": "Reviewers never spawn reviewers",
       "description": "Deny a TYPE: code-review spawned by a subagent that was itself spawned as a TYPE: code-review. Denied only on a positive match: the caller's own spawns.jsonl row, found through the id of the Agent call that started it (the caller's sidecar toolUseId). When that row cannot be found, the spawn is allowed. A writer of any other type spawning a review of its own work (the self-review flow, which every writer type follows) is never denied by this.",
       "default": true
+    },
+    "review_round_guard": {
+      "type": "string",
+      "title": "One review per change",
+      "description": "Shipped default: block. Enforces the self-review protocol (one reviewer, one fix round, then land; later findings go to the next release's follow-up list) at the spawn. A review spawn (TYPE: code-review or ROLE: reviewer) is denied when: (1) it comes from a subagent that already spawned one review of this change (one per caller and change; no confident change: one per life; subagents get no RE-REVIEW escape); (2) it comes from a subagent on a declared fix round (its spawn row or its own brief has a 'ROLE: fixer' line; prose about fixes or findings never counts), which may spawn none; (3) it comes from the main session and an earlier review of the same change was already allowed, unless the brief carries a line 'RE-REVIEW: <reason>' of at least 15 characters. The change is named by a line 'REVIEW-OF: <branch or PR>' if present, else a diff range's right-hand side, else the branch named next to the review wording; a brief with no confident change is never denied for (3). Only a review the spawn guard allows counts. \"block\": deny with the reason; \"warn\": allow and tell the model; \"off\": no check. Allowed reviews are counted in telemetry/review-rounds.jsonl, denials and warnings in denials.jsonl (guard review-round). Where the default comes from: a census of 3 days of one operator's sessions (2026-12-02 to 12-04) found about 20 changes in 8 projects with 2 or more review rounds, half started by the lead and half by writer, fixer or lander subagents, most with the protocol text in the brief; see docs/DEFAULTS-ENVIRONMENT.md.",
+      "default": "block"
     },
     "role_line_nudge": {
       "type": "boolean",

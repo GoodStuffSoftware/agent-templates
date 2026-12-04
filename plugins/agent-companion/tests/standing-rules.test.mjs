@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { makeFixture, runHook } from './helpers.mjs';
+import { makeFixture, runHook, readJsonl } from './helpers.mjs';
 import {
   SCOPES, defaultRules, readRules, matchRules, renderRules, rulesPath, userOwnText, COPYABLE_PROMPT_WHEN,
   outputCap, cutToCap, DEFAULT_OUTPUT_CAP, OUTPUT_CAP_CEILING,
@@ -775,11 +775,67 @@ test('hook --event session-start: with a small standing_rules_max_chars and seve
       { args: ['--event', 'session-start'], env: { CLAUDE_PLUGIN_OPTION_STANDING_RULES_MAX_CHARS: '400' } });
     assert.equal(res.status, 0);
     const text = res.json?.hookSpecificOutput?.additionalContext || '';
-    assert.match(text, /\(\d+ more rules? dropped: over the 400-char limit: [^)]+\)$/, text);
+    // 0.31.90: the report is a warning line FIRST in the block (not a trailing parenthetical), naming the lost rules
+    assert.match(text, /^\n\n\[agent-companion: standing rules\]\n- WARNING, standing rules lost: \d+ session-start rules dropped: over the 400-char limit: [^\n]+\. You are working without them: tell the operator in your first report\./, text);
+    assert.doesNotMatch(text, /\(\d+ more rules? dropped/, 'no quiet parenthetical any more');
     assert.ok(text.includes('outcome level'), 'the first rule still fits');
   } finally {
     cleanup();
   }
+});
+
+import { renderSessionStart, CLOUD_TEST_LEAD_TEXT } from '../hooks/lib/rules.mjs';
+
+test('hook --event session-start: a dropped rule is loud at the top, the kept rules all arrive, and one telemetry row records it', () => {
+  const { dir, stateDir, cleanup } = makeFixture();
+  try {
+    const rows = () => readJsonl(join(stateDir, 'telemetry', 'standing-rules.jsonl'));
+    const run = (env) => runHook('hooks/standing-rules.mjs', { session_id: 'sess-loud', cwd: dir },
+      { args: ['--event', 'session-start'], env });
+    const small = run({ CLAUDE_PLUGIN_OPTION_STANDING_RULES_MAX_CHARS: '400' });
+    const text = small.json.hookSpecificOutput.additionalContext;
+    const lines = text.split('\n');
+    assert.match(lines[3], /^- WARNING, standing rules lost: /, 'the warning is the first line of the block');
+    assert.ok(text.length > 400, 'the warning rides on top of the cap, it is not cut by it');
+    const r = rows();
+    assert.equal(r.length, 1);
+    assert.equal(r[0].event, 'session-start-overflow');
+    assert.equal(r[0].audience, 'lead');
+    assert.equal(r[0].cap, 400);
+    assert.ok(r[0].dropped.length >= 1 && r[0].dropped.every((id) => text.includes(id)), 'every dropped id is named in the warning');
+    assert.ok(r[0].wanted > r[0].delivered);
+    // a budget that fits everything: no warning, and no new row
+    const roomy = run({ CLAUDE_PLUGIN_OPTION_STANDING_RULES_MAX_CHARS: '3000' });
+    const ok = roomy.json?.hookSpecificOutput?.additionalContext || '';
+    assert.doesNotMatch(ok, /WARNING, standing rules lost/);
+    assert.equal(rows().length, 1, 'nothing recorded when every rule fits');
+  } finally {
+    cleanup();
+  }
+});
+
+test('renderSessionStart: nothing dropped is the plain block; the warning names at most 12 ids and counts the rest', () => {
+  const mk = (n) => Array.from({ length: n }, (_, i) => ({ id: `r${i}`, then: 'x'.repeat(40) }));
+  withEnv({ CLAUDE_PLUGIN_OPTION_STANDING_RULES_MAX_CHARS: '3000', CLAUDE_PLUGIN_OPTION_STANDING_RULES_SESSION_START_MAX_CHARS: '' }, () => {
+    const fit = renderSessionStart(mk(3));
+    assert.deepEqual(fit.dropped, []);
+    assert.equal(fit.extra, 0);
+    assert.doesNotMatch(fit.text, /WARNING/);
+    assert.equal(renderSessionStart([]).text, '');
+  });
+  withEnv({ CLAUDE_PLUGIN_OPTION_STANDING_RULES_MAX_CHARS: '150', CLAUDE_PLUGIN_OPTION_STANDING_RULES_SESSION_START_MAX_CHARS: '' }, () => {
+    const over = renderSessionStart(mk(20));
+    assert.ok(over.dropped.length > 12);
+    assert.match(over.text, /dropped: over the 150-char limit: r\d+(, r\d+){11}, \.\.\./);
+    assert.equal(over.text.length, over.used + over.extra, 'the extra is exactly the warning line');
+  });
+});
+
+test('the built-in cloud-test-lead rule stays short enough to leave the operator room under the session-start cap (0.31.90)', () => {
+  // 0.31.90: about 612 -> 568 characters of wording (and the script path once instead of twice); measured with the path
+  // replaced by a placeholder, since the install path differs per machine.
+  const bare = CLOUD_TEST_LEAD_TEXT.replaceAll(/node "[^"]*cloud-test\.mjs"/g, 'node "@"');
+  assert.ok(bare.length <= 590, `cloud-test-lead wording is ${bare.length} chars`);
 });
 
 test('standing_rules_session_start_max_chars: unset equals max_chars; set, only the session-start block uses it', () => {

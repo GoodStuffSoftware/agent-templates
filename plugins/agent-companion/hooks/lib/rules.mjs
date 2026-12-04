@@ -178,8 +178,8 @@ export const PR_WAIT_HINT_TEXT = PR_WAIT_HINT_WORDING.replace('@', () => PLUGIN_
 // real one, as for the pr-wait line. CLOUD_TEST_WHEN: a brief that runs tests; the engine tests it case-insensitively.
 export const CLOUD_TEST_WHEN = String.raw`^(?![\s\S]*\b(?:ROLE:\s*(?:reviewer|lookup)|TYPE:\s*code-review)\b)[\s\S]*?\b(?:npm\s+(?:run\s+)?test|vitest|jest|pytest|e2e|test\s+suite|run\s+the\s+tests?|(?:full|regression)\s+(?:regression\s+)?test(?:s|ing)?(?:\s+run)?)\b`;
 export const CLOUD_TEST_LEAD_WORDING = [
-  'Worker line "CLOUD-TEST: <branch> <sha40> [suite]" = run that repo\'s tests in a cloud session. Main thread only: node "@/scripts/cloud-test.mjs" lookup <repo-dir> (trigger ids), then RemoteTrigger run with {"text":"<branch> <sha40>"} (not found: try the next trigger; one account each).',
-  'Then node "@/scripts/cloud-test.mjs" wait <repo-dir> <branch> <sha40> --suite <name> (the suite lookup gave) with run_in_background (exit 0 pass, 1 fail, 2 timeout). Reply to the worker with the exit code, the summary line and "result committed to your branch as <oid>; merge it (git pull --no-rebase) before your next push".',
+  'Worker line "CLOUD-TEST: <branch> <sha40> [suite]" = run that repo\'s tests in a cloud session (main thread only). node "@/scripts/cloud-test.mjs" lookup <repo-dir> gives trigger ids and the suite; RemoteTrigger run with {"text":"<branch> <sha40>"} (not found: try the next trigger; one account each).',
+  'Then the same script: wait <repo-dir> <branch> <sha40> --suite <name>, run_in_background (exit 0 pass, 1 fail, 2 timeout). Reply to the worker: exit code, summary line, "result committed to your branch as <oid>; merge it (git pull --no-rebase) before your next push".',
 ].join('\n');
 export const CLOUD_TEST_LEAD_TEXT = CLOUD_TEST_LEAD_WORDING.replace(/@/g, () => PLUGIN_ROOT);
 export const CLOUD_TEST_WORKER_WORDING = 'This brief runs tests. If the repo has a cloud runner (node "@/scripts/cloud-test.mjs" lookup <repo-dir> exits 0), then when you reach the point of needing a full regression test: commit, push, tell your lead the branch needs a full test with "CLOUD-TEST: <branch> <sha40> [suite]", and wait for the reply instead of running the full suite locally. The reply says the result is committed to your branch: merge it (git pull --no-rebase) before your next push. You cannot call RemoteTrigger.';
@@ -1023,6 +1023,24 @@ export function sessionStartBudget(audience = 'lead') {
     rules: laid.lines.map((l) => ({ id: l.id, chars: l.chars, dropped: l.dropped })),
     dropped: laid.lines.filter((l) => l.dropped).map((l) => l.id),
   };
+}
+
+// The session-start block as the hook emits it (0.31.90). Same layout and cap as renderRules, but a rule that does not fit
+// is not reported by a parenthetical at the END of the block (a lead's session start showed "(2 more rules dropped ...)"
+// and nothing acted on it): the report goes FIRST, as a warning line that names every dropped rule, says the session is
+// working without them and tells the lead to say so in its first report. The line rides on top of the cap (the hook cuts
+// at the cap plus `extra`), so it is never the thing that gets cut. `extra` is 0 when nothing dropped.
+export function renderSessionStart(matched) {
+  const list = Array.isArray(matched) ? matched : [];
+  const cap = sessionStartMaxChars();
+  if (list.length === 0) return { text: '', cap, used: 0, wanted: 0, dropped: [], extra: 0 };
+  const laid = layoutRules(list, cap);
+  const dropped = laid.lines.filter((l) => l.dropped).map((l) => l.id);
+  const kept = laid.lines.filter((l) => !l.dropped).map((l) => l.line).join('');
+  if (dropped.length === 0) return { text: BLOCK_HEADER + kept, cap, used: laid.used, wanted: laid.wanted, dropped, extra: 0 };
+  const n = dropped.length;
+  const notice = `\n- WARNING, standing rules lost: ${n} session-start rule${n === 1 ? '' : 's'} dropped: over the ${cap}-char limit: ${dropped.slice(0, 12).join(', ')}${n > 12 ? ', ...' : ''}. You are working without ${n === 1 ? 'it' : 'them'}: tell the operator in your first report. Sizes: node "${PLUGIN_ROOT}/scripts/rules.mjs" budget`;
+  return { text: BLOCK_HEADER + notice + kept, cap, used: laid.used, wanted: laid.wanted, dropped, extra: notice.length };
 }
 
 // The audiences whose session-start block would drop a rule right now: [] when none does.

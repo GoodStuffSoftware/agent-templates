@@ -23,6 +23,7 @@ ${AGENT_COMPANION_STATE_DIR}                      # override, mostly for tests
     subagent-starts.jsonl        # one record per subagent actually starting
     denials.jsonl                 # one record per guard firing
     question-dialog.jsonl         # one row per question dialog the plugin turned away (question_dialog)
+    review-rounds.jsonl           # one row per review spawn the round guard judged (review_round_guard)
     resource-gate.jsonl           # one row per resource-gate decision (denied, hinted, rewritten)
     unknown-agent-types.jsonl    # harness drift signal
     struggle.jsonl               # one row per scored operator prompt (scores only; struggle detector)
@@ -699,6 +700,10 @@ Two rows per run of `scripts/pr-wait.mjs`, both written by the script itself: a 
 
 The effect for a review: each `end` row stands for `polls` gh calls that never reached the model, and one tool call in place of the repeated `gh` and sleep calls an agent would otherwise have made. Compare transcript counts of those calls with the hint on and off. A `passed` PR row always has `settle_waits` of at least 1 (the first green round only starts the clock); a high count means the check set kept changing, which is the late-registering check the settle rule exists for. `start` rows with no `end` count the runs the harness cut off.
 
+### `review-rounds.jsonl` — review spawns the round guard judged
+
+Written by `hooks/lib/sg-review-rounds.mjs` (0.31.90, option `review_round_guard`). One row per review spawn the guard let through (`TYPE: code-review` or `ROLE: reviewer`; written when the spawn is actually allowed, so a review denied later by the premium cap leaves none, and the API route's `API: no` retry of a counted review writes none; a guard deny writes its `denied` row at once): `at`, `session_id`, `side` (`lead` or `subagent`), `caller_agent_id`, `change_key` (`branch:<name>` or `pr:<n>`: from a `REVIEW-OF:` line, a diff range's right-hand side, the branch next to the review wording, or the one branch or PR named; null when no confident change), `action` (`allowed`, `re-review-allowed`, `warned`, `denied`), `reason` (for `warned` and `denied`: `second-subagent-review`, `fix-round-review`, `lead-second-review`), `re_review_reason` (the brief's `RE-REVIEW:` text) and `counted` (true for rows that count toward the one-review limit). A deny or warning also writes a `denials.jsonl` row, guard `review-round`.
+
 ### `question-dialog.jsonl` — a question dialog turned away
 
 Written by `hooks/question-dialog.mjs` (0.31.51, option `question_dialog`) each time it refuses a main-session `AskUserQuestion` dialog, so the scout can count them later. One row per refusal; nothing for a dialog that was allowed. Its own stream, not `denials.jsonl`: a row there would count as a guard denial and hide a silent spawn guard from the zero-denials canary.
@@ -752,6 +757,22 @@ Written by `hooks/scope-tripwire.mjs` when a helper's Write of a new file the br
 | `count` | number | unrequested new files this helper has now tried to create |
 | `file` | string | the path, normalised and lowercased |
 | `agent_id`, `agent_type` | string | the helper |
+
+### `standing-rules.jsonl` — session-start rules lost to the budget (0.31.90)
+
+Written by `hooks/standing-rules.mjs` at a session start whose rule block did not fit the session-start budget (`standing_rules_session_start_max_chars`, else `standing_rules_max_chars`). The same session also gets a "WARNING, standing rules lost" line first in its rule block. Nothing is written when every rule fits.
+
+| field | type | meaning |
+|---|---|---|
+| `v` | number | schema version |
+| `at` | ISO 8601 string | when it was written |
+| `session_id` | string | the session |
+| `event` | string | `session-start-overflow` |
+| `audience` | string | `lead` or `subagent` (a worker that compacts) |
+| `cap` | number | the budget in characters |
+| `wanted` | number | characters every matching rule would take |
+| `delivered` | number | characters that fit |
+| `dropped` | string[] | ids of the rules that did not reach the session |
 
 ### `unknown-agent-types.jsonl` — harness drift signal
 
