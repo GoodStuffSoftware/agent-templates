@@ -23,6 +23,7 @@ ${AGENT_COMPANION_STATE_DIR}                      # override, mostly for tests
     subagent-starts.jsonl        # one record per subagent actually starting
     denials.jsonl                 # one record per guard firing
     question-dialog.jsonl         # one row per question dialog the plugin turned away (question_dialog)
+    review-rounds.jsonl           # one row per review spawn the round guard judged (review_round_guard)
     resource-gate.jsonl           # one row per resource-gate decision (denied, hinted, rewritten)
     unknown-agent-types.jsonl    # harness drift signal
     struggle.jsonl               # one row per scored operator prompt (scores only; struggle detector)
@@ -698,6 +699,10 @@ Two rows per run of `scripts/pr-wait.mjs`, both written by the script itself: a 
 | `error_class` | `permanent` \| `transient` \| absent | `end` only, on exit 3: `permanent` will not heal (no gh, not a repository, no such PR), `transient` is a retry budget used up |
 
 The effect for a review: each `end` row stands for `polls` gh calls that never reached the model, and one tool call in place of the repeated `gh` and sleep calls an agent would otherwise have made. Compare transcript counts of those calls with the hint on and off. A `passed` PR row always has `settle_waits` of at least 1 (the first green round only starts the clock); a high count means the check set kept changing, which is the late-registering check the settle rule exists for. `start` rows with no `end` count the runs the harness cut off.
+
+### `review-rounds.jsonl` — review spawns the round guard judged
+
+Written by `hooks/lib/sg-review-rounds.mjs` (0.31.90, option `review_round_guard`). One row per review spawn (`TYPE: code-review` or `ROLE: reviewer`): `at`, `session_id`, `side` (`lead` or `subagent`), `caller_agent_id`, `change_key` (`branch:<name>` or `pr:<n>`, null when the brief names none), `action` (`allowed`, `re-review-allowed`, `warned`, `denied`), `reason` (for `warned` and `denied`: `second-subagent-review`, `fix-round-review`, `lead-second-review`), `re_review_reason` (the brief's `RE-REVIEW:` text) and `counted` (true for rows that count toward the one-review limit). A deny or warning also writes a `denials.jsonl` row, guard `review-round`.
 
 ### `question-dialog.jsonl` — a question dialog turned away
 

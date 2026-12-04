@@ -54,6 +54,7 @@ import { fitAndParity } from './lib/sg-fit.mjs';
 import { projectRouteAndSelfReview } from './lib/sg-review-plan.mjs';
 import { writeSpawnRow } from './lib/sg-telemetry.mjs';
 import { hardDenials } from './lib/sg-deny.mjs';
+import { reviewRoundGuard } from './lib/sg-review-rounds.mjs';
 import { finishSpawn } from './lib/sg-finish.mjs';
 import { routeReview, notePendingRouted } from './lib/sg-review-route.mjs';
 import { allowWith } from './lib/sg-helpers.mjs';
@@ -156,7 +157,7 @@ try {
     callerDeclaredType, updatedInput,
   });
   // An unknown `API: target=` name in the brief: the spawn still runs (plan subagent); the lead is told through the allow's additionalContext.
-  const roleNudgeOut = reviewRoute && reviewRoute.notice ? [roleNudge, reviewRoute.notice].filter((x) => typeof x === 'string' && x.trim()).join('\n\n') : roleNudge;
+  let roleNudgeOut = reviewRoute && reviewRoute.notice ? [roleNudge, reviewRoute.notice].filter((x) => typeof x === 'string' && x.trim()).join('\n\n') : roleNudge;
   writeSpawnRow({
     reviewRoute,
     isCanary, input, model, def, callerEffort, sid, leadLive, p, loadedAtMs, ladderRewrite, declared, fromDef,
@@ -171,6 +172,12 @@ try {
     gate1Action, p, input, typeRequiredMissing, typeRequiredMode, subagentCaller, inheritBlock, callerAlias,
     declaredType, leadLabel, recursionDeny, callerDeclaredType, RECOMMEND_CMD,
   });
+  // One review per change (review_round_guard; lib/sg-review-rounds.mjs): a subagent's second review, a fix round's review
+  // and the lead's repeat review of one change are denied (or noted in warn mode).
+  const reviewRound = reviewRoundGuard({
+    isReview: typeIsParity || declaredRole === 'reviewer', isCanary, p, input, brief, subagentCaller, callerRow, sid,
+  });
+  if (reviewRound.note) roleNudgeOut = [roleNudgeOut, reviewRound.note].filter((x) => typeof x === 'string' && x.trim()).join('\n\n');
   if (opusRw) writeOpusWriterRow(opusRw.record);
   // A review routed to the API credits runs as an ac-haiku call of the API runner: nothing else is appended to its prompt.
   if (reviewRoute && reviewRoute.updatedInput) {

@@ -2,6 +2,10 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.31.90 — 2026-12-04
+
+- **One review per change, enforced at the spawn (hooks/lib/sg-review-rounds.mjs, hooks/spawn-guard.mjs, option `review_round_guard`: block | warn | off, default block).** A census of three days of sessions found about 20 changes with 2 or more review rounds in 8 projects, half started by the lead and half by writer, fixer or lander subagents, mostly with the self-review protocol text in the brief. A subagent may now spawn at most one review (a second is denied); a subagent on a fix round (ROLE: fixer, or a brief naming a fix round or review findings to fix) may spawn none; the main session's second review of the same change (branch, release/x.y.z or PR number named in the brief; no key, no deny) is denied unless the brief has `RE-REVIEW: <reason>` (15 or more characters). Allowed reviews are rows in `telemetry/review-rounds.jsonl`; denials and warnings also go to `denials.jsonl` (guard `review-round`).
+
 ## 0.31.89 — 2026-12-04
 
 - **Fix: 0.31.87 and 0.31.88 failed to load in Claude Code (hooks/compact-floor.mjs, hooks/hooks.json).** Claude Code accepts exactly one entry in hooks.json `modules` ("a second entry is refused"); 0.31.87 named two (the compact floor and the prompt-cache bridge), so the plugin was refused and none of its hooks ran. The prompt-cache bridge now lives in `hooks/compact-floor.mjs` beside the compact floor, registered from the one `register()`; `hooks/prompt-cache-probe.mjs` is gone and hooks.json names one module. Behaviour is unchanged. A new test in `tests/plugin-package-shape.test.mjs` fails on more than one module entry, a module file that does not exist, or a hook command path that does not resolve; the release gate (CONTRIBUTING.md) gains a step: after installing, `claude plugin list --json` must show no `errors` for agent-companion.
