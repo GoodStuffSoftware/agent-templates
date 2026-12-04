@@ -176,7 +176,7 @@ export const PR_WAIT_HINT_TEXT = PR_WAIT_HINT_WORDING.replace('@', () => PLUGIN_
 
 // The two cloud-test rules (gate 'cloud-test-runners': the private runner registry lists a trigger). The script path is the
 // real one, as for the pr-wait line. CLOUD_TEST_WHEN: a brief that runs tests; the engine tests it case-insensitively.
-export const CLOUD_TEST_WHEN = String.raw`\b(?:npm\s+(?:run\s+)?test|vitest|jest|pytest|e2e|test\s+suite|run\s+the\s+tests?|(?:full|regression)\s+(?:regression\s+)?test(?:s|ing)?(?:\s+run)?)\b`;
+export const CLOUD_TEST_WHEN = String.raw`^(?![\s\S]*\b(?:ROLE:\s*(?:reviewer|lookup)|TYPE:\s*code-review)\b)[\s\S]*?\b(?:npm\s+(?:run\s+)?test|vitest|jest|pytest|e2e|test\s+suite|run\s+the\s+tests?|(?:full|regression)\s+(?:regression\s+)?test(?:s|ing)?(?:\s+run)?)\b`;
 export const CLOUD_TEST_LEAD_WORDING = [
   'Worker line "CLOUD-TEST: <branch> <sha40> [suite]" = run that repo\'s tests in a cloud session. Main thread only: node "@/scripts/cloud-test.mjs" lookup <repo-dir> (trigger ids), then RemoteTrigger run with {"text":"<branch> <sha40>"} (not found: try the next trigger; one account each).',
   'Then node "@/scripts/cloud-test.mjs" wait <repo-dir> <branch> <sha40> --suite <name> (the suite lookup gave) with run_in_background (exit 0 pass, 1 fail, 2 timeout). Reply to the worker with the exit code, the summary line and "result committed to your branch as <oid>; merge it (git pull --no-rebase) before your next push".',

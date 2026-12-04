@@ -23,6 +23,10 @@ import { configFilePath } from '../hooks/lib/context.mjs';
 const REGISTRY_NAME = 'cloud-test-runners.json';
 const PROMPT_FILE = join(import.meta.dirname, 'cloud-test-runner-prompt.txt');
 const FAR_FUTURE = '2030-01-02T12:00:00Z';
+const GIT_TIMEOUT_MS = 60000;
+// No git call may prompt for credentials or hang past its timeout (a hung call would ignore --timeout-min).
+const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+const MIN_INTERVAL_S = Number(process.env.CLOUD_TEST_MIN_INTERVAL_S ?? 5);
 
 const die = (msg, code = 3) => { console.error(msg); process.exit(code); };
 
@@ -43,6 +47,14 @@ function parse(argv, valueFlags, boolFlags = []) {
 }
 
 // owner/repo from owner/repo, https, ssh (scp form or ssh://) with or without .git; null when not GitHub-shaped.
+// The key in `repos` that names the same repository as slug, ignoring case (GitHub slugs are case-insensitive); null when none.
+function findRepoKey(repos, slug) {
+  if (!repos) return null;
+  if (Object.hasOwn(repos, slug)) return slug;
+  const lower = slug.toLowerCase();
+  return Object.keys(repos).find((k) => k.toLowerCase() === lower) ?? null;
+}
+
 function normalizeRepo(s) {
   const t = String(s || '').trim();
   const m = t.match(/^(?:(?:https?:\/\/(?:[^/@]+@)?github\.com\/)|(?:git@github\.com:)|(?:ssh:\/\/git@github\.com\/))?([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+?)(?:\.git)?\/?$/);
@@ -66,27 +78,41 @@ async function cmdWait(argv) {
     else pos.push(args[i]);
   }
   if (pos.length !== 3 || !suite || !Number.isFinite(timeoutMin) || timeoutMin <= 0 || !Number.isFinite(intervalS) || intervalS <= 0) die(USAGE);
+  intervalS = Math.max(intervalS, MIN_INTERVAL_S);
   const [repo, branch, sha] = pos;
+  if (!SUITE_RE.test(suite)) die(`wait: --suite must be 1-60 characters of letters, digits, . _ -\n${USAGE}`);
   if (!/^[0-9a-f]{40}$/.test(sha) || !/^[A-Za-z0-9._/-]{1,200}$/.test(branch)) die(USAGE);
 
   const runId = `${branch.replaceAll('/', '_')}--${suite.replace(/[^A-Za-z0-9._-]/g, '-')}`;
   const file = `.cloud-test/${runId}.json`;
   const ref = `refs/heads/${branch}`;
-  const git = (...a) => spawnSync('git', ['-C', repo, ...a], { encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
+  const deadline = startedAt + timeoutMin * 60000;
+  const git = (...a) => spawnSync('git', ['-C', repo, ...a], { encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: Math.max(1000, Math.min(GIT_TIMEOUT_MS, deadline - Date.now())), env: GIT_ENV });
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const stamp = () => new Date().toISOString();
-  const deadline = startedAt + timeoutMin * 60000;
 
   let lastOid = null;
+  let warned = false;
+  const warn = (what, r) => {
+    if (warned) return;
+    warned = true;
+    console.error(`[${stamp()}] ${what} failed (${r.error ? r.error.message : `exit ${r.status}`}${r.stderr ? `: ${r.stderr.trim().split('\n')[0]}` : ''}); will keep trying until the timeout`);
+  };
   for (;;) {
     const ls = git('ls-remote', 'origin', ref);
-    if (ls.status === 0) {
-      const oid = ls.stdout.trim().split(/\s+/)[0] || null;
+    if (ls.status !== 0) warn('git ls-remote origin', ls);
+    else {
+      // exact ref name: ls-remote matches patterns as a tail, so refs/heads/<x>/<branch> could also be listed
+      const line = ls.stdout.split(/\r?\n/).map((l) => l.trim().split(/\s+/)).find((p) => p[1] === ref);
+      const oid = (line && /^[0-9a-f]{40}$/.test(line[0])) ? line[0] : null;
       if (oid && oid !== lastOid) {
-        lastOid = oid;
         const f = git('fetch', '-q', '--no-write-fetch-head', '--refmap=', 'origin', oid);
-        if (f.status === 0) {
+        if (f.status !== 0) warn('git fetch origin', f);
+        else {
           const show = git('show', `${oid}:${file}`);
+          // Judged: this tip is not looked at again. A failed fetch leaves lastOid alone so the next poll retries it.
+          lastOid = oid;
+          warned = false;
           if (show.status === 0) {
             let j = null;
             try { j = JSON.parse(show.stdout); } catch { /* treat as not ready */ }
@@ -101,7 +127,7 @@ async function cmdWait(argv) {
             }
           }
         }
-      }
+      } else warned = false;
     }
     if (Date.now() + intervalS * 1000 > deadline) {
       console.log(`[${stamp()}] timeout after ${timeoutMin} min waiting for ${runId}`);
@@ -118,15 +144,18 @@ function cmdBody(argv) {
   const slug = normalizeRepo(opt.repo);
   if (!slug) die('body: --repo must be a GitHub repository (owner/repo, https or ssh url)');
   for (const k of ['suite', 'install', 'test']) {
-    const v = opt[k];
-    if (v.includes("'") || /[\r\n]/.test(v) || v.includes('__')) die(`body: --${k} must not contain a single quote, a newline or "__"`);
+    if (/[\r\n]/.test(opt[k])) die(`body: --${k} must not contain a newline`);
   }
   if (!SUITE_RE.test(opt.suite)) die('body: --suite must be 1-60 characters of letters, digits, . _ -');
   if (!/^[A-Za-z0-9_-]{1,100}$/.test(opt.env)) die('body: --env looks wrong (letters, digits, _ and - only)');
   const model = opt.model || 'haiku';
   if (!/^[A-Za-z0-9._-]{1,100}$/.test(model)) die('body: --model looks wrong');
   const template = readFileSync(PROMPT_FILE, 'utf8');
-  const prompt = template.replace('__SUITE__', () => opt.suite).replace('__INSTALL__', () => opt.install).replace('__TEST__', () => opt.test);
+  // The values sit inside bash single-quoted assignments in the template: a single quote becomes '\''. One regex pass, so a
+  // value that contains __SUITE__ (or any __) is never substituted again.
+  const q = (v) => v.replaceAll("'", "'\\''");
+  const vals = { SUITE: q(opt.suite), INSTALL: q(opt.install), TEST: q(opt.test) };
+  const prompt = template.replace(/__(SUITE|INSTALL|TEST)__/g, (_, k) => vals[k]);
   const body = {
     name: opt.name || `Cloud test runner: ${slug} ${opt.suite}`,
     run_once_at: FAR_FUTURE,
@@ -180,7 +209,8 @@ function cmdRegister(argv) {
   const path = registryPath();
   const reg = readRegistry(path) || {};
   if (!reg.repos) reg.repos = {};
-  const repoE = (reg.repos[slug] && typeof reg.repos[slug] === 'object') ? reg.repos[slug] : (reg.repos[slug] = {});
+  const key = findRepoKey(reg.repos, slug) ?? slug;
+  const repoE = (reg.repos[key] && typeof reg.repos[key] === 'object') ? reg.repos[key] : (reg.repos[key] = {});
   if (!repoE.suites || typeof repoE.suites !== 'object') repoE.suites = {};
   const suiteE = (repoE.suites[opt.suite] && typeof repoE.suites[opt.suite] === 'object') ? repoE.suites[opt.suite] : (repoE.suites[opt.suite] = {});
   if (!Array.isArray(suiteE.triggers)) suiteE.triggers = [];
@@ -200,7 +230,7 @@ function cmdRegister(argv) {
 }
 
 function remoteSlug(dir) {
-  const r = spawnSync('git', ['-C', dir, 'remote', 'get-url', 'origin'], { encoding: 'utf8', windowsHide: true });
+  const r = spawnSync('git', ['-C', dir, 'remote', 'get-url', 'origin'], { encoding: 'utf8', windowsHide: true, timeout: GIT_TIMEOUT_MS, env: GIT_ENV });
   if (r.status !== 0) return null;
   return normalizeRepo(r.stdout.trim());
 }
@@ -219,7 +249,8 @@ function cmdLookup(argv) {
     if (!slug) die('lookup: argument is neither a directory nor owner/repo');
   }
   const reg = readRegistry(registryPath());
-  const suites = (reg && reg.repos && reg.repos[slug] && reg.repos[slug].suites) || {};
+  const key = reg ? findRepoKey(reg.repos, slug) : null;
+  const suites = (key && reg.repos[key] && reg.repos[key].suites) || {};
   const out = {};
   for (const [name, s] of Object.entries(suites)) {
     if (opt.suite && name !== opt.suite) continue;

@@ -53,14 +53,26 @@ function world(extraEnv = {}) {
 
 test('tagOf: each of the seven tags passes, whatever the case, leading space or bold around it', () => {
   assert.deepEqual([...TAGS], ['QUESTION', 'BLOCKED', 'DONE', 'CHANGE', 'FINDING', 'ANSWER', 'CLOUD-TEST']);
+  const sha = 'a'.repeat(40);
+  const tail = (t) => (t === 'CLOUD-TEST' ? ` feat/x ${sha}` : ' body text');
   for (const t of TAGS) {
-    assert.equal(tagOf(`${t}: the tile renderer needs a decision`), t);
-    assert.equal(tagOf(`${t.toLowerCase()}: lower case`), t);
-    assert.equal(tagOf(`   \n  ${t}: leading whitespace`), t);
-    assert.equal(tagOf(`**${t}:** bold with the colon inside`), t);
-    assert.equal(tagOf(`**${t}**: bold around the word`), t);
-    assert.equal(tagOf(`__${t[0]}${t.slice(1).toLowerCase()}__: mixed case, underscores`), t);
+    assert.equal(tagOf(`${t}:${tail(t)}`), t);
+    assert.equal(tagOf(`${t.toLowerCase()}:${tail(t)}`), t);
+    assert.equal(tagOf(`   \n  ${t}:${tail(t)}`), t);
+    assert.equal(tagOf(`**${t}:**${tail(t)}`), t);
+    assert.equal(tagOf(`**${t}**:${tail(t)}`), t);
+    assert.equal(tagOf(`__${t[0]}${t.slice(1).toLowerCase()}__:${tail(t)}`), t);
   }
+});
+
+test('tagOf: CLOUD-TEST needs the shape <branch> <40-hex>[ <suite>]; anything else carries no tag', () => {
+  const sha = 'a'.repeat(40);
+  assert.equal(tagOf(`CLOUD-TEST: feat/x ${sha}`), 'CLOUD-TEST');
+  assert.equal(tagOf(`cloud-test: feat/x ${sha} client-vitest`), 'CLOUD-TEST');
+  assert.equal(tagOf(`CLOUD-TEST: feat/x ${sha}\nwaiting for the result`), 'CLOUD-TEST');
+  for (const m of ['CLOUD-TEST: done, thanks', 'CLOUD-TEST:', `CLOUD-TEST: feat/x ${'a'.repeat(39)}`, `CLOUD-TEST: feat/x ${'g'.repeat(40)}`,
+    `CLOUD-TEST: ${sha}`, `CLOUD-TEST: feat/x ${sha} two words`, `CLOUD-TEST: feat/x ${sha}0`]) assert.equal(tagOf(m), null, m);
+  assert.match(DENY_REASON, /CLOUD-TEST: <branch> <40-hex sha> \[suite\]/);
 });
 
 test('tagOf: status, a tag mid-message, a tag without a colon and non-strings carry no tag', () => {
@@ -92,7 +104,7 @@ test('hook: a tagged message to the coordinator passes, for each tag, and leaves
   const w = world();
   try {
     for (const t of TAGS) {
-      const r = w.send({ tool_input: { to: COORD, message: `${t}: the atlas packer result for the orchard demo` } });
+      const r = w.send({ tool_input: { to: COORD, message: `${t}: ${t === 'CLOUD-TEST' ? `feat/x ${'b'.repeat(40)}` : 'the atlas packer result for the orchard demo'}` } });
       assert.equal(r.status, 0);
       assert.equal(r.stdout.trim(), '', t);
     }

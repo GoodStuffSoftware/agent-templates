@@ -53,6 +53,18 @@ test('rules: both fire only with the gate open; the lead rule is session-start f
   clear();
 });
 
+test('spawn rule: does not fire on reviewer, code-review or lookup briefs', () => {
+  put(oneRunner());
+  for (const brief of [
+    'TYPE: code-review\nROLE: reviewer\nReview the diff; do not run the full test suite.',
+    'ROLE: reviewer\nCheck that npm test is green in the log.',
+    'TYPE: code-review\nRead the change and say whether the e2e run was needed.',
+    'ROLE: lookup\nFind where the test suite is configured.',
+  ]) assert.ok(!ids('spawn', brief).includes('cloud-test-worker'), brief);
+  assert.ok(ids('spawn', 'TYPE: bounded-feature\nROLE: writer\nrun npm test').includes('cloud-test-worker'), 'a writer brief still matches');
+  clear();
+});
+
 test('spawn rule: matches briefs that run tests or a full regression test, misses others', () => {
   put(oneRunner());
   for (const hit of ['run npm test', 'npm run test:unit please', 'Run VITEST on it', 'then jest', 'use pytest -q', 'the e2e run', 'run the test suite', 'RUN THE TESTS', 'run the tests once', 'needs a full regression test', 'a full test run at the end']) {

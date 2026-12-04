@@ -10,11 +10,11 @@ import { realTmpdir, PLUGIN_ROOT } from './helpers.mjs';
 const SCRIPT = join(PLUGIN_ROOT, 'scripts', 'cloud-test.mjs');
 const SHA = 'a'.repeat(40);
 const BRANCH = 'feat/x';
-const SUITE = 'client vitest';
+const SUITE = 'client-vitest';
 const FILE = '.cloud-test/feat_x--client-vitest.json';
 
 const tmp = (p) => mkdtempSync(join(realTmpdir(), p));
-const cli = (args, env = {}) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', windowsHide: true, env: { ...process.env, ...env } });
+const cli = (args, env = {}) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', windowsHide: true, env: { ...process.env, CLOUD_TEST_MIN_INTERVAL_S: '0', ...env } });
 const git = (dir, ...a) => {
   const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...a], { encoding: 'utf8', windowsHide: true });
   assert.equal(r.status, 0, `git ${a.join(' ')}: ${r.stderr}`);
@@ -155,14 +155,88 @@ test('body: --name and --model override; https and owner/repo forms normalize', 
   assert.equal(h.job_config.ccr.session_context.sources[0].git_repository.url, 'https://github.com/o/r');
 });
 
-test('body: refuses a single quote, a newline, "__" and missing options (exit 3)', () => {
-  const sub = (flag, val) => { const a = [...bodyArgs]; a[a.indexOf(flag) + 1] = val; return a; };
-  for (const flag of ['--install', '--test', '--suite']) {
-    assert.equal(cli(sub(flag, "a'b")).status, 3, `${flag} quote`);
-    assert.equal(cli(sub(flag, 'a\nb')).status, 3, `${flag} newline`);
-    assert.equal(cli(sub(flag, 'a__b')).status, 3, `${flag} __`);
-  }
+const sub = (flag, val) => { const a = [...bodyArgs]; a[a.indexOf(flag) + 1] = val; return a; };
+
+test('body: refuses a newline and missing options (exit 3); a bad suite name too', () => {
+  for (const flag of ['--install', '--test', '--suite']) assert.equal(cli(sub(flag, 'a\nb')).status, 3, `${flag} newline`);
+  assert.equal(cli(sub('--suite', "a'b")).status, 3, 'suite with a quote');
   assert.equal(cli(bodyArgs.slice(0, -2)).status, 3);
+});
+
+test('body: $, backticks, single quotes and __ in values are carried safely, in one substitution pass', () => {
+  const test = "jest __tests__ $HOME `id` 'x' __SUITE__ $(rm -rf /) \\n";
+  const install = "pip install 'a b' && echo __INSTALL__ $1 $&";
+  const r = cli(sub('--test', test).map((x) => (x === 'npm ci' ? install : x)));
+  assert.equal(r.status, 0, r.stderr);
+  const p = JSON.parse(r.stdout).job_config.ccr.events[0].data.message.content;
+  const esc = (v) => v.replaceAll("'", "'\\''");
+  assert.ok(p.includes(`\nTEST='${esc(test)}'\n`), 'test value present, quotes escaped');
+  assert.ok(p.includes(`\nINSTALL='${esc(install)}'\n`), 'install value present, quotes escaped');
+  assert.match(p, /^SUITE='unit'$/m, 'a __SUITE__ inside another value does not change SUITE');
+  assert.equal((p.match(/__SUITE__/g) || []).length, 1, 'only the literal one that came from the value remains');
+});
+
+test('wait: a non-registerable suite name exits 3', () => {
+  const f = fixture();
+  assert.equal(cli(['wait', f.clone, BRANCH, SHA, '--suite', 'client vitest']).status, 3);
+  assert.equal(cli(['wait', f.clone, BRANCH, SHA, '--suite', 'café']).status, 3);
+  rmSync(f.root, { recursive: true, force: true });
+});
+
+// A upload-pack wrapper on the clone's origin: invocation N (1 = ls-remote, 2 = the fetch of that poll, ...) fails when
+// FAIL_ON lists N or is "all"; otherwise it runs the real git upload-pack.
+function wrapUploadPack(f) {
+  const wrap = join(f.root, 'wrap-upload-pack.mjs');
+  writeFileSync(wrap, `import { spawnSync } from 'node:child_process';
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+const counter = ${JSON.stringify(join(f.root, 'count.txt').replace(/\\/g, '/'))};
+const n = (existsSync(counter) ? Number(readFileSync(counter, 'utf8')) : 0) + 1;
+writeFileSync(counter, String(n));
+const fail = process.env.FAIL_ON || '';
+if (fail === 'all' || fail.split(',').includes(String(n))) { console.error('wrapper: simulated failure ' + n); process.exit(1); }
+process.exit(spawnSync('git', ['upload-pack', process.argv[2]], { stdio: 'inherit', windowsHide: true }).status ?? 1);
+`);
+  git(f.clone, 'config', 'remote.origin.uploadpack', `"${process.execPath.replace(/\\/g, '/')}" "${wrap.replace(/\\/g, '/')}"`);
+}
+
+test('wait: a transient fetch failure on the result commit is retried, not skipped (exit 0, one stderr line)', () => {
+  const f = fixture();
+  f.publish(okResult());
+  wrapUploadPack(f);
+  const r = cli(['wait', f.clone, BRANCH, SHA, '--suite', SUITE, '--interval-s', '1', '--timeout-min', '0.2'], { FAIL_ON: '2' });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.stderr.trim().split('\n').filter((l) => /git fetch origin failed/.test(l)).length, 1, r.stderr);
+  rmSync(f.root, { recursive: true, force: true });
+});
+
+test('wait: a failing ls-remote says so on stderr once and ends in a timeout (2)', () => {
+  const f = fixture();
+  f.publish(okResult());
+  wrapUploadPack(f);
+  const r = cli(['wait', f.clone, BRANCH, SHA, '--suite', SUITE, '--interval-s', '1', '--timeout-min', '0.05'], { FAIL_ON: 'all' });
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  assert.equal(r.stderr.trim().split('\n').filter((l) => /git ls-remote origin failed/.test(l)).length, 1, r.stderr);
+  rmSync(f.root, { recursive: true, force: true });
+});
+
+test('wait: a branch that does not exist yet keeps polling to a timeout (2) with no failure line', () => {
+  const f = fixture();
+  const r = cli(['wait', f.clone, 'no/such-branch', SHA, '--suite', SUITE, '--interval-s', '1', '--timeout-min', '0.05']);
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  assert.doesNotMatch(r.stderr, /failed/);
+  rmSync(f.root, { recursive: true, force: true });
+});
+
+test('wait: the result is found when the tip has moved past the result commit', () => {
+  const f = fixture();
+  f.publish(okResult());
+  writeFileSync(join(f.root, 'pub', 'later.txt'), 'x');
+  git(join(f.root, 'pub'), 'add', '.');
+  git(join(f.root, 'pub'), 'commit', '-q', '-m', 'worker commit after the result');
+  git(join(f.root, 'pub'), 'push', '-q', 'origin', 'feat/x');
+  const r = wait(f);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  rmSync(f.root, { recursive: true, force: true });
 });
 
 // ---- register / lookup ----
@@ -214,6 +288,21 @@ test('register refuses bad trigger ids and bad repos (exit 3)', () => {
   withState((env) => {
     assert.equal(cli(['register', '--repo', 'o/r', '--suite', 's', '--trigger', 'bad', '--account', 'a'], env).status, 3);
     assert.equal(cli(['register', '--repo', 'nonsense', '--suite', 's', '--trigger', 'trig_1', '--account', 'a'], env).status, 3);
+  });
+});
+
+test('register and lookup match repo slugs case-insensitively (one key, whatever the case)', () => {
+  withState((env, file) => {
+    assert.equal(cli(['register', '--repo', 'Own/Rep', '--suite', 's', '--trigger', 'trig_A1', '--account', 'a'], env).status, 0);
+    for (const q of ['own/rep', 'OWN/REP', 'https://github.com/own/rep.git']) {
+      const l = cli(['lookup', q], env);
+      assert.equal(l.status, 0, `${q}: ${l.stdout}${l.stderr}`);
+      assert.match(l.stdout, /trig_A1/);
+    }
+    assert.equal(cli(['register', '--repo', 'own/rep', '--suite', 's', '--trigger', 'trig_B2', '--account', 'b'], env).status, 0);
+    const reg = JSON.parse(readFileSync(file, 'utf8'));
+    assert.deepEqual(Object.keys(reg.repos), ['Own/Rep'], 'merged into the existing key');
+    assert.equal(reg.repos['Own/Rep'].suites.s.triggers.length, 2);
   });
 });
 
