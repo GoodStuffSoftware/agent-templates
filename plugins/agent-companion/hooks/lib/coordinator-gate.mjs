@@ -18,12 +18,12 @@ import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { homeRoot, readJson, writeJsonAtomic, stateFile } from './context.mjs';
 
-export const TAGS = Object.freeze(['QUESTION', 'BLOCKED', 'DONE', 'CHANGE', 'FINDING', 'ANSWER']);
+export const TAGS = Object.freeze(['QUESTION', 'BLOCKED', 'DONE', 'CHANGE', 'FINDING', 'ANSWER', 'CLOUD-TEST']);
 export const MODES = Object.freeze(['block', 'warn', 'off']);
 export const DEFAULT_MODE = 'block';
-export const DENY_REASON = 'Messages to your coordinator start with QUESTION:, BLOCKED:, DONE:, CHANGE:, FINDING: or ANSWER:. Put status on your card or task list. If this needs the coordinator, resend it with the right tag.';
-export const WARN_NOTE = 'agent-companion (coordinator message gate, warn): this message to your coordinator has no tag. Start it with QUESTION:, BLOCKED:, DONE:, CHANGE:, FINDING: or ANSWER:, and put status on your card or task list.';
-export const STANDING_RULE_TEXT = 'Messages to your coordinator start with QUESTION: (decision needed), BLOCKED: (stuck), DONE: (hand-back), CHANGE: (plan changed), FINDING: (new risk or fact) or ANSWER: (reply).\nStatus goes on your task card or task list; never message the coordinator to report progress or acknowledge.';
+export const DENY_REASON = 'Messages to your coordinator start with QUESTION:, BLOCKED:, DONE:, CHANGE:, FINDING:, ANSWER: or CLOUD-TEST: <branch> <40-hex sha> [suite] (exactly that shape). Put status on your card or task list. If this needs the coordinator, resend it with the right tag.';
+export const WARN_NOTE = 'agent-companion (coordinator message gate, warn): this message to your coordinator has no tag. Start it with QUESTION:, BLOCKED:, DONE:, CHANGE:, FINDING:, ANSWER: or CLOUD-TEST:, and put status on your card or task list.';
+export const STANDING_RULE_TEXT = 'Messages to your coordinator start with QUESTION: (decision needed), BLOCKED: (stuck), DONE: (hand-back), CHANGE: (plan changed), FINDING: (new risk or fact), ANSWER: (reply) or CLOUD-TEST: <branch> <sha40> [suite] (a cloud test run request).\nStatus goes on your task card or task list; never message the coordinator to report progress or acknowledge.';
 
 // block, warn or off; the plain off spellings (false, 0, no) read as off like the other guards' options;
 // anything else is the shipped default.
@@ -33,6 +33,7 @@ export function modeFrom(value) {
   return MODES.includes(v) ? v : DEFAULT_MODE;
 }
 
+const CLOUD_TEST_SHAPE = /^\s*(?:\*\*|__)?\s*[A-Za-z0-9._/-]{1,200} [0-9a-f]{40}(?: [A-Za-z0-9._-]{1,60})?\s*$/;
 const TAG_RE = new RegExp(`^(?:\\*\\*|__)?\\s{0,3}(${TAGS.join('|')})\\s{0,3}(?:\\*\\*|__)?\\s{0,3}:`, 'i');
 
 // The tag a message opens with (upper case), or null. Case, leading whitespace and markdown bold around the
@@ -40,7 +41,11 @@ const TAG_RE = new RegExp(`^(?:\\*\\*|__)?\\s{0,3}(${TAGS.join('|')})\\s{0,3}(?:
 export function tagOf(message) {
   if (typeof message !== 'string') return null;
   const m = TAG_RE.exec(message.trimStart().slice(0, 80));
-  return m ? m[1].toUpperCase() : null;
+  if (!m) return null;
+  const tag = m[1].toUpperCase();
+  // CLOUD-TEST carries a request, so its first line must have the shape CLOUD-TEST: <branch> <40-hex>[ <suite>].
+  if (tag === 'CLOUD-TEST' && !CLOUD_TEST_SHAPE.test(message.trimStart().slice(m[0].length).split(/\r?\n/)[0])) return null;
+  return tag;
 }
 
 // ---------------------------------------------------------------------------

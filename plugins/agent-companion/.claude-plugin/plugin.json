@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.31.87",
+  "version": "0.31.88",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
     "name": "Good Stuff Software"
@@ -759,7 +759,7 @@
     "coordinator_message_gate": {
       "type": "string",
       "title": "Coordinator message gate",
-      "description": "In a CHILD session (one another session started), a message to its coordinator (the session that started it) must open with QUESTION:, BLOCKED:, DONE:, CHANGE:, FINDING: or ANSWER:, because a status-only message wakes the coordinator for an expensive turn. \"block\" (default): an untagged message is denied with a one-line reason; \"warn\": it is sent and the model is told to tag; \"off\": no gate, no session-start rule. Applies to SendMessage and mcp__ccd_session_mgmt__send_message when the target is the coordinator, given as its session id (local_...) or as the reply address of a message it sent (uds:...). Messages between children, from a coordinator, to a subagent, and to a target that cannot be resolved pass. One telemetry row per gated decision (telemetry/coordinator-messages.jsonl). The default is our environment's default: a replay of three days of one operator's real session messages (2026-11-11 to 11-14) found the tag check (with FINDING as a sixth tag) would have stopped 79 of 452 messages and one that mattered, while stricter rules (no follow-ups, quiet after DONE) stopped dozens that did; see docs/DEFAULTS-ENVIRONMENT.md.",
+      "description": "In a CHILD session (one another session started), a message to its coordinator (the session that started it) must open with QUESTION:, BLOCKED:, DONE:, CHANGE:, FINDING:, ANSWER: or CLOUD-TEST:, because a status-only message wakes the coordinator for an expensive turn. \"block\" (default): an untagged message is denied with a one-line reason; \"warn\": it is sent and the model is told to tag; \"off\": no gate, no session-start rule. Applies to SendMessage and mcp__ccd_session_mgmt__send_message when the target is the coordinator, given as its session id (local_...) or as the reply address of a message it sent (uds:...). Messages between children, from a coordinator, to a subagent, and to a target that cannot be resolved pass. One telemetry row per gated decision (telemetry/coordinator-messages.jsonl). The default is our environment's default: a replay of three days of one operator's real session messages (2026-11-11 to 11-14) found the tag check (with FINDING as a sixth tag) would have stopped 79 of 452 messages and one that mattered, while stricter rules (no follow-ups, quiet after DONE) stopped dozens that did; see docs/DEFAULTS-ENVIRONMENT.md.",
       "default": "block"
     },
     "resume_guard": {
@@ -893,6 +893,12 @@
       "title": "Largest rewritten Bash command (characters)",
       "description": "Default 30000; 0 = no cap. The largest Bash command the hooks will produce by rewriting. The output tail embeds the command twice plus about 2.3K of fixed text, and the resource gate adds about 150-250 characters; Windows Claude Code 2.1.334 cuts commands above about 32K and 2.1.335 and later may refuse them. Above this size the output tail and diff cap are skipped (the command runs as written) and the resource gate denies with the queue command in the text instead of rewriting. Telemetry: `skipped` rows with reason size-cap in telemetry/bash-tail.jsonl and `size-capped` rows in telemetry/resource-gate.jsonl. Default measured on one Windows machine, Claude Code 2.1.336: the largest gated command seen in 10,546 gate rows was 24,735 characters, so 30000 leaves it untouched and stays under the 32,767-character process limit.",
       "default": 30000
+    },
+    "cloud_test_hint_min": {
+      "type": "number",
+      "title": "Cloud test hint after a queue wait (minutes)",
+      "description": "Default 10; 0 = off. When a job has waited this many minutes in the resource queue and a cloud test runner is registered for the repo of its working directory (config/cloud-test-runners.json), the queue prints ONE line suggesting that the agent commit, push and ask its lead for a cloud run: CLOUD-TEST: <branch> <sha40>. Once per wait. With no registry file nothing is read beyond that file and no git call is made.",
+      "default": 10
     },
     "wait_loop_cap_minutes": {
       "type": "number",

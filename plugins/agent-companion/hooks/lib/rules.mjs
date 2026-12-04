@@ -48,6 +48,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { modeFrom, parentOf, DEFAULT_MODE, STANDING_RULE_TEXT } from './coordinator-gate.mjs';
 import { configDir, opt, stateFile, readJson, rolloutActive, writeTextAtomic } from './context.mjs';
+import { cloudRunnersRegistered } from './cloud-runners.mjs';
 
 export const RULES_VERSION = 1;
 export const SCOPES = ['user-prompt', 'always', 'session-start', 'spawn', 'event-turn'];
@@ -172,6 +173,17 @@ const LEAD_EFFORT_AFTER = Object.freeze({ then: LEAD_EFFORT_CHECK_TEXT_HIGH });
 const PLUGIN_ROOT = (process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('../..', import.meta.url))).replace(/\\/g, '/').replace(/\/+$/, '');
 export const PR_WAIT_HINT_WORDING = 'PR/CI wait: run_in_background (foreground dies at 2m), no gh/sleep loops: node "@/scripts/pr-wait.mjs" <pr|branch|sha>';
 export const PR_WAIT_HINT_TEXT = PR_WAIT_HINT_WORDING.replace('@', () => PLUGIN_ROOT); // a function, so a `$` in the path is literal, not a replace pattern
+
+// The two cloud-test rules (gate 'cloud-test-runners': the private runner registry lists a trigger). The script path is the
+// real one, as for the pr-wait line. CLOUD_TEST_WHEN: a brief that runs tests; the engine tests it case-insensitively.
+export const CLOUD_TEST_WHEN = String.raw`^(?![\s\S]*\b(?:ROLE:\s*(?:reviewer|lookup)|TYPE:\s*code-review)\b)[\s\S]*?\b(?:npm\s+(?:run\s+)?test|vitest|jest|pytest|e2e|test\s+suite|run\s+the\s+tests?|(?:full|regression)\s+(?:regression\s+)?test(?:s|ing)?(?:\s+run)?)\b`;
+export const CLOUD_TEST_LEAD_WORDING = [
+  'Worker line "CLOUD-TEST: <branch> <sha40> [suite]" = run that repo\'s tests in a cloud session. Main thread only: node "@/scripts/cloud-test.mjs" lookup <repo-dir> (trigger ids), then RemoteTrigger run with {"text":"<branch> <sha40>"} (not found: try the next trigger; one account each).',
+  'Then node "@/scripts/cloud-test.mjs" wait <repo-dir> <branch> <sha40> --suite <name> (the suite lookup gave) with run_in_background (exit 0 pass, 1 fail, 2 timeout). Reply to the worker with the exit code, the summary line and "result committed to your branch as <oid>; merge it (git pull --no-rebase) before your next push".',
+].join('\n');
+export const CLOUD_TEST_LEAD_TEXT = CLOUD_TEST_LEAD_WORDING.replace(/@/g, () => PLUGIN_ROOT);
+export const CLOUD_TEST_WORKER_WORDING = 'This brief runs tests. If the repo has a cloud runner (node "@/scripts/cloud-test.mjs" lookup <repo-dir> exits 0), then when you reach the point of needing a full regression test: commit, push, tell your lead the branch needs a full test with "CLOUD-TEST: <branch> <sha40> [suite]", and wait for the reply instead of running the full suite locally. The reply says the result is committed to your branch: merge it (git pull --no-rebase) before your next push. You cannot call RemoteTrigger.';
+export const CLOUD_TEST_WORKER_TEXT = CLOUD_TEST_WORKER_WORDING.replace(/@/g, () => PLUGIN_ROOT);
 
 export const EVENT_TURN_QUIET_FULL = 'Event turn: nothing here was typed by the operator (a worker result, a peer message, a CI event or a timer started it). Update your task list to the current state: the list is the status. Write one line at most, only for something new the operator needs (a failure, a result that changes the plan, a decision that is theirs; a blocker in full, once). No pasted worker or peer output. Keep working; give one full report when the job is done or the operator next writes.';
 export const EVENT_TURN_QUIET_SHORT = 'Event turn: update the task list; one line at most and only if new. The full report waits for the end.';
@@ -300,6 +312,30 @@ function builtinRules() {
       when: null,
       then: PR_WAIT_HINT_TEXT,
       note: "Origin: one operator's experience of PR and CI waits being polled; it only points at scripts/pr-wait.mjs; date not recorded.",
+    },
+    {
+      // Cloud test runs, lead side: how to handle a worker's CLOUD-TEST: line. Silent unless the private runner registry
+      // lists a trigger (gate 'cloud-test-runners'), so an install without runners pays nothing.
+      id: 'cloud-test-lead',
+      audience: 'lead',
+      enabled: true,
+      builtin: true,
+      scope: 'session-start',
+      gate: 'cloud-test-runners',
+      when: null,
+      then: CLOUD_TEST_LEAD_TEXT,
+      note: "Origin: an operator's wish to run heavy test suites in a claude.ai cloud session instead of on the local machine; added in 0.31.88.",
+    },
+    {
+      // Cloud test runs, worker side: a brief that runs tests offers the cloud route. Same gate.
+      id: 'cloud-test-worker',
+      enabled: true,
+      builtin: true,
+      scope: 'spawn',
+      gate: 'cloud-test-runners',
+      when: CLOUD_TEST_WHEN,
+      then: CLOUD_TEST_WORKER_TEXT,
+      note: "Origin: the worker half of cloud test runs; workers cannot call RemoteTrigger, so they ask the lead with a CLOUD-TEST: line; added in 0.31.88.",
     },
     {
       // Lead-effort check. DISABLED by default: it states a house policy
@@ -670,6 +706,10 @@ function gateSatisfied(gate, sessionId, assumeChild = false) {
 
   // gate:'knowledge_check' is the knowledge_check option (default on), the switch for the whole shipped knowledge check.
   if (gate === 'knowledge_check') return opt('knowledge_check', true) !== false;
+
+  // gate:'cloud-test-runners' holds while the private runner registry (config/cloud-test-runners.json) parses and lists at
+  // least one trigger. A missing, empty or corrupt file closes it; it never throws.
+  if (gate === 'cloud-test-runners') return cloudRunnersRegistered();
 
   // gate:'worker_wait' is the worker_wait_advisory option (default on): the same switch as the Bash hook.
   if (gate === 'worker_wait') return opt('worker_wait_advisory', true);

@@ -2295,6 +2295,7 @@ export const KNOWN_CONFIG_FILES = Object.freeze([
   { name: 'routing-profile.json', note: 'routing profile rows' },
   { name: 'standing-rules.json', note: 'standing rules, merged by id' },
   { name: 'host-version-gates.json', note: 'host-version gates, merged by id with the shipped (empty) list' },
+  { name: 'cloud-test-runners.json', note: 'cloud test runner triggers per repo, suite and account; written by scripts/cloud-test.mjs register' },
   { name: 'brevity.json', note: 'brevity toggles' },
   { name: 'decision-register.json', note: 'decision register' },
   { name: 'routine-pins.json', note: 'routine placement pins' },
