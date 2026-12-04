@@ -4,7 +4,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, appendFileSync, existsSync, mkdtempSync, rmSync, readdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, appendFileSync, existsSync, mkdtempSync, rmSync, readdirSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync, spawn } from 'node:child_process';
@@ -22,6 +22,8 @@ const putHold = (obj, row = true) => {
   writeFileSync(holdFile(), typeof obj === 'string' ? obj : JSON.stringify(obj));
   if (row && obj && typeof obj === 'object' && obj.writtenBy === 'release-watch' && typeof obj.since === 'string') appendFileSync(checksFile(), JSON.stringify({ at: obj.since, event: 'hold', flags: (obj.flags || []).map((x) => x.name) }) + '\n');
 };
+// Ages the hold file's mtime (removeIgnoredHold leaves files younger than 60 s alone).
+const ageHold = (ms = 120e3) => { const t = new Date(Date.now() - ms); utimesSync(holdFile(), t, t); };
 const HOLD = { since: '2026-03-01T12:00:00.000Z', version: '9.9.9', reason: 'test', flags: [{ name: 'guard:demo/deny' }], workers: 'handoff', clearedAt: null, writtenBy: 'release-watch' };
 const reason = (r) => r.json?.hookSpecificOutput?.permissionDecisionReason || '';
 
@@ -773,7 +775,7 @@ test('inert hold file: a hand-written record (with or without scope) is no hold 
 }));
 
 test('inert hold file: status shows the ignored line, and clear removes the record without announcing a lift', () => withFx(() => {
-  putHold({ at: '2026-03-01T12:00:00.000Z', reason: 'weekly usage 2%/h' });
+  putHold({ at: '2026-03-01T12:00:00.000Z', reason: 'weekly usage 2%/h' }); ageHold();
   const r = spawnSync(process.execPath, [join(PLUGIN_ROOT, 'scripts', 'release-watch.mjs'), 'status'], { encoding: 'utf8', env: { ...process.env }, windowsHide: true });
   assert.match(r.stdout, /ignored hold file not written by the release-watch check: weekly usage 2%\/h/);
   assert.doesNotMatch(r.stdout, /HOLD since/);
@@ -918,7 +920,7 @@ test('ignored hold file, default scope releases: plugin install and update, rele
 
 test('ignored hold file: the tick removes it, keeps a dated .ignored copy and logs a row; a real hold is left alone', () => withFx(() => {
   const T = Date.parse('2026-03-01T12:00:00Z');
-  putHold({ ...HOLD, since: SINCE }, false);
+  putHold({ ...HOLD, since: SINCE }, false); ageHold();
   const r = tick({ at: T, installed: { plugins: {} }, holdMinutes: 30 });
   assert.equal(r.ignoredHoldRemoved, true);
   assert.equal(existsSync(holdFile()), false);
@@ -933,7 +935,7 @@ test('ignored hold file: the tick removes it, keeps a dated .ignored copy and lo
 }));
 
 test('ignored hold file: status --json shows ignoredHold; CLI clear removes it and says so', () => withFx(() => {
-  putHold({ at: SINCE, reason: 'weekly usage 2%/h' });
+  putHold({ at: SINCE, reason: 'weekly usage 2%/h' }); ageHold();
   const script = join(PLUGIN_ROOT, 'scripts', 'release-watch.mjs');
   const run = (a) => spawnSync(process.execPath, [script, ...a], { encoding: 'utf8', env: { ...process.env }, windowsHide: true });
   const j = JSON.parse(run(['status', '--json']).stdout);
@@ -945,9 +947,56 @@ test('ignored hold file: status --json shows ignoredHold; CLI clear removes it a
 }));
 
 test('ignored hold file: the operator typing "clear hold" removes it and the notice says the check did not write it', () => withFx(() => {
-  putHold({ ...HOLD, since: SINCE }, false);
+  putHold({ ...HOLD, since: SINCE }, false); ageHold();
   const ok = prompt('clear hold');
   assert.equal(existsSync(holdFile()), false);
   assert.match(ctxOf(ok), /removed a hold file the release-watch check did not write/i);
   assert.doesNotMatch(ctxOf(ok), /hold is lifted/);
+}));
+
+// ---- a fresh file is never removed as foreign ----
+const tickNow = () => tick({ at: Date.parse('2026-03-01T12:00:00Z'), installed: { plugins: {} }, holdMinutes: 30 });
+
+test('fresh non-owned hold file: neither the tick nor clear() removes it, and it blocks nothing', () => withFx(() => {
+  putHold({ ...HOLD, since: SINCE }, false); // mtime now
+  assert.equal(tickNow().ignoredHoldRemoved, undefined);
+  assert.equal(existsSync(holdFile()), true);
+  assert.equal(S.clear({ by: 'operator' }).ignoredRemoved, false);
+  assert.equal(existsSync(holdFile()), true);
+  assert.equal(S.isHoldActive(), false);
+  ageHold(S.IGNORED_HOLD_MIN_AGE_MS - 5e3);
+  assert.equal(S.removeIgnoredHold(), false, 'still inside the window');
+  ageHold(S.IGNORED_HOLD_MIN_AGE_MS + 5e3);
+  assert.equal(S.removeIgnoredHold(), true, 'past the window');
+}));
+
+test('fresh unparseable hold file is kept by tick and clear(); an old one is backed up and removed', () => withFx(() => {
+  putHold('{ not json');
+  assert.equal(tickNow().ignoredHoldRemoved, undefined);
+  assert.equal(S.clear({ by: 'operator' }).ignoredRemoved, false);
+  assert.equal(existsSync(holdFile()), true);
+  ageHold();
+  assert.equal(tickNow().ignoredHoldRemoved, true);
+  assert.equal(existsSync(holdFile()), false);
+  const dir = join(process.env.AGENT_COMPANION_STATE_DIR, 'state');
+  assert.equal(readdirSync(dir).filter((f) => f.startsWith('release-hold.json.') && f.endsWith('.ignored')).length, 1);
+}));
+
+test('old non-owned hold file is removed by clear() too', () => withFx(() => {
+  putHold({ ...HOLD, since: SINCE }, false); ageHold();
+  assert.equal(S.clear({ by: 'operator' }).ignoredRemoved, true);
+  assert.equal(existsSync(holdFile()), false);
+}));
+
+test('a legitimate maybeHold hold is never removed, fresh or old', () => withFx(() => {
+  const T = Date.parse('2026-03-01T12:00:00Z'); const MIN = 60e3;
+  S.openFlag({ version: '1', flags: [{ name: 'runaway', value: 1, level: 1, events: 1, n: 5 }], at: T }); S.noteShown('s1', T);
+  assert.ok(S.maybeHold({ holdMinutes: 30, at: T + 40 * MIN }));
+  assert.equal(S.removeIgnoredHold(), false);
+  assert.equal(tickNow().ignoredHoldRemoved, undefined);
+  ageHold();
+  assert.equal(S.removeIgnoredHold(), false);
+  assert.equal(tickNow().ignoredHoldRemoved, undefined);
+  assert.equal(existsSync(holdFile()), true);
+  assert.equal(S.isHoldActive(), true);
 }));

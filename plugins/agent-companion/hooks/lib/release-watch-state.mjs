@@ -647,11 +647,19 @@ export function ignoredHold() {
 }
 export const IGNORED_HOLD_MESSAGE = 'removed a hold file the release-watch check did not write';
 // Copies the file to a dated .ignored file beside it, deletes it and logs a row. Returns true when a file was removed.
+// A file younger than IGNORED_HOLD_MIN_AGE_MS is never removed: maybeHold writes the file before its 'hold' row and another process may be mid temp-file rename
+// (readHold returns null for an instant), so a legitimate hold can look foreign for a moment. Older files that fail isOwnHold, unparseable ones included, are backed up and removed.
+// Rule for the gates: isHoldActive is true only for a hold that passes isOwnHold, so an unreadable, hand-written or too-new file never blocks anything (fail open),
+// and removal needs a file that has stayed non-own for the whole age window, so a legitimate hold is never deleted.
+export const IGNORED_HOLD_MIN_AGE_MS = 60e3;
 export function removeIgnoredHold({ at = now(), by = 'tick' } = {}) {
   try {
     const f = paths().hold;
+    if (!existsSync(f)) return false;
+    let mtime; try { mtime = statSync(f).mtimeMs; } catch { return false; }
+    if (!(Date.now() - mtime >= IGNORED_HOLD_MIN_AGE_MS)) return false; // fresh (or a future mtime): left for a later tick
     const h = readHold();
-    if (!existsSync(f) || (h && typeof h === 'object' && isOwnHold(h))) return false;
+    if (h && typeof h === 'object' && isOwnHold(h)) return false;
     try { writeFileSync(`${f}.${iso(at).replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}.ignored`, readFileSync(f)); } catch { /* the copy is best effort */ }
     try { unlinkSync(f); } catch { return false; }
     appendRow({ at: iso(at), event: 'hold-ignored-removed', by, reason: h && typeof h === 'object' && typeof h.reason === 'string' ? h.reason.slice(0, 200) : null, note: IGNORED_HOLD_MESSAGE });
