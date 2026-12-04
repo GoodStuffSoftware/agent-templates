@@ -1,7 +1,7 @@
 // Coordinator message gate: PreToolUse on SendMessage and mcp__ccd_session_mgmt__send_message.
 //
 // In a CHILD session (one another session started), a message to its COORDINATOR (the session that started
-// it) must open with QUESTION:, BLOCKED:, DONE:, CHANGE:, FINDING: or ANSWER:. An untagged one is denied
+// it) must open with QUESTION:, BLOCKED:, DONE:, CHANGE:, FINDING:, ANSWER: or CLOUD-TEST:. An untagged one is denied
 // (coordinator_message_gate: block, the default), allowed with a note (warn) or not looked at (off). Status
 // belongs on the card or task list: a status message wakes the coordinator for an expensive turn.
 //

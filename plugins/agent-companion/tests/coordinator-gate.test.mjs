@@ -51,8 +51,8 @@ function world(extraEnv = {}) {
 
 // ---- the tag check --------------------------------------------------------------------------------------
 
-test('tagOf: each of the six tags passes, whatever the case, leading space or bold around it', () => {
-  assert.deepEqual([...TAGS], ['QUESTION', 'BLOCKED', 'DONE', 'CHANGE', 'FINDING', 'ANSWER']);
+test('tagOf: each of the seven tags passes, whatever the case, leading space or bold around it', () => {
+  assert.deepEqual([...TAGS], ['QUESTION', 'BLOCKED', 'DONE', 'CHANGE', 'FINDING', 'ANSWER', 'CLOUD-TEST']);
   for (const t of TAGS) {
     assert.equal(tagOf(`${t}: the tile renderer needs a decision`), t);
     assert.equal(tagOf(`${t.toLowerCase()}: lower case`), t);
@@ -284,7 +284,7 @@ test('option: warn sends the message and tells the model to tag; off gates nothi
     const msg = { to: COORD, message: 'ack, continuing with the atlas packer' };
     const warn = w.send({ tool_input: msg }, { CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE: 'warn' });
     assert.equal(decisionOf(warn.json), 'proceed');
-    assert.match(warn.json.hookSpecificOutput.additionalContext, /QUESTION:, BLOCKED:, DONE:, CHANGE:, FINDING: or ANSWER:/);
+    assert.match(warn.json.hookSpecificOutput.additionalContext, /QUESTION:, BLOCKED:, DONE:, CHANGE:, FINDING:, ANSWER: or CLOUD-TEST:/);
     const warnTagged = w.send({ tool_input: { to: COORD, message: 'ANSWER: use the 2x atlas' } }, { CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE: 'warn' });
     assert.equal(warnTagged.stdout.trim(), '');
     const off = w.send({ tool_input: msg }, { CLAUDE_PLUGIN_OPTION_COORDINATOR_MESSAGE_GATE: 'off' });
@@ -359,7 +359,7 @@ test('rule: the standing rule appears in a child session only, and not with the 
     const text = (r) => (r.json ? r.json.hookSpecificOutput.additionalContext : '');
     const child = text(start(CHILD_CLI));
     assert.ok(child.includes(STANDING_RULE_TEXT), 'child gets the rule');
-    assert.match(child, /QUESTION: .*BLOCKED: .*DONE: .*CHANGE: .*FINDING: .*ANSWER: /s);
+    assert.match(child, /QUESTION: .*BLOCKED: .*DONE: .*CHANGE: .*FINDING: .*ANSWER: .*CLOUD-TEST: /s);
     assert.match(child, /task card or task list; never message the coordinator to report progress or acknowledge/);
     assert.ok(!text(start(COORD_CLI)).includes(STANDING_RULE_TEXT), 'a top-level session does not');
     assert.ok(!text(start('cli-unknown')).includes(STANDING_RULE_TEXT), 'an unknown session does not');
