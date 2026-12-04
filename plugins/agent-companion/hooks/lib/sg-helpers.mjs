@@ -10,6 +10,7 @@ import {
 import { mergeLeadEffort } from './lead-effort-live.mjs';
 import { mergeRedoAlert } from './redo-alert.mjs';
 import { mergeKnowledgeNotice } from './knowledge-check.mjs';
+import { commitPendingReviewRound } from './sg-review-rounds.mjs';
 
 // The Agent tool's input fields. Claude Code 2.1.300 and later validates a hook's
 // updatedInput like its own tool input: keys outside the schema are dropped and
@@ -51,6 +52,7 @@ export function sanitizeAgentInput(input) {
 // updatedInput and no permissionBehavior yields hookUpdatedInput), so the
 // model fill-in does not need one.
 export function allowWith(systemMessage, updatedInput, additionalContext) {
+  commitPendingReviewRound(); // the spawn goes through: only now does a review count toward review_round_guard (lib/sg-review-rounds.mjs)
   if (updatedInput) updatedInput = sanitizeAgentInput(updatedInput);
   ({ systemMessage, additionalContext } = mergeLeadEffort(systemMessage, additionalContext)); // lead-effort live check (text only)
   additionalContext = mergeRedoAlert(additionalContext); // redo alert (text only; lib/redo-alert.mjs)

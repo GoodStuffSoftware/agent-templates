@@ -172,10 +172,11 @@ try {
     gate1Action, p, input, typeRequiredMissing, typeRequiredMode, subagentCaller, inheritBlock, callerAlias,
     declaredType, leadLabel, recursionDeny, callerDeclaredType, RECOMMEND_CMD,
   });
-  // One review per change (review_round_guard; lib/sg-review-rounds.mjs): a subagent's second review, a fix round's review
-  // and the lead's repeat review of one change are denied (or noted in warn mode).
+  // One review per change (review_round_guard; lib/sg-review-rounds.mjs): a subagent's second review of a change, a fix round's review
+  // and the lead's repeat review of one change are denied (or noted in warn mode). The count is written by allowWith, when the spawn really goes through.
   const reviewRound = reviewRoundGuard({
     isReview: typeIsParity || declaredRole === 'reviewer', isCanary, p, input, brief, subagentCaller, callerRow, sid,
+    apiRetry: !!reviewRoute && reviewRoute.route === 'subagent' && reviewRoute.route_reason === 'caller-no',
   });
   if (reviewRound.note) roleNudgeOut = [roleNudgeOut, reviewRound.note].filter((x) => typeof x === 'string' && x.trim()).join('\n\n');
   if (opusRw) writeOpusWriterRow(opusRw.record);
