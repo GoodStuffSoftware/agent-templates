@@ -758,6 +758,22 @@ Written by `hooks/scope-tripwire.mjs` when a helper's Write of a new file the br
 | `file` | string | the path, normalised and lowercased |
 | `agent_id`, `agent_type` | string | the helper |
 
+### `standing-rules.jsonl` — session-start rules lost to the budget (0.31.90)
+
+Written by `hooks/standing-rules.mjs` at a session start whose rule block did not fit the session-start budget (`standing_rules_session_start_max_chars`, else `standing_rules_max_chars`). The same session also gets a "WARNING, standing rules lost" line first in its rule block. Nothing is written when every rule fits.
+
+| field | type | meaning |
+|---|---|---|
+| `v` | number | schema version |
+| `at` | ISO 8601 string | when it was written |
+| `session_id` | string | the session |
+| `event` | string | `session-start-overflow` |
+| `audience` | string | `lead` or `subagent` (a worker that compacts) |
+| `cap` | number | the budget in characters |
+| `wanted` | number | characters every matching rule would take |
+| `delivered` | number | characters that fit |
+| `dropped` | string[] | ids of the rules that did not reach the session |
+
 ### `unknown-agent-types.jsonl` — harness drift signal
 
 | field | type | meaning |

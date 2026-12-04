@@ -46,7 +46,16 @@ function fixture() {
   return { root, clone, publish };
 }
 const okResult = (over = {}) => ({ runId: 'r', branch: BRANCH, suite: SUITE, sha: SHA, checkoutExit: 0, installExit: 0, exitCode: 0, startedAt: new Date().toISOString(), ...over });
-const wait = (f, args = [BRANCH, SHA]) => cli(['wait', f.clone, ...args, '--suite', SUITE, '--interval-s', '1', '--timeout-min', '0.05']);
+// Timing. A wait spawns git (ls-remote, fetch, show), and each call is bounded by what is left of --timeout-min. The old
+// 3 s window (0.05 min) was shorter than one loaded-box git startup (the full-suite run that flaked measured 8 s for
+// this file's first test and a git fetch ETIMEDOUT), so a wait that should have found its result timed out (2) instead.
+//   FOUND: the result is there; the wait ends at the first poll that sees it, so a generous window costs nothing.
+//   ONE_POLL: the result must NOT be accepted; an interval longer than the window makes the wait stop after exactly one
+//   complete poll (it exits when now + interval passes the deadline), with a 30 s git budget instead of a 3 s one.
+const FOUND = ['--interval-s', '1', '--timeout-min', '1'];
+const ONE_POLL = ['--interval-s', '60', '--timeout-min', '0.5'];
+const wait = (f, args = [BRANCH, SHA], mode = FOUND) => cli(['wait', f.clone, ...args, '--suite', SUITE, ...mode]);
+const waitNone = (f, args = [BRANCH, SHA]) => wait(f, args, ONE_POLL);
 
 test('wait: fresh passing result exits 0', () => {
   const f = fixture();
@@ -71,20 +80,20 @@ test('wait: failing result exits 1', () => {
 test('wait: stale result times out (2) unless --any (0)', () => {
   const f = fixture();
   f.publish(okResult({ startedAt: new Date(Date.now() - 3600e3).toISOString() }));
-  assert.equal(wait(f).status, 2);
-  const any = cli(['wait', f.clone, BRANCH, SHA, '--suite', SUITE, '--any', '--interval-s', '1', '--timeout-min', '0.05']);
+  assert.equal(waitNone(f).status, 2);
+  const any = wait(f, [BRANCH, SHA, '--any']);
   assert.equal(any.status, 0, any.stdout + any.stderr);
   rmSync(f.root, { recursive: true, force: true });
 });
 
 test('wait: no result file, another suite, or a result for an older sha is ignored (2); a later result for the sha wins', () => {
   const f = fixture();
-  assert.equal(wait(f).status, 2);
+  assert.equal(waitNone(f).status, 2);
   f.publish(okResult(), '.cloud-test/feat_x--other.json');
-  assert.equal(wait(f).status, 2);
+  assert.equal(waitNone(f).status, 2);
   f.publish(okResult({ sha: 'b'.repeat(40) }));
-  assert.equal(wait(f).status, 2);
-  assert.equal(cli(['wait', f.clone, BRANCH, SHA, '--suite', SUITE, '--any', '--interval-s', '1', '--timeout-min', '0.05']).status, 2, '--any still needs the sha');
+  assert.equal(waitNone(f).status, 2);
+  assert.equal(waitNone(f, [BRANCH, SHA, '--any']).status, 2, '--any still needs the sha');
   f.publish(okResult());
   const ok = wait(f);
   assert.equal(ok.status, 0, ok.stdout);
@@ -203,7 +212,7 @@ test('wait: a transient fetch failure on the result commit is retried, not skipp
   const f = fixture();
   f.publish(okResult());
   wrapUploadPack(f);
-  const r = cli(['wait', f.clone, BRANCH, SHA, '--suite', SUITE, '--interval-s', '1', '--timeout-min', '0.2'], { FAIL_ON: '2' });
+  const r = cli(['wait', f.clone, BRANCH, SHA, '--suite', SUITE, ...FOUND], { FAIL_ON: '2' });
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(r.stderr.trim().split('\n').filter((l) => /git fetch origin failed/.test(l)).length, 1, r.stderr);
   rmSync(f.root, { recursive: true, force: true });
@@ -213,7 +222,7 @@ test('wait: a failing ls-remote says so on stderr once and ends in a timeout (2)
   const f = fixture();
   f.publish(okResult());
   wrapUploadPack(f);
-  const r = cli(['wait', f.clone, BRANCH, SHA, '--suite', SUITE, '--interval-s', '1', '--timeout-min', '0.05'], { FAIL_ON: 'all' });
+  const r = cli(['wait', f.clone, BRANCH, SHA, '--suite', SUITE, ...ONE_POLL], { FAIL_ON: 'all' });
   assert.equal(r.status, 2, r.stdout + r.stderr);
   assert.equal(r.stderr.trim().split('\n').filter((l) => /git ls-remote origin failed/.test(l)).length, 1, r.stderr);
   rmSync(f.root, { recursive: true, force: true });
@@ -221,7 +230,7 @@ test('wait: a failing ls-remote says so on stderr once and ends in a timeout (2)
 
 test('wait: a branch that does not exist yet keeps polling to a timeout (2) with no failure line', () => {
   const f = fixture();
-  const r = cli(['wait', f.clone, 'no/such-branch', SHA, '--suite', SUITE, '--interval-s', '1', '--timeout-min', '0.05']);
+  const r = cli(['wait', f.clone, 'no/such-branch', SHA, '--suite', SUITE, ...ONE_POLL]);
   assert.equal(r.status, 2, r.stdout + r.stderr);
   assert.doesNotMatch(r.stderr, /failed/);
   rmSync(f.root, { recursive: true, force: true });

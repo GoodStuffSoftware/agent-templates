@@ -27,8 +27,8 @@
 // preview (verified behaviour), and there is no reason for this feature — built
 // to SAVE tokens — to ever approach that. See outputCap() and cutToCap() in lib/rules.mjs: the "(N more rules dropped)" note rides on top of the cap, so the cut never takes it.
 
-import { readStdin, opt, passthrough, sessionIsSubagent } from './lib/context.mjs';
-import { matchRules, renderRules, readRules, cutToCap, sessionStartMaxChars, outputCap, pickEventTurnText, markEventTurnTold } from './lib/rules.mjs';
+import { readStdin, opt, passthrough, sessionIsSubagent, appendLog } from './lib/context.mjs';
+import { matchRules, renderRules, renderSessionStart, readRules, cutToCap, outputCap, pickEventTurnText, markEventTurnTold } from './lib/rules.mjs';
 
 function emit(hookEventName, text, cap = outputCap()) {
   process.stdout.write(JSON.stringify({
@@ -51,9 +51,23 @@ try {
     // only the rules that apply to a worker (audience 'all'); the orchestration
     // rules (spawn, ask the operator, resume, poll) would be noise it cannot act on.
     const matched = matchRules({ scope: 'session-start', sessionId, subagent: sessionIsSubagent(p) });
-    const text = renderRules(matched, { maxChars: sessionStartMaxChars() });
-    if (!text) passthrough();
-    emit('SessionStart', text, outputCap({ sessionStart: true }));
+    const r = renderSessionStart(matched);
+    if (!r.text) passthrough();
+    // A rule lost to the budget is said loudly at the top of the block (renderSessionStart) and recorded here, so the
+    // scout and a later look can count the sessions that ran without a rule. Nothing is written when all rules fit.
+    if (r.dropped.length > 0) {
+      appendLog('standing-rules.jsonl', {
+        at: new Date().toISOString(),
+        session_id: String(sessionId ?? ''),
+        event: 'session-start-overflow',
+        audience: sessionIsSubagent(p) ? 'subagent' : 'lead',
+        cap: r.cap,
+        wanted: r.wanted,
+        delivered: r.used,
+        dropped: r.dropped,
+      });
+    }
+    emit('SessionStart', r.text, outputCap({ sessionStart: true }) + r.extra);
   } else if (event === 'user-prompt') {
     const prompt = p.prompt ?? p.user_input ?? '';
     const always = matchRules({ scope: 'always', sessionId });
