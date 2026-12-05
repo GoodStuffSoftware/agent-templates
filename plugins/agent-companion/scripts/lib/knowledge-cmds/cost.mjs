@@ -18,7 +18,7 @@ export const command = {
     out(json ? JSON.stringify(r, null, 2) : render(r));
     // Gate (section H): going active needs the projection at or below the baseline.
     if (flags.gate === true) {
-      if (mode !== 'project' || r.available === false || !r.vs_baseline) { err('cost gate: needs a projection and a baseline (run cost baseline first)'); return 1; }
+      if (mode !== 'project' || r.available === false || !r.vs_baseline) { err('cost gate: needs a projection over at least one measured session (is there a fire log and a transcript in the window?)'); return 1; }
       return r.vs_baseline.at_or_below ? 0 : 1;
     }
     return 0;

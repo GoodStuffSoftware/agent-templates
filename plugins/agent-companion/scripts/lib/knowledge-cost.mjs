@@ -25,7 +25,8 @@
 
 import { createReadStream, existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { telemetryDir, stateDir } from '../../hooks/lib/context.mjs';
 import { transcriptsRoot, discoverTranscripts, percentile } from './transcripts.mjs';
 
@@ -92,7 +93,10 @@ const num = (s, key) => { const m = new RegExp(`"${key}":(\\d+)`).exec(s); retur
 // Stream one transcript. Only attachment and assistant lines are looked at,
 // by cheap string tests; a line is parsed only when it is a rule attachment
 // or the first record of a subagent file.
-export async function scanFile(entry, { sinceMs = -Infinity } = {}) {
+// suppressTexts: the text of standing rules an active knowledge record replaces. An injection that contains one
+// carries its length in `suppressed` (chars), so the projection can take it back out.
+export async function scanFile(entry, { sinceMs = -Infinity, suppressTexts = [] } = {}) {
+  const dropped = (text) => suppressTexts.reduce((a, t) => a + (t && text.includes(t) ? t.length : 0), 0);
   const out = {
     kind: entry.kind, sessionId: entry.sessionId, agentId: entry.agentId || null, project: entry.project || null,
     turns: [], injections: [],
@@ -108,9 +112,10 @@ export async function scanFile(entry, { sinceMs = -Infinity } = {}) {
         if (entry.kind === 'subagent') {
           try {
             const r = JSON.parse(line);
-            const chars = spawnSuffixChars(textOfContent(r?.message?.content));
+            const brief = textOfContent(r?.message?.content);
+            const chars = spawnSuffixChars(brief);
             const ts = Date.parse(r?.timestamp);
-            if (chars > 0 && !(ts < sinceMs)) out.injections.push({ channel: 'spawn', chars, ts: ts || null, turn: 0 });
+            if (chars > 0 && !(ts < sinceMs)) out.injections.push({ channel: 'spawn', chars, suppressed: dropped(brief.slice(brief.length - chars)), ts: ts || null, turn: 0 });
           } catch { /* unparseable first line: no suffix measured */ }
           continue;
         }
@@ -136,7 +141,7 @@ export async function scanFile(entry, { sinceMs = -Infinity } = {}) {
         if (!channel) continue;
         const ts = Date.parse(r.timestamp);
         if (ts < sinceMs) continue;
-        out.injections.push({ channel, chars: text.length, ts: Number.isFinite(ts) ? ts : null, turn: out.turns.length });
+        out.injections.push({ channel, chars: text.length, suppressed: dropped(text), ts: Number.isFinite(ts) ? ts : null, turn: out.turns.length });
       }
     }
   } catch { /* unreadable mid-stream: what was read stands */ }
@@ -214,13 +219,13 @@ function groupDenies(sinceMs) {
   return g;
 }
 
-async function scanAll({ since, root, maxFiles = Infinity }, cfg) {
+async function scanAll({ since, root, maxFiles = Infinity, suppressTexts = [] }, cfg) {
   const { sinceMs, days } = parseWindow(since);
   const files = discoverTranscripts(transcriptsRoot(root), { sinceMs, maxFiles, main: true, subagents: true, workflows: false });
   const entries = Array.isArray(files) ? files : files.files || [];
   const scans = [];
   for (const e of entries) {
-    const s = await scanFile(e, { sinceMs });
+    const s = await scanFile(e, { sinceMs, suppressTexts });
     if (s.turns.length || s.injections.length) scans.push(s);
   }
   return { scans, sinceMs, days, filesRead: entries.length };
@@ -259,6 +264,7 @@ export const ASSUMPTIONS = [
   'The cache is assumed warm: a deny turn re-reads its context at the read weight, with no cache rewrite after an idle gap, and the retried call output is not counted.',
   'Every outcome:deny row in denials.jsonl counts as one extra turn, whatever the guard; a deny with no matching transcript turn uses the median context of its session, else a fallback.',
   'Only sessions with a transcript file modified in the window are read; injections and denies are counted by their own timestamp.',
+  'The projection and its baseline cover the same sessions: projected = legacy delivery - the text of rules an active record replaces + knowledge fires from the shadow log + the static text the release adds. Legacy guard denies stay in both; a knowledge deny is added on top (an upper bound where a record replaces a guard).',
 ];
 
 export async function baseline({ since = '14d', root, cfg = DEFAULTS, write = true, maxFiles } = {}) {
@@ -294,11 +300,46 @@ export function readBaseline() {
   try { return JSON.parse(readFileSync(join(stateDir(), BASELINE_FILE), 'utf8')); } catch { return null; }
 }
 
-// Projection of the new design from knowledge-fires.jsonl rows (written by
-// shadow mode). Row fields read, with the names the spec lists:
-//   ts|at, session|session_id, agent|agent_id, chars, would_deny, trigger.
-// A row without chars is counted as zero chars and reported in `rows_without_chars`.
-export async function project({ since = '14d', root, cfg = DEFAULTS, file, scans: given } = {}) {
+// ---- projection (section H, like for like) -------------------------------------------------------------------
+
+const PLUGIN_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const RELEASE_SKILLS = ['remember', 'refine', 'orchestration-doctrine'];
+
+// The text of every legacy standing rule an ACTIVE knowledge record replaces (what active mode stops delivering).
+// Empty when the store or the rules cannot be read.
+export async function suppressedLegacyTexts() {
+  try {
+    const store = await import('../../hooks/lib/knowledge-store.mjs');
+    const rules = await import('../../hooks/lib/rules.mjs');
+    const ids = store.supersededLegacyIds(store.loadKnowledge({ force: true }).records);
+    return rules.defaultRules().concat(rules.readRules().rules).filter((r, i, a) => ids.has(r.id) && a.findIndex((x) => x.id === r.id && x.then === r.then) === i)
+      .map((r) => String(r.then || '').trim()).filter(Boolean);
+  } catch { return []; }
+}
+
+// Static text the release adds, in chars: the skill-listing descriptions carried every lead turn, the weekly digest
+// line (at most LINE_MAX) once at session start, and what the worker contract gains.
+export function releaseStatic({ pluginDir = PLUGIN_DIR, contractChars = 0, digestChars = 300 } = {}) {
+  let skills = 0;
+  for (const name of RELEASE_SKILLS) {
+    try {
+      const m = /^description:\s*(.+)$/m.exec(readFileSync(join(pluginDir, 'skills', name, 'SKILL.md'), 'utf8'));
+      if (m) skills += name.length + m[1].trim().length;
+    } catch { /* a missing skill adds nothing */ }
+  }
+  return { lead_chars: skills + digestChars, worker_chars: contractChars };
+}
+
+// Projection of the new design from knowledge-fires.jsonl rows (written by shadow mode), compared with the legacy
+// delivery over the SAME sessions. Per scanned session:
+//   baseline  = what the legacy path delivers (injections + guard denies), as measured in the transcript
+//   projected = baseline - the legacy rules an active record replaces (their text, from `suppressed`)
+//               + the knowledge fires of that session (inject cost, and capped deny turns)
+//               + the static text the release adds (lead sessions: skills + digest; workers: contract lines)
+// A session with no fire rows still counts, at its legacy cost less what is suppressed. Median and p90 of both
+// sides are taken over that one session set; fire rows of sessions with no transcript are reported and left out.
+// Row fields read, with the names the spec lists: ts|at, session|session_id, agent|agent_id, chars, would_deny.
+export async function project({ since = '14d', root, cfg = DEFAULTS, file, scans: given, suppressTexts, staticAdds } = {}) {
   const c = { ...DEFAULTS, ...cfg };
   const { sinceMs, days } = parseWindow(since);
   const path = file || join(telemetryDir(), 'knowledge-fires.jsonl');
@@ -306,61 +347,77 @@ export async function project({ since = '14d', root, cfg = DEFAULTS, file, scans
     return { kind: 'knowledge-projection', available: false, reason: 'knowledge-fires.jsonl is absent (shadow mode has not written it yet)', window: { since }, assumptions: ASSUMPTIONS };
   }
   const fires = readJsonl(path).map((r) => ({ ...r, _at: Date.parse(r.ts ?? r.at) })).filter((r) => r._at >= sinceMs);
-  const scans = given || (await scanAll({ since, root }, c)).scans;
-  const scanBy = new Map(scans.map((s) => [sessKey(s.sessionId, s.agentId), s]));
-  const groups = new Map();
+  const sup = suppressTexts ?? (await suppressedLegacyTexts());
+  const add = staticAdds ?? releaseStatic();
+  const scans = given || (await scanAll({ since, root, suppressTexts: sup }, c)).scans;
+  const denies = groupDenies(sinceMs);
+  const byKey = new Map();
   for (const f of fires) {
-    const sid = f.session ?? f.session_id; const aid = f.agent ?? f.agent_id;
-    const k = sessKey(sid, aid);
-    if (!groups.has(k)) groups.set(k, { sid, aid, rows: [] });
-    groups.get(k).rows.push(f);
+    const k = sessKey(f.session ?? f.session_id, f.agent ?? f.agent_id);
+    if (!byKey.has(k)) byKey.set(k, []);
+    byKey.get(k).push(f);
   }
+  const known = new Set(scans.map((s) => sessKey(s.sessionId, s.agentId)));
+  const legacyRows = [];
   const out = [];
   let noChars = 0;
   let capped = 0;
-  for (const [k, g] of groups) {
-    const scan = scanBy.get(k);
-    const turns = scan?.turns || [];
-    const N = turns.length || c.fallbackTurns;
-    let denyN = 0;
-    let units = 0; let denyU = 0; let chars = 0;
-    for (const f of g.rows.sort((a, b) => a._at - b._at)) {
+  for (const scan of scans) {
+    const k = sessKey(scan.sessionId, scan.agentId);
+    const base = sessionCost(scan, denies.get(k) || [], c);
+    const turns = scan.turns;
+    const N = turns.length;
+    let suppUnits = 0; let suppChars = 0;
+    for (const inj of scan.injections) {
+      const sc = inj.suppressed || 0;
+      suppChars += sc;
+      suppUnits += injectionUnits(tokensOf(sc, c), N - inj.turn, c);
+    }
+    const staticChars = (scan.kind === 'main' ? add.lead_chars : add.worker_chars) || 0;
+    const staticUnits = injectionUnits(tokensOf(staticChars, c), N, c);
+    let fireUnits = 0; let fireDenyUnits = 0; let fireChars = 0; let denyN = 0;
+    const ctxFallback = turns.length ? median(turns.map((t) => t.ctx)) : c.fallbackContextTokens;
+    for (const f of (byKey.get(k) || []).sort((a, b) => a._at - b._at)) {
       const ch = Number(f.chars);
       if (!Number.isFinite(ch)) noChars += 1;
       const n = Number.isFinite(ch) ? ch : 0;
-      const turnIdx = turns.length ? turns.filter((t) => t.ts != null && t.ts <= f._at).length : 0;
-      units += injectionUnits(tokensOf(n, c), N - turnIdx, c);
-      chars += n;
+      const turnIdx = turns.filter((t) => t.ts != null && t.ts <= f._at).length;
+      fireUnits += injectionUnits(tokensOf(n, c), N - turnIdx, c);
+      fireChars += n;
       if (f.would_deny) {
-        if (denyN < c.denyCap) {
-          denyN += 1;
-          denyU += denyUnits(contextAt(turns, f._at) ?? (turns.length ? median(turns.map((t) => t.ctx)) : c.fallbackContextTokens), c);
-        } else capped += 1;
+        if (denyN < c.denyCap) { denyN += 1; fireDenyUnits += denyUnits(contextAt(turns, f._at) ?? ctxFallback, c); } else capped += 1;
       }
     }
+    legacyRows.push(base);
     out.push({
-      kind: scan ? scan.kind : (g.aid ? 'subagent' : 'main'), sessionId: g.sid, agentId: g.aid || null, turns: scan ? turns.length : 0,
-      ctx_median: turns.length ? median(turns.map((t) => t.ctx)) : 0, chars, by_channel: {}, rule_units: units,
-      denies: denyN, deny_units: denyU, total_units: units + denyU, matched_transcript: !!scan,
+      ...base,
+      chars: base.chars - suppChars + staticChars + fireChars,
+      by_channel: { ...(fireChars ? { knowledge: { n: (byKey.get(k) || []).length, chars: fireChars, units: fireUnits } } : {}) },
+      rule_units: base.rule_units - suppUnits + staticUnits + fireUnits,
+      denies: base.denies + denyN, deny_units: base.deny_units + fireDenyUnits,
+      total_units: base.total_units - suppUnits + staticUnits + fireUnits + fireDenyUnits,
     });
   }
   const result = {
     kind: 'knowledge-projection', available: true, measured_at: new Date().toISOString(),
     window: { since, days: Math.round(days * 100) / 100 }, config: c,
     fire_rows: fires.length, rows_without_chars: noChars, denies_over_cap_injected_instead: capped,
-    sessions_without_transcript: out.filter((r) => !r.matched_transcript).length,
+    sessions_without_transcript: [...byKey.keys()].filter((k) => !known.has(k)).length,
+    sessions_compared: out.length,
+    suppressed_legacy_rules: sup.length, static_added_chars: add,
     ...aggregate(out, days), assumptions: ASSUMPTIONS,
   };
-  const base = readBaseline();
-  if (base) {
+  if (out.length) {
+    const base = aggregate(legacyRows, days);
     result.vs_baseline = {
-      baseline_measured_at: base.measured_at,
-      lead_median: { baseline: base.lead?.median ?? null, projected: result.lead.median },
-      worker_median: { baseline: base.worker?.median ?? null, projected: result.worker.median },
-      lead_p90: { baseline: base.lead?.p90 ?? null, projected: result.lead.p90 },
-      worker_p90: { baseline: base.worker?.p90 ?? null, projected: result.worker.p90 },
-      at_or_below: ['lead', 'worker'].every((r) => result[r].median == null || base[r]?.median == null || result[r].median <= base[r].median),
+      basis: 'legacy delivery over the same sessions',
+      lead_median: { baseline: base.lead.median, projected: result.lead.median },
+      worker_median: { baseline: base.worker.median, projected: result.worker.median },
+      lead_p90: { baseline: base.lead.p90, projected: result.lead.p90 },
+      worker_p90: { baseline: base.worker.p90, projected: result.worker.p90 },
+      at_or_below: ['lead', 'worker'].every((r) => ['median', 'p90'].every((m) => result[r][m] == null || base[r][m] == null || result[r][m] <= base[r][m])),
     };
   }
   return result;
 }
+

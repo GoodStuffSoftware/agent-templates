@@ -116,7 +116,6 @@ test('project: absent fires file is reported, present file projects and compares
     const none = await project({ since: '1d', root });
     assert.equal(none.available, false);
 
-    await baseline({ since: '1d', root });
     const fires = [
       { ts: at(0), session: 'sess1', trigger: 'session-start', action: 'inject', chars: 600, would_deny: false },
       { ts: at(2.5), session: 'sess1', trigger: 'before-tool', action: 'deny', chars: 300, would_deny: true },
@@ -126,14 +125,55 @@ test('project: absent fires file is reported, present file projects and compares
       { ts: at(3), session: 'sess1', agent: 'aaa', trigger: 'spawn', action: 'inject', chars: 240 },
     ];
     writeFileSync(join(telemetryDir(), 'knowledge-fires.jsonl'), fires.map((r) => JSON.stringify(r)).join('\n') + '\n');
-    const p = await project({ since: '1d', root });
+    const p = await project({ since: '1d', root, suppressTexts: [], staticAdds: { lead_chars: 0, worker_chars: 0 } });
     assert.equal(p.available, true);
     assert.equal(p.fire_rows, 6);
     assert.equal(p.denies_over_cap_injected_instead, 1); // fourth deny: cap is 3
     assert.equal(p.lead.deny_turns_per_session, 3);
+    assert.equal(p.sessions_compared, 2); // the lead and the worker of build()
     assert.ok(p.vs_baseline);
-    assert.equal(p.vs_baseline.at_or_below, true); // 600 chars at start is far below 2400 + 480
+    assert.equal(p.vs_baseline.at_or_below, false); // nothing is taken out and the fires add cost: dearer than today
+  } finally { fx.cleanup(); }
+});
+
+// Section H, like for like: baseline and projection are measured over the same sessions, and the projection takes out
+// only the rules an active record replaces. `suppressTexts` is the text of those rules, as the store reports it.
+test('project gate: knowledge cheaper than the legacy delivery passes, in one fixture over the same sessions', async () => {
+  const fx = makeFixture();
+  try {
+    const root = build(fx); // lead: 2400-char start block + 480-char prompt block, 4 turns; worker: 2400-char suffix
+    writeFileSync(join(telemetryDir(), 'knowledge-fires.jsonl'), [
+      { ts: at(0), session: 'sess1', trigger: 'session-start', chars: 300, would_deny: false },
+      { ts: at(3), session: 'sess1', agent: 'aaa', trigger: 'spawn', chars: 120 },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n');
+    // The start block holds 'x' * 2300 after its header; the worker suffix 'y' * 2000 or so. Both are replaced rules.
+    const p = await project({ since: '1d', root, suppressTexts: ['x'.repeat(2000), 'y'.repeat(2000)], staticAdds: { lead_chars: 500, worker_chars: 80 } });
+    assert.equal(p.vs_baseline.at_or_below, true);
     assert.ok(p.lead.median < p.vs_baseline.lead_median.baseline);
+    assert.ok(p.worker.median < p.vs_baseline.worker_median.baseline);
+    assert.ok(p.lead.p90 <= p.vs_baseline.lead_p90.baseline);
+    assert.equal(p.sessions_compared, 2);
+    // The same session counts on both sides, so the lead baseline equals the stand-alone baseline for it.
+    const b = await baseline({ since: '1d', root, write: false });
+    assert.equal(p.vs_baseline.lead_median.baseline, b.lead.median);
+    assert.equal(p.vs_baseline.worker_median.baseline, b.worker.median);
+  } finally { fx.cleanup(); }
+});
+
+test('project gate: knowledge dearer than the legacy delivery fails, and a session with no fires still counts at its legacy cost', async () => {
+  const fx = makeFixture();
+  try {
+    const root = build(fx);
+    writeFileSync(join(telemetryDir(), 'knowledge-fires.jsonl'), [
+      { ts: at(0), session: 'sess1', trigger: 'session-start', chars: 3000, would_deny: false },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n');
+    // Only a small rule is replaced, the fires and the static text outweigh it.
+    const p = await project({ since: '1d', root, suppressTexts: ['x'.repeat(500)], staticAdds: { lead_chars: 600, worker_chars: 0 } });
+    assert.equal(p.vs_baseline.at_or_below, false);
+    assert.ok(p.lead.median > p.vs_baseline.lead_median.baseline);
+    // The worker has no fire rows and nothing replaced: it is still in the set, at its legacy cost.
+    assert.equal(p.sessions_compared, 2);
+    assert.equal(p.worker.median, p.vs_baseline.worker_median.baseline);
   } finally { fx.cleanup(); }
 });
 
