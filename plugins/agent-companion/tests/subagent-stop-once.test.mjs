@@ -1,11 +1,12 @@
 // 0.31.40: Claude Code 2.1.311 fires SubagentStop once per agent. Before it, the event also fired about twice a
-// minute while a subagent ran. The four SubagentStop handlers (hooks.json) are idempotent by marker and
+// minute while a subagent ran. The five SubagentStop handlers (hooks.json) are idempotent by marker and
 // never needed the repeats; this checks each does its whole job on the FIRST and only firing, and that none
 // reads a repeat as a signal (a counter, a dedupe window or a timer):
 //   subagent-brevity (--event stop)  telemetry row, and the one-shot gate
 //   runaway-check                    runaway.jsonl row and the queued notice
 //   review-verdict (--event stop)    the verdict row of a background reviewer
 //   advisory-b (--event worker-stop) the ledger stop row, which ends the worker's "running"
+//   knowledge-capture (--event stop) one pending record per LESSON: line
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -13,6 +14,7 @@ import { join } from 'node:path';
 import { makeFixture, runHook, readJsonl } from './helpers.mjs';
 import { telemetryDir, stateDir } from '../hooks/lib/context.mjs';
 import { readWorkers } from '../hooks/lib/advisory-b.mjs';
+import { knowledgePath } from '../hooks/lib/knowledge-store.mjs';
 
 const SID = 'sess-once';
 const ID = 'agent-once-1';
@@ -27,19 +29,19 @@ function transcript(dir, n) {
   return p;
 }
 
-test('hooks.json wires exactly these four handlers to SubagentStop', () => {
+test('hooks.json wires exactly these five handlers to SubagentStop', () => {
   const h = JSON.parse(readFileSync(new URL('../hooks/hooks.json', import.meta.url), 'utf8'));
   const cmds = h.hooks.SubagentStop.flatMap((g) => g.hooks.map((x) => (x.args || []).join(' ')));
-  for (const want of ['subagent-brevity.mjs --event stop', 'runaway-check.mjs', 'review-verdict.mjs --event stop', 'advisory-b.mjs --event worker-stop']) {
+  for (const want of ['subagent-brevity.mjs --event stop', 'runaway-check.mjs', 'review-verdict.mjs --event stop', 'advisory-b.mjs --event worker-stop', 'knowledge-capture.mjs --event stop']) {
     assert.ok(cmds.some((c) => c.includes(want)), `${want} is wired`);
   }
-  assert.equal(cmds.length, 4, 'a new SubagentStop handler needs its single-firing check here');
+  assert.equal(cmds.length, 5, 'a new SubagentStop handler needs its single-firing check here');
 });
 
 test('one SubagentStop for one agent: every handler does its whole job on that single firing', () => {
   const fx = makeFixture();
   try {
-    const msg = `${'x'.repeat(60)}\nSTATUS: done\nVERDICT: PASS`;
+    const msg = `${'x'.repeat(60)}\nLESSON: check the lock file before editing shared state\nSTATUS: done\nVERDICT: PASS`;
     const tp = transcript(fx.dir, 5);
     const env = { CLAUDE_PLUGIN_OPTION_BREVITY_STOP_GATE: 'true', CLAUDE_PLUGIN_OPTION_BREVITY_REPORT_MAX_CHARS: '10', CLAUDE_PLUGIN_OPTION_RUNAWAY_TURNS: '3' };
     const stopPayload = { hook_event_name: 'SubagentStop', session_id: SID, agent_id: ID, agent_type: 'general-purpose', last_assistant_message: msg, agent_transcript_path: tp };
@@ -58,7 +60,8 @@ test('one SubagentStop for one agent: every handler does its whole job on that s
     const runaway = runHook('hooks/runaway-check.mjs', stopPayload, { env });
     const verdict = runHook('hooks/review-verdict.mjs', stopPayload, { env, args: ['--event', 'stop'] });
     const ledger = runHook('hooks/advisory-b.mjs', stopPayload, { env, args: ['--event', 'worker-stop'] });
-    for (const r of [brev, runaway, verdict, ledger]) assert.equal(r.status, 0, r.stderr);
+    const capture = runHook('hooks/knowledge-capture.mjs', stopPayload, { env, args: ['--event', 'stop'] });
+    for (const r of [brev, runaway, verdict, ledger, capture]) assert.equal(r.status, 0, r.stderr);
 
     // brevity: one row, and the one-shot gate fired on this first firing.
     const brevRows = readJsonl(join(telemetryDir(), 'brevity.jsonl'));
@@ -75,6 +78,8 @@ test('one SubagentStop for one agent: every handler does its whole job on that s
     assert.equal(vr.length, 1);
     assert.equal(vr[0].review_verdict, 'PASS');
     assert.equal(vr[0].agent_id, ID);
+    // capture: the LESSON line became one pending record on this first firing.
+    assert.equal(JSON.parse(readFileSync(knowledgePath(), 'utf8')).records.length, 1);
     // ledger: the stop row ends "running" and carries the final STATUS word.
     assert.equal(readWorkers(SID, { now: Date.now() }).get(ID)?.running, false);
     const rows = readFileSync(join(stateDir(), 'worker-ledger', `${SID}.jsonl`), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
