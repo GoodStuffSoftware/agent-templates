@@ -302,6 +302,13 @@ try {
   // Standing health: one attended line per day when the daily look has findings (reports only, never a hold).
   let standingPart = null;
   try { standingPart = unattended() ? null : standingLine(); } catch { standingPart = null; }
+  // Knowledge digest (docs/KNOWLEDGE.md section D): one line of at most 300 chars, once per session, folded into the standing part.
+  try {
+    if (!unattended()) {
+      const { sessionDigestLine } = await import('../scripts/lib/knowledge-cmds/digest.mjs');
+      standingPart = [standingPart, sessionDigestLine({ sessionId: p.session_id })].filter(Boolean).join('\n') || null;
+    }
+  } catch { /* advisory */ }
   // Hook outage: one attended notice per outage (guards did not run in that span); a notice only, never a flag or a hold.
   let outagePart = null;
   try { outagePart = unattended() ? null : outageLine(); } catch { outagePart = null; }
