@@ -7,3 +7,10 @@
 
 - New `scripts/knowledge-cost.mjs`. `baseline [--since 14d]` measures what rule delivery costs per session today, read-only, from the telemetry directory and the Claude Code transcripts (session-start and prompt rule blocks, spawn suffixes, delta notes, and the extra turn each guard deny causes). It reports per-session median and p90 for leads and workers plus a weekly total, and writes `knowledge-baseline.json` to the plugin's local state directory (local only, never committed).
 - `project --since <window>` projects the knowledge-record design's cost from `telemetry/knowledge-fires.jsonl` with the same model and compares it with the baseline. The cost model is in `scripts/lib/knowledge-cost.mjs`: cache read 0.1, cache write 1.25, prose at 2.4 chars per token, all configurable.
+
+## Knowledge records: store, matcher and CLI
+
+- New knowledge record store (`hooks/lib/knowledge-store.mjs`): one canonical record per rule or lesson with scope, triggers and enforcement, kept in `knowledge.json` in the config directory. Atomic writes; a store that is not valid JSON is never rewritten. Upsert never leaves two live copies (similarity 0.8 or more updates, 0.5 to 0.8 supersedes); records are retired or superseded, never deleted.
+- New matcher (`hooks/lib/knowledge-match.mjs`): a pure function over a channel event that honors scope, unless, status, activeFrom and gate, with regexes compiled once and capped at 400 chars.
+- New CLI `scripts/knowledge.mjs` (also `/ac knowledge`): `list`, `show`, `test`, `match`, `upsert`, `supersede`, `retire`, `restore`. `test` prints which records fire and the exact text injected or denied. Built-ins are a table in `scripts/lib/knowledge-cli.mjs`; a later command is one file in `scripts/lib/knowledge-cmds/`.
+- The Module API section at the top of `docs/KNOWLEDGE.md` is the contract the other legs build against.
