@@ -13,6 +13,7 @@ import { project } from '../scripts/lib/knowledge-cost.mjs';
 
 const ADVISORY = 'hooks/advisory-b.mjs';
 const BEFORE = 'hooks/subagent-context.mjs';
+const CAPTURE = 'hooks/knowledge-capture.mjs';
 const MODE_ENV = 'CLAUDE_PLUGIN_OPTION_KNOWLEDGE_ACTIONS';
 const base = { kind: 'rule', scope: { level: 'global' }, status: 'active', enforce: 'remind' };
 const RECORDS = [
@@ -22,6 +23,7 @@ const RECORDS = [
   { ...base, id: 'on-tool', text: 'BEFORE-TEXT check widgetctl first', triggers: [{ on: 'before-tool', tool: '^Bash$', args: '\\bwidgetctl\\b' }] },
   { ...base, id: 'on-after', text: 'AFTER-TEXT zeta failed once', triggers: [{ on: 'after-tool', tool: '^Bash$', result: 'ZETA-FAILED' }] },
   { ...base, id: 'guard-one', text: 'GUARD-TEXT never run gadgetctl', enforce: 'guard', triggers: [{ on: 'before-tool', tool: '^Bash$', args: '\\bgadgetctl\\b' }] },
+  { ...base, id: 'on-frust', text: 'FRUSTRATION-TEXT slow down and reread the brief', enforce: 'inform', triggers: [{ on: 'frustration' }] },
   { ...base, id: 'first-deny', text: 'DENYFIRST-TEXT read the doc first', deny_first: true, repeat: 'every', triggers: [{ on: 'before-tool', tool: '^Bash$', args: '\\bsprocketctl\\b' }] },
 ];
 
@@ -59,6 +61,11 @@ const CHANNELS = {
     id: 'on-event', text: 'EVENT-TEXT',
     call: (fx, s, mode, v) => runHook(ADVISORY, { session_id: s, cwd: fx.dir, hook_event_name: 'UserPromptSubmit', prompt: v }, { args: ['--event', 'user-prompt'], env: envFor(mode) }),
     hit: '<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n</task-notification>', miss: 'typed by the operator, not an event',
+  },
+  frustration: {
+    id: 'on-frust', text: 'FRUSTRATION-TEXT',
+    call: (fx, s, mode, v) => runHook(CAPTURE, { session_id: s, cwd: fx.dir, hook_event_name: 'UserPromptSubmit', prompt: v }, { args: ['--event', 'prompt'], env: envFor(mode) }),
+    hit: 'I told you to stop doing that', miss: 'please carry on with the plan',
   },
   'before-tool': {
     id: 'on-tool', text: 'BEFORE-TEXT',
@@ -133,22 +140,24 @@ test('before-tool: a guard denies in active mode; shadow only logs would_deny', 
   assert.deepEqual(rows.map((x) => [x.shadow, x.would_deny]), [[false, true], [true, true]]);
 }));
 
-test('deny cap: guards and deny_first share 3 denies per agent per session, then the record text is injected', withFx((fx) => {
+test('deny cap: a guard denies every match; only deny_first stops at 3 denies, then its text is injected', withFx((fx) => {
   const s = sid();
   const call = (command) => runHook(BEFORE, { session_id: s, cwd: fx.dir, tool_name: 'Bash', tool_input: { command } }, { env: envFor('active') });
-  assert.equal(decisionOf(call('gadgetctl 1').json), 'deny');
-  assert.equal(decisionOf(call('gadgetctl 2').json), 'deny');
-  const third = call('sprocketctl 3'); // deny_first counts against the same cap and carries the retry line
-  assert.equal(decisionOf(third.json), 'deny');
-  assert.match(reasonOf(third), /DENYFIRST-TEXT[\s\S]*Retry the same call unchanged/);
-  for (const [command, text] of [['gadgetctl 4', 'GUARD-TEXT'], ['sprocketctl 5', 'DENYFIRST-TEXT']]) {
-    const r = call(command);
-    assert.notEqual(decisionOf(r.json), 'deny', command);
-    assert.ok(ctxOf(r).includes(text), `${command}: ${JSON.stringify(r.stdout).slice(0, 300)}`);
+  for (let i = 1; i <= 3; i += 1) {
+    const r = call(`sprocketctl ${i}`); // deny_first carries the retry line
+    assert.equal(decisionOf(r.json), 'deny', `sprocketctl ${i}`);
+    assert.match(reasonOf(r), /DENYFIRST-TEXT[\s\S]*Retry the same call unchanged/);
   }
-  // a new session starts a fresh cap
-  assert.equal(decisionOf(runHook(BEFORE, { session_id: sid(), cwd: fx.dir, tool_name: 'Bash', tool_input: { command: 'gadgetctl 1' } }, { env: envFor('active') }).json), 'deny');
-  assert.equal(firesOf(fx).filter((x) => x.session_id === s && x.would_deny).length, 3);
+  const past = call('sprocketctl 4');
+  assert.notEqual(decisionOf(past.json), 'deny');
+  assert.ok(ctxOf(past).includes('DENYFIRST-TEXT'));
+  for (let i = 1; i <= 5; i += 1) { // the guard is not capped: the 4th, 5th ... guarded action is still denied
+    const g = call(`gadgetctl ${i}`);
+    assert.equal(decisionOf(g.json), 'deny', `gadgetctl ${i}`);
+    assert.ok(reasonOf(g).includes('GUARD-TEXT'));
+  }
+  // a new session starts a fresh deny_first cap
+  assert.equal(decisionOf(runHook(BEFORE, { session_id: sid(), cwd: fx.dir, tool_name: 'Bash', tool_input: { command: 'sprocketctl 1' } }, { env: envFor('active') }).json), 'deny');
 }));
 
 test('once: a remind record is told once per session and agent', withFx((fx) => {
@@ -176,7 +185,7 @@ test('an error fails open: no injection, no deny, one row in the errors log', wi
     const s = sid();
     const boom = { session_id: s, tool_name: 'Bash', cwd: fx.dir, get tool_input() { throw new Error('boom'); } };
     const r = await knowledgeBeforeTool(boom);
-    assert.deepEqual(r, { deny: null, context: '' });
+    assert.deepEqual(r, { deny: null, context: '', included: [], dropped: [] });
     assert.equal(await knowledgeAfterTool(boom), '');
     const errs = errorsOf(fx);
     assert.equal(errs.length, 2);
@@ -185,7 +194,7 @@ test('an error fails open: no injection, no deny, one row in the errors log', wi
     assert.equal(errs[0].session_id, s);
     assert.deepEqual(firesOf(fx), []);
     // a payload that is not an object is also quiet
-    assert.deepEqual(await knowledgeBeforeTool(null), { deny: null, context: '' });
+    assert.deepEqual(await knowledgeBeforeTool(null), { deny: null, context: '', included: [], dropped: [] });
   } finally {
     if (prev === undefined) delete process.env[MODE_ENV]; else process.env[MODE_ENV] = prev;
   }
@@ -251,4 +260,41 @@ test('subagents: before-tool denies and after-tool injects for a worker, with th
   // a worker's session start stays silent: that channel is the lead's
   const start = runHook(ADVISORY, { session_id: s, cwd: fx.dir, ...agent, hook_event_name: 'SessionStart', source: 'compact' }, { args: ['--event', 'session-start'], env: envFor('active') });
   assert.ok(!ctxOf(start).includes('START-TEXT'));
+}));
+
+test('frustration channel: shadow and off emit nothing at all; off also writes no telemetry', withFx((fx) => {
+  const c = CHANNELS.frustration;
+  for (const mode of ['shadow', 'off']) {
+    const r = c.call(fx, sid(), mode, 'Remember that the queue is mandatory. I told you to stop doing that.');
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), '', `${mode} must emit nothing`);
+  }
+  const frus = join(fx.stateDir, 'telemetry', 'knowledge-frustration.jsonl');
+  const rowsNow = existsSync(frus) ? readJsonl(frus) : [];
+  assert.deepEqual(rowsNow.map((x) => x.shadow), [true], 'only the shadow call leaves a telemetry row');
+  assert.equal(firesOf(fx).filter((x) => x.id === 'on-frust').length, 1, 'only the shadow call leaves a fire row');
+  const live = c.call(fx, sid(), 'active', 'I told you to stop doing that');
+  assert.ok(ctxOf(live).includes('FRUSTRATION-TEXT') && ctxOf(live).includes('refine'));
+}));
+
+test('one frustration injection per prompt: struggle detector yields its context line to the capture hook in active mode', withFx((fx) => {
+  const s = sid();
+  const STRUGGLE = 'hooks/struggle-detector.mjs';
+  const prompts = ['No, I said the other folder.', 'I told you to stop doing that, why did you edit it?'];
+  const counts = {};
+  for (const mode of ['active', 'shadow']) {
+    const sess = `${s}-${mode}`;
+    let injected = 0;
+    for (const prompt of prompts) {
+      const payload = { session_id: sess, cwd: fx.dir, hook_event_name: 'UserPromptSubmit', prompt };
+      const a = runHook(STRUGGLE, payload, { env: envFor(mode) });
+      const b = runHook(CAPTURE, payload, { args: ['--event', 'prompt'], env: envFor(mode) });
+      const n = [a, b].filter((r) => /Frustration signal|struggl|refine/i.test(ctxOf(r))).length;
+      assert.ok(n <= 1, `${mode}: ${prompt} produced ${n} frustration injections`);
+      injected += n;
+    }
+    counts[mode] = injected;
+  }
+  assert.ok(counts.active >= 1, 'active mode injects exactly one line on the prompts that fire');
+  assert.ok(counts.shadow >= 1, 'shadow: the legacy struggle line still delivers, capture adds none');
 }));

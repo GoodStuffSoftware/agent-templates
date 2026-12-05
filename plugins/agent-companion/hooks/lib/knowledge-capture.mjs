@@ -5,8 +5,8 @@
 import { readFileSync, writeFileSync, statSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { userOwnText } from './rules.mjs';
-import { configDir, stateDir, appendLog, telemetryDir } from './context.mjs';
-import { openKnowledge, matchKnowledge, renderInjection } from './knowledge-match.mjs';
+import { configDir, stateDir, appendLog, telemetryDir, opt } from './context.mjs';
+import { knowledgeMode } from './knowledge-hook-mode.mjs';
 import { editKnowledge, upsertInto } from './knowledge-store.mjs';
 
 export const REMEMBER_MAX = 200;
@@ -26,7 +26,8 @@ export function ownWords(prompt) {
   let t = userOwnText(String(prompt ?? ''));
   t = t.replace(/```[\s\S]*?(```|$)/g, ' ').replace(/~~~[\s\S]*?(~~~|$)/g, ' ').replace(/`[^`\n]*`/g, ' ');
   t = t.split('\n').filter((l) => !/^\s*>/.test(l)).join('\n');
-  t = t.replace(/"[^"\n]{1,300}"/g, ' ').replace(/“[^”\n]{1,300}”/g, ' ');
+  t = t.replace(/"[^"\n]{1,300}"/g, ' ').replace(/“[^”\n]{1,300}”/g, ' ').replace(/‘[^’\n]{1,300}’/g, ' ');
+  t = t.replace(/(?<![A-Za-z0-9])'[^'\n]{1,300}'(?![A-Za-z0-9])/g, ' '); // 'single quoted' spans, not apostrophes
   return t;
 }
 
@@ -35,11 +36,13 @@ export function ownWords(prompt) {
 const SENT = '(?:^|[.!?\\n]\\s*)';
 export const REMEMBER_PATTERNS = [
   { id: 'remember', re: /\b(?:please\s+)?remember\s+(?:that|this|to|:|,|-)/i },
-  { id: 'from-now-on', re: /\bfrom now on\b|\bgoing forward\b/i },
+  // "going forward" counts only as a sentence-opening rule preamble ("Going forward, always ..."), never as ordinary prose
+  { id: 'from-now-on', re: new RegExp(`\\bfrom now on\\b|${SENT}going forward\\s*[,:]\\s*(?:please\\s+)?(?:always|never|do not|don'?t|use|run|make|ask|check|every|all)\\b`, 'i') },
   { id: 'make-rule', re: /\bmake\s+(?:it|that|this)\s+(?:into\s+)?(?:a\s+)?(?:standing\s+)?rule\b|\badd\s+(?:it|that|this)\s+as\s+a\s+rule\b/i },
   { id: 'dont-forget', re: /\b(?:don'?t|do not)\s+forget\b/i },
   { id: 'note-that', re: new RegExp(`${SENT}(?:please\\s+)?note that\\b`, 'i') },
-  { id: 'always-never', re: new RegExp(`${SENT}(?:please\\s+)?(?:always|never)\\b`, 'i') },
+  // a sentence that opens with Always or Never and then a verb phrase; not "never mind", "always on time", "never again"
+  { id: 'always-never', re: new RegExp(`${SENT}(?:please\\s+)?(?:always|never)\\s+(?!(?:mind|again|ever|before|been|was|were|is|are|so|too|there|the|a|an|on|in|at|thought|knew|seen|heard|happy|right|good|fine|ok|okay)\\b)[a-z]`, 'i') },
   { id: 'every-agent', re: /\bevery (?:agent|worker|session) (?:must|should|needs to)\b/i },
 ];
 
@@ -115,12 +118,28 @@ export function scoreFrustration(text, user = { frustration: [] }) {
   return { score, patterns, fired: score >= THRESHOLD };
 }
 
+// One frustration owner (spec C: one UserPromptSubmit detector): this module scores and injects the lead-facing line. The
+// windowed struggle detector keeps its operator notice and telemetry, and asks here before it adds its own context line, so one
+// prompt never yields two frustration injections. True only when promptCapture would deliver the refine line for this prompt.
+export function captureOwnsFrustration(prompt) {
+  try {
+    if (!opt('knowledge_capture', true) || knowledgeMode() !== 'active') return false;
+    if (typeof prompt !== 'string' || /^\s*</.test(prompt)) return false;
+    return scoreFrustration(prompt, loadUserPatterns()).fired;
+  } catch { return false; }
+}
+
 const excerpt = (t) => String(t).replace(/\s+/g, ' ').trim().slice(0, 120);
 
 // UserPromptSubmit logic. Returns the additionalContext string or ''. `p` is the hook payload.
+// Mode (knowledge_actions): off = nothing at all; shadow = the frustration records are matched and their fire rows written, but
+// nothing is injected; active = the pointer lines and the matched records are delivered.
 // Writes one local telemetry row per frustration hit (ts, session, pattern ids, excerpt <= 120 chars).
 export async function promptCapture(p, { now = new Date() } = {}) {
   try {
+    const mode = knowledgeMode();
+    if (mode === 'off') return '';
+    const live = mode === 'active';
     const prompt = p?.prompt ?? p?.user_input ?? '';
     if (typeof prompt !== 'string' || !prompt.trim() || /^\s*</.test(prompt)) return '';
     const user = loadUserPatterns();
@@ -128,26 +147,24 @@ export async function promptCapture(p, { now = new Date() } = {}) {
     const fr = scoreFrustration(prompt, user);
     if (!remember.length && !fr.fired) return '';
     const parts = [];
-    if (remember.length) parts.push(REMEMBER_TEXT.slice(0, REMEMBER_MAX));
+    if (remember.length && live) parts.push(REMEMBER_TEXT.slice(0, REMEMBER_MAX));
     if (fr.fired) {
       let text = REFINE_TEXT;
       let included = [];
       let dropped = [];
       try {
-        const kn = await openKnowledge();
-        const event = { channel: 'frustration', text: userOwnText(prompt), sessionId: p.session_id, project: p.cwd ? String(p.cwd).split(/[\\/]/).filter(Boolean).pop() : undefined, cwd: p.cwd, isSubagent: !!p.agent_id };
-        const { fires } = matchKnowledge(event, kn, { gateCheck: kn.gateCheck, now });
         const room = FRUSTRATION_MAX - text.length - 1;
-        if (fires.length && room > 20) {
-          const r = renderInjection(fires, { maxChars: room });
-          included = r.included; dropped = r.dropped;
-          if (r.text) text = `${text}\n${r.text}`;
+        if (room > 20) {
+          const { knowledgeFrustration } = await import('./knowledge-hook.mjs');
+          const d = await knowledgeFrustration(p, { text: userOwnText(prompt), maxChars: room });
+          included = d.included; dropped = d.dropped;
+          if (live && d.context) text = `${text}\n${d.context}`;
         }
       } catch { /* the refine line still goes out */ }
-      parts.push(text.slice(0, FRUSTRATION_MAX));
+      if (live) parts.push(text.slice(0, FRUSTRATION_MAX));
       appendLog('knowledge-frustration.jsonl', {
         ts: now.toISOString(), session_id: String(p.session_id ?? ''), patterns: fr.patterns, score: fr.score,
-        excerpt: excerpt(prompt), records: included, dropped,
+        excerpt: excerpt(prompt), records: included, dropped, shadow: !live,
       });
     }
     return parts.join('\n');

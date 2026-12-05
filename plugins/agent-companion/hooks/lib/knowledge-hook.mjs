@@ -9,11 +9,12 @@
 //   - Hooks never break a turn: on any error, no injection, no deny, one row in knowledge-errors.jsonl.
 //   - Nothing fires, nothing is said: an empty result writes nothing but the fire log.
 //   - Mode (knowledge-hook-mode.mjs): off = nothing; shadow = decide and log (shadow:true), deliver nothing; active = deliver.
-//   - Remind never denies. A guard, or a remind record with deny_first, denies; both share ONE cap of 3 denies per agent
-//     per session (DENY_CAP), after which the record's text is injected instead.
+//   - Remind never denies. A guard denies every matching call. A remind record with deny_first denies at most DENY_CAP (3) times
+//     per agent per session, after which its text is injected instead.
 //   - A `once` group (the sorted ids of the matching once-records) is told once per agent per session and mode; `every` repeats.
 //   - Every fire writes one row to telemetry/knowledge-fires.jsonl, shadow or live (the cost projection reads it).
-// Frustration is delivered by the capture hook (leg 3), not here.
+// Frustration is matched by the capture hook (knowledge-capture.mjs) through knowledgeFrustration below, so it obeys the same
+// mode: shadow logs the fire rows and delivers nothing, off does nothing.
 
 import { stateFile, readJson, writeJsonAtomic, appendLog, callerIsSubagent } from './context.mjs';
 import { knowledgeMode } from './knowledge-hook-mode.mjs';
@@ -28,7 +29,7 @@ export const ERRORS_LOG = 'knowledge-errors.jsonl';
 export const DROPS_LOG = 'knowledge-budget-drops.jsonl';
 const HEADER = 'agent-companion knowledge:';
 const SPAWN_HEADER = '[agent-companion: knowledge]';
-const EMPTY = Object.freeze({ deny: null, context: '' });
+const EMPTY = Object.freeze({ deny: null, context: '', included: [], dropped: [] });
 
 // The matcher and the store are loaded once, and not at all when the mode is off (so `off` costs nothing).
 const on = knowledgeMode() !== 'off';
@@ -110,39 +111,40 @@ function decide({ channel, p, ev, matched, mode, maxChars, markers, prefix, poin
   const freshOnce = !markers || !once.length || !told(onceKey) ? once : [];
   const group = rest.filter((f) => f.repeat === 'every' || freshOnce.includes(f));
   const denies = Number(st.denies[mode]) || 0;
-  const askDeny = guards.length > 0 || group.some((f) => f.denyFirst);
+  // A guard denies every matching call (spec A); only deny_first is capped (spec H.4), per agent per session.
+  const dfAsk = group.some((f) => f.denyFirst) && denies < DENY_CAP;
 
-  let deny = null; let context = ''; const drops = [];
-  if (askDeny && denies < DENY_CAP) {
-    const shown = matched.fires.filter((f) => guards.includes(f) || group.includes(f));
+  let deny = null; let context = ''; const drops = []; let included = [];
+  const shown = matched.fires.filter((f) => guards.includes(f) || group.includes(f));
+  if (guards.length > 0 || dfAsk) {
     for (const f of shown) row(f, f.deny || f.denyFirst, !live);
     if (live) deny = M.denyText(shown, { retry: guards.length === 0 });
-    st.denies[mode] = denies + 1; changed = true;
+    if (dfAsk) { st.denies[mode] = denies + 1; changed = true; }
+    included = shown.map((f) => f.id);
     if (markers && freshOnce.length) mark(onceKey);
-  } else {
-    const shown = matched.fires.filter((f) => guards.includes(f) || group.includes(f)); // a guard past the cap is injected, not denied
-    if (shown.length) {
-      const r = M.renderInjection(shown, { maxChars, prefix });
-      for (const f of shown) if (r.included.includes(f.id)) row(f, false, !live);
-      drops.push(...r.dropped);
-      if (r.included.length) {
-        if (live) context = pointer ? `${r.text}\n${pointer}` : r.text;
-        if (markers && freshOnce.length) mark(onceKey);
-      }
+  } else if (shown.length) { // deny_first past its cap: the text is injected instead
+    const r = M.renderInjection(shown, { maxChars, prefix });
+    for (const f of shown) if (r.included.includes(f.id)) row(f, false, !live);
+    drops.push(...r.dropped);
+    included = r.included;
+    if (r.included.length) {
+      if (live) context = pointer ? `${r.text}
+${pointer}` : r.text;
+      if (markers && freshOnce.length) mark(onceKey);
     }
   }
 
   for (const r of rows) appendLog(FIRES_LOG, r);
   if (drops.length) appendLog(DROPS_LOG, { ts: iso(), session_id: sid(p), agent_id: agentOf(p), channel, dropped: drops, shadow: !live });
   if (changed) writeJsonAtomic(stateFile(stateName(p)), st);
-  return { deny, context };
+  return { deny, context, included, dropped: drops };
 }
 
 // ---- the channels -------------------------------------------------------------------------------------------------------
 
 // prep (optional, async) runs after the cheap "does any record listen here" check and returns { channel, text?, tool?, args?, result? }
 // or null to stay silent; without it the event is { channel: channels[0] }.
-async function run(channels, p, { maxChars = TOOL_MAX, markers = true, pointer = '', prep } = {}) {
+async function run(channels, p, { maxChars = TOOL_MAX, markers = true, pointer = '', prefix = HEADER, prep } = {}) {
   const label = channels[0];
   try {
     const mode = knowledgeMode();
@@ -158,7 +160,7 @@ async function run(channels, p, { maxChars = TOOL_MAX, markers = true, pointer =
     if (kn.records.some((r) => r.gate)) kn.gateCheck = (await import('./rules.mjs')).gateSatisfied;
     const matched = M.matchKnowledge(ev, kn);
     if (!matched.fires.length && !matched.shadow.length) return EMPTY;
-    return decide({ channel: ev.channel, p, ev, matched, mode, maxChars, markers, prefix: HEADER, pointer });
+    return decide({ channel: ev.channel, p, ev, matched, mode, maxChars, markers, prefix, pointer });
   } catch (e) { logError(label, p, e); return EMPTY; }
 }
 
@@ -189,6 +191,12 @@ export const knowledgePrompt = async (p) => {
     },
   })).context;
 };
+
+// Frustration (UserPromptSubmit, capture hook, lead): the records listening on the frustration channel. `text` is the operator's
+// own words. No once-markers (the detector decides how often); { context, included, dropped } with the caller's size cap.
+export const knowledgeFrustration = (p, { text = '', maxChars = TOOL_MAX } = {}) => run(['frustration'], p, {
+  maxChars, markers: false, prefix: '', prep: async () => ({ channel: 'frustration', text }),
+});
 
 // Spawn (sync, called from sg-finish withAdditions): the text appended to the brief ('' when nothing fires). No once-markers: every
 // spawn is judged on its own brief. `gateCheck` is rules.mjs gateSatisfied (the caller has it loaded already). noteReleaseWorker

@@ -199,16 +199,41 @@ export function supersededLegacyIds(records) {
 // Read-modify-write under a lock. mutate(records, helpers) edits the raw array IN PLACE and returns a result value;
 // it throws KnowledgeError to abort. Refuses (nothing written) when the existing file is not valid JSON with a `records`
 // array. Returns { ok:true, result } | { ok:false, reason }. Unknown fields and records the validator would drop are kept.
-export function editKnowledge(mutate) {
+// Built-in records are visible to mutate as ordinary records (so an upsert finds them as overlaps, and retire, supersede and
+// restore work on their ids). Built-ins are never edited in code: a changed built-in is written back as an OVERRIDE STUB, the
+// id plus the changed fields, which loadKnowledge merges over the built-in; an unchanged one writes nothing.
+export function editKnowledge(mutate, { builtins = process.env.AGENT_COMPANION_KNOWLEDGE_BUILTINS !== 'off' } = {}) {
   const file = knowledgePath();
   try {
     return withFileLock(`${file}.lock`, () => {
       const f = readKnowledgeFile(file);
       if (f.state === 'invalid') return { ok: false, reason: `${file} is not valid JSON with a top-level "records" array (${f.reason}); it was left untouched. Fix or remove it, then retry.` };
       const doc = structuredClone(f.doc);
-      const result = mutate(doc.records);
+      const base = new Map();
+      try { for (const b of (builtins ? builtinRecords() : [])) if (isObj(b) && typeof b.id === 'string') base.set(b.id, b); } catch { /* none */ }
+      const work = [];
+      const stubAt = new Map();
+      for (const r of doc.records) {
+        if (isObj(r) && typeof r.id === 'string' && base.has(r.id) && !stubAt.has(r.id)) { stubAt.set(r.id, r); work.push({ ...structuredClone(base.get(r.id)), ...r }); } else work.push(r);
+      }
+      const virtual = new Set();
+      for (const [id, b] of base) if (!stubAt.has(id)) { work.push(structuredClone(b)); virtual.add(id); }
+      const result = mutate(work);
+      const out = [];
+      for (const r of work) {
+        if (!(isObj(r) && base.has(r.id) && !r.builtin)) { out.push(r); continue; }
+        const orig = base.get(r.id);
+        const stub = { id: r.id };
+        for (const k of Object.keys(r)) {
+          if (k === 'id' || (k === 'status' && r[k] === 'active' && orig[k] === undefined)) continue;
+          if (JSON.stringify(r[k]) !== JSON.stringify(orig[k])) stub[k] = r[k];
+        }
+        if (Object.keys(stub).length > 1) out.push(stub);
+      }
+      doc.records = out;
       doc.version = KNOWLEDGE_VERSION;
-      if (!writeTextAtomic(file, `${JSON.stringify(doc, null, 2)}\n`)) return { ok: false, reason: `could not write ${file}` };
+      if (!writeTextAtomic(file, `${JSON.stringify(doc, null, 2)}
+`)) return { ok: false, reason: `could not write ${file}` };
       _memo = null;
       return { ok: true, result };
     }, { failOpen: false });

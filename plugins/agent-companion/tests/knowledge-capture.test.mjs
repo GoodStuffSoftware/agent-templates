@@ -10,6 +10,7 @@ import {
 } from '../hooks/lib/knowledge-capture.mjs';
 import { knowledgePath, readKnowledgeFile } from '../hooks/lib/knowledge-store.mjs';
 
+process.env.CLAUDE_PLUGIN_OPTION_KNOWLEDGE_ACTIONS = 'active'; // the capture hook delivers in active mode only (the shadow and off cases live in knowledge-hook.test.mjs)
 const HOOK = 'hooks/knowledge-capture.mjs';
 const live = () => (readKnowledgeFile(knowledgePath()).doc?.records || []);
 const rows = (f) => { const p = join(process.env.AGENT_COMPANION_STATE_DIR, 'telemetry', f); return existsSync(p) ? readFileSync(p, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []; };

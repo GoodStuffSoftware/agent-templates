@@ -157,3 +157,42 @@ test('supersededLegacyIds lists legacy ids of active records only', () => {
   const ids = supersededLegacyIds([{ status: 'active', legacy: 'delegate-first' }, { status: 'shadow', legacy: 'x' }, { status: 'retired', legacy: 'y' }, { status: 'active' }]);
   assert.deepEqual([...ids], ['delegate-first']);
 });
+
+// ---- built-in records are visible to the writers ----------------------------------------------------------------------
+
+const BI = { builtins: true };
+const fileRecs = () => JSON.parse(readFileSync(knowledgePath(), 'utf8')).records;
+const loaded = () => loadKnowledge({ force: true, ...BI }).records;
+
+test('built-ins: an upsert that restates one writes an override, leaving exactly one live copy', withFx(() => {
+  const builtin = loaded().find((r) => r.id === 'kill-by-pid-only');
+  assert.ok(builtin && builtin.builtin);
+  const res = editKnowledge((recs) => upsertInto(recs, { text: `${builtin.text} Always.` }), BI);
+  assert.ok(res.ok, res.reason);
+  assert.equal(res.result.id, 'kill-by-pid-only');
+  const stubs = fileRecs();
+  assert.equal(stubs.length, 1, 'one override record, not a second copy');
+  assert.equal(stubs[0].id, 'kill-by-pid-only');
+  assert.ok(!('triggers' in stubs[0]) && !('kind' in stubs[0]), 'the stub holds only what changed');
+  const after = loaded().filter((r) => r.id === 'kill-by-pid-only');
+  assert.equal(after.length, 1);
+  assert.match(after[0].text, /Always\.$/);
+  assert.ok(after[0].triggers.length, 'the built-in triggers survive the override');
+}));
+
+test('built-ins: retire, restore and supersede work on a built-in id through the file', withFx(() => {
+  const id = 'browser-tabs-reuse';
+  assert.ok(loaded().find((r) => r.id === id && isLive(r)));
+  assert.ok(editKnowledge((recs) => retireIn(recs, id), BI).ok);
+  assert.deepEqual(fileRecs().map((r) => [r.id, r.status]), [[id, 'retired']]);
+  assert.ok(!loaded().some((r) => r.id === id && isLive(r)));
+  assert.ok(editKnowledge((recs) => restoreIn(recs, id), BI).ok);
+  assert.deepEqual(fileRecs(), [], 'a restored built-in leaves no stub behind');
+  assert.ok(loaded().some((r) => r.id === id && isLive(r)));
+  const sup = editKnowledge((recs) => { recs.push(base({ id: 'my-tabs-rule', text: 'Open a fresh browser tab for every unrelated page.', triggers: [{ on: 'prompt', match: 'tabs' }] })); return supersedeIn(recs, id, 'my-tabs-rule'); }, BI);
+  assert.ok(sup.ok, sup.reason);
+  const recs = loaded();
+  assert.equal(recs.find((r) => r.id === id).status, 'superseded');
+  assert.equal(recs.find((r) => r.id === id).superseded_by, 'my-tabs-rule');
+  assert.equal(recs.filter((r) => isLive(r) && (r.id === id || r.id === 'my-tabs-rule')).length, 1);
+}));

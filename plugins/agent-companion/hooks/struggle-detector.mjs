@@ -42,10 +42,13 @@ try {
   } catch { /* fail open */ }
 
   if (!r.fire || unattended) passthrough();
-  process.stdout.write(JSON.stringify({
-    systemMessage: operatorMessage(r.flagged, r.window, effort),
-    hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: leadMessage(r.flagged, r.window) },
-  }));
+  // The lead-facing line belongs to the knowledge-capture hook when it injects its own refine line for this prompt (one
+  // frustration injection per prompt); the operator notice stays either way.
+  let captureOwns = false;
+  try { captureOwns = (await import('./lib/knowledge-capture.mjs')).captureOwnsFrustration(prompt); } catch { /* keep our line */ }
+  const out = { systemMessage: operatorMessage(r.flagged, r.window, effort) };
+  if (!captureOwns) out.hookSpecificOutput = { hookEventName: 'UserPromptSubmit', additionalContext: leadMessage(r.flagged, r.window) };
+  process.stdout.write(JSON.stringify(out));
 } catch {
   // fail open
 }
