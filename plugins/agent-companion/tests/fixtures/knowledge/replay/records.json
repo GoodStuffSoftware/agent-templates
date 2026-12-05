@@ -1,0 +1,7 @@
+{
+  "records": [
+    { "id": "r-remember", "text": "Load the remember skill before acting.", "triggers": [{ "on": "prompt", "match": "\\bremember\\b" }] },
+    { "id": "g-kill", "kind": "rule", "enforce": "guard", "text": "Kill by PID, not by image name.", "triggers": [{ "on": "before-tool", "tool": "^Bash$", "args": "taskkill\\s+/IM" }] },
+    { "id": "s-writer", "text": "Writers commit and push.", "triggers": [{ "on": "spawn", "roles": ["writer"] }] }
+  ]
+}
