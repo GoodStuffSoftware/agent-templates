@@ -1,0 +1,5 @@
+{"ts":"2026-11-01T00:00:00.100Z","session_id":"s1","agent_id":"","id":"r-remember","trigger":"prompt","channel":"prompt","enforce":"inform","chars":38,"would_deny":false,"shadow":true}
+{"ts":"2026-11-01T00:01:00.100Z","session_id":"s1","agent_id":"","id":"g-kill","trigger":"before-tool","channel":"before-tool","enforce":"guard","chars":31,"would_deny":true,"shadow":true}
+{"ts":"2026-11-01T00:02:00.100Z","session_id":"s1","agent_id":"","id":"s-writer","trigger":"spawn","channel":"spawn","enforce":"inform","chars":24,"would_deny":false,"shadow":true}
+{"ts":"2026-11-01T00:03:30.100Z","session_id":"s1","agent_id":"w1","id":"g-kill","trigger":"before-tool","channel":"before-tool","enforce":"guard","chars":31,"would_deny":true,"shadow":true}
+{"ts":"2026-11-01T01:00:00.100Z","session_id":"s2","agent_id":"","id":"r-remember","trigger":"prompt","channel":"prompt","enforce":"inform","chars":38,"would_deny":false,"shadow":true}

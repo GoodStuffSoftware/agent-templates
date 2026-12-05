@@ -207,13 +207,13 @@ export const BUILTIN_COMMANDS = [list, show, testCmd, match, upsert, supersede, 
 
 // name -> command: the built-ins, then every scripts/lib/knowledge-cmds/*.mjs that exports a well-formed `command`. A broken
 // or clashing module is skipped (reported on stderr) so one leg's bug never takes the others down.
-export async function loadCommands() {
+export async function loadCommands(dir = COMMAND_DIR) {
   const map = new Map(BUILTIN_COMMANDS.map((c) => [c.name, c]));
   let files = [];
-  try { files = readdirSync(COMMAND_DIR).filter((f) => f.endsWith('.mjs')).sort(); } catch { /* no extra commands */ }
+  try { files = readdirSync(dir).filter((f) => f.endsWith('.mjs')).sort(); } catch { /* no extra commands */ }
   for (const f of files) {
     try {
-      const { command } = await import(pathToFileURL(join(COMMAND_DIR, f)).href);
+      const { command } = await import(pathToFileURL(join(dir, f)).href);
       if (!command || typeof command.name !== 'string' || typeof command.run !== 'function') process.stderr.write(`knowledge: ${f} does not export a command; skipped\n`);
       else if (map.has(command.name)) process.stderr.write(`knowledge: ${f} redefines "${command.name}"; skipped\n`);
       else map.set(command.name, command);
