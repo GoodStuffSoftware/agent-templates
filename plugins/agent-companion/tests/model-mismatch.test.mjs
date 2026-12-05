@@ -26,6 +26,26 @@ function subagentTranscript(dir, sessionId, agentFile, { headTs, version, tailTs
   writeFileSync(join(subDir, agentFile), `${lines.join('\n')}\n`);
 }
 
+test('a denied review-round row is not a spawn: it is neither matched nor counted unmatched', async () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const now = new Date('2026-09-23T12:15:00.000Z');
+    appendFileSync(join(telemetryDir(), 'spawns.jsonl'), [
+      spawnRow('2026-09-23T12:00:00.000Z', 'sess-den', 'opus'),
+      JSON.stringify({ at: '2026-09-23T12:00:01.000Z', session_id: 'sess-den', denied: true, denied_by: 'review-round' }),
+    ].join('\n') + '\n');
+    subagentTranscript(dir, 'sess-den', 'agent-a.jsonl', {
+      headTs: '2026-09-23T12:00:02.000Z', version: '2.1.290',
+      tailTs: '2026-09-23T12:00:05.000Z', model: 'claude-opus-5-5',
+    });
+    const result = await scanModelMismatches({ now, transcriptsRoot: join(dir, 'proj') });
+    assert.equal(result.matched, 1);
+    assert.equal(result.unmatched, 0, 'the denied row would otherwise count as an unmatched spawn');
+  } finally {
+    cleanup();
+  }
+});
+
 test('correct resolution: same alias, current-generation id — no finding', async () => {
   const { dir, cleanup } = makeFixture();
   try {

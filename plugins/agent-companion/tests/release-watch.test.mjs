@@ -2172,3 +2172,14 @@ test('0.31.84 analyze dates a guard key from the denial log; the start of the lo
   assert.equal(m.firstSeen['guard:fresh-guard/deny'], T - 2 * 24 * HOUR);
   assert.equal(m.firstSeen['guard:old-guard/deny'], undefined, 'first row of the log: its age is unknown');
 });
+
+test('a denied review-round spawns row is not a spawn: not in the count, active hours or lead-hours', () => {
+  putRows('spawns.jsonl', [
+    { at: T + 1 * HOUR, session_id: 's1' },
+    { at: T + 2 * HOUR, session_id: 's2', denied: true, denied_by: 'review-round' },
+  ]);
+  const m = W.analyze({ T, nowMs: T + 4 * HOUR });
+  assert.equal(m.spawns.since, 1, 'only the real spawn counts');
+  assert.equal(m.activeHours.since, 1, 'the denied attempt opens no active hour');
+  assert.equal(m.leadHours.since, 1, 'the denied attempt adds no lead-hour');
+});

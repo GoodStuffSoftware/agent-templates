@@ -965,3 +965,26 @@ test('general: no fixture holds a username, machine path, short commit id or int
   const hex = [...src.matchAll(/\b(?=[0-9a-f]{7}\b)(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7}\b/g)].map((m) => m[0]);
   assert.deepEqual(hex, [], 'no short commit ids');
 });
+
+// ------------------------------------------- review-round denial rows (0.31.91) --
+// A denied review spawn writes a spawns.jsonl row with denied: true and no model or tool_use_id. Nothing ran,
+// so it is not a spawn for the cohort reader or for the "first spawn on a release" event.
+
+test('a denied review-round row is not a spawn: readTelemetry and the release event skip it', async () => {
+  const { readTelemetry, versionFirstSeen } = await import('../scripts/lib/usage/telemetry.mjs');
+  const root = join(makeFixture().dir, 'denied-root');
+  mkdirSync(join(root, 'telemetry'), { recursive: true });
+  const rows = [
+    { at: '2026-10-08T08:00:00Z', session_id: 's1', guard_version: '0.31.90', denied: true, denied_by: 'review-round' },
+    { at: '2026-10-08T09:00:00Z', session_id: 's1', guard_version: '0.31.90', tool_use_id: 'tu1', model: 'sonnet' },
+  ];
+  writeFileSync(join(root, 'telemetry', 'spawns.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const tel = readTelemetry(root);
+  assert.equal(tel.spawns.length, 1, 'the denied row is not a spawn');
+  assert.equal(tel.spawns[0].tool_use_id, 'tu1');
+  assert.equal(versionFirstSeen(tel).get('0.31.90'), Date.parse('2026-10-08T09:00:00Z'), 'the first real spawn, not the denied attempt');
+  assert.equal(tel.present.spawns, true, 'the file still counts as present');
+  const src = loadEventSources(root);
+  assert.equal(resolveEvent('release:agent-companion@0.31.90', src).ms, Date.parse('2026-10-08T09:00:00Z'), 'first spawn on a release skips the denied row');
+  assert.equal(resolveEvent('release:agent-companion@0.31.90', { spawnRows: [rows[0]] }).gap, true, 'a release seen only in a denied row has no first spawn');
+});

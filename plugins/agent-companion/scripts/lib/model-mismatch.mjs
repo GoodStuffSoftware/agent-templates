@@ -112,6 +112,7 @@ function readSpawnRows(sinceMs, nowMs) {
     if (!t) continue;
     let row;
     try { row = JSON.parse(t); } catch { continue; }
+    if (row && row.denied) continue; // a review-round denial row (denied: true): nothing ran, so no transcript to match and no model to check
     const ts = Date.parse(row.at);
     if (Number.isNaN(ts) || ts < sinceMs || ts > nowMs) continue;
     out.push({ ...row, atMs: ts });

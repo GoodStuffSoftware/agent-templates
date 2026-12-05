@@ -96,7 +96,7 @@ export function resolveEvent(ref, sources = {}) {
         if (name !== 'agent-companion') return gap(`only agent-companion releases are stamped in spawns.jsonl, not "${name}"`);
         const rows = arr(sources.spawnRows);
         if (!rows.length) return gap('no spawns.jsonl rows to find the release in');
-        const ms = earliest(rows, 'at', (r) => r.guard_version === ver);
+        const ms = earliest(rows, 'at', (r) => r.guard_version === ver && !r.denied); // a review-round denial row (denied: true) is not a spawn
         return ms !== null ? ok(ms, 'M', `first spawn on ${ver}`) : gap(`no spawn row stamped guard_version ${ver}`);
       }
       case 'cli': {

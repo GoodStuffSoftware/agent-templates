@@ -1136,7 +1136,7 @@ export function readSpawnRows(file = spawnsPath(), { foldVerdicts = true } = {})
     const rows = [];
     for (const line of text.split('\n')) {
       if (!line.trim()) continue;
-      try { const j = JSON.parse(line); if (isObj(j)) rows.push(j); } catch { /* corrupt row: skipped */ }
+      try { const j = JSON.parse(line); if (isObj(j) && !j.denied) rows.push(j); } catch { /* corrupt row: skipped */ } // 0.31.91: a review-round denial row (denied: true) is not a spawn
     }
     return foldVerdicts ? withReviewVerdicts(rows, file) : rows;
   } catch { return []; }

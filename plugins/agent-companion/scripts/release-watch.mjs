@@ -359,7 +359,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   // The whole result for the since side restricted to release `vf` (null = the whole chain); the baseline side is always the shared one.
   const build = (vf) => {
     const N = { since: 0, base: 0 };
-    for (const r of rd('spawns')) { const w = win(r, vf); if (w) N[w]++; }
+    for (const r of rd('spawns')) { if (r.denied) continue; const w = win(r, vf); if (w) N[w]++; } // 0.31.91: a review-round denial row (denied: true) is not a spawn
     const span = { since: Math.max((nowMs - W0) / HOUR, 1e-3), base: Math.max((BT - B0) / HOUR, 1e-3) };
     const out = { T: new Date(T).toISOString(), now: new Date(nowMs).toISOString(), spawns: { ...N, perHour: { since: +(N.since / span.since).toFixed(1), base: +(N.base / span.base).toFixed(1) } }, telemetry: {}, span, firstSeen };
     const count = (file, keyf, filt = () => true) => {
@@ -419,11 +419,11 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       out.queueDenied = q;
       // Active hours: distinct clock hours of the window that hold at least one spawn row. Active days: distinct UTC days (the standing trend's history check).
       const hrs = { since: new Set(), base: new Set() }; const days = { since: new Set(), base: new Set() };
-      for (const r of rd('spawns')) { const w = win(r, vf); if (w) { hrs[w].add(Math.floor(ts(r) / HOUR)); days[w].add(new Date(ts(r)).toISOString().slice(0, 10)); } }
+      for (const r of rd('spawns')) { if (r.denied) continue; const w = win(r, vf); if (w) { hrs[w].add(Math.floor(ts(r) / HOUR)); days[w].add(new Date(ts(r)).toISOString().slice(0, 10)); } }
       out.activeHours = { since: hrs.since.size, base: hrs.base.size };
       // Lead-hours: for each lead (session with a spawn row in the window) the distinct clock hours it spawned in; more leads at once raise the base, not the rate.
       const lh = { since: new Set(), base: new Set() };
-      for (const r of rd('spawns')) { const w = win(r, vf); if (w) lh[w].add(`${r.session_id || 'row'}@${Math.floor(ts(r) / HOUR)}`); }
+      for (const r of rd('spawns')) { if (r.denied) continue; const w = win(r, vf); if (w) lh[w].add(`${r.session_id || 'row'}@${Math.floor(ts(r) / HOUR)}`); }
       out.leadHours = { since: lh.since.size, base: lh.base.size };
       out.activeDays = { since: days.since.size, base: days.base.size };
     }
