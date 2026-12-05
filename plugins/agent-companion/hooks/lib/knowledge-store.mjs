@@ -152,16 +152,17 @@ function reportDropped(file, sig, dropped) {
 
 // Built-ins merged with the user's file (a user record with a built-in's id is shallow-merged over it), each validated.
 // { records, dropped: [{id, errors}], fileState, path }. Cached per (file mtime+size); never throws.
-export function loadKnowledge({ force = false } = {}) {
+// `builtins:false` (or AGENT_COMPANION_KNOWLEDGE_BUILTINS=off, the hook for tests that spawn a process) leaves the built-in records out.
+export function loadKnowledge({ force = false, builtins = process.env.AGENT_COMPANION_KNOWLEDGE_BUILTINS !== 'off' } = {}) {
   const file = knowledgePath();
   let sig = 'none';
   try { const st = statSync(file); sig = `${st.mtimeMs}|${st.size}`; } catch { /* missing */ }
-  if (!force && _memo && _memo.file === file && _memo.sig === sig) return _memo.value;
+  if (!force && _memo && _memo.file === file && _memo.sig === sig && _memo.builtins === !!builtins) return _memo.value;
   const dropped = [];
   const byId = new Map();
   const order = [];
   const put = (rec, builtin) => { if (!byId.has(rec.id)) order.push(rec.id); byId.set(rec.id, builtin ? { ...rec, builtin: true } : rec); };
-  try { for (const b of builtinRecords()) if (isObj(b) && typeof b.id === 'string') put(b, true); } catch { /* a broken built-in list never breaks a turn */ }
+  try { for (const b of (builtins ? builtinRecords() : [])) if (isObj(b) && typeof b.id === 'string') put(b, true); } catch { /* a broken built-in list never breaks a turn */ }
   const builtinIds = new Set(order);
   const f = readKnowledgeFile(file);
   const userSeen = new Set();
@@ -178,7 +179,7 @@ export function loadKnowledge({ force = false } = {}) {
     if (v.ok) records.push(v.record); else dropped.push({ id, errors: v.errors });
   }
   const value = { records, dropped, fileState: f.state, path: file };
-  _memo = { file, sig, value };
+  _memo = { file, sig, builtins: !!builtins, value };
   reportDropped(file, sig, dropped);
   return value;
 }

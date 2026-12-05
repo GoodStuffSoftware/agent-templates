@@ -20,9 +20,9 @@ export const RETRY_LINE = 'Retry the same call unchanged and it runs.';
 // Load the records and, only when one of them names a gate, the standing-rules gate checker. Async because the checker is
 // a dynamic import (rules.mjs is large and most hooks never need it). Never throws; a gate that cannot be checked is
 // "not satisfied", so the record stays quiet.
-export async function openKnowledge({ force = false } = {}) {
+export async function openKnowledge({ force = false, builtins } = {}) {
   let kn;
-  try { kn = loadKnowledge({ force }); } catch { return { records: [], dropped: [], fileState: 'error', path: '', gateCheck: null }; }
+  try { kn = loadKnowledge(builtins === undefined ? { force } : { force, builtins }); } catch { return { records: [], dropped: [], fileState: 'error', path: '', gateCheck: null }; }
   let gateCheck = null;
   if (kn.records.some((r) => typeof r.gate === 'string' && r.gate)) {
     try { ({ gateSatisfied: gateCheck } = await import('./rules.mjs')); } catch { gateCheck = null; }

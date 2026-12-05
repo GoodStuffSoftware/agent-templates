@@ -8,6 +8,7 @@ import {
   eventRoles, projectMatches, RETRY_LINE,
 } from '../hooks/lib/knowledge-match.mjs';
 import { validateRecord, knowledgePath, REGEX_MAX } from '../hooks/lib/knowledge-store.mjs';
+process.env.AGENT_COMPANION_KNOWLEDGE_BUILTINS = 'off'; // these tests expect an empty store: leave the built-in records out (loadKnowledge reads this at call time)
 
 const rec = (o) => {
   const v = validateRecord({ kind: 'rule', scope: { level: 'global' }, enforce: 'inform', status: 'active', ...o });

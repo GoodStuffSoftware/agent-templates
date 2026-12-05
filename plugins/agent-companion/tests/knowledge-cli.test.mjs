@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { makeFixture, runScript } from './helpers.mjs';
 import { knowledgePath } from '../hooks/lib/knowledge-store.mjs';
 import { main, loadCommands, parseArgs, parseJsonFlag, BUILTIN_COMMANDS, COMMAND_DIR } from '../scripts/lib/knowledge-cli.mjs';
+process.env.AGENT_COMPANION_KNOWLEDGE_BUILTINS = 'off'; // these tests expect an empty store: leave the built-in records out (loadKnowledge reads this at call time)
 
 const rec = (o = {}) => ({
   id: 'lint-first', text: 'Run the linter before you commit anything to the repository.', kind: 'rule', enforce: 'inform', status: 'active',

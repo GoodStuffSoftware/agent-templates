@@ -7,6 +7,7 @@ import {
   validateRecord, loadKnowledge, editKnowledge, knowledgePath, upsertInto, supersedeIn, retireIn, restoreIn, similarity, findOverlaps,
   supersededLegacyIds, isLive, KnowledgeError, TEXT_MAX, REGEX_MAX,
 } from '../hooks/lib/knowledge-store.mjs';
+process.env.AGENT_COMPANION_KNOWLEDGE_BUILTINS = 'off'; // these tests expect an empty store: leave the built-in records out (loadKnowledge reads this at call time)
 
 const base = (o = {}) => ({ id: 'a-rule', text: 'Always run the linter before you commit.', triggers: [{ on: 'prompt', match: 'commit' }], ...o });
 function seed(records) {
