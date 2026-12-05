@@ -194,6 +194,23 @@ export function supersededLegacyIds(records) {
   return out;
 }
 
+// Spec H.3: deny_first records whose deny turns cost more than carrying their text are switched to injection. `knowledge.mjs cost`
+// writes their ids here (cumulative: once switched, a record stays switched until its id is removed by hand); the hook honours it.
+// Guards are never listed: a guard is a safety, it denies every match.
+export const DENY_OVERRIDES_FILE = 'knowledge-deny-overrides.json';
+export function denyOverrides() {
+  try {
+    const raw = readJson(stateFile(DENY_OVERRIDES_FILE), null);
+    return new Set(Array.isArray(raw?.ids) ? raw.ids.filter((x) => typeof x === 'string' && x) : []);
+  } catch { return new Set(); }
+}
+export function addDenyOverrides(ids, { now = nowIso() } = {}) {
+  const have = denyOverrides();
+  const added = [...new Set(ids)].filter((x) => typeof x === 'string' && x && !have.has(x));
+  if (added.length) writeJsonAtomic(stateFile(DENY_OVERRIDES_FILE), { v: 1, updated: now, ids: [...have, ...added].sort() });
+  return { added, all: [...new Set([...have, ...added])].sort() };
+}
+
 // ---- writing -------------------------------------------------------------
 
 // Read-modify-write under a lock. mutate(records, helpers) edits the raw array IN PLACE and returns a result value;

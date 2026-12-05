@@ -3,12 +3,12 @@
 // after-tool; subagent-context.mjs for before-tool). Built-in records are left out of the store (AGENT_COMPANION_KNOWLEDGE_BUILTINS).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { makeFixture, runHook, readJsonl, decisionOf, PLUGIN_ROOT, childEnv } from './helpers.mjs';
-import { knowledgePath } from '../hooks/lib/knowledge-store.mjs';
+import { knowledgePath, addDenyOverrides, denyOverrides } from '../hooks/lib/knowledge-store.mjs';
 import { project } from '../scripts/lib/knowledge-cost.mjs';
 
 const ADVISORY = 'hooks/advisory-b.mjs';
@@ -297,4 +297,45 @@ test('one frustration injection per prompt: struggle detector yields its context
   }
   assert.ok(counts.active >= 1, 'active mode injects exactly one line on the prompts that fire');
   assert.ok(counts.shadow >= 1, 'shadow: the legacy struggle line still delivers, capture adds none');
+}));
+
+// ---- spec G.3: the heartbeat counter ---------------------------------------------------------------------------------------
+const heartbeatOf = (fx) => {
+  const f = join(fx.stateDir, 'telemetry', 'knowledge-hook-events.json');
+  return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : null;
+};
+const eventTotals = (hb) => {
+  const t = {};
+  for (const day of Object.values(hb?.days || {})) for (const [ev, e] of Object.entries(day)) t[ev] = (t[ev] || 0) + e.n;
+  return t;
+};
+
+test('heartbeat: every hook event is counted even when nothing matches, with the plugin version', withFx((fx) => {
+  for (const c of Object.values(CHANNELS)) if (c.miss !== null) c.call(fx, sid(), 'shadow', c.miss);
+  CHANNELS['session-start'].call(fx, sid(), 'active', {});
+  assert.deepEqual(firesOf(fx).filter((x) => x.id !== 'on-start'), [], 'the near misses fired nothing');
+  const t = eventTotals(heartbeatOf(fx));
+  for (const ev of ['prompt', 'before-tool', 'after-tool', 'session-start']) assert.ok(t[ev] >= 1, `${ev} counted: ${JSON.stringify(t)}`);
+  const day = Object.values(heartbeatOf(fx).days)[0];
+  assert.ok(Object.keys(day['before-tool'].vers).length === 1 && day['before-tool'].last);
+}));
+
+test('heartbeat: off mode writes no counter', withFx((fx) => {
+  for (const c of Object.values(CHANNELS)) c.call(fx, sid(), 'off', c.hit);
+  assert.equal(heartbeatOf(fx), null);
+}));
+
+// ---- spec H.3: a deny_first record switched to injection ----------------------------------------------------------------
+test('deny overrides: a deny_first record listed by the cost command is injected instead of denied; guards stay denied', withFx((fx) => {
+  const call = (command, s) => runHook(BEFORE, { session_id: s, cwd: fx.dir, tool_name: 'Bash', tool_input: { command } }, { env: envFor('active') });
+  assert.equal(decisionOf(call('sprocketctl 1', sid()).json), 'deny');
+  assert.deepEqual(addDenyOverrides(['first-deny', 'guard-one']).added, ['first-deny', 'guard-one']);
+  assert.deepEqual([...denyOverrides()].sort(), ['first-deny', 'guard-one']);
+  const s = sid();
+  const r = call('sprocketctl 1', s);
+  assert.notEqual(decisionOf(r.json), 'deny');
+  assert.ok(ctxOf(r).includes('DENYFIRST-TEXT'));
+  const row = firesOf(fx).filter((x) => x.id === 'first-deny').pop();
+  assert.equal(row.would_deny, false);
+  assert.equal(decisionOf(call('gadgetctl 1', s).json), 'deny', 'a guard is never switched');
 }));

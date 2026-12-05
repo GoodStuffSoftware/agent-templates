@@ -16,7 +16,8 @@
 // Frustration is matched by the capture hook (knowledge-capture.mjs) through knowledgeFrustration below, so it obeys the same
 // mode: shadow logs the fire rows and delivers nothing, off does nothing.
 
-import { stateFile, readJson, writeJsonAtomic, appendLog, callerIsSubagent } from './context.mjs';
+import { join } from 'node:path';
+import { stateFile, readJson, writeJsonAtomic, appendLog, callerIsSubagent, telemetryDir, isFixtureSession, pluginVersion } from './context.mjs';
 import { knowledgeMode } from './knowledge-hook-mode.mjs';
 import { noteReleaseWorker } from './knowledge-builtins.mjs';
 
@@ -27,6 +28,8 @@ export const POINTER = 'Rules fire when you take the action they govern; list th
 export const FIRES_LOG = 'knowledge-fires.jsonl';
 export const ERRORS_LOG = 'knowledge-errors.jsonl';
 export const DROPS_LOG = 'knowledge-budget-drops.jsonl';
+export const HEARTBEAT_FILE = 'knowledge-hook-events.json';
+export const HEARTBEAT_DAYS = 30;
 const HEADER = 'agent-companion knowledge:';
 const SPAWN_HEADER = '[agent-companion: knowledge]';
 const EMPTY = Object.freeze({ deny: null, context: '', included: [], dropped: [] });
@@ -82,6 +85,24 @@ function resultText(r) {
 // What a fire says about its trigger, short: the tool for a tool event, else the trigger's own regex, else the channel.
 const triggerOf = (f, ev) => String((ev.tool && (f.channel === 'before-tool' || f.channel === 'after-tool')) ? ev.tool : (f.trigger?.match || f.channel)).slice(0, 80);
 
+// Heartbeat (spec G.3): one cheap counter per hook event, written even when nothing matches, so the digest can tell "the hook never ran"
+// from "the hook ran and matched nothing". telemetry/knowledge-hook-events.json = { v, days: { 'YYYY-MM-DD': { <event>: { n, last,
+// vers: { <plugin version>: n } } } } }, the last HEARTBEAT_DAYS days. Off mode writes nothing; fixture sessions never reach it.
+function heartbeat(event, p) {
+  try {
+    if (isFixtureSession(sid(p))) return;
+    const file = join(telemetryDir(), HEARTBEAT_FILE);
+    const raw = readJson(file, null);
+    const days = raw && raw.days && typeof raw.days === 'object' && !Array.isArray(raw.days) ? raw.days : {};
+    const now = iso();
+    const e = ((days[now.slice(0, 10)] ||= {})[event] ||= { n: 0, vers: {} });
+    const v = pluginVersion() || 'unknown';
+    e.n = (Number(e.n) || 0) + 1; e.last = now; e.vers = e.vers && typeof e.vers === 'object' ? e.vers : {}; e.vers[v] = (Number(e.vers[v]) || 0) + 1;
+    for (const d of Object.keys(days).sort().slice(0, -HEARTBEAT_DAYS)) delete days[d];
+    writeJsonAtomic(file, { v: 1, days });
+  } catch { /* fail open */ }
+}
+
 // ---- the decision ------------------------------------------------------------------------------------------------------
 
 // matched = { fires, shadow } from matchKnowledge. Writes the fire log (and drop rows), keeps the told/denies state, and returns
@@ -93,8 +114,9 @@ function decide({ channel, p, ev, matched, mode, maxChars, markers, prefix, poin
   const told = (k) => !!st.told[`${mode}|${k}`];
   const mark = (k) => { st.told[`${mode}|${k}`] = 1; changed = true; };
   const rows = [];
+  const ts = iso(); // one stamp per decision: the rows of one deny share it, so the cost projection counts one deny turn
   const row = (f, would, shadow) => rows.push({
-    ts: iso(), session_id: sid(p), agent_id: agentOf(p), id: f.id, trigger: triggerOf(f, ev), channel, enforce: f.enforce,
+    ts, session_id: sid(p), agent_id: agentOf(p), id: f.id, trigger: triggerOf(f, ev), channel, enforce: f.enforce,
     chars: f.chars, would_deny: !!would, shadow: !!shadow,
   });
 
@@ -111,13 +133,16 @@ function decide({ channel, p, ev, matched, mode, maxChars, markers, prefix, poin
   const freshOnce = !markers || !once.length || !told(onceKey) ? once : [];
   const group = rest.filter((f) => f.repeat === 'every' || freshOnce.includes(f));
   const denies = Number(st.denies[mode]) || 0;
-  // A guard denies every matching call (spec A); only deny_first is capped (spec H.4), per agent per session.
-  const dfAsk = group.some((f) => f.denyFirst) && denies < DENY_CAP;
+  // A guard denies every matching call (spec A); only deny_first is capped (spec H.4), per agent per session. A deny_first record
+  // that `knowledge.mjs cost` switched to injection (spec H.3, the deny-overrides file) no longer asks for a deny.
+  const ovr = group.some((f) => f.denyFirst) ? S.denyOverrides() : null;
+  const asks = (f) => f.denyFirst && !ovr.has(f.id);
+  const dfAsk = group.some(asks) && denies < DENY_CAP;
 
   let deny = null; let context = ''; const drops = []; let included = [];
   const shown = matched.fires.filter((f) => guards.includes(f) || group.includes(f));
   if (guards.length > 0 || dfAsk) {
-    for (const f of shown) row(f, f.deny || f.denyFirst, !live);
+    for (const f of shown) row(f, f.deny || asks(f), !live);
     if (live) deny = M.denyText(shown, { retry: guards.length === 0 });
     if (dfAsk) { st.denies[mode] = denies + 1; changed = true; }
     included = shown.map((f) => f.id);
@@ -149,6 +174,7 @@ async function run(channels, p, { maxChars = TOOL_MAX, markers = true, pointer =
   try {
     const mode = knowledgeMode();
     if (mode === 'off' || !M || !p || typeof p !== 'object') return EMPTY;
+    heartbeat(label, p);
     const records = S.loadKnowledge().records.filter((r) => isLiveRec(r) && hasTrigger(r, channels));
     if (!records.length) return EMPTY;
     const extra = prep ? await prep(records) : { channel: label };
@@ -205,6 +231,7 @@ export function knowledgeSpawn({ p, brief, role = '', gateCheck = null, isCanary
   try {
     const mode = knowledgeMode();
     if (mode === 'off' || !M || isCanary || !p || typeof p !== 'object') return '';
+    heartbeat('spawn', p);
     let out = '';
     try {
       const records = S.loadKnowledge().records.filter((r) => isLiveRec(r) && hasTrigger(r, ['spawn']));
