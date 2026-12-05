@@ -56,31 +56,67 @@ export function briefScopeKind(text) {
   } catch { return null; }
 }
 
-// Brief paths written as a pattern: `*` inside one segment, `**` across segments, and a
+// Brief paths written as a pattern: `*` inside one segment, `**` across segments (only as a whole segment), and a
 // <placeholder> (angle brackets round a word, no slash) for any one segment or file-name stem.
-// A bare `*` or `**` (no literal letter or digit) names nothing.
-function patternNames(text, abs, rel) {
-  const toks = text.match(/(?:<[^<>/\n]+>|[^\s`'"(),;<>])+/g) || [];
+// A token is a PATH pattern only when it has a path separator or ends in a file extension: bold words (**Note**),
+// emphasis, "2*3" and a bare `*` or `**` name nothing. Markdown emphasis is stripped before tokenizing.
+// Matching is anchored: a relative pattern is tested against the path relative to the working directory or to the
+// repo root (never as a suffix of an absolute path, never outside both); an absolute pattern against the absolute path.
+// A pattern with no separator names a file at the top level of the working directory, or at any depth below it when its
+// stem carries a literal letter or digit ("knowledge-replay*.test.mjs"); "*.mjs" alone covers only the top level.
+const stripEmphasis = (t) => t
+  .replace(/(^|[\s(])\*\*(?=[a-z0-9])([^*\n]*?[a-z0-9.:,)])\*\*(?![/*\w])/g, '$1$2')
+  .replace(/(^|[\s(])__(?=[a-z0-9])([^_\n]*?[a-z0-9.:,)])__(?![/_\w])/g, '$1$2')
+  .replace(/(^|[\s(])\*(?=[a-z])([^*\n/]*?[a-z0-9])\*(?![/*\w.])/g, '$1$2');
+
+function patternRegex(tok) {
+  let re = '';
+  for (let i = 0; i < tok.length;) {
+    const wholeSeg = (i === 0 || tok[i - 1] === '/');
+    if (tok.startsWith('**/', i) && wholeSeg) { re += '(?:.*/)?'; i += 3; }
+    else if (tok.startsWith('**', i) && wholeSeg && i + 2 === tok.length) { re += '.*'; i += 2; }
+    else if (tok[i] === '*') { while (tok[i + 1] === '*') i += 1; re += '[^/]*'; i += 1; }
+    else if (tok[i] === '<') {
+      const j = tok.indexOf('>', i);
+      if (j > i + 1 && !tok.slice(i, j).includes('/')) { re += '[^/]+'; i = j + 1; }
+      else { re += '<'; i += 1; }
+    } else { re += tok[i].replace(/[.+?^${}()|[\]\\]/g, '\\$&'); i += 1; }
+  }
+  return new RegExp(`^${re}$`);
+}
+
+function patternNames(text, abs, rels) {
+  const toks = stripEmphasis(text).match(/(?:<[^<>/\n]+>|[^\s`'"(),;<>])+/g) || [];
   for (let tok of toks) {
     if (!/[*]|<[^<>/]+>/.test(tok)) continue;
     tok = tok.replace(/^\.\//, '').replace(/[.:]+$/, '');
-    if (!/[a-z0-9]/.test(tok.replace(/<[^<>/]+>/g, ''))) continue;
-    let re = '';
-    for (let i = 0; i < tok.length;) {
-      if (tok.startsWith('**/', i)) { re += '(?:.*/)?'; i += 3; }
-      else if (tok.startsWith('**', i)) { re += '.*'; i += 2; }
-      else if (tok[i] === '*') { re += '[^/]*'; i += 1; }
-      else if (tok[i] === '<') {
-        const j = tok.indexOf('>', i);
-        if (j > i + 1 && !tok.slice(i, j).includes('/')) { re += '[^/]+'; i = j + 1; }
-        else { re += '<'; i += 1; }
-      } else { re += tok[i].replace(/[.+?^${}()|[\]\\]/g, '\\$&'); i += 1; }
-    }
+    const bare = tok.replace(/<[^<>/]+>/g, '');
+    if (!/[a-z0-9]/.test(bare)) continue;
+    const hasSep = tok.includes('/');
+    if (!hasSep && !/\.[a-z0-9]+$/.test(tok)) continue; // "**note**", "2*3": prose, not a path
     let rx;
-    try { rx = new RegExp(`(?:^|/)${re}$`); } catch { continue; }
-    if ([abs, rel].some((c) => c && rx.test(c))) return true;
+    try { rx = patternRegex(tok); } catch { continue; }
+    if (/^(?:\/|[a-z]:\/)/.test(tok)) { if (rx.test(abs)) return true; continue; }
+    for (const rel of rels) {
+      if (!rel) continue;
+      if (rx.test(rel)) return true;
+      if (!hasSep && rel.includes('/')) {
+        // any depth below the directory only for a stem with a literal letter or digit
+        const stem = tok.replace(/\.[a-z0-9]+$/, '').replace(/<[^<>/]+>/g, '');
+        if (/[a-z0-9]/.test(stem) && rx.test(rel.slice(rel.lastIndexOf('/') + 1))) return true;
+      }
+    }
   }
   return false;
+}
+
+function repoRootOf(cwd) {
+  try {
+    for (let d = resolve(cwd); ; d = dirname(d)) {
+      if (existsSync(join(d, '.git'))) return d;
+      if (dirname(d) === d) return '';
+    }
+  } catch { return ''; }
 }
 
 // Is the file one the brief names, or one the contract always allows?
@@ -98,7 +134,11 @@ export function isNamedOrExempt(filePath, cwd, brief, scratchDir = '') {
   if (rel && !rel.startsWith('..')) cands.push(rel.toLowerCase());
   if (base.length >= 3) cands.push(base.toLowerCase());
   if (cands.some((c) => text.includes(c))) return true;
-  if (patternNames(text, abs.toLowerCase(), rel && !rel.startsWith('..') ? rel.toLowerCase() : '')) return true;
+  const rels = [];
+  if (rel && !rel.startsWith('..')) rels.push(rel.toLowerCase());
+  const root = cwd ? repoRootOf(cwd) : '';
+  if (root) { const rr = norm(relative(root, abs)).toLowerCase(); if (rr && !rr.startsWith('..') && !rels.includes(rr)) rels.push(rr); }
+  if (patternNames(text, abs.toLowerCase(), rels)) return true;
   // A directory the brief names ("write the output under docs/out/").
   if (rel && !rel.startsWith('..')) {
     let d = norm(dirname(rel));
