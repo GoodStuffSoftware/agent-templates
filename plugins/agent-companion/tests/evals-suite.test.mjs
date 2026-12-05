@@ -40,7 +40,8 @@ const cases = existsSync(EVALS)
 
 test('the routing eval suite exists with its five canaries', () => {
   assert.deepEqual(cases.sort(), [
-    'fable-request-needs-warrant', 'route-debug-root-cause', 'route-novel-design',
+    'fable-request-needs-warrant', 'knowledge-frustration-refine', 'knowledge-remember-fires',
+    'knowledge-unrelated-neither', 'route-debug-root-cause', 'route-novel-design',
     'trivial-read-not-fable', 'unrelated-request-no-routing',
   ]);
 });

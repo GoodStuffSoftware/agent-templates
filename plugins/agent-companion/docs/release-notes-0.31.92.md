@@ -38,6 +38,7 @@
 - New `knowledge.mjs replay [--since 7d] [--root <dir>] [--file <fires log>] [--min-hours 24] [--gate] [--json]`: reads local transcripts read-only, runs the matcher offline and reports expected fires missing from `telemetry/knowledge-fires.jsonl`, each miss with a reason class (hook not registered, stale installed copy, subagent path, scope filter, timeout) and the extras. `--gate` exits 1 unless the log exists, the transcripts span at least 24 hours and there are zero misses. Expected fires before the first log row are not counted.
 - New `knowledge.mjs cost [project|baseline] [--gate]` (section H): `baseline` measures today's rule-delivery cost, `project` prices the shadow fire log against it. `--gate` exits 1 when the projection is above the baseline, or when either side is missing.
 - Tests: `knowledge-replay.test.mjs` and `knowledge-cost-cmd.test.mjs` on synthetic transcripts and logs (`tests/fixtures/knowledge/replay/`).
+- Skill-trigger evals: three new cases under `evals/` (`knowledge-remember-fires`, `knowledge-frustration-refine`, `knowledge-unrelated-neither`) check that remember phrasing loads `remember`, a frustration prompt loads `refine`, and an unrelated prompt loads neither. They need model runs and are not run in the suite.
 - Skill-trigger evals (section G layer 5) are not added yet: the `evals/` format is one directory per case and `evals-suite.test.mjs` pins the exact five-case list, so the new cases need that list widened (proposal sent to the lead).
 
 ### Leg 8
