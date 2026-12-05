@@ -8,7 +8,7 @@ import { makeFixture, runScript } from './helpers.mjs';
 import { telemetryDir, stateDir } from '../hooks/lib/context.mjs';
 import {
   parseWindow, injectionUnits, denyUnits, channelOf, spawnSuffixChars, contextAt,
-  baseline, project, DEFAULTS,
+  baseline, project, DEFAULTS, scanFile,
 } from '../scripts/lib/knowledge-cost.mjs';
 
 const T0 = Date.now() - 3_600_000;
@@ -148,5 +148,20 @@ test('CLI: baseline --json and bad window', async () => {
     assert.notEqual(bad.status, 0);
     const miss = runScript('scripts/knowledge-cost.mjs', ['project', '--root', root]);
     assert.notEqual(miss.status, 0);
+  } finally { fx.cleanup(); }
+});
+
+test('scanFile: turns before the window are dropped like the injections (a stale session does not score as zero)', async () => {
+  const fx = makeFixture();
+  try {
+    const f = join(fx.dir, 'old.jsonl');
+    writeFileSync(f, [asst(-600, 'm_old1', 5000), asst(-590, 'm_old2', 6000), asst(1, 'm_new', 7000), hook(2, 'UserPromptSubmit', rules(480))].join('\n') + '\n');
+    const inWindow = await scanFile({ path: f, kind: 'main', sessionId: 's' }, { sinceMs: T0 - 60e3 });
+    assert.equal(inWindow.turns.length, 1);
+    assert.equal(inWindow.turns[0].ctx, 7000);
+    assert.equal(inWindow.injections.length, 1);
+    assert.equal(inWindow.injections[0].turn, 1, 'the injection index counts the kept turns only');
+    const stale = await scanFile({ path: f, kind: 'main', sessionId: 's' }, { sinceMs: T0 + 3_600_000 });
+    assert.deepEqual([stale.turns.length, stale.injections.length], [0, 0]);
   } finally { fx.cleanup(); }
 });

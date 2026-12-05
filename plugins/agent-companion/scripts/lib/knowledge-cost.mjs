@@ -124,6 +124,7 @@ export async function scanFile(entry, { sinceMs = -Infinity } = {}) {
         const id = reMsg.exec(line)?.[1];
         const ts = Date.parse(reTs.exec(line)?.[1]);
         if (id) { if (seen.has(id)) continue; seen.add(id); }
+        if (ts < sinceMs) continue; // a turn before the window is not part of the baseline (the injections are filtered the same way)
         out.turns.push({ ts: Number.isFinite(ts) ? ts : null, ctx });
       } else if (line.includes('"hook_additional_context"')) {
         let r;
