@@ -16,24 +16,56 @@ const tool = (name, args) => ({ tool: name, args });
 // Deliberately NOT a bare "landing"/"fix round": an ordinary leg brief mentions them ("the landing worker runs the suite").
 export const RELEASE_WORKER_MATCH = String.raw`(?:^|\n)\s*(?:TYPE|ROLE):\s*(?:fix[- ]?round|fixer|landing|lander)\b|\bfix[- ]round\s+and\s+(?:the\s+)?landing\b|\bland\s+the\s+release\b`;
 
-// The gate 'release-worker-repeat' (rules.mjs gateSatisfied) holds once an EARLIER fix-round or landing brief of this
-// session was noted. The spawn hook calls noteReleaseWorker() after it has matched, so the first such brief never fires
-// the record and the second does. State: <state dir>/release-workers.json = { [sessionId]: { n } }.
+// The gate 'release-worker-repeat' (rules.mjs gateSatisfied) holds once an EARLIER fix-round or landing brief for the SAME
+// release (the version or release/<x> branch the brief names) was noted in this session. The spawn hook calls
+// noteReleaseWorker() after it has matched, so the first such brief of a release never fires the record and the second does.
+// A brief that continues a worker from its auto-handoff file is not a second worker: neither counted nor reprimanded.
+// State: <state dir>/release-workers.json = { ['<sessionId>|<release>']: { n, at } }; keys older than 7 days are pruned.
 export const RELEASE_WORKER_STATE = 'release-workers.json';
+const RW_TTL_MS = 7 * 24 * 3600 * 1000;
 
 export function isReleaseWorkerBrief(text) {
   try { return new RegExp(RELEASE_WORKER_MATCH, 'i').test(String(text || '')); } catch { return false; }
 }
 
-// Count one fix-round or landing brief for the session; returns the new count (0 when the brief is not one). Never throws.
-export function noteReleaseWorker(sessionId, text) {
+// A continuation brief points at the predecessor's handoff file (or says it continues one).
+export function isHandoffContinuation(text) {
+  return /\bauto-handoff\b|[-_]handoff\.md\b|\bhandoff file\b|\bpredecessor\b|\bcontinuation of (?:the|a|an|your)\b/i.test(String(text || ''));
+}
+
+// The release a brief names: `release/<x>` first, else the first dotted version. '' when it names none.
+export function releaseOf(text) {
+  const t = String(text || '');
+  const m = /\brelease\/([\w.-]*\d[\w.-]*)/i.exec(t) || /\b(\d+\.\d+\.\d+(?:-[\w.]+)?)\b/.exec(t);
+  return m ? m[1].replace(/[.-]+$/, '') : '';
+}
+
+const rwKey = (sessionId, text) => `${sessionId}|${releaseOf(text)}`;
+
+// True when this brief is a repeat: an earlier fix-round or landing brief of the same release was noted this session.
+export function releaseWorkerRepeat(sessionId, text) {
   try {
-    if (!sessionId || !isReleaseWorkerBrief(text)) return 0;
+    if (!sessionId || isHandoffContinuation(text)) return false;
+    const st = readJson(stateFile(RELEASE_WORKER_STATE), {});
+    const e = st && typeof st === 'object' ? st[rwKey(sessionId, text)] : null;
+    return ((e && e.n) || 0) >= 1;
+  } catch { return false; }
+}
+
+// Count one fix-round or landing brief for (session, release); returns the new count (0 when the brief is not one or is a
+// handoff continuation). Never throws.
+export function noteReleaseWorker(sessionId, text, now = Date.now()) {
+  try {
+    if (!sessionId || !isReleaseWorkerBrief(text) || isHandoffContinuation(text)) return 0;
     const file = stateFile(RELEASE_WORKER_STATE);
     const st = readJson(file, {});
-    const doc = st && typeof st === 'object' && !Array.isArray(st) ? st : {};
-    const n = ((doc[sessionId] && doc[sessionId].n) || 0) + 1;
-    doc[sessionId] = { n };
+    const doc = {};
+    for (const [k, v] of Object.entries(st && typeof st === 'object' && !Array.isArray(st) ? st : {})) {
+      if (v && typeof v.at === 'number' && now - v.at < RW_TTL_MS) doc[k] = v;
+    }
+    const key = rwKey(sessionId, text);
+    const n = ((doc[key] && doc[key].n) || 0) + 1;
+    doc[key] = { n, at: now };
     writeJsonAtomic(file, doc);
     return n;
   } catch { return 0; }

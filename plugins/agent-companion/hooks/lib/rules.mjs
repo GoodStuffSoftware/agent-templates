@@ -50,6 +50,7 @@ import { modeFrom, parentOf, DEFAULT_MODE, STANDING_RULE_TEXT } from './coordina
 import { configDir, opt, stateFile, readJson, rolloutActive, writeTextAtomic } from './context.mjs';
 import { cloudRunnersRegistered } from './cloud-runners.mjs';
 import { legacySuppressed } from './knowledge-hook-mode.mjs';
+import { releaseWorkerRepeat } from './knowledge-builtins.mjs';
 
 export const RULES_VERSION = 1;
 export const SCOPES = ['user-prompt', 'always', 'session-start', 'spawn', 'event-turn'];
@@ -677,7 +678,7 @@ export function removeRuleEntry(id) {
 // (old file, a session that never fired) reads as 0. No sessionId at all
 // (CLI usage with no live session) resolves to NOT satisfied — a drift rule
 // must never claim to be active when there is no session to have drifted.
-export function gateSatisfied(gate, sessionId, assumeChild = false) {
+export function gateSatisfied(gate, sessionId, assumeChild = false, text = '') {
   if (!gate) return true;
 
   if (gate === 'brevity') {
@@ -728,15 +729,7 @@ export function gateSatisfied(gate, sessionId, assumeChild = false) {
 
   // gate:'release-worker-repeat' holds once an EARLIER fix-round or landing brief of this session was counted
   // (knowledge-builtins.mjs noteReleaseWorker, called by the spawn hook after it matched). Missing state reads as "no".
-  if (gate === 'release-worker-repeat') {
-    if (!sessionId) return false;
-    try {
-      const st = readJson(stateFile('release-workers.json'), {});
-      return ((st && st[sessionId] && st[sessionId].n) || 0) >= 1;
-    } catch {
-      return false;
-    }
-  }
+  if (gate === 'release-worker-repeat') return releaseWorkerRepeat(sessionId, text);
 
   // An unrecognised gate name is an authoring mistake, not a green light —
   // silence (excluded) is the safer default for a feature whose purpose is

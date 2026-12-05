@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { makeFixture } from './helpers.mjs';
-import { builtinRecords, noteReleaseWorker, isReleaseWorkerBrief } from '../hooks/lib/knowledge-builtins.mjs';
+import { builtinRecords, noteReleaseWorker, isReleaseWorkerBrief, isHandoffContinuation, releaseOf } from '../hooks/lib/knowledge-builtins.mjs';
 import { validateRecord, loadKnowledge, TEXT_MAX } from '../hooks/lib/knowledge-store.mjs';
 import { matchKnowledge, checkExamples, openKnowledge } from '../hooks/lib/knowledge-match.mjs';
 import { gateSatisfied } from '../hooks/lib/rules.mjs';
@@ -50,7 +50,7 @@ test('batched-release record: fires on a second fix-round or landing brief, not 
   assert.equal(hit.enforce, 'remind');
   for (const needle of [/ONE worker/, /fix round and the landing/, /context-overflow handoff/, /No separate lander/]) assert.match(hit.text, needle);
   // a landing brief is the same family
-  assert.ok(matchKnowledge(spawn('ROLE: lander\nLand the release branch.', 'lander'), kn).fires.some((f) => f.id === id));
+  assert.ok(matchKnowledge(spawn('ROLE: lander\nLand release/1.2.3 now.', 'lander'), kn).fires.some((f) => f.id === id));
   // an ordinary leg brief never fires, and is never counted
   assert.ok(!matchKnowledge(spawn(LEG), kn).fires.some((f) => f.id === id));
   assert.equal(noteReleaseWorker('s1', LEG), 0);
@@ -61,14 +61,47 @@ test('batched-release record: fires on a second fix-round or landing brief, not 
 }));
 
 test('gate release-worker-repeat: closed without state, open after one noted brief; classifier is strict', withFx(() => {
-  assert.equal(gateSatisfied('release-worker-repeat', 'g1'), false);
-  assert.equal(gateSatisfied('release-worker-repeat', ''), false);
+  assert.equal(gateSatisfied('release-worker-repeat', 'g1', false, FIRST_FIX), false);
+  assert.equal(gateSatisfied('release-worker-repeat', '', false, FIRST_FIX), false);
   noteReleaseWorker('g1', FIRST_FIX);
-  assert.equal(gateSatisfied('release-worker-repeat', 'g1'), true);
-  assert.equal(gateSatisfied('release-worker-repeat', 'g2'), false);
+  assert.equal(gateSatisfied('release-worker-repeat', 'g1', false, SECOND_FIX), true);
+  assert.equal(gateSatisfied('release-worker-repeat', 'g2', false, SECOND_FIX), false);
   assert.equal(isReleaseWorkerBrief(LEG), false);
   assert.equal(isReleaseWorkerBrief('Please do the fix round and the landing as one worker.'), true);
   assert.equal(noteReleaseWorker('', FIRST_FIX), 0);
+}));
+
+const NEXT_RELEASE = 'TYPE: fix-round\nROLE: writer\nRELEASE: 1.2.4\nFix the review findings of the whole-diff review of release/1.2.4.';
+const CONTINUE = 'TYPE: fix-round\nROLE: writer\nRELEASE: 1.2.3\nContinue the fix round. Your predecessor hit its context limit; read its auto-handoff file first.';
+
+test('release-worker-repeat is keyed by release: same release repeats, a later release and a handoff continuation do not', withFx(async () => {
+  const kn = await openKnowledge({ force: true });
+  const id = 'batched-release-one-worker';
+  const fires = (text, role = 'writer') => matchKnowledge({ channel: 'spawn', text, isSubagent: true, role, sessionId: 'r1' }, kn).fires.some((f) => f.id === id);
+  assert.equal(releaseOf(FIRST_FIX), '1.2.3');
+  assert.equal(releaseOf('Land release/0.31.92 now'), '0.31.92');
+  assert.equal(isHandoffContinuation(CONTINUE), true);
+  assert.equal(isHandoffContinuation(SECOND_FIX), false);
+  // case 1: second worker for the same release fires
+  assert.equal(fires(FIRST_FIX), false);
+  assert.equal(noteReleaseWorker('r1', FIRST_FIX), 1);
+  assert.equal(fires(SECOND_FIX, 'fixer'), true);
+  // case 2: the first worker of a LATER release in the same session does not
+  assert.equal(fires(NEXT_RELEASE), false);
+  assert.equal(noteReleaseWorker('r1', NEXT_RELEASE), 1);
+  // case 3: a handoff continuation is not a second worker, and is not counted
+  assert.equal(fires(CONTINUE), false);
+  assert.equal(noteReleaseWorker('r1', CONTINUE), 0);
+  assert.equal(noteReleaseWorker('r1', CONTINUE), 0);
+  assert.equal(fires(SECOND_FIX, 'fixer'), true, 'the counted state is unchanged by continuations');
+}));
+
+test('release-worker state prunes keys older than seven days', withFx(() => {
+  const old = Date.now() - 8 * 24 * 3600 * 1000;
+  noteReleaseWorker('p1', FIRST_FIX, old);
+  assert.equal(noteReleaseWorker('p2', FIRST_FIX), 1);
+  assert.equal(gateSatisfied('release-worker-repeat', 'p1', false, SECOND_FIX), false, 'the stale key was pruned by the later write');
+  assert.equal(gateSatisfied('release-worker-repeat', 'p2', false, SECOND_FIX), true);
 }));
 
 test('kill guard denies image-name kills and passes PID kills', () => {
