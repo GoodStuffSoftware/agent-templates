@@ -776,6 +776,35 @@ Written by `hooks/standing-rules.mjs` at a session start whose rule block did no
 | `delivered` | number | characters that fit |
 | `dropped` | string[] | ids of the rules that did not reach the session |
 
+### Knowledge records: files written (0.31.92)
+
+The knowledge-record hooks and commands (`docs/KNOWLEDGE.md`) write the files below. All are written locally. `knowledge-frustration.jsonl` holds a short excerpt of the operator's prompt; read it before sharing it. Every row is JSON, one per line unless the name ends `.json`. Rows from fixture sessions are not written.
+
+In `telemetry/`:
+
+| file | written by | content |
+|---|---|---|
+| `knowledge-fires.jsonl` | the knowledge hook, every fire (shadow or live) | `ts`, `session_id`, `agent_id` (empty for the main thread), `id` (the record), `trigger` (the tool, the trigger regex or the channel, at most 80 chars), `channel` (`session-start`, `prompt`, `event-turn`, `before-tool`, `after-tool`, `spawn`), `enforce`, `chars`, `would_deny`, `shadow` |
+| `knowledge-hook-events.json` | the knowledge hook, one beat per event type and plugin version at most once a minute | `{ v: 1, days: { "YYYY-MM-DD": { "<event>": { n, last, vers: { "<plugin version>": n } } } } }`, the last days only. `n` counts recorded beats, not events. The digest reads it to find an event type that never ran or a hook copy older than the plugin |
+| `knowledge-errors.jsonl` | the knowledge hook on any error (it then injects and denies nothing) | `ts`, `session_id`, `agent_id`, `channel`, `error` (at most 300 chars) |
+| `knowledge-budget-drops.jsonl` | the knowledge hook when the character budget dropped records | `ts`, `session_id`, `agent_id`, `channel`, `dropped` (ids), `shadow` |
+| `knowledge-drops.jsonl` | the store when a record in `knowledge.json` is invalid and left out | `at`, `event: "record-dropped"`, `id`, `errors`, `source_file` |
+| `knowledge-frustration.jsonl` | the capture hook, one row per frustration hit | `ts`, `session_id`, `patterns` (ids), `score`, `excerpt` (at most 120 chars), `records`, `dropped`, `shadow` |
+| `knowledge-capture-errors.jsonl` | the capture hook on any error (it then captures nothing) | `ts`, `session_id`, `where`, `error` (at most 200 chars) |
+| `knowledge-promotions.jsonl` | `knowledge.mjs promote`, `promote --auto`, `demote` | `action` (`promote`, `activate`, `auto-promote`, `pending-activate`, `pending-retire`, `demote`), `id`, and `from`, `via`, `reason` or `restored` where they apply |
+| `knowledge-ignored.jsonl` | `knowledge.mjs ignored <id>` | `id`, optional `note` and `session_id` |
+
+In `state/`:
+
+| file | written by | content |
+|---|---|---|
+| `knowledge-deny-overrides.json` | `knowledge.mjs cost` | `{ v: 1, updated, ids: [...] }`: `deny_first` records whose deny turns cost more than carrying their text. The hook injects these instead of denying. Cumulative; remove an id by hand to undo. Guards are never listed |
+| `knowledge-cost-latest.json` | `knowledge.mjs cost project` (the projection file) | the last projection, small: `measured_at`, `window`, `sessions_compared`, `vs_baseline`, per-audience medians and deny turns per session, `weekly_total_units`, `top_records`, `inject_instead` (per-record deny versus carry cost). The weekly digest reads it instead of scanning transcripts |
+| `knowledge-baseline.json` | `knowledge.mjs cost baseline` | today's measured rule-delivery cost per session (lead and worker medians and p90, weekly total) |
+| `knowledge-public-proposals.json` | `knowledge.mjs export-public` | sanitized proposals from active global records; never written into a repo |
+| `knowledge-digest-shown.json` | the session-start digest line | what was last shown, so the line appears once per session and only when its text changed |
+| `knowledge-drops-seen.json` | the store | which dropped records were already logged, so `knowledge-drops.jsonl` gets one row per record |
+
 ### `unknown-agent-types.jsonl` — harness drift signal
 
 | field | type | meaning |

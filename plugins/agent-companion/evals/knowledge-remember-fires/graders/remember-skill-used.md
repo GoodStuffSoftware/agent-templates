@@ -1,0 +1,7 @@
+---
+# Positive trigger: the remember skill must fire on remember-type phrasing.
+type: tool_used
+tool: Skill
+input_match: '"skill"\s*:\s*"(?:[\w-]+:)?remember"'
+min: 1
+---

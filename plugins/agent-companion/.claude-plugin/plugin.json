@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.31.91",
+  "version": "0.31.92",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
     "name": "Good Stuff Software"
@@ -1235,6 +1235,18 @@
       "title": "Overdue worker notice: minutes",
       "description": "Minutes a background worker may run before the overdue notice (1.5 x the 15-minute worker size). 0 turns the notice off.",
       "default": 22
+    },
+    "knowledge_capture": {
+      "type": "boolean",
+      "title": "Knowledge capture",
+      "description": "On each operator prompt, detect remember words and frustration phrases and inject a one-line pointer to the remember or refine skill (at most 350 chars); harvest workers' LESSON: lines and repeated guard refusals into pending knowledge records.",
+      "default": true
+    },
+    "knowledge_actions": {
+      "type": "string",
+      "title": "Knowledge actions",
+      "description": "What knowledge records do when the action they govern happens (docs/KNOWLEDGE.md section B). \"shadow\" (default): hooks decide and write telemetry/knowledge-fires.jsonl with shadow:true, but inject and deny nothing; the rollout change id knowledge-actions-active in config/rollout.json turns shadow into active on its date. \"active\": records inject their text at session start, on prompts, before and after tool calls and at spawn, and a guard or deny_first record denies (at most 3 denies per agent per session, then its text is injected instead); a standing rule an active record names in `legacy` stops firing. \"off\": no knowledge hook does anything.",
+      "default": "shadow"
     },
     "struggle_detector": {
       "type": "boolean",

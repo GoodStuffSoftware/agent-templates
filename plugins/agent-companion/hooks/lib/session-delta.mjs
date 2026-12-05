@@ -9,6 +9,7 @@ import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { claudeDir, stateDir, writeJsonAtomic, readJson } from './context.mjs';
 import { readRules, rulesPath } from './rules.mjs';
+import { legacySuppressed, activeKnowledgeTexts } from './knowledge-hook-mode.mjs';
 import { isCrossSessionMessage, mentionsCrossSessionTag } from './cross-session.mjs';
 
 export const NOTE_CAP = 2000;
@@ -89,8 +90,9 @@ export function currentRules() {
     }
   } catch { /* no file: built-ins only */ }
   try {
+    const replaced = legacySuppressed(); // active mode: a rule an active knowledge record replaces is not listed
     for (const r of readRules().rules) {
-      if (!r.enabled || r.scope !== 'session-start') continue;
+      if (!r.enabled || r.scope !== 'session-start' || replaced.has(r.id)) continue;
       if (r.audience !== 'lead' && r.audience !== 'all') continue;
       out[r.id] = { h: h8(r.then), then: r.then, added: added[r.id] || null };
     }
@@ -106,7 +108,9 @@ export function takeSnapshot(p, now = Date.now()) {
     const s = readFileState(f);
     if (s) files[f.key] = { m: s.m, h: s.h };
   }
-  return { v: 1, t0: now, rules, files, delivered: [], lastScan: 0 };
+  const know = {};
+  for (const [id, text] of Object.entries(activeKnowledgeTexts())) know[id] = h8(text);
+  return { v: 1, t0: now, rules, files, know, delivered: [], lastScan: 0 };
 }
 
 // First timestamp in a transcript, for a session that has no snapshot.
@@ -240,6 +244,17 @@ export function diffSession(p, st, { now = Date.now() } = {}) {
     if (next.rules[id] !== r.h) { next.rules[id] = r.h; changed = true; }
   }
 
+  // 1b. knowledge records (active mode): ids only, never the text. A snapshot without `know` (taken before the mode was
+  // active, or by an older version) has no baseline, so nothing is reported rather than every record.
+  const knowNow = {};
+  for (const [id, text] of Object.entries(activeKnowledgeTexts())) knowNow[id] = h8(text);
+  const knowChanged = [];
+  if (st && st.know && typeof st.know === 'object') {
+    for (const [id, h] of Object.entries(knowNow)) if (st.know[id] !== h) knowChanged.push(id);
+    for (const id of Object.keys(st.know)) if (!(id in knowNow)) knowChanged.push(id);
+    if (knowChanged.length) { next.know = knowNow; changed = true; }
+  }
+
   // 2. memory index lines and 3. CLAUDE.md lines
   for (const f of [...memoryFiles(p), ...claudeMdFiles(p)]) {
     let m;
@@ -326,6 +341,8 @@ export function diffSession(p, st, { now = Date.now() } = {}) {
     for (const r of picked) { next.rules[r.id] = r.h; changed = true; }
     parts.unshift(`${first}${picked.length ? `\n${picked.map(lineOf).join('\n')}` : ''}${tail}`);
   }
+
+  if (knowChanged.length) parts.push(`Knowledge records changed: ${knowChanged.slice(0, 8).join(', ')}${knowChanged.length > 8 ? `, +${knowChanged.length - 8} more` : ''}; /ac knowledge show <id>`);
 
   let note = '';
   if (parts.length) {

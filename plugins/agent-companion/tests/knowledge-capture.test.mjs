@@ -1,0 +1,194 @@
+// Knowledge capture (hooks/knowledge-capture.mjs, hooks/lib/knowledge-capture.mjs). Every prompt is synthetic.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { makeFixture, runHook } from './helpers.mjs';
+import {
+  detectRemember, scoreFrustration, promptCapture, extractLessons, harvestLessons, repeatedRefusals, guardRefusalCapture,
+  REFINE_TEXT, REMEMBER_TEXT, FRUSTRATION_MAX, REMEMBER_MAX,
+} from '../hooks/lib/knowledge-capture.mjs';
+import { knowledgePath, readKnowledgeFile } from '../hooks/lib/knowledge-store.mjs';
+
+process.env.CLAUDE_PLUGIN_OPTION_KNOWLEDGE_ACTIONS = 'active'; // the capture hook delivers in active mode only (the shadow and off cases live in knowledge-hook.test.mjs)
+const HOOK = 'hooks/knowledge-capture.mjs';
+const live = () => (readKnowledgeFile(knowledgePath()).doc?.records || []);
+const rows = (f) => { const p = join(process.env.AGENT_COMPANION_STATE_DIR, 'telemetry', f); return existsSync(p) ? readFileSync(p, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []; };
+
+test('budgets: fixed texts fit their caps', () => {
+  assert.ok(REMEMBER_TEXT.length <= REMEMBER_MAX);
+  assert.ok(REFINE_TEXT.length <= FRUSTRATION_MAX - 21);
+});
+
+test('remember: each phrase family fires', () => {
+  const cases = {
+    remember: 'Please remember that releases go out on Fridays.',
+    'from-now-on': 'From now on run the tests first.',
+    'make-rule': 'Make that a rule.',
+    'dont-forget': "Don't forget to bump the version.",
+    'note-that': 'Note that the cache is shared.',
+    'always-never': 'Always use the queue for builds.',
+    'every-agent': 'Every agent must report in one line.',
+  };
+  for (const [id, t] of Object.entries(cases)) assert.ok(detectRemember(t).includes(id), `${id}: ${t}`);
+  assert.ok(detectRemember('Never push to main. Thanks').includes('always-never'));
+});
+
+test('remember: unrelated, quoted and code text do not fire', () => {
+  for (const t of [
+    'Please fix the failing test.', 'What is the weather in the config?', 'I remember the old layout.',
+    'Show me the diff.', 'The build always passes locally.', 'You can note this in the changelog.',
+    'He said "remember that I asked" yesterday',
+    '```\n# remember that x\nfrom now on\n```', 'run `remember that` in the shell',
+    '> from now on quoted reply\nplease fix it', '', '   ',
+  ]) assert.deepEqual(detectRemember(t), [], t);
+});
+
+const POSITIVE = [
+  'I told you not to touch that file.', 'I already said to use the queue.', 'How many times do I have to say this?',
+  "I've already asked for a short answer.", 'Why are you ignoring the rules?', 'Why did you edit the config?',
+  "Why didn't you run the tests?", 'Why are the rules being ignored?', 'Why does this keep happening?',
+  'No, I said the other folder.', "That's not what I asked.", 'I never agreed to that.', "I didn't ask for a rewrite.",
+  'This is madness.', 'It is ridiculous that this fails.', 'You are flooding my screen.', 'That is unacceptable.',
+  'USE THE EXISTING HELPER please', 'DO NOT TOUCH THAT', 'It broke again!!', 'What is going on ??',
+  'I told you twice, do it again',
+];
+const NEGATIVE = [
+  'Run it again please.', 'Try again after the build.', 'Why does X work this way?', 'Why does the cache help here?',
+  'No rush, whenever you can.', 'Please add a test.', 'What changed in the last commit?', 'I said hello to the team.',
+  'Can you check the logs once more?', 'Why is the sky blue?', 'No problem, go ahead.', 'Great, thanks!',
+  'Run the CI API URL check', 'Please explain how the hook works.', 'I told the team about the release.',
+  'Let us flood-test the endpoint later.', 'That is not yet implemented.', 'Is this ridiculous? Not at all.'.replace('ridiculous', 'fast'),
+  'Do you recall why it did that?', 'Rename the file and commit.', 'The again keyword is in the docs.',
+  'Quote: "I told you so" is a common phrase', '```\nwhy did you\nI told you\n```', 'Use `!!x` to coerce to boolean.',
+];
+
+test('frustration: >= 20 positive prompts fire, with a pattern id', () => {
+  assert.ok(POSITIVE.length >= 20);
+  for (const t of POSITIVE) { const r = scoreFrustration(t); assert.ok(r.fired && r.patterns.length > 0, t); }
+});
+
+test('frustration: >= 20 negative prompts do not fire', () => {
+  assert.ok(NEGATIVE.length >= 20);
+  for (const t of NEGATIVE) assert.equal(scoreFrustration(t).fired, false, t);
+});
+
+test('frustration: each family fires on its own', () => {
+  const fam = (t) => scoreFrustration(t).patterns[0];
+  assert.equal(fam('I told you already'), 'repeat');
+  assert.equal(fam('Why did you do that?'), 'blame');
+  assert.equal(fam("That's not what I asked."), 'negation');
+  assert.equal(fam('This is ridiculous'), 'escalation');
+  assert.equal(fam('STOP DOING THAT NOW'), 'caps');
+  assert.equal(fam('really ??'), 'punct');
+});
+
+test('promptCapture: injects the refine line within 350 chars and writes one telemetry row', async () => {
+  const fx = makeFixture();
+  try {
+    const out = await promptCapture({ session_id: 's1', prompt: `I told you to stop. ${'x'.repeat(300)}` });
+    assert.ok(out.includes('refine') && out.length <= FRUSTRATION_MAX);
+    const r = rows('knowledge-frustration.jsonl');
+    assert.equal(r.length, 1);
+    assert.deepEqual(r[0].patterns, ['repeat']);
+    assert.ok(r[0].excerpt.length <= 120 && r[0].session_id === 's1');
+    assert.equal(await promptCapture({ session_id: 's1', prompt: 'Please add a test.' }), '');
+    assert.equal(rows('knowledge-frustration.jsonl').length, 1);
+    const both = await promptCapture({ session_id: 's1', prompt: 'From now on, why did you skip it?' });
+    assert.ok(both.includes('remember') && both.includes('refine'));
+  } finally { fx.cleanup(); }
+});
+
+test('promptCapture: a frustration record is injected within the cap', async () => {
+  const fx = makeFixture();
+  try {
+    mkdirSync(dirname(knowledgePath()), { recursive: true });
+    writeFileSync(knowledgePath(), JSON.stringify({ version: 1, records: [{ id: 'calm-down', kind: 'rule', text: 'Slow down and re-read the brief.', scope: { level: 'global' }, enforce: 'inform', status: 'active', triggers: [{ on: 'frustration' }], source: { by: 'operator', at: '2026-12-01T00:00:00Z' } }] }));
+    const out = await promptCapture({ session_id: 's2', prompt: 'How many times must I repeat this' });
+    assert.ok(out.includes('Slow down') && out.length <= FRUSTRATION_MAX);
+    assert.deepEqual(rows('knowledge-frustration.jsonl')[0].records, ['calm-down']);
+  } finally { fx.cleanup(); }
+});
+
+test('hook entry: main thread gets output, a subagent and a task notification do not, a broken payload is silent', () => {
+  const fx = makeFixture();
+  try {
+    const main = runHook(HOOK, { session_id: 's3', prompt: 'Remember that the queue is mandatory.' }, { args: ['--event', 'prompt'] });
+    assert.equal(main.status, 0);
+    assert.ok(main.json.hookSpecificOutput.additionalContext.includes('remember'));
+    assert.equal(runHook(HOOK, { session_id: 's3', agent_id: 'a1', prompt: 'Remember that x' }, { args: ['--event', 'prompt'] }).stdout.trim(), '');
+    assert.equal(runHook(HOOK, { session_id: 's3', prompt: '<task-notification>Remember that x</task-notification>' }, { args: ['--event', 'prompt'] }).stdout.trim(), '');
+    assert.equal(runHook(HOOK, undefined, { args: ['--event', 'prompt'] }).status, 0);
+    assert.equal(runHook(HOOK, { session_id: 's3', prompt: 'hi' }, { args: ['--event', 'nope'] }).stdout.trim(), '');
+  } finally { fx.cleanup(); }
+});
+
+test('LESSON: lines are extracted and harvested into one pending record; a repeat updates it', () => {
+  const fx = makeFixture();
+  try {
+    assert.deepEqual(extractLessons('STATUS: done\nLESSON: always run the lint step before the push\nnot LESSON: x'), ['always run the lint step before the push']);
+    assert.deepEqual(extractLessons('no lesson here'), []);
+    const p = { session_id: 's4', last_assistant_message: 'done.\nLESSON: run the lint step before the push to catch style errors early' };
+    const a = harvestLessons(p);
+    assert.equal(a[0].action, 'added');
+    const recs = live();
+    assert.equal(recs.length, 1);
+    assert.equal(recs[0].status, 'pending');
+    assert.equal(recs[0].kind, 'lesson');
+    assert.equal(recs[0].source.by, 'agent');
+    const b = harvestLessons({ ...p, session_id: 's5' });
+    assert.equal(b[0].action, 'updated');
+    assert.equal(live().length, 1);
+    assert.equal(harvestLessons({ session_id: 's4', last_assistant_message: 'nothing' }).length, 0);
+  } finally { fx.cleanup(); }
+});
+
+test('hook entry stop: harvests LESSON through the real process', () => {
+  const fx = makeFixture();
+  try {
+    const r = runHook(HOOK, { session_id: 's6', agent_id: 'w1', agent_type: 'general-purpose', last_assistant_message: 'LESSON: check the lock file before editing shared state' }, { args: ['--event', 'stop'] });
+    assert.equal(r.status, 0);
+    assert.equal(live().length, 1);
+  } finally { fx.cleanup(); }
+});
+
+test('a broken knowledge file captures nothing, leaves the file untouched and writes an error row', () => {
+  const fx = makeFixture();
+  try {
+    mkdirSync(dirname(knowledgePath()), { recursive: true });
+    writeFileSync(knowledgePath(), '{ not json');
+    assert.deepEqual(harvestLessons({ session_id: 's7', last_assistant_message: 'LESSON: this must not be written anywhere' }), []);
+    assert.equal(readFileSync(knowledgePath(), 'utf8'), '{ not json');
+    assert.equal(rows('knowledge-capture-errors.jsonl').length, 1);
+  } finally { fx.cleanup(); }
+});
+
+const NOW = Date.parse('2026-12-05T12:00:00Z');
+const denial = (agent, days, guard = 'scope-tripwire') => ({ at: new Date(NOW - days * 86400000).toISOString(), guard, agent_type: agent, outcome: 'deny' });
+
+test('repeatedRefusals: >= 3 in 7 days per guard and agent type', () => {
+  const r = repeatedRefusals([denial('writer', 1), denial('writer', 2), denial('writer', 6), denial('lookup', 1), denial('lookup', 2), denial('writer', 9), { ...denial('lookup', 1), outcome: 'warn' }], { now: NOW });
+  assert.deepEqual(r, [{ guard: 'scope-tripwire', agentType: 'writer', n: 3 }]);
+});
+
+test('guardRefusalCapture: one pending proposal, a later pass updates it, throttled to once per hour', () => {
+  const fx = makeFixture();
+  try {
+    const file = join(process.env.AGENT_COMPANION_STATE_DIR, 'telemetry', 'denials.jsonl');
+    mkdirSync(dirname(file), { recursive: true });
+    const write = (n) => writeFileSync(file, Array.from({ length: n }, (_, i) => JSON.stringify(denial('writer', i % 5))).join('\n') + '\n');
+    write(2);
+    assert.deepEqual(guardRefusalCapture({ now: new Date(NOW), file }), []);
+    write(3);
+    assert.deepEqual(guardRefusalCapture({ now: new Date(NOW), file }), [], 'throttled right after a pass');
+    const a = guardRefusalCapture({ now: new Date(NOW + 2 * 3600000), file });
+    assert.equal(a[0].action, 'added');
+    write(5);
+    const b = guardRefusalCapture({ now: new Date(NOW + 4 * 3600000), file });
+    assert.equal(b[0].action, 'updated');
+    const recs = live();
+    assert.equal(recs.length, 1);
+    assert.equal(recs[0].status, 'pending');
+    assert.match(recs[0].id, /^guard-refusals-scope-tripwire-writer$/);
+  } finally { fx.cleanup(); }
+});

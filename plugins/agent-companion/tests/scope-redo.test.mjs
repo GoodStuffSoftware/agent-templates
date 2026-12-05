@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { makeFixture, runHook, decisionOf, readJsonl } from './helpers.mjs';
 import { briefSketch, sketchSimilarity, briefBody, firstUserText } from '../hooks/lib/brief-match.mjs';
 import { redoNote, REDO_NOTE } from '../hooks/lib/redo-alert.mjs';
-import { LOOKUP_DENY_REASON, WRITER_DENY_REASON } from '../hooks/lib/scope-tripwire.mjs';
+import { LOOKUP_DENY_REASON, WRITER_DENY_REASON, isNamedOrExempt } from '../hooks/lib/scope-tripwire.mjs';
 
 // --- Fixtures -------------------------------------------------------------------------
 
@@ -81,6 +81,61 @@ test('tripwire: never counted - a file the brief names, the detail and handoff f
     writeFile(dir, 'a5', WRITER_BRIEF, join(dir, 'scripts', 'extra-b.mjs'));
     writeFile(dir, 'a5', WRITER_BRIEF, join(dir, 'scripts', 'extra-c.mjs'));
     assert.equal(decisionOf(writeFile(dir, 'a5', WRITER_BRIEF, join(dir, 'scripts', 'extra-d.mjs')).json), 'deny');
+  } finally { cleanup(); }
+});
+
+test('tripwire: a brief path written as a glob or <placeholder> names the files it covers', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const brief = `${LOOKUP_BRIEF}\nTests go in \`tests/knowledge-replay*.test.mjs\`; commands in scripts/lib/knowledge-cmds/<your commands>.mjs. Also docs/**/*.md.`;
+    const verdict = (id, fp) => decisionOf(writeFile(dir, id, brief, join(dir, ...fp.split('/'))).json);
+    assert.equal(verdict('g1', 'tests/knowledge-replay.test.mjs'), null);
+    assert.equal(verdict('g2', 'tests/knowledge-replay-extra.test.mjs'), null);
+    assert.equal(verdict('g3', 'scripts/lib/knowledge-cmds/lint.mjs'), null);
+    assert.equal(verdict('g4', 'docs/a/b/c.md'), null);
+    // Outside the pattern's directory, or without the written extension, still counts.
+    assert.equal(verdict('g5', 'other/knowledge-replay.test.mjs'), 'deny');
+    assert.equal(verdict('g6', 'scripts/lib/other/lint.mjs'), 'deny');
+    assert.equal(verdict('g7', 'scripts/lib/knowledge-cmds/lint.txt'), 'deny');
+    assert.equal(verdict('g8', 'scripts/lib/knowledge-cmds/sub/lint.mjs'), 'deny');
+    // A bare * or ** names nothing.
+    const bare = `${LOOKUP_BRIEF}\nTouch * and ** and \`*\` only.`;
+    assert.equal(decisionOf(writeFile(dir, 'g9', bare, join(dir, 'scripts', 'x.mjs')).json), 'deny');
+  } finally { cleanup(); }
+});
+
+test('tripwire: bold words and prose are never patterns; patterns are anchored to the working directory or repo root', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const d = dir.replace(/\\/g, '/');
+    const ex = (brief, rel, cwd = dir) => isNamedOrExempt(join(cwd, ...rel.split('/')), cwd, brief);
+    // g10: markdown bold is emphasis, not a wildcard
+    assert.equal(ex('**Note** write only out/result.txt', 'src/notes/x.mjs'), false);
+    assert.equal(ex('**src** is off limits', 'src/a.mjs'), false);
+    assert.equal(ex('**Check 8, scope-tripwire.** the helper', 'lib/scope-tripwire.new.mjs'), false);
+    assert.equal(ex('see **check** and *emphasis* here', 'tools/pre-check.mjs'), false);
+    // g11: prose with a star and no separator or extension
+    assert.equal(ex('the 2*3 grid', 'src/2x3'), false);
+    // g12: a relative pattern is not a suffix match: same name in another directory or outside the repo is not named
+    assert.equal(ex('Tests in tests/*.test.mjs', 'tests/a.test.mjs'), true);
+    assert.equal(ex('Tests in tests/*.test.mjs', 'vendor/pkg/tests/a.test.mjs'), false);
+    assert.equal(isNamedOrExempt('C:/other/tests/a.test.mjs', dir, 'Tests in tests/*.test.mjs'), false);
+    // g13: no separator: "*.mjs" and "<name>.mjs" cover the top level only; a stem with a literal covers any depth below cwd
+    assert.equal(ex('do not touch any *.mjs', 'z.mjs'), true);
+    assert.equal(ex('do not touch any *.mjs', 'a/b/c/z.mjs'), false);
+    assert.equal(ex('files named <name>.mjs', 'a/b/c/z.mjs'), false);
+    assert.equal(ex('files named replay-*.test.mjs', 'tests/replay-x.test.mjs'), true);
+    assert.equal(ex('files named replay-*.test.mjs', '../elsewhere/replay-x.test.mjs'), false);
+    // g14: an absolute pattern covers its own directory only
+    assert.equal(isNamedOrExempt(`${d}/out/a.md`, dir, `write ${d}/out/*.md`), true);
+    assert.equal(isNamedOrExempt(`${d}/out/sub/a.md`, dir, `write ${d}/out/*.md`), false);
+    assert.equal(isNamedOrExempt(`${d}/other/a.md`, dir, `write ${d}/out/*.md`), false);
+    // g15: from a subdirectory, a repo-root-relative pattern still names the file
+    mkdirSync(join(dir, '.git'), { recursive: true });
+    mkdirSync(join(dir, 'pkg'), { recursive: true });
+    assert.equal(isNamedOrExempt(join(dir, 'docs', 'a', 'b.md'), join(dir, 'pkg'), 'write docs/**/*.md'), true);
+    assert.equal(isNamedOrExempt(join(dir, 'pkg', 'docs', 'b.md'), join(dir, 'pkg'), 'write docs/**/*.md'), true);
+    assert.equal(isNamedOrExempt(join(dir, 'x', 'docs', 'b.md'), join(dir, 'pkg'), 'write docs/**/*.md'), false);
   } finally { cleanup(); }
 });
 

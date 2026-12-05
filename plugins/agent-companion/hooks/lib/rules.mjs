@@ -49,6 +49,8 @@ import { fileURLToPath } from 'node:url';
 import { modeFrom, parentOf, DEFAULT_MODE, STANDING_RULE_TEXT } from './coordinator-gate.mjs';
 import { configDir, opt, stateFile, readJson, rolloutActive, writeTextAtomic } from './context.mjs';
 import { cloudRunnersRegistered } from './cloud-runners.mjs';
+import { legacySuppressed } from './knowledge-hook-mode.mjs';
+import { releaseWorkerRepeat } from './knowledge-builtins.mjs';
 
 export const RULES_VERSION = 1;
 export const SCOPES = ['user-prompt', 'always', 'session-start', 'spawn', 'event-turn'];
@@ -676,7 +678,7 @@ export function removeRuleEntry(id) {
 // (old file, a session that never fired) reads as 0. No sessionId at all
 // (CLI usage with no live session) resolves to NOT satisfied — a drift rule
 // must never claim to be active when there is no session to have drifted.
-function gateSatisfied(gate, sessionId, assumeChild = false) {
+export function gateSatisfied(gate, sessionId, assumeChild = false, text = '') {
   if (!gate) return true;
 
   if (gate === 'brevity') {
@@ -724,6 +726,10 @@ function gateSatisfied(gate, sessionId, assumeChild = false) {
       return false;
     }
   }
+
+  // gate:'release-worker-repeat' holds once an EARLIER fix-round or landing brief of this session was counted
+  // (knowledge-builtins.mjs noteReleaseWorker, called by the spawn hook after it matched). Missing state reads as "no".
+  if (gate === 'release-worker-repeat') return releaseWorkerRepeat(sessionId, text);
 
   // An unrecognised gate name is an authoring mistake, not a green light —
   // silence (excluded) is the safer default for a feature whose purpose is
@@ -908,10 +914,12 @@ export function markEventTurnTold(rules, sessionId, delivered) {
 export function matchRules({ scope, text, sessionId, subagent = false, assumeChild = false } = {}) {
   if (scope === 'event-turn' && (subagent || !isEventTurn(text))) return [];
   const { rules } = readRules();
+  const replaced = legacySuppressed(); // standing rules an active knowledge record names in `legacy` (active mode only)
   const subject = scope === 'user-prompt' ? userOwnText(text) : String(text ?? '');
   return rules.map(effectiveRule).filter((r) => {
     if (!r.enabled) return false;
     if (r.scope !== scope) return false;
+    if (replaced.has(r.id)) return false;
     // A worker cannot act on an orchestration rule (it cannot spawn, ask the
     // operator, or arm a wake), so a rule marked audience 'lead' stays out of a
     // subagent's session start. Unmarked rules, the operator's own included,
