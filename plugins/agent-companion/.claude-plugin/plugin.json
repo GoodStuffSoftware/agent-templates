@@ -1236,6 +1236,12 @@
       "description": "Minutes a background worker may run before the overdue notice (1.5 x the 15-minute worker size). 0 turns the notice off.",
       "default": 22
     },
+    "knowledge_capture": {
+      "type": "boolean",
+      "title": "Knowledge capture",
+      "description": "On each operator prompt, detect remember words and frustration phrases and inject a one-line pointer to the remember or refine skill (at most 350 chars); harvest workers' LESSON: lines and repeated guard refusals into pending knowledge records.",
+      "default": true
+    },
     "struggle_detector": {
       "type": "boolean",
       "title": "Struggle detector",

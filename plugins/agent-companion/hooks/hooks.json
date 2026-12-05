@@ -475,6 +475,20 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/knowledge-capture.mjs",
+              "--event",
+              "prompt"
+            ],
+            "timeout": 5
+          }
+        ]
       }
     ],
     "SubagentStart": [
@@ -621,6 +635,20 @@
               "${CLAUDE_PLUGIN_ROOT}/hooks/advisory-b.mjs",
               "--event",
               "worker-stop"
+            ],
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/knowledge-capture.mjs",
+              "--event",
+              "stop"
             ],
             "timeout": 5
           }
