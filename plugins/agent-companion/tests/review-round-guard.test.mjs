@@ -220,7 +220,7 @@ test('0.31.91: a denied review spawn writes a spawns.jsonl row, so telemetry and
   } finally { h.cleanup(); }
 });
 
-test('0.31.91: a denied second review by the lead second review (lead-second-review) writes the same spawns.jsonl row, with no change_key', () => {
+test('0.31.91: lead caller: denied second review (lead-second-review) writes the same spawns.jsonl row, with no change_key', () => {
   const h = harness();
   try {
     assert.equal(h.lead(REVIEW('release/0.31.91')).decision, 'proceed');
