@@ -1852,14 +1852,21 @@ test('0.31.84 flag commands: only a node call of release-watch.mjs with dismiss,
 
 test('0.31.91 hold scope: a subagent changing release_watch_hold_scope is denied like clearing a hold; the lead and other options are not', () => {
   for (const c of ['node scripts/settings.mjs set release_watch_hold_scope all', 'node "C:/p q/scripts/settings.mjs" unset release_watch_hold_scope', "node 'scripts/settings.mjs' set 'release_watch_hold_scope' releases"]) assert.equal(S.isHoldScopeCommand(c), true, c);
-  for (const c of ['node scripts/settings.mjs get release_watch_hold_scope', 'node scripts/settings.mjs set release_watch_hold_minutes 0', 'echo settings.mjs set release_watch_hold_scope all', '', undefined]) assert.equal(S.isHoldScopeCommand(c), false, String(c));
+  for (const c of ['node scripts/settings.mjs get release_watch_hold_scope', 'node scripts/settings.mjs set release_watch_alpha 0.05', 'echo settings.mjs set release_watch_hold_scope all', '', undefined]) assert.equal(S.isHoldScopeCommand(c), false, String(c));
   const run = (command, sub, tool = 'Bash') => { const r = hook('bash-read.mjs', { session_id: 's1', cwd: tmp, hook_event_name: 'PreToolUse', tool_name: tool, tool_input: { command }, ...(sub ? { agent_id: 'a1', agent_type: 'x' } : {}) }); return r.stdout.trim() ? JSON.parse(r.stdout).hookSpecificOutput : {}; };
   const cmd = 'node scripts/settings.mjs set release_watch_hold_scope all';
   const d = run(cmd, true);
   assert.equal(d.permissionDecision, 'deny'); assert.match(d.permissionDecisionReason, /operator's to change/);
   assert.equal(run(cmd, true, 'PowerShell').permissionDecision, 'deny');
   assert.equal(run(cmd, false).permissionDecision, undefined, 'lead');
-  assert.notEqual(run('node scripts/settings.mjs set release_watch_hold_minutes 0', true).permissionDecision, 'deny');
+  // 0.31.91 fix round: every option that cancels or weakens a hold is guarded, not only the scope; `release_watch` (the changelog scout) and measuring options are not hold controls
+  for (const o of ['release_watch_hold_minutes', 'release_watch_hold_min_events', 'release_watch_hold_min_n', 'release_watch_hold_scope']) {
+    const c = `node scripts/settings.mjs set ${o} 0`;
+    assert.equal(run(c, true).permissionDecision, 'deny', o); assert.equal(run(`node scripts/settings.mjs unset ${o}`, true).permissionDecision, 'deny', `unset ${o}`);
+    assert.equal(run(c, false).permissionDecision, undefined, `lead ${o}`);
+    assert.equal(S.isHoldScopeCommand(c), true, o);
+  }
+  for (const c of ['node scripts/settings.mjs set release_watch off', 'node scripts/settings.mjs set release_watch_alpha 0.05', 'node scripts/settings.mjs get release_watch_hold_minutes']) assert.notEqual(run(c, true).permissionDecision, 'deny', c);
 });
 
 test('0.31.84 flag commands: a subagent running dismiss, verdict, clear or reopen is denied, the lead and a read-only command are not, and the flag is untouched', () => {

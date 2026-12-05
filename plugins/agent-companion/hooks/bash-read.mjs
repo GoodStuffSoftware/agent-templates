@@ -10,7 +10,9 @@
 //   - the first read of a file over 400 lines                                   -> allow, with a compact outline as additionalContext
 // A denial names the equivalent Read call (file_path, offset, limit); the identical command, repeated, runs (dedupe's escape hatch).
 //
-// Also (0.31.84): a subagent's `node release-watch.mjs dismiss|verdict|clear|reopen` is denied (lead-only flag commands; see isFlagCommand).
+// Also two denies that are not reads, both for a subagent only (the main thread is untouched):
+//   - (0.31.84) `node release-watch.mjs dismiss|verdict|clear|reopen` (lead-only flag commands; see isFlagCommand).
+//   - (0.31.91) `node settings.mjs set|unset` of a hold option: release_watch_hold_scope, _minutes, _min_events, _min_n (see isHoldScopeCommand).
 //
 // Untouched: the main thread (payloads from a subagent carry agent_id), a command that is not a plain read of one file (a search piped
 // into grep, a list of commands, a redirect, a glob, several files), binary files, files outside the agent's cwd and repository, logs
@@ -41,13 +43,14 @@ if (p && p.agent_id && (p.tool_name === 'Bash' || p.tool_name === 'PowerShell') 
   } catch { /* fails open */ }
 }
 
-// The hold scope option (release_watch_hold_scope) is the operator's to change (0.31.91): a subagent's settings.mjs set|unset of it is denied like the flag commands above.
-if (p && p.agent_id && (p.tool_name === 'Bash' || p.tool_name === 'PowerShell') && command.includes('release_watch_hold_scope')) {
+// The options that cancel or weaken a hold (release_watch_hold_scope, _minutes, _min_events, _min_n) are the operator's to change (0.31.91): a subagent's settings.mjs
+// set|unset of any of them is denied like the flag commands above.
+if (p && p.agent_id && (p.tool_name === 'Bash' || p.tool_name === 'PowerShell') && command.includes('release_watch_hold_')) {
   try {
     const { isHoldScopeCommand } = await import('./lib/release-watch-state.mjs');
     if (isHoldScopeCommand(command)) {
       const ctx = await import('./lib/context.mjs');
-      ctx.deny('The release hold scope (release_watch_hold_scope) is the operator\'s to change, like clearing a hold: only the operator\'s own words do it. Tell the lead what you would change and why instead of running settings.mjs.');
+      ctx.deny('The release hold options (release_watch_hold_scope, _minutes, _min_events, _min_n) are the operator\'s to change, like clearing a hold: only the operator\'s own words do it. Tell the lead what you would change and why instead of running settings.mjs.');
     }
   } catch { /* fails open */ }
 }
