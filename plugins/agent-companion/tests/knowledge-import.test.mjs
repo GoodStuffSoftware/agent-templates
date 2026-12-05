@@ -61,7 +61,7 @@ test('--apply imports with legacy links; a second run changes nothing; legacy id
   const mem = recs.find((x) => x.id === 'mem-no-bare-numbers');
   assert.deepEqual(mem.triggers, []);
   assert.equal(recs.length, 3);
-  assert.deepEqual([...supersededLegacyIds(loadKnowledge({ force: true }).records)].sort(), ['check-docs', 'poll-guard-doctrine', 'resume-doctrine', 'spawn-note']); // the two built-in links come from built-in records
+  assert.deepEqual([...supersededLegacyIds(loadKnowledge({ force: true }).records)].sort(), ['check-docs', 'child-coordinator-messages', 'cloud-test-lead', 'delegate-first', 'poll-guard-doctrine', 'pr-wait-hint', 'resume-doctrine', 'spawn-note']); // the built-in links come from built-in records (doctrines and the standing rules converted in the fix round)
 
   const b = await run(['import-legacy', '--apply']);
   assert.equal(b.code, 0);
