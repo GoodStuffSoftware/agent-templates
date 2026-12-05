@@ -3,7 +3,9 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { buildEvent } from '../hooks/lib/knowledge-hook.mjs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateRecord } from '../hooks/lib/knowledge-store.mjs';
@@ -32,15 +34,15 @@ async function allEvents() {
   return byName;
 }
 
-test('extractEvents: main transcript gives prompt, before-tool, after-tool and spawn events', async () => {
+test('extractEvents: main transcript gives session-start, prompt, before-tool, after-tool and spawn events', async () => {
   const ev = (await allEvents())['s1.jsonl'];
   const chans = ev.map((e) => e.channel);
-  assert.deepEqual(chans.slice(0, 5), ['prompt', 'before-tool', 'after-tool', 'before-tool', 'spawn']);
-  assert.equal(ev[0].text, 'Please remember to use bash first.');
-  assert.equal(ev[1].tool, 'Bash');
-  assert.match(ev[1].args.command, /taskkill/);
-  assert.equal(ev[2].result, 'SUCCESS');
-  assert.equal(ev[4].role, 'writer');
+  assert.deepEqual(chans.slice(0, 6), ['session-start', 'prompt', 'before-tool', 'after-tool', 'before-tool', 'spawn']);
+  assert.equal(ev[1].text, 'Please remember to use bash first.');
+  assert.equal(ev[2].tool, 'Bash');
+  assert.match(ev[2].args.command, /taskkill/);
+  assert.equal(ev[3].result, 'SUCCESS');
+  assert.equal(ev[5].role, 'writer');
   assert.ok(ev.every((e) => e.sessionId === 's1' && e.agentId === ''));
 });
 
@@ -61,9 +63,8 @@ test('extractEvents: worker transcript has tool events with its agent id and no 
 
 test('extractEvents: second-session transcript', async () => {
   const ev = (await allEvents())['s2.jsonl'];
-  assert.equal(ev.length, 1);
-  assert.equal(ev[0].sessionId, 's2');
-  assert.equal(ev[0].channel, 'prompt');
+  assert.deepEqual(ev.map((e) => e.channel), ['session-start', 'prompt']);
+  assert.ok(ev.every((e) => e.sessionId === 's2'));
 });
 
 test('extractEvents: sinceMs drops older events', async () => {
@@ -163,4 +164,56 @@ test('replay: under 24 hours of transcripts fails the gate even with zero misses
   assert.equal(r.misses.length, 0);
   assert.equal(r.gate.pass, false);
   assert.match(r.gate.reason, /at least 48h/);
+});
+
+// ---- parity with the hook: replay builds its events with the hook's own builder (spec G layer 4) -----------------------------
+const CWD = 'C:/work/quuxwidget-app';
+const line = (o) => JSON.stringify({ timestamp: '2026-11-01T00:00:00.000Z', sessionId: 'sp', cwd: CWD, ...o });
+const user = (content) => line({ type: 'user', message: { role: 'user', content } });
+const agentCall = (id, prompt) => line({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Agent', input: { prompt } }] } });
+
+async function parityEvents(lines, entry) {
+  const dir = mkdtempSync(join(tmpdir(), 'replay-parity-'));
+  try {
+    const path = join(dir, 't.jsonl');
+    writeFileSync(path, lines.join('\n') + '\n');
+    return await extractEvents({ path, kind: 'main', sessionId: 'sp', agentId: '', ...entry });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+test('replay parity: events equal the hook builder output (project is the last cwd segment, a lead spawn is not a subagent)', async () => {
+  const ev = await parityEvents([user('please begin'), agentCall('a1', 'ROLE: writer\ndo it')]);
+  const spawn = ev.find((e) => e.channel === 'spawn');
+  const { ts, ...rest } = spawn;
+  assert.deepEqual(rest, buildEvent({ session_id: 'sp', cwd: CWD }, { channel: 'spawn', text: 'ROLE: writer\ndo it', role: 'writer' }));
+  assert.equal(spawn.isSubagent, false, 'a lead spawn is not a subagent call');
+  assert.equal(spawn.project, 'quuxwidget-app');
+  assert.ok(ev.every((e) => e.project === 'quuxwidget-app' && e.cwd === CWD));
+});
+
+test('replay parity: a worker that spawns is a subagent spawn with its own agent id', async () => {
+  const ev = await parityEvents([agentCall('a1', 'ROLE: reviewer\nlook')], { kind: 'subagent', agentId: 'w9', agentType: 'writer' });
+  const spawn = ev.find((e) => e.channel === 'spawn');
+  assert.equal(spawn.isSubagent, true);
+  assert.equal(spawn.agentId, 'w9');
+  assert.ok(!ev.some((e) => e.channel === 'session-start'), 'a subagent transcript has no session start');
+});
+
+test('replay parity: session-start, event-turn and frustration events are extracted and matched; a project-scoped record fires', async () => {
+  const ev = await parityEvents([
+    user('a normal first prompt'),
+    user('<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n</task-notification>'),
+    user('I told you to stop doing that'),
+  ]);
+  assert.deepEqual(ev.map((e) => e.channel), ['session-start', 'prompt', 'event-turn', 'prompt', 'frustration']);
+  const mk = (id, on, extra = {}) => validateRecord({ id, kind: 'rule', scope: { level: 'global' }, enforce: 'inform', status: 'active', text: `${id} text`, triggers: [{ on, ...extra }] }).record;
+  const scoped = validateRecord({ id: 'only-here', kind: 'rule', scope: { level: 'project', projects: ['quuxwidget-*'] }, enforce: 'inform', status: 'active', text: 'scoped text', triggers: [{ on: 'prompt', match: 'normal' }] }).record;
+  const exp = expectedFires(ev, { records: [mk('on-start', 'session-start'), mk('on-event', 'event-turn'), mk('on-frust', 'frustration'), scoped] });
+  assert.deepEqual(exp.map((e) => e.id).sort(), ['on-event', 'on-frust', 'on-start', 'only-here']);
+});
+
+test('replay: the report counts events per channel so an unchecked channel is visible', async () => {
+  const r = await replay({ since: SINCE, root: ROOT, file: COMPLETE, kn: kn(), registration: null });
+  assert.ok(r.events_by_channel['session-start'] >= 1 && r.events_by_channel.prompt >= 1);
+  assert.equal(Object.values(r.events_by_channel).reduce((a, b) => a + b, 0), r.events);
 });

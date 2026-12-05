@@ -15,7 +15,9 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { telemetryDir } from '../../hooks/lib/context.mjs';
 import { openKnowledge, matchKnowledge } from '../../hooks/lib/knowledge-match.mjs';
-import { userOwnText } from '../../hooks/lib/rules.mjs';
+import { userOwnText, isEventTurn } from '../../hooks/lib/rules.mjs';
+import { buildEvent, buildSpawnEvent } from '../../hooks/lib/knowledge-hook.mjs';
+import { loadUserPatterns, scoreFrustration } from '../../hooks/lib/knowledge-capture.mjs';
 import { transcriptsRoot, discoverTranscripts } from './transcripts.mjs';
 import { parseWindow, readJsonl } from './knowledge-cost.mjs';
 
@@ -31,14 +33,21 @@ const textOf = (c) => {
 };
 const isToolResultOnly = (c) => Array.isArray(c) && c.length > 0 && c.every((b) => b?.type === 'tool_result');
 
-// Stream one transcript into events (matcher input plus ts, sessionId, agentId). Prompts are the user's own
-// text (userOwnText); every tool_use is a before-tool event, its tool_result an after-tool event, and an Agent
-// call also a spawn event for the subagent about to start.
+// Stream one transcript into events (matcher input plus ts). Every event is built by the hook's own builder (buildEvent, from a
+// payload shaped like the hook's: session id, cwd, agent id and type), so isSubagent, the project name and the agent id agree
+// with what the hook matched. Channels: session-start (once per main transcript, at its first line), prompt and event-turn (the
+// operator's turns, lead only), frustration (a prompt the capture detector scores as fired), before-tool for every tool_use,
+// after-tool for its tool_result, and spawn for an Agent call (the spawner's payload, like the spawn guard's).
 export async function extractEvents(entry, { sinceMs = -Infinity } = {}) {
   const events = [];
   const pending = new Map(); // tool_use id -> {tool, args}
   const isSub = entry.kind === 'subagent';
-  const base = { sessionId: entry.sessionId, agentId: entry.agentId || '', agentType: entry.agentType, isSubagent: isSub, project: entry.project || undefined };
+  const user = loadUserPatterns();
+  let cwd = '';
+  let startStamp; // undefined = no line yet; null = a first line without a timestamp
+  let startCwd = '';
+  const payload = () => ({ session_id: entry.sessionId, cwd, agent_id: entry.agentId || undefined, agent_type: entry.agentType });
+  const make = (stamp, extra) => ({ ...buildEvent(payload(), extra), ts: stamp });
   let first = true;
   const rl = createInterface({ input: createReadStream(entry.path, { encoding: 'utf8' }), crlfDelay: Infinity });
   try {
@@ -48,8 +57,10 @@ export async function extractEvents(entry, { sinceMs = -Infinity } = {}) {
       let r;
       try { r = JSON.parse(line); } catch { continue; }
       const ts = Date.parse(r?.timestamp);
-      const cwd = r?.cwd || undefined;
       const stamp = Number.isFinite(ts) ? ts : null;
+      if (typeof r?.cwd === 'string' && r.cwd) cwd = r.cwd;
+      if (startStamp === undefined) startStamp = stamp;
+      if (!startCwd && cwd) startCwd = cwd;
       const inWindow = stamp == null || stamp >= sinceMs;
       const content = r?.message?.content;
       if (r?.type === 'user') {
@@ -59,11 +70,15 @@ export async function extractEvents(entry, { sinceMs = -Infinity } = {}) {
             const p = pending.get(b.tool_use_id);
             if (!p || !inWindow) continue;
             pending.delete(b.tool_use_id);
-            events.push({ ...base, ts: stamp, cwd, channel: 'after-tool', tool: p.tool, args: p.args, result: textOf(b.content).slice(0, RESULT_MAX) });
+            events.push(make(stamp, { channel: 'after-tool', tool: p.tool, args: p.args, result: textOf(b.content).slice(0, RESULT_MAX) }));
           }
         } else if (!isSub && inWindow) {
-          const text = userOwnText(textOf(content));
-          if (text.trim()) events.push({ ...base, ts: stamp, cwd, channel: 'prompt', text });
+          const raw = textOf(content);
+          if (isEventTurn(raw)) { events.push(make(stamp, { channel: 'event-turn', text: '' })); continue; }
+          const text = userOwnText(raw);
+          if (!text.trim()) continue;
+          events.push(make(stamp, { channel: 'prompt', text }));
+          if (!/^\s*</.test(raw) && scoreFrustration(raw, user).fired) events.push(make(stamp, { channel: 'frustration', text }));
         }
       } else if (r?.type === 'assistant' && Array.isArray(content)) {
         for (const b of content) {
@@ -71,16 +86,21 @@ export async function extractEvents(entry, { sinceMs = -Infinity } = {}) {
           const args = b.input && typeof b.input === 'object' ? b.input : {};
           pending.set(b.id, { tool: b.name, args });
           if (!inWindow) continue;
-          events.push({ ...base, ts: stamp, cwd, channel: 'before-tool', tool: b.name, args });
+          events.push(make(stamp, { channel: 'before-tool', tool: b.name, args }));
           if (b.name === 'Agent' || b.name === 'Task') {
             const brief = String(args.prompt || '');
-            const role = /^\s*ROLE:\s*([\w-]+)/im.exec(brief)?.[1]?.toLowerCase();
-            events.push({ ...base, ts: stamp, cwd, channel: 'spawn', text: brief, isSubagent: true, role });
+            const role = /^\s*ROLE:\s*([\w-]+)/im.exec(brief)?.[1]?.toLowerCase() || '';
+            events.push({ ...buildSpawnEvent(payload(), brief, role), ts: stamp });
           }
         }
       }
     }
   } catch { /* unreadable mid-stream: what was read stands */ }
+  if (!isSub && startStamp !== undefined && (startStamp == null || startStamp >= sinceMs)) {
+    const saved = cwd; cwd = startCwd;
+    events.unshift(make(startStamp, { channel: 'session-start' }));
+    cwd = saved;
+  }
   return events;
 }
 
@@ -159,6 +179,8 @@ export async function replay({ since = '7d', root, file, kn, registration, maxFi
   for (const e of entries) events.push(...(await extractEvents(e, { sinceMs })));
   const stamps = events.map((e) => e.ts).filter((t) => t != null);
   const spanHours = stamps.length ? (Math.max(...stamps) - Math.min(...stamps)) / 3_600_000 : 0;
+  const byChannel = {};
+  for (const e of events) byChannel[e.channel] = (byChannel[e.channel] || 0) + 1;
   const expected = expectedFires(events, knowledge);
   const logRows = logPresent ? readJsonl(path).filter((r) => !(Date.parse(r.ts ?? r.at) < sinceMs)) : [];
   const res = detectMisses(expected, logRows, { registration: registration === undefined ? loadRegistration() : registration });
@@ -166,7 +188,7 @@ export async function replay({ since = '7d', root, file, kn, registration, maxFi
     : spanHours < minHours ? { pass: false, reason: `replay covers ${spanHours.toFixed(1)}h of transcripts, the gate needs at least ${minHours}h` }
       : res.misses.length ? { pass: false, reason: `${res.misses.length} miss(es)` } : { pass: true, reason: 'zero misses over the window' };
   return {
-    kind: 'knowledge-replay', window: { since }, files_read: entries.length, events: events.length, span_hours: Math.round(spanHours * 10) / 10,
+    kind: 'knowledge-replay', window: { since }, files_read: entries.length, events: events.length, events_by_channel: byChannel, span_hours: Math.round(spanHours * 10) / 10,
     expected: expected.length, log_rows: logRows.length, matched: res.matched, skipped_before_log: res.skipped_before_log,
     misses: res.misses, extras: res.extras, by_reason: res.by_reason, gate,
   };
