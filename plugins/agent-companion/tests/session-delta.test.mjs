@@ -3,7 +3,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, readdirSync, utimesSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
+import { knowledgePath } from '../hooks/lib/knowledge-store.mjs';
 import { makeFixture, runHook, PLUGIN_ROOT } from './helpers.mjs';
 import { NOTE_CAP } from '../hooks/lib/session-delta.mjs';
 
@@ -437,4 +438,34 @@ test('subagent transcripts under <session>/subagents/ are never scanned for dire
     writeFileSync(join(fx.dir, '.claude', 'projects', 'proj-b', 'sess-9.jsonl'), `${rec({})}\n`);
     assert.ok(ctx(runHook(HOOK, s.payload, { args: DIFF })).includes('Always obey the subagent brief.'));
   } finally { fx.cleanup(); }
+});
+
+test('active knowledge mode: replaced legacy rules are not tracked, changed records are listed by id only; shadow lists none', () => {
+  const rec = (text) => ({ version: 1, records: [{ id: 'my-note', kind: 'rule', text, scope: { level: 'global' }, status: 'active', enforce: 'remind', triggers: [{ on: 'prompt', match: 'zzz' }] }] });
+  for (const mode of ['active', 'shadow']) {
+    const fx = makeFixture();
+    try {
+      const s = setup(fx);
+      const env = { CLAUDE_PLUGIN_OPTION_KNOWLEDGE_ACTIONS: mode };
+      const kfile = knowledgePath();
+      mkdirSync(dirname(kfile), { recursive: true });
+      writeFileSync(kfile, JSON.stringify(rec('first wording')));
+      runHook(HOOK, { ...s.payload, source: 'startup' }, { args: SNAP, env });
+      const state = JSON.parse(readFileSync(join(fx.stateDir, 'state', 'session-delta', 'sess-1.json'), 'utf8'));
+      if (mode === 'active') {
+        assert.ok(!('delegate-first' in state.rules) && !('resume-doctrine' in state.rules), 'rules an active record replaces are not tracked');
+        assert.ok('my-note' in state.know);
+      } else {
+        assert.ok('delegate-first' in state.rules, 'shadow still tracks the legacy rule');
+        assert.deepEqual(state.know, {});
+      }
+      assert.equal(runHook(HOOK, s.payload, { args: DIFF, env }).stdout.trim(), '', 'unchanged: silent');
+      writeFileSync(kfile, JSON.stringify(rec('second wording that is secret text')));
+      const out = ctx(runHook(HOOK, s.payload, { args: DIFF, env })) || '';
+      if (mode === 'active') {
+        assert.ok(out.includes('Knowledge records changed: my-note; /ac knowledge show <id>'), out);
+        assert.ok(!out.includes('secret text'), 'ids only, never the record text');
+      } else assert.ok(!out.includes('Knowledge records'), 'shadow lists nothing');
+    } finally { fx.cleanup(); }
+  }
 });

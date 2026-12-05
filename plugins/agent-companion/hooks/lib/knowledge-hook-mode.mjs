@@ -24,6 +24,17 @@ export function knowledgeMode() {
 const store = knowledgeMode() === 'active' ? await import('./knowledge-store.mjs').catch(() => null) : null;
 const NONE = new Set();
 
+// The operator's own active records as { id: text } (built-ins excluded: they only change with a release); empty unless the
+// mode is active. The session delta lists the ones that changed since the session began. Sync, never throws.
+export function activeKnowledgeTexts() {
+  const out = {};
+  try {
+    if (!store || knowledgeMode() !== 'active') return out;
+    for (const r of store.loadKnowledge().records) if (r && r.status === 'active' && !r.builtin) out[r.id] = String(r.text || '');
+  } catch { /* none */ }
+  return out;
+}
+
 // Legacy standing-rule ids that an active knowledge record replaces; empty unless the mode is active. Sync, never throws.
 export function legacySuppressed() {
   try {
