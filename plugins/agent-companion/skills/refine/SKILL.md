@@ -1,6 +1,6 @@
 ---
 name: refine
-description: Use when the operator is frustrated or repeats an instruction (I told you, why did you, that's not what I asked). Finds why a known rule did not hold, or captures a new one.
+description: Use when the operator is frustrated or repeats an instruction ("I told you"): finds why a rule did not hold.
 ---
 
 # refine

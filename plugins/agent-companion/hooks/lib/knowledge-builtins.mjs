@@ -3,7 +3,13 @@
 // Every record keeps its text short (section H: the text is paid on every fire) and carries examples that
 // checkExamples() passes (tests/knowledge-builtins.test.mjs runs them).
 
+import { fileURLToPath } from 'node:url';
 import { stateFile, readJson, writeJsonAtomic } from './context.mjs';
+
+// The real plugin path for the records whose text names a script (resolved as rules.mjs does; rules.mjs is NOT imported here:
+// it imports the store, which imports this file). An agent cannot expand a placeholder, so the path is in the text.
+export const PLUGIN_ROOT = (process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('../..', import.meta.url))).replace(/\\/g, '/').replace(/\/+$/, '');
+const at = (s) => s.replace(/@/g, () => PLUGIN_ROOT); // a function, so a `$` in the path is literal
 
 const SRC = { by: 'builtin', at: '2026-12-05T00:00:00.000Z' };
 const LEAD = { level: 'role', roles: ['lead'] };
@@ -147,9 +153,59 @@ export function builtinRecords() {
       },
     },
     {
+      id: 'delegate-first-doctrine',
+      kind: 'rule',
+      text: 'Orchestrator: reads, searches, shell, tests and self-contained edits go to subagents; you plan and decide. Max three execution calls in a row. Set each spawn\'s model; writer briefs name files and functions or line ranges.',
+      scope: LEAD,
+      triggers: [bt('^Agent$')],
+      enforce: 'remind',
+      legacy: 'delegate-first',
+      source: SRC,
+      examples: { fire: [tool('Agent', { prompt: 'x' })], skip: [tool('Bash', { command: 'ls' }), tool('Read', { file_path: 'a.txt' })] },
+    },
+    {
+      id: 'coordinator-message-prefixes',
+      kind: 'rule',
+      text: 'Messages to your coordinator start with QUESTION: (decision needed), BLOCKED: (stuck), DONE:, CHANGE:, FINDING:, ANSWER: or CLOUD-TEST: <branch> <sha40> [suite]. Status goes on your task list; never message to report progress or acknowledge.',
+      scope: LEAD,
+      triggers: [bt('^SendMessage$')],
+      enforce: 'remind',
+      gate: 'child_session',
+      legacy: 'child-coordinator-messages',
+      source: SRC,
+      examples: { fire: [tool('SendMessage', { to: 'main', message: 'x' })], skip: [tool('Bash', { command: 'ls' })] },
+    },
+    {
+      id: 'pr-wait-script',
+      kind: 'rule',
+      text: at('PR/CI wait: run_in_background (foreground dies at 2m), no gh/sleep loops: node "@/scripts/pr-wait.mjs" <pr|branch|sha>'),
+      scope: LEAD,
+      triggers: [bt('^(?:Bash|PowerShell)$', String.raw`\bgh\s+(?:pr\s+(?:checks|status)|run\s+(?:watch|list|view))\b|\bsleep\s+\d{2,}`)],
+      enforce: 'remind',
+      gate: 'pr_wait',
+      legacy: 'pr-wait-hint',
+      source: SRC,
+      examples: {
+        fire: [tool('Bash', { command: 'gh pr checks 12' }), tool('Bash', { command: 'gh run watch 99' }), tool('Bash', { command: 'sleep 120' })],
+        skip: [tool('Bash', { command: 'gh pr view 12' }), tool('Bash', { command: 'git status' }), tool('Bash', { command: 'sleep 2' })],
+      },
+    },
+    {
+      id: 'cloud-test-lead-handling',
+      kind: 'rule',
+      text: at('A worker line "CLOUD-TEST: <branch> <sha40> [suite]" is a cloud test run: node "@/scripts/cloud-test.mjs" lookup <repo-dir> gives trigger and suite; RemoteTrigger run {"text":"<branch> <sha40>"}; then same script: wait <repo-dir> <branch> <sha40> --suite <name>, in the background (exit 0 pass, 1 fail, 2 timeout). Reply: exit code, summary, "result committed as <oid>; git pull --no-rebase".'),
+      scope: LEAD,
+      triggers: [bt('^RemoteTrigger$'), { on: 'event-turn' }],
+      enforce: 'remind',
+      gate: 'cloud-test-runners',
+      legacy: 'cloud-test-lead',
+      source: SRC,
+      examples: { fire: [tool('RemoteTrigger', { action: 'run' }), { channel: 'event-turn' }], skip: [tool('Bash', { command: 'ls' }), { channel: 'prompt', text: 'hello' }] },
+    },
+    {
       id: 'message-to-parent-format',
       kind: 'rule',
-      text: 'Message to your parent: outcome first, one screen, no narration. A blocker goes in full, once.',
+      text: 'Message to your parent: outcome first, one screen, no narration; start it with QUESTION:, BLOCKED: or DONE:. A blocker goes in full, once. Never message to report progress or acknowledge.',
       scope: { level: 'role', roles: ['worker'] },
       triggers: [bt('^SendMessage$', '\\bto=(?:main|parent)\\b')],
       enforce: 'remind',

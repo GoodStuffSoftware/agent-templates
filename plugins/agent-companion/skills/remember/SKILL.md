@@ -1,6 +1,6 @@
 ---
 name: remember
-description: Use when the operator says remember, from now on, always, never, note that, make it a rule, or don't forget. Stores a rule, lesson or preference as a knowledge record.
+description: Use when told to remember, "from now on", "always/never X" or "make it a rule": stores a knowledge record.
 ---
 
 # remember

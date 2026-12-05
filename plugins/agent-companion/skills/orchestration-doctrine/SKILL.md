@@ -1,6 +1,6 @@
 ---
 name: orchestration-doctrine
-description: Lead doctrine for delegating to workers. Use before briefing or sizing a worker, picking a write target, batching a release, finishing a task, or recovering a silent worker.
+description: Lead doctrine. Use before briefing or sizing a worker, picking a write target, batching a release, or recovering a silent worker.
 ---
 
 # Orchestration doctrine
