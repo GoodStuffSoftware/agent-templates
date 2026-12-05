@@ -39,3 +39,7 @@
 - New `knowledge.mjs cost [project|baseline] [--gate]` (section H): `baseline` measures today's rule-delivery cost, `project` prices the shadow fire log against it. `--gate` exits 1 when the projection is above the baseline, or when either side is missing.
 - Tests: `knowledge-replay.test.mjs` and `knowledge-cost-cmd.test.mjs` on synthetic transcripts and logs (`tests/fixtures/knowledge/replay/`).
 - Skill-trigger evals (section G layer 5) are not added yet: the `evals/` format is one directory per case and `evals-suite.test.mjs` pins the exact five-case list, so the new cases need that list widened (proposal sent to the lead).
+
+### Leg 8
+
+- The scope tripwire now treats a brief path written as a glob (`*` within a segment, `**` across segments) or with a `<placeholder>` segment as naming the files it covers. A pattern never matches outside its directory, and a bare `*` names nothing.

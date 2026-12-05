@@ -56,6 +56,33 @@ export function briefScopeKind(text) {
   } catch { return null; }
 }
 
+// Brief paths written as a pattern: `*` inside one segment, `**` across segments, and a
+// <placeholder> (angle brackets round a word, no slash) for any one segment or file-name stem.
+// A bare `*` or `**` (no literal letter or digit) names nothing.
+function patternNames(text, abs, rel) {
+  const toks = text.match(/(?:<[^<>/\n]+>|[^\s`'"(),;<>])+/g) || [];
+  for (let tok of toks) {
+    if (!/[*]|<[^<>/]+>/.test(tok)) continue;
+    tok = tok.replace(/^\.\//, '').replace(/[.:]+$/, '');
+    if (!/[a-z0-9]/.test(tok.replace(/<[^<>/]+>/g, ''))) continue;
+    let re = '';
+    for (let i = 0; i < tok.length;) {
+      if (tok.startsWith('**/', i)) { re += '(?:.*/)?'; i += 3; }
+      else if (tok.startsWith('**', i)) { re += '.*'; i += 2; }
+      else if (tok[i] === '*') { re += '[^/]*'; i += 1; }
+      else if (tok[i] === '<') {
+        const j = tok.indexOf('>', i);
+        if (j > i + 1 && !tok.slice(i, j).includes('/')) { re += '[^/]+'; i = j + 1; }
+        else { re += '<'; i += 1; }
+      } else { re += tok[i].replace(/[.+?^${}()|[\]\\]/g, '\\$&'); i += 1; }
+    }
+    let rx;
+    try { rx = new RegExp(`(?:^|/)${re}$`); } catch { continue; }
+    if ([abs, rel].some((c) => c && rx.test(c))) return true;
+  }
+  return false;
+}
+
 // Is the file one the brief names, or one the contract always allows?
 export function isNamedOrExempt(filePath, cwd, brief, scratchDir = '') {
   const abs = norm(isAbsolute(filePath) ? filePath : resolve(cwd || process.cwd(), filePath));
@@ -71,6 +98,7 @@ export function isNamedOrExempt(filePath, cwd, brief, scratchDir = '') {
   if (rel && !rel.startsWith('..')) cands.push(rel.toLowerCase());
   if (base.length >= 3) cands.push(base.toLowerCase());
   if (cands.some((c) => text.includes(c))) return true;
+  if (patternNames(text, abs.toLowerCase(), rel && !rel.startsWith('..') ? rel.toLowerCase() : '')) return true;
   // A directory the brief names ("write the output under docs/out/").
   if (rel && !rel.startsWith('..')) {
     let d = norm(dirname(rel));
@@ -80,7 +108,7 @@ export function isNamedOrExempt(filePath, cwd, brief, scratchDir = '') {
       for (let i = text.indexOf(needle); i !== -1; i = text.indexOf(needle, i + 1)) {
         if (i === 0 || !/[a-z0-9._/-]/.test(text[i - 1])) {
           // A brief that names a FILE in that directory names the file, not the directory.
-          if (!/^[^\s`'")\],;]+\.[a-z0-9]+/.test(text.slice(i + needle.length))) return true;
+          if (!/^(?:<[^<>/\n]+>|[^\s`'")\],;<>])+\.[a-z0-9]+/.test(text.slice(i + needle.length))) return true;
         }
       }
       const up = norm(dirname(d));

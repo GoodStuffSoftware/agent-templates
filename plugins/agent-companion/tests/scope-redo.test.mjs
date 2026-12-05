@@ -84,6 +84,26 @@ test('tripwire: never counted - a file the brief names, the detail and handoff f
   } finally { cleanup(); }
 });
 
+test('tripwire: a brief path written as a glob or <placeholder> names the files it covers', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const brief = `${LOOKUP_BRIEF}\nTests go in \`tests/knowledge-replay*.test.mjs\`; commands in scripts/lib/knowledge-cmds/<your commands>.mjs. Also docs/**/*.md.`;
+    const verdict = (id, fp) => decisionOf(writeFile(dir, id, brief, join(dir, ...fp.split('/'))).json);
+    assert.equal(verdict('g1', 'tests/knowledge-replay.test.mjs'), null);
+    assert.equal(verdict('g2', 'tests/knowledge-replay-extra.test.mjs'), null);
+    assert.equal(verdict('g3', 'scripts/lib/knowledge-cmds/lint.mjs'), null);
+    assert.equal(verdict('g4', 'docs/a/b/c.md'), null);
+    // Outside the pattern's directory, or without the written extension, still counts.
+    assert.equal(verdict('g5', 'other/knowledge-replay.test.mjs'), 'deny');
+    assert.equal(verdict('g6', 'scripts/lib/other/lint.mjs'), 'deny');
+    assert.equal(verdict('g7', 'scripts/lib/knowledge-cmds/lint.txt'), 'deny');
+    assert.equal(verdict('g8', 'scripts/lib/knowledge-cmds/sub/lint.mjs'), 'deny');
+    // A bare * or ** names nothing.
+    const bare = `${LOOKUP_BRIEF}\nTouch * and ** and \`*\` only.`;
+    assert.equal(decisionOf(writeFile(dir, 'g9', bare, join(dir, 'scripts', 'x.mjs')).json), 'deny');
+  } finally { cleanup(); }
+});
+
 test('tripwire: lookup kinds are research, lookup, survey, explore and verify; a brief without TYPE or ROLE, or a review, is never counted', () => {
   const { dir, cleanup } = makeFixture();
   try {
