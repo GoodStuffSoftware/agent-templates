@@ -32,3 +32,7 @@
 - `promote --auto [--dry-run]` promotes a project record that recurs in another project (a second record, or a memory file) and runs the pending sweep: a second independent source activates a pending agent record; one with no second source after 30 days is retired (kept in the file).
 - New `ignored <id> [--note]` logs a row to `telemetry/knowledge-ignored.jsonl`; two or more in 14 days let the digest propose an enforce upgrade.
 - Helpers `scripts/lib/knowledge-lifecycle.mjs`, `knowledge-lint.mjs` and `knowledge-public.mjs`. The public-path helper reuses the plugin leak scanner (paths, handle, derived project names) plus an email check, and never writes into a repo.
+
+### Leg 8
+
+- The scope tripwire now treats a brief path written as a glob (`*` within a segment, `**` across segments) or with a `<placeholder>` segment as naming the files it covers. A pattern never matches outside its directory, and a bare `*` names nothing.
