@@ -11,7 +11,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { configDir, stateFile, readJson, writeJsonAtomic, writeTextAtomic, appendLog } from './context.mjs';
-import { withFileLock } from './file-lock.mjs';
+import { createRequire } from 'node:module';
 import { tokenize } from './memory-index.mjs';
 import { builtinRecords } from './knowledge-builtins.mjs';
 
@@ -222,6 +222,8 @@ export function addDenyOverrides(ids, { now = nowIso() } = {}) {
 export function editKnowledge(mutate, { builtins = process.env.AGENT_COMPANION_KNOWLEDGE_BUILTINS !== 'off' } = {}) {
   const file = knowledgePath();
   try {
+    // Loaded here, not at the top: the spawn guard imports this store, and only a write needs the lock helper (premium-window-lock test).
+    const { withFileLock } = createRequire(import.meta.url)('./file-lock.mjs');
     return withFileLock(`${file}.lock`, () => {
       const f = readKnowledgeFile(file);
       if (f.state === 'invalid') return { ok: false, reason: `${file} is not valid JSON with a top-level "records" array (${f.reason}); it was left untouched. Fix or remove it, then retry.` };

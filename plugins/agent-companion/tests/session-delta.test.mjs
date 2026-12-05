@@ -4,8 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, readdirSync, utimesSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { knowledgePath } from '../hooks/lib/knowledge-store.mjs';
 import { makeFixture, runHook, PLUGIN_ROOT } from './helpers.mjs';
+import { knowledgePath } from '../hooks/lib/knowledge-store.mjs';
 import { NOTE_CAP } from '../hooks/lib/session-delta.mjs';
 
 const HOOK = 'hooks/session-delta.mjs';

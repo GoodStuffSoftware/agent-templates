@@ -290,4 +290,30 @@ export const ALLOWED = {
     "return process.env.AGENT_COMPANION_HOME_OVERRIDE || homedir();",
     "return process.env.AGENT_COMPANION_INSTALLED_PLUGINS_OVERRIDE",
   ],
+  "hooks/lib/knowledge-hook.mjs": [
+    "// that `knowledge.mjs cost` switched to injection (spec H.3, the deny-overrides file) no longer asks for a deny.",
+    "const ovr = group.some((f) => f.denyFirst) ? S.denyOverrides() : null;",
+  ],
+  "hooks/lib/knowledge-store.mjs": [
+    "export const DENY_OVERRIDES_FILE = 'knowledge-deny-overrides.json';",
+    "export function denyOverrides() {",
+    "const raw = readJson(stateFile(DENY_OVERRIDES_FILE), null);",
+    "export function addDenyOverrides(ids, { now = nowIso() } = {}) {",
+    "const have = denyOverrides();",
+    "if (added.length) writeJsonAtomic(stateFile(DENY_OVERRIDES_FILE), { v: 1, updated: now, ids: [...have, ...added].sort() });",
+    "// restore work on their ids). Built-ins are never edited in code: a changed built-in is written back as an OVERRIDE STUB, the",
+  ],
+  "scripts/lib/knowledge-cmds/cost.mjs": [
+    "import { addDenyOverrides } from '../../../hooks/lib/knowledge-store.mjs';",
+    "// injection (H.3: the deny-overrides file the hook honours). --no-write leaves both alone.",
+    "r.switched_to_injection = addDenyOverrides(r.inject_instead.map((x) => x.id)).added;",
+  ],
+  "scripts/lib/knowledge-cost.mjs": [
+    "// whose denies cost more than carrying it is listed in inject_instead (`cost` writes those ids to the deny-overrides file, which",
+  ],
+  "scripts/lib/knowledge-public.mjs": [
+    "// Home resolves like the rest of the plugin (AGENT_COMPANION_HOME_OVERRIDE first), so tests stay in a temp dir.",
+    "const home = process.env.AGENT_COMPANION_HOME_OVERRIDE || homedir();",
+    "const home = process.env.AGENT_COMPANION_HOME_OVERRIDE || homedir();",
+  ],
 };
