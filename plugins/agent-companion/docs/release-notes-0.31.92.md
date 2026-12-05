@@ -32,3 +32,10 @@
 - `promote --auto [--dry-run]` promotes a project record that recurs in another project (a second record, or a memory file) and runs the pending sweep: a second independent source activates a pending agent record; one with no second source after 30 days is retired (kept in the file).
 - New `ignored <id> [--note]` logs a row to `telemetry/knowledge-ignored.jsonl`; two or more in 14 days let the digest propose an enforce upgrade.
 - Helpers `scripts/lib/knowledge-lifecycle.mjs`, `knowledge-lint.mjs` and `knowledge-public.mjs`. The public-path helper reuses the plugin leak scanner (paths, handle, derived project names) plus an email check, and never writes into a repo.
+
+### Leg 7
+
+- New `knowledge.mjs replay [--since 7d] [--root <dir>] [--file <fires log>] [--min-hours 24] [--gate] [--json]`: reads local transcripts read-only, runs the matcher offline and reports expected fires missing from `telemetry/knowledge-fires.jsonl`, each miss with a reason class (hook not registered, stale installed copy, subagent path, scope filter, timeout) and the extras. `--gate` exits 1 unless the log exists, the transcripts span at least 24 hours and there are zero misses. Expected fires before the first log row are not counted.
+- New `knowledge.mjs cost [project|baseline] [--gate]` (section H): `baseline` measures today's rule-delivery cost, `project` prices the shadow fire log against it. `--gate` exits 1 when the projection is above the baseline, or when either side is missing.
+- Tests: `knowledge-replay.test.mjs` and `knowledge-cost-cmd.test.mjs` on synthetic transcripts and logs (`tests/fixtures/knowledge/replay/`).
+- Skill-trigger evals (section G layer 5) are not added yet: the `evals/` format is one directory per case and `evals-suite.test.mjs` pins the exact five-case list, so the new cases need that list widened (proposal sent to the lead).
