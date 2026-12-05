@@ -1635,7 +1635,7 @@ test('0.31.71 guard:delegation/deny: rate per active lead-hour, more leads at on
 });
 
 // ---- 0.31.71 leg C: per-version worker split, flag stamps, designed denies ----
-test('0.31.71 per-version split: a worker belongs to the release in its spawn row; time-based only when the row is missing, and labelled', () => {
+test('0.31.71 per-version split: a worker belongs to the release in its spawn row; a worker with no row is left out (0.31.91)', () => {
   const T2 = T + 3 * HOUR;
   const tdir = join(claude, 'agent-companion', 'telemetry'); mkdirSync(tdir, { recursive: true });
   writeFileSync(join(tdir, 'spawns.jsonl'), [rowj({ at: T + 3.5 * HOUR, guard_version: '1.0.0', tool_use_id: 'toolu_A', session_id: 's' }), rowj({ at: T - 2 * HOUR })].join(''));
@@ -1648,8 +1648,8 @@ test('0.31.71 per-version split: a worker belongs to the release in its spawn ro
   const rel = [{ version: '1.0.0', T }, { version: '1.1.0', T: T2 }];
   const m = W.analyze({ T: T2, nowMs: T2 + 6 * HOUR, winFrom: T, baseFrom: T - 7 * 24 * HOUR, baseTo: T, releases: rel });
   assert.equal(m.byVersion['1.0.0'].workers.since.n, 1, 'worker A started after the second install but its spawn row says 1.0.0');
-  assert.equal(m.byVersion['1.1.0'].workers.since.n, 1, 'worker B has no spawn row: time-attributed to the newest release');
-  assert.deepEqual(m.workerVersionBasis, { spawn: 1, time: 1 });
+  assert.equal(m.byVersion['1.1.0'].workers.since.n, 0, '0.31.91: worker B has no spawn row: not attributable to any release, left out');
+  assert.deepEqual(m.workerVersionBasis, { spawn: 1, time: 0 }); assert.equal(m.noSpawnRow, 1);
 });
 
 test('0.31.71 flag stamps: T, version and check name the release and the check that produced the flags, not the chain base', () => {
@@ -1848,6 +1848,18 @@ test('0.31.84 flag commands: only a node call of release-watch.mjs with dismiss,
     'node.exe C:\\p\\scripts\\release-watch.mjs reopen', 'cd scripts && node release-watch.mjs dismiss --cause designed', 'node --no-warnings scripts/release-watch.mjs dismiss', 'node scripts/release-watch.mjs status; node scripts/release-watch.mjs clear']) assert.equal(S.isFlagCommand(c), true, c);
   for (const c of ['node scripts/release-watch.mjs status', 'node scripts/release-watch.mjs held --json', 'node scripts/release-watch.mjs tick', 'node scripts/release-watch.mjs check --since 2026-01-01T00:00:00Z',
     'grep -n "release-watch.mjs dismiss" README.md', 'echo release-watch.mjs clear', 'node scripts/other.mjs dismiss', 'node scripts/release-watch.mjs --json dismiss', '', undefined]) assert.equal(S.isFlagCommand(c), false, String(c));
+});
+
+test('0.31.91 hold scope: a subagent changing release_watch_hold_scope is denied like clearing a hold; the lead and other options are not', () => {
+  for (const c of ['node scripts/settings.mjs set release_watch_hold_scope all', 'node "C:/p q/scripts/settings.mjs" unset release_watch_hold_scope', "node 'scripts/settings.mjs' set 'release_watch_hold_scope' releases"]) assert.equal(S.isHoldScopeCommand(c), true, c);
+  for (const c of ['node scripts/settings.mjs get release_watch_hold_scope', 'node scripts/settings.mjs set release_watch_hold_minutes 0', 'echo settings.mjs set release_watch_hold_scope all', '', undefined]) assert.equal(S.isHoldScopeCommand(c), false, String(c));
+  const run = (command, sub, tool = 'Bash') => { const r = hook('bash-read.mjs', { session_id: 's1', cwd: tmp, hook_event_name: 'PreToolUse', tool_name: tool, tool_input: { command }, ...(sub ? { agent_id: 'a1', agent_type: 'x' } : {}) }); return r.stdout.trim() ? JSON.parse(r.stdout).hookSpecificOutput : {}; };
+  const cmd = 'node scripts/settings.mjs set release_watch_hold_scope all';
+  const d = run(cmd, true);
+  assert.equal(d.permissionDecision, 'deny'); assert.match(d.permissionDecisionReason, /operator's to change/);
+  assert.equal(run(cmd, true, 'PowerShell').permissionDecision, 'deny');
+  assert.equal(run(cmd, false).permissionDecision, undefined, 'lead');
+  assert.notEqual(run('node scripts/settings.mjs set release_watch_hold_minutes 0', true).permissionDecision, 'deny');
 });
 
 test('0.31.84 flag commands: a subagent running dismiss, verdict, clear or reopen is denied, the lead and a read-only command are not, and the flag is untouched', () => {

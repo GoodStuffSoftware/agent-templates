@@ -41,6 +41,17 @@ if (p && p.agent_id && (p.tool_name === 'Bash' || p.tool_name === 'PowerShell') 
   } catch { /* fails open */ }
 }
 
+// The hold scope option (release_watch_hold_scope) is the operator's to change (0.31.91): a subagent's settings.mjs set|unset of it is denied like the flag commands above.
+if (p && p.agent_id && (p.tool_name === 'Bash' || p.tool_name === 'PowerShell') && command.includes('release_watch_hold_scope')) {
+  try {
+    const { isHoldScopeCommand } = await import('./lib/release-watch-state.mjs');
+    if (isHoldScopeCommand(command)) {
+      const ctx = await import('./lib/context.mjs');
+      ctx.deny('The release hold scope (release_watch_hold_scope) is the operator\'s to change, like clearing a hold: only the operator\'s own words do it. Tell the lead what you would change and why instead of running settings.mjs.');
+    }
+  } catch { /* fails open */ }
+}
+
 const { mayBeShellRead } = await import('./lib/read-shell.mjs');
 if (!p || !p.agent_id || (p.tool_name !== 'Bash' && p.tool_name !== 'PowerShell') || !mayBeShellRead(command)) pass();
 

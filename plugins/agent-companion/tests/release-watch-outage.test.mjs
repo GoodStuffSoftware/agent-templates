@@ -1,7 +1,7 @@
 // 0.31.84: hook outages in the release watch. Fixtures are timestamps and counts only.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import './isolate.mjs';
@@ -86,7 +86,7 @@ function worker(id, start, end, { peak = 50000, failing = false, tools = [], too
 function fixture({ outage = true, tool = 'Bash', failing = true } = {}) {
   let rows = '';
   for (const t of every(FROM, NOW, 2 * MIN)) if (!outage || t < OUT_A || t >= OUT_B) rows += row({ v: 2, at: iso(t), hook: 'x' });
-  writeFileSync(join(telDir, 'hook-timing.jsonl'), rows);
+  writeFileSync(join(telDir, 'bash-exit.jsonl'), rows); // 0.31.91: the outage detector reads tool-hook files only
   writeFileSync(join(telDir, 'spawns.jsonl'), every(FROM, NOW, 5 * MIN).filter((t) => !outage || t < OUT_A || t >= OUT_B).map((t) => row({ at: iso(t), session_id: "s" })).join(""));
   for (let i = 0; i < 43; i++) { const s = FROM + (i % 12) * 5 * MIN + (i < 20 ? 0 : 2 * HOUR + 20 * MIN); worker(`n${i}`, s, s + 8 * MIN, { tools: [s + 3 * MIN] }); }
   for (let i = 0; i < 8; i++) {
@@ -213,4 +213,29 @@ test('status and the check row say "hooks down <from>-<to>, N workers excluded";
 
 test('findOutages: no telemetry at all is not an outage, whoever made calls', () => {
   assert.deepEqual(W.findOutages({ telTimes: [], calls: callsIn(FROM, NOW), from: FROM, to: NOW, gapMinutes: 15 }), []);
+});
+
+// ---- 0.31.91 ----
+test('outage detector reads only tool-hook telemetry: a dense hook-timing.jsonl (session-level hooks) no longer hides an outage', () => {
+  fixture();
+  writeFileSync(join(telDir, 'hook-timing.jsonl'), every(FROM, NOW, 2 * MIN).map((t) => row({ v: 2, at: iso(t), hook: 'x' })).join(''));
+  writeFileSync(join(telDir, 'denials.jsonl'), every(FROM, NOW, 3 * MIN).map((t) => row({ at: iso(t), guard: 'review-round' })).join(''));
+  const m = run();
+  assert.equal(m.outages.intervals.length, 1);
+  assert.deepEqual(W.telemetryTimes(telDir, FROM).filter((t) => t > OUT_A + 20 * MIN && t < OUT_B - 20 * MIN), [], 'no tool-hook row inside the outage');
+});
+
+test('release watch leaves a worker with no spawn row out of the worker metrics; usage keeps it', () => {
+  fixture({ outage: false });
+  const sd = join(projDir, 'p1', 'sess', 'subagents');
+  const ids = readdirSync(sd).filter((f) => f.endsWith('.meta.json')).map((f) => f.replace(/^agent-|\.meta\.json$/g, ''));
+  const orphan = new Set(['n0', 'n1', 'n2']);
+  for (const id of ids) writeFileSync(join(sd, `agent-${id}.meta.json`), JSON.stringify({ agentType: 'agent-companion:ac-sonnet-low', finished: true, toolUseId: `tu-${id}` }));
+  const before = run(); // no row carries a tool_use_id yet: nothing is attributable, nothing is excluded
+  assert.equal(before.noSpawnRow, undefined); assert.equal(before.workers.since.n, 51);
+  writeFileSync(join(telDir, 'spawns.jsonl'), ids.filter((id) => !orphan.has(id)).map((id, i) => row({ at: iso(FROM + i * MIN), session_id: 's', tool_use_id: `tu-${id}` })).join(''));
+  const after = run();
+  assert.equal(after.noSpawnRow, 3);
+  assert.equal(after.workers.since.n, 48);
+  assert.equal(after.usage.since.pctPerHour, before.usage.since.pctPerHour);
 });

@@ -524,6 +524,10 @@ export function logDecisionLine(line) {
 // hooks/bash-read.mjs denies them to a subagent. Only `node [flags] <path>release-watch.mjs <verb>` counts, so grep or echo of the words does not.
 const FLAG_COMMAND_RE = /\bnode(?:\.exe)?['"]?(?:\s+-{1,2}[\w-]+(?:=\S+)?)*\s+(?:"[^"]*release-watch\.mjs"|'[^']*release-watch\.mjs'|[^\s;|&"']*release-watch\.mjs)\s+(?:dismiss|verdict|clear|reopen)\b/i;
 export const isFlagCommand = (command) => FLAG_COMMAND_RE.test(String(command ?? ''));
+// 0.31.91: the hold scope is guarded like the hold itself. `node settings.mjs set|unset release_watch_hold_scope ...` (what widens or narrows what a hold refuses)
+// is the operator's to change, so hooks/bash-read.mjs denies it to a subagent, exactly as it does the flag commands above.
+const HOLD_SCOPE_COMMAND_RE = /\bnode(?:\.exe)?['"]?(?:\s+-{1,2}[\w-]+(?:=\S+)?)*\s+(?:"[^"]*settings\.mjs"|'[^']*settings\.mjs'|[^\s;|&"']*settings\.mjs)\s+(?:set|unset)\s+["']?release_watch_hold_scope\b/i;
+export const isHoldScopeCommand = (command) => HOLD_SCOPE_COMMAND_RE.test(String(command ?? ''));
 
 export function dismissFlag({ cause, reason, at = now() } = {}) {
   try {

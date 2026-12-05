@@ -150,9 +150,12 @@ export function findOutages({ telTimes = [], calls = [], startFails = [], from, 
 }
 // Row times (ms) of every telemetry file touched since `from`, read from the end of each file until a row older than `from` shows up;
 // each file also gives its last row before `from` (the anchor for a gap that began before the window).
+// 0.31.91: only the files a tool hook writes on every call count as proof the hooks ran. Rows from the session-level hooks (hook-timing.jsonl: every prompt and
+// session start) and the denial/review logs keep arriving while tool hooks are dead, so they hid the 12-04 outage.
+export const OUTAGE_TELEMETRY_FILES = new Set(['bash-exit.jsonl', 'spawns.jsonl', 'subagent-starts.jsonl']);
 export function telemetryTimes(telDir, from) {
   const out = [];
-  let names = []; try { names = readdirSync(telDir).filter((n) => /\.jsonl$/.test(n)); } catch { return out; }
+  let names = []; try { names = readdirSync(telDir).filter((n) => OUTAGE_TELEMETRY_FILES.has(n)); } catch { return out; }
   for (const n of names) {
     const fp = join(telDir, n); let fd = null;
     try {
@@ -322,6 +325,12 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       outages = { gapMinutes: gapMin, excluded: WRall.length - WR.length, intervals: iv.map((v) => ({ from: new Date(v.from).toISOString(), to: new Date(v.to).toISOString(), signals: v.signals, workers: WRall.filter((x) => over(x, v)).length })) };
     }
   }
+  // 0.31.91: a since-window worker with no spawn row (its meta toolUseId matches no spawns.jsonl tool_use_id) cannot be attributed to a release: it ran without the
+  // spawn hook (or the hook lagged). It is left out of the worker metrics, counted as its own fact; usage keeps it. Only when the log has any attributable row at all,
+  // and not for a worker younger than five minutes (the row may still be in flight).
+  let noSpawnRow = 0;
+  { const ids = new Set(rd('spawns').filter((r) => r && r.tool_use_id).map((r) => r.tool_use_id));
+    if (ids.size) { const keep = WR.filter((x) => x.w !== 'since' || (x.tu && ids.has(x.tu)) || nowMs - x.first < 5 * 60e3); noSpawnRow = WR.length - keep.length; WR = keep; } }
   // First evidence (ms) of the keys evaluate() may hold back as new (report-only for release_watch_new_metric_days after the first evidence, when that
   // is before the install: the baseline then does not cover a full window). Only a guard deny key is dated, from the denial rows (whole history); a hook-signature
   // key is never held back (a signature first seen after the install is the regression signal; one seen before it is in the baseline, so it cannot be new).
@@ -416,7 +425,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     out.workers = {}; out.bash = {};
     // With an outage the worker metrics leave its workers out, the usage numbers keep every worker (the spend happened).
     const WU = { since: [], base: [] };
-    if (outages) for (const x of WRall) { if (x.w === 'since' && vf != null && workerVer(x).v !== vf) continue; WU[x.w].push(x); }
+    if (outages || noSpawnRow) for (const x of WRall) { if (x.w === 'since' && vf != null && workerVer(x).v !== vf) continue; WU[x.w].push(x); }
     for (const w of ['since', 'base']) {
       const cw = W[w].filter((x) => !x.ex);
       const bn = sum(cw, (x) => x.bash); const rf = sum(cw, (x) => x.refusal); const bf = sum(cw, (x) => x.bashFail);
@@ -432,7 +441,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       out.workers[w] = {
         n: a.length, finished: fin.length, excluded,
         unitsPerWorker: { mean: +(sum(a, (x) => x.u) / Math.max(1, a.length)).toFixed(2), p50: quant(a.map((x) => x.u), 0.5), p90: quant(a.map((x) => x.u), 0.9) },
-        ...(outages ? { usageUnitsMean: +(sum(WU[w], (x) => x.u) / Math.max(1, WU[w].length)).toFixed(2), usageN: WU[w].length } : {}),
+        ...(outages || noSpawnRow ? { usageUnitsMean: +(sum(WU[w], (x) => x.u) / Math.max(1, WU[w].length)).toFixed(2), usageN: WU[w].length } : {}),
         peakCtxP90: quant(a.map((x) => x.peak), 0.9),
         over110kPct: per(a.filter((x) => x.peak > 110000).length, a.length), over150kPct: per(a.filter((x) => x.peak > 150000).length, a.length),
         noStatusFinished: finNs.length, usageLimitEnded: usageEnded,
@@ -459,6 +468,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   };
   const out = build(null);
   if (outages) out.outages = outages;
+  if (noSpawnRow) out.noSpawnRow = noSpawnRow;
   if (rel) { const by = { spawn: 0, time: 0 }; for (const x of WR) if (x.w === 'since') by[workerVer(x).by]++; out.workerVersionBasis = by; }
   if (rel) { out.byVersion = {}; for (const r of rel) out.byVersion[r.v] = build(r.v); }
   return out;

@@ -201,3 +201,20 @@ test('warn mode allows with a note; off mode records nothing', () => {
     assert.deepEqual(o.rows(), []);
   } finally { o.cleanup(); }
 });
+
+test('0.31.91: a denied review spawn writes a spawns.jsonl row, so telemetry and the release watch see the attempt', () => {
+  const h = harness();
+  try {
+    assert.equal(h.sub('w1', REVIEW()).decision, 'proceed');
+    const spawns = () => readJsonl(join(h.stateDir, 'telemetry', 'spawns.jsonl')).filter((r) => r.denied_by === 'review-round');
+    assert.deepEqual(spawns(), [], 'an allowed review is not a denial row');
+    assert.equal(h.sub('w1', REVIEW()).decision, 'deny');
+    const rows = spawns();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].denied, true);
+    assert.equal(rows[0].denied_reason, 'second-subagent-review');
+    assert.equal(rows[0].subagent_type, XHIGH);
+    assert.equal(rows[0].caller_agent_id, 'w1');
+    assert.equal(rows[0].tool_use_id, undefined, 'nothing ran: no tool_use_id to attribute a worker to');
+  } finally { h.cleanup(); }
+});
