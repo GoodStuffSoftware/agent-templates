@@ -9,7 +9,7 @@ import { makeFixture, runHook, readJsonl } from './helpers.mjs';
 const TEXT = 'Batched release: after the whole-diff review, ONE worker does the fix round and the landing.';
 const LEG = 'TYPE: bounded-feature\nROLE: writer\nBuild leg 3 of the release. The landing worker runs the full suite.';
 const FIX = 'TYPE: fix-round\nROLE: writer\nRelease 1.2.3: fix the review findings, then land.';
-const LAND = 'ROLE: lander\nLand the release branch.';
+const LAND = 'ROLE: lander\nLand the release branch release/1.2.3.';
 const REVIEW = 'TYPE: code-review\nROLE: reviewer\nReview the whole diff of the release.';
 
 let seq = 0;
