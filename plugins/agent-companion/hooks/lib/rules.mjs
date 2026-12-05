@@ -725,6 +725,18 @@ export function gateSatisfied(gate, sessionId, assumeChild = false) {
     }
   }
 
+  // gate:'release-worker-repeat' holds once an EARLIER fix-round or landing brief of this session was counted
+  // (knowledge-builtins.mjs noteReleaseWorker, called by the spawn hook after it matched). Missing state reads as "no".
+  if (gate === 'release-worker-repeat') {
+    if (!sessionId) return false;
+    try {
+      const st = readJson(stateFile('release-workers.json'), {});
+      return ((st && st[sessionId] && st[sessionId].n) || 0) >= 1;
+    } catch {
+      return false;
+    }
+  }
+
   // An unrecognised gate name is an authoring mistake, not a green light —
   // silence (excluded) is the safer default for a feature whose purpose is
   // to spend fewer tokens, not more.
