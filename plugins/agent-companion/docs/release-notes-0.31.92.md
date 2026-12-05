@@ -32,3 +32,18 @@
 - `promote --auto [--dry-run]` promotes a project record that recurs in another project (a second record, or a memory file) and runs the pending sweep: a second independent source activates a pending agent record; one with no second source after 30 days is retired (kept in the file).
 - New `ignored <id> [--note]` logs a row to `telemetry/knowledge-ignored.jsonl`; two or more in 14 days let the digest propose an enforce upgrade.
 - Helpers `scripts/lib/knowledge-lifecycle.mjs`, `knowledge-lint.mjs` and `knowledge-public.mjs`. The public-path helper reuses the plugin leak scanner (paths, handle, derived project names) plus an email check, and never writes into a repo.
+- New `lint [--scope] [--json]` (overlaps, stale project copies of a global record, invalid regexes, over-length text, triggers that never fire, failing examples; exit 1 on any error).
+- New `digest [--since 7d] [--line] [--json]`: promotions, ignored counts, overlap flags, proposed enforce upgrades (two ignores in 14 days: inform to remind, remind to guard only with a checkable args regex). At session start (`hooks/scout-surface.mjs`) it shows one line of at most 300 chars (about 125 tokens), once per session and only when the text changed since last shown. Nothing is added when there is nothing to say.
+- New `export-public [--dry-run]`: sanitized proposals from active global records, written only to `knowledge-public-proposals.json` in the state dir. Machine paths, emails and private project names are rewritten to placeholders; a record whose trigger regex carries a leak is refused.
+
+### Leg 7
+
+- New `knowledge.mjs replay [--since 7d] [--root <dir>] [--file <fires log>] [--min-hours 24] [--gate] [--json]`: reads local transcripts read-only, runs the matcher offline and reports expected fires missing from `telemetry/knowledge-fires.jsonl`, each miss with a reason class (hook not registered, stale installed copy, subagent path, scope filter, timeout) and the extras. `--gate` exits 1 unless the log exists, the transcripts span at least 24 hours and there are zero misses. Expected fires before the first log row are not counted.
+- New `knowledge.mjs cost [project|baseline] [--gate]` (section H): `baseline` measures today's rule-delivery cost, `project` prices the shadow fire log against it. `--gate` exits 1 when the projection is above the baseline, or when either side is missing.
+- Tests: `knowledge-replay.test.mjs` and `knowledge-cost-cmd.test.mjs` on synthetic transcripts and logs (`tests/fixtures/knowledge/replay/`).
+- Skill-trigger evals: three new cases under `evals/` (`knowledge-remember-fires`, `knowledge-frustration-refine`, `knowledge-unrelated-neither`) check that remember phrasing loads `remember`, a frustration prompt loads `refine`, and an unrelated prompt loads neither. They need model runs and are not run in the suite.
+- Skill-trigger evals (section G layer 5) are not added yet: the `evals/` format is one directory per case and `evals-suite.test.mjs` pins the exact five-case list, so the new cases need that list widened (proposal sent to the lead).
+
+### Leg 8
+
+- The scope tripwire now treats a brief path written as a glob (`*` within a segment, `**` across segments) or with a `<placeholder>` segment as naming the files it covers. A pattern never matches outside its directory, and a bare `*` names nothing.
