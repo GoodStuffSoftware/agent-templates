@@ -46,6 +46,8 @@ export function render(r) {
   L.push(`deny turns ${r.deny_turns} (${r.deny_units} units); window total ${r.window_total_units}; weekly total ${r.weekly_total_units}`);
   for (const [ch, c] of Object.entries(r.channels)) L.push(`  ${ch}: ${c.n} injections, ${c.chars} chars, ${c.units} units`);
   if (r.vs_baseline) L.push(`vs baseline: at_or_below=${r.vs_baseline.at_or_below}`);
+  if (r.top_records?.length) L.push(`dearest records: ${r.top_records.map((t) => `${t.id} (${t.total_units} units, ${t.denies} denies)`).join(', ')}`);
+  if (r.inject_instead?.length) L.push(`deny costs more than carrying (switched to injection): ${r.inject_instead.map((t) => `${t.id} (deny ${t.deny_units} > carry ${t.carry_units})`).join(', ')}`);
   return L.join('\n');
 }
 

@@ -296,6 +296,21 @@ function writeAtomic(path, obj) {
   renameSync(tmp, path);
 }
 
+// The last projection, small, for the weekly digest (spec H.5): the digest runs at session start and must not scan transcripts.
+export const LATEST_FILE = 'knowledge-cost-latest.json';
+export function saveLatest(r) {
+  if (!r || r.available === false) return;
+  writeAtomic(join(stateDir(), LATEST_FILE), {
+    measured_at: r.measured_at, window: r.window, sessions_compared: r.sessions_compared, vs_baseline: r.vs_baseline || null,
+    lead: { median: r.lead?.median ?? null, deny_turns_per_session: r.lead?.deny_turns_per_session ?? null },
+    worker: { median: r.worker?.median ?? null, deny_turns_per_session: r.worker?.deny_turns_per_session ?? null },
+    deny_turns: r.deny_turns, weekly_total_units: r.weekly_total_units, top_records: r.top_records || [], inject_instead: r.inject_instead || [],
+  });
+}
+export function readLatest() {
+  try { return JSON.parse(readFileSync(join(stateDir(), LATEST_FILE), 'utf8')); } catch { return null; }
+}
+
 export function readBaseline() {
   try { return JSON.parse(readFileSync(join(stateDir(), BASELINE_FILE), 'utf8')); } catch { return null; }
 }
@@ -330,6 +345,20 @@ export function releaseStatic({ pluginDir = PLUGIN_DIR, contractChars = 0, diges
   return { lead_chars: skills + digestChars, worker_chars: contractChars };
 }
 
+// Per-record cost (spec H.3 and H.5). deny_units = the extra model turns the record's denies cost (one deny shared by several
+// records is split between them); carry_units = what injecting its text once per session would cost instead. A deny_first record
+// whose denies cost more than carrying it is listed in inject_instead (`cost` writes those ids to the deny-overrides file, which
+// the hook honours). Guards are never listed: they deny every match. top_records = the dearest records by deny + carry.
+const TOP_RECORDS = 5;
+function recordCosts(perRecord) {
+  const rows = [...perRecord.values()].map((r) => ({ ...r, deny_units: Math.round(r.deny_units), carry_units: Math.round(r.carry_units), total_units: Math.round(r.deny_units + r.carry_units) }));
+  const top_records = [...rows].sort((a, b) => b.total_units - a.total_units).slice(0, TOP_RECORDS)
+    .map((r) => ({ id: r.id, fires: r.fires, denies: r.denies, deny_units: r.deny_units, carry_units: r.carry_units, total_units: r.total_units }));
+  const inject_instead = rows.filter((r) => r.deny_first && !r.guard && r.denies > 0 && r.deny_units > r.carry_units)
+    .map((r) => ({ id: r.id, denies: r.denies, deny_units: r.deny_units, carry_units: r.carry_units })).sort((a, b) => a.id.localeCompare(b.id));
+  return { top_records, inject_instead };
+}
+
 // Projection of the new design from knowledge-fires.jsonl rows (written by shadow mode), compared with the legacy
 // delivery over the SAME sessions. Per scanned session:
 //   baseline  = what the legacy path delivers (injections + guard denies), as measured in the transcript
@@ -359,6 +388,7 @@ export async function project({ since = '14d', root, cfg = DEFAULTS, file, scans
   }
   const known = new Set(scans.map((s) => sessKey(s.sessionId, s.agentId)));
   const legacyRows = [];
+  const perRecord = new Map();
   const out = [];
   let noChars = 0;
   let capped = 0;
@@ -377,16 +407,33 @@ export async function project({ since = '14d', root, cfg = DEFAULTS, file, scans
     const staticUnits = injectionUnits(tokensOf(staticChars, c), N, c);
     let fireUnits = 0; let fireDenyUnits = 0; let fireChars = 0; let denyN = 0;
     const ctxFallback = turns.length ? median(turns.map((t) => t.ctx)) : c.fallbackContextTokens;
+    const rec = (id) => (perRecord.get(id) || perRecord.set(id, { id, fires: 0, denies: 0, deny_units: 0, carry_units: 0, guard: false, deny_first: false }).get(id));
+    const carried = new Set();
+    const denyEvents = new Map(); // the rows of one deny share a timestamp (one decision, one extra model turn)
     for (const f of (byKey.get(k) || []).sort((a, b) => a._at - b._at)) {
       const ch = Number(f.chars);
       if (!Number.isFinite(ch)) noChars += 1;
       const n = Number.isFinite(ch) ? ch : 0;
       const turnIdx = turns.filter((t) => t.ts != null && t.ts <= f._at).length;
-      fireUnits += injectionUnits(tokensOf(n, c), N - turnIdx, c);
+      const u = injectionUnits(tokensOf(n, c), N - turnIdx, c);
+      fireUnits += u;
       fireChars += n;
+      const r = rec(String(f.id));
+      r.fires += 1;
+      if (!carried.has(r.id)) { carried.add(r.id); r.carry_units += u; } // what injecting it once instead of denying would cost
       if (f.would_deny) {
-        if (denyN < c.denyCap) { denyN += 1; fireDenyUnits += denyUnits(contextAt(turns, f._at) ?? ctxFallback, c); } else capped += 1;
+        const key = String(f.ts ?? f.at);
+        if (!denyEvents.has(key)) denyEvents.set(key, { at: f._at, rows: [] });
+        denyEvents.get(key).rows.push(f);
       }
+    }
+    for (const ev of denyEvents.values()) {
+      const guard = ev.rows.some((f) => f.enforce === 'guard');
+      if (!guard && denyN >= c.denyCap) { capped += 1; continue; } // a guard is uncapped; deny_first stops at the cap
+      denyN += 1;
+      const d = denyUnits(contextAt(turns, ev.at) ?? ctxFallback, c);
+      fireDenyUnits += d;
+      for (const f of ev.rows) { const r = rec(String(f.id)); r.denies += 1; r.deny_units += d / ev.rows.length; if (f.enforce === 'guard') r.guard = true; else r.deny_first = true; }
     }
     legacyRows.push(base);
     out.push({
@@ -405,7 +452,7 @@ export async function project({ since = '14d', root, cfg = DEFAULTS, file, scans
     sessions_without_transcript: [...byKey.keys()].filter((k) => !known.has(k)).length,
     sessions_compared: out.length,
     suppressed_legacy_rules: sup.length, static_added_chars: add,
-    ...aggregate(out, days), assumptions: ASSUMPTIONS,
+    ...aggregate(out, days), ...recordCosts(perRecord), assumptions: ASSUMPTIONS,
   };
   if (out.length) {
     const base = aggregate(legacyRows, days);
