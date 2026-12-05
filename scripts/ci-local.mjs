@@ -126,7 +126,7 @@
 
 import { spawnSync } from 'node:child_process';
 import {
-  mkdtempSync, rmSync, readFileSync, readdirSync, existsSync, statSync, realpathSync,
+  mkdtempSync, rmSync, readFileSync, readdirSync, existsSync, statSync, realpathSync, linkSync, copyFileSync,
 } from 'node:fs';
 import { join, dirname, resolve, relative, delimiter, win32, posix } from 'node:path';
 import { tmpdir, availableParallelism, homedir } from 'node:os';
@@ -510,15 +510,36 @@ function rmDirWithRetries(dir, attempts = 6) {
 }
 
 // Strip any PATH entry that would resolve one of `names` — used to hide
-// `claude` the way the GitHub Actions runner lacks it.
-function hideFromPath(env, names) {
+// `claude` the way the GitHub Actions runner lacks it. A dropped entry that
+// also holds one of `keep` (node: an npm-global `claude` shim sits beside
+// node in the same dir on Windows nvm and some Linux setups) is not lost
+// whole: it is replaced, in place, by `keepDir` holding only links to those
+// executables, so a `node` spawned by a test, a hook or a bash script still
+// resolves, as it does on the runner. Without `keepDir` the entry is dropped.
+export function hideFromPath(env, names, keep = [], keepDir = null) {
   const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'PATH';
   const dirs = String(env[pathKey] || '').split(delimiter).filter(Boolean);
-  const kept = dirs.filter((dir) => !names.some((name) => existsSync(join(dir, name))));
+  const kept = [];
+  for (const dir of dirs) {
+    if (!names.some((name) => existsSync(join(dir, name)))) { kept.push(dir); continue; }
+    if (!keepDir) continue;
+    let linked = false;
+    for (const k of keep) {
+      const src = join(dir, k);
+      if (!existsSync(src)) continue;
+      const dst = join(keepDir, k);
+      if (!existsSync(dst)) {
+        try { linkSync(realpathSync(src), dst); } catch { copyFileSync(src, dst); }
+      }
+      linked = true;
+    }
+    if (linked && !kept.includes(keepDir)) kept.push(keepDir);
+  }
   return { ...env, [pathKey]: kept.join(delimiter) };
 }
 
 const CLAUDE_BIN_NAMES = ['claude', 'claude.exe', 'claude.cmd', 'claude.ps1'];
+const KEEP_BIN_NAMES = ['node', 'node.exe'];
 
 // Read the checkout depth a workflow file asks for, at the given path. A
 // missing `fetch-depth:` line means actions/checkout's own default, which is
@@ -1040,7 +1061,9 @@ function runSuiteParity(name, ref) {
       fetchShaIntoTempRepo(workDir, REPO_ROOT, sha, depth);
     }
 
-    const env = hideFromPath(baseChildEnv(), CLAUDE_BIN_NAMES);
+    const binDir = trackTempDir(mkdtempSync(join(tmpdir(), `ci-local-parity-${process.pid}-bin-`)));
+    dirsToClean.push(binDir);
+    const env = hideFromPath(baseChildEnv(), CLAUDE_BIN_NAMES, KEEP_BIN_NAMES, binDir);
     return runSuiteIn(name, workDir, env, true);
   } finally {
     for (const d of dirsToClean) untrackTempDir(d);
