@@ -47,3 +47,13 @@
 ### Leg 8
 
 - The scope tripwire now treats a brief path written as a glob (`*` within a segment, `**` across segments) or with a `<placeholder>` segment as naming the files it covers. A pattern never matches outside its directory, and a bare `*` names nothing.
+
+### Leg 2: action triggers in hooks
+
+- Knowledge records now fire when the action they govern happens. One shared module, `hooks/lib/knowledge-hook.mjs`, serves six channels from hook processes that already run on each event, so there is no new hook entry and no extra node process per tool call: `session-start`, `prompt` and `event-turn` and `after-tool` through `hooks/advisory-b.mjs`, `before-tool` through `hooks/subagent-context.mjs` (its main-thread early exit now comes after the knowledge step, so the lead is covered on every tool call), and `spawn` through `hooks/lib/sg-finish.mjs`. The prompt channel gets text already stripped by `userOwnText`. Frustration is delivered by the capture hook (leg 3).
+- New plugin option `knowledge_actions` (`off`, `shadow`, `active`; default `shadow`). In shadow the hooks decide and log but inject and deny nothing. The rollout change id `knowledge-actions-active` turns the default into `active` once its date is reached. A standing rule that an active record names in `legacy` stops firing in active mode only (`matchRules`).
+- Fire log: one row per fire in `telemetry/knowledge-fires.jsonl`, shadow or live, with `ts`, `session_id`, `agent_id` (empty for the main thread), `id`, `trigger`, `channel`, `enforce`, `chars`, `would_deny` and `shadow`; `scripts/lib/knowledge-cost.mjs` reads it for the projection. Errors go to `knowledge-errors.jsonl` and records dropped by the character budget to `knowledge-budget-drops.jsonl`.
+- Guard denies and `deny_first` denies share one cap of 3 per agent per session; after that the record's text is injected instead. Remind never denies. A hook error fails open: no injection and no deny. Nothing is injected when nothing fires.
+- Spawn: the built-in batched-release record fires on the second fix-round or landing brief of a session, not the first and not an ordinary leg brief.
+- `loadKnowledge` and `openKnowledge` take `{ builtins: false }` to leave the built-in records out, and `AGENT_COMPANION_KNOWLEDGE_BUILTINS=off` does the same for a test that spawns a process. The knowledge CLI, matcher and store tests use it, because the built-in records now appear in an otherwise empty store.
+- Tests: `knowledge-hook.test.mjs` (every channel fires and near-misses in shadow and active mode, the shared cap, fail-open, fire-log fields, legacy suppression), `knowledge-hook-spawn.test.mjs`, `knowledge-hook-latency.test.mjs` (p95 at most 30 ms for 200 records).

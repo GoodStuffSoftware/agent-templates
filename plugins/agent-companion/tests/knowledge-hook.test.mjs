@@ -236,3 +236,19 @@ test('legacy suppression in matchRules happens in active mode only', withFx((fx)
   seed([{ ...base, id: 'replaces-poll', text: 'One wait.', legacy: 'poll-guard-doctrine', status: 'pending', triggers: [{ on: 'session-start' }] }]);
   assert.ok(legacyIds(fx, 'active').includes('poll-guard-doctrine'), 'a pending record replaces nothing');
 }, [{ ...base, id: 'replaces-poll', text: 'One wait.', legacy: 'poll-guard-doctrine', triggers: [{ on: 'session-start' }] }]));
+
+test('subagents: before-tool denies and after-tool injects for a worker, with the worker agent_id in the row', withFx((fx) => {
+  const s = sid();
+  const agent = { agent_id: 'agent-abc123', agent_type: 'agent-companion:ac-sonnet-high' };
+  const pre = runHook(BEFORE, { session_id: s, cwd: fx.dir, ...agent, tool_name: 'Bash', tool_input: { command: 'gadgetctl go' } }, { env: envFor('active') });
+  assert.equal(pre.status, 0, pre.stderr);
+  assert.equal(decisionOf(pre.json), 'deny');
+  assert.ok(reasonOf(pre).includes('GUARD-TEXT'));
+  const post = runHook(ADVISORY, { session_id: s, cwd: fx.dir, ...agent, tool_name: 'Bash', tool_input: { command: 'run it' }, tool_response: { stdout: 'ZETA-FAILED', stderr: '' } }, { args: ['--event', 'tick'], env: envFor('active') });
+  assert.equal(post.status, 0, post.stderr);
+  assert.ok(ctxOf(post).includes('AFTER-TEXT'), post.stdout);
+  assert.deepEqual(firesOf(fx).filter((x) => x.session_id === s).map((x) => x.agent_id), ['agent-abc123', 'agent-abc123']);
+  // a worker's session start stays silent: that channel is the lead's
+  const start = runHook(ADVISORY, { session_id: s, cwd: fx.dir, ...agent, hook_event_name: 'SessionStart', source: 'compact' }, { args: ['--event', 'session-start'], env: envFor('active') });
+  assert.ok(!ctxOf(start).includes('START-TEXT'));
+}));
