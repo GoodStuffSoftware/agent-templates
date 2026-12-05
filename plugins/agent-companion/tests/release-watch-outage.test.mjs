@@ -85,7 +85,7 @@ function worker(id, start, end, { peak = 50000, failing = false, tools = [], too
 // 51 workers in the window: 43 outside the outage, 8 inside it (5 of them past 150K context, 3 with start failures).
 function fixture({ outage = true, tool = 'Bash', failing = true } = {}) {
   let rows = '';
-  for (const t of every(FROM, NOW, 2 * MIN)) if (!outage || t < OUT_A || t >= OUT_B) rows += row({ v: 2, at: iso(t), hook: 'x' });
+  for (const t of every(FROM, NOW, 2 * MIN)) if (!outage || t < OUT_A || t >= OUT_B) rows += row({ at: iso(t), session_id: 's', agent_id: null, agent_type: null, caller_is_subagent: false, runner: null, cmd_key: 'x', exit: 0, failed: false }); // the shape hooks/bash-exit.mjs writes
   writeFileSync(join(telDir, 'bash-exit.jsonl'), rows); // 0.31.91: the outage detector reads tool-hook files only
   writeFileSync(join(telDir, 'spawns.jsonl'), every(FROM, NOW, 5 * MIN).filter((t) => !outage || t < OUT_A || t >= OUT_B).map((t) => row({ at: iso(t), session_id: "s" })).join(""));
   for (let i = 0; i < 43; i++) { const s = FROM + (i % 12) * 5 * MIN + (i < 20 ? 0 : 2 * HOUR + 20 * MIN); worker(`n${i}`, s, s + 8 * MIN, { tools: [s + 3 * MIN] }); }

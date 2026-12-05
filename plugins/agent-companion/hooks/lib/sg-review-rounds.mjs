@@ -216,11 +216,13 @@ export function reviewRoundGuard({ isReview, isCanary, p, input, brief, subagent
     appendLog('review-rounds.jsonl', { ...base, action: 'denied', reason: violation.reason, counted: false });
     recordDenial('review-round', p, `${violation.reason}: ${input?.subagent_type || 'an agent'}`);
     // 0.31.91: the denied attempt is a spawns.jsonl row too (no tool_use_id: nothing ran), so telemetry and the release watch see it.
+    // No change_key here: it is derived from the brief, and spawns.jsonl is uploaded when telemetry is on
+    // (review-rounds.jsonl keeps it, local only). Consumers that count spawns must skip denied rows.
     try {
       appendLog('spawns.jsonl', {
         at: base.at, session_id: session, ...runningCopyStamp(p?.cwd, session), subagent_type: input?.subagent_type ?? null,
         spawned_by_agent_type: p?.agent_type, caller_is_subagent: sub, caller_agent_id: callerId,
-        denied: true, denied_by: 'review-round', denied_reason: violation.reason, change_key: key,
+        denied: true, denied_by: 'review-round', denied_reason: violation.reason,
       });
     } catch { /* fail open: the denial itself still stands */ }
     deny(violation.text);
