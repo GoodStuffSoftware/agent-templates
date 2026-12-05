@@ -1,0 +1,158 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { writeFileSync, readFileSync, mkdirSync, existsSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { makeFixture } from './helpers.mjs';
+import {
+  validateRecord, loadKnowledge, editKnowledge, knowledgePath, upsertInto, supersedeIn, retireIn, restoreIn, similarity, findOverlaps,
+  supersededLegacyIds, isLive, KnowledgeError, TEXT_MAX, REGEX_MAX,
+} from '../hooks/lib/knowledge-store.mjs';
+
+const base = (o = {}) => ({ id: 'a-rule', text: 'Always run the linter before you commit.', triggers: [{ on: 'prompt', match: 'commit' }], ...o });
+function seed(records) {
+  const file = knowledgePath();
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, typeof records === 'string' ? records : JSON.stringify({ version: 1, records }));
+  return file;
+}
+const withFx = (fn) => () => { const fx = makeFixture(); try { fn(fx); } finally { fx.cleanup(); } };
+
+test('validateRecord: defaults, errors and limits; never throws', () => {
+  const ok = validateRecord({ id: 'x-y', text: 'Do it.' });
+  assert.ok(ok.ok);
+  assert.deepEqual([ok.record.kind, ok.record.enforce, ok.record.status, ok.record.scope], ['rule', 'inform', 'active', { level: 'global' }]);
+  for (const bad of [null, 'x', [], { text: 'no id' }, { id: 'Bad_Id', text: 'x' }, { id: 'a', text: '' }, { id: 'a', text: 'x'.repeat(TEXT_MAX + 1) },
+    { id: 'a', text: 'x', kind: 'nope' }, { id: 'a', text: 'x', enforce: 'nope' }, { id: 'a', text: 'x', status: 'nope' },
+    { id: 'a', text: 'x', scope: { level: 'project' } }, { id: 'a', text: 'x', scope: { level: 'role' } }, { id: 'a', text: 'x', triggers: 'x' },
+    { id: 'a', text: 'x', triggers: [{ on: 'prompt' }] }, { id: 'a', text: 'x', triggers: [{ on: 'prompt', match: '(' }] },
+    { id: 'a', text: 'x', triggers: [{ on: 'prompt', match: 'a'.repeat(REGEX_MAX + 1) }] }, { id: 'a', text: 'x', triggers: [{ on: 'before-tool' }] },
+    { id: 'a', text: 'x', enforce: 'guard', triggers: [{ on: 'prompt', match: 'x' }] }, { id: 'a', text: 'x', unless: '(' },
+    { id: 'a', text: 'x', valid_from: 'yesterday' }, { id: 'a', text: 'x', source: { by: 'nobody' } }, { id: 'a', text: 'x', examples: 'x' }]) {
+    const v = validateRecord(bad);
+    assert.equal(v.ok, false, JSON.stringify(bad));
+    assert.ok(v.errors.length);
+  }
+  assert.equal(validateRecord(base({ activeFrom: '' })).record.scheduleInvalid, true);
+  assert.equal(validateRecord(base({ activeFrom: ' leads-high ' })).record.activeFrom, 'leads-high');
+  assert.equal(validateRecord(base({ source: { by: 'operator', quote: 'q'.repeat(300) } })).record.source.quote.length, 200);
+  assert.equal(validateRecord(base({ custom_field: 7 })).record.custom_field, 7);
+});
+
+test('loadKnowledge: missing file is empty; bad records are dropped and the rest kept', withFx(() => {
+  assert.deepEqual(loadKnowledge({ force: true }).records, []);
+  seed([base(), { id: 'BAD', text: 'x' }, base({ id: 'a-rule', text: 'dup' }), 5, base({ id: 'second', text: 'Second rule here.' })]);
+  const k = loadKnowledge({ force: true });
+  assert.deepEqual(k.records.map((r) => r.id), ['a-rule', 'second']);
+  assert.equal(k.dropped.length, 3);
+}));
+
+test('loadKnowledge: an unparseable file loads as empty and is reported invalid', withFx(() => {
+  seed('{ not json');
+  const k = loadKnowledge({ force: true });
+  assert.deepEqual(k.records, []);
+  assert.equal(k.fileState, 'invalid');
+}));
+
+test('editKnowledge: atomic write keeps unknown fields and invalid records; refuses an invalid file', withFx(() => {
+  const file = seed([base({ future_field: { a: 1 } }), { id: 'BAD', text: 'kept as authored' }]);
+  const r = editKnowledge((recs) => { recs.push(base({ id: 'added', text: 'Added rule text.' })); return 'ok'; });
+  assert.deepEqual(r, { ok: true, result: 'ok' });
+  const doc = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(doc.version, 1);
+  assert.deepEqual(doc.records.map((x) => x.id), ['a-rule', 'BAD', 'added']);
+  assert.deepEqual(doc.records[0].future_field, { a: 1 });
+  assert.deepEqual(loadKnowledge().records.map((x) => x.id), ['a-rule', 'added']); // cache dropped on write
+  // abort: nothing written
+  const before = readFileSync(file, 'utf8');
+  const bad = editKnowledge(() => { throw new KnowledgeError('nope'); });
+  assert.deepEqual(bad, { ok: false, reason: 'nope' });
+  assert.equal(readFileSync(file, 'utf8'), before);
+  // invalid file refused and left untouched
+  writeFileSync(file, '[1,2');
+  const refused = editKnowledge((recs) => recs.push(base()));
+  assert.equal(refused.ok, false);
+  assert.equal(readFileSync(file, 'utf8'), '[1,2');
+  writeFileSync(file, '{"records": 3}');
+  assert.equal(editKnowledge(() => 1).ok, false);
+}));
+
+test('editKnowledge creates the file when missing', withFx(() => {
+  assert.equal(existsSync(knowledgePath()), false);
+  assert.equal(editKnowledge((recs) => { upsertInto(recs, { text: 'Prefer small commits always.' }); }).ok, true);
+  assert.equal(loadKnowledge({ force: true }).records.length, 1);
+}));
+
+test('similarity and findOverlaps: same meaning scores high, unrelated low, own id skipped', () => {
+  assert.ok(similarity('Always run the linter before commit', 'Always run the linter before you commit') > 0.7);
+  assert.ok(similarity('Always run the linter', 'Prefer tabs over spaces in markdown') < 0.2);
+  const recs = [base(), base({ id: 'other', text: 'Prefer tabs over spaces in markdown tables.', triggers: [] })];
+  assert.deepEqual(findOverlaps(recs, { id: 'new', text: 'Always run the linter before committing code', triggers: [{ on: 'prompt', match: 'x' }] }).map((o) => o.id), ['a-rule']);
+  assert.deepEqual(findOverlaps(recs, { id: 'a-rule', text: recs[0].text, triggers: recs[0].triggers }), []);
+});
+
+test('upsertInto: add, update at >= 0.8, supersede at 0.5-0.8, never two live copies', () => {
+  const recs = [];
+  const a = upsertInto(recs, { text: 'Always run the linter before you commit code to the repo.', triggers: [{ on: 'prompt', match: 'commit' }], source: { by: 'operator' } });
+  assert.equal(a.action, 'added');
+  assert.equal(recs[0].status, 'active');
+  const same = upsertInto(recs, { text: 'Always run the linter before you commit code to the repo!', enforce: 'remind' });
+  assert.equal(same.action, 'updated');
+  assert.equal(recs.length, 1);
+  assert.equal(recs[0].enforce, 'remind');
+  const changed = upsertInto(recs, { text: 'Always run the linter and the unit tests before you commit.' });
+  assert.equal(changed.action, 'superseded');
+  assert.equal(recs.length, 2);
+  assert.equal(recs.filter(isLive).length, 1);
+  assert.equal(recs[0].status, 'superseded');
+  assert.equal(recs[0].superseded_by, changed.id);
+  assert.deepEqual(recs[1].supersedes, [recs[0].id]);
+  assert.ok(recs[1].triggers.length, 'the new record inherits the old triggers');
+  const other = upsertInto(recs, { text: 'Prefer tabs over spaces in markdown tables.' });
+  assert.equal(other.action, 'added');
+  assert.equal(recs.filter(isLive).length, 2);
+});
+
+test('upsertInto: agent source starts pending; explicit id of a retired record is refused; modes force the outcome', () => {
+  const recs = [];
+  upsertInto(recs, { text: 'Remember to ask first.', source: { by: 'agent', session: 's1' } });
+  assert.equal(recs[0].status, 'pending');
+  upsertInto(recs, { id: 'solo', text: 'Prefer tabs over spaces in markdown tables.' });
+  retireIn(recs, 'solo');
+  assert.throws(() => upsertInto(recs, { id: 'solo', text: 'Prefer tabs over spaces in markdown tables.' }), /restore it first/);
+  assert.throws(() => upsertInto(recs, { text: '' }), KnowledgeError);
+  const m = [];
+  upsertInto(m, { id: 'one', text: 'Run the linter before commit please.' });
+  const forced = upsertInto(m, { text: 'Run the linter before commit please.', mode: 'x' }, { mode: 'supersede' });
+  assert.equal(forced.action, 'superseded');
+  assert.throws(() => upsertInto(m, { id: 'one', text: 'zzz yyy xxx' }, { mode: 'add' }), /already exists|restore it first/);
+});
+
+test('supersedeIn, retireIn, restoreIn: links, refusals, and no second live copy on restore', () => {
+  const recs = [];
+  upsertInto(recs, { id: 'old', text: 'Use the staging server for demos.' });
+  upsertInto(recs, { id: 'new', text: 'Use the sandbox tenant for all customer demos.' }, { mode: 'add' });
+  const s = supersedeIn(recs, 'old', 'new');
+  assert.deepEqual(s, { id: 'new', supersededId: 'old' });
+  assert.equal(recs[0].superseded_by, 'new');
+  assert.deepEqual(recs[1].supersedes, ['old']);
+  assert.throws(() => supersedeIn(recs, 'old', 'new'), /already superseded/);
+  assert.throws(() => supersedeIn(recs, 'new', 'new'), /itself/);
+  assert.throws(() => supersedeIn(recs, 'new', 'missing'), /no record/);
+  assert.throws(() => retireIn(recs, 'old'), /superseded by/);
+  retireIn(recs, 'new');
+  assert.equal(recs[1].status, 'retired');
+  assert.throws(() => retireIn(recs, 'new'), /already retired/);
+  assert.equal(restoreIn(recs, 'new').status, 'active');
+  assert.ok(!('valid_to' in recs[1]));
+  assert.throws(() => restoreIn(recs, 'new'), /already active/);
+  // restoring a copy that overlaps a live record is refused
+  upsertInto(recs, { id: 'dup', text: 'Use the sandbox tenant for all customer demos.' }, { mode: 'add' });
+  retireIn(recs, 'new');
+  assert.throws(() => restoreIn(recs, 'new'), /two live copies/);
+  assert.equal(recs.find((r) => r.id === 'new').status, 'retired');
+});
+
+test('supersededLegacyIds lists legacy ids of active records only', () => {
+  const ids = supersededLegacyIds([{ status: 'active', legacy: 'delegate-first' }, { status: 'shadow', legacy: 'x' }, { status: 'retired', legacy: 'y' }, { status: 'active' }]);
+  assert.deepEqual([...ids], ['delegate-first']);
+});

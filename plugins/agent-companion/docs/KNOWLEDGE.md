@@ -2,6 +2,69 @@
 
 Build spec for agent-companion 0.31.92. Approved by the operator 2026-12-05. All parts ship in ONE release on branch `release/0.31.92` (legs push only there; merge, never rebase; `git pull --no-rebase origin release/0.31.92` before every push). This file is public-safe; leg 1 commits it as `plugins/agent-companion/docs/KNOWLEDGE.md` and later legs edit that copy to match what was built.
 
+## Module API (leg 1, built; legs 2-7 build only against this section)
+
+Everything below exists on `release/0.31.92`. Paths are relative to `plugins/agent-companion/`. No function here throws into a hook (store writers throw `KnowledgeError` only inside `editKnowledge`, which returns `{ok:false, reason}`). Import the matcher and store from hooks as `./lib/knowledge-match.mjs` and `./lib/knowledge-store.mjs`.
+
+### Calling pattern for a hook
+
+```js
+import { openKnowledge, matchKnowledge, renderInjection, denyText } from './lib/knowledge-match.mjs';
+const kn = await openKnowledge();                       // once per hook process; loads records, attaches the gate checker if a record has a gate
+const { fires, shadow } = matchKnowledge(event, kn);    // pure; fires = active records, shadow = status:'shadow' records
+const { text, included, dropped } = renderInjection(fires, { maxChars: 1500 });   // whole records only; log `dropped` ids to telemetry
+```
+
+The caller owns everything around the match: the `knowledge_actions` setting and the `knowledge-actions-active` rollout (shadow vs active vs off), once-per-(session, agent) markers, `deny_first` counters and caps, legacy-rule suppression, telemetry rows, and the hook output JSON.
+
+### hooks/lib/knowledge-match.mjs
+
+- `openKnowledge({force?}) -> Promise<{records, dropped, fileState, path, gateCheck}>`. Built-ins merged with `knowledge.json`, every record validated. `gateCheck` is `rules.mjs` `gateSatisfied` when any record has `gate`, else `null`. Never rejects.
+- `matchKnowledge(event, kn, {gateCheck?, now?}) -> {fires: Fire[], shadow: Fire[]}`. `kn` is the object from `openKnowledge()` or `{records}`; `now` is a Date, ISO string or epoch ms (default: the clock, or `AGENT_COMPANION_FAKE_NOW`). Records keep file order. Honors `scope`, `triggers`, `unless` (guard only), `status`, `activeFrom`/`after`, `valid_from`/`valid_to` and `gate`. A record with no triggers (recall only) never fires; `pending`, `superseded`, `retired` never fire. A `guard` record fires on `before-tool` only, and not when its `unless` matches the args.
+- Event: `{channel, tool?, args?, result?, text?, agentId?, agentType?, isSubagent?, role?, project?, cwd?, sessionId?}`.
+  - `channel`: `session-start` | `prompt` | `before-tool` | `after-tool` | `spawn` | `event-turn` | `frustration`. Any other value returns no fires.
+  - `tool`: tool name (before/after-tool). `args`: the tool input object or an already-flat string (before/after-tool). `result`: the tool result text (after-tool; cut to 4000 chars).
+  - `text`: for `prompt` the prompt text ALREADY stripped with `userOwnText()` (`hooks/lib/rules.mjs`); for `spawn` the brief text.
+  - `isSubagent`: false or absent = main thread = `lead`; true = `worker` plus `role`. `role`: the brief `ROLE:` value (`writer`, `reviewer`, ...). A `spawn` event describes the subagent about to start, so it is always `worker` + `role` whatever the caller is.
+  - `project` (project name) and `cwd`: a scope project glob matches the name, any single cwd segment (glob without `/`), or the whole cwd (glob with `/`; `**` spans folders), case-insensitive. `sessionId` is passed to the gate check. `agentId` and `agentType` are carried for the caller's markers; the matcher does not read them.
+  - `session-start`, `event-turn` and `frustration` records fire whenever the channel matches (the caller decides that the event happened). `prompt` and `spawn` use their `match` regex over `text` (a `spawn` trigger without `match` fits every brief; its `roles` is checked against `worker` + `role`). `before-tool` and `after-tool` use `tool` over the tool name, `args` over `canonicalArgs(args)`, and (after-tool) `result` over `result`.
+- Fire: `{id, record, text, enforce, kind, channel, trigger, deny, denyFirst, repeat, chars}`. `text` and `enforce` are the effective values after an `after` overlay. `deny` = a guard record that fires (deny the call, reason = `text`). `denyFirst` = a `remind` record with `deny_first` on a before-tool call. `repeat` = `'once'` (default) or `'every'`. `trigger` = the trigger object that matched.
+- `renderInjection(fires, {maxChars=1500, prefix=''}) -> {text, included: id[], dropped: id[], chars}`: one `- text` line per record; whole records only (a record that does not fit goes to `dropped`, never cut).
+- `denyText(fires, {retry=false}) -> string`: record texts, one per line; `retry` appends `RETRY_LINE` ("Retry the same call unchanged and it runs.") for `deny_first` groups. `groupKey(fires) -> string`: sorted ids joined with `+` (the "once per group" marker key). `RETRY_LINE` is exported.
+- `canonicalArgs(input) -> string`: the one-line form the `args` regex runs on. A string is whitespace-collapsed; an object lists string values of `command, file_path, path, pattern, url, query, subagent_type, description, prompt` (in that order) first, then the other keys sorted as `key=value` (non-strings as JSON); at most 4000 chars. So a Bash call is its command text first.
+- `compileRegex(src) -> RegExp|null` (case-insensitive, cached, null when longer than 400 chars or invalid), `eventRoles(event) -> string[]`, `inScope(record, event) -> boolean`, `projectMatches(globs, project, cwd)`, `effectiveRecord(record, now) -> record|null` (null = the schedule holds it off).
+- `checkExamples(record) -> {ok, failures: [{kind, example, reason}]}`: runs the record's `examples: {fire: [...], skip: [...]}` through the matcher alone (status forced active; gate, schedule and validity window ignored; scope and triggers under test). An example is a string (prompt or spawn text, for the record's first trigger) or an event object (`{tool, args, ...}`; tool triggers need the object form); missing event fields default from the record's scope (first literal project, first role). `lint` (leg 4) and the layer-1 tests call this.
+
+### hooks/lib/knowledge-store.mjs
+
+- Constants: `KNOWLEDGE_VERSION`, `TEXT_MAX` 600, `REGEX_MAX` 400, `QUOTE_MAX` 200, `KINDS`, `ENFORCE_LEVELS`, `STATUSES`, `LIVE_STATUSES` (`active`, `shadow`, `pending`), `ROLES`, `TRIGGER_ONS` (= `CHANNELS`), `SCOPE_LEVELS`, `REPEATS`, `SOURCE_BY`, `OVERLAP_THRESHOLD` 0.5, `UPDATE_THRESHOLD` 0.8. `class KnowledgeError`.
+- `knowledgePath() -> string` (`<config dir>/knowledge.json`). `readKnowledgeFile(file?) -> {state: 'missing'|'empty'|'ok'|'invalid', doc, reason?}` (raw, unvalidated).
+- `validateRecord(raw) -> {ok, errors: string[], record|null}`. The normalised copy keeps unknown fields; defaults: `kind` rule, `enforce` inform (a missing `enforce` is `inform`), `status` active, `scope` global, `triggers` []. `scheduleInvalid` is set when `activeFrom` is present but blank.
+- `loadKnowledge({force?}) -> {records, dropped: [{id, errors}], fileState, path}`: sync, memoised on the file's mtime and size; built-ins first (`knowledge-builtins.mjs` `builtinRecords()`, filled by leg 6); a user record with a built-in's id is shallow-merged over it. Bad records are dropped (one row per distinct file state in `knowledge-drops.jsonl`); a duplicate id keeps the first.
+- `isLive(record)`, `supersededLegacyIds(records) -> Set<string>` (the `legacy` ids of ACTIVE records; a hook applies it only when `knowledge_actions` is active).
+- `editKnowledge(mutate) -> {ok:true, result} | {ok:false, reason}`: lock, read, `mutate(rawRecords)` edits the array in place and returns a result, atomic write. Refuses (file untouched) when the file is not valid JSON with a `records` array; keeps unknown fields and records the validator would drop. All writes go through it.
+- Lifecycle helpers, each called INSIDE an `editKnowledge` mutate on the raw array; each throws `KnowledgeError` (nothing written) on a refusal:
+  - `upsertInto(records, incoming, {mode='auto'|'add'|'update'|'supersede', now?}) -> {action: 'added'|'updated'|'superseded', id, supersededId?, overlap?}`. `incoming`: `{text, id?, kind?, scope?, triggers?, enforce?, unless?, repeat?, deny_first?, gate?, legacy?, examples?, activeFrom?, after?, source?, status?}`. Overlap >= 0.8 updates the existing live record (a second source is added to its `corroboration`); 0.5 to 0.8 (or the same trigger family at a lower boost threshold) supersedes it (new record; the old one gets `status: superseded`, `superseded_by`, `valid_to`; the new one inherits the old fields the caller did not give and lists the old id in `supersedes`); otherwise it adds. `source.by === 'agent'` starts `pending` (leg 3's approval gate), anything else `active`. Never leaves two live overlapping copies.
+  - `supersedeIn(records, oldId, newId) -> {id, supersededId}`, `retireIn(records, id) -> {id}` (remembers `retired_from`), `restoreIn(records, id) -> {id, status}` (refused when it would leave two live overlapping copies).
+  - `similarity(a, b) -> 0..1` (token Jaccard), `findOverlaps(records, candidate) -> [{id, record, score, overlaps}]`, `overlapScore`, `triggerFamilies`, `sharesFamily`, `slugFor(text, takenSet) -> id`, `isKebab(s)`.
+- One-shot write: `editKnowledge((recs) => upsertInto(recs, {text, triggers, source: {by:'agent', at, session, quote}}))`.
+
+### CLI: scripts/knowledge.mjs (later legs add subcommands without touching a shared switch)
+
+`scripts/knowledge.mjs` discovers every `scripts/lib/knowledge-cmds/*.mjs` at start-up. A leg adds a command by adding ONE new file there that exports `command`:
+
+```js
+export const command = {
+  name: 'lint',                       // the subcommand word; must equal the file name
+  summary: 'one line for --help',
+  usage: 'lint [--scope s] [--json]',
+  booleans: ['json'],                 // flags that take no value (every other --flag takes the next word; --flag=value also works)
+  async run({ args, flags, json, out, err }) { /* ... */ return 0; },   // args = positionals after the command; flags = {name: string|true}; returns the exit code
+};
+```
+
+`json` is true when `--json` was given. `out(line)` and `err(line)` print one line. Shared helpers: `scripts/lib/knowledge-cli.mjs` exports `parseArgs(argv, booleans)`, `COMMAND_DIR`, `loadCommands() -> Promise<Map>`, `main(argv, io?) -> Promise<number>`, `fmtRecord(record)`, `parseJsonFlag(value, label)`. Built-in commands: `list`, `show`, `test`, `match`, `upsert`, `supersede`, `retire`, `restore`. `/ac knowledge <args>` runs `node scripts/knowledge.mjs <args>`. Telemetry rows for fires (`telemetry/knowledge-fires.jsonl`) belong to leg 2.
+
 ## Problem (measured)
 
 - Rules are delivered per channel (session start, prompt, spawn brief, event turn) under char caps. Measured on a real install: lead session start 2957/3400, child lead 3311/3400, one spawn brief 4131/4200; a brief that matches every keyword wants 12,438 chars and drops 4+ whole rules. `lib/session-delta.mjs` slices rule text at 400 chars, so rules arrive cut mid-sentence.
