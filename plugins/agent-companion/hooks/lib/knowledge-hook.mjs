@@ -46,6 +46,15 @@ const stateName = (p) => `knowledge-${clean(sid(p)) || 'nosession'}-${clean(agen
 const lastSegment = (cwd) => String(cwd || '').replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop() || '';
 const iso = () => new Date().toISOString();
 
+// The one place an event is built from a hook payload: who is calling (a subagent when the payload carries an agent id), the
+// project (the last segment of cwd) and the session. Every channel uses it, and `knowledge.mjs replay` imports it so the offline
+// matcher sees the same event the hook did. `extra` carries the channel and its own fields (tool, args, text, role, result).
+export function buildEvent(p, extra = {}) {
+  const cwd = typeof p?.cwd === 'string' ? p.cwd : '';
+  return { isSubagent: callerIsSubagent(p), agentId: agentOf(p), agentType: p?.agent_type, project: lastSegment(cwd), cwd, sessionId: sid(p), ...extra };
+}
+export const buildSpawnEvent = (p, brief, role = '') => buildEvent(p, { channel: 'spawn', text: String(brief ?? ''), role: String(role || '').toLowerCase() });
+
 function readState(p) {
   const raw = readJson(stateFile(stateName(p)), null);
   const ok = raw && typeof raw === 'object' && !Array.isArray(raw);
@@ -85,9 +94,13 @@ function resultText(r) {
 // What a fire says about its trigger, short: the tool for a tool event, else the trigger's own regex, else the channel.
 const triggerOf = (f, ev) => String((ev.tool && (f.channel === 'before-tool' || f.channel === 'after-tool')) ? ev.tool : (f.trigger?.match || f.channel)).slice(0, 80);
 
-// Heartbeat (spec G.3): one cheap counter per hook event, written even when nothing matches, so the digest can tell "the hook never ran"
-// from "the hook ran and matched nothing". telemetry/knowledge-hook-events.json = { v, days: { 'YYYY-MM-DD': { <event>: { n, last,
-// vers: { <plugin version>: n } } } } }, the last HEARTBEAT_DAYS days. Off mode writes nothing; fixture sessions never reach it.
+// Heartbeat (spec G.3): one cheap beat per hook event, recorded even when nothing matches, so the digest can tell "the hook never
+// ran" from "the hook ran and matched nothing". telemetry/knowledge-hook-events.json = { v, days: { 'YYYY-MM-DD': { <event>: { n,
+// last, vers: { <plugin version>: n } } } } }, the last HEARTBEAT_DAYS days. It proves liveness and the hook copy's version, not
+// volume: a beat for an event type and version already recorded in the last HEARTBEAT_GAP_MS is skipped (a write costs about 15 ms
+// on Windows, which a hook latency budget of 30 ms cannot spend on every tool call), so n counts recorded beats. Off mode writes
+// nothing; fixture sessions never reach it; a failed or racing write loses a beat and nothing else.
+export const HEARTBEAT_GAP_MS = 60_000;
 function heartbeat(event, p) {
   try {
     if (isFixtureSession(sid(p))) return;
@@ -95,8 +108,10 @@ function heartbeat(event, p) {
     const raw = readJson(file, null);
     const days = raw && raw.days && typeof raw.days === 'object' && !Array.isArray(raw.days) ? raw.days : {};
     const now = iso();
-    const e = ((days[now.slice(0, 10)] ||= {})[event] ||= { n: 0, vers: {} });
     const v = pluginVersion() || 'unknown';
+    const prior = days[now.slice(0, 10)]?.[event];
+    if (prior?.vers?.[v] && Date.parse(now) - Date.parse(prior.last) < HEARTBEAT_GAP_MS) return;
+    const e = ((days[now.slice(0, 10)] ||= {})[event] ||= { n: 0, vers: {} });
     e.n = (Number(e.n) || 0) + 1; e.last = now; e.vers = e.vers && typeof e.vers === 'object' ? e.vers : {}; e.vers[v] = (Number(e.vers[v]) || 0) + 1;
     for (const d of Object.keys(days).sort().slice(0, -HEARTBEAT_DAYS)) delete days[d];
     writeJsonAtomic(file, { v: 1, days });
@@ -179,8 +194,7 @@ async function run(channels, p, { maxChars = TOOL_MAX, markers = true, pointer =
     if (!records.length) return EMPTY;
     const extra = prep ? await prep(records) : { channel: label };
     if (!extra) return EMPTY;
-    const cwd = typeof p.cwd === 'string' ? p.cwd : '';
-    const ev = { isSubagent: callerIsSubagent(p), agentId: agentOf(p), agentType: p.agent_type, project: lastSegment(cwd), cwd, sessionId: sid(p), ...extra };
+    const ev = buildEvent(p, extra);
     if (ev.isSubagent && needsRole(records)) ev.role = await roleOf(p);
     const kn = { records: records.filter((r) => hasTrigger(r, [ev.channel])), gateCheck: null };
     if (kn.records.some((r) => r.gate)) kn.gateCheck = (await import('./rules.mjs')).gateSatisfied;
@@ -236,8 +250,7 @@ export function knowledgeSpawn({ p, brief, role = '', gateCheck = null, isCanary
     try {
       const records = S.loadKnowledge().records.filter((r) => isLiveRec(r) && hasTrigger(r, ['spawn']));
       if (records.length) {
-        const cwd = typeof p.cwd === 'string' ? p.cwd : '';
-        const ev = { channel: 'spawn', text: String(brief ?? ''), role: String(role || '').toLowerCase(), isSubagent: callerIsSubagent(p), agentId: agentOf(p), project: lastSegment(cwd), cwd, sessionId: sid(p) };
+        const ev = buildSpawnEvent(p, brief, role);
         const matched = M.matchKnowledge(ev, { records, gateCheck });
         if (matched.fires.length || matched.shadow.length) {
           const d = decide({ channel: 'spawn', p, ev, matched, mode, maxChars: TOOL_MAX, markers: false, prefix: SPAWN_HEADER, pointer: '' });

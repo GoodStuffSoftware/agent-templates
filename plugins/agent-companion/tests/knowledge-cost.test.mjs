@@ -191,6 +191,37 @@ test('CLI: baseline --json and bad window', async () => {
   } finally { fx.cleanup(); }
 });
 
+// Spec H.3: a deny_first record whose denies cost more than injecting its text once is listed per record (inject_instead);
+// a guard is never listed, and a deny shared by two records is split between them.
+test('project: inject_instead lists a deny_first record whose denies cost more than carrying it, never a guard', async () => {
+  const fx = makeFixture();
+  try {
+    const root = build(fx);
+    const rowsOf = (ts, id, enforce, chars) => ({ ts: at(ts), session: 'sess1', id, enforce, trigger: 'before-tool', channel: 'before-tool', chars, would_deny: true });
+    const fires = [
+      // one decision (shared ts) denies two records: deny_first 'big-rule' with tiny text, and a guard
+      rowsOf(2.5, 'big-rule', 'deny_first', 20), rowsOf(2.5, 'never-inject', 'guard', 20),
+      // a second decision denies 'big-rule' alone
+      rowsOf(2.6, 'big-rule', 'deny_first', 20),
+      // 'long-text' is denied once but carrying it would cost far more than the deny turn
+      rowsOf(2.7, 'long-text', 'deny_first', 60000),
+    ];
+    writeFileSync(join(telemetryDir(), 'knowledge-fires.jsonl'), fires.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    const p = await project({ since: '1d', root, suppressTexts: [], staticAdds: { lead_chars: 0, worker_chars: 0 } });
+    assert.equal(p.available, true);
+    const ids = p.inject_instead.map((r) => r.id);
+    assert.deepEqual(ids, ['big-rule'], JSON.stringify(p.inject_instead));
+    assert.ok(!ids.includes('never-inject'), 'a guard denies every match and is never switched');
+    assert.ok(!ids.includes('long-text'), 'carrying it costs more than denying it');
+    const big = p.inject_instead[0];
+    assert.equal(big.denies, 2);
+    assert.ok(big.deny_units > big.carry_units);
+    const top = Object.fromEntries(p.top_records.map((r) => [r.id, r]));
+    assert.equal(top['never-inject'].denies, 1);
+    assert.ok(top['never-inject'].deny_units < top['big-rule'].deny_units, 'the shared deny is split between its records');
+  } finally { fx.cleanup(); }
+});
+
 test('scanFile: turns before the window are dropped like the injections (a stale session does not score as zero)', async () => {
   const fx = makeFixture();
   try {

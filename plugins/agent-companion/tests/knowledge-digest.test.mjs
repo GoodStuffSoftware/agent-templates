@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { makeFixture } from './helpers.mjs';
 import { knowledgePath } from '../hooks/lib/knowledge-store.mjs';
+import { telemetryDir } from '../hooks/lib/context.mjs';
+import { saveLatest } from '../scripts/lib/knowledge-cost.mjs';
 import { main } from '../scripts/lib/knowledge-cli.mjs';
 import { logRow, IGNORED_FILE, PROMOTIONS_FILE } from '../scripts/lib/knowledge-lifecycle.mjs';
 import { buildDigest, digestLine, sessionDigestLine, parseSince, LINE_MAX } from '../scripts/lib/knowledge-cmds/digest.mjs';
@@ -99,4 +101,64 @@ test('session line: once per session, and not again while the text is unchanged'
 test('session line is empty and writes nothing when there are no items', withFx(async () => {
   seed([rec()]);
   assert.equal(sessionDigestLine({ sessionId: 's1' }), '');
+}));
+
+// ---- spec G.3: the heartbeat flags, spec H.5: the weekly cost line ---------------------------------------------------------
+const today = () => new Date().toISOString().slice(0, 10);
+function seedHeartbeat(events) {
+  const file = join(telemetryDir(), 'knowledge-hook-events.json');
+  mkdirSync(dirname(file), { recursive: true });
+  const day = {};
+  for (const [ev, [n, v]] of Object.entries(events)) day[ev] = { n, last: new Date().toISOString(), vers: { [v]: n } };
+  writeFileSync(file, JSON.stringify({ v: 1, days: { [today()]: day } }));
+}
+
+test('heartbeat: no file reports recorded:false and flags nothing', withFx(async () => {
+  seed([rec()]);
+  const d = buildDigest();
+  assert.deepEqual(d.heartbeat, { recorded: false, counts: {}, missing: [], stale: [] });
+  assert.equal(digestLine(d), '');
+}));
+
+test('heartbeat: an event type with zero invocations where others ran is flagged, and a stale hook copy version', withFx(async () => {
+  seed([rec()]);
+  seedHeartbeat({ 'session-start': [3, '0.0.1'], prompt: [5, '0.0.1'], 'before-tool': [9, '0.0.1'] });
+  const d = buildDigest();
+  assert.equal(d.heartbeat.recorded, true);
+  assert.deepEqual(d.heartbeat.missing, ['after-tool', 'spawn']);
+  assert.deepEqual(d.heartbeat.stale, ['0.0.1']);
+  const line = digestLine(d);
+  assert.match(line, /no hook events: after-tool, spawn/);
+  assert.match(line, /stale hook copy 0\.0\.1/);
+  assert.match((await cli('digest')).out, /ZERO invocations: after-tool, spawn/);
+}));
+
+test('heartbeat: all event types present at the current version flags nothing', withFx(async () => {
+  seed([rec()]);
+  const cur = JSON.parse(readFileSync(new URL('../.claude-plugin/plugin.json', import.meta.url), 'utf8')).version;
+  seedHeartbeat({ 'session-start': [1, cur], prompt: [1, cur], 'before-tool': [1, cur], 'after-tool': [1, cur], spawn: [1, cur] });
+  const d = buildDigest();
+  assert.deepEqual([d.heartbeat.missing, d.heartbeat.stale], [[], []]);
+  assert.equal(digestLine(d), '');
+}));
+
+test('cost line: a week above the baseline names the dearest records with a proposed change; at or below it stays quiet', withFx(async () => {
+  seed([rec()]);
+  assert.equal(buildDigest().cost, null);
+  const base = {
+    measured_at: new Date().toISOString(), sessions_compared: 4, weekly_total_units: 900,
+    lead: { deny_turns_per_session: 1 }, worker: { deny_turns_per_session: 0 },
+    top_records: [{ id: 'fmt-first', deny_units: 500, carry_units: 100 }, { id: 'other', deny_units: 50, carry_units: 200 }],
+    inject_instead: [],
+  };
+  saveLatest({ ...base, vs_baseline: { at_or_below: true } });
+  assert.deepEqual(buildDigest().cost.proposals, []);
+  assert.equal(digestLine(buildDigest()), '');
+  saveLatest({ ...base, vs_baseline: { at_or_below: false, lead_median: 10, worker_median: 5 } });
+  const d = buildDigest();
+  assert.deepEqual(d.cost.proposals, [
+    { id: 'fmt-first', change: 'inject instead of deny' },
+    { id: 'other', change: 'narrow the trigger or retire' },
+  ]);
+  assert.match(digestLine(d), /cost above baseline: fmt-first \(inject instead of deny\), other \(narrow the trigger or retire\)/);
 }));

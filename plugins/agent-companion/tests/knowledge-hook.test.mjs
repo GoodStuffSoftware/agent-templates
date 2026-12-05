@@ -320,6 +320,29 @@ test('heartbeat: every hook event is counted even when nothing matches, with the
   assert.ok(Object.keys(day['before-tool'].vers).length === 1 && day['before-tool'].last);
 }));
 
+test('heartbeat: a repeat beat inside the gap is skipped, a new event type is recorded', withFx((fx) => {
+  const s = sid();
+  CHANNELS['before-tool'].call(fx, s, 'shadow', CHANNELS['before-tool'].miss);
+  CHANNELS['before-tool'].call(fx, s, 'shadow', CHANNELS['before-tool'].miss);
+  assert.equal(eventTotals(heartbeatOf(fx))['before-tool'], 1, 'two calls inside the gap, one recorded beat');
+  CHANNELS.prompt.call(fx, s, 'shadow', CHANNELS.prompt.miss);
+  assert.equal(eventTotals(heartbeatOf(fx)).prompt, 1);
+}));
+
+test('heartbeat: a write that fails (the counter path is a directory) fails open, the tool call and the fire log are unharmed', withFx((fx) => {
+  mkdirSync(join(fx.stateDir, 'telemetry', 'knowledge-hook-events.json'), { recursive: true });
+  const r = CHANNELS['before-tool'].call(fx, sid(), 'shadow', CHANNELS['before-tool'].hit);
+  assert.ok(r !== undefined);
+  assert.ok(firesOf(fx).some((x) => x.id === 'on-tool'), 'the fire was still logged');
+}));
+
+test('heartbeat: a garbled counter file (a racing writer, a torn write) is replaced, not thrown on', withFx((fx) => {
+  mkdirSync(join(fx.stateDir, 'telemetry'), { recursive: true });
+  writeFileSync(join(fx.stateDir, 'telemetry', 'knowledge-hook-events.json'), '{"days": {"2026-01-01": ');
+  CHANNELS['before-tool'].call(fx, sid(), 'shadow', CHANNELS['before-tool'].miss);
+  assert.equal(eventTotals(heartbeatOf(fx))['before-tool'], 1);
+}));
+
 test('heartbeat: off mode writes no counter', withFx((fx) => {
   for (const c of Object.values(CHANNELS)) c.call(fx, sid(), 'off', c.hit);
   assert.equal(heartbeatOf(fx), null);
