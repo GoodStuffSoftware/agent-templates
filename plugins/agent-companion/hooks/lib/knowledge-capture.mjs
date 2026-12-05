@@ -1,0 +1,245 @@
+// Knowledge capture (section C of docs/KNOWLEDGE.md): the prompt detector (remember words, frustration),
+// LESSON: harvest from a worker's final message, and repeated-guard-refusal proposals.
+// Every write goes through editKnowledge + upsertInto (the store's one upsert path), so a repeat updates the one
+// record. Nothing here throws into a hook: each entry point returns a plain value and catches its own errors.
+import { readFileSync, writeFileSync, statSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { userOwnText } from './rules.mjs';
+import { configDir, stateDir, appendLog, telemetryDir } from './context.mjs';
+import { openKnowledge, matchKnowledge, renderInjection } from './knowledge-match.mjs';
+import { editKnowledge, upsertInto } from './knowledge-store.mjs';
+
+export const REMEMBER_MAX = 200;
+export const FRUSTRATION_MAX = 350;
+export const THRESHOLD = 2;
+export const USER_PATTERN_FILE = 'knowledge-patterns.json';
+export const GUARD_MIN = 3;
+export const GUARD_WINDOW_MS = 7 * 24 * 3600 * 1000;
+
+export const REMEMBER_TEXT = 'Remember-type words: load the `remember` skill before acting, then store it with knowledge.mjs.';
+export const REFINE_TEXT = 'Frustration signal: load the `refine` skill. Name in one line what went wrong, run knowledge.mjs match on it; if a record governs it, run ignored <id> and fix the behaviour now; if none, capture it with `remember`.';
+
+// ---- text preparation ------------------------------------------------------
+
+// The operator's own words only: no fenced or inline code, no quoted lines, no "double quoted" spans.
+export function ownWords(prompt) {
+  let t = userOwnText(String(prompt ?? ''));
+  t = t.replace(/```[\s\S]*?(```|$)/g, ' ').replace(/~~~[\s\S]*?(~~~|$)/g, ' ').replace(/`[^`\n]*`/g, ' ');
+  t = t.split('\n').filter((l) => !/^\s*>/.test(l)).join('\n');
+  t = t.replace(/"[^"\n]{1,300}"/g, ' ').replace(/“[^”\n]{1,300}”/g, ' ');
+  return t;
+}
+
+// ---- remember words ---------------------------------------------------------
+
+const SENT = '(?:^|[.!?\\n]\\s*)';
+export const REMEMBER_PATTERNS = [
+  { id: 'remember', re: /\b(?:please\s+)?remember\s+(?:that|this|to|:|,|-)/i },
+  { id: 'from-now-on', re: /\bfrom now on\b|\bgoing forward\b/i },
+  { id: 'make-rule', re: /\bmake\s+(?:it|that|this)\s+(?:into\s+)?(?:a\s+)?(?:standing\s+)?rule\b|\badd\s+(?:it|that|this)\s+as\s+a\s+rule\b/i },
+  { id: 'dont-forget', re: /\b(?:don'?t|do not)\s+forget\b/i },
+  { id: 'note-that', re: new RegExp(`${SENT}(?:please\\s+)?note that\\b`, 'i') },
+  { id: 'always-never', re: new RegExp(`${SENT}(?:please\\s+)?(?:always|never)\\b`, 'i') },
+  { id: 'every-agent', re: /\bevery (?:agent|worker|session) (?:must|should|needs to)\b/i },
+];
+
+// ---- frustration -------------------------------------------------------------
+
+// Weighted families; THRESHOLD 2 means one strong signal fires, two weak ones fire. "again" is weak and only
+// counts beside another signal.
+export const FRUSTRATION_FAMILIES = [
+  { id: 'repeat', w: 2, res: [
+    /\bI\s+(?:already|just)\s+(?:told|said|asked|explained|mentioned)\b/i,
+    /\bI\s+told\s+you\b/i,
+    /\bhow many times\b/i,
+    /\bI(?:'ve| have)\s+(?:already\s+)?(?:told|said|asked)\b/i,
+  ] },
+  { id: 'blame', w: 2, res: [
+    /\bwhy\s+(?:are|were|did|didn'?t)\s+you\b/i,
+    /\bwhy\s+(?:are|were|is)\s+(?:the|my)\s+(?:rules?|instructions?)\b/i,
+    /\bwhy\s+(?:do|does)\s+(?:it|this|that)\s+keep\b/i,
+  ] },
+  { id: 'negation', w: 2, res: [
+    /\bno,?\s+I\s+(?:said|meant|asked|told)\b/i,
+    /\bthat'?s\s+not\s+what\s+I\s+(?:asked|said|meant|wanted)\b/i,
+    /\bI\s+never\s+(?:agreed|said|asked|approved)\b/i,
+    /\bI\s+didn'?t\s+(?:ask|say|agree)\b/i,
+  ] },
+  { id: 'escalation', w: 2, res: [
+    /\b(?:madness|ridiculous|unacceptable|infuriating|absurd|flooding)\b/i,
+  ] },
+  // a run of 3+ all-caps words with at least one of 4+ letters (a run of acronyms is not shouting)
+  { id: 'caps', w: 2, res: [{ test: (t) => (t.match(/\b[A-Z]{2,}(?:\s+[A-Z]{2,}){2,}\b/g) || []).some((r) => /[A-Z]{4,}/.test(r)) }] },
+  { id: 'punct', w: 2, res: [/!{2,}(?=\s|$)/, /\?{2,}(?=\s|$)/] },
+];
+const AGAIN_RE = /\bagain\b/i;
+
+function compileUser(list, max = 200) {
+  const out = [];
+  for (const s of Array.isArray(list) ? list : []) {
+    try {
+      const src = typeof s === 'string' ? s : s?.re;
+      if (typeof src === 'string' && src && src.length <= max) out.push({ id: typeof s === 'object' && s.id ? String(s.id).slice(0, 40) : 'user', w: typeof s === 'object' && Number(s.w) > 0 ? Number(s.w) : 2, re: new RegExp(src, 'i') });
+    } catch { /* bad user pattern: skip */ }
+  }
+  return out;
+}
+
+// { remember: [{id,re}], frustration: [{id,w,re}] } from the user's config file; empty when absent or unreadable.
+export function loadUserPatterns(dir) {
+  try {
+    const j = JSON.parse(readFileSync(join(dir || configDir(), USER_PATTERN_FILE), 'utf8'));
+    return { remember: compileUser(j?.remember), frustration: compileUser(j?.frustration) };
+  } catch {
+    return { remember: [], frustration: [] };
+  }
+}
+
+export function detectRemember(text, user = { remember: [] }) {
+  const t = ownWords(text);
+  if (!t.trim()) return [];
+  return [...REMEMBER_PATTERNS, ...(user.remember || [])].filter((p) => p.re.test(t)).map((p) => p.id);
+}
+
+// -> { score, patterns: id[] , fired }
+export function scoreFrustration(text, user = { frustration: [] }) {
+  const t = ownWords(text);
+  if (!t.trim()) return { score: 0, patterns: [], fired: false };
+  let score = 0;
+  const patterns = [];
+  for (const f of FRUSTRATION_FAMILIES) {
+    if (f.res.some((re) => re.test(t))) { score += f.w; patterns.push(f.id); }
+  }
+  for (const u of user.frustration || []) if (u.re.test(t)) { score += u.w; patterns.push(u.id); }
+  if (score > 0 && AGAIN_RE.test(t)) { score += 1; patterns.push('again'); }
+  return { score, patterns, fired: score >= THRESHOLD };
+}
+
+const excerpt = (t) => String(t).replace(/\s+/g, ' ').trim().slice(0, 120);
+
+// UserPromptSubmit logic. Returns the additionalContext string or ''. `p` is the hook payload.
+// Writes one local telemetry row per frustration hit (ts, session, pattern ids, excerpt <= 120 chars).
+export async function promptCapture(p, { now = new Date() } = {}) {
+  try {
+    const prompt = p?.prompt ?? p?.user_input ?? '';
+    if (typeof prompt !== 'string' || !prompt.trim() || /^\s*</.test(prompt)) return '';
+    const user = loadUserPatterns();
+    const remember = detectRemember(prompt, user);
+    const fr = scoreFrustration(prompt, user);
+    if (!remember.length && !fr.fired) return '';
+    const parts = [];
+    if (remember.length) parts.push(REMEMBER_TEXT.slice(0, REMEMBER_MAX));
+    if (fr.fired) {
+      let text = REFINE_TEXT;
+      let included = [];
+      let dropped = [];
+      try {
+        const kn = await openKnowledge();
+        const event = { channel: 'frustration', text: userOwnText(prompt), sessionId: p.session_id, project: p.cwd ? String(p.cwd).split(/[\\/]/).filter(Boolean).pop() : undefined, cwd: p.cwd, isSubagent: !!p.agent_id };
+        const { fires } = matchKnowledge(event, kn, { gateCheck: kn.gateCheck, now });
+        const room = FRUSTRATION_MAX - text.length - 1;
+        if (fires.length && room > 20) {
+          const r = renderInjection(fires, { maxChars: room });
+          included = r.included; dropped = r.dropped;
+          if (r.text) text = `${text}\n${r.text}`;
+        }
+      } catch { /* the refine line still goes out */ }
+      parts.push(text.slice(0, FRUSTRATION_MAX));
+      appendLog('knowledge-frustration.jsonl', {
+        ts: now.toISOString(), session_id: String(p.session_id ?? ''), patterns: fr.patterns, score: fr.score,
+        excerpt: excerpt(prompt), records: included, dropped,
+      });
+    }
+    return parts.join('\n');
+  } catch (e) {
+    captureError('prompt', e, p);
+    return '';
+  }
+}
+
+export function captureError(where, e, p) {
+  try {
+    appendLog('knowledge-capture-errors.jsonl', { ts: new Date().toISOString(), session_id: String(p?.session_id ?? ''), where, error: String(e?.message || e).slice(0, 200) });
+  } catch { /* nothing left to do */ }
+}
+
+// ---- LESSON: lines -------------------------------------------------------------
+
+export function extractLessons(text) {
+  const out = [];
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    const m = /^\s*(?:[-*>]\s*)?\**LESSON:\**\s+(.{8,})$/.exec(line);
+    if (m) out.push(m[1].trim().slice(0, 500));
+  }
+  return [...new Set(out)].slice(0, 3);
+}
+
+// SubagentStop: harvest LESSON: lines into pending records (source agent). Returns the upsert results.
+export function harvestLessons(p, { now = new Date() } = {}) {
+  try {
+    const lessons = extractLessons(p?.last_assistant_message);
+    if (!lessons.length) return [];
+    const at = now.toISOString();
+    const res = editKnowledge((recs) => lessons.map((text) => upsertInto(recs, {
+      text, kind: 'lesson', triggers: [], enforce: 'inform',
+      source: { by: 'agent', at, session: String(p.session_id ?? ''), project: p.cwd ? String(p.cwd).split(/[\\/]/).filter(Boolean).pop() : undefined, quote: text.slice(0, 200) },
+    }, { now: at })));
+    if (!res.ok) { captureError('lesson', new Error(res.reason), p); return []; }
+    return res.result;
+  } catch (e) {
+    captureError('lesson', e, p);
+    return [];
+  }
+}
+
+// ---- repeated guard refusals ------------------------------------------------------
+
+const slug = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'x';
+
+// Counts denials.jsonl rows per (guard, agent_type) inside the window; returns [{guard, agentType, n}] for n >= GUARD_MIN.
+export function repeatedRefusals(rows, { now = Date.now(), minCount = GUARD_MIN, windowMs = GUARD_WINDOW_MS } = {}) {
+  const counts = new Map();
+  for (const r of rows) {
+    if (!r || r.outcome !== 'deny' || !r.guard || !r.agent_type) continue;
+    const t = Date.parse(r.at);
+    if (!Number.isFinite(t) || now - t > windowMs || t > now + 60000) continue;
+    const k = `${r.guard}\u0000${r.agent_type}`;
+    counts.set(k, (counts.get(k) || 0) + 1);
+  }
+  return [...counts].filter(([, n]) => n >= minCount).map(([k, n]) => { const [guard, agentType] = k.split('\u0000'); return { guard, agentType, n }; });
+}
+
+function readTailRows(file, bytes = 512 * 1024) {
+  try {
+    const size = statSync(file).size;
+    const buf = readFileSync(file, 'utf8');
+    const s = size > bytes ? buf.slice(-bytes) : buf;
+    const rows = [];
+    for (const l of s.split('\n')) { if (l.includes('"deny"')) { try { rows.push(JSON.parse(l)); } catch { /* partial line */ } } }
+    return rows;
+  } catch { return []; }
+}
+
+// SubagentStop (throttled to once an hour): propose a pending record per repeated refusal. The id and text are fixed per
+// (guard, agent type), so a later pass updates the one record. Returns the upsert results.
+export function guardRefusalCapture({ now = new Date(), file, throttleMs = 3600 * 1000 } = {}) {
+  try {
+    const marker = join(stateDir(), 'knowledge-guard-capture.txt');
+    try { if (existsSync(marker) && Math.abs(now.getTime() - Date.parse(readFileSync(marker, 'utf8'))) < throttleMs) return []; } catch { /* run */ }
+    const found = repeatedRefusals(readTailRows(file || join(telemetryDir(), 'denials.jsonl')), { now: now.getTime() });
+    try { writeFileSync(marker, now.toISOString()); } catch { /* fail open */ }
+    if (!found.length) return [];
+    const at = now.toISOString();
+    const res = editKnowledge((recs) => found.map(({ guard, agentType, n }) => upsertInto(recs, {
+      id: `guard-refusals-${slug(guard)}-${slug(agentType)}`,
+      text: `The ${guard} guard keeps refusing ${agentType} workers: add a clause to the ${agentType} brief that avoids the refused call, or tune the guard.`,
+      kind: 'lesson', triggers: [], enforce: 'inform',
+      source: { by: 'agent', at, quote: `${n} refusals in 7 days` },
+    }, { now: at })));
+    if (!res.ok) { captureError('guard', new Error(res.reason), {}); return []; }
+    return res.result;
+  } catch (e) {
+    captureError('guard', e, {});
+    return [];
+  }
+}
