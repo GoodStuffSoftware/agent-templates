@@ -676,7 +676,7 @@ export function removeRuleEntry(id) {
 // (old file, a session that never fired) reads as 0. No sessionId at all
 // (CLI usage with no live session) resolves to NOT satisfied — a drift rule
 // must never claim to be active when there is no session to have drifted.
-function gateSatisfied(gate, sessionId, assumeChild = false) {
+export function gateSatisfied(gate, sessionId, assumeChild = false) {
   if (!gate) return true;
 
   if (gate === 'brevity') {
