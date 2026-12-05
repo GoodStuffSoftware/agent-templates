@@ -348,3 +348,27 @@ test('hideFromPath: a dir holding claude beside node is swapped for a node-only 
   // Without a keep dir the old behaviour holds: every claude dir is dropped.
   assert.deepEqual(hideFromPath(env, ['claude']).PATH.split(sep), [plain]);
 });
+
+test('hideFromPath: when both the link and the copy of node fail, warn and drop the dir instead of throwing', () => {
+  const root = tmp('ci-local-hide-fail-');
+  const shared = join(root, 'shared');
+  const plain = join(root, 'plain');
+  const keepDir = join(root, 'keep');
+  for (const d of [shared, plain, keepDir]) mkdirSync(d);
+  writeFileSync(join(shared, 'claude'), 'x');
+  writeFileSync(join(shared, 'node'), 'n');
+  const sep = process.platform === 'win32' ? ';' : ':';
+  const env = { PATH: [plain, shared].join(sep) };
+  const failing = () => { throw new Error('injected failure'); };
+  const warnings = [];
+  const realError = console.error;
+  console.error = (...a) => warnings.push(a.join(' '));
+  let out;
+  try {
+    out = hideFromPath(env, ['claude'], ['node', 'node.exe'], keepDir, { link: failing, copy: failing });
+  } finally { console.error = realError; }
+  assert.deepEqual(out.PATH.split(sep), [plain], 'the dir is dropped, as before keepDir existed');
+  assert.deepEqual(readdirSync(keepDir), []);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /injected failure/);
+});
