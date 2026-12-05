@@ -4,7 +4,7 @@ import { writeFileSync, readFileSync, mkdirSync, existsSync, readdirSync } from 
 import { dirname, join } from 'node:path';
 import { makeFixture } from './helpers.mjs';
 import { knowledgePath } from '../hooks/lib/knowledge-store.mjs';
-import { stateDir } from '../hooks/lib/context.mjs';
+import { stateDir, stateRoot, configFilePath } from '../hooks/lib/context.mjs';
 import { main } from '../scripts/lib/knowledge-cli.mjs';
 import { buildLeakContext, sanitizeRecord, findLeaks } from '../scripts/lib/knowledge-public.mjs';
 import { PROPOSALS_FILE } from '../scripts/lib/knowledge-cmds/export-public.mjs';
@@ -118,4 +118,29 @@ test('export-public writes proposals to the state dir only, and --dry-run writes
   assert.ok(!/\bproj\b/.test(run.out));
   // no repo file was created: the only new files are under the fixture
   assert.ok(!readdirSync(process.cwd()).includes(PROPOSALS_FILE));
+}));
+
+test('unknown trigger keys are dropped and the whole proposal is scanned (a note key cannot carry a private path)', withFx(async (fx) => {
+  const c = ctxFor(fx);
+  const r = sanitizeRecord(rec({ triggers: [{ on: 'before-tool', tool: 'Bash', args: 'git commit', note: `from C:/Users/jdoe/dev/${PRIVATE}`, extra: { deep: PRIVATE } }] }), c);
+  assert.equal(r.ok, true, r.reason);
+  assert.deepEqual(Object.keys(r.proposal.triggers[0]).sort(), ['args', 'on', 'tool']);
+  assert.deepEqual(findLeaks(JSON.stringify(r.proposal), c), []);
+}));
+
+test('the command scans with the operator token file: a name that appears only there is redacted, ids included', withFx(async () => {
+  const NAME = 'quibblecobalt';
+  const tokens = configFilePath('leak-tokens.txt', stateRoot());
+  mkdirSync(dirname(tokens), { recursive: true });
+  writeFileSync(tokens, `# private names\n${NAME}\n`);
+  seed([
+    rec({ id: 'tok', text: `Ask the ${NAME} contact before you commit the formatter run to the shared branch every time.` }),
+    rec({ id: `${NAME}-deploy-rule`, text: 'Check the lockfile diff for surprises after every dependency bump in the repository.' }),
+  ]);
+  const res = await cli('export-public', '--dry-run', '--json');
+  assert.equal(res.code, 0, res.err);
+  const blob = res.out;
+  assert.ok(!blob.includes(NAME), blob);
+  assert.match(blob, /<redacted>|<name>/);
+  assert.equal(JSON.parse(blob).proposals.length, 2);
 }));

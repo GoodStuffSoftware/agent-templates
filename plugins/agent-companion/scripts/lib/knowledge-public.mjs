@@ -9,7 +9,10 @@
 // (trigger match/tool/args/result, unless) carry a leak is refused, because rewriting a regex would change what it matches.
 
 import { join, basename } from 'node:path';
+import { existsSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
+import { opt, stateRoot, configFilePath } from '../../hooks/lib/context.mjs';
+import { defaultDevRoots } from './repo-discovery.mjs';
 import { scanText, deriveTokens, compileDerived, escapeRe } from './leak-scan-core.mjs';
 import { validateRecord, slugFor } from '../../hooks/lib/knowledge-store.mjs';
 
@@ -33,6 +36,21 @@ export function buildLeakContext({ devRoots, claudeProjectsDir, tokenFile = null
   const derived = compileDerived({ names: d.names, joined: d.joined, prefixes: d.prefixes, users: d.users });
   const realUsers = new Set([...d.realUsers, ...handles.map((u) => String(u).toLowerCase())]);
   return { derived, realUsers, notes: d.notes };
+}
+
+// The leak context the publication leak check uses: the operator's private token file (option publication_leak_token_file,
+// else <state root>/config/leak-tokens.txt when it exists) and the configured dev roots (the main checkout's parent plus ~/dev).
+export function operatorLeakContext(over = {}) {
+  const home = process.env.AGENT_COMPANION_HOME_OVERRIDE || homedir();
+  let tokenFile = null;
+  try {
+    const configured = opt('publication_leak_token_file', '');
+    if (configured) tokenFile = configured;
+    else { const d = configFilePath('leak-tokens.txt', stateRoot()); if (existsSync(d)) tokenFile = d; }
+  } catch { tokenFile = null; }
+  let devRoots;
+  try { devRoots = [...new Set([join(home, 'dev'), ...defaultDevRoots({ home })])]; } catch { devRoots = undefined; }
+  return buildLeakContext({ tokenFile, devRoots, ...over });
 }
 
 // All leak hits in a string (scanner classes plus emails).
@@ -63,6 +81,9 @@ export function sanitizeText(text, ctx) {
   return { text: out, changes: [...changes], residue: findLeaks(out, ctx) };
 }
 
+// A trigger is rebuilt from known keys only: an unknown key (a note, a path) would otherwise ride along unscanned.
+const TRIGGER_KEYS = ['on', 'match', 'tool', 'args', 'result', 'roles'];
+const whitelistTrigger = (t) => { const o = {}; for (const k of TRIGGER_KEYS) if (t && t[k] !== undefined) o[k] = structuredClone(t[k]); return o; };
 const REGEX_FIELDS = ['match', 'tool', 'args', 'result'];
 function regexStrings(rec) {
   const list = [];
@@ -86,7 +107,7 @@ export function sanitizeRecord(rec, ctx) {
   if (t.residue.length) return { ok: false, reason: `text still has ${[...new Set(t.residue.map((h) => h.label))].join(', ')} after rewriting` };
   const out = {
     text: t.text, kind: rec.kind, enforce: rec.enforce, scope: { level: 'global' },
-    triggers: structuredClone(rec.triggers || []),
+    triggers: (Array.isArray(rec.triggers) ? rec.triggers : []).map(whitelistTrigger),
   };
   for (const f of ['unless', 'repeat', 'deny_first']) if (rec[f] !== undefined) out[f] = rec[f];
   if (rec.examples) {
@@ -105,5 +126,8 @@ export function sanitizeRecord(rec, ctx) {
   const id = slugFor(out.text, new Set());
   const v = validateRecord({ id, ...out });
   if (!v.ok) return { ok: false, reason: `invalid after rewriting: ${v.errors.join('; ')}` };
+  // Last gate: the whole proposal, as it would be written, must scan clean.
+  const final = findLeaks(JSON.stringify({ id, ...out }), ctx);
+  if (final.length) return { ok: false, reason: `proposal still has ${[...new Set(final.map((h) => h.label))].join(', ')} after rewriting` };
   return { ok: true, proposal: { id, ...out }, changes: [...changes] };
 }
