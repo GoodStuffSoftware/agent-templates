@@ -541,7 +541,7 @@ const spawnAudit = {
     if (!existsSync(f)) return { status: 'skip', findings: ['no spawn telemetry recorded yet'] };
     const rows = readFileSync(f, 'utf8').split('\n').filter(Boolean)
       .map((l) => { try { return JSON.parse(l); } catch { return null; } })
-      .filter(Boolean);
+      .filter((r) => r && !r.denied); // a review-round denial row is not a spawn: no model, nothing ran
     if (!rows.length) return { status: 'skip', findings: ['telemetry file is empty'] };
 
     const inherited = rows.filter((r) => r.model === '(inherited)');

@@ -1269,3 +1269,17 @@ test('6. end to end: runRegister writes a wrong flag and the offending row into 
     assert.match(md, /caller_declared_type bounded-feature/);
   } finally { fx.cleanup(); }
 });
+
+test('a denied review-round row (denied: true) is not a spawn row for the register', () => {
+  const fx = makeFixture();
+  try {
+    const f = join(fx.dir, 'spawns-denied.jsonl');
+    writeFileSync(f, [
+      { at: '2026-10-12T10:00:00Z', session_id: 's', denied: true, denied_by: 'review-round' },
+      { at: '2026-10-12T10:01:00Z', session_id: 's', tool_use_id: 'tu1', model: 'sonnet' },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n');
+    const rows = readSpawnRows(f, { foldVerdicts: false });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].tool_use_id, 'tu1');
+  } finally { fx.cleanup(); }
+});

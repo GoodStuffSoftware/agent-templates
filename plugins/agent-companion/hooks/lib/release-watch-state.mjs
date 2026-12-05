@@ -105,7 +105,7 @@ const candKey = (c) => `${c.session}|${c.at}|${c.sha}|${c.reopen ? 'r' : c.clear
 // flags: [{ name, value, level?, detail? }]. Returns the flag object written, or null when nothing new.
 // Allow-list (0.31.89 fix round): only these flags can ever start a hold. They are waste or broken-worker evidence. Every other flag, including any flag added later,
 // notifies and never holds: usage speed and usage cost are never a reason, and watch-health flags (usage-source-empty, harness-refusals, insufficient-data) report on the watch itself.
-// Notify-only today: units-per-worker, units-p90, context-over-150k, queue-clears, hook-timeout-share, worker-usage, usage-source-empty, harness-refusals, insufficient-data.
+// Notify-only today: units-per-worker, units-p90, context-over-150k, queue-clears, hook-timeout-share, worker-usage, usage-source-empty, spawn-row-gap, harness-refusals, insufficient-data.
 export const HOLD_FLAGS = new Set(['runaway', 'struggle', 'polling-waste', 'spawn-rewrites', 'queue-denied', 'no-final-status', 'partial-share', 'blocked-share', 'api-errors', 'hook-error-share', 'worker-bash-fail', 'handoff-hard-deny', 'handoff-end-block']);
 export const HOLD_FLAG_PREFIXES = ['guard:', 'hook-signature:'];
 export const canHold = (name) => { const n = String(name || ''); return HOLD_FLAGS.has(n) || HOLD_FLAG_PREFIXES.some((p) => n.startsWith(p)); };
@@ -524,6 +524,13 @@ export function logDecisionLine(line) {
 // hooks/bash-read.mjs denies them to a subagent. Only `node [flags] <path>release-watch.mjs <verb>` counts, so grep or echo of the words does not.
 const FLAG_COMMAND_RE = /\bnode(?:\.exe)?['"]?(?:\s+-{1,2}[\w-]+(?:=\S+)?)*\s+(?:"[^"]*release-watch\.mjs"|'[^']*release-watch\.mjs'|[^\s;|&"']*release-watch\.mjs)\s+(?:dismiss|verdict|clear|reopen)\b/i;
 export const isFlagCommand = (command) => FLAG_COMMAND_RE.test(String(command ?? ''));
+// 0.31.91: the options that decide whether a hold starts and what it refuses are guarded like the hold itself. `node settings.mjs set|unset <option> ...` is the
+// operator's to change, so hooks/bash-read.mjs denies it to a subagent, exactly as it does the flag commands above. The set is every option whose description makes
+// a hold cancel or weaker: release_watch_hold_scope (what a hold refuses), release_watch_hold_minutes (0 = never hold), release_watch_hold_min_events and
+// release_watch_hold_min_n (a higher floor means fewer flags start a hold). Not in it: `release_watch` (the daily Claude Code changelog scout, nothing to do with a
+// hold) and the options that tune what the watch measures (min_*, alpha, finish_*, outage gap), which change a verdict, not a hold.
+const HOLD_SCOPE_COMMAND_RE = /\bnode(?:\.exe)?['"]?(?:\s+-{1,2}[\w-]+(?:=\S+)?)*\s+(?:"[^"]*settings\.mjs"|'[^']*settings\.mjs'|[^\s;|&"']*settings\.mjs)\s+(?:set|unset)\s+["']?release_watch_hold_(?:scope|minutes|min_events|min_n)\b/i;
+export const isHoldScopeCommand = (command) => HOLD_SCOPE_COMMAND_RE.test(String(command ?? ''));
 
 export function dismissFlag({ cause, reason, at = now() } = {}) {
   try {

@@ -201,3 +201,40 @@ test('warn mode allows with a note; off mode records nothing', () => {
     assert.deepEqual(o.rows(), []);
   } finally { o.cleanup(); }
 });
+
+test('0.31.91: a denied review spawn writes a spawns.jsonl row, so telemetry and the release watch see the attempt', () => {
+  const h = harness();
+  try {
+    assert.equal(h.sub('w1', REVIEW()).decision, 'proceed');
+    const spawns = () => readJsonl(join(h.stateDir, 'telemetry', 'spawns.jsonl')).filter((r) => r.denied_by === 'review-round');
+    assert.deepEqual(spawns(), [], 'an allowed review is not a denial row');
+    assert.equal(h.sub('w1', REVIEW()).decision, 'deny');
+    const rows = spawns();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].denied, true);
+    assert.equal(rows[0].denied_reason, 'second-subagent-review');
+    assert.equal(rows[0].subagent_type, XHIGH);
+    assert.equal(rows[0].caller_agent_id, 'w1');
+    assert.equal(rows[0].tool_use_id, undefined, 'nothing ran: no tool_use_id to attribute a worker to');
+    assert.ok(!('change_key' in rows[0]), 'change_key is brief-derived and spawns.jsonl is uploaded with telemetry: it stays in review-rounds.jsonl');
+  } finally { h.cleanup(); }
+});
+
+test('0.31.91: lead caller: denied second review (lead-second-review) writes the same spawns.jsonl row, with no change_key', () => {
+  const h = harness();
+  try {
+    assert.equal(h.lead(REVIEW('release/0.31.91')).decision, 'proceed');
+    const spawns = () => readJsonl(join(h.stateDir, 'telemetry', 'spawns.jsonl')).filter((r) => r.denied_by === 'review-round');
+    assert.deepEqual(spawns(), [], 'an allowed review is not a denial row');
+    assert.equal(h.lead(REVIEW('release/0.31.91')).decision, 'deny');
+    const rows = spawns();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].denied, true);
+    assert.equal(rows[0].denied_reason, 'lead-second-review');
+    assert.equal(rows[0].subagent_type, XHIGH);
+    assert.equal(rows[0].caller_is_subagent, false);
+    assert.equal(rows[0].tool_use_id, undefined);
+    assert.ok(!('change_key' in rows[0]));
+    assert.equal(h.rows().filter((r) => r.action === 'denied')[0].change_key, 'branch:release/0.31.91', 'review-rounds.jsonl still keeps the key');
+  } finally { h.cleanup(); }
+});

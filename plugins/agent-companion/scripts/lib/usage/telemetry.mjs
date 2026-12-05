@@ -64,7 +64,8 @@ export function readTelemetry(root) {
   for (const j of verdicts || []) {
     if (nonEmpty(j.review_of_tool_use_id) && typeof j.review_verdict === 'string') by.set(`${j.session_id}|${j.review_of_tool_use_id}`, j.review_verdict);
   }
-  const folded = (spawns || []).map((r) => {
+  // A review-round denial row (denied: true, 0.31.91) is not a spawn: no worker ran, no model, no tool_use_id. Left out of every spawn cohort.
+  const folded = (spawns || []).filter((r) => !r.denied).map((r) => {
     if (r.review_verdict !== undefined || !nonEmpty(r.tool_use_id)) return r;
     const k = `${r.session_id}|${r.tool_use_id}`;
     return by.has(k) ? { ...r, review_verdict: by.get(k) } : r;

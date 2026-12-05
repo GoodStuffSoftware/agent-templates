@@ -1,7 +1,7 @@
 // 0.31.84: hook outages in the release watch. Fixtures are timestamps and counts only.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import './isolate.mjs';
@@ -85,8 +85,8 @@ function worker(id, start, end, { peak = 50000, failing = false, tools = [], too
 // 51 workers in the window: 43 outside the outage, 8 inside it (5 of them past 150K context, 3 with start failures).
 function fixture({ outage = true, tool = 'Bash', failing = true } = {}) {
   let rows = '';
-  for (const t of every(FROM, NOW, 2 * MIN)) if (!outage || t < OUT_A || t >= OUT_B) rows += row({ v: 2, at: iso(t), hook: 'x' });
-  writeFileSync(join(telDir, 'hook-timing.jsonl'), rows);
+  for (const t of every(FROM, NOW, 2 * MIN)) if (!outage || t < OUT_A || t >= OUT_B) rows += row({ at: iso(t), session_id: 's', agent_id: null, agent_type: null, caller_is_subagent: false, runner: null, cmd_key: 'x', exit: 0, failed: false }); // the shape hooks/bash-exit.mjs writes
+  writeFileSync(join(telDir, 'bash-exit.jsonl'), rows); // 0.31.91: the outage detector reads tool-hook files only
   writeFileSync(join(telDir, 'spawns.jsonl'), every(FROM, NOW, 5 * MIN).filter((t) => !outage || t < OUT_A || t >= OUT_B).map((t) => row({ at: iso(t), session_id: "s" })).join(""));
   for (let i = 0; i < 43; i++) { const s = FROM + (i % 12) * 5 * MIN + (i < 20 ? 0 : 2 * HOUR + 20 * MIN); worker(`n${i}`, s, s + 8 * MIN, { tools: [s + 3 * MIN] }); }
   for (let i = 0; i < 8; i++) {
@@ -213,4 +213,92 @@ test('status and the check row say "hooks down <from>-<to>, N workers excluded";
 
 test('findOutages: no telemetry at all is not an outage, whoever made calls', () => {
   assert.deepEqual(W.findOutages({ telTimes: [], calls: callsIn(FROM, NOW), from: FROM, to: NOW, gapMinutes: 15 }), []);
+});
+
+// ---- 0.31.91 ----
+test('outage detector reads only tool-hook telemetry: a dense hook-timing.jsonl (session-level hooks) no longer hides an outage', () => {
+  fixture();
+  writeFileSync(join(telDir, 'hook-timing.jsonl'), every(FROM, NOW, 2 * MIN).map((t) => row({ v: 2, at: iso(t), hook: 'x' })).join(''));
+  writeFileSync(join(telDir, 'denials.jsonl'), every(FROM, NOW, 3 * MIN).map((t) => row({ at: iso(t), guard: 'review-round' })).join(''));
+  const m = run();
+  assert.equal(m.outages.intervals.length, 1);
+  assert.deepEqual(W.telemetryTimes(telDir, FROM).filter((t) => t > OUT_A + 20 * MIN && t < OUT_B - 20 * MIN), [], 'no tool-hook row inside the outage');
+});
+
+test('release watch leaves a worker with no spawn row out of the worker metrics; usage keeps it', () => {
+  fixture({ outage: false });
+  const sd = join(projDir, 'p1', 'sess', 'subagents');
+  const ids = readdirSync(sd).filter((f) => f.endsWith('.meta.json')).map((f) => f.replace(/^agent-|\.meta\.json$/g, ''));
+  const orphan = new Set(['n0', 'n1', 'n2']);
+  for (const id of ids) writeFileSync(join(sd, `agent-${id}.meta.json`), JSON.stringify({ agentType: 'agent-companion:ac-sonnet-low', finished: true, toolUseId: `tu-${id}` }));
+  const before = run(); // no row carries a tool_use_id yet: nothing is attributable, nothing is excluded
+  assert.equal(before.noSpawnRow, undefined); assert.equal(before.workers.since.n, 51);
+  writeFileSync(join(telDir, 'spawns.jsonl'), ids.filter((id) => !orphan.has(id)).map((id, i) => row({ at: iso(FROM + i * MIN), session_id: 's', tool_use_id: `tu-${id}` })).join(''));
+  const after = run();
+  assert.equal(after.noSpawnRow, 3);
+  assert.equal(after.workers.since.n, 48);
+  assert.equal(after.usage.since.pctPerHour, before.usage.since.pctPerHour);
+});
+
+// ---- 0.31.91 fix round: the spawn-row exclusion ----
+// Every fixture worker gets a toolUseId (tu-<id>, except ids starting "notu"); `rowsFor` writes spawn rows for the given ids at times inside the analysed span.
+function withTu() {
+  const sd = join(projDir, 'p1', 'sess', 'subagents');
+  const ids = readdirSync(sd).filter((f) => f.endsWith('.meta.json')).map((f) => f.replace(/^agent-|\.meta\.json$/g, ''));
+  for (const id of ids) writeFileSync(join(sd, `agent-${id}.meta.json`), JSON.stringify({ agentType: 'agent-companion:ac-sonnet-low', finished: true, ...(id.startsWith('notu') ? {} : { toolUseId: `tu-${id}` }) }));
+  return ids;
+}
+const rowsFor = (ids, at0 = FROM) => writeFileSync(join(telDir, 'spawns.jsonl'), ids.map((id, i) => row({ at: iso(at0 + i * MIN), session_id: 's', tool_use_id: `tu-${id}` })).join(''));
+
+test('0.31.91 fix round: a base-side worker with no spawn row is left out like a since-side one; the counts are kept per side', () => {
+  fixture({ outage: false });
+  worker('b0', T - 2 * HOUR, T - 2 * HOUR + 8 * MIN); worker('b1', T - 3 * HOUR, T - 3 * HOUR + 8 * MIN);
+  const ids = withTu();
+  rowsFor(ids.filter((id) => id !== 'b1'));
+  const m = run();
+  assert.equal(m.workers.base.n, 1, 'b0 has its row, b1 does not');
+  assert.equal(m.noSpawnRow, 1);
+  assert.deepEqual(m.spawnRowGap, { since: { missing: 0, of: 51 }, base: { missing: 1, of: 2 } });
+});
+
+test('0.31.91 fix round: a worker whose meta has no toolUseId keeps its time-based attribution: not dropped, not counted missing', () => {
+  fixture({ outage: false });
+  worker('notu1', NOW - HOUR, NOW - HOUR + 8 * MIN);
+  const ids = withTu();
+  rowsFor(ids.filter((id) => !id.startsWith('notu')));
+  const m = run();
+  assert.equal(m.workers.since.n, 52, 'the 51 fixture workers (all with a row) and the one without a toolUseId');
+  assert.equal(m.noSpawnRow, undefined);
+  assert.equal(m.spawnRowGap, undefined);
+});
+
+test('0.31.91 fix round: the five-minute age exemption: a worker under five minutes old is kept without a row, one at five minutes is left out', () => {
+  fixture({ outage: false });
+  worker('y1', NOW - 5 * MIN + 1000, NOW - 2 * MIN); // 4:59 old: its row may still be in flight
+  worker('y2', NOW - 5 * MIN, NOW - 2 * MIN); // exactly five minutes: past the allowance
+  const ids = withTu();
+  rowsFor(ids.filter((id) => !id.startsWith('y')));
+  const m = run();
+  assert.equal(m.workers.since.n, 52, '51 with a row, plus the young y1');
+  assert.deepEqual(m.spawnRowGap.since, { missing: 1, of: 52 }, 'y2 is the one missing row; y1 is neither missing nor a candidate');
+});
+
+test('0.31.91 fix round: a broken spawn hook (no spawn row in the window) is reported by the check row, status and a notify-only flag, never a silent shrink', () => {
+  fixture({ outage: false });
+  const ids = withTu();
+  // rows exist only before the window (the baseline side), none inside it: the hook stopped writing at the install
+  writeFileSync(join(telDir, 'spawns.jsonl'), [0, 1, 2].map((i) => row({ at: iso(T - 2 * HOUR - i * MIN), session_id: 's', tool_use_id: `tu-gone${i}` })).join(''));
+  const m = run();
+  assert.equal(m.workers.since.n, 0);
+  assert.deepEqual(m.spawnRowGap.since, { missing: ids.length, of: ids.length });
+  assert.match(W.spawnGapText(m.spawnRowGap), /no spawn row for 51 of 51 workers \(window\)/);
+  const f = W.evaluate(m).flags.find((x) => x.name === 'spawn-row-gap');
+  assert.ok(f, 'the flag says why the sample collapsed'); assert.match(f.detail, /51 of 51 workers in the window have no spawn row/);
+  assert.equal(S.canHold('spawn-row-gap'), false, 'watch health: notifies, never holds');
+
+  const at = NOW + HOUR;
+  const installed = { plugins: { 'agent-companion@x': [{ version: '1.2.3', lastUpdated: iso(T) }] } };
+  W.tick({ at, installed, run: () => m, holdMinutes: 30 });
+  assert.match(W.status(at, { installed }), /no spawn row for 51 of 51 workers \(window\), 0 of 0 \(baseline\)/);
+  assert.deepEqual(JSON.parse(W.status(at, { installed, json: true })).checks.at(-1).spawnRowGap.since, { missing: 51, of: 51 });
 });

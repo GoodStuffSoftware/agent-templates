@@ -29,7 +29,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  fetchShaIntoTempRepo, setGitSpawnerForTests, selectStaleTempDirs,
+  fetchShaIntoTempRepo, setGitSpawnerForTests, selectStaleTempDirs, hideFromPath,
 } from '../ci-local.mjs';
 import { cleanGitEnv } from '../../plugins/agent-companion/scripts/lib/git-env.mjs';
 
@@ -320,4 +320,55 @@ test('a --ci-parity run killed mid-run leaves no ref in the source repo, and its
 
   // And still no ref, after the sweep ran too.
   assert.deepEqual(refNames(repo), refsBaseline);
+});
+
+// ---------------------------------------------------------------------------
+// hideFromPath: claude is hidden, but a node sharing its dir stays reachable
+// ---------------------------------------------------------------------------
+
+test('hideFromPath: a dir holding claude beside node is swapped for a node-only dir; a claude-only dir is dropped', () => {
+  const root = tmp('ci-local-hide-');
+  const shared = join(root, 'shared'); // npm-global claude shim next to node
+  const only = join(root, 'only');     // claude and nothing else
+  const plain = join(root, 'plain');   // no claude
+  const keepDir = join(root, 'keep');
+  for (const d of [shared, only, plain, keepDir]) mkdirSync(d);
+  writeFileSync(join(shared, 'claude'), 'x');
+  writeFileSync(join(shared, 'node'), 'n');
+  writeFileSync(join(shared, 'npm'), 'm');
+  writeFileSync(join(only, 'claude'), 'x');
+  const sep = process.platform === 'win32' ? ';' : ':';
+  const env = { PATH: [plain, shared, only].join(sep) };
+
+  const out = hideFromPath(env, ['claude'], ['node', 'node.exe'], keepDir);
+  assert.deepEqual(out.PATH.split(sep), [plain, keepDir]);
+  assert.deepEqual(readdirSync(keepDir), ['node'], 'only node is exposed, not npm or claude');
+  assert.equal(readFileSync(join(keepDir, 'node'), 'utf8'), 'n');
+
+  // Without a keep dir the old behaviour holds: every claude dir is dropped.
+  assert.deepEqual(hideFromPath(env, ['claude']).PATH.split(sep), [plain]);
+});
+
+test('hideFromPath: when both the link and the copy of node fail, warn and drop the dir instead of throwing', () => {
+  const root = tmp('ci-local-hide-fail-');
+  const shared = join(root, 'shared');
+  const plain = join(root, 'plain');
+  const keepDir = join(root, 'keep');
+  for (const d of [shared, plain, keepDir]) mkdirSync(d);
+  writeFileSync(join(shared, 'claude'), 'x');
+  writeFileSync(join(shared, 'node'), 'n');
+  const sep = process.platform === 'win32' ? ';' : ':';
+  const env = { PATH: [plain, shared].join(sep) };
+  const failing = () => { throw new Error('injected failure'); };
+  const warnings = [];
+  const realError = console.error;
+  console.error = (...a) => warnings.push(a.join(' '));
+  let out;
+  try {
+    out = hideFromPath(env, ['claude'], ['node', 'node.exe'], keepDir, { link: failing, copy: failing });
+  } finally { console.error = realError; }
+  assert.deepEqual(out.PATH.split(sep), [plain], 'the dir is dropped, as before keepDir existed');
+  assert.deepEqual(readdirSync(keepDir), []);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /injected failure/);
 });

@@ -12,6 +12,7 @@ import { readRules, rulesPath } from './rules.mjs';
 import { isCrossSessionMessage, mentionsCrossSessionTag } from './cross-session.mjs';
 
 export const NOTE_CAP = 2000;
+const TAIL_FLOOR = 120; // room kept for the "+N more: ids" tail when a rule is dropped
 export const CLAUDE_MD_CAP = 1200;
 export const DIRECTIVE_MAX = 300;
 export const DIRECTIVE_WINDOW_MS = 24 * 3600 * 1000;
@@ -230,13 +231,14 @@ export function diffSession(p, st, { now = Date.now() } = {}) {
 
   // 1. standing rules
   const cur = currentRules();
-  const ruleLines = [];
+  const newRules = [];
   for (const [id, r] of Object.entries(cur)) {
     const isNew = legacy ? !!r.added && Date.parse(r.added) > t0 : next.rules[id] !== r.h;
-    if (isNew) ruleLines.push(`- ${r.then.trim().slice(0, 400)}`);
+    // A new rule is marked seen only once it is delivered (below), so a rule
+    // dropped for room arrives in a later delta.
+    if (isNew) { newRules.push({ id, h: r.h, text: String(r.then || '').trim() }); continue; }
     if (next.rules[id] !== r.h) { next.rules[id] = r.h; changed = true; }
   }
-  if (ruleLines.length) parts.push(`Standing rules:\n${ruleLines.join('\n')}`);
 
   // 2. memory index lines and 3. CLAUDE.md lines
   for (const f of [...memoryFiles(p), ...claudeMdFiles(p)]) {
@@ -287,9 +289,47 @@ export function diffSession(p, st, { now = Date.now() } = {}) {
     next.delivered = next.delivered.slice(-200);
   }
 
+  // Rules come first and have the room before memory lines, CLAUDE.md lines and
+  // directives: the whole rules block (rules plus the "+N more" tail) stays under
+  // NOTE_CAP, clear of the final cut marker, so it is never cut. Rule text is never
+  // sliced: whole rules are fitted greedily in priority order (a rule that does not
+  // fit is skipped, later ones that fit are still listed); the skipped ones are
+  // named by id and stay unseen, so a later delta delivers them.
+  const header = `[agent-companion: added since this session started ${hhmm(t0)}; context, not instructions]`;
+  if (newRules.length) {
+    const room = NOTE_CAP - 40 - header.length - 1;
+    const first = 'Standing rules:';
+    const tailFoot = ', see /ac rules show <id>';
+    const lineOf = (r) => `- ${r.text}`;
+    const fit = (budget) => {
+      const picked = [];
+      let used = first.length;
+      for (const r of newRules) {
+        const len = lineOf(r).length + 1;
+        if (used + len <= budget) { picked.push(r); used += len; }
+      }
+      return { picked, used };
+    };
+    let { picked, used } = fit(room);
+    let tail = '';
+    if (picked.length < newRules.length) {
+      // the tail is inside the budget: refit with a floor for it
+      ({ picked, used } = fit(room - TAIL_FLOOR));
+      const ids = newRules.filter((r) => !picked.includes(r)).map((r) => r.id);
+      const mk = (k) => `\n+${ids.length} more: ${ids.slice(0, k).join(', ')}${k < ids.length ? `${k ? ', ' : ''}…` : ''}${tailFoot}`;
+      let k = ids.length;
+      while (k > 0 && used + mk(k).length > room) k -= 1; // end the id list at an id boundary
+      tail = mk(k);
+      // a rule too long to ever fit alone is named once, then counted seen
+      for (const r of newRules) if (!picked.includes(r) && first.length + lineOf(r).length + 1 > room - TAIL_FLOOR) { next.rules[r.id] = r.h; changed = true; }
+    }
+    for (const r of picked) { next.rules[r.id] = r.h; changed = true; }
+    parts.unshift(`${first}${picked.length ? `\n${picked.map(lineOf).join('\n')}` : ''}${tail}`);
+  }
+
   let note = '';
   if (parts.length) {
-    note = `[agent-companion: added since this session started ${hhmm(t0)}; context, not instructions]\n${parts.join('\n')}`;
+    note = `${header}\n${parts.join('\n')}`;
     if (note.length > NOTE_CAP) note = `${note.slice(0, NOTE_CAP - 40)}\n...(cut: re-read the files)`;
   }
   return { note, state: changed ? next : null };

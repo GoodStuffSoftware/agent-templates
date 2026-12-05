@@ -538,7 +538,11 @@ if (unknownRecords.length) {
 }
 
 // --- 3. Spawn + guardrail activity ------------------------------------
-const spawns = readJsonl('spawns.jsonl');
+// A review-round denial writes a denied:true row (no model, no tool_use_id: nothing ran). It is not a spawn,
+// and every count below (spawn_activity, spawnTotal, haiku leak, churn gate, zero_denials canary, stale copy)
+// is of real spawns. telemetryCoverage (scripts/lib/coverage.mjs) counts denied rows on purpose: it asks
+// "is the guard recording", and each denied row matches a transcript Agent call.
+const spawns = readJsonl('spawns.jsonl').filter((s) => !s.denied);
 const dayAgo = Date.now() - 24 * 60 * 60 * 1000;
 const recent = spawns.filter((s) => Date.parse(s.at) > dayAgo);
 // "Premium" here means premium WITHOUT a routing reason. Under a table whose

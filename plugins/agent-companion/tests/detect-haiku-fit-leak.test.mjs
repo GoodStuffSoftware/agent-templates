@@ -89,3 +89,19 @@ test('threshold is configurable: haiku_fit_leak_min_count=1 fires on one leak; j
     assert.equal(kind(run(dir, [row({}), row({})], { CLAUDE_PLUGIN_OPTION_HAIKU_FIT_LEAK_MIN_COUNT: 'abc' })).length, 0);
   } finally { cleanup(); }
 });
+
+// 0.31.91: a review-round denial writes a denied:true spawns.jsonl row. It is no spawn: the scout's
+// spawn counts (spawn_activity, here) skip it.
+// detect.mjs windows spawn_activity on the real clock (Date.now), not the faked one.
+const hourAgo = () => new Date(Date.now() - 3600000).toISOString();
+test('a denied review-round row is not counted as a spawn', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const activity = (rows) => (run(dir, rows).json.signals || []).filter((s) => s.kind === 'spawn_activity');
+    const denied = { at: hourAgo(), session_id: 's1', subagent_type: 'agent-companion:ac-opus-xhigh', denied: true, denied_by: 'review-round', denied_reason: 'lead-second-review' };
+    const real = [row({ model: 'haiku', at: hourAgo() }), row({ model: 'haiku', at: hourAgo() })];
+    const hit = activity([...real, denied, { ...denied }, { ...denied }]);
+    assert.equal(hit.length, 1);
+    assert.match(hit[0].detail, /^2 spawns\/24h; /, 'three denied rows add nothing to the count');
+  } finally { cleanup(); }
+});
