@@ -10,6 +10,7 @@
 
 import { readStdin, opt, passthrough, callerIsSubagent, sessionIsSubagent, isCloudSession } from './lib/context.mjs';
 import { briefLedgerFields } from './lib/redo-alert.mjs';
+import { knowledgeSessionStart, knowledgePrompt, knowledgeAfterTool } from './lib/knowledge-hook.mjs';
 import { sharedResourcesNote, ensureLauncher } from './lib/resource-line.mjs';
 import { keepWarmToolNote, keepWarmPingNote, KEEP_WARM_MAX_DEFAULT_MIN } from './lib/keep-warm.mjs';
 import {
@@ -42,7 +43,9 @@ try {
     if (wantF14 || wantF10) taskStopWrite(p);
     passthrough();
   }
-  if (callerIsSubagent(p)) passthrough();
+  // Knowledge action triggers (lib/knowledge-hook.mjs, docs/KNOWLEDGE.md section B): the after-tool channel also covers subagents.
+  const kn = EVENT === 'tick' ? await knowledgeAfterTool(p) : EVENT === 'user-prompt' ? await knowledgePrompt(p) : EVENT === 'session-start' && !callerIsSubagent(p) ? (await knowledgeSessionStart(p)).context : '';
+  if (callerIsSubagent(p)) { if (kn) emit('PostToolUse', kn); passthrough(); }
 
   if (EVENT === 'send') {
     if (!wantF10) passthrough();
@@ -88,6 +91,7 @@ try {
     if (EVENT !== 'session-start' && wantF14) {
       try { parts.push(...overdueNotices(p, { minutes: opt('overdue_worker_minutes', OVERDUE_DEFAULT_MINUTES) })); } catch { /* advisory */ }
     }
+    if (kn) parts.push(kn);
     if (parts.length) emit({ 'session-start': 'SessionStart', 'user-prompt': 'UserPromptSubmit', tick: 'PostToolUse' }[EVENT], parts.join('\n'));
   }
 } catch { /* fail open */ }

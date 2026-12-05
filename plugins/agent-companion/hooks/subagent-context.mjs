@@ -45,7 +45,8 @@
 // "mid-run") and to the agent's events file, which hooks/runaway-check.mjs
 // reads at SubagentStop to tell the lead.
 
-import { readStdin, opt, passthrough, deny, recordDenial, callerIsSubagent, appendLog } from './lib/context.mjs';
+import { readStdin, opt, passthrough, deny, recordDenial, callerIsSubagent, appendLog, writeAndExit } from './lib/context.mjs';
+import { knowledgeBeforeTool } from './lib/knowledge-hook.mjs';
 import { noteHeld } from './lib/release-watch-state.mjs';
 import { resolveAgentTranscript } from './lib/runaway.mjs';
 import {
@@ -62,7 +63,13 @@ import { allowanceNote, allowanceWatch } from './lib/plan-allowance.mjs';
 
 try {
   const p = readStdin();
-  if (!callerIsSubagent(p)) passthrough();
+  // Knowledge action triggers (lib/knowledge-hook.mjs, docs/KNOWLEDGE.md section B): runs for the lead too, so the lead's early exit is below it.
+  const kd = await knowledgeBeforeTool(p);
+  if (!callerIsSubagent(p)) {
+    if (kd.deny) deny(kd.deny);
+    if (kd.context) writeAndExit(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: kd.context } }));
+    passthrough();
+  }
   const threshold = handoffThreshold(p.agent_type); // 110000 for the lower rungs, 130000 for sonnet high/xhigh, 120000 for the opus rungs (options)
   const warnAt = warnThreshold(p.agent_type);
   const ceiling = opt('subagent_ceiling_tokens', CEILING_DEFAULT_TOKENS);
@@ -125,6 +132,7 @@ try {
     deny(streakPrefix(noteDeny(p.agent_id)) + denyText(sig ? sig.ctx : 0, hcfg.hard, noticeVariant(getBrief(), p.agent_type), hard.why, hard.held, autoAtHard));
   }
   if (handoffOn && sig && hcfg.hard > 0 && sig.ctx >= hcfg.hard) clearDeny(p.agent_id); // a call the limit let through ends the streak
+  if (kd.deny) deny(kd.deny); // a knowledge guard or deny_first record (after the handoff limit, which never blocks the handoff itself)
 
   // The soft long-run note: at 150 tool calls and every further 100, once. Never denies; counted before the step
   // budget so a call that budget denies is still counted.
@@ -153,7 +161,7 @@ try {
   const variant = (kinds.includes('size') || repeatNote) ? noticeVariant(getBrief(), p.agent_type) : 'writer';
   const info = { ctx: sig ? sig.ctx : undefined, hard: handoffOn ? hcfg.hard : 0, transcript: path, auto: autoPath };
   const warnLine = warn ? warnText(sig.ctx, threshold, handoffOn ? hcfg.hard : 0, noticeVariant(readBrief(path), p.agent_type)) : '';
-  const text = [warnLine, kinds.length ? subagentNoticeText(kinds, threshold, variant, info) : '', repeatNote ? subagentNoticeText(['size'], threshold, variant, info) : '', nudge ? nudge.text : '', step ? step.warn : '', longRun ? longRun.text : '', allowance || '', nearLimit || '']
+  const text = [warnLine, kinds.length ? subagentNoticeText(kinds, threshold, variant, info) : '', repeatNote ? subagentNoticeText(['size'], threshold, variant, info) : '', nudge ? nudge.text : '', step ? step.warn : '', longRun ? longRun.text : '', allowance || '', nearLimit || '', kd.context]
     .filter(Boolean).join('\n');
   if (!text) passthrough();
   process.stdout.write(JSON.stringify({

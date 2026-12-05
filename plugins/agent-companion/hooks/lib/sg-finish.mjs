@@ -8,7 +8,8 @@ import {
   appendLog, deny, opt, pluginName, readJson, recordDenial, routeLayerTag, rungFor, stateFile,
   unknownTypeHint, writeJsonAtomic,
 } from './context.mjs';
-import { matchRules, renderRules } from './rules.mjs';
+import { matchRules, renderRules, gateSatisfied } from './rules.mjs';
+import { knowledgeSpawn } from './knowledge-hook.mjs';
 import { buildScopeClause } from './scope-rule.mjs';
 import { buildWriterClause, buildWorktreeClause } from './writer-brief.mjs';
 import { buildCommandsBlock } from './project-commands.mjs';
@@ -29,6 +30,7 @@ export async function finishSpawn({
   warrantDeclared, routingKnown, typeWeight, capCounts, parityRungName, rewriteState, rewriteModule,
   RECOMMEND_CMD, selfReviewExpected,
 }) {
+  let knowledgeSuffix = null; // computed once per spawn: withAdditions can run on more than one allow path
   function withAdditions(baseInput) {
     let suffix = '';
     let sentBrief = input.prompt; // a reviewer brief loses an embedded writer tier clause (step 1c)
@@ -107,6 +109,13 @@ export async function finishSpawn({
         const hits = matchRules({ scope: 'spawn', text: ruleText, sessionId: sid });
         suffix += renderRules(hits, { maxChars: opt('standing_rules_max_chars', 3000) }) || '';
       }
+    } catch { /* fail open */ }
+
+    // 2b. Knowledge records triggered by this spawn (lib/knowledge-hook.mjs; docs/KNOWLEDGE.md section B). noteReleaseWorker runs inside,
+    //     after the match, so the second fix-round or landing brief of a session fires the batched-release record and the first does not.
+    try {
+      if (knowledgeSuffix === null) knowledgeSuffix = knowledgeSpawn({ p, brief, role: declaredRole, gateCheck: gateSatisfied, isCanary });
+      suffix += knowledgeSuffix;
     } catch { /* fail open */ }
 
     // 3. The memory addition, already computed above so its facts can reach
