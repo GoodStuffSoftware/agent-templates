@@ -57,3 +57,21 @@
 - Spawn: the built-in batched-release record fires on the second fix-round or landing brief of a session, not the first and not an ordinary leg brief.
 - `loadKnowledge` and `openKnowledge` take `{ builtins: false }` to leave the built-in records out, and `AGENT_COMPANION_KNOWLEDGE_BUILTINS=off` does the same for a test that spawns a process. The knowledge CLI, matcher and store tests use it, because the built-in records now appear in an otherwise empty store.
 - Tests: `knowledge-hook.test.mjs` (every channel fires and near-misses in shadow and active mode, the shared cap, fail-open, fire-log fields, legacy suppression), `knowledge-hook-spawn.test.mjs`, `knowledge-hook-latency.test.mjs` (p95 at most 30 ms for 200 records).
+
+## Fix round (whole-diff review)
+
+- Shadow mode is inert for capture: with `knowledge_actions` at `shadow` the capture hook writes its rows but injects nothing. Guards always deny, never carry; the store sees the built-in records; one hook owns frustration; the remember pointer matches on stricter phrasing.
+- Cost baseline counts in-window turns only, so a long session no longer inflates the baseline.
+- `release-worker-repeat` is keyed by release, and a handoff continuation of the same worker is not counted as a second worker.
+- The scope tripwire needs a path separator or a file extension before a word counts as a path, and anchors the path to the working directory or repo root.
+- `export-public` whitelists the trigger keys it exports, scans the whole proposal (not only the text), reads the operator's token file and dev roots when it checks for leaks.
+- Section H gate: `cost --gate` compares projected and legacy delivery over the same sessions.
+- Section F conversion: the built-in standing rules (`child-coordinator-messages`, `cloud-test-lead`, `delegate-first`, `pr-wait-hint`) become knowledge records with `legacy` links, so the old rule is superseded in active mode; skill descriptions are shorter; an always-on budget test caps what is paid every session.
+- The session catch-up note lists changed knowledge records and drops legacy rules that an active record replaced.
+- Hook heartbeat (spec G.3): every hook event updates `telemetry/knowledge-hook-events.json` (per day, per event: count, last time, count per plugin version), so the digest tells "hook never ran" from "hook matched nothing". A repeat beat for the same event and version inside 60 seconds is skipped, which keeps hook latency at about 3 ms p95 (about 20 ms with a write on every event; budget 30 ms). A failed or racing write loses a beat and nothing else.
+- Deny overrides (spec H.3): `knowledge.mjs cost` writes the ids of `deny_first` records whose deny turns cost more than carrying their text to `state/knowledge-deny-overrides.json`; the hook then injects those instead of denying. Guards are never listed. `cost` reports the per-record deny versus carry cost (`inject_instead`) and saves the last projection to `state/knowledge-cost-latest.json` for the digest.
+- Digest: heartbeat flags (an expected event type with no beat in the window, a hook copy older than the plugin) and one weekly cost line from the saved projection, with tests.
+- Replay parity (spec G layer 4): `knowledge-replay` builds its events with the hook's own builder (`buildEvent`, `buildSpawnEvent`, exported by `hooks/lib/knowledge-hook.mjs`), not a copy, and covers the session-start, event-turn and frustration channels; the report counts `events_by_channel`.
+- `docs/KNOWLEDGE.md` corrected: section F uses `--apply` (not `--dry-run`), and the B delta note, D digest wiring, H.3 and G.3 notes match the code.
+- Worker contract: one added line, "A reusable rule learned: one `LESSON: <rule>` line.", so a worker states a reusable rule in a form `knowledge-capture` harvests. Cost: 54 characters on every spawn that carries the contract (the contract stays under its 800 character bound, now 797).
+- Tests: the import test lists the built-in legacy ids it now supersedes; the spawn test names the same release in the landing brief; heartbeat, digest, cost and replay-parity tests added.
