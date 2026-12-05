@@ -51,11 +51,11 @@ The caller owns everything around the match: the `knowledge_actions` setting and
 
 ### CLI: scripts/knowledge.mjs (later legs add subcommands without touching a shared switch)
 
-`scripts/knowledge.mjs` discovers every `scripts/lib/knowledge-cmds/*.mjs` at start-up. A leg adds a command by adding ONE new file there that exports `command`:
+`scripts/knowledge.mjs` only calls `main()` from `scripts/lib/knowledge-cli.mjs`. The eight built-ins are a table (`BUILTIN_COMMANDS`) inside `knowledge-cli.mjs`, not one file each. At start-up `loadCommands()` also imports every `scripts/lib/knowledge-cmds/*.mjs`. A later leg adds a command by adding ONE new file there that exports `command`. A file that fails to load, exports no well-formed `command`, or reuses a built-in or earlier name is skipped with a line on stderr:
 
 ```js
 export const command = {
-  name: 'lint',                       // the subcommand word; must equal the file name
+  name: 'lint',                       // the subcommand word; unique across built-ins and files
   summary: 'one line for --help',
   usage: 'lint [--scope s] [--json]',
   booleans: ['json'],                 // flags that take no value (every other --flag takes the next word; --flag=value also works)
@@ -63,7 +63,7 @@ export const command = {
 };
 ```
 
-`json` is true when `--json` was given. `out(line)` and `err(line)` print one line. Shared helpers: `scripts/lib/knowledge-cli.mjs` exports `parseArgs(argv, booleans)`, `COMMAND_DIR`, `loadCommands() -> Promise<Map>`, `main(argv, io?) -> Promise<number>`, `fmtRecord(record)`, `parseJsonFlag(value, label)`. Built-in commands: `list`, `show`, `test`, `match`, `upsert`, `supersede`, `retire`, `restore`. `/ac knowledge <args>` runs `node scripts/knowledge.mjs <args>`. Telemetry rows for fires (`telemetry/knowledge-fires.jsonl`) belong to leg 2.
+`json` is true when `--json` was given. `out(line)` and `err(line)` print one line. The loader requires `command.name` (string) and `command.run` (function); `summary`, `usage` and `booleans` are optional. A non-integer return from `run` counts as 0; a throw prints `knowledge <name>: <message>` and exits 2. `scripts/lib/knowledge-cli.mjs` exports `BUILTIN_COMMANDS`, `COMMAND_DIR`, `loadCommands(dir = COMMAND_DIR) -> Promise<Map<name, command>>`, `main(argv, io?) -> Promise<exit code>`, `parseArgs(argv, booleans) -> {args, flags}`, `parseJsonFlag(value, label)`, `fmtRecord(record, width?)`, `triggerSummary(record)` and `scopeSummary(record)`. Built-in commands: `list`, `show`, `test`, `match`, `upsert`, `supersede`, `retire`, `restore`. `/ac knowledge <args>` runs `node scripts/knowledge.mjs <args>`. Telemetry rows for fires (`telemetry/knowledge-fires.jsonl`) belong to leg 2.
 
 ## Problem (measured)
 
