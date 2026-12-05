@@ -325,12 +325,27 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       outages = { gapMinutes: gapMin, excluded: WRall.length - WR.length, intervals: iv.map((v) => ({ from: new Date(v.from).toISOString(), to: new Date(v.to).toISOString(), signals: v.signals, workers: WRall.filter((x) => over(x, v)).length })) };
     }
   }
-  // 0.31.91: a since-window worker with no spawn row (its meta toolUseId matches no spawns.jsonl tool_use_id) cannot be attributed to a release: it ran without the
-  // spawn hook (or the hook lagged). It is left out of the worker metrics, counted as its own fact; usage keeps it. Only when the log has any attributable row at all,
-  // and not for a worker younger than five minutes (the row may still be in flight).
-  let noSpawnRow = 0;
-  { const ids = new Set(rd('spawns').filter((r) => r && r.tool_use_id).map((r) => r.tool_use_id));
-    if (ids.size) { const keep = WR.filter((x) => x.w !== 'since' || (x.tu && ids.has(x.tu)) || nowMs - x.first < 5 * 60e3); noSpawnRow = WR.length - keep.length; WR = keep; } }
+  // 0.31.91: a worker (either window) with no spawn row (its meta toolUseId matches no spawns.jsonl tool_use_id) cannot be attributed to a release: it ran without the
+  // spawn hook (or the hook lagged). It is left out of the worker metrics, counted as its own fact; usage keeps it, and a broken hook is never a silent shrink: the
+  // counts (spawnRowGap) reach the check row and `status`, and evaluate() raises the notify-only spawn-row-gap flag when most workers lack a row. Rules:
+  //  - the rows that vouch for a worker are the ones inside the analysed span (baseline start to now), not the whole history; none in it = the log says nothing, nothing is left out.
+  //  - a worker whose meta has no toolUseId keeps the time-based attribution (workerVer falls back to verAt); it is not dropped and not counted as missing.
+  //  - age exemption: a worker that started under five minutes ago is kept even without a row (its row may still be in flight); it counts neither as missing nor as a candidate,
+  //    so the result for a worker can change between two runs (kept at minute 4, dropped at minute 6 if the row never arrives). That is the intended lag allowance.
+  let noSpawnRow = 0; let spawnRowGap = null;
+  { const GRACE = 5 * 60e3;
+    const ids = new Set(rd('spawns').filter((r) => r && r.tool_use_id && ts(r) >= B0 - GRACE && ts(r) <= nowMs).map((r) => r.tool_use_id));
+    if (ids.size) {
+      const gap = { since: { missing: 0, of: 0 }, base: { missing: 0, of: 0 } };
+      const keep = WR.filter((x) => {
+        if (!x.tu || nowMs - x.first < GRACE) return true;
+        gap[x.w].of++;
+        if (ids.has(x.tu)) return true;
+        gap[x.w].missing++; return false;
+      });
+      noSpawnRow = WR.length - keep.length; WR = keep;
+      if (noSpawnRow) spawnRowGap = gap;
+    } }
   // First evidence (ms) of the keys evaluate() may hold back as new (report-only for release_watch_new_metric_days after the first evidence, when that
   // is before the install: the baseline then does not cover a full window). Only a guard deny key is dated, from the denial rows (whole history); a hook-signature
   // key is never held back (a signature first seen after the install is the regression signal; one seen before it is in the baseline, so it cannot be new).
@@ -468,7 +483,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   };
   const out = build(null);
   if (outages) out.outages = outages;
-  if (noSpawnRow) out.noSpawnRow = noSpawnRow;
+  if (noSpawnRow) { out.noSpawnRow = noSpawnRow; out.spawnRowGap = spawnRowGap; }
   if (rel) { const by = { spawn: 0, time: 0 }; for (const x of WR) if (x.w === 'since') by[workerVer(x).by]++; out.workerVersionBasis = by; }
   if (rel) { out.byVersion = {}; for (const r of rel) out.byVersion[r.v] = build(r.v); }
   return out;
@@ -607,6 +622,13 @@ export function evaluate(m, opts = {}) {
     add('usage-source-empty', { value: 0, limit: 0, n: sp.since, events: bad ? 1 : 0, minEv: 1, over: !!bad, level: 0, unit: 'flag',
       detail: bad ? `usage source empty (${bad[0]}: ${bad[1].why.join(', ') || 'zero units'}), the usage metric measured nothing` : '' });
   }
+  {
+    // 0.31.91: most since-window workers (at least five with a tool_use_id) have no spawn row: the spawn hook is broken or lagging, the worker sample was cut down
+    // by that and every worker metric rests on what is left. Notify-only (watch health); the check row and `status` carry the counts.
+    const g = m.spawnRowGap && m.spawnRowGap.since; const bad = !!g && g.of >= 5 && g.missing * 2 > g.of;
+    add('spawn-row-gap', { value: g ? g.missing : 0, limit: 0, n: g ? g.of : 0, events: bad ? 1 : 0, minEv: 1, over: bad, level: 0, unit: 'flag',
+      detail: bad ? `${g.missing} of ${g.of} workers in the window have no spawn row (the spawn hook may be down); they were left out of the worker metrics, so those rest on ${ws.n} workers` : '' });
+  }
   const tel = Object.entries(m.telemetry);
   const sumTel = (re) => tel.filter(([k]) => re.test(k)).reduce((s, [, v]) => s + v.since, 0);
   const sumTelBase = (re) => tel.filter(([k]) => re.test(k)).reduce((s, [, v]) => s + v.base, 0);
@@ -736,13 +758,14 @@ const D7 = 7 * 24 * HOUR;
 const hoursOf = (r, i) => Math.round((r.due[i] - r.T) / HOUR);
 const mrow = (x) => ({ name: x.name, value: x.value, limit: x.limit, base: x.base, n: x.n, events: x.events, status: x.status, unit: x.unit, hold: x.hold, ...(x.p != null ? { p: x.p } : {}), ...(x.notSignificant ? { notSignificant: true } : {}), ...(x.newUntil ? { newUntil: x.newUntil } : {}), ...(x.status === 'flag' && x.detail ? { detail: x.detail } : {}) });
 // Per-version rows keep only what carries a signal: a conclusive metric with events or a flag, never the watch-health or noisy-by-nature ones.
-const keepForVersion = (x) => x.status !== 'inconclusive' && (x.events > 0 || x.status === 'flag') && x.name !== 'usage-source-empty' && x.name !== 'queue-clears' && !x.name.startsWith('hook-signature:');
+const keepForVersion = (x) => x.status !== 'inconclusive' && (x.events > 0 || x.status === 'flag') && x.name !== 'usage-source-empty' && x.name !== 'spawn-row-gap' && x.name !== 'queue-clears' && !x.name.startsWith('hook-signature:');
 
 function checkRow({ at, rs, newest, lead, last, due, late, verdict, flags, evald, metrics, winFrom, byVersion }) {
   const row = { at: iso(at), event: 'check', T: iso(newest.T), chain: iso(rs.baseAnchor), version: newest.version, check: last + 1, label: `+${hoursOf(lead, last)}h`, covered: due.find((d) => d.r === lead).idx.map((i) => i + 1), late, verdict, flags,
     releases: due.map((d) => ({ version: d.r.version, covered: d.idx.map((i) => i + 1) })), window: { from: iso(Math.max(winFrom, newest.T)), to: iso(at) } };
   if (byVersion) row.byVersion = byVersion;
   if (metrics && metrics.outages) row.outages = { intervals: metrics.outages.intervals, excluded: metrics.outages.excluded };
+  if (metrics && metrics.spawnRowGap) row.spawnRowGap = metrics.spawnRowGap;
   if (evald) row.metrics = evald.metrics.map(mrow);
   if (metrics && metrics.spawns) {
     row.sample = { spawns: metrics.spawns.since, workers: metrics.workers && metrics.workers.since && metrics.workers.since.n, bash: metrics.bash && metrics.bash.since && metrics.bash.since.n };
@@ -1073,6 +1096,8 @@ const metricLine = (x) => {
 };
 // "hooks down 04:44Z-05:36Z, 5 workers excluded": the outage as its own fact (it never flags or holds).
 export const outageText = (o) => `hooks down ${o.intervals.map((v) => `${hhmm(Date.parse(v.from))}–${hhmm(Date.parse(v.to))}`).join(' and ')}, ${o.excluded} worker${o.excluded === 1 ? '' : 's'} excluded`;
+// "no spawn row for 9 of 12 workers (window), 0 of 20 (baseline): left out": the spawn-row exclusion as its own fact, next to the outage text.
+export const spawnGapText = (g) => `no spawn row for ${g.since.missing} of ${g.since.of} workers (window), ${g.base.missing} of ${g.base.of} (baseline): left out of the worker metrics`;
 const checkRows = (anchor) => S.readRows().filter((r) => r.event === 'check' && (anchor == null || Date.parse(r.chain || r.T) === anchor));
 const verdictWord = (r) => String(r.verdict || (r.flags && r.flags.length ? 'flag' : 'clean')).toUpperCase();
 
@@ -1106,6 +1131,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
       const us = u ? `  usage ${f1(u.pctPerHour.since)} %/h (base ${f1(u.pctPerHour.base)}), ${(+u.pctWindow).toFixed(2)} % window` : '';
       lines.push(`  ${r.label || `+${CHECK_HOURS[r.check - 1] ?? '?'}h`}  ${hhmm(Date.parse(r.at))}  ${verdictWord(r).padEnd(12)} spawns ${s.spawns ?? '-'}  workers ${s.workers ?? '-'}  bash ${s.bash ?? '-'}${us}${r.late ? '  (late)' : ''}${Array.isArray(r.flags) && r.flags.some((x) => x && x.confirmed === false) ? `  unconfirmed: ${r.flags.filter((x) => x && x.confirmed === false).map((x) => x.name).join(', ')}` : ''}`);
       if (r.outages && Array.isArray(r.outages.intervals)) lines.push(`       ${outageText(r.outages)}`);
+      if (r.spawnRowGap && r.spawnRowGap.since && r.spawnRowGap.base) lines.push(`       ${spawnGapText(r.spawnRowGap)}`);
       // A v1 check row carries `metrics` as the old analysis object, not the v2 metric rows: it has no rows to print.
       for (const x of (Array.isArray(r.metrics) ? r.metrics : []).filter((y) => all || y.status !== 'ok' || y.events > 0)) lines.push(metricLine(x));
       for (const [v, b] of Object.entries(r.byVersion || {})) {

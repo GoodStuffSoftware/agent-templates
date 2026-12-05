@@ -1635,7 +1635,7 @@ test('0.31.71 guard:delegation/deny: rate per active lead-hour, more leads at on
 });
 
 // ---- 0.31.71 leg C: per-version worker split, flag stamps, designed denies ----
-test('0.31.71 per-version split: a worker belongs to the release in its spawn row; a worker with no row is left out (0.31.91)', () => {
+test('0.31.71 per-version split: a worker belongs to the release in its spawn row; a worker whose meta has no toolUseId keeps the time-based attribution (0.31.91)', () => {
   const T2 = T + 3 * HOUR;
   const tdir = join(claude, 'agent-companion', 'telemetry'); mkdirSync(tdir, { recursive: true });
   writeFileSync(join(tdir, 'spawns.jsonl'), [rowj({ at: T + 3.5 * HOUR, guard_version: '1.0.0', tool_use_id: 'toolu_A', session_id: 's' }), rowj({ at: T - 2 * HOUR })].join(''));
@@ -1648,8 +1648,8 @@ test('0.31.71 per-version split: a worker belongs to the release in its spawn ro
   const rel = [{ version: '1.0.0', T }, { version: '1.1.0', T: T2 }];
   const m = W.analyze({ T: T2, nowMs: T2 + 6 * HOUR, winFrom: T, baseFrom: T - 7 * 24 * HOUR, baseTo: T, releases: rel });
   assert.equal(m.byVersion['1.0.0'].workers.since.n, 1, 'worker A started after the second install but its spawn row says 1.0.0');
-  assert.equal(m.byVersion['1.1.0'].workers.since.n, 0, '0.31.91: worker B has no spawn row: not attributable to any release, left out');
-  assert.deepEqual(m.workerVersionBasis, { spawn: 1, time: 0 }); assert.equal(m.noSpawnRow, 1);
+  assert.equal(m.byVersion['1.1.0'].workers.since.n, 1, '0.31.91 fix round: worker B has no toolUseId (nothing to match a row by): the time-based attribution stands, it is not dropped');
+  assert.deepEqual(m.workerVersionBasis, { spawn: 1, time: 1 }); assert.equal(m.noSpawnRow, undefined);
 });
 
 test('0.31.71 flag stamps: T, version and check name the release and the check that produced the flags, not the chain base', () => {
