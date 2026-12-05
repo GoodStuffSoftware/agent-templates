@@ -86,6 +86,29 @@ test('new user-level memory line and a new standing rule', () => {
   } finally { fx.cleanup(); }
 });
 
+test('a long rule arrives whole; a rule that does not fit is dropped whole and named by id', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx);
+    runHook(HOOK, { ...s.payload, source: 'startup' }, { args: SNAP });
+    const cfg = join(fx.stateDir, 'config');
+    mkdirSync(cfg, { recursive: true });
+    const long = `${'Long synthetic sentence number one. '.repeat(20)}END-LONG.`; // > 400 chars, fits
+    const huge = `${'Huge synthetic sentence. '.repeat(120)}END-HUGE.`; // > NOTE_CAP, never fits
+    writeFileSync(join(cfg, 'standing-rules.json'), JSON.stringify({ version: 1, rules: [
+      { id: 'syn-long', enabled: true, scope: 'session-start', audience: 'lead', then: long },
+      { id: 'syn-huge', enabled: true, scope: 'session-start', audience: 'lead', then: huge },
+      { id: 'syn-after', enabled: true, scope: 'session-start', audience: 'lead', then: 'Short synthetic rule.' },
+    ] }));
+    const n = ctx(runHook(HOOK, s.payload, { args: DIFF }));
+    assert.ok(n.includes('END-LONG.'));
+    assert.ok(!n.includes('Huge synthetic'));
+    assert.ok(!n.includes('END-HUGE.'));
+    assert.match(n, /\+2 more: syn-huge, syn-after, see \/ac rules show <id>/);
+    assert.ok(n.length <= NOTE_CAP);
+  } finally { fx.cleanup(); }
+});
+
 function otherSession(fx, lines, ageMs = 3600000) {
   const dir = join(fx.dir, '.claude', 'projects', 'proj-b');
   mkdirSync(dir, { recursive: true });

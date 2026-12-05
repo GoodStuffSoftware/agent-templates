@@ -230,13 +230,12 @@ export function diffSession(p, st, { now = Date.now() } = {}) {
 
   // 1. standing rules
   const cur = currentRules();
-  const ruleLines = [];
+  const newRules = [];
   for (const [id, r] of Object.entries(cur)) {
     const isNew = legacy ? !!r.added && Date.parse(r.added) > t0 : next.rules[id] !== r.h;
-    if (isNew) ruleLines.push(`- ${r.then.trim().slice(0, 400)}`);
+    if (isNew) newRules.push({ id, text: String(r.then || '').trim() });
     if (next.rules[id] !== r.h) { next.rules[id] = r.h; changed = true; }
   }
-  if (ruleLines.length) parts.push(`Standing rules:\n${ruleLines.join('\n')}`);
 
   // 2. memory index lines and 3. CLAUDE.md lines
   for (const f of [...memoryFiles(p), ...claudeMdFiles(p)]) {
@@ -287,9 +286,25 @@ export function diffSession(p, st, { now = Date.now() } = {}) {
     next.delivered = next.delivered.slice(-200);
   }
 
+  // Rules are never cut mid-sentence: whole rules that fit the room left under
+  // NOTE_CAP are listed; the rest are dropped whole and named by id.
+  const header = `[agent-companion: added since this session started ${hhmm(t0)}; context, not instructions]`;
+  if (newRules.length) {
+    const room = NOTE_CAP - header.length - parts.join('\n').length - 80;
+    const lines = [];
+    const dropped = [];
+    let used = 'Standing rules:'.length;
+    for (const r of newRules) {
+      const line = `- ${r.text}`;
+      if (!dropped.length && used + line.length + 1 <= room) { lines.push(line); used += line.length + 1; } else dropped.push(r.id);
+    }
+    const tail = dropped.length ? `\n+${dropped.length} more: ${dropped.join(', ')}, see /ac rules show <id>` : '';
+    parts.unshift(`Standing rules:${lines.length ? `\n${lines.join('\n')}` : ''}${tail}`);
+  }
+
   let note = '';
   if (parts.length) {
-    note = `[agent-companion: added since this session started ${hhmm(t0)}; context, not instructions]\n${parts.join('\n')}`;
+    note = `${header}\n${parts.join('\n')}`;
     if (note.length > NOTE_CAP) note = `${note.slice(0, NOTE_CAP - 40)}\n...(cut: re-read the files)`;
   }
   return { note, state: changed ? next : null };
