@@ -35,7 +35,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version-file: .node-version
 
       # Both steps below call scripts/ci-local.mjs -- the same entry point a
       # contributor runs locally (by hand, or via .githooks/pre-push) -- so
