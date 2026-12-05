@@ -86,7 +86,81 @@ test('new user-level memory line and a new standing rule', () => {
   } finally { fx.cleanup(); }
 });
 
-test('a long rule arrives whole; a rule that does not fit is dropped whole and named by id', () => {
+function writeRules(fx, rules) {
+  const cfg = join(fx.stateDir, 'config');
+  mkdirSync(cfg, { recursive: true });
+  writeFileSync(join(cfg, 'standing-rules.json'), JSON.stringify({ version: 1, rules: rules.map(([id, then]) => (
+    { id, enabled: true, scope: 'session-start', audience: 'lead', then })) }));
+}
+const rule = (tag, n) => `Rule ${tag} ${'synthetic words here. '.repeat(Math.ceil(n / 22))}`.slice(0, n - 1).trimEnd() + '.';
+
+test('many long ids: the "+N more" tail stays inside the cap and ends at an id boundary', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx);
+    runHook(HOOK, { ...s.payload, source: 'startup' }, { args: SNAP });
+    writeRules(fx, Array.from({ length: 60 }, (_, i) => [`synthetic-long-rule-identifier-number-${String(i).padStart(3, '0')}`, rule(`r${i}`, 300)]));
+    const n = ctx(runHook(HOOK, s.payload, { args: DIFF }));
+    assert.ok(n.length <= NOTE_CAP, `length ${n.length}`);
+    assert.ok(!n.includes('(cut:'));
+    assert.match(n, /\n\+\d+ more: (synthetic-long-rule-identifier-number-\d{3}, )+…, see \/ac rules show <id>$/);
+  } finally { fx.cleanup(); }
+});
+
+test('other parts filling the cap do not squeeze the rules out', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx);
+    runHook(HOOK, { ...s.payload, source: 'startup' }, { args: SNAP });
+    const mem = join(s.proj, 'memory', 'MEMORY.md');
+    const many = Array.from({ length: 80 }, (_, i) => `- [m${i}](m${i}.md) synthetic memory entry ${i} padded padded padded padded`).join('\n');
+    writeFileSync(mem, `${readFileSync(mem, 'utf8')}${many}\n`);
+    bump(mem);
+    writeRules(fx, [['syn-a', rule('A', 400)], ['syn-b', rule('B', 400)]]);
+    const n = ctx(runHook(HOOK, s.payload, { args: DIFF }));
+    assert.ok(n.includes(rule('A', 400)));
+    assert.ok(n.includes(rule('B', 400)));
+    assert.ok(n.length <= NOTE_CAP);
+  } finally { fx.cleanup(); }
+});
+
+test('a rule dropped for room is not marked seen: the next delta delivers it, then silence', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx);
+    runHook(HOOK, { ...s.payload, source: 'startup' }, { args: SNAP });
+    const rules = Array.from({ length: 8 }, (_, i) => [`syn-${i}`, rule(`T${i}`, 300)]);
+    writeRules(fx, rules);
+    const first = ctx(runHook(HOOK, s.payload, { args: DIFF }));
+    const got1 = rules.filter(([, t]) => first.includes(t));
+    assert.ok(got1.length > 0 && got1.length < 8, `first delta carried ${got1.length}`);
+    const second = ctx(runHook(HOOK, s.payload, { args: DIFF }));
+    const got2 = rules.filter(([, t]) => second.includes(t));
+    assert.equal(got1.length + got2.length, 8, 'every rule is delivered exactly once across the two deltas');
+    for (const [, t] of got2) assert.ok(!first.includes(t));
+    assert.equal(runHook(HOOK, s.payload, { args: DIFF }).stdout.trim(), '');
+  } finally { fx.cleanup(); }
+});
+
+test('greedy fit: a rule that does not fit is skipped and a later rule that fits is still listed', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx);
+    runHook(HOOK, { ...s.payload, source: 'startup' }, { args: SNAP });
+    const A = rule('A', 800);
+    const B = rule('B', 1200);
+    const C = rule('C', 100);
+    writeRules(fx, [['syn-a', A], ['syn-b', B], ['syn-c', C]]);
+    const first = ctx(runHook(HOOK, s.payload, { args: DIFF }));
+    assert.ok(first.includes(A) && first.includes(C));
+    assert.ok(!first.includes('Rule B'));
+    assert.match(first, /\+1 more: syn-b, see \/ac rules show <id>/);
+    const second = ctx(runHook(HOOK, s.payload, { args: DIFF }));
+    assert.ok(second.includes(B) && !second.includes(A));
+  } finally { fx.cleanup(); }
+});
+
+test('a long rule arrives whole; a rule too long to ever fit is dropped whole and named by id', () => {
   const fx = makeFixture();
   try {
     const s = setup(fx);
@@ -104,7 +178,8 @@ test('a long rule arrives whole; a rule that does not fit is dropped whole and n
     assert.ok(n.includes('END-LONG.'));
     assert.ok(!n.includes('Huge synthetic'));
     assert.ok(!n.includes('END-HUGE.'));
-    assert.match(n, /\+2 more: syn-huge, syn-after, see \/ac rules show <id>/);
+    assert.ok(n.includes('Short synthetic rule.')); // a later rule that fits is still listed
+    assert.match(n, /\+1 more: syn-huge, see \/ac rules show <id>/);
     assert.ok(n.length <= NOTE_CAP);
   } finally { fx.cleanup(); }
 });

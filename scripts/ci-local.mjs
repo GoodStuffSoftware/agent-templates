@@ -515,8 +515,12 @@ function rmDirWithRetries(dir, attempts = 6) {
 // node in the same dir on Windows nvm and some Linux setups) is not lost
 // whole: it is replaced, in place, by `keepDir` holding only links to those
 // executables, so a `node` spawned by a test, a hook or a bash script still
-// resolves, as it does on the runner. Without `keepDir` the entry is dropped.
-export function hideFromPath(env, names, keep = [], keepDir = null) {
+// resolves, as it does on the runner. Without `keepDir` the entry is dropped,
+// and so is an entry whose link and copy both fail (warned, not fatal: the
+// parity run carries on as it did before keepDir existed).
+export function hideFromPath(env, names, keep = [], keepDir = null, ops = {}) {
+  const link = ops.link || linkSync;
+  const copy = ops.copy || copyFileSync;
   const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'PATH';
   const dirs = String(env[pathKey] || '').split(delimiter).filter(Boolean);
   const kept = [];
@@ -529,7 +533,12 @@ export function hideFromPath(env, names, keep = [], keepDir = null) {
       if (!existsSync(src)) continue;
       const dst = join(keepDir, k);
       if (!existsSync(dst)) {
-        try { linkSync(realpathSync(src), dst); } catch { copyFileSync(src, dst); }
+        try {
+          try { link(realpathSync(src), dst); } catch { copy(src, dst); }
+        } catch (err) {
+          console.error(`ci-local: warning — could not expose ${src} to the parity run (${err.message}); dropping ${dir} from PATH`);
+          continue;
+        }
       }
       linked = true;
     }
