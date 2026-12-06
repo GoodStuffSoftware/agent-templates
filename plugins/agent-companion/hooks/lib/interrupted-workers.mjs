@@ -15,7 +15,8 @@
 import { mkdirSync, readdirSync, readFileSync, statSync, openSync, readSync, fstatSync, closeSync, existsSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { claimOnce } from './advisory-b.mjs';
-import { stateDir, readJson, writeJsonAtomic } from './context.mjs';
+import { stateDir, readJson, writeJsonAtomic, sessionBuildVersion, parseVersion } from './context.mjs';
+import { versionAtLeast } from './harness-bg.mjs';
 import { isHandoffPath } from './handoff-limit.mjs';
 
 export const INTERRUPT_MARKER = '[Request interrupted by user]';
@@ -110,7 +111,7 @@ const cacheFile = (sid) => join(stateDir(), 'interrupted-scan', `${String(sid).r
 
 // The lines for this lead payload (UserPromptSubmit): [] when there is nothing new. Each worker is reported once.
 // opts.deadline (ms epoch): once it has passed, no more files are read; the lines found so far come back and the cache keeps the progress.
-export function interruptedNotices(p, { deadline = Infinity } = {}) {
+function scanInterrupted(p, { deadline = Infinity, info = null } = {}) {
   try {
     const sid = String((p && p.session_id) || '');
     const tp = String((p && p.transcript_path) || '');
@@ -152,9 +153,57 @@ export function interruptedNotices(p, { deadline = Infinity } = {}) {
       if (!claimOnce('interrupted-told', sid, `${m[1]}@${it.at || 'x'}`)) continue; // a resumed worker interrupted again is reported again
       out.push(noticeLine(m[1], meta, it, lastHandoffFile(file), mtimeMs));
     }
+    if (info) info.cut = cut;
     if (cut) Object.assign(next, Object.fromEntries(Object.entries(cache).filter(([k]) => !(k in next))));
     if (changed || Object.keys(next).length !== Object.keys(cache).length) { try { mkdirSync(dirname(cf), { recursive: true }); writeJsonAtomic(cf, { files: next }); } catch { /* best effort */ } }
     if (out.length > MAX_LINES) return [...out.slice(0, MAX_LINES), `(+${out.length - MAX_LINES} more interrupted workers: ${dir})`];
     return out;
   } catch { return []; }
+}
+
+// Interrupt hook (0.31.94). Claude Code 2.1.335 added an `Interrupt` hook event: it fires once when an interrupt ends the MAIN conversation's
+// turn (source user|session|system, reason stop|permission_denied|rewind|other, via terminal|client), not for a subagent's own turn and not where
+// the work goes on by itself or Claude Code is exiting (read from the 2.1.335 build's own hook schema; the hooks page has no section for it yet).
+// The payload names no worker, so the hook cannot replace the locating scan; what it replaces is the scan on EVERY prompt. hooks/interrupt-event.mjs
+// appends one line per event to <state>/interrupt-events/<session>.jsonl; on a session whose build is at least INTERRUPT_HOOK_SINCE the scan
+// runs only when a line is newer than this reader's cursor (<state>/interrupted-scan/<session>.cursor.json: { seen, scanAt }).
+// Reporting still goes through the one claimOnce key per worker and interrupt time in scanInterrupted, so a worker the hook-triggered scan and a
+// later safety scan both see is told once. The scan stays on every prompt of an older (or unknown-version) build, and on a gated build it also
+// runs as a safety net at most every SAFETY_SCAN_MS for what the hook does not fire for: a single worker stopped on its own while the lead's
+// turn goes on, the hook switched off, a session whose hooks predate this plugin. A cut-short scan leaves the event unconsumed.
+export const INTERRUPT_HOOK_SINCE = [2, 1, 335];
+export const SAFETY_SCAN_MS = 15 * 60 * 1000;
+
+const safeSid = (s) => String(s).replace(/[^A-Za-z0-9._-]/g, '_');
+export const interruptEventsFile = (sid) => join(stateDir(), 'interrupt-events', `${safeSid(sid)}.jsonl`);
+const cursorFile = (sid) => join(stateDir(), 'interrupted-scan', `${safeSid(sid)}.cursor.json`);
+
+function eventCount(sid) {
+  try { return readFileSync(interruptEventsFile(sid), 'utf8').split('\n').filter(Boolean).length; } catch { return 0; }
+}
+
+// Whether this prompt's scan can be skipped, and the cursor to write after a complete scan.
+export function interruptScanPlan(p, now = Date.now()) {
+  const sid = String((p && p.session_id) || '');
+  const env = process.env.AC_INTERRUPT_SAFETY_SCAN_MS;
+  const safetyMs = env !== undefined && env !== '' && Number(env) >= 0 ? Number(env) : SAFETY_SCAN_MS;
+  const build = parseVersion(sessionBuildVersion(p && p.transcript_path));
+  const gated = !!build && versionAtLeast(build, INTERRUPT_HOOK_SINCE);
+  if (!sid || !gated) return { scan: true, cursor: null };
+  const cur = readJson(cursorFile(sid), null) || {};
+  const seen = Number.isFinite(cur.seen) ? cur.seen : 0;
+  const n = eventCount(sid);
+  const due = n > seen || !(Number.isFinite(cur.scanAt) && now - cur.scanAt < safetyMs);
+  return { scan: due, cursor: { seen: n, scanAt: now }, byHook: n > seen };
+}
+
+// The lines for this lead payload (UserPromptSubmit): [] when there is nothing new. Each worker is reported once.
+// opts.deadline (ms epoch): once it has passed, no more files are read; the lines found so far come back and the cache keeps the progress.
+export function interruptedNotices(p, { deadline = Infinity } = {}) {
+  const plan = interruptScanPlan(p);
+  if (!plan.scan) return [];
+  const info = {};
+  const out = scanInterrupted(p, { deadline, info });
+  if (plan.cursor && !info.cut) { try { mkdirSync(dirname(cursorFile(p.session_id)), { recursive: true }); writeJsonAtomic(cursorFile(p.session_id), plan.cursor); } catch { /* best effort */ } }
+  return out;
 }
