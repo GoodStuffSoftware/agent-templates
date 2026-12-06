@@ -776,6 +776,21 @@ Written by `hooks/standing-rules.mjs` at a session start whose rule block did no
 | `delivered` | number | characters that fit |
 | `dropped` | string[] | ids of the rules that did not reach the session |
 
+### `standing-rules-fires.jsonl` — every standing rule injected (0.31.93)
+
+Written by `hooks/standing-rules.mjs` (session-start, user-prompt) and the spawn guard (`hooks/lib/sg-finish.mjs`), one row per rule laid out for injection, same shape as `knowledge-fires.jsonl`. Append-only, nothing read, a failed write is ignored. A rule refused as invalid is never matched and writes nothing; a turn that injects nothing writes nothing. There is no rotation (the knowledge fire log has none either). Off: option `standing_rules_fire_log` (default on).
+
+| field | type | meaning |
+|---|---|---|
+| `v` | number | schema version |
+| `ts` | ISO 8601 string | one stamp per injection |
+| `session_id` | string | the session |
+| `agent_id` | string | the worker; empty for the main thread |
+| `id` | string | the rule |
+| `scope` | string | `session-start`, `always`, `user-prompt`, `event-turn` or `spawn` |
+| `chars` | number | characters the rule added (its `\n- ` line); 0 when dropped |
+| `dropped` | boolean | true when the character cap (`standing_rules_max_chars`, or the session-start cap) cut the rule |
+
 ### Knowledge records: files written (0.31.92)
 
 The knowledge-record hooks and commands (`docs/KNOWLEDGE.md`) write the files below. All are written locally. `knowledge-frustration.jsonl` holds a short excerpt of the operator's prompt; read it before sharing it. Every row is JSON, one per line unless the name ends `.json`. Rows from fixture sessions are not written.

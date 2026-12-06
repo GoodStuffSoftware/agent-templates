@@ -28,7 +28,7 @@
 // to SAVE tokens — to ever approach that. See outputCap() and cutToCap() in lib/rules.mjs: the "(N more rules dropped)" note rides on top of the cap, so the cut never takes it.
 
 import { readStdin, opt, passthrough, sessionIsSubagent, appendLog } from './lib/context.mjs';
-import { matchRules, renderRules, renderSessionStart, readRules, ruleProblems, cutToCap, outputCap, pickEventTurnText, markEventTurnTold } from './lib/rules.mjs';
+import { matchRules, renderRules, renderSessionStart, readRules, ruleProblems, cutToCap, outputCap, logRuleFires, pickEventTurnText, markEventTurnTold } from './lib/rules.mjs';
 
 // One line for the main session when a rule or knowledge record the config says is on was refused by validation (a bad
 // regex, too long, risks catastrophic backtracking). Empty string when everything is valid: nothing is emitted, no tokens.
@@ -86,6 +86,7 @@ try {
         dropped: r.dropped,
       });
     }
+    logRuleFires({ rules: matched, scope: 'session-start', cap: r.cap, sessionId, agentId: p.agent_id });
     emit('SessionStart', r.text, outputCap({ sessionStart: true }) + r.extra);
   } else if (event === 'user-prompt') {
     const prompt = p.prompt ?? p.user_input ?? '';
@@ -114,6 +115,8 @@ try {
     }
     const delivered = cutToCap(text);
     markEventTurnTold(events, sessionId, delivered);
+    const scopeOf = new Map([...always.map((r) => [r.id, 'always']), ...prompted.map((r) => [r.id, 'user-prompt']), ...events.map((r) => [r.id, 'event-turn'])]);
+    logRuleFires({ rules: matched, scope: (r) => scopeOf.get(r.id) ?? 'user-prompt', sessionId, agentId: p.agent_id });
     emit('UserPromptSubmit', text);
   } else {
     passthrough(); // unknown/missing --event: never guess which payload shape this is

@@ -45,7 +45,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { modeFrom, parentOf, DEFAULT_MODE, STANDING_RULE_TEXT } from './coordinator-gate.mjs';
-import { configDir, opt, stateFile, readJson, rolloutActive, writeTextAtomic } from './context.mjs';
+import { configDir, opt, stateFile, readJson, rolloutActive, writeTextAtomic, appendLog } from './context.mjs';
 import { cloudRunnersRegistered } from './cloud-runners.mjs';
 import { legacySuppressed } from './knowledge-hook-mode.mjs';
 import { releaseWorkerRepeat } from './knowledge-builtins.mjs';
@@ -988,6 +988,23 @@ function layoutRules(list, cap) {
     lines.push({ id, chars: line.length, line, dropped: false });
   }
   return { lines, used, wanted, cap };
+}
+
+// Fire log (telemetry/standing-rules-fires.jsonl): one row per rule the hook laid out for injection, in the shape of
+// knowledge-fires.jsonl (v, ts, session_id, agent_id, id, scope, chars) plus dropped:true (chars 0) for a rule the character
+// cap cut. Append-only through the shared appendLog (fails open, nothing read), so a failure never touches the turn. Off
+// switch: standing_rules_fire_log (default on). A rule refused as invalid never reaches matchRules, so it logs nothing.
+export const RULE_FIRES_LOG = 'standing-rules-fires.jsonl';
+export function logRuleFires({ rules, scope, cap, sessionId, agentId } = {}) {
+  try {
+    const list = Array.isArray(rules) ? rules : [];
+    if (list.length === 0 || !opt('standing_rules_fire_log', true)) return;
+    const ts = new Date().toISOString();
+    const laid = layoutRules(list, typeof cap === 'number' ? cap : opt('standing_rules_max_chars', DEFAULT_MAX_CHARS));
+    for (const [i, l] of laid.lines.entries()) {
+      appendLog(RULE_FIRES_LOG, { ts, session_id: String(sessionId ?? ''), agent_id: agentId ? String(agentId) : '', id: l.id, scope: typeof scope === 'function' ? scope(list[i]) : scope, chars: l.dropped ? 0 : l.chars, dropped: !!l.dropped });
+    }
+  } catch { /* fail open */ }
 }
 
 export function renderRules(rules, { maxChars } = {}) {

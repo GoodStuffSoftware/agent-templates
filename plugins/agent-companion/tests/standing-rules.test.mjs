@@ -1692,3 +1692,71 @@ test('session-start notice: one line for the main session when a rule is refused
     assert.doesNotMatch(ctx(start()), /validation refused/, 'all valid: no notice');
   } finally { cleanup(); }
 });
+
+// ---- fire log: telemetry/standing-rules-fires.jsonl ----
+const firesFile = (fx) => join(fx.stateDir, 'telemetry', 'standing-rules-fires.jsonl');
+const mine = (fx) => readJsonl(firesFile(fx)).filter((r) => String(r.id).startsWith('fl-'));
+const flRules = [
+  { id: 'fl-start', enabled: true, scope: 'session-start', when: null, then: 'Start rule text.' },
+  { id: 'fl-always', enabled: true, scope: 'always', when: null, then: 'Always rule text.' },
+  { id: 'fl-prompt', enabled: true, scope: 'user-prompt', when: 'zebra', then: 'Prompt rule text.' },
+  { id: 'fl-spawn', enabled: true, scope: 'spawn', when: '.', then: 'Spawn rule text.' },
+  { id: 'fl-huge', enabled: true, scope: 'user-prompt', when: 'zebra', then: 'H'.repeat(3500) },
+  { id: 'fl-bad', enabled: true, scope: 'user-prompt', when: '(a+)+$', then: 'Refused as invalid.' },
+];
+
+test('fire log: one row per injected rule with v, ts, session_id, agent_id, id, scope, chars, for every scope', () => {
+  const fx = makeFixture();
+  try {
+    seedRules(flRules);
+    runHook('hooks/standing-rules.mjs', { session_id: 'sess-fl-1', cwd: fx.dir }, { args: ['--event', 'session-start'] });
+    runHook('hooks/standing-rules.mjs', { session_id: 'sess-fl-1', agent_id: 'ag-7', prompt: 'a zebra', cwd: fx.dir }, { args: ['--event', 'user-prompt'] });
+    const sp = runHook('hooks/spawn-guard.mjs', {
+      session_id: 'sess-fl-1', agent_type: 'main', cwd: fx.dir,
+      tool_input: { subagent_type: 'agent-companion:ac-sonnet-high', model: 'sonnet', description: 'x', prompt: 'TYPE: bounded-feature\nROLE: writer\nDo it.' },
+    });
+    assert.equal(sp.status, 0, sp.stderr);
+    const rows = mine(fx);
+    const by = (id) => rows.find((r) => r.id === id);
+    assert.equal(by('fl-start').scope, 'session-start');
+    assert.equal(by('fl-start').agent_id, '');
+    assert.equal(by('fl-always').scope, 'always');
+    assert.equal(by('fl-always').agent_id, 'ag-7');
+    assert.equal(by('fl-prompt').scope, 'user-prompt');
+    assert.equal(by('fl-spawn').scope, 'spawn');
+    const r = by('fl-prompt');
+    assert.equal(typeof r.v, 'number');
+    assert.equal(r.session_id, 'sess-fl-1');
+    assert.ok(!Number.isNaN(Date.parse(r.ts)));
+    assert.equal(r.chars, '\n- Prompt rule text.'.length);
+    assert.equal(r.dropped, false);
+    assert.ok(!rows.some((x) => x.id === 'fl-bad'), 'a rule refused as invalid logs nothing');
+  } finally { fx.cleanup(); }
+});
+
+test('fire log: a rule the character cap dropped is a row with dropped:true and chars 0', () => {
+  const fx = makeFixture();
+  try {
+    seedRules(flRules);
+    runHook('hooks/standing-rules.mjs', { session_id: 'sess-fl-2', prompt: 'a zebra', cwd: fx.dir }, { args: ['--event', 'user-prompt'] });
+    const rows = mine(fx);
+    const huge = rows.find((r) => r.id === 'fl-huge');
+    assert.equal(huge.dropped, true);
+    assert.equal(huge.chars, 0);
+    assert.equal(rows.find((r) => r.id === 'fl-prompt').dropped, false);
+  } finally { fx.cleanup(); }
+});
+
+test('fire log: nothing injected writes no row; the option turns the log off', () => {
+  const fx = makeFixture();
+  try {
+    seedRules([flRules[2]]);
+    runHook('hooks/standing-rules.mjs', { session_id: 'sess-fl-3', prompt: 'no match here', cwd: fx.dir }, { args: ['--event', 'user-prompt'] });
+    assert.equal(mine(fx).length, 0);
+    runHook('hooks/standing-rules.mjs', { session_id: 'sess-fl-3', prompt: 'a zebra', cwd: fx.dir },
+      { env: { CLAUDE_PLUGIN_OPTION_STANDING_RULES_FIRE_LOG: 'false' }, args: ['--event', 'user-prompt'] });
+    assert.equal(mine(fx).length, 0, 'off switch');
+    runHook('hooks/standing-rules.mjs', { session_id: 'sess-fl-3', prompt: 'a zebra', cwd: fx.dir }, { args: ['--event', 'user-prompt'] });
+    assert.equal(mine(fx).length, 1, 'default on');
+  } finally { fx.cleanup(); }
+});
