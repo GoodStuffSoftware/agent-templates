@@ -149,3 +149,68 @@ test('main_checkout_guard off lets the deny through', () => {
     assert.equal(call(fx, p, { CLAUDE_PLUGIN_OPTION_MAIN_CHECKOUT_GUARD: 'false' }).d, null);
   } finally { fx.cleanup(); }
 });
+
+test('F1: branch cleanup from anywhere passes (branch deletion never touches files or HEAD); branch rename in the main checkout is still denied', () => {
+  const fx = makeFixture();
+  try {
+    const { main, wt } = repo(fx);
+    const tp = helperTranscript(fx, `x ${WORKTREE_MARKER}`, 'f1');
+    const base = { agent_id: 'f1', agent_type: 'x', transcript_path: tp, tool_name: 'Bash' };
+    const del = (flag) => `git ${['branch', flag, 'old'].join(' ')}`;
+    assert.equal(call(fx, { ...base, cwd: wt, tool_input: { command: del('-d').replace('git ', `git -C ${main} `) } }).d, null);
+    assert.equal(call(fx, { ...base, cwd: main, tool_input: { command: del('-D') } }).d, null);
+    assert.equal(call(fx, { ...base, cwd: main, tool_input: { command: 'git branch -m renamed' } }).d, 'deny');
+  } finally { fx.cleanup(); }
+});
+
+test('F2: after the advised worktree add, cd <worktree> && git commit passes, and the deny teaches git -C', () => {
+  const fx = makeFixture();
+  try {
+    const { main, wt } = repo(fx);
+    const tp = helperTranscript(fx, `x ${WORKTREE_MARKER}`, 'f2');
+    const base = { agent_id: 'f2', agent_type: 'x', transcript_path: tp, cwd: main, tool_name: 'Bash' };
+    const denied = call(fx, { ...base, tool_input: { command: 'git commit -am m' } });
+    assert.equal(denied.d, 'deny');
+    assert.match(denied.reason, /git -C <that path>/);
+    assert.equal(call(fx, { ...base, tool_input: { command: `cd ${wt} && git commit -am m` } }).d, null);
+    assert.equal(call(fx, { ...base, tool_input: { command: `cd "${wt}"; git commit -am m` } }).d, null);
+    assert.equal(call(fx, { ...base, tool_input: { command: `Set-Location '${wt}'; git commit -am m` } }).d, null);
+    assert.equal(call(fx, { ...base, tool_input: { command: `pushd ${wt} && git commit -am m` } }).d, null);
+    assert.equal(call(fx, { ...base, tool_input: { command: `cd ${main} && git commit -am m` } }).d, 'deny');
+  } finally { fx.cleanup(); }
+});
+
+test('F3: a worker already in a worktree is pointed at its own worktree, and another repo\'s main checkout passes', () => {
+  const fx = makeFixture();
+  try {
+    const { main, wt } = repo(fx);
+    const tp = helperTranscript(fx, `x ${WORKTREE_MARKER}`, 'f3');
+    const base = { agent_id: 'f3', agent_type: 'x', transcript_path: tp, cwd: wt };
+    const edit = call(fx, { ...base, tool_name: 'Edit', tool_input: { file_path: join(main, 'tracked.txt'), old_string: 'a', new_string: 'b' } });
+    assert.equal(edit.d, 'deny');
+    assert.equal(edit.reason.includes(join(wt, 'tracked.txt')), true, 'names the same path under the worktree');
+    assert.doesNotMatch(edit.reason, /git worktree add/);
+    const bash = call(fx, { ...base, tool_name: 'Bash', tool_input: { command: `git -C ${main} commit -am m` } });
+    assert.equal(bash.d, 'deny');
+    assert.doesNotMatch(bash.reason, /git worktree add/);
+    // A second repository's main checkout is not the session's to leave.
+    const other = join(fx.dir, 'other');
+    mkdirSync(other, { recursive: true });
+    git(other, 'init', '-q');
+    writeFileSync(join(other, 'o.txt'), 'a\n');
+    git(other, 'add', 'o.txt');
+    git(other, 'commit', '-q', '-m', 'init');
+    assert.equal(call(fx, { ...base, tool_name: 'Edit', tool_input: { file_path: join(other, 'o.txt'), old_string: 'a', new_string: 'b' } }).d, null);
+    assert.equal(call(fx, { ...base, cwd: main, tool_name: 'Edit', tool_input: { file_path: join(other, 'o.txt'), old_string: 'a', new_string: 'b' } }).d, null);
+  } finally { fx.cleanup(); }
+});
+
+test('N5: global git options, bare stash, rm and mv count as mutators; stash list does not', () => {
+  assert.equal(gitMutation('git --no-pager commit -m x', '/x').verb, 'commit');
+  assert.equal(gitMutation('git stash', '/x').verb, 'stash');
+  assert.equal(gitMutation('git stash push -u', '/x').verb, 'stash');
+  assert.equal(gitMutation('git rm a', '/x').verb, 'rm');
+  assert.equal(gitMutation('git mv a b', '/x').verb, 'mv');
+  assert.equal(gitMutation('git stash list', '/x'), null);
+  assert.equal(gitMutation(['git', 'branch', '-d', 'x'].join(' '), '/x'), null);
+});

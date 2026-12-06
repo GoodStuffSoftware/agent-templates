@@ -165,8 +165,8 @@ function scanInterrupted(p, { deadline = Infinity, info = null } = {}) {
 // turn (source user|session|system, reason stop|permission_denied|rewind|other, via terminal|client), not for a subagent's own turn and not where
 // the work goes on by itself or Claude Code is exiting (read from the 2.1.335 build's own hook schema; the hooks page has no section for it yet).
 // The payload names no worker, so the hook cannot replace the locating scan; what it replaces is the scan on EVERY prompt. hooks/interrupt-event.mjs
-// appends one line per event to <state>/interrupt-events/<session>.jsonl; on a session whose build is at least INTERRUPT_HOOK_SINCE the scan
-// runs only when a line is newer than this reader's cursor (<state>/interrupted-scan/<session>.cursor.json: { seen, scanAt }).
+// appends one line per event to <state>/interrupt-events/<session>.jsonl; on a session whose build is at least INTERRUPT_HOOK_SINCE AND whose events file exists (the hook has proved live; an in-place plugin
+// update leaves running sessions with old hook registrations) the scan runs only when a line is newer than this reader's cursor (<state>/interrupted-scan/<session>.cursor.json: { seen, scanAt }).
 // Reporting still goes through the one claimOnce key per worker and interrupt time in scanInterrupted, so a worker the hook-triggered scan and a
 // later safety scan both see is told once. The scan stays on every prompt of an older (or unknown-version) build, and on a gated build it also
 // runs as a safety net at most every SAFETY_SCAN_MS for what the hook does not fire for: a single worker stopped on its own while the lead's
@@ -178,6 +178,11 @@ const safeSid = (s) => String(s).replace(/[^A-Za-z0-9._-]/g, '_');
 export const interruptEventsFile = (sid) => join(stateDir(), 'interrupt-events', `${safeSid(sid)}.jsonl`);
 const cursorFile = (sid) => join(stateDir(), 'interrupted-scan', `${safeSid(sid)}.cursor.json`);
 
+export const RECENT_EVENT_MS = 2 * 60 * 1000;
+function eventsMtime(sid) {
+  try { return statSync(interruptEventsFile(sid)).mtimeMs; } catch { return 0; }
+}
+
 function eventCount(sid) {
   try { return readFileSync(interruptEventsFile(sid), 'utf8').split('\n').filter(Boolean).length; } catch { return 0; }
 }
@@ -188,12 +193,16 @@ export function interruptScanPlan(p, now = Date.now()) {
   const env = process.env.AC_INTERRUPT_SAFETY_SCAN_MS;
   const safetyMs = env !== undefined && env !== '' && Number(env) >= 0 ? Number(env) : SAFETY_SCAN_MS;
   const build = parseVersion(sessionBuildVersion(p && p.transcript_path));
-  const gated = !!build && versionAtLeast(build, INTERRUPT_HOOK_SINCE);
+  // Gated only once THIS session has shown the hook is live (its events file exists): an in-place plugin update leaves a running
+  // session with the old hook registrations, and then no event is ever written, so it keeps the every-prompt scan.
+  const gated = !!build && versionAtLeast(build, INTERRUPT_HOOK_SINCE) && existsSync(interruptEventsFile(sid));
   if (!sid || !gated) return { scan: true, cursor: null };
   const cur = readJson(cursorFile(sid), null) || {};
   const seen = Number.isFinite(cur.seen) ? cur.seen : 0;
   const n = eventCount(sid);
-  const due = n > seen || !(Number.isFinite(cur.scanAt) && now - cur.scanAt < safetyMs);
+  // A scan can run before an aborted worker's transcript flushes its marker (interrupt-and-send), so the two minutes after an event keep scanning.
+  const fresh = now - eventsMtime(sid) < RECENT_EVENT_MS;
+  const due = n > seen || fresh || !(Number.isFinite(cur.scanAt) && now - cur.scanAt < safetyMs);
   return { scan: due, cursor: { seen: n, scanAt: now }, byHook: n > seen };
 }
 
