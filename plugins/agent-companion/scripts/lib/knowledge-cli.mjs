@@ -70,6 +70,7 @@ const list = {
     if (str(flags.scope)) recs = recs.filter((r) => r.scope?.level === flags.scope);
     if (json) { out(JSON.stringify({ path: kn.path, records: recs, dropped: kn.dropped }, null, 2)); return 0; }
     for (const r of recs) out(fmtRecord(r));
+    for (const d of kn.dropped) if (d.configuredOn) out(`${d.id}  off (invalid: ${d.errors.join('; ')})`);
     out(`${recs.length} record${recs.length === 1 ? '' : 's'}${kn.dropped.length ? `, ${kn.dropped.length} invalid and ignored (${kn.dropped.map((d) => d.id).join(', ')})` : ''}`);
     return 0;
   },
@@ -79,7 +80,14 @@ const show = {
   name: 'show', summary: 'one record in full', usage: 'show <id> [--json]', booleans: [],
   run({ args, json, out, err }) {
     if (!args[0]) { err('show needs a record id'); return 1; }
-    const rec = loadKnowledge().records.find((r) => r.id === args[0]);
+    const kn = loadKnowledge();
+    const rec = kn.records.find((r) => r.id === args[0]);
+    const bad = !rec && kn.dropped.find((d) => d.id === args[0]);
+    if (bad) {
+      if (json) { out(JSON.stringify({ id: bad.id, off: true, invalid: bad.errors }, null, 2)); return 0; }
+      out(`${bad.id}  off (invalid: ${bad.errors.join('; ')})`);
+      return 0;
+    }
     if (!rec) { err(`no record "${args[0]}"`); return 1; }
     if (json) { out(JSON.stringify(rec, null, 2)); return 0; }
     out(`${rec.id}  [${rec.status}/${rec.enforce}]  ${rec.kind}${rec.builtin ? '  (built-in)' : ''}`);

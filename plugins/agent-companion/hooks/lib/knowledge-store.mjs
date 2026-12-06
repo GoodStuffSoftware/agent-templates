@@ -14,10 +14,11 @@ import { configDir, stateFile, readJson, writeJsonAtomic, writeTextAtomic, appen
 import { createRequire } from 'node:module';
 import { tokenize } from './memory-index.mjs';
 import { builtinRecords } from './knowledge-builtins.mjs';
+import { regexProblem, REGEX_MAX_CHARS } from './regex-safety.mjs';
 
 export const KNOWLEDGE_VERSION = 1;
 export const TEXT_MAX = 600;
-export const REGEX_MAX = 400; // same limit as a standing rule's `when`
+export const REGEX_MAX = REGEX_MAX_CHARS; // same ceiling and same check as a standing rule's `when` (regex-safety.mjs)
 export const QUOTE_MAX = 200;
 export const KINDS = ['rule', 'lesson', 'preference'];
 export const ENFORCE_LEVELS = ['guard', 'remind', 'inform'];
@@ -47,8 +48,8 @@ export const isKebab = (s) => typeof s === 'string' && KEBAB.test(s);
 function checkRegex(src, label, errors, required = false) {
   if (src === undefined || src === null) { if (required) errors.push(`${label} is required`); return; }
   if (typeof src !== 'string' || (required && !src)) { errors.push(`${label} must be a non-empty regex string`); return; }
-  if (src.length > REGEX_MAX) { errors.push(`${label} is longer than ${REGEX_MAX} chars`); return; }
-  try { new RegExp(src, 'i'); } catch (e) { errors.push(`${label} does not compile: ${e.message}`); }
+  const why = regexProblem(src);
+  if (why) errors.push(`${label} ${why}`);
 }
 const isIso = (v) => typeof v === 'string' && ISO.test(v.trim()) && !Number.isNaN(Date.parse(/(Z|[+-]\d{2}:?\d{2})$/i.test(v.trim()) ? v.trim() : `${v.trim()}Z`));
 
@@ -137,6 +138,9 @@ export function readKnowledgeFile(file = knowledgePath()) {
   return parseDocText(text);
 }
 
+// The config says the record is on: a status that is absent or live. A dropped record that is retired or superseded is not news.
+const isConfiguredOn = (raw) => !isObj(raw) || raw.status === undefined || LIVE_STATUSES.includes(raw.status);
+
 let _memo = null;
 function reportDropped(file, sig, dropped) {
   if (!dropped.length) return;
@@ -167,16 +171,16 @@ export function loadKnowledge({ force = false, builtins = process.env.AGENT_COMP
   const f = readKnowledgeFile(file);
   const userSeen = new Set();
   for (const raw of f.state === 'ok' ? f.doc.records : []) {
-    if (!isObj(raw)) { dropped.push({ id: '(not an object)', errors: ['not an object'] }); continue; }
+    if (!isObj(raw)) { dropped.push({ id: '(not an object)', errors: ['not an object'], configuredOn: true }); continue; }
     const id = typeof raw.id === 'string' ? raw.id : '(no id)';
-    if (userSeen.has(id)) { dropped.push({ id, errors: ['duplicate id: only the first record with this id is used'] }); continue; }
+    if (userSeen.has(id)) { dropped.push({ id, errors: ['duplicate id: only the first record with this id is used'], configuredOn: true }); continue; }
     userSeen.add(id);
     put(builtinIds.has(id) ? { ...byId.get(id), ...raw, id } : raw, builtinIds.has(id));
   }
   const records = [];
   for (const id of order) {
     const v = validateRecord(byId.get(id));
-    if (v.ok) records.push(v.record); else dropped.push({ id, errors: v.errors });
+    if (v.ok) records.push(v.record); else dropped.push({ id, errors: v.errors, configuredOn: isConfiguredOn(byId.get(id)) });
   }
   const value = { records, dropped, fileState: f.state, path: file };
   _memo = { file, sig, builtins: !!builtins, value };

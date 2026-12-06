@@ -17,13 +17,15 @@
 //   node rules.mjs disable <id>
 //   node rules.mjs remove <id>            # user rules only; a built-in is disabled, not removed
 //   node rules.mjs budget [--json]        # read-only: the session-start block per audience, used / cap, length of each rule
+//   node rules.mjs lint [--json]          # every rule configured on that validation refuses (bad when); exit 1 when any
 //   node rules.mjs test "<text>" [--scope user-prompt]
 //   node rules.mjs test "<raw prompt>" --scope event-turn   # simulate an event turn (see skills/standing-rules)
 
 import { readFileSync } from 'node:fs';
+import { regexProblem } from '../hooks/lib/regex-safety.mjs';
 import {
   SCOPES, RULES_VERSION, rulesPath, readRules, appendUserRule, hasRawRuleEntry, setRuleEnabled, removeRuleEntry, matchRules, renderRules, effectiveRule, isEventTurn,
-  BUDGET_AUDIENCES, sessionStartBudget, sessionStartOverflow, overflowLine,
+  BUDGET_AUDIENCES, sessionStartBudget, sessionStartOverflow, overflowLine, ruleProblems, refusalNote,
 } from '../hooks/lib/rules.mjs';
 
 const argv = process.argv.slice(2);
@@ -33,7 +35,7 @@ const has = (n) => rest.includes(n);
 const val = (n) => { const i = rest.indexOf(n); return i >= 0 ? rest[i + 1] : undefined; };
 
 const KEBAB = /^[a-z0-9]+(-[a-z0-9]+)*$/;
-const USAGE = 'Usage: rules.mjs list|show|add|enable|disable|remove|budget|test ...';
+const USAGE = 'Usage: rules.mjs list|show|add|enable|disable|remove|budget|lint|test ...';
 
 function usageError(msg) {
   console.error(`rules: ${msg}`);
@@ -88,6 +90,8 @@ try {
           `  ${effectiveRule(r).enabled ? 'on ' : 'off'}  ${r.id.padEnd(24)} scope=${r.scope.padEnd(13)} `
           + `builtin=${r.builtin ? 'yes' : 'no '} ${r.gate ? `gate=${r.gate} ` : ''}${r.scheduleInvalid ? 'activeFrom=(unusable value: rule held off) ' : ''}${r.activeFrom ? `activeFrom=${r.activeFrom}${r.after ? '(+after)' : ''} ` : ''}`
           + `when=${truncate(cond, 40)}  then="${truncate(r.then, 60)}"`
+          + (refusalNote(r) ? `  [off (${refusalNote(r)})]` : '')
+          + (r.afterRefused ? `  [${r.afterRefused}: overlay ignored]` : '')
           + (r.superseded && !effectiveRule(r).enabled ? '  [superseded by the built-in knowledge check: ignored; remove it]' : ''),
         );
       }
@@ -101,6 +105,8 @@ try {
       const r = findRule(rules, id);
       if (!r) { console.error(`rules show: no rule "${id}"`); process.exit(1); }
       console.log(JSON.stringify(r, null, 2));
+      if (refusalNote(r)) console.log(`off (${refusalNote(r)})`);
+      if (r.afterRefused) console.log(`${r.afterRefused}: the overlay's when is ignored`);
       break;
     }
 
@@ -148,8 +154,8 @@ try {
         usageError(`scope "${scope}" requires --when (use --when '.' to mean "every time")`);
       }
       if (when !== undefined) {
-        if (when.length > 400) usageError('--when must be 400 characters or fewer');
-        try { new RegExp(when, 'i'); } catch (e) { usageError(`--when does not compile as a regex: ${e.message}`); }
+        const why = regexProblem(when);
+        if (why) usageError(`--when ${why}`);
       }
       if (scope === 'always') {
         console.error('rules add: WARNING — scope "always" is injected on every single UserPromptSubmit turn. That is paid for constantly; add a gate or use a narrower scope if you can.');
@@ -209,6 +215,15 @@ try {
       break;
     }
 
+    case 'lint': {
+      const problems = ruleProblems();
+      if (has('--json')) console.log(JSON.stringify({ problems }, null, 2));
+      else if (!problems.length) console.log('clean');
+      else for (const p of problems) console.log(`${p.id}: off (invalid: ${p.reason})`);
+      process.exitCode = problems.length ? 1 : 0;
+      break;
+    }
+
     case 'test': {
       const text = rest.find((a) => !a.startsWith('--')) || '';
       const scope = val('--scope') || 'user-prompt';
@@ -229,7 +244,8 @@ try {
       console.log('(run with no --sessionId flag: a state gate like delegation-drift always reads as not-yet-drifted here — this is deliberate, see hooks/lib/rules.mjs)');
       for (const r of candidates) {
         let verdict;
-        if (!effectiveRule(r).enabled) verdict = 'disabled';
+        if (refusalNote(r)) verdict = `off (${refusalNote(r)})`;
+        else if (!effectiveRule(r).enabled) verdict = 'disabled';
         else if (notEvent) verdict = 'not an event turn'; // as of now: a scheduled rule is judged by its activeFrom/after
         else if (matchedIds.has(r.id)) verdict = 'MATCH';
         else if (r.scope === 'user-prompt' || r.scope === 'spawn') verdict = 'no text match (or gated off)';

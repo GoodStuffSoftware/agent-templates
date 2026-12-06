@@ -20,8 +20,15 @@ export function lintRecords({ now = Date.now(), scope } = {}) {
     const v = validateRecord(r);
     if (v.ok) continue;
     for (const e of v.errors) {
-      const kind = /does not compile|longer than \d+ chars/.test(e) ? 'invalid-regex' : /^text is \d+ chars/.test(e) ? 'over-length' : 'invalid';
+      const kind = /does not compile|chars, max \d+|catastrophic backtracking/.test(e) ? 'invalid-regex' : /^text is \d+ chars/.test(e) ? 'over-length' : 'invalid';
       findings.push({ kind, severity: 'error', ids: [id], detail: e });
+    }
+  }
+  // Whatever the loader drops (a duplicate id, a user record that breaks the built-in it overrides) that the raw pass above did not already name.
+  for (const d of loadKnowledge().dropped) {
+    for (const e of d.errors) {
+      if (findings.some((f) => f.ids[0] === d.id && f.detail === e)) continue;
+      findings.push({ kind: /does not compile|chars, max \d+|catastrophic backtracking/.test(e) ? 'invalid-regex' : 'invalid', severity: 'error', ids: [d.id], detail: e });
     }
   }
   const all = loadKnowledge().records;

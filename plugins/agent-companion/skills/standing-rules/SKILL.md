@@ -128,8 +128,13 @@ then retry).
 
 A malformed file never breaks a turn: bad JSON, an unknown scope, a missing
 directive, an uncompilable regex — each entry is dropped and the rest still
-work. Regexes longer than 400 characters are skipped rather than run, because
-the hook that evaluates them has a five-second timeout.
+work. A `when` is refused (the rule stays off, and says why) when it is over 4000
+characters, does not compile, or fails a bounded-time trial match that catches
+catastrophic backtracking (the hook that evaluates it has a five-second
+timeout). An ordinary 700-character list of alternatives passes. `rules.mjs
+list` and `show` print `off (invalid: ...)`, `rules.mjs lint` lists every case
+and exits 1, and session start tells the main session in one line; the same
+check covers an `after.when` overlay and knowledge records.
 
 ## Scheduling a rule or a routing row (`activeFrom`, 0.31.7)
 

@@ -2,6 +2,11 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.31.93 — 2026-12-05
+
+- **Fixed: a rule or knowledge record refused by validation went inert in silence.** A standing rule whose `when` was over 400 characters (a hand edit with `"enabled": true`) was switched off with no message; `rules.mjs list`, `show` and `test` printed only `off`, so it looked deliberate. Now they print `off (invalid: when is N chars, max M)` (or the compile or backtracking reason), `rules.mjs lint` and `knowledge.mjs lint` list every such case and exit 1, and the main session gets one line at session start when at least one exists (nothing when all is valid, never to a worker). Knowledge records had the same gap: `list` named only the ids, `show` said "no record", and a duplicate id was dropped unreported; all now state the reason.
+- **Changed: the regex length cap is a ceiling, not the safety check (hooks/lib/regex-safety.mjs).** The 400-character cap stood in for the five-second hook timeout but refused ordinary long alternations while letting a short `(a+)+$` through. The cap is now 4000, and every `when`, `after.when` (which skipped the length check before) and knowledge regex is also trial-matched in a `node:vm` context with a 25 ms timeout against a fixed set of adversarial inputs; a pattern that cannot finish is refused as risking catastrophic backtracking. No dependency added.
+
 ## 0.31.92 — 2026-12-05
 
 - **Knowledge records fire on the actions they govern (hooks/lib/knowledge-hook.mjs, option `knowledge_actions`: `off`, `shadow` default, `active`).** One shared module serves `session-start`, `prompt`, `event-turn`, `before-tool`, `after-tool` and `spawn` from hook processes that already run, with no new hook entry and no extra node process per tool call. In shadow the hooks decide and log (`telemetry/knowledge-fires.jsonl`) but inject and deny nothing; the rollout change id `knowledge-actions-active` turns the default into `active` on its date. Guard denies and `deny_first` denies share a cap of 3 per agent per session, then the text is injected; remind never denies; any hook error fails open. A standing rule that an active record names in `legacy` stops firing in active mode.

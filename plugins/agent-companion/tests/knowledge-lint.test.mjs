@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { makeFixture } from './helpers.mjs';
-import { knowledgePath } from '../hooks/lib/knowledge-store.mjs';
+import { makeFixture, runHook } from './helpers.mjs';
+import { knowledgePath, loadKnowledge } from '../hooks/lib/knowledge-store.mjs';
 import { main } from '../scripts/lib/knowledge-cli.mjs';
 import { lintRecords } from '../scripts/lib/knowledge-lint.mjs';
 
@@ -108,4 +108,55 @@ test('--json output carries the findings array', withFx(async () => {
   seed([rec({ triggers: [{ on: 'before-tool', tool: 'Bash', args: '(unclosed' }] })]);
   const r = await cli('lint', '--json');
   assert.equal(JSON.parse(r.out).findings[0].kind, 'invalid-regex');
+}));
+
+// ---- refusal is never silent (0.31.93) -------------------------------------------------------------------------
+
+const altRegex = () => `(${Array.from({ length: 100 }, (_, i) => `word${i}`).join('|')})`; // ~700 chars, an ordinary alternation
+const redos = () => rec({ id: 'redos-rec', triggers: [{ on: 'before-tool', tool: 'Bash', args: '(a+)+$' }] });
+
+test('a ~700-char alternation trigger is accepted by the record validator and loads', withFx(async () => {
+  seed([rec({ triggers: [{ on: 'before-tool', tool: 'Bash', args: altRegex() }] })]);
+  assert.ok(altRegex().length > 650);
+  assert.equal(loadKnowledge({ force: true }).dropped.length, 0);
+  assert.deepEqual(lintRecords(), []);
+}));
+
+test('list and show name why a record is off, with a reason for each refusal kind', withFx(async () => {
+  seed([redos(), rec({ id: 'too-long', triggers: [{ on: 'before-tool', tool: 'Bash', args: 'a'.repeat(4001) }] }), rec({ id: 'bad-re', triggers: [{ on: 'before-tool', tool: 'Bash', args: '(' }] }), rec({ id: 'retired-bad', status: 'retired', triggers: [{ on: 'before-tool', tool: 'Bash', args: '(' }] }), rec({ id: 'good' })]);
+  const list = await cli('list');
+  assert.match(list.out, /redos-rec  off \(invalid: triggers\[0\]\.args risks catastrophic backtracking/);
+  assert.match(list.out, /too-long  off \(invalid: triggers\[0\]\.args is 4001 chars, max 4000/);
+  assert.match(list.out, /bad-re  off \(invalid: triggers\[0\]\.args does not compile/);
+  assert.doesNotMatch(list.out, /retired-bad  off/, 'a retired record is not news');
+  assert.match(list.out, /^good /m, 'the other records still load');
+  const show = await cli('show', 'redos-rec');
+  assert.equal(show.code, 0);
+  assert.match(show.out, /redos-rec  off \(invalid: triggers\[0\]\.args risks catastrophic backtracking/);
+}));
+
+test('lint lists every refused record and exits 1 (backtracking, too long, and a duplicate id the loader drops)', withFx(async () => {
+  seed([redos(), rec({ id: 'too-long', triggers: [{ on: 'before-tool', tool: 'Bash', args: 'a'.repeat(4001) }] }), rec({ id: 'dup' }), rec({ id: 'dup', text: `${TEXT} Again.` })]);
+  const f = lintRecords().filter((x) => x.severity === 'error');
+  assert.deepEqual(f.map((x) => `${x.kind}:${x.ids[0]}`).sort(), ['invalid-regex:redos-rec', 'invalid-regex:too-long', 'invalid:dup']);
+  const r = await cli('lint');
+  assert.equal(r.code, 1);
+  assert.match(r.out, /redos-rec.*catastrophic backtracking/);
+}));
+
+test('overlay path: an after.unless that fails the check drops the record with the reason', withFx(async () => {
+  seed([rec({ id: 'ov-rec', after: { unless: '(a+)+$' } })]);
+  const d = loadKnowledge({ force: true }).dropped.find((x) => x.id === 'ov-rec');
+  assert.ok(d && d.configuredOn);
+  assert.match(d.errors[0], /^after\.unless risks catastrophic backtracking/);
+}));
+
+test('session-start notice names a refused knowledge record for the main session only, and is silent when all is valid', withFx(async (fx) => {
+  const start = (extra = {}) => runHook('hooks/standing-rules.mjs', { session_id: 'sess-kn', cwd: fx.dir, ...extra }, { args: ['--event', 'session-start'] });
+  const ctx = (r) => r.json?.hookSpecificOutput?.additionalContext || '';
+  seed([redos()]);
+  assert.match(ctx(start()), /agent-companion: 1 knowledge record switched on in the config is off because validation refused it\. Run .*knowledge\.mjs lint/);
+  assert.doesNotMatch(ctx(start({ agent_id: 'w-1', agent_type: 'worker' })), /validation refused/);
+  seed([rec()]);
+  assert.doesNotMatch(ctx(start()), /validation refused/);
 }));

@@ -17,12 +17,10 @@
 // test file for exactly which shape gets which treatment.
 //
 // A `when` regex is operator-authored and runs inside a hook with a 5-10
-// second timeout; a pathological pattern (catastrophic backtracking) can
-// hang that hook for everyone downstream of it, forever, on every turn. The
-// cheap defence used here is a hard cap on the SOURCE length (400 chars) —
-// it does not stop a short pathological pattern, but it stops the file from
-// growing one by pasting in something enormous, and it is O(1) to check
-// before ever handing the string to `new RegExp()`.
+// second timeout; a pathological pattern (catastrophic backtracking) could hang
+// that hook on every turn. regexProblem() (./regex-safety.mjs) refuses one at load:
+// a sanity length ceiling plus a bounded-time trial match. A refused rule stays
+// off and says why (`refused`), never silently.
 //
 // gate:'brevity' reads Workstream 1's resolveBrevity() from ./brevity.mjs.
 // That file is owned by a different workstream and may not exist on disk
@@ -51,6 +49,7 @@ import { configDir, opt, stateFile, readJson, rolloutActive, writeTextAtomic } f
 import { cloudRunnersRegistered } from './cloud-runners.mjs';
 import { legacySuppressed } from './knowledge-hook-mode.mjs';
 import { releaseWorkerRepeat } from './knowledge-builtins.mjs';
+import { regexProblem } from './regex-safety.mjs';
 
 export const RULES_VERSION = 1;
 export const SCOPES = ['user-prompt', 'always', 'session-start', 'spawn', 'event-turn'];
@@ -60,7 +59,6 @@ export const SCOPES = ['user-prompt', 'always', 'session-start', 'spawn', 'event
 // the spawn half is a clause, the session half was dropped); effectiveRule() keeps them off while knowledge_check is on.
 export const SUPERSEDED_USER_RULE_IDS = ['knowledge-check-spawn', 'knowledge-check-session'];
 
-const WHEN_MAX_CHARS = 400;
 const DEFAULT_MAX_CHARS = 3000;
 // The most the standing-rules hook emits in one injection. The harness writes additionalContext above 10000 characters
 // to a file and substitutes a preview, so the option can raise the cap only up to OUTPUT_CAP_CEILING. Unset: 4000.
@@ -116,7 +114,7 @@ const OPERATE_NOT_DECLARED_WHEN = String.raw`^(?![\s\S]*${OPERATE_DECL})`;
 //     prompt say? write it out").
 // Seen elsewhere in a sentence, "a prompt for/that" is usually something a
 // program shows ("the CLI shows a prompt for the password"), so it does not
-// count on its own. Bounded repetition only; kept under WHEN_MAX_CHARS (a
+// count on its own. Bounded repetition only; kept short (a
 // test pins the length).
 const PROMPT_VERB = '(?:write|give|[cd]raft|create|compose|generate|make|together|need|want|into|prepare|send me|c(?:an|ould) i get|(?:\\Wd|ould) like)';
 const PROMPT_FILLER = '(?:(?!(?:for|to|of|[io]n)\\b)\\S+\\s+){0,3}';
@@ -437,19 +435,25 @@ function compileRule(rule) {
   if (typeof rule.then !== 'string' || !rule.then.trim()) return null;
   if (!SCOPES.includes(rule.scope)) return null;
 
-  let enabled = rule.enabled !== false;
+  const configuredOn = rule.enabled !== false;
+  let enabled = configuredOn;
   let when = rule.when === undefined || rule.when === null ? null : String(rule.when);
+  // A `when` that fails regexProblem() (too long, does not compile, risks catastrophic backtracking) keeps the rule OFF, and
+  // `refused` carries the reason so list, show, lint and the session-start notice can say so: it is never silent.
+  let refused = null;
   if (when !== null) {
-    if (when.length > WHEN_MAX_CHARS) {
-      enabled = false; // pathological source: never compiled, rule just goes inert
-    } else {
-      try { new RegExp(when, 'i'); } catch { enabled = false; }
-    }
+    const why = regexProblem(when);
+    if (why) { refused = `when ${why}`; enabled = false; }
   }
+  // The same check on an `after` overlay's `when`, which effectiveRule() would otherwise skip without a word.
+  const ow = rule.after && typeof rule.after === 'object' && typeof rule.after.when === 'string' ? regexProblem(rule.after.when) : null;
 
   return {
     id: rule.id,
     enabled,
+    configuredOn,
+    refused,
+    afterRefused: ow ? `after.when ${ow}` : null,
     scope: rule.scope,
     when,
     then: rule.then,
@@ -494,13 +498,23 @@ export function effectiveRule(r) {
   if (typeof o.enabled === 'boolean') out.enabled = o.enabled;
   if (typeof o.then === 'string' && o.then.trim()) out.then = o.then;
   if (typeof o.gate === 'string') out.gate = o.gate || null;
-  if (o.when === null || (typeof o.when === 'string' && o.when.length <= WHEN_MAX_CHARS)) {
-    let ok = true;
-    if (typeof o.when === 'string') { try { new RegExp(o.when, 'i'); } catch { ok = false; } }
-    if (ok) out.when = o.when;
+  if (o.when === null || (typeof o.when === 'string' && !r.afterRefused)) out.when = o.when;
+  return out;
+}
+
+// Every rule the config says is on (or has an overlay for) that validation refuses: [{ id, reason }]. Empty when all is
+// valid. A rule switched off on purpose (enabled:false) is not listed for its base `when`; a bad overlay always is.
+export function ruleProblems(rules = readRules().rules) {
+  const out = [];
+  for (const r of rules) {
+    if (r.refused && r.configuredOn) out.push({ id: r.id, reason: r.refused });
+    if (r.afterRefused) out.push({ id: r.id, reason: r.afterRefused });
   }
   return out;
 }
+
+// The reason a rule is off because of validation, for list/show/test: 'invalid: ...', or null.
+export const refusalNote = (r) => (r && r.refused && r.configuredOn ? `invalid: ${r.refused}` : null);
 
 function readUserEntries() {
   let parsed;

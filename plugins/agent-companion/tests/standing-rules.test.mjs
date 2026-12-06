@@ -136,16 +136,17 @@ test('an uncompilable when regex disables the rule instead of throwing', () => {
   }
 });
 
-test('an over-length when source (>400 chars) also disables the rule', () => {
+test('an over-length when source (>4000 chars) also disables the rule, and says why', () => {
   const { cleanup } = makeFixture();
   try {
     writeFileSync(rulesPath(), JSON.stringify([
-      { id: 'pathological-rule', scope: 'user-prompt', when: `a${'?'.repeat(410)}`, then: 'unreachable' },
+      { id: 'pathological-rule', scope: 'user-prompt', when: 'a'.repeat(4001), then: 'unreachable' },
     ]));
     const { rules } = readRules();
     const r = rules.find((x) => x.id === 'pathological-rule');
     assert.ok(r);
     assert.equal(r.enabled, false);
+    assert.match(r.refused, /4001 chars, max 4000/);
   } finally {
     cleanup();
   }
@@ -1583,4 +1584,111 @@ test('A6: the plugin.json defaults for knowledge_check and knowledge_check_types
   assert.equal(cfg.knowledge_check.type, 'boolean');
   assert.equal(cfg.knowledge_check.default, true);
   assert.equal(cfg.knowledge_check_types.default, KC_DEFAULT_TYPES.join(','));
+});
+
+// ---- refusal is never silent (0.31.93) -------------------------------------------------------------------------
+
+import { ruleProblems, effectiveRule } from '../hooks/lib/rules.mjs';
+import { regexProblem } from '../hooks/lib/regex-safety.mjs';
+import { mkdirSync as rfMkdir } from 'node:fs';
+import { dirname as rfDirname } from 'node:path';
+
+const seedRules = (rules) => { rfMkdir(rfDirname(rulesPath()), { recursive: true }); writeFileSync(rulesPath(), JSON.stringify({ version: 1, rules })); };
+const longWhen = () => Array.from({ length: 100 }, (_, i) => `word${i}`).join('|'); // an ordinary alternation, ~700 chars
+const okRule = { id: 'ok-rule', enabled: true, scope: 'session-start', when: null, then: 'Fine.' };
+
+test('regexProblem: a ~700-char ordinary alternation is accepted; a nested quantifier, a bad pattern and an oversize source are refused with a reason', () => {
+  const alt = `(${longWhen()})`;
+  assert.ok(alt.length > 650 && alt.length < 800, `alt is ${alt.length}`);
+  assert.equal(regexProblem(alt), null);
+  assert.match(regexProblem('(a+)+$'), /catastrophic backtracking/);
+  assert.match(regexProblem('(a|aa)+$'), /catastrophic backtracking/);
+  assert.match(regexProblem('('), /does not compile/);
+  assert.match(regexProblem('a'.repeat(4001)), /is 4001 chars, max 4000/);
+});
+
+test('a rule with a ~700-char alternation `when` stays enabled and matches', () => {
+  const { cleanup } = makeFixture();
+  try {
+    seedRules([{ id: 'long-alt', enabled: true, scope: 'user-prompt', when: `(${longWhen()})`, then: 'Long alternation matched.' }]);
+    const r = readRules().rules.find((x) => x.id === 'long-alt');
+    assert.equal(r.enabled, true);
+    assert.equal(r.refused, null);
+    assert.deepEqual(matchRules({ scope: 'user-prompt', text: 'see word57 here' }).map((x) => x.id), ['long-alt']);
+  } finally { cleanup(); }
+});
+
+test('refusal reasons: too long, backtracking and a bad regex each leave the rule off, name why, and spare the other rules', () => {
+  const { cleanup } = makeFixture();
+  try {
+    seedRules([
+      { id: 'too-long', enabled: true, scope: 'user-prompt', when: 'a'.repeat(4001), then: 'x' },
+      { id: 'redos', enabled: true, scope: 'user-prompt', when: '(a+)+$', then: 'x' },
+      { id: 'bad-re', enabled: true, scope: 'user-prompt', when: '(', then: 'x' },
+      { id: 'off-on-purpose', enabled: false, scope: 'user-prompt', when: '(', then: 'x' },
+      { id: 'good', enabled: true, scope: 'user-prompt', when: 'hello', then: 'Good.' },
+    ]);
+    const byId = Object.fromEntries(readRules().rules.map((r) => [r.id, r]));
+    for (const id of ['too-long', 'redos', 'bad-re']) { assert.equal(byId[id].enabled, false); assert.equal(byId[id].configuredOn, true); }
+    assert.match(byId['too-long'].refused, /^when is 4001 chars, max 4000/);
+    assert.match(byId.redos.refused, /catastrophic backtracking/);
+    assert.match(byId['bad-re'].refused, /does not compile/);
+    assert.deepEqual(ruleProblems().map((p) => p.id), ['too-long', 'redos', 'bad-re'], 'a rule disabled on purpose is not listed');
+    assert.deepEqual(matchRules({ scope: 'user-prompt', text: 'hello there' }).map((r) => r.id), ['good']);
+  } finally { cleanup(); }
+});
+
+test('overlay path: an `after.when` that fails the same check is reported and ignored, the base when kept', () => {
+  const { cleanup } = makeFixture();
+  try {
+    seedRules([{ id: 'ov', enabled: true, scope: 'user-prompt', when: 'base', then: 'x', activeFrom: '2000-01-01T00:00:00Z', after: { when: '(a+)+$' } }]);
+    const r = readRules().rules.find((x) => x.id === 'ov');
+    assert.match(r.afterRefused, /^after\.when risks catastrophic backtracking/);
+    assert.equal(effectiveRule(r).when, 'base');
+    assert.deepEqual(ruleProblems(), [{ id: 'ov', reason: r.afterRefused }]);
+    seedRules([{ id: 'ov', enabled: true, scope: 'user-prompt', when: 'base', then: 'x', activeFrom: '2000-01-01T00:00:00Z', after: { when: `(${longWhen()})` } }]);
+    const ok = readRules().rules.find((x) => x.id === 'ov');
+    assert.equal(ok.afterRefused, null);
+    assert.equal(effectiveRule(ok).when, `(${longWhen()})`, 'a ~700-char overlay when is accepted too');
+  } finally { cleanup(); }
+});
+
+test('CLI: list, show and test name the reason; lint lists every case and exits 1, and exits 0 when clean', () => {
+  const { cleanup } = makeFixture();
+  try {
+    seedRules([{ id: 'redos', enabled: true, scope: 'user-prompt', when: '(a+)+$', then: 'x' }, { id: 'good', enabled: true, scope: 'user-prompt', when: 'hello', then: 'Good.' }]);
+    const list = runScript('scripts/rules.mjs', ['list']);
+    assert.match(list.stdout, /off .*redos.*\[off \(invalid: when risks catastrophic backtracking/);
+    const show = runScript('scripts/rules.mjs', ['show', 'redos']);
+    assert.match(show.stdout, /off \(invalid: when risks catastrophic backtracking/);
+    const lint = runScript('scripts/rules.mjs', ['lint']);
+    assert.equal(lint.status, 1);
+    assert.match(lint.stdout, /redos: off \(invalid: when risks catastrophic backtracking/);
+    assert.doesNotMatch(lint.stdout, /good/);
+    const tst = runScript('scripts/rules.mjs', ['test', 'aaaa']);
+    assert.match(tst.stdout, /off \(invalid: when risks catastrophic backtracking.*redos/);
+    const add = runScript('scripts/rules.mjs', ['add', '--id', 'new-bad', '--scope', 'user-prompt', '--then', 'x', '--when', '(a+)+$']);
+    assert.notEqual(add.status, 0);
+    assert.match(add.stderr, /--when risks catastrophic backtracking/);
+    seedRules([okRule]);
+    const clean = runScript('scripts/rules.mjs', ['lint']);
+    assert.equal(clean.status, 0);
+    assert.match(clean.stdout, /clean/);
+  } finally { cleanup(); }
+});
+
+test('session-start notice: one line for the main session when a rule is refused, nothing when all is valid, never for a worker', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const start = (extra = {}) => runHook('hooks/standing-rules.mjs', { session_id: 'sess-notice', cwd: dir, ...extra }, { args: ['--event', 'session-start'] });
+    const ctx = (r) => r.json?.hookSpecificOutput?.additionalContext || '';
+    seedRules([{ id: 'redos', enabled: true, scope: 'user-prompt', when: '(a+)+$', then: 'x' }]);
+    const main = ctx(start());
+    assert.match(main, /agent-companion: 1 standing rule switched on in the config is off because validation refused it\. Run rules\.mjs lint/);
+    assert.doesNotMatch(ctx(start({ agent_id: 'w-1', agent_type: 'worker' })), /validation refused/, 'never reaches a worker');
+    seedRules([{ id: 'redos', enabled: false, scope: 'user-prompt', when: '(a+)+$', then: 'x' }]);
+    assert.doesNotMatch(ctx(start()), /validation refused/, 'switched off on purpose: no notice');
+    seedRules([]);
+    assert.doesNotMatch(ctx(start()), /validation refused/, 'all valid: no notice');
+  } finally { cleanup(); }
 });

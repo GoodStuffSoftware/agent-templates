@@ -38,7 +38,7 @@ export function compileRegex(src) {
   if (typeof src !== 'string' || !src) return null;
   if (_re.has(src)) return _re.get(src);
   let re = null;
-  if (src.length <= REGEX_MAX) { try { re = new RegExp(src, 'i'); } catch { re = null; } }
+  if (src.length <= REGEX_MAX) { try { re = new RegExp(src, 'i'); } catch { re = null; } } // validated (incl. the trial) at load
   if (_re.size > 4000) _re.clear();
   _re.set(src, re);
   return re;
