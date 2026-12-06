@@ -1019,7 +1019,7 @@ try {
 // --- 6a. plugin_copy_stale -----------------------------------------------
 // Claude Code keeps more than one copy of this plugin and they drift apart:
 // the CLI cache (installed_plugins.json) and, separately, the desktop app's own
-// per-account copy (…/local-agent-mode-sessions/<acct>/<org>/rpm/plugin_<id>/),
+// per-account copy (<desktop data>/rpm/<acct>/<org>/plugin_<id>/),
 // which Desktop Code-tab sessions run. On 2026-10-02 the desktop copy was 0.29.22
 // while the CLI copy was 0.29.24 and nothing said so. plugin_version_behind
 // above judges only the install record; this judges every copy version.mjs can

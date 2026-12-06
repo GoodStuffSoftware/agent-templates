@@ -12,7 +12,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { makeFixture, runScript, PLUGIN_ROOT } from './helpers.mjs';
 import { HOUR, FIXTURE_SHA, writeManifest, machine as buildMachine, desktopAccounts } from './version-fixture.mjs';
 import {
-  collect, classifyPath, thisCopy, cliCopies, desktopCopies, desktopSessionRoots, marketplaceInfo,
+  collect, classifyPath, thisCopy, cliCopies, desktopCopies, desktopSessionRoots, marketplaceInfo, desktopAccounts as scanDesktopAccounts,
   remoteInfo, lagStart, changelogDates, safeUrl, staleBeyondGrace, renderText, parseArgs, redact, STALE_GRACE_MS,
 } from '../scripts/version.mjs';
 
@@ -46,7 +46,7 @@ test('a desktop copy behind the CLI copy: STALE, names the desktop sessions and 
     const res = run(fx, ['--json']);
     const v = res.json.verdict;
     assert.equal(v.ok, false);
-    assert.match(v.line, /^STALE: desktop copy \(plugin_FIX0\) is 0\.29\.22, latest is 0\.29\.24/);
+    assert.match(v.line, /^STALE: desktop copy \(plugin_FIX0, account acct-1\/org-1\) is 0\.29\.22, latest is 0\.29\.24/);
     assert.match(v.line, /Desktop Code-tab sessions/);
     assert.match(v.line, /fix: disable, then re-enable, agent-companion in the desktop plugin manager, then idle desktop sessions pick up the current copy on their next turn; confirm with \/ac version/);
     assert.doesNotMatch(v.line, /unverified|Sync/, 'the fix is verified; no hedge or untested step in the one-line verdict');
@@ -77,7 +77,7 @@ test('both kinds stale: both are named, in one line', () => {
     assert.equal(v.stale.length, 2);
     assert.ok(!v.line.includes('\n'));
     assert.match(v.line, /CLI cache copy.*0\.29\.23/);
-    assert.match(v.line, /desktop copy \(plugin_FIX0\) is 0\.29\.22/);
+    assert.match(v.line, /desktop copy \(plugin_FIX0, account acct-1\/org-1\) is 0\.29\.22/);
     assert.doesNotMatch(v.line, /plugin_FIX1/, 'the current desktop copy is not named');
   } finally { fx.cleanup(); }
 });
@@ -250,16 +250,22 @@ test('cliCopies reads version, commit and lastUpdated from installed_plugins.jso
 
 test('desktopSessionRoots: Windows, macOS, Linux, a redirected home, and the explicit dir', () => {
   const real = '/real/home';
-  const win = desktopSessionRoots({ env: { APPDATA: 'C:\\Users\\x\\AppData\\Roaming' }, platform: 'win32', home: real });
-  assert.match(win[0].replace(/\\/g, '/'), /AppData\/Roaming\/Claude\/local-agent-mode-sessions$/);
-  const mac = desktopSessionRoots({ env: {}, platform: 'darwin', home: real });
-  assert.match(mac[0].replace(/\\/g, '/'), /Library\/Application Support\/Claude\/local-agent-mode-sessions$/);
-  const lin = desktopSessionRoots({ env: {}, platform: 'linux', home: real });
-  assert.match(lin[0].replace(/\\/g, '/'), /\.config\/Claude\/local-agent-mode-sessions$/);
-  assert.deepEqual(desktopSessionRoots({ env: { AGENT_COMPANION_DESKTOP_DIR: '/elsewhere' }, platform: 'linux', home: real }), ['/elsewhere']);
+  // The app keeps its plugin copies under <data>/rpm; older builds under <data>/local-agent-mode-sessions.
+  const slashes = (roots) => roots.map((r) => r.replace(/\\/g, '/'));
+  const win = slashes(desktopSessionRoots({ env: { APPDATA: 'C:\\Users\\x\\AppData\\Roaming' }, platform: 'win32', home: real }));
+  assert.match(win[0], /AppData\/Roaming\/Claude\/rpm$/);
+  assert.match(win[1], /AppData\/Roaming\/Claude\/local-agent-mode-sessions$/);
+  const mac = slashes(desktopSessionRoots({ env: {}, platform: 'darwin', home: real }));
+  assert.match(mac[0], /Library\/Application Support\/Claude\/rpm$/);
+  assert.match(mac[1], /Library\/Application Support\/Claude\/local-agent-mode-sessions$/);
+  const lin = slashes(desktopSessionRoots({ env: {}, platform: 'linux', home: real }));
+  assert.match(lin[0], /\.config\/Claude\/rpm$/);
+  assert.match(lin[1], /\.config\/Claude\/local-agent-mode-sessions$/);
+  assert.deepEqual(slashes(desktopSessionRoots({ env: { AGENT_COMPANION_DESKTOP_DIR: '/elsewhere' }, platform: 'linux', home: real })),
+    ['/elsewhere', '/elsewhere/local-agent-mode-sessions']);
   // The suite's sandbox: home is redirected, so the real APPDATA is not used.
   const sandboxed = desktopSessionRoots({ env: { APPDATA: 'C:\\REAL\\AppData' }, platform: 'win32' });
-  assert.ok(!/REAL/.test(sandboxed[0]), `real APPDATA leaked into ${sandboxed[0]}`);
+  assert.ok(sandboxed.every((r) => !/REAL/.test(r)), `real APPDATA leaked into ${sandboxed.join(', ')}`);
 });
 
 // --- origin/main (optional, time-boxed) ---------------------------------------
@@ -527,7 +533,10 @@ test('credentials in a marketplace source url are never carried into the report'
 test('without --remote the verdict says what it rests on; an installed copy ahead of the clone is called out', () => {
   const fx = makeFixture();
   try {
-    const m = machine(fx.dir, { cli: '0.29.25', desktop: '0.29.24', marketplace: '0.29.24' });
+    // The CLI install and the desktop copy (0.29.25) are ahead of the clone (0.29.24): everything installed is
+    // current, and the note says the clone is the one behind. (A desktop copy at 0.29.24 here would be STALE:
+    // the newest installed version is the reference, see the rpm tests at the end of this file.)
+    const m = machine(fx.dir, { cli: '0.29.25', desktop: '0.29.25', marketplace: '0.29.24' });
     const r = collect({ root: PLUGIN_ROOT, claudeDirPath: m.claude, desktopRoots: [join(fx.dir, 'desktop')], now: NOW });
     assert.equal(r.verdict.line, 'all copies current', 'the line itself is unchanged');
     assert.match(r.verdict.note, /origin\/main was not checked \(add --remote\)/);
@@ -666,5 +675,17 @@ test('desktopCopies finds the rpm layout from the app data dir, from the rpm dir
     writeManifest(old, '0.29.1');
     const legacy = desktopCopies([join(fx.dir, 'old-sessions')]);
     assert.deepEqual(legacy.map((c) => [c.account, c.org, c.version]), [['acct-c', 'org-c', '0.29.1']]);
+  } finally { fx.cleanup(); }
+});
+
+test('a manifest.json that lists skills, not plugins (the app\'s skills folder), is not a desktop account', () => {
+  const fx = makeFixture();
+  try {
+    const sessions = join(fx.dir, 'desktop', 'local-agent-mode-sessions');
+    mkdirSync(join(sessions, 'skills-plugin', 'org-x', 'acct-x'), { recursive: true });
+    writeFileSync(join(sessions, 'skills-plugin', 'org-x', 'acct-x', 'manifest.json'), JSON.stringify({ skills: [{ name: 'docs' }] }));
+    desktopAccounts(fx.dir, [{ account: 'acct-a', org: 'org-a', versions: null }]);
+    const found = scanDesktopAccounts([sessions, join(fx.dir, 'desktop', 'rpm')]);
+    assert.deepEqual(found.map((a) => [a.account, a.org, a.copies.length]), [['acct-a', 'org-a', 0]]);
   } finally { fx.cleanup(); }
 });
