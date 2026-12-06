@@ -10,6 +10,7 @@ import { buildEvent } from '../hooks/lib/knowledge-hook.mjs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateRecord } from '../hooks/lib/knowledge-store.mjs';
+import { builtinRecords } from '../hooks/lib/knowledge-builtins.mjs';
 import { discoverTranscripts } from '../scripts/lib/transcripts.mjs';
 import { extractEvents, expectedFires, detectMisses, replay, toolRegistered, MISS_REASONS } from '../scripts/lib/knowledge-replay.mjs';
 
@@ -211,6 +212,27 @@ test('replay parity: session-start, event-turn and frustration events are extrac
   const scoped = validateRecord({ id: 'only-here', kind: 'rule', scope: { level: 'project', projects: ['quuxwidget-*'] }, enforce: 'inform', status: 'active', text: 'scoped text', triggers: [{ on: 'prompt', match: 'normal' }] }).record;
   const exp = expectedFires(ev, { records: [mk('on-start', 'session-start'), mk('on-event', 'event-turn'), mk('on-frust', 'frustration'), scoped] });
   assert.deepEqual(exp.map((e) => e.id).sort(), ['on-event', 'on-frust', 'on-start', 'only-here']);
+});
+
+test('replay parity: an event turn carries its text, capped like the hook, so a `match` trigger shows in replay', async () => {
+  const sha = 'a'.repeat(40);
+  const notif = (body) => `<task-notification>\n<task-id>t1</task-id>\n${body}\n</task-notification>`;
+  const ev = await parityEvents([
+    user('a normal first prompt'),
+    user(notif(`DONE: ok\nCLOUD-TEST: feat/x ${sha} unit`)),
+    user(notif('DONE: built it')),
+    user(notif('x'.repeat(25000))),
+  ]);
+  const turns = ev.filter((e) => e.channel === 'event-turn');
+  assert.equal(turns.length, 3);
+  assert.match(turns[0].text, /CLOUD-TEST: feat\/x /);
+  assert.equal(turns[2].text.length, 20000, 'same cap as the live hook');
+  const rec = builtinRecords().find((r) => r.id === 'cloud-test-lead-handling');
+  assert.ok(rec, 'the built-in record exists');
+  const exp = expectedFires(ev, { records: [rec], gateCheck: () => true });
+  assert.equal(exp.length, 1, 'fires once per session; the narrowed record is on the CLOUD-TEST turn, not on a plain event turn');
+  assert.equal(exp[0].id, 'cloud-test-lead-handling');
+  assert.equal(expectedFires(ev.filter((e) => e !== turns[0]), { records: [rec], gateCheck: () => true }).length, 0, 'without the CLOUD-TEST turn nothing fires');
 });
 
 test('replay: the report counts events per channel so an unchecked channel is visible', async () => {

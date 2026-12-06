@@ -92,29 +92,62 @@ function browserHint() {
 }
 
 // Checkpoint bookkeeping is invisible to the guard: not counted, not blocked,
-// and it does not reset the count. Exempt: exactly one `node <plugin
-// scripts/checkpoint.mjs> <record|write|status|advise> <plain args>` (the path
-// is one of the copies the checkpoint skill resolves, or "$AC/scripts/..."),
-// with no node flag, no shell metacharacter and no chaining (a trailing 2>&1
-// is the one allowed), or a Write/Edit of a file named SESSION-STATE.md.
-const CK_S = String.raw`[\\/]`;
-const CK_TAIL = String.raw`\.claude${CK_S}plugins${CK_S}(?:marketplaces${CK_S}[^\\/"' ]+${CK_S}plugins${CK_S}agent-companion|cache${CK_S}[^\\/"' ]+${CK_S}agent-companion${CK_S}[^\\/"' ]+)${CK_S}scripts${CK_S}checkpoint\.mjs`;
-// The path starts with a drive letter, a root slash or ~ (never a flag such as --eval=...).
-const CK_START = String.raw`(?:[A-Za-z]:|~)?${CK_S}`;
-const CK_PATH_Q = CK_START + String.raw`[\w .:~+\\/-]*?` + CK_TAIL;
-const CK_PATH_U = CK_START + String.raw`[\w.:~+\\/-]*?` + CK_TAIL;
-const CK_ARG = String.raw`(?:"[^"]*"|'[^']*'|[^\s"']+)`;
-const CHECKPOINT_CMD = new RegExp(
-  String.raw`^\s*node(?:\.exe)?\s+(?:"\$AC/scripts/checkpoint\.mjs"|\$AC/scripts/checkpoint\.mjs|"` + CK_PATH_Q + String.raw`"|'` + CK_PATH_Q + String.raw`'|` + CK_PATH_U +
-  String.raw`)\s+(?:record|write|status|advise)((?:\s+` + CK_ARG + String.raw`)*)\s*$`);
-function isCheckpointBash(raw) {
-  const cmd = String(raw || '').replace(/\s+2>&1\s*$/, '');
-  const m = CHECKPOINT_CMD.exec(cmd);
+// and it does not reset the count. Exempt: exactly one `node <script>
+// <record|write|status|advise> <plain args>` call, or a Write/Edit of a file
+// named SESSION-STATE.md. Decided in this order:
+//   (a) the whole command, minus one trailing 2>&1, holds no shell
+//       metacharacter, control character or non-ASCII character anywhere;
+//   (b) it tokenizes on spaces (quotes only as whole-token wrappers) into
+//       node, the script path, a subcommand, plain arguments;
+//   (c) the script path is this hook's own plugin copy, or a plugin folder
+//       shaped like the marketplace or cache layout with plain path segments.
+// Shell variables do not carry over between tool calls, so a "$AC/..." form
+// is never exempt: it fails (a).
+const CK_SUBS = new Set(['record', 'write', 'status', 'advise']);
+const CK_BAD = /[()<>{}[\]$;&|`^%!*?~#\t\r\n\0]|[^\x00-\x7f]/;
+const CK_SEG = '[A-Za-z0-9._@+-]+';
+const CK_LAYOUT = new RegExp(
+  `^(.*)/\\.claude/plugins/(?:marketplaces/(${CK_SEG})/plugins/agent-companion|cache/(${CK_SEG})/agent-companion/(${CK_SEG}))/scripts/checkpoint\\.mjs$`);
+const slashes = (p) => String(p).replace(/\\/g, '/');
+const foldCase = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+let OWN_CK = '';
+try { OWN_CK = foldCase(slashes(fileURLToPath(new URL('../scripts/checkpoint.mjs', import.meta.url)))); } catch { /* no own path: only the layout form can match */ }
+function ckTokens(cmd) {
+  // Whole-token quote wrappers only; a quoted token may hold spaces but no quote and no trailing backslash.
+  const re = /"[^"']*"|'[^"']*'|[^\s"']+/y;
+  const out = [];
+  let i = 0;
+  while (i < cmd.length) {
+    if (cmd[i] === ' ') { i++; continue; }
+    re.lastIndex = i;
+    const m = re.exec(cmd);
+    if (!m) return null;
+    const end = i + m[0].length;
+    if (end < cmd.length && cmd[end] !== ' ') return null;
+    const t = m[0];
+    if (t.length > 1 && (t[0] === '"' || t[0] === "'")) {
+      const inner = t.slice(1, -1);
+      if (inner.endsWith('\\') || inner.includes('"') || inner.includes("'")) return null;
+      out.push(inner);
+    } else out.push(t);
+    i = end;
+  }
+  return out;
+}
+function isCheckpointScript(raw) {
+  const p = slashes(raw);
+  if (OWN_CK && foldCase(p) === OWN_CK) return true;
+  const m = CK_LAYOUT.exec(p);
   if (!m) return false;
-  // No parent-directory hop in the script path.
-  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(cmd.slice(0, m[0].length - m[1].length))) return false;
-  // The argument tail may hold spaces inside quotes, never a metacharacter or a line break.
-  return !/[()<>{}$;&|`\r\n]/.test(m[1]);
+  if (m[1].split('/').includes('..')) return false;
+  return [m[2], m[3], m[4]].every((s) => s === undefined || (s !== '.' && s !== '..'));
+}
+function isCheckpointBash(raw) {
+  const cmd = String(raw || '').replace(/ +2>&1 *$/, '');
+  if (CK_BAD.test(cmd)) return false;
+  const t = ckTokens(cmd);
+  if (!t || t.length < 3 || t[0] !== 'node' || !CK_SUBS.has(t[2])) return false;
+  return isCheckpointScript(t[1]);
 }
 function isCheckpointCall(p) {
   const input = p && typeof p.tool_input === 'object' && p.tool_input ? p.tool_input : {};

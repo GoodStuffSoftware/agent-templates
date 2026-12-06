@@ -111,8 +111,8 @@ export function computeBudget({
     liveAgentProcesses,
     perAgentMB,
     headroomGB: round2(headroom),
-    // Free memory is under the reserve: the budget of 1 is the clamp floor, not a measured limit.
-    belowReserve: freeGB < headroom,
+    // The raw budget is under 1 (free memory is under the reserve, or less than one session above it): the 1 is the clamp floor, not a measured limit.
+    belowReserve: freeGB - headroom < perAgentGB,
     concurrencyBudget,
     policy,
     reason,
@@ -274,6 +274,9 @@ export function buildReport({
 // "budget N <unit>", or, when free memory is under the reserve, a plain statement that the 1 is a floor.
 function budgetPhrase(report, unit) {
   if (!report.belowReserve) return `budget ${report.concurrencyBudget} ${unit}`;
+  if (report.freeGB >= report.headroomGB) {
+    return `free ${report.freeGB} GB is less than one session (${report.perAgentMB} MB) above the ${report.headroomGB} GB reserve right now; budget floor ${report.concurrencyBudget} (option capacity_headroom_gb)`;
+  }
   return `free ${report.freeGB} GB is below the ${report.headroomGB} GB reserve right now; budget floor ${report.concurrencyBudget} (option capacity_headroom_gb)`;
 }
 

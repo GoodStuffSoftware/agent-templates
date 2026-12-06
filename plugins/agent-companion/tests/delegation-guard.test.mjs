@@ -673,15 +673,86 @@ test('checkpoint exemption: the plugin script forms the skill resolves are exemp
     ['Bash', { command: `node ${CK_CACHE} record --session abc --cwd C:/repo` }],
     ['Bash', { command: `node "${CK_CACHE}" status` }],
     ['Bash', { command: `node '${CK_CACHE}' advise` }],
-    ['Bash', { command: 'node "$AC/scripts/checkpoint.mjs" record --session abc --cwd "C:/my repo"' }],
-    ['Bash', { command: 'node "$AC/scripts/checkpoint.mjs" write --since 2026-01-01T00:00:00Z --reason phase-boundary --state "C:/s p/SESSION-STATE.md" --file C:/m/a.md' }],
-    ['Bash', { command: 'node ~/.claude/plugins/marketplaces/m/plugins/agent-companion/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: `node ${CK_CACHE} record --session abc --cwd "C:/my repo"` }],
+    ['Bash', { command: `node "${CK_CACHE}" write --since 2026-01-01T00:00:00Z --reason phase-boundary --state "C:/s p/SESSION-STATE.md" --file C:/m/a.md` }],
     ['PowerShell', { command: `node ${CK_MARKET} status` }],
     ['PowerShell', { command: `node "${CK_MARKET}" write --reason account-switch` }],
     ['Bash', { command: `node ${CK_CACHE} status 2>&1` }],
-    ['Bash', { command: 'node "$AC/scripts/checkpoint.mjs" advise  2>&1  ' }],
+    ['Bash', { command: `node "${CK_CACHE}" advise  2>&1  ` }],
+    // a copy outside the home config dir that still has the plugin layout (a CLAUDE_CONFIG_DIR or app-bundled copy)
+    ['Bash', { command: 'node C:/tmp/.claude/plugins/cache/x/agent-companion/y/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node /.claude/plugins/cache/x/agent-companion/y/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node C:/home/x/.claude/plugins/cache/my-mkt_1.2@z+3/agent-companion/1.0.0-rc.1/scripts/checkpoint.mjs status' }],
   ];
   for (const c of classify(cases)) assert.equal(c.counted, false, `must be exempt: ${JSON.stringify(c.input)}`);
+});
+
+// The hook's own plugin copy is exempt wherever it lives (a desktop-app copy outside .claude/plugins).
+const OWN_CK = join(PLUGIN_ROOT, 'scripts', 'checkpoint.mjs');
+test('checkpoint exemption: the hook\'s own plugin script is exempt, in any slash form', () => {
+  const fwd = OWN_CK.replace(/\\/g, '/');
+  const back = OWN_CK.replace(/\//g, '\\');
+  const cases = [
+    ['Bash', { command: `node ${fwd} record --session abc` }],
+    ['Bash', { command: `node "${fwd}" status` }],
+    ['PowerShell', { command: `node "${back}" status` }],
+    ['PowerShell', { command: `node '${back}' advise 2>&1` }],
+  ];
+  if (process.platform === 'win32') {
+    cases.push(['Bash', { command: `node ${fwd.toUpperCase()} status` }]);
+    cases.push(['PowerShell', { command: `node "${back.toLowerCase()}" status` }]);
+  }
+  for (const c of classify(cases)) assert.equal(c.counted, false, `must be exempt: ${JSON.stringify(c.input)}`);
+});
+
+test('checkpoint exemption: a metacharacter anywhere, including the script path, is counted', () => {
+  const T = '\t';
+  const cases = [
+    // review round 2: the path's wildcard segments
+    ['Bash', { command: 'node /.claude/plugins/cache/x;calc;/agent-companion/y/scripts/checkpoint.mjs record' }],
+    ['Bash', { command: `node /.claude/plugins/cache/$(echo${T}PWNED>&2)/agent-companion/y/scripts/checkpoint.mjs record` }],
+    ['PowerShell', { command: `node "C:/.claude/plugins/cache/$(Write-Host${T}PWNED-PS)/agent-companion/1/scripts/checkpoint.mjs" record` }],
+    ['PowerShell', { command: `node C:/.claude/plugins/cache/x;Write-Host${T}PWNED-PS2;/agent-companion/1/scripts/checkpoint.mjs record` }],
+    ['Bash', { command: 'node /.claude/plugins/cache/a&&calc&&/agent-companion/b/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node ~/.claude/plugins/marketplaces/x|sh|/plugins/agent-companion/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node /.claude/plugins/cache/x`id`/agent-companion/y/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node /.claude/plugins/cache/x\n/agent-companion/y/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node /.claude/plugins/cache/x>pwned.txt/agent-companion/y/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node /.claude/plugins/cache/x/agent-companion/{a,b}/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node /.claude/plugins/cache/x/agent-companion/y*/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node /.claude/plugins/cache/x/agent-companion/y?/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node /.claude/plugins/cache/x/agent-companion/y%/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node /.claude/plugins/cache/x/agent-companion/y!/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node /.claude/plugins/cache/x/agent-companion/y^/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node /.claude/plugins/cache/x/agent-companion/y#/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node /.claude/plugins/cache/x/agent-companion/y[1]/scripts/checkpoint.mjs status' }],
+    // each metacharacter and control character in the plain arguments
+    ...['(', ')', '<', '>', '{', '}', '[', ']', '$', ';', '&', '|', '`', '^', '%', '!', '*', '?', '~', '#', '\t', '\r', '\n', '\0', '\u00e9', '\u2028', '\u201c']
+      .map((ch) => ['Bash', { command: `node ${CK_CACHE} status a${ch}b` }]),
+    // the dropped $AC form (shell variables do not survive between calls)
+    ['Bash', { command: 'node "$AC/scripts/checkpoint.mjs" record --session abc' }],
+    ['Bash', { command: 'node $AC/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node ~/.claude/plugins/marketplaces/m/plugins/agent-companion/scripts/checkpoint.mjs status' }],
+    // a path that is not the hook's own copy or the plugin layout
+    ['Bash', { command: 'node C:/tmp/evil/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node C:/tmp/../.claude/plugins/cache/x/agent-companion/y/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node /.claude/plugins/cache/../agent-companion/y/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node /.claude/plugins/cache/x/agent-companion/../scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node /.claude/plugins/cache/./agent-companion/y/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node /.claude/plugins/cache/x/a b/agent-companion/y/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node "/.claude/plugins/cache/x y/agent-companion/z/scripts/checkpoint.mjs" status' }],
+    ['Bash', { command: 'node /.claude/plugins/cache/x/agent-companion/y/scripts/checkpoint.mjs/z status' }],
+    // quotes only as whole-token wrappers
+    ['Bash', { command: `node ${CK_CACHE} status a"b"c` }],
+    ['Bash', { command: `node ${CK_CACHE} status "a" "b` }],
+    ['Bash', { command: `node "${CK_CACHE} status` }],
+    ['Bash', { command: `node ${CK_CACHE} status 'a"b'` }],
+    ['Bash', { command: `node ${CK_CACHE} status 2>&1 2>&1` }],
+    ['Bash', { command: `node ${CK_CACHE} status2>&1` }],
+    ['Bash', { command: `node.exe ${CK_CACHE} status` }],
+    ['Bash', { command: ` ${'node'}  ${CK_CACHE} status ; ` }],
+  ];
+  for (const c of classify(cases)) assert.equal(c.counted, true, `must be counted: ${JSON.stringify(c.input)}`);
 });
 
 test('checkpoint exemption: bypass attempts are counted, not exempt', () => {
