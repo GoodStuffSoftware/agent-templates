@@ -25,7 +25,7 @@ export function lintRecords({ now = Date.now(), scope } = {}) {
       findings.push({ kind, severity: 'error', ids: [id], detail: e });
     }
   }
-  // Whatever the loader drops (a duplicate id, a user record that breaks the built-in it overrides) that the raw pass above did not already name.
+  // Whatever the loader drops (a duplicate id, a user record that breaks the built-in it replaces) that the raw pass above did not already name.
   for (const d of loadKnowledge().dropped) {
     for (const e of d.errors) {
       if (findings.some((f) => f.ids[0] === d.id && f.detail === e)) continue;
