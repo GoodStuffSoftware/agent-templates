@@ -1,0 +1,1 @@
+CHECKPOINT: account switch (session-sync)

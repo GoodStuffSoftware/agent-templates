@@ -414,6 +414,21 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "^compact$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/checkpoint-trigger.mjs",
+              "--event",
+              "compact"
+            ],
+            "timeout": 5
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
@@ -496,6 +511,20 @@
             "command": "node",
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/hooks/knowledge-capture.mjs",
+              "--event",
+              "prompt"
+            ],
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/checkpoint-trigger.mjs",
               "--event",
               "prompt"
             ],
@@ -849,6 +878,21 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "^mcp__ccd_session__mark_chapter$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/checkpoint-trigger.mjs",
+              "--event",
+              "chapter"
+            ],
+            "timeout": 5
+          }
+        ]
       }
     ],
     "PostToolUseFailure": [
@@ -891,6 +935,21 @@
               "reset"
             ],
             "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "^(manual|auto)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/checkpoint-trigger.mjs",
+              "--event",
+              "precompact"
+            ],
+            "timeout": 5
           }
         ]
       }

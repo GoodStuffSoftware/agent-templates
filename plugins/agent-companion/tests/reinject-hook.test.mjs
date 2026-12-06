@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runScript, PLUGIN_ROOT } from './helpers.mjs';
-import { buildContext, parseArgs, encodeCwd, projectDir, DEFAULT_MAX_CHARS, HARNESS_CAP } from '../shims/global-hooks/agent-companion-reinject.mjs';
+import { buildContext, expand, parseArgs, encodeCwd, projectDir, DEFAULT_MAX_CHARS, HARNESS_CAP } from '../shims/global-hooks/agent-companion-reinject.mjs';
 
 const SHIM = join(PLUGIN_ROOT, 'shims', 'global-hooks', 'agent-companion-reinject.mjs');
 const tmp = (p) => mkdtempSync(join(tmpdir(), p));
@@ -244,4 +244,44 @@ test('uninstall drops an empty hooks object it emptied; status flags a missing h
     assert.match(e.run('--uninstall').stdout, /uninstalled/);
     assert.deepEqual(JSON.parse(readFileSync(e.settings, 'utf8')), { theme: 'dark' });
   } finally { e.done(); }
+});
+
+test('scratchpad is found by session id under a hashed folder, then via the checkpoint marker', () => {
+  const cwd = tmp('ac-reinj-cwd-'); const t = tmp('ac-reinj-tmp-'); const st = tmp('ac-reinj-state-');
+  const prev = process.env.AGENT_COMPANION_STATE_DIR;
+  try {
+    const sid = 'sid-hashed';
+    const hashed = join(t, 'claude', 'hashed-folder', sid, 'scratchpad');
+    mkdirSync(hashed, { recursive: true });
+    writeFileSync(join(hashed, 'SESSION-STATE.md'), 'hashed state');
+    const base = { cwd, sessionId: sid, transcriptPath: join(t, 'projects', 'X-orig', sid + '.jsonl'), tmp: t };
+    assert.equal(expand('{scratchpad}/SESSION-STATE.md', base), join(hashed, 'SESSION-STATE.md'));
+    const input = { session_id: sid, cwd, source: 'compact', transcript_path: base.transcriptPath };
+    assert.match(buildContext(input, parseArgs([]), { tmp: t }), /hashed state$/);
+    // The marker's first file wins over the glob.
+    const other = join(t, 'elsewhere', 'scratchpad'); mkdirSync(other, { recursive: true });
+    writeFileSync(join(other, 'SESSION-STATE.md'), 'marker state');
+    mkdirSync(join(st, 'state', 'checkpoints'), { recursive: true });
+    writeFileSync(join(st, 'state', 'checkpoints', sid + '.json'),
+      JSON.stringify({ v: 1, at: new Date().toISOString(), reason: 'phase-boundary', files: [join(other, 'SESSION-STATE.md')], summaryChars: 12 }));
+    process.env.AGENT_COMPANION_STATE_DIR = st;
+    assert.equal(expand('{scratchpad}/SESSION-STATE.md', base), join(other, 'SESSION-STATE.md'));
+    // A marker whose first file is not in a scratchpad folder (project handoff location) falls back to the glob.
+    const proj = join(t, 'project-handoff'); mkdirSync(proj, { recursive: true });
+    writeFileSync(join(st, 'state', 'checkpoints', sid + '.json'),
+      JSON.stringify({ v: 1, at: new Date().toISOString(), reason: 'phase-boundary', files: [join(proj, 'SESSION-STATE.md')], summaryChars: 1 }));
+    assert.equal(expand('{scratchpad}/SESSION-STATE.md', base), join(hashed, 'SESSION-STATE.md'));
+    // A compacting subagent (same session id) never gets the lead's state.
+    assert.equal(buildContext({ ...input, agent_id: 'agent-one' }, parseArgs([]), { tmp: t }), '');
+    assert.equal(buildContext({ ...input, transcript_path: join(t, 'p', sid, 'subagents', 'agent-one.jsonl') }, parseArgs([]), { tmp: t }), '');
+    // The marker's scratchpad folder wins again once it is a scratchpad.
+    writeFileSync(join(st, 'state', 'checkpoints', sid + '.json'),
+      JSON.stringify({ v: 1, at: new Date().toISOString(), reason: 'phase-boundary', files: [join(other, 'SESSION-STATE.md')], summaryChars: 12 }));
+    // No marker, no hashed folder: today's guess.
+    assert.equal(expand('{scratchpad}/x', { ...base, sessionId: 'sid-none' }),
+      join(t, 'claude', 'X-orig', 'sid-none', 'scratchpad', 'x'));
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_COMPANION_STATE_DIR; else process.env.AGENT_COMPANION_STATE_DIR = prev;
+    for (const d of [cwd, t, st]) rmSync(d, { recursive: true, force: true });
+  }
 });

@@ -1,0 +1,4 @@
+{"type":"user","message":{"role":"user","content":"Example lead brief."}}
+{"type":"assistant","requestId":"r1","message":{"id":"m_r1","model":"claude-sonnet-5-5","usage":{"input_tokens":1000,"cache_read_input_tokens":211000,"cache_creation_input_tokens":0},"content":[{"type":"text","text":"before"}]}}
+{"type":"system","subtype":"compact_boundary","uuid":"b1","compactMetadata":{"trigger":"auto","preTokens":212000}}
+{"type":"assistant","requestId":"r2","message":{"id":"m_r2","model":"claude-sonnet-5-5","usage":{"input_tokens":1000,"cache_read_input_tokens":91000,"cache_creation_input_tokens":0},"content":[{"type":"text","text":"after"}]}}

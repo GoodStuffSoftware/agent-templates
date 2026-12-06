@@ -12,11 +12,16 @@
 // wins. Each candidate is a template; placeholders:
 //   {cwd}         the session's working directory
 //   {session_id}  the session id
-//   {scratchpad}  <tmpdir>/claude/<project dir>/<session_id>/scratchpad, where
-//                 <project dir> is the folder of the hook input's
-//                 transcript_path (the harness's own encoding of the session's
-//                 ORIGINAL cwd), else the cwd with every non-alphanumeric
-//                 character replaced by '-'
+//   {scratchpad}  the session's scratchpad folder, found in this order:
+//                 (1) the folder of the session checkpoint marker's first file
+//                     (<state root>/state/checkpoints/<session_id>.json);
+//                 (2) the first <tmpdir>/claude/*/<session_id>/scratchpad that
+//                     exists (current Claude Code puts a hashed folder in the
+//                     middle, which cannot be derived from the hook input);
+//                 (3) <tmpdir>/claude/<project dir>/<session_id>/scratchpad,
+//                     where <project dir> is the folder of the hook input's
+//                     transcript_path, else the cwd with every non-alphanumeric
+//                     character replaced by '-' (older Claude Code).
 //   {home}        the user's home directory
 // Defaults (replaced by one or more `--file <template>` args):
 //   {scratchpad}/SESSION-STATE.md, {cwd}/HANDOFF.md, {cwd}/.claude/HANDOFF.md
@@ -28,7 +33,7 @@
 // MUST NEVER throw or exit non-zero, and prints nothing when there is
 // nothing to inject: a broken re-inject hook must not break compaction.
 
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync, statSync, readdirSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join, resolve, isAbsolute, basename, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -68,8 +73,39 @@ export function parseArgs(argv) {
   return { files: files.length ? files : DEFAULT_FILES, maxChars };
 }
 
+// The scratchpad folder named by the session's checkpoint marker, or null.
+// Same state root as the plugin: AGENT_COMPANION_STATE_DIR, else
+// <CLAUDE_CONFIG_DIR or ~/.claude>/agent-companion.
+export function markerScratchpad(sessionId, home = homedir(), env = process.env) {
+  try {
+    const root = env.AGENT_COMPANION_STATE_DIR || join(env.CLAUDE_CONFIG_DIR || join(home, '.claude'), 'agent-companion');
+    const safe = String(sessionId).replace(/[^A-Za-z0-9._-]/g, '_');
+    const m = JSON.parse(readFileSync(join(root, 'state', 'checkpoints', `${safe}.json`), 'utf8'));
+    const first = m && m.v === 1 && Array.isArray(m.files) ? m.files[0] : null;
+    if (typeof first !== 'string' || !first) return null;
+    const dir = dirname(first);
+    // Only a real scratchpad folder: the state file may sit in the project's handoff location, which is not one.
+    if (basename(dir) !== 'scratchpad') return null;
+    return statSync(dir).isDirectory() ? dir : null;
+  } catch { return null; }
+}
+
+// First <tmp>/claude/*/<sessionId>/scratchpad that exists, or null.
+export function globScratchpad(sessionId, tmp = tmpdir()) {
+  try {
+    const base = join(tmp, 'claude');
+    for (const d of readdirSync(base)) {
+      const f = join(base, d, sessionId, 'scratchpad');
+      try { if (statSync(f).isDirectory()) return f; } catch { /* next */ }
+    }
+  } catch { /* none */ }
+  return null;
+}
+
 export function expand(template, { cwd, sessionId, transcriptPath, tmp = tmpdir(), home = homedir() }) {
-  const scratchpad = join(tmp, 'claude', projectDir(cwd, transcriptPath), sessionId, 'scratchpad');
+  const scratchpad = markerScratchpad(sessionId, home)
+    || globScratchpad(sessionId, tmp)
+    || join(tmp, 'claude', projectDir(cwd, transcriptPath), sessionId, 'scratchpad');
   const out = template
     .replace(/\{scratchpad\}/g, scratchpad)
     .replace(/\{session_id\}/g, sessionId)
@@ -84,6 +120,8 @@ export function buildContext(input, { files, maxChars }, env = {}) {
   // Belt and braces: the settings entry already matches "compact", but a
   // hand-edited entry without a matcher must not inject on every startup.
   if (input.source !== undefined && input.source !== 'compact') return '';
+  // A compacting subagent shares the lead's session id: it must never get the lead's SESSION-STATE.md.
+  if (input.agent_id || /[\\/]subagents[\\/]/.test(String(input.transcript_path || ''))) return '';
   const { session_id: sessionId, cwd, transcript_path: transcriptPath } = input;
   if (typeof sessionId !== 'string' || !sessionId || typeof cwd !== 'string' || !cwd) return '';
   for (const tpl of files) {

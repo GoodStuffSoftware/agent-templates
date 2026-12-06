@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.31.96",
+  "version": "0.31.97",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
     "name": "Good Stuff Software"
@@ -989,6 +989,30 @@
       "title": "Read dedupe",
       "description": "Deny a Read of lines this agent already read, when the file is unchanged since and the read is at least 2,000 characters. Fills the gap Claude Code's own 'file unchanged' stub leaves: a range inside an earlier larger read, or a repeat of an earlier range after another one. The denial says so in one sentence and the same call, repeated, runs. Per agent; cleared by an edit, any change of the file, and compaction. Off = every Read runs. Also CLAUDE_PLUGIN_OPTION_READ_DEDUPE=0.",
       "default": true
+    },
+    "checkpoint": {
+      "type": "boolean",
+      "title": "Session checkpoint",
+      "description": "On (default): a whole-line \"CHECKPOINT: account switch (session-sync)\" in a prompt, or a chapter mark (at most once per checkpoint_phase_min_minutes), nudges the main session to run the checkpoint skill, which offloads durable state into existing memory and verifies it. After the checkpoint, PreCompact points the summary at it and SessionStart(compact) re-injects the tail of its state file. Main session only; subagents are never nudged. Off: no nudges and no re-injection. The skill and scripts/checkpoint.mjs still work by hand.",
+      "default": true
+    },
+    "checkpoint_compact_min_tokens": {
+      "type": "number",
+      "title": "Checkpoint: context size worth a /compact",
+      "description": "The checkpoint tells the operator whether /compact is worthwhile: yes at or above this many context tokens, no below it. Default 140000, measured on the operator machine (250K window, about 92K after compaction), 2026-10-18; set your own from your window.",
+      "default": 140000
+    },
+    "checkpoint_phase_min_minutes": {
+      "type": "number",
+      "title": "Checkpoint: minutes between phase-boundary nudges",
+      "description": "A chapter mark nudges a checkpoint only when the last checkpoint is older than this many minutes (or there is none). Default 20.",
+      "default": 20
+    },
+    "checkpoint_reinject_chars": {
+      "type": "number",
+      "title": "Checkpoint: characters re-injected after compaction",
+      "description": "After a compaction, the last this-many characters of the checkpoint state file are injected (plus the file pointers). Default 3000; values above 9000 are capped at 9000 (the hook output limit is 10,000).",
+      "default": 3000
     },
     "read_cap": {
       "type": "boolean",
