@@ -274,6 +274,7 @@ test('precompact auto: a marker older than the last compaction, or a pre-compact
     writeFileSync(stateFile, 'state written this session\n');
     // first compaction: no marker, state file exists -> listed first
     run('precompact', { session_id: SID }, env);
+    run('compact', { session_id: SID, source: 'compact' }, env); // the compaction completed: the sidecar moves now
     let m = readM(stateDir);
     assert.equal(m.reason, 'pre-compact');
     assert.equal(m.files[0], stateFile);
@@ -282,19 +283,41 @@ test('precompact auto: a marker older than the last compaction, or a pre-compact
     const old = new Date(Date.now() - 3600 * 1000);
     utimesSync(stateFile, old, old);
     const stale = putMarker(dir, 120, 'old state\n');
-    run('precompact', { session_id: SID }, env);
+    const rr = run('precompact', { session_id: SID }, env);
+    run('compact', { session_id: SID, source: 'compact' }, env);
     m = readM(stateDir);
     assert.equal(m.reason, 'pre-compact');
     assert.ok(!m.files.includes(stale));
     assert.ok(!m.files.includes(stateFile));
     assert.equal(m.files.length, 1);
     assert.ok(/auto-handoff\.md$/.test(m.files[0]));
+    // files[0] is the record here, and the pointer line calls it the record, not the state file
+    assert.match(rr.stdout, /; record .*auto-handoff\.md\.\s*$/);
+    assert.doesNotMatch(rr.stdout, /state file/);
     // a state file modified since the last compaction is listed again
     writeFileSync(stateFile, 'fresh state\n');
     run('precompact', { session_id: SID }, env);
     m = readM(stateDir);
     assert.equal(m.files[0], stateFile);
     assert.equal(m.summaryChars, 'fresh state\n'.length);
+  } finally { cleanup(); }
+});
+
+test('precompact auto: a PreCompact with no completed compaction does not downgrade a model checkpoint that follows', () => {
+  const { dir, stateDir, cleanup } = makeFixture();
+  try {
+    putMarker(dir, 5, 'first model state\n');
+    run('precompact', { session_id: SID }); // cancelled or failed: no SessionStart(compact) follows
+    assert.ok(!existsSync(join(checkpointsDir(stateDir), `${SID}.compacted`)), 'no sidecar before a compaction completed');
+    const state2 = putMarker(dir, 0, 'second model state\n', 'phase-boundary');
+    run('precompact', { session_id: SID });
+    const m = readM(stateDir);
+    assert.equal(m.reason, 'phase-boundary', 'the model run marker is kept');
+    assert.equal(m.files[0], state2);
+    assert.equal(m.summaryChars, 'second model state\n'.length);
+    // a completed compaction does write the sidecar
+    run('compact', { session_id: SID, source: 'compact' });
+    assert.ok(existsSync(join(checkpointsDir(stateDir), `${SID}.compacted`)));
   } finally { cleanup(); }
 });
 

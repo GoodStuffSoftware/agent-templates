@@ -19,7 +19,7 @@ An agent cannot run `/compact`; the operator or autocompact does.
 {"v":1,"at":"2026-12-06T15:04:05.123Z","reason":"account-switch","files":["<SESSION-STATE.md>","<lead record>"],"summaryChars":2140}
 ```
 
-`reason` is `account-switch`, `phase-boundary` or `pre-compact` (the automatic one). `files[0]` is always the state file; `summaryChars` is its length. A stale `at` means "not ready".
+`reason` is `account-switch`, `phase-boundary` or `pre-compact` (the automatic one). `files[0]` is `SESSION-STATE.md` when the marker lists one (`summaryChars` is its length); a `pre-compact` marker made when no fresh state file exists lists only the lead record, so `files[0]` is the record and `summaryChars` is 0. The PreCompact pointer line says "state file" or "record" to match. Only a model-run checkpoint counts as verified for `checkpoint.mjs advise` (`safe=yes`); a `pre-compact` marker does not. A stale `at` means "not ready".
 
 ## Automatic checkpoint at PreCompact
 
@@ -30,7 +30,7 @@ Every compaction of a main session (manual or auto) saves a checkpoint with no m
 3. Otherwise write a marker with `reason` `pre-compact` listing `SESSION-STATE.md` (only if it was modified since the last compaction, and first when present) and the record.
 4. Any failure keeps the old marker; the hook still exits 0 and prints the pointer line for whatever marker exists.
 
-The time of the last compaction is kept in `state/checkpoints/<session id>.compacted` (one ISO timestamp, written by every PreCompact run, not part of the marker). Time: the build streams at most the newest 48 MB of the transcript and starts no git call after 2 s. Measured on a 242 MB transcript (about 200K tokens of context): 0.78 to 1.04 s per hook run, so the PreCompact hook timeout is 10 s. Only the tail is read: on a transcript over 48 MB the record has no brief (it says so), and the last messages, edited files and test results come from the newest 48 MB.
+The time of the last compaction is kept in `state/checkpoints/<session id>.compacted` (one ISO timestamp, written by SessionStart(`compact`), i.e. only after a compaction completed, so a PreCompact that fails or is cancelled does not move it; a missing file reads as "never compacted"; not part of the marker). Time: the build streams at most the newest 48 MB of the transcript and starts no git call after 2 s. Measured on a 242 MB transcript (about 200K tokens of context): 0.78 to 1.04 s per hook run, so the PreCompact hook timeout is 10 s. Only the tail is read: on a transcript over 48 MB the record has no brief (it says so), and the last messages, edited files and test results come from the newest 48 MB.
 
 Off with the option `checkpoint_auto_precompact` (default true): behaviour as before (only a model-run checkpoint writes a marker).
 

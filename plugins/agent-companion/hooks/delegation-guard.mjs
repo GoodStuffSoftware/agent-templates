@@ -39,7 +39,7 @@
 // Bash, Edit and Write.
 
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { dirname, join, posix } from 'node:path';
 import {
   readStdin, isMainThread, noteAgentType, deny, passthrough, recordDenial, routedRung, routeLayerTag, ladderVariants, pluginName,
 } from './lib/context.mjs';
@@ -92,20 +92,37 @@ function browserHint() {
 }
 
 // Checkpoint bookkeeping is invisible to the guard: not counted, not blocked,
-// and it does not reset the count. Exempt: a single command running
-// checkpoint.mjs (no ;, &, |, backtick, $( or newline that could join other
-// work), or a Write/Edit of a file named SESSION-STATE.md.
-const CHECKPOINT_CMD = /^\s*(?:node(?:\.exe)?\s+)?(?:"[^"]*checkpoint\.mjs"|'[^']*checkpoint\.mjs'|[^\s"']*checkpoint\.mjs)(?:\s|$)/;
+// and it does not reset the count. Exempt: exactly one `node <plugin
+// scripts/checkpoint.mjs> <record|write|status|advise> <plain args>` (the path
+// is one of the copies the checkpoint skill resolves, or "$AC/scripts/..."),
+// with no node flag, no shell metacharacter and no chaining (a trailing 2>&1
+// is the one allowed), or a Write/Edit of a file named SESSION-STATE.md.
+const CK_S = String.raw`[\\/]`;
+const CK_TAIL = String.raw`\.claude${CK_S}plugins${CK_S}(?:marketplaces${CK_S}[^\\/"' ]+${CK_S}plugins${CK_S}agent-companion|cache${CK_S}[^\\/"' ]+${CK_S}agent-companion${CK_S}[^\\/"' ]+)${CK_S}scripts${CK_S}checkpoint\.mjs`;
+// The path starts with a drive letter, a root slash or ~ (never a flag such as --eval=...).
+const CK_START = String.raw`(?:[A-Za-z]:|~)?${CK_S}`;
+const CK_PATH_Q = CK_START + String.raw`[\w .:~+\\/-]*?` + CK_TAIL;
+const CK_PATH_U = CK_START + String.raw`[\w.:~+\\/-]*?` + CK_TAIL;
+const CK_ARG = String.raw`(?:"[^"]*"|'[^']*'|[^\s"']+)`;
+const CHECKPOINT_CMD = new RegExp(
+  String.raw`^\s*node(?:\.exe)?\s+(?:"\$AC/scripts/checkpoint\.mjs"|\$AC/scripts/checkpoint\.mjs|"` + CK_PATH_Q + String.raw`"|'` + CK_PATH_Q + String.raw`'|` + CK_PATH_U +
+  String.raw`)\s+(?:record|write|status|advise)((?:\s+` + CK_ARG + String.raw`)*)\s*$`);
+function isCheckpointBash(raw) {
+  const cmd = String(raw || '').replace(/\s+2>&1\s*$/, '');
+  const m = CHECKPOINT_CMD.exec(cmd);
+  if (!m) return false;
+  // No parent-directory hop in the script path.
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(cmd.slice(0, m[0].length - m[1].length))) return false;
+  // The argument tail may hold spaces inside quotes, never a metacharacter or a line break.
+  return !/[()<>{}$;&|`\r\n]/.test(m[1]);
+}
 function isCheckpointCall(p) {
   const input = p && typeof p.tool_input === 'object' && p.tool_input ? p.tool_input : {};
   const tool = String(p?.tool_name || '');
-  if (tool === 'Bash' || tool === 'PowerShell') {
-    const cmd = String(input.command || '').replace(/\d?>&\d/g, '');
-    if (/[;&|\r\n`]|\$\(/.test(cmd)) return false;
-    return CHECKPOINT_CMD.test(cmd);
-  }
+  if (tool === 'Bash' || tool === 'PowerShell') return isCheckpointBash(input.command);
   if (tool === 'Write' || tool === 'Edit') {
-    return String(input.file_path || '').split(/[\\/]/).pop() === 'SESSION-STATE.md';
+    const norm = posix.normalize(String(input.file_path || '').replace(/\\/g, '/'));
+    return norm.split('/').pop() === 'SESSION-STATE.md';
   }
   return false;
 }

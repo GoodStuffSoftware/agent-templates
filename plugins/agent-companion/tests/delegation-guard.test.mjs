@@ -607,13 +607,13 @@ test('file-lock maxAgeMs: a live owner\'s lock is broken once older than maxAgeM
 test('checkpoint exemption: record, SESSION-STATE.md write, memory edit, checkpoint write, one more never block', () => {
   const h = harness(BLOCK);
   try {
-    const ck = (sub) => ({ command: `node C:/p/scripts/checkpoint.mjs ${sub}`, description: 'checkpoint' });
+    const ck = (sub) => ({ command: `node D:/cfg/.claude/plugins/cache/m/agent-companion/1.0.0/scripts/checkpoint.mjs ${sub}`, description: 'checkpoint' });
     const seq = [
       ['Bash', ck('record')],
       ['Write', { file_path: 'C:/repo/SESSION-STATE.md', content: 'x' }],
       ['Edit', { file_path: 'C:/repo/memory/note.md', old_string: 'a', new_string: 'b' }],
       ['Bash', ck('write')],
-      ['PowerShell', { command: 'node C:\\p\\scripts\\checkpoint.mjs status', description: 'checkpoint' }],
+      ['PowerShell', { command: 'node D:\\cfg\\.claude\\plugins\\marketplaces\\m\\plugins\\agent-companion\\scripts\\checkpoint.mjs status', description: 'checkpoint' }],
     ];
     for (const [tool, input] of seq) {
       const r = h.main(tool, { input });
@@ -648,4 +648,93 @@ test('checkpoint exemption: a Write to another .md file still counts', () => {
     const r = h.main('Write', { input: { file_path: 'C:/repo/NOTES.md', content: 'x' } });
     assert.equal(r.decision, 'deny');
   } finally { h.cleanup(); }
+});
+
+// --- checkpoint exemption: exactly one plugin checkpoint.mjs call, nothing else ----------
+
+const CK_CACHE = 'D:/cfg/.claude/plugins/cache/m/agent-companion/1.0.0/scripts/checkpoint.mjs';
+const CK_MARKET = 'D:\\cfg\\.claude\\plugins\\marketplaces\\m\\plugins\\agent-companion\\scripts\\checkpoint.mjs';
+
+// Runs each case under its own session id; an exempt call leaves no streak entry, a counted one does.
+function classify(cases) {
+  const h = harness(BLOCK);
+  try {
+    return cases.map(([tool, input], i) => {
+      const sid = `sess-ck-${i}`;
+      h.main(tool, { sid, input });
+      const s = h.streaks();
+      return { input, counted: !!(s && s[sid] && s[sid].streak >= 1) };
+    });
+  } finally { h.cleanup(); }
+}
+
+test('checkpoint exemption: the plugin script forms the skill resolves are exempt', () => {
+  const cases = [
+    ['Bash', { command: `node ${CK_CACHE} record --session abc --cwd C:/repo` }],
+    ['Bash', { command: `node "${CK_CACHE}" status` }],
+    ['Bash', { command: `node '${CK_CACHE}' advise` }],
+    ['Bash', { command: 'node "$AC/scripts/checkpoint.mjs" record --session abc --cwd "C:/my repo"' }],
+    ['Bash', { command: 'node "$AC/scripts/checkpoint.mjs" write --since 2026-01-01T00:00:00Z --reason phase-boundary --state "C:/s p/SESSION-STATE.md" --file C:/m/a.md' }],
+    ['Bash', { command: 'node ~/.claude/plugins/marketplaces/m/plugins/agent-companion/scripts/checkpoint.mjs status' }],
+    ['PowerShell', { command: `node ${CK_MARKET} status` }],
+    ['PowerShell', { command: `node "${CK_MARKET}" write --reason account-switch` }],
+    ['Bash', { command: `node ${CK_CACHE} status 2>&1` }],
+    ['Bash', { command: 'node "$AC/scripts/checkpoint.mjs" advise  2>&1  ' }],
+  ];
+  for (const c of classify(cases)) assert.equal(c.counted, false, `must be exempt: ${JSON.stringify(c.input)}`);
+});
+
+test('checkpoint exemption: bypass attempts are counted, not exempt', () => {
+  const cases = [
+    ['Bash', { command: `node "--eval=require('fs').writeFileSync('p.txt','x')//checkpoint.mjs"` }],
+    ['Bash', { command: `node --eval "1" ${CK_CACHE} status` }],
+    ['Bash', { command: `node -e 1 ${CK_CACHE} status` }],
+    ['Bash', { command: `node -p 1 ${CK_CACHE} status` }],
+    ['Bash', { command: `node -r x ${CK_CACHE} status` }],
+    ['Bash', { command: `node --require x ${CK_CACHE} status` }],
+    ['Bash', { command: `node --import x ${CK_CACHE} status` }],
+    ['Bash', { command: `node --loader x ${CK_CACHE} status` }],
+    ['PowerShell', { command: 'node checkpoint.mjs (Remove-Item -Recurse foo)' }],
+    ['PowerShell', { command: `node ${CK_MARKET} status (Remove-Item -Recurse foo)` }],
+    ['PowerShell', { command: `node ${CK_MARKET} status @(Get-ChildItem)` }],
+    ['PowerShell', { command: `node ${CK_MARKET} status; Remove-Item foo` }],
+    ['Bash', { command: `node ${CK_CACHE} status <(rm -rf x)` }],
+    ['Bash', { command: `node ${CK_CACHE} status >(rm -rf x)` }],
+    ['Bash', { command: `node ${CK_CACHE} status; rm -rf x` }],
+    ['Bash', { command: `node ${CK_CACHE} status | tee x` }],
+    ['Bash', { command: `node ${CK_CACHE} status \`id\`` }],
+    ['Bash', { command: `node ${CK_CACHE} status $(id)` }],
+    ['Bash', { command: `node ${CK_CACHE} status "$(id)"` }],
+    ['Bash', { command: `node ${CK_CACHE} status && rm -rf x` }],
+    ['Bash', { command: `node ${CK_CACHE} status\nrm -rf x` }],
+    ['Bash', { command: `node ${CK_CACHE} status 2>&1 | tee x` }],
+    ['Bash', { command: `node ${CK_CACHE} status 2>&1; rm x` }],
+    ['Bash', { command: 'node C:/tmp/mine/checkpoint.mjs status' }],
+    ['Bash', { command: 'node checkpoint.mjs write' }],
+    ['Bash', { command: 'node ./scripts/checkpoint.mjs record' }],
+    ['Bash', { command: 'node D:/cfg/.claude/plugins/cache/m/other-plugin/1.0.0/scripts/checkpoint.mjs status' }],
+    ['Bash', { command: 'node D:/cfg/.claude/plugins/cache/m/agent-companion/1.0.0/scripts/../../../../../../tmp/checkpoint.mjs status' }],
+    ['Bash', { command: `node ${CK_CACHE} status > C:/repo/src/app.js` }],
+    ['Bash', { command: `node ${CK_CACHE} status >> C:/repo/src/app.js` }],
+    ['Bash', { command: `node ${CK_CACHE} status 2> C:/repo/src/app.js` }],
+    ['Bash', { command: `node ${CK_CACHE}.bak status` }],
+    ['Bash', { command: `node ${CK_CACHE}/evil.js status` }],
+    ['Bash', { command: 'node C:/x/checkpoint.mjs/other.js status' }],
+    ['Bash', { command: `node ${CK_CACHE} bogus` }],
+    ['Bash', { command: `node ${CK_CACHE}` }],
+    ['Bash', { command: `cat ${CK_CACHE}` }],
+  ];
+  for (const c of classify(cases)) assert.equal(c.counted, true, `must be counted: ${JSON.stringify(c.input)}`);
+});
+
+test('checkpoint exemption: SESSION-STATE.md writes are exempt only after path normalisation', () => {
+  const cases = [
+    ['Write', { file_path: 'C:/repo/SESSION-STATE.md', content: 'x' }],
+    ['Edit', { file_path: 'C:\\repo\\SESSION-STATE.md', old_string: 'a', new_string: 'b' }],
+    ['Write', { file_path: 'x/SESSION-STATE.md/../other.md', content: 'x' }],
+    ['Write', { file_path: 'C:/repo/other.md/../SESSION-STATE.md', content: 'x' }],
+    ['Write', { file_path: 'C:/repo/session-state.md', content: 'x' }],
+    ['Write', { file_path: 'C:/repo/SESSION-STATE.md.bak', content: 'x' }],
+  ];
+  assert.deepEqual(classify(cases).map((c) => c.counted), [false, false, true, false, true, true]);
 });

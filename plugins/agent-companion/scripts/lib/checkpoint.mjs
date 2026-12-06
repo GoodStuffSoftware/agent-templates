@@ -142,7 +142,7 @@ export function compactAdvice({ ctx, minTokens = 140000, postCompact = DEFAULT_P
   return `COMPACT: safe=${safe} worthwhile=yes - context ${k(ctx)}, ~${k(postCompact)} after compaction (measured on one machine); run /compact now${before}.`;
 }
 
-// When this session last compacted (the time of its last PreCompact run), or 0. A one-line sidecar next to the marker, because
+// When this session last compacted (the time of its last SessionStart(compact) run), or 0. A one-line sidecar next to the marker, because
 // the marker is overwritten by a model-run checkpoint and cannot carry it.
 const compactedPath = (sid) => join(stateDir(), 'checkpoints', `${safeSid(sid)}.compacted`);
 export function readLastCompactMs(sid) {
@@ -204,7 +204,7 @@ export function autoPrecompact({ sid, cwd, transcript, now = new Date() }) {
   } catch { return null; }
 }
 
-export const leadRecordPath =(sid) => join(stateDir(), 'auto-handoff', `lead-${safeSid(sid).slice(0, 8)}-auto-handoff.md`);
+export const leadRecordPath = (sid) => join(stateDir(), 'auto-handoff', `lead-${safeSid(sid).slice(0, 8)}-auto-handoff.md`);
 
 // Reuses auto-handoff's record builder (scan, git state, redaction). Returns the path, or null on failure.
 export function writeLeadRecord({ sid, cwd, transcript }) {

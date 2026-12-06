@@ -101,7 +101,7 @@ function main(argv) {
   if (cmd === 'advise') {
     if (!a.session) return usage('advise needs --session');
     const m = readMarker(a.session);
-    process.stdout.write(`${compactAdvice({ ctx: contextOf(a.transcript || findTranscript(a.session)), minTokens, verified: !!m, reason: m && m.reason })}\n`);
+    process.stdout.write(`${compactAdvice({ ctx: contextOf(a.transcript || findTranscript(a.session)), minTokens, verified: !!m && m.reason !== 'pre-compact', reason: m && m.reason })}\n`);
     return 0;
   }
 

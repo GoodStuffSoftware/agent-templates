@@ -70,11 +70,11 @@ function onPrecompact(p) {
       const tp = typeof p.transcript_path === 'string' ? p.transcript_path : '';
       autoPrecompact({ sid, cwd: typeof p.cwd === 'string' && p.cwd ? p.cwd : undefined, transcript: tp || undefined });
     } catch { /* fail open: the old marker stays */ }
-    writeLastCompact(sid);
   }
   const m = sid ? readMarker(sid) : null;
   if (!m || !Array.isArray(m.files) || !m.files.length) return;
-  process.stdout.write(`Keep verbatim in the summary: session checkpoint ${markerPath(sid)} (written ${m.at}); state file ${m.files[0]}.\n`);
+  const kind = String(m.files[0]).toLowerCase().endsWith('session-state.md') ? 'state file' : 'record';
+  process.stdout.write(`Keep verbatim in the summary: session checkpoint ${markerPath(sid)} (written ${m.at}); ${kind} ${m.files[0]}.\n`);
   process.exit(0);
 }
 
@@ -82,6 +82,9 @@ function onCompact(p) {
   if (sessionIsSubagent(p)) return;
   if (p.source !== undefined && p.source !== 'compact') return;
   const sid = String(p.session_id || '');
+  // A compaction really happened: only now does "since the last compaction" move (a PreCompact
+  // that failed or was cancelled must not downgrade a model-run marker).
+  if (sid) writeLastCompact(sid);
   const m = sid ? readMarker(sid) : null;
   if (!m || !Array.isArray(m.files) || !m.files.length) return;
   if (ageMs(m) > MARKER_MAX_AGE_MS) return;
