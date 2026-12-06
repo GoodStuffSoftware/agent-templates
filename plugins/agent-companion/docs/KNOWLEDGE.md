@@ -149,7 +149,7 @@ Commands added by later legs: `promote`, `demote`, `lint`, `ignored`, `digest`, 
   - frustration phrases -> inject <= 350 chars pointing at the refine check, and write a telemetry row (ts, session, matched pattern ids, prompt excerpt <= 120 chars, local only).
   - Frustration scoring: weighted patterns with a threshold. Families: repeated instruction ("I told you", "I already said", "how many times", "again" only combined with another signal), blame questions ("why are you", "why did you", "why are the rules being ignored"), negation corrections ("no, I said", "that's not what I asked", "I never agreed"), escalation words ("madness", "ridiculous", "flooding"), runs of all-caps words, repeated "!!" or "??". Tests: >= 20 positive and >= 20 negative synthetic prompts; negatives include ordinary "again", "why does X work", "no rush".
 - Worker `LESSON:` lines: the brief contract asks workers to add `LESSON: <one line>` for a generalizable learning; a PostToolUse on Agent (or SubagentStop) harvests them into `pending` records (source agent).
-- Repeated guard refusals: the same guard denying the same agent type >= 3 times in 7 days -> a `pending` record proposing a brief clause or a tuned guard.
+- Repeated guard refusals: the same guard denying the same agent type >= 3 times in 7 days -> a `pending` record proposing a brief clause or a tuned guard. Each (guard, agent type) pair has its own fixed id and is upserted with `mode: 'add'` (never superseding another pair's record); a record under that id that is retired or superseded is left alone, not re-proposed and not an error.
 
 ## D. Promotion, lint, digest, public path (leg 4)
 
