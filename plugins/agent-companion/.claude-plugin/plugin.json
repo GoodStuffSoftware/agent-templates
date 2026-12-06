@@ -996,6 +996,12 @@
       "description": "On (default): a whole-line \"CHECKPOINT: account switch (session-sync)\" in a prompt, or a chapter mark (at most once per checkpoint_phase_min_minutes), nudges the main session to run the checkpoint skill, which offloads durable state into existing memory and verifies it. After the checkpoint, PreCompact points the summary at it and SessionStart(compact) re-injects the tail of its state file. Main session only; subagents are never nudged. Off: no nudges and no re-injection. The skill and scripts/checkpoint.mjs still work by hand.",
       "default": true
     },
+    "checkpoint_auto_precompact": {
+      "type": "boolean",
+      "title": "Checkpoint: save a record at every compaction",
+      "description": "On (default): every compaction of a main session writes a fresh data record (the same one checkpoint.mjs record writes, secrets redacted) and refreshes the checkpoint marker with no model step, so the restore after compaction always has something to bring back. A richer marker written by a model-run checkpoint since the last compaction keeps its files and gains the record; otherwise the marker has reason pre-compact and lists the record, plus SESSION-STATE.md if it changed since the last compaction. Needs checkpoint on. Off: only a model-run checkpoint writes a marker.",
+      "default": true
+    },
     "checkpoint_compact_min_tokens": {
       "type": "number",
       "title": "Checkpoint: context size worth a /compact",

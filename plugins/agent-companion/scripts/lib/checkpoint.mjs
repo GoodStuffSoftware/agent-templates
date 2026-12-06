@@ -2,7 +2,7 @@
 // <state>/auto-handoff/, the session's SESSION-STATE.md, and the existing decision-log / remember paths. The only file this module
 // owns is the marker <state>/checkpoints/<sessionId>.json, a pointer list that session-sync and the compact re-inject read.
 //
-// Marker contract (fixed): {v:1, at (ISO UTC), reason ("account-switch"|"phase-boundary"), files:[paths], summaryChars}. It is written only
+// Marker contract (fixed): {v:1, at (ISO UTC), reason ("account-switch"|"phase-boundary"|"pre-compact"), files:[paths], summaryChars}. It is written only
 // after every listed file is verified (exists, is a file, non-empty, written since `sinceMs`); a failed verification leaves the old marker.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, openSync, readSync, closeSync } from 'node:fs';
@@ -12,6 +12,8 @@ import { stateDir, claudeDir } from '../../hooks/lib/context.mjs';
 import { buildRecord } from '../../hooks/lib/auto-handoff.mjs';
 
 export const REASONS = ['account-switch', 'phase-boundary'];
+// The marker's reason also takes 'pre-compact' (written by the PreCompact hook, no model step); the CLI's --reason stays REASONS.
+export const MARKER_REASONS = [...REASONS, 'pre-compact'];
 export const MARKER_KEYS = ['v', 'at', 'reason', 'files', 'summaryChars'];
 
 // A whole line (markdown quote/bold/backtick decoration allowed around it); a mention inside a sentence does not match.
@@ -105,7 +107,7 @@ export function verifyFiles(paths, { sinceMs = 0 } = {}) {
 
 // Exact keys, in order. Throws on a bad reason or no files.
 export function buildMarker({ reason, files, summaryChars, now = new Date() }) {
-  if (!REASONS.includes(reason)) throw new Error(`bad reason: ${reason}`);
+  if (!MARKER_REASONS.includes(reason)) throw new Error(`bad reason: ${reason}`);
   const list = [...new Set((files || []).map((f) => resolve(String(f))))];
   if (!list.length) throw new Error('no files');
   const at = (now instanceof Date ? now : new Date(now)).toISOString();
@@ -140,7 +142,69 @@ export function compactAdvice({ ctx, minTokens = 140000, postCompact = DEFAULT_P
   return `COMPACT: safe=${safe} worthwhile=yes - context ${k(ctx)}, ~${k(postCompact)} after compaction (measured on one machine); run /compact now${before}.`;
 }
 
-export const leadRecordPath = (sid) => join(stateDir(), 'auto-handoff', `lead-${safeSid(sid).slice(0, 8)}-auto-handoff.md`);
+// When this session last compacted (the time of its last PreCompact run), or 0. A one-line sidecar next to the marker, because
+// the marker is overwritten by a model-run checkpoint and cannot carry it.
+const compactedPath = (sid) => join(stateDir(), 'checkpoints', `${safeSid(sid)}.compacted`);
+export function readLastCompactMs(sid) {
+  try { const t = Date.parse(readFileSync(compactedPath(sid), 'utf8').trim()); return Number.isFinite(t) ? t : 0; } catch { return 0; }
+}
+export function writeLastCompact(sid, now = new Date()) {
+  try {
+    mkdirSync(dirname(compactedPath(sid)), { recursive: true });
+    writeFileSync(compactedPath(sid), `${now.toISOString()}\n`);
+  } catch { /* best effort */ }
+}
+
+// PreCompact, no model step: write a fresh lead record, then refresh the marker so the compact restore finds it.
+//  - the existing marker was written by a model-run checkpoint since the last compaction (or ever, if none): keep its reason and
+//    files, add the record;
+//  - otherwise: reason "pre-compact", listing the record plus SESSION-STATE.md only if it was modified since the last compaction.
+// Every listed file is verified (and the record must be written in this run). Any failure keeps the old marker.
+// Returns the marker written, or null.
+export function autoPrecompact({ sid, cwd, transcript, now = new Date() }) {
+  try {
+    if (!sid) return null;
+    const startMs = now.getTime();
+    const lastCompact = readLastCompactMs(sid);
+    const record = writeLeadRecord({ sid, cwd, transcript: transcript || findTranscript(sid) || '' });
+    if (!record) return null;
+    const rv = verifyFiles([record], { sinceMs: startMs });
+    if (!rv.ok) return null;
+    const rec = resolve(record);
+    const old = readMarker(sid);
+    const oldAt = old ? Date.parse(old.at) : NaN;
+    const rich = !!(old && old.reason !== 'pre-compact' && Array.isArray(old.files) && old.files.length
+      && Number.isFinite(oldAt) && oldAt > lastCompact);
+    if (rich) {
+      const files = [...new Set([...old.files.map((f) => resolve(String(f))), rec])];
+      if (verifyFiles(files.filter((f) => f !== rec), { sinceMs: 0 }).ok) {
+        const marker = buildMarker({ reason: old.reason, files, summaryChars: old.summaryChars, now });
+        writeMarkerAtomic(sid, marker);
+        return marker;
+      }
+      // The older files are gone or emptied: fall through to a marker that lists only what exists.
+    }
+    const files = [];
+    const pad = findScratchpad(sid);
+    const state = pad ? join(pad, 'SESSION-STATE.md') : null;
+    let summaryChars = 0;
+    if (state) {
+      try {
+        const st = statSync(state);
+        if (st.isFile() && st.size > 0 && st.mtimeMs > lastCompact && verifyFiles([state]).ok) {
+          files.push(resolve(state));
+          summaryChars = readFileSync(state, 'utf8').length;
+        }
+      } catch { /* no state file */ }
+    }
+    files.push(rec);
+    const marker = buildMarker({ reason: 'pre-compact', files, summaryChars, now });
+    writeMarkerAtomic(sid, marker);
+    return marker;
+  } catch { return null; }
+}
+
+export const leadRecordPath =(sid) => join(stateDir(), 'auto-handoff', `lead-${safeSid(sid).slice(0, 8)}-auto-handoff.md`);
 
 // Reuses auto-handoff's record builder (scan, git state, redaction). Returns the path, or null on failure.
 export function writeLeadRecord({ sid, cwd, transcript }) {

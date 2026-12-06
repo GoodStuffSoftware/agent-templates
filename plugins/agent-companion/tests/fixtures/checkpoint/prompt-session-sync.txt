@@ -1,0 +1,4 @@
+<cross-session-message from="local_PLACEHOLDER" from-name="Session-sync: share sessions across accounts">
+CHECKPOINT: account switch (session-sync)
+The Claude app account is about to be switched. Save your decisions, open tasks and key facts to files and write the checkpoint marker as your checkpoint instructions say, then reply with one short line. Do not resume or start other work.
+</cross-session-message>
