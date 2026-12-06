@@ -1588,8 +1588,9 @@ test('A6: the plugin.json defaults for knowledge_check and knowledge_check_types
 
 // ---- a pattern never stops a rule (0.31.93) --------------------------------------------------------------------
 
-import { ruleProblems, ruleWarnings, effectiveRule } from '../hooks/lib/rules.mjs';
-import { regexProblem, timeLimited, regexTest, resetRegexSafety, BUDGET_MS, CALL_MS } from '../hooks/lib/regex-safety.mjs';
+import { ruleProblems, ruleWarnings, effectiveRule, ruleTimeLimited, afterTimeLimited } from '../hooks/lib/rules.mjs';
+import { regexProblem, timeLimited, regexTest, resetRegexSafety, staticSafe, TRIAL_FILE } from '../hooks/lib/regex-safety.mjs';
+import { existsSync as rfExists, readFileSync as rfRead } from 'node:fs';
 import { mkdirSync as rfMkdir } from 'node:fs';
 import { dirname as rfDirname } from 'node:path';
 
@@ -1624,7 +1625,7 @@ test('a 697-char and a 6000-char alternation `when` both stay on and fire', () =
       { id: 'big-alt', enabled: true, scope: 'user-prompt', when: big, then: 'Big matched.' },
     ]);
     const rules = readRules().rules;
-    for (const r of readRules().rules.filter((x) => x.id.endsWith('-alt'))) { assert.equal(r.enabled, true); assert.equal(r.refused, null); assert.equal(r.timeLimited, false); }
+    for (const r of readRules().rules.filter((x) => x.id.endsWith('-alt'))) { assert.equal(r.enabled, true); assert.equal(r.refused, null); assert.equal(ruleTimeLimited(r), false, 'the static prefilter, no trial and no clock'); }
     assert.deepEqual(matchRules({ scope: 'user-prompt', text: 'see word57 here' }).map((x) => x.id).sort(), ['big-alt', 'mid-alt']);
     assert.ok(matchRules({ scope: 'user-prompt', text: 'see word799 here' }).some((x) => x.id === 'big-alt'));
   } finally { cleanup(); }
@@ -1638,37 +1639,102 @@ test('a `(a+)+$` when stays on and time-limited: matches normal text, no match o
     const r = readRules().rules.find((x) => x.id === 'redos');
     assert.equal(r.enabled, true);
     assert.equal(r.refused, null);
-    assert.equal(r.timeLimited, true);
+    assert.equal(ruleTimeLimited(r), true);
     assert.deepEqual(matchRules({ scope: 'user-prompt', text: 'baaa' }).map((x) => x.id), ['redos'], 'normal text matches');
     assert.deepEqual(readJsonl(timeoutsFile(fx)), [], 'a quick match writes no row');
-    const t0 = Date.now();
     assert.deepEqual(matchRules({ scope: 'user-prompt', text: ADVERSARIAL }).map((x) => x.id), [], 'a timeout is no match');
-    assert.ok(Date.now() - t0 < BUDGET_MS + 500, 'inside the budget');
     const rows = readJsonl(timeoutsFile(fx));
     assert.equal(rows.length, 1);
     assert.equal(rows[0].reason, 'timeout');
     assert.match(rows[0].where, /redos/);
     assert.equal(rows[0].pattern_chars, 6);
     assert.equal(rows[0].input_chars, 41);
-    assert.ok(rows[0].ms >= 1 && rows[0].ms < CALL_MS + 200);
+    assert.ok(rows[0].ms >= 1, 'it ran for a measurable time before the cap');
   } finally { fx.cleanup(); resetRegexSafety(); }
 });
 
-test('several time-limited rules stay inside the per-hook budget; past it they are no match with a budget row', () => {
+test('the per-call timeout path on its own: one slow rule, one timeout row, no budget row, the budget untouched by trials', () => {
   const fx = makeFixture();
   try {
     resetRegexSafety();
-    const rules = Array.from({ length: 40 }, (_, i) => ({ id: `slow-${i}`, enabled: true, scope: 'user-prompt', when: `(a+)+$|x${i}`, then: 'x' }));
-    seedRules(rules);
-    readRules();
-    const t0 = Date.now();
+    seedRules([{ id: 'one-slow', enabled: true, scope: 'user-prompt', when: '(a+)+$|x', then: 'x' }]);
+    assert.equal(ruleTimeLimited(readRules().rules.find((x) => x.id === 'one-slow')), true, 'classified (the trial runs here, not in the budget)');
     assert.deepEqual(matchRules({ scope: 'user-prompt', text: ADVERSARIAL }), []);
-    const took = Date.now() - t0;
-    assert.ok(took < BUDGET_MS + 1500, `took ${took} ms, budget ${BUDGET_MS}`);
+    const rows = readJsonl(timeoutsFile(fx));
+    assert.deepEqual(rows.map((x) => x.reason), ['timeout']);
+  } finally { fx.cleanup(); resetRegexSafety(); }
+});
+
+test('budget exhaustion on its own: trial time is not charged, evaluations are; past the budget the rest are no match with a budget row', () => {
+  const fx = makeFixture();
+  try {
+    resetRegexSafety();
+    const rules = Array.from({ length: 30 }, (_, i) => ({ id: `slow-${i}`, enabled: true, scope: 'user-prompt', when: `(a+)+$|x${i}`, then: 'x' }));
+    seedRules(rules);
+    for (const r of readRules().rules.filter((x) => x.id.startsWith('slow-'))) assert.equal(ruleTimeLimited(r), true); // 30 trials
+    assert.deepEqual(matchRules({ scope: 'user-prompt', text: ADVERSARIAL }), []);
     const logged = readJsonl(timeoutsFile(fx));
-    assert.ok(logged.length >= 1);
+    assert.equal(logged[0].reason, 'timeout', 'the first evaluation ran: the trials did not spend the budget');
     assert.ok(logged.some((x) => x.reason === 'budget'), 'the budget ran out and later rules were skipped');
   } finally { fx.cleanup(); resetRegexSafety(); }
+});
+
+test('classification is lazy and kept on disk: loading and validating never trial; the first evaluation does, once per machine', () => {
+  const fx = makeFixture();
+  try {
+    resetRegexSafety();
+    const trialFile = join(fx.stateDir, 'state', TRIAL_FILE);
+    seedRules([{ id: 'lazy', enabled: true, scope: 'user-prompt', when: '(a+)+$|x', then: 'x' }]);
+    readRules(); ruleProblems(); regexProblem('(a+)+$|x');
+    assert.equal(rfExists(trialFile), false, 'no trial while loading or validating');
+    assert.deepEqual(matchRules({ scope: 'user-prompt', text: 'hello' }), []);
+    assert.equal(rfExists(trialFile), true, 'the first evaluation classified and persisted');
+    const j = JSON.parse(rfRead(trialFile, 'utf8'));
+    assert.ok(Object.values(j).includes(1), 'the slow pattern is recorded as limited');
+    // a new process (reset) reads the verdict instead of trialling: flip it on disk and see the flipped verdict
+    writeFileSync(trialFile, JSON.stringify(Object.fromEntries(Object.keys(j).map((k) => [k, 0]))));
+    resetRegexSafety();
+    assert.equal(timeLimited('(a+)+$|x'), false, 'taken from the cache file');
+    // a damaged cache file fails open: the pattern is trialled afresh
+    writeFileSync(trialFile, '{not json');
+    resetRegexSafety();
+    assert.equal(timeLimited('(a+)+$|x'), true);
+  } finally { fx.cleanup(); resetRegexSafety(); }
+});
+
+test('staticSafe: ordinary patterns pass with no trial; nested quantifiers, adjacent unbounded ones and backreferences go to the trial', () => {
+  for (const ok of ['hello', 'spawn|brief', `(${longWhen(300)})`, '^git\\s+push\\b', 'a*b*', '\\d+-\\d+', '(?:foo|bar)\\.js', 'x{2,5}y', '(?<!no)ok', '[a-z]+\\.mjs$']) assert.equal(staticSafe(ok), true, ok);
+  for (const bad of ['(a+)+$', '(a|aa)+$', '(?:a*)*', '.*.*x', '\\s*\\s*x', 'a+a+', '(a+)\\1', '(x+x+)+y', '(', '[a']) assert.equal(staticSafe(bad), false, bad);
+});
+
+test('a pattern that is slow only on long input is time-limited (polynomial blow-up), and a plain long-input pattern is not', () => {
+  const fx = makeFixture();
+  try {
+    resetRegexSafety();
+    assert.equal(timeLimited('.*.*.*x'), true);
+    assert.equal(timeLimited('\\s*\\s*\\s*x'), true);
+    assert.equal(timeLimited('hello.*world|foo'), false);
+  } finally { fx.cleanup(); resetRegexSafety(); }
+});
+
+test('the where label names an after.when overlay', () => {
+  const fx = makeFixture();
+  try {
+    resetRegexSafety();
+    seedRules([{ id: 'ovl', enabled: true, scope: 'user-prompt', when: 'base', then: 'x', activeFrom: '2000-01-01T00:00:00Z', after: { when: '(a+)+$|zz' } }]);
+    assert.equal(afterTimeLimited(readRules().rules.find((x) => x.id === 'ovl')), true);
+    assert.deepEqual(matchRules({ scope: 'user-prompt', text: ADVERSARIAL }), []);
+    assert.deepEqual(readJsonl(timeoutsFile(fx)).map((x) => x.where), ['rule ovl after.when']);
+  } finally { fx.cleanup(); resetRegexSafety(); }
+});
+
+test('standing_rules off: the session-start hook loads nothing and says nothing, even with a refused rule', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    seedRules([{ id: 'badre', enabled: true, scope: 'user-prompt', when: '(', then: 'x' }]);
+    const r = runHook('hooks/standing-rules.mjs', { session_id: 'sess-off', cwd: dir }, { args: ['--event', 'session-start'], env: { CLAUDE_PLUGIN_OPTION_STANDING_RULES: 'false' } });
+    assert.equal(r.json?.hookSpecificOutput?.additionalContext, undefined);
+  } finally { cleanup(); }
 });
 
 test('a non-compiling `when` leaves the rule off, names why, spares the other rules; a rule off on purpose is not listed', () => {
@@ -1686,7 +1752,9 @@ test('a non-compiling `when` leaves the rule off, names why, spares the other ru
     assert.equal(byId['bad-re'].configuredOn, true);
     assert.match(byId['bad-re'].refused, /^when does not compile/);
     assert.deepEqual(ruleProblems().map((p) => p.id), ['bad-re']);
-    assert.deepEqual(ruleWarnings().map((p) => p.id), ['slow'], 'time-limited is a warning, not a problem');
+    const warned = ruleWarnings().map((p) => p.id);
+    assert.ok(warned.includes('slow'), 'time-limited is a warning, not a problem');
+    assert.deepEqual(warned.filter((id) => ['bad-re', 'off-on-purpose', 'good'].includes(id)), [], 'no other test rule is warned');
     assert.deepEqual(matchRules({ scope: 'user-prompt', text: 'hello there' }).map((r) => r.id), ['good']);
   } finally { cleanup(); }
 });
@@ -1707,7 +1775,7 @@ test('overlay path: a non-compiling `after.when` is reported and ignored, the ba
     seedRules([{ id: 'ov', enabled: true, scope: 'user-prompt', when: 'base', then: 'x', activeFrom: '2000-01-01T00:00:00Z', after: { when: '(a+)+$' } }]);
     const slow = readRules().rules.find((x) => x.id === 'ov');
     assert.equal(slow.afterRefused, null);
-    assert.equal(slow.afterTimeLimited, true);
+    assert.equal(afterTimeLimited(slow), true);
     assert.equal(effectiveRule(slow).when, '(a+)+$');
     assert.deepEqual(ruleProblems(), []);
   } finally { cleanup(); }

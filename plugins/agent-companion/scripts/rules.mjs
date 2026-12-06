@@ -25,7 +25,7 @@ import { readFileSync } from 'node:fs';
 import { regexProblem } from '../hooks/lib/regex-safety.mjs';
 import {
   SCOPES, RULES_VERSION, rulesPath, readRules, appendUserRule, hasRawRuleEntry, setRuleEnabled, removeRuleEntry, matchRules, renderRules, effectiveRule, isEventTurn,
-  BUDGET_AUDIENCES, sessionStartBudget, sessionStartOverflow, overflowLine, ruleProblems, ruleWarnings, refusalNote,
+  BUDGET_AUDIENCES, sessionStartBudget, sessionStartOverflow, overflowLine, ruleProblems, ruleWarnings, refusalNote, ruleTimeLimited,
 } from '../hooks/lib/rules.mjs';
 
 const argv = process.argv.slice(2);
@@ -92,7 +92,7 @@ try {
           + `when=${truncate(cond, 40)}  then="${truncate(r.then, 60)}"`
           + (refusalNote(r) ? `  [off (${refusalNote(r)})]` : '')
           + (r.afterRefused ? `  [${r.afterRefused}: overlay ignored]` : '')
-          + (r.timeLimited && !refusalNote(r) ? '  [time-limited]' : '')
+          + (ruleTimeLimited(r) && !refusalNote(r) ? '  [time-limited]' : '')
           + (r.afterTimeLimited ? '  [after.when time-limited]' : '')
           + (r.superseded && !effectiveRule(r).enabled ? '  [superseded by the built-in knowledge check: ignored; remove it]' : ''),
         );
@@ -109,7 +109,7 @@ try {
       console.log(JSON.stringify(r, null, 2));
       if (refusalNote(r)) console.log(`off (${refusalNote(r)})`);
       if (r.afterRefused) console.log(`${r.afterRefused}: the overlay's when is ignored`);
-      if (r.timeLimited && !refusalNote(r)) console.log('on (time-limited: the pattern is slow on adversarial input, so each match is capped and a timeout counts as no match)');
+      if (ruleTimeLimited(r) && !refusalNote(r)) console.log('on (time-limited: the pattern is slow on adversarial input, so each match is capped and a timeout counts as no match)');
       if (r.afterTimeLimited) console.log('after.when is time-limited as well');
       break;
     }
@@ -259,10 +259,10 @@ try {
         let verdict;
         if (refusalNote(r)) verdict = `off (${refusalNote(r)})`;
         else if (!effectiveRule(r).enabled) verdict = 'disabled';
-        else if (matchedIds.has(r.id) && r.timeLimited) verdict = 'MATCH (time-limited)';
+        else if (matchedIds.has(r.id) && ruleTimeLimited(r)) verdict = 'MATCH (time-limited)';
         else if (notEvent) verdict = 'not an event turn'; // as of now: a scheduled rule is judged by its activeFrom/after
         else if (matchedIds.has(r.id)) verdict = 'MATCH';
-        else if (r.scope === 'user-prompt' || r.scope === 'spawn') verdict = r.timeLimited ? 'no match (time-limited)' : 'no text match (or gated off)';
+        else if (r.scope === 'user-prompt' || r.scope === 'spawn') verdict = ruleTimeLimited(r) ? 'no match (time-limited)' : 'no text match (or gated off)';
         else verdict = 'gated off';
         console.log(`  ${verdict.padEnd(24)} ${r.id}`);
       }

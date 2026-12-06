@@ -441,12 +441,11 @@ function compileRule(rule) {
   let enabled = configuredOn;
   let when = rule.when === undefined || rule.when === null ? null : String(rule.when);
   // A `when` that does not compile keeps the rule OFF, and `refused` carries the reason so list, show, lint and the
-  // session-start notice can say so: it is never silent. A slow pattern is not refused: `timeLimited` marks it.
+  // session-start notice can say so: it is never silent. A slow pattern is not refused, and loading never classifies it: ruleTimeLimited() does that on demand.
   let refused = null;
-  let limited = false;
   if (when !== null) {
     const why = regexProblem(when);
-    if (why) { refused = `when ${why}`; enabled = false; } else limited = timeLimited(when);
+    if (why) { refused = `when ${why}`; enabled = false; }
   }
   // The same check on an `after` overlay's `when`, which effectiveRule() would otherwise skip without a word.
   const afterWhen = rule.after && typeof rule.after === 'object' && typeof rule.after.when === 'string' ? rule.after.when : null;
@@ -458,8 +457,6 @@ function compileRule(rule) {
     configuredOn,
     refused,
     afterRefused: ow ? `after.when ${ow}` : null,
-    timeLimited: limited,
-    afterTimeLimited: afterWhen !== null && !ow && timeLimited(afterWhen),
     scope: rule.scope,
     when,
     then: rule.then,
@@ -504,7 +501,7 @@ export function effectiveRule(r) {
   if (typeof o.enabled === 'boolean') out.enabled = o.enabled;
   if (typeof o.then === 'string' && o.then.trim()) out.then = o.then;
   if (typeof o.gate === 'string') out.gate = o.gate || null;
-  if (o.when === null || (typeof o.when === 'string' && !r.afterRefused)) out.when = o.when;
+  if (o.when === null || (typeof o.when === 'string' && !r.afterRefused)) { out.when = o.when; out.whenFrom = 'after'; }
   return out;
 }
 
@@ -519,12 +516,16 @@ export function ruleProblems(rules = readRules().rules) {
   return out;
 }
 
+// Classification runs here, on demand (the CLI marker, lint): never while rules load, never on a hook's load path.
+export const ruleTimeLimited = (r) => !!r && !r.refused && typeof r.when === 'string' && timeLimited(r.when);
+export const afterTimeLimited = (r) => !!r && !r.afterRefused && !!r.after && typeof r.after === 'object' && typeof r.after.when === 'string' && timeLimited(r.after.when);
+
 // Rules that are ON but run under a time limit (a compiling pattern that failed the slow-input trial): [{ id, reason }].
 export function ruleWarnings(rules = readRules().rules) {
   const out = [];
   for (const r of rules) {
-    if (r.timeLimited && r.configuredOn) out.push({ id: r.id, reason: 'when is time-limited (slow on adversarial input: each match is capped and a timeout counts as no match)' });
-    if (r.afterTimeLimited) out.push({ id: r.id, reason: 'after.when is time-limited (slow on adversarial input: each match is capped and a timeout counts as no match)' });
+    if (r.configuredOn && ruleTimeLimited(r)) out.push({ id: r.id, reason: 'when is time-limited (slow on adversarial input: each match is capped and a timeout counts as no match)' });
+    if (afterTimeLimited(r)) out.push({ id: r.id, reason: 'after.when is time-limited (slow on adversarial input: each match is capped and a timeout counts as no match)' });
   }
   return out;
 }
@@ -958,7 +959,7 @@ export function matchRules({ scope, text, sessionId, subagent = false, assumeChi
     if (!gateSatisfied(r.gate, sessionId, assumeChild)) return false;
     if (scope === 'always' || scope === 'session-start' || scope === 'event-turn') return true;
     if (typeof r.when !== 'string' || !r.when) return false;
-    return regexTest(r.when, subject, `rule ${r.id} when`);
+    return regexTest(r.when, subject, `rule ${r.id} ${r.whenFrom === 'after' ? 'after.when' : 'when'}`);
   });
 }
 

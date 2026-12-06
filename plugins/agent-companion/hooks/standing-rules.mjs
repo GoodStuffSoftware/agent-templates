@@ -31,7 +31,7 @@ import { readStdin, opt, passthrough, sessionIsSubagent, appendLog } from './lib
 import { matchRules, renderRules, renderSessionStart, readRules, ruleProblems, cutToCap, outputCap, logRuleFires, pickEventTurnText, markEventTurnTold } from './lib/rules.mjs';
 
 // One line for the main session when a rule or knowledge record the config says is on was refused by validation (a bad
-// regex, too long, risks catastrophic backtracking). Empty string when everything is valid: nothing is emitted, no tokens.
+// regex that does not compile, a bad field). Empty string when everything is valid: nothing is emitted, no tokens.
 async function invalidNotice() {
   let rules = 0; let records = 0;
   try { rules = ruleProblems().length; } catch { /* fail open */ }
@@ -57,7 +57,7 @@ try {
   const eventIdx = argv.indexOf('--event');
   const event = eventIdx >= 0 ? argv[eventIdx + 1] : '';
   const sessionId = p.session_id;
-  if (event !== 'session-start' && !opt('standing_rules', true)) passthrough();
+  if (!opt('standing_rules', true)) passthrough(); // off means off: no rules loaded, no notice
 
   if (event === 'session-start') {
     // SessionStart also fires inside a subagent that compacts. A worker gets
@@ -66,9 +66,8 @@ try {
     const isSub = sessionIsSubagent(p);
     // The notice goes to the main session only, never to a worker.
     const notice = isSub ? '' : await invalidNotice();
-    const rulesOn = opt('standing_rules', true);
-    const matched = rulesOn ? matchRules({ scope: 'session-start', sessionId, subagent: isSub }) : [];
-    const r = rulesOn ? renderSessionStart(matched) : { text: '', dropped: [], extra: 0 };
+    const matched = matchRules({ scope: 'session-start', sessionId, subagent: isSub });
+    const r = renderSessionStart(matched);
     if (!r.text && !notice) passthrough();
     if (!r.text) emit('SessionStart', notice, notice.length + 10);
     if (notice) { r.text = `${r.text}\n${notice}`; r.extra += notice.length + 1; }

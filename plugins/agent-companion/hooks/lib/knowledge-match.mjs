@@ -39,8 +39,8 @@ export function compileRegex(src) {
   if (typeof src !== 'string' || !src) return null;
   return compileSource(src);
 }
-let _rec = '';
-const test = (src, s) => typeof src === 'string' && !!src && regexTest(src, s, `knowledge ${_rec}`);
+// `where` is passed explicitly (record id and field) so the telemetry row is exact on every path.
+const test = (src, s, where) => typeof src === 'string' && !!src && regexTest(src, s, where);
 
 // ---- canonical one-line args ----------------------------------------------------------
 
@@ -155,18 +155,19 @@ function inWindow(rec, nowMs) {
 
 // ---- triggers --------------------------------------------------------------------------
 
-function triggerHit(t, ev, ctx) {
+function triggerHit(t, ev, ctx, rid = '', ti = 0) {
+  const w = (f) => `knowledge ${rid} triggers[${ti}].${f}`;
   if (!isObj(t) || t.on !== ev.channel) return false;
   switch (t.on) {
     case 'session-start': case 'event-turn': case 'frustration': return true;
-    case 'prompt': return test(t.match, ctx.text);
+    case 'prompt': return test(t.match, ctx.text, w('match'));
     case 'spawn':
       if (Array.isArray(t.roles) && t.roles.length && !eventRoles(ev).some((r) => t.roles.includes(r))) return false;
-      return t.match === undefined || t.match === null || t.match === '' ? true : test(t.match, ctx.text);
+      return t.match === undefined || t.match === null || t.match === '' ? true : test(t.match, ctx.text, w('match'));
     case 'before-tool': case 'after-tool':
-      if (!test(t.tool, ctx.tool)) return false;
-      if (t.args && !test(t.args, ctx.args)) return false;
-      if (t.on === 'after-tool' && t.result && !test(t.result, ctx.result)) return false;
+      if (!test(t.tool, ctx.tool, w('tool'))) return false;
+      if (t.args && !test(t.args, ctx.args, w('args'))) return false;
+      if (t.on === 'after-tool' && t.result && !test(t.result, ctx.result, w('result'))) return false;
       return true;
     default: return false;
   }
@@ -207,16 +208,16 @@ export function matchKnowledge(event, kn, opts = {}) {
       if (!isObj(base) || !Array.isArray(base.triggers) || !base.triggers.length) continue;
       const rec = effectiveRecord(base, opts.now);
       if (!rec) continue;
-      _rec = String(rec.id || '');
+      const rid = String(rec.id || '');
       const status = rec.status || 'active';
       if (status !== 'active' && status !== 'shadow') continue;
       if (!inWindow(rec, nowMs)) continue;
       if (rec.enforce === 'guard' && event.channel !== 'before-tool') continue;
-      const trigger = rec.triggers.find((t) => triggerHit(t, event, ctx));
+      const trigger = rec.triggers.find((t, ti) => triggerHit(t, event, ctx, rid, ti));
       if (!trigger) continue;
       if (!inScope(rec, event)) continue;
       if (!gateOk(rec, event, kn, opts)) continue;
-      if (rec.enforce === 'guard' && rec.unless && test(rec.unless, ctx.args)) continue;
+      if (rec.enforce === 'guard' && rec.unless && test(rec.unless, ctx.args, `knowledge ${rid} unless`)) continue;
       const fire = {
         id: rec.id, record: rec, text: rec.text, enforce: rec.enforce || 'inform', kind: rec.kind || 'rule', channel: event.channel, trigger,
         deny: rec.enforce === 'guard', denyFirst: rec.enforce === 'remind' && rec.deny_first === true && event.channel === 'before-tool',
