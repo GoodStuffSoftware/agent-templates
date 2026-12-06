@@ -1,0 +1,151 @@
+// Main-checkout guard (0.31.94): a session or subagent meant to run in its own worktree that sits in the shared main
+// checkout may not edit tracked files or commit / switch HEAD there; reads, untracked files, linked worktrees and sessions
+// never meant to be isolated pass. Cases: (a) desktop fallback, (b) isolation "worktree" spawn that landed in the parent's
+// tree, (c) a deliberate start in the main checkout.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { makeFixture, runHook, decisionOf, readJsonl } from './helpers.mjs';
+import { WORKTREE_MARKER } from '../hooks/lib/writer-brief.mjs';
+import { gitMutation, repoOf } from '../hooks/lib/main-checkout-guard.mjs';
+
+const SID = 'lead-mcg-1';
+const HOOK = 'hooks/main-checkout-guard.mjs';
+const git = (cwd, ...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd, windowsHide: true, encoding: 'utf8' });
+
+// A real repo with one tracked file; `worktree` adds a linked worktree under .claude/worktrees.
+function repo(fx) {
+  const d = join(fx.dir, 'repo');
+  mkdirSync(d, { recursive: true });
+  git(d, 'init', '-q');
+  writeFileSync(join(d, 'tracked.txt'), 'a\n');
+  git(d, 'add', 'tracked.txt');
+  git(d, 'commit', '-q', '-m', 'init');
+  const wt = join(d, '.claude', 'worktrees', 'w1');
+  git(d, 'worktree', 'add', '-q', wt, '-b', 'w1');
+  return { main: d, wt };
+}
+
+const user = (text) => JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } });
+const note = (text) => JSON.stringify({ type: 'system', content: text });
+
+// Lead transcript: <project>/<session>.jsonl. Subagent transcript: <project>/<session>/subagents/agent-<id>.jsonl.
+function leadTranscript(fx, lines) {
+  const proj = join(fx.dir, 'projects', 'p');
+  mkdirSync(proj, { recursive: true });
+  const f = join(proj, `${SID}.jsonl`);
+  writeFileSync(f, lines.join('\n') + '\n');
+  return f;
+}
+function helperTranscript(fx, brief, id) {
+  const proj = join(fx.dir, 'projects', 'p');
+  const sub = join(proj, SID, 'subagents');
+  mkdirSync(sub, { recursive: true });
+  writeFileSync(join(sub, `agent-${id}.jsonl`), user(brief) + '\n');
+  return join(proj, `${SID}.jsonl`);
+}
+
+function call(fx, payload, env = {}) {
+  const res = runHook(HOOK, { session_id: SID, ...payload }, { env });
+  return { res, d: decisionOf(res.json), reason: res.json?.hookSpecificOutput?.permissionDecisionReason || '' };
+}
+
+test('unit: gitMutation names mutating verbs and the -C target, ignores reads', () => {
+  assert.equal(gitMutation('git status', '/x'), null);
+  assert.equal(gitMutation('git worktree add ../w -b b', '/x'), null);
+  assert.equal(gitMutation('git commit -m "m"', '/x').verb, 'commit');
+  assert.equal(gitMutation('git switch -c b', '/x').verb, 'switch');
+  assert.equal(gitMutation('git -C sub checkout main', '/x').dir.replace(/\\/g, '/').endsWith('/x/sub'), true);
+});
+
+test('unit: repoOf tells a main checkout from a linked worktree', () => {
+  const fx = makeFixture();
+  try {
+    const { main, wt } = repo(fx);
+    assert.equal(repoOf(main).main, true);
+    assert.equal(repoOf(wt).main, false);
+    assert.equal(repoOf(join(fx.dir, 'nowhere')), null);
+  } finally { fx.cleanup(); }
+});
+
+test('(b) a worktree-isolated subagent in the main checkout is denied a tracked edit, with one recovery line', () => {
+  const fx = makeFixture();
+  try {
+    const { main } = repo(fx);
+    const tp = helperTranscript(fx, `do it\n\n${WORKTREE_MARKER} Commands already run in your worktree.`, 'a1');
+    const r = call(fx, { agent_id: 'a1', agent_type: 'x', transcript_path: tp, cwd: main, tool_name: 'Edit', tool_input: { file_path: join(main, 'tracked.txt'), old_string: 'a', new_string: 'b' } });
+    assert.equal(r.d, 'deny');
+    assert.match(r.reason, /git worktree add/);
+    assert.match(r.reason, /EnterWorktree/);
+    assert.equal(r.reason.includes('\n'), false);
+    assert.equal(readJsonl(join(fx.stateDir, 'telemetry', 'denials.jsonl')).some((x) => x.guard === 'main-checkout'), true);
+  } finally { fx.cleanup(); }
+});
+
+test('(b) the same subagent is denied git commit and git switch in the main checkout, but git status and git worktree add pass', () => {
+  const fx = makeFixture();
+  try {
+    const { main } = repo(fx);
+    const tp = helperTranscript(fx, `x ${WORKTREE_MARKER}`, 'a2');
+    const base = { agent_id: 'a2', agent_type: 'x', transcript_path: tp, cwd: main, tool_name: 'Bash' };
+    assert.equal(call(fx, { ...base, tool_input: { command: 'git commit -am m' } }).d, 'deny');
+    assert.equal(call(fx, { ...base, tool_input: { command: 'git switch -c other' } }).d, 'deny');
+    assert.equal(call(fx, { ...base, tool_input: { command: 'git status' } }).d, null);
+    assert.equal(call(fx, { ...base, tool_input: { command: 'git worktree add .claude/worktrees/mine -b mine' } }).d, null);
+    assert.equal(call(fx, { ...base, tool_input: { command: `git -C ${join(main, '.claude', 'worktrees', 'w1')} commit -am m` } }).d, null);
+  } finally { fx.cleanup(); }
+});
+
+test('(b) reads, untracked files and a linked worktree are allowed', () => {
+  const fx = makeFixture();
+  try {
+    const { main, wt } = repo(fx);
+    const tp = helperTranscript(fx, `x ${WORKTREE_MARKER}`, 'a3');
+    const base = { agent_id: 'a3', agent_type: 'x', transcript_path: tp };
+    assert.equal(call(fx, { ...base, cwd: main, tool_name: 'Read', tool_input: { file_path: join(main, 'tracked.txt') } }).d, null);
+    assert.equal(call(fx, { ...base, cwd: main, tool_name: 'Write', tool_input: { file_path: join(main, 'new-handoff.md'), content: 'x' } }).d, null);
+    assert.equal(call(fx, { ...base, cwd: wt, tool_name: 'Edit', tool_input: { file_path: join(wt, 'tracked.txt'), old_string: 'a', new_string: 'b' } }).d, null);
+    assert.equal(call(fx, { ...base, cwd: wt, tool_name: 'Bash', tool_input: { command: 'git commit -am m' } }).d, null);
+  } finally { fx.cleanup(); }
+});
+
+test('(a) a desktop session whose transcript shows the fallback notice is denied; one without the notice (c) is not', () => {
+  const fx = makeFixture();
+  try {
+    const { main } = repo(fx);
+    const edit = { cwd: main, tool_name: 'Edit', tool_input: { file_path: join(main, 'tracked.txt'), old_string: 'a', new_string: 'b' } };
+    const withNote = leadTranscript(fx, [note('Could not set up the worktree for this session; it started in the project folder on the live branch.'), user('hello')]);
+    assert.equal(call(fx, { ...edit, transcript_path: withNote }).d, 'deny');
+    assert.equal(call(fx, { ...edit, transcript_path: withNote, tool_name: 'Bash', tool_input: { command: 'git reset --hard' } }).d, 'deny');
+    const plain = leadTranscript(fx, [user('hello')]);
+    assert.equal(call(fx, { ...edit, transcript_path: plain }).d, null);
+  } finally { fx.cleanup(); }
+});
+
+test('(c) a session deliberately in the main checkout keeps working: lead, no marker, even when the user message talks about the notice', () => {
+  const fx = makeFixture();
+  try {
+    const { main } = repo(fx);
+    const tp = leadTranscript(fx, [user('Could not set up the worktree; started in the project folder on the live branch. Please edit tracked.txt.')]);
+    const base = { transcript_path: tp, cwd: main };
+    assert.equal(call(fx, { ...base, tool_name: 'Edit', tool_input: { file_path: join(main, 'tracked.txt'), old_string: 'a', new_string: 'b' } }).d, null);
+    assert.equal(call(fx, { ...base, tool_name: 'Bash', tool_input: { command: 'git commit -am m' } }).d, null);
+    assert.equal(call(fx, { ...base, tool_name: 'Read', tool_input: { file_path: join(main, 'tracked.txt') } }).d, null);
+    const sub = helperTranscript(fx, 'plain brief, no isolation', 'c1');
+    assert.equal(call(fx, { agent_id: 'c1', agent_type: 'x', transcript_path: sub, cwd: main, tool_name: 'Bash', tool_input: { command: 'git commit -am m' } }).d, null);
+  } finally { fx.cleanup(); }
+});
+
+test('main_checkout_guard off lets the deny through', () => {
+  const fx = makeFixture();
+  try {
+    const { main } = repo(fx);
+    const tp = helperTranscript(fx, `x ${WORKTREE_MARKER}`, 'a4');
+    const p = { agent_id: 'a4', agent_type: 'x', transcript_path: tp, cwd: main, tool_name: 'Bash', tool_input: { command: 'git commit -am m' } };
+    assert.equal(call(fx, p).d, 'deny');
+    assert.equal(call(fx, p, { CLAUDE_PLUGIN_OPTION_MAIN_CHECKOUT_GUARD: 'false' }).d, null);
+  } finally { fx.cleanup(); }
+});
