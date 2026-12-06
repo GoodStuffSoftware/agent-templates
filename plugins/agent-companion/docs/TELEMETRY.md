@@ -776,6 +776,21 @@ Written by `hooks/standing-rules.mjs` at a session start whose rule block did no
 | `delivered` | number | characters that fit |
 | `dropped` | string[] | ids of the rules that did not reach the session |
 
+### `regex-timeouts.jsonl` — a time-limited pattern hit its cap (0.31.93)
+
+Written by `hooks/lib/regex-safety.mjs` (shared `appendLog`, append-only, a failed write is ignored) when a standing rule's `when` or `after.when`, or a knowledge record's trigger, `unless` or `after.unless`, is time-limited (it compiles but failed the slow-input trial) and one evaluation either ran past the per-call cap or found the per-hook budget already spent. That evaluation counts as no match. A safe pattern never writes a row.
+
+| field | type | meaning |
+|---|---|---|
+| `v` | number | schema version |
+| `ts` | ISO 8601 string | when |
+| `where` | string | the field, `rule <id> when` or `knowledge <id>` |
+| `pattern_chars` | number | length of the pattern source |
+| `pattern_sha1` | string | first 10 hex chars of the source's SHA-1 (the pattern itself is not logged) |
+| `input_chars` | number | length of the text it was run on |
+| `reason` | string | `timeout` (the 50 ms per-call cap) or `budget` (the 1 s per-hook budget was spent, so it did not run) |
+| `ms` | number | time spent on this evaluation; 0 for `budget` |
+
 ### `standing-rules-fires.jsonl` — every standing rule injected (0.31.93)
 
 Written by `hooks/standing-rules.mjs` (session-start, user-prompt) and the spawn guard (`hooks/lib/sg-finish.mjs`), one row per rule laid out for injection, same shape as `knowledge-fires.jsonl`. Append-only, nothing read, a failed write is ignored. A rule refused as invalid is never matched and writes nothing; a turn that injects nothing writes nothing. There is no rotation (the knowledge fire log has none either). Off: option `standing_rules_fire_log` (default on).

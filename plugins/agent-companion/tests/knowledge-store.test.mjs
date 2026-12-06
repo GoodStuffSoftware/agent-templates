@@ -5,7 +5,7 @@ import { dirname } from 'node:path';
 import { makeFixture } from './helpers.mjs';
 import {
   validateRecord, loadKnowledge, editKnowledge, knowledgePath, upsertInto, supersedeIn, retireIn, restoreIn, similarity, findOverlaps,
-  supersededLegacyIds, isLive, KnowledgeError, TEXT_MAX, REGEX_MAX,
+  supersededLegacyIds, isLive, KnowledgeError, TEXT_MAX,
 } from '../hooks/lib/knowledge-store.mjs';
 process.env.AGENT_COMPANION_KNOWLEDGE_BUILTINS = 'off'; // these tests expect an empty store: leave the built-in records out (loadKnowledge reads this at call time)
 
@@ -26,7 +26,7 @@ test('validateRecord: defaults, errors and limits; never throws', () => {
     { id: 'a', text: 'x', kind: 'nope' }, { id: 'a', text: 'x', enforce: 'nope' }, { id: 'a', text: 'x', status: 'nope' },
     { id: 'a', text: 'x', scope: { level: 'project' } }, { id: 'a', text: 'x', scope: { level: 'role' } }, { id: 'a', text: 'x', triggers: 'x' },
     { id: 'a', text: 'x', triggers: [{ on: 'prompt' }] }, { id: 'a', text: 'x', triggers: [{ on: 'prompt', match: '(' }] },
-    { id: 'a', text: 'x', triggers: [{ on: 'prompt', match: 'a'.repeat(REGEX_MAX + 1) }] }, { id: 'a', text: 'x', triggers: [{ on: 'before-tool' }] },
+    { id: 'a', text: 'x', triggers: [{ on: 'before-tool' }] },
     { id: 'a', text: 'x', enforce: 'guard', triggers: [{ on: 'prompt', match: 'x' }] }, { id: 'a', text: 'x', unless: '(' },
     { id: 'a', text: 'x', valid_from: 'yesterday' }, { id: 'a', text: 'x', source: { by: 'nobody' } }, { id: 'a', text: 'x', examples: 'x' }]) {
     const v = validateRecord(bad);

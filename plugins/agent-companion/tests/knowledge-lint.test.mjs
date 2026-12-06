@@ -110,51 +110,59 @@ test('--json output carries the findings array', withFx(async () => {
   assert.equal(JSON.parse(r.out).findings[0].kind, 'invalid-regex');
 }));
 
-// ---- refusal is never silent (0.31.93) -------------------------------------------------------------------------
+// ---- a pattern never stops a record (0.31.93) ------------------------------------------------------------------
 
-const altRegex = () => `(${Array.from({ length: 100 }, (_, i) => `word${i}`).join('|')})`; // ~700 chars, an ordinary alternation
-const redos = () => rec({ id: 'redos-rec', triggers: [{ on: 'before-tool', tool: 'Bash', args: '(a+)+$' }] });
+const altRegex = (n = 100) => `(${Array.from({ length: n }, (_, i) => `word${i}`).join('|')})`; // an ordinary alternation
+const slowRec = () => rec({ id: 'slow-rec', triggers: [{ on: 'before-tool', tool: 'Bash', args: '(a+)+$' }] });
+const badRec = (id = 'bad-re') => rec({ id, triggers: [{ on: 'before-tool', tool: 'Bash', args: '(' }] });
 
-test('a ~700-char alternation trigger is accepted by the record validator and loads', withFx(async () => {
-  seed([rec({ triggers: [{ on: 'before-tool', tool: 'Bash', args: altRegex() }] })]);
+test('a ~700-char and a 6000-char alternation trigger load with no length limit', withFx(async () => {
   assert.ok(altRegex().length > 650);
+  assert.ok(altRegex(800).length > 6000);
+  seed([rec({ id: 'mid', triggers: [{ on: 'before-tool', tool: 'Bash', args: altRegex() }] }), rec({ id: 'big', text: 'Pin every dependency version in the lockfile before a release is cut.', triggers: [{ on: 'before-tool', tool: 'Bash', args: altRegex(800) }] })]);
   assert.equal(loadKnowledge({ force: true }).dropped.length, 0);
-  assert.deepEqual(lintRecords(), []);
+  assert.deepEqual(lintRecords().filter((x) => x.severity === 'error'), []);
 }));
 
-test('list and show name why a record is off, with a reason for each refusal kind', withFx(async () => {
-  seed([redos(), rec({ id: 'too-long', triggers: [{ on: 'before-tool', tool: 'Bash', args: 'a'.repeat(4001) }] }), rec({ id: 'bad-re', triggers: [{ on: 'before-tool', tool: 'Bash', args: '(' }] }), rec({ id: 'retired-bad', status: 'retired', triggers: [{ on: 'before-tool', tool: 'Bash', args: '(' }] }), rec({ id: 'good' })]);
+test('list and show: a non-compiling pattern is off with its reason; a slow one is on with a time-limited marker', withFx(async () => {
+  seed([slowRec(), badRec(), rec({ id: 'retired-bad', status: 'retired', triggers: [{ on: 'before-tool', tool: 'Bash', args: '(' }] }), rec({ id: 'good' })]);
   const list = await cli('list');
-  assert.match(list.out, /redos-rec  off \(invalid: triggers\[0\]\.args risks catastrophic backtracking/);
-  assert.match(list.out, /too-long  off \(invalid: triggers\[0\]\.args is 4001 chars, max 4000/);
   assert.match(list.out, /bad-re  off \(invalid: triggers\[0\]\.args does not compile/);
+  assert.match(list.out, /^slow-rec .*\[time-limited\]/m);
+  assert.doesNotMatch(list.out, /slow-rec  off/);
   assert.doesNotMatch(list.out, /retired-bad  off/, 'a retired record is not news');
   assert.match(list.out, /^good /m, 'the other records still load');
-  const show = await cli('show', 'redos-rec');
+  const show = await cli('show', 'bad-re');
   assert.equal(show.code, 0);
-  assert.match(show.out, /redos-rec  off \(invalid: triggers\[0\]\.args risks catastrophic backtracking/);
+  assert.match(show.out, /bad-re  off \(invalid: triggers\[0\]\.args does not compile/);
+  assert.match((await cli('show', 'slow-rec')).out, /time-limited: triggers\[0\]\.args/);
 }));
 
-test('lint lists every refused record and exits 1 (backtracking, too long, and a duplicate id the loader drops)', withFx(async () => {
-  seed([redos(), rec({ id: 'too-long', triggers: [{ on: 'before-tool', tool: 'Bash', args: 'a'.repeat(4001) }] }), rec({ id: 'dup' }), rec({ id: 'dup', text: `${TEXT} Again.` })]);
-  const f = lintRecords().filter((x) => x.severity === 'error');
-  assert.deepEqual(f.map((x) => `${x.kind}:${x.ids[0]}`).sort(), ['invalid-regex:redos-rec', 'invalid-regex:too-long', 'invalid:dup']);
+test('lint: a non-compiling pattern and a duplicate id fail (exit 1); a slow pattern is only a warning', withFx(async () => {
+  seed([slowRec(), badRec(), rec({ id: 'dup' }), rec({ id: 'dup', text: `${TEXT} Again.` })]);
+  const f = lintRecords();
+  assert.deepEqual(f.filter((x) => x.severity === 'error').map((x) => `${x.kind}:${x.ids[0]}`).sort(), ['invalid-regex:bad-re', 'invalid:dup']);
+  assert.deepEqual(f.filter((x) => x.kind === 'time-limited').map((x) => `${x.severity}:${x.ids[0]}`), ['warn:slow-rec']);
   const r = await cli('lint');
   assert.equal(r.code, 1);
-  assert.match(r.out, /redos-rec.*catastrophic backtracking/);
+  assert.match(r.out, /bad-re.*does not compile/);
+  seed([slowRec()]);
+  const w = await cli('lint');
+  assert.equal(w.code, 0, 'a time-limited pattern does not fail lint');
+  assert.match(w.out, /time-limited/);
 }));
 
-test('overlay path: an after.unless that fails the check drops the record with the reason', withFx(async () => {
-  seed([rec({ id: 'ov-rec', after: { unless: '(a+)+$' } })]);
+test('overlay path: an after.unless that does not compile drops the record with the reason', withFx(async () => {
+  seed([rec({ id: 'ov-rec', after: { unless: '(' } })]);
   const d = loadKnowledge({ force: true }).dropped.find((x) => x.id === 'ov-rec');
   assert.ok(d && d.configuredOn);
-  assert.match(d.errors[0], /^after\.unless risks catastrophic backtracking/);
+  assert.match(d.errors[0], /^after\.unless does not compile/);
 }));
 
 test('session-start notice names a refused knowledge record for the main session only, and is silent when all is valid', withFx(async (fx) => {
   const start = (extra = {}) => runHook('hooks/standing-rules.mjs', { session_id: 'sess-kn', cwd: fx.dir, ...extra }, { args: ['--event', 'session-start'] });
   const ctx = (r) => r.json?.hookSpecificOutput?.additionalContext || '';
-  seed([redos()]);
+  seed([badRec()]);
   assert.match(ctx(start()), /agent-companion: 1 knowledge record switched on in the config is off because validation refused it\. Run .*knowledge\.mjs lint/);
   assert.doesNotMatch(ctx(start({ agent_id: 'w-1', agent_type: 'worker' })), /validation refused/);
   seed([rec()]);
