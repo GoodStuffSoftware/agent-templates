@@ -127,7 +127,7 @@ export function writeMarkerAtomic(sid, marker) {
   return file;
 }
 
-// Tokens left after a compaction: measured on one machine (250K window, 2026-10-18). Pass postCompact to override.
+// Tokens left after a compaction: measured on one machine (250K window, 2026-10-18). Pass postCompact to use your own.
 export const DEFAULT_POST_COMPACT = 92000;
 
 // The COMPACT advice line. `ctx` is tokens or null; `verified` is true only when the marker was written in this run.
