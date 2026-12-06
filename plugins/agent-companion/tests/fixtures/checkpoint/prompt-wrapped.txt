@@ -1,0 +1,5 @@
+Another Claude session sent a message:
+<cross-session-message from="peer" name="session-sync">
+Switching accounts.
+CHECKPOINT: account switch (session-sync)
+</cross-session-message>
