@@ -150,6 +150,18 @@ test('each converted standing rule is linked by one built-in record; lead-effort
   for (const p of ['QUESTION:', 'BLOCKED:', 'DONE:']) assert.ok(rec('message-to-parent-format').text.includes(p) && rec('coordinator-message-prefixes').text.includes(p), p);
 });
 
+test('cloud-test-lead-handling: an event turn fires it only with a CLOUD-TEST: worker line', () => {
+  const kn = { records: builtinRecords(), gateCheck: () => true };
+  const ids = (ev) => matchKnowledge(ev, kn).fires.map((f) => f.id);
+  const line = `CLOUD-TEST: feat/x ${'c'.repeat(40)} unit`;
+  assert.ok(ids({ channel: 'event-turn', text: `<task-notification>\nDONE: ok\n${line}\n</task-notification>` }).includes('cloud-test-lead-handling'));
+  assert.ok(ids({ channel: 'event-turn', text: line }).includes('cloud-test-lead-handling'));
+  assert.ok(!ids({ channel: 'event-turn', text: '<task-notification>DONE: ok</task-notification>' }).includes('cloud-test-lead-handling'));
+  assert.ok(!ids({ channel: 'event-turn', text: '' }).includes('cloud-test-lead-handling'));
+  assert.ok(!ids({ channel: 'event-turn', text: 'a note about CLOUD-TEST: lines in general' }).includes('cloud-test-lead-handling'));
+  assert.ok(ids({ channel: 'before-tool', tool: 'RemoteTrigger', args: { action: 'run' } }).includes('cloud-test-lead-handling'));
+});
+
 function sessionStartIds(fx, mode) {
   const rules = pathToFileURL(join(HELPER_ROOT, 'hooks', 'lib', 'rules.mjs')).href;
   const script = `import { matchRules } from ${JSON.stringify(rules)}; process.stdout.write(JSON.stringify(matchRules({ scope: 'session-start', sessionId: 'sess-f', assumeChild: true }).map((r) => r.id)));`;

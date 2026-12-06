@@ -362,3 +362,10 @@ test('deny overrides: a deny_first record listed by the cost command is injected
   assert.equal(row.would_deny, false);
   assert.equal(decisionOf(call('gadgetctl 1', s).json), 'deny', 'a guard is never switched');
 }));
+
+test('event-turn: a trigger with a match fires only when the event turn text carries it', withFx((fx) => {
+  const call = (body) => runHook(ADVISORY, { session_id: sid(), cwd: fx.dir, hook_event_name: 'UserPromptSubmit', prompt: body }, { args: ['--event', 'user-prompt'], env: envFor('active') });
+  const wrap = (inner) => `<task-notification>\n<task-id>t1</task-id>\n${inner}\n</task-notification>`;
+  assert.ok(ctxOf(call(wrap('DONE: built it\nCLOUD-TEST: feat/x ' + 'b'.repeat(40) + ' unit'))).includes('EVENT-MATCH-TEXT'));
+  assert.ok(!ctxOf(call(wrap('DONE: built it'))).includes('EVENT-MATCH-TEXT'));
+}, [{ ...base, id: 'on-event-match', text: 'EVENT-MATCH-TEXT', triggers: [{ on: 'event-turn', match: String.raw`(?:^|[\r\n>])[ \t]*CLOUD-TEST:[ \t]+\S+[ \t]+[0-9a-f]{40}\b` }] }]));

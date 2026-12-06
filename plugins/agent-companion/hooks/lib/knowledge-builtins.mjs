@@ -195,12 +195,13 @@ export function builtinRecords() {
       kind: 'rule',
       text: at('A worker line "CLOUD-TEST: <branch> <sha40> [suite]" is a cloud test run: node "@/scripts/cloud-test.mjs" lookup <repo-dir> gives trigger and suite; RemoteTrigger run {"text":"<branch> <sha40>"}; then same script: wait <repo-dir> <branch> <sha40> --suite <name>, in the background (exit 0 pass, 1 fail, 2 timeout). Reply: exit code, summary, "result committed as <oid>; git pull --no-rebase".'),
       scope: LEAD,
-      triggers: [bt('^RemoteTrigger$'), { on: 'event-turn' }],
+      // An event turn fires it only when the turn carries a worker line "CLOUD-TEST: <branch> <sha40>"; a plain event turn does not.
+      triggers: [bt('^RemoteTrigger$'), { on: 'event-turn', match: String.raw`(?:^|[\r\n>])[ \t]*CLOUD-TEST:[ \t]+\S+[ \t]+[0-9a-f]{40}\b` }],
       enforce: 'remind',
       gate: 'cloud-test-runners',
       legacy: 'cloud-test-lead',
       source: SRC,
-      examples: { fire: [tool('RemoteTrigger', { action: 'run' }), { channel: 'event-turn' }], skip: [tool('Bash', { command: 'ls' }), { channel: 'prompt', text: 'hello' }] },
+      examples: { fire: [tool('RemoteTrigger', { action: 'run' }), { channel: 'event-turn', text: `<task-notification>\nDONE: ok\nCLOUD-TEST: feat/x ${'a'.repeat(40)} unit\n</task-notification>` }], skip: [tool('Bash', { command: 'ls' }), { channel: 'prompt', text: 'hello' }, { channel: 'event-turn', text: '<task-notification>DONE: built it</task-notification>' }] },
     },
     {
       id: 'message-to-parent-format',
