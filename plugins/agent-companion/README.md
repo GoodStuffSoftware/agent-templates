@@ -170,6 +170,10 @@ It was built after two observed failures:
 Premium tiers are **capped and audited, never banned**. The failure mode was
 unexamined defaults, not the model itself.
 
+## Session checkpoint (0.31.97)
+
+A main session can offload its durable state (a rewritten `SESSION-STATE.md`, a data record, new decisions and rules routed to the places that already hold them) and leave a verified marker, so a compaction or an account switch does not start cold. Triggered by a `CHECKPOINT: account switch (session-sync)` line, a chapter mark, or by hand; re-injected after compaction. Contract, files and options: [docs/CHECKPOINT.md](docs/CHECKPOINT.md).
+
 ## Worker handoff (0.31.60)
 
 A subagent's context is read from its own transcript on every tool call (subagents only; fails soft). Three lines, each an option with our value as the labelled default (0.31.65): at the **warn line** (`subagent_context_warn_tokens`, 110000) it is told once to keep its handoff file current; at the **handoff line** (`subagent_context_notice_tokens`, 110000 for the lower rungs; `subagent_context_notice_high_tokens`, 130000 for `ac-sonnet-high` and `ac-sonnet-xhigh`; `subagent_context_notice_opus_tokens`, 120000 for the `ac-opus-*` rungs) it gets the handoff notice, repeated every +15000 (`subagent_context_notice_repeat_tokens`): finish the step, commit and push, write `<task>-handoff.md` (under about 4,000 chars, files and line ranges instead of pasted code, the exact next step), end with `DONE: partial, handoff at <path>`; and at the hard stop (below) the deny. Where the warn line equals the handoff line (the lower rungs) only the handoff notice fires.

@@ -2,13 +2,16 @@
 // scripts/install-compact-instructions.mjs manages in a CLAUDE.md, plus the
 // pure edit functions (no I/O, safe to import from tests).
 //
-// Why a CLAUDE.md block and not a PreCompact hook: per the hooks reference a
-// PreCompact hook can only block compaction (exit 2 / decision "block"); its
-// systemMessage and continue are discarded and it cannot add instructions to
-// the summary. The documented way to steer what compaction keeps is a
-// "# Compact instructions" section in CLAUDE.md (and `/compact <focus>` for a
-// manual compaction). Every line here is paid at every session start, so it
-// stays short.
+// Why a CLAUDE.md block here, as well as the checkpoint's PreCompact hook:
+// per the current hooks reference a PreCompact hook's plain stdout DOES become
+// instructions for the compaction summary (exit 2 or decision "block" blocks
+// the compaction; systemMessage and continue are discarded). The plugin's
+// checkpoint hook uses that for one pointer line, only when a session
+// checkpoint exists (see docs/CHECKPOINT.md). This block is the standing,
+// session-independent complement: a "# Compact instructions" section in
+// CLAUDE.md (and `/compact <focus>` for a manual compaction) steers what
+// compaction keeps for every session. Every line here is paid at every
+// session start, so it stays short.
 //
 // Byte-identical round trip: the opening marker records how many line
 // endings withBlock() put in front of the block (sep=0|1|2) and whether the

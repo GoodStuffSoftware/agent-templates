@@ -371,6 +371,13 @@ Optional — `version_notice` already works without it, just one
 
 ### Optional: re-inject saved state after compaction (ask first)
 
+Since 0.31.97 the plugin itself re-injects a session's checkpoint state
+after compaction (see `docs/CHECKPOINT.md`), so this shim is only for sessions
+that never checkpoint (they write `SESSION-STATE.md` or `HANDOFF.md` by hand).
+Installing both would inject state twice: say so when offering it. The shim
+now finds the scratchpad by session id (the checkpoint marker, then
+`<tmp>/claude/*/<session_id>/scratchpad`), not from the working directory.
+
 Not installed by default. OFFER it and run it only after the operator says
 yes. It adds a user-level SessionStart hook (matcher `compact`) that, after a
 compaction, re-injects the first non-empty file of: the session scratchpad's
@@ -398,8 +405,9 @@ node "$AC/scripts/install-reinject-hook.mjs" --uninstall  # removes it again
 ### Optional: steer what compaction keeps (ask first; pairs with the re-inject hook)
 
 The re-inject hook restores state AFTER compaction; this steers the summary
-itself. A PreCompact hook cannot do that (it can only block compaction), so
-the documented mechanism is a `# Compact instructions` section in CLAUDE.md.
+itself. A PreCompact hook's stdout does feed the summary instructions (the
+plugin uses it for one checkpoint pointer line), but only per session; the
+standing mechanism is a `# Compact instructions` section in CLAUDE.md.
 Not installed by default: run `--print`, SHOW the operator the exact block
 (4 body lines, paid at every session start), and run the installer only
 after a yes. Default target is the user-level `~/.claude/CLAUDE.md`, and
