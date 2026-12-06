@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { openKnowledge, matchKnowledge, renderInjection, denyText } from '../../hooks/lib/knowledge-match.mjs';
 import {
-  loadKnowledge, editKnowledge, upsertInto, supersedeIn, retireIn, restoreIn, similarity, sharesFamily, CHANNELS, LIVE_STATUSES, OVERLAP_THRESHOLD,
+  loadKnowledge, editKnowledge, upsertInto, supersedeIn, retireIn, restoreIn, similarity, sharesFamily, limitedFields, CHANNELS, LIVE_STATUSES, OVERLAP_THRESHOLD,
 } from '../../hooks/lib/knowledge-store.mjs';
 import { memoryRoot, loadOrBuildIndex, search, breadcrumb, displayText } from '../../hooks/lib/memory-index.mjs';
 import { dataDir } from '../../hooks/lib/context.mjs';
@@ -53,7 +53,7 @@ export const scopeSummary = (rec) => {
 };
 // One line per record for list/match output.
 export function fmtRecord(rec, width = 90) {
-  return `${rec.id}  [${rec.status || 'active'}/${rec.enforce || 'inform'}]  ${scopeSummary(rec)}  <${triggerSummary(rec)}>  ${clip(rec.text, width)}`;
+  return `${rec.id}  [${rec.status || 'active'}/${rec.enforce || 'inform'}]  ${scopeSummary(rec)}  <${triggerSummary(rec)}>  ${clip(rec.text, width)}${limitedFields(rec).length ? '  [time-limited]' : ''}`;
 }
 const str = (v) => (typeof v === 'string' ? v : undefined);
 
@@ -70,6 +70,7 @@ const list = {
     if (str(flags.scope)) recs = recs.filter((r) => r.scope?.level === flags.scope);
     if (json) { out(JSON.stringify({ path: kn.path, records: recs, dropped: kn.dropped }, null, 2)); return 0; }
     for (const r of recs) out(fmtRecord(r));
+    for (const d of kn.dropped) if (d.configuredOn) out(`${d.id}  off (invalid: ${d.errors.join('; ')})`);
     out(`${recs.length} record${recs.length === 1 ? '' : 's'}${kn.dropped.length ? `, ${kn.dropped.length} invalid and ignored (${kn.dropped.map((d) => d.id).join(', ')})` : ''}`);
     return 0;
   },
@@ -79,7 +80,14 @@ const show = {
   name: 'show', summary: 'one record in full', usage: 'show <id> [--json]', booleans: [],
   run({ args, json, out, err }) {
     if (!args[0]) { err('show needs a record id'); return 1; }
-    const rec = loadKnowledge().records.find((r) => r.id === args[0]);
+    const kn = loadKnowledge();
+    const rec = kn.records.find((r) => r.id === args[0]);
+    const bad = !rec && kn.dropped.find((d) => d.id === args[0]);
+    if (bad) {
+      if (json) { out(JSON.stringify({ id: bad.id, off: true, invalid: bad.errors }, null, 2)); return 0; }
+      out(`${bad.id}  off (invalid: ${bad.errors.join('; ')})`);
+      return 0;
+    }
     if (!rec) { err(`no record "${args[0]}"`); return 1; }
     if (json) { out(JSON.stringify(rec, null, 2)); return 0; }
     out(`${rec.id}  [${rec.status}/${rec.enforce}]  ${rec.kind}${rec.builtin ? '  (built-in)' : ''}`);
@@ -88,6 +96,8 @@ const show = {
     out(`text:     ${rec.text}`);
     for (const k of ['unless', 'repeat', 'deny_first', 'gate', 'legacy', 'activeFrom', 'supersedes', 'superseded_by', 'valid_from', 'valid_to']) if (rec[k] !== undefined) out(`${`${k}:`.padEnd(10)}${typeof rec[k] === 'string' ? rec[k] : JSON.stringify(rec[k])}`);
     if (rec.source) out(`source:   ${JSON.stringify(rec.source)}`);
+    const lim = limitedFields(rec);
+    if (lim.length) out(`time-limited: ${lim.join(', ')} (on; slow on adversarial input, so each match is capped and a timeout counts as no match)`);
     return 0;
   },
 };
@@ -122,7 +132,7 @@ const testCmd = {
     };
     if (json) { out(JSON.stringify(result, null, 2)); return 0; }
     if (!fires.length && !shadow.length) { out(`nothing fires on ${channel}${tool ? ` ${tool}` : ''}`); return 0; }
-    for (const f of fires) out(`FIRES  ${f.id}  [${f.enforce}${f.deny ? ', deny' : ''}${f.denyFirst ? ', deny-first' : ''}]  ${f.chars} chars`);
+    for (const f of fires) out(`FIRES  ${f.id}  [${f.enforce}${f.deny ? ', deny' : ''}${f.denyFirst ? ', deny-first' : ''}${limitedFields(f.record).length ? ', time-limited' : ''}]  ${f.chars} chars`);
     for (const f of shadow) out(`SHADOW ${f.id}  [${f.enforce}]  (logged only, never delivered)`);
     if (result.deny) out(`--- deny reason ---\n${result.deny}`);
     if (result.inject) out(`--- injected text ---\n${result.inject}`);

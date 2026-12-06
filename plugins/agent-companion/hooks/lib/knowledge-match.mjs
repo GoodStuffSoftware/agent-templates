@@ -3,11 +3,13 @@
 // this event, and what do they say". It never reads the file, never writes, never throws into a hook:
 //   const kn = await openKnowledge();               // loadKnowledge() + the gate checker, only when a record has a gate
 //   const { fires, shadow } = matchKnowledge(event, kn);
-// Regexes are compiled once per process (cache keyed by source); a source over REGEX_MAX chars, or one that does not
-// compile, is skipped (the trigger never matches), never thrown.
+// Regexes are compiled once per process (cache keyed by source, regex-safety.mjs); a source that does not compile is
+// skipped (the trigger never matches), never thrown. There is no length limit, and a slow pattern still runs, under a
+// vm timeout and a per-hook budget (regex-safety.mjs).
 
 import { rolloutActive } from './context.mjs';
-import { loadKnowledge, REGEX_MAX, CHANNELS } from './knowledge-store.mjs';
+import { loadKnowledge, CHANNELS } from './knowledge-store.mjs';
+import { compileSource, regexTest } from './regex-safety.mjs';
 
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 
@@ -32,18 +34,13 @@ export async function openKnowledge({ force = false, builtins } = {}) {
 
 // ---- regex cache ------------------------------------------------------------------
 
-const _re = new Map();
-// Compile `src` once (case-insensitive). null when absent, too long, or invalid.
+// Compile `src` once (case-insensitive). null when absent or invalid.
 export function compileRegex(src) {
   if (typeof src !== 'string' || !src) return null;
-  if (_re.has(src)) return _re.get(src);
-  let re = null;
-  if (src.length <= REGEX_MAX) { try { re = new RegExp(src, 'i'); } catch { re = null; } }
-  if (_re.size > 4000) _re.clear();
-  _re.set(src, re);
-  return re;
+  return compileSource(src);
 }
-const test = (src, s) => { const re = compileRegex(src); return !!re && re.test(s); };
+// `where` is passed explicitly (record id and field) so the telemetry row is exact on every path.
+const test = (src, s, where) => typeof src === 'string' && !!src && regexTest(src, s, where);
 
 // ---- canonical one-line args ----------------------------------------------------------
 
@@ -158,18 +155,19 @@ function inWindow(rec, nowMs) {
 
 // ---- triggers --------------------------------------------------------------------------
 
-function triggerHit(t, ev, ctx) {
+function triggerHit(t, ev, ctx, rid = '', ti = 0) {
+  const w = (f) => `knowledge ${rid} triggers[${ti}].${f}`;
   if (!isObj(t) || t.on !== ev.channel) return false;
   switch (t.on) {
     case 'session-start': case 'event-turn': case 'frustration': return true;
-    case 'prompt': return test(t.match, ctx.text);
+    case 'prompt': return test(t.match, ctx.text, w('match'));
     case 'spawn':
       if (Array.isArray(t.roles) && t.roles.length && !eventRoles(ev).some((r) => t.roles.includes(r))) return false;
-      return t.match === undefined || t.match === null || t.match === '' ? true : test(t.match, ctx.text);
+      return t.match === undefined || t.match === null || t.match === '' ? true : test(t.match, ctx.text, w('match'));
     case 'before-tool': case 'after-tool':
-      if (!test(t.tool, ctx.tool)) return false;
-      if (t.args && !test(t.args, ctx.args)) return false;
-      if (t.on === 'after-tool' && t.result && !test(t.result, ctx.result)) return false;
+      if (!test(t.tool, ctx.tool, w('tool'))) return false;
+      if (t.args && !test(t.args, ctx.args, w('args'))) return false;
+      if (t.on === 'after-tool' && t.result && !test(t.result, ctx.result, w('result'))) return false;
       return true;
     default: return false;
   }
@@ -210,15 +208,16 @@ export function matchKnowledge(event, kn, opts = {}) {
       if (!isObj(base) || !Array.isArray(base.triggers) || !base.triggers.length) continue;
       const rec = effectiveRecord(base, opts.now);
       if (!rec) continue;
+      const rid = String(rec.id || '');
       const status = rec.status || 'active';
       if (status !== 'active' && status !== 'shadow') continue;
       if (!inWindow(rec, nowMs)) continue;
       if (rec.enforce === 'guard' && event.channel !== 'before-tool') continue;
-      const trigger = rec.triggers.find((t) => triggerHit(t, event, ctx));
+      const trigger = rec.triggers.find((t, ti) => triggerHit(t, event, ctx, rid, ti));
       if (!trigger) continue;
       if (!inScope(rec, event)) continue;
       if (!gateOk(rec, event, kn, opts)) continue;
-      if (rec.enforce === 'guard' && rec.unless && test(rec.unless, ctx.args)) continue;
+      if (rec.enforce === 'guard' && rec.unless && test(rec.unless, ctx.args, `knowledge ${rid} unless`)) continue;
       const fire = {
         id: rec.id, record: rec, text: rec.text, enforce: rec.enforce || 'inform', kind: rec.kind || 'rule', channel: event.channel, trigger,
         deny: rec.enforce === 'guard', denyFirst: rec.enforce === 'remind' && rec.deny_first === true && event.channel === 'before-tool',

@@ -128,8 +128,7 @@ then retry).
 
 A malformed file never breaks a turn: bad JSON, an unknown scope, a missing
 directive, an uncompilable regex — each entry is dropped and the rest still
-work. Regexes longer than 400 characters are skipped rather than run, because
-the hook that evaluates them has a five-second timeout.
+work. A pattern never stops a rule: there is no length limit on a `when` or `after.when`, and a slow one is not refused. Only a `when` that does not compile keeps the rule off (it says why), and `rules.mjs add` and `enable` refuse to save one, naming the field. A pattern that compiles but is slow on adversarial input (such as `(a+)+$`, on short or on long input) stays on and is marked time-limited. It is classified lazily, only when about to be evaluated: a static check clears most patterns, the rest get a trial whose verdict is cached once per machine. Each match then runs under a 50 ms cap and a 1 s evaluation-only budget per hook run, a timeout counts as no match and writes a row to `telemetry/regex-timeouts.jsonl`. `rules.mjs list`, `show` and `test` print `off (invalid: ...)` for a hand-edited non-compiling pattern and `[time-limited]` for a slow one; `rules.mjs lint` lists the first as a failure (exit 1) and the second as a warning, and session start tells the main session in one line about the first; the same covers an `after.when` overlay and knowledge records.
 
 ## Scheduling a rule or a routing row (`activeFrom`, 0.31.7)
 

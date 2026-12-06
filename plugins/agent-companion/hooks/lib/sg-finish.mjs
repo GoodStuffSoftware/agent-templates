@@ -8,7 +8,7 @@ import {
   appendLog, deny, opt, pluginName, readJson, recordDenial, routeLayerTag, rungFor, stateFile,
   unknownTypeHint, writeJsonAtomic,
 } from './context.mjs';
-import { matchRules, renderRules, gateSatisfied } from './rules.mjs';
+import { matchRules, renderRules, gateSatisfied, logRuleFires } from './rules.mjs';
 import { knowledgeSpawn } from './knowledge-hook.mjs';
 import { buildScopeClause } from './scope-rule.mjs';
 import { buildWriterClause, buildWorktreeClause } from './writer-brief.mjs';
@@ -107,7 +107,9 @@ export async function finishSpawn({
           ? brief.replace(new RegExp(`(\\bTYPE\\b[^\\n]{0,12}?)\\b${declaredTypeRaw}\\b`, 'i'), (_m, pre) => pre + declaredType)
           : brief;
         const hits = matchRules({ scope: 'spawn', text: ruleText, sessionId: sid });
-        suffix += renderRules(hits, { maxChars: opt('standing_rules_max_chars', 3000) }) || '';
+        const ruleCap = opt('standing_rules_max_chars', 3000);
+        suffix += renderRules(hits, { maxChars: ruleCap }) || '';
+        logRuleFires({ rules: hits, scope: 'spawn', cap: ruleCap, sessionId: sid, agentId: p?.agent_id });
       }
     } catch { /* fail open */ }
 

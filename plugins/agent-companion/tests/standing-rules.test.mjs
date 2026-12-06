@@ -136,16 +136,17 @@ test('an uncompilable when regex disables the rule instead of throwing', () => {
   }
 });
 
-test('an over-length when source (>400 chars) also disables the rule', () => {
+test('an over-length when source (>4000 chars) no longer disables the rule: there is no length limit', () => {
   const { cleanup } = makeFixture();
   try {
     writeFileSync(rulesPath(), JSON.stringify([
-      { id: 'pathological-rule', scope: 'user-prompt', when: `a${'?'.repeat(410)}`, then: 'unreachable' },
+      { id: 'pathological-rule', scope: 'user-prompt', when: 'a'.repeat(4001), then: 'unreachable' },
     ]));
     const { rules } = readRules();
     const r = rules.find((x) => x.id === 'pathological-rule');
     assert.ok(r);
-    assert.equal(r.enabled, false);
+    assert.equal(r.enabled, true);
+    assert.equal(r.refused, null);
   } finally {
     cleanup();
   }
@@ -1583,4 +1584,343 @@ test('A6: the plugin.json defaults for knowledge_check and knowledge_check_types
   assert.equal(cfg.knowledge_check.type, 'boolean');
   assert.equal(cfg.knowledge_check.default, true);
   assert.equal(cfg.knowledge_check_types.default, KC_DEFAULT_TYPES.join(','));
+});
+
+// ---- a pattern never stops a rule (0.31.93) --------------------------------------------------------------------
+
+import { ruleProblems, ruleWarnings, effectiveRule, ruleTimeLimited, afterTimeLimited } from '../hooks/lib/rules.mjs';
+import { regexProblem, timeLimited, regexTest, resetRegexSafety, staticSafe, TRIAL_FILE } from '../hooks/lib/regex-safety.mjs';
+import { existsSync as rfExists, readFileSync as rfRead } from 'node:fs';
+import { mkdirSync as rfMkdir } from 'node:fs';
+import { dirname as rfDirname } from 'node:path';
+
+const seedRules = (rules) => { rfMkdir(rfDirname(rulesPath()), { recursive: true }); writeFileSync(rulesPath(), JSON.stringify({ version: 1, rules })); };
+const longWhen = (n = 100) => Array.from({ length: n }, (_, i) => `word${i}`).join('|'); // an ordinary alternation
+const okRule = { id: 'ok-rule', enabled: true, scope: 'session-start', when: null, then: 'Fine.' };
+const timeoutsFile = (fx) => join(fx.stateDir, 'telemetry', 'regex-timeouts.jsonl');
+const ADVERSARIAL = `${'a'.repeat(40)}!`;
+
+test('regexProblem: only a pattern that does not compile has a problem; no length limit, no backtracking verdict', () => {
+  resetRegexSafety();
+  const alt = `(${longWhen()})`;
+  assert.ok(alt.length > 650 && alt.length < 800, `alt is ${alt.length}`);
+  assert.equal(regexProblem(alt), null);
+  assert.equal(regexProblem('(a+)+$'), null);
+  assert.equal(regexProblem('(a|aa)+$'), null);
+  assert.equal(regexProblem('a'.repeat(5000)), null);
+  assert.match(regexProblem('('), /does not compile/);
+  assert.equal(timeLimited('hello'), false);
+  assert.equal(timeLimited('(a+)+$'), true);
+});
+
+test('a 697-char and a 6000-char alternation `when` both stay on and fire', () => {
+  const { cleanup } = makeFixture();
+  try {
+    resetRegexSafety();
+    const mid = `(${longWhen(100)})`;
+    const big = `(${longWhen(800)})`;
+    assert.ok(big.length > 6000, `big is ${big.length}`);
+    seedRules([
+      { id: 'mid-alt', enabled: true, scope: 'user-prompt', when: mid, then: 'Mid matched.' },
+      { id: 'big-alt', enabled: true, scope: 'user-prompt', when: big, then: 'Big matched.' },
+    ]);
+    const rules = readRules().rules;
+    for (const r of readRules().rules.filter((x) => x.id.endsWith('-alt'))) { assert.equal(r.enabled, true); assert.equal(r.refused, null); assert.equal(ruleTimeLimited(r), false, 'the static prefilter, no trial and no clock'); }
+    assert.deepEqual(matchRules({ scope: 'user-prompt', text: 'see word57 here' }).map((x) => x.id).sort(), ['big-alt', 'mid-alt']);
+    assert.ok(matchRules({ scope: 'user-prompt', text: 'see word799 here' }).some((x) => x.id === 'big-alt'));
+  } finally { cleanup(); }
+});
+
+test('a `(a+)+$` when stays on and time-limited: matches normal text, no match on adversarial input, one row written', () => {
+  const fx = makeFixture();
+  try {
+    resetRegexSafety();
+    seedRules([{ id: 'redos', enabled: true, scope: 'user-prompt', when: '(a+)+$', then: 'Matched.' }]);
+    const r = readRules().rules.find((x) => x.id === 'redos');
+    assert.equal(r.enabled, true);
+    assert.equal(r.refused, null);
+    assert.equal(ruleTimeLimited(r), true);
+    assert.deepEqual(matchRules({ scope: 'user-prompt', text: 'baaa' }).map((x) => x.id), ['redos'], 'normal text matches');
+    assert.deepEqual(readJsonl(timeoutsFile(fx)), [], 'a quick match writes no row');
+    assert.deepEqual(matchRules({ scope: 'user-prompt', text: ADVERSARIAL }).map((x) => x.id), [], 'a timeout is no match');
+    const rows = readJsonl(timeoutsFile(fx));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].reason, 'timeout');
+    assert.match(rows[0].where, /redos/);
+    assert.equal(rows[0].pattern_chars, 6);
+    assert.equal(rows[0].input_chars, 41);
+    assert.ok(rows[0].ms >= 1, 'it ran for a measurable time before the cap');
+  } finally { fx.cleanup(); resetRegexSafety(); }
+});
+
+test('the per-call timeout path on its own: one slow rule, one timeout row, no budget row, the budget untouched by trials', () => {
+  const fx = makeFixture();
+  try {
+    resetRegexSafety();
+    seedRules([{ id: 'one-slow', enabled: true, scope: 'user-prompt', when: '(a+)+$|x', then: 'x' }]);
+    assert.equal(ruleTimeLimited(readRules().rules.find((x) => x.id === 'one-slow')), true, 'classified (the trial runs here, not in the budget)');
+    assert.deepEqual(matchRules({ scope: 'user-prompt', text: ADVERSARIAL }), []);
+    const rows = readJsonl(timeoutsFile(fx));
+    assert.deepEqual(rows.map((x) => x.reason), ['timeout']);
+  } finally { fx.cleanup(); resetRegexSafety(); }
+});
+
+test('budget exhaustion on its own: trial time is not charged, evaluations are; past the budget the rest are no match with a budget row', () => {
+  const fx = makeFixture();
+  try {
+    resetRegexSafety();
+    const rules = Array.from({ length: 30 }, (_, i) => ({ id: `slow-${i}`, enabled: true, scope: 'user-prompt', when: `(a+)+$|x${i}`, then: 'x' }));
+    seedRules(rules);
+    for (const r of readRules().rules.filter((x) => x.id.startsWith('slow-'))) assert.equal(ruleTimeLimited(r), true); // 30 trials
+    assert.deepEqual(matchRules({ scope: 'user-prompt', text: ADVERSARIAL }), []);
+    const logged = readJsonl(timeoutsFile(fx));
+    assert.equal(logged[0].reason, 'timeout', 'the first evaluation ran: the trials did not spend the budget');
+    assert.ok(logged.some((x) => x.reason === 'budget'), 'the budget ran out and later rules were skipped');
+  } finally { fx.cleanup(); resetRegexSafety(); }
+});
+
+test('classification is lazy and kept on disk: loading and validating never trial; the first evaluation does, once per machine', () => {
+  const fx = makeFixture();
+  try {
+    resetRegexSafety();
+    const trialFile = join(fx.stateDir, 'state', TRIAL_FILE);
+    seedRules([{ id: 'lazy', enabled: true, scope: 'user-prompt', when: '(a+)+$|x', then: 'x' }]);
+    readRules(); ruleProblems(); regexProblem('(a+)+$|x');
+    assert.equal(rfExists(trialFile), false, 'no trial while loading or validating');
+    assert.deepEqual(matchRules({ scope: 'user-prompt', text: 'hello' }), []);
+    assert.equal(rfExists(trialFile), true, 'the first evaluation classified and persisted');
+    const j = JSON.parse(rfRead(trialFile, 'utf8'));
+    assert.ok(Object.values(j).includes(1), 'the slow pattern is recorded as limited');
+    // a new process (reset) reads the verdict instead of trialling: flip it on disk and see the flipped verdict
+    writeFileSync(trialFile, JSON.stringify(Object.fromEntries(Object.keys(j).map((k) => [k, 0]))));
+    resetRegexSafety();
+    assert.equal(timeLimited('(a+)+$|x'), false, 'taken from the cache file');
+    // a damaged cache file fails open: the pattern is trialled afresh
+    writeFileSync(trialFile, '{not json');
+    resetRegexSafety();
+    assert.equal(timeLimited('(a+)+$|x'), true);
+  } finally { fx.cleanup(); resetRegexSafety(); }
+});
+
+test('staticSafe: ordinary patterns pass with no trial; nested quantifiers, adjacent unbounded ones and backreferences go to the trial', () => {
+  for (const ok of ['hello', 'spawn|brief', `(${longWhen(300)})`, '^git\\s+push\\b', 'a*b*', '\\d+-\\d+', '(?:foo|bar)\\.js', 'x{2,5}y', '(?<!no)ok', '[a-z]+\\.mjs$']) assert.equal(staticSafe(ok), true, ok);
+  for (const bad of ['(a+)+$', '(a|aa)+$', '(?:a*)*', '.*.*x', '\\s*\\s*x', 'a+a+', '(a+)\\1', '(x+x+)+y', '(', '[a']) assert.equal(staticSafe(bad), false, bad);
+});
+
+test('a pattern that is slow only on long input is time-limited (polynomial blow-up), and a plain long-input pattern is not', () => {
+  const fx = makeFixture();
+  try {
+    resetRegexSafety();
+    assert.equal(timeLimited('.*.*.*x'), true);
+    assert.equal(timeLimited('\\s*\\s*\\s*x'), true);
+    assert.equal(timeLimited('hello.*world|foo'), false);
+  } finally { fx.cleanup(); resetRegexSafety(); }
+});
+
+test('the where label names an after.when overlay', () => {
+  const fx = makeFixture();
+  try {
+    resetRegexSafety();
+    seedRules([{ id: 'ovl', enabled: true, scope: 'user-prompt', when: 'base', then: 'x', activeFrom: '2000-01-01T00:00:00Z', after: { when: '(a+)+$|zz' } }]);
+    assert.equal(afterTimeLimited(readRules().rules.find((x) => x.id === 'ovl')), true);
+    assert.deepEqual(matchRules({ scope: 'user-prompt', text: ADVERSARIAL }), []);
+    assert.deepEqual(readJsonl(timeoutsFile(fx)).map((x) => x.where), ['rule ovl after.when']);
+  } finally { fx.cleanup(); resetRegexSafety(); }
+});
+
+test('standing_rules off: the session-start hook loads nothing and says nothing, even with a refused rule', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    seedRules([{ id: 'badre', enabled: true, scope: 'user-prompt', when: '(', then: 'x' }]);
+    const r = runHook('hooks/standing-rules.mjs', { session_id: 'sess-off', cwd: dir }, { args: ['--event', 'session-start'], env: { CLAUDE_PLUGIN_OPTION_STANDING_RULES: 'false' } });
+    assert.equal(r.json?.hookSpecificOutput?.additionalContext, undefined);
+  } finally { cleanup(); }
+});
+
+test('a non-compiling `when` leaves the rule off, names why, spares the other rules; a rule off on purpose is not listed', () => {
+  const { cleanup } = makeFixture();
+  try {
+    resetRegexSafety();
+    seedRules([
+      { id: 'bad-re', enabled: true, scope: 'user-prompt', when: '(', then: 'x' },
+      { id: 'off-on-purpose', enabled: false, scope: 'user-prompt', when: '(', then: 'x' },
+      { id: 'slow', enabled: true, scope: 'user-prompt', when: '(a+)+$', then: 'x' },
+      { id: 'good', enabled: true, scope: 'user-prompt', when: 'hello', then: 'Good.' },
+    ]);
+    const byId = Object.fromEntries(readRules().rules.map((r) => [r.id, r]));
+    assert.equal(byId['bad-re'].enabled, false);
+    assert.equal(byId['bad-re'].configuredOn, true);
+    assert.match(byId['bad-re'].refused, /^when does not compile/);
+    assert.deepEqual(ruleProblems().map((p) => p.id), ['bad-re']);
+    const warned = ruleWarnings().map((p) => p.id);
+    assert.ok(warned.includes('slow'), 'time-limited is a warning, not a problem');
+    assert.deepEqual(warned.filter((id) => ['bad-re', 'off-on-purpose', 'good'].includes(id)), [], 'no other test rule is warned');
+    assert.deepEqual(matchRules({ scope: 'user-prompt', text: 'hello there' }).map((r) => r.id), ['good']);
+  } finally { cleanup(); }
+});
+
+test('overlay path: a non-compiling `after.when` is reported and ignored, the base when kept; a long or slow one is accepted', () => {
+  const { cleanup } = makeFixture();
+  try {
+    resetRegexSafety();
+    seedRules([{ id: 'ov', enabled: true, scope: 'user-prompt', when: 'base', then: 'x', activeFrom: '2000-01-01T00:00:00Z', after: { when: '(' } }]);
+    const r = readRules().rules.find((x) => x.id === 'ov');
+    assert.match(r.afterRefused, /^after\.when does not compile/);
+    assert.equal(effectiveRule(r).when, 'base');
+    assert.deepEqual(ruleProblems(), [{ id: 'ov', reason: r.afterRefused }]);
+    seedRules([{ id: 'ov', enabled: true, scope: 'user-prompt', when: 'base', then: 'x', activeFrom: '2000-01-01T00:00:00Z', after: { when: `(${longWhen()})` } }]);
+    const ok = readRules().rules.find((x) => x.id === 'ov');
+    assert.equal(ok.afterRefused, null);
+    assert.equal(effectiveRule(ok).when, `(${longWhen()})`);
+    seedRules([{ id: 'ov', enabled: true, scope: 'user-prompt', when: 'base', then: 'x', activeFrom: '2000-01-01T00:00:00Z', after: { when: '(a+)+$' } }]);
+    const slow = readRules().rules.find((x) => x.id === 'ov');
+    assert.equal(slow.afterRefused, null);
+    assert.equal(afterTimeLimited(slow), true);
+    assert.equal(effectiveRule(slow).when, '(a+)+$');
+    assert.deepEqual(ruleProblems(), []);
+  } finally { cleanup(); }
+});
+
+test('regexTest: a safe pattern is a direct test; a bad pattern is false', () => {
+  resetRegexSafety();
+  assert.equal(regexTest('hel+o', 'HELLO'), true);
+  assert.equal(regexTest('(', 'x'), false);
+});
+
+test('CLI: a hand-edited bad pattern shows off with its reason in list, show, test and lint; a slow one shows on with a marker', () => {
+  const { cleanup } = makeFixture();
+  try {
+    seedRules([
+      { id: 'badre', enabled: true, scope: 'user-prompt', when: '(', then: 'x' },
+      { id: 'slowre', enabled: true, scope: 'user-prompt', when: '(a+)+$', then: 'x' },
+      { id: 'good', enabled: true, scope: 'user-prompt', when: 'hello', then: 'Good.' },
+    ]);
+    const list = runScript('scripts/rules.mjs', ['list']);
+    assert.match(list.stdout, /badre.*\[off \(invalid: when does not compile/);
+    assert.match(list.stdout, /slowre.*\[time-limited\]/);
+    assert.doesNotMatch(list.stdout, /slowre.*\[off/);
+    const show = runScript('scripts/rules.mjs', ['show', 'badre']);
+    assert.match(show.stdout, /off \(invalid: when does not compile/);
+    assert.match(runScript('scripts/rules.mjs', ['show', 'slowre']).stdout, /on \(time-limited/);
+    const lint = runScript('scripts/rules.mjs', ['lint']);
+    assert.equal(lint.status, 1);
+    assert.match(lint.stdout, /badre: off \(invalid: when does not compile/);
+    assert.match(lint.stdout, /slowre.*time-limited/);
+    assert.doesNotMatch(lint.stdout, /good/);
+    const tst = runScript('scripts/rules.mjs', ['test', 'baaa']);
+    assert.match(tst.stdout, /off \(invalid: when does not compile.*badre/);
+    assert.match(tst.stdout, /MATCH \(time-limited\).*slowre/);
+    seedRules([{ id: 'slowre', enabled: true, scope: 'user-prompt', when: '(a+)+$', then: 'x' }]);
+    const warn = runScript('scripts/rules.mjs', ['lint']);
+    assert.equal(warn.status, 0);
+    assert.match(warn.stdout, /time-limited/);
+    seedRules([okRule]);
+    const clean = runScript('scripts/rules.mjs', ['lint']);
+    assert.equal(clean.status, 0);
+    assert.match(clean.stdout, /clean/);
+  } finally { cleanup(); }
+});
+
+test('CLI: add refuses a non-compiling --when naming the field; a slow or very long --when is saved; enable refuses a hand-edited bad rule', () => {
+  const { cleanup } = makeFixture();
+  try {
+    seedRules([{ id: 'badre', enabled: false, scope: 'user-prompt', when: '(', then: 'x' }]);
+    const add = runScript('scripts/rules.mjs', ['add', '--id', 'new-bad', '--scope', 'user-prompt', '--then', 'x', '--when', '(']);
+    assert.notEqual(add.status, 0);
+    assert.match(add.stderr, /--when does not compile/);
+    const slow = runScript('scripts/rules.mjs', ['add', '--id', 'new-slow', '--scope', 'user-prompt', '--then', 'x', '--when', '(a+)+$']);
+    assert.equal(slow.status, 0, slow.stderr);
+    const long = runScript('scripts/rules.mjs', ['add', '--id', 'new-long', '--scope', 'user-prompt', '--then', 'x', '--when', `(${longWhen(800)})`]);
+    assert.equal(long.status, 0, long.stderr);
+    const en = runScript('scripts/rules.mjs', ['enable', 'badre']);
+    assert.notEqual(en.status, 0);
+    assert.match(en.stderr, /when does not compile/);
+    assert.equal(readRules().rules.find((x) => x.id === 'badre').configuredOn, false, 'stays off');
+  } finally { cleanup(); }
+});
+
+test('session-start notice: one line for the main session when a rule is refused, nothing when all is valid, never for a worker', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const start = (extra = {}) => runHook('hooks/standing-rules.mjs', { session_id: 'sess-notice', cwd: dir, ...extra }, { args: ['--event', 'session-start'] });
+    const ctx = (r) => r.json?.hookSpecificOutput?.additionalContext || '';
+    seedRules([{ id: 'badre', enabled: true, scope: 'user-prompt', when: '(', then: 'x' }]);
+    const main = ctx(start());
+    assert.match(main, /agent-companion: 1 standing rule switched on in the config is off because validation refused it\. Run rules\.mjs lint/);
+    assert.doesNotMatch(ctx(start({ agent_id: 'w-1', agent_type: 'worker' })), /validation refused/, 'never reaches a worker');
+    seedRules([{ id: 'badre', enabled: false, scope: 'user-prompt', when: '(', then: 'x' }]);
+    assert.doesNotMatch(ctx(start()), /validation refused/, 'switched off on purpose: no notice');
+    seedRules([{ id: 'slowre', enabled: true, scope: 'user-prompt', when: '(a+)+$', then: 'x' }]);
+    assert.doesNotMatch(ctx(start()), /validation refused/, 'a slow pattern is on: no refusal notice');
+    seedRules([]);
+    assert.doesNotMatch(ctx(start()), /validation refused/, 'all valid: no notice');
+  } finally { cleanup(); }
+});
+
+// ---- fire log: telemetry/standing-rules-fires.jsonl ----
+const firesFile = (fx) => join(fx.stateDir, 'telemetry', 'standing-rules-fires.jsonl');
+const mine = (fx) => readJsonl(firesFile(fx)).filter((r) => String(r.id).startsWith('fl-'));
+const flRules = [
+  { id: 'fl-start', enabled: true, scope: 'session-start', when: null, then: 'Start rule text.' },
+  { id: 'fl-always', enabled: true, scope: 'always', when: null, then: 'Always rule text.' },
+  { id: 'fl-prompt', enabled: true, scope: 'user-prompt', when: 'zebra', then: 'Prompt rule text.' },
+  { id: 'fl-spawn', enabled: true, scope: 'spawn', when: '.', then: 'Spawn rule text.' },
+  { id: 'fl-huge', enabled: true, scope: 'user-prompt', when: 'zebra', then: 'H'.repeat(3500) },
+  { id: 'fl-bad', enabled: true, scope: 'user-prompt', when: '(', then: 'Refused as invalid.' },
+];
+
+test('fire log: one row per injected rule with v, ts, session_id, agent_id, id, scope, chars, for every scope', () => {
+  const fx = makeFixture();
+  try {
+    seedRules(flRules);
+    runHook('hooks/standing-rules.mjs', { session_id: 'sess-fl-1', cwd: fx.dir }, { args: ['--event', 'session-start'] });
+    runHook('hooks/standing-rules.mjs', { session_id: 'sess-fl-1', agent_id: 'ag-7', prompt: 'a zebra', cwd: fx.dir }, { args: ['--event', 'user-prompt'] });
+    const sp = runHook('hooks/spawn-guard.mjs', {
+      session_id: 'sess-fl-1', agent_type: 'main', cwd: fx.dir,
+      tool_input: { subagent_type: 'agent-companion:ac-sonnet-high', model: 'sonnet', description: 'x', prompt: 'TYPE: bounded-feature\nROLE: writer\nDo it.' },
+    });
+    assert.equal(sp.status, 0, sp.stderr);
+    const rows = mine(fx);
+    const by = (id) => rows.find((r) => r.id === id);
+    assert.equal(by('fl-start').scope, 'session-start');
+    assert.equal(by('fl-start').agent_id, '');
+    assert.equal(by('fl-always').scope, 'always');
+    assert.equal(by('fl-always').agent_id, 'ag-7');
+    assert.equal(by('fl-prompt').scope, 'user-prompt');
+    assert.equal(by('fl-spawn').scope, 'spawn');
+    const r = by('fl-prompt');
+    assert.equal(typeof r.v, 'number');
+    assert.equal(r.session_id, 'sess-fl-1');
+    assert.ok(!Number.isNaN(Date.parse(r.ts)));
+    assert.equal(r.chars, '\n- Prompt rule text.'.length);
+    assert.equal(r.dropped, false);
+    assert.ok(!rows.some((x) => x.id === 'fl-bad'), 'a rule refused as invalid logs nothing');
+  } finally { fx.cleanup(); }
+});
+
+test('fire log: a rule the character cap dropped is a row with dropped:true and chars 0', () => {
+  const fx = makeFixture();
+  try {
+    seedRules(flRules);
+    runHook('hooks/standing-rules.mjs', { session_id: 'sess-fl-2', prompt: 'a zebra', cwd: fx.dir }, { args: ['--event', 'user-prompt'] });
+    const rows = mine(fx);
+    const huge = rows.find((r) => r.id === 'fl-huge');
+    assert.equal(huge.dropped, true);
+    assert.equal(huge.chars, 0);
+    assert.equal(rows.find((r) => r.id === 'fl-prompt').dropped, false);
+  } finally { fx.cleanup(); }
+});
+
+test('fire log: nothing injected writes no row; the option turns the log off', () => {
+  const fx = makeFixture();
+  try {
+    seedRules([flRules[2]]);
+    runHook('hooks/standing-rules.mjs', { session_id: 'sess-fl-3', prompt: 'no match here', cwd: fx.dir }, { args: ['--event', 'user-prompt'] });
+    assert.equal(mine(fx).length, 0);
+    runHook('hooks/standing-rules.mjs', { session_id: 'sess-fl-3', prompt: 'a zebra', cwd: fx.dir },
+      { env: { CLAUDE_PLUGIN_OPTION_STANDING_RULES_FIRE_LOG: 'false' }, args: ['--event', 'user-prompt'] });
+    assert.equal(mine(fx).length, 0, 'off switch');
+    runHook('hooks/standing-rules.mjs', { session_id: 'sess-fl-3', prompt: 'a zebra', cwd: fx.dir }, { args: ['--event', 'user-prompt'] });
+    assert.equal(mine(fx).length, 1, 'default on');
+  } finally { fx.cleanup(); }
 });

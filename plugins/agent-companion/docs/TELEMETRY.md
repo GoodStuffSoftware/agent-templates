@@ -776,6 +776,36 @@ Written by `hooks/standing-rules.mjs` at a session start whose rule block did no
 | `delivered` | number | characters that fit |
 | `dropped` | string[] | ids of the rules that did not reach the session |
 
+### `regex-timeouts.jsonl` — a time-limited pattern hit its cap (0.31.93)
+
+Written by `hooks/lib/regex-safety.mjs` (shared `appendLog`, append-only, a failed write is ignored) when a standing rule's `when` or `after.when`, or a knowledge record's trigger, `unless` or `after.unless`, is time-limited (it compiles but failed the slow-input trial, short and long probes, twice in a row) and one evaluation either ran past the per-call cap or found the per-hook evaluation budget already spent (classification trials are never charged to it). That evaluation counts as no match. A safe pattern writes a row only if its direct test throws (`error`, no match).
+
+| field | type | meaning |
+|---|---|---|
+| `v` | number | schema version |
+| `ts` | ISO 8601 string | when |
+| `where` | string | the exact field: `rule <id> when`, `rule <id> after.when` (the effective pattern came from the overlay), `knowledge <id> triggers[<n>].<field>` or `knowledge <id> unless` |
+| `pattern_chars` | number | length of the pattern source |
+| `pattern_sha1` | string | first 10 hex chars of the source's SHA-1 (the pattern itself is not logged) |
+| `input_chars` | number | length of the text it was run on |
+| `reason` | string | `timeout` (the 50 ms per-call cap), `budget` (the 1 s per-hook evaluation budget was spent, so it did not run) or `error` (a direct test of a safe pattern threw) |
+| `ms` | number | time spent on this evaluation; 0 for `budget` |
+
+### `standing-rules-fires.jsonl` — every standing rule injected (0.31.93)
+
+Written by `hooks/standing-rules.mjs` (session-start, user-prompt) and the spawn guard (`hooks/lib/sg-finish.mjs`), one row per rule laid out for injection, same shape as `knowledge-fires.jsonl`. Append-only, nothing read, a failed write is ignored. A rule refused as invalid is never matched and writes nothing; a turn that injects nothing writes nothing. There is no rotation (the knowledge fire log has none either). Off: option `standing_rules_fire_log` (default on).
+
+| field | type | meaning |
+|---|---|---|
+| `v` | number | schema version |
+| `ts` | ISO 8601 string | one stamp per injection |
+| `session_id` | string | the session |
+| `agent_id` | string | the agent that wrote the row: empty for the main thread; on a spawn row it is the spawning agent (whose spawn the rule was injected into), not the worker being started |
+| `id` | string | the rule |
+| `scope` | string | `session-start`, `always`, `user-prompt`, `event-turn` or `spawn` |
+| `chars` | number | characters the rule added (its `\n- ` line); 0 when dropped |
+| `dropped` | boolean | true when the character cap (`standing_rules_max_chars`, or the session-start cap) cut the rule |
+
 ### Knowledge records: files written (0.31.92)
 
 The knowledge-record hooks and commands (`docs/KNOWLEDGE.md`) write the files below. All are written locally. `knowledge-frustration.jsonl` holds a short excerpt of the operator's prompt; read it before sharing it. Every row is JSON, one per line unless the name ends `.json`. Rows from fixture sessions are not written.

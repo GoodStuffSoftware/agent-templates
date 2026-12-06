@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.31.92",
+  "version": "0.31.93",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
     "name": "Good Stuff Software"
@@ -749,6 +749,12 @@
       "title": "Standing rules session-start budget (characters)",
       "description": "Ceiling on the rendered rule block at session start only. Unset (or 0), it equals standing_rules_max_chars, so nothing changes; spawn and prompt blocks always use standing_rules_max_chars.",
       "default": 0
+    },
+    "standing_rules_fire_log": {
+      "type": "boolean",
+      "title": "Standing rules fire log",
+      "description": "Default on. Every time the standing-rules hook injects a rule (session start, prompt, spawn), one row per rule is appended to telemetry/standing-rules-fires.jsonl (ts, session_id, agent_id, id, scope, chars, dropped), so how often each rule fires and what it costs can be measured. Append-only, no reads, a failed write is ignored. Off writes nothing. Env override: CLAUDE_PLUGIN_OPTION_STANDING_RULES_FIRE_LOG=0.",
+      "default": true
     },
     "knowledge_check": {
       "type": "boolean",

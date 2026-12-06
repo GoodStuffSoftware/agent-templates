@@ -7,7 +7,7 @@ import {
   matchKnowledge, openKnowledge, canonicalArgs, compileRegex, renderInjection, denyText, groupKey, checkExamples, effectiveRecord,
   eventRoles, projectMatches, RETRY_LINE,
 } from '../hooks/lib/knowledge-match.mjs';
-import { validateRecord, knowledgePath, REGEX_MAX } from '../hooks/lib/knowledge-store.mjs';
+import { validateRecord, knowledgePath } from '../hooks/lib/knowledge-store.mjs';
 process.env.AGENT_COMPANION_KNOWLEDGE_BUILTINS = 'off'; // these tests expect an empty store: leave the built-in records out (loadKnowledge reads this at call time)
 
 const rec = (o) => {
@@ -27,10 +27,10 @@ test('canonicalArgs: strings collapse, objects put known keys first and sort the
   assert.ok(canonicalArgs({ content: 'x'.repeat(50000) }).length <= 4000);
 });
 
-test('compileRegex: cached, case-insensitive, skips over-limit and invalid sources', () => {
+test('compileRegex: cached, case-insensitive, no length limit, skips invalid sources', () => {
   assert.equal(compileRegex('git push'), compileRegex('git push'));
   assert.ok(compileRegex('GIT').test('git'));
-  assert.equal(compileRegex('a'.repeat(REGEX_MAX + 1)), null);
+  assert.ok(compileRegex('a'.repeat(6000)).test('a'.repeat(6000)));
   assert.equal(compileRegex('('), null);
   assert.equal(compileRegex(''), null);
 });
@@ -153,13 +153,13 @@ test('gate: satisfied via gateCheck, otherwise quiet', () => {
   assert.deepEqual(seen, [['pr_wait', 's1']]);
 });
 
-test('an over-limit or broken regex on an unvalidated record is skipped, not thrown', () => {
+test('a very long regex on an unvalidated record still matches; a broken one is skipped, not thrown', () => {
   const k = kn(
-    { id: 'long', text: 'x', status: 'active', enforce: 'inform', triggers: [{ on: 'prompt', match: 'a'.repeat(REGEX_MAX + 1) }] },
+    { id: 'long', text: 'x', status: 'active', enforce: 'inform', triggers: [{ on: 'prompt', match: 'a'.repeat(6000) }] },
     { id: 'bad', text: 'x', status: 'active', enforce: 'inform', triggers: [{ on: 'prompt', match: '(' }] },
     { id: 'ok', text: 'x', status: 'active', enforce: 'inform', triggers: [{ on: 'prompt', match: 'hi' }] },
   );
-  assert.deepEqual(ids(matchKnowledge({ channel: 'prompt', text: `${'a'.repeat(REGEX_MAX + 1)} hi (` }, k)), ['ok']);
+  assert.deepEqual(ids(matchKnowledge({ channel: 'prompt', text: `${'a'.repeat(6000)} hi (` }, k)), ['long', 'ok']);
 });
 
 test('renderInjection keeps whole records, reports drops; denyText joins and can add the retry line', () => {

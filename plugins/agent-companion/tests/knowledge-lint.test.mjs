@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { makeFixture } from './helpers.mjs';
-import { knowledgePath } from '../hooks/lib/knowledge-store.mjs';
+import { makeFixture, runHook } from './helpers.mjs';
+import { knowledgePath, loadKnowledge } from '../hooks/lib/knowledge-store.mjs';
 import { main } from '../scripts/lib/knowledge-cli.mjs';
 import { lintRecords } from '../scripts/lib/knowledge-lint.mjs';
 
@@ -108,4 +108,63 @@ test('--json output carries the findings array', withFx(async () => {
   seed([rec({ triggers: [{ on: 'before-tool', tool: 'Bash', args: '(unclosed' }] })]);
   const r = await cli('lint', '--json');
   assert.equal(JSON.parse(r.out).findings[0].kind, 'invalid-regex');
+}));
+
+// ---- a pattern never stops a record (0.31.93) ------------------------------------------------------------------
+
+const altRegex = (n = 100) => `(${Array.from({ length: n }, (_, i) => `word${i}`).join('|')})`; // an ordinary alternation
+const slowRec = () => rec({ id: 'slow-rec', triggers: [{ on: 'before-tool', tool: 'Bash', args: '(a+)+$' }] });
+const badRec = (id = 'bad-re') => rec({ id, triggers: [{ on: 'before-tool', tool: 'Bash', args: '(' }] });
+
+test('a ~700-char and a 6000-char alternation trigger load with no length limit', withFx(async () => {
+  assert.ok(altRegex().length > 650);
+  assert.ok(altRegex(800).length > 6000);
+  seed([rec({ id: 'mid', triggers: [{ on: 'before-tool', tool: 'Bash', args: altRegex() }] }), rec({ id: 'big', text: 'Pin every dependency version in the lockfile before a release is cut.', triggers: [{ on: 'before-tool', tool: 'Bash', args: altRegex(800) }] })]);
+  assert.equal(loadKnowledge({ force: true }).dropped.length, 0);
+  assert.deepEqual(lintRecords().filter((x) => x.severity === 'error'), []);
+}));
+
+test('list and show: a non-compiling pattern is off with its reason; a slow one is on with a time-limited marker', withFx(async () => {
+  seed([slowRec(), badRec(), rec({ id: 'retired-bad', status: 'retired', triggers: [{ on: 'before-tool', tool: 'Bash', args: '(' }] }), rec({ id: 'good' })]);
+  const list = await cli('list');
+  assert.match(list.out, /bad-re  off \(invalid: triggers\[0\]\.args does not compile/);
+  assert.match(list.out, /^slow-rec .*\[time-limited\]/m);
+  assert.doesNotMatch(list.out, /slow-rec  off/);
+  assert.doesNotMatch(list.out, /retired-bad  off/, 'a retired record is not news');
+  assert.match(list.out, /^good /m, 'the other records still load');
+  const show = await cli('show', 'bad-re');
+  assert.equal(show.code, 0);
+  assert.match(show.out, /bad-re  off \(invalid: triggers\[0\]\.args does not compile/);
+  assert.match((await cli('show', 'slow-rec')).out, /time-limited: triggers\[0\]\.args/);
+}));
+
+test('lint: a non-compiling pattern and a duplicate id fail (exit 1); a slow pattern is only a warning', withFx(async () => {
+  seed([slowRec(), badRec(), rec({ id: 'dup' }), rec({ id: 'dup', text: `${TEXT} Again.` })]);
+  const f = lintRecords();
+  assert.deepEqual(f.filter((x) => x.severity === 'error').map((x) => `${x.kind}:${x.ids[0]}`).sort(), ['invalid-regex:bad-re', 'invalid:dup']);
+  assert.deepEqual(f.filter((x) => x.kind === 'time-limited').map((x) => `${x.severity}:${x.ids[0]}`), ['warn:slow-rec']);
+  const r = await cli('lint');
+  assert.equal(r.code, 1);
+  assert.match(r.out, /bad-re.*does not compile/);
+  seed([slowRec()]);
+  const w = await cli('lint');
+  assert.equal(w.code, 0, 'a time-limited pattern does not fail lint');
+  assert.match(w.out, /time-limited/);
+}));
+
+test('overlay path: an after.unless that does not compile drops the record with the reason', withFx(async () => {
+  seed([rec({ id: 'ov-rec', after: { unless: '(' } })]);
+  const d = loadKnowledge({ force: true }).dropped.find((x) => x.id === 'ov-rec');
+  assert.ok(d && d.configuredOn);
+  assert.match(d.errors[0], /^after\.unless does not compile/);
+}));
+
+test('session-start notice names a refused knowledge record for the main session only, and is silent when all is valid', withFx(async (fx) => {
+  const start = (extra = {}) => runHook('hooks/standing-rules.mjs', { session_id: 'sess-kn', cwd: fx.dir, ...extra }, { args: ['--event', 'session-start'] });
+  const ctx = (r) => r.json?.hookSpecificOutput?.additionalContext || '';
+  seed([badRec()]);
+  assert.match(ctx(start()), /agent-companion: 1 knowledge record switched on in the config is off because validation refused it\. Run .*knowledge\.mjs lint/);
+  assert.doesNotMatch(ctx(start({ agent_id: 'w-1', agent_type: 'worker' })), /validation refused/);
+  seed([rec()]);
+  assert.doesNotMatch(ctx(start()), /validation refused/);
 }));

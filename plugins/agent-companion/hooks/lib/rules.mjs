@@ -16,13 +16,13 @@
 // disabled, never thrown — see the three-line summary in the module's own
 // test file for exactly which shape gets which treatment.
 //
-// A `when` regex is operator-authored and runs inside a hook with a 5-10
-// second timeout; a pathological pattern (catastrophic backtracking) can
-// hang that hook for everyone downstream of it, forever, on every turn. The
-// cheap defence used here is a hard cap on the SOURCE length (400 chars) —
-// it does not stop a short pathological pattern, but it stops the file from
-// growing one by pasting in something enormous, and it is O(1) to check
-// before ever handing the string to `new RegExp()`.
+// A `when` regex is operator-authored and runs inside a hook with a 5 s timeout;
+// a pathological pattern (catastrophic backtracking) could hang that hook on every
+// turn. A rule never stops working because of its pattern (./regex-safety.mjs): there
+// is no length limit, and a pattern that compiles but fails the slow-input trial stays
+// ON, marked `timeLimited`, and is evaluated in a vm under a per-call timeout and a
+// per-hook budget. Only a `when` that does not compile is off, and says why
+// (`refused`), never silently.
 //
 // gate:'brevity' reads Workstream 1's resolveBrevity() from ./brevity.mjs.
 // That file is owned by a different workstream and may not exist on disk
@@ -47,10 +47,11 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { modeFrom, parentOf, DEFAULT_MODE, STANDING_RULE_TEXT } from './coordinator-gate.mjs';
-import { configDir, opt, stateFile, readJson, rolloutActive, writeTextAtomic } from './context.mjs';
+import { configDir, opt, stateFile, readJson, rolloutActive, writeTextAtomic, appendLog } from './context.mjs';
 import { cloudRunnersRegistered } from './cloud-runners.mjs';
 import { legacySuppressed } from './knowledge-hook-mode.mjs';
 import { releaseWorkerRepeat } from './knowledge-builtins.mjs';
+import { regexProblem, timeLimited, regexTest } from './regex-safety.mjs';
 
 export const RULES_VERSION = 1;
 export const SCOPES = ['user-prompt', 'always', 'session-start', 'spawn', 'event-turn'];
@@ -60,7 +61,6 @@ export const SCOPES = ['user-prompt', 'always', 'session-start', 'spawn', 'event
 // the spawn half is a clause, the session half was dropped); effectiveRule() keeps them off while knowledge_check is on.
 export const SUPERSEDED_USER_RULE_IDS = ['knowledge-check-spawn', 'knowledge-check-session'];
 
-const WHEN_MAX_CHARS = 400;
 const DEFAULT_MAX_CHARS = 3000;
 // The most the standing-rules hook emits in one injection. The harness writes additionalContext above 10000 characters
 // to a file and substitutes a preview, so the option can raise the cap only up to OUTPUT_CAP_CEILING. Unset: 4000.
@@ -116,7 +116,7 @@ const OPERATE_NOT_DECLARED_WHEN = String.raw`^(?![\s\S]*${OPERATE_DECL})`;
 //     prompt say? write it out").
 // Seen elsewhere in a sentence, "a prompt for/that" is usually something a
 // program shows ("the CLI shows a prompt for the password"), so it does not
-// count on its own. Bounded repetition only; kept under WHEN_MAX_CHARS (a
+// count on its own. Bounded repetition only; kept short (a
 // test pins the length).
 const PROMPT_VERB = '(?:write|give|[cd]raft|create|compose|generate|make|together|need|want|into|prepare|send me|c(?:an|ould) i get|(?:\\Wd|ould) like)';
 const PROMPT_FILLER = '(?:(?!(?:for|to|of|[io]n)\\b)\\S+\\s+){0,3}';
@@ -437,19 +437,26 @@ function compileRule(rule) {
   if (typeof rule.then !== 'string' || !rule.then.trim()) return null;
   if (!SCOPES.includes(rule.scope)) return null;
 
-  let enabled = rule.enabled !== false;
+  const configuredOn = rule.enabled !== false;
+  let enabled = configuredOn;
   let when = rule.when === undefined || rule.when === null ? null : String(rule.when);
+  // A `when` that does not compile keeps the rule OFF, and `refused` carries the reason so list, show, lint and the
+  // session-start notice can say so: it is never silent. A slow pattern is not refused, and loading never classifies it: ruleTimeLimited() does that on demand.
+  let refused = null;
   if (when !== null) {
-    if (when.length > WHEN_MAX_CHARS) {
-      enabled = false; // pathological source: never compiled, rule just goes inert
-    } else {
-      try { new RegExp(when, 'i'); } catch { enabled = false; }
-    }
+    const why = regexProblem(when);
+    if (why) { refused = `when ${why}`; enabled = false; }
   }
+  // The same check on an `after` overlay's `when`, which effectiveRule() would otherwise skip without a word.
+  const afterWhen = rule.after && typeof rule.after === 'object' && typeof rule.after.when === 'string' ? rule.after.when : null;
+  const ow = afterWhen !== null ? regexProblem(afterWhen) : null;
 
   return {
     id: rule.id,
     enabled,
+    configuredOn,
+    refused,
+    afterRefused: ow ? `after.when ${ow}` : null,
     scope: rule.scope,
     when,
     then: rule.then,
@@ -494,13 +501,37 @@ export function effectiveRule(r) {
   if (typeof o.enabled === 'boolean') out.enabled = o.enabled;
   if (typeof o.then === 'string' && o.then.trim()) out.then = o.then;
   if (typeof o.gate === 'string') out.gate = o.gate || null;
-  if (o.when === null || (typeof o.when === 'string' && o.when.length <= WHEN_MAX_CHARS)) {
-    let ok = true;
-    if (typeof o.when === 'string') { try { new RegExp(o.when, 'i'); } catch { ok = false; } }
-    if (ok) out.when = o.when;
+  if (o.when === null || (typeof o.when === 'string' && !r.afterRefused)) { out.when = o.when; out.whenFrom = 'after'; }
+  return out;
+}
+
+// Every rule the config says is on (or has an overlay for) that validation refuses: [{ id, reason }]. Empty when all is
+// valid. A rule switched off on purpose (enabled:false) is not listed for its base `when`; a bad overlay always is.
+export function ruleProblems(rules = readRules().rules) {
+  const out = [];
+  for (const r of rules) {
+    if (r.refused && r.configuredOn) out.push({ id: r.id, reason: r.refused });
+    if (r.afterRefused) out.push({ id: r.id, reason: r.afterRefused });
   }
   return out;
 }
+
+// Classification runs here, on demand (the CLI marker, lint): never while rules load, never on a hook's load path.
+export const ruleTimeLimited = (r) => !!r && !r.refused && typeof r.when === 'string' && timeLimited(r.when);
+export const afterTimeLimited = (r) => !!r && !r.afterRefused && !!r.after && typeof r.after === 'object' && typeof r.after.when === 'string' && timeLimited(r.after.when);
+
+// Rules that are ON but run under a time limit (a compiling pattern that failed the slow-input trial): [{ id, reason }].
+export function ruleWarnings(rules = readRules().rules) {
+  const out = [];
+  for (const r of rules) {
+    if (r.configuredOn && ruleTimeLimited(r)) out.push({ id: r.id, reason: 'when is time-limited (slow on adversarial input: each match is capped and a timeout counts as no match)' });
+    if (afterTimeLimited(r)) out.push({ id: r.id, reason: 'after.when is time-limited (slow on adversarial input: each match is capped and a timeout counts as no match)' });
+  }
+  return out;
+}
+
+// The reason a rule is off because of validation, for list/show/test: 'invalid: ...', or null.
+export const refusalNote = (r) => (r && r.refused && r.configuredOn ? `invalid: ${r.refused}` : null);
 
 function readUserEntries() {
   let parsed;
@@ -928,9 +959,7 @@ export function matchRules({ scope, text, sessionId, subagent = false, assumeChi
     if (!gateSatisfied(r.gate, sessionId, assumeChild)) return false;
     if (scope === 'always' || scope === 'session-start' || scope === 'event-turn') return true;
     if (typeof r.when !== 'string' || !r.when) return false;
-    let re;
-    try { re = new RegExp(r.when, 'i'); } catch { return false; }
-    return re.test(subject);
+    return regexTest(r.when, subject, `rule ${r.id} ${r.whenFrom === 'after' ? 'after.when' : 'when'}`);
   });
 }
 
@@ -974,6 +1003,23 @@ function layoutRules(list, cap) {
     lines.push({ id, chars: line.length, line, dropped: false });
   }
   return { lines, used, wanted, cap };
+}
+
+// Fire log (telemetry/standing-rules-fires.jsonl): one row per rule the hook laid out for injection, in the shape of
+// knowledge-fires.jsonl (v, ts, session_id, agent_id, id, scope, chars) plus dropped:true (chars 0) for a rule the character
+// cap cut. Append-only through the shared appendLog (fails open, nothing read), so a failure never touches the turn. Off
+// switch: standing_rules_fire_log (default on). A rule refused as invalid never reaches matchRules, so it logs nothing.
+export const RULE_FIRES_LOG = 'standing-rules-fires.jsonl';
+export function logRuleFires({ rules, scope, cap, sessionId, agentId } = {}) {
+  try {
+    const list = Array.isArray(rules) ? rules : [];
+    if (list.length === 0 || !opt('standing_rules_fire_log', true)) return;
+    const ts = new Date().toISOString();
+    const laid = layoutRules(list, typeof cap === 'number' ? cap : opt('standing_rules_max_chars', DEFAULT_MAX_CHARS));
+    for (const [i, l] of laid.lines.entries()) {
+      appendLog(RULE_FIRES_LOG, { ts, session_id: String(sessionId ?? ''), agent_id: agentId ? String(agentId) : '', id: l.id, scope: typeof scope === 'function' ? scope(list[i]) : scope, chars: l.dropped ? 0 : l.chars, dropped: !!l.dropped });
+    }
+  } catch { /* fail open */ }
 }
 
 export function renderRules(rules, { maxChars } = {}) {

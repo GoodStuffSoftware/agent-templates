@@ -28,7 +28,21 @@
 // to SAVE tokens — to ever approach that. See outputCap() and cutToCap() in lib/rules.mjs: the "(N more rules dropped)" note rides on top of the cap, so the cut never takes it.
 
 import { readStdin, opt, passthrough, sessionIsSubagent, appendLog } from './lib/context.mjs';
-import { matchRules, renderRules, renderSessionStart, readRules, cutToCap, outputCap, pickEventTurnText, markEventTurnTold } from './lib/rules.mjs';
+import { matchRules, renderRules, renderSessionStart, readRules, ruleProblems, cutToCap, outputCap, logRuleFires, pickEventTurnText, markEventTurnTold } from './lib/rules.mjs';
+
+// One line for the main session when a rule or knowledge record the config says is on was refused by validation (a bad
+// regex that does not compile, a bad field). Empty string when everything is valid: nothing is emitted, no tokens.
+async function invalidNotice() {
+  let rules = 0; let records = 0;
+  try { rules = ruleProblems().length; } catch { /* fail open */ }
+  try {
+    const { loadKnowledge } = await import('./lib/knowledge-store.mjs');
+    records = loadKnowledge().dropped.filter((d) => d.configuredOn).length;
+  } catch { /* fail open */ }
+  if (!rules && !records) return '';
+  const parts = [rules && `${rules} standing rule${rules === 1 ? '' : 's'}`, records && `${records} knowledge record${records === 1 ? '' : 's'}`].filter(Boolean).join(' and ');
+  return `agent-companion: ${parts} switched on in the config ${rules + records === 1 ? 'is' : 'are'} off because validation refused ${rules + records === 1 ? 'it' : 'them'}. Run rules.mjs lint${records ? ' and knowledge.mjs lint' : ''} to see why.`;
+}
 
 function emit(hookEventName, text, cap = outputCap()) {
   process.stdout.write(JSON.stringify({
@@ -39,20 +53,24 @@ function emit(hookEventName, text, cap = outputCap()) {
 
 try {
   const p = readStdin();
-  if (!opt('standing_rules', true)) passthrough();
-
   const argv = process.argv.slice(2);
   const eventIdx = argv.indexOf('--event');
   const event = eventIdx >= 0 ? argv[eventIdx + 1] : '';
   const sessionId = p.session_id;
+  if (!opt('standing_rules', true)) passthrough(); // off means off: no rules loaded, no notice
 
   if (event === 'session-start') {
     // SessionStart also fires inside a subagent that compacts. A worker gets
     // only the rules that apply to a worker (audience 'all'); the orchestration
     // rules (spawn, ask the operator, resume, poll) would be noise it cannot act on.
-    const matched = matchRules({ scope: 'session-start', sessionId, subagent: sessionIsSubagent(p) });
+    const isSub = sessionIsSubagent(p);
+    // The notice goes to the main session only, never to a worker.
+    const notice = isSub ? '' : await invalidNotice();
+    const matched = matchRules({ scope: 'session-start', sessionId, subagent: isSub });
     const r = renderSessionStart(matched);
-    if (!r.text) passthrough();
+    if (!r.text && !notice) passthrough();
+    if (!r.text) emit('SessionStart', notice, notice.length + 10);
+    if (notice) { r.text = `${r.text}\n${notice}`; r.extra += notice.length + 1; }
     // A rule lost to the budget is said loudly at the top of the block (renderSessionStart) and recorded here, so the
     // scout and a later look can count the sessions that ran without a rule. Nothing is written when all rules fit.
     if (r.dropped.length > 0) {
@@ -67,6 +85,7 @@ try {
         dropped: r.dropped,
       });
     }
+    logRuleFires({ rules: matched, scope: 'session-start', cap: r.cap, sessionId, agentId: p.agent_id });
     emit('SessionStart', r.text, outputCap({ sessionStart: true }) + r.extra);
   } else if (event === 'user-prompt') {
     const prompt = p.prompt ?? p.user_input ?? '';
@@ -95,6 +114,8 @@ try {
     }
     const delivered = cutToCap(text);
     markEventTurnTold(events, sessionId, delivered);
+    const scopeOf = new Map([...always.map((r) => [r.id, 'always']), ...prompted.map((r) => [r.id, 'user-prompt']), ...events.map((r) => [r.id, 'event-turn'])]);
+    logRuleFires({ rules: matched, scope: (r) => scopeOf.get(r.id) ?? 'user-prompt', sessionId, agentId: p.agent_id });
     emit('UserPromptSubmit', text);
   } else {
     passthrough(); // unknown/missing --event: never guess which payload shape this is
