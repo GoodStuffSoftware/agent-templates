@@ -63,3 +63,30 @@ export function machine(dir, now, { cli = '0.29.24', desktop = '0.29.24', market
   return out;
 }
 
+
+// Desktop app accounts in the layout the app uses now:
+//   <data>/rpm/<account>/<org>/manifest.json + plugin_<id>/ folders.
+// accounts: [{ account, org, versions }]; versions is an array of plugin
+// versions (one plugin_<id> folder each), or null/[] for an account folder
+// that lists other plugins only. Returns the data dir and the plugin paths.
+// Ids are placeholders, never a real account's.
+export function desktopAccounts(dir, accounts) {
+  const data = join(dir, 'desktop');
+  const paths = [];
+  for (const a of accounts) {
+    const org = join(data, 'rpm', a.account, a.org);
+    mkdirSync(org, { recursive: true });
+    const listed = [{ id: 'plugin_OTHERPLUGIN', name: 'some-other-plugin' }];
+    const other = join(org, 'plugin_OTHERPLUGIN');
+    writeManifest(other, '1.0.0', 'some-other-plugin');
+    (a.versions || []).forEach((v, i) => {
+      const id = `plugin_${a.account.toUpperCase().replace(/[^A-Z0-9]/g, '')}${i}`;
+      const p = join(org, id);
+      writeManifest(p, v);
+      listed.push({ id, name: 'agent-companion' });
+      paths.push(p);
+    });
+    writeFileSync(join(org, 'manifest.json'), JSON.stringify({ lastUpdated: 1, plugins: listed }));
+  }
+  return { data, rpmRoot: join(data, 'rpm'), paths };
+}
