@@ -10,9 +10,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { makeFixture, runScript, PLUGIN_ROOT } from './helpers.mjs';
-import { HOUR, FIXTURE_SHA, writeManifest, machine as buildMachine } from './version-fixture.mjs';
+import { HOUR, FIXTURE_SHA, writeManifest, machine as buildMachine, desktopAccounts } from './version-fixture.mjs';
 import {
-  collect, classifyPath, thisCopy, cliCopies, desktopCopies, desktopSessionRoots, marketplaceInfo,
+  collect, classifyPath, thisCopy, cliCopies, desktopCopies, desktopSessionRoots, marketplaceInfo, desktopAccounts as scanDesktopAccounts,
   remoteInfo, lagStart, changelogDates, safeUrl, staleBeyondGrace, renderText, parseArgs, redact, STALE_GRACE_MS,
 } from '../scripts/version.mjs';
 
@@ -46,7 +46,7 @@ test('a desktop copy behind the CLI copy: STALE, names the desktop sessions and 
     const res = run(fx, ['--json']);
     const v = res.json.verdict;
     assert.equal(v.ok, false);
-    assert.match(v.line, /^STALE: desktop copy \(plugin_FIX0\) is 0\.29\.22, latest is 0\.29\.24/);
+    assert.match(v.line, /^STALE: desktop copy \(plugin_FIX0, account acct-1\/org-1\) is 0\.29\.22, latest is 0\.29\.24/);
     assert.match(v.line, /Desktop Code-tab sessions/);
     assert.match(v.line, /fix: disable, then re-enable, agent-companion in the desktop plugin manager, then idle desktop sessions pick up the current copy on their next turn; confirm with \/ac version/);
     assert.doesNotMatch(v.line, /unverified|Sync/, 'the fix is verified; no hedge or untested step in the one-line verdict');
@@ -77,7 +77,7 @@ test('both kinds stale: both are named, in one line', () => {
     assert.equal(v.stale.length, 2);
     assert.ok(!v.line.includes('\n'));
     assert.match(v.line, /CLI cache copy.*0\.29\.23/);
-    assert.match(v.line, /desktop copy \(plugin_FIX0\) is 0\.29\.22/);
+    assert.match(v.line, /desktop copy \(plugin_FIX0, account acct-1\/org-1\) is 0\.29\.22/);
     assert.doesNotMatch(v.line, /plugin_FIX1/, 'the current desktop copy is not named');
   } finally { fx.cleanup(); }
 });
@@ -250,16 +250,22 @@ test('cliCopies reads version, commit and lastUpdated from installed_plugins.jso
 
 test('desktopSessionRoots: Windows, macOS, Linux, a redirected home, and the explicit dir', () => {
   const real = '/real/home';
-  const win = desktopSessionRoots({ env: { APPDATA: 'C:\\Users\\x\\AppData\\Roaming' }, platform: 'win32', home: real });
-  assert.match(win[0].replace(/\\/g, '/'), /AppData\/Roaming\/Claude\/local-agent-mode-sessions$/);
-  const mac = desktopSessionRoots({ env: {}, platform: 'darwin', home: real });
-  assert.match(mac[0].replace(/\\/g, '/'), /Library\/Application Support\/Claude\/local-agent-mode-sessions$/);
-  const lin = desktopSessionRoots({ env: {}, platform: 'linux', home: real });
-  assert.match(lin[0].replace(/\\/g, '/'), /\.config\/Claude\/local-agent-mode-sessions$/);
-  assert.deepEqual(desktopSessionRoots({ env: { AGENT_COMPANION_DESKTOP_DIR: '/elsewhere' }, platform: 'linux', home: real }), ['/elsewhere']);
+  // The app keeps its plugin copies under <data>/rpm; older builds under <data>/local-agent-mode-sessions.
+  const slashes = (roots) => roots.map((r) => r.replace(/\\/g, '/'));
+  const win = slashes(desktopSessionRoots({ env: { APPDATA: 'C:\\Users\\x\\AppData\\Roaming' }, platform: 'win32', home: real }));
+  assert.match(win[0], /AppData\/Roaming\/Claude\/rpm$/);
+  assert.match(win[1], /AppData\/Roaming\/Claude\/local-agent-mode-sessions$/);
+  const mac = slashes(desktopSessionRoots({ env: {}, platform: 'darwin', home: real }));
+  assert.match(mac[0], /Library\/Application Support\/Claude\/rpm$/);
+  assert.match(mac[1], /Library\/Application Support\/Claude\/local-agent-mode-sessions$/);
+  const lin = slashes(desktopSessionRoots({ env: {}, platform: 'linux', home: real }));
+  assert.match(lin[0], /\.config\/Claude\/rpm$/);
+  assert.match(lin[1], /\.config\/Claude\/local-agent-mode-sessions$/);
+  assert.deepEqual(slashes(desktopSessionRoots({ env: { AGENT_COMPANION_DESKTOP_DIR: '/elsewhere' }, platform: 'linux', home: real })),
+    ['/elsewhere', '/elsewhere/local-agent-mode-sessions']);
   // The suite's sandbox: home is redirected, so the real APPDATA is not used.
   const sandboxed = desktopSessionRoots({ env: { APPDATA: 'C:\\REAL\\AppData' }, platform: 'win32' });
-  assert.ok(!/REAL/.test(sandboxed[0]), `real APPDATA leaked into ${sandboxed[0]}`);
+  assert.ok(sandboxed.every((r) => !/REAL/.test(r)), `real APPDATA leaked into ${sandboxed.join(', ')}`);
 });
 
 // --- origin/main (optional, time-boxed) ---------------------------------------
@@ -527,7 +533,10 @@ test('credentials in a marketplace source url are never carried into the report'
 test('without --remote the verdict says what it rests on; an installed copy ahead of the clone is called out', () => {
   const fx = makeFixture();
   try {
-    const m = machine(fx.dir, { cli: '0.29.25', desktop: '0.29.24', marketplace: '0.29.24' });
+    // The CLI install and the desktop copy (0.29.25) are ahead of the clone (0.29.24): everything installed is
+    // current, and the note says the clone is the one behind. (A desktop copy at 0.29.24 here would be STALE:
+    // the newest installed version is the reference, see the rpm tests at the end of this file.)
+    const m = machine(fx.dir, { cli: '0.29.25', desktop: '0.29.25', marketplace: '0.29.24' });
     const r = collect({ root: PLUGIN_ROOT, claudeDirPath: m.claude, desktopRoots: [join(fx.dir, 'desktop')], now: NOW });
     assert.equal(r.verdict.line, 'all copies current', 'the line itself is unchanged');
     assert.match(r.verdict.note, /origin\/main was not checked \(add --remote\)/);
@@ -545,4 +554,138 @@ test('remoteInfo through the REAL spawn path: a missing gh binary is a graceful 
   });
   assert.equal(r.ok, false);
   assert.match(r.error, /gh api could not run \(ENOENT\)/);
+});
+
+// --- desktop copies in the app's current layout: <data>/rpm/<account>/<org>/plugin_<id> ---
+// 2026-12-06: the desktop account copy was 0.31.94, the CLI copy 0.31.95, and
+// the report said "all copies current" with "no separate desktop copy": the
+// script looked only under local-agent-mode-sessions, and the app keeps its
+// plugin copies under <data>/rpm. These tests use the placeholder ids
+// acct-a/acct-b, never a real account's.
+
+test('rpm copies in EVERY account folder are found; a copy behind the CLI install is STALE with its account and version', () => {
+  const fx = makeFixture();
+  try {
+    machine(fx.dir, { cli: '0.31.95', marketplace: '0.31.95', desktop: null });
+    desktopAccounts(fx.dir, [
+      { account: 'acct-a', org: 'org-a', versions: ['0.31.94'] },
+      { account: 'acct-b', org: 'org-b', versions: ['0.31.95'] },
+    ]);
+    const res = run(fx, ['--json']);
+    const j = res.json;
+    assert.equal(j.desktop.length, 2, 'both account folders are scanned');
+    assert.equal(j.verdict.ok, false);
+    assert.doesNotMatch(j.verdict.line, /all copies current/);
+    assert.match(j.verdict.line, /^STALE: desktop copy \(plugin_ACCTA0, account acct-a\/org-a\) is 0\.31\.94, latest is 0\.31\.95/);
+    assert.doesNotMatch(j.verdict.line, /acct-b/, 'the current copy is not named');
+    const text = run(fx).stdout;
+    assert.match(text, /Verdict:\s+STALE: desktop copy \(plugin_ACCTA0, account acct-a\/org-a\)/);
+    assert.doesNotMatch(text, /Verdict:\s+all copies current/);
+  } finally { fx.cleanup(); }
+});
+
+test('per account folder: an rpm entry shadows the CLI install; no rpm entry loads the CLI install', () => {
+  const fx = makeFixture();
+  try {
+    machine(fx.dir, { cli: '0.31.95', marketplace: '0.31.95', desktop: null });
+    desktopAccounts(fx.dir, [
+      { account: 'acct-a', org: 'org-a', versions: ['0.31.94'] },
+      { account: 'acct-b', org: 'org-b', versions: null },
+    ]);
+    const j = run(fx, ['--json']).json;
+    assert.deepEqual(j.desktopAccounts.map((a) => [a.account, a.org, a.loads, a.loadsVersion]), [
+      ['acct-a', 'org-a', 'rpm-copy', '0.31.94'],
+      ['acct-b', 'org-b', 'cli-install', '0.31.95'],
+    ]);
+    const text = run(fx).stdout;
+    assert.match(text, /Desktop account acct-a\/org-a:\s+loads its own rpm copy 0\.31\.94 \(shadows the CLI install\)\s+<- STALE/);
+    assert.match(text, /Desktop account acct-b\/org-b:\s+no rpm copy; loads the CLI install 0\.31\.95/);
+    assert.doesNotMatch(text, /no separate desktop copy/, 'accounts exist, so the line must not claim there is nothing');
+  } finally { fx.cleanup(); }
+});
+
+test('accounts that all load the CLI install or a current rpm copy: all copies current', () => {
+  const fx = makeFixture();
+  try {
+    machine(fx.dir, { cli: '0.31.95', marketplace: '0.31.95', desktop: null });
+    desktopAccounts(fx.dir, [
+      { account: 'acct-a', org: 'org-a', versions: ['0.31.95'] },
+      { account: 'acct-b', org: 'org-b', versions: null },
+    ]);
+    const j = run(fx, ['--json']).json;
+    assert.equal(j.verdict.line, 'all copies current');
+    assert.equal(j.verdict.ok, true);
+  } finally { fx.cleanup(); }
+});
+
+test('the newest INSTALLED version is the reference even when the marketplace clone lags it', () => {
+  const fx = makeFixture();
+  try {
+    // clone 0.31.94, CLI install 0.31.95, desktop rpm copy 0.31.94: the desktop copy is behind the CLI.
+    machine(fx.dir, { cli: '0.31.95', marketplace: '0.31.94', desktop: null });
+    desktopAccounts(fx.dir, [{ account: 'acct-a', org: 'org-a', versions: ['0.31.94'] }]);
+    const j = run(fx, ['--json']).json;
+    assert.equal(j.latest.version, '0.31.95');
+    assert.equal(j.latest.from, 'installed copy');
+    assert.equal(j.verdict.ok, false);
+    assert.match(j.verdict.line, /^STALE: desktop copy .* is 0\.31\.94, latest is 0\.31\.95/);
+    assert.match(j.verdict.note, /installed copy is newer than the marketplace clone/);
+  } finally { fx.cleanup(); }
+});
+
+test('a stale copy behind a newer INSTALL counts its lag from when the install was updated (the scout signal can fire)', () => {
+  const fx = makeFixture();
+  try {
+    const m = machine(fx.dir, { cli: '0.31.95', marketplace: '0.31.94', desktop: null });
+    desktopAccounts(fx.dir, [{ account: 'acct-a', org: 'org-a', versions: ['0.31.94'] }]);
+    // installed_plugins.json says the CLI install was updated 2026-10-02T18:46:41Z; NOW is 20:00 the same day.
+    const r = collect({ root: PLUGIN_ROOT, claudeDirPath: m.claude, desktopRoots: [join(fx.dir, 'desktop', 'rpm')], now: NOW });
+    const stale = r.copies.find((c) => c.stale);
+    assert.equal(stale.behindBasis, 'installed');
+    assert.ok(Math.abs(stale.behindMs - (Date.parse('2026-10-02T20:00:00Z') - Date.parse('2026-10-02T18:46:41.054Z'))) < 1000);
+    assert.equal(staleBeyondGrace(r).length, 0, 'inside the grace window');
+    const later = collect({ root: PLUGIN_ROOT, claudeDirPath: m.claude, desktopRoots: [join(fx.dir, 'desktop', 'rpm')], now: NOW + 10 * HOUR });
+    assert.equal(staleBeyondGrace(later).length, 1);
+  } finally { fx.cleanup(); }
+});
+
+test('a desktop copy whose version cannot be read is never reported as current', () => {
+  const fx = makeFixture();
+  try {
+    machine(fx.dir, { cli: '0.31.95', marketplace: '0.31.95', desktop: null });
+    const { paths } = desktopAccounts(fx.dir, [{ account: 'acct-a', org: 'org-a', versions: ['0.31.95'] }]);
+    writeFileSync(join(paths[0], '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'agent-companion' }));
+    const j = run(fx, ['--json']).json;
+    assert.equal(j.verdict.ok, false);
+    assert.doesNotMatch(j.verdict.line, /all copies current/);
+    assert.match(j.verdict.line, /desktop copy \(plugin_ACCTA0, account acct-a\/org-a\) has no readable version/);
+  } finally { fx.cleanup(); }
+});
+
+test('desktopCopies finds the rpm layout from the app data dir, from the rpm dir, and the older sessions layout', () => {
+  const fx = makeFixture();
+  try {
+    desktopAccounts(fx.dir, [{ account: 'acct-a', org: 'org-a', versions: ['0.31.94'] }, { account: 'acct-b', org: 'org-b', versions: ['0.31.95'] }]);
+    const byData = desktopCopies([join(fx.dir, 'desktop')]);
+    const byRpm = desktopCopies([join(fx.dir, 'desktop', 'rpm')]);
+    assert.deepEqual(byData.map((c) => [c.account, c.org, c.version]), [['acct-a', 'org-a', '0.31.94'], ['acct-b', 'org-b', '0.31.95']]);
+    assert.deepEqual(byRpm.map((c) => c.path), byData.map((c) => c.path));
+    // the older layout: <root>/<account>/<org>/rpm/plugin_<id>
+    const old = join(fx.dir, 'old-sessions', 'acct-c', 'org-c', 'rpm', 'plugin_OLD');
+    writeManifest(old, '0.29.1');
+    const legacy = desktopCopies([join(fx.dir, 'old-sessions')]);
+    assert.deepEqual(legacy.map((c) => [c.account, c.org, c.version]), [['acct-c', 'org-c', '0.29.1']]);
+  } finally { fx.cleanup(); }
+});
+
+test('a manifest.json that lists skills, not plugins (the app\'s skills folder), is not a desktop account', () => {
+  const fx = makeFixture();
+  try {
+    const sessions = join(fx.dir, 'desktop', 'local-agent-mode-sessions');
+    mkdirSync(join(sessions, 'skills-plugin', 'org-x', 'acct-x'), { recursive: true });
+    writeFileSync(join(sessions, 'skills-plugin', 'org-x', 'acct-x', 'manifest.json'), JSON.stringify({ skills: [{ name: 'docs' }] }));
+    desktopAccounts(fx.dir, [{ account: 'acct-a', org: 'org-a', versions: null }]);
+    const found = scanDesktopAccounts([sessions, join(fx.dir, 'desktop', 'rpm')]);
+    assert.deepEqual(found.map((a) => [a.account, a.org, a.copies.length]), [['acct-a', 'org-a', 0]]);
+  } finally { fx.cleanup(); }
 });

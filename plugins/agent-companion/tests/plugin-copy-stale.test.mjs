@@ -28,7 +28,7 @@ test('a desktop copy two releases behind for more than 6 hours fires, names the 
     assert.equal(sigs.length, 1, JSON.stringify(sigs));
     const s = sigs[0];
     assert.equal(s.dispatch, 'desktop-plugin-refresh');
-    assert.match(s.detail, /desktop copy \(plugin_FIX0\) is 0\.29\.22/);
+    assert.match(s.detail, /desktop copy \(plugin_FIX0, account [^)]+\) is 0\.29\.22/);
     assert.match(s.detail, /marketplace has had 0\.29\.24 for 10 h/);
     assert.match(s.detail, /Desktop Code-tab sessions/);
     assert.match(s.detail, /disable, then re-enable, agent-companion in the DESKTOP plugin manager/);

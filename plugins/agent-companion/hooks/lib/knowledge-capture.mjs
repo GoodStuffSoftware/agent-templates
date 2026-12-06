@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { userOwnText } from './rules.mjs';
 import { configDir, stateDir, appendLog, telemetryDir, opt } from './context.mjs';
 import { knowledgeMode } from './knowledge-hook-mode.mjs';
-import { editKnowledge, upsertInto } from './knowledge-store.mjs';
+import { editKnowledge, upsertInto, isLive } from './knowledge-store.mjs';
 
 export const REMEMBER_MAX = 200;
 export const FRUSTRATION_MAX = 350;
@@ -247,12 +247,22 @@ export function guardRefusalCapture({ now = new Date(), file, throttleMs = 3600 
     try { writeFileSync(marker, now.toISOString()); } catch { /* fail open */ }
     if (!found.length) return [];
     const at = now.toISOString();
-    const res = editKnowledge((recs) => found.map(({ guard, agentType, n }) => upsertInto(recs, {
-      id: `guard-refusals-${slug(guard)}-${slug(agentType)}`,
-      text: `The ${guard} guard keeps refusing ${agentType} workers: add a clause to the ${agentType} brief that avoids the refused call, or tune the guard.`,
-      kind: 'lesson', triggers: [], enforce: 'inform',
-      source: { by: 'agent', at, quote: `${n} refusals in 7 days` },
-    }, { now: at })));
+    // Each (guard, agent type) pair is its own proposal under its own fixed id. mode 'add' skips the overlap search: the text is a
+    // template around the pair, so two pairs always look like near-copies and 'auto' would supersede one with the next (a chain that
+    // closes every older proposal). The id alone finds the pair's own record, which is then updated. A record under that id that
+    // is retired or superseded was closed on purpose (or by an older run of this bug): leave it, do not re-propose, do not throw
+    // (a throw aborts the whole batch and logs one error row every hour).
+    const res = editKnowledge((recs) => found.flatMap(({ guard, agentType, n }) => {
+      const id = `guard-refusals-${slug(guard)}-${slug(agentType)}`;
+      const have = recs.find((r) => r && r.id === id);
+      if (have && !isLive(have)) return [];
+      return [upsertInto(recs, {
+        id,
+        text: `The ${guard} guard keeps refusing ${agentType} workers: add a clause to the ${agentType} brief that avoids the refused call, or tune the guard.`,
+        kind: 'lesson', triggers: [], enforce: 'inform',
+        source: { by: 'agent', at, quote: `${n} refusals in 7 days` },
+      }, { now: at, mode: 'add' })];
+    }));
     if (!res.ok) { captureError('guard', new Error(res.reason), {}); return []; }
     return res.result;
   } catch (e) {

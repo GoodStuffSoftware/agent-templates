@@ -192,3 +192,48 @@ test('guardRefusalCapture: one pending proposal, a later pass updates it, thrott
     assert.match(recs[0].id, /^guard-refusals-scope-tripwire-writer$/);
   } finally { fx.cleanup(); }
 });
+
+// The proposal text is a template around (guard, agent type), so two different pairs read as near-copies of each other. Each pair
+// is its own proposal with its own fixed id: one pair must never supersede another, in one pass or across passes.
+test('guardRefusalCapture: different (guard, agent type) pairs stay separate pending proposals, never a supersede chain', () => {
+  const fx = makeFixture();
+  try {
+    const file = join(process.env.AGENT_COMPANION_STATE_DIR, 'telemetry', 'denials.jsonl');
+    mkdirSync(dirname(file), { recursive: true });
+    const pairs = [['scope-tripwire', 'writer'], ['release-hold', 'reviewer'], ['worker-wait', 'lookup']];
+    const lines = (ps) => ps.flatMap(([g, a]) => [0, 1, 2].map((d) => JSON.stringify(denial(a, d, g)))).join('\n') + '\n';
+    writeFileSync(file, lines(pairs.slice(0, 2)));
+    const a = guardRefusalCapture({ now: new Date(NOW), file });
+    assert.deepEqual(a.map((x) => x.action), ['added', 'added']);
+    writeFileSync(file, lines(pairs));
+    const b = guardRefusalCapture({ now: new Date(NOW + 2 * 3600000), file });
+    assert.deepEqual(b.map((x) => x.action).sort(), ['added', 'updated', 'updated']);
+    const recs = live();
+    assert.equal(recs.length, 3);
+    assert.ok(recs.every((r) => r.status === 'pending' && !r.superseded_by && !r.supersedes), JSON.stringify(recs.map((r) => [r.id, r.status])));
+    assert.equal(rows('knowledge-capture-errors.jsonl').length, 0);
+  } finally { fx.cleanup(); }
+});
+
+// An operator who retired a proposal (or a store that already holds a superseded one) means "not now": the hourly pass leaves that
+// record alone, logs no error every hour, and still writes the proposals for the other pairs in the same pass.
+test('guardRefusalCapture: a proposal whose id is retired or superseded is skipped quietly, the other pairs are still written', () => {
+  for (const status of ['retired', 'superseded']) {
+    const fx = makeFixture();
+    try {
+      const file = join(process.env.AGENT_COMPANION_STATE_DIR, 'telemetry', 'denials.jsonl');
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, [['release-hold', 'reviewer'], ['worker-wait', 'lookup']].flatMap(([g, a]) => [0, 1, 2].map((d) => JSON.stringify(denial(a, d, g)))).join('\n') + '\n');
+      const closed = { id: 'guard-refusals-release-hold-reviewer', kind: 'lesson', scope: { level: 'global' }, triggers: [], enforce: 'inform', text: 'The release-hold guard keeps refusing reviewer workers: add a clause to the reviewer brief that avoids the refused call, or tune the guard.', status, valid_from: '2026-12-01T00:00:00.000Z', valid_to: '2026-12-02T00:00:00.000Z', source: { by: 'agent', at: '2026-12-01T00:00:00.000Z' } };
+      if (status === 'superseded') closed.superseded_by = 'some-other-record'; else closed.retired_from = 'pending';
+      mkdirSync(dirname(knowledgePath()), { recursive: true });
+      writeFileSync(knowledgePath(), JSON.stringify({ version: 1, records: [closed] }));
+      const res = guardRefusalCapture({ now: new Date(NOW), file });
+      assert.deepEqual(res.map((x) => [x.action, x.id]), [['added', 'guard-refusals-worker-wait-lookup']], status);
+      assert.equal(rows('knowledge-capture-errors.jsonl').length, 0, `${status}: no error row`);
+      const recs = live();
+      assert.equal(recs.find((r) => r.id === closed.id).status, status, 'the closed record is left as it was');
+      assert.equal(recs.find((r) => r.id === 'guard-refusals-worker-wait-lookup').status, 'pending');
+    } finally { fx.cleanup(); }
+  }
+});

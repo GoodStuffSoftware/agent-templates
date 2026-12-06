@@ -5,11 +5,15 @@
 //   - the CLI plugin cache (~/.claude/plugins/cache/<marketplace>/<plugin>/<ver>/),
 //     the copy recorded in installed_plugins.json. CLI sessions run from it.
 //   - the desktop app's own copy, one per account/org:
-//     <desktop data>/local-agent-mode-sessions/<acct>/<org>/rpm/plugin_<id>/
+//     <desktop data>/rpm/<acct>/<org>/plugin_<id>/  (listed in that folder's
+//     manifest.json; the older layout was
+//     <desktop data>/local-agent-mode-sessions/<acct>/<org>/rpm/plugin_<id>/)
 //     (the app's RemotePluginManager syncs it from claude.ai, not from the CLI
 //     cache). Desktop Code-tab sessions run their hooks and skills from it.
-//     When the app has none (e.g. after the plugin was disabled and re-enabled
-//     in its plugin manager), desktop sessions load the CLI cache copy instead.
+//     An rpm entry shadows the CLI install for that account. When an account
+//     folder has none (e.g. after the plugin was disabled and re-enabled in
+//     its plugin manager), desktop sessions of that account load the CLI
+//     cache copy instead.
 //   - the marketplace clone (~/.claude/plugins/marketplaces/<marketplace>/),
 //     which is what `claude plugin update` installs FROM.
 // On 2026-10-02 the desktop copy was 0.29.22 while the CLI copy was 0.29.24:
@@ -355,61 +359,88 @@ export function lagStart(market, copyVersion, fallbackMs = null) {
 // The desktop app's copies.
 // ---------------------------------------------------------------------------
 
-// Where the desktop app keeps local-agent-mode-sessions. With the home
-// redirected (tests, a sandboxed run), never the real app data: a test (or a sandboxed run) must not
-// see the operator's real desktop copies.
+// Where the desktop app keeps its plugin copies: <data>/rpm/<acct>/<org>/
+// plugin_<id> now, <data>/local-agent-mode-sessions/<acct>/<org>/rpm/plugin_<id>
+// in older builds. Both are roots; a missing one is simply empty. With the home
+// redirected (tests, a sandboxed run), never the real app data: a test (or a
+// sandboxed run) must not see the operator's real desktop copies.
 export function desktopSessionRoots({ env = process.env, platform = process.platform, home = homeRoot() } = {}) {
-  if (env.AGENT_COMPANION_DESKTOP_DIR) return [env.AGENT_COMPANION_DESKTOP_DIR];
+  const both = (data) => [join(data, 'rpm'), join(data, 'local-agent-mode-sessions')];
+  // The test seam names the app's data folder itself; it is scanned as a root
+  // too (three levels reach <data>/rpm/<acct>/<org> and <data>/<acct>/<org>/rpm).
+  if (env.AGENT_COMPANION_DESKTOP_DIR) return [env.AGENT_COMPANION_DESKTOP_DIR, ...both(env.AGENT_COMPANION_DESKTOP_DIR).slice(1)];
   const redirected = resolve(home) !== resolve(homedir());
   if (platform === 'win32') {
     const appData = (!redirected && env.APPDATA) || join(home, 'AppData', 'Roaming');
-    return [join(appData, 'Claude', 'local-agent-mode-sessions')];
+    return both(join(appData, 'Claude'));
   }
   if (platform === 'darwin') {
-    return [join(home, 'Library', 'Application Support', 'Claude', 'local-agent-mode-sessions')];
+    return both(join(home, 'Library', 'Application Support', 'Claude'));
   }
   const xdg = (!redirected && env.XDG_CONFIG_HOME) || join(home, '.config');
-  return [join(xdg, 'Claude', 'local-agent-mode-sessions')];
+  return both(join(xdg, 'Claude'));
 }
 
 function subdirs(dir) {
   try { return readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { return []; }
 }
 
-// Every rpm/plugin_<id> directory whose manifest names `name`. The layout is
-// <root>/<acct>/<org>/rpm/plugin_<id>; looked for at depth 0-2 so a layout
-// change of one level does not blind it. Directories are only listed, never
-// descended into past the rpm folder.
-export function desktopCopies(roots = desktopSessionRoots(), name = PLUGIN_NAME) {
-  const out = [];
-  const rpmDirs = new Set();
+// Every desktop account folder under `roots`: a directory holding plugin_<id>
+// folders (and the app's manifest.json), found up to three levels below a
+// root, which covers <data>/rpm/<acct>/<org>, <data>/rpm as a root, and the
+// older <root>/<acct>/<org>/rpm. plugin_<id> folders are never descended into.
+// A copy of `name` is a plugin_<id> folder whose plugin.json names it, or that
+// the folder's manifest.json lists under that name. Returns, sorted by path,
+// [{ account, org, path, copies: [{ kind: 'desktop-rpm', id, version, path,
+// mtime, account, org }] }]; an account folder without a copy has copies: [].
+export function desktopAccounts(roots = desktopSessionRoots(), name = PLUGIN_NAME) {
+  const containers = new Map();
   for (const root of roots) {
-    const level = [root];
-    for (let depth = 0; depth <= 2; depth += 1) {
-      const next = [];
-      for (const d of level) {
-        if (existsSync(join(d, 'rpm'))) rpmDirs.add(join(d, 'rpm'));
-        if (depth < 2) for (const s of subdirs(d)) if (s !== 'rpm') next.push(join(d, s));
-      }
-      level.splice(0, level.length, ...next);
-    }
+    const walk = (dir, depth) => {
+      const subs = subdirs(dir);
+      // (a manifest.json that lists no `plugins` is another app folder's, e.g. the skills one)
+      const isContainer = subs.some((s) => s.startsWith('plugin_')) || Array.isArray(readJson(join(dir, 'manifest.json'))?.plugins);
+      if (isContainer && depth > 0) { containers.set(resolve(dir), { dir, root }); return; }
+      if (depth >= 3) return;
+      for (const s of subs) if (!s.startsWith('plugin_')) walk(join(dir, s), depth + 1);
+    };
+    walk(root, 0);
   }
-  for (const rpm of [...rpmDirs].sort()) {
-    for (const id of subdirs(rpm)) {
+  const out = [];
+  for (const [, { dir, root }] of [...containers.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    // account/org = the last two path segments below the root, `rpm` aside.
+    const segs = resolve(dir).slice(resolve(root).length).split(/[\\/]+/).filter((s) => s && s !== 'rpm');
+    const org = segs.length ? segs[segs.length - 1] : null;
+    const account = segs.length > 1 ? segs[segs.length - 2] : null;
+    const listed = new Set();
+    const list = readJson(join(dir, 'manifest.json'));
+    for (const p of Array.isArray(list?.plugins) ? list.plugins : []) {
+      if (p && p.name === name && typeof p.id === 'string') listed.add(p.id);
+    }
+    const copies = [];
+    for (const id of subdirs(dir)) {
       if (!id.startsWith('plugin_')) continue;
-      const p = join(rpm, id);
+      const p = join(dir, id);
       const m = readManifest(p);
-      if (!m || m.name !== name) continue;
-      out.push({
+      if (!(m && m.name === name) && !(listed.has(id) && (!m || m.name === undefined))) continue;
+      copies.push({
         kind: 'desktop-rpm',
         id,
-        version: typeof m.version === 'string' && m.version ? m.version : null,
+        version: m && typeof m.version === 'string' && m.version ? m.version : null,
         path: p,
         mtime: isoOrNull(statMs(p)),
+        account,
+        org,
       });
     }
+    out.push({ account, org, path: dir, copies });
   }
   return out;
+}
+
+// Every rpm copy of `name`, in every account folder.
+export function desktopCopies(roots = desktopSessionRoots(), name = PLUGIN_NAME) {
+  return desktopAccounts(roots, name).flatMap((a) => a.copies);
 }
 
 // ---------------------------------------------------------------------------
@@ -525,6 +556,22 @@ export function desktopSummary(desktop) {
   return { present, count: desktop.length, usesCliCache: !present };
 }
 
+// Per desktop account folder: which copy its sessions load. An rpm entry
+// shadows the CLI install; an account with no rpm entry loads the CLI install.
+// [{ account, org, path, loads: 'rpm-copy' | 'cli-install', loadsVersion,
+//    copies: [{ id, version, path }] }]
+export function desktopAccountStates(accounts, cli) {
+  const cliVersion = cli[0]?.version ?? null;
+  return accounts.map((a) => ({
+    account: a.account,
+    org: a.org,
+    path: a.path,
+    loads: a.copies.length ? 'rpm-copy' : 'cli-install',
+    loadsVersion: a.copies.length ? (a.copies[0].version ?? null) : cliVersion,
+    copies: a.copies.map((c) => ({ id: c.id, version: c.version, path: c.path })),
+  }));
+}
+
 // Gather everything. Options are all seams for tests; the defaults read the
 // machine. `remote` runs the optional network read.
 export function collect({
@@ -540,22 +587,34 @@ export function collect({
   const stray = strayCopies(claudeDirPath);
   const marketplaceName = ((cli[0] || stray[0])?.key.split('@')[1]) || 'agent-templates';
   const market = marketplaceInfo(claudeDirPath, marketplaceName);
-  const desktop = desktopCopies(desktopRoots);
+  const accounts = desktopAccounts(desktopRoots);
+  const desktop = accounts.flatMap((a) => a.copies);
   const self = thisCopy(root, claudeDirPath);
   const remoteInfoResult = remote
     ? remoteInfo({ sourceUrl: market.sourceUrl, marketplaceCommit: market.commit, timeoutMs, ...(run ? { run } : {}) })
     : null;
 
-  // Latest = the highest version seen at the source: the marketplace clone,
-  // and origin/main when it was read.
+  // Latest = the highest version seen: the marketplace clone, origin/main when
+  // it was read, and every installed copy (the CLI install and each desktop
+  // rpm copy). The installed copies count because a marketplace clone that has
+  // not been refreshed lags an install that was updated another way, and a copy
+  // behind the newest install is behind, whatever the clone says.
   let latest = null;
   let latestFrom = null;
-  const consider = (v, from) => {
+  let installedSinceMs = null;
+  const consider = (v, from, sinceIso = null) => {
     if (!v || compareVersions(v, v) === null) return;
-    if (latest === null || compareVersions(v, latest) === 1) { latest = v; latestFrom = from; }
+    if (latest === null || compareVersions(v, latest) === 1) {
+      latest = v;
+      latestFrom = from;
+      const t = sinceIso ? Date.parse(sinceIso) : NaN;
+      installedSinceMs = Number.isFinite(t) ? t : null;
+    }
   };
   consider(market.version, 'marketplace clone');
   consider(remoteInfoResult?.version, 'origin/main');
+  for (const c of cli) consider(c.version, 'installed copy', c.lastUpdated);
+  for (const d of desktop) consider(d.version, 'installed copy', d.mtime);
 
   // The lag clock's fallback: when the marketplace's latest version was
   // published. Only meaningful when `latest` came from the marketplace clone.
@@ -563,7 +622,7 @@ export function collect({
 
   const copies = [];
   for (const c of cli) copies.push({ ...c, label: `CLI cache copy (${c.scope} scope)`, sessions: KIND_SESSIONS['cli-cache'], fix: CLI_FIX });
-  for (const d of desktop) copies.push({ ...d, label: `desktop copy (${d.id})`, sessions: KIND_SESSIONS['desktop-rpm'], fix: DESKTOP_FIX });
+  for (const d of desktop) copies.push({ ...d, label: `desktop copy (${d.id}${d.account || d.org ? `, account ${[d.account, d.org].filter(Boolean).join('/')}` : ''})`, sessions: KIND_SESSIONS['desktop-rpm'], fix: DESKTOP_FIX });
   // THIS copy is one of the above when its path matches; mark it. Otherwise it
   // is listed on its own: a CLI cache or desktop folder that is not the
   // installed one is an OLD copy this session loaded before an update, and is
@@ -608,6 +667,13 @@ export function collect({
         c.behindSince = isoOrNull(start.ms);
         c.behindBasis = start.basis;
       }
+    } else if (c.stale && latestFrom === 'installed copy' && installedSinceMs !== null) {
+      // The newest version is an install on this machine: the lag runs from
+      // when that install was updated (the CLI record's lastUpdated, or the
+      // desktop folder's modified time).
+      c.behindMs = Math.max(0, now - installedSinceMs);
+      c.behindSince = isoOrNull(installedSinceMs);
+      c.behindBasis = 'installed';
     }
   }
 
@@ -625,6 +691,7 @@ export function collect({
     projectCopies: stray,
     desktop,
     desktopCopy: desktopSummary(desktop),
+    desktopAccounts: desktopAccountStates(accounts, cli),
     marketplace: market,
     remote: remoteInfoResult,
     latest: latest ? { version: latest, from: latestFrom } : null,
@@ -659,6 +726,10 @@ export function verdictFor({ copies, latest, market, marketBehindRemote, remoteI
     return c.sessionCopy ? 'fix: restart the session (or /reload-plugins)' : 'fix: run claude plugin update --scope user';
   };
   const parts = stale.map((c) => `${c.label} is ${c.version}, latest is ${latest} (${c.sessions ? `${c.sessions} ${c.sessionCopy ? 'runs' : 'run'} the older plugin` : 'older'}) - ${clause(c)}`);
+  // A copy the script found but whose version it cannot read is not "current":
+  // the line must not say every copy is, so it is named.
+  const unreadable = copies.filter((c) => c.judged !== false && (c.kind === 'cli-cache' || c.kind === 'desktop-rpm') && !c.version);
+  for (const c of unreadable) parts.push(`${c.label} has no readable version, so it cannot be called current - fix: ${c.kind === 'desktop-rpm' ? DESKTOP_FIX_SHORT : 'run claude plugin update --scope user'}`);
   if (marketBehindRemote) {
     parts.push(`marketplace clone is ${market.version}, origin/main is ${remoteInfoResult.version} - fix: run claude plugin marketplace update agent-templates`);
   }
@@ -676,7 +747,7 @@ export function verdictFor({ copies, latest, market, marketBehindRemote, remoteI
   }
   return {
     ok: false,
-    stale: stale.map((c) => c.label),
+    stale: [...stale, ...unreadable].map((c) => c.label),
     ...(strayClause ? { strayCopies: stray.length } : {}),
     line: `STALE: ${parts.join('; ')}${strayClause ? `; ${strayClause}` : ''}`,
     ...(note ? { note } : {}),
@@ -705,6 +776,7 @@ function ago(ms) {
 const BASIS = {
   'release-commit': 'by release commit',
   'latest-release': 'since the latest release',
+  installed: 'since the newer copy was installed',
 };
 
 export function renderText(r) {
@@ -729,8 +801,19 @@ export function renderText(r) {
       const cp = r.copies.find((x) => x.kind === 'desktop-rpm' && x.path === d.path);
       L.push(`Desktop copy:   ${d.version || '?'}  ${d.id}  modified ${d.mtime || '?'}  ${d.path}${cp ? flag(cp) : ''}`);
     }
+  } else if ((r.desktopAccounts || []).length) {
+    L.push('Desktop copy:   no rpm copy in any desktop account folder; they load the CLI cache copy');
   } else {
     L.push('Desktop copy:   no separate desktop copy; desktop sessions load the CLI cache copy');
+  }
+  for (const a of r.desktopAccounts || []) {
+    const who = [a.account, a.org].filter(Boolean).join('/') || a.path;
+    if (a.loads === 'rpm-copy') {
+      const stale = a.copies.some((c) => r.copies.some((x) => x.kind === 'desktop-rpm' && x.path === c.path && x.stale));
+      L.push(`Desktop account ${who}:  loads its own rpm copy ${a.loadsVersion || '?'} (shadows the CLI install)${stale ? '  <- STALE' : ''}`);
+    } else {
+      L.push(`Desktop account ${who}:  no rpm copy; loads the CLI install ${a.loadsVersion || '?'}`);
+    }
   }
   const m = r.marketplace;
   L.push(m.found

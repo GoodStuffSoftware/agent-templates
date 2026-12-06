@@ -9,11 +9,16 @@ Claude Code keeps more than one copy of this plugin:
 
 - **CLI cache** (`~/.claude/plugins/cache/<marketplace>/agent-companion/<ver>/`),
   the copy `installed_plugins.json` records. CLI sessions run it.
-- **Desktop copy** (`%APPDATA%\Claude\local-agent-mode-sessions\<acct>\<org>\rpm\plugin_<id>\`,
-  the equivalent folder on macOS and Linux). The desktop app may keep its own
-  copy, synced from claude.ai, not from the CLI cache; Desktop Code-tab sessions
-  run their hooks and skills from it. When the app has none, desktop sessions
-  use the CLI cache copy, and the script says so.
+- **Desktop copy** (`%APPDATA%\Claude\rpm\<acct>\<org>\plugin_<id>\`, listed in
+  that folder's `manifest.json`; the equivalent folder on macOS and Linux; older
+  app builds used `local-agent-mode-sessions\<acct>\<org>\rpm\`). The desktop app
+  may keep its own copy, synced from claude.ai, not from the CLI cache; Desktop
+  Code-tab sessions of that account run their hooks and skills from it, and it
+  shadows the CLI install. Every account folder is checked, and the report says
+  per account which copy it loads. When the app has none, desktop sessions
+  use the CLI cache copy (that account loads the CLI install), and the script
+  says so. A copy behind the newest installed version
+  (the CLI install included) is STALE, with its account folder and version.
 - **Marketplace clone** (`~/.claude/plugins/marketplaces/<marketplace>/`), what
   `claude plugin update` installs from.
 
