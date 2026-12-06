@@ -1,0 +1,99 @@
+// Session checkpoint triggers. One entry, four events (told apart by --event):
+//   prompt      UserPromptSubmit: a whole-line "CHECKPOINT: account switch (session-sync)" asks the main session to run
+//               the checkpoint skill (additionalContext, about 60 tokens)
+//   chapter     PostToolUse mark_chapter: a phase-boundary nudge, debounced by the marker's age
+//   precompact  PreCompact: one stdout line pointing the summary at the marker and the state file
+//   compact     SessionStart(compact): re-inject the marker's pointers and the tail of its state file
+// Main session only. Fails open: any error is silence (exit 0, no output). The marker contract and the helpers live in
+// scripts/lib/checkpoint.mjs; docs/CHECKPOINT.md (stage 3) describes the whole flow.
+//
+// Options: checkpoint (default true), checkpoint_phase_min_minutes (20), checkpoint_reinject_chars (3000, ceiling 9000).
+
+import { readFileSync } from 'node:fs';
+import { readStdin, opt, passthrough, callerIsSubagent, sessionIsSubagent } from './lib/context.mjs';
+import { parseTrigger, readMarker, markerPath } from '../scripts/lib/checkpoint.mjs';
+
+const REINJECT_DEFAULT = 3000;
+const REINJECT_CEILING = 9000;
+const MARKER_MAX_AGE_MS = 24 * 3600 * 1000;
+const PROMPT_SCAN_BYTES = 64 * 1024;
+
+function eventArg() {
+  const i = process.argv.indexOf('--event');
+  return i >= 0 ? String(process.argv[i + 1] || '') : '';
+}
+
+function emit(hookEventName, text) {
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName, additionalContext: text } }));
+  process.exit(0);
+}
+
+const ageMs = (m) => {
+  const t = Date.parse(m && m.at);
+  return Number.isFinite(t) ? Date.now() - t : Infinity;
+};
+
+function onPrompt(p) {
+  if (callerIsSubagent(p)) return;
+  const prompt = typeof p.prompt === 'string' ? p.prompt.slice(0, PROMPT_SCAN_BYTES) : '';
+  if (parseTrigger(prompt) !== 'account-switch') return;
+  const sid = String(p.session_id || '');
+  const tp = typeof p.transcript_path === 'string' ? p.transcript_path : '';
+  emit('UserPromptSubmit',
+    `[agent-companion] CHECKPOINT requested by session-sync (reason account-switch). Run the checkpoint skill now, before other work: session ${sid}, transcript ${tp}. End with its CHECKPOINT and COMPACT lines.`);
+}
+
+function onChapter(p) {
+  if (callerIsSubagent(p)) return;
+  if (!/^mcp__ccd_session__mark_chapter$/.test(String(p.tool_name || ''))) return;
+  const sid = String(p.session_id || '');
+  if (!sid) return;
+  const min = Number(opt('checkpoint_phase_min_minutes', 20));
+  const m = readMarker(sid);
+  if (m && ageMs(m) < (Number.isFinite(min) ? min : 20) * 60000) return;
+  emit('PostToolUse',
+    `[agent-companion] Phase boundary: run the checkpoint skill (reason phase-boundary, session ${sid}).`);
+}
+
+function onPrecompact(p) {
+  if (callerIsSubagent(p)) return;
+  const sid = String(p.session_id || '');
+  const m = sid ? readMarker(sid) : null;
+  if (!m || !Array.isArray(m.files) || !m.files.length) return;
+  process.stdout.write(`Keep verbatim in the summary: session checkpoint ${markerPath(sid)} (written ${m.at}); state file ${m.files[0]}.\n`);
+  process.exit(0);
+}
+
+function onCompact(p) {
+  if (sessionIsSubagent(p)) return;
+  if (p.source !== undefined && p.source !== 'compact') return;
+  const sid = String(p.session_id || '');
+  const m = sid ? readMarker(sid) : null;
+  if (!m || !Array.isArray(m.files) || !m.files.length) return;
+  if (ageMs(m) > MARKER_MAX_AGE_MS) return;
+  let cap = Number(opt('checkpoint_reinject_chars', REINJECT_DEFAULT));
+  if (!Number.isFinite(cap) || cap <= 0) cap = REINJECT_DEFAULT;
+  cap = Math.min(cap, REINJECT_CEILING);
+  const lines = [`[agent-companion: checkpoint ${m.at}, reason ${m.reason}] Durable state was offloaded before this compaction:`];
+  for (const f of m.files) lines.push(`- ${f}`);
+  try {
+    const text = readFileSync(String(m.files[0]), 'utf8');
+    if (text.trim()) {
+      const tail = text.length > cap ? text.slice(text.length - cap) : text;
+      lines.push(`--- ${m.files[0]} (SESSION-STATE, last ${tail.length} chars) ---`, tail);
+    }
+  } catch { /* pointers only */ }
+  emit('SessionStart', lines.join('\n'));
+}
+
+try {
+  const p = readStdin();
+  if (opt('checkpoint', true) && p && typeof p === 'object') {
+    const ev = eventArg();
+    if (ev === 'prompt') onPrompt(p);
+    else if (ev === 'chapter') onChapter(p);
+    else if (ev === 'precompact') onPrecompact(p);
+    else if (ev === 'compact') onCompact(p);
+  }
+} catch { /* fail open */ }
+passthrough();
