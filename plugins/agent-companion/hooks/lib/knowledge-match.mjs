@@ -3,11 +3,13 @@
 // this event, and what do they say". It never reads the file, never writes, never throws into a hook:
 //   const kn = await openKnowledge();               // loadKnowledge() + the gate checker, only when a record has a gate
 //   const { fires, shadow } = matchKnowledge(event, kn);
-// Regexes are compiled once per process (cache keyed by source); a source over REGEX_MAX chars, or one that does not
-// compile, is skipped (the trigger never matches), never thrown.
+// Regexes are compiled once per process (cache keyed by source, regex-safety.mjs); a source that does not compile is
+// skipped (the trigger never matches), never thrown. There is no length limit, and a slow pattern still runs, under a
+// vm timeout and a per-hook budget (regex-safety.mjs).
 
 import { rolloutActive } from './context.mjs';
-import { loadKnowledge, REGEX_MAX, CHANNELS } from './knowledge-store.mjs';
+import { loadKnowledge, CHANNELS } from './knowledge-store.mjs';
+import { compileSource, regexTest } from './regex-safety.mjs';
 
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 
@@ -32,18 +34,13 @@ export async function openKnowledge({ force = false, builtins } = {}) {
 
 // ---- regex cache ------------------------------------------------------------------
 
-const _re = new Map();
-// Compile `src` once (case-insensitive). null when absent, too long, or invalid.
+// Compile `src` once (case-insensitive). null when absent or invalid.
 export function compileRegex(src) {
   if (typeof src !== 'string' || !src) return null;
-  if (_re.has(src)) return _re.get(src);
-  let re = null;
-  if (src.length <= REGEX_MAX) { try { re = new RegExp(src, 'i'); } catch { re = null; } } // validated (incl. the trial) at load
-  if (_re.size > 4000) _re.clear();
-  _re.set(src, re);
-  return re;
+  return compileSource(src);
 }
-const test = (src, s) => { const re = compileRegex(src); return !!re && re.test(s); };
+let _rec = '';
+const test = (src, s) => typeof src === 'string' && !!src && regexTest(src, s, `knowledge ${_rec}`);
 
 // ---- canonical one-line args ----------------------------------------------------------
 
@@ -210,6 +207,7 @@ export function matchKnowledge(event, kn, opts = {}) {
       if (!isObj(base) || !Array.isArray(base.triggers) || !base.triggers.length) continue;
       const rec = effectiveRecord(base, opts.now);
       if (!rec) continue;
+      _rec = String(rec.id || '');
       const status = rec.status || 'active';
       if (status !== 'active' && status !== 'shadow') continue;
       if (!inWindow(rec, nowMs)) continue;

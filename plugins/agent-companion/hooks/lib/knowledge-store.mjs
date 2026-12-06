@@ -14,11 +14,10 @@ import { configDir, stateFile, readJson, writeJsonAtomic, writeTextAtomic, appen
 import { createRequire } from 'node:module';
 import { tokenize } from './memory-index.mjs';
 import { builtinRecords } from './knowledge-builtins.mjs';
-import { regexProblem, REGEX_MAX_CHARS } from './regex-safety.mjs';
+import { regexProblem, timeLimited } from './regex-safety.mjs';
 
 export const KNOWLEDGE_VERSION = 1;
 export const TEXT_MAX = 600;
-export const REGEX_MAX = REGEX_MAX_CHARS; // same ceiling and same check as a standing rule's `when` (regex-safety.mjs)
 export const QUOTE_MAX = 200;
 export const KINDS = ['rule', 'lesson', 'preference'];
 export const ENFORCE_LEVELS = ['guard', 'remind', 'inform'];
@@ -50,6 +49,17 @@ function checkRegex(src, label, errors, required = false) {
   if (typeof src !== 'string' || (required && !src)) { errors.push(`${label} must be a non-empty regex string`); return; }
   const why = regexProblem(src);
   if (why) errors.push(`${label} ${why}`);
+}
+// The regex fields of a (valid) record that are ON but time-limited (compile, failed the slow-input trial): ['triggers[0].args', ...].
+export function limitedFields(rec) {
+  const out = [];
+  if (!isObj(rec)) return out;
+  const chk = (label, src) => { if (typeof src === 'string' && src && !regexProblem(src) && timeLimited(src)) out.push(label); };
+  const fields = { prompt: ['match'], spawn: ['match'], 'before-tool': ['tool', 'args'], 'after-tool': ['tool', 'args', 'result'] };
+  (Array.isArray(rec.triggers) ? rec.triggers : []).forEach((t, i) => { if (isObj(t)) for (const f of fields[t.on] || []) chk(`triggers[${i}].${f}`, t[f]); });
+  chk('unless', rec.unless);
+  if (isObj(rec.after)) chk('after.unless', rec.after.unless);
+  return out;
 }
 const isIso = (v) => typeof v === 'string' && ISO.test(v.trim()) && !Number.isNaN(Date.parse(/(Z|[+-]\d{2}:?\d{2})$/i.test(v.trim()) ? v.trim() : `${v.trim()}Z`));
 

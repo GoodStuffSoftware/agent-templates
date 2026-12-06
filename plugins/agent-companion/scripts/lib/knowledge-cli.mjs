@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { openKnowledge, matchKnowledge, renderInjection, denyText } from '../../hooks/lib/knowledge-match.mjs';
 import {
-  loadKnowledge, editKnowledge, upsertInto, supersedeIn, retireIn, restoreIn, similarity, sharesFamily, CHANNELS, LIVE_STATUSES, OVERLAP_THRESHOLD,
+  loadKnowledge, editKnowledge, upsertInto, supersedeIn, retireIn, restoreIn, similarity, sharesFamily, limitedFields, CHANNELS, LIVE_STATUSES, OVERLAP_THRESHOLD,
 } from '../../hooks/lib/knowledge-store.mjs';
 import { memoryRoot, loadOrBuildIndex, search, breadcrumb, displayText } from '../../hooks/lib/memory-index.mjs';
 import { dataDir } from '../../hooks/lib/context.mjs';
@@ -53,7 +53,7 @@ export const scopeSummary = (rec) => {
 };
 // One line per record for list/match output.
 export function fmtRecord(rec, width = 90) {
-  return `${rec.id}  [${rec.status || 'active'}/${rec.enforce || 'inform'}]  ${scopeSummary(rec)}  <${triggerSummary(rec)}>  ${clip(rec.text, width)}`;
+  return `${rec.id}  [${rec.status || 'active'}/${rec.enforce || 'inform'}]  ${scopeSummary(rec)}  <${triggerSummary(rec)}>  ${clip(rec.text, width)}${limitedFields(rec).length ? '  [time-limited]' : ''}`;
 }
 const str = (v) => (typeof v === 'string' ? v : undefined);
 
@@ -96,6 +96,8 @@ const show = {
     out(`text:     ${rec.text}`);
     for (const k of ['unless', 'repeat', 'deny_first', 'gate', 'legacy', 'activeFrom', 'supersedes', 'superseded_by', 'valid_from', 'valid_to']) if (rec[k] !== undefined) out(`${`${k}:`.padEnd(10)}${typeof rec[k] === 'string' ? rec[k] : JSON.stringify(rec[k])}`);
     if (rec.source) out(`source:   ${JSON.stringify(rec.source)}`);
+    const lim = limitedFields(rec);
+    if (lim.length) out(`time-limited: ${lim.join(', ')} (on; slow on adversarial input, so each match is capped and a timeout counts as no match)`);
     return 0;
   },
 };
@@ -130,7 +132,7 @@ const testCmd = {
     };
     if (json) { out(JSON.stringify(result, null, 2)); return 0; }
     if (!fires.length && !shadow.length) { out(`nothing fires on ${channel}${tool ? ` ${tool}` : ''}`); return 0; }
-    for (const f of fires) out(`FIRES  ${f.id}  [${f.enforce}${f.deny ? ', deny' : ''}${f.denyFirst ? ', deny-first' : ''}]  ${f.chars} chars`);
+    for (const f of fires) out(`FIRES  ${f.id}  [${f.enforce}${f.deny ? ', deny' : ''}${f.denyFirst ? ', deny-first' : ''}${limitedFields(f.record).length ? ', time-limited' : ''}]  ${f.chars} chars`);
     for (const f of shadow) out(`SHADOW ${f.id}  [${f.enforce}]  (logged only, never delivered)`);
     if (result.deny) out(`--- deny reason ---\n${result.deny}`);
     if (result.inject) out(`--- injected text ---\n${result.inject}`);

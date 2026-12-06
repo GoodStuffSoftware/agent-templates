@@ -16,11 +16,13 @@
 // disabled, never thrown — see the three-line summary in the module's own
 // test file for exactly which shape gets which treatment.
 //
-// A `when` regex is operator-authored and runs inside a hook with a 5-10
-// second timeout; a pathological pattern (catastrophic backtracking) could hang
-// that hook on every turn. regexProblem() (./regex-safety.mjs) refuses one at load:
-// a sanity length ceiling plus a bounded-time trial match. A refused rule stays
-// off and says why (`refused`), never silently.
+// A `when` regex is operator-authored and runs inside a hook with a 5 s timeout;
+// a pathological pattern (catastrophic backtracking) could hang that hook on every
+// turn. A rule never stops working because of its pattern (./regex-safety.mjs): there
+// is no length limit, and a pattern that compiles but fails the slow-input trial stays
+// ON, marked `timeLimited`, and is evaluated in a vm under a per-call timeout and a
+// per-hook budget. Only a `when` that does not compile is off, and says why
+// (`refused`), never silently.
 //
 // gate:'brevity' reads Workstream 1's resolveBrevity() from ./brevity.mjs.
 // That file is owned by a different workstream and may not exist on disk
@@ -49,7 +51,7 @@ import { configDir, opt, stateFile, readJson, rolloutActive, writeTextAtomic, ap
 import { cloudRunnersRegistered } from './cloud-runners.mjs';
 import { legacySuppressed } from './knowledge-hook-mode.mjs';
 import { releaseWorkerRepeat } from './knowledge-builtins.mjs';
-import { regexProblem } from './regex-safety.mjs';
+import { regexProblem, timeLimited, regexTest } from './regex-safety.mjs';
 
 export const RULES_VERSION = 1;
 export const SCOPES = ['user-prompt', 'always', 'session-start', 'spawn', 'event-turn'];
@@ -438,15 +440,17 @@ function compileRule(rule) {
   const configuredOn = rule.enabled !== false;
   let enabled = configuredOn;
   let when = rule.when === undefined || rule.when === null ? null : String(rule.when);
-  // A `when` that fails regexProblem() (too long, does not compile, risks catastrophic backtracking) keeps the rule OFF, and
-  // `refused` carries the reason so list, show, lint and the session-start notice can say so: it is never silent.
+  // A `when` that does not compile keeps the rule OFF, and `refused` carries the reason so list, show, lint and the
+  // session-start notice can say so: it is never silent. A slow pattern is not refused: `timeLimited` marks it.
   let refused = null;
+  let limited = false;
   if (when !== null) {
     const why = regexProblem(when);
-    if (why) { refused = `when ${why}`; enabled = false; }
+    if (why) { refused = `when ${why}`; enabled = false; } else limited = timeLimited(when);
   }
   // The same check on an `after` overlay's `when`, which effectiveRule() would otherwise skip without a word.
-  const ow = rule.after && typeof rule.after === 'object' && typeof rule.after.when === 'string' ? regexProblem(rule.after.when) : null;
+  const afterWhen = rule.after && typeof rule.after === 'object' && typeof rule.after.when === 'string' ? rule.after.when : null;
+  const ow = afterWhen !== null ? regexProblem(afterWhen) : null;
 
   return {
     id: rule.id,
@@ -454,6 +458,8 @@ function compileRule(rule) {
     configuredOn,
     refused,
     afterRefused: ow ? `after.when ${ow}` : null,
+    timeLimited: limited,
+    afterTimeLimited: afterWhen !== null && !ow && timeLimited(afterWhen),
     scope: rule.scope,
     when,
     then: rule.then,
@@ -509,6 +515,16 @@ export function ruleProblems(rules = readRules().rules) {
   for (const r of rules) {
     if (r.refused && r.configuredOn) out.push({ id: r.id, reason: r.refused });
     if (r.afterRefused) out.push({ id: r.id, reason: r.afterRefused });
+  }
+  return out;
+}
+
+// Rules that are ON but run under a time limit (a compiling pattern that failed the slow-input trial): [{ id, reason }].
+export function ruleWarnings(rules = readRules().rules) {
+  const out = [];
+  for (const r of rules) {
+    if (r.timeLimited && r.configuredOn) out.push({ id: r.id, reason: 'when is time-limited (slow on adversarial input: each match is capped and a timeout counts as no match)' });
+    if (r.afterTimeLimited) out.push({ id: r.id, reason: 'after.when is time-limited (slow on adversarial input: each match is capped and a timeout counts as no match)' });
   }
   return out;
 }
@@ -942,9 +958,7 @@ export function matchRules({ scope, text, sessionId, subagent = false, assumeChi
     if (!gateSatisfied(r.gate, sessionId, assumeChild)) return false;
     if (scope === 'always' || scope === 'session-start' || scope === 'event-turn') return true;
     if (typeof r.when !== 'string' || !r.when) return false;
-    let re;
-    try { re = new RegExp(r.when, 'i'); } catch { return false; }
-    return re.test(subject);
+    return regexTest(r.when, subject, `rule ${r.id} when`);
   });
 }
 

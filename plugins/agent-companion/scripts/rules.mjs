@@ -25,7 +25,7 @@ import { readFileSync } from 'node:fs';
 import { regexProblem } from '../hooks/lib/regex-safety.mjs';
 import {
   SCOPES, RULES_VERSION, rulesPath, readRules, appendUserRule, hasRawRuleEntry, setRuleEnabled, removeRuleEntry, matchRules, renderRules, effectiveRule, isEventTurn,
-  BUDGET_AUDIENCES, sessionStartBudget, sessionStartOverflow, overflowLine, ruleProblems, refusalNote,
+  BUDGET_AUDIENCES, sessionStartBudget, sessionStartOverflow, overflowLine, ruleProblems, ruleWarnings, refusalNote,
 } from '../hooks/lib/rules.mjs';
 
 const argv = process.argv.slice(2);
@@ -92,6 +92,8 @@ try {
           + `when=${truncate(cond, 40)}  then="${truncate(r.then, 60)}"`
           + (refusalNote(r) ? `  [off (${refusalNote(r)})]` : '')
           + (r.afterRefused ? `  [${r.afterRefused}: overlay ignored]` : '')
+          + (r.timeLimited && !refusalNote(r) ? '  [time-limited]' : '')
+          + (r.afterTimeLimited ? '  [after.when time-limited]' : '')
           + (r.superseded && !effectiveRule(r).enabled ? '  [superseded by the built-in knowledge check: ignored; remove it]' : ''),
         );
       }
@@ -107,6 +109,8 @@ try {
       console.log(JSON.stringify(r, null, 2));
       if (refusalNote(r)) console.log(`off (${refusalNote(r)})`);
       if (r.afterRefused) console.log(`${r.afterRefused}: the overlay's when is ignored`);
+      if (r.timeLimited && !refusalNote(r)) console.log('on (time-limited: the pattern is slow on adversarial input, so each match is capped and a timeout counts as no match)');
+      if (r.afterTimeLimited) console.log('after.when is time-limited as well');
       break;
     }
 
@@ -176,6 +180,11 @@ try {
       const { rules } = readRules();
       const r = findRule(rules, id);
       if (!r) { console.error(`rules ${cmd}: no rule "${id}"`); process.exit(1); }
+      if (cmd === 'enable') {
+        // A pattern that does not compile cannot run: refuse to switch it on, naming the field and the syntax error.
+        const bad = [r.refused, r.afterRefused].filter(Boolean);
+        if (bad.length) { console.error(`rules enable: not enabled: ${bad.join('; ')}. Fix the pattern in ${rulesPath()} first.`); process.exit(1); }
+      }
       persist(setRuleEnabled(id, cmd === 'enable'), cmd);
       console.log(`rules ${cmd}: "${id}" is now ${cmd === 'enable' ? 'enabled' : 'disabled'}.`);
       if (r.superseded) console.log(`rules ${cmd}: "${id}" is superseded by the built-in knowledge check (option knowledge_check): it stays off while that is on. Remove it with "remove ${id}".`);
@@ -217,9 +226,13 @@ try {
 
     case 'lint': {
       const problems = ruleProblems();
-      if (has('--json')) console.log(JSON.stringify({ problems }, null, 2));
-      else if (!problems.length) console.log('clean');
-      else for (const p of problems) console.log(`${p.id}: off (invalid: ${p.reason})`);
+      const warnings = ruleWarnings();
+      if (has('--json')) console.log(JSON.stringify({ problems, warnings }, null, 2));
+      else if (!problems.length && !warnings.length) console.log('clean');
+      else {
+        for (const p of problems) console.log(`${p.id}: off (invalid: ${p.reason})`);
+        for (const w of warnings) console.log(`${w.id}: warning: ${w.reason}`);
+      }
       process.exitCode = problems.length ? 1 : 0;
       break;
     }
@@ -246,9 +259,10 @@ try {
         let verdict;
         if (refusalNote(r)) verdict = `off (${refusalNote(r)})`;
         else if (!effectiveRule(r).enabled) verdict = 'disabled';
+        else if (matchedIds.has(r.id) && r.timeLimited) verdict = 'MATCH (time-limited)';
         else if (notEvent) verdict = 'not an event turn'; // as of now: a scheduled rule is judged by its activeFrom/after
         else if (matchedIds.has(r.id)) verdict = 'MATCH';
-        else if (r.scope === 'user-prompt' || r.scope === 'spawn') verdict = 'no text match (or gated off)';
+        else if (r.scope === 'user-prompt' || r.scope === 'spawn') verdict = r.timeLimited ? 'no match (time-limited)' : 'no text match (or gated off)';
         else verdict = 'gated off';
         console.log(`  ${verdict.padEnd(24)} ${r.id}`);
       }
