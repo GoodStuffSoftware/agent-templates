@@ -18,8 +18,19 @@ const registry = (repos) => ({ repos });
 const oneRunner = (slug = 'acme/widgets') => registry({ [slug]: { suites: { full: { triggers: [{ account: 'a', id: 'trig_x' }] } } } });
 function put(text) { mkdirSync(dirname(REG()), { recursive: true }); writeFileSync(REG(), typeof text === 'string' ? text : JSON.stringify(text)); }
 const clear = () => rmSync(REG(), { force: true });
-const ids = (scope, text) => matchRules({ scope, text, sessionId: 's1' }).map((r) => r.id);
 const BRIEF = 'Fix the parser, then run npm test and report.';
+// A fake checkout: .git/config with an origin url (no git process). Cleaned up at exit.
+const TMP = mkdtempSync(join(tmpdir(), 'cloud-gate-'));
+process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch { /* ignore */ } });
+function fakeRepo(name, url) {
+  const d = join(TMP, name);
+  mkdirSync(join(d, '.git'), { recursive: true });
+  writeFileSync(join(d, '.git', 'config'), `[core]\n\tbare = false\n[remote "origin"]\n\turl = ${url}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n`);
+  return d;
+}
+const REPO = fakeRepo('widgets', 'https://github.com/acme/widgets.git');
+const OTHER = fakeRepo('gizmos', 'git@github.com:acme/gizmos.git');
+const ids = (scope, text, cwd = REPO) => matchRules({ scope, text, sessionId: 's1', cwd }).map((r) => r.id);
 
 test('gate: closed with no file, an empty or corrupt file, no triggers; open with one trigger', () => {
   clear();
@@ -50,6 +61,52 @@ test('rules: both fire only with the gate open; the lead rule is session-start f
   assert.match(lead.then, /git pull --no-rebase/);
   assert.ok(lead.then.split('\n').length <= 3);
   assert.doesNotMatch(lead.then, /@/, 'the path placeholder is resolved');
+  clear();
+});
+
+test('gate is per repo: a registered repo fires, an unregistered one and an unresolvable cwd do not', () => {
+  put(oneRunner('acme/widgets'));
+  assert.ok(ids('spawn', BRIEF, REPO).includes('cloud-test-worker'), 'registered repo');
+  assert.ok(ids('session-start', '', REPO).includes('cloud-test-lead'), 'lead rule, registered repo');
+  assert.ok(!ids('spawn', BRIEF, OTHER).includes('cloud-test-worker'), 'unregistered repo (another runner exists)');
+  assert.ok(!ids('session-start', '', OTHER).includes('cloud-test-lead'), 'lead rule, unregistered repo');
+  const sub = join(REPO, 'src', 'deep');
+  mkdirSync(sub, { recursive: true });
+  assert.ok(ids('spawn', BRIEF, sub).includes('cloud-test-worker'), 'a subdirectory of the repo');
+  put(oneRunner('ACME/Widgets'));
+  assert.ok(ids('spawn', BRIEF, REPO).includes('cloud-test-worker'), 'slug case does not matter');
+  put(oneRunner('acme/widgets'));
+  const noRemote = join(TMP, 'noremote');
+  mkdirSync(join(noRemote, '.git'), { recursive: true });
+  writeFileSync(join(noRemote, '.git', 'config'), '[core]\n\tbare = false\n');
+  for (const bad of [null, '', '   ', join(TMP, 'does', 'not', 'exist'), TMP, noRemote]) {
+    assert.ok(!ids('spawn', BRIEF, bad).includes('cloud-test-worker'), `no fire for cwd ${JSON.stringify(bad)}`);
+    assert.ok(!ids('session-start', '', bad).includes('cloud-test-lead'), `no lead for cwd ${JSON.stringify(bad)}`);
+  }
+  assert.ok(!matchRules({ scope: 'spawn', text: BRIEF, sessionId: 's1' }).some((r) => r.id === 'cloud-test-worker'), 'no cwd at all');
+  clear();
+});
+
+test('gate: a worktree of a registered repo fires (fake layout and a real git worktree)', () => {
+  put(oneRunner('acme/widgets'));
+  // fake layout: a .git FILE pointing at <main>/.git/worktrees/<name>, which has a commondir file
+  const wt = join(TMP, 'widgets-wt');
+  const wtGit = join(REPO, '.git', 'worktrees', 'wt1');
+  mkdirSync(wtGit, { recursive: true });
+  mkdirSync(wt, { recursive: true });
+  writeFileSync(join(wtGit, 'commondir'), '../..\n');
+  writeFileSync(join(wt, '.git'), `gitdir: ${wtGit.replace(/\\/g, '/')}\n`);
+  assert.ok(ids('spawn', BRIEF, wt).includes('cloud-test-worker'), 'fake worktree');
+  assert.ok(ids('session-start', '', wt).includes('cloud-test-lead'), 'lead in a worktree');
+  // real git
+  const r = makeRepo('https://github.com/acme/widgets.git');
+  const rw = join(TMP, 'real-wt');
+  try {
+    git(r.d, 'worktree', 'add', '-q', '-b', 'leg/x', rw);
+    assert.ok(ids('spawn', BRIEF, rw).includes('cloud-test-worker'), 'real worktree');
+    put(oneRunner('acme/other'));
+    assert.ok(!ids('spawn', BRIEF, rw).includes('cloud-test-worker'), 'real worktree of an unregistered repo');
+  } finally { rmSync(rw, { recursive: true, force: true }); rmSync(r.d, { recursive: true, force: true }); }
   clear();
 });
 

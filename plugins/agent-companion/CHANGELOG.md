@@ -2,6 +2,10 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.31.95 — 2026-12-06
+
+- **Fixed: the cloud-test standing rules fired in every repo once any runner was registered.** The gate `cloud-test-runners` passed whenever the runner registry listed a trigger for any repo, so `cloud-test-worker` fired on every spawn that mentioned a test word (17 times in 1.4 hours in one repo that had no runner, matched on words inside resource-queue commands), and `cloud-test-lead` loaded in every lead session. Now the gate passes only when the repo of the hook payload `cwd` has a registered runner, by the same owner/repo slug (case-insensitive) that `scripts/cloud-test.mjs lookup` reads. The repo is found by file reads only, no git process: walk up from `cwd` to `.git`; a `.git` file (a worktree) is followed through `gitdir` and `commondir` to the shared git dir; the slug comes from `[remote "origin"] url` in its `config`. A worktree of a registered repo fires; another repo, a cwd outside a checkout, an empty or missing cwd, or a repo without an origin never fires. The session-start budget check still counts the lead rule (worst case). Cannot see: an `include` or `includeIf` config, `url.<base>.insteadOf` rewrites, a remote not named `origin`, and a brief that names a different repo than the spawner's cwd (the brief is not read). Spawn hook wall time is unchanged (about 490 ms warm and cold, before and after).
+
 ## 0.31.94 — 2026-12-06
 
 - **New: Interrupt-hook trigger for the interrupted-worker notice (hooks/interrupt-event.mjs, hooks/lib/interrupted-workers.mjs).** On Claude Code 2.1.335+ the `Interrupt` hook records one line per event in `<state>/interrupt-events/<session>.jsonl`, and the transcript scan runs on the prompt after one instead of on every prompt, with a safety scan at most every 15 minutes for what the hook does not announce (a worker stopped alone). Reporting stays once per worker and interrupt. A host that does not know the event ignores it.

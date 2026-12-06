@@ -7,7 +7,8 @@
 // It is untrusted input: a missing, empty, corrupt or oddly shaped file reads as "no runners", never a throw.
 // Only the existence of a trigger with a non-empty string id is checked here; the runner script owns the rest.
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { configFilePath } from './context.mjs';
 
@@ -47,6 +48,67 @@ export function cloudRunnersRegistered() {
 export function repoSlugFromUrl(url) {
   const m = /[:/]([^/:\s]+)\/([^/\s]+?)(?:\.git)?\/*$/.exec(String(url ?? '').trim());
   return m ? `${m[1]}/${m[2]}` : null;
+}
+
+// ---- the repo of a working directory, by file reads only (no git process) ------------------------------------------
+// Walk up from `cwd` to the first `.git`. A directory is the repo's own git dir. A FILE (a worktree) says
+// "gitdir: <main>/.git/worktrees/<name>"; that dir's `commondir` file points at the shared git dir, which holds `config`.
+// The slug comes from `[remote "origin"] url`, the remote `cloud-test.mjs lookup` reads too.
+// Limits: `include`/`includeIf` config, `url.<base>.insteadOf` rewrites and a repo whose origin is not named "origin" are not
+// seen; a cwd that is not inside a checkout (or a path that cannot be read) resolves to null, and the gate stays closed.
+function readText(p) { try { return readFileSync(p, 'utf8'); } catch { return null; } }
+
+function gitDirOf(cwd) {
+  let dir = resolve(String(cwd));
+  for (let i = 0; i < 64; i++) {
+    const dotGit = join(dir, '.git');
+    let st = null;
+    try { st = statSync(dotGit); } catch { /* none here */ }
+    if (st && st.isDirectory()) return dotGit;
+    if (st && st.isFile()) {
+      const m = /^gitdir:\s*(.+?)\s*$/m.exec(readText(dotGit) || '');
+      return m ? resolve(dir, m[1]) : null;
+    }
+    const up = dirname(dir);
+    if (up === dir) return null;
+    dir = up;
+  }
+  return null;
+}
+
+function originUrl(configText) {
+  let inOrigin = false;
+  for (const raw of configText.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('[')) { inOrigin = /^\[remote\s+"origin"\]/i.test(line); continue; }
+    if (!inOrigin) continue;
+    const m = /^url\s*=\s*(.+)$/i.exec(line);
+    if (m) return m[1].trim().replace(/^"(.*)"$/, '$1');
+  }
+  return null;
+}
+
+// "owner/repo" of the checkout containing `cwd` (a worktree counts as its repo), or null.
+export function repoSlugForCwd(cwd) {
+  try {
+    if (typeof cwd !== 'string' || !cwd.trim()) return null;
+    const gd = gitDirOf(cwd.trim());
+    if (!gd) return null;
+    const common = readText(join(gd, 'commondir'));
+    const shared = common && common.trim() ? resolve(gd, common.trim()) : gd;
+    const cfg = readText(join(shared, 'config'));
+    return cfg ? repoSlugFromUrl(originUrl(cfg)) : null;
+  } catch { return null; }
+}
+
+// The per-repo gate: true only when the registry lists a runner for the repo `cwd` belongs to.
+export function cloudRunnerForCwd(cwd) {
+  try {
+    const repos = registeredRepos();
+    if (!repos) return false;
+    const slug = repoSlugForCwd(cwd);
+    return !!slug && repos.has(slug.toLowerCase());
+  } catch { return false; }
 }
 
 function git(cwd, args) {
