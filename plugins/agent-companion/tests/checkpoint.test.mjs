@@ -38,6 +38,18 @@ test('parseTrigger: whole-line forms match, mentions and partial lines do not', 
   assert.equal(lib.parseTrigger(null), null);
 });
 
+test('parseTrigger: a fenced copy, a bullet, a mid-prose quote and a line past line 8 do not match', () => {
+  const T = 'CHECKPOINT: account switch (session-sync)';
+  assert.equal(lib.parseTrigger(`Docs:\n\`\`\`\n${T}\n\`\`\`\n`), null);
+  assert.equal(lib.parseTrigger(`~~~\n${T}\n~~~`), null);
+  assert.equal(lib.parseTrigger(`Notes:\n- ${T}\n`), null);
+  assert.equal(lib.parseTrigger(`He wrote this earlier, quoting ${T} in a sentence.`), null);
+  assert.equal(lib.parseTrigger(`${'filler\n'.repeat(8)}${T}`), null);
+  assert.equal(lib.parseTrigger(`${'filler\n'.repeat(7)}${T}`), 'account-switch');
+  // A fence that closed before the line does not hide it.
+  assert.equal(lib.parseTrigger(`\`\`\`\ncode\n\`\`\`\n${T}`), 'account-switch');
+});
+
 test('sessionIdFromPath: hashed scratchpad path, and a non-matching path', () => {
   assert.equal(lib.sessionIdFromPath(`C:/Temp/claude/hashdir/${SID}/scratchpad/SESSION-STATE.md`), SID);
   assert.equal(lib.sessionIdFromPath(`C:\\Temp\\claude\\hashdir\\${SID}\\scratchpad\\x.md`), SID);

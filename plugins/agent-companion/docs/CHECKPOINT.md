@@ -6,7 +6,7 @@ A checkpoint offloads a main session's durable state into files that already exi
 
 1. A trigger asks the session to run the `checkpoint` skill: a whole-line `CHECKPOINT: account switch (session-sync)` in a prompt, a `mark_chapter` call (phase boundary, debounced), or the operator by hand.
 2. The skill runs `scripts/checkpoint.mjs record` (data record, `state/auto-handoff/lead-<sid8>-auto-handoff.md`, secrets redacted), rewrites `<scratchpad>/SESSION-STATE.md` whole, routes new decisions, rules and facts to the decision log, `remember` and project memory, then runs `checkpoint.mjs write`.
-3. `write` verifies every named file (exists, is a file, non-empty, not whitespace-only, written since `--since`, default 30 min). On failure it exits 2 and the previous marker stays untouched. On success it writes the marker atomically and prints `CHECKPOINT ok ...` and `COMPACT: safe=.. worthwhile=..`.
+3. `write` verifies every named file (exists, is a file, non-empty, not whitespace-only, written since `--since`; the skill passes the time it started, so a file from an earlier run fails; the 30 minute default applies only when `--since` is omitted). On failure it exits 2 and the previous marker stays untouched. On success it writes the marker atomically and prints `CHECKPOINT ok ...` and `COMPACT: safe=.. worthwhile=..`.
 4. Compaction: PreCompact prints one pointer line into the summary instructions. SessionStart(`compact`) injects the marker's pointers and the tail of the state file.
 
 An agent cannot run `/compact`; the operator or autocompact does.
@@ -27,7 +27,7 @@ An agent cannot run `/compact`; the operator or autocompact does.
 CHECKPOINT: account switch (session-sync)
 ```
 
-It must be a whole line (leading `>`, `*`, `_`, backtick or `-` and spaces allowed; trailing `*`, `_`, backtick and CRLF allowed), so a wrapped cross-session message matches and a quoted mid-sentence mention does not. Only the first 64 KB of a prompt is scanned. Subagents are never nudged.
+It must open the message: a whole line within the first 8 lines (the cross-session wrapper puts one tag line above the body), outside a code fence, and not a `- ` bullet. Leading spaces, tabs, `>`, `*`, `_` and backtick are allowed; trailing spaces, tabs, `*`, `_`, backtick and CRLF are allowed. So a wrapped cross-session message matches, and a pasted doc, a fenced copy, a bullet or a quoted mention does not. Only the first 64K characters of a prompt are read. Subagents are never nudged, and no checkpoint hook prints anything in a subagent.
 
 ## Files (under `plugins/agent-companion/`)
 
@@ -45,7 +45,7 @@ It must be a whole line (leading `>`, `*`, `_`, backtick or `-` and spaces allow
 | `checkpoint` | true | Master switch for the triggers and the re-inject. |
 | `checkpoint_compact_min_tokens` | 140000 | Context size from which `/compact` is "worthwhile". Measured on one machine (250K window, about 92K after compaction, 2026-10-18); change it for yours. |
 | `checkpoint_phase_min_minutes` | 20 | A phase nudge is skipped while the marker is younger than this. |
-| `checkpoint_reinject_chars` | 3000 | Cap on the state text re-injected after compaction. Ceiling 9000 (Claude Code caps hook context at 10,000 characters). |
+| `checkpoint_reinject_chars` | 3000 | Cap on the state text re-injected after compaction. Ceiling 9000; the whole injection (pointers included, at most 10 files) stays under 9,800 characters because Claude Code caps hook context at 10,000. |
 
 ## Limits
 

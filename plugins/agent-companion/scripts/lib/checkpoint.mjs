@@ -15,12 +15,21 @@ export const REASONS = ['account-switch', 'phase-boundary'];
 export const MARKER_KEYS = ['v', 'at', 'reason', 'files', 'summaryChars'];
 
 // A whole line (markdown quote/bold/backtick decoration allowed around it); a mention inside a sentence does not match.
-export const TRIGGER_RE = /^[ \t>*_`-]*CHECKPOINT:[ \t]*account switch \(session-sync\)[ \t*_`]*\r?$/m;
+// `-` is not decoration: a "- CHECKPOINT: ..." bullet is a quote, not the opening line.
+export const TRIGGER_RE = /^[ \t>*_`]*CHECKPOINT:[ \t]*account switch \(session-sync\)[ \t*_`]*\r?$/;
+export const TRIGGER_MAX_LINES = 8;
 
+// The trigger counts only when it opens the message: within the first TRIGGER_MAX_LINES lines (the cross-session
+// wrapper puts one tag line above the body) and outside a fence. A pasted doc or a quote never fires.
 export function parseTrigger(prompt) {
   try {
-    const s = String(prompt == null ? '' : prompt).slice(0, 64 * 1024);
-    return TRIGGER_RE.test(s) ? 'account-switch' : null;
+    const lines = String(prompt == null ? '' : prompt).slice(0, 64 * 1024).split('\n', TRIGGER_MAX_LINES);
+    let fence = false;
+    for (const line of lines) {
+      if (/^[ \t]*(```|~~~)/.test(line)) { fence = !fence; continue; }
+      if (!fence && TRIGGER_RE.test(line)) return 'account-switch';
+    }
+    return null;
   } catch { return null; }
 }
 
@@ -118,14 +127,17 @@ export function writeMarkerAtomic(sid, marker) {
   return file;
 }
 
+// Tokens left after a compaction: measured on one machine (250K window, 2026-10-18). Pass postCompact to override.
+export const DEFAULT_POST_COMPACT = 92000;
+
 // The COMPACT advice line. `ctx` is tokens or null; `verified` is true only when the marker was written in this run.
-export function compactAdvice({ ctx, minTokens = 140000, postCompact = 92000, verified = false, reason = null } = {}) {
+export function compactAdvice({ ctx, minTokens = 140000, postCompact = DEFAULT_POST_COMPACT, verified = false, reason = null } = {}) {
   const safe = verified ? 'yes' : 'no';
   const k = (n) => `${Math.round(n / 1000)}K`;
   if (!Number.isFinite(ctx)) return `COMPACT: safe=${safe} worthwhile=unknown - no context reading (no transcript or no assistant usage).`;
   if (ctx < minTokens) return `COMPACT: safe=${safe} worthwhile=no - context ${k(ctx)}, under ${k(minTokens)}: not worth it.`;
   const before = reason === 'account-switch' ? ' (before the account switch)' : '';
-  return `COMPACT: safe=${safe} worthwhile=yes - context ${k(ctx)}, ~${k(postCompact)} after compaction; run /compact now${before}.`;
+  return `COMPACT: safe=${safe} worthwhile=yes - context ${k(ctx)}, ~${k(postCompact)} after compaction (measured on one machine); run /compact now${before}.`;
 }
 
 export const leadRecordPath = (sid) => join(stateDir(), 'auto-handoff', `lead-${safeSid(sid).slice(0, 8)}-auto-handoff.md`);

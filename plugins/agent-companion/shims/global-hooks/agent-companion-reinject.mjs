@@ -84,6 +84,8 @@ export function markerScratchpad(sessionId, home = homedir(), env = process.env)
     const first = m && m.v === 1 && Array.isArray(m.files) ? m.files[0] : null;
     if (typeof first !== 'string' || !first) return null;
     const dir = dirname(first);
+    // Only a real scratchpad folder: the state file may sit in the project's handoff location, which is not one.
+    if (basename(dir) !== 'scratchpad') return null;
     return statSync(dir).isDirectory() ? dir : null;
   } catch { return null; }
 }
@@ -118,6 +120,8 @@ export function buildContext(input, { files, maxChars }, env = {}) {
   // Belt and braces: the settings entry already matches "compact", but a
   // hand-edited entry without a matcher must not inject on every startup.
   if (input.source !== undefined && input.source !== 'compact') return '';
+  // A compacting subagent shares the lead's session id: it must never get the lead's SESSION-STATE.md.
+  if (input.agent_id || /[\\/]subagents[\\/]/.test(String(input.transcript_path || ''))) return '';
   const { session_id: sessionId, cwd, transcript_path: transcriptPath } = input;
   if (typeof sessionId !== 'string' || !sessionId || typeof cwd !== 'string' || !cwd) return '';
   for (const tpl of files) {

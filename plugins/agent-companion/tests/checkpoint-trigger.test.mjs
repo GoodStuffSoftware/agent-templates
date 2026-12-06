@@ -123,6 +123,44 @@ test('compact: silent without a marker, with a stale one, for a subagent, and on
   } finally { cleanup(); }
 });
 
+test('a subagent transcript path without agent_id: no hook prints anything, on every event', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    putMarker(dir, 1);
+    const tp = join(dir, 'p', SID, 'subagents', 'agent-one.jsonl');
+    const base = { session_id: SID, transcript_path: tp };
+    assert.equal(run('prompt', { ...base, prompt: fixture('prompt-wrapped.txt') }).stdout.trim(), '');
+    assert.equal(run('chapter', { ...base, tool_name: 'mcp__ccd_session__mark_chapter' }).stdout.trim(), '');
+    assert.equal(run('precompact', base).stdout.trim(), '');
+    assert.equal(run('compact', { ...base, source: 'compact' }).stdout.trim(), '');
+  } finally { cleanup(); }
+});
+
+test('prompt: fenced, bullet and late trigger lines stay silent; the nudge carries the script path', () => {
+  const { cleanup } = makeFixture();
+  try {
+    const T = 'CHECKPOINT: account switch (session-sync)';
+    for (const prompt of [`\`\`\`\n${T}\n\`\`\``, `Notes:\n- ${T}`, `${'filler\n'.repeat(8)}${T}`]) {
+      assert.equal(run('prompt', { session_id: SID, prompt }).stdout.trim(), '');
+    }
+    const r = run('prompt', { session_id: SID, prompt: fixture('prompt-wrapped.txt') });
+    assert.ok(ctxOf(r).includes(join(PLUGIN_ROOT, 'scripts', 'checkpoint.mjs')), ctxOf(r));
+  } finally { cleanup(); }
+});
+
+test('compact: many long file pointers keep the whole injection under 9,800 characters', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const stateFile = join(dir, 'SESSION-STATE.md');
+    writeFileSync(stateFile, 'state '.repeat(3000) + 'TAIL-MARK');
+    const files = [stateFile, ...Array.from({ length: 40 }, (_, i) => join(dir, `${'long-folder-name-'.repeat(20)}`, `file-${i}.md`))];
+    writeMarkerAtomic(SID, buildMarker({ reason: 'account-switch', files, summaryChars: 10, now: new Date() }));
+    const r = run('compact', { session_id: SID, source: 'compact' }, { CLAUDE_PLUGIN_OPTION_CHECKPOINT_REINJECT_CHARS: '9000' });
+    assert.ok(ctxOf(r).length <= 9800, `length ${ctxOf(r).length}`);
+    assert.ok(ctxOf(r).endsWith('TAIL-MARK'));
+  } finally { cleanup(); }
+});
+
 test('malformed stdin fails open: exit 0, no output', () => {
   const { cleanup } = makeFixture();
   try {

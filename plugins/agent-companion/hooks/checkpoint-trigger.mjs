@@ -10,13 +10,19 @@
 // Options: checkpoint (default true), checkpoint_phase_min_minutes (20), checkpoint_reinject_chars (3000, ceiling 9000).
 
 import { readFileSync } from 'node:fs';
-import { readStdin, opt, passthrough, callerIsSubagent, sessionIsSubagent } from './lib/context.mjs';
+import { fileURLToPath } from 'node:url';
+import { readStdin, opt, passthrough, sessionIsSubagent } from './lib/context.mjs';
 import { parseTrigger, readMarker, markerPath } from '../scripts/lib/checkpoint.mjs';
 
 const REINJECT_DEFAULT = 3000;
 const REINJECT_CEILING = 9000;
 const MARKER_MAX_AGE_MS = 24 * 3600 * 1000;
 const PROMPT_SCAN_BYTES = 64 * 1024;
+const INJECT_TOTAL_MAX = 9800; // Claude Code caps hook context at 10,000 characters
+const INJECT_MAX_FILES = 10;
+const INJECT_PATH_MAX = 200;
+// The script the skill runs, resolved from this hook's own location, so the nudge works on any install.
+const SCRIPT = fileURLToPath(new URL('../scripts/checkpoint.mjs', import.meta.url));
 
 function eventArg() {
   const i = process.argv.indexOf('--event');
@@ -34,17 +40,17 @@ const ageMs = (m) => {
 };
 
 function onPrompt(p) {
-  if (callerIsSubagent(p)) return;
+  if (sessionIsSubagent(p)) return;
   const prompt = typeof p.prompt === 'string' ? p.prompt.slice(0, PROMPT_SCAN_BYTES) : '';
   if (parseTrigger(prompt) !== 'account-switch') return;
   const sid = String(p.session_id || '');
   const tp = typeof p.transcript_path === 'string' ? p.transcript_path : '';
   emit('UserPromptSubmit',
-    `[agent-companion] CHECKPOINT requested by session-sync (reason account-switch). Run the checkpoint skill now, before other work: session ${sid}, transcript ${tp}. End with its CHECKPOINT and COMPACT lines.`);
+    `[agent-companion] CHECKPOINT requested by session-sync (reason account-switch). Run the checkpoint skill now, before other work: session ${sid}, transcript ${tp}, checkpoint.mjs at ${SCRIPT} (use this path as the skill's script). End with its CHECKPOINT and COMPACT lines.`);
 }
 
 function onChapter(p) {
-  if (callerIsSubagent(p)) return;
+  if (sessionIsSubagent(p)) return;
   if (!/^mcp__ccd_session__mark_chapter$/.test(String(p.tool_name || ''))) return;
   const sid = String(p.session_id || '');
   if (!sid) return;
@@ -52,11 +58,11 @@ function onChapter(p) {
   const m = readMarker(sid);
   if (m && ageMs(m) < (Number.isFinite(min) ? min : 20) * 60000) return;
   emit('PostToolUse',
-    `[agent-companion] Phase boundary: run the checkpoint skill (reason phase-boundary, session ${sid}).`);
+    `[agent-companion] Phase boundary: run the checkpoint skill (reason phase-boundary, session ${sid}, checkpoint.mjs at ${SCRIPT}).`);
 }
 
 function onPrecompact(p) {
-  if (callerIsSubagent(p)) return;
+  if (sessionIsSubagent(p)) return;
   const sid = String(p.session_id || '');
   const m = sid ? readMarker(sid) : null;
   if (!m || !Array.isArray(m.files) || !m.files.length) return;
@@ -75,12 +81,17 @@ function onCompact(p) {
   if (!Number.isFinite(cap) || cap <= 0) cap = REINJECT_DEFAULT;
   cap = Math.min(cap, REINJECT_CEILING);
   const lines = [`[agent-companion: checkpoint ${m.at}, reason ${m.reason}] Durable state was offloaded before this compaction:`];
-  for (const f of m.files) lines.push(`- ${f}`);
+  const short = (f) => { const t = String(f); return t.length > INJECT_PATH_MAX ? `${t.slice(0, INJECT_PATH_MAX)}...` : t; };
+  for (const f of m.files.slice(0, INJECT_MAX_FILES)) lines.push(`- ${short(f)}`);
+  if (m.files.length > INJECT_MAX_FILES) lines.push(`- ... and ${m.files.length - INJECT_MAX_FILES} more`);
   try {
     const text = readFileSync(String(m.files[0]), 'utf8');
     if (text.trim()) {
-      const tail = text.length > cap ? text.slice(text.length - cap) : text;
-      lines.push(`--- ${m.files[0]} (SESSION-STATE, last ${tail.length} chars) ---`, tail);
+      // The whole injection stays under INJECT_TOTAL_MAX: the tail gets what the pointers leave.
+      const used = lines.join('\n').length + 80 + INJECT_PATH_MAX;
+      const room = Math.max(0, Math.min(cap, INJECT_TOTAL_MAX - used));
+      const tail = text.length > room ? text.slice(text.length - room) : text;
+      if (tail) lines.push(`--- ${short(m.files[0])} (SESSION-STATE, last ${tail.length} chars) ---`, tail);
     }
   } catch { /* pointers only */ }
   emit('SessionStart', lines.join('\n'));

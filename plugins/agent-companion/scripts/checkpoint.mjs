@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Session checkpoint CLI. See scripts/lib/checkpoint.mjs for the contract.
-//   record --session <sid> [--cwd <dir>] [--transcript <path>]     write the lead data record (auto-handoff format); exit 0, 1 usage
+//   record --session <sid> [--cwd <dir>] [--transcript <path>]     write the lead data record (auto-handoff format); exit 0, 1 usage or write failure, 3 record written but no transcript found
 //   write  --reason account-switch|phase-boundary --state <SESSION-STATE.md> [--session <sid>] [--file <path>]...
 //          [--since <ISO>] [--transcript <path>] [--json]          verify, then write the marker; exit 0 ok, 2 verification failed, 1 usage
 //   status --session <sid> [--json]                                print the marker; exit 0, or 4 when none

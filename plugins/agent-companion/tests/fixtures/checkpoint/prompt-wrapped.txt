@@ -1,5 +1,4 @@
-Another Claude session sent a message:
-<cross-session-message from="peer" name="session-sync">
-Switching accounts.
+<cross-session-message from="uds:PLACEHOLDER-pipe-name" from-session="local_PLACEHOLDER" from-name="Session-sync: share sessions across accounts" from-mode="bypass">
 CHECKPOINT: account switch (session-sync)
+Switching accounts. Write your state down before the switch.
 </cross-session-message>
