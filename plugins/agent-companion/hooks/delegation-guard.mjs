@@ -91,6 +91,25 @@ function browserHint() {
   } catch { return ''; }
 }
 
+// Checkpoint bookkeeping is invisible to the guard: not counted, not blocked,
+// and it does not reset the count. Exempt: a single command running
+// checkpoint.mjs (no ;, &, |, backtick, $( or newline that could join other
+// work), or a Write/Edit of a file named SESSION-STATE.md.
+const CHECKPOINT_CMD = /^\s*(?:node(?:\.exe)?\s+)?(?:"[^"]*checkpoint\.mjs"|'[^']*checkpoint\.mjs'|[^\s"']*checkpoint\.mjs)(?:\s|$)/;
+function isCheckpointCall(p) {
+  const input = p && typeof p.tool_input === 'object' && p.tool_input ? p.tool_input : {};
+  const tool = String(p?.tool_name || '');
+  if (tool === 'Bash' || tool === 'PowerShell') {
+    const cmd = String(input.command || '').replace(/\d?>&\d/g, '');
+    if (/[;&|\r\n`]|\$\(/.test(cmd)) return false;
+    return CHECKPOINT_CMD.test(cmd);
+  }
+  if (tool === 'Write' || tool === 'Edit') {
+    return String(input.file_path || '').split(/[\\/]/).pop() === 'SESSION-STATE.md';
+  }
+  return false;
+}
+
 function instructions({ mode, streak, threshold, tool }) {
   // subagent-worker, not explore: the calls that trip this guard (Bash, Edit,
   // Write ...) are execution work, and haiku validates, it does not operate.
@@ -114,7 +133,8 @@ function instructions({ mode, streak, threshold, tool }) {
     // that has just been stopped (it fires every `threshold` calls on the
     // shipped default, and every word is paid for each time).
     (mode === 'block'
-      ? `\n\nCounted: ${EXECUTION_TOOLS.join(', ')}. An Agent spawn or SendMessage that runs resets the count. Agent, ` +
+      ? `\n\nCounted: ${EXECUTION_TOOLS.join(', ')}. An Agent spawn or SendMessage that runs resets the count. ` +
+        'Checkpoint bookkeeping (checkpoint.mjs, SESSION-STATE.md) is not counted. Agent, ' +
         'SendMessage, ToolSearch, AskUserQuestion, TaskStop and mcp__ tools are never counted or blocked.\n' +
         'Only if this one call truly belongs on the main thread (a read you need in order to decide what to ' +
         'delegate): repeat it. The count has been reset, so it will run.'
@@ -137,6 +157,7 @@ try {
   }
 
   if (!isExecutionTool(p.tool_name)) passthrough();
+  if (isCheckpointCall(p)) passthrough();
   const attended = attendedValue();
   const v = recordExecutionCall(p.session_id, threshold, { attended });
   if (!v.fires) passthrough();

@@ -59,8 +59,8 @@ function harness(extraEnv = {}) {
       effort: { level: 'xhigh' },
     };
   };
-  const main = (tool, { sid = SID, env: e = {}, agentType } = {}) => {
-    const payload = { ...base(tool, sid), ...(agentType ? { agent_type: agentType } : {}) };
+  const main = (tool, { sid = SID, env: e = {}, agentType, input } = {}) => {
+    const payload = { ...base(tool, sid), ...(agentType ? { agent_type: agentType } : {}), ...(input ? { tool_input: input } : {}) };
     return result(runHook('hooks/delegation-guard.mjs', payload, { env: { ...env, ...e } }));
   };
   const sub = (tool, { sid = SID, agentType = 'general-purpose', env: e = {} } = {}) => {
@@ -600,4 +600,52 @@ test('file-lock maxAgeMs: a live owner\'s lock is broken once older than maxAgeM
     writeFileSync(lock, JSON.stringify({ pid: process.pid, token: 'young-live', at: Date.now() }));
     assert.equal(acquireLock(lock, { waitMs: 50, staleMs: 1000, maxAgeMs: LOCK_MAX_AGE_MS }), null, 'a young live lock is never broken');
   } finally { cleanup(); }
+});
+
+// --- checkpoint bookkeeping is invisible to the guard ---------------------------
+
+test('checkpoint exemption: record, SESSION-STATE.md write, memory edit, checkpoint write, one more never block', () => {
+  const h = harness(BLOCK);
+  try {
+    const ck = (sub) => ({ command: `node C:/p/scripts/checkpoint.mjs ${sub}`, description: 'checkpoint' });
+    const seq = [
+      ['Bash', ck('record')],
+      ['Write', { file_path: 'C:/repo/SESSION-STATE.md', content: 'x' }],
+      ['Edit', { file_path: 'C:/repo/memory/note.md', old_string: 'a', new_string: 'b' }],
+      ['Bash', ck('write')],
+      ['PowerShell', { command: 'node C:\\p\\scripts\\checkpoint.mjs status', description: 'checkpoint' }],
+    ];
+    for (const [tool, input] of seq) {
+      const r = h.main(tool, { input });
+      assert.equal(r.raw, '', `${tool} ${JSON.stringify(input)} must not fire`);
+    }
+    assert.equal(h.streaks()[h.SID].streak, 1, 'only the memory edit counted; exempt calls are invisible');
+  } finally { h.cleanup(); }
+});
+
+test('checkpoint exemption: a chained command containing checkpoint.mjs still counts', () => {
+  const h = harness(BLOCK);
+  try {
+    h.main('Read');
+    h.main('Grep');
+    h.main('Glob');
+    const r = h.main('Bash', { input: { command: 'node x.mjs && node checkpoint.mjs write' } });
+    assert.equal(r.decision, 'deny');
+    h.main('Read');
+    h.main('Grep');
+    h.main('Glob');
+    const r2 = h.main('Bash', { input: { command: 'node checkpoint.mjs write\nrm -rf x' } });
+    assert.equal(r2.decision, 'deny');
+  } finally { h.cleanup(); }
+});
+
+test('checkpoint exemption: a Write to another .md file still counts', () => {
+  const h = harness(BLOCK);
+  try {
+    h.main('Read');
+    h.main('Grep');
+    h.main('Glob');
+    const r = h.main('Write', { input: { file_path: 'C:/repo/NOTES.md', content: 'x' } });
+    assert.equal(r.decision, 'deny');
+  } finally { h.cleanup(); }
 });
