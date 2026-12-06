@@ -212,6 +212,19 @@
         ]
       },
       {
+        "matcher": "^(Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/main-checkout-guard.mjs"
+            ],
+            "timeout": 5
+          }
+        ]
+      },
+      {
         "matcher": "^mcp__.*spawn_task$",
         "hooks": [
           {

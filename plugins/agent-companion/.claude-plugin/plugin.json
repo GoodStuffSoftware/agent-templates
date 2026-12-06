@@ -942,6 +942,18 @@
       "description": "Time keep-warm from Claude Code's own prompt-cache state (2.1.333+, function hooks on): no wakeup on a 5-minute cache, the first wakeup timed from the reported expiry, each ping logged as early, on time or late (prompt-cache-keep-warm.jsonl in the plugin state root; miss causes in prompt-cache-misses.jsonl). Off, or the state unavailable, stale or from another session = the fixed 55-minute timer. Default on: chosen on a Windows desktop session, Claude Code 2.1.33x, 1-hour caches; the 15-minute early line and the 2-hour staleness limit are local choices.",
       "default": true
     },
+    "main_checkout_guard": {
+      "type": "boolean",
+      "title": "Main-checkout guard",
+      "description": "A session or subagent that was meant to run in its own worktree (its brief carries the worktree clause the spawn guard adds to every isolation \"worktree\" spawn, or its transcript shows the desktop worktree-fallback notice) but sits in the shared main checkout may not edit tracked files, commit, switch HEAD or run similar git commands there; the deny is one line that says how to recover alone (git worktree add, or EnterWorktree). Reads, untracked files, linked worktrees and sessions never meant to be isolated (the operator's own use) pass. Cannot see a fallback with no marker and no recognised notice: it looks like a deliberate start in the main checkout and stays allowed. Logged as denials, guard main-checkout.",
+      "default": true
+    },
+    "main_checkout_notice_pattern": {
+      "type": "string",
+      "title": "Fallback notice pattern",
+      "description": "Case-insensitive regular expression matched against non-user records in the first 32 KB of a session transcript to recognise the desktop notice that a worktree could not be set up and the session started in the project folder. The wording is not published; the default is a best guess. Empty uses the default.",
+      "default": ""
+    },
     "scope_tripwire": {
       "type": "boolean",
       "title": "New-file tripwire",
