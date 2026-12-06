@@ -66,7 +66,7 @@ try {
     const isSub = sessionIsSubagent(p);
     // The notice goes to the main session only, never to a worker.
     const notice = isSub ? '' : await invalidNotice();
-    const matched = matchRules({ scope: 'session-start', sessionId, subagent: isSub });
+    const matched = matchRules({ scope: 'session-start', sessionId, subagent: isSub, cwd: p.cwd });
     const r = renderSessionStart(matched);
     if (!r.text && !notice) passthrough();
     if (!r.text) emit('SessionStart', notice, notice.length + 10);

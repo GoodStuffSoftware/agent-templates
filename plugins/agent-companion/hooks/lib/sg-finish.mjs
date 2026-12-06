@@ -106,7 +106,7 @@ export async function finishSpawn({
         const ruleText = declaredTypeRaw && declaredType !== declaredTypeRaw && decls.TYPE
           ? brief.replace(new RegExp(`(\\bTYPE\\b[^\\n]{0,12}?)\\b${declaredTypeRaw}\\b`, 'i'), (_m, pre) => pre + declaredType)
           : brief;
-        const hits = matchRules({ scope: 'spawn', text: ruleText, sessionId: sid });
+        const hits = matchRules({ scope: 'spawn', text: ruleText, sessionId: sid, cwd: p?.cwd });
         const ruleCap = opt('standing_rules_max_chars', 3000);
         suffix += renderRules(hits, { maxChars: ruleCap }) || '';
         logRuleFires({ rules: hits, scope: 'spawn', cap: ruleCap, sessionId: sid, agentId: p?.agent_id });

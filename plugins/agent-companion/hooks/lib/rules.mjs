@@ -48,7 +48,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { modeFrom, parentOf, DEFAULT_MODE, STANDING_RULE_TEXT } from './coordinator-gate.mjs';
 import { configDir, opt, stateFile, readJson, rolloutActive, writeTextAtomic, appendLog } from './context.mjs';
-import { cloudRunnersRegistered } from './cloud-runners.mjs';
+import { cloudRunnersRegistered, cloudRunnerForCwd, briefNamesRunnerRepo, cloudTestLineWithRunner } from './cloud-runners.mjs';
 import { legacySuppressed } from './knowledge-hook-mode.mjs';
 import { releaseWorkerRepeat } from './knowledge-builtins.mjs';
 import { regexProblem, timeLimited, regexTest } from './regex-safety.mjs';
@@ -176,7 +176,7 @@ const PLUGIN_ROOT = (process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..
 export const PR_WAIT_HINT_WORDING = 'PR/CI wait: run_in_background (foreground dies at 2m), no gh/sleep loops: node "@/scripts/pr-wait.mjs" <pr|branch|sha>';
 export const PR_WAIT_HINT_TEXT = PR_WAIT_HINT_WORDING.replace('@', () => PLUGIN_ROOT); // a function, so a `$` in the path is literal, not a replace pattern
 
-// The two cloud-test rules (gate 'cloud-test-runners': the private runner registry lists a trigger). The script path is the
+// The two cloud-test rules (gate 'cloud-test-runners': the private runner registry lists a trigger for the repo of the cwd). The script path is the
 // real one, as for the pr-wait line. CLOUD_TEST_WHEN: a brief that runs tests; the engine tests it case-insensitively.
 export const CLOUD_TEST_WHEN = String.raw`^(?![\s\S]*\b(?:ROLE:\s*(?:reviewer|lookup)|TYPE:\s*code-review)\b)[\s\S]*?\b(?:npm\s+(?:run\s+)?test|vitest|jest|pytest|e2e|test\s+suite|run\s+the\s+tests?|(?:full|regression)\s+(?:regression\s+)?test(?:s|ing)?(?:\s+run)?)\b`;
 export const CLOUD_TEST_LEAD_WORDING = [
@@ -317,7 +317,7 @@ function builtinRules() {
     },
     {
       // Cloud test runs, lead side: how to handle a worker's CLOUD-TEST: line. Silent unless the private runner registry
-      // lists a trigger (gate 'cloud-test-runners'), so an install without runners pays nothing.
+      // lists a trigger for the cwd's repo (gate 'cloud-test-runners'), so a repo without a runner pays nothing.
       id: 'cloud-test-lead',
       audience: 'lead',
       enabled: true,
@@ -709,7 +709,7 @@ export function removeRuleEntry(id) {
 // (old file, a session that never fired) reads as 0. No sessionId at all
 // (CLI usage with no live session) resolves to NOT satisfied — a drift rule
 // must never claim to be active when there is no session to have drifted.
-export function gateSatisfied(gate, sessionId, assumeChild = false, text = '') {
+export function gateSatisfied(gate, sessionId, assumeChild = false, text = '', cwd = '', assumeRunner = false) {
   if (!gate) return true;
 
   if (gate === 'brevity') {
@@ -740,9 +740,16 @@ export function gateSatisfied(gate, sessionId, assumeChild = false, text = '') {
   // gate:'knowledge_check' is the knowledge_check option (default on), the switch for the whole shipped knowledge check.
   if (gate === 'knowledge_check') return opt('knowledge_check', true) !== false;
 
-  // gate:'cloud-test-runners' holds while the private runner registry (config/cloud-test-runners.json) parses and lists at
-  // least one trigger. A missing, empty or corrupt file closes it; it never throws.
-  if (gate === 'cloud-test-runners') return cloudRunnersRegistered();
+  // gate:'cloud-test-runners' holds while the private runner registry (config/cloud-test-runners.json) lists a trigger for the
+  // repo that `cwd` belongs to (origin read from the git config files, a worktree resolving to its main repo). No cwd, a cwd
+  // outside a checkout, or a missing, empty or corrupt registry closes it; it never throws. `assumeRunner` (the budget check's
+  // worst case) asks only whether any runner is registered.
+  // Two text fallbacks cover a lead whose cwd is outside the repo: a brief naming a registered repo (the spawn), and a worker's
+  // CLOUD-TEST line (the lead's event turn).
+  if (gate === 'cloud-test-runners') {
+    if (assumeRunner) return cloudRunnersRegistered();
+    return cloudRunnerForCwd(cwd) || briefNamesRunnerRepo(text) || cloudTestLineWithRunner(text);
+  }
 
   // gate:'worker_wait' is the worker_wait_advisory option (default on): the same switch as the Bash hook.
   if (gate === 'worker_wait') return opt('worker_wait_advisory', true);
@@ -942,7 +949,7 @@ export function markEventTurnTold(rules, sessionId, delivered) {
   }
 }
 
-export function matchRules({ scope, text, sessionId, subagent = false, assumeChild = false } = {}) {
+export function matchRules({ scope, text, sessionId, subagent = false, assumeChild = false, cwd = '', assumeRunner = false } = {}) {
   if (scope === 'event-turn' && (subagent || !isEventTurn(text))) return [];
   const { rules } = readRules();
   const replaced = legacySuppressed(); // standing rules an active knowledge record names in `legacy` (active mode only)
@@ -956,7 +963,7 @@ export function matchRules({ scope, text, sessionId, subagent = false, assumeChi
     // subagent's session start. Unmarked rules, the operator's own included,
     // reach everyone.
     if (subagent && r.audience === 'lead') return false;
-    if (!gateSatisfied(r.gate, sessionId, assumeChild)) return false;
+    if (!gateSatisfied(r.gate, sessionId, assumeChild, r.gate === 'cloud-test-runners' ? subject : '', cwd, assumeRunner)) return false;
     if (scope === 'always' || scope === 'session-start' || scope === 'event-turn') return true;
     if (typeof r.when !== 'string' || !r.when) return false;
     return regexTest(r.when, subject, `rule ${r.id} ${r.whenFrom === 'after' ? 'after.when' : 'when'}`);
@@ -1064,7 +1071,7 @@ export const BUDGET_AUDIENCES = ['lead', 'lead-child', 'subagent'];
 
 export function sessionStartBudget(audience = 'lead') {
   const subagent = audience === 'subagent';
-  const matched = matchRules({ scope: 'session-start', subagent, assumeChild: audience === 'lead-child' });
+  const matched = matchRules({ scope: 'session-start', subagent, assumeChild: audience === 'lead-child', assumeRunner: true });
   const cap = Math.min(sessionStartMaxChars(), outputCap({ sessionStart: true }));
   const laid = layoutRules(matched, cap);
   return {

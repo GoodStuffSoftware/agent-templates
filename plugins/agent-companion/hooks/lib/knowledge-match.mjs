@@ -177,7 +177,7 @@ const gateOk = (rec, event, kn, opts) => {
   if (!rec.gate) return true;
   const check = opts.gateCheck || kn?.gateCheck;
   if (typeof check !== 'function') return false;
-  try { return !!check(rec.gate, event.sessionId, false, event.text); } catch { return false; }
+  try { return !!check(rec.gate, event.sessionId, false, event.text, event.cwd); } catch { return false; }
 };
 
 // ---- the matcher ---------------------------------------------------------------------------

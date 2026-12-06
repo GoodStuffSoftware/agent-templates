@@ -18,7 +18,7 @@
 //   node rules.mjs remove <id>            # user rules only; a built-in is disabled, not removed
 //   node rules.mjs budget [--json]        # read-only: the session-start block per audience, used / cap, length of each rule
 //   node rules.mjs lint [--json]          # every rule configured on that validation refuses (bad when); exit 1 when any
-//   node rules.mjs test "<text>" [--scope user-prompt]
+//   node rules.mjs test "<text>" [--scope user-prompt] [--cwd <dir>]   # --cwd defaults to the current directory (the cloud-test rules gate on its repo)
 //   node rules.mjs test "<raw prompt>" --scope event-turn   # simulate an event turn (see skills/standing-rules)
 
 import { readFileSync } from 'node:fs';
@@ -248,7 +248,7 @@ try {
 
       const matchedIds = new Set();
       for (const s of relevantScopes) {
-        for (const r of matchRules({ scope: s, text })) matchedIds.add(r.id);
+        for (const r of matchRules({ scope: s, text, cwd: val('--cwd') || process.cwd() })) matchedIds.add(r.id);
       }
 
       console.log(`Testing against: ${JSON.stringify(text)}  (scope: ${scope})`);
