@@ -48,7 +48,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { modeFrom, parentOf, DEFAULT_MODE, STANDING_RULE_TEXT } from './coordinator-gate.mjs';
 import { configDir, opt, stateFile, readJson, rolloutActive, writeTextAtomic, appendLog } from './context.mjs';
-import { cloudRunnersRegistered, cloudRunnerForCwd } from './cloud-runners.mjs';
+import { cloudRunnersRegistered, cloudRunnerForCwd, briefNamesRunnerRepo, cloudTestLineWithRunner } from './cloud-runners.mjs';
 import { legacySuppressed } from './knowledge-hook-mode.mjs';
 import { releaseWorkerRepeat } from './knowledge-builtins.mjs';
 import { regexProblem, timeLimited, regexTest } from './regex-safety.mjs';
@@ -744,7 +744,12 @@ export function gateSatisfied(gate, sessionId, assumeChild = false, text = '', c
   // repo that `cwd` belongs to (origin read from the git config files, a worktree resolving to its main repo). No cwd, a cwd
   // outside a checkout, or a missing, empty or corrupt registry closes it; it never throws. `assumeRunner` (the budget check's
   // worst case) asks only whether any runner is registered.
-  if (gate === 'cloud-test-runners') return assumeRunner ? cloudRunnersRegistered() : cloudRunnerForCwd(cwd);
+  // Two text fallbacks cover a lead whose cwd is outside the repo: a brief naming a registered repo (the spawn), and a worker's
+  // CLOUD-TEST line (the lead's event turn).
+  if (gate === 'cloud-test-runners') {
+    if (assumeRunner) return cloudRunnersRegistered();
+    return cloudRunnerForCwd(cwd) || briefNamesRunnerRepo(text) || cloudTestLineWithRunner(text);
+  }
 
   // gate:'worker_wait' is the worker_wait_advisory option (default on): the same switch as the Bash hook.
   if (gate === 'worker_wait') return opt('worker_wait_advisory', true);
@@ -958,7 +963,7 @@ export function matchRules({ scope, text, sessionId, subagent = false, assumeChi
     // subagent's session start. Unmarked rules, the operator's own included,
     // reach everyone.
     if (subagent && r.audience === 'lead') return false;
-    if (!gateSatisfied(r.gate, sessionId, assumeChild, '', cwd, assumeRunner)) return false;
+    if (!gateSatisfied(r.gate, sessionId, assumeChild, r.gate === 'cloud-test-runners' ? subject : '', cwd, assumeRunner)) return false;
     if (scope === 'always' || scope === 'session-start' || scope === 'event-turn') return true;
     if (typeof r.when !== 'string' || !r.when) return false;
     return regexTest(r.when, subject, `rule ${r.id} ${r.whenFrom === 'after' ? 'after.when' : 'when'}`);

@@ -1,5 +1,6 @@
 // Cloud test runners: the private registry of claude.ai cloud-session runners, read by the
-// `cloud-test-runners` standing-rules gate and by the resource queue's wait hint.
+// `cloud-test-runners` standing-rules gate (per repo, via cloudRunnerForCwd / briefNamesRunnerRepo / cloudTestLineWithRunner)
+// and by the resource queue's wait hint.
 //
 // The registry is the operator's own file, <state root>/config/cloud-test-runners.json (path resolved like every
 // other config file, so AGENT_COMPANION_STATE_DIR moves it):
@@ -8,7 +9,7 @@
 // Only the existence of a trigger with a non-empty string id is checked here; the runner script owns the rest.
 
 import { readFileSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { configFilePath } from './context.mjs';
 
@@ -39,7 +40,8 @@ export function registeredRepos() {
   return out.size ? out : null;
 }
 
-// The gate: does the registry parse and list at least one trigger?
+// Does the registry parse and list at least one trigger? Serves the budget worst case and the queue's wait hint;
+// the rules gate is per repo (cloudRunnerForCwd and the two text checks below).
 export function cloudRunnersRegistered() {
   return registeredRepos() !== null;
 }
@@ -91,7 +93,7 @@ function originUrl(configText) {
 // "owner/repo" of the checkout containing `cwd` (a worktree counts as its repo), or null.
 export function repoSlugForCwd(cwd) {
   try {
-    if (typeof cwd !== 'string' || !cwd.trim()) return null;
+    if (typeof cwd !== 'string' || !cwd.trim() || !isAbsolute(cwd.trim())) return null;
     const gd = gitDirOf(cwd.trim());
     if (!gd) return null;
     const common = readText(join(gd, 'commondir'));
@@ -108,6 +110,34 @@ export function cloudRunnerForCwd(cwd) {
     if (!repos) return false;
     const slug = repoSlugForCwd(cwd);
     return !!slug && repos.has(slug.toLowerCase());
+  } catch { return false; }
+}
+
+// For a spawn whose hook cwd is outside every registered repo: does the brief name a registered repo, by its "owner/repo"
+// slug or by a path segment equal to the repo name? Only registered names match, so a repo with no runner never opens it.
+// One regex per registered repo over text the hook already holds; no I/O beyond the registry read.
+const esc = (v) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export function briefNamesRunnerRepo(text) {
+  try {
+    if (typeof text !== 'string' || !text) return false;
+    const repos = registeredRepos();
+    if (!repos) return false;
+    for (const slug of repos.keys()) {
+      const name = slug.split('/').pop();
+      if (!name) continue;
+      if (new RegExp(`(?:^|[^\\w.-])${esc(slug)}(?![\\w.-])`, 'i').test(text)) return true;
+      if (new RegExp(`[\\\\/]${esc(name)}(?:[\\\\/]|(?![\\w.-]))`, 'i').test(text)) return true;
+    }
+    return false;
+  } catch { return false; }
+}
+
+// A worker's "CLOUD-TEST: <branch> <sha40>" line in `text`, while any runner is registered: the lead needs the handling
+// rule even when its own cwd is outside every registered repo.
+export function cloudTestLineWithRunner(text) {
+  try {
+    if (typeof text !== 'string' || !/CLOUD-TEST:/.test(text)) return false;
+    return /\bCLOUD-TEST:\s+\S+\s+[0-9a-f]{40}\b/.test(text) && cloudRunnersRegistered();
   } catch { return false; }
 }
 

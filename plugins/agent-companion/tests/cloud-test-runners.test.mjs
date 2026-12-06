@@ -10,7 +10,9 @@ import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { configFilePath } from '../hooks/lib/context.mjs';
 import { cloudRunnersRegistered, repoSlugFromUrl } from '../hooks/lib/cloud-runners.mjs';
-import { matchRules, defaultRules } from '../hooks/lib/rules.mjs';
+import { matchRules, defaultRules, gateSatisfied } from '../hooks/lib/rules.mjs';
+import { matchKnowledge } from '../hooks/lib/knowledge-match.mjs';
+import { builtinRecords } from '../hooks/lib/knowledge-builtins.mjs';
 import { makeWorld } from './resource-queue-world.mjs';
 
 const REG = () => configFilePath('cloud-test-runners.json');
@@ -107,6 +109,51 @@ test('gate: a worktree of a registered repo fires (fake layout and a real git wo
     put(oneRunner('acme/other'));
     assert.ok(!ids('spawn', BRIEF, rw).includes('cloud-test-worker'), 'real worktree of an unregistered repo');
   } finally { rmSync(rw, { recursive: true, force: true }); rmSync(r.d, { recursive: true, force: true }); }
+  clear();
+});
+
+// A lead whose cwd is outside every registered repo (a parent folder, another repo) still spawns workers for a registered one.
+test('spawn from an unregistered cwd: a brief naming a registered repo fires; one naming an unregistered repo does not', () => {
+  put(oneRunner('acme/widgets'));
+  const named = `Work in ${TMP.replace(/\\/g, '/')}/widgets and run npm test.`;
+  const winPath = 'Work in C:\\dev\\widgets\\src and run npm test.';
+  const slugged = 'Repo acme/widgets: run npm test and report.';
+  for (const [why, brief] of [['posix path', named], ['windows path', winPath], ['slug', slugged]]) {
+    for (const cwd of [TMP, OTHER, '', undefined]) {
+      assert.ok(ids('spawn', brief, cwd).includes('cloud-test-worker'), `${why} from cwd ${JSON.stringify(cwd)}`);
+    }
+  }
+  for (const brief of ['Work in /dev/gizmos and run npm test.', 'Work in /dev/widgets-extra and run npm test.', 'Work in /dev/mywidgets and run npm test.', BRIEF]) {
+    assert.ok(!ids('spawn', brief, TMP).includes('cloud-test-worker'), `no fire: ${brief}`);
+  }
+  clear();
+  assert.ok(!ids('spawn', named, TMP).includes('cloud-test-worker'), 'no registry: the brief alone opens nothing');
+  put('{ corrupt');
+  assert.ok(!ids('spawn', named, TMP).includes('cloud-test-worker'), 'corrupt registry');
+  clear();
+});
+
+test('lead event turn from an unregistered cwd: a worker CLOUD-TEST line opens the gate; a bare mention or no registry does not', () => {
+  const line = `CLOUD-TEST: fix/x ${'a'.repeat(40)}`;
+  put(oneRunner('acme/widgets'));
+  assert.equal(gateSatisfied('cloud-test-runners', 's1', false, `<task-notification>${line}</task-notification>`, TMP), true);
+  assert.equal(gateSatisfied('cloud-test-runners', 's1', false, 'CLOUD-TEST: fix/x abc', TMP), false, 'short sha');
+  assert.equal(gateSatisfied('cloud-test-runners', 's1', false, 'talking about CLOUD-TEST lines', TMP), false);
+  const kn = { records: builtinRecords() };
+  const fire = (text) => matchKnowledge({ channel: 'event-turn', text, cwd: TMP, sessionId: 's1' }, kn, { gateCheck: gateSatisfied }).fires.map((f) => f.id);
+  assert.ok(fire(`<task-notification>${line}</task-notification>`).includes('cloud-test-lead-handling'));
+  assert.ok(!fire('<task-notification>done</task-notification>').includes('cloud-test-lead-handling'));
+  clear();
+  assert.ok(!fire(`<task-notification>${line}</task-notification>`).includes('cloud-test-lead-handling'), 'no registry');
+});
+
+test('rules test CLI: --cwd lets the cloud-test rules match; an unregistered cwd does not', () => {
+  put(oneRunner('acme/widgets'));
+  const script = join(import.meta.dirname, '..', 'scripts', 'rules.mjs');
+  const run = (cwd) => execFileSync(process.execPath, [script, 'test', BRIEF, '--scope', 'spawn', '--cwd', cwd], { encoding: 'utf8', windowsHide: true });
+  const verdict = (out) => out.split('\n').find((l) => l.includes('cloud-test-worker')) || '';
+  assert.match(verdict(run(REPO)), /MATCH/);
+  assert.doesNotMatch(verdict(run(OTHER)), /MATCH/);
   clear();
 });
 
