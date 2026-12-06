@@ -15,8 +15,9 @@ Claude Code keeps more than one copy of this plugin:
   may keep its own copy, synced from claude.ai, not from the CLI cache; Desktop
   Code-tab sessions of that account run their hooks and skills from it, and it
   shadows the CLI install. Every account folder is checked, and the report says
-  per account which copy it loads. An account with no rpm entry loads the CLI
-  install, and the script says so. A copy behind the newest installed version
+  per account which copy it loads. When the app has none, desktop sessions
+  use the CLI cache copy (that account loads the CLI install), and the script
+  says so. A copy behind the newest installed version
   (the CLI install included) is STALE, with its account folder and version.
 - **Marketplace clone** (`~/.claude/plugins/marketplaces/<marketplace>/`), what
   `claude plugin update` installs from.
