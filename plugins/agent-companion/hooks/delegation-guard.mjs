@@ -39,7 +39,7 @@
 // Bash, Edit and Write.
 
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { dirname, join, posix } from 'node:path';
 import {
   readStdin, isMainThread, noteAgentType, deny, passthrough, recordDenial, routedRung, routeLayerTag, ladderVariants, pluginName,
 } from './lib/context.mjs';
@@ -91,6 +91,75 @@ function browserHint() {
   } catch { return ''; }
 }
 
+// Checkpoint bookkeeping is invisible to the guard: not counted, not blocked,
+// and it does not reset the count. Exempt: exactly one `node <script>
+// <record|write|status|advise> <plain args>` call, or a Write/Edit of a file
+// named SESSION-STATE.md. Decided in this order:
+//   (a) the whole command, minus one trailing 2>&1, holds no shell
+//       metacharacter, control character or non-ASCII character anywhere;
+//   (b) it tokenizes on spaces (quotes only as whole-token wrappers) into
+//       node, the script path, a subcommand, plain arguments;
+//   (c) the script path is this hook's own plugin copy, or a plugin folder
+//       shaped like the marketplace or cache layout with plain path segments.
+// Shell variables do not carry over between tool calls, so a "$AC/..." form
+// is never exempt: it fails (a).
+const CK_SUBS = new Set(['record', 'write', 'status', 'advise']);
+const CK_BAD = /[()<>{}[\]$;&|`^%!*?~#\t\r\n\0]|[^\x00-\x7f]/;
+const CK_SEG = '[A-Za-z0-9._@+-]+';
+const CK_LAYOUT = new RegExp(
+  `^(.*)/\\.claude/plugins/(?:marketplaces/(${CK_SEG})/plugins/agent-companion|cache/(${CK_SEG})/agent-companion/(${CK_SEG}))/scripts/checkpoint\\.mjs$`);
+const slashes = (p) => String(p).replace(/\\/g, '/');
+const foldCase = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+let OWN_CK = '';
+try { OWN_CK = foldCase(slashes(fileURLToPath(new URL('../scripts/checkpoint.mjs', import.meta.url)))); } catch { /* no own path: only the layout form can match */ }
+function ckTokens(cmd) {
+  // Whole-token quote wrappers only; a quoted token may hold spaces but no quote and no trailing backslash.
+  const re = /"[^"']*"|'[^"']*'|[^\s"']+/y;
+  const out = [];
+  let i = 0;
+  while (i < cmd.length) {
+    if (cmd[i] === ' ') { i++; continue; }
+    re.lastIndex = i;
+    const m = re.exec(cmd);
+    if (!m) return null;
+    const end = i + m[0].length;
+    if (end < cmd.length && cmd[end] !== ' ') return null;
+    const t = m[0];
+    if (t.length > 1 && (t[0] === '"' || t[0] === "'")) {
+      const inner = t.slice(1, -1);
+      if (inner.endsWith('\\') || inner.includes('"') || inner.includes("'")) return null;
+      out.push(inner);
+    } else out.push(t);
+    i = end;
+  }
+  return out;
+}
+function isCheckpointScript(raw) {
+  const p = slashes(raw);
+  if (OWN_CK && foldCase(p) === OWN_CK) return true;
+  const m = CK_LAYOUT.exec(p);
+  if (!m) return false;
+  if (m[1].split('/').includes('..')) return false;
+  return [m[2], m[3], m[4]].every((s) => s === undefined || (s !== '.' && s !== '..'));
+}
+function isCheckpointBash(raw) {
+  const cmd = String(raw || '').replace(/ +2>&1 *$/, '');
+  if (CK_BAD.test(cmd)) return false;
+  const t = ckTokens(cmd);
+  if (!t || t.length < 3 || t[0] !== 'node' || !CK_SUBS.has(t[2])) return false;
+  return isCheckpointScript(t[1]);
+}
+function isCheckpointCall(p) {
+  const input = p && typeof p.tool_input === 'object' && p.tool_input ? p.tool_input : {};
+  const tool = String(p?.tool_name || '');
+  if (tool === 'Bash' || tool === 'PowerShell') return isCheckpointBash(input.command);
+  if (tool === 'Write' || tool === 'Edit') {
+    const norm = posix.normalize(String(input.file_path || '').replace(/\\/g, '/'));
+    return norm.split('/').pop() === 'SESSION-STATE.md';
+  }
+  return false;
+}
+
 function instructions({ mode, streak, threshold, tool }) {
   // subagent-worker, not explore: the calls that trip this guard (Bash, Edit,
   // Write ...) are execution work, and haiku validates, it does not operate.
@@ -114,7 +183,8 @@ function instructions({ mode, streak, threshold, tool }) {
     // that has just been stopped (it fires every `threshold` calls on the
     // shipped default, and every word is paid for each time).
     (mode === 'block'
-      ? `\n\nCounted: ${EXECUTION_TOOLS.join(', ')}. An Agent spawn or SendMessage that runs resets the count. Agent, ` +
+      ? `\n\nCounted: ${EXECUTION_TOOLS.join(', ')}. An Agent spawn or SendMessage that runs resets the count. ` +
+        'Checkpoint bookkeeping (checkpoint.mjs, SESSION-STATE.md) is not counted. Agent, ' +
         'SendMessage, ToolSearch, AskUserQuestion, TaskStop and mcp__ tools are never counted or blocked.\n' +
         'Only if this one call truly belongs on the main thread (a read you need in order to decide what to ' +
         'delegate): repeat it. The count has been reset, so it will run.'
@@ -137,6 +207,7 @@ try {
   }
 
   if (!isExecutionTool(p.tool_name)) passthrough();
+  if (isCheckpointCall(p)) passthrough();
   const attended = attendedValue();
   const v = recordExecutionCall(p.session_id, threshold, { attended });
   if (!v.fires) passthrough();

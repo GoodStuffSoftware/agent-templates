@@ -161,3 +161,16 @@ test('CLI usage errors exit 1; status with no marker exits 4', () => {
   assert.equal(cli('status', '--session', 'cccccccc-0000-4000-8000-000000000004').status, 4);
   assert.equal(cli('bogus').status, 1);
 });
+
+test('advise: an automatic pre-compact marker is not a verified offload (safe=no); a model checkpoint is (safe=yes)', () => {
+  const none = 'cccccccc-0000-4000-8000-000000000005';
+  const auto = 'cccccccc-0000-4000-8000-000000000006';
+  const model = 'cccccccc-0000-4000-8000-000000000007';
+  const f = fresh('state-advise.md', 'x\n');
+  lib.writeMarkerAtomic(auto, lib.buildMarker({ reason: 'pre-compact', files: [f], summaryChars: 0 }));
+  lib.writeMarkerAtomic(model, lib.buildMarker({ reason: 'phase-boundary', files: [f], summaryChars: 2 }));
+  const say = (sid) => cli('advise', '--session', sid).stdout;
+  assert.match(say(none), /COMPACT: safe=no/);
+  assert.match(say(auto), /COMPACT: safe=no/);
+  assert.match(say(model), /COMPACT: safe=yes/);
+});

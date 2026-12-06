@@ -159,7 +159,8 @@ function triggerHit(t, ev, ctx, rid = '', ti = 0) {
   const w = (f) => `knowledge ${rid} triggers[${ti}].${f}`;
   if (!isObj(t) || t.on !== ev.channel) return false;
   switch (t.on) {
-    case 'session-start': case 'event-turn': case 'frustration': return true;
+    case 'session-start': case 'frustration': return true;
+    case 'event-turn': return t.match === undefined || t.match === null || t.match === '' ? true : test(t.match, ctx.text, w('match'));
     case 'prompt': return test(t.match, ctx.text, w('match'));
     case 'spawn':
       if (Array.isArray(t.roles) && t.roles.length && !eventRoles(ev).some((r) => t.roles.includes(r))) return false;

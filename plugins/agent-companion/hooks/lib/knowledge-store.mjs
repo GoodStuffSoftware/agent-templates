@@ -55,7 +55,7 @@ export function limitedFields(rec) {
   const out = [];
   if (!isObj(rec)) return out;
   const chk = (label, src) => { if (typeof src === 'string' && src && !regexProblem(src) && timeLimited(src)) out.push(label); };
-  const fields = { prompt: ['match'], spawn: ['match'], 'before-tool': ['tool', 'args'], 'after-tool': ['tool', 'args', 'result'] };
+  const fields = { 'event-turn': ['match'], prompt: ['match'], spawn: ['match'], 'before-tool': ['tool', 'args'], 'after-tool': ['tool', 'args', 'result'] };
   (Array.isArray(rec.triggers) ? rec.triggers : []).forEach((t, i) => { if (isObj(t)) for (const f of fields[t.on] || []) chk(`triggers[${i}].${f}`, t[f]); });
   chk('unless', rec.unless);
   if (isObj(rec.after)) chk('after.unless', rec.after.unless);
@@ -67,7 +67,7 @@ function checkTrigger(t, i, errors) {
   const lab = `triggers[${i}]`;
   if (!isObj(t)) { errors.push(`${lab} is not an object`); return; }
   if (!TRIGGER_ONS.includes(t.on)) { errors.push(`${lab}.on must be one of ${TRIGGER_ONS.join(', ')}`); return; }
-  const regexFields = { 'session-start': [], 'event-turn': [], frustration: [], prompt: ['match'], spawn: ['match'], 'before-tool': ['tool', 'args'], 'after-tool': ['tool', 'args', 'result'] }[t.on];
+  const regexFields = { 'session-start': [], 'event-turn': ['match'], frustration: [], prompt: ['match'], spawn: ['match'], 'before-tool': ['tool', 'args'], 'after-tool': ['tool', 'args', 'result'] }[t.on];
   for (const f of regexFields) checkRegex(t[f], `${lab}.${f}`, errors, (t.on === 'prompt' && f === 'match') || f === 'tool');
   if (t.on === 'spawn' && t.roles !== undefined) {
     if (!Array.isArray(t.roles) || t.roles.some((r) => !ROLES.includes(r))) errors.push(`${lab}.roles must be an array of ${ROLES.join(', ')}`);

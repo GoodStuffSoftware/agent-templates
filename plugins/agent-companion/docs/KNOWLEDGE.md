@@ -27,7 +27,7 @@ The caller owns everything around the match: the `knowledge_actions` setting and
   - `text`: for `prompt` the prompt text ALREADY stripped with `userOwnText()` (`hooks/lib/rules.mjs`); for `spawn` the brief text.
   - `isSubagent`: false or absent = main thread = `lead`; true = `worker` plus `role`. `role`: the brief `ROLE:` value (`writer`, `reviewer`, ...). A `spawn` event describes the subagent about to start, so it is always `worker` + `role` whatever the caller is.
   - `project` (project name) and `cwd`: a scope project glob matches the name, any single cwd segment (glob without `/`), or the whole cwd (glob with `/`; `**` spans folders), case-insensitive. `sessionId` is passed to the gate check. `agentId` and `agentType` are carried for the caller's markers; the matcher does not read them.
-  - `session-start`, `event-turn` and `frustration` records fire whenever the channel matches (the caller decides that the event happened). `prompt` and `spawn` use their `match` regex over `text` (a `spawn` trigger without `match` fits every brief; its `roles` is checked against `worker` + `role`). `before-tool` and `after-tool` use `tool` over the tool name, `args` over `canonicalArgs(args)`, and (after-tool) `result` over `result`.
+  - `session-start` and `frustration` records fire whenever the channel matches (the caller decides that the event happened). An `event-turn` trigger does too, unless it carries a `match` regex, which then runs over the turn text (capped at 20000 chars). `prompt` and `spawn` use their `match` regex over `text` (a `spawn` trigger without `match` fits every brief; its `roles` is checked against `worker` + `role`). `before-tool` and `after-tool` use `tool` over the tool name, `args` over `canonicalArgs(args)`, and (after-tool) `result` over `result`.
 - Fire: `{id, record, text, enforce, kind, channel, trigger, deny, denyFirst, repeat, chars}`. `text` and `enforce` are the effective values after an `after` overlay. `deny` = a guard record that fires (deny the call, reason = `text`). `denyFirst` = a `remind` record with `deny_first` on a before-tool call. `repeat` = `'once'` (default) or `'every'`. `trigger` = the trigger object that matched.
 - `renderInjection(fires, {maxChars=1500, prefix=''}) -> {text, included: id[], dropped: id[], chars}`: one `- text` line per record; whole records only (a record that does not fit goes to `dropped`, never cut).
 - `denyText(fires, {retry=false}) -> string`: record texts, one per line; `retry` appends `RETRY_LINE` ("Retry the same call unchanged and it runs.") for `deny_first` groups. `groupKey(fires) -> string`: sorted ids joined with `+` (the "once per group" marker key). `RETRY_LINE` is exported.
@@ -97,7 +97,7 @@ Record fields:
   - `{on:"before-tool", tool:"<regex over tool name>", args?:"<regex over a canonical one-line string of the tool input>"}`
   - `{on:"after-tool", tool, args?, result?:"<regex>"}`
   - `{on:"spawn", match?:"<regex over brief>", roles?:[...]}` (conduct a subagent needs before its first tool call)
-  - `{on:"event-turn"}`
+  - `{on:"event-turn"}` (optional `match`)
   - `{on:"frustration"}` (fires alongside the refinement check, section C)
   - empty array = recall only: searchable, never injected.
 - `enforce`: `guard` | `remind` | `inform`.

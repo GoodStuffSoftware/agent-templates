@@ -111,6 +111,8 @@ export function computeBudget({
     liveAgentProcesses,
     perAgentMB,
     headroomGB: round2(headroom),
+    // The raw budget is under 1 (free memory is under the reserve, or less than one session above it): the 1 is the clamp floor, not a measured limit.
+    belowReserve: freeGB - headroom < perAgentGB,
     concurrencyBudget,
     policy,
     reason,
@@ -269,10 +271,19 @@ export function buildReport({
   });
 }
 
+// "budget N <unit>", or, when free memory is under the reserve, a plain statement that the 1 is a floor.
+function budgetPhrase(report, unit) {
+  if (!report.belowReserve) return `budget ${report.concurrencyBudget} ${unit}`;
+  if (report.freeGB >= report.headroomGB) {
+    return `free ${report.freeGB} GB is less than one session (${report.perAgentMB} MB) above the ${report.headroomGB} GB reserve right now; budget floor ${report.concurrencyBudget} (option capacity_headroom_gb)`;
+  }
+  return `free ${report.freeGB} GB is below the ${report.headroomGB} GB reserve right now; budget floor ${report.concurrencyBudget} (option capacity_headroom_gb)`;
+}
+
 export function formatText(report) {
   const sessions = report.liveAgentProcesses == null ? 'unknown' : String(report.liveAgentProcesses);
   return `${report.totalGB} GB total, ${report.freeGB} GB free, ${report.cpus ?? '?'} cpus, `
-    + `${sessions} live Claude Code session process(es) -> budget ${report.concurrencyBudget} concurrent sessions `
+    + `${sessions} live Claude Code session process(es) -> ${budgetPhrase(report, 'concurrent sessions')} `
     + `(${report.policy})`;
 }
 
@@ -286,7 +297,7 @@ export function formatText(report) {
 export function formatHookLine(report) {
   const policyLabel = report.policy === 'idle-teammates-ok' ? 'idle teammates OK' : 'stop teammates between rounds';
   return `[agent-companion] capacity: ${report.totalGB} GB total, ${report.freeGB} GB free `
-    + `-> budget ${report.concurrencyBudget} concurrent Claude Code sessions; ${policyLabel}`;
+    + `-> ${budgetPhrase(report, 'concurrent Claude Code sessions')}; ${policyLabel}`;
 }
 
 // ---------------------------------------------------------------------------

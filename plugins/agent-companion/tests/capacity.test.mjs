@@ -274,6 +274,33 @@ test('formatHookLine: names "stop teammates between rounds" under threshold', ()
   assert.match(line, /stop teammates between rounds/);
 });
 
+test('formatHookLine: free memory below the reserve says so instead of reading as a measured limit', () => {
+  const r = computeBudget({ totalGB: 63.84, freeGB: 13.52 });
+  assert.equal(r.concurrencyBudget, 1);
+  assert.equal(r.belowReserve, true);
+  const line = formatHookLine(r);
+  assert.match(line, /free 13\.52 GB is below the 15\.96 GB reserve right now; budget floor 1 \(option capacity_headroom_gb\)/);
+  assert.doesNotMatch(line, /budget 1 concurrent/);
+  assert.match(formatText(r), /below the 15\.96 GB reserve/);
+});
+
+test('formatHookLine: above the reserve the line is unchanged, even at a budget of 1', () => {
+  const ok = computeBudget({ totalGB: 64, freeGB: 41 });
+  assert.equal(ok.belowReserve, false);
+  assert.match(formatHookLine(ok), new RegExp(`budget ${ok.concurrencyBudget} concurrent Claude Code sessions`));
+  const edge = computeBudget({ totalGB: 64, freeGB: 16.4 }); // 0.4 GB above the reserve = one full session's share: a real budget of 1
+  assert.equal(edge.belowReserve, false);
+  assert.match(formatHookLine(edge), /budget 1 concurrent Claude Code sessions/);
+});
+
+test('formatHookLine: above the reserve by less than one session share, the 1 is a floor and the line says so', () => {
+  const band = computeBudget({ totalGB: 64, freeGB: 16.2 }); // 0.2 GB above the 16 GB reserve; floor(0.2 / 0.342) = 0
+  assert.equal(band.belowReserve, true);
+  const line = formatHookLine(band);
+  assert.match(line, /free 16\.2 GB is less than one session \(350 MB\) above the 16 GB reserve right now; budget floor 1/);
+  assert.doesNotMatch(line, /budget 1 concurrent/);
+});
+
 // ---------------------------------------------------------------------------
 // buildReport: option overrides (settings.json / CLAUDE_PLUGIN_OPTION_*)
 // ---------------------------------------------------------------------------

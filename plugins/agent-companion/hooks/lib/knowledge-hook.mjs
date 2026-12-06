@@ -225,7 +225,8 @@ export const knowledgePrompt = async (p) => {
     prep: async () => {
       const { isEventTurn, userOwnText } = await import('./rules.mjs');
       const raw = p.prompt ?? p.user_input ?? '';
-      if (isEventTurn(raw)) return { channel: 'event-turn', text: '' };
+      // The turn's own text rides along (capped) so an event-turn trigger can carry a `match`; a trigger without one ignores it.
+      if (isEventTurn(raw)) return { channel: 'event-turn', text: typeof raw === 'string' ? raw.slice(0, 20000) : '' };
       const text = userOwnText(raw);
       return text.trim() ? { channel: 'prompt', text } : null;
     },

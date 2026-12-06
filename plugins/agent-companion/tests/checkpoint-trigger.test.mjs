@@ -2,7 +2,7 @@
 import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, utimesSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { makeFixture, runHook, PLUGIN_ROOT } from './helpers.mjs';
@@ -19,11 +19,11 @@ function run(event, payload, env = {}) {
 const ctxOf = (r) => r.json?.hookSpecificOutput?.additionalContext;
 
 // A marker written `ageMin` minutes ago, listing `stateFile` first.
-function putMarker(dir, ageMin, stateText = 'state line\n') {
+function putMarker(dir, ageMin, stateText = 'state line\n', reason = 'account-switch') {
   const stateFile = join(dir, 'SESSION-STATE.md');
   writeFileSync(stateFile, stateText);
   const at = new Date(Date.now() - ageMin * 60000);
-  writeMarkerAtomic(SID, buildMarker({ reason: 'account-switch', files: [stateFile], summaryChars: stateText.length, now: at }));
+  writeMarkerAtomic(SID, buildMarker({ reason, files: [stateFile], summaryChars: stateText.length, now: at }));
   return stateFile;
 }
 
@@ -77,7 +77,7 @@ test('chapter: nudges with no marker, silent at 5 minutes, nudges again at 30 mi
 test('precompact: one pointer line with a marker, nothing without; exit 0 both ways', () => {
   const { dir, cleanup } = makeFixture();
   try {
-    const none = run('precompact', { session_id: SID });
+    const none = run('precompact', { session_id: SID }, { CLAUDE_PLUGIN_OPTION_CHECKPOINT_AUTO_PRECOMPACT: '0' });
     assert.equal(none.status, 0);
     assert.equal(none.stdout.trim(), '');
     const state = putMarker(dir, 1);
@@ -195,7 +195,7 @@ test('hooks.json holds the four checkpoint entries with the designed matchers, c
     assert.equal(hits.length, 1, `${ev} ${arg}`);
     assert.equal(hits[0].matcher, matcher);
     assert.equal(hits[0].h.command, 'node');
-    assert.ok(hits[0].h.timeout <= 5);
+    assert.ok(hits[0].h.timeout <= (arg === 'precompact' ? 10 : 5), `${ev} timeout ${hits[0].h.timeout}`);
   }
 });
 
@@ -210,6 +210,8 @@ test('plugin.json declares every checkpoint option the code reads', () => {
   assert.equal(uc.checkpoint_phase_min_minutes.default, 20);
   assert.equal(uc.checkpoint_reinject_chars.default, 3000);
   assert.equal(uc.checkpoint.default, true);
+  assert.equal(uc.checkpoint_auto_precompact.default, true);
+  assert.equal(uc.checkpoint_auto_precompact.type, 'boolean');
 });
 
 test('the checkpoint skill exists and its body stays under 2,500 characters', () => {
@@ -217,4 +219,156 @@ test('the checkpoint skill exists and its body stays under 2,500 characters', ()
   assert.match(s, /^---\nname: checkpoint\n/);
   const body = s.split('\n---\n').slice(1).join('\n---\n');
   assert.ok(body.length <= 2500, `length ${body.length}`);
+});
+
+// --- automatic record and marker at PreCompact (checkpoint_auto_precompact) ---
+const checkpointsDir = (stateDir) => join(stateDir, 'state', 'checkpoints');
+const markerFile = (stateDir) => join(checkpointsDir(stateDir), `${SID}.json`);
+const readM = (stateDir) => JSON.parse(readFileSync(markerFile(stateDir), 'utf8'));
+const nonEmpty = (f) => existsSync(f) && readFileSync(f, 'utf8').trim().length > 0;
+
+test('precompact auto: no marker -> a record and a pre-compact marker are written, then the pointer line prints', () => {
+  const { stateDir, cleanup } = makeFixture();
+  try {
+    const r = run('precompact', { session_id: SID });
+    assert.equal(r.status, 0);
+    const m = readM(stateDir);
+    assert.deepEqual(Object.keys(m), ['v', 'at', 'reason', 'files', 'summaryChars']);
+    assert.equal(m.v, 1);
+    assert.equal(m.reason, 'pre-compact');
+    assert.ok(m.files.length >= 1);
+    for (const f of m.files) assert.ok(nonEmpty(f), f);
+    assert.ok(m.files.some((f) => /lead-12345678-auto-handoff\.md$/.test(f)));
+    const lines = r.stdout.trim().split('\n');
+    assert.equal(lines.length, 1);
+    assert.ok(lines[0].includes(SID));
+    // the compact restore finds it
+    const c = run('compact', { session_id: SID, source: 'compact' });
+    assert.match(ctxOf(c), /reason pre-compact/);
+  } finally { cleanup(); }
+});
+
+test('precompact auto: a richer model-run marker keeps its files and gains the record', () => {
+  const { dir, stateDir, cleanup } = makeFixture();
+  try {
+    const state = putMarker(dir, 1, 'rich state\n');
+    const r = run('precompact', { session_id: SID });
+    assert.equal(r.status, 0);
+    const m = readM(stateDir);
+    assert.equal(m.reason, 'account-switch');
+    assert.equal(m.files[0], state);
+    assert.ok(m.files.some((f) => /auto-handoff\.md$/.test(f)));
+    assert.equal(m.summaryChars, 'rich state\n'.length);
+    assert.ok(r.stdout.includes(state));
+  } finally { cleanup(); }
+});
+
+test('precompact auto: a marker older than the last compaction, or a pre-compact one, is replaced; SESSION-STATE.md only if modified since', () => {
+  const { dir, stateDir, cleanup } = makeFixture();
+  try {
+    const tmp = join(dir, 'tmp');
+    const pad = join(tmp, 'claude', 'abcd', SID, 'scratchpad');
+    mkdirSync(pad, { recursive: true });
+    const env = { TEMP: tmp, TMP: tmp, TMPDIR: tmp };
+    const stateFile = join(pad, 'SESSION-STATE.md');
+    writeFileSync(stateFile, 'state written this session\n');
+    // first compaction: no marker, state file exists -> listed first
+    run('precompact', { session_id: SID }, env);
+    run('compact', { session_id: SID, source: 'compact' }, env); // the compaction completed: the sidecar moves now
+    let m = readM(stateDir);
+    assert.equal(m.reason, 'pre-compact');
+    assert.equal(m.files[0], stateFile);
+    assert.equal(m.files.length, 2);
+    // a model-run marker from before that compaction is stale; the state file is older than the compaction too
+    const old = new Date(Date.now() - 3600 * 1000);
+    utimesSync(stateFile, old, old);
+    const stale = putMarker(dir, 120, 'old state\n');
+    const rr = run('precompact', { session_id: SID }, env);
+    run('compact', { session_id: SID, source: 'compact' }, env);
+    m = readM(stateDir);
+    assert.equal(m.reason, 'pre-compact');
+    assert.ok(!m.files.includes(stale));
+    assert.ok(!m.files.includes(stateFile));
+    assert.equal(m.files.length, 1);
+    assert.ok(/auto-handoff\.md$/.test(m.files[0]));
+    // files[0] is the record here, and the pointer line calls it the record, not the state file
+    assert.match(rr.stdout, /; record .*auto-handoff\.md\.\s*$/);
+    assert.doesNotMatch(rr.stdout, /state file/);
+    // a state file modified since the last compaction is listed again
+    writeFileSync(stateFile, 'fresh state\n');
+    run('precompact', { session_id: SID }, env);
+    m = readM(stateDir);
+    assert.equal(m.files[0], stateFile);
+    assert.equal(m.summaryChars, 'fresh state\n'.length);
+  } finally { cleanup(); }
+});
+
+test('precompact auto: a PreCompact with no completed compaction does not downgrade a model checkpoint that follows', () => {
+  const { dir, stateDir, cleanup } = makeFixture();
+  try {
+    putMarker(dir, 5, 'first model state\n');
+    run('precompact', { session_id: SID }); // cancelled or failed: no SessionStart(compact) follows
+    assert.ok(!existsSync(join(checkpointsDir(stateDir), `${SID}.compacted`)), 'no sidecar before a compaction completed');
+    const state2 = putMarker(dir, 0, 'second model state\n', 'phase-boundary');
+    run('precompact', { session_id: SID });
+    const m = readM(stateDir);
+    assert.equal(m.reason, 'phase-boundary', 'the model run marker is kept');
+    assert.equal(m.files[0], state2);
+    assert.equal(m.summaryChars, 'second model state\n'.length);
+    // a completed compaction does write the sidecar
+    run('compact', { session_id: SID, source: 'compact' });
+    assert.ok(existsSync(join(checkpointsDir(stateDir), `${SID}.compacted`)));
+  } finally { cleanup(); }
+});
+
+test('precompact auto: option off -> behaviour as before (no record, no marker, existing marker untouched)', () => {
+  const { dir, stateDir, cleanup } = makeFixture();
+  try {
+    const off = { CLAUDE_PLUGIN_OPTION_CHECKPOINT_AUTO_PRECOMPACT: '0' };
+    const none = run('precompact', { session_id: SID }, off);
+    assert.equal(none.stdout.trim(), '');
+    assert.ok(!existsSync(markerFile(stateDir)));
+    assert.ok(!existsSync(join(stateDir, 'state', 'auto-handoff')));
+    putMarker(dir, 1);
+    const before = readFileSync(markerFile(stateDir), 'utf8');
+    const r = run('precompact', { session_id: SID }, off);
+    assert.equal(r.stdout.trim().split('\n').length, 1);
+    assert.equal(readFileSync(markerFile(stateDir), 'utf8'), before);
+    assert.ok(!existsSync(join(stateDir, 'state', 'auto-handoff')));
+  } finally { cleanup(); }
+});
+
+test('precompact auto: a subagent writes nothing and prints nothing', () => {
+  const { stateDir, dir, cleanup } = makeFixture();
+  try {
+    const sub = run('precompact', { session_id: SID, agent_id: 'agent-one' });
+    assert.equal(sub.stdout.trim(), '');
+    const viaPath = run('precompact', { session_id: SID, transcript_path: join(dir, 'p', SID, 'subagents', 'agent-one.jsonl') });
+    assert.equal(viaPath.stdout.trim(), '');
+    assert.ok(!existsSync(markerFile(stateDir)));
+    assert.ok(!existsSync(join(stateDir, 'state', 'auto-handoff')));
+  } finally { cleanup(); }
+});
+
+test('precompact auto: a failed record write keeps the old marker and fails open', () => {
+  const { dir, stateDir, cleanup } = makeFixture();
+  try {
+    putMarker(dir, 1, 'kept state\n');
+    const before = readFileSync(markerFile(stateDir), 'utf8');
+    writeFileSync(join(stateDir, 'state', 'auto-handoff'), 'a file where the record directory should be\n');
+    const r = run('precompact', { session_id: SID });
+    assert.equal(r.status, 0);
+    assert.equal(readFileSync(markerFile(stateDir), 'utf8'), before);
+    assert.ok(r.stdout.includes('checkpoints'));
+  } finally { cleanup(); }
+});
+
+test('prompt: the real session-sync wrapper (the app session message tool) fires the checkpoint request', () => {
+  const { cleanup } = makeFixture();
+  try {
+    const r = run('prompt', { session_id: SID, transcript_path: 'x.jsonl', prompt: fixture('prompt-session-sync.txt') });
+    assert.equal(r.status, 0);
+    assert.match(ctxOf(r), /checkpoint skill/);
+    assert.ok(ctxOf(r).includes(SID));
+  } finally { cleanup(); }
 });

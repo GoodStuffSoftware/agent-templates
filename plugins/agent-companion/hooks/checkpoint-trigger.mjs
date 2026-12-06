@@ -2,17 +2,18 @@
 //   prompt      UserPromptSubmit: a whole-line "CHECKPOINT: account switch (session-sync)" asks the main session to run
 //               the checkpoint skill (additionalContext, about 60 tokens)
 //   chapter     PostToolUse mark_chapter: a phase-boundary nudge, debounced by the marker's age
-//   precompact  PreCompact: one stdout line pointing the summary at the marker and the state file
+//   precompact  PreCompact: writes a fresh record and refreshes the marker with no model step (option checkpoint_auto_precompact),
+//               then prints one stdout line pointing the summary at the marker and the state file
 //   compact     SessionStart(compact): re-inject the marker's pointers and the tail of its state file
 // Main session only. Fails open: any error is silence (exit 0, no output). The marker contract and the helpers live in
 // scripts/lib/checkpoint.mjs; docs/CHECKPOINT.md (stage 3) describes the whole flow.
 //
-// Options: checkpoint (default true), checkpoint_phase_min_minutes (20), checkpoint_reinject_chars (3000, ceiling 9000).
+// Options: checkpoint (default true), checkpoint_auto_precompact (true), checkpoint_phase_min_minutes (20), checkpoint_reinject_chars (3000, ceiling 9000).
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { readStdin, opt, passthrough, sessionIsSubagent } from './lib/context.mjs';
-import { parseTrigger, readMarker, markerPath } from '../scripts/lib/checkpoint.mjs';
+import { parseTrigger, readMarker, markerPath, autoPrecompact, writeLastCompact } from '../scripts/lib/checkpoint.mjs';
 
 const REINJECT_DEFAULT = 3000;
 const REINJECT_CEILING = 9000;
@@ -64,9 +65,16 @@ function onChapter(p) {
 function onPrecompact(p) {
   if (sessionIsSubagent(p)) return;
   const sid = String(p.session_id || '');
+  if (sid && opt('checkpoint_auto_precompact', true)) {
+    try {
+      const tp = typeof p.transcript_path === 'string' ? p.transcript_path : '';
+      autoPrecompact({ sid, cwd: typeof p.cwd === 'string' && p.cwd ? p.cwd : undefined, transcript: tp || undefined });
+    } catch { /* fail open: the old marker stays */ }
+  }
   const m = sid ? readMarker(sid) : null;
   if (!m || !Array.isArray(m.files) || !m.files.length) return;
-  process.stdout.write(`Keep verbatim in the summary: session checkpoint ${markerPath(sid)} (written ${m.at}); state file ${m.files[0]}.\n`);
+  const kind = String(m.files[0]).toLowerCase().endsWith('session-state.md') ? 'state file' : 'record';
+  process.stdout.write(`Keep verbatim in the summary: session checkpoint ${markerPath(sid)} (written ${m.at}); ${kind} ${m.files[0]}.\n`);
   process.exit(0);
 }
 
@@ -74,6 +82,9 @@ function onCompact(p) {
   if (sessionIsSubagent(p)) return;
   if (p.source !== undefined && p.source !== 'compact') return;
   const sid = String(p.session_id || '');
+  // A compaction really happened: only now does "since the last compaction" move (a PreCompact
+  // that failed or was cancelled must not downgrade a model-run marker).
+  if (sid) writeLastCompact(sid);
   const m = sid ? readMarker(sid) : null;
   if (!m || !Array.isArray(m.files) || !m.files.length) return;
   if (ageMs(m) > MARKER_MAX_AGE_MS) return;
@@ -91,7 +102,7 @@ function onCompact(p) {
       const used = lines.join('\n').length + 80 + INJECT_PATH_MAX;
       const room = Math.max(0, Math.min(cap, INJECT_TOTAL_MAX - used));
       const tail = text.length > room ? text.slice(text.length - room) : text;
-      if (tail) lines.push(`--- ${short(m.files[0])} (SESSION-STATE, last ${tail.length} chars) ---`, tail);
+      if (tail) lines.push(`--- ${short(m.files[0])} (${/SESSION-STATE.md$/i.test(String(m.files[0])) ? 'SESSION-STATE' : 'record'}, last ${tail.length} chars) ---`, tail);
     }
   } catch { /* pointers only */ }
   emit('SessionStart', lines.join('\n'));

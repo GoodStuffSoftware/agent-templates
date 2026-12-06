@@ -24,6 +24,7 @@ import { parseWindow, readJsonl } from './knowledge-cost.mjs';
 export const MISS_REASONS = ['hook-not-registered', 'stale-installed-copy', 'subagent-path', 'scope-filter', 'timeout'];
 export const GATE_MIN_HOURS = 24;
 const RESULT_MAX = 4000;
+const EVENT_TURN_TEXT_MAX = 20000; // the same cap the live hook puts on an event turn's text (hooks/lib/knowledge-hook.mjs knowledgePrompt)
 const HOOKS_JSON = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'hooks', 'hooks.json');
 
 const textOf = (c) => {
@@ -74,7 +75,7 @@ export async function extractEvents(entry, { sinceMs = -Infinity } = {}) {
           }
         } else if (!isSub && inWindow) {
           const raw = textOf(content);
-          if (isEventTurn(raw)) { events.push(make(stamp, { channel: 'event-turn', text: '' })); continue; }
+          if (isEventTurn(raw)) { events.push(make(stamp, { channel: 'event-turn', text: raw.slice(0, EVENT_TURN_TEXT_MAX) })); continue; }
           const text = userOwnText(raw);
           if (!text.trim()) continue;
           events.push(make(stamp, { channel: 'prompt', text }));

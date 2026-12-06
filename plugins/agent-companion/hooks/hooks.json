@@ -949,7 +949,7 @@
               "--event",
               "precompact"
             ],
-            "timeout": 5
+            "timeout": 10
           }
         ]
       }
