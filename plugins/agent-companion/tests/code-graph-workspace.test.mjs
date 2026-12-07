@@ -239,10 +239,11 @@ test('workspace session start: one worker builds the matching repos one after an
     const a = sessionStart(s);
     assert.ok(Date.now() - t0 < 10 * 1000, 'returns at once');
     const b = sessionStart(s); // a second session start inside the cooldown starts nothing more
-    for (const out of [ctxOf(a), ctxOf(b)]) {
+    // The first start sees nothing built. The second may run after the worker finished a repo, so it may say ready.
+    for (const [out, state] of [[ctxOf(a), 'building in the background'], [ctxOf(b), '(?:building in the background|ready)']]) {
       assert.match(out, /^\[code-graph\] Code graphs for repos in this workspace/);
-      assert.match(out, /trialapp-core: building in the background/);
-      assert.match(out, /trialapp-tools: building in the background/);
+      assert.match(out, new RegExp(`trialapp-core: ${state}`));
+      assert.match(out, new RegExp(`trialapp-tools: ${state}`));
       assert.ok(out.includes(`--repo "${fwd(s.core)}"`));
     }
     const wp = withEnv(s, () => cg.workspacePaths(s.ws));
