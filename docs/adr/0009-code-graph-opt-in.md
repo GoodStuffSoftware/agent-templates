@@ -117,6 +117,56 @@ and documented here and in the option text. The trial project's name is set in t
 - graphify has its own `hook install` and `claude install` commands that write git hooks and project settings. This plugin
   uses neither: it never edits a repo's `.git/hooks`, `CLAUDE.md` or `.claude/settings.json`.
 
+## Addendum (0.32.2): excludes and the size cap
+
+A trial on one large C++ repo built a 572 MB graph in 20 minutes; graphify refuses graphs over 512 MB
+(`GRAPHIFY_MAX_GRAPH_BYTES`), so every query errored. About 94% of the files were a generated SDK dump and nested copies of
+the repo itself (worktrees), none of which sessions edit.
+
+- **Option `code_graph_excludes`** (default empty): repo-relative directories to leave out, `dir` or `project:dir`, separated
+  by `;` or a line break. **Mechanism:** graphify's `extract --exclude <pattern>` flag, one root-anchored pattern per
+  directory. Chosen over the alternatives because it writes nothing into the repo, so a build cannot change `git status`:
+  a `.graphifyignore` file (and `--no-gitignore`, which reads it) would be a new untracked file in the working tree, and
+  `.git/info/exclude` would edit the repo's git directory. graphify stores the list in the graph's own out directory, which
+  is already under the plugin state folder, so `update` reuses it.
+- **Automatic excludes.** Before a full build the plugin walks the repo (never from a hook) and excludes every subfolder that
+  holds a `.git` file or folder: nested worktrees, submodules, vendored clones. It does not enter one it finds, and skips
+  `node_modules`, `.venv`, `venv`, `__pycache__`, bounded to 50,000 directories.
+- **A changed list rebuilds once.** The state records the patterns used. When a pattern is new since the last full build, or
+  a configured one was dropped, the next run sets the old graph aside and does a full `extract` (an `update` keeps
+  graphify's stored list: checked against graphify 0.9.127, where an `update` after an excluded build left a file added
+  to the excluded folder out of the graph); a failed build puts the old graph back. A nested repo that disappears, such as
+  a removed worktree, does not force a rebuild.
+- **Over the cap.** `status`, `query`, the session-start line and the nudge compare `graph.json` with the cap (read the way
+  graphify reads it). Over it: `status` warns, `query` does not start graphify, no refresh is started while the excludes are
+  unchanged (graphify cannot open the file to update it), the session line says "too large; add excludes", and the nudge says
+  "Graph too large; add excludes" once per agent per session and never names the query command.
+
+## Addendum (0.32.2): workspace folders
+
+Measured on one real workspace, about 73% of session working directories were a plain folder holding several repos
+(`<workspace>/repos/<repo>`), not a repo, so `findRepoRoot` found nothing, the option check failed and those sessions got no
+nudge.
+
+- **Resolution.** When the cwd is not inside a git repo, the plugin walks below it for folders with a `.git` file or folder
+  and keeps those whose names match `code_graph_projects` by the same prefix rule (basename, and the main checkout's
+  basename for a linked worktree). Depth 2; at most 300 directories examined (a bigger tree is scanned that far and
+  flagged capped); hidden folders and `node_modules`-style tool folders skipped; no descent into any repo. The walk is a
+  bounded set of `readdir` calls, so a hook pays for it at most once per cache period. Prior art: VS Code's
+  `git.repositoryScanMaxDepth` and `git.repositoryScanIgnoredFolders`.
+- **Cache.** The result is stored per folder in the plugin state (`code-graph/workspace-<hash>.json`) with the option value it
+  was computed for; it is reused for 10 minutes, and ignored at once if the option changed or a cached repo lost its `.git`.
+  A repo cloned into the folder therefore shows up within 10 minutes.
+- **Nudge.** The workspace nudge names each matched repo and gives its exact `code-graph.mjs query "<term>" --repo <path>`
+  command. A Grep, Glob or Bash search whose path lies inside one matched repo points at that repo only. The cap and backoff
+  counters are unchanged (counted per agent per session); an over-cap graph still gets stage A's "too large" line.
+- **Build kick.** One detached worker, under a workspace lock, builds or updates each matched repo in turn through the
+  existing build path, so several repos never build at once; the worker refreshes the lock before each repo. The
+  session-start hook stays non-blocking. A nudge or session line names at most 6 repos and counts the rest.
+- **CLI.** `--repo <path>` is an alias of `--cwd` and works for `status`, `build`, `update` and `query` from any folder.
+  In a workspace folder, `status` lists each matched repo and `query --all` asks each in turn; with one match, `query`
+  uses it; with several and no flag it asks for `--repo` or `--all`.
+
 ## Reversal
 
 Set `code_graph` to `off`; delete `<state root>/state/code-graph/`. Nothing else was changed in any repo.

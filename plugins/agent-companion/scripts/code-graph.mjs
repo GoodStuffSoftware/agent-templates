@@ -2,10 +2,12 @@
 // code-graph.mjs: opt-in code graph through the open-source graphify tool, as a CLI and a library.
 // Design, forks and measured cost: docs/adr/0009-code-graph-opt-in.md.
 //
-//   node code-graph.mjs status [--cwd D] [--json]
-//   node code-graph.mjs build  [--cwd D] [--background]
-//   node code-graph.mjs update [--cwd D] [--background]
-//   node code-graph.mjs query "<question>" [--cwd D] [--budget N]
+//   node code-graph.mjs status [--repo PATH] [--cwd D] [--json]
+//   node code-graph.mjs build  [--repo PATH] [--cwd D] [--background]
+//   node code-graph.mjs update [--repo PATH] [--cwd D] [--background]
+//   node code-graph.mjs query "<question>" [--repo PATH | --all] [--cwd D] [--budget N]
+//     --repo PATH names a repo outright (an alias of --cwd). From a plain folder that holds repos (not itself in a git repo),
+//     status lists each matching repo below it, and query takes --all to ask each of them.
 //   node code-graph.mjs stats [--since 7d]     nudges, queries and the follow-up rate, read from the telemetry log
 //
 // Library for hooks (never spawns, reads config and one small state file):
@@ -21,7 +23,7 @@
 
 import {
   existsSync, readFileSync, writeFileSync, mkdirSync, openSync, closeSync, appendFileSync, statSync,
-  readdirSync, renameSync, unlinkSync, writeSync,
+  readdirSync, renameSync, unlinkSync, writeSync, rmSync,
 } from 'node:fs';
 import { join, dirname, basename, resolve, delimiter, isAbsolute } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -117,6 +119,8 @@ export function repoIdentity(cwd) {
 
 const listOf = (v) => String(v || '').split(/[,;\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
 
+const matchesProjects = (names, wanted) => names.some((n) => wanted.some((w) => n.toLowerCase().startsWith(w)));
+
 /** Is the code graph on for the repo around cwd? Reads options and .git files only; never spawns. */
 export function isEnabled(cwd) {
   try {
@@ -125,9 +129,215 @@ export function isEnabled(cwd) {
     if (wanted.length === 0) return false;
     const id = repoIdentity(cwd);
     if (!id) return false;
-    return id.names.some((n) => wanted.some((w) => n.toLowerCase().startsWith(w)));
+    return matchesProjects(id.names, wanted);
   } catch { return false; }
 }
+
+// ---------- workspace folders: a session cwd that is not in a repo but holds repos ----------
+//
+// A session often starts in a plain folder (not a git repo) that holds several repos, for example <workspace>/repos/<repo>.
+// workspaceRepos finds the repos up to WS_MAX_DEPTH levels below that folder whose names match code_graph_projects (the same
+// prefix match as isEnabled, on the folder name and the main checkout's name). The walk is bounded (a directory cap, hidden
+// and tool folders skipped, no descent into any repo) and its result is cached per folder, so a hook pays one small file read.
+// Prior art for the bounded scan: VS Code's git.repositoryScanMaxDepth and git.repositoryScanIgnoredFolders settings.
+
+export const WS_MAX_DEPTH = 2;
+/** Most directories one workspace scan examines; a bigger tree is scanned only this far and flagged capped. */
+export const WS_SCAN_MAX_DIRS = 300;
+/** A cached resolution older than this is rescanned (a repo cloned into the folder shows up within this time). */
+export const WS_CACHE_MS = 10 * 60 * 1000;
+/** Most repos a nudge or session-start line lists by name; the rest are counted ("+N more"). */
+export const WS_LIST_MAX = 6;
+/** After a failed build or update, do not start another for this long. */
+export const BACKOFF_MS = 15 * 60 * 1000;
+
+/** The files that belong to one workspace folder, under <state>/code-graph/. */
+export function workspacePaths(cwd) {
+  const dir = join(stateDir(), 'code-graph');
+  const h = createHash('sha1').update(normPath(cwd)).digest('hex').slice(0, 10);
+  return { dir, cache: join(dir, `workspace-${h}.json`), lock: join(dir, `workspace-${h}.lock.json`), kick: join(dir, `workspace-${h}-kick.json`) };
+}
+
+/**
+ * Bounded walk below base for git repos whose names match `wanted` (already lower-cased entries).
+ * { repos: [{ root, name, key }], scanned, capped }. Never enters a repo (matched or not), a hidden folder or a tool folder.
+ */
+export function scanWorkspace(base, wanted, { maxDirs = WS_SCAN_MAX_DIRS, maxDepth = WS_MAX_DEPTH } = {}) {
+  const repos = [];
+  let scanned = 0;
+  let capped = false;
+  let level = [resolve(base)];
+  for (let depth = 1; depth <= maxDepth && level.length && !capped; depth++) {
+    const next = [];
+    for (const dir of level) {
+      let entries;
+      try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+      for (const e of entries) {
+        if (!e.isDirectory() || e.name.startsWith('.') || SCAN_SKIP.has(e.name)) continue;
+        if (scanned >= maxDirs) { capped = true; break; }
+        scanned++;
+        const child = join(dir, e.name);
+        let isRepo = false;
+        try { isRepo = existsSync(join(child, '.git')); } catch { /* unreadable: not a repo */ }
+        if (isRepo) {
+          const id = repoIdentity(child);
+          if (id && matchesProjects(id.names, wanted)) repos.push({ root: id.root, name: basename(id.root), key: id.key });
+        } else if (depth < maxDepth) next.push(child);
+      }
+      if (capped) break;
+    }
+    level = next;
+  }
+  repos.sort((a, b) => a.root.localeCompare(b.root));
+  return { repos, scanned, capped };
+}
+
+/**
+ * The matching repos below cwd when cwd itself is not inside a git repo; empty when the option is off, nothing is listed, cwd is
+ * in a repo, or nothing matches. Cached per folder (WS_CACHE_MS, and until code_graph_projects changes). Never spawns.
+ * { repos, cached, capped }
+ */
+export function workspaceRepos(cwd, { now = Date.now(), maxDirs = WS_SCAN_MAX_DIRS, refresh = false } = {}) {
+  const none = { repos: [], cached: false, capped: false };
+  try {
+    if (String(opt('code_graph', 'off')).trim().toLowerCase() !== 'nudge') return none;
+    const wanted = listOf(opt('code_graph_projects', ''));
+    if (wanted.length === 0) return none;
+    const base = resolve(cwd || process.cwd());
+    if (findRepoRoot(base)) return none;
+    const wp = workspacePaths(base);
+    const wantedKey = wanted.join(',');
+    const c = refresh ? null : readJson(wp.cache);
+    if (c && c.wanted === wantedKey && Array.isArray(c.repos) && now - Number(c.at || 0) < WS_CACHE_MS && now >= Number(c.at || 0)) {
+      if (c.repos.every((r) => existsSync(join(r.root, '.git')))) return { repos: c.repos, cached: true, capped: !!c.capped };
+    }
+    const s = scanWorkspace(base, wanted, { maxDirs });
+    try { writeJsonAtomic(wp.cache, { at: now, wanted: wantedKey, base, repos: s.repos, scanned: s.scanned, capped: s.capped }); } catch { /* cache is advisory */ }
+    return { repos: s.repos, cached: false, capped: s.capped };
+  } catch { return none; }
+}
+
+/** The repos in `repos` that contain one of the absolute paths; a path outside every repo selects nothing. */
+export function reposContaining(repos, absPaths) {
+  const sep = (p) => normPath(p).replace(/\\/g, '/').replace(/\/+$/, '');
+  const hit = new Set();
+  for (const p of absPaths) {
+    const n = sep(p);
+    for (const r of repos) { const root = sep(r.root); if (n === root || n.startsWith(`${root}/`)) hit.add(r.root); }
+  }
+  return repos.filter((r) => hit.has(r.root));
+}
+
+/** Does a session start need to run a build or update for this graph? (Missing or stale, not over the cap, not running, not backing off.) */
+export function needsRun(info, now = Date.now()) {
+  if (!info) return false;
+  if (info.overCap && !info.excludesChanged) return false;
+  if (info.hasGraph && !info.stale) return false;
+  if (info.building) return false;
+  const la = info.lastAttempt;
+  return !(la && la.outcome !== 'ok' && now - Number(la.at || 0) < BACKOFF_MS);
+}
+
+/** Is a workspace worker (one build after another) running for this folder? */
+export function workspaceBusy(cwd) { return !!lockHolder(workspacePaths(resolve(cwd || process.cwd()))); }
+
+// ---------- excludes: what the graph leaves out (kept in options and the state dir, never in the repo) ----------
+//
+// Mechanism: graphify's own `extract --exclude <gitignore-style pattern>` flag. It is anchored at the scan root, wins over
+// .gitignore and .graphifyignore, and graphify persists it in the graph's own out dir (our state dir), so later `update`
+// runs reuse it. Nothing is written into the repo: no .graphifyignore, no .git/info/exclude edit.
+
+/** Directories the nested-repo scan never enters (never source, often huge). */
+const SCAN_SKIP = new Set(['.git', 'node_modules', '__pycache__', '.venv', 'venv']);
+/** Most directories the nested-repo scan visits; a repo larger than this is scanned only this far. */
+export const SCAN_MAX_DIRS = 50000;
+
+/**
+ * Parse the code_graph_excludes option: entries split on ";" or a line break, each "dir" (every repo) or
+ * "project:dir" (repos whose name starts with project). Paths are relative to the repo root.
+ */
+export function parseExcludes(raw) {
+  const out = [];
+  for (const part of String(raw || '').split(/[;\r\n]+/)) {
+    let s = part.trim();
+    if (!s) continue;
+    let project = '';
+    const m = /^([A-Za-z0-9_.-]+):(?![\\/])(.*)$/.exec(s);
+    if (m) { project = m[1].toLowerCase(); s = m[2].trim(); }
+    s = s.replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!s || s.startsWith('!') || s.startsWith('#') || /(^|\/)\.\.(\/|$)/.test(s) || /^[A-Za-z]:/.test(s)) continue;
+    out.push({ project, dir: s });
+  }
+  return out;
+}
+
+/** The directories (as written) the code_graph_excludes option names for this repo. */
+export function userExcludeDirs(id, raw = opt('code_graph_excludes', '')) {
+  const names = id.names.map((n) => n.toLowerCase());
+  return parseExcludes(raw)
+    .filter((e) => !e.project || names.some((n) => n.startsWith(e.project)))
+    .map((e) => e.dir);
+}
+
+const escapeGlob = (s) => s.replace(/[\\*?[\]]/g, '\\$&');
+/** A root-anchored directory pattern for graphify's --exclude. A user entry may carry its own globs; a found path is literal. */
+const patternFor = (dir, literal) => `/${literal ? escapeGlob(dir) : dir}/`;
+
+/**
+ * Every subdirectory below root that is itself a git repo or worktree (holds a .git file or folder), as repo-relative
+ * posix paths. Does not enter one it finds, nor a directory in `skip` (exact relative paths already excluded).
+ */
+export function findNestedRepos(root, skip = new Set(), maxDirs = SCAN_MAX_DIRS) {
+  const found = [];
+  const queue = [''];
+  let visited = 0;
+  while (queue.length && visited < maxDirs) {
+    const rel = queue.shift();
+    visited++;
+    let entries;
+    try { entries = readdirSync(rel ? join(root, rel) : root, { withFileTypes: true }); } catch { continue; }
+    if (rel && entries.some((e) => e.name === '.git')) { found.push(rel); continue; }
+    for (const e of entries) {
+      if (!e.isDirectory() || SCAN_SKIP.has(e.name)) continue;
+      const child = rel ? `${rel}/${e.name}` : e.name;
+      if (skip.has(child)) continue;
+      queue.push(child);
+    }
+  }
+  return found.sort();
+}
+
+const hashOf = (patterns) => (patterns.length ? createHash('sha1').update(JSON.stringify([...patterns].sort())).digest('hex').slice(0, 12) : '');
+/** Hash of the configured part only: cheap (no directory walk), so a hook can tell the option changed. */
+export function userExcludesHash(id) { return hashOf(userExcludeDirs(id).map((d) => patternFor(d, false))); }
+
+/**
+ * What the next full build leaves out: { user, auto, patterns, hash, userHash }. user = the option's directories, auto =
+ * nested repos and worktrees found by walking the repo. patterns are the --exclude values. Walks the repo: not for hooks.
+ */
+export function excludePlan(id) {
+  const user = userExcludeDirs(id);
+  const auto = findNestedRepos(id.root, new Set(user.filter((d) => !/[*?[]/.test(d))))
+    .filter((d) => !user.includes(d));
+  const patterns = [...user.map((d) => patternFor(d, false)), ...auto.map((d) => patternFor(d, true))];
+  return { user, auto, patterns, hash: hashOf(patterns), userHash: userExcludesHash(id) };
+}
+
+// ---------- the graph size cap ----------
+
+const MIB = 1024 * 1024;
+/** graphify's cap on graph.json (GRAPHIFY_MAX_GRAPH_BYTES: bytes, or N MB / N GB; default 512 MiB), read as graphify reads it. */
+export function graphCapBytes(env = process.env) {
+  const raw = String(env.GRAPHIFY_MAX_GRAPH_BYTES || '').trim().toUpperCase();
+  if (!raw) return 512 * MIB;
+  let mult = 1; let text = raw;
+  if (text.endsWith('GB')) { mult = 1024 * MIB; text = text.slice(0, -2).trim(); } else if (text.endsWith('MB')) { mult = MIB; text = text.slice(0, -2).trim(); }
+  const v = /^[+-]?\d+$/.test(text) ? Number(text) : NaN;
+  return Number.isFinite(v) && v > 0 ? v * mult : 512 * MIB;
+}
+const mb = (n) => `${Math.round(n / MIB)} MB`;
+/** The one plain sentence for a graph graphify will not open. */
+export const tooLargeLine = (bytes, cap) => `graph too large (${mb(bytes)}; graphify refuses graphs over ${mb(cap)}, so queries would error); add excludes: set code_graph_excludes to the directories sessions never edit`;
 
 // ---------- state on disk ----------
 
@@ -177,11 +387,17 @@ export function graphInfo(cwd, now = Date.now()) {
     const paths = graphPaths(id.key);
     const st = readJson(paths.state) || {};
     let hasGraph = false;
-    try { hasGraph = !!st.builtAt && statSync(paths.graph).isFile(); } catch { /* none */ }
+    let bytes = 0;
+    try { const s = statSync(paths.graph); bytes = s.size; hasGraph = !!st.builtAt && s.isFile(); } catch { /* none */ }
     const head = readHead(id.root);
     const ageMin = hasGraph ? Math.round((now - st.builtAt) / (60 * 1000)) : null;
+    const capBytes = graphCapBytes();
+    const overCap = hasGraph && bytes > capBytes;
+    // The configured excludes changed since the build (cheap check: the option only, no directory walk).
+    const excludesChanged = hasGraph && (st.userExcludesHash || '') !== userExcludesHash(id);
     let reason = '';
     if (!hasGraph) reason = 'no-graph';
+    else if (excludesChanged) reason = 'excludes';
     else if (head && st.builtHead !== head) reason = 'head-moved';
     else if (ageMin > STALE_AFTER_MIN) reason = 'age';
     return {
@@ -200,6 +416,11 @@ export function graphInfo(cwd, now = Date.now()) {
       ageMin,
       building: !!lockHolder(paths, now),
       lastAttempt: st.lastAttempt || null,
+      bytes: hasGraph ? bytes : 0,
+      capBytes,
+      overCap,
+      excludesChanged,
+      excluded: hasGraph && st.excluded ? st.excluded : null,
     };
   } catch { return null; }
 }
@@ -372,20 +593,50 @@ export async function runAction(action, cwd) {
     try {
       const prev = readJson(paths.state) || {};
       const head = readHead(id.root);
-      const full = action === 'build' || !existsSync(paths.graph);
-      const args = full ? ['extract', id.root, '--code-only'] : ['update', id.root];
+      const ex = excludePlan(id);
+      const hadGraph = existsSync(paths.graph);
+      let bytes = 0;
+      try { bytes = hadGraph ? statSync(paths.graph).size : 0; } catch { /* gone */ }
+      const overCap = bytes > graphCapBytes();
+      // Rebuild only when a pattern was added since the last full build, or a configured one was dropped: a nested repo that
+      // disappeared (a removed worktree) changes nothing graphify reads, so worktree churn does not force full builds.
+      const prevAll = Array.isArray(prev.excludePatterns) ? new Set(prev.excludePatterns) : null;
+      const curAll = new Set(ex.patterns);
+      const changed = prevAll
+        ? ex.patterns.some((p) => !prevAll.has(p)) || (prev.userPatterns || []).some((p) => !curAll.has(p))
+        : ex.hash !== (prev.excludesHash || '');
+      if (overCap && !changed) {
+        // graphify cannot open this graph to update it, and a rebuild with the same excludes would be the same size.
+        result = done({ outcome: 'too-large', line: `code-graph: ${tooLargeLine(bytes, graphCapBytes())}` });
+        logRun({ action, repo: id.key, durationMs: result.durationMs, outcome: result.outcome, bytes });
+        return result;
+      }
+      // An update reuses the excludes graphify stored at the last full build, so a changed list needs a fresh full build.
+      const full = action === 'build' || !hadGraph || changed;
+      const keep = `${paths.out}.prev`;
+      const swapped = full && hadGraph && changed;
+      if (swapped) { // keep the working graph aside until the new one is built; a failed build puts it back
+        try { rmSync(keep, { recursive: true, force: true }); renameSync(paths.out, keep); } catch { rmSync(paths.out, { recursive: true, force: true }); }
+      }
+      const args = full ? ['extract', id.root, '--code-only', ...ex.patterns.flatMap((p) => ['--exclude', p])] : ['update', id.root];
       mkdirSync(paths.out, { recursive: true });
       const plan = planRun(bin.path, args);
-      appendFileSync(paths.log, `\n--- ${new Date().toISOString()} ${full ? 'build' : 'update'} ${plan.queued ? '(queued)' : '(direct, low priority)'} ---\n`);
+      appendFileSync(paths.log, `\n--- ${new Date().toISOString()} ${full ? 'build' : 'update'} ${plan.queued ? '(queued)' : '(direct, low priority)'}; excludes: ${ex.user.length} configured, ${ex.auto.length} nested repos ---\n`);
       const run = await runChild(plan, graphifyEnv(paths), logFd);
       const ms = Date.now() - t0;
       if (run.code === 0 && existsSync(paths.graph)) {
         writeJsonAtomic(paths.state, {
           ...prev, root: id.root, builtAt: Date.now(), builtHead: head, action: full ? 'build' : 'update', durationMs: ms,
           lastAttempt: { at: Date.now(), outcome: 'ok' },
+          userExcludesHash: ex.userHash,
+          ...(full ? { excludesHash: ex.hash, excludePatterns: ex.patterns.slice(0, 500), userPatterns: ex.user.map((d) => patternFor(d, false)), excluded: { user: ex.user.slice(0, 30), auto: ex.auto.slice(0, 30), autoCount: ex.auto.length } } : {}),
         });
-        result = done({ outcome: 'ok', line: `code-graph: ${full ? 'build' : 'update'} ok in ${(ms / 1000).toFixed(1)}s (${paths.graph})` });
+        if (swapped) rmSync(keep, { recursive: true, force: true });
+        let line = `code-graph: ${full ? 'build' : 'update'} ok in ${(ms / 1000).toFixed(1)}s (${paths.graph})`;
+        try { const sz = statSync(paths.graph).size; if (sz > graphCapBytes()) line += `; ${tooLargeLine(sz, graphCapBytes())}`; } catch { /* gone */ }
+        result = done({ outcome: 'ok', line });
       } else {
+        if (swapped && existsSync(keep)) { try { rmSync(paths.out, { recursive: true, force: true }); renameSync(keep, paths.out); } catch { /* best effort */ } }
         writeJsonAtomic(paths.state, { ...prev, lastAttempt: { at: Date.now(), outcome: 'failed', code: run.code } });
         result = done({ outcome: 'failed', line: `code-graph: ${action} failed (exit ${run.code}${run.error ? `, ${run.error}` : ''}); see ${paths.log}` });
       }
@@ -424,6 +675,45 @@ export function startBackground(action, cwd) {
   }
 }
 
+/**
+ * Start one detached, hidden worker that builds or updates the matching repos below a workspace folder one after another
+ * (never in parallel). Single-flight per folder. { started, reason, line }
+ */
+export function startWorkspaceBackground(cwd) {
+  try {
+    const base = resolve(cwd || process.cwd());
+    const ws = workspaceRepos(base);
+    if (!ws.repos.length) return { started: false, reason: 'no-repo', line: 'code-graph: no matching repo below this folder' };
+    const wp = workspacePaths(base);
+    if (lockHolder(wp)) return { started: false, reason: 'locked', line: 'code-graph: a workspace run is already in progress' };
+    mkdirSync(wp.dir, { recursive: true });
+    const child = spawn(process.execPath, [SELF, '_worker_ws', '--cwd', base], { detached: true, windowsHide: true, stdio: 'ignore', env: process.env });
+    child.on('error', () => {});
+    child.unref();
+    logRun({ action: 'workspace', repo: 'workspace', durationMs: 0, outcome: 'started', background: true, repos: ws.repos.length });
+    return { started: true, reason: 'started', line: `code-graph: build started in the background for ${ws.repos.length} repo(s) below this folder, one at a time` };
+  } catch (e) {
+    return { started: false, reason: 'failed', line: `code-graph: could not start (${String(e?.message || e).slice(0, 120)})` };
+  }
+}
+
+/** The body of the workspace worker: each matching repo that needs it, in turn, through the one build path (runAction). */
+export async function runWorkspace(cwd) {
+  const base = resolve(cwd || process.cwd());
+  const wp = workspacePaths(base);
+  if (!takeLock(wp)) return [];
+  const results = [];
+  try {
+    for (const r of workspaceRepos(base, { refresh: true }).repos) {
+      const info = graphInfo(r.root);
+      if (!needsRun(info)) continue;
+      try { writeJsonAtomic(wp.lock, { ...(readJson(wp.lock) || {}), at: Date.now() }); } catch { /* the lock ages out on its own */ }
+      results.push({ repo: r.name, ...(await runAction(info.hasGraph ? 'update' : 'build', r.root)) });
+    }
+  } finally { dropLock(wp); }
+  return results;
+}
+
 // ---------- query ----------
 
 /** Cap text at budgetTokens of output; cuts at a line break and says how much was cut. */
@@ -443,6 +733,7 @@ export function runQuery(question, cwd, budget = DEFAULT_QUERY_BUDGET) {
   const bin = findBin();
   if (!bin) return fin('no-bin', 'code-graph: graphify not found (set code_graph_bin, or put it on PATH)');
   if (!info.hasGraph) return fin('no-graph', 'code-graph: no graph built yet; run: node code-graph.mjs update --background');
+  if (info.overCap) return fin('too-large', `code-graph: ${tooLargeLine(info.bytes, info.capBytes)}`);
   const paths = graphPaths(info.key);
   const c = commandFor(bin.path, ['query', question, '--budget', String(budget), '--graph', paths.graph]);
   const r = spawnSyncHidden(c.file, c.args, { env: graphifyEnv(paths), encoding: 'utf8', timeout: 60 * 1000, maxBuffer: 16 * 1024 * 1024, shell: c.shell, cwd: info.root });
@@ -466,9 +757,13 @@ function statusLines(s) {
   const lines = [
     `code-graph: enabled for ${s.name} (key ${s.key})`,
     `bin: ${s.bin ? `${s.bin.path} (${s.bin.source}${s.bin.version ? `, ${s.bin.version}` : ''})` : 'not found'}`,
-    `graph: ${s.hasGraph ? s.graphPath : 'none yet'}`,
+    `graph: ${s.hasGraph ? `${s.graphPath} (${mb(s.bytes)})` : 'none yet'}`,
   ];
+  if (s.overCap) lines.push(`WARNING: ${tooLargeLine(s.bytes, s.capBytes)}`);
   if (s.hasGraph) lines.push(`built: ${new Date(s.builtAt).toISOString()} (${s.ageMin} min ago) at HEAD ${String(s.builtHead).slice(0, 8) || 'unknown'}`);
+  if (s.excluded) {
+    lines.push(`excludes at last build: ${s.excluded.user.length} configured${s.excluded.user.length ? ` (${s.excluded.user.join(', ')})` : ''}, ${s.excluded.autoCount ?? s.excluded.auto.length} nested repos or worktrees${s.excluded.auto.length ? ` (${s.excluded.auto.slice(0, 5).join(', ')}${(s.excluded.autoCount ?? s.excluded.auto.length) > 5 ? ', ...' : ''})` : ''}`);
+  }
   lines.push(`HEAD now: ${String(s.head).slice(0, 8) || 'unknown'}`);
   lines.push(`stale: ${s.stale ? `yes (${s.reason})` : 'no'}${s.building ? '; a run is in progress' : ''}`);
   if (s.lastAttempt && s.lastAttempt.outcome !== 'ok') lines.push(`last attempt: ${s.lastAttempt.outcome} at ${new Date(s.lastAttempt.at).toISOString()}`);
@@ -530,6 +825,8 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--cwd') o.cwd = argv[++i];
+    else if (a === '--repo') o.repo = argv[++i];
+    else if (a === '--all') o.all = true;
     else if (a === '--since') o.since = argv[++i];
     else if (a === '--budget') o.budget = Number(argv[++i]);
     else if (a === '--background') o.background = true;
@@ -542,10 +839,18 @@ function parseArgs(argv) {
 export async function main(argv) {
   const o = parseArgs(argv);
   const cmd = o._[0];
-  const cwd = o.cwd || process.cwd();
+  const cwd = o.repo || o.cwd || process.cwd(); // --repo <path> names a repo (or any folder in it) outright, from any cwd
   const say = (s) => { if (s) process.stdout.write(`${s}\n`); };
   if (cmd === 'status') {
     const t0 = Date.now();
+    const ws = findRepoRoot(cwd) ? null : workspaceRepos(cwd);
+    if (ws && ws.repos.length) { // a workspace folder: the status of each matching repo below it
+      const all = ws.repos.map((r) => statusInfo(r.root));
+      if (o.json) say(JSON.stringify(all));
+      else all.forEach((s, i) => { if (i) say(''); for (const l of statusLines(s)) say(l); });
+      logRun({ action: 'status', repo: 'workspace', durationMs: Date.now() - t0, outcome: 'ok', repos: all.length });
+      return 0;
+    }
     const s = statusInfo(cwd);
     if (s.enabled) logRun({ action: 'status', repo: s.key, durationMs: Date.now() - t0, outcome: 'ok' });
     if (o.json) say(JSON.stringify(s));
@@ -557,6 +862,7 @@ export async function main(argv) {
     say((await runAction(cmd, cwd)).line);
     return 0;
   }
+  if (cmd === '_worker_ws') { await runWorkspace(cwd); return 0; }
   if (cmd === '_worker') {
     await runAction(o._[1] === 'build' ? 'build' : 'update', cwd);
     return 0;
@@ -573,11 +879,24 @@ export async function main(argv) {
   }
   if (cmd === 'query') {
     const q = o._.slice(1).join(' ').trim();
-    if (!q) { process.stderr.write('usage: code-graph.mjs query "<question>" [--budget N] [--cwd D]\n'); return 2; }
-    say(runQuery(q, cwd, Number.isFinite(o.budget) && o.budget > 0 ? o.budget : DEFAULT_QUERY_BUDGET).text);
+    if (!q) { process.stderr.write('usage: code-graph.mjs query "<question>" [--repo PATH | --all] [--budget N] [--cwd D]\n'); return 2; }
+    const budget = Number.isFinite(o.budget) && o.budget > 0 ? o.budget : DEFAULT_QUERY_BUDGET;
+    const ws = findRepoRoot(cwd) ? null : workspaceRepos(cwd);
+    if (ws && ws.repos.length) {
+      // A workspace folder holds several repos: --all asks each in turn; a lone match is used; else name one with --repo.
+      if (o.all) {
+        const each = Math.max(300, Math.floor(budget / ws.repos.length));
+        for (const r of ws.repos) { say(`## ${r.name}`); say(runQuery(q, r.root, each).text); }
+        return 0;
+      }
+      if (ws.repos.length === 1) { say(runQuery(q, ws.repos[0].root, budget).text); return 0; }
+      process.stderr.write(`code-graph: this folder holds ${ws.repos.length} repos; pick one with --repo <path>, or use --all:\n${ws.repos.map((r) => `  ${r.root}`).join('\n')}\n`);
+      return 2;
+    }
+    say(runQuery(q, cwd, budget).text);
     return 0;
   }
-  process.stderr.write('usage: code-graph.mjs status|build|update|query|stats ... [--cwd D] [--background] [--json] [--budget N] [--since 7d]\n');
+  process.stderr.write('usage: code-graph.mjs status|build|update|query|stats ... [--cwd D] [--repo PATH] [--all] [--background] [--json] [--budget N] [--since 7d]\n');
   return 2;
 }
 

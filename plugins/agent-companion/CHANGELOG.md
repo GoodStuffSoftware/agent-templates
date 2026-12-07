@@ -2,6 +2,14 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.32.2 — 2026-12-07
+
+- **Added: `code_graph_excludes`.** Directories to leave out of a repo's graph (`dir` or `project:dir`, separated by `;` or a line break), passed to graphify's `--exclude` so nothing is written into the repo. A changed list triggers one clean rebuild.
+- **Added: nested repos are excluded automatically.** Before a full build the plugin leaves out every subfolder that holds its own `.git` (worktrees, submodules, vendored clones); the walk never runs from a hook.
+- **Fixed: a graph over graphify's 512 MB cap.** `status` warns, `query` no longer starts graphify (which only errored), no refresh loops on it, the session line says "too large; add excludes", and the nudge says so once instead of giving a query hint.
+- **Added: code graph in workspace folders.** A session that starts in a plain folder holding several repos now resolves to the matching child repos (up to two levels down, bounded scan, cached 10 minutes). The nudge names each repo with its exact `--repo` query command, a search aimed inside one repo points at that repo only, and the session-start build runs for each matched repo one at a time in the background.
+- **Added: `--repo <path>` and `query --all`.** `status`, `build`, `update` and `query` take `--repo` from any folder; in a workspace folder `status` lists the matched repos and `query --all` asks each.
+
 ## 0.32.1 — 2026-12-07
 
 - **Added: `docs/TOKEN-SAVINGS.md`.** One list of every feature that saves tokens or rework, grouped by how it saves (smaller input, fewer turns, cheaper model, smaller output and less rework, context ceilings), with option names, default, how to turn it off, the measured effect on the maintainer's setup and the script that measures it. Ends with the plugin's own hook overhead.
