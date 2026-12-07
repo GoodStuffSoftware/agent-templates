@@ -1,0 +1,523 @@
+#!/usr/bin/env node
+// code-graph.mjs: opt-in code graph through the open-source graphify tool, as a CLI and a library.
+// Design, forks and measured cost: docs/adr/0009-code-graph-opt-in.md.
+//
+//   node code-graph.mjs status [--cwd D] [--json]
+//   node code-graph.mjs build  [--cwd D] [--background]
+//   node code-graph.mjs update [--cwd D] [--background]
+//   node code-graph.mjs query "<question>" [--cwd D] [--budget N]
+//
+// Library for hooks (never spawns, reads config and one small state file):
+//   isEnabled(cwd) -> boolean        graphInfo(cwd) -> null (off or not listed) | info object
+//   startBackground(action, cwd)     -> { started, reason } (one detached, hidden, single-flight run)
+//
+// Rules this file keeps:
+//   - Off means zero work and zero output: no file read beyond the option, no process, no telemetry row.
+//   - Graphs live under <state root>/state/code-graph/<key>/, never inside the repo (GRAPHIFY_OUT points there).
+//   - A build or update is never on a hook's critical path: it runs detached and hidden, single-flight per graph
+//     through a lock file, through the machine resource queue when it is present, else at low priority.
+//   - Fail open: a missing exe, a failed build or a held lock prints one line and exits 0.
+
+import {
+  existsSync, readFileSync, writeFileSync, mkdirSync, openSync, closeSync, appendFileSync, statSync,
+  readdirSync, renameSync, unlinkSync, writeSync,
+} from 'node:fs';
+import { join, dirname, basename, resolve, delimiter, isAbsolute } from 'node:path';
+import { createHash } from 'node:crypto';
+import { setPriority, constants as osConstants } from 'node:os';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { opt, stateDir, telemetryDir, stateRootPath, homeRoot } from '../hooks/lib/context.mjs';
+import { spawnSyncHidden } from './lib/proc.mjs';
+import { isMain } from './lib/is-main.mjs';
+
+const SELF = fileURLToPath(import.meta.url);
+const IS_WIN = process.platform === 'win32';
+
+// A graph older than this counts as stale even when HEAD has not moved (uncommitted edits do not move HEAD).
+export const STALE_AFTER_MIN = Number(process.env.CODE_GRAPH_STALE_MIN) > 0 ? Number(process.env.CODE_GRAPH_STALE_MIN) : 30;
+// A lock older than this is broken even when its pid looks alive (a reused pid).
+const LOCK_MAX_MS = 2 * 60 * 60 * 1000;
+// Longest one graphify run may take once it has started.
+const RUN_MAX_MS = 45 * 60 * 1000;
+// Characters per token for capping query output. Prose and code average about 2.4 on the current tokenizer
+// (the same figure scripts/lib/knowledge-cost.mjs uses).
+export const CHARS_PER_TOKEN = 2.4;
+export const DEFAULT_QUERY_BUDGET = 2000;
+// Units asked of the resource queue: what the measured build of a 1,600-file repo used.
+const QUEUE_BOX_UNITS = 4;
+const LOG_MAX_BYTES = 1024 * 1024;
+
+// ---------- identity: which repo, which graph (file reads only) ----------
+
+/** Walk up from cwd to the nearest folder holding .git (a folder, or a file in a linked worktree). */
+export function findRepoRoot(cwd) {
+  let dir = resolve(cwd || process.cwd());
+  for (let i = 0; i < 64; i++) {
+    try { if (existsSync(join(dir, '.git'))) return dir; } catch { /* keep walking */ }
+    const up = dirname(dir);
+    if (up === dir) return null;
+    dir = up;
+  }
+  return null;
+}
+
+function readText(p) { try { return readFileSync(p, 'utf8'); } catch { return ''; } }
+
+/** { gitDir, commonDir } for a repo root; a linked worktree has a .git file naming its own gitdir and a commondir. */
+function gitDirs(root) {
+  const dotGit = join(root, '.git');
+  let st;
+  try { st = statSync(dotGit); } catch { return null; }
+  if (st.isDirectory()) return { gitDir: dotGit, commonDir: dotGit };
+  const m = /^gitdir:\s*(.+?)\s*$/m.exec(readText(dotGit));
+  if (!m) return null;
+  const gitDir = isAbsolute(m[1]) ? m[1] : resolve(root, m[1]);
+  const c = readText(join(gitDir, 'commondir')).trim();
+  return { gitDir, commonDir: c ? (isAbsolute(c) ? c : resolve(gitDir, c)) : gitDir };
+}
+
+/** The commit HEAD points at, from files only: '' when unreadable. */
+export function readHead(root) {
+  const d = gitDirs(root);
+  if (!d) return '';
+  const head = readText(join(d.gitDir, 'HEAD')).trim();
+  const m = /^ref:\s*(\S+)/.exec(head);
+  if (!m) return head;
+  const ref = m[1];
+  for (const base of [d.gitDir, d.commonDir]) {
+    const v = readText(join(base, ref)).trim();
+    if (v) return v;
+  }
+  const packed = readText(join(d.commonDir, 'packed-refs'));
+  for (const line of packed.split(/\r?\n/)) {
+    const pm = /^(\S+)\s+(\S+)$/.exec(line);
+    if (pm && pm[2] === ref) return pm[1];
+  }
+  return '';
+}
+
+const slug = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'repo';
+const normPath = (p) => (IS_WIN ? resolve(p).toLowerCase() : resolve(p));
+
+/** { root, names, key }: names are the root's folder name and, in a linked worktree, the main checkout's. */
+export function repoIdentity(cwd) {
+  const root = findRepoRoot(cwd);
+  if (!root) return null;
+  const names = [basename(root)];
+  const d = gitDirs(root);
+  if (d && normPath(d.commonDir) !== normPath(join(root, '.git'))) names.push(basename(dirname(d.commonDir)));
+  const hash = createHash('sha1').update(normPath(root)).digest('hex').slice(0, 8);
+  return { root, names, key: `${slug(names[names.length - 1])}-${hash}` };
+}
+
+// ---------- options ----------
+
+const listOf = (v) => String(v || '').split(/[,;\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+
+/** Is the code graph on for the repo around cwd? Reads options and .git files only; never spawns. */
+export function isEnabled(cwd) {
+  try {
+    if (String(opt('code_graph', 'off')).trim().toLowerCase() !== 'nudge') return false;
+    const wanted = listOf(opt('code_graph_projects', ''));
+    if (wanted.length === 0) return false;
+    const id = repoIdentity(cwd);
+    if (!id) return false;
+    return id.names.some((n) => wanted.some((w) => n.toLowerCase().startsWith(w)));
+  } catch { return false; }
+}
+
+// ---------- state on disk ----------
+
+export function graphPaths(key) {
+  const dir = join(stateDir(), 'code-graph', key);
+  return {
+    dir,
+    out: join(dir, 'out'),
+    graph: join(dir, 'out', 'graph.json'),
+    state: join(dir, 'state.json'),
+    lock: join(dir, 'lock.json'),
+    log: join(dir, 'build.log'),
+  };
+}
+
+function readJson(p) { try { return JSON.parse(readFileSync(p, 'utf8')); } catch { return null; } }
+
+function writeJsonAtomic(p, obj) {
+  mkdirSync(dirname(p), { recursive: true });
+  const tmp = `${p}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(obj));
+  renameSync(tmp, p);
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+}
+
+function lockHolder(paths, now = Date.now()) {
+  const l = readJson(paths.lock);
+  if (!l) return null;
+  if (!pidAlive(l.pid) || now - Number(l.at || 0) > LOCK_MAX_MS) return null;
+  return l;
+}
+
+/**
+ * What a hook needs to know, from config and one small state file. Returns null when the graph is off for this
+ * repo. Never spawns. { enabled, name, root, key, dir, graphPath, hasGraph, builtAt, builtHead, head, stale,
+ * reason, ageMin, building, lastAttempt }
+ */
+export function graphInfo(cwd, now = Date.now()) {
+  try {
+    if (!isEnabled(cwd)) return null;
+    const id = repoIdentity(cwd);
+    if (!id) return null;
+    const paths = graphPaths(id.key);
+    const st = readJson(paths.state) || {};
+    let hasGraph = false;
+    try { hasGraph = !!st.builtAt && statSync(paths.graph).isFile(); } catch { /* none */ }
+    const head = readHead(id.root);
+    const ageMin = hasGraph ? Math.round((now - st.builtAt) / 60000) : null;
+    let reason = '';
+    if (!hasGraph) reason = 'no-graph';
+    else if (head && st.builtHead !== head) reason = 'head-moved';
+    else if (ageMin > STALE_AFTER_MIN) reason = 'age';
+    return {
+      enabled: true,
+      name: id.names[id.names.length - 1],
+      root: id.root,
+      key: id.key,
+      dir: paths.dir,
+      graphPath: paths.graph,
+      hasGraph,
+      builtAt: hasGraph ? st.builtAt : null,
+      builtHead: hasGraph ? (st.builtHead || '') : '',
+      head,
+      stale: reason !== '',
+      reason,
+      ageMin,
+      building: !!lockHolder(paths, now),
+      lastAttempt: st.lastAttempt || null,
+    };
+  } catch { return null; }
+}
+
+// ---------- telemetry ----------
+
+function logRun(row) {
+  try {
+    const r = { ts: new Date().toISOString(), ...row };
+    if (process.env.CLAUDE_CODE_SESSION_ID) r.session = process.env.CLAUDE_CODE_SESSION_ID;
+    appendFileSync(join(telemetryDir(), 'code-graph.jsonl'), `${JSON.stringify(r)}\n`);
+  } catch { /* fail open */ }
+}
+
+// ---------- finding graphify ----------
+
+function versionDirsDesc(parent) {
+  try {
+    return readdirSync(parent).filter((n) => /^python\d/i.test(n))
+      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true })).map((n) => join(parent, n));
+  } catch { return []; }
+}
+
+/** Folders where pip --user puts console scripts. */
+export function pythonScriptDirs(env = process.env) {
+  const home = homeRoot();
+  const out = [];
+  if (IS_WIN) {
+    const roaming = env.APPDATA || join(home, 'AppData', 'Roaming');
+    const local = env.LOCALAPPDATA || join(home, 'AppData', 'Local');
+    for (const d of versionDirsDesc(join(roaming, 'Python'))) out.push(join(d, 'Scripts'));
+    for (const d of versionDirsDesc(join(local, 'Programs', 'Python'))) out.push(join(d, 'Scripts'));
+  } else {
+    out.push(join(home, '.local', 'bin'));
+    try {
+      const lib = join(home, 'Library', 'Python');
+      for (const v of readdirSync(lib).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))) out.push(join(lib, v, 'bin'));
+    } catch { /* not macOS */ }
+  }
+  return out;
+}
+
+const EXE_NAMES = IS_WIN ? ['graphify.exe', 'graphify.cmd', 'graphify.bat'] : ['graphify'];
+
+/** The graphify executable: the option, then PATH, then the Python user Scripts folders. { path, source } or null. */
+export function findBin(env = process.env) {
+  const configured = String(opt('code_graph_bin', '') || '').trim();
+  if (configured && existsSync(configured)) return { path: configured, source: 'option' };
+  const pathDirs = String(env.PATH || env.Path || '').split(delimiter).filter(Boolean);
+  for (const d of pathDirs) for (const n of EXE_NAMES) { const p = join(d, n); if (existsSync(p)) return { path: p, source: 'PATH' }; }
+  for (const d of pythonScriptDirs(env)) for (const n of EXE_NAMES) { const p = join(d, n); if (existsSync(p)) return { path: p, source: 'python-scripts' }; }
+  return null;
+}
+
+const quoteForShell = (a) => (/[\s"&|<>^%]/.test(a) ? `"${String(a).replace(/"/g, '""')}"` : String(a));
+
+/** { file, args, shell } that runs the exe: a script file runs under node, a .cmd or .bat through the shell. */
+export function commandFor(bin, args) {
+  if (/\.(mjs|cjs|js)$/i.test(bin)) return { file: process.execPath, args: [bin, ...args], shell: false };
+  if (IS_WIN && /\.(cmd|bat)$/i.test(bin)) return { file: quoteForShell(bin), args: args.map(quoteForShell), shell: true };
+  return { file: bin, args, shell: false };
+}
+
+function graphifyEnv(paths) {
+  return { ...process.env, GRAPHIFY_OUT: paths.out, GRAPHIFY_NO_TIPS: '1', GRAPHIFY_NO_CTA: '1' };
+}
+
+function binVersion(bin) {
+  try {
+    const c = commandFor(bin, ['--version']);
+    const r = spawnSyncHidden(c.file, c.args, { encoding: 'utf8', timeout: 15000, shell: c.shell });
+    const m = /(\d+\.\d+\.\d+)/.exec(`${r.stdout || ''} ${r.stderr || ''}`);
+    return m ? m[1] : '';
+  } catch { return ''; }
+}
+
+// ---------- the resource queue ----------
+
+/** The queue CLI to wrap a run in, or null: the stable launcher, else the plugin's own script; null when opted out. */
+export function queueScript(env = process.env) {
+  if (env.RESOURCE_QUEUE === '0' || env.CI_LOCAL_LOCK === '0') return null;
+  const launcher = join(stateRootPath(), 'bin', 'resource-queue.mjs');
+  if (existsSync(launcher)) return launcher;
+  const sibling = join(dirname(SELF), 'resource-queue.mjs');
+  return existsSync(sibling) ? sibling : null;
+}
+
+/** The process to start for one graphify run: through the queue when present, else direct. */
+export function planRun(bin, args, env = process.env) {
+  const c = commandFor(bin, args);
+  const q = queueScript(env);
+  if (q) {
+    const argv = c.shell ? [`${c.file} ${c.args.join(' ')}`] : [c.file, ...c.args];
+    return { queued: true, file: process.execPath, args: [q, 'run', '--resource', `box:${QUEUE_BOX_UNITS}`, '--label', 'code-graph', '--', ...argv], shell: false };
+  }
+  return { queued: false, ...c };
+}
+
+// ---------- build and update ----------
+
+function takeLock(paths) {
+  mkdirSync(paths.dir, { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(paths.lock, 'wx');
+      writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
+      closeSync(fd);
+      return true;
+    } catch (e) {
+      if (e?.code !== 'EEXIST') return false;
+      if (lockHolder(paths)) return false;
+      try { unlinkSync(paths.lock); } catch { /* another process broke it first */ }
+    }
+  }
+  return false;
+}
+
+function dropLock(paths) {
+  const l = readJson(paths.lock);
+  if (l && l.pid === process.pid) { try { unlinkSync(paths.lock); } catch { /* gone */ } }
+}
+
+function openLog(paths) {
+  mkdirSync(paths.dir, { recursive: true });
+  try { if (statSync(paths.log).size > LOG_MAX_BYTES) writeFileSync(paths.log, ''); } catch { /* new file */ }
+  return openSync(paths.log, 'a');
+}
+
+function runChild(plan, env, logFd) {
+  return new Promise((resolveRun) => {
+    let child;
+    try {
+      child = spawn(plan.file, plan.args, { env, windowsHide: true, shell: plan.shell, stdio: ['ignore', logFd, logFd] });
+    } catch (e) { resolveRun({ code: 127, error: String(e?.message || e) }); return; }
+    if (!plan.queued) { try { setPriority(child.pid, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch { /* best effort */ } }
+    const timer = setTimeout(() => { try { child.kill(); } catch { /* gone */ } }, RUN_MAX_MS);
+    child.on('error', (e) => { clearTimeout(timer); resolveRun({ code: 127, error: String(e?.message || e) }); });
+    child.on('close', (code, signal) => { clearTimeout(timer); resolveRun({ code: code ?? (signal ? 1 : 0) }); });
+  });
+}
+
+/**
+ * Run one build or update in this process (the foreground path, and the body of the detached worker).
+ * Returns { outcome, line, durationMs }; outcome is one of ok, failed, locked, no-bin, off, no-repo.
+ * Fail open: never throws.
+ */
+export async function runAction(action, cwd) {
+  const t0 = Date.now();
+  const done = (r) => ({ durationMs: Date.now() - t0, ...r });
+  try {
+    if (!isEnabled(cwd)) return done({ outcome: 'off', line: '' });
+    const id = repoIdentity(cwd);
+    if (!id) return done({ outcome: 'no-repo', line: 'code-graph: no git repo here' });
+    const paths = graphPaths(id.key);
+    const bin = findBin();
+    if (!bin) {
+      const r = done({ outcome: 'no-bin', line: 'code-graph: graphify not found (set code_graph_bin, or put it on PATH)' });
+      logRun({ action, repo: id.key, durationMs: r.durationMs, outcome: r.outcome });
+      return r;
+    }
+    if (!takeLock(paths)) {
+      const r = done({ outcome: 'locked', line: `code-graph: another ${action} is running for ${id.names[id.names.length - 1]}; skipped` });
+      logRun({ action, repo: id.key, durationMs: r.durationMs, outcome: r.outcome });
+      return r;
+    }
+    let result;
+    const logFd = openLog(paths);
+    try {
+      const prev = readJson(paths.state) || {};
+      const head = readHead(id.root);
+      const full = action === 'build' || !existsSync(paths.graph);
+      const args = full ? ['extract', id.root, '--code-only'] : ['update', id.root];
+      mkdirSync(paths.out, { recursive: true });
+      const plan = planRun(bin.path, args);
+      appendFileSync(paths.log, `\n--- ${new Date().toISOString()} ${full ? 'build' : 'update'} ${plan.queued ? '(queued)' : '(direct, low priority)'} ---\n`);
+      const run = await runChild(plan, graphifyEnv(paths), logFd);
+      const ms = Date.now() - t0;
+      if (run.code === 0 && existsSync(paths.graph)) {
+        writeJsonAtomic(paths.state, {
+          ...prev, root: id.root, builtAt: Date.now(), builtHead: head, action: full ? 'build' : 'update', durationMs: ms,
+          lastAttempt: { at: Date.now(), outcome: 'ok' },
+        });
+        result = done({ outcome: 'ok', line: `code-graph: ${full ? 'build' : 'update'} ok in ${(ms / 1000).toFixed(1)}s (${paths.graph})` });
+      } else {
+        writeJsonAtomic(paths.state, { ...prev, lastAttempt: { at: Date.now(), outcome: 'failed', code: run.code } });
+        result = done({ outcome: 'failed', line: `code-graph: ${action} failed (exit ${run.code}${run.error ? `, ${run.error}` : ''}); see ${paths.log}` });
+      }
+    } finally {
+      try { closeSync(logFd); } catch { /* closed */ }
+      dropLock(paths);
+    }
+    logRun({ action, repo: id.key, durationMs: result.durationMs, outcome: result.outcome });
+    return result;
+  } catch (e) {
+    return done({ outcome: 'failed', line: `code-graph: ${action} failed (${String(e?.message || e).slice(0, 120)})` });
+  }
+}
+
+/**
+ * Start a build or update as a detached, hidden process and return at once. Single-flight: when a run holds the
+ * lock nothing starts. Never spawns when off. { started, reason, line }
+ */
+export function startBackground(action, cwd) {
+  try {
+    if (!isEnabled(cwd)) return { started: false, reason: 'off', line: '' };
+    const id = repoIdentity(cwd);
+    if (!id) return { started: false, reason: 'no-repo', line: 'code-graph: no git repo here' };
+    const paths = graphPaths(id.key);
+    if (lockHolder(paths)) return { started: false, reason: 'locked', line: `code-graph: a run is already in progress for ${id.names[id.names.length - 1]}` };
+    mkdirSync(paths.dir, { recursive: true });
+    const child = spawn(process.execPath, [SELF, '_worker', action, '--cwd', id.root], {
+      detached: true, windowsHide: true, stdio: 'ignore', env: process.env,
+    });
+    child.on('error', () => {});
+    child.unref();
+    logRun({ action, repo: id.key, durationMs: 0, outcome: 'started', background: true });
+    return { started: true, reason: 'started', line: `code-graph: ${action} started in the background (log ${paths.log})` };
+  } catch (e) {
+    return { started: false, reason: 'failed', line: `code-graph: could not start (${String(e?.message || e).slice(0, 120)})` };
+  }
+}
+
+// ---------- query ----------
+
+/** Cap text at budgetTokens of output; cuts at a line break and says how much was cut. */
+export function capOutput(text, budgetTokens) {
+  const max = Math.max(200, Math.floor(budgetTokens * CHARS_PER_TOKEN));
+  if (text.length <= max) return text;
+  const cut = text.lastIndexOf('\n', max);
+  const head = text.slice(0, cut > max / 2 ? cut : max);
+  return `${head}\n[code-graph: output cut by ${text.length - head.length} characters to fit the ${budgetTokens}-token budget]`;
+}
+
+export function runQuery(question, cwd, budget = DEFAULT_QUERY_BUDGET) {
+  const t0 = Date.now();
+  const info = graphInfo(cwd);
+  if (!info) return { outcome: 'off', text: '' };
+  const fin = (outcome, text) => { logRun({ action: 'query', repo: info.key, durationMs: Date.now() - t0, outcome }); return { outcome, text }; };
+  const bin = findBin();
+  if (!bin) return fin('no-bin', 'code-graph: graphify not found (set code_graph_bin, or put it on PATH)');
+  if (!info.hasGraph) return fin('no-graph', 'code-graph: no graph built yet; run: node code-graph.mjs update --background');
+  const paths = graphPaths(info.key);
+  const c = commandFor(bin.path, ['query', question, '--budget', String(budget), '--graph', paths.graph]);
+  const r = spawnSyncHidden(c.file, c.args, { env: graphifyEnv(paths), encoding: 'utf8', timeout: 60000, maxBuffer: 16 * 1024 * 1024, shell: c.shell, cwd: info.root });
+  if (r.error) return fin('failed', `code-graph: query failed (${String(r.error.message || r.error).slice(0, 120)})`);
+  const text = `${r.stdout || ''}${r.status === 0 || !r.stderr ? '' : r.stderr}`.trim();
+  return fin(r.status === 0 ? 'ok' : `exit-${r.status}`, capOutput(text || 'code-graph: no output', budget));
+}
+
+// ---------- status ----------
+
+export function statusInfo(cwd) {
+  const id = repoIdentity(cwd);
+  const info = graphInfo(cwd);
+  if (!info) return { enabled: false, repo: id ? id.names[id.names.length - 1] : null };
+  const bin = findBin();
+  return { ...info, bin: bin ? { ...bin, version: binVersion(bin.path) } : null };
+}
+
+function statusLines(s) {
+  if (!s.enabled) return [`code-graph: off for ${s.repo || 'this folder'} (needs code_graph=nudge and the repo in code_graph_projects)`];
+  const lines = [
+    `code-graph: enabled for ${s.name} (key ${s.key})`,
+    `bin: ${s.bin ? `${s.bin.path} (${s.bin.source}${s.bin.version ? `, ${s.bin.version}` : ''})` : 'not found'}`,
+    `graph: ${s.hasGraph ? s.graphPath : 'none yet'}`,
+  ];
+  if (s.hasGraph) lines.push(`built: ${new Date(s.builtAt).toISOString()} (${s.ageMin} min ago) at HEAD ${String(s.builtHead).slice(0, 8) || 'unknown'}`);
+  lines.push(`HEAD now: ${String(s.head).slice(0, 8) || 'unknown'}`);
+  lines.push(`stale: ${s.stale ? `yes (${s.reason})` : 'no'}${s.building ? '; a run is in progress' : ''}`);
+  if (s.lastAttempt && s.lastAttempt.outcome !== 'ok') lines.push(`last attempt: ${s.lastAttempt.outcome} at ${new Date(s.lastAttempt.at).toISOString()}`);
+  return lines;
+}
+
+// ---------- CLI ----------
+
+function parseArgs(argv) {
+  const o = { _: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--cwd') o.cwd = argv[++i];
+    else if (a === '--budget') o.budget = Number(argv[++i]);
+    else if (a === '--background') o.background = true;
+    else if (a === '--json') o.json = true;
+    else o._.push(a);
+  }
+  return o;
+}
+
+export async function main(argv) {
+  const o = parseArgs(argv);
+  const cmd = o._[0];
+  const cwd = o.cwd || process.cwd();
+  const say = (s) => { if (s) process.stdout.write(`${s}\n`); };
+  if (cmd === 'status') {
+    const t0 = Date.now();
+    const s = statusInfo(cwd);
+    if (s.enabled) logRun({ action: 'status', repo: s.key, durationMs: Date.now() - t0, outcome: 'ok' });
+    if (o.json) say(JSON.stringify(s));
+    else for (const l of statusLines(s)) say(l);
+    return 0;
+  }
+  if (cmd === 'build' || cmd === 'update') {
+    if (o.background) { say(startBackground(cmd, cwd).line); return 0; }
+    say((await runAction(cmd, cwd)).line);
+    return 0;
+  }
+  if (cmd === '_worker') {
+    await runAction(o._[1] === 'build' ? 'build' : 'update', cwd);
+    return 0;
+  }
+  if (cmd === 'query') {
+    const q = o._.slice(1).join(' ').trim();
+    if (!q) { process.stderr.write('usage: code-graph.mjs query "<question>" [--budget N] [--cwd D]\n'); return 2; }
+    say(runQuery(q, cwd, Number.isFinite(o.budget) && o.budget > 0 ? o.budget : DEFAULT_QUERY_BUDGET).text);
+    return 0;
+  }
+  process.stderr.write('usage: code-graph.mjs status|build|update|query ... [--cwd D] [--background] [--json] [--budget N]\n');
+  return 2;
+}
+
+if (isMain(import.meta.url)) {
+  main(process.argv.slice(2)).then((c) => process.exit(c), () => process.exit(0));
+}
