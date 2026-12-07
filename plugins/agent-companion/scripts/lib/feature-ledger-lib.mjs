@@ -6,6 +6,7 @@
 
 import { createReadStream, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
+import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { REGISTRY, featureOfHook, featureOfGuard } from './feature-registry.mjs';
 
@@ -157,7 +158,16 @@ export function injectionUnits(calls, from, seg, chars) {
 
 const firstAfter = (calls, seq) => { let lo = 0; let hi = calls.length; while (lo < hi) { const m = (lo + hi) >> 1; if (calls[m].seq > seq) hi = m; else lo = m + 1; } return lo; };
 
-async function scanFile(f, root, since, until, ctx) {
+// Bump when scanOne's output changes: every cached transcript result is then rescanned.
+export const SCAN_VERSION = 1;
+
+// Operator-correction proxy: a real user turn (main transcript only) that opens with a refusal, a reversal or a rebuke.
+const CORRECTION_RE = /^\s*(no[,.!:;\s]|no$|nope\b|stop\b|wrong\b|that'?s (not|wrong)\b|don'?t\b|do not\b|i said\b|i told you\b|why (did|are|would) you\b|undo\b|revert (that|it)\b)/i;
+const userTextOf = (j) => { const c = j.message?.content; if (typeof c === 'string') return c; if (Array.isArray(c)) return c.filter((p) => p.type === 'text').map((p) => p.text || '').join(' '); return ''; };
+const tsOfLine = (line) => { const m = line.match(/"timestamp":"([^"]+)"/); return m ? Date.parse(m[1]) : 0; };
+
+// One transcript -> a window-independent, JSON-safe record (cacheable). Window filters and cross-file uuid dedupe happen in mergeFile.
+async function scanOne(f, root) {
   const nf = f.split(sep).join('/');
   const rel = nf.slice(root.split(sep).join('/').length + 1).split('/');
   const proj = projectOfDir(rel[0]);
@@ -165,7 +175,8 @@ async function scanFile(f, root, since, until, ctx) {
   const sid = sub ? rel[1] : (rel[1] || '').replace('.jsonl', '');
   let meta = {};
   if (sub) { try { meta = JSON.parse(readFileSync(f.replace(/\.jsonl$/, '.meta.json'), 'utf8')); } catch { /* none */ } }
-  const calls = []; const seen = new Map(); const injs = []; const hookAll = []; const agentInputs = new Map(); const suffixes = [];
+  const calls = []; const seen = new Map(); const injs = []; const hookAll = []; const agentInputs = new Map(); const rawAtts = [];
+  const corr = []; const partial = []; const partialSeen = new Set(); const denyRaw = [];
   let seq = 0; let seg = 0;
   const rl = createInterface({ input: createReadStream(f), crlfDelay: Infinity });
   for await (const line of rl) {
@@ -178,6 +189,7 @@ async function scanFile(f, root, since, until, ctx) {
       if (model && model !== '<synthetic>' && id) {
         const us = usageOf(line); const mult = MULT[family(model)];
         if (!seen.has(id)) { const cc = { seq, seg, mult, u: mult * us.u, ts: us.ts }; seen.set(id, cc); calls.push(cc); } else { const cc = seen.get(id); if (us.u * mult >= cc.u) cc.u = mult * us.u; }
+        if (line.includes('DONE: partial') && !partialSeen.has(id)) { partialSeen.add(id); partial.push(tsOfLine(line)); }
       }
       if (line.includes('"name":"Agent"')) {
         try { for (const c of JSON.parse(line).message?.content || []) if (c.type === 'tool_use' && c.name === 'Agent') agentInputs.set(c.id, c.input || {}); } catch { /* skip */ }
@@ -189,8 +201,7 @@ async function scanFile(f, root, since, until, ctx) {
       let j; try { j = JSON.parse(line); } catch { continue; }
       if (j.type !== 'attachment') continue;
       const ts = Date.parse(j.timestamp);
-      if (!(ts >= since && ts <= until)) continue;
-      if (j.uuid) { if (ctx.seenUuid.has(j.uuid)) continue; ctx.seenUuid.add(j.uuid); }
+      const att = { uuid: j.uuid || null, ts, injs: [], suffixes: [] };
       const a = j.attachment; const rtxt = (j.rendered || []).map((x) => x.content || '').join('');
       if (a.type === 'hook_success') {
         let o = null; try { o = JSON.parse(a.stdout); } catch { /* plain text */ }
@@ -199,72 +210,121 @@ async function scanFile(f, root, since, until, ctx) {
         const upd = o?.hookSpecificOutput?.updatedInput;
         if (upd && a.hookName === 'PreToolUse:Agent') {
           const orig = agentInputs.get(a.toolUseID);
-          if (orig?.prompt && typeof upd.prompt === 'string' && upd.prompt.startsWith(orig.prompt) && upd.prompt.length > orig.prompt.length) suffixes.push({ tu: a.toolUseID, ts, suffix: upd.prompt.slice(orig.prompt.length) });
+          if (orig?.prompt && typeof upd.prompt === 'string' && upd.prompt.startsWith(orig.prompt) && upd.prompt.length > orig.prompt.length) att.suffixes.push({ tu: a.toolUseID, parts: splitSuffix(upd.prompt.slice(orig.prompt.length)).map(([ft, t]) => [ft, t.length]) });
         }
-        if (rtxt) injs.push({ seq, seg, ts, cmd: a.command, text: rtxt, chars: rtxt.length });
+        if (rtxt) att.injs.push({ seq, seg, cmd: a.command, text: rtxt, chars: rtxt.length });
       } else if (a.type === 'hook_additional_context') {
         const entries = Array.isArray(a.content) ? a.content : [String(a.content || '')];
         const wrap = Math.max(0, rtxt.length - entries.reduce((s, x) => s + x.length, 0)) / Math.max(1, entries.length);
-        for (const en of entries) injs.push({ seq, seg, ts, ctxMatch: en, text: en, chars: en.length + wrap });
+        for (const en of entries) att.injs.push({ seq, seg, ctxMatch: en, text: en, chars: en.length + wrap });
       }
+      if (att.injs.length || att.suffixes.length) rawAtts.push(att);
       continue;
     }
     if (line.includes('hook error') && line.includes('"is_error":true')) {
       let j; try { j = JSON.parse(line); } catch { continue; }
       const ts = Date.parse(j.timestamp);
-      if (!(ts >= since && ts <= until)) continue;
       for (const p of Array.isArray(j.message?.content) ? j.message.content : []) {
         if (p.type !== 'tool_result' || !p.is_error) continue;
         const t = typeof p.content === 'string' ? p.content : (p.content || []).map((x) => x.text || '').join('');
-        if (/hook (error|blocking|feedback)/i.test(t)) ctx.denyRows.push({ sid, ts, nextIdx: firstAfter(calls, seq), file: f, calls });
+        if (/hook (error|blocking|feedback)/i.test(t)) denyRaw.push({ ts, nextIdx: firstAfter(calls, seq) });
       }
+      continue;
+    }
+    if (!sub && line.includes('"type":"user"') && !line.includes('"tool_result"') && !line.includes('"isMeta":true')) {
+      let j; try { j = JSON.parse(line); } catch { continue; }
+      if (j.type === 'user' && CORRECTION_RE.test(userTextOf(j).slice(0, 200))) corr.push(Date.parse(j.timestamp));
     }
   }
   // attribute and cost this file's injections
-  const mine = calls.filter((c) => c.ts >= since && c.ts <= until);
-  const sess = ctx.sessions.get(sid) || { proj, mainUnits: 0, subUnits: 0, mainCalls: 0, subCalls: 0, subFiles: 0 };
-  ctx.sessions.set(sid, sess);
-  for (const c of mine) { if (sub) { sess.subUnits += c.u; sess.subCalls++; } else { sess.mainUnits += c.u; sess.mainCalls++; } }
-  if (sub) { sess.subFiles++; ctx.subFileUnits.push(mine.reduce((s, c) => s + c.u, 0)); }
-  for (const e of injs) {
-    let feature = null;
-    if (e.cmd) feature = featureOfHook(scriptOf(e.cmd) || '') || featureOfText(e.text);
-    else {
-      const probe = e.ctxMatch.trim().slice(0, 50);
-      const h = probe ? hookAll.find((x) => x.ctx && (x.ctx.includes(probe) || e.ctxMatch.includes(x.ctx.trim().slice(0, 50)))) : null;
-      feature = (h && featureOfHook(scriptOf(h.cmd) || '')) || featureOfText(e.text);
-    }
-    ctx.injections.push({ sid, proj, feature: feature || '(unattributed)', units: injectionUnits(calls, firstAfter(calls, e.seq - 1), e.seg, e.chars), chars: e.chars });
+  const atts = rawAtts.map((att) => ({
+    uuid: att.uuid, ts: att.ts, suffixes: att.suffixes,
+    injs: att.injs.map((e) => {
+      let feature = null;
+      if (e.cmd) feature = featureOfHook(scriptOf(e.cmd) || '') || featureOfText(e.text);
+      else {
+        const probe = e.ctxMatch.trim().slice(0, 50);
+        const h = probe ? hookAll.find((x) => x.ctx && (x.ctx.includes(probe) || e.ctxMatch.includes(x.ctx.trim().slice(0, 50)))) : null;
+        feature = (h && featureOfHook(scriptOf(h.cmd) || '')) || featureOfText(e.text);
+      }
+      return { feature: feature || '(unattributed)', units: injectionUnits(calls, firstAfter(calls, e.seq - 1), e.seg, e.chars), chars: e.chars };
+    }),
+  }));
+  // per-char cost of text placed at the very start of this file's context (a spawn-prompt suffix lands here)
+  let first = null; let rm = 0;
+  for (let i = 0; i < calls.length && calls[i].seg === 0; i++) { if (first == null) first = calls[i].mult; rm += calls[i].mult; }
+  const coef = first == null ? 0 : (W_RATE * first + R_RATE * rm) / CPT / 1e6;
+  return {
+    proj, sub, sid, tu: sub && meta?.toolUseId ? meta.toolUseId : null, coef,
+    calls: calls.map((c) => [c.ts, c.u]), atts, corr, partial,
+    denies: denyRaw.map((d) => ({ ts: d.ts, nextU: d.nextIdx < calls.length ? calls[d.nextIdx].u : null })),
+  };
+}
+
+// ---- per-transcript scan cache -------------------------------------------------------------------------------------
+
+const cacheFile = (dir, f) => join(dir, `${createHash('sha1').update(f).digest('hex')}.json`);
+
+export async function scanOneCached(f, root, st, { cacheDir, scanVersion = SCAN_VERSION, stats }) {
+  if (!cacheDir) return scanOne(f, root);
+  const cf = cacheFile(cacheDir, f);
+  try {
+    const c = JSON.parse(readFileSync(cf, 'utf8'));
+    if (c.scanVersion === scanVersion && c.path === f && c.size === st.size && c.mtimeMs === st.mtimeMs) { if (stats) stats.hits++; return c.rec; }
+  } catch { /* miss */ }
+  if (stats) stats.misses++;
+  const rec = await scanOne(f, root);
+  try { mkdirSync(cacheDir, { recursive: true }); writeFileSync(cf, JSON.stringify({ scanVersion, path: f, size: st.size, mtimeMs: st.mtimeMs, rec })); } catch { /* cache is best effort */ }
+  return rec;
+}
+
+function mergeFile(rec, since, until, ctx) {
+  const inWin = (ts) => ts >= since && ts <= until;
+  const mine = rec.calls.filter(([ts]) => inWin(ts));
+  const sess = ctx.sessions.get(rec.sid) || { proj: rec.proj, mainUnits: 0, subUnits: 0, mainCalls: 0, subCalls: 0, subFiles: 0, start: Infinity, corrections: 0, partials: 0, denies: 0 };
+  ctx.sessions.set(rec.sid, sess);
+  let fileU = 0;
+  for (const [ts, u] of mine) { fileU += u; if (ts < sess.start) sess.start = ts; if (rec.sub) { sess.subUnits += u; sess.subCalls++; } else { sess.mainUnits += u; sess.mainCalls++; } }
+  if (rec.sub) { sess.subFiles++; ctx.subFileUnits.push(fileU); }
+  sess.corrections += rec.corr.filter(inWin).length;
+  sess.partials += rec.partial.filter(inWin).length;
+  for (const d of rec.denies) if (inWin(d.ts)) { sess.denies++; ctx.denyRows.push({ sid: rec.sid, ts: d.ts, nextU: d.nextU }); }
+  for (const att of rec.atts) {
+    if (!inWin(att.ts)) continue;
+    if (att.uuid) { if (ctx.seenUuid.has(att.uuid)) continue; ctx.seenUuid.add(att.uuid); }
+    for (const i of att.injs) ctx.injections.push({ sid: rec.sid, proj: rec.proj, feature: i.feature, units: i.units, chars: i.chars });
+    for (const s of att.suffixes) ctx.pendingSuffixes.push({ ...s, sid: rec.sid, proj: rec.proj });
   }
-  if (sub && meta?.toolUseId) ctx.byTu.set(meta.toolUseId, { sid, proj, calls });
-  ctx.pendingSuffixes.push(...suffixes.map((s) => ({ ...s, sid, proj })));
+  if (rec.tu) ctx.byTu.set(rec.tu, { sid: rec.sid, proj: rec.proj, coef: rec.coef });
 }
 
 // Scan ~/.claude/projects-style transcripts. Returns sessions, injections, deny rows and the unit means the estimators use.
-export async function scanTranscripts({ root, since, until, projectPrefix = '' }) {
+// cacheDir: per-transcript results are kept there, keyed by path + size + mtime and the scan version (a second run reads the cache).
+export async function scanTranscripts({ root, since, until, projectPrefix = '', cacheDir = null, scanVersion = SCAN_VERSION }) {
   const ctx = { seenUuid: new Set(), sessions: new Map(), injections: [], denyRows: [], byTu: new Map(), pendingSuffixes: [], subFileUnits: [] };
+  const stats = { hits: 0, misses: 0 };
   const files = [];
   for (const f of walk(root)) {
     const proj = projectOfDir(f.split(sep).join('/').slice(root.split(sep).join('/').length + 1).split('/')[0]);
     if (projectPrefix && !proj.startsWith(projectPrefix)) continue;
     let st; try { st = statSync(f); } catch { continue; }
-    if (st.mtimeMs >= since) files.push(f);
+    if (st.mtimeMs >= since) files.push([f, st]);
   }
-  for (const f of files) await scanFile(f, root, since, until, ctx);
+  for (const [f, st] of files) mergeFile(await scanOneCached(f, root, st, { cacheDir, scanVersion, stats }), since, until, ctx);
   // PreToolUse:Agent prompt suffixes land in the spawned worker's first context
   for (const s of ctx.pendingSuffixes) {
     const w = ctx.byTu.get(s.tu); if (!w) continue;
-    for (const [feature, txt] of splitSuffix(s.suffix)) ctx.injections.push({ sid: w.sid, proj: w.proj, feature, units: injectionUnits(w.calls, 0, 0, txt.length), chars: txt.length });
+    for (const [feature, len] of s.parts) ctx.injections.push({ sid: w.sid, proj: w.proj, feature, units: w.coef * len, chars: len });
   }
   let mainU = 0; let mainN = 0; let subU = 0; let subN = 0; let total = 0;
   for (const s of ctx.sessions.values()) { mainU += s.mainUnits; mainN += s.mainCalls; subU += s.subUnits; subN += s.subCalls; total += s.mainUnits + s.subUnits; }
-  const nextU = (d) => (d.nextIdx < d.calls.length ? d.calls[d.nextIdx].u : null);
   return {
-    sessions: ctx.sessions, injections: ctx.injections, totalUnits: total, files: files.length,
+    sessions: ctx.sessions, injections: ctx.injections, totalUnits: total, files: files.length, cache: stats,
     meanMainCall: mainN ? mainU / mainN : 0, meanSubCall: subN ? subU / subN : 0, meanSubFile: ctx.subFileUnits.length ? ctx.subFileUnits.reduce((a, b) => a + b, 0) / ctx.subFileUnits.length : 0,
-    denyRows: ctx.denyRows.map((d) => ({ sid: d.sid, ts: d.ts, nextU: nextU(d) })),
+    denyRows: ctx.denyRows,
   };
 }
+
 
 // ---- estimators ------------------------------------------------------------------------------------------------
 
@@ -291,6 +351,98 @@ function savingEvents({ scan, denials, bashTail, readDedupe }) {
     else ev('read_dedupe', r.session_id, r.project, keptOutUnits(r.est_chars_avoided || 0));
   }
   return out;
+}
+
+// ---- holdout estimator -----------------------------------------------------------------------------------------
+// Rows in telemetry/holdout.jsonl name the sessions held out (feature off or warn-only) for one feature. Treated = those
+// sessions; control = every other session that started after the feature's first holdout row. Held-out sessions do not pay the
+// feature's cost, so (treated usage - control usage) per session is the feature's net saving. Per-project differences are pooled
+// by empirical Bayes (DerSimonian-Laird between-project variance), shrinking thin projects toward the pooled value.
+
+export const HOLDOUT_MIN = 30; // treated sessions needed before the holdout estimate drives status
+
+const sum = (a) => a.reduce((s, x) => s + x, 0);
+const meanOf = (a) => sum(a) / a.length;
+const varOf = (a) => { if (a.length < 2) return null; const m = meanOf(a); return sum(a.map((x) => (x - m) ** 2)) / (a.length - 1); };
+
+// groups: Map project -> { t: [values], c: [values] }. Difference is treated - control. fallback: { t, c } arm variances for arms of one session.
+export function ebPool(groups, fallback = { t: 0, c: 0 }) {
+  const ps = [];
+  for (const [project, g] of groups) {
+    if (!g.t.length || !g.c.length) continue;
+    const vt = varOf(g.t) ?? fallback.t; const vc = varOf(g.c) ?? fallback.c;
+    ps.push({ project, nt: g.t.length, nc: g.c.length, d: meanOf(g.t) - meanOf(g.c), v: vt / g.t.length + vc / g.c.length + 1e-12 });
+  }
+  if (!ps.length) return null;
+  const w = ps.map((p) => 1 / p.v); const sw = sum(w);
+  const fe = sum(ps.map((p, i) => w[i] * p.d)) / sw;
+  const Q = sum(ps.map((p, i) => w[i] * (p.d - fe) ** 2));
+  const k = ps.length; const c = sw - sum(w.map((x) => x * x)) / sw;
+  const tau2 = k > 1 && c > 0 ? Math.max(0, (Q - (k - 1)) / c) : 0;
+  const w2 = ps.map((p) => 1 / (p.v + tau2)); const mu = sum(ps.map((p, i) => w2[i] * p.d)) / sum(w2);
+  return { mu, tau2, projects: ps.map((p) => ({ project: p.project, nt: p.nt, nc: p.nc, diff: p.d, shrunk: tau2 > 0 ? mu + (tau2 / (tau2 + p.v)) * (p.d - mu) : mu })) };
+}
+
+// sessions: [{ project, arm: 't'|'c', v }] -> pooled difference with a 90% interval from a session-cluster bootstrap (sessions
+// resampled with replacement inside each project and arm), seeded.
+export function holdoutDifference(sessions, { seed = 11, reps = 400 } = {}) {
+  const groups = new Map();
+  for (const s of sessions) { const g = groups.get(s.project) || { t: [], c: [] }; groups.set(s.project, g); g[s.arm].push(s.v); }
+  const all = { t: sessions.filter((s) => s.arm === 't').map((s) => s.v), c: sessions.filter((s) => s.arm === 'c').map((s) => s.v) };
+  const fallback = { t: varOf(all.t) ?? 0, c: varOf(all.c) ?? 0 };
+  const point = ebPool(groups, fallback);
+  const mean = (a) => (a.length ? meanOf(a) : null);
+  const base = { treated_mean: mean(all.t), control_mean: mean(all.c) };
+  if (!point) return { ...base, diff: null, lo: null, hi: null, projects: [] };
+  const rnd = mulberry32(seed); const D = [];
+  const pick = (a) => { const o = new Array(a.length); for (let i = 0; i < a.length; i++) o[i] = a[Math.floor(rnd() * a.length)]; return o; };
+  for (let b = 0; b < reps; b++) {
+    const gg = new Map();
+    for (const [p, g] of groups) gg.set(p, { t: pick(g.t), c: pick(g.c) });
+    const e = ebPool(gg, fallback); if (e) D.push(e.mu);
+  }
+  D.sort((x, y) => x - y);
+  return { ...base, diff: point.mu, lo: D.length > 1 ? quantile(D, 0.05) : null, hi: D.length > 1 ? quantile(D, 0.95) : null, tau2: point.tau2, projects: point.projects };
+}
+
+// rows: holdout telemetry rows in the window ({ session_id, feature, _t }). Returns one estimate per feature that has rows.
+export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, minTreated = HOLDOUT_MIN }) {
+  const byFeature = new Map();
+  for (const r of rows || []) {
+    if (!r.feature || !r.session_id) continue;
+    const g = byFeature.get(r.feature) || { first: Infinity, sids: new Set() };
+    byFeature.set(r.feature, g);
+    g.first = Math.min(g.first, r._t); g.sids.add(r.session_id);
+  }
+  const OUT = [['usage', (s) => s.mainUnits + s.subUnits], ['corrections', (s) => s.corrections || 0], ['partials', (s) => s.partials || 0], ['denies', (s) => s.denies || 0]];
+  const out = [];
+  for (const [id, g] of byFeature) {
+    const reg = registry.find((e) => e.id === id);
+    const treated = []; const control = []; let missing = 0;
+    for (const sid of g.sids) { const s = scan.sessions.get(sid); if (s && Number.isFinite(s.start)) treated.push(s); else missing++; }
+    for (const [sid, s] of scan.sessions) if (!g.sids.has(sid) && Number.isFinite(s.start) && s.start > g.first) control.push(s);
+    const est = {};
+    for (const [name, f] of OUT) {
+      est[name] = holdoutDifference([...treated.map((s) => ({ project: s.proj, arm: 't', v: f(s) })), ...control.map((s) => ({ project: s.proj, arm: 'c', v: f(s) }))], { seed: 11 + name.length });
+    }
+    const u = est.usage;
+    const mature = treated.length >= minTreated;
+    let status = 'unproven'; let reason;
+    if (u.diff == null) reason = `holdout: ${treated.length} of ${minTreated} treated sessions, ${control.length} control, no project has both arms`;
+    else if (!mature) reason = `holdout: ${treated.length} of ${minTreated} treated sessions, ${control.length} control`;
+    else if (u.lo > 0) { status = 'proven'; reason = 'holdout net saving: 90% lower bound above 0'; } else if (u.hi < 0) { status = 'negative'; reason = 'holdout net saving: 90% upper bound below 0'; } else reason = 'holdout net saving interval spans 0';
+    const n = control.length; const share = (x) => (x == null ? null : pct(x * n, total));
+    out.push({
+      feature: id, metric: reg?.saving?.metric || null, benefit_metric: reg?.benefit?.metric || null, first_at: new Date(g.first).toISOString(),
+      treated_n: treated.length, control_n: control.length, treated_missing: missing, needed: minTreated, mature, status, reason,
+      net: { per_session: u.diff, share_pct: share(u.diff), lo_pct: share(u.lo), hi_pct: share(u.hi) },
+      usage: u,
+      outcomes: { corrections: est.corrections, partials: est.partials, denies: est.denies },
+      guardrail: { metric: 'operator corrections per session', treated: est.corrections.treated_mean, control: est.corrections.control_mean, report_only: true },
+      projects: u.projects,
+    });
+  }
+  return out.sort((a, b) => a.feature.localeCompare(b.feature));
 }
 
 // ---- the ledger ------------------------------------------------------------------------------------------------
@@ -333,6 +485,8 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
   const saves = savingEvents({ scan, denials, bashTail: tag(telemetry.bashTail), readDedupe: tag(telemetry.readDedupe) });
   for (const s of saves) { const c = cell(s.feature, s.sid || '(none)', s.project); c.saving += s.saving; bump(s.feature, 'events'); }
 
+  const hold = holdoutEstimates({ scan, rows: telemetry.holdout, registry, total });
+  const holdOf = new Map(hold.map((h) => [h.feature, h]));
   const features = registry.map((e) => {
     const m = cells.get(e.id) || new Map();
     const rows = [...m.values()];
@@ -342,7 +496,11 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     const bs = hasEst ? bootstrap(rows.map((r) => ({ saving: r.saving, cost: r.cost })), { seed: 7 }) : null;
     const benefit = e.benefit ? { metric: e.benefit.metric, count: cnt.benefit, lower: poissonLower(cnt.benefit) } : null;
     const net = bs?.net || null;
-    const verdict = classifyStatus({ saving: e.saving, benefit, net, events: cnt.events });
+    let verdict = classifyStatus({ saving: e.saving, benefit, net, events: cnt.events });
+    const ho = holdOf.get(e.id);
+    // 30 or more held-out sessions: the holdout estimate supersedes the estimator. Fewer: status is untouched, the counts show.
+    if (ho?.mature) verdict = { status: ho.status, reason: ho.reason };
+    else if (ho && verdict.status === 'unproven') verdict = { status: 'unproven', reason: ho.reason };
     const prior = history[e.id] || [];
     const dep = deprecationVerdict([...prior, verdict.status], { infrastructure: !!e.infrastructure });
     const entry = {
@@ -354,6 +512,10 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
       net: hasEst ? { share_pct: pct(bs.point.net, total), lo_pct: net ? pct(net.lo, total) : null, hi_pct: net ? pct(net.hi, total) : null } : null,
       status: verdict.status, status_reason: verdict.reason, history: [...prior, verdict.status], deprecation: dep,
     };
+    if (ho) {
+      entry.holdout = ho;
+      if (ho.mature) entry.net = { share_pct: ho.net.share_pct, lo_pct: ho.net.lo_pct, hi_pct: ho.net.hi_pct, method: 'holdout' };
+    }
     return { entry, rows };
   });
   const projects = new Map();
@@ -373,7 +535,7 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     v: LEDGER_VERSION, generated_at: new Date().toISOString(),
     window: { since: new Date(since).toISOString(), until: new Date(until).toISOString(), days: Math.round((until - since) / 864e5) },
     totals: { feature_cost_pct: pct(totalCost, total), unattributed_pct: pct(unattributed.units, total), unattributed_injections: unattributed.n, sessions: scan.sessions.size, transcript_files: scan.files },
-    holdout: { rows: telemetry.holdout.length },
+    holdout: hold.length ? { rows: telemetry.holdout.length, features: hold.map((h) => h.feature) } : { rows: telemetry.holdout.length },
     features: features.map((f) => f.entry).sort((a, b) => b.cost.share_pct - a.cost.share_pct), projects: projectRows,
   };
 }
