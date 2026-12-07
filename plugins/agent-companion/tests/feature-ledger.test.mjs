@@ -156,18 +156,59 @@ test('buildLedger: infrastructure with no metric is never a deprecation candidat
   assert.deepEqual(find(l, 'plain').history, ['no-metric', 'no-metric', 'no-metric']);
 });
 
-test('priorHistory reads earlier ledgers in order and skips the current window; writeLedger names the file by the window end', () => {
+const mkDoc = (until, status, extra = {}, days = 28) => ({ v: 1, window: { since: new Date(Date.parse(until) - days * 864e5).toISOString(), until, kind: 'default' }, features: [{ id: 'x', status }], ...extra });
+
+test('priorHistory follows a backward chain of 28-day default ledgers; writeLedger names the file by the window end', () => {
   const dir = mkdtempSync(join(tmpdir(), 'ledger-test-'));
   try {
-    const mk = (until, status) => ({ v: 1, window: { since: new Date(Date.parse(until) - 28 * 864e5).toISOString(), until }, features: [{ id: 'x', status }] });
-    const a = writeLedger(dir, mk('2026-10-12T00:00:00.000Z', 'unproven'));
-    writeLedger(dir, mk('2026-11-09T00:00:00.000Z', 'negative'));
-    writeLedger(dir, mk('2026-12-07T00:00:00.000Z', 'proven'));
+    const a = writeLedger(dir, mkDoc('2026-10-12T00:00:00.000Z', 'unproven'));
+    writeLedger(dir, mkDoc('2026-11-09T00:00:00.000Z', 'negative'));
+    writeLedger(dir, mkDoc('2026-12-07T00:00:00.000Z', 'proven'));
     assert.match(a, /ledger-2026-10-12\.json$/);
     assert.deepEqual(priorHistory(dir, Date.parse('2026-12-07T00:00:00Z') - 28 * 864e5), { x: ['unproven', 'negative'] });
     assert.deepEqual(priorHistory(join(dir, 'missing'), T1), {});
     assert.equal(readdirSync(dir).length, 3);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('priorHistory: overlapping weekly ledgers are not consecutive, and a gap ends the chain', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ledger-test-'));
+  try {
+    // weekly runs, each a 28-day window: only every fourth one chains onto the current window
+    for (const [u, st] of [['2026-11-02', 'unproven'], ['2026-11-09', 'negative'], ['2026-11-16', 'negative'], ['2026-11-23', 'unproven']]) writeLedger(dir, mkDoc(`${u}T00:00:00.000Z`, st));
+    const since = Date.parse('2026-12-07T00:00:00Z') - 28 * 864e5; // 2026-11-09
+    assert.deepEqual(priorHistory(dir, since), { x: ['negative'] }, 'only the ledger ending at the new window start; the overlaps are skipped');
+    // gap: nothing ends at the new window start, so no history even though older ledgers exist
+    assert.deepEqual(priorHistory(dir, Date.parse('2026-12-31T00:00:00Z')), {});
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('priorHistory: a gap in the middle breaks the chain; filtered and custom runs never enter history and go under adhoc/', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ledger-test-'));
+  try {
+    writeLedger(dir, mkDoc('2026-09-14T00:00:00.000Z', 'negative')); // before the gap
+    writeLedger(dir, mkDoc('2026-11-09T00:00:00.000Z', 'unproven'));
+    const since = Date.parse('2026-12-07T00:00:00Z') - 28 * 864e5;
+    assert.deepEqual(priorHistory(dir, since), { x: ['unproven'] }, 'the 2026-09-14 ledger is cut off by the gap');
+    const f1 = writeLedger(dir, mkDoc('2026-11-09T00:00:00.000Z', 'proven', { projectPrefix: 'proj' }));
+    const f2 = writeLedger(dir, mkDoc('2026-11-09T00:00:00.000Z', 'proven', {}, 28));
+    const custom = mkDoc('2026-11-09T00:00:00.000Z', 'proven'); custom.window.kind = 'custom';
+    const f3 = writeLedger(dir, custom);
+    assert.match(f1, /adhoc/); assert.match(f3, /adhoc/);
+    assert.doesNotMatch(f2, /adhoc/);
+    assert.deepEqual(priorHistory(dir, since), { x: ['unproven'] }, 'the weekly file was not overwritten and the adhoc runs are not history');
+    assert.ok(readdirSync(join(dir, 'adhoc')).length >= 2);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('buildLedger: a token feature is not proven by its own firings; the count stays visible as activity', () => {
+  const registry = [{ id: 'guardy', class: 'token', options: [], hooks: [], guards: ['guardy-guard'], cost: 'inject+deny', saving: null, benefit: { metric: 'denies', method: 'observed' } }];
+  const scan = mkScan([['s1', 'p', 50, 50]], [{ feature: 'guardy', sid: 's1', proj: 'p', units: 1 }]);
+  const denials = Array.from({ length: 40 }, () => ({ _t: T0 + 1000, at: '2026-11-24T00:00:00Z', session_id: 's1', guard: 'guardy-guard', outcome: 'deny', project: 'p' }));
+  const f = find(buildLedger({ scan, telemetry: { ...noTelemetry(), denials }, since: T0, until: T1, registry }), 'guardy');
+  assert.notEqual(f.status, 'proven');
+  assert.equal(f.benefit.activity, true);
+  assert.equal(f.benefit.count, 40);
 });
 
 test('parseArgs: 28-day default, whole-day --until, flags and errors', () => {
@@ -195,31 +236,34 @@ const mkHoldScan = (sessions) => ({
   sessions: new Map(sessions.map(([sid, proj, u, h, corr = 0]) => [sid, { proj, mainUnits: u, subUnits: 0, start: H0 + h * 36e5, corrections: corr, partials: 0, denies: 0 }])),
   injections: [], totalUnits: sessions.reduce((s, x) => s + x[2], 0), files: 1, meanMainCall: 0.01, meanSubCall: 0.002, meanSubFile: 0.05, denyRows: [],
 });
-const hrow = (sid, feature = 'standing_rules', h = 0) => ({ session_id: sid, feature, _t: H0 + h * 36e5, mode: 'off' });
+const hrow = (sid, feature = 'standing_rules', arm = 'holdout', base = 'warn', mode = 'off', h = 0) => ({ v: 2, session_id: sid, feature, arm, base, mode, _t: H0 + h * 36e5 });
 
-test('holdoutEstimates: treated = held-out sessions, control = other sessions that started after the first holdout row', () => {
-  const s = [['t1', 'p', 12, 1], ['t2', 'p', 12, 2], ['c1', 'p', 10, 3], ['c2', 'p', 10, 4], ['early', 'p', 99, -5], ['otherFeature', 'p', 10, 5]];
-  const rows = [hrow('t1'), hrow('t2', 'standing_rules', 1), hrow('otherFeature', 'brevity', 2)];
+test('holdoutEstimates: treated = arm holdout, control = arm control; sessions without a row are in neither', () => {
+  const s = [['t1', 'p', 12, 1], ['t2', 'p', 12, 2], ['c1', 'p', 10, 3], ['c2', 'p', 10, 4], ['norow', 'p', 99, 5], ['b1', 'p', 10, 5]];
+  const rows = [hrow('t1'), hrow('t2'), hrow('c1', 'standing_rules', 'control'), hrow('c2', 'standing_rules', 'control'), hrow('b1', 'brevity')];
   const est = holdoutEstimates({ scan: mkHoldScan(s), rows, total: 200 });
   const sr = est.find((e) => e.feature === 'standing_rules');
   assert.equal(sr.treated_n, 2);
-  assert.equal(sr.control_n, 3, 'c1, c2 and the brevity-held-out session; "early" started before the first row');
+  assert.equal(sr.control_n, 2, 'norow has no row and is not a control');
   assert.equal(sr.usage.treated_mean, 12);
   assert.equal(sr.usage.control_mean, 10);
-  assert.ok(Math.abs(sr.net.per_session - 2) < 1e-9, 'held-out sessions use 2 more: the feature saves 2 per session');
+  assert.ok(Math.abs(sr.net.per_session - 2) < 1e-9);
   assert.deepEqual(est.map((e) => e.feature), ['brevity', 'standing_rules']);
   assert.equal(est.find((e) => e.feature === 'brevity').treated_n, 1);
+  assert.equal(holdoutEstimates({ scan: mkHoldScan(s), rows: [{ ...hrow('t1'), v: 1 }], total: 1 }).length, 0, 'v1 rows are not read');
 });
 
+const build = (nTreated, { base = 'warn', mode = 'off', nControl = 60, prefix = 't' } = {}) => {
+  const s = []; const rows = [];
+  for (let i = 0; i < nTreated; i++) { s.push([`${prefix}${i}`, 'p', 20 + (i % 3), 1]); rows.push(hrow(`${prefix}${i}`, 'standing_rules', 'holdout', base, mode)); }
+  for (let i = 0; i < nControl; i++) { s.push([`${prefix}c${i}`, 'p', 10 + (i % 3), 2]); rows.push(hrow(`${prefix}c${i}`, 'standing_rules', 'control', base, mode)); }
+  return { s, rows };
+};
+
 test('holdoutEstimates: 29 treated sessions stay unproven with counts; 30 supersede the estimator', () => {
-  const build = (nTreated) => {
-    const s = []; const rows = [];
-    for (let i = 0; i < nTreated; i++) { s.push([`t${i}`, 'p', 20 + (i % 3), 1]); rows.push(hrow(`t${i}`)); }
-    for (let i = 0; i < 60; i++) s.push([`c${i}`, 'p', 10 + (i % 3), 2]);
-    return { scan: mkHoldScan(s), rows };
-  };
   for (const [n, mature] of [[29, false], [30, true]]) {
-    const { scan, rows } = build(n);
+    const { s, rows } = build(n);
+    const scan = mkHoldScan(s);
     const [e] = holdoutEstimates({ scan, rows, total: scan.totalUnits });
     assert.equal(e.mature, mature);
     assert.equal(e.treated_n, n);
@@ -233,14 +277,48 @@ test('holdoutEstimates: 29 treated sessions stay unproven with counts; 30 supers
   assert.equal(HOLDOUT_MIN, 30);
 });
 
+test('holdoutEstimates: per-pair estimates, never pooled; status from the largest pair; 30-session threshold per pair', () => {
+  const a = build(35, { base: 'block', mode: 'warn', nControl: 40, prefix: 'a' });
+  const b = build(10, { base: 'warn', mode: 'off', nControl: 20, prefix: 'b' });
+  const scan = mkHoldScan([...a.s, ...b.s]);
+  const [e] = holdoutEstimates({ scan, rows: [...a.rows, ...b.rows], total: scan.totalUnits });
+  assert.equal(e.pairs.length, 2);
+  assert.equal(e.pair, 'block->warn', 'largest pair leads');
+  assert.equal(e.treated_n, 35);
+  assert.equal(e.status, 'proven');
+  const small = e.pairs.find((p) => p.pair === 'warn->off');
+  assert.equal(small.treated_n, 10);
+  assert.equal(small.mature, false);
+  assert.equal(small.status, 'unproven');
+  assert.ok(e.pairs.every((p) => p.usage.diff == null || (p.usage.lo != null)), 'each pair has its own interval');
+  // a feature whose pairs are each under 30 stays unproven even when pooled they would exceed it
+  const c = build(20, { base: 'block', mode: 'warn', nControl: 30, prefix: 'c' });
+  const d = build(20, { base: 'warn', mode: 'off', nControl: 30, prefix: 'd' });
+  const sc = mkHoldScan([...c.s, ...d.s]);
+  const [e2] = holdoutEstimates({ scan: sc, rows: [...c.rows, ...d.rows], total: sc.totalUnits });
+  assert.equal(e2.status, 'unproven');
+  assert.equal(e2.pairs.length, 2);
+  assert.equal(e2.treated_n, 20);
+});
+
 test('holdoutEstimates: no holdout rows means no holdout section; the guardrail is the correction rate per arm', () => {
   const ledger = buildLedger({ scan: mkHoldScan([['a', 'p', 5, 1]]), telemetry: noTelemetry(), since: T0, until: T1 });
   assert.deepEqual(ledger.holdout, { rows: 0 });
   assert.ok(ledger.features.every((f) => f.holdout === undefined));
-  const [e] = holdoutEstimates({ scan: mkHoldScan([['t', 'p', 5, 1, 4], ['c1', 'p', 5, 2, 1], ['c2', 'p', 5, 3, 1]]), rows: [hrow('t')], total: 15 });
+  const [e] = holdoutEstimates({ scan: mkHoldScan([['t', 'p', 5, 1, 4], ['c1', 'p', 5, 2, 1], ['c2', 'p', 5, 3, 1]]), rows: [hrow('t'), hrow('c1', 'standing_rules', 'control'), hrow('c2', 'standing_rules', 'control')], total: 15 });
   assert.equal(e.guardrail.report_only, true);
   assert.equal(e.guardrail.treated, 4);
   assert.equal(e.guardrail.control, 1);
+});
+
+test('ebPool: an arm with zero variance takes the pooled fallback instead of an enormous weight', () => {
+  const groups = new Map([['flat', { t: [5, 5, 5], c: [1, 1, 1] }], ['noisy', { t: [1, 9, 2, 8], c: [0, 8, 1, 7] }]]);
+  const r = ebPool(groups, { t: 4, c: 4 });
+  const flat = r.projects.find((p) => p.project === 'flat');
+  assert.equal(flat.diff, 4);
+  assert.ok(Math.abs(r.mu - 4) < 1.5 && r.mu > 0);
+  const one = ebPool(new Map([['solo', { t: [3], c: [1] }]]), { t: 2, c: 2 });
+  assert.equal(one.mu, 2);
 });
 
 test('ebPool: a thin project is shrunk toward the pooled value; a deep one barely moves', () => {
