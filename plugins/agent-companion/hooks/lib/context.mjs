@@ -18,8 +18,13 @@ import {
   readProfile, rowShapeErrors, typeShapeErrors, ACTIVE_STATES,
   PROFILE_FILE, INVALID_MARKER_FILE,
 } from './routing-profile.mjs';
-import { heldOutFeatures, holdoutRawValue, listOption } from './holdout.mjs';
-import { entriesForOption } from '../../scripts/lib/feature-registry.mjs';
+import { eligibleFeatures, isHeldOut, clampRate, holdoutChange, listOption } from './holdout.mjs';
+
+// The feature registry, loaded fail-open: a missing or broken scripts/lib/feature-registry.mjs must not take any
+// hook down (safety guards included); holdouts are simply off without it.
+let featureRegistry = null;
+try { featureRegistry = await import('../../scripts/lib/feature-registry.mjs'); } catch { featureRegistry = null; }
+const entriesForOption = (key) => { try { return featureRegistry ? featureRegistry.entriesForOption(key) : []; } catch { return []; } };
 
 
 // --- installed_plugins.json readers ----------------------------------------
@@ -2692,25 +2697,30 @@ export function setManifestPathForTests(p) {
 }
 
 // The old chain plus the home, one path for opt() and for explainOption(), so they cannot disagree.
-// { raw: string|undefined, source: 'home'|'env'|'settings.local.json'|'settings.json'|'default', detail }.
+// { raw: string|undefined, source: 'home'|'env'|'settings.local.json'|'settings.json'|'holdout'|'default', detail }.
 function resolveOptionRaw(key) {
   const r = resolveOptionBase(key);
   if (key.startsWith('holdout_')) return r;
   const h = holdoutOverride(key);
   if (!h) return r;
   // A holdout replaces a default; an explicit human setting wins unless the operator listed the feature in
-  // holdout_override_explicit (that listing is the consent).
-  if (r.source !== 'default' && !h.consented) return r;
+  // holdout_override_explicit (that listing is the consent). An empty string reads as unset, so it is a default.
+  if (r.source !== 'default' && r.raw !== '' && !h.consented) return r;
   return { raw: h.raw, source: 'holdout', detail: `holdout:${h.feature}` };
 }
 
 // ---- Feature holdout (ADR 0010) ----------------------------------------------------------------------------------
+// A holdout steps the feature down from its effective value, so the held-out session really differs from the base
+// (delegation_guard: block -> warn, warn -> off; mode-off features: on -> off). A session is ELIGIBLE for a listed
+// feature when that step differs from the base and the base comes from the default (or an empty setting) or the
+// feature is listed in holdout_override_explicit. Eligible sessions are in arm 'holdout' (hash below holdout_rate,
+// the override applies) or arm 'control' (nothing changes); ineligible sessions are neither.
 // The session id comes from the hook input readStdin() saw; subagents carry their parent's session_id, so a whole
 // session sits in one arm. The assignment is computed once per process and session (a handful of sha256 calls over
 // the few listed features), and only when the asked-for option is owned by an eligible feature, so every other
 // option lookup pays one Map hit.
 let _holdoutSid = null; // test seam: overrides the hook payload's session id
-let _holdoutAssign = null; // { sid, held: Map(feature -> mode), override: Set }
+let _holdoutAssign = null; // { sid, features: Map(feature -> { arm, base, mode }), override: Set }
 const _holdoutOwner = new Map(); // option key -> eligible entry | null
 export function setHoldoutSessionForTests(sid) { _holdoutSid = sid || null; _holdoutAssign = null; }
 
@@ -2727,14 +2737,26 @@ function holdoutOwner(key) {
   return e;
 }
 
-// The features this session is held out for: Map(feature -> mode), plus the consent set.
+// This session's eligible features: Map(feature -> { arm: 'holdout'|'control', base, mode }), plus the consent set.
 function holdoutAssignment(sid) {
   if (_holdoutAssign && _holdoutAssign.sid === sid) return _holdoutAssign;
-  const rate = coerceOption(resolveOptionBase('holdout_rate').raw, 0.05);
-  const features = listOption(resolveOptionBase('holdout_features').raw ?? 'delegation_guard');
+  const features = new Map();
   const override = new Set(listOption(resolveOptionBase('holdout_override_explicit').raw));
-  const held = new Map(heldOutFeatures(sid, rate, features).map((h) => [h.feature, h.mode]));
-  _holdoutAssign = { sid, held, override };
+  const rate = clampRate(coerceOption(resolveOptionBase('holdout_rate').raw, 0.05));
+  if (rate > 0 && featureRegistry) {
+    const listed = new Set(listOption(resolveOptionBase('holdout_features').raw ?? 'delegation_guard'));
+    for (const e of eligibleFeatures(featureRegistry.REGISTRY)) {
+      if (!listed.has(e.id)) continue;
+      const baseRes = resolveOptionBase(e.id);
+      const change = holdoutChange(e, e.id, declaredMap().get(e.id), baseRes.raw);
+      if (!change) continue; // the step-down equals the base (or the option is unknown): nothing to measure
+      const explicit = baseRes.source !== 'default' && baseRes.raw !== '';
+      if (explicit && !override.has(e.id)) continue; // the operator's own setting, no consent
+      const held = isHeldOut(sid, e.id, rate);
+      features.set(e.id, { arm: held ? 'holdout' : 'control', base: change.base, mode: held ? change.mode : change.base });
+    }
+  }
+  _holdoutAssign = { sid, features, override };
   return _holdoutAssign;
 }
 
@@ -2746,19 +2768,19 @@ function holdoutOverride(key) {
     const sid = holdoutSessionId();
     if (!sid) return null;
     const a = holdoutAssignment(sid);
-    if (!a.held.has(entry.id)) return null;
-    const raw = holdoutRawValue(entry, key, declaredMap().get(key));
-    if (raw === null) return null;
-    return { feature: entry.id, raw, consented: a.override.has(entry.id) };
+    if (a.features.get(entry.id)?.arm !== 'holdout') return null;
+    const change = holdoutChange(entry, key, declaredMap().get(key), resolveOptionBase(key).raw);
+    if (!change) return null;
+    return { feature: entry.id, raw: change.mode, consented: a.override.has(entry.id) };
   } catch { return null; }
 }
 
-// The features the session `sid` is held out for, as [{ feature, mode }] (the SessionStart recorder).
+// The eligible features of session `sid`, as [{ feature, arm, base, mode }] (the SessionStart recorder).
 export function sessionHoldouts(sid) {
   try {
     if (!sid) return [];
     const a = holdoutAssignment(sid);
-    return [...a.held].map(([feature, mode]) => ({ feature, mode }));
+    return [...a.features].map(([feature, v]) => ({ feature, ...v }));
   } catch { return []; }
 }
 
@@ -2796,7 +2818,7 @@ export function opt(key, fallback) {
 
 // For one option key: its effective value and where that came from, plus the declared default. `value` is
 // computed against the DECLARED default (a call site may pass another fallback; that is not reported here).
-// source: 'home' | 'env' | 'settings.local.json' | 'settings.json' | 'default'; `detail` names the file or variable;
+// source: 'home' | 'env' | 'settings.local.json' | 'settings.json' | 'holdout' | 'default'; `detail` names the file or variable;
 // `empty` is true when the source holds an empty string (read as unset, so value is the default). A sensitive
 // option's value is never returned.
 export function explainOption(key) {

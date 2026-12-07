@@ -2,13 +2,15 @@
 // Synthetic session ids and project names only; every fixture runs under its own temp home.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, writeFileSync, existsSync, mkdtempSync, cpSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
-import { makeFixture, runHook, readJsonl } from './helpers.mjs';
+import { makeFixture, runHook, readJsonl, realTmpdir, PLUGIN_ROOT } from './helpers.mjs';
 import {
   opt, resetSettingsHomeCache, setHoldoutSessionForTests, sessionHoldouts, stateRootPath, settingsHomePath, explainOption,
 } from '../hooks/lib/context.mjs';
-import { holdoutFraction, isHeldOut, eligibleFeatures, heldOutFeatures, HOLDOUT_SALT } from '../hooks/lib/holdout.mjs';
+import { holdoutFraction, isHeldOut, eligibleFeatures, heldOutFeatures, holdoutChange, clampRate, HOLDOUT_SALT } from '../hooks/lib/holdout.mjs';
 import { REGISTRY, registryProblems } from '../scripts/lib/feature-registry.mjs';
 
 const OPT_KEYS = ['HOLDOUT_RATE', 'HOLDOUT_FEATURES', 'HOLDOUT_OVERRIDE_EXPLICIT', 'DELEGATION_GUARD', 'BREVITY', 'STANDING_RULES'];
@@ -54,7 +56,7 @@ test('across 10,000 synthetic ids the held-out share is within 1 point of 5%', (
 });
 
 test('safety, infrastructure and mode-less entries are never eligible, and the registry rejects such a holdout', () => {
-  const ids = eligibleFeatures().map((e) => e.id);
+  const ids = eligibleFeatures(REGISTRY).map((e) => e.id);
   assert.ok(ids.includes('delegation_guard'));
   for (const e of REGISTRY) {
     if (e.class === 'safety' || e.infrastructure || !e.holdout) assert.ok(!ids.includes(e.id), `${e.id} must not be eligible`);
@@ -66,23 +68,61 @@ test('safety, infrastructure and mode-less entries are never eligible, and the r
   assert.match(registryProblems(bad).join('\n'), /only a token, non-infrastructure feature may carry a holdout/);
 });
 
-test('rate 0 means no holdouts, and a held-out session resolves the guard to its holdout mode', () => {
+test('the step-down value always differs from the base, and a base already at the floor has none', () => {
+  const guard = REGISTRY.find((e) => e.id === 'delegation_guard');
+  const spec = { type: 'string', default: 'warn' };
+  assert.deepEqual(holdoutChange(guard, 'delegation_guard', spec, 'block'), { base: 'block', mode: 'warn' });
+  assert.deepEqual(holdoutChange(guard, 'delegation_guard', spec, 'warn'), { base: 'warn', mode: 'off' });
+  assert.deepEqual(holdoutChange(guard, 'delegation_guard', spec, undefined), { base: 'warn', mode: 'off' }, 'unset = the declared default');
+  assert.deepEqual(holdoutChange(guard, 'delegation_guard', spec, ''), { base: 'warn', mode: 'off' }, 'empty = the declared default');
+  assert.deepEqual(holdoutChange(guard, 'delegation_guard', spec, 'true'), { base: 'warn', mode: 'off' }, 'legacy true reads as warn');
+  for (const off of ['off', 'false', 'none', 'disabled']) assert.equal(holdoutChange(guard, 'delegation_guard', spec, off), null, off);
+  // A single-value (off) feature: eligible only when it is currently on.
+  const brev = REGISTRY.find((e) => e.id === 'brevity');
+  assert.deepEqual(holdoutChange(brev, 'brevity', { type: 'boolean', default: true }, undefined), { base: 'true', mode: 'false' });
+  assert.equal(holdoutChange(brev, 'brevity', { type: 'boolean', default: true }, 'false'), null);
+  assert.equal(holdoutChange(brev, 'brevity_telemetry', { type: 'boolean', default: true }, undefined), null);
+});
+
+test('holdout_rate is clamped to [0, 0.5]', () => {
+  assert.equal(clampRate(5), 0.5);
+  assert.equal(clampRate(1), 0.5);
+  assert.equal(clampRate(0.05), 0.05);
+  assert.equal(clampRate(-1), 0);
+  assert.equal(clampRate('x'), 0);
   const { done } = sandbox();
   try {
-    const s = heldId('delegation_guard', 1);
-    setHoldoutSessionForTests(s);
-    process.env.CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE = '0';
-    resetSettingsHomeCache(); setHoldoutSessionForTests(s);
-    assert.deepEqual(sessionHoldouts(s), []);
     process.env.CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE = '1';
-    resetSettingsHomeCache(); setHoldoutSessionForTests(s);
-    assert.deepEqual(sessionHoldouts(s), [{ feature: 'delegation_guard', mode: 'warn' }]);
+    resetSettingsHomeCache();
+    // At rate 1 (clamped to 0.5) some sessions are not held out: they are control, never all holdout.
+    const k = keptId('delegation_guard');
+    setHoldoutSessionForTests(k);
+    assert.deepEqual(sessionHoldouts(k), [{ feature: 'delegation_guard', arm: 'control', base: 'warn', mode: 'warn' }]);
     assert.equal(opt('delegation_guard', 'warn'), 'warn');
-    assert.equal(explainOption('delegation_guard').source, 'holdout', 'no explicit value, so the holdout applies');
   } finally { delete process.env.CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE; done(); }
 });
 
-test('an explicit setting is overridden only when the feature is listed in holdout_override_explicit', () => {
+test('rate 0 means no holdouts; a default install held out runs warn -> off', () => {
+  const { done } = sandbox();
+  try {
+    const s = heldId('delegation_guard', 0.5);
+    process.env.CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE = '0';
+    resetSettingsHomeCache(); setHoldoutSessionForTests(s);
+    assert.deepEqual(sessionHoldouts(s), []);
+    assert.equal(opt('delegation_guard', 'warn'), 'warn');
+    process.env.CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE = '0.5';
+    resetSettingsHomeCache(); setHoldoutSessionForTests(s);
+    assert.deepEqual(sessionHoldouts(s), [{ feature: 'delegation_guard', arm: 'holdout', base: 'warn', mode: 'off' }]);
+    assert.equal(opt('delegation_guard', 'warn'), 'off', 'the held-out value differs from the default');
+    assert.equal(explainOption('delegation_guard').source, 'holdout');
+    // An explicit empty setting reads as unset, so it counts as default and is held out too.
+    process.env.CLAUDE_PLUGIN_OPTION_DELEGATION_GUARD = '';
+    resetSettingsHomeCache(); setHoldoutSessionForTests(s);
+    assert.equal(opt('delegation_guard', 'warn'), 'off');
+  } finally { for (const k of ['HOLDOUT_RATE', 'DELEGATION_GUARD']) delete process.env[`CLAUDE_PLUGIN_OPTION_${k}`]; done(); }
+});
+
+test('an explicit setting is overridden only with consent (block -> warn); without consent there is no row and no override', () => {
   const { done } = sandbox();
   try {
     const s = heldId('delegation_guard');
@@ -90,9 +130,12 @@ test('an explicit setting is overridden only when the feature is listed in holdo
     process.env.CLAUDE_PLUGIN_OPTION_DELEGATION_GUARD = 'block';
     resetSettingsHomeCache(); setHoldoutSessionForTests(s);
     assert.equal(opt('delegation_guard', 'warn'), 'block', 'human setting wins without consent');
+    assert.deepEqual(sessionHoldouts(s), [], 'not eligible, so no row');
+    assert.equal(explainOption('delegation_guard').source, 'env');
     process.env.CLAUDE_PLUGIN_OPTION_HOLDOUT_OVERRIDE_EXPLICIT = 'delegation_guard';
     resetSettingsHomeCache(); setHoldoutSessionForTests(s);
-    assert.equal(opt('delegation_guard', 'warn'), 'warn', 'consent lets the holdout override');
+    assert.equal(opt('delegation_guard', 'warn'), 'warn', 'consent lets the holdout step block down to warn');
+    assert.deepEqual(sessionHoldouts(s), [{ feature: 'delegation_guard', arm: 'holdout', base: 'block', mode: 'warn' }]);
     assert.equal(explainOption('delegation_guard').source, 'holdout');
     // The settings-home file is an explicit setting too.
     delete process.env.CLAUDE_PLUGIN_OPTION_DELEGATION_GUARD;
@@ -100,10 +143,19 @@ test('an explicit setting is overridden only when the feature is listed in holdo
     writeHome({ delegation_guard: 'block' });
     setHoldoutSessionForTests(s);
     assert.equal(opt('delegation_guard', 'warn'), 'block');
-    // A kept session is untouched whatever the consent.
+    assert.deepEqual(sessionHoldouts(s), []);
+    // An unassigned session with consent is a control: a row, and nothing changes.
     process.env.CLAUDE_PLUGIN_OPTION_HOLDOUT_OVERRIDE_EXPLICIT = 'delegation_guard';
-    resetSettingsHomeCache(); setHoldoutSessionForTests(keptId('delegation_guard'));
+    const k = keptId('delegation_guard');
+    resetSettingsHomeCache(); setHoldoutSessionForTests(k);
     assert.equal(opt('delegation_guard', 'warn'), 'block');
+    assert.deepEqual(sessionHoldouts(k), [{ feature: 'delegation_guard', arm: 'control', base: 'block', mode: 'block' }]);
+    // Base already off (explicit, with consent): nothing to step down to, so not eligible.
+    process.env.CLAUDE_PLUGIN_OPTION_DELEGATION_GUARD = 'off';
+    writeHome({});
+    resetSettingsHomeCache(); setHoldoutSessionForTests(s);
+    assert.equal(opt('delegation_guard', 'warn'), 'off');
+    assert.deepEqual(sessionHoldouts(s), []);
   } finally {
     for (const k of ['HOLDOUT_RATE', 'DELEGATION_GUARD', 'HOLDOUT_OVERRIDE_EXPLICIT']) delete process.env[`CLAUDE_PLUGIN_OPTION_${k}`];
     done();
@@ -113,10 +165,11 @@ test('an explicit setting is overridden only when the feature is listed in holdo
 test('an off holdout disables the feature switches but keeps telemetry options; features outside holdout_features stay on', () => {
   const { done } = sandbox();
   try {
-    const s = heldId('brevity', 1);
-    process.env.CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE = '1';
+    const s = heldId('brevity', 0.5);
+    process.env.CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE = '0.5';
     process.env.CLAUDE_PLUGIN_OPTION_HOLDOUT_FEATURES = 'brevity';
     resetSettingsHomeCache(); setHoldoutSessionForTests(s);
+    assert.deepEqual(sessionHoldouts(s), [{ feature: 'brevity', arm: 'holdout', base: 'true', mode: 'false' }]);
     assert.equal(opt('brevity', true), false);
     assert.equal(opt('brevity_peer', true), false);
     assert.equal(opt('brevity_telemetry', true), true, 'the arm stays measurable');
@@ -131,11 +184,13 @@ test('an off holdout disables the feature switches but keeps telemetry options; 
   }
 });
 
-test('SessionStart writes one holdout row per held-out feature per session, injects nothing, and never repeats', () => {
+test('SessionStart writes one v:2 row per eligible feature per session, injects nothing, and never repeats', () => {
   const { fx, done } = sandbox();
   try {
-    const env = { CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE: '1', CLAUDE_PLUGIN_OPTION_HOLDOUT_FEATURES: 'delegation_guard,brevity' };
-    const payload = { session_id: 'synthetic-session-rowtest', cwd: fx.dir, hook_event_name: 'SessionStart', source: 'startup' };
+    const held = heldId('delegation_guard');
+    const kept = keptId('delegation_guard');
+    const env = { CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE: '0.5', CLAUDE_PLUGIN_OPTION_HOLDOUT_FEATURES: 'delegation_guard' };
+    const payload = { session_id: held, cwd: fx.dir, hook_event_name: 'SessionStart', source: 'startup' };
     const r1 = runHook('hooks/settings-journal.mjs', payload, { env });
     assert.equal(r1.status, 0);
     assert.ok(!/held out|holdout/i.test(r1.stdout || ''), 'no text about the holdout reaches the model');
@@ -143,19 +198,48 @@ test('SessionStart writes one holdout row per held-out feature per session, inje
     assert.ok(existsSync(file));
     runHook('hooks/settings-journal.mjs', { ...payload, source: 'resume' }, { env });
     runHook('hooks/settings-journal.mjs', { ...payload, source: 'compact' }, { env });
+    runHook('hooks/settings-journal.mjs', { ...payload, session_id: kept }, { env });
     const rows = readJsonl(file);
     assert.equal(rows.length, 2);
-    assert.deepEqual(rows.map((r) => r.feature).sort(), ['brevity', 'delegation_guard']);
+    const h = rows.find((r) => r.session_id === held);
+    const c = rows.find((r) => r.session_id === kept);
+    assert.deepEqual([h.arm, h.base, h.mode], ['holdout', 'warn', 'off']);
+    assert.deepEqual([c.arm, c.base, c.mode], ['control', 'warn', 'warn']);
     for (const r of rows) {
-      assert.equal(r.v, 1);
-      assert.equal(r.session_id, 'synthetic-session-rowtest');
-      assert.equal(r.mode, r.feature === 'brevity' ? 'off' : 'warn');
+      assert.equal(r.v, 2);
+      assert.equal(r.feature, 'delegation_guard');
       assert.ok(Number.isFinite(Date.parse(r.at)));
-      assert.deepEqual(Object.keys(r).sort(), ['at', 'feature', 'mode', 'project', 'session_id', 'v']);
+      assert.deepEqual(Object.keys(r).sort(), ['arm', 'at', 'base', 'feature', 'mode', 'project', 'session_id', 'v']);
     }
-    // A subagent's start (same session) writes nothing more, and rate 0 writes nothing for a new session.
+    // A subagent's start (same session) writes nothing more; rate 0 writes nothing; an explicit setting without
+    // consent writes nothing.
     runHook('hooks/settings-journal.mjs', { ...payload, agent_id: 'a1' }, { env });
     runHook('hooks/settings-journal.mjs', { ...payload, session_id: 'synthetic-session-zero' }, { env: { ...env, CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE: '0' } });
+    runHook('hooks/settings-journal.mjs', { ...payload, session_id: 'synthetic-session-explicit' }, { env: { ...env, CLAUDE_PLUGIN_OPTION_DELEGATION_GUARD: 'block' } });
     assert.equal(readJsonl(file).length, 2);
   } finally { done(); }
+});
+
+test('a missing or broken registry fails open: context.mjs still loads, options resolve, holdouts are off', () => {
+  const root = mkdtempSync(join(realTmpdir(), `ac-holdout-fo-${process.pid}-`));
+  try {
+    const src = join(PLUGIN_ROOT);
+    cpSync(join(src, 'hooks'), join(root, 'hooks'), { recursive: true });
+    mkdirSync(join(root, '.claude-plugin'), { recursive: true });
+    cpSync(join(src, '.claude-plugin', 'plugin.json'), join(root, '.claude-plugin', 'plugin.json'));
+    mkdirSync(join(root, 'scripts', 'lib'), { recursive: true });
+    const probe = join(root, 'probe.mjs');
+    writeFileSync(probe, [
+      `import { opt, sessionHoldouts, setHoldoutSessionForTests } from ${JSON.stringify(pathToFileURL(join(root, 'hooks', 'lib', 'context.mjs')).href)};`,
+      `setHoldoutSessionForTests(process.argv[2]);`,
+      `console.log(JSON.stringify({ guard: opt('delegation_guard', 'warn'), held: sessionHoldouts(process.argv[2]) }));`,
+    ].join('\n'));
+    const s = heldId('delegation_guard');
+    for (const variant of ['missing', 'broken']) {
+      if (variant === 'broken') writeFileSync(join(root, 'scripts', 'lib', 'feature-registry.mjs'), 'export const REGISTRY = ;;; not javascript');
+      const res = spawnSync(process.execPath, [probe, s], { windowsHide: true, encoding: 'utf8', env: { ...process.env, CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE: '0.5' } });
+      assert.equal(res.status, 0, `${variant}: ${res.stderr}`);
+      assert.deepEqual(JSON.parse(res.stdout), { guard: 'warn', held: [] }, variant);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -166,7 +166,7 @@
     "holdout_rate": {
       "type": "number",
       "title": "Feature holdout rate",
-      "description": "Share of sessions, per listed feature and independently, that run with that feature switched to its holdout mode (off, or warn for the delegation guard) so the feature ledger can measure what the feature saves. A session is chosen by a fixed hash of its session id (subagents share the parent's id, so a whole session is in one arm). No text tells the model it is held out. 0 disables holdouts. Default 0.05 is the shipped value: 5 percent is enough sessions for a ledger comparison within a few weeks while 95 percent keep every feature on.",
+      "description": "Share of sessions, per listed feature and independently, that run with that feature stepped down one level from its effective value (the delegation guard: block to warn, warn to off; other features: on to off) so the feature ledger can measure what the feature saves. A session whose step-down would not change the value (the guard is already off) is not part of the test. A session is chosen by a fixed hash of its session id (subagents share the parent's id, so a whole session is in one arm). No text tells the model it is held out. 0 disables holdouts; values above 0.5 count as 0.5. Default 0.05 is the shipped value: 5 percent is enough sessions for a ledger comparison within a few weeks while 95 percent keep every feature on.",
       "default": 0.05
     },
     "holdout_features": {
@@ -178,7 +178,7 @@
     "holdout_override_explicit": {
       "type": "string",
       "title": "Holdout may override explicit settings for",
-      "description": "Comma separated feature ids. A holdout replaces a feature's default value only; your own setting always wins, unless the feature is listed here, which is your consent for a held-out session to override it. Empty by default (shipped value: human settings always win).",
+      "description": "Comma separated feature ids. A holdout replaces a feature's default value only; your own setting always wins, unless the feature is listed here, which is your consent for a held-out session to override it. An explicitly empty setting counts as unset, so it is a default. Empty by default (shipped value: human settings always win).",
       "default": ""
     },
     "telemetry_endpoint": {
