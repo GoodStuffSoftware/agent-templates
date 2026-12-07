@@ -435,5 +435,119 @@ test('the options are declared with off, empty and empty defaults', () => {
   assert.equal(m.code_graph_projects.default, '');
   assert.equal(m.code_graph_bin.default, '');
   for (const k of ['code_graph', 'code_graph_projects', 'code_graph_bin']) assert.equal(m[k].type, 'string');
+  assert.equal(m.code_graph_excludes.default, '', 'excludes: empty by default, so current users see no change');
+  assert.equal(m.code_graph_excludes.type, 'string');
+});
+
+// ---------- 0.32.2: excludes, nested repos, the size cap ----------
+
+const idOf = (s) => withEnv(s, () => cg.repoIdentity(s.repo));
+const runs = (s) => s.calls().filter((c) => c.args[0] !== '--version');
+
+test('excludes: parse the option, filter by project, drop unsafe entries, keep names with spaces', () => {
+  const raw = 'Game SDK; trialapp:gen\\out/ ;other:nope\n./vendor/big/ ; ../up ; /abs/ok ; C:/x ; !neg ; #c ; ';
+  assert.deepEqual(cg.parseExcludes(raw).map((e) => [e.project, e.dir]), [
+    ['', 'Game SDK'], ['trialapp', 'gen/out'], ['other', 'nope'], ['', 'vendor/big'], ['', 'abs/ok'],
+  ]);
+  const s = setup();
+  try {
+    assert.deepEqual(cg.userExcludeDirs(idOf(s), raw), ['Game SDK', 'gen/out', 'vendor/big', 'abs/ok'], 'other:nope is for another repo');
+    assert.deepEqual(cg.userExcludeDirs(idOf(s), ''), []);
+  } finally { s.fx.cleanup(); }
+});
+
+test('nested repos: any subfolder with a .git file or folder is found, not entered, and skipped dirs are not scanned', () => {
+  const s = setup();
+  try {
+    const mk = (rel, git) => {
+      const d = join(s.repo, rel);
+      mkdirSync(d, { recursive: true });
+      if (git === 'file') writeFileSync(join(d, '.git'), 'gitdir: /x/.git/worktrees/w\n');
+      if (git === 'dir') mkdirSync(join(d, '.git'));
+      writeFileSync(join(d, 'f.cpp'), 'int a;');
+    };
+    mk('worktrees/copy one', 'file');
+    mk('worktrees/copy one/inner', 'file'); // inside a found repo: never reached
+    mk('vendor/lib', 'dir');
+    mk('node_modules/pkg', 'dir'); // never scanned
+    mk('plain/dir', null);
+    mk('generated/sdk', 'file');
+    assert.deepEqual(cg.findNestedRepos(s.repo), ['generated/sdk', 'vendor/lib', 'worktrees/copy one']);
+    assert.deepEqual(cg.findNestedRepos(s.repo, new Set(['generated'])), ['vendor/lib', 'worktrees/copy one'], 'an already excluded dir is not scanned');
+    assert.deepEqual(cg.findNestedRepos(s.repo, new Set(), 2), [], 'the scan is bounded');
+    const plan = withEnv(s, () => {
+      process.env.CLAUDE_PLUGIN_OPTION_CODE_GRAPH_EXCLUDES = 'generated/sdk;Game SDK';
+      try { return cg.excludePlan(cg.repoIdentity(s.repo)); } finally { delete process.env.CLAUDE_PLUGIN_OPTION_CODE_GRAPH_EXCLUDES; }
+    });
+    assert.deepEqual(plan.user, ['generated/sdk', 'Game SDK']);
+    assert.deepEqual(plan.auto, ['vendor/lib', 'worktrees/copy one'], 'a configured dir is not listed twice');
+    assert.deepEqual(plan.patterns, ['/generated/sdk/', '/Game SDK/', '/vendor/lib/', '/worktrees/copy one/']);
+  } finally { s.fx.cleanup(); }
+});
+
+test('build passes the excludes to graphify, leaves the repo alone, and a changed list forces one fresh full build', () => {
+  const s = setup();
+  try {
+    mkdirSync(join(s.repo, 'worktrees', 'w1'), { recursive: true });
+    writeFileSync(join(s.repo, 'worktrees', 'w1', '.git'), 'gitdir: /x\n');
+    mkdirSync(join(s.repo, 'Game SDK'), { recursive: true });
+    writeFileSync(join(s.repo, 'Game SDK', 'a.h'), 'int a;');
+    const before = tree(s.repo);
+    const env = { CLAUDE_PLUGIN_OPTION_CODE_GRAPH_EXCLUDES: 'Game SDK' };
+    const excludesOf = (c) => c.args.flatMap((a, i) => (c.args[i - 1] === '--exclude' ? [a] : []));
+    assert.match(cli(s, ['build'], env).out, /build ok/);
+    assert.deepEqual(excludesOf(runs(s)[0]), ['/Game SDK/', '/worktrees/w1/']);
+    assert.deepEqual(tree(s.repo), before, 'a build writes nothing into the repo');
+    const st1 = JSON.parse(cli(s, ['status', '--json'], env).out);
+    assert.equal(st1.excludesChanged, false);
+    assert.equal(st1.reason, '');
+    // Same list: an update, with no --exclude (graphify keeps the stored list).
+    assert.match(cli(s, ['update'], env).out, /update ok/);
+    assert.equal(runs(s).at(-1).args[0], 'update');
+    assert.equal(runs(s).at(-1).args.includes('--exclude'), false);
+    // Changed list: the graph is stale for that reason, and an update becomes a fresh full build with the new list.
+    const env2 = { CLAUDE_PLUGIN_OPTION_CODE_GRAPH_EXCLUDES: '' };
+    assert.equal(JSON.parse(cli(s, ['status', '--json'], env2).out).reason, 'excludes');
+    const graph = JSON.parse(cli(s, ['status', '--json'], env2).out).graphPath;
+    writeFileSync(graph, '{"old":true}');
+    assert.match(cli(s, ['update'], env2).out, /build ok/);
+    assert.equal(runs(s).at(-1).args[0], 'extract');
+    assert.deepEqual(excludesOf(runs(s).at(-1)), ['/worktrees/w1/'], 'the nested repo stays excluded');
+    assert.equal(readFileSync(graph, 'utf8'), '{"nodes":[]}', 'the old graph was cleared first');
+    assert.deepEqual(tree(s.repo), before);
+  } finally { s.fx.cleanup(); }
+});
+
+test('graphCapBytes reads GRAPHIFY_MAX_GRAPH_BYTES the way graphify does', () => {
+  const MIB = 1024 * 1024;
+  assert.equal(cg.graphCapBytes({}), 512 * MIB);
+  assert.equal(cg.graphCapBytes({ GRAPHIFY_MAX_GRAPH_BYTES: '640mb' }), 640 * MIB);
+  assert.equal(cg.graphCapBytes({ GRAPHIFY_MAX_GRAPH_BYTES: '2GB' }), 2048 * MIB);
+  assert.equal(cg.graphCapBytes({ GRAPHIFY_MAX_GRAPH_BYTES: '12345' }), 12345);
+  for (const bad of ['', 'x', '0', '-5', '1.5GB']) assert.equal(cg.graphCapBytes({ GRAPHIFY_MAX_GRAPH_BYTES: bad }), 512 * MIB, bad);
+});
+
+test('a graph over the cap: status says so, query does not run graphify, update does not loop, new excludes rebuild', () => {
+  const s = setup();
+  try {
+    const p = seedGraph(s);
+    writeFileSync(p.graph, 'x'.repeat(5000));
+    const big = { GRAPHIFY_MAX_GRAPH_BYTES: '1000' };
+    const st = cli(s, ['status'], big);
+    assert.match(st.out, /WARNING: graph too large .*graphify refuses graphs over .*add excludes/);
+    const j = JSON.parse(cli(s, ['status', '--json'], big).out);
+    assert.equal(j.overCap, true);
+    assert.equal(j.bytes, 5000);
+    assert.match(cli(s, ['query', 'anything'], big).out, /graph too large.*add excludes/);
+    assert.match(cli(s, ['update'], big).out, /graph too large/);
+    assert.equal(runs(s).length, 0, 'neither command ran graphify');
+    assert.ok(telemetry(s).some((r) => r.action === 'query' && r.outcome === 'too-large'));
+    assert.ok(telemetry(s).some((r) => r.action === 'update' && r.outcome === 'too-large'));
+    // The same graph under a bigger cap is fine.
+    assert.equal(JSON.parse(cli(s, ['status', '--json'], { GRAPHIFY_MAX_GRAPH_BYTES: '1MB' }).out).overCap, false);
+    // Changing the excludes lets the next run rebuild.
+    assert.match(cli(s, ['update'], { ...big, CLAUDE_PLUGIN_OPTION_CODE_GRAPH_EXCLUDES: 'gen' }).out, /build ok/);
+    assert.equal(runs(s).at(-1).args[0], 'extract');
+  } finally { s.fx.cleanup(); }
 });
 

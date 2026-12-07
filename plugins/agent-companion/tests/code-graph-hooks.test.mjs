@@ -331,3 +331,39 @@ test('plugin.json declares code_graph_nudge_cap: a number, default 3, labelled a
   assert.equal(o.default, 3);
   assert.match(o.description, /starting guess, not measured/i);
 });
+
+test('a graph over graphify\'s cap: one "too large" session line, no refresh started, one nudge line per agent then silence', () => {
+  const s = setup({ GRAPHIFY_MAX_GRAPH_BYTES: '1' });
+  try {
+    seedGraph(s); // 2 bytes, over a 1-byte cap
+    const ss = sessionStart(s);
+    const lines = graphLines(ctxOf(ss));
+    assert.equal(lines.length, 1, ctxOf(ss));
+    assert.match(lines[0], /too large.*add excludes.*Do not query/);
+    assert.doesNotMatch(lines[0], /ready/);
+    assert.deepEqual(s.calls().filter((c) => c.args[0] !== '--version'), [], 'nothing is rebuilt while the excludes are unchanged');
+    assert.ok(telemetry(s).some((r) => r.action === 'session-start' && r.outcome === 'too-large'));
+
+    const first = ctxOf(pre(s, 'Grep', { pattern: 'saveSettings' }));
+    assert.match(first, /^\[code-graph\] Graph too large; add excludes/);
+    assert.doesNotMatch(first, /code-graph\.mjs" query/, 'never names the query command');
+    assert.equal(ctxOf(pre(s, 'Grep', { pattern: 'loadConfig' })), '', 'said once, then silent');
+    assert.equal(ctxOf(pre(s, 'Grep', { pattern: 'other' }, { agent_id: 'sub-1' })).startsWith('[code-graph] Graph too large'), true, 'a subagent gets its own one line');
+    assert.equal(telemetry(s).filter((r) => r.action === 'nudge' && r.outcome === 'shown').length, 0, 'no nudge toward the graph');
+  } finally { s.fx.cleanup(); }
+});
+
+test('a graph over the cap whose excludes option changed: a rebuild starts and the line does not call the graph ready', async () => {
+  const s = setup({ GRAPHIFY_MAX_GRAPH_BYTES: '1', CLAUDE_PLUGIN_OPTION_CODE_GRAPH_EXCLUDES: 'gen' });
+  try {
+    seedGraph(s);
+    const lines = graphLines(ctxOf(sessionStart(s)));
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /too large to query; a rebuild with the new excludes is running/);
+    assert.doesNotMatch(lines[0], /ready/);
+    for (let i = 0; i < 60 && !s.calls().some((c) => c.args[0] === 'extract'); i++) await new Promise((r) => setTimeout(r, 250));
+    const ex = s.calls().find((c) => c.args[0] === 'extract');
+    assert.ok(ex, 'a full build was started');
+    assert.deepEqual(ex.args.slice(ex.args.indexOf('--exclude')), ['--exclude', '/gen/']);
+  } finally { s.fx.cleanup(); }
+});
