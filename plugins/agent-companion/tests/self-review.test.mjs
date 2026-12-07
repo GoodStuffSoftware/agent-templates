@@ -865,3 +865,16 @@ test('docs/SELF-REVIEW.md stays in sync with REVIEW_INSTRUCTION (the long form t
   const doc = readFileSync(join(PLUGIN_ROOT, 'docs', 'SELF-REVIEW.md'), 'utf8').replace(/\r\n/g, '\n');
   assert.ok(doc.includes(REVIEW_INSTRUCTION), 'edit the doc and REVIEW_INSTRUCTION together');
 });
+
+test('self_review_parity=false drops the appended protocol suffix; true or unset keeps it', () => {
+  const brief = 'TYPE: bounded-feature\nadd the flag';
+  const rung = 'agent-companion:ac-sonnet-medium';
+  for (const [label, env, injected] of [['unset', {}, true], ['true', { CLAUDE_PLUGIN_OPTION_SELF_REVIEW_PARITY: 'true' }, true], ['false', { CLAUDE_PLUGIN_OPTION_SELF_REVIEW_PARITY: 'false' }, false]]) {
+    const h = harness(env);
+    try {
+      const r = h.lead(bg({ subagent_type: rung, prompt: brief }));
+      assert.equal(r.row.self_review_injected, injected, label);
+      assert.equal(/Self-review before you return/.test(r.prompt || ''), injected, label);
+    } finally { h.cleanup(); }
+  }
+});

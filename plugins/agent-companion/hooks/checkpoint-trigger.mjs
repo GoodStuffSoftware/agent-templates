@@ -12,7 +12,7 @@
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { readStdin, opt, passthrough, sessionIsSubagent } from './lib/context.mjs';
+import { readStdin, opt, passthrough, sessionIsSubagent, appendLog } from './lib/context.mjs';
 import { parseTrigger, readMarker, markerPath, autoPrecompact, writeLastCompact } from '../scripts/lib/checkpoint.mjs';
 
 const REINJECT_DEFAULT = 3000;
@@ -105,7 +105,13 @@ function onCompact(p) {
       if (tail) lines.push(`--- ${short(m.files[0])} (${/SESSION-STATE.md$/i.test(String(m.files[0])) ? 'SESSION-STATE' : 'record'}, last ${tail.length} chars) ---`, tail);
     }
   } catch { /* pointers only */ }
-  emit('SessionStart', lines.join('\n'));
+  const injected = lines.join('\n');
+  try {
+    appendLog('checkpoint.jsonl', {
+      at: new Date().toISOString(), session_id: sid, marker: markerPath(sid), injected_chars: injected.length, files: m.files.length,
+    });
+  } catch { /* telemetry never changes the hook */ }
+  emit('SessionStart', injected);
 }
 
 try {

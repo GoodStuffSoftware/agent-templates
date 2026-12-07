@@ -127,6 +127,36 @@ test('window-check: Edit judges new_string, reads the file for child_process', (
   } finally { fx.cleanup(); }
 });
 
+test('window-check: status-checks.jsonl rows on the firing path only (shown, then resolved once)', () => {
+  const fx = makeFixture();
+  try {
+    const mod = 'node:child_process';
+    const bad = `import { spawn } from '${mod}';\nspawn('node', ['a.js']);\n`;
+    const good = `import { spawn } from '${mod}';\nspawn('node', ['a.js'], { windowsHide: true });\n`;
+    const rows = () => { const f = join(fx.stateDir, 'telemetry', 'status-checks.jsonl'); return existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []; };
+    const w = (sid, file, content) => runHook('hooks/window-check.mjs', { session_id: sid, tool_name: 'Write', tool_input: { file_path: file, content } });
+    quiet(w('sc1', 'C:/fake/ok.mjs', good));
+    assert.equal(rows().length, 0, 'a passing check with nothing flagged writes no row');
+    assert.equal(note(w('sc1', 'C:/fake/a.mjs', bad)), WINDOW_NOTE);
+    quiet(w('sc1', 'C:/fake/a.mjs', bad));
+    let r = rows();
+    assert.equal(r.length, 1, 'a repeat flag (no note shown) writes no row');
+    assert.deepEqual([r[0].check, r[0].shown, r[0].resolved, r[0].session_id], ['window', true, false, 'sc1']);
+    assert.match(r[0].path_hash, /^[0-9a-f]{16}$/);
+    assert.ok(r[0].at);
+    quiet(w('sc2', 'C:/fake/a.mjs', good));
+    assert.equal(rows().length, 1, 'a pass in another session does not resolve');
+    quiet(w('sc1', 'C:/fake/a.mjs', good));
+    r = rows();
+    assert.equal(r.length, 2);
+    assert.deepEqual([r[1].shown, r[1].resolved, r[1].path_hash], [false, true, r[0].path_hash]);
+    quiet(w('sc1', 'C:/fake/a.mjs', good));
+    assert.equal(rows().length, 2, 'resolved once');
+    quiet(runHook('hooks/window-check.mjs', { session_id: 'sc3', tool_name: 'Write', tool_input: { file_path: 'C:/fake/b.mjs', content: bad } }, OFF('WINDOW_CHECK')));
+    assert.equal(rows().length, 2, 'option off: no row');
+  } finally { fx.cleanup(); }
+});
+
 // ---- F13 ----
 test('chip-check: spawn_task under any server prefix, lead only, once per session', () => {
   const fx = makeFixture();
