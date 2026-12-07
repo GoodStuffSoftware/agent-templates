@@ -60,3 +60,27 @@ denied turns while saving nothing. Without a record we cannot tell.
 - Costs are priced in Sonnet-equivalent units from the transcripts; the ledger states shares of total usage, not money.
 - The read-budget saving is estimated from its denial rows in `read-dedupe.jsonl` (reason `budget`); it has no stream of
   its own.
+
+## Addendum 2026-12-07 (0.35.0): a metric for every feature
+
+Rulings by the operator, 2026-12-07: token features are proven only by a net-saving lower bound above 0 or a
+holdout-measured outcome; a feature's own firings are activity; safety features may use incidents prevented and are
+never held out. The registry gains three fields so each feature can state a metric.
+
+1. **E1, `benefit.source` = `{ file, where }`.** A safety feature's benefit is a count of rows in a named telemetry file
+   that match a filter, not only denials. Same Poisson lower bound as before; one event already gives a bound above 0.
+2. **E2, `holdout.outcome` = `{ counter, unitsPer }`.** A holdout compares a per-session counter between the held-out and
+   control arms. `unitsPer` converts the difference into units, reported as a share of usage. The status rule is
+   unchanged (30 treated sessions, 90% interval). Counters: `git_state_calls`, `noop_wakes`, `post_compact_rereads`,
+   `memory_file_reads`, `dialog_queue_minutes`, `review_fix`, `redo_followons`.
+3. **`proposed`** = `deprecate` or `merge:<id>`. Report-only: the ledger prints it and changes nothing. Removing or
+   merging a feature needs the maintainer.
+4. **Reclassifications.** Safety (never held out): `artifact_watch`, `ladder_check`, `resource_gate`, `routine_pins`,
+   `self_update`, and a new `window_check` split out of `status_checks`. Infrastructure (no prompt text, excluded from the
+   deprecation rule): `daily_ops`, `memory_vault`. `telemetry` stays infrastructure.
+5. **Holdout defaults.** `holdout_rate` rises from 0.05 to 0.10, so a session has at least one of 17 features off about
+   83% of the time (58% at 0.05, which would double the time to a result). `holdout_features` lists every feature that
+   declares a holdout. The rate is a shipped default and is logged in the decision register.
+6. **Estimators and telemetry.** New estimators and the rows that feed them are listed per feature in
+   [TOKEN-SAVINGS.md](../../plugins/agent-companion/docs/TOKEN-SAVINGS.md); row formats are in
+   [TELEMETRY.md](../../plugins/agent-companion/docs/TELEMETRY.md).

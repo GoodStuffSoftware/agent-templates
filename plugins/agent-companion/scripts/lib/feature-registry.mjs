@@ -1,27 +1,45 @@
-// Feature registry (0.34.0). One entry per feature: the options it owns, the hook scripts it runs, how its own cost is
-// counted and what observable outcome pays for it. Operator rule (2026-12-07): every feature must have measurable
-// savings or benefits; a feature that no longer shows either is deprecated (ADR 0010).
+// Feature registry (0.34.0, metric specs 0.35.0). One entry per feature: the options it owns, the hook scripts it runs, how
+// its own cost is counted and what observable outcome pays for it. Operator rule (2026-12-07): every feature must have
+// measurable savings or benefits; a feature that no longer shows either is deprecated (ADR 0010).
 //
 // Entry fields
 //   id        stable feature id
-//   class     'token' (saves tokens/usage) or 'safety' (blocks a dangerous action)
+//   class     'token' (saves tokens/usage) or 'safety' (blocks or repairs a dangerous or silent failure; never held out)
 //   options   option ids from the plugin manifest; an entry ending in '*' is a prefix glob. An option matches
 //             exactly one entry (tests/feature-registry.test.mjs).
 //   hooks     hook script file names (hooks/*.mjs) the feature runs; a script belongs to exactly one entry.
 //   guards    guard names this feature writes to telemetry/denials.jsonl
 //   cost      'inject' (text it puts in a context), 'deny' (turns spent re-sending after a block), 'inject+deny' or 'none'
-//   saving    { metric, method } | null: method 'estimator' (a priced model), 'holdout' (control sessions, leg 2) or 'none'
-//   benefit   { metric, method:'observed' } | null: a count of outcomes (blocked actions), never tokens.
-//             context_handoffs: true also counts the handoff notices in telemetry/subagent-context.jsonl (kind 'size'), once per notice.
+//   saving    { metric, method, estimator? } | null: method 'estimator' (a priced model; `estimator` names the module id,
+//             always the feature id; the module exports savingEventsExtra), 'holdout' (control sessions) or 'none'
+//   benefit   { metric, method:'observed', source?, context_handoffs? } | null: a count of outcomes, never tokens.
+//             source { file, where }: count the rows of a telemetry file (telemetry-relative path) that the filter named
+//             by `where` accepts (BENEFIT_FILTER_KEYS, implemented by the ledger estimator module).
+//             context_handoffs: true also counts the handoff notices in telemetry/subagent-context.jsonl (kind 'size').
 //   infrastructure  true: telemetry only. Allowed only when the entry injects no text into any prompt.
-//   holdout   { mode: 'off' | 'step' }: the feature may be held out (hooks/lib/holdout.mjs). Token, non-infrastructure entries only;
-//             'step' lowers a guard one level from its effective value (block to warn, warn to off), so the held-out value differs from the base. Absent where the holdout mode is not obvious.
+//   holdout   { mode: 'off' | 'step', outcome?: { counter, unitsPer } }: the feature may be held out (hooks/lib/holdout.mjs).
+//             Token, non-infrastructure entries only. mode is the value the owned option (the option named like the
+//             feature) takes in the held-out arm; it must differ from that option's default. 'step' lowers a guard one level
+//             from its effective value (block to warn, warn to off). outcome.counter is one of OUTCOME_NAMES (a per-session
+//             counter compared between arms); unitsPer is the fallback usage units one event is worth.
+//   proposed  'deprecate' | 'merge:<feature id>': the maintainer's proposal after the 0.35.0 metric review; the ledger
+//             prints it, nothing is removed until the maintainer decides (ADR 0010).
 // Every entry has a saving or a benefit (a saving of method 'none' is the explicit "no metric yet" mark).
 
-const est = (metric) => ({ metric, method: 'estimator' });
+// Filter keys a benefit.source.where may name (implemented as BENEFIT_FILTERS by the ledger estimator module).
+export const BENEFIT_FILTER_KEYS = ['artifact_watch_repaired', 'ladder_caught', 'resource_gate_serialized', 'routine_pin_denied', 'self_update_recovered', 'window_check_resolved'];
+
+// Per-session counters a holdout outcome may compare (the ledger outcome module computes them; 'corrections' is the
+// existing holdout outcome).
+export const OUTCOME_NAMES = ['git_state_calls', 'noop_wakes', 'post_compact_rereads', 'memory_file_reads', 'dialog_queue_minutes', 'review_fix', 'redo_followons', 'corrections'];
+
+const est = (metric, estimator) => ({ metric, method: 'estimator', ...(estimator ? { estimator } : {}) });
 const hold = (metric) => ({ metric, method: 'holdout' });
 const none = (metric) => ({ metric: metric || 'no metric defined yet', method: 'none' });
 const obs = (metric) => ({ metric, method: 'observed' });
+const src = (metric, file, where) => ({ ...obs(metric), source: { file, where } });
+// holdout with a per-session outcome counter; unitsPer = fallback usage units per event (see each entry's comment).
+const ho = (mode, counter, unitsPer) => ({ mode, outcome: { counter, unitsPer } });
 
 const T = 'token';
 const S = 'safety';
@@ -34,17 +52,24 @@ export const REGISTRY = [
     cost: 'inject', saving: hold('rework avoided by rules that fire'), benefit: null },
   { id: 'brevity', class: T, holdout: { mode: 'off' }, options: ['brevity*'], hooks: ['subagent-brevity.mjs'], guards: [],
     cost: 'inject', saving: hold('worker report length'), benefit: null },
-  { id: 'self_review_parity', class: T, options: [], hooks: [], guards: [], cost: 'inject', saving: none('review rounds avoided'), benefit: null },
+  // Held out with option self_review_parity (boolean, default true; added to the manifest by the switches leg).
+  // unitsPer 1.0: one review FIX round (a reviewer pass plus a fix pass) is roughly one 1.14 u cache rebuild at 200K opus;
+  // conservative estimate, no measured figure.
+  { id: 'self_review_parity', class: T, holdout: ho('off', 'review_fix', 1.0), options: ['self_review_parity'], hooks: [], guards: [], cost: 'inject',
+    saving: hold('review FIX rate and post-pass defects per writer, held-out vs control'), benefit: null },
+  // No holdout yet: the option named like the feature (memory_brief) defaults to false, so mode 'off' would equal the default
+  // (a no-op). Intended outcome: counter memory_file_reads, held out on the spawn pointer.
   { id: 'memory_brief', class: T, options: ['memory_brief*', 'memory_search*'], hooks: [], guards: [], cost: 'inject',
-    saving: none('searches avoided by the brief'), benefit: null },
+    saving: hold('worker Read calls of memory files and worker usage per spawn, held-out vs control'), benefit: null },
   { id: 'memory_budget', class: T, options: ['memory_budget*'], hooks: ['memory-budget.mjs'], guards: [], cost: 'inject',
-    saving: none('memory file growth avoided'), benefit: null },
-  { id: 'git_brief', class: T, holdout: { mode: 'off' }, options: ['git_brief'], hooks: ['git-brief.mjs'], guards: [], cost: 'inject',
-    saving: none('read-only git calls avoided'), benefit: null },
+    saving: none('memory file growth avoided'), benefit: null, proposed: 'deprecate' },
+  // unitsPer 0.077: the 10-16 measured units of one gh poll result, used as the stand-in for one git-state call result.
+  { id: 'git_brief', class: T, holdout: ho('off', 'git_state_calls', 0.077), options: ['git_brief'], hooks: ['git-brief.mjs'], guards: [], cost: 'inject',
+    saving: hold('git-state Bash calls per session, held-out vs control'), benefit: null },
   { id: 'subagent_handoff_limits', class: T, options: ['subagent_*'], hooks: ['subagent-context.mjs'], guards: ['handoff-hard-limit'],
     cost: 'inject+deny', saving: none('context growth of workers capped'), benefit: { ...obs('context handoffs (workers told to hand off before overflow) and workers stopped at the hard limit'), context_handoffs: true } },
   { id: 'runaway', class: T, options: ['runaway_*', 'session_budget_units'], hooks: ['runaway-check.mjs', 'runaway-notice.mjs'], guards: [],
-    cost: 'inject', saving: none('runaway sessions stopped'), benefit: null },
+    cost: 'inject', saving: none('runaway sessions stopped'), benefit: null, proposed: 'merge:plan_allowance' },
   { id: 'step_budget', class: T, options: ['step_budget*'], hooks: [], guards: ['step-budget'], cost: 'inject+deny',
     saving: none('worker steps capped'), benefit: obs('workers stopped at the step budget') },
   { id: 'spawn_guard', class: T, options: ['spawn_telemetry', 'premium_*', 'type_line_required', 'project_*', 'opus_writer_policy', 'routing_profile'],
@@ -52,52 +77,71 @@ export const REGISTRY = [
     cost: 'inject+deny', saving: none('premium spawns avoided'), benefit: obs('spawns corrected or refused') },
   { id: 'fit_guard', class: T, options: ['fit_*', 'inherit_guard', 'warrant_required', 'effort_fit_policy', 'haiku_fit_leak_min_count', 'lookup_role_policy', 'role_line_nudge', 'type_line_nudge', 'lead_effort_*', 'foreground_guard', 'isolation_demotion_notice', 'shared_tree_notice'],
     hooks: [], guards: ['fit', 'inherit', 'warrant'], cost: 'deny', saving: est('worker spend avoided by a cheaper tier'), benefit: null },
-  { id: 'namegate', class: T, options: ['namegate*'], hooks: [], guards: [], cost: 'inject', saving: none('name collisions avoided'), benefit: null },
+  { id: 'namegate', class: T, options: ['namegate*'], hooks: [], guards: [], cost: 'inject',
+    saving: est('autofilled workers later addressed by name x median fresh-spawn startup units', 'namegate'), benefit: null },
   { id: 'resume_guard', class: T, options: ['resume_guard*'], hooks: ['resume-guard.mjs'], guards: [], cost: 'inject',
-    saving: none('cold resumes avoided'), benefit: null },
+    saving: none('cold resumes avoided'), benefit: null, proposed: 'deprecate' },
+  // Holdout later (the lead decides); the estimator measures from transcripts meanwhile.
   { id: 'keep_warm', class: T, options: ['keep_warm*'], hooks: ['advisory-b.mjs'], guards: [], cost: 'inject',
-    saving: none('cache rebuilds avoided'), benefit: null },
-  { id: 'checkpoint', class: T, options: ['checkpoint*'], hooks: ['checkpoint-trigger.mjs'], guards: [], cost: 'inject',
-    saving: none('state lost at compaction avoided'), benefit: null },
+    saving: est('bridged idle gaps (ping, then a cache-read turn) x (rebuild units - ping units)', 'keep_warm'), benefit: null },
+  // unitsPer 0.13: one extra Read result in a post-compaction context is about one cache-read turn (the 0.13 u keep-warm
+  // ping figure at 200K opus); conservative stand-in, replaced by the measured mean Read result when the scan has it.
+  { id: 'checkpoint', class: T, holdout: ho('off', 'post_compact_rereads', 0.13), options: ['checkpoint*'], hooks: ['checkpoint-trigger.mjs'], guards: [], cost: 'inject',
+    saving: hold('post-compaction re-reads of already-read files per compaction, held-out vs control'), benefit: null },
   { id: 'compact_floor', class: T, options: ['main_compact_floor_tokens', 'compact_window_drift_pct'], hooks: ['compact-floor.mjs'], guards: [],
-    cost: 'inject', saving: none('early compactions avoided'), benefit: null },
+    cost: 'inject', saving: none('early compactions avoided'), benefit: null, proposed: 'deprecate' },
   { id: 'scope_tripwire', class: T, options: ['scope_tripwire*'], hooks: ['scope-tripwire.mjs'], guards: ['scope-tripwire'], cost: 'inject+deny',
     saving: none('scope growth avoided'), benefit: obs('scope overruns stopped') },
-  { id: 'redo_alert', class: T, options: ['redo_alert'], hooks: [], guards: ['redo-alert'], cost: 'inject',
-    saving: none('repeat spawns avoided'), benefit: null },
-  { id: 'struggle_detector', class: T, holdout: { mode: 'off' }, options: ['struggle_detector'], hooks: ['struggle-detector.mjs'], guards: [], cost: 'inject',
-    saving: none('stuck loops cut short'), benefit: null },
-  { id: 'knowledge_check', class: T, holdout: { mode: 'off' }, options: ['knowledge_check*'], hooks: [], guards: [], cost: 'inject',
-    saving: none('stale-knowledge errors avoided'), benefit: null },
-  { id: 'knowledge_capture', class: T, options: ['knowledge_capture', 'knowledge_actions'], hooks: ['knowledge-capture.mjs'], guards: [], cost: 'inject',
-    saving: none('repeat mistakes avoided'), benefit: null },
-  { id: 'question_dialog', class: T, options: ['question_dialog'], hooks: ['question-dialog.mjs'], guards: [], cost: 'inject',
-    saving: none('operator wait avoided'), benefit: null },
+  // unitsPer 1.0: one follow-on spawn of a redo is at least a startup plus a few turns (one 1.14 u rebuild at 200K opus);
+  // conservative estimate, replaced by the median units of such a spawn from the scan when available.
+  { id: 'redo_alert', class: T, holdout: ho('off', 'redo_followons', 1.0), options: ['redo_alert'], hooks: [], guards: ['redo-alert'], cost: 'inject',
+    saving: hold('further same-TYPE spawns after the alert point, held-out vs control'), benefit: null },
+  // unitsPer 0.5: one operator correction costs about four cache-read turns of rework (4 x 0.13 u); conservative estimate.
+  { id: 'struggle_detector', class: T, holdout: ho('off', 'corrections', 0.5), options: ['struggle_detector'], hooks: ['struggle-detector.mjs'], guards: [], cost: 'inject',
+    saving: hold('flagged prompts after a fire and operator corrections per session, held-out vs control'), benefit: null },
+  // unitsPer 1.0: one review blocker or partial costs a fix round (see self_review_parity); conservative estimate.
+  { id: 'knowledge_check', class: T, holdout: ho('off', 'review_fix', 1.0), options: ['knowledge_check*'], hooks: [], guards: [], cost: 'inject',
+    saving: hold('review blockers and partials per builder worker, held-out vs control'), benefit: null },
+  { id: 'knowledge_capture', class: T, holdout: ho('off', 'corrections', 0.5), options: ['knowledge_capture', 'knowledge_actions'], hooks: ['knowledge-capture.mjs'], guards: [], cost: 'inject',
+    saving: hold('operator corrections per 100 prompts, held-out vs control'), benefit: null },
+  // unitsPer 0.01 per minute of queued-message wait: a placeholder (waiting costs no tokens); the reported outcome is the
+  // minutes themselves, the usage figure comes from the usage difference.
+  { id: 'question_dialog', class: T, holdout: ho('off', 'dialog_queue_minutes', 0.01), options: ['question_dialog'], hooks: ['question-dialog.mjs'], guards: [], cost: 'inject',
+    saving: hold('queued-message wait minutes per session, held-out vs control'), benefit: null },
+  // Holdout later (step); the estimator measures from the message log meanwhile.
   { id: 'coordinator_gate', class: T, options: ['coordinator_message_gate', 'peer_message_warning', 'known_peers'], hooks: ['coordinator-gate.mjs'], guards: [],
-    cost: 'inject', saving: none('wake-ups avoided'), benefit: null },
+    cost: 'inject', saving: est('final denies x median coordinator wake-up units', 'coordinator_gate'), benefit: null },
   { id: 'review_guards', class: T, options: ['review_*'], hooks: ['review-verdict.mjs'], guards: ['review-round', 'review-recursion'], cost: 'deny',
     saving: none('review rounds capped'), benefit: obs('review loops stopped') },
 
   // --- Output kept out of the context ----------------------------------------------------------------------------
   { id: 'worker_wait', class: T, options: ['worker_wait*'], hooks: [], guards: ['worker-wait'], cost: 'inject+deny',
     saving: est('worker calls avoided by background waits'), benefit: null },
-  { id: 'poll_guard', class: T, options: ['poll_guard*', 'wait_loop_cap_minutes'], hooks: ['poll-guard.mjs'], guards: ['poll-guard'], cost: 'inject',
-    saving: none('poll calls avoided'), benefit: null },
-  { id: 'pr_wait', class: T, options: ['pr_wait', 'ci_status_signal'], hooks: [], guards: [], cost: 'none', saving: none('poll calls avoided'), benefit: null },
+  // unitsPer 0.13: one no-op wake is one cache-read turn (the 0.13 u keep-warm ping figure at 200K opus).
+  { id: 'poll_guard', class: T, holdout: ho('off', 'noop_wakes', 0.13), options: ['poll_guard*', 'wait_loop_cap_minutes'], hooks: ['poll-guard.mjs'], guards: ['poll-guard'], cost: 'inject',
+    saving: hold('no-op wakes (ScheduleWakeup, Monitor) per session, held-out vs control'), benefit: null },
+  { id: 'pr_wait', class: T, options: ['pr_wait', 'ci_status_signal'], hooks: [], guards: [], cost: 'none',
+    saving: est('polls avoided per PR wait x mean units of a gh check result', 'pr_wait'), benefit: null },
   { id: 'bash_tail', class: T, options: ['bash_tail*', 'bash_exit_telemetry', 'diff_cap', 'max_wrapped_command_chars'], hooks: ['bash-tail.mjs', 'bash-exit.mjs'], guards: [],
     cost: 'inject', saving: est('output chars kept out of context'), benefit: null },
-  { id: 'read_cap', class: T, options: ['read_cap*'], hooks: ['read-cap.mjs'], guards: [], cost: 'inject', saving: none('read size capped'), benefit: null },
+  { id: 'read_cap', class: T, options: ['read_cap*'], hooks: ['read-cap.mjs'], guards: [], cost: 'inject',
+    saving: est('lines kept out by capped reads minus later re-reads beyond the cap', 'read_cap'), benefit: null },
   { id: 'read_dedupe', class: T, options: ['read_dedupe'], hooks: ['read-dedupe.mjs'], guards: [], cost: 'inject+deny',
     saving: est('repeat read chars avoided'), benefit: null },
   { id: 'read_budget', class: T, options: ['read_budget*'], hooks: ['bash-read.mjs'], guards: [], cost: 'inject+deny',
     saving: est('read lines refused at the per-file budget'), benefit: null },
   { id: 'code_graph', class: T, options: ['code_graph*'], hooks: [], guards: [], cost: 'inject', saving: hold('search calls avoided'), benefit: null },
-  { id: 'resource_gate', class: T, options: ['resource_gate*', 'worktree_remove_safe', 'node_switch_command', 'cloud_test_hint_min', 'shared_resources_line', 'reap_*', 'stuck_holder_policy', 'live_capacity'],
-    hooks: [], guards: [], cost: 'inject', saving: none('contention retries avoided'), benefit: null },
+  // Safety: machine contention (out-of-memory and stalled runs); the benefit is heavy runs that waited for another one.
+  { id: 'resource_gate', class: S, options: ['resource_gate*', 'worktree_remove_safe', 'node_switch_command', 'cloud_test_hint_min', 'shared_resources_line', 'reap_*', 'stuck_holder_policy', 'live_capacity'],
+    hooks: [], guards: [], cost: 'inject', saving: null,
+    benefit: src('heavy runs serialized behind another heavy run', 'telemetry/resource-gate.jsonl', 'resource_gate_serialized') },
   { id: 'capacity_probe', class: T, options: ['capacity_*', 'interrupted_worker_notice'], hooks: ['capacity-probe.mjs'], guards: [], cost: 'inject',
-    saving: none('overload avoided'), benefit: null },
-  { id: 'ladder_check', class: T, options: ['ladder_check'], hooks: ['ladder-check.mjs'], guards: [], cost: 'inject', saving: none('ladder drift caught'), benefit: null },
-  { id: 'scout_surface', class: T, options: ['scout_*'], hooks: ['scout-surface.mjs'], guards: [], cost: 'inject', saving: none('findings surfaced'), benefit: null },
+    saving: none('overload avoided'), benefit: null, proposed: 'merge:resource_gate' },
+  // Safety: a broken or stale ladder is a failure.
+  { id: 'ladder_check', class: S, options: ['ladder_check'], hooks: ['ladder-check.mjs'], guards: [], cost: 'inject', saving: null,
+    benefit: src('broken, missing or stale-copy ladders caught', 'telemetry/ladder-check.jsonl', 'ladder_caught') },
+  { id: 'scout_surface', class: T, options: ['scout_*'], hooks: ['scout-surface.mjs'], guards: [], cost: 'inject', saving: none('findings surfaced'), benefit: null,
+    proposed: 'merge:session_signals' },
 
   // --- Safety: incidents prevented, never tokens -----------------------------------------------------------------
   { id: 'python_stdin_guard', class: S, options: ['python_stdin_guard'], hooks: [], guards: ['python-stdin'], cost: 'deny', saving: null, benefit: obs('blocked python-from-stdin runs') },
@@ -116,23 +160,39 @@ export const REGISTRY = [
   { id: 'feature_ledger', class: T, options: ['feature_ledger'], hooks: [], guards: [], cost: 'none', infrastructure: true, saving: none('measurement for the other features'), benefit: null },
 
   // --- Tooling and reports (no prompt text beyond a short notice) -----------------------------------------------
-  { id: 'self_update', class: T, options: ['version_notice'], hooks: ['self-update.mjs'], guards: [], cost: 'inject', saving: none('stale installs avoided'), benefit: null },
+  // Safety: a stale plugin copy runs the wrong rules for days; the benefit is flagged stale sessions that then ran the installed version.
+  { id: 'self_update', class: S, options: ['version_notice'], hooks: ['self-update.mjs'], guards: [], cost: 'inject', saving: null,
+    benefit: src('stale-copy sessions flagged that then ran the installed version', 'telemetry/self-update.jsonl', 'self_update_recovered') },
+  // Holdout later: the option named like the feature (session_signals) does not exist in the manifest, so no holdout is
+  // assignable. Intended outcome: counter corrections (operator corrections per session).
   { id: 'session_signals', class: T, options: ['coverage_partial_ratio', 'cache_advisor_max_ms', 'live_sessions', 'related_repos', 'overdue_worker_*'], hooks: ['session-delta.mjs'], guards: [],
-    cost: 'inject', saving: none('stale-state surprises avoided'), benefit: null },
-  { id: 'routine_pins', class: T, options: ['routine_*', 'scheduled_task_worktree_guard', 'pinned_model_check'], hooks: ['cloud-routine-pin.mjs', 'routine-pin-check.mjs', 'routine-placement.mjs'], guards: [],
-    cost: 'inject', saving: none('routine drift avoided'), benefit: null },
-  { id: 'artifact_watch', class: T, options: ['artifact_watch_alerts'], hooks: ['artifact-watch.mjs', 'artifact-watch-start.mjs'], guards: [], cost: 'inject',
-    saving: none('stale artifacts caught'), benefit: null },
-  { id: 'mcp_failure', class: T, options: ['mcp_failure*'], hooks: ['mcp-failure.mjs'], guards: [], cost: 'inject', saving: none('reconnect detours avoided'), benefit: null },
-  { id: 'project_tier', class: T, options: [], hooks: ['project-tier.mjs'], guards: [], cost: 'inject', saving: none('review tier set once'), benefit: null },
-  { id: 'status_checks', class: T, options: ['window_check', 'chip_check', 'publish_check'], hooks: ['window-check.mjs', 'chip-check.mjs', 'publish-check.mjs'], guards: [], cost: 'inject',
-    saving: none('stale status surprises avoided'), benefit: null },
+    cost: 'inject', saving: hold('operator corrections per session and directive re-types, held-out vs control'), benefit: null },
+  // Safety: the benefit is unpinned routine creates and updates that were denied.
+  { id: 'routine_pins', class: S, options: ['routine_*', 'scheduled_task_worktree_guard', 'pinned_model_check'], hooks: ['cloud-routine-pin.mjs', 'routine-pin-check.mjs', 'routine-placement.mjs'], guards: [],
+    cost: 'inject', saving: null, benefit: src('unpinned routine creates and updates denied', 'telemetry/denials.jsonl', 'routine_pin_denied') },
+  // Safety: 9 watches once failed silently for 13 hours; the benefit is failed watches surfaced and later relisted connected.
+  { id: 'artifact_watch', class: S, options: ['artifact_watch_alerts'], hooks: ['artifact-watch.mjs', 'artifact-watch-start.mjs'], guards: [], cost: 'inject', saving: null,
+    benefit: src('failed artifact watches surfaced and later repaired', 'telemetry/artifact-watch.jsonl', 'artifact_watch_repaired') },
+  { id: 'mcp_failure', class: T, options: ['mcp_failure*'], hooks: ['mcp-failure.mjs'], guards: [], cost: 'inject', saving: none('reconnect detours avoided'), benefit: null, proposed: 'deprecate' },
+  { id: 'project_tier', class: T, options: [], hooks: ['project-tier.mjs'], guards: [], cost: 'inject',
+    saving: est('low-risk writers that skipped a reviewer x median review units at that risk', 'project_tier'), benefit: null },
+  // window_check was split out of status_checks (2026-12-07): the operator's hard rule is that nothing may open a window.
+  { id: 'window_check', class: S, options: ['window_check'], hooks: ['window-check.mjs'], guards: [], cost: 'inject', saving: null,
+    benefit: src('window-opening notes followed by a windowsHide fix to the same file', 'telemetry/status-checks.jsonl', 'window_check_resolved') },
+  { id: 'status_checks', class: T, options: ['chip_check', 'publish_check'], hooks: ['chip-check.mjs', 'publish-check.mjs'], guards: [], cost: 'inject',
+    saving: none('stale status surprises avoided'), benefit: null, proposed: 'deprecate' },
   { id: 'publication_leak', class: S, options: ['publication_leak*'], hooks: [], guards: [], cost: 'none', saving: null, benefit: obs('leaks found by the sweep') },
+  // No holdout yet: the intended outcome (allowance overrun per budgeted worker) has no counter in OUTCOME_NAMES.
   { id: 'plan_allowance', class: T, options: ['plan_allowance', 'allowance_notice_pct', 'weekly_limit_units', 'claude_accounts', 'daily_pace_target_pct', 'usage_analysis*'],
-    hooks: ['plan-meter-sample.mjs'], guards: [], cost: 'inject', saving: none('overspend warned'), benefit: null },
-  { id: 'api_budget', class: T, options: ['api_*'], hooks: [], guards: [], cost: 'none', saving: none('API spend kept inside the budget'), benefit: null },
-  { id: 'memory_vault', class: T, options: ['memory_vault', 'memory_doctor', 'memory_archive_prefixes'], hooks: [], guards: [], cost: 'none', saving: none('memory kept lean'), benefit: null },
-  { id: 'daily_ops', class: T, options: ['daily_checkup', 'decision_register'], hooks: [], guards: [], cost: 'none', saving: none('decisions recorded'), benefit: null },
+    hooks: ['plan-meter-sample.mjs'], guards: [], cost: 'inject', saving: hold('allowance overrun per budgeted worker, held-out vs control'), benefit: null },
+  { id: 'api_budget', class: T, options: ['api_*'], hooks: [], guards: [], cost: 'none',
+    saving: est('plan units displaced by API-routed reviews (plan-equivalent units of the same risk tier)', 'api_budget'), benefit: null },
+  // Infrastructure: a backup; injects nothing.
+  { id: 'memory_vault', class: T, options: ['memory_vault', 'memory_doctor', 'memory_archive_prefixes'], hooks: [], guards: [], cost: 'none', infrastructure: true,
+    saving: none('memory kept lean'), benefit: null },
+  // Infrastructure: maintainer reports; no prompt text.
+  { id: 'daily_ops', class: T, options: ['daily_checkup', 'decision_register'], hooks: [], guards: [], cost: 'none', infrastructure: true,
+    saving: none('decisions recorded'), benefit: null },
 ];
 
 const globRe = (p) => new RegExp('^' + p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
@@ -151,11 +211,17 @@ export function entryById(id, registry = REGISTRY) {
   return registry.find((e) => e.id === id) || null;
 }
 
+const OFF_LIKE = /^(off|false|0|no|none|disabled)$/i;
+
 // A registry whose shape breaks the rules above: returns a list of problem strings (empty = valid).
-export function registryProblems(registry = REGISTRY) {
+// opts.defaults (optional): Map or object of option id -> declared default; when given, a holdout whose owned option (the
+// option named like the feature) has a default equal to the held-out mode is reported (a holdout equal to the default is a no-op).
+export function registryProblems(registry = REGISTRY, opts = {}) {
   const out = [];
   const seen = new Set();
   const guards = new Map();
+  const ids = new Set(registry.map((e) => e.id));
+  const defaults = opts.defaults instanceof Map ? opts.defaults : new Map(Object.entries(opts.defaults || {}));
   for (const e of registry) {
     if (seen.has(e.id)) out.push(`duplicate id ${e.id}`);
     seen.add(e.id);
@@ -163,12 +229,33 @@ export function registryProblems(registry = REGISTRY) {
     if (!['inject', 'deny', 'inject+deny', 'none'].includes(e.cost)) out.push(`${e.id}: bad cost kind`);
     if (!e.saving && !e.benefit) out.push(`${e.id}: needs a saving or a benefit`);
     if (e.saving && !['estimator', 'holdout', 'none'].includes(e.saving.method)) out.push(`${e.id}: bad saving method`);
+    if (e.saving && e.saving.estimator !== undefined && (e.saving.method !== 'estimator' || e.saving.estimator !== e.id)) out.push(`${e.id}: estimator id must equal the feature id`);
     if (e.benefit && e.benefit.method !== 'observed') out.push(`${e.id}: benefit method must be observed`);
+    if (e.benefit && e.benefit.source !== undefined) {
+      const s = e.benefit.source;
+      if (!s || typeof s !== 'object' || typeof s.file !== 'string' || !/^telemetry\/[A-Za-z0-9._-]+\.jsonl$/.test(s.file) || typeof s.where !== 'string') out.push(`${e.id}: benefit.source must be { file: 'telemetry/<name>.jsonl', where }`);
+      else if (!BENEFIT_FILTER_KEYS.includes(s.where)) out.push(`${e.id}: benefit.source.where ${s.where} is not a filter key`);
+    }
     if (e.class === 'safety' && (e.saving || !e.benefit)) out.push(`${e.id}: safety is measured by incidents prevented only`);
     if (e.infrastructure && e.cost.startsWith('inject')) out.push(`${e.id}: infrastructure may not inject text`);
+    if (e.proposed !== undefined) {
+      const m = typeof e.proposed === 'string' ? /^(deprecate|merge:([a-z_]+))$/.exec(e.proposed) : null;
+      if (!m) out.push(`${e.id}: proposed must be deprecate or merge:<feature id>`);
+      else if (m[2] && (m[2] === e.id || !ids.has(m[2]))) out.push(`${e.id}: proposed merge target ${m[2]} is not another feature`);
+    }
     if (e.holdout) {
-      if (e.class !== 'token' || e.infrastructure) out.push(`${e.id}: only a token, non-infrastructure feature may carry a holdout`);
+      if (e.class !== 'token' || e.infrastructure) out.push(`${e.id}: only a token, non-infrastructure feature may carry a holdout${e.class === 'safety' ? ' (a safety entry carries no holdout)' : ''}`);
       if (e.holdout.mode !== 'off' && e.holdout.mode !== 'step') out.push(`${e.id}: holdout mode must be off or step`);
+      const o = e.holdout.outcome;
+      if (o !== undefined) {
+        if (!o || typeof o !== 'object' || !OUTCOME_NAMES.includes(o.counter)) out.push(`${e.id}: holdout outcome counter ${o && o.counter} is not in OUTCOME_NAMES`);
+        if (!o || typeof o !== 'object' || typeof o.unitsPer !== 'number' || !Number.isFinite(o.unitsPer) || !(o.unitsPer > 0)) out.push(`${e.id}: holdout outcome unitsPer must be a positive number`);
+      }
+      if (defaults.has(e.id)) {
+        const d = defaults.get(e.id);
+        const stepBase = /^block$/i.test(String(d ?? '')) ? 'block' : OFF_LIKE.test(String(d ?? '').trim()) ? 'off' : 'warn';
+        if (e.holdout.mode === 'off' ? OFF_LIKE.test(String(d ?? '').trim()) : stepBase === 'off') out.push(`${e.id}: holdout mode ${e.holdout.mode} equals the option default ${JSON.stringify(d)}`);
+      }
     }
     for (const g of e.guards || []) {
       if (guards.has(g)) out.push(`guard ${g} in ${guards.get(g)} and ${e.id}`);
