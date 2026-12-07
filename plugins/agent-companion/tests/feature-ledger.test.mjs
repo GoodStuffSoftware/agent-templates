@@ -184,3 +184,102 @@ test('parseArgs: 28-day default, whole-day --until, flags and errors', () => {
   assert.throws(() => parseArgs(['--since', 'nope'], now), /bad date/);
   assert.throws(() => parseArgs(['--since', '2026-12-07', '--until', '2026-11-01'], now), /before/);
 });
+
+// ---- holdout estimator and scan cache (leg 2b) ----------------------------------------------------------------------------
+import { mkdirSync, writeFileSync, appendFileSync, utimesSync } from 'node:fs';
+import { holdoutEstimates, holdoutDifference, ebPool, scanTranscripts, SCAN_VERSION, HOLDOUT_MIN } from '../scripts/lib/feature-ledger-lib.mjs';
+
+const H0 = Date.parse('2026-11-30T00:00:00Z');
+// sessions: [sid, project, units, startOffsetHours, corrections]
+const mkHoldScan = (sessions) => ({
+  sessions: new Map(sessions.map(([sid, proj, u, h, corr = 0]) => [sid, { proj, mainUnits: u, subUnits: 0, start: H0 + h * 36e5, corrections: corr, partials: 0, denies: 0 }])),
+  injections: [], totalUnits: sessions.reduce((s, x) => s + x[2], 0), files: 1, meanMainCall: 0.01, meanSubCall: 0.002, meanSubFile: 0.05, denyRows: [],
+});
+const hrow = (sid, feature = 'standing_rules', h = 0) => ({ session_id: sid, feature, _t: H0 + h * 36e5, mode: 'off' });
+
+test('holdoutEstimates: treated = held-out sessions, control = other sessions that started after the first holdout row', () => {
+  const s = [['t1', 'p', 12, 1], ['t2', 'p', 12, 2], ['c1', 'p', 10, 3], ['c2', 'p', 10, 4], ['early', 'p', 99, -5], ['otherFeature', 'p', 10, 5]];
+  const rows = [hrow('t1'), hrow('t2', 'standing_rules', 1), hrow('otherFeature', 'brevity', 2)];
+  const est = holdoutEstimates({ scan: mkHoldScan(s), rows, total: 200 });
+  const sr = est.find((e) => e.feature === 'standing_rules');
+  assert.equal(sr.treated_n, 2);
+  assert.equal(sr.control_n, 3, 'c1, c2 and the brevity-held-out session; "early" started before the first row');
+  assert.equal(sr.usage.treated_mean, 12);
+  assert.equal(sr.usage.control_mean, 10);
+  assert.ok(Math.abs(sr.net.per_session - 2) < 1e-9, 'held-out sessions use 2 more: the feature saves 2 per session');
+  assert.deepEqual(est.map((e) => e.feature), ['brevity', 'standing_rules']);
+  assert.equal(est.find((e) => e.feature === 'brevity').treated_n, 1);
+});
+
+test('holdoutEstimates: 29 treated sessions stay unproven with counts; 30 supersede the estimator', () => {
+  const build = (nTreated) => {
+    const s = []; const rows = [];
+    for (let i = 0; i < nTreated; i++) { s.push([`t${i}`, 'p', 20 + (i % 3), 1]); rows.push(hrow(`t${i}`)); }
+    for (let i = 0; i < 60; i++) s.push([`c${i}`, 'p', 10 + (i % 3), 2]);
+    return { scan: mkHoldScan(s), rows };
+  };
+  for (const [n, mature] of [[29, false], [30, true]]) {
+    const { scan, rows } = build(n);
+    const [e] = holdoutEstimates({ scan, rows, total: scan.totalUnits });
+    assert.equal(e.mature, mature);
+    assert.equal(e.treated_n, n);
+    if (mature) { assert.equal(e.status, 'proven'); assert.ok(e.net.lo_pct > 0); } else { assert.equal(e.status, 'unproven'); assert.match(e.reason, /29 of 30 treated sessions, 60 control/); }
+    const ledger = buildLedger({ scan, telemetry: { ...noTelemetry(), holdout: rows }, since: T0, until: T1 });
+    const f = find(ledger, 'standing_rules');
+    assert.equal(f.status, mature ? 'proven' : 'unproven');
+    assert.equal(f.holdout.treated_n, n);
+    assert.equal(f.net?.method === 'holdout', mature);
+  }
+  assert.equal(HOLDOUT_MIN, 30);
+});
+
+test('holdoutEstimates: no holdout rows means no holdout section; the guardrail is the correction rate per arm', () => {
+  const ledger = buildLedger({ scan: mkHoldScan([['a', 'p', 5, 1]]), telemetry: noTelemetry(), since: T0, until: T1 });
+  assert.deepEqual(ledger.holdout, { rows: 0 });
+  assert.ok(ledger.features.every((f) => f.holdout === undefined));
+  const [e] = holdoutEstimates({ scan: mkHoldScan([['t', 'p', 5, 1, 4], ['c1', 'p', 5, 2, 1], ['c2', 'p', 5, 3, 1]]), rows: [hrow('t')], total: 15 });
+  assert.equal(e.guardrail.report_only, true);
+  assert.equal(e.guardrail.treated, 4);
+  assert.equal(e.guardrail.control, 1);
+});
+
+test('ebPool: a thin project is shrunk toward the pooled value; a deep one barely moves', () => {
+  const mk = (n, base) => ({ t: Array.from({ length: n }, (_, i) => base + 2 + (i % 5) * 0.2), c: Array.from({ length: n }, (_, i) => base + (i % 5) * 0.2) });
+  const groups = new Map([['big1', mk(60, 0)], ['big2', mk(60, 1)], ['big3', mk(60, 0.5)], ['thin', { t: [9, 11], c: [0, 1] }]]);
+  const r = ebPool(groups);
+  const thin = r.projects.find((p) => p.project === 'thin');
+  const big = r.projects.find((p) => p.project === 'big1');
+  assert.ok(Math.abs(thin.shrunk - r.mu) < Math.abs(thin.diff - r.mu), 'thin project moves toward the pooled difference');
+  assert.ok(Math.abs(thin.shrunk - thin.diff) > Math.abs(big.shrunk - big.diff), 'and further than the deep project does');
+  const d = holdoutDifference([...groups].flatMap(([project, g]) => [...g.t.map((v) => ({ project, arm: 't', v })), ...g.c.map((v) => ({ project, arm: 'c', v }))]));
+  assert.ok(d.lo <= d.diff && d.diff <= d.hi);
+});
+
+test('scan cache: hit, then invalidation on size, mtime and scan version', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ledger-cache-'));
+  try {
+    const root = join(dir, 'projects'); const cacheDir = join(dir, 'cache');
+    mkdirSync(join(root, 'projA'), { recursive: true });
+    const f = join(root, 'projA', 'sess1.jsonl');
+    const call = (id, ts) => `{"type":"assistant","timestamp":"${ts}","message":{"model":"claude-sonnet-5-5","id":"${id}","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":50}}}\n`;
+    writeFileSync(f, call('m1', '2026-11-25T00:00:00.000Z'));
+    const run = (extra = {}) => scanTranscripts({ root, since: 0, until: Date.now() + 1e9, cacheDir, ...extra });
+    const a = await run();
+    assert.deepEqual(a.cache, { hits: 0, misses: 1 });
+    assert.ok(a.totalUnits > 0);
+    const b = await run();
+    assert.deepEqual(b.cache, { hits: 1, misses: 0 });
+    assert.equal(b.totalUnits, a.totalUnits, 'a cached run gives the same totals');
+    assert.equal((await scanTranscripts({ root, since: 0, until: Date.now() + 1e9 })).totalUnits, a.totalUnits, 'and so does an uncached one');
+    appendFileSync(f, call('m2', '2026-11-25T00:01:00.000Z'));
+    const c = await run();
+    assert.deepEqual(c.cache, { hits: 0, misses: 1 }, 'size change');
+    assert.ok(c.totalUnits > a.totalUnits);
+    assert.deepEqual((await run()).cache, { hits: 1, misses: 0 });
+    const t = new Date(Date.now() - 12345678);
+    utimesSync(f, t, t);
+    assert.deepEqual((await run()).cache, { hits: 0, misses: 1 }, 'mtime change at the same size');
+    assert.deepEqual((await run({ scanVersion: SCAN_VERSION + 1 })).cache, { hits: 0, misses: 1 }, 'scan version bump');
+    assert.deepEqual((await run({ scanVersion: SCAN_VERSION + 1 })).cache, { hits: 1, misses: 0 });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

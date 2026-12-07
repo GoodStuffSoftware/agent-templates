@@ -18,6 +18,7 @@ export function parseArgs(argv, now = Date.now()) {
     else if (k === '--since') a.since = argv[++i];
     else if (k === '--until') a.until = argv[++i];
     else if (k === '--project-prefix') a.projectPrefix = argv[++i] || '';
+    else if (k === '--no-cache') a.noCache = true;
     else throw new Error(`unknown argument: ${k}`);
   }
   // a bare date is a whole UTC day: --until includes it
@@ -37,6 +38,15 @@ export function renderTable(ledger) {
   for (const f of ledger.features) {
     out.push(`${f.id.padEnd(22)} ${f2(f.cost.share_pct)} ${f2(f.saving?.share_pct)}  ${f2(f.net?.share_pct)}  ${f.status.padEnd(10)}  ${f.deprecation.candidate ? `CANDIDATE: ${f.deprecation.reason}` : f.deprecation.reason}`);
   }
+  const hs = ledger.features.filter((f) => f.holdout);
+  if (hs.length) {
+    out.push('', 'Holdout (treated = held out; net = what the feature saves per session, from usage with it off minus on)');
+    for (const { holdout: h } of hs) {
+      const g = h.guardrail; const r = (x) => (x == null ? '-' : x.toFixed(2));
+      out.push(`${h.feature.padEnd(22)} treated ${h.treated_n}/${h.needed} control ${h.control_n}  net ${f2(h.net.share_pct)}% [${f2(h.net.lo_pct)}, ${f2(h.net.hi_pct)}]  ${h.status}: ${h.reason}`,
+        `${''.padEnd(22)} guardrail (report-only) ${g.metric}: held out ${r(g.treated)}, on ${r(g.control)}`);
+    }
+  }
   return out.join('\n');
 }
 
@@ -44,7 +54,9 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const root = process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, 'projects') : join(homedir(), '.claude', 'projects');
   const dir = join(stateDir(), 'ledger');
-  const scan = await scanTranscripts({ root, since: args.since, until: args.until, projectPrefix: args.projectPrefix });
+  const t0 = Date.now();
+  const scan = await scanTranscripts({ root, since: args.since, until: args.until, projectPrefix: args.projectPrefix, cacheDir: args.noCache ? null : join(dir, 'scan-cache') });
+  process.stderr.write(`feature-ledger: scanned ${scan.files} transcripts in ${((Date.now() - t0) / 1000).toFixed(1)}s (cache ${scan.cache.hits} hit, ${scan.cache.misses} miss)\n`);
   const telemetry = await collectTelemetry(telemetryDir(), args.since, args.until);
   const ledger = buildLedger({ scan, telemetry, since: args.since, until: args.until, history: priorHistory(dir, args.since) });
   const file = writeLedger(dir, ledger);
