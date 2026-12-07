@@ -2,6 +2,11 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.31.99 — 2026-12-06
+
+- **Added: memory search output is capped.** `memory-search.mjs` now limits what it prints to a token budget, so a broad query no longer floods a session with memory text. Option `memory_search_max_tokens` (default 2000) sets the budget.
+- **Added: memory search query log.** Each search appends a line to `telemetry/memory-search.jsonl`, and the new `memory-search.mjs stats` command summarises it, so you can see what is being searched for and how much output it returns.
+
 ## 0.31.98 — 2026-12-06
 
 - **Added: automatic checkpoint at compaction.** Every compaction of a main session now saves a checkpoint by itself: PreCompact writes a fresh data record and refreshes the marker (reason `pre-compact`; a richer model-run marker keeps its files and gains the record), so the compact restore always has something. Option `checkpoint_auto_precompact` (default on); the PreCompact hook timeout is 10 s (was 5). The last-compaction sidecar is written when a compaction completes (SessionStart `compact`), not at PreCompact, so a failed or cancelled compaction no longer downgrades a model-run checkpoint. `checkpoint.mjs advise` no longer reports safe=yes for an automatic pre-compact marker. Marker contract: `files[0]` is the state file when one is listed, else the record; the PreCompact pointer line says which. The checkpoint skill uses the literal script path printed in step 1 instead of `$AC` in steps 2 and 5.

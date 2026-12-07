@@ -91,6 +91,8 @@ resolves the repo scope from a directory other than the current one — the
 spawn-time hook needs this since its cwd is the spawning agent's, not this
 script's own.
 
+Output is capped at `memory_search_max_tokens` (default 2000); `--max-tokens N` sets it for one call (0 = no cap), and `node "$AC/scripts/memory-search.mjs" stats [--since 7d]` reads the query log.
+
 ## Repo scope: what it covers, and the worktree caveat
 
 The repo scope resolves by walking up from cwd to the nearest `.git` and
