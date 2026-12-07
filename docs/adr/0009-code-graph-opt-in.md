@@ -117,6 +117,28 @@ and documented here and in the option text. The trial project's name is set in t
 - graphify has its own `hook install` and `claude install` commands that write git hooks and project settings. This plugin
   uses neither: it never edits a repo's `.git/hooks`, `CLAUDE.md` or `.claude/settings.json`.
 
+## Addendum (0.32.2): excludes and the size cap
+
+A trial on one large C++ repo built a 572 MB graph in 20 minutes; graphify refuses graphs over 512 MB
+(`GRAPHIFY_MAX_GRAPH_BYTES`), so every query errored. About 94% of the files were a generated SDK dump and nested copies of
+the repo itself (worktrees), none of which sessions edit.
+
+- **Option `code_graph_excludes`** (default empty): repo-relative directories to leave out, `dir` or `project:dir`, separated
+  by `;` or a line break. **Mechanism:** graphify's `extract --exclude <pattern>` flag, one root-anchored pattern per
+  directory. Chosen over the alternatives because it writes nothing into the repo, so a build cannot change `git status`:
+  a `.graphifyignore` file (and `--no-gitignore`, which reads it) would be a new untracked file in the working tree, and
+  `.git/info/exclude` would edit the repo's git directory. graphify stores the list in the graph's own out directory, which
+  is already under the plugin state folder, so `update` reuses it.
+- **Automatic excludes.** Before a full build the plugin walks the repo (never from a hook) and excludes every subfolder that
+  holds a `.git` file or folder: nested worktrees, submodules, vendored clones. It does not enter one it finds, and skips
+  `node_modules`, `.venv`, `venv`, `__pycache__`, bounded to 50,000 directories.
+- **A changed list rebuilds once.** The state records a hash of the patterns used; when it differs, the next run clears the
+  out directory and does a full `extract` (an `update` would keep graphify's stored list).
+- **Over the cap.** `status`, `query`, the session-start line and the nudge compare `graph.json` with the cap (read the way
+  graphify reads it). Over it: `status` warns, `query` does not start graphify, no refresh is started while the excludes are
+  unchanged (graphify cannot open the file to update it), the session line says "too large; add excludes", and the nudge says
+  "Graph too large; add excludes" once per agent per session and never names the query command.
+
 ## Reversal
 
 Set `code_graph` to `off`; delete `<state root>/state/code-graph/`. Nothing else was changed in any repo.
