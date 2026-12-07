@@ -271,7 +271,7 @@ export async function scanTranscripts({ root, since, until, projectPrefix = '' }
 export const keptOutUnits = (chars) => (chars / CPT) * (W_RATE + RESIDENCY * R_RATE) / 1e6;
 
 // events: [{ sid, project, feature, kind:'deny'|'rewrite'|..., guard, units?: saving units }] -> per-feature saving rows
-function savingEvents({ scan, denials, bashTail, readDedupe, readBudget }) {
+function savingEvents({ scan, denials, bashTail, readDedupe }) {
   const out = [];
   const ev = (feature, sid, project, units) => out.push({ feature, sid, project, saving: units });
   for (const r of denials) {
@@ -282,8 +282,14 @@ function savingEvents({ scan, denials, bashTail, readDedupe, readBudget }) {
     else if (['fit', 'inherit', 'warrant'].includes(r.guard) && r.outcome === 'deny') ev('fit_guard', r.session_id, p, 0.26 * scan.meanSubFile);
   }
   for (const r of bashTail) if (r.event === 'result') ev('bash_tail', r.session_id || `day:${String(r.at).slice(0, 10)}`, r.project, keptOutUnits(Math.max(0, (r.bytes || 0) - (r.shown_chars || 0))));
-  for (const r of readDedupe) if (r.outcome === 'deny') ev('read_dedupe', r.session_id, r.project, keptOutUnits(r.est_chars_avoided || 0));
-  for (const r of readBudget) if (r.outcome === 'deny' || r.outcome == null) ev('read_budget', r.session_id, r.project, keptOutUnits((r.lines_denied ?? r.lines ?? 0) * 54.2));
+  // read_budget has no stream of its own: the hooks append its denials to read-dedupe.jsonl as outcome 'deny', reason 'budget',
+  // range 'a-b' (the lines refused), est_chars_avoided 0.
+  const rangeLines = (r) => { const m = /^(\d+)-(\d+)$/.exec(r.range || ''); return m ? Math.max(0, Number(m[2]) - Number(m[1]) + 1) : 0; };
+  for (const r of readDedupe) {
+    if (r.outcome !== 'deny') continue;
+    if (r.reason === 'budget') ev('read_budget', r.session_id, r.project, keptOutUnits(rangeLines(r) * 54.2));
+    else ev('read_dedupe', r.session_id, r.project, keptOutUnits(r.est_chars_avoided || 0));
+  }
   return out;
 }
 
@@ -318,13 +324,13 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
   const counts = new Map(); // feature -> { events, denies, benefitCount }
   const bump = (f, k, n = 1) => { const c = counts.get(f) || { events: 0, denies: 0, benefit: 0 }; c[k] += n; counts.set(f, c); };
   for (const r of denials) {
-    const f = featureOfGuard(r.guard); if (!f) continue;
+    const f = featureOfGuard(r.guard, registry); if (!f) continue;
     if (r.outcome === 'deny') {
       const u = median(byGuard.get(r.guard) || []) ?? medAll;
       const c = cell(f, r.session_id, r.project); c.cost += u; c.denyCost += u; bump(f, 'denies'); bump(f, 'benefit');
     }
   }
-  const saves = savingEvents({ scan, denials, bashTail: tag(telemetry.bashTail), readDedupe: tag(telemetry.readDedupe), readBudget: tag(telemetry.readBudget) });
+  const saves = savingEvents({ scan, denials, bashTail: tag(telemetry.bashTail), readDedupe: tag(telemetry.readDedupe) });
   for (const s of saves) { const c = cell(s.feature, s.sid || '(none)', s.project); c.saving += s.saving; bump(s.feature, 'events'); }
 
   const features = registry.map((e) => {
@@ -376,7 +382,7 @@ export async function collectTelemetry(dir, since, until) {
   const rd = (f, k) => readJsonl(join(dir, f), k, since, until);
   return {
     denials: rd('denials.jsonl', 'at'), bashTail: rd('bash-tail.jsonl', 'at'), readDedupe: rd('read-dedupe.jsonl', 'at'),
-    readBudget: rd('read-budget.jsonl', 'at'), holdout: rd('holdout.jsonl', 'at').filter((r) => r.v === 1),
+    holdout: rd('holdout.jsonl', 'at').filter((r) => r.v === 1),
   };
 }
 

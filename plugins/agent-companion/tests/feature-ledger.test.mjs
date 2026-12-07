@@ -1,0 +1,186 @@
+// Feature ledger (0.34.0, ADR 0010): cost aggregation, status edges, the savings-or-benefit rule, the deprecation rule, the
+// infrastructure exemption. Synthetic fixtures only.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import './helpers.mjs';
+import {
+  bootstrap, poissonLower, classifyStatus, deprecationVerdict, buildLedger, priorHistory, writeLedger, splitSuffix, injectionUnits, keptOutUnits, MIN_EVENTS,
+} from '../scripts/lib/feature-ledger-lib.mjs';
+import { parseArgs } from '../scripts/feature-ledger.mjs';
+
+const T0 = Date.parse('2026-11-23T00:00:00Z');
+const T1 = Date.parse('2026-12-07T00:00:00Z');
+
+const mkScan = (sessions, injections = []) => ({
+  sessions: new Map(sessions.map(([sid, proj, mainUnits, subUnits]) => [sid, { proj, mainUnits, subUnits }])),
+  injections, totalUnits: sessions.reduce((s, x) => s + x[2] + x[3], 0), files: 1, meanMainCall: 0.01, meanSubCall: 0.002, meanSubFile: 0.05, denyRows: [],
+});
+const noTelemetry = () => ({ denials: [], bashTail: [], readDedupe: [], holdout: [] });
+const find = (ledger, id) => ledger.features.find((f) => f.id === id);
+
+test('poissonLower: zero for no events, positive from one event, grows with the count', () => {
+  assert.equal(poissonLower(0), 0);
+  const one = poissonLower(1); const ten = poissonLower(10);
+  assert.ok(one > 0 && one < 1);
+  assert.ok(ten > one);
+});
+
+test('bootstrap: seeded, and a single row gives a point value without an interval', () => {
+  const rows = Array.from({ length: 12 }, (_, i) => ({ saving: 2 + (i % 3), cost: 1 }));
+  assert.deepEqual(bootstrap(rows, { seed: 3 }), bootstrap(rows, { seed: 3 }));
+  const b = bootstrap(rows, { seed: 3 });
+  assert.ok(b.net.lo > 0, 'saving 2-4 against cost 1 per row is a clear net gain');
+  const one = bootstrap([{ saving: 5, cost: 1 }]);
+  assert.equal(one.point.net, 4);
+  assert.equal(one.net, null);
+});
+
+test('classifyStatus: edges', () => {
+  assert.equal(classifyStatus({ saving: null, benefit: null, net: null, events: 99 }).status, 'no-metric');
+  assert.equal(classifyStatus({ saving: { method: 'none' }, benefit: null, net: null, events: 99 }).status, 'no-metric');
+  const est = { method: 'estimator' };
+  assert.equal(classifyStatus({ saving: est, benefit: null, net: { lo: 0.1, hi: 1 }, events: MIN_EVENTS }).status, 'proven');
+  assert.equal(classifyStatus({ saving: est, benefit: null, net: { lo: -1, hi: -0.1 }, events: MIN_EVENTS }).status, 'negative');
+  assert.equal(classifyStatus({ saving: est, benefit: null, net: { lo: -1, hi: 1 }, events: MIN_EVENTS }).status, 'unproven');
+  // lower bound exactly 0 is not proven; upper bound exactly 0 is not negative
+  assert.equal(classifyStatus({ saving: est, benefit: null, net: { lo: 0, hi: 1 }, events: MIN_EVENTS }).status, 'unproven');
+  assert.equal(classifyStatus({ saving: est, benefit: null, net: { lo: -1, hi: 0 }, events: MIN_EVENTS }).status, 'unproven');
+  // one event short of the minimum: too little data, whatever the interval says
+  const few = classifyStatus({ saving: est, benefit: null, net: { lo: 5, hi: 6 }, events: MIN_EVENTS - 1 });
+  assert.equal(few.status, 'unproven');
+  assert.match(few.reason, /too little data/);
+});
+
+test('classifyStatus: a benefit proves a feature alone; a negative net saving does not override it', () => {
+  const est = { method: 'estimator' };
+  assert.equal(classifyStatus({ saving: null, benefit: { lower: 0.4, count: 1 }, net: null, events: 0 }).status, 'proven');
+  assert.equal(classifyStatus({ saving: est, benefit: { lower: 3, count: 6 }, net: { lo: -2, hi: -1 }, events: 50 }).status, 'proven');
+  assert.equal(classifyStatus({ saving: null, benefit: { lower: 0, count: 0 }, net: null, events: 0 }).status, 'unproven');
+});
+
+test('deprecationVerdict: negative twice, unproven three times, across periods', () => {
+  assert.equal(deprecationVerdict(['negative']).candidate, false);
+  assert.equal(deprecationVerdict(['negative', 'negative']).candidate, true);
+  assert.equal(deprecationVerdict(['proven', 'negative']).candidate, false);
+  assert.equal(deprecationVerdict(['negative', 'proven', 'negative']).candidate, false);
+  assert.equal(deprecationVerdict(['unproven', 'unproven']).candidate, false);
+  assert.equal(deprecationVerdict(['unproven', 'no-metric', 'unproven']).candidate, true);
+  assert.equal(deprecationVerdict(['unproven', 'unproven', 'proven']).candidate, false);
+  assert.equal(deprecationVerdict(['proven', 'unproven', 'unproven', 'unproven']).candidate, true);
+  assert.equal(deprecationVerdict([]).candidate, false);
+});
+
+test('deprecationVerdict: infrastructure is exempt, however long it stays unproven', () => {
+  const v = deprecationVerdict(['no-metric', 'no-metric', 'no-metric', 'negative', 'negative'], { infrastructure: true });
+  assert.equal(v.candidate, false);
+  assert.match(v.reason, /infrastructure/);
+});
+
+test('splitSuffix and injectionUnits', () => {
+  const parts = splitSuffix('[agent-companion: reporting contract]\nbe brief\n[agent-companion: standing rules]\nrules here');
+  assert.deepEqual(parts.map((p) => p[0]), ['brevity', 'standing_rules']);
+  assert.match(parts[0][1], /be brief/);
+  assert.doesNotMatch(parts[0][1], /rules here/);
+  // 2400 chars = 1000 tokens, three calls of multiplier 1 in one segment: write once, read at every call
+  const calls = [{ seg: 1, mult: 1 }, { seg: 1, mult: 1 }, { seg: 1, mult: 1 }, { seg: 2, mult: 1 }];
+  const u = injectionUnits(calls, 0, 1, 2400);
+  assert.ok(Math.abs(u - (1000 * 2.5 + 1000 * 0.2 * 3) / 1e6) < 1e-12);
+  assert.equal(injectionUnits(calls, 3, 1, 2400), 0, 'no later call in the segment: nothing re-read');
+  assert.ok(keptOutUnits(2400) > 0);
+});
+
+test('buildLedger: cost aggregation by feature, session and project', () => {
+  const scan = mkScan([['s1', 'projA', 60, 20], ['s2', 'projB', 15, 5]], [
+    { feature: 'brevity', sid: 's1', proj: 'projA', units: 1 },
+    { feature: 'brevity', sid: 's2', proj: 'projB', units: 0.5 },
+    { feature: 'standing_rules', sid: 's1', proj: 'projA', units: 2 },
+    { feature: '(unattributed)', sid: 's1', proj: 'projA', units: 4 },
+  ]);
+  const l = buildLedger({ scan, telemetry: noTelemetry(), since: T0, until: T1 });
+  assert.equal(scan.totalUnits, 100);
+  assert.ok(Math.abs(find(l, 'brevity').cost.share_pct - 1.5) < 1e-9);
+  assert.ok(Math.abs(find(l, 'standing_rules').cost.share_pct - 2) < 1e-9);
+  assert.ok(Math.abs(l.totals.feature_cost_pct - 3.5) < 1e-9, 'unattributed text is not counted as feature cost');
+  assert.ok(Math.abs(l.totals.unattributed_pct - 4) < 1e-9);
+  const a = l.projects.find((p) => p.project === 'projA');
+  assert.ok(Math.abs(a.usage_share_pct - 80) < 1e-9);
+  assert.ok(Math.abs(a.feature_cost_pct_of_project - (3 / 80) * 100) < 1e-9);
+  assert.equal(l.features[0].id, 'standing_rules', 'features sorted by cost, largest first');
+});
+
+test('buildLedger: a safety feature with blocked actions is proven, and its cost is reported beside the benefit, never netted', () => {
+  const registry = [{ id: 'sentinel', class: 'safety', options: [], hooks: [], guards: ['sentinel-guard'], cost: 'inject+deny', saving: null, benefit: { metric: 'blocked actions', method: 'observed' } }];
+  const scan = mkScan([['s1', 'p', 50, 50]], [{ feature: 'sentinel', sid: 's1', proj: 'p', units: 3 }]);
+  const telemetry = { ...noTelemetry(), denials: [{ _t: T0 + 1000, at: '2026-11-24T00:00:00Z', session_id: 's1', guard: 'sentinel-guard', outcome: 'deny', project: 'p' }] };
+  const l = buildLedger({ scan, telemetry, since: T0, until: T1, registry });
+  const f = find(l, 'sentinel');
+  assert.equal(f.status, 'proven');
+  assert.equal(f.benefit.count, 1);
+  assert.ok(f.cost.share_pct >= 3, 'cost is reported');
+  assert.equal(f.net, null, 'no net figure: a benefit is a count, not tokens');
+  assert.equal(f.deprecation.candidate, false);
+});
+
+test('buildLedger: a saving proves a feature without any benefit; no events leaves it unproven', () => {
+  const rows = Array.from({ length: 12 }, (_, i) => ({ at: '2026-11-25T00:00:00Z', _t: T0 + 1000, session_id: `s${i % 4}`, event: 'result', bytes: 120000, shown_chars: 2000, project: 'p' }));
+  const scan = mkScan([['s0', 'p', 25, 25], ['s1', 'p', 25, 25], ['s2', 'p', 25, 25], ['s3', 'p', 25, 25]], [{ feature: 'bash_tail', sid: 's0', proj: 'p', units: 0.001 }]);
+  const withEvents = buildLedger({ scan, telemetry: { ...noTelemetry(), bashTail: rows }, since: T0, until: T1 });
+  const f = find(withEvents, 'bash_tail');
+  assert.equal(f.status, 'proven');
+  assert.ok(f.saving.share_pct > f.cost.share_pct);
+  const without = find(buildLedger({ scan, telemetry: noTelemetry(), since: T0, until: T1 }), 'bash_tail');
+  assert.equal(without.status, 'unproven');
+});
+
+test('buildLedger: read_budget uses the read-dedupe stream rows with reason budget and their range', () => {
+  const mk = (reason, range) => ({ at: '2026-11-25T00:00:00Z', _t: T0 + 1000, session_id: 's0', outcome: 'deny', reason, range, est_chars_avoided: reason === 'budget' ? 0 : 4000, project: 'p' });
+  const scan = mkScan([['s0', 'p', 50, 50]]);
+  const l = buildLedger({ scan, telemetry: { ...noTelemetry(), readDedupe: [mk('budget', '101-200'), mk('covered', '1-10')] }, since: T0, until: T1 });
+  assert.equal(find(l, 'read_budget').saving.events, 1);
+  assert.equal(find(l, 'read_dedupe').saving.events, 1);
+  assert.ok(find(l, 'read_budget').saving.share_pct == null || find(l, 'read_budget').saving.share_pct >= 0);
+});
+
+test('buildLedger: infrastructure with no metric is never a deprecation candidate; a non-infrastructure no-metric entry is, after three periods', () => {
+  const registry = [
+    { id: 'meter', class: 'token', options: [], hooks: [], guards: [], cost: 'none', infrastructure: true, saving: { metric: 'none yet', method: 'none' }, benefit: null },
+    { id: 'plain', class: 'token', options: [], hooks: [], guards: [], cost: 'inject', saving: { metric: 'none yet', method: 'none' }, benefit: null },
+  ];
+  const history = { meter: ['no-metric', 'no-metric', 'no-metric'], plain: ['no-metric', 'no-metric'] };
+  const l = buildLedger({ scan: mkScan([['s', 'p', 1, 1]]), telemetry: noTelemetry(), since: T0, until: T1, registry, history });
+  assert.equal(find(l, 'meter').deprecation.candidate, false);
+  assert.equal(find(l, 'plain').deprecation.candidate, true);
+  assert.deepEqual(find(l, 'plain').history, ['no-metric', 'no-metric', 'no-metric']);
+});
+
+test('priorHistory reads earlier ledgers in order and skips the current window; writeLedger names the file by the window end', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ledger-test-'));
+  try {
+    const mk = (until, status) => ({ v: 1, window: { since: new Date(Date.parse(until) - 28 * 864e5).toISOString(), until }, features: [{ id: 'x', status }] });
+    const a = writeLedger(dir, mk('2026-10-12T00:00:00.000Z', 'unproven'));
+    writeLedger(dir, mk('2026-11-09T00:00:00.000Z', 'negative'));
+    writeLedger(dir, mk('2026-12-07T00:00:00.000Z', 'proven'));
+    assert.match(a, /ledger-2026-10-12\.json$/);
+    assert.deepEqual(priorHistory(dir, Date.parse('2026-12-07T00:00:00Z') - 28 * 864e5), { x: ['unproven', 'negative'] });
+    assert.deepEqual(priorHistory(join(dir, 'missing'), T1), {});
+    assert.equal(readdirSync(dir).length, 3);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('parseArgs: 28-day default, whole-day --until, flags and errors', () => {
+  const now = Date.parse('2026-12-07T12:00:00Z');
+  const d = parseArgs([], now);
+  assert.equal(d.until, now);
+  assert.equal(d.until - d.since, 28 * 864e5);
+  const w = parseArgs(['--since', '2026-11-23', '--until', '2026-12-07', '--json', '--project-prefix', 'demo'], now);
+  assert.equal(w.since, Date.parse('2026-11-23T00:00:00Z'));
+  assert.equal(w.until, Date.parse('2026-12-08T00:00:00Z') - 1);
+  assert.equal(w.json, true);
+  assert.equal(w.projectPrefix, 'demo');
+  assert.throws(() => parseArgs(['--bogus'], now), /unknown argument/);
+  assert.throws(() => parseArgs(['--since', 'nope'], now), /bad date/);
+  assert.throws(() => parseArgs(['--since', '2026-12-07', '--until', '2026-11-01'], now), /before/);
+});

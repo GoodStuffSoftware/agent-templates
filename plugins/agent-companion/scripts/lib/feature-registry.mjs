@@ -87,7 +87,7 @@ export const REGISTRY = [
   { id: 'read_dedupe', class: T, options: ['read_dedupe'], hooks: ['read-dedupe.mjs'], guards: [], cost: 'inject+deny',
     saving: est('repeat read chars avoided'), benefit: null },
   { id: 'read_budget', class: T, options: ['read_budget*'], hooks: ['bash-read.mjs'], guards: [], cost: 'inject+deny',
-    saving: est('shell read lines denied'), benefit: null },
+    saving: est('read lines refused at the per-file budget'), benefit: null },
   { id: 'code_graph', class: T, options: ['code_graph*'], hooks: [], guards: [], cost: 'inject', saving: hold('search calls avoided'), benefit: null },
   { id: 'resource_gate', class: T, options: ['resource_gate*', 'worktree_remove_safe', 'node_switch_command', 'cloud_test_hint_min', 'shared_resources_line', 'reap_*', 'stuck_holder_policy', 'live_capacity'],
     hooks: [], guards: [], cost: 'inject', saving: none('contention retries avoided'), benefit: null },
