@@ -42,7 +42,7 @@ function outcomeRows(holds) {
     rows.push(`<tr><td>${esc(h.feature)}${h.pair ? ` <span class="dim small">${esc(h.pair)}</span>` : ''}</td><td>${esc(o.counter)} <span class="dim small">(${esc(o.kind === 'rate' ? 'rate per review' : 'count per session')}; each event priced ${esc(o.unit_source)})</span></td>`
       + `<td class="n">${num(o.treated_mean)}</td><td class="n">${num(o.control_mean)}</td><td class="n">${diff == null ? '-' : (diff > 0 ? '+' : '') + num(diff)}</td>`
       + `<td>${p2(o.saving?.share_pct)}${range(o.saving?.lo_pct, o.saving?.hi_pct)}</td><td class="n">${p2(o.cost_pct)}</td><td>${p2(o.net?.share_pct)}${range(o.net?.lo_pct, o.net?.hi_pct)}</td>`
-      + `<td>${esc(h.net?.driver === 'outcome' ? 'the counter' : h.net?.driver === 'usage' ? 'total usage' : '-')}</td></tr>`);
+      + `<td>${esc(h.net?.driver === 'outcome' ? 'the counter' : h.net?.driver === 'usage' ? (o.report_only ? 'total usage (counter report-only: estimated unit)' : 'total usage') : '-')}</td></tr>`);
   }
   return rows;
 }
