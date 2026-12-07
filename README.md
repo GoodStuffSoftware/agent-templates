@@ -19,7 +19,7 @@ agent-templates/
   CONTRIBUTING.md         ← UP-flow: contribute / harvest generic improvements back
   HYDRATION.md            ← DOWN-flow: instantiate + re-hydrate a project
   CONTRIBUTIONS_INBOX.md  ← fallback contribution log (when no PR is available)
-  LICENSE                 ← MIT
+  LICENSE                 ← MIT (except plugins/agent-companion/, see below)
   .github/workflows/
     leak-check.yml        ← runs leak-check in CI on every push + pull request
   scripts/
@@ -128,3 +128,5 @@ Anything inside `{{…}}` is exempt. Where no dev root exists (a CI runner) the 
 ## License
 
 [MIT](LICENSE) — see the `LICENSE` file for the copyright notice. Copy, adapt, and reuse these templates and lessons freely.
+
+Exception: `plugins/agent-companion/` is under the [PolyForm Small Business License 1.0.0](plugins/agent-companion/LICENSE.md) (free for individuals and companies with fewer than 100 people and under the revenue line in the license; larger organizations need a commercial license; the contact is in that file).

@@ -2135,3 +2135,12 @@ only decides which heavier routine a signal warrants.
   billing.
 - The warrant check is deterministic (it looks for the line). It verifies that a
   justification was *stated*, not that it is *good* — the audit does that.
+
+## License
+
+This plugin is under the [PolyForm Small Business License 1.0.0](LICENSE.md).
+
+- **Free use:** individuals, and companies with "fewer than 100 total individuals working as employees and independent contractors, and less than 1,000,000 USD (2019) total revenue in the prior tax year" (the revenue line is adjusted for inflation as the license describes).
+- **Larger organizations** need a commercial license. Contact: see [LICENSE.md](LICENSE.md).
+
+The rest of the agent-templates repo stays MIT.

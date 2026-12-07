@@ -2,6 +2,11 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.33.0 — 2026-12-07
+
+- **Changed: license.** The plugin is now under the [PolyForm Small Business License 1.0.0](LICENSE.md) (SPDX `PolyForm-Small-Business-1.0.0`). Individuals and companies with fewer than 100 people and under the license's revenue line use it free; larger organizations need a commercial license (contact in `LICENSE.md`).
+- **Unchanged: rest of the repo.** The rest of the agent-templates repo stays MIT.
+
 ## 0.32.2 — 2026-12-07
 
 - **Added: `code_graph_excludes`.** Directories to leave out of a repo's graph (`dir` or `project:dir`, separated by `;` or a line break), passed to graphify's `--exclude` so nothing is written into the repo. A changed list triggers one clean rebuild.

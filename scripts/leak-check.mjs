@@ -148,11 +148,23 @@ const banned = LITERAL_TOKENS.map(([label, hex]) => ({
 // discipline as LICENSE — only the SPACED company name, only in the manifests
 // that actually display it. The slug and the .com domain stay banned everywhere,
 // as do the product name, personal name/handle/email, and user-home paths.
+// The plugin's own license file, `plugins/agent-companion/LICENSE.md`, gets one
+// equally narrow entry: a license must name its holder and its licensing
+// contact (the Required Notice line and the commercial-license address). Only
+// the labels that file uses are exempted: the spaced name, the slug and the
+// .com domain (the slug and domain both match inside the contact address). No
+// other file may carry the address; the READMEs and CHANGELOG point to this
+// file instead. Approved by the operator on 2026-12-07.
 // Derived-name hits are NOT covered by this map (their labels differ), except
 // where noted below.
 const EXEMPT = {
   LICENSE: new Set([
     "project-name-A-spaced", // the studio name with spaces (used in the copyright line)
+  ]),
+  "plugins/agent-companion/LICENSE.md": new Set([
+    "project-name-A-spaced", // copyright holder in the Required Notice line
+    "project-name-A", // slug inside the domain and contact address
+    "project-name-A-domain", // site URL and commercial-license contact address
   ]),
   ".claude-plugin/marketplace.json": new Set([
     "project-name-A-spaced", // marketplace `owner.name`
