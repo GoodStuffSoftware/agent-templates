@@ -2,6 +2,15 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.34.0 — 2026-12-07
+
+- **Added: feature ledger.** `/ac ledger` (`scripts/feature-ledger.mjs`) measures what each feature saves or gives the operator, from the plugin's own telemetry, and writes an HTML report. A weekly run goes behind the resource queue; `feature_ledger` turns it off; ad hoc runs work any time. Benefit from handoffs is counted; plain activity is not counted as benefit.
+- **Added: feature registry.** `scripts/lib/feature-registry.mjs` lists every feature with its class, its option and its measure; a completeness test fails when a feature is missing from it.
+- **Added: per-feature holdouts.** `holdout_rate` (default 0.05) and `holdout_features` (default `delegation_guard`, `holdout_override_explicit`) switch a feature down for a small share of sessions so the ledger can compare with and without. The step-down is one level from the effective value: block to warn, warn to off. Safety guards are never eligible. Eligible sessions write `v:2` rows to `holdout.jsonl`. The ledger estimates the effect with an empirical-Bayes pooled estimate, bootstrap intervals, a variance floor and per-pair estimates, from an incremental scan cache. A missing or broken registry fails open.
+- **Added: ADR 0010.** Every feature must show measurable savings or benefits, or it is a deprecation candidate.
+- **Added: scout signal `feature_deprecation_candidates`.** The daily calibration scout reports features the ledger finds without measurable benefit.
+- **Fixed (review round).** Holdout steps down from the effective value, not the default; `v:2` rows for eligible sessions only; ledger chain history; variance floor; activity no longer counted as benefit; per-pair holdout estimates; the `feature_ledger` option off path; `read_budget` reads the read-dedupe stream; tests for each.
+
 ## 0.33.0 — 2026-12-07
 
 - **Changed: license.** The plugin is now under the [PolyForm Small Business License 1.0.0](LICENSE.md) (SPDX `PolyForm-Small-Business-1.0.0`). Individuals and companies with fewer than 100 people and under the license's revenue line use it free; larger organizations need a commercial license (contact in `LICENSE.md`).

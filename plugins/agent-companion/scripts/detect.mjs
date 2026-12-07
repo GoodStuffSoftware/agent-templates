@@ -36,6 +36,7 @@ import { projectAgentDrift, driftCounts } from './lib/agent-drift.mjs';
 import { churnVerdict, churnFreshness } from './lib/session-churn.mjs';
 import { runReleaseWatch } from './lib/release-watch.mjs';
 import { launchCheckup } from './lib/daily-checkup.mjs';
+import { launchLedger, candidateSignal } from './lib/ledger-weekly.mjs';
 import { longRuns } from './long-runs.mjs';
 import { usageSignals } from './lib/usage/signals.mjs';
 import { loadRegister, readState as readRegisterState, openFlags, scanChangelogToState, scanSignalsToState, scanDatesToState } from './lib/decision-register.mjs';
@@ -367,6 +368,16 @@ if (opt('release_watch', true) && !suppressedKinds.has('cli_release_available'))
 // signal: the next main session start shows one line (hooks/scout-surface.mjs).
 // AGENT_COMPANION_DAILY_CHECKUP_NO_LAUNCH=1 forbids the launch (the suite sets it).
 try { launchCheckup({ nowT: nowDate().getTime() }); } catch { /* advisory: never block the scout */ }
+
+// --- 1f1. Weekly feature ledger ----------------------------------------------
+// The scout has no weekly cadence, so this is a 7-day freshness check (scripts/lib/ledger-weekly.mjs): when the newest
+// state/ledger/ledger-*.json is older than 7 days, scripts/feature-ledger.mjs --html starts as a detached, hidden background process
+// through the resource queue (never waited on). The deprecation candidates of the newest ledger go out as a signal; report-only.
+try { launchLedger({ nowT: nowDate().getTime() }); } catch { /* advisory: never block the scout */ }
+try {
+  const cand = opt('feature_ledger', true) ? candidateSignal() : null;
+  if (cand) sig('feature_deprecation_candidates', cand, 'none');
+} catch { /* advisory: never block the scout */ }
 
 // --- 1f2. Long runs ----------------------------------------------------------
 // The operator's 2026-11-01 ruling is that a long run is looked at, not cut: the scout lists the workers that passed the long-run mark

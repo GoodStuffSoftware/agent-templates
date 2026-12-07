@@ -1,6 +1,6 @@
 ---
 name: ac
-description: Short entry point for the agent-companion plugin — "/ac recommend …", "/ac evaluate …", "/ac routing", "/ac audit …", "/ac brevity …", "/ac rules …", "/ac knowledge …", "/ac settings …", "/ac version", "/ac setup", "/ac scout", "/ac usage …". Forwards to the matching agent-companion skill and passes the arguments through. Installed at user level (~/.claude/skills/ac) by the plugin's setup skill, because a skill inside a plugin is always namespaced by the plugin's name.
+description: Short entry point for the agent-companion plugin — "/ac recommend …", "/ac evaluate …", "/ac routing", "/ac audit …", "/ac brevity …", "/ac rules …", "/ac knowledge …", "/ac settings …", "/ac version", "/ac setup", "/ac scout", "/ac usage …", "/ac ledger …". Forwards to the matching agent-companion skill and passes the arguments through. Installed at user level (~/.claude/skills/ac) by the plugin's setup skill, because a skill inside a plugin is always namespaced by the plugin's name.
 ---
 
 # ac — agent-companion, short form
@@ -32,6 +32,7 @@ through unchanged.
 | `scout` | `agent-companion:calibration-scout` | — |
 | `benchmark <args>` | `agent-companion:model-benchmark` | `node "$AC/scripts/benchmark.mjs" <args>` |
 | `usage <args>` | `agent-companion:usage-analysis` | `node "$AC/scripts/usage-analysis.mjs" <args>` |
+| `ledger <args>` | — | `node "$AC/scripts/feature-ledger.mjs" --html <args>` (the feature ledger: cost and saving or benefit per feature; report-only; prints the written `.html` path) |
 | *(nothing)* | print this table | — |
 
 Invoke the plugin skill with the Skill tool when it is loaded in this session.

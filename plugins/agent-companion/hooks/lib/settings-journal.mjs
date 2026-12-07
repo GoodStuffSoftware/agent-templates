@@ -28,7 +28,8 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, openSync, readSync, closeSync, fstatSync, statSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { stateRootPath, settingsHomePath, claudeDir, pluginName, pluginVersion, TELEMETRY_SCHEMA, isFixtureSession } from './context.mjs';
+import { stateRootPath, settingsHomePath, claudeDir, pluginName, pluginVersion, TELEMETRY_SCHEMA, isFixtureSession, sessionHoldouts, telemetryDir, tailRecords, appendLog } from './context.mjs';
+import { projectOf } from './project-tier.mjs';
 
 export const JOURNAL_FILE = 'settings-changes.jsonl';
 export const SETTING_KEYS = ['model', 'effort', 'plugin_version', 'options'];
@@ -230,5 +231,31 @@ export function readJournal(file = join(stateRootPath(), 'telemetry', JOURNAL_FI
     return readFileSync(file, 'utf8').split('\n').filter((l) => l[0] === '{').flatMap((l) => {
       try { return [JSON.parse(l)]; } catch { return []; }
     });
+  } catch { return []; }
+}
+
+// Holdout rows (ADR 0010, schema v:2). Once per session and ELIGIBLE feature (arm holdout or control; an ineligible
+// session, whose step-down would not change its value, gets no row), at SessionStart of the lead (a subagent's start is
+// the same session, so it is skipped), one row to telemetry/holdout.jsonl. Nothing is injected into the model's
+// context: telling it would bias the arm. A resume or a compact re-fires SessionStart with the same session id;
+// the file's tail is checked so no row is written twice. Never throws. Returns the rows written.
+export function recordHoldouts(p) {
+  try {
+    const sid = p?.session_id;
+    if (typeof sid !== 'string' || !sid || isFixtureSession(sid)) return [];
+    const held = sessionHoldouts(sid);
+    if (!held.length) return [];
+    const file = join(telemetryDir(), 'holdout.jsonl');
+    const done = new Set(tailRecords(file, { filter: (l) => l.includes(sid) }).filter((r) => r?.session_id === sid).map((r) => r.feature));
+    const project = (typeof p.cwd === 'string' && p.cwd ? projectOf(p.cwd) : null) || null;
+    const at = new Date().toISOString();
+    const rows = [];
+    for (const { feature, arm, base, mode } of held) {
+      if (done.has(feature)) continue;
+      const row = { v: 2, at, session_id: sid, project, feature, arm, base, mode };
+      appendLog('holdout.jsonl', row);
+      rows.push(row);
+    }
+    return rows;
   } catch { return []; }
 }

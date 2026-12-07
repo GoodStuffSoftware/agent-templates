@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.33.0",
+  "version": "0.34.0",
   "license": "PolyForm-Small-Business-1.0.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
@@ -163,6 +163,24 @@
       "description": "Keep a local git history of the memory corpus (~/.claude/projects/*/memory/) in a separate repository under ~/.claude/agent-companion/memory-vault/, so a rewrite or truncation is no longer unrecoverable. Strictly read-only against the live corpus — it is a mirrored copy, never a git working tree of the corpus itself (see docs/adr/0001-memory-corpus-backup-vault.md). DEFAULT OFF, like memory_search/memory_brief, because this plugin is distributed publicly and turning this on writes a second, permanent, versioned copy of someone's personal memory to disk. `sync()` checks this option as its first line, so a hand run of `node scripts/memory-vault.mjs sync` with the option off is a no-op — set this option, or CLAUDE_PLUGIN_OPTION_MEMORY_VAULT, to actually sync. Stricter than memory-doctor.mjs and memory-search.mjs, which do not gate their CLI path on a master option at all.",
       "default": false
     },
+    "holdout_rate": {
+      "type": "number",
+      "title": "Feature holdout rate",
+      "description": "Share of sessions, per listed feature and independently, that run with that feature stepped down one level from its effective value (the delegation guard: block to warn, warn to off; other features: on to off) so the feature ledger can measure what the feature saves. A session whose step-down would not change the value (the guard is already off) is not part of the test. A session is chosen by a fixed hash of its session id (subagents share the parent's id, so a whole session is in one arm). No text tells the model it is held out. 0 disables holdouts; values above 0.5 count as 0.5. Default 0.05 is the shipped value: 5 percent is enough sessions for a ledger comparison within a few weeks while 95 percent keep every feature on.",
+      "default": 0.05
+    },
+    "holdout_features": {
+      "type": "string",
+      "title": "Features eligible for holdout",
+      "description": "Comma separated feature ids (see scripts/lib/feature-registry.mjs) that holdout_rate applies to. Only token-class features with a holdout mode are eligible; safety guards never are. Default delegation_guard is the shipped starting set of one; the list grows as the ledger statuses settle.",
+      "default": "delegation_guard"
+    },
+    "holdout_override_explicit": {
+      "type": "string",
+      "title": "Holdout may override explicit settings for",
+      "description": "Comma separated feature ids. A holdout replaces a feature's default value only; your own setting always wins, unless the feature is listed here, which is your consent for a held-out session to override it. An explicitly empty setting counts as unset, so it is a default. Empty by default (shipped value: human settings always win).",
+      "default": ""
+    },
     "telemetry_endpoint": {
       "type": "string",
       "title": "Telemetry endpoint",
@@ -239,6 +257,12 @@
       "type": "boolean",
       "title": "Daily checkup of plan usage",
       "description": "Once a day the scout works out the previous 08:00Z to 08:00Z day's plan usage from your local transcripts (main sessions and subagents) with no model call and no network, in a detached hidden background process that reads only the bytes added since its last run. It appends one JSON line per day to daily-checkup-history.jsonl in the scout state dir: the day's share of the weekly limit (main and subagent), the week so far and the pace at reset, spawns by TYPE:/ROLE: brief line and by rung with units per spawn, subagent compactions per 100 spawns and the share of subagent units above 150K context, context-ceiling nudges, and which scheduled changes (rollout.json) were active. The next MAIN session start shows ONE line about the latest day, once per day (subagents get nothing). Off = no scan, no history, no line.",
+      "default": true
+    },
+    "feature_ledger": {
+      "type": "boolean",
+      "title": "Weekly feature ledger",
+      "description": "About once a week the scout starts the feature ledger in a detached hidden background process, through the resource queue (waits at most one hour for the box), when the newest ledger file is older than 7 days. It reads your local transcripts and plugin telemetry only (no model call, no network), writes a JSON and an HTML report under the scout state dir (ledger/), and the scout then reports deprecation candidates as a signal. Report-only: nothing is switched off. Off = no weekly run and no signal; `node scripts/feature-ledger.mjs` still works by hand.",
       "default": true
     },
     "decision_register": {

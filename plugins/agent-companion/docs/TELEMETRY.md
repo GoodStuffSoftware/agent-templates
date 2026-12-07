@@ -1043,3 +1043,11 @@ cap applies).
 Fields documented above will not be removed or repurposed within a major
 version. Anything not documented here is internal and may change without
 notice.
+
+## Feature holdout (`telemetry/holdout.jsonl`)
+
+A small share of sessions run with one feature stepped down one level from its effective value, so the feature ledger can compare a feature's saving or benefit against sessions where it ran lower (ADR 0010). The step is part of the registry (`holdout` in `scripts/lib/feature-registry.mjs`): the delegation guard goes block to warn, or warn to off; a feature whose holdout mode is a single value (off) goes on to off. Per feature and independently, a session is held out when a sha256 of `session_id`, the feature id and the fixed salt `ac-holdout-v1` falls below `holdout_rate` (default 0.05, shipped value; clamped to 0 to 0.5; 0 disables holdouts). Subagents share the parent session id, so a whole session, workers included, sits in one arm. `holdout_features` (default `delegation_guard`, a shipped starting set of one) lists the features the rate applies to. Only token-class features that carry a `holdout` mode can be listed; safety guards never are.
+
+A session is ELIGIBLE for a listed feature when the step-down value differs from the base (the effective value without a holdout; a base already off has nothing lower) and the base comes from the default or the feature is listed in `holdout_override_explicit` (default empty; listing it is your consent). An explicitly empty setting counts as unset, so as default. Ineligible sessions get no row and no override. The model is never told it is held out.
+
+At SessionStart, once per session and eligible feature, one row is appended: `{v:2, at, session_id, project, feature, arm, base, mode}`. `base` is the effective value without a holdout, `mode` the value the session runs with. `arm` is `holdout` when the hash is below `holdout_rate` (the override applies, `mode` is the step-down) and `control` otherwise (`mode` equals `base`), so the ledger compares exactly the eligible sessions.

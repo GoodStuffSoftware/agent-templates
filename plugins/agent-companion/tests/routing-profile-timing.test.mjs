@@ -98,6 +98,9 @@ function stageTree(tag, contextSource, extra = []) {
   };
   stage(contextSource);
   for (const m of extra) stage(`from './${m}'`);
+  // hooks/lib/holdout.mjs reads the feature registry (feature holdout, 0.34.0)
+  mkdirSync(join(dir, 'scripts', 'lib'), { recursive: true });
+  copyFileSync(join(PLUGIN_ROOT, 'scripts', 'lib', 'feature-registry.mjs'), join(dir, 'scripts', 'lib', 'feature-registry.mjs'));
   copyFileSync(join(PLUGIN_ROOT, 'config', 'model-tiers.json'), join(dir, 'config', 'model-tiers.json'));
   copyFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), join(dir, '.claude-plugin', 'plugin.json'));
   return dir;
