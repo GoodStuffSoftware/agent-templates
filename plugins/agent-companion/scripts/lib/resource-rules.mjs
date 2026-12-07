@@ -19,6 +19,9 @@ export const BOX = 'box';
 export const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const SHIPPED = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'config', 'resource-rules.json');
 const CLEARS_MAX_BYTES = 512 * 1024;
+// grants.jsonl keeps 20 generations of 512 KB: the feature ledger's 28-day window needs the whole span. Measured row rate: about 800 grants
+// a day at about 330 bytes, so 512 KB holds about two days and 20 generations about 40 days (about 10 MB).
+export const GRANTS_KEEP = 20;
 
 export function claudeHome(env = process.env) {
   return env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude');
@@ -226,13 +229,17 @@ export function appendClear(dir, rec) {
 }
 
 /**
- * Append one JSON row to a ledger log, rotating at 512 KB to <file>.1 (one generation). Never throws: a log
- * failure never blocks the queue. Shared by clears.jsonl, grants.jsonl and reaps.jsonl (scripts/lib/reaper.mjs).
+ * Append one JSON row to a ledger log, rotating at 512 KB to <file>.1 (`keep` generations, default one: .1 shifts to .2 and so on, the
+ * oldest is overwritten). Never throws: a log failure never blocks the queue. Shared by clears.jsonl, grants.jsonl and reaps.jsonl
+ * (scripts/lib/reaper.mjs).
  */
-export function appendRotatingJsonl(file, rec) {
+export function appendRotatingJsonl(file, rec, keep = 1) {
   try {
     try {
-      if (statSync(file).size > CLEARS_MAX_BYTES) renameSync(file, `${file}.1`);
+      if (statSync(file).size > CLEARS_MAX_BYTES) {
+        for (let i = keep - 1; i >= 1; i -= 1) { try { renameSync(`${file}.${i}`, `${file}.${i + 1}`); } catch { /* generation not there yet */ } }
+        renameSync(file, `${file}.1`);
+      }
     } catch { /* no log yet */ }
     appendFileSync(file, `${JSON.stringify(rec)}\n`);
   } catch { /* a log failure never blocks the queue */ }
@@ -263,15 +270,19 @@ export const grantsFile = (dir) => join(dir, 'grants.jsonl');
  * clears.jsonl (to grants.jsonl.1). Never throws: a log failure never blocks the queue.
  */
 export function appendGrant(dir, rec) {
-  appendRotatingJsonl(grantsFile(dir), rec);
+  appendRotatingJsonl(grantsFile(dir), rec, GRANTS_KEEP);
 }
 
-/** Grant rows with ts >= now - sinceMs, oldest first (reads grants.jsonl.1 too). Torn lines are skipped. */
+/**
+ * Grant rows with ts >= now - sinceMs, oldest first (reads every kept generation, grants.jsonl.<GRANTS_KEEP> down to .1, then the live
+ * file). A generation whose last write is older than the cutoff holds no row inside it and is skipped. Torn lines are skipped.
+ */
 export function readGrants(dir, { sinceMs = 24 * 3600_000, now = Date.now() } = {}) {
   const out = [];
-  for (const file of [`${grantsFile(dir)}.1`, grantsFile(dir)]) {
+  const files = [grantsFile(dir)]; for (let i = 1; i <= GRANTS_KEEP; i += 1) files.unshift(`${grantsFile(dir)}.${i}`);
+  for (const file of files) {
     let raw = '';
-    try { raw = readFileSync(file, 'utf8'); } catch { continue; }
+    try { if (statSync(file).mtimeMs < now - sinceMs) continue; raw = readFileSync(file, 'utf8'); } catch { continue; }
     for (const line of raw.split('\n')) {
       if (!line) continue;
       try {

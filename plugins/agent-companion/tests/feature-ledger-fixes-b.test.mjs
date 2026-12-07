@@ -2,11 +2,12 @@
 // history tolerance, per-line hook attribution. Synthetic fixtures only.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
+import { appendGrant, readGrants, grantsFile, GRANTS_KEEP } from '../scripts/lib/resource-rules.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import './helpers.mjs';
-import { holdoutEstimates, buildLedger, scanTranscripts } from '../scripts/lib/feature-ledger-lib.mjs';
+import { holdoutEstimates, buildLedger, scanTranscripts, collectGrants } from '../scripts/lib/feature-ledger-lib.mjs';
 import { REGISTRY } from '../scripts/lib/feature-registry.mjs';
 
 const H0 = Date.parse('2026-11-30T00:00:00Z');
@@ -56,6 +57,40 @@ test('finding 7: outcome counters are cut by the line timestamp, not summed per 
     assert.equal(await count('2026-11-10T00:00:00Z', '2026-12-01T00:00:00Z'), 1, 'only the probe inside the window');
     assert.equal(await count('2026-10-01T00:00:00Z', '2026-11-10T00:00:00Z'), 2);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('finding 9: grants.jsonl keeps many generations, readGrants reads them all, collectGrants reports the covered span', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ledger-fixb-g-'));
+  try {
+    const pad = 'x'.repeat(1024); const DAY = 864e5; const until = Date.parse('2026-12-07T00:00:00Z');
+    // 1500 rows of about 1 KB, one per 30 minutes (31 days back from `until`): rotates through several generations
+    for (let i = 0; i < 1500; i++) appendGrant(dir, { ts: until - (1500 - i) * 30 * 60_000, waitedMs: 5, pad });
+    assert.ok(existsSync(`${grantsFile(dir)}.2`), 'more than one rotated generation is kept');
+    assert.equal(readGrants(dir, { sinceMs: Infinity }).length, 1500, 'every generation is read');
+    assert.equal(readGrants(dir, { sinceMs: 3600_000, now: until }).length, 2, 'a short read still finds the newest rows');
+    const info = {};
+    const rows = collectGrants(dir, until - 28 * DAY, until, info);
+    assert.ok(rows.length > 1300 && rows.length < 1500);
+    assert.ok(info.coverage_days > 27.9 && info.coverage_days <= 28, `a log older than the window covers all 28 days, got ${info.coverage_days}`);
+    const short = {}; collectGrants(dir, until - 60 * DAY, until, short);
+    assert.ok(short.coverage_days > 30 && short.coverage_days < 32, 'a window longer than the log covers what the log holds');
+    assert.equal(GRANTS_KEEP >= 15, true, '28 days at about 800 rows of 330 bytes needs 15 generations of 512 KB');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('finding 9: a benefit counted over a shorter span than the window is scaled to the window and flagged', () => {
+  const DAY = 864e5; const until = Date.parse('2026-12-07T00:00:00Z'); const since = until - 28 * DAY;
+  const row = (i) => ({ ts: until - i * 3600_000, _t: until - i * 3600_000, at: new Date(until - i * 3600_000).toISOString(), event: 'queued', waitedMs: 90_000, wait_ms: 90_000, waitedBy: { box: 90_000 }, limiting: ['box'], kind: 'run' });
+  const grants = Array.from({ length: 40 }, (_, i) => row(i));
+  const scan = { sessions: new Map(), injections: [], totalUnits: 100, files: 0, denyRows: [] };
+  const mk = (coverage) => buildLedger({ scan, telemetry: { denials: [], bashTail: [], readDedupe: [], holdout: [], resourceGrants: grants, ...(coverage ? { resourceGrantsCoverage: coverage } : {}) }, since, until });
+  const get = (l) => l.features.find((f) => f.id === 'resource_gate').benefit;
+  const full = get(mk({ first_ts: since, coverage_days: 28 }));
+  assert.equal(full.count, 40); assert.equal(full.partial_window, undefined); assert.equal(full.coverage_days, 28);
+  const part = get(mk({ first_ts: until - 4 * DAY, coverage_days: 4 }));
+  assert.equal(part.source_rows, 40); assert.equal(part.count, 280, '40 rows over 4 of 28 days: x7'); assert.equal(part.partial_window, true); assert.equal(part.coverage_days, 4);
+  const none = get(mk(null));
+  assert.equal(none.count, 40); assert.equal(none.coverage_days, undefined);
 });
 
 test('finding 6: a corrections outcome (placeholder unitsPer) is report-only; status falls back to the usage driver', () => {

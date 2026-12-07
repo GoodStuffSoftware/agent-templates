@@ -645,9 +645,13 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     // A benefit with a source counts the rows of that telemetry file that pass the named filter; that count replaces the count of the
     // feature's own firings (a deny, a handoff notice). source_rows is the filtered row count, set only for such entries.
     const srcRows = e.benefit?.source ? benefitRows(e.benefit.source, telemetry) : null;
-    const bCount = srcRows ? srcRows.length : cnt.activity; const bLow = srcRows ? srcRows.length : cnt.benefit;
+    // grants.jsonl keeps a bounded span: when it covers less of the window than the window is long, the count is scaled to the window and flagged partial_window (the lower bound stays the raw count)
+    const cov = srcRows && e.benefit.source.file === 'grants.jsonl' ? telemetry.resourceGrantsCoverage?.coverage_days : undefined;
+    const winDays = (until - since) / DAY_MS; const partial = Number.isFinite(cov) && cov > 0 && cov < winDays - 0.5;
+    const bCount = srcRows ? (partial ? Math.round(srcRows.length * winDays / cov) : srcRows.length) : cnt.activity; const bLow = srcRows ? srcRows.length : cnt.benefit;
     const benefit = e.benefit ? { metric: e.benefit.metric, count: bCount, lower: e.class === 'safety' ? poissonLower(bLow) : 0, ...(e.class === 'safety' ? {} : { activity: true }),
       ...(srcRows ? { source_rows: srcRows.length, source: e.benefit.source.file, filter: e.benefit.source.where } : {}),
+      ...(Number.isFinite(cov) ? { coverage_days: Math.round(cov * 100) / 100, ...(partial ? { partial_window: true, window_days: Math.round(winDays * 100) / 100 } : {}) } : {}),
       ...(e.benefit.context_handoffs ? { handoff_sessions: handoffSessions.get(e.id)?.size || 0 } : {}) } : null;
     const net = bs?.net || null;
     let verdict = classifyStatus({ saving: e.saving, benefit, net, events: cnt.events });
@@ -708,9 +712,16 @@ export const TELEMETRY_FILES = [
 
 // The resource queue's grants.jsonl (epoch-ms `ts`, `waitedMs`) read as telemetry rows: `at` ISO, `_t` ms, plus `event: 'queued'` and `wait_ms`
 // so the resource_gate benefit filter (BENEFIT_FILTERS.resource_gate_serialized) reads them unchanged. A missing file is [].
-export function collectGrants(dir, since, until) {
+// `info`, when given, receives { first_ts, coverage_days }: the oldest grant the queue still keeps and the days of the window it covers
+// (the window start or that first grant, whichever is later, to the window end). The log keeps about 40 days (GRANTS_KEEP), more than the window.
+export function collectGrants(dir, since, until, info = null) {
   let rows = [];
   try { rows = readGrants(dir, { sinceMs: Infinity }); } catch { return []; }
+  if (info) {
+    const ts = rows.map((r) => Number(r.ts)).filter(Number.isFinite);
+    info.first_ts = ts.length ? Math.min(...ts) : null;
+    info.coverage_days = ts.length ? Math.max(0, (until - Math.max(since, info.first_ts)) / DAY_MS) : 0;
+  }
   return rows.filter((r) => Number.isFinite(Number(r.ts)) && Number(r.ts) >= since && Number(r.ts) <= until)
     .map((r) => ({ ...r, at: new Date(Number(r.ts)).toISOString(), _t: Number(r.ts), event: 'queued', wait_ms: Number(r.waitedMs ?? r.wait_ms) || 0 }));
 }
@@ -718,11 +729,12 @@ export function collectGrants(dir, since, until) {
 // grantsDir: where the resource queue keeps grants.jsonl (ci-budget's budgetDir(); the CLI passes it); defaults to the telemetry dir.
 export async function collectTelemetry(dir, since, until, { grantsDir = dir } = {}) {
   const rd = (f, k) => readJsonl(join(dir, f), k, since, until);
+  const grantsInfo = {};
   return {
     denials: rd('denials.jsonl', 'at'), bashTail: rd('bash-tail.jsonl', 'at'), readDedupe: rd('read-dedupe.jsonl', 'at'),
     holdout: rd('holdout.jsonl', 'at').filter((r) => r.v === 2), subagentContext: rd('subagent-context.jsonl', 'at'),
     ...Object.fromEntries(TELEMETRY_FILES.map(([key, file]) => [key, rd(file, 'at')])),
-    resourceGrants: collectGrants(grantsDir, since, until),
+    resourceGrants: collectGrants(grantsDir, since, until, grantsInfo), resourceGrantsCoverage: grantsInfo,
   };
 }
 
