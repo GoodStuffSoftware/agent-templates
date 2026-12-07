@@ -2,10 +2,12 @@
 // code-graph.mjs: opt-in code graph through the open-source graphify tool, as a CLI and a library.
 // Design, forks and measured cost: docs/adr/0009-code-graph-opt-in.md.
 //
-//   node code-graph.mjs status [--cwd D] [--json]
-//   node code-graph.mjs build  [--cwd D] [--background]
-//   node code-graph.mjs update [--cwd D] [--background]
-//   node code-graph.mjs query "<question>" [--cwd D] [--budget N]
+//   node code-graph.mjs status [--repo PATH] [--cwd D] [--json]
+//   node code-graph.mjs build  [--repo PATH] [--cwd D] [--background]
+//   node code-graph.mjs update [--repo PATH] [--cwd D] [--background]
+//   node code-graph.mjs query "<question>" [--repo PATH | --all] [--cwd D] [--budget N]
+//     --repo PATH names a repo outright (an alias of --cwd). From a plain folder that holds repos (not itself in a git repo),
+//     status lists each matching repo below it, and query takes --all to ask each of them.
 //   node code-graph.mjs stats [--since 7d]     nudges, queries and the follow-up rate, read from the telemetry log
 //
 // Library for hooks (never spawns, reads config and one small state file):
@@ -117,6 +119,8 @@ export function repoIdentity(cwd) {
 
 const listOf = (v) => String(v || '').split(/[,;\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
 
+const matchesProjects = (names, wanted) => names.some((n) => wanted.some((w) => n.toLowerCase().startsWith(w)));
+
 /** Is the code graph on for the repo around cwd? Reads options and .git files only; never spawns. */
 export function isEnabled(cwd) {
   try {
@@ -125,9 +129,115 @@ export function isEnabled(cwd) {
     if (wanted.length === 0) return false;
     const id = repoIdentity(cwd);
     if (!id) return false;
-    return id.names.some((n) => wanted.some((w) => n.toLowerCase().startsWith(w)));
+    return matchesProjects(id.names, wanted);
   } catch { return false; }
 }
+
+// ---------- workspace folders: a session cwd that is not in a repo but holds repos ----------
+//
+// A session often starts in a plain folder (not a git repo) that holds several repos, for example <workspace>/repos/<repo>.
+// workspaceRepos finds the repos up to WS_MAX_DEPTH levels below that folder whose names match code_graph_projects (the same
+// prefix match as isEnabled, on the folder name and the main checkout's name). The walk is bounded (a directory cap, hidden
+// and tool folders skipped, no descent into any repo) and its result is cached per folder, so a hook pays one small file read.
+// Prior art for the bounded scan: VS Code's git.repositoryScanMaxDepth and git.repositoryScanIgnoredFolders settings.
+
+export const WS_MAX_DEPTH = 2;
+/** Most directories one workspace scan examines; a bigger tree is scanned only this far and flagged capped. */
+export const WS_SCAN_MAX_DIRS = 300;
+/** A cached resolution older than this is rescanned (a repo cloned into the folder shows up within this time). */
+export const WS_CACHE_MS = 10 * 60 * 1000;
+/** After a failed build or update, do not start another for this long. */
+export const BACKOFF_MS = 15 * 60 * 1000;
+
+/** The files that belong to one workspace folder, under <state>/code-graph/. */
+export function workspacePaths(cwd) {
+  const dir = join(stateDir(), 'code-graph');
+  const h = createHash('sha1').update(normPath(cwd)).digest('hex').slice(0, 10);
+  return { dir, cache: join(dir, `workspace-${h}.json`), lock: join(dir, `workspace-${h}.lock.json`), kick: join(dir, `workspace-${h}-kick.json`) };
+}
+
+/**
+ * Bounded walk below base for git repos whose names match `wanted` (already lower-cased entries).
+ * { repos: [{ root, name, key }], scanned, capped }. Never enters a repo (matched or not), a hidden folder or a tool folder.
+ */
+export function scanWorkspace(base, wanted, { maxDirs = WS_SCAN_MAX_DIRS, maxDepth = WS_MAX_DEPTH } = {}) {
+  const repos = [];
+  let scanned = 0;
+  let capped = false;
+  let level = [resolve(base)];
+  for (let depth = 1; depth <= maxDepth && level.length && !capped; depth++) {
+    const next = [];
+    for (const dir of level) {
+      let entries;
+      try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+      for (const e of entries) {
+        if (!e.isDirectory() || e.name.startsWith('.') || SCAN_SKIP.has(e.name)) continue;
+        if (scanned >= maxDirs) { capped = true; break; }
+        scanned++;
+        const child = join(dir, e.name);
+        let isRepo = false;
+        try { isRepo = existsSync(join(child, '.git')); } catch { /* unreadable: not a repo */ }
+        if (isRepo) {
+          const id = repoIdentity(child);
+          if (id && matchesProjects(id.names, wanted)) repos.push({ root: id.root, name: basename(id.root), key: id.key });
+        } else if (depth < maxDepth) next.push(child);
+      }
+      if (capped) break;
+    }
+    level = next;
+  }
+  repos.sort((a, b) => a.root.localeCompare(b.root));
+  return { repos, scanned, capped };
+}
+
+/**
+ * The matching repos below cwd when cwd itself is not inside a git repo; empty when the option is off, nothing is listed, cwd is
+ * in a repo, or nothing matches. Cached per folder (WS_CACHE_MS, and until code_graph_projects changes). Never spawns.
+ * { repos, cached, capped }
+ */
+export function workspaceRepos(cwd, { now = Date.now(), maxDirs = WS_SCAN_MAX_DIRS, refresh = false } = {}) {
+  const none = { repos: [], cached: false, capped: false };
+  try {
+    if (String(opt('code_graph', 'off')).trim().toLowerCase() !== 'nudge') return none;
+    const wanted = listOf(opt('code_graph_projects', ''));
+    if (wanted.length === 0) return none;
+    const base = resolve(cwd || process.cwd());
+    if (findRepoRoot(base)) return none;
+    const wp = workspacePaths(base);
+    const wantedKey = wanted.join(',');
+    const c = refresh ? null : readJson(wp.cache);
+    if (c && c.wanted === wantedKey && Array.isArray(c.repos) && now - Number(c.at || 0) < WS_CACHE_MS && now >= Number(c.at || 0)) {
+      if (c.repos.every((r) => existsSync(join(r.root, '.git')))) return { repos: c.repos, cached: true, capped: !!c.capped };
+    }
+    const s = scanWorkspace(base, wanted, { maxDirs });
+    try { writeJsonAtomic(wp.cache, { at: now, wanted: wantedKey, base, repos: s.repos, scanned: s.scanned, capped: s.capped }); } catch { /* cache is advisory */ }
+    return { repos: s.repos, cached: false, capped: s.capped };
+  } catch { return none; }
+}
+
+/** The repos in `repos` that contain one of the absolute paths; a path outside every repo selects nothing. */
+export function reposContaining(repos, absPaths) {
+  const sep = (p) => normPath(p).replace(/\\/g, '/').replace(/\/+$/, '');
+  const hit = new Set();
+  for (const p of absPaths) {
+    const n = sep(p);
+    for (const r of repos) { const root = sep(r.root); if (n === root || n.startsWith(`${root}/`)) hit.add(r.root); }
+  }
+  return repos.filter((r) => hit.has(r.root));
+}
+
+/** Does a session start need to run a build or update for this graph? (Missing or stale, not over the cap, not running, not backing off.) */
+export function needsRun(info, now = Date.now()) {
+  if (!info) return false;
+  if (info.overCap && !info.excludesChanged) return false;
+  if (info.hasGraph && !info.stale) return false;
+  if (info.building) return false;
+  const la = info.lastAttempt;
+  return !(la && la.outcome !== 'ok' && now - Number(la.at || 0) < BACKOFF_MS);
+}
+
+/** Is a workspace worker (one build after another) running for this folder? */
+export function workspaceBusy(cwd) { return !!lockHolder(workspacePaths(resolve(cwd || process.cwd()))); }
 
 // ---------- excludes: what the graph leaves out (kept in options and the state dir, never in the repo) ----------
 //
@@ -550,6 +660,44 @@ export function startBackground(action, cwd) {
   }
 }
 
+/**
+ * Start one detached, hidden worker that builds or updates the matching repos below a workspace folder one after another
+ * (never in parallel). Single-flight per folder. { started, reason, line }
+ */
+export function startWorkspaceBackground(cwd) {
+  try {
+    const base = resolve(cwd || process.cwd());
+    const ws = workspaceRepos(base);
+    if (!ws.repos.length) return { started: false, reason: 'no-repo', line: 'code-graph: no matching repo below this folder' };
+    const wp = workspacePaths(base);
+    if (lockHolder(wp)) return { started: false, reason: 'locked', line: 'code-graph: a workspace run is already in progress' };
+    mkdirSync(wp.dir, { recursive: true });
+    const child = spawn(process.execPath, [SELF, '_worker_ws', '--cwd', base], { detached: true, windowsHide: true, stdio: 'ignore', env: process.env });
+    child.on('error', () => {});
+    child.unref();
+    logRun({ action: 'workspace', repo: 'workspace', durationMs: 0, outcome: 'started', background: true, repos: ws.repos.length });
+    return { started: true, reason: 'started', line: `code-graph: build started in the background for ${ws.repos.length} repo(s) below this folder, one at a time` };
+  } catch (e) {
+    return { started: false, reason: 'failed', line: `code-graph: could not start (${String(e?.message || e).slice(0, 120)})` };
+  }
+}
+
+/** The body of the workspace worker: each matching repo that needs it, in turn, through the one build path (runAction). */
+export async function runWorkspace(cwd) {
+  const base = resolve(cwd || process.cwd());
+  const wp = workspacePaths(base);
+  if (!takeLock(wp)) return [];
+  const results = [];
+  try {
+    for (const r of workspaceRepos(base, { refresh: true }).repos) {
+      const info = graphInfo(r.root);
+      if (!needsRun(info)) continue;
+      results.push({ repo: r.name, ...(await runAction(info.hasGraph ? 'update' : 'build', r.root)) });
+    }
+  } finally { dropLock(wp); }
+  return results;
+}
+
 // ---------- query ----------
 
 /** Cap text at budgetTokens of output; cuts at a line break and says how much was cut. */
@@ -661,6 +809,8 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--cwd') o.cwd = argv[++i];
+    else if (a === '--repo') o.repo = argv[++i];
+    else if (a === '--all') o.all = true;
     else if (a === '--since') o.since = argv[++i];
     else if (a === '--budget') o.budget = Number(argv[++i]);
     else if (a === '--background') o.background = true;
@@ -673,10 +823,18 @@ function parseArgs(argv) {
 export async function main(argv) {
   const o = parseArgs(argv);
   const cmd = o._[0];
-  const cwd = o.cwd || process.cwd();
+  const cwd = o.repo || o.cwd || process.cwd(); // --repo <path> names a repo (or any folder in it) outright, from any cwd
   const say = (s) => { if (s) process.stdout.write(`${s}\n`); };
   if (cmd === 'status') {
     const t0 = Date.now();
+    const ws = findRepoRoot(cwd) ? null : workspaceRepos(cwd);
+    if (ws && ws.repos.length) { // a workspace folder: the status of each matching repo below it
+      const all = ws.repos.map((r) => statusInfo(r.root));
+      if (o.json) say(JSON.stringify(all));
+      else all.forEach((s, i) => { if (i) say(''); for (const l of statusLines(s)) say(l); });
+      logRun({ action: 'status', repo: 'workspace', durationMs: Date.now() - t0, outcome: 'ok', repos: all.length });
+      return 0;
+    }
     const s = statusInfo(cwd);
     if (s.enabled) logRun({ action: 'status', repo: s.key, durationMs: Date.now() - t0, outcome: 'ok' });
     if (o.json) say(JSON.stringify(s));
@@ -688,6 +846,7 @@ export async function main(argv) {
     say((await runAction(cmd, cwd)).line);
     return 0;
   }
+  if (cmd === '_worker_ws') { await runWorkspace(cwd); return 0; }
   if (cmd === '_worker') {
     await runAction(o._[1] === 'build' ? 'build' : 'update', cwd);
     return 0;
@@ -704,11 +863,24 @@ export async function main(argv) {
   }
   if (cmd === 'query') {
     const q = o._.slice(1).join(' ').trim();
-    if (!q) { process.stderr.write('usage: code-graph.mjs query "<question>" [--budget N] [--cwd D]\n'); return 2; }
-    say(runQuery(q, cwd, Number.isFinite(o.budget) && o.budget > 0 ? o.budget : DEFAULT_QUERY_BUDGET).text);
+    if (!q) { process.stderr.write('usage: code-graph.mjs query "<question>" [--repo PATH | --all] [--budget N] [--cwd D]\n'); return 2; }
+    const budget = Number.isFinite(o.budget) && o.budget > 0 ? o.budget : DEFAULT_QUERY_BUDGET;
+    const ws = findRepoRoot(cwd) ? null : workspaceRepos(cwd);
+    if (ws && ws.repos.length) {
+      // A workspace folder holds several repos: --all asks each in turn; a lone match is used; else name one with --repo.
+      if (o.all) {
+        const each = Math.max(500, Math.floor(budget / ws.repos.length));
+        for (const r of ws.repos) { say(`## ${r.name}`); say(runQuery(q, r.root, each).text); }
+        return 0;
+      }
+      if (ws.repos.length === 1) { say(runQuery(q, ws.repos[0].root, budget).text); return 0; }
+      process.stderr.write(`code-graph: this folder holds ${ws.repos.length} repos; pick one with --repo <path>, or use --all:\n${ws.repos.map((r) => `  ${r.root}`).join('\n')}\n`);
+      return 2;
+    }
+    say(runQuery(q, cwd, budget).text);
     return 0;
   }
-  process.stderr.write('usage: code-graph.mjs status|build|update|query|stats ... [--cwd D] [--background] [--json] [--budget N] [--since 7d]\n');
+  process.stderr.write('usage: code-graph.mjs status|build|update|query|stats ... [--cwd D] [--repo PATH] [--all] [--background] [--json] [--budget N] [--since 7d]\n');
   return 2;
 }
 
