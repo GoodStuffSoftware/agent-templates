@@ -3,10 +3,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './isolate.mjs';
-import { mkdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, mkdtempSync, rmSync, cpSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { makeFixture, runHook, readJsonl } from './helpers.mjs';
+import { spawnSync } from 'node:child_process';
+import { makeFixture, runHook, readJsonl, PLUGIN_ROOT } from './helpers.mjs';
 import { CHECKS } from '../scripts/checks.mjs';
 
 // --- 1. self_review_parity acts only on an injected protocol ---------------------------------
@@ -138,4 +139,50 @@ test('memory-index: an exact-case link in a sub-index is reached; a wrong-case o
     assert.deepEqual(r.data.broken, ['B.md']);
     assert.deepEqual(r.data.ruleOrphans, ['b.md']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- 6. ladder_check: one unresolved problem is one row per project ---------------------------------
+
+test('ladder-check: an unchanged problem is one row; a changed problem, a clean check, and another project each add one', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const root = join(dir, '.claude', 'plugins', 'cache', 'agent-templates', 'agent-companion', 'x');
+    for (const d of ['hooks', 'config', 'agents', '.claude-plugin']) cpSync(join(PLUGIN_ROOT, d), join(root, d), { recursive: true });
+    const rows = () => {
+      const f = join(process.env.AGENT_COMPANION_STATE_DIR, 'telemetry', 'ladder-check.jsonl');
+      return existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    };
+    const run = (sid, cwd) => spawnSync(process.execPath, [join(root, 'hooks', 'ladder-check.mjs')], {
+      windowsHide: true, encoding: 'utf8', input: JSON.stringify({ session_id: sid, cwd, source: 'startup' }), env: { ...process.env }, timeout: 15000,
+    });
+    const projA = join(dir, 'proj-a');
+    const projB = join(dir, 'proj-b');
+    const kept = readFileSync(join(root, 'agents', 'ac-browser-opus.md'), 'utf8');
+    rmSync(join(root, 'agents', 'ac-browser-opus.md'));
+    for (const s of ['s1', 's2', 's3']) {
+      const res = run(s, projA);
+      assert.match(res.stdout, /is missing/, 'the lead is told every session');
+    }
+    assert.equal(rows().length, 1, 'three sessions with the same missing rung: one row');
+    assert.deepEqual([rows()[0].kind, rows()[0].told], ['missing', true]);
+    assert.ok(rows()[0].project);
+    run('s4', projB);
+    assert.equal(rows().length, 2, 'another project has its own first row');
+    // A different problem set in project A is a changed problem: a new row.
+    rmSync(join(root, 'agents', 'ac-browser.md'));
+    run('s5', projA);
+    assert.equal(rows().length, 3);
+    run('s6', projA);
+    assert.equal(rows().length, 3, 'still the same problem');
+    // Fixed: a clean row, then a recurrence counts again.
+    writeFileSync(join(root, 'agents', 'ac-browser-opus.md'), kept);
+    cpSync(join(PLUGIN_ROOT, 'agents', 'ac-browser.md'), join(root, 'agents', 'ac-browser.md'));
+    run('s7', projA);
+    assert.equal(rows().length, 4);
+    assert.equal(rows()[3].kind, 'none');
+    rmSync(join(root, 'agents', 'ac-browser-opus.md'));
+    run('s8', projA);
+    assert.equal(rows().length, 5, 'a recurrence after a clean check is new');
+    assert.equal(rows()[4].kind, 'missing');
+  } finally { cleanup(); }
 });
