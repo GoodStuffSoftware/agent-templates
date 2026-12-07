@@ -132,8 +132,11 @@ the repo itself (worktrees), none of which sessions edit.
 - **Automatic excludes.** Before a full build the plugin walks the repo (never from a hook) and excludes every subfolder that
   holds a `.git` file or folder: nested worktrees, submodules, vendored clones. It does not enter one it finds, and skips
   `node_modules`, `.venv`, `venv`, `__pycache__`, bounded to 50,000 directories.
-- **A changed list rebuilds once.** The state records a hash of the patterns used; when it differs, the next run clears the
-  out directory and does a full `extract` (an `update` would keep graphify's stored list).
+- **A changed list rebuilds once.** The state records the patterns used. When a pattern is new since the last full build, or
+  a configured one was dropped, the next run sets the old graph aside and does a full `extract` (an `update` keeps
+  graphify's stored list: checked against graphify 0.9.127, where an `update` after an excluded build left a file added
+  to the excluded folder out of the graph); a failed build puts the old graph back. A nested repo that disappears, such as
+  a removed worktree, does not force a rebuild.
 - **Over the cap.** `status`, `query`, the session-start line and the nudge compare `graph.json` with the cap (read the way
   graphify reads it). Over it: `status` warns, `query` does not start graphify, no refresh is started while the excludes are
   unchanged (graphify cannot open the file to update it), the session line says "too large; add excludes", and the nudge says
@@ -158,7 +161,8 @@ nudge.
   command. A Grep, Glob or Bash search whose path lies inside one matched repo points at that repo only. The cap and backoff
   counters are unchanged (counted per agent per session); an over-cap graph still gets stage A's "too large" line.
 - **Build kick.** One detached worker, under a workspace lock, builds or updates each matched repo in turn through the
-  existing build path, so several repos never build at once. The session-start hook stays non-blocking.
+  existing build path, so several repos never build at once; the worker refreshes the lock before each repo. The
+  session-start hook stays non-blocking. A nudge or session line names at most 6 repos and counts the rest.
 - **CLI.** `--repo <path>` is an alias of `--cwd` and works for `status`, `build`, `update` and `query` from any folder.
   In a workspace folder, `status` lists each matched repo and `query --all` asks each in turn; with one match, `query`
   uses it; with several and no flag it asks for `--repo` or `--all`.

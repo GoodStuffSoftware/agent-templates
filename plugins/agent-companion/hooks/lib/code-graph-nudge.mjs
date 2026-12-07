@@ -212,7 +212,7 @@ export async function codeGraphBeforeTool(p) {
       const lag = (i) => (i.stale ? ` The graph is ${i.ageMin} min old; recent edits may be missing.` : '');
       if (!ws) parts.push(`[code-graph] A code graph of this repo is built. Try it before searching further: ${queryCommand(hit.term)} (capped answer, matches symbol names).${lag(ok[0])}`);
       else if (ok.length === 1) parts.push(`[code-graph] A code graph of ${basename(ok[0].root)} is built. Try it before searching further: ${queryCommand(hit.term, ok[0].root)} (capped answer, matches symbol names).${lag(ok[0])}`);
-      else parts.push(`[code-graph] Code graphs are built for ${ok.length} repos in this workspace. Query the one you are searching in before searching further (capped answer, matches symbol names):\n${ok.map((i) => `- ${basename(i.root)}: ${queryCommand(hit.term, i.root)}${lag(i)}`).join('\n')}`);
+      else parts.push(`[code-graph] Code graphs are built for ${ok.length} repos in this workspace. Query the one you are searching in before searching further (capped answer, matches symbol names):\n${ok.slice(0, cg.WS_LIST_MAX).map((i) => `- ${basename(i.root)}: ${queryCommand(hit.term, i.root)}${lag(i)}`).join('\n')}${ok.length > cg.WS_LIST_MAX ? `\n- +${ok.length - cg.WS_LIST_MAX} more (run: node code-graph.mjs status)` : ''}`);
     }
     if (!parts.length) return '';
     writeJsonAtomic(file, { n: shown, ...(bigSaid ? { big: true } : {}), at: Date.now() });
@@ -267,7 +267,8 @@ async function workspaceSessionStart(cg, cwd, sid) {
     return pending(i) ? `- ${name}: building in the background (the first build takes a few minutes); query it once it is done: ${queryCommand('', i.root)}` : `- ${name}: no graph yet`;
   });
   row(kicked ? 'building' : todo.length ? (busy ? 'building' : 'backoff') : infos.every((i) => i.overCap) ? 'too-large' : 'ready', { kicked: kicked ? 'workspace' : null });
-  return `[code-graph] Code graphs for repos in this workspace (before grepping a repo, query its graph; --repo picks the repo):\n${lines.join('\n')}`;
+  const more = lines.length > cg.WS_LIST_MAX ? `\n- +${lines.length - cg.WS_LIST_MAX} more repos (run: node code-graph.mjs status)` : '';
+  return `[code-graph] Code graphs for repos in this workspace (before grepping a repo, query its graph; --repo picks the repo):\n${lines.slice(0, cg.WS_LIST_MAX).join('\n')}${more}`;
 }
 
 /** The session-start line, or ''. Starts the background build or update when the graph is missing or stale. */

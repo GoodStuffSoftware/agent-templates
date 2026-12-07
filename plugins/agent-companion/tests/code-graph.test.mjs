@@ -518,6 +518,32 @@ test('build passes the excludes to graphify, leaves the repo alone, and a change
   } finally { s.fx.cleanup(); }
 });
 
+test('worktree churn does not force a full rebuild; a configured exclude that matches a nested repo does not leave the graph stale', () => {
+  const s = setup();
+  try {
+    mkdirSync(join(s.repo, 'worktrees', 'w1'), { recursive: true });
+    writeFileSync(join(s.repo, 'worktrees', 'w1', '.git'), 'gitdir: /x\n');
+    assert.match(cli(s, ['build']).out, /build ok/);
+    // A second nested repo appears: a new pattern, so one fresh full build.
+    mkdirSync(join(s.repo, 'worktrees', 'w2'), { recursive: true });
+    writeFileSync(join(s.repo, 'worktrees', 'w2', '.git'), 'gitdir: /y\n');
+    assert.match(cli(s, ['update']).out, /build ok/);
+    assert.equal(runs(s).at(-1).args[0], 'extract');
+    // A nested repo goes away: nothing new to exclude, so a plain update and the working graph kept.
+    rmSync(join(s.repo, 'worktrees', 'w2'), { recursive: true, force: true });
+    assert.match(cli(s, ['update']).out, /update ok/);
+    assert.equal(runs(s).at(-1).args[0], 'update');
+    // The same directory now also configured by hand: the patterns do not change, and the graph is not stale for good.
+    const env = { CLAUDE_PLUGIN_OPTION_CODE_GRAPH_EXCLUDES: 'worktrees/w1' };
+    assert.equal(JSON.parse(cli(s, ['status', '--json'], env).out).reason, 'excludes');
+    assert.match(cli(s, ['update'], env).out, /update ok/);
+    assert.equal(runs(s).at(-1).args[0], 'update');
+    const st = JSON.parse(cli(s, ['status', '--json'], env).out);
+    assert.equal(st.excludesChanged, false);
+    assert.equal(st.reason, '');
+  } finally { s.fx.cleanup(); }
+});
+
 test('graphCapBytes reads GRAPHIFY_MAX_GRAPH_BYTES the way graphify does', () => {
   const MIB = 1024 * 1024;
   assert.equal(cg.graphCapBytes({}), 512 * MIB);

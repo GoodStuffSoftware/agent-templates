@@ -146,6 +146,8 @@ export const WS_MAX_DEPTH = 2;
 export const WS_SCAN_MAX_DIRS = 300;
 /** A cached resolution older than this is rescanned (a repo cloned into the folder shows up within this time). */
 export const WS_CACHE_MS = 10 * 60 * 1000;
+/** Most repos a nudge or session-start line lists by name; the rest are counted ("+N more"). */
+export const WS_LIST_MAX = 6;
 /** After a failed build or update, do not start another for this long. */
 export const BACKOFF_MS = 15 * 60 * 1000;
 
@@ -596,7 +598,13 @@ export async function runAction(action, cwd) {
       let bytes = 0;
       try { bytes = hadGraph ? statSync(paths.graph).size : 0; } catch { /* gone */ }
       const overCap = bytes > graphCapBytes();
-      const changed = ex.hash !== (prev.excludesHash || '');
+      // Rebuild only when a pattern was added since the last full build, or a configured one was dropped: a nested repo that
+      // disappeared (a removed worktree) changes nothing graphify reads, so worktree churn does not force full builds.
+      const prevAll = Array.isArray(prev.excludePatterns) ? new Set(prev.excludePatterns) : null;
+      const curAll = new Set(ex.patterns);
+      const changed = prevAll
+        ? ex.patterns.some((p) => !prevAll.has(p)) || (prev.userPatterns || []).some((p) => !curAll.has(p))
+        : ex.hash !== (prev.excludesHash || '');
       if (overCap && !changed) {
         // graphify cannot open this graph to update it, and a rebuild with the same excludes would be the same size.
         result = done({ outcome: 'too-large', line: `code-graph: ${tooLargeLine(bytes, graphCapBytes())}` });
@@ -605,7 +613,11 @@ export async function runAction(action, cwd) {
       }
       // An update reuses the excludes graphify stored at the last full build, so a changed list needs a fresh full build.
       const full = action === 'build' || !hadGraph || changed;
-      if (full && hadGraph && changed) rmSync(paths.out, { recursive: true, force: true });
+      const keep = `${paths.out}.prev`;
+      const swapped = full && hadGraph && changed;
+      if (swapped) { // keep the working graph aside until the new one is built; a failed build puts it back
+        try { rmSync(keep, { recursive: true, force: true }); renameSync(paths.out, keep); } catch { rmSync(paths.out, { recursive: true, force: true }); }
+      }
       const args = full ? ['extract', id.root, '--code-only', ...ex.patterns.flatMap((p) => ['--exclude', p])] : ['update', id.root];
       mkdirSync(paths.out, { recursive: true });
       const plan = planRun(bin.path, args);
@@ -616,12 +628,15 @@ export async function runAction(action, cwd) {
         writeJsonAtomic(paths.state, {
           ...prev, root: id.root, builtAt: Date.now(), builtHead: head, action: full ? 'build' : 'update', durationMs: ms,
           lastAttempt: { at: Date.now(), outcome: 'ok' },
-          ...(full ? { excludesHash: ex.hash, userExcludesHash: ex.userHash, excluded: { user: ex.user.slice(0, 30), auto: ex.auto.slice(0, 30), autoCount: ex.auto.length } } : {}),
+          userExcludesHash: ex.userHash,
+          ...(full ? { excludesHash: ex.hash, excludePatterns: ex.patterns.slice(0, 500), userPatterns: ex.user.map((d) => patternFor(d, false)), excluded: { user: ex.user.slice(0, 30), auto: ex.auto.slice(0, 30), autoCount: ex.auto.length } } : {}),
         });
+        if (swapped) rmSync(keep, { recursive: true, force: true });
         let line = `code-graph: ${full ? 'build' : 'update'} ok in ${(ms / 1000).toFixed(1)}s (${paths.graph})`;
         try { const sz = statSync(paths.graph).size; if (sz > graphCapBytes()) line += `; ${tooLargeLine(sz, graphCapBytes())}`; } catch { /* gone */ }
         result = done({ outcome: 'ok', line });
       } else {
+        if (swapped && existsSync(keep)) { try { rmSync(paths.out, { recursive: true, force: true }); renameSync(keep, paths.out); } catch { /* best effort */ } }
         writeJsonAtomic(paths.state, { ...prev, lastAttempt: { at: Date.now(), outcome: 'failed', code: run.code } });
         result = done({ outcome: 'failed', line: `code-graph: ${action} failed (exit ${run.code}${run.error ? `, ${run.error}` : ''}); see ${paths.log}` });
       }
@@ -692,6 +707,7 @@ export async function runWorkspace(cwd) {
     for (const r of workspaceRepos(base, { refresh: true }).repos) {
       const info = graphInfo(r.root);
       if (!needsRun(info)) continue;
+      try { writeJsonAtomic(wp.lock, { ...(readJson(wp.lock) || {}), at: Date.now() }); } catch { /* the lock ages out on its own */ }
       results.push({ repo: r.name, ...(await runAction(info.hasGraph ? 'update' : 'build', r.root)) });
     }
   } finally { dropLock(wp); }
@@ -869,7 +885,7 @@ export async function main(argv) {
     if (ws && ws.repos.length) {
       // A workspace folder holds several repos: --all asks each in turn; a lone match is used; else name one with --repo.
       if (o.all) {
-        const each = Math.max(500, Math.floor(budget / ws.repos.length));
+        const each = Math.max(300, Math.floor(budget / ws.repos.length));
         for (const r of ws.repos) { say(`## ${r.name}`); say(runQuery(q, r.root, each).text); }
         return 0;
       }
