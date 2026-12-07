@@ -2,6 +2,14 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.32.0 — 2026-12-06
+
+- **Added: opt-in code graph.** Options `code_graph` (`off` by default, or `nudge`), `code_graph_projects`, `code_graph_bin` and `code_graph_nudge_cap` (default 3, a starting guess). For a repo you list, the plugin keeps a code-only graph (the separate, free graphify tool; no LLM calls, no key) under its own state folder, one graph per worktree or clone, never in the repo. `scripts/code-graph.mjs` has `status`, `build`, `update`, `query` (capped answer, about 2000 tokens by default) and `stats`. Builds and refreshes run detached and hidden, single-flight, and queue behind the resource queue when it is present. Decision record: `docs/adr/0009-code-graph-opt-in.md`.
+- **Added: code-graph hooks.** At session start the lead gets one line (graph ready, building, or graphify not found) and a missing or stale graph is refreshed in the background. A PreToolUse context line, at most `code_graph_nudge_cap` per agent per session, points a Grep, Glob, grep-like shell command or source-file Read at the query command. Context only: nothing is denied, no tool input is changed, every error fails open, and while the option is off the hooks return after reading it. There is no mid-session refresh.
+- **Added: `code-graph.mjs stats` and `telemetry/code-graph.jsonl`.** Session-start notes by outcome, background starts, nudges by tool, query times, and the follow-up rate (nudges followed by a code-graph query within the agent's next 5 tool calls, read from the session transcripts, subagents included). Row format in `docs/TELEMETRY.md`; defaults labelled in `docs/DEFAULTS-ENVIRONMENT.md`.
+- **Changed: shared stats helpers.** `scripts/lib/stats-helpers.mjs` now holds the `--since` parser, percentage and nearest-rank helpers, the telemetry row reader and the transcript readers; `memory-search.mjs stats` uses it.
+- **Fixed: the capacity test depended on free memory.** The `--text` case of `tests/capacity.test.mjs` now pins the headroom and per-agent figures, so it takes the same branch on any machine.
+
 ## 0.31.99 — 2026-12-06
 
 - **Added: memory search output is capped.** `memory-search.mjs` now limits what it prints to a token budget, so a broad query no longer floods a session with memory text. Option `memory_search_max_tokens` (default 2000) sets the budget.

@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.31.99",
+  "version": "0.32.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
     "name": "Good Stuff Software"
@@ -1517,6 +1517,30 @@
       "title": "Daily usage analysis: report directory",
       "description": "Where the dated usage reports (usage-<day>.md) are written. Empty (default) means reports/usage under the agent-companion state root. The --report-dir flag of scripts/usage-analysis.mjs overrides it.",
       "default": ""
+    },
+    "code_graph": {
+      "type": "string",
+      "title": "Code graph (graphify)",
+      "description": "Opt-in code-graph support through the open-source graphify tool (PyPI graphifyy, Apache-2.0). \"off\" (default): zero work and zero output. \"nudge\": for a repo listed in code_graph_projects the plugin keeps a code-only graph (no LLM calls) under its own state directory, never inside the repo, refreshed in a hidden, detached, single-flight background run through the machine resource queue, and hooks may point the session at it. Graphs are per worktree or clone. Design and measured cost: docs/adr/0009-code-graph-opt-in.md. CLI: scripts/code-graph.mjs.",
+      "default": "off"
+    },
+    "code_graph_projects": {
+      "type": "string",
+      "title": "Code graph: repos it is on for",
+      "description": "Only consulted when code_graph is not off. Comma, semicolon or space separated. A repo matches when an entry is a case-insensitive prefix of the basename of its root folder, or of the main checkout's folder when the session runs in a linked worktree (so \"app\" matches app, app-2 and app-feature). Empty (default) matches nothing.",
+      "default": ""
+    },
+    "code_graph_bin": {
+      "type": "string",
+      "title": "Code graph: graphify executable",
+      "description": "Absolute path of the graphify executable. Empty (default) looks on PATH, then in the Python user Scripts folders (%APPDATA%/Python/Python3*/Scripts on Windows, ~/.local/bin elsewhere). A .mjs, .cjs or .js file is run with node.",
+      "default": ""
+    },
+    "code_graph_nudge_cap": {
+      "type": "number",
+      "title": "Code graph: nudges per agent per session",
+      "description": "Only used while code_graph is on for the repo. The most code-graph nudges one agent (the lead, or each subagent) gets in one session; the nudge is one context line on a Grep, Glob, grep-like shell command or source-file Read that names the query command. Default 3. 0 = no nudges (the session-start line stays). Starting guess, not measured on this setup: set it from the follow-up rate in `node scripts/code-graph.mjs stats` (share of nudges followed by a code-graph query within the agent's next 5 tool calls).",
+      "default": 3
     }
   },
   "displayName": "Agent Companion",

@@ -47,6 +47,7 @@
 
 import { readStdin, opt, passthrough, deny, recordDenial, callerIsSubagent, appendLog, writeAndExit } from './lib/context.mjs';
 import { knowledgeBeforeTool } from './lib/knowledge-hook.mjs';
+import { codeGraphBeforeTool } from './lib/code-graph-nudge.mjs';
 import { noteHeld } from './lib/release-watch-state.mjs';
 import { resolveAgentTranscript } from './lib/runaway.mjs';
 import {
@@ -65,9 +66,12 @@ try {
   const p = readStdin();
   // Knowledge action triggers (lib/knowledge-hook.mjs, docs/KNOWLEDGE.md section B): runs for the lead too, so the lead's early exit is below it.
   const kd = await knowledgeBeforeTool(p);
+  // Code-graph nudge (lib/code-graph-nudge.mjs, opt-in): context only, never a deny. Off costs one option read.
+  const cg = await codeGraphBeforeTool(p);
   if (!callerIsSubagent(p)) {
     if (kd.deny) deny(kd.deny);
-    if (kd.context) writeAndExit(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: kd.context } }));
+    const leadContext = [kd.context, cg].filter(Boolean).join('\n');
+    if (leadContext) writeAndExit(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: leadContext } }));
     passthrough();
   }
   const threshold = handoffThreshold(p.agent_type); // 110000 for the lower rungs, 130000 for sonnet high/xhigh, 120000 for the opus rungs (options)
@@ -161,7 +165,7 @@ try {
   const variant = (kinds.includes('size') || repeatNote) ? noticeVariant(getBrief(), p.agent_type) : 'writer';
   const info = { ctx: sig ? sig.ctx : undefined, hard: handoffOn ? hcfg.hard : 0, transcript: path, auto: autoPath };
   const warnLine = warn ? warnText(sig.ctx, threshold, handoffOn ? hcfg.hard : 0, noticeVariant(readBrief(path), p.agent_type)) : '';
-  const text = [warnLine, kinds.length ? subagentNoticeText(kinds, threshold, variant, info) : '', repeatNote ? subagentNoticeText(['size'], threshold, variant, info) : '', nudge ? nudge.text : '', step ? step.warn : '', longRun ? longRun.text : '', allowance || '', nearLimit || '', kd.context]
+  const text = [warnLine, kinds.length ? subagentNoticeText(kinds, threshold, variant, info) : '', repeatNote ? subagentNoticeText(['size'], threshold, variant, info) : '', nudge ? nudge.text : '', step ? step.warn : '', longRun ? longRun.text : '', allowance || '', nearLimit || '', kd.context, cg]
     .filter(Boolean).join('\n');
   if (!text) passthrough();
   process.stdout.write(JSON.stringify({
