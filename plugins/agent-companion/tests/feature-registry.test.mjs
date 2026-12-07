@@ -39,15 +39,13 @@ test('every hook script maps to exactly one entry', () => {
   assert.deepEqual(multi, [], 'hooks claimed twice');
 });
 
-// Options the registry names before the manifest declares them (another 0.35.0 leg adds the manifest entry).
-const PENDING_OPTIONS = ['self_review_parity'];
 
 test('no entry lists a hook script or an option that does not exist', () => {
   const files = new Set(hookFiles());
   const stale = REGISTRY.flatMap((e) => e.hooks.filter((h) => !files.has(h)).map((h) => `${e.id}: ${h}`));
   assert.deepEqual(stale, []);
   const keys = declaredOptions().map((o) => o.key);
-  const dead = REGISTRY.flatMap((e) => e.options.filter((p) => !PENDING_OPTIONS.includes(p) && !keys.some((k) => entriesForOption(k, [{ options: [p] }]).length)).map((p) => `${e.id}: ${p}`));
+  const dead = REGISTRY.flatMap((e) => e.options.filter((p) => !keys.some((k) => entriesForOption(k, [{ options: [p] }]).length)).map((p) => `${e.id}: ${p}`));
   assert.deepEqual(dead, []);
 });
 
@@ -102,8 +100,6 @@ test('estimator ids are the feature ids; proposed marks are as decided', () => {
 
 test('every holdout differs from its option default; the holdout set is as declared', () => {
   const decl = new Map(declaredOptions().map((o) => [o.key, o.default]));
-  // self_review_parity is declared by another leg; assume its default (true) until it lands.
-  for (const id of PENDING_OPTIONS) if (!decl.has(id)) decl.set(id, true);
   assert.deepEqual(registryProblems(REGISTRY, { defaults: decl }), []);
   const held = REGISTRY.filter((e) => e.holdout).map((e) => e.id).sort();
   for (const id of held) assert.ok(decl.has(id), `${id}: the held-out option must exist in the manifest`);
@@ -117,7 +113,7 @@ test('every holdout differs from its option default; the holdout set is as decla
 
 test('exported constants', () => {
   assert.deepEqual(BENEFIT_FILTER_KEYS, ['artifact_watch_repaired', 'ladder_caught', 'resource_gate_serialized', 'routine_pin_denied', 'self_update_recovered', 'window_check_resolved']);
-  assert.deepEqual(OUTCOME_NAMES, ['git_state_calls', 'noop_wakes', 'post_compact_rereads', 'memory_file_reads', 'dialog_queue_minutes', 'review_fix', 'redo_followons', 'corrections']);
+  assert.deepEqual(OUTCOME_NAMES, ['git_state_calls', 'noop_wakes', 'post_compact_rereads', 'memory_file_reads', 'dialog_queue_minutes', 'review_fix', 'redo_followons', 'corrections', 'allowance_overrun']);
 });
 
 // ---- validation failing cases -------------------------------------------------------------------------------
@@ -126,13 +122,13 @@ const saf = (extra) => ({ id: 's', class: 'safety', options: [], hooks: [], guar
 const problems = (reg, o) => registryProblems(reg, o).join('\n');
 
 test('validation: benefit.source shape and filter key', () => {
-  const ok = { metric: 'b', method: 'observed', source: { file: 'telemetry/x.jsonl', where: 'ladder_caught' } };
+  const ok = { metric: 'b', method: 'observed', source: { file: 'telemetry/ladder-check.jsonl', where: 'ladder_caught' } };
   assert.deepEqual(registryProblems([saf({ benefit: ok })]), []);
-  assert.match(problems([saf({ benefit: { ...ok, source: { file: 'telemetry/x.jsonl', where: 'nope' } } })]), /not a filter key/);
-  assert.match(problems([saf({ benefit: { ...ok, source: { file: 'x.jsonl', where: 'ladder_caught' } } })]), /benefit\.source must be/);
-  assert.match(problems([saf({ benefit: { ...ok, source: { file: '/etc/telemetry/x.jsonl', where: 'ladder_caught' } } })]), /benefit\.source must be/);
-  assert.match(problems([saf({ benefit: { ...ok, source: 'telemetry/x.jsonl' } })]), /benefit\.source must be/);
-  assert.match(problems([saf({ benefit: { ...ok, source: { file: 'telemetry/x.jsonl' } } })]), /benefit\.source must be/);
+  assert.match(problems([saf({ benefit: { ...ok, source: { file: 'telemetry/ladder-check.jsonl', where: 'nope' } } })]), /not a filter key/);
+  assert.match(problems([saf({ benefit: { ...ok, source: { file: 'x.jsonl', where: 'ladder_caught' } } })]), /benefit\.source\.file must be/);
+  assert.match(problems([saf({ benefit: { ...ok, source: { file: '/etc/telemetry/x.jsonl', where: 'ladder_caught' } } })]), /benefit\.source\.file must be/);
+  assert.match(problems([saf({ benefit: { ...ok, source: 'telemetry/x.jsonl' } })]), /benefit\.source\.file must be/);
+  assert.match(problems([saf({ benefit: { ...ok, source: { file: 'telemetry/x.jsonl' } } })]), /benefit\.source\.file must be/);
 });
 
 test('validation: holdout outcome counter and unitsPer', () => {

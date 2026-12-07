@@ -119,17 +119,20 @@ test('ladder_caught: any kind but none', () => {
   assert.equal(f({}), false);
 });
 
-test('resource_gate_serialized: queued rows that waited', () => {
+test('resource_gate_serialized: grants rows that waited (wait_ms or waitedMs above 0)', () => {
   const f = BENEFIT_FILTERS.resource_gate_serialized;
   assert.equal(f({ event: 'queued', wait_ms: 1500 }), true);
+  assert.equal(f({ waitedMs: 1500 }), true);
   assert.equal(f({ event: 'queued', wait_ms: 0 }), false);
   assert.equal(f({ event: 'queued' }), false);
-  assert.equal(f({ event: 'denied', wait_ms: 1500 }), false);
+  assert.equal(f({}), false);
 });
 
 test('routine_pin_denied: guard routine-pin only', () => {
   const f = BENEFIT_FILTERS.routine_pin_denied;
   assert.equal(f({ guard: 'routine-pin', outcome: 'deny' }), true);
+  assert.equal(f({ guard: 'routine-pin' }), true);
+  assert.equal(f({ guard: 'routine-pin', outcome: 'warn' }), false);
   assert.equal(f({ guard: 'delegation', outcome: 'deny' }), false);
   assert.equal(f({}), false);
 });
