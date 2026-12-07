@@ -111,10 +111,29 @@ function projectTierEvents({ scan, telemetry }) {
   return out;
 }
 
-// Guardrail beside project_tier: high-risk writer spawns with no reviewer. Must be 0.
+// Guardrail beside project_tier: high-risk writers that landed with no reviewer of any kind. Should be 0.
+// Reviewed = any of: a review-verdicts row names the writer's tool_use_id as caller_tool_use_id (a subagent's own reviewer);
+// a review-verdicts row of the same session, with no caller writer, at or after the writer's spawn (the lead's reviewer of the
+// batch, a `REVIEW: lead` leg's whole-diff review, an API review row); an api-reviews row of the same session at or after it. Only writers that landed
+// count: spawns.jsonl has no landing field yet, so a row that says so (`landed === false`, `denied === true`) is left out and
+// every other writer row counts as landed.
+const landedWriter = (r) => r.landed !== false && r.denied !== true;
 export function projectTierGuardrail(telemetry) {
   const reviewed = reviewedIds(telemetry);
-  const n = arr(telemetry.spawns).filter((r) => isWriter(r) && r.declared_risk === 'high' && !(r.tool_use_id && reviewed.has(r.tool_use_id))).length;
+  const sessionReviews = new Map(); // session id -> times (ms; Infinity when a row has no usable `at`) of any review in that session
+  for (const r of [...arr(telemetry.reviewVerdicts), ...arr(telemetry.apiReviews)]) {
+    if (!r || !r.session_id || r.caller_tool_use_id) continue; // a subagent's reviewer is joined to its own writer above, not to the session
+    if (!sessionReviews.has(r.session_id)) sessionReviews.set(r.session_id, []);
+    sessionReviews.get(r.session_id).push(t(r.at) ?? Infinity);
+  }
+  const reviewedLater = (r) => {
+    const times = sessionReviews.get(r.session_id);
+    if (!times) return false;
+    const at = t(r.at);
+    return at == null || times.some((x) => x >= at);
+  };
+  const n = arr(telemetry.spawns).filter((r) => isWriter(r) && r.declared_risk === 'high' && landedWriter(r)
+    && !(r.tool_use_id && reviewed.has(r.tool_use_id)) && !reviewedLater(r)).length;
   return { high_risk_unreviewed: n };
 }
 
@@ -129,8 +148,10 @@ export const BENEFIT_FILTERS = {
   // an alerted (session, url) was later relisted connected: the failed watch was surfaced and repaired
   artifact_watch_repaired: (r) => r.connected === true && t(r.alert_at) != null && t(r.relisted_at) != null && t(r.relisted_at) >= t(r.alert_at),
   ladder_caught: (r) => r.kind != null && r.kind !== 'none',
-  // a heavy run waited for the slot behind another one: a resource-queue grants row (wait_ms from collectGrants, or raw waitedMs)
-  resource_gate_serialized: (r) => Number(r.wait_ms ?? r.waitedMs) > 0,
+  // a heavy run was actually serialized: a resource-queue grants row with a non-empty `limiting` (only filled from a poll that did not
+  // fit) and at least 1000 ms accrued in `waitedBy` (one poll interval; the few-ms "box" wait of every lease grant stays out)
+  resource_gate_serialized: (r) => Array.isArray(r.limiting) && r.limiting.length > 0
+    && Object.values(r.waitedBy && typeof r.waitedBy === 'object' ? r.waitedBy : {}).reduce((a, b) => a + (Number(b) || 0), 0) >= 1000,
   // a denial row of the routine-pin guard whose outcome is a deny (rows without an outcome field are denials)
   routine_pin_denied: (r) => r.guard === 'routine-pin' && (r.outcome == null || r.outcome === 'deny'),
   self_update_recovered: (r) => r.recovered === true,

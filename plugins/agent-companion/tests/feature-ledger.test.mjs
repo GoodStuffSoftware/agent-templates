@@ -378,7 +378,7 @@ test('buildLedger: a benefit with a source counts the rows its filter accepts, p
     selfUpdate: [{ recovered: true }, { recovered: false }, { recovered: true }, { recovered: true }],
     artifactWatch: [{ connected: true, alert_at: '2026-12-01T10:00:00Z', relisted_at: '2026-12-01T11:00:00Z' }, { connected: false, alert_at: '2026-12-01T10:00:00Z', relisted_at: null }],
     statusChecks: [{ check: 'window', resolved: true }, { check: 'chip', resolved: true }, { check: 'window', resolved: false }],
-    resourceGrants: [{ wait_ms: 5000 }, { wait_ms: 0 }, { waitedMs: 300 }, {}],
+    resourceGrants: [{ wait_ms: 5000, waitedBy: { box: 5000 }, limiting: ['box'] }, { wait_ms: 0 }, { waitedMs: 300 }, { wait_ms: 2000, waitedBy: { ram: 2000 }, limiting: ['ram'] }],
   };
   const l = buildLedger({ scan, telemetry, since: 0, until: 864e5 });
   const b = (id) => l.features.find((f) => f.id === id).benefit;

@@ -119,10 +119,10 @@ test('ladder_caught: any kind but none', () => {
   assert.equal(f({}), false);
 });
 
-test('resource_gate_serialized: grants rows that waited (wait_ms or waitedMs above 0)', () => {
+test('resource_gate_serialized: grants rows blocked behind another run (limiting set, waitedBy >= 1000 ms)', () => {
   const f = BENEFIT_FILTERS.resource_gate_serialized;
-  assert.equal(f({ event: 'queued', wait_ms: 1500 }), true);
-  assert.equal(f({ waitedMs: 1500 }), true);
+  assert.equal(f({ event: 'queued', wait_ms: 1500, waitedBy: { box: 1500 }, limiting: ['box'] }), true);
+  assert.equal(f({ waitedMs: 1500 }), false);
   assert.equal(f({ event: 'queued', wait_ms: 0 }), false);
   assert.equal(f({ event: 'queued' }), false);
   assert.equal(f({}), false);
