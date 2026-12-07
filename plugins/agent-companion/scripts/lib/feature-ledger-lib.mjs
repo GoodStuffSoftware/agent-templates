@@ -482,6 +482,14 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
       const c = cell(f, r.session_id, r.project); c.cost += u; c.denyCost += u; bump(f, 'denies'); bump(f, 'benefit');
     }
   }
+  // Context handoffs: one row per worker told to hand off before its context overflowed (kind 'size'; a 'compaction' row is an
+  // overflow that already happened and is not a benefit). Counted per session so the report can say how many sessions had one.
+  const handoffSessions = new Map(); // feature -> Set of session ids
+  for (const e of registry) {
+    if (!e.benefit?.context_handoffs) continue;
+    const set = handoffSessions.get(e.id) || new Set(); handoffSessions.set(e.id, set);
+    for (const r of tag(telemetry.subagentContext || [])) if (r.kind === 'size') { bump(e.id, 'benefit'); set.add(r.session_id || '(none)'); }
+  }
   const saves = savingEvents({ scan, denials, bashTail: tag(telemetry.bashTail), readDedupe: tag(telemetry.readDedupe) });
   for (const s of saves) { const c = cell(s.feature, s.sid || '(none)', s.project); c.saving += s.saving; bump(s.feature, 'events'); }
 
@@ -494,7 +502,8 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     const costU = rows.reduce((s, r) => s + r.cost, 0);
     const hasEst = e.saving && e.saving.method === 'estimator';
     const bs = hasEst ? bootstrap(rows.map((r) => ({ saving: r.saving, cost: r.cost })), { seed: 7 }) : null;
-    const benefit = e.benefit ? { metric: e.benefit.metric, count: cnt.benefit, lower: poissonLower(cnt.benefit) } : null;
+    const benefit = e.benefit ? { metric: e.benefit.metric, count: cnt.benefit, lower: poissonLower(cnt.benefit),
+      ...(e.benefit.context_handoffs ? { handoff_sessions: handoffSessions.get(e.id)?.size || 0 } : {}) } : null;
     const net = bs?.net || null;
     let verdict = classifyStatus({ saving: e.saving, benefit, net, events: cnt.events });
     const ho = holdOf.get(e.id);
@@ -544,7 +553,7 @@ export async function collectTelemetry(dir, since, until) {
   const rd = (f, k) => readJsonl(join(dir, f), k, since, until);
   return {
     denials: rd('denials.jsonl', 'at'), bashTail: rd('bash-tail.jsonl', 'at'), readDedupe: rd('read-dedupe.jsonl', 'at'),
-    holdout: rd('holdout.jsonl', 'at').filter((r) => r.v === 1),
+    holdout: rd('holdout.jsonl', 'at').filter((r) => r.v === 1), subagentContext: rd('subagent-context.jsonl', 'at'),
   };
 }
 

@@ -1,20 +1,24 @@
 #!/usr/bin/env node
 // Feature ledger CLI (0.34.0, ADR 0010): what each feature costs and what it saves or prevents, over a window.
 // Report-only: nothing is switched off by this script.
-//   node scripts/feature-ledger.mjs [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--project-prefix <p>] [--json]
-// Default window: the 28 days ending now. Writes ledger-<until>.json under <state>/ledger/.
+//   node scripts/feature-ledger.mjs [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--project-prefix <p>] [--json] [--html [path]]
+// Default window: the 28 days ending now. Writes ledger-<until>.json under <state>/ledger/;
+// --html also writes one self-contained report (default <state>/ledger/ledger-<until>.html).
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { stateDir, telemetryDir } from '../hooks/lib/context.mjs';
+import { renderHtml } from './lib/feature-ledger-html.mjs';
 import { scanTranscripts, collectTelemetry, priorHistory, buildLedger, writeLedger } from './lib/feature-ledger-lib.mjs';
 
 const DAY = 864e5;
 
 export function parseArgs(argv, now = Date.now()) {
-  const a = { json: false, projectPrefix: '', since: null, until: null };
+  const a = { json: false, html: null, projectPrefix: '', since: null, until: null };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     if (k === '--json') a.json = true;
+    else if (k === '--html') a.html = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : true;
     else if (k === '--since') a.since = argv[++i];
     else if (k === '--until') a.until = argv[++i];
     else if (k === '--project-prefix') a.projectPrefix = argv[++i] || '';
@@ -60,8 +64,15 @@ async function main() {
   const telemetry = await collectTelemetry(telemetryDir(), args.since, args.until);
   const ledger = buildLedger({ scan, telemetry, since: args.since, until: args.until, history: priorHistory(dir, args.since) });
   const file = writeLedger(dir, ledger);
+  let htmlFile = null;
+  if (args.html) {
+    htmlFile = args.html === true ? join(dir, `ledger-${ledger.window.until.slice(0, 10)}.html`) : resolve(args.html);
+    mkdirSync(dirname(htmlFile), { recursive: true });
+    writeFileSync(htmlFile, renderHtml(ledger));
+    process.stderr.write(`feature-ledger: html ${htmlFile}\n`);
+  }
   if (args.json) process.stdout.write(`${JSON.stringify(ledger, null, 2)}\n`);
-  else process.stdout.write(`${renderTable(ledger)}\n\nwritten: ${file}\n`);
+  else process.stdout.write(`${renderTable(ledger)}\n\nwritten: ${file}${htmlFile ? `\nhtml: ${htmlFile}` : ''}\n`);
 }
 
 import { fileURLToPath } from 'node:url';

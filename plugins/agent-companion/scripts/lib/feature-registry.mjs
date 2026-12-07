@@ -11,7 +11,8 @@
 //   guards    guard names this feature writes to telemetry/denials.jsonl
 //   cost      'inject' (text it puts in a context), 'deny' (turns spent re-sending after a block), 'inject+deny' or 'none'
 //   saving    { metric, method } | null: method 'estimator' (a priced model), 'holdout' (control sessions, leg 2) or 'none'
-//   benefit   { metric, method:'observed' } | null: a count of outcomes (blocked actions), never tokens
+//   benefit   { metric, method:'observed' } | null: a count of outcomes (blocked actions), never tokens.
+//             context_handoffs: true also counts the handoff notices in telemetry/subagent-context.jsonl (kind 'size'), once per notice.
 //   infrastructure  true: telemetry only. Allowed only when the entry injects no text into any prompt.
 //   holdout   { mode: 'off' | 'warn' }: the feature may be held out (hooks/lib/holdout.mjs). Token, non-infrastructure entries only;
 //             'warn' is for a guard that still logs its would-be denies. Absent where the holdout mode is not obvious.
@@ -41,7 +42,7 @@ export const REGISTRY = [
   { id: 'git_brief', class: T, holdout: { mode: 'off' }, options: ['git_brief'], hooks: ['git-brief.mjs'], guards: [], cost: 'inject',
     saving: none('read-only git calls avoided'), benefit: null },
   { id: 'subagent_handoff_limits', class: T, options: ['subagent_*'], hooks: ['subagent-context.mjs'], guards: ['handoff-hard-limit'],
-    cost: 'inject+deny', saving: none('context growth of workers capped'), benefit: obs('workers stopped at the hard context limit') },
+    cost: 'inject+deny', saving: none('context growth of workers capped'), benefit: { ...obs('context handoffs (workers told to hand off before overflow) and workers stopped at the hard limit'), context_handoffs: true } },
   { id: 'runaway', class: T, options: ['runaway_*', 'session_budget_units'], hooks: ['runaway-check.mjs', 'runaway-notice.mjs'], guards: [],
     cost: 'inject', saving: none('runaway sessions stopped'), benefit: null },
   { id: 'step_budget', class: T, options: ['step_budget*'], hooks: [], guards: ['step-budget'], cost: 'inject+deny',
