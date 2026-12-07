@@ -6,6 +6,7 @@
 //   node code-graph.mjs build  [--cwd D] [--background]
 //   node code-graph.mjs update [--cwd D] [--background]
 //   node code-graph.mjs query "<question>" [--cwd D] [--budget N]
+//   node code-graph.mjs stats [--since 7d]     nudges, queries and the follow-up rate, read from the telemetry log
 //
 // Library for hooks (never spawns, reads config and one small state file):
 //   isEnabled(cwd) -> boolean        graphInfo(cwd) -> null (off or not listed) | info object
@@ -30,6 +31,7 @@ import { fileURLToPath } from 'node:url';
 import { opt, stateDir, telemetryDir, stateRootPath, homeRoot } from '../hooks/lib/context.mjs';
 import { spawnSyncHidden } from './lib/proc.mjs';
 import { isMain } from './lib/is-main.mjs';
+import { parseSince, pct, readLogRows, sessionTranscripts, toolUses } from './lib/stats-helpers.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === 'win32';
@@ -204,10 +206,11 @@ export function graphInfo(cwd, now = Date.now()) {
 
 // ---------- telemetry ----------
 
-function logRun(row) {
+/** Append one row to telemetry/code-graph.jsonl. Fails open. A row may carry its own session (a hook knows it). */
+export function logRun(row) {
   try {
     const r = { ts: new Date().toISOString(), ...row };
-    if (process.env.CLAUDE_CODE_SESSION_ID) r.session = process.env.CLAUDE_CODE_SESSION_ID;
+    if (!r.session && process.env.CLAUDE_CODE_SESSION_ID) r.session = process.env.CLAUDE_CODE_SESSION_ID;
     appendFileSync(join(telemetryDir(), 'code-graph.jsonl'), `${JSON.stringify(r)}\n`);
   } catch { /* fail open */ }
 }
@@ -471,6 +474,54 @@ function statusLines(s) {
   return lines;
 }
 
+// ---------- stats ----------
+
+/** How many of an agent's next tool calls count as "followed" after a nudge. */
+export const FOLLOW_UP_CALLS = 5;
+const QUERY_CALL = /code-graph\.mjs["']?\s+query\b/;
+
+const countBy = (rows, key) => rows.reduce((m, r) => { const k = r[key] || 'unknown'; m[k] = (m[k] || 0) + 1; return m; }, {});
+const listCounts = (m) => Object.entries(m).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(', ');
+
+/** Of the nudge rows, how many were followed by a code-graph query from the same agent within FOLLOW_UP_CALLS tool calls. */
+export function followUps(nudges) {
+  let eligible = 0; let followed = 0; let noTranscript = 0;
+  const sessions = new Map(); const calls = new Map();
+  for (const r of nudges) {
+    if (!r.session) { noTranscript++; continue; }
+    if (!sessions.has(r.session)) sessions.set(r.session, sessionTranscripts(r.session));
+    const file = (sessions.get(r.session) || []).find((f) => f.agent === (r.agent || ''));
+    if (!file) { noTranscript++; continue; }
+    if (!calls.has(file.file)) calls.set(file.file, toolUses(file.file));
+    const list = calls.get(file.file);
+    let at = -1;
+    for (let i = 0; i < list.length; i++) if (list[i].t <= r._t + 2000) at = i; else break;
+    eligible++;
+    if (list.slice(at + 1, at + 1 + FOLLOW_UP_CALLS).some((u) => /^(Bash|PowerShell)$/.test(u.name) && QUERY_CALL.test(String(u.input.command || '')))) followed++;
+  }
+  return { eligible, followed, noTranscript };
+}
+
+/** Text lines for `stats`. since is the raw --since text or ''. */
+export function statsLines(rows, since) {
+  const lines = [`code-graph telemetry: ${join(telemetryDir(), 'code-graph.jsonl')}${since ? ` (last ${since})` : ''}`];
+  if (!rows.length) return [...lines, '  no logged rows in this window'];
+  const starts = rows.filter((r) => r.action === 'session-start');
+  const kicks = rows.filter((r) => r.outcome === 'started' && r.background);
+  const nudges = rows.filter((r) => r.action === 'nudge');
+  const queries = rows.filter((r) => r.action === 'query');
+  lines.push(`  session-start notes: ${starts.length}${starts.length ? ` (${listCounts(countBy(starts, 'outcome'))})` : ''}`);
+  lines.push(`  background starts  : ${kicks.length}${kicks.length ? ` (${listCounts(countBy(kicks, 'action'))})` : ''}`);
+  lines.push(`  nudges             : ${nudges.length}${nudges.length ? ` (${listCounts(countBy(nudges, 'tool'))}) in ${new Set(nudges.map((r) => r.session)).size} session(s), ${new Set(nudges.map((r) => r.agent || 'main')).size} agent(s)` : ''}`);
+  const ms = queries.map((r) => Number(r.durationMs) || 0).sort((a, b) => a - b);
+  lines.push(`  queries            : ${queries.length}${queries.length ? ` (${listCounts(countBy(queries, 'outcome'))}; median ${ms[Math.floor(ms.length / 2)]} ms)` : ''}`);
+  if (!nudges.length) { lines.push('  follow-up rate     : n/a (no nudges)'); return lines; }
+  const f = followUps(nudges);
+  const note = f.noTranscript ? `; ${f.noTranscript} more had no transcript on this machine` : '';
+  lines.push(`  follow-up rate     : ${pct(f.followed, f.eligible)} (${f.followed} of ${f.eligible} nudges were followed by a code-graph query from the same agent within ${FOLLOW_UP_CALLS} tool calls${note})`);
+  return lines;
+}
+
 // ---------- CLI ----------
 
 function parseArgs(argv) {
@@ -478,6 +529,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--cwd') o.cwd = argv[++i];
+    else if (a === '--since') o.since = argv[++i];
     else if (a === '--budget') o.budget = Number(argv[++i]);
     else if (a === '--background') o.background = true;
     else if (a === '--json') o.json = true;
@@ -508,13 +560,23 @@ export async function main(argv) {
     await runAction(o._[1] === 'build' ? 'build' : 'update', cwd);
     return 0;
   }
+  if (cmd === 'stats') {
+    let sinceMs = 0;
+    if (o.since !== undefined) {
+      const d = parseSince(o.since);
+      if (d === null) { process.stderr.write('code-graph: --since must look like 30m, 12h, 7d or 2w\n'); return 2; }
+      sinceMs = Date.now() - d;
+    }
+    for (const l of statsLines(readLogRows('code-graph.jsonl', sinceMs), o.since || '')) say(l);
+    return 0;
+  }
   if (cmd === 'query') {
     const q = o._.slice(1).join(' ').trim();
     if (!q) { process.stderr.write('usage: code-graph.mjs query "<question>" [--budget N] [--cwd D]\n'); return 2; }
     say(runQuery(q, cwd, Number.isFinite(o.budget) && o.budget > 0 ? o.budget : DEFAULT_QUERY_BUDGET).text);
     return 0;
   }
-  process.stderr.write('usage: code-graph.mjs status|build|update|query ... [--cwd D] [--background] [--json] [--budget N]\n');
+  process.stderr.write('usage: code-graph.mjs status|build|update|query|stats ... [--cwd D] [--background] [--json] [--budget N] [--since 7d]\n');
   return 2;
 }
 

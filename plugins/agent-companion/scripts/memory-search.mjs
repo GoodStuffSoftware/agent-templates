@@ -51,9 +51,9 @@ const DEFAULT_MAX_TOKENS = 2000;
 const LOG_NAME = 'memory-search.jsonl';
 const FOLLOW_UP_WINDOW_MS = 10 * 60 * 1000;
 
-import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { dataDir, opt, appendLog, telemetryDir, claudeDir } from '../hooks/lib/context.mjs';
+import { parseSince, pct, nearestRank, normPath, readLogRows, sessionTranscripts, toolUses } from './lib/stats-helpers.mjs';
+import { dataDir, opt, appendLog, telemetryDir } from '../hooks/lib/context.mjs';
 import {
   memoryRoot, loadOrBuildIndex, search, corpusStats, indexCachePath,
   findRepoRoot, loadOrBuildRepoIndex, corpusStatsRepo, repoIndexCachePath, parseRepoGlobs,
@@ -85,55 +85,13 @@ function snippet(text, max = 150) {
 const args = parseArgs(process.argv.slice(2));
 
 // --- stats: read the query log back -------------------------------------
-function parseSince(s) {
-  const m = /^(\d+(?:\.\d+)?)\s*([mhdw])$/i.exec(String(s).trim());
-  if (!m) return null;
-  const MIN = 60 * 1000;
-  const unit = { m: MIN, h: 60 * MIN, d: 24 * 60 * MIN, w: 7 * 24 * 60 * MIN }[m[2].toLowerCase()];
-  return Number(m[1]) * unit;
-}
-
-function pct(n, d) { return d ? `${(100 * n / d).toFixed(1)}%` : 'n/a'; }
-
-function nearestRank(sorted, p) {
-  if (!sorted.length) return 0;
-  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1))];
-}
-
-const normPath = (p) => String(p).replace(/\\/g, '/').toLowerCase();
-
-// Files the session's transcript Read, with the time of each Read. Main
-// transcript plus any subagent transcripts beside it.
+// Files the session's transcripts Read, with the time of each Read (main transcript plus the subagent ones).
 function readsInSession(sid) {
+  const files = sessionTranscripts(sid);
+  if (!files) return null;
   const out = [];
-  const projects = join(claudeDir(), 'projects');
-  let dirs = [];
-  try { dirs = readdirSync(projects); } catch { return null; }
-  const paths = [];
-  for (const d of dirs) {
-    const main = join(projects, d, `${sid}.jsonl`);
-    if (existsSync(main)) {
-      paths.push(main);
-      const sub = join(projects, d, sid, 'subagents');
-      try { for (const f of readdirSync(sub)) if (f.endsWith('.jsonl')) paths.push(join(sub, f)); } catch { /* none */ }
-    }
-  }
-  if (!paths.length) return null;
-  for (const p of paths) {
-    let text;
-    try { text = readFileSync(p, 'utf8'); } catch { continue; }
-    for (const line of text.split('\n')) {
-      if (!line.includes('"Read"')) continue;
-      try {
-        const rec = JSON.parse(line);
-        const t = Date.parse(rec.timestamp);
-        const content = rec.message?.content;
-        if (!Number.isFinite(t) || !Array.isArray(content)) continue;
-        for (const b of content) {
-          if (b?.type === 'tool_use' && b.name === 'Read' && b.input?.file_path) out.push({ t, file: normPath(b.input.file_path) });
-        }
-      } catch { /* torn or unrelated line */ }
-    }
+  for (const f of files) {
+    for (const u of toolUses(f.file)) if (u.name === 'Read' && u.input.file_path) out.push({ t: u.t, file: normPath(u.input.file_path) });
   }
   return out;
 }
@@ -149,18 +107,7 @@ function runStats() {
     sinceMs = Date.now() - d;
   }
   const file = join(telemetryDir(), LOG_NAME);
-  let rows = [];
-  try {
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      if (!line.trim()) continue;
-      try {
-        const r = JSON.parse(line);
-        const t = Date.parse(r.ts);
-        if (!Number.isFinite(t) || t < sinceMs) continue;
-        rows.push({ ...r, _t: t });
-      } catch { /* torn line */ }
-    }
-  } catch { /* no log yet */ }
+  const rows = readLogRows(LOG_NAME, sinceMs);
   console.log(`memory-search query log: ${file}${args.values['--since'] ? ` (last ${args.values['--since']})` : ''}`);
   if (!rows.length) { console.log('  no logged searches in this window'); return; }
   const bySource = {};
