@@ -24,6 +24,7 @@ ul{padding-left:1.2em}dl{margin:0}dt{font-weight:600;margin-top:.5em}dd{margin:0
 function benefitText(f) {
   if (!f.benefit) return '<span class="dim">-</span>';
   const b = f.benefit;
+  if (b.activity) return `<span class="dim">${esc(b.count)} ${esc(b.metric)} (activity, not a benefit)</span>`;
   return `${esc(b.count)} ${esc(b.metric)}${b.handoff_sessions != null ? ` <span class="dim">(in ${esc(b.handoff_sessions)} session(s))</span>` : ''}`;
 }
 
@@ -38,7 +39,7 @@ function savingText(f) {
 function methodText(f) {
   const parts = [];
   if (f.saving && f.saving.method !== 'none') parts.push(METHOD_WORDS[f.saving.method] || f.saving.method);
-  if (f.benefit) parts.push(METHOD_WORDS.observed);
+  if (f.benefit) parts.push(f.benefit.activity ? 'activity count' : METHOD_WORDS.observed);
   return esc(parts.join(' + ') || METHOD_WORDS.none);
 }
 
@@ -79,9 +80,9 @@ export function renderHtml(ledger) {
   const holds = ledger.features.filter((f) => f.holdout);
   if (holds.length) {
     out.push('<h2>Held-out sessions</h2><p class="dim small">A few sessions run with one feature off. Net is what the feature saves per session, usage with it off minus on.</p><div class="wrap"><table><thead><tr><th>Feature</th><th>Held out</th><th>Normal</th><th>Net (90% range)</th><th>Result</th><th>Safety check</th></tr></thead><tbody>');
-    for (const { holdout: h } of holds) {
+    for (const { holdout: top } of holds) for (const h of top.pairs || [top]) {
       const g = h.guardrail; const r = (x) => (x == null ? '-' : x.toFixed(2));
-      out.push(`<tr><td>${esc(h.feature)}</td><td class="n">${esc(h.treated_n)} of ${esc(h.needed)} needed</td><td class="n">${esc(h.control_n)}</td><td>${p2(h.net.share_pct)}${range(h.net.lo_pct, h.net.hi_pct)}</td>`
+      out.push(`<tr><td>${esc(h.feature)}${h.pair ? ` <span class="dim small">${esc(h.pair)}${h.pair === top.pair && (top.pairs || []).length > 1 ? ', sets status' : ''}</span>` : ''}</td><td class="n">${esc(h.treated_n)} of ${esc(h.needed)} needed</td><td class="n">${esc(h.control_n)}</td><td>${p2(h.net.share_pct)}${range(h.net.lo_pct, h.net.hi_pct)}</td>`
         + `<td>${esc(STATUS_WORDS[h.status] || h.status)}<div class="dim small">${esc(h.reason)}</div></td><td>${esc(g.metric)}: held out ${r(g.treated)}, normal ${r(g.control)} <span class="dim">(report only)</span></td></tr>`);
     }
     out.push('</tbody></table></div>');
@@ -90,7 +91,8 @@ export function renderHtml(ledger) {
   out.push(`<h2>Unattributed</h2><p>Injected text no feature owns: ${p2(t.unattributed_pct)} of usage (${esc(t.unattributed_injections)} injection(s)). Sessions covered: ${esc(t.sessions)}.</p>`);
   out.push('<h2>Words used</h2><dl><dt>Cost</dt><dd>Usage spent on text a feature adds to a prompt, plus turns spent after a block.</dd>'
     + '<dt>Saving</dt><dd>Usage the feature avoids. A priced estimate counts events and prices them; a held-out comparison measures sessions with the feature off.</dd>'
-    + '<dt>Benefit</dt><dd>A count of outcomes, such as blocked actions or context handoffs. Never turned into usage.</dd>'
+    + '<dt>Benefit</dt><dd>For a safety feature, a count of incidents prevented, such as blocked actions. Never turned into usage.</dd>'
+    + '<dt>Activity</dt><dd>How often a token feature fired (a block, a handoff notice). Shown for context; it never proves the feature.</dd>'
     + '<dt>Net</dt><dd>Saving minus cost. The range is 90% likely to hold the true value.</dd>'
     + '<dt>Candidate</dt><dd>Not proven for 3 periods in a row, or costing more than it saves for 2. Periods are 28 days.</dd></dl>');
   out.push(`<p class="dim small">Generated ${esc(ledger.generated_at)}.</p></body></html>`);

@@ -75,6 +75,7 @@ export function classifyStatus({ saving, benefit, net, events }) {
     if (net.hi < 0) return { status: 'negative', reason: 'net saving: 90% upper bound below 0' };
     return { status: 'unproven', reason: 'net saving interval spans 0' };
   }
+  if (benefit && benefit.activity) return { status: 'unproven', reason: 'own firings are activity, not a benefit; no net saving or holdout outcome yet' };
   return { status: 'unproven', reason: events < MIN_EVENTS ? 'too little data' : 'no estimate in this window' };
 }
 
@@ -370,7 +371,9 @@ export function ebPool(groups, fallback = { t: 0, c: 0 }) {
   const ps = [];
   for (const [project, g] of groups) {
     if (!g.t.length || !g.c.length) continue;
-    const vt = varOf(g.t) ?? fallback.t; const vc = varOf(g.c) ?? fallback.c;
+    // an arm with zero or undefined variance (one session, or identical values) takes the pooled variance instead: a 0 would give
+    // that project a weight near 1e12 and let it set the pooled estimate alone
+    const vt = Math.max(varOf(g.t) ?? fallback.t, fallback.t); const vc = Math.max(varOf(g.c) ?? fallback.c, fallback.c);
     ps.push({ project, nt: g.t.length, nc: g.c.length, d: meanOf(g.t) - meanOf(g.c), v: vt / g.t.length + vc / g.c.length + 1e-12 });
   }
   if (!ps.length) return null;
@@ -405,22 +408,37 @@ export function holdoutDifference(sessions, { seed = 11, reps = 400 } = {}) {
   return { ...base, diff: point.mu, lo: D.length > 1 ? quantile(D, 0.05) : null, hi: D.length > 1 ? quantile(D, 0.95) : null, tau2: point.tau2, projects: point.projects };
 }
 
-// rows: holdout telemetry rows in the window ({ session_id, feature, _t }). Returns one estimate per feature that has rows.
+// rows: holdout telemetry rows in the window, schema v:2 ({ v:2, session_id, feature, arm: 'holdout'|'control', base, mode, _t }): one row
+// per eligible session per feature. Treated = arm holdout, control = arm control. Each contrast (base -> mode, e.g. block->warn and
+// warn->off) is estimated on its own and never pooled with another. A feature's status comes from the pair with the most sessions;
+// every pair is listed in `pairs` with its own n and interval. Returns one estimate per feature that has rows.
 export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, minTreated = HOLDOUT_MIN }) {
-  const byFeature = new Map();
+  const byFeature = new Map(); // feature -> Map(pair -> { base, mode, first, treated: Set, control: Set })
+  const seen = new Set();
   for (const r of rows || []) {
-    if (!r.feature || !r.session_id) continue;
-    const g = byFeature.get(r.feature) || { first: Infinity, sids: new Set() };
-    byFeature.set(r.feature, g);
-    g.first = Math.min(g.first, r._t); g.sids.add(r.session_id);
+    if (r.v !== 2 || !r.feature || !r.session_id || (r.arm !== 'holdout' && r.arm !== 'control')) continue;
+    const k = `${r.feature}\u0000${r.session_id}`; if (seen.has(k)) continue; seen.add(k);
+    const pair = `${r.base ?? '?'}->${r.mode ?? '?'}`;
+    const pairs = byFeature.get(r.feature) || new Map(); byFeature.set(r.feature, pairs);
+    const g = pairs.get(pair) || { pair, base: r.base ?? null, mode: r.mode ?? null, first: Infinity, treated: new Set(), control: new Set() }; pairs.set(pair, g);
+    g.first = Math.min(g.first, r._t); (r.arm === 'holdout' ? g.treated : g.control).add(r.session_id);
   }
-  const OUT = [['usage', (s) => s.mainUnits + s.subUnits], ['corrections', (s) => s.corrections || 0], ['partials', (s) => s.partials || 0], ['denies', (s) => s.denies || 0]];
   const out = [];
-  for (const [id, g] of byFeature) {
+  for (const [id, pairMap] of byFeature) {
     const reg = registry.find((e) => e.id === id);
+    const pairs = [...pairMap.values()].map((g) => pairEstimate({ scan, g, reg, id, total, minTreated }))
+      .sort((a, b) => (b.treated_n + b.control_n) - (a.treated_n + a.control_n) || a.pair.localeCompare(b.pair));
+    out.push({ ...pairs[0], pairs });
+  }
+  return out.sort((a, b) => a.feature.localeCompare(b.feature));
+}
+
+function pairEstimate({ scan, g, reg, id, total, minTreated }) {
+  const OUT = [['usage', (s) => s.mainUnits + s.subUnits], ['corrections', (s) => s.corrections || 0], ['partials', (s) => s.partials || 0], ['denies', (s) => s.denies || 0]];
+  {
     const treated = []; const control = []; let missing = 0;
-    for (const sid of g.sids) { const s = scan.sessions.get(sid); if (s && Number.isFinite(s.start)) treated.push(s); else missing++; }
-    for (const [sid, s] of scan.sessions) if (!g.sids.has(sid) && Number.isFinite(s.start) && s.start > g.first) control.push(s);
+    for (const sid of g.treated) { const s = scan.sessions.get(sid); if (s && Number.isFinite(s.start)) treated.push(s); else missing++; }
+    for (const sid of g.control) { const s = scan.sessions.get(sid); if (s && Number.isFinite(s.start)) control.push(s); }
     const est = {};
     for (const [name, f] of OUT) {
       est[name] = holdoutDifference([...treated.map((s) => ({ project: s.proj, arm: 't', v: f(s) })), ...control.map((s) => ({ project: s.proj, arm: 'c', v: f(s) }))], { seed: 11 + name.length });
@@ -432,24 +450,24 @@ export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, m
     else if (!mature) reason = `holdout: ${treated.length} of ${minTreated} treated sessions, ${control.length} control`;
     else if (u.lo > 0) { status = 'proven'; reason = 'holdout net saving: 90% lower bound above 0'; } else if (u.hi < 0) { status = 'negative'; reason = 'holdout net saving: 90% upper bound below 0'; } else reason = 'holdout net saving interval spans 0';
     const n = control.length; const share = (x) => (x == null ? null : pct(x * n, total));
-    out.push({
-      feature: id, metric: reg?.saving?.metric || null, benefit_metric: reg?.benefit?.metric || null, first_at: new Date(g.first).toISOString(),
+    return {
+      feature: id, pair: g.pair, base: g.base, mode: g.mode, metric: reg?.saving?.metric || null, benefit_metric: reg?.benefit?.metric || null, first_at: new Date(g.first).toISOString(),
       treated_n: treated.length, control_n: control.length, treated_missing: missing, needed: minTreated, mature, status, reason,
       net: { per_session: u.diff, share_pct: share(u.diff), lo_pct: share(u.lo), hi_pct: share(u.hi) },
       usage: u,
       outcomes: { corrections: est.corrections, partials: est.partials, denies: est.denies },
       guardrail: { metric: 'operator corrections per session', treated: est.corrections.treated_mean, control: est.corrections.control_mean, report_only: true },
       projects: u.projects,
-    });
+    };
   }
-  return out.sort((a, b) => a.feature.localeCompare(b.feature));
 }
 
 // ---- the ledger ------------------------------------------------------------------------------------------------
 
 const pct = (u, total) => (total > 0 ? (100 * u) / total : 0);
 
-export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY, history = {} }) {
+// windowKind: 'default' (the 28 days ending now, no flags) or 'custom' (--since or --until). projectPrefix: '' = every project.
+export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY, history = {}, projectPrefix = '', windowKind = 'default' }) {
   const total = scan.totalUnits;
   const projOf = (sid) => scan.sessions.get(sid)?.proj || '(unmapped)';
   const tag = (rows) => rows.map((r) => ({ ...r, project: r.project || projOf(r.session_id) }));
@@ -473,13 +491,15 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     if (i.feature === '(unattributed)') { unattributed.units += i.units; unattributed.n++; continue; }
     const c = cell(i.feature, i.sid, i.proj); c.cost += i.units; c.injCost += i.units;
   }
-  const counts = new Map(); // feature -> { events, denies, benefitCount }
-  const bump = (f, k, n = 1) => { const c = counts.get(f) || { events: 0, denies: 0, benefit: 0 }; c[k] += n; counts.set(f, c); };
+  const counts = new Map(); // feature -> { events, denies, activity, benefit }: activity = the feature's own firings; benefit only for a safety feature
+  const bump = (f, k, n = 1) => { const c = counts.get(f) || { events: 0, denies: 0, activity: 0, benefit: 0 }; c[k] += n; counts.set(f, c); };
+  // Operator decision 2026-12-07: a token feature's own firing (a deny, a handoff notice) is activity, never a benefit.
+  const isSafety = (id) => registry.find((e) => e.id === id)?.class === 'safety';
   for (const r of denials) {
     const f = featureOfGuard(r.guard, registry); if (!f) continue;
     if (r.outcome === 'deny') {
       const u = median(byGuard.get(r.guard) || []) ?? medAll;
-      const c = cell(f, r.session_id, r.project); c.cost += u; c.denyCost += u; bump(f, 'denies'); bump(f, 'benefit');
+      const c = cell(f, r.session_id, r.project); c.cost += u; c.denyCost += u; bump(f, 'denies'); bump(f, 'activity'); if (isSafety(f)) bump(f, 'benefit');
     }
   }
   // Context handoffs: one row per worker told to hand off before its context overflowed (kind 'size'; a 'compaction' row is an
@@ -488,7 +508,7 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
   for (const e of registry) {
     if (!e.benefit?.context_handoffs) continue;
     const set = handoffSessions.get(e.id) || new Set(); handoffSessions.set(e.id, set);
-    for (const r of tag(telemetry.subagentContext || [])) if (r.kind === 'size') { bump(e.id, 'benefit'); set.add(r.session_id || '(none)'); }
+    for (const r of tag(telemetry.subagentContext || [])) if (r.kind === 'size') { bump(e.id, 'activity'); if (isSafety(e.id)) bump(e.id, 'benefit'); set.add(r.session_id || '(none)'); }
   }
   const saves = savingEvents({ scan, denials, bashTail: tag(telemetry.bashTail), readDedupe: tag(telemetry.readDedupe) });
   for (const s of saves) { const c = cell(s.feature, s.sid || '(none)', s.project); c.saving += s.saving; bump(s.feature, 'events'); }
@@ -498,11 +518,11 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
   const features = registry.map((e) => {
     const m = cells.get(e.id) || new Map();
     const rows = [...m.values()];
-    const cnt = counts.get(e.id) || { events: 0, denies: 0, benefit: 0 };
+    const cnt = counts.get(e.id) || { events: 0, denies: 0, activity: 0, benefit: 0 };
     const costU = rows.reduce((s, r) => s + r.cost, 0);
     const hasEst = e.saving && e.saving.method === 'estimator';
     const bs = hasEst ? bootstrap(rows.map((r) => ({ saving: r.saving, cost: r.cost })), { seed: 7 }) : null;
-    const benefit = e.benefit ? { metric: e.benefit.metric, count: cnt.benefit, lower: poissonLower(cnt.benefit),
+    const benefit = e.benefit ? { metric: e.benefit.metric, count: cnt.activity, lower: e.class === 'safety' ? poissonLower(cnt.benefit) : 0, ...(e.class === 'safety' ? {} : { activity: true }),
       ...(e.benefit.context_handoffs ? { handoff_sessions: handoffSessions.get(e.id)?.size || 0 } : {}) } : null;
     const net = bs?.net || null;
     let verdict = classifyStatus({ saving: e.saving, benefit, net, events: cnt.events });
@@ -542,7 +562,8 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
   const totalCost = features.reduce((s, { rows }) => s + rows.reduce((a, r) => a + r.cost, 0), 0);
   return {
     v: LEDGER_VERSION, generated_at: new Date().toISOString(),
-    window: { since: new Date(since).toISOString(), until: new Date(until).toISOString(), days: Math.round((until - since) / 864e5) },
+    window: { since: new Date(since).toISOString(), until: new Date(until).toISOString(), days: Math.round((until - since) / 864e5), kind: windowKind },
+    projectPrefix: projectPrefix || '',
     totals: { feature_cost_pct: pct(totalCost, total), unattributed_pct: pct(unattributed.units, total), unattributed_injections: unattributed.n, sessions: scan.sessions.size, transcript_files: scan.files },
     holdout: hold.length ? { rows: telemetry.holdout.length, features: hold.map((h) => h.feature) } : { rows: telemetry.holdout.length },
     features: features.map((f) => f.entry).sort((a, b) => b.cost.share_pct - a.cost.share_pct), projects: projectRows,
@@ -553,25 +574,43 @@ export async function collectTelemetry(dir, since, until) {
   const rd = (f, k) => readJsonl(join(dir, f), k, since, until);
   return {
     denials: rd('denials.jsonl', 'at'), bashTail: rd('bash-tail.jsonl', 'at'), readDedupe: rd('read-dedupe.jsonl', 'at'),
-    holdout: rd('holdout.jsonl', 'at').filter((r) => r.v === 1), subagentContext: rd('subagent-context.jsonl', 'at'),
+    holdout: rd('holdout.jsonl', 'at').filter((r) => r.v === 2), subagentContext: rd('subagent-context.jsonl', 'at'),
   };
 }
 
-// Prior ledger files in `dir` whose window ends at or before `since`: feature id -> statuses oldest to newest (adjacent periods).
+const DAY_MS = 864e5;
+// A ledger that may sit in the history chain: the default 28-day window (+/- 1 day), every project.
+const chainable = (d) => d && d.v === LEDGER_VERSION && d.window?.kind === 'default' && !d.projectPrefix
+  && Number.isFinite(Date.parse(d.window.since)) && Number.isFinite(Date.parse(d.window.until))
+  && Math.abs((Date.parse(d.window.until) - Date.parse(d.window.since)) / DAY_MS - 28) <= 1;
+
+// Consecutive earlier periods, as a backward chain from `since`: each ledger's until must be within 1 day of the next one's since, so
+// overlapping weekly ledgers are skipped and a gap ends the chain. Only the top level of `dir` is read; filtered and custom-window
+// runs live under <dir>/adhoc and never enter. Returns feature id -> statuses oldest to newest.
 export function priorHistory(dir, since) {
   const out = {};
   let files = [];
   try { files = readdirSync(dir).filter((f) => /^ledger-.*\.json$/.test(f)); } catch { return out; }
-  const docs = [];
-  for (const f of files) { try { const d = JSON.parse(readFileSync(join(dir, f), 'utf8')); if (d.v === LEDGER_VERSION && Date.parse(d.window?.until) <= since + 864e5) docs.push(d); } catch { /* skip */ } }
-  docs.sort((a, b) => Date.parse(a.window.until) - Date.parse(b.window.until));
-  for (const d of docs) for (const f of d.features || []) (out[f.id] ||= []).push(f.status);
+  let docs = [];
+  for (const f of files) { try { const d = JSON.parse(readFileSync(join(dir, f), 'utf8')); if (chainable(d)) docs.push(d); } catch { /* skip */ } }
+  const chain = []; let cur = since;
+  for (;;) {
+    const next = docs.filter((d) => Math.abs(Date.parse(d.window.until) - cur) <= DAY_MS)
+      .sort((a, b) => Math.abs(Date.parse(a.window.until) - cur) - Math.abs(Date.parse(b.window.until) - cur))[0];
+    if (!next) break;
+    chain.unshift(next); cur = Date.parse(next.window.since); docs = docs.filter((d) => d !== next);
+  }
+  for (const d of chain) for (const f of d.features || []) (out[f.id] ||= []).push(f.status);
   return out;
 }
 
+// A default, unfiltered ledger goes to <dir>/ledger-<until>.json (the weekly file). A run with a project prefix or a custom window goes
+// to <dir>/adhoc/ and never overwrites a weekly file or enters history.
 export function writeLedger(dir, ledger) {
+  const adhoc = ledger.window.kind !== 'default' || !!ledger.projectPrefix;
+  if (adhoc) dir = join(dir, 'adhoc');
   mkdirSync(dir, { recursive: true });
-  const file = join(dir, `ledger-${ledger.window.until.slice(0, 10)}.json`);
+  const file = join(dir, adhoc ? `ledger-${ledger.window.until.slice(0, 10)}-from-${ledger.window.since.slice(0, 10)}${ledger.projectPrefix ? '-prefix' : ''}.json` : `ledger-${ledger.window.until.slice(0, 10)}.json`);
   writeFileSync(file, JSON.stringify(ledger, null, 2));
   return file;
 }

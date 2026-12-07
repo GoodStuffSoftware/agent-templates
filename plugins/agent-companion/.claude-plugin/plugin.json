@@ -259,6 +259,12 @@
       "description": "Once a day the scout works out the previous 08:00Z to 08:00Z day's plan usage from your local transcripts (main sessions and subagents) with no model call and no network, in a detached hidden background process that reads only the bytes added since its last run. It appends one JSON line per day to daily-checkup-history.jsonl in the scout state dir: the day's share of the weekly limit (main and subagent), the week so far and the pace at reset, spawns by TYPE:/ROLE: brief line and by rung with units per spawn, subagent compactions per 100 spawns and the share of subagent units above 150K context, context-ceiling nudges, and which scheduled changes (rollout.json) were active. The next MAIN session start shows ONE line about the latest day, once per day (subagents get nothing). Off = no scan, no history, no line.",
       "default": true
     },
+    "feature_ledger": {
+      "type": "boolean",
+      "title": "Weekly feature ledger",
+      "description": "About once a week the scout starts the feature ledger in a detached hidden background process, through the resource queue (waits at most one hour for the box), when the newest ledger file is older than 7 days. It reads your local transcripts and plugin telemetry only (no model call, no network), writes a JSON and an HTML report under the scout state dir (ledger/), and the scout then reports deprecation candidates as a signal. Report-only: nothing is switched off. Off = no weekly run and no signal; `node scripts/feature-ledger.mjs` still works by hand.",
+      "default": true
+    },
     "decision_register": {
       "type": "boolean",
       "title": "Decision register",

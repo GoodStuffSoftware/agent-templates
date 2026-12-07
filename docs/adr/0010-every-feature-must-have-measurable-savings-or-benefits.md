@@ -7,11 +7,11 @@
 
 ## Operator rule
 
-Mike, 2026-12-07:
+Operator, 2026-12-07:
 
 > "we have built each feature off observation and measurements so if features no longer have measurable savings because of new features or model progress then the features need to be depricated. All features should have measurable savings."
 
-Mike, 2026-12-07:
+Operator, 2026-12-07:
 
 > "Or benefits"
 
@@ -28,19 +28,24 @@ denied turns while saving nothing. Without a record we cannot tell.
    fails if any manifest option or hook script maps to no entry or to more than one.
 2. **Ledger.** `scripts/feature-ledger.mjs` reads transcripts and telemetry for a window (default the last 28 days;
    `--since`, `--until`, `--project-prefix`, `--json`) and writes `ledger-<until>.json` under
-   `~/.claude/agent-companion/state/ledger/`. It reports, per feature, its cost as a share of all usage, its saving or
+   `~/.claude/agent-companion/state/ledger/` (a run with `--project-prefix` or a custom `--since`/`--until` writes under
+   `ledger/adhoc/` and never enters history). It reports, per feature, its cost as a share of all usage, its saving or
    benefit, and a status.
 3. **Savings or benefits.** A feature is proven by either one. A token feature shows a net saving (saving minus its own
    cost, 90% bootstrap interval over sessions). A safety feature shows a benefit: a count of incidents prevented, such as
-   blocked actions, with a 95% Poisson lower bound above zero. A benefit is a count, not tokens: the feature's cost is
-   reported beside it and is never netted against it.
+   blocked actions, with a 90% Poisson lower bound above zero (the one-sided 95% bound, the same number as the lower end of a two-sided 90%
+   interval; every interval in the ledger is called 90%). A benefit is a count, not tokens: the feature's cost is reported
+   beside it and is never netted against it. A token feature's own firing (a deny, a handoff notice) is **activity**, never
+   a benefit: it stays visible in the report, but a token feature is proven only by a net-saving lower bound above 0 or by a
+   holdout-measured outcome.
 4. **Statuses**, one per 28-day period:
-   - `proven`: a benefit lower bound above 0, or a net-saving lower bound above 0 with at least 10 events.
+   - `proven`: a safety feature's benefit lower bound above 0, or a net-saving (or holdout) lower bound above 0 with at least 10 events.
    - `negative`: the net-saving upper bound is below 0 (and no proven benefit).
    - `unproven`: the interval spans 0, or fewer than 10 events, or no estimate in this window.
    - `no-metric`: the registry defines no saving or benefit metric for it yet.
 5. **Deprecation rule.** A feature is a deprecation candidate after `negative` in 2 consecutive periods, or `unproven` or
-   `no-metric` in 3 consecutive periods. History comes from earlier ledger files in adjacent windows.
+   `no-metric` in 3 consecutive periods. History is a backward chain of earlier default-window ledgers (28 days, +/- 1 day, no project filter): each one's end must be
+   within 1 day of the next one's start. Overlapping weekly ledgers are not consecutive, and a gap ends the chain.
 6. **Safety rule.** A safety feature's benefit is incidents prevented. Safety features are never held out (no control
    group that withholds a guard); their evidence is the count of blocks. The same deprecation rule applies to them.
 7. **Infrastructure rule.** An entry flagged `infrastructure: true` (telemetry, the ledger itself) is excluded from the

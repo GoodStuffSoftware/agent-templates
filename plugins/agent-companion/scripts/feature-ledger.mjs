@@ -2,7 +2,7 @@
 // Feature ledger CLI (0.34.0, ADR 0010): what each feature costs and what it saves or prevents, over a window.
 // Report-only: nothing is switched off by this script.
 //   node scripts/feature-ledger.mjs [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--project-prefix <p>] [--json] [--html [path]]
-// Default window: the 28 days ending now. Writes ledger-<until>.json under <state>/ledger/;
+// Default window: the 28 days ending now. Writes ledger-<until>.json under <state>/ledger/ (a run with --project-prefix or a custom --since/--until goes to <state>/ledger/adhoc/ instead);
 // --html also writes one self-contained report (default <state>/ledger/ledger-<until>.html).
 import { homedir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
@@ -30,7 +30,7 @@ export function parseArgs(argv, now = Date.now()) {
   const until = a.until ? day(a.until, true) : now;
   const since = a.since ? day(a.since, false) : until - 28 * DAY;
   if (since >= until) throw new Error('--since must be before --until');
-  return { ...a, since, until };
+  return { ...a, since, until, custom: !!(a.since || a.until) };
 }
 
 const f2 = (n) => (n == null ? '   -  ' : n.toFixed(2).padStart(6));
@@ -45,9 +45,9 @@ export function renderTable(ledger) {
   const hs = ledger.features.filter((f) => f.holdout);
   if (hs.length) {
     out.push('', 'Holdout (treated = held out; net = what the feature saves per session, from usage with it off minus on)');
-    for (const { holdout: h } of hs) {
+    for (const { holdout: top } of hs) for (const h of top.pairs || [top]) {
       const g = h.guardrail; const r = (x) => (x == null ? '-' : x.toFixed(2));
-      out.push(`${h.feature.padEnd(22)} treated ${h.treated_n}/${h.needed} control ${h.control_n}  net ${f2(h.net.share_pct)}% [${f2(h.net.lo_pct)}, ${f2(h.net.hi_pct)}]  ${h.status}: ${h.reason}`,
+      out.push(`${(h.feature + (h.pair ? ` ${h.pair}` : '')).padEnd(22)} treated ${h.treated_n}/${h.needed} control ${h.control_n}  net ${f2(h.net.share_pct)}% [${f2(h.net.lo_pct)}, ${f2(h.net.hi_pct)}]  ${h.status}: ${h.reason}`,
         `${''.padEnd(22)} guardrail (report-only) ${g.metric}: held out ${r(g.treated)}, on ${r(g.control)}`);
     }
   }
@@ -62,11 +62,12 @@ async function main() {
   const scan = await scanTranscripts({ root, since: args.since, until: args.until, projectPrefix: args.projectPrefix, cacheDir: args.noCache ? null : join(dir, 'scan-cache') });
   process.stderr.write(`feature-ledger: scanned ${scan.files} transcripts in ${((Date.now() - t0) / 1000).toFixed(1)}s (cache ${scan.cache.hits} hit, ${scan.cache.misses} miss)\n`);
   const telemetry = await collectTelemetry(telemetryDir(), args.since, args.until);
-  const ledger = buildLedger({ scan, telemetry, since: args.since, until: args.until, history: priorHistory(dir, args.since) });
+  const adhoc = args.custom || !!args.projectPrefix; // a filtered or custom-window run never enters history
+  const ledger = buildLedger({ scan, telemetry, since: args.since, until: args.until, history: adhoc ? {} : priorHistory(dir, args.since), projectPrefix: args.projectPrefix, windowKind: args.custom ? 'custom' : 'default' });
   const file = writeLedger(dir, ledger);
   let htmlFile = null;
   if (args.html) {
-    htmlFile = args.html === true ? join(dir, `ledger-${ledger.window.until.slice(0, 10)}.html`) : resolve(args.html);
+    htmlFile = args.html === true ? file.replace(/\.json$/, '.html') : resolve(args.html);
     mkdirSync(dirname(htmlFile), { recursive: true });
     writeFileSync(htmlFile, renderHtml(ledger));
     process.stderr.write(`feature-ledger: html ${htmlFile}\n`);

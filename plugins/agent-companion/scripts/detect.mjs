@@ -375,7 +375,7 @@ try { launchCheckup({ nowT: nowDate().getTime() }); } catch { /* advisory: never
 // through the resource queue (never waited on). The deprecation candidates of the newest ledger go out as a signal; report-only.
 try { launchLedger({ nowT: nowDate().getTime() }); } catch { /* advisory: never block the scout */ }
 try {
-  const cand = candidateSignal();
+  const cand = opt('feature_ledger', true) ? candidateSignal() : null;
   if (cand) sig('feature_deprecation_candidates', cand, 'none');
 } catch { /* advisory: never block the scout */ }
 

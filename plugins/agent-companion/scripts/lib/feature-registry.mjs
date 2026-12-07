@@ -113,6 +113,8 @@ export const REGISTRY = [
   { id: 'telemetry', class: T, options: ['telemetry_*', 'hook_timing_telemetry', 'holdout_*'], hooks: ['telemetry-send.mjs', 'settings-journal.mjs', 'interrupt-event.mjs'], guards: [],
     cost: 'none', infrastructure: true, saving: none('measurement for the other features'), benefit: null },
 
+  { id: 'feature_ledger', class: T, options: ['feature_ledger'], hooks: [], guards: [], cost: 'none', infrastructure: true, saving: none('measurement for the other features'), benefit: null },
+
   // --- Tooling and reports (no prompt text beyond a short notice) -----------------------------------------------
   { id: 'self_update', class: T, options: ['version_notice'], hooks: ['self-update.mjs'], guards: [], cost: 'inject', saving: none('stale installs avoided'), benefit: null },
   { id: 'session_signals', class: T, options: ['coverage_partial_ratio', 'cache_advisor_max_ms', 'live_sessions', 'related_repos', 'overdue_worker_*'], hooks: ['session-delta.mjs'], guards: [],
