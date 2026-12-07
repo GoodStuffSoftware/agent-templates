@@ -18,6 +18,8 @@ import {
   readProfile, rowShapeErrors, typeShapeErrors, ACTIVE_STATES,
   PROFILE_FILE, INVALID_MARKER_FILE,
 } from './routing-profile.mjs';
+import { heldOutFeatures, holdoutRawValue, listOption } from './holdout.mjs';
+import { entriesForOption } from '../../scripts/lib/feature-registry.mjs';
 
 
 // --- installed_plugins.json readers ----------------------------------------
@@ -2680,6 +2682,7 @@ export function settingsHomeStatus() {
 export function resetSettingsHomeCache() {
   _homeCache.clear();
   _declaredCache.clear();
+  _holdoutAssign = null;
 }
 
 // Test seam: read userConfig from this manifest instead of the plugin's own. Pass null to undo.
@@ -2691,6 +2694,75 @@ export function setManifestPathForTests(p) {
 // The old chain plus the home, one path for opt() and for explainOption(), so they cannot disagree.
 // { raw: string|undefined, source: 'home'|'env'|'settings.local.json'|'settings.json'|'default', detail }.
 function resolveOptionRaw(key) {
+  const r = resolveOptionBase(key);
+  if (key.startsWith('holdout_')) return r;
+  const h = holdoutOverride(key);
+  if (!h) return r;
+  // A holdout replaces a default; an explicit human setting wins unless the operator listed the feature in
+  // holdout_override_explicit (that listing is the consent).
+  if (r.source !== 'default' && !h.consented) return r;
+  return { raw: h.raw, source: 'holdout', detail: `holdout:${h.feature}` };
+}
+
+// ---- Feature holdout (ADR 0010) ----------------------------------------------------------------------------------
+// The session id comes from the hook input readStdin() saw; subagents carry their parent's session_id, so a whole
+// session sits in one arm. The assignment is computed once per process and session (a handful of sha256 calls over
+// the few listed features), and only when the asked-for option is owned by an eligible feature, so every other
+// option lookup pays one Map hit.
+let _holdoutSid = null; // test seam: overrides the hook payload's session id
+let _holdoutAssign = null; // { sid, held: Map(feature -> mode), override: Set }
+const _holdoutOwner = new Map(); // option key -> eligible entry | null
+export function setHoldoutSessionForTests(sid) { _holdoutSid = sid || null; _holdoutAssign = null; }
+
+function holdoutSessionId() {
+  if (_holdoutSid) return _holdoutSid;
+  const s = hookTimingPayload?.session_id;
+  return typeof s === 'string' && s ? s : '';
+}
+
+function holdoutOwner(key) {
+  if (_holdoutOwner.has(key)) return _holdoutOwner.get(key);
+  const e = entriesForOption(key).find((x) => x.holdout) || null;
+  _holdoutOwner.set(key, e);
+  return e;
+}
+
+// The features this session is held out for: Map(feature -> mode), plus the consent set.
+function holdoutAssignment(sid) {
+  if (_holdoutAssign && _holdoutAssign.sid === sid) return _holdoutAssign;
+  const rate = coerceOption(resolveOptionBase('holdout_rate').raw, 0.05);
+  const features = listOption(resolveOptionBase('holdout_features').raw ?? 'delegation_guard');
+  const override = new Set(listOption(resolveOptionBase('holdout_override_explicit').raw));
+  const held = new Map(heldOutFeatures(sid, rate, features).map((h) => [h.feature, h.mode]));
+  _holdoutAssign = { sid, held, override };
+  return _holdoutAssign;
+}
+
+// { feature, raw, consented } when this session's holdout sets `key`, else null. Never throws.
+function holdoutOverride(key) {
+  try {
+    const entry = holdoutOwner(key);
+    if (!entry) return null;
+    const sid = holdoutSessionId();
+    if (!sid) return null;
+    const a = holdoutAssignment(sid);
+    if (!a.held.has(entry.id)) return null;
+    const raw = holdoutRawValue(entry, key, declaredMap().get(key));
+    if (raw === null) return null;
+    return { feature: entry.id, raw, consented: a.override.has(entry.id) };
+  } catch { return null; }
+}
+
+// The features the session `sid` is held out for, as [{ feature, mode }] (the SessionStart recorder).
+export function sessionHoldouts(sid) {
+  try {
+    if (!sid) return [];
+    const a = holdoutAssignment(sid);
+    return [...a.held].map(([feature, mode]) => ({ feature, mode }));
+  } catch { return []; }
+}
+
+function resolveOptionBase(key) {
   const home = scalarOrUndefined(settingsHomeValue(key));
   if (home !== undefined) return { raw: home, source: 'home', detail: settingsHomePath() };
   for (const name of [`CLAUDE_PLUGIN_OPTION_${key.toUpperCase()}`, `CLAUDE_PLUGIN_OPTION_${key}`]) {

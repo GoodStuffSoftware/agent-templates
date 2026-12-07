@@ -13,6 +13,8 @@
 //   saving    { metric, method } | null: method 'estimator' (a priced model), 'holdout' (control sessions, leg 2) or 'none'
 //   benefit   { metric, method:'observed' } | null: a count of outcomes (blocked actions), never tokens
 //   infrastructure  true: telemetry only. Allowed only when the entry injects no text into any prompt.
+//   holdout   { mode: 'off' | 'warn' }: the feature may be held out (hooks/lib/holdout.mjs). Token, non-infrastructure entries only;
+//             'warn' is for a guard that still logs its would-be denies. Absent where the holdout mode is not obvious.
 // Every entry has a saving or a benefit (a saving of method 'none' is the explicit "no metric yet" mark).
 
 const est = (metric) => ({ metric, method: 'estimator' });
@@ -25,18 +27,18 @@ const S = 'safety';
 
 export const REGISTRY = [
   // --- Spend control on the lead ---------------------------------------------------------------------------------
-  { id: 'delegation_guard', class: T, options: ['delegation_guard*', 'delegation_threshold'], hooks: ['delegation-guard.mjs'], guards: ['delegation'],
+  { id: 'delegation_guard', class: T, holdout: { mode: 'warn' }, options: ['delegation_guard*', 'delegation_threshold'], hooks: ['delegation-guard.mjs'], guards: ['delegation'],
     cost: 'inject+deny', saving: est('main-thread calls moved to a worker price'), benefit: null },
-  { id: 'standing_rules', class: T, options: ['standing_rules*'], hooks: ['standing-rules.mjs'], guards: [],
+  { id: 'standing_rules', class: T, holdout: { mode: 'off' }, options: ['standing_rules*'], hooks: ['standing-rules.mjs'], guards: [],
     cost: 'inject', saving: hold('rework avoided by rules that fire'), benefit: null },
-  { id: 'brevity', class: T, options: ['brevity*'], hooks: ['subagent-brevity.mjs'], guards: [],
+  { id: 'brevity', class: T, holdout: { mode: 'off' }, options: ['brevity*'], hooks: ['subagent-brevity.mjs'], guards: [],
     cost: 'inject', saving: hold('worker report length'), benefit: null },
   { id: 'self_review_parity', class: T, options: [], hooks: [], guards: [], cost: 'inject', saving: none('review rounds avoided'), benefit: null },
   { id: 'memory_brief', class: T, options: ['memory_brief*', 'memory_search*'], hooks: [], guards: [], cost: 'inject',
     saving: none('searches avoided by the brief'), benefit: null },
   { id: 'memory_budget', class: T, options: ['memory_budget*'], hooks: ['memory-budget.mjs'], guards: [], cost: 'inject',
     saving: none('memory file growth avoided'), benefit: null },
-  { id: 'git_brief', class: T, options: ['git_brief'], hooks: ['git-brief.mjs'], guards: [], cost: 'inject',
+  { id: 'git_brief', class: T, holdout: { mode: 'off' }, options: ['git_brief'], hooks: ['git-brief.mjs'], guards: [], cost: 'inject',
     saving: none('read-only git calls avoided'), benefit: null },
   { id: 'subagent_handoff_limits', class: T, options: ['subagent_*'], hooks: ['subagent-context.mjs'], guards: ['handoff-hard-limit'],
     cost: 'inject+deny', saving: none('context growth of workers capped'), benefit: obs('workers stopped at the hard context limit') },
@@ -62,9 +64,9 @@ export const REGISTRY = [
     saving: none('scope growth avoided'), benefit: obs('scope overruns stopped') },
   { id: 'redo_alert', class: T, options: ['redo_alert'], hooks: [], guards: ['redo-alert'], cost: 'inject',
     saving: none('repeat spawns avoided'), benefit: null },
-  { id: 'struggle_detector', class: T, options: ['struggle_detector'], hooks: ['struggle-detector.mjs'], guards: [], cost: 'inject',
+  { id: 'struggle_detector', class: T, holdout: { mode: 'off' }, options: ['struggle_detector'], hooks: ['struggle-detector.mjs'], guards: [], cost: 'inject',
     saving: none('stuck loops cut short'), benefit: null },
-  { id: 'knowledge_check', class: T, options: ['knowledge_check*'], hooks: [], guards: [], cost: 'inject',
+  { id: 'knowledge_check', class: T, holdout: { mode: 'off' }, options: ['knowledge_check*'], hooks: [], guards: [], cost: 'inject',
     saving: none('stale-knowledge errors avoided'), benefit: null },
   { id: 'knowledge_capture', class: T, options: ['knowledge_capture', 'knowledge_actions'], hooks: ['knowledge-capture.mjs'], guards: [], cost: 'inject',
     saving: none('repeat mistakes avoided'), benefit: null },
@@ -107,7 +109,7 @@ export const REGISTRY = [
     benefit: obs('release or install commands held') },
 
   // --- Telemetry (infrastructure: no prompt text, cost still reported) ------------------------------------------
-  { id: 'telemetry', class: T, options: ['telemetry_*', 'hook_timing_telemetry'], hooks: ['telemetry-send.mjs', 'settings-journal.mjs', 'interrupt-event.mjs'], guards: [],
+  { id: 'telemetry', class: T, options: ['telemetry_*', 'hook_timing_telemetry', 'holdout_*'], hooks: ['telemetry-send.mjs', 'settings-journal.mjs', 'interrupt-event.mjs'], guards: [],
     cost: 'none', infrastructure: true, saving: none('measurement for the other features'), benefit: null },
 
   // --- Tooling and reports (no prompt text beyond a short notice) -----------------------------------------------
@@ -161,6 +163,10 @@ export function registryProblems(registry = REGISTRY) {
     if (e.benefit && e.benefit.method !== 'observed') out.push(`${e.id}: benefit method must be observed`);
     if (e.class === 'safety' && (e.saving || !e.benefit)) out.push(`${e.id}: safety is measured by incidents prevented only`);
     if (e.infrastructure && e.cost.startsWith('inject')) out.push(`${e.id}: infrastructure may not inject text`);
+    if (e.holdout) {
+      if (e.class !== 'token' || e.infrastructure) out.push(`${e.id}: only a token, non-infrastructure feature may carry a holdout`);
+      if (e.holdout.mode !== 'off' && e.holdout.mode !== 'warn') out.push(`${e.id}: holdout mode must be off or warn`);
+    }
     for (const g of e.guards || []) {
       if (guards.has(g)) out.push(`guard ${g} in ${guards.get(g)} and ${e.id}`);
       guards.set(g, e.id);

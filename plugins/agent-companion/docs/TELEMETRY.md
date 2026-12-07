@@ -1043,3 +1043,11 @@ cap applies).
 Fields documented above will not be removed or repurposed within a major
 version. Anything not documented here is internal and may change without
 notice.
+
+## Feature holdout (`telemetry/holdout.jsonl`)
+
+A small share of sessions run with one feature switched to its holdout mode, so the feature ledger can compare a feature's saving or benefit against sessions where it was off (ADR 0010). Per feature and independently, a session is held out when a sha256 of `session_id`, the feature id and the fixed salt `ac-holdout-v1` falls below `holdout_rate` (default 0.05, shipped value; 0 disables holdouts). Subagents share the parent session id, so a whole session, workers included, sits in one arm. `holdout_features` (default `delegation_guard`, a shipped starting set of one) lists the features the rate applies to. Only token-class features that carry a `holdout` mode in `scripts/lib/feature-registry.mjs` can be listed; safety guards never are. Mode `off` switches the feature's own switches off (its telemetry options stay on); mode `warn` puts the delegation guard in warn mode so it still logs its would-be denies.
+
+A holdout replaces a feature's default value only. Your own setting wins, unless the feature is listed in `holdout_override_explicit` (default empty; listing it is your consent). The model is never told it is held out.
+
+At SessionStart, once per session and held-out feature, one row is appended: `{v:1, at, session_id, project, feature, mode}`.

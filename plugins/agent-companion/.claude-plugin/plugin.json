@@ -163,6 +163,24 @@
       "description": "Keep a local git history of the memory corpus (~/.claude/projects/*/memory/) in a separate repository under ~/.claude/agent-companion/memory-vault/, so a rewrite or truncation is no longer unrecoverable. Strictly read-only against the live corpus — it is a mirrored copy, never a git working tree of the corpus itself (see docs/adr/0001-memory-corpus-backup-vault.md). DEFAULT OFF, like memory_search/memory_brief, because this plugin is distributed publicly and turning this on writes a second, permanent, versioned copy of someone's personal memory to disk. `sync()` checks this option as its first line, so a hand run of `node scripts/memory-vault.mjs sync` with the option off is a no-op — set this option, or CLAUDE_PLUGIN_OPTION_MEMORY_VAULT, to actually sync. Stricter than memory-doctor.mjs and memory-search.mjs, which do not gate their CLI path on a master option at all.",
       "default": false
     },
+    "holdout_rate": {
+      "type": "number",
+      "title": "Feature holdout rate",
+      "description": "Share of sessions, per listed feature and independently, that run with that feature switched to its holdout mode (off, or warn for the delegation guard) so the feature ledger can measure what the feature saves. A session is chosen by a fixed hash of its session id (subagents share the parent's id, so a whole session is in one arm). No text tells the model it is held out. 0 disables holdouts. Default 0.05 is the shipped value: 5 percent is enough sessions for a ledger comparison within a few weeks while 95 percent keep every feature on.",
+      "default": 0.05
+    },
+    "holdout_features": {
+      "type": "string",
+      "title": "Features eligible for holdout",
+      "description": "Comma separated feature ids (see scripts/lib/feature-registry.mjs) that holdout_rate applies to. Only token-class features with a holdout mode are eligible; safety guards never are. Default delegation_guard is the shipped starting set of one; the list grows as the ledger statuses settle.",
+      "default": "delegation_guard"
+    },
+    "holdout_override_explicit": {
+      "type": "string",
+      "title": "Holdout may override explicit settings for",
+      "description": "Comma separated feature ids. A holdout replaces a feature's default value only; your own setting always wins, unless the feature is listed here, which is your consent for a held-out session to override it. Empty by default (shipped value: human settings always win).",
+      "default": ""
+    },
     "telemetry_endpoint": {
       "type": "string",
       "title": "Telemetry endpoint",
