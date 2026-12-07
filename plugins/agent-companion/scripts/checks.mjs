@@ -133,14 +133,18 @@ const memoryIndex = {
     // memory dir, ".md" optional, case-insensitive); that counts as a link too.
     // A [[name]] with no such file reaches nothing (and is not a BROKEN LINK:
     // wiki-style text is not always a memory reference).
-    const byLower = new Map(readdirSync(dir).map((f) => [f.toLowerCase(), f]));
+    // A "(name.md)" link resolves case-sensitively, as a case-sensitive filesystem (Linux, a cloud session) would: a link whose case
+    // differs from the file on disk is BROKEN (existsSync alone says yes on Windows and macOS). Only [[name]] is case-insensitive.
+    const onDisk = new Set(readdirSync(dir));
+    const present = (n) => (/[\\/]/.test(n) ? existsSync(join(dir, n)) : onDisk.has(n));
+    const byLower = new Map([...onDisk].map((f) => [f.toLowerCase(), f]));
     const resolve = (name) => {
       const n = name.replace(/\.md$/i, '') + '.md';
       return byLower.get(n.toLowerCase()) || null;
     };
     const linksIn = (text) => {
       const out = [];
-      for (const m of text.matchAll(/\(([^()\r\n]+\.md)\)/g)) out.push({ name: byLower.get(m[1].toLowerCase()) || m[1], strict: true });
+      for (const m of text.matchAll(/\(([^()\r\n]+\.md)\)/g)) out.push({ name: m[1], strict: true });
       for (const m of text.matchAll(/\[\[([^\[\]\r\n|#]+)(?:[|#][^\[\]\r\n]*)?\]\]/g)) {
         const f = resolve(m[1].trim());
         if (f) out.push({ name: f, strict: false });
@@ -150,15 +154,16 @@ const memoryIndex = {
     const directLinks = linksIn(idx);
     const direct = directLinks.map((l) => l.name);
     const reached = new Set(direct);
-    const broken = directLinks.filter((l) => l.strict && !existsSync(join(dir, l.name))).map((l) => l.name);
+    const broken = [];
+    for (const l of directLinks) if (l.strict && !present(l.name) && !broken.includes(l.name)) broken.push(l.name);
     for (const sub of new Set(direct)) {
       // Only a plain index_*.md file in the memory dir; never follow a path out of it.
-      if (!/^index_[^\\/]*\.md$/.test(sub) || !existsSync(join(dir, sub))) continue;
+      if (!/^index_[^\\/]*\.md$/.test(sub) || !present(sub)) continue;
       let subText;
       try { subText = readFileSync(join(dir, sub), 'utf8'); } catch { continue; }
       for (const l of linksIn(subText)) {
         reached.add(l.name);
-        if (l.strict && !existsSync(join(dir, l.name)) && !broken.includes(l.name)) broken.push(l.name);
+        if (l.strict && !present(l.name) && !broken.includes(l.name)) broken.push(l.name);
       }
     }
     const orphans = files.filter((f) => !reached.has(f));
@@ -167,7 +172,10 @@ const memoryIndex = {
 
     const findings = [];
     for (const f of ruleOrphans) findings.push(`UNREACHABLE RULE: ${f} (on disk, absent from index)`);
-    for (const f of broken) findings.push(`BROKEN LINK: ${f} (in index, absent from disk)`);
+    for (const f of broken) {
+      const other = byLower.get(f.toLowerCase());
+      findings.push(`BROKEN LINK: ${f} (in index, absent from disk${other && other !== f ? `; the file on disk is ${other}, the case differs` : ''})`);
+    }
     if (histOrphans.length) findings.push(`${histOrphans.length} historical file(s) unindexed - archivable`);
 
     return {
