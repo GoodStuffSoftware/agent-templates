@@ -2,6 +2,7 @@
 // mentioned in README.md or a docs/*.md file. The registry has no internal or
 // deprecated marker, so nothing is excluded.
 
+import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
