@@ -12,10 +12,10 @@ import { REGISTRY, BENEFIT_SOURCE_KEYS, featureOfHook, featureOfGuard } from './
 import { readGrants } from './resource-rules.mjs';
 import { CPT, W_RATE, R_RATE, RESIDENCY, MULT, family, median, keptOutUnits, tokenUnits } from './feature-ledger-units.mjs';
 import { newExtraState, scanExtra, extraWantsLine, mergeExtra, savingEventsExtra as savingEventsExtraA } from './feature-ledger-estimators.mjs';
-import { savingEventsExtra as savingEventsExtraB, BENEFIT_FILTERS } from './feature-ledger-estimators-telemetry.mjs';
+import { savingEventsExtra as savingEventsExtraB, BENEFIT_FILTERS, apiBudgetDollars, projectTierGuardrail } from './feature-ledger-estimators-telemetry.mjs';
 import { outcomeCounters, finalizeOutcomes } from './feature-ledger-outcomes.mjs';
 
-export const LEDGER_VERSION = 1;
+export const LEDGER_VERSION = 2; // 2: apiBudget / projectTierGuardrail top-level, more cost markers (an older ledger never chains into this one's history)
 export const MIN_EVENTS = 10; // fewer events than this: too little data
 // Unit arithmetic lives in feature-ledger-units.mjs (a leaf module, so the estimator and outcome modules do not import this file).
 export { CPT, W_RATE, R_RATE, RESIDENCY, median, keptOutUnits };
@@ -125,17 +125,36 @@ function usageOf(line) {
 }
 
 // text -> feature id when no hook record names the script (patterns from the measured inventory)
-const TEXT_FEATURE = [
+// 0.35.0: every feature whose cost is 'inject' and that owns no hook script has a marker here (tests/feature-ledger-report.test.mjs
+// checks the registry against this list). Such a feature's text is delivered through a hook another feature owns, so TEXT_FIRST names
+// the features whose marker wins over the hook owner. The runaway hooks queue the worker-context notices, which belong to
+// subagent_handoff_limits (the old /subagent context/ -> runaway line charged them to runaway); the runaway spawn note stays with runaway.
+export const TEXT_FEATURE = [
   [/\[agent-companion: standing rules\]/, 'standing_rules'], [/\[agent-companion: reporting contract\]/, 'brevity'], [/\[agent-companion: memory/, 'memory_brief'],
   [/self-review protocol/, 'self_review_parity'], [/^\s*Git: /, 'git_brief'], [/\[agent-companion\] capacity:/, 'capacity_probe'], [/Context at \d+K/, 'subagent_handoff_limits'],
   [/added since this session/, 'session_signals'], [/read budget|distinct lines/, 'read_budget'], [/environment variable VALUES/, 'env_dump_guard'],
-  [/\[agent-companion\] Scout |calibration scout/, 'scout_surface'], [/subagent context/, 'runaway'],
+  [/\[agent-companion\] Scout |calibration scout/, 'scout_surface'],
+  [/\[agent-companion\] subagent context:|\] subagent .* handed off: "DONE: partial/, 'subagent_handoff_limits'],
+  [/\[agent-companion\] \d+ of \d+ steps used:|\[agent-companion\] Step \d+: the checkpoint your brief set/, 'step_budget'],
+  [/namegate guard/, 'namegate'], [/third attempt at this task/, 'redo_alert'],
+  [/\[agent-companion: knowledge check\]|brief gets a knowledge check clause/, 'knowledge_check'],
+  [/\[agent-companion\] One-wait rule for workers|\[agent-companion\] Refused: a second sleep, poll or watch loop/, 'worker_wait'],
+  [/\[code-graph\] /, 'code_graph'],
+  [/^\s*Shared resources:|Heavy command \(|machine-wide resource queue/, 'resource_gate'],
 ];
-const SUFFIX_MARKS = [
+export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'namegate', 'redo_alert', 'knowledge_check', 'worker_wait', 'code_graph', 'resource_gate']);
+// Spawn-prompt clauses the spawn guard appends, each costed to the feature that owns it (writer: the handoff and staging
+// sentences; worktree: the main-checkout guard's marker; commands: the queue-wrapped project commands).
+export const SUFFIX_MARKS = [
   ['self_review_parity', /\(agent-companion: your definition does not carry the self-review protocol/], ['brevity', /\[agent-companion: reporting contract\]/],
   ['standing_rules', /\[agent-companion: standing rules\]/], ['memory_brief', /\[agent-companion: memory/],
+  ['scope_tripwire', /\[agent-companion: scope\]/], ['subagent_handoff_limits', /\[agent-companion: writer\]/], ['main_checkout_guard', /\[agent-companion: worktree\]/],
+  ['resource_gate', /\[agent-companion: commands\]/], ['knowledge_check', /\[agent-companion: knowledge check\]/], ['project_tier', /\[agent-companion: tier\]/],
+  ['brevity', /\[agent-companion: peer brevity\]/], ['namegate', /You are worker `[^`]*` \(name auto-assigned by agent-companion's namegate guard/],
 ];
-const featureOfText = (t) => { for (const [re, f] of TEXT_FEATURE) if (re.test(t)) return f; return null; };
+export const featureOfText = (t) => { for (const [re, f] of TEXT_FEATURE) if (re.test(t)) return f; return null; };
+// hook owner unless the text names a TEXT_FIRST feature
+const attribute = (script, text) => { const tf = featureOfText(text); return tf && TEXT_FIRST.has(tf) ? tf : (featureOfHook(script) || tf); };
 const scriptOf = (cmd) => (String(cmd || '').match(/([\w.-]+\.mjs)/) || [])[1] || null;
 
 export function splitSuffix(suffix) {
@@ -156,7 +175,7 @@ export function injectionUnits(calls, from, seg, chars) {
 const firstAfter = (calls, seq) => { let lo = 0; let hi = calls.length; while (lo < hi) { const m = (lo + hi) >> 1; if (calls[m].seq > seq) hi = m; else lo = m + 1; } return lo; };
 
 // Bump when scanOne's output changes: every cached transcript result is then rescanned.
-export const SCAN_VERSION = 2; // 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
+export const SCAN_VERSION = 3; // 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
 
 // Operator-correction proxy: a real user turn (main transcript only) that opens with a refusal, a reversal or a rebuke.
 const CORRECTION_RE = /^\s*(no[,.!:;\s]|no$|nope\b|stop\b|wrong\b|that'?s (not|wrong)\b|don'?t\b|do not\b|i said\b|i told you\b|why (did|are|would) you\b|undo\b|revert (that|it)\b)/i;
@@ -241,11 +260,11 @@ async function scanOne(f, root) {
     uuid: att.uuid, ts: att.ts, suffixes: att.suffixes,
     injs: att.injs.map((e) => {
       let feature = null;
-      if (e.cmd) feature = featureOfHook(scriptOf(e.cmd) || '') || featureOfText(e.text);
+      if (e.cmd) feature = attribute(scriptOf(e.cmd) || '', e.text);
       else {
         const probe = e.ctxMatch.trim().slice(0, 50);
         const h = probe ? hookAll.find((x) => x.ctx && (x.ctx.includes(probe) || e.ctxMatch.includes(x.ctx.trim().slice(0, 50)))) : null;
-        feature = (h && featureOfHook(scriptOf(h.cmd) || '')) || featureOfText(e.text);
+        feature = attribute(h ? scriptOf(h.cmd) || '' : '', e.text);
       }
       return { feature: feature || '(unattributed)', units: injectionUnits(calls, firstAfter(calls, e.seq - 1), e.seg, e.chars), chars: e.chars };
     }),
@@ -640,6 +659,8 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     window: { since: new Date(since).toISOString(), until: new Date(until).toISOString(), days: Math.round((until - since) / 864e5), kind: windowKind },
     projectPrefix: projectPrefix || '',
     totals: { feature_cost_pct: pct(totalCost, total), unattributed_pct: pct(unattributed.units, total), unattributed_injections: unattributed.n, sessions: scan.sessions.size, transcript_files: scan.files },
+    // beside the features (not netted against plan usage): API review dollars, and high-risk writer spawns with no reviewer (must be 0)
+    apiBudget: apiBudgetDollars(telemetry), projectTierGuardrail: projectTierGuardrail(telemetry),
     holdout: hold.length ? { rows: telemetry.holdout.length, features: hold.map((h) => h.feature) } : { rows: telemetry.holdout.length },
     features: features.map((f) => f.entry).sort((a, b) => b.cost.share_pct - a.cost.share_pct), projects: projectRows,
   };
