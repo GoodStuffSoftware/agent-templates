@@ -47,10 +47,14 @@ function countUnreachable(indexPath) {
     const idx = readFileSync(indexPath, 'utf8');
     const historical = opt('memory_archive_prefixes', 'findings_,bugs,handoff-')
       .split(',').map((s) => s.trim()).filter(Boolean);
+    // "[[name]]" links (native auto memory) count too: name.md, same dir,
+    // case-insensitive, ".md" optional.
+    const wiki = new Set([...idx.matchAll(/\[\[([^\[\]\r\n|#]+)(?:[|#][^\[\]\r\n]*)?\]\]/g)]
+      .map((m) => m[1].trim().replace(/\.md$/i, '').toLowerCase() + '.md'));
     return readdirSync(dirname(indexPath))
       .filter((f) => f.endsWith('.md') && f !== 'MEMORY.md')
       .filter((f) => !historical.some((p) => f.startsWith(p)))
-      .filter((f) => !idx.includes(`(${f})`))
+      .filter((f) => !idx.includes(`(${f})`) && !wiki.has(f.toLowerCase()))
       .length;
   } catch {
     return 0; // fail open
