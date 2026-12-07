@@ -251,7 +251,8 @@ try {
     const kind = !ladder.ok
       ? (ladder.problems.every((x) => /is missing/.test(x)) ? 'missing' : 'broken')
       : (stale ? 'stale-copy' : 'none');
-    const project = String(p.cwd || process.cwd()).replace(/\\/g, '/').replace(/(.)\/$/, '$1').toLowerCase();
+    // The row never carries the path: 12-hex sha256 of the lowercased cwd (the same form as read-dedupe's pathHash).
+    const project = createHash('sha256').update(String(p.cwd || process.cwd()).replace(/\\/g, '/').replace(/(.)\/$/, '$1').toLowerCase()).digest('hex').slice(0, 12);
     const problem = kind === 'none' ? null : createHash('sha256').update(
       (!ladder.ok ? [...ladder.problems].sort().join('|') : '') + (stale ? `|stale ${stale.runningVersion}->${stale.installedVersion}` : ''),
     ).digest('hex').slice(0, 12);

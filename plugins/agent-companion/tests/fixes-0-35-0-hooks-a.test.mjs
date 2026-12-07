@@ -165,7 +165,8 @@ test('ladder-check: an unchanged problem is one row; a changed problem, a clean 
     }
     assert.equal(rows().length, 1, 'three sessions with the same missing rung: one row');
     assert.deepEqual([rows()[0].kind, rows()[0].told], ['missing', true]);
-    assert.ok(rows()[0].project);
+    assert.match(rows()[0].project, /^[0-9a-f]{12}$/, 'a hash, never the path');
+    assert.ok(!JSON.stringify(rows()).includes('proj-a'));
     run('s4', projB);
     assert.equal(rows().length, 2, 'another project has its own first row');
     // A different problem set in project A is a changed problem: a new row.
