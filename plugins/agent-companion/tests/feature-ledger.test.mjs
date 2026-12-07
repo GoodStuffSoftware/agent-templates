@@ -156,7 +156,7 @@ test('buildLedger: infrastructure with no metric is never a deprecation candidat
   assert.deepEqual(find(l, 'plain').history, ['no-metric', 'no-metric', 'no-metric']);
 });
 
-const mkDoc = (until, status, extra = {}, days = 28) => ({ v: 1, window: { since: new Date(Date.parse(until) - days * 864e5).toISOString(), until, kind: 'default' }, features: [{ id: 'x', status }], ...extra });
+const mkDoc = (until, status, extra = {}, days = 28) => ({ v: LEDGER_VERSION, window: { since: new Date(Date.parse(until) - days * 864e5).toISOString(), until, kind: 'default' }, features: [{ id: 'x', status }], ...extra });
 
 test('priorHistory follows a backward chain of 28-day default ledgers; writeLedger names the file by the window end', () => {
   const dir = mkdtempSync(join(tmpdir(), 'ledger-test-'));
@@ -226,7 +226,7 @@ test('parseArgs: 28-day default, whole-day --until, flags and errors', () => {
 
 // ---- holdout estimator and scan cache (leg 2b) ----------------------------------------------------------------------------
 import { mkdirSync, writeFileSync, appendFileSync, utimesSync } from 'node:fs';
-import { holdoutEstimates, holdoutDifference, ebPool, scanTranscripts, SCAN_VERSION, HOLDOUT_MIN } from '../scripts/lib/feature-ledger-lib.mjs';
+import { holdoutEstimates, holdoutDifference, ebPool, scanTranscripts, SCAN_VERSION, LEDGER_VERSION, HOLDOUT_MIN } from '../scripts/lib/feature-ledger-lib.mjs';
 
 const H0 = Date.parse('2026-11-30T00:00:00Z');
 // sessions: [sid, project, units, startOffsetHours, corrections]
