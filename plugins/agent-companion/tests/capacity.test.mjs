@@ -366,7 +366,9 @@ test('CLI: default JSON output on real machine, always valid and shaped', () => 
 });
 
 test('CLI: --text prints a single human-readable line, not JSON', () => {
-  const res = runScript('scripts/capacity.mjs', ['--text', '--no-process-count']);
+  // Explicit headroom and per-agent size so the line takes the same branch whatever free memory is right now:
+  // with the default 25% reserve a busy machine prints the "budget floor 1" text, which has no "concurrent sessions".
+  const res = runScript('scripts/capacity.mjs', ['--text', '--no-process-count', '--headroom-gb', '0.01', '--per-agent-mb', '1']);
   assert.equal(res.status, 0, `stderr=${res.stderr}`);
   const out = res.stdout.trim();
   assert.equal(res.json, null, 'text output should not parse as JSON');

@@ -1535,6 +1535,12 @@
       "title": "Code graph: graphify executable",
       "description": "Absolute path of the graphify executable. Empty (default) looks on PATH, then in the Python user Scripts folders (%APPDATA%/Python/Python3*/Scripts on Windows, ~/.local/bin elsewhere). A .mjs, .cjs or .js file is run with node.",
       "default": ""
+    },
+    "code_graph_nudge_cap": {
+      "type": "number",
+      "title": "Code graph: nudges per agent per session",
+      "description": "Only used while code_graph is on for the repo. The most code-graph nudges one agent (the lead, or each subagent) gets in one session; the nudge is one context line on a Grep, Glob, grep-like shell command or source-file Read that names the query command. Default 3. 0 = no nudges (the session-start line stays). Starting guess, not measured on this setup: set it from the follow-up rate in `node scripts/code-graph.mjs stats` (share of nudges followed by a code-graph query within the agent's next 5 tool calls).",
+      "default": 3
     }
   },
   "displayName": "Agent Companion",

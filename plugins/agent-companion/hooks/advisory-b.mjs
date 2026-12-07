@@ -91,6 +91,14 @@ try {
     if (EVENT !== 'session-start' && wantF14) {
       try { parts.push(...overdueNotices(p, { minutes: opt('overdue_worker_minutes', OVERDUE_DEFAULT_MINUTES) })); } catch { /* advisory */ }
     }
+    // Code graph (opt-in, lib/code-graph-nudge.mjs): lead session start only; off costs one option read.
+    if (EVENT === 'session-start' && !callerIsSubagent(p)) {
+      try {
+        const { codeGraphSessionStart } = await import('./lib/code-graph-nudge.mjs');
+        const cgLine = await codeGraphSessionStart(p);
+        if (cgLine) parts.push(cgLine);
+      } catch { /* advisory */ }
+    }
     if (kn) parts.push(kn);
     if (parts.length) emit({ 'session-start': 'SessionStart', 'user-prompt': 'UserPromptSubmit', tick: 'PostToolUse' }[EVENT], parts.join('\n'));
   }
