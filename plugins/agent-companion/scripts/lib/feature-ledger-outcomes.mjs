@@ -9,9 +9,9 @@
 //   const counters = finalizeOutcomes(st);          // { git_state_calls: { count, units }, ... }
 //
 // units = summed units of the counted events where they can be measured, else 0 (the ledger then falls back to the
-// registry's `unitsPer`). Result sizes use keptOutUnits() from feature-ledger-lib.mjs (the ledger's own conversion);
-// a wake window's cost is the summed usage of the calls inside it, with the lib's usage formula (replicated below:
-// the lib's usageOf/MULT are not exported). dialog_queue_minutes carries MINUTES in `count` and 0 in `units`
+// registry's `unitsPer`). Result sizes use keptOutUnits() from feature-ledger-units.mjs (the ledger's own conversion);
+// a wake window's cost is the summed usage of the calls inside it, with callUnits() from the same module (the lib's usage formula).
+// dialog_queue_minutes carries MINUTES in `count` and 0 in `units`
 // (minutes are the outcome; they are not usage units).
 //
 // Line shapes (checked against real transcripts, never copied): assistant lines carry message.content tool_use blocks
@@ -21,7 +21,7 @@
 // Only line types assistant, user, system:compact_boundary and queue-operation are read; everything else is skipped.
 
 import { createHash } from 'node:crypto';
-import { keptOutUnits } from './feature-ledger-lib.mjs';
+import { keptOutUnits, callUnits } from './feature-ledger-units.mjs';
 import { briefType, REDO_SIMILARITY, REDO_WINDOW_MS } from '../../hooks/lib/redo-alert.mjs';
 import { briefSketch, sketchSimilarity } from '../../hooks/lib/brief-match.mjs';
 import { briefDeclarations, declarationValue } from '../../hooks/lib/brief-directives.mjs';
@@ -32,8 +32,6 @@ export const REREAD_TURNS = 20; // turns after a compact_boundary in which a re-
 const REDO_FOLLOWON_MATCHES = 3; // earlier close matches at which a spawn is a follow-on (the alert fires at 2)
 const ENQUEUE_PAIR_MS = 50; // an enqueue answered by a dequeue this fast was not a wait
 
-const MULT = { opus: 1.5, sonnet: 1, haiku: 0.5, fable: 5 }; // same as feature-ledger-lib.mjs
-const family = (m) => { const s = String(m || '').toLowerCase(); return s.includes('haiku') ? 'haiku' : s.includes('sonnet') ? 'sonnet' : s.includes('fable') ? 'fable' : 'opus'; };
 
 const GIT_STATE_RE = /(?:^|[\s;&|(])git\s+(?:-C\s+\S+\s+|-c\s+\S+\s+)*(?:status|rev-parse|fetch|branch\s+--show-current|log\s+(?:-1\b|-n\s*1\b|--max-count[= ]1\b))/;
 const MEMORY_FILE_RE = /\/memory\/[^/]+\.md$/i;
@@ -61,17 +59,6 @@ const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/^([A-Za-z]):/, 
 const hash = (t) => createHash('sha1').update(String(t)).digest('hex').slice(0, 12);
 const textOf = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.map((x) => (typeof x === 'string' ? x : x?.text || '')).join('') : '');
 const tsOf = (j) => { const t = Date.parse(j.timestamp); return Number.isFinite(t) ? t : NaN; };
-
-function usageUnits(msg) {
-  const u = msg?.usage;
-  if (!u || !msg.model || msg.model === '<synthetic>') return 0;
-  const cc = u.cache_creation || {};
-  const w1 = cc.ephemeral_1h_input_tokens || 0;
-  let w5 = cc.ephemeral_5m_input_tokens || 0;
-  if (!w5 && !w1) w5 = u.cache_creation_input_tokens || 0;
-  const raw = ((u.input_tokens || 0) * 2 + (u.output_tokens || 0) * 10 + w5 * 2.5 + w1 * 4 + (u.cache_read_input_tokens || 0) * 0.2) / 1e6;
-  return raw * MULT[family(msg.model)];
-}
 
 // Paths a Bash command prints with plain `cat` (one simple command, no redirection into the pipe's head).
 function catPaths(cmd) {
@@ -116,7 +103,7 @@ function onAssistant(s, j, ts) {
     for (const w of s.compacts) w.turns += 1;
     s.compacts = s.compacts.filter((w) => w.turns <= REREAD_TURNS);
   }
-  const u = usageUnits(msg);
+  const u = callUnits(msg);
   if (u > 0) addCall(s, id, u);
   for (const c of Array.isArray(msg.content) ? msg.content : []) {
     if (c.type !== 'tool_use') continue;

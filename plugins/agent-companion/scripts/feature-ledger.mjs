@@ -9,6 +9,7 @@ import { join, dirname, resolve } from 'node:path';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { stateDir, telemetryDir } from '../hooks/lib/context.mjs';
 import { renderHtml } from './lib/feature-ledger-html.mjs';
+import { budgetDir } from './ci-budget.mjs';
 import { scanTranscripts, collectTelemetry, priorHistory, buildLedger, writeLedger } from './lib/feature-ledger-lib.mjs';
 
 const DAY = 864e5;
@@ -61,7 +62,7 @@ async function main() {
   const t0 = Date.now();
   const scan = await scanTranscripts({ root, since: args.since, until: args.until, projectPrefix: args.projectPrefix, cacheDir: args.noCache ? null : join(dir, 'scan-cache') });
   process.stderr.write(`feature-ledger: scanned ${scan.files} transcripts in ${((Date.now() - t0) / 1000).toFixed(1)}s (cache ${scan.cache.hits} hit, ${scan.cache.misses} miss)\n`);
-  const telemetry = await collectTelemetry(telemetryDir(), args.since, args.until);
+  const telemetry = await collectTelemetry(telemetryDir(), args.since, args.until, { grantsDir: budgetDir() });
   const adhoc = args.custom || !!args.projectPrefix; // a filtered or custom-window run never enters history
   const ledger = buildLedger({ scan, telemetry, since: args.since, until: args.until, history: adhoc ? {} : priorHistory(dir, args.since), projectPrefix: args.projectPrefix, windowKind: args.custom ? 'custom' : 'default' });
   const file = writeLedger(dir, ledger);

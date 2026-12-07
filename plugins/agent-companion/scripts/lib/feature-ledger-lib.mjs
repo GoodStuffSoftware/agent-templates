@@ -9,15 +9,16 @@ import { join, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { REGISTRY, featureOfHook, featureOfGuard } from './feature-registry.mjs';
+import { readGrants } from './resource-rules.mjs';
+import { CPT, W_RATE, R_RATE, RESIDENCY, MULT, family, median, keptOutUnits, tokenUnits } from './feature-ledger-units.mjs';
+import { newExtraState, scanExtra, extraWantsLine, mergeExtra, savingEventsExtra as savingEventsExtraA } from './feature-ledger-estimators.mjs';
+import { savingEventsExtra as savingEventsExtraB } from './feature-ledger-estimators-telemetry.mjs';
+import { outcomeCounters, finalizeOutcomes } from './feature-ledger-outcomes.mjs';
 
 export const LEDGER_VERSION = 1;
-export const CPT = 2.4; // chars per token for prose
-export const W_RATE = 2.5; // cache write, per MTok, Sonnet-priced
-export const R_RATE = 0.2; // cache read
-export const RESIDENCY = 12; // later calls a kept-out chunk would have been re-read on (half the median worker call count)
 export const MIN_EVENTS = 10; // fewer events than this: too little data
-const MULT = { opus: 1.5, sonnet: 1, haiku: 0.5, fable: 5 };
-const family = (m) => { const s = String(m || '').toLowerCase(); return s.includes('haiku') ? 'haiku' : s.includes('sonnet') ? 'sonnet' : s.includes('fable') ? 'fable' : 'opus'; };
+// Unit arithmetic lives in feature-ledger-units.mjs (a leaf module, so the estimator and outcome modules do not import this file).
+export { CPT, W_RATE, R_RATE, RESIDENCY, median, keptOutUnits };
 
 // ---- statistics ------------------------------------------------------------------------------------------------
 
@@ -31,8 +32,6 @@ export function quantile(sorted, q) {
   const i = Math.min(sorted.length - 1, Math.max(0, Math.floor(q * sorted.length)));
   return sorted[i];
 }
-
-export const median = (a) => { const s = a.filter((x) => x != null && Number.isFinite(x)).sort((x, y) => x - y); return s.length ? s[Math.floor(s.length / 2)] : null; };
 
 // Session-cluster bootstrap: rows = [{ saving, cost }] one per session cluster. Returns 5th/95th percentile of saving, cost-free
 // and of net (saving - cost), plus the point values. Seeded, so the same data gives the same interval.
@@ -119,12 +118,9 @@ function usageOf(line) {
   if (i < 0) return o;
   const seg = line.slice(i, i + 900);
   const g = (k) => { const m = seg.match(new RegExp('"' + k + '":(\\d+)')); return m ? +m[1] : 0; };
-  const inp = g('input_tokens'); const out = g('output_tokens'); const cr = g('cache_read_input_tokens'); const w1 = g('ephemeral_1h_input_tokens');
-  let w5 = g('ephemeral_5m_input_tokens'); const cct = g('cache_creation_input_tokens');
-  if (!w5 && !w1) w5 = cct;
   const m = line.match(/"timestamp":"([^"]+)"/);
   o.ts = m ? Date.parse(m[1]) : 0;
-  o.u = (inp * 2 + out * 10 + w5 * 2.5 + w1 * 4 + cr * 0.2) / 1e6;
+  o.u = tokenUnits({ inp: g('input_tokens'), out: g('output_tokens'), cr: g('cache_read_input_tokens'), w1: g('ephemeral_1h_input_tokens'), w5: g('ephemeral_5m_input_tokens'), cct: g('cache_creation_input_tokens') });
   return o;
 }
 
@@ -160,7 +156,7 @@ export function injectionUnits(calls, from, seg, chars) {
 const firstAfter = (calls, seq) => { let lo = 0; let hi = calls.length; while (lo < hi) { const m = (lo + hi) >> 1; if (calls[m].seq > seq) hi = m; else lo = m + 1; } return lo; };
 
 // Bump when scanOne's output changes: every cached transcript result is then rescanned.
-export const SCAN_VERSION = 1;
+export const SCAN_VERSION = 2; // 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
 
 // Operator-correction proxy: a real user turn (main transcript only) that opens with a refusal, a reversal or a rebuke.
 const CORRECTION_RE = /^\s*(no[,.!:;\s]|no$|nope\b|stop\b|wrong\b|that'?s (not|wrong)\b|don'?t\b|do not\b|i said\b|i told you\b|why (did|are|would) you\b|undo\b|revert (that|it)\b)/i;
@@ -179,10 +175,13 @@ async function scanOne(f, root) {
   const calls = []; const seen = new Map(); const injs = []; const hookAll = []; const agentInputs = new Map(); const rawAtts = [];
   const corr = []; const partial = []; const partialSeen = new Set(); const denyRaw = [];
   let seq = 0; let seg = 0;
+  const xst = newExtraState({ sid, proj, sub }); const ost = {};
   const rl = createInterface({ input: createReadStream(f), crlfDelay: Infinity });
   for await (const line of rl) {
     seq++;
     if (!line.startsWith('{"')) continue;
+    outcomeCounters(line, ost); // never throws; prefilters on its own
+    if (extraWantsLine(line)) { try { scanExtra(JSON.parse(line), xst); } catch { /* a malformed line is skipped */ } }
     if (line.includes('"type":"assistant"')) {
       let model; let id;
       const mm = line.match(/"message":\{"model":"([^"]+)","id":"([^"]+)"/);
@@ -256,7 +255,7 @@ async function scanOne(f, root) {
   for (let i = 0; i < calls.length && calls[i].seg === 0; i++) { if (first == null) first = calls[i].mult; rm += calls[i].mult; }
   const coef = first == null ? 0 : (W_RATE * first + R_RATE * rm) / CPT / 1e6;
   return {
-    proj, sub, sid, tu: sub && meta?.toolUseId ? meta.toolUseId : null, coef,
+    proj, sub, sid, tu: sub && meta?.toolUseId ? meta.toolUseId : null, coef, extra: xst, outcomes: finalizeOutcomes(ost),
     calls: calls.map((c) => [c.ts, c.u]), atts, corr, partial,
     denies: denyRaw.map((d) => ({ ts: d.ts, nextU: d.nextIdx < calls.length ? calls[d.nextIdx].u : null })),
   };
@@ -282,11 +281,14 @@ export async function scanOneCached(f, root, st, { cacheDir, scanVersion = SCAN_
 function mergeFile(rec, since, until, ctx) {
   const inWin = (ts) => ts >= since && ts <= until;
   const mine = rec.calls.filter(([ts]) => inWin(ts));
-  const sess = ctx.sessions.get(rec.sid) || { proj: rec.proj, mainUnits: 0, subUnits: 0, mainCalls: 0, subCalls: 0, subFiles: 0, start: Infinity, corrections: 0, partials: 0, denies: 0 };
+  const sess = ctx.sessions.get(rec.sid) || { proj: rec.proj, mainUnits: 0, subUnits: 0, mainCalls: 0, subCalls: 0, subFiles: 0, start: Infinity, corrections: 0, partials: 0, denies: 0, outcomes: {} };
   ctx.sessions.set(rec.sid, sess);
   let fileU = 0;
   for (const [ts, u] of mine) { fileU += u; if (ts < sess.start) sess.start = ts; if (rec.sub) { sess.subUnits += u; sess.subCalls++; } else { sess.mainUnits += u; sess.mainCalls++; } }
   if (rec.sub) { sess.subFiles++; ctx.subFileUnits.push(fileU); }
+  if (rec.extra) ctx.extraStates.push(rec.extra);
+  // outcome counters are per transcript file, not window-filtered (the file was scanned because it overlaps the window); a session sums its files
+  for (const [k, v] of Object.entries(rec.outcomes || {})) { const o = sess.outcomes[k] || (sess.outcomes[k] = { count: 0, units: 0 }); o.count += v.count || 0; o.units += v.units || 0; }
   sess.corrections += rec.corr.filter(inWin).length;
   sess.partials += rec.partial.filter(inWin).length;
   for (const d of rec.denies) if (inWin(d.ts)) { sess.denies++; ctx.denyRows.push({ sid: rec.sid, ts: d.ts, nextU: d.nextU }); }
@@ -302,7 +304,7 @@ function mergeFile(rec, since, until, ctx) {
 // Scan ~/.claude/projects-style transcripts. Returns sessions, injections, deny rows and the unit means the estimators use.
 // cacheDir: per-transcript results are kept there, keyed by path + size + mtime and the scan version (a second run reads the cache).
 export async function scanTranscripts({ root, since, until, projectPrefix = '', cacheDir = null, scanVersion = SCAN_VERSION }) {
-  const ctx = { seenUuid: new Set(), sessions: new Map(), injections: [], denyRows: [], byTu: new Map(), pendingSuffixes: [], subFileUnits: [] };
+  const ctx = { seenUuid: new Set(), sessions: new Map(), injections: [], denyRows: [], byTu: new Map(), pendingSuffixes: [], subFileUnits: [], extraStates: [] };
   const stats = { hits: 0, misses: 0 };
   const files = [];
   for (const f of walk(root)) {
@@ -322,14 +324,12 @@ export async function scanTranscripts({ root, since, until, projectPrefix = '', 
   return {
     sessions: ctx.sessions, injections: ctx.injections, totalUnits: total, files: files.length, cache: stats,
     meanMainCall: mainN ? mainU / mainN : 0, meanSubCall: subN ? subU / subN : 0, meanSubFile: ctx.subFileUnits.length ? ctx.subFileUnits.reduce((a, b) => a + b, 0) / ctx.subFileUnits.length : 0,
-    denyRows: ctx.denyRows,
+    denyRows: ctx.denyRows, extra: mergeExtra(ctx.extraStates, { since, until }),
   };
 }
 
 
 // ---- estimators ------------------------------------------------------------------------------------------------
-
-export const keptOutUnits = (chars) => (chars / CPT) * (W_RATE + RESIDENCY * R_RATE) / 1e6;
 
 // events: [{ sid, project, feature, kind:'deny'|'rewrite'|..., guard, units?: saving units }] -> per-feature saving rows
 function savingEvents({ scan, denials, bashTail, readDedupe }) {
@@ -511,6 +511,8 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     for (const r of tag(telemetry.subagentContext || [])) if (r.kind === 'size') { bump(e.id, 'activity'); if (isSafety(e.id)) bump(e.id, 'benefit'); set.add(r.session_id || '(none)'); }
   }
   const saves = savingEvents({ scan, denials, bashTail: tag(telemetry.bashTail), readDedupe: tag(telemetry.readDedupe) });
+  // estimator events measured from data the scan keeps (L2) and from the new telemetry (L3): same row shape and units as savingEvents()
+  saves.push(...savingEventsExtraA({ scan, telemetry }), ...savingEventsExtraB({ scan, telemetry }));
   for (const s of saves) { const c = cell(s.feature, s.sid || '(none)', s.project); c.saving += s.saving; bump(s.feature, 'events'); }
 
   const hold = holdoutEstimates({ scan, rows: telemetry.holdout, registry, total });
@@ -570,11 +572,31 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
   };
 }
 
-export async function collectTelemetry(dir, since, until) {
+// key -> telemetry file for the 0.35.0 estimators and benefit sources. A missing file reads as [].
+export const TELEMETRY_FILES = [
+  ['coordinatorMessages', 'coordinator-messages.jsonl'], ['prWait', 'pr-wait.jsonl'], ['spawns', 'spawns.jsonl'], ['apiReviews', 'api-reviews.jsonl'],
+  ['readCap', 'read-cap.jsonl'], ['reviewVerdicts', 'review-verdicts.jsonl'], ['allowance', 'allowance.jsonl'], ['ladderCheck', 'ladder-check.jsonl'],
+  ['selfUpdate', 'self-update.jsonl'], ['artifactWatch', 'artifact-watch.jsonl'], ['checkpoint', 'checkpoint.jsonl'], ['statusChecks', 'status-checks.jsonl'],
+  ['sessionSignals', 'session-signals.jsonl'],
+];
+
+// The resource queue's grants.jsonl (epoch-ms `ts`, `waitedMs`) read as telemetry rows: `at` ISO, `_t` ms, plus `event: 'queued'` and `wait_ms`
+// so the resource_gate benefit filter (BENEFIT_FILTERS.resource_gate_serialized) reads them unchanged. A missing file is [].
+export function collectGrants(dir, since, until) {
+  let rows = [];
+  try { rows = readGrants(dir, { sinceMs: Infinity }); } catch { return []; }
+  return rows.filter((r) => Number.isFinite(Number(r.ts)) && Number(r.ts) >= since && Number(r.ts) <= until)
+    .map((r) => ({ ...r, at: new Date(Number(r.ts)).toISOString(), _t: Number(r.ts), event: 'queued', wait_ms: Number(r.waitedMs ?? r.wait_ms) || 0 }));
+}
+
+// grantsDir: where the resource queue keeps grants.jsonl (ci-budget's budgetDir(); the CLI passes it); defaults to the telemetry dir.
+export async function collectTelemetry(dir, since, until, { grantsDir = dir } = {}) {
   const rd = (f, k) => readJsonl(join(dir, f), k, since, until);
   return {
     denials: rd('denials.jsonl', 'at'), bashTail: rd('bash-tail.jsonl', 'at'), readDedupe: rd('read-dedupe.jsonl', 'at'),
     holdout: rd('holdout.jsonl', 'at').filter((r) => r.v === 2), subagentContext: rd('subagent-context.jsonl', 'at'),
+    ...Object.fromEntries(TELEMETRY_FILES.map(([key, file]) => [key, rd(file, 'at')])),
+    resourceGrants: collectGrants(grantsDir, since, until),
   };
 }
 

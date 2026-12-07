@@ -26,9 +26,8 @@
 //   apiBudgetDollars  : telemetry.apiReviews (usd)            -- reported beside the api_budget row, never netted
 //   projectTierGuardrail : telemetry.spawns, telemetry.reviewVerdicts
 //
-// Copy of an existing unit: read_cap uses keptOutUnits() from feature-ledger-lib.mjs (imported; no replica). Note for the wiring
-// leg: if feature-ledger-lib.mjs ever imports this module, the cycle is safe (both sides only touch the other's exports at call time).
-import { keptOutUnits, median } from './feature-ledger-lib.mjs';
+// Units: read_cap uses keptOutUnits() from feature-ledger-units.mjs (a leaf module; the lib imports this file, so it must not import the lib).
+import { keptOutUnits, median } from './feature-ledger-units.mjs';
 
 const CHARS_PER_LINE = 54.2; // same constant savingEvents() uses for read_budget
 const t = (s) => { const n = Date.parse(s || ''); return Number.isFinite(n) ? n : null; };

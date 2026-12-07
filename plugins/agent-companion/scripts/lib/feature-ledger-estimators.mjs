@@ -33,6 +33,8 @@
 //                    Agent `resume`) saves one fresh-spawn startup = median first-call units of a subagent transcript. Counted once
 //                    per (session, name).
 
+import { MULT, family, median as med, usageUnits } from './feature-ledger-units.mjs';
+
 export const KEEP_WARM_MARKER = '[ac-keep-warm]';
 export const GAP_MS = 60 * 60 * 1000; // idle gap that a ping bridges
 export const REBUILD_CC_MAX = 100000; // a real turn that wrote this much cache rebuilt it: the ping did not bridge
@@ -43,20 +45,7 @@ export const PR_POLL_FALLBACK_UNITS = 0.077; // units per gh poll call, 2026-10-
 export const PR_POLL_MIN_SAMPLES = 5;
 const CAP = 200; // samples kept per transcript (state stays small enough to cache)
 
-const MULT = { opus: 1.5, sonnet: 1, haiku: 0.5, fable: 5 };
-const family = (m) => { const s = String(m || '').toLowerCase(); return s.includes('haiku') ? 'haiku' : s.includes('sonnet') ? 'sonnet' : s.includes('fable') ? 'fable' : 'opus'; };
-const med = (a) => { const s = a.filter((x) => x != null && Number.isFinite(x)).sort((x, y) => x - y); return s.length ? s[Math.floor(s.length / 2)] : null; };
 const GH_POLL = /\bgh\s+(pr\s+(checks|view|status)|run\s+(view|list|watch)|api\b)/;
-
-// Same arithmetic as usageOf() in feature-ledger-lib.mjs, from a parsed usage object.
-function usageUnits(us) {
-  if (!us) return 0;
-  const n = (k) => Number(us[k]) || 0;
-  const w1 = Number(us.cache_creation?.ephemeral_1h_input_tokens) || 0;
-  let w5 = Number(us.cache_creation?.ephemeral_5m_input_tokens) || 0;
-  if (!w5 && !w1) w5 = n('cache_creation_input_tokens');
-  return (n('input_tokens') * 2 + n('output_tokens') * 10 + w5 * 2.5 + w1 * 4 + n('cache_read_input_tokens') * 0.2) / 1e6;
-}
 
 const textOf = (rec) => {
   const c = rec.message?.content;
