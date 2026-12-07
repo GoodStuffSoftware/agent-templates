@@ -14,8 +14,8 @@
 //   benefit   { metric, method:'observed' } | null: a count of outcomes (blocked actions), never tokens.
 //             context_handoffs: true also counts the handoff notices in telemetry/subagent-context.jsonl (kind 'size'), once per notice.
 //   infrastructure  true: telemetry only. Allowed only when the entry injects no text into any prompt.
-//   holdout   { mode: 'off' | 'warn' }: the feature may be held out (hooks/lib/holdout.mjs). Token, non-infrastructure entries only;
-//             'warn' is for a guard that still logs its would-be denies. Absent where the holdout mode is not obvious.
+//   holdout   { mode: 'off' | 'step' }: the feature may be held out (hooks/lib/holdout.mjs). Token, non-infrastructure entries only;
+//             'step' lowers a guard one level from its effective value (block to warn, warn to off), so the held-out value differs from the base. Absent where the holdout mode is not obvious.
 // Every entry has a saving or a benefit (a saving of method 'none' is the explicit "no metric yet" mark).
 
 const est = (metric) => ({ metric, method: 'estimator' });
@@ -28,7 +28,7 @@ const S = 'safety';
 
 export const REGISTRY = [
   // --- Spend control on the lead ---------------------------------------------------------------------------------
-  { id: 'delegation_guard', class: T, holdout: { mode: 'warn' }, options: ['delegation_guard*', 'delegation_threshold'], hooks: ['delegation-guard.mjs'], guards: ['delegation'],
+  { id: 'delegation_guard', class: T, holdout: { mode: 'step' }, options: ['delegation_guard*', 'delegation_threshold'], hooks: ['delegation-guard.mjs'], guards: ['delegation'],
     cost: 'inject+deny', saving: est('main-thread calls moved to a worker price'), benefit: null },
   { id: 'standing_rules', class: T, holdout: { mode: 'off' }, options: ['standing_rules*'], hooks: ['standing-rules.mjs'], guards: [],
     cost: 'inject', saving: hold('rework avoided by rules that fire'), benefit: null },
@@ -166,7 +166,7 @@ export function registryProblems(registry = REGISTRY) {
     if (e.infrastructure && e.cost.startsWith('inject')) out.push(`${e.id}: infrastructure may not inject text`);
     if (e.holdout) {
       if (e.class !== 'token' || e.infrastructure) out.push(`${e.id}: only a token, non-infrastructure feature may carry a holdout`);
-      if (e.holdout.mode !== 'off' && e.holdout.mode !== 'warn') out.push(`${e.id}: holdout mode must be off or warn`);
+      if (e.holdout.mode !== 'off' && e.holdout.mode !== 'step') out.push(`${e.id}: holdout mode must be off or step`);
     }
     for (const g of e.guards || []) {
       if (guards.has(g)) out.push(`guard ${g} in ${guards.get(g)} and ${e.id}`);

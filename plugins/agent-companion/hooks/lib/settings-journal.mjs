@@ -234,7 +234,8 @@ export function readJournal(file = join(stateRootPath(), 'telemetry', JOURNAL_FI
   } catch { return []; }
 }
 
-// Holdout rows (ADR 0010). Once per session and held-out feature, at SessionStart of the lead (a subagent's start is
+// Holdout rows (ADR 0010, schema v:2). Once per session and ELIGIBLE feature (arm holdout or control; an ineligible
+// session, whose step-down would not change its value, gets no row), at SessionStart of the lead (a subagent's start is
 // the same session, so it is skipped), one row to telemetry/holdout.jsonl. Nothing is injected into the model's
 // context: telling it would bias the arm. A resume or a compact re-fires SessionStart with the same session id;
 // the file's tail is checked so no row is written twice. Never throws. Returns the rows written.
@@ -249,9 +250,9 @@ export function recordHoldouts(p) {
     const project = (typeof p.cwd === 'string' && p.cwd ? projectOf(p.cwd) : null) || null;
     const at = new Date().toISOString();
     const rows = [];
-    for (const { feature, mode } of held) {
+    for (const { feature, arm, base, mode } of held) {
       if (done.has(feature)) continue;
-      const row = { v: 1, at, session_id: sid, project, feature, mode };
+      const row = { v: 2, at, session_id: sid, project, feature, arm, base, mode };
       appendLog('holdout.jsonl', row);
       rows.push(row);
     }
