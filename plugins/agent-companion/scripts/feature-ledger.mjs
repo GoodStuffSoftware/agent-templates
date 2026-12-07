@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Feature ledger CLI (0.34.0, ADR 0010): what each feature costs and what it saves or prevents, over a window.
 // Report-only: nothing is switched off by this script.
-//   node scripts/feature-ledger.mjs [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--project-prefix <p>] [--json] [--html [path]]
+//   node scripts/feature-ledger.mjs [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--project-prefix <p>] [--json] [--html [path]] [--out-dir <dir>]
 // Default window: the 28 days ending now. Writes ledger-<until>.json under <state>/ledger/ (a run with --project-prefix or a custom --since/--until goes to <state>/ledger/adhoc/ instead);
 // --html also writes one self-contained report (default <state>/ledger/ledger-<until>.html).
 import { homedir } from 'node:os';
@@ -24,6 +24,7 @@ export function parseArgs(argv, now = Date.now()) {
     else if (k === '--until') a.until = argv[++i];
     else if (k === '--project-prefix') a.projectPrefix = argv[++i] || '';
     else if (k === '--no-cache') a.noCache = true;
+    else if (k === '--out-dir') { a.outDir = argv[++i]; if (!a.outDir) throw new Error('--out-dir needs a directory'); }
     else throw new Error(`unknown argument: ${k}`);
   }
   // a bare date is a whole UTC day: --until includes it
@@ -41,7 +42,7 @@ export function renderTable(ledger) {
     `Total feature cost ${ledger.totals.feature_cost_pct.toFixed(2)}% of usage; unattributed injections ${ledger.totals.unattributed_pct.toFixed(2)}%; sessions ${ledger.totals.sessions}`, '',
     'feature                 cost%  saving%  net%    status      deprecation'];
   for (const f of ledger.features) {
-    out.push(`${f.id.padEnd(22)} ${f2(f.cost.share_pct)} ${f2(f.saving?.share_pct)}  ${f2(f.net?.share_pct)}  ${f.status.padEnd(10)}  ${f.deprecation.candidate ? `CANDIDATE: ${f.deprecation.reason}` : f.deprecation.reason}`);
+    out.push(`${f.id.padEnd(22)} ${f2(f.cost.share_pct)} ${f2(f.saving?.share_pct)}  ${f2(f.net?.share_pct)}  ${f.status.padEnd(10)}  ${f.deprecation.candidate ? `CANDIDATE: ${f.deprecation.reason}` : f.deprecation.reason}${f.proposed ? ` [proposed: ${f.proposed}]` : ''}`);
   }
   const hs = ledger.features.filter((f) => f.holdout);
   if (hs.length) {
@@ -58,7 +59,7 @@ export function renderTable(ledger) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const root = process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, 'projects') : join(homedir(), '.claude', 'projects');
-  const dir = join(stateDir(), 'ledger');
+  const dir = args.outDir ? resolve(args.outDir) : join(stateDir(), 'ledger'); // --out-dir: the ledger files, history and scan cache all live there
   const t0 = Date.now();
   const scan = await scanTranscripts({ root, since: args.since, until: args.until, projectPrefix: args.projectPrefix, cacheDir: args.noCache ? null : join(dir, 'scan-cache') });
   process.stderr.write(`feature-ledger: scanned ${scan.files} transcripts in ${((Date.now() - t0) / 1000).toFixed(1)}s (cache ${scan.cache.hits} hit, ${scan.cache.misses} miss)\n`);

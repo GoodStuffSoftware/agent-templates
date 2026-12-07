@@ -154,7 +154,7 @@ export const SUFFIX_MARKS = [
 ];
 export const featureOfText = (t) => { for (const [re, f] of TEXT_FEATURE) if (re.test(t)) return f; return null; };
 // hook owner unless the text names a TEXT_FIRST feature
-const attribute = (script, text) => { const tf = featureOfText(text); return tf && TEXT_FIRST.has(tf) ? tf : (featureOfHook(script) || tf); };
+export const attribute = (script, text) => { const tf = featureOfText(text); return tf && TEXT_FIRST.has(tf) ? tf : (featureOfHook(script) || tf); };
 const scriptOf = (cmd) => (String(cmd || '').match(/([\w.-]+\.mjs)/) || [])[1] || null;
 
 export function splitSuffix(suffix) {
@@ -626,7 +626,7 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     const prior = history[e.id] || [];
     const dep = deprecationVerdict([...prior, verdict.status], { infrastructure: !!e.infrastructure });
     const entry = {
-      id: e.id, class: e.class, infrastructure: !!e.infrastructure, cost_kind: e.cost,
+      id: e.id, class: e.class, infrastructure: !!e.infrastructure, cost_kind: e.cost, ...(e.proposed ? { proposed: e.proposed } : {}),
       cost: { share_pct: pct(costU, total), inject_pct: pct(rows.reduce((s, r) => s + r.injCost, 0), total), deny_pct: pct(rows.reduce((s, r) => s + r.denyCost, 0), total), denies: cnt.denies },
       saving: e.saving ? { metric: e.saving.metric, method: e.saving.method, events: cnt.events, share_pct: hasEst ? pct(bs.point.saving, total) : null,
         lo_pct: bs?.saving ? pct(bs.saving.lo, total) : null, hi_pct: bs?.saving ? pct(bs.saving.hi, total) : null } : null,
