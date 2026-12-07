@@ -7,7 +7,7 @@ import { appendGrant, readGrants, grantsFile, GRANTS_KEEP } from '../scripts/lib
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import './helpers.mjs';
-import { holdoutEstimates, buildLedger, scanTranscripts, collectGrants, priorHistory, writeLedger, LEDGER_VERSION } from '../scripts/lib/feature-ledger-lib.mjs';
+import { holdoutEstimates, buildLedger, scanTranscripts, collectGrants, priorHistory, writeLedger, LEDGER_VERSION, attributeLines, featureOfText, attribute } from '../scripts/lib/feature-ledger-lib.mjs';
 import { REGISTRY } from '../scripts/lib/feature-registry.mjs';
 
 const H0 = Date.parse('2026-11-30T00:00:00Z');
@@ -119,4 +119,40 @@ test('finding 6: a corrections outcome (placeholder unitsPer) is report-only; st
   assert.ok(e.outcome.saving.lo_pct > 0, 'the placeholder outcome alone would prove it');
   assert.equal(e.net.driver, 'usage', 'but it does not drive');
   assert.notEqual(e.status, 'proven', 'usage is identical in both arms: no proof');
+});
+
+test('finding 13: a joined multi-notice hook output is attributed line by line; TEXT_FIRST beats list order; the total is unchanged', () => {
+  // a TEXT_FIRST marker wins over an earlier non-TEXT_FIRST pattern in the list ("read budget" precedes the subagent-context marker)
+  assert.equal(featureOfText('[agent-companion] subagent context: the read budget is 40 distinct lines'), 'subagent_handoff_limits');
+  const watch = 'Release watch: a release is pending, hold new agents until it lands.';
+  const spawn = '[agent-companion] runaway spawn: ac-haiku was at 30 calls when it stopped';
+  const ctx = '[agent-companion] subagent context: a1 is at 80% of its window';
+  const handoff = '[agent-companion] subagent ac-sonnet-high (a2) handed off: "DONE: partial, handoff at x.md". Spawn a fresh worker';
+  const text = [watch, spawn, ctx, handoff].join('\n');
+  const parts = attributeLines('runaway-notice.mjs', text, 1000);
+  const by = Object.fromEntries(parts);
+  assert.deepEqual(Object.keys(by).sort(), ['runaway', 'subagent_handoff_limits']);
+  assert.ok(Math.abs(parts.reduce((s, [, c]) => s + c, 0) - 1000) < 1e-9, 'the per-output total is unchanged (wrap chars included)');
+  const len = (...l) => l.join('\n').length;
+  assert.ok(Math.abs(by.runaway - (1000 * (len(watch, spawn) + 1)) / text.length) < 1e-9, 'the unmarked release line and the spawn note stay with the hook owner');
+  assert.ok(Math.abs(by.subagent_handoff_limits - (1000 * len(ctx, handoff)) / text.length) < 1e-9);
+  assert.deepEqual(attributeLines('read-cap.mjs', 'plain one-line text', 50), [[attribute('read-cap.mjs', 'plain one-line text'), 50]], 'one line: unchanged');
+});
+
+test('finding 13: scanTranscripts charges each notice line to its own feature and keeps the total', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ledger-fixb-l-'));
+  try {
+    const root = join(dir, 'projects'); mkdirSync(join(root, 'projA'), { recursive: true });
+    const text = ['[agent-companion] runaway spawn: ac-haiku was at 30 calls when it stopped', '[agent-companion] subagent context: a1 is at 80% of its window'].join('\n');
+    const call = (n, ts) => ({ type: 'assistant', timestamp: ts, message: { id: `m${n}`, model: 'claude-sonnet-5-5', usage: { input_tokens: 1000, output_tokens: 10 }, content: [{ type: 'text', text: 'ok' }] } });
+    const att = { type: 'attachment', uuid: 'u1', timestamp: '2026-11-10T10:00:00.000Z', attachment: { type: 'hook_success', hookEvent: 'UserPromptSubmit', hookName: 'UserPromptSubmit', toolUseID: 'x', command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/runaway-notice.mjs"', stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: text } }) }, rendered: [{ content: text }] };
+    const lines = [att, call(1, '2026-11-10T10:00:01.000Z'), call(2, '2026-11-10T10:00:02.000Z')];
+    writeFileSync(join(root, 'projA', 's1.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+    const scan = await scanTranscripts({ root, since: Date.parse('2026-11-01T00:00:00Z'), until: Date.parse('2026-12-01T00:00:00Z') });
+    const f = (id) => scan.injections.filter((i) => i.feature === id);
+    assert.equal(f('runaway').length, 1); assert.equal(f('subagent_handoff_limits').length, 1);
+    assert.equal(scan.injections.length, 2, 'nothing counted twice');
+    assert.ok(Math.abs(scan.injections.reduce((s, i) => s + i.chars, 0) - text.length) < 1e-9, 'the per-output total is unchanged');
+    assert.ok(f('runaway')[0].units > 0 && f('subagent_handoff_limits')[0].units > 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

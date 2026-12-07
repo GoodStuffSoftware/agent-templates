@@ -152,9 +152,24 @@ export const SUFFIX_MARKS = [
   ['resource_gate', /\[agent-companion: commands\]/], ['knowledge_check', /\[agent-companion: knowledge check\]/], ['project_tier', /\[agent-companion: tier\]/],
   ['brevity', /\[agent-companion: peer brevity\]/], ['namegate', /You are worker `[^`]*` \(name auto-assigned by agent-companion's namegate guard/],
 ];
-export const featureOfText = (t) => { for (const [re, f] of TEXT_FEATURE) if (re.test(t)) return f; return null; };
+// A TEXT_FIRST marker wins over an earlier non-TEXT_FIRST pattern in list order; otherwise the first match in list order.
+export const featureOfText = (t) => {
+  let first = null;
+  for (const [re, f] of TEXT_FEATURE) { if (!re.test(t)) continue; if (TEXT_FIRST.has(f)) return f; if (first == null) first = f; }
+  return first;
+};
 // hook owner unless the text names a TEXT_FIRST feature
 export const attribute = (script, text) => { const tf = featureOfText(text); return tf && TEXT_FIRST.has(tf) ? tf : (featureOfHook(script) || tf); };
+// One hook output can join several features' notices with '\n' (runaway-notice.mjs). Each line is attributed on its own (its marker, else the
+// hook owner) and costed with its own chars; a line's newline counts with it, so the parts sum to `chars` and nothing is counted twice.
+// Returns [[feature|null, chars]], same-feature lines merged, in first-seen order.
+export function attributeLines(script, text, chars = String(text).length) {
+  const s = String(text); const lines = s.split('\n');
+  if (lines.length < 2 || !s.length) return [[attribute(script, s), chars]];
+  const scale = chars / s.length; const by = new Map();
+  lines.forEach((ln, i) => { const f = attribute(script, ln); by.set(f, (by.get(f) || 0) + (ln.length + (i < lines.length - 1 ? 1 : 0)) * scale); });
+  return [...by];
+}
 const scriptOf = (cmd) => (String(cmd || '').match(/([\w.-]+\.mjs)/) || [])[1] || null;
 
 export function splitSuffix(suffix) {
@@ -175,7 +190,7 @@ export function injectionUnits(calls, from, seg, chars) {
 const firstAfter = (calls, seq) => { let lo = 0; let hi = calls.length; while (lo < hi) { const m = (lo + hi) >> 1; if (calls[m].seq > seq) hi = m; else lo = m + 1; } return lo; };
 
 // Bump when scanOne's output changes: every cached transcript result is then rescanned.
-export const SCAN_VERSION = 4; // 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
+export const SCAN_VERSION = 5; // 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
 
 // Operator-correction proxy: a real user turn (main transcript only) that opens with a refusal, a reversal or a rebuke.
 const CORRECTION_RE = /^\s*(no[,.!:;\s]|no$|nope\b|stop\b|wrong\b|that'?s (not|wrong)\b|don'?t\b|do not\b|i said\b|i told you\b|why (did|are|would) you\b|undo\b|revert (that|it)\b)/i;
@@ -284,15 +299,16 @@ async function scanOne(f, root) {
   // attribute and cost this file's injections
   const atts = rawAtts.map((att) => ({
     uuid: att.uuid, ts: att.ts, suffixes: att.suffixes,
-    injs: att.injs.map((e) => {
-      let feature = null;
-      if (e.cmd) feature = attribute(scriptOf(e.cmd) || '', e.text);
+    injs: att.injs.flatMap((e) => {
+      let script = '';
+      if (e.cmd) script = scriptOf(e.cmd) || '';
       else {
         const probe = e.ctxMatch.trim().slice(0, 50);
         const h = probe ? hookAll.find((x) => x.ctx && (x.ctx.includes(probe) || e.ctxMatch.includes(x.ctx.trim().slice(0, 50)))) : null;
-        feature = attribute(h ? scriptOf(h.cmd) || '' : '', e.text);
+        script = h ? scriptOf(h.cmd) || '' : '';
       }
-      return { feature: feature || '(unattributed)', units: injectionUnits(calls, firstAfter(calls, e.seq - 1), e.seg, e.chars), chars: e.chars };
+      const from = firstAfter(calls, e.seq - 1);
+      return attributeLines(script, e.text, e.chars).map(([feature, chars]) => ({ feature: feature || '(unattributed)', units: injectionUnits(calls, from, e.seg, chars), chars }));
     }),
   }));
   // per-char cost of text placed at the very start of this file's context (a spawn-prompt suffix lands here)
