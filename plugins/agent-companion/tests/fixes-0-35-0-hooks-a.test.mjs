@@ -60,3 +60,50 @@ test('self_review_parity on a rung that carries the protocol: no change, the rev
     assert.match(r.prompt, /spawn exactly one/, `parity ${parity}: the writer keeps its protocol clause`);
   }
 });
+
+// --- 4 and 9b. window_check resolves only when the file no longer holds an unhidden spawn ---------
+
+test('window_check: an unrelated edit of a flagged file is not a resolution; the fixing edit is, once', () => {
+  const fx = makeFixture();
+  try {
+    const file = join(fx.dir, 'w.js');
+    writeFileSync(file, "const { spawn } = require('child_process');\n// note one\nspawn('a', []);\n");
+    const rows = () => readJsonl(join(fx.stateDir, 'telemetry', 'status-checks.jsonl'));
+    const edit = (old_string, new_string) => runHook('hooks/window-check.mjs',
+      { session_id: 'wc1', tool_name: 'Edit', tool_input: { file_path: file, old_string, new_string } });
+    // Flag it: the edit adds an unhidden spawn.
+    edit('// note one', "spawn('b', []);");
+    assert.equal(rows().length, 1);
+    assert.deepEqual([rows()[0].shown, rows()[0].resolved], [true, false]);
+    // An unrelated edit (a comment) leaves the unhidden spawns in place: no resolved row.
+    edit('// note one', '// note two');
+    assert.equal(rows().length, 1, 'an unrelated edit is not a resolution');
+    // Fixing one of two unhidden spawns is not enough either.
+    writeFileSync(file, "const { spawn } = require('child_process');\nspawn('a', []);\nspawn('b', []);\n");
+    edit("spawn('a', []);", "spawn('a', [], { windowsHide: true });");
+    assert.equal(rows().length, 1, 'one unhidden spawn is left');
+    // Fixing the last one resolves it.
+    writeFileSync(file, "const { spawn } = require('child_process');\nspawn('a', [], { windowsHide: true });\nspawn('b', []);\n");
+    edit("spawn('b', []);", "spawn('b', [], { windowsHide: true });");
+    assert.equal(rows().length, 2);
+    assert.deepEqual([rows()[1].shown, rows()[1].resolved, rows()[1].path_hash], [false, true, rows()[0].path_hash]);
+    edit('x', 'y');
+    assert.equal(rows().length, 2, 'resolved once');
+  } finally { fx.cleanup(); }
+});
+
+test('window_check: a Write that hides every spawn resolves; one that still holds an unhidden spawn does not', () => {
+  const fx = makeFixture();
+  try {
+    const rows = () => readJsonl(join(fx.stateDir, 'telemetry', 'status-checks.jsonl'));
+    const w = (content) => runHook('hooks/window-check.mjs', { session_id: 'wc2', tool_name: 'Write', tool_input: { file_path: 'C:/fake/z.mjs', content } });
+    const mod = 'node:child_process';
+    w(`import { spawn } from '${mod}';\nspawn('a');\n`);
+    assert.equal(rows().length, 1);
+    w(`import { spawn } from '${mod}';\nspawn('a', [], { windowsHide: true });\nspawn('b');\n`);
+    assert.equal(rows().length, 1, 'the second spawn is still unhidden (and was already flagged once: no new note row)');
+    w(`import { spawn } from '${mod}';\nspawn('a', [], { windowsHide: true });\nconst s = 1;\n`);
+    assert.equal(rows().length, 2);
+    assert.equal(rows()[1].resolved, true);
+  } finally { fx.cleanup(); }
+});
