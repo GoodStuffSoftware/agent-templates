@@ -8,11 +8,11 @@ import { createReadStream, readdirSync, readFileSync, statSync, mkdirSync, write
 import { join, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
-import { REGISTRY, featureOfHook, featureOfGuard } from './feature-registry.mjs';
+import { REGISTRY, BENEFIT_SOURCE_KEYS, featureOfHook, featureOfGuard } from './feature-registry.mjs';
 import { readGrants } from './resource-rules.mjs';
 import { CPT, W_RATE, R_RATE, RESIDENCY, MULT, family, median, keptOutUnits, tokenUnits } from './feature-ledger-units.mjs';
 import { newExtraState, scanExtra, extraWantsLine, mergeExtra, savingEventsExtra as savingEventsExtraA } from './feature-ledger-estimators.mjs';
-import { savingEventsExtra as savingEventsExtraB } from './feature-ledger-estimators-telemetry.mjs';
+import { savingEventsExtra as savingEventsExtraB, BENEFIT_FILTERS } from './feature-ledger-estimators-telemetry.mjs';
 import { outcomeCounters, finalizeOutcomes } from './feature-ledger-outcomes.mjs';
 
 export const LEDGER_VERSION = 1;
@@ -392,7 +392,10 @@ export function holdoutDifference(sessions, { seed = 11, reps = 400 } = {}) {
   const groups = new Map();
   for (const s of sessions) { const g = groups.get(s.project) || { t: [], c: [] }; groups.set(s.project, g); g[s.arm].push(s.v); }
   const all = { t: sessions.filter((s) => s.arm === 't').map((s) => s.v), c: sessions.filter((s) => s.arm === 'c').map((s) => s.v) };
-  const fallback = { t: varOf(all.t) ?? 0, c: varOf(all.c) ?? 0 };
+  // an arm whose variance over all sessions is 0 (a counter that is always 0 or one fixed value) takes the variance of both arms
+  // pooled, so no project weighs 1/1e-12
+  const pooledV = varOf([...all.t, ...all.c]) ?? 0;
+  const fallback = { t: varOf(all.t) || pooledV, c: varOf(all.c) || pooledV };
   const point = ebPool(groups, fallback);
   const mean = (a) => (a.length ? meanOf(a) : null);
   const base = { treated_mean: mean(all.t), control_mean: mean(all.c) };
@@ -412,7 +415,9 @@ export function holdoutDifference(sessions, { seed = 11, reps = 400 } = {}) {
 // per eligible session per feature. Treated = arm holdout, control = arm control. Each contrast (base -> mode, e.g. block->warn and
 // warn->off) is estimated on its own and never pooled with another. A feature's status comes from the pair with the most sessions;
 // every pair is listed in `pairs` with its own n and interval. Returns one estimate per feature that has rows.
-export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, minTreated = HOLDOUT_MIN }) {
+// reviews: Map session id -> number of reviewVerdicts rows in the session (the denominator of the review_fix rate). costOf(id): the feature's own
+// cost as % of total usage (netted from an outcome saving; the usage difference is already net of it).
+export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, minTreated = HOLDOUT_MIN, reviews = new Map(), costOf = () => 0 }) {
   const byFeature = new Map(); // feature -> Map(pair -> { base, mode, first, treated: Set, control: Set })
   const seen = new Set();
   for (const r of rows || []) {
@@ -426,14 +431,43 @@ export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, m
   const out = [];
   for (const [id, pairMap] of byFeature) {
     const reg = registry.find((e) => e.id === id);
-    const pairs = [...pairMap.values()].map((g) => pairEstimate({ scan, g, reg, id, total, minTreated }))
+    const pairs = [...pairMap.values()].map((g) => pairEstimate({ scan, g, reg, id, total, minTreated, reviews, costPct: costOf(id) }))
       .sort((a, b) => (b.treated_n + b.control_n) - (a.treated_n + a.control_n) || a.pair.localeCompare(b.pair));
     out.push({ ...pairs[0], pairs });
   }
   return out.sort((a, b) => a.feature.localeCompare(b.feature));
 }
 
-function pairEstimate({ scan, g, reg, id, total, minTreated }) {
+// The outcome comparison of an entry whose registry holdout names a counter. Treated = the feature weakened, so the counter is higher
+// there when the feature works: diff = treated - control = the feature's saving per session, in units. A count converts at the measured
+// mean units per event (all sessions of both arms) when that is above 0, else at the registry unitsPer. review_fix is a rate (FIX
+// rounds per review in the session, from reviewVerdicts); sessions with no review are left out and the rate converts at the mean
+// number of reviews per session. An arm with zero variance takes the pooled variance (holdoutDifference). Net = saving - the feature cost.
+function outcomeEstimate({ treated, control, ids, o, reviews, costPct, total, n }) {
+  const counter = o.counter; const rate = counter === 'review_fix';
+  const cnt = (s) => (counter === 'corrections' ? s.corrections || 0 : s.outcomes?.[counter]?.count || 0);
+  const uni = (s) => (counter === 'corrections' ? 0 : s.outcomes?.[counter]?.units || 0);
+  const nRev = (s) => reviews.get(ids.get(s)) || 0;
+  const inc = (arm) => (rate ? arm.filter((s) => nRev(s) > 0) : arm);
+  const t = inc(treated); const c = inc(control); const both = [...t, ...c];
+  const events = sum(both.map(cnt)); const meas = sum(both.map(uni));
+  const measured = events > 0 && meas > 0; const unit = measured ? meas / events : o.unitsPer;
+  const meanRev = rate && both.length ? meanOf(both.map(nRev)) : 1;
+  const val = (s) => (rate ? cnt(s) / nRev(s) : cnt(s));
+  const scale = unit * meanRev;
+  const d = holdoutDifference([...t.map((s) => ({ project: s.proj, arm: 't', v: val(s) })), ...c.map((s) => ({ project: s.proj, arm: 'c', v: val(s) }))], { seed: 11 + counter.length });
+  const sc = (x) => (x == null ? null : x * scale);
+  const share = (x) => (x == null ? null : pct(x * n, total));
+  const sv = { share_pct: share(sc(d.diff)), lo_pct: share(sc(d.lo)), hi_pct: share(sc(d.hi)) };
+  const net = (x) => (x == null ? null : x - costPct);
+  return {
+    counter, kind: rate ? 'rate' : 'count', unit_each: unit, unit_source: measured ? 'measured' : 'registry', treated_n: t.length, control_n: c.length,
+    treated_mean: d.treated_mean, control_mean: d.control_mean, diff: sc(d.diff), lo: sc(d.lo), hi: sc(d.hi),
+    saving: sv, cost_pct: costPct, net: { share_pct: net(sv.share_pct), lo_pct: net(sv.lo_pct), hi_pct: net(sv.hi_pct) },
+  };
+}
+
+function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map(), costPct = 0 }) {
   const OUT = [['usage', (s) => s.mainUnits + s.subUnits], ['corrections', (s) => s.corrections || 0], ['partials', (s) => s.partials || 0], ['denies', (s) => s.denies || 0]];
   {
     const treated = []; const control = []; let missing = 0;
@@ -445,16 +479,29 @@ function pairEstimate({ scan, g, reg, id, total, minTreated }) {
     }
     const u = est.usage;
     const mature = treated.length >= minTreated;
-    let status = 'unproven'; let reason;
-    if (u.diff == null) reason = `holdout: ${treated.length} of ${minTreated} treated sessions, ${control.length} control, no project has both arms`;
-    else if (!mature) reason = `holdout: ${treated.length} of ${minTreated} treated sessions, ${control.length} control`;
-    else if (u.lo > 0) { status = 'proven'; reason = 'holdout net saving: 90% lower bound above 0'; } else if (u.hi < 0) { status = 'negative'; reason = 'holdout net saving: 90% upper bound below 0'; } else reason = 'holdout net saving interval spans 0';
     const n = control.length; const share = (x) => (x == null ? null : pct(x * n, total));
+    // The outcome counter of the registry holdout, when it names one. It drives status (its saving net of the feature cost) except for
+    // dialog_queue_minutes, whose unitsPer is a placeholder: there the usage difference keeps driving and the outcome is reported.
+    let oc = null;
+    if (reg?.holdout?.outcome) {
+      const ids = new Map(); for (const sid of g.treated) { const s = scan.sessions.get(sid); if (s) ids.set(s, sid); } for (const sid of g.control) { const s = scan.sessions.get(sid); if (s) ids.set(s, sid); }
+      oc = outcomeEstimate({ treated, control, ids, o: reg.holdout.outcome, reviews, costPct, total, n });
+    }
+    const driven = oc && oc.counter !== 'dialog_queue_minutes' && oc.net.lo_pct != null;
+    const dn = driven ? oc.net : { lo_pct: share(u.lo), hi_pct: share(u.hi) }; const dd = driven ? oc.diff : u.diff;
+    let status = 'unproven'; let reason;
+    if (dd == null) reason = `holdout: ${treated.length} of ${minTreated} treated sessions, ${control.length} control, no project has both arms`;
+    else if (!mature) reason = `holdout: ${treated.length} of ${minTreated} treated sessions, ${control.length} control`;
+    else {
+      const what = driven ? `holdout ${oc.counter} saving net of the feature cost` : 'holdout net saving';
+      if (dn.lo_pct > 0) { status = 'proven'; reason = `${what}: 90% lower bound above 0`; } else if (dn.hi_pct < 0) { status = 'negative'; reason = `${what}: 90% upper bound below 0`; } else reason = `${what} interval spans 0`;
+    }
     return {
       feature: id, pair: g.pair, base: g.base, mode: g.mode, metric: reg?.saving?.metric || null, benefit_metric: reg?.benefit?.metric || null, first_at: new Date(g.first).toISOString(),
       treated_n: treated.length, control_n: control.length, treated_missing: missing, needed: minTreated, mature, status, reason,
-      net: { per_session: u.diff, share_pct: share(u.diff), lo_pct: share(u.lo), hi_pct: share(u.hi) },
-      usage: u,
+      net: driven ? { per_session: oc.diff, share_pct: oc.net.share_pct, lo_pct: oc.net.lo_pct, hi_pct: oc.net.hi_pct, driver: 'outcome' }
+        : { per_session: u.diff, share_pct: share(u.diff), lo_pct: share(u.lo), hi_pct: share(u.hi), driver: 'usage' },
+      usage: u, ...(oc ? { outcome: oc } : {}),
       outcomes: { corrections: est.corrections, partials: est.partials, denies: est.denies },
       guardrail: { metric: 'operator corrections per session', treated: est.corrections.treated_mean, control: est.corrections.control_mean, report_only: true },
       projects: u.projects,
@@ -465,6 +512,23 @@ function pairEstimate({ scan, g, reg, id, total, minTreated }) {
 // ---- the ledger ------------------------------------------------------------------------------------------------
 
 const pct = (u, total) => (total > 0 ? (100 * u) / total : 0);
+
+// The allowance_overrun counter: the last allowance.jsonl row of each (session, worker) says where the worker ended. Overrun = final_pct
+// above 100 (final_pct is the percent of the worker's own allowance, allowance_pct is that allowance's size). Reported beside plan_allowance; the option cannot be held out (off also stops these rows).
+export function allowanceOverrun(rows) {
+  const last = new Map();
+  for (const r of Array.isArray(rows) ? rows : []) if (Number.isFinite(r.final_pct)) last.set(`${r.session_id}\u0000${r.agent_id}`, r);
+  const all = [...last.values()]; const over = all.filter((r) => r.final_pct > 100);
+  return { counter: 'allowance_overrun', workers: all.length, overruns: over.length, overrun_rate: all.length ? over.length / all.length : null,
+    notice_80: all.filter((r) => r.notice_80).length, notice_100: all.filter((r) => r.notice_100).length };
+}
+
+// Rows of benefit.source.file (via BENEFIT_SOURCE_KEYS) that pass BENEFIT_FILTERS[source.where]; a missing file or filter yields [].
+export function benefitRows(source, telemetry) {
+  const rows = telemetry?.[BENEFIT_SOURCE_KEYS[source.file]];
+  const f = BENEFIT_FILTERS[source.where];
+  return Array.isArray(rows) && typeof f === 'function' ? rows.filter((r) => { try { return f(r); } catch { return false; } }) : [];
+}
 
 // windowKind: 'default' (the 28 days ending now, no flags) or 'custom' (--since or --until). projectPrefix: '' = every project.
 export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY, history = {}, projectPrefix = '', windowKind = 'default' }) {
@@ -515,7 +579,10 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
   saves.push(...savingEventsExtraA({ scan, telemetry }), ...savingEventsExtraB({ scan, telemetry }));
   for (const s of saves) { const c = cell(s.feature, s.sid || '(none)', s.project); c.saving += s.saving; bump(s.feature, 'events'); }
 
-  const hold = holdoutEstimates({ scan, rows: telemetry.holdout, registry, total });
+  const reviews = new Map(); // session id -> reviewer results in the session (denominator of the review_fix rate)
+  for (const r of telemetry.reviewVerdicts || []) if (r.session_id) reviews.set(r.session_id, (reviews.get(r.session_id) || 0) + 1);
+  const costOf = (id) => pct([...(cells.get(id)?.values() || [])].reduce((s, r) => s + r.cost, 0), total);
+  const hold = holdoutEstimates({ scan, rows: telemetry.holdout, registry, total, reviews, costOf });
   const holdOf = new Map(hold.map((h) => [h.feature, h]));
   const features = registry.map((e) => {
     const m = cells.get(e.id) || new Map();
@@ -524,7 +591,12 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     const costU = rows.reduce((s, r) => s + r.cost, 0);
     const hasEst = e.saving && e.saving.method === 'estimator';
     const bs = hasEst ? bootstrap(rows.map((r) => ({ saving: r.saving, cost: r.cost })), { seed: 7 }) : null;
-    const benefit = e.benefit ? { metric: e.benefit.metric, count: cnt.activity, lower: e.class === 'safety' ? poissonLower(cnt.benefit) : 0, ...(e.class === 'safety' ? {} : { activity: true }),
+    // A benefit with a source counts the rows of that telemetry file that pass the named filter; that count replaces the count of the
+    // feature's own firings (a deny, a handoff notice). source_rows is the filtered row count, set only for such entries.
+    const srcRows = e.benefit?.source ? benefitRows(e.benefit.source, telemetry) : null;
+    const bCount = srcRows ? srcRows.length : cnt.activity; const bLow = srcRows ? srcRows.length : cnt.benefit;
+    const benefit = e.benefit ? { metric: e.benefit.metric, count: bCount, lower: e.class === 'safety' ? poissonLower(bLow) : 0, ...(e.class === 'safety' ? {} : { activity: true }),
+      ...(srcRows ? { source_rows: srcRows.length, source: e.benefit.source.file, filter: e.benefit.source.where } : {}),
       ...(e.benefit.context_handoffs ? { handoff_sessions: handoffSessions.get(e.id)?.size || 0 } : {}) } : null;
     const net = bs?.net || null;
     let verdict = classifyStatus({ saving: e.saving, benefit, net, events: cnt.events });
@@ -543,6 +615,7 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
       net: hasEst ? { share_pct: pct(bs.point.net, total), lo_pct: net ? pct(net.lo, total) : null, hi_pct: net ? pct(net.hi, total) : null } : null,
       status: verdict.status, status_reason: verdict.reason, history: [...prior, verdict.status], deprecation: dep,
     };
+    if (e.id === 'plan_allowance') entry.allowance = allowanceOverrun(telemetry.allowance);
     if (ho) {
       entry.holdout = ho;
       if (ho.mature) entry.net = { share_pct: ho.net.share_pct, lo_pct: ho.net.lo_pct, hi_pct: ho.net.hi_pct, method: 'holdout' };

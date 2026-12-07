@@ -14,7 +14,7 @@
 //   Benefit filters (BENEFIT_FILTERS, one per registry `benefit.source.where`): applied to rows of these files by the E1 wiring:
 //     artifact_watch_repaired   <- telemetry/artifact-watch.jsonl   {at, session_id, url, alert_at, relisted_at, connected}
 //     ladder_caught             <- telemetry/ladder-check.jsonl     {at, session_id, kind}
-//     resource_gate_serialized  <- telemetry/resource-gate.jsonl    {event, wait_ms}
+//     resource_gate_serialized  <- grants.jsonl (resourceGrants)     {wait_ms | waitedMs}
 //     routine_pin_denied        <- telemetry/denials.jsonl          {guard}
 //     self_update_recovered     <- telemetry/self-update.jsonl      {at, session_id, recovered}
 //     window_check_resolved     <- telemetry/status-checks.jsonl    {at, session_id, check, resolved}
@@ -129,9 +129,10 @@ export const BENEFIT_FILTERS = {
   // an alerted (session, url) was later relisted connected: the failed watch was surfaced and repaired
   artifact_watch_repaired: (r) => r.connected === true && t(r.alert_at) != null && t(r.relisted_at) != null && t(r.relisted_at) >= t(r.alert_at),
   ladder_caught: (r) => r.kind != null && r.kind !== 'none',
-  // a heavy run queued behind another one (it waited for the slot)
-  resource_gate_serialized: (r) => r.event === 'queued' && Number.isFinite(r.wait_ms) && r.wait_ms > 0,
-  routine_pin_denied: (r) => r.guard === 'routine-pin',
+  // a heavy run waited for the slot behind another one: a resource-queue grants row (wait_ms from collectGrants, or raw waitedMs)
+  resource_gate_serialized: (r) => Number(r.wait_ms ?? r.waitedMs) > 0,
+  // a denial row of the routine-pin guard whose outcome is a deny (rows without an outcome field are denials)
+  routine_pin_denied: (r) => r.guard === 'routine-pin' && (r.outcome == null || r.outcome === 'deny'),
   self_update_recovered: (r) => r.recovered === true,
   window_check_resolved: (r) => r.check === 'window' && r.resolved === true,
 };

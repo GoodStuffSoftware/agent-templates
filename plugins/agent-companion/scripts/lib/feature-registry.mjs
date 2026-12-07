@@ -31,7 +31,15 @@ export const BENEFIT_FILTER_KEYS = ['artifact_watch_repaired', 'ladder_caught', 
 
 // Per-session counters a holdout outcome may compare (the ledger outcome module computes them; 'corrections' is the
 // existing holdout outcome).
-export const OUTCOME_NAMES = ['git_state_calls', 'noop_wakes', 'post_compact_rereads', 'memory_file_reads', 'dialog_queue_minutes', 'review_fix', 'redo_followons', 'corrections'];
+// 'allowance_overrun' is computed from telemetry/allowance.jsonl by the ledger and reported as entry.allowance (no holdout).
+export const OUTCOME_NAMES = ['git_state_calls', 'noop_wakes', 'post_compact_rereads', 'memory_file_reads', 'dialog_queue_minutes', 'review_fix', 'redo_followons', 'corrections', 'allowance_overrun'];
+
+// benefit.source.file -> the key of the telemetry object the ledger reads those rows from. 'grants.jsonl' is the resource queue's
+// own file (not under telemetry/); the other files are telemetry-relative.
+export const BENEFIT_SOURCE_KEYS = {
+  'telemetry/denials.jsonl': 'denials', 'telemetry/ladder-check.jsonl': 'ladderCheck', 'telemetry/self-update.jsonl': 'selfUpdate',
+  'telemetry/artifact-watch.jsonl': 'artifactWatch', 'telemetry/status-checks.jsonl': 'statusChecks', 'grants.jsonl': 'resourceGrants',
+};
 
 const est = (metric, estimator) => ({ metric, method: 'estimator', ...(estimator ? { estimator } : {}) });
 const hold = (metric) => ({ metric, method: 'holdout' });
@@ -57,8 +65,9 @@ export const REGISTRY = [
   // conservative estimate, no measured figure.
   { id: 'self_review_parity', class: T, holdout: ho('off', 'review_fix', 1.0), options: ['self_review_parity'], hooks: [], guards: [], cost: 'inject',
     saving: hold('review FIX rate and post-pass defects per writer, held-out vs control'), benefit: null },
-  // No holdout yet: the option named like the feature (memory_brief) defaults to false, so mode 'off' would equal the default
-  // (a no-op). Intended outcome: counter memory_file_reads, held out on the spawn pointer.
+  // No holdout: the option named like the feature (memory_brief) defaults to false, so holdout mode 'off' would equal the default
+  // (a no-op) and the holdout code has no ON mode. It stays out of the default holdout_features list. The memory_file_reads
+  // counter is still reported per session.
   { id: 'memory_brief', class: T, options: ['memory_brief*', 'memory_search*'], hooks: [], guards: [], cost: 'inject',
     saving: hold('worker Read calls of memory files and worker usage per spawn, held-out vs control'), benefit: null },
   { id: 'memory_budget', class: T, options: ['memory_budget*'], hooks: ['memory-budget.mjs'], guards: [], cost: 'inject',
@@ -134,7 +143,7 @@ export const REGISTRY = [
   // Safety: machine contention (out-of-memory and stalled runs); the benefit is heavy runs that waited for another one.
   { id: 'resource_gate', class: S, options: ['resource_gate*', 'worktree_remove_safe', 'node_switch_command', 'cloud_test_hint_min', 'shared_resources_line', 'reap_*', 'stuck_holder_policy', 'live_capacity'],
     hooks: [], guards: [], cost: 'inject', saving: null,
-    benefit: src('heavy runs serialized behind another heavy run', 'telemetry/resource-gate.jsonl', 'resource_gate_serialized') },
+    benefit: src('heavy runs serialized behind another heavy run', 'grants.jsonl', 'resource_gate_serialized') },
   { id: 'capacity_probe', class: T, options: ['capacity_*', 'interrupted_worker_notice'], hooks: ['capacity-probe.mjs'], guards: [], cost: 'inject',
     saving: none('overload avoided'), benefit: null, proposed: 'merge:resource_gate' },
   // Safety: a broken or stale ladder is a failure.
@@ -163,8 +172,8 @@ export const REGISTRY = [
   // Safety: a stale plugin copy runs the wrong rules for days; the benefit is flagged stale sessions that then ran the installed version.
   { id: 'self_update', class: S, options: ['version_notice'], hooks: ['self-update.mjs'], guards: [], cost: 'inject', saving: null,
     benefit: src('stale-copy sessions flagged that then ran the installed version', 'telemetry/self-update.jsonl', 'self_update_recovered') },
-  // Holdout later: the option named like the feature (session_signals) does not exist in the manifest, so no holdout is
-  // assignable. Intended outcome: counter corrections (operator corrections per session).
+  // No holdout: the option named like the feature (session_signals) does not exist in the manifest, and holding out 'off' would
+  // flip live_sessions and overdue_worker_warning as well as the signals rows. It stays out of the default holdout_features list.
   { id: 'session_signals', class: T, options: ['coverage_partial_ratio', 'cache_advisor_max_ms', 'live_sessions', 'related_repos', 'overdue_worker_*'], hooks: ['session-delta.mjs'], guards: [],
     cost: 'inject', saving: hold('operator corrections per session and directive re-types, held-out vs control'), benefit: null },
   // Safety: the benefit is unpinned routine creates and updates that were denied.
@@ -182,7 +191,8 @@ export const REGISTRY = [
   { id: 'status_checks', class: T, options: ['chip_check', 'publish_check'], hooks: ['chip-check.mjs', 'publish-check.mjs'], guards: [], cost: 'inject',
     saving: none('stale status surprises avoided'), benefit: null, proposed: 'deprecate' },
   { id: 'publication_leak', class: S, options: ['publication_leak*'], hooks: [], guards: [], cost: 'none', saving: null, benefit: obs('leaks found by the sweep') },
-  // No holdout yet: the intended outcome (allowance overrun per budgeted worker) has no counter in OUTCOME_NAMES.
+  // No holdout: turning the option off also stops the meter writing allowance.jsonl, so there would be no control data. The
+  // allowance_overrun counter (allowance.jsonl) is reported as entry.allowance.
   { id: 'plan_allowance', class: T, options: ['plan_allowance', 'allowance_notice_pct', 'weekly_limit_units', 'claude_accounts', 'daily_pace_target_pct', 'usage_analysis*'],
     hooks: ['plan-meter-sample.mjs'], guards: [], cost: 'inject', saving: hold('allowance overrun per budgeted worker, held-out vs control'), benefit: null },
   { id: 'api_budget', class: T, options: ['api_*'], hooks: [], guards: [], cost: 'none',
@@ -233,7 +243,7 @@ export function registryProblems(registry = REGISTRY, opts = {}) {
     if (e.benefit && e.benefit.method !== 'observed') out.push(`${e.id}: benefit method must be observed`);
     if (e.benefit && e.benefit.source !== undefined) {
       const s = e.benefit.source;
-      if (!s || typeof s !== 'object' || typeof s.file !== 'string' || !/^telemetry\/[A-Za-z0-9._-]+\.jsonl$/.test(s.file) || typeof s.where !== 'string') out.push(`${e.id}: benefit.source must be { file: 'telemetry/<name>.jsonl', where }`);
+      if (!s || typeof s !== 'object' || typeof s.file !== 'string' || !Object.hasOwn(BENEFIT_SOURCE_KEYS, s.file) || typeof s.where !== 'string') out.push(`${e.id}: benefit.source.file must be one of BENEFIT_SOURCE_KEYS`);
       else if (!BENEFIT_FILTER_KEYS.includes(s.where)) out.push(`${e.id}: benefit.source.where ${s.where} is not a filter key`);
     }
     if (e.class === 'safety' && (e.saving || !e.benefit)) out.push(`${e.id}: safety is measured by incidents prevented only`);
