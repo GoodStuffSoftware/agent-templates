@@ -7,7 +7,7 @@ import { appendGrant, readGrants, grantsFile, GRANTS_KEEP } from '../scripts/lib
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import './helpers.mjs';
-import { holdoutEstimates, buildLedger, scanTranscripts, collectGrants } from '../scripts/lib/feature-ledger-lib.mjs';
+import { holdoutEstimates, buildLedger, scanTranscripts, collectGrants, priorHistory, writeLedger, LEDGER_VERSION } from '../scripts/lib/feature-ledger-lib.mjs';
 import { REGISTRY } from '../scripts/lib/feature-registry.mjs';
 
 const H0 = Date.parse('2026-11-30T00:00:00Z');
@@ -91,6 +91,20 @@ test('finding 9: a benefit counted over a shorter span than the window is scaled
   assert.equal(part.source_rows, 40); assert.equal(part.count, 280, '40 rows over 4 of 28 days: x7'); assert.equal(part.partial_window, true); assert.equal(part.coverage_days, 4);
   const none = get(mk(null));
   assert.equal(none.count, 40); assert.equal(none.coverage_days, undefined);
+});
+
+test('finding 12: the history chain tolerates the weekly cadence drift (3.5 days), and still skips overlapping weeklies', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ledger-fixb-h-'));
+  try {
+    const DAY = 864e5; const t = Date.parse('2026-12-07T00:00:00Z'); const since = t - 28 * DAY;
+    const mk = (until, status) => ({ v: LEDGER_VERSION, window: { since: new Date(until - 28 * DAY).toISOString(), until: new Date(until).toISOString(), kind: 'default' }, features: [{ id: 'x', status }] });
+    const u1 = since + 2.4 * DAY; // the producer landed 2.4 days after the window start
+    const u2 = u1 - 28 * DAY - 3.1 * DAY; // and the run before it 3.1 days off the 28-day step
+    writeLedger(dir, mk(u1, 'negative')); writeLedger(dir, mk(u2, 'unproven'));
+    writeLedger(dir, mk(u1 - 7 * DAY, 'proven')); // an overlapping weekly, farther from since than u1
+    assert.deepEqual(priorHistory(dir, since), { x: ['unproven', 'negative'] });
+    assert.deepEqual(priorHistory(dir, since + 6 * DAY), {}, 'more than 3.5 days from every until: no chain');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('finding 6: a corrections outcome (placeholder unitsPer) is report-only; status falls back to the usage driver', () => {

@@ -739,12 +739,13 @@ export async function collectTelemetry(dir, since, until, { grantsDir = dir } = 
 }
 
 const DAY_MS = 864e5;
+const CHAIN_TOLERANCE_MS = 3.5 * DAY_MS; // half the weekly cadence: a run lands 7 days plus drift after the last one, and weeklies 7 days apart never both fit
 // A ledger that may sit in the history chain: the default 28-day window (+/- 1 day), every project.
 const chainable = (d) => d && d.v === LEDGER_VERSION && d.window?.kind === 'default' && !d.projectPrefix
   && Number.isFinite(Date.parse(d.window.since)) && Number.isFinite(Date.parse(d.window.until))
   && Math.abs((Date.parse(d.window.until) - Date.parse(d.window.since)) / DAY_MS - 28) <= 1;
 
-// Consecutive earlier periods, as a backward chain from `since`: each ledger's until must be within 1 day of the next one's since, so
+// Consecutive earlier periods, as a backward chain from `since`: each ledger's until must be within 3.5 days of the next one's since, so
 // overlapping weekly ledgers are skipped and a gap ends the chain. Only the top level of `dir` is read; filtered and custom-window
 // runs live under <dir>/adhoc and never enter. Returns feature id -> statuses oldest to newest.
 export function priorHistory(dir, since) {
@@ -755,7 +756,7 @@ export function priorHistory(dir, since) {
   for (const f of files) { try { const d = JSON.parse(readFileSync(join(dir, f), 'utf8')); if (chainable(d)) docs.push(d); } catch { /* skip */ } }
   const chain = []; let cur = since;
   for (;;) {
-    const next = docs.filter((d) => Math.abs(Date.parse(d.window.until) - cur) <= DAY_MS)
+    const next = docs.filter((d) => Math.abs(Date.parse(d.window.until) - cur) <= CHAIN_TOLERANCE_MS)
       .sort((a, b) => Math.abs(Date.parse(a.window.until) - cur) - Math.abs(Date.parse(b.window.until) - cur))[0];
     if (!next) break;
     chain.unshift(next); cur = Date.parse(next.window.since); docs = docs.filter((d) => d !== next);
