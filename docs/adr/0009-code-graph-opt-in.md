@@ -139,6 +139,30 @@ the repo itself (worktrees), none of which sessions edit.
   unchanged (graphify cannot open the file to update it), the session line says "too large; add excludes", and the nudge says
   "Graph too large; add excludes" once per agent per session and never names the query command.
 
+## Addendum (0.32.2): workspace folders
+
+Measured on one real workspace, about 73% of session working directories were a plain folder holding several repos
+(`<workspace>/repos/<repo>`), not a repo, so `findRepoRoot` found nothing, the option check failed and those sessions got no
+nudge.
+
+- **Resolution.** When the cwd is not inside a git repo, the plugin walks below it for folders with a `.git` file or folder
+  and keeps those whose names match `code_graph_projects` by the same prefix rule (basename, and the main checkout's
+  basename for a linked worktree). Depth 2; at most 300 directories examined (a bigger tree is scanned that far and
+  flagged capped); hidden folders and `node_modules`-style tool folders skipped; no descent into any repo. The walk is a
+  bounded set of `readdir` calls, so a hook pays for it at most once per cache period. Prior art: VS Code's
+  `git.repositoryScanMaxDepth` and `git.repositoryScanIgnoredFolders`.
+- **Cache.** The result is stored per folder in the plugin state (`code-graph/workspace-<hash>.json`) with the option value it
+  was computed for; it is reused for 10 minutes, and ignored at once if the option changed or a cached repo lost its `.git`.
+  A repo cloned into the folder therefore shows up within 10 minutes.
+- **Nudge.** The workspace nudge names each matched repo and gives its exact `code-graph.mjs query "<term>" --repo <path>`
+  command. A Grep, Glob or Bash search whose path lies inside one matched repo points at that repo only. The cap and backoff
+  counters are unchanged (counted per agent per session); an over-cap graph still gets stage A's "too large" line.
+- **Build kick.** One detached worker, under a workspace lock, builds or updates each matched repo in turn through the
+  existing build path, so several repos never build at once. The session-start hook stays non-blocking.
+- **CLI.** `--repo <path>` is an alias of `--cwd` and works for `status`, `build`, `update` and `query` from any folder.
+  In a workspace folder, `status` lists each matched repo and `query --all` asks each in turn; with one match, `query`
+  uses it; with several and no flag it asks for `--repo` or `--all`.
+
 ## Reversal
 
 Set `code_graph` to `off`; delete `<state root>/state/code-graph/`. Nothing else was changed in any repo.

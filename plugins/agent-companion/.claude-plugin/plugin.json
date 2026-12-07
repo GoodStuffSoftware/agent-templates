@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.32.1",
+  "version": "0.32.2",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
     "name": "Good Stuff Software"
@@ -1527,7 +1527,7 @@
     "code_graph_projects": {
       "type": "string",
       "title": "Code graph: repos it is on for",
-      "description": "Only consulted when code_graph is not off. Comma, semicolon or space separated. A repo matches when an entry is a case-insensitive prefix of the basename of its root folder, or of the main checkout's folder when the session runs in a linked worktree (so \"app\" matches app, app-2 and app-feature). Empty (default) matches nothing.",
+      "description": "Only consulted when code_graph is not off. Comma, semicolon or space separated. A repo matches when an entry is a case-insensitive prefix of the basename of its root folder, or of the main checkout's folder when the session runs in a linked worktree (so \"app\" matches app, app-2 and app-feature). When a session starts in a plain folder that is not itself in a git repo, the matching repos up to two levels below it count instead. Empty (default) matches nothing.",
       "default": ""
     },
     "code_graph_excludes": {
