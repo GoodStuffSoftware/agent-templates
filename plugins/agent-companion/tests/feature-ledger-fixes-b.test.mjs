@@ -1,0 +1,39 @@
+// Feature ledger 0.35.0 fix round (leg b): review_fix scaling, placeholder outcomes, outcome windowing, grants coverage,
+// history tolerance, per-line hook attribution. Synthetic fixtures only.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import './helpers.mjs';
+import { holdoutEstimates, buildLedger } from '../scripts/lib/feature-ledger-lib.mjs';
+import { REGISTRY } from '../scripts/lib/feature-registry.mjs';
+
+const H0 = Date.parse('2026-11-30T00:00:00Z');
+const mkOutScan = (treated, control, counter) => {
+  const mk = ([sid, u, count, extra = {}]) => [sid, { proj: 'p', mainUnits: u, subUnits: 0, start: H0 + 36e5, corrections: extra.corrections || 0, partials: 0, denies: 0, outcomes: { [counter]: { count, units: 0 } } }];
+  const all = [...treated, ...control];
+  return { sessions: new Map(all.map(mk)), injections: [], totalUnits: all.reduce((s, x) => s + x[1], 0), files: 1, denyRows: [] };
+};
+const hrow = (sid, feature, arm) => ({ v: 2, session_id: sid, feature, arm, base: 'on', mode: 'off', _t: H0 });
+const outRows = (treated, control, feature) => [...treated.map((t) => hrow(t[0], feature, 'holdout')), ...control.map((c) => hrow(c[0], feature, 'control'))];
+
+test('finding 3: a review_fix rate scales by the reviewed control sessions, and maturity counts the reviewed treated sessions', () => {
+  // 40 treated sessions, 3 with a review; 100 control sessions, 20 with a review
+  const t = Array.from({ length: 40 }, (_, i) => [`t${i}`, 10, i % 2]); const c = Array.from({ length: 100 }, (_, i) => [`c${i}`, 10, i % 5 === 0 ? 1 : 0]);
+  const reviews = new Map([['t0', 1], ['t1', 1], ['t2', 1]]); for (let i = 0; i < 20; i++) reviews.set(`c${i}`, 1);
+  const [e] = holdoutEstimates({ scan: mkOutScan(t, c, 'review_fix'), rows: outRows(t, c, 'self_review_parity'), total: 1000, reviews });
+  const o = e.outcome;
+  assert.equal(o.kind, 'rate'); assert.equal(o.control_n, 20); assert.equal(o.treated_n, 3);
+  assert.ok(Math.abs(o.saving.share_pct - (100 * o.diff * 20) / 1000) < 1e-9, `scaled by 20 reviewed control sessions, got ${o.saving.share_pct}`);
+  assert.equal(e.mature, false, '40 treated sessions but only 3 reviewed: not mature');
+  assert.equal(e.status, 'unproven'); assert.match(e.reason, /3 of 30 treated/);
+});
+
+test('finding 3: API review rows stay out of the review denominator', () => {
+  const t = Array.from({ length: 3 }, (_, i) => [`t${i}`, 10, 1]); const c = Array.from({ length: 3 }, (_, i) => [`c${i}`, 10, 0]);
+  const scan = mkOutScan(t, c, 'review_fix');
+  const ledger = (reviewVerdicts) => buildLedger({ scan, telemetry: { denials: [], bashTail: [], readDedupe: [], holdout: outRows(t, c, 'self_review_parity'), reviewVerdicts }, since: H0 - 864e5, until: H0 + 864e5 });
+  const sub = ledger([{ session_id: 't0' }, { session_id: 't1' }, { session_id: 't2' }, { session_id: 'c0' }, { session_id: 'c1' }, { session_id: 'c2' }]);
+  const api = ledger([{ session_id: 't0' }, { session_id: 't1' }, { session_id: 't2' }, { session_id: 'c0', source: 'api-review' }, { session_id: 'c1', source: 'api-review' }, { session_id: 'c2', source: 'api-review' }]);
+  const of = (l) => l.features.find((f) => f.id === 'self_review_parity').holdout.outcome;
+  assert.equal(of(sub).control_n, 3);
+  assert.equal(of(api).control_n, 0, 'API review rows are not in the denominator');
+});

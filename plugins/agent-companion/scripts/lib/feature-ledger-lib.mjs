@@ -476,7 +476,9 @@ function outcomeEstimate({ treated, control, ids, o, reviews, costPct, total, n 
   const scale = unit * meanRev;
   const d = holdoutDifference([...t.map((s) => ({ project: s.proj, arm: 't', v: val(s) })), ...c.map((s) => ({ project: s.proj, arm: 'c', v: val(s) }))], { seed: 11 + counter.length });
   const sc = (x) => (x == null ? null : x * scale);
-  const share = (x) => (x == null ? null : pct(x * n, total));
+  // A rate is a per-reviewed-session figure: scale it by the control sessions that had a review, not by all control sessions.
+  const nShare = rate ? c.length : n;
+  const share = (x) => (x == null ? null : pct(x * nShare, total));
   const sv = { share_pct: share(sc(d.diff)), lo_pct: share(sc(d.lo)), hi_pct: share(sc(d.hi)) };
   const net = (x) => (x == null ? null : x - costPct);
   return {
@@ -497,7 +499,6 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
       est[name] = holdoutDifference([...treated.map((s) => ({ project: s.proj, arm: 't', v: f(s) })), ...control.map((s) => ({ project: s.proj, arm: 'c', v: f(s) }))], { seed: 11 + name.length });
     }
     const u = est.usage;
-    const mature = treated.length >= minTreated;
     const n = control.length; const share = (x) => (x == null ? null : pct(x * n, total));
     // The outcome counter of the registry holdout, when it names one. It drives status (its saving net of the feature cost) except for
     // dialog_queue_minutes, whose unitsPer is a placeholder: there the usage difference keeps driving and the outcome is reported.
@@ -508,9 +509,12 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
     }
     const driven = oc && oc.counter !== 'dialog_queue_minutes' && oc.net.lo_pct != null;
     const dn = driven ? oc.net : { lo_pct: share(u.lo), hi_pct: share(u.hi) }; const dd = driven ? oc.diff : u.diff;
+    // A driving rate (review_fix) compares only the sessions that had a review: maturity counts those treated sessions.
+    const nT = driven && oc.kind === 'rate' ? oc.treated_n : treated.length; const nC = driven && oc.kind === 'rate' ? oc.control_n : control.length;
+    const mature = nT >= minTreated;
     let status = 'unproven'; let reason;
-    if (dd == null) reason = `holdout: ${treated.length} of ${minTreated} treated sessions, ${control.length} control, no project has both arms`;
-    else if (!mature) reason = `holdout: ${treated.length} of ${minTreated} treated sessions, ${control.length} control`;
+    if (dd == null) reason = `holdout: ${nT} of ${minTreated} treated sessions, ${nC} control, no project has both arms`;
+    else if (!mature) reason = `holdout: ${nT} of ${minTreated} treated sessions, ${nC} control`;
     else {
       const what = driven ? `holdout ${oc.counter} saving net of the feature cost` : 'holdout net saving';
       if (dn.lo_pct > 0) { status = 'proven'; reason = `${what}: 90% lower bound above 0`; } else if (dn.hi_pct < 0) { status = 'negative'; reason = `${what}: 90% upper bound below 0`; } else reason = `${what} interval spans 0`;
@@ -599,7 +603,8 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
   for (const s of saves) { const c = cell(s.feature, s.sid || '(none)', s.project); c.saving += s.saving; bump(s.feature, 'events'); }
 
   const reviews = new Map(); // session id -> reviewer results in the session (denominator of the review_fix rate)
-  for (const r of telemetry.reviewVerdicts || []) if (r.session_id) reviews.set(r.session_id, (reviews.get(r.session_id) || 0) + 1);
+  // API reviews (source api-review) never reach the transcript FIX counter, so they stay out of the denominator.
+  for (const r of telemetry.reviewVerdicts || []) if (r.session_id && r.source !== 'api-review') reviews.set(r.session_id, (reviews.get(r.session_id) || 0) + 1);
   const costOf = (id) => pct([...(cells.get(id)?.values() || [])].reduce((s, r) => s + r.cost, 0), total);
   const hold = holdoutEstimates({ scan, rows: telemetry.holdout, registry, total, reviews, costOf });
   const holdOf = new Map(hold.map((h) => [h.feature, h]));
