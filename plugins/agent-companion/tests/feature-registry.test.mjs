@@ -6,7 +6,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import './helpers.mjs';
 import { declaredOptions } from '../hooks/lib/context.mjs';
-import { REGISTRY, entriesForOption, entriesForHook, registryProblems } from '../scripts/lib/feature-registry.mjs';
+import { REGISTRY, BENEFIT_FILTER_KEYS, OUTCOME_NAMES, entriesForOption, entriesForHook, entryById, registryProblems } from '../scripts/lib/feature-registry.mjs';
 
 const HOOKS = join(dirname(fileURLToPath(import.meta.url)), '..', 'hooks');
 const hookFiles = () => readdirSync(HOOKS, { withFileTypes: true }).filter((d) => d.isFile() && d.name.endsWith('.mjs')).map((d) => d.name);
@@ -39,13 +39,144 @@ test('every hook script maps to exactly one entry', () => {
   assert.deepEqual(multi, [], 'hooks claimed twice');
 });
 
+// Options the registry names before the manifest declares them (another 0.35.0 leg adds the manifest entry).
+const PENDING_OPTIONS = ['self_review_parity'];
+
 test('no entry lists a hook script or an option that does not exist', () => {
   const files = new Set(hookFiles());
   const stale = REGISTRY.flatMap((e) => e.hooks.filter((h) => !files.has(h)).map((h) => `${e.id}: ${h}`));
   assert.deepEqual(stale, []);
   const keys = declaredOptions().map((o) => o.key);
-  const dead = REGISTRY.flatMap((e) => e.options.filter((p) => !keys.some((k) => entriesForOption(k, [{ options: [p] }]).length)).map((p) => `${e.id}: ${p}`));
+  const dead = REGISTRY.flatMap((e) => e.options.filter((p) => !PENDING_OPTIONS.includes(p) && !keys.some((k) => entriesForOption(k, [{ options: [p] }]).length)).map((p) => `${e.id}: ${p}`));
   assert.deepEqual(dead, []);
+});
+
+// The 35 features of the 0.35.0 metric review (plan section 1), plus the split-out window_check.
+const REVIEWED = ['api_budget', 'artifact_watch', 'capacity_probe', 'checkpoint', 'compact_floor', 'coordinator_gate', 'daily_ops', 'git_brief', 'keep_warm',
+  'knowledge_capture', 'knowledge_check', 'ladder_check', 'mcp_failure', 'memory_brief', 'memory_budget', 'memory_vault', 'namegate', 'plan_allowance',
+  'poll_guard', 'pr_wait', 'project_tier', 'question_dialog', 'read_cap', 'redo_alert', 'resource_gate', 'resume_guard', 'routine_pins', 'runaway',
+  'scout_surface', 'self_review_parity', 'self_update', 'session_signals', 'status_checks', 'struggle_detector', 'telemetry'];
+// Holdout features whose arm cannot be assigned yet (listed in the leg report): their metric is declared, the holdout is not.
+const NO_ARM_YET = ['memory_brief', 'plan_allowance', 'session_signals'];
+
+test('every one of the 35 reviewed features has a metric spec or a proposed mark', () => {
+  assert.equal(REVIEWED.length, 35);
+  const missing = [];
+  for (const id of REVIEWED) {
+    const e = entryById(id);
+    assert.ok(e, `${id} missing from the registry`);
+    const hasSpec = e.proposed
+      || e.infrastructure
+      || e.benefit?.source
+      || (e.saving?.method === 'estimator' && e.saving.estimator === id)
+      || (e.saving?.method === 'holdout' && (e.holdout?.outcome || NO_ARM_YET.includes(id)));
+    if (!hasSpec) missing.push(id);
+  }
+  assert.deepEqual(missing, []);
+});
+
+test('reclassifications: safety, infrastructure, window_check split', () => {
+  for (const id of ['artifact_watch', 'ladder_check', 'resource_gate', 'routine_pins', 'self_update', 'window_check']) {
+    const e = entryById(id);
+    assert.equal(e.class, 'safety', id);
+    assert.equal(e.saving, null, id);
+    assert.equal(e.holdout, undefined, `${id} carries no holdout`);
+    assert.ok(BENEFIT_FILTER_KEYS.includes(e.benefit.source.where), id);
+  }
+  assert.equal(entryById('routine_pins').benefit.source.file, 'telemetry/denials.jsonl');
+  for (const id of ['daily_ops', 'memory_vault', 'telemetry']) assert.equal(entryById(id).infrastructure, true, id);
+  assert.deepEqual(entryById('window_check').hooks, ['window-check.mjs']);
+  assert.deepEqual(entryById('window_check').options, ['window_check']);
+  assert.ok(!entryById('status_checks').hooks.includes('window-check.mjs'));
+});
+
+test('estimator ids are the feature ids; proposed marks are as decided', () => {
+  for (const id of ['keep_warm', 'coordinator_gate', 'pr_wait', 'namegate', 'api_budget', 'read_cap', 'project_tier']) {
+    assert.equal(entryById(id).saving.method, 'estimator');
+    assert.equal(entryById(id).saving.estimator, id);
+  }
+  const marks = Object.fromEntries(REGISTRY.filter((e) => e.proposed).map((e) => [e.id, e.proposed]));
+  assert.deepEqual(marks, { memory_budget: 'deprecate', runaway: 'merge:plan_allowance', resume_guard: 'deprecate', compact_floor: 'deprecate', capacity_probe: 'merge:resource_gate',
+    scout_surface: 'merge:session_signals', mcp_failure: 'deprecate', status_checks: 'deprecate' });
+});
+
+test('every holdout differs from its option default; the holdout set is as declared', () => {
+  const decl = new Map(declaredOptions().map((o) => [o.key, o.default]));
+  // self_review_parity is declared by another leg; assume its default (true) until it lands.
+  for (const id of PENDING_OPTIONS) if (!decl.has(id)) decl.set(id, true);
+  assert.deepEqual(registryProblems(REGISTRY, { defaults: decl }), []);
+  const held = REGISTRY.filter((e) => e.holdout).map((e) => e.id).sort();
+  for (const id of held) assert.ok(decl.has(id), `${id}: the held-out option must exist in the manifest`);
+  for (const id of ['checkpoint', 'git_brief', 'knowledge_capture', 'knowledge_check', 'poll_guard', 'question_dialog', 'redo_alert', 'self_review_parity', 'struggle_detector']) {
+    assert.ok(held.includes(id), `${id} has a holdout`);
+    assert.ok(entryById(id).holdout.outcome, `${id} has an outcome`);
+  }
+  for (const id of NO_ARM_YET) assert.equal(entryById(id).holdout, undefined, id);
+  assert.deepEqual(entryById('self_review_parity').holdout, { mode: 'off', outcome: { counter: 'review_fix', unitsPer: 1 } });
+});
+
+test('exported constants', () => {
+  assert.deepEqual(BENEFIT_FILTER_KEYS, ['artifact_watch_repaired', 'ladder_caught', 'resource_gate_serialized', 'routine_pin_denied', 'self_update_recovered', 'window_check_resolved']);
+  assert.deepEqual(OUTCOME_NAMES, ['git_state_calls', 'noop_wakes', 'post_compact_rereads', 'memory_file_reads', 'dialog_queue_minutes', 'review_fix', 'redo_followons', 'corrections']);
+});
+
+// ---- validation failing cases -------------------------------------------------------------------------------
+const tok = (extra) => ({ id: 'a', class: 'token', options: [], hooks: [], guards: [], cost: 'inject', saving: { metric: 'x', method: 'none' }, benefit: null, ...extra });
+const saf = (extra) => ({ id: 's', class: 'safety', options: [], hooks: [], guards: [], cost: 'deny', saving: null, benefit: { metric: 'b', method: 'observed' }, ...extra });
+const problems = (reg, o) => registryProblems(reg, o).join('\n');
+
+test('validation: benefit.source shape and filter key', () => {
+  const ok = { metric: 'b', method: 'observed', source: { file: 'telemetry/x.jsonl', where: 'ladder_caught' } };
+  assert.deepEqual(registryProblems([saf({ benefit: ok })]), []);
+  assert.match(problems([saf({ benefit: { ...ok, source: { file: 'telemetry/x.jsonl', where: 'nope' } } })]), /not a filter key/);
+  assert.match(problems([saf({ benefit: { ...ok, source: { file: 'x.jsonl', where: 'ladder_caught' } } })]), /benefit\.source must be/);
+  assert.match(problems([saf({ benefit: { ...ok, source: { file: '/etc/telemetry/x.jsonl', where: 'ladder_caught' } } })]), /benefit\.source must be/);
+  assert.match(problems([saf({ benefit: { ...ok, source: 'telemetry/x.jsonl' } })]), /benefit\.source must be/);
+  assert.match(problems([saf({ benefit: { ...ok, source: { file: 'telemetry/x.jsonl' } } })]), /benefit\.source must be/);
+});
+
+test('validation: holdout outcome counter and unitsPer', () => {
+  const h = (outcome) => tok({ holdout: { mode: 'off', outcome } });
+  assert.deepEqual(registryProblems([h({ counter: 'noop_wakes', unitsPer: 0.13 })]), []);
+  assert.match(problems([h({ counter: 'bogus', unitsPer: 1 })]), /not in OUTCOME_NAMES/);
+  assert.match(problems([h({ counter: 'noop_wakes', unitsPer: 0 })]), /unitsPer must be a positive number/);
+  assert.match(problems([h({ counter: 'noop_wakes', unitsPer: -1 })]), /unitsPer must be a positive number/);
+  assert.match(problems([h({ counter: 'noop_wakes', unitsPer: '1' })]), /unitsPer must be a positive number/);
+  assert.match(problems([h({ counter: 'noop_wakes' })]), /unitsPer must be a positive number/);
+  assert.match(problems([h(null)]), /not in OUTCOME_NAMES/);
+});
+
+test('validation: estimator id must be the feature id', () => {
+  assert.deepEqual(registryProblems([tok({ saving: { metric: 'x', method: 'estimator', estimator: 'a' } })]), []);
+  assert.match(problems([tok({ saving: { metric: 'x', method: 'estimator', estimator: 'other' } })]), /estimator id must equal the feature id/);
+  assert.match(problems([tok({ saving: { metric: 'x', method: 'holdout', estimator: 'a' } })]), /estimator id must equal the feature id/);
+});
+
+test('validation: proposed mark and its merge target', () => {
+  const reg = (p) => [tok({ id: 'a', proposed: p }), tok({ id: 'b' })];
+  assert.deepEqual(registryProblems(reg('deprecate')), []);
+  assert.deepEqual(registryProblems(reg('merge:b')), []);
+  assert.match(problems(reg('remove')), /proposed must be deprecate or merge/);
+  assert.match(problems(reg('merge:')), /proposed must be deprecate or merge/);
+  assert.match(problems(reg('merge:B')), /proposed must be deprecate or merge/);
+  assert.match(problems(reg('merge:missing')), /merge target missing is not another feature/);
+  assert.match(problems(reg('merge:a')), /merge target a is not another feature/);
+  assert.match(problems(reg(true)), /proposed must be deprecate or merge/);
+});
+
+test('validation: a safety entry carries no holdout', () => {
+  assert.match(problems([saf({ holdout: { mode: 'off' } })]), /safety entry carries no holdout/);
+});
+
+test('validation: holdout mode must differ from the option default', () => {
+  const reg = [tok({ id: 'f', holdout: { mode: 'off' } })];
+  assert.deepEqual(registryProblems(reg, { defaults: { f: true } }), []);
+  assert.match(problems(reg, { defaults: { f: false } }), /equals the option default/);
+  assert.match(problems(reg, { defaults: new Map([['f', 'off']]) }), /equals the option default/);
+  const step = [tok({ id: 'f', holdout: { mode: 'step' } })];
+  assert.deepEqual(registryProblems(step, { defaults: { f: 'block' } }), []);
+  assert.deepEqual(registryProblems(step, { defaults: { f: 'warn' } }), []);
+  assert.match(problems(step, { defaults: { f: 'off' } }), /equals the option default/);
 });
 
 test('a registry that breaks the rules is reported', () => {

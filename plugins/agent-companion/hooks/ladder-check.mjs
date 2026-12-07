@@ -47,7 +47,7 @@ import { join, dirname, resolve } from 'node:path';
 import {
   readStdin, opt, passthrough, sessionIsSubagent, claudeDir, modelTiers, ladderVariants,
   readInstalledPlugins, pluginEntries, effectiveEntry, pathUnder, versionBelow, copySource,
-  noteProcessLoad, noteProcessEnd, LOAD_SETTLE_MS,
+  noteProcessLoad, noteProcessEnd, LOAD_SETTLE_MS, appendLog,
 } from './lib/context.mjs';
 
 // The recovery for a stale loaded copy, operator-confirmed on this machine
@@ -242,6 +242,14 @@ try {
   const ladder = checkLadderFiles(root, p);
   let stale = null;
   try { stale = pj ? checkStaleCopy(root, pj, p, nowMs, load) : null; } catch { stale = null; }
+
+  // One telemetry row per ladder check (ledger: broken or stale ladders caught). Never changes the output.
+  try {
+    const kind = !ladder.ok
+      ? (ladder.problems.every((x) => /is missing/.test(x)) ? 'missing' : 'broken')
+      : (stale ? 'stale-copy' : 'none');
+    appendLog('ladder-check.jsonl', { at: new Date().toISOString(), session_id: String(p.session_id ?? ''), kind, told: kind !== 'none' });
+  } catch { /* telemetry never changes the hook */ }
 
   if (ladder.ok && !stale) passthrough(); // both clean: say nothing
 

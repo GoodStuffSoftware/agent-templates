@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, readdirSync, utimesSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { makeFixture, runHook, PLUGIN_ROOT } from './helpers.mjs';
+import { makeFixture, runHook, readJsonl, PLUGIN_ROOT } from './helpers.mjs';
 import { knowledgePath } from '../hooks/lib/knowledge-store.mjs';
 import { NOTE_CAP } from '../hooks/lib/session-delta.mjs';
 
@@ -63,6 +63,12 @@ test('new memory line, new CLAUDE.md line: delivered once, then silent', () => {
     assert.ok(!n.includes('project line one'));
     assert.ok(n.length <= NOTE_CAP);
     assert.equal(runHook(HOOK, s.payload, { args: DIFF }).stdout.trim(), '');
+    const rows = readJsonl(join(fx.stateDir, 'telemetry', 'session-signals.jsonl'));
+    assert.equal(rows.length, 1, 'one row per injected catch-up, none for the silent run');
+    assert.equal(rows[0].session_id, 'sess-1');
+    assert.equal(rows[0].kind, 'catchup');
+    assert.equal(rows[0].chars, n.length);
+    assert.ok(rows[0].items >= 1 && typeof rows[0].at === 'string');
   } finally { fx.cleanup(); }
 });
 

@@ -11,7 +11,7 @@
 
 import { readFileSync, appendFileSync, mkdirSync, writeFileSync, renameSync, unlinkSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { stateDir } from './context.mjs';
+import { stateDir, appendLog as appendTelemetry, telemetryDir, tailRecords } from './context.mjs';
 import { codeSessionsDir, recordFiles } from './coordinator-gate.mjs';
 
 export const LIST_CALL = '{"action":"watch"}';
@@ -158,6 +158,31 @@ function appendLog(sid, fresh, { now, source, simulated }) {
   } catch { /* evidence trail is best effort */ }
 }
 
+// Follow-up telemetry (telemetry/artifact-watch.jsonl): a listing that shows a (session, url) which already has an alert row
+// writes {at, session_id, url, alert_at, relisted_at, connected}. Called BEFORE this call's own alert is appended, so
+// "prior" means an earlier call. A repeat of the same connected value for the same alert is not written again. Never throws.
+function followUpRows(sid, obs, now) {
+  try {
+    if (!existsSync(ALERTS_LOG())) return;
+    const alerts = {};
+    for (const line of readFileSync(ALERTS_LOG(), 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      let r; try { r = JSON.parse(line); } catch { continue; }
+      if (r && r.session === sid && typeof r.url === 'string' && !r.simulated) alerts[r.url] = r.ts;
+    }
+    if (!Object.keys(alerts).length) return;
+    const prev = tailRecords(join(telemetryDir(), 'artifact-watch.jsonl'), { bytes: 131072 }).filter((r) => r && r.session_id === sid);
+    for (const o of obs) {
+      if (o.status === 'unknown' || !alerts[o.url]) continue;
+      const connected = o.status === 'ok';
+      const last = prev.filter((r) => r.url === o.url && r.alert_at === alerts[o.url]).pop();
+      if (last && last.connected === connected) continue;
+      const at = new Date(now).toISOString();
+      appendTelemetry('artifact-watch.jsonl', { at, session_id: sid, url: o.url, alert_at: alerts[o.url], relisted_at: at, connected });
+    }
+  } catch { /* telemetry never changes the hook */ }
+}
+
 // --- session metadata (title, published artifacts): cached index, hard-capped ----------------------------------------------
 
 function buildIndex(root) {
@@ -234,6 +259,7 @@ export function planPostToolUse(p, { now = Date.now() } = {}) {
     const commit = () => {
       try {
         if (st.ok) writeSessionState(sid, next); // corrupt existing file: leave it untouched
+        if (p.tool_name === 'ArtifactComments' && !p.simulated) followUpRows(sid, obs, now); // before this call's own alert is appended
         if (fresh.length) appendLog(sid, fresh, { now, source: 'hook', simulated: !!p.simulated });
       } catch { /* soft */ }
     };
