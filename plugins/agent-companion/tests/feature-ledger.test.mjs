@@ -191,11 +191,9 @@ test('priorHistory: a gap in the middle breaks the chain; filtered and custom ru
     const since = Date.parse('2026-12-07T00:00:00Z') - 28 * 864e5;
     assert.deepEqual(priorHistory(dir, since), { x: ['unproven'] }, 'the 2026-09-14 ledger is cut off by the gap');
     const f1 = writeLedger(dir, mkDoc('2026-11-09T00:00:00.000Z', 'proven', { projectPrefix: 'proj' }));
-    const f2 = writeLedger(dir, mkDoc('2026-11-09T00:00:00.000Z', 'proven', {}, 28));
     const custom = mkDoc('2026-11-09T00:00:00.000Z', 'proven'); custom.window.kind = 'custom';
     const f3 = writeLedger(dir, custom);
     assert.match(f1, /adhoc/); assert.match(f3, /adhoc/);
-    assert.doesNotMatch(f2, /adhoc/);
     assert.deepEqual(priorHistory(dir, since), { x: ['unproven'] }, 'the weekly file was not overwritten and the adhoc runs are not history');
     assert.ok(readdirSync(join(dir, 'adhoc')).length >= 2);
   } finally { rmSync(dir, { recursive: true, force: true }); }

@@ -20,7 +20,7 @@ const mkScan = (sessions) => ({
 });
 const ctxRow = (sid, kind) => ({ _t: T0 + 1000, at: '2026-11-24T00:00:00Z', session_id: sid, agent_id: `a-${sid}`, kind, phase: 'mid-run', tokens: 110000, threshold: 110000 });
 
-test('context handoffs count as a benefit per notice and per session; compactions do not', () => {
+test('context handoffs are counted as activity per notice and per session; compactions do not', () => {
   const scan = mkScan([['s1', 'projA', 50, 50], ['s2', 'projA', 50, 50]]);
   const telemetry = { denials: [], bashTail: [], readDedupe: [], holdout: [],
     subagentContext: [ctxRow('s1', 'size'), ctxRow('s1', 'size'), ctxRow('s2', 'size'), ctxRow('s2', 'compaction')] };
@@ -28,7 +28,8 @@ test('context handoffs count as a benefit per notice and per session; compaction
   const f = l.features.find((x) => x.id === 'subagent_handoff_limits');
   assert.equal(f.benefit.count, 3);
   assert.equal(f.benefit.handoff_sessions, 2);
-  assert.equal(f.status, 'proven');
+  assert.equal(f.benefit.activity, true);
+  assert.equal(f.status, 'unproven', 'own notices are activity, never a benefit, for a token feature');
   const none = buildLedger({ scan, telemetry: { denials: [], bashTail: [], readDedupe: [], holdout: [] }, since: T0, until: T1 });
   assert.equal(none.features.find((x) => x.id === 'subagent_handoff_limits').benefit.count, 0);
 });
