@@ -557,6 +557,19 @@ Appended by `scripts/memory-search.mjs` after each search (not by the spawn-time
 | `duration_ms` | number | wall time of the search |
 | `session_id` | string | absent | `CLAUDE_CODE_SESSION_ID` from the Bash tool environment, when set |
 
+### `code-graph.jsonl` — the opt-in code graph (0.32.0)
+
+Written only while option `code_graph` is on for a repo; nothing is written while it is off. Rows come from `scripts/code-graph.mjs` (status, build, update, query and the background worker) and from the SessionStart and PreToolUse hooks (session-start notes and nudges). A write failure is silent and never changes behaviour. Read with `node scripts/code-graph.mjs stats [--since 7d]`. Every row has `ts` (ISO 8601), `action` and `repo` (the graph key: the folder name plus a short hash of the root path); `session` is the Claude Code session id when known. Rows are told apart by `action`.
+
+| `action` | other fields | meaning |
+|---|---|---|
+| `status`, `build`, `update`, `query` | `durationMs`, `outcome` (`ok`, `failed`, `locked`, `no-bin`, `no-graph`, `exit-N`) | one run of the script by hand, by the worker, or a query; `durationMs` is the wall time |
+| `build`, `update` with `outcome: "started"` | `durationMs: 0`, `background: true` | a hook or the CLI started a detached, hidden run; the run's own row follows when it ends |
+| `nudge` | `outcome: "shown"`, `session`, `agent` (`""` for the lead, else the subagent id), `tool`, `term`, `n` | a PreToolUse context line was added; `tool` is the tool that triggered it, `term` the search term the line suggested, `n` the count so far for that agent in the session |
+| `session-start` | `outcome` (`ready`, `building`, `refreshing`, `backoff`, `no-bin`, `kick-failed`), `session`, `stale` (boolean), `reason` (`""`, `no-graph`, `head-moved`, `age`), `kicked` (`build`, `update` or null) | the lead's SessionStart line and what the hook did about a missing or stale graph; `backoff` rows print no line |
+
+`stats` also reads the session transcripts (the lead's `<session>.jsonl` and `<session>/subagents/agent-<id>.jsonl`) for the **follow-up rate**: the share of nudges followed by a code-graph query from the same agent within its next 5 tool calls. The 5 is a starting guess. The per-agent nudge counters and the refresh markers are state files under `state/`, not telemetry.
+
 ### `bash-tail.jsonl` — the Bash output tail
 
 Three kinds of row, told apart by `event`. Read with `node scripts/bash-tail-report.mjs`.
