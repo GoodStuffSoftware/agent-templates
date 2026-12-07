@@ -13,7 +13,7 @@ import { readGrants } from './resource-rules.mjs';
 import { CPT, W_RATE, R_RATE, RESIDENCY, MULT, family, median, keptOutUnits, tokenUnits } from './feature-ledger-units.mjs';
 import { newExtraState, scanExtra, extraWantsLine, mergeExtra, savingEventsExtra as savingEventsExtraA } from './feature-ledger-estimators.mjs';
 import { savingEventsExtra as savingEventsExtraB, BENEFIT_FILTERS, apiBudgetDollars, projectTierGuardrail } from './feature-ledger-estimators-telemetry.mjs';
-import { outcomeCounters, finalizeOutcomes } from './feature-ledger-outcomes.mjs';
+import { outcomeCounters, finalizeOutcomes, OUTCOME_COUNTERS } from './feature-ledger-outcomes.mjs';
 
 export const LEDGER_VERSION = 2; // 2: apiBudget / projectTierGuardrail top-level, more cost markers (an older ledger never chains into this one's history)
 export const MIN_EVENTS = 10; // fewer events than this: too little data
@@ -175,12 +175,37 @@ export function injectionUnits(calls, from, seg, chars) {
 const firstAfter = (calls, seq) => { let lo = 0; let hi = calls.length; while (lo < hi) { const m = (lo + hi) >> 1; if (calls[m].seq > seq) hi = m; else lo = m + 1; } return lo; };
 
 // Bump when scanOne's output changes: every cached transcript result is then rescanned.
-export const SCAN_VERSION = 3; // 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
+export const SCAN_VERSION = 4; // 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
 
 // Operator-correction proxy: a real user turn (main transcript only) that opens with a refusal, a reversal or a rebuke.
 const CORRECTION_RE = /^\s*(no[,.!:;\s]|no$|nope\b|stop\b|wrong\b|that'?s (not|wrong)\b|don'?t\b|do not\b|i said\b|i told you\b|why (did|are|would) you\b|undo\b|revert (that|it)\b)/i;
 const userTextOf = (j) => { const c = j.message?.content; if (typeof c === 'string') return c; if (Array.isArray(c)) return c.filter((p) => p.type === 'text').map((p) => p.text || '').join(' '); return ''; };
 const tsOfLine = (line) => { const m = line.match(/"timestamp":"([^"]+)"/); return m ? Date.parse(m[1]) : 0; };
+
+// Outcome counters are stateful over a whole file, so they cannot be cut by window afterwards. Instead each line's change in the live
+// counters is recorded as a timestamped event [ts, counter, dCount, dUnits]; mergeFile keeps the events inside the window.
+// Returns the timestamp of the last line that changed a counter (the fallback for the final open wake window).
+function foldOutcomeEvents(counters, prev, ev, line, last) {
+  let ts = null;
+  for (const k of Object.keys(counters)) {
+    const c = counters[k]; const p = prev[k] || (prev[k] = { count: 0, units: 0 });
+    const dc = c.count - p.count; const du = c.units - p.units;
+    if (dc === 0 && du === 0) continue;
+    if (ts == null) ts = tsOfLine(line) || last;
+    ev.push([ts, k, dc, du]); p.count = c.count; p.units = c.units;
+  }
+  return ts == null ? last : ts;
+}
+// The open wake window closes on finalize: its counts are the difference to what the lines already folded.
+function closeOutcomeEvents(ost, prev, ev, ts) {
+  const fin = finalizeOutcomes(ost);
+  for (const [k, c] of Object.entries(fin)) {
+    const p = prev[k] || { count: 0, units: 0 };
+    const dc = c.count - p.count; const du = c.units - p.units;
+    if (Math.abs(dc) > 1e-9 || Math.abs(du) > 1e-9) ev.push([ts, k, dc, du]);
+  }
+  return ev;
+}
 
 // One transcript -> a window-independent, JSON-safe record (cacheable). Window filters and cross-file uuid dedupe happen in mergeFile.
 async function scanOne(f, root) {
@@ -194,12 +219,13 @@ async function scanOne(f, root) {
   const calls = []; const seen = new Map(); const injs = []; const hookAll = []; const agentInputs = new Map(); const rawAtts = [];
   const corr = []; const partial = []; const partialSeen = new Set(); const denyRaw = [];
   let seq = 0; let seg = 0;
-  const xst = newExtraState({ sid, proj, sub }); const ost = {};
+  const xst = newExtraState({ sid, proj, sub }); const ost = {}; const oEv = []; const oPrev = {}; let oLast = 0;
   const rl = createInterface({ input: createReadStream(f), crlfDelay: Infinity });
   for await (const line of rl) {
     seq++;
     if (!line.startsWith('{"')) continue;
     outcomeCounters(line, ost); // never throws; prefilters on its own
+    if (ost.o) oLast = foldOutcomeEvents(ost.o.counters, oPrev, oEv, line, oLast);
     if (extraWantsLine(line)) { try { scanExtra(JSON.parse(line), xst); } catch { /* a malformed line is skipped */ } }
     if (line.includes('"type":"assistant"')) {
       let model; let id;
@@ -274,7 +300,7 @@ async function scanOne(f, root) {
   for (let i = 0; i < calls.length && calls[i].seg === 0; i++) { if (first == null) first = calls[i].mult; rm += calls[i].mult; }
   const coef = first == null ? 0 : (W_RATE * first + R_RATE * rm) / CPT / 1e6;
   return {
-    proj, sub, sid, tu: sub && meta?.toolUseId ? meta.toolUseId : null, coef, extra: xst, outcomes: finalizeOutcomes(ost),
+    proj, sub, sid, tu: sub && meta?.toolUseId ? meta.toolUseId : null, coef, extra: xst, outcomeEv: closeOutcomeEvents(ost, oPrev, oEv, oLast || (calls.length ? calls[calls.length - 1].ts : 0)),
     calls: calls.map((c) => [c.ts, c.u]), atts, corr, partial,
     denies: denyRaw.map((d) => ({ ts: d.ts, nextU: d.nextIdx < calls.length ? calls[d.nextIdx].u : null })),
   };
@@ -306,8 +332,9 @@ function mergeFile(rec, since, until, ctx) {
   for (const [ts, u] of mine) { fileU += u; if (ts < sess.start) sess.start = ts; if (rec.sub) { sess.subUnits += u; sess.subCalls++; } else { sess.mainUnits += u; sess.mainCalls++; } }
   if (rec.sub) { sess.subFiles++; ctx.subFileUnits.push(fileU); }
   if (rec.extra) ctx.extraStates.push(rec.extra);
-  // outcome counters are per transcript file, not window-filtered (the file was scanned because it overlaps the window); a session sums its files
-  for (const [k, v] of Object.entries(rec.outcomes || {})) { const o = sess.outcomes[k] || (sess.outcomes[k] = { count: 0, units: 0 }); o.count += v.count || 0; o.units += v.units || 0; }
+  // outcome counters: the events whose line timestamp is inside the window; a session sums its files
+  for (const k of OUTCOME_COUNTERS) if (!sess.outcomes[k]) sess.outcomes[k] = { count: 0, units: 0 };
+  for (const [ts, k, dc, du] of rec.outcomeEv || []) { if (!inWin(ts)) continue; const o = sess.outcomes[k] || (sess.outcomes[k] = { count: 0, units: 0 }); o.count += dc || 0; o.units += du || 0; }
   sess.corrections += rec.corr.filter(inWin).length;
   sess.partials += rec.partial.filter(inWin).length;
   for (const d of rec.denies) if (inWin(d.ts)) { sess.denies++; ctx.denyRows.push({ sid: rec.sid, ts: d.ts, nextU: d.nextU }); }

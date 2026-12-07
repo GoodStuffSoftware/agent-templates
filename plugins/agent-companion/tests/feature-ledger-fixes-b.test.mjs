@@ -2,8 +2,11 @@
 // history tolerance, per-line hook attribution. Synthetic fixtures only.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import './helpers.mjs';
-import { holdoutEstimates, buildLedger } from '../scripts/lib/feature-ledger-lib.mjs';
+import { holdoutEstimates, buildLedger, scanTranscripts } from '../scripts/lib/feature-ledger-lib.mjs';
 import { REGISTRY } from '../scripts/lib/feature-registry.mjs';
 
 const H0 = Date.parse('2026-11-30T00:00:00Z');
@@ -36,6 +39,23 @@ test('finding 3: API review rows stay out of the review denominator', () => {
   const of = (l) => l.features.find((f) => f.id === 'self_review_parity').holdout.outcome;
   assert.equal(of(sub).control_n, 3);
   assert.equal(of(api).control_n, 0, 'API review rows are not in the denominator');
+});
+
+test('finding 7: outcome counters are cut by the line timestamp, not summed per file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ledger-fixb-'));
+  try {
+    const root = join(dir, 'projects'); mkdirSync(join(root, 'projA'), { recursive: true });
+    const probe = (n, ts) => [
+      { type: 'assistant', timestamp: ts, message: { id: `m${n}`, model: 'claude-sonnet-5-5', usage: { input_tokens: 1, output_tokens: 1 }, content: [{ type: 'tool_use', id: `tu${n}`, name: 'Bash', input: { command: 'git status --short' } }] } },
+      { type: 'user', timestamp: ts, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `tu${n}`, content: 'clean' }] } },
+    ];
+    const lines = [...probe(1, '2026-11-01T10:00:00.000Z'), ...probe(2, '2026-11-02T10:00:00.000Z'), ...probe(3, '2026-11-20T10:00:00.000Z')];
+    writeFileSync(join(root, 'projA', 'sess1.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+    const count = async (since, until) => (await scanTranscripts({ root, since: Date.parse(since), until: Date.parse(until) })).sessions.get('sess1')?.outcomes?.git_state_calls?.count || 0;
+    assert.equal(await count('2026-10-01T00:00:00Z', '2026-12-01T00:00:00Z'), 3);
+    assert.equal(await count('2026-11-10T00:00:00Z', '2026-12-01T00:00:00Z'), 1, 'only the probe inside the window');
+    assert.equal(await count('2026-10-01T00:00:00Z', '2026-11-10T00:00:00Z'), 2);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('finding 6: a corrections outcome (placeholder unitsPer) is report-only; status falls back to the usage driver', () => {
