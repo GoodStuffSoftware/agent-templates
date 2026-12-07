@@ -417,7 +417,7 @@ test('planRun goes through the resource queue when present, direct when opted ou
   const s = setup();
   try {
     withEnv(s, () => {
-      const q = cg.planRun(s.bin, ['update', 'x'], { ...process.env, RESOURCE_QUEUE: '1' });
+      const q = cg.planRun(s.bin, ['update', 'x'], { ...process.env, RESOURCE_QUEUE: '1', CI_LOCAL_LOCK: '1' });
       assert.equal(q.queued, true);
       assert.match(q.args[0], /resource-queue\.mjs$/);
       assert.deepEqual(q.args.slice(1, 4), ['run', '--resource', 'box:4']);
