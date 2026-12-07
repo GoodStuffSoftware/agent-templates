@@ -2,9 +2,12 @@
 // sensitivity, ladder_check one-row-per-problem.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import './isolate.mjs';
+import { mkdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeFixture, runHook, readJsonl } from './helpers.mjs';
+import { CHECKS } from '../scripts/checks.mjs';
 
 // --- 1. self_review_parity acts only on an injected protocol ---------------------------------
 
@@ -106,4 +109,33 @@ test('window_check: a Write that hides every spawn resolves; one that still hold
     assert.equal(rows().length, 2);
     assert.equal(rows()[1].resolved, true);
   } finally { fx.cleanup(); }
+});
+
+// --- 5. memory-index: a "(name.md)" link is case-sensitive, [[name]] stays case-insensitive ----------
+
+test('memory-index: a link whose case differs from the file is BROKEN and the file an orphan; [[name]] still matches any case', () => {
+  const check = CHECKS.find((c) => c.id === 'memory-index');
+  const dir = mkdtempSync(join(tmpdir(), 'ac-memidx-case-'));
+  try {
+    writeFileSync(join(dir, 'MEMORY.md'), '- [x](Foo.md) - wrong case\n- [y](bar.md) - right case\n- see [[Baz]]\n');
+    for (const f of ['foo.md', 'bar.md', 'baz.md']) writeFileSync(join(dir, f), 'n\n');
+    const r = check.run({ memoryDir: dir });
+    assert.equal(r.status, 'fail');
+    assert.deepEqual(r.data.broken, ['Foo.md']);
+    assert.deepEqual(r.data.ruleOrphans, ['foo.md']);
+    assert.ok(r.findings.some((f) => /BROKEN LINK: Foo\.md .*the file on disk is foo\.md, the case differs/.test(f)), r.findings.join('\n'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('memory-index: an exact-case link in a sub-index is reached; a wrong-case one there is BROKEN', () => {
+  const check = CHECKS.find((c) => c.id === 'memory-index');
+  const dir = mkdtempSync(join(tmpdir(), 'ac-memidx-case-'));
+  try {
+    writeFileSync(join(dir, 'MEMORY.md'), '- [t](index_topics.md)\n');
+    writeFileSync(join(dir, 'index_topics.md'), '- [a](a.md)\n- [b](B.md)\n');
+    for (const f of ['a.md', 'b.md']) writeFileSync(join(dir, f), 'n\n');
+    const r = check.run({ memoryDir: dir });
+    assert.deepEqual(r.data.broken, ['B.md']);
+    assert.deepEqual(r.data.ruleOrphans, ['b.md']);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
