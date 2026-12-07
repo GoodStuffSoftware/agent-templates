@@ -1,6 +1,6 @@
 // Advisory notes for a lead session: live sessions (F9), peer-message warning
 // (F10), overdue worker (F14), shared resources line (resource queue), keep-warm (lib/keep-warm.mjs), long-run line (longRunNotices). Logic in lib/advisory-b.mjs. Never blocks, adds
-// no tokens unless a note fires, starts no child process, fails open.
+// no tokens unless a note fires, starts no child process (except the detached, hidden code-graph kick when that opt-in option is on), fails open.
 //   --event session-start   F9 (SessionStart)
 //   --event user-prompt     F9 when the set changed, F14 (UserPromptSubmit)
 //   --event tick            F14 (PostToolUse, any tool)
@@ -91,8 +91,8 @@ try {
     if (EVENT !== 'session-start' && wantF14) {
       try { parts.push(...overdueNotices(p, { minutes: opt('overdue_worker_minutes', OVERDUE_DEFAULT_MINUTES) })); } catch { /* advisory */ }
     }
-    // Code graph (opt-in, lib/code-graph-nudge.mjs): lead session start only; off costs one option read.
-    if (EVENT === 'session-start' && !callerIsSubagent(p)) {
+    // Code graph (opt-in, lib/code-graph-nudge.mjs): lead session start only; off costs one option read and no import.
+    if (EVENT === 'session-start' && String(opt('code_graph', 'off')).trim().toLowerCase() === 'nudge' && !callerIsSubagent(p)) {
       try {
         const { codeGraphSessionStart } = await import('./lib/code-graph-nudge.mjs');
         const cgLine = await codeGraphSessionStart(p);

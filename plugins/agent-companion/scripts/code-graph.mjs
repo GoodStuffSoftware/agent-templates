@@ -28,7 +28,7 @@ import { createHash } from 'node:crypto';
 import { setPriority, constants as osConstants } from 'node:os';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { opt, stateDir, telemetryDir, stateRootPath, homeRoot } from '../hooks/lib/context.mjs';
+import { opt, appendLog, stateDir, telemetryDir, stateRootPath, homeRoot } from '../hooks/lib/context.mjs';
 import { spawnSyncHidden } from './lib/proc.mjs';
 import { isMain } from './lib/is-main.mjs';
 import { parseSince, pct, readLogRows, sessionTranscripts, toolUses } from './lib/stats-helpers.mjs';
@@ -179,7 +179,7 @@ export function graphInfo(cwd, now = Date.now()) {
     let hasGraph = false;
     try { hasGraph = !!st.builtAt && statSync(paths.graph).isFile(); } catch { /* none */ }
     const head = readHead(id.root);
-    const ageMin = hasGraph ? Math.round((now - st.builtAt) / 60000) : null;
+    const ageMin = hasGraph ? Math.round((now - st.builtAt) / (60 * 1000)) : null;
     let reason = '';
     if (!hasGraph) reason = 'no-graph';
     else if (head && st.builtHead !== head) reason = 'head-moved';
@@ -211,7 +211,8 @@ export function logRun(row) {
   try {
     const r = { ts: new Date().toISOString(), ...row };
     if (!r.session && process.env.CLAUDE_CODE_SESSION_ID) r.session = process.env.CLAUDE_CODE_SESSION_ID;
-    appendFileSync(join(telemetryDir(), 'code-graph.jsonl'), `${JSON.stringify(r)}\n`);
+    if (r.session && !r.session_id) r.session_id = r.session;
+    appendLog('code-graph.jsonl', r);
   } catch { /* fail open */ }
 }
 
@@ -271,7 +272,7 @@ function graphifyEnv(paths) {
 function binVersion(bin) {
   try {
     const c = commandFor(bin, ['--version']);
-    const r = spawnSyncHidden(c.file, c.args, { encoding: 'utf8', timeout: 15000, shell: c.shell });
+    const r = spawnSyncHidden(c.file, c.args, { encoding: 'utf8', timeout: 15 * 1000, shell: c.shell });
     const m = /(\d+\.\d+\.\d+)/.exec(`${r.stdout || ''} ${r.stderr || ''}`);
     return m ? m[1] : '';
   } catch { return ''; }
@@ -444,7 +445,7 @@ export function runQuery(question, cwd, budget = DEFAULT_QUERY_BUDGET) {
   if (!info.hasGraph) return fin('no-graph', 'code-graph: no graph built yet; run: node code-graph.mjs update --background');
   const paths = graphPaths(info.key);
   const c = commandFor(bin.path, ['query', question, '--budget', String(budget), '--graph', paths.graph]);
-  const r = spawnSyncHidden(c.file, c.args, { env: graphifyEnv(paths), encoding: 'utf8', timeout: 60000, maxBuffer: 16 * 1024 * 1024, shell: c.shell, cwd: info.root });
+  const r = spawnSyncHidden(c.file, c.args, { env: graphifyEnv(paths), encoding: 'utf8', timeout: 60 * 1000, maxBuffer: 16 * 1024 * 1024, shell: c.shell, cwd: info.root });
   if (r.error) return fin('failed', `code-graph: query failed (${String(r.error.message || r.error).slice(0, 120)})`);
   const text = `${r.stdout || ''}${r.status === 0 || !r.stderr ? '' : r.stderr}`.trim();
   return fin(r.status === 0 ? 'ok' : `exit-${r.status}`, capOutput(text || 'code-graph: no output', budget));
@@ -495,7 +496,7 @@ export function followUps(nudges) {
     if (!calls.has(file.file)) calls.set(file.file, toolUses(file.file));
     const list = calls.get(file.file);
     let at = -1;
-    for (let i = 0; i < list.length; i++) if (list[i].t <= r._t + 2000) at = i; else break;
+    for (let i = 0; i < list.length; i++) if (list[i].t <= r._t + 2 * 1000) at = i; else break;
     eligible++;
     if (list.slice(at + 1, at + 1 + FOLLOW_UP_CALLS).some((u) => /^(Bash|PowerShell)$/.test(u.name) && QUERY_CALL.test(String(u.input.command || '')))) followed++;
   }

@@ -96,7 +96,7 @@ function callsOf(toolDir) {
 }
 
 function cli(s, args, extraEnv = {}) {
-  const r = spawnSync(process.execPath, [SCRIPT, ...args], { env: { ...s.env, ...extraEnv }, cwd: s.repo, encoding: 'utf8', timeout: 60000, windowsHide: true });
+  const r = spawnSync(process.execPath, [SCRIPT, ...args], { env: { ...s.env, ...extraEnv }, cwd: s.repo, encoding: 'utf8', timeout: 60 * 1000, windowsHide: true });
   return { code: r.status, out: (r.stdout || '').trim(), err: (r.stderr || '').trim() };
 }
 
@@ -209,7 +209,7 @@ test('build and update write state outside the repo and set GRAPHIFY_OUT', () =>
     assert.equal(existsSync(info.graphPath), true);
     const st = JSON.parse(readFileSync(join(info.dir, 'state.json'), 'utf8'));
     assert.equal(st.builtHead, SHA_A);
-    assert.ok(st.builtAt > Date.now() - 60000);
+    assert.ok(st.builtAt > Date.now() - 60 * 1000);
     assert.equal(existsSync(join(info.dir, 'lock.json')), false, 'the lock is released');
     const [c1] = s.calls();
     assert.deepEqual(c1.args.slice(0, 1), ['extract']);
@@ -271,7 +271,7 @@ test('stale detection: no graph, HEAD moved, graph too old, fresh', () => {
       assert.equal(moved.reason, 'head-moved');
     });
     writeFileSync(join(s.repo, '.git', 'refs', 'heads', 'main'), `${SHA_A}\n`);
-    seedGraph(s, { builtAt: Date.now() - (cg.STALE_AFTER_MIN + 1) * 60000 });
+    seedGraph(s, { builtAt: Date.now() - (cg.STALE_AFTER_MIN + 1) * 60 * 1000 });
     withEnv(s, () => {
       const old = cg.graphInfo(s.repo);
       assert.equal(old.stale, true);
@@ -323,7 +323,7 @@ test('--background starts a detached run that finishes, logs and releases the lo
     assert.match(r.out, /started in the background/);
     const info = withEnv(s, () => cg.graphInfo(s.repo));
     const stateFile = join(info.dir, 'state.json');
-    const deadline = Date.now() + 30000;
+    const deadline = Date.now() + 30 * 1000;
     while (Date.now() < deadline && !(existsSync(stateFile) && !existsSync(join(info.dir, 'lock.json')))) await new Promise((res) => setTimeout(res, 100));
     assert.equal(existsSync(stateFile), true, 'the background run wrote its state');
     assert.equal(existsSync(join(info.dir, 'lock.json')), false);

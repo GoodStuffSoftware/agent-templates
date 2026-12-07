@@ -3,7 +3,7 @@
 **Status:** Accepted for a measured trial in one project (2026-12-06)
 **Date:** 2026-12-06
 **Owner:** agent-companion plugin (`plugins/agent-companion/`)
-**Code:** `scripts/code-graph.mjs`; options `code_graph`, `code_graph_projects`, `code_graph_bin`.
+**Code:** `scripts/code-graph.mjs`, `hooks/lib/code-graph-nudge.mjs` (called from `hooks/subagent-context.mjs` and `hooks/advisory-b.mjs`); options `code_graph`, `code_graph_projects`, `code_graph_bin`, `code_graph_nudge_cap`.
 
 ## Context
 
@@ -75,8 +75,30 @@ A graph is stale when there is none, when `HEAD` differs from the commit it was 
 minutes. `HEAD` is read from the `.git` files (loose ref, packed refs, a linked worktree's own gitdir), never by running
 git. The age rule exists because uncommitted edits do not move `HEAD`; an update with no change costs 11 s and a queue
 slot, so 30 minutes keeps that cost low while a long session still gets a graph within half an hour of its edits. The
-number is a constant (`STALE_AFTER_MIN`), not an option, until the trial shows it needs tuning. Staleness only says
+number is a constant (`STALE_AFTER_MIN`; the environment variable `CODE_GRAPH_STALE_MIN` replaces it for tests only), not an option, until the trial shows it needs tuning. Staleness only says
 a refresh is due; a stale graph is still returned by `query`, with the age shown by `status`.
+
+### (f) The hooks: what runs in every session
+
+Two hook paths read this option in every session; both fail open (a thrown error adds nothing) and both are context only:
+nothing is denied and no tool input is changed.
+
+- **SessionStart, lead only** (`hooks/advisory-b.mjs`): while `code_graph` is off the module is not even imported. When on
+  and the repo is listed, one line says the graph is ready, building, or graphify was not found. A missing or stale graph
+  starts one detached, hidden background run (the only spawn on any hook path), with a 2 minute cooldown between starts
+  (`kick.json`) and a 15 minute backoff after a failed run, during which a stale graph is still announced as ready and a
+  missing one prints nothing. A resume or compact is a session start, so a graph that went stale by age during a long
+  session is refreshed at the next one; there is no mid-session refresh.
+- **PreToolUse, lead and subagents** (`hooks/subagent-context.mjs` through `hooks/lib/code-graph-nudge.mjs`): a Grep, Glob,
+  grep-like shell command (as the head of a pipeline stage) or Read of a source file gets one context line naming the query
+  command, only while a graph exists, at most `code_graph_nudge_cap` times per agent per session (default 3, a starting
+  guess to be tuned from the stats follow-up rate), never for a command that already calls `code-graph.mjs`. The per-agent
+  counter lives in a small state file, pruned after 7 days. Off, the hook returns after the option read; on but the repo
+  not listed, a search tool call loads `code-graph.mjs` and `isEnabled` says no, with no state read and no spawn.
+- **Measured** (one machine, in process, 100 samples): a shown nudge p95 about 9 ms, over the cap about 7 ms, a tool that is
+  not a search about 0.1 ms. The tests assert each stays under 30 ms.
+- A nudge is counted when the hook decides to show it; a later deny from another guard on the same call still spends that
+  slot, which slightly understates the follow-up rate. Accepted for the trial.
 
 ## Project matching
 
@@ -88,12 +110,12 @@ and documented here and in the option text. The trial project's name is set in t
 ## Consequences
 
 - Off (the default) is free: one option read, nothing else, no output, no telemetry row.
-- Telemetry: every status, build, update and query run appends a row to `telemetry/code-graph.jsonl` (`ts`, `action`,
-  `repo`, `durationMs`, `outcome`, `session`), the evidence for the trial's keep-or-drop decision.
+- Telemetry: every status, build, update and query run, every nudge and every session-start note appends a row to
+  `telemetry/code-graph.jsonl` (`ts`, `action`, `repo`, then `durationMs` and `outcome`, or the nudge fields; format in
+  `docs/TELEMETRY.md`), the evidence for the trial's keep-or-drop decision; `code-graph.mjs stats` reads it.
 - Queries print at most `--budget` tokens (budget times 2.4 characters), cutting at a line and saying how much was cut.
 - graphify has its own `hook install` and `claude install` commands that write git hooks and project settings. This plugin
   uses neither: it never edits a repo's `.git/hooks`, `CLAUDE.md` or `.claude/settings.json`.
-- Not covered here (stage 2): the hooks that nudge a session toward the graph, the README option rows, the changelog.
 
 ## Reversal
 

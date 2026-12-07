@@ -160,7 +160,7 @@ test('enabled with a graph: one session-start line, a nudge naming the term, no 
 
     // The other kinds of search, and what is not a search.
     assert.match(ctxOf(pre(s, 'Bash', { command: 'rg -n "loadConfig" src' })), /query "loadConfig"/);
-    assert.match(ctxOf(pre(s, 'Read', { file_path: join(s.repo, 'src', 'm.py') }), 'x'), /\[code-graph\]/);
+    assert.match(ctxOf(pre(s, 'Read', { file_path: join(s.repo, 'src', 'm.py') })), /\[code-graph\]/);
     assert.equal(ctxOf(pre(s, 'Edit', { file_path: 'x.py' })), '');
     assert.equal(ctxOf(pre(s, 'Bash', { command: 'npm test' })), '');
 
@@ -170,7 +170,8 @@ test('enabled with a graph: one session-start line, a nudge naming the term, no 
     assert.equal(ss1[0].outcome, 'ready');
     const nudges = rows.filter((r) => r.action === 'nudge');
     assert.equal(nudges.length, 3);
-    assert.deepEqual(nudges[0], { ts: nudges[0].ts, action: 'nudge', repo: nudges[0].repo, outcome: 'shown', session: 'sess-cgh-1', agent: '', tool: 'Grep', term: 'saveSettings', n: 1 });
+    assert.deepEqual(nudges[0], { v: nudges[0].v, ts: nudges[0].ts, session_id: 'sess-cgh-1', action: 'nudge', repo: nudges[0].repo, outcome: 'shown', session: 'sess-cgh-1', agent: '', tool: 'Grep', term: 'saveSettings', n: 1 });
+    assert.equal(typeof nudges[0].v, 'number', 'rows carry the telemetry schema version');
     assert.deepEqual(s.calls().filter((c) => c.args[0] !== '--version'), [], 'a nudge never runs the exe');
   } finally { s.fx.cleanup(); }
 });
@@ -199,7 +200,7 @@ test('the cap holds per agent: 3 for the lead, 3 more for a subagent, then silen
 test('enabled with no graph: exactly one background start across session starts, and no nudge yet', async () => {
   const s = setup();
   try {
-    const slow = { FAKE_SLEEP_MS: '2500' };
+    const slow = { FAKE_SLEEP_MS: String(2.5 * 1000) };
     const first = sessionStart(s, slow);
     const second = sessionStart(s, slow);
     assert.match(graphLines(ctxOf(first))[0], /building in the background/);
@@ -209,7 +210,7 @@ test('enabled with no graph: exactly one background start across session starts,
     assert.equal(kicks.length, 1, JSON.stringify(telemetry(s)));
     const info = withEnv(s, () => cg.graphInfo(s.repo));
     const done = join(info.dir, 'state.json');
-    const deadline = Date.now() + 30000;
+    const deadline = Date.now() + 30 * 1000;
     while (Date.now() < deadline && !(existsSync(done) && !existsSync(join(info.dir, 'lock.json')))) await new Promise((r) => setTimeout(r, 100));
     assert.equal(existsSync(done), true, 'the one background run finished');
     assert.equal(s.calls().filter((c) => c.args[0] === 'extract' || c.args[0] === 'update').length, 1, 'one build, not two');
@@ -289,7 +290,7 @@ test('every process the hook library starts is hidden (windowsHide: true)', asyn
       for (const x of mine) assert.equal(x.windowsHide, true, `${x.name} sets windowsHide`);
     });
     const info = withEnv(s, () => cg.graphInfo(s.repo));
-    const deadline = Date.now() + 30000;
+    const deadline = Date.now() + 30 * 1000;
     while (Date.now() < deadline && !(existsSync(join(info.dir, 'state.json')) && !existsSync(join(info.dir, 'lock.json')))) await new Promise((r) => setTimeout(r, 100));
   } finally { s.fx.cleanup(); }
 });
@@ -298,7 +299,7 @@ test('stats: the follow-up rate is read from the lead and the subagent transcrip
   const s = setup();
   try {
     const sid = 'sess-stats-1';
-    const T = Date.now() - 60000;
+    const T = Date.now() - 60 * 1000;
     const iso = (ms) => new Date(ms).toISOString();
     const row = (extra) => JSON.stringify({ ts: iso(T), action: 'nudge', repo: 'k', outcome: 'shown', session: sid, tool: 'Grep', term: 'x', n: 1, ...extra });
     mkdirSync(join(s.fx.stateDir, 'telemetry'), { recursive: true });
@@ -307,14 +308,14 @@ test('stats: the follow-up rate is read from the lead and the subagent transcrip
     mkdirSync(join(proj, sid, 'subagents'), { recursive: true });
     const use = (ms, name, input) => JSON.stringify({ timestamp: iso(ms), message: { content: [{ type: 'tool_use', name, input }] } });
     // Lead: the nudged Grep, then a code-graph query two calls later (followed).
-    writeFileSync(join(proj, `${sid}.jsonl`), [use(T - 100, 'Grep', { pattern: 'x' }), use(T + 3000, 'Read', { file_path: 'a.py' }),
-      use(T + 6000, 'Bash', { command: `node "${join(PLUGIN_ROOT, 'scripts', 'code-graph.mjs')}" query "x"` })].join('\n') + '\n');
+    writeFileSync(join(proj, `${sid}.jsonl`), [use(T - 100, 'Grep', { pattern: 'x' }), use(T + 3 * 1000, 'Read', { file_path: 'a.py' }),
+      use(T + 6 * 1000, 'Bash', { command: `node "${join(PLUGIN_ROOT, 'scripts', 'code-graph.mjs')}" query "x"` })].join('\n') + '\n');
     // Subagent: the nudged Grep, then eight ordinary calls (a query after the 5th is not a follow-up).
     const subCalls = [use(T - 100, 'Grep', { pattern: 'x' })];
     for (let i = 1; i <= 8; i++) subCalls.push(use(T + i * 1000, 'Read', { file_path: `f${i}.py` }));
-    subCalls.push(use(T + 12000, 'Bash', { command: 'node scripts/code-graph.mjs query "x"' }));
+    subCalls.push(use(T + 12 * 1000, 'Bash', { command: 'node scripts/code-graph.mjs query "x"' }));
     writeFileSync(join(proj, sid, 'subagents', 'agent-ag1.jsonl'), subCalls.join('\n') + '\n');
-    const r = spawnSync(process.execPath, [join(PLUGIN_ROOT, 'scripts', 'code-graph.mjs'), 'stats'], { env: { ...process.env, ...s.env }, cwd: s.repo, encoding: 'utf8', timeout: 30000, windowsHide: true });
+    const r = spawnSync(process.execPath, [join(PLUGIN_ROOT, 'scripts', 'code-graph.mjs'), 'stats'], { env: { ...process.env, ...s.env }, cwd: s.repo, encoding: 'utf8', timeout: 30 * 1000, windowsHide: true });
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /nudges\s+: 3 /);
     assert.match(r.stdout, /follow-up rate\s+: 50\.0% \(1 of 2 nudges/);
