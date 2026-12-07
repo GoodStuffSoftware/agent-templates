@@ -25,6 +25,8 @@ It was built after two observed failures:
 
 ## Features
 
+For one list of every feature that saves tokens, with its option names, default, how to turn it off and the measured effect, see [docs/TOKEN-SAVINGS.md](docs/TOKEN-SAVINGS.md).
+
 | Toggle | Does | Blocks? |
 |---|---|---|
 | `delegation_guard` | Fires when the **main thread** makes `delegation_threshold` (default 4) execution-class calls in a row (`Bash`, `PowerShell`, `Edit`, `Write`, `NotebookEdit`, `Read`, `Grep`, `Glob`) with no delegation in between; an `Agent` spawn or `SendMessage` that runs resets the count, and so does every firing. Checkpoint bookkeeping (exactly one `node` call of this plugin's own `scripts/checkpoint.mjs`, written as a literal path, with `record`, `write`, `status` or `advise` and plain arguments; no node flag, and no shell metacharacter, control or non-ASCII character anywhere in the command, path included; at most a trailing `2>&1`; a Write or Edit of `SESSION-STATE.md`) is neither counted nor blocked. `"off"` (also `"none"`, `"disabled"`); `"warn"` (default): the guard does not stop the call, and the model is told to delegate; `"block"`: the call is denied, and repeating it once runs it. The message names the next step: an `Agent` spawn of a ladder rung the routing table names, backgrounded, with a `TYPE:` line. Never counts or blocks a subagent's calls, and never blocks `Agent`, `SendMessage`, `ToolSearch`, `AskUserQuestion`, `TaskStop` or any `mcp__` tool. `delegation_guard_scope`: `"attended"` (default) leaves headless sessions (`claude -p`, SDK, woken or dispatched workers) alone; `"all"` counts them too. Legacy `true`/`false` read as `"warn"`/`"off"`. See [Delegation guard](#delegation-guard). | only in `block` |
@@ -171,6 +173,51 @@ It was built after two observed failures:
 | `code_graph_nudge_cap` | Most code-graph nudges one agent (the lead, or each subagent) gets per session (default `3`; `0` = no nudges, the session-start line stays). A starting guess, not measured on this setup; tune it from the follow-up rate in `node scripts/code-graph.mjs stats`. Labelled in [docs/DEFAULTS-ENVIRONMENT.md](docs/DEFAULTS-ENVIRONMENT.md). | no |
 | `memory_vault` | Keeps a local git history of the memory corpus in a separate repository, so a rewrite or truncation is no longer unrecoverable. Strictly read-only against the live corpus. **Off by default** — see [Memory vault](#memory-vault). | no |
 | `capacity_probe` | At session start, a one-line estimate of how many concurrent Claude Code SESSIONS this machine can carry right now (free memory / cpu count -> a concurrency budget and an idle-teammates-ok vs stop-between-rounds policy). Counts OS-level session processes (excludes the desktop app); in-process subagents/teammates share their parent session's process rather than counting separately. Read-only, cheap, wrapped so a slow or failing probe never blocks the hook. `scripts/capacity.mjs` also runs standalone (`--text`, `--per-agent-mb`, `--headroom-gb`, `--threshold`). | no |
+
+## More options
+
+Options that have no row in the Features table above. Descriptions are shortened from the option registry (`.claude-plugin/plugin.json`); `node scripts/settings.mjs list --all` shows every option with its current value.
+
+| Option | Default | Does |
+|---|---|---|
+| `telemetry_tenant` | `"default"` | Tenant key sent with uploads when a telemetry endpoint is configured. |
+| `telemetry_interval_cloud_min` | `10` | How often a cloud session ships telemetry at turn boundaries. |
+| `telemetry_interval_local_min` | `60` | How often a local session ships telemetry at turn boundaries. |
+| `ladder_check` | `true` | At session start, check that the ladder's generic worker definitions (agents/ac-*.md) are present and parse correctly, and that this session did not just load a copy OLDER than the version installed for its scope: an orphaned plugin-cache copy, or a copy... |
+| `compact_window_drift_pct` | `20` | The daily scout raises `compact_window_drift` when the cache advisor's newest FULL-read recommended auto-compact window differs from the baseline recommendation by more than this percentage. |
+| `fit_autofill_ladder` | `true` | When best-fit autofill sets a model on a general-purpose (or unnamed) spawn and the route names an effort, also rewrite the spawn to the matching ladder agent (agent-companion:ac-<model>-<effort>) so effort is pinned too, but only to a type the session has... |
+| `isolation_demotion_notice` | `true` | Records gate2_fired in the spawn telemetry row when a spawn passes both a name and isolation; shows the caller no message. |
+| `shared_tree_notice` | `true` | Tell the caller when a spawn has NEITHER a name NOR isolation: it runs in the lead's own working tree (can commit there, moving HEAD) and has no address to re-brief it later — the worst-of-both-worlds shape. |
+| `namegate` | `true` | A background spawn from the main session with no name gets an advisory that an unnamed worker cannot be addressed later. |
+| `namegate_autofill` | `true` | When namegate fires, also set a unique name (`<project>-<type>-<slug>`, sanitised to [A-Za-z0-9._-]) via updatedInput instead of only advising. |
+| `memory_brief` | `false` | Master switch for a spawn-time memory line in a subagent brief; the behaviour is chosen by memory_brief_mode, and memory_search must also be on. |
+| `memory_brief_mode` | `"nudge"` | Which spawn-time memory behaviour runs when memory_brief is on. "nudge" (default): threshold-free and relevance-blind — appends one short line saying a searchable memory corpus exists, how many files this project has, how many other projects have one, and... |
+| `memory_brief_max_hits` | `3` | How many memory pointers to append to a spawn brief at most. |
+| `memory_brief_min_score` | `25` | In "pointers" mode, the raw BM25 score the top hit must clear before any memory pointer is added; nudge mode ignores it. |
+| `memory_search_repo` | `true` | Also index the checked-out repository itself (walking up from cwd to the nearest .git) alongside the operator's user-scope memory corpus. |
+| `memory_search_repo_globs` | `"CLAUDE.md,CLAUDE.local.md,.claude/**/*.md,docs/**/*.md,lessons/**/*.md"` | Comma-separated globs, resolved against the repo root, choosing which repo files the repo-scope memory search indexes. |
+| `memory_search_max_file_kb` | `256` | Skip any repo-scope file larger than this before indexing it. |
+| `memory_search_max_repo_mb` | `8` | Cap on total bytes indexed from the repo scope across all matched files. |
+| `coverage_partial_ratio` | `0.5` | A day is flagged 'partial' (not fully silent, but under-recorded) when spawns.jsonl has fewer than this fraction of that day's real Agent tool_use calls seen in transcripts. |
+| `resume_guard` | `true` | Advisory only, never blocks: on SendMessage to a background subagent this SESSION spawned, when that agent's own last activity is older than the cache TTL that applied to it (5m default, or 1h when its own writes show it used the 1h bucket) AND its last... |
+| `resume_guard_min_tokens` | `50000` | A resume past the cache TTL is only worth flagging when the context that would be rewritten is at least this large. |
+| `capacity_per_agent_mb` | `350` | How much resident memory one Claude Code session process is assumed to cost. |
+| `capacity_headroom_gb` | `0` | Memory reserved for the OS and the current session before any of it counts toward the concurrency budget. 0 (default) computes it instead: max(4, 25% of total memory). |
+| `capacity_concurrency_threshold` | `12` | Concurrency budget at or above which the probe reports policy "idle-teammates-ok"; below it, "stop-between-rounds". |
+| `publication_leak_repos` | `""` | Extra repos (local path, owner/repo or git URL) the publication leak sweep scans, added to auto-discovery; used only when publication_leak_sweep is on. |
+| `publication_leak_strict_repos` | `""` | Comma-separated repos the publication leak sweep treats as strict (class scope and own-script execution). |
+| `publication_leak_owners` | `""` | Comma-separated GitHub owner/org logins trusted to (a) have their locally-discovered repos included in auto-discovery at all, and (b) have a publication_leak_strict_repos-listed repo's own script actually executed. |
+| `publication_leak_token_file` | `""` | Path to a private token file (same format as LEAK_CHECK_TOKEN_FILE: one name per line, `prefix: xyz` for a prefix) fed into EVERY sweep scan — universal, applies regardless of a repo's strict status. |
+| `checkpoint_auto_precompact` | `true` | On (default): every compaction of a main session writes a fresh data record (the same one checkpoint.mjs record writes, secrets redacted) and refreshes the checkpoint marker with no model step, so the restore after compaction always has something to bring... |
+| `checkpoint_compact_min_tokens` | `140000` | The checkpoint tells the operator whether /compact is worthwhile: yes at or above this many context tokens, no below it. |
+| `checkpoint_phase_min_minutes` | `20` | A chapter mark nudges a checkpoint only when the last checkpoint is older than this many minutes (or there is none). |
+| `checkpoint_reinject_chars` | `3000` | After a compaction, the last this-many characters of the checkpoint state file are injected (plus the file pointers). |
+| `worker_wait_rewrite` | `true` | With worker_wait_guard deny-repeat: a subagent's repeat sleep, poll or watch loop in Bash is not refused but run as the sanctioned one-wait form (run_in_background, with the loop cap) and the agent is told in one line. |
+| `poll_guard_noop_streak` | `2` | Consecutive prior ScheduleWakeup calls with noop:true that trip the hint on the next short-delay call. |
+| `poll_guard_short_delay_seconds` | `600` | A ScheduleWakeup delaySeconds at or below this reads as a poll cadence rather than a long fallback heartbeat. |
+| `poll_guard_monitor_rearm_streak` | `2` | Consecutive prior Monitor calls with the identical description that trip the hint on the next re-arm. |
+| `poll_guard_monitor_short_timeout_ms` | `600000` | A Monitor arm's own timeout_ms at or below this reads as a short-interval watch by construction; above it, a re-arm only counts toward the streak when it happened before that arm's own timeout could have naturally expired (a persistent/long watch re-armed... |
+| `poll_guard_tail_bytes` | `131072` | How much of the caller's own transcript (tail, most recent bytes) the guard reads for prior ScheduleWakeup/Monitor history. |
 
 Premium tiers are **capped and audited, never banned**. The failure mode was
 unexamined defaults, not the model itself.

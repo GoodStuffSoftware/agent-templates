@@ -2,6 +2,12 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.32.1 — 2026-12-07
+
+- **Added: `docs/TOKEN-SAVINGS.md`.** One list of every feature that saves tokens or rework, grouped by how it saves (smaller input, fewer turns, cheaper model, smaller output and less rework, context ceilings), with option names, default, how to turn it off, the measured effect on the maintainer's setup and the script that measures it. Ends with the plugin's own hook overhead.
+- **Added: the 38 options that had no README mention** (telemetry, poll guard, memory brief and repo search, capacity probe, publication leak sweep, checkpoint, namegate and others) now have rows in a "More options" table, and the README points to the new list.
+- **Added: `tests/options-documented.test.mjs`.** Fails when an option in the registry is mentioned in neither `README.md` nor `docs/*.md`.
+
 ## 0.32.0 — 2026-12-06
 
 - **Added: opt-in code graph.** Options `code_graph` (`off` by default, or `nudge`), `code_graph_projects`, `code_graph_bin` and `code_graph_nudge_cap` (default 3, a starting guess). For a repo you list, the plugin keeps a code-only graph (the separate, free graphify tool; no LLM calls, no key) under its own state folder, one graph per worktree or clone, never in the repo. `scripts/code-graph.mjs` has `status`, `build`, `update`, `query` (capped answer, about 2000 tokens by default) and `stats`. Builds and refreshes run detached and hidden, single-flight, and queue behind the resource queue when it is present. Decision record: `docs/adr/0009-code-graph-opt-in.md`.
