@@ -51,6 +51,7 @@ One line per lesson: `id — title — [scope] — status`.
 - `a-mock-hides-a-cross-runtime-api-incompatibility` — A mock hides exactly the layer that differs between runtimes — validate a runtime-sensitive option inside the real runtime, not just against a mock — [universal] — active
 - `a-necessity-claim-enumerates-the-terms-you-had-in-mind` — A reachability or necessity claim is only an enumeration of the terms you had in mind — [universal] — active
 - `a-new-first-run-screen-fails-every-spec-unless-the-base-fixture-dismisses-it` — A new one-time first-run screen fails every end-to-end spec unless the base fixture starts devices as already past it — [universal] — active
+- `a-newer-default-runtime-fails-an-untouched-checkout` — When many tests fail on an untouched checkout, check the machine's default runtime version before calling them regressions — pin the runtime per command, never switch it machine-wide — [universal] — active
 - `a-parameter-named-like-an-automatic-variable-does-not-bind` — A PowerShell parameter named like an automatic variable silently does not bind — and the failed assignment can echo a secret — [env:windows] — active
 - `a-pathspec-commit-does-not-protect-a-shared-file` — A pathspec commit protects other files, not the same file — the unit of collision is the file, and the orchestrator is also a writer — [agent-process] — active
 - `a-per-scope-override-must-be-bidirectional` — A per-scope override must work in both directions, or it is just a mute button — [universal] — active
