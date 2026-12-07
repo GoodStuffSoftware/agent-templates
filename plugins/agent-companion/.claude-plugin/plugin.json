@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.31.98",
+  "version": "0.31.99",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
     "name": "Good Stuff Software"
@@ -683,6 +683,12 @@
       "title": "Repo scope max total size (MB)",
       "description": "Cap on total bytes indexed from the repo scope across all matched files. A docs/ tree alone can reach several MB on a large repo, so this cap is mandatory rather than advisory: once reached, further files stop being added and the index is marked partial/truncated so a caller can say so instead of silently under-reporting.",
       "default": 8
+    },
+    "memory_search_max_tokens": {
+      "type": "number",
+      "title": "Memory search output cap (tokens)",
+      "description": "Cap on what scripts/memory-search.mjs prints per call, estimated at 2.4 characters per token. Lower-ranked hits are dropped whole, and the last line says how many were left out and how to raise the cap. 0 means no cap. A single call can set it with --max-tokens N. Each search also appends a row to telemetry/memory-search.jsonl; `node scripts/memory-search.mjs stats` reads it. The default is graphify's default budget, not yet measured here; set it from the stats. Does not apply to the spawn-time memory brief, which bounds its own block.",
+      "default": 2000
     },
     "coverage_partial_ratio": {
       "type": "number",

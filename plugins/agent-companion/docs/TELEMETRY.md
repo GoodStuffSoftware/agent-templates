@@ -539,6 +539,24 @@ most about 16 MB is kept. Read with `node scripts/hook-timing.mjs`.
 
 The row is written after both clocks are read, so the write is not in the figures.
 
+### `memory-search.jsonl` — one record per memory search
+
+Appended by `scripts/memory-search.mjs` after each search (not by the spawn-time memory brief, which calls the engine in-process). A write failure is silent and never changes the output or exit code. Read with `node scripts/memory-search.mjs stats [--since 7d]`.
+
+| field | type | meaning |
+|---|---|---|
+| `v`, `ts` | number, ISO 8601 | schema version, when the search ran |
+| `source` | string | `cli`, or the name in `AGENT_COMPANION_MEMORY_SEARCH_SOURCE` |
+| `scope` | string | `user`, `repo` or `all` |
+| `query` | string | the query, first 200 characters |
+| `hits`, `returned_hits` | number | hits found; hits printed after the token cap |
+| `returned_chars`, `returned_tokens` | number | size of what was printed; tokens estimated at 2.4 characters each |
+| `truncated` | boolean | the cap dropped at least one hit |
+| `baseline_chars` | number | total size of the files the printed hits came from: what reading them in full would cost (an upper bound, not a saving) |
+| `files` | string[] | those files (at most 20), for the follow-up read check |
+| `duration_ms` | number | wall time of the search |
+| `session_id` | string | absent | `CLAUDE_CODE_SESSION_ID` from the Bash tool environment, when set |
+
 ### `bash-tail.jsonl` — the Bash output tail
 
 Three kinds of row, told apart by `event`. Read with `node scripts/bash-tail-report.mjs`.
