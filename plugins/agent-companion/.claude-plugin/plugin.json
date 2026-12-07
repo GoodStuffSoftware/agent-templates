@@ -1530,6 +1530,12 @@
       "description": "Only consulted when code_graph is not off. Comma, semicolon or space separated. A repo matches when an entry is a case-insensitive prefix of the basename of its root folder, or of the main checkout's folder when the session runs in a linked worktree (so \"app\" matches app, app-2 and app-feature). Empty (default) matches nothing.",
       "default": ""
     },
+    "code_graph_excludes": {
+      "type": "string",
+      "title": "Code graph: directories left out of the graph",
+      "description": "Only consulted when code_graph is not off. Directories the graph skips, relative to the repo root, for example generated SDK dumps or vendored code that sessions never edit. Separate entries with a semicolon or a line break (names may contain spaces). An entry is \"dir\" (every listed repo) or \"project:dir\" (repos whose folder name starts with project, matched like code_graph_projects). Kept in this option, never in the repo, so a build never changes the repo's git status. Subfolders that are themselves git repos or worktrees are always left out, with no entry needed. Changing the list rebuilds the graph once. Empty (default) = only the nested repos.",
+      "default": ""
+    },
     "code_graph_bin": {
       "type": "string",
       "title": "Code graph: graphify executable",

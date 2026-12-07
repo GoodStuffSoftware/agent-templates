@@ -21,7 +21,7 @@
 
 import {
   existsSync, readFileSync, writeFileSync, mkdirSync, openSync, closeSync, appendFileSync, statSync,
-  readdirSync, renameSync, unlinkSync, writeSync,
+  readdirSync, renameSync, unlinkSync, writeSync, rmSync,
 } from 'node:fs';
 import { join, dirname, basename, resolve, delimiter, isAbsolute } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -129,6 +129,104 @@ export function isEnabled(cwd) {
   } catch { return false; }
 }
 
+// ---------- excludes: what the graph leaves out (kept in options and the state dir, never in the repo) ----------
+//
+// Mechanism: graphify's own `extract --exclude <gitignore-style pattern>` flag. It is anchored at the scan root, wins over
+// .gitignore and .graphifyignore, and graphify persists it in the graph's own out dir (our state dir), so later `update`
+// runs reuse it. Nothing is written into the repo: no .graphifyignore, no .git/info/exclude edit.
+
+/** Directories the nested-repo scan never enters (never source, often huge). */
+const SCAN_SKIP = new Set(['.git', 'node_modules', '__pycache__', '.venv', 'venv']);
+/** Most directories the nested-repo scan visits; a repo larger than this is scanned only this far. */
+export const SCAN_MAX_DIRS = 50000;
+
+/**
+ * Parse the code_graph_excludes option: entries split on ";" or a line break, each "dir" (every repo) or
+ * "project:dir" (repos whose name starts with project). Paths are relative to the repo root.
+ */
+export function parseExcludes(raw) {
+  const out = [];
+  for (const part of String(raw || '').split(/[;\r\n]+/)) {
+    let s = part.trim();
+    if (!s) continue;
+    let project = '';
+    const m = /^([A-Za-z0-9_.-]+):(?![\\/])(.*)$/.exec(s);
+    if (m) { project = m[1].toLowerCase(); s = m[2].trim(); }
+    s = s.replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!s || s.startsWith('!') || s.startsWith('#') || /(^|\/)\.\.(\/|$)/.test(s) || /^[A-Za-z]:/.test(s)) continue;
+    out.push({ project, dir: s });
+  }
+  return out;
+}
+
+/** The directories (as written) the code_graph_excludes option names for this repo. */
+export function userExcludeDirs(id, raw = opt('code_graph_excludes', '')) {
+  const names = id.names.map((n) => n.toLowerCase());
+  return parseExcludes(raw)
+    .filter((e) => !e.project || names.some((n) => n.startsWith(e.project)))
+    .map((e) => e.dir);
+}
+
+const escapeGlob = (s) => s.replace(/[\\*?[\]]/g, '\\$&');
+/** A root-anchored directory pattern for graphify's --exclude. A user entry may carry its own globs; a found path is literal. */
+const patternFor = (dir, literal) => `/${literal ? escapeGlob(dir) : dir}/`;
+
+/**
+ * Every subdirectory below root that is itself a git repo or worktree (holds a .git file or folder), as repo-relative
+ * posix paths. Does not enter one it finds, nor a directory in `skip` (exact relative paths already excluded).
+ */
+export function findNestedRepos(root, skip = new Set(), maxDirs = SCAN_MAX_DIRS) {
+  const found = [];
+  const queue = [''];
+  let visited = 0;
+  while (queue.length && visited < maxDirs) {
+    const rel = queue.shift();
+    visited++;
+    let entries;
+    try { entries = readdirSync(rel ? join(root, rel) : root, { withFileTypes: true }); } catch { continue; }
+    if (rel && entries.some((e) => e.name === '.git')) { found.push(rel); continue; }
+    for (const e of entries) {
+      if (!e.isDirectory() || SCAN_SKIP.has(e.name)) continue;
+      const child = rel ? `${rel}/${e.name}` : e.name;
+      if (skip.has(child)) continue;
+      queue.push(child);
+    }
+  }
+  return found.sort();
+}
+
+const hashOf = (patterns) => (patterns.length ? createHash('sha1').update(JSON.stringify([...patterns].sort())).digest('hex').slice(0, 12) : '');
+/** Hash of the configured part only: cheap (no directory walk), so a hook can tell the option changed. */
+export function userExcludesHash(id) { return hashOf(userExcludeDirs(id).map((d) => patternFor(d, false))); }
+
+/**
+ * What the next full build leaves out: { user, auto, patterns, hash, userHash }. user = the option's directories, auto =
+ * nested repos and worktrees found by walking the repo. patterns are the --exclude values. Walks the repo: not for hooks.
+ */
+export function excludePlan(id) {
+  const user = userExcludeDirs(id);
+  const auto = findNestedRepos(id.root, new Set(user.filter((d) => !/[*?[]/.test(d))))
+    .filter((d) => !user.includes(d));
+  const patterns = [...user.map((d) => patternFor(d, false)), ...auto.map((d) => patternFor(d, true))];
+  return { user, auto, patterns, hash: hashOf(patterns), userHash: userExcludesHash(id) };
+}
+
+// ---------- the graph size cap ----------
+
+const MIB = 1024 * 1024;
+/** graphify's cap on graph.json (GRAPHIFY_MAX_GRAPH_BYTES: bytes, or N MB / N GB; default 512 MiB), read as graphify reads it. */
+export function graphCapBytes(env = process.env) {
+  const raw = String(env.GRAPHIFY_MAX_GRAPH_BYTES || '').trim().toUpperCase();
+  if (!raw) return 512 * MIB;
+  let mult = 1; let text = raw;
+  if (text.endsWith('GB')) { mult = 1024 * MIB; text = text.slice(0, -2).trim(); } else if (text.endsWith('MB')) { mult = MIB; text = text.slice(0, -2).trim(); }
+  const v = /^[+-]?\d+$/.test(text) ? Number(text) : NaN;
+  return Number.isFinite(v) && v > 0 ? v * mult : 512 * MIB;
+}
+const mb = (n) => `${Math.round(n / MIB)} MB`;
+/** The one plain sentence for a graph graphify will not open. */
+export const tooLargeLine = (bytes, cap) => `graph too large (${mb(bytes)}; graphify refuses graphs over ${mb(cap)}, so queries would error); add excludes: set code_graph_excludes to the directories sessions never edit`;
+
 // ---------- state on disk ----------
 
 export function graphPaths(key) {
@@ -177,11 +275,17 @@ export function graphInfo(cwd, now = Date.now()) {
     const paths = graphPaths(id.key);
     const st = readJson(paths.state) || {};
     let hasGraph = false;
-    try { hasGraph = !!st.builtAt && statSync(paths.graph).isFile(); } catch { /* none */ }
+    let bytes = 0;
+    try { const s = statSync(paths.graph); bytes = s.size; hasGraph = !!st.builtAt && s.isFile(); } catch { /* none */ }
     const head = readHead(id.root);
     const ageMin = hasGraph ? Math.round((now - st.builtAt) / (60 * 1000)) : null;
+    const capBytes = graphCapBytes();
+    const overCap = hasGraph && bytes > capBytes;
+    // The configured excludes changed since the build (cheap check: the option only, no directory walk).
+    const excludesChanged = hasGraph && (st.userExcludesHash || '') !== userExcludesHash(id);
     let reason = '';
     if (!hasGraph) reason = 'no-graph';
+    else if (excludesChanged) reason = 'excludes';
     else if (head && st.builtHead !== head) reason = 'head-moved';
     else if (ageMin > STALE_AFTER_MIN) reason = 'age';
     return {
@@ -200,6 +304,11 @@ export function graphInfo(cwd, now = Date.now()) {
       ageMin,
       building: !!lockHolder(paths, now),
       lastAttempt: st.lastAttempt || null,
+      bytes: hasGraph ? bytes : 0,
+      capBytes,
+      overCap,
+      excludesChanged,
+      excluded: hasGraph && st.excluded ? st.excluded : null,
     };
   } catch { return null; }
 }
@@ -372,19 +481,36 @@ export async function runAction(action, cwd) {
     try {
       const prev = readJson(paths.state) || {};
       const head = readHead(id.root);
-      const full = action === 'build' || !existsSync(paths.graph);
-      const args = full ? ['extract', id.root, '--code-only'] : ['update', id.root];
+      const ex = excludePlan(id);
+      const hadGraph = existsSync(paths.graph);
+      let bytes = 0;
+      try { bytes = hadGraph ? statSync(paths.graph).size : 0; } catch { /* gone */ }
+      const overCap = bytes > graphCapBytes();
+      const changed = ex.hash !== (prev.excludesHash || '');
+      if (overCap && !changed) {
+        // graphify cannot open this graph to update it, and a rebuild with the same excludes would be the same size.
+        result = done({ outcome: 'too-large', line: `code-graph: ${tooLargeLine(bytes, graphCapBytes())}` });
+        logRun({ action, repo: id.key, durationMs: result.durationMs, outcome: result.outcome, bytes });
+        return result;
+      }
+      // An update reuses the excludes graphify stored at the last full build, so a changed list needs a fresh full build.
+      const full = action === 'build' || !hadGraph || changed;
+      if (full && hadGraph && changed) rmSync(paths.out, { recursive: true, force: true });
+      const args = full ? ['extract', id.root, '--code-only', ...ex.patterns.flatMap((p) => ['--exclude', p])] : ['update', id.root];
       mkdirSync(paths.out, { recursive: true });
       const plan = planRun(bin.path, args);
-      appendFileSync(paths.log, `\n--- ${new Date().toISOString()} ${full ? 'build' : 'update'} ${plan.queued ? '(queued)' : '(direct, low priority)'} ---\n`);
+      appendFileSync(paths.log, `\n--- ${new Date().toISOString()} ${full ? 'build' : 'update'} ${plan.queued ? '(queued)' : '(direct, low priority)'}; excludes: ${ex.user.length} configured, ${ex.auto.length} nested repos ---\n`);
       const run = await runChild(plan, graphifyEnv(paths), logFd);
       const ms = Date.now() - t0;
       if (run.code === 0 && existsSync(paths.graph)) {
         writeJsonAtomic(paths.state, {
           ...prev, root: id.root, builtAt: Date.now(), builtHead: head, action: full ? 'build' : 'update', durationMs: ms,
           lastAttempt: { at: Date.now(), outcome: 'ok' },
+          ...(full ? { excludesHash: ex.hash, userExcludesHash: ex.userHash, excluded: { user: ex.user.slice(0, 30), auto: ex.auto.slice(0, 30), autoCount: ex.auto.length } } : {}),
         });
-        result = done({ outcome: 'ok', line: `code-graph: ${full ? 'build' : 'update'} ok in ${(ms / 1000).toFixed(1)}s (${paths.graph})` });
+        let line = `code-graph: ${full ? 'build' : 'update'} ok in ${(ms / 1000).toFixed(1)}s (${paths.graph})`;
+        try { const sz = statSync(paths.graph).size; if (sz > graphCapBytes()) line += `; ${tooLargeLine(sz, graphCapBytes())}`; } catch { /* gone */ }
+        result = done({ outcome: 'ok', line });
       } else {
         writeJsonAtomic(paths.state, { ...prev, lastAttempt: { at: Date.now(), outcome: 'failed', code: run.code } });
         result = done({ outcome: 'failed', line: `code-graph: ${action} failed (exit ${run.code}${run.error ? `, ${run.error}` : ''}); see ${paths.log}` });
@@ -443,6 +569,7 @@ export function runQuery(question, cwd, budget = DEFAULT_QUERY_BUDGET) {
   const bin = findBin();
   if (!bin) return fin('no-bin', 'code-graph: graphify not found (set code_graph_bin, or put it on PATH)');
   if (!info.hasGraph) return fin('no-graph', 'code-graph: no graph built yet; run: node code-graph.mjs update --background');
+  if (info.overCap) return fin('too-large', `code-graph: ${tooLargeLine(info.bytes, info.capBytes)}`);
   const paths = graphPaths(info.key);
   const c = commandFor(bin.path, ['query', question, '--budget', String(budget), '--graph', paths.graph]);
   const r = spawnSyncHidden(c.file, c.args, { env: graphifyEnv(paths), encoding: 'utf8', timeout: 60 * 1000, maxBuffer: 16 * 1024 * 1024, shell: c.shell, cwd: info.root });
@@ -466,9 +593,13 @@ function statusLines(s) {
   const lines = [
     `code-graph: enabled for ${s.name} (key ${s.key})`,
     `bin: ${s.bin ? `${s.bin.path} (${s.bin.source}${s.bin.version ? `, ${s.bin.version}` : ''})` : 'not found'}`,
-    `graph: ${s.hasGraph ? s.graphPath : 'none yet'}`,
+    `graph: ${s.hasGraph ? `${s.graphPath} (${mb(s.bytes)})` : 'none yet'}`,
   ];
+  if (s.overCap) lines.push(`WARNING: ${tooLargeLine(s.bytes, s.capBytes)}`);
   if (s.hasGraph) lines.push(`built: ${new Date(s.builtAt).toISOString()} (${s.ageMin} min ago) at HEAD ${String(s.builtHead).slice(0, 8) || 'unknown'}`);
+  if (s.excluded) {
+    lines.push(`excludes at last build: ${s.excluded.user.length} configured${s.excluded.user.length ? ` (${s.excluded.user.join(', ')})` : ''}, ${s.excluded.autoCount ?? s.excluded.auto.length} nested repos or worktrees${s.excluded.auto.length ? ` (${s.excluded.auto.slice(0, 5).join(', ')}${(s.excluded.autoCount ?? s.excluded.auto.length) > 5 ? ', ...' : ''})` : ''}`);
+  }
   lines.push(`HEAD now: ${String(s.head).slice(0, 8) || 'unknown'}`);
   lines.push(`stale: ${s.stale ? `yes (${s.reason})` : 'no'}${s.building ? '; a run is in progress' : ''}`);
   if (s.lastAttempt && s.lastAttempt.outcome !== 'ok') lines.push(`last attempt: ${s.lastAttempt.outcome} at ${new Date(s.lastAttempt.at).toISOString()}`);

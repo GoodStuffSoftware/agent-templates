@@ -146,6 +146,13 @@ export async function codeGraphBeforeTool(p) {
     const file = stateFile(`code-graph-nudge-${clean(sid) || 'nosession'}-${clean(agent) || 'main'}.json`);
     const st = readJson(file, null);
     const n = Number(st && st.n) || 0;
+    if (info.overCap) {
+      // Queries on this graph would error: never point at it. Say so once per agent per session, then stay silent.
+      if (st && st.big) return '';
+      writeJsonAtomic(file, { n, big: true, at: Date.now() });
+      cg.logRun({ action: 'nudge', repo: info.key, outcome: 'too-large', session: sid, agent, tool: hit.tool });
+      return '[code-graph] Graph too large; add excludes (option code_graph_excludes). Do not query it.';
+    }
     if (n >= cap) return '';
     writeJsonAtomic(file, { n: n + 1, at: Date.now() });
     cg.logRun({ action: 'nudge', repo: info.key, outcome: 'shown', session: sid, agent, tool: hit.tool, term: hit.term, n: n + 1 });
@@ -182,8 +189,12 @@ export async function codeGraphSessionStart(p) {
       row('no-bin');
       return '[code-graph] code_graph is on for this repo but graphify was not found; set code_graph_bin or put graphify on PATH.';
     }
-    const ready = (tail = '') => `[code-graph] A code graph of this repo is ready (built ${info.ageMin} min ago). For who-calls-what and where-is-X questions, query it before grepping: ${queryCommand('')}${tail}`;
+    const ready = (tail = '') => info.overCap
+      ? '[code-graph] The old graph was too large to query; a rebuild with the new excludes is running. Do not query it until it is done.'
+      : `[code-graph] A code graph of this repo is ready (built ${info.ageMin} min ago). For who-calls-what and where-is-X questions, query it before grepping: ${queryCommand('')}${tail}`;
     const building = `[code-graph] A code graph of this repo is building in the background (the first build takes a few minutes). When it is done, query it before grepping: ${queryCommand('')}`;
+    // A graph over graphify's cap cannot be queried or updated: say so, start nothing, until the excludes option changes.
+    if (info.overCap && !info.excludesChanged) { row('too-large', { bytes: info.bytes }); return '[code-graph] The code graph of this repo is too large for graphify to open; add excludes (option code_graph_excludes) and it rebuilds. Do not query it.'; }
     if (info.hasGraph && !info.stale) { row('ready'); return ready(); }
     if (info.building) { row('building'); return info.hasGraph ? ready(' A refresh is running.') : building; }
     const failed = info.lastAttempt && info.lastAttempt.outcome !== 'ok' && Date.now() - Number(info.lastAttempt.at || 0) < BACKOFF_MS;
