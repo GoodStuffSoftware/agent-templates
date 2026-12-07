@@ -370,3 +370,20 @@ test("CLI: a pinned GitHub Actions SHA (uses: owner/action@<sha>) is exempt from
   assert.equal(leaky.code, 1);
   assert.match(leaky.err, /git-sha-like/);
 });
+
+test("CLI: the plugin LICENSE.md may carry the holder name and contact; the same contact elsewhere still fails", () => {
+  const missing = join(tmp("none"), "nope");
+  const args = ["--dev-root", missing, "--claude-projects", missing, "--user", "runner"];
+  // Built from base64 so this test file does not itself contain the tokens.
+  const hex = (b) => Buffer.from(b, "base64").toString("utf8");
+  const name = hex("R29vZCBTdHVmZiBTb2Z0d2FyZQ==");
+  const domain = hex("Z29vZHN0dWZmc29mdHdhcmUuY29t");
+  const notice = `Required Notice: Copyright ${name} LLC (https://${domain})\nCommercial licenses: support@${domain}\n`;
+  const ok = runCli(scanTree({ "plugins/agent-companion/LICENSE.md": notice }), args);
+  assert.equal(ok.code, 0, ok.err);
+  const readme = runCli(scanTree({ "plugins/agent-companion/README.md": `Contact: support@${domain}\n` }), args);
+  assert.equal(readme.code, 1);
+  assert.ok(readme.err.includes("README" + ".md:1"), readme.err);
+  const nameElsewhere = runCli(scanTree({ "plugins/agent-companion/CHANGELOG.md": `By ${name}\n` }), args);
+  assert.equal(nameElsewhere.code, 1);
+});
