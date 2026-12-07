@@ -157,6 +157,9 @@ try {
   try { handoffReturnCheck(p, path); } catch { /* fail open */ }
   try { runawayCheck(p, path); } catch { /* fail open */ }
   try { contextCheck(p, path); } catch { /* fail open */ }
+  try { // 0.35.0: meter the worker's last turn and write its final allowance row (loaded here, so a load error cannot break this hook)
+    if (opt('plan_allowance', true)) (await import('./lib/plan-allowance.mjs')).allowanceFinal(p, { noticePct: opt('allowance_notice_pct', 80) });
+  } catch { /* fail open */ }
   try {
     const blockOut = handoffStopGuard(p, path);
     if (blockOut) { process.stdout.write(JSON.stringify(blockOut)); process.exit(0); }
