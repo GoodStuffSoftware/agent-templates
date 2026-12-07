@@ -47,7 +47,8 @@ const none = (metric) => ({ metric: metric || 'no metric defined yet', method: '
 const obs = (metric) => ({ metric, method: 'observed' });
 const src = (metric, file, where) => ({ ...obs(metric), source: { file, where } });
 // holdout with a per-session outcome counter; unitsPer = fallback usage units per event (see each entry's comment).
-const ho = (mode, counter, unitsPer) => ({ mode, outcome: { counter, unitsPer } });
+// placeholder: true marks a unitsPer that is a guess, not a measurement: the ledger reports that outcome but does not let it set status.
+const ho = (mode, counter, unitsPer, placeholder = false) => ({ mode, outcome: { counter, unitsPer, ...(placeholder ? { placeholder: true } : {}) } });
 
 const T = 'token';
 const S = 'safety';
@@ -106,16 +107,16 @@ export const REGISTRY = [
   { id: 'redo_alert', class: T, holdout: ho('off', 'redo_followons', 1.0), options: ['redo_alert'], hooks: [], guards: ['redo-alert'], cost: 'inject',
     saving: hold('further same-TYPE spawns after the alert point, held-out vs control'), benefit: null },
   // unitsPer 0.5: one operator correction costs about four cache-read turns of rework (4 x 0.13 u); conservative estimate.
-  { id: 'struggle_detector', class: T, holdout: ho('off', 'corrections', 0.5), options: ['struggle_detector'], hooks: ['struggle-detector.mjs'], guards: [], cost: 'inject',
+  { id: 'struggle_detector', class: T, holdout: ho('off', 'corrections', 0.5, true), options: ['struggle_detector'], hooks: ['struggle-detector.mjs'], guards: [], cost: 'inject',
     saving: hold('flagged prompts after a fire and operator corrections per session, held-out vs control'), benefit: null },
   // unitsPer 1.0: one review blocker or partial costs a fix round (see self_review_parity); conservative estimate.
   { id: 'knowledge_check', class: T, holdout: ho('off', 'review_fix', 1.0), options: ['knowledge_check*'], hooks: [], guards: [], cost: 'inject',
     saving: hold('review blockers and partials per builder worker, held-out vs control'), benefit: null },
-  { id: 'knowledge_capture', class: T, holdout: ho('off', 'corrections', 0.5), options: ['knowledge_capture', 'knowledge_actions'], hooks: ['knowledge-capture.mjs'], guards: [], cost: 'inject',
+  { id: 'knowledge_capture', class: T, holdout: ho('off', 'corrections', 0.5, true), options: ['knowledge_capture', 'knowledge_actions'], hooks: ['knowledge-capture.mjs'], guards: [], cost: 'inject',
     saving: hold('operator corrections per 100 prompts, held-out vs control'), benefit: null },
   // unitsPer 0.01 per minute of queued-message wait: a placeholder (waiting costs no tokens); the reported outcome is the
   // minutes themselves, the usage figure comes from the usage difference.
-  { id: 'question_dialog', class: T, holdout: ho('off', 'dialog_queue_minutes', 0.01), options: ['question_dialog'], hooks: ['question-dialog.mjs'], guards: [], cost: 'inject',
+  { id: 'question_dialog', class: T, holdout: ho('off', 'dialog_queue_minutes', 0.01, true), options: ['question_dialog'], hooks: ['question-dialog.mjs'], guards: [], cost: 'inject',
     saving: hold('queued-message wait minutes per session, held-out vs control'), benefit: null },
   // Holdout later (step); the estimator measures from the message log meanwhile.
   { id: 'coordinator_gate', class: T, options: ['coordinator_message_gate', 'peer_message_warning', 'known_peers'], hooks: ['coordinator-gate.mjs'], guards: [],
