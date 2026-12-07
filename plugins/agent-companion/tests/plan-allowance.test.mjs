@@ -704,3 +704,28 @@ test('token formatting: a rounding boundary moves up a unit instead of printing 
   assert.equal(fmtTokens(999_700_000), '1 billion');
   assert.equal(fmtTokens(994_000), '990 thousand');
 });
+
+test('telemetry: a meter update writes one allowance row with the notice flags and the latest percent; a quiet call writes none', () => {
+  const fx = makeFixture();
+  try {
+    const { lead } = layout(fx, [{ id: 'tel-1', text: user('TYPE: integration\nBUDGET: 1%\nbuild it') + turn('first', 'claude-sonnet-5-5') }]);
+    const rows = () => { try { return readFileSync(join(fx.stateDir, 'telemetry', 'allowance.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+    run(lead, 'tel-1');
+    const before = rows().length;
+    addTurns(fx, 'tel-1', 'x', 12); // 83.9%
+    const r = run(lead, 'tel-1');
+    assert.match(ctxText(r), NOTICE_80, 'the notice is unchanged');
+    const all = rows();
+    assert.ok(all.length > before, 'a row for the update');
+    const last = all[all.length - 1];
+    assert.equal(last.session_id, SID);
+    assert.equal(last.agent_id, 'tel-1');
+    assert.equal(last.allowance_pct, 1);
+    assert.equal(last.notice_80, true);
+    assert.equal(last.notice_100, false);
+    assert.ok(last.final_pct > 80 && last.final_pct < 100, String(last.final_pct));
+    const n = all.length;
+    run(lead, 'tel-1');
+    assert.equal(rows().length, n, 'nothing changed, no row');
+  } finally { fx.cleanup(); }
+});

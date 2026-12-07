@@ -122,3 +122,30 @@ test('registered beside read-dedupe on the Read matcher, with the options declar
   assert.equal(cfg.read_cap_lines.default, 300);
   assert.equal(cfg.interrupted_worker_notice.default, true);
 });
+
+// --- telemetry rows (0.35.0) ---------------------------------------------------------------------------------------
+
+const tel = (fx, name) => {
+  try { return readFileSync(join(fx.stateDir, 'telemetry', name), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; }
+};
+
+test('telemetry: a capped Read writes one read-cap row; an uncapped Read and the main thread write none; the reply is unchanged', () => {
+  const fx = makeFixture();
+  try {
+    writeFileSync(join(fx.dir, 'big.txt'), lines(1000));
+    writeFileSync(join(fx.dir, 'small.txt'), lines(10));
+    assert.equal(read(fx, { file_path: 'small.txt' }).stdout.trim(), '');
+    assert.equal(read(fx, { file_path: 'big.txt' }, { agent: false }).stdout.trim(), '');
+    assert.equal(tel(fx, 'read-cap.jsonl').length, 0, 'no row on the non-firing paths');
+    const o = read(fx, { file_path: 'big.txt' }).json.hookSpecificOutput;
+    assert.deepEqual(o.updatedInput, { file_path: 'big.txt', limit: 300 });
+    const rows = tel(fx, 'read-cap.jsonl');
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].session_id, 'sess-cap');
+    assert.equal(rows[0].agent_id, 'agent-cap-1');
+    assert.match(rows[0].path_hash, /^[0-9a-f]{12}$/);
+    assert.equal(rows[0].file_lines, 1000);
+    assert.equal(rows[0].capped_to, 300);
+    assert.ok(!JSON.stringify(rows[0]).includes('big.txt'), 'the path itself is never written');
+  } finally { fx.cleanup(); }
+});

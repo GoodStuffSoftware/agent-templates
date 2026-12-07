@@ -48,6 +48,58 @@ function runFrom(root, payload, env = {}) {
   return { status: res.status, stderr: res.stderr, stdout: out, json: out ? JSON.parse(out) : null };
 }
 
+const ladderRows = (dir) => {
+  const f = join(process.env.AGENT_COMPANION_STATE_DIR, 'telemetry', 'ladder-check.jsonl');
+  return existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+};
+
+test('telemetry: one ladder-check row per check, kind none/missing/broken/stale-copy, output unchanged', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const root = cacheCopy(dir, REAL_VERSION);
+    let res = runFrom(root, { session_id: 't-none', cwd: dir, source: 'startup' });
+    assert.equal(res.stdout, '');
+    let rows = ladderRows(dir);
+    assert.equal(rows.length, 1);
+    assert.deepEqual([rows[0].session_id, rows[0].kind, rows[0].told], ['t-none', 'none', false]);
+    assert.ok(rows[0].at);
+
+    rmSync(join(root, 'agents', 'ac-browser-opus.md'));
+    res = runFrom(root, { session_id: 't-missing', cwd: dir, source: 'startup' });
+    assert.match(res.json?.systemMessage || '', /is missing/);
+    rows = ladderRows(dir);
+    assert.deepEqual([rows[1].session_id, rows[1].kind, rows[1].told], ['t-missing', 'missing', true]);
+
+    cpSync(join(PLUGIN_ROOT, 'agents', 'ac-browser-opus.md'), join(root, 'agents', 'ac-browser-opus.md'));
+    writeFileSync(join(root, 'agents', 'ac-browser.md'), readFileSync(join(root, 'agents', 'ac-browser.md'), 'utf8').replace(/^model: sonnet$/m, 'model: opus'));
+    runFrom(root, { session_id: 't-broken', cwd: dir, source: 'startup' });
+    rows = ladderRows(dir);
+    assert.deepEqual([rows[2].session_id, rows[2].kind, rows[2].told], ['t-broken', 'broken', true]);
+
+    const stale = cacheCopy(dir, '0.29.0');
+    writeInstalled(dir, [{ scope: 'user', version: '0.29.1', installPath: join(dir, '.claude', 'plugins', 'cache', 'agent-templates', 'agent-companion', '0.29.1'), lastUpdated: iso(2 * HOUR) }]);
+    res = runFrom(stale, { session_id: 't-stale', cwd: dir, source: 'startup' });
+    assert.match(res.json?.systemMessage || '', /older cached copy/);
+    rows = ladderRows(dir);
+    assert.deepEqual([rows[3].session_id, rows[3].kind, rows[3].told], ['t-stale', 'stale-copy', true]);
+    assert.equal(rows.length, 4);
+  } finally {
+    cleanup();
+  }
+});
+
+test('telemetry: no row when the option is off or for a SessionEnd', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const root = cacheCopy(dir, REAL_VERSION);
+    runFrom(root, { session_id: 't-end', cwd: dir, hook_event_name: 'SessionEnd', reason: 'other' });
+    runFrom(root, { session_id: 't-off', cwd: dir, source: 'startup' }, { CLAUDE_PLUGIN_OPTION_LADDER_CHECK: '0' });
+    assert.deepEqual(ladderRows(dir), []);
+  } finally {
+    cleanup();
+  }
+});
+
 test('quiet when the ladder files are intact and nothing is installed', () => {
   const { dir, cleanup } = makeFixture();
   try {

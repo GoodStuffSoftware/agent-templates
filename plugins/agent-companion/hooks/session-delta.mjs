@@ -2,7 +2,7 @@
 // loaded; UserPromptSubmit (--event diff) adds ONE short note listing what
 // arrived since, once per item. Lead only. Silent when nothing changed.
 // Kill switch: plugin option `catchup_note` (default true). Fail-open.
-import { readStdin, opt, passthrough, callerIsSubagent, sessionIsSubagent } from './lib/context.mjs';
+import { readStdin, opt, appendLog, passthrough, callerIsSubagent, sessionIsSubagent } from './lib/context.mjs';
 import { takeSnapshot, readState, writeState, diffSession } from './lib/session-delta.mjs';
 
 try {
@@ -35,6 +35,9 @@ try {
     const { note, state } = diffSession(p, readState(sid));
     if (state) writeState(sid, state);
     if (note) {
+      try {
+        appendLog('session-signals.jsonl', { at: new Date().toISOString(), session_id: sid, kind: 'catchup', items: Math.max(0, note.split('\n').length - 1), chars: note.length });
+      } catch { /* telemetry never changes the output */ }
       process.stdout.write(JSON.stringify({
         hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: note },
       }));

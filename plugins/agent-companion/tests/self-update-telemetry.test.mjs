@@ -1,0 +1,85 @@
+// hooks/self-update.mjs telemetry (0.35.0): telemetry/self-update.jsonl {at, session_id, project, running, installed,
+// shown, recovered}, one row per real session load (startup, fresh resume). Output is unchanged by the row.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { makeFixture, runHook, PLUGIN_ROOT } from './helpers.mjs';
+
+const RUNNING = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).version;
+
+function writeInstalled(dir, version) {
+  mkdirSync(join(dir, '.claude', 'plugins'), { recursive: true });
+  writeFileSync(join(dir, '.claude', 'plugins', 'installed_plugins.json'), JSON.stringify({
+    version: 2,
+    plugins: { 'agent-companion@agent-templates': [{ scope: 'user', version, installPath: join(dir, 'x'), lastUpdated: new Date(Date.now() - 60_000).toISOString() }] },
+  }));
+}
+const start = (dir, sid, source, cwd = dir, env = {}, extra = {}) =>
+  runHook('hooks/self-update.mjs', { hook_event_name: 'SessionStart', session_id: sid, cwd, source, ...extra }, { env: { CLAUDE_PID: `p-${sid}`, ...env } });
+const rowsOf = (fx) => {
+  const f = join(fx.stateDir, 'telemetry', 'self-update.jsonl');
+  return existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+};
+
+test('self-update telemetry: a stale start writes shown:true; the next start on the installed version writes recovered:true once', () => {
+  const fx = makeFixture();
+  try {
+    writeInstalled(fx.dir, '99.0.0');
+    const a = start(fx.dir, 'sa', 'startup');
+    assert.match(a.json?.systemMessage || '', /was updated after this session loaded/, 'notice output unchanged');
+    let rows = rowsOf(fx);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].session_id, 'sa');
+    assert.equal(rows[0].running, RUNNING);
+    assert.equal(rows[0].installed, '99.0.0');
+    assert.equal(rows[0].shown, true);
+    assert.equal(rows[0].recovered, false);
+    assert.ok(rows[0].at && rows[0].project);
+
+    writeInstalled(fx.dir, RUNNING);
+    const b = start(fx.dir, 'sb', 'startup');
+    assert.equal(b.stdout.trim(), '', 'no notice, output unchanged');
+    rows = rowsOf(fx);
+    assert.equal(rows.length, 2);
+    assert.deepEqual([rows[1].running, rows[1].installed, rows[1].shown, rows[1].recovered], [RUNNING, RUNNING, false, true]);
+
+    start(fx.dir, 'sc', 'startup');
+    rows = rowsOf(fx);
+    assert.equal(rows.length, 3);
+    assert.equal(rows[2].recovered, false, 'the previous row no longer shows a stale session');
+  } finally { fx.cleanup(); }
+});
+
+test('self-update telemetry: recovery is per project; other projects stay recovered:false', () => {
+  const fx = makeFixture();
+  try {
+    writeInstalled(fx.dir, '99.0.0');
+    start(fx.dir, 'sa', 'startup');
+    writeInstalled(fx.dir, RUNNING);
+    const other = join(fx.dir, 'other-project');
+    mkdirSync(other, { recursive: true });
+    start(fx.dir, 'sb', 'startup', other);
+    const rows = rowsOf(fx);
+    assert.equal(rows.length, 2);
+    assert.equal(rows[1].recovered, false);
+  } finally { fx.cleanup(); }
+});
+
+test('self-update telemetry: no row for compact, clear, a subagent, or the option off; no entry means no row', () => {
+  const fx = makeFixture();
+  try {
+    writeInstalled(fx.dir, '99.0.0');
+    start(fx.dir, 'sa', 'compact');
+    start(fx.dir, 'sb', 'clear');
+    start(fx.dir, 'sc', 'startup', fx.dir, {}, { agent_id: 'worker-1' });
+    start(fx.dir, 'sd', 'startup', fx.dir, { CLAUDE_PLUGIN_OPTION_VERSION_NOTICE: '0' });
+    assert.deepEqual(rowsOf(fx), []);
+    rmFile(join(fx.dir, '.claude', 'plugins', 'installed_plugins.json'));
+    start(fx.dir, 'se', 'startup');
+    assert.deepEqual(rowsOf(fx), []);
+  } finally { fx.cleanup(); }
+});
+
+import { rmSync } from 'node:fs';
+function rmFile(f) { rmSync(f, { force: true }); }

@@ -20,7 +20,7 @@ import {
 } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { stateRootPath, configFilePath, opt, classifyModel } from './context.mjs';
+import { stateRootPath, configFilePath, opt, classifyModel, appendLog } from './context.mjs';
 import { briefAllowancePct } from './brief-directives.mjs';
 import { readBrief } from './step-budget.mjs';
 import { usageOf, safe } from './runaway.mjs';
@@ -411,6 +411,8 @@ export function allowanceWatch(p, { noticePct = 80 } = {}) {
     const crossed = marks.filter((m) => used >= m && !st.fired.includes(m));
     const sent = crossed.filter((m) => claimOnce(`allowance-notice-${id}-${m}`));
     for (const m of crossed) st.fired.push(m); // a mark another call of this agent claimed first is done too
+    const moved = crossed.length > 0 || st.lastPct !== used; // the meter file also changes for bookkeeping; a telemetry row only when the reading moved
+    st.lastPct = used;
     if (dirty || crossed.length) {
       try {
         mkdirSync(allowDir(), { recursive: true });
@@ -418,6 +420,10 @@ export function allowanceWatch(p, { noticePct = 80 } = {}) {
         writeFileSync(tmp, JSON.stringify(st));
         renameSync(tmp, meterFile(id));
       } catch { /* best effort: the next call reads again */ }
+      // 0.35.0: one telemetry/allowance.jsonl row per meter update; final_pct is the latest reading.
+      try {
+        if (moved) appendLog('allowance.jsonl', { at: new Date().toISOString(), session_id: String(p.session_id ?? ''), agent_id: String(id), allowance_pct: rec.pct, notice_80: st.fired.includes(80), notice_100: st.fired.includes(100), final_pct: used });
+      } catch { /* telemetry never changes the notice */ }
     }
     return sent.length ? allowanceNoticeText(Math.max(...sent), rec.pct) : null;
   } catch {

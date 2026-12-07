@@ -262,3 +262,43 @@ test('hooks are registered and the option defaults on', () => {
   assert.equal(plugin.userConfig.artifact_watch_alerts.default, true);
   assert.ok(existsSync(join(PLUGIN_ROOT, 'hooks', 'artifact-watch.mjs')));
 });
+
+// Telemetry follow-up rows (0.35.0): telemetry/artifact-watch.jsonl.
+const awRows = (fx) => {
+  const f = join(fx.stateDir, 'telemetry', 'artifact-watch.jsonl');
+  return existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+};
+
+test('telemetry: no follow-up row for the alerting call or an unalerted url; a later relisting writes one, output unchanged', () => {
+  const fx = makeFixture();
+  try {
+    const a = runHook(HOOK, post('s1', failed()));
+    assert.ok(ctx(a), 'alert directive still printed');
+    assert.deepEqual(awRows(fx), [], 'the alerting call writes no follow-up row');
+    assert.equal(runHook(HOOK, post('s1', armed(URL2))).stdout.trim(), '');
+    assert.deepEqual(awRows(fx), [], 'a url with no alert row writes nothing');
+    const b = runHook(HOOK, post('s1', armed()));
+    assert.equal(b.stdout.trim(), '', 'recovery output unchanged (silent)');
+    const rows = awRows(fx);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].session_id, 's1');
+    assert.equal(rows[0].url, URL1);
+    assert.equal(rows[0].connected, true);
+    assert.ok(rows[0].alert_at && rows[0].relisted_at && rows[0].at);
+    runHook(HOOK, post('s1', armed()));
+    assert.equal(awRows(fx).length, 1, 'same state again: no duplicate row');
+    runHook(HOOK, post('s2', armed()));
+    assert.equal(awRows(fx).length, 1, 'another session has no alert row');
+  } finally { fx.cleanup(); }
+});
+
+test('telemetry: a still-failing relisting writes connected:false', () => {
+  const fx = makeFixture();
+  try {
+    assert.ok(ctx(runHook(HOOK, post('s1', failed()))));
+    assert.equal(runHook(HOOK, post('s1', failed())).stdout.trim(), '');
+    const rows = awRows(fx);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].connected, false);
+  } finally { fx.cleanup(); }
+});

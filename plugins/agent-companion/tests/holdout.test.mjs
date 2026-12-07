@@ -2,7 +2,7 @@
 // Synthetic session ids and project names only; every fixture runs under its own temp home.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, existsSync, mkdtempSync, cpSync, rmSync } from 'node:fs';
+import { readFileSync, mkdirSync, writeFileSync, existsSync, mkdtempSync, cpSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
@@ -19,6 +19,8 @@ function sandbox() {
   const fx = makeFixture();
   const saved = {};
   for (const k of OPT_KEYS) { saved[k] = process.env[`CLAUDE_PLUGIN_OPTION_${k}`]; delete process.env[`CLAUDE_PLUGIN_OPTION_${k}`]; }
+  // Pin the list to the original starting set: these tests exercise the guard; the shipped default list is asserted separately.
+  process.env.CLAUDE_PLUGIN_OPTION_HOLDOUT_FEATURES = 'delegation_guard';
   resetSettingsHomeCache();
   return {
     fx,
@@ -82,6 +84,17 @@ test('the step-down value always differs from the base, and a base already at th
   assert.deepEqual(holdoutChange(brev, 'brevity', { type: 'boolean', default: true }, undefined), { base: 'true', mode: 'false' });
   assert.equal(holdoutChange(brev, 'brevity', { type: 'boolean', default: true }, 'false'), null);
   assert.equal(holdoutChange(brev, 'brevity_telemetry', { type: 'boolean', default: true }, undefined), null);
+});
+
+test('shipped defaults: rate 0.10, the 14 listed features, self_review_parity declared on', () => {
+  const m = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).userConfig ?? JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).options;
+  assert.equal(m.holdout_rate.default, 0.1);
+  const list = m.holdout_features.default.split(',');
+  assert.equal(list.length, 14);
+  for (const e of REGISTRY.filter((x) => x.holdout)) assert.ok(list.includes(e.id), e.id);
+  for (const f of ['checkpoint', 'git_brief', 'knowledge_capture', 'knowledge_check', 'memory_brief', 'poll_guard', 'question_dialog', 'redo_alert', 'self_review_parity', 'session_signals', 'struggle_detector']) assert.ok(list.includes(f), f);
+  assert.equal(m.self_review_parity.type, 'boolean');
+  assert.equal(m.self_review_parity.default, true);
 });
 
 test('holdout_rate is clamped to [0, 0.5]', () => {

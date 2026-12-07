@@ -43,7 +43,7 @@
 
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { passthrough, deny, readStdin } from './lib/context.mjs';
+import { passthrough, deny, readStdin, opt } from './lib/context.mjs';
 import { holdDenyMessage } from './lib/release-watch-state.mjs';
 
 import { readSpawnBrief } from './lib/sg-brief.mjs';
@@ -150,6 +150,9 @@ try {
     projectRoutePlan, selfReviewExpected, selfReviewNote, selfReviewInjected,
   } = projectRouteAndSelfReviewOut;
   ({ model, updatedInput, selfReviewSuffix, def } = projectRouteAndSelfReviewOut);
+  // Switch (0.35.0, holdout-switchable): self_review_parity=false drops the appended protocol suffix. A rung whose agent file carries
+  // the protocol in its body (ac-sonnet-high and up) is NOT affected: that text is not appended by this hook.
+  if (!opt('self_review_parity', true)) { selfReviewSuffix = ''; selfReviewInjected = false; }
   // API review routing (api_review_route; lib/sg-review-route.mjs): decided BEFORE the spawn row so the row carries route and
   // route_reason, applied AFTER hardDenials so a denied spawn is never rewritten. A foreground-block spawn is not routed.
   const reviewRoute = gate1Action === 'block' ? null : await routeReview({

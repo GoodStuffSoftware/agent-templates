@@ -616,3 +616,31 @@ test('compactWindowOption: 0 or a window of at least 100000; anything else is th
   assert.equal(compactWindowOption('abc'), 250000);
   assert.equal(compactWindowOption(undefined), 250000);
 });
+
+test('api-review: a stubbed run writes one api-reviews row (0.35.0)', async () => {
+  const t = rig();
+  try {
+    const sdk = fakeSdk([init(), assistant('m1', txt(`VERDICT: PASS${NL}ok`), { input_tokens: 10, output_tokens: 5 }, { stop: 'end_turn' }), result()]);
+    const r = await t.go(['--runner', 'sdk', '--session-id', 'sess-ar', '--risk', 'mid'], { sdk, fetchImpl: async () => { throw new Error('fetch must not run'); } });
+    assert.equal(r.code, 0, r.out);
+    const rows = readFileSync(join(t.fx.stateDir, 'telemetry', 'api-reviews.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].session_id, 'sess-ar');
+    assert.equal(rows[0].route, 'api');
+    assert.equal(rows[0].risk, 'mid');
+    assert.equal(typeof rows[0].model, 'string');
+    assert.equal(typeof rows[0].usd, 'number');
+    assert.equal(rows[0].in_tok, 10);
+    assert.equal(rows[0].out_tok, 5);
+    assert.equal(rows[0].plan_equiv_units, null);
+  } finally { t.fx.cleanup(); }
+});
+
+test('api-review: a failed run writes no api-reviews row (0.35.0)', async () => {
+  const t = rig();
+  try {
+    const sdk = fakeSdk([init(), assistant('m1', txt('no verdict here'), { input_tokens: 10, output_tokens: 5 }, { stop: 'end_turn' }), result({ result: 'no verdict here' })]);
+    await t.go(['--runner', 'sdk'], { sdk, fetchImpl: async () => { throw new Error('boom'); } });
+    assert.equal(existsSync(join(t.fx.stateDir, 'telemetry', 'api-reviews.jsonl')), false);
+  } finally { t.fx.cleanup(); }
+});

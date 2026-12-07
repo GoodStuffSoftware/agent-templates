@@ -56,7 +56,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import {
-  readStdin, opt, passthrough, sessionIsSubagent, stateFile, readJson, writeJson, tailRecords, noteProcessLoad,
+  readStdin, opt, passthrough, sessionIsSubagent, stateFile, readJson, writeJson, tailRecords, noteProcessLoad, appendLog, telemetryDir,
 } from './lib/context.mjs';
 
 // Overridable only for tests (the plugin's verification suite needs to point
@@ -268,6 +268,30 @@ function buildMessage(prefix, staleList) {
     + ' — type /reload-plugins to load them (its sub-agents pick them up too).';
 }
 
+// One telemetry row per real session load (startup or fresh resume): the running copy, the installed one, whether the stale
+// notice was shown. `recovered` = this load runs the installed version and the previous row for the same project had shown
+// the notice while running != installed (ledger: stale-copy sessions that then recovered). Never changes the hook output.
+function noteSelfUpdate(p, sessionId, cwd, running, entries, rec, shown) {
+  try {
+    if (p.hook_event_name !== 'SessionStart' || (p.source !== 'startup' && p.source !== 'resume')) return;
+    const selfName = running ? running.name : 'agent-companion';
+    const runningVersion = process.env.AGENT_COMPANION_GLOBAL_HOOK ? rec.loadedVersion : (running && running.version);
+    const entry = entries.get(selfName);
+    if (!runningVersion || !entry || !entry.version) return;
+    const project = normalizePath(cwd);
+    const same = runningVersion === entry.version;
+    let recovered = false;
+    if (same) {
+      const prev = tailRecords(join(telemetryDir(), 'self-update.jsonl'), { bytes: 262144, filter: (l) => l.includes('"project"') });
+      const last = prev.filter((r) => r && r.project === project).pop();
+      recovered = Boolean(last && last.shown === true && last.running !== last.installed);
+    }
+    appendLog('self-update.jsonl', {
+      at: new Date().toISOString(), session_id: sessionId, project, running: runningVersion, installed: entry.version, shown: Boolean(shown), recovered,
+    });
+  } catch { /* telemetry never changes the hook */ }
+}
+
 try {
   const p = readStdin();
   // SessionStart also fires inside a subagent that compacts (the payload carries agent_id).
@@ -383,12 +407,14 @@ try {
   const hasNew = staleList.some((s) => !shownSet.has(s.key));
 
   if (staleList.length === 0 || !hasNew) {
+    noteSelfUpdate(p, sessionId, cwd, running, entries, rec, false);
     rec.at = Date.now();
     state[sessionId] = rec;
     writeJson(file, state); // still persist the prune / loadedAt even on a no-op
     passthrough();
   }
 
+  noteSelfUpdate(p, sessionId, cwd, running, entries, rec, staleMap.has(running ? running.name : 'agent-companion'));
   for (const s of staleList) shownSet.add(s.key);
   rec.shown = [...shownSet];
   rec.at = Date.now();

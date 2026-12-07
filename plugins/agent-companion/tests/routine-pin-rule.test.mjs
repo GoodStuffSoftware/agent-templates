@@ -206,3 +206,21 @@ test('hook registrations: RemoteTrigger pre, scheduled-task create post, option 
   const placement = h.PreToolUse.find((e) => JSON.stringify(e).includes('routine-placement.mjs'));
   assert.ok(new RegExp(placement.matcher).test(UPDATE));
 });
+
+test('telemetry: a denied unpinned routine writes one denials.jsonl row (guard routine-pin); a pinned one writes none', () => {
+  const fx = makeFixture();
+  try {
+    const rows = () => { try { return readFileSync(join(fx.stateDir, 'telemetry', 'denials.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+    const body = (model) => ({ tool_name: RT, session_id: 'sess-pin', tool_input: { action: 'create', body: { name: 'x', job_config: jc(model) } }, cwd: fx.dir });
+    runHook(CLOUD, body('sonnet'));
+    assert.equal(rows().length, 0, 'no row when the routine is pinned');
+    const r = runHook(CLOUD, body(undefined));
+    assert.equal(r.json.hookSpecificOutput.permissionDecision, 'deny', 'the deny is unchanged');
+    const d = rows();
+    assert.equal(d.length, 1);
+    assert.equal(d[0].guard, 'routine-pin');
+    assert.equal(d[0].outcome, 'deny');
+    assert.equal(d[0].tool_name, RT);
+    assert.equal(d[0].session_id, 'sess-pin');
+  } finally { fx.cleanup(); }
+});
