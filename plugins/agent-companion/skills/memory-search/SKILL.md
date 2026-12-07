@@ -21,6 +21,10 @@ project's own loaded memory nor the always-loaded instruction files can fill:
 what got solved, decided, or learned somewhere else — or somewhere in this
 same repo that just isn't in context right now.
 
+**Who this is for.** Main sessions already get native recall of their own
+project's auto memory. Use this search from subagents (which do not get that
+recall) and for cross-project or repo-wide lookups.
+
 ## The cloud-session limitation
 
 **In a cloud session there is no `~/.claude/projects` at all** — the user

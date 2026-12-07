@@ -963,6 +963,128 @@ Written by `scripts/daily-checkup.mjs` (the scout starts it in the background; s
 | `changes` | `active` (`{id, activeFrom}` for every `rollout.json` entry in force by the end of the day) and `switchedOn` (ids whose time fell inside the day); both empty without a rollout file |
 | `scanFrom` | where the scan began (the first run looks back at most 8 days) |
 
+### New in 0.35.0: rows that give a feature a metric
+
+These files exist so the feature ledger can count a saving, a benefit or a holdout outcome for features that had none (ADR 0010, addendum 2026-12-07). Each row has `v` and `at` like the files above. Nothing here stores a command, a path or file text; paths are hashed. Which feature reads which file is in the registry (`benefit.source`), not here.
+
+#### `read-cap.jsonl` — a Read cut to the cap
+
+Written by `hooks/read-cap.mjs` when a Read with no limit of a long file is rewritten to `read_cap_lines`.
+
+| field | type | meaning |
+|---|---|---|
+| `session_id`, `agent_id` | string | who read |
+| `path_hash` | string | first 12 hex characters of the SHA-256 of the normalised path, the same hash as `read-dedupe.jsonl`, so a later re-read can be joined |
+| `file_lines` | number | lines in the file |
+| `capped_to` | number | lines the rewritten read returned |
+
+Kept-out estimate: `max(0, file_lines - capped_to)` lines, minus what the same agent read of that file beyond the cap later (from `read-dedupe.jsonl`).
+
+#### `api-reviews.jsonl` — a review routed to API credits
+
+Written by `scripts/api-review.mjs`, one row per review, beside the `source: api-review` row in `review-verdicts.jsonl`.
+
+| field | type | meaning |
+|---|---|---|
+| `session_id` | string | the session that asked |
+| `route` | string | `api` |
+| `model` | string | model the review ran on |
+| `usd` | number | cost in dollars (reported beside the saving, not netted) |
+| `in_tok`, `out_tok` | number | input and output tokens |
+| `risk` | string | the RISK tier of the change |
+| `plan_equiv_units` | number | median plan units of a review of the same tier, from the transcript scan: what the plan did not pay |
+
+#### `allowance.jsonl` — the plan allowance line and where the worker ended
+
+Written where `allowance/<agent_id>.meter.json` is updated (`hooks/plan-meter-sample.mjs`).
+
+| field | type | meaning |
+|---|---|---|
+| `session_id`, `agent_id` | string | the worker |
+| `allowance_pct` | number | the share of the weekly limit its BUDGET line allowed |
+| `notice_80`, `notice_100` | boolean | whether the 80% and 100% notices were shown |
+| `final_pct` | number | share used when the row was written |
+
+Overrun is `max(0, final_pct - allowance_pct)`; the holdout compares it between arms.
+
+#### `ladder-check.jsonl` — the ladder check
+
+Written by `hooks/ladder-check.mjs` at session start, one row per check.
+
+| field | type | meaning |
+|---|---|---|
+| `session_id` | string | the session |
+| `kind` | `missing` \| `broken` \| `stale-copy` \| `none` | what was found; `none` means the ladder was fine |
+| `told` | boolean | whether a notice went to the lead |
+
+The benefit is the rows with `kind` other than `none`.
+
+#### `self-update.jsonl` — the stale-copy check
+
+Written by `hooks/self-update.mjs` at session start.
+
+| field | type | meaning |
+|---|---|---|
+| `session_id` | string | the session |
+| `running` | string | the plugin version this session loaded |
+| `installed` | string | the newest installed version |
+| `shown` | boolean | whether the stale-copy notice was shown |
+| `recovered` | boolean | set on the same project's next session start when `running` equals `installed` |
+
+#### `artifact-watch.jsonl` — follow-up rows
+
+`hooks/artifact-watch.mjs` also writes a row when an ArtifactComments listing shows a watch that had raised an alert in `state/artifact-watch-alerts.jsonl` is connected again.
+
+| field | type | meaning |
+|---|---|---|
+| `session_id`, `url` | string | the watch (`url` is the artifact URL) |
+| `alert_at` | ISO 8601 string | when the alert was raised |
+| `relisted_at` | ISO 8601 string | when the listing showed it again |
+| `connected` | boolean | the listing's `connected` value |
+
+A row with `connected: true` counts as a failed watch caught and repaired.
+
+#### `checkpoint.jsonl` — restore rows
+
+`hooks/checkpoint-trigger.mjs` writes a row on the SessionStart path after compaction, beside the save rows.
+
+| field | type | meaning |
+|---|---|---|
+| `session_id` | string | the session |
+| `marker` | string | the checkpoint marker restored |
+| `injected_chars` | number | characters of the restore text injected |
+| `files` | number | files the restored checkpoint listed |
+
+The holdout counter `post_compact_rereads` is counted from transcripts, not from this file.
+
+#### `status-checks.jsonl` — the session-start checks
+
+Written by `hooks/window-check.mjs`, one row per check run.
+
+| field | type | meaning |
+|---|---|---|
+| `session_id` | string | the session |
+| `check` | string | `window_check`, `chip_check` or `publish_check` |
+| `path_hash` | string | hash of the file the check looked at |
+| `shown` | boolean | whether a note was shown |
+| `resolved` | boolean | set when a later edit to the same file fixed the finding (for `window_check`, a `windowsHide` fix) |
+
+#### `session-signals.jsonl` — the session-start catch-up line
+
+Written by `hooks/session-delta.mjs`.
+
+| field | type | meaning |
+|---|---|---|
+| `session_id` | string | the session |
+| `kind` | string | the kind of signal surfaced |
+| `items` | number | signals in the line |
+| `chars` | number | characters injected (the cost side) |
+
+#### Changes to existing files
+
+- `resource-gate.jsonl`: a `queued` row carries `wait_ms`, how long the command waited for another heavy run to release the slot. Above 0 means a run was serialized; that count is the gate's benefit.
+- `denials.jsonl`: a new `guard` value, `routine-pin` (written by `hooks/cloud-routine-pin.mjs`): a routine create or update with no model pin was denied.
+
 ## Spawn nesting depth — NOT logged, and why
 
 `spawns.jsonl` does not carry a `depth` field (how many spawn-levels deep this
@@ -1046,7 +1168,7 @@ notice.
 
 ## Feature holdout (`telemetry/holdout.jsonl`)
 
-A small share of sessions run with one feature stepped down one level from its effective value, so the feature ledger can compare a feature's saving or benefit against sessions where it ran lower (ADR 0010). The step is part of the registry (`holdout` in `scripts/lib/feature-registry.mjs`): the delegation guard goes block to warn, or warn to off; a feature whose holdout mode is a single value (off) goes on to off. Per feature and independently, a session is held out when a sha256 of `session_id`, the feature id and the fixed salt `ac-holdout-v1` falls below `holdout_rate` (default 0.05, shipped value; clamped to 0 to 0.5; 0 disables holdouts). Subagents share the parent session id, so a whole session, workers included, sits in one arm. `holdout_features` (default `delegation_guard`, a shipped starting set of one) lists the features the rate applies to. Only token-class features that carry a `holdout` mode can be listed; safety guards never are.
+A small share of sessions run with one feature stepped down one level from its effective value, so the feature ledger can compare a feature's saving or benefit against sessions where it ran lower (ADR 0010). The step is part of the registry (`holdout` in `scripts/lib/feature-registry.mjs`): the delegation guard goes block to warn, or warn to off; a feature whose holdout mode is a single value (off) goes on to off. Per feature and independently, a session is held out when a sha256 of `session_id`, the feature id and the fixed salt `ac-holdout-v1` falls below `holdout_rate` (default 0.10 from 0.35.0, was 0.05; shipped value; clamped to 0 to 0.5; 0 disables holdouts). Subagents share the parent session id, so a whole session, workers included, sits in one arm. `holdout_features` (default from 0.35.0: every registry feature that declares a `holdout`; see ADR 0010) lists the features the rate applies to. Only token-class features that carry a `holdout` mode can be listed; safety guards never are.
 
 A session is ELIGIBLE for a listed feature when the step-down value differs from the base (the effective value without a holdout; a base already off has nothing lower) and the base comes from the default or the feature is listed in `holdout_override_explicit` (default empty; listing it is your consent). An explicitly empty setting counts as unset, so as default. Ineligible sessions get no row and no override. The model is never told it is held out.
 
