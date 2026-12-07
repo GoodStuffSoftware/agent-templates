@@ -37,3 +37,17 @@ test('finding 3: API review rows stay out of the review denominator', () => {
   assert.equal(of(sub).control_n, 3);
   assert.equal(of(api).control_n, 0, 'API review rows are not in the denominator');
 });
+
+test('finding 6: a corrections outcome (placeholder unitsPer) is report-only; status falls back to the usage driver', () => {
+  for (const id of ['struggle_detector', 'knowledge_capture', 'question_dialog']) assert.equal(REGISTRY.find((e) => e.id === id).holdout.outcome.placeholder, true, id);
+  assert.equal(REGISTRY.find((e) => e.id === 'git_brief').holdout.outcome.placeholder, undefined);
+  const mk = ([sid, u, corr]) => [sid, { proj: 'p', mainUnits: u, subUnits: 0, start: H0 + 36e5, corrections: corr, partials: 0, denies: 0 }];
+  const t = Array.from({ length: 40 }, (_, i) => [`t${i}`, 10, 5 + (i % 3)]); const c = Array.from({ length: 60 }, (_, i) => [`c${i}`, 10, 1 + (i % 3)]);
+  const all = [...t, ...c];
+  const scan = { sessions: new Map(all.map(mk)), injections: [], totalUnits: 1000, files: 1, denyRows: [] };
+  const [e] = holdoutEstimates({ scan, rows: outRows(t, c, 'struggle_detector'), total: 1000 });
+  assert.equal(e.outcome.report_only, true); assert.equal(e.outcome.counter, 'corrections');
+  assert.ok(e.outcome.saving.lo_pct > 0, 'the placeholder outcome alone would prove it');
+  assert.equal(e.net.driver, 'usage', 'but it does not drive');
+  assert.notEqual(e.status, 'proven', 'usage is identical in both arms: no proof');
+});

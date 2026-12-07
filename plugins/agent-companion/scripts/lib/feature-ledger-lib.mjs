@@ -482,7 +482,7 @@ function outcomeEstimate({ treated, control, ids, o, reviews, costPct, total, n 
   const sv = { share_pct: share(sc(d.diff)), lo_pct: share(sc(d.lo)), hi_pct: share(sc(d.hi)) };
   const net = (x) => (x == null ? null : x - costPct);
   return {
-    counter, kind: rate ? 'rate' : 'count', unit_each: unit, unit_source: measured ? 'measured' : 'registry', treated_n: t.length, control_n: c.length,
+    counter, report_only: !!o.placeholder, kind: rate ? 'rate' : 'count', unit_each: unit, unit_source: measured ? 'measured' : 'registry', treated_n: t.length, control_n: c.length,
     treated_mean: d.treated_mean, control_mean: d.control_mean, diff: sc(d.diff), lo: sc(d.lo), hi: sc(d.hi),
     saving: sv, cost_pct: costPct, net: { share_pct: net(sv.share_pct), lo_pct: net(sv.lo_pct), hi_pct: net(sv.hi_pct) },
   };
@@ -501,13 +501,13 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
     const u = est.usage;
     const n = control.length; const share = (x) => (x == null ? null : pct(x * n, total));
     // The outcome counter of the registry holdout, when it names one. It drives status (its saving net of the feature cost) except for
-    // dialog_queue_minutes, whose unitsPer is a placeholder: there the usage difference keeps driving and the outcome is reported.
+    // an outcome whose registry unitsPer is a placeholder (dialog_queue_minutes, corrections): there the usage difference keeps driving and the outcome is reported (report_only).
     let oc = null;
     if (reg?.holdout?.outcome) {
       const ids = new Map(); for (const sid of g.treated) { const s = scan.sessions.get(sid); if (s) ids.set(s, sid); } for (const sid of g.control) { const s = scan.sessions.get(sid); if (s) ids.set(s, sid); }
       oc = outcomeEstimate({ treated, control, ids, o: reg.holdout.outcome, reviews, costPct, total, n });
     }
-    const driven = oc && oc.counter !== 'dialog_queue_minutes' && oc.net.lo_pct != null;
+    const driven = oc && !oc.report_only && oc.net.lo_pct != null;
     const dn = driven ? oc.net : { lo_pct: share(u.lo), hi_pct: share(u.hi) }; const dd = driven ? oc.diff : u.diff;
     // A driving rate (review_fix) compares only the sessions that had a review: maturity counts those treated sessions.
     const nT = driven && oc.kind === 'rate' ? oc.treated_n : treated.length; const nC = driven && oc.kind === 'rate' ? oc.control_n : control.length;
