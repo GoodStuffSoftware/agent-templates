@@ -40,9 +40,11 @@ test('every hook script maps to exactly one entry', () => {
 });
 
 
+// Hook scripts the 0.36.0 hooks leg (L11) adds; remove an entry once its file exists.
+const PENDING_HOOKS = ['lesson-recall.mjs', 'code-store.mjs'];
 test('no entry lists a hook script or an option that does not exist', () => {
   const files = new Set(hookFiles());
-  const stale = REGISTRY.flatMap((e) => e.hooks.filter((h) => !files.has(h)).map((h) => `${e.id}: ${h}`));
+  const stale = REGISTRY.flatMap((e) => e.hooks.filter((h) => !files.has(h) && !PENDING_HOOKS.includes(h)).map((h) => `${e.id}: ${h}`));
   assert.deepEqual(stale, []);
   const keys = declaredOptions().map((o) => o.key);
   const dead = REGISTRY.flatMap((e) => e.options.filter((p) => !keys.some((k) => entriesForOption(k, [{ options: [p] }]).length)).map((p) => `${e.id}: ${p}`));
@@ -185,4 +187,46 @@ test('a registry that breaks the rules is reported', () => {
   assert.match(p, /safety is measured by incidents/);
   assert.match(p, /infrastructure may not inject/);
   assert.match(p, /needs a saving or a benefit/);
+});
+
+test('0.36.0 entries: code_index and lesson_recall are held out, code_store is infrastructure', () => {
+  const ci = entryById('code_index');
+  assert.equal(ci.class, 'token');
+  assert.deepEqual(ci.options, ['code_index', 'code_index_projects', 'code_index_budget_tokens', 'code_index_grep_narrow', 'code_index_read_narrow', 'code_index_callgraph']);
+  assert.deepEqual(ci.hooks, []);
+  assert.equal(ci.cost, 'inject');
+  assert.equal(ci.saving.method, 'holdout');
+  assert.equal(ci.holdout.mode, 'off');
+  const lr = entryById('lesson_recall');
+  assert.deepEqual(lr.options, ['lesson_recall*']);
+  assert.deepEqual(lr.hooks, ['lesson-recall.mjs']);
+  assert.equal(lr.cost, 'inject');
+  assert.equal(lr.saving.method, 'holdout');
+  assert.equal(lr.holdout.mode, 'off');
+  const cs = entryById('code_store');
+  assert.equal(cs.infrastructure, true);
+  assert.equal(cs.cost, 'none');
+  assert.equal(cs.saving.method, 'none');
+  assert.equal(cs.holdout, undefined, 'code_store is never held out');
+  assert.deepEqual(cs.hooks, ['code-store.mjs']);
+  assert.deepEqual(cs.options, ['code_store', 'code_store_roots', 'code_store_excludes', 'transcript_store', 'transcript_store_keep_days']);
+});
+
+test('0.36.0 options ship off; code_index and lesson_recall are in the default holdout list', () => {
+  const decl = new Map(declaredOptions().map((o) => [o.key, o.default]));
+  for (const k of ['code_store', 'transcript_store', 'code_index', 'code_index_grep_narrow', 'code_index_read_narrow', 'code_index_callgraph', 'lesson_recall']) assert.equal(decl.get(k), false, k);
+  assert.equal(decl.get('transcript_store_keep_days'), 0);
+  assert.equal(decl.get('code_index_budget_tokens'), 1500);
+  for (const k of ['code_store_roots', 'code_store_excludes', 'code_index_projects']) assert.equal(decl.get(k), '', k);
+  const list = decl.get('holdout_features').split(',');
+  assert.ok(list.includes('code_index') && list.includes('lesson_recall'));
+  assert.ok(!list.includes('code_store'));
+  assert.deepEqual(registryProblems(REGISTRY, { defaults: decl }), []);
+});
+
+test('shippedOff exempts only the equals-default check', () => {
+  const reg = [{ id: 'f', class: 'token', options: [], hooks: [], guards: [], cost: 'inject', saving: { metric: 'x', method: 'none' }, benefit: null, holdout: { mode: 'off', shippedOff: true } }];
+  assert.deepEqual(registryProblems(reg, { defaults: { f: false } }), []);
+  reg[0].holdout = { mode: 'off' };
+  assert.match(registryProblems(reg, { defaults: { f: false } }).join(), /equals the option default/);
 });

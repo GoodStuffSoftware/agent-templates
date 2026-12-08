@@ -22,6 +22,7 @@
 //             feature) takes in the held-out arm; it must differ from that option's default. 'step' lowers a guard one level
 //             from its effective value (block to warn, warn to off). outcome.counter is one of OUTCOME_NAMES (a per-session
 //             counter compared between arms); unitsPer is the fallback usage units one event is worth.
+//             shippedOff: true marks a feature that ships off (mode 'off' equals its default); the equals-default check skips it.
 //   proposed  'deprecate' | 'merge:<feature id>': the maintainer's proposal after the 0.35.0 metric review; the ledger
 //             prints it, nothing is removed until the maintainer decides (ADR 0010).
 // Every entry has a saving or a benefit (a saving of method 'none' is the explicit "no metric yet" mark).
@@ -141,6 +142,15 @@ export const REGISTRY = [
   { id: 'read_budget', class: T, options: ['read_budget*'], hooks: ['bash-read.mjs'], guards: [], cost: 'inject+deny',
     saving: est('read lines refused at the per-file budget'), benefit: null },
   { id: 'code_graph', class: T, options: ['code_graph*'], hooks: [], guards: [], cost: 'inject', saving: hold('search calls avoided'), benefit: null },
+  // 0.36.0 (ADR 0010, code-index plan section 2). Ship off, so holdout mode 'off' equals the option default: shippedOff marks that
+  // as intended (the holdout only acts once the operator turns the feature on). The code_index hooks live inside shared hook scripts.
+  { id: 'code_index', class: T, holdout: { mode: 'off', shippedOff: true },
+    options: ['code_index', 'code_index_projects', 'code_index_budget_tokens', 'code_index_grep_narrow', 'code_index_read_narrow', 'code_index_callgraph'], hooks: [], guards: [], cost: 'inject',
+    saving: hold('discovery tokens per session, held-out vs control'), benefit: null },
+  { id: 'lesson_recall', class: T, holdout: { mode: 'off', shippedOff: true }, options: ['lesson_recall*'], hooks: ['lesson-recall.mjs'], guards: [], cost: 'inject',
+    saving: hold('rework tokens on files with anchored lessons, held-out vs control'), benefit: null },
+  { id: 'code_store', class: T, infrastructure: true, options: ['code_store', 'code_store_roots', 'code_store_excludes', 'transcript_store', 'transcript_store_keep_days'], hooks: ['code-store.mjs'], guards: [], cost: 'none',
+    saving: none('storage for code_index and lesson_recall'), benefit: null },
   // Safety: machine contention (out-of-memory and stalled runs); the benefit is heavy runs that waited for another one.
   { id: 'resource_gate', class: S, options: ['resource_gate*', 'worktree_remove_safe', 'node_switch_command', 'cloud_test_hint_min', 'shared_resources_line', 'reap_*', 'stuck_holder_policy', 'live_capacity'],
     hooks: [], guards: [], cost: 'inject', saving: null,
@@ -262,7 +272,7 @@ export function registryProblems(registry = REGISTRY, opts = {}) {
         if (!o || typeof o !== 'object' || !OUTCOME_NAMES.includes(o.counter)) out.push(`${e.id}: holdout outcome counter ${o && o.counter} is not in OUTCOME_NAMES`);
         if (!o || typeof o !== 'object' || typeof o.unitsPer !== 'number' || !Number.isFinite(o.unitsPer) || !(o.unitsPer > 0)) out.push(`${e.id}: holdout outcome unitsPer must be a positive number`);
       }
-      if (defaults.has(e.id)) {
+      if (defaults.has(e.id) && !e.holdout.shippedOff) {
         const d = defaults.get(e.id);
         const stepBase = /^block$/i.test(String(d ?? '')) ? 'block' : OFF_LIKE.test(String(d ?? '').trim()) ? 'off' : 'warn';
         if (e.holdout.mode === 'off' ? OFF_LIKE.test(String(d ?? '').trim()) : stepBase === 'off') out.push(`${e.id}: holdout mode ${e.holdout.mode} equals the option default ${JSON.stringify(d)}`);

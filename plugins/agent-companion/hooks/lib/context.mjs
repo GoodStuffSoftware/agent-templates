@@ -2744,7 +2744,7 @@ function holdoutAssignment(sid) {
   const override = new Set(listOption(resolveOptionBase('holdout_override_explicit').raw));
   const rate = clampRate(coerceOption(resolveOptionBase('holdout_rate').raw, 0.1));
   if (rate > 0 && featureRegistry) {
-    const listed = new Set(listOption(resolveOptionBase('holdout_features').raw ?? 'checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,redo_alert,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity'));
+    const listed = new Set(listOption(resolveOptionBase('holdout_features').raw ?? 'checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,redo_alert,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index,lesson_recall'));
     for (const e of eligibleFeatures(featureRegistry.REGISTRY)) {
       if (!listed.has(e.id)) continue;
       const baseRes = resolveOptionBase(e.id);
