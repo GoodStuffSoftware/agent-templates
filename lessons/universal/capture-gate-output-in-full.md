@@ -1,6 +1,6 @@
 ---
 id: capture-gate-output-in-full
-title: Capture a gate's output in full — a pipeline truncation destroys the evidence and lies about the exit code
+title: Capture a gate's output in full: a pipeline truncation destroys the evidence and lies about the exit code
 scope: [universal]
 requires: {}
 status: active
@@ -8,7 +8,7 @@ since: 2026-09-14
 provenance: [contrib-2]
 corroborated: 2
 ---
-A gate ran a unit suite as `{{RUNNER}} 2>&1 | tail -6`. The run reported two failed test FILES, but the tail window kept only the summary and discarded the FAIL lines, so the failing files could never be named. Worse, the failure set turned out to be non-deterministic under load, so re-running could not recover them — the evidence was gone permanently. A second defect rode along: in a pipeline the shell reports the LAST command's status, so the recorded exit code was the truncator's zero and the gate looked like it passed.
+A gate ran a unit suite as `{{RUNNER}} 2>&1 | tail -6`. The run reported two failed test FILES, but the tail window kept only the summary and discarded the FAIL lines, so the failing files could never be named. Worse, the failure set turned out to be non-deterministic under load, so re-running could not recover them: the evidence was gone permanently. A second defect rode along: in a pipeline the shell reports the LAST command's status, so the recorded exit code was the truncator's zero and the gate looked like it passed.
 
 **Capture the complete output to a file and read the file:**
 

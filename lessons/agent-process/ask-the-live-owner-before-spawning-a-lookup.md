@@ -11,6 +11,7 @@ corroborated: 1
 A lead spawned a lookup worker to learn why a scheduled routine was running in a degraded mode. The operator refused: a local session already owned that area and could simply be messaged. The owner already holds the answer and its own history; a fresh lookup costs tokens, rebuilds context from files and can contradict the owner.
 
 **How to apply:**
+
 - Before spawning an investigator, list live sessions ({{LIST_SESSIONS_CMD}}) and match the topic to an owner (ads, mobile builds, error triage, stats).
 - If one exists, send it the question and ask it to answer the requester directly.
 - When the operator says "the X agent", they mean that existing session, not a new one.

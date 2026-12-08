@@ -11,6 +11,7 @@ corroborated: 1
 A hook that front-loads one small line (branch, dirty files, upstream distance, whether a named change has landed) to replace exploratory calls cannot be judged by per-session totals: session size ranges from a few turns to hundreds of calls, so the saving drowns in noise.
 
 **How to apply:** judge it on four numbers.
+
 - The rate of the calls it replaces, per 1,000 tool calls and per agent in its first five calls, before and after.
 - Cost per start (a line of about 400 characters is about 120 tokens).
 - Delivery rate: a hook that times out delivers nothing, silently (14% of starts in one trial, 4% after a fix).

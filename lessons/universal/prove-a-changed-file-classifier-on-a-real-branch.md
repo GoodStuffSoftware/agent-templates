@@ -1,6 +1,6 @@
 ---
 id: prove-a-changed-file-classifier-on-a-real-branch
-title: A changed-file classifier decides gate cost — run it on a real rebased branch and classify the whole branch, not the tip
+title: A changed-file classifier decides gate cost: run it on a real rebased branch and classify the whole branch, not the tip
 scope: [universal]
 requires: {}
 status: active
@@ -13,6 +13,7 @@ A pre-push classifier picks the test subset from `git diff --name-only <base>` w
 Two more traps in the same classifier: diffing only the tip commit lets a branch whose last commit is docs-only classify as "skip" although an earlier commit changed production code (caught only by a fail-closed gate at merge); and any dependency-manifest change beyond scripts/version, or a lockfile change, forces the full suite, so gate cost depends on the file list, not on how code-like the branch looks.
 
 **How to apply:**
+
 - **Settle a theory about a tool by running the tool on a real case** before telling anyone.
 - **Check what the base ref resolves to per branch:** `git rev-parse --abbrev-ref --symbolic-full-name @{u}`.
 - **Classify the whole branch against the merge base**, never the last commit.

@@ -11,6 +11,7 @@ corroborated: 1
 When a remote connector's server gains tools in a deploy, sessions already open keep the list they loaded. A refresh in the connector settings did not change it, and the session's reconnect tool refuses a connector that reports "connected". Servers that declare `listChanged: false` cannot push the change.
 
 **How to apply:**
+
 - First confirm the server's own `tools/list` shows the new count.
 - Do not ask the operator to refresh or reconnect, and do not start a new session.
 - Switch the connector off for this session and end the turn; then switch it on and end the turn. The new tools appear after about 15 seconds.

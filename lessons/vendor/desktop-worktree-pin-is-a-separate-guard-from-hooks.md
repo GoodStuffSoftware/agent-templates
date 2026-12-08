@@ -1,6 +1,6 @@
 ---
 id: desktop-worktree-pin-is-a-separate-guard-from-hooks
-title: A desktop app's worktree pin is a separate guard from hooks — give same-repo parallel writers their own isolated worktree
+title: A desktop app's worktree pin is a separate guard from hooks: give same-repo parallel writers their own isolated worktree
 scope: [vendor:anthropic]
 requires: { harness: claude-desktop }
 status: active
@@ -17,6 +17,7 @@ Parallel writer subagents spawned from a lead session were refused when they tri
 **Anti-pattern: a fallback in the brief for a refused write.** "If Write/Edit is refused, edit through Bash/node" turns a correct refusal into a complete bypass of the guard. A refusal means the write target is wrong. The brief should say: stop and report to `{{LEAD_SESSION}}`, do not route around it.
 
 **Related hook lesson.** A write-target guard that classifies `.claude/worktrees/*` by PATH alone denies deliberately named worktrees. Key on the worktree's actual branch instead:
+
 - read `<root>/.git` to find the gitdir, then read its HEAD, spawning no git process;
 - allow named work-branch prefixes (`feat/`, `fix/`, `docs/`, `chore/`);
 - deny `claude/*`, detached HEAD, and anything unreadable (fail closed);

@@ -1,6 +1,6 @@
 ---
 id: hook-commands-before-the-stdin-read-can-eat-the-pushed-refs
-title: A hook's early commands inherit the pushed-ref pipe — a drained stdin silently skips the whole gate
+title: A hook's early commands inherit the pushed-ref pipe: a drained stdin silently skips the whole gate
 scope: [universal]
 requires: {}
 status: active
@@ -13,6 +13,7 @@ A pre-push hook receives the pushed refs on its standard input, and it can be re
 **Why it misleads:** the capture line looks like the first thing the hook does and the commands above it look like harmless preflight. Stdin is an inherited, consumable resource, not a parameter.
 
 **How to apply:**
+
 - **Capture stdin into a variable as the very first executable line**, or redirect every command above the capture from the null device.
 - **Audit each line above the capture.** Shell options and env exports consume nothing; any external command must be redirected.
 - **Add two tests:** a behavioural one (a stub that drains stdin must still leave the hook able to see the refs and reach the gate) and a structural one that walks every executable line above the capture and fails unless it consumes no stdin by construction or carries an explicit redirect, so a later addition cannot reintroduce the bypass.

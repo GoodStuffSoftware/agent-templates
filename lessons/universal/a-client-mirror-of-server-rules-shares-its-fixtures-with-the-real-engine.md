@@ -11,6 +11,7 @@ corroborated: 1
 A client pre-check that predicts what the server will refuse (to skip a doomed network call and name the reason) silently drifts when either side changes.
 
 **How to apply:**
+
 - Keep ONE fixture table: input, expected accept or refuse, rule id.
 - Two tests read it: a unit test runs the mirror per row; an emulator test runs the same rows against the real rules engine. Every rule id needs a refuse row, every target an accept row.
 - Mirror only stateless rules. State-dependent ones (existing document, monotonic fields, post-write size) stay with the server's own refusal path.
