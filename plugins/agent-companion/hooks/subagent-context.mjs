@@ -48,14 +48,14 @@
 import { readStdin, opt, passthrough, deny, recordDenial, callerIsSubagent, appendLog, writeAndExit } from './lib/context.mjs';
 import { knowledgeBeforeTool } from './lib/knowledge-hook.mjs';
 import { fileURLToPath } from 'node:url';
-import { resolve as resolvePath } from 'node:path';
+import { realpathSync } from 'node:fs';
 
-const IS_MAIN = (() => { try { return !!process.argv[1] && resolvePath(fileURLToPath(import.meta.url)) === resolvePath(process.argv[1]); } catch { return false; } })();
-const DEF_SHAPE = /^(?:(?:exports+)?(?:defaults+)?(?:asyncs+)?(?:function|class|interface|type|enum|const|let|var|def|fn|struct|trait)s+)?([A-Za-z_][A-Za-z0-9_]{2,})$/;
+const IS_MAIN = (() => { try { return !!process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]); } catch { return false; } })();
+const DEF_SHAPE = /^(?:(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let|var|def|fn|struct|trait)\s+)?([A-Za-z_][A-Za-z0-9_]{2,})$/;
 
 // PreToolUse Grep (0.36.0, option code_index): a definition-shaped pattern (an identifier, or a declaration keyword plus
 // one) gets up to 3 index definitions as additionalContext, logged as a rewrite row of kind grep-context. Read-only, fails open to ''.
-// Narrowing the Grep to candidate files (code_index_grep_narrow) is not built in this leg.
+// Narrowing the Grep to candidate files is not built (the reserved option was removed in 0.36.0).
 export async function grepContext(p) {
   try {
     if (!p || p.tool_name !== 'Grep' || typeof p.tool_input?.pattern !== 'string') return '';

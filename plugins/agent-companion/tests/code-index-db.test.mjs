@@ -4,11 +4,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { makeFixture } from './helpers.mjs';
 import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
 import {
   sqliteAvailable, zstdAvailable, SCHEMA_VERSION, openCodeDb, openTranscriptsDb, closeDb, transaction,
   getMeta, setMeta, internName, compressText, decompressText, codeDbPath,
 } from '../scripts/lib/code-index/db.mjs';
 
+const DB_MJS = new URL('../scripts/lib/code-index/db.mjs', import.meta.url).href;
 const skip = sqliteAvailable() ? false : 'node:sqlite with FTS5 not available';
 
 function withStore(fn) {
@@ -44,6 +47,32 @@ test('reopen is idempotent and keeps data; newer schema is refused', { skip }, (
   closeDb(db);
   assert.throws(() => openCodeDb(), /newer than this plugin/);
 }));
+
+test('item 5: a first open that waited on the write lock re-reads the schema version and does not run the DDL twice', { skip }, async () => {
+  const fx = makeFixture();
+  try {
+  const { DatabaseSync } = await import('node:sqlite');
+  mkdirSync(fx.stateDir, { recursive: true });
+  const p = join(fx.stateDir, 'mig.db');
+  const h = new DatabaseSync(p);
+  h.exec('PRAGMA journal_mode=WAL');
+  h.exec('BEGIN IMMEDIATE'); // the "first opener" holds the write lock while the second one is already past its version check
+  const code = `const { openCodeDb } = await import(process.env.DBMJS); const db = openCodeDb({ path: process.env.DB }); console.log(db.prepare("SELECT value FROM meta WHERE key='schema'").get().value); db.close();`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', code], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, DBMJS: DB_MJS, DB: p } });
+  let out = ''; let err = '';
+  child.stdout.on('data', (d) => { out += d; }); child.stderr.on('data', (d) => { err += d; });
+  const done = new Promise((resolve) => child.on('exit', resolve));
+  await new Promise((r) => setTimeout(r, 2000)); // the child has read schema 0 and is waiting in BEGIN IMMEDIATE (busy timeout 5 s)
+  h.exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID");
+  h.exec("INSERT INTO meta VALUES('schema','1'),('tokenizer','1')");
+  h.exec('CREATE TABLE repo(x)'); // a stand-in for the full v1 schema: running the real DDL on top of it would fail with "already exists"
+  h.exec('COMMIT');
+  h.close();
+  const rc = await done;
+  assert.equal(rc, 0, `second opener failed: ${err.slice(0, 300)}`);
+  assert.equal(out.trim(), '1');
+  } finally { fx.cleanup(); }
+});
 
 test('contentless_delete FTS: insert, match, delete by rowid', { skip }, () => withStore(() => {
   const db = openCodeDb();

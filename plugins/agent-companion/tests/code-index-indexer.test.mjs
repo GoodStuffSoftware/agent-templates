@@ -2,14 +2,15 @@
 import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, unlinkSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { sqliteAvailable, openCodeDb, closeDb } from '../scripts/lib/code-index/db.mjs';
+import { sqliteAvailable, openCodeDb, closeDb, withWriteLock, LockBusyError, touchLock, lockHolder, takeLock, dropLock, LOCK_STALE_MS, getMeta, setMeta, viewTokenizerStale, TOKENIZER_VERSION } from '../scripts/lib/code-index/db.mjs';
+import { sweepViews } from '../scripts/lib/code-index/sweep.mjs';
 import { reindexView, reindexPaths, checkAnchors, gcOrphanContent } from '../scripts/lib/code-index/indexer.mjs';
 import { storeFrontmatterAnchors, hash8 } from '../scripts/lib/code-index/anchors.mjs';
-import { runJob, takeLock, dropLock, lockHolder } from '../scripts/lib/code-index/index-worker.mjs';
+import { runJob } from '../scripts/lib/code-index/index-worker.mjs';
 
 const skip = !sqliteAvailable();
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'ci-idx-')));
@@ -181,5 +182,219 @@ test('anchor staleness: fresh, changed, stale, moved, missing, path-only', { ski
     assert.equal(st['docs/gone.md'].status, 'missing');
     const again = checkAnchors(db, { repoKey: 'acme/anch' });
     assert.equal(again.checked, 7);
+  } finally { closeDb(db); }
+});
+
+// ---- 0.36.0 index concurrency fixes ----------------------------------------------------------------------------------
+
+test('item 1: a file edited between the listing and the read is skipped and stays dirty', { skip }, async () => {
+  const repo = makeRepo('stale-read', { 'a.js': 'function first() {}\n', 'b.js': 'function second() {}\n' });
+  const db = open();
+  try {
+    // The parser runs between the listing and the read of the next file: it edits b.js while a.js is being parsed.
+    const racing = { name: 'race@1', parse(arg) { if (arg.path === 'a.js') put(repo, 'b.js', 'function second() {}\nfunction sneaked() {}\n'); return fakeParser.parse(arg); } };
+    let r = await reindexView(db, repo, { parser: racing });
+    assert.equal(r.skipped >= 1, true, 'the changed file is counted as skipped');
+    const stored = () => db.prepare('SELECT vf.path FROM view_file vf WHERE vf.view_id = ? ORDER BY vf.path').all(r.viewId).map((x) => x.path);
+    assert.deepEqual(stored(), ['a.js'], 'no row stored for b.js under the stale listing');
+    // The next pass lists the new text and stores it under its own OID.
+    r = await reindexView(db, repo, { parser: fakeParser });
+    assert.equal(r.added, 1);
+    assert.deepEqual(stored(), ['a.js', 'b.js']);
+    assert.equal(count(db, "SELECT count(*) AS n FROM symbol_fts WHERE symbol_fts MATCH 'sneaked'"), 1);
+  } finally { closeDb(db); }
+});
+
+const DB_MJS = new URL('../scripts/lib/code-index/db.mjs', import.meta.url).href;
+const lockFile = join(root, 'lock.json'); // openCodeDb({ path: <root>/code.db }) keeps its lock next to the db
+
+test('item 2: a busy write lock throws LockBusyError from every library write path', { skip }, async () => {
+  const dir = join(root, 'busy'); mkdirSync(dir, { recursive: true });
+  const p = join(dir, 'busy.db');
+  const a = openCodeDb({ path: p }); const b = openCodeDb({ path: p });
+  try {
+    withWriteLock(a, () => {
+      assert.throws(() => withWriteLock(b, () => 1, { waitMs: 100 }), (e) => e instanceof LockBusyError && e.code === 'ELOCKBUSY');
+      assert.throws(() => gcOrphanContent(b), LockBusyError, 'gc takes the same lock');
+      assert.throws(() => checkAnchors(b), LockBusyError, 'anchor checks take it too');
+      assert.throws(() => storeFrontmatterAnchors(b, 'm', [{ repo: 'x/y', path: 'a.js', symbol: null, kind: 'file' }]), LockBusyError, 'anchor writes take it too');
+      assert.equal(withWriteLock(a, () => 'reentrant'), 'reentrant', 'the holder re-enters');
+    });
+    assert.equal(lockHolder(Date.now(), join(dir, 'lock.json')), null, 'released after the holder finished');
+    assert.equal(withWriteLock(b, () => 'free', { waitMs: 100 }), 'free');
+    // A throw inside releases the lock too.
+    assert.throws(() => withWriteLock(a, () => { throw new Error('boom'); }), /boom/);
+    assert.equal(withWriteLock(b, () => 'free again', { waitMs: 100 }), 'free again');
+  } finally { closeDb(a); closeDb(b); }
+});
+
+test('item 2: the lock is held for the whole async reindex and released after', { skip }, async () => {
+  const repo = makeRepo('held', { 'a.js': 'function held() {}\n' });
+  const db = open();
+  try {
+    let during = null;
+    const watching = { name: 'watch@1', parse(arg) { during = lockHolder(Date.now(), lockFile); return fakeParser.parse(arg); } };
+    await reindexView(db, repo, { parser: watching });
+    assert.equal(during?.pid, process.pid, 'this process held the lock while parsing');
+    assert.equal(lockHolder(Date.now(), lockFile), null, 'released at the end');
+  } finally { closeDb(db); }
+});
+
+test('item 2: two processes writing at once are serialised', { skip }, async () => {
+  const dir = join(root, 'two'); mkdirSync(dir, { recursive: true });
+  const p = join(dir, 'two.db');
+  closeDb(openCodeDb({ path: p }));
+  const code = `
+    import { writeFileSync } from 'node:fs';
+    const { openCodeDb, withWriteLock } = await import(process.env.DBMJS);
+    const db = openCodeDb({ path: process.env.DB });
+    const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    const ev = [];
+    withWriteLock(db, () => { ev.push(Date.now()); sleep(500); ev.push(Date.now()); }, { waitMs: 30000 });
+    writeFileSync(process.env.OUT, JSON.stringify(ev));
+    db.close();`;
+  const run = (name) => new Promise((resolve, reject) => {
+    const c = spawn(process.execPath, ['--input-type=module', '-e', code], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, DBMJS: DB_MJS, DB: p, OUT: join(dir, name) } });
+    let err = ''; c.stderr.on('data', (d) => { err += d; });
+    c.on('exit', (rc) => (rc === 0 ? resolve() : reject(new Error(`child ${name} exit ${rc}: ${err.slice(0, 400)}`))));
+  });
+  await Promise.all([run('a.json'), run('b.json')]);
+  const [x, y] = ['a.json', 'b.json'].map((n) => JSON.parse(readFileSync(join(dir, n), 'utf8'))).sort((m, n) => m[0] - n[0]);
+  assert.equal(x[1] - x[0] >= 450, true, 'each writer held the lock for its full critical section');
+  assert.equal(y[0] >= x[1], true, `the second writer entered (${y[0]}) only after the first left (${x[1]})`);
+});
+
+test('item 2: a content row that appears or vanishes between the decision and the write transaction is handled', { skip }, async () => {
+  const body = 'function raced() {}\n';
+  const repo = makeRepo('content-race', { 'a.js': body, 'b.js': 'function other() {}\n', 'c.js': 'function third() {}\n' });
+  const oidB = git(repo, 'hash-object', 'b.js');
+  const db = open();
+  const other = openCodeDb({ path: join(root, 'code.db') }); // a second connection: the other writer
+  try {
+    // b.js is not stored when the pass decides to parse it; the "other writer" adds its row while c.js (after b.js in the batch) is parsed.
+    const racing = { name: 'race@1', parse(arg) {
+      if (arg.path === 'c.js') other.prepare("INSERT INTO content(oid, lang, size, parse, parser, indexed_at) VALUES (?, 'javascript', 20, 'ok', 'other@1', 1)").run(oidB);
+      return fakeParser.parse(arg);
+    } };
+    const r = await reindexView(db, repo, { parser: racing });
+    assert.equal(r.ok, true);
+    assert.equal(r.added, 3, 'no UNIQUE(oid) failure: ON CONFLICT(oid) DO NOTHING picks the existing row');
+    assert.equal(count(db, 'SELECT count(*) AS n FROM content WHERE oid = ?', oidB), 1);
+    const vf = db.prepare("SELECT c.oid FROM view_file vf JOIN content c USING(content_id) WHERE vf.view_id = ? AND vf.path = 'b.js'").get(r.viewId);
+    assert.equal(vf.oid, oidB);
+  } finally { closeDb(other); closeDb(db); }
+});
+
+test('item 2: a content row that gc removes between the decision and the write leaves the file dirty', { skip }, async () => {
+  const repo = makeRepo('content-gc', { 'a.js': 'function gone() {}\n', 'b.js': 'function kept() {}\n' });
+  const oidA = git(repo, 'hash-object', 'a.js');
+  const db = open();
+  const other = openCodeDb({ path: join(root, 'code.db') });
+  try {
+    const r1 = await reindexView(db, repo, { parser: fakeParser });
+    db.prepare('DELETE FROM view_file WHERE view_id = ?').run(r1.viewId); // both content rows are now orphans the next pass will find stored
+    put(repo, 'c.js', 'function fresh() {}\n');
+    const gcing = { name: 'gc@1', parse(arg) { if (arg.path === 'c.js') other.prepare('DELETE FROM content WHERE oid = ?').run(oidA); return fakeParser.parse(arg); } };
+    const r2 = await reindexView(db, repo, { parser: gcing });
+    assert.equal(r2.skipped >= 1, true);
+    const paths = db.prepare('SELECT path FROM view_file WHERE view_id = ? ORDER BY path').all(r1.viewId).map((x) => x.path);
+    assert.deepEqual(paths, ['b.js', 'c.js'], 'a.js is not written against a content id that no longer exists');
+    const r3 = await reindexView(db, repo, { parser: fakeParser });
+    assert.equal(r3.added, 1, 'the next pass stores a.js');
+  } finally { closeDb(other); closeDb(db); }
+});
+
+test('item 4: the rename lookup runs once per view, however many anchors point at moved files', { skip }, async () => {
+  const repo = makeRepo('ren', { 'old1.js': 'function one() {}\n', 'old2.js': 'function two() {}\n', 'old3.js': 'function three() {}\n' }, 'https://example.invalid/acme/ren.git');
+  git(repo, 'mv', 'old1.js', 'new1.js'); git(repo, 'mv', 'old2.js', 'new2.js'); git(repo, 'mv', 'old3.js', 'new3.js');
+  git(repo, 'commit', '-q', '-m', 'rename');
+  const db = open();
+  const trace = join(root, 'git-trace.txt');
+  try {
+    await reindexView(db, repo, { parser: fakeParser, anchors: false });
+    storeFrontmatterAnchors(db, 'mem-ren', [
+      { repo: 'acme/ren', path: 'old1.js', symbol: null, kind: 'file' },
+      { repo: 'acme/ren', path: 'old2.js', symbol: null, kind: 'file' },
+      { repo: 'acme/ren', path: 'old3.js', symbol: 'three', kind: 'function' },
+      { repo: 'acme/ren', path: 'never.js', symbol: null, kind: 'file' },
+    ]);
+    writeFileSync(trace, '');
+    process.env.GIT_TRACE = trace;
+    let tally;
+    try { tally = checkAnchors(db, { repoKey: 'acme/ren' }); } finally { delete process.env.GIT_TRACE; }
+    assert.equal(tally.moved, 3, 'every renamed path resolves');
+    assert.equal(tally.missing, 1);
+    const logs = readFileSync(trace, 'utf8').split(/\r?\n/).filter((l) => /\bgit\b.* log\b/.test(l) && /diff-filter=R/.test(l));
+    assert.equal(logs.length, 1, `one git log for the view, saw ${logs.length}`);
+  } finally { delete process.env.GIT_TRACE; closeDb(db); }
+});
+
+test('item 8: a store built by an older tokenizer is rebuilt by the next whole-view pass, and a sweep asks for it', { skip }, async () => {
+  const repo = makeRepo('retok', { 'a.js': 'function tokenA() {}\nconst camelCaseThing = 1;\n', 'b.txt': 'plain words here\n' });
+  mkdirSync(join(root, 'retok-db'), { recursive: true }); // its own store: the shared one holds views from other tests that are not yet rebuilt
+  const db = openCodeDb({ path: join(root, 'retok-db', 'code.db') });
+  try {
+    const r1 = await reindexView(db, repo, { parser: fakeParser });
+    const hits = (q) => count(db, 'SELECT count(*) AS n FROM content_fts WHERE content_fts MATCH ?', q);
+    assert.equal(hits('plain'), 1);
+    assert.equal(getMeta(db, 'tokenizer'), String(TOKENIZER_VERSION));
+    // Pretend the rows were written by tokenizer 0: no content tokens, no marks.
+    const del = db.prepare('DELETE FROM content_fts WHERE rowid = ?'); del.setReadBigInts(true);
+    for (const r of db.prepare('SELECT content_id FROM view_file WHERE view_id = ?').all(r1.viewId)) del.run(r.content_id);
+    db.prepare("DELETE FROM meta WHERE key LIKE 'tokenizer.view.%'").run();
+    setMeta(db, 'tokenizer', '0');
+    assert.equal(hits('plain'), 0);
+    assert.equal(viewTokenizerStale(db, r1.viewId), true);
+    // The sweep sees nothing changed on disk but reports the view as needing a whole pass (the CLI kicks the worker for it).
+    const sw = await sweepViews(db, { viewId: r1.viewId, mode: 'full', now: Date.now() });
+    assert.equal(sw.views[0].full, true, 'a stale tokenizer asks for a full pass');
+    // The whole-view pass rebuilds the token rows from the files and marks the view, then the store, current.
+    parseCalls = 0;
+    const r2 = await reindexView(db, repo, { parser: fakeParser });
+    assert.equal(r2.unchanged >= 2, true);
+    assert.equal(parseCalls, 0, 'only the token rows are rebuilt, nothing is re-parsed');
+    assert.equal(hits('plain'), 1);
+    assert.equal(hits('tokena'), 1);
+    assert.equal(viewTokenizerStale(db, r1.viewId), false);
+    assert.equal(getMeta(db, 'tokenizer'), String(TOKENIZER_VERSION));
+    const sw2 = await sweepViews(db, { viewId: r1.viewId, mode: 'full', now: Date.now() });
+    assert.equal(!!sw2.views[0].full, false, 'no repeat request once rebuilt');
+  } finally { closeDb(db); }
+});
+
+test('item 3: a lock is broken when its pid is dead or its heartbeat is older than 15 minutes; a live fresh one is not', { skip }, () => {
+  const lock = join(root, 'hb.lock.json');
+  const live = process.pid;
+  writeFileSync(lock, JSON.stringify({ pid: live, at: Date.now() - 60 * 1000 }));
+  assert.ok(lockHolder(Date.now(), lock), 'live pid, fresh heartbeat: held');
+  assert.equal(takeLock({}, lock), false);
+  writeFileSync(lock, JSON.stringify({ pid: live, at: Date.now() - (LOCK_STALE_MS - 60 * 1000) }));
+  assert.ok(lockHolder(Date.now(), lock), 'live pid, 14-minute-old heartbeat: still held');
+  writeFileSync(lock, JSON.stringify({ pid: live, at: Date.now() - (LOCK_STALE_MS + 60 * 1000) }));
+  assert.equal(lockHolder(Date.now(), lock), null, 'live pid, heartbeat past 15 minutes (hung holder or recycled pid): not a holder');
+  assert.equal(takeLock({}, lock), true, 'and it is broken');
+  assert.equal(JSON.parse(readFileSync(lock, 'utf8')).pid, live);
+  dropLock(lock);
+  writeFileSync(lock, JSON.stringify({ pid: 999999999, at: Date.now() }));
+  assert.equal(lockHolder(Date.now(), lock), null, 'dead pid, fresh heartbeat: not a holder');
+  assert.equal(takeLock({}, lock), true, 'dead pid is broken');
+  dropLock(lock);
+});
+
+test('item 3: progress refreshes the lock heartbeat (touchLock and the per-batch touch in the indexer)', { skip }, async () => {
+  const repo = makeRepo('heartbeat', { 'a.js': 'function beat() {}\n' });
+  const db = open();
+  try {
+    const at = () => JSON.parse(readFileSync(lockFile, 'utf8')).at;
+    const old = Date.now() - 10 * 60 * 1000;
+    withWriteLock(db, () => {
+      writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: old, kind: 'write' }));
+      touchLock(db);
+      assert.equal(at() > old + 5 * 60 * 1000, true, 'touchLock stamps a fresh time');
+    });
+    let seen = null;
+    const aging = { name: 'age@1', parse(arg) { writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: old, kind: 'view' })); return fakeParser.parse(arg); } };
+    await reindexView(db, repo, { parser: aging, onProgress: () => { seen = at(); } });
+    assert.equal(seen !== null && seen > old + 5 * 60 * 1000, true, 'the batch finished and refreshed the heartbeat before reporting progress');
   } finally { closeDb(db); }
 });

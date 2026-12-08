@@ -144,7 +144,7 @@ export const REGISTRY = [
   // 0.36.0 (ADR 0010, code-index plan section 2). Ship off, so holdout mode 'off' equals the option default: shippedOff marks that
   // as intended (the holdout only acts once the operator turns the feature on). The code_index hooks live inside shared hook scripts.
   { id: 'code_index', class: T, holdout: { mode: 'off', shippedOff: true },
-    options: ['code_index', 'code_index_projects', 'code_index_budget_tokens', 'code_index_grep_narrow', 'code_index_read_narrow', 'code_index_callgraph'], hooks: [], guards: [], cost: 'inject',
+    options: ['code_index', 'code_index_projects', 'code_index_budget_tokens', 'code_index_read_narrow'], hooks: [], guards: [], cost: 'inject',
     saving: hold('discovery tokens per session, held-out vs control'), benefit: null },
   { id: 'lesson_recall', class: T, holdout: { mode: 'off', shippedOff: true }, options: ['lesson_recall*'], hooks: ['lesson-recall.mjs'], guards: [], cost: 'inject',
     saving: hold('rework tokens on files with anchored lessons, held-out vs control'), benefit: null },

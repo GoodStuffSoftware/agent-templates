@@ -6,7 +6,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { logRow } from './code-index-hook.mjs';
+import { logRow, projectListed } from './code-index-hook.mjs';
 import { BRIEF_ROLES,briefDeclarations, briefMarksPlanLeg, declarationValue, inferRole } from './brief-directives.mjs';
 import {
   agentDefinition, canonicalTaskType, classifyModel, isLadderAgentName, ladderVariants, noteAgentType, opt,
@@ -230,42 +230,15 @@ export function readSpawnBrief() {
 // code_index_projects (folder-name prefix of the checkout or of the main checkout of a linked worktree). It starts with `[code-index] ` (the ledger's attribution marker). Read-only: .git files only, no process, fails open.
 const CODE_INDEX_CLI = fileURLToPath(new URL('../../scripts/code-index.mjs', import.meta.url)).split(sep).join('/');
 
-function repoNamesFor(cwd) {
-  let d = String(cwd || '');
-  for (let i = 0; d && i < 40; i++) {
-    const dotGit = join(d, '.git');
-    if (existsSync(dotGit)) {
-      const names = [basename(d)];
-      try {
-        if (statSync(dotGit).isFile()) { // linked worktree: .git is a file "gitdir: <main>/.git/worktrees/<name>"
-          const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, 'utf8'));
-          const gd = m ? resolve(d, m[1].trim()) : '';
-          const common = gd && existsSync(join(gd, 'commondir')) ? resolve(gd, readFileSync(join(gd, 'commondir'), 'utf8').trim()) : '';
-          if (common) names.push(basename(dirname(common)));
-        }
-      } catch { /* the folder name alone */ }
-      return names;
-    }
-    const up = dirname(d);
-    if (up === d) break;
-    d = up;
-  }
-  return [];
-}
-
 export function codeIndexSpawnLine() {
-  return '\n\n[code-index] Before grep, search code: node "' + CODE_INDEX_CLI + '" search "<symbol or words>" (definitions, text, memory lessons). '
-    + 'Fall back to grep after an empty or ambiguous result, and for logs, config and files created this session.';
+  return '\n\n[code-index] Search code first: node "' + CODE_INDEX_CLI + '" search "<name or words>". Grep only if empty or for logs and new files.';
 }
 
 /** The line to append to this spawn's brief, or '' (off, not a listed project, or any error). Logs one `line` row when it returns text. */
 export function codeIndexBriefAddition(p, { isCanary = false } = {}) {
   try {
     if (opt('code_index', false) !== true) return '';
-    const wanted = String(opt('code_index_projects', '')).split(/[,;\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
-    if (!wanted.length) return '';
-    const names = repoNamesFor(p?.cwd);
-    if (!names.some((n) => wanted.some((w) => n.toLowerCase().startsWith(w)))) return '';
+    if (!projectListed(p?.cwd)) return '';
     const text = codeIndexSpawnLine();
     if (!isCanary) logRow('code_index', 'line', p, { where: 'spawn', chars: text.trim().length });
     return text;

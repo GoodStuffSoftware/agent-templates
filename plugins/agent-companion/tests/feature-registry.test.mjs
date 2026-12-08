@@ -191,7 +191,7 @@ test('a registry that breaks the rules is reported', () => {
 test('0.36.0 entries: code_index and lesson_recall are held out, code_store is infrastructure', () => {
   const ci = entryById('code_index');
   assert.equal(ci.class, 'token');
-  assert.deepEqual(ci.options, ['code_index', 'code_index_projects', 'code_index_budget_tokens', 'code_index_grep_narrow', 'code_index_read_narrow', 'code_index_callgraph']);
+  assert.deepEqual(ci.options, ['code_index', 'code_index_projects', 'code_index_budget_tokens', 'code_index_read_narrow']);
   assert.deepEqual(ci.hooks, []);
   assert.equal(ci.cost, 'inject');
   assert.equal(ci.saving.method, 'holdout');
@@ -213,7 +213,7 @@ test('0.36.0 entries: code_index and lesson_recall are held out, code_store is i
 
 test('0.36.0 options ship off; code_index and lesson_recall are in the default holdout list', () => {
   const decl = new Map(declaredOptions().map((o) => [o.key, o.default]));
-  for (const k of ['code_store', 'transcript_store', 'code_index', 'code_index_grep_narrow', 'code_index_read_narrow', 'code_index_callgraph', 'lesson_recall']) assert.equal(decl.get(k), false, k);
+  for (const k of ['code_store', 'transcript_store', 'code_index', 'code_index_read_narrow', 'lesson_recall']) assert.equal(decl.get(k), false, k);
   assert.equal(decl.get('transcript_store_keep_days'), 0);
   assert.equal(decl.get('code_index_budget_tokens'), 1500);
   for (const k of ['code_store_roots', 'code_store_excludes', 'code_index_projects']) assert.equal(decl.get(k), '', k);

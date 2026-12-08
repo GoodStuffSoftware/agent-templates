@@ -2,8 +2,8 @@
 // file about to change (anchor table of the code index), add them as context, once per file per agent per session, at most 600 chars.
 //
 // Order (plan 1.9): symbol anchors whose symbol contains the edited range (the range is found by locating old_string in the file; the
-// containing symbols come from the DB), then path anchors, then the file's other symbol anchors. Repo-wide lessons tagged with a library
-// name found in the file's imports (plan 1.9, third tier) are not recalled yet: the store keeps no such tag.
+// containing symbols come from the DB), then path anchors, then the file's other symbol anchors.
+// TODO 0.36.x: third tier (repo-wide lessons tagged with a library found in the file's imports); needs a library tag in the core anchor schema.
 // An anchor whose code moved on is labelled `[code changed since <rev>]` or `[stale since <rev>]`.
 //
 // Read-only SQLite with a 50 ms busy timeout, no parse, no process. Needs lesson_recall and code_store. Fails open.
@@ -38,15 +38,16 @@ export function editRanges(p, text) {
 }
 
 /** One-line text for a memory id: its file's description or name when the id is a readable path, else the id itself. */
-function describe(memory) {
+function describe(memory, bases = []) {
   try {
-    if (isAbsolute(memory)) {
-      const t = readFileSync(memory, 'utf8');
+    const file = isAbsolute(memory) ? memory : bases.map((b) => resolve(b, memory)).find((c) => { try { return statSync(c).isFile(); } catch { return false; } });
+    if (file) {
+      const t = readFileSync(file, 'utf8');
       const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(t);
       const g = (k) => { const m = fm && new RegExp(`^${k}:\\s*(.+)$`, 'm').exec(fm[1]); return m ? m[1].trim().replace(/^["']|["']$/g, '') : ''; };
       const d = g('description') || g('name');
-      if (d) return `${d} (${basename(memory)})`;
-      return basename(memory);
+      if (d) return `${d} (${basename(file)})`;
+      return basename(file);
     }
   } catch { /* fall back to the id */ }
   return String(memory);
@@ -55,12 +56,12 @@ function describe(memory) {
 const label = (a) => (a.status === 'changed' ? ` [code changed since ${a.rev || '?'}]` : a.status === 'stale' ? ` [stale since ${a.rev || '?'}]` : a.status === 'missing' ? ' [anchor missing]' : '');
 
 /** Compose the recall text (<= max chars) from ordered anchors; also returns how many lessons made it in. */
-export function formatRecall(rel, ordered, max = RECALL_MAX_CHARS) {
+export function formatRecall(rel, ordered, max = RECALL_MAX_CHARS, bases = []) {
   const head = `[lesson-recall] Lessons anchored to ${rel}:`;
   let text = head;
   let n = 0;
   for (const a of ordered) {
-    const line = `\n- ${describe(a.memory)}${a.symbol ? ` @${a.symbol}` : ''}${label(a)}`;
+    const line = `\n- ${describe(a.memory, bases)}${a.symbol ? ` @${a.symbol}` : ''}${label(a)}`;
     if (text.length + line.length > max) {
       if (n === 0) { text += line.slice(0, Math.max(0, max - text.length - 1)) + '…'; n = 1; }
       break;
@@ -77,7 +78,7 @@ export async function recallFor(p) {
   const f = editedPath(p);
   if (!f) return '';
   const abs = isAbsolute(f) ? f : resolve(p.cwd || process.cwd(), f);
-  const root = findRoot(dirname(abs));
+  const root = findRoot(dirname(abs), { unscoped: true });
   if (!root) return '';
   const rel = relative(root, abs).split(sep).join('/');
   if (!rel || rel.startsWith('..')) return '';
@@ -116,8 +117,8 @@ export async function recallFor(p) {
     const ordered = anchors.map((a, i) => ({ a, i })).sort((x, y) => tier(x.a) - tier(y.a) || x.i - y.i).map((x) => x.a);
     const seen = new Set();
     const uniq = ordered.filter((a) => { const k = `${a.memory}|${a.symbol || ''}`; if (seen.has(k)) return false; seen.add(k); return true; });
-    const { text, shown } = formatRecall(rel, uniq);
-    logRow('lesson_recall', 'recall', p, { path: rel, lessons: shown, statuses: [...new Set(uniq.slice(0, shown).map((a) => a.status))], chars: text.length });
+    const { text, shown } = formatRecall(rel, uniq, RECALL_MAX_CHARS, [root, p.cwd].filter(Boolean));
+    logRow('lesson_recall', 'recall', p, { path: r.hashId(abs), lessons: shown, statuses: [...new Set(uniq.slice(0, shown).map((a) => a.status))], chars: text.length });
     return text;
   } finally { closeQuiet(db); }
 }
