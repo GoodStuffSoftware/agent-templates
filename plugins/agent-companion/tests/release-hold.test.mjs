@@ -938,12 +938,12 @@ test('ignored hold file: status --json shows ignoredHold; CLI clear removes it a
   putHold({ at: SINCE, reason: 'weekly usage 2%/h' }); ageHold();
   const script = join(PLUGIN_ROOT, 'scripts', 'release-watch.mjs');
   const run = (a) => spawnSync(process.execPath, [script, ...a], { encoding: 'utf8', env: { ...process.env }, windowsHide: true });
-  const j = JSON.parse(run(['status', '--json']).stdout);
+  const j = JSON.parse(run(['status', '--full', '--json']).stdout);
   assert.equal(j.hold, null);
   assert.equal(j.ignoredHold.reason, 'weekly usage 2%/h');
   assert.match(run(['clear']).stdout, /removed a hold file the release-watch check did not write/);
   assert.equal(existsSync(holdFile()), false);
-  assert.equal(JSON.parse(run(['status', '--json']).stdout).ignoredHold, null);
+  assert.equal(JSON.parse(run(['status', '--full', '--json']).stdout).ignoredHold, null);
 }));
 
 test('ignored hold file: the operator typing "clear hold" removes it and the notice says the check did not write it', () => withFx(() => {
