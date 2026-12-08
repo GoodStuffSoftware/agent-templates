@@ -3,11 +3,11 @@
 // Decision record: docs/adr/0004-bash-output-tail.md at the repo root.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, utimesSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { makeFixture, runHook, readJsonl, decisionOf, PLUGIN_ROOT } from './helpers.mjs';
+import { makeFixture, runHook, readJsonl, decisionOf, PLUGIN_ROOT, childEnv } from './helpers.mjs';
 import {
   analyze, lex, wrapCommand, shellPath, outputTarget, pruneOldOutputs, modeAllowed,
   readPermissionRules, blockingPermissionRule, WRAPPER_HELPERS,
@@ -729,5 +729,59 @@ test('hook: a missing or empty settings file is not "unreadable" and the command
     writeFileSync(join(fx.dir, '.claude', 'settings.local.json'), '\uFEFF{}');
     const r = runHook('hooks/bash-tail.mjs', payload('npm test'), { env: hookEnv(fx) });
     assert.ok(r.json?.hookSpecificOutput?.updatedInput?.command?.includes('[ac-bash-tail]'), 'wrapped');
+  } finally { fx.cleanup(); }
+});
+
+// --- code index grep rewrite (step 1c) and its shadow check -------------------------------------------------
+
+const CI_ON = { CLAUDE_PLUGIN_OPTION_CODE_INDEX: 'true' };
+const ciRows = (fx) => readJsonl(join(fx.stateDir, 'telemetry', 'code-index.jsonl'));
+
+test('hook step 1c: the grep rewrite honours bash_tail_permission_modes like the diff cap (default mode: no rewrite attempt, no row)', () => {
+  const fx = makeFixture();
+  try {
+    const cmd = 'grep -rnw someIdentifier .';
+    const def = runHook('hooks/bash-tail.mjs', payload(cmd, { permission_mode: 'default', cwd: fx.dir }), { env: hookEnv(fx, CI_ON) });
+    assert.equal(def.status, 0);
+    assert.equal(def.json, null);
+    assert.deepEqual(ciRows(fx), [], 'outside bypassPermissions the rewrite step does not run, so nothing is logged for it');
+    const byp = runHook('hooks/bash-tail.mjs', payload(cmd, { permission_mode: 'bypassPermissions', cwd: fx.dir }), { env: hookEnv(fx, CI_ON) });
+    assert.equal(byp.status, 0);
+    const rows = ciRows(fx).filter((r) => r.action === 'rewrite');
+    assert.equal(rows.length, 1, 'bypassPermissions: the step ran and logged its pass-through');
+    assert.match(rows[0].outcome, /^pass:/);
+    const any = runHook('hooks/bash-tail.mjs', payload(cmd, { permission_mode: 'default', cwd: fx.dir }), { env: hookEnv(fx, { ...CI_ON, CLAUDE_PLUGIN_OPTION_BASH_TAIL_PERMISSION_MODES: 'any' }) });
+    assert.equal(any.status, 0);
+    assert.equal(ciRows(fx).filter((r) => r.action === 'rewrite').length, 2, '"any" lifts the limit for the rewrite as for the diff cap');
+  } finally { fx.cleanup(); }
+});
+
+test('hook IS_MAIN: the hook runs when it is reached through a junction or symlink (realpaths compare)', () => {
+  const fx = makeFixture();
+  try {
+    const link = join(fx.dir, 'hooks-link');
+    try { symlinkSync(join(PLUGIN_ROOT, 'hooks'), link, process.platform === 'win32' ? 'junction' : 'dir'); } catch (e) { return; /* no link rights here */ }
+    const r = spawnSync(process.execPath, [join(link, 'bash-tail.mjs')], {
+      windowsHide: true, encoding: 'utf8', input: JSON.stringify(payload('npm test')), cwd: fx.dir, env: childEnv(hookEnv(fx)), timeout: 15000,
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(JSON.parse(r.stdout).hookSpecificOutput?.updatedInput?.command?.includes('[ac-bash-tail]'), 'wrapped through the link: IS_MAIN was true');
+  } finally { fx.cleanup(); }
+});
+
+test('shadow check: runs the real grep through grep-compat runOriginal (Git Bash, never WSL) and writes a shadow row', () => {
+  const src = readFileSync(join(PLUGIN_ROOT, 'hooks', 'bash-tail.mjs'), 'utf8');
+  assert.ok(/runOriginal\(/.test(src), 'the shadow check uses runOriginal');
+  assert.ok(!/Program Files\/Git\/bin\/bash\.exe/.test(src), 'no hard-coded Git path');
+  const fx = makeFixture();
+  try {
+    writeFileSync(join(fx.dir, 'a.txt'), 'foo one\nbar\n');
+    const stamp = join(fx.dir, 'mismatch.stamp');
+    const r = runHook('hooks/bash-tail.mjs', undefined, { env: hookEnv(fx), cwd: fx.dir, args: ['--ci-shadow', 'grep -n foo a.txt', fx.dir, stamp, 'sess-shadow', 'agent-x'], timeout: 30000 });
+    assert.equal(r.status, 0, r.stderr);
+    const rows = ciRows(fx).filter((x) => x.action === 'shadow');
+    assert.equal(rows.length, 1, JSON.stringify(ciRows(fx)));
+    assert.equal(rows[0].result, 'match');
+    assert.equal(existsSync(stamp), false, 'a match leaves no mismatch stamp');
   } finally { fx.cleanup(); }
 });

@@ -1,6 +1,6 @@
 ---
 id: change-a-guard-against-a-recorded-corpus
-title: Change a deny-rule guard strictly additively and prove it against a recorded corpus — old versus new, zero loosenings
+title: Change a deny-rule guard strictly additively and prove it against a recorded corpus: old versus new, zero loosenings
 scope: [universal]
 requires: {}
 status: active
@@ -11,6 +11,7 @@ corroborated: 1
 Three earlier rewrites of one command guard each regressed a live catch. The approach that held: leave the proven rules untouched and add a second pass (or extra patterns) after them, so the new version can only deny MORE.
 
 **How to apply:**
+
 - **Additive, not refactored.** Keep the old rule's text byte-identical; where a second copy of its patterns exists (for a normalising layer), pin the two with a drift test.
 - **Differential harness.** Run old and new over a case corpus (thousands of cases, benign near-misses included). Classify each as SAME, NEW-DENY-EXPECTED or REGRESSION; REGRESSION must be zero, and every new deny must be explained.
 - **Replay real history.** Feed every command from local transcripts (about 200K here) through both versions; expect zero loosenings and a short, reviewable list of new denies.

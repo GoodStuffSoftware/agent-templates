@@ -92,11 +92,15 @@ try {
       try { parts.push(...overdueNotices(p, { minutes: opt('overdue_worker_minutes', OVERDUE_DEFAULT_MINUTES) })); } catch { /* advisory */ }
     }
     // Code graph (opt-in, lib/code-graph-nudge.mjs): lead session start only; off costs one option read and no import.
+    // While the code index is on, a repo listed in code_index_projects gets no code-graph output at all (the code index wins), not even the background kick.
     if (EVENT === 'session-start' && String(opt('code_graph', 'off')).trim().toLowerCase() === 'nudge' && !callerIsSubagent(p)) {
       try {
-        const { codeGraphSessionStart } = await import('./lib/code-graph-nudge.mjs');
-        const cgLine = await codeGraphSessionStart(p);
-        if (cgLine) parts.push(cgLine);
+        const { indexActiveFor } = await import('./lib/code-index-hook.mjs');
+        if (!indexActiveFor(p.cwd)) {
+          const { codeGraphSessionStart } = await import('./lib/code-graph-nudge.mjs');
+          const cgLine = await codeGraphSessionStart(p);
+          if (cgLine) parts.push(cgLine);
+        }
       } catch { /* advisory */ }
     }
     if (kn) parts.push(kn);

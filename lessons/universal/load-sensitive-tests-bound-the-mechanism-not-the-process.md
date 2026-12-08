@@ -11,6 +11,7 @@ corroborated: 1
 Tests that pass alone and fail intermittently under load have three recurring causes: a spawn timeout sized from the unloaded run, a wall-time assertion that includes process start-up, and a poll loop that gives up after one poll. A wider margin hides them; bounding the right thing removes them.
 
 **How to apply:**
+
 - **A timeout is a hang guard.** Size it from the measured worst CORRECT run under pinned CPU load (worst {{WORST_SECONDS}} s gives a {{GUARD_SECONDS}} s guard, about 6x), never from the unloaded time. On a kill, print `killed by hang guard after {{N}} ms: {{PATH}}`, so it is never a silent `status null`.
 - **Bound the mechanism, not the process.** Assert on a step time the product reports itself, a timestamp the child stamps, or an in-process call timed apart from the spawn. Keep the bound; add a `typeof === 'number'` check so a missing field cannot pass vacuously.
 - **Look once more after the deadline.** A poll loop that breaks on an overrunning poll can declare TIMEOUT after one poll.

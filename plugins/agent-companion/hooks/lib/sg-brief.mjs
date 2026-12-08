@@ -3,7 +3,11 @@
 // parameters are the guard's own locals this phase reads, the return value
 // the locals it declares or reassigns that later phases read.
 
-import { BRIEF_ROLES, briefDeclarations, briefMarksPlanLeg, declarationValue, inferRole } from './brief-directives.mjs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { basename, dirname, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { logRow, projectListed } from './code-index-hook.mjs';
+import { BRIEF_ROLES,briefDeclarations, briefMarksPlanLeg, declarationValue, inferRole } from './brief-directives.mjs';
 import {
   agentDefinition, canonicalTaskType, classifyModel, isLadderAgentName, ladderVariants, noteAgentType, opt,
   pluginName, readStdin, taskTypeDef, unknownTypeHint, writerFromDeclaration,
@@ -219,4 +223,24 @@ export function readSpawnBrief() {
     typeRequiredMode, typeReqIsRung, typeRequiredMissing, roleNudge, typeWeight, typeIsParity, writer,
     writerProblem, writerRaw,
   };
+}
+
+// ---- code index spawn line (0.36.0, plan 1.7 "PreToolUse Agent") ------------------------------------------------------------
+// One line, about 75 tokens, appended to every spawn brief when code_index is on and the spawn's cwd is in a repo listed in
+// code_index_projects (folder-name prefix of the checkout or of the main checkout of a linked worktree). It starts with `[code-index] ` (the ledger's attribution marker). Read-only: .git files only, no process, fails open.
+const CODE_INDEX_CLI = fileURLToPath(new URL('../../scripts/code-index.mjs', import.meta.url)).split(sep).join('/');
+
+export function codeIndexSpawnLine() {
+  return '\n\n[code-index] Search code first: node "' + CODE_INDEX_CLI + '" search "<name or words>". Grep only if empty or for logs and new files.';
+}
+
+/** The line to append to this spawn's brief, or '' (off, not a listed project, or any error). Logs one `line` row when it returns text. */
+export function codeIndexBriefAddition(p, { isCanary = false } = {}) {
+  try {
+    if (opt('code_index', false) !== true) return '';
+    if (!projectListed(p?.cwd)) return '';
+    const text = codeIndexSpawnLine();
+    if (!isCanary) logRow('code_index', 'line', p, { where: 'spawn', chars: text.trim().length });
+    return text;
+  } catch { return ''; }
 }

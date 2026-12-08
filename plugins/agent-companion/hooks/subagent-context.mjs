@@ -48,6 +48,50 @@
 import { readStdin, opt, passthrough, deny, recordDenial, callerIsSubagent, appendLog, writeAndExit } from './lib/context.mjs';
 import { knowledgeBeforeTool } from './lib/knowledge-hook.mjs';
 import { codeGraphBeforeTool } from './lib/code-graph-nudge.mjs';
+import { fileURLToPath } from 'node:url';
+import { realpathSync } from 'node:fs';
+
+const IS_MAIN = (() => { try { return !!process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]); } catch { return false; } })();
+const DEF_SHAPE = /^(?:(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let|var|def|fn|struct|trait)\s+)?([A-Za-z_][A-Za-z0-9_]{2,})$/;
+
+// PreToolUse Grep (0.36.0, option code_index): a definition-shaped pattern (an identifier, or a declaration keyword plus
+// one) gets up to 3 index definitions as additionalContext, logged as a rewrite row of kind grep-context. Read-only, fails open to ''.
+// Narrowing the Grep to candidate files is not built (the reserved option was removed in 0.36.0).
+export async function grepContext(p) {
+  try {
+    if (!p || p.tool_name !== 'Grep' || typeof p.tool_input?.pattern !== 'string') return '';
+    const m = DEF_SHAPE.exec(p.tool_input.pattern.trim());
+    if (!m) return '';
+    const h = await import('./lib/code-index-hook.mjs');
+    if (!h.gateOn('code_index')) return '';
+    const t0 = Date.now();
+    const root = h.findRoot(p.cwd || process.cwd());
+    if (!root) return '';
+    const r = await h.loadRepos();
+    const db = await h.openIndexRo();
+    if (!db) return '';
+    try {
+      const view = db.prepare('SELECT view_id FROM view WHERE path = ?').get(r.normPath(root));
+      if (!view) return '';
+      const rows = db.prepare('SELECT vf.path AS path, s.qual AS qual, s.kind AS kind, s.start_line AS a, s.end_line AS b FROM name n JOIN symbol s ON s.name_id = n.name_id JOIN view_file vf ON vf.content_id = s.content_id WHERE n.name = ? AND vf.view_id = ? ORDER BY vf.path LIMIT 3').all(m[1], view.view_id);
+      if (!rows.length) { h.logRow('code_index', 'rewrite', p, { tool: 'Grep', kind: 'grep-context', outcome: 'pass:no-definition', ms: Date.now() - t0 }); return ''; }
+      const text = '[code-index] Definitions of ' + m[1] + ': ' + rows.map((x) => `${x.qual} ${x.kind} ${x.path}:${x.a}-${x.b}`).join('; ') + '.';
+      h.logRow('code_index', 'rewrite', p, { tool: 'Grep', kind: 'grep-context', outcome: 'rewritten', candidates: rows.length, ms: Date.now() - t0 });
+      try { h.noteNamedSymbol(String(p.session_id ?? ''), String(p.agent_id ?? ''), m[1]); } catch { /* ignore */ }
+      return text;
+    } finally { h.closeQuiet(db); }
+  } catch { return ''; }
+}
+// Code-graph nudge (lib/code-graph-nudge.mjs, opt-in): context only, never a deny. Off costs one option read. While the code index is on, a repo listed in
+// code_index_projects gets no code-graph output (the code index wins); the guard imports nothing while code_graph is off.
+export async function codeGraphUnlessIndexed(p) {
+  try {
+    if (String(opt('code_graph', 'off')).trim().toLowerCase() !== 'nudge') return '';
+    const { indexActiveFor } = await import('./lib/code-index-hook.mjs');
+    if (indexActiveFor(p?.cwd)) return '';
+    return await codeGraphBeforeTool(p);
+  } catch { return ''; }
+}
 import { noteHeld } from './lib/release-watch-state.mjs';
 import { resolveAgentTranscript } from './lib/runaway.mjs';
 import {
@@ -62,12 +106,12 @@ import { writeAutoHandoff, existingAutoHandoff } from './lib/auto-handoff.mjs';
 import { longRunCheck, logLongRun } from './lib/long-run.mjs';
 import { allowanceNote, allowanceWatch } from './lib/plan-allowance.mjs';
 
-try {
+if (IS_MAIN) try {
   const p = readStdin();
   // Knowledge action triggers (lib/knowledge-hook.mjs, docs/KNOWLEDGE.md section B): runs for the lead too, so the lead's early exit is below it.
   const kd = await knowledgeBeforeTool(p);
-  // Code-graph nudge (lib/code-graph-nudge.mjs, opt-in): context only, never a deny. Off costs one option read.
-  const cg = await codeGraphBeforeTool(p);
+  // Code-graph nudge (guarded: not for a repo in code_index_projects) and code index definitions for a definition-shaped Grep: context only, never a deny.
+  const cg = [await codeGraphUnlessIndexed(p), await grepContext(p)].filter(Boolean).join('\n');
   if (!callerIsSubagent(p)) {
     if (kd.deny) deny(kd.deny);
     const leadContext = [kd.context, cg].filter(Boolean).join('\n');
@@ -173,4 +217,4 @@ try {
   }));
   process.exit(0);
 } catch { /* fail open */ }
-passthrough();
+if (IS_MAIN) passthrough();

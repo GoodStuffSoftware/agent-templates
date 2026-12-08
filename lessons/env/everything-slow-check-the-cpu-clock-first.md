@@ -13,6 +13,7 @@ A host that installed dependencies in under a minute took 19 minutes, and CI gat
 **Why:** a throttled CPU inflates every measurement that executes instructions, including the tests you would use to rule it out.
 
 **How to apply:**
+
 - **First measurement:** `dd if=/dev/zero of=/dev/null bs=4k count=200000`, which touches no disk, network or memory pressure. Healthy is on the order of 1 GB/s or more; far below that is dispositive. Then compare `/proc/cpuinfo` MHz to `cpufreq/cpuinfo_min_freq`.
 - **Second:** re-run an OLD tree that previously ran fast. That separates "the machine" from "the code" in one run and refutes dependency-growth theories.
 - **Do not re-run time-boxed gates while the check reads slow;** it burns the timeout again. Treat any throughput figure recorded during the window as suspect.

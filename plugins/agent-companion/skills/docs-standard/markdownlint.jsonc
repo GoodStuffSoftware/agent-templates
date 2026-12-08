@@ -1,0 +1,34 @@
+// docs-standard config v2
+// Base Markdown lint config for the docs standard (SKILL.md, rule 8).
+// Rules not listed keep markdownlint's defaults. Adoption steps: adopting.md.
+{
+  "default": true,
+  // Heading and list style: pin one style so a doc cannot mix them.
+  "MD003": { "style": "atx" },
+  "MD004": { "style": "dash" },
+  // Off: long prose lines are normal in docs.
+  "MD013": false,
+  // Changelogs repeat "Added" and "Fixed" under each version.
+  "MD024": { "siblings_only": true },
+  // Off: placeholders such as <name>, <sup> and <details> are real content.
+  "MD033": false,
+  // Off: skills, agents and lessons open with frontmatter, not an H1.
+  "MD041": false,
+  // Fenced blocks only, so every block can carry a language (rule 8).
+  "MD046": { "style": "fenced" },
+  // Off: table column spacing is cosmetic.
+  "MD060": false,
+  // Rule 2: no em dash (U+2014) in prose. Code spans and fences are skipped.
+  // The lookbehind exempts a changelog heading such as "## [1.2.3] - date"
+  // written with an em dash, a format a repo's own changelog check may fix.
+  "search-replace": {
+    "rules": [
+      {
+        "name": "no-em-dash",
+        "message": "Em dash: rewrite with a comma, colon, full stop or parentheses (docs standard, rule 2).",
+        "searchPattern": "/(?<!^#+ \\[[^\\]]+\\] )\\u2014/gm",
+        "searchScope": "text"
+      }
+    ]
+  }
+}

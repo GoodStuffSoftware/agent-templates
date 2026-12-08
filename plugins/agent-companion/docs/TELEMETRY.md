@@ -15,6 +15,8 @@ ${AGENT_COMPANION_STATE_DIR}                      # override, mostly for tests
   or ~/.claude/agent-companion                     # normal default
 ```
 
+`state/` holds live SQLite files (`state/code-index/transcripts.db` with its `-wal` and `-shm` files, and `code.db`). Keep it out of file-sync tools, and never point `AGENT_COMPANION_STATE_DIR` at a synced folder (including one under `~/.claude` that a sync tool covers).
+
 ```
 ~/.claude/agent-companion/
   README.txt                    # what this dir is, written on first use
@@ -572,6 +574,32 @@ Written only while option `code_graph` is on for a repo; nothing is written whil
 | `session-start` | `outcome` (`ready`, `building`, `refreshing`, `backoff`, `no-bin`, `kick-failed`, `too-large`), `session`, `stale` (boolean), `reason` (`""`, `no-graph`, `excludes`, `head-moved`, `age`), `kicked` (`build`, `update`, `workspace` or null), `repos` and `repo: "workspace"` for a workspace folder, `bytes` with `too-large` | the lead's SessionStart note and what the hook did about a missing or stale graph. After a failed run or a failed start (`backoff`, `kick-failed`) the hook starts nothing: a stale graph still gets its "ready" line, a missing one prints nothing. `kicked` is present only when a start was tried (null when it did not start) |
 
 `stats` also reads the session transcripts (the lead's `<session>.jsonl` and `<session>/subagents/agent-<id>.jsonl`) for the **follow-up rate**: the share of nudges followed by a code-graph query from the same agent within its next 5 tool calls. The 5 is a starting guess. The per-agent nudge counters and the refresh markers are state files under `state/`, not telemetry.
+
+### `code-index.jsonl` — the code index, lesson recall and the code store (0.36.0)
+
+The hooks write rows only while their option is on (`code_store`, `code_index`, `lesson_recall`, and `code_index_read_narrow` for the Read rows). `scripts/code-index.mjs` writes a row for every run, whatever the options say. Rows come from the hooks and from the CLI. A write failure is silent and never changes behaviour. The feature ledger reads it (see [CODE-INDEX.md](CODE-INDEX.md)). `code-graph.jsonl` (0.32.0, above) is still written in 0.36.0 for repos in the code-graph trial; its removal is deferred to a later release.
+
+Every row carries `ts` (ISO 8601), `session` and `session_id` (the same value), `agent` (hook rows only: `""` for the lead, else the subagent id; CLI rows carry no `agent` field, because Claude Code gives a command no agent id), `feature` (`code_index`, or `lesson_recall` on `recall` rows) and `action`. Paths and branch names are never written in clear where a hash does the job: `hashId` is the first 16 hex characters of a SHA-256.
+
+| `action` | other fields | meaning |
+|---|---|---|
+| `line` | `where` (`session-start` or `spawn`), `chars` | the plugin added its one line to the context: the session-start line from `hooks/code-store.mjs`, or the spawn line in a subagent brief. `chars` is its size. |
+| `rewrite` | `tool` (`Bash`, `Read`, `Grep`), `kind` (`grep-compat`, `read-narrow`, `grep-context`), `outcome`, `ms`; also `candidates` (files the index offered), `fresh` (Bash rewrites), `path` (`read-narrow`, a `hashId` of the file) | a hook looked at a tool call. `outcome` is `rewritten`, or `pass:<reason>` when the call ran as written. The reasons are listed below. A rewrite that passes the hook can still fall back at run time: that is a `fallback-exec` row. |
+| `query` | `kind` (`def`, `refs`, `text`, `file`, `transcript`, `memory`, `any`, or `grep`), `scope`, `hits`, `ambiguous`, `empty`, `has_more`, `out_chars`, `budget`, `ms`, `source` (`cli` or `rewrite`) | one answer from `code-index.mjs search` or from a rewritten grep. |
+| `fallback-exec` | `reason` | a rewritten grep could not be answered and ran the original command. `reason` is listed below the table. |
+| `shadow` | `result` (`match` or `mismatch`), `missing` | the check of one rewrite in 20: the real grep ran in the background and its lines were compared with the index answer, order-insensitively. `missing` is the number of real-grep lines the index answer lacked. |
+| `recall` | `path` (the repo-relative path, in clear), `lessons`, `statuses` (anchor states shown), `chars` | `hooks/lesson-recall.mjs` added lessons before an edit. |
+| `index` | `kind` (`build`, `catchup`, `gc`, `ingest`), `files`, `bytes`, `ms`, `outcome` | one upkeep run. `outcome` is `ok`, `partial`, `errors`, `kicked` (a background build was started) or a reason it did not run (for example a held lock). |
+| `sweep` | `views_dropped`; `views`, `changes` (views the sweep handled itself; a view deferred to the worker counts in neither), `full_passes` (whole-view passes handed to the background worker), `deferred` (views deferred to that worker), `landed_replayed` (queued `--landed` requests replayed; only when above 0), `busy` (1 when the index write lock was busy and some writes were left for the next sweep; only then) (a normal sweep); `landed` (a `hashId` of the branch, for `sweep --landed`), `busy` (1 when the lock was busy and the request was queued for the next sweep) | the sweep dropped views of branches that landed or were removed. |
+| `anchor` | `memory` (a `hashId`), `old`, `new` | a memory anchor was added or its state changed (`fresh`, `changed`, `stale`, `moved`, `missing`, `path-only`). |
+
+`pass:` reasons on `rewrite` rows, as the code writes them. `kind: "grep-compat"` (`bash-tail.mjs`): `findstr` and `git-<subcommand>` (`git-grep`), `parse` (the command is not a simple grep or rg line the index can answer), `pattern` (the pattern is not a whole word or fixed string), `logs-config` (an operand is a log, config or lock file, or a `logs` or `.env` folder), `no-repo` (no git root, or the repo is not listed in `code_index_projects`), `no-index`, `not-indexed`, `stale` (the repo's HEAD moved since the last sync), `dirty` (files edited since the last sync), `shadow-disabled` (two shadow mismatches in 24 hours switched rewrites off for that repo). `kind: "read-narrow"` (`read-cap.mjs`): `no-index`, `not-indexed`, `symbol-not-in-file` (the symbol searched for is not defined in the file being read). `kind: "grep-context"` (`subagent-context.mjs`): `no-definition`.
+
+Two further pass reasons are decided when the rewritten command runs, so they appear as the `reason` of a `fallback-exec` row, not as a `rewrite` outcome: `pass:unindexed-in-scope` (a file in the grep's scope is not in the index) and `pass:tokenizer-old` (the store was built by an older tokenizer). The other `fallback-exec` reasons are `no index`, `not in an indexed view`, `index partial` (the view's build or catch-up is unfinished), `not handled: <why>` and `error: <message>`.
+
+`shadow` rows run only where a bash can be found. On Windows that is Git Bash at its default install path; without it no shadow row is written, and rewrites go unchecked.
+
+`stats [--since 7d]` of `code-index.mjs` prints counts per action, query latency p50 and p95, and the fallback reasons. The ledger turns the same rows into guard rates: fallback, widen, shadow mismatches and the pass-through reasons.
 
 ### `bash-tail.jsonl` — the Bash output tail
 

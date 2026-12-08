@@ -11,6 +11,7 @@ corroborated: 1
 Reusing a passing result (a shared signoff, a per-commit CI status, a cache) assumes the earlier run checked what the reusing gate would check. Once any check is conditional on OS, environment or flag, a green from the narrower run is a different result under the same name.
 
 **How to apply:**
+
 - When you make a check conditional, find every consumer of that run's green in the same change.
 - A run that skipped checks does not publish the shared signoff, and consumers refuse its green with a named reason.
 - Pin both sides with tests: the skip condition, and the refusal to bank it.

@@ -1,0 +1,647 @@
+// Code index indexer (ADR 0011, plan sections 1.3-1.5 and 1.9).
+//
+// Turns one repo view (a work tree) into rows in code.db: repo, view, content (one row per git blob OID, shared by
+// every view that holds the same bytes), symbol, xref, the two FTS tables and view_file. Incremental by blob OID: a
+// file whose OID is already stored for its path costs nothing, a changed file is parsed once, a deleted file loses its
+// view_file row. After a reindex of a main view the memory anchors of that repo are re-checked (checkAnchors).
+//
+// The parser is injected. Contract used here (adapted in normalizeParse, so a differently named field still lands):
+//   parser.parse({ path, text, lang }) -> result | Promise<result> | null
+//   result = { lang?, parse?: 'ok'|'idents-only'|'error', parser?: string,
+//              symbols: [{ ord, parent_ord, name, qual, kind, sig, sig_hash, body_hash, start_line, end_line }],
+//              xrefs:   [{ line, name, kind: 'call'|'ref'|'import', in_ord }] }
+//   parser.name (optional) labels content.parser; parser.languageFor(path) (optional) overrides the extension lookup.
+// A null parser, an unknown language, or a throwing parse still stores the file (identifiers only), so FTS works.
+//
+// Writes only. Never runs in a hook (parsing loads WASM); the worker (index-worker.mjs) calls it outside the session.
+// Zero dependencies: node built-ins plus the sibling modules.
+
+import { readFileSync, lstatSync } from 'node:fs';
+import { extname, basename } from 'node:path';
+import { ftsDelete, transaction, setMeta, internName, withWriteLock, touchLock, TOKENIZER_VERSION, viewTokenizerStale, settleTokenizerMark, clearRetokFailure, recordRetokFailure } from './db.mjs';
+import { tokenString, symbolFtsText } from './tokens.mjs';
+import {
+  normPath, originKey, repoKey, repoInfo, listViewFiles, listViews, discoverRepos, mergeBase, git, hashFile,
+  pathExclusion, looksBinary, userExcludeDirs, MAX_FILE_BYTES,
+} from './repos.mjs';
+import { detectStack } from './stack.mjs';
+import { languageForExtension, loadPins } from './grammars.mjs';
+import { hash8 } from './anchors.mjs';
+
+const BATCH = 100;
+const RENAME_LOG_LIMIT = 400;
+
+let _pins;
+function pins() {
+  if (_pins === undefined) { try { _pins = loadPins(); } catch { _pins = null; } }
+  return _pins;
+}
+
+/** Language id for a path: the parser's own answer when it has one, else the pinned extension table; null when unknown. */
+export function languageOf(path, parser) {
+  try {
+    const own = parser && typeof parser.languageFor === 'function' ? parser.languageFor(path) : undefined;
+    if (own !== undefined) return own || null;
+  } catch { /* fall through */ }
+  const ext = extname(path);
+  if (!ext || !pins()) return null;
+  try { const r = languageForExtension(ext, pins()); return r ? r.language : null; } catch { return null; }
+}
+
+const num = (v, d) => (Number.isFinite(Number(v)) ? Math.trunc(Number(v)) : d);
+
+/** Coerce whatever the parser returned into the rows this module writes. Never throws. */
+export function normalizeParse(res, { lang, parserName }) {
+  const out = { lang: lang || null, parse: 'idents-only', parser: parserName || null, symbols: [], xrefs: [] };
+  if (!res || typeof res !== 'object') return out;
+  out.lang = res.lang || res.language || out.lang;
+  out.parser = res.parser || out.parser;
+  const syms = Array.isArray(res.symbols) ? res.symbols : (Array.isArray(res.outline) ? res.outline : []);
+  syms.forEach((s, i) => {
+    if (!s || !s.name) return;
+    const sig = s.sig == null ? null : String(s.sig).slice(0, 200);
+    out.symbols.push({
+      ord: num(s.ord, i), parent_ord: s.parent_ord == null ? null : num(s.parent_ord, null),
+      name: String(s.name), qual: String(s.qual || s.name), kind: String(s.kind || 'symbol'), sig,
+      sig_hash: String(s.sig_hash || hash8(sig || s.name)), body_hash: String(s.body_hash || hash8('')),
+      start_line: num(s.start_line, 1), end_line: num(s.end_line, num(s.start_line, 1)),
+    });
+  });
+  const refs = Array.isArray(res.xrefs) ? res.xrefs : (Array.isArray(res.refs) ? res.refs : []);
+  for (const x of refs) {
+    if (!x || !x.name) continue;
+    out.xrefs.push({ line: num(x.line, 1), name: String(x.name), kind: String(x.kind || 'ref'), in_ord: x.in_ord == null ? null : num(x.in_ord, null) });
+  }
+  out.parse = res.parse === 'error' ? 'error' : (res.parse === 'idents-only' ? 'idents-only' : 'ok');
+  return out;
+}
+
+// ---- repo and view rows ----------------------------------------------------------------------------------------
+
+function upsertRepo(db, info, stack, now) {
+  const commonDir = normPath(info.commonDir);
+  const row = db.prepare('SELECT repo_id, key FROM repo WHERE common_dir = ?').get(commonDir);
+  const mainPath = normPath(info.mainPath);
+  if (row) {
+    db.prepare(`UPDATE repo SET main_path=?, main_branch=?, origin=?, stack=?, excluded=?, exclude_reason=?, seen_at=? WHERE repo_id=?`)
+      .run(mainPath, info.mainBranch || null, info.origin || null, JSON.stringify(stack), info.excluded ? 1 : 0, info.excludeReason || null, now, row.repo_id);
+    return { repoId: Number(row.repo_id), key: row.key };
+  }
+  const taken = new Set(db.prepare('SELECT key FROM repo').all().map((r) => r.key));
+  const key = repoKey(info.origin, mainPath, commonDir, taken);
+  const r = db.prepare(`INSERT INTO repo(common_dir, key, main_path, main_branch, origin, stack, excluded, exclude_reason, seen_at)
+    VALUES (?,?,?,?,?,?,?,?,?)`).run(commonDir, key, mainPath, info.mainBranch || null, info.origin || null, JSON.stringify(stack),
+    info.excluded ? 1 : 0, info.excludeReason || null, now);
+  return { repoId: Number(r.lastInsertRowid), key };
+}
+
+/** main | worktree | clone. repoInfo only knows main and worktree; a main checkout whose origin matches an earlier repo is a clone. */
+function viewKind(db, info, repoId) {
+  if (info.kind === 'worktree') return 'worktree';
+  const want = originKey(info.origin);
+  if (!want) return 'main';
+  for (const r of db.prepare('SELECT repo_id, origin FROM repo WHERE repo_id < ? AND origin IS NOT NULL ORDER BY repo_id').all(repoId)) {
+    if (originKey(r.origin) === want) return 'clone';
+  }
+  return 'main';
+}
+
+function upsertView(db, repoId, root, kind, info, base, now) {
+  const path = normPath(root);
+  const row = db.prepare('SELECT view_id FROM view WHERE path = ?').get(path);
+  if (row) {
+    db.prepare(`UPDATE view SET repo_id=?, kind=?, branch=?, head=?, base=?, synced_at=?, state='live' WHERE view_id=?`)
+      .run(repoId, kind, info.branch || null, info.head || null, base || null, now, row.view_id);
+    return Number(row.view_id);
+  }
+  return Number(db.prepare(`INSERT INTO view(repo_id, path, kind, branch, head, base, synced_at, state) VALUES (?,?,?,?,?,?,?, 'live')`)
+    .run(repoId, path, kind, info.branch || null, info.head || null, base || null, now).lastInsertRowid);
+}
+
+// ---- content writes ---------------------------------------------------------------------------------------------
+
+function readText(root, rel) {
+  try { return readFileSync(`${root}/${rel}`, 'utf8'); } catch { return null; }
+}
+
+/** Remove a content row's symbols, xrefs and their FTS rows. */
+function clearContentRows(db, contentId) {
+  ftsDelete(db, 'symbol_fts', db.prepare('SELECT symbol_id FROM symbol WHERE content_id = ?').all(contentId).map((s) => s.symbol_id));
+  db.prepare('DELETE FROM symbol WHERE content_id = ?').run(contentId);
+  db.prepare('DELETE FROM xref WHERE content_id = ?').run(contentId);
+  ftsDelete(db, 'content_fts', [contentId]);
+}
+
+const isRetryRow = (row, retry) => !!(retry && row && (row.parse === 'idents-only' || row.parse === 'error') && row.lang);
+
+/**
+ * Write one content row with its symbols, xrefs and FTS rows. Call inside the write transaction: the stored row is looked up
+ * here, not before the batch, so a row another writer added or gc removed in between is handled (INSERT ... ON CONFLICT(oid)
+ * DO NOTHING). Returns the content id; an existing row is rewritten only when it is a retry target.
+ */
+function writeContent(db, { oid, size, text, parsed, retry, now }) {
+  const row = db.prepare('SELECT content_id, parse, lang FROM content WHERE oid = ?').get(oid);
+  let contentId;
+  if (row) {
+    contentId = Number(row.content_id);
+    if (!isRetryRow(row, retry)) return contentId;
+    clearContentRows(db, contentId);
+    db.prepare('UPDATE content SET lang=?, size=?, parse=?, parser=?, indexed_at=? WHERE content_id=?')
+      .run(parsed.lang, size, parsed.parse, parsed.parser, now, contentId);
+  } else {
+    const ins = db.prepare('INSERT INTO content(oid, lang, size, parse, parser, indexed_at) VALUES (?,?,?,?,?,?) ON CONFLICT(oid) DO NOTHING')
+      .run(oid, parsed.lang, size, parsed.parse, parsed.parser, now);
+    if (Number(ins.changes) === 0) return Number(db.prepare('SELECT content_id FROM content WHERE oid = ?').get(oid).content_id);
+    contentId = Number(ins.lastInsertRowid);
+  }
+  db.prepare('INSERT INTO content_fts(rowid, idents) VALUES (?, ?)').run(contentId, tokenString(text));
+  const insSym = db.prepare(`INSERT INTO symbol(content_id, ord, parent_ord, name_id, qual, kind, sig, sig_hash, body_hash, start_line, end_line)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+  const insFts = db.prepare('INSERT INTO symbol_fts(rowid, name, qual, sig) VALUES (?,?,?,?)');
+  const seen = new Set();
+  for (const s of parsed.symbols) {
+    if (seen.has(s.ord)) continue;
+    seen.add(s.ord);
+    const nameId = internName(db, s.name);
+    const sid = Number(insSym.run(contentId, s.ord, s.parent_ord, nameId, s.qual, s.kind, s.sig, s.sig_hash, s.body_hash, s.start_line, s.end_line).lastInsertRowid);
+    insFts.run(sid, symbolFtsText(s.name), symbolFtsText(s.qual), s.sig ? tokenString(s.sig) : '');
+  }
+  const insX = db.prepare('INSERT OR IGNORE INTO xref(content_id, line, name_id, kind, in_ord) VALUES (?,?,?,?,?)');
+  for (const x of parsed.xrefs) insX.run(contentId, x.line, internName(db, x.name), x.kind, x.in_ord);
+  return contentId;
+}
+
+/** Parse outside any transaction (WASM, slow); returns the write job for one file. */
+async function prepareFile(root, f, parser, { textOnly = false } = {}) {
+  const text = readText(root, f.path);
+  if (text === null) return { skip: 'unreadable' };
+  // The OID came from the listing, minutes ago in a long build. A file edited since then would store its new text under the old OID
+  // (and every view sharing that OID would serve it), so the file must still match the listing's mtime and size: else skip, stay dirty.
+  let st = null;
+  try { st = lstatSync(`${root}/${f.path}`); } catch { /* gone */ }
+  if (!st || Math.floor(st.mtimeMs) !== f.mtimeMs || st.size !== f.size) return { skip: 'changed' };
+  if (textOnly) return { text };
+  const lang = languageOf(f.path, parser);
+  let res = null;
+  let failed = false;
+  if (parser && lang) {
+    try { res = await parser.parse({ path: f.path, text, lang }); } catch { failed = true; }
+  }
+  const parsed = normalizeParse(res, { lang, parserName: parser?.name || null });
+  if (failed) parsed.parse = 'error';
+  return { oid: f.oid, size: f.size, text, parsed };
+}
+
+/** Record that a view's token rows are current; once every live view that still exists on disk is, the store is current too. */
+function markViewTokenized(db, viewId) {
+  if (viewId != null) { setMeta(db, `tokenizer.view.${viewId}`, String(TOKENIZER_VERSION)); clearRetokFailure(db, viewId); }
+  if (settleTokenizerMark(db)) _retokDone.delete(db);
+}
+
+/** Drop view_file rows (rows: { path, content_id }) and the content rows nothing else references, so no old-tokenizer token rows outlive them. */
+function dropViewFiles(db, viewId, rows) {
+  const del = db.prepare('DELETE FROM view_file WHERE view_id = ? AND path = ?');
+  const ref = db.prepare('SELECT 1 FROM view_file WHERE content_id = ? LIMIT 1');
+  for (const r of rows) {
+    del.run(viewId, r.path);
+    if (r.content_id != null && !ref.get(r.content_id)) { clearContentRows(db, r.content_id); db.prepare('DELETE FROM content WHERE content_id = ?').run(r.content_id); }
+  }
+}
+
+// ---- reindex: a whole view --------------------------------------------------------------------------------------
+
+/**
+ * Reindex one work tree. opts: { parser, excludes (raw code_store_excludes text), userDirs, now, retry, anchors = true, onProgress }.
+ * retry re-parses files stored as idents-only/error (a grammar arrived). Returns
+ * { ok, reason?, repoKey, viewId, kind, files, added, changed, unchanged, deleted, skipped, errors, anchors, ms }.
+ */
+export async function reindexView(db, root, opts = {}) {
+  return withWriteLock(db, async () => {
+    try { return await reindexViewLocked(db, root, opts); } catch (e) {
+      // A pass that throws is counted per view, so the sweep backs off (growing delay, capped at 6 h) instead of re-walking it every 10 minutes.
+      try { const v = db.prepare('SELECT view_id FROM view WHERE path = ?').get(normPath(root)); if (v) recordRetokFailure(db, v.view_id); } catch { /* best effort */ }
+      throw e;
+    }
+  }, { kind: 'view' });
+}
+
+async function reindexViewLocked(db, root, opts) {
+  const t0 = Date.now();
+  const now = opts.now ?? Date.now();
+  const info = repoInfo(root);
+  if (!info) {
+    // The folder's own .git entry is gone (ENOENT): its view is retired like a vanished one, so it cannot hold the tokenizer mark back.
+    // Any other lstat or read error, or a .git file that cannot be parsed, is no proof the repo is gone: the view stays.
+    let gone = false;
+    try { lstatSync(`${root}/.git`); } catch (e) { gone = e?.code === 'ENOENT'; }
+    if (gone) {
+      transaction(db, () => {
+        db.prepare('DELETE FROM view WHERE path = ?').run(normPath(root));
+        settleTokenizerMark(db);
+      });
+    }
+    return { ok: false, reason: 'not-a-repo' };
+  }
+  const stack = (() => { try { return detectStack(info.mainPath); } catch { return []; } })();
+  const { repoId, key } = transaction(db, () => upsertRepo(db, info, stack, now));
+  const userDirs = opts.userDirs || userExcludeDirs([key, basename(info.mainPath)], opts.excludes || '');
+  const listing = listViewFiles(info.root, { userDirs });
+  touchLock(db);
+  if (listing.excluded) {
+    transaction(db, () => {
+      db.prepare('UPDATE repo SET excluded=1, exclude_reason=? WHERE repo_id=?').run(listing.excluded, repoId);
+      const vrow = db.prepare('SELECT view_id FROM view WHERE repo_id=? AND path=?').get(repoId, normPath(info.root));
+      if (vrow) {
+        // The rows go, and so do the content rows nothing else holds, so no old-tokenizer token rows survive to be reused later.
+        dropViewFiles(db, vrow.view_id, db.prepare('SELECT path, content_id FROM view_file WHERE view_id = ?').all(vrow.view_id));
+        // Only a real exclusion marks the view current (nothing stale is left, so it must not hold the store back). 'not-a-repo' is what a
+        // failed or timed-out git ls-files looks like: transient, so the view stays unmarked and the next pass rebuilds it.
+        // A pass that re-tokenizes counts it as a failure for the per-view backoff, so a repo whose listing keeps failing is not re-listed every sweep.
+        if (listing.excluded !== 'not-a-repo') markViewTokenized(db, vrow.view_id);
+        else if (viewTokenizerStale(db, vrow.view_id)) recordRetokFailure(db, vrow.view_id);
+      }
+    });
+    return { ok: false, reason: `excluded:${listing.excluded}`, repoKey: key };
+  }
+  const kind = viewKind(db, info, repoId);
+  const base = info.mainBranch ? mergeBase(info.root, info.mainBranch) : '';
+  const viewId = transaction(db, () => {
+    db.prepare('UPDATE repo SET excluded=0, exclude_reason=NULL WHERE repo_id=?').run(repoId);
+    return upsertView(db, repoId, info.root, kind, info, base, now);
+  });
+
+  const stored = new Map();
+  for (const r of db.prepare(`SELECT vf.path, vf.content_id, vf.mtime_ms, vf.size, c.oid, c.parse, c.lang
+      FROM view_file vf JOIN content c ON c.content_id = vf.content_id WHERE vf.view_id = ?`).all(viewId)) stored.set(r.path, r);
+
+  const stats = { files: listing.files.length, added: 0, changed: 0, unchanged: 0, deleted: 0, skipped: listing.skipped.length, errors: 0 };
+  const retryable = (r) => opts.retry && (r.parse === 'idents-only' || r.parse === 'error') && !!r.lang && !!opts.parser;
+
+  const retok = viewTokenizerStale(db, viewId); // token rows built by an older tokenizer: rebuild them in this pass
+  const work = [];
+  const keep = new Set();
+  for (const f of listing.files) {
+    keep.add(f.path);
+    const prev = stored.get(f.path);
+    if (prev && prev.oid === f.oid && !retryable(prev)) {
+      stats.unchanged++;
+      if (retok) work.push({ f, prev, retok: true });
+      else if (prev.mtime_ms !== f.mtimeMs || prev.size !== f.size) work.push({ f, prev, touch: true });
+      continue;
+    }
+    work.push({ f, prev });
+  }
+  const gone = [...stored.keys()].filter((p) => !keep.has(p));
+
+  await applyWork(db, info.root, viewId, work, stats, opts, now, { retokPass: retok });
+  if (gone.length) {
+    transaction(db, () => {
+      const del = db.prepare('DELETE FROM view_file WHERE view_id=? AND path=?');
+      for (const p of gone) del.run(viewId, p);
+    });
+    stats.deleted = gone.length;
+  }
+  transaction(db, () => {
+    setMeta(db, 'last_index_at', String(now));
+    if (retok) markViewTokenized(db, viewId); // a file the pass could not re-tokenize was dropped from the view (applyWork), so nothing stale is left
+    clearRetokFailure(db, viewId);
+  });
+
+  let anchors = null;
+  if (kind === 'main' && opts.anchors !== false) anchors = checkAnchors(db, { repoKey: key, now });
+  return { ok: true, repoKey: key, viewId, kind, ...stats, anchors, ms: Date.now() - t0 };
+}
+
+const _retokDone = new WeakMap(); // db -> content ids whose token rows were rebuilt in this process
+
+/** Replace a content row's token rows (and its symbols' FTS text) from the file text; symbols, xrefs and parse info stay. */
+function rewriteTokens(db, contentId, text) {
+  ftsDelete(db, 'content_fts', [contentId]);
+  db.prepare('INSERT INTO content_fts(rowid, idents) VALUES (?, ?)').run(contentId, tokenString(text));
+  const ins = db.prepare('INSERT INTO symbol_fts(rowid, name, qual, sig) VALUES (?,?,?,?)');
+  for (const s of db.prepare('SELECT s.symbol_id, n.name, s.qual, s.sig FROM symbol s JOIN name n ON n.name_id = s.name_id WHERE s.content_id = ?').all(contentId)) {
+    ftsDelete(db, 'symbol_fts', [s.symbol_id]);
+    ins.run(s.symbol_id, symbolFtsText(s.name), symbolFtsText(s.qual), s.sig ? tokenString(s.sig) : '');
+  }
+}
+
+/** Parse and write the changed files in batches; one short write transaction per batch. */
+// retokPass: this is a re-tokenizing pass and the view is marked current afterwards, so every content row a file in the view references must be
+// on the current tokenizer. That includes a row an added or changed file reuses from another view that is not rebuilt yet (rebuilt here, once per
+// process), and a file the pass cannot write leaves the view instead of keeping the old row it pointed at.
+async function applyWork(db, root, viewId, work, stats, opts, now, { retokPass = false } = {}) {
+  const parser = opts.parser || null;
+  const retry = !!(opts.retry && parser);
+  const find = db.prepare('SELECT content_id, parse, lang FROM content WHERE oid = ?');
+  const upView = db.prepare(`INSERT INTO view_file(view_id, path, content_id, mtime_ms, size) VALUES (?,?,?,?,?)
+    ON CONFLICT(view_id, path) DO UPDATE SET content_id=excluded.content_id, mtime_ms=excluded.mtime_ms, size=excluded.size`);
+  let done = _retokDone.get(db);
+  if (!done) { done = new Set(); _retokDone.set(db, done); }
+  // While the store mark is not set, a content row this write reuses may still be from the old tokenizer (another view's, not rebuilt yet), and
+  // the view it joins may already be marked current: so any reused row not known to be rebuilt is rebuilt here, on every write path. A view that is
+  // itself stale is skipped (its own whole-view pass rebuilds everything it uses).
+  const rebuildReused = retokPass || (!settleTokenizerMark(db) && !viewTokenizerStale(db, viewId));
+  for (let i = 0; i < work.length; i += BATCH) {
+    const slice = work.slice(i, i + BATCH);
+    const prepared = [];
+    const rebuilt = []; // ids rewritten in this batch: they join `done` only once the batch commits
+    const drops = []; // retok files that could not be re-tokenized: dropped from the view, so no old-tokenizer rows stay trusted
+    for (const w of slice) {
+      if (w.retok && w.prev && !done.has(Number(w.prev.content_id))) {
+        // Token rows from an older tokenizer: rebuild them from the file's text (parse results stay).
+        const j = await prepareFile(root, w.f, null, { textOnly: true });
+        if (j.skip) { stats.skipped++; stats.retokDropped = (stats.retokDropped || 0) + 1; drops.push({ path: w.f.path, content_id: Number(w.prev.content_id) }); continue; }
+        prepared.push({ w, retokText: j.text });
+        continue;
+      }
+      if (w.touch || w.retok) { prepared.push({ w }); continue; }
+      const existing = find.get(w.f.oid); // only decides whether to parse; the write transaction looks the row up again
+      const skipFile = (why) => {
+        if (why === 'unreadable') stats.errors++; else stats.skipped++;
+        if (retokPass && w.prev) { stats.retokDropped = (stats.retokDropped || 0) + 1; drops.push({ path: w.f.path, content_id: Number(w.prev.content_id) }); }
+      };
+      if (existing && !isRetryRow(existing, retry)) {
+        if (rebuildReused && !done.has(Number(existing.content_id))) {
+          const j = await prepareFile(root, w.f, null, { textOnly: true });
+          if (j.skip) { skipFile(j.skip); continue; }
+          prepared.push({ w, retokText: j.text });
+        } else prepared.push({ w });
+        continue;
+      }
+      const job = await prepareFile(root, w.f, parser);
+      if (job.skip) { skipFile(job.skip); continue; }
+      prepared.push({ w, job: { ...job, retry } });
+    }
+    transaction(db, () => {
+      for (const p of prepared) {
+        const { w } = p;
+        if (p.retokText !== undefined) {
+          const row = find.get(w.f.oid);
+          if (!row) { stats.skipped++; stats.retokDropped = (stats.retokDropped || 0) + 1; drops.push({ path: w.f.path, content_id: null }); continue; }
+          rewriteTokens(db, Number(row.content_id), p.retokText);
+          rebuilt.push(Number(row.content_id));
+        }
+        if (w.touch || w.retok) {
+          if (w.f.mtimeMs !== w.prev?.mtime_ms || w.f.size !== w.prev?.size) db.prepare('UPDATE view_file SET mtime_ms=?, size=? WHERE view_id=? AND path=?').run(w.f.mtimeMs, w.f.size, viewId, w.f.path);
+          continue;
+        }
+        let contentId;
+        if (p.job) {
+          contentId = writeContent(db, { ...p.job, now });
+          if (p.job.parsed.parse === 'error') stats.errors++;
+        } else {
+          const row = find.get(w.f.oid);
+          if (!row) { // content row gone since the decision (gc): the file stays dirty for the next pass
+            stats.skipped++;
+            if (retokPass && w.prev) { stats.retokDropped = (stats.retokDropped || 0) + 1; drops.push({ path: w.f.path, content_id: Number(w.prev.content_id) }); }
+            continue;
+          }
+          contentId = Number(row.content_id);
+        }
+        upView.run(viewId, w.f.path, contentId, w.f.mtimeMs, w.f.size);
+        if (w.prev) stats.changed++; else stats.added++;
+      }
+      if (drops.length) dropViewFiles(db, viewId, drops);
+    });
+    for (const id of rebuilt) done.add(id); // the transaction committed; a rolled-back batch never reaches here
+    touchLock(db);
+    if (typeof opts.onProgress === 'function') { try { opts.onProgress({ done: Math.min(i + BATCH, work.length), total: work.length }); } catch { /* ignore */ } }
+  }
+}
+
+// ---- reindex: a list of paths -----------------------------------------------------------------------------------
+
+/**
+ * Reindex only the given repo-relative paths of a view (post-edit dirty list, catch-up diff). A path that no longer
+ * exists, is ignored, excluded or binary loses its view_file row. A view never indexed yet gets a full reindexView.
+ * Returns the same shape as reindexView.
+ */
+export async function reindexPaths(db, root, paths, opts = {}) {
+  return withWriteLock(db, () => reindexPathsLocked(db, root, paths, opts), { kind: 'paths' });
+}
+
+async function reindexPathsLocked(db, root, paths, opts) {
+  const t0 = Date.now();
+  const now = opts.now ?? Date.now();
+  const info = repoInfo(root);
+  if (!info) return { ok: false, reason: 'not-a-repo' };
+  const viewRow = db.prepare('SELECT v.view_id, v.repo_id, v.kind, r.key FROM view v JOIN repo r ON r.repo_id = v.repo_id WHERE v.path = ?').get(normPath(info.root));
+  if (!viewRow) return reindexView(db, root, opts);
+  const viewId = Number(viewRow.view_id);
+  const rels = [...new Set([].concat(paths || []).map((p) => String(p).replace(/\\/g, '/').replace(/^\.\//, '')).filter(Boolean))];
+  const userDirs = opts.userDirs || userExcludeDirs([viewRow.key, basename(info.mainPath)], opts.excludes || '');
+
+  // Which of the paths git would list (tracked, or untracked and not ignored).
+  const listed = new Set();
+  for (let i = 0; i < rels.length; i += 200) {
+    const out = git(info.root, ['--literal-pathspecs', 'ls-files', '-z', '-c', '-o', '--exclude-standard', '--', ...rels.slice(i, i + 200)]);
+    for (const p of (out || '').split('\0')) if (p) listed.add(p);
+  }
+  const stats = { files: 0, added: 0, changed: 0, unchanged: 0, deleted: 0, skipped: 0, errors: 0 };
+  const candidates = [];
+  const drop = [];
+  for (const rel of rels) {
+    let st = null;
+    try { st = lstatSync(`${info.root}/${rel}`); } catch { /* gone */ }
+    const ok = st && st.isFile() && listed.has(rel) && !pathExclusion(rel, userDirs) && st.size <= MAX_FILE_BYTES && !looksBinary(`${info.root}/${rel}`);
+    if (!ok) { drop.push(rel); continue; }
+    candidates.push({ path: rel, size: st.size, mtimeMs: Math.floor(st.mtimeMs) });
+  }
+  const hashed = new Map();
+  if (candidates.length) {
+    const out = git(info.root, ['hash-object', '--stdin-paths'], { input: `${candidates.map((c) => c.path).join('\n')}\n` });
+    const oids = out === null ? [] : out.split(/\r?\n/).filter(Boolean);
+    if (oids.length === candidates.length) candidates.forEach((c, i) => hashed.set(c.path, oids[i]));
+  }
+  const stored = new Map();
+  const sel = db.prepare(`SELECT vf.path, vf.content_id, c.oid, c.parse, c.lang FROM view_file vf JOIN content c ON c.content_id = vf.content_id
+    WHERE vf.view_id = ? AND vf.path = ?`);
+  for (const rel of rels) { const r = sel.get(viewId, rel); if (r) stored.set(rel, r); }
+
+  const work = [];
+  for (const c of candidates) {
+    const oid = hashed.get(c.path) || hashFile(info.root, c.path);
+    if (!oid) { stats.skipped++; continue; }
+    const f = { ...c, oid };
+    stats.files++;
+    const prev = stored.get(c.path);
+    if (prev && prev.oid === oid) { stats.unchanged++; continue; }
+    work.push({ f, prev });
+  }
+  await applyWork(db, info.root, viewId, work, stats, opts, now);
+  const toDelete = drop.filter((p) => stored.has(p));
+  if (toDelete.length) {
+    transaction(db, () => { const del = db.prepare('DELETE FROM view_file WHERE view_id=? AND path=?'); for (const p of toDelete) del.run(viewId, p); });
+    stats.deleted = toDelete.length;
+  }
+  transaction(db, () => {
+    db.prepare('UPDATE view SET synced_at=? WHERE view_id=?').run(now, viewId);
+  });
+  let anchors = null;
+  if (viewRow.kind === 'main' && opts.anchors !== false) anchors = checkAnchors(db, { repoKey: viewRow.key, paths: rels, now });
+  return { ok: true, repoKey: viewRow.key, viewId, kind: viewRow.kind, ...stats, anchors, ms: Date.now() - t0 };
+}
+
+/**
+ * Reindex every work tree of every repo found under `searchRoots` (discoverRepos, then git worktree list), one at a time.
+ * Returns the per-view results. opts as reindexView, plus roots-level onView(result).
+ */
+export async function reindexRoots(db, searchRoots, opts = {}) {
+  return withWriteLock(db, () => reindexRootsLocked(db, searchRoots, opts), { kind: 'build' });
+}
+
+/**
+ * Order discovered repos so the ones the operator listed (opts.firstProjects: folder-name prefixes, case-insensitive, as
+ * code_index_projects reads) come first, each group keeping its discovery order. A repo matches by its own folder name or by the
+ * folder name of its main work tree (the first `git worktree list` entry).
+ */
+export function listedFirst(repos, firstProjects) {
+  const wanted = [].concat(firstProjects || []).map((x) => String(x).trim().toLowerCase()).filter(Boolean);
+  if (!wanted.length) return repos;
+  const hit = (p) => { const n = basename(p).toLowerCase(); return wanted.some((w) => n.startsWith(w)); };
+  const listed = [], rest = [];
+  for (const r of repos) {
+    let main = r;
+    try { const v = listViews(r); if (v.length) main = v[0].path; } catch { /* use the folder itself */ }
+    (hit(r) || hit(main) ? listed : rest).push(r);
+  }
+  return [...listed, ...rest];
+}
+
+async function reindexRootsLocked(db, searchRoots, opts) {
+  const results = [];
+  const seen = new Set();
+  for (const repo of listedFirst(discoverRepos(searchRoots), opts.firstProjects)) {
+    const views = listViews(repo);
+    const roots = views.length ? views.filter((v) => !v.prunable).map((v) => v.path) : [repo];
+    for (const r of roots) {
+      const k = normPath(r);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      let res;
+      try { res = await reindexView(db, r, opts); } catch (e) { res = { ok: false, reason: `error:${String(e?.message || e).slice(0, 120)}` }; }
+      res.root = r;
+      results.push(res);
+      touchLock(db); // heartbeat per view: a long run over unchanged views writes no batch
+      if (typeof opts.onView === 'function') { try { opts.onView(res); } catch { /* ignore */ } }
+    }
+  }
+  return results;
+}
+
+/** Delete content rows no view references (symbols, xrefs and FTS rows with them). Returns the number removed. */
+export function gcOrphanContent(db) {
+  return withWriteLock(db, () => transaction(db, () => {
+    const orphans = db.prepare('SELECT content_id FROM content WHERE content_id NOT IN (SELECT content_id FROM view_file)').all();
+    const del = db.prepare('DELETE FROM content WHERE content_id = ?');
+    for (const o of orphans) { clearContentRows(db, o.content_id); del.run(o.content_id); }
+    return orphans.length;
+  }), { kind: 'gc' });
+}
+
+// ---- anchor staleness (plan 1.9) ---------------------------------------------------------------------------------
+
+const lastSegment = (qual) => String(qual).split(/::|\.|#|\//).filter(Boolean).pop() || String(qual);
+
+/** A moved file: the newest `R` line in recent history whose old path is `path`; '' when none. */
+function renameMap(viewRoot) {
+  const map = new Map();
+  const out = git(viewRoot, ['log', '-M', '--diff-filter=R', '--name-status', '--format=', '-n', String(RENAME_LOG_LIMIT)]);
+  if (!out) return map;
+  for (const line of out.split(/\r?\n/)) {
+    const m = /^R\d*\t([^\t]+)\t([^\t]+)$/.exec(line);
+    if (m && !map.has(m[1])) map.set(m[1], m[2]); // newest first: the first line for an old path wins
+  }
+  return map;
+}
+
+/**
+ * Re-check anchors against the index. Sets status to fresh | changed | stale | moved | missing (path-only anchors stay
+ * path-only while the file exists) and resolved_path. Nothing is deleted. opts: { repoKey, paths, now }.
+ * Returns { checked, fresh, changed, stale, moved, missing, pathOnly }.
+ */
+export function checkAnchors(db, opts = {}) {
+  return withWriteLock(db, () => checkAnchorsLocked(db, opts), { kind: 'anchors' });
+}
+
+function checkAnchorsLocked(db, { repoKey: onlyKey, paths, now = Date.now() } = {}) {
+  const tally = { checked: 0, fresh: 0, changed: 0, stale: 0, moved: 0, missing: 0, pathOnly: 0 };
+  let rows = onlyKey
+    ? db.prepare('SELECT * FROM anchor WHERE repo_key = ?').all(onlyKey)
+    : db.prepare('SELECT * FROM anchor WHERE repo_key IS NOT NULL').all();
+  if (paths && paths.length) {
+    const set = new Set(paths.map((p) => String(p).replace(/\\/g, '/')));
+    rows = rows.filter((r) => set.has(r.path) || (r.resolved_path && set.has(r.resolved_path)));
+  }
+  if (!rows.length) return tally;
+
+  const views = new Map(); // repo_key -> { viewId, root } | null
+  const viewFor = (key) => {
+    if (views.has(key)) return views.get(key);
+    const v = db.prepare(`SELECT v.view_id, v.path FROM view v JOIN repo r ON r.repo_id = v.repo_id
+      WHERE r.key = ? AND v.state = 'live' ORDER BY (v.kind = 'main') DESC, v.view_id LIMIT 1`).get(key);
+    const res = v ? { viewId: Number(v.view_id), root: v.path } : null;
+    views.set(key, res);
+    return res;
+  };
+  const fileAt = db.prepare('SELECT content_id FROM view_file WHERE view_id = ? AND path = ?');
+  const symAt = db.prepare('SELECT sig_hash, body_hash FROM symbol WHERE content_id = ? AND qual = ?');
+  const symElsewhere = db.prepare(`SELECT vf.path AS path, s.sig_hash AS sig_hash, s.body_hash AS body_hash FROM symbol s
+    JOIN view_file vf ON vf.content_id = s.content_id WHERE vf.view_id = ? AND s.qual = ? ORDER BY vf.path`);
+  const sigMatch = db.prepare(`SELECT vf.path AS path FROM symbol s JOIN name n ON n.name_id = s.name_id
+    JOIN view_file vf ON vf.content_id = s.content_id WHERE vf.view_id = ? AND n.name = ? AND s.sig_hash = ? ORDER BY vf.path LIMIT 1`);
+  const upd = db.prepare(`UPDATE anchor SET status=?, resolved_path=?, checked_at=? WHERE memory=? AND origin=? AND idx=?`);
+
+  // One git log per view, run before the write transaction (a missing anchor file is the only thing that needs it).
+  const renames = new Map(); // view root -> Map(old path -> new path)
+  for (const a of rows) {
+    const view = viewFor(a.repo_key);
+    if (!view || !a.path || renames.has(view.root) || fileAt.get(view.viewId, a.path)) continue;
+    renames.set(view.root, renameMap(view.root));
+  }
+  const renamedTo = (root, path) => renames.get(root)?.get(path) || '';
+
+  transaction(db, () => {
+    for (const a of rows) {
+      const view = viewFor(a.repo_key);
+      if (!view) continue;
+      let status;
+      let resolved = a.path;
+      const file = a.path ? fileAt.get(view.viewId, a.path) : null;
+      if (!a.symbol) {
+        if (file) status = 'path-only';
+        else {
+          const to = a.path ? renamedTo(view.root, a.path) : '';
+          if (to && fileAt.get(view.viewId, to)) { status = 'moved'; resolved = to; } else status = 'missing';
+        }
+      } else {
+        let hit = null;
+        if (file) {
+          const syms = symAt.all(file.content_id, a.symbol);
+          hit = syms.find((s) => !a.sig_hash || s.sig_hash === a.sig_hash) || syms[0] || null;
+        }
+        if (hit) {
+          if (a.sig_hash && hit.sig_hash !== a.sig_hash) status = 'stale';
+          else if (a.body_hash && hit.body_hash !== a.body_hash) status = 'changed';
+          else status = 'fresh';
+        } else {
+          const else1 = symElsewhere.all(view.viewId, a.symbol).find((s) => s.path !== a.path);
+          if (else1) { status = 'moved'; resolved = else1.path; }
+          else {
+            const sm = a.sig_hash ? sigMatch.get(view.viewId, lastSegment(a.symbol), a.sig_hash) : null;
+            if (sm && sm.path !== a.path) { status = 'moved'; resolved = sm.path; }
+            else {
+              const to = !file && a.path ? renamedTo(view.root, a.path) : '';
+              if (to && fileAt.get(view.viewId, to) && symAt.get(fileAt.get(view.viewId, to).content_id, a.symbol)) { status = 'moved'; resolved = to; }
+              else status = 'missing';
+            }
+          }
+        }
+      }
+      upd.run(status, resolved, now, a.memory, a.origin, a.idx);
+      tally.checked++;
+      if (status === 'path-only') tally.pathOnly++; else tally[status]++;
+    }
+  });
+  return tally;
+}

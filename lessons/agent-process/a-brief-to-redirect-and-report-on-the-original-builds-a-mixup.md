@@ -1,6 +1,6 @@
 ---
 id: a-brief-to-redirect-and-report-on-the-original-builds-a-mixup
-title: A brief that says "isolate this path, and report on the real one" builds an undetectable mix-up — ask for both values
+title: A brief that says "isolate this path, and report on the real one" builds an undetectable mix-up: ask for both values
 scope: [agent-process]
 requires: {}
 status: active
@@ -15,7 +15,8 @@ A lead briefed a subagent to point a shared-state environment variable at a scra
 **The brief caused it.** Asking one agent to *redirect* a path and to *report on the original* puts two paths in its head under one name in its output.
 
 **How to apply:**
-- **Ask for BOTH values explicitly** — "the real file's count and your scratch file's count" — so a mix-up surfaces as two numbers that disagree rather than one number that is simply wrong. A single figure with a path attached is unfalsifiable from outside.
+
+- **Ask for BOTH values explicitly**: "the real file's count and your scratch file's count", so a mix-up surfaces as two numbers that disagree rather than one number that is simply wrong. A single figure with a path attached is unfalsifiable from outside.
 - **Lead-side: verify an alarming claim at the named location yourself** before acting on it or passing it upstream. Here it was one command; relaying it would have sent an operator chasing a data-loss incident that never happened.
 - **Same family, different tools:** a test runner's result laundered by `| tail -n` so the pipeline reported the filter's exit status ([[exit-code-void-when-output-stream-closes]]); a deploy exit code that said nothing about whether the deployed thing was live. In all three the success channel and the claimed outcome were never connected. Ask what specifically would have had to fail for this signal to look bad, and whether that thing was even in the chain you measured.
 

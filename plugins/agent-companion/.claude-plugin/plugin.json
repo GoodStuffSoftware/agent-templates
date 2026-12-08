@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.35.1",
+  "version": "0.36.0",
   "license": "PolyForm-Small-Business-1.0.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
@@ -179,7 +179,7 @@
       "type": "string",
       "title": "Features eligible for holdout",
       "description": "Comma separated feature ids (see scripts/lib/feature-registry.mjs) that holdout_rate applies to. Only token-class features with a holdout mode are eligible; safety guards never are. The shipped default lists every feature that carries a holdout mode; features without one in the registry are ignored.",
-      "default": "checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,redo_alert,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity"
+      "default": "checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,redo_alert,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index,lesson_recall"
     },
     "holdout_override_explicit": {
       "type": "string",
@@ -1584,6 +1584,66 @@
       "title": "Code graph: nudges per agent per session",
       "description": "Only used while code_graph is on for the repo. The most code-graph nudges one agent (the lead, or each subagent) gets in one session; the nudge is one context line on a Grep, Glob, grep-like shell command or source-file Read that names the query command. Default 3. 0 = no nudges (the session-start line stays). Starting guess, not measured on this setup: set it from the follow-up rate in `node scripts/code-graph.mjs stats` (share of nudges followed by a code-graph query within the agent's next 5 tool calls).",
       "default": 3
+    },
+    "code_store": {
+      "type": "boolean",
+      "title": "Code store: keep a local index database",
+      "description": "Infrastructure for code_index and lesson_recall (never held out, injects no text). On: a session start under code_store_roots keeps a local SQLite store of the repos' definitions and text, built in a hidden, detached, single-flight background run through the machine resource queue, under the plugin's state directory and never inside a repo. Off (default): no store, no work. Disk and CPU use are reported by `code-index.mjs stats`.",
+      "default": false
+    },
+    "code_store_roots": {
+      "type": "string",
+      "title": "Code store: folders it indexes",
+      "description": "Only consulted when code_store is on. Absolute folders (comma, semicolon or line break separated) whose git repos and worktrees are indexed, found up to two levels below each folder. Empty (default) indexes only the repo the session runs in.",
+      "default": ""
+    },
+    "code_store_excludes": {
+      "type": "string",
+      "title": "Code store: directories left out",
+      "description": "Only consulted when code_store is on. Directories the store skips, relative to the repo root, for example generated SDK dumps or vendored code. Separate entries with a semicolon or a line break. An entry is \"dir\" (every repo) or \"project:dir\" (repos whose folder name starts with project, matched like code_index_projects). Empty (default) = only nested repos are left out.",
+      "default": ""
+    },
+    "transcript_store": {
+      "type": "boolean",
+      "title": "Code store: index session transcripts",
+      "description": "Only consulted when code_store is on. On: finished session transcripts are ingested into the store so `code-index.mjs search --kind transcript` can find earlier work. Off (default): transcripts are never read by the store.",
+      "default": false
+    },
+    "transcript_store_keep_days": {
+      "type": "number",
+      "title": "Code store: days of transcripts kept",
+      "description": "Only used while transcript_store is on. Transcript rows older than this many days are dropped by the sweep. 0 (default) = keep all.",
+      "default": 0
+    },
+    "code_index": {
+      "type": "boolean",
+      "title": "Code index: answer code searches from the store",
+      "description": "Opt-in cross-project code index (replaces code_graph, which stays in this release for repos in the code-graph trial). On: for a repo matched by code_index_projects the plugin adds a session-start line and answers definition and text searches from the store (`node scripts/code-index.mjs search ...`); shell greps may be rewritten to the same answer. Needs code_store. Off (default): zero work and zero output. Eligible for holdout (holdout_features) so the feature ledger can measure discovery tokens per session.",
+      "default": false
+    },
+    "code_index_projects": {
+      "type": "string",
+      "title": "Code index: repos it is on for",
+      "description": "Only consulted when code_index is on. Comma, semicolon or space separated. A repo matches when an entry is a case-insensitive prefix of the basename of its root folder, or of the main checkout's folder when the session runs in a linked worktree (so \"app\" matches app, app-2 and app-feature). When a session starts in a plain folder that is not itself in a git repo, the matching repos up to two levels below it count instead. Empty (default) matches nothing. While code_store and code_index are on, a repo listed here gets no code-graph output (session-start line, nudges, background build) even while code_graph is on: the code index wins. With code_index off, a listed repo keeps code_graph. Removal of code_graph is deferred to a later release.",
+      "default": ""
+    },
+    "code_index_budget_tokens": {
+      "type": "number",
+      "title": "Code index: answer size budget (tokens)",
+      "description": "Only used while code_index is on. The largest answer one search prints, in tokens (counted as characters / 2.4, cut at a line). The answer ends with has_more and a cursor when it was cut. Default 1500.",
+      "default": 1500
+    },
+    "code_index_read_narrow": {
+      "type": "boolean",
+      "title": "Code index: narrow whole-file Reads",
+      "description": "Only used while code_index is on. On: a whole-file Read of a large source file may be narrowed to the symbol the session was searching for. Off (default): Reads are untouched.",
+      "default": false
+    },
+    "lesson_recall": {
+      "type": "boolean",
+      "title": "Lesson recall: lessons for the file being edited",
+      "description": "Opt-in. On: before an Edit or Write on a file that has memory lessons anchored to it (see `code-index.mjs anchor`), the lessons are added as context, once per file per agent per session, at most 600 characters. Needs code_store. Off (default): zero work and zero output. Eligible for holdout (holdout_features) so the feature ledger can measure rework on anchored files.",
+      "default": false
     }
   },
   "displayName": "Agent Companion",

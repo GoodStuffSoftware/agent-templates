@@ -1,0 +1,681 @@
+// Code index query layer (ADR 0011, plan 1.6): symbol lookup, refs, full text over content tokens, file names,
+// memory anchors and transcripts, scoped by view / repo / stack / path / language.
+//
+// READ ONLY. openSearchDb opens code.db with readOnly (never migrates, 50 ms busy timeout) and attaches
+// transcripts.db as schema `tr` when it exists. Nothing here writes; callers that hold a writable handle may
+// pass it, but every statement is a SELECT.
+//
+//   openSearchDb(opts)                  -> DatabaseSync (readOnly; `tr` attached when present)
+//   search(db, query, opts)             -> result object (structured; JSON-serializable)
+//   formatSearch(result, {budgetTokens})-> {text, shown, has_more, cursor}
+//   outline(db, file, opts)             -> {ok, view, path, symbols[]} for `code-index.mjs outline`
+//   resolveScope(db, scope, opts)       -> {views, current, note}
+//
+// Hits (result.hits) carry `type`: def | refs | text | file | memory | transcript. See each builder for fields.
+
+import { createHash } from 'node:crypto';
+import { readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { openCodeDb } from './db.mjs';
+import { ftsMatchQuery, queryTokens, tokenBag, splitIdentifier } from './tokens.mjs';
+import { normPath } from './repos.mjs';
+import { stackMatches } from './stack.mjs';
+import { anchorsForPath } from './anchors.mjs';
+import { searchEntries } from './transcripts.mjs';
+
+export const KINDS = ['def', 'refs', 'text', 'file', 'transcript', 'memory', 'any'];
+export const DEFAULT_LIMIT = 20;
+export const MAX_LIMIT = 100;
+export const DEFAULT_BUDGET_TOKENS = 1500;
+export const CHARS_PER_TOKEN = 2.4;
+const MAX_CANDIDATES = 400; // index rows pulled per query before collapse
+const MAX_RESULTS = 200; // hits kept for paging
+const MAX_AMBIGUOUS = 5;
+const SNIPPET_CHARS = 200;
+const SIG_CHARS = 160;
+
+// ---------- open ----------
+
+/** Read-only handle with transcripts attached when the store exists. Throws when code.db is missing or old (callers fail open). */
+const _trOld = new WeakSet(); // read-only handles opened without a transcripts store because it is an older schema, not because it is missing
+
+export function openSearchDb(opts = {}) {
+  const base = { readOnly: true, path: opts.path, busyTimeoutMs: opts.busyTimeoutMs };
+  if (opts.transcripts === false) return openCodeDb(base);
+  try {
+    return openCodeDb({ ...base, attachTranscripts: true, transcriptsPath: opts.transcriptsPath });
+  } catch (e) {
+    // no transcripts store yet, or one a writer has not migrated yet: code search still works
+    if (/transcripts/.test(String(e && e.message))) {
+      const db = openCodeDb(base);
+      if (/schema too old/.test(String(e.message))) _trOld.add(db);
+      return db;
+    }
+    throw e;
+  }
+}
+
+function hasTranscripts(db) {
+  try { return db.prepare('PRAGMA database_list').all().some((r) => r.name === 'tr'); } catch { return false; }
+}
+
+// ---------- scope ----------
+
+const slash = (p) => String(p).replace(/\\/g, '/');
+
+function allViews(db) {
+  return db.prepare(
+    `SELECT v.view_id, v.repo_id, v.path, v.kind, v.branch, v.head, v.synced_at, r.key AS repo_key, r.main_path, r.stack
+       FROM view v JOIN repo r ON r.repo_id = v.repo_id
+      WHERE v.state = 'live' AND r.excluded = 0 ORDER BY v.view_id`).all();
+}
+
+function viewContaining(views, cwd) {
+  if (!cwd) return null;
+  const c = normPath(cwd);
+  let best = null;
+  for (const v of views) {
+    const p = normPath(v.path);
+    if ((c === p || c.startsWith(p + '/')) && (!best || p.length > normPath(best.path).length)) best = v;
+  }
+  return best;
+}
+
+/**
+ * scope: 'here' (default) | 'repo:<key>' | 'stack:<label>' | 'all'. opts.cwd locates the current view.
+ * `all`, `repo:` and `stack:` take each repo's main view plus the current view. `here` outside every
+ * indexed view widens to `all` and says so in `note`.
+ */
+export function resolveScope(db, scope = 'here', opts = {}) {
+  const views = allViews(db);
+  const current = viewContaining(views, opts.cwd);
+  const mains = (list) => list.filter((v) => v.kind === 'main');
+  let chosen;
+  let note = null;
+  const s = String(scope || 'here');
+  if (s === 'here') {
+    if (current) chosen = [current];
+    else { chosen = mains(views); note = 'not inside an indexed view; searched all repos'; }
+  } else if (s.startsWith('repo:')) {
+    const key = s.slice(5);
+    const inRepo = views.filter((v) => v.repo_key === key);
+    chosen = mains(inRepo);
+    if (!chosen.length) chosen = inRepo;
+    if (current && current.repo_key === key && !chosen.includes(current)) chosen.push(current);
+    if (!inRepo.length) note = `no indexed repo named ${key}`;
+  } else if (s.startsWith('stack:')) {
+    const label = s.slice(6);
+    chosen = mains(views).filter((v) => stackMatches(v.stack, label));
+    if (current && stackMatches(current.stack, label) && !chosen.includes(current)) chosen.push(current);
+    if (!chosen.length) note = `no indexed repo with stack ${label}`;
+  } else if (s === 'all') {
+    chosen = mains(views);
+    if (current && !chosen.includes(current)) chosen.push(current);
+  } else {
+    chosen = [];
+    note = `unknown scope ${s}`;
+  }
+  return { views: chosen, current, note };
+}
+
+function snapshotOf(views) {
+  const h = createHash('sha1');
+  for (const v of views) h.update(`${v.view_id}:${v.head || ''}:${v.synced_at || 0};`);
+  return h.digest('hex').slice(0, 12);
+}
+
+function freshness(view, opts) {
+  if (!view.synced_at) return 'stale(not synced)';
+  if (typeof opts.currentHead === 'function') {
+    let h = null;
+    try { h = opts.currentHead(view); } catch { /* unknown head: trust the index */ }
+    if (h && view.head && h !== view.head) return 'stale(head moved)';
+  }
+  return 'fresh';
+}
+
+function indexHeader(scope, opts) {
+  const views = scope.views;
+  if (!views.length) return 'index: none';
+  if (views.length === 1) {
+    const v = views[0];
+    return `index: ${v.repo_key}@${v.branch || 'detached'} ${freshness(v, opts)}`;
+  }
+  const repos = new Set(views.map((v) => v.repo_key));
+  const stale = views.filter((v) => freshness(v, opts) !== 'fresh').length;
+  return `index: ${repos.size} repos, ${views.length} views ${stale ? `stale(${stale})` : 'fresh'}`;
+}
+
+// ---------- shared pieces ----------
+
+const likeEsc = (s) => String(s).replace(/[\\%_]/g, (c) => '\\' + c);
+
+function words(query) {
+  return String(query).split(/\s+/).filter(Boolean);
+}
+
+function pathFilter(opts, current) {
+  let p = opts.path ? slash(opts.path).replace(/^\.\//, '') : '';
+  if (p && /^([A-Za-z]:)?\//.test(p) && current) {
+    const root = slash(current.path).replace(/\/+$/, '');
+    if (p.toLowerCase().startsWith(root.toLowerCase() + '/')) p = p.slice(root.length + 1);
+  }
+  return p ? { sql: " AND vf.path LIKE ? ESCAPE '\\'", arg: likeEsc(p) + '%' } : { sql: '', arg: null };
+}
+
+/** Collapse view_file rows of one content into per-(repo, path) groups; pick the view to show. */
+function collapsePlacements(rows, viewsById, current) {
+  const groups = new Map();
+  for (const r of rows) {
+    const v = viewsById.get(r.view_id);
+    if (!v) continue;
+    const key = `${v.repo_id}\u0000${r.path}`;
+    let g = groups.get(key);
+    if (!g) groups.set(key, (g = { repo_id: v.repo_id, path: r.path, rows: [] }));
+    g.rows.push({ v, r });
+  }
+  const out = [];
+  for (const g of groups.values()) {
+    const pick = g.rows.find((x) => current && x.v.view_id === current.view_id)
+      || g.rows.find((x) => x.v.kind === 'main') || g.rows[0];
+    out.push({ view: pick.v, path: g.path, vf: pick.r, alsoIn: g.rows.length - 1 });
+  }
+  return out;
+}
+
+function placementStmt(db, viewIds, pf, langed) {
+  const ph = viewIds.map(() => '?').join(',');
+  return db.prepare(
+    `SELECT vf.view_id, vf.path, vf.mtime_ms, vf.size FROM view_file vf
+      ${langed ? 'JOIN content c ON c.content_id = vf.content_id' : ''}
+      WHERE vf.content_id = ? AND vf.view_id IN (${ph})${pf.sql}${langed ? ' AND c.lang = ?' : ''}`);
+}
+
+/**
+ * A filter on a candidate query's content column: the content has a file in one of the searched views, under the path filter and
+ * language. It sits inside the candidate query, before its LIMIT, so a search of one view is not starved by better-ranked
+ * candidates that live only in other views. Returns { sql, args }.
+ */
+function viewFilter(ctx, contentCol) {
+  const langed = !!ctx.lang;
+  const sql = ` AND EXISTS (SELECT 1 FROM view_file vf ${langed ? 'JOIN content c ON c.content_id = vf.content_id ' : ''}WHERE vf.content_id = ${contentCol} AND vf.view_id IN (${ctx.viewIds.map(() => '?').join(',')})${ctx.pf.sql}${langed ? ' AND c.lang = ?' : ''})`;
+  return { sql, args: [...ctx.viewIds, ...(ctx.pf.arg !== null ? [ctx.pf.arg] : []), ...(langed ? [ctx.lang] : [])] };
+}
+
+function placementsOf(stmt, contentId, viewIds, pf, lang) {
+  const args = [contentId, ...viewIds];
+  if (pf.arg !== null) args.push(pf.arg);
+  if (lang) args.push(lang);
+  return stmt.all(...args);
+}
+
+const hitBase = (view, path, alsoIn, vf) => ({
+  repo: view.repo_key, view: view.path, branch: view.branch || null, viewKind: view.kind,
+  path, alsoIn: alsoIn || 0, _vf: vf || null, _repoId: view.repo_id,
+});
+
+function memberOf(views) {
+  return new Map(views.map((v) => [v.view_id, v]));
+}
+
+function inCurrentRepo(hit, current) {
+  return current && hit.repo === current.repo_key ? 0 : 1;
+}
+
+// ---------- definitions ----------
+
+function symbolMatch(query) {
+  // qualified names (Foo.bar, Foo::bar, a/b#c) become one word per segment: qual is indexed per identifier
+  const ws = String(query).split(/[\s.:/#]+/).filter(Boolean);
+  const parts = [];
+  ws.forEach((w, i) => {
+    let expr = ftsMatchQuery(w);
+    if (!expr) return;
+    const sp = splitIdentifier(w);
+    const whole = sp.join('');
+    if (i === ws.length - 1 && whole.length >= 3) expr += ` OR "${whole.replace(/"/g, '""')}"*`;
+    parts.push(`(${expr})`);
+  });
+  return parts.length ? `{name qual} : (${parts.join(' AND ')})` : '';
+}
+
+function symbolTier(row, query) {
+  const q = String(query).trim();
+  if (row.name === q || row.qual === q) return 0;
+  const qt = queryTokens(q)[0];
+  if (qt && (queryTokens(row.name)[0] === qt || queryTokens(row.qual)[0] === qt)) return 1;
+  const lq = q.toLowerCase();
+  const lqual = row.qual.toLowerCase();
+  if (lqual.endsWith('.' + lq) || lqual.endsWith('::' + lq)) return 2;
+  if (row.name.toLowerCase().startsWith(lq)) return 3;
+  return 4;
+}
+
+function findDefs(db, query, ctx) {
+  const match = symbolMatch(query);
+  if (!match || !ctx.viewIds.length) return [];
+  const vfd = viewFilter(ctx, 's.content_id');
+  const cands = db.prepare(
+    `SELECT s.symbol_id, s.content_id, s.qual, s.kind, s.sig, s.start_line, s.end_line, n.name,
+            bm25(symbol_fts, 10, 3, 1) AS rank
+       FROM symbol_fts JOIN symbol s ON s.symbol_id = symbol_fts.rowid JOIN name n ON n.name_id = s.name_id
+      WHERE symbol_fts MATCH ?${vfd.sql} ORDER BY rank LIMIT ?`).all(match, ...vfd.args, MAX_CANDIDATES);
+  const stmt = placementStmt(db, ctx.viewIds, ctx.pf, !!ctx.lang);
+  const out = [];
+  for (const c of cands) {
+    const places = collapsePlacements(placementsOf(stmt, c.content_id, ctx.viewIds, ctx.pf, ctx.lang), ctx.byId, ctx.current);
+    for (const p of places) {
+      out.push({
+        type: 'def', name: c.name, qual: c.qual, kind: c.kind, sig: c.sig ? String(c.sig).slice(0, SIG_CHARS) : null,
+        start: c.start_line, end: c.end_line, ...hitBase(p.view, p.path, p.alsoIn, p.vf),
+        tier: symbolTier(c, query), score: c.rank, _content: c.content_id,
+      });
+    }
+  }
+  out.sort((a, b) => a.tier - b.tier || inCurrentRepo(a, ctx.current) - inCurrentRepo(b, ctx.current)
+    || a.score - b.score || a.path.length - b.path.length || a.path.localeCompare(b.path) || a.start - b.start);
+  return out;
+}
+
+function ambiguityOf(defs) {
+  if (!defs.length) return null;
+  const top = defs[0].tier;
+  if (top > 1) return null;
+  const same = defs.filter((d) => d.tier === top);
+  const spots = new Set(same.map((d) => `${d.repo}\u0000${d.path}\u0000${d.start}`));
+  if (spots.size < 2) return null;
+  return {
+    name: same[0].name, count: spots.size,
+    candidates: same.slice(0, MAX_AMBIGUOUS).map((d) => ({ repo: d.repo, path: d.path, line: d.start, qual: d.qual, kind: d.kind, sig: d.sig })),
+  };
+}
+
+// ---------- refs ----------
+
+function findRefs(db, query, ctx) {
+  const name = String(query).trim().split(/\s+/)[0];
+  if (!name || !ctx.viewIds.length) return [];
+  let ids = db.prepare('SELECT name_id FROM name WHERE name = ?').all(name);
+  if (!ids.length) ids = db.prepare('SELECT name_id FROM name WHERE name = ? COLLATE NOCASE').all(name);
+  if (!ids.length) return [];
+  const idList = ids.map((r) => r.name_id);
+  const vfr = viewFilter(ctx, 'x.content_id');
+  const rows = db.prepare(
+    `SELECT x.content_id, x.line, x.kind, x.in_ord FROM xref x WHERE x.name_id IN (${idList.map(() => '?').join(',')})${vfr.sql}
+      ORDER BY x.content_id, x.line LIMIT ?`).all(...idList, ...vfr.args, MAX_CANDIDATES * 5);
+  const byContent = new Map();
+  for (const r of rows) {
+    if (!byContent.has(r.content_id)) byContent.set(r.content_id, []);
+    byContent.get(r.content_id).push(r);
+  }
+  const stmt = placementStmt(db, ctx.viewIds, ctx.pf, !!ctx.lang);
+  const encl = db.prepare('SELECT qual FROM symbol WHERE content_id = ? AND ord = ?');
+  const out = [];
+  for (const [cid, refs] of byContent) {
+    const places = collapsePlacements(placementsOf(stmt, cid, ctx.viewIds, ctx.pf, ctx.lang), ctx.byId, ctx.current);
+    for (const p of places) {
+      out.push({
+        type: 'refs', name, resolved: false, count: refs.length, ...hitBase(p.view, p.path, p.alsoIn, p.vf),
+        lines: refs.slice(0, 12).map((r) => ({
+          line: r.line, kind: r.kind, in: r.in_ord == null ? null : (encl.get(cid, r.in_ord)?.qual ?? null),
+        })),
+        score: -refs.length, _content: cid,
+      });
+    }
+  }
+  out.sort((a, b) => inCurrentRepo(a, ctx.current) - inCurrentRepo(b, ctx.current)
+    || a.score - b.score || a.path.localeCompare(b.path));
+  return out;
+}
+
+// ---------- full text ----------
+
+function findText(db, query, ctx) {
+  const toks = [];
+  for (const w of words(query)) { const t = queryTokens(w)[0]; if (t && !toks.includes(t)) toks.push(t); }
+  if (!toks.length || !ctx.viewIds.length) return { hits: [], tokens: toks };
+  const match = toks.map((t) => `"${t.replace(/"/g, '""')}"`).join(' AND ');
+  const vft = viewFilter(ctx, 'content_fts.rowid');
+  const cands = db.prepare(
+    `SELECT rowid AS content_id, bm25(content_fts) AS rank FROM content_fts WHERE content_fts MATCH ?${vft.sql} ORDER BY rank LIMIT ?`)
+    .all(match, ...vft.args, MAX_CANDIDATES);
+  const stmt = placementStmt(db, ctx.viewIds, ctx.pf, !!ctx.lang);
+  const out = [];
+  for (const c of cands) {
+    const places = collapsePlacements(placementsOf(stmt, c.content_id, ctx.viewIds, ctx.pf, ctx.lang), ctx.byId, ctx.current);
+    for (const p of places) {
+      out.push({ type: 'text', ...hitBase(p.view, p.path, p.alsoIn, p.vf), line: null, snippet: null, score: c.rank, _content: c.content_id });
+    }
+  }
+  out.sort((a, b) => inCurrentRepo(a, ctx.current) - inCurrentRepo(b, ctx.current)
+    || a.score - b.score || a.path.length - b.path.length || a.path.localeCompare(b.path));
+  return { hits: out, tokens: toks };
+}
+
+/** First line of the working file that carries the query tokens; null when the file changed since indexing. */
+function snippetFromFile(hit, toks) {
+  const vf = hit._vf;
+  if (!vf || !toks.length) return null;
+  const file = join(hit.view, hit.path);
+  try {
+    const st = statSync(file);
+    if (vf.size != null && st.size !== vf.size) return null;
+    if (vf.mtime_ms != null && Math.floor(st.mtimeMs) !== Number(vf.mtime_ms)) return null;
+    const lines = readFileSync(file, 'utf8').split(/\r?\n/);
+    let any = null;
+    for (let i = 0; i < lines.length; i++) {
+      const bag = new Set(tokenBag(lines[i]));
+      const n = toks.filter((t) => bag.has(t)).length;
+      if (n === toks.length) return { line: i + 1, text: lines[i].trim().slice(0, SNIPPET_CHARS) };
+      if (n && !any) any = { line: i + 1, text: lines[i].trim().slice(0, SNIPPET_CHARS) };
+    }
+    return any;
+  } catch { return null; }
+}
+
+// ---------- file names ----------
+
+function findFiles(db, query, ctx) {
+  const q = slash(query).trim().toLowerCase();
+  const ws = q.split(/\s+/).filter(Boolean);
+  if (!ws.length || !ctx.viewIds.length) return [];
+  const ph = ctx.viewIds.map(() => '?').join(',');
+  const like = ws.map(() => " AND lower(vf.path) LIKE ? ESCAPE '\\'").join('');
+  const rows = db.prepare(
+    `SELECT vf.view_id, vf.path, vf.content_id FROM view_file vf
+      ${ctx.lang ? 'JOIN content c ON c.content_id = vf.content_id' : ''}
+      WHERE vf.view_id IN (${ph})${ctx.pf.sql}${like}${ctx.lang ? ' AND c.lang = ?' : ''} LIMIT ?`)
+    .all(...ctx.viewIds, ...(ctx.pf.arg !== null ? [ctx.pf.arg] : []), ...ws.map((w) => '%' + likeEsc(w) + '%'),
+      ...(ctx.lang ? [ctx.lang] : []), MAX_CANDIDATES * 5);
+  const groups = new Map();
+  for (const r of rows) {
+    const v = ctx.byId.get(r.view_id);
+    const key = `${v.repo_id}\u0000${r.path}\u0000${r.content_id}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ v, r });
+  }
+  const out = [];
+  for (const g of groups.values()) {
+    const pick = g.find((x) => ctx.current && x.v.view_id === ctx.current.view_id) || g.find((x) => x.v.kind === 'main') || g[0];
+    const path = pick.r.path;
+    const base = path.slice(path.lastIndexOf('/') + 1).toLowerCase();
+    const tier = base === q ? 0 : base.startsWith(q) ? 1 : base.includes(q) ? 2 : 3;
+    out.push({ type: 'file', ...hitBase(pick.v, path, g.length - 1, null), tier, score: tier, _content: g[0].r.content_id });
+  }
+  out.sort((a, b) => a.tier - b.tier || inCurrentRepo(a, ctx.current) - inCurrentRepo(b, ctx.current)
+    || a.path.length - b.path.length || a.path.localeCompare(b.path));
+  return out;
+}
+
+// ---------- memory anchors ----------
+
+function findMemory(db, query, ctx) {
+  const q = slash(query).trim();
+  if (!q) return [];
+  const keys = [...new Set(ctx.views.map((v) => v.repo_key))];
+  if (!keys.length) return [];
+  const ph = keys.map(() => '?').join(',');
+  const pat = '%' + likeEsc(q) + '%';
+  const rows = db.prepare(
+    `SELECT memory, origin, idx, repo_key, path, symbol, kind, status, resolved_path FROM anchor
+      WHERE repo_key IN (${ph}) AND (path LIKE ? ESCAPE '\\' OR symbol LIKE ? ESCAPE '\\' OR resolved_path LIKE ? ESCAPE '\\')
+      ORDER BY (symbol IS NULL), (origin = 'derived'), memory, idx LIMIT ?`).all(...keys, pat, pat, pat, MAX_CANDIDATES);
+  return rows.map((r) => ({
+    type: 'memory', memory: r.memory, origin: r.origin, repo: r.repo_key, path: r.resolved_path || r.path, anchorPath: r.path,
+    symbol: r.symbol, kind: r.kind, status: r.status, score: 0,
+  }));
+}
+
+// ---------- transcripts ----------
+
+function clip(text, toks, n = SNIPPET_CHARS) {
+  const flat = String(text).replace(/\s+/g, ' ').trim();
+  if (flat.length <= n) return flat;
+  const low = flat.toLowerCase();
+  let at = -1;
+  for (const t of toks) { const i = low.indexOf(t.toLowerCase()); if (i >= 0 && (at < 0 || i < at)) at = i; }
+  const start = Math.max(0, Math.min(flat.length - n, (at < 0 ? 0 : at) - Math.floor(n / 4)));
+  return (start > 0 ? '...' : '') + flat.slice(start, start + n) + (start + n < flat.length ? '...' : '');
+}
+
+function findTranscripts(db, query, ctx, limit) {
+  if (!hasTranscripts(db)) return { hits: [], unavailable: true, needsUpgrade: _trOld.has(db) };
+  const narrow = ctx.scopeName !== 'all';
+  const keys = new Set(ctx.views.map((v) => v.repo_key));
+  const rows = searchEntries(db, query, { schema: 'tr', limit: narrow ? Math.min(MAX_RESULTS, limit * 5) : limit });
+  const toks = query.match(/[A-Za-z0-9]+/g) || [];
+  const out = [];
+  for (const r of rows) {
+    if (narrow && !(r.repo_key && keys.has(r.repo_key))) continue;
+    out.push({
+      type: 'transcript', ts: r.ts, date: new Date(Number(r.ts)).toISOString().slice(0, 10), role: r.role,
+      session: r.session_id, sessionShort: String(r.session_id).slice(0, 8), branch: r.branch || null,
+      pr: r.pr ?? null, repo: r.repo_key || null, snippet: clip(r.text, toks), score: out.length,
+    });
+  }
+  return { hits: out, unavailable: false };
+}
+
+// ---------- cursor ----------
+
+const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+function unb64(s) { try { return JSON.parse(Buffer.from(String(s), 'base64url').toString('utf8')); } catch { return null; } }
+
+export function makeCursor(queryHash, offset, snapshot) { return b64({ h: queryHash, o: offset, s: snapshot }); }
+
+function queryHashOf(query, kind, scope, opts) {
+  return createHash('sha1').update(JSON.stringify([query, kind, scope, opts.lang || '', opts.path || ''])).digest('hex').slice(0, 10);
+}
+
+// ---------- main entry ----------
+
+/**
+ * search(db, query, opts) -> {
+ *   ok, error?, query, kind, scope, note, header, index:{views:[{repo,branch,path,freshness}]}, multiRepo,
+ *   hits[] (one page), total, offset, limit, has_more, cursor, snapshotChanged,
+ *   ambiguous: {name,count,candidates[]}|null, empty, fallback, transcriptsUnavailable
+ * }
+ * opts: {kind='any', scope='here', cwd, lang, path, limit=20, cursor, snippets=true, lessons=true, currentHead(view)->head}
+ * `any` = definitions, then full-text/file/memory hits for files not already shown; transcripts only via kind 'transcript'.
+ */
+export function search(db, query, opts = {}) {
+  const kind = opts.kind || 'any';
+  const scopeName = opts.scope || 'here';
+  const q = String(query ?? '').trim();
+  const res = { ok: true, query: q, kind, scope: scopeName, hits: [], total: 0, offset: 0, has_more: false, cursor: null, ambiguous: null };
+  if (!KINDS.includes(kind)) return { ...res, ok: false, error: `unknown kind ${kind}` };
+  if (!q) return { ...res, ok: false, error: 'empty query' };
+  const limit = Math.max(1, Math.min(MAX_LIMIT, Number(opts.limit) || DEFAULT_LIMIT));
+  const sc = resolveScope(db, scopeName, opts);
+  const snapshot = snapshotOf(sc.views);
+  const qh = queryHashOf(q, kind, scopeName, opts);
+  let offset = 0;
+  if (opts.cursor) {
+    const c = unb64(opts.cursor);
+    if (!c || c.h !== qh || !Number.isInteger(c.o) || c.o < 0) return { ...res, ok: false, error: 'cursor does not match this query' };
+    offset = c.o;
+    res.snapshotChanged = c.s !== snapshot;
+  }
+  const ctx = {
+    views: sc.views, viewIds: sc.views.map((v) => v.view_id), byId: memberOf(sc.views), current: sc.current,
+    pf: pathFilter(opts, sc.current), lang: opts.lang || null, scopeName,
+  };
+  res.note = sc.note;
+  res.header = indexHeader(sc, opts);
+  res.index = { views: sc.views.map((v) => ({ repo: v.repo_key, branch: v.branch, path: v.path, freshness: freshness(v, opts) })) };
+  res.multiRepo = new Set(sc.views.map((v) => v.repo_key)).size > 1;
+
+  let all = [];
+  let toks = [];
+  if (kind === 'transcript') {
+    const t = findTranscripts(db, q, ctx, MAX_RESULTS);
+    all = t.hits;
+    res.transcriptsUnavailable = t.unavailable;
+    res.transcriptsNeedUpgrade = !!t.needsUpgrade;
+  } else {
+    const wantDef = kind === 'def' || kind === 'any';
+    const defs = wantDef ? findDefs(db, q, ctx) : [];
+    if (wantDef) res.ambiguous = ambiguityOf(defs);
+    all = defs;
+    const covered = new Set(defs.map((d) => `${d.repo}\u0000${d.path}`));
+    if (kind === 'refs') all = findRefs(db, q, ctx);
+    if (kind === 'text' || kind === 'any') {
+      const t = findText(db, q, ctx);
+      toks = t.tokens;
+      all = all.concat(t.hits.filter((h) => !covered.has(`${h.repo}\u0000${h.path}`)));
+    }
+    if (kind === 'file' || kind === 'any') {
+      const seen = new Set(all.map((h) => `${h.repo}\u0000${h.path}`));
+      all = all.concat(findFiles(db, q, ctx).filter((h) => !seen.has(`${h.repo}\u0000${h.path}`)));
+    }
+    if (kind === 'memory' || kind === 'any') all = all.concat(findMemory(db, q, ctx));
+  }
+  all = all.slice(0, MAX_RESULTS);
+  res.total = all.length;
+  res.offset = offset;
+  res.limit = limit;
+  res.hits = all.slice(offset, offset + limit);
+  res.has_more = offset + limit < all.length;
+  res.cursor = res.has_more ? makeCursor(qh, offset + limit, snapshot) : null;
+  res.queryHash = qh;
+  res.snapshot = snapshot;
+  res.empty = all.length === 0;
+  if (res.empty) res.fallback = `no index matches; fall back to grep -rn "${q.replace(/"/g, '\\"')}" ${opts.path || '.'}`;
+
+  // enrich the page only: lessons count (defs) and snippets (text), then drop internals
+  // "also in N worktrees" counts every live view of the repo carrying the blob, in scope or not
+  const alsoStmt = db.prepare(
+    `SELECT COUNT(DISTINCT vf.view_id) AS n FROM view_file vf JOIN view v ON v.view_id = vf.view_id
+      WHERE vf.content_id = ? AND v.repo_id = ? AND v.state = 'live'`);
+  for (const h of res.hits) {
+    if (h._content != null && h._repoId != null) {
+      try { h.alsoIn = Math.max(h.alsoIn, Number(alsoStmt.get(h._content, h._repoId).n) - 1); } catch { /* keep in-scope count */ }
+    }
+    if (h.type === 'def' && opts.lessons !== false) {
+      try { h.lessons = new Set(anchorsForPath(db, h.repo, h.path).map((a) => a.memory)).size; } catch { h.lessons = 0; }
+    }
+    if (h.type === 'text' && opts.snippets !== false) {
+      const s = snippetFromFile(h, toks);
+      if (s) { h.line = s.line; h.snippet = s.text; }
+    }
+  }
+  for (const h of all) { delete h._vf; delete h._content; delete h._repoId; }
+  return res;
+}
+
+// ---------- output ----------
+
+function loc(h, multiRepo) {
+  return (multiRepo ? h.repo + ':' : '') + h.path;
+}
+
+function also(h) {
+  return h.alsoIn ? ` [also in ${h.alsoIn} worktree${h.alsoIn === 1 ? '' : 's'}]` : '';
+}
+
+function branchTag(h) {
+  return h.viewKind && h.viewKind !== 'main' && h.branch ? ` @${h.branch}` : '';
+}
+
+export function hitLine(h, multiRepo = false) {
+  switch (h.type) {
+    case 'def':
+      return `def ${h.qual} ${h.kind} ${loc(h, multiRepo)}:${h.start}-${h.end}${branchTag(h)}${h.sig ? ' sig: ' + h.sig : ''}${also(h)}${h.lessons ? ` [lessons: ${h.lessons}]` : ''}`;
+    case 'refs': {
+      const items = h.lines.map((l) => `L${l.line} ${l.kind}${l.in ? ' in ' + l.in : ''}`).join(', ');
+      return `refs ${loc(h, multiRepo)}${branchTag(h)} (${h.count}, unresolved name matches): ${items}${h.count > h.lines.length ? ', ...' : ''}${also(h)}`;
+    }
+    case 'text':
+      return `text ${loc(h, multiRepo)}${h.line ? ':' + h.line : ''}${branchTag(h)}${h.snippet ? ' ' + h.snippet : ''}${also(h)}`;
+    case 'file':
+      return `file ${loc(h, multiRepo)}${branchTag(h)}${also(h)}`;
+    case 'memory':
+      return `memory ${h.memory} -> ${multiRepo ? h.repo + ':' : ''}${h.path}${h.symbol ? ' ' + h.symbol : ''} [${h.status}]${h.origin === 'derived' ? ' (derived)' : ''}`;
+    case 'transcript':
+      return `${h.date} ${h.role} ${h.sessionShort}${h.branch ? ' ' + h.branch : ''}${h.pr ? ' PR#' + h.pr : ''}: ${h.snippet}`;
+    default:
+      return String(h.type);
+  }
+}
+
+/**
+ * Text form of a search result within a budget (tokens x 2.4 chars, cut at a line; at least one hit when any exist).
+ * Always ends with `has_more: no` or `has_more: yes cursor=<c>`; when the budget cuts the page the cursor points
+ * at the first hit not shown.
+ */
+export function formatSearch(result, opts = {}) {
+  const budget = Math.max(200, Math.floor((opts.budgetTokens || DEFAULT_BUDGET_TOKENS) * CHARS_PER_TOKEN));
+  if (!result.ok) return { text: `error: ${result.error}\nhas_more: no`, shown: 0, has_more: false, cursor: null };
+  const head = [result.header];
+  if (result.note) head.push(`note: ${result.note}`);
+  if (result.transcriptsUnavailable) head.push(result.transcriptsNeedUpgrade ? 'note: transcript store needs upgrading (the next ingest does it)' : 'note: transcript store not built');
+  const lines = [];
+  let hits = result.hits;
+  if (result.ambiguous && result.offset === 0) {
+    const a = result.ambiguous;
+    lines.push(`ambiguous: ${a.count} definitions of ${a.name}`);
+    for (const c of a.candidates) {
+      lines.push(`  ${result.multiRepo ? c.repo + ':' : ''}${c.path}:${c.line} ${c.kind}${c.sig ? ' sig: ' + c.sig : ''}`);
+    }
+    hits = [];
+  }
+  if (result.empty) lines.push(`no matches. ${result.fallback}`);
+  const tailFor = (shown) => {
+    const more = result.has_more || shown < result.hits.length;
+    const cursor = more ? (shown < result.hits.length ? makeCursor(result.queryHash, result.offset + shown, result.snapshot) : result.cursor) : null;
+    return { more, cursor, line: more ? `has_more: yes cursor=${cursor}` : 'has_more: no' };
+  };
+  let used = head.join('\n').length + lines.join('\n').length + 80;
+  let shown = 0;
+  const body = [];
+  for (const h of hits) {
+    const l = hitLine(h, result.multiRepo);
+    if (shown > 0 && used + l.length + 1 > budget) break;
+    body.push(l);
+    used += l.length + 1;
+    shown++;
+  }
+  const ambiguousOnly = result.ambiguous && result.offset === 0;
+  const t = ambiguousOnly ? { more: result.has_more, cursor: result.cursor, line: result.has_more ? `has_more: yes cursor=${result.cursor}` : 'has_more: no' } : tailFor(shown);
+  const text = [...head, ...lines, ...body, t.line].join('\n');
+  return { text, shown: ambiguousOnly ? 0 : shown, has_more: t.more, cursor: t.cursor };
+}
+
+// ---------- outline ----------
+
+/**
+ * Symbols of one file in the current view (`code-index.mjs outline <file> [--symbol <name>]`).
+ * file may be absolute (under the view) or view-relative. opts: {cwd, symbol}.
+ */
+export function outline(db, file, opts = {}) {
+  const views = allViews(db);
+  const view = viewContaining(views, opts.cwd);
+  if (!view) return { ok: false, error: 'not inside an indexed view' };
+  let rel = slash(file).replace(/^\.\//, '');
+  const root = slash(view.path).replace(/\/+$/, '');
+  if (rel.toLowerCase().startsWith(root.toLowerCase() + '/')) rel = rel.slice(root.length + 1);
+  const vf = db.prepare('SELECT content_id FROM view_file WHERE view_id = ? AND path = ?').get(view.view_id, rel);
+  if (!vf) return { ok: false, error: `${rel} is not indexed in ${view.repo_key}@${view.branch || 'detached'}` };
+  const rows = db.prepare(
+    `SELECT s.ord, s.parent_ord, s.qual, s.kind, s.sig, s.start_line, s.end_line, n.name
+       FROM symbol s JOIN name n ON n.name_id = s.name_id WHERE s.content_id = ? ORDER BY s.start_line, s.ord`).all(vf.content_id);
+  const depth = new Map();
+  const symbols = rows.map((r) => {
+    const d = r.parent_ord == null ? 0 : (depth.get(r.parent_ord) ?? 0) + 1;
+    depth.set(r.ord, d);
+    return { name: r.name, qual: r.qual, kind: r.kind, sig: r.sig ? String(r.sig).slice(0, SIG_CHARS) : null, start: r.start_line, end: r.end_line, depth: d };
+  });
+  const want = opts.symbol ? String(opts.symbol) : null;
+  const picked = want
+    ? symbols.filter((s) => s.name === want || s.qual === want || s.qual.endsWith('.' + want))
+    : symbols;
+  return { ok: true, repo: view.repo_key, branch: view.branch || null, view: view.path, path: rel, symbols: picked, header: `index: ${view.repo_key}@${view.branch || 'detached'} ${freshness(view, opts)}` };
+}
+
+export function formatOutline(o) {
+  if (!o.ok) return `error: ${o.error}`;
+  const lines = [o.header, `${o.path}`];
+  for (const s of o.symbols) lines.push(`${'  '.repeat(s.depth)}${s.kind} ${s.name} ${s.start}-${s.end}${s.sig ? ' sig: ' + s.sig : ''}`);
+  if (!o.symbols.length) lines.push('no symbols');
+  return lines.join('\n');
+}

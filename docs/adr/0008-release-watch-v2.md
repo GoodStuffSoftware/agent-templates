@@ -1,6 +1,6 @@
 # ADR 0008: post-release watch v2 (human-only replies, evidence floors, release chains, standing health)
 
-**Status:** Proposed (2026-11-22)
+**Status:** Accepted (2026-11-22). Released in 0.31.64 (v2 stages 1 and 2).
 **Date:** 2026-11-22
 **Owner:** agent-companion plugin (`plugins/agent-companion/`)
 **Supersedes in part:** the first release-watch design (shipped in 0.31.63: `scripts/release-watch.mjs`, `hooks/lib/release-watch-state.mjs`).

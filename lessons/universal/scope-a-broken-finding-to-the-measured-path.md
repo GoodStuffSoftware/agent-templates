@@ -1,6 +1,6 @@
 ---
 id: scope-a-broken-finding-to-the-measured-path
-title: Record what you measured, not what it implies about the category — scope every finding to the path you actually touched
+title: Record what you measured, not what it implies about the category: scope every finding to the path you actually touched
 scope: [universal]
 requires: {}
 status: active
@@ -13,6 +13,7 @@ An instrument sees only the path it was built for. A second path that works show
 **Incident:** zero successful deliveries in a push-dispatch log was read as "capability dead fleet-wide", while a pull path that cannot appear in that log worked fine.
 
 **How to apply:**
+
 - Say "broken via `{{PATH}}`", never "broken". Write MEASURED (tool, version, behaviour) apart from INFERRED (untested).
 - Name the places you searched before publishing a negative.
 - Check for a working path before encoding a negative as data (`reachable: false`).
