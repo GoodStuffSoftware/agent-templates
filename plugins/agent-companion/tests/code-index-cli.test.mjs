@@ -448,7 +448,7 @@ T('v1 code.db, sweep path: the writer open migrates, the sweep refills the index
   const s = await v1Store('sweep');
   const head = gitAt(s.dir, ['rev-parse', 'HEAD']).stdout.trim();
   const sw = s.run(['sweep']);
-  assert.match(sw.stdout, /sweep: \d+ view\(s\), \d+ change\(s\), \d+ missing view\(s\) dropped, 1 full pass\(es\) started in the background/, sw.stdout + sw.stderr);
+  assert.match(sw.stdout, /sweep: \d+ view\(s\), \d+ change\(s\), \d+ missing view\(s\) dropped, 1 view\(s\) deferred to the background pass, 1 full pass\(es\) started in the background/, sw.stdout + sw.stderr);
   assert.equal((await s.q("SELECT value FROM meta WHERE key='schema'"))[0].value, '2');
   // The full pass runs in the detached below-normal worker (job kind 'views'), not inline in the sweep process: wait for it.
   const t0 = Date.now();
