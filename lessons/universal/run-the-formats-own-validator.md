@@ -15,6 +15,7 @@ The incident: a published extension manifest was rejected at install time as inv
 **Why:** A working example is evidence about the features it exercises and about nothing else. Copying one hands you a plausible artifact with zero coverage of anything the example did not use — and those are precisely the parts you are least able to inspect, because there is no line to compare against. Plausibility is the failure mode, not a defence against it: the artifact looks right, which is why nobody validates it.
 
 **How to apply:**
+
 - Before shipping any schema-bound artifact, look for the format's own first-party `validate` / `lint` / `check` command and run it. The cost is seconds; the failure it prevents lands on users, not on you.
 - Treat *"I based it on a working example"* as an unverified claim, not as verification. Say which of the two you did.
 - Wire the validator into the project's CI or audit step so the check cannot regress into "we ran it once".

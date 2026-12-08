@@ -15,6 +15,7 @@ The incident: reading a host proxy's source showed it registered a server-side w
 **Why:** The proxy is an efficiency layer, and efficiency layers are invisible to consumers by design — which is exactly what makes the server's view look like a complete picture. The registry is not lying; it is answering a different question than the one being asked of it.
 
 **How to apply:**
+
 - Never infer per-member status from a registry the members never appear in. Have the PROXY publish its covered set explicitly, as data, on the same cadence it holds its subscription. Inference at the server can only ever reconstruct a guess.
 - **Treat any capped coverage set as a silent-eviction hazard.** Newest-{{N}} or top-{{N}}-by-recency selection means low-value churn displaces the entries that matter, and nothing reports it. Filter by quality as well as recency, and EMIT a signal when a previously-covered member drops out of coverage — nothing else will notice.
 - Write the regression test against a member, not against the proxy row. A test at the proxy level cannot observe this failure class ([[match-instrument-to-failure-class]]).

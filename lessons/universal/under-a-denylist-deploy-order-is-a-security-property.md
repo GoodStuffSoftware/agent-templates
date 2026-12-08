@@ -15,6 +15,7 @@ A spec's deploy note said a new server-trusted field was "admin-only either way,
 **Check for this whenever adding a field to {{POLICY_FILE}}:** does the rule enumerate permitted keys, or merely forbidden ones? Confirm by DELETING your field from the denylist and re-running the negative tests — if they still pass, they were never testing your field ([[assert-the-guard-saw-something]]).
 
 **Two traps observed alongside it:**
+
 - **A parity test between a constant and the policy FILE proves nothing about the DEPLOYED policy.** Those are different artifacts, and the gap between them is exactly the deploy-ordering window. If you need the guarantee, assert against the live policy ([[a-checkout-is-not-the-running-system]]).
 - **Create and update paths can carry different preconditions.** A field may be adequately guarded on update yet plantable on create, where fewer clauses apply — often by a brand-new account, the cheapest attacker to be.
 - **Rules-first stops future writes; it does not remove an already-planted value.** A value planted before the policy landed becomes load-bearing the moment the reading code deploys. Audit for existing occurrences read-only before the code deploy, with a baseline field proving your query shape can detect a present field at all.

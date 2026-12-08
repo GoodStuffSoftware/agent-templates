@@ -17,6 +17,7 @@ This is the same failure shape as trusting a `git push` exit code without checki
 **Why:** a mutation harness is code, and code that silently no-ops looks identical to code that ran and found nothing wrong. The only way to distinguish "the test caught my mutation" from "my mutation never landed" is to inspect the mutated artifact directly, not the test's exit code.
 
 **How to apply:**
+
 - After any automated mutation (a patch script, a fault-injection step, a deliberately-broken build), diff the mutated file against the original and confirm the diff is non-empty and touches the intended line — before trusting whatever the test run reports.
 - Treat a mutation harness's own "applied" claim with the same suspicion as the test it is grading; it needs the identical proof-of-effect discipline as [[assert-the-guard-saw-something]].
 - As a reviewer, ask which tests were NOT mutated, and whether any surviving test shares the shape of a flaw already found elsewhere in the same pass — a list of what was checked is weaker evidence than a list of what was not.

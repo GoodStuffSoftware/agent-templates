@@ -15,6 +15,7 @@ The common factor was not disobedience. Every brief was ordered *make the change
 **The kernel: brief ORDERING beats brief EXHORTATION.** When an instruction fights the natural shape of the step you asked for last, the shape wins — and adding emphasis to the same ordering produces the same outcome.
 
 **How to apply — sequence every builder brief as:**
+
 1. Make the change.
 2. **Commit and push immediately**, before any long verification. Record the resulting revision id.
 3. THEN run the expensive verification.

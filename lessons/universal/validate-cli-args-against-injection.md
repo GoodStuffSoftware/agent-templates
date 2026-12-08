@@ -17,6 +17,7 @@ Lock it with tests: assert that each rejected value never reaches the (mocked) c
 **Why:** Bypassing the shell (args array) is necessary but not sufficient — people assume it closes the injection surface, but flag injection happens inside the target program's own option parser, downstream of the shell. Validating at only one boundary breaks the first time a second caller reaches the choke point directly. And an allowlist beats a denylist here because the safe character set for refs/paths is small and known, while the set of dangerous flags grows with every CLI version.
 
 **How to apply:**
+
 - Define one small validator (e.g. `^[A-Za-z0-9._/-]{1,N}$`, no `..`, no leading `-`) and run every externally-influenced value through it before it becomes an argument.
 - Apply it at the route/tool boundary AND at the internal function that builds the argv — don't trust callers to have validated.
 - Spawn with an args array, not a shell string; treat that as orthogonal to (not a replacement for) the allowlist.

@@ -15,6 +15,7 @@ A builder agent reported its validator green in its completion report. An indepe
 It is sharper for **manifest and frontmatter validation** specifically, because the failure mode is silent: nothing downstream complains about metadata that parsed to nothing.
 
 **How to apply:**
+
 - **Still demand the builder's own run.** It catches most defects cheaply and early. Treat it as evidence, not as proof.
 - **Put the authoritative run where nothing can be edited after it** — the same step that performs the merge — with an explicit "if this fails, do not publish" rule.
 - **Tell the integrator the expected passing output**, so a *changed* result is as visible as a failing one ([[assert-the-guard-saw-something]]).

@@ -17,6 +17,7 @@ This applies to any pull-to-deploy setup — self-hosted runners, `git pull && r
 **Why:** The failure mode is not a clean error. Prose warnings do not prevent it either — three prior "be careful on the box" notes existed before this happened — because the directory presents every affordance of a workspace and the destructive step is the most ordinary command in the repo.
 
 **How to apply:**
+
 - Work in a throwaway clone instead, with dependencies symlinked (they are read-only; data is not):
 
   ```bash

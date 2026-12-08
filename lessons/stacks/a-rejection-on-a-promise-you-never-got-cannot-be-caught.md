@@ -11,6 +11,7 @@ corroborated: 1
 A library can start internal work on a promise it does not return. When that one rejects, a `try`/`await`/`catch` around the public call never sees it: it reaches the global `unhandledrejection` handler and is reported as an application error.
 
 **How to apply:**
+
 - First confirm in the library's source that the rejected promise is detached, not a missing `await` in your code.
 - If the failing condition is knowable (for example `navigator.onLine === false`), skip the call and use your fallback.
 - The precheck races, because the condition can change after it. In the global handler, ignore only that exact error type and code, never the whole class.

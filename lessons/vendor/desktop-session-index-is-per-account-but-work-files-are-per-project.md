@@ -15,6 +15,7 @@ The desktop app keeps its Code-tab session INDEX (sidebar list, titles, archive 
 The work product is keyed by PROJECT PATH and stays usable whichever account is signed in: transcripts (`~/.claude/projects/<cwd>/*.jsonl`), auto-memory, `CLAUDE.md`, skills, plugins and settings. Account identity lives in `~/.claude.json` (`oauthAccount`), credentials in `~/.claude/.credentials.json`.
 
 **How to apply:**
+
 - **Anything that syncs or backs up Claude state should treat the desktop session index as account-partitioned** (do not expect it to be complete or stable across switches) and **must never copy credential files**.
 - **After an account switch, recover "missing" sessions from the transcripts** (CLI resume from inside the project directory) rather than editing the app's session-index store.
 - **`claude.ai`-side state** (connectors, cloud sessions, Remote Control, scheduled routines, Artifacts, chat memory) belongs to the signed-in account and does not carry over on a switch at all — genuinely a different account's data, not merely hidden.

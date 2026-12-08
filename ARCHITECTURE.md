@@ -14,6 +14,7 @@ The library holds two different kinds of thing, and keeping them apart is the ce
 | **Lessons** | *Knowledge* — one hard-won rule per file, tagged with the dimensions it applies to. | The top-level `lessons/` tree | `lessons/agent-process/first-action-read-only.md` |
 
 **The rule of separation:**
+
 - **Templates reference lessons.** A template's `CLAUDE.md` carries a generated "Lessons in effect" section composed from the library; it does not re-state the lesson bodies.
 - **Lessons never embed template scaffolding.** A lesson states a portable rule and its rationale. It names no roster, no placeholder map, no specific agent file.
 
@@ -56,13 +57,14 @@ Read it as: group the tags by axis; within a group, any match counts; across gro
 
 When two lessons speak to the same situation, the **more specific** one wins. Specificity order (most → least):
 
-```
+```text
 project  >  archetype  >  stack  >  env  >  vendor  >  agent-process  >  universal
 ```
 
 So a `stack:nuxt` lesson overrides a `universal` lesson on the same point; an `archetype:advanced-app` lesson overrides a `stack:*` one. (`project` sits at the top but lives only in the project, never here.)
 
 **Ties and true conflicts** — two *active* lessons at the same specificity that genuinely contradict — are not allowed to coexist silently. Resolve them one of two ways:
+
 - **Supersession** — mark the loser `status: superseded` with `superseded_by: <winner-id>` (see §5). The composer then drops it.
 - **Human review** — if neither should win outright, a maintainer reconciles them (merge, re-scope, or split). The invariant: **no two active lessons may contradict.**
 
@@ -87,6 +89,7 @@ The lesson body. **Why:** the failure/observation behind it. **How to apply:** c
 ```
 
 **Identity rules:**
+
 - **`id` is the stable identity** used for dedup, cross-references, and supersession. Once assigned, an id is **never reused** for a different lesson — even if the original is deprecated.
 - **Status:**
   - `active` — in force; the composer includes it.
@@ -96,7 +99,7 @@ The lesson body. **Why:** the failure/observation behind it. **How to apply:** c
 
 **Placement on disk is cosmetic.** A lesson lives at `lessons/<primary-axis-dir>/<id>.md`, where the directory is chosen by the lesson's **first** scope tag, purely for browsability. **Routing is by tags, never by path** — moving a file between directories changes nothing about when it applies. Directory layout:
 
-```
+```text
 lessons/
   INDEX.md            ← generated: one line per lesson (id — title — [scope] — status)
   universal/          ← lessons whose first tag is `universal`
@@ -129,6 +132,7 @@ A hydrated project records a **profile** in its `.claude/.template.lock` (schema
 ```
 
 **A lesson applies to a project iff every axis-group in its `scope` matches the profile**, per the AND/OR semantics of §3:
+
 - `universal` and `agent-process` always match (any agent-team project).
 - `vendor:X` matches iff `profile.vendor === X`.
 - `stack:X` matches iff `profile.stacks` includes `X`.
@@ -154,7 +158,7 @@ Lessons carry `provenance: [contrib-1, contrib-2, …]` — **anonymized** contr
 
 Instantiate a template, fill placeholders, record a profile + values in `.template.lock`, and generate the project's "Lessons in effect" section:
 
-```
+```bash
 node scripts/compose.mjs --profile .claude/.template.lock
 ```
 
@@ -168,7 +172,7 @@ When a real project learns something generic, it flows back: generalize → scru
 
 Because lessons are profile-matched, a *new* lesson can light up *existing* projects. The composer surfaces this:
 
-```
+```bash
 node scripts/compose.mjs --profile .claude/.template.lock --since <library-commit-sha>
 ```
 
@@ -178,7 +182,7 @@ This lists lessons added or changed since the project's recorded `libraryCommit`
 
 ## 9. The whole loop (ASCII)
 
-```
+```text
                          ┌─────────────────────────────────────────────┐
                          │                 LIBRARY                      │
                          │   lessons/<axis>/*.md   +   INDEX.md         │

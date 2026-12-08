@@ -17,6 +17,7 @@ When landing runs through a single serialized gate — one integration runner, a
 Observed in practice: follow-on work from one feature had been split into three separate tracking items, to land as three branches. Two of them were the guard for the hazard the first one introduced, and a third pinned an assumption the first one's own documentation leaned on. All three were folded back onto one branch. The tell was the question *"why are there more items?"* — proliferation of tracking items after a review is often evidence that one change was cut along the wrong seam.
 
 **How to apply:**
+
 - Before splitting follow-on work into separate items, ask for each: *does this close a window the other opens?* If yes, it is the same change.
 - Run related work as one effort with one integration, not as serial one-shots.
 - When stacking for cost, record which branch is the base, and reconstruct from backup refs rather than re-triggering blindly if the gate refuses.

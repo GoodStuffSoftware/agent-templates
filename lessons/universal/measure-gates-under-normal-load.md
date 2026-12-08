@@ -15,6 +15,7 @@ The incident: a pre-push gate was proposed with an honest full-pass measurement 
 **Why:** Flakiness under contention is a property of the pair (test, environment), and the environment during qualification is chosen implicitly — usually by whenever the author happened to run it, which is biased toward quiet. Shipping a gate that fails randomly is worse than shipping no gate: it converts an occasional real failure into constant noise, and teaches everyone to bypass it.
 
 **How to apply:**
+
 - Qualify a gate under adversarial conditions, not convenient ones: hold the contended resource on purpose, run the suite concurrently with itself, or run it on the loaded machine at a normal hour. State the conditions alongside the pass count — "270/270" without a window is not a claim.
 - Any test that takes a machine-global lock is disqualified from a fast pre-push subset. Give it a per-run resource path (a unique temp directory), or move it to an explicitly allowlisted slower tier with the reason recorded.
 - Check whether CI runs on the same machine as developers. If it does, a machine-global contention bug is not a local annoyance; it is a production-delivery outage waiting for a busy afternoon.

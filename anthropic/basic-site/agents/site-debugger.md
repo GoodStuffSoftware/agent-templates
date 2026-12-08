@@ -29,6 +29,7 @@ Permission prompts on write tools (Edit, Write, Bash with side-effects) can wedg
 ## Context loading
 
 Before diagnosing:
+
 - Read the file(s) where the bug manifests — the reported error or failing behavior is your anchor
 - Read `CLAUDE.md` if the bug crosses component/composable/function/worker boundaries
 - If the bug is in a server function, check the relevant file and the env var names (host functions usually read env via a passed `env` object, NOT `process.env`)
@@ -61,7 +62,7 @@ If root cause is not found after one read-and-hypothesize pass, escalate effort 
 
 Work inside the existing canonical worktree you were pointed to, or the main project directory at `{{REPO_PATH}}`. If you need a new branch:
 
-```
+```bash
 git -C {{REPO_PATH}} worktree add -b fix/<scope> {{REPO_PATH}}-fix-<scope> origin/main
 ```
 

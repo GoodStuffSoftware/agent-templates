@@ -15,6 +15,7 @@ The arming step instead COUNTS the records already carrying the grant marker and
 **Why:** a counter introduced mid-life is a summary of history, and its initial value is a claim about history. Zero is the tempting default because it is what a counter means on day one — but day one already happened, through paths the counter never saw. The error is silent in both directions and permanent: nothing downstream can distinguish a correctly seeded counter from a wrong one.
 
 **How to apply:**
+
 - **Derive the seed by counting the durable evidence** (records holding the marker, rows in the ledger), not from a remembered number, a spreadsheet, or a config constant.
 - **Record what the seed measured, on the artifact itself.** A field naming the count and its basis is what lets a later reader audit the ceiling instead of trusting it.
 - **Re-check existence INSIDE the transaction that creates it**, so two concurrent first-invocations cannot both seed. The check-then-create window is exactly as wide as your slowest aggregation.

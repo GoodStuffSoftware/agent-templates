@@ -18,6 +18,7 @@ Retire a root-level doc by MOVING it to an archive directory with a dated banner
 **Why:** Undeclared docs rot in both directions. Living docs go stale — agents and new contributors follow references into files that moved months ago — while historical docs get "helpfully" rewritten, destroying the record of what was actually true or decided at the time. Without a declared class, a maintainer (human or agent) cannot tell whether fixing a stale reference is a repair or vandalism. Same-commit repointing and indexing keep the tree consistent at every commit rather than eventually; dated banners make an archived doc self-describing to whoever lands on it later.
 
 **How to apply:**
+
 - Declare the class per docs directory, in the directory's README or the docs index.
 - LIVING: a file/rule move and its doc repoints are one commit — grep the docs tree before committing any move.
 - HISTORICAL RECORD: content is frozen; corrections arrive only as dated notes prepended at the top.

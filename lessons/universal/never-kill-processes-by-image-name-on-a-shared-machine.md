@@ -17,6 +17,7 @@ The incident: an agent generated synthetic CPU load with a handful of throwaway 
 **A tree-kill's own reported count is not a bound either.** It names only the roots it killed, not every descendant; treat "N killed" as "everything under that name died, children included," never as a ceiling on the damage.
 
 **How to apply:**
+
 - Record the PIDs you spawn at the moment you spawn them, and kill only those PIDs later.
 - Never kill by image/process name as a cleanup step, on any machine you don't know for certain is exclusively yours.
 - Any orphan-cleanup routine should match the agent's own working-directory path (or another value only its own processes carry) in the command line before it is allowed to kill a match, rather than matching on name alone.

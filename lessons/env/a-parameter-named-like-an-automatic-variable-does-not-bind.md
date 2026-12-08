@@ -17,6 +17,7 @@ A PowerShell function parameter named the same as one of the shell's automatic v
 **Why:** PowerShell resolves variable names case-insensitively and does not warn when a parameter declaration shadows or collides with an automatic variable or an existing in-scope name — the language treats it as an ordinary rebind, not a naming conflict worth flagging. The failure mode looks exactly like a downstream tool rejecting bad input, which sends the diagnosis toward credentials or configuration instead of toward the function signature.
 
 **How to apply:**
+
 - Never name a parameter after a PowerShell automatic variable; treat any near-collision with an in-scope name (including a same-name-different-case variable) as a defect even when the script appears to run correctly in casual testing.
 - Assert inside the function that the parameter is non-empty before using it, so a silent non-bind fails loudly at the point of use rather than three calls downstream.
 - When a native command prints its own usage text instead of running, suspect an empty or malformed argument vector before suspecting the credential or config it was supposed to receive.

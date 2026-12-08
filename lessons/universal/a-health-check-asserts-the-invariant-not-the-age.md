@@ -11,6 +11,7 @@ corroborated: 1
 A post-release verifier treated an entire security-rules file as "infrastructure for feature X", so any edit to an unrelated block made every release count as touching X. It then asserted a derived summary was less than 24 hours old and went red on a well-formed summary 375 hours old. The summary is rewritten only when an event displaces a top entry, so its age reflects traffic, not health.
 
 **How to apply:**
+
 - **Trigger a conditional check on a block-level, comment- and whitespace-insensitive diff** of exactly the regions that matter, not on the file.
 - **Assert the invariant (present, well-formed); report age for information only.** An age bound on something rewritten lazily measures activity.
 - **Fail safe:** an unreadable or unparseable diff counts as touching.

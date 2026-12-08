@@ -15,6 +15,7 @@ The incident: a ~17px body-level scroll at the smallest supported phone viewport
 **Why:** the overlay is the most visually salient thing on screen when the symptom is noticed, and it usually does have a suspicious-looking height rule of its own. That coincidence is enough to end the investigation before it reaches the box that is actually too tall — and the wrong conclusion then gets written into a comment, where the next reader inherits it.
 
 **How to apply:**
+
 - Walk the **normal-flow chain** — `html` → `body` → app root → layout wrapper → page — and find the box taller than the viewport. Then compare the number that box was **given** with the number it **renders**.
 - Suspect any height CSS variable fed by a `ResizeObserver`. `entry.contentRect` excludes padding and border; if the consumer subtracts it from a border-box height, read `entry.borderBoxSize?.[0]?.blockSize ?? el.getBoundingClientRect().height` instead. The two agree exactly until someone adds a border.
 - Pin the invariant with a **polled assertion at the overlay's steps** (`scrollHeight <= innerHeight`). It cannot pass vacuously, and it stops the misattribution from being re-derived.

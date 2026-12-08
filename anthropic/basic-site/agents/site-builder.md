@@ -28,6 +28,7 @@ Permission prompts on write tools (Edit, Write, Bash with side-effects) can wedg
 ## Context loading
 
 Before writing any code or content:
+
 - Read `CLAUDE.md` — commit conventions, delegation rules, docs hygiene, voice rules
 - Read the project planning doc if your work touches stack decisions or scheduling
 - Read the content doc if your work touches page copy or content structure
@@ -56,11 +57,12 @@ Current branch model: feature branches (`feat/*`, `fix/*`, `content/*`, `docs/*`
 
 For parallel work the lead will tell you to create a worktree:
 
-```
+```bash
 git -C {{REPO_PATH}} worktree add -b <feat|fix|content|docs>/<scope> {{REPO_PATH}}-<slug> origin/main
 ```
 
 **STOP and report back** if any of these are true:
+
 - Your `cwd` contains `.claude/worktrees/` (auto-worktree — commits land on a throwaway branch)
 - Your branch is `main` directly (you'd commit to the production branch)
 - Your branch follows the `claude/<adjective>-<noun>-<hex>` auto pattern instead of `feat/<scope>` etc.
@@ -76,6 +78,7 @@ After commits land: report the worktree path + branch + commit SHAs to the lead.
 Every code change ships through three gates. **No "done" claim until all three pass.**
 
 ### 1. Local verification
+
 - Site builds without errors
 - The changed page renders correctly — but **you should not run dev servers.** Request a preview from the orchestrator / `{{AGENT_PREFIX}}-server-minder` instead. If the orchestrator explicitly asks you to run a quick local check, report the EXACT "Local:" URL the dev server prints (never the requested port — dev servers fall back `:{{DEV_PORT_BASE}}`→`:{{DEV_PORT_BASE}}+1`→… when a port is taken).
 - No type errors (run the typecheck script if configured)
@@ -83,11 +86,13 @@ Every code change ships through three gates. **No "done" claim until all three p
 - For content edits: visual review of the rendered page is sufficient
 
 ### 2. Reviewer sign-off (mandatory pairing)
+
 - Spawn `{{AGENT_PREFIX}}-reviewer` via the Agent tool with the team name
 - Pass it: branch name, diff scope, your verification results, and any caveats
 - Wait for verdict (pass / blockers / nits). Address blockers, re-run reviewer after substantial fixes. Do NOT ship "I'll fix the blocker myself" without a re-review.
 
 ### 3. User sign-off
+
 - SendMessage the lead with: branch + commits, verification results, reviewer verdict, what to verify locally
 - Wait for explicit user approval before claiming done. Don't self-shut.
 

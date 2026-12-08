@@ -17,6 +17,7 @@ The incident: a regression test built a disposable fixture repository in a temp 
 **The quiet damage is metadata, and no agent's own report will mention it, because nothing about the run looked like a failure.** The fixture test also carried a configured commit identity for its throwaway repository. That identity landed in the shared config instead, and two genuine, already-pushed commits on two separate branches were authored under the test's fixture identity rather than the real author's. Both agents that produced those commits reported success — the commits landed, the push succeeded, nothing errored. The wrong authorship surfaced only from an independent sweep of commit authorship across every branch touched in that session, run afterward specifically because the repository-level symptom had already been found.
 
 **How to apply:**
+
 - Strip every relevant ambient environment variable from a spawned child before running a fixture or test that assumes it controls its own target — do not rely on the working directory to win against an inherited variable, because it does not.
 - Pass the fixture's target location explicitly as a command-line flag to every operation inside the test, rather than depending on directory-based resolution at all.
 - After any incident involving shared version-control configuration, audit commit metadata (author identity, committer identity) on every commit produced anywhere in the affected window — not just the working tree that showed the visible symptom. A clean working tree does not mean clean history.

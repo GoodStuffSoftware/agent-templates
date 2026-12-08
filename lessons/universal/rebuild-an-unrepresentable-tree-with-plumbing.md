@@ -15,6 +15,7 @@ That blocks all local work on the branch, not just the one file, and the obvious
 **Why:** checkout, index-read, and partial-checkout mechanisms all validate paths, so they all refuse the same tree. Worse, one of them may fail *silently into an empty state*, which lets you construct and commit an empty tree believing you removed one file. The escape is that the object graph itself has no filesystem to satisfy.
 
 **How to apply:**
+
 - **Operate on the object graph directly.** List the tree entries, filter out the unrepresentable one, write a new tree object from that listing, create a commit whose parent is the original tip, point a branch at it — and only then create a working copy. No step touches the filesystem until the bad path is gone.
 - **Match the plumbing's expected line endings and encoding when you feed the filtered listing back.** Stray carriage returns get absorbed into filenames, silently renaming everything you preserved.
 - **Diff the new tree against the old one and confirm it differs by exactly the intended removal, BEFORE committing.** Verify, do not assume, that your rebuild is a one-line change — this is the step that catches the silent-empty-tree failure.

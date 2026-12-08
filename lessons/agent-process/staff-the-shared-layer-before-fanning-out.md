@@ -15,6 +15,7 @@ The gap is precise. Every brief said *build this from components*. Nothing said 
 **Why:** disjointness is a property of the write set, not of the design. Two agents told to stay out of each other's files will independently solve the same sub-problem, and each solution passes its own review because nothing in that review can see the sibling. The duplication is invisible until someone looks at the whole surface at once — by which time it is N implementations to reconcile, not one to write.
 
 **How to apply:**
+
 - **Staff the shared layer as its own seat, before the fan-out, not after.** One agent owns `{{SHARED_COMPONENTS_DIR}}` and lands the canonical elements first; the parallel seats consume them. This is the same ordering rule as [[ship-the-safe-handle-first]] — the correct path has to exist before the work that should take it.
 - **When you are already duplicated, AUDIT before you fix.** An element-level audit seat produces the authoritative duplicate map first. Fanning out fixes against guesses re-diverges the tree — you get a second generation of near-identical components instead of one canonical set.
 - **Consolidation is one seat, one canon, behaviour-identical swaps.** One component per element type; where two implementations genuinely disagree, resolve toward the reference surface and FLAG the disagreement rather than silently picking a winner — a silent pick is a design decision made by whoever refactored last.

@@ -15,6 +15,7 @@ The incident: a store listing's short description tripped a price/promotion rule
 **Why:** validators report the rule they matched because the rule is what they know; mapping it back to a span of input is extra work the vendor did not do. So the diagnosis is yours, it is a bisection, and it terminates only when the warning actually clears.
 
 **How to apply:**
+
 - **Bisect.** Remove one candidate at a time and re-check. Do not stop at the first plausible one; a rule can match several tokens and reports the same message for all of them.
 - **Confirm by a full reload, not by inline validation.** Client-side validation often lags the server's verdict, so a warning that disappears as you type — or fails to — is not evidence either way.
 - Learn what the flag actually **costs** before reacting. Here it removed eligibility for the platform's own merchandising surfaces while leaving listing, search and installability untouched — worth knowing precisely, because it decides whether you rewrite or accept.

@@ -13,6 +13,7 @@ A worker typed epoch-millisecond cutoffs straight into a SQL query without verif
 **Why it misleads:** an empty result set is a valid answer to a malformed question. The tool cannot tell "no events happened" from "you asked about a window in which none could have", and the person reading it sees only the first reading.
 
 **How to apply:**
+
 - **Do not hand-compute an epoch value for a query cutoff.** Make the query compute it from a human-readable literal, e.g. SQLite `CAST(strftime('%s','YYYY-MM-DD HH:MM:SS') AS INTEGER) * 1000` for milliseconds, with the time zone named in the literal.
 - **SELECT the computed expression once and print it** (as an ISO string and as the number) before running the real query, and put both in the brief or the report, so the writer and the reader can check that the window is the one intended.
 - Treat a surprising zero from a time-windowed query as a prompt to check the window first, before suspecting the pipeline ([[normalize-timezones-before-timestamp-arithmetic]], [[bucket-by-the-other-systems-calendar]]).

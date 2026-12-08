@@ -15,6 +15,7 @@ The incident: a store upload built its artifact fine, then failed with `Invalid 
 **Why:** the mental model of "reads are safe to run any time" is imported from every ordinary API and is wrong for edit/transaction-scoped ones. The tool's own name reinforces the error — a status or state tool sounds read-only — and the failure surfaces on the *mutating* side, so the innocent-looking poller is never suspected.
 
 **How to apply:**
+
 - Read the API's model before classifying a tool as read-only. If inspecting requires opening a session, transaction, draft or edit, that tool **mutates** and belongs under the same concurrency rules as a deploy.
 - While a mutation is running — locally or on a remote orchestrator — do not call the forced-refresh, validate or dry-run tools that touch the same resource. A tool that reports only your own **run status** is genuinely safe; one that reaches the third party is not.
 - Never run two mutating workers against the same external resource at once. Sequence them, and say so in the runbook.

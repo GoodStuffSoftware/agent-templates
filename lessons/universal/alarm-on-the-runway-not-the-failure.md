@@ -15,6 +15,7 @@ The incident: a daily-content feature had forward-dated material generated only 
 **Why:** a manually-produced supply degrades silently because nothing about its depletion looks like a failure while it happens — the last successful generation looked identical to every one before it. The alarm has to be built on the resource's remaining lifetime, not on an error the resource never produces.
 
 **How to apply:**
+
 - Alarm on **remaining coverage measured in days** (or units), not on the failure the depletion eventually causes — a countdown crossing a threshold is the event, not the empty queue.
 - Give the coverage check its own schedule and a destination someone actually watches. A check that exists in the repository but is wired to nothing is not a mitigation.
 - Enumerate every promise — marketing copy, onboarding flows, store listings — whose truth depends on an unmonitored runway, and treat each as something that silently goes false on the same date.

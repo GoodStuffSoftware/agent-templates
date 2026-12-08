@@ -17,6 +17,7 @@ Exact current values belong in exactly one place: test assertions, where pinning
 **Why:** Static instructions are re-read verbatim every invocation but authored once. The moment they name a specific tool, count, endpoint, or roster, they encode a point-in-time snapshot that rots the first time the surface changes — and unlike a stale test (which goes red) a stale instruction just quietly misleads. Teaching discovery instead of state makes the artifact self-updating: it always resolves to current reality because it defers to a live source rather than carrying a copy.
 
 **How to apply:**
+
 - When an artifact must reference a mutable surface, write discovery, not a listing: "enumerate via `{{LIST_CALL}}`; re-enumerate when `{{CHANGE_SIGNAL}}` fires; the source of truth is `{{CAPABILITY_SOURCE_OF_TRUTH}}`." Never paste the current set or its count.
 - Audit existing skills/briefs for frozen enumerations (tool names, "there are N tools", role lists). Rewrite each into a loader of the discovery mechanism.
 - Keep pinned exact values only in test assertions, where a mismatch failing CI is the intended behavior.
@@ -25,6 +26,7 @@ Exact current values belong in exactly one place: test assertions, where pinning
 **A rationale is the load-bearing kind of prose, and the least likely to have been re-checked.** A load-bearing comment asserted that a tool-name prefix was stable "on every machine, forever," and a design decision was built on that claim — while a sibling configuration file in the SAME directory already documented that a differently-declared server arrives under a prefix the matcher does not match. The codebase knew the truth and the rationale did not; nobody had grepped for the counter-example because the comment read as settled background, not as a claim to verify.
 
 **How to apply (continued):**
+
 - When a claim appears as a RATIONALE ("this is safe because X is always true," "the prefix is stable because Y"), grep the repository for its own counter-example before trusting it. A rationale earns less scrutiny than an instruction precisely because it reads as explanation rather than as a directive — which is exactly why it rots first.
 
 Related: [[an-unauthenticated-duplicate-entry-is-not-an-outage]] and [[review-docs-against-the-code-seam]].

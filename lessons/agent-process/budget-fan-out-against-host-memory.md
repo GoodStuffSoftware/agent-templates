@@ -24,6 +24,7 @@ The incident: an orchestrator fanned out a large number of parallel agents on a 
 **Why:** the session that widened the fan-out is usually the one debugging the symptom, and it has no view of its own footprint. Contention is also not confined to one repo — a concurrent test run from a *different* project on the same box produces an identical signature, so "no orphans found" does not mean "not contention."
 
 **How to apply:**
+
 - **Diagnostic order.** When a subprocess-spawning or I/O-timing test fails nondeterministically, measure free memory BEFORE reading the test. If free memory is low, stop investigating the test — free resources and retry.
 - **The distinguishing tell.** A *timeout* is consistent with a merely fragile budget. An *error return* from an operation that normally succeeds — a query that fails outright, a file that is empty rather than late — means the resource was absent, not slow. Two different failure modes across two unrelated specs in one run is a host signal, not a test signal.
 - **Green in isolation, red in the suite = contention.** Run the single failing file alone before reading its diff at all.

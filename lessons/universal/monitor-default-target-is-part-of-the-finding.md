@@ -17,6 +17,7 @@ A second incident, same shape from the other end: a release verifier was pointed
 **Why:** A monitor's default target silently rewrites the question. "Is the deployment current?" becomes "is whatever holds this local port current?", and the two diverge exactly when something has gone wrong — which is when you are reading the alarm. The same applies to any path or directory resolved by fallback chain: each branch is a *different subject of measurement*, and the last branch (the script's own location) is almost always wrong yet always succeeds.
 
 **How to apply:**
+
 - **Loopback defaults.** A `localhost`/`127.0.0.1` fallback audits whatever holds that port on that host — not the instance users reach through a proxy, tunnel, or load balancer. A stale leftover process answers happily.
 - **Platform-default hostnames.** The address a hosting platform issues by default is not necessarily the address the service is served at, and it is not required to stay reachable. Verify against the hostname real traffic uses.
 - **Fallback chains for paths.** `{{EXPLICIT_ENV}} || {{DISCOVERED}} || {{SCRIPT_OWN_LOCATION}}` — the final fallback never fails and is almost never right.

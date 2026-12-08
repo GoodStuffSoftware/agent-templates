@@ -13,6 +13,7 @@ Verification by proxy is the most convincing way to be wrong, because a real che
 The aggravating factor was a comment, not code. At the decision site it asserted that the system would not auto-reload "without a guard that provably survives the reload". The probe established nothing of the kind. **A comment that overstates what a check proves converts an untested assumption into a documented guarantee, and reviewers stop questioning guarantees.** The code was defensible; the sentence describing it made the gap invisible.
 
 **How to apply:**
+
 - **Name what a probe establishes in the narrowest true terms, in the identifier itself** — "a store accepted a write", not "durable".
 - **Verify the operation you depend on, at the size and across the boundary you depend on.** If you need persistence across a reload, nothing observable within one page load can establish it; carry a second defence that does not consult the thing under test (a loop cap held somewhere that survives, a bounded retry count in the URL, a time-based limiter).
 - **Test the liar explicitly:** a fake that accepts every write and returns nothing, and a fake that persists within a boundary but not across it. Both are a few lines, both fail instantly against this bug class, and neither is reachable by a test using a working implementation.

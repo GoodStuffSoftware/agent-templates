@@ -20,6 +20,7 @@ The incident, three instances of the same shape in one afternoon. A change added
 **Why:** A guard's coverage is invisible from inside the guard: it logs only the runs it had, so its record looks clean. And the natural enumeration method is wrong in a specific way — the declared alias list is a list of *conveniences for humans*, not a list of *invocations*. Scripts, CI job steps, and deploy chains call the underlying tool directly and never appear in it.
 
 **How to apply:**
+
 - Ask both questions, separately and out loud: *what input would make this fail?* and *is it invoked on every path that produces the artifact it protects?*
 - Answer the second by grepping the whole repository for the underlying **build/deploy command**, not by reading the declared script aliases. `{{BUILD_TOOL}}` invoked inside `{{SCRIPTS_DIR}}/{{DEPLOY_SCRIPT}}` is exactly the path an alias inventory misses, and it is often the one that reaches production.
 - Watch for the tell: **a guard whose scan target defaults to the most COMMON output directory rather than the SHIPPING one.** The default was written for the developer's inner loop; the risk lives in the release artifact.

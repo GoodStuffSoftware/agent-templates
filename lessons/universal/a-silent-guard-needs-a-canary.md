@@ -13,6 +13,7 @@ A guard measured by non-events (denials, violations, alerts) reads zero both whe
 **Incident:** enforcement hooks keyed on tool names that changed between platform versions matched nothing, allowed everything, and showed zero denials, exactly what a well-behaved team also shows.
 
 **How to apply:**
+
 - Ship a canary: a scheduled probe that commits a known violation and asserts the guard fired, with the denial's content checked. Run it after every platform or dependency upgrade.
 - A sustained zero triggers the canary; it never closes the ticket.
 - Before concluding a collection path is broken, list its deliberate suppressors (excluded IPs, environment gates, consent, identity requirements) and choose a probe that evades them.

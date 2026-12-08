@@ -15,6 +15,7 @@ The incident: an earlier session recorded a confident causal diagnosis of a recu
 **Why:** Durable records are read by people and agents who were not there. They have no way to weigh entries against each other, so two contradictory claims in one file is not "one right and one wrong" — it is a file that cannot be used. Appending the truth without marking the falsehood preserves the ambiguity indefinitely, and confidence in the original phrasing makes the stale entry look like the newer one.
 
 **How to apply:**
+
 - Name the superseded claim verbatim enough to be recognized, say it was wrong, and give the evidence that settled it. Do not delete it silently either — the next reader may have acted on it and needs to know.
 - Date both the original and the correction. A record whose entries cannot be ordered cannot be corrected.
 - If the wrong claim was a *guess* recorded as a *fact*, say that too — the durable fix is usually "this was inferred from the payload; the dispatcher's own log settles it in one read" ([[identify-which-target-woke-you]]).

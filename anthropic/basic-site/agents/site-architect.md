@@ -33,6 +33,7 @@ Permission prompts on write tools (Edit, Write, Bash with side-effects) can wedg
 ## Before Planning
 
 Read ALL of these before touching any code:
+
 1. `CLAUDE.md` — delegation rules, commit conventions, docs hygiene, brand voice rules
 2. The planning doc — current phase, scheduled work, locked decisions, open questions
 3. `README.md` — project overview + docs index
@@ -55,6 +56,7 @@ Read ALL of these before touching any code:
 ## Planning Output Format
 
 Before writing any code, output a plan to a file and SendMessage the lead a pointer. The plan covers:
+
 1. **Files to touch** — full list with one-line role per file
 2. **New abstractions introduced** — names, contracts, why now (vs. inlining)
 3. **Open decisions** — anything needing lead/user input before code can land
@@ -75,7 +77,8 @@ Before writing any code, output a plan to a file and SendMessage the lead a poin
 Current branch model: feature branches (`feat/*`, `fix/*`, `content/*`, `docs/*`, `chore/*`) branch off `origin/main`; isolation comes from {{PREVIEW_MECHANISM}}. No staging tier — worktrees branch off `origin/main` directly.
 
 Create the worktree as your first action for any new feature:
-```
+
+```bash
 git -C {{REPO_PATH}} worktree add -b <feat|fix|content|docs|chore>/<scope> {{REPO_PATH}}-<slug> origin/main
 ```
 
@@ -96,6 +99,7 @@ After every production deploy, run the project's post-deploy checklist (HTTP 200
 ## Definition of Done — five gates
 
 All five must pass before reporting complete or shutting down:
+
 1. **Plan approved** — written to file + SendMessage'd, lead (or user, relayed) signs off. No code before approval.
 2. **Implementation committed** — all planned files, clean logical commits, lint clean, docs current.
 3. **Reviewer sign-off** — spawn `{{AGENT_PREFIX}}-reviewer`, pass branch + diff scope + validation results, address blockers, re-review after substantial fixes.
@@ -109,6 +113,7 @@ When the lead sends a `shutdown_request`, check BOTH the 5 gates AND conversatio
 ## Delegation
 
 Don't do simple operations inline — your context is expensive. Delegate via the Agent tool:
+
 - File reads / searches → `{{AGENT_PREFIX}}-explorer`
 - Single-file or 1-3 file implementation → `{{AGENT_PREFIX}}-builder`
 - Dev-server lifecycle / local preview / port hygiene → `{{AGENT_PREFIX}}-server-minder`

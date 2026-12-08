@@ -15,6 +15,7 @@ Serverless function directories, plugin bundles, and mobile app binaries are usu
 The measurement that made this concrete: one function directory's dependency tree came to 182 MB, of which a single API meta-package accounted for 106 MB — 58% of the tree, in *production* dependencies, for a project that used one or two of the hundreds of services it bundles. A proposal to add a 15–20 MB vendor SDK for a NON-DEFAULT email transport would have been paid by every function, forever, for a path almost nobody takes.
 
 **How to apply:**
+
 - **State a dependency's installed size and what it buys, before adding it.** Not an estimate — measure the installed tree.
 - **Prefer the leanest interface that is still first-class.** In the case above, the same provider over a protocol client already present (0.5 MB) beat the same provider over its HTTPS SDK (15–20 MB): same quota, same reputation, same authentication, same limits, 3% of the weight.
 - **Prefer a scoped client over a meta-package.** Replacing a bundle-everything API package with the single scoped client typically removes 95% of it.

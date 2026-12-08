@@ -15,6 +15,7 @@ Deleting on the raw-hash signal would have kept 10 stale unmanaged shadows. Trus
 **Why:** on any cross-platform checkout, *content equality* and *byte equality* are different questions, and the destructive decision hangs on the former. This applies to any dedupe, supersede, or migrate step comparing a vendored copy against a local one.
 
 **How to apply:**
+
 - Before deleting a local copy because a managed/vendored one supersedes it, compare on NORMALIZED content (`git diff --ignore-cr-at-eol`, `diff --strip-trailing-cr`, or read-and-replace in your shell). A raw hash mismatch on a line-ending-rewriting checkout usually means line endings, not edits.
 - **Use two independent signals, not one.** *File-set difference* (extra or missing paths) answers "was this extended?"; *normalized content difference* answers "was this edited?" Either one non-zero means stop and inspect. Both zero means safe to supersede.
 - **In a tree with no version history, cleanup RELOCATES — it never deletes.** A configuration or state directory that is not a repository has nothing to recover from. Move to a timestamped sibling (`{{DIR}}.archive-{{YYYY-MM-DD}}/`), verify first that nothing unique is at risk, and report the archive path in the same message as the removal. A reversible destructive step still has to be *findably* reversible.

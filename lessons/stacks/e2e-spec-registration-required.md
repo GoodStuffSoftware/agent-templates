@@ -13,6 +13,7 @@ Adding a Playwright spec file is not sufficient to make it run. The spec must al
 **Why:** The failure mode is invisible: you believe you have test coverage for a feature, the suite runs green, and the spec was never executed. The coverage gap is only discovered when the feature regresses and the supposedly-covering test fails to catch it. By then, the context of why the spec was written is gone.
 
 **How to apply:**
+
 - When adding a new E2E spec, immediately verify it appears in the next test run's output (by name, not just by count).
 - Add registration to your "spec added" checklist: write the spec then register it in `testMatch` then run the suite then confirm the new spec's name appears in the output.
 - In review, check: "is this spec registered?" before approving new E2E coverage.

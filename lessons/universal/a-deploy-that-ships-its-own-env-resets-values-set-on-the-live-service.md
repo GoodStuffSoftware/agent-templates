@@ -11,6 +11,7 @@ corroborated: 1
 A deploy that bundles its own copy of the environment (a stale file on the build host) replaces the service's environment with it. Anything set directly on the live service, such as a flag enabled by a console command, vanishes on the next deploy. The deploy is green; the symptom arrives later.
 
 **How to apply:**
+
 - Keep every production value (secrets via the secret store) in the source the deploy reads. A value that lives only on the live service is a debt due at the next deploy.
 - If one must be set out of band, list it in the release checklist as a post-deploy read-back, and re-apply it.
 - Fix the stale copy at its origin instead of re-applying forever.

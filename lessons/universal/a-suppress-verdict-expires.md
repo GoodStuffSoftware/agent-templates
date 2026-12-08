@@ -15,6 +15,7 @@ The incident: a drift alarm fired naming the same serving version as one triaged
 **Why:** "Deployed version X is fine" reads like a fact about X, but it was a fact about `X vs Y` at a moment. Stored as a property of one endpoint, a point-in-time finding silently becomes a standing rule that decays — and it decays in the direction that produces silence, because the stored verdict keeps voting *suppress*. This is the failure mode of every known-benign list keyed on a single side of a comparison.
 
 **How to apply:**
+
 - **Never key a known-benign record on one endpoint.** Key it on the pair, or re-derive it.
 - **Re-run the cheap classification step every time.** Listing the changed files between two references costs seconds. Skipping it because "we already looked at this one" is what turns a correct suppression into a missed escalation.
 - **Prefer age over count for staleness severity.** Commits-behind is a volume measure that says nothing about content, and checkers frequently mark it cosmetic in their own source. "The deployed artifact was built {{DURATION}} ago and the refresh interval is {{INTERVAL}}" is direct evidence the update mechanism stopped. Put the age in the alarm body.

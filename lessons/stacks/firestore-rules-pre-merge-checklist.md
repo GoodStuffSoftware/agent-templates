@@ -13,6 +13,7 @@ Any change to Firestore security rules requires a pre-merge checklist covering: 
 **Why:** Firestore rule bugs are completely silent — they don't throw TypeScript errors, don't fail lint, and often don't fail positive-path tests. A missing identity binding allows any authenticated user to vandalise records they don't own. A typo'd field name either makes a rule always pass or always fail. These bugs can exist in production for weeks or months before being discovered. A rule change with passing positive tests and clean lint is still entirely unsafe without this review.
 
 **How to apply:**
+
 - Add this checklist to the reviewer agent's definition and to CLAUDE.md for any project using Firestore.
 - Treat any checklist item failure as a blocker — not a nit. Firestore rules are a security boundary.
 - Write both a positive test (legitimate write succeeds) and at least one negative test (impersonation, unauthorized field, over-limit write) for every rule you add or change.

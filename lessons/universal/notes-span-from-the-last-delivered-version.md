@@ -17,6 +17,7 @@ The generator gained two modes. With an explicit `--since`, it takes every versi
 **Why:** the version number is a property of your repository; what a channel holds is a property of that channel. They diverge the first time a release is skipped, and nothing in the changelog records the divergence.
 
 **How to apply:**
+
 - Take the span from the channel's **last delivered version** where the platform can tell you (query the track/release the channel is serving), and make the walk-back the default fallback rather than a flag someone must remember ([[assert-the-resolved-value-not-the-declaration]]).
 - **Test the RENDERED output, not the raw section text.** A version whose only content is an explanatory prose line has text but produces no headings or bullets, so it renders to nothing — testing raw text stops the walk-back on a version that contributes zero, and then lists it as a contributor in the printed source line. Both bugs were found by running it, then pinned by tests.
 - Print which versions the notes were assembled from, next to the notes. That single line makes a wrong span visible during review instead of after release.

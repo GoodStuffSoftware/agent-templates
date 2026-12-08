@@ -15,6 +15,7 @@ Pin generated and default host configuration to the IPv4 loopback literal. It re
 **Why:** The failure is maximally expensive relative to its size. It lands at *startup*, usually inside a test harness's global setup or a service's boot, so one unresolvable name takes down the whole run before a single test or request executes — and the error (an address-family/socket failure) points at the network stack rather than at the one word in a config file that caused it. It is also invisible on the machine where the config was written, so it survives review and only appears when the workload moves to a leaner host.
 
 **How to apply:**
+
 - Wherever your tooling generates host config — per-worker test ports, emulator/service suites, dev-server binds, health-check URLs — write the loopback literal, not `localhost`.
 - Do this in the *generated* config rather than by patching each tool's default; it is one place, and it keeps working when the tool changes its own default.
 - Do not "fix" it by enabling IPv6 on the runner. The runner is allowed to be minimal; the config is what was overspecified.

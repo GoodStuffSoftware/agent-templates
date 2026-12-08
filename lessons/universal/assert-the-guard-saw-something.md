@@ -15,6 +15,7 @@ The incident: an agent added a boot-time assertion meant to prove every known ho
 **Why:** Every other failure in a validation is loud. This one is silent by construction, and it is self-concealing — the artifact that would report the problem is the artifact that is broken.
 
 **How to apply:**
+
 - Make the guard REFUSE an empty input outright, with an error naming the likely wiring mistake. A vacuous pass should be impossible, not merely unlikely.
 - Derive the checked set from the SAME source that feeds production, not from a hand-written list. Two lists drift, and the drift is invisible precisely when a new item is added — the case the guard exists for.
 - Write the test against the real wiring: assert the collected set is non-empty AND contains a known member. A test using a hand-built fixture passes while the live guard checks nothing.

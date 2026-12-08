@@ -16,6 +16,7 @@ A helper built an environment-variable name from a lowercase identifier — `{{E
 2. **A config value that silently falls back to a default is far more dangerous than one that throws**, because nothing ever reports it. The feature simply behaves as if unconfigured, which is indistinguishable from the user not having configured it.
 
 **How to apply:**
+
 - Normalize the case (or separator, or line ending) explicitly at the lookup site rather than relying on the platform to paper over the mismatch.
 - Prefer failing loudly over falling back silently when a value was supposed to be set: if the caller asked for a named option, an unresolvable name is an error, not a default.
 - Test any self-constructed identifier on a case-sensitive filesystem or host at least once — that single run is the whole test ([[clean-clone-cross-os-build-truth]]).

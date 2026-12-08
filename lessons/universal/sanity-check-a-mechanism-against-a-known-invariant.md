@@ -15,6 +15,7 @@ The incident: an explanation for a test failure assumed two checkouts of one rep
 **Why:** a mechanism is evaluated for how well it explains the symptom in front of you, which biases toward accepting anything that fits. Checking it against an invariant you did not go looking for — a feature working, a system live, a value bounded — is a different, independent test the mechanism also has to pass, and it is much cheaper than re-running the original investigation.
 
 **How to apply:**
+
 - Before relaying a proposed mechanism, ask "if this were true, what ELSE would be broken?" — then check whether that other thing is, in fact, broken. If it plainly is not, the mechanism is refuted without touching the original symptom again.
 - Prefer invariants you can check for free: a feature that depends on the same assumption and is visibly functioning, a documented design property, a constraint the codebase enforces elsewhere.
 - This is a second, independent gate on top of not relaying a manufactured reproduction as fact ([[a-manufactured-reproduction-proves-can-never-did]]) — a mechanism can fail this check even when it was derived from a real reproduction, not only a hand-built one.

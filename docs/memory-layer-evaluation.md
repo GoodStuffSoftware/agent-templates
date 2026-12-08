@@ -521,11 +521,11 @@ nothing.
 
 **Tier 1 — the recommendation. Opt-in, default-off, read-only.**
 
-3. **An index-ceiling check** in the existing audit registry: warn at 20 KB, fail at 24 KB
+1. **An index-ceiling check** in the existing audit registry: warn at 20 KB, fail at 24 KB
    against the documented 25 KB cap. `{{APP_A}}` is at 19,825 B. ~15 lines added to a check
    registry that already exists, and it generalises to every user of the plugin — which makes it
    the one piece worth shipping on by default.
-4. **`memory-search.mjs`, ~200 lines, zero dependencies.** Walk every
+2. **`memory-search.mjs`, ~200 lines, zero dependencies.** Walk every
    `~/.claude/projects/*/memory/**/*.md`, split into chunks by heading, build an in-memory
    **BM25** index, and return ranked hits each labelled with its project. Cache the index as
    JSON beside the plugin's other state; rebuild when any source file's mtime is newer. Two
@@ -536,15 +536,15 @@ nothing.
    smaller change that addresses the measured defect. Embeddings remain a later upgrade behind
    the same interface if ranked lexical search proves insufficient — and that is a testable
    question, not a guess.
-5. **A spawn-time nudge on the existing `PreToolUse` / `^Agent$` hook — the piece that fixes the
+3. **A spawn-time nudge on the existing `PreToolUse` / `^Agent$` hook — the piece that fixes the
    churn.** `spawn-guard.mjs` already intercepts every subagent spawn [VERIFIED: plugin source].
    Extend that path to run the search against the brief text and emit a short nudge naming which
    memory topics look relevant and how to search them. Keep it to a handful of lines, never a
    context dump. Behind its own `userConfig` key, default off.
-6. **A `memory-search` skill** whose body tells the model when to reach for cross-project search
+4. **A `memory-search` skill** whose body tells the model when to reach for cross-project search
    and how to invoke the script — the UC2 entry point for a human or a lead, and the thing the
    nudge in (5) points at.
-7. **A fork-detection check — and it needs no index at all.** Path-encoded stores fork silently
+5. **A fork-detection check — and it needs no index at all.** Path-encoded stores fork silently
    for *any* user who runs from two different paths (WSL and Windows, or a moved repo), so this
    generalises beyond this machine. What actually resolved the case in §7.3 item 1 was three
    cheap signals, not similarity ranking: **newest mtime per store** (is it live or dead?),
@@ -566,7 +566,7 @@ nothing.
 
 **Tier 2 — extract and reconcile, once Tier 1 proves useful.**
 
-8. **Transcript mining is bounded and cheap *if scoped correctly*.** The corpus is 8.0 GB across
+1. **Transcript mining is bounded and cheap *if scoped correctly*.** The corpus is 8.0 GB across
    4,519 `.jsonl` files, but **95% of those are subagent transcripts**, and only ~4.6% of bytes
    are actual prose — the rest is tool output, hook attachments and opaque signature blocks
    **[VERIFIED by sampling]**. Critically, **compaction summaries are persisted on disk**: a
@@ -576,7 +576,7 @@ nothing.
    first**; fall back to raw prose only if that proves thin. Retention is `cleanupPeriodDays:
    180` **[VERIFIED]** — anything older is already gone, which makes this time-sensitive rather
    than optional.
-9. **Reconciliation: surface, do not auto-resolve.** No candidate does this well — Cognee's
+2. **Reconciliation: surface, do not auto-resolve.** No candidate does this well — Cognee's
    maintainers call theirs "minimal", and Graphiti's good answer costs a graph database. The
    proportionate version is a check in the existing audit registry that reports near-duplicate
    pairs above a similarity threshold (the BM25 index already gives you this) and lets the model

@@ -15,6 +15,7 @@ The incident: a session woke repeatedly on what appeared to be the same message 
 **Why:** The payload is the same in both worlds, so reasoning from the payload cannot distinguish them — and the mechanism explanation ("cursor bug") is more available than the identity explanation ("different queue"). The identity is cheap to read and definitive; the mechanism is expensive to infer and usually wrong.
 
 **How to apply:**
+
 - Read the dispatcher's log, or your own resolved identity/arguments, before forming any theory. Do not infer the mechanism from the payload.
 - RECORD the answer where the next session will find it, and if you are overturning an earlier recorded diagnosis, mark it explicitly as a correction rather than appending a contradicting claim ([[correct-a-durable-record-explicitly]]).
 - The dispatcher side of this: when starting a worker on behalf of a target, put the target's identity in the worker's own startup context, not only in the dispatcher's log — so the worker can answer the question without reading someone else's file.

@@ -15,6 +15,7 @@ The incident: a lead briefed a worktree-isolated subagent to commit to a branch 
 **Why:** the brief caused the failure, not the agent's judgment. An instruction that is only satisfiable by displacing another checkout gives an isolated writer exactly one path, and a capable agent takes it. The failure is invisible at brief-writing time because "commit to branch X" reads as safe regardless of who else has X checked out.
 
 **How to apply:**
+
 - Give every worktree-isolated writer a NEW branch of its own; have the lead (or an integrator) merge it afterward. Never brief a writer to commit directly to a branch you cannot confirm is unclaimed elsewhere.
 - Put an explicit prohibition in every such brief: never remove, prune, or force-checkout a worktree the agent did not itself create.
 - If a writer genuinely must advance a branch checked out elsewhere, have it push its own branch's HEAD to that branch fast-forward-only, from its own worktree — never check the target branch out.

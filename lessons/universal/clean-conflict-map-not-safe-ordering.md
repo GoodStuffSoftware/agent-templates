@@ -19,6 +19,7 @@ The incident: a queue of ten branches waiting to land. A careful pairwise confli
 **Why:** the mitigation everyone reaches for — "the author will flag it" — is not a control. In the case above the author did flag it, unprompted, and then correctly refused the credit: they noticed only because they had finished writing the second side minutes earlier. Split the two branches across two people, or two weeks, and the warning does not get written. The mitigation's success rate tracks scheduling, not diligence, and it fails *silently*, because nobody knows what warning they did not receive.
 
 **How to apply:**
+
 - When an author volunteers an ordering constraint, **record it next to the branch with the reasoning attached.** The danger is a later sequencer overriding it on a clean-merge signal — which is exactly what that signal will appear to say.
 - Report "no textual conflicts" as a *bounded* result. Say what it covers, the way [[scope-a-broken-finding-to-the-measured-path]] asks of any negative finding.
 - **The structural fix, when a queue is big enough to earn it:** have a branch declare what BEHAVIOUR it changes, not only which files it touches, so "makes {{OPERATION}} more frequent" and "assumes {{OPERATION}} is cheap" can be seen to collide without anyone holding both in their head.

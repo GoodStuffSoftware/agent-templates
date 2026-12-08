@@ -12,7 +12,7 @@ This repo is vendor-agnostic and project-agnostic by construction. It contains n
 
 Agent conventions are **tool-specific**: how you declare a sub-agent, how agents communicate, what the model/effort knobs are, and what the orchestration model looks like all differ between AI coding tools. So the library is organized by **vendor folder** at the top level:
 
-```
+```text
 agent-templates/
   README.md               ← this file
   ARCHITECTURE.md         ← the canonical design: two layers, axes, tag semantics, flows
@@ -109,7 +109,7 @@ firing looks identical to one that found nothing. Both are covered in
 
 Before any contribution lands, run the guard:
 
-```
+```bash
 node scripts/leak-check.mjs
 ```
 

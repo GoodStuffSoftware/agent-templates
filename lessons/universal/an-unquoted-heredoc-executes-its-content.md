@@ -13,6 +13,7 @@ Writing a log entry with an unquoted heredoc delimiter, in order to interpolate 
 **The rule: quote the delimiter.** `<<'MARKER'` disables interpolation entirely; `<<MARKER` enables command substitution, variable expansion, and backslash escapes on every line of the body.
 
 **When you need one dynamic value in an otherwise literal block:**
+
 1. Compute the value into a variable first.
 2. Write the block with a **quoted** delimiter, carrying a placeholder token where the value goes.
 3. Substitute the placeholder afterwards with a stream editor.

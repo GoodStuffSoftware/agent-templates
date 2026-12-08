@@ -17,6 +17,7 @@ On a production release it inverts. The production artifact is *supposed* to be 
 **Why:** a guard encodes a rule plus an unstated context in which the rule holds. Reuse carries the rule and drops the context, and the reuse looks like exactly the kind of consolidation reviewers approve of — one assertion, two call sites, less duplication. The two call sites disagree about what "correct" means.
 
 **How to apply:**
+
 - **Before reusing an assertion in a new context, state the rule as a sentence and ask whether it is still true there.** "The artifact is always X" is a context-bound claim; "the artifact matches its own environment" is the portable one.
 - **Add a per-context rule alongside the original rather than bending either.** The stricter guard keeps its stricter rule; the new context gets its own. The same artifact being a valid production release and an invalid sideload simultaneously is a real, expressible fact — and only separate rules can express it.
 - **Prefer a rule parameterised on the target over a rule naming a constant.** "Requires this environment's own backend AND forbids the other" catches both mis-wirings and reads correctly in every context; "always staging" catches one and lies in the other.

@@ -21,6 +21,7 @@ The fold trigger stays THIN: its prompt just points at this lesson as the proces
 **Why:** One-shot harvests decay. Knowledge learned mid-session is context-free by release time and expensive to reconstruct at harvest time; a library seeded once and never fed stops being a living library. Capture at the moment of learning costs a few lines (the context is already loaded), the sweep is a one-question checklist clause, and the fold becomes mechanical because entries arrive pre-sanitized. Splitting capture (project side, instant) from fold (library side, deliberate) keeps project sessions fast while preserving the scrub discipline on everything that lands (and the human gate, where the maintainer wants one).
 
 **How to apply (what a project wires locally):**
+
 - **Ladder step** — append to {{PROJECT}}'s knowledge-routing ladder: "generic reusable technique → in ADDITION to its project-local home, append a sanitized entry to `{{LIBRARY_PATH}}/CONTRIBUTIONS_INBOX.md` (newest first; `{{LEAK_GUARD_CMD}}` must pass). The lead appends — subagents are sandboxed out of `{{LIBRARY_PATH}}`."
 - **Checklist clause** — add to {{RELEASE_CHECKLIST}}: "Did this work teach a generic technique? → library inbox append."
 - **Scheduled trigger** — a {{SCHEDULER}} job (weekly is a good default) starts a session in `{{LIBRARY_PATH}}` with a thin prompt: "Run the FOLD step of the `continuous-contribution-loop` lesson over the inbox and {{PROJECT}}'s activity since the last fold."

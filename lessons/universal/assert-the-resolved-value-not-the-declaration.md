@@ -13,6 +13,7 @@ A declaration is an input to a resolution, not its outcome; tests that read it s
 **Incident:** a build-type config outranked a variant's correct signing declaration; it shipped with a machine-local key.
 
 **How to apply:**
+
 - Assert the resolved artifact or value: the signature on the build, the field the consumer reads, the merged config.
 - Before editing a config key, grep for its consumer; a key nothing reads changes nothing.
 - For a third-party dependency, assert what it was called with, and read its shipped source.

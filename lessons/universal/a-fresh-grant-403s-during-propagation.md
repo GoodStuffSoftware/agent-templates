@@ -17,6 +17,7 @@ Two different-looking failures share one root mistake: reading an infrastructure
 **Why:** both failures present as unambiguous negatives (`403`, `404`) that invite an equally unambiguous read — "denied" or "missing" — when the truer state is "not yet visible from here" or "misaddressed." Acting on the unambiguous read is strictly worse than waiting, because it adds churn on top of a system that was already going to resolve itself.
 
 **How to apply:**
+
 - Before re-issuing a grant, record when it was made and wait out the documented propagation window (check the provider's own docs for the number — treat "roughly a day" as a starting guess, not a rule), testing periodically rather than changing anything else in the meantime.
 - When a resource name is derived from an identifier, confirm which identifier class the provider's documentation actually specifies before constructing the name, and verify by LISTING at the parent scope rather than guessing and testing individual names.
 - State either failure as "not yet reachable as of {{TIME}}" rather than as a configuration verdict — see [[scope-a-broken-finding-to-the-measured-path]] for the general form of scoping a finding to what you actually measured, and [[absence-observed-is-not-absence-explained]] for the same discipline applied to "it's not there" claims.

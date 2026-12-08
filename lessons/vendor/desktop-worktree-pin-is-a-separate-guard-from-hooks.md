@@ -17,6 +17,7 @@ Parallel writer subagents spawned from a lead session were refused when they tri
 **Anti-pattern: a fallback in the brief for a refused write.** "If Write/Edit is refused, edit through Bash/node" turns a correct refusal into a complete bypass of the guard. A refusal means the write target is wrong. The brief should say: stop and report to `{{LEAD_SESSION}}`, do not route around it.
 
 **Related hook lesson.** A write-target guard that classifies `.claude/worktrees/*` by PATH alone denies deliberately named worktrees. Key on the worktree's actual branch instead:
+
 - read `<root>/.git` to find the gitdir, then read its HEAD, spawning no git process;
 - allow named work-branch prefixes (`feat/`, `fix/`, `docs/`, `chore/`);
 - deny `claude/*`, detached HEAD, and anything unreadable (fail closed);

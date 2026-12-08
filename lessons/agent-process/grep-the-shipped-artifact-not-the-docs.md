@@ -15,6 +15,7 @@ The incident: two research agents returned contradictory answers about which too
 **Why:** Citation quality measures how confidently a source was written, not whether it matches the bytes you are integrating against. An identifier is a byte string; the artifact containing it is sitting locally and costs one command to interrogate.
 
 **How to apply:**
+
 - Before shipping anything keyed on an exact external identifier, confirm the identifier against the **installed artifact**: `strings`/`grep` the binary, read the shipped schema or type declarations, or dump the runtime's own registry.
 - **Treat two agents disagreeing on a load-bearing fact as a trigger to consult the primary artifact** — never as a tie to be broken by citation quality, seniority, or averaging. The disagreement is information: it says the secondary sources are unreliable here.
 - Prefer identifiers the artifact will reject loudly when wrong. Where the platform offers no such refusal, the canary is the substitute.

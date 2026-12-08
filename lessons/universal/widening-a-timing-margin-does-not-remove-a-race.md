@@ -15,6 +15,7 @@ The incident: a UI long-press interaction armed a timer on press-down and cleare
 **Why:** a margin fix and a real fix look identical in the short term, because both make the failure rarer. They diverge only under load, which is exactly the condition nobody is watching when the fix first ships and gets marked done.
 
 **How to apply:**
+
 - Treat "increase the timeout/delay" as mitigation, never as a fix, for any race with no elapsed-time comparison at either end.
 - The robust fix compares an actual timestamp captured at both ends (e.g. at arm-time and at cancel/fire-time) against each other, rather than trusting a scheduled callback to fire on schedule. That removes the race outright instead of buying headroom.
 - When a "fixed" flake recurs after a margin was already widened once, don't reach for a third widening — that is the signal the original diagnosis was mitigation, and it's time to find the comparison that was never made.

@@ -23,6 +23,7 @@ The incident that bought this: a UI was completely dead for hours while a syntax
 **Why:** Green accumulates and *feels* like confidence. Three passing gates blind to the same class read as far stronger than one and add exactly nothing. The trap is structural, not a discipline failure — each gate is honest and correctly aimed (that is [[verify-at-destination-prove-the-target]]'s territory); it simply cannot see this kind of defect.
 
 **How to apply:**
+
 - Count distinct failure classes covered, not gates passed. Two checks in the same class are one check.
 - **A regression test must be shown FAILING against the pre-fix code.** A test written after the fix that only ever passes proves the fix compiles, not that it fixes anything — and it cannot catch the bug's return. If you cannot make it fail on the old code, it is testing the wrong thing.
 - **Verify a conditional path by constructing its precondition.** A feature that fires zero times against real data is not thereby broken; the honest verification is a synthetic case that satisfies the trigger, plus a diagnostic showing why the real data does not. Reporting "fires 0 times, therefore broken" and reporting "fires 0 times, therefore fine" are the same unverified guess.

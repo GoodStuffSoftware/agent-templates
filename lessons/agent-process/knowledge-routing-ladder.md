@@ -20,6 +20,7 @@ Enforce the ladder structurally: a pre-tool-use guard hook DENIES new memory-fil
 **Why:** Unrouted knowledge defaults to whichever store is easiest to write — usually a memory file or the always-loaded rules file. Both are wrong homes for workflow detail: the always-loaded file bloats every API call, and memory files never load at the moment the workflow actually runs. Each kind has a store with the right loading semantics — skills load on trigger, memory loads on recall, the core loads always, the inbox fans out to other projects. And advisory routing rules decay under context pressure; a hook that rejects the misroute self-corrects it in one round ([[guard-hooks-deny-teach-ack]]).
 
 **How to apply:**
+
 - Write the ladder into the slim core as a BLOCKING decision list ("route by KIND — do not default to a memory file").
 - Add a guard hook on memory-write tool calls: deny unless the write carries a routing marker (e.g. a `routed:` line naming the ladder step taken); make the deny message the ladder text itself.
 - Keep step 4 additive: a technique lives in its project-local home AND flows to the library.

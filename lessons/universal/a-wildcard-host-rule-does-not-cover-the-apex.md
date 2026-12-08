@@ -11,6 +11,7 @@ corroborated: 1
 A custom network allowlist for a hosted routine listed `*.{{DOMAIN}}`. A request to `staging.{{DOMAIN}}` passed, while `https://{{DOMAIN}}/...` failed in the run log with `curl: (56) CONNECT tunnel failed, response 403`. The wildcard matches subdomains only, so the apex is a separate host.
 
 **How to apply:**
+
 - List the bare domain as its own line next to the wildcard.
 - Read a `CONNECT tunnel failed, response 403` as the egress proxy refusing the host, not the site refusing the request; test the same URL from outside the sandbox before debugging the site.
 - When a routine meant to be credential-free runs in an environment, remember it inherits that environment's variables; use an environment with none.

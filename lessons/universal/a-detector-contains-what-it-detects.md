@@ -15,6 +15,7 @@ Two incidents, same shape. First: a copy linter that fails a build when forbidde
 **Why:** the tempting fixes both destroy the thing that makes the check worth having. Skipping the run means the check never protects anything on that path again. Editing the denylist to avoid self-matching removes exactly the entries doing the work. Neither actually solves "the detector's own file legitimately contains what it detects" — only a scoped exception does, because it lets the check keep running everywhere else at full strength.
 
 **How to apply:**
+
 - When a detector matches its own definition file, add a narrow exception naming the exact file and the exact rule it is exempt from — never broaden the rule and never skip the run.
 - Keep exceptions in one reviewable register (a file, a manifest, an annotated allowlist) rather than scattered as inline suppressions, so the accumulated exemptions stay visible as a set.
 - **The register itself accretes and needs auditing.** One case found an exception register already silently suppressing hundreds of findings across a dozen files, with a single category dominating the list — nobody had looked at it as a whole in a long time. Audit the register before it becomes load-bearing camouflage, and require each entry to name the rule it exempts, the file it applies to, and the reason, so a reviewer can tell a legitimate self-reference from a rule someone quietly gutted.

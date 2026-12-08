@@ -15,6 +15,7 @@ A backfill stamped one new field onto a set of user records. Those writes fired 
 **The corollary that catches people twice:** *undoing* the grant is also a write. Deleting the marker field re-fires the same trigger and re-grants, under the currently deployed code. There is no read-only way out once the switch is open.
 
 **How to apply:**
+
 - **Before any bulk write to a collection, enumerate its triggers** and ask what each one does on an unconditional write — not what it does on the path you are thinking about.
 - **Close the granting switch first** (a flag the trigger checks, at the data layer), run the write, verify the counters and the send log are unchanged, then reopen. Prove the closure with a canary write, not by reading the code.
 - **In environments where nothing should ever be granted, close it permanently** rather than per-migration.

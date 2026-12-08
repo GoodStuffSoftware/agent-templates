@@ -13,6 +13,7 @@ An agent pulling advertising performance figures by driving the vendor's web con
 **Why:** a web console is built for a human's eyes and a human's patience with retries; a browser-driven agent inherits neither. A control that "silently refuses to apply" looks, from the accessibility tree, identical to one that applied correctly — there is no error to catch. An API call either returns the field or fails loudly.
 
 **How to apply:**
+
 - For any RECURRING numeric or report read, use the vendor's API client. Reserve browser automation for surfaces that genuinely have no API, and for one-off visual confirmation.
 - When you must use the console, treat a missing cell as a failed read rather than a zero — a dropped table cell in the accessibility tree and a genuine zero-value metric are indistinguishable unless you go looking, so default to "unread," not "empty."
 - Keep the query text in a script in the repository so the next session does not re-derive it, and so the exact fields and filters used are reviewable.

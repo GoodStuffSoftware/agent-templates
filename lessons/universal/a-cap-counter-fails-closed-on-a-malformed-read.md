@@ -15,6 +15,7 @@ Failing open — treating an unparseable value as zero — turns any storage cor
 **Why:** the two failure directions are not symmetric in cost. An under-grant is visible (someone gets refused and complains) and bounded (it stops as soon as the cap logic runs again correctly). An unbounded grant from a "helpful" zero-fallback is invisible until someone notices the cap did nothing, by which point it may have done nothing for a long time.
 
 **How to apply:**
+
 - When parsing a stored counter value for a cap check, treat every value that is not a valid, non-negative integer as "already at the cap" — not as zero and not as the counter's default.
 - Leave the malformed value as found rather than repairing it inline as part of the read path; repairing storage is a separate, deliberate operation, not a side effect of a cap check.
 - Pair this with an explicit signal (a separate tally, a log line) so the fail-closed state is visible and gets fixed, rather than silently refusing requests forever with no trace of why.

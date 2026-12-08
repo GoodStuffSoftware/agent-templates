@@ -15,6 +15,7 @@ The incident: a test seeded a history entry with `page.goto('/#/first')` and imm
 **Why:** the failure is timing-dependent and self-healing on retry, which is exactly the signature people file under "flaky environment". Nothing errors: a same-document navigation that no listener reacts to is a legal no-op, so the browser, the driver and the app are all behaving correctly.
 
 **How to apply:**
+
 - Before a second in-page navigation, assert the first page actually **rendered**: `await expect(page.locator('{{FIRST_PAGE_ROOT}}')).toBeVisible()`. Waiting for a network-idle style condition is weaker — it says the transport is quiet, not that the router finished.
 - The diagnostic tell is a **first-attempt-only** failure at the *second* page's first assertion. Confirm it from the trace: if the second route's module was never fetched, the navigation was ignored, not slow.
 - The same hazard applies to any driver whose navigate call resolves on `load`, and to app-code that pushes history immediately after boot. It is not specific to one router; check when yours starts listening.

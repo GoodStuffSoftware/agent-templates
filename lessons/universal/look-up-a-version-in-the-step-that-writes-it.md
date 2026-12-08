@@ -15,6 +15,7 @@ The incident: a CI workflow was authored with a runtime version already deprecat
 **Why:** a remembered version number carries no signal that it is wrong. It parses, it resolves, it usually still works — right up until it doesn't, at a moment disconnected from when the pin was written. Nothing about the authoring process forces a check, because writing a plausible-looking number feels indistinguishable from writing a correct one.
 
 **How to apply:**
+
 - No version literal enters a file without a lookup performed in the same step: the package registry's version query, the runtime's own release index, or the release API for a repository.
 - For runtimes with long-term-support lines, treat "current" as the newest LTS unless told otherwise, and state which you chose and why in the same place you wrote the pin.
 - Record the lookup date beside any pin that is expected to drift, so a future reader can tell how stale it might already be.

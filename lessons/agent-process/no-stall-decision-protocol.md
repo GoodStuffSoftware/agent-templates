@@ -15,6 +15,7 @@ Hard-block (stop and wait for the user) for exactly three classes: **irreversibl
 **Why:** An agent that stalls on every judgment call converts autonomy into a question queue — sessions burn wall-clock waiting for input the task didn't strictly require. An agent that decides silently destroys oversight. The ledger resolves the tension: work continues at full speed, and the user keeps an auditable review queue — every call made on their behalf, each with alternatives, rationale, a documented way back, and a checkbox awaiting review. Keeping the hard-block list to three genuinely unrecoverable classes is what makes the protocol enforceable; a long exception list collapses back into ask-about-everything.
 
 **How to apply:**
+
 - Ledger: one append-only file (e.g. `~/.claude/DECISIONS.md`); fields per entry: date, project, choice over alternatives, why, how to reverse, `[ ] reviewed`.
 - Prefer defaults that stay reversible: a flag over a rewrite, a branch over a merge, soft-delete over delete.
 - Where possible, enforce the destructive hard-block class with a guard hook rather than convention ([[guard-hooks-deny-teach-ack]]).

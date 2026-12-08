@@ -15,6 +15,7 @@ The incident: the cap shipped with no migration for existing over-limit data, an
 **Why:** a validation predicate written against the post-write resource is a statement about the whole record, while the author writing it is thinking only about the field they just added. Every pre-existing record that already violates the new predicate becomes permanently read-only the moment the rule deploys — not just for writes to that field, but for every write to that document, because most rule engines validate the resource as a unit.
 
 **How to apply:**
+
 - Before introducing any cap or newly-required shape, count the existing population that already violates it. If that count is non-zero, you need a migration before the rule ships, or the field must be excluded from validation until the backfill completes.
 - Prefer a predicate over the DIFF ("this write does not increase the field beyond the cap") over one over the final state ("the field is at most the cap") — a diff-based predicate always permits a shrinking write, so a record over the limit can still self-correct.
 - When a generic permission error shows up in aggregate error data, bucket it by DOCUMENT before dismissing it as transient noise — a small number of documents erroring on every single write, forever, is a different shape than random failures spread across the population, and averaging hides it ([[read-which-error-fired-before-theorising]]).

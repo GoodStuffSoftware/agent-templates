@@ -32,6 +32,7 @@ Rules that follow:
 The fix was to split the two claims apart: the verified one keeps the citation, and the unverified one is labeled explicitly as sourced elsewhere (or as an inference) and not verified against this citation.
 
 **How to apply (continued):**
+
 - When one citation is offered in support of multiple claims, verify each claim against the cited section SEPARATELY — do not let one claim's verification carry over to its neighbours just because they share a footnote number.
 - If a citation only supports some of the claims attributed to it, split the citation: keep it on the claims it actually verifies, and mark the rest as unsupported or sourced elsewhere.
 

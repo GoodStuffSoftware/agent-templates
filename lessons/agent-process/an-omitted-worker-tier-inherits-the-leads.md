@@ -15,6 +15,7 @@ The incident: four top-tier agents ran concurrently on a task that warranted non
 **Why:** A rule can only fire on a decision. When the harness supplies an inheriting default, the expensive path is the one where nobody decides, so the entire rulebook is pointed away from where the cost is. The general form is worth carrying past this case: **a rule that governs an explicit choice cannot catch a failure that happened by default.** Any orchestration system with per-worker capability settings and an inheritance fallback has this hazard — it applies to effort, timeouts, tool grants, and permission modes exactly as much as to model tier.
 
 **How to apply:**
+
 - **Set the worker's tier explicitly at every spawn.** Treat an omitted tier as an affirmative decision to pay the orchestrator's rate, and say so in the routing rules using those words — the omission is the behaviour you are trying to name.
 - Where the harness lets you configure the fallback, **make the default cheap rather than inherited.** A wrong-but-cheap default surfaces as a quality complaint; a wrong-but-expensive one surfaces as a bill.
 - **Audit defaults as a separate pass from auditing rules.** For each spawn site, ask what happens when each optional field is omitted, and whether that is the value you would have chosen.

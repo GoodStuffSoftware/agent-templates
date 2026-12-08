@@ -13,6 +13,7 @@ When the operator names a fix ("restrict access, add a query for the few cross-u
 **Incident:** a data-exposure fix grew into an index, a backfill, a strip migration and disclosure copy. The operator had to repeat the original ask three times; the rework cost days and a release slot.
 
 **How to apply:**
+
 - Before designing, restate their shape in one line and check whether it closes the problem.
 - Inventory the reads and writes it would move before proposing anything bigger.
 - Bigger is a question to ask, never a quiet widening of the build.

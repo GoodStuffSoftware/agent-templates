@@ -15,6 +15,7 @@ Written unconditionally, that gate fails OPEN forever. Missing the one activatio
 **Why:** a rollout fail-open is a deliberate, time-boxed hole whose expiry is stored in a human's memory. Every other part of the activation has a switch; this one has an intention. And it is invisible by construction — a fail-open produces no errors, no logs anyone reads, and no failing test, so nothing surfaces it on the day it starts mattering.
 
 **How to apply:**
+
 - **Key the fallback to a condition the system already evaluates** — the feature's own enablement flag, the presence of the dependency it is protecting, the environment. `if (!featureEnabled) allow` is self-closing; `if (!configPresent) allow` is permanent.
 - **Order the activation checklist so the hole closes before the feature opens.** If the flag is the closer, no separate step is needed — which is the point.
 - **Log loudly while the fallback is active**, naming the exact configuration that will close it. A silent temporary state becomes a permanent one.

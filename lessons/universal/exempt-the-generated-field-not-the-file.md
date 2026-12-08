@@ -15,6 +15,7 @@ The shape: a platform build descriptor carries a machine-incremented build numbe
 **Why:** The exemption is written while looking at a diff that contains only the stamp, so the file and the field look like the same thing. They diverge on the first diff that does not — which is precisely the diff you wanted tested. And the failure is silent: the gate reports "no relevant changes" and goes green.
 
 **How to apply:**
+
 - Scope the exemption to the **exact field or line pattern**. The rule is "this diff touches ONLY the generated field", not "this diff touches this file" — parse the hunk, or match the changed lines against the stamp's pattern and require every changed line to match.
 - Say what happens when the match fails: any other changed line in that file makes the whole diff relevant again. Fail toward running the tests.
 - **Unify the rule if it exists more than once.** These exemptions habitually appear twice — once in a shell pre-check and once in the planner that actually selects work — and two implementations of the same predicate drift. One of them becomes the hole. Extract a single checker both call, or make one delegate to the other.

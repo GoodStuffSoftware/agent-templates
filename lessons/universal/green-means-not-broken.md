@@ -18,6 +18,7 @@ Two shapes, both observed in practice:
 **Why:** Mechanical detectability is the selection criterion for what a gate checks, and it is uncorrelated with what matters. Ordering is semantics; gates check syntax. Step 2's exit status is about step 2. A pipeline's greenness therefore measures the absence of the cheap failures and is silent on the expensive ones.
 
 **How to apply:**
+
 - After any operation with a guard in front of it, verify the OUTCOME — the revision moved, the content is present at the destination — rather than the exit status of the last command ([[verify-at-destination-prove-the-target]]).
 - When resolving a conflict in prose, instructions, configuration, or anything a human reads, RENDER the result and read it. Syntax checks confirm it parses, not that it means anything.
 - Anchor merge instructions on the TEXT, never on authorship: "keep mine first" inverts depending on who is speaking; "the block ending {{X}} comes before the line beginning {{Y}}" cannot.

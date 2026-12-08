@@ -15,6 +15,7 @@ The instance: an in-progress status and its derived timeline step were implement
 **Why:** A stored derived field creates a second source of truth that must be kept in sync forever, and every write path that touches the inputs becomes responsible for it. A read-time derivation has no such obligation: it is correct by construction, it is free to change shape later, and it makes the feature genuinely reversible — which is what lets you ship it without a decision-maker present.
 
 **How to apply:**
+
 - Look for the codebase's existing precedent first. If some neighbouring value is already derived rather than stored, follow it; consistency here is worth more than a marginal performance argument.
 - Reserve stored derived fields for cases with a measured read cost you cannot pay, and then treat them as a cache with an explicit invalidation owner — not as data.
 - An explicitly-set value must beat the derivation, and that precedence should be one line, not a reconciliation routine.

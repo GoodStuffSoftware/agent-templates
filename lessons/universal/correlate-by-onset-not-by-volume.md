@@ -13,6 +13,7 @@ Frequency near an event is not correlation. Onset immediately before it is. When
 The incident: an intermittent focus-stealing window was chased by polling the foreground window plus new-process creation with parent chains. The busiest process near each event — a shell spawning every few seconds for unrelated reasons — was a coincidental match and cost real investigation time. The real signal was a service instance starting a fraction of a second before every occurrence, at a fixed cadence of roughly thirty-five seconds.
 
 **How to apply:**
+
 - Log timestamped process-start and state-change events, then sort by **offset from each occurrence**, not by count. The candidate that consistently starts a fixed interval before the event is the lead, no matter how quiet it otherwise is.
 - A fixed inter-event cadence is itself a strong clue that a timer or supervisor, not a user action, is driving the behavior.
 - Know the limit of process-start watching: a **long-running** process that opens a path or window produces no new process-start event at all, so a process watcher can only narrow the field. When the field doesn't narrow to a clean answer, escalate to a facility that traces the operation itself rather than the process lifecycle ([[kernel-file-trace-names-the-opener]]).

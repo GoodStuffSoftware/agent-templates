@@ -15,6 +15,7 @@ The instance: a registry gained a `{{NEEDS_ATTENTION}}` flag, set by a repair pr
 **Why:** The two kinds look identical in a schema — same type, same table, adjacent lines — so the natural move when adding a field is to wire it up exactly like its neighbours. The distinction is not in the data; it is in who is entitled to make the claim, which lives only in the field's meaning.
 
 **How to apply:**
+
 - Classify each new field as self-descriptive or externally-asserted before wiring the write path. If the field's one-line description contains "an operator", "the system", "a reviewer", or "was observed to", it is externally-asserted.
 - Give externally-asserted fields a separate, authenticated write path (an admin route, an internal function, a repair job) and leave them out of the public payload parser entirely — omission, not validation.
 - If a caller genuinely needs to clear its own flag, model that as an explicit *self-correction action* whose handler decides, not as a writable field.

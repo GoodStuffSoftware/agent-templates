@@ -15,6 +15,7 @@ The incident: a box had a hard deny on a particular shell for the agent's own to
 **Why:** A guard's coverage surface is narrower than the rule it enforces, and the gap is invisible from inside the guard — it logs only what it sees, so its logs look clean. The gap widens after a machine migration, because configuration written for an environment where the interpreter existed keeps invoking it by bare name in an environment where the same name resolves to something else entirely.
 
 **How to apply:**
+
 - When banning a tool, shell, or command class on a machine, audit BOTH surfaces: the tool-call guard AND every configuration file that can declare a command — global settings, per-project settings, per-workspace settings, status lines, scheduler and process-manager entries.
 - **Pin the absolute interpreter path in every config-declared command**, or port the script to an interpreter the environment definitely resolves correctly. A bare interpreter name is resolved by the search path at execution time, by whatever binary happens to win — a decision made on a different machine than the one you wrote it on.
 - Sweep for ORPHANED scripts left behind by a migration. Files referenced by nothing are inert, but they carry the same assumption and reintroduce it the moment something rewires them.

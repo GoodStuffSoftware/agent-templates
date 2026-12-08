@@ -535,7 +535,7 @@ anything.
   scaling. The shipped trial v2 then runs to its own 2026-09-30 review as
   normal. Nothing in this ADR extends it.
 
-  _Addendum, 2026-09-27:_ trial v3 moved novel-design and large-refactor to
+  *Addendum, 2026-09-27:* trial v3 moved novel-design and large-refactor to
   opus/xhigh, and bounded-feature and debug-root-cause to opus/medium, on
   an operator-local live study (789 real subagent spawns, 2026-09-21 to
   09-27) plus a hard architecture benchmark task and Artificial Analysis.

@@ -15,6 +15,7 @@ Learned twice in one night, two self-inflicted wipes of in-flight work.
 **Why:** The mutation feels like a small, isolated, obviously-temporary edit, which frames the undo as small and obviously-safe. But the mutation shares a file with real work, and the undo is file-scoped, not edit-scoped. There is no warning, no conflict, and no reflog entry for a working-tree discard — the loss is invisible until you go looking for the work that is no longer there.
 
 **How to apply:**
+
 - **Commit (or stash) the real work BEFORE introducing the mutation.** Then the undo has nothing to destroy, and a discarded working tree is exactly the intended state.
 - If you must mutate over uncommitted work, undo by **reversing the specific edit** (re-apply the original text) rather than by discarding the file.
 - Never point a working-tree discard at a path you have not just checked for other modifications. `git diff -- {{PATH}}` before the discard costs a second and is the whole safeguard.

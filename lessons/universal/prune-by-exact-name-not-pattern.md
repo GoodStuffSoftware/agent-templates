@@ -15,6 +15,7 @@ One of the four differed from a **real, load-bearing** row only by a suffix: `{{
 **Why:** prune patterns are written by humans under time pressure, against a listing they are looking at right now, for a namespace that grows. This is precisely the shape that produces an over-broad match, and the blast radius is invisible in the diff because the pattern is short and the victims are data.
 
 **How to apply:**
+
 - **Match on exact names.** If the list is short enough to be worth cleaning, it is short enough to enumerate.
 - **Weigh the benefit honestly first.** In this case the display layer already suppressed those rows, so the visible problem was solved *without* a data mutation, and the benefit was 4 rows out of ~142. A mutation that buys nothing visible is all risk.
 - If the real problem is scale (exhaust accumulating from an automated source), a hand-written prune pattern is treating the symptom at the wrong layer entirely.

@@ -17,6 +17,7 @@ Measured against a throwaway fixture on a current package manager: a `prepare` s
 **It is usually also redundant.** The deploy configuration in that case already had a predeploy step that built the package correctly. The only real gap was *local bootstrap of a fresh working tree* — a much smaller problem than the one the hook created.
 
 **How to apply:**
+
 - Never attach `prepare`/`postinstall` to an in-tree path dependency inside a directory that gets uploaded to a build service. Verify by running the production install shape (`{{INSTALL}} --omit=dev` or equivalent) in a scratch fixture, not by reasoning about it.
 - Put the bootstrap where it cannot reach the deploy path: a post-checkout hook and a root `pretest` both run for humans and CI and never for the build service. Note the trade — see [[safeguard-the-operation-not-the-entry-point]] for when an entry-point-only wiring is *not* good enough.
 - **Any "works locally, fails only in the build service" install error is a dev-vs-production dependency-resolution difference until proven otherwise.** Compare the two install shapes first; it is a two-minute check that skips an afternoon.

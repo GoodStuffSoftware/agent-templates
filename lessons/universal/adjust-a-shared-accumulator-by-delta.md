@@ -15,6 +15,7 @@ The same field had a second, opposite bug at the other end of the same fix. The 
 **Why:** a stacking field looks like state ("when does access end") but is really an accumulator ("the sum of what everyone granted"). Every writer that treats it as state overwrites information it does not own. And provider APIs freely mix cumulative fields with per-event ones under similar names, so the correct arithmetic depends on a distinction the field name does not make.
 
 **How to apply:**
+
 - **Revoke by subtracting the contribution you granted, scaled by the fraction being reversed** — never by writing an absolute value. If you cannot compute your own contribution, you cannot safely revoke.
 - **Record the join you will need at revocation time, at grant time.** Resolving "how much did THIS purchase grant" usually needs a tier or product identifier the reversal event does not carry, so write a join record when the money is taken. For records that predate the join, fall back to the old conservative behaviour explicitly rather than silently granting a free pass.
 - **Check every provider amount for cumulative-versus-per-event semantics before arithmetic.** Read the current API documentation for the specific field; do not infer from the name or from an in-code comment ([[assert-the-resolved-value-not-the-declaration]]).
@@ -26,5 +27,6 @@ The same field had a second, opposite bug at the other end of the same fix. The 
 **The same kernel shows up outside money, on a rewritten tool-input field.** Several independent hooks each appended their own text to one field on the same tool call, and each was written as "take the current value, append mine." Whichever hook ran last won outright — its append became the final field, and every earlier hook's contribution was silently dropped, with no error anywhere, because "take the current value" for the last hook meant "the original value," not "the original plus what the previous hook already appended," once ordering or a re-read raced against it.
 
 **How to apply (continued):**
+
 - Where several independent features each contribute to ONE rewritten field, put a single owner in charge of the rewrite. Every feature contributes a string to an accumulated suffix (or list, or delta); the owner rebuilds the field exactly once from the original value plus the full accumulated contribution.
 - Never let a feature read-modify-write the shared field directly — "append mine to whatever is there now" is only safe when exactly one writer ever touches the field per event. With two or more, the last writer's read is stale the instant a peer has already written, and the failure looks like nothing happened rather than like a conflict.

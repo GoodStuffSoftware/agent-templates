@@ -18,6 +18,7 @@ Failure mode 2 is the durable one, because it survives every fix to failure mode
 **Why:** Every verification has a subject and an instrument, and reviewers audit the instrument. Once the instrument stops lying, the result *feels* established — but a correct instrument pointed at a stand-in, a cached copy, a self-referential comparison, or the writer's own account of its intent gives you a clean green with no information in it. This generalizes far past version control: deploy verification against a stale cache, a health check hitting the old process, a test asserting on a fixture instead of the real config, an idempotency check comparing a value to itself.
 
 **How to apply:**
+
 - A verification step must establish BOTH that the state matches AND that the target is the one that counts. Print the target's identity alongside the result — the resolved remote URL, the database path, the deployed build marker — not just PASS/FAIL.
 - Prefer an INDEPENDENT observation path from the one that performed the write: ask what the server actually serves rather than what the local tree contains; read the record back through the public API rather than trusting the writer's report.
 - Distrust any success where both sides could be the same object. An isolated-workspace brief must set the real remote explicitly, because a shared/local clone silently makes every ref comparison self-referential.

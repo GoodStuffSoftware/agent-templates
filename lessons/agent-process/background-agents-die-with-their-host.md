@@ -15,6 +15,7 @@ The mistaken premise was that "remote" meant "independent". It does not. An agen
 **Why:** the harness's completion notification trains you to treat a spawned worker as durable. It is a convenience, not a contract. Everything a worker holds in memory or in an unpushed working tree is as durable as the parent process, and the parent process is not durable at all.
 
 **How to apply:**
+
 - **Match the container to the duration.** Work expected to run beyond ~15 minutes goes in an INDEPENDENT session — a user-started task, a standing session, a queued job — never a parented background agent. Short, self-contained work is what background agents are for.
 - **Order a push within minutes, then a push per step.** Every long worker's brief says: create the branch and push a WIP commit before doing anything substantive, push after each step, and write the final report INTO the branch (a file), not only into a message ([[teammate-reports-to-files]]).
 - **Pair a long worker with a durable collector.** A reviewer session watching the remote, or a durable message inbox the worker writes to, so finished work is picked up even when the worker and the lead both die. Anything whose only delivery path is a live parent is a single point of failure with no alarm.

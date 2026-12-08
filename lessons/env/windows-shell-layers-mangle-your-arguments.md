@@ -21,6 +21,7 @@ Three concrete faces, all reconstructed generically:
 **Why:** each layer has its own, independent notion of what counts as a special character, and none of them error on a rewrite — they treat the mangled argument as valid input and hand it onward. The failure surfaces two or three layers downstream, in a tool that has no way to know its argument was ever touched, so the error text describes the symptom (wrong path, bad ref, module not found) rather than the cause.
 
 **How to apply:**
+
 - When a Windows invocation fails in a way the tool's own error text cannot explain, print the argument vector exactly as the tool receives it before theorizing about the tool's logic.
 - Prefer array-argument spawning over string commands for every shelled-out invocation on Windows, not only the ones observed to contain a special character — the next argument might.
 - Add a test that passes a caret-bearing and a leading-slash-bearing value through the real call path, not a mock, so a future shell hop that reintroduces string concatenation gets caught.

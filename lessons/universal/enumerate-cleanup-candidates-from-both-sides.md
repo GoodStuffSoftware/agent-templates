@@ -13,6 +13,7 @@ A branch garbage-collection script had two blind spots that together made it a p
 **Why:** a cleanup tool's candidate set and its safety test are two separate questions, and both quietly assume the two sides — local objects and remote references — have stayed paired. They don't stay paired; that's exactly what makes cleanup necessary in the first place.
 
 **How to apply:**
+
 - Enumerate candidates from BOTH sides — the local objects (worktrees, branches, reflog entries) and the remote references — and treat anything present on one side only as a finding to investigate, never as absent.
 - Classify by the object you actually hold as well as by the moving reference that names it, and treat disagreement between the two as a stop-and-check, not something to average away.
 - Use "is this commit reachable from any surviving reference" as the definitive recoverability test, rather than trusting a backup reference's NAME to still point at what it once did.

@@ -13,6 +13,7 @@ A repo content-guard (a secret/token scanner, a banned-string linter, a PII swee
 **Why:** A guard that walks the raw working tree (skipping only `.git/` and `node_modules/`) ignores the rest of `.gitignore`. A gitignored file that legitimately holds forbidden tokens — a maintainer-only de-anonymization map, a `.env`, a local provenance file — then trips the guard on the developer's machine. Meanwhile CI passes, because gitignored files are absent on a fresh checkout, so the failure is local-only and contradicts a green pipeline. The developer is blocked by a false positive on content that was never going to be committed, and the natural "fix" (deleting or genericizing the legitimately-secret local file) is exactly the wrong move.
 
 **How to apply:**
+
 - Enumerate via `git ls-files --cached --others --exclude-standard` (`--cached` = tracked, `--others` = untracked, `--exclude-standard` honors `.gitignore` + `.git/info/exclude` + global excludes). That set is precisely "what could be committed," which is what the guard exists to protect.
 - Add a graceful fallback for when git is unavailable (not a repo / git absent): degrade to a raw working-tree walk and emit a stderr note that `.gitignore` is no longer honored — never silently change the scanned set.
 - The guard's file set should match the question "could this file be committed?" — not "does this file exist on disk?" If the answer to the first is no, the guard has no business reading it.

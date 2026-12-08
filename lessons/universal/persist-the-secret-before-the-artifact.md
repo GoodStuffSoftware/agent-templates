@@ -15,6 +15,7 @@ When generating a credential-protected artifact — a signing keystore, an encry
 This was learned the expensive way. A release signing keystore's passphrase existed only in a platform-encrypted local file bound to one user account on one machine. When that machine was lost, the passphrase was unrecoverable — confirmed exhaustively across the vault (every entry, values decoded, notes, and container blobs), the local config directories, the process-manager dumps, the offline backup, and prior session transcripts. The keystore itself had been backed up faithfully. The thing that made it usable had not.
 
 **How to apply:**
+
 - **Ordering is the control.** Vault-write and readback come first; artifact creation second. Anything else is a window.
 - **Back up the artifact and its secret as one unit.** A backup routine that captures files but not the credential store produces a restore that looks complete and is not. Prove the pairing by restoring both into a scratch location and using them.
 - **Verify the secret's SCOPE, not just its presence.** Existing-but-scoped-wrong is the trap that costs the most hours: decode the entry to a temporary file and make one authenticated call with it, confirming it resolves to the environment you expect and *only* that one. Delete the temporary file immediately.

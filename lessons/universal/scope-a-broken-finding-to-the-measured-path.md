@@ -13,6 +13,7 @@ An instrument sees only the path it was built for. A second path that works show
 **Incident:** zero successful deliveries in a push-dispatch log was read as "capability dead fleet-wide", while a pull path that cannot appear in that log worked fine.
 
 **How to apply:**
+
 - Say "broken via `{{PATH}}`", never "broken". Write MEASURED (tool, version, behaviour) apart from INFERRED (untested).
 - Name the places you searched before publishing a negative.
 - Check for a working path before encoding a negative as data (`reachable: false`).

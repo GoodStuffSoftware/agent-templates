@@ -15,6 +15,7 @@ That is exactly how one release pipeline shipped a green verdict for months: an 
 **Why:** Inheritance in test configuration is invisible at the call site. The new tier looks like it targets the deployed URL because you wrote the deployed URL in it — the overriding setup lives in a file you did not edit. And the failure is silent in the worst direction: the suite passes, because localhost is healthy.
 
 **How to apply:**
+
 - Give the live tier its own config file with no shared global setup and no local server block. Separate directory, separate entry point, separate command.
 - Only reuse helpers that are genuinely surface-agnostic. A helper that seeds local browser state is portable; anything that talks to a fake backend, a fixture store, or a test-only auth path is not, and reusing it re-imports the local world.
 - Design against the fact that the target is real and shared: run serially with one worker, and prefer checks that structurally cannot pollute (an incomplete run that cannot produce a durable record) over checks that need cleanup afterwards.

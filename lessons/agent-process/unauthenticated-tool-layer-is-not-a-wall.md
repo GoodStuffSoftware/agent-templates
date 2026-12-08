@@ -15,6 +15,7 @@ The incident: a forked session had none of the service's tools; the plugin showe
 **Why:** the tool layer and the credential are separate things, and only the tool layer went missing. Hooks are the tell: anything that runs without a model must resolve its own secret, so wherever hooks talk to a service, a credential path is already solved and tested in that repo.
 
 **How to apply:**
+
 - Before declaring the layer unreachable, **grep the repo's hooks and scripts** for the module that already calls the same service (a bearer/secret resolver, an HTTP wrapper). Reuse it rather than re-deriving auth — re-deriving is where sessions burn an hour and then ask the human anyway.
 - Wrap it as a tiny CLI: `{{CLIENT}} METHOD /api/path @body.json`. **Pass bodies from files, never inline JSON** — shells that strip or re-quote quotes turn an inline body into a silent 400 that reads like an auth problem.
 - Confirm **one read route answers** before building anything on it. That single call separates "no credential" from "wrong base URL" (a loopback address that is down versus the public origin is a common split).

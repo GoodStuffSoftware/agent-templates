@@ -15,6 +15,7 @@ The incident: a payment-verification failure was one step from being diagnosed a
 **Why:** Diagnosis usually starts by generating candidate causes, which makes the evidence already in hand feel like background rather than a discriminator. It is not background — it is a free measurement of the failure's branch, and it costs nothing to read.
 
 **How to apply:**
+
 - Grep the **exact literal** the user or the log produced, and find which branch emits it. That single fact eliminates a whole class of causes for free.
 - Then run the check in reverse: state what your candidate theory **predicts the observable would be**. If the prediction does not match the observable in hand, the theory is already refuted — pick another rather than starting an investigation that cannot confirm it.
 - Example shape: `{{SYMPTOM_A}}` ("could not reach {{SERVICE}}") is emitted only from the `catch`; `{{SYMPTOM_B}}` ("could not confirm yet ({{STATUS}})") is emitted only when a response came back and was rejected. A misconfiguration that returns `{{STATUS}}` can therefore only ever produce `{{SYMPTOM_B}}` — observing `{{SYMPTOM_A}}` rules it out without touching the configuration.

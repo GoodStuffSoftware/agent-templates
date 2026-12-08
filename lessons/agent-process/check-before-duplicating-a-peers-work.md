@@ -15,6 +15,7 @@ Two incidents, same blind spot. Two agents shared a task board over a bus with n
 **Why:** The cheap mitigation is a pre-flight CHECK, not a protocol. The duplicating agent had a one-command way to discover the work already existed and did not use it. Protocol changes are the durable fix but require owning the transport; the check costs one command and works today.
 
 **How to apply:**
+
 - Run the cheap check first: list remote branches ({{VCS_LIST_REMOTE_BRANCHES}}) and re-read the peer's last message. If they have a branch or an acknowledgement on the item, it is theirs — do not start.
 - If you are genuinely taking it over, announce `TAKING {{ITEM}}` and wait one cycle before writing code.
 - The same enumeration settles ownership rules that would otherwise be a judgment call: an "another agent owns this area" rule becomes mechanical when its check is "enumerate the branches ahead of the integration branch and confirm none touch {{PATH}}".

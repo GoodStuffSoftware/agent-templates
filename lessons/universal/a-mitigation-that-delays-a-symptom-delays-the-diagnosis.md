@@ -13,6 +13,7 @@ Designing an access check that depends on a network lookup, a successful verdict
 Every mechanism that keeps a system working through a fault — caching, retries, fallbacks, graceful degradation, generous timeouts — converts a loud immediate failure into a quiet delayed one. That is usually the point. It is also a cost, almost never written down, and invisible precisely because the system is behaving as designed. **Nobody suspects a component that is working as designed**, and the eventual failure arrives decoupled in time from its cause, so the obvious suspect becomes whatever changed most recently — the wrong thing.
 
 **How to apply:**
+
 - **Pair every fallback with a signal.** When the system serves from a degraded path (cache-on-error, fallback transport, retry-after-failure), emit something an operator can see even though the user saw no problem. Availability and observability are separate goals; the mechanism delivering the first silently costs the second unless you ask for both.
 - **Write the lag into the runbook, in time units.** Not "responses may be cached" but "a failure here will not be visible for up to N days" — the size of the gap tells the debugger how far back to look.
 - **Enumerate what can silently invalidate the dependency** (credential rotation, config moves). If a secret or endpoint lives in several places, list every one and mark which copy's omission fails quietly rather than loudly.

@@ -13,6 +13,7 @@ Lint-fix and format-write steps in a pre-commit hook modify staged files. Any bu
 **Why it matters:** verification and artifact diverge at the last step, and the divergence is usually tiny (whitespace, quote style) so it is assumed harmless — until a fixer touches something semantic or an auto-fix interacts with a generated file.
 
 **How to apply:**
+
 - **Where a claim matters** (a build about to ship, a test count in a report), rebuild or re-test from a clean checkout at the committed sha, not from the working tree you edited.
 - **Run the same formatter or fixer manually before the verification run**, so the verified bytes equal the committed bytes, and confirm `git diff` is empty afterwards.
 - **After committing, `git show --stat HEAD`** and compare against what you meant to commit.

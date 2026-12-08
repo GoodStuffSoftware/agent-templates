@@ -16,6 +16,7 @@ Two valid deploy models exist; choose deliberately based on release cadence and 
 **Why:** Imposing a staging tier on a simple site adds merge-back busywork and a new class of "stale branch" failures with no benefit — per-branch previews give the same isolation without the overhead. Conversely, going directly feature-to-production on a complex app with coordinated schema migrations and mobile releases loses the integration buffer that prevents partial-state deploys. The choice has significant architectural consequences (worktree patterns, version-bump timing, how dev-config lands) — making it explicitly is the lesson.
 
 **How to apply:**
+
 - Decide the model at project inception and record it in the deploy doc or CLAUDE.md.
 - Per-branch preview projects: features merge directly to `main`; preview URLs provide isolation; no staging branch.
 - Staging-tier projects: feature branches merge to staging only when fully complete (no per-slice merges); staging merges to main on a cadence; version bump happens at the staging-merge commit (see [[version-bump-at-integration]]).

@@ -15,6 +15,7 @@ Size a reviewer to the **writer it gates**, never below it. Whatever tier the ta
 The failure is invisible in the usual metrics. A cheap reviewer approves faster and complains less, which reads as an efficient pipeline right up until a defect it was never equipped to see reaches production.
 
 **How to apply:**
+
 - Match the model: haiku writer → haiku reviewer; sonnet → sonnet; opus → opus. A warranted premium-tier writer gets a premium-tier reviewer, and the warrant covers both.
 - Effort may differ, and when it does it should differ **upward**. A reviewer at `xhigh` against a writer at `high` is a deliberate, defensible choice; the reverse is not.
 - Frame the pass adversarially — "try to refute this" — and require concrete work: run the tests, grep the consumers, trace the call path. A reviewer that only reads the diff adds latency, not assurance.

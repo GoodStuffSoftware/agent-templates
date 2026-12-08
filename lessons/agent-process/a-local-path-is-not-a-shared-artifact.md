@@ -15,6 +15,7 @@ The incident: a reviewer wrote its findings to `{{LOCAL_TASKS_DIR}}/REVIEW-{{FEA
 **Why:** The path convention is correct and load-bearing for same-machine teammates — it is exactly what keeps a lead's context from filling with report bodies ([[teammate-reports-to-files]]). The failure is applying it across a boundary where the referent does not exist. The tell is that nothing errors: the brief is well-formed, the recipient is cooperative, and the only symptom is work done without the input it was supposed to have.
 
 **How to apply:**
+
 - Before sending a path, ask where the recipient runs. Same machine → a pointer is right. Remote, or you cannot tell → the pointer is worthless.
 - Three ways to actually deliver, in order of preference: **paste the load-bearing content into the message**; **commit the artifact to the shared repository** and cite it by repo-relative path plus branch; or **publish it where the peer's own surface serves it** (a shared board, an issue, a hosted page).
 - Paste the load-bearing part, not the whole file. "The reviewer validated this fix shape: `{{SHAPE}}`, because `{{REASON}}`" is three lines and removes the entire failure.

@@ -13,6 +13,7 @@ A scheduled cloud agent was created through an API with no connector list specif
 **Why:** the dangerous direction of a default is rarely documented. An optional field reads as "leave it out if you don't need it," but for a provisioning call the safe-sounding omission commonly resolves to maximum privilege, not minimum, because the platform has to pick some behavior for the unset case and "attach nothing" would break the common case of "just give me my usual setup." Omission is a decision the platform makes for you, not an absence of one.
 
 **How to apply:**
+
 - After any create call that provisions an identity, a runner, or an integration, READ THE CREATED OBJECT BACK and assert the scope you intended — explicitly clearing or enumerating attachments rather than relying on omission.
 - Treat "the field was optional" as a reason to set it, not a reason to skip it.
 - Check inherited environment separately from attached integrations — a runner that inherits an environment's variables can hold credentials the task never needed, even when its integration list is correctly scoped.

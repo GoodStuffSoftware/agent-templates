@@ -13,6 +13,7 @@ A boundary test was written as `grep -qiF "$needle" file && fail`. On the shell 
 **Why:** a pass/fail gate is usually built assuming exactly two outcomes, but a command can exit through a third door — crash, signal, timeout — that most callers fold into "did not match" rather than "did not run." This is a sharper case of [[did-not-run-is-a-third-outcome]]: there the missing state is a skipped step, here it is a step that started, died mid-execution, and left an exit code that reads as benign.
 
 **How to apply:**
+
 - Before trusting a check that is SUPPOSED to find nothing, feed it something you know is present and watch it fire. A zero result means nothing until the detector has been demonstrated positive at least once ([[assert-the-guard-saw-something]] — same principle, applied to exit codes instead of empty inputs).
 - Prefer exit codes you have seen both ways over a silent green: run the check once against a known-bad fixture and once against a known-good one, and confirm the two runs actually produce different exit codes rather than the same one for different reasons.
 - Don't assume a flag combination that works in isolation still works combined — test the exact invocation the gate will run, on the exact shell/binary version the gate will run it on, not a simplified stand-in.

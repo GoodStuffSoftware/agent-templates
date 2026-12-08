@@ -10,7 +10,7 @@ Templates targeting **Anthropic's Claude Code** agent model. Everything here ass
 
 ## What's in here
 
-```
+```text
 anthropic/
   README.md            ← this file
   lessons-harvester.md ← agent def: UP-flow automation (harvest project learnings → propose lessons)

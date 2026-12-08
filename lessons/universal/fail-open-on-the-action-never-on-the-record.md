@@ -20,6 +20,7 @@ The same split shows up at design time, one level out. A guard that must restric
 **Why:** Under-enforcement is the safe failure. *Silent* under-enforcement is not — it converts a guard into a decoration while leaving the reassurance intact, and the reassurance is what stops anyone from looking.
 
 **How to apply:**
+
 - Every swallowed exception in a guard increments a counter or writes a line that monitoring actually reads. A `catch` with an empty body inside a guard is a defect, regardless of how correct the fail-open is.
 - Verify a guard with an input **designed to trip it**. A clean run over clean input proves nothing, because a completely dead guard produces the identical result.
 - Distinguish the three outcomes in the guard's own reporting: allowed, denied, *could not evaluate*. Folding the third into the first is [[did-not-run-is-a-third-outcome]].

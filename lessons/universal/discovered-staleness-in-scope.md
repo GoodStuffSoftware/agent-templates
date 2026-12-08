@@ -17,6 +17,7 @@ Fix the CLASS, not the instance: before declaring done, grep for siblings of the
 **Why:** Stale docs and dangling state are load-bearing lies — downstream automation reads them as truth. The cost of leaving one is paid later and by someone else, at higher confidence and lower context. De-hardcoding is strictly better than renumbering because it removes the failure mode instead of resetting its timer; and sweeping the class prevents the whack-a-mole where the same stale value survives in three other files you didn't look at.
 
 **How to apply:**
+
 - Fix discovered staleness in the same commit group, or as a rider commit on the active branch — not a deferred ticket.
 - Prefer de-hardcoding: point the doc at the source of truth; keep exact values only in test assertions.
 - Sweep the class: grep for siblings of the stale string; fix every hit.

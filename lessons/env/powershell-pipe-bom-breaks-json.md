@@ -19,6 +19,7 @@ The compounding trap: guard hooks are deliberately fail-open ([[guard-hooks-deny
 Write BOM-free instead: `[System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding $false))`. For anything stored remotely (a secret, an uploaded config), **verify the stored value's first byte** is the one you intended rather than trusting the write. For commit messages specifically, writing the file with an editor tool and using `git commit -F <file>` avoids the whole class.
 
 **How to apply:**
+
 - In the script: strip a leading byte-order mark (U+FEFF; on the wire, a UTF-16LE `FF FE` or UTF-8 `EF BB BF` prefix) from stdin before `JSON.parse`.
 - On the write side: never hand a shell-written `-Encoding utf8` file to a parser that reads from byte 0. Use the BOM-free writer above, and treat a "malformed content" error on a file you just wrote as an encoding suspect first.
 - In tests: always include at least one payload that MUST be denied; if it comes back ALLOW, the harness or its encoding is broken — not the rule.

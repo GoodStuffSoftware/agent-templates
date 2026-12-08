@@ -18,6 +18,7 @@ This does not retire the custom bus. Keep it for what the harness cannot do: pee
 **Why:** A coordination bus is built for the hard case (cross-host, dormant, durable) and is then reused for the easy one out of momentum. In the easy case it is strictly worse — a second registry that can disagree with reality, and an unattributed message where an attributed one was available for free.
 
 **How to apply:**
+
 - Decide by locality: same machine → harness session channel; different machine, dormant peer, or audit-stamped delivery required → the bus.
 - **The harness send has no wake guard.** Delivery boots a stopped session, so a send to N sessions is N model wakes and N sessions' worth of cost. Never blast a list — address one recipient deliberately, the same discipline [[fan-out-multiplier-at-the-delivery-boundary]] forces on the bus side.
 - **Show the operator session TITLES, never internal ids.** Titles read as intent and survive renames better; an id in a status line is noise the operator has to decode.

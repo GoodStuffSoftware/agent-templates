@@ -13,6 +13,7 @@ Windows junctions and directory symlinks are reparse points. A POSIX-emulation s
 **Why:** The delete succeeds and nothing in the output hints at the blast radius.
 
 **How to apply:**
+
 - Remove reparse points non-recursively FIRST (the link itself), confirm it is gone, then recurse.
 - Before a recursive delete in a workspace you did not create, look for `<JUNCTION>` / `<SYMLINKD>` entries.
 - Prefer the native shell's recursive remove for Windows paths ([[bash-tool-routes-to-wsl]] is the neighbouring hazard).

@@ -15,6 +15,7 @@ The incident: an analytics identifier was judged non-anonymous not because anyth
 **Why:** the usual privacy check asks "can this be joined to that" and looks for a shared field. Timing correlation needs no shared field; it only needs two streams whose events cluster around the same real-world moments closely enough that pairing them up by proximity works better than chance. Stripping identifiers protects against the join-key attack and does nothing against this one.
 
 **How to apply:**
+
 - Before calling a signal "anonymous," check whether any OTHER stream you also collect could be timing-correlated back to it — not just whether anything shares a key with it.
 - Treat a random id as potentially re-identifiable whenever its emission is triggered by, or closely follows, a real-world action that also produces a timestamped signal elsewhere (a sign-in, a purchase, a page load) — the correlation window is the exposure, not any field in either record.
 - Where genuine anonymity matters, either widen the timing granularity (batch or jitter timestamps) or ensure the two streams cannot both be observed by the same party, since removing the shared key alone does not close this path.

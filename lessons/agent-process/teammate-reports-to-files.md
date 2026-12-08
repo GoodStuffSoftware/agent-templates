@@ -13,6 +13,7 @@ Any teammate report exceeding ~10 lines should be written to a file (e.g. `~/.cl
 **Why:** In long multi-teammate sessions, the lead's context fills mostly from teammate reports, not from doing work. A single multi-paragraph review verdict or diagnostic dump in chat can cost as much context as an entire round of delegation. Writing to files preserves context bandwidth for decision-making, and the file is more durable than chat scrollback (it survives context compaction).
 
 **How to apply:**
+
 - Establish a task-file path convention for the session at session start: `~/.claude/tasks/<team-name>/`.
 - All writer, reviewer, and debugger agents write their long detail there. Name each file `<batch-id>-<role>.md` or `<task>-detail.md` — never `report*`, `summary*`, `findings*` or `analysis*` (`.md`): the native subagent Write guard refuses those basenames, see [[avoid-report-prefixed-filenames]]. Explorer agents can use inline messages for short results (under ~10 lines).
 - The lead's rule: read a task file only when it's needed for the NEXT action — don't pull it into context speculatively.

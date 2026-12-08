@@ -22,6 +22,7 @@ The incident: a parallel test harness booted N sandbox instances; all N failed t
 **Why:** A gauge that independently looks bad is not confirmation — it is a coincidence competing for your attention, and it is most seductive when it is genuinely true. The failing tool's own message outranks an environmental reading, because the tool knows why it refused and the gauge only knows what it measured.
 
 **How to apply:**
+
 - Count the failures before theorising. `{{N}}/{{N}}` is a lock signature; anything short of it is a ceiling signature.
 - Read what the failing tool actually printed, and grep for the branch that emits it, before trusting any environmental number — see [[read-which-error-fired-before-theorising]].
 - **A run killed mid-startup cannot run its own exit cleanup**, so it strands exactly these singletons. After any killed run, clear the stranded artifact before retrying — and only after confirming no live process still holds it.

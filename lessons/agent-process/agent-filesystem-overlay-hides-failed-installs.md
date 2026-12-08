@@ -15,6 +15,7 @@ Two hard findings from the same day: the failure is completely invisible from th
 **Why:** Every existence check available to the agent reads through the same overlay that absorbed the write, so the agent's evidence is perfectly self-consistent and perfectly wrong. This is the [[verify-at-destination-prove-the-target]] failure in its purest form — the check is honest and aimed at a target that is not the one that matters.
 
 **How to apply:**
+
 - **Do not run installers for the user. Give them the command to run.** A complete copy-paste block, starting with the directory change, is the deliverable.
 - **An agent-side reinstall can DESTROY a working user install**: the installer removes the real package first, then writes the replacement into the overlay. If the user's binary worked and then stopped, suspect your own concurrent install before anything else.
 - Never run an installer while the user is actively using that binary.

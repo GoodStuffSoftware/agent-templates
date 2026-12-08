@@ -15,6 +15,7 @@ It failed — but only inside a pre-push hook. The version-control system export
 **Why:** a negative-case test usually simulates absence by *going somewhere absent* — an empty directory, a bare temp path, the filesystem root. That works only if nothing else is asserting the thing's presence, and ambient environment variables do exactly that, invisibly, from a parent process the test never chose. Hooks, CI runners, and task wrappers are all parents that inject state.
 
 **How to apply:**
+
 - **Clear the relevant environment variables for the duration of the call**, and verify the case passes both with and without them set. If the test is about absence, absence has to be constructed, not assumed.
 - **Enumerate what your parent injects.** Version-control hooks, package-manager lifecycle scripts, and CI steps each export a documented set. A test that runs green interactively and red in a hook is almost always reading one of them.
 - **When a test fails only in one runner, suspect the runner's environment before the code.** The verdict "the TEST was wrong about its environment" is a legitimate and common outcome, distinct from "the test found a bug" and from "the test is flaky" ([[budget-fan-out-against-host-memory]] is the resource-shaped sibling).

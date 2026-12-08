@@ -15,6 +15,7 @@ The incident: a precedence chain was written as "if the global setting is off, s
 **Why:** "global gates the specific" and "the most specific setting wins" produce identical behavior for every case except exactly the one that motivated adding a scoped override in the first place — turning it on somewhere while it's off everywhere else. Reviewers check the direction they can picture (turning something off in one place), and the untested direction is also the one nobody asks for until they need it.
 
 **How to apply:**
+
 - Test both directions explicitly, as two separate named test cases: global-on-scope-off, and global-off-scope-on. A single "override works" test that only exercises one direction gives false confidence.
 - Express precedence as "the most specific setting wins," not "the global setting gates the specific one" — the former is symmetric by construction, the latter has a direction baked into its phrasing that will eventually be wrong.
 - When someone asks for a scoped exception, find out which direction they actually need before implementing — "turn it off just for X" and "turn it on just for X while everything else stays off" look like the same feature request and are opposite code paths.

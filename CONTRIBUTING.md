@@ -11,12 +11,14 @@ This extends the general agent-maintenance habit — *keep your agent defs, rule
 > A project change touches an agent def, a `CLAUDE.md` rule, or a convention, **and** the improvement would help other projects — not just this one.
 
 Examples that SHOULD flow back:
+
 - A stall-prevention or write-target rule that turned out to be missing or wrong in the template.
 - A better default for an agent's `model`/`effort`, or a clearer routing description.
 - A new reusable agent role that a whole class of projects would want.
 - A sharper version of a cross-project rule in `anthropic/shared/cross-project-rules.md`.
 
 Examples that should NOT flow back (project-local — they stay in the project):
+
 - Anything naming the project, its domain, its stack, its brand voice, its file paths.
 - A one-off convention that only makes sense for this product.
 - Content, copy, or design decisions.
@@ -56,7 +58,7 @@ Overnight, more than 60 red CI runs once emailed the operator for causes that we
 
 **One-line setup**, once per checkout:
 
-```
+```bash
 node scripts/setup-hooks.mjs
 ```
 
@@ -65,10 +67,12 @@ This points git at the repo-tracked `.githooks/` directory (`core.hooksPath`) in
 **The gate scans the tree you are pushing.** From a linked worktree, the hook runs that worktree's own `scripts/ci-local.mjs` (and, with `--with-suites`, its suites), found with `git rev-parse --show-toplevel` from where git starts the hook, never from where the hook file lives. That matters when `core.hooksPath` is an absolute path into another checkout, such as the main one: the hook file that runs is then that checkout's copy. The hook still gates the pushed tree, and it blocks the push if that tree has no `scripts/ci-local.mjs`. `ci-local.mjs --pre-push-hook` also blocks a run whose own location is not the tree being pushed, and it prints one line naming the tree and what is done there (by default a scan of every ref; with `--with-suites`, normal refs run that tree's suites, `main` and `release/**` test the pushed sha in a temp clone, and `wip/**` and `backup/**` stay scan-only). If you push with an explicit `--work-tree` (`git --git-dir=… --work-tree=<wt> push`) from another checkout, the hook gates `<wt>`, the tree you named. An exported `GIT_WORK_TREE` is treated the same way, since git exports that variable for `--work-tree`; when it names a different tree than the directory you pushed from, ci-local prints a one-line `WARNING` naming both trees and saying the gate is testing the `GIT_WORK_TREE` tree, so unset a stale one. An absolute `core.hooksPath` still runs the *hook file* from the checkout it names, so keep that checkout's `.githooks/pre-push` current, or use the relative `.githooks` that `node scripts/setup-hooks.mjs` sets, which makes each worktree run its own copy.
 
 Two ways a push can run no gate, or a different one, than you expect:
+
 - **A branch with no hook.** With the relative `core.hooksPath=.githooks`, git looks for `.githooks/pre-push` in the tree being pushed. A branch that does not have that file (one cut before the hook existed, say) is pushed with no gate at all and exit 0. CI is still the backstop for a release: it runs the suites on a push to `release/**` and on every PR into `main`.
 - **A per-worktree absolute path.** A worktree whose own `config.worktree` sets an absolute `core.hooksPath` overrides the shared relative value, and runs whichever checkout's hook that path names. Check where the value in force comes from with `git config --show-origin --show-scope core.hooksPath` (a `worktree` scope with an absolute path is the case to fix).
 
 **What the hook runs:** `.githooks/pre-push` reads the refs you're pushing and forwards them to `node scripts/ci-local.mjs --pre-push-hook`, which:
+
 - **scans every commit being pushed, on every ref — `wip/**` and `backup/**` included — and every pushed branch and tag name** (`scripts/push-scan.mjs`). A ref name that hits blocks the push and is printed with the match replaced by `[redacted]`. A commit that the remote you are pushing to already has is public already and is skipped. That means the remote tips git reports for the refs being pushed, plus that remote's own remote-tracking refs (`refs/remotes/<remote>/*`) that it still advertises, checked with one `git ls-remote` of the push URL per push. Another remote's refs, a ref made by hand and a stale tracking ref (a branch deleted or rewritten upstream) do not count, so their commits are scanned; `git fetch --prune` refreshes stale tracking refs. If `git ls-remote` fails, only the tips git reports count, and a warning says so. The first push to a remote you have never fetched from scans all the history it would publish. For each other commit, the scan checks the lines that are new relative to every parent (so merging `main` or renaming a file does not re-scan public content, while a name added in a merge's own resolution is still caught), the message, and every path it introduces. They go through leak-check's own checks and through your local private-names denylist, `~/.claude/agent-companion/config/private-names.txt` (or `$AGENT_COMPANION_STATE_DIR/config/private-names.txt`). Content is read straight from git's objects, so files git treats as binary, files marked `-diff` in `.gitattributes`, and files with NUL bytes are scanned too, including as UTF-16. Text that is not valid UTF-8 is also matched as latin1. Text is also matched with JSON/JS escapes (`\n`, `\t`, `\r`, `\uXXXX` and the like) and URL percent-encoding (`%2F` and the like) decoded, so a name right after `\n` in a JSONL transcript or after `%2F` in a URL is caught. Replace refs (`git replace`) and grafts are ignored, so the scan reads exactly the objects the push sends. A compressed file (a zip such as `.docx`, gzip, bzip2, xz, zstd, 7z, a PNG with compressed text, a PDF with filtered streams) is scanned only as raw bytes. You get a warning naming it as "compressed content not scanned", and the push goes on. A file over 16 MiB (`PUSH_SCAN_MAX_FILE_BYTES` changes the cap) is not scanned. You get a warning naming it as "not scanned (size)", and the push goes on. Its path is still checked. A hit blocks the push and prints only the commit SHA, where the hit is (`file:line`, "commit message:N" or "path …"), and which check fired. It never prints the matched text. In a printed path each match is replaced by `[redacted]` and control characters are escaped. A path that cannot be cleaned that way is printed as `[redacted path]`. Denylist format: UTF-8, one entry per line (lines end at LF, CRLF, CR, U+2028 or U+2029), `#` comments allowed. A plain entry matches case-insensitively at word boundaries. A boundary is anything that is not a letter or digit, a lower-to-upper case change, the end of an acronym, or a letter/digit change. So `ann` matches `Ann's`, `ann_id`, `getAnnName` and `ann2`, but not `annotation` or `joann`. An entry starting `re:` is a case-insensitive regex. If the file is missing, the hook prints a one-line warning and carries on. If it exists but cannot be used, the push is blocked and the problem is named, but never the file's contents. That covers a file that cannot be read (a directory, a permission error), one saved as UTF-16 or as invalid UTF-8, an `re:` entry that is invalid or matches empty text, and an entry that holds a control character such as a TAB. Author and committer names and emails are not scanned. A SHA in a commit message is allowed when it names a commit in this repository, as `git revert` messages do;
 - **stops there.** It does not run the suites and takes no lease from the shared budget; the suites are CI's job (`agent-companion-tests` and `leak-check` on Linux, before a release; Windows runs locally, see [Release gate](#release-gate)). It **blocks the push** when the scan finds something.
 - *Optional, off by default:* with `--with-suites` (or `CI_LOCAL_PRE_PUSH_SUITES=1`) it also does what the hook did before 0.31.30: skips the suites for `wip/**` and `backup/**`, runs the full local suite (`scripts-tests`, `leak-check`, `agent-companion-tests`) for any other branch, and runs it in **`--ci-parity`** mode (a fresh shallow clone of the pushed commit, `claude` hidden from `PATH`, the checkout depth read from the workflow file) for `main` and `release/**`.
@@ -80,6 +84,7 @@ Run the full suites by hand at any time with `node scripts/ci-local.mjs` (in pla
 **Perf checks are not in the gate.** A wall-clock budget can't be asserted reliably under the suite's parallel load, so agent-companion's timing checks are skipped unless `AGENT_COMPANION_PERF=1` is set, and show up as `skipped` in a normal run. Run them on demand, one file at a time, on a quiet machine: `AGENT_COMPANION_PERF=1 node --test plugins/agent-companion/tests/routing-profile-timing.test.mjs`. The behaviour those checks depend on stays in the gate and is asserted without a clock.
 
 **How test results are reported.** Each test suite's summary line gives node's own counts as `pass N · fail N · todo N · skipped N`. A `todo` test is held work. It never counts as a failure and is never listed under "failing tests". Instead it is listed in its own "todo tests (not failures)" block. When a test file fails, ci-local re-runs that file once on its own:
+
 - If it fails again, the suite is **FAIL**.
 - If it passes, the suite is **FLAKY** and the file is named as "flaky on isolated re-run", with a loud `!!!` notice. FLAKY does not block a plain run (or, under `--with-suites`, a push of an ordinary branch). Under `--ci-parity`, and so, with `--with-suites`, for pushes to `main` and `release/**`, it counts as a failure.
 
@@ -99,7 +104,7 @@ The same runs also pass `--test-force-exit`, which ends the run once every test 
 
 **Post-push:** after a push to `release/**` (or `main`), or any push to a branch with an open PR into `main`, watch the run rather than walking away from it:
 
-```
+```bash
 gh run watch <run-id> --exit-status
 ```
 
@@ -144,8 +149,8 @@ Remember the tag semantics: **AND across axes, OR within an axis** (`[stack:nuxt
 
 If a change is generic but only relevant to one vendor's agent model, tag it `vendor:<id>`. Vendor-neutral scaffolding still goes in that vendor's folder for now (a top-level shared location is a future refactor); vendor-neutral *knowledge* is just a lesson with no `vendor:` tag.
 
-
 **Fold gates (enforced at fold time):**
+
 - **Generality record required.** An inbox entry whose "Is it generic?" field is empty or missing is bounced back to the project, not folded.
 - **One incident, one stack = project-local.** Evidence from a single incident in one specific stack/tool stays in the project unless the generic principle can be stated without that stack's mechanism. A scrubbed but mechanism-specific lesson fails this test even when leak-check passes.
 - **Contested claims need an A/B.** A lesson that contradicts or amends an existing lesson is not folded on interpretation alone. Park both claims until a controlled A/B (or equivalent reproduction) in the source project settles it; record only the winner and remove or correct the loser.
@@ -215,6 +220,7 @@ Lessons carry a `provenance: [contrib-1, contrib-2, …]` field — **anonymized
 **Why:** the leak-check guard bans real names, handles, and emails (it would fail CI on any of them), and there's no reason to publish contributor identities in a vendor-/project-neutral library anyway. So the public record uses opaque ids; the real id↔person mapping lives **only** with the maintainer.
 
 **How:**
+
 - In any lesson you draft, set `provenance` to anonymized ids (`contrib-1`, `contrib-2`, …). Reuse an existing id for the same source across lessons.
 - The real mapping goes in `PROVENANCE.local.md` at the repo root — which is **git-ignored and never committed** (see `.gitignore`). Only the maintainer holds it.
 - `corroborated` counts *independent sources* observing a lesson; raise it (don't duplicate the lesson) when a second source confirms it.
@@ -226,6 +232,7 @@ Lessons carry a `provenance: [contrib-1, contrib-2, …]` field — **anonymized
 Most contribution is manual: you notice a generic improvement and follow the steps above. **Harvesting** automates the *detection* and *first-draft* of that flow across a whole project's history, using the [`lessons-harvester`](anthropic/lessons-harvester.md) agent (a Claude Code agent def, `model: sonnet`, `effort: high`).
 
 Its job, in short (full process in the agent def):
+
 1. **Diff** a source project's agent defs + `CLAUDE.md` (+ `CLAUDE.local.md`) since the last harvest baseline (the project's `.template.lock` `libraryCommit`, or a recorded harvest date).
 2. **Run the "is this generic?" test** on each changed rule, then **classify** it onto the axes (minding AND/OR semantics).
 3. **Dedup** against `lessons/INDEX.md` *by meaning* — propose raising `corroborated` or a supersession instead of a duplicate.

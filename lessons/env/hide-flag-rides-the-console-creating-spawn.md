@@ -21,6 +21,7 @@ The incident: a background dev server run under a process supervisor kept openin
 **The symptom that reads as "it reopens by itself" is usually the supervisor doing its job, not a leak.** Closing the window kills the server; the supervisor restarts it; the window returns within seconds; the loop feels like malware rather than tooling. Rule this out before escalating.
 
 **How to apply:**
+
 - Trace the full spawn chain (supervisor → runner → shell → target) before touching any single hop's flag; the flag belongs on whichever hop actually allocates the console, which may not be the first or the last.
 - Prefer eliminating the shell hop entirely (spawn the target executable directly) over threading a hide flag through every intermediate layer — fewer hops means fewer places the flag can fail to ride along.
 - Verify with a process-list diff across the run, not a visual glance, and re-run each candidate fix independently rather than stacking changes and hoping.
@@ -29,6 +30,7 @@ The incident: a background dev server run under a process supervisor kept openin
 Related: [[track-the-generator-ignore-the-output]], [[assert-the-resolved-value-not-the-declaration]], [[a-silent-guard-needs-a-canary]].
 
 **Launch shapes that always allocate a visible console (the rule, not only the diagnosis).** Nothing an agent launches may open a window on the operator's desktop. Three recurring shapes: a session-start hook spawning a `detached` worker without `windowsHide`; `cmd /c start ...` without `/b` (used to pin CPU affinity); and a driver whose child processes each got their own console.
+
 - Default to the POSIX shell tool; use `cmd.exe` only when a task needs it, hidden. Where a `start` feature (affinity, priority) is needed, use `start /b`; from an MSYS shell double the slashes (`cmd //c start //b ...`) because single-slash flags are path-rewritten. `Start-Process` only with `-WindowStyle Hidden`.
 - Every Node `spawn`/`exec`/`fork` sets `windowsHide: true`, mandatory with `detached: true`. A repo-wide sweep of scripts and tests is cheap and was done in one review-gated change. Long-lived listeners launch through a hidden wrapper or a process manager, never as a bare runtime exe.
 - To diagnose, enumerate VISIBLE console-class windows and walk the owner's parent chain; do not count console-host processes, most of which are hidden. Three unrelated sessions hit this on one day.

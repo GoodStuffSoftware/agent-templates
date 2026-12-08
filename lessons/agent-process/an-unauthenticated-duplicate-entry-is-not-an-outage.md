@@ -15,6 +15,7 @@ The same MCP endpoint was reachable through two registrations at once — a plug
 **Why:** a startup notice naming an unauthorized server describes ONE registration's credential state, not the capability's availability. Two entries pointed at the same underlying service can carry independent, unrelated auth states, and the healthy one is easy to miss when the unhealthy one is the one that prints a warning.
 
 **How to apply:**
+
 - Before reporting a blockage or prescribing a sign-in, check whether another registered entry already serves the same URL and is connected. State the finding as "entry {{X}} needs auth, but entry {{Y}} serves the same endpoint and is live" — never "the service is down."
 - **Never hardcode a tool prefix** in a hook, a matcher, a skill, or a document. A plugin-bundled server yields a stable `mcp__plugin_{{PLUGIN}}_{{SERVER}}__*` prefix, while a connector to the very same URL yields `mcp__{{CONNECTOR_UUID}}__*`, where the identifier is per-connector and per-machine, so no fixed string matches it.
 - Instructions must name the BARE tool name and cover both prefix shapes, and must say to search the whole toolset — including DEFERRED tools, which a startup listing does not show — before concluding a tool is absent ([[tool-listing-is-scope-filtered]]).

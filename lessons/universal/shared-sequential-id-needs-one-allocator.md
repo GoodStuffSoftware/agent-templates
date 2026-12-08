@@ -15,6 +15,7 @@ Four unmerged branches, written by three authors in parallel, independently clai
 **Why it evades review:** each branch is individually correct and passes its own gates. The conflict does not exist in any single tree — it comes into being only at merge, and only if someone happens to be looking at both.
 
 **How to apply:**
+
 - Treat trunk-derived allocation of a shared sequential id as a **conflict-prone guess**, not a decision. It is the right first step and it does not settle the question.
 - Prefer identifiers that **cannot collide**: a slug, a date-stamp, a content hash, or an id minted from a single authority. Sequential integers are a shared mutable resource wearing the costume of a constant.
 - If sequential numbering is required (readability, an existing corpus), have **one integrator allocate** — the only actor who can see every branch at once. Authors propose; the integrator assigns. This is the same shape as [[one-canonical-deployer]] and [[version-bump-at-integration]].

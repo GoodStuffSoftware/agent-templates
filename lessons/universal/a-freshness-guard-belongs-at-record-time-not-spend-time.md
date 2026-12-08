@@ -15,6 +15,7 @@ The incident: an expensive test suite recorded a content-hash pass into a cache;
 **Why:** it is tempting to put a freshness check wherever the fast path lives, because that is where skipping the suite happens and where the risk feels concentrated. But the property being protected — "the suite ran against exactly this content" — is only true or false at the moment the suite runs. A check placed anywhere else is measuring a proxy that can drift in either direction between the two moments.
 
 **How to apply:**
+
 - Put the freshness assertion at the WRITE site: before recording a pass, confirm the tree the check just ran against is exactly the tree the resulting artifact will ship (no uncommitted changes to tracked content). A record made against a locally-patched tree should never bank a pass at all.
 - Make the spend-time check, if you keep one, cheap and narrow — or drop it once the record-time check is solid, since a spend-time freshness check is inherently checking a state that has already moved on.
 - **Strictness should be asymmetric by the COST of a false positive at each site**, not uniform. A false positive at record time costs one unbanked pass (re-earned next run, cheap); a false positive at spend time costs a full re-run (expensive). Be strict where a false positive is cheap, permissive where it is expensive — the reverse of what feels intuitively "safer."

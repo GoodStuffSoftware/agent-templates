@@ -15,6 +15,7 @@ The incident: two consecutive spawns of a custom writer type came up with file t
 **Why the built-in type works:** built-in agent types are not defined by the project's agent-definition files, so a stale or partially-applied project definition cannot strip their tools.
 
 **How to apply:**
+
 - **Make tool verification the literal first instruction in every writer brief.** One trivial read-only command in each tool the work requires, reported back, and **STOP if any is missing** rather than working around it with file writes. A dirty tree the agent cannot lint, test, or commit is worse than no work at all. This is the [[first-action-read-only]] opening, extended to cover capability as well as liveness.
 - **On the first "tool missing" report, respawn as a BUILT-IN agent type** — do not respawn the same custom type, and do not immediately fall back to a split-work arrangement.
 - When you do, **paste the project's rules into the brief**: shell dialect, path conventions, commit format, write target. A built-in type inherits none of the context that lived in the custom definition.

@@ -13,6 +13,7 @@ A long command whose output stream closes (pipe consumer left, background wrappe
 **Incident:** a push's 12-25 minute gate passed, then the push died on a broken pipe; the ref never moved.
 
 **How to apply:**
+
 - Never read exit 0 as success. Verify at the destination: compare `git ls-remote --heads origin {{BRANCH}}` with `git rev-parse HEAD`; report MATCH or DOES NOT MATCH.
 - Gate green, ref unmoved: push again; a tree-hash cache makes it fast.
 - Tell: was the result banner printed? Printed, then the transfer died: the remote hung up. No banner: your harness ceiling killed it mid-run.

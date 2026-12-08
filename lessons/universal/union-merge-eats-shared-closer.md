@@ -18,7 +18,9 @@ Nothing about this looks wrong. No line was deleted by anyone — a line simply 
 
 **The check.** After resolving any conflict, before running anything else, parse every file you touched:
 
-    git diff --name-only --diff-filter=U | xargs -n1 {{PARSE_CHECK_COMMAND}}
+```bash
+git diff --name-only --diff-filter=U | xargs -n1 {{PARSE_CHECK_COMMAND}}
+```
 
 (`node --check`, `python -m py_compile`, `ruby -c`, a type-checker in no-emit mode, a compiler front end — whatever is cheapest for the language.) Make it automatic after every resolution rather than something you remember when appending "feels likely." It costs milliseconds and it is the only check that finds this.
 

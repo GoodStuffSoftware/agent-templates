@@ -13,6 +13,7 @@ A tool's state directory carried documented advice that it was safe to wipe in o
 **Why:** "safe to delete" is a promise about a DIRECTORY, and it gets made once, in documentation, long before anyone decides where a new setting should live. Derived state and user-authored configuration drift into the same tree because both are, informally, "the tool's files" — the categories are obvious in the abstract and invisible at the point someone is choosing a path for a new setting.
 
 **How to apply:**
+
 - Separate derived state and telemetry from user-authored configuration by DIRECTORY, not by filename convention — a naming rule is something a future writer has to remember and will eventually skip.
 - State the deletion guarantee for each directory explicitly, in a README beside it: this one is safe to wipe, this one is not, here is why.
 - Before adding a new setting or writing a new file, check whether the directory you are about to write into already carries a documented deletion promise — if it does, that promise now applies to what you're about to add, whether or not you intended it to.

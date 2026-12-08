@@ -14,7 +14,7 @@ The incident: several rounds of process-list elimination had narrowed the field 
 
 Reconstructed generic procedure (do not present real paths in the record — use placeholders): start a kernel file trace with the built-in trace controller, scoped to the FILENAME and CREATE keywords of the kernel file provider, writing to an event-trace file; snapshot the running process list during the same window; stop the trace; then read the events oldest-first with the built-in event reader and keep only events whose string properties match the path of interest. Roughly:
 
-```
+```text
 logman start {{NAME}} -p Microsoft-Windows-Kernel-File 0x90 0x4 -o {{FILE}}.etl -ets
 ...reproduce the behavior, capturing a process snapshot during the window...
 logman stop {{NAME}} -ets
@@ -22,6 +22,7 @@ logman stop {{NAME}} -ets
 ```
 
 **How to apply:**
+
 - Reach for this when you can name the FILE (or folder) involved but not the PROCESS. Ordinary process watching answers the reverse question well and this one poorly.
 - This requires elevation (administrator).
 - Keep the trace window short — the kernel file provider is high-volume and a long capture is expensive to read back.

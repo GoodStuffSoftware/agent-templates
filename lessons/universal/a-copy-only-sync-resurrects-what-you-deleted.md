@@ -15,6 +15,7 @@ The incident: a stale application-state file was moved out of the live store spe
 **Why:** "copy-only" sync tools are chosen specifically because they are safe against accidental remote deletion — but that same property means a LOCAL deletion is invisible to them: from the tool's point of view, nothing changed on the remote, so nothing needs re-syncing. The tell that you're looking at a resurrection rather than a fresh write is the modification time: a file whose mtime predates your quarantine action did not come back from something writing it anew, it came back from a mirror faithfully restoring what was already there.
 
 **How to apply:**
+
 - Fix it on BOTH sides: either move the remote copy to a quarantine location too, or produce a genuinely newer local version (for example, by writing the state through the application itself) so a newest-wins sync policy overwrites the stale remote copy instead of being overwritten by it.
 - Verify that any exclude/ignore setting for the sync tool is actually being CONSUMED — one investigated instance had an exclude rule declared in configuration that the tool never read, which quietly defeated the intended protection.
 - Record the quarantine somewhere the next session will look before moving on — an unrecorded deliberate removal reads to the next person as an accident to be fixed ([[record-intentional-absence]]).

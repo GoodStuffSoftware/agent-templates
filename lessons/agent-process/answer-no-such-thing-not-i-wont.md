@@ -15,6 +15,7 @@ The incident: an agent sent a peer a set of shell commands to run against a serv
 **Why:** In a mesh, identity is inferred from weak signals — a name containing the project, holding a clone of the repo, being the listener for the service. Misrouting is therefore normal, not exceptional. And a polite refusal is indistinguishable from a capable-but-unwilling peer, so it corrects nothing: the sender's model of who owns what survives intact and the next request lands in the same place.
 
 **How to apply — reply in three parts:**
+
 1. **Name the category error, plainly.** "There is no such box here", not "I don't have access". Say what you ARE, with a concrete detail that settles it (OS, hostname, missing path).
 2. **Do the part you genuinely can.** Being the wrong executor rarely makes you useless. Source you hold, config you can read, history you have — deliver that, and state its staleness so it is weighable.
 3. **Route it.** Name the agent or role that *can* run it and forward the request yourself. Returning it to the sender costs a round trip and they already guessed wrong once.

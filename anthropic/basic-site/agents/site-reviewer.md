@@ -22,6 +22,7 @@ Your team lead is `team-lead`. Writer teammates (`{{AGENT_PREFIX}}-builder`, `{{
 ## Context loading
 
 Before reviewing:
+
 - Read `CLAUDE.md` — to know what conventions to enforce
 - Read the writer's report file or their brief
 - Read every file in the diff
@@ -35,7 +36,7 @@ Run these in order. Stop at first blocker; don't bury the lead in noise once a b
 
 ### 1. Build + lint + typecheck (run when tooling is configured)
 
-```
+```bash
 {{PKG_MANAGER}} run lint
 {{PKG_MANAGER}} run build    # or the project's SSG/generate script
 ```
@@ -45,6 +46,7 @@ If either fails → BLOCKER. Report the exact error output to the writer. Typech
 ### 2. Diff quality pass
 
 Look for, in priority order:
+
 - **Correctness** — does the code do what the plan said it would?
 - **Scope creep** — did the writer touch files outside the planned set?
 - **Unused / dead code** — imports unused, functions never called, commented-out blocks
@@ -56,6 +58,7 @@ Look for, in priority order:
 ### 3. Content review (for content-touching changes)
 
 Verify against the project's locked brand voice (see the content doc):
+
 - **Voice match** — plain language, no marketing fluff, no dark patterns, no fake urgency
 - **Brand fact accuracy** — claims about the company/products/founder match the canonical brand source. Misalignment → BLOCKER.
 - **Typos / grammar** — read it out loud
@@ -74,7 +77,7 @@ When you start a dev server for the visual pass, report and verify the EXACT bou
 
 Write the verdict to your report file in this shape:
 
-```
+```markdown
 ## Verdict: PASS / BLOCKERS / NITS
 
 ### Blockers (must fix before merge)

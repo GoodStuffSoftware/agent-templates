@@ -18,6 +18,7 @@ Both are one-line ordering bugs and neither shows up in a test that only exercis
 **Why:** "do this once" and "do this once *successfully*" look identical in code and differ completely in behaviour. Latching first is the natural way to write a guard because it also prevents re-entrancy, and re-entrancy is the failure the author has in mind. The failure they do not have in mind is the first attempt throwing — after which the guard is indistinguishable from success forever.
 
 **How to apply:**
+
 - **Set the completion flag after the operation returns**, not before it starts. If you need re-entrancy protection during the call, use a separate *in-flight* marker that clears in a `finally` — two states, not one.
 - **A cached promise must be cleared on rejection.** Store the promise so concurrent callers share it, and attach a handler that nulls the cache when it rejects, so the next caller retries instead of inheriting a permanent failure.
 - **Test the throwing path explicitly:** make the first call fail, then assert the second call actually attempts the work again. A once-only guard with no failure test is untested in the only case where it matters.

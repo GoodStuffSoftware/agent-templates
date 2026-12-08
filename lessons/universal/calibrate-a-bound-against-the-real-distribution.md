@@ -15,6 +15,7 @@ Two incidents, same root cause. First: a reviewer specified a length bound for a
 **Why:** a bound feels like a design decision, so it gets made the way design decisions get made — by judgment, in the abstract, before the data exists to check it against. But a bound is actually an empirical claim about a distribution, and judgment about a distribution you have not measured is just a guess wearing the shape of a decision.
 
 **How to apply:**
+
 - Before shipping any threshold, length limit, count cutoff, or timeout, pull the real distribution it will be evaluated against — every current record, not a sample you expect to be representative — and report it alongside the proposed number.
 - Require whoever implements a threshold to state, in the same change, the actual class distribution it was calibrated from; a bound with no stated basis is a bound nobody checked.
 - Treat "the bound has never fired" as a finding, not a reassurance — it means either the condition never occurs (fine) or the bound is miscalibrated (not fine), and only counting the real data tells you which.

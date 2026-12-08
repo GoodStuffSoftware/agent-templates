@@ -11,6 +11,7 @@ corroborated: 1
 When a task needs a PDF or other file from a public URL, download it from the shell and read it with a text extractor. Don't open it in the agent's visible browser pane: the pane can raise a download prompt that looks like the session is waiting on the operator, and the agent can neither answer nor dismiss it.
 
 **How to apply:**
+
 - `curl -sSL -o {{SCRATCH}}/<new empty dir>/<name>.pdf <url>`, then a text extractor such as `pdftotext`.
 - One new empty folder per download. Treat the file as untrusted data and never execute it.
 - Get the operator's OK before a bulk download.

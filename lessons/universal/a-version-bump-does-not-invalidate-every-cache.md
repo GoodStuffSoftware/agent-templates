@@ -13,6 +13,7 @@ An artifact published through a distribution registry was updated and verified g
 **The kernel:** a version number is metadata, not a cache-invalidation signal. When several clients consume the same distribution channel independently, "I published a new version and my machine sees it" is evidence about exactly one consumer. The others hold whatever they last fetched, for as long as their own policy says.
 
 **How to apply:**
+
 - **Enumerate the consumers** of any cached distribution — every machine, every runtime, every hosted client — and verify the new version at EACH one, by observed behaviour rather than by a reported version string ([[probe-behaviour-not-version-stamps]]).
 - Publish a refresh procedure per consumer, and expect at least one of them to need remove-and-re-add rather than a refresh command.
 - When a consumer serves stale behaviour, suspect a second cache before suspecting the publish ([[verify-at-destination-prove-the-target]]).

@@ -2,7 +2,7 @@
 
 This file used to hold the full cross-project rules kernel inline. **Those rules now live as individually-tagged lessons in the top-level [`lessons/`](../../lessons/) tree**, so they can be routed to a project by its profile (stack/env/vendor/archetype) instead of pasted wholesale. See [`ARCHITECTURE.md`](../../ARCHITECTURE.md) for the model (axes, AND/OR tag semantics, cascade, lifecycle) and compose a project's applicable set with:
 
-```
+```bash
 node scripts/compose.mjs --profile <project>/.claude/.template.lock
 ```
 
@@ -20,4 +20,4 @@ This page stays as the **stable pointer target** template defs reference — but
 
 ---
 
-_To add a cross-project rule, write a tagged lesson in `lessons/` (see [`CONTRIBUTING.md`](../../CONTRIBUTING.md) → Harvesting) and regenerate the index. Nothing on this page needs a matching hand-edit._
+*To add a cross-project rule, write a tagged lesson in `lessons/` (see [`CONTRIBUTING.md`](../../CONTRIBUTING.md) → Harvesting) and regenerate the index. Nothing on this page needs a matching hand-edit.*

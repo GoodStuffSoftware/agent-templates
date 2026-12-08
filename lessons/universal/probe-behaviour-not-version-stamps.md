@@ -15,6 +15,7 @@ The incident: an automated watcher fired a "serving code has drifted from the tr
 **Why:** When two sources disagree, you need a ranking rule, and the tempting one — trust the machine-readable number — is backwards. A stamp fails independently of the deploy: a cached response, a second process on the port, a stamp captured at the wrong moment, a probe aimed at the wrong instance. A behavioural probe tests the artifact directly. There is a useful asymmetry: observing new behaviour **disproves** an old-version claim outright, whereas not observing it proves little — so the cheap decisive move is to look for one capability that exists only in the range alleged to be missing.
 
 **How to apply:**
+
 - Rank evidence explicitly: **behaviour beats stamps.** Pick a capability present only in the disputed range and check whether the live system has it.
 - Know how the stamp is produced before trusting it. One captured at process boot cannot move without a restart; one baked at build time cannot move at all. Either can disagree with disk.
 - If code is imported statically with no hot reload, a process can never serve code newer than its own boot stamp. Seeing it do so means you are talking to a DIFFERENT process than the one you are measuring — look for a second instance, a cache, or a probe aimed at the wrong host ([[monitor-default-target-is-part-of-the-finding]]).

@@ -1,6 +1,6 @@
 # ADR 0004: send a long-runner's Bash output to a file and return its tail
 
-**Status:** Accepted (2026-10-03). Not yet released.
+**Status:** Accepted (2026-10-03). Released in 0.29.31.
 **Date:** 2026-10-03
 **Owner:** agent-companion plugin (`plugins/agent-companion/`)
 
@@ -68,7 +68,7 @@ file's path. It returns `updatedInput` and never a `permissionDecision`.
 
 ### The wrapper
 
-```
+```bash
 if errexit and noclobber are NOT on ($- has no "e" or "C") and : > "$file" works; then
   printf '[ac-bash-tail] full output of this run goes to <path> ...'   # BEFORE the run
   { <original command>

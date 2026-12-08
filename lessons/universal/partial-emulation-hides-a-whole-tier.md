@@ -17,6 +17,7 @@ The gap is not merely a missing test. It hides changes that are only observable 
 **Why:** an allow-list is written to make the harness start faster or more reliably, at a moment when the omitted service is not on anyone's mind. From then on it is invisible: the config is not where anyone looks for coverage, the specs are green, and any comment claiming coverage ages into a false statement that nothing contradicts.
 
 **How to apply:**
+
 - Before trusting **any** "covered by the integration suite" claim, read what the harness **actually starts** — the emulator/service list, the compose file, the container set. Never the test name, never a comment.
 - When a change touches a tier the harness does not run, (a) say so explicitly rather than letting the suite's green stand in for it, (b) prove it once with a manual run of that tier and record the run as a checklist entry, and (c) file the harness gap as its own item with the measured cost of closing it (which build steps, which config keys, which readiness probes).
 - Do **not** bolt new harness infrastructure onto an unrelated change to satisfy a literal acceptance criterion. State the deviation instead; the infrastructure is its own piece of work and deserves its own review.

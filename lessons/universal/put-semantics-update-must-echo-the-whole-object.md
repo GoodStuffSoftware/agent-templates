@@ -15,6 +15,7 @@ The incident: adding release notes to an already-shipped release meant re-PUTtin
 **Why:** a PUT contract makes "the fields I didn't think about" and "the fields I intend to delete" indistinguishable to the server. There is no partial-update path to fall back on, so any gap between your mental model of the object and its actual current shape becomes data loss or an unintended reintroduction, and both fail silently — the call still succeeds.
 
 **How to apply:**
+
 - Read the current object back first (a GET or equivalent) and echo every key it actually holds, rather than rebuilding the payload from what you believe the object should contain.
 - Never fill in a field that is absent from the live read with what looks like its natural or default value — absence for a given state is frequently deliberate, and writing a default back in is a state change, not a preservation.
 - Prefer copying an existing, working read-modify-write sequence for that endpoint over hand-assembling the payload from documentation or memory.

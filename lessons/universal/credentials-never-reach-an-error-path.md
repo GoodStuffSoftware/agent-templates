@@ -19,6 +19,7 @@ The instance: a helper script fetched a bearer token into a variable and accepte
 **A third face, named this time as a specific recurrence: a failed assignment can echo the value it failed to assign.** In a case-insensitive variable namespace (PowerShell is the common offender), a parameter name colliding with another in-scope variable differing only in case again produced an error message that contained the OTHER variable's value — a credential — which landed in both the CI log and the session transcript that recorded the run. Same mechanism as the original instance, confirmed as a recurring shape rather than a one-off: this class of collision reliably produces this class of leak wherever a language or shell resolves names case-insensitively.
 
 **How to apply:**
+
 - Never interpolate a raw value into an error message in credential-handling code. Report the SHAPE instead: length, prefix, "empty", "not JSON", "HTTP {{STATUS}}".
 - Hold secrets in memory only, and wrap the fetch-and-parse in a handler that raises a purpose-written error rather than letting the underlying exception through with its payload.
 - Beware name collisions in the language or shell you are in — some resolve variable and parameter names case-insensitively, so a switch named `{{FLAG}}` and a variable named `{{flag}}` are the same identifier. Give credential-holding variables distinctive names that cannot collide with a parameter.

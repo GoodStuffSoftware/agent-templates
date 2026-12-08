@@ -13,6 +13,7 @@ Every check has three outcomes: pass, fail, did-not-run. "No failures" is also w
 **Incident:** a live suite that skipped every test reported green, and a channel missing its credential counted as verified. When dormant channels finally ran, they showed defects immediately.
 
 **How to apply:**
+
 - Make the verdict require every check to have reported pass.
 - Separate "cannot run here" (did-not-run) from "ran and failed"; never report the first as a failure either.
 - Split did-not-run into not-applicable (not requested) and blocked (requested, could not run); keep blocked visible.

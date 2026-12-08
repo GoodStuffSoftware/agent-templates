@@ -29,6 +29,7 @@ Geometry becomes deterministic at once, and this doubles as an honest exercise o
 For a handler that needs an event the pane won't deliver, **dispatch it yourself** (`el.dispatchEvent(new Event('scroll'))`) and state in the report which behaviour was observed naturally and which was simulated. That proves the handler's logic honestly without claiming the browser delivered the event.
 
 **Two adjacent traps in the same family:**
+
 - The browser **caches ES modules**. A fix that provably exists in the served file (confirm with `fetch(url, {cache:'no-store'})`) can have no effect on the page after a plain reload. Force a cache-busting navigation instead.
 - The pane can **collapse to zero size** or **navigate itself elsewhere** mid-session. Re-assert both the viewport size and `location.href` before trusting a measurement — cheapest check is that a known fixture count still matches.
 
@@ -37,5 +38,6 @@ For a handler that needs an event the pane won't deliver, **dispatch it yourself
 **Scope this honestly.** This was measured on one tool. A second measurement on a *different* agent-driven browser found normal behaviour — page visible, frame loop live, animation clock tracking wall-clock. Record which tool you tested; see [[scope-a-broken-finding-to-the-measured-path]].
 
 **Hidden-document variant, and two more pane artifacts.** A pane can run its page with `document.hidden === true`. Browsers throttle ResizeObserver, IntersectionObserver and requestAnimationFrame in hidden documents, so any CSS variable or measurement driven by an observer can read stale (a banner-height variable read 71.84px while the banner rendered 41px; the same page under a normal test browser read 41px). Check `document.hidden` first; take observer-driven numbers from a real test browser.
+
 - A screenshot from a subagent can come back as a solid dark frame ("page did not finish rendering", then blank) while the tab title and URL look right. Treat a blank frame as a pane artifact and prefer page-text and accessibility reads.
 - The pane's custom viewport emulation below its native width can report a dialog card at width 0 for 9+ seconds; a real browser at the same size settled in 750 ms. Verify any narrow-viewport layout finding in a real browser before escalating it.

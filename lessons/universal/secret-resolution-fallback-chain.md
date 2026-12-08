@@ -25,6 +25,7 @@ Cache the result per process, *including* the empty one, so a missing or broken 
 **Let the identity boundary do the isolating, not the naming convention.** In that design the secret names carry no environment (`{{APP}}_TEST_LOGIN`, not `{{APP}}_STAGING_TEST_LOGIN`), because each environment's copy lives in its own project. A staging run therefore *cannot* read production's credentials — not by convention, but because the identity it holds has no access. A naming scheme inside one shared store depends on every future caller spelling it correctly forever.
 
 **How to apply:**
+
 - Put the chain in one module every entry point imports. Two entry points resolving the same secret two ways is the bug this prevents.
 - Never throw out of the resolver, and never log the resolved value or its length — log only which step answered.
 - Inject the secret-manager invoker as a parameter so the chain is unit-testable without the real secret store: cover each step, the cache, and the both-missing case.

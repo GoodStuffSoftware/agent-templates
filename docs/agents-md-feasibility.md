@@ -125,7 +125,7 @@ The standard covers precisely the part of our plugin that already travels, and e
 
 ## 4. Recommended shape
 
-```
+```text
 AGENTS.md                    # shared, tool-agnostic content — what every vendor should see
 CLAUDE.md                    # one line: @AGENTS.md
 ```
@@ -181,10 +181,10 @@ Either way, the four non-agent Copilot surfaces, Codex and Antigravity never see
 
 ### Then, in order
 
-6. Rename `anthropic/basic-site/CLAUDE.md.template`; swap its 5 internal prose lines.
-7. Update `HYDRATION.md` (8 hits) — the only place the consumer output filename is specified, and it is **prose only; no script enforces it**.
-8. 23 agent-instruction hits across 9 files — prefer filename-agnostic wording; hydrated consumer projects will be mixed for a long time.
-9. 41 doc-prose hits — cosmetic, lowest priority.
+1. Rename `anthropic/basic-site/CLAUDE.md.template`; swap its 5 internal prose lines.
+2. Update `HYDRATION.md` (8 hits) — the only place the consumer output filename is specified, and it is **prose only; no script enforces it**.
+3. 23 agent-instruction hits across 9 files — prefer filename-agnostic wording; hydrated consumer projects will be mixed for a long time.
+4. 41 doc-prose hits — cosmetic, lowest priority.
 
 ### Outside this repo's reach
 

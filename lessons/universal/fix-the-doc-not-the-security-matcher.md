@@ -15,6 +15,7 @@ The incident: onboarding instructions and an approval hook both hardcoded the sa
 **Why:** an approval pattern and a piece of documentation can both be "wrong about the same fact" at the same time, and only one of them fails safe when you widen it. The pressure to edit the matcher comes from it being the thing that visibly misbehaves — the doc's staleness is silent, the hook's rejection is loud. Loud does not mean at-fault.
 
 **How to apply:**
+
 - When a security matcher and a document disagree with observed reality, fix the document first, and ask **separately** — as its own decision, not a side effect of the doc fix — whether the matcher's narrowness is actually a defect.
 - Never widen a matching pattern whose new members you cannot enumerate in advance. If you cannot list what else would now match, you cannot bound what you just approved.
 - Record the rejection, with its reasoning, next to the matcher (a comment, a decision log entry) — an unrecorded "we considered and declined this" is exactly what gets silently undone by the next well-meaning pass ([[record-intentional-absence]]).

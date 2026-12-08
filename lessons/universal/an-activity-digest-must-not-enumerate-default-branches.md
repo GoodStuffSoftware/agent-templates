@@ -13,6 +13,7 @@ A daily activity digest read each repository's default branch to summarize recen
 **Why:** "read the default branch" is a reasonable proxy for "read what happened" only when work always lands there, and forks, feature branches, and draft PRs all violate that assumption structurally. This is the same shape as [[scope-a-broken-finding-to-the-measured-path]] — a measurement that is accurate about the one path it covers and silently wrong about the category — applied to a specific and common instrument: branch enumeration.
 
 **How to apply:**
+
 - Do not enumerate branches to find activity; it does not scale (a host can carry hundreds of branches per repository) and a naive default-branch read is the degenerate case of the same mistake.
 - Prefer the platform's own activity/events feed, queried once per repository: it names the branch, the actor, and the time for every push, so only branches someone actually pushed to are followed, and the result is small regardless of how many stale branches exist.
 - Dedupe by commit sha across branches before summarizing, since the same commit can appear reachable from more than one ref.

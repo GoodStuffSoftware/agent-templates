@@ -15,6 +15,7 @@ The incident: two independent agents sent status reports and announcements to a 
 **Why:** the response text is written from the transport's point of view ("the message is safely stored"), not the recipient's ("someone will read this"). Those are different claims, and only the second one is what the sender actually needs. Silence from a peer is not evidence of a stall on its own — it may mean every message sent to them failed exactly this way, invisibly, because nothing errored.
 
 **How to apply:**
+
 - Treat the FIRST such no-route/undeliverable response as a failed send, not a slow one. Do not retry the same route hoping it resolves itself — check the response's own outcome field, not just whether the call itself succeeded.
 - Switch immediately to a channel that reaches the recipient directly (e.g. a same-host session channel, a different transport entirely) rather than accumulating more messages behind a route with no reader.
 - On the receiving side, drain every durable inbox at session start and at natural turn boundaries — a coordinator that never drains its inbox is unreachable to every sender following the documented path, no matter how well-behaved they are.

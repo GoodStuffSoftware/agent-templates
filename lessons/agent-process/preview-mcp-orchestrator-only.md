@@ -13,6 +13,7 @@ MCP tools that provide browser preview, screenshot, click, and DOM inspection ca
 **Why:** The capability exists in the main session's tool inventory but is not automatically forwarded to spawned teammates. A teammate briefed to "visually verify the rendered page" will produce no output for this step, silently skip it, or report an error — none of which is the intended behavior. This is a silent failure mode that leads to unverified UI changes landing.
 
 **How to apply:**
+
 - Route all visual verification (screenshots, DOM inspection, click-testing) through the orchestrator. The reviewer or builder asks the orchestrator to "screenshot path X and check Y"; the orchestrator runs the tool and reports back.
 - Automated UI assertions (Playwright, Cypress) ARE available to teammates and are the correct tool for reproducible UI verification.
 - Visual spot-checks (non-reproducible, human-judgment calls) go to the orchestrator as explicit requests.

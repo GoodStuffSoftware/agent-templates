@@ -15,6 +15,7 @@ The operator falsified it with one sentence of environmental knowledge: *my acco
 **Why:** repeated observation of an absence, however first-hand, confirms only the observation. The mechanism behind it — *never bootstrapped* versus *structurally impossible* — is a separate claim, and it is the one that determines what you do next. Agents converge on the same inference because they run the same probe; N agents repeating one unverified inference is still one inference, and consensus makes it feel like N.
 
 **How to apply:**
+
 - **Write the observation and the inferred mechanism as two separate sentences.** "No state materialized in {{N}} sessions" is a measurement. "{{ENVIRONMENT}} cannot do this" is a theory. Only the first belongs in a report unless you checked the second ([[scope-a-broken-finding-to-the-measured-path]]).
 - **Before "cannot" enters a durable document, look for the declaration or bootstrap path.** Read the platform's documentation for how the capability is supposed to be enabled, not for confirmation that it is missing. Absence of a bootstrap step is the single most common mechanism behind an absent capability.
 - **Weight the operator's environmental knowledge above agent consensus.** They know which accounts are bound, which hosts are enrolled, and what ran there yesterday — facts no probe surfaces. When their one sentence contradicts your two agents, they are describing the environment and the agents are describing a probe.

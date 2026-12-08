@@ -13,6 +13,7 @@ A dormant agent session was cold-woken by firing a resume trigger bound to its s
 **Why:** resuming restores a session, and a session's tool and plugin surface is fixed at birth. Delivering a turn and restoring agency are different events, and the wake mechanism can only observe the first. So "fired", "delivered", and even "resumed" are all compatible with an agent that cannot do anything you asked.
 
 **How to apply:**
+
 - **Verify a wake by the agent's observed ACTION** — a reply, a registration, a drained inbox, a commit — never by the dispatcher's outcome field. See [[verify-at-destination-prove-the-target]]: the dispatcher is the instrument, the agent's action is the subject.
 - **Content delivery can outlive the reply path.** A message seeded into the wake turn reaches the session's context and gets acted on even when the session has no tools to answer with. Use the wake turn to carry the instructions themselves, and do not infer failure from silence alone.
 - **The rescue for a capability-frozen session is a FRESH session, not another resume.** A second resume reproduces the same snapshot exactly. Spawn new (current capabilities) and drain the durable inbox from the start cursor. Do NOT expect the fresh session to reclaim the durable name by registering — see [[fresh-fire-wake-handle-costs-a-session]] for why that mints a stray identity instead.

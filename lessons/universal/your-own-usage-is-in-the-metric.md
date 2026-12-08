@@ -16,6 +16,7 @@ Two counts from the same product, both wrong in the same way:
 **The kernel: you are inside your own funnel.** Test accounts, staff devices, household members, and internal smoke runs all produce genuine events, and every dashboard counts them. Nothing flags them, because from the instrument's point of view they are indistinguishable from the users you care about.
 
 **How to apply:**
+
 - **State the exclusion coverage whenever you quote a number** — which instrument excludes which actors. "Excluded" on one collector says nothing about a second collector measuring the same funnel.
 - **Before a count drives a decision, list the known internal actors and subtract them by hand** if the instrument cannot. Two of three is not a rounding error.
 - **Ask the operator rather than assuming** when internal attribution is not machine-knowable — a cost-per-acquisition figure that may be contaminated cannot be quoted until that question is answered.

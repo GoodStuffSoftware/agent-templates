@@ -35,7 +35,6 @@ Append a new dated entry at the **top** of the Entries list (newest first), usin
 - **Status:** carried by PR on branch `lessons/fold-2026-10-05` (new lesson plus an amendment of `widening-a-timing-margin-does-not-remove-a-race`, which it contradicts). Remove this entry when that PR merges.
 - **Applied?** `no`
 
-
 Parallel end-to-end suites commonly run every worker against ONE dev server. That server's
 dependency optimizer discovers a not-yet-bundled dependency the first time any spec lazily imports
 it, re-optimizes, and broadcasts a FULL-DOCUMENT RELOAD over its hot-reload socket to every
@@ -71,7 +70,6 @@ could not run at all in that environment - the dev server serves single-page mod
 service-worker bundle is not built, and the run made zero service-worker requests. "It cannot have
 fired" is a far stronger clearance than "we did not see it fire", and it is often available cheaply
 from configuration alone. Look for it before instrumenting.
-
 
 ---
 

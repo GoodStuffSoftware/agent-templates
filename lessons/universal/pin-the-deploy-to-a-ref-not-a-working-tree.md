@@ -15,6 +15,7 @@ The incident: a deploy orchestration tool offered two production targets. The ve
 **Why:** a working-tree build looks identical to a ref-pinned build from the outside — same command shape, same success output — but its input is ambient state (whatever the last person or process left checked out) rather than a value the caller controls. Combined with an unenforced safety flag, the failure mode compounds: neither the caller's intent nor the documented gate is actually load-bearing.
 
 **How to apply:**
+
 - Require a version- or ref-pinned deploy path for anything production-facing, and treat a working-tree build as a development-only mode that never runs against a real target.
 - Never trust that a documented safety flag is enforced just because it is documented — send one request without it, in a safe environment, and observe what actually happens ([[unenforced-absence-invariant]]).
 - Verify the outcome by reading the actually-deployed artifact or version from the live system afterward, never by trusting the response status of the deploy call itself ([[verify-at-destination-prove-the-target]]).

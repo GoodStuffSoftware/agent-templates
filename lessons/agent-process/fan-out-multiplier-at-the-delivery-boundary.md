@@ -15,6 +15,7 @@ Two rounds of the same incident, and the second is the important one. First: a c
 **Why:** The multiplier is one-worker-started-per-recipient. It does not live in the broadcast call — every way of producing that effect costs the same. So a mitigation attached to the highest-level convenience wrapper is not a mitigation; a considerate caller routes around it by being polite. The filter belongs at the delivery boundary all paths cross.
 
 **How to apply:**
+
 - Put the liveness filter on DELIVERY, not on the fan-out wrapper. If a direct send to a stale row must stay deliverable — it usually should, since a human or agent addressing one name on purpose means it — model that as a default-on filter the caller explicitly opts out of, never as an unguarded parallel path.
 - Prefer one broadcast to N addressed sends; and when per-recipient addressing is genuinely needed, filter to rows marked durable/live first. Both halves matter — following only the first is what produced the second incident.
 - Verify the fix from the CONSUMER side: count workers started or messages delivered over the window. The mitigation's own skip counter reads zero both when the harm is absent and when it is arriving via the unfiltered path ([[verify-at-destination-prove-the-target]]).

@@ -15,6 +15,7 @@ The incident: a service put its dashboard and its automation API behind the same
 **Why:** reverse-proxy authentication layers typically resolve the MOST SPECIFIC matching rule for a given path, so a narrow bypass on one path coexists safely with a broad gate on the rest of the hostname — the two rules never actually conflict, they just need to be written at different specificities. The alternative — teaching every machine client to complete an interactive flow — either fails outright in headless contexts, or pushes operators to disable the gate for the WHOLE hostname just to unblock automation, which is a much larger hole than the one path they actually needed open.
 
 **How to apply:**
+
 - Scope the bypass to the exact path prefix the machines call and nothing broader — a prefix that also matches human-facing routes reopens exactly the surface you meant to keep closed.
 - Require a bearer credential on every request behind the bypass. "No interactive auth" must never mean "no auth" — it means a different, machine-appropriate auth.
 - After adding the bypass, verify from an unauthenticated context that the human interface is STILL gated. A too-broad path silently opens it, and that regression will not show up in a test that only exercises the machine client.

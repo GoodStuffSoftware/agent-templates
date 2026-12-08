@@ -15,6 +15,7 @@ Keying instead off DOCUMENT STATE — *holds the grant marker, lacks the sent ma
 **Why:** outcome-based follow-up couples a durable effect to an ephemeral context. The grant is committed to storage; the knowledge that it *just happened* lives in one process for one turn. Any interruption between the two leaves a record that is permanently, invisibly incomplete — and the fast-bail guard that makes the common path cheap is exactly what prevents recovery.
 
 **How to apply:**
+
 - **Express the follow-up as a predicate over durable fields:** `has A and not B`. It is retryable, idempotent, and it back-fills records created before the feature existed — three properties you cannot get from an in-invocation branch.
 - **Write the completion marker as the last step**, so a failure leaves the predicate true and the next event retries. Pair with [[latch-once-only-guards-after-success]] — same ordering rule, durable instead of in-process.
 - **Read both fields off the event image, not with fresh queries**, so the far more common no-op path costs nothing. State-based triggering is only affordable if the negative case is free.

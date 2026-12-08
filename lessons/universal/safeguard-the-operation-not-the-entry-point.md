@@ -17,6 +17,7 @@ Three separate safeguards in one repo were each found, independently, to be bypa
 **Why it evades review:** every one of these passes its own gates — lint clean, tests green, commit lands, HEAD moves, remote sha real. The bypass is invisible because nothing fails; the protection simply isn't present. Consequences ranged from merely slow to able to corrupt production data.
 
 **How to apply:**
+
 - Put the safeguard on the OPERATION, not the entry point. If the risk is "something opens the production database," the check belongs inside the path-resolution function every caller crosses — not in a script someone can route around.
 - When a fix is wired into a wrapper or lifecycle hook, ask explicitly: *what invocation skips this?* Then test that invocation, not just the happy one.
 - **Enumerate every real invocation shape before shipping**: the service, timers, maintenance scripts, self-update, CI, hand-run commands. A guard that blocks a maintenance script has broken operations rather than protected them.

@@ -13,6 +13,7 @@ Before spawning a persistent team (named teammates, a roster, inter-agent comms)
 **Why:** Teams feel "more capable," so sessions over-spawn them — and then most of the extra capability is spent on self-coordination (briefs, status pings, gate messages) rather than on the work. A one-shot subagent with a complete brief covers the common case — single phase, single writer, no cross-talk — at a tenth the cost. The gate forces the question "what about THIS task needs persistence or communication?" before the expensive shape is chosen, and lazy escalation makes a wrong initial guess cheap to correct; the reverse mistake (tearing down a half-used team) is not.
 
 **How to apply:**
+
 - Score all four dimensions at spawn time; the score is the routing, not a vibe check.
 - One phase + one writer + no cross-talk → one-shot subagent with a complete brief ([[write-target-in-initial-brief]]).
 - Multiple phases, genuine worker↔worker communication, or 3+ parallel writers → a team is on the table; name it uniquely per session ([[unique-team-name-per-session]]).

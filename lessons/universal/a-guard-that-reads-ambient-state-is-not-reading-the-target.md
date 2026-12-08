@@ -15,6 +15,7 @@ The incident: a release escape-hatch token was meant to annotate a specific prom
 **Why:** "current X" reads as a reasonable default because in the common case — one worktree, one checkout, one invocation — it happens to coincide with the intended target. The guard is only ever exercised in that common case during development, so the coincidence looks like correctness. The gap only opens once the ambient value and the target diverge, which is exactly the case a guard exists to catch.
 
 **How to apply:**
+
 - Generalize past this one incident: any guard that reads "the current branch," "the current directory," "the current user," or "the latest record" instead of the value it was handed is vulnerable the same way. Audit for the pattern, not just the one occurrence.
 - Pass the target reference explicitly as an argument to every guard. Offer an environment-variable override only as a documented, auditable fallback — never as the only path.
 - Resolve precedence (explicit argument vs. override vs. ambient default) in a single named function, and unit-test the case where the target is NOT the ambient value — that is the case that silently passes otherwise, and it is also the case nobody thinks to write a test for because it never comes up locally.

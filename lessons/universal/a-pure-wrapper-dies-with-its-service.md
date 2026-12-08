@@ -15,6 +15,7 @@ Its source header settled it in one line: *this module holds no logic of its own
 **Why:** an adapter, proxy, SDK shim, or tool registration that holds no logic is not a separate component. It is the service's surface in another protocol, and it has exactly the service's lifetime. It reads as independent because packaging boundaries look like ownership boundaries, and they are not.
 
 **How to apply:**
+
 - **Grep the wrapper for its transport call** — the HTTP client, the RPC stub, the socket — and check whether *every* operation routes through it. If so, it belongs in the same change as the service.
 - **Treat an auto-registering wrapper as HIGHER severity than ordinary dead code, not lower.** Dead code nobody imports is inert. A committed registration that loads in every session actively advertises capabilities to whoever is choosing what to call next, and they discover the truth only at call time. The remedy is deletion plus removing the registration — and, because a stray local registration can reappear, an ignore rule so it is never committed again.
 - **Surface a scope crossing rather than expanding silently.** State the evidence — the header claim, the call-path grep, the auto-registration — and let the requester decide. "Not in the list I was given" is not the same as "out of scope" ([[discovered-staleness-in-scope]]).

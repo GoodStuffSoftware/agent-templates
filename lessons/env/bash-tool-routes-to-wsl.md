@@ -15,6 +15,7 @@ The Bash tool is not bound to one shell on Windows — it is whatever shell the 
 Case 2 (harness native on Windows, measured 2026-09 after a machine migration) — the Bash tool is Git Bash, not WSL. Measured on that box: Git Bash ran routine git/grep/file glue calls roughly 2.5x faster than the equivalent PowerShell 5.1 invocation, at roughly 1/8 the resident memory, and the WSL VM never woke for any Bash call across the measurement window. Carrying case 1's rule ("avoid Bash on Windows") forward onto this box would have thrown away the faster, cheaper path for no reason — the two cases need opposite guidance.
 
 **How to apply:**
+
 - Before writing any rule about "the Bash tool on Windows," prove which shell the tool actually spawns on this machine — `uname -s` from inside a Bash call, the spawned executable's path, and its parent process. Don't inherit a rule written for a different box.
 - Re-measure after any machine migration or harness reinstall — the harness's own placement (native vs. inside WSL) is what decides this, and that placement can change silently.
 - For file operations (read, search, find, edit), prefer the dedicated tools over shell commands regardless of which shell is behind Bash.

@@ -15,6 +15,7 @@ The incident: a fix to a recurring local-environment problem was implemented by 
 **Why:** "gitignore the generated file" is the correct and obvious call, and it gets made once, early, and never revisited. Nobody separately asks "and where does the generator live?" because the generator doesn't look like config — it looks like a script, and scripts feel like they belong wherever the author happens to keep them. The two questions get conflated into one answer, and the answer that's right for the output is wrong for the source.
 
 **How to apply:**
+
 - Track the generator (template, seed script, scaffolding) in the repository; gitignore only the per-checkout output it produces.
 - Resolve machine-specific values at RUNTIME inside the generator (env lookups, host detection) rather than baking a specific machine's values into a tracked template — a tracked template with one machine's values hardcoded is not actually generic.
 - Keep a fallback path for checkouts created before the generator existed or changed — a missing or stale generated file should regenerate on next use, not fail silently forever ([[fail-open-fallback-expires-with-the-flag]] for the shape of that fallback's own expiry).

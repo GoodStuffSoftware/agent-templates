@@ -15,6 +15,7 @@ The incident: an agent was granted push access scoped to a branch-name prefix, o
 **Why:** the mental model "push access is scoped to a branch pattern" quietly substitutes for "push access is scoped to a set of files or effects." A workflow file is just another file in the branch, and CI does not distinguish "code the agent wrote" from "code that reads secrets" — both execute with the same job-level credentials.
 
 **How to apply:**
+
 - Put privileged credentials in a deployment **environment** restricted to the default branch (or another protected ref), never in repository-wide secrets that any workflow run can see.
 - Trigger the privileged job by schedule or from a run on the default branch, never directly from the branch the automated agent can push to.
 - When threat-modelling an automated contributor, treat "can push any branch" as equivalent to "can read every repository-wide secret" — because it is, the moment that branch can trigger a workflow.

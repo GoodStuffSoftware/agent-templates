@@ -15,6 +15,7 @@ The incident: a security fix hardened an outbound fetch with a `redirect` option
 **Why:** mutation testing proves the tests pin the code; it says nothing about whether the code is valid on the runtime that will actually execute it. A mock replaces the one thing a cross-runtime compatibility bug lives in — the real implementation's validation of its own inputs — so the more thoroughly a dependency is mocked, the less a passing suite says about runtime compatibility.
 
 **How to apply:**
+
 - For any runtime-sensitive options object (fetch init, a platform API call, anything with an enum-like value one runtime validates differently from another), export a small builder function so it can be constructed and exercised in isolation.
 - Add ONE test that runs inside the REAL target runtime's own binary (its own `test`/`run` command, launched from the normal test script) and constructs the real object against the real runtime — not a mock of it. Prove the test is load-bearing by mutating the value back and watching it fail.
 - Keep that runtime-native test in the default test command so it runs in CI and at the deploy gate, not as an optional extra.

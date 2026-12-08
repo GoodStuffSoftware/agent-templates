@@ -17,6 +17,7 @@ The incident: a doctrine file instructed, verbatim, that every subagent brief mu
 **Why this is worth a rule rather than a shrug** is the shape of the failure. A bad address raises nothing the orchestrator can see. The worker believes it delivered; the orchestrator receives nothing; and "nothing received" is the same signal as "still working." So the error does not present as an error — it presents as patience. Any doctrine that tells a lead to wait on a report is, in this state, telling it to wait forever.
 
 **How to apply:**
+
 1. **Resolve before briefing.** Read the spawn tool's description once at session start and use the address it implies for every brief that session.
 2. **Write self-healing briefs when unsure.** "Report to the orchestrator — address it to {{MAIN_ENDPOINT}}; if that does not resolve, use {{ORCHESTRATOR_NAME}}." Costs one clause, removes the whole failure class.
 3. Generalises past addressing: **whenever a template embeds an identifier that is resolved at runtime — an address, a branch, a port, a path, a channel — either resolve it at the point of use or make the instruction degrade gracefully.** Prefer the failure that is loud over the one that looks like waiting.

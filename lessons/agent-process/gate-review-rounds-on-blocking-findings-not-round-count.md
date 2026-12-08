@@ -15,6 +15,7 @@ The incident: an audit of multi-agent review loops found churn driven by exactly
 **Why:** a round count measures elapsed effort, not remaining risk. The signal that actually distinguishes "still finding real problems" from "just cycling" is available for free in the previous round's own verdict — whether it named anything blocking — and in the shape of the diff between rounds.
 
 **How to apply:**
+
 - Gate a new review round on whether the PREVIOUS verdict had any blocking findings. No blocking findings → the review is done, regardless of how few rounds ran. Blocking findings still open → another round is warranted, regardless of how many rounds already ran.
 - Treat a comment-only or cosmetic diff between rounds, or a writer messaging its reviewer directly to reopen a review the reviewer had already closed, as the churn signal to stop on — not as grounds for another round.
 - When a real, unsolved problem survives an honest round, escalate UP a tier (model first, then effort) rather than running another round at the same tier with the same brief; route that escalation through any fan-out/premium cap that governs tier changes rather than around it.

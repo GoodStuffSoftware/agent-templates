@@ -19,6 +19,7 @@ There is a second face to the same emptiness, and it is worse than a wasted afte
 Cross-team corollary, same emptiness: neither session could have solved this alone — one held the prompt's firing logic, the other had traced the leaderboard cap while fixing unrelated copy. The tell that it was worth crossing the team boundary was a shared number that neither team's own mental model explained.
 
 **How to apply:**
+
 - Before chasing an actor for an anomalous rate, compute what fraction of the current data would satisfy the firing condition. If it is close to 100%, the condition is not selective — the "anomaly" is normal operation.
 - List every threshold, cap, quota, or window a firing condition depends on, and check each one against the real current population, not the population it was designed for.
 - Separate "the condition is met" from "the claim is meaningful" — a technically-true statement built on an unmet precondition (a list below the size it claims to rank against) is a defect even when no code path is wrong.

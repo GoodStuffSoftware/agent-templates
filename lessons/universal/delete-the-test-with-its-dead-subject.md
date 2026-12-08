@@ -15,6 +15,7 @@ The actual answer was that the subsystem the test guarded had been retired month
 **Why:** the triage reflex for a load-only flake is to widen the budget, stub the slow dependency, or retry — all of which assume the guard is worth keeping. Nothing in a failure message tells you whether the guarded code is still reachable, so the question never gets asked, and a dead test survives indefinitely because each individual fix is small.
 
 **How to apply:**
+
 - **Ask first: is the code this test guards still reachable, still shipped, still run by anyone?** Before any timeout, mock, or retry.
 - **Delete the test WITH the code it tests.** The two half-measures both do damage in opposite directions: raising the timeout alone leaves a test that costs wall-clock on every push forever and asserts nothing about observable behaviour; deleting the test alone is worse — it silently drops coverage while leaving the code in the tree, so the next reader assumes the code is live and untested.
 - **Establish "dead" by evidence, never by reputation:** nothing listening on its port, endpoints returning 404, no process-supervisor entry, no caller in the import graph. "I think that was replaced" is not evidence.

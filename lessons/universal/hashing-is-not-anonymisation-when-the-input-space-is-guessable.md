@@ -13,6 +13,7 @@ A staging access gate admitted testers by matching SHA-256 hashes of their email
 **A readable list of hashed identifiers leaks membership whenever the identifier space is guessable.** Emails, usernames, phone numbers, employee IDs and customer numbers all are. Anyone who can read the list can hash a candidate and look for the digest, which answers "is this specific person on the list?" — usually the exact question the list was meant to keep private. Enumerating the whole list is harder, but confirming a guess is the attack that matters and it is cheap.
 
 Three proposed fixes that do not work:
+
 - **Requiring authentication to read the list** narrows the audience, but every reader downloads the whole list and can test any candidate offline, indefinitely, after one read.
 - **A salt that ships with the list** (client-side verification needs the client to have it) raises cost per guess, not the property.
 - **Slow hashes** (bcrypt/scrypt/argon2) price out bulk enumeration but not confirming one address already suspected.

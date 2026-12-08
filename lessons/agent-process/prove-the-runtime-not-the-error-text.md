@@ -15,6 +15,7 @@ Measured cost on the new machine: the mandated shell was roughly 2.5x slower per
 **The kernel: a negative result proves the absence of the thing you looked for, never the identity of what you looked in.** Two different runtimes can emit byte-identical error text.
 
 **How to apply:**
+
 - Before a rule says "tool {{TOOL}} runs in {{RUNTIME_A}}", prove it with evidence that DISTINGUISHES A from B: the platform identifier reported from inside the shell, the process's parent chain as the host OS sees it, or the executable path the host actually spawned. "Command not found" and "no such file" distinguish nothing.
 - **Stamp every environment-dependent rule with where and when it was measured** ("measured {{DATE}} on {{MACHINE}}"). After a machine migration, harness upgrade, or OS reinstall, the stamp is stale and the rule is a hypothesis again.
 - A one-line probe at session start is cheaper than four months of the wrong tool — and far cheaper than a guard hook enforcing a premise nobody has re-checked.

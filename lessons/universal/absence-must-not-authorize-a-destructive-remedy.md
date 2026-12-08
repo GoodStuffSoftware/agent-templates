@@ -19,6 +19,7 @@ Second: the destructive branch must fire only when the server **recognises** the
 **Why:** an unrecognised refusal carries no information about the target at all. Treating "someone failed to authenticate as you" as evidence about you turns your own recovery path into an attack surface — the remedy becomes reachable by anyone who can name you, not just by you.
 
 **How to apply:**
+
 - Separate the states DETECTED / SUSPECTED / UNKNOWN in code, and let only DETECTED reach a destructive branch.
 - Name, in the code and in the log line, which party's action produced the authorizing signal — a refusal the server attributes to the target is a different fact than a refusal the server cannot attribute to anyone.
 - Prefer reporting to an operator over self-healing whenever the remedy is irreversible; require two independent negative signals before even raising the suspicion, not one.

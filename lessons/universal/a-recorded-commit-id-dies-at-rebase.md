@@ -13,6 +13,7 @@ A board audit checked whether three finished work items had shipped by asking wh
 **The failure is silent and confident, which is the worst combination.** An audit that trusts the ancestry check will "discover" that shipped features never landed, and may reopen or re-implement them.
 
 **How to verify instead, in descending order of reliability:**
+
 1. **The branch TIP on the remote** — resolve the branch by name, then test ancestry on that.
 2. **The commit SUBJECT** — a rebase preserves the message, so grepping the integration branch's log for the subject finds the landed copy.
 3. **The merge commit**, which names the source branch.

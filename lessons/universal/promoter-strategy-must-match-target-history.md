@@ -19,9 +19,10 @@ Three things the automation did not do, observed across one release:
 **Why:** the automation's contract is "run the gate and move the ref", which is a smaller thing than "perform our release process". Both gaps are silent in opposite ways — the strategy mismatch is loud but misdiagnosed, and the missing side effect is completely quiet, because everything the tool promised did happen.
 
 **How to apply:**
+
 - Know your target branch's **history model** (merge commits versus linear) and confirm the promoter's strategy matches it. If it does not, do the merge locally and push the resulting ref; the automation is then only worth using for branches whose shape it fits.
 - Read a promoter's conflict error as a **strategy** question first. A rename/delete/binary conflict that appears before any test ran is about replay, not about your diff.
-- **Rebase a lagging source branch onto the target's tip yourself**, back it up first, and re-run — a descendant goes straight into the gate ([[push-rebased-branch-before-gates]] where a project has such a rule).
+- **Rebase a lagging source branch onto the target's tip yourself**, back it up first, and re-run — a descendant goes straight into the gate (`push-rebased-branch-before-gates` where a project has such a rule).
 - Enumerate every **side effect your process expects but the tool does not perform** — release markers, tags, changelog promotion, notifications — and either automate them or put them in the runbook. Verify at the destination, never from the tool's success ([[verify-at-destination-prove-the-target]], [[green-means-not-broken]]).
 - Before any destructive git against a pushed ref (the force-with-lease in step 2), create **and push** a dated backup ref and confirm the push landed. That is one command and it is the difference between a recoverable and an unrecoverable mistake.
 

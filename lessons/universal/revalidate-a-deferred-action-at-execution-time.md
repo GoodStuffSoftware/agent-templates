@@ -13,11 +13,13 @@ A prompt was earned when a player met a condition, queued, and shown at the next
 **Any action separated in time from the condition that authorized it must re-check that condition at the moment it acts.** The queue records that the action *became* appropriate; it cannot record that it still is.
 
 **Where the gap opens:**
+
 - A notification earned on one event and displayed on the next session start.
 - A follow-up job enqueued from a request whose subject may since have been deleted, upgraded, or unsubscribed.
 - A grant approved by a check whose inputs keep moving.
 
 **How to apply:**
+
 - Store the *reason* alongside the queued action — the predicate, not just a boolean — so it can be re-evaluated rather than re-derived by guesswork.
 - Re-evaluate at render or execution time and drop silently when the reason no longer holds. Dropping is cheap; a wrong prompt costs trust.
 - Where the deferred action fires from durable state rather than from the invocation that created it, the same rule applies at the read ([[trigger-follow-up-work-off-durable-state]]).

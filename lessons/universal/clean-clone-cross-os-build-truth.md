@@ -20,6 +20,7 @@ Both are invisible for exactly as long as nobody clones. Neither is caught by te
 **Why:** Incremental in-place builds carry accumulated state that substitutes for correctness: the scaffold is already right because a previous run wrote it, the script is already executable because the checkout that created it said so. The defect is in what the repo *fails to record*, and only a build with no accumulated state can observe an absence. The failure also lands at the worst moment — on the deploy path, on a host nobody was watching, in a step that had been green for months.
 
 **How to apply:**
+
 - Treat "the working tree is dirty after a build" as a defect, never as noise. It means a committed generated artifact no longer matches its source manifest — regenerate and commit it, and keep the clean-tree gate that surfaced it.
 - Set the executable bit explicitly in the index for every wrapper/entry script (`git update-index --chmod=+x {{SCRIPT_PATH}}`), and check it after any script is added from a filesystem that ignores modes.
 - Run at least one build from a fresh clone on the target OS, on a schedule or in CI. In-place incremental builds never exercise this path, so it has to be someone's explicit job.

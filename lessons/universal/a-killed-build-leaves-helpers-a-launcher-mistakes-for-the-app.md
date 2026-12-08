@@ -15,6 +15,7 @@ The incident: killing a build wrapper mid-compile left compiler helper processes
 **Why:** a process-tree presence check assumes a process family starts and stops as a unit. Build tooling frequently does not: helper processes are spawned for the DURATION of a build step, not tied to the parent's lifetime, and a hard kill of the parent has no way to cascade to them.
 
 **How to apply:**
+
 - Prefer the build tool's own "no daemon reuse" / "no persistent worker" switch when running under automation that may kill the build mid-flight, so there is no long-lived helper to orphan in the first place.
 - After a build is stopped abnormally, sweep for helper processes whose recorded parent process no longer exists, and terminate them before the next launch attempt.
 - Do this at both ends — right after a build is killed, and again at the next launch/startup — since a helper can also be orphaned by something other than the launcher's own kill.

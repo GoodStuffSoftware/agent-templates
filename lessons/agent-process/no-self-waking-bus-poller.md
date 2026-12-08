@@ -18,6 +18,7 @@ The correct shape has two halves, and neither of them is a model paying to wait:
 **Why:** Polling trades tokens for latency at a terrible rate, and the trade is invisible — nothing fails, usage just climbs. The instinct to "check periodically so I don't miss anything" is answered better by durability (you cannot miss anything) than by frequency. Once delivery is event-driven, a lower-frequency check buys nothing and a higher-frequency one only buys empty turns.
 
 **How to apply:**
+
 - Treat any self-scheduled wake whose purpose is "see if there is a message" as a defect. Wakeups are for external state a daemon genuinely cannot watch for you — and even then, size the interval to how fast that state actually changes, not to how eager you are.
 - Make the inbox durable and idempotent server-side, and drain it at turn boundaries rather than on a schedule ([[idempotent-gates-crossed-messages]] — messages and gates cross in flight, so a drain must tolerate re-delivery).
 - Run exactly one token-free watcher process for the whole environment, supervised by a `{{PROCESS_MANAGER}}`, and keep it model-free by construction — it routes and wakes, it never decides.

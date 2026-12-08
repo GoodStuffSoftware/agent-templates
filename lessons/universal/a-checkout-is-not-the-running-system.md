@@ -16,6 +16,7 @@ A local checkout answers "what does this tree contain", which is a different que
 **Why:** a checkout is the most available evidence and it looks authoritative — it is real code, on disk, in the right repository. Nothing about reading it announces that it is behind, and the two failure directions are symmetric: a stale tree makes a shipped thing look absent, and an unmerged branch makes an absent thing look shipped. Both then propagate, because the wrong claim gets written down where the next session trusts it.
 
 **How to apply:**
+
 - **Fetch before treating any local file as ground truth about a deployed system**, and read the file at the deployed ref (`git show origin/{{DEPLOY_BRANCH}}:{{PATH}}`), not at your working tree.
 - **Prefer querying the live system** over reading any checkout: hit the endpoint, read the store, list what the platform reports. A file says what could run; the system says what does.
 - State the ref you read in the finding itself. "Absent on `origin/{{DEPLOY_BRANCH}}` as of {{DATE}}" is checkable; "not in the repo" is not.

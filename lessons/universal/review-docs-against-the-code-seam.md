@@ -18,6 +18,7 @@ Both sentences read as obviously correct. Neither survived contact with the func
 **Why:** a docs-only diff invites a docs-only review, and prose has no type checker. A sentence about a branch is a claim about control flow written in a medium where nothing can contradict it — which makes it the cheapest place for a wrong branch to live and the last place anyone looks. The cost is asymmetric: a wrong sentence in an operational procedure reproduces, verbatim and repeatedly, the exact failure the document exists to prevent.
 
 **How to apply:**
+
 - **For every operational claim in the doc, find the code that implements it.** Grep the function, the classifier, the response builder. "This probe verifies X", "on success the call returns Y", "if it fails, retry" — each is a falsifiable claim with a specific implementation, and checking it is minutes.
 - **Check the actual branch ORDER, not just that the branch exists.** Docs paraphrase; paraphrase loses ordering, and ordering is usually where the exception lives.
 - **Suspect every `ok: true`-with-a-refusal-field shape.** APIs that report transport success alongside a semantic refusal are reliably paraphrased as plain success, and every consumer written from the paraphrase inherits the bug ([[assert-the-resolved-value-not-the-declaration]]).

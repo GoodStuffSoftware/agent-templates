@@ -15,6 +15,7 @@ The incident: a client-side error queue only flushed once a user identifier was 
 **Why:** this is a precondition mismatch, not a bug in the usual sense. The general recording path was built assuming the subject it describes already exists, and the failure class that matters most is precisely the one where that assumption is false. The same shape recurs anywhere a recorder needs the thing it is trying to observe: a crash reporter that needs the process alive to ship its report, a network-status beacon that ships its finding over the network, an audit log written by the component being audited.
 
 **How to apply:**
+
 - For every failure class, trace the recording path and ask which of its own preconditions the failure itself destroys. If the answer is "the one this class breaks," the general path is structurally blind to it.
 - Give the blind population its own ingestion path — an unauthenticated or guest channel, an explicit fatal-flush flag at the call sites that can fire pre-identity — rather than assuming the general path eventually covers it.
 - Treat such a flag as load-bearing once added, and document the revert trap beside it ([[record-intentional-absence]]): removing it looks like harmless noise reduction to a later reviewer, and silently returns the population to zero while every existing test still passes, because no test exercised the pre-identity path either.

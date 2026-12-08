@@ -2,7 +2,7 @@
 
 **Principle:** the library is the source of truth. A project is an *instantiation* of a template:
 
-```
+```text
 project = template + placeholder values
 ```
 
@@ -42,7 +42,7 @@ This doc covers the DOWN-flow (library → project). For the UP-flow (project �
 
 6. **Compose the project's "Lessons in effect" section** from the library, using the profile you just recorded:
 
-   ```
+   ```bash
    node scripts/compose.mjs --profile <project>/.claude/.template.lock
    ```
 
@@ -101,7 +101,7 @@ When the library improves a template you've hydrated, re-hydrate to inherit the 
 
 1. **Check the fan-out signal first** — before doing any merge work, ask the library whether anything new even applies to you:
 
-   ```
+   ```bash
    node scripts/compose.mjs --profile <project>/.claude/.template.lock --since <your-recorded-libraryCommit>
    ```
 
@@ -115,7 +115,7 @@ When the library improves a template you've hydrated, re-hydrate to inherit the 
    - Where you edited a templated line, you get a normal merge conflict to resolve by hand.
 6. **Re-compose the "Lessons in effect" section** and paste the refreshed output into the project's `CLAUDE.md`:
 
-   ```
+   ```bash
    node scripts/compose.mjs --profile <project>/.claude/.template.lock
    ```
 

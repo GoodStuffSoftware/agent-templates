@@ -15,6 +15,7 @@ The correction that bought this: *"Did you check to see if we have it anywhere f
 **Why:** generating is the visible, obviously-productive move, and searching feels like a detour. The economics are the reverse: the search is seconds, the export is minutes plus a duplicate the user did not want. And a download or export is usually a **permission-gated** action — finding the existing file skips the ask entirely.
 
 **How to apply:**
+
 - Make the search the **first action** of any "get me the asset" task: the user's downloads directory (filtered by extension, sorted by modification time), the shared drive folder for that asset class, and the repository itself (public assets, docs, marketing directories).
 - **Report what you found before producing anything new** — name, date, size — and say which variant you propose to use. Let the user reject a stale one rather than pre-emptively rebuilding.
 - Only export when the search comes back empty or the existing variants genuinely do not fit, and say which requirement they failed.

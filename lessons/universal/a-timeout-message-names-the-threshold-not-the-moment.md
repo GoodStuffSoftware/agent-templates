@@ -15,6 +15,7 @@ The incident: a test runner's timeout message read "timed out in 5000ms". Two in
 **Why:** a timeout message reads like a stopwatch reading, so it gets treated as one. It is closer to a configuration echo: the runner is reporting what it WOULD have allowed, decorated with the word "timed out" that makes it look like a measurement of what happened.
 
 **How to apply:**
+
 - Treat a reported timeout duration as the configured threshold, not as elapsed wall-clock time, unless the runner's own source confirms it measures and reports the actual duration.
 - When a timeout is implicated in a diagnosis, independently measure how long the blocking call actually takes (wrap it, log entry/exit timestamps, or run it standalone) before using the reported figure as evidence of magnitude.
 - This matters most for a runner built on a language/runtime whose blocking calls cannot be preempted — the gap between "configured limit" and "actual duration" is exactly the overrun the runner was powerless to observe or interrupt.

@@ -13,5 +13,6 @@ The Nuxt (and underlying Vite) dev server does not fail when its default port is
 **Why:** Two dev servers, a stale wedged process, or a previous run that didn't release its port all push the new server to a higher port. Code or scripts that hardcode `:3000`, and humans who assume it, end up pointing at the wrong process — or at nothing.
 
 **How to apply:**
+
 - Read the actual bound port from the server's printed "Local:" URL every time; don't hardcode it.
 - This is the stack-specific instance of the general agent-process rules [[verify-actual-bound-url]] and [[diagnose-the-right-process]] — the same fallback behavior is why those rules exist.

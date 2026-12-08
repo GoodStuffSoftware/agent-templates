@@ -17,6 +17,7 @@ Two incidents, one shape.
 **Why:** a gate that cannot run here has only three outcomes, and two of them are damage. Retrying spends time on a fixed constraint. Bypassing removes the check. Only relocating preserves it — and relocating is the option nobody takes, because the local gate is the one in the muscle memory and the remote one requires knowing it exists.
 
 **How to apply:**
+
 - **Distinguish "failed" from "cannot run here" on the first failure, not the third.** A missing runtime, an unsupported filesystem semantic, or insufficient memory is an environment verdict; treat it as [[did-not-run-is-a-third-outcome]] and stop retrying immediately.
 - **Name the ENFORCING gate explicitly, in writing, wherever the local one is relaxed.** "Locally we run lint plus the subset; the full suite is enforced by {{REMOTE_GATE}} and is never bypassed" is a policy. "We skip it locally" is a hole. Record it in the decision log with how to reverse it.
 - **Relaxing a local gate is only legitimate when the enforcing gate is provably still in the path.** Verify that, once, before writing the policy — not by assuming the pipeline covers it.

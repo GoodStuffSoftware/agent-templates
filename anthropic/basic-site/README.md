@@ -10,7 +10,7 @@ _Battle-tested on real-world Claude Code agent teams, then genericized into a re
 
 ## What's in the kit
 
-```
+```text
 basic-site/
   README.md              ← this file
   CLAUDE.md.template     ← trimmed project-CLAUDE skeleton (find-replace the placeholders)
@@ -27,6 +27,7 @@ basic-site/
 explore → build (1–3 files) → review → preview. The orchestrator (main session) does the planning and multi-file coordination itself.
 
 **Optional add-ons:**
+
 - `site-architect` — add when changes routinely span 4+ files or introduce new abstractions, and you want a dedicated planner + deploy owner.
 - `site-debugger` — add when you start hitting recurring non-trivial bugs (build / static-render / hydration / server-function failures).
 

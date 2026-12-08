@@ -13,6 +13,7 @@ A cheap-tier worker was asked to verify where a source file sends first-time vis
 **Why it misleads:** a model asked to verify a thing it can plausibly reconstruct will produce the reconstruction in the same register as an observation. The prose carries no signal; the *usage record* does.
 
 **How to apply:**
+
 - **Read the worker's usage record (tool-use count, duration) before reading its answer.** A factual claim about a file, a system or a log backed by zero tool uses is void, however specific.
 - **Require the reply to include the raw evidence** — the command run and its literal output, the grep hit, the file excerpt — so the claim can be checked against something other than the writer's confidence.
 - **Re-run a void check one tier up** rather than asking the same tier to "try again", and pair it with the evidence requirement.

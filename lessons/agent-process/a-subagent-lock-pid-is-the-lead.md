@@ -11,6 +11,7 @@ corroborated: 1
 A worktree created for a subagent can be locked with a reason like "agent {{ID}} (pid {{N}})". That pid is the session's own agent-CLI process (a child of the desktop host), not the worker's: subagents run in-process, so the pid stays alive after the worker ends and the worktree looks in use for ever.
 
 **How to apply:**
+
 - Before unlocking, confirm the pid is in your own shell's parent-process chain.
 - Then `git worktree unlock` and `git worktree remove`, without `--force`.
 - Never stop that pid: it is the lead.

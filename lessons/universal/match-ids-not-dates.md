@@ -19,6 +19,7 @@ A single pass of matching identifiers gave the exact answer with no inference at
 **Why:** "created", "started", "last modified", "last seen", "completed" are different quantities. Their magnitudes are comparable; the events behind them may not be. Any claim that requires two dates to refer to the same event is resting on an assumption nothing in the data supports.
 
 **How to apply:**
+
 - Before comparing two dates, establish they measure the same event. If they don't, the comparison is not a weaker answer — it is a different question.
 - **If a claim NEEDS two dates to refer to the same event, that is the signal to stop and match ids instead.** Identifier matching is usually cheap, always exact, and ends the argument.
 - **A lower bound the truth sits below is worse than a plain wrong number.** A bound invites being leaned on, and being wrong in the conservative-sounding direction is what makes it dangerous. State the raw measurement unless the derivation is airtight.
