@@ -184,9 +184,9 @@ export const REGISTRY = [
   // Safety: 9 watches once failed silently for 13 hours; the benefit is failed watches surfaced and later relisted connected.
   { id: 'artifact_watch', class: S, options: ['artifact_watch_alerts'], hooks: ['artifact-watch.mjs', 'artifact-watch-start.mjs'], guards: [], cost: 'inject', saving: null,
     benefit: src('failed artifact watches surfaced and later repaired', 'telemetry/artifact-watch.jsonl', 'artifact_watch_repaired') },
-  // The npm library watch (scout detector). Cost is approximate: scout report lines carrying the [oss-watch] marker. Benefit: flags the
+  // The npm library watch (scout detector). Injects nothing (scout-surface hides the kind), so cost is none. Benefit: flags the
   // operator acted on (ack adopt or evaluate). No hook script of its own: the scout runs it.
-  { id: 'oss_watch', class: T, options: ['oss_watch'], hooks: [], guards: [], cost: 'inject', saving: null,
+  { id: 'oss_watch', class: S, options: ['oss_watch'], hooks: [], guards: [], cost: 'none', saving: null,
     benefit: src('library flags the operator adopted or chose to evaluate', 'telemetry/oss-watch.jsonl', 'oss_watch_adopted') },
   { id: 'mcp_failure', class: T, options: ['mcp_failure*'], hooks: ['mcp-failure.mjs'], guards: [], cost: 'inject', saving: none('reconnect detours avoided'), benefit: null, proposed: 'deprecate' },
   { id: 'project_tier', class: T, options: [], hooks: ['project-tier.mjs'], guards: [], cost: 'inject',

@@ -15,24 +15,27 @@
     "@colbymchenry/codegraph",
     "sdl-mcp",
     "codebase-memory-mcp",
-    "@zilliz/claude-context-mcp"
+    "@zilliz/claude-context-mcp",
+    "@zilliz/claude-context-core",
+    "ccusage"
   ],
   "queries": [
-    "code index coding agent",
-    "code graph coding agent",
-    "mcp code search",
-    "context optimization llm coding agent",
-    "token optimization llm coding agent",
-    "prompt caching",
-    "agent memory",
-    "claude code plugin hooks"
+    "keywords:code-index",
+    "keywords:mcp keywords:code-search",
+    "keywords:token-optimization",
+    "keywords:prompt-caching",
+    "keywords:claude-code keywords:hooks",
+    "keywords:agent-memory"
   ],
   "thresholds": {
-    "minWeeklyDownloads": 150,
+    "minWeeklyDownloads": 50,
+    "maxWeeklyDownloads": 1000000,
     "maxAgeDays": 180,
     "minQueryMatch": 0.75,
     "searchSize": 20,
-    "maxNewPerRun": 10,
-    "maxFlagLines": 5
+    "maxNewPerRun": 3,
+    "firstRunMaxNew": 5,
+    "maxFlagLines": 5,
+    "excludeScopes": ["@modelcontextprotocol", "@codemirror", "@types"]
   }
 }

@@ -1,0 +1,749 @@
+{
+ "total": 381,
+ "objects": [
+  {
+   "package": {
+    "name": "graph-indexer",
+    "version": "3.2.1",
+    "description": "Live code graph and search for AI coding agents over MCP: tree-sitter (WASM) symbols, scope/import/type-aware references, call graphs, change impact and hybrid ",
+    "keywords": [
+     "mcp",
+     "model-context-protocol",
+     "code-search",
+     "call-graph",
+     "tree-sitter",
+     "code-intelligence",
+     "ai-agents",
+     "claude-code",
+     "find-references",
+     "impact-analysis"
+    ],
+    "date": "2026-12-07T13:32:50.525Z",
+    "links": {
+     "repository": "git+https://github.com/MaquinaTech/graph-indexer.git"
+    }
+   },
+   "downloads": {
+    "monthly": 42880,
+    "weekly": 12504
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "github-repos-manager-mcp",
+    "version": "1.2.2",
+    "description": "Model Context Protocol (MCP) server that enables your MCP client (e.g., Claude Desktop, Cline, Roo Code, Cursor, Windsurf, etc.) to interact with GitHub reposit",
+    "keywords": [
+     "mcp",
+     "github",
+     "claude",
+     "cli",
+     "model-context-protocol",
+     "github-repos",
+     "github-issues",
+     "github-pull-requests",
+     "github-api",
+     "cursor",
+     "roocode",
+     "cline",
+     "windsurf",
+     "github-automation",
+     "repository-management",
+     "issue-tracking",
+     "pull-request-management",
+     "branch-management",
+     "commit-management",
+     "github-webhooks",
+     "github-actions",
+     "deploy-keys",
+     "repository-security",
+     "file-management",
+     "image-upload",
+     "collaboration",
+     "github-search",
+     "organization-management",
+     "team-management",
+     "repository-analytics",
+     "code-review",
+     "workflow-automation",
+     "git-integration",
+     "token-based-auth",
+     "no-docker",
+     "direct-api",
+     "rate-limiting",
+     "batch-operations",
+     "repository-topics",
+     "stargazers",
+     "watchers",
+     "forks",
+     "milestones",
+     "labels",
+     "assignees",
+     "comments",
+     "github-secrets",
+     "repository-statistics",
+     "traffic-analytics",
+     "programming-languages",
+     "repository-topics",
+     "code-search",
+     "user-search",
+     "github-integration",
+     "developer-tools",
+     "productivity",
+     "project-management"
+    ],
+    "date": "2025-06-03T16:36:14.056Z",
+    "links": {}
+   },
+   "downloads": {
+    "monthly": 11818,
+    "weekly": 2672
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "octocode-mcp",
+    "version": "19.1.0",
+    "description": "Model Context Protocol (MCP) server for advanced GitHub repository analysis and code discovery. Provides AI assistants with powerful tools to search, analyze, a",
+    "keywords": [
+     "ai-tools",
+     "anthropic",
+     "claude",
+     "cli-tool",
+     "code-analysis",
+     "code-discovery",
+     "code-search",
+     "codebase-exploration",
+     "developer-tools",
+     "github",
+     "github-api",
+     "github-search",
+     "mcp",
+     "model-context-protocol",
+     "nodejs",
+     "openai",
+     "repository-analysis",
+     "semantic-search",
+     "typescript"
+    ],
+    "date": "2026-09-06T14:42:13.915Z",
+    "links": {
+     "repository": "git+https://github.com/bgauryy/octocode.git"
+    }
+   },
+   "downloads": {
+    "monthly": 15378,
+    "weekly": 1793
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "@theglitchking/semantic-memory",
+    "version": "1.32.0",
+    "description": "Unified memory-layer plugin for Claude Code. One MCP server, multiple typed corpora (vault, code, plans, docs, research, project-map), unified cross-corpus know",
+    "keywords": [
+     "mcp",
+     "model-context-protocol",
+     "memory-layer",
+     "semantic-search",
+     "knowledge-graph",
+     "multi-corpus",
+     "markdown",
+     "obsidian",
+     "vector-search",
+     "embeddings",
+     "wikilinks",
+     "claude",
+     "llm",
+     "ai",
+     "notes",
+     "vault",
+     "code-search",
+     "drift-detection",
+     "translation"
+    ],
+    "date": "2026-11-15T07:21:04.398Z",
+    "links": {}
+   },
+   "downloads": {
+    "monthly": 8844,
+    "weekly": 625
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "@iwsdk/reference",
+    "version": "1.2.0",
+    "description": "Reference CLI/MCP server for searching IWSDK source, examples, guides and dependency types, with the corpus bundled in the package",
+    "keywords": [
+     "mcp",
+     "model-context-protocol",
+     "iwsdk",
+     "immersive-web-sdk",
+     "webxr",
+     "code-search"
+    ],
+    "date": "2026-12-01T23:59:11.280Z",
+    "links": {
+     "repository": "git+https://github.com/facebook/immersive-web-sdk.git"
+    }
+   },
+   "downloads": {
+    "monthly": 11417,
+    "weekly": 2444
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "@regsorm/code-index-mcp",
+    "version": "1.19.12",
+    "description": "Rust code index MCP server (BSL/1C-aware). Static binary auto-downloaded for your OS. Tree-sitter AST, federation, sub-ms search.",
+    "keywords": [
+     "mcp",
+     "model-context-protocol",
+     "code-index",
+     "code-search",
+     "tree-sitter",
+     "rust",
+     "bsl",
+     "1c",
+     "1c-enterprise",
+     "ai-agent",
+     "claude",
+     "claude-code",
+     "cursor",
+     "ai"
+    ],
+    "date": "2026-12-07T20:34:22.245Z",
+    "links": {
+     "repository": "git+https://github.com/Regsorm/code-index-mcp.git"
+    }
+   },
+   "downloads": {
+    "monthly": 6459,
+    "weekly": 3572
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "bitpull",
+    "version": "0.1.61",
+    "description": "BitPull (bitpull.cloud) CLI and MCP server: AI code editor agent, site builder with live preview, open AI models on your computers, shared code.",
+    "keywords": [
+     "bitpull",
+     "bitpull.cloud",
+     "mcp",
+     "mcp-server",
+     "ai",
+     "claude",
+     "codex",
+     "cursor",
+     "compute",
+     "distributed-computing",
+     "gpu-sharing",
+     "ollama",
+     "open-models",
+     "code-search"
+    ],
+    "date": "2026-12-07T21:24:52.916Z",
+    "links": {
+     "repository": "git+https://github.com/SamuealPK/bitpull-releases.git"
+    }
+   },
+   "downloads": {
+    "monthly": 9269,
+    "weekly": 3218
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "vexp-cli",
+    "version": "3.5.5",
+    "description": "Local-first context engine for AI coding agents. Pre-indexes your codebase into a dependency graph and feeds any MCP agent only the code that matters, so it sto",
+    "keywords": [
+     "ai-context",
+     "context-engine",
+     "save-tokens",
+     "token-optimization",
+     "reduce-ai-cost",
+     "ai-coding-cost",
+     "code-context",
+     "code-intelligence",
+     "ai-code-context",
+     "code-verification",
+     "pii-scanner",
+     "secret-scanner",
+     "ai-code-review",
+     "mcp",
+     "mcp-server",
+     "mcp-tool",
+     "model-context-protocol",
+     "claude-code",
+     "claude",
+     "cursor",
+     "windsurf",
+     "github-copilot",
+     "copilot",
+     "codex",
+     "openai-codex",
+     "zed",
+     "cline",
+     "aider",
+     "continue",
+     "kiro",
+     "kilo-code",
+     "opencode",
+     "augment",
+     "antigravity",
+     "ast",
+     "tree-sitter",
+     "dependency-graph",
+     "code-index",
+     "code-search",
+     "code-rag",
+     "rag",
+     "llm",
+     "ai-agent",
+     "coding-agent",
+     "ai-coding",
+     "ai-coding-assistant",
+     "developer-tools",
+     "local-first",
+     "offline",
+     "privacy",
+     "on-premise",
+     "typescript",
+     "python",
+     "rust",
+     "go",
+     "java",
+     "kotlin",
+     "swift",
+     "php",
+     "ruby",
+     "cpp",
+     "csharp"
+    ],
+    "date": "2026-11-30T11:49:50.190Z",
+    "links": {
+     "repository": "git+https://github.com/Vexp-ai/vexp.git"
+    }
+   },
+   "downloads": {
+    "monthly": 9472,
+    "weekly": 1693
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "grepmax",
+    "version": "0.26.123",
+    "description": "Semantic code search for coding agents. Local embeddings, call graph tracing, compact code context.",
+    "keywords": [
+     "grepmax",
+     "grep",
+     "search",
+     "semantic-search",
+     "code-search",
+     "code-intelligence",
+     "embeddings",
+     "vector-search",
+     "rag",
+     "mcp",
+     "claude-code",
+     "coding-agent",
+     "ai-agent",
+     "llm",
+     "call-graph",
+     "tree-sitter",
+     "lancedb",
+     "cli"
+    ],
+    "date": "2026-12-07T21:22:15.023Z",
+    "links": {
+     "repository": "git+https://github.com/reowens/grepmax.git"
+    }
+   },
+   "downloads": {
+    "monthly": 8560,
+    "weekly": 3401
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "docdex",
+    "version": "0.2.103",
+    "description": "Local-first documentation and code indexer with HTTP/MCP search, AST, and agent memory.",
+    "keywords": [
+     "docdex",
+     "documentation",
+     "search",
+     "index",
+     "code-search",
+     "mcp",
+     "ai",
+     "agent",
+     "rag",
+     "knowledge-base",
+     "cli"
+    ],
+    "date": "2026-11-26T19:15:36.100Z",
+    "links": {
+     "repository": "git+https://github.com/bekirdag/docdex.git"
+    }
+   },
+   "downloads": {
+    "monthly": 4568,
+    "weekly": 882
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "airband",
+    "version": "0.2.1",
+    "description": "Connect your Claude Code, Codex and Gemini CLI chats so each one knows what the others did: a code map, shared chat records and 15 skills for every agent.",
+    "keywords": [
+     "claude-code",
+     "claude",
+     "codex",
+     "openai-codex",
+     "gemini-cli",
+     "gemini",
+     "mcp",
+     "mcp-server",
+     "ai-agents",
+     "ai-coding",
+     "coding-agent",
+     "code-map",
+     "code-search",
+     "skills",
+     "cli",
+     "developer-tools"
+    ],
+    "date": "2026-11-24T16:28:35.284Z",
+    "links": {
+     "repository": "git+https://github.com/HarshBaldaniya/airband.git"
+    }
+   },
+   "downloads": {
+    "monthly": 3981,
+    "weekly": 1017
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "codesift-mcp",
+    "version": "0.26.12",
+    "description": "MCP server for code intelligence — 146 tools for symbol search, call graph, semantic search, route tracing, community detection, LSP bridge, secret detection, c",
+    "keywords": [
+     "mcp",
+     "code-search",
+     "tree-sitter",
+     "semantic-search",
+     "claude",
+     "anthropic"
+    ],
+    "date": "2026-12-05T08:24:43.173Z",
+    "links": {
+     "repository": "git+https://github.com/greglas75/codesift.git"
+    }
+   },
+   "downloads": {
+    "monthly": 4528,
+    "weekly": 2249
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "@paulnsorensen/tilth-nightly",
+    "version": "0.0.0-experimental.271.1",
+    "description": "EXPERIMENTAL rolling build of paulnsorensen/tilth off main — unofficial fork, NOT the official `tilth` package",
+    "keywords": [
+     "mcp",
+     "code-search",
+     "tree-sitter",
+     "developer-tools",
+     "ai-agents"
+    ],
+    "date": "2026-12-06T23:14:33.743Z",
+    "links": {
+     "repository": "git+https://github.com/paulnsorensen/tilth.git"
+    }
+   },
+   "downloads": {
+    "monthly": 6221,
+    "weekly": 1832
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "pi-knowledge",
+    "version": "0.16.4",
+    "description": "Local-first RAG knowledge server for Pi, OMP, and MCP agents with hybrid code/doc search, reranking, diagnostics, and large-project indexing",
+    "keywords": [
+     "pi-package",
+     "pi",
+     "pi-extension",
+     "omp",
+     "omp-sh",
+     "ai-agent",
+     "coding-agent",
+     "mcp",
+     "model-context-protocol",
+     "knowledge-base",
+     "local-first",
+     "retrieval-augmented-generation",
+     "hybrid-search",
+     "bm25",
+     "vector-search",
+     "semantic-search",
+     "code-search",
+     "developer-tools",
+     "rag",
+     "embeddings"
+    ],
+    "date": "2026-11-23T03:52:50.510Z",
+    "links": {
+     "repository": "git+https://github.com/nczz/pi-knowledge.git"
+    }
+   },
+   "downloads": {
+    "monthly": 3544,
+    "weekly": 450
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "tilth",
+    "version": "0.15.0",
+    "description": "Smart code reading for AI agents. Definitions, callers, deps and function-level diffs from tree-sitter.",
+    "keywords": [
+     "mcp",
+     "code-search",
+     "tree-sitter",
+     "developer-tools",
+     "ai-agents"
+    ],
+    "date": "2026-11-12T19:04:46.682Z",
+    "links": {
+     "repository": "git+https://github.com/jahala/tilth.git"
+    }
+   },
+   "downloads": {
+    "monthly": 4784,
+    "weekly": 166
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "@temet-ai/ask-kit",
+    "version": "0.9.14",
+    "description": "One plain-language `ask` tool for coding agents: a cheap model with a REPL and scripts answers about your past sessions and your code, outside your agent's cont",
+    "keywords": [
+     "mcp",
+     "mcp-server",
+     "claude-code",
+     "codex",
+     "copilot",
+     "gemini-cli",
+     "opencode",
+     "coding-agents",
+     "context",
+     "context-window",
+     "context-engineering",
+     "token-optimization",
+     "code-mode",
+     "transcripts",
+     "code-search",
+     "repl"
+    ],
+    "date": "2026-12-05T12:48:27.270Z",
+    "links": {
+     "repository": "git+https://github.com/temet-ai/ask-kit.git"
+    }
+   },
+   "downloads": {
+    "monthly": 5919,
+    "weekly": 2722
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "mneme-ai",
+    "version": "3.153.0",
+    "description": "Mneme — the memory layer for your codebase. Knows the WHY, the WHAT, the WHERE-IT-BREAKS.",
+    "keywords": [
+     "ai",
+     "ai-coding-assistant",
+     "ai-memory",
+     "codebase-memory",
+     "codebase-intelligence",
+     "code-archaeology",
+     "code-search",
+     "context-engine",
+     "developer-tools",
+     "git",
+     "git-history",
+     "git-archaeology",
+     "incident-correlation",
+     "knowledge-graph",
+     "local-first",
+     "mcp",
+     "mcp-server",
+     "model-context-protocol",
+     "memory-layer",
+     "mneme",
+     "rag",
+     "retrieval",
+     "retrieval-augmented-generation",
+     "semantic-search",
+     "typescript",
+     "vector-search"
+    ],
+    "date": "2026-06-25T05:43:36.546Z",
+    "links": {
+     "repository": "git+https://github.com/patsa2561-art/mneme-ai.git"
+    }
+   },
+   "downloads": {
+    "monthly": 4354,
+    "weekly": 2378
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "qorvyn",
+    "version": "1.34.0",
+    "description": "One engineering brain for all your AI coding agents: cited project context (CLI, MCP, SDK), approved multi-agent workflows with guardrails, safe delivery, and t",
+    "keywords": [
+     "ai",
+     "coding-agents",
+     "mcp",
+     "claude-code",
+     "codex",
+     "multi-agent",
+     "workflow",
+     "code-search"
+    ],
+    "date": "2026-11-26T16:53:11.060Z",
+    "links": {}
+   },
+   "downloads": {
+    "monthly": 4390,
+    "weekly": 418
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "@lzehrung/codegraph",
+    "version": "3.5.0",
+    "description": "Multi-language repository map for agents and humans: MCP tools, dependency graphs, symbol indexes, impact review, and bounded source evidence.",
+    "keywords": [
+     "codegraph",
+     "mcp",
+     "mcp-server",
+     "ai-agent",
+     "llm",
+     "code-search",
+     "tree-sitter",
+     "dependency-graph",
+     "symbol-index",
+     "go-to-definition",
+     "find-references",
+     "monorepo",
+     "static-analysis"
+    ],
+    "date": "2026-12-05T18:21:55.571Z",
+    "links": {
+     "repository": "git+https://github.com/lzehrung/codegraph.git"
+    }
+   },
+   "downloads": {
+    "monthly": 3523,
+    "weekly": 1098
+   },
+   "flags": {
+    "insecure": 0
+   }
+  },
+  {
+   "package": {
+    "name": "@sylphx/coderag",
+    "version": "1.9.0",
+    "description": "CodeRAG is now repomap. This package is a thin alias of @sylphx/repomap (same MCP server and CLI).",
+    "keywords": [
+     "repomap",
+     "mcp",
+     "code-search",
+     "code-graph",
+     "coderag"
+    ],
+    "date": "2026-10-25T17:28:52.435Z",
+    "links": {
+     "repository": "git+https://github.com/SylphxAI/repomap.git"
+    }
+   },
+   "downloads": {
+    "monthly": 3808,
+    "weekly": 797
+   },
+   "flags": {
+    "insecure": 0
+   }
+  }
+ ]
+}

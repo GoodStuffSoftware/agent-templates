@@ -35,7 +35,7 @@ import {
 import { projectAgentDrift, driftCounts } from './lib/agent-drift.mjs';
 import { churnVerdict, churnFreshness } from './lib/session-churn.mjs';
 import { runReleaseWatch } from './lib/release-watch.mjs';
-import { runOssWatch, flagReport, logEvents } from './lib/oss-watch.mjs';
+import { ossWatchDetector } from './lib/oss-watch.mjs';
 import { launchCheckup } from './lib/daily-checkup.mjs';
 import { launchLedger, candidateSignal } from './lib/ledger-weekly.mjs';
 import { longRuns } from './long-runs.mjs';
@@ -366,14 +366,10 @@ if (opt('release_watch', true) && !suppressedKinds.has('cli_release_available'))
 // at most once per 24 hours, silent offline. One signal with at most 5 flag lines and an "N more" line; nothing is
 // injected into a session (hooks/scout-surface.mjs hides the kind). Tests: AGENT_COMPANION_OSS_WATCH_NO_NET=1
 // forbids the request (the suite sets it).
-if (opt('oss_watch', true) && !suppressedKinds.has('oss_watch') && !process.env.AGENT_COMPANION_OSS_WATCH_NO_NET) {
+if (!process.env.AGENT_COMPANION_OSS_WATCH_NO_NET) {
   try {
-    const ow = await runOssWatch({ nowMs: nowDate().getTime() });
-    if (ow.events.length) {
-      const rep = flagReport(ow.events);
-      logEvents(ow.events, rep.shown);
-      sig('oss_watch', rep.text, 'none');
-    }
+    const ow = await ossWatchDetector({ enabled: opt('oss_watch', true), suppressed: suppressedKinds, nowMs: nowDate().getTime() });
+    if (ow) sig('oss_watch', ow.text, 'none');
   } catch { /* the library watch is advisory: never block the scout */ }
 }
 
