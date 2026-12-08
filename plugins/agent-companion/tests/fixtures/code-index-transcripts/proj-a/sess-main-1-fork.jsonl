@@ -1,0 +1,4 @@
+{"type":"user","uuid":"u-1","sessionId":"sess-main-1","cwd":"/work/demo/app","gitBranch":"feat/widget","timestamp":"2026-01-01T10:00:00.000Z","message":{"role":"user","content":"Please rename getUserName to fetch_display_name <system-reminder>hidden context</system-reminder>"}}
+{"type":"assistant","uuid":"a-1","timestamp":"2026-01-01T10:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"I will search for the symbol first."}]}}
+{"type":"assistant","uuid":"a-3","timestamp":"2026-01-01T10:01:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Renamed in three files."}]}}
+{"type":"user","uuid":"u-fork-1","cwd":"/work/demo/app","gitBranch":"feat/widget-fork","timestamp":"2026-01-02T09:00:00.000Z","message":{"role":"user","content":"Now add a changelog entry."}}
