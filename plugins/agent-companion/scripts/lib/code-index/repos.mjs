@@ -277,13 +277,17 @@ export function excludesHash(dirs) {
 
 /**
  * Why a repo-relative path is not indexed from its name alone (no file read): 'vendor-dir:<name>', 'user-exclude',
- * 'ext:<.ext>', or '' when it passes. `userDirs` are root-anchored directories.
+ * 'ext:<.ext>', 'secret-file:<name>', or '' when it passes. `userDirs` are root-anchored directories.
  */
+/** File names that hold secrets: .env*, *.pem, *.key, credentials*.json (never indexed, whatever the directory). */
+export const SECRET_FILE_RE = /^(?:\.env(?:\..*)?|.*\.(?:pem|key)|credentials.*\.json)$/i;
+
 export function pathExclusion(relPath, userDirs = []) {
   const p = String(relPath).replace(/\\/g, '/');
   for (const d of userDirs) if (p === d || p.startsWith(`${d}/`)) return 'user-exclude';
   const segs = p.split('/');
   for (let i = 0; i < segs.length - 1; i++) if (EXCLUDED_DIRS.has(segs[i])) return `vendor-dir:${segs[i]}`;
+  if (SECRET_FILE_RE.test(segs[segs.length - 1])) return `secret-file:${segs[segs.length - 1]}`;
   const dot = segs[segs.length - 1].lastIndexOf('.');
   if (dot > 0) {
     const ext = segs[segs.length - 1].slice(dot).toLowerCase();

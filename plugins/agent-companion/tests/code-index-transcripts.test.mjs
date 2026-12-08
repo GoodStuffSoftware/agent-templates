@@ -3,7 +3,7 @@ import './helpers.mjs';
 import test from 'node:test';
 import zlib from 'node:zlib';
 import assert from 'node:assert/strict';
-import { mkdtempSync, cpSync, rmSync, appendFileSync, writeFileSync, utimesSync } from 'node:fs';
+import { mkdtempSync, cpSync, rmSync, appendFileSync, writeFileSync, utimesSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -96,8 +96,9 @@ test('rewritten shorter file re-ingests from zero without double counting', { sk
     writeFileSync(s.main, '{"type":"user","uuid":"u-1","timestamp":"2026-01-01T10:00:00.000Z","message":{"role":"user","content":"x"}}\n');
     const r = T.ingestFile(s.db, s.main);
     assert.equal(r.resumed, false);
-    assert.equal(r.entries, 0);
-    assert.equal(s.db.prepare('SELECT COUNT(*) n FROM entry').get().n, 3);
+    assert.equal(r.replaced, true);
+    assert.equal(r.entries, 1);
+    assert.equal(s.db.prepare('SELECT COUNT(*) n FROM entry WHERE session_id=?').get('sess-main-1').n, 1); // old rows of the replaced file are gone
   } finally { s.done(); }
 });
 
@@ -198,4 +199,96 @@ test('prune and purge leave the connection usable for a plain UPDATE (FTS rowid 
     T.purgeTranscripts(s.db);
     assert.doesNotThrow(() => s.db.prepare('UPDATE session SET pr = 1 WHERE 0').run());
   } finally { s.done(); }
+});
+
+test('same-size file with a different head is replaced: old rows dropped, reindexed from 0', { skip }, () => {
+  const s = setup();
+  try {
+    T.ingestFile(s.db, s.main);
+    const orig = readFileSync(s.main, 'utf8');
+    const swapped = orig.replace('Please rename', 'Plexse rename'); // same length, different head
+    assert.equal(swapped.length, orig.length);
+    assert.notEqual(swapped, orig);
+    writeFileSync(s.main, swapped);
+    utimesSync(s.main, new Date(), new Date(Date.now() + 5000));
+    const r = T.ingestFile(s.db, s.main);
+    assert.equal(r.replaced, true);
+    assert.equal(r.resumed, false);
+    const rows = texts(s.db, 'sess-main-1');
+    assert.equal(rows.length, 3);
+    assert.ok(rows.some((x) => x[1].includes('Plexse rename')));
+    assert.ok(!rows.some((x) => x[1].includes('Please rename')));
+  } finally { s.done(); }
+});
+
+test('an appended file keeps its head hash: no replacement, tail only', { skip }, () => {
+  const s = setup();
+  try {
+    T.ingestFile(s.db, s.main);
+    appendFileSync(s.main, '{"type":"user","uuid":"u-9","timestamp":"2026-01-01T12:00:00.000Z","message":{"role":"user","content":"more"}}\n');
+    const r = T.ingestFile(s.db, s.main);
+    assert.equal(r.replaced, false);
+    assert.equal(r.resumed, true);
+    assert.equal(r.entries, 1);
+  } finally { s.done(); }
+});
+
+// One secret per pattern, with a near-miss that must survive.
+const SECRETS = [
+  ['Anthropic key', 'sk-ant-api03-QrStUvWxYz987654QrStUvWxYz987654', 'sk-ant-x'],
+  ['generic sk key', 'sk-proj1234567890abcdefghij', 'sk-short'],
+  ['GitHub ghp', 'ghp_k1m2n3p4q5r6s7t8u9v0QRSTUVWXYZ9876', 'ghp_short'],
+  ['GitHub gho', 'gho_k1m2n3p4q5r6s7t8u9v0QRSTUVWXYZ9876', 'gho_short'],
+  ['GitHub ghs', 'ghs_k1m2n3p4q5r6s7t8u9v0QRSTUVWXYZ9876', 'ghs_short'],
+  ['GitHub ghu', 'ghu_k1m2n3p4q5r6s7t8u9v0QRSTUVWXYZ9876', 'ghu_short'],
+  ['GitHub fine-grained', 'github_pat_11QRSTUVWXYZ_zyxwvutsrqponmlkjih', 'github_pat_short'],
+  ['AWS key id', 'AKIAIOSFODNN7EXAMPLE', 'AKIA1234'],
+  ['Google API key', 'AIzaSyAk1m2n3p4q5r6s7t8u9v0klmnopqrstuv', 'AIzaShort'],
+  ['Slack token', 'xoxb-1234567890-abcdefghij', 'xoxb-1'],
+  ['JWT', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fw', 'eyJhbGci.short'],
+  ['Bearer', 'Authorization: Bearer qrstuvwxyz987654ABCDEF', 'the Bearer of news'],
+  ['PEM block', '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAzyxwvutsrq\n-----END RSA PRIVATE KEY-----', '-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----'],
+  ['key assignment', 'key = "qrstuvwxyz987654abcdef"', 'key = short'],
+  ['token assignment', 'token: qrstuvwxyz987654abcdef', 'the token count is short'],
+  ['secret assignment', 'secret=qrstuvwxyz987654abcdef', 'a secret garden'],
+  ['password assignment', 'password: "hunter2hunter2hunter2"', 'password policy: none'],
+];
+for (const [name, secret, near] of SECRETS) {
+  test(`redaction: ${name}`, () => {
+    const out = T.redactText(`before ${secret} after`);
+    const needle = secret.split(/[\s=:"]+/).filter((w) => w.length >= 12).pop() || secret;
+    assert.ok(!out.includes(needle), `secret left in: ${out}`);
+    assert.match(out, /redacted/);
+    assert.equal(T.redactText(`before ${near} after`), `before ${near} after`); // near miss untouched
+  });
+}
+
+test('redaction: a secret in a transcript never reaches the rows, the FTS index or a hit', { skip }, () => {
+  const s = setup();
+  try {
+    const line = JSON.stringify({ type: 'user', uuid: 'u-sec', timestamp: '2026-01-01T13:00:00.000Z', message: { role: 'user', content: 'deploy with sk-ant-api03-QrStUvWxYz987654QrStUvWxYz987654 and ghp_k1m2n3p4q5r6s7t8u9v0QRSTUVWXYZ9876 now' } });
+    appendFileSync(s.main, line + '\n');
+    T.ingestFile(s.db, s.main);
+    const rows = texts(s.db, 'sess-main-1');
+    assert.ok(rows.some((x) => x[1].includes('deploy with')));
+    assert.ok(!rows.some((x) => /QrStUvWxYz987654|ghp_k1m2/.test(x[1])));
+    assert.equal(s.db.prepare("SELECT COUNT(*) n FROM entry_fts WHERE entry_fts MATCH 'qrstuvwxyz987654qrstuvwxyz987654'").get().n, 0);
+  } finally { s.done(); }
+});
+
+test('V2 migration: a v1 store with raw rows is emptied and gains source_head', { skip }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ci-tr-mig-'));
+  try {
+    const path = join(dir, 'old.db');
+    const raw = new DatabaseSync(path);
+    raw.exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID; INSERT INTO meta VALUES('schema','1'),('tokenizer','2')");
+    for (const sql of T.transcriptsDdl().map((q) => q.replace('ingested_to INTEGER, source_head TEXT)', 'ingested_to INTEGER)'))) raw.exec(sql);
+    raw.exec("INSERT INTO session(session_id,kind,source) VALUES('s','main','/x'); INSERT INTO entry(session_id,uuid,ts,role,chars,text_z) VALUES('s','u',1,'user',1,x'00')");
+    raw.close();
+    const db = L1.openTranscriptsDb({ path });
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM entry').get().n, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM session').get().n, 0);
+    assert.ok(db.prepare('PRAGMA table_info(session)').all().some((c) => c.name === 'source_head'));
+    db.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

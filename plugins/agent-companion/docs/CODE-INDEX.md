@@ -13,6 +13,8 @@ It replaces the opt-in code graph of 0.32.0 (the graphify tool, options `code_gr
 
 The store is `code.db` (and `transcripts.db`) under the plugin's state folder, `code-index/`. That folder is outside the plugin folder, so it survives updates and is shared by every installed version. No code text is stored: snippets are read from the working file at query time.
 
+**Keep the store out of file-sync tools.** `transcripts.db` and its `-wal` and `-shm` files hold your session text and are live SQLite files. They sit under `~/.claude/agent-companion/state/code-index/`, and `state/` must stay out of any file-sync tool (Dropbox, OneDrive, rclone and the like). Do not point `AGENT_COMPANION_STATE_DIR` at a synced folder, and do not point it at a folder under `~/.claude` if that folder is synced: a sync tool copying a live database corrupts it and uploads your transcript text.
+
 ## Setup
 
 All options default off or empty. Set them with `node scripts/settings.mjs set <option> <value>` or the plugin options.
@@ -72,9 +74,9 @@ The store records the version of the tokenizer that built it (`TOKENIZER_VERSION
 | Session end | `code-store.mjs` | With `transcript_store`: kicks `ingest --session <id>`. |
 | PR merged; branch landed | `pr-wait.mjs`, `git-brief.mjs` | Kicks `sweep --landed <branch>` so the branch's worktree views are dropped. |
 
-Transcript ingest keeps, for a main session, your typed messages and the assistant's text (not thinking, not tool calls or results); for a subagent, its first message (the brief) and its last (the report). Entries are capped at 64 KB. Sessions are linked to a repo, branch and PR. Nothing is uploaded.
+Transcript ingest keeps, for a main session, your typed messages and the assistant's text (not thinking, not tool calls or results); for a subagent, its first message (the brief) and its last (the report). Entries are capped at 64 KB. Sessions are linked to a repo, branch and PR. **Secrets are redacted before they are stored:** every entry passes the plugin's redaction (`redact()` in `hooks/lib/auto-handoff.mjs`, plus bare `key`, `token`, `secret` and `password` assignments with a long value). Anthropic and other `sk-` keys, GitHub tokens (`ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`), AWS key ids (`AKIA`), Google API keys (`AIza`), Slack tokens, JWTs, `Bearer` values, PEM private-key blocks and secret-named assignments become `[redacted]`, so they never appear in a search hit or snippet. Redaction is pattern-based and cannot catch every secret; a secret in a shape it does not know is stored. **Upgrading:** the first open of a store built before this fix empties the transcript rows and the code rows (schema 2) and the next ingest or index pass rebuilds them from your `.jsonl` files and repos; nothing else holds that data, so nothing is lost. Nothing is uploaded.
 
-Files left out of the index: git-ignored files, files over 1 MB, binaries, archives and media, nested git roots, vendor and build folders (`node_modules`, `vendor`, `dist`, `build`, `Intermediate`, `Binaries` and similar), engine checkouts, and anything in `code_store_excludes`.
+Files left out of the index: git-ignored files, files over 1 MB, binaries, archives and media, nested git roots, vendor and build folders (`node_modules`, `vendor`, `dist`, `build`, `Intermediate`, `Binaries` and similar), engine checkouts, files whose names hold secrets (`.env*`, `*.pem`, `*.key`, `credentials*.json`), and anything in `code_store_excludes`.
 
 ## Limits of the shell rewrite
 

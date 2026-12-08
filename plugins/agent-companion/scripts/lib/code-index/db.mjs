@@ -22,8 +22,8 @@ import { stateDir } from '../../../hooks/lib/context.mjs';
 
 const require = createRequire(import.meta.url);
 
-export const SCHEMA_VERSION = 1;
-export const TRANSCRIPTS_SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
+export const TRANSCRIPTS_SCHEMA_VERSION = 2;
 export const TOKENIZER_VERSION = 2;
 
 let _sqlite;
@@ -149,9 +149,32 @@ CREATE VIRTUAL TABLE entry_fts USING fts5(text, content='', contentless_delete=1
   tokenize='porter unicode61 remove_diacritics 2');
 `;
 
+// 0.36.0 fix round. Both migrations are the forced rebuild: they empty the derived rows, and the next index pass or ingest
+// refills them from the repos and the .jsonl files (nothing else holds the data, so nothing is lost).
+// code V2: secret-named files (.env*, *.pem, *.key, credentials*.json) are now excluded; rows built before must go.
+const CODE_V2 = `
+DELETE FROM view_file;
+DELETE FROM xref;
+DELETE FROM symbol;
+DELETE FROM content;
+INSERT INTO symbol_fts(symbol_fts) VALUES('delete-all');
+INSERT INTO content_fts(content_fts) VALUES('delete-all');
+UPDATE view SET head=NULL, base=NULL, synced_at=NULL;
+`;
+// transcripts V2: stored text is now redacted (rows built before hold raw text and an FTS index of it), and sessions carry a
+// head hash for the replaced-file check. The FTS table is contentless: drop and recreate it.
+const TRANSCRIPTS_V2 = `
+DELETE FROM entry;
+DELETE FROM session;
+DROP TABLE entry_fts;
+CREATE VIRTUAL TABLE entry_fts USING fts5(text, content='', contentless_delete=1, detail='column',
+  tokenize='porter unicode61 remove_diacritics 2');
+ALTER TABLE session ADD COLUMN source_head TEXT;
+`;
+
 // Ordered migrations: MIGRATIONS[n-1] upgrades schema n-1 -> n. Append only.
-const CODE_MIGRATIONS = [CODE_V1];
-const TRANSCRIPT_MIGRATIONS = [TRANSCRIPTS_V1];
+const CODE_MIGRATIONS = [CODE_V1, CODE_V2];
+const TRANSCRIPT_MIGRATIONS = [TRANSCRIPTS_V1, TRANSCRIPTS_V2];
 
 function applyPragmas(db, { readOnly, busyTimeoutMs }) {
   db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.floor(busyTimeoutMs))}`);

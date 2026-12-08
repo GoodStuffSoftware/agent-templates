@@ -64,13 +64,13 @@ test('item 5: a first open that waited on the write lock re-reads the schema ver
   const done = new Promise((resolve) => child.on('exit', resolve));
   await new Promise((r) => setTimeout(r, 2000)); // the child has read schema 0 and is waiting in BEGIN IMMEDIATE (busy timeout 5 s)
   h.exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID");
-  h.exec("INSERT INTO meta VALUES('schema','1'),('tokenizer','1')");
+  h.exec(`INSERT INTO meta VALUES('schema','${SCHEMA_VERSION}'),('tokenizer','1')`);
   h.exec('CREATE TABLE repo(x)'); // a stand-in for the full v1 schema: running the real DDL on top of it would fail with "already exists"
   h.exec('COMMIT');
   h.close();
   const rc = await done;
   assert.equal(rc, 0, `second opener failed: ${err.slice(0, 300)}`);
-  assert.equal(out.trim(), '1');
+  assert.equal(out.trim(), String(SCHEMA_VERSION));
   } finally { fx.cleanup(); }
 });
 

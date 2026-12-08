@@ -14,6 +14,8 @@
 import { openSync, readSync, closeSync, fstatSync, statSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import zlib from 'node:zlib';
+import { createHash } from 'node:crypto';
+import { redact } from '../../../hooks/lib/auto-handoff.mjs';
 import { ftsDelete, resetLastRowid, compressText as dbCompressText, decompressText as dbDecompressText, zstdAvailable as dbZstdAvailable } from './db.mjs';
 import { splitIdentifier } from './tokens.mjs';
 
@@ -29,7 +31,7 @@ export function transcriptsDdl(schema = '') {
     `CREATE TABLE IF NOT EXISTS ${p}session(session_id TEXT PRIMARY KEY, parent_id TEXT, kind TEXT CHECK(kind IN ('main','subagent')),
   agent_type TEXT, project TEXT, cwd TEXT, branch TEXT, repo_key TEXT, view_path TEXT, pr INTEGER, pr_state TEXT,
   started_at INTEGER, ended_at INTEGER, source TEXT NOT NULL, source_size INTEGER, source_mtime INTEGER,
-  ingested_to INTEGER) WITHOUT ROWID`,
+  ingested_to INTEGER, source_head TEXT) WITHOUT ROWID`,
     `CREATE TABLE IF NOT EXISTS ${p}entry(entry_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, uuid TEXT UNIQUE,
   ts INTEGER NOT NULL, role TEXT NOT NULL CHECK(role IN ('user','assistant','brief','report')),
   chars INTEGER NOT NULL, text_z BLOB NOT NULL)`,
@@ -70,6 +72,26 @@ export function decompressText(blob) {
 
 export function stripSystemReminders(text) {
   return String(text).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+}
+
+// Secrets never enter the index: every stored text passes the plugin's own redact() (hooks/lib/auto-handoff.mjs: token shapes,
+// PEM blocks, Bearer values, secret-named assignments, credentials in URLs). On top of it, a bare key/token/secret/password name
+// with a long value (redact() only knows compound names such as api_key or client_secret).
+const BARE_SECRET = /(\b(?:key|token|secret|passw(?:or)?d|passwd|pwd)["']?\s*[=:]\s*["']?)[A-Za-z0-9_\-+/=.~]{16,}/gi;
+export function redactText(text) {
+  return redact(text).replace(BARE_SECRET, '$1[redacted]');
+}
+
+// The first min(4 KB, ingested_to) bytes, as "<len>:<sha1>": a file replaced at the same path changes this.
+const HEAD_HASH_BYTES = 4096;
+function headHash(fd, upTo) {
+  const len = Math.min(HEAD_HASH_BYTES, Math.max(0, upTo));
+  return `${len}:${createHash('sha1').update(readRange(fd, 0, len)).digest('hex')}`;
+}
+function headMatches(fd, stored) {
+  const m = /^(\d+):/.exec(stored || '');
+  if (!m) return true; // nothing stored to compare
+  return headHash(fd, Number(m[1])) === stored;
 }
 
 export function capText(text) {
@@ -201,8 +223,8 @@ function* completeLines(fd, start, size) {
 
 function upsertSession(db, p, row) {
   db.prepare(
-    `INSERT INTO ${p}session(session_id,parent_id,kind,agent_type,project,cwd,branch,started_at,ended_at,source,source_size,source_mtime,ingested_to)
-     VALUES(@session_id,@parent_id,@kind,@agent_type,@project,@cwd,@branch,@started_at,@ended_at,@source,@source_size,@source_mtime,@ingested_to)
+    `INSERT INTO ${p}session(session_id,parent_id,kind,agent_type,project,cwd,branch,started_at,ended_at,source,source_size,source_mtime,ingested_to,source_head)
+     VALUES(@session_id,@parent_id,@kind,@agent_type,@project,@cwd,@branch,@started_at,@ended_at,@source,@source_size,@source_mtime,@ingested_to,@source_head)
      ON CONFLICT(session_id) DO UPDATE SET
        parent_id=excluded.parent_id, kind=excluded.kind,
        agent_type=COALESCE(excluded.agent_type, agent_type),
@@ -211,12 +233,12 @@ function upsertSession(db, p, row) {
        started_at=MIN(COALESCE(started_at, excluded.started_at), COALESCE(excluded.started_at, started_at)),
        ended_at=MAX(COALESCE(ended_at, excluded.ended_at), COALESCE(excluded.ended_at, ended_at)),
        source=excluded.source, source_size=excluded.source_size, source_mtime=excluded.source_mtime,
-       ingested_to=excluded.ingested_to`
+       ingested_to=excluded.ingested_to, source_head=excluded.source_head`
   ).run(row);
 }
 
 function insertEntry(db, p, sessionId, e) {
-  const text = capText(e.text);
+  const text = capText(redactText(e.text));
   const r = db
     .prepare(`INSERT OR IGNORE INTO ${p}entry(session_id,uuid,ts,role,chars,text_z) VALUES(?,?,?,?,?,?)`)
     .run(sessionId, e.uuid, e.ts, e.role, text.length, compressText(text));
@@ -244,7 +266,7 @@ export function ingestFile(db, file, opts = {}) {
   const p = pre(opts);
   const st = statSync(file);
   const cls = classifySource(file);
-  const cur = db.prepare(`SELECT source, source_size, source_mtime, ingested_to FROM ${p}session WHERE session_id=?`).get(cls.session_id);
+  const cur = db.prepare(`SELECT source, source_size, source_mtime, ingested_to, source_head FROM ${p}session WHERE session_id=?`).get(cls.session_id);
   const mtime = Math.floor(st.mtimeMs);
   const sameFile = cur && cur.source === file;
   if (sameFile && cur.source_size === st.size && cur.source_mtime === mtime) {
@@ -253,15 +275,19 @@ export function ingestFile(db, file, opts = {}) {
   const fd = openSync(file, 'r');
   try {
     const size = fstatSync(fd).size;
-    return cls.kind === 'subagent'
-      ? ingestSubagent(db, p, fd, file, cls, size, mtime, opts)
-      : ingestMain(db, p, fd, file, cls, size, mtime, cur && sameFile && size >= (cur.ingested_to || 0) ? cur.ingested_to || 0 : 0, opts);
+    if (cls.kind === 'subagent') return ingestSubagent(db, p, fd, file, cls, size, mtime, opts);
+    // A file replaced whole at the same path (a sync tool): shorter than the stored offset, or its head no longer matches
+    // what was indexed. Drop its rows and read from 0.
+    const known = cur && sameFile;
+    const replaced = !!known && ((cur.ingested_to || 0) > size || !headMatches(fd, cur.source_head));
+    const start = known && !replaced ? cur.ingested_to || 0 : 0;
+    return ingestMain(db, p, fd, file, cls, size, mtime, start, opts, replaced);
   } finally {
     closeSync(fd);
   }
 }
 
-function ingestMain(db, p, fd, file, cls, size, mtime, start, opts) {
+function ingestMain(db, p, fd, file, cls, size, mtime, start, opts, reset = false) {
   let entries = 0;
   let skipped = 0;
   let end = start;
@@ -271,6 +297,10 @@ function ingestMain(db, p, fd, file, cls, size, mtime, start, opts) {
   let last = null;
   db.exec('BEGIN');
   try {
+    if (reset) {
+      deleteSessionEntries(db, p, cls.session_id, ['user', 'assistant']);
+      db.prepare(`DELETE FROM ${p}session WHERE session_id=?`).run(cls.session_id);
+    }
     for (const { line, end: lineEnd } of completeLines(fd, start, size)) {
       end = lineEnd;
       const o = parseLine(line);
@@ -291,14 +321,14 @@ function ingestMain(db, p, fd, file, cls, size, mtime, start, opts) {
     upsertSession(db, p, {
       session_id: cls.session_id, parent_id: cls.parent_id, kind: 'main', agent_type: null,
       project: projectOf(file), cwd, branch, started_at: first, ended_at: last,
-      source: file, source_size: size, source_mtime: mtime, ingested_to: end,
+      source: file, source_size: size, source_mtime: mtime, ingested_to: end, source_head: headHash(fd, end),
     });
     db.exec('COMMIT');
   } catch (err) {
     try { db.exec('ROLLBACK'); } catch { /* already closed */ }
     throw err;
   }
-  return { session_id: cls.session_id, kind: 'main', entries, skipped, bytes: end - start, resumed: start > 0, unchanged: false };
+  return { session_id: cls.session_id, kind: 'main', entries, skipped, bytes: end - start, resumed: start > 0, replaced: reset, unchanged: false };
 }
 
 function ingestSubagent(db, p, fd, file, cls, size, mtime, opts) {
@@ -351,7 +381,7 @@ function ingestSubagent(db, p, fd, file, cls, size, mtime, opts) {
     upsertSession(db, p, {
       session_id: cls.session_id, parent_id: cls.parent_id, kind: 'subagent', agent_type: agentType,
       project: projectOf(file), cwd, branch, started_at: first, ended_at: last,
-      source: file, source_size: size, source_mtime: mtime, ingested_to: size,
+      source: file, source_size: size, source_mtime: mtime, ingested_to: size, source_head: null,
     });
     db.exec('COMMIT');
   } catch (err) {

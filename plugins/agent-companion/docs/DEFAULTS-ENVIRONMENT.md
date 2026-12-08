@@ -30,6 +30,8 @@ your own files. The scout may tell you that a signal moved; it does not rewrite 
 Your own files live in your state folder (`~/.claude/agent-companion/`, or where
 `AGENT_COMPANION_STATE_DIR` points), under `config/`. See the README "Settings" section.
 
+The state root also holds live SQLite files (`state/code-index/transcripts.db`, `-wal`, `-shm`). Keep `state/` out of file-sync tools; do not point `AGENT_COMPANION_STATE_DIR` at a synced folder.
+
 ## The items
 
 | Item | What it is | Where the value came from | How to change it | How to re-measure it today | Kind |

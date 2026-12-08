@@ -15,6 +15,8 @@ ${AGENT_COMPANION_STATE_DIR}                      # override, mostly for tests
   or ~/.claude/agent-companion                     # normal default
 ```
 
+`state/` holds live SQLite files (`state/code-index/transcripts.db` with its `-wal` and `-shm` files, and `code.db`). Keep it out of file-sync tools, and never point `AGENT_COMPANION_STATE_DIR` at a synced folder (including one under `~/.claude` that a sync tool covers).
+
 ```
 ~/.claude/agent-companion/
   README.txt                    # what this dir is, written on first use
