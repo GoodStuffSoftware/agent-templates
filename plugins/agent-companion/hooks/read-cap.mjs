@@ -13,10 +13,48 @@
 // Read actually returned, so a capped Read is not mistaken for a whole-file one.
 
 import { openSync, readSync, closeSync, statSync } from 'node:fs';
-import { resolve, extname } from 'node:path';
+import { resolve, extname, relative, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readStdin, opt, passthrough, writeAndExit, callerIsSubagent, appendLog, normalizePath } from './lib/context.mjs';
 import { isServedCall } from './lib/delegation.mjs';
+import { fileURLToPath } from 'node:url';
+
+const IS_MAIN = (() => { try { return !!process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]); } catch { return false; } })();
+const NARROW_CONTEXT = 3;
+
+// Code index narrowing (0.36.0, options code_index and code_index_read_narrow, both off by default): a symbol this agent named in its
+// last 5 search/grep calls that is defined in the file gives { start, end, name } = its range plus NARROW_CONTEXT lines each side.
+// Read-only index access, fails open to null.
+export async function narrowRange(p, file) {
+  try {
+    const h = await import('./lib/code-index-hook.mjs');
+    if (!h.gateOn('code_index', 'code_index_read_narrow')) return null;
+    const t0 = Date.now();
+    const names = h.namedSymbols(String(p.session_id ?? ''), String(p.agent_id ?? ''));
+    const log = (outcome, extra = {}) => { h.logRow('code_index', 'rewrite', p, { tool: 'Read', kind: 'read-narrow', outcome, ms: Date.now() - t0, ...extra }); return null; };
+    if (!names.length) return null;
+    const root = h.findRoot(resolve(file, '..'));
+    if (!root) return null;
+    const r = await h.loadRepos();
+    const db = await h.openIndexRo();
+    if (!db) return log('pass:no-index');
+    try {
+      const view = db.prepare('SELECT view_id FROM view WHERE path = ?').get(r.normPath(root));
+      if (!view) return log('pass:not-indexed');
+      const rel = relative(resolve(root), resolve(file)).split(sep).join('/');
+      const q = db.prepare('SELECT s.start_line AS a, s.end_line AS b FROM view_file vf JOIN symbol s ON s.content_id = vf.content_id JOIN name n ON n.name_id = s.name_id WHERE vf.view_id = ? AND vf.path = ? AND n.name = ? ORDER BY s.start_line LIMIT 1');
+      for (const name of [...names].reverse()) {
+        const hit = q.get(view.view_id, rel, name);
+        if (hit) {
+          const start = Math.max(1, hit.a - NARROW_CONTEXT);
+          h.logRow('code_index', 'rewrite', p, { tool: 'Read', kind: 'read-narrow', outcome: 'rewritten', path: r.hashId(resolve(file)), ms: Date.now() - t0 });
+          return { start, end: hit.b + NARROW_CONTEXT, name };
+        }
+      }
+      return log('pass:symbol-not-in-file');
+    } finally { h.closeQuiet(db); }
+  } catch { return null; }
+}
 
 const READ_CAP_LINES_DEFAULT = 300;
 const SKIP_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.tif', '.tiff', '.heic', '.avif', '.pdf', '.ipynb']);
@@ -47,7 +85,7 @@ function countLines(file) {
 const pathHashOf = (absFile) => createHash('sha256').update(normalizePath(absFile)).digest('hex').slice(0, 12);
 
 // null: let the Read run as it is. Else { updatedInput, text }.
-function capRead(p, cap) {
+export async function capRead(p, cap) {
   if (!p || p.tool_name !== 'Read' || !callerIsSubagent(p) || isServedCall(p)) return null;
   const input = p.tool_input;
   if (!input || typeof input !== 'object' || typeof input.file_path !== 'string' || !input.file_path) return null;
@@ -61,6 +99,16 @@ function capRead(p, cap) {
   if (!st.isFile() || st.size <= cap) return null; // at least one byte per line: at most `cap` lines
   const total = countLines(file);
   if (total === null || total - (offset - 1) <= cap) return null;
+  if (offset === 1 && (input.offset === undefined || input.offset === null)) {
+    const n = await narrowRange(p, file);
+    if (n) {
+      const limit = Math.min(n.end - n.start + 1, cap);
+      const text = `[agent-companion] read cap: ${input.file_path} has ${total} lines; this Read was narrowed to lines ${n.start}-${n.start + limit - 1} (${n.name}, which you searched for) to keep your context small. `
+        + `For other parts, Read with an offset and a limit of at most ${cap}.`;
+      try { appendLog('read-cap.jsonl', { at: new Date().toISOString(), session_id: String(p.session_id ?? ''), agent_id: String(p.agent_id), path_hash: pathHashOf(file), file_lines: total, capped_to: limit, narrowed: true }); } catch { /* telemetry */ }
+      return { updatedInput: { ...input, offset: n.start, limit }, text };
+    }
+  }
   const end = offset + cap - 1;
   const text = `[agent-companion] read cap: ${input.file_path} has ${total} lines, so this Read was capped to lines ${offset}-${end} (limit ${cap}) to keep your context small. `
     + `For the rest, Read with offset=${end + 1} and a limit of at most ${cap}, or grep -n for the names you need first and Read only those lines (offset and limit of at most 80).`;
@@ -71,11 +119,11 @@ function capRead(p, cap) {
   return { updatedInput: { ...input, limit: cap }, text };
 }
 
-try {
+if (IS_MAIN) try {
   if (!opt('read_cap', true)) passthrough();
   let cap = Number(opt('read_cap_lines', READ_CAP_LINES_DEFAULT));
   if (!Number.isFinite(cap) || cap < 1) cap = READ_CAP_LINES_DEFAULT;
-  const r = capRead(readStdin(), Math.floor(cap));
+  const r = await capRead(readStdin(), Math.floor(cap));
   if (!r) passthrough();
   writeAndExit(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', updatedInput: r.updatedInput, additionalContext: r.text } }));
 } catch {

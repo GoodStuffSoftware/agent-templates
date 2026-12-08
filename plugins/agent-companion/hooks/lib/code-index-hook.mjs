@@ -65,7 +65,7 @@ export function closeQuiet(db) { try { db && db.close(); } catch { /* ignore */ 
 export function logRow(feature, action, p, fields = {}) {
   try {
     appendLog('code-index.jsonl', {
-      ts: Date.now(), session_id: String(p?.session_id ?? ''), session: String(p?.session_id ?? ''),
+      ts: new Date().toISOString(), session_id: String(p?.session_id ?? ''), session: String(p?.session_id ?? ''),
       agent: String(p?.agent_id ?? ''), feature, action, ...fields,
     });
   } catch { /* telemetry never changes a hook */ }

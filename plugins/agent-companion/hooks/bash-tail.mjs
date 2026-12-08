@@ -63,6 +63,95 @@ import { waitCapRewrite, WAIT_REWRITE_NOTE } from './lib/wait-cap.mjs';
 import { tailWaitApplies, tailRewritesWait, tailStampKey, windowMinutesOpt, permissionHit } from './lib/worker-wait-rewrite.mjs';
 import { readStamp, writeStamp } from './lib/subagent-context.mjs';
 import { gateDecision, gateMode, DEFAULT_GATE_MODE, TELEMETRY_STREAM as GATE_STREAM } from './lib/resource-gate.mjs';
+import { resolve as resolvePath, join as joinPath } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { existsSync, statSync, readFileSync, mkdirSync, appendFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+
+const SELF = fileURLToPath(import.meta.url);
+const IS_MAIN = (() => { try { return !!process.argv[1] && resolvePath(SELF) === resolvePath(process.argv[1]); } catch { return false; } })();
+const CI_CLI = resolvePath(SELF, '..', '..', 'scripts', 'code-index.mjs').replace(/\\/g, '/');
+const CI_SHADOW_EVERY = 20;
+const CI_LOGS_CONFIG = /(^|[\\/])(logs?|\.env)([\\/]|$)|\.(log|json|ya?ml|toml|ini|cfg|conf|env|properties|lock)$/i;
+const CI_IDENT = /^[A-Za-z_][A-Za-z0-9_]{2,}$/;
+
+// Shadow check (plan section 2). One rewrite in CI_SHADOW_EVERY also runs the real grep, in a detached hidden copy of this script
+// (argv: --ci-shadow <orig> <cwd> <stamp> <session> <agent>). It compares the two outputs order-insensitively, writes a shadow row
+// (result match|mismatch, missing = lines of the real grep the index answer lacks) and, on a mismatch, a time stamp; two stamps within
+// 24 h switch rewrites off for that view (codeIndexRewrite reads them).
+async function ciShadowMain([orig, cwd, stamp, sid, aid]) {
+  try {
+    const h = await import('./lib/code-index-hook.mjs');
+    const a = spawnSync(process.execPath, [CI_CLI, 'grep', '--orig', Buffer.from(orig).toString('base64')], { cwd, encoding: 'utf8', windowsHide: true, maxBuffer: 1 << 28 });
+    const b = spawnSync(process.platform === 'win32' ? (existsSync('C:/Program Files/Git/bin/bash.exe') ? 'C:/Program Files/Git/bin/bash.exe' : '') : 'bash', ['-c', orig], { cwd, encoding: 'utf8', windowsHide: true, maxBuffer: 1 << 28 });
+    if (b.error) return;
+    const lines = (t) => String(t || '').split('\n').filter(Boolean).sort();
+    const x = lines(a.stdout); const y = lines(b.stdout);
+    const have = new Set(x);
+    const missing = y.filter((l) => !have.has(l)).length;
+    const ok = missing === 0 && x.length === y.length;
+    h.logRow('code_index', 'shadow', { session_id: sid, agent_id: aid }, { result: ok ? 'match' : 'mismatch', missing });
+    if (!ok) appendFileSync(stamp, Date.now() + '\n');
+  } catch { /* optional */ }
+}
+
+/**
+ * Step 1c, code index grep rewrite (option code_index, off by default; the holdout turns it off per session). Returns { command } when a
+ * grep/rg command is rewritten to `code-index.mjs grep --orig <b64>`, else null; each pass-through of a grep-like command writes a
+ * telemetry/code-index.jsonl row {action:'rewrite', outcome:'pass:<reason>'}. A direct `code-index.mjs search` records its words as named
+ * symbols. Read-only index access, fails open, no process except the detached shadow check.
+ */
+export async function codeIndexRewrite(p, command, { random = Math.random } = {}) {
+  try {
+    const h = await import('./lib/code-index-hook.mjs');
+    if (!h.gateOn('code_index')) return null;
+    const sid = String(p.session_id ?? ''); const aid = String(p.agent_id ?? '');
+    const search = /code-index\.mjs"?\s+search\s+(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(command);
+    if (search) for (const w of String(search[1] ?? search[2] ?? search[3]).split(/\s+/)) if (CI_IDENT.test(w)) h.noteNamedSymbol(sid, aid, w);
+    const m = /^\s*(git\s+grep|grep|egrep|fgrep|rg|findstr)\b/.exec(command);
+    if (!m) return null;
+    const t0 = Date.now();
+    const pass = (reason, extra = {}) => { h.logRow('code_index', 'rewrite', p, { tool: 'Bash', kind: 'grep-compat', outcome: 'pass:' + reason, ms: Date.now() - t0, ...extra }); return null; };
+    if (m[1] === 'findstr' || /^git/.test(m[1])) return pass(m[1].replace(/\s+/g, '-'));
+    const g = await import('../scripts/lib/code-index/grep-compat.mjs');
+    const parsed = g.parseGrepCommand(command);
+    if (!parsed.ok) return pass('parse');
+    const comp = g.compileGrepPattern(parsed);
+    if (comp.error) return pass('pattern');
+    if (parsed.operands.some((o) => CI_LOGS_CONFIG.test(o))) return pass('logs-config');
+    const root = h.findRoot(p.cwd || process.cwd());
+    if (!root) return pass('no-repo');
+    const r = await h.loadRepos();
+    const key = r.hashId(r.normPath(root));
+    const db = await h.openIndexRo();
+    if (!db) return pass('no-index');
+    let candidates;
+    try {
+      const view = db.prepare('SELECT view_id, head FROM view WHERE path = ?').get(r.normPath(root));
+      if (!view) return pass('not-indexed');
+      const head = r.readHead(root);
+      if (head && view.head && head !== view.head) return pass('stale');
+      candidates = g.dbIndex(db, view.view_id).candidates(comp.plan).length;
+    } finally { h.closeQuiet(db); }
+    const dirty = joinPath(h.indexDir(), 'dirty', key + '.jsonl');
+    try { if (existsSync(dirty) && statSync(dirty).size > 0) return pass('dirty', { candidates }); } catch { /* ignore */ }
+    const stamp = joinPath(h.indexDir(), 'shadow-' + key + '.log');
+    try {
+      const recent = readFileSync(stamp, 'utf8').split('\n').filter(Boolean).filter((t) => Date.now() - Number(t) < 86400000);
+      if (recent.length >= 2) return pass('shadow-disabled', { candidates });
+    } catch { /* no stamp */ }
+    for (const t of comp.plan.tokens) if (CI_IDENT.test(t)) h.noteNamedSymbol(sid, aid, t);
+    h.logRow('code_index', 'rewrite', p, { tool: 'Bash', kind: 'grep-compat', outcome: 'rewritten', candidates, fresh: true, ms: Date.now() - t0 });
+    if (!process.env.AC_CODE_INDEX_NO_SHADOW && random() < 1 / CI_SHADOW_EVERY) {
+      try {
+        mkdirSync(h.indexDir(), { recursive: true });
+        const c = spawn(process.execPath, [SELF, '--ci-shadow', command, p.cwd || process.cwd(), stamp, sid, aid], { detached: true, windowsHide: true, stdio: 'ignore' });
+        c.on('error', () => {}); c.unref();
+      } catch { /* the shadow check is optional */ }
+    }
+    return { command: 'node "' + CI_CLI + '" grep --orig ' + Buffer.from(command, 'utf8').toString('base64') };
+  } catch { return null; }
+}
 
 function row(p, extra) {
   appendLog(TELEMETRY_STREAM, {
@@ -104,7 +193,8 @@ function finish(command, extra = {}) {
   writeAndExit(JSON.stringify({ hookSpecificOutput: out }));
 }
 
-try {
+if (IS_MAIN && process.argv[2] === '--ci-shadow') { await ciShadowMain(process.argv.slice(3)); process.exit(0); }
+if (IS_MAIN) try {
   const p = readStdin();
   const isPs = p.tool_name === 'PowerShell';
   if (p.tool_name !== 'Bash' && !isPs) passthrough();
@@ -266,6 +356,14 @@ try {
       }
     }
   } catch { /* fails open: the diff prints as written */ }
+
+  // ---- step 1c: code index grep rewrite (codeIndexRewrite above; option code_index, off by default) ----------------------
+  try {
+    if (!gateCommand && !input.run_in_background && /grep|rg|findstr|code-index/.test(input.command)) {
+      const ci = await codeIndexRewrite(p, input.command);
+      if (ci && !permissionHit(p, input.command) && !permissionHit(p, ci.command)) finish(ci.command);
+    }
+  } catch { /* fails open: the command runs as written */ }
 
   // ---- step 2: the output tail -------------------------------------------------
   if (!opt('bash_tail', true)) finish();
