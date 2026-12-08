@@ -13,6 +13,7 @@ import { readGrants } from './resource-rules.mjs';
 import { CPT, W_RATE, R_RATE, RESIDENCY, MULT, family, median, keptOutUnits, tokenUnits } from './feature-ledger-units.mjs';
 import { newExtraState, scanExtra, extraWantsLine, mergeExtra, savingEventsExtra as savingEventsExtraA } from './feature-ledger-estimators.mjs';
 import { savingEventsExtra as savingEventsExtraB, BENEFIT_FILTERS, apiBudgetDollars, projectTierGuardrail } from './feature-ledger-estimators-telemetry.mjs';
+import { hashId } from './code-index/repos.mjs';
 import { outcomeCounters, finalizeOutcomes, OUTCOME_COUNTERS } from './feature-ledger-outcomes.mjs';
 
 export const LEDGER_VERSION = 2; // 2: apiBudget / projectTierGuardrail top-level, more cost markers (an older ledger never chains into this one's history)
@@ -190,7 +191,7 @@ export function injectionUnits(calls, from, seg, chars) {
 const firstAfter = (calls, seq) => { let lo = 0; let hi = calls.length; while (lo < hi) { const m = (lo + hi) >> 1; if (calls[m].seq > seq) hi = m; else lo = m + 1; } return lo; };
 
 // Bump when scanOne's output changes: every cached transcript result is then rescanned.
-export const SCAN_VERSION = 5; // 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
+export const SCAN_VERSION = 6; // 6: the extra state carries the per-call list of the code_index and lesson_recall readers (ci). 5: 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
 
 // Operator-correction proxy: a real user turn (main transcript only) that opens with a refusal, a reversal or a rebuke.
 const CORRECTION_RE = /^\s*(no[,.!:;\s]|no$|nope\b|stop\b|wrong\b|that'?s (not|wrong)\b|don'?t\b|do not\b|i said\b|i told you\b|why (did|are|would) you\b|undo\b|revert (that|it)\b)/i;
@@ -241,7 +242,7 @@ async function scanOne(f, root) {
     if (!line.startsWith('{"')) continue;
     outcomeCounters(line, ost); // never throws; prefilters on its own
     if (ost.o) oLast = foldOutcomeEvents(ost.o.counters, oPrev, oEv, line, oLast);
-    if (extraWantsLine(line)) { try { scanExtra(JSON.parse(line), xst); } catch { /* a malformed line is skipped */ } }
+    if (extraWantsLine(line)) { try { const rec = JSON.parse(line); scanExtra(rec, xst); ciCapture(rec, xst); } catch { /* a malformed line is skipped */ } }
     if (line.includes('"type":"assistant"')) {
       let model; let id;
       const mm = line.match(/"message":\{"model":"([^"]+)","id":"([^"]+)"/);
@@ -386,7 +387,7 @@ export async function scanTranscripts({ root, since, until, projectPrefix = '', 
   return {
     sessions: ctx.sessions, injections: ctx.injections, totalUnits: total, files: files.length, cache: stats,
     meanMainCall: mainN ? mainU / mainN : 0, meanSubCall: subN ? subU / subN : 0, meanSubFile: ctx.subFileUnits.length ? ctx.subFileUnits.reduce((a, b) => a + b, 0) / ctx.subFileUnits.length : 0,
-    denyRows: ctx.denyRows, extra: mergeExtra(ctx.extraStates, { since, until }),
+    denyRows: ctx.denyRows, extra: mergeExtra(ctx.extraStates, { since, until }), calls: mergeCalls(ctx.extraStates, { since, until }),
   };
 }
 
@@ -575,6 +576,201 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
   }
 }
 
+// ---- code_index and lesson_recall outcome readers (0.36.0, L13) ------------------------------------------------
+// Scan side: ciCapture keeps one compact entry per tool call in the transcript's extra state (st.ci); mergeCalls turns the states into
+// scan.calls = { [sid]: [{ t, k, s, c, f, w, o, l }] } sorted by time (lead and subagents share the session id).
+//   k: g = Grep/Glob/search-shaped Bash or PowerShell, r = Read, i = a code-index.mjs call, e = Edit/Write, b = other shell, x = other tool
+//   s: 1 = subagent call, c = result chars, f = hashId of the file path (Read, Edit, Write), w = search terms (g, i), o/l = Read offset/limit
+// Telemetry side: telemetry/code-index.jsonl rows (action line|rewrite|query|fallback-exec|shadow|recall|index|anchor|sweep) and bash-exit.jsonl.
+// Arms: telemetry/holdout.jsonl v2 rows of the feature (arm 'holdout' = feature off = treated, 'control' = feature on).
+export const CI_TOKENS_PER_CHAR = 1 / 2.4; // plan 2: discovery tokens = result chars / 2.4
+const CI_CAP = 4000; // entries kept per transcript
+const CI_STOP = new Set(['code', 'index', 'mjs', 'node', 'search', 'find', 'grep', 'ripgrep', 'select', 'string', 'path', 'recurse', 'the', 'and', 'for', 'with', 'get', 'childitem', 'type', 'glob', 'git', 'sort', 'head', 'tail', 'echo', 'users', 'src']);
+const SEARCH_CMD = /(^|[\s;|&(])(grep|egrep|fgrep|rg|find|select-string|ag|ack)(\s|$)|\bgit\s+grep\b|\bls\s+-\w*R|\b(gci|get-childitem|dir)\b[^|]*-recurse/i;
+const CI_EDIT = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+const ciTerms = (s) => { const out = []; for (const m of String(s || '').toLowerCase().matchAll(/[a-z_]\w{2,}/g)) { if (!CI_STOP.has(m[0]) && !out.includes(m[0])) out.push(m[0]); if (out.length >= 8) break; } return out; };
+const ciHash = (p) => { try { return typeof p === 'string' && p ? hashId(p) : null; } catch { return null; } };
+const ciLen = (c) => (typeof c === 'string' ? c.length : Array.isArray(c) ? c.reduce((n, x) => n + (typeof x === 'string' ? x.length : String(x?.text || '').length), 0) : 0);
+
+export function ciCapture(rec, st) {
+  if (!rec || typeof rec !== 'object') return;
+  const content = rec.message?.content;
+  if (!Array.isArray(content)) return;
+  st.ci ||= []; st.ciIdx ||= {};
+  if (rec.type === 'user') {
+    for (const p of content) {
+      if (!p || p.type !== 'tool_result' || !p.tool_use_id) continue;
+      const i = st.ciIdx[p.tool_use_id];
+      if (i == null) continue;
+      st.ci[i].c = ciLen(p.content); delete st.ci[i].i; delete st.ciIdx[p.tool_use_id];
+    }
+    return;
+  }
+  if (rec.type !== 'assistant') return;
+  const t = Date.parse(rec.timestamp || '') || 0;
+  for (const p of content) {
+    if (!p || p.type !== 'tool_use' || !p.id || p.id in st.ciIdx || st.ci.length >= CI_CAP) continue;
+    const inp = p.input || {}; const e = { t, k: 'x', s: st.sub ? 1 : 0, c: null, i: p.id };
+    if (p.name === 'Grep' || p.name === 'Glob') { e.k = 'g'; e.w = ciTerms(inp.pattern); }
+    else if (p.name === 'Read') { e.k = 'r'; e.f = ciHash(inp.file_path); if (inp.offset != null) e.o = Number(inp.offset); if (inp.limit != null) e.l = Number(inp.limit); }
+    else if (CI_EDIT.has(p.name)) { e.k = 'e'; e.f = ciHash(inp.file_path || inp.notebook_path); }
+    else if (p.name === 'Bash' || p.name === 'PowerShell') {
+      const cmd = String(inp.command || '');
+      if (/code-index\.mjs/.test(cmd)) { e.k = 'i'; e.w = ciTerms(cmd); } else if (SEARCH_CMD.test(cmd)) { e.k = 'g'; e.w = ciTerms(cmd); } else e.k = 'b';
+    }
+    st.ciIdx[p.id] = st.ci.length; st.ci.push(e);
+  }
+}
+
+export function mergeCalls(states, { since = -Infinity, until = Infinity } = {}) {
+  const out = {}; const seen = new Set();
+  for (const s of states) {
+    for (const e of s.ci || []) {
+      if (e.t < since || e.t > until) continue;
+      const key = `${s.sid}|${e.t}|${e.k}|${e.f || ''}|${e.c}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const { i, ...rest } = e; void i;
+      (out[s.sid] ||= []).push(rest);
+    }
+  }
+  for (const a of Object.values(out)) a.sort((x, y) => x.t - y.t);
+  return out;
+}
+
+export const CI_BUCKETS = [['small', 500], ['medium', 5000], ['large', Infinity]]; // repo size in indexed files
+const ciBucket = (n) => (Number.isFinite(n) ? CI_BUCKETS.find(([, max]) => n < max)[0] : 'unknown');
+const CI_FALLBACK_CALLS = 5; const CI_WIDEN_CALLS = 3; const CI_REWORK_CALLS = 20; const CI_MATCH_MS = 10000;
+
+// Arm of each session of a feature: the first v2 holdout row of the session decides ('holdout' -> 't', 'control' -> 'c').
+function ciArms(scan, rows, feature) {
+  const arms = new Map();
+  for (const r of rows || []) {
+    if (r.feature !== feature || !r.session_id || arms.has(r.session_id)) continue;
+    if (r.arm !== 'holdout' && r.arm !== 'control') continue;
+    const s = scan.sessions?.get(r.session_id);
+    if (s && Number.isFinite(s.start)) arms.set(r.session_id, { arm: r.arm === 'holdout' ? 't' : 'c', proj: s.proj });
+  }
+  return arms;
+}
+const ciSummary = (d) => ({ treated_mean: d.treated_mean, control_mean: d.control_mean, diff: d.diff, lo: d.lo, hi: d.hi });
+const ciCompare = (sessions, seed) => ciSummary(holdoutDifference(sessions, { seed }));
+// A positive difference (treated minus control) is a saving of the feature: the held-out arm runs without it.
+function ciVerdict(d, nT, nC, minTreated, what) {
+  if (d.diff == null) return { status: 'unproven', mature: false, reason: `${what}: ${nT} of ${minTreated} treated sessions, ${nC} control, no project has both arms` };
+  const mature = nT >= minTreated;
+  if (!mature) return { status: 'unproven', mature, reason: `${what}: ${nT} of ${minTreated} treated sessions, ${nC} control` };
+  if (d.lo > 0) return { status: 'proven', mature, reason: `${what}: 90% lower bound above 0` };
+  if (d.hi < 0) return { status: 'negative', mature, reason: `${what}: 90% upper bound below 0` };
+  return { status: 'unproven', mature, reason: `${what} interval spans 0` };
+}
+// the index of the call of one of `kinds` nearest in time to t, inside the match tolerance; -1 when none
+function ciNearest(calls, t, kinds) {
+  let best = -1; let bd = CI_MATCH_MS + 1;
+  for (let i = 0; i < calls.length; i++) { const d = Math.abs(calls[i].t - t); if (kinds.includes(calls[i].k) && d < bd) { bd = d; best = i; } }
+  return best;
+}
+const ciCallsAfter = (calls, from, n) => calls.slice(from + 1, from + 1 + n);
+const ciRate = (events, opportunities) => ({ events, opportunities, rate: opportunities ? events / opportunities : null });
+
+// Guard rates: activity of the feature's safeguards, never a benefit.
+export function codeIndexGuards({ scan, rows }) {
+  const calls = scan?.calls || {}; const sess = (r) => r.session || r.session_id || '';
+  const act = (a) => (rows || []).filter((r) => r.action === a);
+  let fb = 0; let fbOpp = 0;
+  for (const r of act('query')) {
+    if (!(r.empty || r.ambiguous)) continue;
+    fbOpp++;
+    const cs = calls[sess(r)] || []; const i = ciNearest(cs, r._t, ['i', 'g']);
+    if (i < 0) continue;
+    const w = cs[i].w || [];
+    if (ciCallsAfter(cs, i, CI_FALLBACK_CALLS).some((c) => c.k === 'g' && (c.w || []).some((x) => w.includes(x)))) fb++;
+  }
+  let wd = 0; let wdOpp = 0;
+  for (const r of act('rewrite')) {
+    if (r.kind !== 'read-narrow' || r.outcome !== 'rewritten') continue;
+    wdOpp++;
+    const cs = calls[sess(r)] || []; const i = ciNearest(cs, r._t, ['r']);
+    if (i < 0 || !cs[i].f) continue;
+    if (ciCallsAfter(cs, i, CI_WIDEN_CALLS).some((c) => c.k === 'r' && c.f === cs[i].f && (c.l == null || c.l > (cs[i].l ?? 0)))) wd++;
+  }
+  const shadow = act('shadow'); const mism = shadow.filter((r) => r.result === 'mismatch' || r.outcome === 'mismatch');
+  const rew = act('rewrite'); const reasons = {};
+  for (const r of rew) if (typeof r.outcome === 'string' && r.outcome.startsWith('pass:')) { const k = r.outcome.slice(5); reasons[k] = (reasons[k] || 0) + 1; }
+  return {
+    activity_only: true,
+    fallback: ciRate(fb, fbOpp), widen: ciRate(wd, wdOpp),
+    shadow: { ...ciRate(mism.length, shadow.length), missing: mism.reduce((n, r) => n + (Number(r.missing) || 0), 0) },
+    pass_through: { rows: Object.values(reasons).reduce((a, b) => a + b, 0), of_rewrites: rew.length, reasons },
+  };
+}
+
+// code_index: discovery tokens per session, held-out (treated) against control.
+export function codeIndexReader({ scan, telemetry, minTreated = HOLDOUT_MIN }) {
+  const calls = scan?.calls || {}; const rows = telemetry?.codeIndex || [];
+  const arms = ciArms(scan, telemetry?.holdout, 'code_index');
+  const injected = new Map();
+  for (const i of scan?.injections || []) if (i.feature === 'code_index') injected.set(i.sid, (injected.get(i.sid) || 0) + i.chars);
+  const files = new Map(); // project -> most indexed files any index row reports
+  for (const r of rows) if (r.action === 'index' && Number.isFinite(Number(r.files))) { const p = scan?.sessions?.get(r.session || r.session_id)?.proj; if (p) files.set(p, Math.max(files.get(p) || 0, Number(r.files))); }
+  const per = [];
+  for (const [sid, a] of arms) {
+    const cs = calls[sid] || []; const disc = cs.filter((c) => c.k === 'g' || c.k === 'r' || c.k === 'i');
+    const tokens = (disc.reduce((n, c) => n + (c.c || 0), 0) + (injected.get(sid) || 0)) * CI_TOKENS_PER_CHAR;
+    const firstEdit = cs.findIndex((c) => c.k === 'e');
+    per.push({ project: a.proj, arm: a.arm, bucket: ciBucket(files.get(a.proj)), tokens, calls: disc.length, before: firstEdit < 0 ? null : firstEdit });
+  }
+  const cmp = (sel, seed, set = per) => ciCompare(set.filter((s) => sel(s) != null).map((s) => ({ project: s.project, arm: s.arm, v: sel(s) })), seed);
+  const nT = per.filter((s) => s.arm === 't').length; const nC = per.length - nT;
+  const main = cmp((s) => s.tokens, 21);
+  const by_bucket = {};
+  for (const [b] of [...CI_BUCKETS, ['unknown']]) {
+    const set = per.filter((s) => s.bucket === b); if (!set.length) continue;
+    by_bucket[b] = { treated_n: set.filter((s) => s.arm === 't').length, control_n: set.filter((s) => s.arm === 'c').length, discovery_tokens: cmp((s) => s.tokens, 22, set) };
+  }
+  const v = ciVerdict(main, nT, nC, minTreated, 'holdout discovery tokens');
+  return {
+    feature: 'code_index', metric: 'discovery tokens per session (result chars / 2.4, plus the feature\'s own injected chars)', ...v,
+    treated_n: nT, control_n: nC, needed: minTreated, discovery_tokens: main, by_bucket,
+    secondary: { discovery_calls: cmp((s) => s.calls, 23), calls_before_first_edit: cmp((s) => s.before, 24) },
+    guards: codeIndexGuards({ scan, rows }),
+  };
+}
+
+// lesson_recall: per (session, file) with an anchored lesson that was edited, rework = Edit/Write calls on the file after the first plus
+// failing bash-exit runs within the next 20 calls of any edit of it; priced per call (scan.meanMainCall, scan.meanSubCall); arms compared per session.
+export function lessonRecallReader({ scan, telemetry, minTreated = HOLDOUT_MIN }) {
+  const calls = scan?.calls || {}; const rows = telemetry?.codeIndex || [];
+  const anchored = new Set();
+  for (const r of rows) if (r.action === 'recall' && typeof r.path === 'string' && (Array.isArray(r.lessons) ? r.lessons.length : Number(r.lessons)) > 0) anchored.add(r.path);
+  const fails = new Map();
+  for (const r of telemetry?.bashExit || []) if (r.failed && r.session_id) (fails.get(r.session_id) || fails.set(r.session_id, []).get(r.session_id)).push(r._t);
+  const arms = ciArms(scan, telemetry?.holdout, 'lesson_recall');
+  const mainU = scan?.meanMainCall || 0; const subU = scan?.meanSubCall || 0;
+  const per = []; let pairs = 0; let extraEdits = 0; let failing = 0;
+  if (anchored.size) for (const [sid, a] of arms) {
+    const cs = calls[sid] || []; const byFile = new Map();
+    cs.forEach((c, i) => { if (c.k === 'e' && c.f && anchored.has(c.f)) (byFile.get(c.f) || byFile.set(c.f, []).get(c.f)).push(i); });
+    if (!byFile.size) continue;
+    const failIdx = (fails.get(sid) || []).map((t) => { let n = 0; while (n < cs.length && cs[n].t <= t) n++; return n - 1; }).filter((j) => j >= 0);
+    let units = 0;
+    for (const idx of byFile.values()) {
+      pairs++;
+      const extra = idx.length - 1; const f = failIdx.filter((j) => idx.some((i) => j > i && j <= i + CI_REWORK_CALLS)).length;
+      extraEdits += extra; failing += f;
+      const price = idx.every((i) => cs[i].s) ? subU : mainU;
+      units += (extra + f) * price;
+    }
+    per.push({ project: a.proj, arm: a.arm, units });
+  }
+  const nT = per.filter((s) => s.arm === 't').length; const nC = per.length - nT;
+  const main = ciCompare(per.map((s) => ({ project: s.project, arm: s.arm, v: s.units })), 31);
+  return {
+    feature: 'lesson_recall', metric: 'rework units on files with anchored lessons (later edits plus failing runs in the next 20 calls)', ...ciVerdict(main, nT, nC, minTreated, 'holdout rework units'),
+    treated_n: nT, control_n: nC, needed: minTreated, anchored_files: anchored.size, session_files: pairs, extra_edits: extraEdits, failing_runs: failing, rework_units: main,
+  };
+}
+
 // ---- the ledger ------------------------------------------------------------------------------------------------
 
 const pct = (u, total) => (total > 0 ? (100 * u) / total : 0);
@@ -651,6 +847,10 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
   const costOf = (id) => pct([...(cells.get(id)?.values() || [])].reduce((s, r) => s + r.cost, 0), total);
   const hold = holdoutEstimates({ scan, rows: telemetry.holdout, registry, total, reviews, costOf });
   const holdOf = new Map(hold.map((h) => [h.feature, h]));
+  // L13: the code_index and lesson_recall outcome readers (a missing scan.calls or telemetry reads as no data: unproven)
+  const readers = new Map();
+  if (registry.some((e) => e.id === 'code_index')) readers.set('code_index', codeIndexReader({ scan, telemetry }));
+  if (registry.some((e) => e.id === 'lesson_recall')) readers.set('lesson_recall', lessonRecallReader({ scan, telemetry }));
   const features = registry.map((e) => {
     const m = cells.get(e.id) || new Map();
     const rows = [...m.values()];
@@ -675,6 +875,8 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     // 30 or more held-out sessions: the holdout estimate supersedes the estimator. Fewer: status is untouched, the counts show.
     if (ho?.mature) verdict = { status: ho.status, reason: ho.reason };
     else if (ho && verdict.status === 'unproven') verdict = { status: 'unproven', reason: ho.reason };
+    const rd = readers.get(e.id);
+    if (rd?.mature) verdict = { status: rd.status, reason: rd.reason };
     const prior = history[e.id] || [];
     const dep = deprecationVerdict([...prior, verdict.status], { infrastructure: !!e.infrastructure });
     const entry = {
@@ -686,6 +888,7 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
       net: hasEst ? { share_pct: pct(bs.point.net, total), lo_pct: net ? pct(net.lo, total) : null, hi_pct: net ? pct(net.hi, total) : null } : null,
       status: verdict.status, status_reason: verdict.reason, history: [...prior, verdict.status], deprecation: dep,
     };
+    if (rd) entry.outcome_reader = rd;
     if (e.id === 'plan_allowance') entry.allowance = allowanceOverrun(telemetry.allowance);
     if (ho) {
       entry.holdout = ho;
@@ -723,7 +926,7 @@ export const TELEMETRY_FILES = [
   ['coordinatorMessages', 'coordinator-messages.jsonl'], ['prWait', 'pr-wait.jsonl'], ['spawns', 'spawns.jsonl'], ['apiReviews', 'api-reviews.jsonl'],
   ['readCap', 'read-cap.jsonl'], ['reviewVerdicts', 'review-verdicts.jsonl'], ['allowance', 'allowance.jsonl'], ['ladderCheck', 'ladder-check.jsonl'],
   ['selfUpdate', 'self-update.jsonl'], ['artifactWatch', 'artifact-watch.jsonl'], ['checkpoint', 'checkpoint.jsonl'], ['statusChecks', 'status-checks.jsonl'],
-  ['sessionSignals', 'session-signals.jsonl'],
+  ['sessionSignals', 'session-signals.jsonl'], ['codeIndex', 'code-index.jsonl'], ['bashExit', 'bash-exit.jsonl'],
 ];
 
 // The resource queue's grants.jsonl (epoch-ms `ts`, `waitedMs`) read as telemetry rows: `at` ISO, `_t` ms, plus `event: 'queued'` and `wait_ms`
