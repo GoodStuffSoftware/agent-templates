@@ -1,0 +1,82 @@
+{
+  "schema": 1,
+  "registry": "https://registry.npmjs.org",
+  "pinned": "2026-12-07",
+  "note": "Versions and integrity values come from `npm view <pkg> version dist.integrity` (live lookup). The plugin fetches these tarballs on first build, verifies the sha512, and extracts only the listed files. Nothing in them is executed at fetch time.",
+  "runtime": {
+    "package": "web-tree-sitter",
+    "version": "0.27.2",
+    "integrity": "sha512-ZRo86GKI4aOSBAqOrPmCtriExI3xIzu1sNw/V6v3b4QGxrEmO19FGwbMNdyhw3MJLAZIw0xAV0oSpqX361eAyQ==",
+    "files": ["package.json", "web-tree-sitter.js", "web-tree-sitter.cjs", "web-tree-sitter.wasm"],
+    "entry": "web-tree-sitter.js",
+    "wasm": "web-tree-sitter.wasm"
+  },
+  "grammars": {
+    "javascript": {
+      "package": "tree-sitter-javascript",
+      "version": "0.25.0",
+      "integrity": "sha512-1fCbmzAskZkxcZzN41sFZ2br2iqTYP3tKls1b/HKGNPQUVOpsUxpmGxdN/wMqAk3jYZnYBR1dd/y/0avMeU7dw==",
+      "languages": {
+        "javascript": { "wasm": "tree-sitter-javascript.wasm", "extensions": [".js", ".mjs", ".cjs", ".jsx"] }
+      }
+    },
+    "typescript": {
+      "package": "tree-sitter-typescript",
+      "version": "0.23.2",
+      "integrity": "sha512-e04JUUKxTT53/x3Uq1zIL45DoYKVfHH4CZqwgZhPg5qYROl5nQjV+85ruFzFGZxu+QeFVbRTPDRnqL9UbU4VeA==",
+      "languages": {
+        "typescript": { "wasm": "tree-sitter-typescript.wasm", "extensions": [".ts", ".mts", ".cts"] },
+        "tsx": { "wasm": "tree-sitter-tsx.wasm", "extensions": [".tsx"] }
+      }
+    },
+    "python": {
+      "package": "tree-sitter-python",
+      "version": "0.25.0",
+      "integrity": "sha512-eCmJx6zQa35GxaCtQD+wXHOhYqBxEL+bp71W/s3fcDMu06MrtzkVXR437dRrCrbrDbyLuUDJpAgycs7ncngLXw==",
+      "languages": {
+        "python": { "wasm": "tree-sitter-python.wasm", "extensions": [".py", ".pyi"] }
+      }
+    },
+    "cpp": {
+      "package": "tree-sitter-cpp",
+      "version": "0.23.4",
+      "integrity": "sha512-qR5qUDyhZ5jJ6V8/umiBxokRbe89bCGmcq/dk94wI4kN86qfdV8k0GHIUEKaqWgcu42wKal5E97LKpLeVW8sKw==",
+      "languages": {
+        "cpp": { "wasm": "tree-sitter-cpp.wasm", "extensions": [".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hh", ".hxx", ".inl"] }
+      }
+    },
+    "c-sharp": {
+      "package": "tree-sitter-c-sharp",
+      "version": "0.24.0",
+      "integrity": "sha512-M7VLq8mZEmPz3HNyocw484Pdai/DdSycrSlFrLqzjmhUPqhph3VellWbtx9mWcyTXgHWpNQzymFDrLt8IIna5w==",
+      "maxInflated": 134217728,
+      "languages": {
+        "c-sharp": { "wasm": "tree-sitter-c_sharp.wasm", "extensions": [".cs"] }
+      }
+    },
+    "go": {
+      "package": "tree-sitter-go",
+      "version": "0.25.0",
+      "integrity": "sha512-APBc/Dq3xz/e35Xpkhb1blu5UgW+2E3RyGWawZSCNcbGwa7jhSQPS8KsUupuzBla8PCo8+lz9W/JDJjmfRa2tw==",
+      "languages": {
+        "go": { "wasm": "tree-sitter-go.wasm", "extensions": [".go"] }
+      }
+    },
+    "rust": {
+      "package": "tree-sitter-rust",
+      "version": "0.24.0",
+      "integrity": "sha512-NWemUDf629Tfc90Y0Z55zuwPCAHkLxWnMf2RznYu4iBkkrQl2o/CHGB7Cr52TyN5F1DAx8FmUnDtCy9iUkXZEQ==",
+      "languages": {
+        "rust": { "wasm": "tree-sitter-rust.wasm", "extensions": [".rs"] }
+      }
+    },
+    "java": {
+      "package": "tree-sitter-java",
+      "version": "0.23.5",
+      "integrity": "sha512-Yju7oQ0Xx7GcUT01mUglPP+bYfvqjNCGdxqigTnew9nLGoII42PNVP3bHrYeMxswiCRM0yubWmN5qk+zsg0zMA==",
+      "languages": {
+        "java": { "wasm": "tree-sitter-java.wasm", "extensions": [".java"] }
+      }
+    }
+  }
+}
