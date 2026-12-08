@@ -123,15 +123,16 @@ test('an ordinary 429 is retried and does not fail over', async () => {
   } finally { t.fx.cleanup(); }
 });
 
-test('explicit --target b: runs on b, and fails over only to the targets after it', async () => {
+test('explicit --target b: runs on b first, and fails over to the other targets of the review list (0.36.1)', async () => {
   const t = rig();
   try {
     const f = keyed({ [KB]: OK });
     const r = await t.run(f, { extra: ['--target', 'b'] });
     assert.equal(r.code, 0, r.out);
     assert.deepEqual(f.calls, { [KB]: 1 });
-    assert.deepEqual(resolveTargets('review', CFG_LIST, 'a').map((x) => x.name), ['a', 'b']);
-    assert.deepEqual(resolveTargets('review', CFG_LIST, 'b').map((x) => x.name), ['b']);
+    assert.deepEqual(resolveTargets('review', CFG_LIST, 'a').map((x) => x.name), ['a', PRIMARY, 'b']);
+    assert.deepEqual(resolveTargets('review', CFG_LIST, 'b').map((x) => x.name), ['b', PRIMARY, 'a']);
+    assert.deepEqual(resolveTargets('workers', CFG_LIST, 'b').map((x) => x.name), ['b'], 'workers keep the old rule: only the targets after the pin');
   } finally { t.fx.cleanup(); }
 });
 
