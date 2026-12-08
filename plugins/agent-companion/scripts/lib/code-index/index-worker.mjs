@@ -1,8 +1,8 @@
 // Code index worker (ADR 0011, plan 1.1 and 1.4): runs one index pass outside the session.
 //
 // A caller (CLI, hook kick) writes a job file and starts this file detached and hidden with startWorker(job). The worker
-// takes the store's single-writer lock (<state>/code-index/lock.json; a held lock means "skip", a dead pid or a lock
-// older than LOCK_MAX_MS is broken), drops to below-normal priority, runs the job through indexer.mjs and removes the lock.
+// takes the store's single-writer lock (<state>/code-index/lock.json; a held lock means "skip", a lock whose pid is dead is
+// broken, a live pid never is, however old; the holder refreshes the lock's timestamp as batches finish), drops to below-normal priority, runs the job through indexer.mjs and removes the lock.
 // Large passes (kind build) go through the machine resource queue when it is present (box:4, label code-index); small ones run directly.
 //
 // Job: { kind: 'view' | 'paths' | 'build', root?, paths?, searchRoots?, excludes?, retry? }
@@ -10,58 +10,23 @@
 // Every spawn sets windowsHide: true. Fail open: any failure is logged and the process exits 0.
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, openSync, closeSync, writeSync, readFileSync, writeFileSync, unlinkSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, appendFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { constants as osConstants, setPriority } from 'node:os';
 import { stateRootPath } from '../../../hooks/lib/context.mjs';
-import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable } from './db.mjs';
+import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable, takeLock, dropLock, lockHolder, lockPath, touchLock, adoptLock, LOCK_MAX_MS } from './db.mjs';
 import { reindexView, reindexPaths, reindexRoots } from './indexer.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
-export const LOCK_MAX_MS = 2 * 60 * 60 * 1000;
 export const QUEUE_BOX_UNITS = 4;
 
-export const lockPath = () => join(codeIndexDir(), 'lock.json');
+// The single-writer lock lives in db.mjs (the indexer, gc and anchor writes take it themselves); re-exported for callers and tests.
+export { takeLock, dropLock, lockHolder, lockPath, LOCK_MAX_MS };
 export const logPath = () => join(codeIndexDir(), 'build.log');
 const jobsDir = () => { const d = join(codeIndexDir(), 'jobs'); try { mkdirSync(d, { recursive: true }); } catch { /* fail open */ } return d; };
 
 function readJson(p) { try { return JSON.parse(readFileSync(p, 'utf8')); } catch { return null; } }
-function pidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
-}
-
-/** The live holder of the store lock ({ pid, at, ... }), else null. */
-export function lockHolder(now = Date.now(), path = lockPath()) {
-  const l = readJson(path);
-  if (!l) return null;
-  if (!pidAlive(l.pid) || now - Number(l.at || 0) > LOCK_MAX_MS) return null;
-  return l;
-}
-
-/** Take the single-writer lock (O_EXCL); breaks a stale one. True when this process now holds it. */
-export function takeLock(info = {}, path = lockPath()) {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = openSync(path, 'wx');
-      writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), ...info }));
-      closeSync(fd);
-      return true;
-    } catch (e) {
-      if (e?.code !== 'EEXIST') return false;
-      if (lockHolder(Date.now(), path)) return false;
-      try { unlinkSync(path); } catch { /* another process broke it first */ }
-    }
-  }
-  return false;
-}
-
-/** Remove the lock when this process owns it. */
-export function dropLock(path = lockPath()) {
-  const l = readJson(path);
-  if (l && l.pid === process.pid) { try { unlinkSync(path); } catch { /* gone */ } }
-}
 
 function log(line) {
   try { appendFileSync(logPath(), `${new Date().toISOString()} ${line}\n`); } catch { /* best effort */ }
@@ -129,8 +94,9 @@ export async function runJob(job, opts = {}) {
   try {
     try { setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch { /* best effort */ }
     db = openCodeDb(opts.dbPath ? { path: opts.dbPath } : {});
+    adoptLock(db, opts.lockPath || lockPath()); // this process holds the lock: the indexer's own write locks join it
     const parser = opts.parser !== undefined ? opts.parser : await loadParser();
-    const o = { parser, excludes: job.excludes || '', retry: !!job.retry };
+    const o = { parser, excludes: job.excludes || '', retry: !!job.retry, onProgress: () => touchLock(db) };
     let results;
     if (job.kind === 'paths') results = [await reindexPaths(db, job.root, job.paths || [], o)];
     else if (job.kind === 'build') results = await reindexRoots(db, job.searchRoots || [], o);

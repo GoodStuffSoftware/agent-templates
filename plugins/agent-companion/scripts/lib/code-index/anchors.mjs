@@ -8,6 +8,7 @@
 
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { transaction, withWriteLock } from './db.mjs';
 
 const FIELDS = ['repo', 'path', 'symbol', 'kind', 'sig_hash', 'body_hash', 'rev'];
 const MAX_DERIVED = 20;
@@ -134,6 +135,10 @@ export function suggestDerivedAnchors(db, memory, text, { frontmatter = parseAnc
 }
 
 function putRows(db, memory, origin, rows, now) {
+  withWriteLock(db, () => transaction(db, () => putRowsIn(db, memory, origin, rows, now)), { kind: 'anchors' });
+}
+
+function putRowsIn(db, memory, origin, rows, now) {
   db.prepare('DELETE FROM anchor WHERE memory = ? AND origin = ?').run(memory, origin);
   const ins = db.prepare(
     `INSERT INTO anchor(memory, origin, idx, repo_key, path, symbol, kind, sig_hash, body_hash, rev, status, resolved_path, checked_at)

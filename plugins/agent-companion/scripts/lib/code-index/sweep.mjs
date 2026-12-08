@@ -31,7 +31,7 @@
 import { lstatSync, readdirSync } from 'node:fs';
 import { join, dirname, sep } from 'node:path';
 import { viewFreshness, diffNameStatus, pathExclusion, looksBinary, MAX_FILE_BYTES, git } from './repos.mjs';
-import { getMeta, setMeta } from './db.mjs';
+import { getMeta, setMeta, withWriteLock, transaction, viewTokenizerStale } from './db.mjs';
 
 const RACY_MS = 2000;
 const SKIP_DIR_NAMES = new Set(['.git', 'node_modules']);
@@ -166,6 +166,8 @@ export async function sweepView(db, view, opts = {}) {
     } else if (known) res.changes.push({ path: p, status: 'D' });
   }
   res.changes.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  // Token rows built by an older tokenizer: ask for a whole-view pass (the caller's full-reindex route, a background worker), which rebuilds them.
+  if (!full && viewTokenizerStale(db, view.view_id)) full = true;
   res.full = full;
   const partial = res.changes.length > maxChanges;
   if (partial) res.changes = res.changes.slice(0, maxChanges);
@@ -177,8 +179,10 @@ export async function sweepView(db, view, opts = {}) {
     } catch (e) { return { ...res, status: 'error', error: String(e && e.message || e) }; }
   }
   if (commit && (reindex || res.status === 'unchanged')) {
-    setMeta(db, metaKey(view.view_id), JSON.stringify(newSnap));
-    db.prepare('UPDATE view SET swept_at = ? WHERE view_id = ?').run(now, view.view_id);
+    withWriteLock(db, () => transaction(db, () => {
+      setMeta(db, metaKey(view.view_id), JSON.stringify(newSnap));
+      db.prepare('UPDATE view SET swept_at = ? WHERE view_id = ?').run(now, view.view_id);
+    }), { kind: 'sweep' });
   }
   return res;
 }

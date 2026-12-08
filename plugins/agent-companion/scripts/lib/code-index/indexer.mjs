@@ -16,9 +16,9 @@
 // Writes only. Never runs in a hook (parsing loads WASM); the worker (index-worker.mjs) calls it outside the session.
 // Zero dependencies: node built-ins plus the sibling modules.
 
-import { readFileSync, lstatSync } from 'node:fs';
+import { readFileSync, lstatSync, existsSync } from 'node:fs';
 import { extname, basename } from 'node:path';
-import { transaction, setMeta, internName } from './db.mjs';
+import { transaction, setMeta, getMeta, internName, withWriteLock, touchLock, TOKENIZER_VERSION, viewTokenizerStale } from './db.mjs';
 import { tokenString, symbolFtsText } from './tokens.mjs';
 import {
   normPath, originKey, repoKey, repoInfo, listViewFiles, listViews, discoverRepos, mergeBase, git, hashFile,
@@ -136,16 +136,27 @@ function clearContentRows(db, contentId) {
   dc.run(contentId);
 }
 
-/** Insert (or, with replaceId, replace) one content row with its symbols, xrefs and FTS rows. Call inside a transaction. */
-function writeContent(db, { oid, size, text, parsed, replaceId, now }) {
-  let contentId = replaceId;
-  if (contentId) {
+const isRetryRow = (row, retry) => !!(retry && row && (row.parse === 'idents-only' || row.parse === 'error') && row.lang);
+
+/**
+ * Write one content row with its symbols, xrefs and FTS rows. Call inside the write transaction: the stored row is looked up
+ * here, not before the batch, so a row another writer added or gc removed in between is handled (INSERT ... ON CONFLICT(oid)
+ * DO NOTHING). Returns the content id; an existing row is rewritten only when it is a retry target.
+ */
+function writeContent(db, { oid, size, text, parsed, retry, now }) {
+  const row = db.prepare('SELECT content_id, parse, lang FROM content WHERE oid = ?').get(oid);
+  let contentId;
+  if (row) {
+    contentId = Number(row.content_id);
+    if (!isRetryRow(row, retry)) return contentId;
     clearContentRows(db, contentId);
     db.prepare('UPDATE content SET lang=?, size=?, parse=?, parser=?, indexed_at=? WHERE content_id=?')
       .run(parsed.lang, size, parsed.parse, parsed.parser, now, contentId);
   } else {
-    contentId = Number(db.prepare('INSERT INTO content(oid, lang, size, parse, parser, indexed_at) VALUES (?,?,?,?,?,?)')
-      .run(oid, parsed.lang, size, parsed.parse, parsed.parser, now).lastInsertRowid);
+    const ins = db.prepare('INSERT INTO content(oid, lang, size, parse, parser, indexed_at) VALUES (?,?,?,?,?,?) ON CONFLICT(oid) DO NOTHING')
+      .run(oid, parsed.lang, size, parsed.parse, parsed.parser, now);
+    if (Number(ins.changes) === 0) return Number(db.prepare('SELECT content_id FROM content WHERE oid = ?').get(oid).content_id);
+    contentId = Number(ins.lastInsertRowid);
   }
   db.prepare('INSERT INTO content_fts(rowid, idents) VALUES (?, ?)').run(contentId, tokenString(text));
   const insSym = db.prepare(`INSERT INTO symbol(content_id, ord, parent_ord, name_id, qual, kind, sig, sig_hash, body_hash, start_line, end_line)
@@ -165,9 +176,15 @@ function writeContent(db, { oid, size, text, parsed, replaceId, now }) {
 }
 
 /** Parse outside any transaction (WASM, slow); returns the write job for one file. */
-async function prepareFile(root, f, parser, replaceId) {
+async function prepareFile(root, f, parser, { textOnly = false } = {}) {
   const text = readText(root, f.path);
-  if (text === null) return null;
+  if (text === null) return { skip: 'unreadable' };
+  // The OID came from the listing, minutes ago in a long build. A file edited since then would store its new text under the old OID
+  // (and every view sharing that OID would serve it), so the file must still match the listing's mtime and size: else skip, stay dirty.
+  let st = null;
+  try { st = lstatSync(`${root}/${f.path}`); } catch { /* gone */ }
+  if (!st || Math.floor(st.mtimeMs) !== f.mtimeMs || st.size !== f.size) return { skip: 'changed' };
+  if (textOnly) return { text };
   const lang = languageOf(f.path, parser);
   let res = null;
   let failed = false;
@@ -176,7 +193,18 @@ async function prepareFile(root, f, parser, replaceId) {
   }
   const parsed = normalizeParse(res, { lang, parserName: parser?.name || null });
   if (failed) parsed.parse = 'error';
-  return { oid: f.oid, size: f.size, text, parsed, replaceId };
+  return { oid: f.oid, size: f.size, text, parsed };
+}
+
+/** Record that a view's token rows are current; once every live view that still exists on disk is, the store is current too. */
+function markViewTokenized(db, viewId) {
+  setMeta(db, `tokenizer.view.${viewId}`, String(TOKENIZER_VERSION));
+  for (const v of db.prepare("SELECT view_id, path FROM view WHERE state = 'live'").all()) {
+    if (!existsSync(v.path)) continue; // a vanished view is dropped by the full sweep; it must not hold the store back
+    if (Number(getMeta(db, `tokenizer.view.${v.view_id}`) || 0) < TOKENIZER_VERSION) return;
+  }
+  setMeta(db, 'tokenizer', String(TOKENIZER_VERSION));
+  _retokDone.delete(db);
 }
 
 // ---- reindex: a whole view --------------------------------------------------------------------------------------
@@ -187,6 +215,10 @@ async function prepareFile(root, f, parser, replaceId) {
  * { ok, reason?, repoKey, viewId, kind, files, added, changed, unchanged, deleted, skipped, errors, anchors, ms }.
  */
 export async function reindexView(db, root, opts = {}) {
+  return withWriteLock(db, () => reindexViewLocked(db, root, opts), { kind: 'view' });
+}
+
+async function reindexViewLocked(db, root, opts) {
   const t0 = Date.now();
   const now = opts.now ?? Date.now();
   const info = repoInfo(root);
@@ -216,6 +248,7 @@ export async function reindexView(db, root, opts = {}) {
   const stats = { files: listing.files.length, added: 0, changed: 0, unchanged: 0, deleted: 0, skipped: listing.skipped.length, errors: 0 };
   const retryable = (r) => opts.retry && (r.parse === 'idents-only' || r.parse === 'error') && !!r.lang && !!opts.parser;
 
+  const retok = viewTokenizerStale(db, viewId); // token rows built by an older tokenizer: rebuild them in this pass
   const work = [];
   const keep = new Set();
   for (const f of listing.files) {
@@ -223,7 +256,8 @@ export async function reindexView(db, root, opts = {}) {
     const prev = stored.get(f.path);
     if (prev && prev.oid === f.oid && !retryable(prev)) {
       stats.unchanged++;
-      if (prev.mtime_ms !== f.mtimeMs || prev.size !== f.size) work.push({ f, touch: true });
+      if (retok) work.push({ f, prev, retok: true });
+      else if (prev.mtime_ms !== f.mtimeMs || prev.size !== f.size) work.push({ f, prev, touch: true });
       continue;
     }
     work.push({ f, prev });
@@ -238,44 +272,87 @@ export async function reindexView(db, root, opts = {}) {
     });
     stats.deleted = gone.length;
   }
-  transaction(db, () => setMeta(db, 'last_index_at', String(now)));
+  transaction(db, () => {
+    setMeta(db, 'last_index_at', String(now));
+    if (retok && !stats.retokSkipped) markViewTokenized(db, viewId);
+  });
 
   let anchors = null;
   if (kind === 'main' && opts.anchors !== false) anchors = checkAnchors(db, { repoKey: key, now });
   return { ok: true, repoKey: key, viewId, kind, ...stats, anchors, ms: Date.now() - t0 };
 }
 
+const _retokDone = new WeakMap(); // db -> content ids whose token rows were rebuilt in this process
+
+/** Replace a content row's token rows (and its symbols' FTS text) from the file text; symbols, xrefs and parse info stay. */
+function rewriteTokens(db, contentId, text) {
+  const dc = db.prepare('DELETE FROM content_fts WHERE rowid = ?');
+  dc.setReadBigInts(true);
+  dc.run(contentId);
+  db.prepare('INSERT INTO content_fts(rowid, idents) VALUES (?, ?)').run(contentId, tokenString(text));
+  const del = db.prepare('DELETE FROM symbol_fts WHERE rowid = ?');
+  del.setReadBigInts(true);
+  const ins = db.prepare('INSERT INTO symbol_fts(rowid, name, qual, sig) VALUES (?,?,?,?)');
+  for (const s of db.prepare('SELECT s.symbol_id, n.name, s.qual, s.sig FROM symbol s JOIN name n ON n.name_id = s.name_id WHERE s.content_id = ?').all(contentId)) {
+    del.run(s.symbol_id);
+    ins.run(s.symbol_id, symbolFtsText(s.name), symbolFtsText(s.qual), s.sig ? tokenString(s.sig) : '');
+  }
+}
+
 /** Parse and write the changed files in batches; one short write transaction per batch. */
 async function applyWork(db, root, viewId, work, stats, opts, now) {
   const parser = opts.parser || null;
+  const retry = !!(opts.retry && parser);
   const find = db.prepare('SELECT content_id, parse, lang FROM content WHERE oid = ?');
   const upView = db.prepare(`INSERT INTO view_file(view_id, path, content_id, mtime_ms, size) VALUES (?,?,?,?,?)
     ON CONFLICT(view_id, path) DO UPDATE SET content_id=excluded.content_id, mtime_ms=excluded.mtime_ms, size=excluded.size`);
+  let done = _retokDone.get(db);
+  if (!done) { done = new Set(); _retokDone.set(db, done); }
   for (let i = 0; i < work.length; i += BATCH) {
     const slice = work.slice(i, i + BATCH);
     const prepared = [];
     for (const w of slice) {
-      if (w.touch) { prepared.push({ w }); continue; }
-      const existing = find.get(w.f.oid);
-      const wantRetry = existing && opts.retry && (existing.parse === 'idents-only' || existing.parse === 'error') && existing.lang && parser;
-      if (existing && !wantRetry) { prepared.push({ w, contentId: Number(existing.content_id) }); continue; }
-      const job = await prepareFile(root, w.f, parser, existing ? Number(existing.content_id) : undefined);
-      if (!job) { stats.errors++; prepared.push({ w, skip: true }); continue; }
-      prepared.push({ w, job });
+      if (w.retok && w.prev && !done.has(Number(w.prev.content_id))) {
+        // Token rows from an older tokenizer: rebuild them from the file's text (parse results stay).
+        const j = await prepareFile(root, w.f, null, { textOnly: true });
+        if (j.skip) { stats.skipped++; stats.retokSkipped = (stats.retokSkipped || 0) + 1; continue; }
+        prepared.push({ w, retokText: j.text });
+        continue;
+      }
+      if (w.touch || w.retok) { prepared.push({ w }); continue; }
+      const existing = find.get(w.f.oid); // only decides whether to parse; the write transaction looks the row up again
+      if (existing && !isRetryRow(existing, retry)) { prepared.push({ w }); continue; }
+      const job = await prepareFile(root, w.f, parser);
+      if (job.skip) { if (job.skip === 'unreadable') stats.errors++; else stats.skipped++; continue; }
+      prepared.push({ w, job: { ...job, retry } });
     }
     transaction(db, () => {
       for (const p of prepared) {
-        if (p.skip) continue;
-        let contentId = p.contentId;
+        const { w } = p;
+        if (p.retokText !== undefined) {
+          const row = find.get(w.f.oid);
+          if (!row) { stats.skipped++; stats.retokSkipped = (stats.retokSkipped || 0) + 1; continue; }
+          rewriteTokens(db, Number(row.content_id), p.retokText);
+          done.add(Number(row.content_id));
+        }
+        if (w.touch || w.retok) {
+          if (w.f.mtimeMs !== w.prev?.mtime_ms || w.f.size !== w.prev?.size) db.prepare('UPDATE view_file SET mtime_ms=?, size=? WHERE view_id=? AND path=?').run(w.f.mtimeMs, w.f.size, viewId, w.f.path);
+          continue;
+        }
+        let contentId;
         if (p.job) {
           contentId = writeContent(db, { ...p.job, now });
           if (p.job.parsed.parse === 'error') stats.errors++;
+        } else {
+          const row = find.get(w.f.oid);
+          if (!row) { stats.skipped++; continue; } // content row gone since the decision (gc): the file stays dirty for the next pass
+          contentId = Number(row.content_id);
         }
-        if (p.w.touch) { db.prepare('UPDATE view_file SET mtime_ms=?, size=? WHERE view_id=? AND path=?').run(p.w.f.mtimeMs, p.w.f.size, viewId, p.w.f.path); continue; }
-        upView.run(viewId, p.w.f.path, contentId, p.w.f.mtimeMs, p.w.f.size);
-        if (p.w.prev) stats.changed++; else stats.added++;
+        upView.run(viewId, w.f.path, contentId, w.f.mtimeMs, w.f.size);
+        if (w.prev) stats.changed++; else stats.added++;
       }
     });
+    touchLock(db);
     if (typeof opts.onProgress === 'function') { try { opts.onProgress({ done: Math.min(i + BATCH, work.length), total: work.length }); } catch { /* ignore */ } }
   }
 }
@@ -288,6 +365,10 @@ async function applyWork(db, root, viewId, work, stats, opts, now) {
  * Returns the same shape as reindexView.
  */
 export async function reindexPaths(db, root, paths, opts = {}) {
+  return withWriteLock(db, () => reindexPathsLocked(db, root, paths, opts), { kind: 'paths' });
+}
+
+async function reindexPathsLocked(db, root, paths, opts) {
   const t0 = Date.now();
   const now = opts.now ?? Date.now();
   const info = repoInfo(root);
@@ -354,6 +435,10 @@ export async function reindexPaths(db, root, paths, opts = {}) {
  * Returns the per-view results. opts as reindexView, plus roots-level onView(result).
  */
 export async function reindexRoots(db, searchRoots, opts = {}) {
+  return withWriteLock(db, () => reindexRootsLocked(db, searchRoots, opts), { kind: 'build' });
+}
+
+async function reindexRootsLocked(db, searchRoots, opts) {
   const results = [];
   const seen = new Set();
   for (const repo of discoverRepos(searchRoots)) {
@@ -375,12 +460,12 @@ export async function reindexRoots(db, searchRoots, opts = {}) {
 
 /** Delete content rows no view references (symbols, xrefs and FTS rows with them). Returns the number removed. */
 export function gcOrphanContent(db) {
-  return transaction(db, () => {
+  return withWriteLock(db, () => transaction(db, () => {
     const orphans = db.prepare('SELECT content_id FROM content WHERE content_id NOT IN (SELECT content_id FROM view_file)').all();
     const del = db.prepare('DELETE FROM content WHERE content_id = ?');
     for (const o of orphans) { clearContentRows(db, o.content_id); del.run(o.content_id); }
     return orphans.length;
-  });
+  }), { kind: 'gc' });
 }
 
 // ---- anchor staleness (plan 1.9) ---------------------------------------------------------------------------------
@@ -388,14 +473,15 @@ export function gcOrphanContent(db) {
 const lastSegment = (qual) => String(qual).split(/::|\.|#|\//).filter(Boolean).pop() || String(qual);
 
 /** A moved file: the newest `R` line in recent history whose old path is `path`; '' when none. */
-function renamedTo(viewRoot, path) {
+function renameMap(viewRoot) {
+  const map = new Map();
   const out = git(viewRoot, ['log', '-M', '--diff-filter=R', '--name-status', '--format=', '-n', String(RENAME_LOG_LIMIT)]);
-  if (!out) return '';
+  if (!out) return map;
   for (const line of out.split(/\r?\n/)) {
     const m = /^R\d*\t([^\t]+)\t([^\t]+)$/.exec(line);
-    if (m && m[1] === path) return m[2];
+    if (m && !map.has(m[1])) map.set(m[1], m[2]); // newest first: the first line for an old path wins
   }
-  return '';
+  return map;
 }
 
 /**
@@ -403,7 +489,11 @@ function renamedTo(viewRoot, path) {
  * path-only while the file exists) and resolved_path. Nothing is deleted. opts: { repoKey, paths, now }.
  * Returns { checked, fresh, changed, stale, moved, missing, pathOnly }.
  */
-export function checkAnchors(db, { repoKey: onlyKey, paths, now = Date.now() } = {}) {
+export function checkAnchors(db, opts = {}) {
+  return withWriteLock(db, () => checkAnchorsLocked(db, opts), { kind: 'anchors' });
+}
+
+function checkAnchorsLocked(db, { repoKey: onlyKey, paths, now = Date.now() } = {}) {
   const tally = { checked: 0, fresh: 0, changed: 0, stale: 0, moved: 0, missing: 0, pathOnly: 0 };
   let rows = onlyKey
     ? db.prepare('SELECT * FROM anchor WHERE repo_key = ?').all(onlyKey)
@@ -430,6 +520,15 @@ export function checkAnchors(db, { repoKey: onlyKey, paths, now = Date.now() } =
   const sigMatch = db.prepare(`SELECT vf.path AS path FROM symbol s JOIN name n ON n.name_id = s.name_id
     JOIN view_file vf ON vf.content_id = s.content_id WHERE vf.view_id = ? AND n.name = ? AND s.sig_hash = ? ORDER BY vf.path LIMIT 1`);
   const upd = db.prepare(`UPDATE anchor SET status=?, resolved_path=?, checked_at=? WHERE memory=? AND origin=? AND idx=?`);
+
+  // One git log per view, run before the write transaction (a missing anchor file is the only thing that needs it).
+  const renames = new Map(); // view root -> Map(old path -> new path)
+  for (const a of rows) {
+    const view = viewFor(a.repo_key);
+    if (!view || !a.path || renames.has(view.root) || fileAt.get(view.viewId, a.path)) continue;
+    renames.set(view.root, renameMap(view.root));
+  }
+  const renamedTo = (root, path) => renames.get(root)?.get(path) || '';
 
   transaction(db, () => {
     for (const a of rows) {

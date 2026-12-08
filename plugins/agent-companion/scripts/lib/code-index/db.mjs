@@ -10,12 +10,13 @@
 //   SCHEMA_VERSION, TRANSCRIPTS_SCHEMA_VERSION,
 //   openCodeDb(opts), openTranscriptsDb(opts), closeDb(db),
 //   transaction(db, fn), getMeta(db, key), setMeta(db, key, value),
-//   internName(db, name), compressText(str), decompressText(buf)
+//   internName(db, name), compressText(str), decompressText(buf),
+//   withWriteLock(db, fn), takeLock, dropLock, refreshLock, touchLock, adoptLock, lockHolder, lockPath, LockBusyError
 // Opened handles are plain node:sqlite DatabaseSync objects (prepare/exec/run).
 
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
-import { mkdirSync, existsSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { mkdirSync, existsSync, openSync, closeSync, writeSync, readFileSync, writeFileSync, unlinkSync, statSync } from 'node:fs';
 import * as zlib from 'node:zlib';
 import { stateDir } from '../../../hooks/lib/context.mjs';
 
@@ -172,9 +173,12 @@ function migrate(db, migrations, target) {
   let v = schemaVersionOf(db);
   if (v > target) throw new Error(`code-index store schema ${v} is newer than this plugin (${target})`);
   while (v < target) {
-    const sql = migrations[v];
     db.exec('BEGIN IMMEDIATE');
     try {
+      // Read the version again under the write lock: a second first-open that waited here must not run the DDL twice.
+      v = schemaVersionOf(db);
+      if (v >= target) { db.exec('COMMIT'); break; }
+      const sql = migrations[v];
       if (v === 0) db.exec('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID');
       db.exec(sql);
       v += 1;
@@ -210,6 +214,7 @@ export function openCodeDb(opts = {}) {
   const busyTimeoutMs = opts.busyTimeoutMs ?? (readOnly ? 50 : 5000);
   if (readOnly && !existsSync(path)) throw new Error('code index not built');
   const db = openRaw(path, { readOnly, busyTimeoutMs });
+  if (!readOnly && path !== ':memory:') lockState(db).path = join(dirname(path), 'lock.json');
   try {
     if (readOnly) {
       if (schemaVersionOf(db) < SCHEMA_VERSION) throw new Error('code index schema too old');
@@ -270,6 +275,123 @@ export function transaction(db, fn) {
   }
 }
 
+// ---- single-writer lock ------------------------------------------------------------------------------------------
+// One lock file next to code.db (<state>/code-index/lock.json: { pid, at, kind }). Every library write path (indexer,
+// gc, anchor writes, sweep bookkeeping) runs inside withWriteLock, so the worker, the CLI and a hook-time freshen never
+// write at once. The holder refreshes `at` as it makes progress; a lock is broken only when its pid is dead, never by age
+// alone (a long build is a live holder). Locking is per process and re-entrant per db handle.
+
+export const LOCK_MAX_MS = 2 * 60 * 60 * 1000; // heartbeat age worth a log line; no longer a reason to break a live lock
+export const LOCK_WAIT_MS = 3000;
+export const lockPath = () => join(codeIndexDir(), 'lock.json');
+
+export class LockBusyError extends Error {
+  constructor(path) { super('code index is being written by another process'); this.name = 'LockBusyError'; this.code = 'ELOCKBUSY'; this.path = path; }
+}
+
+function readLockRaw(path) { try { return readFileSync(path, 'utf8'); } catch { return null; } }
+function parseLock(raw) { try { return JSON.parse(raw); } catch { return null; } }
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+}
+function sleepSync(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+
+/** The live holder of the lock ({ pid, at, ... }), else null. A file being written (empty or half-written, under 5 s old) counts as held. */
+export function lockHolder(now = Date.now(), path = lockPath()) {
+  const raw = readLockRaw(path);
+  if (raw === null) return null;
+  const l = parseLock(raw);
+  if (!l) {
+    try { return now - statSync(path).mtimeMs < 5000 ? { pid: 0, at: now, pending: true } : null; } catch { return null; }
+  }
+  return pidAlive(l.pid) ? l : null;
+}
+
+/** Take the single-writer lock (O_EXCL); breaks one whose pid is dead. True when this process now holds it. */
+export function takeLock(info = {}, path = lockPath()) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(path, 'wx');
+      writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), ...info }));
+      closeSync(fd);
+      return true;
+    } catch (e) {
+      if (e?.code !== 'EEXIST') return false;
+      if (lockHolder(Date.now(), path)) return false;
+      const raw = readLockRaw(path);
+      // Break only the dead lock we looked at: if another process already replaced it, leave the new one alone.
+      if (raw !== null && readLockRaw(path) === raw) { try { unlinkSync(path); } catch { /* another process broke it first */ } }
+    }
+  }
+  return false;
+}
+
+/** Remove the lock when this process owns it. */
+export function dropLock(path = lockPath()) {
+  const l = parseLock(readLockRaw(path) || '');
+  if (l && l.pid === process.pid) { try { unlinkSync(path); } catch { /* gone */ } }
+}
+
+/** Stamp `at` on a lock this process holds (progress heartbeat). */
+export function refreshLock(path = lockPath()) {
+  const l = parseLock(readLockRaw(path) || '');
+  if (l && l.pid === process.pid) { try { writeFileSync(path, JSON.stringify({ ...l, at: Date.now() })); } catch { /* best effort */ } }
+}
+
+const _locks = new WeakMap();
+function lockState(db) {
+  let s = _locks.get(db);
+  if (!s) { s = { path: '', depth: 0 }; _locks.set(db, s); }
+  return s;
+}
+
+/** Heartbeat for the lock this handle holds; call after each batch of a long write job. */
+export function touchLock(db) {
+  const s = _locks.get(db);
+  if (s && s.depth > 0 && s.path) refreshLock(s.path);
+}
+
+/** Tell a handle that its process already took the lock at `path` (the worker takes it before opening the db). Returns an undo. */
+export function adoptLock(db, path) {
+  const s = lockState(db);
+  const prev = { path: s.path, depth: s.depth };
+  s.path = path;
+  s.depth = 1;
+  return () => { s.path = prev.path; s.depth = prev.depth; };
+}
+
+/**
+ * Run fn (sync or async) holding the single-writer lock. Waits up to waitMs for another holder, then throws LockBusyError.
+ * Re-entrant per handle. A handle with no lock file (an in-memory db) just runs fn.
+ */
+export function withWriteLock(db, fn, { waitMs = LOCK_WAIT_MS, kind = 'write' } = {}) {
+  const s = lockState(db);
+  if (!s.path || s.depth > 0) {
+    if (s.path) s.depth++;
+    const done = () => { if (s.path) s.depth--; };
+    let r;
+    try { r = fn(); } catch (e) { done(); throw e; }
+    if (r && typeof r.then === 'function') return r.finally(done);
+    done();
+    return r;
+  }
+  const deadline = Date.now() + waitMs;
+  let wait = 10;
+  while (!takeLock({ kind }, s.path)) {
+    if (Date.now() >= deadline) throw new LockBusyError(s.path);
+    sleepSync(wait);
+    wait = Math.min(100, wait * 2);
+  }
+  s.depth = 1;
+  const release = () => { s.depth = 0; dropLock(s.path); };
+  let r;
+  try { r = fn(); } catch (e) { release(); throw e; }
+  if (r && typeof r.then === 'function') return r.finally(release);
+  release();
+  return r;
+}
+
 export function getMeta(db, key) {
   const r = db.prepare('SELECT value FROM meta WHERE key=?').get(key);
   return r ? r.value : null;
@@ -283,4 +405,10 @@ export function setMeta(db, key, value) {
 export function internName(db, name) {
   db.prepare('INSERT OR IGNORE INTO name(name) VALUES(?)').run(name);
   return db.prepare('SELECT name_id FROM name WHERE name=?').get(name).name_id;
+}
+
+/** True while this view token rows predate TOKENIZER_VERSION (the store is not yet marked current and the view not yet rebuilt). */
+export function viewTokenizerStale(db, viewId) {
+  if (Number(getMeta(db, 'tokenizer') || 0) >= TOKENIZER_VERSION) return false;
+  return Number(getMeta(db, `tokenizer.view.${viewId}`) || 0) < TOKENIZER_VERSION;
 }
