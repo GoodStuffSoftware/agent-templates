@@ -12,14 +12,14 @@
 // Fails open: any error lets the Read run unchanged. Read-dedupe (hooks/read-dedupe.mjs) is registered beside this and records what the
 // Read actually returned, so a capped Read is not mistaken for a whole-file one.
 
-import { openSync, readSync, closeSync, statSync } from 'node:fs';
+import { openSync, readSync, closeSync, statSync, realpathSync } from 'node:fs';
 import { resolve, extname, relative, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readStdin, opt, passthrough, writeAndExit, callerIsSubagent, appendLog, normalizePath } from './lib/context.mjs';
 import { isServedCall } from './lib/delegation.mjs';
 import { fileURLToPath } from 'node:url';
 
-const IS_MAIN = (() => { try { return !!process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]); } catch { return false; } })();
+const IS_MAIN = (() => { try { return !!process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]); } catch { return false; } })();
 const NARROW_CONTEXT = 3;
 
 // Code index narrowing (0.36.0, options code_index and code_index_read_narrow, both off by default): a symbol this agent named in its

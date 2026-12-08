@@ -11,8 +11,9 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { realpathSync } from 'node:fs';
 import { appendLog, opt, stateDir } from './context.mjs';
 
 const CLI = fileURLToPath(new URL('../../scripts/code-index.mjs', import.meta.url));
@@ -31,13 +32,53 @@ export async function loadRepos() { return (_repos ??= await import('../../scrip
 let _db;
 export async function loadDb() { return (_db ??= await import('../../scripts/lib/code-index/db.mjs')); }
 
-/** Nearest folder at or above `start` that holds a .git entry, else null. */
-export function findRoot(start) {
+/** Folder names that identify the repo at or above `cwd`: its own, plus the main checkout's when it is a linked worktree. [] outside a repo. Read-only .git files. */
+export function repoNamesFor(cwd) {
+  let d = String(cwd || '');
+  for (let i = 0; d && i < 40; i++) {
+    const dotGit = join(d, '.git');
+    if (existsSync(dotGit)) {
+      const names = [basename(d)];
+      try {
+        if (statSync(dotGit).isFile()) { // linked worktree: .git is a file "gitdir: <main>/.git/worktrees/<name>"
+          const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, 'utf8'));
+          const gd = m ? resolve(d, m[1].trim()) : '';
+          const common = gd && existsSync(join(gd, 'commondir')) ? resolve(gd, readFileSync(join(gd, 'commondir'), 'utf8').trim()) : '';
+          if (common) names.push(basename(dirname(common)));
+        }
+      } catch { /* the folder name alone */ }
+      return names;
+    }
+    const up = dirname(d);
+    if (up === d) break;
+    d = up;
+  }
+  return [];
+}
+
+/** Is the repo at or above `cwd` listed in code_index_projects (case-insensitive prefix of its folder name or of the main checkout's)? Empty list = no repo. */
+export function projectListed(cwd) {
+  try {
+    const wanted = String(opt('code_index_projects', '')).split(/[,;\s]+/).map((x) => x.trim().toLowerCase()).filter(Boolean);
+    if (!wanted.length) return false;
+    return repoNamesFor(cwd).some((n) => wanted.some((w) => n.toLowerCase().startsWith(w)));
+  } catch { return false; }
+}
+
+/**
+ * Nearest folder at or above `start` that holds a .git entry, else null. Scoped by default: while code_index is on, a repo that
+ * code_index_projects does not list gives null, so every code_index path (grep context, read narrowing, Bash rewrite) stays inside
+ * the list. Index upkeep and lesson recall pass { unscoped: true }.
+ */
+export function findRoot(start, { unscoped = false } = {}) {
   try {
     let d = String(start || '');
     if (!d) return null;
     for (let i = 0; i < 40; i++) {
-      if (existsSync(join(d, '.git'))) return d;
+      if (existsSync(join(d, '.git'))) {
+        if (!unscoped && opt('code_index', false) === true && !projectListed(d)) return null;
+        return d;
+      }
       const up = dirname(d);
       if (up === d) return null;
       d = up;
@@ -167,5 +208,5 @@ export function editedPath(p) {
 
 /** Hook entry guard: run `main` only when this file is the process script (so tests can import the handlers). */
 export function isMain(metaUrl) {
-  try { return !!process.argv[1] && resolve(fileURLToPath(metaUrl)) === resolve(process.argv[1]); } catch { return false; }
+  try { return !!process.argv[1] && realpathSync(fileURLToPath(metaUrl)) === realpathSync(process.argv[1]); } catch { return false; }
 }

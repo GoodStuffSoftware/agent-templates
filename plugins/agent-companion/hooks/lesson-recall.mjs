@@ -77,7 +77,7 @@ export async function recallFor(p) {
   const f = editedPath(p);
   if (!f) return '';
   const abs = isAbsolute(f) ? f : resolve(p.cwd || process.cwd(), f);
-  const root = findRoot(dirname(abs));
+  const root = findRoot(dirname(abs), { unscoped: true });
   if (!root) return '';
   const rel = relative(root, abs).split(sep).join('/');
   if (!rel || rel.startsWith('..')) return '';

@@ -744,7 +744,7 @@ export function lessonRecallReader({ scan, telemetry, minTreated = HOLDOUT_MIN }
   const anchored = new Set();
   for (const r of rows) if (r.action === 'recall' && typeof r.path === 'string' && (Array.isArray(r.lessons) ? r.lessons.length : Number(r.lessons)) > 0) anchored.add(r.path);
   const fails = new Map();
-  for (const r of telemetry?.bashExit || []) if (r.failed && r.session_id) (fails.get(r.session_id) || fails.set(r.session_id, []).get(r.session_id)).push(r._t);
+  for (const r of telemetry?.bashExit || []) if (r.failed && r.runner && r.session_id) (fails.get(r.session_id) || fails.set(r.session_id, []).get(r.session_id)).push(r._t);
   const arms = ciArms(scan, telemetry?.holdout, 'lesson_recall');
   const mainU = scan?.meanMainCall || 0; const subU = scan?.meanSubCall || 0;
   const per = []; let pairs = 0; let extraEdits = 0; let failing = 0;

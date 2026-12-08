@@ -1597,22 +1597,10 @@
       "description": "Only used while code_index is on. The largest answer one search prints, in tokens (counted as characters / 2.4, cut at a line). The answer ends with has_more and a cursor when it was cut. Default 1500.",
       "default": 1500
     },
-    "code_index_grep_narrow": {
-      "type": "boolean",
-      "title": "Code index: narrow Grep-tool searches",
-      "description": "Only used while code_index is on. On: a definition-shaped Grep-tool search is narrowed to the candidate files from the index. Off (default): the index answer is only added as context and the search is untouched. Turn on once shadow comparisons are clean.",
-      "default": false
-    },
     "code_index_read_narrow": {
       "type": "boolean",
       "title": "Code index: narrow whole-file Reads",
       "description": "Only used while code_index is on. On: a whole-file Read of a large source file may be narrowed to the symbol the session was searching for. Off (default): Reads are untouched.",
-      "default": false
-    },
-    "code_index_callgraph": {
-      "type": "boolean",
-      "title": "Code index: resolved call graph",
-      "description": "Only used while code_index is on. On: refs answers use a resolved call graph instead of name matches. Off (default) until the measured readout decides; refs are then name matches, labelled unresolved.",
       "default": false
     },
     "lesson_recall": {

@@ -10,30 +10,18 @@
 // Everything is off unless code_store is on. The line also needs code_index (so the holdout removes it) and transcript work needs
 // transcript_store. Fails open: any error is exit 0 with no output.
 
-import { basename, dirname, relative, resolve, isAbsolute, sep } from 'node:path';
+import { dirname, relative, resolve, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readStdin, opt, passthrough, writeAndExit } from './lib/context.mjs';
 import {
-  gateOn, findRoot, viewKey, loadRepos, openIndexRo, closeQuiet, kickCli, debounce, ageMs, appendDirty, logRow, editedPath, isMain,
+  gateOn, findRoot, viewKey, loadRepos, openIndexRo, closeQuiet, kickCli, debounce, ageMs, appendDirty, logRow, editedPath, isMain, projectListed,
 } from './lib/code-index-hook.mjs';
 
 const SWEEP_EVERY_MS = 6 * 3600 * 1000;
 const GC_EVERY_MS = 7 * 86400 * 1000;
 const CATCHUP_EVERY_MS = 30 * 1000;
+const FIRST_BUILD_EVERY_MS = 3600 * 1000;
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
-
-const listOf = (v) => String(v || '').split(/[,;\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
-
-/** Is the repo at `root` listed in code_index_projects (prefix of its folder name, or of the main checkout's folder name)? */
-async function projectListed(root) {
-  const wanted = listOf(opt('code_index_projects', ''));
-  if (!wanted.length) return false;
-  const { gitDirs } = await loadRepos();
-  const names = [basename(root)];
-  const d = gitDirs(root);
-  if (d) names.push(basename(dirname(d.commonDir)));
-  return names.some((n) => wanted.some((w) => n.toLowerCase().startsWith(w)));
-}
 
 export function sessionLine() {
   const script = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'code-index.mjs').split(sep).join('/');
@@ -44,21 +32,23 @@ export function sessionLine() {
 /** SessionStart. Returns the additionalContext text ('' for none). */
 export async function onSessionStart(p, { now = Date.now() } = {}) {
   if (!gateOn('code_store')) return '';
-  const root = findRoot(p.cwd);
+  const root = findRoot(p.cwd, { unscoped: true });
   const db = await openIndexRo();
-  if (!db) return '';
   try {
     if (root) {
       const r = await loadRepos();
       const head = r.readHead(root);
       let row = null;
-      try { row = db.prepare('SELECT head FROM view WHERE path = ?').get(r.normPath(root)); } catch { /* old schema */ }
-      if (row && head && row.head !== head && debounce('catchup', await viewKey(root), CATCHUP_EVERY_MS, now)) kickCli(['catchup', '--cwd', root], { cwd: root });
+      if (db) { try { row = db.prepare('SELECT head FROM view WHERE path = ?').get(r.normPath(root)); } catch { /* old schema */ } }
+      // No code.db, or no view for this repo: the first build (catch-up cannot create a view). Else catch up when HEAD moved.
+      if (!row) { if (debounce('build', await viewKey(root), FIRST_BUILD_EVERY_MS, now)) kickCli(['build', '--background', '--root', root], { cwd: root }); }
+      else if (head && row.head !== head && debounce('catchup', await viewKey(root), CATCHUP_EVERY_MS, now)) kickCli(['catchup', '--cwd', root], { cwd: root });
     }
+    if (!db) return '';
     if (debounce('sweep', 'all', SWEEP_EVERY_MS, now)) kickCli(['sweep']);
     if (ageMs('gc.json', now) > GC_EVERY_MS && debounce('gc', 'all', 6 * 3600 * 1000, now)) kickCli(['gc']);
     if (gateOn('transcript_store') && debounce('ingest-backfill', 'all', SWEEP_EVERY_MS, now)) kickCli(['ingest', '--backfill']);
-    if (root && gateOn('code_index') && await projectListed(root)) {
+    if (root && gateOn('code_index') && projectListed(root)) {
       const text = sessionLine();
       logRow('code_index', 'line', p, { where: 'session-start', chars: text.length });
       return text;
@@ -73,7 +63,7 @@ export async function onPostEdit(p, { now = Date.now() } = {}) {
   const f = editedPath(p);
   if (!f) return false;
   const abs = isAbsolute(f) ? f : resolve(p.cwd || process.cwd(), f);
-  const root = findRoot(dirname(abs));
+  const root = findRoot(dirname(abs), { unscoped: true });
   if (!root) return false;
   const rel = relative(root, abs).split(sep).join('/');
   if (!rel || rel.startsWith('..')) return false;
