@@ -2,7 +2,7 @@
 
 A local index of the definitions and text of your repos, across projects, and of your past session transcripts. An agent asks it one question and gets one short, capped answer, instead of a run of greps and reads. Everything here is **off by default** and costs nothing while off. Row formats are in [TELEMETRY.md](TELEMETRY.md); the saving is listed in [TOKEN-SAVINGS.md](TOKEN-SAVINGS.md).
 
-It replaces the opt-in code graph of 0.32.0 (the graphify tool, options `code_graph*`). The code graph stays through 0.36.0 so its trial can finish, and its removal is planned for a later release. A repo listed in `code_index_projects` gets no code-graph output: the code index wins there; every other repo behaves as in 0.35.1. The index needs no Python and no separate install.
+It replaces the opt-in code graph of 0.32.0 (the graphify tool, options `code_graph*`). The code graph stays through 0.36.0 so its trial can finish, and its removal is planned for a later release. While the code index is on, a repo listed in `code_index_projects` gets no code-graph output: the code index wins there; every other repo behaves as in 0.35.1. The index needs no Python and no separate install.
 
 ## Requirements
 

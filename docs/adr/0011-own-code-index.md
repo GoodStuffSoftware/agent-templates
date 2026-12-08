@@ -1,6 +1,6 @@
 # ADR 0011: our own cross-project code index and transcript index, linked to memories
 
-**Status:** Accepted (2026-12-07), release 0.36.0. Supersedes ADR 0009 (the code graph is removed in a later release).
+**Status:** Accepted (2026-12-07), release 0.36.0. Supersedes ADR 0009; the code graph is removed in a later release.
 **Date:** 2026-12-07
 **Owner:** agent-companion plugin (`plugins/agent-companion/`)
 **Code:** `scripts/code-index.mjs`, `scripts/lib/code-index/*.mjs`, `hooks/code-store.mjs`,
@@ -172,8 +172,8 @@ aider repo map https://aider.chat/docs/repomap.html.
    fallback rate at most 15% and widen rate at most 10%; added hook p95 at most 30 ms; store at most 2 GB and initial build at
    most 60 minutes on the operator's machine. `lesson_recall` default-on only when `proven`. The holdout keeps running after.
 4. **graphify removal**, deferred from 0.36.0 to a later release so the code-graph trial can finish. In 0.36.0 the code graph stays as in 0.35.1
-   for every repo not listed in `code_index_projects`, and a listed repo gets no code-graph output (the code index wins), checked at both
-   hook entry points; the first-sweep deletion below does not run until removal. When removal lands: delete `scripts/code-graph.mjs`, `hooks/lib/code-graph-nudge.mjs` and their tests;
+   for every repo not listed in `code_index_projects`, and, while the code index is on (`code_store` and `code_index`), a listed repo gets no code-graph output (the code index wins), checked at both
+   hook entry points and in the workspace repo scan; the first-sweep deletion below does not run until removal. When removal lands: delete `scripts/code-graph.mjs`, `hooks/lib/code-graph-nudge.mjs` and their tests;
    remove the advisory and subagent-context hooks' code-graph calls, the `code_graph*` options and the registry entry; ADR 0009
    is marked superseded. At removal the first sweep deletes `<state root>/state/code-graph/` once, quietly (`removeLegacyCodeGraph` in
    `scripts/lib/code-index/sweep.mjs`, marked done in the store's meta); `telemetry/code-graph.jsonl` stays for ledger history. Uninstalling the graphify Python package is the operator's

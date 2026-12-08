@@ -87,13 +87,45 @@ test('a repo in code_index_projects gets the code index and no code-graph output
   }
 });
 
+const ON = { CLAUDE_PLUGIN_OPTION_CODE_STORE: 'true', CLAUDE_PLUGIN_OPTION_CODE_INDEX: 'true', CLAUDE_PLUGIN_OPTION_CODE_INDEX_PROJECTS: 'trialapp' };
+
 test('a listed repo with a stale graph gets no background refresh either', () => {
-  const s = setup({ CLAUDE_PLUGIN_OPTION_CODE_INDEX_PROJECTS: 'trialapp' });
+  const s = setup(ON);
   try {
     // Make the graph stale: a moved HEAD would start a refresh for an unlisted repo.
     writeFileSync(join(s.repo, '.git', 'refs', 'heads', 'main'), `${'c'.repeat(40)}\n`);
     assert.equal(cgLines(ctxOf(startup(s))).length, 0);
     assert.deepEqual(rowsOf(s), [], 'no session-start row and no background start');
+  } finally { s.fx.cleanup(); }
+});
+
+test('with code_index off a listed repo keeps the code graph: no repo ends up with neither', () => {
+  for (const extra of [{ CLAUDE_PLUGIN_OPTION_CODE_INDEX_PROJECTS: 'trialapp' }, { ...ON, CLAUDE_PLUGIN_OPTION_CODE_INDEX: 'false' }]) {
+    const s = setup(extra);
+    try {
+      assert.match(ctxOf(startup(s)), /graph of this repo is ready/);
+      assert.match(ctxOf(grep(s)), /^\[code-graph\] /);
+      assert.deepEqual(rowsOf(s).map((r) => r.action).sort(), ['nudge', 'session-start']);
+    } finally { s.fx.cleanup(); }
+  }
+});
+
+test('a session in a plain folder: a listed repo below it gets no code graph, an unlisted one does', () => {
+  const s = setup({ ...ON, CLAUDE_PLUGIN_OPTION_CODE_GRAPH_PROJECTS: 'trialapp,otherapp' });
+  try {
+    const other = join(s.fx.dir, 'otherapp');
+    mkdirSync(join(other, '.git'), { recursive: true });
+    writeFileSync(join(other, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    const ws = runHook('hooks/advisory-b.mjs', { session_id: 'sess-guard', cwd: s.fx.dir, hook_event_name: 'SessionStart' }, { env: s.env, args: ['--event', 'session-start'] });
+    const out = ctxOf(ws);
+    assert.match(out, /otherapp/, out);
+    assert.doesNotMatch(out, /trialapp/, out);
+    assert.ok(rowsOf(s).every((r) => !/trialapp/.test(JSON.stringify(r))), 'no row names the listed repo');
+    // With the index off, the same folder serves both repos.
+    const s2 = setup({ CLAUDE_PLUGIN_OPTION_CODE_INDEX_PROJECTS: 'trialapp', CLAUDE_PLUGIN_OPTION_CODE_GRAPH_PROJECTS: 'trialapp' });
+    try {
+      assert.match(ctxOf(runHook('hooks/advisory-b.mjs', { session_id: 'sess-guard', cwd: s2.fx.dir, hook_event_name: 'SessionStart' }, { env: s2.env, args: ['--event', 'session-start'] })), /trialapp/);
+    } finally { s2.fx.cleanup(); }
   } finally { s.fx.cleanup(); }
 });
 

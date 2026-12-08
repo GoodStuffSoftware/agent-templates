@@ -82,13 +82,13 @@ export async function grepContext(p) {
     } finally { h.closeQuiet(db); }
   } catch { return ''; }
 }
-// Code-graph nudge (lib/code-graph-nudge.mjs, opt-in): context only, never a deny. Off costs one option read. A repo listed in
+// Code-graph nudge (lib/code-graph-nudge.mjs, opt-in): context only, never a deny. Off costs one option read. While the code index is on, a repo listed in
 // code_index_projects gets no code-graph output (the code index wins); the guard imports nothing while code_graph is off.
 export async function codeGraphUnlessIndexed(p) {
   try {
     if (String(opt('code_graph', 'off')).trim().toLowerCase() !== 'nudge') return '';
-    const { projectListed } = await import('./lib/code-index-hook.mjs');
-    if (projectListed(p?.cwd)) return '';
+    const { indexActiveFor } = await import('./lib/code-index-hook.mjs');
+    if (indexActiveFor(p?.cwd)) return '';
     return await codeGraphBeforeTool(p);
   } catch { return ''; }
 }

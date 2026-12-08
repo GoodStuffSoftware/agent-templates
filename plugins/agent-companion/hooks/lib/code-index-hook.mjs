@@ -65,6 +65,9 @@ export function projectListed(cwd) {
   } catch { return false; }
 }
 
+/** True when the code index is on (code_store and code_index) and the repo at or above `cwd` is in code_index_projects: the code index serves it. */
+export function indexActiveFor(cwd) { return gateOn('code_store', 'code_index') && projectListed(cwd); }
+
 /**
  * Nearest folder at or above `start` that holds a .git entry, else null. Scoped by default: while code_index is on, a repo that
  * code_index_projects does not list gives null, so every code_index path (grep context, read narrowing, Bash rewrite) stays inside

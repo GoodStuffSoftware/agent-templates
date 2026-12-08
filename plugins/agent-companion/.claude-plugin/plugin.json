@@ -1624,7 +1624,7 @@
     "code_index_projects": {
       "type": "string",
       "title": "Code index: repos it is on for",
-      "description": "Only consulted when code_index is on. Comma, semicolon or space separated. A repo matches when an entry is a case-insensitive prefix of the basename of its root folder, or of the main checkout's folder when the session runs in a linked worktree (so \"app\" matches app, app-2 and app-feature). When a session starts in a plain folder that is not itself in a git repo, the matching repos up to two levels below it count instead. Empty (default) matches nothing. A repo listed here gets no code-graph output (session-start line, nudges, background build) even while code_graph is on: the code index wins. Removal of code_graph is deferred to a later release.",
+      "description": "Only consulted when code_index is on. Comma, semicolon or space separated. A repo matches when an entry is a case-insensitive prefix of the basename of its root folder, or of the main checkout's folder when the session runs in a linked worktree (so \"app\" matches app, app-2 and app-feature). When a session starts in a plain folder that is not itself in a git repo, the matching repos up to two levels below it count instead. Empty (default) matches nothing. While code_store and code_index are on, a repo listed here gets no code-graph output (session-start line, nudges, background build) even while code_graph is on: the code index wins. With code_index off, a listed repo keeps code_graph. Removal of code_graph is deferred to a later release.",
       "default": ""
     },
     "code_index_budget_tokens": {

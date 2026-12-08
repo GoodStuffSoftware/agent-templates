@@ -30,6 +30,7 @@ import { createHash } from 'node:crypto';
 import { setPriority, constants as osConstants } from 'node:os';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { indexActiveFor } from '../hooks/lib/code-index-hook.mjs';
 import { opt, appendLog, stateDir, telemetryDir, stateRootPath, homeRoot } from '../hooks/lib/context.mjs';
 import { spawnSyncHidden } from './lib/proc.mjs';
 import { isMain } from './lib/is-main.mjs';
@@ -197,7 +198,13 @@ export function scanWorkspace(base, wanted, { maxDirs = WS_SCAN_MAX_DIRS, maxDep
  * in a repo, or nothing matches. Cached per folder (WS_CACHE_MS, and until code_graph_projects changes). Never spawns.
  * { repos, cached, capped }
  */
-export function workspaceRepos(cwd, { now = Date.now(), maxDirs = WS_SCAN_MAX_DIRS, refresh = false } = {}) {
+export function workspaceRepos(cwd, opts = {}) {
+  const r = workspaceReposAll(cwd, opts);
+  // The code index wins: a repo it serves (code_store and code_index on, repo in code_index_projects) gets no code graph.
+  return { ...r, repos: r.repos.filter((x) => !indexActiveFor(x.root)) };
+}
+
+function workspaceReposAll(cwd, { now = Date.now(), maxDirs = WS_SCAN_MAX_DIRS, refresh = false } = {}) {
   const none = { repos: [], cached: false, capped: false };
   try {
     if (String(opt('code_graph', 'off')).trim().toLowerCase() !== 'nudge') return none;
