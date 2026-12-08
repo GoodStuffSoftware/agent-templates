@@ -2,6 +2,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BENEFIT_FILTERS, projectTierGuardrail } from '../scripts/lib/feature-ledger-estimators-telemetry.mjs';
+import { outcomeCounters, finalizeOutcomes } from '../scripts/lib/feature-ledger-outcomes.mjs';
+
+// ---- transcript helpers (findings 4, 5): explicit minute offsets from a fixed start ----------------------------------------------------
+const T0 = Date.parse('2026-12-01T10:00:00.000Z');
+const iso = (min) => new Date(T0 + min * 60000).toISOString();
+let toolN = 0;
+const askLine = (min) => { const id = `toolu_f${++toolN}`; return { id, line: { type: 'assistant', timestamp: iso(min), message: { id: `msg_f${toolN}`, content: [{ type: 'tool_use', id, name: 'AskUserQuestion', input: { questions: [] } }] } } }; };
+const answer = (id, min) => ({ type: 'user', timestamp: iso(min), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'answered' }] } });
+const enqueue = (min, content) => ({ type: 'queue-operation', operation: 'enqueue', timestamp: iso(min), content });
+const feed = (lines) => { const st = {}; for (const l of lines) outcomeCounters(l, st); return finalizeOutcomes(st); };
 
 test('finding 1: resource_gate counts only grants that were blocked behind another run', () => {
   const f = BENEFIT_FILTERS.resource_gate_serialized;
@@ -31,4 +41,40 @@ test('finding 2: guardrail counts a landed high-risk writer only when no reviewe
   // a ten-leg release reviewed once by the lead reads 0, not 10
   const legs = Array.from({ length: 10 }, (_, i) => w(`l${i}`, { self_review_expected: false }));
   assert.equal(projectTierGuardrail({ spawns: legs, reviewVerdicts: [{ session_id: 's1', at: '2026-12-01T20:00:00Z' }] }).high_risk_unreviewed, 0);
+});
+
+test('finding 4: dialog_queue_minutes counts first non-notification enqueue to the answer, capped at 120 minutes, ignoring task-notifications', () => {
+  // a user message queued 3 min after the question opened, answered at minute 10: waited 7 minutes (not the 10 the dialog was open)
+  const a = askLine(0);
+  assert.equal(feed([a.line, enqueue(3, 'what about X?'), answer(a.id, 10)]).dialog_queue_minutes.count, 7);
+  // a second queued message does not move the start: still from the first
+  const b = askLine(0);
+  assert.equal(feed([b.line, enqueue(3, 'one'), enqueue(6, 'two'), answer(b.id, 10)]).dialog_queue_minutes.count, 7);
+  // a background task-notification enqueue is ignored: nobody waited to send it
+  const c = askLine(0);
+  assert.equal(feed([c.line, enqueue(2, '<task-notification><task-id>x</task-id></task-notification>'), answer(c.id, 30)]).dialog_queue_minutes.count, 0);
+  // ... and it does not shadow a real message queued after it
+  const d = askLine(0);
+  assert.equal(feed([d.line, enqueue(2, '<task-notification>done</task-notification>'), enqueue(20, 'real'), answer(d.id, 30)]).dialog_queue_minutes.count, 10);
+  // a dialog left open overnight counts 120 minutes, not 600
+  const e = askLine(0);
+  assert.equal(feed([e.line, enqueue(1, 'hi'), answer(e.id, 600)]).dialog_queue_minutes.count, 120);
+  // the cap is per dialog: two capped dialogs add 240
+  const f1 = askLine(0); const f2 = askLine(1000);
+  assert.equal(feed([f1.line, enqueue(1, 'hi'), answer(f1.id, 600), f2.line, enqueue(1001, 'hi'), answer(f2.id, 1600)]).dialog_queue_minutes.count, 240);
+});
+
+test('finding 5: noop_wakes drops a wake window that a human or peer message cut short', () => {
+  const wake = (min) => { const id = `toolu_w${++toolN}`; return [{ type: 'assistant', timestamp: iso(min), message: { id: `msg_w${toolN}`, content: [{ type: 'tool_use', id, name: 'ScheduleWakeup', input: { delaySeconds: 300, prompt: 'check', reason: 'wait' } }] } }, answer(id, min + 0.01)]; };
+  const check = (min, out) => { const id = `toolu_c${++toolN}`; return [{ type: 'assistant', timestamp: iso(min), message: { id: `msg_c${toolN}`, content: [{ type: 'tool_use', id, name: 'Bash', input: { command: 'tail -3 build.log' } }] } }, { type: 'user', timestamp: iso(min + 0.01), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: out }] } }]; };
+  const said = (min, kind) => ({ type: 'user', timestamp: iso(min), origin: { kind }, message: { role: 'user', content: 'hold on' } });
+  // control: four wakes, same output every time -> windows 1..3 close, windows 2 and 3 equal their predecessor: 2 no-ops
+  const quiet = (between) => [...wake(0), ...check(1, 'same'), ...wake(5), ...check(6, 'same'), ...(between || []), ...wake(10), ...check(11, 'same'), ...wake(15)];
+  assert.equal(feed(quiet()).noop_wakes.count, 2);
+  // a human message in the middle of window 2 drops it: its output is never compared with window 1, and window 3 starts a fresh baseline
+  assert.equal(feed(quiet([said(7, 'human')])).noop_wakes.count, 0);
+  // the same for a peer message
+  assert.equal(feed(quiet([said(7, 'peer')])).noop_wakes.count, 0);
+  // a message that is not a person (a task notification origin) leaves the windows alone
+  assert.equal(feed(quiet([said(7, 'task-notification')])).noop_wakes.count, 2);
 });
