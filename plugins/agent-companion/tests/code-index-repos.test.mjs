@@ -88,10 +88,13 @@ test('exclusions: vendor dirs, extensions, user dirs by path', () => {
   assert.equal(repos.pathExclusion('node_modules/x/index.js'), 'vendor-dir:node_modules');
   assert.equal(repos.pathExclusion('a/ThirdParty/b.cpp'), 'vendor-dir:ThirdParty');
   assert.equal(repos.pathExclusion('dist/app.js'), 'vendor-dir:dist');
-  for (const n of ['.env', '.env.local', 'cfg/.env.production', 'id.pem', 'a/b/server.key', 'credentials.json', 'credentials-prod.json', 'ENV/.ENV']) {
+  for (const n of ['.env', '.env.local', 'cfg/.env.production', 'id.pem', 'a/b/server.key', 'credentials.json', 'credentials-prod.json', 'ENV/.ENV',
+    '.envrc', '.env-local', '.env_prod', '.npmrc', '.netrc', '.pypirc', 'id_rsa', 'home/.ssh/id_ed25519', 'id_dsa', 'id_ecdsa',
+    'cert.p12', 'x/store.pfx', 'aws-credentials.json', 'gcp/my_credentials_prod.json']) {
     assert.match(repos.pathExclusion(n), /^secret-file:/, n);
   }
-  for (const n of ['environment.js', 'env.ts', 'keyboard.js', 'key.js', 'monkey.json', 'src/credentials/index.js', 'credentials.md', 'pem.js']) assert.equal(repos.pathExclusion(n), '', n);
+  for (const n of ['environment.js', 'env.ts', 'keyboard.js', 'key.js', 'monkey.json', 'src/credentials/index.js', 'credentials.md', 'pem.js',
+    'id_rsa.pub', 'id_ed25519.pub', 'npmrc.md', 'netrc.js', 'pypirc.py', 'p12.js', 'pfx.ts', 'credentials.json.md', 'identity.json']) assert.equal(repos.pathExclusion(n), '', n);
   assert.equal(repos.pathExclusion('docs/logo.PNG'), 'ext:.png');
   assert.equal(repos.pathExclusion('x/data.zip'), 'ext:.zip');
   assert.equal(repos.pathExclusion('gen/out.js', ['gen']), 'user-exclude');

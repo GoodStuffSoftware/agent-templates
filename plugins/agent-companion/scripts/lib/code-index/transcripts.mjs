@@ -299,7 +299,8 @@ function ingestMain(db, p, fd, file, cls, size, mtime, start, opts, reset = fals
   try {
     if (reset) {
       deleteSessionEntries(db, p, cls.session_id, ['user', 'assistant']);
-      db.prepare(`DELETE FROM ${p}session WHERE session_id=?`).run(cls.session_id);
+      // keep the session row and its links (repo_key, view_path, pr, pr_state); reset only what the replaced file defined
+      db.prepare(`UPDATE ${p}session SET ingested_to=0, source_head=NULL, started_at=NULL, ended_at=NULL WHERE session_id=?`).run(cls.session_id);
     }
     for (const { line, end: lineEnd } of completeLines(fd, start, size)) {
       end = lineEnd;
