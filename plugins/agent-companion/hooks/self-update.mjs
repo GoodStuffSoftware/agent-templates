@@ -275,12 +275,14 @@ function noteSelfUpdate(p, sessionId, cwd, running, entries, rec, shown) {
   try {
     if (p.hook_event_name !== 'SessionStart' || (p.source !== 'startup' && p.source !== 'resume')) return;
     const selfName = running ? running.name : 'agent-companion';
-    const runningVersion = process.env.AGENT_COMPANION_GLOBAL_HOOK ? rec.loadedVersion : (running && running.version);
+    // An unknown input is written as null, never dropped: under the global hook SessionStart runs alongside the plugin copy,
+    // so the loaded version is usually not recorded yet; an absent installed entry is likewise null.
+    const runningVersion = (process.env.AGENT_COMPANION_GLOBAL_HOOK ? rec.loadedVersion : (running && running.version)) || null;
     const entry = entries.get(selfName);
-    if (!runningVersion || !entry || !entry.version) return;
+    const installed = (entry && entry.version) || null;
     // The row carries a short hash of the folder (path:<12 hex>), never the path itself.
     const project = pathKey(cwd);
-    const same = runningVersion === entry.version;
+    const same = runningVersion !== null && runningVersion === installed;
     let recovered = false;
     if (same && project) {
       const prev = tailRecords(join(telemetryDir(), 'self-update.jsonl'), { bytes: 262144, filter: (l) => l.includes('"project"') });
@@ -294,7 +296,7 @@ function noteSelfUpdate(p, sessionId, cwd, running, entries, rec, shown) {
       }
     }
     appendLog('self-update.jsonl', {
-      at: new Date().toISOString(), session_id: sessionId, project, running: runningVersion, installed: entry.version, shown: Boolean(shown), recovered,
+      at: new Date().toISOString(), session_id: sessionId, project, running: runningVersion, installed, shown: Boolean(shown), recovered,
     });
   } catch { /* telemetry never changes the hook */ }
 }

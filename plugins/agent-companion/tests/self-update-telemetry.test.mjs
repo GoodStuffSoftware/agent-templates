@@ -66,7 +66,7 @@ test('self-update telemetry: recovery is per project; other projects stay recove
   } finally { fx.cleanup(); }
 });
 
-test('self-update telemetry: no row for compact, clear, a subagent, or the option off; no entry means no row', () => {
+test('self-update telemetry: no row for compact, clear, a subagent, or the option off', () => {
   const fx = makeFixture();
   try {
     writeInstalled(fx.dir, '99.0.0');
@@ -75,9 +75,34 @@ test('self-update telemetry: no row for compact, clear, a subagent, or the optio
     start(fx.dir, 'sc', 'startup', fx.dir, {}, { agent_id: 'worker-1' });
     start(fx.dir, 'sd', 'startup', fx.dir, { CLAUDE_PLUGIN_OPTION_VERSION_NOTICE: '0' });
     assert.deepEqual(rowsOf(fx), []);
-    rmFile(join(fx.dir, '.claude', 'plugins', 'installed_plugins.json'));
+  } finally { fx.cleanup(); }
+});
+
+test('self-update telemetry: no installed entry still writes a row, installed null', () => {
+  const fx = makeFixture();
+  try {
     start(fx.dir, 'se', 'startup');
-    assert.deepEqual(rowsOf(fx), []);
+    const rows = rowsOf(fx);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].running, RUNNING);
+    assert.equal(rows[0].installed, null);
+  } finally { fx.cleanup(); }
+});
+
+test('self-update telemetry: global-hook mode writes a row even before the plugin copy recorded its loaded version', () => {
+  const fx = makeFixture();
+  try {
+    writeInstalled(fx.dir, RUNNING);
+    // The global shim and the plugin-registered copy race at SessionStart: here the global one runs first, so no loadedVersion exists yet.
+    const a = start(fx.dir, 'sg', 'startup', fx.dir, { AGENT_COMPANION_GLOBAL_HOOK: '1' });
+    assert.equal(a.stdout.trim(), '', 'no notice, output unchanged');
+    const rows = rowsOf(fx);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].session_id, 'sg');
+    assert.equal(rows[0].running, null, 'unknown loaded version is null, not a dropped row');
+    assert.equal(rows[0].installed, RUNNING);
+    assert.equal(rows[0].shown, false);
+    assert.equal(rows[0].recovered, false);
   } finally { fx.cleanup(); }
 });
 
