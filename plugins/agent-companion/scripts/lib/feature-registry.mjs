@@ -142,6 +142,7 @@ export const REGISTRY = [
     saving: est('repeat read chars avoided'), benefit: null },
   { id: 'read_budget', class: T, options: ['read_budget*'], hooks: ['bash-read.mjs'], guards: [], cost: 'inject+deny',
     saving: est('read lines refused at the per-file budget'), benefit: null },
+  { id: 'code_graph', class: T, options: ['code_graph*'], hooks: [], guards: [], cost: 'inject', saving: hold('search calls avoided'), benefit: null },
   // 0.36.0 (ADR 0010, code-index plan section 2). Ship off, so holdout mode 'off' equals the option default: shippedOff marks that
   // as intended (the holdout only acts once the operator turns the feature on). The code_index hooks live inside shared hook scripts.
   { id: 'code_index', class: T, holdout: { mode: 'off', shippedOff: true },

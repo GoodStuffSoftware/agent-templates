@@ -179,6 +179,20 @@ test('a worktree view is swept on its own; a removed view is reported missing; m
   } finally { closeDb(db); }
 });
 
+const NONE = { codeGraphShips: false }; // the release that deletes scripts/code-graph.mjs
+
+test('H5: while scripts/code-graph.mjs ships, the old state/code-graph directory is left alone (the trial still uses it)', { skip }, () => {
+  const old = join(stateDir(), 'code-graph');
+  mkdirSync(join(old, 'k1'), { recursive: true });
+  const db = openCodeDb();
+  try {
+    db.prepare("DELETE FROM meta WHERE key = 'legacy.code-graph.removed'").run();
+    removeLegacyCodeGraph(db);
+    assert.equal(existsSync(old), true, 'directory kept');
+    assert.equal(getMeta(db, 'legacy.code-graph.removed'), null, 'no marker written');
+  } finally { rmSync(old, { recursive: true, force: true }); closeDb(db); }
+});
+
 test('H5: the first build or sweep command after upgrade deletes the old state/code-graph directory once, quietly', { skip }, async () => {
   const old = join(stateDir(), 'code-graph');
   mkdirSync(join(old, 'k1', 'out'), { recursive: true });
@@ -189,12 +203,12 @@ test('H5: the first build or sweep command after upgrade deletes the old state/c
     // N4: sweepViews is what the grep path runs; it never deletes the directory.
     await sweepViews(db, { mode: 'full', now: Date.now(), viewId: -1 });
     assert.equal(existsSync(old), true, 'sweepViews leaves the old directory alone');
-    removeLegacyCodeGraph(db);
+    removeLegacyCodeGraph(db, NONE);
     assert.equal(existsSync(old), false, 'old directory removed');
     assert.ok(getMeta(db, 'legacy.code-graph.removed'), 'marker written');
     // Once: a directory that reappears after the marker is left alone.
     mkdirSync(old, { recursive: true });
-    removeLegacyCodeGraph(db);
+    removeLegacyCodeGraph(db, NONE);
     assert.equal(existsSync(old), true, 'not deleted a second time');
     rmSync(old, { recursive: true, force: true });
   } finally { closeDb(db); }
@@ -205,7 +219,7 @@ test('H5: a read-only store never makes the cleanup throw', { skip }, async () =
   mkdirSync(old, { recursive: true });
   const db = openCodeDb({ readOnly: true });
   try {
-    assert.doesNotThrow(() => removeLegacyCodeGraph(db));
+    assert.doesNotThrow(() => removeLegacyCodeGraph(db, NONE));
     const r = await sweepViews(db, { mode: 'full', now: Date.now(), viewId: -1 });
     assert.deepEqual(r.views, []);
   } finally { rmSync(old, { recursive: true, force: true }); closeDb(db); }

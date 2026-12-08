@@ -1,6 +1,6 @@
 # ADR 0011: our own cross-project code index and transcript index, linked to memories
 
-**Status:** Accepted (2026-12-07), release 0.36.0. Supersedes ADR 0009.
+**Status:** Accepted (2026-12-07), release 0.36.0. Supersedes ADR 0009 (the code graph is removed in a later release).
 **Date:** 2026-12-07
 **Owner:** agent-companion plugin (`plugins/agent-companion/`)
 **Code:** `scripts/code-index.mjs`, `scripts/lib/code-index/*.mjs`, `hooks/code-store.mjs`,
@@ -171,9 +171,11 @@ aider repo map https://aider.chat/docs/repomap.html.
    full 28-day ledger period `proven` with at least 10 events per arm; no unexplained shadow mismatch in the last 14 days;
    fallback rate at most 15% and widen rate at most 10%; added hook p95 at most 30 ms; store at most 2 GB and initial build at
    most 60 minutes on the operator's machine. `lesson_recall` default-on only when `proven`. The holdout keeps running after.
-4. **graphify removal** in the same release: delete `scripts/code-graph.mjs`, `hooks/lib/code-graph-nudge.mjs` and their tests;
+4. **graphify removal**, deferred from 0.36.0 to a later release so the code-graph trial can finish. In 0.36.0 the code graph stays as in 0.35.1
+   for every repo not listed in `code_index_projects`, and a listed repo gets no code-graph output (the code index wins), checked at both
+   hook entry points; the first-sweep deletion below does not run until removal. When removal lands: delete `scripts/code-graph.mjs`, `hooks/lib/code-graph-nudge.mjs` and their tests;
    remove the advisory and subagent-context hooks' code-graph calls, the `code_graph*` options and the registry entry; ADR 0009
-   is marked superseded. The first sweep after upgrade deletes `<state root>/state/code-graph/` once, quietly (`removeLegacyCodeGraph` in
+   is marked superseded. At removal the first sweep deletes `<state root>/state/code-graph/` once, quietly (`removeLegacyCodeGraph` in
    `scripts/lib/code-index/sweep.mjs`, marked done in the store's meta); `telemetry/code-graph.jsonl` stays for ledger history. Uninstalling the graphify Python package is the operator's
    choice, not the plugin's.
 
@@ -193,7 +195,7 @@ aider repo map https://aider.chat/docs/repomap.html.
 - **Requires `node:sqlite`.** Older Node (or an nvm switch to one): the feature detects it, stays off and prints one status line.
 - **Existing memory files are never touched;** derived anchors are path-only, so they report a moved or missing path but
   cannot tell a changed symbol from an unchanged one. Symbol-level staleness needs explicit anchors on new lessons.
-- **graphify users lose the code graph on upgrade** until they turn `code_index` on (`migrate` prints the settings).
+- **graphify users lose the code graph when removal lands** (a later release than 0.36.0), until they turn `code_index` on (`migrate` prints the settings).
 - **Grep-tool calls are not intercepted;** their saving comes only from added context (and from narrowing once its option is on).
 
 ## How to reverse
@@ -203,5 +205,5 @@ aider repo map https://aider.chat/docs/repomap.html.
 - **Stop upkeep:** set `code_store` and `transcript_store` off; nothing more is parsed, ingested or swept.
 - **Remove data:** delete `<state root>/state/code-index/`. This also deletes the only copy of transcripts the CLI has already
   cleaned up; run it only after deciding those are not needed (or keep a `VACUUM INTO` snapshot first).
-- **Bring graphify back:** revert the graphify-removal commit; its options and registry entry return and its graphs rebuild
+- **Bring graphify back (after removal lands):** revert the graphify-removal commit; its options and registry entry return and its graphs rebuild
   on first use (about 90 s per worktree).

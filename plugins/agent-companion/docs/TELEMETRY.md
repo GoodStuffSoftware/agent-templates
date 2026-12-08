@@ -559,9 +559,25 @@ Appended by `scripts/memory-search.mjs` after each search (not by the spawn-time
 | `duration_ms` | number | wall time of the search |
 | `session_id` | string | absent | `CLAUDE_CODE_SESSION_ID` from the Bash tool environment, when set |
 
+### `code-graph.jsonl` — the opt-in code graph (0.32.0)
+
+Written only while option `code_graph` is on for a repo; nothing is written while it is off. Rows come from `scripts/code-graph.mjs` (status, build, update, query and the background worker) and from the SessionStart and PreToolUse hooks (session-start notes and nudges). A write failure is silent and never changes behaviour. Read with `node scripts/code-graph.mjs stats [--since 7d]`. Every row has `v` (schema version), `ts` (ISO 8601), `action` and `repo` (the graph key: the main checkout's folder name plus a short hash of the worktree or clone root); `session` and `session_id` carry the Claude Code session id when known. Rows of a calibration or fixture session follow the usual rules for telemetry (see Fixtures). Rows are told apart by `action`.
+
+| `action` | other fields | meaning |
+|---|---|---|
+| `status`, `build`, `update`, `query` | `durationMs`, `outcome` (`ok`, `failed`, `locked`, `no-bin`, `no-graph`, `exit-N`) | one run of the script by hand, by the worker, or a query; `durationMs` is the wall time |
+| `build`, `update` with `outcome: "started"` | `durationMs: 0`, `background: true` | a hook or the CLI started a detached, hidden run; the run's own row follows when it ends |
+| `build`, `update` with `outcome: "too-large"` (0.32.2) | `bytes` | the run did nothing because the graph is over graphify's size cap and the excludes did not change |
+| `workspace` with `outcome: "started"` (0.32.2) | `repo: "workspace"`, `repos` (matched repo count), `durationMs: 0`, `background: true` | a session started in a plain folder holding matching repos and the hook started one detached worker that builds or updates them one at a time (each repo's own run row follows) |
+| `status` with `repo: "workspace"` (0.32.2) | `repos`, `durationMs`, `outcome` | `status` run in a plain folder, listing every matched repo |
+| `nudge` | `outcome: "shown"` (or `"too-large"` once per agent per session, 0.32.2), `session`, `agent` (`""` for the lead, else the subagent id), `tool`, `term`, `n` | a PreToolUse context line was added; `tool` is the tool that triggered it, `term` the search term the line suggested, `n` the count so far for that agent in the session; in a workspace `repo` lists the matched repos' keys |
+| `session-start` | `outcome` (`ready`, `building`, `refreshing`, `backoff`, `no-bin`, `kick-failed`, `too-large`), `session`, `stale` (boolean), `reason` (`""`, `no-graph`, `excludes`, `head-moved`, `age`), `kicked` (`build`, `update`, `workspace` or null), `repos` and `repo: "workspace"` for a workspace folder, `bytes` with `too-large` | the lead's SessionStart note and what the hook did about a missing or stale graph. After a failed run or a failed start (`backoff`, `kick-failed`) the hook starts nothing: a stale graph still gets its "ready" line, a missing one prints nothing. `kicked` is present only when a start was tried (null when it did not start) |
+
+`stats` also reads the session transcripts (the lead's `<session>.jsonl` and `<session>/subagents/agent-<id>.jsonl`) for the **follow-up rate**: the share of nudges followed by a code-graph query from the same agent within its next 5 tool calls. The 5 is a starting guess. The per-agent nudge counters and the refresh markers are state files under `state/`, not telemetry.
+
 ### `code-index.jsonl` — the code index, lesson recall and the code store (0.36.0)
 
-The hooks write rows only while their option is on (`code_store`, `code_index`, `lesson_recall`, and `code_index_read_narrow` for the Read rows). `scripts/code-index.mjs` writes a row for every run, whatever the options say. Rows come from the hooks and from the CLI. A write failure is silent and never changes behaviour. The feature ledger reads it (see [CODE-INDEX.md](CODE-INDEX.md)). `code-graph.jsonl` (0.32.0) is gone: the code graph was removed in 0.36.0, and the old file is only history.
+The hooks write rows only while their option is on (`code_store`, `code_index`, `lesson_recall`, and `code_index_read_narrow` for the Read rows). `scripts/code-index.mjs` writes a row for every run, whatever the options say. Rows come from the hooks and from the CLI. A write failure is silent and never changes behaviour. The feature ledger reads it (see [CODE-INDEX.md](CODE-INDEX.md)). `code-graph.jsonl` (0.32.0, above) is still written in 0.36.0 for repos in the code-graph trial; its removal is deferred to a later release.
 
 Every row carries `ts` (ISO 8601), `session` and `session_id` (the same value), `agent` (hook rows only: `""` for the lead, else the subagent id; CLI rows carry no `agent` field, because Claude Code gives a command no agent id), `feature` (`code_index`, or `lesson_recall` on `recall` rows) and `action`. Paths and branch names are never written in clear where a hash does the job: `hashId` is the first 16 hex characters of a SHA-256.
 

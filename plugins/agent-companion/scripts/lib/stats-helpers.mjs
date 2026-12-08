@@ -1,5 +1,5 @@
 // Shared helpers for the `stats` commands that read a telemetry log and then look in session transcripts
-// (scripts/memory-search.mjs): window parsing, percentages, log rows, and the transcript
+// (scripts/memory-search.mjs, scripts/code-graph.mjs): window parsing, percentages, log rows, and the transcript
 // files of one session, including the subagent transcripts beside it.
 
 import { readFileSync, readdirSync, existsSync } from 'node:fs';

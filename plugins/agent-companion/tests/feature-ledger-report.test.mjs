@@ -138,6 +138,7 @@ test('cost markers: every inject feature without a hook of its own has a text ma
     redo_alert: 'third attempt at this task: re-brief it or move it up a rung instead of retrying',
     knowledge_check: '[agent-companion: knowledge check] Before your first edit, run ONE WebSearch',
     worker_wait: '[agent-companion] One-wait rule for workers: one blocking call or one background command',
+    code_graph: '[code-graph] A code graph of this repo is built. Try it before searching further',
     resource_gate: 'Shared resources: box 3/8; queue: 1) a 2m.',
     namegate: "You are worker `w1` (name auto-assigned by agent-companion's namegate guard, since this spawn ran in the background with no name).",
   };

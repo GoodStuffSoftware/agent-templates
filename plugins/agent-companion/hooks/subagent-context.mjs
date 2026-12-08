@@ -47,6 +47,7 @@
 
 import { readStdin, opt, passthrough, deny, recordDenial, callerIsSubagent, appendLog, writeAndExit } from './lib/context.mjs';
 import { knowledgeBeforeTool } from './lib/knowledge-hook.mjs';
+import { codeGraphBeforeTool } from './lib/code-graph-nudge.mjs';
 import { fileURLToPath } from 'node:url';
 import { realpathSync } from 'node:fs';
 
@@ -81,6 +82,16 @@ export async function grepContext(p) {
     } finally { h.closeQuiet(db); }
   } catch { return ''; }
 }
+// Code-graph nudge (lib/code-graph-nudge.mjs, opt-in): context only, never a deny. Off costs one option read. A repo listed in
+// code_index_projects gets no code-graph output (the code index wins); the guard imports nothing while code_graph is off.
+export async function codeGraphUnlessIndexed(p) {
+  try {
+    if (String(opt('code_graph', 'off')).trim().toLowerCase() !== 'nudge') return '';
+    const { projectListed } = await import('./lib/code-index-hook.mjs');
+    if (projectListed(p?.cwd)) return '';
+    return await codeGraphBeforeTool(p);
+  } catch { return ''; }
+}
 import { noteHeld } from './lib/release-watch-state.mjs';
 import { resolveAgentTranscript } from './lib/runaway.mjs';
 import {
@@ -99,8 +110,8 @@ if (IS_MAIN) try {
   const p = readStdin();
   // Knowledge action triggers (lib/knowledge-hook.mjs, docs/KNOWLEDGE.md section B): runs for the lead too, so the lead's early exit is below it.
   const kd = await knowledgeBeforeTool(p);
-  // Code index definitions for a definition-shaped Grep: context only, never a deny.
-  const cg = await grepContext(p);
+  // Code-graph nudge (guarded: not for a repo in code_index_projects) and code index definitions for a definition-shaped Grep: context only, never a deny.
+  const cg = [await codeGraphUnlessIndexed(p), await grepContext(p)].filter(Boolean).join('\n');
   if (!callerIsSubagent(p)) {
     if (kd.deny) deny(kd.deny);
     const leadContext = [kd.context, cg].filter(Boolean).join('\n');

@@ -28,8 +28,9 @@
 // 'full' mode one lstat per indexed file (F); in 'quick' mode only D plus F of changed directories. Zero git processes, zero
 // file reads. Changed views add one git diff and one check-ignore per pass.
 
-import { lstatSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, rmSync } from 'node:fs';
 import { join, dirname, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { viewFreshness, diffNameStatus, pathExclusion, looksBinary, MAX_FILE_BYTES, git } from './repos.mjs';
 import { getMeta, setMeta, withWriteLock, transaction, viewTokenizerStale, retokBackingOff } from './db.mjs';
 import { stateDir } from '../../../hooks/lib/context.mjs';
@@ -198,9 +199,12 @@ const LEGACY_KEY = 'legacy.code-graph.removed';
 
 /** H5: the first build or sweep command after upgrading from the graphify code graph deletes its old <state>/code-graph/ directory, once (a meta
  *  marker), failing quietly: a busy lock or an undeletable file only means the next sweep tries again. Called by the build job and the
- *  sweep command only, never by sweepViews (the grep path runs that). */
-export function removeLegacyCodeGraph(db) {
+ *  sweep command only, never by sweepViews (the grep path runs that). Does nothing while scripts/code-graph.mjs ships (0.36.0 keeps the
+ *  code graph for its trial, so its graphs are live data); it starts working in the release that deletes that script. */
+const CODE_GRAPH_SCRIPT = fileURLToPath(new URL('../../code-graph.mjs', import.meta.url));
+export function removeLegacyCodeGraph(db, { codeGraphShips = existsSync(CODE_GRAPH_SCRIPT) } = {}) {
   try {
+    if (codeGraphShips) return;
     if (getMeta(db, LEGACY_KEY)) return;
     rmSync(join(stateDir(), 'code-graph'), { recursive: true, force: true });
     withWriteLock(db, () => setMeta(db, LEGACY_KEY, String(Date.now())), { kind: 'sweep' });
