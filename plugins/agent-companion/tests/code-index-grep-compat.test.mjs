@@ -245,7 +245,9 @@ test('against the real grep: same bytes for the handled cases', { skip: haveGrep
     assert.ok(ours.handled, `${cmd}: ${ours.reason}`);
     const argv = tokenizeCommand(cmd).slice(1);
     const real = realRun('grep', argv);
-    assert.equal(ours.output.toString('latin1'), real.stdout.toString('latin1'), cmd);
+    // Real grep -r lists files in directory order (filesystem-dependent); ours prints path-sorted by design. Same lines, order aside.
+    const sortedLines = (b) => b.toString('latin1').split('\n').filter(Boolean).sort();
+    assert.deepEqual(sortedLines(ours.output), sortedLines(real.stdout), cmd);
     assert.equal(ours.exitCode, real.status, cmd);
   }
 });
