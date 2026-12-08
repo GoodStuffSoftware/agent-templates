@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { symlinkSync, rmSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { makeFixture, runHook, readJsonl } from './helpers.mjs';
-import { openCodeDb, internName, closeDb, setMeta, TOKENIZER_VERSION } from '../scripts/lib/code-index/db.mjs';
+import { openCodeDb, internName, closeDb, setMeta, recordRetokFailure, TOKENIZER_VERSION } from '../scripts/lib/code-index/db.mjs';
 import { normPath, hashId } from '../scripts/lib/code-index/repos.mjs';
 import { onSessionStart, onPostEdit, onSessionEnd, sessionLine, listedRepoBelow } from '../hooks/code-store.mjs';
 import { recallFor, formatRecall, editRanges, RECALL_MAX_CHARS } from '../hooks/lesson-recall.mjs';
@@ -394,5 +394,29 @@ test('H7 IS_MAIN: read-cap and subagent-context still run when started through a
     assert.equal(r.status, 0, r.stderr);
     assert.ok(r.stdout.trim(), 'read-cap printed its cap through the link');
     assert.ok(JSON.parse(r.stdout).hookSpecificOutput.updatedInput.limit > 0);
+  } finally { s.cleanup(); }
+});
+
+test('SessionStart: the upgrade sweep debounce backs off with a view whose pass keeps failing, and is derived from the live views', async () => {
+  const s = setup({ head: NEW_HEAD });
+  try {
+    const t0 = Date.now();
+    await onSessionStart(start(s), { now: t0 });
+    const sweeps = () => s.kicksNow().filter((k) => k[0] === 'sweep').length;
+    assert.equal(sweeps(), 1);
+    const db = openCodeDb({ path: join(indexDir(), 'code.db') });
+    try {
+      setMeta(db, 'tokenizer', '0');
+      for (const v of db.prepare('SELECT view_id FROM view').all()) { recordRetokFailure(db, v.view_id); recordRetokFailure(db, v.view_id); } // two failures: 40 minutes
+    } finally { closeDb(db); }
+    await onSessionStart(start(s), { now: t0 + 11 * 60 * 1000 });
+    assert.equal(sweeps(), 1, 'a failing view is not re-kicked at the 10 minute cadence');
+    await onSessionStart(start(s), { now: t0 + 41 * 60 * 1000 });
+    assert.equal(sweeps(), 2, 'after its delay the sweep is kicked again');
+    // The store mark says 0, but every live view is rebuilt: nothing is stale, so the normal 6 h debounce applies.
+    const db2 = openCodeDb({ path: join(indexDir(), 'code.db') });
+    try { for (const v of db2.prepare('SELECT view_id FROM view').all()) setMeta(db2, `tokenizer.view.${v.view_id}`, String(TOKENIZER_VERSION)); } finally { closeDb(db2); }
+    await onSessionStart(start(s), { now: t0 + 90 * 60 * 1000 });
+    assert.equal(sweeps(), 2, 'a store with no stale view is back on 6 h, whatever the store mark says');
   } finally { s.cleanup(); }
 });
