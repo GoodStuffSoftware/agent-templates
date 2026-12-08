@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sqliteAvailable, openCodeDb, closeDb, withWriteLock, LockBusyError, touchLock, lockHolder, takeLock, dropLock, LOCK_STALE_MS, getMeta, setMeta, viewTokenizerStale, TOKENIZER_VERSION } from '../scripts/lib/code-index/db.mjs';
 import { sweepViews } from '../scripts/lib/code-index/sweep.mjs';
-import { reindexView, reindexPaths, checkAnchors, gcOrphanContent } from '../scripts/lib/code-index/indexer.mjs';
+import { discoverRepos } from '../scripts/lib/code-index/repos.mjs';
+import { reindexView, reindexPaths, reindexRoots, listedFirst, checkAnchors, gcOrphanContent } from '../scripts/lib/code-index/indexer.mjs';
 import { storeFrontmatterAnchors, hash8 } from '../scripts/lib/code-index/anchors.mjs';
 import { runJob } from '../scripts/lib/code-index/index-worker.mjs';
 
@@ -396,5 +397,26 @@ test('item 3: progress refreshes the lock heartbeat (touchLock and the per-batch
     const aging = { name: 'age@1', parse(arg) { writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: old, kind: 'view' })); return fakeParser.parse(arg); } };
     await reindexView(db, repo, { parser: aging, onProgress: () => { seen = at(); } });
     assert.equal(seen !== null && seen > old + 5 * 60 * 1000, true, 'the batch finished and refreshed the heartbeat before reporting progress');
+  } finally { closeDb(db); }
+});
+
+test('build ordering: repos named in firstProjects are indexed before the rest, both groups in discovery order', { skip }, async () => {
+  const base = join(root, 'order-root');
+  const mk = (name) => { const d = join(base, name); mkdirSync(d, { recursive: true }); git(d, 'init', '-q', '-b', 'main'); put(d, 'a.js', `function ${name.replace(/\W/g, '')}() {}\n`); git(d, 'add', '-A'); git(d, 'commit', '-q', '-m', 'init'); return d; };
+  for (const n of ['alpha-app', 'bravo-lib', 'charlie-tool', 'Delta-Site']) mk(n);
+  const db = openCodeDb({ path: join(root, 'order.db') });
+  const leaf = (r) => r.root.split(/[\\/]/).pop();
+  try {
+    const seen = [];
+    await reindexRoots(db, [base], { parser: fakeParser, firstProjects: ['delta', 'charlie'], onView: (r) => seen.push(leaf(r)) });
+    assert.equal(seen.length, 4);
+    assert.deepEqual(seen.slice(0, 2).sort(), ['Delta-Site', 'charlie-tool'], 'listed repos first');
+    assert.deepEqual(seen.slice(2).sort(), ['alpha-app', 'bravo-lib'], 'then the rest');
+    const rest = [];
+    await reindexRoots(db, [base], { parser: fakeParser, onView: (r) => rest.push(leaf(r)) });
+    const unordered = listedFirst(discoverRepos([base]), []).map((p) => p.split(/[\\/]/).pop());
+    assert.deepEqual(rest, unordered, 'no list: discovery order unchanged');
+    assert.deepEqual(listedFirst(['/x/a', '/x/b'], undefined), ['/x/a', '/x/b']);
+    assert.deepEqual(listedFirst(['/x/a', '/x/zed'], ['ZE']), ['/x/zed', '/x/a'], 'prefix match is case-insensitive');
   } finally { closeDb(db); }
 });

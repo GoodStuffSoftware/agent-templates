@@ -438,10 +438,28 @@ export async function reindexRoots(db, searchRoots, opts = {}) {
   return withWriteLock(db, () => reindexRootsLocked(db, searchRoots, opts), { kind: 'build' });
 }
 
+/**
+ * Order discovered repos so the ones the operator listed (opts.firstProjects: folder-name prefixes, case-insensitive, as
+ * code_index_projects reads) come first, each group keeping its discovery order. A repo matches by its own folder name or by the
+ * folder name of its main work tree (the first `git worktree list` entry).
+ */
+export function listedFirst(repos, firstProjects) {
+  const wanted = [].concat(firstProjects || []).map((x) => String(x).trim().toLowerCase()).filter(Boolean);
+  if (!wanted.length) return repos;
+  const hit = (p) => { const n = basename(p).toLowerCase(); return wanted.some((w) => n.startsWith(w)); };
+  const listed = [], rest = [];
+  for (const r of repos) {
+    let main = r;
+    try { const v = listViews(r); if (v.length) main = v[0].path; } catch { /* use the folder itself */ }
+    (hit(r) || hit(main) ? listed : rest).push(r);
+  }
+  return [...listed, ...rest];
+}
+
 async function reindexRootsLocked(db, searchRoots, opts) {
   const results = [];
   const seen = new Set();
-  for (const repo of discoverRepos(searchRoots)) {
+  for (const repo of listedFirst(discoverRepos(searchRoots), opts.firstProjects)) {
     const views = listViews(repo);
     const roots = views.length ? views.filter((v) => !v.prunable).map((v) => v.path) : [repo];
     for (const r of roots) {

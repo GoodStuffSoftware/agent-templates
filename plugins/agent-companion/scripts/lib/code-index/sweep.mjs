@@ -28,10 +28,11 @@
 // 'full' mode one lstat per indexed file (F); in 'quick' mode only D plus F of changed directories. Zero git processes, zero
 // file reads. Changed views add one git diff and one check-ignore per pass.
 
-import { lstatSync, readdirSync } from 'node:fs';
+import { lstatSync, readdirSync, rmSync } from 'node:fs';
 import { join, dirname, sep } from 'node:path';
 import { viewFreshness, diffNameStatus, pathExclusion, looksBinary, MAX_FILE_BYTES, git } from './repos.mjs';
 import { getMeta, setMeta, withWriteLock, transaction, viewTokenizerStale } from './db.mjs';
+import { stateDir } from '../../../hooks/lib/context.mjs';
 
 const RACY_MS = 2000;
 const SKIP_DIR_NAMES = new Set(['.git', 'node_modules']);
@@ -187,9 +188,22 @@ export async function sweepView(db, view, opts = {}) {
   return res;
 }
 
+const LEGACY_KEY = 'legacy.code-graph.removed';
+
+/** H5: the first sweep after upgrading from the graphify code graph deletes its old <state>/code-graph/ directory, once (a meta
+ *  marker), failing quietly: a busy lock or an undeletable file only means the next sweep tries again. */
+function removeLegacyCodeGraph(db) {
+  try {
+    if (getMeta(db, LEGACY_KEY)) return;
+    rmSync(join(stateDir(), 'code-graph'), { recursive: true, force: true });
+    withWriteLock(db, () => setMeta(db, LEGACY_KEY, String(Date.now())), { kind: 'sweep' });
+  } catch { /* fail open: retried by the next sweep */ }
+}
+
 /** Sweep every live view (or one with viewId). minIntervalMs skips views swept recently. Sequential; one view's error does not stop the rest. */
 export async function sweepViews(db, opts = {}) {
   const now = opts.now ?? Date.now();
+  removeLegacyCodeGraph(db);
   const rows = opts.viewId
     ? db.prepare("SELECT * FROM view WHERE view_id = ? AND state = 'live'").all(opts.viewId)
     : db.prepare("SELECT * FROM view WHERE state = 'live' ORDER BY view_id").all();

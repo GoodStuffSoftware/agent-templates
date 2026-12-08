@@ -3,7 +3,8 @@ import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, unlinkSync, renameSync, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, unlinkSync, renameSync, statSync, existsSync } from 'node:fs';
+import { stateDir } from '../hooks/lib/context.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sqliteAvailable, openCodeDb, closeDb, getMeta } from '../scripts/lib/code-index/db.mjs';
@@ -156,6 +157,34 @@ test('a worktree view is swept on its own; a removed view is reported missing; m
     const gone = await sweepViews(db, { ...rec, viewId: vWt, mode: 'full', now: Date.now() });
     assert.equal(gone.views[0].status, 'missing');
   } finally { closeDb(db); }
+});
+
+test('H5: the first sweep after upgrade deletes the old state/code-graph directory once, quietly', { skip }, async () => {
+  const old = join(stateDir(), 'code-graph');
+  mkdirSync(join(old, 'k1', 'out'), { recursive: true });
+  writeFileSync(join(old, 'k1', 'out', 'graph.json'), '{}');
+  const db = openCodeDb();
+  try {
+    db.prepare("DELETE FROM meta WHERE key = 'legacy.code-graph.removed'").run();
+    await sweepViews(db, { mode: 'full', now: Date.now(), viewId: -1 });
+    assert.equal(existsSync(old), false, 'old directory removed');
+    assert.ok(getMeta(db, 'legacy.code-graph.removed'), 'marker written');
+    // Once: a directory that reappears after the marker is left alone.
+    mkdirSync(old, { recursive: true });
+    await sweepViews(db, { mode: 'full', now: Date.now(), viewId: -1 });
+    assert.equal(existsSync(old), true, 'not deleted a second time');
+    rmSync(old, { recursive: true, force: true });
+  } finally { closeDb(db); }
+});
+
+test('H5: a read-only store never makes the sweep throw over the cleanup', { skip }, async () => {
+  const old = join(stateDir(), 'code-graph');
+  mkdirSync(old, { recursive: true });
+  const db = openCodeDb({ readOnly: true });
+  try {
+    const r = await sweepViews(db, { mode: 'full', now: Date.now(), viewId: -1 });
+    assert.deepEqual(r.views, []);
+  } finally { rmSync(old, { recursive: true, force: true }); closeDb(db); }
 });
 
 test('directory mtime moves when an entry is added or removed (the property the quick pass relies on)', async () => {

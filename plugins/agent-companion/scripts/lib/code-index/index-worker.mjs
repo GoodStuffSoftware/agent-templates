@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, appendF
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { constants as osConstants, setPriority } from 'node:os';
-import { stateRootPath } from '../../../hooks/lib/context.mjs';
+import { stateRootPath, opt } from '../../../hooks/lib/context.mjs';
 import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable, takeLock, dropLock, lockHolder, lockPath, touchLock, adoptLock, LOCK_STALE_MS } from './db.mjs';
 import { reindexView, reindexPaths, reindexRoots } from './indexer.mjs';
 
@@ -96,7 +96,8 @@ export async function runJob(job, opts = {}) {
     db = openCodeDb(opts.dbPath ? { path: opts.dbPath } : {});
     adoptLock(db, opts.lockPath || lockPath()); // this process holds the lock: the indexer's own write locks join it
     const parser = opts.parser !== undefined ? opts.parser : await loadParser();
-    const o = { parser, excludes: job.excludes || '', retry: !!job.retry, onProgress: () => touchLock(db) };
+    const firstProjects = job.firstProjects || String(opt('code_index_projects', '')).split(/[,;\s]+/).filter(Boolean);
+    const o = { parser, excludes: job.excludes || '', retry: !!job.retry, firstProjects, onProgress: () => touchLock(db) };
     let results;
     if (job.kind === 'paths') results = [await reindexPaths(db, job.root, job.paths || [], o)];
     else if (job.kind === 'build') results = await reindexRoots(db, job.searchRoots || [], o);
