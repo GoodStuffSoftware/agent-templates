@@ -117,6 +117,14 @@ function globalHookRegistered() {
   }
 }
 
+// True when the user settings enable the agent-companion plugin, i.e. a plugin-registered copy runs at this load.
+function pluginCopyEnabled() {
+  try {
+    const ep = JSON.parse(readFileSync(settingsJsonPath(), 'utf8'))?.enabledPlugins;
+    return !!ep && Object.keys(ep).some((k) => k.startsWith('agent-companion@') && ep[k] === true);
+  } catch { return false; }
+}
+
 // The running copy, read from ITS OWN plugin.json — not from CLAUDE_PLUGIN_ROOT
 // alone and not from parsing the cache path, both of which assume a specific
 // load shape (marketplace cache) that an app-extracted per-session bundle does
@@ -277,6 +285,9 @@ function noteSelfUpdate(p, sessionId, cwd, running, entries, rec, shown) {
     const selfName = running ? running.name : 'agent-companion';
     // An unknown input is written as null, never dropped: under the global hook SessionStart runs alongside the plugin copy,
     // so the loaded version is usually not recorded yet; an absent installed entry is likewise null.
+    // One row per session start: when a plugin copy runs, it writes the row (it knows its own version, no state-file race);
+    // the global copy writes only when there is no plugin copy, and then `running` is unknown (null).
+    if (process.env.AGENT_COMPANION_GLOBAL_HOOK && pluginCopyEnabled()) return;
     const runningVersion = (process.env.AGENT_COMPANION_GLOBAL_HOOK ? rec.loadedVersion : (running && running.version)) || null;
     const entry = entries.get(selfName);
     const installed = (entry && entry.version) || null;
@@ -366,6 +377,10 @@ try {
   // ARE the global invocation (no point checking our own registration).
   if (!isGlobalInvocation && globalHookRegistered()) {
     if (running) rec.loadedVersion = running.version;
+    // The global copy emits the notice; this row says whether it will (running older than installed).
+    const selfEntry = effectiveEntries(loadInstalledPlugins(), cwd).get(running ? running.name : 'agent-companion');
+    const cmpSelf = running && selfEntry ? compareSemver(running.version, selfEntry.version) : null;
+    noteSelfUpdate(p, sessionId, cwd, running, effectiveEntries(loadInstalledPlugins(), cwd), rec, cmpSelf !== null && cmpSelf < 0);
     rec.at = Date.now();
     state[sessionId] = rec;
     writeJson(file, state);
