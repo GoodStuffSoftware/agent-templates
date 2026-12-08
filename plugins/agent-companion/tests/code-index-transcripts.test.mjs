@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 let DatabaseSync = null;
 try { ({ DatabaseSync } = await import('node:sqlite')); } catch { /* skipped below */ }
 const T = await import('../scripts/lib/code-index/transcripts.mjs');
+const L1 = await import('../scripts/lib/code-index/db.mjs');
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'code-index-transcripts');
 const skip = !DatabaseSync || !T.zstdAvailable ? 'node:sqlite or zstd unavailable' : false;
@@ -17,8 +18,7 @@ const skip = !DatabaseSync || !T.zstdAvailable ? 'node:sqlite or zstd unavailabl
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'ci-transcripts-'));
   cpSync(FIX, dir, { recursive: true });
-  const db = new DatabaseSync(':memory:');
-  T.ensureSchema(db);
+  const db = L1.openTranscriptsDb({ path: join(dir, 'transcripts.db') });
   return { dir, db, main: join(dir, 'proj-a', 'sess-main-1.jsonl'), fork: join(dir, 'proj-a', 'sess-main-1-fork.jsonl'),
     sub: join(dir, 'proj-a', 'sess-main-1', 'subagents', 'agent-s1.jsonl'), done() { db.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
@@ -155,14 +155,12 @@ test('links: longest view prefix wins; PR set; prune and purge', { skip }, () =>
   } finally { s.done(); }
 });
 
-test('ATTACHed schema works the way db.mjs will use it', { skip }, () => {
+test('ATTACHed schema (openCodeDb attachTranscripts)', { skip }, () => {
   const s = setup();
   try {
-    const db = new DatabaseSync(':memory:');
-    db.exec("ATTACH DATABASE ':memory:' AS transcripts");
-    T.ensureSchema(db, { schema: 'transcripts' });
-    assert.equal(T.ingestFile(db, s.main, { schema: 'transcripts' }).entries, 3);
-    assert.equal(T.searchEntries(db, 'renamed', { schema: 'transcripts' }).length, 2);
+    const db = L1.openCodeDb({ path: join(s.dir, 'code.db'), attachTranscripts: true });
+    assert.equal(T.ingestFile(db, s.main, { schema: 'tr' }).entries, 3);
+    assert.equal(T.searchEntries(db, 'renamed', { schema: 'tr' }).length, 2);
     db.close();
   } finally { s.done(); }
 });
