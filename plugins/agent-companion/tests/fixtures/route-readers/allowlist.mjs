@@ -195,6 +195,17 @@ export const ALLOWED = {
   "scripts/leak-sweep-canary.mjs": [
     "// override, so the canary's LEAK_CHECK_DEV_ROOT (set via sweepOpts.env)",
   ],
+  "scripts/lib/code-index/index-worker.mjs": [
+    "* opts.parser overrides the parse.mjs lookup. Returns { ran, reason?, results? }.",
+  ],
+  "scripts/lib/code-index/indexer.mjs": [
+    "// parser.name (optional) labels content.parser; parser.languageFor(path) (optional) overrides the extension lookup.",
+  ],
+  "scripts/lib/code-index/parse.mjs": [
+    "// tags.scm (or an override in config/code-index-queries/). Output field names are the code.db column names (plan 1.3) of",
+    "/** Bump when an override query or the extraction rules change: it is part of content.parser. */",
+    "// Base query text: our override (<lang>.scm; tsx uses typescript.scm) else the grammar's own tags.scm.",
+  ],
   "scripts/lib/cache-ttl.mjs": [
     "// a premium-tier-only pocket of savings that a per-agent override",
     "+ `clears ${MIN_REQUESTS_FOR_AGENT_ROW} requests with a negative delta to warrant a per-agent override${thinNote}`;",

@@ -611,10 +611,10 @@ export function findBash({ env = process.env, platform = process.platform, exist
 export function runOriginal(orig, { cwd, encoding, maxBuffer = 1 << 30, stdin = 'inherit', bash = findBash() } = {}) {
   const opts = { cwd, windowsHide: true, maxBuffer, stdio: [stdin, 'pipe', 'pipe'] };
   if (encoding) opts.encoding = encoding;
-  if (bash) return spawnSync(bash, ['-c', orig], opts);
+  if (bash) return spawnSync(bash, ['-c', orig], { ...opts, windowsHide: true });
   const argv = tokenizeCommand(orig);
   if (!argv || !argv.length) return { error: new Error('no bash to run the command'), status: null };
-  return spawnSync(argv[0], argv.slice(1), opts);
+  return spawnSync(argv[0], argv.slice(1), { ...opts, windowsHide: true });
 }
 
 /** parseGrepCommand + answerGrep. */
