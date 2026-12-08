@@ -11,7 +11,7 @@ export function enableHookCompileCache() {
   try {
     if (typeof nodeModule.enableCompileCache !== 'function') return;
     const root = process.env.AGENT_COMPANION_STATE_DIR
-      || join(process.env.CLAUDE_CONFIG_DIR || join(process.env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion');
+      || join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'agent-companion');
     nodeModule.enableCompileCache(join(root, 'compile-cache'));
   } catch { /* fail open: a missing cache only costs the old startup time */ }
 }
