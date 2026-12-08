@@ -276,13 +276,27 @@ export function excludesHash(dirs) {
 }
 
 /**
- * File names that hold secrets, never indexed whatever the directory: .env* (also .envrc, .env-local), *.pem, *.key,
- * *.p12, *.pfx, *.jks, *.keystore, *.tfvars, .npmrc, .netrc, .pypirc, .git-credentials, .htpasswd, .pgpass, the
- * extensionless private keys id_rsa, id_dsa, id_ecdsa and id_ed25519 with an optional dot-free suffix (id_rsa_work,
- * id_ed25519_sk; any file with a dot after the suffix, .pub included, passes), *credentials*.json and
- * service-account*.json.
+ * File names that hold secrets, never indexed whatever the directory (matched against the basename, case-insensitive): .env*
+ * (also .envrc, .env-local) and <name>.env (prod.env), *.pem, *.key, *.p12, *.pfx, *.jks, *.keystore, *.p8, *.ppk, *.kdbx,
+ * *.tfvars, *.tfstate and *.tfstate.backup, secrets.yaml and secrets.yml (also with a dot-, dash- or underscore-ended prefix,
+ * prod-secrets.yaml), .npmrc, .netrc, .pypirc, .git-credentials, .htpasswd, .pgpass, the extensionless private keys id_rsa,
+ * id_dsa, id_ecdsa and id_ed25519 with an optional dot-free suffix (id_rsa_work, id_ed25519_sk; any file with a dot after the
+ * suffix, .pub included, passes), *credentials*.json and service-account*.json.
+ * The two .json rules skip documentation names: a basename containing example, sample, schema, template, fixture, mock or dummy
+ * (service-account.schema.json) is indexed. A service-account key file is a basename that starts with service-account (or service_account)
+ * and has no dot before .json: service-account.json, service_account.json and service-account-prod.json are excluded; service-account.schema.json
+ * (a dot before .json), service-account-example.json and my-service-account.json are not. Credentials files follow the same documentation exemption.
  */
-export const SECRET_FILE_RE = /^(?:\.env.*|.*\.(?:pem|key|p12|pfx|jks|keystore|tfvars)|\.(?:npmrc|netrc|pypirc|git-credentials|htpasswd|pgpass)|id_(?:rsa|dsa|ecdsa|ed2551[9])(?:_[^.]*)?|.*credentials.*\.json|service-account.*\.json)$/i;
+const DOC_NAME = String.raw`(?!.*(?:example|sample|schema|template|fixture|mock|dummy))`; // lookahead: a documentation name is not a secret
+export const SECRET_FILE_RE = new RegExp('^(?:' + [
+  String.raw`\.env.*`, String.raw`.*\.env`,
+  String.raw`.*\.(?:pem|key|p12|pfx|jks|keystore|tfvars|p8|ppk|kdbx|tfstate(?:\.backup)?)`,
+  String.raw`(?:.*[._-])?secrets\.ya?ml`,
+  String.raw`\.(?:npmrc|netrc|pypirc|git-credentials|htpasswd|pgpass)`,
+  String.raw`id_(?:rsa|dsa|ecdsa|ed2551[9])(?:_[^.]*)?`,
+  DOC_NAME + String.raw`.*credentials.*\.json`,
+  DOC_NAME + String.raw`service[-_]account(?:[-_][^.]*)?\.json`,
+].join('|') + ')$', 'i');
 
 /**
  * Why a repo-relative path is not indexed from its name alone (no file read): 'vendor-dir:<name>', 'user-exclude',

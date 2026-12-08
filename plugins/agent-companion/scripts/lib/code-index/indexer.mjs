@@ -291,7 +291,7 @@ async function reindexViewLocked(db, root, opts) {
   }
   const gone = [...stored.keys()].filter((p) => !keep.has(p));
 
-  await applyWork(db, info.root, viewId, work, stats, opts, now);
+  await applyWork(db, info.root, viewId, work, stats, opts, now, { retokPass: retok });
   if (gone.length) {
     transaction(db, () => {
       const del = db.prepare('DELETE FROM view_file WHERE view_id=? AND path=?');
@@ -324,7 +324,10 @@ function rewriteTokens(db, contentId, text) {
 }
 
 /** Parse and write the changed files in batches; one short write transaction per batch. */
-async function applyWork(db, root, viewId, work, stats, opts, now) {
+// retokPass: this is a re-tokenizing pass and the view is marked current afterwards, so every content row a file in the view references must be
+// on the current tokenizer. That includes a row an added or changed file reuses from another view that is not rebuilt yet (rebuilt here, once per
+// process), and a file the pass cannot write leaves the view instead of keeping the old row it pointed at.
+async function applyWork(db, root, viewId, work, stats, opts, now, { retokPass = false } = {}) {
   const parser = opts.parser || null;
   const retry = !!(opts.retry && parser);
   const find = db.prepare('SELECT content_id, parse, lang FROM content WHERE oid = ?');
@@ -346,9 +349,20 @@ async function applyWork(db, root, viewId, work, stats, opts, now) {
       }
       if (w.touch || w.retok) { prepared.push({ w }); continue; }
       const existing = find.get(w.f.oid); // only decides whether to parse; the write transaction looks the row up again
-      if (existing && !isRetryRow(existing, retry)) { prepared.push({ w }); continue; }
+      const skipFile = (why) => {
+        if (why === 'unreadable') stats.errors++; else stats.skipped++;
+        if (retokPass && w.prev) { stats.retokDropped = (stats.retokDropped || 0) + 1; drops.push({ path: w.f.path, content_id: Number(w.prev.content_id) }); }
+      };
+      if (existing && !isRetryRow(existing, retry)) {
+        if (retokPass && !done.has(Number(existing.content_id))) {
+          const j = await prepareFile(root, w.f, null, { textOnly: true });
+          if (j.skip) { skipFile(j.skip); continue; }
+          prepared.push({ w, retokText: j.text });
+        } else prepared.push({ w });
+        continue;
+      }
       const job = await prepareFile(root, w.f, parser);
-      if (job.skip) { if (job.skip === 'unreadable') stats.errors++; else stats.skipped++; continue; }
+      if (job.skip) { skipFile(job.skip); continue; }
       prepared.push({ w, job: { ...job, retry } });
     }
     transaction(db, () => {
@@ -370,7 +384,11 @@ async function applyWork(db, root, viewId, work, stats, opts, now) {
           if (p.job.parsed.parse === 'error') stats.errors++;
         } else {
           const row = find.get(w.f.oid);
-          if (!row) { stats.skipped++; continue; } // content row gone since the decision (gc): the file stays dirty for the next pass
+          if (!row) { // content row gone since the decision (gc): the file stays dirty for the next pass
+            stats.skipped++;
+            if (retokPass && w.prev) { stats.retokDropped = (stats.retokDropped || 0) + 1; drops.push({ path: w.f.path, content_id: Number(w.prev.content_id) }); }
+            continue;
+          }
           contentId = Number(row.content_id);
         }
         upView.run(viewId, w.f.path, contentId, w.f.mtimeMs, w.f.size);
