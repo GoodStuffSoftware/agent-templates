@@ -2,6 +2,13 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.35.1 — 2026-12-07
+
+- **Added: `oss_watch`, an npm watch for optimization libraries.** The daily calibration scout checks the npm registry for libraries in the code-index and token-optimization space: a watchlist (tree-sitter and code-index tools) is checked for a new minor or major release, a deprecation or a repository move, and keyword discovery (code index, MCP code search, token optimization, prompt caching, agent memory, Claude Code plugins) surfaces packages not seen before that pass a download, freshness and repository threshold. It only flags: findings appear in the scout report as an `oss_watch` signal (at most 5 lines, then "N more") and nothing is injected into any session. GET requests to `registry.npmjs.org` only, at most once per 24 hours, silent when offline.
+- **Added: `scripts/oss-watch.mjs`** with `run`, `list` and `ack`. The operator's decision on each flagged package (`adopt`, `evaluate` or `ignore`) is recorded through `ack`, and the feature ledger counts those acks as the feature's metric. Lists are edited in `<state root>/config/oss-watch.json`.
+- **Added: option `oss_watch`** (default on; off = no request and no signal).
+- **Note: `not:deprecated` is not used** in registry searches because the registry ignores it; deprecation is read from each package's `latest` record.
+
 ## 0.35.0 — 2026-12-07
 
 - **Added: a metric for every feature.** Every feature now carries a measure in `scripts/lib/feature-registry.mjs` or is proposed for deprecation or merge (`proposed`, report-only: the ledger prints it and changes nothing). Safety features count a benefit from a named telemetry source (`benefit.source`); token features have a priced estimator or a holdout outcome counter. ADR 0010 has the rulings (addendum 2026-12-07).
