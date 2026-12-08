@@ -65,9 +65,9 @@ measurable saving or benefit (ADR 0010).
 10. **Cleanup.** A view is dropped when its merge lands (detected by `pr-wait` and `git-brief landed`), by a session-start sweep
     against `git worktree list`, and by the weekly GC. Branches and worktrees that are merged but still present are listed,
     never removed by the plugin.
-11. **Grep (settled 2026-12-07).** Bash `grep`, `rg`, `git grep` and `findstr` commands are rewritten to the index query.
+11. **Grep (settled 2026-12-07).** Bash `grep` and `rg` commands are rewritten to the index query (`git grep` and `findstr` run as written).
     Grep-tool calls keep running and get the index answer added as context; narrowing a Grep call to the index's candidate
-    files is behind option `code_index_grep_narrow`, default off. Reason: a hook can change a tool's input, not which tool runs,
+    files is not built in 0.36.0 (listed under "Later" in `docs/CODE-INDEX.md`; no option). Reason: a hook can change a tool's input, not which tool runs,
     so a Grep-tool call cannot become an index query.
 12. **Existing memories (settled 2026-12-07).** No existing memory file is edited. Path anchors for existing memories are
     derived at index build time from the paths each file already mentions, and stored in the index only. New lessons carry
@@ -173,8 +173,8 @@ aider repo map https://aider.chat/docs/repomap.html.
    most 60 minutes on the operator's machine. `lesson_recall` default-on only when `proven`. The holdout keeps running after.
 4. **graphify removal** in the same release: delete `scripts/code-graph.mjs`, `hooks/lib/code-graph-nudge.mjs` and their tests;
    remove the advisory and subagent-context hooks' code-graph calls, the `code_graph*` options and the registry entry; ADR 0009
-   is marked superseded. The first sweep after upgrade deletes `<state root>/state/code-graph/` when no lock is
-   live; `telemetry/code-graph.jsonl` stays for ledger history. Uninstalling the graphify Python package is the operator's
+   is marked superseded. The first sweep after upgrade deletes `<state root>/state/code-graph/` once, quietly (`removeLegacyCodeGraph` in
+   `scripts/lib/code-index/sweep.mjs`, marked done in the store's meta); `telemetry/code-graph.jsonl` stays for ledger history. Uninstalling the graphify Python package is the operator's
    choice, not the plugin's.
 
 ## Consequences
@@ -199,7 +199,7 @@ aider repo map https://aider.chat/docs/repomap.html.
 ## How to reverse
 
 - **Stop agent-facing effects:** set `code_index` and `lesson_recall` off; takes effect at the next hook call. Narrowing alone:
-  `code_index_grep_narrow` and `code_index_read_narrow` off.
+  `code_index_read_narrow` off.
 - **Stop upkeep:** set `code_store` and `transcript_store` off; nothing more is parsed, ingested or swept.
 - **Remove data:** delete `<state root>/state/code-index/`. This also deletes the only copy of transcripts the CLI has already
   cleaned up; run it only after deciding those are not needed (or keep a `VACUUM INTO` snapshot first).
