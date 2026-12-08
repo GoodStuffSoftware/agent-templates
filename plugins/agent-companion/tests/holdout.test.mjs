@@ -86,11 +86,11 @@ test('the step-down value always differs from the base, and a base already at th
   assert.equal(holdoutChange(brev, 'brevity_telemetry', { type: 'boolean', default: true }, undefined), null);
 });
 
-test('shipped defaults: rate 0.10, the 14 listed features, self_review_parity declared on', () => {
+test('shipped defaults: rate 0.10, the 15 listed features, self_review_parity declared on', () => {
   const m = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).userConfig ?? JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).options;
   assert.equal(m.holdout_rate.default, 0.1);
   const list = m.holdout_features.default.split(',');
-  assert.equal(list.length, 14);
+  assert.equal(list.length, 15);
   for (const e of REGISTRY.filter((x) => x.holdout)) assert.ok(list.includes(e.id), e.id);
   for (const f of ['checkpoint', 'git_brief', 'knowledge_capture', 'knowledge_check', 'poll_guard', 'question_dialog', 'redo_alert', 'self_review_parity', 'struggle_detector']) assert.ok(list.includes(f), f);
   assert.equal(m.self_review_parity.type, 'boolean');

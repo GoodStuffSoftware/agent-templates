@@ -263,6 +263,22 @@ When a worker ends with a handoff, the lead is told to spawn a fresh worker of t
 `subagent_handoff_limits` is the switch (default on); `subagent_handoff_exempt_types` lists agent types left out (default empty). An explicit 0 in your config is honoured. Rows: `handoff-limit.jsonl`.
 Defaults and why: 110K and 150K from usage review 2026-11 (calls over 150K were about 40% of subagent cost); the older `subagent_ceiling_tokens` nudge stays as it was.
 
+## Writer split (0.36.1)
+
+A writer that runs out of room ends partial. At spawn the guard estimates a writer brief's footprint and tells the lead when one worker is unlikely to fit. It never blocks.
+
+The estimate is 12K tokens of base, plus the brief, plus 6K per deliverable, plus twice the size of the files the brief names (at 2.4 characters per token; sizes come from the code index when it is active for the repo, else from a file stat). The lead gets a warning, with a split by file group, when the estimate passes 60% of a 150K window, when there are more than 4 deliverables, or when the brief spans code, a build or install step and a review. When the code index is active, a writer whose brief names a file over about 300 lines also gets that file's top-level symbols and line ranges, so it reads ranges instead of the whole file.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `writer_split` | `true` | Off turns the whole feature off: no warning, no map, no row. Eligible for holdout. |
+| `writer_split_max_deliverables` | `4` | More deliverables than this is flagged. |
+| `writer_split_window_tokens` | `150000` | The window a writer should fit in; 0 turns the share check off. |
+| `writer_split_max_share` | `0.6` | Share of that window that is flagged. |
+| `writer_split_map_budget_tokens` | `800` | Size of the line-range map; 0 sends none. |
+
+One row per writer spawn goes to `telemetry/writer-split.jsonl` (estimate, share, deliverables, flag and reasons, map size). The feature ledger tracks the share of writer spawns that end partial or at the handoff limit, held-out against control.
+
 ## Artifact watch alerts (0.31.69)
 
 An Artifact watch is the live comment subscription behind `ArtifactComments`. When one fails to arm (for example the artifact belongs to the other claude.ai account after an account switch) nothing is written anywhere until the session lists its watches. Two hooks make that visible, locally (no network, no Discord):

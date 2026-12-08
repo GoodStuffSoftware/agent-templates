@@ -179,7 +179,7 @@
       "type": "string",
       "title": "Features eligible for holdout",
       "description": "Comma separated feature ids (see scripts/lib/feature-registry.mjs) that holdout_rate applies to. Only token-class features with a holdout mode are eligible; safety guards never are. The shipped default lists every feature that carries a holdout mode; features without one in the registry are ignored.",
-      "default": "checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,redo_alert,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index,lesson_recall"
+      "default": "checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,redo_alert,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index,lesson_recall,writer_split"
     },
     "holdout_override_explicit": {
       "type": "string",
@@ -1002,6 +1002,36 @@
       "title": "New-file tripwire",
       "description": "Count the new files a helper creates that its brief does not name (the brief is the first user message of the helper's transcript; its requested output, its detail or handoff file and its scratchpad never count). A lookup, research, survey, explore or verify helper is denied at the first one (\"Your brief asks for no new files: report the proposal instead.\"); a writer gets one note at the third and is denied from the fourth (\"Check in with the lead before building more beyond the brief.\"). The lead's own session is never counted. Off = no counting.",
       "default": true
+    },
+    "writer_split": {
+      "type": "boolean",
+      "title": "Writer split warning",
+      "description": "On: when a writer spawn's brief looks too big for one worker, the lead gets a warning with a proposed split by file group (it never blocks), and a writer whose brief names large files gets their top-level symbols and line ranges from the code index. Estimate: 12K tokens base, plus the brief, plus 6K per deliverable, plus twice the named files' size at 2.4 characters per token. Flags: an estimate over writer_split_max_share of the window, more deliverables than writer_split_max_deliverables, or a brief that spans code, a build or install step and a review. Eligible for holdout (holdout_features). Off: zero work and zero output.",
+      "default": true
+    },
+    "writer_split_max_deliverables": {
+      "type": "number",
+      "title": "Writer split: most deliverables",
+      "description": "A writer brief with more deliverables than this is flagged. Default 4 is the shipped value: the doctrine splits briefs of more than about four deliverables into chained stages (0.36.0 build: writers reached the handoff limit after 40 to 90 tool calls).",
+      "default": 4
+    },
+    "writer_split_window_tokens": {
+      "type": "number",
+      "title": "Writer split: window size in tokens",
+      "description": "The context a writer should fit in. Default 150000 is the shipped value, the doctrine's figure of about 150K for one worker. 0 turns the share check off.",
+      "default": 150000
+    },
+    "writer_split_max_share": {
+      "type": "number",
+      "title": "Writer split: most share of the window",
+      "description": "A writer whose estimated footprint passes this share of writer_split_window_tokens is flagged. Default 0.6 is the shipped value: it leaves 40 percent of the window for edits, test output and the handoff.",
+      "default": 0.6
+    },
+    "writer_split_map_budget_tokens": {
+      "type": "number",
+      "title": "Writer split: line-range map budget",
+      "description": "Most tokens (at 2.4 characters per token, the code index's unit) of file line ranges added to a writer's brief. Needs the code index active for the repo. Default 800 is the shipped value. 0 = no map.",
+      "default": 800
     },
     "scope_tripwire_lookup_deny": {
       "type": "number",
