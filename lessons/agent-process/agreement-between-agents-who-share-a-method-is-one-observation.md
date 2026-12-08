@@ -1,6 +1,6 @@
 ---
 id: agreement-between-agents-who-share-a-method-is-one-observation
-title: Agreement between agents who share a method is not corroboration — it is one observation, run several times
+title: Agreement between agents who share a method is not corroboration: it is one observation, run several times
 scope: [agent-process]
 requires: {}
 status: active

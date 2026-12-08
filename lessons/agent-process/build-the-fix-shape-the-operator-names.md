@@ -1,6 +1,6 @@
 ---
 id: build-the-fix-shape-the-operator-names
-title: When the operator names the shape of a fix, build that shape first — do not substitute a fuller design
+title: When the operator names the shape of a fix, build that shape first: do not substitute a fuller design
 scope: [agent-process]
 requires: {}
 status: active

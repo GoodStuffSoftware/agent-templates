@@ -1,6 +1,6 @@
 ---
 id: a-test-with-fixed-dates-fails-when-the-calendar-passes-its-window
-title: A test seeded with fixed dates fails the day the calendar passes its lookback window — pin the clock or seed relative to now
+title: A test seeded with fixed dates fails the day the calendar passes its lookback window: pin the clock or seed relative to now
 scope: [universal]
 requires: {}
 status: active

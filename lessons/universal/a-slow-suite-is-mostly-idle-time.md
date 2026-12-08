@@ -1,6 +1,6 @@
 ---
 id: a-slow-suite-is-mostly-idle-time
-title: A slow test suite is mostly idle time — measure efficiency first, then remove sleeps, serial leftovers and serialized boots
+title: A slow test suite is mostly idle time: measure efficiency first, then remove sleeps, serial leftovers and serialized boots
 scope: [universal]
 requires: {}
 status: active

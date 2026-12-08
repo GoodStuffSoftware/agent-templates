@@ -1,6 +1,6 @@
 ---
 id: a-commit-hook-formatter-rewrites-the-bytes-you-verified
-title: A formatter in the commit hook changes the bytes after your verification — the committed content was never tested
+title: A formatter in the commit hook changes the bytes after your verification: the committed content was never tested
 scope: [universal]
 requires: {}
 status: active
@@ -10,7 +10,7 @@ corroborated: 1
 ---
 Lint-fix and format-write steps in a pre-commit hook modify staged files. Any build, lint or test run before committing therefore covered the pre-hook bytes, not the committed ones. Nobody changed anything; the hook did, which is what makes the staleness invisible. It is the same gap as verifying at one commit and shipping another, with a mechanism that hides it.
 
-**Why it matters:** verification and artifact diverge at the last step, and the divergence is usually tiny (whitespace, quote style) so it is assumed harmless — until a fixer touches something semantic or an auto-fix interacts with a generated file.
+**Why it matters:** verification and artifact diverge at the last step, and the divergence is usually tiny (whitespace, quote style) so it is assumed harmless, until a fixer touches something semantic or an auto-fix interacts with a generated file.
 
 **How to apply:**
 

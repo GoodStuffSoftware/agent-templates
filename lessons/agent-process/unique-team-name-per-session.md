@@ -15,5 +15,5 @@ Spawn each agent session into a team whose name includes a date stamp and a scop
 **How to apply:**
 
 - Name every team: `<project>-YYYYMMDD-<scope>` (e.g. `my-project-20260612-auth-refactor`). The date prefix makes teams sortable and self-documenting.
-- The same rule applies to sessions spawned via `spawn_task` — each spawned session gets its own unique team name, not the parent's.
+- The same rule applies to sessions spawned via `spawn_task`: each spawned session gets its own unique team name, not the parent's.
 - If you inherit a session with a bare team name, don't rename it mid-session; just use the correct convention next time.

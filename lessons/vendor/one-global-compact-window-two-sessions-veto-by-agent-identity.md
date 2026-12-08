@@ -1,6 +1,6 @@
 ---
 id: one-global-compact-window-two-sessions-veto-by-agent-identity
-title: One global auto-compact window serves the main session and every subagent — veto the main session's early compaction from a plugin hook keyed on agent identity
+title: One global auto-compact window serves the main session and every subagent: veto the main session's early compaction from a plugin hook keyed on agent identity
 scope: [vendor:anthropic]
 requires: { harness: claude-code }
 status: active

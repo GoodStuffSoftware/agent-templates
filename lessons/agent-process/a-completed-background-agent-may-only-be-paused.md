@@ -1,6 +1,6 @@
 ---
 id: a-completed-background-agent-may-only-be-paused
-title: A "completed" agent that ran background commands may only be paused — never spawn a second writer onto the same worktree
+title: A "completed" agent that ran background commands may only be paused: never spawn a second writer onto the same worktree
 scope: [agent-process]
 requires: {}
 status: active

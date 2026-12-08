@@ -1,6 +1,6 @@
 ---
 id: build-the-whole-plan-then-test-it-once
-title: Build a multi-step plan to the end, then test, review and fix it once — not CI plus a review per step
+title: Build a multi-step plan to the end, then test, review and fix it once, not CI plus a review per step
 scope: [agent-process]
 requires: {}
 status: active

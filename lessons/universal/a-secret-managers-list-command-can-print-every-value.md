@@ -1,6 +1,6 @@
 ---
 id: a-secret-managers-list-command-can-print-every-value
-title: A list or inspect command can print every secret value — a briefed filter is not a control
+title: A list or inspect command can print every secret value: a briefed filter is not a control
 scope: [universal]
 requires: {}
 status: active

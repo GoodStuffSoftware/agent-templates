@@ -1,6 +1,6 @@
 ---
 id: a-scheduled-routine-starts-at-its-folders-effort
-title: A scheduled routine starts at the effort of the folder it was created in — pin effort per folder and rate a dispatch-only parent as light
+title: A scheduled routine starts at the effort of the folder it was created in: pin effort per folder and rate a dispatch-only parent as light
 scope: [agent-process, vendor:anthropic]
 requires: { harness: claude-code }
 status: active

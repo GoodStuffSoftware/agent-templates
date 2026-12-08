@@ -1,6 +1,6 @@
 ---
 id: no-field-in-a-last-write-wins-record-is-history
-title: In a last-write-wins record, no field is evidence about the past except the counter — read the write statement before inferring history
+title: In a last-write-wins record, no field is evidence about the past except the counter: read the write statement before inferring history
 scope: [universal]
 requires: {}
 status: active

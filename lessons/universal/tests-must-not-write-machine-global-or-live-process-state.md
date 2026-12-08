@@ -1,6 +1,6 @@
 ---
 id: tests-must-not-write-machine-global-or-live-process-state
-title: Tests must not read or write machine-global caches or live-process files — isolate them to a per-run temp and prove it with a sentinel
+title: Tests must not read or write machine-global caches or live-process files: isolate them to a per-run temp and prove it with a sentinel
 scope: [universal]
 requires: {}
 status: active

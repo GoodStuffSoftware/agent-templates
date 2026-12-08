@@ -10,10 +10,10 @@ corroborated: 2
 ---
 Two valid deploy models exist; choose deliberately based on release cadence and team size rather than defaulting to the heavier one:
 
-- **Feature-branches + per-branch previews** — each feature branch gets an automatic preview URL from the hosting platform; there is no staging branch. Simpler, fits small teams and content-heavy sites with continuous deployment.
-- **Three-tier (feature then staging/integration then production)** — a long-lived staging branch accumulates shippable features before they reach production. Fits apps with coordinated multi-feature releases, longer QA windows, or strict version-tagging cadences.
+- **Feature-branches + per-branch previews:** each feature branch gets an automatic preview URL from the hosting platform; there is no staging branch. Simpler, fits small teams and content-heavy sites with continuous deployment.
+- **Three-tier (feature then staging/integration then production):** a long-lived staging branch accumulates shippable features before they reach production. Fits apps with coordinated multi-feature releases, longer QA windows, or strict version-tagging cadences.
 
-**Why:** Imposing a staging tier on a simple site adds merge-back busywork and a new class of "stale branch" failures with no benefit — per-branch previews give the same isolation without the overhead. Conversely, going directly feature-to-production on a complex app with coordinated schema migrations and mobile releases loses the integration buffer that prevents partial-state deploys. The choice has significant architectural consequences (worktree patterns, version-bump timing, how dev-config lands) — making it explicitly is the lesson.
+**Why:** Imposing a staging tier on a simple site adds merge-back busywork and a new class of "stale branch" failures with no benefit: per-branch previews give the same isolation without the overhead. Conversely, going directly feature-to-production on a complex app with coordinated schema migrations and mobile releases loses the integration buffer that prevents partial-state deploys. The choice has significant architectural consequences (worktree patterns, version-bump timing, how dev-config lands), so making it explicitly is the lesson.
 
 **How to apply:**
 

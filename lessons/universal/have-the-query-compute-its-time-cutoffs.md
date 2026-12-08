@@ -1,6 +1,6 @@
 ---
 id: have-the-query-compute-its-time-cutoffs
-title: Never hand-type an epoch cutoff into a query — a wrong one returns zero rows, which reads as an outage, not a bad parameter
+title: Never hand-type an epoch cutoff into a query: a wrong one returns zero rows, which reads as an outage, not a bad parameter
 scope: [universal]
 requires: {}
 status: active
@@ -8,7 +8,7 @@ since: 2026-10-05
 provenance: [contrib-2]
 corroborated: 1
 ---
-A worker typed epoch-millisecond cutoffs straight into a SQL query without verifying them. The values were hours off (a UTC-versus-local-time confusion or an arithmetic slip). The query returned zero rows. Zero rows is the *correct* answer to "find rows between these two (wrong) instants", so there was no error, no warning and nothing to notice — only an empty result that looked exactly like a dead pipeline. It nearly held a release and took hours to diagnose, because the cause sat in a completely different place from where everyone looked.
+A worker typed epoch-millisecond cutoffs straight into a SQL query without verifying them. The values were hours off (a UTC-versus-local-time confusion or an arithmetic slip). The query returned zero rows. Zero rows is the *correct* answer to "find rows between these two (wrong) instants", so there was no error, no warning and nothing to notice, only an empty result that looked exactly like a dead pipeline. It nearly held a release and took hours to diagnose, because the cause sat in a completely different place from where everyone looked.
 
 **Why it misleads:** an empty result set is a valid answer to a malformed question. The tool cannot tell "no events happened" from "you asked about a window in which none could have", and the person reading it sees only the first reading.
 

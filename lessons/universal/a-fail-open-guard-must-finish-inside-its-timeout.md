@@ -1,6 +1,6 @@
 ---
 id: a-fail-open-guard-must-finish-inside-its-timeout
-title: A guard that fails open on timeout turns a deny into an allow on large input — make its matchers linear and test the worst shapes
+title: A guard that fails open on timeout turns a deny into an allow on large input: make its matchers linear and test the worst shapes
 scope: [universal]
 requires: {}
 status: active

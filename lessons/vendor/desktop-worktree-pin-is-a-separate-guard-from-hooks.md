@@ -1,6 +1,6 @@
 ---
 id: desktop-worktree-pin-is-a-separate-guard-from-hooks
-title: A desktop app's worktree pin is a separate guard from hooks — give same-repo parallel writers their own isolated worktree
+title: A desktop app's worktree pin is a separate guard from hooks: give same-repo parallel writers their own isolated worktree
 scope: [vendor:anthropic]
 requires: { harness: claude-desktop }
 status: active

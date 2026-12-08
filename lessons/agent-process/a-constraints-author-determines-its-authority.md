@@ -1,6 +1,6 @@
 ---
 id: a-constraints-author-determines-its-authority
-title: A constraint's author determines its authority, and every summary strips the author — find who asked before treating it as binding
+title: A constraint's author determines its authority, and every summary strips the author: find who asked before treating it as binding
 scope: [agent-process]
 requires: {}
 status: active
@@ -10,7 +10,7 @@ corroborated: 2
 ---
 An index line, handoff bullet or brief records WHAT a constraint says and drops WHO asked for it. A peer's request ("warn us before this ships") and an operator's instruction ("do not ship this") read almost identically once compressed, but they license completely different actions. Once the author is gone, a request reliably drifts upward into a mandate, because treating a request as binding looks like diligence and nothing pushes back.
 
-Measured twice in the same week. A "change freeze" that four sessions obeyed for hours — deferring two confirmed live defects and a deterministic data-loss fix — originated in one agent asking another to be warned before shipping; the source file said so in its own original wording and every reader skipped that sentence. In a second thread the same request was restated as an operator-imposed freeze and propagated three hops into a branch's code comments.
+Measured twice in the same week. A "change freeze" that four sessions obeyed for hours, deferring two confirmed live defects and a deterministic data-loss fix, originated in one agent asking another to be warned before shipping; the source file said so in its own original wording and every reader skipped that sentence. In a second thread the same request was restated as an operator-imposed freeze and propagated three hops into a branch's code comments.
 
 **The mechanism that makes it invisible:** a false premise that prescribes the same conduct as the true one generates no feedback. "There is a freeze" and "warn them first" both produce careful behaviour, so nothing looks wrong and no suspicion arrives to trigger a check. The source check therefore has to be a standing habit, not a response to doubt.
 

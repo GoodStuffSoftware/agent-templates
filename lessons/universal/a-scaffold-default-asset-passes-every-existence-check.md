@@ -1,6 +1,6 @@
 ---
 id: a-scaffold-default-asset-passes-every-existence-check
-title: A scaffold's default asset passes every existence check — verify provenance, and never allowlist a new default
+title: A scaffold's default asset passes every existence check: verify provenance, and never allowlist a new default
 scope: [universal]
 requires: {}
 status: active

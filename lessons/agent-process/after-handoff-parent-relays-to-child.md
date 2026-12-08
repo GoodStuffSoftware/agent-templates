@@ -1,6 +1,6 @@
 ---
 id: after-handoff-parent-relays-to-child
-title: After a hand-off, everything sent to the parent session belongs to the child — relay it, redirect senders, do not answer
+title: After a hand-off, everything sent to the parent session belongs to the child: relay it, redirect senders, do not answer
 scope: [agent-process]
 requires: {}
 status: active

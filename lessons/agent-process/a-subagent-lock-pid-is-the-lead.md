@@ -1,6 +1,6 @@
 ---
 id: a-subagent-lock-pid-is-the-lead
-title: A subagent worktree lock names the lead session's process, not the worker's — it outlives the worker, and it is not yours to stop
+title: A subagent worktree lock names the lead session's process, not the worker's: it outlives the worker, and it is not yours to stop
 scope: [agent-process, vendor:anthropic]
 requires: { harness: claude-code }
 status: active

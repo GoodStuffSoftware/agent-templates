@@ -1,6 +1,6 @@
 ---
 id: a-cli-sanity-check-must-not-leave-an-interactive-session
-title: A "does the agent CLI start" check must not leave an interactive session alive — it looks like a human peer
+title: A "does the agent CLI start" check must not leave an interactive session alive: it looks like a human peer
 scope: [agent-process, vendor:anthropic]
 requires: { harness: claude-code }
 status: active

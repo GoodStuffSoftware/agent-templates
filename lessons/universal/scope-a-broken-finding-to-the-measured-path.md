@@ -1,6 +1,6 @@
 ---
 id: scope-a-broken-finding-to-the-measured-path
-title: Record what you measured, not what it implies about the category — scope every finding to the path you actually touched
+title: Record what you measured, not what it implies about the category: scope every finding to the path you actually touched
 scope: [universal]
 requires: {}
 status: active

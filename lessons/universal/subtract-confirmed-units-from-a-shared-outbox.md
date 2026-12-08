@@ -1,6 +1,6 @@
 ---
 id: subtract-confirmed-units-from-a-shared-outbox
-title: A flush owns only what the server confirmed — subtract confirmed units from the live outbox, never overwrite it with a snapshot
+title: A flush owns only what the server confirmed: subtract confirmed units from the live outbox, never overwrite it with a snapshot
 scope: [universal]
 requires: {}
 status: active

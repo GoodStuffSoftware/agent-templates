@@ -1,6 +1,6 @@
 ---
 id: a-bare-bash-resolves-to-the-wsl-launcher
-title: On Windows a bare bash resolves to the WSL launcher whenever Git's dirs are not ahead of System32 — and npm shims start with env bash
+title: On Windows a bare bash resolves to the WSL launcher whenever Git's dirs are not ahead of System32, and npm shims start with env bash
 scope: [env:windows]
 requires: {}
 status: active

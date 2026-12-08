@@ -1,6 +1,6 @@
 ---
 id: an-ignore-rule-protects-a-spelling-not-a-concept
-title: An ignore rule protects a spelling, not a concept — audit deny-lists by what they miss, by testing paths that do not exist yet
+title: An ignore rule protects a spelling, not a concept: audit deny-lists by what they miss, by testing paths that do not exist yet
 scope: [universal]
 requires: {}
 status: active
@@ -12,8 +12,8 @@ A deny-list is a list of strings, not a statement of intent, but it reads to a l
 
 Two instances, same day, same codebase:
 
-- A deployment upload ignore list excluded exactly one environment-file pattern — the one in the tool's own documentation examples — while the project's actual generated env files, named by another convention, were uploaded on every deploy.
-- A source-control ignore rule covered one hyphenated spelling of a credential filename. The camelCase spelling — the one the cloud provider's documentation uses, so the likelier to be created by hand — was unignored, and a single `git add -A` would have committed it.
+- A deployment upload ignore list excluded exactly one environment-file pattern, the one in the tool's own documentation examples, while the project's actual generated env files, named by another convention, were uploaded on every deploy.
+- A source-control ignore rule covered one hyphenated spelling of a credential filename. The camelCase spelling (the one the cloud provider's documentation uses, so the likelier to be created by hand) was unignored, and a single `git add -A` would have committed it.
 
 In both, the covered spelling came from the *documentation* and the exposed one from *practice*. Deny-lists tend to be written while reading docs and exercised while writing code.
 

@@ -1,6 +1,6 @@
 ---
 id: a-health-check-asserts-the-invariant-not-the-age
-title: A health check asserts the invariant, not the age — and triggers on the block that changed, not the file it lives in
+title: A health check asserts the invariant, not the age, and triggers on the block that changed, not the file it lives in
 scope: [universal]
 requires: {}
 status: active

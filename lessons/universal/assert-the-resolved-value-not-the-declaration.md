@@ -1,6 +1,6 @@
 ---
 id: assert-the-resolved-value-not-the-declaration
-title: Assert the value the system resolves, not the one you declared — precedence rules, unread flags, and unforwarded arguments live in the gap
+title: Assert the value the system resolves, not the one you declared: precedence rules, unread flags, and unforwarded arguments live in the gap
 scope: [universal]
 requires: {}
 status: active

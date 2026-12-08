@@ -14,6 +14,6 @@ When a parallel session is forked via the `spawn_task` tool, the spawned session
 
 **How to apply:**
 
-- In any brief for a `spawn_task` session, explicitly include: "Use a unique team name for your session — do NOT use `<parent-team-name>`."
+- In any brief for a `spawn_task` session, explicitly include: "Use a unique team name for your session, and do NOT use `<parent-team-name>`."
 - The unique name convention is `<project>-<scope>` where scope is distinct from the parent's slug.
 - This is a specific instance of the general [[unique-team-name-per-session]] rule applied to the cross-session case.

@@ -1,6 +1,6 @@
 ---
 id: a-timeout-kills-the-root-not-its-children
-title: A test timeout kills only the root process — its survivors hold the fixture and the cleanup error replaces the real failure
+title: A test timeout kills only the root process: its survivors hold the fixture and the cleanup error replaces the real failure
 scope: [universal]
 requires: {}
 status: active

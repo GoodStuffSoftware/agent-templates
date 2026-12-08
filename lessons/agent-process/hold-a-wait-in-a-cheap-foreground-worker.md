@@ -1,6 +1,6 @@
 ---
 id: hold-a-wait-in-a-cheap-foreground-worker
-title: A wait is held by a cheap worker in the foreground — never by the lead, and never by a background loop
+title: A wait is held by a cheap worker in the foreground, never by the lead, and never by a background loop
 scope: [agent-process]
 requires: {}
 status: active

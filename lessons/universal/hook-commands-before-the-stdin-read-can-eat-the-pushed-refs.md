@@ -1,6 +1,6 @@
 ---
 id: hook-commands-before-the-stdin-read-can-eat-the-pushed-refs
-title: A hook's early commands inherit the pushed-ref pipe — a drained stdin silently skips the whole gate
+title: A hook's early commands inherit the pushed-ref pipe: a drained stdin silently skips the whole gate
 scope: [universal]
 requires: {}
 status: active

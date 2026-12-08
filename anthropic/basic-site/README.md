@@ -1,8 +1,8 @@
-# basic-site — agent-team template kit
+# basic-site: agent-team template kit
 
 A reusable kit for standing up a lean agent team to build and maintain a **simple marketing / content site** fast. Drop the agent defs into a new repo, find-replace the placeholders, and you have an orchestrator + worker roster with the stall-prevention, write-target, port-hygiene, and dev-server-ownership conventions already baked in.
 
-Part of the [`anthropic/`](../README.md) vendor folder — these defs target the Claude Code agent model (named sub-agents with `model` + `effort` frontmatter, a `team-lead` orchestrator, and `SendMessage` teammate comms).
+Part of the [`anthropic/`](../README.md) vendor folder. These defs target the Claude Code agent model (named sub-agents with `model` + `effort` frontmatter, a `team-lead` orchestrator, and `SendMessage` teammate comms).
 
 _Battle-tested on real-world Claude Code agent teams, then genericized into a reusable kit._
 
@@ -28,16 +28,16 @@ explore → build (1–3 files) → review → preview. The orchestrator (main s
 
 **Optional add-ons:**
 
-- `site-architect` — add when changes routinely span 4+ files or introduce new abstractions, and you want a dedicated planner + deploy owner.
-- `site-debugger` — add when you start hitting recurring non-trivial bugs (build / static-render / hydration / server-function failures).
+- `site-architect`: add when changes routinely span 4+ files or introduce new abstractions, and you want a dedicated planner + deploy owner.
+- `site-debugger`: add when you start hitting recurring non-trivial bugs (build / static-render / hydration / server-function failures).
 
 ---
 
 ## Assumptions
 
-1. **The cross-project rules kernel exists somewhere your agents can read it.** The kit deliberately does NOT duplicate the general rules — every def and the `CLAUDE.md.template` point to the library's portable [`../shared/cross-project-rules.md`](../shared/cross-project-rules.md) and, once hydrated, to your global `~/.claude/CLAUDE.md` → **"Worktree, write-target & dev-server discipline."** Each def holds only the project-specific application. If neither source exists in your setup, copy the relevant rules from `../shared/` into your global file or strip the pointers.
-2. **Branch model: `main` + per-branch previews, NO staging tier.** Production = `origin/main`; feature branches off `origin/main`; the host builds a per-branch preview for isolation. Dev-config (`.claude/`, docs) commits straight to the working branch — never a feature branch. If you actually need a multi-tier staging model, this kit is the wrong starting point.
-3. **A persistent owner runs local dev servers**, not transient writer agents — that's what `site-server-minder` is for.
+1. **The cross-project rules kernel exists somewhere your agents can read it.** The kit deliberately does NOT duplicate the general rules: every def and the `CLAUDE.md.template` point to the library's portable [`../shared/cross-project-rules.md`](../shared/cross-project-rules.md) and, once hydrated, to your global `~/.claude/CLAUDE.md` → **"Worktree, write-target & dev-server discipline."** Each def holds only the project-specific application. If neither source exists in your setup, copy the relevant rules from `../shared/` into your global file or strip the pointers.
+2. **Branch model: `main` + per-branch previews, NO staging tier.** Production = `origin/main`; feature branches off `origin/main`; the host builds a per-branch preview for isolation. Dev-config (`.claude/`, docs) commits straight to the working branch, never a feature branch. If you actually need a multi-tier staging model, this kit is the wrong starting point.
+3. **A persistent owner runs local dev servers**, not transient writer agents. That's what `site-server-minder` is for.
 
 ---
 
@@ -53,7 +53,7 @@ explore → build (1–3 files) → review → preview. The orchestrator (main s
    `cp basic-site/CLAUDE.md.template <newrepo>/CLAUDE.md`
 4. **Find-replace every `{{PLACEHOLDER}}`** across `<newrepo>/.claude/agents/*.md` and `<newrepo>/CLAUDE.md` using the table below.
 5. **Resolve the `[REPLACE: ...]` markers** left in `CLAUDE.md.template` (brand voice, brand-source path, forms/analytics).
-6. **Sanity-check the OS-specific bits** — `site-server-minder` ships both Windows/PowerShell and macOS/Linux port-diagnosis commands; keep the one for your platform.
+6. **Sanity-check the OS-specific bits:** `site-server-minder` ships both Windows/PowerShell and macOS/Linux port-diagnosis commands; keep the one for your platform.
 
 ---
 
@@ -78,10 +78,10 @@ explore → build (1–3 files) → review → preview. The orchestrator (main s
 
 ## What the defs already encode (don't re-derive)
 
-These learnings are baked into the relevant defs — keep them when you customize:
+These learnings are baked into the relevant defs, so keep them when you customize:
 
 - **#2 Write-target is fixed by the initial brief** (builder / architect / debugger). Switching worktree/branch mid-task = STOP, report what's written, wait for a clean re-brief.
-- **#3 Report the EXACT bound "Local:" URL** (builder / reviewer / server-minder), never the requested port — dev servers silently fall back when a port is taken.
+- **#3 Report the EXACT bound "Local:" URL** (builder / reviewer / server-minder), never the requested port. Dev servers silently fall back when a port is taken.
 - **#4 Request a preview, don't spawn your own dev server** (builder / architect / debugger). A persistent owner (`{{AGENT_PREFIX}}-server-minder`) runs local servers; sub-agent servers die on stop and leave stray listeners.
 - **#6 Diagnose the right process first** (debugger). Confirm WHICH port/process actually serves the build before diagnosing a failure "on" a port.
 - **Team Communication + Stall prevention** (all writer defs): first action read-only + SendMessage, heartbeat at turn start, reports-to-files with a 1-line pointer.

@@ -1,6 +1,6 @@
 ---
 id: a-leaked-git-env-makes-the-trust-decision-about-another-repo
-title: A leaked GIT_DIR makes the trust decision about a different repository — scrub at every boundary that produces a recorded value
+title: A leaked GIT_DIR makes the trust decision about a different repository: scrub at every boundary that produces a recorded value
 scope: [universal]
 requires: {}
 status: active
@@ -12,7 +12,7 @@ A function deciding whether a test result may be recorded shells out to git. Run
 
 **Why:** a leaked git environment does not add noise, it changes which repository every git call *means*. Hook-spawned test suites then corrupt or misjudge the repo that invoked them, and the failure looks environmental or flaky.
 
-A second round found the scrub existed as a helper and the hook unset the variable family first, but the git calls that produced the values actually BANKED (pinned sha, tree, branch) had no scrub of their own. Under a leaked repository-pointing variable the dirt invariant would be proven about worktree B while the ledger banked repo A's tree hash. They were safe only because the caller scrubbed — posture, not guarantee.
+A second round found the scrub existed as a helper and the hook unset the variable family first, but the git calls that produced the values actually BANKED (pinned sha, tree, branch) had no scrub of their own. Under a leaked repository-pointing variable the dirt invariant would be proven about worktree B while the ledger banked repo A's tree hash. They were safe only because the caller scrubbed: posture, not guarantee.
 
 **How to apply:**
 

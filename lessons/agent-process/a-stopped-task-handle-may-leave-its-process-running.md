@@ -1,6 +1,6 @@
 ---
 id: a-stopped-task-handle-may-leave-its-process-running
-title: Stopping a background task handle may leave its script running — and a replace-style edit does not reach a running instance
+title: Stopping a background task handle may leave its script running, and a replace-style edit does not reach a running instance
 scope: [agent-process, vendor:anthropic]
 requires: { harness: claude-code }
 status: active

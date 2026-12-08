@@ -1,6 +1,6 @@
 ---
 id: change-a-guard-against-a-recorded-corpus
-title: Change a deny-rule guard strictly additively and prove it against a recorded corpus — old versus new, zero loosenings
+title: Change a deny-rule guard strictly additively and prove it against a recorded corpus: old versus new, zero loosenings
 scope: [universal]
 requires: {}
 status: active

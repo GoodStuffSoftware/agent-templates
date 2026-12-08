@@ -1,6 +1,6 @@
 ---
 id: a-shared-test-context-needs-a-reset-canary-that-fails-the-run
-title: Reusing one expensive test context needs a reset canary — and a canary trip must fail the run, not retry into a pass
+title: Reusing one expensive test context needs a reset canary, and a canary trip must fail the run, not retry into a pass
 scope: [universal]
 requires: {}
 status: active

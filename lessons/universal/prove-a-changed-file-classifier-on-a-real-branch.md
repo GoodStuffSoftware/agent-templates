@@ -1,6 +1,6 @@
 ---
 id: prove-a-changed-file-classifier-on-a-real-branch
-title: A changed-file classifier decides gate cost — run it on a real rebased branch and classify the whole branch, not the tip
+title: A changed-file classifier decides gate cost: run it on a real rebased branch and classify the whole branch, not the tip
 scope: [universal]
 requires: {}
 status: active

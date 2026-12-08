@@ -1,6 +1,6 @@
 ---
 id: a-wildcard-host-rule-does-not-cover-the-apex
-title: A wildcard host allowlist entry does not cover the bare domain — a proxy 403 is the proxy, not the site
+title: A wildcard host allowlist entry does not cover the bare domain: a proxy 403 is the proxy, not the site
 scope: [universal]
 requires: {}
 status: active

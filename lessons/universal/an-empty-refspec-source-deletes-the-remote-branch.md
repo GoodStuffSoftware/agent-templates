@@ -1,6 +1,6 @@
 ---
 id: an-empty-refspec-source-deletes-the-remote-branch
-title: An empty refspec source deletes the remote branch — write literal shas, and read the remote back after every push
+title: An empty refspec source deletes the remote branch: write literal shas, and read the remote back after every push
 scope: [universal, stack:git]
 requires: {}
 status: active

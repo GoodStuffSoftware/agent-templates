@@ -1,6 +1,6 @@
 ---
 id: a-shared-mock-across-a-boundary-production-does-not-share
-title: A shared mock across a boundary that production does not share will validate any claim — build both sides separately
+title: A shared mock across a boundary that production does not share will validate any claim: build both sides separately
 scope: [universal]
 requires: {}
 status: active

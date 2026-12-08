@@ -1,6 +1,6 @@
 ---
 id: an-absence-is-evidence-only-if-the-window-could-have-produced-one
-title: An absence of evidence is only evidence when the window could have produced some — compute the earliest possible occurrence first
+title: An absence of evidence is only evidence when the window could have produced some: compute the earliest possible occurrence first
 scope: [universal]
 requires: {}
 status: active

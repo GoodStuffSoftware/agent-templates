@@ -1,6 +1,6 @@
 ---
 id: a-tag-on-a-rolling-session-overcounts-arrivals
-title: A campaign tag that rides a rolling session overcounts arrivals — derive from a single-row property and name the count a floor
+title: A campaign tag that rides a rolling session overcounts arrivals: derive from a single-row property and name the count a floor
 scope: [universal]
 requires: {}
 status: active
@@ -8,7 +8,7 @@ since: 2026-10-05
 provenance: [contrib-2]
 corroborated: 1
 ---
-A campaign tag persisted for a 30-minute rolling session and rode every beacon, so counting rows carrying the tag produced about 3.2x the arrivals of the retired signature-join method; cost per arrival would have been understated by the same factor. The server stored no install id or landing flag, and the referrer was stripped by ad redirects. One per-row property needs no join: the "visitor" field reads *new* only on a device's first-ever beacon. Rows with the tag AND visitor=new are genuine, un-double-countable arrivals — but the count is a FLOOR, because a returning device clicking the ad is missed.
+A campaign tag persisted for a 30-minute rolling session and rode every beacon, so counting rows carrying the tag produced about 3.2x the arrivals of the retired signature-join method; cost per arrival would have been understated by the same factor. The server stored no install id or landing flag, and the referrer was stripped by ad redirects. One per-row property needs no join: the "visitor" field reads *new* only on a device's first-ever beacon. Rows with the tag AND visitor=new are genuine, un-double-countable arrivals, but the count is a FLOOR, because a returning device clicking the ad is missed.
 
 **How to apply:**
 

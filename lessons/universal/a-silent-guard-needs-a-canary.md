@@ -1,6 +1,6 @@
 ---
 id: a-silent-guard-needs-a-canary
-title: A guard whose success signal is the absence of events needs a canary — sustained zero is ambiguous, not good news
+title: A guard whose success signal is the absence of events needs a canary: sustained zero is ambiguous, not good news
 scope: [universal]
 requires: {}
 status: active

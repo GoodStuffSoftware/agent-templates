@@ -1,6 +1,6 @@
 ---
 id: edit-a-config-file-in-place-do-not-rebuild-it
-title: A CLI that edits a config file must change only the named entry in the raw file — rebuilding it from the parsed model drops what the model does not know
+title: A CLI that edits a config file must change only the named entry in the raw file: rebuilding it from the parsed model drops what the model does not know
 scope: [universal]
 requires: {}
 status: active

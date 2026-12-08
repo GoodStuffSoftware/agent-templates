@@ -1,6 +1,6 @@
 ---
 id: an-orchestration-leads-effort-is-part-of-its-sizing
-title: An orchestration lead's EFFORT is part of its sizing, and it drifts silently — check it at start and after every resume
+title: An orchestration lead's EFFORT is part of its sizing, and it drifts silently: check it at start and after every resume
 scope: [agent-process]
 requires: {}
 status: active

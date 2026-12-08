@@ -1,6 +1,6 @@
 ---
 id: exit-code-void-when-output-stream-closes
-title: A long command's exit code carries no information once something closed its output stream — verify the effect, not the summary
+title: A long command's exit code carries no information once something closed its output stream: verify the effect, not the summary
 scope: [universal]
 requires: {}
 status: active

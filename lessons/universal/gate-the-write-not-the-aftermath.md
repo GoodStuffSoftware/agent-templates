@@ -1,6 +1,6 @@
 ---
 id: gate-the-write-not-the-aftermath
-title: A check that runs after the thing it gates is decoration — assert before the write, and verify the call ORDER before the deploy
+title: A check that runs after the thing it gates is decoration: assert before the write, and verify the call ORDER before the deploy
 scope: [universal]
 requires: {}
 status: active

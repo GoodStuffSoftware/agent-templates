@@ -1,6 +1,6 @@
 ---
 id: a-recurrence-before-the-fix-ships-is-not-a-regression
-title: A recurring error is a regression only if its fix has shipped — check the fix against the release branch first
+title: A recurring error is a regression only if its fix has shipped: check the fix against the release branch first
 scope: [agent-process]
 requires: {}
 status: active

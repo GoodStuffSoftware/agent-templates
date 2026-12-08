@@ -10,7 +10,7 @@ corroborated: 1
 ---
 Version numbers are assigned at the commit that integrates a feature branch into the integration branch (e.g. the merge commit onto staging). Feature branches never bump the version. Changelog notes accumulate under an `[Unreleased]` section on feature branches; the integration commit promotes them into a dated versioned section.
 
-**Why:** Parallel feature branches that each bump the version will claim conflicting version numbers — two features that ship in the same integration window would both try to be `v1.5.0`. The only point in the workflow where exactly one version is assigned to exactly one change set is the integration commit. Moving the version bump there eliminates conflicts by construction.
+**Why:** Parallel feature branches that each bump the version will claim conflicting version numbers: two features that ship in the same integration window would both try to be `v1.5.0`. The only point in the workflow where exactly one version is assigned to exactly one change set is the integration commit. Moving the version bump there eliminates conflicts by construction.
 
 **How to apply:**
 

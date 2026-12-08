@@ -1,6 +1,6 @@
 ---
 id: every-branch-of-a-gate-decision-refuses-unless-it-positively-banks
-title: Every branch of a gate decision refuses unless it positively banks — "cannot determine" is an input, not a falsy skip
+title: Every branch of a gate decision refuses unless it positively banks: "cannot determine" is an input, not a falsy skip
 scope: [universal]
 requires: {}
 status: active
@@ -8,7 +8,7 @@ since: 2026-10-05
 provenance: [contrib-2]
 corroborated: 1
 ---
-A function deciding "may this pass be recorded?" had two silent fail-opens. A failed probe at run start returned an empty sha, and the condition "both shas non-empty" then disabled the only detector for a mid-run commit: the check was converted into a lost check by the very failure it should have refused. Separately, omitting a sample parameter silently removed a whole check while a null first sample refused loudly — the asymmetry favoured the unsafe side. An incremental patch also introduced an ordering bug: a null check landed after a dereference. The pinned test's justification ("refusing would refuse every non-git checkout") was false, since an earlier branch already refused that case; the guard only ever lost a check.
+A function deciding "may this pass be recorded?" had two silent fail-opens. A failed probe at run start returned an empty sha, and the condition "both shas non-empty" then disabled the only detector for a mid-run commit: the check was converted into a lost check by the very failure it should have refused. Separately, omitting a sample parameter silently removed a whole check while a null first sample refused loudly. The asymmetry favoured the unsafe side. An incremental patch also introduced an ordering bug: a null check landed after a dereference. The pinned test's justification ("refusing would refuse every non-git checkout") was false, since an earlier branch already refused that case; the guard only ever lost a check.
 
 **How to apply:**
 

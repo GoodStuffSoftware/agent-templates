@@ -1,6 +1,6 @@
 ---
 id: a-pathspec-commit-does-not-protect-a-shared-file
-title: A pathspec commit protects other files, not the same file — the unit of collision is the file, and the orchestrator is also a writer
+title: A pathspec commit protects other files, not the same file: the unit of collision is the file, and the orchestrator is also a writer
 scope: [agent-process]
 requires: {}
 status: active

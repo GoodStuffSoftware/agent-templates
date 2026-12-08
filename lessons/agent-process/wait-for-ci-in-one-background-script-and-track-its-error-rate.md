@@ -1,6 +1,6 @@
 ---
 id: wait-for-ci-in-one-background-script-and-track-its-error-rate
-title: A CI wait is one background script that returns a verdict — and its permanent-error rate is the number to watch
+title: A CI wait is one background script that returns a verdict, and its permanent-error rate is the number to watch
 scope: [agent-process]
 requires: {}
 status: active

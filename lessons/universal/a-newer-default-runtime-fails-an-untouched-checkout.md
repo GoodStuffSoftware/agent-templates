@@ -1,6 +1,6 @@
 ---
 id: a-newer-default-runtime-fails-an-untouched-checkout
-title: When many tests fail on an untouched checkout, check the machine's default runtime version before calling them regressions — pin the runtime per command, never switch it machine-wide
+title: When many tests fail on an untouched checkout, check the machine's default runtime version before calling them regressions: pin the runtime per command, never switch it machine-wide
 scope: [universal]
 requires: {}
 status: active

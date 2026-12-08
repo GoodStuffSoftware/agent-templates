@@ -1,6 +1,6 @@
 ---
 id: a-stall-detector-before-the-recovery-step-flags-recovery
-title: A staleness detector that runs before the recovery step flags normal recovery as failure — and one symptom string can have two producers
+title: A staleness detector that runs before the recovery step flags normal recovery as failure, and one symptom string can have two producers
 scope: [universal]
 requires: {}
 status: active

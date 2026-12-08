@@ -1,6 +1,6 @@
 ---
 id: did-not-run-is-a-third-outcome
-title: A check that did not run is a third outcome — never fold it into pass, and never let it sit there for months
+title: A check that did not run is a third outcome: never fold it into pass, and never let it sit there for months
 scope: [universal]
 requires: {}
 status: active

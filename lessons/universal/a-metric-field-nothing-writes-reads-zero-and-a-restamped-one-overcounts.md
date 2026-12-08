@@ -1,6 +1,6 @@
 ---
 id: a-metric-field-nothing-writes-reads-zero-and-a-restamped-one-overcounts
-title: A usage chart reads whatever field you point it at — check the field is written, and written once, before trusting the line
+title: A usage chart reads whatever field you point it at: check the field is written, and written once, before trusting the line
 scope: [universal]
 requires: {}
 status: active

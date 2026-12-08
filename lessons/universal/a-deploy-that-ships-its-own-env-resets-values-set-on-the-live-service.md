@@ -1,6 +1,6 @@
 ---
 id: a-deploy-that-ships-its-own-env-resets-values-set-on-the-live-service
-title: A deploy that ships its own env copy resets any value set directly on the live service — read live values back after every deploy
+title: A deploy that ships its own env copy resets any value set directly on the live service: read live values back after every deploy
 scope: [universal]
 requires: {}
 status: active
