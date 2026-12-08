@@ -54,9 +54,34 @@ Run as `node scripts/code-index.mjs <command>`.
 | `purge --transcripts` | Delete every stored transcript. |
 | `anchor <memory.md> --repo <key> --path <p> [--symbol <s>]`, `anchors check`, `anchors suggest <memory.md>...` | Tie a memory lesson to a file or symbol; recheck anchors; suggest anchors from the paths a memory mentions. |
 | `stats [--since 7d]` | Telemetry counts, query latency, fallback reasons, store size. |
+| `stats --json` | Probe of the transcript store: counts and dates, no file reads. See [Searching transcripts](#searching-transcripts). |
 | `migrate` | Print settings derived from `code_graph*`. |
 
 Every `search` answer starts with one line, `index: <repo>@<branch> fresh|partial|stale(<why>)`, and ends with `has_more: no` or `has_more: yes cursor=<c>`. When more than one definition matches a name equally, it prints `ambiguous: N definitions of <name>` and up to five candidates; it never picks one. An empty answer says so and names the grep fallback. Identical files across worktrees are one entry, shown as `also in N worktrees`.
+
+### Searching transcripts
+
+`search --kind transcript` takes three filters. They combine with AND and run in the SQL query, so a narrow filter reads only the matching rows.
+
+| Flag | Meaning |
+|---|---|
+| `--session <id>` | One session, by full id or by a prefix of 8 or more characters. |
+| `--since <when>` | Entries at or after an ISO timestamp (`2026-12-01T09:00:00Z`), or within a duration back from now (`90m`, `36h`, `7d`, `2w`). |
+| `--cwd <path>` | Sessions whose working directory is this folder or inside it. Case does not matter, and `C:\x\y`, `c:/x/y` and `/c/x/y` are the same path. `c:/x/pro` does not match `c:/x/project`. |
+
+For transcripts, `--cwd` is only a filter; it does not set where the search runs from. When any filter is given, the scope defaults to `all` instead of the current repo, so a session is found whichever repo it ran in. All accounts' transcripts sit in the one store.
+
+With `--session` or `--cwd` the words may be left out (`search "" --kind transcript --session <prefix>`): the answer lists that session's entries, newest first. `--since` alone needs words, so a query never walks the whole store.
+
+Each `--json` hit has the existing fields plus `sessionId`, `cwd`, `timestamp` (ISO) and `transcriptPath` (the `.jsonl` file the entry came from). The snippet is the stored, redacted text.
+
+`stats --json` prints one line and exits 0. It reads counts and metadata from the store and never opens a transcript file.
+
+```json
+{"enabled":true,"sessions":212,"rows":9140,"oldest":"2026-09-02T08:11:00.000Z","newest":"2026-12-08T10:02:41.000Z","sizeBytes":48234496,"lastIndexedAt":"2026-12-08T10:02:41.000Z"}
+```
+
+`oldest` and `newest` are the first session start and the last session activity. `lastIndexedAt` is the modified time of the newest transcript file indexed. With `transcript_store` off the output is `{"enabled":false}`. With it on and nothing indexed yet, the counts are 0 and the dates are `null`.
 
 The store records the version of the tokenizer that built it (`TOKENIZER_VERSION`, now 2). A store built by an older tokenizer lacks token forms the lookup relies on, so a rewritten grep runs as written (`pass:tokenizer-old`) in each view that has not been rebuilt yet, and the sweep hands those views to the background worker for a whole-view pass. Whether the store is still waiting is derived from its live views, so dropping views never strands it. A view whose pass keeps failing backs off (20 minutes, doubling to a 6 hour cap, cleared on success). Only one such worker is queued or running at a time, and it takes the index lock one view at a time, so a first build or a catch-up is never kept out for the whole pass.
 
