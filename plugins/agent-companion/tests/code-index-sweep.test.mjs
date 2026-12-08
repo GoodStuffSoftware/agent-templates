@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sqliteAvailable, openCodeDb, closeDb, getMeta } from '../scripts/lib/code-index/db.mjs';
 import { listViewFiles } from '../scripts/lib/code-index/repos.mjs';
-import { sweepViews } from '../scripts/lib/code-index/sweep.mjs';
+import { sweepViews, removeLegacyCodeGraph } from '../scripts/lib/code-index/sweep.mjs';
 
 const skip = sqliteAvailable() ? false : 'node:sqlite with FTS5 not available';
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'ci-sweep-')));
@@ -179,29 +179,33 @@ test('a worktree view is swept on its own; a removed view is reported missing; m
   } finally { closeDb(db); }
 });
 
-test('H5: the first sweep after upgrade deletes the old state/code-graph directory once, quietly', { skip }, async () => {
+test('H5: the first build or sweep command after upgrade deletes the old state/code-graph directory once, quietly', { skip }, async () => {
   const old = join(stateDir(), 'code-graph');
   mkdirSync(join(old, 'k1', 'out'), { recursive: true });
   writeFileSync(join(old, 'k1', 'out', 'graph.json'), '{}');
   const db = openCodeDb();
   try {
     db.prepare("DELETE FROM meta WHERE key = 'legacy.code-graph.removed'").run();
+    // N4: sweepViews is what the grep path runs; it never deletes the directory.
     await sweepViews(db, { mode: 'full', now: Date.now(), viewId: -1 });
+    assert.equal(existsSync(old), true, 'sweepViews leaves the old directory alone');
+    removeLegacyCodeGraph(db);
     assert.equal(existsSync(old), false, 'old directory removed');
     assert.ok(getMeta(db, 'legacy.code-graph.removed'), 'marker written');
     // Once: a directory that reappears after the marker is left alone.
     mkdirSync(old, { recursive: true });
-    await sweepViews(db, { mode: 'full', now: Date.now(), viewId: -1 });
+    removeLegacyCodeGraph(db);
     assert.equal(existsSync(old), true, 'not deleted a second time');
     rmSync(old, { recursive: true, force: true });
   } finally { closeDb(db); }
 });
 
-test('H5: a read-only store never makes the sweep throw over the cleanup', { skip }, async () => {
+test('H5: a read-only store never makes the cleanup throw', { skip }, async () => {
   const old = join(stateDir(), 'code-graph');
   mkdirSync(old, { recursive: true });
   const db = openCodeDb({ readOnly: true });
   try {
+    assert.doesNotThrow(() => removeLegacyCodeGraph(db));
     const r = await sweepViews(db, { mode: 'full', now: Date.now(), viewId: -1 });
     assert.deepEqual(r.views, []);
   } finally { rmSync(old, { recursive: true, force: true }); closeDb(db); }

@@ -17,6 +17,7 @@ import { constants as osConstants, setPriority } from 'node:os';
 import { stateRootPath, opt } from '../../../hooks/lib/context.mjs';
 import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable, takeLock, dropLock, lockHolder, lockPath, touchLock, adoptLock, LOCK_STALE_MS } from './db.mjs';
 import { reindexView, reindexPaths, reindexRoots } from './indexer.mjs';
+import { removeLegacyCodeGraph } from './sweep.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 export const QUEUE_BOX_UNITS = 4;
@@ -100,7 +101,7 @@ export async function runJob(job, opts = {}) {
     const o = { parser, excludes: job.excludes || '', retry: !!job.retry, firstProjects, onProgress: () => touchLock(db) };
     let results;
     if (job.kind === 'paths') results = [await reindexPaths(db, job.root, job.paths || [], o)];
-    else if (job.kind === 'build') results = await reindexRoots(db, job.searchRoots || [], o);
+    else if (job.kind === 'build') { removeLegacyCodeGraph(db); results = await reindexRoots(db, job.searchRoots || [], o); }
     else results = [await reindexView(db, job.root, o)];
     return { ran: true, results };
   } catch (e) {

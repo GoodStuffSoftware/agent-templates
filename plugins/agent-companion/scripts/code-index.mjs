@@ -23,7 +23,7 @@ import { parseSince, readLogRows, nearestRank } from './lib/stats-helpers.mjs';
 import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, getMeta, withWriteLock, lockHolder, TOKENIZER_VERSION } from './lib/code-index/db.mjs';
 import { openSearchDb, search, formatSearch, outline, formatOutline } from './lib/code-index/search.mjs';
 import { reindexPaths, reindexView, checkAnchors, gcOrphanContent } from './lib/code-index/indexer.mjs';
-import { sweepViews } from './lib/code-index/sweep.mjs';
+import { sweepViews, removeLegacyCodeGraph } from './lib/code-index/sweep.mjs';
 import { startWorker, runJob, planWorker, queueScript, loadParser } from './lib/code-index/index-worker.mjs';
 import { runGrepCommand, dbIndex, runOriginal } from './lib/code-index/grep-compat.mjs';
 import { normPath, hashId, readHead, discoverRepos, listViews, git } from './lib/code-index/repos.mjs';
@@ -285,6 +285,7 @@ async function cmdSweep({ flags }) {
       row('sweep', { views_dropped: rows.length, landed: hashId(flags.landed) });
       return 0;
     }
+    removeLegacyCodeGraph(db);
     const parser = await loadParser();
     const dropped = []; let changed = 0;
     for (const v of viewsOf(db)) if (!existsSync(v.path)) { writeView(db, () => db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id)); dropped.push(v.path); }

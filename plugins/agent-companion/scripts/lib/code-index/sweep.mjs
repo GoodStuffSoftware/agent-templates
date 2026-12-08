@@ -195,9 +195,10 @@ export async function sweepView(db, view, opts = {}) {
 
 const LEGACY_KEY = 'legacy.code-graph.removed';
 
-/** H5: the first sweep after upgrading from the graphify code graph deletes its old <state>/code-graph/ directory, once (a meta
- *  marker), failing quietly: a busy lock or an undeletable file only means the next sweep tries again. */
-function removeLegacyCodeGraph(db) {
+/** H5: the first build or sweep command after upgrading from the graphify code graph deletes its old <state>/code-graph/ directory, once (a meta
+ *  marker), failing quietly: a busy lock or an undeletable file only means the next sweep tries again. Called by the build job and the
+ *  sweep command only, never by sweepViews (the grep path runs that). */
+export function removeLegacyCodeGraph(db) {
   try {
     if (getMeta(db, LEGACY_KEY)) return;
     rmSync(join(stateDir(), 'code-graph'), { recursive: true, force: true });
@@ -208,7 +209,6 @@ function removeLegacyCodeGraph(db) {
 /** Sweep every live view (or one with viewId). minIntervalMs skips views swept recently. Sequential; one view's error does not stop the rest. */
 export async function sweepViews(db, opts = {}) {
   const now = opts.now ?? Date.now();
-  removeLegacyCodeGraph(db);
   const rows = opts.viewId
     ? db.prepare("SELECT * FROM view WHERE view_id = ? AND state = 'live'").all(opts.viewId)
     : db.prepare("SELECT * FROM view WHERE state = 'live' ORDER BY view_id").all();
