@@ -227,8 +227,7 @@ export function readSpawnBrief() {
 
 // ---- code index spawn line (0.36.0, plan 1.7 "PreToolUse Agent") ------------------------------------------------------------
 // One line, about 75 tokens, appended to every spawn brief when code_index is on and the spawn's cwd is in a repo listed in
-// code_index_projects (folder-name prefix of the checkout or of the main checkout of a linked worktree, as code_graph_projects
-// matched). It starts with `[code-index] ` (the ledger's attribution marker). Read-only: .git files only, no process, fails open.
+// code_index_projects (folder-name prefix of the checkout or of the main checkout of a linked worktree). It starts with `[code-index] ` (the ledger's attribution marker). Read-only: .git files only, no process, fails open.
 const CODE_INDEX_CLI = fileURLToPath(new URL('../../scripts/code-index.mjs', import.meta.url)).split(sep).join('/');
 
 function repoNamesFor(cwd) {

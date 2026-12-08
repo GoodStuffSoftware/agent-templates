@@ -53,7 +53,7 @@ import { resolve as resolvePath } from 'node:path';
 const IS_MAIN = (() => { try { return !!process.argv[1] && resolvePath(fileURLToPath(import.meta.url)) === resolvePath(process.argv[1]); } catch { return false; } })();
 const DEF_SHAPE = /^(?:(?:exports+)?(?:defaults+)?(?:asyncs+)?(?:function|class|interface|type|enum|const|let|var|def|fn|struct|trait)s+)?([A-Za-z_][A-Za-z0-9_]{2,})$/;
 
-// PreToolUse Grep (0.36.0, option code_index; replaces the code-graph nudge): a definition-shaped pattern (an identifier, or a declaration keyword plus
+// PreToolUse Grep (0.36.0, option code_index): a definition-shaped pattern (an identifier, or a declaration keyword plus
 // one) gets up to 3 index definitions as additionalContext, logged as a rewrite row of kind grep-context. Read-only, fails open to ''.
 // Narrowing the Grep to candidate files (code_index_grep_narrow) is not built in this leg.
 export async function grepContext(p) {
@@ -99,7 +99,7 @@ if (IS_MAIN) try {
   const p = readStdin();
   // Knowledge action triggers (lib/knowledge-hook.mjs, docs/KNOWLEDGE.md section B): runs for the lead too, so the lead's early exit is below it.
   const kd = await knowledgeBeforeTool(p);
-  // Code index definitions for a definition-shaped Grep (replaces the code-graph nudge): context only, never a deny.
+  // Code index definitions for a definition-shaped Grep: context only, never a deny.
   const cg = await grepContext(p);
   if (!callerIsSubagent(p)) {
     if (kd.deny) deny(kd.deny);
