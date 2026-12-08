@@ -24,7 +24,7 @@ const require = createRequire(import.meta.url);
 
 export const SCHEMA_VERSION = 1;
 export const TRANSCRIPTS_SCHEMA_VERSION = 1;
-export const TOKENIZER_VERSION = 1;
+export const TOKENIZER_VERSION = 2;
 
 let _sqlite;
 function loadSqlite() {

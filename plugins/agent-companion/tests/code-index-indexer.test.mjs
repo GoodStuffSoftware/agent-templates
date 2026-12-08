@@ -6,7 +6,8 @@ import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { sqliteAvailable, openCodeDb, closeDb, withWriteLock, LockBusyError, touchLock, lockHolder, takeLock, dropLock, LOCK_STALE_MS } from '../scripts/lib/code-index/db.mjs';
+import { sqliteAvailable, openCodeDb, closeDb, withWriteLock, LockBusyError, touchLock, lockHolder, takeLock, dropLock, LOCK_STALE_MS, getMeta, setMeta, viewTokenizerStale, TOKENIZER_VERSION } from '../scripts/lib/code-index/db.mjs';
+import { sweepViews } from '../scripts/lib/code-index/sweep.mjs';
 import { reindexView, reindexPaths, checkAnchors, gcOrphanContent } from '../scripts/lib/code-index/indexer.mjs';
 import { storeFrontmatterAnchors, hash8 } from '../scripts/lib/code-index/anchors.mjs';
 import { runJob } from '../scripts/lib/code-index/index-worker.mjs';
@@ -301,6 +302,64 @@ test('item 2: a content row that gc removes between the decision and the write l
     const r3 = await reindexView(db, repo, { parser: fakeParser });
     assert.equal(r3.added, 1, 'the next pass stores a.js');
   } finally { closeDb(other); closeDb(db); }
+});
+
+test('item 4: the rename lookup runs once per view, however many anchors point at moved files', { skip }, async () => {
+  const repo = makeRepo('ren', { 'old1.js': 'function one() {}\n', 'old2.js': 'function two() {}\n', 'old3.js': 'function three() {}\n' }, 'https://example.invalid/acme/ren.git');
+  git(repo, 'mv', 'old1.js', 'new1.js'); git(repo, 'mv', 'old2.js', 'new2.js'); git(repo, 'mv', 'old3.js', 'new3.js');
+  git(repo, 'commit', '-q', '-m', 'rename');
+  const db = open();
+  const trace = join(root, 'git-trace.txt');
+  try {
+    await reindexView(db, repo, { parser: fakeParser, anchors: false });
+    storeFrontmatterAnchors(db, 'mem-ren', [
+      { repo: 'acme/ren', path: 'old1.js', symbol: null, kind: 'file' },
+      { repo: 'acme/ren', path: 'old2.js', symbol: null, kind: 'file' },
+      { repo: 'acme/ren', path: 'old3.js', symbol: 'three', kind: 'function' },
+      { repo: 'acme/ren', path: 'never.js', symbol: null, kind: 'file' },
+    ]);
+    writeFileSync(trace, '');
+    process.env.GIT_TRACE = trace;
+    let tally;
+    try { tally = checkAnchors(db, { repoKey: 'acme/ren' }); } finally { delete process.env.GIT_TRACE; }
+    assert.equal(tally.moved, 3, 'every renamed path resolves');
+    assert.equal(tally.missing, 1);
+    const logs = readFileSync(trace, 'utf8').split(/\r?\n/).filter((l) => /\bgit\b.* log\b/.test(l) && /diff-filter=R/.test(l));
+    assert.equal(logs.length, 1, `one git log for the view, saw ${logs.length}`);
+  } finally { delete process.env.GIT_TRACE; closeDb(db); }
+});
+
+test('item 8: a store built by an older tokenizer is rebuilt by the next whole-view pass, and a sweep asks for it', { skip }, async () => {
+  const repo = makeRepo('retok', { 'a.js': 'function tokenA() {}\nconst camelCaseThing = 1;\n', 'b.txt': 'plain words here\n' });
+  mkdirSync(join(root, 'retok-db'), { recursive: true }); // its own store: the shared one holds views from other tests that are not yet rebuilt
+  const db = openCodeDb({ path: join(root, 'retok-db', 'code.db') });
+  try {
+    const r1 = await reindexView(db, repo, { parser: fakeParser });
+    const hits = (q) => count(db, 'SELECT count(*) AS n FROM content_fts WHERE content_fts MATCH ?', q);
+    assert.equal(hits('plain'), 1);
+    assert.equal(getMeta(db, 'tokenizer'), String(TOKENIZER_VERSION));
+    // Pretend the rows were written by tokenizer 0: no content tokens, no marks.
+    const del = db.prepare('DELETE FROM content_fts WHERE rowid = ?'); del.setReadBigInts(true);
+    for (const r of db.prepare('SELECT content_id FROM view_file WHERE view_id = ?').all(r1.viewId)) del.run(r.content_id);
+    db.prepare("DELETE FROM meta WHERE key LIKE 'tokenizer.view.%'").run();
+    setMeta(db, 'tokenizer', '0');
+    assert.equal(hits('plain'), 0);
+    assert.equal(viewTokenizerStale(db, r1.viewId), true);
+    // The sweep sees nothing changed on disk but reports the view as needing a whole pass (the CLI kicks the worker for it).
+    const sw = await sweepViews(db, { viewId: r1.viewId, mode: 'full', now: Date.now() });
+    assert.equal(sw.views[0].full, true, 'a stale tokenizer asks for a full pass');
+    // The whole-view pass rebuilds the token rows from the files and marks the view, then the store, current.
+    parseCalls = 0;
+    const r2 = await reindexView(db, repo, { parser: fakeParser });
+    assert.equal(r2.unchanged >= 2, true);
+    assert.equal(parseCalls, 0, 'only the token rows are rebuilt, nothing is re-parsed');
+    assert.equal(hits('plain'), 1);
+    assert.equal(hits('tokena'), 1);
+    assert.equal(viewTokenizerStale(db, r1.viewId), false);
+    assert.equal(getMeta(db, 'tokenizer'), String(TOKENIZER_VERSION));
+    const sw2 = await sweepViews(db, { viewId: r1.viewId, mode: 'full', now: Date.now() });
+    assert.equal(!!sw2.views[0].full, false, 'no repeat request once rebuilt');
+  } finally { closeDb(db); }
 });
 
 test('item 3: a lock is broken when its pid is dead or its heartbeat is older than 15 minutes; a live fresh one is not', { skip }, () => {
