@@ -16,6 +16,14 @@ Every repo follows one documentation standard with 14 rules: writing, structure 
 - **lychee.** A Rust binary. The relative-links rule covers broken in-repo links with Node only.
 - **Google and Microsoft style guides, and Diátaxis.** Adopted as sources for the rules, not as tools.
 
+## Lint settings, measured
+
+Counts from a markdownlint-cli2 0.24.2 run over this repo on 2026-12-07, which is why each rule is off or relaxed in the shared config: MD013 off (3,649 hits, all long prose lines), MD024 siblings only (19 hits, repeated changelog labels), MD033 off (5 hits, placeholders and HTML tags), MD041 off (7 hits, files that open with frontmatter), MD060 off (176 hits, table spacing).
+
+## Second-repo trial
+
+The standard was trialled on a second repo on 2026-12-08, and the adoption guidance changed as a result: wire the check into the existing lint, allow a single decision log (rule 13), exclude a folder that a change gate treats as shipped, hand-fix MD018 hits before `--fix`, and mark the config with a version line. The guidance now lives in `plugins/agent-companion/skills/docs-standard/adopting.md`. A shared rule-12 changelog check is a candidate for later.
+
 ## Staged clean-up
 
 1. Stage 1 (this change): everything outside `plugins/agent-companion/`, plus the new skill folder, passes the check.
