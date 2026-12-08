@@ -114,10 +114,10 @@ test('a new package is reported once and remembered; below-threshold and off-top
       hit('@types/some', { weekly: 900 }),
     ] };
     const th = { excludeScopes: ['@types'] };
-    const r1 = await run(s, registry({ docs: {}, search }), { config: { thresholds: th } });
+    const r1 = await run(s, registry({ docs: {}, search }), { config: { thresholds: th, watchlist: [] } });
     assert.deepEqual(r1.events.map((e) => e.pkg), ['good-one']);
     assert.equal(r1.events[0].kind, 'new');
-    assert.deepEqual((await run(s, registry({ docs: {}, search }), { config: { thresholds: th } })).events, []);
+    assert.deepEqual((await run(s, registry({ docs: {}, search }), { config: { thresholds: th, watchlist: [] } })).events, []);
     assert.ok(readState(s.state).seen['good-one']);
     assert.ok(!readState(s.state).seen['too-few']); // not remembered: it may pass later
   } finally { s.fx.cleanup(); }
@@ -184,10 +184,10 @@ test('ack: records a row for adopt, evaluate and ignore, refuses an unknown pack
   const s = setup();
   try {
     const search = { 'keywords:code-index': [hit('good-one')] };
-    await run(s, registry({ search }));
+    await run(s, registry({ search }), { config: { watchlist: [] } });
     assert.equal(pendingEvents(readState(s.state)).length, 1);
     const rows = [];
-    const opts = { nowMs: NOW, stateFilePath: s.state, config: cfg(), append: (f, r) => rows.push([f, r]) };
+    const opts = { nowMs: NOW, stateFilePath: s.state, config: cfg({ watchlist: [] }), append: (f, r) => rows.push([f, r]) };
     ack('good-one', 'adopt', opts);
     assert.deepEqual(rows, [['oss-watch.jsonl', { at: new Date(NOW).toISOString(), kind: 'ack', pkg: 'good-one', decision: 'adopt' }]]);
     const st = readState(s.state);
@@ -275,9 +275,9 @@ test('report scout vs manual: a manual run leaves its events for the scout, and 
   const s = setup();
   try {
     const search = { 'keywords:code-index': [hit('good-one')] };
-    const m = await run(s, registry({ search }), { run: { report: 'manual' } });
+    const m = await run(s, registry({ search }), { config: { watchlist: [] }, run: { report: 'manual' } });
     assert.deepEqual(m.events.map((e) => e.pkg), ['good-one']);
-    const base = { fetchFn: registry({ search }), config: cfg(), stateFilePath: s.state, sleepFn: noSleep, nowMs: NOW + 3600e3, report: 'scout' };
+    const base = { fetchFn: registry({ search }), config: cfg({ watchlist: [] }), stateFilePath: s.state, sleepFn: noSleep, nowMs: NOW + 3600e3, report: 'scout' };
     const a = await runOssWatch(base); // within 24 hours: skipped, but the scout still gets what the manual run found
     assert.equal(a.status, 'skipped'); assert.deepEqual(a.events.map((e) => e.pkg), ['good-one']);
     assert.deepEqual((await runOssWatch(base)).events, []);
@@ -401,6 +401,6 @@ test('ledger: telemetry/oss-watch.jsonl feeds the oss_watch benefit (adopt and e
     const ledger = buildLedger({ scan, telemetry, since: NOW - 7 * DAY, until: NOW + DAY });
     const f = ledger.features.find((x) => x.id === 'oss_watch');
     assert.equal(f.benefit.count, 2);
-    assert.equal(f.benefit.source_rows, 3);
+    assert.equal(f.benefit.source_rows, 2); // the ignore row is not a benefit row
   } finally { s.fx.cleanup(); }
 });
