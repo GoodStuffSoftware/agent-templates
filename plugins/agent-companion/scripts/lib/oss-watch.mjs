@@ -14,7 +14,7 @@
 // Thresholds for a NEW package (config thresholds, defaults in config/oss-watch.json): weekly downloads >= 150 (below that
 // a package has no users: the search returns hundreds of one-person experiments), last published within 180 days (a code
 // index that is not maintained is not worth a look), a repository link (we read source before adopting), not flagged
-// insecure, and at least 60% of the query's words in name, description and keywords (the search is fuzzy; this keeps a
+// insecure, and at least 75% of the query's words in name, description and keywords (the search is fuzzy; this keeps a
 // package that matched on one stray word out).
 //
 // Events: 'version' (minor or major bump of a watchlist package; patch bumps are silent), 'deprecated', 'repo' (repository
@@ -34,7 +34,7 @@ const CONCURRENCY = 6;
 const DAY = 24 * 60 * 60 * 1000;
 
 export const DEFAULTS = Object.freeze({
-  minWeeklyDownloads: 150, maxAgeDays: 180, minQueryMatch: 0.6, searchSize: 20, maxNewPerRun: 10, maxFlagLines: 5,
+  minWeeklyDownloads: 150, maxAgeDays: 180, minQueryMatch: 0.75, searchSize: 20, maxNewPerRun: 10, maxFlagLines: 5,
 });
 
 const shippedConfigPath = () => join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'config', 'oss-watch.json');

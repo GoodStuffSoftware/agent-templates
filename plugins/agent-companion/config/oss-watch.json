@@ -30,7 +30,7 @@
   "thresholds": {
     "minWeeklyDownloads": 150,
     "maxAgeDays": 180,
-    "minQueryMatch": 0.6,
+    "minQueryMatch": 0.75,
     "searchSize": 20,
     "maxNewPerRun": 10,
     "maxFlagLines": 5
