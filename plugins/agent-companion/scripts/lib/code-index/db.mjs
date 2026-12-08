@@ -256,6 +256,26 @@ export function closeDb(db) {
   try { db.close(); } catch { /* already closed */ }
 }
 
+/**
+ * Delete rows of a contentless FTS5 table by rowid. FTS5 writes its shadow tables, which leaves the connection's
+ * last-insert rowid beyond 2^53; node:sqlite reads it after EVERY run() and throws "Value is too large" for any statement
+ * not in BigInt mode, until an ordinary INSERT replaces it. So the delete statement reads BigInts, and a one-row insert
+ * into a temp table puts a small rowid back, so later plain run() calls on this connection keep working.
+ */
+export function ftsDelete(db, table, ids) {
+  const del = db.prepare(`DELETE FROM ${table} WHERE rowid = ?`);
+  del.setReadBigInts(true);
+  let any = false;
+  for (const id of ids) { del.run(id); any = true; }
+  if (any) resetLastRowid(db);
+}
+
+/** Put a small last-insert rowid back after FTS5 shadow-table writes (see ftsDelete). */
+export function resetLastRowid(db) {
+  db.exec('CREATE TEMP TABLE IF NOT EXISTS _rowid_reset(x)');
+  db.prepare('INSERT OR REPLACE INTO _rowid_reset(rowid, x) VALUES (1, 1)').run();
+}
+
 /** Run fn(db) in BEGIN IMMEDIATE ... COMMIT; rolls back and rethrows on error. Nested calls join the outer transaction. */
 const _depth = new WeakMap();
 export function transaction(db, fn) {

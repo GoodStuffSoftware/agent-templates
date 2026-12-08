@@ -18,7 +18,7 @@
 
 import { readFileSync, lstatSync, existsSync } from 'node:fs';
 import { extname, basename } from 'node:path';
-import { transaction, setMeta, getMeta, internName, withWriteLock, touchLock, TOKENIZER_VERSION, viewTokenizerStale } from './db.mjs';
+import { ftsDelete, transaction, setMeta, getMeta, internName, withWriteLock, touchLock, TOKENIZER_VERSION, viewTokenizerStale } from './db.mjs';
 import { tokenString, symbolFtsText } from './tokens.mjs';
 import {
   normPath, originKey, repoKey, repoInfo, listViewFiles, listViews, discoverRepos, mergeBase, git, hashFile,
@@ -122,23 +122,6 @@ function upsertView(db, repoId, root, kind, info, base, now) {
 
 function readText(root, rel) {
   try { return readFileSync(`${root}/${rel}`, 'utf8'); } catch { return null; }
-}
-
-/**
- * Delete rows of a contentless FTS5 table by rowid. FTS5 writes its shadow tables, which leaves the connection's
- * last-insert rowid beyond 2^53; node:sqlite reads it after EVERY run() and throws "Value is too large" for any statement
- * not in BigInt mode, until an ordinary INSERT replaces it. So the delete statement reads BigInts, and a one-row insert
- * into a temp table puts a small rowid back, so later plain run() calls on this connection keep working.
- */
-function ftsDelete(db, table, ids) {
-  const del = db.prepare(`DELETE FROM ${table} WHERE rowid = ?`);
-  del.setReadBigInts(true);
-  let any = false;
-  for (const id of ids) { del.run(id); any = true; }
-  if (any) {
-    db.exec('CREATE TEMP TABLE IF NOT EXISTS _rowid_reset(x)');
-    db.prepare('INSERT OR REPLACE INTO _rowid_reset(rowid, x) VALUES (1, 1)').run();
-  }
 }
 
 /** Remove a content row's symbols, xrefs and their FTS rows. */

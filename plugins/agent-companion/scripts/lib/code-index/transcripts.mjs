@@ -14,7 +14,7 @@
 import { openSync, readSync, closeSync, fstatSync, statSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import zlib from 'node:zlib';
-import { compressText as dbCompressText, decompressText as dbDecompressText, zstdAvailable as dbZstdAvailable } from './db.mjs';
+import { ftsDelete, resetLastRowid, compressText as dbCompressText, decompressText as dbDecompressText, zstdAvailable as dbZstdAvailable } from './db.mjs';
 import { splitIdentifier } from './tokens.mjs';
 
 export const ENTRY_TEXT_CAP = 64 * 1024;
@@ -228,7 +228,7 @@ function insertEntry(db, p, sessionId, e) {
 function deleteSessionEntries(db, p, sessionId, roles) {
   const ph = roles.map(() => '?').join(',');
   const ids = db.prepare(`SELECT entry_id FROM ${p}entry WHERE session_id=? AND role IN (${ph})`).all(sessionId, ...roles);
-  for (const { entry_id } of ids) db.exec(`DELETE FROM ${p}entry_fts WHERE rowid=${Number(entry_id)}`);
+  ftsDelete(db, `${p}entry_fts`, ids.map((r) => r.entry_id));
   runBig(db, `DELETE FROM ${p}entry WHERE session_id=? AND role IN (${ph})`, sessionId, ...roles);
 }
 
@@ -426,10 +426,9 @@ export function pruneOlderThan(db, keepDays, opts = {}) {
   db.exec('BEGIN');
   try {
     for (const { session_id } of old) {
-      for (const { entry_id } of db.prepare(`SELECT entry_id FROM ${p}entry WHERE session_id=?`).all(session_id)) {
-        db.exec(`DELETE FROM ${p}entry_fts WHERE rowid=${Number(entry_id)}`);
-        entries++;
-      }
+      const eids = db.prepare(`SELECT entry_id FROM ${p}entry WHERE session_id=?`).all(session_id).map((r) => r.entry_id);
+      ftsDelete(db, `${p}entry_fts`, eids);
+      entries += eids.length;
       runBig(db, `DELETE FROM ${p}entry WHERE session_id=?`, session_id);
       runBig(db, `DELETE FROM ${p}session WHERE session_id=?`, session_id);
     }
@@ -448,6 +447,7 @@ export function purgeTranscripts(db, opts = {}) {
   db.exec('BEGIN');
   try {
     db.exec(`DELETE FROM ${p}entry_fts`);
+    resetLastRowid(db);
     db.exec(`DELETE FROM ${p}entry`);
     db.exec(`DELETE FROM ${p}session`);
     db.exec('COMMIT');

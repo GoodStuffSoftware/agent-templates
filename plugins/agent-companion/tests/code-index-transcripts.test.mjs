@@ -187,3 +187,15 @@ test('ingestMany counts a missing file as an error, not a crash', { skip }, () =
     utimesSync(s.main, new Date(), new Date());
   } finally { s.done(); }
 });
+
+test('prune and purge leave the connection usable for a plain UPDATE (FTS rowid reset)', { skip }, () => {
+  const s = setup();
+  try {
+    T.ingestFile(s.db, s.main);
+    assert.equal(T.pruneOlderThan(s.db, 1, { now: Date.parse('2026-03-01T00:00:00Z') }).entries, 3);
+    assert.doesNotThrow(() => s.db.prepare('UPDATE session SET pr = 1 WHERE 0').run());
+    T.ingestFile(s.db, s.main);
+    T.purgeTranscripts(s.db);
+    assert.doesNotThrow(() => s.db.prepare('UPDATE session SET pr = 1 WHERE 0').run());
+  } finally { s.done(); }
+});
