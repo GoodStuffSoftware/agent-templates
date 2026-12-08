@@ -16,7 +16,8 @@ import { buildCommandsBlock } from './project-commands.mjs';
 import { knowledgeDecision, knowledgeClause, holdKnowledgeNotice } from './knowledge-check.mjs';
 import { applyTierClause } from './tier-clause.mjs';
 import { planLegSpawn } from './opus-writer.mjs';
-import { allowWith, combineNotes, commonTypeRoutes } from './sg-helpers.mjs';
+import { codeIndexBriefAddition } from './sg-brief.mjs';
+import { allowWith,combineNotes, commonTypeRoutes } from './sg-helpers.mjs';
 
 export async function finishSpawn({
   selfReviewSuffix, input, isCanary, sid, ladderRewrite, declaredType, declaredRole, declaredTypeRaw, decls,
@@ -127,6 +128,9 @@ export async function finishSpawn({
     // 4. Namegate's own brief boilerplate for a worker this guard just named
     //    (see Gate 4 below): who it is, its lead, its known peers.
     suffix += namegateSuffix || '';
+
+    // 5. The code index line (lib/sg-brief.mjs): one line naming the search command, only when code_index is on and the repo is listed.
+    suffix += codeIndexBriefAddition(p, { isCanary });
 
     if (!suffix && !roleInserted) return baseInput;
     return { ...(baseInput || input), prompt: `${roleInserted ? `ROLE: ${roleInserted} (inferred)\n` : ''}${sentBrief || ''}${suffix}` };

@@ -52,6 +52,7 @@ const LOG_NAME = 'memory-search.jsonl';
 const FOLLOW_UP_WINDOW_MS = 10 * 60 * 1000;
 
 import { join } from 'node:path';
+import { existsSync } from 'node:fs';
 import { parseSince, pct, nearestRank, normPath, readLogRows, sessionTranscripts, toolUses } from './lib/stats-helpers.mjs';
 import { dataDir, opt, appendLog, telemetryDir } from '../hooks/lib/context.mjs';
 import {
@@ -380,6 +381,32 @@ function hitFileInfo(h) {
   return { abs: join(root, c.project, 'memory', c.file), size: userIndex.files?.[`${c.project}/${c.file}`]?.size };
 }
 
+// Code staleness labels (0.36.0): a memory file that carries anchors shows `[code changed since <rev>]` or `[stale since <rev>]`,
+// read from the anchor table of code.db (opened read-only; the status lives only there, no memory file is ever rewritten).
+// No code.db, no node:sqlite or any error: no labels and the output is unchanged.
+const codeLabels = await (async () => {
+  const labels = new Map(); // abs path -> label
+  let db = null;
+  try {
+    if (!hits.length) return labels;
+    const dbm = await import('./lib/code-index/db.mjs');
+    if (!existsSync(dbm.codeDbPath()) || !dbm.sqliteAvailable()) return labels;
+    const { normPath: np } = await import('./lib/code-index/repos.mjs');
+    db = dbm.openCodeDb({ readOnly: true, busyTimeoutMs: 50 });
+    const q = db.prepare(`SELECT status, rev FROM anchor WHERE memory = ? AND status IN ('changed','stale')
+      ORDER BY (status = 'stale') DESC, idx LIMIT 1`);
+    for (const h of hits) {
+      const { abs } = hitFileInfo(h);
+      if (!abs || labels.has(abs)) continue;
+      const r = q.get(np(abs));
+      if (r) labels.set(abs, `[${r.status === 'stale' ? 'stale' : 'code changed'} since ${r.rev || 'anchor'}]`);
+    }
+  } catch { /* fail open: no labels */ }
+  try { db && db.close(); } catch { /* ignore */ }
+  return labels;
+})();
+const labelOf = (h) => codeLabels.get(hitFileInfo(h).abs) || '';
+
 let printed;
 let shown = hits;
 let omitted = 0;
@@ -388,6 +415,7 @@ if (jsonOut) {
     const { scope, place } = scopeLabel(h);
     return {
       score: h.score, scope, place, file: h.chunk.file, heading: breadcrumb(h.chunk), snippet: snippet(displayText(h.chunk)),
+      ...(labelOf(h) ? { code_status: labelOf(h) } : {}),
     };
   };
   const capped = capBlocks(hits.map((h) => [JSON.stringify(toJson(h))]));
@@ -406,7 +434,7 @@ if (jsonOut) {
   const capped = capBlocks(hits.map((h) => {
     const { place } = scopeLabel(h);
     return [
-      `${h.score.toFixed(3).padStart(7)}  ${place} · ${breadcrumb(h.chunk)}`,
+      `${h.score.toFixed(3).padStart(7)}  ${place} · ${breadcrumb(h.chunk)}${labelOf(h) ? ` ${labelOf(h)}` : ''}`,
       `        "${snippet(displayText(h.chunk))}"`,
     ];
   }));

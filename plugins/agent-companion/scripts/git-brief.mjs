@@ -504,6 +504,16 @@ export function landed(target, { cwd = process.cwd(), fetch = true, now = Date.n
   } finally { RUN = null; }
 }
 
+// A branch confirmed landed: ask the code index to drop its views (code_store on). Detached, silent; a sha or the default branch is no branch.
+async function kickLanded(target, dflt) {
+  try {
+    const b = String(target || '').replace(/^(refs\/remotes\/)?origin\//, '');
+    if (!b || /^[0-9a-f]{7,64}$/.test(b) || b === dflt) return;
+    const m = await import('../hooks/lib/code-index-hook.mjs');
+    m.kickLanded(b);
+  } catch { /* fail open */ }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const val = (n) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : undefined; };
@@ -514,6 +524,7 @@ async function main() {
   const sub = pos[0] === 'landed' ? 'landed' : null;
   const res = sub ? landed(pos[1], opts) : gitBrief(opts);
   if (res.line) process.stdout.write(`${res.line}\n`);
+  if (sub && res.answer === 'ON') await kickLanded(pos[1], res.defaultBranch);
   try {
     // Imported late: a run that prints nothing still logs, but the import is
     // the heaviest part of start-up, so it must not precede the git work.
