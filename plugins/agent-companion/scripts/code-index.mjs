@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { opt, appendLog, claudeDir } from '../hooks/lib/context.mjs';
 import { isMain } from './lib/is-main.mjs';
 import { parseSince, readLogRows, nearestRank } from './lib/stats-helpers.mjs';
-import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, getMeta, TOKENIZER_VERSION } from './lib/code-index/db.mjs';
+import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, getMeta, withWriteLock, TOKENIZER_VERSION } from './lib/code-index/db.mjs';
 import { openSearchDb, search, formatSearch, outline, formatOutline } from './lib/code-index/search.mjs';
 import { reindexPaths, reindexView, checkAnchors, gcOrphanContent } from './lib/code-index/indexer.mjs';
 import { sweepViews } from './lib/code-index/sweep.mjs';
@@ -57,7 +57,7 @@ export function parseArgs(argv) {
 function row(action, fields) {
   try {
     const sid = process.env.CLAUDE_CODE_SESSION_ID || '';
-    appendLog('code-index.jsonl', { ts: new Date().toISOString(), session: sid, session_id: sid, agent: process.env.CLAUDE_AGENT_ID || '', feature: 'code_index', action, ...fields });
+    appendLog('code-index.jsonl', { ts: new Date().toISOString(), session: sid, session_id: sid, feature: 'code_index', action, ...fields });
   } catch { /* fail open */ }
 }
 
@@ -103,6 +103,8 @@ export function takeDirty(view) {
 function viewsOf(db) {
   return db.prepare("SELECT v.*, r.key AS repo_key FROM view v JOIN repo r ON r.repo_id = v.repo_id WHERE v.state = 'live'").all();
 }
+/** Every write to the view table goes through the single-writer lock. A busy lock throws LockBusyError: grep falls back to the real grep. */
+const writeView = (db, fn) => withWriteLock(db, fn, { kind: 'view' });
 function viewContaining(views, cwd) {
   const c = normPath(cwd || process.cwd());
   let best = null;
@@ -150,7 +152,7 @@ export async function freshen(cwd, { force = false, cap = INLINE_CAP } = {}) {
       const reindex = async ({ root, head: h, changes, full, partial }) => {
         if (full || partial || changes.length > cap) { res.partial = true; kick = true; res.why = full ? 'head moved, no diff' : 'changes over cap'; throw new Error('over-cap'); }
         if (changes.length) { const r = await reindexPaths(db, root, changes.map((c) => c.path), { parser }); res.changed += (r.added || 0) + (r.changed || 0) + (r.deleted || 0); }
-        db.prepare('UPDATE view SET head = ?, synced_at = ? WHERE view_id = ?').run(h || view.head, Date.now(), view.view_id);
+        writeView(db, () => db.prepare('UPDATE view SET head = ?, synced_at = ? WHERE view_id = ?').run(h || view.head, Date.now(), view.view_id));
       };
       // A HEAD move is caught up at once, whatever the last sweep's age.
       const sw = await sweepViews(db, { viewId: view.view_id, mode: 'quick', minIntervalMs: force || moved ? 0 : SWEEP_MIN_MS, reindex, userDirs: undefined });
@@ -270,19 +272,22 @@ async function cmdSweep({ flags }) {
   const db = openCodeDb({ busyTimeoutMs: 1000 });
   try {
     if (flags.landed) {
-      const rows = db.prepare("SELECT view_id, path, kind FROM view WHERE branch = ? AND kind != 'main'").all(flags.landed);
-      for (const v of rows) db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id);
-      const n = gcOrphanContent(db);
+      let rows = []; let n = 0;
+      writeView(db, () => {
+        rows = db.prepare("SELECT view_id, path, kind FROM view WHERE branch = ? AND kind != 'main'").all(flags.landed);
+        for (const v of rows) db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id);
+        n = gcOrphanContent(db); // re-entrant: the same lock hold
+      });
       out(`sweep: dropped ${rows.length} view(s) of ${flags.landed}; ${n} orphan content row(s) removed`);
       row('sweep', { views_dropped: rows.length, landed: hashId(flags.landed) });
       return 0;
     }
     const parser = await loadParser();
     const dropped = []; let changed = 0;
-    for (const v of viewsOf(db)) if (!existsSync(v.path)) { db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id); dropped.push(v.path); }
+    for (const v of viewsOf(db)) if (!existsSync(v.path)) { writeView(db, () => db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id)); dropped.push(v.path); }
     const r = await sweepViews(db, { mode: 'full', reindex: async ({ view, root, head, changes, full }) => {
       if (full) await reindexView(db, root, { parser }); else await reindexPaths(db, root, changes.map((c) => c.path), { parser });
-      db.prepare('UPDATE view SET head = ?, synced_at = ? WHERE view_id = ?').run(head || view.head, Date.now(), view.view_id);
+      writeView(db, () => db.prepare('UPDATE view SET head = ?, synced_at = ? WHERE view_id = ?').run(head || view.head, Date.now(), view.view_id));
     } });
     changed = r.changed;
     out(`sweep: ${r.views.length} view(s), ${changed} change(s), ${dropped.length} missing view(s) dropped`);

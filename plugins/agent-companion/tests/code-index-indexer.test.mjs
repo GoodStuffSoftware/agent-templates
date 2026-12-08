@@ -420,3 +420,43 @@ test('build ordering: repos named in firstProjects are indexed before the rest, 
     assert.deepEqual(listedFirst(['/x/a', '/x/zed'], ['ZE']), ['/x/zed', '/x/a'], 'prefix match is case-insensitive');
   } finally { closeDb(db); }
 });
+
+test('item 1 (blocker): byte-identical files in one view, in one batch and across batches, store one content row and one file row per path', { skip }, async () => {
+  const same = 'function twin() {}\ntwin();\n';
+  const files = { 'other.js': 'function solo() {}\n' };
+  for (const n of ['a', 'b', 'c', 'd']) files[`dup/${n}.js`] = same;
+  const repo = makeRepo('dups', files);
+  const db = open();
+  try {
+    const r = await reindexView(db, repo, { parser: fakeParser });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(r.errors, 0);
+    assert.equal(count(db, 'SELECT count(*) AS n FROM view_file WHERE view_id = ?', r.viewId), 5);
+    const oid = git(repo, 'hash-object', 'dup/a.js');
+    assert.equal(count(db, 'SELECT count(*) AS n FROM content WHERE oid = ?', oid), 1);
+    assert.equal(count(db, 'SELECT count(DISTINCT content_id) AS n FROM view_file WHERE view_id = ? AND path LIKE ?', r.viewId, 'dup/%'), 1);
+    // A second view (worktree) of the same repo shares the row too.
+    const wt = join(root, 'dups-wt');
+    git(repo, 'worktree', 'add', '-q', '-b', 'dupfeat', wt);
+    const rw = await reindexView(db, wt, { parser: fakeParser });
+    assert.equal(rw.ok, true, JSON.stringify(rw));
+    assert.equal(count(db, 'SELECT count(*) AS n FROM view_file WHERE view_id = ?', rw.viewId), 5);
+    assert.equal(count(db, 'SELECT count(*) AS n FROM content WHERE oid = ?', oid), 1);
+  } finally { closeDb(db); }
+
+  // Across batches: more than BATCH (100) distinct files, duplicates on both sides of the batch boundary.
+  const many = {};
+  for (let i = 0; i < 130; i++) many[`f${String(i).padStart(3, '0')}.js`] = `function f${i}() {}\n`;
+  many['f000-copy.js'] = many['f000.js'];
+  many['zz-copy.js'] = many['f000.js'];
+  const repo2 = makeRepo('dups-batches', many);
+  const db2 = openCodeDb({ path: join(root, 'dups2.db') });
+  try {
+    const r2 = await reindexView(db2, repo2, { parser: fakeParser });
+    assert.equal(r2.ok, true, JSON.stringify(r2));
+    assert.equal(count(db2, 'SELECT count(*) AS n FROM view_file WHERE view_id = ?', r2.viewId), 132);
+    const oid2 = git(repo2, 'hash-object', 'f000.js');
+    assert.equal(count(db2, 'SELECT count(*) AS n FROM content WHERE oid = ?', oid2), 1);
+    assert.equal(count(db2, 'SELECT count(*) AS n FROM content'), 130);
+  } finally { closeDb(db2); }
+});

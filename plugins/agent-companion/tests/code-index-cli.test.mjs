@@ -4,7 +4,7 @@
 import './helpers.mjs';
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync, cpSync, appendFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync, cpSync, appendFileSync, readFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -20,7 +20,7 @@ const nodeOk = Number(process.versions.node.split('.')[0]) >= 22;
 let skipWhy = !nodeOk ? 'node < 22' : !sqliteAvailable() ? 'node:sqlite with FTS5 is not available' : '';
 let tmp; let repo; let state; let env;
 const gitIn = (args) => spawnSync('git', args, { cwd: repo, windowsHide: true, encoding: 'utf8' });
-const cli = (args, opts = {}) => spawnSync(process.execPath, [CLI, ...args], { cwd: opts.cwd || repo, env, windowsHide: true, encoding: opts.raw ? null : 'utf8' });
+const cli = (args, opts = {}) => spawnSync(process.execPath, [CLI, ...args], { cwd: opts.cwd || repo, env: opts.env ? { ...env, ...opts.env } : env, windowsHide: true, encoding: opts.raw ? null : 'utf8' });
 
 before(async () => {
   if (skipWhy) return;
@@ -210,4 +210,144 @@ T('freshen: a HEAD move inside the 60 s sweep interval is still caught up at onc
   const s = cli(['search', 'headMoveProbeFn', '--kind', 'def']);
   assert.match(s.stdout, /src\/probe\.js/, `the new commit is searchable at once: ${s.stdout}${s.stderr}`);
   assert.match(s.stdout.split('\n')[0], /fresh$/);
+});
+
+// ---- 0.36.0 wrap-up: identical files, the view write lock, telemetry fields, sweep --landed, ingest ----
+// Extra temp repos live under tmp/extra, indexed into the same temp state; these tests come last so the counts above hold.
+
+const gitAt = (cwd, args) => spawnSync('git', args, { cwd, windowsHide: true, encoding: 'utf8' });
+function mkRepo(dir, files) {
+  mkdirSync(dir, { recursive: true });
+  gitAt(dir, ['init', '-q', '-b', 'main']);
+  for (const a of [['user.email', 'ci-test'], ['user.name', 'ci-test'], ['core.autocrlf', 'false']]) gitAt(dir, ['config', ...a]);
+  for (const [rel, body] of Object.entries(files)) { mkdirSync(join(dir, rel, '..'), { recursive: true }); writeFileSync(join(dir, rel), body); }
+  gitAt(dir, ['add', '.']); gitAt(dir, ['commit', '-q', '-m', 'init']);
+  return dir;
+}
+const logRows = () => { try { return readFileSync(join(state, 'telemetry', 'code-index.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+async function sql(query, ...args) {
+  const { DatabaseSync } = await import('node:sqlite');
+  const d = new DatabaseSync(join(state, 'state', 'code-index', 'code.db'), { readOnly: true });
+  try { return d.prepare(query).all(...args); } finally { d.close(); }
+}
+const realGrepIn = (cmd, cwd) => spawnSync('bash', ['-c', cmd], { cwd, windowsHide: true });
+const lockFile = () => join(state, 'state', 'code-index', 'lock.json');
+const dupsDir = () => join(tmp, 'extra', 'dups');
+
+T('byte-identical files: one content row, one file row per path, and a handled grep takes the index path with no fallback', async (t) => {
+  const same = 'export function twinFn() { return 1; }\n';
+  const files = { 'other.js': 'export function soloFn() { return 2; }\n' };
+  for (const n of ['a', 'b', 'c', 'd']) files[`dup/${n}.js`] = same;
+  const dups = mkRepo(dupsDir(), files);
+  const b = cli(['build', '--root', dups], { cwd: dups });
+  assert.match(b.stdout, /build: 1 view\(s\), 5 file\(s\)/, b.stdout + b.stderr);
+  assert.ok(!/UNIQUE|error/i.test(b.stdout + b.stderr), b.stdout + b.stderr);
+  const oid = gitAt(dups, ['hash-object', 'dup/a.js']).stdout.trim();
+  assert.equal((await sql('SELECT count(*) AS n FROM content WHERE oid = ?', oid))[0].n, 1);
+  const vf = await sql("SELECT count(*) AS n, count(DISTINCT content_id) AS c FROM view_file WHERE path LIKE 'dup/%'");
+  assert.deepEqual([Number(vf[0].n), Number(vf[0].c)], [4, 1]);
+  assert.match(cli(['status'], { cwd: dups }).stdout, /dups@main main 5 files fresh/);
+  const cmd = 'grep -rnw twinFn dup';
+  const real = realGrepIn(cmd, dups);
+  if (real.error) return t.skip('no real grep on this machine');
+  const fallbacks = () => logRows().filter((r) => r.action === 'fallback-exec').length;
+  const before = fallbacks();
+  const mine = cli(['grep', '-rnw', 'twinFn', 'dup', '--orig', b64(cmd)], { cwd: dups, raw: true });
+  assert.equal(mine.stdout.toString('latin1'), real.stdout.toString('latin1'));
+  assert.equal(mine.status, real.status);
+  assert.equal(real.stdout.toString().trim().split('\n').length, 4);
+  assert.equal(fallbacks(), before, 'the index answered: no fallback-exec row');
+  const last = logRows().at(-1);
+  assert.equal(last.action, 'query');
+  assert.equal(last.source, 'rewrite');
+});
+
+T('telemetry rows carry no agent field (Claude Code never sets CLAUDE_AGENT_ID)', () => {
+  const rows = logRows();
+  assert.ok(rows.length > 5);
+  assert.ok(rows.every((r) => !('agent' in r)), 'a CLI row has an agent field');
+  const withEnv = cli(['stats'], { env: { CLAUDE_AGENT_ID: 'agent-should-not-appear' } });
+  assert.ok(!readFileSync(join(state, 'telemetry', 'code-index.jsonl'), 'utf8').includes('agent-should-not-appear'), withEnv.stderr);
+});
+
+T('a busy write lock: grep falls back to the real grep (output right), the view head is not written, and the next run catches up', async (t) => {
+  const dups = dupsDir();
+  assert.match(cli(['catchup', '--cwd', dups], { cwd: dups }).stdout, /catchup: dups@main/);
+  gitAt(dups, ['commit', '--allow-empty', '-q', '-m', 'empty']); // a HEAD move with no file change: the only write is the view row
+  const head = gitAt(dups, ['rev-parse', 'HEAD']).stdout.trim();
+  writeFileSync(lockFile(), JSON.stringify({ pid: process.pid, at: Date.now(), kind: 'test' })); // held by a live process (this one)
+  const cmd = 'grep -rnw twinFn dup';
+  let mine;
+  try { mine = cli(['grep', '-rnw', 'twinFn', 'dup', '--orig', b64(cmd)], { cwd: dups, raw: true }); } finally { rmSync(lockFile(), { force: true }); }
+  const real = realGrepIn(cmd, dups);
+  if (real.error) return t.skip('no real grep on this machine');
+  assert.equal(mine.stdout.toString('latin1'), real.stdout.toString('latin1'), 'the original grep answered');
+  assert.equal(mine.status, real.status);
+  const fb = logRows().filter((r) => r.action === 'fallback-exec').at(-1);
+  assert.equal(fb.reason, 'index partial');
+  assert.notEqual((await sql("SELECT head FROM view WHERE path LIKE '%dups'"))[0].head, head, 'the view row was not written without the lock');
+  assert.match(cli(['catchup', '--cwd', dups], { cwd: dups }).stdout, /catchup: dups@main \d+ file\(s\) updated/);
+  assert.equal((await sql("SELECT head FROM view WHERE path LIKE '%dups'"))[0].head, head);
+  assert.equal(existsSync(lockFile()), false, 'the lock is released after the run');
+});
+
+T('sweep --landed: drops the worktree views of a branch and its orphan content, keeps main; a busy lock changes nothing', async () => {
+  const base = join(tmp, 'extra', 'landed');
+  const main = mkRepo(join(base, 'lrepo'), { 'keep.js': 'export function keepFn() { return 1; }\n' });
+  const wt = join(base, 'lrepo-wt');
+  assert.equal(gitAt(main, ['worktree', 'add', '-q', '-b', 'feat/landed-e2e', wt]).status, 0);
+  writeFileSync(join(wt, 'wt-only.js'), 'export function worktreeOnlyFn() { return 9; }\n');
+  gitAt(wt, ['add', '.']); gitAt(wt, ['commit', '-q', '-m', 'wt change']);
+  const b = cli(['build', '--root', base], { cwd: base });
+  assert.match(b.stdout, /build: 2 view\(s\), 3 file\(s\)/, b.stdout + b.stderr);
+  const views = () => sql("SELECT kind, branch FROM view WHERE path LIKE '%lrepo%' ORDER BY kind");
+  assert.deepEqual((await views()).map((v) => `${v.kind}:${v.branch}`), ['main:main', 'worktree:feat/landed-e2e']);
+  assert.match(cli(['search', 'worktreeOnlyFn', '--kind', 'def', '--scope', 'all'], { cwd: base }).stdout, /wt-only\.js/);
+  // busy lock: the command reports the error and drops nothing
+  writeFileSync(lockFile(), JSON.stringify({ pid: process.pid, at: Date.now(), kind: 'test' }));
+  let busy;
+  try { busy = cli(['sweep', '--landed', 'feat/landed-e2e'], { cwd: base }); } finally { rmSync(lockFile(), { force: true }); }
+  assert.match(busy.stdout, /error: .*being written/, busy.stdout + busy.stderr);
+  assert.equal((await views()).length, 2, 'nothing dropped while the lock was held');
+  // a branch no view has: nothing dropped
+  assert.match(cli(['sweep', '--landed', 'feat/not-a-branch'], { cwd: base }).stdout, /sweep: dropped 0 view\(s\) of feat\/not-a-branch; 0 orphan content row\(s\) removed/);
+  // the real thing
+  const s = cli(['sweep', '--landed', 'feat/landed-e2e'], { cwd: base });
+  assert.match(s.stdout, /sweep: dropped 1 view\(s\) of feat\/landed-e2e; 1 orphan content row\(s\) removed/, s.stdout + s.stderr);
+  assert.deepEqual((await views()).map((v) => `${v.kind}:${v.branch}`), ['main:main']);
+  assert.equal((await sql('SELECT count(*) AS n FROM view_file WHERE view_id NOT IN (SELECT view_id FROM view)'))[0].n, 0, 'no file rows of a dropped view');
+  assert.ok(!/wt-only/.test(cli(['search', 'worktreeOnlyFn', '--kind', 'def', '--scope', 'all'], { cwd: base }).stdout), 'its symbols are gone');
+  assert.match(cli(['search', 'keepFn', '--kind', 'def'], { cwd: base }).stdout, /keep\.js/, 'the main view is untouched');
+  const row = logRows().filter((r) => r.action === 'sweep' && r.views_dropped === 1).at(-1);
+  assert.ok(row && /^[0-9a-f]+$/.test(String(row.landed)), 'the branch is hashed in telemetry');
+  assert.ok(!readFileSync(join(state, 'telemetry', 'code-index.jsonl'), 'utf8').includes('landed-e2e'), 'no raw branch name in telemetry');
+});
+
+T('ingest: --session and --backfill ingest transcripts from the claude dir, re-runs see them unchanged, search finds them, purge removes them', async () => {
+  const home = join(tmp, 'claude-home');
+  const dir = join(home, 'projects', 'proj-a');
+  mkdirSync(dir, { recursive: true });
+  const line = (type, uuid, ts, role, content) => `${JSON.stringify({ type, uuid, sessionId: 'sess-ing-1', cwd: repo, timestamp: ts, message: { role, content } })}\n`;
+  const f1 = join(dir, 'sess-ing-1.jsonl');
+  writeFileSync(f1, line('user', 'u1', '2026-01-01T10:00:00.000Z', 'user', 'Please investigate the quokkaflux regression')
+    + line('assistant', 'a1', '2026-01-01T10:00:05.000Z', 'assistant', [{ type: 'text', text: 'The quokkaflux module needs a retry.' }]));
+  const env2 = { CLAUDE_CONFIG_DIR: home };
+  assert.equal(cli(['ingest'], { env: env2 }).status, 1, 'no flag: usage, exit 1');
+  const i1 = cli(['ingest', '--session', 'sess-ing-1'], { env: env2 });
+  assert.match(i1.stdout, /ingest: 1 file\(s\), 2 entr\(ies\), 0 unchanged, 0 error\(s\)/, i1.stdout + i1.stderr);
+  const i2 = cli(['ingest', '--session', 'sess-ing-1'], { env: env2 });
+  assert.match(i2.stdout, /ingest: 1 file\(s\), 0 entr\(ies\), 1 unchanged, 0 error\(s\)/, i2.stdout);
+  const found = cli(['search', 'quokkaflux', '--kind', 'transcript', '--scope', 'all'], { env: env2 });
+  assert.match(found.stdout, /quokkaflux/, found.stdout + found.stderr);
+  // an appended line is picked up; a second session file comes in through --backfill
+  appendFileSync(f1, line('user', 'u2', '2026-01-01T11:00:00.000Z', 'user', 'follow up about the quokkaflux retry'));
+  writeFileSync(join(dir, 'sess-ing-2.jsonl'), line('user', 'v1', '2026-01-02T10:00:00.000Z', 'user', 'a different session mentioning zorblatt').replace('sess-ing-1', 'sess-ing-2'));
+  const bf = cli(['ingest', '--backfill'], { env: env2 });
+  assert.match(bf.stdout, /ingest: 2 file\(s\), 2 entr\(ies\), 0 unchanged, 0 error\(s\)/, bf.stdout + bf.stderr);
+  assert.match(cli(['search', 'zorblatt', '--kind', 'transcript', '--scope', 'all'], { env: env2 }).stdout, /zorblatt/);
+  assert.ok(logRows().some((r) => r.action === 'index' && r.kind === 'ingest' && r.outcome === 'ok'));
+  const p = cli(['purge', '--transcripts'], { env: env2 });
+  assert.match(p.stdout, /purge: 2 session\(s\)/, p.stdout + p.stderr);
+  assert.ok(!/quokkaflux/.test(cli(['search', 'quokkaflux', '--kind', 'transcript', '--scope', 'all'], { env: env2 }).stdout), 'purged');
+  assert.equal(cli(['purge'], { env: env2 }).status, 1);
 });
