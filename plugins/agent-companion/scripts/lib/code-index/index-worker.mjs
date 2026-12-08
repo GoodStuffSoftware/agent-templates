@@ -6,16 +6,17 @@
 // Large passes (kinds build and views) go through the machine resource queue when it is present (box:4, label code-index); small ones run directly.
 //
 // Job: { kind: 'view' | 'views' | 'paths' | 'build', root?, roots?, paths?, searchRoots?, excludes?, retry? }
-//   view  -> reindexView(root);  views -> reindexView for each of roots (the sweep's full passes);  paths -> reindexPaths(root, paths);  build -> reindexRoots(searchRoots)
+//   view  -> reindexView(root);  views -> reindexView for each of roots (the sweep's full passes; the lock is taken and released per root);  paths -> reindexPaths(root, paths);  build -> reindexRoots(searchRoots)
+// Queued kinds (views, build) are single-flight through a pending marker taken before the spawn, so waiting in the queue counts as running.
 // Every spawn sets windowsHide: true. Fail open: any failure is logged and the process exits 0.
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, appendFileSync, statSync, openSync, writeSync, closeSync, renameSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { constants as osConstants, setPriority } from 'node:os';
 import { stateRootPath, opt } from '../../../hooks/lib/context.mjs';
-import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable, takeLock, dropLock, lockHolder, lockPath, touchLock, adoptLock, LOCK_STALE_MS } from './db.mjs';
+import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable, takeLock, dropLock, lockHolder, lockPath, touchLock, adoptLock, breakStale, LOCK_STALE_MS } from './db.mjs';
 import { reindexView, reindexPaths, reindexRoots } from './indexer.mjs';
 import { removeLegacyCodeGraph } from './sweep.mjs';
 
@@ -64,24 +65,132 @@ export function planWorker(jobFile, job, env = process.env) {
   return { queued: false, file: process.execPath, args: direct };
 }
 
+// ---- single-flight for queued kinds --------------------------------------------------------------------------------
+// A worker waiting in the resource queue holds no store lock, so the lock alone cannot stop a second kick from queuing another waiter
+// for the same work. startWorker therefore takes a pending marker (<state>/code-index/pending-<kind>.json: { pid, at, token }) with an
+// exclusive create BEFORE it spawns, so two callers cannot both pass. It names the spawner first and the spawned process (the queue
+// wrapper, which lives from queue entry to job end, or the worker itself) once the spawn returns. The worker removes it on exit (only
+// when the token is still its own); a marker whose pid is gone, or that is older than PENDING_MAX_MS (a recycled pid), is stale.
+export const PENDING_KINDS = ['views', 'build'];
+export const PENDING_MAX_MS = 4 * 3600 * 1000;
+export const pendingPath = (kind) => join(codeIndexDir(), `pending-${kind}.json`);
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+}
+
+/** The live pending marker at `path` ({ pid, at, token }), else null. A marker being written (empty, under 5 s old) counts as held. */
+export function pendingHolder(path, now = Date.now()) {
+  const raw = (() => { try { return readFileSync(path, 'utf8'); } catch { return null; } })();
+  if (raw === null) return null;
+  const m = readJson(path);
+  if (!m) { try { return now - statSync(path).mtimeMs < 5000 ? { pid: 0, at: now, token: '' } : null; } catch { return null; } }
+  if (!pidAlive(m.pid)) return null;
+  return now - Number(m.at || 0) > PENDING_MAX_MS ? null : m;
+}
+
+/** Take the pending marker for a kind (O_EXCL). Returns { path, token } or null when a live marker exists. */
+export function claimPending(kind, now = Date.now()) {
+  const path = pendingPath(kind);
+  const token = `${process.pid}-${now}-${Math.random().toString(36).slice(2, 8)}`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(path, 'wx');
+      try { writeSync(fd, JSON.stringify({ pid: process.pid, at: now, token, kind })); } finally { closeSync(fd); }
+      return { path, token };
+    } catch (e) {
+      if (e?.code !== 'EEXIST') return null;
+      if (pendingHolder(path, now)) return null;
+      breakStale(path);
+    }
+  }
+  return null;
+}
+
+/** Point the marker at the spawned process (only while it is still this claim). */
+function bindPending(p, pid) {
+  const m = readJson(p.path);
+  if (!m || m.token !== p.token || !Number.isInteger(pid) || pid <= 0) return;
+  const tmp = `${p.path}.${process.pid}.tmp`;
+  try { writeFileSync(tmp, JSON.stringify({ ...m, pid })); renameSync(tmp, p.path); } catch { try { unlinkSync(tmp); } catch { /* gone */ } }
+}
+
+/** Remove the marker when it is still the one claimed with this token. */
+export function releasePending(p) {
+  if (!p || !p.path) return;
+  const m = readJson(p.path);
+  if (m && m.token === p.token) { try { unlinkSync(p.path); } catch { /* gone */ } }
+}
+
 /**
- * Start a worker detached and hidden and return at once. Single-flight: when the lock is held nothing starts.
+ * Start a worker detached and hidden and return at once. Single-flight: when the lock is held nothing starts (build, view, paths),
+ * and a queued kind (views, build) also refuses while an earlier worker of that kind is still queued or running ('pending').
+ * A views job does not look at the lock: it takes the lock per root, so a held lock only delays it.
  * Returns { started, reason, queued?, jobFile? }.
  */
 export function startWorker(job, { env = process.env } = {}) {
+  let pending = null;
   try {
     if (!sqliteAvailable()) return { started: false, reason: 'no-sqlite' };
-    if (lockHolder()) return { started: false, reason: 'locked' };
+    if (job.kind !== 'views' && lockHolder()) return { started: false, reason: 'locked' };
+    if (PENDING_KINDS.includes(job.kind)) {
+      pending = claimPending(job.kind);
+      if (!pending) return { started: false, reason: 'pending' };
+    }
     const jobFile = join(jobsDir(), `${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}.json`);
-    writeFileSync(jobFile, JSON.stringify(job));
+    writeFileSync(jobFile, JSON.stringify(pending ? { ...job, pending } : job));
     const plan = planWorker(jobFile, job, env);
     const child = spawn(plan.file, plan.args, { detached: true, windowsHide: true, stdio: 'ignore', env });
-    child.on('error', () => {});
+    child.on('error', () => { releasePending(pending); });
     child.unref();
+    if (pending) { if (child.pid) bindPending(pending, child.pid); else releasePending(pending); }
     return { started: true, reason: 'started', queued: plan.queued, jobFile };
   } catch (e) {
+    releasePending(pending);
     return { started: false, reason: `failed:${String(e?.message || e).slice(0, 120)}` };
   }
+}
+
+/** Seconds a views worker waits for the store lock before leaving a root to the next sweep, and the pause that lets a waiting writer in between roots. */
+export const VIEWS_LOCK_WAIT_MS = 60_000;
+export const VIEWS_GAP_MS = 150;
+const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
+
+/**
+ * The sweep's whole-view passes: the lock is taken and released per root, never held across roots, so a first build, a catch-up or a
+ * path reindex that is waiting for it gets in between. A root whose lock cannot be had within the wait is left for the next sweep.
+ */
+async function runViews(job, opts) {
+  const lp = opts.lockPath || lockPath();
+  let db;
+  try {
+    try { setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch { /* best effort */ }
+    db = openCodeDb(opts.dbPath ? { path: opts.dbPath } : {});
+    const parser = opts.parser !== undefined ? opts.parser : await loadParser();
+    const firstProjects = job.firstProjects || String(opt('code_index_projects', '')).split(/[,;\s]+/).filter(Boolean);
+    const o = { parser, excludes: job.excludes || '', retry: !!job.retry, firstProjects, onProgress: () => touchLock(db) };
+    const wait = Number(job.lockWaitMs ?? opts.lockWaitMs ?? VIEWS_LOCK_WAIT_MS);
+    const gap = Number(job.gapMs ?? opts.gapMs ?? VIEWS_GAP_MS);
+    const results = [];
+    const roots = job.roots || [];
+    for (let i = 0; i < roots.length; i++) {
+      const r = roots[i];
+      if (i > 0 && gap > 0) await sleep(gap);
+      const deadline = Date.now() + wait;
+      let held = takeLock({ kind: 'views' }, lp);
+      while (!held && Date.now() < deadline) { await sleep(100); held = takeLock({ kind: 'views' }, lp); }
+      if (!held) { log(`views: ${r} left for the next sweep (index lock busy)`); results.push({ ok: false, reason: 'locked' }); continue; }
+      const undo = adoptLock(db, lp); // this process holds the lock for this root: the indexer's own write locks join it
+      try { results.push(await reindexView(db, r, o)); }
+      catch (e) { log(`views: ${r} failed: ${String(e?.message || e).slice(0, 120)}`); results.push({ ok: false, reason: 'failed' }); }
+      finally { undo(); dropLock(lp); }
+    }
+    return { ran: true, results };
+  } catch (e) {
+    log(`job views failed: ${String(e?.message || e).slice(0, 200)}`);
+    return { ran: false, reason: `failed:${String(e?.message || e).slice(0, 120)}` };
+  } finally { closeDb(db); }
 }
 
 /**
@@ -90,6 +199,7 @@ export function startWorker(job, { env = process.env } = {}) {
  */
 export async function runJob(job, opts = {}) {
   if (!sqliteAvailable()) return { ran: false, reason: 'no-sqlite' };
+  if (job.kind === 'views') return runViews(job, opts);
   if (!takeLock({ kind: job.kind }, opts.lockPath)) return { ran: false, reason: 'locked' };
   let db;
   try {
@@ -102,7 +212,6 @@ export async function runJob(job, opts = {}) {
     let results;
     if (job.kind === 'paths') results = [await reindexPaths(db, job.root, job.paths || [], o)];
     else if (job.kind === 'build') { removeLegacyCodeGraph(db); results = await reindexRoots(db, job.searchRoots || [], o); }
-    else if (job.kind === 'views') { results = []; for (const r of job.roots || []) { try { results.push(await reindexView(db, r, o)); } catch (e) { log(`views: ${r} failed: ${String(e?.message || e).slice(0, 120)}`); results.push({ ok: false, reason: 'failed' }); } touchLock(db); } }
     else results = [await reindexView(db, job.root, o)];
     return { ran: true, results };
   } catch (e) {
@@ -119,7 +228,8 @@ async function main(argv) {
   const jobFile = i >= 0 ? argv[i + 1] : '';
   const job = jobFile ? readJson(jobFile) : null;
   if (!job) { log('no job file'); return; }
-  const r = await runJob(job);
+  let r;
+  try { r = await runJob(job); } finally { releasePending(job.pending); }
   const done = (r.results || []).reduce((n, x) => n + (x.files || 0), 0);
   log(`job ${job.kind}: ${r.ran ? `done, ${r.results.length} view(s), ${done} file(s)` : `skipped (${r.reason})`}`);
   try { unlinkSync(jobFile); } catch { /* gone */ }

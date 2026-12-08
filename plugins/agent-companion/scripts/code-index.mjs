@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { opt, appendLog, claudeDir } from '../hooks/lib/context.mjs';
 import { isMain } from './lib/is-main.mjs';
 import { parseSince, readLogRows, nearestRank } from './lib/stats-helpers.mjs';
-import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, getMeta, withWriteLock, lockHolder, viewTokenizerStale, settleTokenizerMark } from './lib/code-index/db.mjs';
+import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, getMeta, withWriteLock, lockHolder, viewTokenizerStale, settleTokenizerMark, LockBusyError } from './lib/code-index/db.mjs';
 import { openSearchDb, search, formatSearch, outline, formatOutline } from './lib/code-index/search.mjs';
 import { reindexPaths, checkAnchors, gcOrphanContent } from './lib/code-index/indexer.mjs';
 import { sweepViews, removeLegacyCodeGraph } from './lib/code-index/sweep.mjs';
@@ -105,6 +105,8 @@ function viewsOf(db) {
 }
 /** Every write to the view table goes through the single-writer lock. A busy lock throws LockBusyError: grep falls back to the real grep. */
 const writeView = (db, fn) => withWriteLock(db, fn, { kind: 'view' });
+/** A sweep-side write that may meet a held lock: true when it ran, false when the lock was busy (the next sweep retries). Other errors still throw. */
+const tryWriteView = (db, fn) => { try { writeView(db, fn); return true; } catch (e) { if (e instanceof LockBusyError) return false; throw e; } };
 function viewContaining(views, cwd) {
   const c = normPath(cwd || process.cwd());
   let best = null;
@@ -277,12 +279,13 @@ async function cmdSweep({ flags }) {
   try {
     if (flags.landed) {
       let rows = []; let n = 0;
-      writeView(db, () => {
+      const ran = tryWriteView(db, () => {
         rows = db.prepare("SELECT view_id, path, kind FROM view WHERE branch = ? AND kind != 'main'").all(flags.landed);
         for (const v of rows) db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id);
         n = gcOrphanContent(db); // re-entrant: the same lock hold
         settleTokenizerMark(db); // the dropped views may have been the last stale ones
       });
+      if (!ran) { out(`sweep: the index is being written by another process; views of ${flags.landed} are left for the next sweep`); row('sweep', { views_dropped: 0, landed: hashId(flags.landed), busy: 1 }); return 0; }
       out(`sweep: dropped ${rows.length} view(s) of ${flags.landed}; ${n} orphan content row(s) removed`);
       row('sweep', { views_dropped: rows.length, landed: hashId(flags.landed) });
       return 0;
@@ -290,10 +293,11 @@ async function cmdSweep({ flags }) {
     removeLegacyCodeGraph(db);
     const parser = await loadParser();
     const dropped = []; let changed = 0;
-    for (const v of viewsOf(db)) if (!existsSync(v.path)) { writeView(db, () => db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id)); dropped.push(v.path); }
-    if (dropped.length) writeView(db, () => settleTokenizerMark(db)); // the dropped views may have been the last stale ones
+    // A busy lock leaves a vanished view for the next sweep; nothing here throws out of the sweep.
+    for (const v of viewsOf(db)) if (!existsSync(v.path) && tryWriteView(db, () => db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id))) dropped.push(v.path);
+    if (dropped.length) tryWriteView(db, () => settleTokenizerMark(db)); // the dropped views may have been the last stale ones
     // A whole-view pass (a stale tokenizer after an upgrade, a head move with no diff) is heavy: it goes to one queued, below-normal worker
-    // (job kind 'views', single-flight on the store lock), never a normal-priority loop in this process. The throw leaves the view's
+    // (job kind 'views', single-flight through a pending marker, the store lock taken per root), never a normal-priority loop in this process. The throw leaves the view's
     // sweep stamp and snapshot untouched, so a pass that did not run is asked for again by the next sweep.
     const fullRoots = [];
     const r = await sweepViews(db, { mode: 'full', reindex: async ({ view, root, head, changes, full }) => {
@@ -301,14 +305,17 @@ async function cmdSweep({ flags }) {
       await reindexPaths(db, root, changes.map((c) => c.path), { parser });
       writeView(db, () => db.prepare('UPDATE view SET head = ?, synced_at = ? WHERE view_id = ?').run(head || view.head, Date.now(), view.view_id));
     } });
-    changed = r.changed;
+    // Deferred views are not changes: their paths were not indexed here, the worker does the whole pass. Count them apart.
+    const isDeferred = (v) => v.status === 'error' && v.error === 'deferred';
+    const deferred = r.views.filter(isDeferred).length;
+    changed = r.views.filter((v) => v.status !== 'error').reduce((n, v) => n + v.changes.length, 0);
     let fullNote = '';
     if (fullRoots.length) {
       const w = startWorker({ kind: 'views', roots: fullRoots, excludes: String(opt('code_store_excludes', '')) });
-      fullNote = `, ${fullRoots.length} full pass(es) ${w.started ? `started in the background${w.queued ? ' (queued)' : ''}` : `not started (${w.reason})`}`;
+      fullNote = `, ${fullRoots.length} full pass(es) ${w.started ? `started in the background${w.queued ? ' (queued)' : ''}` : w.reason === 'pending' ? 'already queued or running' : `not started (${w.reason})`}`;
     }
-    out(`sweep: ${r.views.length} view(s), ${changed} change(s), ${dropped.length} missing view(s) dropped${fullNote}`);
-    row('sweep', { views_dropped: dropped.length, views: r.views.length, changes: changed, full_passes: fullRoots.length });
+    out(`sweep: ${r.views.length - deferred} view(s), ${changed} change(s), ${dropped.length} missing view(s) dropped${fullNote}`);
+    row('sweep', { views_dropped: dropped.length, views: r.views.length - deferred, changes: changed, full_passes: fullRoots.length });
   } finally { closeDb(db); }
   return 0;
 }
