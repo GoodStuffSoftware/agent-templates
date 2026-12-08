@@ -14,6 +14,7 @@
 //   Benefit filters (BENEFIT_FILTERS, one per registry `benefit.source.where`): applied to rows of these files by the E1 wiring:
 //     artifact_watch_repaired   <- telemetry/artifact-watch.jsonl   {at, session_id, url, alert_at, relisted_at, connected}
 //     ladder_caught             <- telemetry/ladder-check.jsonl     {at, session_id, kind}
+//     oss_watch_adopted         <- telemetry/oss-watch.jsonl        {at, kind: 'ack', pkg, decision}
 //     resource_gate_serialized  <- grants.jsonl (resourceGrants)     {wait_ms | waitedMs}
 //     routine_pin_denied        <- telemetry/denials.jsonl          {guard}
 //     self_update_recovered     <- telemetry/self-update.jsonl      {at, session_id, recovered}
@@ -148,6 +149,8 @@ export const BENEFIT_FILTERS = {
   // an alerted (session, url) was later relisted connected: the failed watch was surfaced and repaired
   artifact_watch_repaired: (r) => r.connected === true && t(r.alert_at) != null && t(r.relisted_at) != null && t(r.relisted_at) >= t(r.alert_at),
   ladder_caught: (r) => r.kind != null && r.kind !== 'none',
+  // the operator acted on a library flag: an ack row with decision adopt or evaluate (ignore is not a benefit)
+  oss_watch_adopted: (r) => r.kind === 'ack' && (r.decision === 'adopt' || r.decision === 'evaluate'),
   // a heavy run was actually serialized: a resource-queue grants row with a non-empty `limiting` (only filled from a poll that did not
   // fit) and at least 1000 ms accrued in `waitedBy` (one poll interval; the few-ms "box" wait of every lease grant stays out)
   resource_gate_serialized: (r) => Array.isArray(r.limiting) && r.limiting.length > 0

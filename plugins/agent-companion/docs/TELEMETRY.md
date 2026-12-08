@@ -1057,6 +1057,21 @@ Written by `hooks/self-update.mjs` at session start.
 
 A row with `connected: true` counts as a failed watch caught and repaired.
 
+#### `oss-watch.jsonl` — the npm library watch
+
+Written by the daily scout (`scripts/detect.mjs`, section 1e2) through `scripts/lib/oss-watch.mjs`, and by `node scripts/oss-watch.mjs ack`. A manual `run` writes no rows. Nothing is injected into a session; the flags live in the scout report only.
+
+| field | type | meaning |
+|---|---|---|
+| `at` | ISO 8601 string | when the event was found (ack rows: when it was recorded) |
+| `kind` | string | `version`, `deprecated`, `repo`, `unpublished`, `new` (a package not seen before), or `ack` |
+| `pkg` | string | the npm package name |
+| `from`, `to` | string or null | the old and new value (version, repository URL, deprecation text); null on `new` and `ack` rows |
+| `shown` | boolean | whether the flag line was printed (the rest fall into the "N more" line); absent on `ack` rows |
+| `decision` | string | `ack` rows only: `adopt`, `evaluate` or `ignore` |
+
+The benefit counter counts `ack` rows with `adopt` or `evaluate`, at most one per package.
+
 #### `checkpoint.jsonl` — no restore rows
 
 Restore rows were dropped before release (nothing read them, and the marker was an absolute path). Only the save rows written by `scripts/checkpoint.mjs` remain. The holdout counter `post_compact_rereads` is counted from transcripts, not from this file.

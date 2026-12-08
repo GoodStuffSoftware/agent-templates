@@ -28,7 +28,7 @@
 // Every entry has a saving or a benefit (a saving of method 'none' is the explicit "no metric yet" mark).
 
 // Filter keys a benefit.source.where may name (implemented as BENEFIT_FILTERS by the ledger estimator module).
-export const BENEFIT_FILTER_KEYS = ['artifact_watch_repaired', 'ladder_caught', 'resource_gate_serialized', 'routine_pin_denied', 'self_update_recovered', 'window_check_resolved'];
+export const BENEFIT_FILTER_KEYS = ['artifact_watch_repaired', 'ladder_caught', 'oss_watch_adopted', 'resource_gate_serialized', 'routine_pin_denied', 'self_update_recovered', 'window_check_resolved'];
 
 // Per-session counters a holdout outcome may compare (the ledger outcome module computes them; 'corrections' is the
 // existing holdout outcome).
@@ -40,6 +40,7 @@ export const OUTCOME_NAMES = ['git_state_calls', 'noop_wakes', 'post_compact_rer
 export const BENEFIT_SOURCE_KEYS = {
   'telemetry/denials.jsonl': 'denials', 'telemetry/ladder-check.jsonl': 'ladderCheck', 'telemetry/self-update.jsonl': 'selfUpdate',
   'telemetry/artifact-watch.jsonl': 'artifactWatch', 'telemetry/status-checks.jsonl': 'statusChecks', 'grants.jsonl': 'resourceGrants',
+  'telemetry/oss-watch.jsonl': 'ossWatch',
 };
 
 const est = (metric, estimator) => ({ metric, method: 'estimator', ...(estimator ? { estimator } : {}) });
@@ -192,6 +193,10 @@ export const REGISTRY = [
   // Safety: 9 watches once failed silently for 13 hours; the benefit is failed watches surfaced and later relisted connected.
   { id: 'artifact_watch', class: S, options: ['artifact_watch_alerts'], hooks: ['artifact-watch.mjs', 'artifact-watch-start.mjs'], guards: [], cost: 'inject', saving: null,
     benefit: src('failed artifact watches surfaced and later repaired', 'telemetry/artifact-watch.jsonl', 'artifact_watch_repaired') },
+  // The npm library watch (scout detector). Injects nothing (scout-surface hides the kind), so cost is none. Benefit: flags the
+  // operator acted on (ack adopt or evaluate). No hook script of its own: the scout runs it.
+  { id: 'oss_watch', class: S, options: ['oss_watch'], hooks: [], guards: [], cost: 'none', saving: null,
+    benefit: src('library flags the operator adopted or chose to evaluate', 'telemetry/oss-watch.jsonl', 'oss_watch_adopted') },
   { id: 'mcp_failure', class: T, options: ['mcp_failure*'], hooks: ['mcp-failure.mjs'], guards: [], cost: 'inject', saving: none('reconnect detours avoided'), benefit: null, proposed: 'deprecate' },
   { id: 'project_tier', class: T, options: [], hooks: ['project-tier.mjs'], guards: [], cost: 'inject',
     saving: est('low-risk writers that skipped a reviewer x median review units at that risk', 'project_tier'), benefit: null },

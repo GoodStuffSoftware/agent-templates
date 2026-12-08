@@ -2310,6 +2310,7 @@ export const KNOWN_CONFIG_FILES = Object.freeze([
   { name: 'struggle-patterns.json', note: 'struggle detector patterns' },
   { name: 'project-tiers.json', note: 'per-project tier pins' },
   { name: 'resource-rules.json', note: 'resource queue rules (the AC_RESOURCE_RULES variable names another path)' },
+  { name: 'oss-watch.json', note: 'npm library watch: watchlist and queries added to the shipped lists, thresholds overridden key by key' },
   { name: 'evidence-families.json', note: 'benchmark evidence families (bench only)' },
 ]);
 

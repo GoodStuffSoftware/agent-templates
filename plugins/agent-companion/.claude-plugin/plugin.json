@@ -253,6 +253,12 @@
       "description": "The daily scout compares the installed Claude Code with the newest release in the public changelog (one request to the changelog host, at most once per 24 hours, 3 second limit; silent when offline) and, for releases it has not told you about, keeps the changelog items on subagents, hooks, cache, compaction, effort, models, transcripts, SendMessage, worktrees, workflows and plugins in a details file under the scout state dir. It raises a `cli_release_available` scout signal, and the next MAIN session start gets one short line pointing to the morning brief (subagents get nothing). Each release is surfaced once. Off = no request and no signal.",
       "default": true
     },
+    "oss_watch": {
+      "type": "boolean",
+      "title": "npm library watch",
+      "description": "The daily scout checks the npm registry (GET requests to registry.npmjs.org only, at most once per 24 hours, 5 second limit per request; silent when offline) for a new minor or major release, a deprecation or a repository move of the libraries on a watchlist (tree-sitter and code-index tools), and for packages you have not seen that fit code index, MCP code search, token optimization, prompt caching, agent memory and Claude Code plugin keywords and pass a download, freshness and repository threshold. Flags (at most 5 lines, then 'N more') appear in the scout report as an `oss_watch` signal; nothing is injected into a session. Edit the lists in <state root>/config/oss-watch.json; `node scripts/oss-watch.mjs` has run, list and ack. Off = no request and no signal.",
+      "default": true
+    },
     "pinned_model_check": {
       "type": "boolean",
       "title": "Pinned model id check",

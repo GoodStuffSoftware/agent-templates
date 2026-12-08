@@ -43,6 +43,7 @@ import { pendingUsageSummary, markUsageSurfaced, unattendedReason } from '../scr
 const MAX_AGE_DAYS = 7;
 const RELEASE_KIND = 'cli_release_available';
 const REGISTER_KIND = 'decision_review_due';
+const OSS_KIND = 'oss_watch'; // library flags live in the scout report only: nothing is injected into a session
 
 // --- Piece 1: the generic scout-signal list --------------------------------
 // The same kind can fire several times in one scout run (a measured session
@@ -75,6 +76,7 @@ function buildTriageBlock() {
   const hidden = scoutSuppressed();
   hidden.add(RELEASE_KIND);
   hidden.add(REGISTER_KIND);
+  hidden.add(OSS_KIND);
   const here = dirname(dirname(fileURLToPath(import.meta.url)));
   const ctx = triageLine(view, {
     mdPath: handoffPaths(dir).md.split(String.fromCharCode(92)).join('/'),
@@ -121,6 +123,7 @@ function buildScoutBlock(payload) {
   const hidden = scoutSuppressed();
   hidden.add(RELEASE_KIND);
   hidden.add(REGISTER_KIND);
+  hidden.add(OSS_KIND);
   latest = { ...latest, signals: latest.signals.filter((s) => !hidden.has(String((s && s.kind) || 'unknown'))) };
   if (latest.signals.length === 0) return null;
 

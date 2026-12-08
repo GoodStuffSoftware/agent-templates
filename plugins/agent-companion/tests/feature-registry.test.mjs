@@ -113,7 +113,7 @@ test('every holdout differs from its option default; the holdout set is as decla
 });
 
 test('exported constants', () => {
-  assert.deepEqual(BENEFIT_FILTER_KEYS, ['artifact_watch_repaired', 'ladder_caught', 'resource_gate_serialized', 'routine_pin_denied', 'self_update_recovered', 'window_check_resolved']);
+  assert.deepEqual(BENEFIT_FILTER_KEYS, ['artifact_watch_repaired', 'ladder_caught', 'oss_watch_adopted', 'resource_gate_serialized', 'routine_pin_denied', 'self_update_recovered', 'window_check_resolved']);
   assert.deepEqual(OUTCOME_NAMES, ['git_state_calls', 'noop_wakes', 'post_compact_rereads', 'memory_file_reads', 'dialog_queue_minutes', 'review_fix', 'redo_followons', 'corrections', 'allowance_overrun']);
 });
 
