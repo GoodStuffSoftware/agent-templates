@@ -18,18 +18,18 @@
 //   state (per transcript, JSON-safe): { sid, proj, sub, lastId, pingOpen, lastReal, curPings, curPingU, turnStart, curU, firstTs, firstU,
 //     keepWarm: [{ ts, gapMs, pings, pingU, ctx, cc, cr, mult }], turnStartU: [u], ghCallU: [u], sendTo: [[ts, name]] }
 //   scan.extra: { keepWarm: [{ sid, project, ...gap }], wakeUnits: median|null, ghPoll: { n, mean }, startupUnits: median|null,
-//     addressed: { [sid]: [name, ...] } }
+//     addressed: { [sid]: [name, ...] }, addressedAt: { [sid]: [[ts, name], ...] } }
 //
 // Per-feature data and formula (plan rows, 0.35.0):
 //   keep_warm        a real turn that follows an idle gap > 60 min holding at least one "[ac-keep-warm] ping" and that READ cache
 //                    (cache_creation < 100K, cache_read > 0) was bridged: saving = rebuild units of that context
-//                    (ctx x (1h write 4.0 - read 0.2) x model mult) - the units of the ping turns inside the gap. A gap with no
+//                    (cache_read x (1h write 4.0 - read 0.2) x model mult) - the units of the ping turns inside the gap. A gap with no
 //                    real turn after it is never recorded (no rebuild was due).
 //   coordinator_gate a deny is final unless the same sender (session_id) sent an allowed message within 5 min after it; each final
 //                    deny saves one coordinator wake-up = median units of the first main call after a message (turn start).
-//   pr_wait          sum over pr-wait `end` rows of (polls - 1) x mean units of a poll call (the assistant call that issued a gh poll
+//   pr_wait          sum over pr-wait `end` rows of min(cycles - 1, ceil(duration_ms / 120000)) x mean units of a poll call (the assistant call that issued a gh poll
 //                    command); 0.077 units per call (10-16 measurement) when fewer than 5 poll calls were scanned.
-//   namegate         a spawn the gate autofilled a name for that the SAME session later addressed by that name (SendMessage `to` or
+//   namegate         a spawn the gate autofilled a name for that the SAME session addressed AFTER the spawn was sent by that name (SendMessage `to` or
 //                    Agent `resume`) saves one fresh-spawn startup = median first-call units of a subagent transcript. Counted once
 //                    per (session, name).
 
@@ -43,6 +43,7 @@ export const R_READ = 0.2; // cache read per MTok
 export const FINAL_DENY_WINDOW_MS = 5 * 60 * 1000;
 export const PR_POLL_FALLBACK_UNITS = 0.077; // units per gh poll call, 2026-10-16 measurement
 export const PR_POLL_MIN_SAMPLES = 5;
+export const PR_AGENT_CADENCE_MS = 120000; // an agent polling a PR by hand checks about every two minutes
 const CAP = 200; // samples kept per transcript (state stays small enough to cache)
 
 const GH_POLL = /\bgh\s+(pr\s+(checks|view|status)|run\s+(view|list|watch)|api\b)/;
@@ -122,17 +123,33 @@ export function scanExtra(rec, state) {
 // All per-transcript states -> the plain object the estimators read (scan.extra).
 export function mergeExtra(states, { since = -Infinity, until = Infinity } = {}) {
   const inWin = (t) => t >= since && t <= until;
-  const keepWarm = []; const turn = []; const gh = []; const first = []; const addressed = {};
+  const keepWarm = []; const turn = []; const gh = []; const first = []; const addressed = {}; const addressedAt = {};
+  // A forked or copied transcript repeats the original's records: the same idle gap (same time, same cache sizes) is one saving,
+  // and the same first call of a subagent is one startup sample.
+  const seenGap = new Set(); const seenFirst = new Set();
   for (const s of states) {
-    for (const g of s.keepWarm || []) if (inWin(g.ts)) keepWarm.push({ sid: s.sid, project: s.proj, ...g });
+    for (const g of s.keepWarm || []) {
+      if (!inWin(g.ts)) continue;
+      const key = `${g.ts}|${g.cr}|${g.cc}|${g.pings}`;
+      if (seenGap.has(key)) continue;
+      seenGap.add(key);
+      keepWarm.push({ sid: s.sid, project: s.proj, ...g });
+    }
     turn.push(...(s.turnStartU || []));
     gh.push(...(s.ghCallU || []));
-    if (s.firstU != null && inWin(s.firstTs)) first.push(s.firstU);
-    for (const [t, name] of s.sendTo || []) if (inWin(t)) (addressed[s.sid] ||= []).push(name);
+    if (s.firstU != null && inWin(s.firstTs)) {
+      const key = `${s.firstTs}|${s.firstU}`;
+      if (!seenFirst.has(key)) { seenFirst.add(key); first.push(s.firstU); }
+    }
+    for (const [t, name] of s.sendTo || []) {
+      if (!inWin(t)) continue;
+      (addressed[s.sid] ||= []).push(name);
+      (addressedAt[s.sid] ||= []).push([t, name]);
+    }
   }
   return {
     keepWarm, wakeUnits: med(turn), ghPoll: { n: gh.length, mean: gh.length ? gh.reduce((a, b) => a + b, 0) / gh.length : 0 },
-    startupUnits: med(first), addressed,
+    startupUnits: med(first), addressed, addressedAt,
   };
 }
 
@@ -150,7 +167,8 @@ export function savingEventsExtra({ scan, telemetry }) {
   // keep_warm
   for (const g of ex.keepWarm || []) {
     if (!(g.gapMs > GAP_MS) || !(g.pings > 0) || !(g.cr > 0) || g.cc >= REBUILD_CC_MAX) continue;
-    const rebuild = (g.ctx * (W_1H - R_READ) * g.mult) / 1e6;
+    // only the part the ping kept: without it the turn re-writes the cached prefix (cr); cc and input are paid either way
+    const rebuild = (g.cr * (W_1H - R_READ) * g.mult) / 1e6;
     const saving = Math.max(0, rebuild - (g.pingU || 0));
     if (saving > 0) ev('keep_warm', g.sid, g.project || projOf(g.sid), saving);
   }
@@ -179,7 +197,10 @@ export function savingEventsExtra({ scan, telemetry }) {
   const per = ex.ghPoll && ex.ghPoll.n >= PR_POLL_MIN_SAMPLES ? ex.ghPoll.mean : PR_POLL_FALLBACK_UNITS;
   for (const r of tel.prWait || []) {
     if (r.event !== 'end') continue;
-    const avoided = Math.max(0, (Number(r.polls) || 0) - 1);
+    // per poll CYCLE (`polls` counts gh calls, three per cycle), and an agent without the helper would not poll every 5-30 s: at most
+    // one check per PR_AGENT_CADENCE_MS of the wait
+    const cycleCap = Number(r.duration_ms) >= 0 ? Math.ceil(Number(r.duration_ms) / PR_AGENT_CADENCE_MS) : Infinity;
+    const avoided = Math.max(0, Math.min((Number(r.cycles) || 0) - 1, cycleCap));
     if (!avoided || !(per > 0)) continue;
     const sid = r.session_id || `day:${String(r.at).slice(0, 10)}`;
     ev('pr_wait', sid, r.project || projOf(sid), avoided * per);
@@ -193,7 +214,13 @@ export function savingEventsExtra({ scan, telemetry }) {
       if (r.name_autofilled !== true || typeof r.name_effective !== 'string' || !r.name_effective) continue;
       const sid = r.session_id;
       const key = `${sid}\u0000${r.name_effective}`;
-      if (seen.has(key) || !(ex.addressed?.[sid] || []).includes(r.name_effective)) continue;
+      if (seen.has(key)) continue;
+      // addressed AFTER the spawn was sent (an address before it is a different worker); without send times, any address counts
+      const sent = tOf(r);
+      const hit = ex.addressedAt?.[sid]
+        ? ex.addressedAt[sid].some(([t, name]) => name === r.name_effective && t >= sent)
+        : (ex.addressed?.[sid] || []).includes(r.name_effective);
+      if (!hit) continue;
       seen.add(key);
       ev('namegate', sid, r.project || projOf(sid), startup);
     }

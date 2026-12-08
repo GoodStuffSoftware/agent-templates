@@ -41,7 +41,7 @@ const setup = () => {
   writeFileSync(join(root, 'projA', 'sess1.jsonl'), transcript());
   const jl = (name, rows) => writeFileSync(join(tel, name), rows.map((r) => JSON.stringify({ v: 1, ...r })).join('\n') + '\n');
   jl('coordinator-messages.jsonl', [{ at: at(5), session_id: 'sess1', decision: 'deny', tag: 'x', target: 'y' }]);
-  jl('pr-wait.jsonl', [{ at: at(6), session_id: 'sess1', event: 'end', polls: 4, outcome: 'ok' }]);
+  jl('pr-wait.jsonl', [{ at: at(6), session_id: 'sess1', event: 'end', polls: 12, cycles: 4, outcome: 'ok' }]);
   jl('api-reviews.jsonl', [{ at: at(7), session_id: 'sess1', route: 'api', model: 'm', usd: 0.4, in_tok: 1, out_tok: 1, risk: 'mid', plan_equiv_units: 2.5 }]);
   jl('ladder-check.jsonl', [{ at: at(8), session_id: 'sess1', kind: 'drift', told: true }]);
   writeFileSync(join(tel, 'grants.jsonl'), `${JSON.stringify({ ts: Date.parse(at(9)), id: 'g1', kind: 'run', label: 'x', project: 'projA', waitedMs: 5000, waitedBy: { box: 5000 }, limiting: ['box'] })}\n`);

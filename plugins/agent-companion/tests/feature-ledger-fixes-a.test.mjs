@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BENEFIT_FILTERS, projectTierGuardrail } from '../scripts/lib/feature-ledger-estimators-telemetry.mjs';
 import { outcomeCounters, finalizeOutcomes } from '../scripts/lib/feature-ledger-outcomes.mjs';
+import { mergeExtra, savingEventsExtra, PR_POLL_FALLBACK_UNITS } from '../scripts/lib/feature-ledger-estimators.mjs';
 
 // ---- transcript helpers (findings 4, 5): explicit minute offsets from a fixed start ----------------------------------------------------
 const T0 = Date.parse('2026-12-01T10:00:00.000Z');
@@ -77,4 +78,43 @@ test('finding 5: noop_wakes drops a wake window that a human or peer message cut
   assert.equal(feed(quiet([said(7, 'peer')])).noop_wakes.count, 0);
   // a message that is not a person (a task notification origin) leaves the windows alone
   assert.equal(feed(quiet([said(7, 'task-notification')])).noop_wakes.count, 2);
+});
+
+// ---- estimators (findings 8, 10, 11) ----------------------------------------------------------------------------------------------------
+const NOW = Date.parse('2026-12-01T10:00:00Z');
+const estState = (extra = {}) => ({ sid: 's1', proj: 'p', sub: false, keepWarm: [], turnStartU: [], ghCallU: [], sendTo: [], ...extra });
+const only = (rows, f) => rows.filter((r) => r.feature === f);
+
+test('finding 8: pr_wait prices poll cycles, not gh calls, capped at one check per two minutes', () => {
+  const at = new Date(NOW).toISOString();
+  const rows = (end) => only(savingEventsExtra({ scan: { sessions: new Map(), extra: {} }, telemetry: { prWait: [{ event: 'end', at, session_id: 's1', outcome: 'passed', ...end }] } }), 'pr_wait');
+  // {polls: 30, cycles: 10}: ten rounds, thirty gh calls -> nine avoided checks
+  assert.ok(Math.abs(rows({ polls: 30, cycles: 10 })[0].saving - 9 * PR_POLL_FALLBACK_UNITS) < 1e-12);
+  // a one-cycle wait saves nothing, however many calls it made
+  assert.equal(rows({ polls: 3, cycles: 1 }).length, 0);
+  // 45 cycles over a 20-minute wait: an agent would have checked ~10 times, not 44
+  assert.ok(Math.abs(rows({ polls: 135, cycles: 45, duration_ms: 20 * 60000 })[0].saving - 10 * PR_POLL_FALLBACK_UNITS) < 1e-12);
+  // a short wait below the cap keeps its cycle count
+  assert.ok(Math.abs(rows({ polls: 30, cycles: 10, duration_ms: 60 * 60000 })[0].saving - 9 * PR_POLL_FALLBACK_UNITS) < 1e-12);
+  // polls alone (no cycles) prices nothing
+  assert.equal(rows({ polls: 30 }).length, 0);
+});
+
+test('finding 10: keep_warm prices the cached prefix the ping kept, not cache_creation or input', () => {
+  const gap = { sid: 's1', project: 'p', ts: NOW, gapMs: 2 * 3600000, pings: 1, pingU: 0, ctx: 190000, cc: 90000, cr: 100000, mult: 1.5 };
+  const [row] = only(savingEventsExtra({ scan: { sessions: new Map(), extra: { keepWarm: [gap] } }, telemetry: {} }), 'keep_warm');
+  assert.ok(Math.abs(row.saving - (100000 * 3.8 * 1.5) / 1e6) < 1e-9, String(row.saving));
+});
+
+test('finding 11: a copied transcript does not double an idle gap, and an address before the spawn is not a hit', () => {
+  const g = { ts: NOW, gapMs: 2 * 3600000, pings: 1, pingU: 0, ctx: 100000, cc: 500, cr: 99000, mult: 1 };
+  const ex = mergeExtra([estState({ sid: 's1', keepWarm: [g] }), estState({ sid: 's1-copy', keepWarm: [{ ...g }] })]);
+  assert.equal(ex.keepWarm.length, 1);
+  assert.equal(mergeExtra([estState({ sid: 'a', keepWarm: [g] }), estState({ sid: 'b', keepWarm: [{ ...g, ts: NOW + 1 }] })]).keepWarm.length, 2);
+  // namegate: sent at NOW, addressed once before and (in another case) once after
+  const spawn = { session_id: 's1', name_autofilled: true, name_effective: 'auto-1', at: new Date(NOW).toISOString() };
+  const run = (sendTo) => only(savingEventsExtra({ scan: { sessions: new Map(), extra: { ...mergeExtra([estState({ sendTo })]), startupUnits: 0.1 } }, telemetry: { spawns: [spawn] } }), 'namegate').length;
+  assert.equal(run([[NOW - 60000, 'auto-1']]), 0); // before the spawn: an older worker of that name
+  assert.equal(run([[NOW - 60000, 'auto-1'], [NOW + 60000, 'auto-1']]), 1);
+  assert.equal(run([[NOW + 60000, 'auto-2']]), 0);
 });

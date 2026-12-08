@@ -42,8 +42,7 @@ test('keep_warm: a ping-bridged gap whose next real turn read cache saves rebuil
   assert.equal(rows.length, 1);
   assert.equal(rows[0].sid, 's1');
   assert.equal(rows[0].project, 'projA');
-  const ctx = 190500 + 800 + 2;
-  const rebuild = (ctx * 3.8 * 1.5) / 1e6;
+  const rebuild = (190500 * 3.8 * 1.5) / 1e6; // the cached prefix the ping kept (cache_creation and input are paid either way)
   const pingU = 2 * 1.5 * (2 * 2 + 5 * 10 + 190500 * 0.2) / 1e6;
   assert.ok(Math.abs(rows[0].saving - (rebuild - pingU)) < 1e-9, `${rows[0].saving} vs ${rebuild - pingU}`);
   assert.ok(rows[0].saving > 0.9 && rows[0].saving < 1.2, 'about 1.1 units at a 190K opus context');
@@ -121,12 +120,12 @@ test('coordinator_gate: wake-up units come from turn-start calls; falls back to 
   assert.deepEqual(savingEventsExtra({ scan: scanOf([st]), telemetry: { coordinatorMessages: [] } }), []);
 });
 
-test('pr_wait: (polls - 1) x mean poll-call units, fallback 0.077 per call, start rows ignored', () => {
+test('pr_wait: (cycles - 1) x mean poll-call units, fallback 0.077 per call, start rows ignored', () => {
   const tel = { prWait: [
     { event: 'start', at: iso(T), session_id: 's1' },
-    { event: 'end', at: iso(T), session_id: 's1', polls: 11, outcome: 'passed' },
-    { event: 'end', at: iso(T), session_id: 's1', polls: 1, outcome: 'passed' },
-    { event: 'end', at: `${iso(T)}`, polls: 3, outcome: 'failed' },
+    { event: 'end', at: iso(T), session_id: 's1', polls: 33, cycles: 11, outcome: 'passed' },
+    { event: 'end', at: iso(T), session_id: 's1', polls: 3, cycles: 1, outcome: 'passed' },
+    { event: 'end', at: `${iso(T)}`, polls: 9, cycles: 3, outcome: 'failed' },
   ] };
   const fb = only(savingEventsExtra({ scan: scanOf([]), telemetry: tel }), 'pr_wait');
   assert.equal(fb.length, 2);
