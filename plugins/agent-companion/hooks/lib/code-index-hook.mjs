@@ -84,6 +84,15 @@ export function kickCli(args, { cwd } = {}) {
   } catch { return false; }
 }
 
+/** A branch landed (pr-wait merged, git-brief landed): drop its non-main views. code_store gates it; never throws. */
+export function kickLanded(branch) {
+  try {
+    const b = String(branch || '').trim();
+    if (!b || b.startsWith('-') || !gateOn('code_store')) return false;
+    return kickCli(['sweep', '--landed', b]);
+  } catch { return false; }
+}
+
 const safe = (s) => String(s).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 64);
 
 /**

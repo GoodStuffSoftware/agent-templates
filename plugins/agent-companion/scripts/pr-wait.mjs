@@ -310,7 +310,7 @@ function countsText(t, noun = 'checks') {
 
 // ---------------------------------------------------------------- PR mode
 
-const PR_FIELDS = 'number,state,mergedAt,mergeStateStatus,url,headRefOid';
+const PR_FIELDS = 'number,state,mergedAt,mergeStateStatus,url,headRefOid,headRefName';
 
 // owner/repo for the API calls: --repo, else the one in the PR's own URL, else
 // gh's placeholders (the repository gh finds from the current directory).
@@ -327,6 +327,15 @@ async function checksOfCommit(repo, sha, backoff) {
   const runs = await ghJson(['api', `repos/${repo}/commits/${sha}/check-runs?per_page=100`, '--paginate', '--jq', '.check_runs[]'], backoff, true);
   const statuses = await ghJson(['api', `repos/${repo}/commits/${sha}/status?per_page=100`, '--paginate', '--jq', '.statuses[]'], backoff, true);
   return [...runs, ...statuses].map(classifyCheck);
+}
+
+// A merged PR: ask the code index to drop that branch's views (code_store on). Detached, silent, never changes the answer.
+async function kickLanded(branch) {
+  try {
+    if (!branch) return;
+    const m = await import('../hooks/lib/code-index-hook.mjs');
+    m.kickLanded(branch);
+  } catch { /* the kick is never allowed to change the answer */ }
 }
 
 async function waitPr(opts) {
@@ -369,6 +378,7 @@ async function waitPr(opts) {
     last = { num, t, state, at };
 
     if (state === 'MERGED' || pr.mergedAt) {
+      await kickLanded(pr.headRefName);
       finish(0, 'merged', [`PR ${num} MERGED${at} | ${countsText(t)} | ${elapsed()}`, ...detailLines('FAIL', t.failed)]);
     }
     if (state === 'CLOSED') {
