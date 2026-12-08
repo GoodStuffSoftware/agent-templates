@@ -72,14 +72,17 @@ never held out. The registry gains three fields so each feature can state a metr
 2. **E2, `holdout.outcome` = `{ counter, unitsPer }`.** A holdout compares a per-session counter between the held-out and
    control arms. `unitsPer` converts the difference into units, reported as a share of usage. The status rule is
    unchanged (30 treated sessions, 90% interval). Counters: `git_state_calls`, `noop_wakes`, `post_compact_rereads`,
-   `memory_file_reads`, `dialog_queue_minutes`, `review_fix`, `redo_followons`.
+   `memory_file_reads`, `dialog_queue_minutes`, `review_fix`, `redo_followons`, `corrections` (used by `struggle_detector`
+   and `knowledge_capture`). A counter whose `unitsPer` is a placeholder (`struggle_detector`, `knowledge_capture`,
+   `question_dialog`) carries `placeholder: true`: its outcome is `report_only` and its status falls back to the usage
+   driver. Counters are window-filtered by line timestamp.
 3. **`proposed`** = `deprecate` or `merge:<id>`. Report-only: the ledger prints it and changes nothing. Removing or
    merging a feature needs the maintainer.
 4. **Reclassifications.** Safety (never held out): `artifact_watch`, `ladder_check`, `resource_gate`, `routine_pins`,
    `self_update`, and a new `window_check` split out of `status_checks`. Infrastructure (no prompt text, excluded from the
    deprecation rule): `daily_ops`, `memory_vault`. `telemetry` stays infrastructure.
-5. **Holdout defaults.** `holdout_rate` rises from 0.05 to 0.10, so a session has at least one of 17 features off about
-   83% of the time (58% at 0.05, which would double the time to a result). `holdout_features` lists every feature that
+5. **Holdout defaults.** `holdout_rate` rises from 0.05 to 0.10, so a session has at least one of 12 features off about
+   72% of the time (46% at 0.05, which would double the time to a result). `holdout_features` lists every feature that
    declares a holdout. The rate is a shipped default and is logged in the decision register.
 6. **Estimators and telemetry.** New estimators and the rows that feed them are listed per feature in
    [TOKEN-SAVINGS.md](../../plugins/agent-companion/docs/TOKEN-SAVINGS.md); row formats are in

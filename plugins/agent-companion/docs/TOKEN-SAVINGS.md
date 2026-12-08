@@ -77,7 +77,7 @@ Everything in context is re-read on each turn, so a token kept out saves many ti
 | Subagent ceiling: `subagent_ceiling_tokens` | The older nudge. | 0 (off) | already off | Lead handoffs saved nothing against compaction (2026-10-09). | Not measured |
 | Auto-compact window: `api_auto_compact_window` and the harness `autoCompactWindow` | Workers compact at about 217K tokens with a 250000 window. | 250000 | Set a different window | A 183000 trial raised compactions 15x (26 to 407 a week) with no saving and was reverted. | Cache advisor (`cache-advisor.mjs`) |
 | Main compact floor: `main_compact_floor_tokens` | Lets the main session compact later (needs function hooks). | 0 (off) | already off | Was 367000 from 2026-10-06 to 2026-11-17, then switched off. Proposed: deprecate (off since then; the CLI window covers it). | Feature ledger |
-| Session checkpoint: `checkpoint`, `checkpoint_auto_precompact`, `checkpoint_compact_min_tokens` (140000) | Saves durable state before compaction and re-injects it after. See [CHECKPOINT.md](CHECKPOINT.md). | on | `checkpoint` false | Metric: holdout, files re-read within 20 turns after a compaction (restore rows in `checkpoint.jsonl`). | Feature ledger |
+| Session checkpoint: `checkpoint`, `checkpoint_auto_precompact`, `checkpoint_compact_min_tokens` (140000) | Saves durable state before compaction and re-injects it after. See [CHECKPOINT.md](CHECKPOINT.md). | on | `checkpoint` false | Metric: holdout, files re-read within 20 turns after a compaction (counted from transcripts; `checkpoint.jsonl` holds save rows only). | Feature ledger |
 | Cache advisor: `cache_advisor_max_ms` | Reports whether the 1-hour cache pays for itself. | report only | n/a | Global 1-hour cache: -0.46% and -0.85% of API cost (break-even); workers stay on 5 minutes. | `cache-ttl.mjs` and the cache advisor |
 
 ## 6. Other features with a metric from 0.35.0
@@ -86,9 +86,9 @@ Features that have no row above, or that moved class. Same metric names as the l
 
 | Feature | Class | Metric |
 |---|---|---|
-| Plan allowance: `plan_allowance` | token | Holdout on the allowance notice: overrun past the BUDGET line per worker (`allowance.jsonl`). The meter itself is telemetry. |
+| Plan allowance: `plan_allowance` | token | No holdout. Benefit: workers whose `final_pct` stayed at or under 100 (overrun is `final_pct > 100`; rows in `allowance.jsonl`, see TELEMETRY.md). The meter itself is telemetry. |
 | Project tier: `project_tier` | token | Estimator: low-risk writer spawns that skipped a reviewer times a review's cost. Guardrail: high-risk landings without review must be 0. |
-| Session signals: `session_signals` (absorbs scout surface) | token | Holdout: operator corrections per session (`session-signals.jsonl`). |
+| Session signals: `session_signals` (absorbs scout surface) | token | No holdout; the corrections counter is a report-only placeholder (`session-signals.jsonl`, see TELEMETRY.md). |
 | Artifact watch, self-update, routine pins, window check | safety | Benefit: incidents caught (`artifact-watch.jsonl`, `self-update.jsonl`, `routine-pin` denials, `status-checks.jsonl`). Never held out. |
 | Status checks | token | `window_check` split out as safety; `chip_check` and `publish_check` proposed for deprecation. |
 | MCP failure notice | token | Proposed: merge into standing guidance. |

@@ -90,7 +90,7 @@ you expected to run reports `SKIP`, find out why before concluding anything.
 - **memory-index-ceiling** — Claude Code's native memory loader only reads the
   first 200 lines or 25KB of `MEMORY.md`, whichever hits first. The CLI now
   warns natively when an index is over that size, so this check only mirrors
-  the same limits (WARN at or over either one) and names the worst offender;
+  the same limits (WARN over either one) and names the worst offender;
   reachability (memory-index) is the audit's real memory check. Read-only; not
   fixable — trimming an index is a judgement call, not a mechanical repair.
 - **memory-store-forks** — the memory directory is keyed by an encoding of the

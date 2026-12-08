@@ -777,7 +777,7 @@ const routingDoc = {
 // the first 25KB of MEMORY.md, whichever it hits first, and the CLI now warns
 // about an oversized index natively. This check only mirrors those limits so
 // an audit report shows the same numbers; the audit's real memory check is
-// reachability (memory-index). WARN when an index is at or over a limit.
+// reachability (memory-index). WARN when an index is over a limit.
 const MEMORY_CEILING_FAIL_BYTES = 25600; // 25 KiB, the CLI load limit
 const MEMORY_CEILING_FAIL_LINES = 200;
 

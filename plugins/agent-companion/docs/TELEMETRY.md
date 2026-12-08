@@ -965,7 +965,7 @@ Written by `scripts/daily-checkup.mjs` (the scout starts it in the background; s
 
 ### New in 0.35.0: rows that give a feature a metric
 
-These files exist so the feature ledger can count a saving, a benefit or a holdout outcome for features that had none (ADR 0010, addendum 2026-12-07). Each row has `v` and `at` like the files above. Nothing here stores a command, a path or file text; paths are hashed. Which feature reads which file is in the registry (`benefit.source`), not here.
+These files exist so the feature ledger can count a saving, a benefit or a holdout outcome for features that had none (ADR 0010, addendum 2026-12-07). Each row has `v` and `at` like the files above. Nothing here stores a command, a path or file text; every stored path is hashed (12 hex characters of a SHA-256). Which feature reads which file is in the registry (`benefit.source`), not here.
 
 #### `read-cap.jsonl` — a Read cut to the cap
 
@@ -992,28 +992,30 @@ Written by `scripts/api-review.mjs`, one row per review, beside the `source: api
 | `usd` | number | cost in dollars (reported beside the saving, not netted) |
 | `in_tok`, `out_tok` | number | input and output tokens |
 | `risk` | string | the RISK tier of the change |
-| `plan_equiv_units` | number | median plan units of a review of the same tier, from the transcript scan: what the plan did not pay |
+| `plan_equiv_units` | null | always null when written; the ledger fills the plan-equivalent units from the transcript scan |
 
 #### `allowance.jsonl` — the plan allowance line and where the worker ended
 
-Written where `allowance/<agent_id>.meter.json` is updated (`hooks/plan-meter-sample.mjs`).
+Written by `allowanceWatch` in `hooks/lib/plan-allowance.mjs` (called from `hooks/subagent-context.mjs`) on a mark crossing and at each 10-point step, and by `allowanceFinal` (called from `hooks/runaway-check.mjs` at SubagentStop), whose final row meters the worker's last turn.
 
 | field | type | meaning |
 |---|---|---|
 | `session_id`, `agent_id` | string | the worker |
 | `allowance_pct` | number | the share of the weekly limit its BUDGET line allowed |
-| `notice_80`, `notice_100` | boolean | whether the 80% and 100% notices were shown |
-| `final_pct` | number | share used when the row was written |
+| `notice_80`, `notice_100` | boolean \| null | whether the 80% and 100% notices were shown; `notice_80` is null when `allowance_notice_pct` is 100 or more (not applicable) |
+| `final_pct` | number | percent of the worker's own allowance used when the row was written |
 
-Overrun is `max(0, final_pct - allowance_pct)`; the holdout compares it between arms.
+Overrun is `final_pct > 100`. `plan_allowance` has no holdout.
 
 #### `ladder-check.jsonl` — the ladder check
 
-Written by `hooks/ladder-check.mjs` at session start, one row per check.
+Written by `hooks/ladder-check.mjs` at session start. A problem row is written only when its `kind` or `problem` differs from that project's last row; a `none` row is always written and ends the run.
 
 | field | type | meaning |
 |---|---|---|
 | `session_id` | string | the session |
+| `project` | string | 12 hex characters of the project path hash |
+| `problem` | string | 12 hex characters of a hash of the problem found |
 | `kind` | `missing` \| `broken` \| `stale-copy` \| `none` | what was found; `none` means the ladder was fine |
 | `told` | boolean | whether a notice went to the lead |
 
@@ -1026,10 +1028,11 @@ Written by `hooks/self-update.mjs` at session start.
 | field | type | meaning |
 |---|---|---|
 | `session_id` | string | the session |
+| `project` | string | `path:` plus 12 hex characters of the project path hash |
 | `running` | string | the plugin version this session loaded |
 | `installed` | string | the newest installed version |
 | `shown` | boolean | whether the stale-copy notice was shown |
-| `recovered` | boolean | set on the same project's next session start when `running` equals `installed` |
+| `recovered` | boolean | true when a `shown: true` stale row comes before the project's last row where `running` equals `installed`; the lookback survives a resume row |
 
 #### `artifact-watch.jsonl` — follow-up rows
 
@@ -1044,34 +1047,27 @@ Written by `hooks/self-update.mjs` at session start.
 
 A row with `connected: true` counts as a failed watch caught and repaired.
 
-#### `checkpoint.jsonl` — restore rows
+#### `checkpoint.jsonl` — no restore rows
 
-`hooks/checkpoint-trigger.mjs` writes a row on the SessionStart path after compaction, beside the save rows.
+Restore rows were dropped before release (nothing read them, and the marker was an absolute path). Only the save rows written by `scripts/checkpoint.mjs` remain. The holdout counter `post_compact_rereads` is counted from transcripts, not from this file.
 
-| field | type | meaning |
-|---|---|---|
-| `session_id` | string | the session |
-| `marker` | string | the checkpoint marker restored |
-| `injected_chars` | number | characters of the restore text injected |
-| `files` | number | files the restored checkpoint listed |
+#### `status-checks.jsonl` — the window check
 
-The holdout counter `post_compact_rereads` is counted from transcripts, not from this file.
-
-#### `status-checks.jsonl` — the session-start checks
-
-Written by `hooks/window-check.mjs`, one row per check run.
+Written by `hooks/window-check.mjs`, a PreToolUse check on Write and Edit. A row is written only when a note is shown or a finding is resolved, not on every run.
 
 | field | type | meaning |
 |---|---|---|
 | `session_id` | string | the session |
-| `check` | string | `window_check`, `chip_check` or `publish_check` |
+| `check` | string | `window` |
 | `path_hash` | string | hash of the file the check looked at |
 | `shown` | boolean | whether a note was shown |
-| `resolved` | boolean | set when a later edit to the same file fixed the finding (for `window_check`, a `windowsHide` fix) |
+| `resolved` | boolean | set when a later Write or Edit of the same file leaves the whole file with a `child_process` call and no unhidden spawn (an Edit also needs an unhidden spawn before it) |
 
-#### `session-signals.jsonl` — the session-start catch-up line
+`resolved` can under-count: an Edit whose `old_string` is not found, or a Write that removes `child_process`, does not resolve. A Write or Edit of a file that was never flagged reads no state.
 
-Written by `hooks/session-delta.mjs`.
+#### `session-signals.jsonl` — the catch-up line
+
+Written by `hooks/session-delta.mjs` on UserPromptSubmit. `session_signals` has no holdout.
 
 | field | type | meaning |
 |---|---|---|
@@ -1082,7 +1078,7 @@ Written by `hooks/session-delta.mjs`.
 
 #### Changes to existing files
 
-- `resource-gate.jsonl`: a `queued` row carries `wait_ms`, how long the command waited for another heavy run to release the slot. Above 0 means a run was serialized; that count is the gate's benefit.
+- `resource-gate.jsonl` is unchanged. The gate's benefit is not read from it: the ledger reads the resource queue's `grants.jsonl` and counts only grants that were actually blocked (`limiting` non-empty and the total of `waitedBy` at least 1000 ms). `grants.jsonl` keeps 20 rotated generations of 512 KB each (about 40 days; it kept one before), so a 28-day window is covered; rotation is in `scripts/lib/resource-rules.mjs` (`appendRotatingJsonl`, `keep`). See docs/resource-queue.md.
 - `denials.jsonl`: a new `guard` value, `routine-pin` (written by `hooks/cloud-routine-pin.mjs`): a routine create or update with no model pin was denied.
 
 ## Spawn nesting depth — NOT logged, and why
