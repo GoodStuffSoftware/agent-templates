@@ -2087,7 +2087,7 @@ test('0.31.84 CLI: dismiss and verdict commands exit 0 on success and 2 with the
   assert.equal(cli('verdict', '--real', '--false', '--cause', 'x').status, 2);
   const v = cli('verdict', '--real', '--cause', 'it was a real regression after all');
   assert.equal(v.status, 0, v.stderr); assert.match(v.stdout, /real/);
-  assert.match(cli('status').stdout, /verdict REAL \(it was a real regression after all\) by lead/);
+  assert.match(cli('status', '--full').stdout, /verdict REAL \(it was a real regression after all\) by lead/);
   assert.match(cli('nonsense').stderr, /dismiss --cause designed\|miscount --reason .* verdict --real\|--false --cause/);
 });
 

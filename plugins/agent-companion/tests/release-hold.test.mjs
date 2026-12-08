@@ -776,7 +776,7 @@ test('inert hold file: a hand-written record (with or without scope) is no hold 
 
 test('inert hold file: status shows the ignored line, and clear removes the record without announcing a lift', () => withFx(() => {
   putHold({ at: '2026-03-01T12:00:00.000Z', reason: 'weekly usage 2%/h' }); ageHold();
-  const r = spawnSync(process.execPath, [join(PLUGIN_ROOT, 'scripts', 'release-watch.mjs'), 'status'], { encoding: 'utf8', env: { ...process.env }, windowsHide: true });
+  const r = spawnSync(process.execPath, [join(PLUGIN_ROOT, 'scripts', 'release-watch.mjs'), 'status', '--full'], { encoding: 'utf8', env: { ...process.env }, windowsHide: true });
   assert.match(r.stdout, /ignored hold file not written by the release-watch check: weekly usage 2%\/h/);
   assert.doesNotMatch(r.stdout, /HOLD since/);
   const c = S.clear({ by: 'operator' });

@@ -176,6 +176,8 @@ export const REGISTRY = [
     benefit: obs('blocked edits in the main checkout') },
   { id: 'release_hold', class: S, options: ['release_watch*', 'catchup_note'], hooks: ['hold-message.mjs'], guards: ['release-hold'], cost: 'inject+deny', saving: null,
     benefit: obs('release or install commands held') },
+  { id: 'release_watch_flags_only', class: T, options: [], hooks: [], guards: [], cost: 'none', saving: null,
+    benefit: obs('characters read per watch check (release-watch status: summary, --flags-only or --json instead of the full text), trending down') },
 
   // --- Telemetry (infrastructure: no prompt text, cost still reported) ------------------------------------------
   { id: 'telemetry', class: T, options: ['telemetry_*', 'hook_timing_telemetry', 'holdout_*'], hooks: ['telemetry-send.mjs', 'settings-journal.mjs', 'interrupt-event.mjs'], guards: [],
