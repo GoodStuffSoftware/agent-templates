@@ -51,13 +51,13 @@ test('the line: exact prefix, command, fallback wording, size, and one telemetry
     const root = repo(fx);
     const line = lineOf(spawnBrief(fx, root, ON));
     assert.ok(line.startsWith('[code-index] '));
-    const cmd = /node "([^"]+\/scripts\/code-index\.mjs)" search "<symbol or words>"/.exec(line);
+    const cmd = /node "([^"]+\/scripts\/code-index\.mjs)" search "<name or words>"/.exec(line);
     assert.ok(cmd, line);
-    assert.match(line, /Before grep/);
-    assert.match(line, /Fall back to grep after an empty or ambiguous result/);
-    assert.match(line, /logs, config and files created this session/);
-    // About 75 tokens at 2.4 chars per token is 180 chars of prose; the script path is extra.
-    assert.ok(line.length - cmd[1].length <= 75 * 2.4 + 60, `line is ${line.length} chars`);
+    assert.match(line, /Search code first/);
+    assert.match(line, /Grep only if empty/);
+    // About 75 tokens at 2.4 chars per token is 180 chars including the script path; the path itself is excluded here
+    // because it depends on where the plugin is installed.
+    assert.ok(line.length - cmd[1].length <= 75 * 2.4, `line is ${line.length} chars`);
     const rows = readJsonl(join(fx.stateDir, 'telemetry', 'code-index.jsonl')).filter((r) => r.action === 'line');
     assert.equal(rows.length, 1);
     assert.equal(rows[0].feature, 'code_index');

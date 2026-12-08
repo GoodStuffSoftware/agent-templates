@@ -10,7 +10,8 @@
 // Everything is off unless code_store is on. The line also needs code_index (so the holdout removes it) and transcript work needs
 // transcript_store. Fails open: any error is exit 0 with no output.
 
-import { dirname, relative, resolve, isAbsolute, sep } from 'node:path';
+import { existsSync, readdirSync } from 'node:fs';
+import { dirname, join, relative, resolve, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readStdin, opt, passthrough, writeAndExit } from './lib/context.mjs';
 import {
@@ -27,6 +28,23 @@ export function sessionLine() {
   const script = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'code-index.mjs').split(sep).join('/');
   return '[code-index] Search code with `node "' + script + '" search <name or words>` first (definitions, text, memory lessons; `--kind transcript` for earlier sessions). '
     + 'Fall back to grep after an empty or ambiguous answer, and for logs, config and files created this session.';
+}
+
+/** Plain folder (no .git at or above it): is a listed repo within two levels below? Bounded scan, dot folders and node_modules skipped. */
+export function listedRepoBelow(cwd) {
+  let seen = 0;
+  const walk = (d, depth) => {
+    let ents = [];
+    try { ents = readdirSync(d, { withFileTypes: true }); } catch { return false; }
+    for (const e of ents) {
+      if (!e.isDirectory() || e.name.startsWith('.') || e.name === 'node_modules' || ++seen > 400) continue;
+      const sub = join(d, e.name);
+      if (existsSync(join(sub, '.git'))) { if (projectListed(sub)) return true; continue; }
+      if (depth < 2 && walk(sub, depth + 1)) return true;
+    }
+    return false;
+  };
+  return !!cwd && walk(String(cwd), 1);
 }
 
 /** SessionStart. Returns the additionalContext text ('' for none). */
@@ -48,7 +66,7 @@ export async function onSessionStart(p, { now = Date.now() } = {}) {
     if (debounce('sweep', 'all', SWEEP_EVERY_MS, now)) kickCli(['sweep']);
     if (ageMs('gc.json', now) > GC_EVERY_MS && debounce('gc', 'all', 6 * 3600 * 1000, now)) kickCli(['gc']);
     if (gateOn('transcript_store') && debounce('ingest-backfill', 'all', SWEEP_EVERY_MS, now)) kickCli(['ingest', '--backfill']);
-    if (root && gateOn('code_index') && projectListed(root)) {
+    if (gateOn('code_index') && (root ? projectListed(root) : listedRepoBelow(p.cwd))) {
       const text = sessionLine();
       logRow('code_index', 'line', p, { where: 'session-start', chars: text.length });
       return text;

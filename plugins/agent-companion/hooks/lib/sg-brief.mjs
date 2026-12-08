@@ -231,8 +231,7 @@ export function readSpawnBrief() {
 const CODE_INDEX_CLI = fileURLToPath(new URL('../../scripts/code-index.mjs', import.meta.url)).split(sep).join('/');
 
 export function codeIndexSpawnLine() {
-  return '\n\n[code-index] Before grep, search code: node "' + CODE_INDEX_CLI + '" search "<symbol or words>" (definitions, text, memory lessons). '
-    + 'Fall back to grep after an empty or ambiguous result, and for logs, config and files created this session.';
+  return '\n\n[code-index] Search code first: node "' + CODE_INDEX_CLI + '" search "<name or words>". Grep only if empty or for logs and new files.';
 }
 
 /** The line to append to this spawn's brief, or '' (off, not a listed project, or any error). Logs one `line` row when it returns text. */

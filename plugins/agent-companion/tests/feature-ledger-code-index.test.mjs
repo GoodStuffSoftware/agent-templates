@@ -146,7 +146,10 @@ test('lesson_recall: counts later edits and failing runs per (session, file) wit
     'code-index.jsonl': [{ ts: at(0), session: 'c1', agent: 'a', feature: 'lesson_recall', action: 'recall', path: hashId(anchoredFile), lessons: 2, chars: 300 },
       { ts: at(0), session: 'c1', agent: 'a', feature: 'lesson_recall', action: 'recall', path: hashId('/repo/none.js'), lessons: 0, chars: 0 }],
     // t1: a failing run right after the third edit (counts), a passing one (not counted); t2: a failure after its second edit
-    'bash-exit.jsonl': [{ at: at(2.5), session_id: 't1', failed: true }, { at: at(2.6), session_id: 't1', failed: false }, { at: at(1.5), session_id: 't2', failed: true }, { at: at(1.5), session_id: 'c1', failed: true }],
+    // H6: only a failing test or build run (a `runner` is recorded) counts; the failed rows without one (t1 at 2.7, c2) are ordinary command failures
+    'bash-exit.jsonl': [{ at: at(2.5), session_id: 't1', failed: true, runner: 'node --test' }, { at: at(2.6), session_id: 't1', failed: false, runner: 'node --test' },
+      { at: at(2.7), session_id: 't1', failed: true }, { at: at(1.5), session_id: 't2', failed: true, runner: 'npm test' },
+      { at: at(1.5), session_id: 'c1', failed: true, runner: 'npm test' }, { at: at(0.5), session_id: 'c2', failed: true }],
   };
   const { scan, telemetry } = await run(sessions, rows);
   const r = lessonRecallReader({ scan: { ...scan, meanMainCall: 2, meanSubCall: 1 }, telemetry, minTreated: 2 });
