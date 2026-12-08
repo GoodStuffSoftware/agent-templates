@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { symlinkSync, rmSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { makeFixture, runHook, readJsonl } from './helpers.mjs';
-import { openCodeDb, internName, closeDb } from '../scripts/lib/code-index/db.mjs';
+import { openCodeDb, internName, closeDb, setMeta, TOKENIZER_VERSION } from '../scripts/lib/code-index/db.mjs';
 import { normPath, hashId } from '../scripts/lib/code-index/repos.mjs';
 import { onSessionStart, onPostEdit, onSessionEnd, sessionLine, listedRepoBelow } from '../hooks/code-store.mjs';
 import { recallFor, formatRecall, editRanges, RECALL_MAX_CHARS } from '../hooks/lesson-recall.mjs';
@@ -82,6 +82,25 @@ test('SessionStart: catch-up, sweep, gc and ingest kicks with the right args, an
     const again = await onSessionStart(start(s));
     assert.match(again, /^\[code-index\] /);
     assert.equal(s.kicksNow().length, 4);
+  } finally { s.cleanup(); }
+});
+
+test('SessionStart: after a store upgrade (tokenizer stale) the sweep kick uses a 10 minute debounce, not 6 h', async () => {
+  const s = setup({ head: NEW_HEAD });
+  try {
+    const t0 = Date.now();
+    await onSessionStart(start(s), { now: t0 }); // the last 0.35 session start left a fresh sweep stamp
+    assert.equal(s.kicksNow().filter((k) => k[0] === 'sweep').length, 1);
+    const db = openCodeDb({ path: join(indexDir(), 'code.db') });
+    try { setMeta(db, 'tokenizer', '0'); } finally { closeDb(db); } // the upgrade ran: every view needs a full pass
+    await onSessionStart(start(s), { now: t0 + 60 * 1000 });
+    assert.equal(s.kicksNow().filter((k) => k[0] === 'sweep').length, 1, 'inside 10 minutes: no new sweep');
+    await onSessionStart(start(s), { now: t0 + 11 * 60 * 1000 });
+    assert.equal(s.kicksNow().filter((k) => k[0] === 'sweep').length, 2, 'after 10 minutes the stale store kicks a sweep, 6 h not needed');
+    const db2 = openCodeDb({ path: join(indexDir(), 'code.db') });
+    try { setMeta(db2, 'tokenizer', String(TOKENIZER_VERSION)); } finally { closeDb(db2); }
+    await onSessionStart(start(s), { now: t0 + 22 * 60 * 1000 });
+    assert.equal(s.kicksNow().filter((k) => k[0] === 'sweep').length, 2, 'a current store is back on the 6 h debounce');
   } finally { s.cleanup(); }
 });
 

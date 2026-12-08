@@ -2,8 +2,9 @@
 // scripts/code-index.mjs, so the hook itself never parses, never runs git, never starts anything else.
 //
 //   SessionStart  catch-up kick when the view's HEAD (read from .git files) differs from the stored head; a sweep kick at most once
-//                 per 6 h; a gc kick when gc.json is over 7 days old; an ingest kick for sessions that ended without a SessionEnd
-//                 (transcript_store); and the one session-start line (code_index on and the repo listed in code_index_projects).
+//                 per 6 h (10 min while a store upgrade has left the token rows stale); a gc kick when gc.json is over 7 days old;
+//                 an ingest kick for sessions that ended without a SessionEnd (transcript_store); and the one session-start line
+//                 (code_index on and the repo listed in code_index_projects).
 //   PostToolUse   Edit, Write, MultiEdit, NotebookEdit: append the path to dirty/<view>.jsonl and kick `catchup` (once per 30 s per view).
 //   SessionEnd    kick `ingest --session <id>` (transcript_store).
 //
@@ -15,10 +16,11 @@ import { dirname, join, relative, resolve, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readStdin, opt, passthrough, writeAndExit } from './lib/context.mjs';
 import {
-  gateOn, findRoot, viewKey, loadRepos, openIndexRo, closeQuiet, kickCli, debounce, ageMs, appendDirty, logRow, editedPath, isMain, projectListed,
+  gateOn, findRoot, viewKey, loadRepos, loadDb, openIndexRo, closeQuiet, kickCli, debounce, ageMs, appendDirty, logRow, editedPath, isMain, projectListed,
 } from './lib/code-index-hook.mjs';
 
 const SWEEP_EVERY_MS = 6 * 3600 * 1000;
+const UPGRADE_SWEEP_EVERY_MS = 10 * 60 * 1000;
 const GC_EVERY_MS = 7 * 86400 * 1000;
 const CATCHUP_EVERY_MS = 30 * 1000;
 const FIRST_BUILD_EVERY_MS = 3600 * 1000;
@@ -63,7 +65,10 @@ export async function onSessionStart(p, { now = Date.now() } = {}) {
       else if (head && row.head !== head && debounce('catchup', await viewKey(root), CATCHUP_EVERY_MS, now)) kickCli(['catchup', '--cwd', root], { cwd: root });
     }
     if (!db) return '';
-    if (debounce('sweep', 'all', SWEEP_EVERY_MS, now)) kickCli(['sweep']);
+    // After a schema upgrade the token rows of every view are stale: sweep (the forced full passes) at the short debounce, not the 6 h one.
+    let tokenizerStale = false;
+    try { const m = await loadDb(); tokenizerStale = Number(m.getMeta(db, 'tokenizer') || 0) < m.TOKENIZER_VERSION; } catch { /* fail open: normal debounce */ }
+    if (debounce('sweep', 'all', tokenizerStale ? UPGRADE_SWEEP_EVERY_MS : SWEEP_EVERY_MS, now)) kickCli(['sweep']);
     if (ageMs('gc.json', now) > GC_EVERY_MS && debounce('gc', 'all', 6 * 3600 * 1000, now)) kickCli(['gc']);
     if (gateOn('transcript_store') && debounce('ingest-backfill', 'all', SWEEP_EVERY_MS, now)) kickCli(['ingest', '--backfill']);
     if (gateOn('code_index') && (root ? projectListed(root) : listedRepoBelow(p.cwd))) {
