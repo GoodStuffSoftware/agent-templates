@@ -1,6 +1,7 @@
 // Outcome counters for the feature ledger (0.35.0 L4). Lines are synthetic, in the shape of real Claude Code transcript lines.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import './isolate.mjs';
 import { OUTCOME_COUNTERS, outcomeCounters, finalizeOutcomes } from '../scripts/lib/feature-ledger-outcomes.mjs';
 import { keptOutUnits } from '../scripts/lib/feature-ledger-lib.mjs';
 

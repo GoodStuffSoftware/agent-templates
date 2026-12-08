@@ -3,10 +3,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
-import { appendGrant, readGrants, grantsFile, GRANTS_KEEP } from '../scripts/lib/resource-rules.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import './helpers.mjs';
+import { appendGrant, readGrants, grantsFile, GRANTS_KEEP } from '../scripts/lib/resource-rules.mjs';
 import { holdoutEstimates, buildLedger, scanTranscripts, collectGrants, priorHistory, writeLedger, LEDGER_VERSION, attributeLines, featureOfText, attribute } from '../scripts/lib/feature-ledger-lib.mjs';
 import { REGISTRY } from '../scripts/lib/feature-registry.mjs';
 

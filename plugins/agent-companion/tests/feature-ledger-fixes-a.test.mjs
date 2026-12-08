@@ -1,6 +1,7 @@
 // 0.35.0 fix round, leg F1a: one test per finding (resource_gate, guardrail, dialog queue, noop wakes, pr_wait, keep_warm, estimator dedupe).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import './isolate.mjs';
 import { BENEFIT_FILTERS, projectTierGuardrail } from '../scripts/lib/feature-ledger-estimators-telemetry.mjs';
 import { outcomeCounters, finalizeOutcomes } from '../scripts/lib/feature-ledger-outcomes.mjs';
 import { mergeExtra, savingEventsExtra, PR_POLL_FALLBACK_UNITS } from '../scripts/lib/feature-ledger-estimators.mjs';
