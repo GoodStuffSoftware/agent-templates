@@ -18,7 +18,7 @@ test.after(() => { try { rmSync(root, { recursive: true, force: true }); } catch
 const put = (rel, body) => { const p = join(root, rel); mkdirSync(join(p, '..'), { recursive: true }); writeFileSync(p, body); };
 put('src/a.js', 'foo bar\nxx fooBar yy\nlast foo');
 put('src/sub/b.js', 'foo\r\nz\r\n');
-put('.hid/h.js', 'foo hid\n');
+put('.hid/h.js', 'hidtok hid\n');
 put('top.js', 'foo top\nuse getUserName(x)\n');
 put('src/names.js', 'const getUserName = 1;\nget_user_name();\nHTTPServer.start();\nlet userNameX = 0;\n');
 put('src/latin.txt', Buffer.from('foo caf\xe9\n', 'latin1'));
@@ -45,7 +45,7 @@ const fakeIndex = {
   has: (rel) => ALL.includes(rel),
 };
 const run = (cmd, o = {}) => runGrepCommand(cmd, { root, cwd: root, index: fakeIndex, platform: 'linux', ...o });
-const text = (r) => r.output.toString('latin1');
+const text = (r) => { if (!r.handled) throw new Error('not handled: ' + r.reason); return r.output.toString('latin1'); };
 
 function realRun(bin, args) {
   const r = spawnSync(bin, args, { cwd: root, windowsHide: true, encoding: 'buffer' });
@@ -115,8 +115,8 @@ test('fixed expected output: rg conventions (no line numbers by default, backsla
   assert.equal(text(run('rg -lw getUserName')), 'src/names.js\ntop.js\n');
   assert.equal(text(run('rg -Sw Foobar src/a.js')), '');
   assert.equal(text(run('rg -Sw foobar src/a.js')), 'xx fooBar yy\n');
-  assert.ok(!text(run('rg -lw foo')).includes('.hid'), 'rg skips hidden directories');
-  assert.ok(text(run('grep -rlw foo')).includes('.hid/h.js'), 'grep does not');
+  assert.ok(!text(run('rg -lw hidtok')).includes('.hid'), 'rg skips hidden directories');
+  assert.ok(text(run('grep -rlw hidtok')).includes('.hid/h.js'), 'grep does not');
 });
 
 test('not handled: refusals that keep the answer exact', () => {
@@ -151,7 +151,7 @@ test('against the real grep: same bytes for the handled cases', { skip: haveGrep
     'grep -rnw foo src/a.js', 'grep -rnw foo src/a.js top.js', 'grep -rnw getUserName src top.js',
     'grep -rnEw "getUserName|HTTPServer" src', 'grep -rniw getusername src top.js', 'grep -rcw foo src/a.js top.js', 'grep -rlw getUserName src',
     'grep -rnw getUserName', 'grep -rnHw foo src/a.js', 'grep -rhw getUserName src', 'grep -rnFw getUserName src',
-    'grep -rn "\\bfoo\\b" src/a.js', 'grep -rn "^last" src/a.js', 'grep -rn "\\bfoo$" src/a.js',
+    'grep -rn "\\bfoo\\b" src/a.js', 'grep -rn "^foo\\b" src/a.js', "grep -rn '\\bfoo$' src/a.js",
   ];
   for (const cmd of cmds) {
     const ours = run(cmd);
