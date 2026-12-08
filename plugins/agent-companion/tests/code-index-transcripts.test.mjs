@@ -1,6 +1,7 @@
 // Transcript index leaf module. Synthetic fixtures only; all state in a temp dir.
 import './helpers.mjs';
 import test from 'node:test';
+import zlib from 'node:zlib';
 import assert from 'node:assert/strict';
 import { mkdtempSync, cpSync, rmSync, appendFileSync, writeFileSync, utimesSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -13,7 +14,19 @@ const T = await import('../scripts/lib/code-index/transcripts.mjs');
 const L1 = await import('../scripts/lib/code-index/db.mjs');
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'code-index-transcripts');
-const skip = !DatabaseSync || !T.zstdAvailable ? 'node:sqlite or zstd unavailable' : false;
+const skip = !DatabaseSync ? 'node:sqlite unavailable' : false; // the codec falls back to gzip, so zstd is not required
+
+test('codec: shared with db.mjs, gzip rows decode, a bare legacy zstd frame still decodes', () => {
+  assert.equal(T.compressText, L1.compressText);
+  const s = 'héllo transcript '.repeat(20);
+  assert.equal(T.decompressText(T.compressText(s)), s);
+  assert.equal(T.decompressText(Buffer.concat([Buffer.from([2]), zlib.gzipSync(Buffer.from(s))])), s); // what a node without zstd writes
+  if (L1.zstdAvailable()) {
+    const legacy = zlib.zstdCompressSync(Buffer.from(s));
+    assert.deepEqual([...legacy.subarray(0, 4)], [0x28, 0xb5, 0x2f, 0xfd]);
+    assert.equal(T.decompressText(legacy), s);
+  }
+});
 
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'ci-transcripts-'));

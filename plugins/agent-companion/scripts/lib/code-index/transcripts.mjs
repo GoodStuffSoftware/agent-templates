@@ -14,15 +14,14 @@
 import { openSync, readSync, closeSync, fstatSync, statSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import zlib from 'node:zlib';
+import { compressText as dbCompressText, decompressText as dbDecompressText, zstdAvailable as dbZstdAvailable } from './db.mjs';
+import { splitIdentifier } from './tokens.mjs';
 
 export const ENTRY_TEXT_CAP = 64 * 1024;
 export const CUT_MARKER = '\n[... cut at 64 KB ...]';
 const HEAD_BYTES = 256 * 1024;
 const TAIL_BYTES = 256 * 1024;
 const READ_CHUNK = 4 * 1024 * 1024;
-const ZSTD_LEVEL = 9;
-
-export const zstdAvailable = typeof zlib.zstdCompressSync === 'function' && typeof zlib.zstdDecompressSync === 'function';
 
 export function transcriptsDdl(schema = '') {
   const p = schema ? `${schema}.` : '';
@@ -56,15 +55,17 @@ const pre = (opts) => (opts && opts.schema ? `${opts.schema}.` : '');
 
 // ---------- text helpers ----------
 
-export function compressText(text) {
-  if (!zstdAvailable) throw new Error('node:zlib zstd is not available in this Node');
-  return zlib.zstdCompressSync(Buffer.from(String(text), 'utf8'), {
-    params: { [zlib.constants.ZSTD_c_compressionLevel]: ZSTD_LEVEL },
-  });
-}
+// One codec for both stores (db.mjs): zstd when node:zlib has it, else gzip, one tag byte says which. A row written
+// before the tag existed is a bare zstd frame (magic 28 B5 2F FD); it still decodes.
+export const compressText = dbCompressText;
 
 export function decompressText(blob) {
-  return zlib.zstdDecompressSync(Buffer.from(blob)).toString('utf8');
+  const b = Buffer.from(blob);
+  if (b.length >= 4 && b[0] === 0x28 && b[1] === 0xb5 && b[2] === 0x2f && b[3] === 0xfd) {
+    if (!dbZstdAvailable()) throw new Error('zstd data but node:zlib has no zstd');
+    return zlib.zstdDecompressSync(b).toString('utf8');
+  }
+  return dbDecompressText(b);
 }
 
 export function stripSystemReminders(text) {
@@ -80,19 +81,8 @@ export function capText(text) {
 
 // Identifier pre-split for FTS: appends, for each identifier-like word (snake, camel, kebab,
 // digits), its whole lowercased form without separators and its parts, so "get user name"
-// finds getUserName. Same rule as the code index tokens (plan 1.3); kept local so this leaf
-// has no dependency on tokens.mjs.
-export function splitIdentifier(word) {
-  const parts = word
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-    .replace(/([A-Za-z])([0-9])/g, '$1 $2')
-    .replace(/([0-9])([A-Za-z])/g, '$1 $2')
-    .split(/[^A-Za-z0-9]+/)
-    .filter(Boolean)
-    .map((s) => s.toLowerCase());
-  return parts;
-}
+// finds getUserName. The split is the code index's own (tokens.mjs), so both stores agree.
+export { splitIdentifier };
 
 export function ftsText(text) {
   const extra = [];
