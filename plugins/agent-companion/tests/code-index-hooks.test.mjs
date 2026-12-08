@@ -67,7 +67,7 @@ test('SessionStart: catch-up, sweep, gc and ingest kicks with the right args, an
     const text = await onSessionStart(start(s), { now: Date.now() });
     assert.match(text, /^\[code-index\] /);
     assert.ok(text.length < 400);
-    assert.deepEqual(s.kicksNow(), [['catchup', '--cwd', s.root], ['sweep'], ['gc'], ['ingest', '--pending']]);
+    assert.deepEqual(s.kicksNow(), [['catchup', '--cwd', s.root], ['sweep'], ['gc'], ['ingest', '--backfill']]);
     const line = teleRows(s).find((r) => r.action === 'line');
     assert.equal(line.feature, 'code_index');
     assert.equal(line.where, 'session-start');
@@ -85,7 +85,7 @@ test('SessionStart: no catch-up when HEAD matches; gc waits for a 7 day old gc.j
   try {
     writeFileSync(join(indexDir(), 'gc.json'), '{}');
     await onSessionStart(start(s));
-    assert.deepEqual(s.kicksNow(), [['sweep'], ['ingest', '--pending']]);
+    assert.deepEqual(s.kicksNow(), [['sweep'], ['ingest', '--backfill']]);
   } finally { s.cleanup(); }
 });
 

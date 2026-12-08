@@ -57,7 +57,7 @@ export async function onSessionStart(p, { now = Date.now() } = {}) {
     }
     if (debounce('sweep', 'all', SWEEP_EVERY_MS, now)) kickCli(['sweep']);
     if (ageMs('gc.json', now) > GC_EVERY_MS && debounce('gc', 'all', 6 * 3600 * 1000, now)) kickCli(['gc']);
-    if (gateOn('transcript_store') && debounce('ingest-pending', 'all', SWEEP_EVERY_MS, now)) kickCli(['ingest', '--pending']);
+    if (gateOn('transcript_store') && debounce('ingest-backfill', 'all', SWEEP_EVERY_MS, now)) kickCli(['ingest', '--backfill']);
     if (root && gateOn('code_index') && await projectListed(root)) {
       const text = sessionLine();
       logRow('code_index', 'line', p, { where: 'session-start', chars: text.length });
