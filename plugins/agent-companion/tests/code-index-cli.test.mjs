@@ -272,7 +272,12 @@ T('byte-identical files: one content row, one file row per path, and a handled g
   const fallbacks = () => logRows().filter((r) => r.action === 'fallback-exec').length;
   const before = fallbacks();
   const mine = cli(['grep', '-rnw', 'twinFn', 'dup', '--orig', b64(cmd)], { cwd: dups, raw: true });
-  assert.equal(mine.stdout.toString('latin1'), real.stdout.toString('latin1'));
+  // Real grep -r lists files in directory order (filesystem-dependent: hash order on ext4); the index prints path-sorted.
+  // So compare the same lines, then check the index's own order is sorted.
+  const sortedLines = (buf) => buf.toString('latin1').split('\n').filter(Boolean).sort();
+  assert.deepEqual(sortedLines(mine.stdout), sortedLines(real.stdout));
+  const mineLines = mine.stdout.toString('latin1').split('\n').filter(Boolean);
+  assert.deepEqual(mineLines, [...mineLines].sort());
   assert.equal(mine.status, real.status);
   assert.equal(real.stdout.toString().trim().split('\n').length, 4);
   assert.equal(fallbacks(), before, 'the index answered: no fallback-exec row');

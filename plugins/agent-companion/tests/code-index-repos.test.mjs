@@ -38,7 +38,9 @@ test('originKey and repoKey: owner/name, folder fallback, collision suffix', () 
 test('hashId is stable, short and hides the raw path', () => {
   const h = repos.hashId(root);
   assert.match(h, /^[0-9a-f]{16}$/);
-  assert.equal(h, repos.hashId(root.replace(/\//g, '\\')));
+  assert.equal(h, repos.hashId(root));
+  // A Windows path is the same with either separator; on POSIX a backslash is an ordinary file-name character, so only win32 folds it.
+  if (process.platform === 'win32') assert.equal(h, repos.hashId(root.replace(/\//g, '\\')));
   assert.ok(!h.includes('ci-repos'));
 });
 
