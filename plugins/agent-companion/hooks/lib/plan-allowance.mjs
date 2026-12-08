@@ -283,7 +283,7 @@ export function allowanceNote(p, { transcript, sig = null, noticePct = 80 } = {}
 // state/allowance/<agent_id>.meter.json: a byte offset per transcript, the units of the finished requests and the one request
 // still being written (a request is written as several adjacent lines; later lines raise its usage). A call reads only the bytes
 // added since the last one. The spawned agents are found through parentAgentId in their meta files, each read once
-// (a directory whose mtime did not change is not listed again). Once the last notice has gone, a call reads the state file and nothing else.
+// (a directory whose mtime did not change is not listed again). Once the last notice has gone, the meter keeps running for telemetry, at most once per ALL_FIRED_GAP_MS, and again at SubagentStop (allowanceFinal).
 // At noticePct% of the allowance and again at 100% (noticePct 0 = none) it returns ONE notice, once per threshold per agent
 // (an exclusive-create claim, so parallel tool calls of one agent cannot send it twice). Never denies, never throws.
 const METER_CHUNK = 8 * 1024 * 1024;
@@ -387,8 +387,23 @@ export function allowanceNoticeText(mark, pct) {
     + 'a subagent by SendMessage to "main", then keep going. Nothing stops you.';
 }
 
+// Telemetry (telemetry/allowance.jsonl): one row on each notice mark crossed, one each time the reading passes another
+// SAMPLE_STEP_PCT percentage points of the allowance, and one when the worker stops (allowanceFinal), so the last row of a
+// worker is its last reading. After both notices have gone the meter keeps running, at most once per ALL_FIRED_GAP_MS.
+const SAMPLE_STEP_PCT = 10;
+const ALL_FIRED_GAP_MS = 10_000;
+
 // The notice text for this tool call of the agent, or null. See above.
 export function allowanceWatch(p, { noticePct = 80 } = {}) {
+  return meterAgent(p, { noticePct, final: false });
+}
+
+// SubagentStop: meter the worker's last turn (after its last tool call) and write its final row. Never sends a notice.
+export function allowanceFinal(p, { noticePct = 80 } = {}) {
+  meterAgent(p, { noticePct, final: true });
+}
+
+function meterAgent(p, { noticePct, final }) {
   try {
     if (!(noticePct > 0) || !p || !p.agent_id) return null;
     const id = p.agent_id;
@@ -399,7 +414,8 @@ export function allowanceWatch(p, { noticePct = 80 } = {}) {
     let st = null;
     try { st = JSON.parse(readFileSync(meterFile(id), 'utf8')); } catch { /* first look */ }
     if (!st || st.v !== 1 || !st.own) st = { v: 1, own: freshMeter(), kids: {}, skip: [], dirMtime: 0, fired: [] };
-    if (marks.every((m) => st.fired.includes(m))) return null; // all sent: this call costs one small read
+    // Both notices gone: keep reading (final_pct is where the worker ended), but not on every call.
+    if (!final && marks.every((m) => st.fired.includes(m)) && Date.now() - (st.at || 0) < ALL_FIRED_GAP_MS) return null;
     const deadline = Date.now() + METER_BUDGET_MS;
     let dirty = meterAdvance(st.own, rec.transcript, deadline);
     dirty = meterKids(st, rec.transcript, id, deadline) || dirty;
@@ -408,23 +424,31 @@ export function allowanceWatch(p, { noticePct = 80 } = {}) {
     const meters = [st.own, ...Object.values(st.kids)];
     const units = meters.reduce((a, m) => a + m.units + (m.open ? requestUnits(m.open.usage, m.open.model) : 0), 0);
     const used = (units / currentRate().value / rec.pct) * 100; // percent of the allowance
-    const crossed = marks.filter((m) => used >= m && !st.fired.includes(m));
+    const crossed = final ? [] : marks.filter((m) => used >= m && !st.fired.includes(m)); // the last turn is metered, never told
     const sent = crossed.filter((m) => claimOnce(`allowance-notice-${id}-${m}`));
     for (const m of crossed) st.fired.push(m); // a mark another call of this agent claimed first is done too
-    const moved = crossed.length > 0 || st.lastPct !== used; // the meter file also changes for bookkeeping; a telemetry row only when the reading moved
-    st.lastPct = used;
-    if (dirty || crossed.length) {
+    const bucket = Math.floor(used / SAMPLE_STEP_PCT);
+    const sample = bucket > (st.bucket || 0);
+    if (sample) st.bucket = bucket;
+    st.at = Date.now();
+    if (dirty || crossed.length || sample) {
       try {
         mkdirSync(allowDir(), { recursive: true });
         const tmp = `${meterFile(id)}.${process.pid}.tmp`;
         writeFileSync(tmp, JSON.stringify(st));
         renameSync(tmp, meterFile(id));
       } catch { /* best effort: the next call reads again */ }
-      // 0.35.0: one telemetry/allowance.jsonl row per meter update; final_pct is the latest reading.
-      try {
-        if (moved) appendLog('allowance.jsonl', { at: new Date().toISOString(), session_id: String(p.session_id ?? ''), agent_id: String(id), allowance_pct: rec.pct, notice_80: st.fired.includes(80), notice_100: st.fired.includes(100), final_pct: used });
-      } catch { /* telemetry never changes the notice */ }
     }
+    // 0.35.0: telemetry/allowance.jsonl rows on mark crossings, every SAMPLE_STEP_PCT points, and at the stop; final_pct is the latest reading.
+    // notice_80 is the first notice (allowance_notice_pct); null when that is 100 or more, because there is no separate first notice then.
+    try {
+      if (crossed.length || sample || final) {
+        appendLog('allowance.jsonl', {
+          at: new Date().toISOString(), session_id: String(p.session_id ?? ''), agent_id: String(id), allowance_pct: rec.pct,
+          notice_80: noticePct >= 100 ? null : st.fired.includes(noticePct), notice_100: st.fired.includes(100), final_pct: used,
+        });
+      }
+    } catch { /* telemetry never changes the notice */ }
     return sent.length ? allowanceNoticeText(Math.max(...sent), rec.pct) : null;
   } catch {
     return null;

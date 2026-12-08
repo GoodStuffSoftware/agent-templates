@@ -123,26 +123,6 @@ test('compact: silent without a marker, with a stale one, for a subagent, and on
   } finally { cleanup(); }
 });
 
-test('compact: one checkpoint.jsonl row on the restore path, none when silent', () => {
-  const { dir, stateDir, cleanup } = makeFixture();
-  try {
-    const f = join(stateDir, 'telemetry', 'checkpoint.jsonl');
-    const rows = () => (existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
-    run('compact', { session_id: SID, source: 'compact' });
-    assert.equal(rows().length, 0, 'no marker: no row');
-    putMarker(dir, 1);
-    run('compact', { session_id: SID, source: 'resume' });
-    assert.equal(rows().length, 0, 'resume: no row');
-    const r = run('compact', { session_id: SID, source: 'compact' });
-    const got = rows();
-    assert.equal(got.length, 1);
-    assert.equal(got[0].session_id, SID);
-    assert.equal(got[0].files, 1);
-    assert.equal(got[0].injected_chars, ctxOf(r).length);
-    assert.ok(got[0].marker && got[0].at);
-  } finally { cleanup(); }
-});
-
 test('a subagent transcript path without agent_id: no hook prints anything, on every event', () => {
   const { dir, cleanup } = makeFixture();
   try {

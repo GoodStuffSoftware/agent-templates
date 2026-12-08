@@ -56,7 +56,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import {
-  readStdin, opt, passthrough, sessionIsSubagent, stateFile, readJson, writeJson, tailRecords, noteProcessLoad, appendLog, telemetryDir,
+  readStdin, opt, passthrough, sessionIsSubagent, stateFile, readJson, writeJson, tailRecords, noteProcessLoad, appendLog, telemetryDir, pathKey,
 } from './lib/context.mjs';
 
 // Overridable only for tests (the plugin's verification suite needs to point
@@ -278,13 +278,20 @@ function noteSelfUpdate(p, sessionId, cwd, running, entries, rec, shown) {
     const runningVersion = process.env.AGENT_COMPANION_GLOBAL_HOOK ? rec.loadedVersion : (running && running.version);
     const entry = entries.get(selfName);
     if (!runningVersion || !entry || !entry.version) return;
-    const project = normalizePath(cwd);
+    // The row carries a short hash of the folder (path:<12 hex>), never the path itself.
+    const project = pathKey(cwd);
     const same = runningVersion === entry.version;
     let recovered = false;
-    if (same) {
+    if (same && project) {
       const prev = tailRecords(join(telemetryDir(), 'self-update.jsonl'), { bytes: 262144, filter: (l) => l.includes('"project"') });
-      const last = prev.filter((r) => r && r.project === project).pop();
-      recovered = Boolean(last && last.shown === true && last.running !== last.installed);
+      // Look back through this project's rows, newest first, to the last row that ran the installed version: a stale
+      // row where the notice was shown, anywhere in that stretch (a resume shows no notice and must not hide it), counts.
+      const mine = prev.filter((r) => r && r.project === project);
+      for (let i = mine.length - 1; i >= 0; i--) {
+        const r = mine[i];
+        if (r.running === r.installed) break;
+        if (r.shown === true) { recovered = true; break; }
+      }
     }
     appendLog('self-update.jsonl', {
       at: new Date().toISOString(), session_id: sessionId, project, running: runningVersion, installed: entry.version, shown: Boolean(shown), recovered,
