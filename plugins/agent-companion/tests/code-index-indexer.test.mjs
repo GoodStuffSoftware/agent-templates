@@ -460,3 +460,25 @@ test('item 1 (blocker): byte-identical files in one view, in one batch and acros
     assert.equal(count(db2, 'SELECT count(*) AS n FROM content'), 130);
   } finally { closeDb(db2); }
 });
+
+test('gc: after the contentless FTS deletes, later plain run() calls on the connection still work (lastInsertRowid beyond 2^53)', { skip }, async () => {
+  const repo = makeRepo('gc-big', { 'keep.js': 'function keepOne() {}\n' });
+  const wt = join(root, 'gc-big-wt');
+  git(repo, 'worktree', 'add', '-q', '-b', 'gcfeat', wt);
+  for (let i = 0; i < 40; i++) put(wt, `w${i}.js`, `function wt${i}(a, b) {}\nwt${i}(1);\nfunction extra${i}() {}\n`);
+  git(wt, 'add', '-A'); git(wt, 'commit', '-q', '-m', 'wt files');
+  const db = openCodeDb({ path: join(root, 'gc-big.db') });
+  try {
+    await reindexView(db, repo, { parser: fakeParser });
+    const rw = await reindexView(db, wt, { parser: fakeParser });
+    assert.equal(rw.ok, true, JSON.stringify(rw));
+    db.prepare('DELETE FROM view WHERE view_id = ?').run(rw.viewId);
+    const n = gcOrphanContent(db);
+    assert.equal(n, 40, 'the worktree-only content rows are removed');
+    assert.equal(count(db, "SELECT count(*) AS n FROM symbol_fts WHERE symbol_fts MATCH 'wt1'"), 0);
+    // Plain statements after the gc must not throw on the stale last-insert rowid.
+    assert.doesNotThrow(() => db.prepare("UPDATE meta SET value = value WHERE key = 'schema'").run());
+    assert.doesNotThrow(() => setMeta(db, 'after_gc', '1'));
+    assert.equal(getMeta(db, 'after_gc'), '1');
+  } finally { closeDb(db); }
+});

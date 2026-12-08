@@ -124,16 +124,29 @@ function readText(root, rel) {
   try { return readFileSync(`${root}/${rel}`, 'utf8'); } catch { return null; }
 }
 
-/** Remove a content row's symbols, xrefs and their FTS rows (contentless delete needs a BigInt-reading statement). */
-function clearContentRows(db, contentId) {
-  const del = db.prepare('DELETE FROM symbol_fts WHERE rowid = ?');
+/**
+ * Delete rows of a contentless FTS5 table by rowid. FTS5 writes its shadow tables, which leaves the connection's
+ * last-insert rowid beyond 2^53; node:sqlite reads it after EVERY run() and throws "Value is too large" for any statement
+ * not in BigInt mode, until an ordinary INSERT replaces it. So the delete statement reads BigInts, and a one-row insert
+ * into a temp table puts a small rowid back, so later plain run() calls on this connection keep working.
+ */
+function ftsDelete(db, table, ids) {
+  const del = db.prepare(`DELETE FROM ${table} WHERE rowid = ?`);
   del.setReadBigInts(true);
-  for (const s of db.prepare('SELECT symbol_id FROM symbol WHERE content_id = ?').all(contentId)) del.run(s.symbol_id);
+  let any = false;
+  for (const id of ids) { del.run(id); any = true; }
+  if (any) {
+    db.exec('CREATE TEMP TABLE IF NOT EXISTS _rowid_reset(x)');
+    db.prepare('INSERT OR REPLACE INTO _rowid_reset(rowid, x) VALUES (1, 1)').run();
+  }
+}
+
+/** Remove a content row's symbols, xrefs and their FTS rows. */
+function clearContentRows(db, contentId) {
+  ftsDelete(db, 'symbol_fts', db.prepare('SELECT symbol_id FROM symbol WHERE content_id = ?').all(contentId).map((s) => s.symbol_id));
   db.prepare('DELETE FROM symbol WHERE content_id = ?').run(contentId);
   db.prepare('DELETE FROM xref WHERE content_id = ?').run(contentId);
-  const dc = db.prepare('DELETE FROM content_fts WHERE rowid = ?');
-  dc.setReadBigInts(true);
-  dc.run(contentId);
+  ftsDelete(db, 'content_fts', [contentId]);
 }
 
 const isRetryRow = (row, retry) => !!(retry && row && (row.parse === 'idents-only' || row.parse === 'error') && row.lang);
@@ -286,15 +299,11 @@ const _retokDone = new WeakMap(); // db -> content ids whose token rows were reb
 
 /** Replace a content row's token rows (and its symbols' FTS text) from the file text; symbols, xrefs and parse info stay. */
 function rewriteTokens(db, contentId, text) {
-  const dc = db.prepare('DELETE FROM content_fts WHERE rowid = ?');
-  dc.setReadBigInts(true);
-  dc.run(contentId);
+  ftsDelete(db, 'content_fts', [contentId]);
   db.prepare('INSERT INTO content_fts(rowid, idents) VALUES (?, ?)').run(contentId, tokenString(text));
-  const del = db.prepare('DELETE FROM symbol_fts WHERE rowid = ?');
-  del.setReadBigInts(true);
   const ins = db.prepare('INSERT INTO symbol_fts(rowid, name, qual, sig) VALUES (?,?,?,?)');
   for (const s of db.prepare('SELECT s.symbol_id, n.name, s.qual, s.sig FROM symbol s JOIN name n ON n.name_id = s.name_id WHERE s.content_id = ?').all(contentId)) {
-    del.run(s.symbol_id);
+    ftsDelete(db, 'symbol_fts', [s.symbol_id]);
     ins.run(s.symbol_id, symbolFtsText(s.name), symbolFtsText(s.qual), s.sig ? tokenString(s.sig) : '');
   }
 }

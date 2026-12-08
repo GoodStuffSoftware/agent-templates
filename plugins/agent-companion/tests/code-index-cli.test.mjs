@@ -212,6 +212,25 @@ T('freshen: a HEAD move inside the 60 s sweep interval is still caught up at onc
   assert.match(s.stdout.split('\n')[0], /fresh$/);
 });
 
+T('a commit that changes no indexed file: one catch-up advances view.head, the next grep does no catch-up and search is fresh', async () => {
+  assert.match(cli(['catchup', '--cwd', repo]).stdout, /catchup: demo@main/);
+  const headOf = async () => (await sql("SELECT head FROM view WHERE path LIKE '%/demo'"))[0].head;
+  const before = await headOf();
+  gitIn(['commit', '-q', '--allow-empty', '-m', 'no file changes']);
+  const after = gitIn(['rev-parse', 'HEAD']).stdout.trim();
+  assert.notEqual(after, before);
+  const stale = cli(['search', 'fetchUserRecord', '--kind', 'def']); // freshen runs a sweep on the head move
+  assert.match(stale.stdout.split('\n')[0], /fresh$/, stale.stdout + stale.stderr);
+  assert.equal(await headOf(), after, 'view.head advanced without any file change');
+  // A head that still differed from view.head would bypass the 60 s sweep interval and re-sweep (swept_at would move).
+  const sweptAt = async () => (await sql("SELECT swept_at FROM view WHERE path LIKE '%/demo'"))[0].swept_at;
+  const s0 = await sweptAt();
+  const again = cli(['search', 'fetchUserRecord', '--kind', 'def']);
+  assert.match(again.stdout.split('\n')[0], /fresh$/);
+  assert.equal(await headOf(), after);
+  assert.equal(await sweptAt(), s0, 'no further catch-up sweep ran');
+});
+
 // ---- 0.36.0 wrap-up: identical files, the view write lock, telemetry fields, sweep --landed, ingest ----
 // Extra temp repos live under tmp/extra, indexed into the same temp state; these tests come last so the counts above hold.
 
@@ -325,8 +344,9 @@ T('sweep --landed: drops the worktree views of a branch and its orphan content, 
   try { busy = cli(['sweep', '--landed', 'feat/landed-e2e'], { cwd: base }); } finally { rmSync(lockFile(), { force: true }); }
   assert.match(busy.stdout, /error: .*being written/, busy.stdout + busy.stderr);
   assert.equal((await views()).length, 2, 'nothing dropped while the lock was held');
-  // a branch no view has: nothing dropped
-  assert.match(cli(['sweep', '--landed', 'feat/not-a-branch'], { cwd: base }).stdout, /sweep: dropped 0 view\(s\) of feat\/not-a-branch; 0 orphan content row\(s\) removed/);
+  // a branch no view has: no view dropped (it still collects orphans earlier tests in this file left in the shared store)
+  assert.match(cli(['sweep', '--landed', 'feat/not-a-branch'], { cwd: base }).stdout, /sweep: dropped 0 view\(s\) of feat\/not-a-branch; \d+ orphan content row\(s\) removed/);
+  assert.equal((await views()).length, 2, 'no view dropped for an unknown branch');
   // the real thing
   const s = cli(['sweep', '--landed', 'feat/landed-e2e'], { cwd: base });
   assert.match(s.stdout, /sweep: dropped 1 view\(s\) of feat\/landed-e2e; 1 orphan content row\(s\) removed/, s.stdout + s.stderr);

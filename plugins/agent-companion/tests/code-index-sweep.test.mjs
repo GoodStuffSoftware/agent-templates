@@ -135,6 +135,26 @@ test('HEAD moved: the diff names the changed files; an unreachable old head asks
   } finally { closeDb(db); }
 });
 
+test('a HEAD move that changes no indexed file records the new head: one sweep advances view.head, the next sees no head move', { skip }, async () => {
+  const dir = makeRepo();
+  const db = openCodeDb();
+  try {
+    const v = indexView(db, dir);
+    const head0 = db.prepare('SELECT head FROM view WHERE view_id = ?').get(v).head;
+    git(dir, 'commit', '-q', '--allow-empty', '-m', 'no file changes');
+    const head1 = git(dir, 'rev-parse', 'HEAD');
+    assert.notEqual(head1, head0);
+    const rec = recorder();
+    const r1 = await sweepViews(db, { ...rec, viewId: v, mode: 'quick', now: Date.now() });
+    assert.equal(r1.views[0].status, 'unchanged');
+    assert.equal(r1.views[0].headMoved, true);
+    assert.equal(rec.calls.length, 0, 'nothing to reindex');
+    assert.equal(db.prepare('SELECT head FROM view WHERE view_id = ?').get(v).head, head1, 'the new head is recorded');
+    const r2 = await sweepViews(db, { ...rec, viewId: v, mode: 'quick', now: Date.now() });
+    assert.equal(r2.views[0].headMoved, false, 'the next pass sees no head move');
+  } finally { closeDb(db); }
+});
+
 test('a worktree view is swept on its own; a removed view is reported missing; minIntervalMs skips', { skip }, async () => {
   const dir = makeRepo();
   const wt = join(root, `wt${n++}`);

@@ -183,6 +183,11 @@ export async function sweepView(db, view, opts = {}) {
     withWriteLock(db, () => transaction(db, () => {
       setMeta(db, metaKey(view.view_id), JSON.stringify(newSnap));
       db.prepare('UPDATE view SET swept_at = ? WHERE view_id = ?').run(now, view.view_id);
+      // HEAD moved but no indexed file differs: no reindex callback runs, so record the new head here (else view.head never
+      // advances, every grep re-sweeps and search keeps saying stale(head moved)).
+      if (res.status === 'unchanged' && res.headMoved && fresh.head) {
+        db.prepare('UPDATE view SET head = ?, synced_at = ? WHERE view_id = ?').run(fresh.head, now, view.view_id);
+      }
     }), { kind: 'sweep' });
   }
   return res;
