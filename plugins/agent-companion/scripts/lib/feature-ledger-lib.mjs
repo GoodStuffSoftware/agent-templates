@@ -140,9 +140,10 @@ export const TEXT_FEATURE = [
   [/\[agent-companion: knowledge check\]|brief gets a knowledge check clause/, 'knowledge_check'],
   [/\[agent-companion\] One-wait rule for workers|\[agent-companion\] Refused: a second sleep, poll or watch loop/, 'worker_wait'],
   [/\[code-graph\] /, 'code_graph'],
+  [/\[oss-watch\]/, 'oss_watch'],
   [/^\s*Shared resources:|Heavy command \(|machine-wide resource queue/, 'resource_gate'],
 ];
-export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'namegate', 'redo_alert', 'knowledge_check', 'worker_wait', 'code_graph', 'resource_gate']);
+export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'namegate', 'redo_alert', 'knowledge_check', 'worker_wait', 'code_graph', 'oss_watch', 'resource_gate']);
 // Spawn-prompt clauses the spawn guard appends, each costed to the feature that owns it (writer: the handoff and staging
 // sentences; worktree: the main-checkout guard's marker; commands: the queue-wrapped project commands).
 export const SUFFIX_MARKS = [
@@ -723,7 +724,7 @@ export const TELEMETRY_FILES = [
   ['coordinatorMessages', 'coordinator-messages.jsonl'], ['prWait', 'pr-wait.jsonl'], ['spawns', 'spawns.jsonl'], ['apiReviews', 'api-reviews.jsonl'],
   ['readCap', 'read-cap.jsonl'], ['reviewVerdicts', 'review-verdicts.jsonl'], ['allowance', 'allowance.jsonl'], ['ladderCheck', 'ladder-check.jsonl'],
   ['selfUpdate', 'self-update.jsonl'], ['artifactWatch', 'artifact-watch.jsonl'], ['checkpoint', 'checkpoint.jsonl'], ['statusChecks', 'status-checks.jsonl'],
-  ['sessionSignals', 'session-signals.jsonl'],
+  ['sessionSignals', 'session-signals.jsonl'], ['ossWatch', 'oss-watch.jsonl'],
 ];
 
 // The resource queue's grants.jsonl (epoch-ms `ts`, `waitedMs`) read as telemetry rows: `at` ISO, `_t` ms, plus `event: 'queued'` and `wait_ms`

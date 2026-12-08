@@ -321,6 +321,7 @@ Not a summary, not a confirmation. Silence is the success case. (A STEP 2.7 find
 | `alias_resolution_below_version_floor` | the running Claude Code is below the version the table's model alias facts assume, so an alias such as `opus` may resolve to an older model than the table says. Report both versions (dispatch routing-review) |
 | `attended_env_missing` | sessions made delegation-guard-counted calls and none saw `CLAUDE_CODE_SESSION_ATTENDED`, so the `attended` scope can no longer exempt headless workers. Report it (dispatch harness-surface-diff) |
 | `compact_window_drift` | the cache advisor's recommended auto-compact window moved. Report from/to and the percentage; the operator re-runs the advisor to confirm (dispatch manual-check) |
+| `oss_watch` | npm library flags: a new minor or major release, deprecation or repository move of a watched library, or a new package fitting our feature areas (at most 5 lines plus "N more"). Quote the lines; the operator decides with `scripts/oss-watch.mjs ack <pkg> adopt\|evaluate\|ignore`. Never install a package |
 | `main_ci_red` | CI on the default branch of a watched repo is red. Report repo and workflow names (dispatch manual-check) |
 | `model_benchmark_suggested` | advisory only: another signal made a benchmark of the routing table worth considering. Quote it; this scout never runs a benchmark itself |
 | `new_model_in_lineup` | a model alias or tier is new in `config/model-tiers.json` since the last run. Report the names (dispatch routing-review) |

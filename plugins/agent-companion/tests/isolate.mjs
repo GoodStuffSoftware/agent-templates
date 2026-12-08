@@ -147,6 +147,8 @@ delete process.env.AGENT_COMPANION_VAULT_DIR;
 // the network. A test of the watch points AGENT_COMPANION_RELEASE_WATCH_URL at a local
 // server and clears this.
 process.env.AGENT_COMPANION_RELEASE_WATCH_NO_NET = '1';
+// The scout's npm library watch GETs registry.npmjs.org; no test may reach it (the watch's own tests stub fetch).
+process.env.AGENT_COMPANION_OSS_WATCH_NO_NET = '1';
 // The scout and the main-session SessionStart hook start the daily checkup as a detached
 // background process; no test may start one by accident. The test of the launch itself
 // clears this and passes its own spawn function or state dir.

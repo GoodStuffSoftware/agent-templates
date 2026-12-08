@@ -1,0 +1,41 @@
+{
+  "_label": "Maintainer's defaults for the scout's npm library watch (scripts/lib/oss-watch.mjs). Your own <state root>/config/oss-watch.json merges over this: watchlist and queries are added to these lists, thresholds override key by key.",
+  "watchlist": [
+    "web-tree-sitter",
+    "tree-sitter-javascript",
+    "tree-sitter-typescript",
+    "tree-sitter-python",
+    "tree-sitter-cpp",
+    "tree-sitter-c-sharp",
+    "tree-sitter-go",
+    "tree-sitter-rust",
+    "tree-sitter-java",
+    "@vscode/tree-sitter-wasm",
+    "@sourcegraph/scip-typescript",
+    "@colbymchenry/codegraph",
+    "sdl-mcp",
+    "codebase-memory-mcp",
+    "@zilliz/claude-context-mcp",
+    "@zilliz/claude-context-core",
+    "ccusage"
+  ],
+  "queries": [
+    "keywords:code-index",
+    "keywords:mcp keywords:code-search",
+    "keywords:token-optimization",
+    "keywords:prompt-caching",
+    "keywords:claude-code keywords:hooks",
+    "keywords:agent-memory"
+  ],
+  "thresholds": {
+    "minWeeklyDownloads": 50,
+    "maxWeeklyDownloads": 1000000,
+    "maxAgeDays": 180,
+    "minQueryMatch": 0.75,
+    "searchSize": 20,
+    "maxNewPerRun": 3,
+    "firstRunMaxNew": 5,
+    "maxFlagLines": 5,
+    "excludeScopes": ["@modelcontextprotocol", "@codemirror", "@types"]
+  }
+}

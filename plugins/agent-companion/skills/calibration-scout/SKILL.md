@@ -68,6 +68,7 @@ Only for signals that fired:
 | `harness_version_unreadable` | report to the operator; do not guess |
 | `teammates_probe_suggested` | the installed Claude Code changed: **suggest** `node "$AC/scripts/teammates-probe.mjs"` in one report line; never run a live teammate test yourself. The binary's team strings are a hint only |
 | `teammates_available` | report to the operator: desktop teammates appeared on this build (evidence: a team config listing a teammate). Say that team-era workers cost 0.110 plan units per call against 0.056 now, so a teammate is not a saving by itself |
+| `oss_watch` | npm library flags (new minor or major release, deprecation or repository move of a watched library, or a new package that fits our feature areas), at most 5 lines plus "N more". Quote the lines in the report; the operator decides with `node "$AC/scripts/oss-watch.mjs" ack <pkg> adopt\|evaluate\|ignore`. Never install or run a package yourself |
 | `main_ci_red` | report to the operator (repo, workflow, red-since, run URL) — suggestion only, never re-run or fix the workflow yourself |
 | `harness_version_changed`, `lineup_drift`, `model_retirement_approaching`, or any change to `config/model-tiers.json` | **suggest** the routing eval suite (below) in the report; never run it yourself |
 
