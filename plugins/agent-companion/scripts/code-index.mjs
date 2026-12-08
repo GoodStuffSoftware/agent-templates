@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { opt, appendLog, claudeDir } from '../hooks/lib/context.mjs';
 import { isMain } from './lib/is-main.mjs';
 import { parseSince, readLogRows, nearestRank } from './lib/stats-helpers.mjs';
-import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, getMeta } from './lib/code-index/db.mjs';
+import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, getMeta, TOKENIZER_VERSION } from './lib/code-index/db.mjs';
 import { openSearchDb, search, formatSearch, outline, formatOutline } from './lib/code-index/search.mjs';
 import { reindexPaths, reindexView, checkAnchors, gcOrphanContent } from './lib/code-index/indexer.mjs';
 import { sweepViews } from './lib/code-index/sweep.mjs';
@@ -217,8 +217,12 @@ async function cmdGrep(argv) {
     if (fr.partial) return execOriginal(orig, cwd, 'index partial');
     const db = openSearchDb({ transcripts: false });
     let r;
-    try { r = runGrepCommand(orig, { root: fr.view.path, cwd, index: dbIndex(db, fr.view.view_id), extra: [] }); } finally { closeDb(db); }
-    if (!r || !r.handled) return execOriginal(orig, cwd, `not handled: ${r?.reason || 'unknown'}`.slice(0, 120));
+    try {
+      // A store tokenized by an older tokenizer lacks token forms the lookup relies on: its candidate lists can miss real matches.
+      if (Number(getMeta(db, 'tokenizer') || 0) < TOKENIZER_VERSION) r = { handled: false, reason: 'index built by an older tokenizer', code: 'tokenizer-old' };
+      else r = runGrepCommand(orig, { root: fr.view.path, cwd, index: dbIndex(db, fr.view.view_id), extra: [] });
+    } finally { closeDb(db); }
+    if (!r || !r.handled) return execOriginal(orig, cwd, r?.code ? `pass:${r.code}` : `not handled: ${r?.reason || 'unknown'}`.slice(0, 120));
     if (r.output?.length) writeSync(1, r.output);
     row('query', { kind: 'grep', scope: 'here', hits: r.matches.length, empty: !r.matches.length, out_chars: r.output ? r.output.length : 0, ms: Date.now() - t0, source: 'rewrite' });
     return r.exitCode;

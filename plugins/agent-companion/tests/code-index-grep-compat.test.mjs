@@ -24,6 +24,10 @@ put('src/names.js', 'const getUserName = 1;\nget_user_name();\nHTTPServer.start(
 put('src/latin.txt', Buffer.from('foo caf\xe9\n', 'latin1'));
 put('src/uni.js', 'foo été\nfoo plain\n');
 put('src/crlf.js', 'ends foo\r\nnext\r\n');
+put('b1/net.txt', 'HTTP 404 Not Found\nnot 4040\n');
+put('b1/dash.js', 'call x-getUser() now\nlet y = getUser$x;\nplain getUser here\nmygetUser nope\n');
+put('b1/attr.html', '<div data-userId="3"></div>\nuserId = 4\nuserIdx = 5\n');
+put('b1/kebab.js', 'a fooBar-baz b\nfooBar-bazz\nxfooBar-baz\n');
 
 function walk(d, out = []) {
   for (const e of readdirSync(join(root, d), { withFileTypes: true })) {
@@ -43,6 +47,16 @@ const fakeIndex = {
     });
   },
   has: (rel) => ALL.includes(rel),
+  // as recorded when indexed: the file's mtime and size now (a test edits a file after this call to make it stale)
+  entries(rel) {
+    const m = new Map();
+    for (const f of ALL) {
+      if (rel !== '' && f !== rel && !f.startsWith(`${rel}/`)) continue;
+      const st = statSync(join(root, f));
+      m.set(f, { mtime_ms: Math.floor(st.mtimeMs), size: st.size });
+    }
+    return m;
+  },
 };
 const run = (cmd, o = {}) => runGrepCommand(cmd, { root, cwd: root, index: fakeIndex, platform: 'linux', ...o });
 const text = (r) => { if (!r.handled) throw new Error('not handled: ' + r.reason); return r.output.toString('latin1'); };
@@ -141,9 +155,64 @@ test('not handled: refusals that keep the answer exact', () => {
 
 test('extra paths are scanned even when the index does not list them', () => {
   put('src/dirty.js', 'getUserName again\n');
-  const r = runGrepCommand('grep -rnw getUserName src', { root, index: { candidates: () => [], has: () => false }, extra: ['src/dirty.js'], platform: 'linux' });
-  assert.equal(text(r), 'src/dirty.js:1:getUserName again\n');
-  rmSync(join(root, 'src/dirty.js'));
+  try {
+    const idx = { candidates: () => [], has: () => false, entries: (rel) => new Map([...fakeIndex.entries(rel)].filter(([p]) => p !== 'src/dirty.js')) };
+    const r = runGrepCommand('grep -rnw getUserName src', { root, index: idx, extra: ['src/dirty.js'], platform: 'linux' });
+    assert.equal(text(r), 'src/dirty.js:1:getUserName again\n');
+  } finally { rmSync(join(root, 'src/dirty.js'), { force: true }); }
+});
+
+test('B1: the token bag finds real -w / \\b matches (404, x-getUser, getUser$x, data-userId, fooBar-baz)', () => {
+  const cases = [
+    ['grep -rnw 404 b1', 'b1/net.txt:1:HTTP 404 Not Found\n'],
+    ['grep -rnw getUser b1', 'b1/dash.js:1:call x-getUser() now\nb1/dash.js:2:let y = getUser$x;\nb1/dash.js:3:plain getUser here\n'],
+    ['grep -rnw userId b1', 'b1/attr.html:1:<div data-userId="3"></div>\nb1/attr.html:2:userId = 4\n'],
+    ['grep -rn "\\bfooBar-baz\\b" b1', 'b1/kebab.js:1:a fooBar-baz b\n'],
+  ];
+  for (const [cmd, want] of cases) {
+    assert.equal(text(run(cmd)), want, cmd);
+    if (haveGrep) {
+      const real = realRun('grep', tokenizeCommand(cmd).slice(1));
+      assert.equal(want, real.stdout.toString('latin1'), `${cmd} (real grep)`);
+    }
+  }
+  assert.ok(tokenBag('x-getUser() getUser$x data-userId 404').includes('getuser') && tokenBag('HTTP 404').includes('404') && tokenBag('data-userId').includes('userid'));
+});
+
+test('B2: a scope holding files the index lacks falls back, with a distinct code', () => {
+  put('b1/vendor/lib.js', 'getUser vendored\n');
+  try {
+    const r = run('grep -rnw getUser b1');
+    assert.equal(r.handled, false);
+    assert.equal(r.code, 'unindexed-in-scope');
+    assert.equal(run('grep -rnw getUser b1/vendor/lib.js').code, 'unindexed-in-scope', 'unindexed file operand');
+    // rg skips what git ignores: an ignored unindexed directory is fine, one that is not ignored is not
+    assert.equal(run('rg -w getUser b1', { isIgnored: (rel) => rel === 'b1/vendor/' }).handled, true);
+    assert.equal(run('rg -w getUser b1', { isIgnored: () => false }).code, 'unindexed-in-scope');
+    assert.equal(run('rg -w getUser b1', { isIgnored: () => null }).handled, false);
+  } finally { rmSync(join(root, 'b1/vendor'), { recursive: true, force: true }); }
+  assert.equal(run('grep -rnw getUser b1').handled, true, 'back to indexed only');
+  assert.equal(run('grep -rnw getUser b1', { index: { candidates: fakeIndex.candidates, has: fakeIndex.has } }).handled, false, 'an index that cannot list entries cannot be checked');
+});
+
+test('B3: files edited after they were indexed are read again, not trusted', () => {
+  const snap = fakeIndex.entries('');
+  const idx = { candidates: (plan) => fakeIndex.candidates(plan).filter((p) => p !== 'b1/dash.js'), has: fakeIndex.has, entries: () => snap };
+  const f = join(root, 'b1/dash.js');
+  const before = readFileSync(f);
+  try {
+    assert.equal(run('grep -rnw getUser b1', { index: idx }).output.length, 0, 'an unchanged file the candidate list lacks is not read');
+    writeFileSync(f, `${before.toString()}edited getUser line\n`);
+    const out = text(run('grep -rnw getUser b1', { index: idx }));
+    assert.ok(out.includes('b1/dash.js:5:edited getUser line\n'), out);
+  } finally { writeFileSync(f, before); }
+});
+
+test('N1: -i over a file with non-ASCII text falls back; over ASCII text it answers', () => {
+  assert.equal(run('grep -rnwi foo src/uni.js').handled, false);
+  assert.equal(run('grep -rnw plain src/uni.js').handled, true, 'without -i a non-ASCII line elsewhere in the file is not an obstacle');
+  assert.equal(run('grep -rniw plain src/uni.js').handled, false);
+  assert.equal(run('grep -rnwi getUserName src/names.js').handled, true);
 });
 
 test('against the real grep: same bytes for the handled cases', { skip: haveGrep ? false : 'grep not on PATH' }, () => {
@@ -182,7 +251,7 @@ test('dbIndex answers candidates and membership from code.db', { skip: sqliteAva
     const v = db.prepare("SELECT view_id FROM view WHERE path = '/x'").get().view_id;
     for (const [i, rel] of ['src/names.js', 'top.js', 'src/a.js'].entries()) {
       db.prepare("INSERT INTO content(content_id, oid, size, parse, indexed_at) VALUES(?, ?, 1, 'ok', 1)").run(i + 1, `oid${i}`);
-      db.prepare('INSERT INTO view_file(view_id, path, content_id, mtime_ms, size) VALUES(?, ?, ?, 1, 1)').run(v, rel, i + 1);
+      db.prepare('INSERT INTO view_file(view_id, path, content_id, mtime_ms, size) VALUES(?, ?, ?, ?, ?)').run(v, rel, i + 1, Math.floor(statSync(join(root, rel)).mtimeMs), statSync(join(root, rel)).size);
       db.prepare('INSERT INTO content_fts(rowid, idents) VALUES(?, ?)').run(i + 1, tokenBag(readFileSync(join(root, rel), 'latin1')).join(' '));
     }
     const idx = dbIndex(db, v);
@@ -191,7 +260,9 @@ test('dbIndex answers candidates and membership from code.db', { skip: sqliteAva
     assert.deepEqual(idx.candidates({ mode: 'all', tokens: ['getusername', 'httpserver'] }), ['src/names.js']);
     assert.equal(idx.has('top.js'), true);
     assert.equal(idx.has('nope.js'), false);
-    assert.equal(text(runGrepCommand('grep -rnw HTTPServer src', { root, index: idx, platform: 'linux' })), 'src/names.js:3:HTTPServer.start();\n');
+    assert.deepEqual([...idx.entries('src').keys()].sort(), ['src/a.js', 'src/names.js']);
+    assert.deepEqual([...idx.entries('').keys()].sort(), ['src/a.js', 'src/names.js', 'top.js']);
+    assert.equal(text(runGrepCommand('grep -nw HTTPServer src/names.js', { root, index: idx, platform: 'linux' })), '3:HTTPServer.start();\n');
   } finally { closeDb(db); }
 });
 

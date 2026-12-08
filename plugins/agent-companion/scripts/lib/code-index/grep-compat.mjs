@@ -46,7 +46,11 @@ const MAX_SCAN_FILES = 500;
 const MAX_SCAN_BYTES = 2 * 1024 * 1024;
 
 const no = (reason) => ({ ok: false, reason });
-const notHandled = (reason) => ({ handled: false, reason });
+const notHandled = (reason, code) => (code ? { handled: false, reason, code } : { handled: false, reason });
+// A file the walk met that the index does not hold (node_modules, dist, ignored, oversize, .git for grep, a new file): the answer
+// would be wrong or unproven, so the rewrite steps aside. code 'unindexed-in-scope' shows the rate in telemetry (pass:unindexed-in-scope).
+const UNINDEXED = 'a file in scope is not in the index';
+const UNINDEXED_CODE = 'unindexed-in-scope';
 
 // ---------- command line ----------
 
@@ -339,7 +343,7 @@ function verifyScopes(scopes, { root, index, extra, tool, spawnIgnore }) {
   let ignoreCalls = 0;
   const judge = (rel, known) => {
     const e = known.get(rel);
-    if (!e) return extraSet.has(rel) ? '' : 'a file in scope is not in the index';
+    if (!e) return extraSet.has(rel) ? '' : UNINDEXED;
     let st;
     try { st = lstatSync(join(root, rel)); } catch { return ''; } // vanished since: nothing to print for it
     if (!st.isFile()) return 'an indexed file is no longer a regular file';
@@ -443,7 +447,7 @@ export function answerGrep(parsed, opts = {}) {
       if (tool === 'grep' && !parsed.recursive) return notHandled('directory without -r');
       scopes.push({ text: op, isDir: true, rel });
     } else if (st.isFile()) {
-      if (!index.has(rel) && !extra.includes(rel)) return notHandled('file operand not indexed');
+      if (!index.has(rel) && !extra.includes(rel)) return notHandled('file operand not indexed', UNINDEXED_CODE);
       scopes.push({ text: op, isDir: false, rel });
     } else return notHandled('operand is not a file');
   }
@@ -467,7 +471,7 @@ export function answerGrep(parsed, opts = {}) {
 
   // The index is only evidence for files it holds as they were indexed: look at the disk under every scope.
   const check = verifyScopes(scopes, { root, index, extra, tool, spawnIgnore: opts.isIgnored });
-  if (check.why) return notHandled(check.why);
+  if (check.why) return notHandled(check.why, check.why === UNINDEXED ? UNINDEXED_CODE : undefined);
 
   // candidates
   const cands = new Set([...index.candidates(plan), ...extra, ...check.changed]);

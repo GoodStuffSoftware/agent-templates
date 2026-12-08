@@ -23,7 +23,8 @@ const require = createRequire(import.meta.url);
 
 export const SCHEMA_VERSION = 1;
 export const TRANSCRIPTS_SCHEMA_VERSION = 1;
-export const TOKENIZER_VERSION = 1;
+// 2: the token bag also holds every [A-Za-z0-9_]+ run's whole form (grep -w and word boundaries see x-getUser, getUser$x, 404). A store made with 1 misses those.
+export const TOKENIZER_VERSION = 2;
 
 let _sqlite;
 function loadSqlite() {
