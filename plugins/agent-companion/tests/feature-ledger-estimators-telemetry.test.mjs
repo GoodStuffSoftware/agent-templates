@@ -99,7 +99,7 @@ test('project_tier: with no verdict rows the units fall back to scan.meanSubFile
 });
 
 test('BENEFIT_FILTERS has exactly the six keys', () => {
-  assert.deepEqual(Object.keys(BENEFIT_FILTERS).sort(), ['artifact_watch_repaired', 'ladder_caught', 'resource_gate_serialized', 'routine_pin_denied', 'self_update_recovered', 'window_check_resolved']);
+  assert.deepEqual(Object.keys(BENEFIT_FILTERS).sort(), ['artifact_watch_repaired', 'ladder_caught', 'oss_watch_adopted', 'resource_gate_serialized', 'routine_pin_denied', 'self_update_recovered', 'window_check_resolved']);
   for (const f of Object.values(BENEFIT_FILTERS)) assert.equal(typeof f, 'function');
 });
 

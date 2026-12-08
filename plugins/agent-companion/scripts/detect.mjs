@@ -35,6 +35,7 @@ import {
 import { projectAgentDrift, driftCounts } from './lib/agent-drift.mjs';
 import { churnVerdict, churnFreshness } from './lib/session-churn.mjs';
 import { runReleaseWatch } from './lib/release-watch.mjs';
+import { runOssWatch, flagReport, logEvents } from './lib/oss-watch.mjs';
 import { launchCheckup } from './lib/daily-checkup.mjs';
 import { launchLedger, candidateSignal } from './lib/ledger-weekly.mjs';
 import { longRuns } from './long-runs.mjs';
@@ -357,6 +358,23 @@ if (opt('release_watch', true) && !suppressedKinds.has('cli_release_available'))
     });
     if (rw.signal) sig('cli_release_available', rw.signal.detail, 'none');
   } catch { /* release watch is advisory: never block the scout */ }
+}
+
+// --- 1e2. npm library watch --------------------------------------------------
+// New minor or major releases, deprecations and repository moves of the libraries we depend on or evaluated, plus
+// packages we have not seen that fit our feature areas (scripts/lib/oss-watch.mjs). GETs to registry.npmjs.org only,
+// at most once per 24 hours, silent offline. One signal with at most 5 flag lines and an "N more" line; nothing is
+// injected into a session (hooks/scout-surface.mjs hides the kind). Tests: AGENT_COMPANION_OSS_WATCH_NO_NET=1
+// forbids the request (the suite sets it).
+if (opt('oss_watch', true) && !suppressedKinds.has('oss_watch') && !process.env.AGENT_COMPANION_OSS_WATCH_NO_NET) {
+  try {
+    const ow = await runOssWatch({ nowMs: nowDate().getTime() });
+    if (ow.events.length) {
+      const rep = flagReport(ow.events);
+      logEvents(ow.events, rep.shown);
+      sig('oss_watch', rep.text, 'none');
+    }
+  } catch { /* the library watch is advisory: never block the scout */ }
 }
 
 // --- 1f. Daily checkup ---------------------------------------------------
