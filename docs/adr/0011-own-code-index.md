@@ -75,39 +75,39 @@ measurable saving or benefit (ADR 0010).
 
 ### Planning decisions
 
-13. **Grammars are fetched, pinned and not vendored.** On first build, grammar tarballs come from registry.npmjs.org, pinned by
+**13. Grammars are fetched, pinned and not vendored.** On first build, grammar tarballs come from registry.npmjs.org, pinned by
     version and sha512 `dist.integrity` in the shipped `config/code-index-grammars.json`. Our own tar reader extracts only
     `*.wasm` and `queries/tags.scm` (no npm, no install scripts), once, under the state root. Only languages present in the
     indexed repos are fetched. Offline or a failed check: that language is indexed by identifiers only and retried next build.
-14. **Symbols come from each grammar's `queries/tags.scm`** (the tree-sitter tags convention: `@definition.*`,
+**14. Symbols come from each grammar's `queries/tags.scm`** (the tree-sitter tags convention: `@definition.*`,
     `@reference.call`, `@name`), with small overrides in `config/code-index-queries/`.
-15. **CLI, not MCP.** `node code-index.mjs search|outline|grep|status|plan|build|catchup|sweep|gc|ingest|purge|anchor|anchors|
+**15. CLI, not MCP.** `node code-index.mjs search|outline|grep|status|plan|build|catchup|sweep|gc|ingest|purge|anchor|anchors|
     stats|migrate`. The Bash rewrite needs a command target anyway; every lookup tool in the plugin is already a CLI that briefs
     name; an MCP server adds a process per session, a deferred tool and a new failure mode. Revisit if CLI p95 exceeds 1 s.
-16. **Rewrites live inside the hook that already owns `updatedInput` for that tool**, never in a new hook: Bash in
+**16. Rewrites live inside the hook that already owns `updatedInput` for that tool**, never in a new hook: Bash in
     `bash-tail.mjs`, Read in `read-cap.mjs`, Grep in `subagent-context.mjs` (which takes ownership; Grep had none). A wiring
     test asserts that no second hook emits `updatedInput` for Bash, Read or Grep.
-17. **Bash rewrite safety.** Only a pattern that decomposes into whole identifier tokens, in a fresh indexed view, not aimed
+**17. Bash rewrite safety.** Only a pattern that decomposes into whole identifier tokens, in a fresh indexed view, not aimed
     at logs, config or freshly written files, is rewritten. The target prints grep-format lines from candidate files (including
     dirty and unknown files), each verified by the original regex; any doubt runs the original command. One rewrite in 20 also
     runs the real grep in the background (shadow); 2 mismatches in 24 h turn rewrites off for that view. PowerShell passes through.
-18. **Read narrowing.** A subagent Read of a long file with no offset or limit, where the file defines a symbol the agent named
+**18. Read narrowing.** A subagent Read of a long file with no offset or limit, where the file defines a symbol the agent named
     in its last 5 searches, is narrowed to that symbol's range plus 3 lines (capped at `read_cap_lines`), behind
     `code_index_read_narrow`.
-19. **Search output** carries a freshness line, a token budget (default 1500), a stateless cursor and `has_more`. When several
+**19. Search output** carries a freshness line, a token budget (default 1500), a stateless cursor and `has_more`. When several
     definitions match equally it prints `ambiguous: N definitions` and up to 5 candidates; it never picks one. An empty result
     says so and names the grep fallback.
-20. **Registry split** (ADR 0010): `code_index` (token feature: search line, brief line, rewrites, narrowing, transcript
+**20. Registry split** (ADR 0010): `code_index` (token feature: search line, brief line, rewrites, narrowing, transcript
     search), `lesson_recall` (token feature: pre-edit recall), `code_store` (infrastructure: the index upkeep and transcript
     copy, never held out). A held-out session keeps maintaining the index.
-21. **Hook rules.** Hooks open SQLite read-only (50 ms busy timeout, fail open), load no WASM, start no process except detached
+**21. Hook rules.** Hooks open SQLite read-only (50 ms busy timeout, fail open), load no WASM, start no process except detached
     hidden kicks (`windowsHide: true`), and add at most 30 ms p95 (asserted in tests, as ADR 0009 did). Parsing never runs in
     a hook. One writer process behind a lock; WAL.
-22. **Derived anchors (from ruling 12).** At each build and catch-up, memory text is scanned for paths that resolve to a file in
+**22. Derived anchors (from ruling 12).** At each build and catch-up, memory text is scanned for paths that resolve to a file in
     an indexed view; each becomes a path-only anchor with origin `derived` in the index's `anchor` table, which gains an
     `origin` column (`frontmatter` | `derived`) in its key. Derived anchors are recomputed, never written back; a frontmatter
     anchor for the same memory and path wins. `code-index.mjs anchors suggest` lists derived anchors read-only.
-23. **State lives outside the plugin folder** (`<state root>/state/code-index/`: `code.db`, `transcripts.db`, `grammars/`,
+**23. State lives outside the plugin folder** (`<state root>/state/code-index/`: `code.db`, `transcripts.db`, `grammars/`,
     `dirty/`, `lock.json`), so it survives plugin updates and is shared by all installed versions.
 
 ## Alternatives considered
@@ -132,9 +132,9 @@ Patterns adopted from open source: the tree-sitter tags convention (`tags.scm`, 
 repo map) for symbol extraction; SQLite FTS5 contentless tables for an index that stores no text; git blob OIDs as content
 keys, so identical files across worktrees cost one row.
 
-Links: zoekt https://github.com/sourcegraph/zoekt; Tantivy https://github.com/quickwit-oss/tantivy;
-SQLite FTS5 https://www.sqlite.org/fts5.html; tree-sitter https://github.com/tree-sitter/tree-sitter;
-aider repo map https://aider.chat/docs/repomap.html.
+Links: zoekt <https://github.com/sourcegraph/zoekt>; Tantivy <https://github.com/quickwit-oss/tantivy>;
+SQLite FTS5 <https://www.sqlite.org/fts5.html>; tree-sitter <https://github.com/tree-sitter/tree-sitter>;
+aider repo map <https://aider.chat/docs/repomap.html>.
 
 ## Measurement (how the ledger proves the saving)
 
