@@ -5,28 +5,19 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-let DatabaseSync = null;
-try { ({ DatabaseSync } = await import('node:sqlite')); } catch { /* skipped below */ }
-const skip = DatabaseSync ? false : 'node:sqlite not available';
+import { sqliteAvailable, openCodeDb } from '../scripts/lib/code-index/db.mjs';
+
+const skip = sqliteAvailable() ? false : 'node:sqlite with FTS5 not available';
 
 const A = await import('../scripts/lib/code-index/anchors.mjs');
 
-// Minimal slice of the plan 1.3 schema (L1's db.mjs not yet used here).
-const DDL = `
-CREATE TABLE repo(repo_id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, excluded INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE view(view_id INTEGER PRIMARY KEY, repo_id INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'live');
-CREATE TABLE view_file(view_id INTEGER NOT NULL, path TEXT NOT NULL, PRIMARY KEY(view_id, path));
-CREATE TABLE anchor(memory TEXT NOT NULL, origin TEXT NOT NULL DEFAULT 'frontmatter', idx INTEGER NOT NULL,
-  repo_key TEXT, path TEXT, symbol TEXT, kind TEXT, sig_hash TEXT, body_hash TEXT, rev TEXT,
-  status TEXT NOT NULL, resolved_path TEXT, checked_at INTEGER, PRIMARY KEY(memory, origin, idx)) WITHOUT ROWID;
-`;
-
+// The real code.db schema (db.mjs openCodeDb, in memory), with a small fixture of repos, views and files.
 function mkdb() {
-  const db = new DatabaseSync(':memory:');
-  db.exec(DDL);
-  db.exec(`INSERT INTO repo VALUES (1,'acme/widgets',0),(2,'acme/old',1);
-    INSERT INTO view VALUES (1,1,'live'),(2,1,'dropped'),(3,2,'live');
-    INSERT INTO view_file VALUES (1,'src/users/service.ts'),(1,'docs/setup.md'),(2,'src/gone.ts'),(3,'src/hidden.ts');`);
+  const db = openCodeDb({ path: ':memory:' });
+  db.exec(`INSERT INTO repo(repo_id, common_dir, key, main_path, excluded, seen_at) VALUES (1,'/cd/widgets','acme/widgets','/w/widgets',0,1),(2,'/cd/old','acme/old','/w/old',1,1);
+    INSERT INTO view(view_id, repo_id, path, kind, state) VALUES (1,1,'/w/widgets','main','live'),(2,1,'/w/widgets-wt','worktree','dropped'),(3,2,'/w/old','main','live');
+    INSERT INTO content(content_id, oid, size, parse, indexed_at) VALUES (1,'o1',1,'ok',1);
+    INSERT INTO view_file(view_id, path, content_id) VALUES (1,'src/users/service.ts',1),(1,'docs/setup.md',1),(2,'src/gone.ts',1),(3,'src/hidden.ts',1);`);
   return db;
 }
 
@@ -83,7 +74,7 @@ test('extractPathMentions finds paths, skips urls and frontmatter', () => {
 
 test('suggestDerivedAnchors: live views only, excluded repos out, frontmatter wins, writes nothing', { skip }, () => {
   const db = mkdb();
-  db.exec(`INSERT INTO anchor VALUES ('m1','frontmatter',0,'acme/widgets','docs/setup.md',NULL,'file',NULL,NULL,NULL,'path-only','docs/setup.md',1)`);
+  db.exec(`INSERT INTO anchor VALUES ('m1',0,'frontmatter','acme/widgets','docs/setup.md',NULL,'file',NULL,NULL,NULL,'path-only','docs/setup.md',1)`);
   const before = db.prepare('SELECT count(*) AS n FROM anchor').get().n;
   const total = () => db.prepare('SELECT total_changes() AS n').get().n;
   const changesBefore = total();
