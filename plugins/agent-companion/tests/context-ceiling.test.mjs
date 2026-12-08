@@ -47,7 +47,7 @@ const pre = (lead, extra = {}) => ({
   agent_id: AGENT, agent_type: 'ac-sonnet-high', tool_name: 'Bash', tool_input: { command: 'ls' }, tool_use_id: 'toolu_1', ...extra,
 });
 const run = (lead, env = ON, extra = {}) => runHook('hooks/subagent-context.mjs', pre(lead, extra), { env });
-const noTranscript = (s) => String(s).replace(/ Put the line `transcript: [^`]*` at the top of the handoff file .*$/m, ''); // 0.31.66 sentence, pinned in subagent-context.test.mjs
+const noTranscript = (s) => String(s).replace(/ Top line: transcript: .*$/m, ''); // 0.31.66 sentence, pinned in subagent-context.test.mjs
 const ctxText = (r) => noTranscript(r.json?.hookSpecificOutput?.additionalContext || '');
 const logged0 = () => rows()[0];
 const rows = () => readJsonl(join(telemetryDir(), 'context-ceiling.jsonl'));
@@ -289,7 +289,7 @@ test('the existing compaction/size notice is unchanged and combines with the cei
       const l2 = layout(fx2);
       writeFileSync(l2.agentFile, user('go') + turn('r1', 320000));
       const only = ctxText(run(l2.lead, { ...ON, AGENT_COMPANION_FAKE_NOW: '2026-10-01T00:00:00Z', CLAUDE_PLUGIN_OPTION_SUBAGENT_CONTEXT_NOTICE_TOKENS: '300000' }));
-      assert.equal(only, '[agent-companion] Context at 320K: finish the current step, commit and push any work in progress to your branch, write a handoff file <task>-handoff.md next to your detail file (done, remaining, files touched, branch and sha, the exact next step; keep the file under about 4,000 chars, name files and line ranges instead of pasting code, and give the exact next step), then end with "DONE: partial, handoff at <path>".');
+      assert.equal(only, '[agent-companion] Context at 320K: finish the current step, commit and push WIP, write <task>-handoff.md (done, remaining, files, branch and sha, next step; under 4,000 chars, no pasted code), end with "DONE: partial, handoff at <path>".');
     } finally { fx2.cleanup(); }
   } finally { fx.cleanup(); }
 });
@@ -364,7 +364,7 @@ test('the 300K size notice still fires for a low rung, unchanged', () => {
     const { lead, agentFile } = layout(fx);
     writeFileSync(agentFile, user('go') + turn('r1', 320000));
     const out = ctxText(run(lead, { ...ON, CLAUDE_PLUGIN_OPTION_SUBAGENT_CONTEXT_NOTICE_TOKENS: '300000' }, { agent_type: 'ac-haiku' }));
-    assert.equal(out, '[agent-companion] Context at 320K: finish the current step, commit and push any work in progress to your branch, write a handoff file <task>-handoff.md next to your detail file (done, remaining, files touched, branch and sha, the exact next step; keep the file under about 4,000 chars, name files and line ranges instead of pasting code, and give the exact next step), then end with "DONE: partial, handoff at <path>".');
+    assert.equal(out, '[agent-companion] Context at 320K: finish the current step, commit and push WIP, write <task>-handoff.md (done, remaining, files, branch and sha, next step; under 4,000 chars, no pasted code), end with "DONE: partial, handoff at <path>".');
     assert.equal(existsSync(join(telemetryDir(), 'context-ceiling.jsonl')), false);
   } finally { fx.cleanup(); }
 });

@@ -267,7 +267,7 @@ test('option subagent_auto_handoff off: the 0.31.66 wording and no record', () =
     writeTranscript(agentFile, dir);
     const r = run(lead, fx.dir, OFF);
     const t = ctxText(r);
-    assert.match(t, /write a handoff file <task>-handoff\.md next to your detail file/);
+    assert.match(t, /write <task>-handoff\.md \(done, remaining/);
     assert.doesNotMatch(t, /the record is at/);
     assert.equal(existsSync(dir), false, 'nothing written next to the brief');
     assert.equal(existsSync(join(stateDir(), 'auto-handoff')), false);

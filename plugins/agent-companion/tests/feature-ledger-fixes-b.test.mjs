@@ -156,3 +156,20 @@ test('finding 13: scanTranscripts charges each notice line to its own feature an
     assert.ok(f('runaway')[0].units > 0 && f('subagent_handoff_limits')[0].units > 0);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('L5d: a multi-line standing-rules block gives its continuation lines to standing_rules (no script)', () => {
+  const text = ['[agent-companion: standing rules]', '- One-wait rule: no sleep, poll or watch loops.', '- FIRST ACTION: read-only diagnostic.', '- Never Read a whole file over about 300 lines.'].join('\n');
+  const parts = attributeLines(null, text, text.length);
+  assert.deepEqual(parts.map(([f]) => f), ['standing_rules'], 'every line of the block is one feature');
+  assert.ok(Math.abs(parts[0][1] - text.length) < 1e-9, 'the total is unchanged');
+  // a marked line after the block starts a new owner; the block does not swallow it
+  const mixed = [text, '[agent-companion: reporting contract]', '- Open with STATUS.'].join('\n');
+  const by = Object.fromEntries(attributeLines(null, mixed, mixed.length));
+  assert.deepEqual(Object.keys(by).sort(), ['brevity', 'standing_rules']);
+});
+
+test('L5d: keep_warm, read_budget "outline of" and artifact_watch text carry their own markers', () => {
+  assert.equal(featureOfText('Keep-warm: the cache lapses in 4 minutes.'), 'keep_warm');
+  assert.equal(featureOfText('[agent-companion] outline of src/a.mjs (120 lines): ...'), 'read_budget');
+  assert.equal(featureOfText('Artifact watches may have dropped: re-open them.'), 'artifact_watch');
+});
