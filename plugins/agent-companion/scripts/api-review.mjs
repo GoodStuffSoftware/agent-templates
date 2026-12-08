@@ -40,7 +40,7 @@ import { briefHash } from '../hooks/lib/sg-review-route.mjs';
 import { apiVerdictFields, recordPostPassDefect } from '../hooks/lib/review-verdict.mjs';
 import { runApi, REVIEW_SYSTEM, reviewLimits, EXIT_OK, EXIT_USAGE, EXIT_UNAVAILABLE, EXIT_FAILED } from './lib/api-run.mjs';
 import { runApiSdk, DEFAULT_SDK_VERSION } from './lib/api-sdk-run.mjs';
-import { loadConfig, resolveTargets, decide, TargetError, PRIMARY } from './lib/api-credits.mjs';
+import { loadConfig, resolveTargets, decide, failoverCode, TargetError, PRIMARY } from './lib/api-credits.mjs';
 
 const DIFF_CAP = 150000;
 const BRIEF_CAP = 60000;
@@ -315,6 +315,12 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
   let projectTier = '';
   // 0.36.1: what a failed row adds: where it ran (repo, cwd), a reason code (the full text moves to detail), and the diff size and turn cap once known.
   const info = { lines: null, files: null, cap: null, used: null, code: '' };
+  // 0.36.1: the failover record every row carries: the org tried first, the org that ran, and the reason code (no key or value ever goes in). The spawn guard
+  // passes --failover-from/--failover-why when its own governor answer already skipped an exhausted org before this run started.
+  const saneName = (v) => (typeof v === 'string' && /^[a-z0-9][a-z0-9_-]{0,40}$/.test(v) ? v : null);
+  const preFrom = saneName(o['failover-from']);
+  const preWhy = typeof o['failover-why'] === 'string' && /^[a-z_]{1,24}$/.test(o['failover-why']) ? o['failover-why'] : 'capped';
+  const fo = { tried: preFrom, used: null, why: preFrom ? preWhy : null };
   const routeRow = (ok, exit, text = null, reason = null) => {
     try {
       const fail = !ok && exit === EXIT_FAILED;
@@ -323,7 +329,7 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
         ...(info.lines !== null ? { diffLines: info.lines, diffFiles: info.files } : {}),
         ...(info.cap !== null ? { turnCap: info.cap } : {}), ...(info.used !== null ? { turnsUsed: info.used } : {}),
       } : {};
-      const row = { at: new Date().toISOString(), source: 'api-review', route: 'api', route_reason: 'api', review_id: reviewId, diff_ref: String(o['diff-ref']).slice(0, 120), model: o.model, ok, exit, ...(reason ? (fail ? { reason: reasonCode(reason, info.code), detail: String(reason).slice(0, 300) } : { reason: String(reason).slice(0, 300) }) : {}), ...failFields, ...(briefText ? { brief_hash: briefHash(briefText) } : {}) }; // brief_hash: the guard's repeat check
+      const row = { at: new Date().toISOString(), source: 'api-review', route: 'api', route_reason: 'api', review_id: reviewId, diff_ref: String(o['diff-ref']).slice(0, 120), model: o.model, ok, exit, ...(reason ? (fail ? { reason: reasonCode(reason, info.code), detail: String(reason).slice(0, 300) } : { reason: String(reason).slice(0, 300) }) : {}), ...failFields, target_tried: fo.tried, target_used: fo.used, failover_reason: fo.why, ...(briefText ? { brief_hash: briefHash(briefText) } : {}) }; // brief_hash: the guard's repeat check
       const v = ok && text ? apiVerdictFields({ text, brief: briefText, sid: o['session-id'], tu: o['tool-use-id'], writer: o.writer, model: o.model, effort: o.effort, risk: o.risk, projectTier, branch: o.branch }) : null;
       if (v) Object.assign(row, v);
       appendLog('review-verdicts.jsonl', row);
@@ -411,20 +417,31 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
   let tgt = chain[0].name === PRIMARY ? null : chain[0].name;
   let attempts = 1;
   let failedOver = null; // {from, why}: the last failover, named on the result line
+  if (!fo.tried) fo.tried = tgt || PRIMARY;
+  fo.used = tgt || PRIMARY;
   let r = await runOnce(tgt);
+  let exhaustedNote = '';
   while (!r.ok && (r.capped || r.keyFailed)) {
     const at = chain.findIndex((t) => t.name === (tgt || PRIMARY));
-    const next = chain[at + 1];
-    if (!next) break;
-    let nd;
-    try { nd = decide('review', { cfg: cfgEff, env, target: next.name, ...(now ? { now } : {}) }); } catch { break; }
-    if (nd.decision !== 'api') break;
+    // 0.36.1: the next target the governor still answers api for, skipping any that is itself exhausted; none left is the both-exhausted result.
+    let nd = null;
+    for (const next of chain.slice(at + 1)) {
+      let d1;
+      try { d1 = decide('review', { cfg: cfgEff, env, target: next.name, ...(now ? { now } : {}) }); } catch { continue; }
+      if (d1.decision === 'api' && (d1.target || PRIMARY) === next.name) { nd = d1; break; }
+    }
+    if (!nd) {
+      if (chain.length >= 2) exhaustedNote = `${chain.length === 2 ? 'both API orgs are' : `all ${chain.length} API targets are`} exhausted (${chain.map((t) => t.name).join(', ')}); last: `;
+      break;
+    }
     // The failed attempt's own ledger error and notes are said now: only the last attempt's are printed after the loop.
     if (r.ledgerError) err(`target ${tgt || PRIMARY}: ${r.ledgerError}`);
     for (const n of r.notes || []) err(`API review note: target ${tgt || PRIMARY}: ${n}`);
     err(r.keyFailed ? `API review note: target ${tgt || PRIMARY} has no usable key (${String(r.reason).slice(0, 80)}); skipping to ${nd.target || PRIMARY}` : `API review note: target ${tgt || PRIMARY} is capped (${String(r.reason).slice(0, 80)}); failing over to ${nd.target || PRIMARY}`);
     failedOver = { from: tgt || PRIMARY, why: r.keyFailed ? 'had no usable key' : `was capped (${String(r.reason).split(':')[0].trim().slice(0, 40)})` };
+    fo.why = r.keyFailed ? 'no_key' : failoverCode(r.reason);
     tgt = nd.target && nd.target !== PRIMARY ? nd.target : null;
+    fo.used = tgt || PRIMARY;
     attempts += 1;
     reviewId = `${baseReviewId}-${attempts}`;
     r = await runOnce(tgt);
@@ -435,6 +452,7 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
     const idNote = r.ledgerError ? '' : ` (review id: ${reviewId})`; // no ledger entry, no id to record a fallback against
     info.used = Number.isFinite(Number(r.turns)) ? Number(r.turns) : null;
     if (r.maxTurns || /maximum number of turns/i.test(String(r.reason))) info.code = 'max_turns';
+    if (exhaustedNote) { r.reason = `${exhaustedNote}${String(r.reason).slice(0, 120)}`; r.unavailable = true; fo.why = fo.why || failoverCode(r.reason); }
     out(r.unavailable ? `API review unavailable: ${r.reason}${idNote}` : `API review failed: ${r.reason}${idNote}`);
     if (info.code === 'max_turns') { const p = partialText(r.partialText, { cap: turnsFor, used: info.used }); if (p) out(p); }
     routeRow(false, r.unavailable ? EXIT_UNAVAILABLE : EXIT_FAILED, null, r.reason);
