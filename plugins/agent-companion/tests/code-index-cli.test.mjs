@@ -344,12 +344,12 @@ T('sweep --landed: drops the worktree views of a branch and its orphan content, 
   const views = () => sql("SELECT kind, branch FROM view WHERE path LIKE '%lrepo%' ORDER BY kind");
   assert.deepEqual((await views()).map((v) => `${v.kind}:${v.branch}`), ['main:main', 'worktree:feat/landed-e2e']);
   assert.match(cli(['search', 'worktreeOnlyFn', '--kind', 'def'], { cwd: wt }).stdout, /wt-only\.js/, 'searched from inside the worktree');
-  // busy lock: the command leaves the views for the next sweep, exits 0 and drops nothing
+  // busy lock: the command queues the request (the next normal sweep replays it), exits 0 and drops nothing
   writeFileSync(lockFile(), JSON.stringify({ pid: process.pid, at: Date.now(), kind: 'test' }));
   let busy;
   try { busy = cli(['sweep', '--landed', 'feat/landed-e2e'], { cwd: base }); } finally { rmSync(lockFile(), { force: true }); }
   assert.equal(busy.status, 0, busy.stdout + busy.stderr);
-  assert.match(busy.stdout, /being written by another process.*left for the next sweep/, busy.stdout + busy.stderr);
+  assert.match(busy.stdout, /being written by another process.*queued and the next sweep drops them/, busy.stdout + busy.stderr);
   assert.equal((await views()).length, 2, 'nothing dropped while the lock was held');
   // a branch no view has: no view dropped (it still collects orphans earlier tests in this file left in the shared store)
   assert.match(cli(['sweep', '--landed', 'feat/not-a-branch'], { cwd: base }).stdout, /sweep: dropped 0 view\(s\) of feat\/not-a-branch; \d+ orphan content row\(s\) removed/);

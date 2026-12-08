@@ -273,19 +273,47 @@ async function cmdCatchup({ flags }) {
   return 0;
 }
 
+// A `sweep --landed` that meets a busy lock is kept in <state>/code-index/landed-pending.json ([{ branch, at }]); the next normal sweep replays it.
+const LANDED_KEEP_MS = 3 * 24 * 3600 * 1000;
+const landedFile = () => join(codeIndexDir(), 'landed-pending.json');
+function readLanded(now = Date.now()) {
+  try { const l = JSON.parse(readFileSync(landedFile(), 'utf8')); return Array.isArray(l) ? l.filter((e) => e && typeof e.branch === 'string' && now - Number(e.at || 0) < LANDED_KEEP_MS) : []; } catch { return []; }
+}
+function writeLanded(list) {
+  const f = landedFile();
+  try {
+    if (!list.length) { try { unlinkSync(f); } catch { /* gone */ } return; }
+    mkdirSync(codeIndexDir(), { recursive: true });
+    const tmp = `${f}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(list.slice(-50))); renameSync(tmp, f);
+  } catch { /* best effort: the branch's views then wait for the stale-view gc */ }
+}
+const queueLanded = (branch) => writeLanded([...readLanded().filter((e) => e.branch !== branch), { branch, at: Date.now() }]);
+/** Drop the worktree and branch views of `branch` and the content only they used. Returns { ran, rows, n }; ran is false when the lock was busy. */
+function dropLandedViews(db, branch, tryFn = (fn) => tryWriteView(db, fn)) {
+  let rows = []; let n = 0;
+  const ran = tryFn(() => {
+    rows = db.prepare("SELECT view_id, path, kind FROM view WHERE branch = ? AND kind != 'main'").all(branch);
+    for (const v of rows) db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id);
+    n = gcOrphanContent(db); // re-entrant: the same lock hold
+    settleTokenizerMark(db); // the dropped views may have been the last stale ones
+  });
+  return { ran, rows, n };
+}
+
 async function cmdSweep({ flags }) {
   if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('sweep: no index'); return 0; }
   const db = openCodeDb({ busyTimeoutMs: 1000 });
   try {
     if (flags.landed) {
-      let rows = []; let n = 0;
-      const ran = tryWriteView(db, () => {
-        rows = db.prepare("SELECT view_id, path, kind FROM view WHERE branch = ? AND kind != 'main'").all(flags.landed);
-        for (const v of rows) db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id);
-        n = gcOrphanContent(db); // re-entrant: the same lock hold
-        settleTokenizerMark(db); // the dropped views may have been the last stale ones
-      });
-      if (!ran) { out(`sweep: the index is being written by another process; views of ${flags.landed} are left for the next sweep`); row('sweep', { views_dropped: 0, landed: hashId(flags.landed), busy: 1 }); return 0; }
+      const { ran, rows, n } = dropLandedViews(db, flags.landed);
+      if (!ran) {
+        queueLanded(flags.landed);
+        out(`sweep: the index is being written by another process; views of ${flags.landed} are queued and the next sweep drops them`);
+        row('sweep', { views_dropped: 0, landed: hashId(flags.landed), busy: 1 });
+        return 0;
+      }
+      writeLanded(readLanded().filter((e) => e.branch !== flags.landed));
       out(`sweep: dropped ${rows.length} view(s) of ${flags.landed}; ${n} orphan content row(s) removed`);
       row('sweep', { views_dropped: rows.length, landed: hashId(flags.landed) });
       return 0;
@@ -293,9 +321,21 @@ async function cmdSweep({ flags }) {
     removeLegacyCodeGraph(db);
     const parser = await loadParser();
     const dropped = []; let changed = 0;
-    // A busy lock leaves a vanished view for the next sweep; nothing here throws out of the sweep.
-    for (const v of viewsOf(db)) if (!existsSync(v.path) && tryWriteView(db, () => db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id))) dropped.push(v.path);
-    if (dropped.length) tryWriteView(db, () => settleTokenizerMark(db)); // the dropped views may have been the last stale ones
+    // The first busy lock ends this sweep's writes: each further attempt would wait the full lock wait again. What was skipped is asked for
+    // again by the next sweep (a vanished view is still gone then; a landed request stays queued). Nothing here throws out of the sweep.
+    let lockBusy = false;
+    const tryOnce = (fn) => { if (lockBusy) return false; const ok = tryWriteView(db, fn); if (!ok) lockBusy = true; return ok; };
+    // Replay the landed requests an earlier busy lock left queued.
+    let replayed = 0;
+    const queued = readLanded();
+    const replayedBranches = new Set();
+    for (const e of queued) {
+      if (!dropLandedViews(db, e.branch, tryOnce).ran) break;
+      replayed++; replayedBranches.add(e.branch);
+    }
+    if (replayedBranches.size) writeLanded(readLanded().filter((e) => !replayedBranches.has(e.branch)));
+    for (const v of viewsOf(db)) if (!existsSync(v.path) && tryOnce(() => db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id))) dropped.push(v.path);
+    if (dropped.length) tryOnce(() => settleTokenizerMark(db)); // the dropped views may have been the last stale ones
     // A whole-view pass (a stale tokenizer after an upgrade, a head move with no diff) is heavy: it goes to one queued, below-normal worker
     // (job kind 'views', single-flight through a pending marker, the store lock taken per root), never a normal-priority loop in this process. The throw leaves the view's
     // sweep stamp and snapshot untouched, so a pass that did not run is asked for again by the next sweep.
@@ -314,8 +354,10 @@ async function cmdSweep({ flags }) {
       const w = startWorker({ kind: 'views', roots: fullRoots, excludes: String(opt('code_store_excludes', '')) });
       fullNote = `, ${fullRoots.length} full pass(es) ${w.started ? `started in the background${w.queued ? ' (queued)' : ''}` : w.reason === 'pending' ? 'already queued or running' : `not started (${w.reason})`}`;
     }
-    out(`sweep: ${r.views.length - deferred} view(s), ${changed} change(s), ${dropped.length} missing view(s) dropped${fullNote}`);
-    row('sweep', { views_dropped: dropped.length, views: r.views.length - deferred, changes: changed, full_passes: fullRoots.length });
+    // "0 view(s)" with every view deferred must not read as "nothing swept": say how many went to the worker, and that a busy lock cut writes short.
+    const notes = `${deferred ? `, ${deferred} view(s) deferred to the background pass` : ''}${replayed ? `, ${replayed} landed branch(es) replayed` : ''}${lockBusy ? ', index busy: some writes left for the next sweep' : ''}`;
+    out(`sweep: ${r.views.length - deferred} view(s), ${changed} change(s), ${dropped.length} missing view(s) dropped${notes}${fullNote}`);
+    row('sweep', { views_dropped: dropped.length, views: r.views.length - deferred, changes: changed, full_passes: fullRoots.length, deferred, ...(replayed ? { landed_replayed: replayed } : {}), ...(lockBusy ? { busy: 1 } : {}) });
   } finally { closeDb(db); }
   return 0;
 }

@@ -7,18 +7,21 @@
 //
 // Job: { kind: 'view' | 'views' | 'paths' | 'build', root?, roots?, paths?, searchRoots?, excludes?, retry? }
 //   view  -> reindexView(root);  views -> reindexView for each of roots (the sweep's full passes; the lock is taken and released per root);  paths -> reindexPaths(root, paths);  build -> reindexRoots(searchRoots)
-// Queued kinds (views, build) are single-flight through a pending marker taken before the spawn, so waiting in the queue counts as running.
+// Queued kinds are single-flight through a pending marker taken before the spawn, so waiting in the queue counts as running. views has one
+// marker; a build has one per root set, so a queued build of one repo does not turn away the first build of another.
 // Every spawn sets windowsHide: true. Fail open: any failure is logged and the process exits 0.
 
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, appendFileSync, statSync, openSync, writeSync, closeSync, renameSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createHash } from 'node:crypto';
 import { constants as osConstants, setPriority } from 'node:os';
 import { stateRootPath, opt } from '../../../hooks/lib/context.mjs';
-import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable, takeLock, dropLock, lockHolder, lockPath, touchLock, adoptLock, breakStale, LOCK_STALE_MS } from './db.mjs';
+import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable, takeLock, dropLock, lockHolder, lockPath, touchLock, adoptLock, breakStale, viewTokenizerStale, LOCK_STALE_MS } from './db.mjs';
 import { reindexView, reindexPaths, reindexRoots } from './indexer.mjs';
 import { removeLegacyCodeGraph } from './sweep.mjs';
+import { normPath, readHead } from './repos.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 export const QUEUE_BOX_UNITS = 4;
@@ -67,13 +70,20 @@ export function planWorker(jobFile, job, env = process.env) {
 
 // ---- single-flight for queued kinds --------------------------------------------------------------------------------
 // A worker waiting in the resource queue holds no store lock, so the lock alone cannot stop a second kick from queuing another waiter
-// for the same work. startWorker therefore takes a pending marker (<state>/code-index/pending-<kind>.json: { pid, at, token }) with an
+// for the same work. startWorker therefore takes a pending marker (<state>/code-index/pending-<kind>[-<scope>].json: { pid, at, token }) with an
 // exclusive create BEFORE it spawns, so two callers cannot both pass. It names the spawner first and the spawned process (the queue
 // wrapper, which lives from queue entry to job end, or the worker itself) once the spawn returns. The worker removes it on exit (only
 // when the token is still its own); a marker whose pid is gone, or that is older than PENDING_MAX_MS (a recycled pid), is stale.
 export const PENDING_KINDS = ['views', 'build'];
 export const PENDING_MAX_MS = 4 * 3600 * 1000;
-export const pendingPath = (kind) => join(codeIndexDir(), `pending-${kind}.json`);
+// `scope` narrows a marker to one piece of work (a build's root set); views has none.
+export const pendingPath = (kind, scope = '') => join(codeIndexDir(), `pending-${kind}${scope ? `-${scope}` : ''}.json`);
+/** The marker scope of a job: a build's root set (sorted, normalised, hashed: the same set gives the same marker); other kinds have none. */
+export function pendingScope(job) {
+  if (job?.kind !== 'build') return '';
+  const roots = [...new Set((job.searchRoots || []).map((r) => String(r).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()))].sort();
+  return createHash('sha1').update(roots.join('\n')).digest('hex').slice(0, 12);
+}
 
 function pidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -91,8 +101,8 @@ export function pendingHolder(path, now = Date.now()) {
 }
 
 /** Take the pending marker for a kind (O_EXCL). Returns { path, token } or null when a live marker exists. */
-export function claimPending(kind, now = Date.now()) {
-  const path = pendingPath(kind);
+export function claimPending(kind, now = Date.now(), scope = '') {
+  const path = pendingPath(kind, scope);
   const token = `${process.pid}-${now}-${Math.random().toString(36).slice(2, 8)}`;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -101,8 +111,11 @@ export function claimPending(kind, now = Date.now()) {
       return { path, token };
     } catch (e) {
       if (e?.code !== 'EEXIST') return null;
+      // Read the marker BEFORE judging it and hand that read to breakStale: it breaks the file only while it still holds those bytes, so a
+      // live marker another claimer created in between is put back, never deleted.
+      const seen = (() => { try { return readFileSync(path, 'utf8'); } catch { return null; } })();
       if (pendingHolder(path, now)) return null;
-      breakStale(path);
+      breakStale(path, seen);
     }
   }
   return null;
@@ -125,7 +138,7 @@ export function releasePending(p) {
 
 /**
  * Start a worker detached and hidden and return at once. Single-flight: when the lock is held nothing starts (build, view, paths),
- * and a queued kind (views, build) also refuses while an earlier worker of that kind is still queued or running ('pending').
+ * and a queued kind (views, build) also refuses while an earlier worker of that kind (for a build: of the same root set) is still queued or running ('pending').
  * A views job does not look at the lock: it takes the lock per root, so a held lock only delays it.
  * Returns { started, reason, queued?, jobFile? }.
  */
@@ -135,7 +148,7 @@ export function startWorker(job, { env = process.env } = {}) {
     if (!sqliteAvailable()) return { started: false, reason: 'no-sqlite' };
     if (job.kind !== 'views' && lockHolder()) return { started: false, reason: 'locked' };
     if (PENDING_KINDS.includes(job.kind)) {
-      pending = claimPending(job.kind);
+      pending = claimPending(job.kind, Date.now(), pendingScope(job));
       if (!pending) return { started: false, reason: 'pending' };
     }
     const jobFile = join(jobsDir(), `${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}.json`);
@@ -161,6 +174,20 @@ const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
  * The sweep's whole-view passes: the lock is taken and released per root, never held across roots, so a first build, a catch-up or a
  * path reindex that is waiting for it gets in between. A root whose lock cannot be had within the wait is left for the next sweep.
  */
+/**
+ * True when the live view at `root` needs no whole-view pass any more: its token rows are current and its stored head is the repo's HEAD.
+ * Those are the two reasons the sweep asks for a full pass (a stale tokenizer; a head move with no usable diff). A root with no view row
+ * (a first build) or an unreadable HEAD is not current: the pass runs.
+ */
+export function viewIsCurrent(db, root) {
+  try {
+    const row = db.prepare("SELECT view_id, head FROM view WHERE path = ? AND state = 'live'").get(normPath(root));
+    if (!row || viewTokenizerStale(db, row.view_id)) return false;
+    const head = readHead(root);
+    return !!head && head === row.head;
+  } catch { return false; }
+}
+
 async function runViews(job, opts) {
   const lp = opts.lockPath || lockPath();
   let db;
@@ -182,7 +209,11 @@ async function runViews(job, opts) {
       while (!held && Date.now() < deadline) { await sleep(100); held = takeLock({ kind: 'views' }, lp); }
       if (!held) { log(`views: ${r} left for the next sweep (index lock busy)`); results.push({ ok: false, reason: 'locked' }); continue; }
       const undo = adoptLock(db, lp); // this process holds the lock for this root: the indexer's own write locks join it
-      try { results.push(await reindexView(db, r, o)); }
+      try {
+        // Judged under the lock: a grep's freshen (a single-view worker) or an earlier pass may have rebuilt this view while this job waited.
+        if (!job.force && !job.retry && viewIsCurrent(db, r)) { log(`views: ${r} is already current, pass skipped`); results.push({ ok: true, current: true }); continue; }
+        results.push(await reindexView(db, r, o));
+      }
       catch (e) { log(`views: ${r} failed: ${String(e?.message || e).slice(0, 120)}`); results.push({ ok: false, reason: 'failed' }); }
       finally { undo(); dropLock(lp); }
     }

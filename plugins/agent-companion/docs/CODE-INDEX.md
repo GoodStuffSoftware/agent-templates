@@ -46,9 +46,9 @@ Run as `node scripts/code-index.mjs <command>`.
 | `outline <file> [--symbol <name>]` | The symbols of one file, or one symbol's range. |
 | `grep <grep args> --orig <base64>` | The target of the shell rewrite. Not meant to be typed. |
 | `status`, `plan [--json]` | State of the index; the real file and unique-blob counts a build would see (read from git, no content read). |
-| `build [--background] [--root <dir>]` | Build the store. Runs through the resource queue, single-flight. |
+| `build [--background] [--root <dir>]` | Build the store. Runs through the resource queue, single-flight per set of roots (a queued build of one repo does not stop the first build of another). |
 | `catchup [--cwd <dir>]` | Re-index what changed in one repo (new commits and the dirty list). |
-| `sweep [--landed <branch>]` | Drop views of worktrees and branches that landed or were removed. |
+| `sweep [--landed <branch>]` | Drop views of worktrees and branches that landed or were removed. A `--landed` request that meets a busy index lock is kept (3 days) and replayed by the next normal sweep. |
 | `gc` | Remove content no view uses, check integrity, apply transcript retention. |
 | `ingest --session <id>` or `ingest --backfill` | Add one session's transcript, or all that are missing. |
 | `purge --transcripts` | Delete every stored transcript. |
