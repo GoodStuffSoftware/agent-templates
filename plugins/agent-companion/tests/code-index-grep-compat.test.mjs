@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { tokenBag } from '../scripts/lib/code-index/tokens.mjs';
 import {
-  tokenizeCommand, parseGrepCommand, parseGrepToolInput, compileGrepPattern, answerGrep, runGrepCommand, dbIndex,
+  tokenizeCommand, parseGrepCommand, parseGrepToolInput, compileGrepPattern, answerGrep, runGrepCommand, dbIndex, findBash, runOriginal,
 } from '../scripts/lib/code-index/grep-compat.mjs';
 import { sqliteAvailable, openCodeDb, closeDb } from '../scripts/lib/code-index/db.mjs';
 
@@ -213,6 +213,24 @@ test('N1: -i over a file with non-ASCII text falls back; over ASCII text it answ
   assert.equal(run('grep -rnw plain src/uni.js').handled, true, 'without -i a non-ASCII line elsewhere in the file is not an obstacle');
   assert.equal(run('grep -rniw plain src/uni.js').handled, false);
   assert.equal(run('grep -rnwi getUserName src/names.js').handled, true);
+});
+
+test('item 7: findBash picks Git Bash and never System32 bash.exe (WSL)', () => {
+  const have = (set) => (p) => set.includes(String(p).replace(/\\/g, '/'));
+  const wsl = 'C:/Windows/System32/bash.exe';
+  const git = 'C:/Program Files/Git/bin/bash.exe';
+  const env = (o) => ({ PATH: 'C:\\Windows\\System32', ...o });
+  assert.equal(findBash({ platform: 'linux' }), 'bash');
+  assert.equal(findBash({ platform: 'win32', env: env({ SHELL: wsl }), exists: have([wsl]) }), null, 'WSL is never used');
+  assert.equal(findBash({ platform: 'win32', env: env({ SHELL: git }), exists: have([git]) }), git, 'the invoking shell first');
+  assert.equal(findBash({ platform: 'win32', env: env({ SHELL: wsl, ProgramFiles: 'C:/Program Files' }), exists: have([wsl, git]) }), join('C:/Program Files', 'Git/bin/bash.exe'));
+  assert.equal(findBash({ platform: 'win32', env: env({ PATH: 'D:\\tools\\Git\\cmd;C:\\Windows\\System32' }), exists: have(['D:/tools/Git/cmd/git.exe', 'D:/tools/Git/bin/bash.exe', wsl]) }), join('D:\\tools\\Git', 'bin/bash.exe'), 'bash.exe beside the git on PATH');
+  assert.equal(findBash({ platform: 'win32', env: env({}), exists: have([]) }), null);
+  if (process.platform !== 'win32') {
+    const r = runOriginal('printf "%s" hello', { cwd: root, encoding: 'utf8', stdin: 'ignore' });
+    assert.equal(r.stdout, 'hello');
+    assert.equal(runOriginal('printf "%s" hi', { cwd: root, encoding: 'utf8', stdin: 'ignore', bash: null }).stdout, 'hi', 'no bash: the command words run directly');
+  }
 });
 
 test('against the real grep: same bytes for the handled cases', { skip: haveGrep ? false : 'grep not on PATH' }, () => {

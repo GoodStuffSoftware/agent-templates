@@ -185,6 +185,17 @@ function placementStmt(db, viewIds, pf, langed) {
       WHERE vf.content_id = ? AND vf.view_id IN (${ph})${pf.sql}${langed ? ' AND c.lang = ?' : ''}`);
 }
 
+/**
+ * A filter on a candidate query's content column: the content has a file in one of the searched views, under the path filter and
+ * language. It sits inside the candidate query, before its LIMIT, so a search of one view is not starved by better-ranked
+ * candidates that live only in other views. Returns { sql, args }.
+ */
+function viewFilter(ctx, contentCol) {
+  const langed = !!ctx.lang;
+  const sql = ` AND EXISTS (SELECT 1 FROM view_file vf ${langed ? 'JOIN content c ON c.content_id = vf.content_id ' : ''}WHERE vf.content_id = ${contentCol} AND vf.view_id IN (${ctx.viewIds.map(() => '?').join(',')})${ctx.pf.sql}${langed ? ' AND c.lang = ?' : ''})`;
+  return { sql, args: [...ctx.viewIds, ...(ctx.pf.arg !== null ? [ctx.pf.arg] : []), ...(langed ? [ctx.lang] : [])] };
+}
+
 function placementsOf(stmt, contentId, viewIds, pf, lang) {
   const args = [contentId, ...viewIds];
   if (pf.arg !== null) args.push(pf.arg);
@@ -237,11 +248,12 @@ function symbolTier(row, query) {
 function findDefs(db, query, ctx) {
   const match = symbolMatch(query);
   if (!match || !ctx.viewIds.length) return [];
+  const vfd = viewFilter(ctx, 's.content_id');
   const cands = db.prepare(
     `SELECT s.symbol_id, s.content_id, s.qual, s.kind, s.sig, s.start_line, s.end_line, n.name,
             bm25(symbol_fts, 10, 3, 1) AS rank
        FROM symbol_fts JOIN symbol s ON s.symbol_id = symbol_fts.rowid JOIN name n ON n.name_id = s.name_id
-      WHERE symbol_fts MATCH ? ORDER BY rank LIMIT ?`).all(match, MAX_CANDIDATES);
+      WHERE symbol_fts MATCH ?${vfd.sql} ORDER BY rank LIMIT ?`).all(match, ...vfd.args, MAX_CANDIDATES);
   const stmt = placementStmt(db, ctx.viewIds, ctx.pf, !!ctx.lang);
   const out = [];
   for (const c of cands) {
@@ -281,9 +293,10 @@ function findRefs(db, query, ctx) {
   if (!ids.length) ids = db.prepare('SELECT name_id FROM name WHERE name = ? COLLATE NOCASE').all(name);
   if (!ids.length) return [];
   const idList = ids.map((r) => r.name_id);
+  const vfr = viewFilter(ctx, 'x.content_id');
   const rows = db.prepare(
-    `SELECT x.content_id, x.line, x.kind, x.in_ord FROM xref x WHERE x.name_id IN (${idList.map(() => '?').join(',')})
-      ORDER BY x.content_id, x.line LIMIT ?`).all(...idList, MAX_CANDIDATES * 5);
+    `SELECT x.content_id, x.line, x.kind, x.in_ord FROM xref x WHERE x.name_id IN (${idList.map(() => '?').join(',')})${vfr.sql}
+      ORDER BY x.content_id, x.line LIMIT ?`).all(...idList, ...vfr.args, MAX_CANDIDATES * 5);
   const byContent = new Map();
   for (const r of rows) {
     if (!byContent.has(r.content_id)) byContent.set(r.content_id, []);
@@ -316,9 +329,10 @@ function findText(db, query, ctx) {
   for (const w of words(query)) { const t = queryTokens(w)[0]; if (t && !toks.includes(t)) toks.push(t); }
   if (!toks.length || !ctx.viewIds.length) return { hits: [], tokens: toks };
   const match = toks.map((t) => `"${t.replace(/"/g, '""')}"`).join(' AND ');
+  const vft = viewFilter(ctx, 'content_fts.rowid');
   const cands = db.prepare(
-    'SELECT rowid AS content_id, bm25(content_fts) AS rank FROM content_fts WHERE content_fts MATCH ? ORDER BY rank LIMIT ?')
-    .all(match, MAX_CANDIDATES);
+    `SELECT rowid AS content_id, bm25(content_fts) AS rank FROM content_fts WHERE content_fts MATCH ?${vft.sql} ORDER BY rank LIMIT ?`)
+    .all(match, ...vft.args, MAX_CANDIDATES);
   const stmt = placementStmt(db, ctx.viewIds, ctx.pf, !!ctx.lang);
   const out = [];
   for (const c of cands) {
