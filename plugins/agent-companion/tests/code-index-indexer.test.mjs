@@ -815,6 +815,32 @@ test('tokenizer rows: a write after a view is marked current (reindexPaths) does
   } finally { closeDb(db); }
 });
 
+test('tokenizer state: the orphan-content purge runs once, when the mark is set, not on every call while a missing view holds it', { skip }, async () => {
+  const a = makeRepo('dc-purge-a', { 'a.txt': 'alpha words only\n' });
+  const b = makeRepo('dc-purge-b', { 'b.txt': 'plain words here\n' });
+  mkdirSync(join(root, 'dc-purge-db'), { recursive: true });
+  const real = openCodeDb({ path: join(root, 'dc-purge-db', 'code.db') });
+  let purges = 0;
+  const db = new Proxy(real, { get(t, k) {
+    if (k === 'prepare') return (sql) => { if (/SELECT content_id FROM content WHERE content_id NOT IN/.test(sql)) purges++; return t.prepare(sql); };
+    const v = t[k]; return typeof v === 'function' ? v.bind(t) : v;
+  } });
+  try {
+    const ra = await reindexView(db, a, { parser: fakeParser });
+    await reindexView(db, b, { parser: fakeParser });
+    staleAll(real);
+    stripTokens(real);
+    renameSync(a, `${a}-away`);
+    await reindexView(db, b, { parser: fakeParser });
+    for (let i = 0; i < 3; i++) settleTokenizerMark(db);
+    assert.equal(purges, 0, 'no purge while the missing view keeps the mark unset');
+    real.prepare('DELETE FROM view WHERE view_id = ?').run(ra.viewId);
+    settleTokenizerMark(db);
+    for (let i = 0; i < 3; i++) settleTokenizerMark(db);
+    assert.equal(purges, 1, 'one purge, at the moment the mark is set');
+  } finally { closeDb(real); }
+});
+
 test('tokenizer rows: a batch that rolls back does not count its rows as rebuilt for a later pass', { skip }, async () => {
   const a = makeRepo('dc-rb-a', { 'a.txt': 'plain words here\n' });
   const b = makeRepo('dc-rb-b', { 'b.txt': 'plain words here\n' }); // the same content row as a.txt
