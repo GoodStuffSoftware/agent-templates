@@ -3,10 +3,10 @@ import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, unlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, unlinkSync, readdirSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { sqliteAvailable, openCodeDb, closeDb, withWriteLock, LockBusyError, touchLock, lockHolder, takeLock, dropLock, LOCK_STALE_MS, getMeta, setMeta, viewTokenizerStale, TOKENIZER_VERSION } from '../scripts/lib/code-index/db.mjs';
+import { sqliteAvailable, openCodeDb, closeDb, withWriteLock, LockBusyError, touchLock, lockHolder, takeLock, breakStale, dropLock, LOCK_STALE_MS, getMeta, setMeta, viewTokenizerStale, TOKENIZER_VERSION } from '../scripts/lib/code-index/db.mjs';
 import { sweepViews } from '../scripts/lib/code-index/sweep.mjs';
 import { discoverRepos } from '../scripts/lib/code-index/repos.mjs';
 import { reindexView, reindexPaths, reindexRoots, listedFirst, checkAnchors, gcOrphanContent } from '../scripts/lib/code-index/indexer.mjs';
@@ -363,6 +363,25 @@ test('item 8: a store built by an older tokenizer is rebuilt by the next whole-v
   } finally { closeDb(db); }
 });
 
+test('N1: breaking a stale lock leaves no stray file; a lock that changed since it was read is restored, not deleted', { skip }, () => {
+  const dir = join(root, 'n1'); mkdirSync(dir, { recursive: true });
+  const lock = join(dir, 'lock.json');
+  const strays = () => readdirSync(dir).filter((n) => n !== 'lock.json');
+  writeFileSync(lock, JSON.stringify({ pid: 999999999, at: Date.now() }));
+  assert.equal(takeLock({}, lock), true, 'dead holder broken');
+  assert.equal(JSON.parse(readFileSync(lock, 'utf8')).pid, process.pid);
+  assert.deepEqual(strays(), []);
+  // Another process replaced the lock after this one read the stale contents: the fresh lock must survive.
+  const fresh = JSON.stringify({ pid: process.pid, at: Date.now(), kind: 'other' });
+  writeFileSync(lock, fresh);
+  breakStale(lock, JSON.stringify({ pid: 999999999, at: 1 }));
+  assert.equal(readFileSync(lock, 'utf8'), fresh, 'fresh lock restored');
+  assert.deepEqual(strays(), []);
+  breakStale(lock, fresh); // same contents: it is the lock that was read, so it goes
+  assert.equal(existsSync(lock), false);
+  assert.deepEqual(strays(), []);
+});
+
 test('item 3: a lock is broken when its pid is dead or its heartbeat is older than 15 minutes; a live fresh one is not', { skip }, () => {
   const lock = join(root, 'hb.lock.json');
   const live = process.pid;
@@ -397,6 +416,26 @@ test('item 3: progress refreshes the lock heartbeat (touchLock and the per-batch
     const aging = { name: 'age@1', parse(arg) { writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: old, kind: 'view' })); return fakeParser.parse(arg); } };
     await reindexView(db, repo, { parser: aging, onProgress: () => { seen = at(); } });
     assert.equal(seen !== null && seen > old + 5 * 60 * 1000, true, 'the batch finished and refreshed the heartbeat before reporting progress');
+  } finally { closeDb(db); }
+});
+
+test('SF3: a build over unchanged views refreshes the lock heartbeat after each view', { skip }, async () => {
+  const base = join(root, 'beat-root');
+  for (const n of ['one', 'two', 'three']) {
+    const d = join(base, n); mkdirSync(d, { recursive: true }); git(d, 'init', '-q', '-b', 'main'); put(d, 'a.js', `function ${n}Fn() {}\n`); git(d, 'add', '-A'); git(d, 'commit', '-q', '-m', 'init');
+  }
+  const db = openCodeDb({ path: join(root, 'beat.db') });
+  const lock = join(root, 'lock.json');
+  try {
+    await reindexRoots(db, [base], { parser: fakeParser }); // first pass indexes everything
+    const old = Date.now() - 10 * 60 * 1000;
+    const seen = [];
+    await reindexRoots(db, [base], { parser: fakeParser, onView: () => {
+      seen.push(JSON.parse(readFileSync(lock, 'utf8')).at);
+      writeFileSync(lock, JSON.stringify({ pid: process.pid, at: old, kind: 'build' })); // age it: the next view must refresh it
+    } });
+    assert.equal(seen.length, 3);
+    assert.ok(seen.every((at) => at > old + 5 * 60 * 1000), `heartbeat per view: ${seen.join(',')}`);
   } finally { closeDb(db); }
 });
 

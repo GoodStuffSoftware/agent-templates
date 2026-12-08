@@ -223,6 +223,7 @@ async function reindexViewLocked(db, root, opts) {
   const { repoId, key } = transaction(db, () => upsertRepo(db, info, stack, now));
   const userDirs = opts.userDirs || userExcludeDirs([key, basename(info.mainPath)], opts.excludes || '');
   const listing = listViewFiles(info.root, { userDirs });
+  touchLock(db);
   if (listing.excluded) {
     transaction(db, () => {
       db.prepare('UPDATE repo SET excluded=1, exclude_reason=? WHERE repo_id=?').run(listing.excluded, repoId);
@@ -462,6 +463,7 @@ async function reindexRootsLocked(db, searchRoots, opts) {
       try { res = await reindexView(db, r, opts); } catch (e) { res = { ok: false, reason: `error:${String(e?.message || e).slice(0, 120)}` }; }
       res.root = r;
       results.push(res);
+      touchLock(db); // heartbeat per view: a long run over unchanged views writes no batch
       if (typeof opts.onView === 'function') { try { opts.onView(res); } catch { /* ignore */ } }
     }
   }

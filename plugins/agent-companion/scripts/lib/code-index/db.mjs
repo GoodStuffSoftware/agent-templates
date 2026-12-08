@@ -16,7 +16,7 @@
 
 import { createRequire } from 'node:module';
 import { join, dirname } from 'node:path';
-import { mkdirSync, existsSync, openSync, closeSync, writeSync, readFileSync, writeFileSync, unlinkSync, statSync } from 'node:fs';
+import { mkdirSync, existsSync, openSync, closeSync, writeSync, readFileSync, writeFileSync, unlinkSync, statSync, renameSync, linkSync } from 'node:fs';
 import * as zlib from 'node:zlib';
 import { stateDir } from '../../../hooks/lib/context.mjs';
 
@@ -329,6 +329,24 @@ export function lockHolder(now = Date.now(), path = lockPath()) {
   return now - Number(l.at || 0) > LOCK_STALE_MS ? null : l;
 }
 
+/**
+ * Break the stale lock at `path` without deleting a lock another process created meanwhile: read it, move it to a unique name
+ * (rename is atomic), and delete the moved file only when its contents are what was read. Otherwise the moved file is a fresh
+ * lock that was swapped in: put it back (never over a newer one) and leave it alone.
+ */
+export function breakStale(path, seen = readLockRaw(path)) {
+  const raw = seen;
+  if (raw === null) return;
+  const tmp = `${path}.stale-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+  try { renameSync(path, tmp); } catch { return; } // another process broke it first
+  if (readLockRaw(tmp) === raw) { try { unlinkSync(tmp); } catch { /* gone */ } return; }
+  const moved = readLockRaw(tmp);
+  try { linkSync(tmp, path); } catch (e) {
+    if (e?.code !== 'EEXIST' && moved !== null) { try { writeFileSync(path, moved, { flag: 'wx' }); } catch { /* a newer lock exists */ } }
+  }
+  try { unlinkSync(tmp); } catch { /* gone */ }
+}
+
 /** Take the single-writer lock (O_EXCL); breaks one whose pid is dead or whose heartbeat is stale. True when this process now holds it. */
 export function takeLock(info = {}, path = lockPath()) {
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -340,9 +358,7 @@ export function takeLock(info = {}, path = lockPath()) {
     } catch (e) {
       if (e?.code !== 'EEXIST') return false;
       if (lockHolder(Date.now(), path)) return false;
-      const raw = readLockRaw(path);
-      // Break only the dead lock we looked at: if another process already replaced it, leave the new one alone.
-      if (raw !== null && readLockRaw(path) === raw) { try { unlinkSync(path); } catch { /* another process broke it first */ } }
+      breakStale(path);
     }
   }
   return false;
