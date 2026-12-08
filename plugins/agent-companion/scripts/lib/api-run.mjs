@@ -264,7 +264,7 @@ export async function runApi({
   const fail = (unavailable, reason, capped = false) => {
     const r = scrub(reason, key).slice(0, 200);
     bookCost(false, r);
-    return { ok: false, unavailable, reason: r, usd, path: 'fetch', notes, ...(capped ? { capped: true } : {}), ...(tn ? { target: tn } : {}), ...(ledgerError ? { ledgerError } : {}) };
+    return { ok: false, unavailable, reason: r, usd, turns: turnCount, path: 'fetch', notes, ...(capped ? { capped: true } : {}), ...(tn ? { target: tn } : {}), ...(ledgerError ? { ledgerError } : {}) };
   };
   try {
     key = resolveKey(T.keySource, env, cfg.bwsTokenSource);

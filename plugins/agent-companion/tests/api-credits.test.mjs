@@ -873,7 +873,7 @@ test('S2b: a range head that cannot be resolved is refused before any API call; 
     const rows = verdictRows();
     assert.equal(rows.length, 1);
     assert.equal(rows[0].source, 'api-review'); assert.equal(rows[0].ok, false);
-    assert.match(rows[0].reason, /cannot resolve the range head/);
+    assert.match(rows[0].detail, /cannot resolve the range head/);
     assert.equal(rows[0].brief_hash, briefHash(readFileSync(t.brief, 'utf8')), 'the guard repeat check keys on this');
     const p = runnerPrompt({ briefFile: 'b', reviewFile: 'r', range: 'a..b', cwd: 'c' });
     assert.match(p, /API review failed \(<reason>\); spawn the review again/);
@@ -926,7 +926,7 @@ test('S2c: the review tools read the temporary tree at the range head (a non-emp
     const one = await t.run(stubFetch([msg([text('VERDICT: PASS')])]), { extra: ['--diff-ref', 'HEAD~1'] });
     assert.equal(one.code, 4);
     assert.match(one.out, /one ref, not a range/);
-    assert.match(verdictRows().pop().reason, /one ref, not a range/);
+    assert.match(verdictRows().pop().detail, /one ref, not a range/);
     // a git error is kept (first line, credentials removed) and the half-made directory is removed
     const { gitErrorLine } = await import('../scripts/api-review.mjs');
     assert.equal(gitErrorLine({ stderr: 'fatal: bad https://user:pw@host/x\nsecond' }), 'fatal: bad https://[redacted]@host/x');
@@ -934,7 +934,7 @@ test('S2c: the review tools read the temporary tree at the range head (a non-emp
     writeFileSync(t.brief, 'TYPE: bounded-feature\nThe lead\'s brief: C:/Users/me/.claude/tasks/x/brief.md\n');
     const po = await t.run(stubFetch([msg([text('VERDICT: PASS')])]));
     assert.equal(po.code, 4);
-    assert.match(verdictRows().pop().reason, /file path or no text/);
+    assert.match(verdictRows().pop().detail, /file path or no text/);
     // the relay text the runner prompt gives the spawn guard's runner: the reason goes back to the lead
     const p = runnerPrompt({ briefFile: 'b', reviewFile: 'r', range: 'a..b', cwd: 'c' });
     assert.match(p, /with <reason> the reason printed after `API review failed: ` or `API review unavailable: ` \(without the review id\)/);

@@ -294,10 +294,10 @@ export async function runApiSdk({
   const noteFailure = (reason, hard = false, workspace = false, credit = false) => {
     try { recordFailure(reason, { cfg, now, hard, target: tn, category, workspace, credit }); } catch (e) { ledgerFailed('the failure count was not recorded', e); }
   };
-  const fail = (unavailable, reason, capped = false) => {
+  const fail = (unavailable, reason, capped = false, extra = null) => {
     const r = scrub(reason, key).slice(0, 200);
     bookCost(false, r);
-    return { ok: false, unavailable, reason: r, usd, path: 'sdk', notes, ...(capped ? { capped: true } : {}), ...(tn ? { target: tn } : {}), ...(ledgerError ? { ledgerError } : {}) };
+    return { ok: false, unavailable, reason: r, usd, turns: turnCount, path: 'sdk', notes, ...(extra || {}), ...(capped ? { capped: true } : {}), ...(tn ? { target: tn } : {}), ...(ledgerError ? { ledgerError } : {}) };
   };
   const hungReason = () => `no new message or tool result for ${Math.round((hungMs / 60000) * 10) / 10} minutes after ${turnCount} turn(s); falling back to the plan`;
   const capReason = () => `the review reached its spend backstop of $${Number(maxUsd).toFixed(2)} after ${turnCount} turn(s) without a verdict; falling back to the plan`;
@@ -449,7 +449,7 @@ export async function runApiSdk({
       if (isSpendLimit({ status: 400, text: why })) { const wsl = isWorkspaceLimit({ status: 400, text: why }); const r = `${wsl ? 'workspace limit' : 'spend limit'}: ${why}`.slice(0, 200); noteFailure(r, true, wsl); return fail(true, r, true); }
       if (/enforced_spend_limit_reached/.test(why)) { const r = `org spend cap: ${why}`.slice(0, 200); noteFailure(r, true); return fail(true, r, true); }
       if ((lastAssistantError && AUTH_ERRORS.has(lastAssistantError)) || isUnavailable({ text: why })) { const r = `SDK: ${why}`.slice(0, 200); const credit = lastAssistantError === 'billing_error' || isCreditExhausted({ text: why }); noteFailure(r, false, false, credit); return fail(true, r, credit); }
-      return fail(false, `SDK: ${why}`.slice(0, 200));
+      return fail(false, `SDK: ${why}`.slice(0, 200), false, result.subtype === 'error_max_turns' ? { maxTurns: true, partialText: text } : null);
     }
     const stop = result.stop_reason || lastStop;
     if (!text) return fail(false, `the model returned no text (stop_reason ${stop})`);
