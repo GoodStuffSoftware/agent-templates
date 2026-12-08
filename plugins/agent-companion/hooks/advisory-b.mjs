@@ -83,7 +83,7 @@ try {
         const n = await sharedResourcesNote(p, { mode: EVENT === 'session-start' ? 'start' : 'change' });
         if (n) parts.push(n);
         // The capacity estimate (was the capacity-probe hook) rides on the same session-start line.
-        if (EVENT === 'session-start') { const c = await capacityNote(); if (c) parts.push(c); }
+        if (EVENT === 'session-start' && p.session_id) { const c = await capacityNote(); if (c) parts.push(c); }
       } catch { /* advisory */ }
     }
     // A worker past the long-run mark (150 steps, then every 100): the lead is told once per mark. Nothing here stops anything.
