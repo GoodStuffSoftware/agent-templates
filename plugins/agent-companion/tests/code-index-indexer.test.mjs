@@ -11,7 +11,7 @@ import { sweepViews } from '../scripts/lib/code-index/sweep.mjs';
 import { discoverRepos } from '../scripts/lib/code-index/repos.mjs';
 import { reindexView, reindexPaths, reindexRoots, listedFirst, checkAnchors, gcOrphanContent } from '../scripts/lib/code-index/indexer.mjs';
 import { storeFrontmatterAnchors, hash8 } from '../scripts/lib/code-index/anchors.mjs';
-import { runJob } from '../scripts/lib/code-index/index-worker.mjs';
+import { runJob, planWorker } from '../scripts/lib/code-index/index-worker.mjs';
 
 const skip = !sqliteAvailable();
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'ci-idx-')));
@@ -395,6 +395,24 @@ test('upgrade pass: a view that reindexView skips (excluded, .git deleted) does 
     for (const v of swAfter.views) assert.equal(!!v.full, false, `no whole-view request for view ${v.viewId}`);
     assert.equal(rg.ok !== false, true);
   } finally { closeDb(db); }
+});
+
+test('upgrade pass: the sweep\'s whole-view passes are a worker job that goes through the resource queue, runs every root and survives a bad one', { skip }, async () => {
+  const a = makeRepo('vw-a', { 'a.js': 'function vwA() {}\n' });
+  const b = makeRepo('vw-b', { 'b.js': 'function vwB() {}\n' });
+  const dir = join(root, 'vw-db'); mkdirSync(dir, { recursive: true });
+  const plan = planWorker('job.json', { kind: 'views', roots: [a, b] }, { ...process.env, RESOURCE_QUEUE: undefined, CI_LOCAL_LOCK: undefined });
+  assert.equal(plan.queued, true, 'a views job is queued like a build');
+  assert.ok(plan.args.includes('code-index') && plan.args.includes('box:4'), plan.args.join(' '));
+  assert.equal(planWorker('job.json', { kind: 'views', roots: [a] }, { ...process.env, RESOURCE_QUEUE: '0' }).queued, false, 'RESOURCE_QUEUE=0 runs it directly');
+  assert.equal(planWorker('job.json', { kind: 'paths', root: a, paths: [] }, process.env).queued, false);
+  const r = await runJob({ kind: 'views', roots: [a, join(root, 'vw-missing'), b] }, { parser: fakeParser, dbPath: join(dir, 'code.db'), lockPath: join(dir, 'lock.json') });
+  assert.equal(r.ran, true);
+  assert.equal(r.results.length, 3);
+  assert.equal(r.results[0].ok !== false && r.results[2].ok !== false, true, 'the roots around the bad one are indexed');
+  assert.equal(r.results[1].reason, 'not-a-repo');
+  const db = openCodeDb({ path: join(dir, 'code.db') });
+  try { assert.equal(count(db, 'SELECT count(*) AS n FROM view'), 2); } finally { closeDb(db); }
 });
 
 test('N1: breaking a stale lock leaves no stray file; a lock that changed since it was read is restored, not deleted', { skip }, () => {

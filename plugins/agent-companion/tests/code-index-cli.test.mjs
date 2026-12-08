@@ -446,8 +446,11 @@ T('v1 code.db, sweep path: the writer open migrates, the sweep refills the index
   const s = await v1Store('sweep');
   const head = gitAt(s.dir, ['rev-parse', 'HEAD']).stdout.trim();
   const sw = s.run(['sweep']);
-  assert.match(sw.stdout, /sweep: 1 view\(s\), \d+ change\(s\)/, sw.stdout + sw.stderr);
+  assert.match(sw.stdout, /sweep: 1 view\(s\), \d+ change\(s\), \d+ missing view\(s\) dropped, 1 full pass\(es\) started in the background/, sw.stdout + sw.stderr);
   assert.equal((await s.q("SELECT value FROM meta WHERE key='schema'"))[0].value, '2');
+  // The full pass runs in the detached below-normal worker (job kind 'views'), not inline in the sweep process: wait for it.
+  const t0 = Date.now();
+  while (Date.now() - t0 < 90_000) { const v0 = await viewRow(s); if (v0.head && (await s.q('SELECT count(*) AS n FROM view_file'))[0].n >= 2) break; await new Promise((r) => setTimeout(r, 300)); }
   assert.ok((await s.q('SELECT count(*) AS n FROM view_file'))[0].n >= 2, 'the view is refilled');
   const v = await viewRow(s);
   assert.equal(v.head, head, 'view.head is set');

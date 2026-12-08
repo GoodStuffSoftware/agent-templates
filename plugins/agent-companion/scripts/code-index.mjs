@@ -22,7 +22,7 @@ import { isMain } from './lib/is-main.mjs';
 import { parseSince, readLogRows, nearestRank } from './lib/stats-helpers.mjs';
 import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, getMeta, withWriteLock, lockHolder, TOKENIZER_VERSION } from './lib/code-index/db.mjs';
 import { openSearchDb, search, formatSearch, outline, formatOutline } from './lib/code-index/search.mjs';
-import { reindexPaths, reindexView, checkAnchors, gcOrphanContent } from './lib/code-index/indexer.mjs';
+import { reindexPaths, checkAnchors, gcOrphanContent } from './lib/code-index/indexer.mjs';
 import { sweepViews, removeLegacyCodeGraph } from './lib/code-index/sweep.mjs';
 import { startWorker, runJob, planWorker, queueScript, loadParser } from './lib/code-index/index-worker.mjs';
 import { runGrepCommand, dbIndex, runOriginal } from './lib/code-index/grep-compat.mjs';
@@ -289,13 +289,23 @@ async function cmdSweep({ flags }) {
     const parser = await loadParser();
     const dropped = []; let changed = 0;
     for (const v of viewsOf(db)) if (!existsSync(v.path)) { writeView(db, () => db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id)); dropped.push(v.path); }
+    // A whole-view pass (a stale tokenizer after an upgrade, a head move with no diff) is heavy: it goes to one queued, below-normal worker
+    // (job kind 'views', single-flight on the store lock), never a normal-priority loop in this process. The throw leaves the view's
+    // sweep stamp and snapshot untouched, so a pass that did not run is asked for again by the next sweep.
+    const fullRoots = [];
     const r = await sweepViews(db, { mode: 'full', reindex: async ({ view, root, head, changes, full }) => {
-      if (full) await reindexView(db, root, { parser }); else await reindexPaths(db, root, changes.map((c) => c.path), { parser });
+      if (full) { fullRoots.push(root); throw new Error('deferred'); }
+      await reindexPaths(db, root, changes.map((c) => c.path), { parser });
       writeView(db, () => db.prepare('UPDATE view SET head = ?, synced_at = ? WHERE view_id = ?').run(head || view.head, Date.now(), view.view_id));
     } });
     changed = r.changed;
-    out(`sweep: ${r.views.length} view(s), ${changed} change(s), ${dropped.length} missing view(s) dropped`);
-    row('sweep', { views_dropped: dropped.length, views: r.views.length, changes: changed });
+    let fullNote = '';
+    if (fullRoots.length) {
+      const w = startWorker({ kind: 'views', roots: fullRoots, excludes: String(opt('code_store_excludes', '')) });
+      fullNote = `, ${fullRoots.length} full pass(es) ${w.started ? `started in the background${w.queued ? ' (queued)' : ''}` : `not started (${w.reason})`}`;
+    }
+    out(`sweep: ${r.views.length} view(s), ${changed} change(s), ${dropped.length} missing view(s) dropped${fullNote}`);
+    row('sweep', { views_dropped: dropped.length, views: r.views.length, changes: changed, full_passes: fullRoots.length });
   } finally { closeDb(db); }
   return 0;
 }

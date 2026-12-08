@@ -371,6 +371,8 @@ test('transcript: a v1 (pre-redaction) transcripts store is never searched read-
       const t = search(db, 'retry backoff', { kind: 'transcript', scope: 'all', cwd: s.A.dir });
       assert.equal(t.transcriptsUnavailable, true);
       assert.equal(t.hits.length, 0);
+      assert.match(formatSearch(t).text, /transcript store needs upgrading/);
+      assert.doesNotMatch(formatSearch(t).text, /not built/);
       const c = search(db, 'UserService', { kind: 'def', scope: 'all', cwd: s.A.dir });
       assert.ok(c.hits.length > 0, 'code hits still work');
     } finally { closeDb(db); }

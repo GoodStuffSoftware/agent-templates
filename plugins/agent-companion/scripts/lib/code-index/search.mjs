@@ -37,14 +37,20 @@ const SIG_CHARS = 160;
 // ---------- open ----------
 
 /** Read-only handle with transcripts attached when the store exists. Throws when code.db is missing or old (callers fail open). */
+const _trOld = new WeakSet(); // read-only handles opened without a transcripts store because it is an older schema, not because it is missing
+
 export function openSearchDb(opts = {}) {
   const base = { readOnly: true, path: opts.path, busyTimeoutMs: opts.busyTimeoutMs };
   if (opts.transcripts === false) return openCodeDb(base);
   try {
     return openCodeDb({ ...base, attachTranscripts: true, transcriptsPath: opts.transcriptsPath });
   } catch (e) {
-    // no transcripts store yet: code search still works
-    if (/transcripts/.test(String(e && e.message))) return openCodeDb(base);
+    // no transcripts store yet, or one a writer has not migrated yet: code search still works
+    if (/transcripts/.test(String(e && e.message))) {
+      const db = openCodeDb(base);
+      if (/schema too old/.test(String(e.message))) _trOld.add(db);
+      return db;
+    }
     throw e;
   }
 }
@@ -433,7 +439,7 @@ function clip(text, toks, n = SNIPPET_CHARS) {
 }
 
 function findTranscripts(db, query, ctx, limit) {
-  if (!hasTranscripts(db)) return { hits: [], unavailable: true };
+  if (!hasTranscripts(db)) return { hits: [], unavailable: true, needsUpgrade: _trOld.has(db) };
   const narrow = ctx.scopeName !== 'all';
   const keys = new Set(ctx.views.map((v) => v.repo_key));
   const rows = searchEntries(db, query, { schema: 'tr', limit: narrow ? Math.min(MAX_RESULTS, limit * 5) : limit });
@@ -505,6 +511,7 @@ export function search(db, query, opts = {}) {
     const t = findTranscripts(db, q, ctx, MAX_RESULTS);
     all = t.hits;
     res.transcriptsUnavailable = t.unavailable;
+    res.transcriptsNeedUpgrade = !!t.needsUpgrade;
   } else {
     const wantDef = kind === 'def' || kind === 'any';
     const defs = wantDef ? findDefs(db, q, ctx) : [];
@@ -601,7 +608,7 @@ export function formatSearch(result, opts = {}) {
   if (!result.ok) return { text: `error: ${result.error}\nhas_more: no`, shown: 0, has_more: false, cursor: null };
   const head = [result.header];
   if (result.note) head.push(`note: ${result.note}`);
-  if (result.transcriptsUnavailable) head.push('note: transcript store not built');
+  if (result.transcriptsUnavailable) head.push(result.transcriptsNeedUpgrade ? 'note: transcript store needs upgrading (the next ingest does it)' : 'note: transcript store not built');
   const lines = [];
   let hits = result.hits;
   if (result.ambiguous && result.offset === 0) {

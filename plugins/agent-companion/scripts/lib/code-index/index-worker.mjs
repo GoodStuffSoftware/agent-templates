@@ -3,10 +3,10 @@
 // A caller (CLI, hook kick) writes a job file and starts this file detached and hidden with startWorker(job). The worker
 // takes the store's single-writer lock (<state>/code-index/lock.json; a held lock means "skip", a lock whose pid is dead or whose
 // heartbeat is older than 15 minutes is broken; the holder refreshes the lock's timestamp as batches finish), drops to below-normal priority, runs the job through indexer.mjs and removes the lock.
-// Large passes (kind build) go through the machine resource queue when it is present (box:4, label code-index); small ones run directly.
+// Large passes (kinds build and views) go through the machine resource queue when it is present (box:4, label code-index); small ones run directly.
 //
-// Job: { kind: 'view' | 'paths' | 'build', root?, paths?, searchRoots?, excludes?, retry? }
-//   view  -> reindexView(root);  paths -> reindexPaths(root, paths);  build -> reindexRoots(searchRoots)
+// Job: { kind: 'view' | 'views' | 'paths' | 'build', root?, roots?, paths?, searchRoots?, excludes?, retry? }
+//   view  -> reindexView(root);  views -> reindexView for each of roots (the sweep's full passes);  paths -> reindexPaths(root, paths);  build -> reindexRoots(searchRoots)
 // Every spawn sets windowsHide: true. Fail open: any failure is logged and the process exits 0.
 
 import { spawn } from 'node:child_process';
@@ -54,10 +54,10 @@ export function queueScript(env = process.env) {
   return existsSync(sibling) ? sibling : null;
 }
 
-/** What to spawn for a job file: through the queue for a build when it is present, else node directly. */
+/** What to spawn for a job file: through the queue for a build or the sweep's whole-view passes when it is present, else node directly. */
 export function planWorker(jobFile, job, env = process.env) {
   const direct = [SELF, '--job', jobFile];
-  const q = job.kind === 'build' ? queueScript(env) : null;
+  const q = job.kind === 'build' || job.kind === 'views' ? queueScript(env) : null;
   if (q) {
     return { queued: true, file: process.execPath, args: [q, 'run', '--resource', `box:${QUEUE_BOX_UNITS}`, '--label', 'code-index', '--', process.execPath, ...direct] };
   }
@@ -102,6 +102,7 @@ export async function runJob(job, opts = {}) {
     let results;
     if (job.kind === 'paths') results = [await reindexPaths(db, job.root, job.paths || [], o)];
     else if (job.kind === 'build') { removeLegacyCodeGraph(db); results = await reindexRoots(db, job.searchRoots || [], o); }
+    else if (job.kind === 'views') { results = []; for (const r of job.roots || []) { try { results.push(await reindexView(db, r, o)); } catch (e) { log(`views: ${r} failed: ${String(e?.message || e).slice(0, 120)}`); results.push({ ok: false, reason: 'failed' }); } touchLock(db); } }
     else results = [await reindexView(db, job.root, o)];
     return { ran: true, results };
   } catch (e) {
