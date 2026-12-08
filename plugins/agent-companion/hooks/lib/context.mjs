@@ -14,6 +14,7 @@ import { join, dirname, basename, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import {
   readProfile, rowShapeErrors, typeShapeErrors, ACTIVE_STATES,
   PROFILE_FILE, INVALID_MARKER_FILE,
@@ -22,9 +23,16 @@ import { eligibleFeatures, isHeldOut, clampRate, holdoutChange, listOption } fro
 
 // The feature registry, loaded fail-open: a missing or broken scripts/lib/feature-registry.mjs must not take any
 // hook down (safety guards included); holdouts are simply off without it.
-let featureRegistry = null;
-try { featureRegistry = await import('../../scripts/lib/feature-registry.mjs'); } catch { featureRegistry = null; }
-const entriesForOption = (key) => { try { return featureRegistry ? featureRegistry.entriesForOption(key) : []; } catch { return []; } };
+// It loads on first use (the holdout path), synchronously through require(esm), so a hook that never asks for a
+// holdout does not parse its 30 KB.
+let _featureRegistry; // undefined = not tried, null = unavailable
+function getFeatureRegistry() {
+  if (_featureRegistry === undefined) {
+    try { _featureRegistry = createRequire(import.meta.url)('../../scripts/lib/feature-registry.mjs'); } catch { _featureRegistry = null; }
+  }
+  return _featureRegistry;
+}
+const entriesForOption = (key) => { try { const r = getFeatureRegistry(); return r ? r.entriesForOption(key) : []; } catch { return []; } };
 
 
 // --- installed_plugins.json readers ----------------------------------------
@@ -2754,6 +2762,7 @@ function holdoutAssignment(sid) {
   const features = new Map();
   const override = new Set(listOption(resolveOptionBase('holdout_override_explicit').raw));
   const rate = clampRate(coerceOption(resolveOptionBase('holdout_rate').raw, 0.1));
+  const featureRegistry = rate > 0 ? getFeatureRegistry() : null;
   if (rate > 0 && featureRegistry) {
     const listed = new Set(listOption(resolveOptionBase('holdout_features').raw ?? 'checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,redo_alert,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index,lesson_recall'));
     for (const e of eligibleFeatures(featureRegistry.REGISTRY)) {
