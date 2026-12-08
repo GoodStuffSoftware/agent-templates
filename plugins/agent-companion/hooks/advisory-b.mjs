@@ -11,7 +11,7 @@
 import { readStdin, opt, passthrough, callerIsSubagent, sessionIsSubagent, isCloudSession } from './lib/context.mjs';
 import { briefLedgerFields } from './lib/redo-alert.mjs';
 import { knowledgeSessionStart, knowledgePrompt, knowledgeAfterTool } from './lib/knowledge-hook.mjs';
-import { sharedResourcesNote, ensureLauncher } from './lib/resource-line.mjs';
+import { sharedResourcesNote, ensureLauncher, capacityNote } from './lib/resource-line.mjs';
 import { keepWarmToolNote, keepWarmPingNote, KEEP_WARM_MAX_DEFAULT_MIN } from './lib/keep-warm.mjs';
 import {
   ledgerWrite, workerStatus, taskStopWrite, pruneState, overdueNotices, longRunNotices, logLongRunSummary, peerMessageNote, parseKnownPeers, liveSessionsNote, parseRelated, OVERDUE_DEFAULT_MINUTES,
@@ -82,6 +82,8 @@ try {
         if (EVENT === 'session-start') await ensureLauncher();
         const n = await sharedResourcesNote(p, { mode: EVENT === 'session-start' ? 'start' : 'change' });
         if (n) parts.push(n);
+        // The capacity estimate (was the capacity-probe hook) rides on the same session-start line.
+        if (EVENT === 'session-start') { const c = await capacityNote(); if (c) parts.push(c); }
       } catch { /* advisory */ }
     }
     // A worker past the long-run mark (150 steps, then every 100): the lead is told once per mark. Nothing here stops anything.

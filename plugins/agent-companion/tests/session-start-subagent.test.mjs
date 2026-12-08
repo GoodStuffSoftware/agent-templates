@@ -78,11 +78,11 @@ test('ladder-check: a compacting subagent is not a process load and gets no noti
   } finally { cleanup(); }
 });
 
-test('capacity-probe and scout-surface already stay silent for a compacting subagent', () => {
+test('the capacity line (advisory-b) and scout-surface already stay silent for a compacting subagent', () => {
   const { dir, stateDir, cleanup } = makeFixture();
   try {
     mkdirSync(stateDir, { recursive: true });
-    quiet(runHook('hooks/capacity-probe.mjs', worker(dir), { cwd: dir }));
+    quiet(runHook('hooks/advisory-b.mjs', worker(dir), { cwd: dir, args: ['--event', 'session-start'] }));
     quiet(runHook('hooks/scout-surface.mjs', worker(dir), { cwd: dir }));
   } finally { cleanup(); }
 });
