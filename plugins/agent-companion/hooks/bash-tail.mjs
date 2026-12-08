@@ -65,11 +65,12 @@ import { readStamp, writeStamp } from './lib/subagent-context.mjs';
 import { gateDecision, gateMode, DEFAULT_GATE_MODE, TELEMETRY_STREAM as GATE_STREAM } from './lib/resource-gate.mjs';
 import { resolve as resolvePath, join as joinPath } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { existsSync, statSync, readFileSync, mkdirSync, appendFileSync } from 'node:fs';
+import { existsSync, statSync, readFileSync, mkdirSync, appendFileSync, realpathSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 
 const SELF = fileURLToPath(import.meta.url);
-const IS_MAIN = (() => { try { return !!process.argv[1] && resolvePath(SELF) === resolvePath(process.argv[1]); } catch { return false; } })();
+// Realpaths on both sides: a plugin directory reached through a junction or symlink (the plugin cache) still compares equal to itself.
+const IS_MAIN = (() => { try { return !!process.argv[1] && realpathSync(resolvePath(SELF)) === realpathSync(resolvePath(process.argv[1])); } catch { return false; } })();
 const CI_CLI = resolvePath(SELF, '..', '..', 'scripts', 'code-index.mjs').replace(/\\/g, '/');
 const CI_SHADOW_EVERY = 20;
 const CI_LOGS_CONFIG = /(^|[\\/])(logs?|\.env)([\\/]|$)|\.(log|json|ya?ml|toml|ini|cfg|conf|env|properties|lock)$/i;
@@ -83,7 +84,9 @@ async function ciShadowMain([orig, cwd, stamp, sid, aid]) {
   try {
     const h = await import('./lib/code-index-hook.mjs');
     const a = spawnSync(process.execPath, [CI_CLI, 'grep', '--orig', Buffer.from(orig).toString('base64')], { cwd, encoding: 'utf8', windowsHide: true, maxBuffer: 1 << 28 });
-    const b = spawnSync(process.platform === 'win32' ? (existsSync('C:/Program Files/Git/bin/bash.exe') ? 'C:/Program Files/Git/bin/bash.exe' : '') : 'bash', ['-c', orig], { cwd, encoding: 'utf8', windowsHide: true, maxBuffer: 1 << 28 });
+    // The real grep runs the way the CLI's own fallback does: Git Bash, never System32's WSL bash.exe, the command's own words when there is none.
+    const gc = await import('../scripts/lib/code-index/grep-compat.mjs');
+    const b = gc.runOriginal(orig, { cwd, encoding: 'utf8', maxBuffer: 1 << 28, stdin: 'ignore' });
     if (b.error) return;
     const lines = (t) => String(t || '').split('\n').filter(Boolean).sort();
     const x = lines(a.stdout); const y = lines(b.stdout);
@@ -359,7 +362,8 @@ if (IS_MAIN) try {
 
   // ---- step 1c: code index grep rewrite (codeIndexRewrite above; option code_index, off by default) ----------------------
   try {
-    if (!gateCommand && !input.run_in_background && /grep|rg|findstr|code-index/.test(input.command)) {
+    if (!gateCommand && !input.run_in_background && /grep|rg|findstr|code-index/.test(input.command)
+      && modeAllowed(p.permission_mode, opt('bash_tail_permission_modes', 'bypassPermissions'))) {
       const ci = await codeIndexRewrite(p, input.command);
       if (ci && !permissionHit(p, input.command) && !permissionHit(p, ci.command)) finish(ci.command);
     }
