@@ -197,3 +197,44 @@ T('p95 under 30 ms per new step: grep rewrite, read narrowing, Grep definition c
     assert.ok(p95(v) < 30, `${k} p95 ${p95(v)} ms`);
   }
 });
+
+// ---------------------------------------------------------------- the whole hook as a process --
+
+T('process level: hooks/bash-tail.mjs rewrites grep -rnw, and the rewritten command matches real grep (match, no match, file edited after the build)', async (t) => {
+  // The hook reads permission rules from settings, walking up from the repo to the home override: make the temp dir the home, so the walk ends there and never reaches the real one.
+  const fakeHome = tmp; mkdirSync(join(fakeHome, '.claude'), { recursive: true });
+  const hookEnv = { ...cliEnv, ...ON, AGENT_COMPANION_HOME_OVERRIDE: fakeHome, CLAUDE_CONFIG_DIR: join(fakeHome, '.claude') };
+  delete hookEnv.CLAUDE_PROJECT_DIR;
+  const run = (command) => {
+    const input = JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, permission_mode: 'bypassPermissions',
+      cwd: repo, session_id: 'wire-proc-sess', agent_id: 'wire-proc-agent' });
+    const h = spawnSync(process.execPath, [join(PLUGIN, 'hooks', 'bash-tail.mjs')], { cwd: repo, env: hookEnv, input, encoding: 'utf8', windowsHide: true });
+    assert.equal(h.status, 0, h.stderr);
+    return h.stdout ? (JSON.parse(h.stdout)?.hookSpecificOutput?.updatedInput?.command ?? `no updatedInput: ${h.stdout.slice(0, 300)}`) : `no output: ${h.stderr}`;
+  };
+  const compare = (orig, label) => {
+    const real = spawnSync(bashExe(), ['-c', orig], { cwd: repo, encoding: 'utf8', windowsHide: true });
+    if (real.error) return null;
+    const cmd = run(orig);
+    assert.ok(cmd && /code-index\.mjs"? grep --orig /.test(cmd), `${label}: the hook rewrote the command: ${cmd}`);
+    const mine = spawnSync(bashExe(), ['-c', cmd], { cwd: repo, env: hookEnv, encoding: 'utf8', windowsHide: true });
+    assert.deepEqual(sortedLines(mine.stdout), sortedLines(real.stdout), `${label}: stdout (${mine.stderr})`);
+    assert.equal(mine.status, real.status, `${label}: exit code`);
+    return real;
+  };
+  const hit = compare('grep -rnw fetchUserRecord src', 'match');
+  if (!hit) return t.skip('no real grep on this machine');
+  assert.equal(hit.status, 0); assert.ok(sortedLines(hit.stdout).length >= 3);
+  const miss = compare('grep -rnw noSuchIdentifierAnywhere src', 'no match');
+  assert.equal(miss.status, 1); assert.equal(miss.stdout, '');
+  // a file edited after the build, not committed: the rewritten command must still print what real grep prints
+  const other = join(repo, 'src', 'other.js');
+  const before = readFileSync(other, 'utf8');
+  try {
+    writeFileSync(other, before + 'export const y = fetchUserRecord(3);\nexport const z = lateAddedIdent(4);\n');
+    const edited = compare('grep -rnw fetchUserRecord src', 'edited file');
+    assert.ok(sortedLines(edited.stdout).some((l) => /fetchUserRecord\(3\)/.test(l)), 'the edit is in real grep output');
+    const late = compare('grep -rnw lateAddedIdent src', 'edited file, new identifier');
+    assert.equal(late.status, 0);
+  } finally { writeFileSync(other, before); }
+});
