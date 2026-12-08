@@ -1,0 +1,4 @@
+{"type":"user","uuid":"s-u1","isSidechain":true,"agentId":"s1","cwd":"/work/demo/app","gitBranch":"feat/widget","timestamp":"2026-01-01T10:00:10.000Z","message":{"role":"user","content":"Brief: list every caller of fetch_display_name."}}
+{"type":"assistant","uuid":"s-a1","isSidechain":true,"timestamp":"2026-01-01T10:00:11.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Working on it, first pass."}]}}
+{"type":"assistant","uuid":"s-a2","isSidechain":true,"timestamp":"2026-01-01T10:00:20.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t9","name":"Bash","input":{"command":"rg fetch_display_name"}}]}}
+{"type":"assistant","uuid":"s-a3","isSidechain":true,"timestamp":"2026-01-01T10:00:30.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Final report: two callers found in app.js and view.js."}]}}
