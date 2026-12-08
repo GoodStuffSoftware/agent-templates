@@ -403,7 +403,7 @@ test('decision: a globbed node --test is rewritten into the queue; an already-qu
 test('decision: the rewrite note is at most 160 characters, for one class or several', async () => {
   const rw = await dec('node --test plugins/agent-companion/tests/*.test.mjs', { mode: 'rewrite' });
   assert.ok(rw.text.length <= 160, `${rw.text.length}: ${rw.text}`);
-  assert.match(rw.text, /^Heavy command (/);
+  assert.ok(rw.text.startsWith('Heavy command ('));
   const many = await dec('npm run test:e2e && npx vitest run && node --test tests/ && npm ci', { mode: 'rewrite' });
   assert.ok(many.text.length <= 160, `${many.text.length}: ${many.text}`);
   assert.ok(rewriteNote('x'.repeat(400), ['y'.repeat(400)]).length <= 160);
