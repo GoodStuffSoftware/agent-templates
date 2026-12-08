@@ -276,6 +276,19 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "^(Write|Edit|MultiEdit|NotebookEdit)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/lesson-recall.mjs"
+            ],
+            "timeout": 5
+          }
+        ]
       }
     ],
     "SessionStart": [
@@ -425,6 +438,18 @@
               "${CLAUDE_PLUGIN_ROOT}/hooks/checkpoint-trigger.mjs",
               "--event",
               "compact"
+            ],
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/code-store.mjs"
             ],
             "timeout": 5
           }
@@ -597,6 +622,18 @@
             "command": "node",
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/hooks/ladder-check.mjs"
+            ],
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/code-store.mjs"
             ],
             "timeout": 5
           }
@@ -889,6 +926,19 @@
               "${CLAUDE_PLUGIN_ROOT}/hooks/checkpoint-trigger.mjs",
               "--event",
               "chapter"
+            ],
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "^(Write|Edit|MultiEdit|NotebookEdit)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/code-store.mjs"
             ],
             "timeout": 5
           }

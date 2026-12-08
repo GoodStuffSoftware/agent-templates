@@ -1,0 +1,162 @@
+// Shared helpers for the code index hooks (hooks/code-store.mjs, hooks/lesson-recall.mjs): option gates, a read-only DB open that
+// fails open, telemetry/code-index.jsonl rows, detached hidden CLI kicks, per-view debounce stamps, dirty marks and the small
+// per-agent state file ("named symbols" and "already recalled files").
+//
+// Hook rules (plan 1.7): no WASM, no parse, no process except the detached hidden kick, SQLite read-only with a 50 ms busy timeout,
+// every error fails open. This module statically imports only node builtins and context.mjs; db.mjs and repos.mjs load on demand
+// (loadDb / loadRepos), so a hook whose feature is off pays nothing.
+//
+// Test seam: when AC_CODE_INDEX_KICK_LOG names a file, kickCli appends the argument list as a JSON line there instead of spawning.
+
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { appendLog, opt, stateDir } from './context.mjs';
+
+const CLI = fileURLToPath(new URL('../../scripts/code-index.mjs', import.meta.url));
+
+/** True when every named option is on. A missing option reads as off. */
+export function gateOn(...names) {
+  try { return names.every((n) => opt(n, false) === true); } catch { return false; }
+}
+
+/** <state>/state/code-index (not created here). */
+export function indexDir() { return join(stateDir(), 'code-index'); }
+
+let _repos;
+/** repos.mjs (hashId, normPath, readHead, gitDirs), loaded once. */
+export async function loadRepos() { return (_repos ??= await import('../../scripts/lib/code-index/repos.mjs')); }
+let _db;
+export async function loadDb() { return (_db ??= await import('../../scripts/lib/code-index/db.mjs')); }
+
+/** Nearest folder at or above `start` that holds a .git entry, else null. */
+export function findRoot(start) {
+  try {
+    let d = String(start || '');
+    if (!d) return null;
+    for (let i = 0; i < 40; i++) {
+      if (existsSync(join(d, '.git'))) return d;
+      const up = dirname(d);
+      if (up === d) return null;
+      d = up;
+    }
+  } catch { /* fail open */ }
+  return null;
+}
+
+/** Stable per-view key (16 hex): the telemetry hash of the normalised view path. */
+export async function viewKey(root) { const r = await loadRepos(); return r.hashId(r.normPath(root)); }
+
+/** Read-only code.db handle (busy timeout 50 ms), or null when it is missing, old or unreadable. Caller closes it. */
+export async function openIndexRo() {
+  try {
+    const m = await loadDb();
+    const p = join(indexDir(), 'code.db');
+    if (!existsSync(p)) return null;
+    return m.openCodeDb({ path: p, readOnly: true, busyTimeoutMs: 50 });
+  } catch { return null; }
+}
+
+export function closeQuiet(db) { try { db && db.close(); } catch { /* ignore */ } }
+
+/** One telemetry/code-index.jsonl row. `p` is the hook payload (session and agent ids). */
+export function logRow(feature, action, p, fields = {}) {
+  try {
+    appendLog('code-index.jsonl', {
+      ts: Date.now(), session_id: String(p?.session_id ?? ''), session: String(p?.session_id ?? ''),
+      agent: String(p?.agent_id ?? ''), feature, action, ...fields,
+    });
+  } catch { /* telemetry never changes a hook */ }
+}
+
+/** Start `node scripts/code-index.mjs <args>` detached and hidden; returns true when started (or logged under the test seam). */
+export function kickCli(args, { cwd } = {}) {
+  try {
+    const stub = process.env.AC_CODE_INDEX_KICK_LOG;
+    if (stub) { appendFileSync(stub, JSON.stringify(args) + '\n'); return true; }
+    if (!existsSync(CLI)) return false;
+    const child = spawn(process.execPath, [CLI, ...args], { detached: true, windowsHide: true, stdio: 'ignore', cwd: cwd || undefined });
+    child.on('error', () => { /* a failed kick is never an error for the hook */ });
+    child.unref();
+    return true;
+  } catch { return false; }
+}
+
+const safe = (s) => String(s).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 64);
+
+/**
+ * true when `name`/`key` last fired more than `ms` ago (or never); the stamp is touched in the same call, so concurrent hooks
+ * may both pass once, which only costs a second single-flight kick.
+ */
+export function debounce(name, key, ms, now = Date.now()) {
+  try {
+    const dir = join(indexDir(), 'stamps');
+    const f = join(dir, `${safe(name)}-${safe(key)}`);
+    let age = Infinity;
+    try { age = now - statSync(f).mtimeMs; } catch { /* no stamp yet */ }
+    if (age < ms) return false;
+    mkdirSync(dir, { recursive: true });
+    try { utimesSync(f, new Date(now), new Date(now)); } catch { writeFileSync(f, String(now)); }
+    return true;
+  } catch { return false; }
+}
+
+/** Age in ms of a file in the index dir, or Infinity when it does not exist. */
+export function ageMs(name, now = Date.now()) {
+  try { return now - statSync(join(indexDir(), name)).mtimeMs; } catch { return Infinity; }
+}
+
+/** Append one root-relative path to dirty/<view key>.jsonl: {"path":"a/b.mjs"} per line. */
+export function appendDirty(key, relPath, now = Date.now()) {
+  try {
+    const dir = join(indexDir(), 'dirty');
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, `${safe(key)}.jsonl`), JSON.stringify({ path: relPath }) + '\n');
+    return true;
+  } catch { return false; }
+}
+
+function agentFile(sid, aid) {
+  const h = createHash('sha256').update(`${sid}\0${aid || ''}`).digest('hex').slice(0, 16);
+  return join(indexDir(), 'agents', `${h}.json`);
+}
+
+/** Per-agent state: { symbols: string[] (names the agent searched for, newest last, max 5), recalled: string[] (files already recalled) }. */
+export function readAgentState(sid, aid) {
+  try {
+    const o = JSON.parse(readFileSync(agentFile(sid, aid), 'utf8'));
+    return { symbols: Array.isArray(o.symbols) ? o.symbols : [], recalled: Array.isArray(o.recalled) ? o.recalled : [] };
+  } catch { return { symbols: [], recalled: [] }; }
+}
+
+export function writeAgentState(sid, aid, state) {
+  try {
+    const f = agentFile(sid, aid);
+    mkdirSync(dirname(f), { recursive: true });
+    writeFileSync(f, JSON.stringify({ symbols: (state.symbols || []).slice(-5), recalled: (state.recalled || []).slice(-500) }));
+    return true;
+  } catch { return false; }
+}
+
+/** Record a symbol name the agent searched for (read-cap's narrowing reads it back). */
+export function noteNamedSymbol(sid, aid, name) {
+  const s = readAgentState(sid, aid);
+  s.symbols = [...s.symbols.filter((x) => x !== name), String(name)];
+  return writeAgentState(sid, aid, s);
+}
+
+export const namedSymbols = (sid, aid) => readAgentState(sid, aid).symbols;
+
+/** The file paths a Pre/PostToolUse edit payload touches (Edit, Write, MultiEdit: file_path; NotebookEdit: notebook_path). */
+export function editedPath(p) {
+  const i = p?.tool_input;
+  const f = i && (i.file_path || i.notebook_path);
+  return typeof f === 'string' && f ? f : null;
+}
+
+/** Hook entry guard: run `main` only when this file is the process script (so tests can import the handlers). */
+export function isMain(metaUrl) {
+  try { return !!process.argv[1] && resolve(fileURLToPath(metaUrl)) === resolve(process.argv[1]); } catch { return false; }
+}
