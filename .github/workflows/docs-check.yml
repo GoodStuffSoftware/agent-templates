@@ -1,7 +1,7 @@
 name: docs-check
 
 # Runs the docs standard's Markdown check (plugins/agent-companion/skills/docs-standard/SKILL.md,
-# rule 8 and relative links; decision: docs/adr/0012-docs-standard.md).
+# rules 2 and 8 and relative links; decision: docs/adr/0012-docs-standard.md).
 # The command is the one in that skill's Checks section, so a local run and
 # this job cannot drift apart. It takes a few seconds.
 on:
@@ -38,4 +38,4 @@ jobs:
           node-version-file: .node-version
 
       - name: Check Markdown
-        run: npx --yes -p markdownlint-cli2@0.24.2 -p markdownlint-rule-relative-links@5.1.4 markdownlint-cli2
+        run: npx --yes -p markdownlint-cli2@0.24.2 -p markdownlint-rule-relative-links@5.1.4 -p markdownlint-rule-search-replace@1.2.0 markdownlint-cli2
