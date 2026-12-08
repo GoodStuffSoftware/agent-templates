@@ -45,11 +45,13 @@
 // "mid-run") and to the agent's events file, which hooks/runaway-check.mjs
 // reads at SubagentStop to tell the lead.
 
-import { readStdin, opt, passthrough, deny, recordDenial, callerIsSubagent, appendLog, writeAndExit } from './lib/context.mjs';
-import { knowledgeBeforeTool } from './lib/knowledge-hook.mjs';
-import { codeGraphBeforeTool } from './lib/code-graph-nudge.mjs';
+import './lib/compile-cache.mjs'; // first: it turns the V8 compile cache on before the modules below are loaded
 import { fileURLToPath } from 'node:url';
 import { realpathSync } from 'node:fs';
+
+// Loaded after the compile cache is on (a static import graph is compiled before any code runs).
+const { readStdin, opt, passthrough, deny, recordDenial, callerIsSubagent, appendLog, writeAndExit } = await import('./lib/context.mjs');
+const { knowledgeBeforeTool } = await import('./lib/knowledge-hook.mjs');
 
 const IS_MAIN = (() => { try { return !!process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]); } catch { return false; } })();
 const DEF_SHAPE = /^(?:(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let|var|def|fn|struct|trait)\s+)?([A-Za-z_][A-Za-z0-9_]{2,})$/;
@@ -89,23 +91,10 @@ export async function codeGraphUnlessIndexed(p) {
     if (String(opt('code_graph', 'off')).trim().toLowerCase() !== 'nudge') return '';
     const { indexActiveFor } = await import('./lib/code-index-hook.mjs');
     if (indexActiveFor(p?.cwd)) return '';
+    const { codeGraphBeforeTool } = await import('./lib/code-graph-nudge.mjs');
     return await codeGraphBeforeTool(p);
   } catch { return ''; }
 }
-import { noteHeld } from './lib/release-watch-state.mjs';
-import { resolveAgentTranscript } from './lib/runaway.mjs';
-import {
-  readContextSignal, claimSignals, claimOnce, recordEvent, subagentNoticeText, noticeVariant, pruneContextState,
-} from './lib/subagent-context.mjs';
-import {
-  CEILING_DEFAULT_TOKENS, CEILING_REPEAT_DEFAULT_TOKENS, CEILING_LOG, ceilingCheck,
-} from './lib/context-ceiling.mjs';
-import { HANDOFF_LOG, handoffThreshold, warnThreshold, warnText, handoffConfig, handoffActive, noteFirst, repeatDue, hardCheck, handoffRow, denyText, noteDeny, clearDeny, streakPrefix } from './lib/handoff-limit.mjs';
-import { STEP_LOG, stepBudgetCheck, readBrief } from './lib/step-budget.mjs';
-import { writeAutoHandoff, existingAutoHandoff } from './lib/auto-handoff.mjs';
-import { longRunCheck, logLongRun } from './lib/long-run.mjs';
-import { allowanceNote, allowanceWatch } from './lib/plan-allowance.mjs';
-
 if (IS_MAIN) try {
   const p = readStdin();
   // Knowledge action triggers (lib/knowledge-hook.mjs, docs/KNOWLEDGE.md section B): runs for the lead too, so the lead's early exit is below it.
@@ -118,6 +107,15 @@ if (IS_MAIN) try {
     if (leadContext) writeAndExit(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: leadContext } }));
     passthrough();
   }
+  // Only a subagent needs the rest, so the lead's calls never load it.
+  const { resolveAgentTranscript } = await import('./lib/runaway.mjs');
+  const { readContextSignal, claimSignals, claimOnce, recordEvent, subagentNoticeText, noticeVariant, pruneContextState } = await import('./lib/subagent-context.mjs');
+  const { CEILING_DEFAULT_TOKENS, CEILING_REPEAT_DEFAULT_TOKENS, CEILING_LOG, ceilingCheck } = await import('./lib/context-ceiling.mjs');
+  const { HANDOFF_LOG, handoffThreshold, warnThreshold, warnText, handoffConfig, handoffActive, noteFirst, repeatDue, hardCheck, handoffRow, denyText, noteDeny, clearDeny, streakPrefix } = await import('./lib/handoff-limit.mjs');
+  const { STEP_LOG, stepBudgetCheck, readBrief } = await import('./lib/step-budget.mjs');
+  const { writeAutoHandoff, existingAutoHandoff } = await import('./lib/auto-handoff.mjs');
+  const { longRunCheck, logLongRun } = await import('./lib/long-run.mjs');
+  const { allowanceNote, allowanceWatch } = await import('./lib/plan-allowance.mjs');
   const threshold = handoffThreshold(p.agent_type); // 110000 for the lower rungs, 130000 for sonnet high/xhigh, 120000 for the opus rungs (options)
   const warnAt = warnThreshold(p.agent_type);
   const ceiling = opt('subagent_ceiling_tokens', CEILING_DEFAULT_TOKENS);
@@ -175,7 +173,7 @@ if (IS_MAIN) try {
       if (!autoAtHard && handoffOn && !hard.held && opt('subagent_auto_handoff', true) !== false) autoAtHard = existingAutoHandoff(p, getBrief());
     } catch { /* advisory */ }
     appendLog(HANDOFF_LOG, hard.row);
-    if (hard.held) { try { noteHeld(p); } catch { /* advisory */ } }
+    if (hard.held) { try { (await import('./lib/release-watch-state.mjs')).noteHeld(p); } catch { /* advisory */ } }
     recordDenial('handoff-hard-limit', p, hard.held ? `${p.tool_name} while the release hold is on` : `${p.tool_name} at ${sig.ctx} tokens, limit ${hcfg.hard}`);
     deny(streakPrefix(noteDeny(p.agent_id)) + denyText(sig ? sig.ctx : 0, hcfg.hard, noticeVariant(getBrief(), p.agent_type), hard.why, hard.held, autoAtHard));
   }

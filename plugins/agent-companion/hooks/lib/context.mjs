@@ -2169,7 +2169,11 @@ export function runningCopyStamp(cwd, sid, loadedAtMs) {
   return out;
 }
 
+// Set once a hook process has read its payload: a hook lives well under a second, so inside it a settings file is stat-ed
+// once (readSettings) instead of on every opt() call. Code that never calls readStdin (tests, scripts) keeps the per-call stat.
+let _hookProcess = false;
 export function readStdin() {
+  _hookProcess = true;
   try {
     let raw = readFileSync(0, 'utf8') || '';
     // PowerShell prepends a UTF-8 BOM to piped stdin on Windows. Without this
@@ -2230,10 +2234,15 @@ export function stateRootPath() {
   return process.env.AGENT_COMPANION_STATE_DIR || join(claudeDir(), 'agent-companion');
 }
 
+// mkdir only when the directory is missing: a hook asks for the same three directories on every call, and a stat is cheaper than mkdir.
+function ensureDir(d) {
+  try { if (!existsSync(d)) mkdirSync(d, { recursive: true }); } catch { /* fail open */ }
+}
+
 export function stateRoot() {
   const d = stateRootPath();
   try {
-    mkdirSync(d, { recursive: true });
+    ensureDir(d);
     const readme = join(d, 'README.txt');
     if (!existsSync(readme)) {
       try { writeFileSync(readme, STATE_ROOT_README, { flag: 'wx' }); } catch { /* race or unwritable: fine */ }
@@ -2244,13 +2253,13 @@ export function stateRoot() {
 
 export function telemetryDir() {
   const d = join(stateRoot(), 'telemetry');
-  try { mkdirSync(d, { recursive: true }); } catch { /* fail open */ }
+  ensureDir(d);
   return d;
 }
 
 export function stateDir() {
   const d = join(stateRoot(), 'state');
-  try { mkdirSync(d, { recursive: true }); } catch { /* fail open */ }
+  ensureDir(d);
   return d;
 }
 
@@ -2261,7 +2270,7 @@ export function stateDir() {
 // operator's brevity toggles and standing rules.
 export function configDir() {
   const d = join(stateRoot(), 'config');
-  try { mkdirSync(d, { recursive: true }); } catch { /* fail open */ }
+  ensureDir(d);
   return d;
 }
 
@@ -2345,7 +2354,7 @@ export function configFileStatus(root = stateRootPath()) {
 export function dataDir() {
   const d = process.env.CLAUDE_PLUGIN_DATA || preferredDataDir()
     || join(pluginDataRoot(), 'agent-companion-agent-templates');
-  try { mkdirSync(d, { recursive: true }); } catch { /* fail open */ }
+  ensureDir(d);
   return d;
 }
 
@@ -2483,16 +2492,17 @@ function currentMarketplace() {
 // rest of this file relies on, where every resolver recomputes at call time.
 const _settingsCache = new Map(); // path -> { mtimeMs, size, parsed }
 function readSettings(file) {
+  if (_hookProcess) { const memo = _settingsCache.get(file); if (memo?.seen) return memo.parsed; }
   let st = null;
-  try { st = statSync(file); } catch { return null; } // absent: the common case
+  try { st = statSync(file); } catch { if (_hookProcess) _settingsCache.set(file, { seen: true, parsed: null }); return null; } // absent: the common case
   const hit = _settingsCache.get(file);
-  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.parsed;
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) { if (_hookProcess) hit.seen = true; return hit.parsed; }
   let parsed = null;
   try {
     const obj = JSON.parse(readFileSync(file, 'utf8'));
     if (obj && typeof obj === 'object' && !Array.isArray(obj)) parsed = obj;
   } catch { /* unreadable or malformed: indistinguishable from absent, on purpose */ }
-  _settingsCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, parsed });
+  _settingsCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, parsed, seen: _hookProcess });
   return parsed;
 }
 
