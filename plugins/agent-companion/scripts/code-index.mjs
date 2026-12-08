@@ -13,7 +13,7 @@
 // more gives `index: partial` and a background catch-up. Heavy work goes through index-worker (resource queue box:4).
 // Every spawn sets windowsHide: true. Fail open: a failing query prints one error line.
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, readdirSync, statSync, renameSync, unlinkSync, writeSync } from 'node:fs';
 import { join, resolve, basename } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -25,7 +25,7 @@ import { openSearchDb, search, formatSearch, outline, formatOutline } from './li
 import { reindexPaths, reindexView, checkAnchors, gcOrphanContent } from './lib/code-index/indexer.mjs';
 import { sweepViews } from './lib/code-index/sweep.mjs';
 import { startWorker, runJob, planWorker, queueScript, loadParser } from './lib/code-index/index-worker.mjs';
-import { runGrepCommand, dbIndex } from './lib/code-index/grep-compat.mjs';
+import { runGrepCommand, dbIndex, runOriginal } from './lib/code-index/grep-compat.mjs';
 import { normPath, hashId, readHead, discoverRepos, listViews, git } from './lib/code-index/repos.mjs';
 import { parseAnchors, readMemoryAnchors, suggestDerivedAnchors, storeFrontmatterAnchors, hash8 } from './lib/code-index/anchors.mjs';
 import { ingestMany, linkUnlinkedSessions, purgeTranscripts, pruneOlderThan, transcriptStats } from './lib/code-index/transcripts.mjs';
@@ -63,17 +63,41 @@ function row(action, fields) {
 
 // ---------- dirty list ----------
 const dirtyFile = (view) => join(codeIndexDir(), 'dirty', `${hashId(normPath(view.path))}.jsonl`);
-function readDirty(view) {
-  const set = new Set();
-  try {
-    for (const line of readFileSync(dirtyFile(view), 'utf8').split('\n')) {
-      if (!line.trim()) continue;
-      try { const o = JSON.parse(line); const p = typeof o === 'string' ? o : o.path; if (p) set.add(String(p).replace(/\\/g, '/')); } catch { set.add(line.trim().replace(/\\/g, '/')); }
-    }
-  } catch { /* none */ }
-  return [...set];
+function parseDirty(text, set) {
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    try { const o = JSON.parse(line); const p = typeof o === 'string' ? o : o.path; if (p) set.add(String(p).replace(/\\/g, '/')); } catch { set.add(line.trim().replace(/\\/g, '/')); }
+  }
 }
-function clearDirty(view) { try { unlinkSync(dirtyFile(view)); } catch { /* gone */ } }
+const STALE_WORK_MS = 5 * 60 * 1000;
+/**
+ * Take the dirty list: the file is renamed to a private work file first, so a path the hook appends meanwhile lands in a new file
+ * and is never cleared with the ones handled here. Work files a crashed run left (older than 5 min) are taken too.
+ * Returns { paths, done(ok) }: done(true) drops what was taken, done(false) puts it back for the next run.
+ */
+function takeDirty(view) {
+  const f = dirtyFile(view);
+  const mine = `${f}.${process.pid}.work`;
+  const works = [];
+  try { renameSync(f, mine); works.push(mine); } catch (e) { if (e && e.code !== 'ENOENT') throw e; }
+  try {
+    const base = basename(f);
+    for (const n of readdirSync(join(f, '..'))) {
+      if (!n.startsWith(`${base}.`) || !n.endsWith('.work') || join(f, '..', n) === mine) continue;
+      const p = join(f, '..', n);
+      try { if (Date.now() - statSync(p).mtimeMs > STALE_WORK_MS) { const w = `${p}.${process.pid}`; renameSync(p, w); works.push(w); } } catch { /* another run took it */ }
+    }
+  } catch { /* no directory yet */ }
+  const set = new Set();
+  for (const w of works) { try { parseDirty(readFileSync(w, 'utf8'), set); } catch { /* unreadable: nothing to take */ } }
+  return {
+    paths: [...set],
+    done(ok) {
+      for (const w of works) { try { unlinkSync(w); } catch { /* gone */ } }
+      if (!ok && set.size) { try { appendFileSync(f, [...set].map((p) => `${p}\n`).join('')); } catch { /* the sweep still finds the edit */ } }
+    },
+  };
+}
 
 // ---------- views ----------
 function viewsOf(db) {
@@ -101,29 +125,40 @@ export async function freshen(cwd, { force = false, cap = INLINE_CAP } = {}) {
     const view = viewContaining(viewsOf(ro), cwd);
     if (!view) return res;
     res.view = view;
-    const dirty = readDirty(view);
     const head = readHead(view.path);
     const moved = !!(head && view.head && head !== view.head);
     const due = force || !view.swept_at || Date.now() - view.swept_at >= SWEEP_MIN_MS;
-    if (!dirty.length && !moved && !due) return res;
+    const dirtyPending = existsSync(dirtyFile(view));
+    if (!dirtyPending && !moved && !due) return res;
     closeDb(ro); ro = null;
+    const taken = dirtyPending ? takeDirty(view) : { paths: [], done() {} };
+    const dirty = taken.paths;
+    let handled = false;
+    try {
     const db = openCodeDb({ busyTimeoutMs: 300 });
     try {
       const parser = await loadParser();
       let kick = false;
       if (dirty.length) {
         if (dirty.length > cap) { res.partial = true; kick = true; res.why = 'dirty over cap'; }
-        else { const r = await reindexPaths(db, view.path, dirty, { parser }); res.changed += (r.added || 0) + (r.changed || 0) + (r.deleted || 0); clearDirty(view); }
+        else {
+          const r = await reindexPaths(db, view.path, dirty, { parser });
+          res.changed += (r.added || 0) + (r.changed || 0) + (r.deleted || 0);
+          if (r.ok === false || r.errors > 0 || r.skipped > 0) { res.partial = true; res.why = `dirty paths not all indexed${r.reason ? `: ${r.reason}` : ''}`; } else handled = true;
+        }
       }
       const reindex = async ({ root, head: h, changes, full, partial }) => {
         if (full || partial || changes.length > cap) { res.partial = true; kick = true; res.why = full ? 'head moved, no diff' : 'changes over cap'; throw new Error('over-cap'); }
         if (changes.length) { const r = await reindexPaths(db, root, changes.map((c) => c.path), { parser }); res.changed += (r.added || 0) + (r.changed || 0) + (r.deleted || 0); }
         db.prepare('UPDATE view SET head = ?, synced_at = ? WHERE view_id = ?').run(h || view.head, Date.now(), view.view_id);
       };
-      await sweepViews(db, { viewId: view.view_id, mode: 'quick', minIntervalMs: force ? 0 : SWEEP_MIN_MS, reindex, userDirs: undefined });
+      // A HEAD move is caught up at once, whatever the last sweep's age.
+      const sw = await sweepViews(db, { viewId: view.view_id, mode: 'quick', minIntervalMs: force || moved ? 0 : SWEEP_MIN_MS, reindex, userDirs: undefined });
+      for (const v of sw.views) if (v.status === 'error' || v.status === 'missing') { res.partial = true; res.why = res.why || `sweep ${v.status}${v.error ? `: ${String(v.error).slice(0, 40)}` : ''}`; }
       if (kick) startWorker({ kind: 'view', root: view.path, excludes: String(opt('code_store_excludes', '')) });
     } finally { closeDb(db); }
-  } catch (e) { res.why = String(e?.message || e).slice(0, 80); } finally { closeDb(ro); }
+    } finally { taken.done(handled); }
+  } catch (e) { res.partial = true; res.why = String(e?.message || e).slice(0, 80); } finally { closeDb(ro); }
   return res;
 }
 
@@ -161,8 +196,9 @@ async function cmdOutline({ flags, pos }) {
 
 function execOriginal(orig, cwd, reason) {
   row('fallback-exec', { reason });
-  const r = spawnSync('bash', ['-c', orig], { cwd, windowsHide: true, stdio: ['inherit', 'pipe', 'pipe'], maxBuffer: 1 << 30 });
-  const res = r.error ? spawnSync(orig, { cwd, shell: true, windowsHide: true, stdio: ['inherit', 'pipe', 'pipe'], maxBuffer: 1 << 30 }) : r;
+  // Git Bash (never System32's WSL bash.exe); with none, the command's own words run directly. Never a cmd.exe shell.
+  const res = runOriginal(orig, { cwd });
+  if (res.error) { writeSync(2, `code-index: cannot run the original command: ${String(res.error.message || res.error).slice(0, 120)}\n`); return 127; }
   if (res.stdout?.length) writeSync(1, res.stdout);
   if (res.stderr?.length) writeSync(2, res.stderr);
   return res.status ?? 1;

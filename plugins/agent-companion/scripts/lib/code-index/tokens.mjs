@@ -44,9 +44,18 @@ export function extractIdentifiers(text) {
   return String(text).match(IDENT_RE) || [];
 }
 
+// Every maximal [A-Za-z0-9_]+ run of the text, as grep -w and \b see it. regexRequiredTokens asks for the whole form of such a
+// run, so the bag holds it even where IDENT_RE joins runs (x-getUser, getUser$x, data-userId) or does not start one (404, 2fa).
+const WORD_RUN_RE = /[A-Za-z0-9_]+/g;
+
 export function tokenBag(text) {
+  const s = String(text);
   const set = new Set();
-  for (const id of extractIdentifiers(text)) for (const t of identifierTokens(id)) set.add(t);
+  for (const id of extractIdentifiers(s)) for (const t of identifierTokens(id)) set.add(t);
+  for (const run of s.match(WORD_RUN_RE) || []) {
+    const whole = splitIdentifier(run).join('');
+    if (whole) set.add(whole);
+  }
   return [...set];
 }
 

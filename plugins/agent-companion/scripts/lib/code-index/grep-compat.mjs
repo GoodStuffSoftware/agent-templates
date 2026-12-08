@@ -37,7 +37,8 @@
 // names sort the same either way. rg orders multi-file output nondeterministically (threads); here it is path-sorted. On win32
 // rg prints "\" between the directory it walked and the rest; so does this.
 
-import { lstatSync, readFileSync, existsSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync, existsSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { resolve, relative, isAbsolute, join } from 'node:path';
 import { regexRequiredTokens } from './tokens.mjs';
 
@@ -261,7 +262,7 @@ export function compileGrepPattern(parsed) {
   if (parsed.smartCase && !parsed.caseSensitive) insensitive = !/[A-Z]/.test(pattern);
   let regex;
   try { regex = new RegExp(src, insensitive ? 'i' : ''); } catch { return { error: 'regex does not compile' }; }
-  return { regex, plan, usesBoundary, usesLineEnd };
+  return { regex, plan, usesBoundary, usesLineEnd, insensitive };
 }
 
 // ---------- index access over code.db ----------
@@ -276,12 +277,19 @@ export function dbIndex(db, viewId) {
   const hasStmt = db.prepare('SELECT 1 AS x FROM view_file WHERE view_id = ? AND path = ?');
   const candStmt = db.prepare(
     'SELECT vf.path AS path FROM content_fts JOIN view_file vf ON vf.content_id = content_fts.rowid WHERE content_fts MATCH ? AND vf.view_id = ?');
+  const allStmt = db.prepare('SELECT path, mtime_ms, size FROM view_file WHERE view_id = ?');
+  const underStmt = db.prepare("SELECT path, mtime_ms, size FROM view_file WHERE view_id = ?1 AND (path = ?2 OR path LIKE ?3 ESCAPE '\\')");
   return {
     candidates(plan) {
       const match = plan.tokens.map(q).join(plan.mode === 'any' ? ' OR ' : ' AND ');
       return candStmt.all(match, viewId).map((r) => r.path);
     },
     has(path) { return !!hasStmt.get(viewId, path); },
+    /** Map path -> { mtime_ms, size } of the indexed files at or under a root-relative path ('' = all), as recorded when indexed. */
+    entries(rel) {
+      const rows = rel === '' ? allStmt.all(viewId) : underStmt.all(viewId, rel, `${rel.replace(/[\\%_]/g, '\\$&')}/%`);
+      return new Map(rows.map((r) => [r.path, { mtime_ms: r.mtime_ms, size: r.size }]));
+    },
   };
 }
 
@@ -304,6 +312,96 @@ function pathCompare(win) {
   };
 }
 
+const MAX_WALK_ENTRIES = 50000;
+const MAX_CHANGED = 200;
+const MAX_IGNORE_CHECKS = 8;
+
+/** True when git ignores the root-relative path (a directory with a trailing slash); null when git cannot say. */
+function gitIgnored(root, rel) {
+  const r = spawnSync('git', ['check-ignore', '-q', '--', rel], { cwd: root, windowsHide: true, stdio: 'ignore' });
+  if (r.error) return null;
+  return r.status === 0 ? true : r.status === 1 ? false : null;
+}
+
+/**
+ * What grep -r / rg would read under each scope against what the index holds. { why } when the answer cannot be provably the
+ * real one: a file on disk the index does not have (new, ignored, vendored, oversize, binary, .git for grep), an entry that is not a
+ * regular file, or a scope too large to check. { changed } otherwise: the indexed files whose mtime or size differ from the
+ * indexed ones (edited since): the caller scans them whatever the index says. Symlinks met while walking are skipped, as grep -r
+ * and rg do. rg skips hidden entries and git-ignored ones (git check-ignore, a few calls at most); grep -r skips nothing.
+ */
+function verifyScopes(scopes, { root, index, extra, tool, spawnIgnore }) {
+  if (typeof index.entries !== 'function') return { why: 'index cannot be checked against the disk' };
+  const isIgnored = spawnIgnore || ((rel) => gitIgnored(root, rel));
+  const changed = new Set();
+  const extraSet = new Set(extra);
+  let seen = 0;
+  let ignoreCalls = 0;
+  const judge = (rel, known) => {
+    const e = known.get(rel);
+    if (!e) return extraSet.has(rel) ? '' : 'a file in scope is not in the index';
+    let st;
+    try { st = lstatSync(join(root, rel)); } catch { return ''; } // vanished since: nothing to print for it
+    if (!st.isFile()) return 'an indexed file is no longer a regular file';
+    if (st.size !== e.size || Math.floor(st.mtimeMs) !== Number(e.mtime_ms)) {
+      changed.add(rel);
+      if (changed.size > MAX_CHANGED) return 'too many files changed since indexed';
+    }
+    return '';
+  };
+  for (const s of scopes) {
+    const known = index.entries(s.rel);
+    if (!s.isDir) {
+      const why = judge(s.rel, known);
+      if (why) return { why };
+      continue;
+    }
+    // directories holding indexed files (an unindexed directory below none of them can be tested once, as a whole)
+    const dirsWithIndexed = new Set(['']);
+    for (const p of [...known.keys(), ...extra]) {
+      let i = p.lastIndexOf('/');
+      while (i > 0) { const d = p.slice(0, i); if (dirsWithIndexed.has(d)) break; dirsWithIndexed.add(d); i = d.lastIndexOf('/'); }
+    }
+    const ignoredByRg = (rel, isDir) => {
+      if (tool !== 'rg') return false;
+      if (++ignoreCalls > MAX_IGNORE_CHECKS) return null;
+      return isIgnored(isDir ? `${rel}/` : rel);
+    };
+    const walkDir = (rel) => {
+      let ents;
+      try { ents = readdirSync(rel ? join(root, rel) : root, { withFileTypes: true }); } catch { return 'a directory in scope cannot be read'; }
+      for (const e of ents) {
+        if (++seen > MAX_WALK_ENTRIES) return 'scope is too large to check';
+        const child = rel ? `${rel}/${e.name}` : e.name;
+        if (e.isSymbolicLink()) continue;
+        if (tool === 'rg' && e.name.startsWith('.')) continue;
+        if (e.isDirectory()) {
+          if (!dirsWithIndexed.has(child)) {
+            const ig = ignoredByRg(child, true);
+            if (ig === true) continue;
+            if (ig === null) return 'cannot tell whether git ignores a directory';
+          }
+          // a directory with nothing indexed fails on its first file (an empty one is fine)
+          const why = walkDir(child);
+          if (why) return why;
+        } else if (e.isFile()) {
+          if (!known.has(child) && !extraSet.has(child)) {
+            const ig = ignoredByRg(child, false);
+            if (ig === true) continue;
+            if (ig === null) return 'cannot tell whether git ignores a file';
+          }
+          const why = judge(child, known);
+          if (why) return why;
+        } else return 'a special file in scope';
+      }
+      return '';
+    };
+    const why = walkDir(s.rel);
+    if (why) return { why };
+  }
+  return { changed };
+}
+
 const utf8Valid = (buf) => { try { new TextDecoder('utf-8', { fatal: true }).decode(buf); return true; } catch { return false; } };
 
 /**
@@ -322,7 +420,7 @@ export function answerGrep(parsed, opts = {}) {
 
   const comp = compileGrepPattern(parsed);
   if (comp.error) return notHandled(comp.error);
-  const { regex, plan, usesBoundary, usesLineEnd } = comp;
+  const { regex, plan, usesBoundary, usesLineEnd, insensitive } = comp;
 
   // operands
   const operands = parsed.operands.length ? parsed.operands : [];
@@ -367,8 +465,12 @@ export function answerGrep(parsed, opts = {}) {
   }
   if (parsed.count && tool === 'grep' && scopes.some((s) => s.isDir)) return notHandled('grep -c over a directory lists every file');
 
+  // The index is only evidence for files it holds as they were indexed: look at the disk under every scope.
+  const check = verifyScopes(scopes, { root, index, extra, tool, spawnIgnore: opts.isIgnored });
+  if (check.why) return notHandled(check.why);
+
   // candidates
-  const cands = new Set([...index.candidates(plan), ...extra]);
+  const cands = new Set([...index.candidates(plan), ...extra, ...check.changed]);
   const under = (rel, s) => (s.isDir ? (s.rel === '' || rel.startsWith(`${s.rel}/`)) : rel === s.rel);
   const cmp = pathCompare(win);
   const sep = tool === 'rg' && win ? '\\' : '/';
@@ -420,6 +522,8 @@ export function answerGrep(parsed, opts = {}) {
     if (buf.length >= 2 && ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff))) return 'UTF-16 byte order mark';
     if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return 'UTF-8 byte order mark';
     const text = buf.toString('latin1');
+    // Case folding of non-ASCII text (the Kelvin sign matches k, long s matches s, ...) depends on the locale: not provable.
+    if (insensitive && /[^\x00-\x7f]/.test(text)) return 'case-insensitive match over non-ASCII text';
     if (usesLineEnd && text.includes('\r')) return 'CR with an end-of-line anchor';
     const lines = text.split('\n');
     if (lines.length && lines[lines.length - 1] === '') lines.pop();
@@ -467,6 +571,46 @@ export function answerGrep(parsed, opts = {}) {
   const exitCode = matches.length ? 0 : 1;
   const output = parsed.source === 'tool' ? null : Buffer.from(out.join(''), 'latin1');
   return { handled: true, output, exitCode, matches, files, scanned };
+}
+
+// ---------- running the original command ----------
+
+const WSL_BASH = /[\\/](system32|syswow64|sysnative|windowsapps)[\\/]/i;
+
+/**
+ * The bash that runs a command the way the Bash tool would: Git Bash on Windows, never System32's bash.exe (WSL). Order: the
+ * invoking shell (SHELL, BASH, CLAUDE_CODE_GIT_BASH_PATH), then the bash.exe beside the git on PATH, then the usual Git for Windows
+ * folders. null when none is found (Windows only). Elsewhere: 'bash'.
+ */
+export function findBash({ env = process.env, platform = process.platform, exists = existsSync } = {}) {
+  if (platform !== 'win32') return 'bash';
+  const ok = (p) => p && /bash(\.exe)?$/i.test(p) && !WSL_BASH.test(p) && exists(p);
+  const cands = [env.CLAUDE_CODE_GIT_BASH_PATH, env.SHELL, env.BASH];
+  for (const c of cands) if (ok(c)) return c;
+  const pathDirs = String(env.PATH || env.Path || '').split(';').filter(Boolean);
+  for (const d of pathDirs) {
+    // <git>/cmd/git.exe or <git>/bin/git.exe -> <git>/bin/bash.exe
+    if (exists(join(d, 'git.exe'))) {
+      const git = d.replace(/[\\/](cmd|bin|mingw64[\\/]bin|usr[\\/]bin)$/i, '');
+      for (const rel of ['bin/bash.exe', 'usr/bin/bash.exe']) if (ok(join(git, rel))) return join(git, rel);
+    }
+  }
+  const roots = [env.ProgramFiles, env['ProgramFiles(x86)'], env.ProgramW6432, env.LOCALAPPDATA && join(env.LOCALAPPDATA, 'Programs'), 'C:/Program Files'].filter(Boolean);
+  for (const r of roots) for (const rel of ['Git/bin/bash.exe', 'Git/usr/bin/bash.exe']) if (ok(join(r, rel))) return join(r, rel);
+  return null;
+}
+
+/**
+ * Run the original grep command line and return the spawnSync result: through Git Bash (or bash); with no bash found, directly,
+ * as its own words (it was one simple command: tokenizeCommand). Never a cmd.exe shell, never WSL. { error } when it cannot run.
+ */
+export function runOriginal(orig, { cwd, encoding, maxBuffer = 1 << 30, stdin = 'inherit', bash = findBash() } = {}) {
+  const opts = { cwd, windowsHide: true, maxBuffer, stdio: [stdin, 'pipe', 'pipe'] };
+  if (encoding) opts.encoding = encoding;
+  if (bash) return spawnSync(bash, ['-c', orig], opts);
+  const argv = tokenizeCommand(orig);
+  if (!argv || !argv.length) return { error: new Error('no bash to run the command'), status: null };
+  return spawnSync(argv[0], argv.slice(1), opts);
 }
 
 /** parseGrepCommand + answerGrep. */
