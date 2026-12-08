@@ -31,6 +31,7 @@ export const OUTCOME_COUNTERS = ['git_state_calls', 'noop_wakes', 'post_compact_
 export const REREAD_TURNS = 20; // turns after a compact_boundary in which a re-read counts
 const REDO_FOLLOWON_MATCHES = 3; // earlier close matches at which a spawn is a follow-on (the alert fires at 2)
 const ENQUEUE_PAIR_MS = 50; // an enqueue answered by a dequeue this fast was not a wait
+const DIALOG_WAIT_CAP_MS = 120 * 60000; // per dialog: a question left open for hours counts as two hours at most
 
 
 const GIT_STATE_RE = /(?:^|[\s;&|(])git\s+(?:-C\s+\S+\s+|-c\s+\S+\s+)*(?:status|rev-parse|fetch|branch\s+--show-current|log\s+(?:-1\b|-n\s*1\b|--max-count[= ]1\b))/;
@@ -161,7 +162,10 @@ function onResult(s, block, ts) {
   const dlg = s.dialogs.get(id);
   if (dlg) {
     s.dialogs.delete(id);
-    if (dlg.pending.length && Number.isFinite(ts) && Number.isFinite(dlg.ts) && ts >= dlg.ts) s.counters.dialog_queue_minutes.count += (ts - dlg.ts) / 60000;
+    // the wait of the queued item: from the FIRST user-facing message that arrived while the question was open to the answer, capped
+    // per dialog (a question left open overnight is not a 1000-minute wait)
+    const first = dlg.pending.length ? dlg.pending[0] : NaN;
+    if (Number.isFinite(ts) && Number.isFinite(first) && ts >= first) s.counters.dialog_queue_minutes.count += Math.min(ts - first, DIALOG_WAIT_CAP_MS) / 60000;
   }
   if (!rec) return;
   s.tools.delete(id);
@@ -213,13 +217,14 @@ function onUser(s, j, ts) {
   if (text.startsWith('<task-notification>')) { onNotification(s, text); return; }
   const kind = j.origin?.kind;
   if (kind === 'human' || kind === 'peer') { // a person or a peer interrupted: the next wake is not "consecutive"
-    s.prevSig = closeWindow(s, s.counters, s.win, s.prevSig);
-    s.win = null; s.prevSig = null;
+    s.win = null; s.prevSig = null; // the open window was cut short: it is dropped, never compared (an interrupted check says nothing)
   }
 }
 
 function onQueue(s, j, ts) {
   if (j.operation === 'enqueue') {
+    // a background task-notification (a helper finished) is not a message somebody waited to send: it neither counts nor pairs
+    if (textOf(j.content).trimStart().startsWith('<task-notification>')) { s.lastEnq = null; return; }
     s.lastEnq = ts;
     for (const d of s.dialogs.values()) d.pending.push(ts);
   } else if (j.operation === 'dequeue' && Number.isFinite(ts) && Number.isFinite(s.lastEnq) && ts - s.lastEnq >= 0 && ts - s.lastEnq < ENQUEUE_PAIR_MS) {
