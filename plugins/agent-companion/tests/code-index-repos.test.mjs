@@ -102,6 +102,19 @@ test('exclusions: vendor dirs, extensions, user dirs by path', () => {
   assert.equal(repos.pathExclusion('src/a.mjs'), '');
 });
 
+test('exclusions: suffixed SSH keys, credential stores, keystores, tfvars, service-account json', () => {
+  for (const n of ['id_rsa_work', 'id_ed25519_sk', 'id_ecdsa_sk', 'id_ecdsa_deploy', 'home/.ssh/id_dsa_old', 'ID_RSA_WORK',
+    '.git-credentials', 'home/.htpasswd', '.pgpass', 'app.jks', 'ci/release.keystore', 'infra/prod.tfvars', 'dev.auto.tfvars',
+    'service-account.json', 'service-account-prod.json', 'gcp/service-account_ci.json']) {
+    assert.match(repos.pathExclusion(n), /^secret-file:/, n);
+  }
+  for (const n of ['id_rsa_work.pub', 'id_ed25519_sk.pub', 'id_rsa_notes.md', 'id_rsa_helper.ts', 'id_rsax.js', 'identity_rsa', 'id_ed25519.md',
+    'git-credentials.md', 'htpasswd.md', 'my.htpasswd.js', 'pgpass.js', 'jks.ts', 'keystore.js', 'keystore.md', 'tfvars.md', 'main.tf',
+    'service-accounts.md', 'service-account.md', 'service-account.json.md', 'my-service-account.json', 'service.json']) {
+    assert.equal(repos.pathExclusion(n), '', n);
+  }
+});
+
 test('parseExcludes and userExcludeDirs: dir and project:dir syntax', () => {
   const raw = 'Content/Paks; proj:gen\\out\nother:skip/\n../bad;C:/abs;#c';
   const parsed = repos.parseExcludes(raw);

@@ -277,10 +277,12 @@ export function excludesHash(dirs) {
 
 /**
  * File names that hold secrets, never indexed whatever the directory: .env* (also .envrc, .env-local), *.pem, *.key,
- * *.p12, *.pfx, .npmrc, .netrc, .pypirc, the extensionless private keys id_rsa, id_dsa, id_ecdsa and id_ed25519
- * (their .pub files pass) and *credentials*.json.
+ * *.p12, *.pfx, *.jks, *.keystore, *.tfvars, .npmrc, .netrc, .pypirc, .git-credentials, .htpasswd, .pgpass, the
+ * extensionless private keys id_rsa, id_dsa, id_ecdsa and id_ed25519 with an optional dot-free suffix (id_rsa_work,
+ * id_ed25519_sk; any file with a dot after the suffix, .pub included, passes), *credentials*.json and
+ * service-account*.json.
  */
-export const SECRET_FILE_RE = /^(?:\.env.*|.*\.(?:pem|key|p12|pfx)|\.(?:npmrc|netrc|pypirc)|id_(?:rsa|dsa|ecdsa|ed2551[9])|.*credentials.*\.json)$/i;
+export const SECRET_FILE_RE = /^(?:\.env.*|.*\.(?:pem|key|p12|pfx|jks|keystore|tfvars)|\.(?:npmrc|netrc|pypirc|git-credentials|htpasswd|pgpass)|id_(?:rsa|dsa|ecdsa|ed2551[9])(?:_[^.]*)?|.*credentials.*\.json|service-account.*\.json)$/i;
 
 /**
  * Why a repo-relative path is not indexed from its name alone (no file read): 'vendor-dir:<name>', 'user-exclude',
