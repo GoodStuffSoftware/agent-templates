@@ -4,8 +4,8 @@ How to bring a repo under the [docs standard](SKILL.md). The check command is in
 
 ## Steps
 
-1. Copy `markdownlint.jsonc` inline into the repo's `.markdownlint-cli2.jsonc` as `config`. Keep its first line, the `// docs-standard config v1` marker, so a later version is easy to spot. Only agent-templates extends the plugin path.
-2. Add `"customRules": ["markdownlint-rule-relative-links"]` and a `globs` list.
+1. Copy `markdownlint.jsonc` inline into the repo's `.markdownlint-cli2.jsonc` as `config`. Keep its first line, the `// docs-standard config v2` marker, so a later version is easy to spot. Only agent-templates extends the plugin path.
+2. Add `"customRules": ["markdownlint-rule-relative-links", "markdownlint-rule-search-replace"]` and a `globs` list.
 3. Wire the check command into the repo's existing lint script and CI gate. Copy `.github/workflows/docs-check.yml` from agent-templates only if the repo has no lint gate.
 4. If the lint gates a deploy, run it in the pre-push hook too, so a docs failure is caught before it holds back a release.
 5. In CI, use `node-version-file` with whichever of `.nvmrc` or `.node-version` the repo has.

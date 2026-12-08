@@ -7,7 +7,7 @@
 
 ## Decision
 
-Every repo follows one documentation standard with 14 rules: writing, structure and maintenance. It lives in the plugin skill `docs-standard`, which is versioned, public and reaches every project and machine. The skill ships a base Markdown lint config. This repo extends it and runs markdownlint-cli2 with the `markdownlint-rule-relative-links` custom rule, locally and in the `docs-check` workflow. Other repos copy the base config, with a comment naming its source and version. Both packages are pinned (see the command in `SKILL.md`). A reviewer reads for the rules a linter can't check.
+Every repo follows one documentation standard with 14 rules: writing, structure and maintenance. It lives in the plugin skill `docs-standard`, which is versioned, public and reaches every project and machine. The skill ships a base Markdown lint config. This repo extends it and runs markdownlint-cli2 with the `markdownlint-rule-relative-links` and `markdownlint-rule-search-replace` custom rules, locally and in the `docs-check` workflow. Other repos copy the base config, with a comment naming its source and version. All three packages are pinned (see the command in `SKILL.md`). A reviewer reads for the rules a linter can't check.
 
 ## Options rejected
 
@@ -29,6 +29,10 @@ The standard was trialled on a second repo on 2026-12-08, and the adoption guida
 1. Stage 1 (this change): everything outside `plugins/agent-companion/`, plus the new skill folder, passes the check.
 2. Stage 2 (after the 0.36.0 release merges, 2026-12-07 plan): lint `plugins/agent-companion/**`, fix it, register the skill in the feature ledger and add a changelog line.
 3. Stage 3: each other repo adopts the config the next time a change touches its docs.
+
+## Em dashes (2026-12-08)
+
+The owner's direction on 2026-12-08: "anything that points to generated text should be scrubbed. All documents should read like I have written them." Rule 2 now says so, and the check flags the em dash (U+2014) in prose through `markdownlint-rule-search-replace`, skipping code. A changelog heading format that a repo's own changelog check fixes is exempt. Repo docs outside the plugin are scrubbed on the same PR; the plugin's own docs follow in stage 2.
 
 ## Benefit measure
 

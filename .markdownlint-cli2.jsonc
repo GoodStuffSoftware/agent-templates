@@ -3,7 +3,7 @@
 {
   // The base rules live in the plugin skill; this repo extends them.
   "config": { "extends": "./plugins/agent-companion/skills/docs-standard/markdownlint.jsonc" },
-  "customRules": ["markdownlint-rule-relative-links"],
+  "customRules": ["markdownlint-rule-relative-links", "markdownlint-rule-search-replace"],
   // Globs are applied in order, so the last line adds the new skill folder
   // back after the plugin folder is excluded.
   "globs": [
