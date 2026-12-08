@@ -21,7 +21,7 @@ import { ftsMatchQuery, queryTokens, tokenBag, splitIdentifier } from './tokens.
 import { normPath } from './repos.mjs';
 import { stackMatches } from './stack.mjs';
 import { anchorsForPath } from './anchors.mjs';
-import { searchEntries } from './transcripts.mjs';
+import { searchEntries, parseSinceArg, sessionPrefixError } from './transcripts.mjs';
 
 export const KINDS = ['def', 'refs', 'text', 'file', 'transcript', 'memory', 'any'];
 export const DEFAULT_LIMIT = 20;
@@ -438,11 +438,12 @@ function clip(text, toks, n = SNIPPET_CHARS) {
   return (start > 0 ? '...' : '') + flat.slice(start, start + n) + (start + n < flat.length ? '...' : '');
 }
 
-function findTranscripts(db, query, ctx, limit) {
+function findTranscripts(db, query, ctx, limit, filt = {}) {
   if (!hasTranscripts(db)) return { hits: [], unavailable: true, needsUpgrade: _trOld.has(db) };
-  const narrow = ctx.scopeName !== 'all';
+  const filtered = !!(filt.session || filt.since != null || filt.cwd);
+  const narrow = ctx.scopeName !== 'all' && !filtered; // an explicit session, time or cwd filter replaces the repo narrowing
   const keys = new Set(ctx.views.map((v) => v.repo_key));
-  const rows = searchEntries(db, query, { schema: 'tr', limit: narrow ? Math.min(MAX_RESULTS, limit * 5) : limit });
+  const rows = searchEntries(db, query, { schema: 'tr', ...filt, limit: narrow ? Math.min(MAX_RESULTS, limit * 5) : limit });
   const toks = query.match(/[A-Za-z0-9]+/g) || [];
   const out = [];
   for (const r of rows) {
@@ -451,6 +452,7 @@ function findTranscripts(db, query, ctx, limit) {
       type: 'transcript', ts: r.ts, date: new Date(Number(r.ts)).toISOString().slice(0, 10), role: r.role,
       session: r.session_id, sessionShort: String(r.session_id).slice(0, 8), branch: r.branch || null,
       pr: r.pr ?? null, repo: r.repo_key || null, snippet: clip(r.text, toks), score: out.length,
+      sessionId: r.session_id, cwd: r.cwd || null, timestamp: new Date(Number(r.ts)).toISOString(), transcriptPath: r.source || null,
     });
   }
   return { hits: out, unavailable: false };
@@ -464,7 +466,7 @@ function unb64(s) { try { return JSON.parse(Buffer.from(String(s), 'base64url').
 export function makeCursor(queryHash, offset, snapshot) { return b64({ h: queryHash, o: offset, s: snapshot }); }
 
 function queryHashOf(query, kind, scope, opts) {
-  return createHash('sha1').update(JSON.stringify([query, kind, scope, opts.lang || '', opts.path || ''])).digest('hex').slice(0, 10);
+  return createHash('sha1').update(JSON.stringify([query, kind, scope, opts.lang || '', opts.path || '', opts.session || '', opts.since ?? '', opts.cwdPrefix || ''])).digest('hex').slice(0, 10);
 }
 
 // ---------- main entry ----------
@@ -484,7 +486,17 @@ export function search(db, query, opts = {}) {
   const q = String(query ?? '').trim();
   const res = { ok: true, query: q, kind, scope: scopeName, hits: [], total: 0, offset: 0, has_more: false, cursor: null, ambiguous: null };
   if (!KINDS.includes(kind)) return { ...res, ok: false, error: `unknown kind ${kind}` };
-  if (!q) return { ...res, ok: false, error: 'empty query' };
+  const filt = {};
+  if (kind === 'transcript') {
+    if (opts.session) { const e = sessionPrefixError(opts.session); if (e) return { ...res, ok: false, error: e }; filt.session = String(opts.session); }
+    if (opts.since != null && opts.since !== '') {
+      const t = typeof opts.since === 'number' ? opts.since : parseSinceArg(opts.since);
+      if (t === null) return { ...res, ok: false, error: 'since takes an ISO timestamp or a duration such as 36h or 7d' };
+      filt.since = t;
+    }
+    if (opts.cwdPrefix) filt.cwd = String(opts.cwdPrefix);
+  }
+  if (!q && !(kind === 'transcript' && (filt.session || filt.cwd))) return { ...res, ok: false, error: 'empty query' };
   const limit = Math.max(1, Math.min(MAX_LIMIT, Number(opts.limit) || DEFAULT_LIMIT));
   const sc = resolveScope(db, scopeName, opts);
   const snapshot = snapshotOf(sc.views);
@@ -508,7 +520,7 @@ export function search(db, query, opts = {}) {
   let all = [];
   let toks = [];
   if (kind === 'transcript') {
-    const t = findTranscripts(db, q, ctx, MAX_RESULTS);
+    const t = findTranscripts(db, q, ctx, MAX_RESULTS, filt);
     all = t.hits;
     res.transcriptsUnavailable = t.unavailable;
     res.transcriptsNeedUpgrade = !!t.needsUpgrade;
