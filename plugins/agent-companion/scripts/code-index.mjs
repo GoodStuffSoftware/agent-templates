@@ -282,11 +282,11 @@ function readLanded(now = Date.now()) {
 function writeLanded(list) {
   const f = landedFile();
   try {
-    if (!list.length) { try { unlinkSync(f); } catch { /* gone */ } return; }
+    if (!list.length) { try { unlinkSync(f); } catch { /* gone */ } return true; }
     mkdirSync(codeIndexDir(), { recursive: true });
     const tmp = `${f}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(list.slice(-50))); renameSync(tmp, f);
-  } catch { /* best effort: the branch's views then wait for the stale-view gc */ }
+    writeFileSync(tmp, JSON.stringify(list.slice(-50))); renameSync(tmp, f); return true;
+  } catch { return false; } // best effort
 }
 const queueLanded = (branch) => writeLanded([...readLanded().filter((e) => e.branch !== branch), { branch, at: Date.now() }]);
 /** Drop the worktree and branch views of `branch` and the content only they used. Returns { ran, rows, n }; ran is false when the lock was busy. */
@@ -308,8 +308,8 @@ async function cmdSweep({ flags }) {
     if (flags.landed) {
       const { ran, rows, n } = dropLandedViews(db, flags.landed);
       if (!ran) {
-        queueLanded(flags.landed);
-        out(`sweep: the index is being written by another process; views of ${flags.landed} are queued and the next sweep drops them`);
+        const kept = queueLanded(flags.landed);
+        out(`sweep: the index is being written by another process; ${kept ? `views of ${flags.landed} are queued and the next sweep drops them` : `views of ${flags.landed} could not be queued and stay until they vanish or a later --landed run`}`);
         row('sweep', { views_dropped: 0, landed: hashId(flags.landed), busy: 1 });
         return 0;
       }
