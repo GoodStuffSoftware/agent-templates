@@ -552,8 +552,21 @@ export function tokenizerStoreStale(db) {
 export function settleTokenizerMark(db) {
   if (Number(getMeta(db, 'tokenizer') || 0) >= TOKENIZER_VERSION) return true;
   if (staleLiveViews(db, { includeMissing: true }).length) return false;
-  setMeta(db, 'tokenizer', String(TOKENIZER_VERSION));
+  // Content rows no view holds any more (a dropped view's, a changed file's previous row) may still carry old-tokenizer token rows. Once the mark is
+  // set nothing re-checks them, and a later file with the same text would reuse one as current: so they go before the mark is set.
+  transaction(db, () => { purgeOrphanContent(db); setMeta(db, 'tokenizer', String(TOKENIZER_VERSION)); });
   return true;
+}
+
+function purgeOrphanContent(db) {
+  const del = db.prepare('DELETE FROM content WHERE content_id = ?');
+  for (const o of db.prepare('SELECT content_id FROM content WHERE content_id NOT IN (SELECT content_id FROM view_file)').all()) {
+    ftsDelete(db, 'symbol_fts', db.prepare('SELECT symbol_id FROM symbol WHERE content_id = ?').all(o.content_id).map((r) => r.symbol_id));
+    db.prepare('DELETE FROM symbol WHERE content_id = ?').run(o.content_id);
+    db.prepare('DELETE FROM xref WHERE content_id = ?').run(o.content_id);
+    ftsDelete(db, 'content_fts', [o.content_id]);
+    del.run(o.content_id);
+  }
 }
 
 // A view whose whole-view pass keeps throwing backs off: after n failures the next try waits RETOK_RETRY_BASE_MS * 2^n, capped at

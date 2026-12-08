@@ -778,6 +778,7 @@ test('tokenizer state: a view that is only temporarily missing keeps the store m
     const ra = await reindexView(db, a, { parser: fakeParser });
     await reindexView(db, b, { parser: fakeParser });
     staleAll(db);
+    stripTokens(db);
     renameSync(a, `${a}-away`); // an unplugged drive or a renamed path
     await reindexView(db, b, { parser: fakeParser });
     assert.notEqual(getMeta(db, 'tokenizer'), String(TOKENIZER_VERSION), 'the store is not marked current while A still has old-tokenizer rows');
@@ -787,6 +788,9 @@ test('tokenizer state: a view that is only temporarily missing keeps the store m
     db.prepare('DELETE FROM view WHERE view_id = ?').run(ra.viewId);
     assert.equal(settleTokenizerMark(db), true);
     assert.equal(getMeta(db, 'tokenizer'), String(TOKENIZER_VERSION));
+    assert.equal(count(db, 'SELECT count(*) AS n FROM content WHERE content_id NOT IN (SELECT content_id FROM view_file)'), 0, 'content rows of the dropped view went with the mark');
+    await reindexView(db, a, { parser: fakeParser }); // the same text comes back as a new view: its rows are built now, not reused old
+    assert.equal(count(db, 'SELECT count(*) AS n FROM content_fts WHERE content_fts MATCH ?', 'alpha'), 1);
   } finally { closeDb(db); }
 });
 
