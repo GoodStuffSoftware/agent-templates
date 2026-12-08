@@ -290,21 +290,19 @@ test('triage session: two-line actionable line, top 3 with days repeating, point
   } finally { w.cleanup(); }
 });
 
-test('non-triage session (default option, or a cwd outside the pattern) keeps today\'s passive line', () => {
+test('non-triage session (default option, or a cwd outside the pattern) gets no passive line (cut in 0.36.1)', () => {
   const w = surfaceWorld('elsewhere');
   try {
     for (const env of [{}, { CLAUDE_PLUGIN_OPTION_SCOUT_TRIAGE_CWDS: join(w.dir, 'some-other-repo').replace(/\\/g, '/') }]) {
       const res = runHook('hooks/scout-surface.mjs', { session_id: 's-n', cwd: w.cwd }, { cwd: w.cwd, env });
       assert.equal(res.status, 0, res.stderr);
       const ctx = res.json?.hookSpecificOutput?.additionalContext || '';
-      assert.match(ctx, /Scout .*: 4 drift signal\(s\) \(not errors\): /);
-      assert.match(ctx, /Mention only if asked about routing, models, guards or costs\./);
-      assert.doesNotMatch(ctx, /Scout triage/);
+      assert.doesNotMatch(ctx, /drift signal|Mention only if asked|Scout triage/);
     }
   } finally { w.cleanup(); }
 });
 
-test('triage session: acknowledged signals drop out of the line; all acknowledged = no scout line; no state = passive fallback', () => {
+test('triage session: acknowledged signals drop out of the line; all acknowledged = no scout line; no state = silent', () => {
   const w = surfaceWorld('repo');
   try {
     const env = { CLAUDE_PLUGIN_OPTION_SCOUT_TRIAGE_CWDS: join(w.dir, 'repo').replace(/\\/g, '/') };
@@ -325,10 +323,10 @@ test('triage session: acknowledged signals drop out of the line; all acknowledge
     const ctx2 = res2.json?.hookSpecificOutput?.additionalContext || '';
     assert.match(ctx2, /Scout triage: 1 unacknowledged signal\(s\): session_churn \(day 4\)/);
 
-    // no hand-off state yet (scout ran before this feature): passive line
+    // no hand-off state yet (scout ran before this feature): the passive line is cut, so silent
     writeFileSync(paths(w.sdir).state, '{}');
     const res3 = runHook('hooks/scout-surface.mjs', { session_id: 's-a3', cwd: w.cwd }, { cwd: w.cwd, env });
-    assert.match(res3.json?.hookSpecificOutput?.additionalContext || '', /Mention only if asked/);
+    assert.doesNotMatch(res3.json?.hookSpecificOutput?.additionalContext || '', /Mention only if asked/);
   } finally { w.cleanup(); }
 });
 
