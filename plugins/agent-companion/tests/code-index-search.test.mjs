@@ -504,3 +504,36 @@ test('read-only: missing store and too-old schema fail instead of creating or mi
     assert.throws(() => openSearchDb(), /schema too old/);
   } finally { fx.cleanup(); }
 });
+
+test('S1: a one-view search is not starved by better-ranked candidates that live only in another view', { skip }, () => {
+  const fx = makeFixture();
+  try {
+    const w = openCodeDb();
+    const mkRepo = (key, name) => {
+      const dir = join(fx.dir, name);
+      mkdirSync(dir, { recursive: true });
+      const rid = Number(w.prepare('INSERT INTO repo(common_dir,key,main_path,main_branch,stack,seen_at) VALUES(?,?,?,?,?,?)').run(join(dir, '.git'), key, dir, 'main', '[]', 1).lastInsertRowid);
+      const vid = Number(w.prepare('INSERT INTO view(repo_id,path,kind,branch,head,synced_at) VALUES(?,?,?,?,?,?)').run(rid, dir, 'main', 'main', 'h', 1).lastInsertRowid);
+      return { dir, vid };
+    };
+    const addDef = (v, oid, rel, name, sig) => {
+      const cid = Number(w.prepare('INSERT INTO content(oid,lang,size,parse,indexed_at) VALUES(?,?,?,?,?)').run(oid, 'python', 10, 'ok', 1).lastInsertRowid);
+      w.prepare('INSERT INTO view_file(view_id,path,content_id) VALUES(?,?,?)').run(v, rel, cid);
+      const sid = Number(w.prepare('INSERT INTO symbol(content_id,ord,name_id,qual,kind,sig,sig_hash,body_hash,start_line,end_line) VALUES(?,?,?,?,?,?,?,?,?,?)')
+        .run(cid, 0, internName(w, name), name, 'function', sig, 's', 'b', 1, 5).lastInsertRowid);
+      w.prepare('INSERT INTO symbol_fts(rowid,name,qual,sig) VALUES(?,?,?,?)').run(sid, symbolFtsText(name), symbolFtsText(name), tokenString(sig));
+    };
+    const A = mkRepo('org/a', 'a');
+    const B = mkRepo('org/b', 'b');
+    // 450 exact-name matches live only in view B and outrank view A's single longer-named match (more than MAX_CANDIDATES = 400)
+    for (let i = 0; i < 450; i++) addDef(B.vid, 'b-' + i, `pkg/m${i}.py`, 'sprocket', 'def sprocket()');
+    addDef(A.vid, 'a-0', 'only/here.py', 'sprocket_assembler_kit_part_holder', 'def sprocket_assembler_kit_part_holder()');
+    closeDb(w);
+    const db = openSearchDb();
+    try {
+      const r = search(db, 'sprocket', { kind: 'def', cwd: A.dir, scope: 'here' });
+      assert.equal(r.ok, true);
+      assert.deepEqual(r.hits.map((h) => h.path), ['only/here.py'], 'the view A hit is found although 450 better-ranked rows exist in view B');
+    } finally { closeDb(db); }
+  } finally { fx.cleanup(); }
+});
