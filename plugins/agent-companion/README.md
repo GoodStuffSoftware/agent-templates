@@ -263,6 +263,22 @@ When a worker ends with a handoff, the lead is told to spawn a fresh worker of t
 `subagent_handoff_limits` is the switch (default on); `subagent_handoff_exempt_types` lists agent types left out (default empty). An explicit 0 in your config is honoured. Rows: `handoff-limit.jsonl`.
 Defaults and why: 110K and 150K from usage review 2026-11 (calls over 150K were about 40% of subagent cost); the older `subagent_ceiling_tokens` nudge stays as it was.
 
+## Writer split (0.36.1)
+
+A writer that runs out of room ends partial. At spawn the guard estimates a writer brief's footprint and tells the lead when one worker is unlikely to fit. It never blocks.
+
+The estimate is 12K tokens of base, plus the brief, plus 6K per deliverable, plus twice the size of the files the brief names (at 2.4 characters per token; sizes come from the code index when it is active for the repo, else from a file stat). The lead gets a warning, with a split by file group, when the estimate passes 60% of a 150K window, when there are more than 4 deliverables, or when the brief spans code, a build or install step and a review. When the code index is active, a writer whose brief names a file over about 300 lines also gets that file's top-level symbols and line ranges, so it reads ranges instead of the whole file.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `writer_split` | `true` | Off turns the whole feature off: no warning, no map, no row. Eligible for holdout. |
+| `writer_split_max_deliverables` | `4` | More deliverables than this is flagged. |
+| `writer_split_window_tokens` | `150000` | The window a writer should fit in; 0 turns the share check off. |
+| `writer_split_max_share` | `0.6` | Share of that window that is flagged. |
+| `writer_split_map_budget_tokens` | `800` | Size of the line-range map; 0 sends none. |
+
+One row per writer spawn goes to `telemetry/writer-split.jsonl` (estimate, share, deliverables, flag and reasons, map size). The feature ledger tracks the share of writer spawns that end partial or at the handoff limit, held-out against control.
+
 ## Artifact watch alerts (0.31.69)
 
 An Artifact watch is the live comment subscription behind `ArtifactComments`. When one fails to arm (for example the artifact belongs to the other claude.ai account after an account switch) nothing is written anywhere until the session lists its watches. Two hooks make that visible, locally (no network, no Discord):
@@ -1543,7 +1559,7 @@ Every `bws:` source (these keys, `api_credits_key_source`, `api_admin_key_source
 Example (names only): target `second-org-workers` = `bws:<your-workers-key-name>`, target `second-org-reviewers` = `bws:<your-reviewers-key-name>`, both with admin key `bws:<your-admin-key-name>`.
 
 - **Failover.** A run that ends on a spend-limit 400, the enforced 429 (`error.details.error_code` `enforced_spend_limit_reached`: a wall, never retried on the fetch engine; an ordinary 429 is still retried. On the SDK engine the bundled Claude Code CLI makes its own retries of a 429 before the runner sees the error, and they cannot be switched off for this one case, so the retries happen there and the run then fails over once the error surfaces; `CLAUDE_CODE_MAX_RETRIES` would lower them for every error, so it is left at the CLI default), credit exhausted, or a governor cap answer goes to the next target. When every target is exhausted the job falls back to the plan as before. Alternation and the other plan answers are unchanged.
-- **One job, one target.** `--target <name>` on `api-review.mjs`, `api-worker.mjs` and `api-credits.mjs decide|record`, or the brief line `API: target=<name>` (read by the review route). An explicit target fails over only to the targets after it in that category's list. An unknown name is a usage error (the route falls back to the subagent).
+- **One job, one target.** `--target <name>` on `api-review.mjs`, `api-worker.mjs` and `api-credits.mjs decide|record`, or the brief line `API: target=<name>` (read by the review route). An explicit target is tried first; if that org's budget, cap, credit or quota is exhausted, the job fails over to the other targets in that category's list (earlier ones too), and only when every target is exhausted does it fall back to the subagent, with a "both API orgs are exhausted" message. An unknown name is a usage error (the route falls back to the subagent).
 - **Lanes and reports.** Each target has its own breaker and budget lane, and every booked run records its target. `api-credits.mjs status` and `credits` print the targets grouped by organization id (two orgs can share one display name, so the name is secondary text), with booked and billed figures per target; a target with no admin key, or whose admin key fails, shows "no cost data" and never fails the report.
 - **Any configured target.** Reviews may run on any configured target, whichever plan account is signed in; the review result line names the target that ran and, after a failover, says why and that failover is configured.
 - **Secrets.** Key values are read in-process only and are never logged or printed.
