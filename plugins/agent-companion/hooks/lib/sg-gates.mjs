@@ -7,7 +7,7 @@ import { classifyModel, dataDir, modelTiers, opt } from './context.mjs';
 import { harnessBackgroundsMain } from './harness-bg.mjs';
 import { buildMemoryBrief, buildMemoryNudge } from './memory-brief.mjs';
 import { DEFAULT_REPO_GLOBS, parseRepoGlobs } from './memory-index.mjs';
-import { buildCandidateName, buildNamegateBrief, reserveUniqueName, sessionSpawnNames } from './namegate.mjs';
+import { buildCandidateName, reserveUniqueName, sessionSpawnNames } from './namegate.mjs';
 
 export function memoryAndShapeGates({
   brief, p, input, subagentCaller, model, silentFixes, updatedInput, declaredType, sid,
@@ -41,11 +41,6 @@ export function memoryAndShapeGates({
   //   "off"      — memory_brief is on but neither behaviour runs.
   let memoryAddition = ''; // exact string appended to the prompt; '' = nothing to add
   let memoryFacts = null;  // telemetry-shaped facts; null = the feature never ran for this spawn
-  // Namegate (Gate 4, below): set once a name is autofilled. Declared here,
-  // alongside memoryAddition, so withAdditions() below can close over it
-  // regardless of where in the file it is assigned — the same reason
-  // memoryAddition is declared ahead of the gates that follow it.
-  let namegateSuffix = '';
   if (opt('memory_search', false) && opt('memory_brief', false)) {
     const mode = String(opt('memory_brief_mode', 'nudge')).toLowerCase();
     if (mode !== 'off') {
@@ -228,7 +223,6 @@ export function memoryAndShapeGates({
         const peers = sessionSpawnNames(sid);
         namegateName = reserveUniqueName(sid, candidate, peers);
         updatedInput = { ...(updatedInput || input), name: namegateName };
-        namegateSuffix = buildNamegateBrief({ name: namegateName, peers });
         gate4Action = 'autofill';
       } catch { gate4Action = 'none'; namegateName = null; } // fail open
     } else {
@@ -264,7 +258,7 @@ export function memoryAndShapeGates({
       : '';
   const gateMessage = [gate3Msg, gate4Msg].filter(Boolean).join('\n\n');
   return {
-    memoryAddition, memoryFacts, namegateSuffix, selfReviewSuffix, gate1Applicable, gate1Exempt, gate1Mode,
+    memoryAddition, memoryFacts, selfReviewSuffix, gate1Applicable, gate1Exempt, gate1Mode,
     gate1Action, gate2Fired, gate4Applicable, gate4Action, namegateName, gate3Fired, gateMessage,
     updatedInput,
   };
