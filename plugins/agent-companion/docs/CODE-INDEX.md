@@ -25,11 +25,9 @@ All options default off or empty. Set them with `node scripts/settings.mjs set <
 | `transcript_store` | off | Also index finished session transcripts. Needs `code_store`. |
 | `transcript_store_keep_days` | 0 | Drop transcript rows older than this. 0 = keep all. |
 | `code_index` | off | Turns on the search answers, the session-start line, the spawn line and the shell rewrites below. Needs `code_store`. |
-| `code_index_projects` | empty | The repos `code_index` applies to. A repo matches when an entry is a case-insensitive prefix of its folder name, or of the main checkout's folder when you work in a linked worktree. Empty matches nothing. |
+| `code_index_projects` | empty | The repos `code_index` applies to. A repo matches when an entry is a case-insensitive prefix of its folder name, or of the main checkout's folder when you work in a linked worktree. **Unset or empty applies to no repo**: with `code_index` on and this list empty, nothing is added, rewritten or narrowed anywhere. |
 | `code_index_budget_tokens` | 1500 | Size cap of one answer, counted at 2.4 characters per token and cut at a line. |
 | `code_index_read_narrow` | off | Narrow a whole-file Read to the symbol just searched for. |
-| `code_index_grep_narrow` | off | Reserved. Narrowing a Grep-tool call to candidate files is **not in this release**; setting it does nothing. |
-| `code_index_callgraph` | off | Reserved for a resolved call graph. Without it, `refs` answers are name matches, labelled unresolved. |
 | `lesson_recall` | off | Adds anchored memory lessons before an edit. Needs `code_store`. |
 
 `node scripts/code-index.mjs migrate` prints the settings that correspond to your old `code_graph*` values. It writes nothing.
@@ -57,6 +55,8 @@ Run as `node scripts/code-index.mjs <command>`.
 | `migrate` | Print settings derived from `code_graph*`. |
 
 Every `search` answer starts with one line, `index: <repo>@<branch> fresh|partial|stale(<why>)`, and ends with `has_more: no` or `has_more: yes cursor=<c>`. When more than one definition matches a name equally, it prints `ambiguous: N definitions of <name>` and up to five candidates; it never picks one. An empty answer says so and names the grep fallback. Identical files across worktrees are one entry, shown as `also in N worktrees`.
+
+The store records the version of the tokenizer that built it (`TOKENIZER_VERSION`, now 2). A store built by an older tokenizer lacks token forms the lookup relies on, so a rewritten grep runs as written (`pass:tokenizer-old`) and the next build or catch-up re-indexes the older views.
 
 ## What the hooks do
 
@@ -86,8 +86,18 @@ Read these before trusting the saving. A wrong answer is worse than none, so eve
 - It does not apply when the repo is not indexed, the index is stale (HEAD moved), or files were edited since the last sync (the dirty list is not empty).
 - Output is path-sorted. `rg` orders multi-file output unpredictably, so the order can differ from rg's.
 - The shadow check (below) needs a bash it can find. On Windows that means Git Bash at its default install path; without it, rewrites are not checked.
-- Grep-tool calls are not narrowed in this release. They only get the definition context line.
+- A grep over a whole repo root usually runs as written: the walk meets `.git` and other folders the index leaves out (`node_modules`, `dist`, ignored files), and an answer that skips them could be wrong, so the rewrite steps aside (`pass:unindexed-in-scope` in the `fallback-exec` rows). The rewrite pays off on a grep scoped to a subfolder or to files the index holds.
+- Grep-tool calls are not narrowed. They only get the definition context line.
 - Read narrowing is off by default.
+
+## Later
+
+Not built in 0.36.0, and with no option to set; each returns as an option when it is built:
+
+- `code_index_grep_narrow`: narrowing a Grep-tool call to the index's candidate files. A hook can change a tool's input, not which tool runs, so this needs a different route.
+- `code_index_callgraph`: a resolved call graph. Until then `refs` answers are name matches, labelled unresolved.
+- Lesson recall's third tier: repo-wide lessons tagged with a library found in the file's imports. It needs a library tag in the anchor schema. Recall today has two tiers: symbol anchors that contain the edit, then file anchors.
+- A hybrid root scope: for a grep over a whole repo root, the index answers the indexed part and the real grep runs only over the unindexed subtrees.
 
 ## How it fails open
 

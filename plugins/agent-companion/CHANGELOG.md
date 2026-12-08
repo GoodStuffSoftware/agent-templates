@@ -2,6 +2,19 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.0 — 2026-12-07
+
+- **Added: own code index (`code_store`, `code_index`).** A local index of the definitions and text of your repos across projects (SQLite with FTS5 and tree-sitter grammars, fetched and hash-checked at the first build). `scripts/code-index.mjs` answers `search`, `outline` and more with one capped answer. With `code_index` on, a session-start line and a spawn line point agents at it, and whole-word or fixed-string `grep` and `rg` calls in Bash are rewritten to an index answer that prints what grep would print (one in 20 is checked against the real grep; two mismatches in 24 hours switch the rewrite off for that repo). `code_index_read_narrow` narrows a whole-file Read to the symbol just searched for. `code_index_projects` selects the repos; unset or empty applies to no repo. See [docs/CODE-INDEX.md](docs/CODE-INDEX.md).
+- **Added: transcript index (`transcript_store`).** Finished session transcripts are indexed for `search --kind transcript`; `transcript_store_keep_days` sets retention.
+- **Added: lesson recall (`lesson_recall`).** Before an edit, memory lessons anchored to the file or symbol are added (at most 600 characters, once per file per agent per session), labelled when the anchored code has changed.
+- **Added: ledger readers and telemetry.** `code_index` and `lesson_recall` have ledger outcomes and holdouts; rows go to `telemetry/code-index.jsonl` ([TELEMETRY.md](docs/TELEMETRY.md)).
+- **All off by default.** Every new option is off (or empty); while off there is no work and no output.
+- **Removed: graphify (`code_graph*`).** The code graph of 0.32.0, its options, `scripts/code-graph.mjs` and its nudge hook are gone; `code-index.mjs migrate` prints the matching new settings. The first sweep deletes the old `state/code-graph/` folder. ADR 0009 is superseded by ADR 0011.
+- **Fixed (review round), grep rewrite.** A search whose scope holds a file the index does not (`.git`, ignored or oversize files, a new file) runs as the real grep (`pass:unindexed-in-scope`), so a whole-root grep is no longer answered from a partial view; the index version is checked (`pass:tokenizer-old`) and a store built by an older tokenizer is rebuilt; a partial or unreadable index runs the original command; the shadow check and the fallback find Git Bash and never System32 `bash.exe`; the candidate query filters by view before its limit.
+- **Fixed (review round), locking.** One writer at a time on the store, also inside the library write paths; a lock whose heartbeat is older than 15 minutes is broken; rename lookups, content lookups and the migrate recheck run inside the transaction.
+- **Fixed (review round), hooks.** The definition-shaped pattern in the Grep context restores its whitespace classes (`function X`, `typesafe`); the Bash rewrite honours `bash_tail_permission_modes`; `code_index_projects` gates the rewrite, the Grep context and the Read narrowing, not just the lines; session start kicks a first build when there is no index; the hooks work through a linked or junctioned path; lesson recall counts only failing test or build runs as rework.
+- **Docs.** The reserved options `code_index_grep_narrow` and `code_index_callgraph` are removed; CODE-INDEX.md lists them, the third lesson-recall tier and a hybrid root scope under "Later". TELEMETRY.md lists every pass reason; DEFAULTS-ENVIRONMENT.md lists the new defaults.
+
 ## 0.35.0 — 2026-12-07
 
 - **Added: a metric for every feature.** Every feature now carries a measure in `scripts/lib/feature-registry.mjs` or is proposed for deprecation or merge (`proposed`, report-only: the ledger prints it and changes nothing). Safety features count a benefit from a named telemetry source (`benefit.source`); token features have a priced estimator or a holdout outcome counter. ADR 0010 has the rulings (addendum 2026-12-07).
