@@ -1,6 +1,6 @@
 # ADR 0009: opt-in code graph through graphify
 
-**Status:** Accepted for a measured trial in one project (2026-12-06)
+**Status:** Superseded by ADR 0011 (own code index), release 0.36.0
 **Date:** 2026-12-06
 **Owner:** agent-companion plugin (`plugins/agent-companion/`)
 **Code:** `scripts/code-graph.mjs`, `hooks/lib/code-graph-nudge.mjs` (called from `hooks/subagent-context.mjs` and `hooks/advisory-b.mjs`); options `code_graph`, `code_graph_projects`, `code_graph_bin`, `code_graph_nudge_cap`.

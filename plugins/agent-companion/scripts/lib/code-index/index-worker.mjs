@@ -3,8 +3,7 @@
 // A caller (CLI, hook kick) writes a job file and starts this file detached and hidden with startWorker(job). The worker
 // takes the store's single-writer lock (<state>/code-index/lock.json; a held lock means "skip", a dead pid or a lock
 // older than LOCK_MAX_MS is broken), drops to below-normal priority, runs the job through indexer.mjs and removes the lock.
-// Large passes (kind build) go through the machine resource queue when it is present (box:4, label code-index), as
-// code-graph does; small ones run directly.
+// Large passes (kind build) go through the machine resource queue when it is present (box:4, label code-index); small ones run directly.
 //
 // Job: { kind: 'view' | 'paths' | 'build', root?, paths?, searchRoots?, excludes?, retry? }
 //   view  -> reindexView(root);  paths -> reindexPaths(root, paths);  build -> reindexRoots(searchRoots)

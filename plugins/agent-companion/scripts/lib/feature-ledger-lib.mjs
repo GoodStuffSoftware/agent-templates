@@ -140,10 +140,10 @@ export const TEXT_FEATURE = [
   [/namegate guard/, 'namegate'], [/third attempt at this task/, 'redo_alert'],
   [/\[agent-companion: knowledge check\]|brief gets a knowledge check clause/, 'knowledge_check'],
   [/\[agent-companion\] One-wait rule for workers|\[agent-companion\] Refused: a second sleep, poll or watch loop/, 'worker_wait'],
-  [/\[code-graph\] /, 'code_graph'], [/\[code-index\] /, 'code_index'],
+  [/\[code-index\] /, 'code_index'],
   [/^\s*Shared resources:|Heavy command \(|machine-wide resource queue/, 'resource_gate'],
 ];
-export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'namegate', 'redo_alert', 'knowledge_check', 'worker_wait', 'code_graph', 'code_index', 'resource_gate']);
+export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'namegate', 'redo_alert', 'knowledge_check', 'worker_wait', 'code_index', 'resource_gate']);
 // Spawn-prompt clauses the spawn guard appends, each costed to the feature that owns it (writer: the handoff and staging
 // sentences; worktree: the main-checkout guard's marker; commands: the queue-wrapped project commands).
 export const SUFFIX_MARKS = [
