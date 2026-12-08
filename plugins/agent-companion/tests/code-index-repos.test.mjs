@@ -118,14 +118,21 @@ test('exclusions: suffixed SSH keys, credential stores, keystores, tfvars, servi
 test('exclusions: <name>.env, terraform state, p8/ppk/kdbx, secrets.yaml, and service-account keys vs their schemas and examples', () => {
   for (const n of ['prod.env', 'cfg/staging.env', 'APP.ENV', 'terraform.tfstate', 'infra/prod.tfstate.backup', 'terraform.TFSTATE.BACKUP',
     'AuthKey_ABC123.p8', 'deploy/id.ppk', 'vault/db.kdbx', 'secrets.yaml', 'k8s/secrets.yml', 'prod-secrets.yaml', 'app.secrets.yml', 'SECRETS.YAML',
-    'service-account.json', 'service_account.json', 'service-account-prod.json', 'gcp/service-account-key.json', 'credentials.json']) {
+    'service-account.json', 'service_account.json', 'service-account-prod.json', 'gcp/service-account-key.json', 'credentials.json',
+    // every name the old service-account*.json rule excluded stays excluded, and Firebase's key file name too
+    'service-account.prod.json', 'service-account.dev.json', 'service-account-key.v2.json', 'service-account.gcp.json', 'service-account1.json',
+    'service-accountProd.json', 'service-accounts.json', 'serviceAccountKey.json', 'config/serviceAccountKey.JSON',
+    // the documentation word must be the last name part: inside a project name it does not exempt
+    'credentials-mockingbird.json', 'service-account-sample-app.json', 'credentials-example-prod.json', 'service-account-schema-v2.json',
+    'credentials.sampler.json', 'service-account.example.prod.json']) {
     assert.match(repos.pathExclusion(n), /^secret-file:/, n);
   }
   for (const n of ['env.js', 'prod.env.md', 'prod.environment', 'tfstate.md', 'terraform.tfstate.md', 'x.tfstate.json', 'p8.js', 'ppk.ts', 'kdbx.md',
     'secrets.md', 'secrets.yaml.md', 'secrets.json', 'my-secrets-manager.yaml', 'secrets.example.yaml', 'secrets.sample.yml',
     'service-account.schema.json', 'schemas/service-account.schema.json', 'service-account-example.json', 'service-account.example.json',
     'service-account.sample.json', 'service-account.template.json', 'credentials.schema.json', 'credentials-example.json', 'my-service-account.json',
-    'service-accounts.json', 'service-account.ts', 'service-account.d.ts']) {
+    'service-account.ts', 'service-account.d.ts', 'credentials.mock.json', 'credentials_dummy.json', 'service-account-key.fixture.json',
+    'service_account.schema.json']) {
     assert.equal(repos.pathExclusion(n), '', n);
   }
 });

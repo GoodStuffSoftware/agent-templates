@@ -528,10 +528,10 @@ export function viewTokenizerStale(db, viewId) {
 // Whether the STORE is stale is derived from the live views, never from a mark that some delete path forgot to update: the store is
 // stale only while a live view that still exists on disk has not been re-tokenized. Deleting views (the vanished drop, sweep --landed,
 // a .git-gone drop) can therefore never strand it. The 'tokenizer' meta is only a shortcut, set by settleTokenizerMark once nothing is stale.
-function staleLiveViews(db) {
+function staleLiveViews(db, { includeMissing = false } = {}) {
   const out = [];
   for (const v of db.prepare("SELECT view_id, path FROM view WHERE state = 'live'").all()) {
-    if (!existsSync(v.path)) continue; // a vanished view is dropped by the full sweep; it must not hold the store back
+    if (!includeMissing && !existsSync(v.path)) continue; // a vanished view is dropped by the full sweep; it must not hold the store back
     if (Number(getMeta(db, `tokenizer.view.${v.view_id}`) || 0) < TOKENIZER_VERSION) out.push(Number(v.view_id));
   }
   return out;
@@ -543,10 +543,15 @@ export function tokenizerStoreStale(db) {
   return staleLiveViews(db).length > 0;
 }
 
-/** Set the store mark once no live view is stale; call after any path that deletes views. Returns true when the store is current. */
+/**
+ * Set the store mark once no live view is stale; call after any path that deletes views. Returns true when the store is current.
+ * A view that is only missing for now (an unplugged drive, a renamed path) still counts here: its old-tokenizer rows are still in the
+ * store, and once the mark is set the per-view marks stop being read, so the view would be trusted when it came back. It is settled once
+ * its row is deleted (the sweep drops a vanished view) or rebuilt. Until then the per-view marks keep deciding.
+ */
 export function settleTokenizerMark(db) {
   if (Number(getMeta(db, 'tokenizer') || 0) >= TOKENIZER_VERSION) return true;
-  if (staleLiveViews(db).length) return false;
+  if (staleLiveViews(db, { includeMissing: true }).length) return false;
   setMeta(db, 'tokenizer', String(TOKENIZER_VERSION));
   return true;
 }

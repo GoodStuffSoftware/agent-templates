@@ -256,7 +256,9 @@ async function reindexViewLocked(db, root, opts) {
         dropViewFiles(db, vrow.view_id, db.prepare('SELECT path, content_id FROM view_file WHERE view_id = ?').all(vrow.view_id));
         // Only a real exclusion marks the view current (nothing stale is left, so it must not hold the store back). 'not-a-repo' is what a
         // failed or timed-out git ls-files looks like: transient, so the view stays unmarked and the next pass rebuilds it.
+        // A pass that re-tokenizes counts it as a failure for the per-view backoff, so a repo whose listing keeps failing is not re-listed every sweep.
         if (listing.excluded !== 'not-a-repo') markViewTokenized(db, vrow.view_id);
+        else if (viewTokenizerStale(db, vrow.view_id)) recordRetokFailure(db, vrow.view_id);
       }
     });
     return { ok: false, reason: `excluded:${listing.excluded}`, repoKey: key };
@@ -335,9 +337,14 @@ async function applyWork(db, root, viewId, work, stats, opts, now, { retokPass =
     ON CONFLICT(view_id, path) DO UPDATE SET content_id=excluded.content_id, mtime_ms=excluded.mtime_ms, size=excluded.size`);
   let done = _retokDone.get(db);
   if (!done) { done = new Set(); _retokDone.set(db, done); }
+  // While the store mark is not set, a content row this write reuses may still be from the old tokenizer (another view's, not rebuilt yet), and
+  // the view it joins may already be marked current: so any reused row not known to be rebuilt is rebuilt here, on every write path. A view that is
+  // itself stale is skipped (its own whole-view pass rebuilds everything it uses).
+  const rebuildReused = retokPass || (!settleTokenizerMark(db) && !viewTokenizerStale(db, viewId));
   for (let i = 0; i < work.length; i += BATCH) {
     const slice = work.slice(i, i + BATCH);
     const prepared = [];
+    const rebuilt = []; // ids rewritten in this batch: they join `done` only once the batch commits
     const drops = []; // retok files that could not be re-tokenized: dropped from the view, so no old-tokenizer rows stay trusted
     for (const w of slice) {
       if (w.retok && w.prev && !done.has(Number(w.prev.content_id))) {
@@ -354,7 +361,7 @@ async function applyWork(db, root, viewId, work, stats, opts, now, { retokPass =
         if (retokPass && w.prev) { stats.retokDropped = (stats.retokDropped || 0) + 1; drops.push({ path: w.f.path, content_id: Number(w.prev.content_id) }); }
       };
       if (existing && !isRetryRow(existing, retry)) {
-        if (retokPass && !done.has(Number(existing.content_id))) {
+        if (rebuildReused && !done.has(Number(existing.content_id))) {
           const j = await prepareFile(root, w.f, null, { textOnly: true });
           if (j.skip) { skipFile(j.skip); continue; }
           prepared.push({ w, retokText: j.text });
@@ -372,7 +379,7 @@ async function applyWork(db, root, viewId, work, stats, opts, now, { retokPass =
           const row = find.get(w.f.oid);
           if (!row) { stats.skipped++; stats.retokDropped = (stats.retokDropped || 0) + 1; drops.push({ path: w.f.path, content_id: null }); continue; }
           rewriteTokens(db, Number(row.content_id), p.retokText);
-          done.add(Number(row.content_id));
+          rebuilt.push(Number(row.content_id));
         }
         if (w.touch || w.retok) {
           if (w.f.mtimeMs !== w.prev?.mtime_ms || w.f.size !== w.prev?.size) db.prepare('UPDATE view_file SET mtime_ms=?, size=? WHERE view_id=? AND path=?').run(w.f.mtimeMs, w.f.size, viewId, w.f.path);
@@ -396,6 +403,7 @@ async function applyWork(db, root, viewId, work, stats, opts, now, { retokPass =
       }
       if (drops.length) dropViewFiles(db, viewId, drops);
     });
+    for (const id of rebuilt) done.add(id); // the transaction committed; a rolled-back batch never reaches here
     touchLock(db);
     if (typeof opts.onProgress === 'function') { try { opts.onProgress({ done: Math.min(i + BATCH, work.length), total: work.length }); } catch { /* ignore */ } }
   }

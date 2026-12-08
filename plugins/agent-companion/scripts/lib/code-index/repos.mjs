@@ -282,12 +282,13 @@ export function excludesHash(dirs) {
  * prod-secrets.yaml), .npmrc, .netrc, .pypirc, .git-credentials, .htpasswd, .pgpass, the extensionless private keys id_rsa,
  * id_dsa, id_ecdsa and id_ed25519 with an optional dot-free suffix (id_rsa_work, id_ed25519_sk; any file with a dot after the
  * suffix, .pub included, passes), *credentials*.json and service-account*.json.
- * The two .json rules skip documentation names: a basename containing example, sample, schema, template, fixture, mock or dummy
- * (service-account.schema.json) is indexed. A service-account key file is a basename that starts with service-account (or service_account)
- * and has no dot before .json: service-account.json, service_account.json and service-account-prod.json are excluded; service-account.schema.json
- * (a dot before .json), service-account-example.json and my-service-account.json are not. Credentials files follow the same documentation exemption.
+ * The two .json rules skip documentation names: a name whose LAST part before .json is example, sample, schema, template, fixture, mock or dummy,
+ * set off by a dot, dash or underscore (service-account.schema.json, credentials-example.json, a.sample.json), is indexed. The word elsewhere in
+ * the name does not count (credentials-mockingbird.json, service-account-sample-app.json and service-account.prod.json stay excluded).
+ * Service-account keys: a basename that starts with service-account, service_account or serviceaccount (Firebase's serviceAccountKey.json)
+ * and ends in .json, whatever lies between; my-service-account.json does not start with it and is indexed.
  */
-const DOC_NAME = String.raw`(?!.*(?:example|sample|schema|template|fixture|mock|dummy))`; // lookahead: a documentation name is not a secret
+const DOC_NAME = String.raw`(?!.*[._-](?:example|sample|schema|template|fixture|mock|dummy)\.json$)`; // lookahead: a documentation name (the word is the last name part) is not a secret
 export const SECRET_FILE_RE = new RegExp('^(?:' + [
   String.raw`\.env.*`, String.raw`.*\.env`,
   String.raw`.*\.(?:pem|key|p12|pfx|jks|keystore|tfvars|p8|ppk|kdbx|tfstate(?:\.backup)?)`,
@@ -295,7 +296,7 @@ export const SECRET_FILE_RE = new RegExp('^(?:' + [
   String.raw`\.(?:npmrc|netrc|pypirc|git-credentials|htpasswd|pgpass)`,
   String.raw`id_(?:rsa|dsa|ecdsa|ed2551[9])(?:_[^.]*)?`,
   DOC_NAME + String.raw`.*credentials.*\.json`,
-  DOC_NAME + String.raw`service[-_]account(?:[-_][^.]*)?\.json`,
+  DOC_NAME + String.raw`service[-_]?account.*\.json`,
 ].join('|') + ')$', 'i');
 
 /**
