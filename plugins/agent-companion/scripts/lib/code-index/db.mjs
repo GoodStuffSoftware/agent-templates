@@ -528,10 +528,10 @@ export function viewTokenizerStale(db, viewId) {
 // Whether the STORE is stale is derived from the live views, never from a mark that some delete path forgot to update: the store is
 // stale only while a live view that still exists on disk has not been re-tokenized. Deleting views (the vanished drop, sweep --landed,
 // a .git-gone drop) can therefore never strand it. The 'tokenizer' meta is only a shortcut, set by settleTokenizerMark once nothing is stale.
-function staleLiveViews(db) {
+function staleLiveViews(db, { includeMissing = false } = {}) {
   const out = [];
   for (const v of db.prepare("SELECT view_id, path FROM view WHERE state = 'live'").all()) {
-    if (!existsSync(v.path)) continue; // a vanished view is dropped by the full sweep; it must not hold the store back
+    if (!includeMissing && !existsSync(v.path)) continue; // a vanished view is dropped by the full sweep; it must not hold the store back
     if (Number(getMeta(db, `tokenizer.view.${v.view_id}`) || 0) < TOKENIZER_VERSION) out.push(Number(v.view_id));
   }
   return out;
@@ -543,12 +543,30 @@ export function tokenizerStoreStale(db) {
   return staleLiveViews(db).length > 0;
 }
 
-/** Set the store mark once no live view is stale; call after any path that deletes views. Returns true when the store is current. */
+/**
+ * Set the store mark once no live view is stale; call after any path that deletes views. Returns true when the store is current.
+ * A view that is only missing for now (an unplugged drive, a renamed path) still counts here: its old-tokenizer rows are still in the
+ * store, and once the mark is set the per-view marks stop being read, so the view would be trusted when it came back. It is settled once
+ * its row is deleted (the sweep drops a vanished view) or rebuilt. Until then the per-view marks keep deciding.
+ */
 export function settleTokenizerMark(db) {
   if (Number(getMeta(db, 'tokenizer') || 0) >= TOKENIZER_VERSION) return true;
-  if (staleLiveViews(db).length) return false;
-  setMeta(db, 'tokenizer', String(TOKENIZER_VERSION));
+  if (staleLiveViews(db, { includeMissing: true }).length) return false;
+  // Content rows no view holds any more (a dropped view's, a changed file's previous row) may still carry old-tokenizer token rows. Once the mark is
+  // set nothing re-checks them, and a later file with the same text would reuse one as current: so they go before the mark is set.
+  transaction(db, () => { purgeOrphanContent(db); setMeta(db, 'tokenizer', String(TOKENIZER_VERSION)); });
   return true;
+}
+
+function purgeOrphanContent(db) {
+  const del = db.prepare('DELETE FROM content WHERE content_id = ?');
+  for (const o of db.prepare('SELECT content_id FROM content WHERE content_id NOT IN (SELECT content_id FROM view_file)').all()) {
+    ftsDelete(db, 'symbol_fts', db.prepare('SELECT symbol_id FROM symbol WHERE content_id = ?').all(o.content_id).map((r) => r.symbol_id));
+    db.prepare('DELETE FROM symbol WHERE content_id = ?').run(o.content_id);
+    db.prepare('DELETE FROM xref WHERE content_id = ?').run(o.content_id);
+    ftsDelete(db, 'content_fts', [o.content_id]);
+    del.run(o.content_id);
+  }
 }
 
 // A view whose whole-view pass keeps throwing backs off: after n failures the next try waits RETOK_RETRY_BASE_MS * 2^n, capped at

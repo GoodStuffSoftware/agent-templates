@@ -3,10 +3,10 @@ import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, unlinkSync, readdirSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, unlinkSync, readdirSync, existsSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { sqliteAvailable, openCodeDb, closeDb, withWriteLock, LockBusyError, touchLock, lockHolder, takeLock, breakStale, dropLock, LOCK_STALE_MS, getMeta, setMeta, viewTokenizerStale, tokenizerStoreStale, tokenizerSweepDelay, TOKENIZER_VERSION } from '../scripts/lib/code-index/db.mjs';
+import { sqliteAvailable, openCodeDb, closeDb, withWriteLock, LockBusyError, touchLock, lockHolder, takeLock, breakStale, dropLock, LOCK_STALE_MS, getMeta, setMeta, viewTokenizerStale, tokenizerStoreStale, tokenizerSweepDelay, retokBackingOff, settleTokenizerMark, TOKENIZER_VERSION } from '../scripts/lib/code-index/db.mjs';
 import { sweepViews } from '../scripts/lib/code-index/sweep.mjs';
 import { discoverRepos } from '../scripts/lib/code-index/repos.mjs';
 import { reindexView, reindexPaths, reindexRoots, listedFirst, checkAnchors, gcOrphanContent } from '../scripts/lib/code-index/indexer.mjs';
@@ -742,4 +742,128 @@ test('tokenizer rows: a changed file the re-tokenizing pass cannot write leaves 
     assert.equal(count(db, 'SELECT count(*) AS n FROM view_file WHERE view_id = ? AND path = ?', r1.viewId, target), 0);
     assert.equal(viewTokenizerStale(db, r1.viewId), false);
   } finally { closeDb(db); }
+});
+
+// ---- 0.36.0 data-correctness leg (review 4 findings 3 to 6) ----------------------------------------------------
+
+const stripTokens = (db) => { const del = db.prepare('DELETE FROM content_fts WHERE rowid = ?'); del.setReadBigInts(true); for (const r of db.prepare('SELECT content_id FROM content').all()) del.run(r.content_id); };
+
+test('tokenizer state: a failed git listing (not-a-repo) in a re-tokenizing pass counts for the per-view backoff', { skip }, async () => {
+  const repo = makeRepo('dc-notrepo', { 'a.txt': 'plain words here\n' });
+  mkdirSync(join(root, 'dc-notrepo-db'), { recursive: true });
+  const db = openCodeDb({ path: join(root, 'dc-notrepo-db', 'code.db') });
+  try {
+    const r1 = await reindexView(db, repo, { parser: fakeParser });
+    assert.equal(retokBackingOff(db, r1.viewId), false);
+    staleAll(db);
+    const idx = join(repo, '.git', 'index');
+    const good = readFileSync(idx);
+    writeFileSync(idx, 'not an index');
+    const bad = await reindexView(db, repo, { parser: fakeParser });
+    assert.equal(bad.reason, 'excluded:not-a-repo');
+    assert.equal(retokBackingOff(db, r1.viewId), true, 'the failed listing is counted, so the sweep does not re-list every 10 minutes');
+    assert.ok(Number(tokenizerSweepDelay(db)) > 10 * 60 * 1000 - 1);
+    writeFileSync(idx, good);
+    await reindexView(db, repo, { parser: fakeParser });
+    assert.equal(retokBackingOff(db, r1.viewId), false, 'a good pass clears it');
+  } finally { closeDb(db); }
+});
+
+test('tokenizer state: a view that is only temporarily missing keeps the store mark unset until its rows are gone', { skip }, async () => {
+  const a = makeRepo('dc-miss-a', { 'a.txt': 'alpha words only\n' });
+  const b = makeRepo('dc-miss-b', { 'b.txt': 'plain words here\n' });
+  mkdirSync(join(root, 'dc-miss-db'), { recursive: true });
+  const db = openCodeDb({ path: join(root, 'dc-miss-db', 'code.db') });
+  try {
+    const ra = await reindexView(db, a, { parser: fakeParser });
+    await reindexView(db, b, { parser: fakeParser });
+    staleAll(db);
+    stripTokens(db);
+    renameSync(a, `${a}-away`); // an unplugged drive or a renamed path
+    await reindexView(db, b, { parser: fakeParser });
+    assert.notEqual(getMeta(db, 'tokenizer'), String(TOKENIZER_VERSION), 'the store is not marked current while A still has old-tokenizer rows');
+    renameSync(`${a}-away`, a);
+    assert.equal(viewTokenizerStale(db, ra.viewId), true, 'A is stale again when it comes back, so a pass is requested for it');
+    // Once its rows are really gone the mark settles.
+    db.prepare('DELETE FROM view WHERE view_id = ?').run(ra.viewId);
+    assert.equal(settleTokenizerMark(db), true);
+    assert.equal(getMeta(db, 'tokenizer'), String(TOKENIZER_VERSION));
+    assert.equal(count(db, 'SELECT count(*) AS n FROM content WHERE content_id NOT IN (SELECT content_id FROM view_file)'), 0, 'content rows of the dropped view went with the mark');
+    await reindexView(db, a, { parser: fakeParser }); // the same text comes back as a new view: its rows are built now, not reused old
+    assert.equal(count(db, 'SELECT count(*) AS n FROM content_fts WHERE content_fts MATCH ?', 'alpha'), 1);
+  } finally { closeDb(db); }
+});
+
+test('tokenizer rows: a write after a view is marked current (reindexPaths) does not reuse an old-tokenizer row from a view not rebuilt yet', { skip }, async () => {
+  const a = makeRepo('dc-later-a', { 'a.txt': 'alpha words only\n' });
+  const b = makeRepo('dc-later-b', { 'b.txt': 'plain words here\n' });
+  mkdirSync(join(root, 'dc-later-db'), { recursive: true });
+  const db = openCodeDb({ path: join(root, 'dc-later-db', 'code.db') });
+  const hits = () => count(db, 'SELECT count(*) AS n FROM content_fts WHERE content_fts MATCH ?', 'plain');
+  try {
+    const ra = await reindexView(db, a, { parser: fakeParser });
+    const rb = await reindexView(db, b, { parser: fakeParser });
+    staleAll(db);
+    stripTokens(db);
+    await reindexView(db, a, { parser: fakeParser }); // A is current; B still has the old rows
+    assert.equal(viewTokenizerStale(db, ra.viewId), false);
+    assert.equal(viewTokenizerStale(db, rb.viewId), true);
+    put(a, 'copy.txt', 'plain words here\n'); // the same text as b.txt: B's row, still from the old tokenizer
+    const r = await reindexPaths(db, a, ['copy.txt'], { parser: fakeParser });
+    assert.equal(r.added, 1);
+    assert.equal(hits(), 1, 'the row A now references was rebuilt by the write, not trusted from the old tokenizer');
+  } finally { closeDb(db); }
+});
+
+test('tokenizer state: the orphan-content purge runs once, when the mark is set, not on every call while a missing view holds it', { skip }, async () => {
+  const a = makeRepo('dc-purge-a', { 'a.txt': 'alpha words only\n' });
+  const b = makeRepo('dc-purge-b', { 'b.txt': 'plain words here\n' });
+  mkdirSync(join(root, 'dc-purge-db'), { recursive: true });
+  const real = openCodeDb({ path: join(root, 'dc-purge-db', 'code.db') });
+  let purges = 0;
+  const db = new Proxy(real, { get(t, k) {
+    if (k === 'prepare') return (sql) => { if (/SELECT content_id FROM content WHERE content_id NOT IN/.test(sql)) purges++; return t.prepare(sql); };
+    const v = t[k]; return typeof v === 'function' ? v.bind(t) : v;
+  } });
+  try {
+    const ra = await reindexView(db, a, { parser: fakeParser });
+    await reindexView(db, b, { parser: fakeParser });
+    staleAll(real);
+    stripTokens(real);
+    renameSync(a, `${a}-away`);
+    await reindexView(db, b, { parser: fakeParser });
+    for (let i = 0; i < 3; i++) settleTokenizerMark(db);
+    assert.equal(purges, 0, 'no purge while the missing view keeps the mark unset');
+    real.prepare('DELETE FROM view WHERE view_id = ?').run(ra.viewId);
+    settleTokenizerMark(db);
+    for (let i = 0; i < 3; i++) settleTokenizerMark(db);
+    assert.equal(purges, 1, 'one purge, at the moment the mark is set');
+  } finally { closeDb(real); }
+});
+
+test('tokenizer rows: a batch that rolls back does not count its rows as rebuilt for a later pass', { skip }, async () => {
+  const a = makeRepo('dc-rb-a', { 'a.txt': 'plain words here\n' });
+  const b = makeRepo('dc-rb-b', { 'b.txt': 'plain words here\n' }); // the same content row as a.txt
+  mkdirSync(join(root, 'dc-rb-db'), { recursive: true });
+  const real = openCodeDb({ path: join(root, 'dc-rb-db', 'code.db') });
+  let armed = false;
+  const db = new Proxy(real, { get(t, k) {
+    if (k === 'prepare') return (sql) => { if (armed && /^INSERT INTO content\(oid/.test(sql)) throw new Error('boom'); return t.prepare(sql); };
+    const v = t[k]; return typeof v === 'function' ? v.bind(t) : v;
+  } });
+  const hits = () => count(real, 'SELECT count(*) AS n FROM content_fts WHERE content_fts MATCH ?', 'plain');
+  try {
+    await reindexView(db, a, { parser: fakeParser });
+    const rb = await reindexView(db, b, { parser: fakeParser });
+    staleAll(real);
+    stripTokens(real);
+    put(a, 'z.txt', 'a new file whose write throws\n');
+    armed = true;
+    await assert.rejects(() => reindexView(db, a, { parser: fakeParser }), /boom/); // a.txt's rows were rewritten in the batch, then it rolled back
+    armed = false;
+    assert.equal(hits(), 0, 'the rolled-back batch left the old rows');
+    await reindexView(db, b, { parser: fakeParser });
+    assert.equal(viewTokenizerStale(real, rb.viewId), false);
+    assert.equal(hits(), 1, 'B rebuilt the shared row itself: the rolled-back batch was not remembered as done');
+  } finally { closeDb(real); }
 });
