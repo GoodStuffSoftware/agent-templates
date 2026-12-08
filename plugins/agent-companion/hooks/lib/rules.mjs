@@ -366,7 +366,8 @@ function builtinRules() {
     {
       // The worker one-wait rule, appended to every spawn brief. The Bash-side
       // detector (hooks/poll-guard.mjs) is the enforcement; this is the up-front
-      // statement, about 76 tokens per spawn (measured: line chars / 2.4 tokens).
+      // statement, about 76 tokens per spawn (measured: line chars / 2.4 tokens), plus the read-narrowly
+      // sentence merged in from the operator's worker-context-discipline rule (0.36.1).
       // No path here (it would add ~70 characters); the hook's message carries
       // the real pr-wait.mjs path. A brief declaring TYPE: operate gets the
       // variant below instead: an operate worker's job is the long operation, so
@@ -377,7 +378,7 @@ function builtinRules() {
       scope: 'spawn',
       gate: 'worker_wait',
       when: OPERATE_NOT_DECLARED_WHEN,
-      then: 'One-wait rule: no sleep, poll or watch loops. One blocking call, or one run_in_background command that notifies on finish. PR/CI: pr-wait.mjs; main-branch run: gh run watch (both in background). No interim notice for a planned wait.',
+      then: 'One-wait rule: no sleep, poll or watch loops. One blocking call, or one run_in_background command that notifies on finish. PR/CI: pr-wait.mjs; main-branch run: gh run watch (both in background). No interim notice for a planned wait. Never Read a whole file over about 300 lines: grep -n the names, then Read with offset and limit.',
       note: "Origin: one operator's experience of helper agents sleeping or polling for CI; enforced by hooks/poll-guard.mjs; date not recorded.",
     },
     {
@@ -389,7 +390,7 @@ function builtinRules() {
       scope: 'spawn',
       gate: 'worker_wait',
       when: OPERATE_DECLARED_WHEN,
-      then: 'One-wait rule: no sleep, poll or watch loops. PR/CI wait: you wait, in one foreground pr-wait.mjs call. Other long waits: one blocking call or one background command (run_in_background). No interim notice for a planned wait.',
+      then: 'One-wait rule: no sleep, poll or watch loops. PR/CI wait: you wait, in one foreground pr-wait.mjs call. Other long waits: one blocking call or one background command (run_in_background). No interim notice for a planned wait. Never Read a whole file over about 300 lines: grep -n the names, then Read with offset and limit.',
       note: "Origin: variant of worker-one-wait (0.31.17) for operate-type work, whose job is the long wait itself.",
     },
     {

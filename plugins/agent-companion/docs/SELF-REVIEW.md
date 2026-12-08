@@ -1,8 +1,16 @@
 # Self-review protocol, long form
 
-The short rules a writer acts on are in the self-review block of its agent body (generated from `config/model-tiers.json` `selfReview`; `<plugin>` below is the agent-companion folder, the one above the `scripts/git-brief.mjs` your start-up context names). This file holds what the block links to, so it is read only when a review applies instead of sitting in every writer's context from the first call (0.31.65: the block went from about 10,000 to about 4,000 characters).
+The short rules a writer acts on are in the self-review block of its agent body (generated from `config/model-tiers.json` `selfReview`; `<plugin>` below is the agent-companion folder, the one above the `scripts/git-brief.mjs` your start-up context names). This file holds what the block links to, so it is read only when a review applies instead of sitting in every writer's context from the first call (0.31.65: the block went from about 10,000 to about 4,000 characters; 0.36.1: to about 1,500).
 
 Why a writer reviews its own work, the cost history and how to reverse it: the `rationale` field of `selfReview` in the config. Reviewers never spawn reviewers; the spawn guard denies it.
+
+## Batch rule
+
+Finish the task in your brief; at the context handoff notice, hand off as the writer clause on your brief says. Unit tests are cheap: run them while you work. E2E is the expensive run: hold it while other changes to the same repo are in flight and run it once for the whole batch, once per tree (note the tree id, `git rev-parse HEAD^{tree}`, with the result). Where a push gate or CI on the landing path runs the full suite or e2e, that run is the pass; where neither does (for example direct merges while CI runs only on pull requests), whoever lands runs it once locally before landing. An unchanged tree is never rerun. Keep the raw output of your test runs for the reviewer.
+
+## Risk cells
+
+With no tier clause in your brief, use project_tier risk: low = unit tests, land, no reviewer; mid = one reviewer by reading; high = one reviewer reads, then checks the changed behaviour in the running app.
 
 ## API review
 
@@ -18,7 +26,16 @@ Run this only when your cell has a reviewer that reads (not one that checks the 
 
 ## Subagent reviewer brief
 
-After the five opening lines (TYPE, WRITER, ROLE, RISK, API) the brief contains:
+Spawn exactly one reviewer, in the foreground, on the rung named in the block. The brief opens with these lines, as plain text, then an `API:` line only when needed (`API: plan` only when `decide review` printed `plan`; `API: target=<name>` pins one target; never `API: no`):
+
+```text
+TYPE: code-review
+WRITER: <your model/effort>
+ROLE: reviewer
+RISK: <your risk>
+```
+
+After those opening lines the brief contains:
 
 - the lead's original brief, verbatim, or the path of a file that holds it verbatim;
 - the branch, the commit sha and the diff range under review;
