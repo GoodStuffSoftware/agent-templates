@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync, cpSync, appendFileSync, readFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { sqliteAvailable } from '../scripts/lib/code-index/db.mjs';
 import { ensureAll } from '../scripts/lib/code-index/grammars.mjs';
@@ -364,6 +364,56 @@ T('sweep --landed: drops the worktree views of a branch and its orphan content, 
   const row = logRows().filter((r) => r.action === 'sweep' && r.views_dropped === 1).at(-1);
   assert.ok(row && /^[0-9a-f]+$/.test(String(row.landed)), 'the branch is hashed in telemetry');
   assert.ok(!readFileSync(join(state, 'telemetry', 'code-index.jsonl'), 'utf8').includes('landed-e2e'), 'no raw branch name in telemetry');
+});
+
+// ---- the sweep --landed replay queue (landed-pending.json) ----
+const landedQueue = () => join(state, 'state', 'code-index', 'landed-pending.json');
+const seedQueue = (list) => { mkdirSync(dirname(landedQueue()), { recursive: true }); writeFileSync(landedQueue(), JSON.stringify(list)); };
+const readQueue = () => JSON.parse(readFileSync(landedQueue(), 'utf8'));
+const withBusyLock = (fn) => {
+  writeFileSync(lockFile(), JSON.stringify({ pid: process.pid, at: Date.now(), kind: 'test' }));
+  try { return fn(); } finally { rmSync(lockFile(), { force: true }); rmSync(landedQueue(), { force: true }); }
+};
+
+T('landed queue: entries older than 3 days expire when the queue is next written', () => {
+  const day = 24 * 3600 * 1000;
+  seedQueue([{ branch: 'old/stale', at: Date.now() - 4 * day }, { branch: 'old/fresh', at: Date.now() - 2 * day }]);
+  withBusyLock(() => {
+    assert.equal(cli(['sweep', '--landed', 'feat/q-new'], { cwd: tmp }).status, 0);
+    assert.deepEqual(readQueue().map((e) => e.branch), ['old/fresh', 'feat/q-new']);
+  });
+});
+
+T('landed queue: capped at 50 entries, the oldest dropped', () => {
+  seedQueue(Array.from({ length: 50 }, (_, i) => ({ branch: `cap/${i}`, at: Date.now() - 1000 + i })));
+  withBusyLock(() => {
+    assert.equal(cli(['sweep', '--landed', 'feat/q-new'], { cwd: tmp }).status, 0);
+    const q = readQueue().map((e) => e.branch);
+    assert.equal(q.length, 50);
+    assert.equal(q.at(-1), 'feat/q-new');
+    assert.ok(!q.includes('cap/0'), 'the oldest entry was dropped');
+  });
+});
+
+T('landed queue: an entry stays queued when the lock is still busy at replay', () => {
+  seedQueue([{ branch: 'feat/q-wait', at: Date.now() }]);
+  withBusyLock(() => {
+    const r = cli(['sweep'], { cwd: tmp });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.deepEqual(readQueue().map((e) => e.branch), ['feat/q-wait']);
+  });
+});
+
+T('landed queue: concurrent busy --landed sweeps each keep their entry', async () => {
+  const names = ['feat/c1', 'feat/c2', 'feat/c3', 'feat/c4', 'feat/c5', 'feat/c6'];
+  rmSync(landedQueue(), { force: true });
+  writeFileSync(lockFile(), JSON.stringify({ pid: process.pid, at: Date.now(), kind: 'test' }));
+  try {
+    await Promise.all(names.map((b) => new Promise((res) => {
+      spawn(process.execPath, [CLI, 'sweep', '--landed', b], { cwd: tmp, env, windowsHide: true, stdio: 'ignore' }).on('close', res);
+    })));
+    assert.deepEqual(readQueue().map((e) => e.branch).sort(), names);
+  } finally { rmSync(lockFile(), { force: true }); rmSync(landedQueue(), { force: true }); }
 });
 
 T('ingest: --session and --backfill ingest transcripts from the claude dir, re-runs see them unchanged, search finds them, purge removes them', async () => {

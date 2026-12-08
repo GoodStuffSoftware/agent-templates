@@ -171,10 +171,6 @@ export const VIEWS_GAP_MS = 150;
 const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
 
 /**
- * The sweep's whole-view passes: the lock is taken and released per root, never held across roots, so a first build, a catch-up or a
- * path reindex that is waiting for it gets in between. A root whose lock cannot be had within the wait is left for the next sweep.
- */
-/**
  * True when the live view at `root` needs no whole-view pass any more: its token rows are current and its stored head is the repo's HEAD.
  * Those are the two reasons the sweep asks for a full pass (a stale tokenizer; a head move with no usable diff). A root with no view row
  * (a first build) or an unreadable HEAD is not current: the pass runs.
@@ -188,6 +184,10 @@ export function viewIsCurrent(db, root) {
   } catch { return false; }
 }
 
+/**
+ * The sweep's whole-view passes: the lock is taken and released per root, never held across roots, so a first build, a catch-up or a
+ * path reindex that is waiting for it gets in between. A root whose lock cannot be had within the wait is left for the next sweep.
+ */
 async function runViews(job, opts) {
   const lp = opts.lockPath || lockPath();
   let db;

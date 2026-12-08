@@ -13,7 +13,7 @@
 // more gives `index: partial` and a background catch-up. Heavy work goes through index-worker (resource queue box:4).
 // Every spawn sets windowsHide: true. Fail open: a failing query prints one error line.
 
-import { existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, readdirSync, statSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, readdirSync, statSync, renameSync, unlinkSync, writeSync, openSync, closeSync } from 'node:fs';
 import { join, resolve, basename } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -288,7 +288,23 @@ function writeLanded(list) {
     writeFileSync(tmp, JSON.stringify(list.slice(-50))); renameSync(tmp, f); return true;
   } catch { return false; } // best effort
 }
-const queueLanded = (branch) => writeLanded([...readLanded().filter((e) => e.branch !== branch), { branch, at: Date.now() }]);
+// The queue's read-modify-write runs under a small exclusive lock file (create-exclusive, stale after 10 s), so two busy --landed sweeps
+// cannot each read the old list and lose the other's entry. Returns false when the lock was not had within ~2 s (the caller reports "could not be queued").
+function updateLanded(fn) {
+  const lock = `${landedFile()}.lock`;
+  try { mkdirSync(codeIndexDir(), { recursive: true }); } catch { return false; }
+  const until = Date.now() + 2000;
+  let held = false;
+  while (!held && Date.now() < until) {
+    try { closeSync(openSync(lock, 'wx')); held = true; } catch {
+      try { if (Date.now() - statSync(lock).mtimeMs > 10000) unlinkSync(lock); } catch { /* raced */ }
+      if (!held) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+  if (!held) return false;
+  try { return writeLanded(fn(readLanded())); } finally { try { unlinkSync(lock); } catch { /* gone */ } }
+}
+const queueLanded = (branch) => updateLanded((l) => [...l.filter((e) => e.branch !== branch), { branch, at: Date.now() }]);
 /** Drop the worktree and branch views of `branch` and the content only they used. Returns { ran, rows, n }; ran is false when the lock was busy. */
 function dropLandedViews(db, branch, tryFn = (fn) => tryWriteView(db, fn)) {
   let rows = []; let n = 0;
@@ -313,7 +329,7 @@ async function cmdSweep({ flags }) {
         row('sweep', { views_dropped: 0, landed: hashId(flags.landed), busy: 1 });
         return 0;
       }
-      writeLanded(readLanded().filter((e) => e.branch !== flags.landed));
+      updateLanded((l) => l.filter((e) => e.branch !== flags.landed));
       out(`sweep: dropped ${rows.length} view(s) of ${flags.landed}; ${n} orphan content row(s) removed`);
       row('sweep', { views_dropped: rows.length, landed: hashId(flags.landed) });
       return 0;
@@ -333,7 +349,7 @@ async function cmdSweep({ flags }) {
       if (!dropLandedViews(db, e.branch, tryOnce).ran) break;
       replayed++; replayedBranches.add(e.branch);
     }
-    if (replayedBranches.size) writeLanded(readLanded().filter((e) => !replayedBranches.has(e.branch)));
+    if (replayedBranches.size) updateLanded((l) => l.filter((e) => !replayedBranches.has(e.branch)));
     for (const v of viewsOf(db)) if (!existsSync(v.path) && tryOnce(() => db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id))) dropped.push(v.path);
     if (dropped.length) tryOnce(() => settleTokenizerMark(db)); // the dropped views may have been the last stale ones
     // A whole-view pass (a stale tokenizer after an upgrade, a head move with no diff) is heavy: it goes to one queued, below-normal worker
