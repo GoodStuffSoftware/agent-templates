@@ -150,6 +150,9 @@ export const REGISTRY = [
     saving: hold('discovery tokens per session, held-out vs control'), benefit: null },
   { id: 'lesson_recall', class: T, holdout: { mode: 'off', shippedOff: true }, options: ['lesson_recall*'], hooks: ['lesson-recall.mjs'], guards: [], cost: 'inject',
     saving: hold('rework tokens on files with anchored lessons, held-out vs control'), benefit: null },
+  // 0.36.0: the docs standard (skill, docs-check workflow, markdownlint config). A repo-level standard with no option or hook;
+  // the metric is the docs-check workflow's findings per docs-touching PR, which should trend down as the standard is followed.
+  { id: 'docs_standard', class: T, options: [], hooks: [], guards: [], cost: 'none', saving: null, benefit: obs('docs-check findings per docs-touching PR, trending down') },
   { id: 'code_store', class: T, infrastructure: true, options: ['code_store', 'code_store_roots', 'code_store_excludes', 'transcript_store', 'transcript_store_keep_days'], hooks: ['code-store.mjs'], guards: [], cost: 'none',
     saving: none('storage for code_index and lesson_recall'), benefit: null },
   // Safety: machine contention (out-of-memory and stalled runs); the benefit is heavy runs that waited for another one.
