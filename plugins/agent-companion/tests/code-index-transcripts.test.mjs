@@ -221,6 +221,24 @@ test('same-size file with a different head is replaced: old rows dropped, reinde
   } finally { s.done(); }
 });
 
+test('a replaced file keeps the session links (repo_key, view_path, pr, pr_state)', { skip }, () => {
+  const s = setup();
+  try {
+    T.ingestFile(s.db, s.main);
+    s.db.prepare("UPDATE session SET repo_key='r/k', view_path='/v/p', pr=42, pr_state='open' WHERE session_id=?").run('sess-main-1');
+    const orig = readFileSync(s.main, 'utf8');
+    writeFileSync(s.main, orig.replace('Please rename', 'Plexse rename'));
+    utimesSync(s.main, new Date(), new Date(Date.now() + 5000));
+    const r = T.ingestFile(s.db, s.main);
+    assert.equal(r.replaced, true);
+    const row = s.db.prepare('SELECT repo_key, view_path, pr, pr_state, ingested_to, source_head FROM session WHERE session_id=?').get('sess-main-1');
+    assert.deepEqual({ ...row, ingested_to: row.ingested_to > 0, source_head: !!row.source_head },
+      { repo_key: 'r/k', view_path: '/v/p', pr: 42, pr_state: 'open', ingested_to: true, source_head: true });
+    assert.equal(texts(s.db, 'sess-main-1').length, 3);
+    assert.equal(s.db.prepare('SELECT COUNT(*) n FROM entry WHERE session_id=?').get('sess-main-1').n, 3);
+  } finally { s.done(); }
+});
+
 test('an appended file keeps its head hash: no replacement, tail only', { skip }, () => {
   const s = setup();
   try {

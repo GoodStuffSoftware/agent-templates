@@ -276,12 +276,16 @@ export function excludesHash(dirs) {
 }
 
 /**
+ * File names that hold secrets, never indexed whatever the directory: .env* (also .envrc, .env-local), *.pem, *.key,
+ * *.p12, *.pfx, .npmrc, .netrc, .pypirc, the extensionless private keys id_rsa, id_dsa, id_ecdsa and id_ed25519
+ * (their .pub files pass) and *credentials*.json.
+ */
+export const SECRET_FILE_RE = /^(?:\.env.*|.*\.(?:pem|key|p12|pfx)|\.(?:npmrc|netrc|pypirc)|id_(?:rsa|dsa|ecdsa|ed2551[9])|.*credentials.*\.json)$/i;
+
+/**
  * Why a repo-relative path is not indexed from its name alone (no file read): 'vendor-dir:<name>', 'user-exclude',
  * 'ext:<.ext>', 'secret-file:<name>', or '' when it passes. `userDirs` are root-anchored directories.
  */
-/** File names that hold secrets: .env*, *.pem, *.key, credentials*.json (never indexed, whatever the directory). */
-export const SECRET_FILE_RE = /^(?:\.env(?:\..*)?|.*\.(?:pem|key)|credentials.*\.json)$/i;
-
 export function pathExclusion(relPath, userDirs = []) {
   const p = String(relPath).replace(/\\/g, '/');
   for (const d of userDirs) if (p === d || p.startsWith(`${d}/`)) return 'user-exclude';
