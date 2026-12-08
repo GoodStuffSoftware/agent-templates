@@ -156,7 +156,7 @@ test('buildLedger: infrastructure with no metric is never a deprecation candidat
   assert.deepEqual(find(l, 'plain').history, ['no-metric', 'no-metric', 'no-metric']);
 });
 
-const mkDoc = (until, status, extra = {}, days = 28) => ({ v: 1, window: { since: new Date(Date.parse(until) - days * 864e5).toISOString(), until, kind: 'default' }, features: [{ id: 'x', status }], ...extra });
+const mkDoc = (until, status, extra = {}, days = 28) => ({ v: LEDGER_VERSION, window: { since: new Date(Date.parse(until) - days * 864e5).toISOString(), until, kind: 'default' }, features: [{ id: 'x', status }], ...extra });
 
 test('priorHistory follows a backward chain of 28-day default ledgers; writeLedger names the file by the window end', () => {
   const dir = mkdtempSync(join(tmpdir(), 'ledger-test-'));
@@ -226,7 +226,7 @@ test('parseArgs: 28-day default, whole-day --until, flags and errors', () => {
 
 // ---- holdout estimator and scan cache (leg 2b) ----------------------------------------------------------------------------
 import { mkdirSync, writeFileSync, appendFileSync, utimesSync } from 'node:fs';
-import { holdoutEstimates, holdoutDifference, ebPool, scanTranscripts, SCAN_VERSION, HOLDOUT_MIN } from '../scripts/lib/feature-ledger-lib.mjs';
+import { holdoutEstimates, holdoutDifference, ebPool, scanTranscripts, SCAN_VERSION, LEDGER_VERSION, HOLDOUT_MIN } from '../scripts/lib/feature-ledger-lib.mjs';
 
 const H0 = Date.parse('2026-11-30T00:00:00Z');
 // sessions: [sid, project, units, startOffsetHours, corrections]
@@ -358,4 +358,98 @@ test('scan cache: hit, then invalidation on size, mtime and scan version', async
     assert.deepEqual((await run({ scanVersion: SCAN_VERSION + 1 })).cache, { hits: 0, misses: 1 }, 'scan version bump');
     assert.deepEqual((await run({ scanVersion: SCAN_VERSION + 1 })).cache, { hits: 1, misses: 0 });
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---- 0.35.0 L10b: benefit sources, outcome holdouts, allowance ----------------------------------------------------
+import { benefitRows, allowanceOverrun } from '../scripts/lib/feature-ledger-lib.mjs';
+import { OUTCOME_COUNTERS } from '../scripts/lib/feature-ledger-outcomes.mjs';
+import { OUTCOME_NAMES, BENEFIT_SOURCE_KEYS, REGISTRY as REG2 } from '../scripts/lib/feature-registry.mjs';
+
+test('OUTCOME_NAMES is the outcome module counters plus corrections and allowance_overrun', () => {
+  assert.deepEqual([...OUTCOME_NAMES].sort(), [...OUTCOME_COUNTERS, 'corrections', 'allowance_overrun'].sort());
+});
+
+test('buildLedger: a benefit with a source counts the rows its filter accepts, per file', () => {
+  const scan = { ...mkHoldScan([]), sessions: new Map(), totalUnits: 100 };
+  const telemetry = {
+    denials: [{ guard: 'routine-pin', outcome: 'deny', session_id: 's1', _t: 1 }, { guard: 'routine-pin', outcome: 'deny', session_id: 's1', _t: 2 }, { guard: 'routine-pin', outcome: 'warn', session_id: 's1', _t: 3 }],
+    bashTail: [], readDedupe: [], holdout: [],
+    ladderCheck: [{ kind: 'drift' }, { kind: 'none' }, { kind: 'missing' }],
+    selfUpdate: [{ recovered: true }, { recovered: false }, { recovered: true }, { recovered: true }],
+    artifactWatch: [{ connected: true, alert_at: '2026-12-01T10:00:00Z', relisted_at: '2026-12-01T11:00:00Z' }, { connected: false, alert_at: '2026-12-01T10:00:00Z', relisted_at: null }],
+    statusChecks: [{ check: 'window', resolved: true }, { check: 'chip', resolved: true }, { check: 'window', resolved: false }],
+    resourceGrants: [{ wait_ms: 5000, waitedBy: { box: 5000 }, limiting: ['box'] }, { wait_ms: 0 }, { waitedMs: 300 }, { wait_ms: 2000, waitedBy: { ram: 2000 }, limiting: ['ram'] }],
+  };
+  const l = buildLedger({ scan, telemetry, since: 0, until: 864e5 });
+  const b = (id) => l.features.find((f) => f.id === id).benefit;
+  assert.equal(b('routine_pins').count, 2);
+  assert.equal(b('ladder_check').count, 2);
+  assert.equal(b('self_update').count, 3);
+  assert.equal(b('artifact_watch').count, 1);
+  assert.equal(b('window_check').count, 1);
+  assert.equal(b('resource_gate').count, 2);
+  assert.equal(b('resource_gate').source_rows, 2);
+  assert.ok(b('resource_gate').lower >= 0 && b('resource_gate').lower <= 2);
+  assert.equal(l.features.find((f) => f.id === 'plan_allowance').allowance.workers, 0);
+  // every registry source resolves to a telemetry key and a filter
+  for (const e of REG2.filter((x) => x.benefit?.source)) {
+    assert.ok(BENEFIT_SOURCE_KEYS[e.benefit.source.file], `${e.id}: source file maps to a telemetry key`);
+    assert.deepEqual(benefitRows(e.benefit.source, {}), [], `${e.id}: a missing file counts 0`);
+  }
+});
+
+test('allowanceOverrun: the last row per worker, final_pct over 100', () => {
+  const rows = [
+    { session_id: 's1', agent_id: 'a', final_pct: 60, notice_80: false, notice_100: false }, { session_id: 's1', agent_id: 'a', final_pct: 130, notice_80: true, notice_100: true },
+    { session_id: 's1', agent_id: 'b', final_pct: 90, notice_80: true, notice_100: false }, { session_id: 's2', agent_id: 'a', final_pct: 20 },
+  ];
+  const a = allowanceOverrun(rows);
+  assert.deepEqual([a.workers, a.overruns, a.notice_80, a.notice_100], [3, 1, 2, 1]);
+  assert.ok(Math.abs(a.overrun_rate - 1 / 3) < 1e-9);
+  assert.equal(allowanceOverrun(undefined).overrun_rate, null);
+});
+
+// sessions with outcome counters: [sid, units, count, unitsOfCounter]
+const mkOutScan = (treated, control, counter = 'git_state_calls') => {
+  const mk = ([sid, u, count, cu = 0]) => [sid, { proj: 'p', mainUnits: u, subUnits: 0, start: H0 + 36e5, corrections: 0, partials: 0, denies: 0, outcomes: { [counter]: { count, units: cu } } }];
+  const all = [...treated, ...control];
+  return { sessions: new Map(all.map(mk)), injections: [], totalUnits: all.reduce((s, x) => s + x[1], 0), files: 1, denyRows: [] };
+};
+const outRows = (treated, control, feature) => [...treated.map((t) => hrow(t[0], feature, 'holdout', 'on', 'off')), ...control.map((c) => hrow(c[0], feature, 'control', 'on', 'off'))];
+
+test('outcome holdout: treated (feature off) has more events than control, so the saving is positive; the unit comes from the registry without measured units', () => {
+  const t = Array.from({ length: 40 }, (_, i) => [`t${i}`, 10, 4 + (i % 3)]); const c = Array.from({ length: 60 }, (_, i) => [`c${i}`, 10, 1 + (i % 3)]);
+  const [e] = holdoutEstimates({ scan: mkOutScan(t, c), rows: outRows(t, c, 'git_brief'), total: 1000 });
+  const o = e.outcome; const unitsPer = REG2.find((x) => x.id === 'git_brief').holdout.outcome.unitsPer;
+  assert.equal(o.counter, 'git_state_calls'); assert.equal(o.kind, 'count'); assert.equal(o.unit_source, 'registry');
+  assert.ok(Math.abs(o.unit_each - unitsPer) < 1e-12);
+  assert.ok(Math.abs(o.diff - (o.treated_mean - o.control_mean) * unitsPer) < 1e-9 && o.diff > 2.9 * unitsPer, `diff ${o.diff}`);
+  assert.ok(o.lo > 0 && o.hi > o.lo && o.saving.lo_pct > 0, 'interval above 0');
+  assert.ok(Math.abs(o.net.share_pct - (o.saving.share_pct - o.cost_pct)) < 1e-9);
+  assert.equal(e.net.driver, 'outcome'); assert.equal(e.status, 'proven'); assert.match(e.reason, /git_state_calls/);
+  // the reverse (the feature adds events) is negative
+  const [r] = holdoutEstimates({ scan: mkOutScan(c.map((x) => [x[0].replace('c', 'x'), 10, x[2]]), t.map((x) => [x[0].replace('t', 'y'), 10, x[2]])), rows: outRows(c.map((x) => [x[0].replace('c', 'x')]), t.map((x) => [x[0].replace('t', 'y')]), 'git_brief'), total: 1000, minTreated: 30 });
+  assert.ok(r.outcome.diff < 0);
+});
+
+test('outcome holdout: measured units per event replace unitsPer; an arm with zero variance is floored, not divided by 1e-12', () => {
+  const t = Array.from({ length: 35 }, (_, i) => [`t${i}`, 10, 5, 1.0]); const c = Array.from({ length: 50 }, (_, i) => [`c${i}`, 10, 2, 0.6]);
+  const [e] = holdoutEstimates({ scan: mkOutScan(t, c), rows: outRows(t, c, 'git_brief'), total: 1000 });
+  const o = e.outcome;
+  assert.equal(o.unit_source, 'measured');
+  assert.ok(Math.abs(o.unit_each - (35 * 1.0 + 50 * 0.6) / (35 * 5 + 50 * 2)) < 1e-9);
+  for (const x of [o.diff, o.lo, o.hi, o.saving.share_pct]) assert.ok(Number.isFinite(x));
+  assert.ok(Math.abs(o.diff - 3 * o.unit_each) < 1e-9);
+  assert.ok(Math.abs(o.hi - o.lo) < 1e-9, 'constant arms: a point interval, no blow-up');
+});
+
+test('outcome holdout: review_fix is a rate over reviewVerdicts rows; sessions with no review are left out', () => {
+  const t = Array.from({ length: 32 }, (_, i) => [`t${i}`, 10, i % 2 ? 1 : 0]); const c = Array.from({ length: 40 }, (_, i) => [`c${i}`, 10, i % 4 === 0 ? 1 : 0]);
+  const reviews = new Map([...t, ...c].map((x) => [x[0], 2])); reviews.delete('t0');
+  const [e] = holdoutEstimates({ scan: mkOutScan(t, c, 'review_fix'), rows: outRows(t, c, 'self_review_parity'), total: 1000, reviews });
+  const o = e.outcome;
+  assert.equal(o.kind, 'rate'); assert.equal(o.treated_n, 31, 'the session without a review is excluded');
+  assert.ok(o.treated_mean > o.control_mean, 'rates per review');
+  assert.ok(Math.abs(o.treated_mean - 16 / 31 / 2) < 1e-9);
+  assert.ok(o.diff > 0 && Number.isFinite(o.lo));
 });

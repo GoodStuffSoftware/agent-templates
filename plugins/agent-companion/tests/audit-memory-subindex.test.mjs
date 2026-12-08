@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './isolate.mjs';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHECKS } from '../scripts/checks.mjs';
@@ -106,4 +106,41 @@ test('a broken link inside a sub-index is reported', () => {
     assert.equal(r.status, 'fail');
     assert.deepEqual(r.data.broken, ['gone.md']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a [[name]]-only link (any case, .md optional) is reachable; a link to a missing file is not', () => {
+  const dir = memDir({
+    'MEMORY.md': '- see [[Alpha]] and [[beta.md|the beta note]] and [[ghost]]\n',
+    'alpha.md': 'a\n',
+    'beta.md': 'b\n',
+    'gamma.md': 'g\n',
+  });
+  try {
+    const r = check.run({ memoryDir: dir });
+    assert.deepEqual(r.data.ruleOrphans, ['gamma.md']);
+    assert.deepEqual(r.data.broken, []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('memory-index-ceiling uses the CLI limits: 200 lines / 25 KB', () => {
+  const ceiling = CHECKS.find((c) => c.id === 'memory-index-ceiling');
+  const root = mkdtempSync(join(tmpdir(), 'ac-memroot-'));
+  const prev = process.env.AGENT_COMPANION_MEMORY_ROOT;
+  process.env.AGENT_COMPANION_MEMORY_ROOT = root;
+  const run = (text) => {
+    rmSync(join(root, 'p'), { recursive: true, force: true });
+    const d = join(root, 'p', 'memory');
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, 'MEMORY.md'), text);
+    return ceiling.run({}).status;
+  };
+  try {
+    assert.equal(run('x\n'.repeat(200)), 'ok');
+    assert.equal(run('x\n'.repeat(201)), 'warn');
+    assert.equal(run('a'.repeat(25 * 1024)), 'ok');
+    assert.equal(run('a'.repeat(25 * 1024 + 1)), 'warn');
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_COMPANION_MEMORY_ROOT; else process.env.AGENT_COMPANION_MEMORY_ROOT = prev;
+    rmSync(root, { recursive: true, force: true });
+  }
 });

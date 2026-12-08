@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.34.0",
+  "version": "0.35.0",
   "license": "PolyForm-Small-Business-1.0.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
@@ -163,17 +163,23 @@
       "description": "Keep a local git history of the memory corpus (~/.claude/projects/*/memory/) in a separate repository under ~/.claude/agent-companion/memory-vault/, so a rewrite or truncation is no longer unrecoverable. Strictly read-only against the live corpus — it is a mirrored copy, never a git working tree of the corpus itself (see docs/adr/0001-memory-corpus-backup-vault.md). DEFAULT OFF, like memory_search/memory_brief, because this plugin is distributed publicly and turning this on writes a second, permanent, versioned copy of someone's personal memory to disk. `sync()` checks this option as its first line, so a hand run of `node scripts/memory-vault.mjs sync` with the option off is a no-op — set this option, or CLAUDE_PLUGIN_OPTION_MEMORY_VAULT, to actually sync. Stricter than memory-doctor.mjs and memory-search.mjs, which do not gate their CLI path on a master option at all.",
       "default": false
     },
+    "self_review_parity": {
+      "type": "boolean",
+      "title": "Self-review parity",
+      "description": "Append the self-review protocol to writer briefs on rungs that do not have it built in, so every rung checks its own work the same way before reporting.",
+      "default": true
+    },
     "holdout_rate": {
       "type": "number",
       "title": "Feature holdout rate",
-      "description": "Share of sessions, per listed feature and independently, that run with that feature stepped down one level from its effective value (the delegation guard: block to warn, warn to off; other features: on to off) so the feature ledger can measure what the feature saves. A session whose step-down would not change the value (the guard is already off) is not part of the test. A session is chosen by a fixed hash of its session id (subagents share the parent's id, so a whole session is in one arm). No text tells the model it is held out. 0 disables holdouts; values above 0.5 count as 0.5. Default 0.05 is the shipped value: 5 percent is enough sessions for a ledger comparison within a few weeks while 95 percent keep every feature on.",
-      "default": 0.05
+      "description": "Share of sessions, per listed feature and independently, that run with that feature stepped down one level from its effective value (the delegation guard: block to warn, warn to off; other features: on to off) so the feature ledger can measure what the feature saves. A session whose step-down would not change the value (the guard is already off) is not part of the test. A session is chosen by a fixed hash of its session id (subagents share the parent's id, so a whole session is in one arm). No text tells the model it is held out. 0 disables holdouts; values above 0.5 count as 0.5. Default 0.10 is the shipped value: 10 percent gives each listed feature enough sessions for a ledger comparison within weeks while 90 percent keep every feature on.",
+      "default": 0.1
     },
     "holdout_features": {
       "type": "string",
       "title": "Features eligible for holdout",
-      "description": "Comma separated feature ids (see scripts/lib/feature-registry.mjs) that holdout_rate applies to. Only token-class features with a holdout mode are eligible; safety guards never are. Default delegation_guard is the shipped starting set of one; the list grows as the ledger statuses settle.",
-      "default": "delegation_guard"
+      "description": "Comma separated feature ids (see scripts/lib/feature-registry.mjs) that holdout_rate applies to. Only token-class features with a holdout mode are eligible; safety guards never are. The shipped default lists every feature that carries a holdout mode; features without one in the registry are ignored.",
+      "default": "checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,redo_alert,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity"
     },
     "holdout_override_explicit": {
       "type": "string",

@@ -49,7 +49,7 @@ It must open the message: a whole line within the first 8 lines (the cross-sessi
 - `scripts/checkpoint.mjs` and `scripts/lib/checkpoint.mjs`: `record`, `write`, `status`, `advise`; the helpers.
 - `skills/checkpoint/SKILL.md`: the procedure (loads only when called).
 - `shims/global-hooks/agent-companion-reinject.mjs`: the optional shim finds the scratchpad by marker, then by session id under `<tmp>/claude/*/<sid>/scratchpad`.
-- Telemetry: `telemetry/checkpoint.jsonl` (one row per successful `write`).
+- Telemetry: `telemetry/checkpoint.jsonl` (one save row per successful `write`; restore rows are not written).
 
 ## Options (`plugin.json`)
 

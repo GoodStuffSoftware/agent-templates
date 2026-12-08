@@ -14,7 +14,8 @@
 
 import { openSync, readSync, closeSync, statSync } from 'node:fs';
 import { resolve, extname } from 'node:path';
-import { readStdin, opt, passthrough, writeAndExit, callerIsSubagent } from './lib/context.mjs';
+import { createHash } from 'node:crypto';
+import { readStdin, opt, passthrough, writeAndExit, callerIsSubagent, appendLog, normalizePath } from './lib/context.mjs';
 import { isServedCall } from './lib/delegation.mjs';
 
 const READ_CAP_LINES_DEFAULT = 300;
@@ -41,6 +42,10 @@ function countLines(file) {
   } catch { return null; } finally { if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } } }
 }
 
+// The same 12-hex id read-dedupe.mjs writes for a path (sha256 of the normalised absolute path). Inlined so a Read does not load that
+// 500-line module, and so a load error there cannot break this hook.
+const pathHashOf = (absFile) => createHash('sha256').update(normalizePath(absFile)).digest('hex').slice(0, 12);
+
 // null: let the Read run as it is. Else { updatedInput, text }.
 function capRead(p, cap) {
   if (!p || p.tool_name !== 'Read' || !callerIsSubagent(p) || isServedCall(p)) return null;
@@ -59,6 +64,10 @@ function capRead(p, cap) {
   const end = offset + cap - 1;
   const text = `[agent-companion] read cap: ${input.file_path} has ${total} lines, so this Read was capped to lines ${offset}-${end} (limit ${cap}) to keep your context small. `
     + `For the rest, Read with offset=${end + 1} and a limit of at most ${cap}, or grep -n for the names you need first and Read only those lines (offset and limit of at most 80).`;
+  // 0.35.0: one telemetry/read-cap.jsonl row per capped Read; a failure here never changes the reply.
+  try {
+    appendLog('read-cap.jsonl', { at: new Date().toISOString(), session_id: String(p.session_id ?? ''), agent_id: String(p.agent_id), path_hash: pathHashOf(file), file_lines: total, capped_to: cap });
+  } catch { /* telemetry never changes the Read */ }
   return { updatedInput: { ...input, limit: cap }, text };
 }
 

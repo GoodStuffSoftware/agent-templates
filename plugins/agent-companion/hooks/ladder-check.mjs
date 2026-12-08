@@ -42,12 +42,13 @@
 // Quiet when both checks are clean. Loud, with the concrete recovery step,
 // when either is not.
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { join, dirname, resolve } from 'node:path';
 import {
   readStdin, opt, passthrough, sessionIsSubagent, claudeDir, modelTiers, ladderVariants,
   readInstalledPlugins, pluginEntries, effectiveEntry, pathUnder, versionBelow, copySource,
-  noteProcessLoad, noteProcessEnd, LOAD_SETTLE_MS,
+  noteProcessLoad, noteProcessEnd, LOAD_SETTLE_MS, appendLog, tailRecords, telemetryDir,
 } from './lib/context.mjs';
 
 // The recovery for a stale loaded copy, operator-confirmed on this machine
@@ -242,6 +243,27 @@ try {
   const ladder = checkLadderFiles(root, p);
   let stale = null;
   try { stale = pj ? checkStaleCopy(root, pj, p, nowMs, load) : null; } catch { stale = null; }
+
+  // One telemetry row per ladder check (ledger: broken or stale ladders caught). Never changes the output. A problem row is
+  // written only when the problem is new or changed since this project's last row, so one unresolved problem counts once; a clean
+  // ('none') row is always written and ends it, so a recurrence counts again.
+  try {
+    const kind = !ladder.ok
+      ? (ladder.problems.every((x) => /is missing/.test(x)) ? 'missing' : 'broken')
+      : (stale ? 'stale-copy' : 'none');
+    // The row never carries the path: 12-hex sha256 of the lowercased cwd (the same form as read-dedupe's pathHash).
+    const project = createHash('sha256').update(String(p.cwd || process.cwd()).replace(/\\/g, '/').replace(/(.)\/$/, '$1').toLowerCase()).digest('hex').slice(0, 12);
+    const problem = kind === 'none' ? null : createHash('sha256').update(
+      (!ladder.ok ? [...ladder.problems].sort().join('|') : '') + (stale ? `|stale ${stale.runningVersion}->${stale.installedVersion}` : ''),
+    ).digest('hex').slice(0, 12);
+    let repeat = false;
+    if (kind !== 'none') {
+      const prev = tailRecords(join(telemetryDir(), 'ladder-check.jsonl'), { bytes: 262144, filter: (l) => l.includes('"project"') });
+      const last = prev.filter((r) => r && r.project === project).pop();
+      repeat = Boolean(last && last.kind === kind && last.problem === problem);
+    }
+    if (!repeat) appendLog('ladder-check.jsonl', { at: new Date().toISOString(), session_id: String(p.session_id ?? ''), project, kind, problem, told: kind !== 'none' });
+  } catch { /* telemetry never changes the hook */ }
 
   if (ladder.ok && !stale) passthrough(); // both clean: say nothing
 

@@ -18,14 +18,33 @@ h1{font-size:1.35rem;margin:.2em 0}h2{font-size:1.1rem;margin:1.6em 0 .4em}.dim{
 .card b{display:block;font-size:1.3rem}.wrap{overflow-x:auto;border:1px solid var(--line);border-radius:8px}
 table{border-collapse:collapse;width:100%;min-width:640px}th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
 th{background:var(--card);font-size:.8rem;text-transform:uppercase;letter-spacing:.03em}td.n{text-align:right;white-space:nowrap}
-.proven{color:var(--ok)}.negative{color:var(--bad)}.unproven,.no-metric{color:var(--warn)}.cand{font-weight:600;color:var(--bad)}
+.warn{color:var(--warn);font-weight:600}.proven{color:var(--ok)}.negative{color:var(--bad)}.unproven,.no-metric{color:var(--warn)}.cand{font-weight:600;color:var(--bad)}
 ul{padding-left:1.2em}dl{margin:0}dt{font-weight:600;margin-top:.5em}dd{margin:0 0 0 1em;color:var(--dim)}`;
 
 function benefitText(f) {
   if (!f.benefit) return '<span class="dim">-</span>';
   const b = f.benefit;
   if (b.activity) return `<span class="dim">${esc(b.count)} ${esc(b.metric)} (activity, not a benefit)</span>`;
-  return `${esc(b.count)} ${esc(b.metric)}${b.handoff_sessions != null ? ` <span class="dim">(in ${esc(b.handoff_sessions)} session(s))</span>` : ''}`;
+  const src = b.source ? ` <span class="dim small">counted from ${esc(b.source)}, filter ${esc(b.filter)}${b.lower != null ? `; at least ${esc(b.lower)} with 90% confidence` : ''}</span>` : '';
+  return `${esc(b.count)} ${esc(b.metric)}${b.handoff_sessions != null ? ` <span class="dim">(in ${esc(b.handoff_sessions)} session(s))</span>` : ''}${src}`;
+}
+
+export const proposedWords = (p) => (typeof p !== 'string' ? '' : p === 'deprecate' ? 'proposed: deprecate' : p.startsWith('merge:') ? `proposed: merge into ${p.slice(6)}` : `proposed: ${p}`);
+const num = (n, d = 2) => (n == null || !Number.isFinite(n) ? '-' : n.toFixed(d));
+const rate = (n) => (n == null || !Number.isFinite(n) ? '-' : p2(100 * n));
+
+// One row per held-out pair that names an outcome counter: what the counter did with the feature off and on, and what that is worth.
+function outcomeRows(holds) {
+  const rows = [];
+  for (const { holdout: top } of holds) for (const h of top.pairs || [top]) {
+    const o = h.outcome; if (!o) continue;
+    const diff = o.treated_mean != null && o.control_mean != null ? o.treated_mean - o.control_mean : null;
+    rows.push(`<tr><td>${esc(h.feature)}${h.pair ? ` <span class="dim small">${esc(h.pair)}</span>` : ''}</td><td>${esc(o.counter)} <span class="dim small">(${esc(o.kind === 'rate' ? 'rate per review' : 'count per session')}; each event priced ${esc(o.unit_source)})</span></td>`
+      + `<td class="n">${num(o.treated_mean)}</td><td class="n">${num(o.control_mean)}</td><td class="n">${diff == null ? '-' : (diff > 0 ? '+' : '') + num(diff)}</td>`
+      + `<td>${p2(o.saving?.share_pct)}${range(o.saving?.lo_pct, o.saving?.hi_pct)}</td><td class="n">${p2(o.cost_pct)}</td><td>${p2(o.net?.share_pct)}${range(o.net?.lo_pct, o.net?.hi_pct)}</td>`
+      + `<td>${esc(h.net?.driver === 'outcome' ? 'the counter' : h.net?.driver === 'usage' ? (o.report_only ? 'total usage (counter report-only: estimated unit)' : 'total usage') : '-')}</td></tr>`);
+  }
+  return rows;
 }
 
 function savingText(f) {
@@ -65,7 +84,7 @@ export function renderHtml(ledger) {
 
   out.push('<h2>Per feature</h2><div class="wrap"><table><thead><tr><th>Feature</th><th>Cost</th><th>Saving (90% range)</th><th>Benefit</th><th>Net</th><th>Status</th><th>How measured</th></tr></thead><tbody>');
   for (const f of ledger.features) {
-    out.push(`<tr><td>${esc(f.id)}${f.deprecation.candidate ? ' <span class="cand">candidate</span>' : ''}</td><td class="n">${p2(f.cost.share_pct)}</td><td>${savingText(f)}</td><td>${benefitText(f)}</td>`
+    out.push(`<tr><td>${esc(f.id)}${f.deprecation.candidate ? ' <span class="cand">candidate</span>' : ''}${f.proposed ? ` <span class="warn small">${esc(proposedWords(f.proposed))}</span>` : ''}</td><td class="n">${p2(f.cost.share_pct)}</td><td>${savingText(f)}</td><td>${benefitText(f)}</td>`
       + `<td class="n">${f.net ? `${p2(f.net.share_pct)}${range(f.net.lo_pct, f.net.hi_pct)}` : '-'}</td><td class="${esc(f.status)}">${esc(STATUS_WORDS[f.status] || f.status)}<div class="dim small">${esc(f.status_reason)}</div></td><td>${methodText(f)}</td></tr>`);
   }
   out.push('</tbody></table></div>');
@@ -86,6 +105,32 @@ export function renderHtml(ledger) {
         + `<td>${esc(STATUS_WORDS[h.status] || h.status)}<div class="dim small">${esc(h.reason)}</div></td><td>${esc(g.metric)}: held out ${r(g.treated)}, normal ${r(g.control)} <span class="dim">(report only)</span></td></tr>`);
     }
     out.push('</tbody></table></div>');
+  }
+
+  const oRows = outcomeRows(holds);
+  if (oRows.length) {
+    out.push('<h2>Held-out outcome counters</h2><p class="dim small">The counter a feature is meant to move, compared between held-out and normal sessions. Held out minus normal: a negative number means the feature lowers the counter. Saving and net are percent of usage; the last column says which comparison sets the status.</p><div class="wrap"><table><thead><tr><th>Feature</th><th>Counter</th><th>Held out</th><th>Normal</th><th>Difference</th><th>Saving (90% range)</th><th>Cost</th><th>Net (90% range)</th><th>Status set by</th></tr></thead><tbody>');
+    out.push(...oRows);
+    out.push('</tbody></table></div>');
+  }
+  const al = ledger.features.filter((f) => f.allowance);
+  if (al.length) {
+    out.push('<h2>Plan allowance</h2><p class="dim small">Workers given a budget, counted at their last allowance row. The option cannot be held out, so this is a count beside the feature, not a saving.</p><div class="wrap"><table><thead><tr><th>Feature</th><th>Workers</th><th>Over budget</th><th>Share over budget</th><th>Notice at 80%</th><th>Notice at 100%</th></tr></thead><tbody>');
+    for (const f of al) { const a = f.allowance; out.push(`<tr><td>${esc(f.id)}</td><td class="n">${esc(a.workers)}</td><td class="n">${esc(a.overruns)}</td><td class="n">${rate(a.overrun_rate)}</td><td class="n">${esc(a.notice_80)}</td><td class="n">${esc(a.notice_100)}</td></tr>`); }
+    out.push('</tbody></table></div>');
+  }
+  const proposals = ledger.features.filter((f) => f.proposed);
+  if (proposals.length) {
+    out.push('<h2>Proposed changes</h2><p class="dim small">The maintainer\'s proposals after the metric review. Nothing is removed until the maintainer decides.</p><ul>');
+    for (const f of proposals) out.push(`<li>${esc(f.id)}: ${esc(proposedWords(f.proposed))} <span class="dim">(${esc(STATUS_WORDS[f.status] || f.status)})</span></li>`);
+    out.push('</ul>');
+  }
+  if (ledger.apiBudget || ledger.projectTierGuardrail) {
+    const a = ledger.apiBudget; const g = ledger.projectTierGuardrail;
+    out.push('<h2>Beside the features</h2><div class="cards">');
+    if (a) out.push(`<div class="card"><b>$${esc(num(a.usd))}</b>API review dollars (${esc(a.reviews)} review(s)); dollars, not usage</div>`);
+    if (g) out.push(`<div class="card"><b class="${g.high_risk_unreviewed > 0 ? 'negative' : 'proven'}">${esc(g.high_risk_unreviewed)}</b>high-risk landings without a review (must be 0)</div>`);
+    out.push('</div>');
   }
 
   out.push(`<h2>Unattributed</h2><p>Injected text no feature owns: ${p2(t.unattributed_pct)} of usage (${esc(t.unattributed_injections)} injection(s)). Sessions covered: ${esc(t.sessions)}.</p>`);

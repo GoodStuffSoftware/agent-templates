@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync, utimesSync, readFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import './helpers.mjs';
-import { buildLedger } from '../scripts/lib/feature-ledger-lib.mjs';
+import { buildLedger, TEXT_FEATURE, SUFFIX_MARKS, featureOfText, attribute, splitSuffix, LEDGER_VERSION, SCAN_VERSION } from '../scripts/lib/feature-ledger-lib.mjs';
 import { REGISTRY } from '../scripts/lib/feature-registry.mjs';
 import { renderHtml } from '../scripts/lib/feature-ledger-html.mjs';
 import { launchLedger, ledgerDue, candidateSignal } from '../scripts/lib/ledger-weekly.mjs';
@@ -50,6 +50,120 @@ test('renderHtml: self-contained, escaped, with every section', () => {
   assert.ok(html.includes('projA&lt;b&gt;') && !html.includes('projA<b>'), 'project names are escaped');
   assert.ok(html.includes('subagent_handoff_limits') && html.includes('context handoffs'));
   assert.doesNotMatch(html, /Held-out sessions/, 'no holdout section without holdout rows');
+});
+
+// ---- 0.35.0 report fields -----------------------------------------------------------------------------------------
+const sav = (s, lo, hi) => ({ share_pct: s, lo_pct: lo, hi_pct: hi });
+const fixtureLedger = () => {
+  const feat = (id, extra = {}) => ({ id, class: 'token', cost: { share_pct: 0.5 }, saving: null, benefit: null, net: null, status: 'unproven', status_reason: 'reason', deprecation: { candidate: false, reason: 'ok' }, ...extra });
+  const pair = { feature: 'git_brief', pair: 'git_brief=off', needed: 30, treated_n: 31, control_n: 90, mature: true, status: 'proven', reason: 'held-out reason',
+    net: { share_pct: 0.4, lo_pct: 0.1, hi_pct: 0.7, driver: 'outcome' }, guardrail: { metric: 'operator corrections per session', treated: 0.2, control: 0.3 },
+    outcome: { counter: 'git_state_calls', kind: 'count', unit_each: 0.077, unit_source: 'registry', treated_n: 31, control_n: 90, treated_mean: 5, control_mean: 2, diff: 0.2, lo: 0.1, hi: 0.3,
+      saving: sav(0.9, 0.5, 1.3), cost_pct: 0.5, net: sav(0.4, 0.1, 0.7) } };
+  return {
+    v: LEDGER_VERSION, generated_at: '2026-12-07T00:00:00Z', window: { since: '2026-11-09T00:00:00Z', until: '2026-12-07T00:00:00Z', days: 28, kind: 'default' },
+    totals: { feature_cost_pct: 2.5, unattributed_pct: 0.1, unattributed_injections: 3, sessions: 10 },
+    apiBudget: { reviews: 4, usd: 3.5 }, projectTierGuardrail: { high_risk_unreviewed: 0 },
+    features: [
+      feat('git_brief', { holdout: { ...pair, pairs: [pair] }, net: { share_pct: 0.4, lo_pct: 0.1, hi_pct: 0.7, method: 'holdout' } }),
+      feat('mcp_failure', { proposed: 'deprecate', status: 'no-metric' }),
+      feat('runaway', { proposed: 'merge:plan_allowance', status: 'no-metric' }),
+      feat('routine_pins', { class: 'safety', benefit: { metric: 'unpinned routine creates denied', count: 7, lower: 4, source_rows: 7, source: 'telemetry/denials.jsonl', filter: 'routine_pin_denied' } }),
+      feat('plan_allowance', { allowance: { counter: 'allowance_overrun', workers: 12, overruns: 3, overrun_rate: 0.25, notice_80: 6, notice_100: 3 } }),
+    ],
+    projects: [{ project: 'projA', usage_share_pct: 100, feature_cost_pct_of_project: 2.5, features: {} }],
+  };
+};
+
+test('renderHtml shows the 0.35.0 blocks: proposed mark, benefit source, outcome holdout, allowance, API dollars and the guardrail', () => {
+  const html = renderHtml(fixtureLedger());
+  assert.ok(html.includes('proposed: deprecate') && html.includes('proposed: merge into plan_allowance'), 'proposed marks');
+  assert.ok(html.includes('Proposed changes'));
+  assert.ok(html.includes('7 unpinned routine creates denied') && html.includes('telemetry/denials.jsonl') && html.includes('routine_pin_denied') && html.includes('at least 4'), 'benefit count with its source');
+  for (const w of ['Held-out outcome counters', 'git_state_calls', 'count per session', '+3.00', '0.90%', '0.50% to 1.30%', '0.40%', '0.10% to 0.70%', 'the counter']) assert.ok(html.includes(w), w);
+  for (const w of ['Plan allowance', '25.00%', '>12<', '>3<']) assert.ok(html.includes(w), w);
+  assert.ok(html.includes('$3.50') && html.includes('API review dollars') && html.includes('high-risk landings without a review (must be 0)'));
+  assert.match(html, /<b class="proven">0<\/b>high-risk landings/);
+  const bad = fixtureLedger(); bad.projectTierGuardrail.high_risk_unreviewed = 2;
+  assert.match(renderHtml(bad), /<b class="negative">2<\/b>high-risk landings/, 'a non-zero guardrail is flagged');
+  assert.doesNotMatch(html, /<script|src=|href=/i);
+});
+
+test('renderHtml escapes every new field', () => {
+  const l = fixtureLedger(); const evil = '<img src=x onerror=alert(1)>"&\'';
+  l.features.find((f) => f.id === 'mcp_failure').proposed = `merge:${evil}`;
+  const rp = l.features.find((f) => f.id === 'routine_pins').benefit; rp.source = evil; rp.filter = evil;
+  const h = l.features[0].holdout.pairs[0]; h.outcome.counter = evil; h.outcome.unit_source = evil; h.pair = evil;
+  l.features.find((f) => f.id === 'plan_allowance').allowance.workers = evil;
+  l.apiBudget = { reviews: evil, usd: 1 }; l.projectTierGuardrail = { high_risk_unreviewed: evil };
+  const html = renderHtml(l);
+  assert.ok(!html.includes('<img'), 'no raw tag survives');
+  assert.ok(!html.includes('onerror=alert(1)>'), 'no raw attribute payload survives');
+  assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;&quot;&amp;&#39;'));
+});
+
+test('renderHtml without the 0.35.0 fields still renders (an older ledger)', () => {
+  const l = fixtureLedger(); delete l.apiBudget; delete l.projectTierGuardrail;
+  l.features = l.features.filter((f) => !f.allowance && !f.proposed && !f.holdout);
+  const html = renderHtml(l);
+  for (const h of ['Plan allowance', 'Proposed changes', 'Held-out outcome counters', 'Beside the features']) assert.ok(!html.includes(h), h);
+});
+
+test('buildLedger: apiBudget and projectTierGuardrail are top-level, proposed and benefit source are on the entries', () => {
+  const scan = mkScan([['s1', 'projA', 50, 50]]);
+  const telemetry = { denials: [{ guard: 'routine-pin', outcome: 'deny', session_id: 's1', _t: T0 + 1000 }], bashTail: [], readDedupe: [], holdout: [],
+    apiReviews: [{ route: 'api', ok: true, usd: 1.25 }, { route: 'api', ok: true, usd: 0.5 }, { route: 'plan', ok: true, usd: 9 }, { route: 'api', ok: false, usd: 7 }],
+    spawns: [{ declared_role: 'writer', declared_risk: 'high', tool_use_id: 'tu1', session_id: 's1' }, { declared_role: 'writer', declared_risk: 'high', tool_use_id: 'tu2', session_id: 's1' }, { declared_role: 'writer', declared_risk: 'low', tool_use_id: 'tu3', session_id: 's1' }],
+    reviewVerdicts: [{ caller_tool_use_id: 'tu1', session_id: 's1' }] };
+  const l = buildLedger({ scan, telemetry, since: T0, until: T1 });
+  assert.equal(l.v, LEDGER_VERSION);
+  assert.deepEqual(l.apiBudget, { reviews: 2, usd: 1.75 });
+  assert.deepEqual(l.projectTierGuardrail, { high_risk_unreviewed: 1 });
+  assert.equal(l.features.find((f) => f.id === 'mcp_failure').proposed, 'deprecate');
+  assert.equal(l.features.find((f) => f.id === 'git_brief').proposed, undefined);
+  const rp = l.features.find((f) => f.id === 'routine_pins').benefit;
+  assert.equal(rp.count, 1); assert.equal(rp.source, 'telemetry/denials.jsonl'); assert.equal(rp.filter, 'routine_pin_denied'); assert.equal(rp.source_rows, 1);
+  const empty = buildLedger({ scan, telemetry: { denials: [], bashTail: [], readDedupe: [], holdout: [] }, since: T0, until: T1 });
+  assert.deepEqual(empty.apiBudget, { reviews: 0, usd: 0 }); assert.deepEqual(empty.projectTierGuardrail, { high_risk_unreviewed: 0 });
+});
+
+test('cost markers: every inject feature without a hook of its own has a text marker, and a hook-less marker wins over the hook owner', () => {
+  const marked = new Set([...TEXT_FEATURE.map(([, f]) => f), ...SUFFIX_MARKS.map(([f]) => f)]);
+  const inject = REGISTRY.filter((e) => /inject/.test(e.cost));
+  for (const e of inject) if (!e.hooks.length) assert.ok(marked.has(e.id), `${e.id} injects text through another feature's hook and needs a marker`);
+  for (const [, f] of [...TEXT_FEATURE, ...SUFFIX_MARKS.map(([f, re]) => [re, f])]) assert.ok(REGISTRY.some((e) => e.id === f), `marker names a registry feature: ${f}`);
+  const sample = {
+    subagent_handoff_limits: '[agent-companion] subagent context: ac-sonnet-high (a1) passed 110K tokens of context; it was told mid-run to hand off.',
+    step_budget: '[agent-companion] 20 of 25 steps used: finish, write your detail file, report what is left.',
+    redo_alert: 'third attempt at this task: re-brief it or move it up a rung instead of retrying',
+    knowledge_check: '[agent-companion: knowledge check] Before your first edit, run ONE WebSearch',
+    worker_wait: '[agent-companion] One-wait rule for workers: one blocking call or one background command',
+    code_graph: '[code-graph] A code graph of this repo is built. Try it before searching further',
+    resource_gate: 'Shared resources: box 3/8; queue: 1) a 2m.',
+    namegate: "You are worker `w1` (name auto-assigned by agent-companion's namegate guard, since this spawn ran in the background with no name).",
+  };
+  for (const [f, text] of Object.entries(sample)) {
+    assert.equal(featureOfText(text), f, `${f} text is marked`);
+    assert.equal(attribute('runaway-notice.mjs', text), f, `${f} text delivered by a hook of another feature is charged to ${f}`);
+  }
+  assert.equal(attribute('runaway-notice.mjs', '[agent-companion] runaway spawn: ac-haiku was at 30 calls when it stopped'), 'runaway', 'the runaway spawn note stays with runaway');
+  assert.equal(attribute('runaway-notice.mjs', '[agent-companion] subagent ac-sonnet-high (a1) handed off: "DONE: partial, handoff at x.md". Spawn a fresh worker'), 'subagent_handoff_limits');
+  assert.equal(attribute('read-cap.mjs', 'plain text no marker'), 'read_cap', 'the hook owner still decides without a marker');
+});
+
+test('spawn-prompt clauses are costed to their own features', () => {
+  const brief = '\n\n[agent-companion: reporting contract] short.\n[agent-companion: scope] Build the smallest change.\n[agent-companion: writer] Finish the task.\n[agent-companion: worktree] already in it.\n'
+    + '[agent-companion: commands] test a file.\n[agent-companion: knowledge check] one search.\n[agent-companion: tier] project tier.\n[agent-companion: standing rules]\n- one wait.\n';
+  assert.deepEqual(splitSuffix(brief).map(([f]) => f), ['brevity', 'scope_tripwire', 'subagent_handoff_limits', 'main_checkout_guard', 'resource_gate', 'knowledge_check', 'project_tier', 'standing_rules']);
+  const parts = splitSuffix(`${brief}\n\nYou are worker \`w1\` (name auto-assigned by agent-companion's namegate guard, since x). Your lead is main.`);
+  assert.equal(parts.at(-1)[0], 'namegate');
+  assert.ok(parts.at(-2)[1].endsWith('one wait.\n') || parts.at(-2)[1].trimEnd().endsWith('one wait.'), 'the namegate text is not charged to the clause before it');
+  assert.ok(SCAN_VERSION >= 3 && LEDGER_VERSION >= 2);
+});
+
+test('--out-dir is parsed and needs a value', () => {
+  assert.equal(parseArgs(['--out-dir', 'x']).outDir, 'x');
+  assert.throws(() => parseArgs(['--out-dir']), /needs a directory/);
 });
 
 test('--html: bare flag takes the default, a path is taken as given', () => {

@@ -88,11 +88,11 @@ you expected to run reports `SKIP`, find out why before concluding anything.
 - **spawn-audit** — recorded spawn mix; flags inherited-model spawns and an
   unused cheap tier.
 - **memory-index-ceiling** — Claude Code's native memory loader only reads the
-  first 200 lines or 25KB of `MEMORY.md`, whichever hits first, and drops
-  everything past that SILENTLY on the next load. Measures every project's
-  index against that cliff (with a margin: WARN/FAIL trigger a bit inside the
-  real limit) and names the worst offender. Read-only; not fixable — trimming
-  an index is a judgement call, not a mechanical repair.
+  first 200 lines or 25KB of `MEMORY.md`, whichever hits first. The CLI now
+  warns natively when an index is over that size, so this check only mirrors
+  the same limits (WARN over either one) and names the worst offender;
+  reachability (memory-index) is the audit's real memory check. Read-only; not
+  fixable — trimming an index is a judgement call, not a mechanical repair.
 - **memory-store-forks** — the memory directory is keyed by an encoding of the
   working-directory path, so the same project opened from two paths (a
   Windows drive letter, a WSL mount, a native Linux path) becomes two
@@ -106,8 +106,9 @@ you expected to run reports `SKIP`, find out why before concluding anything.
   above a tuned similarity threshold, capped to the top matches. High lexical
   similarity means near-duplication, not contradiction — two memories that
   disagree about the same fact can score just as high as two that agree, so
-  this only flags a pair as worth a human or model look. Read-only; not
-  fixable — consolidating overlapping memories needs judgement.
+  this only flags a pair as worth a human or model look. Reported as a pointer
+  only: to merge the pair, use Claude Code's built-in `consolidate-memory`
+  skill. Read-only; not fixable here.
 - **cache-ttl** — would a 1-hour `subagentPromptCacheTtl` save or cost this
   operator money, measured against their own transcripts (default 30-day
   window, not the audit's usual 7)? Reports totals, a band table, the sanity

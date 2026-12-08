@@ -8,16 +8,17 @@ import { createReadStream, readdirSync, readFileSync, statSync, mkdirSync, write
 import { join, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
-import { REGISTRY, featureOfHook, featureOfGuard } from './feature-registry.mjs';
+import { REGISTRY, BENEFIT_SOURCE_KEYS, featureOfHook, featureOfGuard } from './feature-registry.mjs';
+import { readGrants } from './resource-rules.mjs';
+import { CPT, W_RATE, R_RATE, RESIDENCY, MULT, family, median, keptOutUnits, tokenUnits } from './feature-ledger-units.mjs';
+import { newExtraState, scanExtra, extraWantsLine, mergeExtra, savingEventsExtra as savingEventsExtraA } from './feature-ledger-estimators.mjs';
+import { savingEventsExtra as savingEventsExtraB, BENEFIT_FILTERS, apiBudgetDollars, projectTierGuardrail } from './feature-ledger-estimators-telemetry.mjs';
+import { outcomeCounters, finalizeOutcomes, OUTCOME_COUNTERS } from './feature-ledger-outcomes.mjs';
 
-export const LEDGER_VERSION = 1;
-export const CPT = 2.4; // chars per token for prose
-export const W_RATE = 2.5; // cache write, per MTok, Sonnet-priced
-export const R_RATE = 0.2; // cache read
-export const RESIDENCY = 12; // later calls a kept-out chunk would have been re-read on (half the median worker call count)
+export const LEDGER_VERSION = 2; // 2: apiBudget / projectTierGuardrail top-level, more cost markers (an older ledger never chains into this one's history)
 export const MIN_EVENTS = 10; // fewer events than this: too little data
-const MULT = { opus: 1.5, sonnet: 1, haiku: 0.5, fable: 5 };
-const family = (m) => { const s = String(m || '').toLowerCase(); return s.includes('haiku') ? 'haiku' : s.includes('sonnet') ? 'sonnet' : s.includes('fable') ? 'fable' : 'opus'; };
+// Unit arithmetic lives in feature-ledger-units.mjs (a leaf module, so the estimator and outcome modules do not import this file).
+export { CPT, W_RATE, R_RATE, RESIDENCY, median, keptOutUnits };
 
 // ---- statistics ------------------------------------------------------------------------------------------------
 
@@ -31,8 +32,6 @@ export function quantile(sorted, q) {
   const i = Math.min(sorted.length - 1, Math.max(0, Math.floor(q * sorted.length)));
   return sorted[i];
 }
-
-export const median = (a) => { const s = a.filter((x) => x != null && Number.isFinite(x)).sort((x, y) => x - y); return s.length ? s[Math.floor(s.length / 2)] : null; };
 
 // Session-cluster bootstrap: rows = [{ saving, cost }] one per session cluster. Returns 5th/95th percentile of saving, cost-free
 // and of net (saving - cost), plus the point values. Seeded, so the same data gives the same interval.
@@ -119,27 +118,58 @@ function usageOf(line) {
   if (i < 0) return o;
   const seg = line.slice(i, i + 900);
   const g = (k) => { const m = seg.match(new RegExp('"' + k + '":(\\d+)')); return m ? +m[1] : 0; };
-  const inp = g('input_tokens'); const out = g('output_tokens'); const cr = g('cache_read_input_tokens'); const w1 = g('ephemeral_1h_input_tokens');
-  let w5 = g('ephemeral_5m_input_tokens'); const cct = g('cache_creation_input_tokens');
-  if (!w5 && !w1) w5 = cct;
   const m = line.match(/"timestamp":"([^"]+)"/);
   o.ts = m ? Date.parse(m[1]) : 0;
-  o.u = (inp * 2 + out * 10 + w5 * 2.5 + w1 * 4 + cr * 0.2) / 1e6;
+  o.u = tokenUnits({ inp: g('input_tokens'), out: g('output_tokens'), cr: g('cache_read_input_tokens'), w1: g('ephemeral_1h_input_tokens'), w5: g('ephemeral_5m_input_tokens'), cct: g('cache_creation_input_tokens') });
   return o;
 }
 
 // text -> feature id when no hook record names the script (patterns from the measured inventory)
-const TEXT_FEATURE = [
+// 0.35.0: every feature whose cost is 'inject' and that owns no hook script has a marker here (tests/feature-ledger-report.test.mjs
+// checks the registry against this list). Such a feature's text is delivered through a hook another feature owns, so TEXT_FIRST names
+// the features whose marker wins over the hook owner. The runaway hooks queue the worker-context notices, which belong to
+// subagent_handoff_limits (the old /subagent context/ -> runaway line charged them to runaway); the runaway spawn note stays with runaway.
+export const TEXT_FEATURE = [
   [/\[agent-companion: standing rules\]/, 'standing_rules'], [/\[agent-companion: reporting contract\]/, 'brevity'], [/\[agent-companion: memory/, 'memory_brief'],
   [/self-review protocol/, 'self_review_parity'], [/^\s*Git: /, 'git_brief'], [/\[agent-companion\] capacity:/, 'capacity_probe'], [/Context at \d+K/, 'subagent_handoff_limits'],
   [/added since this session/, 'session_signals'], [/read budget|distinct lines/, 'read_budget'], [/environment variable VALUES/, 'env_dump_guard'],
-  [/\[agent-companion\] Scout |calibration scout/, 'scout_surface'], [/subagent context/, 'runaway'],
+  [/\[agent-companion\] Scout |calibration scout/, 'scout_surface'],
+  [/\[agent-companion\] subagent context:|\] subagent .* handed off: "DONE: partial/, 'subagent_handoff_limits'],
+  [/\[agent-companion\] \d+ of \d+ steps used:|\[agent-companion\] Step \d+: the checkpoint your brief set/, 'step_budget'],
+  [/namegate guard/, 'namegate'], [/third attempt at this task/, 'redo_alert'],
+  [/\[agent-companion: knowledge check\]|brief gets a knowledge check clause/, 'knowledge_check'],
+  [/\[agent-companion\] One-wait rule for workers|\[agent-companion\] Refused: a second sleep, poll or watch loop/, 'worker_wait'],
+  [/\[code-graph\] /, 'code_graph'],
+  [/^\s*Shared resources:|Heavy command \(|machine-wide resource queue/, 'resource_gate'],
 ];
-const SUFFIX_MARKS = [
+export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'namegate', 'redo_alert', 'knowledge_check', 'worker_wait', 'code_graph', 'resource_gate']);
+// Spawn-prompt clauses the spawn guard appends, each costed to the feature that owns it (writer: the handoff and staging
+// sentences; worktree: the main-checkout guard's marker; commands: the queue-wrapped project commands).
+export const SUFFIX_MARKS = [
   ['self_review_parity', /\(agent-companion: your definition does not carry the self-review protocol/], ['brevity', /\[agent-companion: reporting contract\]/],
   ['standing_rules', /\[agent-companion: standing rules\]/], ['memory_brief', /\[agent-companion: memory/],
+  ['scope_tripwire', /\[agent-companion: scope\]/], ['subagent_handoff_limits', /\[agent-companion: writer\]/], ['main_checkout_guard', /\[agent-companion: worktree\]/],
+  ['resource_gate', /\[agent-companion: commands\]/], ['knowledge_check', /\[agent-companion: knowledge check\]/], ['project_tier', /\[agent-companion: tier\]/],
+  ['brevity', /\[agent-companion: peer brevity\]/], ['namegate', /You are worker `[^`]*` \(name auto-assigned by agent-companion's namegate guard/],
 ];
-const featureOfText = (t) => { for (const [re, f] of TEXT_FEATURE) if (re.test(t)) return f; return null; };
+// A TEXT_FIRST marker wins over an earlier non-TEXT_FIRST pattern in list order; otherwise the first match in list order.
+export const featureOfText = (t) => {
+  let first = null;
+  for (const [re, f] of TEXT_FEATURE) { if (!re.test(t)) continue; if (TEXT_FIRST.has(f)) return f; if (first == null) first = f; }
+  return first;
+};
+// hook owner unless the text names a TEXT_FIRST feature
+export const attribute = (script, text) => { const tf = featureOfText(text); return tf && TEXT_FIRST.has(tf) ? tf : (featureOfHook(script) || tf); };
+// One hook output can join several features' notices with '\n' (runaway-notice.mjs). Each line is attributed on its own (its marker, else the
+// hook owner) and costed with its own chars; a line's newline counts with it, so the parts sum to `chars` and nothing is counted twice.
+// Returns [[feature|null, chars]], same-feature lines merged, in first-seen order.
+export function attributeLines(script, text, chars = String(text).length) {
+  const s = String(text); const lines = s.split('\n');
+  if (lines.length < 2 || !s.length) return [[attribute(script, s), chars]];
+  const scale = chars / s.length; const by = new Map();
+  lines.forEach((ln, i) => { const f = attribute(script, ln); by.set(f, (by.get(f) || 0) + (ln.length + (i < lines.length - 1 ? 1 : 0)) * scale); });
+  return [...by];
+}
 const scriptOf = (cmd) => (String(cmd || '').match(/([\w.-]+\.mjs)/) || [])[1] || null;
 
 export function splitSuffix(suffix) {
@@ -160,12 +190,37 @@ export function injectionUnits(calls, from, seg, chars) {
 const firstAfter = (calls, seq) => { let lo = 0; let hi = calls.length; while (lo < hi) { const m = (lo + hi) >> 1; if (calls[m].seq > seq) hi = m; else lo = m + 1; } return lo; };
 
 // Bump when scanOne's output changes: every cached transcript result is then rescanned.
-export const SCAN_VERSION = 1;
+export const SCAN_VERSION = 5; // 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
 
 // Operator-correction proxy: a real user turn (main transcript only) that opens with a refusal, a reversal or a rebuke.
 const CORRECTION_RE = /^\s*(no[,.!:;\s]|no$|nope\b|stop\b|wrong\b|that'?s (not|wrong)\b|don'?t\b|do not\b|i said\b|i told you\b|why (did|are|would) you\b|undo\b|revert (that|it)\b)/i;
 const userTextOf = (j) => { const c = j.message?.content; if (typeof c === 'string') return c; if (Array.isArray(c)) return c.filter((p) => p.type === 'text').map((p) => p.text || '').join(' '); return ''; };
 const tsOfLine = (line) => { const m = line.match(/"timestamp":"([^"]+)"/); return m ? Date.parse(m[1]) : 0; };
+
+// Outcome counters are stateful over a whole file, so they cannot be cut by window afterwards. Instead each line's change in the live
+// counters is recorded as a timestamped event [ts, counter, dCount, dUnits]; mergeFile keeps the events inside the window.
+// Returns the timestamp of the last line that changed a counter (the fallback for the final open wake window).
+function foldOutcomeEvents(counters, prev, ev, line, last) {
+  let ts = null;
+  for (const k of Object.keys(counters)) {
+    const c = counters[k]; const p = prev[k] || (prev[k] = { count: 0, units: 0 });
+    const dc = c.count - p.count; const du = c.units - p.units;
+    if (dc === 0 && du === 0) continue;
+    if (ts == null) ts = tsOfLine(line) || last;
+    ev.push([ts, k, dc, du]); p.count = c.count; p.units = c.units;
+  }
+  return ts == null ? last : ts;
+}
+// The open wake window closes on finalize: its counts are the difference to what the lines already folded.
+function closeOutcomeEvents(ost, prev, ev, ts) {
+  const fin = finalizeOutcomes(ost);
+  for (const [k, c] of Object.entries(fin)) {
+    const p = prev[k] || { count: 0, units: 0 };
+    const dc = c.count - p.count; const du = c.units - p.units;
+    if (Math.abs(dc) > 1e-9 || Math.abs(du) > 1e-9) ev.push([ts, k, dc, du]);
+  }
+  return ev;
+}
 
 // One transcript -> a window-independent, JSON-safe record (cacheable). Window filters and cross-file uuid dedupe happen in mergeFile.
 async function scanOne(f, root) {
@@ -179,10 +234,14 @@ async function scanOne(f, root) {
   const calls = []; const seen = new Map(); const injs = []; const hookAll = []; const agentInputs = new Map(); const rawAtts = [];
   const corr = []; const partial = []; const partialSeen = new Set(); const denyRaw = [];
   let seq = 0; let seg = 0;
+  const xst = newExtraState({ sid, proj, sub }); const ost = {}; const oEv = []; const oPrev = {}; let oLast = 0;
   const rl = createInterface({ input: createReadStream(f), crlfDelay: Infinity });
   for await (const line of rl) {
     seq++;
     if (!line.startsWith('{"')) continue;
+    outcomeCounters(line, ost); // never throws; prefilters on its own
+    if (ost.o) oLast = foldOutcomeEvents(ost.o.counters, oPrev, oEv, line, oLast);
+    if (extraWantsLine(line)) { try { scanExtra(JSON.parse(line), xst); } catch { /* a malformed line is skipped */ } }
     if (line.includes('"type":"assistant"')) {
       let model; let id;
       const mm = line.match(/"message":\{"model":"([^"]+)","id":"([^"]+)"/);
@@ -240,15 +299,16 @@ async function scanOne(f, root) {
   // attribute and cost this file's injections
   const atts = rawAtts.map((att) => ({
     uuid: att.uuid, ts: att.ts, suffixes: att.suffixes,
-    injs: att.injs.map((e) => {
-      let feature = null;
-      if (e.cmd) feature = featureOfHook(scriptOf(e.cmd) || '') || featureOfText(e.text);
+    injs: att.injs.flatMap((e) => {
+      let script = '';
+      if (e.cmd) script = scriptOf(e.cmd) || '';
       else {
         const probe = e.ctxMatch.trim().slice(0, 50);
         const h = probe ? hookAll.find((x) => x.ctx && (x.ctx.includes(probe) || e.ctxMatch.includes(x.ctx.trim().slice(0, 50)))) : null;
-        feature = (h && featureOfHook(scriptOf(h.cmd) || '')) || featureOfText(e.text);
+        script = h ? scriptOf(h.cmd) || '' : '';
       }
-      return { feature: feature || '(unattributed)', units: injectionUnits(calls, firstAfter(calls, e.seq - 1), e.seg, e.chars), chars: e.chars };
+      const from = firstAfter(calls, e.seq - 1);
+      return attributeLines(script, e.text, e.chars).map(([feature, chars]) => ({ feature: feature || '(unattributed)', units: injectionUnits(calls, from, e.seg, chars), chars }));
     }),
   }));
   // per-char cost of text placed at the very start of this file's context (a spawn-prompt suffix lands here)
@@ -256,7 +316,7 @@ async function scanOne(f, root) {
   for (let i = 0; i < calls.length && calls[i].seg === 0; i++) { if (first == null) first = calls[i].mult; rm += calls[i].mult; }
   const coef = first == null ? 0 : (W_RATE * first + R_RATE * rm) / CPT / 1e6;
   return {
-    proj, sub, sid, tu: sub && meta?.toolUseId ? meta.toolUseId : null, coef,
+    proj, sub, sid, tu: sub && meta?.toolUseId ? meta.toolUseId : null, coef, extra: xst, outcomeEv: closeOutcomeEvents(ost, oPrev, oEv, oLast || (calls.length ? calls[calls.length - 1].ts : 0)),
     calls: calls.map((c) => [c.ts, c.u]), atts, corr, partial,
     denies: denyRaw.map((d) => ({ ts: d.ts, nextU: d.nextIdx < calls.length ? calls[d.nextIdx].u : null })),
   };
@@ -282,11 +342,15 @@ export async function scanOneCached(f, root, st, { cacheDir, scanVersion = SCAN_
 function mergeFile(rec, since, until, ctx) {
   const inWin = (ts) => ts >= since && ts <= until;
   const mine = rec.calls.filter(([ts]) => inWin(ts));
-  const sess = ctx.sessions.get(rec.sid) || { proj: rec.proj, mainUnits: 0, subUnits: 0, mainCalls: 0, subCalls: 0, subFiles: 0, start: Infinity, corrections: 0, partials: 0, denies: 0 };
+  const sess = ctx.sessions.get(rec.sid) || { proj: rec.proj, mainUnits: 0, subUnits: 0, mainCalls: 0, subCalls: 0, subFiles: 0, start: Infinity, corrections: 0, partials: 0, denies: 0, outcomes: {} };
   ctx.sessions.set(rec.sid, sess);
   let fileU = 0;
   for (const [ts, u] of mine) { fileU += u; if (ts < sess.start) sess.start = ts; if (rec.sub) { sess.subUnits += u; sess.subCalls++; } else { sess.mainUnits += u; sess.mainCalls++; } }
   if (rec.sub) { sess.subFiles++; ctx.subFileUnits.push(fileU); }
+  if (rec.extra) ctx.extraStates.push(rec.extra);
+  // outcome counters: the events whose line timestamp is inside the window; a session sums its files
+  for (const k of OUTCOME_COUNTERS) if (!sess.outcomes[k]) sess.outcomes[k] = { count: 0, units: 0 };
+  for (const [ts, k, dc, du] of rec.outcomeEv || []) { if (!inWin(ts)) continue; const o = sess.outcomes[k] || (sess.outcomes[k] = { count: 0, units: 0 }); o.count += dc || 0; o.units += du || 0; }
   sess.corrections += rec.corr.filter(inWin).length;
   sess.partials += rec.partial.filter(inWin).length;
   for (const d of rec.denies) if (inWin(d.ts)) { sess.denies++; ctx.denyRows.push({ sid: rec.sid, ts: d.ts, nextU: d.nextU }); }
@@ -302,7 +366,7 @@ function mergeFile(rec, since, until, ctx) {
 // Scan ~/.claude/projects-style transcripts. Returns sessions, injections, deny rows and the unit means the estimators use.
 // cacheDir: per-transcript results are kept there, keyed by path + size + mtime and the scan version (a second run reads the cache).
 export async function scanTranscripts({ root, since, until, projectPrefix = '', cacheDir = null, scanVersion = SCAN_VERSION }) {
-  const ctx = { seenUuid: new Set(), sessions: new Map(), injections: [], denyRows: [], byTu: new Map(), pendingSuffixes: [], subFileUnits: [] };
+  const ctx = { seenUuid: new Set(), sessions: new Map(), injections: [], denyRows: [], byTu: new Map(), pendingSuffixes: [], subFileUnits: [], extraStates: [] };
   const stats = { hits: 0, misses: 0 };
   const files = [];
   for (const f of walk(root)) {
@@ -322,14 +386,12 @@ export async function scanTranscripts({ root, since, until, projectPrefix = '', 
   return {
     sessions: ctx.sessions, injections: ctx.injections, totalUnits: total, files: files.length, cache: stats,
     meanMainCall: mainN ? mainU / mainN : 0, meanSubCall: subN ? subU / subN : 0, meanSubFile: ctx.subFileUnits.length ? ctx.subFileUnits.reduce((a, b) => a + b, 0) / ctx.subFileUnits.length : 0,
-    denyRows: ctx.denyRows,
+    denyRows: ctx.denyRows, extra: mergeExtra(ctx.extraStates, { since, until }),
   };
 }
 
 
 // ---- estimators ------------------------------------------------------------------------------------------------
-
-export const keptOutUnits = (chars) => (chars / CPT) * (W_RATE + RESIDENCY * R_RATE) / 1e6;
 
 // events: [{ sid, project, feature, kind:'deny'|'rewrite'|..., guard, units?: saving units }] -> per-feature saving rows
 function savingEvents({ scan, denials, bashTail, readDedupe }) {
@@ -392,7 +454,10 @@ export function holdoutDifference(sessions, { seed = 11, reps = 400 } = {}) {
   const groups = new Map();
   for (const s of sessions) { const g = groups.get(s.project) || { t: [], c: [] }; groups.set(s.project, g); g[s.arm].push(s.v); }
   const all = { t: sessions.filter((s) => s.arm === 't').map((s) => s.v), c: sessions.filter((s) => s.arm === 'c').map((s) => s.v) };
-  const fallback = { t: varOf(all.t) ?? 0, c: varOf(all.c) ?? 0 };
+  // an arm whose variance over all sessions is 0 (a counter that is always 0 or one fixed value) takes the variance of both arms
+  // pooled, so no project weighs 1/1e-12
+  const pooledV = varOf([...all.t, ...all.c]) ?? 0;
+  const fallback = { t: varOf(all.t) || pooledV, c: varOf(all.c) || pooledV };
   const point = ebPool(groups, fallback);
   const mean = (a) => (a.length ? meanOf(a) : null);
   const base = { treated_mean: mean(all.t), control_mean: mean(all.c) };
@@ -412,7 +477,9 @@ export function holdoutDifference(sessions, { seed = 11, reps = 400 } = {}) {
 // per eligible session per feature. Treated = arm holdout, control = arm control. Each contrast (base -> mode, e.g. block->warn and
 // warn->off) is estimated on its own and never pooled with another. A feature's status comes from the pair with the most sessions;
 // every pair is listed in `pairs` with its own n and interval. Returns one estimate per feature that has rows.
-export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, minTreated = HOLDOUT_MIN }) {
+// reviews: Map session id -> number of reviewVerdicts rows in the session (the denominator of the review_fix rate). costOf(id): the feature's own
+// cost as % of total usage (netted from an outcome saving; the usage difference is already net of it).
+export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, minTreated = HOLDOUT_MIN, reviews = new Map(), costOf = () => 0 }) {
   const byFeature = new Map(); // feature -> Map(pair -> { base, mode, first, treated: Set, control: Set })
   const seen = new Set();
   for (const r of rows || []) {
@@ -426,14 +493,45 @@ export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, m
   const out = [];
   for (const [id, pairMap] of byFeature) {
     const reg = registry.find((e) => e.id === id);
-    const pairs = [...pairMap.values()].map((g) => pairEstimate({ scan, g, reg, id, total, minTreated }))
+    const pairs = [...pairMap.values()].map((g) => pairEstimate({ scan, g, reg, id, total, minTreated, reviews, costPct: costOf(id) }))
       .sort((a, b) => (b.treated_n + b.control_n) - (a.treated_n + a.control_n) || a.pair.localeCompare(b.pair));
     out.push({ ...pairs[0], pairs });
   }
   return out.sort((a, b) => a.feature.localeCompare(b.feature));
 }
 
-function pairEstimate({ scan, g, reg, id, total, minTreated }) {
+// The outcome comparison of an entry whose registry holdout names a counter. Treated = the feature weakened, so the counter is higher
+// there when the feature works: diff = treated - control = the feature's saving per session, in units. A count converts at the measured
+// mean units per event (all sessions of both arms) when that is above 0, else at the registry unitsPer. review_fix is a rate (FIX
+// rounds per review in the session, from reviewVerdicts); sessions with no review are left out and the rate converts at the mean
+// number of reviews per session. An arm with zero variance takes the pooled variance (holdoutDifference). Net = saving - the feature cost.
+function outcomeEstimate({ treated, control, ids, o, reviews, costPct, total, n }) {
+  const counter = o.counter; const rate = counter === 'review_fix';
+  const cnt = (s) => (counter === 'corrections' ? s.corrections || 0 : s.outcomes?.[counter]?.count || 0);
+  const uni = (s) => (counter === 'corrections' ? 0 : s.outcomes?.[counter]?.units || 0);
+  const nRev = (s) => reviews.get(ids.get(s)) || 0;
+  const inc = (arm) => (rate ? arm.filter((s) => nRev(s) > 0) : arm);
+  const t = inc(treated); const c = inc(control); const both = [...t, ...c];
+  const events = sum(both.map(cnt)); const meas = sum(both.map(uni));
+  const measured = events > 0 && meas > 0; const unit = measured ? meas / events : o.unitsPer;
+  const meanRev = rate && both.length ? meanOf(both.map(nRev)) : 1;
+  const val = (s) => (rate ? cnt(s) / nRev(s) : cnt(s));
+  const scale = unit * meanRev;
+  const d = holdoutDifference([...t.map((s) => ({ project: s.proj, arm: 't', v: val(s) })), ...c.map((s) => ({ project: s.proj, arm: 'c', v: val(s) }))], { seed: 11 + counter.length });
+  const sc = (x) => (x == null ? null : x * scale);
+  // A rate is a per-reviewed-session figure: scale it by the control sessions that had a review, not by all control sessions.
+  const nShare = rate ? c.length : n;
+  const share = (x) => (x == null ? null : pct(x * nShare, total));
+  const sv = { share_pct: share(sc(d.diff)), lo_pct: share(sc(d.lo)), hi_pct: share(sc(d.hi)) };
+  const net = (x) => (x == null ? null : x - costPct);
+  return {
+    counter, report_only: !!o.placeholder, kind: rate ? 'rate' : 'count', unit_each: unit, unit_source: measured ? 'measured' : 'registry', treated_n: t.length, control_n: c.length,
+    treated_mean: d.treated_mean, control_mean: d.control_mean, diff: sc(d.diff), lo: sc(d.lo), hi: sc(d.hi),
+    saving: sv, cost_pct: costPct, net: { share_pct: net(sv.share_pct), lo_pct: net(sv.lo_pct), hi_pct: net(sv.hi_pct) },
+  };
+}
+
+function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map(), costPct = 0 }) {
   const OUT = [['usage', (s) => s.mainUnits + s.subUnits], ['corrections', (s) => s.corrections || 0], ['partials', (s) => s.partials || 0], ['denies', (s) => s.denies || 0]];
   {
     const treated = []; const control = []; let missing = 0;
@@ -444,17 +542,32 @@ function pairEstimate({ scan, g, reg, id, total, minTreated }) {
       est[name] = holdoutDifference([...treated.map((s) => ({ project: s.proj, arm: 't', v: f(s) })), ...control.map((s) => ({ project: s.proj, arm: 'c', v: f(s) }))], { seed: 11 + name.length });
     }
     const u = est.usage;
-    const mature = treated.length >= minTreated;
-    let status = 'unproven'; let reason;
-    if (u.diff == null) reason = `holdout: ${treated.length} of ${minTreated} treated sessions, ${control.length} control, no project has both arms`;
-    else if (!mature) reason = `holdout: ${treated.length} of ${minTreated} treated sessions, ${control.length} control`;
-    else if (u.lo > 0) { status = 'proven'; reason = 'holdout net saving: 90% lower bound above 0'; } else if (u.hi < 0) { status = 'negative'; reason = 'holdout net saving: 90% upper bound below 0'; } else reason = 'holdout net saving interval spans 0';
     const n = control.length; const share = (x) => (x == null ? null : pct(x * n, total));
+    // The outcome counter of the registry holdout, when it names one. It drives status (its saving net of the feature cost) except for
+    // an outcome whose registry unitsPer is a placeholder (dialog_queue_minutes, corrections): there the usage difference keeps driving and the outcome is reported (report_only).
+    let oc = null;
+    if (reg?.holdout?.outcome) {
+      const ids = new Map(); for (const sid of g.treated) { const s = scan.sessions.get(sid); if (s) ids.set(s, sid); } for (const sid of g.control) { const s = scan.sessions.get(sid); if (s) ids.set(s, sid); }
+      oc = outcomeEstimate({ treated, control, ids, o: reg.holdout.outcome, reviews, costPct, total, n });
+    }
+    const driven = oc && !oc.report_only && oc.net.lo_pct != null;
+    const dn = driven ? oc.net : { lo_pct: share(u.lo), hi_pct: share(u.hi) }; const dd = driven ? oc.diff : u.diff;
+    // A driving rate (review_fix) compares only the sessions that had a review: maturity counts those treated sessions.
+    const nT = driven && oc.kind === 'rate' ? oc.treated_n : treated.length; const nC = driven && oc.kind === 'rate' ? oc.control_n : control.length;
+    const mature = nT >= minTreated;
+    let status = 'unproven'; let reason;
+    if (dd == null) reason = `holdout: ${nT} of ${minTreated} treated sessions, ${nC} control, no project has both arms`;
+    else if (!mature) reason = `holdout: ${nT} of ${minTreated} treated sessions, ${nC} control`;
+    else {
+      const what = driven ? `holdout ${oc.counter} saving net of the feature cost` : 'holdout net saving';
+      if (dn.lo_pct > 0) { status = 'proven'; reason = `${what}: 90% lower bound above 0`; } else if (dn.hi_pct < 0) { status = 'negative'; reason = `${what}: 90% upper bound below 0`; } else reason = `${what} interval spans 0`;
+    }
     return {
       feature: id, pair: g.pair, base: g.base, mode: g.mode, metric: reg?.saving?.metric || null, benefit_metric: reg?.benefit?.metric || null, first_at: new Date(g.first).toISOString(),
       treated_n: treated.length, control_n: control.length, treated_missing: missing, needed: minTreated, mature, status, reason,
-      net: { per_session: u.diff, share_pct: share(u.diff), lo_pct: share(u.lo), hi_pct: share(u.hi) },
-      usage: u,
+      net: driven ? { per_session: oc.diff, share_pct: oc.net.share_pct, lo_pct: oc.net.lo_pct, hi_pct: oc.net.hi_pct, driver: 'outcome' }
+        : { per_session: u.diff, share_pct: share(u.diff), lo_pct: share(u.lo), hi_pct: share(u.hi), driver: 'usage' },
+      usage: u, ...(oc ? { outcome: oc } : {}),
       outcomes: { corrections: est.corrections, partials: est.partials, denies: est.denies },
       guardrail: { metric: 'operator corrections per session', treated: est.corrections.treated_mean, control: est.corrections.control_mean, report_only: true },
       projects: u.projects,
@@ -465,6 +578,23 @@ function pairEstimate({ scan, g, reg, id, total, minTreated }) {
 // ---- the ledger ------------------------------------------------------------------------------------------------
 
 const pct = (u, total) => (total > 0 ? (100 * u) / total : 0);
+
+// The allowance_overrun counter: the last allowance.jsonl row of each (session, worker) says where the worker ended. Overrun = final_pct
+// above 100 (final_pct is the percent of the worker's own allowance, allowance_pct is that allowance's size). Reported beside plan_allowance; the option cannot be held out (off also stops these rows).
+export function allowanceOverrun(rows) {
+  const last = new Map();
+  for (const r of Array.isArray(rows) ? rows : []) if (Number.isFinite(r.final_pct)) last.set(`${r.session_id}\u0000${r.agent_id}`, r);
+  const all = [...last.values()]; const over = all.filter((r) => r.final_pct > 100);
+  return { counter: 'allowance_overrun', workers: all.length, overruns: over.length, overrun_rate: all.length ? over.length / all.length : null,
+    notice_80: all.filter((r) => r.notice_80).length, notice_100: all.filter((r) => r.notice_100).length };
+}
+
+// Rows of benefit.source.file (via BENEFIT_SOURCE_KEYS) that pass BENEFIT_FILTERS[source.where]; a missing file or filter yields [].
+export function benefitRows(source, telemetry) {
+  const rows = telemetry?.[BENEFIT_SOURCE_KEYS[source.file]];
+  const f = BENEFIT_FILTERS[source.where];
+  return Array.isArray(rows) && typeof f === 'function' ? rows.filter((r) => { try { return f(r); } catch { return false; } }) : [];
+}
 
 // windowKind: 'default' (the 28 days ending now, no flags) or 'custom' (--since or --until). projectPrefix: '' = every project.
 export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY, history = {}, projectPrefix = '', windowKind = 'default' }) {
@@ -511,9 +641,15 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     for (const r of tag(telemetry.subagentContext || [])) if (r.kind === 'size') { bump(e.id, 'activity'); if (isSafety(e.id)) bump(e.id, 'benefit'); set.add(r.session_id || '(none)'); }
   }
   const saves = savingEvents({ scan, denials, bashTail: tag(telemetry.bashTail), readDedupe: tag(telemetry.readDedupe) });
+  // estimator events measured from data the scan keeps (L2) and from the new telemetry (L3): same row shape and units as savingEvents()
+  saves.push(...savingEventsExtraA({ scan, telemetry }), ...savingEventsExtraB({ scan, telemetry }));
   for (const s of saves) { const c = cell(s.feature, s.sid || '(none)', s.project); c.saving += s.saving; bump(s.feature, 'events'); }
 
-  const hold = holdoutEstimates({ scan, rows: telemetry.holdout, registry, total });
+  const reviews = new Map(); // session id -> reviewer results in the session (denominator of the review_fix rate)
+  // API reviews (source api-review) never reach the transcript FIX counter, so they stay out of the denominator.
+  for (const r of telemetry.reviewVerdicts || []) if (r.session_id && r.source !== 'api-review') reviews.set(r.session_id, (reviews.get(r.session_id) || 0) + 1);
+  const costOf = (id) => pct([...(cells.get(id)?.values() || [])].reduce((s, r) => s + r.cost, 0), total);
+  const hold = holdoutEstimates({ scan, rows: telemetry.holdout, registry, total, reviews, costOf });
   const holdOf = new Map(hold.map((h) => [h.feature, h]));
   const features = registry.map((e) => {
     const m = cells.get(e.id) || new Map();
@@ -522,7 +658,16 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     const costU = rows.reduce((s, r) => s + r.cost, 0);
     const hasEst = e.saving && e.saving.method === 'estimator';
     const bs = hasEst ? bootstrap(rows.map((r) => ({ saving: r.saving, cost: r.cost })), { seed: 7 }) : null;
-    const benefit = e.benefit ? { metric: e.benefit.metric, count: cnt.activity, lower: e.class === 'safety' ? poissonLower(cnt.benefit) : 0, ...(e.class === 'safety' ? {} : { activity: true }),
+    // A benefit with a source counts the rows of that telemetry file that pass the named filter; that count replaces the count of the
+    // feature's own firings (a deny, a handoff notice). source_rows is the filtered row count, set only for such entries.
+    const srcRows = e.benefit?.source ? benefitRows(e.benefit.source, telemetry) : null;
+    // grants.jsonl keeps a bounded span: when it covers less of the window than the window is long, the count is scaled to the window and flagged partial_window (the lower bound stays the raw count)
+    const cov = srcRows && e.benefit.source.file === 'grants.jsonl' ? telemetry.resourceGrantsCoverage?.coverage_days : undefined;
+    const winDays = (until - since) / DAY_MS; const partial = Number.isFinite(cov) && cov > 0 && cov < winDays - 0.5;
+    const bCount = srcRows ? (partial ? Math.round(srcRows.length * winDays / cov) : srcRows.length) : cnt.activity; const bLow = srcRows ? srcRows.length : cnt.benefit;
+    const benefit = e.benefit ? { metric: e.benefit.metric, count: bCount, lower: e.class === 'safety' ? poissonLower(bLow) : 0, ...(e.class === 'safety' ? {} : { activity: true }),
+      ...(srcRows ? { source_rows: srcRows.length, source: e.benefit.source.file, filter: e.benefit.source.where } : {}),
+      ...(Number.isFinite(cov) ? { coverage_days: Math.round(cov * 100) / 100, ...(partial ? { partial_window: true, window_days: Math.round(winDays * 100) / 100 } : {}) } : {}),
       ...(e.benefit.context_handoffs ? { handoff_sessions: handoffSessions.get(e.id)?.size || 0 } : {}) } : null;
     const net = bs?.net || null;
     let verdict = classifyStatus({ saving: e.saving, benefit, net, events: cnt.events });
@@ -533,7 +678,7 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     const prior = history[e.id] || [];
     const dep = deprecationVerdict([...prior, verdict.status], { infrastructure: !!e.infrastructure });
     const entry = {
-      id: e.id, class: e.class, infrastructure: !!e.infrastructure, cost_kind: e.cost,
+      id: e.id, class: e.class, infrastructure: !!e.infrastructure, cost_kind: e.cost, ...(e.proposed ? { proposed: e.proposed } : {}),
       cost: { share_pct: pct(costU, total), inject_pct: pct(rows.reduce((s, r) => s + r.injCost, 0), total), deny_pct: pct(rows.reduce((s, r) => s + r.denyCost, 0), total), denies: cnt.denies },
       saving: e.saving ? { metric: e.saving.metric, method: e.saving.method, events: cnt.events, share_pct: hasEst ? pct(bs.point.saving, total) : null,
         lo_pct: bs?.saving ? pct(bs.saving.lo, total) : null, hi_pct: bs?.saving ? pct(bs.saving.hi, total) : null } : null,
@@ -541,6 +686,7 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
       net: hasEst ? { share_pct: pct(bs.point.net, total), lo_pct: net ? pct(net.lo, total) : null, hi_pct: net ? pct(net.hi, total) : null } : null,
       status: verdict.status, status_reason: verdict.reason, history: [...prior, verdict.status], deprecation: dep,
     };
+    if (e.id === 'plan_allowance') entry.allowance = allowanceOverrun(telemetry.allowance);
     if (ho) {
       entry.holdout = ho;
       if (ho.mature) entry.net = { share_pct: ho.net.share_pct, lo_pct: ho.net.lo_pct, hi_pct: ho.net.hi_pct, method: 'holdout' };
@@ -565,26 +711,57 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     window: { since: new Date(since).toISOString(), until: new Date(until).toISOString(), days: Math.round((until - since) / 864e5), kind: windowKind },
     projectPrefix: projectPrefix || '',
     totals: { feature_cost_pct: pct(totalCost, total), unattributed_pct: pct(unattributed.units, total), unattributed_injections: unattributed.n, sessions: scan.sessions.size, transcript_files: scan.files },
+    // beside the features (not netted against plan usage): API review dollars, and high-risk writer spawns with no reviewer (must be 0)
+    apiBudget: apiBudgetDollars(telemetry), projectTierGuardrail: projectTierGuardrail(telemetry),
     holdout: hold.length ? { rows: telemetry.holdout.length, features: hold.map((h) => h.feature) } : { rows: telemetry.holdout.length },
     features: features.map((f) => f.entry).sort((a, b) => b.cost.share_pct - a.cost.share_pct), projects: projectRows,
   };
 }
 
-export async function collectTelemetry(dir, since, until) {
+// key -> telemetry file for the 0.35.0 estimators and benefit sources. A missing file reads as [].
+export const TELEMETRY_FILES = [
+  ['coordinatorMessages', 'coordinator-messages.jsonl'], ['prWait', 'pr-wait.jsonl'], ['spawns', 'spawns.jsonl'], ['apiReviews', 'api-reviews.jsonl'],
+  ['readCap', 'read-cap.jsonl'], ['reviewVerdicts', 'review-verdicts.jsonl'], ['allowance', 'allowance.jsonl'], ['ladderCheck', 'ladder-check.jsonl'],
+  ['selfUpdate', 'self-update.jsonl'], ['artifactWatch', 'artifact-watch.jsonl'], ['checkpoint', 'checkpoint.jsonl'], ['statusChecks', 'status-checks.jsonl'],
+  ['sessionSignals', 'session-signals.jsonl'],
+];
+
+// The resource queue's grants.jsonl (epoch-ms `ts`, `waitedMs`) read as telemetry rows: `at` ISO, `_t` ms, plus `event: 'queued'` and `wait_ms`
+// so the resource_gate benefit filter (BENEFIT_FILTERS.resource_gate_serialized) reads them unchanged. A missing file is [].
+// `info`, when given, receives { first_ts, coverage_days }: the oldest grant the queue still keeps and the days of the window it covers
+// (the window start or that first grant, whichever is later, to the window end). The log keeps about 40 days (GRANTS_KEEP), more than the window.
+export function collectGrants(dir, since, until, info = null) {
+  let rows = [];
+  try { rows = readGrants(dir, { sinceMs: Infinity }); } catch { return []; }
+  if (info) {
+    const ts = rows.map((r) => Number(r.ts)).filter(Number.isFinite);
+    info.first_ts = ts.length ? Math.min(...ts) : null;
+    info.coverage_days = ts.length ? Math.max(0, (until - Math.max(since, info.first_ts)) / DAY_MS) : 0;
+  }
+  return rows.filter((r) => Number.isFinite(Number(r.ts)) && Number(r.ts) >= since && Number(r.ts) <= until)
+    .map((r) => ({ ...r, at: new Date(Number(r.ts)).toISOString(), _t: Number(r.ts), event: 'queued', wait_ms: Number(r.waitedMs ?? r.wait_ms) || 0 }));
+}
+
+// grantsDir: where the resource queue keeps grants.jsonl (ci-budget's budgetDir(); the CLI passes it); defaults to the telemetry dir.
+export async function collectTelemetry(dir, since, until, { grantsDir = dir } = {}) {
   const rd = (f, k) => readJsonl(join(dir, f), k, since, until);
+  const grantsInfo = {};
   return {
     denials: rd('denials.jsonl', 'at'), bashTail: rd('bash-tail.jsonl', 'at'), readDedupe: rd('read-dedupe.jsonl', 'at'),
     holdout: rd('holdout.jsonl', 'at').filter((r) => r.v === 2), subagentContext: rd('subagent-context.jsonl', 'at'),
+    ...Object.fromEntries(TELEMETRY_FILES.map(([key, file]) => [key, rd(file, 'at')])),
+    resourceGrants: collectGrants(grantsDir, since, until, grantsInfo), resourceGrantsCoverage: grantsInfo,
   };
 }
 
 const DAY_MS = 864e5;
+const CHAIN_TOLERANCE_MS = 3.5 * DAY_MS; // half the weekly cadence: a run lands 7 days plus drift after the last one, and weeklies 7 days apart never both fit
 // A ledger that may sit in the history chain: the default 28-day window (+/- 1 day), every project.
 const chainable = (d) => d && d.v === LEDGER_VERSION && d.window?.kind === 'default' && !d.projectPrefix
   && Number.isFinite(Date.parse(d.window.since)) && Number.isFinite(Date.parse(d.window.until))
   && Math.abs((Date.parse(d.window.until) - Date.parse(d.window.since)) / DAY_MS - 28) <= 1;
 
-// Consecutive earlier periods, as a backward chain from `since`: each ledger's until must be within 1 day of the next one's since, so
+// Consecutive earlier periods, as a backward chain from `since`: each ledger's until must be within 3.5 days of the next one's since, so
 // overlapping weekly ledgers are skipped and a gap ends the chain. Only the top level of `dir` is read; filtered and custom-window
 // runs live under <dir>/adhoc and never enter. Returns feature id -> statuses oldest to newest.
 export function priorHistory(dir, since) {
@@ -595,7 +772,7 @@ export function priorHistory(dir, since) {
   for (const f of files) { try { const d = JSON.parse(readFileSync(join(dir, f), 'utf8')); if (chainable(d)) docs.push(d); } catch { /* skip */ } }
   const chain = []; let cur = since;
   for (;;) {
-    const next = docs.filter((d) => Math.abs(Date.parse(d.window.until) - cur) <= DAY_MS)
+    const next = docs.filter((d) => Math.abs(Date.parse(d.window.until) - cur) <= CHAIN_TOLERANCE_MS)
       .sort((a, b) => Math.abs(Date.parse(a.window.until) - cur) - Math.abs(Date.parse(b.window.until) - cur))[0];
     if (!next) break;
     chain.unshift(next); cur = Date.parse(next.window.since); docs = docs.filter((d) => d !== next);

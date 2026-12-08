@@ -129,18 +129,41 @@ const memoryIndex = {
     // linked only from a sub-index is reachable (and --fix never re-links it
     // into MEMORY.md); a sub-index of a sub-index is not followed, and a
     // linked file not named index_*.md is a memory, not an index.
-    const linksIn = (text) => [...text.matchAll(/\(([^()\r\n]+\.md)\)/g)].map((m) => m[1]);
-    const direct = linksIn(idx);
+    // Native auto memory also links with "[[name]]" (name.md in the same
+    // memory dir, ".md" optional, case-insensitive); that counts as a link too.
+    // A [[name]] with no such file reaches nothing (and is not a BROKEN LINK:
+    // wiki-style text is not always a memory reference).
+    // A "(name.md)" link resolves case-sensitively, as a case-sensitive filesystem (Linux, a cloud session) would: a link whose case
+    // differs from the file on disk is BROKEN (existsSync alone says yes on Windows and macOS). Only [[name]] is case-insensitive.
+    const onDisk = new Set(readdirSync(dir));
+    const present = (n) => (/[\\/]/.test(n) ? existsSync(join(dir, n)) : onDisk.has(n));
+    const byLower = new Map([...onDisk].map((f) => [f.toLowerCase(), f]));
+    const resolve = (name) => {
+      const n = name.replace(/\.md$/i, '') + '.md';
+      return byLower.get(n.toLowerCase()) || null;
+    };
+    const linksIn = (text) => {
+      const out = [];
+      for (const m of text.matchAll(/\(([^()\r\n]+\.md)\)/g)) out.push({ name: m[1], strict: true });
+      for (const m of text.matchAll(/\[\[([^\[\]\r\n|#]+)(?:[|#][^\[\]\r\n]*)?\]\]/g)) {
+        const f = resolve(m[1].trim());
+        if (f) out.push({ name: f, strict: false });
+      }
+      return out;
+    };
+    const directLinks = linksIn(idx);
+    const direct = directLinks.map((l) => l.name);
     const reached = new Set(direct);
-    const broken = direct.filter((f) => !existsSync(join(dir, f)));
+    const broken = [];
+    for (const l of directLinks) if (l.strict && !present(l.name) && !broken.includes(l.name)) broken.push(l.name);
     for (const sub of new Set(direct)) {
       // Only a plain index_*.md file in the memory dir; never follow a path out of it.
-      if (!/^index_[^\\/]*\.md$/.test(sub) || !existsSync(join(dir, sub))) continue;
+      if (!/^index_[^\\/]*\.md$/.test(sub) || !present(sub)) continue;
       let subText;
       try { subText = readFileSync(join(dir, sub), 'utf8'); } catch { continue; }
-      for (const f of linksIn(subText)) {
-        reached.add(f);
-        if (!existsSync(join(dir, f)) && !broken.includes(f)) broken.push(f);
+      for (const l of linksIn(subText)) {
+        reached.add(l.name);
+        if (l.strict && !present(l.name) && !broken.includes(l.name)) broken.push(l.name);
       }
     }
     const orphans = files.filter((f) => !reached.has(f));
@@ -149,7 +172,10 @@ const memoryIndex = {
 
     const findings = [];
     for (const f of ruleOrphans) findings.push(`UNREACHABLE RULE: ${f} (on disk, absent from index)`);
-    for (const f of broken) findings.push(`BROKEN LINK: ${f} (in index, absent from disk)`);
+    for (const f of broken) {
+      const other = byLower.get(f.toLowerCase());
+      findings.push(`BROKEN LINK: ${f} (in index, absent from disk${other && other !== f ? `; the file on disk is ${other}, the case differs` : ''})`);
+    }
     if (histOrphans.length) findings.push(`${histOrphans.length} historical file(s) unindexed - archivable`);
 
     return {
@@ -748,18 +774,12 @@ const routingDoc = {
 
 // --- 9. memory index ceiling ----------------------------------------------
 // Claude Code's native auto-memory loader only reads the FIRST 200 lines or
-// the first 25KB of MEMORY.md, whichever it hits first, and everything past
-// that point is dropped SILENTLY on the next load — no error, no warning, no
-// trace in the transcript. This is the same failure shape the rest of this
-// plugin exists to catch (a rule believed to be in effect that quietly is
-// not), just triggered by size instead of a missing link. The thresholds
-// below sit a little inside the real 200-line / 25KB cliff on purpose: WARN
-// fires while there is still room to trim, FAIL fires before content is
-// actually being clipped rather than after.
-const MEMORY_CEILING_FAIL_BYTES = 24576; // 24 KiB
-const MEMORY_CEILING_FAIL_LINES = 190;
-const MEMORY_CEILING_WARN_BYTES = 20480; // 20 KiB
-const MEMORY_CEILING_WARN_LINES = 160;
+// the first 25KB of MEMORY.md, whichever it hits first, and the CLI now warns
+// about an oversized index natively. This check only mirrors those limits so
+// an audit report shows the same numbers; the audit's real memory check is
+// reachability (memory-index). WARN when an index is over a limit.
+const MEMORY_CEILING_FAIL_BYTES = 25600; // 25 KiB, the CLI load limit
+const MEMORY_CEILING_FAIL_LINES = 200;
 
 const memoryIndexCeiling = {
   id: 'memory-index-ceiling',
@@ -785,9 +805,7 @@ const memoryIndexCeiling = {
         lines = (parts.length && parts[parts.length - 1] === '') ? parts.length - 1 : parts.length;
       } catch { /* size-only */ }
       const bytes = f.size;
-      const status = (bytes >= MEMORY_CEILING_FAIL_BYTES || lines >= MEMORY_CEILING_FAIL_LINES)
-        ? 'fail'
-        : (bytes >= MEMORY_CEILING_WARN_BYTES || lines >= MEMORY_CEILING_WARN_LINES) ? 'warn' : 'ok';
+      const status = (bytes > MEMORY_CEILING_FAIL_BYTES || lines > MEMORY_CEILING_FAIL_LINES) ? 'warn' : 'ok';
       return {
         project: f.project,
         bytes,
