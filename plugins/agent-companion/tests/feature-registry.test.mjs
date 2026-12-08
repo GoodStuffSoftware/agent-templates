@@ -40,8 +40,7 @@ test('every hook script maps to exactly one entry', () => {
 });
 
 
-// Hook scripts the 0.36.0 hooks leg (L11) adds; remove an entry once its file exists.
-const PENDING_HOOKS = ['lesson-recall.mjs', 'code-store.mjs'];
+const PENDING_HOOKS = [];
 test('no entry lists a hook script or an option that does not exist', () => {
   const files = new Set(hookFiles());
   const stale = REGISTRY.flatMap((e) => e.hooks.filter((h) => !files.has(h) && !PENDING_HOOKS.includes(h)).map((h) => `${e.id}: ${h}`));
