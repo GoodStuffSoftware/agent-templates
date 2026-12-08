@@ -65,10 +65,11 @@ export async function onSessionStart(p, { now = Date.now() } = {}) {
       else if (head && row.head !== head && debounce('catchup', await viewKey(root), CATCHUP_EVERY_MS, now)) kickCli(['catchup', '--cwd', root], { cwd: root });
     }
     if (!db) return '';
-    // After a schema upgrade the token rows of every view are stale: sweep (the forced full passes) at the short debounce, not the 6 h one.
-    let tokenizerStale = false;
-    try { const m = await loadDb(); tokenizerStale = Number(m.getMeta(db, 'tokenizer') || 0) < m.TOKENIZER_VERSION; } catch { /* fail open: normal debounce */ }
-    if (debounce('sweep', 'all', tokenizerStale ? UPGRADE_SWEEP_EVERY_MS : SWEEP_EVERY_MS, now)) kickCli(['sweep']);
+    // After a schema upgrade the token rows of views are stale: sweep (the forced full passes) at the short debounce, not the 6 h one. Derived from the
+    // live views; a view whose pass keeps failing backs off (its delay grows to the 6 h cap), and with no stale view the normal debounce applies.
+    let sweepEvery = SWEEP_EVERY_MS;
+    try { const d = (await loadDb()).tokenizerSweepDelay(db); if (d !== null) sweepEvery = Math.min(SWEEP_EVERY_MS, Math.max(UPGRADE_SWEEP_EVERY_MS, d)); } catch { /* fail open: normal debounce */ }
+    if (debounce('sweep', 'all', sweepEvery, now)) kickCli(['sweep']);
     if (ageMs('gc.json', now) > GC_EVERY_MS && debounce('gc', 'all', 6 * 3600 * 1000, now)) kickCli(['gc']);
     if (gateOn('transcript_store') && debounce('ingest-backfill', 'all', SWEEP_EVERY_MS, now)) kickCli(['ingest', '--backfill']);
     if (gateOn('code_index') && (root ? projectListed(root) : listedRepoBelow(p.cwd))) {

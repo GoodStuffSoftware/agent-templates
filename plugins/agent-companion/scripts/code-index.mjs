@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { opt, appendLog, claudeDir } from '../hooks/lib/context.mjs';
 import { isMain } from './lib/is-main.mjs';
 import { parseSince, readLogRows, nearestRank } from './lib/stats-helpers.mjs';
-import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, getMeta, withWriteLock, lockHolder, TOKENIZER_VERSION } from './lib/code-index/db.mjs';
+import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, getMeta, withWriteLock, lockHolder, viewTokenizerStale, settleTokenizerMark } from './lib/code-index/db.mjs';
 import { openSearchDb, search, formatSearch, outline, formatOutline } from './lib/code-index/search.mjs';
 import { reindexPaths, checkAnchors, gcOrphanContent } from './lib/code-index/indexer.mjs';
 import { sweepViews, removeLegacyCodeGraph } from './lib/code-index/sweep.mjs';
@@ -223,8 +223,9 @@ async function cmdGrep(argv) {
     const db = openSearchDb({ transcripts: false });
     let r;
     try {
-      // A store tokenized by an older tokenizer lacks token forms the lookup relies on: its candidate lists can miss real matches.
-      if (Number(getMeta(db, 'tokenizer') || 0) < TOKENIZER_VERSION) r = { handled: false, reason: 'index built by an older tokenizer', code: 'tokenizer-old' };
+      // A view tokenized by an older tokenizer lacks token forms the lookup relies on: its candidate lists can miss real matches.
+      // The decision is per view: one view that is stuck does not switch the rewrite off in the views that are already rebuilt.
+      if (viewTokenizerStale(db, fr.view.view_id)) r = { handled: false, reason: 'index built by an older tokenizer', code: 'tokenizer-old' };
       else r = runGrepCommand(orig, { root: fr.view.path, cwd, index: dbIndex(db, fr.view.view_id), extra: [] });
     } finally { closeDb(db); }
     if (!r || !r.handled) return execOriginal(orig, cwd, r?.code ? `pass:${r.code}` : `not handled: ${r?.reason || 'unknown'}`.slice(0, 120));
@@ -280,6 +281,7 @@ async function cmdSweep({ flags }) {
         rows = db.prepare("SELECT view_id, path, kind FROM view WHERE branch = ? AND kind != 'main'").all(flags.landed);
         for (const v of rows) db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id);
         n = gcOrphanContent(db); // re-entrant: the same lock hold
+        settleTokenizerMark(db); // the dropped views may have been the last stale ones
       });
       out(`sweep: dropped ${rows.length} view(s) of ${flags.landed}; ${n} orphan content row(s) removed`);
       row('sweep', { views_dropped: rows.length, landed: hashId(flags.landed) });
@@ -289,6 +291,7 @@ async function cmdSweep({ flags }) {
     const parser = await loadParser();
     const dropped = []; let changed = 0;
     for (const v of viewsOf(db)) if (!existsSync(v.path)) { writeView(db, () => db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id)); dropped.push(v.path); }
+    if (dropped.length) writeView(db, () => settleTokenizerMark(db)); // the dropped views may have been the last stale ones
     // A whole-view pass (a stale tokenizer after an upgrade, a head move with no diff) is heavy: it goes to one queued, below-normal worker
     // (job kind 'views', single-flight on the store lock), never a normal-priority loop in this process. The throw leaves the view's
     // sweep stamp and snapshot untouched, so a pass that did not run is asked for again by the next sweep.

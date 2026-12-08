@@ -524,3 +524,59 @@ export function viewTokenizerStale(db, viewId) {
   if (Number(getMeta(db, 'tokenizer') || 0) >= TOKENIZER_VERSION) return false;
   return Number(getMeta(db, `tokenizer.view.${viewId}`) || 0) < TOKENIZER_VERSION;
 }
+
+// Whether the STORE is stale is derived from the live views, never from a mark that some delete path forgot to update: the store is
+// stale only while a live view that still exists on disk has not been re-tokenized. Deleting views (the vanished drop, sweep --landed,
+// a .git-gone drop) can therefore never strand it. The 'tokenizer' meta is only a shortcut, set by settleTokenizerMark once nothing is stale.
+function staleLiveViews(db) {
+  const out = [];
+  for (const v of db.prepare("SELECT view_id, path FROM view WHERE state = 'live'").all()) {
+    if (!existsSync(v.path)) continue; // a vanished view is dropped by the full sweep; it must not hold the store back
+    if (Number(getMeta(db, `tokenizer.view.${v.view_id}`) || 0) < TOKENIZER_VERSION) out.push(Number(v.view_id));
+  }
+  return out;
+}
+
+/** True while some live view on disk has token rows from an older tokenizer. Derived from the views; read only. */
+export function tokenizerStoreStale(db) {
+  if (Number(getMeta(db, 'tokenizer') || 0) >= TOKENIZER_VERSION) return false;
+  return staleLiveViews(db).length > 0;
+}
+
+/** Set the store mark once no live view is stale; call after any path that deletes views. Returns true when the store is current. */
+export function settleTokenizerMark(db) {
+  if (Number(getMeta(db, 'tokenizer') || 0) >= TOKENIZER_VERSION) return true;
+  if (staleLiveViews(db).length) return false;
+  setMeta(db, 'tokenizer', String(TOKENIZER_VERSION));
+  return true;
+}
+
+// A view whose whole-view pass keeps throwing backs off: after n failures the next try waits RETOK_RETRY_BASE_MS * 2^n, capped at
+// RETOK_RETRY_CAP_MS (the old 6 h sweep debounce). The count lives in meta tokenizer.fail.<viewId> as 'n,lastFailureMs' and clears on success.
+export const RETOK_RETRY_BASE_MS = 10 * 60 * 1000;
+export const RETOK_RETRY_CAP_MS = 6 * 3600 * 1000;
+function retokFail(db, viewId) {
+  const m = /^(\d+),(\d+)$/.exec(getMeta(db, `tokenizer.fail.${viewId}`) || '');
+  return m ? { n: Number(m[1]), at: Number(m[2]) } : { n: 0, at: 0 };
+}
+const retokDelay = (n) => (n ? Math.min(RETOK_RETRY_CAP_MS, RETOK_RETRY_BASE_MS * 2 ** n) : RETOK_RETRY_BASE_MS);
+
+/** Count one failed whole-view pass (call inside the write lock). */
+export function recordRetokFailure(db, viewId, now = Date.now()) {
+  setMeta(db, `tokenizer.fail.${viewId}`, `${retokFail(db, viewId).n + 1},${now}`);
+}
+export function clearRetokFailure(db, viewId) {
+  db.prepare('DELETE FROM meta WHERE key = ?').run(`tokenizer.fail.${viewId}`);
+}
+/** True while a view's failed whole-view pass is still inside its backoff window (the sweep then does not ask for another). */
+export function retokBackingOff(db, viewId, now = Date.now()) {
+  const f = retokFail(db, viewId);
+  return f.n > 0 && now - f.at < retokDelay(f.n);
+}
+/** How long the session-start sweep debounce should be: null when the store is not stale, else the shortest wait among the stale views. */
+export function tokenizerSweepDelay(db) {
+  if (Number(getMeta(db, 'tokenizer') || 0) >= TOKENIZER_VERSION) return null;
+  const ids = staleLiveViews(db);
+  if (!ids.length) return null;
+  return Math.min(...ids.map((id) => retokDelay(retokFail(db, id).n)));
+}

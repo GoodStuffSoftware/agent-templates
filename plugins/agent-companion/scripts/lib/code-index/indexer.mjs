@@ -16,9 +16,9 @@
 // Writes only. Never runs in a hook (parsing loads WASM); the worker (index-worker.mjs) calls it outside the session.
 // Zero dependencies: node built-ins plus the sibling modules.
 
-import { readFileSync, lstatSync, existsSync } from 'node:fs';
+import { readFileSync, lstatSync } from 'node:fs';
 import { extname, basename } from 'node:path';
-import { ftsDelete, transaction, setMeta, getMeta, internName, withWriteLock, touchLock, TOKENIZER_VERSION, viewTokenizerStale } from './db.mjs';
+import { ftsDelete, transaction, setMeta, internName, withWriteLock, touchLock, TOKENIZER_VERSION, viewTokenizerStale, settleTokenizerMark, clearRetokFailure, recordRetokFailure } from './db.mjs';
 import { tokenString, symbolFtsText } from './tokens.mjs';
 import {
   normPath, originKey, repoKey, repoInfo, listViewFiles, listViews, discoverRepos, mergeBase, git, hashFile,
@@ -194,13 +194,18 @@ async function prepareFile(root, f, parser, { textOnly = false } = {}) {
 
 /** Record that a view's token rows are current; once every live view that still exists on disk is, the store is current too. */
 function markViewTokenized(db, viewId) {
-  if (viewId != null) setMeta(db, `tokenizer.view.${viewId}`, String(TOKENIZER_VERSION));
-  for (const v of db.prepare("SELECT view_id, path FROM view WHERE state = 'live'").all()) {
-    if (!existsSync(v.path)) continue; // a vanished view is dropped by the full sweep; it must not hold the store back
-    if (Number(getMeta(db, `tokenizer.view.${v.view_id}`) || 0) < TOKENIZER_VERSION) return;
+  if (viewId != null) { setMeta(db, `tokenizer.view.${viewId}`, String(TOKENIZER_VERSION)); clearRetokFailure(db, viewId); }
+  if (settleTokenizerMark(db)) _retokDone.delete(db);
+}
+
+/** Drop view_file rows (rows: { path, content_id }) and the content rows nothing else references, so no old-tokenizer token rows outlive them. */
+function dropViewFiles(db, viewId, rows) {
+  const del = db.prepare('DELETE FROM view_file WHERE view_id = ? AND path = ?');
+  const ref = db.prepare('SELECT 1 FROM view_file WHERE content_id = ? LIMIT 1');
+  for (const r of rows) {
+    del.run(viewId, r.path);
+    if (r.content_id != null && !ref.get(r.content_id)) { clearContentRows(db, r.content_id); db.prepare('DELETE FROM content WHERE content_id = ?').run(r.content_id); }
   }
-  setMeta(db, 'tokenizer', String(TOKENIZER_VERSION));
-  _retokDone.delete(db);
 }
 
 // ---- reindex: a whole view --------------------------------------------------------------------------------------
@@ -211,7 +216,13 @@ function markViewTokenized(db, viewId) {
  * { ok, reason?, repoKey, viewId, kind, files, added, changed, unchanged, deleted, skipped, errors, anchors, ms }.
  */
 export async function reindexView(db, root, opts = {}) {
-  return withWriteLock(db, () => reindexViewLocked(db, root, opts), { kind: 'view' });
+  return withWriteLock(db, async () => {
+    try { return await reindexViewLocked(db, root, opts); } catch (e) {
+      // A pass that throws is counted per view, so the sweep backs off (growing delay, capped at 6 h) instead of re-walking it every 10 minutes.
+      try { const v = db.prepare('SELECT view_id FROM view WHERE path = ?').get(normPath(root)); if (v) recordRetokFailure(db, v.view_id); } catch { /* best effort */ }
+      throw e;
+    }
+  }, { kind: 'view' });
 }
 
 async function reindexViewLocked(db, root, opts) {
@@ -219,11 +230,16 @@ async function reindexViewLocked(db, root, opts) {
   const now = opts.now ?? Date.now();
   const info = repoInfo(root);
   if (!info) {
-    // No git at or above the folder any more: its view is retired like a vanished one, so it cannot hold the tokenizer mark back.
-    transaction(db, () => {
-      db.prepare('DELETE FROM view WHERE path = ?').run(normPath(root));
-      markViewTokenized(db, null);
-    });
+    // The folder's own .git entry is gone (ENOENT): its view is retired like a vanished one, so it cannot hold the tokenizer mark back.
+    // Any other lstat or read error, or a .git file that cannot be parsed, is no proof the repo is gone: the view stays.
+    let gone = false;
+    try { lstatSync(`${root}/.git`); } catch (e) { gone = e?.code === 'ENOENT'; }
+    if (gone) {
+      transaction(db, () => {
+        db.prepare('DELETE FROM view WHERE path = ?').run(normPath(root));
+        settleTokenizerMark(db);
+      });
+    }
     return { ok: false, reason: 'not-a-repo' };
   }
   const stack = (() => { try { return detectStack(info.mainPath); } catch { return []; } })();
@@ -234,10 +250,14 @@ async function reindexViewLocked(db, root, opts) {
   if (listing.excluded) {
     transaction(db, () => {
       db.prepare('UPDATE repo SET excluded=1, exclude_reason=? WHERE repo_id=?').run(listing.excluded, repoId);
-      db.prepare('DELETE FROM view_file WHERE view_id IN (SELECT view_id FROM view WHERE repo_id=? AND path=?)').run(repoId, normPath(info.root));
-      // Its rows are gone, so nothing stale is left: mark the view current (else it holds the store tokenizer back and every sweep asks for a full pass).
       const vrow = db.prepare('SELECT view_id FROM view WHERE repo_id=? AND path=?').get(repoId, normPath(info.root));
-      markViewTokenized(db, vrow ? vrow.view_id : null);
+      if (vrow) {
+        // The rows go, and so do the content rows nothing else holds, so no old-tokenizer token rows survive to be reused later.
+        dropViewFiles(db, vrow.view_id, db.prepare('SELECT path, content_id FROM view_file WHERE view_id = ?').all(vrow.view_id));
+        // Only a real exclusion marks the view current (nothing stale is left, so it must not hold the store back). 'not-a-repo' is what a
+        // failed or timed-out git ls-files looks like: transient, so the view stays unmarked and the next pass rebuilds it.
+        if (listing.excluded !== 'not-a-repo') markViewTokenized(db, vrow.view_id);
+      }
     });
     return { ok: false, reason: `excluded:${listing.excluded}`, repoKey: key };
   }
@@ -281,7 +301,8 @@ async function reindexViewLocked(db, root, opts) {
   }
   transaction(db, () => {
     setMeta(db, 'last_index_at', String(now));
-    if (retok && !stats.retokSkipped) markViewTokenized(db, viewId);
+    if (retok) markViewTokenized(db, viewId); // a file the pass could not re-tokenize was dropped from the view (applyWork), so nothing stale is left
+    clearRetokFailure(db, viewId);
   });
 
   let anchors = null;
@@ -314,11 +335,12 @@ async function applyWork(db, root, viewId, work, stats, opts, now) {
   for (let i = 0; i < work.length; i += BATCH) {
     const slice = work.slice(i, i + BATCH);
     const prepared = [];
+    const drops = []; // retok files that could not be re-tokenized: dropped from the view, so no old-tokenizer rows stay trusted
     for (const w of slice) {
       if (w.retok && w.prev && !done.has(Number(w.prev.content_id))) {
         // Token rows from an older tokenizer: rebuild them from the file's text (parse results stay).
         const j = await prepareFile(root, w.f, null, { textOnly: true });
-        if (j.skip) { stats.skipped++; stats.retokSkipped = (stats.retokSkipped || 0) + 1; continue; }
+        if (j.skip) { stats.skipped++; stats.retokDropped = (stats.retokDropped || 0) + 1; drops.push({ path: w.f.path, content_id: Number(w.prev.content_id) }); continue; }
         prepared.push({ w, retokText: j.text });
         continue;
       }
@@ -334,7 +356,7 @@ async function applyWork(db, root, viewId, work, stats, opts, now) {
         const { w } = p;
         if (p.retokText !== undefined) {
           const row = find.get(w.f.oid);
-          if (!row) { stats.skipped++; stats.retokSkipped = (stats.retokSkipped || 0) + 1; continue; }
+          if (!row) { stats.skipped++; stats.retokDropped = (stats.retokDropped || 0) + 1; drops.push({ path: w.f.path, content_id: null }); continue; }
           rewriteTokens(db, Number(row.content_id), p.retokText);
           done.add(Number(row.content_id));
         }
@@ -354,6 +376,7 @@ async function applyWork(db, root, viewId, work, stats, opts, now) {
         upView.run(viewId, w.f.path, contentId, w.f.mtimeMs, w.f.size);
         if (w.prev) stats.changed++; else stats.added++;
       }
+      if (drops.length) dropViewFiles(db, viewId, drops);
     });
     touchLock(db);
     if (typeof opts.onProgress === 'function') { try { opts.onProgress({ done: Math.min(i + BATCH, work.length), total: work.length }); } catch { /* ignore */ } }
