@@ -1,8 +1,8 @@
 // Code index worker (ADR 0011, plan 1.1 and 1.4): runs one index pass outside the session.
 //
 // A caller (CLI, hook kick) writes a job file and starts this file detached and hidden with startWorker(job). The worker
-// takes the store's single-writer lock (<state>/code-index/lock.json; a held lock means "skip", a lock whose pid is dead is
-// broken, a live pid never is, however old; the holder refreshes the lock's timestamp as batches finish), drops to below-normal priority, runs the job through indexer.mjs and removes the lock.
+// takes the store's single-writer lock (<state>/code-index/lock.json; a held lock means "skip", a lock whose pid is dead or whose
+// heartbeat is older than 15 minutes is broken; the holder refreshes the lock's timestamp as batches finish), drops to below-normal priority, runs the job through indexer.mjs and removes the lock.
 // Large passes (kind build) go through the machine resource queue when it is present (box:4, label code-index); small ones run directly.
 //
 // Job: { kind: 'view' | 'paths' | 'build', root?, paths?, searchRoots?, excludes?, retry? }
@@ -15,14 +15,14 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { constants as osConstants, setPriority } from 'node:os';
 import { stateRootPath } from '../../../hooks/lib/context.mjs';
-import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable, takeLock, dropLock, lockHolder, lockPath, touchLock, adoptLock, LOCK_MAX_MS } from './db.mjs';
+import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable, takeLock, dropLock, lockHolder, lockPath, touchLock, adoptLock, LOCK_STALE_MS } from './db.mjs';
 import { reindexView, reindexPaths, reindexRoots } from './indexer.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 export const QUEUE_BOX_UNITS = 4;
 
 // The single-writer lock lives in db.mjs (the indexer, gc and anchor writes take it themselves); re-exported for callers and tests.
-export { takeLock, dropLock, lockHolder, lockPath, LOCK_MAX_MS };
+export { takeLock, dropLock, lockHolder, lockPath, LOCK_STALE_MS };
 export const logPath = () => join(codeIndexDir(), 'build.log');
 const jobsDir = () => { const d = join(codeIndexDir(), 'jobs'); try { mkdirSync(d, { recursive: true }); } catch { /* fail open */ } return d; };
 

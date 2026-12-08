@@ -278,10 +278,10 @@ export function transaction(db, fn) {
 // ---- single-writer lock ------------------------------------------------------------------------------------------
 // One lock file next to code.db (<state>/code-index/lock.json: { pid, at, kind }). Every library write path (indexer,
 // gc, anchor writes, sweep bookkeeping) runs inside withWriteLock, so the worker, the CLI and a hook-time freshen never
-// write at once. The holder refreshes `at` as it makes progress; a lock is broken only when its pid is dead, never by age
-// alone (a long build is a live holder). Locking is per process and re-entrant per db handle.
+// write at once. The holder refreshes `at` as it makes progress; a lock is broken when its pid is dead or its heartbeat is
+// older than LOCK_STALE_MS (a live worker touches it after every batch, so a stale heartbeat is a dead or hung holder). Locking is per process and re-entrant per db handle.
 
-export const LOCK_MAX_MS = 2 * 60 * 60 * 1000; // heartbeat age worth a log line; no longer a reason to break a live lock
+export const LOCK_STALE_MS = 15 * 60 * 1000; // a live holder touches the lock after every batch; an older heartbeat means a hung holder (or a recycled pid)
 export const LOCK_WAIT_MS = 3000;
 export const lockPath = () => join(codeIndexDir(), 'lock.json');
 
@@ -305,10 +305,11 @@ export function lockHolder(now = Date.now(), path = lockPath()) {
   if (!l) {
     try { return now - statSync(path).mtimeMs < 5000 ? { pid: 0, at: now, pending: true } : null; } catch { return null; }
   }
-  return pidAlive(l.pid) ? l : null;
+  if (!pidAlive(l.pid)) return null;
+  return now - Number(l.at || 0) > LOCK_STALE_MS ? null : l;
 }
 
-/** Take the single-writer lock (O_EXCL); breaks one whose pid is dead. True when this process now holds it. */
+/** Take the single-writer lock (O_EXCL); breaks one whose pid is dead or whose heartbeat is stale. True when this process now holds it. */
 export function takeLock(info = {}, path = lockPath()) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
