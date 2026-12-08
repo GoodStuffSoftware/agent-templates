@@ -414,3 +414,74 @@ T('grep with the write lock held by a live pid falls back to the real grep at on
     assert.match(readFileSync(join(state, 'telemetry', 'code-index.jsonl'), 'utf8'), /index partial/);
   } finally { rmSync(lock, { force: true }); }
 });
+
+// ---- 0.36.0 migration fix: a populated v1 code.db is refilled by the automatic pass a session start kicks, no manual build ----
+// Each test gets its own state dir (the migration empties every view of its store, so it must not share the one above).
+
+/** Build a one-repo store in its own state dir with the code index of 0.35 (schema 1): symbols, content, FTS rows, a directory snapshot, tokenizer meta. */
+async function v1Store(name) {
+  const st = join(tmp, 'mig', name, 'state');
+  mkdirSync(join(st, 'state', 'code-index'), { recursive: true });
+  const grammars = join(st, 'state', 'code-index', 'grammars');
+  try { symlinkSync(join(state, 'state', 'code-index', 'grammars'), grammars, 'junction'); } catch { cpSync(join(state, 'state', 'code-index', 'grammars'), grammars, { recursive: true }); }
+  const dir = mkRepo(join(tmp, 'mig', name, 'repo'), { 'src/old.js': 'export function legacySymbolFn() { return 1; }\n', 'notes.md': '# Notes\nmarmotburrow appears here.\n' });
+  const e = { AGENT_COMPANION_STATE_DIR: st };
+  const run = (args) => cli(args, { cwd: dir, env: e });
+  const dbPath = join(st, 'state', 'code-index', 'code.db');
+  const q = async (query) => { const { DatabaseSync } = await import('node:sqlite'); const d = new DatabaseSync(dbPath, { readOnly: true }); try { return d.prepare(query).all(); } finally { d.close(); } };
+  const b = run(['build', '--root', dir]);
+  assert.match(b.stdout, /build: 1 view\(s\), 2 file\(s\)/, b.stdout + b.stderr);
+  assert.match(run(['catchup', '--cwd', dir]).stdout, /catchup: /); // a sweep: leaves the directory snapshot
+  assert.ok((await q("SELECT count(*) AS n FROM meta WHERE key LIKE 'sweep.dirs.%'"))[0].n >= 1, 'the store has a directory snapshot');
+  assert.ok((await q('SELECT count(*) AS n FROM symbol'))[0].n >= 1);
+  const { DatabaseSync } = await import('node:sqlite');
+  const w = new DatabaseSync(dbPath);
+  w.exec("UPDATE meta SET value='1' WHERE key='schema'"); // the code half of the migration is data-only: a v2 store marked schema 1 is a populated 0.35 store
+  w.close();
+  return { dir, run, q, e, st };
+}
+const viewRow = (s) => s.q("SELECT head, synced_at FROM view WHERE path LIKE '%/repo'").then((r) => r[0]);
+
+T('v1 code.db, sweep path: the writer open migrates, the sweep refills the index and sets view.head and synced_at, no manual build', async () => {
+  const s = await v1Store('sweep');
+  const head = gitAt(s.dir, ['rev-parse', 'HEAD']).stdout.trim();
+  const sw = s.run(['sweep']);
+  assert.match(sw.stdout, /sweep: 1 view\(s\), \d+ change\(s\)/, sw.stdout + sw.stderr);
+  assert.equal((await s.q("SELECT value FROM meta WHERE key='schema'"))[0].value, '2');
+  assert.ok((await s.q('SELECT count(*) AS n FROM view_file'))[0].n >= 2, 'the view is refilled');
+  const v = await viewRow(s);
+  assert.equal(v.head, head, 'view.head is set');
+  assert.ok(Number(v.synced_at) > 0, 'synced_at is set');
+  assert.match(s.run(['search', 'legacySymbolFn', '--kind', 'def']).stdout, /src\/old\.js/);
+  assert.match(s.run(['search', 'marmotburrow', '--kind', 'text']).stdout, /notes\.md/);
+  assert.equal((await s.q("SELECT value FROM meta WHERE key='schema'"))[0].value, '2', 'a second command does not migrate again');
+  const before = (await s.q('SELECT count(*) AS n FROM content'))[0].n;
+  s.run(['sweep']);
+  assert.equal((await s.q('SELECT count(*) AS n FROM content'))[0].n, before, 'a second sweep leaves the filled index as it is');
+});
+
+T('v1 code.db, catchup path: after a writer migrates, catchup starts the background pass that refills the view and sets view.head and synced_at', async () => {
+  const s = await v1Store('catchup');
+  const head = gitAt(s.dir, ['rev-parse', 'HEAD']).stdout.trim();
+  const { openCodeDb, closeDb } = await import('../scripts/lib/code-index/db.mjs');
+  closeDb(openCodeDb({ path: join(s.st, 'state', 'code-index', 'code.db') })); // the writer open the first writer to run does
+  assert.equal((await s.q('SELECT count(*) AS n FROM view_file'))[0].n, 0, 'migrated: the derived rows are gone');
+  assert.equal((await viewRow(s)).head, null);
+  const c = s.run(['catchup', '--cwd', s.dir]);
+  assert.match(c.stdout, /catchup: repo@main partial \(.*\); background pass started/, c.stdout + c.stderr);
+  const t0 = Date.now(); let v;
+  while (Date.now() - t0 < 90_000) { v = await viewRow(s); if (v.head && (await s.q('SELECT count(*) AS n FROM view_file'))[0].n >= 2) break; await new Promise((r) => setTimeout(r, 300)); }
+  assert.equal(v.head, head, 'the background pass set view.head');
+  assert.ok(Number(v.synced_at) > 0);
+  assert.match(s.run(['search', 'legacySymbolFn', '--kind', 'def']).stdout, /src\/old\.js/);
+});
+
+T('v1 code.db, session-start path: the first-build kick (what the hook sends when its read-only open fails) migrates and refills', async () => {
+  const s = await v1Store('build');
+  const b = s.run(['build', '--root', s.dir]); // kickCli(['build', '--background', '--root', root]) runs this body in the worker
+  assert.match(b.stdout, /build: 1 view\(s\), 2 file\(s\)/, b.stdout + b.stderr);
+  const v = await viewRow(s);
+  assert.equal(v.head, gitAt(s.dir, ['rev-parse', 'HEAD']).stdout.trim());
+  assert.ok(Number(v.synced_at) > 0);
+  assert.match(s.run(['search', 'legacySymbolFn', '--kind', 'def']).stdout, /src\/old\.js/);
+});
