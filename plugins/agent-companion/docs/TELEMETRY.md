@@ -557,21 +557,29 @@ Appended by `scripts/memory-search.mjs` after each search (not by the spawn-time
 | `duration_ms` | number | wall time of the search |
 | `session_id` | string | absent | `CLAUDE_CODE_SESSION_ID` from the Bash tool environment, when set |
 
-### `code-graph.jsonl` — the opt-in code graph (0.32.0)
+### `code-index.jsonl` — the code index, lesson recall and the code store (0.36.0)
 
-Written only while option `code_graph` is on for a repo; nothing is written while it is off. Rows come from `scripts/code-graph.mjs` (status, build, update, query and the background worker) and from the SessionStart and PreToolUse hooks (session-start notes and nudges). A write failure is silent and never changes behaviour. Read with `node scripts/code-graph.mjs stats [--since 7d]`. Every row has `v` (schema version), `ts` (ISO 8601), `action` and `repo` (the graph key: the main checkout's folder name plus a short hash of the worktree or clone root); `session` and `session_id` carry the Claude Code session id when known. Rows of a calibration or fixture session follow the usual rules for telemetry (see Fixtures). Rows are told apart by `action`.
+Written only while the matching option is on (`code_store`, `code_index`, `lesson_recall`); nothing is written while they are off. Rows come from the hooks and from `scripts/code-index.mjs`. A write failure is silent and never changes behaviour. The feature ledger reads it (see [CODE-INDEX.md](CODE-INDEX.md)). `code-graph.jsonl` (0.32.0) is gone: the code graph was removed in 0.36.0, and the old file is only history.
+
+Every row carries `ts` (ISO 8601), `session` and `session_id` (the same value), `agent` (`""` for the lead, else the subagent id), `feature` (`code_index`, or `lesson_recall` on `recall` rows) and `action`. Paths and branch names are never written in clear where a hash does the job: `hashId` is the first 16 hex characters of a SHA-256.
 
 | `action` | other fields | meaning |
 |---|---|---|
-| `status`, `build`, `update`, `query` | `durationMs`, `outcome` (`ok`, `failed`, `locked`, `no-bin`, `no-graph`, `exit-N`) | one run of the script by hand, by the worker, or a query; `durationMs` is the wall time |
-| `build`, `update` with `outcome: "started"` | `durationMs: 0`, `background: true` | a hook or the CLI started a detached, hidden run; the run's own row follows when it ends |
-| `build`, `update` with `outcome: "too-large"` (0.32.2) | `bytes` | the run did nothing because the graph is over graphify's size cap and the excludes did not change |
-| `workspace` with `outcome: "started"` (0.32.2) | `repo: "workspace"`, `repos` (matched repo count), `durationMs: 0`, `background: true` | a session started in a plain folder holding matching repos and the hook started one detached worker that builds or updates them one at a time (each repo's own run row follows) |
-| `status` with `repo: "workspace"` (0.32.2) | `repos`, `durationMs`, `outcome` | `status` run in a plain folder, listing every matched repo |
-| `nudge` | `outcome: "shown"` (or `"too-large"` once per agent per session, 0.32.2), `session`, `agent` (`""` for the lead, else the subagent id), `tool`, `term`, `n` | a PreToolUse context line was added; `tool` is the tool that triggered it, `term` the search term the line suggested, `n` the count so far for that agent in the session; in a workspace `repo` lists the matched repos' keys |
-| `session-start` | `outcome` (`ready`, `building`, `refreshing`, `backoff`, `no-bin`, `kick-failed`, `too-large`), `session`, `stale` (boolean), `reason` (`""`, `no-graph`, `excludes`, `head-moved`, `age`), `kicked` (`build`, `update`, `workspace` or null), `repos` and `repo: "workspace"` for a workspace folder, `bytes` with `too-large` | the lead's SessionStart note and what the hook did about a missing or stale graph. After a failed run or a failed start (`backoff`, `kick-failed`) the hook starts nothing: a stale graph still gets its "ready" line, a missing one prints nothing. `kicked` is present only when a start was tried (null when it did not start) |
+| `line` | `where` (`session-start` or `spawn`), `chars` | the plugin added its one line to the context: the session-start line from `hooks/code-store.mjs`, or the spawn line in a subagent brief. `chars` is its size. |
+| `rewrite` | `tool` (`Bash`, `Read`, `Grep`), `kind` (`grep-compat`, `read-narrow`, `grep-context`), `outcome`, `ms`; also `candidates` (files the index offered), `fresh` (Bash rewrites), `path` (`read-narrow`, a `hashId` of the file) | a hook looked at a tool call. `outcome` is `rewritten`, or `pass:<reason>` when the call ran as written. |
+| `query` | `kind` (`def`, `refs`, `text`, `file`, `transcript`, `memory`, `any`, or `grep`), `scope`, `hits`, `ambiguous`, `empty`, `has_more`, `out_chars`, `budget`, `ms`, `source` (`cli` or `rewrite`) | one answer from `code-index.mjs search` or from a rewritten grep. |
+| `fallback-exec` | `reason` | a rewritten grep could not be answered and ran the original command. |
+| `shadow` | `result` (`match` or `mismatch`), `missing` | the check of one rewrite in 20: the real grep ran in the background and its lines were compared with the index answer, order-insensitively. `missing` is the number of real-grep lines the index answer lacked. |
+| `recall` | `path` (the repo-relative path, in clear), `lessons`, `statuses` (anchor states shown), `chars` | `hooks/lesson-recall.mjs` added lessons before an edit. |
+| `index` | `kind` (`build`, `catchup`, `gc`, `ingest`), `files`, `bytes`, `ms`, `outcome` | one upkeep run. `outcome` is `ok`, `partial`, `errors`, `kicked` (a background build was started) or a reason it did not run (for example a held lock). |
+| `sweep` | `views_dropped`; `views`, `changes` (a normal sweep); `landed` (a `hashId` of the branch, for `sweep --landed`) | the sweep dropped views of branches that landed or were removed. |
+| `anchor` | `memory` (a `hashId`), `old`, `new` | a memory anchor was added or its state changed (`fresh`, `changed`, `stale`, `moved`, `missing`, `path-only`). |
 
-`stats` also reads the session transcripts (the lead's `<session>.jsonl` and `<session>/subagents/agent-<id>.jsonl`) for the **follow-up rate**: the share of nudges followed by a code-graph query from the same agent within its next 5 tool calls. The 5 is a starting guess. The per-agent nudge counters and the refresh markers are state files under `state/`, not telemetry.
+`pass:` reasons on `kind: "grep-compat"` rows, from the Bash hook: `findstr`, `git-grep`, `parse` (the command is not a simple grep or rg line the index can answer), `pattern` (the pattern is not a whole word or fixed string), `logs-config` (an operand is a log, config or lock file, or a `logs` or `.env` folder), `no-repo`, `no-index`, `not-indexed`, `stale` (the repo's HEAD moved since the last sync), `dirty` (files edited since the last sync), `shadow-disabled` (two shadow mismatches in 24 hours switched rewrites off for that repo). On `read-narrow` rows: `no-index`, `not-indexed`. On `grep-context` rows: `no-definition`.
+
+`shadow` rows run only where a bash can be found. On Windows that is Git Bash at its default install path; without it no shadow row is written, and rewrites go unchecked.
+
+`stats [--since 7d]` of `code-index.mjs` prints counts per action, query latency p50 and p95, and the fallback reasons. The ledger turns the same rows into guard rates: fallback, widen, shadow mismatches and the pass-through reasons.
 
 ### `bash-tail.jsonl` — the Bash output tail
 
