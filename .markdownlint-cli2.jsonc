@@ -1,0 +1,19 @@
+// Docs check for this repo. Run the command in
+// plugins/agent-companion/skills/docs-standard/SKILL.md (Checks section).
+{
+  // The base rules live in the plugin skill; this repo extends them.
+  "config": { "extends": "./plugins/agent-companion/skills/docs-standard/markdownlint.jsonc" },
+  "customRules": ["markdownlint-rule-relative-links"],
+  // Globs are applied in order, so the last line adds the new skill folder
+  // back after the plugin folder is excluded.
+  "globs": [
+    "**/*.md",
+    "!node_modules/**",
+    // Generated file: rebuilt from lessons/, never edited by hand.
+    "!lessons/INDEX.md",
+    // Stage 2 (2026-12-07): the plugin is excluded until the 0.36.0 release
+    // merges, then it is linted and fixed. See docs/adr/0012-docs-standard.md.
+    "!plugins/agent-companion/**",
+    "plugins/agent-companion/skills/docs-standard/**/*.md"
+  ]
+}

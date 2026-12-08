@@ -1,0 +1,21 @@
+// Base Markdown lint config for the docs standard (SKILL.md, rule 8).
+// Each setting below was checked against a real markdownlint-cli2 0.24.2 run
+// over this repo (2026-12-07). Rules not listed keep markdownlint's defaults.
+{
+  "default": true,
+  // Heading and list style: pin one style so a doc cannot mix them.
+  "MD003": { "style": "atx" },
+  "MD004": { "style": "dash" },
+  // Off: 3,649 hits in this repo's stage-1 scope, all long prose lines.
+  "MD013": false,
+  // Changelogs repeat "Added" and "Fixed" under each version (19 hits in the survey).
+  "MD024": { "siblings_only": true },
+  // Off: placeholders such as <name>, <sup> and <details> are real content (5 hits).
+  "MD033": false,
+  // Off: skills, agents and lessons open with frontmatter, not an H1 (7 hits).
+  "MD041": false,
+  // Fenced blocks only, so every block can carry a language (rule 8).
+  "MD046": { "style": "fenced" },
+  // Off: table column spacing is cosmetic (176 hits).
+  "MD060": false
+}

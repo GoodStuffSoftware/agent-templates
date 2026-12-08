@@ -1,0 +1,41 @@
+name: docs-check
+
+# Runs the docs standard's Markdown check (plugins/agent-companion/skills/docs-standard/SKILL.md,
+# rule 8 and relative links; decision: docs/adr/0012-docs-standard.md).
+# The command is the one in that skill's Checks section, so a local run and
+# this job cannot drift apart. It takes a few seconds.
+on:
+  push:
+    paths:
+      - '**/*.md'
+      - '.markdownlint-cli2.jsonc'
+      - 'plugins/agent-companion/skills/docs-standard/markdownlint.jsonc'
+      - '.node-version'
+      - '.github/workflows/docs-check.yml'
+  pull_request:
+    paths:
+      - '**/*.md'
+      - '.markdownlint-cli2.jsonc'
+      - 'plugins/agent-companion/skills/docs-standard/markdownlint.jsonc'
+      - '.node-version'
+      - '.github/workflows/docs-check.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  docs-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+
+      - name: Check Markdown
+        run: npx --yes -p markdownlint-cli2@0.24.2 -p markdownlint-rule-relative-links@5.1.4 markdownlint-cli2
