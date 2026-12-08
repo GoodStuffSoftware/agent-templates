@@ -115,6 +115,21 @@ test('exclusions: suffixed SSH keys, credential stores, keystores, tfvars, servi
   }
 });
 
+test('exclusions: <name>.env, terraform state, p8/ppk/kdbx, secrets.yaml, and service-account keys vs their schemas and examples', () => {
+  for (const n of ['prod.env', 'cfg/staging.env', 'APP.ENV', 'terraform.tfstate', 'infra/prod.tfstate.backup', 'terraform.TFSTATE.BACKUP',
+    'AuthKey_ABC123.p8', 'deploy/id.ppk', 'vault/db.kdbx', 'secrets.yaml', 'k8s/secrets.yml', 'prod-secrets.yaml', 'app.secrets.yml', 'SECRETS.YAML',
+    'service-account.json', 'service_account.json', 'service-account-prod.json', 'gcp/service-account-key.json', 'credentials.json']) {
+    assert.match(repos.pathExclusion(n), /^secret-file:/, n);
+  }
+  for (const n of ['env.js', 'prod.env.md', 'prod.environment', 'tfstate.md', 'terraform.tfstate.md', 'x.tfstate.json', 'p8.js', 'ppk.ts', 'kdbx.md',
+    'secrets.md', 'secrets.yaml.md', 'secrets.json', 'my-secrets-manager.yaml', 'secrets.example.yaml', 'secrets.sample.yml',
+    'service-account.schema.json', 'schemas/service-account.schema.json', 'service-account-example.json', 'service-account.example.json',
+    'service-account.sample.json', 'service-account.template.json', 'credentials.schema.json', 'credentials-example.json', 'my-service-account.json',
+    'service-accounts.json', 'service-account.ts', 'service-account.d.ts']) {
+    assert.equal(repos.pathExclusion(n), '', n);
+  }
+});
+
 test('parseExcludes and userExcludeDirs: dir and project:dir syntax', () => {
   const raw = 'Content/Paks; proj:gen\\out\nother:skip/\n../bad;C:/abs;#c';
   const parsed = repos.parseExcludes(raw);

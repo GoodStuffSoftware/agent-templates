@@ -700,3 +700,46 @@ test('tokenizer state: only ENOENT on .git retires a view; an unparsable .git fi
     assert.equal(views(), 0, 'ENOENT retires the view');
   } finally { closeDb(db); }
 });
+
+// ---- 0.36.0: a view is marked re-tokenized only when every content row it references is on the current tokenizer ----
+
+test('tokenizer rows: a file added during a re-tokenizing pass does not reuse an old-tokenizer content row from a view not yet rebuilt', { skip }, async () => {
+  const a = makeRepo('tr-a', { 'a.txt': 'alpha words only\n' });
+  const b = makeRepo('tr-b', { 'b.txt': 'plain words here\n' });
+  mkdirSync(join(root, 'tr-db'), { recursive: true });
+  const db = openCodeDb({ path: join(root, 'tr-db', 'code.db') });
+  const hits = () => count(db, 'SELECT count(*) AS n FROM content_fts WHERE content_fts MATCH ?', 'plain');
+  try {
+    const ra = await reindexView(db, a, { parser: fakeParser });
+    const rb = await reindexView(db, b, { parser: fakeParser });
+    staleAll(db);
+    const del = db.prepare('DELETE FROM content_fts WHERE rowid = ?'); del.setReadBigInts(true);
+    for (const r of db.prepare('SELECT content_id FROM content').all()) del.run(r.content_id); // what an older tokenizer left: no current token forms
+    assert.equal(hits(), 0);
+    put(a, 'copy.txt', 'plain words here\n'); // same text as b.txt: the same content row, still owned by B, which is not rebuilt yet
+    git(a, 'add', '-A'); git(a, 'commit', '-q', '-m', 'copy');
+    const r = await reindexView(db, a, { parser: fakeParser });
+    assert.equal(r.added, 1);
+    assert.equal(viewTokenizerStale(db, ra.viewId), false, 'A is marked current');
+    assert.equal(viewTokenizerStale(db, rb.viewId), true, 'B is still waiting');
+    assert.equal(hits(), 1, 'the row A now references was rebuilt by the A pass, not trusted from the old tokenizer');
+  } finally { closeDb(db); }
+});
+
+test('tokenizer rows: a changed file the re-tokenizing pass cannot write leaves the view, so the old row it pointed at is not trusted', { skip }, async () => {
+  const files = {};
+  for (let i = 0; i < 104; i++) files[`f${String(i).padStart(3, '0')}.txt`] = `line one of file ${i}\n`;
+  const repo = makeRepo('tr-changed', files);
+  mkdirSync(join(root, 'tr-changed-db'), { recursive: true });
+  const db = openCodeDb({ path: join(root, 'tr-changed-db', 'code.db') });
+  try {
+    const r1 = await reindexView(db, repo, { parser: fakeParser });
+    staleAll(db);
+    const target = 'f103.txt';
+    put(repo, target, 'edited before the pass\n'); // a changed file (new oid), not an unchanged retok file
+    const r2 = await reindexView(db, repo, { parser: fakeParser, onProgress: ({ done }) => { if (done === 100) writeFileSync(join(repo, target), 'edited again under the pass, longer now\n'); } });
+    assert.equal(r2.retokDropped, 1, 'the file the pass could not write is dropped from the view');
+    assert.equal(count(db, 'SELECT count(*) AS n FROM view_file WHERE view_id = ? AND path = ?', r1.viewId, target), 0);
+    assert.equal(viewTokenizerStale(db, r1.viewId), false);
+  } finally { closeDb(db); }
+});
