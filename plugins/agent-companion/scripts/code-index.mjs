@@ -2,6 +2,7 @@
 // code-index.mjs: the cross-project code index CLI (ADR 0011, plan 1.6). Library: scripts/lib/code-index/*.
 //
 //   search "<q>" [--kind K] [--scope S] [--lang L] [--path P] [--budget N] [--limit N] [--cursor C] [--json]
+//   search "<q>" --kind transcript [--session ID|PREFIX] [--since 36h|ISO] [--cwd PATH]     stats --json (transcript store probe)
 //   outline <file> [--symbol NAME] [--json]
 //   grep <grep args> --orig <base64 of the original command>   (rewrite target; any doubt execs the original)
 //   status | plan [--json] | build [--background] [--root P]... | catchup [--cwd P] | sweep [--landed BRANCH] | gc
@@ -20,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { opt, appendLog, claudeDir } from '../hooks/lib/context.mjs';
 import { isMain } from './lib/is-main.mjs';
 import { parseSince, readLogRows, nearestRank } from './lib/stats-helpers.mjs';
-import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, getMeta, withWriteLock, lockHolder, viewTokenizerStale, settleTokenizerMark, LockBusyError } from './lib/code-index/db.mjs';
+import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, transcriptsDbPath, openTranscriptsDb, getMeta, withWriteLock, lockHolder, viewTokenizerStale, settleTokenizerMark, LockBusyError } from './lib/code-index/db.mjs';
 import { openSearchDb, search, formatSearch, outline, formatOutline } from './lib/code-index/search.mjs';
 import { reindexPaths, checkAnchors, gcOrphanContent } from './lib/code-index/indexer.mjs';
 import { sweepViews, removeLegacyCodeGraph } from './lib/code-index/sweep.mjs';
@@ -172,13 +173,16 @@ export async function freshen(cwd, { force = false, cap = INLINE_CAP } = {}) {
 // ---------- query commands ----------
 async function cmdSearch({ flags, pos }) {
   const t0 = Date.now();
-  const cwd = flags.cwd || process.cwd();
+  // For --kind transcript, --cwd is a filter on the session's working directory, not the place the search runs from.
+  const trKind = flags.kind === 'transcript';
+  const cwd = (!trKind && flags.cwd) || process.cwd();
   if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('index: none\nerror: code index not built (run: code-index.mjs build); use grep instead\nhas_more: no'); return 0; }
   const fr = await freshen(cwd);
   const db = openSearchDb({});
   try {
     const budget = Number(flags.budget) > 0 ? Number(flags.budget) : Number(opt('code_index_budget_tokens', 1500)) || 1500;
-    const result = search(db, pos.join(' '), { kind: flags.kind, scope: flags.scope, cwd, lang: flags.lang, path: flags.path, limit: flags.limit, cursor: flags.cursor, currentHead: (v) => readHead(v.path) });
+    const trFiltered = trKind && !!(flags.session || flags.since || flags.cwd);
+    const result = search(db, pos.join(' '), { kind: flags.kind, scope: flags.scope || (trFiltered ? 'all' : undefined), cwd, session: trKind ? flags.session : undefined, since: trKind ? flags.since : undefined, cwdPrefix: trKind ? flags.cwd : undefined, lang: flags.lang, path: flags.path, limit: flags.limit, cursor: flags.cursor, currentHead: (v) => readHead(v.path) });
     if (fr.partial && result.header) result.header = result.header.replace(/ (fresh|stale\(.*\))$/, ' partial');
     if (flags.json) out(JSON.stringify(result));
     else out(formatSearch(result, { budgetTokens: budget }).text);
@@ -476,7 +480,28 @@ function cmdPlan({ flags }) {
   return 0;
 }
 
+/** stats --json: a cheap probe of the transcript store for other tools. Reads counts and metadata from transcripts.db only; never opens a transcript file. */
+function cmdStatsProbe() {
+  if (opt('transcript_store', false) !== true) { out(JSON.stringify({ enabled: false })); return 0; }
+  const r = { enabled: true, sessions: 0, rows: 0, oldest: null, newest: null, sizeBytes: 0, lastIndexedAt: null };
+  const iso = (n) => (n == null ? null : new Date(Number(n)).toISOString());
+  try {
+    for (const suffix of ['', '-wal']) { try { r.sizeBytes += statSync(transcriptsDbPath() + suffix).size; } catch { /* absent */ } }
+    if (sqliteAvailable() && existsSync(transcriptsDbPath())) {
+      const db = openTranscriptsDb({ readOnly: true });
+      try {
+        r.rows = Number(db.prepare('SELECT COUNT(*) AS n FROM entry').get().n);
+        const s = db.prepare('SELECT COUNT(*) AS n, MIN(started_at) AS lo, MAX(COALESCE(ended_at, started_at)) AS hi, MAX(source_mtime) AS idx FROM session').get();
+        r.sessions = Number(s.n); r.oldest = iso(s.lo); r.newest = iso(s.hi); r.lastIndexedAt = iso(s.idx);
+      } finally { closeDb(db); }
+    }
+  } catch (e) { r.error = String(e?.message || e).slice(0, 80); }
+  out(JSON.stringify(r));
+  return 0;
+}
+
 function cmdStats({ flags }) {
+  if (flags.json) return cmdStatsProbe();
   const since = flags.since ? parseSince(flags.since) : null;
   if (flags.since && since === null) { out('stats: --since takes a window like 7d'); return 1; }
   const rows = readLogRows('code-index.jsonl', since ? Date.now() - since : 0);
