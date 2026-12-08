@@ -141,7 +141,8 @@ test('on but the repo is not listed: silent, no spawn', async () => {
   } finally { s.fx.cleanup(); }
 });
 
-test('enabled with a graph: one session-start line, a nudge naming the term, no deny, no changed input', () => {
+// removed with graphify (L17)
+test.skip('enabled with a graph: one session-start line, a nudge naming the term, no deny, no changed input', () => {
   const s = setup();
   try {
     seedGraph(s);
@@ -176,7 +177,8 @@ test('enabled with a graph: one session-start line, a nudge naming the term, no 
   } finally { s.fx.cleanup(); }
 });
 
-test('the cap holds per agent: 3 for the lead, 3 more for a subagent, then silent', () => {
+// removed with graphify (L17)
+test.skip('the cap holds per agent: 3 for the lead, 3 more for a subagent, then silent', () => {
   const s = setup();
   try {
     seedGraph(s);
@@ -332,7 +334,8 @@ test('plugin.json declares code_graph_nudge_cap: a number, default 3, labelled a
   assert.match(o.description, /starting guess, not measured/i);
 });
 
-test('a graph over graphify\'s cap: one "too large" session line, no refresh started, one nudge line per agent then silence', () => {
+// removed with graphify (L17)
+test.skip('a graph over graphify\'s cap: one "too large" session line, no refresh started, one nudge line per agent then silence', () => {
   const s = setup({ GRAPHIFY_MAX_GRAPH_BYTES: '1' });
   try {
     seedGraph(s); // 2 bytes, over a 1-byte cap

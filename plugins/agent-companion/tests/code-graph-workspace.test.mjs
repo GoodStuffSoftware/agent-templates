@@ -166,7 +166,8 @@ test('workspace: the resolution is cached per folder, refreshed after the TTL, a
   } finally { s.fx.cleanup(); }
 });
 
-test('workspace nudge: a search with no target names every matching repo with its own --repo query command', () => {
+// removed with graphify (L17)
+test.skip('workspace nudge: a search with no target names every matching repo with its own --repo query command', () => {
   const s = setup();
   try {
     seedGraph(s, s.core); seedGraph(s, s.tools);
@@ -178,7 +179,8 @@ test('workspace nudge: a search with no target names every matching repo with it
   } finally { s.fx.cleanup(); }
 });
 
-test('workspace nudge: one matching repo at depth 2 is named, and a search inside it points at that repo only', () => {
+// removed with graphify (L17)
+test.skip('workspace nudge: one matching repo at depth 2 is named, and a search inside it points at that repo only', () => {
   const s = setup({ CLAUDE_PLUGIN_OPTION_CODE_GRAPH_PROJECTS: 'trialapp-core' });
   try {
     seedGraph(s, s.core);
@@ -188,7 +190,8 @@ test('workspace nudge: one matching repo at depth 2 is named, and a search insid
   } finally { s.fx.cleanup(); }
 });
 
-test('workspace nudge: a Grep, Glob, Read or Bash search targeting one child repo points at that repo\'s graph only', () => {
+// removed with graphify (L17)
+test.skip('workspace nudge: a Grep, Glob, Read or Bash search targeting one child repo points at that repo\'s graph only', () => {
   const s = setup();
   try {
     seedGraph(s, s.core); seedGraph(s, s.tools);
@@ -206,7 +209,8 @@ test('workspace nudge: a Grep, Glob, Read or Bash search targeting one child rep
   } finally { s.fx.cleanup(); }
 });
 
-test('workspace nudge: the cap and per-agent counting still hold, and a subagent has its own count', () => {
+// removed with graphify (L17)
+test.skip('workspace nudge: the cap and per-agent counting still hold, and a subagent has its own count', () => {
   const s = setup({ CLAUDE_PLUGIN_OPTION_CODE_GRAPH_NUDGE_CAP: '2' });
   try {
     seedGraph(s, s.core); seedGraph(s, s.tools);
@@ -216,7 +220,8 @@ test('workspace nudge: the cap and per-agent counting still hold, and a subagent
   } finally { s.fx.cleanup(); }
 });
 
-test('workspace nudge: an over-cap graph gets the "too large" line, never a query hint; the other repo still gets one', () => {
+// removed with graphify (L17)
+test.skip('workspace nudge: an over-cap graph gets the "too large" line, never a query hint; the other repo still gets one', () => {
   const s = setup({ GRAPHIFY_MAX_GRAPH_BYTES: '10' });
   try {
     seedGraph(s, s.core, 50); // over the 10-byte cap
