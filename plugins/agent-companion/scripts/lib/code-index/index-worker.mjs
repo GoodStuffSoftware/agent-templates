@@ -72,9 +72,9 @@ function log(line) {
 export async function loadParser() {
   try {
     const mod = await import('./parse.mjs');
-    const make = mod.createParser || mod.makeParser || mod.default;
-    const p = typeof make === 'function' ? await make() : (make || mod);
-    return p && typeof p.parse === 'function' ? p : null;
+    if (typeof mod.parseFile !== 'function') return null;
+    // L6 contract: parseFile(text, {language, path}) -> Promise<{ language, parse, parser, symbols, refs, idents }>, never throws.
+    return { name: 'parse.mjs', parse: ({ path, text, lang }) => mod.parseFile(text, { language: lang, path }) };
   } catch { return null; }
 }
 

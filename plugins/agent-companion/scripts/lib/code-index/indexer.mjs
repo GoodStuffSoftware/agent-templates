@@ -54,7 +54,7 @@ const num = (v, d) => (Number.isFinite(Number(v)) ? Math.trunc(Number(v)) : d);
 export function normalizeParse(res, { lang, parserName }) {
   const out = { lang: lang || null, parse: 'idents-only', parser: parserName || null, symbols: [], xrefs: [] };
   if (!res || typeof res !== 'object') return out;
-  out.lang = res.lang || out.lang;
+  out.lang = res.lang || res.language || out.lang;
   out.parser = res.parser || out.parser;
   const syms = Array.isArray(res.symbols) ? res.symbols : (Array.isArray(res.outline) ? res.outline : []);
   syms.forEach((s, i) => {
