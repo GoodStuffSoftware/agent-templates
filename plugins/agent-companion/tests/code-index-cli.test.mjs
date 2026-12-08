@@ -388,3 +388,24 @@ T('ingest: --session and --backfill ingest transcripts from the claude dir, re-r
   assert.match(cli(['search', 'quokkaflux', '--kind', 'transcript', '--scope', 'all'], { env: env2 }).stdout, /no matches/, 'purged');
   assert.equal(cli(['purge'], { env: env2 }).status, 1);
 });
+
+T('grep with the write lock held by a live pid falls back to the real grep at once (no 3 s lock wait)', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = join(state, 'state', 'code-index');
+  const db = new DatabaseSync(join(dir, 'code.db'));
+  db.exec('UPDATE view SET swept_at = 0');
+  db.close();
+  const lock = join(dir, 'lock.json');
+  writeFileSync(lock, JSON.stringify({ pid: process.pid, at: Date.now(), kind: 'build' }));
+  try {
+    const cmd = 'grep -rnw fetchUserRecord src';
+    const real = realGrep(cmd);
+    const t0 = Date.now();
+    const mine = cli(['grep', '-rnw', 'fetchUserRecord', 'src', '--orig', b64(cmd)], { raw: true });
+    const ms = Date.now() - t0;
+    assert.equal(mine.stdout.toString('latin1'), real.stdout.toString('latin1'));
+    assert.equal(mine.status, real.status);
+    assert.ok(ms < 2000, `grep took ${ms} ms while the lock was held`);
+    assert.match(readFileSync(join(state, 'telemetry', 'code-index.jsonl'), 'utf8'), /index partial/);
+  } finally { rmSync(lock, { force: true }); }
+});

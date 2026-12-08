@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { opt, appendLog, claudeDir } from '../hooks/lib/context.mjs';
 import { isMain } from './lib/is-main.mjs';
 import { parseSince, readLogRows, nearestRank } from './lib/stats-helpers.mjs';
-import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, getMeta, withWriteLock, TOKENIZER_VERSION } from './lib/code-index/db.mjs';
+import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, getMeta, withWriteLock, lockHolder, TOKENIZER_VERSION } from './lib/code-index/db.mjs';
 import { openSearchDb, search, formatSearch, outline, formatOutline } from './lib/code-index/search.mjs';
 import { reindexPaths, reindexView, checkAnchors, gcOrphanContent } from './lib/code-index/indexer.mjs';
 import { sweepViews } from './lib/code-index/sweep.mjs';
@@ -132,6 +132,9 @@ export async function freshen(cwd, { force = false, cap = INLINE_CAP } = {}) {
     const due = force || !view.swept_at || Date.now() - view.swept_at >= SWEEP_MIN_MS;
     const dirtyPending = existsSync(dirtyFile(view));
     if (!dirtyPending && !moved && !due) return res;
+    // A background build holds the write lock for minutes: do not wait for it (the 3 s lock wait would hit every grep);
+    // report partial at once so the caller runs the real command. Dirty paths stay queued for the next freshen.
+    if (!force) { const h = lockHolder(); if (h && h.pid !== process.pid) { res.partial = true; res.why = 'index writer busy'; return res; } }
     closeDb(ro); ro = null;
     const taken = dirtyPending ? takeDirty(view) : { paths: [], done() {} };
     const dirty = taken.paths;
