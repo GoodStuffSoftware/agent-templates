@@ -356,6 +356,31 @@ test('transcript: identifier-split words find camel-cased text', { skip }, () =>
   } finally { fx.cleanup(); }
 });
 
+test('transcript: a v1 (pre-redaction) transcripts store is never searched read-only; code search still works', { skip }, async () => {
+  const fx = makeFixture();
+  try {
+    const s = seed(fx);
+    const { DatabaseSync } = await import('node:sqlite');
+    const raw = new DatabaseSync(join(fx.stateDir, 'state', 'code-index', 'transcripts.db'));
+    raw.exec("UPDATE meta SET value='1' WHERE key='schema'; ALTER TABLE session DROP COLUMN source_head"); // the rows are still there: a store written before redaction
+    assert.ok(raw.prepare('SELECT COUNT(*) n FROM entry').get().n > 0);
+    raw.close();
+    const db = openSearchDb(); // read-only, asks for transcripts
+    try {
+      assert.ok(!db.prepare('PRAGMA database_list').all().some((r) => r.name === 'tr'), 'the v1 transcripts store is not attached');
+      const t = search(db, 'retry backoff', { kind: 'transcript', scope: 'all', cwd: s.A.dir });
+      assert.equal(t.transcriptsUnavailable, true);
+      assert.equal(t.hits.length, 0);
+      const c = search(db, 'UserService', { kind: 'def', scope: 'all', cwd: s.A.dir });
+      assert.ok(c.hits.length > 0, 'code hits still work');
+    } finally { closeDb(db); }
+    // a writer open migrates it (and empties it); the next read-only open attaches it again
+    closeDb(openCodeDb({ attachTranscripts: true }));
+    const db2 = openSearchDb();
+    try { assert.ok(db2.prepare('PRAGMA database_list').all().some((r) => r.name === 'tr')); } finally { closeDb(db2); }
+  } finally { fx.cleanup(); }
+});
+
 test('transcript: store missing -> opens without it and reports so', { skip }, () => {
   const fx = makeFixture();
   try {

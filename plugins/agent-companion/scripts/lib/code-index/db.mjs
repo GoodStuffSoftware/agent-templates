@@ -152,6 +152,13 @@ CREATE VIRTUAL TABLE entry_fts USING fts5(text, content='', contentless_delete=1
 // 0.36.0 fix round. Both migrations are the forced rebuild: they empty the derived rows, and the next index pass or ingest
 // refills them from the repos and the .jsonl files (nothing else holds the data, so nothing is lost).
 // code V2: secret-named files (.env*, *.pem, *.key, credentials*.json) are now excluded; rows built before must go.
+// What makes "the next pass refills it" true (a 0.36.0 review found it did not):
+//  - the per-view directory snapshots (meta sweep.dirs.<id>) go too. A snapshot over an EMPTY view_file looks "unchanged" to the sweep,
+//    so nothing would ever be queued for reindex and view.head would stay NULL for good;
+//  - view.swept_at is cleared, so a non-forced freshen sees the view as due;
+//  - the store tokenizer meta is set to 0 (not to the current version; migrate() leaves it alone on upgrades). That puts every view on
+//    the existing forced whole-view route (viewTokenizerStale): the sweep reports full, the sweep command and the worker run reindexView,
+//    which refills the view and marks it current again (markViewTokenized), and grep falls back to the real grep until then.
 const CODE_V2 = `
 DELETE FROM view_file;
 DELETE FROM xref;
@@ -159,7 +166,9 @@ DELETE FROM symbol;
 DELETE FROM content;
 INSERT INTO symbol_fts(symbol_fts) VALUES('delete-all');
 INSERT INTO content_fts(content_fts) VALUES('delete-all');
-UPDATE view SET head=NULL, base=NULL, synced_at=NULL;
+UPDATE view SET head=NULL, base=NULL, synced_at=NULL, swept_at=NULL;
+DELETE FROM meta WHERE key LIKE 'sweep.dirs.%' OR key LIKE 'tokenizer.view.%';
+INSERT INTO meta(key, value) VALUES('tokenizer', '0') ON CONFLICT(key) DO UPDATE SET value=excluded.value;
 `;
 // transcripts V2: stored text is now redacted (rows built before hold raw text and an FTS index of it), and sessions carry a
 // head hash for the replaced-file check. The FTS table is contentless: drop and recreate it.
@@ -192,9 +201,43 @@ function schemaVersionOf(db) {
   return r ? Number(r.value) || 0 : 0;
 }
 
-function migrate(db, migrations, target) {
+/** Schema version of an ATTACHed store (0 when it has no meta table). */
+function attachedSchemaVersion(db, schema) {
+  try { const r = db.prepare(`SELECT value FROM ${schema}.meta WHERE key='schema'`).get(); return r ? Number(r.value) || 0 : 0; } catch { return 0; }
+}
+
+/**
+ * Run the schema migrations up to `target`. `lockFile` (code.db only) is the single-writer lock.json: an upgrade step (schema >= 1) EMPTIES
+ * derived rows, which would pull content_id and view_file rows out from under a worker that is mid-batch, so it runs holding that lock
+ * (waits LOCK_WAIT_MS, then LockBusyError). A process that already holds the lock (the index worker takes it before it opens the db) just
+ * proceeds: taking it again would deadlock against itself. Creating a fresh store (schema 0) needs no lock. The transcripts store passes no
+ * lockFile on purpose: its writers (ingest) are not under that lock and write in short SQLite transactions, which BEGIN IMMEDIATE below
+ * already orders against the migration; waiting on a build's multi-minute lock would only make ingest fail.
+ */
+function migrate(db, migrations, target, lockFile = '') {
+  const start = schemaVersionOf(db);
+  if (start > target) throw new Error(`code-index store schema ${start} is newer than this plugin (${target})`);
+  if (start >= target) return start;
+  if (lockFile && start >= 1) return withMigrationLock(lockFile, () => migrateSteps(db, migrations, target));
+  return migrateSteps(db, migrations, target);
+}
+
+function withMigrationLock(path, fn) {
+  const held = parseLock(readLockRaw(path) || '');
+  if (held && held.pid === process.pid) return fn(); // this process is the holder already
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let wait = 10;
+  while (!takeLock({ kind: 'migrate' }, path)) {
+    if (Date.now() >= deadline) throw new LockBusyError(path);
+    sleepSync(wait);
+    wait = Math.min(100, wait * 2);
+  }
+  try { return fn(); } finally { dropLock(path); }
+}
+
+function migrateSteps(db, migrations, target) {
   let v = schemaVersionOf(db);
-  if (v > target) throw new Error(`code-index store schema ${v} is newer than this plugin (${target})`);
+  let created = false; // this call is building the store from nothing
   while (v < target) {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -204,9 +247,15 @@ function migrate(db, migrations, target) {
       const sql = migrations[v];
       if (v === 0) db.exec('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID');
       db.exec(sql);
+      // FTS5 writes (delete-all, drop, create) can leave last_insert_rowid above 2^53, after which node:sqlite throws on the next run()
+      // (see resetLastRowid). Put a small one back before the meta writes below.
+      resetLastRowid(db);
+      if (v === 0) created = true;
       v += 1;
       db.prepare("INSERT INTO meta(key, value) VALUES('schema', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(v));
-      db.prepare("INSERT INTO meta(key, value) VALUES('tokenizer', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(TOKENIZER_VERSION));
+      // A store built from nothing is current by definition, whatever its steps wrote (this stamp comes after the code V2 step's 0). An
+      // UPGRADE must not claim that: the code V2 step sets it to 0 so every view is rebuilt, and an upgraded store keeps that 0.
+      if (created) db.prepare("INSERT INTO meta(key, value) VALUES('tokenizer', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(TOKENIZER_VERSION));
       db.exec('COMMIT');
     } catch (e) {
       try { db.exec('ROLLBACK'); } catch { /* ignore */ }
@@ -242,13 +291,16 @@ export function openCodeDb(opts = {}) {
     if (readOnly) {
       if (schemaVersionOf(db) < SCHEMA_VERSION) throw new Error('code index schema too old');
     } else {
-      migrate(db, CODE_MIGRATIONS, SCHEMA_VERSION);
+      migrate(db, CODE_MIGRATIONS, SCHEMA_VERSION, path === ':memory:' ? '' : join(dirname(path), 'lock.json'));
     }
     if (opts.attachTranscripts) {
       const tpath = opts.transcriptsPath || (opts.path ? join(opts.path, '..', 'transcripts.db') : transcriptsDbPath());
       if (!readOnly) { const t = openRaw(tpath, { busyTimeoutMs }); try { migrate(t, TRANSCRIPT_MIGRATIONS, TRANSCRIPTS_SCHEMA_VERSION); } finally { t.close(); } }
       else if (!existsSync(tpath)) throw new Error('transcripts store not built');
       db.prepare('ATTACH DATABASE ? AS tr').run(tpath);
+      // A read-only handle never migrates. A transcripts store older than this plugin still holds raw (unredacted) text and an FTS index of it:
+      // treat it as absent (openSearchDb falls back to code-only) until a writer migrates it.
+      if (readOnly && attachedSchemaVersion(db, 'tr') < TRANSCRIPTS_SCHEMA_VERSION) throw new Error('transcripts schema too old');
     }
   } catch (e) {
     try { db.close(); } catch { /* ignore */ }
