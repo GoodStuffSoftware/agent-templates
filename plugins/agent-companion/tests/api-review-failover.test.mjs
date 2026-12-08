@@ -151,7 +151,7 @@ test('a pinned target that is exhausted fails over (governor and spawn guard), a
     assert.deepEqual(resolveTargets('review', CFG, 'ov').map((x) => x.name), ['ov', PRIMARY]);
     const d = decide('review', { cfg: CFG, env: ENV, path, target: 'ov' });
     assert.equal(d.decision, 'api');
-    assert.equal(d.target, undefined, 'the answer is the main org, which the runner reads as the primary');
+    assert.equal(d.target, 'primary', 'the answer names the main org (the pin started the list)');
     assert.equal(d.failover.from, 'ov');
     assert.match(d.reason, /failing over to primary: ov /);
     const brief = `TYPE: code-review\nWRITER: sonnet/high\nROLE: reviewer\nRISK: mid\nAPI: target=ov\nBranch fix/zz, diff range main..fix/zz in WORKTREE: ${t.dir}\n`;
