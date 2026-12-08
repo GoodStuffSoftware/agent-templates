@@ -2,11 +2,11 @@
 import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, unlinkSync, readdirSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { sqliteAvailable, openCodeDb, closeDb, withWriteLock, LockBusyError, touchLock, lockHolder, takeLock, breakStale, dropLock, LOCK_STALE_MS, getMeta, setMeta, viewTokenizerStale, TOKENIZER_VERSION } from '../scripts/lib/code-index/db.mjs';
+import { sqliteAvailable, openCodeDb, closeDb, withWriteLock, LockBusyError, touchLock, lockHolder, takeLock, breakStale, dropLock, LOCK_STALE_MS, getMeta, setMeta, viewTokenizerStale, tokenizerStoreStale, tokenizerSweepDelay, TOKENIZER_VERSION } from '../scripts/lib/code-index/db.mjs';
 import { sweepViews } from '../scripts/lib/code-index/sweep.mjs';
 import { discoverRepos } from '../scripts/lib/code-index/repos.mjs';
 import { reindexView, reindexPaths, reindexRoots, listedFirst, checkAnchors, gcOrphanContent } from '../scripts/lib/code-index/indexer.mjs';
@@ -571,5 +571,132 @@ test('gc: after the contentless FTS deletes, later plain run() calls on the conn
     assert.doesNotThrow(() => db.prepare("UPDATE meta SET value = value WHERE key = 'schema'").run());
     assert.doesNotThrow(() => setMeta(db, 'after_gc', '1'));
     assert.equal(getMeta(db, 'after_gc'), '1');
+  } finally { closeDb(db); }
+});
+
+// ---- 0.36.0 tokenizer state: derived store mark, convergence, backoff, transient git failures ----------------------
+
+const CLI = join(import.meta.dirname, '..', 'scripts', 'code-index.mjs');
+const staleAll = (db) => { db.prepare("DELETE FROM meta WHERE key LIKE 'tokenizer.view.%'").run(); setMeta(db, 'tokenizer', '0'); };
+
+for (const mode of ['vanished', 'landed']) {
+  test(`tokenizer state: a sweep (${mode}) that drops the last unmarked view leaves the store current`, { skip }, async () => {
+    const a = makeRepo(`ts-${mode}-a`, { 'a.js': 'function tsA() {}\n' });
+    const w = makeRepo(`ts-${mode}-w`, { 'w.js': 'function tsW() {}\n' });
+    const stateRoot = join(root, `ts-${mode}-state`);
+    const dbPath = join(stateRoot, 'state', 'code-index', 'code.db');
+    mkdirSync(join(stateRoot, 'state', 'code-index'), { recursive: true });
+    const db = openCodeDb({ path: dbPath });
+    let rw;
+    try {
+      const ra = await reindexView(db, a, { parser: fakeParser });
+      rw = await reindexView(db, w, { parser: fakeParser });
+      staleAll(db);
+      setMeta(db, `tokenizer.view.${ra.viewId}`, String(TOKENIZER_VERSION)); // A is rebuilt; W is the last unmarked view
+      db.prepare("UPDATE view SET kind = 'worktree', branch = 'feat/ts' WHERE view_id = ?").run(rw.viewId);
+      assert.equal(tokenizerStoreStale(db), true);
+    } finally { closeDb(db); }
+    if (mode === 'vanished') rmSync(w, { recursive: true, force: true });
+    const args = mode === 'landed' ? ['sweep', '--landed', 'feat/ts'] : ['sweep'];
+    const r = spawnSync(process.execPath, [CLI, ...args], { cwd: a, env: { ...process.env, AGENT_COMPANION_STATE_DIR: stateRoot, RESOURCE_QUEUE: '0' }, windowsHide: true, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const db2 = openCodeDb({ path: dbPath });
+    try {
+      assert.equal(count(db2, 'SELECT count(*) AS n FROM view WHERE view_id = ?', rw.viewId), 0, 'W is dropped');
+      assert.equal(tokenizerStoreStale(db2), false);
+      assert.equal(getMeta(db2, 'tokenizer'), String(TOKENIZER_VERSION), 'the store mark is settled by the sweep');
+    } finally { closeDb(db2); }
+  });
+}
+
+test('tokenizer state: a file the re-tokenizing pass cannot read does not block convergence, and its old token rows are dropped', { skip }, async () => {
+  const files = {};
+  for (let i = 0; i < 104; i++) files[`f${String(i).padStart(3, '0')}.txt`] = `line one of file ${i}\n`;
+  const repo = makeRepo('ts-unreadable', files);
+  mkdirSync(join(root, 'ts-unreadable-db'), { recursive: true });
+  const db = openCodeDb({ path: join(root, 'ts-unreadable-db', 'code.db') });
+  try {
+    const r1 = await reindexView(db, repo, { parser: fakeParser });
+    staleAll(db);
+    // The last file changes between the first and the second batch of the pass: the pass skips it (the path an unreadable file takes).
+    const target = 'f103.txt';
+    const oidOf = git(repo, 'rev-parse', `HEAD:${target}`);
+    const r2 = await reindexView(db, repo, { parser: fakeParser, onProgress: ({ done }) => { if (done === 100) writeFileSync(join(repo, target), 'changed under the pass, longer now\n'); } });
+    assert.equal(r2.retokDropped, 1, 'the skipped file is dropped from the view');
+    assert.equal(viewTokenizerStale(db, r1.viewId), false, 'the view is marked current');
+    assert.equal(getMeta(db, 'tokenizer'), String(TOKENIZER_VERSION), 'the store is current');
+    assert.equal(count(db, 'SELECT count(*) AS n FROM view_file WHERE view_id = ? AND path = ?', r1.viewId, target), 0);
+    assert.equal(count(db, 'SELECT count(*) AS n FROM content WHERE oid = ?', oidOf), 0, 'its old-tokenizer content and token rows are gone');
+    const sw = await sweepViews(db, { viewId: r1.viewId, mode: 'full', now: Date.now() });
+    assert.equal(!!sw.views[0].full, false, 'no further whole-view request');
+  } finally { closeDb(db); }
+});
+
+test('tokenizer state: a view whose whole-view pass keeps throwing backs off, growing to the 6 h cap, and a success clears it', { skip }, async () => {
+  const repo = makeRepo('ts-throw', { 'a.js': 'function tsT() {}\n' });
+  mkdirSync(join(root, 'ts-throw-db'), { recursive: true });
+  const db = openCodeDb({ path: join(root, 'ts-throw-db', 'code.db') });
+  const boom = { get excludes() { throw new Error('boom'); } };
+  const fullAt = async (viewId, ms) => !!(await sweepViews(db, { viewId, mode: 'full', now: Date.now() + ms })).views[0].full;
+  try {
+    const r1 = await reindexView(db, repo, { parser: fakeParser });
+    staleAll(db);
+    assert.equal(await fullAt(r1.viewId, 0), true, 'asked for before any failure');
+    await assert.rejects(() => reindexView(db, repo, boom), /boom/);
+    assert.equal(await fullAt(r1.viewId, 60_000), false, 'one failure: backing off');
+    assert.equal(await fullAt(r1.viewId, 21 * 60_000), true, 'retried after 20 minutes');
+    assert.equal(tokenizerSweepDelay(db), 20 * 60_000, 'the session-start debounce follows the view delay');
+    await assert.rejects(() => reindexView(db, repo, boom), /boom/);
+    assert.equal(await fullAt(r1.viewId, 30 * 60_000), false, 'two failures: 40 minutes');
+    for (let i = 0; i < 8; i++) await assert.rejects(() => reindexView(db, repo, boom), /boom/);
+    assert.equal(tokenizerSweepDelay(db), 6 * 3600_000, 'capped at 6 h');
+    assert.equal(await fullAt(r1.viewId, 5 * 3600_000), false);
+    assert.equal(await fullAt(r1.viewId, 7 * 3600_000), true);
+    await reindexView(db, repo, { parser: fakeParser });
+    assert.equal(viewTokenizerStale(db, r1.viewId), false);
+    assert.equal(getMeta(db, `tokenizer.fail.${r1.viewId}`), null, 'a success clears the count');
+  } finally { closeDb(db); }
+});
+
+test('tokenizer state: a failed git listing (not-a-repo) does not mark the view or freeze old token rows in as current', { skip }, async () => {
+  const repo = makeRepo('ts-notrepo', { 'a.txt': 'plain words here\n' });
+  mkdirSync(join(root, 'ts-notrepo-db'), { recursive: true });
+  const db = openCodeDb({ path: join(root, 'ts-notrepo-db', 'code.db') });
+  const hits = () => count(db, 'SELECT count(*) AS n FROM content_fts WHERE content_fts MATCH ?', 'plain');
+  try {
+    const r1 = await reindexView(db, repo, { parser: fakeParser });
+    staleAll(db);
+    const del = db.prepare('DELETE FROM content_fts WHERE rowid = ?'); del.setReadBigInts(true);
+    for (const r of db.prepare('SELECT content_id FROM view_file').all()) del.run(r.content_id); // the rows an older tokenizer wrote lack the token forms
+    const idx = join(repo, '.git', 'index');
+    const good = readFileSync(idx);
+    writeFileSync(idx, 'not an index');
+    const bad = await reindexView(db, repo, { parser: fakeParser });
+    assert.equal(bad.reason, 'excluded:not-a-repo');
+    assert.equal(viewTokenizerStale(db, r1.viewId), true, 'a transient failure does not mark the view');
+    assert.equal(getMeta(db, 'tokenizer'), '0');
+    writeFileSync(idx, good);
+    await reindexView(db, repo, { parser: fakeParser });
+    assert.equal(viewTokenizerStale(db, r1.viewId), false);
+    assert.equal(hits(), 1, 'the rows were rebuilt with the current tokenizer, not trusted from before');
+  } finally { closeDb(db); }
+});
+
+test('tokenizer state: only ENOENT on .git retires a view; an unparsable .git file keeps it', { skip }, async () => {
+  const repo = makeRepo('ts-gitfile', { 'a.js': 'function tsG() {}\n' });
+  mkdirSync(join(root, 'ts-gitfile-db'), { recursive: true });
+  const db = openCodeDb({ path: join(root, 'ts-gitfile-db', 'code.db') });
+  const views = () => count(db, 'SELECT count(*) AS n FROM view');
+  try {
+    await reindexView(db, repo, { parser: fakeParser });
+    assert.equal(views(), 1);
+    rmSync(join(repo, '.git'), { recursive: true, force: true });
+    writeFileSync(join(repo, '.git'), 'garbage, no gitdir line\n'); // lstat works, the content cannot be parsed
+    const r = await reindexView(db, repo, { parser: fakeParser });
+    assert.equal(r.reason, 'not-a-repo');
+    assert.equal(views(), 1, 'the view stays');
+    unlinkSync(join(repo, '.git')); // now .git is really gone: ENOENT
+    await reindexView(db, repo, { parser: fakeParser });
+    assert.equal(views(), 0, 'ENOENT retires the view');
   } finally { closeDb(db); }
 });
