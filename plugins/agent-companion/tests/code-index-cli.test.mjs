@@ -134,3 +134,80 @@ T('stats, plan, migrate and sweep run', () => {
   assert.match(cli(['migrate']).stdout, /code_index=on/);
   assert.match(cli(['sweep']).stdout, /sweep: 1 view\(s\)/);
 });
+
+// ---- freshen: errors fall back, dirty paths survive a failed run, a HEAD move is caught up at once ----
+
+const dirtyPath = () => join(state, 'state', 'code-index', 'dirty', `${hashId(normPath(repo))}.jsonl`);
+
+T('freshen: a store error is not swallowed (catchup says partial) and the dirty paths stay for the next run', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { existsSync, readFileSync } = await import('node:fs');
+  appendFileSync(join(repo, 'src', 'users.js'), 'export function afterStoreErrorFn() { return 1; }\n');
+  mkdirSync(join(state, 'state', 'code-index', 'dirty'), { recursive: true });
+  writeFileSync(dirtyPath(), `${JSON.stringify({ path: 'src/users.js' })}\n`);
+  const lock = new DatabaseSync(join(state, 'state', 'code-index', 'code.db'));
+  lock.exec('PRAGMA busy_timeout=0');
+  lock.exec('BEGIN IMMEDIATE'); // a second writer now fails with SQLITE_BUSY after the CLI's 300 ms
+  let locked;
+  try { locked = cli(['catchup', '--cwd', repo]); } finally { try { lock.exec('ROLLBACK'); } catch { /* none */ } lock.close(); }
+  assert.match(locked.stdout, /catchup: demo@main partial \(/, `an error must make the catchup partial, not "0 file(s) updated": ${locked.stdout}${locked.stderr}`);
+  assert.ok(existsSync(dirtyPath()), 'the dirty list is put back when the run failed');
+  assert.match(readFileSync(dirtyPath(), 'utf8'), /src\/users\.js/);
+  const again = cli(['catchup', '--cwd', repo]);
+  assert.match(again.stdout, /catchup: demo@main \d+ file\(s\) updated/, again.stdout);
+  assert.equal(existsSync(dirtyPath()), false, 'a handled list is dropped');
+  assert.match(cli(['search', 'afterStoreErrorFn', '--kind', 'def']).stdout, /afterStoreErrorFn/);
+});
+
+T('freshen: grep falls back (pass reason index partial) when the store errors', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { readFileSync } = await import('node:fs');
+  appendFileSync(join(repo, 'src', 'users.js'), 'export function grepAfterErrorFn() { return 2; }\n');
+  writeFileSync(dirtyPath(), `${JSON.stringify({ path: 'src/users.js' })}\n`);
+  const lock = new DatabaseSync(join(state, 'state', 'code-index', 'code.db'));
+  lock.exec('BEGIN IMMEDIATE');
+  const cmd = 'grep -rnw grepAfterErrorFn src';
+  let mine;
+  try { mine = cli(['grep', '-rnw', 'grepAfterErrorFn', 'src', '--orig', b64(cmd)], { raw: true }); } finally { try { lock.exec('ROLLBACK'); } catch { /* none */ } lock.close(); }
+  const real = realGrep(cmd);
+  assert.equal(mine.stdout.toString('latin1'), real.stdout.toString('latin1'), 'the original grep ran on the live files');
+  assert.match(readFileSync(join(state, 'telemetry', 'code-index.jsonl'), 'utf8'), /"action":"fallback-exec","reason":"index partial"/);
+  cli(['catchup', '--cwd', repo]);
+});
+
+T('freshen: paths a hook appends while a run is working are kept, not cleared with the handled ones (S2)', async () => {
+  const { existsSync, readFileSync, readdirSync } = await import('node:fs');
+  const prev = process.env.AGENT_COMPANION_STATE_DIR;
+  process.env.AGENT_COMPANION_STATE_DIR = state;
+  try {
+    const { takeDirty } = await import('../scripts/code-index.mjs');
+    mkdirSync(join(state, 'state', 'code-index', 'dirty'), { recursive: true });
+    writeFileSync(dirtyPath(), `${JSON.stringify({ path: 'a.js' })}\n`);
+    const view = { path: repo };
+    const taken = takeDirty(view);
+    assert.deepEqual(taken.paths, ['a.js']);
+    appendFileSync(dirtyPath(), `${JSON.stringify({ path: 'b.js' })}\n`); // the hook writes between the read and the clear
+    taken.done(true);
+    assert.ok(existsSync(dirtyPath()), 'the path written meanwhile is still on the list');
+    assert.match(readFileSync(dirtyPath(), 'utf8'), /b\.js/);
+    assert.ok(!/a\.js/.test(readFileSync(dirtyPath(), 'utf8')), 'the handled path is gone');
+    assert.deepEqual(readdirSync(join(dirtyPath(), '..')).filter((n) => n.endsWith('.work')), [], 'no work file is left behind');
+    // a failed run puts what it took back, next to what arrived meanwhile
+    const second = takeDirty(view);
+    assert.deepEqual(second.paths, ['b.js']);
+    appendFileSync(dirtyPath(), `${JSON.stringify({ path: 'c.js' })}\n`);
+    second.done(false);
+    const left = readFileSync(dirtyPath(), 'utf8');
+    assert.ok(/b\.js/.test(left) && /c\.js/.test(left), left);
+    rmSync(dirtyPath(), { force: true });
+  } finally { if (prev === undefined) delete process.env.AGENT_COMPANION_STATE_DIR; else process.env.AGENT_COMPANION_STATE_DIR = prev; }
+});
+
+T('freshen: a HEAD move inside the 60 s sweep interval is still caught up at once (S3)', () => {
+  assert.match(cli(['catchup', '--cwd', repo]).stdout, /catchup: demo@main/); // a sweep just ran: swept_at is now
+  writeFileSync(join(repo, 'src', 'probe.js'), 'export function headMoveProbeFn() { return 3; }\n');
+  gitIn(['add', '.']); gitIn(['commit', '-q', '-m', 'head moves']);
+  const s = cli(['search', 'headMoveProbeFn', '--kind', 'def']);
+  assert.match(s.stdout, /src\/probe\.js/, `the new commit is searchable at once: ${s.stdout}${s.stderr}`);
+  assert.match(s.stdout.split('\n')[0], /fresh$/);
+});

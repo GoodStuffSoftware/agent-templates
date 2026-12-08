@@ -75,7 +75,7 @@ const STALE_WORK_MS = 5 * 60 * 1000;
  * and is never cleared with the ones handled here. Work files a crashed run left (older than 5 min) are taken too.
  * Returns { paths, done(ok) }: done(true) drops what was taken, done(false) puts it back for the next run.
  */
-function takeDirty(view) {
+export function takeDirty(view) {
   const f = dirtyFile(view);
   const mine = `${f}.${process.pid}.work`;
   const works = [];
