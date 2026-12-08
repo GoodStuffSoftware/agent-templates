@@ -363,6 +363,40 @@ test('item 8: a store built by an older tokenizer is rebuilt by the next whole-v
   } finally { closeDb(db); }
 });
 
+test('upgrade pass: a view that reindexView skips (excluded, .git deleted) does not hold the store tokenizer at 0', { skip }, async () => {
+  const good = makeRepo('up-good', { 'a.js': 'function upA() {}\n' });
+  const excl = makeRepo('up-excl', { 'b.js': 'function upB() {}\n' });
+  const gone = makeRepo('up-nogit', { 'c.js': 'function upC() {}\n' });
+  mkdirSync(join(root, 'up-db'), { recursive: true });
+  const db = openCodeDb({ path: join(root, 'up-db', 'code.db') });
+  try {
+    const rg = await reindexView(db, good, { parser: fakeParser });
+    const re = await reindexView(db, excl, { parser: fakeParser });
+    const rn = await reindexView(db, gone, { parser: fakeParser });
+    // Now the upgrade state: every mark gone, the store at tokenizer 0; one repo became an engine checkout, one lost its .git.
+    db.prepare("DELETE FROM meta WHERE key LIKE 'tokenizer.view.%'").run();
+    setMeta(db, 'tokenizer', '0');
+    put(excl, 'Engine/Build/Build.version', '{}\n');
+    rmSync(join(gone, '.git'), { recursive: true, force: true });
+    const swBefore = await sweepViews(db, { mode: 'full', now: Date.now() });
+    assert.equal(swBefore.views.find((v) => v.viewId === re.viewId).full, true, 'a stale view asks for a full pass');
+    const a = await reindexView(db, good, { parser: fakeParser });
+    assert.equal(a.ok !== false, true);
+    assert.equal(getMeta(db, 'tokenizer'), '0', 'two views are still unmarked');
+    const e = await reindexView(db, excl, { parser: fakeParser });
+    assert.match(e.reason, /^excluded:/);
+    assert.equal(getMeta(db, 'tokenizer'), '0', 'the .git-less view is still unmarked');
+    const n = await reindexView(db, gone, { parser: fakeParser });
+    assert.equal(n.reason, 'not-a-repo');
+    assert.equal(count(db, 'SELECT count(*) AS n FROM view WHERE view_id = ?', rn.viewId), 0, 'the view without .git is retired');
+    assert.equal(getMeta(db, 'tokenizer'), String(TOKENIZER_VERSION), 'every remaining view is marked: the store is current');
+    assert.equal(viewTokenizerStale(db, re.viewId), false);
+    const swAfter = await sweepViews(db, { mode: 'full', now: Date.now() });
+    for (const v of swAfter.views) assert.equal(!!v.full, false, `no whole-view request for view ${v.viewId}`);
+    assert.equal(rg.ok !== false, true);
+  } finally { closeDb(db); }
+});
+
 test('N1: breaking a stale lock leaves no stray file; a lock that changed since it was read is restored, not deleted', { skip }, () => {
   const dir = join(root, 'n1'); mkdirSync(dir, { recursive: true });
   const lock = join(dir, 'lock.json');

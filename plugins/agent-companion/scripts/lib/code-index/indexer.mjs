@@ -194,7 +194,7 @@ async function prepareFile(root, f, parser, { textOnly = false } = {}) {
 
 /** Record that a view's token rows are current; once every live view that still exists on disk is, the store is current too. */
 function markViewTokenized(db, viewId) {
-  setMeta(db, `tokenizer.view.${viewId}`, String(TOKENIZER_VERSION));
+  if (viewId != null) setMeta(db, `tokenizer.view.${viewId}`, String(TOKENIZER_VERSION));
   for (const v of db.prepare("SELECT view_id, path FROM view WHERE state = 'live'").all()) {
     if (!existsSync(v.path)) continue; // a vanished view is dropped by the full sweep; it must not hold the store back
     if (Number(getMeta(db, `tokenizer.view.${v.view_id}`) || 0) < TOKENIZER_VERSION) return;
@@ -218,7 +218,14 @@ async function reindexViewLocked(db, root, opts) {
   const t0 = Date.now();
   const now = opts.now ?? Date.now();
   const info = repoInfo(root);
-  if (!info) return { ok: false, reason: 'not-a-repo' };
+  if (!info) {
+    // No git at or above the folder any more: its view is retired like a vanished one, so it cannot hold the tokenizer mark back.
+    transaction(db, () => {
+      db.prepare('DELETE FROM view WHERE path = ?').run(normPath(root));
+      markViewTokenized(db, null);
+    });
+    return { ok: false, reason: 'not-a-repo' };
+  }
   const stack = (() => { try { return detectStack(info.mainPath); } catch { return []; } })();
   const { repoId, key } = transaction(db, () => upsertRepo(db, info, stack, now));
   const userDirs = opts.userDirs || userExcludeDirs([key, basename(info.mainPath)], opts.excludes || '');
@@ -228,6 +235,9 @@ async function reindexViewLocked(db, root, opts) {
     transaction(db, () => {
       db.prepare('UPDATE repo SET excluded=1, exclude_reason=? WHERE repo_id=?').run(listing.excluded, repoId);
       db.prepare('DELETE FROM view_file WHERE view_id IN (SELECT view_id FROM view WHERE repo_id=? AND path=?)').run(repoId, normPath(info.root));
+      // Its rows are gone, so nothing stale is left: mark the view current (else it holds the store tokenizer back and every sweep asks for a full pass).
+      const vrow = db.prepare('SELECT view_id FROM view WHERE repo_id=? AND path=?').get(repoId, normPath(info.root));
+      markViewTokenized(db, vrow ? vrow.view_id : null);
     });
     return { ok: false, reason: `excluded:${listing.excluded}`, repoKey: key };
   }
