@@ -36,7 +36,7 @@ import {
 import {
   BOX, NAME_RE, loadRules, classOf, ruleOf, limitsFor, parseRam, sampleTree, claudeHome, processTable, listeningPorts, msysLinks,
 } from './lib/resource-rules.mjs';
-import { startHelper, sharedSnapshot } from './lib/win-proc.mjs';
+import { startHelper, sharedSnapshot, makeJobMeter, nativeFallbackReason } from './lib/win-proc.mjs';
 
 import { holdDenyMessage } from '../hooks/lib/release-watch-state.mjs';
 
@@ -295,12 +295,31 @@ export async function runUnderQueue({
   // Native sampler (win-proc.mjs): one `ac-proc serve` child per wrapper, started once the lease is granted and
   // before the leased command runs. `sampler.shared` is filled in below; until then (and whenever the helper is
   // dead or its snapshot is stale) the reaper's table seam falls back to a one-shot native snap, then PowerShell.
-  const sampler = { shared: null, helper: null };
+  const sampler = { shared: null, helper: null, job: null };
   const rulesNow = io.rules ?? (() => { try { return loadRules(env); } catch { return {}; } })();
-  const nativeOn = (io.platform ?? process.platform) === 'win32' && rulesNow?.cpu?.nativeSampler !== false;
-  const ledger = nativeOn && !io.ledger?.reapSeams?.table
+  const onWindows = (io.platform ?? process.platform) === 'win32';
+  const nativeOn = onWindows && rulesNow?.cpu?.nativeSampler !== false;
+  // Job Object tree (leg B): cpu.jobTree false, or no native helper, keeps the parent walk (plus remembered
+  // ancestry and msys links) of 0.36.3. jobWhy() names the reason, for the lease's sample record and for status.
+  const jobWanted = nativeOn && rulesNow?.cpu?.jobTree !== false;
+  const jobWhy = () => {
+    if (rulesNow?.cpu?.jobTree === false) return 'cpu.jobTree is false';
+    if (!nativeOn) return 'needs the native helper (cpu.nativeSampler is false)';
+    if (!sampler.helper) return `no native helper${nativeFallbackReason() ? `: ${nativeFallbackReason()}` : ''}`;
+    return sampler.job?.reason ?? (sampler.job ? 'the last job read failed' : 'not started');
+  };
+  const sampleNote = () => {
+    const tree = sampler.job?.on ? 'job tree' : `tree walk (job off: ${jobWhy()})`;
+    const why = nativeFallbackReason();
+    const smp = !nativeOn ? 'PowerShell sampler (cpu.nativeSampler is false)' : why ? `PowerShell fallback (${why})` : 'native sampler';
+    return `${tree}; ${smp}`;
+  };
+  const ledger0 = nativeOn && !io.ledger?.reapSeams?.table
     ? { ...(io.ledger ?? {}), reapSeams: { ...(io.ledger?.reapSeams ?? {}), table: () => sampler.shared?.reaperTable() ?? defaultReapTable() } }
     : (io.ledger ?? {});
+  const ledger = onWindows
+    ? { jobCpu: () => sampler.job?.read() ?? null, sampleNote, jobReap: rulesNow?.cpu?.jobReap === true, ...ledger0 }
+    : ledger0;
   const abort = { done: false, code: 0 };
   const onEarly = (code) => () => { releaseAll(); process.exit(code); };
   const early = [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]].map(([s, c]) => [s, onEarly(c)]);
@@ -335,6 +354,12 @@ export async function runUnderQueue({
   if (nativeOn && (wantsProbe || wantsReap)) {
     try { sampler.helper = (io.startHelper ?? startHelper)({ env }) ?? null; } catch { sampler.helper = null; }
     if (sampler.helper) sampler.shared = sharedSnapshot(sampler.helper, { ttlMs: io.snapTtlMs ?? 5000, ports: Boolean(request.probe?.ports?.length) });
+    // Join the lease job BEFORE the command starts: the job then holds the wrapper, and every process the command
+    // ever starts (detached, orphaned, msys exec chains) inherits it. The helper was started above, so it stays outside.
+    if (sampler.helper && jobWanted && lease.id) {
+      sampler.job = makeJobMeter(sampler.helper, { name: `Local\\ac-lease-${lease.id}`, ...(io.jobMeterOpts ?? {}) });
+      try { await sampler.job.start(); } catch { /* a failed start names its reason; the parent walk stands */ }
+    }
   }
   let child;
   try {
@@ -357,8 +382,11 @@ export async function runUnderQueue({
     if (lease.checkCleared()) return; // released from outside: the lease logs it once; no more probing or recording
     const idleRule = ruleOf(rulesNow, 'idle') ?? {};
     const own = shared ? { table: () => shared.table() ?? processTable(), msys: msysLinks, listen: () => shared.ports() ?? listeningPorts() } : {};
+    const jr = sampler.job?.read() ?? null;
+    if (jr) own.job = jr; // exact membership: sampleTree then reads no msys links (no `ps` spawn)
     const s = (io.probe ?? sampleTree)(child.pid, { prev: probePrev, minCpuPct: idleRule.minCpuPct ?? 5, ...own, ...request.probe });
-    if (!s) return; // unreadable: leave the sidecar alone, the lease reads "unknown", never "idle"
+    if (!s) return;
+    if (s.ev && typeof s.ev === 'object' && !jr && jobWanted) s.ev.job = `off (${jobWhy()})`; // unreadable: leave the sidecar alone, the lease reads "unknown", never "idle"
     probePrev = s;
     if (s.active) probeActiveAt = s.at;
     lease.recordActivity(s.at, probeActiveAt, s.ev);
@@ -371,7 +399,7 @@ export async function runUnderQueue({
   if (wantsProbe && !probeOnTrack) {
     probeTimer = setInterval(async () => {
       if (stopped || lease.released || lease.checkCleared()) return; // no snapshot for a lease nobody reads
-      if (shared) await shared.refresh();
+      if (shared) await Promise.all([shared.refresh(), sampler.job?.refresh()]);
       if (stopped || lease.released) return; // the command ended while the snapshot ran
       probeOnce();
     }, sampleMs);
@@ -386,7 +414,7 @@ export async function runUnderQueue({
     let lastProbe = -Infinity;
     const tick = async () => {
       if (stopped || lease.released || lease.checkCleared()) return; // released from outside: stop tracking, the child finishes unleased
-      if (shared) await shared.refresh(); // ONE snapshot for this tick: track() and the probe below both read it
+      if (shared) await Promise.all([shared.refresh(), sampler.job?.refresh()]); // ONE snapshot (and one job read) for this tick: track() and the probe below both read it
       if (stopped || lease.released) return;
       try { lease.track(); } catch { /* best effort */ }
       if (probeOnTrack && Date.now() - lastProbe >= sampleMs / 2) { lastProbe = Date.now(); try { probeOnce(); } catch { /* best effort */ } }
@@ -418,6 +446,7 @@ export async function runUnderQueue({
   stopped = true;
   clearTimeout(reapTimer);
   sampler.shared = null; // release's reap reads a fresh snapshot, not the last tick's
+  sampler.job = null; // the job handle lives in the helper: closing it ends it, and the job (no kill limit) just stops being watched
   sampler.helper?.close();
   clearTimeout(abort.timer);
   for (const [s, h] of handlers) process.off(s, h);
