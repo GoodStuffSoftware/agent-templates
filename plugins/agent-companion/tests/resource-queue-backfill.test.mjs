@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './isolate.mjs';
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { appendUsage } from '../scripts/lib/live-capacity.mjs';
 import { BACKFILL_MAX_PASSES } from '../scripts/ci-budget.mjs';
@@ -345,5 +345,20 @@ test('grant rows carry the new fields only when they apply', async () => {
     assert.ok(Array.isArray(r.blockedBy) && r.blockedBy.length === 1);
     assert.equal('agedHead' in r, false);
     s.lease.release(); await finish(h1, h2); await head.p; head.lease.release();
+  } finally { w.done(); }
+});
+
+test('an orphan .shadow sidecar (no ticket, older than a minute) is swept, a young one is kept', async () => {
+  const w = world();
+  try {
+    const old = join(w.dir, 'ticket-ab12.shadow');
+    const young = join(w.dir, 'ticket-ab13.shadow');
+    writeFileSync(old, String(w.t)); writeFileSync(young, String(w.t));
+    const past = new Date(Date.now() - 5 * MIN);
+    utimesSync(old, past, past);
+    const l = await w.acq({ box: 1, label: 'sweeper', cls: 'x', pid: 9100 });
+    l.release();
+    assert.equal(existsSync(old), false, 'the old orphan is swept');
+    assert.equal(existsSync(young), true, 'a young one may be in flight');
   } finally { w.done(); }
 });

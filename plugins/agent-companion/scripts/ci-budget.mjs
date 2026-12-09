@@ -1001,7 +1001,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         continue;
       }
       // Orphan sidecars (a worker tick landing after its lease was removed).
-      const pm = /^ticket-([0-9a-f]+)\.(?:paused|passed)$/.exec(name);
+      const pm = /^ticket-([0-9a-f]+)\.(?:paused|passed|shadow)$/.exec(name);
       if (pm && !ticketIds.has(pm[1])) { // a hold left behind by a ticket that is gone
         try { if (Date.now() - statSync(join(ctx.dir, name)).mtimeMs > 60_000) tryUnlink(join(ctx.dir, name)); } catch { /* gone */ }
         continue;

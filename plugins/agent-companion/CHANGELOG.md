@@ -2,14 +2,16 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
-## 0.36.2
+## 0.36.2 — 2026-12-09
 
-- **Hold limit follows the job's history.** A run lease whose job has at least 3 recorded runs is flagged OVER TIME only past 1.5 times its p90 duration (never below the class limit), and status and the session line say `limit from N runs`; long scheduled jobs no longer show a false over-time alarm.
-- **Stale measure charges the expected size.** A lease whose usage sidecar went stale is charged what its cpu history expects, not the declared size.
-- **Queue backfill follows the head's shadow time.** A short job with a run-time history may now go ahead of a waiting first-in-line request when it is expected to finish before that request could start, or when it uses only room the request will not need; this covers requests blocked on cpu or RAM, not only on box units. Requests with no history keep the old rule.
-- **Aged heads can start.** A first-in-line request that has waited 10 minutes (`admission.headAgeMinutes`) asks for a capped cpu need so it starts on fewer idle cores, and nothing goes ahead of it meanwhile.
-- **Grant rows say how they were backfilled.** `grants.jsonl` records `backfillKind`, `shadowAt`, `expDurMs`, `blockedBy` and `agedHead`, so the saving can be measured from the ledger.
-- **Ledger fields for waits.** Cleared tickets (`requester-gone`) record when they were enqueued and how long they waited, and `grants.jsonl` keeps at least 14 days of history (extra generations when the box is busy).
+- **Shorter jobs may go ahead of a waiting request.** A short job with a run history is let through when it is expected to finish before the waiting request could start, or when it fits in room that request will not need; this now covers requests held up by cpu or RAM, not only by box units, and a request with no history keeps the old rule.
+- **Waiting requests age into a start.** A request that has waited 10 minutes asks for fewer idle cores so it can start, and nothing goes ahead of it meanwhile (`admission.headAgeMinutes`; 0 turns it off).
+- **Turn the new backfill off.** Set `admission.shadowBackfill` to `false` to return to the 0.36.1 pass rule; for a full rollback also set `admission.headAgeMinutes` to 0.
+- **Hold limit follows the job's own history.** A run whose job has at least 3 recorded runs is flagged over time only past 1.5 times its usual long run (never below the class limit), and status says `limit from N runs`, so long scheduled jobs stop raising false alarms.
+- **A stale measure no longer undercharges.** A run whose usage reading went stale is charged what its history expects instead of the size it declared.
+- **Grant rows name the blocker.** Each backfilled grant records why it went ahead, which request it passed and how long it was expected to run, so the saving can be measured.
+- **14 days of grant history.** The grant history keeps at least 14 days, with extra generations when the box is busy.
+- **Wait time on ticket clears.** A ticket cleared because its requester is gone now records how long it had waited.
 
 ## 0.36.1 — 2026-12-08
 
