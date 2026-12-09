@@ -529,6 +529,17 @@ test('F4: admission.shadowBackfill false restores the earlier refusal', async ()
   } finally { w.done(); }
 });
 
+test('F4: admission.headAgeMinutes 0 restores the earlier refusal', async () => {
+  const w = world({ rules: { ...baseRules(), rules: [], admission: { headAgeMinutes: 0 } } });
+  try {
+    const { lane, h2, h3, head, head2 } = await f4Jam(w);
+    const s = want(w, { box: 1, label: 'small-job', pid: 9221 });
+    await settle(20);
+    assert.equal(s.lease, null, 'no blocked pass with aging off');
+    void lane; void h2; void h3; void head; void head2; // left held: w.done() closes the world
+  } finally { w.done(); }
+});
+
 test('aging cap: an aged head that declares 5 cores is granted at 4 free cores (a quarter of the box budget)', async () => {
   const w = world();
   try {
