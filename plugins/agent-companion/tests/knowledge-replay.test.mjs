@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { validateRecord } from '../hooks/lib/knowledge-store.mjs';
 import { builtinRecords } from '../hooks/lib/knowledge-builtins.mjs';
 import { discoverTranscripts } from '../scripts/lib/transcripts.mjs';
-import { extractEvents, expectedFires, detectMisses, replay, toolRegistered, MISS_REASONS } from '../scripts/lib/knowledge-replay.mjs';
+import { extractEvents, expectedFires, detectMisses, replay, toolRegistered, loadRegistration, MISS_REASONS } from '../scripts/lib/knowledge-replay.mjs';
 
 const FX = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'knowledge', 'replay');
 const ROOT = join(FX, 'projects');
@@ -130,6 +130,29 @@ test('toolRegistered: no matcher covers every tool, unknown registration never b
   assert.equal(toolRegistered({ 'before-tool': [/^Bash$/] }, 'before-tool', 'Edit'), false);
   assert.equal(toolRegistered({ 'before-tool': [] }, 'before-tool', 'Bash'), false);
   assert.equal(toolRegistered(null, 'before-tool', 'Bash'), true);
+});
+
+test('loadRegistration: the shipped registry (handlers.json) gives real matchers, not the dispatcher entries of hooks.json', () => {
+  const reg = loadRegistration();
+  assert.ok(reg, 'the shipped registry loads');
+  const rows = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'hooks', 'handlers.json'), 'utf8'));
+  assert.equal(reg['before-tool'].length, rows.filter((r) => r.event === 'PreToolUse').length, 'one matcher per PreToolUse handler row');
+  assert.equal(reg['after-tool'].length, rows.filter((r) => r.event === 'PostToolUse').length, 'one matcher per PostToolUse handler row');
+  assert.ok(reg['before-tool'].some((re) => re !== null && re.test('Agent')), 'the per-handler matchers are kept');
+  assert.ok(reg['before-tool'].length > 1, 'more than the single dispatcher entry of hooks.json');
+});
+
+test('loadRegistration: a file in the old hooks.json shape still reads', () => {
+  const d = mkdtempSync(join(tmpdir(), 'kr-reg-'));
+  try {
+    const f = join(d, 'hooks.json');
+    writeFileSync(f, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '^Edit$', hooks: [] }], PostToolUse: [{ hooks: [] }] } }));
+    const reg = loadRegistration(f);
+    assert.equal(toolRegistered(reg, 'before-tool', 'Edit'), true);
+    assert.equal(toolRegistered(reg, 'before-tool', 'Bash'), false);
+    assert.equal(toolRegistered(reg, 'after-tool', 'Bash'), true);
+    assert.equal(loadRegistration(join(d, 'missing.json')), null);
+  } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
 test('replay: the complete log passes the gate with zero misses', async () => {
