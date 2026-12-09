@@ -34,7 +34,7 @@ const TASK_OUTPUT = /tasks[\\/][^\s'"|;&]*\.output|\.output\b[^\n]*tasks|tasks[\
 
 // A pause of at least one second. `sleep 0.5` and `sleep 0` do not count. A variable or substitution counts (unknown).
 const PAUSE_RES = [
-  /(?:^|[;&|(\n{]\s*|\bdo\s+|\bthen\s+|\|\|\s*|&&\s*)sleep\s+(?:(\d+(?:\.\d+)?)([smhd]?)(?![\w.])|[$"'`])/gi,
+  /(?:^|[\s;&|({])sleep\s+(?:(\d+(?:\.\d+)?)([smhd]?)(?![\w.])|[$"'`])/gi,
   /\bstart-sleep\b(?!\s+-m(?:illiseconds|s)\b)/i,
   /\btimeout(?:\.exe)?\s+\/t\b/i,
   /\bping(?:\.exe)?\s+(?:-\w+\s+\S+\s+)*-n\s+\d+/i,

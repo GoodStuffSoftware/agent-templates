@@ -629,7 +629,7 @@ test('busy-loop hook: bash-tail rewrites the incident command and notes the comp
     const r = runHook('hooks/bash-tail.mjs', blPayload(INCIDENT));
     const hs = r.json.hookSpecificOutput;
     assert.match(hs.updatedInput.command, /do sleep 5; :; done$/);
-    assert.match(hs.additionalContext, /completion notice/);
+    assert.match(hs.additionalContext, /notifies you when it finishes/);
     assert.equal(decisionOf(r.json), undefined, 'no permission decision: the normal flow applies');
     const rows = readJsonl(join(fx.stateDir, 'telemetry', 'denials.jsonl'));
     assert.ok(rows.some((x) => x.guard === 'busy-loop' && x.outcome === 'rewrite'));
