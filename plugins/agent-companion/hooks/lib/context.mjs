@@ -2840,6 +2840,18 @@ export function opt(key, fallback) {
   return coerceOption(raw, fallback);
 }
 
+// opt() without the feature holdout (ADR 0010): the operator's own setting or the default, never the held-out step-down.
+// For a guard that DENIES a call (a safety brake): a held-out session must keep it, because the holdout measures advice,
+// not whether a runaway loop is stopped. 0.36.6: the wait-loop deny read `poll_guard` through opt(), so the 10% of sessions
+// held out for poll_guard (and every subagent of such a session) ran loops with no brake at all.
+export function optNoHoldout(key, fallback) {
+  let raw;
+  try {
+    raw = resolveOptionBase(key).raw;
+  } catch { raw = undefined; }
+  return coerceOption(raw, fallback);
+}
+
 // For one option key: its effective value and where that came from, plus the declared default. `value` is
 // computed against the DECLARED default (a call site may pass another fallback; that is not reported here).
 // source: 'home' | 'env' | 'settings.local.json' | 'settings.json' | 'holdout' | 'default'; `detail` names the file or variable;

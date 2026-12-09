@@ -30,13 +30,15 @@ import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from
 import { constants as osConstants } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, REENTRY_ENV, reapSettings, reapPlan, defaultReapTable,
+  acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, REENTRY_ENV, BOX_ENV, reapSettings, reapPlan, defaultReapTable,
   reserveResource, unreserveResource, holdMine, resumeMine, releaseLease,
 } from './ci-budget.mjs';
 import {
   BOX, NAME_RE, loadRules, classOf, ruleOf, limitsFor, parseRam, sampleTree, claudeHome, processTable, listeningPorts, msysLinks,
 } from './lib/resource-rules.mjs';
 import { startHelper, sharedSnapshot, makeJobMeter, nativeFallbackReason } from './lib/win-proc.mjs';
+import { collectJobsReport, formatJobs, JOB_ROWS_DEFAULT } from './lib/lease-jobs.mjs';
+import { readTree } from './lib/reaper.mjs';
 
 import { holdDenyMessage } from '../hooks/lib/release-watch-state.mjs';
 
@@ -51,6 +53,7 @@ const USAGE = [
   '       resource-queue.mjs hold [--until <time>]    pause my own queued entries (keep their place)',
   '       resource-queue.mjs resume',
   '       resource-queue.mjs status [--json] [--resource <name>] [--sample] [--strays]',
+  '       resource-queue.mjs jobs [<lease-id>] [--json] [--no-sample] [--all]    what each live lease is running: its processes with cpu and memory (read only)',
   '       resource-queue.mjs grants [--hours N] [--json]    summary of the grants log: median and p90 wait, share of wait time per limiting resource',
   '       resource-queue.mjs release <lease-id>       release one lease by hand (a hung live holder); the process is not touched',
   '       resource-queue.mjs sweep',
@@ -340,7 +343,12 @@ export async function runUnderQueue({
     lease?.release();
     return off ? 0 : 1;
   }
-  const childEnv = { ...env, ...(lease && !lease.off ? { [REENTRY_ENV]: lease.id } : {}) };
+  // The job learns its declared box (test runners and ci-local cap their own concurrency on it). The lease's own
+  // units are the box after the queue clamped it to the budget; a partly re-entered request keeps the asked size.
+  // A request with no box units (named resources only) leaves the variable alone: an inherited value stays.
+  const leased = Boolean(lease && !lease.off);
+  const boxUnits = leased && request.box > 0 ? ((req?.box === request.box && lease.units > 0) ? lease.units : request.box) : 0;
+  const childEnv = { ...env, ...(leased ? { [REENTRY_ENV]: lease.id } : {}), ...(boxUnits > 0 ? { [BOX_ENV]: String(boxUnits) } : {}) };
   let plan;
   if (bash) {
     childEnv[SHELL_COMMAND_ENV] = cmd[0];
@@ -679,6 +687,55 @@ export async function cli(argv, io = {}) {
         st.recentClears = st.recentClears.filter((c) => c.resources && only in c.resources);
       }
       out(json ? JSON.stringify(st, null, 2) : formatResourceStatus(st));
+      return 0;
+    }
+    if (cmd === 'jobs') {
+      let json = false; let noSample = false; let all = false; let id = null;
+      for (const a of rest) {
+        if (a === '--json') json = true;
+        else if (a === '--no-sample') noSample = true;
+        else if (a === '--all') all = true;
+        else if (a.startsWith('--')) throw new Error(`unknown option "${a}"`);
+        else if (id === null) id = a;
+        else throw new Error('jobs takes at most one lease id');
+      }
+      const st = resourceStatus({ env, sample: false, strays: false, sweep: false, alerts: false, ...(io.ledger ?? {}) });
+      if (!st.ok) throw new Error(`cannot read the ledger: ${st.error}`);
+      const seen = new Map();
+      for (const r of st.resources) {
+        for (const h of r.holders) {
+          if (h.kind === 'legacy' || seen.has(h.id)) continue;
+          seen.set(h.id, h);
+        }
+      }
+      const live = (h) => h.alive !== false && !h.stale;
+      let picked = [...seen.values()].filter(live);
+      if (id !== null) {
+        const hit = seen.get(id);
+        if (!hit) {
+          const ids = picked.map((h) => h.id);
+          err(`resource-queue: no lease "${id}"${ids.length ? `; live leases: ${ids.join(', ')}` : '; no live leases'}`);
+          return 2;
+        }
+        picked = [hit];
+      }
+      const leases = picked.map((h) => ({
+        id: h.id, pid: h.pid, label: h.label, project: h.project, declared: h.declared, charged: h.charged,
+        measuredCpu: h.measured?.cpu ?? null, overage: h.overage ?? undefined, bound: Boolean(h.bound), foreign: Boolean(h.foreign),
+      }));
+      const jo = io.jobs ?? {};
+      const platform = jo.platform ?? process.platform;
+      const helper = platform === 'win32' ? (jo.startHelper ?? startHelper)({ env }) : null;
+      let report;
+      try {
+        report = await collectJobsReport({
+          leases, snap: helper ? () => helper.snap() : null, jobPids: helper ? (name) => helper.jobPids(name) : null,
+          fallbackTable: jo.processTable ?? (() => processTable()), readTreeOf: (lid) => readTree(st.dir, lid),
+          noSample, platform, dir: st.dir, ...(jo.sleep ? { sleep: jo.sleep } : {}), ...(jo.now ? { now: jo.now } : {}), ...(jo.sampleMs ? { sampleMs: jo.sampleMs } : {}),
+        });
+      } finally { helper?.close(); }
+      if (!report.ok) throw new Error(report.error);
+      out(json ? JSON.stringify(report, null, 2) : formatJobs(report, { rows: all ? null : JOB_ROWS_DEFAULT }));
       return 0;
     }
     if (cmd === 'grants') {

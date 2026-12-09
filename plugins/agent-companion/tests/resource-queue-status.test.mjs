@@ -13,11 +13,11 @@ import { makeWorld, settle } from './resource-queue-world.mjs';
 
 const keys = (o) => Object.keys(o).sort();
 
-const TOP = ['dir', 'foreign', 'generatedAt', 'legacyLocks', 'machine', 'ok', 'queue', 'recentClears', 'reservations', 'resources', 'schema', 'schemaVersion', 'strays'];
-const MACHINE = ['busyCores', 'cores', 'externalCores', 'freeRamMb', 'liveCapacity', 'loaded', 'ramReserveMb', 'totalRamMb'];
+const TOP = ['alerts', 'dir', 'foreign', 'generatedAt', 'legacyLocks', 'machine', 'ok', 'queue', 'recentClears', 'reservations', 'resources', 'schema', 'schemaVersion', 'strays'];
+const MACHINE = ['busyCores', 'chargedCores', 'cores', 'externalCores', 'freeRamMb', 'liveCapacity', 'loaded', 'oursCores', 'outsideCores', 'overageCores', 'ramReserveMb', 'totalRamMb'];
 const RESOURCE = ['capacity', 'free', 'held', 'holders', 'name'];
 const HOLDER = [
-  'ageMs', 'alive', 'bound', 'boundPid', 'ceilingMs', 'charged', 'declared', 'expected', 'foreign', 'group', 'hbStale', 'heartbeatAgeMs', 'heartbeatAt', 'id', 'idleFlag', 'idleMs', 'kind', 'label', 'lastActivityAt', 'measured', 'overTime', 'pid', 'progress', 'project', 'ramMb',
+  'ageMs', 'alive', 'bound', 'boundPid', 'ceilingMs', 'charged', 'declared', 'expected', 'foreign', 'group', 'hbStale', 'heartbeatAgeMs', 'heartbeatAt', 'id', 'idleFlag', 'idleMs', 'kind', 'label', 'lastActivityAt', 'measured', 'overTime', 'overage', 'pid', 'progress', 'project', 'ramMb',
   'releaseCommand', 'repo', 'session', 'stale', 'startedAt', 'stuck', 'units', 'worktree',
 ];
 const QUEUE = [
@@ -228,4 +228,24 @@ test('status says why the head job is blocked: slots wanted vs available, and th
     assert.equal(unsampled.queue[0].blockedReason, '');
     head.release(); other.release();
   } finally { w.done(); }
+});
+
+test('status text: a machine with our jobs splits busy cores into ours and outside; overage is named, not blamed on outside load', () => {
+  const st = {
+    ok: true, dir: 'ledger', foreign: { count: 0, dirs: [] }, reservations: [], queue: [], recentClears: [], legacyLocks: [], strays: null,
+    machine: { cores: 32, totalRamMb: 65536, freeRamMb: 40000, ramReserveMb: 1000, busyCores: 31.7, externalCores: 24, loaded: true, oursCores: 15, chargedCores: 8, overageCores: 7, outsideCores: 16.7 },
+    resources: [{ name: 'box', capacity: 16, held: 8, free: 8, holders: [{
+      kind: 'run', pid: 1, units: 8, alive: true, label: 'suite-x', project: 'proj-a', worktree: 'wt', ageMs: 1000, heartbeatAgeMs: 1000, idleMs: null,
+      declared: 8, charged: 8, overage: 7, measured: { cpu: 15, ramMb: 600, n: 6, ageMs: 1000, warm: true, fresh: true }, group: '', stale: null,
+    }] }],
+  };
+  const text = formatResourceStatus(st);
+  assert.match(text, /cpu busy 31\.7 cores: ours 15 \(charged 8, overage 7\), outside ~16\.7; admission counts ~24 \(busy minus charged\), LOADED/);
+  assert.match(text, /declared 8 \/ charged 8 \/ measured 15 cpu 600 MB OVER \+7/);
+  // No overage: the clause and the admission remark drop out when the two outside figures agree.
+  st.machine = { ...st.machine, externalCores: 17, overageCores: 0, outsideCores: 17, loaded: false };
+  st.resources[0].holders[0].overage = 0;
+  const calm = formatResourceStatus(st);
+  assert.match(calm, /cpu busy 31\.7 cores: ours 15 \(charged 8\), outside ~17$/m);
+  assert.doesNotMatch(calm, /OVER \+|admission counts/);
 });

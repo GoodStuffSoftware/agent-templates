@@ -15,6 +15,8 @@ export const SURFACE_MAX_AGE_MS = 72 * 3600000;
 export const ATTENDED_ENV = 'CLAUDE_CODE_SESSION_ATTENDED';
 // A scheduled run's session record is created as the run starts; the hook runs at that start.
 export const SCHEDULED_RECORD_WINDOW_MS = 3 * 60 * 1000;
+// Only records touched this recently are read: a record created in the window was written in it (see scheduledRuns).
+export const SCHEDULED_RECORD_MTIME_SLACK_MS = 60 * 1000;
 export const DAY_OFFSET_MS = 8 * 3600000; // a checkup day runs 08:00Z to 08:00Z
 
 export const latestFile = (root) => join(root, 'state', 'usage-analysis-latest.json');
@@ -92,7 +94,7 @@ export function unattendedReason({
     if (records) {
       const sroot = sessionRecordRoot({ env });
       if (existsSync(sroot)) {
-        for (const r of scheduledRuns(sroot, nowT, SCHEDULED_RECORD_WINDOW_MS)) {
+        for (const r of scheduledRuns(sroot, nowT, SCHEDULED_RECORD_WINDOW_MS, { mtimeSlackMs: SCHEDULED_RECORD_MTIME_SLACK_MS })) {
           if (r.cwd && under(dir, r.cwd) && under(r.cwd, dir)) return 'scheduledTaskId (session record)';
         }
       }

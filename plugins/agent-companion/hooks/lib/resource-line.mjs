@@ -23,6 +23,12 @@ export const LEAD_WARN_ABOVE = 4;
 export const LEAD_SHOW_FROM = 2;
 const LEDGER_TAIL_BYTES = 256 * 1024;
 
+export const ALERT_PART_MAX = 90;
+export const ALERT_EVENT_TTL_MS = 15 * 60_000; // a reap event closes by itself after this
+export const ALERT_STALE_MS = 2 * 3600_000; // a condition alert nobody re-checked for this long is not shown
+export const ALERT_FUTURE_SLACK_MS = 60_000; // a recorded time further ahead of the clock than this is a clock step or a corrupt value (same slack as queue-alerts.mjs)
+const ALERT_RANK = { freeze: 0, 'outside-load': 1, 'long-wait': 2 };
+
 const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts');
 
 const clip = (s, n) => { const t = String(s ?? ''); return t.length > n ? `${t.slice(0, Math.max(1, n - 1))}~` : t; };
@@ -32,6 +38,62 @@ export function ageText(ms) {
   if (s < 90) return `${s}s`;
   const m = Math.round(s / 60);
   return m < 90 ? `${m}m` : `${Math.round(m / 60)}h`;
+}
+
+// Open, unexpired alerts from <ledger>/alerts-state.json (written by the queue; schema v1:
+// {v, checkedAt, streak, open: {<key>: {kind, firstAt, lastAt, count, summary}}}), most severe first
+// (freeze, outside-load, long-wait, reap events), then oldest first. One small file read; a missing,
+// empty or corrupt file gives []. Never throws.
+export function readOpenAlerts(dir, now = Date.now()) {
+  try {
+    const st = JSON.parse(readFileSync(join(dir, 'alerts-state.json'), 'utf8'));
+    return normalizeAlerts(Object.entries(st?.open && typeof st.open === 'object' ? st.open : {})
+      .filter(([, a]) => a && typeof a === 'object' && typeof a.kind === 'string' && a.kind)
+      .map(([key, a]) => ({ ...a, key })), now);
+  } catch { return []; }
+}
+
+function normalizeAlerts(list, now) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const a of list) {
+    if (!a || typeof a !== 'object') continue;
+    const key = String(a.key ?? a.kind ?? '');
+    const kind = String(a.kind ?? key.split(':')[0]);
+    if (!kind) continue;
+    const since = Number(a.since ?? a.firstAt);
+    const lastAt = Number(a.lastAt);
+    if (Number.isFinite(Number(a.expiresAt)) && Number(a.expiresAt) > 0 && Number(a.expiresAt) <= now) continue;
+    if (kind === 'reap' && Number.isFinite(since) && now - since >= ALERT_EVENT_TTL_MS) continue;
+    // A row without readable timestamps cannot be aged, so it counts as expired (a stale file must not show a permanent alert).
+    if (!Number.isFinite(since) || !Number.isFinite(lastAt) || now - lastAt >= ALERT_STALE_MS) continue;
+    // A time ahead of the clock never ages (now - lastAt stays negative), so it would pin the alert on screen. This read-only path
+    // cannot write a clamped value back as readAlertsState does, so such a row counts as expired too.
+    if (since > now + ALERT_FUTURE_SLACK_MS || lastAt > now + ALERT_FUTURE_SLACK_MS) continue;
+    out.push({ key: key || kind, kind, since: Number.isFinite(since) ? since : null, lastAt, summary: String(a.summary ?? '') });
+  }
+  const rank = (a) => ALERT_RANK[a.kind] ?? 9;
+  return out.sort((x, y) => rank(x) - rank(y) || (x.since ?? Infinity) - (y.since ?? Infinity));
+}
+
+const openAlertsOf = (status, now) => normalizeAlerts(status?.alerts, now);
+
+// "freeze 14m", "outside-load ~17", "long-wait 9m", "reap": the kind plus one figure.
+function alertItem(a, now) {
+  const m = /outside ~(\d+(?:\.\d+)?)/.exec(a.summary);
+  if (a.kind === 'outside-load' && m) return `${a.kind} ~${Math.round(Number(m[1]))}`;
+  if (a.kind !== 'reap' && a.since) return `${a.kind} ${ageText(now - a.since)}`;
+  return clip(a.kind, 16);
+}
+
+function alertPart(status, now) {
+  const al = openAlertsOf(status, now);
+  if (!al.length) return '';
+  const tailText = ' (resource-queue.mjs status)';
+  const items = al.slice(0, 2).map((a) => alertItem(a, now));
+  const more = al.length > 2 ? ` +${al.length - 2}` : '';
+  const part = `ALERT: ${items.join(', ')}${more}${tailText}`;
+  return part.length > ALERT_PART_MAX ? `${part.slice(0, ALERT_PART_MAX - 2)}~)` : part;
 }
 
 function who(h, long) {
@@ -123,6 +185,7 @@ export function hasActivity(status, now = Date.now()) {
   if ((status.queue ?? []).length) return true;
   if ((status.reservations ?? []).length) return true;
   if (recentClearsIn(status, now).length) return true;
+  if (openAlertsOf(status, now).length) return true;
   return false;
 }
 
@@ -161,6 +224,7 @@ export function renderSharedResources(status, { now = Date.now(), max = LINE_MAX
     const c = cl[0];
     parts.push(`cleared ${ageText(now - c.at)} ago: ${clip(c.rule, 14)} ${clip(c.label || c.id, 16)}${cl.length > 1 ? ` +${cl.length - 1}` : ''}`);
   }
+  const ap = alertPart(status, now);
   // A flagged live holder is kept until it exits or the 4 h ceiling; the line names the manual way out
   // (first flagged holder), and the body is clipped to leave room for it.
   if (leadsShown(leads)) parts.push(leadsPart(leads));
@@ -168,9 +232,10 @@ export function renderSharedResources(status, { now = Date.now(), max = LINE_MAX
   const flagged = (status.resources ?? []).flatMap((r) => r.holders ?? []).find((h) => h.alive !== false && isFlagged(h));
   const hint = flagged ? ` ${releaseHint(flagged)}.` : '';
   // The lead warning and the release hint are reserved first; the body is clipped to what is left.
-  const tail = `${warn}${hint}`;
-  let line = `Shared resources: ${parts.join('; ')}.`;
-  if (line.length > max - tail.length) line = `${line.slice(0, Math.max(1, max - tail.length - 2))}~.`;
+  const tail = `${warn}${hint}${ap ? ` ${ap}.` : ''}`;
+  // An alert with nothing else to show reads "Shared resources: ALERT: ...", not "Shared resources: . ALERT: ...".
+  let line = parts.length ? `Shared resources: ${parts.join('; ')}.` : 'Shared resources:';
+  if (parts.length && line.length > max - tail.length) line = `${line.slice(0, Math.max(1, max - tail.length - 2))}~.`;
   return `${line}${tail}`;
 }
 
@@ -184,13 +249,18 @@ export function resourceSignature(status, now = Date.now(), leads = 0) {
   for (const r of status.resources ?? []) for (const h of r.holders ?? []) hs.push(`${r.name}:${h.id}:${h.alive === false ? 'd' : h.stale ? 's' : 'a'}${isQuiet(h) ? 'i' : ''}${h.overTime ? 'o' : ''}${h.hbStale ? 'h' : ''}${h.stuck ? 'k' : ''}`);
   return JSON.stringify([
     hs, (status.queue ?? []).map((e) => e.id), (status.reservations ?? []).map((r) => r.id ?? r.resource),
-    recentClearsIn(status, now).map((c) => `${c.at}:${c.id}`), lb,
+    recentClearsIn(status, now).map((c) => `${c.at}:${c.id}`), lb, openAlertsOf(status, now).map((a) => a.key),
   ]);
 }
 
 async function readStatus(opts = {}) {
   const mod = await import(pathToFileURL(join(SCRIPTS, 'ci-budget.mjs')).href);
   return mod.resourceStatus(opts);
+}
+
+async function defaultLedgerDir() {
+  const mod = await import(pathToFileURL(join(SCRIPTS, 'ci-budget.mjs')).href);
+  return mod.budgetDir();
 }
 
 const safe = (s) => String(s || 'unknown').replace(/[^A-Za-z0-9._-]/g, '_');
@@ -200,9 +270,12 @@ const safe = (s) => String(s || 'unknown').replace(/[^A-Za-z0-9._-]/g, '_');
  * mode 'change': only when the signature differs from the last one this session saw.
  * Never throws; returns null on any failure.
  */
-export async function sharedResourcesNote(p, { mode = 'start', now = Date.now(), status = null, sigFile = null, leads = null } = {}) {
+export async function sharedResourcesNote(p, { mode = 'start', now = Date.now(), status = null, sigFile = null, leads = null, alerts = null, ledgerDir = null } = {}) {
   try {
-    const st = status ?? await readStatus();
+    const st0 = status ?? await readStatus();
+    // The queue's open alerts: one small file read from the ledger directory, never a spawn.
+    const al = alerts ?? (st0?.ok === false ? [] : readOpenAlerts(ledgerDir ?? await defaultLedgerDir(), now));
+    const st = al.length ? { ...st0, alerts: al } : st0;
     const nLeads = leads ?? activeLeads({ now });
     const line = renderSharedResources(st, { now, leads: nLeads });
     const sig = resourceSignature(st, now, nLeads);

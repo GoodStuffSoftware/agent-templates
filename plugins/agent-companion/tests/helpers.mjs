@@ -117,7 +117,7 @@ export function runHook(hookRelPath, payload, { env = {}, cwd, timeout = 15000, 
 // from inside a session inherits CLAUDE_CODE_SESSION_ATTENDED ("1" attended,
 // "0" under `claude -p`), which would decide the delegation guard's scope
 // for every test. A test that needs it passes it in `env`.
-export const QUEUE_ENV = ['AC_RESOURCE_LEASE', 'AC_RESOURCE_RULES', 'RESOURCE_QUEUE'];
+export const QUEUE_ENV = ['AC_RESOURCE_LEASE', 'AC_RESOURCE_BOX', 'AC_RESOURCE_RULES', 'RESOURCE_QUEUE'];
 // process.env without the live resource queue's variables, for a test that spawns a process itself.
 export const queueFreeEnv = () => { const e = { ...process.env }; for (const k of QUEUE_ENV) delete e[k]; return e; };
 

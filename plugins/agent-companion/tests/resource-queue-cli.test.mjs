@@ -39,7 +39,7 @@ function box() {
     CI_BUDGET_DIR: b.ledger, CI_LOCAL_LOCK_DIR: b.legacy, CLAUDE_CONFIG_DIR: b.cfg,
     CI_LOCAL_BUDGET_POLL_MS: '100', CI_LOCAL_BUDGET: '16',
   };
-  for (const k of ['RESOURCE_QUEUE', 'CI_LOCAL_LOCK', 'AC_RESOURCE_LEASE', 'AC_RESOURCE_RULES', 'CI_BUDGET_RESOURCES']) delete b.env[k];
+  for (const k of ['RESOURCE_QUEUE', 'CI_LOCAL_LOCK', 'AC_RESOURCE_LEASE', 'AC_RESOURCE_BOX', 'AC_RESOURCE_RULES', 'CI_BUDGET_RESOURCES']) delete b.env[k];
   if (BASH) b.env.CLAUDE_CODE_GIT_BASH_PATH = BASH;
   b.run = (args, extraEnv = {}, opts = {}) => spawnSync(NODE, [CLI, ...args], {
     encoding: 'utf8', windowsHide: true, env: { ...b.env, ...extraEnv }, timeout: 60_000, ...opts,
@@ -229,6 +229,30 @@ test('RESOURCE_QUEUE=0 and CI_LOCAL_LOCK=0 run the command at once: no lease, no
   }
 });
 
+test('run: a leased child sees its declared box in AC_RESOURCE_BOX; named-only and queue-off runs do not set it', () => {
+  const b = box();
+  const show = ['-e', 'console.log(process.env.AC_RESOURCE_BOX ?? "no-box")'];
+  try {
+    let r = b.run(['run', '--resource', 'box:3', '--', NODE, ...show]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), '3');
+    r = b.run(['run', '--resource', 'box:99', '--', NODE, ...show]); // more than the whole budget: the lease holds the clamped size
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), '16');
+    r = b.run(['run', '--resource', 'app-e2e', '--', NODE, ...show]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), 'no-box', 'a request with no box units sets nothing');
+    for (const optOut of [{ RESOURCE_QUEUE: '0' }, { CI_LOCAL_LOCK: '0' }]) {
+      r = b.run(['run', '--resource', 'box:3', '--', NODE, ...show], optOut);
+      assert.equal(r.stdout.trim(), 'no-box', `queue off: ${JSON.stringify(optOut)}`);
+    }
+    // A nested run for a size the parent already holds keeps the parent's value.
+    r = b.run(['run', '--resource', 'box:4', '--', NODE, CLI, 'run', '--resource', 'box:2', '--', NODE, ...show]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), '4');
+  } finally { b.done(); }
+});
+
 test('run: a value other than 0 in RESOURCE_QUEUE does not opt out', async () => {
   const b = box();
   const holder = await acquireResources({
@@ -273,6 +297,34 @@ test('status --json prints the schema-v1 object of the ledger; --resource filter
     assert.match(text.stdout, /app-e2e: 1\/1 held, 0 free/);
     assert.match(text.stdout, /\[cli-holder\]/);
     assert.equal(b.run(['status', '--nonsense']).status, 2);
+  } finally { holder.release(); b.done(); }
+});
+
+test('jobs: a real process lists a seeded lease (job or tree, one snapshot), an unknown id exits 2, read only', async () => {
+  const b = box();
+  const holder = await acquireResources({
+    dir: b.ledger, env: b.env, legacyDir: b.legacy, box: 2, label: 'jobs-cli-holder', heartbeat: 'off', registerExit: false, log: () => {},
+  });
+  try {
+    const r = b.run(['jobs', '--json', '--no-sample']);
+    assert.equal(r.status, 0, r.stderr);
+    const rep = JSON.parse(r.stdout);
+    assert.equal(rep.ok, true);
+    assert.equal(rep.sampleMs, null);
+    assert.equal(rep.leases.length, 1);
+    const l = rep.leases[0];
+    assert.equal(l.id, holder.id);
+    assert.equal(l.label, 'jobs-cli-holder');
+    assert.ok(l.source === 'job' || l.source === 'tree');
+    assert.ok(Array.isArray(l.members) && l.totals.count === l.members.length);
+    if (l.source === 'tree' && process.platform === 'win32') assert.match(l.reason, /^job: /, 'a tree on Windows says why the job was not used');
+    assert.match(b.run(['jobs', holder.id, '--no-sample']).stdout, new RegExp(`^lease ${holder.id} pid `));
+    const none = b.run(['jobs', 'nosuch']);
+    assert.equal(none.status, 2);
+    assert.match(none.stderr, new RegExp(`no lease "nosuch"; live leases: ${holder.id}`));
+    assert.equal(b.run(['jobs', '--nonsense']).status, 2);
+    assert.equal(b.run(['status', '--json']).status, 0);
+    assert.equal(JSON.parse(b.run(['status', '--json']).stdout).resources[0].holders.length, 1, 'jobs released nothing');
   } finally { holder.release(); b.done(); }
 });
 

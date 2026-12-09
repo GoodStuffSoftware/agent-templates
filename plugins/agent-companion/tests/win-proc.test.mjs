@@ -10,8 +10,9 @@ import { PassThrough } from 'node:stream';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawn as spawnChild } from 'node:child_process';
 import {
-  AC_PROC_SOURCE, parseRows, toProcessTable, ensureHelper, helperPath, resetHelperState, sharedSnapshot, startHelper, snapOnce, sourceHash,
+  AC_PROC_SOURCE, parseRows, toProcessTable, ensureHelper, helperPath, resetHelperState, sharedSnapshot, startHelper, snapOnce, sourceHash, jobPidsOnce,
 } from '../scripts/lib/win-proc.mjs';
 import { parseWinJson } from '../scripts/lib/reaper.mjs';
 import { processTable, listeningPorts, nativeSamplerOn } from '../scripts/lib/resource-rules.mjs';
@@ -21,7 +22,7 @@ import { runUnderQueue } from '../scripts/resource-queue.mjs';
 const WIN = process.platform === 'win32';
 const dirs = [];
 const tmp = (p) => { const d = mkdtempSync(join(tmpdir(), p)); dirs.push(d); return d; };
-test.after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
+test.after(() => { for (const d of dirs) { try { rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* a just-stopped helper exe may still be held for a moment: the temp dir is left for the OS */ } } });
 
 /** A fake Windows dir holding csc.exe, and an env that points the helper cache at a private state dir. */
 function winEnv() {
@@ -266,4 +267,90 @@ test('the serve child and the one-shot snap are spawned with windowsHide: true',
   assert.equal(one[0].o.windowsHide, true);
   assert.deepEqual(one[0].a, ['snap']);
   resetHelperState();
+});
+
+// ---------------------------------------------------------------- jobpids (0.36.7): read the members of a named job
+
+test('the helper source has the read-only jobpids verb: OpenJobObjectW with query access, handle closed, C# 5 only', () => {
+  assert.match(AC_PROC_SOURCE, /OpenJobObjectW\(int access, bool inherit, string name\)/);
+  assert.match(AC_PROC_SOURCE, /JOB_OBJECT_QUERY = 0x0004/);
+  assert.match(AC_PROC_SOURCE, /a\[0\] == "jobpids" && a\.Length == 2/);
+  assert.match(AC_PROC_SOURCE, /OpenJobObjectW\(JOB_OBJECT_QUERY, false, name\)[\s\S]*?finally \{ CloseHandle\(h\); \}/);
+  assert.doesNotMatch(AC_PROC_SOURCE, /JOB_OBJECT_TERMINATE|TerminateJobObject|SetInformationJobObject/, 'no write access to a job');
+  assert.match(AC_PROC_SOURCE, /Handle\(string\.Join\(" ", args\)\)/, 'the one-shot path passes the verb argument');
+  assert.doesNotMatch(AC_PROC_SOURCE, /\?\.|\$"/, 'C# 5: no ?. and no interpolated strings');
+});
+
+test('jobPidsOnce rejects a bad job name without spawning anything', () => {
+  resetHelperState();
+  const { env } = winEnv();
+  const exe = helperPath(env);
+  mkdirSync(join(exe, '..'), { recursive: true });
+  writeFileSync(exe, 'MZ');
+  let spawned = 0;
+  const spawn = () => { spawned += 1; return { status: 0, stdout: '{}' }; };
+  for (const bad of ['', 'two words', 'Local\\a b', 'x;rm', 'Global\\x', null, undefined, 'a'.repeat(200)]) {
+    assert.equal(jobPidsOnce(bad, { env, platform: 'win32', spawn }), null, `rejects ${JSON.stringify(bad)}`);
+  }
+  assert.equal(spawned, 0);
+  resetHelperState();
+});
+
+test('jobPidsOnce passes the name as an argument, hides the window, and parses ok, refused and unreadable replies', () => {
+  resetHelperState();
+  const { env } = winEnv();
+  const exe = helperPath(env);
+  mkdirSync(join(exe, '..'), { recursive: true });
+  writeFileSync(exe, 'MZ');
+  const calls = [];
+  const reply = (obj) => (f, a, o) => { calls.push({ a, o }); return { status: 0, stdout: JSON.stringify(obj) }; };
+  const ok = jobPidsOnce('Local\\ac-lease-abc', { env, platform: 'win32', spawn: reply({ ok: true, cpuMs: 12.5, total: 9, active: 2, pids: [10, 11] }) });
+  assert.deepEqual(ok, { ok: true, cpuMs: 12.5, total: 9, active: 2, pids: [10, 11] });
+  assert.deepEqual(calls[0].a, ['jobpids', 'Local\\ac-lease-abc']);
+  assert.equal(calls[0].o.windowsHide, true);
+  const gone = jobPidsOnce('Local\\ac-lease-abc', { env, platform: 'win32', spawn: reply({ ok: false, reason: 'OpenJobObject failed, Win32 error 2' }) });
+  assert.deepEqual(gone, { ok: false, reason: 'OpenJobObject failed, Win32 error 2' });
+  const nolist = jobPidsOnce('Local\\ac-lease-abc', { env, platform: 'win32', spawn: reply({ ok: true, cpuMs: 1, total: 1, active: 1, pids: null }) });
+  assert.equal(nolist.ok, false, 'a job whose member list cannot be read is refused, not empty');
+  assert.equal(jobPidsOnce('Local\\ac-lease-abc', { env, platform: 'win32', spawn: () => ({ status: 1, stdout: '' }) }), null, 'a failing helper: null');
+  assert.equal(jobPidsOnce('Local\\ac-lease-abc', { env, platform: 'linux', spawn: reply({}) }), null, 'not Windows: null');
+  resetHelperState();
+});
+
+test('a serve helper answers jobpids <name> through the line protocol; a bad name is refused before it is sent', async () => {
+  resetHelperState();
+  const { env } = winEnv();
+  const exe = helperPath(env);
+  mkdirSync(join(exe, '..'), { recursive: true });
+  writeFileSync(exe, 'MZ');
+  const child = new EventEmitter();
+  child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.kill = () => {}; child.pid = 3;
+  const sent = [];
+  child.stdin.on('data', (d) => { sent.push(String(d).trim()); child.stdout.write(`${JSON.stringify({ ok: true, cpuMs: 5, total: 3, active: 1, pids: [7] })}\n`); });
+  const h = startHelper({ env, platform: 'win32', ensure: () => exe, spawn: () => child });
+  assert.deepEqual(await h.jobPids('Local\\ac-lease-q1'), { ok: true, cpuMs: 5, total: 3, active: 1, pids: [7] });
+  assert.equal(await h.jobPids('bad name'), null);
+  assert.deepEqual(sent, ['jobpids Local\\ac-lease-q1']);
+  h.close();
+  resetHelperState();
+});
+
+test('live: a second helper lists the members of a job another helper made (Windows only)', { skip: !WIN }, async () => {
+  resetHelperState();
+  const env = { ...process.env, AGENT_COMPANION_STATE_DIR: tmp('wp-live-') }; // the real csc, a private cache
+  const exe = ensureHelper({ env });
+  if (!exe) { resetHelperState(); return; } // no csc here: the fallback is covered above
+  const kid = spawnChild(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+  const owner = startHelper({ env });
+  const name = `Local\\ac-test-jobpids-${process.pid}-${Date.now()}`;
+  try {
+    const made = await owner.jobCreate({ name, pid: kid.pid });
+    assert.equal(made?.ok, true, JSON.stringify(made));
+    const seen = jobPidsOnce(name, { env });
+    assert.equal(seen?.ok, true, JSON.stringify(seen));
+    assert.ok(seen.pids.includes(kid.pid), `members ${seen.pids} include the child ${kid.pid}`);
+    const missing = jobPidsOnce(`Local\\ac-test-nosuch-${process.pid}`, { env });
+    assert.equal(missing.ok, false);
+    assert.match(missing.reason, /OpenJobObject/);
+  } finally { kid.kill(); owner.close(); resetHelperState(); }
 });

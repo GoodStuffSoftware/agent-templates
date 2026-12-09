@@ -9,13 +9,13 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync as writeFileSyncTop } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import './isolate.mjs';
-import { scanCommand, rewriteCommand, gateDecision } from '../hooks/lib/resource-gate.mjs';
+import { scanCommand, classifyCommand, rewriteCommand, gateDecision } from '../hooks/lib/resource-gate.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLI = join(HERE, '..', 'scripts', 'resource-queue.mjs').replace(/\\/g, '/');
@@ -41,7 +41,9 @@ function sandbox() {
     CLAUDE_CONFIG_DIR: join(dir, '.claude'),
   };
   delete env.AC_RESOURCE_LEASE;
+  delete env.AC_RESOURCE_BOX;
   delete env.RESOURCE_QUEUE;
+  delete env.CI_LOCAL_LOCK; // the CI workflow sets CI_LOCAL_LOCK=0 (queue off); a real-queue test must not inherit it
   return { dir, env, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
@@ -227,5 +229,66 @@ test('run --shell powershell: a real PowerShell keeps the exit code of a native 
     const native = run(`& '${process.execPath.replace(/'/g, "''")}' -e "process.exit(7)"`);
     assert.equal(native.status, 7, native.stderr);
     assert.equal(run('Get-Item C:\\no-such-dir-zzz -ErrorAction Stop').status, 1);
+  } finally { sb.cleanup(); }
+});
+
+// 0.36.7: the gate adds --test-concurrency to a wrapped whole-directory node --test. Run for real through the
+// queue, on a private ledger: node accepts the flag, the value is expanded where the command runs, and the job
+// sees the box its lease declared. One tiny test file; the nested run must not think it is a test child.
+function suiteSandbox() {
+  const sb = sandbox();
+  delete sb.env.NODE_TEST_CONTEXT;
+  sb.env.CI_LOCAL_BUDGET = '16';
+  const work = join(sb.dir, 'work');
+  mkdirSync(join(work, 'suite dir'), { recursive: true });
+  writeFileSyncTop(join(work, 'suite dir', 'box.test.mjs'),
+    "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('the job sees its declared box', () => assert.equal(process.env.AC_RESOURCE_BOX, '8'));\n");
+  return { ...sb, work };
+}
+
+test('wrap fidelity: a wrapped node --test runs under its lease box, in real bash', { skip: !HAVE_BASH && 'bash unavailable' }, async () => {
+  const sb = suiteSandbox();
+  try {
+    const d = await gateDecision('node --test "suite dir/"', { cwd: sb.work, mode: 'rewrite', env: { AGENT_COMPANION_HOME_OVERRIDE: sb.dir } });
+    assert.equal(d.action, 'rewrite', JSON.stringify(d));
+    assert.match(d.command, /--test-concurrency="\$\{AC_RESOURCE_BOX:-8\}"/);
+    const r = runBash(d.command, sb.env, sb.work);
+    assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
+    assert.match(r.stdout, /pass 1/);
+    // Without the lease variable (an older queue, a lease held further up) the class box is the fallback: node takes
+    // the flag, and the test, which wants to see a box, fails on its own assert.
+    const env = { ...sb.env, RESOURCE_QUEUE: '0' }; delete env.AC_RESOURCE_BOX;
+    const plain = runBash('node --test --test-concurrency="${AC_RESOURCE_BOX:-8}" "suite dir/"', env, sb.work);
+    assert.equal(plain.status, 1);
+    assert.match(plain.stdout, /fail 1/);
+  } finally { sb.cleanup(); }
+});
+
+test('wrap fidelity: the wrapped command reaches the queue as one argument, flag included, quotes intact', { skip: !HAVE_BASH && 'bash unavailable' }, async () => {
+  const sb = sandbox();
+  try {
+    const stub = join(sb.dir, 'stub-queue.mjs');
+    writeFileSyncTop(stub, 'console.log(JSON.stringify(process.argv.slice(2)));\n');
+    const cmd = `FOO='a b' node --test "my dir/" 'it'\\''s/'`;
+    const f = classifyCommand(cmd, { cwd: sb.dir });
+    assert.deepEqual(f.heavy.map((h) => h.class), ['node-test-full']);
+    const out = rewriteCommand(cmd, f.heavy, f.flags, stub.replace(/\\/g, '/'), (cs) => cs[0], 'bash', () => 8);
+    const r = spawnSync(BASH, ['-c', out], { encoding: 'utf8', windowsHide: true, env: sb.env });
+    assert.equal(r.status, 0, r.stderr);
+    const body = JSON.parse(r.stdout.trim())[8].replace(/^\n/, '');
+    assert.equal(body, `FOO='a b' node --test --test-concurrency="\${AC_RESOURCE_BOX:-8}" "my dir/" 'it'\\''s/'`);
+  } finally { sb.cleanup(); }
+});
+
+const PS_GATE = process.platform === 'win32' && spawnSync('powershell.exe', ['-NoProfile', '-Command', 'exit 0'], { windowsHide: true }).status === 0;
+
+test('wrap fidelity: a wrapped node --test runs under its lease box, in real PowerShell', { skip: !PS_GATE && 'powershell.exe unavailable' }, async () => {
+  const sb = suiteSandbox();
+  try {
+    const d = await gateDecision('node --test "suite dir/"', { cwd: sb.work, mode: 'rewrite', shell: 'powershell', env: { AGENT_COMPANION_HOME_OVERRIDE: sb.dir } });
+    assert.equal(d.action, 'rewrite', JSON.stringify(d));
+    const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', d.command], { encoding: 'utf8', windowsHide: true, env: sb.env, cwd: sb.work, timeout: 120000 });
+    assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
+    assert.match(r.stdout, /pass 1/);
   } finally { sb.cleanup(); }
 });

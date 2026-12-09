@@ -21,8 +21,9 @@
 //     passes through without looking at what is inside it;
 //   - agent-templates' own ci-local (and a push in a repo whose pre-push is
 //     ci-local) passes through: it holds its own lease.
-// Rule of the rewrite: the whole command line goes into the queue unchanged (see
-// rewriteCommand), never one segment of it.
+// Rule of the rewrite: the whole command line goes into the queue, never one segment of it. The one edit
+// inside it: a `node --test` segment gets a --test-concurrency flag sized to the lease (withTestConcurrency).
+// Known gap: `npm test` whose script is `node --test` has no node word to put it after, so it keeps node's default.
 // The PowerShell tool goes through the same classifier (shell 'powershell': backticks and backslashes
 // blanked for the scan, `$env:RESOURCE_QUEUE = 0` opts out) and is rewritten into
 // `$env:AC_RQ_COMMAND = '<line>'; node <launcher> run --class <id> --label <id> --shell powershell`
@@ -31,7 +32,7 @@
 // Everything fails open: any error here means "not heavy".
 
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve, isAbsolute } from 'node:path';
+import { basename, dirname, join, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isCloudSession } from './context.mjs';
 import { holdDenyMessage } from './release-watch-state.mjs';
@@ -579,15 +580,67 @@ function pushClass(words, ctx) {
   if (rest.includes('--tags') && refs.length <= 1) return null; // tags only (the remote name is the one positional)
   const root = findUp(ctx, '.git', cwd);
   const base = root ? dirname(root) : cwd;
-  const candidates = [];
-  if (hooksPath) candidates.push(isAbsolute(hooksPath) ? hooksPath : resolve(base, hooksPath));
-  candidates.push(join(base, '.husky'), join(base, '.githooks'), join(base, '.git', 'hooks'));
+  const gitDir = root ? commonGitDir(ctx, root) : null;
+  // When core.hooksPath is set, git runs only that folder: no fallback to the usual hook folders.
+  let setPath = hooksPath;
+  if (!setPath && gitDir) setPath = configHooksPath(ctx, gitDir);
+  const candidates = setPath
+    ? [isAbsolute(setPath) ? setPath : resolve(base, setPath)]
+    : [join(base, '.husky'), join(base, '.githooks'), join(gitDir ?? join(base, '.git'), 'hooks')];
   const hookDir = candidates.find((d) => ctx.exists(join(d, 'pre-push')));
   if (!hookDir) return null;
+  let hookFile = join(hookDir, 'pre-push');
+  // husky v9: core.hooksPath is `.husky/_`, whose pre-push is a stub that runs `.husky/pre-push` only if it exists.
+  if (huskyShim(ctx, hookDir, hookFile)) {
+    hookFile = join(dirname(hookDir), 'pre-push');
+    if (!ctx.exists(hookFile)) return null;
+  }
   // agent-templates: the pre-push hook is ci-local, which holds its own lease.
   if (ctx.exists(join(base, 'scripts', 'ci-local.mjs'))) return 'ci-local';
-  if (lightPrePushHook(ctx, join(hookDir, 'pre-push'))) return null;
-  return 'push-gate';
+  if (lightPrePushHook(ctx, hookFile)) return null;
+  return selfLeasingPrePushHook(ctx, hookFile) ? 'push-gate:self-leasing' : 'push-gate';
+}
+
+/** True for husky v9's generated stub: a hook folder named `_`, or a body that only sources `<dir>/h`. */
+function huskyShim(ctx, hookDir, file) {
+  if (basename(hookDir) === '_') return true;
+  try {
+    const lines = String(ctx.read(file) ?? '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+    return lines.length > 0 && lines.every((l) => /^\.\s+.*\/h["']?$/.test(l));
+  } catch { return false; }
+}
+
+/** The common git dir for a `.git` entry: the folder itself, or, for a worktree's `.git` file, the dir its `gitdir:` and `commondir` name. */
+function commonGitDir(ctx, dotGit) {
+  let text = '';
+  try { text = String(ctx.read(dotGit) ?? ''); } catch { return dotGit; } // a folder cannot be read as a file
+  const m = /^gitdir:\s*(.+?)\s*$/m.exec(text);
+  if (!m) return dotGit;
+  const own = isAbsolute(m[1]) ? m[1] : resolve(dirname(dotGit), m[1]);
+  try {
+    const c = String(ctx.read(join(own, 'commondir')) ?? '').trim();
+    if (c) return isAbsolute(c) ? c : resolve(own, c);
+  } catch { /* no commondir file: the gitdir is the common dir */ }
+  return own;
+}
+
+/** `core.hooksPath` from the common git dir's config file, or null. */
+function configHooksPath(ctx, gitDir) {
+  let text;
+  try { text = String(ctx.read(join(gitDir, 'config')) ?? ''); } catch { return null; }
+  let inCore = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const sec = /^\s*\[([^\]\s]+)[^\]]*\]/.exec(raw);
+    if (sec) { inCore = sec[1].toLowerCase() === 'core'; continue; }
+    const kv = inCore && /^\s*hookspath\s*=\s*(.*?)\s*$/i.exec(raw);
+    if (kv && kv[1]) return kv[1].replace(/^"(.*)"$/, '$1');
+  }
+  return null;
+}
+
+/** True when the pre-push hook file itself calls the resource queue, so it leases each heavy step on its own. */
+export function selfLeasingPrePushHook(ctx, file) {
+  try { return /resource-queue/.test(String(ctx.read(file) ?? '').split(/\r?\n/).filter((l) => !/^\s*#/.test(l)).join('\n')); } catch { return false; }
 }
 
 /**
@@ -646,7 +699,7 @@ export function classifyWords(rawWords, ctx, depth = 0) {
     if (inner !== null) {
       const found = classifyText(inner, ctx, depth + 1);
       const heavy = found.heavy[0];
-      if (heavy) return { class: heavy.class, inner: true };
+      if (heavy) return { class: heavy.class, inner: true, ...(heavy.selfLeasing ? { selfLeasing: true } : {}) };
       return found.passed.length ? { pass: found.passed[0] } : null;
     }
   }
@@ -688,7 +741,7 @@ export function classifyWords(rawWords, ctx, depth = 0) {
     return /^emulators:(?:start|exec)$/.test(targs.find((a) => !isFlag(a)) ?? '') ? { class: 'fs-emulator' } : null;
   }
   if (tool === 'cap') return ['sync', 'build', 'run'].includes(targs[0]) ? { class: 'gradle' } : null;
-  if (tool === 'git') { const c = pushClass(words, ctx); return c === 'ci-local' ? { pass: 'ci-local' } : c ? { class: c } : null; }
+  if (tool === 'git') { const c = pushClass(words, ctx); return c === 'ci-local' ? { pass: 'ci-local' } : c === 'push-gate:self-leasing' ? { class: 'push-gate', selfLeasing: true } : c ? { class: c } : null; }
   if (tool === 'node') {
     if (targs.includes('--test')) {
       const files = positionals(targs, new Set(['--test-concurrency', '--test-name-pattern', '--test-reporter', '--import', '--require', '-r', '--test-reporter-destination']));
@@ -771,7 +824,7 @@ export function classifyText(command, ctx, depth = 0) {
     try { r = classifyWords(wordsOf(seg.text), ctx, depth); } catch { r = null; }
     if (!r) continue;
     if (r.pass) { out.passed.push(r.pass); continue; }
-    if (r.class) out.heavy.push({ class: r.class, start: seg.start, end: seg.end });
+    if (r.class) out.heavy.push({ class: r.class, start: seg.start, end: seg.end, ...(r.selfLeasing ? { selfLeasing: true } : {}) });
   }
   return out;
 }
@@ -818,6 +871,60 @@ export function wrapSegment(text, cls, launcher) {
   return `node ${shq(launcher)} run --class ${cls} --label ${cls} --shell bash -- ${shq(body)}`;
 }
 
+// Test runners that take a concurrency flag, by class id, and where it goes. Under a lease of box N a runner that
+// defaults to every core but one (`node --test`: 31 workers on a 32-core machine) would measure far above its box.
+const NODE_TEST_VALUE_FLAGS = new Set(['--import', '--require', '-r', '--test-reporter', '--test-reporter-destination', '--test-name-pattern', '--test-skip-pattern']);
+
+/** Words of `text` with their offsets and whether any quoting touched them; null when a quote is left open. */
+function rawTokens(text, ps) {
+  const out = []; let start = -1; let quote = ''; let quoted = false;
+  const esc = ps ? '`' : '\\'; // PowerShell's escape is the backtick; a backslash there is a path separator
+  const close = (i) => { if (start >= 0) out.push({ raw: text.slice(start, i), start, end: i, quoted }); start = -1; quoted = false; };
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (quote) {
+      if (c === quote) quote = '';
+      else if (quote === '"' && c === esc) i += 1;
+      continue;
+    }
+    if (/\s/.test(c)) { close(i); continue; }
+    if (start < 0) start = i;
+    if (c === "'" || c === '"') { quote = c; quoted = true; } else if (c === esc) { quoted = true; i += 1; }
+  }
+  if (quote) return null;
+  close(text.length);
+  return out;
+}
+
+/**
+ * `text` (one heavy `node --test` segment) with a concurrency flag right after `--test`, so the runner uses the box its
+ * lease declared instead of every core but one. The value is read where the command runs: the queue puts the declared
+ * box in $AC_RESOURCE_BOX, and `fallbackBox` stands in when it is not there (an older queue, or a lease held further up).
+ * Untouched (same string) when the segment sets a concurrency already, when `--test` is not a plain node option in front
+ * of the first non-option word, when anything before it is quoted or unbalanced, or when no box size is known.
+ */
+export function withTestConcurrency(text, shell = 'bash', fallbackBox = 0) {
+  const body = String(text);
+  const box = Math.trunc(Number(fallbackBox));
+  if (!(box > 0)) return body;
+  const ps = shell === 'powershell';
+  const toks = rawTokens(body, ps);
+  if (!toks) return body;
+  if (toks.some((t) => /^["']?--test-concurrency(?:=|["']?$)/.test(t.raw))) return body;
+  const n = toks.findIndex((t) => !t.quoted && baseName(t.raw) === 'node');
+  if (n < 0) return body;
+  for (let i = n + 1; i < toks.length; i += 1) {
+    const t = toks[i];
+    if (t.quoted || !isFlag(t.raw)) return body;
+    if (t.raw === '--test') {
+      const value = ps ? `$(if ($env:AC_RESOURCE_BOX) { $env:AC_RESOURCE_BOX } else { ${box} })` : `"\${AC_RESOURCE_BOX:-${box}}"`;
+      return `${body.slice(0, t.end)} --test-concurrency=${value}${body.slice(t.end)}`;
+    }
+    if (NODE_TEST_VALUE_FLAGS.has(t.raw)) i += 1;
+  }
+  return body;
+}
+
 /**
  * Rewrite a command so it runs through the queue. The WHOLE command line is wrapped,
  * unchanged, never one segment of it: a segment moved into a child shell loses every
@@ -828,10 +935,20 @@ export function wrapSegment(text, cls, launcher) {
  * lost, and the directory change still lasts past the call as it would unwrapped.
  * `heavyestOf(classes)` picks the class.
  */
-export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs) => cs[0], shell = 'bash') {
+export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs) => cs[0], shell = 'bash', boxFor = null) {
   if (!heavy.length) return command;
-  const s = String(command);
+  let s = String(command);
   const cls = heavyestOf(heavy.map((h) => h.class));
+  // A `node --test` segment gets a concurrency flag sized to the lease (see withTestConcurrency). Last segment first,
+  // so the offsets of the ones before it stay true.
+  const box = typeof boxFor === 'function' ? boxFor(cls) : 0;
+  if (box > 0) {
+    for (const h of heavy.filter((x) => x.class === 'node-test-full').sort((a, b) => b.start - a.start)) {
+      const seg = s.slice(h.start, h.end);
+      const next = withTestConcurrency(seg, shell, box);
+      if (next !== seg) s = `${s.slice(0, h.start)}${next}${s.slice(h.end)}`;
+    }
+  }
   const wrap = shell === 'powershell' ? wrapSegmentPs : wrapSegment;
   const lead = leadingCd(s, shell);
   if (lead && heavy.every((h) => h.start >= lead.cdEnd)) return `${s.slice(0, lead.rest)}${wrap(s.slice(lead.rest), cls, launcher)}`;
@@ -915,6 +1032,7 @@ function launcherFor(claudeHome, exists = existsSync) {
   return toSlash(exists(stable) ? stable : join(SCRIPTS, 'resource-queue.mjs'));
 }
 
+export const SELF_LEASE_NOTE = 'Resource gate: no push-gate lease taken, the pre-push hook leases its own steps.';
 /** The note that goes with a rewrite: at most REWRITE_NOTE_MAX characters, whatever the class list. */
 export const REWRITE_NOTE_MAX = 160;
 export function rewriteNote(weight, classes) {
@@ -967,14 +1085,19 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     const loaded = rulesInline ? { rules: rulesInline, claudeHome: rulesInline.claudeHome ?? '' } : await loadRulesSafe(env);
     if (!loaded) return none;
     const { rules } = loaded;
-    const heavy = found.heavy.filter((h) => isClass(rules, h.class));
+    let heavy = found.heavy.filter((h) => isClass(rules, h.class));
+    // A pre-push hook that leases its own steps needs no outer push-gate lease (pushGate.trustSelfLeasingHooks, default true).
+    if (rules?.pushGate?.trustSelfLeasingHooks !== false && heavy.some((h) => h.selfLeasing)) {
+      heavy = heavy.filter((h) => !h.selfLeasing);
+      if (!heavy.length) return { ...none, note: SELF_LEASE_NOTE };
+    }
     if (!heavy.length) return none;
     const classes = [...new Set(heavy.map((h) => h.class))];
     const heldText = holdDenyMessage('this heavy command', payload);
     if (heldText) return { action: 'deny', classes, command: null, text: heldText, held: true };
     const launcher = launcherFor(loaded.claudeHome, exists ?? existsSync);
     const heaviest = (cs) => cs.slice().sort((a, b) => boxOf(rules, b) - boxOf(rules, a))[0];
-    const wrapped = rewriteCommand(command, heavy, found.flags, launcher, heaviest, shell);
+    const wrapped = rewriteCommand(command, heavy, found.flags, launcher, heaviest, shell, (c) => boxOf(rules, c));
     const weight = classes.map((c) => `${c} (box ${boxOf(rules, c)})`).join(', ');
     const ra = typeof rewriteAllowed === 'function' ? rewriteAllowed(wrapped) : rewriteAllowed;
     // A caller may answer with { ok, why, chars, cap } so the denial can name the real reason.

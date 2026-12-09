@@ -23,7 +23,7 @@
 // workerWaitDecision in lib/poll-guard.mjs); `hint` is the earlier hint-only behaviour.
 
 import {
-  readStdin, opt, passthrough, deny, callerTranscriptPath, tailRecords, callerIsSubagent, appendLog, recordDenial, isReviewerSession, writeAndExit,
+  readStdin, opt, optNoHoldout, passthrough, deny, callerTranscriptPath, tailRecords, callerIsSubagent, appendLog, recordDenial, isReviewerSession, writeAndExit,
 } from './lib/context.mjs';
 import { pythonStdinGuard } from './lib/python-stdin.mjs';
 import { processGuard } from './lib/process-kill-guard.mjs';
@@ -155,15 +155,15 @@ try {
     finish(workerWaitHint(root, { denyRepeat: mode === 'deny-repeat', windowMinutes }));
   }
 
-  if (!opt('poll_guard', true) || isReviewerSession()) passthrough(); // the poll guard is lead doctrine: off in a reviewer session
-  if (!POLL_TOOLS.includes(toolName)) passthrough();
-
+  if (!POLL_TOOLS.includes(toolName) || isReviewerSession()) passthrough(); // the poll guard is lead doctrine: off in a reviewer session
   const input = p.tool_input || {};
   // 0.36.6: Monitor with a loop that re-checks (until / while / for (;;)) is a watcher: refused, with the one alternative that fits
   // what it waits on. A stream (`tail -f x | grep ...`, `... | while read`) is not a loop that re-checks and passes. Option
   // poll_guard_busy_loop: deny (the default) | warn (note only) | off. Logged in denials.jsonl under this guard, outcome deny.
-  if (toolName === 'Monitor' && typeof input.command === 'string') {
-    const bmode = busyLoopMode(opt('poll_guard_busy_loop', 'deny'));
+  // The deny reads the options WITHOUT the feature holdout (optNoHoldout): a held-out session keeps this brake (the holdout measures
+  // the advice below, not whether a runaway loop is stopped).
+  if (toolName === 'Monitor' && optNoHoldout('poll_guard', true) && typeof input.command === 'string') {
+    const bmode = busyLoopMode(optNoHoldout('poll_guard_busy_loop', 'deny'));
     const wd = bmode === 'off' ? null : waitLoopDeny(input.command, 'bash', { monitor: true });
     if (wd) {
       const reason = loopDenyReason(wd.kind, process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url)), { tool: 'Monitor' });
@@ -175,6 +175,7 @@ try {
       deny(reason);
     }
   }
+  if (!opt('poll_guard', true)) passthrough(); // the advisory hints below: the holdout steps these down
   const path = callerTranscriptPath(p);
   // Both assistant tool_use lines (launches) AND user task-notification
   // lines (their completions) are needed — hasInFlightLaunch() pairs the

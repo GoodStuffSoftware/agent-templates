@@ -11,7 +11,7 @@ import './isolate.mjs';
 import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { resourceStatus, formatResourceStatus } from '../scripts/ci-budget.mjs';
+import { resourceStatus, formatResourceStatus, ourCpu } from '../scripts/ci-budget.mjs';
 import {
   LIVE_DEFAULTS, normalizeLive, percentile, usageKeys, measureOf, sampleUse, makeUseTracker, expectedFor, effectiveBox,
   appendUsage, usageFile, useFile, readUse, PROG_DEFAULTS, procIo, sampleProgress, makeProgressTracker, stuckOf,
@@ -636,4 +636,111 @@ test('io counters missing for the tree (elevated child) while other processes ha
   // the tree's own io counters make the witness
   const withIo = sampleProgress(null, tree, [{ ...mine, ioBytes: 7 }, other], 100_000);
   assert.equal(withIo.haveIo, true);
+});
+
+// ---------------------------------------------------------------- overage (0.36.7): status only, admission unchanged
+
+test('overage: 0 below declared and while warming; above declared it is measured minus declared, and the charge stays capped', async () => {
+  const w = world({ cores: 64, budget: 16 });
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 4, label: 'overrunner', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    assert.equal(boxHolder(w, 'overrunner').overage, 0, 'nothing measured yet');
+    a.track(); pump(w, rt, a, 9, 1);
+    assert.equal(boxHolder(w, 'overrunner').overage, 0, 'still warming: not trusted');
+    pump(w, rt, a, 9, 4);
+    let h = boxHolder(w, 'overrunner');
+    assert.equal(h.measured.cpu, 9);
+    assert.equal(h.charged, 4, 'the charge is capped at declared');
+    assert.equal(h.overage, 5, 'measured 9 minus declared 4');
+    assert.match(formatResourceStatus(resourceStatus({ ...w.opts })), /declared 4 \/ charged 4 \/ measured 9 cpu .* OVER \+5/);
+    pump(w, rt, a, 2, 4);
+    h = boxHolder(w, 'overrunner');
+    assert.equal(h.measured.cpu, 2);
+    assert.equal(h.overage, 0, 'below declared: no overage');
+    assert.doesNotMatch(formatResourceStatus(resourceStatus({ ...w.opts })), /OVER \+/);
+    w.t += LIVE_DEFAULTS.staleMs + 1_000;
+    assert.equal(boxHolder(w, 'overrunner').overage, 0, 'a stale measure is not trusted');
+    a.release();
+  } finally { w.done(); }
+});
+
+test('overage: status splits busy cores into ours and outside; admission still counts busy minus charged (numbers unchanged)', async () => {
+  const w = world({ cores: 32, budget: 16 }); // 16 cores of headroom, as on the measured day
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 8, label: 'suite-x', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 15, 6); // the job uses 15 cores against a declared 8
+    w.busy = 31.7;
+    const st = resourceStatus({ ...w.opts, sample: true });
+    const m = st.machine;
+    assert.equal(m.busyCores, 31.7);
+    assert.equal(st.resources.find((r) => r.name === 'box').held, 8, 'charged is still capped at declared');
+    assert.equal(m.externalCores, 24, 'admission figure: busy minus charged, as before');
+    assert.equal(m.oursCores, 15);
+    assert.equal(m.chargedCores, 8);
+    assert.equal(m.overageCores, 7);
+    assert.equal(m.outsideCores, 16.7, 'busy minus what our jobs use');
+    assert.equal(boxHolder(w, 'suite-x').overage, 7);
+    const text = formatResourceStatus(st);
+    assert.match(text, /cpu busy 31\.7 cores: ours 15 \(charged 8, overage 7\), outside ~16\.7; admission counts ~24 \(busy minus charged\)/);
+    // Admission: counted outside = 24 - 16 headroom = 8, so 16 - 8 held - 8 counted = 0 free: a one-unit request still waits.
+    let b = null;
+    const pb = w.acq({ box: 1, label: 'waiter', pid: 9003 }).then((l) => { b = l; });
+    await settle(40);
+    assert.equal(b, null, 'the overrun still holds admission back, exactly as before');
+    assert.match(reasonOf(w, 'waiter'), /box:1 wanted, 0 available of 16 \(8 held, outside load ~24 cores; 8 count against the budget after 16 cores of headroom\)/);
+    a.release();
+    await settle(40);
+    await pb;
+    b?.release();
+  } finally { w.done(); }
+});
+
+test('ours: a lease nested in a measured lease is counted once (its processes are in the outer job); the charge and an unmeasured parent are unchanged', () => {
+  const ctx = { heavyCost: 3, legacyUnits: 0 };
+  const lease = (id, units, over = {}) => ({ id, kind: 'full', units, heavy: 0, ...over });
+  const measured = { warm: true, fresh: true, cpu: 7 };
+  const alone = ourCpu(ctx, { legacy: [], leases: [lease('a'.repeat(12), 6, { measure: measured }), lease('b'.repeat(12), 8)] });
+  assert.deepEqual(alone, { ours: 7 + 8, charged: 14, overage: 1 }, 'no parent link: both count, as before');
+  const nested = ourCpu(ctx, { legacy: [], leases: [lease('a'.repeat(12), 6, { measure: measured }), lease('b'.repeat(12), 8, { parent: 'a'.repeat(12) })] });
+  assert.deepEqual(nested, { ours: 7, charged: 14, overage: 1 }, 'the nested lease adds nothing to ours or the overage; admission still charges both');
+  const unmeasured = ourCpu(ctx, { legacy: [], leases: [lease('a'.repeat(12), 6), lease('b'.repeat(12), 8, { parent: 'a'.repeat(12) })] });
+  assert.deepEqual(unmeasured, { ours: 14, charged: 14, overage: 0 }, 'the parent has only its charge, so the nested lease still counts');
+  const chain = ourCpu(ctx, { legacy: [], leases: [lease('a'.repeat(12), 6, { measure: measured }), lease('b'.repeat(12), 2, { parent: 'a'.repeat(12) }), lease('c'.repeat(12), 2, { parent: 'b'.repeat(12) })] });
+  assert.equal(chain.ours, 7, 'a lease two levels down is inside the measured job too');
+  const cycle = ourCpu(ctx, { legacy: [], leases: [lease('a'.repeat(12), 2, { parent: 'b'.repeat(12) }), lease('b'.repeat(12), 2, { parent: 'a'.repeat(12) })] });
+  assert.equal(cycle.ours, 4, 'a parent cycle with no measure terminates and counts both');
+  const gone = ourCpu(ctx, { legacy: [], leases: [lease('b'.repeat(12), 8, { parent: 'c'.repeat(12) })] });
+  assert.equal(gone.ours, 8, 'a parent that is no longer held leaves the lease counted');
+});
+
+test('a lease taken under another lease records it as its parent (from AC_RESOURCE_LEASE); a bad value records nothing', async () => {
+  const w = world({ cores: 64, budget: 16 });
+  try {
+    const outer = '000000000042';
+    const a = await w.acq({ box: 2, label: 'inner', pid: WRAPPER, env: { ...w.opts.env, AC_RESOURCE_LEASE: outer } });
+    assert.equal(w.leases()[0].parent, outer);
+    a.release();
+    const b = await w.acq({ box: 2, label: 'odd', pid: WRAPPER, env: { ...w.opts.env, AC_RESOURCE_LEASE: 'not-an-id' } });
+    assert.equal('parent' in w.leases()[0], false);
+    b.release();
+  } finally { w.done(); }
+});
+
+test('overage: a lease still warming counts its charge as ours; with no lease the old one-figure line stays', async () => {
+  const w = world({ cores: 32, budget: 16 });
+  try {
+    w.busy = 5;
+    assert.match(formatResourceStatus(resourceStatus({ ...w.opts, sample: true })), /cpu busy 5 cores, outside load ~5/, 'nothing of ours runs: the whole load is outside');
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 6, label: 'warming', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    w.busy = 9;
+    const m = resourceStatus({ ...w.opts, sample: true }).machine;
+    assert.equal(m.oursCores, 6, 'unmeasured: its charge stands in');
+    assert.equal(m.overageCores, 0);
+    assert.equal(m.outsideCores, 3);
+    assert.equal(resourceStatus({ ...w.opts }).machine.outsideCores, null, 'not sampled: no outside figure');
+    a.release();
+  } finally { w.done(); }
 });

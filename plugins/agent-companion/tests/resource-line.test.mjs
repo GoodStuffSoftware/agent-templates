@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resourceStatus, reserveResource, sweepLedger } from '../scripts/ci-budget.mjs';
 import {
-  renderSharedResources, resourceSignature, sharedResourcesNote, LINE_MAX_CHARS, CLEARED_WINDOW_MS,
+  renderSharedResources, resourceSignature, sharedResourcesNote, readOpenAlerts, hasActivity, LINE_MAX_CHARS, CLEARED_WINDOW_MS,
 } from '../hooks/lib/resource-line.mjs';
 import { makeWorld, settle } from './resource-queue-world.mjs';
 import { runHook } from './helpers.mjs';
@@ -262,4 +262,129 @@ test('0.36.3: a queue entry waiting on cpu reads "for cpu (F free)", a queue wai
   const noCpu = renderSharedResources({ ...base, queue: [st.queue[2]] }, { now: 0, max: 600 });
   assert.doesNotMatch(noCpu, /busy/);
   assert.match(noCpu, /behind 1\)/);
+});
+
+// 0.36.7: the ALERT part, read from <ledger>/alerts-state.json.
+const alertDir = (body) => {
+  const d = mkdtempSync(join(tmpdir(), 'rl-alerts-'));
+  if (body !== undefined) writeFileSync(join(d, 'alerts-state.json'), typeof body === 'string' ? body : JSON.stringify(body));
+  return d;
+};
+const openRow = (kind, firstAt, summary = '') => ({ kind, firstAt, lastAt: firstAt, lastWrittenAt: firstAt, count: 1, summary });
+const held = { ok: true, resources: [{ name: 'box', capacity: 16, held: 1, holders: [{ id: 'h1', label: 'run', ageMs: 5000 }] }], queue: [], recentClears: [] };
+
+test('alerts: no file, empty file and corrupt file read as no alerts and never throw', () => {
+  const now = Date.now();
+  assert.deepEqual(readOpenAlerts(join(tmpdir(), 'rl-no-such-dir-xyz'), now), []);
+  assert.deepEqual(readOpenAlerts(alertDir(''), now), []);
+  assert.deepEqual(readOpenAlerts(alertDir('{not json'), now), []);
+  assert.deepEqual(readOpenAlerts(alertDir({ v: 1, open: 'x' }), now), []);
+  assert.deepEqual(readOpenAlerts(alertDir({ v: 1, open: { a: null, b: 5 } }), now), []);
+  const line = renderSharedResources({ ...held, alerts: undefined }, { now });
+  assert.ok(!line.includes('ALERT'));
+});
+
+test('alerts: one open alert shows in the line, in the signature, and alone it makes a line', async () => {
+  const now = Date.now();
+  const dir = alertDir({ v: 1, checkedAt: now, open: { freeze: openRow('freeze', now - 14 * 60_000, 'queue frozen') } });
+  const al = readOpenAlerts(dir, now);
+  assert.equal(al.length, 1);
+  const st = { ok: true, resources: [], queue: [], recentClears: [], alerts: al };
+  assert.equal(hasActivity(st, now), true);
+  const line = renderSharedResources(st, { now });
+  assert.match(line, /ALERT: freeze 14m \(resource-queue\.mjs status\)/);
+  assert.notEqual(resourceSignature(st, now), '');
+  const note = await sharedResourcesNote({ session_id: 'al1' }, { now, status: { ...st, alerts: undefined }, ledgerDir: dir, sigFile: sigFile(), leads: 0 });
+  assert.match(note, /ALERT: freeze 14m/);
+});
+
+test('alerts: several, most severe first, at most two named plus +N, within 90 characters and the line budget', () => {
+  const now = Date.now();
+  const dir = alertDir({
+    v: 1, checkedAt: now, open: {
+      'long-wait': openRow('long-wait', now - 9 * 60_000),
+      'outside-load': openRow('outside-load', now - 3 * 60_000, 'outside ~17 cores on 2 checks, 6 waiting, box 8/16'),
+      freeze: openRow('freeze', now - 14 * 60_000),
+      'reap:abc': openRow('reap', now - 60_000),
+    },
+  });
+  const al = readOpenAlerts(dir, now);
+  assert.deepEqual(al.map((a) => a.kind), ['freeze', 'outside-load', 'long-wait', 'reap']);
+  const line = renderSharedResources({ ...held, alerts: al }, { now });
+  const m = /ALERT: [^.]*\(resource-queue\.mjs status\)/.exec(line);
+  assert.ok(m, line);
+  assert.match(m[0], /^ALERT: freeze 14m, outside-load ~17 \+2 \(/);
+  assert.ok(m[0].length <= 90);
+  assert.ok(line.length <= LINE_MAX_CHARS, `length ${line.length}`);
+});
+
+test('alerts: a crowded line is clipped but keeps the alert part', () => {
+  const now = Date.now();
+  const holders = Array.from({ length: 12 }, (_, i) => ({ id: `h${i}`, label: `long-holder-label-${i}`, project: 'a-long-project', ageMs: 5000 }));
+  const st = {
+    ok: true, resources: [{ name: 'box', capacity: 16, held: 12, holders }], queue: [], recentClears: [],
+    alerts: [{ key: 'freeze', kind: 'freeze', since: now - 60_000, lastAt: now, summary: '' }],
+  };
+  const line = renderSharedResources(st, { now });
+  assert.ok(line.length <= LINE_MAX_CHARS, `length ${line.length}`);
+  assert.match(line, /ALERT: freeze 60s/);
+});
+
+test('alerts: expired ones are hidden (reap event past its TTL, stale condition, explicit expiresAt)', () => {
+  const now = Date.now();
+  const dir = alertDir({
+    v: 1, checkedAt: now, open: {
+      'reap:old': openRow('reap', now - 16 * 60_000),
+      'long-wait': openRow('long-wait', now - 3 * H),
+      freeze: { ...openRow('freeze', now - 60_000), expiresAt: now - 1 },
+    },
+  });
+  assert.deepEqual(readOpenAlerts(dir, now), []);
+  const st = { ...held, alerts: [{ key: 'reap:old', kind: 'reap', since: now - 16 * 60_000, lastAt: now, summary: '' }] };
+  assert.ok(!renderSharedResources(st, { now }).includes('ALERT'));
+});
+
+test('alerts: a time more than a minute ahead of the clock does not pin an alert as visible', () => {
+  const now = Date.now();
+  const future = (kind, at) => ({ kind, firstAt: at, lastAt: at, lastWrittenAt: at, count: 1, summary: '' });
+  const dir = alertDir({ v: 1, checkedAt: now, open: {
+    freeze: future('freeze', now + 3 * H),
+    'reap:x': future('reap', now + 10 * 60_000),
+    'reap:since-only': { ...future('reap', now + 10 * 60_000), lastAt: now }, // a repeat refreshes lastAt but keeps the old firstAt
+    'long-wait': { ...future('long-wait', now - 60_000), lastAt: now + 5 * 60_000 },
+  } });
+  assert.deepEqual(readOpenAlerts(dir, now), []);
+  // Within the slack (a few seconds of clock skew) an alert still shows.
+  const near = alertDir({ v: 1, checkedAt: now, open: { freeze: future('freeze', now + 20_000) } });
+  assert.deepEqual(readOpenAlerts(near, now).map((a) => a.kind), ['freeze']);
+});
+
+test('alerts: the signature changes when an alert opens or closes, not when its count changes', () => {
+  const now = Date.now();
+  const a = (count) => ({ ...held, alerts: [{ key: 'freeze', kind: 'freeze', since: now - 60_000, lastAt: now, count, summary: '' }] });
+  assert.notEqual(resourceSignature(held, now), resourceSignature(a(1), now));
+  assert.equal(resourceSignature(a(1), now), resourceSignature(a(5), now + 30_000));
+});
+
+test('alerts: an alert with nothing else reads cleanly, with no empty body before it', () => {
+  const now = Date.now();
+  const st = { ok: true, resources: [], queue: [], recentClears: [], alerts: [{ key: 'freeze', kind: 'freeze', since: now - 60_000, lastAt: now, summary: '' }] };
+  const line = renderSharedResources(st, { now });
+  assert.equal(line, 'Shared resources: ALERT: freeze 60s (resource-queue.mjs status).');
+});
+
+test('alerts: a row with no readable firstAt or lastAt counts as expired', () => {
+  const now = Date.now();
+  const dir = alertDir({
+    v: 1, checkedAt: now, open: {
+      none: { kind: 'freeze', count: 1, summary: '' },
+      junk: { kind: 'freeze', firstAt: 'soon', lastAt: 'later', summary: '' },
+      noFirst: { kind: 'freeze', lastAt: now, summary: '' },
+      noLast: { kind: 'long-wait', firstAt: now - 60_000, summary: '' },
+    },
+  });
+  assert.deepEqual(readOpenAlerts(dir, now), []);
+  assert.deepEqual(readOpenAlerts(dir, now + 30 * 24 * H), []);
+  const st = { ...held, alerts: [{ key: 'freeze', kind: 'freeze', summary: '' }] };
+  assert.ok(!renderSharedResources(st, { now }).includes('ALERT'));
 });
