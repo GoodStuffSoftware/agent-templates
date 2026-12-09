@@ -71,8 +71,9 @@ import {
   mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, unlinkSync, statSync, existsSync,
 } from 'node:fs';
 import {
-  BOX, ruleOf, limitsFor, loadRules, capacityOf, claudeHome, ramReserveMb, liveVerdict, liveCeilingMs, appendClear, recentClears, appendGrant, readGrants, summarizeGrants, scanStrays, NAME_RE, processTable,
+  BOX, ruleOf, limitsFor, loadRules, capacityOf, claudeHome, ramReserveMb, liveVerdict, liveCeilingMs, appendClear, recentClears, appendGrant, readGrants, summarizeGrants, scanStrays, NAME_RE, processTable, nativeSamplerOn,
 } from './lib/resource-rules.mjs';
+import { snapOnce } from './lib/win-proc.mjs';
 import {
   reapTree, reapOrphans, readTree, writeTree, removeTree, listTrees, recordTree, normalizePolicy, parseNever,
   processSnapshot, realKill, treeFile, planReap,
@@ -374,6 +375,16 @@ export function reapPlan(opts = {}) {
   return out;
 }
 
+/** The reaper's own snapshot: the native helper's one-shot on Windows (unless rules.cpu.nativeSampler is false), else the PowerShell / ps path. */
+export function defaultReapTable({ native = snapOnce, fallback = processSnapshot, on = nativeSamplerOn, platform = process.platform } = {}) {
+  if (platform === 'win32' && on()) {
+    let rows = null;
+    try { rows = native(); } catch { rows = null; }
+    if (Array.isArray(rows)) return rows;
+  }
+  return fallback();
+}
+
 export function reapSettings(o = {}) {
   let r = o.reap ?? null;
   if (!r) {
@@ -381,7 +392,7 @@ export function reapSettings(o = {}) {
     try { r.policy = opt('reap_policy', 'on'); r.never = opt('reap_never', ''); } catch { /* defaults: on, nothing extra */ }
   }
   const seam = o.reapSeams?.table;
-  const tableFn = typeof seam === 'function' ? seam : Array.isArray(seam) ? () => seam : () => processSnapshot();
+  const tableFn = typeof seam === 'function' ? seam : Array.isArray(seam) ? () => seam : () => defaultReapTable();
   return {
     policy: normalizePolicy(r.policy),
     never: parseNever(r.never ?? ''),

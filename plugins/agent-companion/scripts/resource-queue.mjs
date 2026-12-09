@@ -30,12 +30,13 @@ import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from
 import { constants as osConstants } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, REENTRY_ENV, reapSettings, reapPlan,
+  acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, REENTRY_ENV, reapSettings, reapPlan, defaultReapTable,
   reserveResource, unreserveResource, holdMine, resumeMine, releaseLease,
 } from './ci-budget.mjs';
 import {
-  BOX, NAME_RE, loadRules, classOf, ruleOf, limitsFor, parseRam, sampleTree, claudeHome,
+  BOX, NAME_RE, loadRules, classOf, ruleOf, limitsFor, parseRam, sampleTree, claudeHome, processTable, listeningPorts, msysLinks,
 } from './lib/resource-rules.mjs';
+import { startHelper, sharedSnapshot } from './lib/win-proc.mjs';
 
 import { holdDenyMessage } from '../hooks/lib/release-watch-state.mjs';
 
@@ -291,6 +292,15 @@ export async function runUnderQueue({
     }
   }
 
+  // Native sampler (win-proc.mjs): one `ac-proc serve` child per wrapper, started once the lease is granted and
+  // before the leased command runs. `sampler.shared` is filled in below; until then (and whenever the helper is
+  // dead or its snapshot is stale) the reaper's table seam falls back to a one-shot native snap, then PowerShell.
+  const sampler = { shared: null, helper: null };
+  const rulesNow = io.rules ?? (() => { try { return loadRules(env); } catch { return {}; } })();
+  const nativeOn = (io.platform ?? process.platform) === 'win32' && rulesNow?.cpu?.nativeSampler !== false;
+  const ledger = nativeOn && !io.ledger?.reapSeams?.table
+    ? { ...(io.ledger ?? {}), reapSeams: { ...(io.ledger?.reapSeams ?? {}), table: () => sampler.shared?.reaperTable() ?? defaultReapTable() } }
+    : (io.ledger ?? {});
   const abort = { done: false, code: 0 };
   const onEarly = (code) => () => { releaseAll(); process.exit(code); };
   const early = [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]].map(([s, c]) => [s, onEarly(c)]);
@@ -298,7 +308,7 @@ export async function runUnderQueue({
     for (const [s, h] of early) process.on(s, h);
     lease = await (io.acquire ?? acquireResources)({
       env, cls: request.class ?? '', box: req.box, resources: req.resources, ramMb: req.ramMb, label, limits: req.limits, monitored: req.monitored,
-      maxWaitMs: maxWaitSeconds === null ? undefined : maxWaitSeconds * 1000, log: err, group, bindPid, ...(io.ledger ?? {}),
+      maxWaitMs: maxWaitSeconds === null ? undefined : maxWaitSeconds * 1000, log: err, group, bindPid, ...ledger,
     });
     for (const [s, h] of early) process.off(s, h);
   }
@@ -320,42 +330,64 @@ export async function runUnderQueue({
     childEnv[SHELL_COMMAND_ENV] = cmd[0];
     plan = { file: pwsh, args: ['-NoProfile', '-NonInteractive', '-Command', POWERSHELL_WRAPPER], verbatim: false, mode: 'powershell' };
   } else plan = planCommand(cmd, env);
+  const wantsProbe = Boolean(lease && !lease.off && request.monitored);
+  const wantsReap = Boolean(lease && !lease.off && !lease.bound && request.reapTree !== false && lease.trackable);
+  if (nativeOn && (wantsProbe || wantsReap)) {
+    try { sampler.helper = (io.startHelper ?? startHelper)({ env }) ?? null; } catch { sampler.helper = null; }
+    if (sampler.helper) sampler.shared = sharedSnapshot(sampler.helper, { ttlMs: io.snapTtlMs ?? 5000, ports: Boolean(request.probe?.ports?.length) });
+  }
   let child;
   try {
     child = spawnFn(plan.file, plan.args, {
       stdio: 'inherit', windowsHide: true, env: childEnv, windowsVerbatimArguments: plan.verbatim,
     });
   } catch (e) {
+    sampler.helper?.close();
     lease?.release();
     err(`resource-queue: cannot start "${cmd[0]}": ${e.message}`);
     return e.code === 'EACCES' ? 126 : 127;
   }
 
+  // The probe tick, shared by both drivers below. With the native sampler its table is the wrapper's shared
+  // snapshot (one per tick), else sampleTree's own default (PowerShell). Windows parent links from msys stay
+  // on `ps -a -l` (msysLinks) while the job tree (leg B) is not in use.
+  const shared = sampler.shared;
+  let probePrev = null; let probeActiveAt = Date.now();
+  const probeOnce = () => {
+    if (lease.checkCleared()) return; // released from outside: the lease logs it once; no more probing or recording
+    const idleRule = ruleOf(rulesNow, 'idle') ?? {};
+    const own = shared ? { table: () => shared.table() ?? processTable(), msys: msysLinks, listen: () => shared.ports() ?? listeningPorts() } : {};
+    const s = (io.probe ?? sampleTree)(child.pid, { prev: probePrev, minCpuPct: idleRule.minCpuPct ?? 5, ...own, ...request.probe });
+    if (!s) return; // unreadable: leave the sidecar alone, the lease reads "unknown", never "idle"
+    probePrev = s;
+    if (s.active) probeActiveAt = s.at;
+    lease.recordActivity(s.at, probeActiveAt, s.ev);
+  };
+  const sampleMs = io.probeMs ?? (ruleOf(rulesNow, 'idle') ?? {}).sampleMs ?? 30_000;
+  // When both the probe and the tree tracking run on the native sampler, the probe rides on the tracking tick
+  // (see below), so one snapshot serves both. Otherwise it keeps its own timer.
+  const probeOnTrack = Boolean(shared && wantsProbe && wantsReap);
   let probeTimer = null;
-  if (lease && !lease.off && request.monitored) {
-    const rules = io.rules ?? loadRules(env);
-    const idleRule = ruleOf(rules, 'idle') ?? {};
-    const sampleMs = io.probeMs ?? idleRule.sampleMs ?? 30_000;
-    let prev = null; let activeAt = Date.now();
-    probeTimer = setInterval(() => {
-      if (lease.checkCleared()) return; // released from outside: the lease logs it once; no more probing or recording
-      const s = (io.probe ?? sampleTree)(child.pid, { prev, minCpuPct: idleRule.minCpuPct ?? 5, ...request.probe });
-      if (!s) return; // unreadable: leave the sidecar alone, the lease reads "unknown", never "idle"
-      prev = s;
-      if (s.active) activeAt = s.at;
-      lease.recordActivity(s.at, activeAt, s.ev);
+  if (wantsProbe && !probeOnTrack) {
+    probeTimer = setInterval(async () => {
+      if (shared) await shared.refresh();
+      probeOnce();
     }, sampleMs);
     probeTimer.unref?.();
   }
 
   // Tree tracking (reaper.mjs): a timer of this wrapper, not the heartbeat thread. Each tick takes ONE process
   // snapshot (slow on Windows), outside any ledger lock, records the lease's tree, then runs the orphan pass.
-  let reapTimer = null;
-  if (lease && !lease.off && !lease.bound && request.reapTree !== false && lease.trackable) {
-    const rc = reapSettings(io.ledger ?? {});
-    const tick = () => {
-      if (lease.released || lease.checkCleared()) return; // released from outside: stop tracking, the child finishes unleased
+  let reapTimer = null; let stopped = false;
+  if (wantsReap) {
+    const rc = reapSettings(ledger);
+    let lastProbe = -Infinity;
+    const tick = async () => {
+      if (stopped || lease.released || lease.checkCleared()) return; // released from outside: stop tracking, the child finishes unleased
+      if (shared) await shared.refresh(); // ONE snapshot for this tick: track() and the probe below both read it
+      if (stopped || lease.released) return;
       try { lease.track(); } catch { /* best effort */ }
+      if (probeOnTrack && Date.now() - lastProbe >= sampleMs / 2) { lastProbe = Date.now(); try { probeOnce(); } catch { /* best effort */ } }
       reapTimer = setTimeout(tick, rc.trackMs);
       reapTimer.unref?.();
     };
@@ -381,7 +413,9 @@ export async function runUnderQueue({
     child.on('exit', (c, sig) => done(c ?? (sig ? 128 + signalNumber(sig) : 1)));
   });
   clearInterval(probeTimer);
+  stopped = true;
   clearTimeout(reapTimer);
+  sampler.helper?.close();
   clearTimeout(abort.timer);
   for (const [s, h] of handlers) process.off(s, h);
   if (!lease?.bound) lease?.release();

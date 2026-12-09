@@ -15,6 +15,10 @@
     "headAgeMinutes": 10,
     "headAgeNote": "E: a first-in-line request that has waited this long has its cpu need capped at a quarter of the lower of the box budget and the physical cores (at least 1), and nothing may go ahead of it, except box-only requests when it waits on a named lane they do not use. Tuned on a 32-core, 64 GB workstation, 2026-12; 0 or null turns it off."
   },
+  "cpu": {
+    "nativeSampler": true,
+    "nativeSamplerNote": "false restores the PowerShell Get-CimInstance, netstat and ps paths for the process table, the listening-port check and the reaper snapshot. true (the default) uses ac-proc, a small helper compiled once from source with the csc.exe that ships with Windows and cached under the state folder; each wrapper keeps one running and takes one snapshot per tick for the idle probe and tree tracking together, at about 50 ms of cpu instead of about 1 s. If csc is missing, the compile fails or the helper is blocked (AppLocker, WDAC, antivirus), the old paths are used automatically. Windows only; other systems always use their existing paths. Measured 2026-12 on one 64 GB Windows 11 workstation."
+  },
   "ram": {
     "reserveMb": null,
     "reserveMinMb": 2048,
