@@ -369,6 +369,22 @@ test('resolveTestConcurrency: the env var overrides; a bad value warns and falls
   }
 });
 
+test('resolveTestConcurrency: the declared lease box caps the default, never raises it, and the env var still wins', () => {
+  const BOX = 'AC_RESOURCE_BOX';
+  assert.deepEqual(resolveTestConcurrency({ [BOX]: '3' }, 32), { value: 3, source: 'lease' });
+  assert.deepEqual(resolveTestConcurrency({ [BOX]: '1' }, 32), { value: 1, source: 'lease' });
+  assert.deepEqual(resolveTestConcurrency({ [BOX]: '20' }, 32), { value: 8, source: 'default' }, 'a larger box does not raise the default');
+  assert.deepEqual(resolveTestConcurrency({ [BOX]: '8' }, 32), { value: 8, source: 'default' }, 'an equal box is the default');
+  assert.deepEqual(resolveTestConcurrency({ [BOX]: '3', [CONCURRENCY_ENV]: '6' }, 32), { value: 6, source: 'env' }, 'the explicit env value wins');
+  assert.deepEqual(resolveTestConcurrency({ [BOX]: '' }, 4), { value: 2, source: 'default' });
+  for (const bad of ['0', '-2', '1.5', 'lots']) {
+    const r = resolveTestConcurrency({ [BOX]: bad }, 32);
+    assert.equal(r.value, 8);
+    assert.equal(r.source, 'default');
+    assert.match(r.warning, new RegExp(`ignoring ${BOX}`));
+  }
+});
+
 test('selectStaleTempDirs: a leftover ci-local-results-<pid>- dir is swept like the others', () => {
   const stale = selectStaleTempDirs(['ci-local-results-4242-abc', 'ci-local-other-4242-x'], {
     now: 10_000, maxAgeMs: 1, getMtimeMs: () => 0, isPidAlive: () => false,

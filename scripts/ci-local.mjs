@@ -52,7 +52,8 @@
 //
 // Concurrency: node --test runs at most N test files at once, N =
 // $CI_LOCAL_TEST_CONCURRENCY when it is a positive integer, otherwise half
-// the machine's available parallelism, clamped to 1..8. node's own default
+// the machine's available parallelism, clamped to 1..8, and never more than the
+// box a resource-queue lease declared ($AC_RESOURCE_BOX). node's own default
 // (every core but one) oversubscribes a many-core machine enough to make
 // timing-sensitive tests fail under load.
 //
@@ -131,7 +132,7 @@ import {
 import { join, dirname, resolve, relative, delimiter, win32, posix } from 'node:path';
 import { tmpdir, availableParallelism, homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { acquire, resolveBudgetConfig, lowerOwnPriority } from '../plugins/agent-companion/scripts/ci-budget.mjs';
+import { acquire, resolveBudgetConfig, lowerOwnPriority, BOX_ENV } from '../plugins/agent-companion/scripts/ci-budget.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(__dirname, '..');
@@ -233,19 +234,23 @@ export function defaultTestConcurrency(cpuCount) {
   return Math.min(MAX_DEFAULT_CONCURRENCY, Math.max(1, Number.isFinite(n) ? n : 1));
 }
 
-// { value, source: 'env' | 'default', warning? }. An env value that is not a
-// positive integer is ignored with a warning, never half-applied.
+// { value, source: 'env' | 'lease' | 'default', warning? }. Order: the env value, then the box a queue lease
+// declared for this process ($AC_RESOURCE_BOX, when it is smaller than the default), then the default. A value
+// that is not a positive integer is ignored with a warning, never half-applied.
 export function resolveTestConcurrency(env = process.env, cpuCount = availableParallelism()) {
   const fallback = defaultTestConcurrency(cpuCount);
   const raw = env[CONCURRENCY_ENV];
-  if (raw === undefined || String(raw).trim() === '') return { value: fallback, source: 'default' };
-  const n = Number(String(raw).trim());
-  if (Number.isInteger(n) && n >= 1) return { value: n, source: 'env' };
-  return {
-    value: fallback,
-    source: 'default',
-    warning: `ci-local: ignoring ${CONCURRENCY_ENV}=${JSON.stringify(String(raw))} (not a positive integer); using ${fallback}.`,
-  };
+  const bad = (name, v) => `ci-local: ignoring ${name}=${JSON.stringify(String(v))} (not a positive integer); using ${fallback}.`;
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const n = Number(String(raw).trim());
+    if (Number.isInteger(n) && n >= 1) return { value: n, source: 'env' };
+    return { value: fallback, source: 'default', warning: bad(CONCURRENCY_ENV, raw) };
+  }
+  const boxRaw = env[BOX_ENV];
+  if (boxRaw === undefined || String(boxRaw).trim() === '') return { value: fallback, source: 'default' };
+  const box = Number(String(boxRaw).trim());
+  if (!Number.isInteger(box) || box < 1) return { value: fallback, source: 'default', warning: bad(BOX_ENV, boxRaw) };
+  return box < fallback ? { value: box, source: 'lease' } : { value: fallback, source: 'default' };
 }
 
 // ---------------------------------------------------------------------------

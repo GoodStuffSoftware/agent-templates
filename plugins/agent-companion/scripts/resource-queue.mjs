@@ -30,7 +30,7 @@ import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from
 import { constants as osConstants } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, REENTRY_ENV, reapSettings, reapPlan, defaultReapTable,
+  acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, REENTRY_ENV, BOX_ENV, reapSettings, reapPlan, defaultReapTable,
   reserveResource, unreserveResource, holdMine, resumeMine, releaseLease,
 } from './ci-budget.mjs';
 import {
@@ -343,7 +343,12 @@ export async function runUnderQueue({
     lease?.release();
     return off ? 0 : 1;
   }
-  const childEnv = { ...env, ...(lease && !lease.off ? { [REENTRY_ENV]: lease.id } : {}) };
+  // The job learns its declared box (test runners and ci-local cap their own concurrency on it). The lease's own
+  // units are the box after the queue clamped it to the budget; a partly re-entered request keeps the asked size.
+  // A request with no box units (named resources only) leaves the variable alone: an inherited value stays.
+  const leased = Boolean(lease && !lease.off);
+  const boxUnits = leased && request.box > 0 ? ((req?.box === request.box && lease.units > 0) ? lease.units : request.box) : 0;
+  const childEnv = { ...env, ...(leased ? { [REENTRY_ENV]: lease.id } : {}), ...(boxUnits > 0 ? { [BOX_ENV]: String(boxUnits) } : {}) };
   let plan;
   if (bash) {
     childEnv[SHELL_COMMAND_ENV] = cmd[0];

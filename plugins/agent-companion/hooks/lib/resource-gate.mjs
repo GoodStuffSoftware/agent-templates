@@ -856,6 +856,60 @@ export function wrapSegment(text, cls, launcher) {
   return `node ${shq(launcher)} run --class ${cls} --label ${cls} --shell bash -- ${shq(body)}`;
 }
 
+// Test runners that take a concurrency flag, by class id, and where it goes. Under a lease of box N a runner that
+// defaults to every core but one (`node --test`: 31 workers on a 32-core machine) would measure far above its box.
+const NODE_TEST_VALUE_FLAGS = new Set(['--import', '--require', '-r', '--test-reporter', '--test-reporter-destination', '--test-name-pattern', '--test-skip-pattern']);
+
+/** Words of `text` with their offsets and whether any quoting touched them; null when a quote is left open. */
+function rawTokens(text, ps) {
+  const out = []; let start = -1; let quote = ''; let quoted = false;
+  const esc = ps ? '`' : '\\'; // PowerShell's escape is the backtick; a backslash there is a path separator
+  const close = (i) => { if (start >= 0) out.push({ raw: text.slice(start, i), start, end: i, quoted }); start = -1; quoted = false; };
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (quote) {
+      if (c === quote) quote = '';
+      else if (quote === '"' && c === esc) i += 1;
+      continue;
+    }
+    if (/\s/.test(c)) { close(i); continue; }
+    if (start < 0) start = i;
+    if (c === "'" || c === '"') { quote = c; quoted = true; } else if (c === esc) { quoted = true; i += 1; }
+  }
+  if (quote) return null;
+  close(text.length);
+  return out;
+}
+
+/**
+ * `text` (one heavy `node --test` segment) with a concurrency flag right after `--test`, so the runner uses the box its
+ * lease declared instead of every core but one. The value is read where the command runs: the queue puts the declared
+ * box in $AC_RESOURCE_BOX, and `fallbackBox` stands in when it is not there (an older queue, or a lease held further up).
+ * Untouched (same string) when the segment sets a concurrency already, when `--test` is not a plain node option in front
+ * of the first non-option word, when anything before it is quoted or unbalanced, or when no box size is known.
+ */
+export function withTestConcurrency(text, shell = 'bash', fallbackBox = 0) {
+  const body = String(text);
+  const box = Math.trunc(Number(fallbackBox));
+  if (!(box > 0)) return body;
+  const ps = shell === 'powershell';
+  const toks = rawTokens(body, ps);
+  if (!toks) return body;
+  if (toks.some((t) => /^--test-concurrency(?:=|$)/.test(t.raw))) return body;
+  const n = toks.findIndex((t) => !t.quoted && baseName(t.raw) === 'node');
+  if (n < 0) return body;
+  for (let i = n + 1; i < toks.length; i += 1) {
+    const t = toks[i];
+    if (t.quoted || !isFlag(t.raw)) return body;
+    if (t.raw === '--test') {
+      const value = ps ? `$(if ($env:AC_RESOURCE_BOX) { $env:AC_RESOURCE_BOX } else { ${box} })` : `"\${AC_RESOURCE_BOX:-${box}}"`;
+      return `${body.slice(0, t.end)} --test-concurrency=${value}${body.slice(t.end)}`;
+    }
+    if (NODE_TEST_VALUE_FLAGS.has(t.raw)) i += 1;
+  }
+  return body;
+}
+
 /**
  * Rewrite a command so it runs through the queue. The WHOLE command line is wrapped,
  * unchanged, never one segment of it: a segment moved into a child shell loses every
@@ -866,10 +920,20 @@ export function wrapSegment(text, cls, launcher) {
  * lost, and the directory change still lasts past the call as it would unwrapped.
  * `heavyestOf(classes)` picks the class.
  */
-export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs) => cs[0], shell = 'bash') {
+export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs) => cs[0], shell = 'bash', boxFor = null) {
   if (!heavy.length) return command;
-  const s = String(command);
+  let s = String(command);
   const cls = heavyestOf(heavy.map((h) => h.class));
+  // A `node --test` segment gets a concurrency flag sized to the lease (see withTestConcurrency). Last segment first,
+  // so the offsets of the ones before it stay true.
+  const box = typeof boxFor === 'function' ? boxFor(cls) : 0;
+  if (box > 0) {
+    for (const h of heavy.filter((x) => x.class === 'node-test-full').sort((a, b) => b.start - a.start)) {
+      const seg = s.slice(h.start, h.end);
+      const next = withTestConcurrency(seg, shell, box);
+      if (next !== seg) s = `${s.slice(0, h.start)}${next}${s.slice(h.end)}`;
+    }
+  }
   const wrap = shell === 'powershell' ? wrapSegmentPs : wrapSegment;
   const lead = leadingCd(s, shell);
   if (lead && heavy.every((h) => h.start >= lead.cdEnd)) return `${s.slice(0, lead.rest)}${wrap(s.slice(lead.rest), cls, launcher)}`;
@@ -1018,7 +1082,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     if (heldText) return { action: 'deny', classes, command: null, text: heldText, held: true };
     const launcher = launcherFor(loaded.claudeHome, exists ?? existsSync);
     const heaviest = (cs) => cs.slice().sort((a, b) => boxOf(rules, b) - boxOf(rules, a))[0];
-    const wrapped = rewriteCommand(command, heavy, found.flags, launcher, heaviest, shell);
+    const wrapped = rewriteCommand(command, heavy, found.flags, launcher, heaviest, shell, (c) => boxOf(rules, c));
     const weight = classes.map((c) => `${c} (box ${boxOf(rules, c)})`).join(', ');
     const ra = typeof rewriteAllowed === 'function' ? rewriteAllowed(wrapped) : rewriteAllowed;
     // A caller may answer with { ok, why, chars, cap } so the denial can name the real reason.

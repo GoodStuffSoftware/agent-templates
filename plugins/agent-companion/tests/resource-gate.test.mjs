@@ -8,7 +8,7 @@ import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { makeFixture, runHook, readJsonl, PLUGIN_ROOT, queueFreeEnv } from './helpers.mjs';
 import {
-  classifyCommand, scanCommand, wordsOf, rewriteCommand, wrapSegment, wrapLosesCwd, gateDecision, bannedCommand, gateMode, gateDisabledByEnv, DEFAULT_GATE_MODE, rewriteNote,
+  classifyCommand, scanCommand, wordsOf, rewriteCommand, wrapSegment, wrapLosesCwd, withTestConcurrency, gateDecision, bannedCommand, gateMode, gateDisabledByEnv, DEFAULT_GATE_MODE, rewriteNote,
 } from '../hooks/lib/resource-gate.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
 
@@ -1157,4 +1157,80 @@ test('push-gate: a comment that names the queue does not count; a push inside ba
   const d = await gateDecision("bash -c 'git push origin x'", { cwd: CWD, mode: 'deny', env: { AGENT_COMPANION_HOME_OVERRIDE: '/nonexistent-home' }, rulesInline: pushRules(), ...fs });
   assert.equal(d.action, 'none');
   assert.match(d.note, /leases its own steps/);
+});
+
+// --- 0.36.7: a wrapped node --test runs at the box its lease declares ----------------------------
+
+const BOX_FLAG = '--test-concurrency="${AC_RESOURCE_BOX:-8}"';
+const queuedBody = (command) => { const m = /--shell (?:bash|powershell) -- '([\s\S]*)'$/m.exec(command); return m ? m[1] : null; };
+
+test('test concurrency: a whole-directory node --test is wrapped with the lease box, read where it runs, 8 as the fallback', async () => {
+  const rw = await dec('node --test plugins/agent-companion/tests/', { mode: 'rewrite' });
+  assert.equal(rw.action, 'rewrite');
+  assert.deepEqual(rw.classes, ['node-test-full']);
+  assert.equal(queuedBody(rw.command), `node --test ${BOX_FLAG} plugins/agent-companion/tests/`);
+  // The leading cd stays outside; options before --test and a glob work the same.
+  const cd = await dec('cd plugins/agent-companion && node --import ./x.mjs --test tests/*.test.mjs', { mode: 'rewrite' });
+  assert.ok(cd.command.startsWith('cd plugins/agent-companion && node '), cd.command);
+  assert.equal(queuedBody(cd.command), `node --import ./x.mjs --test ${BOX_FLAG} tests/*.test.mjs`);
+  // Deny mode shows the same command.
+  const deny = await dec('node --test tests/', { mode: 'deny' });
+  assert.ok(deny.text.includes(BOX_FLAG), deny.text);
+});
+
+test('test concurrency: only the node --test segment changes, in a line with other heavy commands', async () => {
+  const rw = await dec('npm ci && node --test tests/ && npx vitest run', { mode: 'rewrite' });
+  assert.equal(rw.action, 'rewrite');
+  assert.equal(queuedBody(rw.command), `npm ci && node --test ${BOX_FLAG} tests/ && npx vitest run`);
+  const two = await dec('node --test tests/ && node --test other/', { mode: 'rewrite' });
+  assert.equal(queuedBody(two.command), `node --test ${BOX_FLAG} tests/ && node --test ${BOX_FLAG} other/`);
+});
+
+test('test concurrency: a concurrency already on the command line is left alone, in every spelling', async () => {
+  for (const c of [
+    'node --test --test-concurrency=2 tests/',
+    'node --test --test-concurrency 2 tests/',
+    'node --test-concurrency=2 --test tests/',
+    'node --test tests/ --test-concurrency=4',
+  ]) {
+    const rw = await dec(c, { mode: 'rewrite' });
+    assert.equal(rw.action, 'rewrite', c);
+    assert.equal(queuedBody(rw.command), c, `untouched: ${c}`);
+  }
+});
+
+test('test concurrency: not a node --test runner, or --test not an option of node itself, is untouched', async () => {
+  for (const c of ['npx vitest run', 'npm ci', 'cargo test']) {
+    const rw = await dec(c, { mode: 'rewrite' });
+    assert.equal(rw.action, 'rewrite', c);
+    assert.equal(queuedBody(rw.command), c, c);
+  }
+  // node --test inside a shell string, --test as the argument of a script, a quoted --test: no flag is guessed.
+  for (const c of ["bash -c 'node --test tests/'", 'node build.mjs --test', 'node "--test" tests/']) {
+    assert.equal(withTestConcurrency(c, 'bash', 8), c, c);
+  }
+  // No box size known: nothing is added. The old rewriteCommand call shape (no box lookup) is unchanged.
+  assert.equal(withTestConcurrency('node --test tests/', 'bash', 0), 'node --test tests/');
+  const f = classifyCommand('node --test tests/', { cwd: CWD, ...NOFS });
+  assert.equal(queuedBody(rewriteCommand('node --test tests/', f.heavy, f.flags, '/x/rq.mjs', (cs) => cs[0])), 'node --test tests/');
+});
+
+test('test concurrency: quoting around the inserted flag is kept', () => {
+  assert.equal(withTestConcurrency(`FOO="a b" node --test "my dir/" 'it'\\''s'`, 'bash', 8), `FOO="a b" node --test ${BOX_FLAG} "my dir/" 'it'\\''s'`);
+  assert.equal(withTestConcurrency("node --test --test-name-pattern 'a b' tests/", 'bash', 8), `node --test ${BOX_FLAG} --test-name-pattern 'a b' tests/`);
+  assert.equal(withTestConcurrency('node --test "unbalanced', 'bash', 8), 'node --test "unbalanced');
+});
+
+test('test concurrency (PowerShell): the flag reads $env:AC_RESOURCE_BOX with the class box as fallback, inside the single-quoted line', async () => {
+  const rw = await psDec('node --test tests/', { mode: 'rewrite' });
+  assert.equal(rw.action, 'rewrite');
+  assert.ok(rw.command.startsWith("$env:AC_RQ_COMMAND = 'node --test --test-concurrency=$(if ($env:AC_RESOURCE_BOX) { $env:AC_RESOURCE_BOX } else { 8 }) tests/'; node '"), rw.command);
+  const set = await psDec('node --test --test-concurrency=3 tests/', { mode: 'rewrite' });
+  assert.ok(set.command.startsWith("$env:AC_RQ_COMMAND = 'node --test --test-concurrency=3 tests/'; node '"), set.command);
+});
+
+test('test concurrency: a push whose pre-push hook leases its own steps is not touched', async () => {
+  const fs = fakeFs({ '/work/app/.husky/pre-push': 'node --test tests/\n' }, ['/work/app/.git']);
+  const d = await gateDecision('git push origin x', { cwd: CWD, mode: 'rewrite', env: { AGENT_COMPANION_HOME_OVERRIDE: '/nonexistent-home' }, ...fs });
+  assert.doesNotMatch(d.command ?? '', /test-concurrency/);
 });
