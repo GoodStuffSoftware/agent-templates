@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.36.0",
+  "version": "0.36.1",
   "license": "PolyForm-Small-Business-1.0.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
@@ -94,14 +94,14 @@
     "memory_budget": {
       "type": "boolean",
       "title": "Memory budget monitor",
-      "description": "Warn when always-loaded instruction files get too large, and write a refactor prompt.",
+      "description": "Deprecated in 0.36.1, no-op: the instruction-budget notice was cut (no measured benefit). The setting is still accepted and ignored. The same size check still runs in the doctor.",
       "default": true
     },
     "memory_budget_tokens": {
       "type": "number",
       "title": "Memory budget (tokens)",
       "default": 3000,
-      "description": "Token ceiling for a single always-loaded instruction file before it is flagged."
+      "description": "Token ceiling for a single always-loaded instruction file before the doctor flags it. The session-start notice that used it was cut in 0.36.1."
     },
     "spawn_telemetry": {
       "type": "boolean",
@@ -179,7 +179,7 @@
       "type": "string",
       "title": "Features eligible for holdout",
       "description": "Comma separated feature ids (see scripts/lib/feature-registry.mjs) that holdout_rate applies to. Only token-class features with a holdout mode are eligible; safety guards never are. The shipped default lists every feature that carries a holdout mode; features without one in the registry are ignored.",
-      "default": "checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,redo_alert,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index,lesson_recall"
+      "default": "checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,redo_alert,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index,lesson_recall,writer_split"
     },
     "holdout_override_explicit": {
       "type": "string",
@@ -214,7 +214,7 @@
     "scout_surface": {
       "type": "boolean",
       "title": "Scout surface",
-      "description": "At session start, surface unresolved signals from the last locally scheduled scout run. Silent when the scout found nothing.",
+      "description": "Deprecated in 0.36.1, no-op: merged into the catch-up note, which lists each new scout flag (and open release-watch flags) once, on a prompt of an attended main session. Turn that off with catchup_note. The setting is still accepted and ignored.",
       "default": true
     },
     "scout_suppress": {
@@ -439,6 +439,42 @@
       "description": "Reviews on the API credits have soft limits: a note at 8 minutes (logged to long-runs.jsonl) and at api_review_soft_usd of spend (listed by the scout), and the review goes on. Only a hung review (no message or tool result for 10 minutes) and this backstop stop one: a review that has spent this much without finishing is ended (fetch: its next turn is the last; sdk: aborted, and falls back to the plan reviewer) (a client-side estimate; each turn is booked in the ledger as it completes). Measured real reviews cost a median $0.52 and at most $1.00, so $2.00 means a runaway (the earlier $0.50 cut off 7 of 29 reviews and wasted their spend). 0 disables the backstop. --max-usd overrides it for one review.",
       "default": 2
     },
+    "api_review_turns_floor": {
+      "type": "number",
+      "title": "API reviews: turn cap for a small diff (floor)",
+      "description": "The sdk reviewer's turn cap scales with the diff: floor + api_review_turns_per_100_lines per 100 changed lines + api_review_turns_per_file per changed file, never above api_review_turns_ceiling. This is the floor, the cap a small diff gets (the fixed cap before 0.36.1). Defaults were set from the 0.36.0 release diffs (24 files, about 2,900 changed lines), where the fixed 30-turn cap ended two reviews (opus and sonnet, 2026-12-08) with no verdict. --max-turns on one run overrides the whole formula.",
+      "default": 30
+    },
+    "api_review_turns_per_100_lines": {
+      "type": "number",
+      "title": "API reviews: extra turns per 100 changed lines",
+      "description": "Turns added to the cap for each 100 changed lines (added plus removed). Default 3, set from the 0.36.0 diffs: about 2,900 changed lines in 24 files ended a 30-turn review, and with this step and api_review_turns_per_file such a diff reaches the ceiling; a 300-line, 6-file diff gets 45. See api_review_turns_floor.",
+      "default": 3
+    },
+    "api_review_turns_per_file": {
+      "type": "number",
+      "title": "API reviews: extra turns per changed file",
+      "description": "Turns added to the cap for each changed file (a reviewer opens the files a diff touches). Default 1, set from the 0.36.0 diffs. See api_review_turns_floor.",
+      "default": 1
+    },
+    "api_review_turns_ceiling": {
+      "type": "number",
+      "title": "API reviews: highest turn cap",
+      "description": "The cap never goes above this, whatever the diff size. Default 90, three times the old fixed cap, set from the 0.36.0 diffs; the hard spend backstop (api_review_hard_usd) still ends a runaway review first. See api_review_turns_floor.",
+      "default": 90
+    },
+    "api_review_decline_lines": {
+      "type": "number",
+      "title": "API reviews: decline a diff above this many changed lines (0 = never)",
+      "description": "A diff with more changed lines than this (added plus removed) is declined before any API call: the run exits 4 with reason too_large and prints the subagent-reviewer fallback, because even the highest turn cap is unlikely to finish it. Default 6000, about twice the 0.36.0 release diff (about 2,900 changed lines), which is the largest diff measured.",
+      "default": 6000
+    },
+    "api_review_decline_files": {
+      "type": "number",
+      "title": "API reviews: decline a diff above this many changed files (0 = never)",
+      "description": "Same decline as api_review_decline_lines, by file count. Default 60, about 2.5 times the 0.36.0 release diff (24 files).",
+      "default": 60
+    },
     "api_admin_key_source": {
       "type": "string",
       "title": "API spend watch: where the Admin API key comes from",
@@ -658,7 +694,7 @@
     "namegate_autofill": {
       "type": "boolean",
       "title": "Namegate autofill",
-      "description": "When namegate fires, also set a unique name (`<project>-<type>-<slug>`, sanitised to [A-Za-z0-9._-]) via updatedInput instead of only advising. Proven honoured by the harness (2026-09-25, live probe outside this repo: an injected `updatedInput.name` on a nameless background spawn was later reachable by SendMessage under that exact name). The autofilled worker's own brief gets a short addition naming itself, `main` as its lead, and this session's other already-named workers as peers. Off: namegate still advises, but never rewrites the spawn.",
+      "description": "When namegate fires, also set a unique name (`<project>-<type>-<slug>`, sanitised to [A-Za-z0-9._-]) via updatedInput instead of only advising. Proven honoured by the harness (2026-09-25, live probe outside this repo: an injected `updatedInput.name` on a nameless background spawn was later reachable by SendMessage under that exact name). The worker's own brief gets no addition (the self-naming note was cut in 0.36.1). Off: namegate still advises, but never rewrites the spawn.",
       "default": true
     },
     "version_notice": {
@@ -831,8 +867,8 @@
     },
     "capacity_probe": {
       "type": "boolean",
-      "title": "Machine capacity probe",
-      "description": "At session start, surface a compact line estimating how many concurrent Claude Code SESSIONS this machine can carry right now, derived from free memory, cpu count, and (best-effort) a count of live Claude Code session processes (excludes the desktop app and its Electron helpers; does not separately count in-process subagents/teammates, which share their parent session’s process and memory). Read-only and cheap; wrapped so a slow or failing probe never blocks the hook.",
+      "title": "Machine capacity probe (deprecated, no effect)",
+      "description": "Deprecated since 0.36.1 and ignored: the capacity line is now part of the session-start resource line, controlled by shared_resources_line. A config that still sets this option keeps working and changes nothing. The line estimates how many concurrent Claude Code SESSIONS this machine can carry right now, derived from free memory, cpu count, and (best-effort) a count of live Claude Code session processes (excludes the desktop app and its Electron helpers; does not separately count in-process subagents/teammates, which share their parent session’s process and memory). Read-only and cheap; wrapped so a slow or failing probe never blocks the hook.",
       "default": true
     },
     "capacity_per_agent_mb": {
@@ -1002,6 +1038,36 @@
       "title": "New-file tripwire",
       "description": "Count the new files a helper creates that its brief does not name (the brief is the first user message of the helper's transcript; its requested output, its detail or handoff file and its scratchpad never count). A lookup, research, survey, explore or verify helper is denied at the first one (\"Your brief asks for no new files: report the proposal instead.\"); a writer gets one note at the third and is denied from the fourth (\"Check in with the lead before building more beyond the brief.\"). The lead's own session is never counted. Off = no counting.",
       "default": true
+    },
+    "writer_split": {
+      "type": "boolean",
+      "title": "Writer split warning",
+      "description": "On: when a writer spawn's brief looks too big for one worker, the lead gets a warning with a proposed split by file group (it never blocks), and a writer whose brief names large files gets their top-level symbols and line ranges from the code index. Estimate: 12K tokens base, plus the brief, plus 6K per deliverable, plus twice the named files' size at 2.4 characters per token. Flags: an estimate over writer_split_max_share of the window, more deliverables than writer_split_max_deliverables, or a brief that spans code, a build or install step and a review. Eligible for holdout (holdout_features). Off: zero work and zero output.",
+      "default": true
+    },
+    "writer_split_max_deliverables": {
+      "type": "number",
+      "title": "Writer split: most deliverables",
+      "description": "A writer brief with more deliverables than this is flagged. Default 4 is the shipped value: the doctrine splits briefs of more than about four deliverables into chained stages (0.36.0 build: writers reached the handoff limit after 40 to 90 tool calls).",
+      "default": 4
+    },
+    "writer_split_window_tokens": {
+      "type": "number",
+      "title": "Writer split: window size in tokens",
+      "description": "The context a writer should fit in. Default 150000 is the shipped value, the doctrine's figure of about 150K for one worker. 0 turns the share check off.",
+      "default": 150000
+    },
+    "writer_split_max_share": {
+      "type": "number",
+      "title": "Writer split: most share of the window",
+      "description": "A writer whose estimated footprint passes this share of writer_split_window_tokens is flagged. Default 0.6 is the shipped value: it leaves 40 percent of the window for edits, test output and the handoff.",
+      "default": 0.6
+    },
+    "writer_split_map_budget_tokens": {
+      "type": "number",
+      "title": "Writer split: line-range map budget",
+      "description": "Most tokens (at 2.4 characters per token, the code index's unit) of file line ranges added to a writer's brief. Needs the code index active for the repo. Default 800 is the shipped value. 0 = no map.",
+      "default": 800
     },
     "scope_tripwire_lookup_deny": {
       "type": "number",
@@ -1270,7 +1336,7 @@
     "publish_check": {
       "type": "boolean",
       "title": "UI sign-off check",
-      "description": "Before an Artifact call, or a question asking the operator to approve UI work, add one short note: capture a narrow-width screenshot, try each input once, attach a screenshot or dev URL to the sign-off. Advisory only; never blocks.",
+      "description": "Deprecated in 0.36.1, no-op: the UI sign-off note was cut (no measured benefit). The setting is still accepted and ignored.",
       "default": true
     },
     "question_dialog": {
@@ -1288,7 +1354,7 @@
     "chip_check": {
       "type": "boolean",
       "title": "Chip check",
-      "description": "Before the desktop spawn_task (chip) tool, add one short note: an idle lead that holds the context should do the follow-up itself. Advisory only; never blocks.",
+      "description": "Deprecated in 0.36.1, no-op: the chip note was cut (no measured benefit). The setting is still accepted and ignored.",
       "default": true
     },
     "live_sessions": {

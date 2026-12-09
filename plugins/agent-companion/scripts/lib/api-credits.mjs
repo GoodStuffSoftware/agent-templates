@@ -229,9 +229,27 @@ export function resolveTargets(category, cfg, explicit = null) {
     const n = String(explicit).trim().toLowerCase();
     if (!targets[n]) throw new TargetError(`unknown target "${String(explicit).slice(0, 40)}" (known: ${known()})`);
     const at = list.indexOf(n);
-    names = at < 0 ? [n] : list.slice(at);
+    // 0.36.1: a pinned REVIEW target starts the walk and every other target of the review list follows, in list order, so a pin on
+    // the overflow org that is exhausted still fails over to the main org (and the reverse). Other categories keep the old rule:
+    // only the targets after the pin.
+    if (category === 'review') names = [n, ...list.filter((x) => x !== n)];
+    else names = at < 0 ? [n] : list.slice(at);
   }
   return names.map((n) => targets[n]);
+}
+
+// 0.36.1: a short code for why a target could not take a run, from the governor's reason text or a run's failure text. Names no
+// key, token or value: it goes into telemetry rows and the runner's command line.
+export function failoverCode(reason) {
+  const t = String(reason || '');
+  if (/no API key|no usable key|key available/i.test(t)) return 'no_key';
+  if (/workspace.{0,40}limit|hit its limit|spend limit/i.test(t)) return 'workspace_limit';
+  if (/enforced_spend|org spend cap|spend cap/i.test(t)) return 'org_spend_cap';
+  if (/credit/i.test(t)) return 'credit';
+  if (/group .*budget|balance:|budget/i.test(t)) return 'budget';
+  if (/pace:/i.test(t)) return 'pace_cap';
+  if (/tripped|API runs failed|BREAKER/i.test(t)) return 'tripped';
+  return 'capped';
 }
 
 export const targetOf = (cfg, name) => ((cfg && cfg.targets) || {})[name || PRIMARY] || builtinPrimary(cfg);
@@ -522,14 +540,20 @@ export function decide(category, { now = Date.now(), cfg = loadConfig(), path = 
     const anchorMap = anchors || readAnchors();
     return mutate(now, cfg, path, (c, cy, led) => {
       let hit = null;
+      const skipped = [];
       for (const t of usable) {
         const r = t.name === PRIMARY
           ? evalPrimary(category, { cfg, c, cy, billing, now, anchor: anchorMap[PRIMARY] || null, led })
           : evalNamed(category, t, { c, cfg, led, now, anchor: anchorMap[String(t.name).toLowerCase()] || null, snap: (targetBilling || {})[t.name] || null });
         if (r.api) { hit = { t, tail: r.tail }; break; }
         reasons.push(t.name === PRIMARY ? r.reason : `target ${t.name}: ${r.reason}`);
+        skipped.push({ target: t.name, code: failoverCode(r.reason) });
       }
-      if (!hit) return plan(joined());
+      // 0.36.1: every target of a list of two or more is out of reach: say so (the subagent reviewer is the only route left).
+      if (!hit) return plan(chain.length >= 2 && usable.length === chain.length ? `${chain.length === 2 ? 'both API orgs are' : `all ${chain.length} API targets are`} exhausted (${chain.map((t) => t.name).join(', ')}): ${joined()}` : joined());
+      // The targets tried and skipped before the one that answered: the failover the answer names.
+      const failover = skipped.length ? { from: skipped[0].target, why: skipped[0].code, skipped } : null;
+      const fo = failover ? `failing over to ${hit.t.name}: ${failover.from} ${failover.why}; ` : '';
       const via = hit.t.name === PRIMARY ? '' : ` via ${hit.t.name}`;
       // The answer names the target unless it is the primary AND the list starts at the primary (the old, unset-options shape): a list
       // that starts elsewhere (review=spare,primary) would otherwise run the primary answer on its first entry.
@@ -540,9 +564,9 @@ export function decide(category, { now = Date.now(), cfg = loadConfig(), path = 
         const api = Math.ceil((t + 1) * r - 1e-9) > Math.ceil(t * r - 1e-9);
         if (!peek) c.turn.review = t + 1;
         if (!api) return plan(`alternation: review turn ${t} stays on the plan (target ${(r * 100).toFixed(0)}% api)`);
-        return { decision: 'api', reason: `review turn ${t} on credits${via}: ${hit.tail}`, ...tgt };
+        return { decision: 'api', reason: `review turn ${t} on credits${via}: ${fo}${hit.tail}`, ...tgt, ...(failover ? { failover } : {}) };
       }
-      return { decision: 'api', reason: `${category} on credits${via}${explicit ? ' (explicit target)' : ''}: ${hit.tail}`, ...tgt };
+      return { decision: 'api', reason: `${category} on credits${via}${explicit ? ' (explicit target)' : ''}: ${fo}${hit.tail}`, ...tgt, ...(failover ? { failover } : {}) };
     });
   } catch (e) {
     return plan(`failed closed: ${String((e && e.message) || e).slice(0, 120)}`);

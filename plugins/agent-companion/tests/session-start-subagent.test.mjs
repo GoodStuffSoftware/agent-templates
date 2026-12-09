@@ -25,13 +25,11 @@ function bigClaudeMd(dir) {
   writeFileSync(join(dir, 'CLAUDE.md'), `# Rules\n${'A long standing rule that costs tokens.\n'.repeat(400)}`);
 }
 
-test('memory-budget: the lead gets its notice, a compacting subagent gets nothing', () => {
+test('memory-budget: cut in 0.36.1, silent for the lead and a compacting subagent', () => {
   const { dir, cleanup } = makeFixture();
   try {
     bigClaudeMd(dir);
-    const l = runHook('hooks/memory-budget.mjs', lead(dir), { cwd: dir });
-    assert.equal(l.status, 0, l.stderr);
-    assert.ok(l.json?.hookSpecificOutput?.additionalContext || l.json?.systemMessage, `control must produce a notice: ${l.stdout}`);
+    quiet(runHook('hooks/memory-budget.mjs', lead(dir), { cwd: dir }));
     quiet(runHook('hooks/memory-budget.mjs', worker(dir), { cwd: dir }));
   } finally { cleanup(); }
 });
@@ -78,11 +76,11 @@ test('ladder-check: a compacting subagent is not a process load and gets no noti
   } finally { cleanup(); }
 });
 
-test('capacity-probe and scout-surface already stay silent for a compacting subagent', () => {
+test('the capacity line (advisory-b) and scout-surface already stay silent for a compacting subagent', () => {
   const { dir, stateDir, cleanup } = makeFixture();
   try {
     mkdirSync(stateDir, { recursive: true });
-    quiet(runHook('hooks/capacity-probe.mjs', worker(dir), { cwd: dir }));
+    quiet(runHook('hooks/advisory-b.mjs', worker(dir), { cwd: dir, args: ['--event', 'session-start'] }));
     quiet(runHook('hooks/scout-surface.mjs', worker(dir), { cwd: dir }));
   } finally { cleanup(); }
 });

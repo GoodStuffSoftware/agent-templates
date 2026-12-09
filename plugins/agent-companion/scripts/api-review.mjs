@@ -19,6 +19,7 @@
 //      spend backstop (api_review_hard_usd, $2.00; 0 = none) and a brief file that holds only a path): same fallback. The message
 //      ends with `(review id: rv-...)` when the run was booked: after a fallback to the plan reviewer, the writer runs
 //      `api-credits.mjs record-fallback <review id> --reason <r>` so the weekly report can count the double-spent review.
+// 0.36.1: the turn cap scales with the diff (options api_review_turns_*); a diff over api_review_decline_lines/_files exits 4 at once with reason too_large; a run that hits the cap prints any findings as PARTIAL, then exits 4 (max_turns). Exit-4 rows carry reason, detail, repo, cwd, diffLines, diffFiles, turnCap, turnsUsed.
 // Limits are soft: a review that runs past 8 minutes is logged to long-runs.jsonl and continues; one that passes api_review_soft_usd ($1.00) gets a
 // note (stderr, the review-path label and the ledger entry) and continues. Each paid turn is booked in the ledger as it
 // completes. Run it in the background (run_in_background) and wait for its notification: a foreground Bash call is cut at
@@ -39,7 +40,7 @@ import { briefHash } from '../hooks/lib/sg-review-route.mjs';
 import { apiVerdictFields, recordPostPassDefect } from '../hooks/lib/review-verdict.mjs';
 import { runApi, REVIEW_SYSTEM, reviewLimits, EXIT_OK, EXIT_USAGE, EXIT_UNAVAILABLE, EXIT_FAILED } from './lib/api-run.mjs';
 import { runApiSdk, DEFAULT_SDK_VERSION } from './lib/api-sdk-run.mjs';
-import { loadConfig, resolveTargets, decide, TargetError, PRIMARY } from './lib/api-credits.mjs';
+import { loadConfig, resolveTargets, decide, failoverCode, TargetError, PRIMARY } from './lib/api-credits.mjs';
 
 const DIFF_CAP = 150000;
 const BRIEF_CAP = 60000;
@@ -111,7 +112,65 @@ export function gitDiff(cwd, range) {
   let diff = git(['diff', range]);
   let note = '';
   if (diff.length > DIFF_CAP) { diff = diff.slice(0, DIFF_CAP); note = `\n[diff cut at ${DIFF_CAP} characters: read the remaining changed files with read_file]`; }
-  return { stat, diff, note };
+  // Size of the change: added plus removed lines and changed files (a binary file counts as a file with no lines).
+  let lines = 0;
+  let files = 0;
+  try {
+    for (const l of git(['diff', '--numstat', range]).split(/\r?\n/)) {
+      const m = /^(\d+|-)\t(\d+|-)\t/.exec(l);
+      if (!m) continue;
+      files += 1;
+      lines += (Number(m[1]) || 0) + (Number(m[2]) || 0);
+    }
+  } catch { /* the size is only used to scale the turn cap: unknown counts as zero */ }
+  return { stat, diff, note, lines, files };
+}
+
+// 0.36.1: the turn cap scales with the diff. Floor, step and ceiling are options (defaults measured on the 0.36.0 diffs: see plugin.json).
+export const TURN_DEFAULTS = { floor: 30, per100Lines: 3, perFile: 1, ceiling: 90, declineLines: 6000, declineFiles: 60 };
+const num = (v, d) => { const n = Number(v); return v !== '' && v !== null && v !== undefined && Number.isFinite(n) && n >= 0 ? n : d; };
+export function turnLimits(get = (k, d) => d) {
+  return {
+    floor: Math.max(1, num(get('api_review_turns_floor', TURN_DEFAULTS.floor), TURN_DEFAULTS.floor)),
+    per100Lines: num(get('api_review_turns_per_100_lines', TURN_DEFAULTS.per100Lines), TURN_DEFAULTS.per100Lines),
+    perFile: num(get('api_review_turns_per_file', TURN_DEFAULTS.perFile), TURN_DEFAULTS.perFile),
+    ceiling: num(get('api_review_turns_ceiling', TURN_DEFAULTS.ceiling), TURN_DEFAULTS.ceiling),
+    declineLines: num(get('api_review_decline_lines', TURN_DEFAULTS.declineLines), TURN_DEFAULTS.declineLines),
+    declineFiles: num(get('api_review_decline_files', TURN_DEFAULTS.declineFiles), TURN_DEFAULTS.declineFiles),
+  };
+}
+// floor + per100Lines per 100 changed lines + perFile per file, rounded up, never below the floor and never above the ceiling (a ceiling below the floor is the floor).
+export function turnCap({ lines = 0, files = 0 }, lim = TURN_DEFAULTS) {
+  const raw = lim.floor + (lim.per100Lines * lines) / 100 + lim.perFile * files;
+  return Math.max(lim.floor, Math.min(Math.max(lim.ceiling, lim.floor), Math.ceil(raw)));
+}
+// Why a diff is declined before any API call, or null. A threshold of 0 turns that test off.
+export function tooLarge({ lines = 0, files = 0 }, lim = TURN_DEFAULTS) {
+  if (lim.declineLines > 0 && lines > lim.declineLines) return `${lines} changed lines is over the ${lim.declineLines} limit (option api_review_decline_lines)`;
+  if (lim.declineFiles > 0 && files > lim.declineFiles) return `${files} changed files is over the ${lim.declineFiles} limit (option api_review_decline_files)`;
+  return null;
+}
+// The code an exit-4 telemetry row carries in `reason`; the full text stays in `detail`.
+export function reasonCode(text, hint = '') {
+  if (hint) return hint;
+  const t = String(text || '');
+  if (/maximum number of turns/i.test(t)) return 'max_turns';
+  if (/range head|one ref, not a range|temporary worktree/i.test(t)) return 'range_head';
+  if (/brief file/i.test(t)) return 'brief_file';
+  if (/cannot read the diff/i.test(t)) return 'diff_unreadable';
+  if (/no VERDICT line|cut off/i.test(t)) return 'no_verdict';
+  if (/no new message or tool result|no response for/i.test(t)) return 'hung';
+  if (/spend backstop|spend limit|spend cap/i.test(t)) return 'spend_cap';
+  if (/workspace|credit|HTTP 40[123]|usage policy/i.test(t)) return 'unavailable';
+  return 'other';
+}
+// owner/name of the origin remote, or null when unknown.
+export function repoOf(cwd) {
+  try {
+    const u = execFileSyncHidden('git', ['remote', 'get-url', 'origin'], { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+    const m = /[:/]([^/:]+)\/([^/]+?)(?:\.git)?\/?$/.exec(u);
+    return m ? `${m[1]}/${m[2]}` : null;
+  } catch { return null; }
 }
 
 // The reviewer reads the files in --cwd, but the diff is of the range: a working tree that is not at the range head would show it
@@ -203,6 +262,17 @@ export function buildPrompt({ brief, diffRef, writer, risk = '', stat = '', diff
   ].join('\n');
 }
 
+// The exact fallback the lead uses when a diff is declined before any API call.
+export function declineText({ big, diffRef, briefFile }) {
+  return `API review failed: too_large: ${big}; declined before any API call, nothing was spent\nFallback: spawn the plan reviewer as a subagent (Agent tool, the reviewer type the review table names for this risk) with the same brief (${briefFile}) and the diff range ${diffRef}. No record-fallback is needed: nothing was booked.`;
+}
+// Findings the reviewer wrote before the turn cap ended it, marked PARTIAL; '' when it wrote none worth printing.
+export function partialText(text, { cap, used } = {}) {
+  const t = String(text || '').trim();
+  if (t.length < 80) return '';
+  return `PARTIAL (the reviewer hit the turn cap, ${used ?? '?'} of ${cap} turns, before its VERDICT: these findings are unverified, not a review; run the subagent reviewer for the verdict)\n${t}`;
+}
+
 function parse(argv) {
   const o = { cmd: argv[0] };
   for (let i = 1; i < argv.length; i++) {
@@ -243,9 +313,23 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
   // readers fold on, from --session-id / --tool-use-id (the guard passes them); this row is the verdict row of a routed review.
   let briefText = '';
   let projectTier = '';
+  // 0.36.1: what a failed row adds: where it ran (repo, cwd), a reason code (the full text moves to detail), and the diff size and turn cap once known.
+  const info = { lines: null, files: null, cap: null, used: null, code: '' };
+  // 0.36.1: the failover record every row carries: the org tried first, the org that ran, and the reason code (no key or value ever goes in). The spawn guard
+  // passes --failover-from/--failover-why when its own governor answer already skipped an exhausted org before this run started.
+  const saneName = (v) => (typeof v === 'string' && /^[a-z0-9][a-z0-9_-]{0,40}$/.test(v) ? v : null);
+  const preFrom = saneName(o['failover-from']);
+  const preWhy = typeof o['failover-why'] === 'string' && /^[a-z_]{1,24}$/.test(o['failover-why']) ? o['failover-why'] : 'capped';
+  const fo = { tried: preFrom, used: null, why: preFrom ? preWhy : null };
   const routeRow = (ok, exit, text = null, reason = null) => {
     try {
-      const row = { at: new Date().toISOString(), source: 'api-review', route: 'api', route_reason: 'api', review_id: reviewId, diff_ref: String(o['diff-ref']).slice(0, 120), model: o.model, ok, exit, ...(reason ? { reason: String(reason).slice(0, 300) } : {}), ...(briefText ? { brief_hash: briefHash(briefText) } : {}) }; // brief_hash: the guard's repeat check
+      const fail = !ok && exit === EXIT_FAILED;
+      const failFields = fail ? {
+        repo: repoOf(o.cwd) || null, cwd: String(o.cwd || '').slice(0, 300),
+        ...(info.lines !== null ? { diffLines: info.lines, diffFiles: info.files } : {}),
+        ...(info.cap !== null ? { turnCap: info.cap } : {}), ...(info.used !== null ? { turnsUsed: info.used } : {}),
+      } : {};
+      const row = { at: new Date().toISOString(), source: 'api-review', route: 'api', route_reason: 'api', review_id: reviewId, diff_ref: String(o['diff-ref']).slice(0, 120), model: o.model, ok, exit, ...(reason ? (fail ? { reason: reasonCode(reason, info.code), detail: String(reason).slice(0, 300) } : { reason: String(reason).slice(0, 300) }) : {}), ...failFields, target_tried: fo.tried, target_used: fo.used, failover_reason: fo.why, ...(briefText ? { brief_hash: briefHash(briefText) } : {}) }; // brief_hash: the guard's repeat check
       const v = ok && text ? apiVerdictFields({ text, brief: briefText, sid: o['session-id'], tu: o['tool-use-id'], writer: o.writer, model: o.model, effort: o.effort, risk: o.risk, projectTier, branch: o.branch }) : null;
       if (v) Object.assign(row, v);
       appendLog('review-verdicts.jsonl', row);
@@ -277,6 +361,18 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
   async function reviewIn(cwd) {
   let d;
   try { d = gitDiff(cwd, diffRange); } catch (e) { const why = `cannot read the diff ${o['diff-ref']} in ${cwd}`; out(`API review failed: ${why}`); routeRow(false, EXIT_FAILED, null, why); return EXIT_FAILED; }
+  info.lines = d.lines; info.files = d.files;
+  const lim = turnLimits((k, def) => opt(k, def));
+  // An explicit --max-turns wins over the scaled cap.
+  const turnsFor = o['max-turns'] ? Number(o['max-turns']) : turnCap(d, lim);
+  info.cap = turnsFor;
+  const big = tooLarge(d, lim);
+  if (big) {
+    out(declineText({ big, diffRef: o['diff-ref'], briefFile: o['brief-file'] }));
+    info.code = 'too_large';
+    routeRow(false, EXIT_FAILED, null, `too large: ${big}`);
+    return EXIT_FAILED;
+  }
   const runner = chooseRunner({ flag: o.runner, option: opt('api_review_runner', '') });
   // The ledger meta carries the stated risk and the project's tier, so the weekly report can split API reviews like the others (this path bypasses the spawn guard).
   try { projectTier = tierFor(o.cwd).tier || ''; } catch { projectTier = ''; }
@@ -295,7 +391,7 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
       prompt: buildPrompt({ brief, diffRef: o['diff-ref'], writer: o.writer, risk: o.risk, shell: true, tempTree: !!temp, ...d }),
       model: o.model, effort: o.effort || null, cwd, category: 'review', meta,
       maxUsd, softUsd, reviewId, ...(tgt ? { target: tgt } : {}),
-      ...(o['max-turns'] ? { maxTurns: Number(o['max-turns']) } : {}),
+      maxTurns: turnsFor,
       sdkVersion: String(opt('api_sdk_version', DEFAULT_SDK_VERSION)),
       userGuards: opt('api_review_user_guards', true),
       requireVerdict: true, env, ...(sdk ? { sdk } : {}), ...(loadSdk ? { load: loadSdk } : {}),
@@ -308,7 +404,7 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
     system: fetchSystem(REVIEW_SYSTEM, readProjectRules(cwd)),
     model: o.model, effort: o.effort || null, cwd, category: 'review', meta,
     maxUsd, softUsd, reviewId, ...(tgt ? { target: tgt } : {}),
-    ...(o['max-turns'] ? { maxTurns: Number(o['max-turns']) } : {}),
+    maxTurns: turnsFor,
     ...(o['max-tokens'] ? { maxTokens: Number(o['max-tokens']) } : {}),
     requireVerdict: true, ...(clock ? { clock } : {}),
     env, ...(fetchImpl ? { fetchImpl } : {}), ...(endpoint ? { endpoint } : {}), ...(sleep ? { sleep } : {}),
@@ -321,20 +417,31 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
   let tgt = chain[0].name === PRIMARY ? null : chain[0].name;
   let attempts = 1;
   let failedOver = null; // {from, why}: the last failover, named on the result line
+  if (!fo.tried) fo.tried = tgt || PRIMARY;
+  fo.used = tgt || PRIMARY;
   let r = await runOnce(tgt);
+  let exhaustedNote = '';
   while (!r.ok && (r.capped || r.keyFailed)) {
     const at = chain.findIndex((t) => t.name === (tgt || PRIMARY));
-    const next = chain[at + 1];
-    if (!next) break;
-    let nd;
-    try { nd = decide('review', { cfg: cfgEff, env, target: next.name, ...(now ? { now } : {}) }); } catch { break; }
-    if (nd.decision !== 'api') break;
+    // 0.36.1: the next target the governor still answers api for, skipping any that is itself exhausted; none left is the both-exhausted result.
+    let nd = null;
+    for (const next of chain.slice(at + 1)) {
+      let d1;
+      try { d1 = decide('review', { cfg: cfgEff, env, target: next.name, ...(now ? { now } : {}) }); } catch { continue; }
+      if (d1.decision === 'api' && (d1.target || PRIMARY) === next.name) { nd = d1; break; }
+    }
+    if (!nd) {
+      if (chain.length >= 2) exhaustedNote = `${chain.length === 2 ? 'both API orgs are' : `all ${chain.length} API targets are`} exhausted (${chain.map((t) => t.name).join(', ')}); last: `;
+      break;
+    }
     // The failed attempt's own ledger error and notes are said now: only the last attempt's are printed after the loop.
     if (r.ledgerError) err(`target ${tgt || PRIMARY}: ${r.ledgerError}`);
     for (const n of r.notes || []) err(`API review note: target ${tgt || PRIMARY}: ${n}`);
     err(r.keyFailed ? `API review note: target ${tgt || PRIMARY} has no usable key (${String(r.reason).slice(0, 80)}); skipping to ${nd.target || PRIMARY}` : `API review note: target ${tgt || PRIMARY} is capped (${String(r.reason).slice(0, 80)}); failing over to ${nd.target || PRIMARY}`);
     failedOver = { from: tgt || PRIMARY, why: r.keyFailed ? 'had no usable key' : `was capped (${String(r.reason).split(':')[0].trim().slice(0, 40)})` };
+    fo.why = r.keyFailed ? 'no_key' : failoverCode(r.reason);
     tgt = nd.target && nd.target !== PRIMARY ? nd.target : null;
+    fo.used = tgt || PRIMARY;
     attempts += 1;
     reviewId = `${baseReviewId}-${attempts}`;
     r = await runOnce(tgt);
@@ -343,7 +450,11 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`), 
   for (const n of r.notes || []) err(`API review note: ${n}`);
   if (!r.ok) {
     const idNote = r.ledgerError ? '' : ` (review id: ${reviewId})`; // no ledger entry, no id to record a fallback against
+    info.used = Number.isFinite(Number(r.turns)) ? Number(r.turns) : null;
+    if (r.maxTurns || /maximum number of turns/i.test(String(r.reason))) info.code = 'max_turns';
+    if (exhaustedNote) { r.reason = `${exhaustedNote}${String(r.reason).slice(0, 120)}`; r.unavailable = true; fo.why = fo.why || failoverCode(r.reason); }
     out(r.unavailable ? `API review unavailable: ${r.reason}${idNote}` : `API review failed: ${r.reason}${idNote}`);
+    if (info.code === 'max_turns') { const p = partialText(r.partialText, { cap: turnsFor, used: info.used }); if (p) out(p); }
     routeRow(false, r.unavailable ? EXIT_UNAVAILABLE : EXIT_FAILED, null, r.reason);
     return r.unavailable ? EXIT_UNAVAILABLE : EXIT_FAILED;
   }

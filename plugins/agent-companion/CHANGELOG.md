@@ -2,6 +2,18 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.1 — 2026-12-08
+
+- **API review turn cap scales with the diff.** Big diffs get more turns (30 to 90) or are declined at once as too_large, a capped run prints its findings as PARTIAL, and exit-4 telemetry rows now record repo, cwd, reason code and diff size.
+- **Review failover between API orgs.** When one org's budget, cap, credit or quota is exhausted, including a pinned target, the review moves to the other org and falls back to the subagent only when both are exhausted; rows record `target_tried`, `target_used` and `failover_reason`.
+- **Writer split warning.** The lead is warned when a writer brief looks too big for one worker, with a proposed split, and writers get line ranges of large files from the code index.
+- **Transcript search filters.** `search --kind transcript` takes `--session`, `--since` and `--cwd`, `--json` hits carry the cwd, and `stats --json` probes the transcript store.
+- **Fewer injected notes.** The catch-up note lists new scout flags once. The scope clause, namegate note, status checks and memory budget notice are gone; their options stay as no-ops.
+- **Resource gate.** `node --test` over a glob or many files now goes through the queue, the rewrite note is cut to 160 characters, and the capacity line moves into the session resource line (`capacity_probe` is a deprecated no-op).
+- **Shorter injected text.** The self-review block and reporting contract are trimmed, and most standing-rule clauses fire only on briefs that mention their topic. The long procedures live in `docs/SELF-REVIEW.md`.
+- **Hooks start faster, handoff notices are shorter.** Hook startup caches compiled code and loads the feature registry on demand, and the worker handoff notice and writer clause lose about half their text. The lazy registry needs Node 20.19+ or 22.12+; on an older Node, holdouts fail open (off).
+- **Release-watch and PR-wait.** `release-watch status` prints a short per-version summary and takes `--json`, `--version` and `--flags-only`; `--full --json` keeps the old shape. A cancelled duplicate run that a concurrency group superseded no longer fails `pr-wait` while a run of the same workflow passed or is still going, and a workflow whose runs were all cancelled is reported as CANCELLED. The ci-status streak skips a cancelled run when another run of the same commit did not end cancelled.
+
 ## 0.36.0 — 2026-12-07
 
 - **Added: own code index (`code_store`, `code_index`).** A local index of the definitions and text of your repos across projects (SQLite with FTS5 and tree-sitter grammars, fetched and hash-checked at the first build). `scripts/code-index.mjs` answers `search`, `outline` and more with one capped answer. With `code_index` on, a session-start line and a spawn line point agents at it, and whole-word or fixed-string `grep` and `rg` calls in Bash are rewritten to an index answer that prints what grep would print (one in 20 is checked against the real grep; two mismatches in 24 hours switch the rewrite off for that repo). `code_index_read_narrow` narrows a whole-file Read to the symbol just searched for. `code_index_projects` selects the repos; unset or empty applies to no repo. See [docs/CODE-INDEX.md](docs/CODE-INDEX.md).

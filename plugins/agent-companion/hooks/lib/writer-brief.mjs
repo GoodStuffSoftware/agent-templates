@@ -22,9 +22,9 @@ import { scopeKind } from './scope-rule.mjs';
 
 export const WRITER_MARKER = '[agent-companion: writer]';
 export const STAGING_THRESHOLD = 4; // more than this many deliverables: staged
-export const HANDOFF_SENTENCE = 'Finish the task; but on the context handoff notice, finish the current step, commit and push WIP, write <task>-handoff.md (done, remaining, files touched, branch and sha, the exact next step), and return "DONE: partial, handoff at <path>".';
-export const TEST_SENTENCE = 'While fixing, run only the affected test files; run the full suite once at the end, in the background (unless a tier clause below says the lead runs it).';
-export const STAGING_SENTENCE = 'Work in stages in the brief\'s order; commit after each stage; at the handoff notice, stop at the next stage boundary.';
+export const HANDOFF_SENTENCE = 'Finish the task; at the handoff notice finish the step, commit and push WIP, write <task>-handoff.md, return "DONE: partial, handoff at <path>".';
+export const TEST_SENTENCE = 'Fixing: affected tests only; full suite once at the end, in the background (unless a tier clause says the lead runs it).';
+export const STAGING_SENTENCE = 'Work in stages, commit each; at the notice stop at the stage boundary.';
 
 const ITEM = /^(?:(\d{1,9})[.)]|[-*+])(?=[ \t])/;
 const DECL = new RegExp(`^(?:\\*\\*|__)?(?:${DIRECTIVE_LABELS.join('|')})(?:\\*\\*|__)?[ \\t]*:`, 'i');

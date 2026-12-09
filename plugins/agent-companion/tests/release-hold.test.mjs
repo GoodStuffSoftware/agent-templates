@@ -776,7 +776,7 @@ test('inert hold file: a hand-written record (with or without scope) is no hold 
 
 test('inert hold file: status shows the ignored line, and clear removes the record without announcing a lift', () => withFx(() => {
   putHold({ at: '2026-03-01T12:00:00.000Z', reason: 'weekly usage 2%/h' }); ageHold();
-  const r = spawnSync(process.execPath, [join(PLUGIN_ROOT, 'scripts', 'release-watch.mjs'), 'status'], { encoding: 'utf8', env: { ...process.env }, windowsHide: true });
+  const r = spawnSync(process.execPath, [join(PLUGIN_ROOT, 'scripts', 'release-watch.mjs'), 'status', '--full'], { encoding: 'utf8', env: { ...process.env }, windowsHide: true });
   assert.match(r.stdout, /ignored hold file not written by the release-watch check: weekly usage 2%\/h/);
   assert.doesNotMatch(r.stdout, /HOLD since/);
   const c = S.clear({ by: 'operator' });
@@ -938,12 +938,12 @@ test('ignored hold file: status --json shows ignoredHold; CLI clear removes it a
   putHold({ at: SINCE, reason: 'weekly usage 2%/h' }); ageHold();
   const script = join(PLUGIN_ROOT, 'scripts', 'release-watch.mjs');
   const run = (a) => spawnSync(process.execPath, [script, ...a], { encoding: 'utf8', env: { ...process.env }, windowsHide: true });
-  const j = JSON.parse(run(['status', '--json']).stdout);
+  const j = JSON.parse(run(['status', '--full', '--json']).stdout);
   assert.equal(j.hold, null);
   assert.equal(j.ignoredHold.reason, 'weekly usage 2%/h');
   assert.match(run(['clear']).stdout, /removed a hold file the release-watch check did not write/);
   assert.equal(existsSync(holdFile()), false);
-  assert.equal(JSON.parse(run(['status', '--json']).stdout).ignoredHold, null);
+  assert.equal(JSON.parse(run(['status', '--full', '--json']).stdout).ignoredHold, null);
 }));
 
 test('ignored hold file: the operator typing "clear hold" removes it and the notice says the check did not write it', () => withFx(() => {

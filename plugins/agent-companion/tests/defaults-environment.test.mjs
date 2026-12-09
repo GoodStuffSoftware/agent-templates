@@ -85,5 +85,6 @@ test('the text built-in rules inject is byte-identical to 0.31.51 before the not
   const rows = defaultRules().filter((r) => r.id !== 'child-coordinator-messages' && r.id !== 'knowledge-check-howto' && r.id !== 'cloud-test-lead' && r.id !== 'cloud-test-worker').map((r) => [r.id, r.then, r.thenLater ?? null, r.after ?? null].map(mask));
   const sha = createHash('sha256').update(JSON.stringify(rows)).digest('hex').slice(0, 12);
   // Baseline taken from the settings-home branch before the notes were added. A deliberate wording change updates this hash (0.31.54: the resume-doctrine handoff clause; 0.31.65: the delegate-first writer-brief sentence; 0.31.66: diff-cap leg tightened delegate-first, resume-doctrine and lead-brevity wording; 0.31.66 round: trimmed delegate-first, resume-doctrine and lead-effort-check again to fit the lead-child block with 50 characters of headroom; 0.31.68: event-turn-quiet full text lost two sentences the short form and the one-line cap already carry).
-  assert.equal(sha, ['2781d8', '0ef4b9'].join(''));
+  // 0.36.1: updated on purpose. The only change from the 0.31.68 pin is the "Never Read a whole file over about 300 lines" sentence added to worker-one-wait and worker-one-wait-operate; every other rule is unchanged.
+  assert.equal(sha, ['5833cb', 'ab802b'].join(''));
 });

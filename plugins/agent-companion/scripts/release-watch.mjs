@@ -3,7 +3,8 @@
 //
 //   release-watch.mjs tick                    run the checks that are due (a scheduled job runs this every 10 min);
 //                                             also writes the hold when a flag went unanswered. Exits 0 always.
-//   release-watch.mjs status [--all] [--json]  print the schedule, each check's verdict and metrics, the flag and the hold
+//   release-watch.mjs status [--version X] [--flags-only] [--json]  short per-version summary, the open flags, or JSON; the full text goes to a detail file whose path prints last
+//   release-watch.mjs status --full [--all] [--json]  the full output: the schedule, each check's verdict and metrics, the flag and the hold
 //   release-watch.mjs clear [--by <who>] [--json]  clear the flag and lift the hold; prints the sessions the hold held (message each)
 //   release-watch.mjs held [--json]          list the sessions shown the hold notice or refused by it
 //   release-watch.mjs check --since <ISO> [--base-from <ISO>] [--days 7] [--sample 500]   one-shot, prints JSON + flags
@@ -12,8 +13,8 @@
 // newest installed agent-companion copy. After sleep, every due check is covered by ONE run and marked done.
 // Hold: option release_watch_hold_minutes (default 30; 0 = notify only).
 
-import { readFileSync, readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, readdirSync, statSync, openSync, readSync, closeSync, writeFileSync, mkdirSync } from 'node:fs';
+import { join, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { claudeDir, stateRootPath, opt } from '../hooks/lib/context.mjs';
 import * as S from '../hooks/lib/release-watch-state.mjs';
@@ -1164,13 +1165,76 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
   return lines.join('\n');
 }
 
+// ---------- status: per-version data, short text, detail file (0.36.1) ----------
+const stateWord = (r) => (r.status === 'finished' ? 'closed' : r.status === 'insufficient-data' ? 'insufficient-data' : r.status === 'waiting-chain' ? 'waiting-chain' : 'watching');
+const flagDetail = (x) => `${x.name}=${x.value}${x.detail ? ' (' + x.detail + ')' : ''}${x.confirmed === false ? ' [unconfirmed]' : ''}`;
+
+// The contract a local service reads: { generatedAt, detailPath, versions: [{ version, installedAt, state, check: { n, of, nextAt }, hold, flags: [{ id, kind, detail, since, acknowledged }] }] }.
+export function statusData(at = S.now(), { version = null, detailPath = null } = {}) {
+  const rs = migrateRun(S.readJson(S.paths().run));
+  const flag = S.readFlag(); const open = S.flagIsOpen(flag);
+  const hold = S.readHold(); const holding = !!(hold && !hold.clearedAt && S.isOwnHold(hold));
+  const rels = rs ? rs.releases : [];
+  let versions = rels.map((r, i) => {
+    const nextI = r.due.findIndex((d, k) => !r.done.includes(k));
+    const mine = open && (flag.version ? flag.version === r.version : i === rels.length - 1);
+    return {
+      version: r.version ?? null,
+      installedAt: iso(r.T),
+      state: stateWord(r),
+      check: { n: nextI < 0 ? null : nextI + 1, of: r.due.length, nextAt: nextI < 0 ? null : iso(r.due[nextI]) },
+      hold: mine && holding,
+      flags: mine ? flag.flags.map((x) => ({ id: `${r.version ?? '?'}:${x.name}`, kind: x.name, detail: flagDetail(x), since: flag.openedAt, acknowledged: !!flag.ackedAt })) : [],
+    };
+  });
+  if (version) versions = versions.filter((v) => v.version === version);
+  return { generatedAt: iso(at), detailPath, versions };
+}
+
+// One line per open flag, "<version>: <kind> <detail>", or "no open flags".
+export function flagsOnlyText(data) {
+  const l = data.versions.flatMap((v) => v.flags.map((f) => `${v.version ?? '?'}: ${f.kind} ${f.detail}`));
+  return l.length ? l.join('\n') : 'no open flags';
+}
+
+// Short per-version summary. The old full text is `status --full`; it is also what the detail file holds.
+export function summaryText(data) {
+  const lines = data.versions.map((v) => {
+    const c = v.check;
+    const chk = c.n ? `check ${c.n} of ${c.of} next ${c.nextAt.slice(0, 16)}Z` : `${c.of} checks done`;
+    return `release ${v.version ?? '?'} installed ${v.installedAt.slice(0, 16)}Z: ${v.state}, ${chk}, ${v.flags.length ? `${v.flags.length} open flag${v.flags.length === 1 ? '' : 's'}` : 'no open flags'}${v.hold ? ', HOLD' : ''}`;
+  });
+  if (!lines.length) lines.push('no watch armed for this selection');
+  for (const v of data.versions) for (const f of v.flags) lines.push(`  ${v.version ?? '?'}: ${f.kind} ${f.detail}${f.acknowledged ? ' [answered]' : ''}`);
+  return lines.join('\n');
+}
+
+// Writes the full text status (all metrics) to the state dir and returns its path ('' when the write fails).
+export function writeStatusDetail(at) {
+  try {
+    const p = join(dirname(S.paths().run), 'release-watch-status.txt');
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, status(at, { all: true }) + '\n');
+    return p;
+  } catch { return ''; }
+}
+
 function argOf(A, n) { const i = A.indexOf(n); return i >= 0 ? A[i + 1] : undefined; }
 
 export function main(A = process.argv.slice(2)) {
   const cmd = A[0];
   try {
     if (cmd === 'tick') { const r = tick(); if (A.includes('--json')) console.log(JSON.stringify(r)); return 0; }
-    if (cmd === 'status') { console.log(status(S.now(), { all: A.includes('--all'), json: A.includes('--json') })); return 0; }
+    if (cmd === 'status') {
+      const at = S.now();
+      // --full keeps the old output (tests and the hold-message flow read its lines); the detail path goes last.
+      if (A.includes('--full')) { console.log(status(at, { all: A.includes('--all'), json: A.includes('--json') })); if (!A.includes('--json')) { const d = writeStatusDetail(at); if (d) console.log('detail: ' + d); } return 0; }
+      const detail = writeStatusDetail(at);
+      const data = statusData(at, { version: argOf(A, '--version') || null, detailPath: detail });
+      if (A.includes('--json')) console.log(JSON.stringify(data, null, 1));
+      else console.log((A.includes('--flags-only') ? flagsOnlyText(data) : summaryText(data)) + (detail ? '\ndetail: ' + detail : ''));
+      return 0;
+    }
     if (cmd === 'held') {
       // While held: the sessions recorded so far. After a lift nobody has claimed yet (the tick lifted it, say): the sessions still owed a message.
       const active = S.isHoldActive();
@@ -1204,7 +1268,7 @@ export function main(A = process.argv.slice(2)) {
       const verdict = e.verdict === 'flag' ? `FLAG ${e.flags.map((x) => x.name).join(', ')}` : e.verdict;
       console.log(JSON.stringify({ ...m, verdict, flags: e.flags, metrics: e.metrics }, null, 1)); return 0;
     }
-    console.error('usage: release-watch.mjs tick | status [--all] [--json] | clear [--by <who>] [--json] | held [--json] | dismiss --cause designed|miscount --reason "<evidence>" | verdict --real|--false --cause "<text>" | check --since <ISO> [--base-from <ISO>] [--days N] [--sample N]');
+    console.error('usage: release-watch.mjs tick | status [--version X] [--flags-only] [--json] [--full [--all]] | clear [--by <who>] [--json] | held [--json] | dismiss --cause designed|miscount --reason "<evidence>" | verdict --real|--false --cause "<text>" | check --since <ISO> [--base-from <ISO>] [--days N] [--sample N]');
     return 2;
   } catch (e) { console.error(String(e && e.message || e)); return cmd === 'tick' ? 0 : 1; }
 }

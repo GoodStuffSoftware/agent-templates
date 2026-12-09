@@ -130,7 +130,7 @@ test('the CI-red note and the generic scout-signal block are independent: scout_
   } finally { cleanup(); rmSync(repoDir, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
-test('both fire together: CI-red note plus the generic scout-signal block, combined in one output', () => {
+test('CI-red note stays; the cut passive scout list adds nothing to it', () => {
   const { cleanup } = makeFixture();
   const repoDir = makeRepoDir('git@github.com:someowner/somerepo.git');
   try {
@@ -141,6 +141,6 @@ test('both fire together: CI-red note plus the generic scout-signal block, combi
     const res = runHook('hooks/scout-surface.mjs', { session_id: 'sess-8', cwd: repoDir }, { cwd: repoDir });
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.json.hookSpecificOutput.additionalContext, /main CI red since/);
-    assert.match(res.json.hookSpecificOutput.additionalContext, /zero_denials/);
+    assert.doesNotMatch(res.json.hookSpecificOutput.additionalContext, /zero_denials/, 'the passive list is cut in 0.36.1');
   } finally { cleanup(); rmSync(repoDir, { recursive: true, force: true, maxRetries: 3 }); }
 });

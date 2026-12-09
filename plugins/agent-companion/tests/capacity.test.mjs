@@ -1,4 +1,4 @@
-// Tests for scripts/capacity.mjs and hooks/capacity-probe.mjs.
+// Tests for scripts/capacity.mjs and the capacity line of hooks/advisory-b.mjs (session-start).
 //
 // All the decision logic (computeHeadroomGB / computeConcurrencyBudget /
 // computePolicy / computeBudget) is pure math tested with synthetic numbers
@@ -10,8 +10,9 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { makeFixture, runHook, runScript, assertNotRealHome } from './helpers.mjs';
 import {
   computeHeadroomGB,
@@ -26,6 +27,7 @@ import {
 } from '../scripts/capacity.mjs';
 
 const PLUGIN = 'agent-companion';
+const PLUGIN_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 function writeSettings(dir, obj, { file = 'settings.json' } = {}) {
   const claudeDirPath = join(dir, '.claude');
@@ -387,60 +389,48 @@ test('CLI: --per-agent-mb / --headroom-gb / --threshold flags apply', () => {
   assert.equal(res.json.policy, 'idle-teammates-ok'); // threshold 1 is trivially met
 });
 
+
 // ---------------------------------------------------------------------------
-// SessionStart hook: format, gating, and fail-open behaviour
+// The capacity line rides on the advisory-b session-start line (0.36.1: no hook of its own)
 // ---------------------------------------------------------------------------
 
-test('hook: capacity-probe emits a SessionStart additionalContext line', () => {
+const SS = { args: ['--event', 'session-start'] };
+const startPayload = (dir, extra = {}) => ({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'sess-cap-1', cwd: dir, ...extra });
+
+test('advisory-b session-start: a lead gets the capacity line, and there is no capacity-probe hook any more', () => {
   const { dir, cleanup } = makeFixture();
   try {
-    const res = runHook('hooks/capacity-probe.mjs', { session_id: 'sess-cap-1', cwd: dir });
+    const res = runHook('hooks/advisory-b.mjs', startPayload(dir), SS);
     assert.equal(res.status, 0, `stderr=${res.stderr}`);
     assert.ok(res.json, `expected JSON stdout, got: ${res.stdout}`);
     assert.equal(res.json.hookSpecificOutput.hookEventName, 'SessionStart');
-    assert.match(res.json.hookSpecificOutput.additionalContext, /^\[agent-companion\] capacity: /);
+    assert.match(res.json.hookSpecificOutput.additionalContext, /\[agent-companion\] capacity: /);
+    assert.equal(existsSync(join(PLUGIN_DIR, 'hooks', 'capacity-probe.mjs')), false, 'the hook file is gone');
+    assert.doesNotMatch(readFileSync(join(PLUGIN_DIR, 'hooks', 'hooks.json'), 'utf8'), /capacity-probe/, 'and so is its wiring');
   } finally {
     cleanup();
   }
 });
 
-test('hook: capacity-probe passes through silently when capacity_probe option is off', () => {
+test('advisory-b session-start: capacity_probe is a deprecated no-op (off or on, the line is the same)', () => {
   const { dir, cleanup } = makeFixture();
   try {
-    const res = runHook('hooks/capacity-probe.mjs', { session_id: 'sess-cap-2', cwd: dir }, {
-      env: { CLAUDE_PLUGIN_OPTION_CAPACITY_PROBE: 'false' },
-    });
-    assert.equal(res.status, 0, `stderr=${res.stderr}`);
-    assert.equal(res.stdout.trim(), '', 'passthrough must produce empty stdout');
+    const off = runHook('hooks/advisory-b.mjs', startPayload(dir), { ...SS, env: { CLAUDE_PLUGIN_OPTION_CAPACITY_PROBE: 'false' } });
+    assert.match(off.json.hookSpecificOutput.additionalContext, /capacity: /);
   } finally {
     cleanup();
   }
 });
 
-test('hook: capacity-probe passes through silently in a cloud session (CLAUDE_CODE_REMOTE=true)', () => {
+test('advisory-b session-start: no capacity line for a subagent, in a cloud session, or with shared_resources_line off', () => {
   const { dir, cleanup } = makeFixture();
   try {
-    const res = runHook('hooks/capacity-probe.mjs', { session_id: 'sess-cap-cloud', cwd: dir }, { env: { CLAUDE_CODE_REMOTE: 'true' } });
-    assert.equal(res.status, 0, `stderr=${res.stderr}`);
-    assert.equal(res.stdout.trim(), '', 'a cloud sandbox says nothing about the operator machine');
-  } finally {
-    cleanup();
-  }
-});
-
-test('hook: capacity-probe never throws even when the probe itself is made to fail', () => {
-  const { dir, cleanup } = makeFixture();
-  try {
-    // Point AGENT_COMPANION_STATE_DIR at a file (not a dir) -- the same
-    // fail-open shape used by fail-open.test.mjs for the other hooks. The
-    // capacity probe does not read state at all, so this mainly documents
-    // that a broken environment still cannot crash it; the real safety net
-    // is the top-level try/catch around the whole hook body.
-    writeFileSync(join(dir, 'blocked-state-dir'), 'not a directory');
-    process.env.AGENT_COMPANION_STATE_DIR = join(dir, 'blocked-state-dir');
-
-    const res = runHook('hooks/capacity-probe.mjs', { session_id: 'sess-cap-3', cwd: dir });
-    assert.equal(res.status, 0, `capacity-probe must exit 0 even under a broken state dir: stderr=${res.stderr}`);
+    const worker = runHook('hooks/advisory-b.mjs', startPayload(dir, { agent_id: 'worker-cap-1', agent_type: 'general-purpose' }), SS);
+    assert.equal(worker.stdout.trim(), '', 'a subagent that compacted has no use for it');
+    const cloud = runHook('hooks/advisory-b.mjs', startPayload(dir), { ...SS, env: { CLAUDE_CODE_REMOTE: 'true' } });
+    assert.doesNotMatch(cloud.stdout, /capacity:/, 'a cloud sandbox says nothing about the operator machine');
+    const off = runHook('hooks/advisory-b.mjs', startPayload(dir), { ...SS, env: { CLAUDE_PLUGIN_OPTION_SHARED_RESOURCES_LINE: 'false' } });
+    assert.doesNotMatch(off.stdout, /capacity:/);
   } finally {
     cleanup();
   }

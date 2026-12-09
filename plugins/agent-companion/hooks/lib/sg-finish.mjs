@@ -10,18 +10,18 @@ import {
 } from './context.mjs';
 import { matchRules, renderRules, gateSatisfied, logRuleFires } from './rules.mjs';
 import { knowledgeSpawn } from './knowledge-hook.mjs';
-import { buildScopeClause } from './scope-rule.mjs';
 import { buildWriterClause, buildWorktreeClause } from './writer-brief.mjs';
 import { buildCommandsBlock } from './project-commands.mjs';
 import { knowledgeDecision, knowledgeClause, holdKnowledgeNotice } from './knowledge-check.mjs';
 import { applyTierClause } from './tier-clause.mjs';
 import { planLegSpawn } from './opus-writer.mjs';
 import { codeIndexBriefAddition } from './sg-brief.mjs';
+import { planWriterSplit, logWriterSplit } from './writer-split.mjs';
 import { allowWith,combineNotes, commonTypeRoutes } from './sg-helpers.mjs';
 
 export async function finishSpawn({
   selfReviewSuffix, input, isCanary, sid, ladderRewrite, declaredType, declaredRole, declaredTypeRaw, decls,
-  brief, memoryAddition, namegateSuffix, roleInserted, parityRoute, writer, writerInferred, declaredWeight,
+  brief, memoryAddition, roleInserted, parityRoute, writer, writerInferred, declaredWeight,
   autofilled, model, routeLabel, routeLayerNote, route, autofillAdvisory, fit, def, parityFloorLabel,
   parityNote, typeReqIsRung, isPremiumForSpawn, pinned, spawnAlias, browserVariants, isLadderSpawn,
   neededTools, browserVariantFor, missingModelNote, parityNoWriter, writerInferNote, parityNoWriterNote,
@@ -32,6 +32,14 @@ export async function finishSpawn({
   RECOMMEND_CMD, selfReviewExpected,
 }) {
   let knowledgeSuffix = null; // computed once per spawn: withAdditions can run on more than one allow path
+  // Writer split (lib/writer-split.mjs): the footprint estimate, the lead warning and the line-range map. Warn only, never a deny.
+  let split = null;
+  try {
+    const planLegNow = planLegSpawn(declaredType, declaredRole, input.prompt);
+    split = await planWriterSplit({ type: declaredType, role: declaredRole, brief: input.prompt, cwd: p?.cwd, planLeg: planLegNow, session: sid, agent: p?.agent_id, name: input.name });
+  } catch { split = null; /* fail open */ }
+  if (split && split.note) roleNudge = [roleNudge, split.note].filter((x) => typeof x === 'string' && x.trim()).join('\n\n');
+  let splitLogged = false; // withAdditions only runs on an allow path: one row per spawn
   function withAdditions(baseInput) {
     let suffix = '';
     let sentBrief = input.prompt; // a reviewer brief loses an embedded writer tier clause (step 1c)
@@ -65,12 +73,9 @@ export async function finishSpawn({
     } catch { /* fail open: no contract, spawn proceeds untouched */ }
 
     // The read-only PLAN leg of a two-leg type (ROLE: other / plan, lib/legs.mjs) edits nothing: it gets none of the writer clauses
-    // below (scope, writer, tier), which tell a writer to build, commit, push and run the suite.
+    // below (writer, tier), which tell a writer to build, commit, push and run the suite.
     let planLeg = false;
     try { planLeg = planLegSpawn(declaredType, declaredRole, input.prompt); } catch { /* fail open */ }
-
-    // 1b. The scope rule: one short clause by task type or role (lib/scope-rule.mjs).
-    try { if (!planLeg) suffix += buildScopeClause(declaredType, declaredRole, input.prompt); } catch { /* fail open */ }
 
     // 1b2. The writer clause (lib/writer-brief.mjs): handoff, test running, and staging for a brief with more than 4 deliverables.
     try { if (!planLeg) suffix += buildWriterClause(declaredType, declaredRole, input.prompt); } catch { /* fail open */ }
@@ -125,12 +130,14 @@ export async function finishSpawn({
     //    the telemetry row whether or not this spawn is ultimately allowed.
     suffix += memoryAddition || '';
 
-    // 4. Namegate's own brief boilerplate for a worker this guard just named
-    //    (see Gate 4 below): who it is, its lead, its known peers.
-    suffix += namegateSuffix || '';
-
     // 5. The code index line (lib/sg-brief.mjs): one line naming the search command, only when code_index is on and the repo is listed.
     suffix += codeIndexBriefAddition(p, { isCanary });
+
+    // 6. The writer split map (lib/writer-split.mjs): line ranges of the named large files, within writer_split_map_budget_tokens.
+    if (split) {
+      suffix += split.mapSuffix || '';
+      if (!isCanary && !splitLogged) { splitLogged = true; logWriterSplit(split.row); }
+    }
 
     if (!suffix && !roleInserted) return baseInput;
     return { ...(baseInput || input), prompt: `${roleInserted ? `ROLE: ${roleInserted} (inferred)\n` : ''}${sentBrief || ''}${suffix}` };

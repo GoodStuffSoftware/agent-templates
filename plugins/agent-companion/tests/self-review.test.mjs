@@ -64,23 +64,29 @@ test('committed rungs: only ac-sonnet-high (the write leg of the selfReview type
     if (SELF_REVIEW_RUNGS.includes(rung.agent)) {
       assert.ok(block, `${rung.agent} carries the protocol`);
       assert.match(block, new RegExp(`subagent_type: "agent-companion:${rung.agent}"`));
-      assert.match(block, /^ {3}TYPE: code-review$/m);
-      assert.match(block, new RegExp(`^ {3}WRITER: ${rung.model}/${rung.effort}$`, 'm'));
-      assert.match(block, /Land your own work/);
+      assert.match(block, /`code-review`: spawn none/);
+      assert.match(block, new RegExp(`\`WRITER: ${rung.model}/${rung.effort}\``));
+      assert.match(block, /^5\. Land unless/m);
       // Project tiers (0.31.50): the writer states a RISK, applies its tier clause's cell, and marks the reviewer's brief.
-      assert.match(block, /^2\. State `RISK: low\|mid\|high` with the reason, never below the floor/m);
-      assert.match(block, /A cell that names no reviewer skips steps 3-5: go to step 6\./);
-      assert.match(block, /With no tier clause in your brief, use project_tier risk: low = unit tests, land, no reviewer; mid = one reviewer by reading; high = one reviewer reads, then checks the changed behaviour in the running app\./);
-      assert.match(block, /^ {3}ROLE: reviewer\n {3}RISK: <your risk>$/m);
-      assert.match(block, /Return: your report with `RISK:` .* and `REVIEW:` \(the cell that applied\)/);      assert.match(block, /Every release gate stays/);
+      assert.match(block, /^2\. State `RISK: low\|mid\|high` and why, at least your tier clause's floor/m);
+      assert.match(block, /no reviewer: skip to 6/);
+      assert.match(block, /No clause: doc "Risk cells"/);
+      assert.match(readFileSync(join(PLUGIN_ROOT, 'docs', 'SELF-REVIEW.md'), 'utf8'), /With no tier clause in your brief, use project_tier risk: low = unit tests, land, no reviewer; mid = one reviewer by reading; high = one reviewer reads, then checks the changed behaviour in the running app\./);
+      assert.match(readFileSync(join(PLUGIN_ROOT, 'docs', 'SELF-REVIEW.md'), 'utf8'), /^ROLE: reviewer\nRISK: <your risk>$/m);
+      assert.match(block, /^6\. Return: report, `RISK:`, `REVIEW:`/m);
+      assert.match(block, /a gate is pending/);
       assert.match(block, /`REVIEW: lead`/);
-      assert.match(block, /Do one fix round/);
-      assert.match(block, /Never re-review/);
-      assert.match(block, /narrow re-check of blocking findings/);
-      assert.match(block, /never spawn a reviewer/);
-      assert.match(block, /the lead's original brief, verbatim/);
-      assert.match(block, /VERDICT: PASS/);
-      assert.match(block, /verdict line verbatim/);
+      assert.match(block, /One fix round/);
+      assert.match(block, /No second full reviewer/);
+      assert.match(block, /blocker re-check excepted/);
+      assert.match(block, /spawn none/);
+      // 0.36.1 trim kept these two duties as short clauses: the throwaway-test-code skip, and the lead reviewing under REVIEW: lead.
+      assert.match(block, /not throwaway test code only/);
+      assert.match(block, /`REVIEW: lead` line \(the lead reviews then\)/);
+      assert.ok(block.length <= 1775, `${block.length} chars`);
+      assert.match(readFileSync(join(PLUGIN_ROOT, 'docs', 'SELF-REVIEW.md'), 'utf8'), /the lead's original brief, verbatim/);
+      assert.match(readFileSync(join(PLUGIN_ROOT, 'docs', 'SELF-REVIEW.md'), 'utf8'), /VERDICT: PASS/);
+      assert.match(block, /verdict line and review path/);
     } else {
       assert.equal(block, null, `${rung.agent} must not carry the protocol`);
     }
@@ -98,10 +104,9 @@ test('the committed block is byte-identical to a fresh generation (and --check p
 
 test('the protocol carries the incomplete-review rule: no verdict line counts as no review, the writer does not land (committed rungs and the brief text)', () => {
   const rule = (text, where) => {
-    assert.match(text, /returned no verdict line/, where);
-    assert.match(text, /counts as no review: do not land or merge/, where);
-    assert.match(text, /\"review incomplete\"/, where);
-    assert.match(text, /the lead to review instead/, where);
+    assert.match(text, /no `VERDICT:` line/, where);
+    assert.match(text, /"review incomplete"/, where);
+    assert.match(text, /return unmerged/, where);
   };
   for (const agent of SELF_REVIEW_RUNGS) rule(blockOf(join(PLUGIN_ROOT, 'agents', `${agent}.md`)), agent);
   rule(selfReviewBlock(SHIPPED.ladder.find((r) => r.agent === 'ac-sonnet-high'), selfReviewConfig(SHIPPED)), 'generated');
@@ -113,7 +118,7 @@ test('drift: a hand-edited block fails the check as self-review-drift, and --syn
     const agentsDir = fixtureAgentsDir(dir);
     const file = join(agentsDir, 'ac-sonnet-high.md');
     const original = readFileSync(file, 'utf8');
-    writeFileSync(file, original.replace('Do one fix round', 'Do two fix rounds, then re-review'));
+    writeFileSync(file, original.replace('One fix round', 'Two fix rounds, then re-review'));
     const res = check(agentsDir);
     assert.equal(res.status, 1, res.stdout + res.stderr);
     assert.match(res.stderr, /ac-sonnet-high \[self-review-drift\]/);
@@ -166,7 +171,7 @@ test('table move: when the selfReview types are written on another rung (legs.wr
     const moved = blockOf(join(agentsDir, 'ac-opus-high.md'));
     assert.ok(moved, 'the new rung gained it');
     assert.match(moved, /subagent_type: "agent-companion:ac-opus-high"/);
-    assert.match(moved, /^ {3}WRITER: opus\/high$/m);
+    assert.match(moved, /`WRITER: opus\/high`/);
     const recheck = check(agentsDir);
     assert.equal(recheck.status, 0, recheck.stdout + recheck.stderr);
     // Idempotent.
@@ -182,7 +187,7 @@ test('config edits flow into the text: fixRounds and the opt-out line are genera
     assert.equal(check(agentsDir).status, 1);
     assert.equal(sync(agentsDir).status, 0);
     const block = blockOf(join(agentsDir, 'ac-sonnet-high.md'));
-    assert.match(block, /Do at most 2 fix rounds/);
+    assert.match(block, /At most 2 fix rounds/);
     assert.match(block, /`SELF-REVIEW: off`/);
     assert.doesNotMatch(block, /REVIEW: lead/);
     assert.equal(check(agentsDir).status, 0);
@@ -575,8 +580,8 @@ test('a self-reviewing TYPE on a ladder rung WITHOUT the block gets the generate
     assert.match(r.prompt, /^TYPE: novel-design\nROLE: writer\nRung: test needs max\nWARRANT: weight 5 - test\ndesign it\n\n---\n\(agent-companion: your definition does not carry the self-review protocol/);
     assert.match(r.prompt, /## Self-review before you return/);
     assert.match(r.prompt, /subagent_type: "agent-companion:ac-opus-max"/);
-    assert.match(r.prompt, /^ {3}WRITER: opus\/max$/m);
-    assert.match(r.prompt, /Land your own work/);
+    assert.match(r.prompt, /`WRITER: opus\/max`/);
+    assert.match(r.prompt, /5\. Land unless/);
     assert.doesNotMatch(r.prompt, /self-review protocol (BEGIN|END)/, 'file markers stay out of a brief');
     assert.ok(r.prompt.indexOf('Self-review before you return') < r.prompt.indexOf('Put your ENTIRE report') || !r.prompt.includes('Put your ENTIRE report'),
       'task instructions before the reporting contract');
@@ -588,7 +593,7 @@ test('a self-reviewing TYPE on a ladder rung WITHOUT the block gets the generate
     const s = h.lead(bg({ subagent_type: 'agent-companion:ac-opus-low', model: 'sonnet', prompt: 'TYPE: bounded-feature\nrefactor it' }));
     assert.equal(s.row.self_review_injected, true);
     assert.match(s.prompt, /subagent_type: "agent-companion:ac-sonnet-low"/);
-    assert.match(s.prompt, /^ {3}WRITER: sonnet\/low$/m);
+    assert.match(s.prompt, /`WRITER: sonnet\/low`/);
 
     // REVIEW: lead: nothing appended.
     const o = h.lead(bg({ subagent_type: 'agent-companion:ac-opus-max', prompt: 'TYPE: novel-design\nROLE: writer\nREVIEW: lead\nWARRANT: weight 5 - test\ndesign it' }));
@@ -626,7 +631,7 @@ test('a built-in writer (effort not pinned) gets no protocol, and a note that na
     // ...and ac-opus-max itself, spawned under that override, gets the text appended.
     const m = h2.lead(bg({ subagent_type: 'agent-companion:ac-opus-max', prompt: 'TYPE: large-refactor\nROLE: writer\nWARRANT: weight 5 - frontier\nrefactor it' }));
     assert.equal(m.row.self_review_injected, true, m.reason);
-    assert.match(m.prompt, /^ {3}WRITER: opus\/max$/m);
+    assert.match(m.prompt, /`WRITER: opus\/max`/);
   } finally { h2.cleanup(); }
 });
 

@@ -249,7 +249,7 @@ export function noticeVariant(brief, agentType = '') {
 // What a handoff file holds, in the one wording the notice, the deny reason and the writer clause share.
 export const HANDOFF_FIELDS = 'done, remaining, files touched, branch and sha, the exact next step';
 // How to write it (0.31.65): the next worker reads this file first, so it stays short and points instead of pasting.
-export const HANDOFF_STYLE = 'keep the file under about 4,000 chars, name files and line ranges instead of pasting code, and give the exact next step';
+export const HANDOFF_STYLE = 'under 4,000 chars, no pasted code';
 export const kTokens =(n) => `${Math.round(Number(n) / 1000)}K`;
 
 // The text the subagent sees. A compaction alone is informative only: workers compact and keep going (operator decision
@@ -273,6 +273,6 @@ export function subagentNoticeText(kinds, threshold, variant = 'writer', info = 
   if (auto) return `${ctxHead}the record is at ${auto}; append at most 10 lines of next steps under its heading, push anything safe, and return "${HANDOFF_RETURN.replace('<path>', auto)}".`;
   // 0.31.66: the handoff file starts with the worker's own transcript path, so a successor can search it instead of asking.
   const tr = typeof info.transcript === 'string' && info.transcript && !/[\r\n`]/.test(info.transcript)
-    ? ` Put the line \`transcript: ${info.transcript}\` at the top of the handoff file (your own transcript: the next worker searches it instead of asking you).` : '';
-  return `${lead}commit and push any work in progress to your branch, write a handoff file <task>-handoff.md next to your detail file (${HANDOFF_FIELDS}; ${HANDOFF_STYLE}), then end with "${HANDOFF_RETURN}".${tr}`;
+    ? ` Top line: transcript: ${info.transcript}` : '';
+  return `${lead}commit and push WIP, write <task>-handoff.md (done, remaining, files, branch and sha, next step; ${HANDOFF_STYLE}), end with "${HANDOFF_RETURN}".${tr}`;
 }

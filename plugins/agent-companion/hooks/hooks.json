@@ -382,14 +382,6 @@
             "type": "command",
             "command": "node",
             "args": [
-              "${CLAUDE_PLUGIN_ROOT}/hooks/capacity-probe.mjs"
-            ],
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "node",
-            "args": [
               "${CLAUDE_PLUGIN_ROOT}/hooks/project-tier.mjs"
             ],
             "timeout": 5

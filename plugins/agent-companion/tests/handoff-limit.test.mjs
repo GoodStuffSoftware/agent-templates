@@ -42,7 +42,7 @@ const pre = (lead, tool = 'Bash', input = { command: 'ls' }, extra = {}) => ({
   agent_id: AGENT, agent_type: 'ac-sonnet-high', tool_name: tool, tool_input: input, tool_use_id: 'toolu_1', ...extra,
 });
 const run = (lead, tool, input, env = ON, extra = {}) => runHook('hooks/subagent-context.mjs', pre(lead, tool, input, extra), { env });
-const text = (r) => String(r.json?.hookSpecificOutput?.additionalContext || '').replace(/ Put the line `transcript: [^`]*` at the top of the handoff file .*$/m, ''); // 0.31.66 sentence, pinned in subagent-context.test.mjs
+const text = (r) => String(r.json?.hookSpecificOutput?.additionalContext || '').replace(/ Top line: transcript: .*$/m, ''); // 0.31.66 sentence, pinned in subagent-context.test.mjs
 const denied = (r) => r.json?.hookSpecificOutput?.permissionDecision === 'deny';
 const reason = (r) => r.json?.hookSpecificOutput?.permissionDecisionReason || '';
 const rows = () => readJsonl(join(telemetryDir(), 'handoff-limit.jsonl'));
@@ -67,7 +67,7 @@ test('crossing the soft limit: one notice naming both limits, then none until +1
     const { lead, agentFile } = layout(fx);
     writeFileSync(agentFile, user('go') + turn('r1', 118000));
     const first = run(lead);
-    assert.equal(text(first), '[agent-companion] Context at 118K, limit 150K: finish the current step, commit and push any work in progress to your branch, write a handoff file <task>-handoff.md next to your detail file (done, remaining, files touched, branch and sha, the exact next step; keep the file under about 4,000 chars, name files and line ranges instead of pasting code, and give the exact next step), then end with "DONE: partial, handoff at <path>".');
+    assert.equal(text(first), '[agent-companion] Context at 118K, limit 150K: finish the current step, commit and push WIP, write <task>-handoff.md (done, remaining, files, branch and sha, next step; under 4,000 chars, no pasted code), end with "DONE: partial, handoff at <path>".');
     assert.deepEqual(Object.keys(first.json), ['hookSpecificOutput'], 'advice only below the hard limit');
     writeFileSync(agentFile, user('go') + turn('r1', 118000) + turn('r2', 130000));
     assert.equal(run(lead).stdout.trim(), '', 'under +15K: silent');

@@ -1,15 +1,13 @@
-// scout-surface.mjs says each drift-signal kind once, with a count when it
-// repeats (a measured session start listed routing_trial_review_due and
-// model_benchmark_suggested four times each in one 15-signal line).
-import './isolate.mjs';
+// The generic scout signal list moved from the scout-surface hook into the catch-up note (0.36.1).
+// A kind that repeats in the scout result is listed once; the scout-surface hook itself says nothing about it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { makeFixture, runHook } from './helpers.mjs';
 import { stateFile } from '../hooks/lib/context.mjs';
 
-test('repeated scout signal kinds are listed once with a count; the total stays honest', () => {
+test('repeated scout signal kinds are listed once in the catch-up note; the scout hook stays silent', () => {
   const { dir, cleanup } = makeFixture();
   try {
     const kinds = ['spawn_activity', 'routing_trial_review_due', 'model_benchmark_suggested', 'routing_trial_review_due',
@@ -17,14 +15,17 @@ test('repeated scout signal kinds are listed once with a count; the total stays 
     const f = stateFile('scout-latest.json');
     mkdirSync(dirname(f), { recursive: true });
     writeFileSync(f, JSON.stringify({ checkedAt: new Date().toISOString(), signals: kinds.map((kind) => ({ kind, detail: 'd' })) }));
-    const res = runHook('hooks/scout-surface.mjs', { session_id: 's-dedupe', cwd: dir }, { cwd: dir });
+    const hook = runHook('hooks/scout-surface.mjs', { session_id: 's-dedupe', cwd: dir }, { cwd: dir });
+    assert.equal(hook.status, 0, hook.stderr);
+    assert.equal(hook.stdout.trim(), '', 'no passive list at session start any more');
+    const payload = { session_id: 's-dedupe', cwd: dir, prompt: 'next' };
+    runHook('hooks/session-delta.mjs', { ...payload, source: 'startup' }, { cwd: dir, args: ['--event', 'snapshot'] });
+    const res = runHook('hooks/session-delta.mjs', payload, { cwd: dir, args: ['--event', 'diff'] });
     assert.equal(res.status, 0, res.stderr);
     const ctx = res.json?.hookSpecificOutput?.additionalContext || '';
-    assert.match(ctx, /7 drift signal\(s\)/, 'the total counts every signal');
-    assert.match(ctx, /routing_trial_review_due x3/);
-    assert.match(ctx, /model_benchmark_suggested x2/);
-    assert.equal(ctx.split('routing_trial_review_due').length - 1, 1, 'each kind appears once');
-    assert.match(ctx, /spawn_activity, /);
-    assert.doesNotMatch(ctx, /spawn_activity x/);
+    assert.match(ctx, /New flags: /);
+    for (const k of ['routing_trial_review_due', 'model_benchmark_suggested', 'spawn_activity', 'session_outdated']) {
+      assert.equal(ctx.split(k).length - 1, 1, `${k} appears once`);
+    }
   } finally { cleanup(); }
 });

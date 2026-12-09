@@ -29,30 +29,11 @@ test('note lengths stay short', () => {
 });
 
 // ---- F8 ----
-test('publish-check: Artifact fires once per id per 30 min, main only', () => {
+test('publish-check: cut in 0.36.1, silent for Artifact and sign-off questions', () => {
   const fx = makeFixture();
   try {
-    const p = { session_id: 's1', tool_name: 'Artifact', tool_input: { id: 'a1' } };
-    const r1 = runHook('hooks/publish-check.mjs', p);
-    assert.equal(note(r1), PUBLISH_NOTE);
-    assert.equal(r1.json.hookSpecificOutput.permissionDecision, undefined);
-    quiet(runHook('hooks/publish-check.mjs', p));
-    assert.equal(note(runHook('hooks/publish-check.mjs', { ...p, tool_input: { id: 'a2' } })), PUBLISH_NOTE);
-    quiet(runHook('hooks/publish-check.mjs', { ...p, session_id: 's1', agent_id: 'w1', tool_input: { id: 'a3' } }));
-    assert.equal(note(runHook('hooks/publish-check.mjs', { ...p, session_id: 's2' })), PUBLISH_NOTE);
-  } finally { fx.cleanup(); }
-});
-
-test('publish-check: AskUserQuestion needs sign-off and UI words, once per session', () => {
-  const fx = makeFixture();
-  try {
-    const ask = (q, sid = 's1') => runHook('hooks/publish-check.mjs',
-      { session_id: sid, tool_name: 'AskUserQuestion', tool_input: { questions: [{ question: q }] } });
-    quiet(ask('Which database should we use?'));
-    quiet(ask('Do you approve the retry policy?'));
-    quiet(ask('How should the page layout look?'));
-    assert.equal(note(ask('Does the new settings screen look good, ok to ship?')), PUBLISH_NOTE);
-    quiet(ask('Please sign off on the modal design'));
+    quiet(runHook('hooks/publish-check.mjs', { session_id: 's1', tool_name: 'Artifact', tool_input: { id: 'a1' } }));
+    quiet(runHook('hooks/publish-check.mjs', { session_id: 's1', tool_name: 'AskUserQuestion', tool_input: { questions: [{ question: 'Does the new settings screen look good, ok to ship?' }] } }));
   } finally { fx.cleanup(); }
 });
 
@@ -158,17 +139,11 @@ test('window-check: status-checks.jsonl rows on the firing path only (shown, the
 });
 
 // ---- F13 ----
-test('chip-check: spawn_task under any server prefix, lead only, once per session', () => {
+test('chip-check: cut in 0.36.1, stays silent and accepts the option', () => {
   const fx = makeFixture();
   try {
     const p = { session_id: 's1', tool_name: 'mcp__ccd_session__spawn_task', tool_input: { title: 't' } };
-    const r = runHook('hooks/chip-check.mjs', p);
-    assert.equal(note(r), CHIP_NOTE);
-    assert.equal(r.json.hookSpecificOutput.permissionDecision, undefined);
     quiet(runHook('hooks/chip-check.mjs', p));
-    quiet(runHook('hooks/chip-check.mjs', { ...p, session_id: 's2', agent_id: 'w' }));
-    quiet(runHook('hooks/chip-check.mjs', { ...p, session_id: 's3', tool_name: 'mcp__x__spawn_task_list' }));
-    assert.equal(note(runHook('hooks/chip-check.mjs', { ...p, session_id: 's4', tool_name: 'mcp__other__spawn_task' })), CHIP_NOTE);
     quiet(runHook('hooks/chip-check.mjs', { ...p, session_id: 's5' }, OFF('CHIP_CHECK')));
     quiet(runHook('hooks/chip-check.mjs', undefined));
   } finally { fx.cleanup(); }

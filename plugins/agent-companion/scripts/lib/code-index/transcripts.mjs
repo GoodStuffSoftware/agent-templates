@@ -434,17 +434,75 @@ function ftsQuery(q) {
   return terms.map((t) => `"${t}"`).join(' ');
 }
 
+// ---------- search filters (0.36.1) ----------
+
+/** --since: a duration (36h, 7d, 30m, 2w, 90s) counted back from `now`, or an ISO timestamp. Epoch ms, or null when unreadable. */
+export function parseSinceArg(s, now = Date.now()) {
+  const str = String(s ?? '').trim();
+  const m = /^(\d+(?:\.\d+)?)\s*([smhdw])$/i.exec(str);
+  if (m) return now - Number(m[1]) * { s: 1000, m: 60000, h: 3600000, d: 86400000, w: 604800000 }[m[2].toLowerCase()];
+  if (!/^\d{4}-\d{2}-\d{2}/.test(str)) return null;
+  const t = Date.parse(str);
+  return Number.isNaN(t) ? null : t;
+}
+
+/** A path as compared by --cwd: slashes forward, no trailing slash, lower case, `/c/x` (Git Bash) read as `c:/x`. */
+export function normCwd(s) {
+  let n = String(s).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const m = /^\/([a-z])(\/.*)?$/.exec(n);
+  if (m) n = `${m[1]}:${m[2] || ''}`;
+  return n;
+}
+const likeEscape = (s) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
+// The same normalisation in SQL: the stored cwd keeps its original spelling.
+const SQL_CWD = "lower(replace(s.cwd, char(92), '/'))";
+const SQL_CWD_GITBASH = "CASE WHEN substr(%c,1,1)='/' AND substr(%c,3,1)='/' THEN substr(%c,2,1)||':'||substr(%c,3) ELSE %c END".replace(/%c/g, SQL_CWD);
+
+export function sessionPrefixError(prefix) {
+  return /^[0-9A-Za-z_-]{8,}$/.test(String(prefix)) ? null : 'session needs 8 or more letters, digits, - or _';
+}
+
+/**
+ * Filters shared by the ranked and the unranked query. All AND-ed, all in SQL.
+ * opts.session: exact id or prefix (8+ chars; range scan on the entry_session index). opts.since: epoch ms (entry ts).
+ * opts.cwd: path prefix on a component boundary, tested on the small session table.
+ */
+function filterSql(opts) {
+  const where = []; const args = [];
+  if (opts.sessionId) { where.push('e.session_id=?'); args.push(opts.sessionId); }
+  if (opts.session) { where.push('e.session_id >= ? AND e.session_id < ?'); args.push(String(opts.session), `${opts.session}\uffff`); }
+  if (opts.since != null) { where.push('e.ts >= ?'); args.push(Math.floor(Number(opts.since))); }
+  if (opts.cwd) {
+    const n = normCwd(opts.cwd);
+    where.push(`(${SQL_CWD_GITBASH} = ? OR ${SQL_CWD_GITBASH} LIKE ? ESCAPE '\\')`);
+    args.push(n, `${likeEscape(n)}/%`);
+  }
+  return { where, args };
+}
+
+const hasFilter = (o) => !!(o.sessionId || o.session || o.since != null || o.cwd);
+
 export function searchEntries(db, query, opts = {}) {
   const p = pre(opts);
   const fq = ftsQuery(query);
-  if (!fq) return [];
-  const rows = db
-    .prepare(
-      `SELECT e.entry_id, e.session_id, e.ts, e.role, e.chars, e.text_z, s.branch, s.pr, s.repo_key
+  const f = filterSql(opts);
+  const cols = 'e.entry_id, e.session_id, e.ts, e.role, e.chars, e.text_z, s.branch, s.pr, s.repo_key, s.cwd, s.source';
+  const limit = opts.limit || 20;
+  let rows;
+  if (fq) {
+    rows = db.prepare(
+      `SELECT ${cols}
        FROM ${p}entry_fts JOIN ${p}entry e ON e.entry_id=entry_fts.rowid LEFT JOIN ${p}session s ON s.session_id=e.session_id
-       WHERE entry_fts MATCH ? ${opts.sessionId ? 'AND e.session_id=?' : ''} ORDER BY bm25(entry_fts) LIMIT ?`
-    )
-    .all(...[fq, ...(opts.sessionId ? [opts.sessionId] : []), opts.limit || 20]);
+       WHERE entry_fts MATCH ? ${f.where.map((w) => `AND ${w}`).join(' ')} ORDER BY bm25(entry_fts) LIMIT ?`
+    ).all(fq, ...f.args, limit);
+  } else if (hasFilter(opts) && (opts.session || opts.sessionId || opts.cwd)) {
+    // no words: list matching entries, newest first. Needs a session or cwd filter so it never walks the whole entry table.
+    rows = db.prepare(
+      `SELECT ${cols}
+       FROM ${p}session s JOIN ${p}entry e ON e.session_id=s.session_id
+       WHERE ${f.where.join(' AND ')} ORDER BY e.ts DESC, e.entry_id DESC LIMIT ?`
+    ).all(...f.args, limit);
+  } else return [];
   return rows.map(({ text_z, ...r }) => ({ ...r, text: decompressText(text_z) }));
 }
 
