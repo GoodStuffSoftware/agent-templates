@@ -350,6 +350,7 @@ test('alerts: a time more than a minute ahead of the clock does not pin an alert
   const dir = alertDir({ v: 1, checkedAt: now, open: {
     freeze: future('freeze', now + 3 * H),
     'reap:x': future('reap', now + 10 * 60_000),
+    'reap:since-only': { ...future('reap', now + 10 * 60_000), lastAt: now }, // a repeat refreshes lastAt but keeps the old firstAt
     'long-wait': { ...future('long-wait', now - 60_000), lastAt: now + 5 * 60_000 },
   } });
   assert.deepEqual(readOpenAlerts(dir, now), []);
