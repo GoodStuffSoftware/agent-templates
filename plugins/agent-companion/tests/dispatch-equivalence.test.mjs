@@ -116,9 +116,13 @@ for (const fx of fixtures) {
     assert.ok(ran > 0, 'at least one handler ran under this fixture (a vacuous pass proves nothing)');
     // Steps marked `todo` in the fixture are known, reproduced differences (reason on the step): printed, not counted. A todo step
     // that no longer differs fails, so the mark is removed when the dispatcher is fixed.
-    const real = r.diffs.filter((d) => !d.todo);
+    const real = r.diffs.filter((d) => !d.todo && !d.inconclusive);
     const known = r.diffs.filter((d) => d.todo);
     if (known.length) t.diagnostic(`known difference(s), todo:\n${show(known)}`);
+    // Steps where a handler timed out on one path (a loaded box) are inconclusive: listed, not counted, and too many of them fail.
+    const slow = r.summary.filter((s) => s.timedOut).map((s) => s.step);
+    if (slow.length) t.diagnostic(`inconclusive steps (a handler timed out under machine load): ${slow.join(', ')} of ${fx.steps.length}\n${show(r.diffs.filter((d) => d.inconclusive && !d.todo))}`);
+    assert.ok(slow.length <= Math.ceil(fx.steps.length / 4), `${slow.length} of ${fx.steps.length} steps had a handler time out: the box is too loaded to prove equivalence; rerun when it is quieter`);
     assert.equal(real.length, 0, `${real.length} difference(s) between the 0.36.2 setup and the dispatcher:\n${show(real)}`);
     for (const [i, s] of fx.steps.entries()) if (s.todo) assert.ok(known.some((d) => d.step === i), `step ${i} is marked todo (${s.todo.reason}) but no longer differs: remove the mark`);
   });

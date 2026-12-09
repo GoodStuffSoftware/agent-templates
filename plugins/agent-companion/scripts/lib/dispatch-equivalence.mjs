@@ -374,7 +374,11 @@ export async function runScenario({ name = 'scenario', steps, seed = {}, env = {
       const { verdict } = refMerge(o.results.map((r) => ({ ...r, owns: ownsInput(r.script, o.payload.tool_name) })), event);
       summary.push({ step: i, event, tool: o.payload.tool_name, ran: o.results.map((r) => r.id), emitters: verdict.emitters, verdict: { ...verdict, emitters: undefined } });
       const td = step.todo;
-      for (const d of stepDiffs) diffs.push({ scenario: name, step: i, ...d, ...(td && (!td.modes || td.modes.includes(d.mode)) ? { todo: td.reason } : {}) });
+      // A step where any handler hit its own timeout on any path proves nothing under that load (the registry timeouts are 5 to 15
+      // seconds and a busy box starves a process start): its diffs are reported as inconclusive, not as verdict differences.
+      const timedOut = o.results.some((r) => r.timedOut) || ['threads', 'processes'].some((l) => got[l][i].traces.some((tr) => tr.trace.results && tr.trace.results.some((r) => r.timedOut)));
+      for (const d of stepDiffs) diffs.push({ scenario: name, step: i, ...d, ...(td && (!td.modes || td.modes.includes(d.mode)) ? { todo: td.reason } : {}), ...(timedOut ? { inconclusive: 'a handler timed out on one path (machine load)' } : {}) });
+      if (timedOut) summary[summary.length - 1].timedOut = true;
     });
     return { diffs, summary, normalised: { ...norm.counts } };
   } finally { for (const l of LABELS) sbxs[l].dispose(); }

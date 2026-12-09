@@ -2,7 +2,8 @@
   "name": "SessionStart startup with a reviewer-off option, a standing rule and a hold set",
   "note": "The same events with options changed, so the notice paths of session-start handlers run.",
   "seed": {
-    ".claude/projects/proj/ac-test-eq-main.jsonl": "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"please do the thing\"},\"timestamp\":\"2026-12-09T11:00:00.000Z\",\"sessionId\":\"ac-test-eq\"}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_input_tokens\":5000}},\"timestamp\":\"2026-12-09T11:00:05.000Z\",\"sessionId\":\"ac-test-eq\"}\n"
+    ".claude/projects/proj/ac-test-eq-main.jsonl": "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"please do the thing\"},\"timestamp\":\"2026-12-09T11:00:00.000Z\",\"sessionId\":\"ac-test-eq\"}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_input_tokens\":5000}},\"timestamp\":\"2026-12-09T11:00:05.000Z\",\"sessionId\":\"ac-test-eq\"}\n",
+    ".claude/agent-companion/bin/resource-queue.mjs": "// equivalence-test stub of the stable launcher\n"
   },
   "env": {
     "CLAUDE_PLUGIN_OPTION_RELEASE_WATCH_OWNER_PROJECT": "*"
