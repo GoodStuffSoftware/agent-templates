@@ -16,7 +16,8 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 - **A polling loop with no pause gets one.** An `until`, `while true` or PowerShell `while` loop that re-runs its check with no sleep started a process dozens of times a second and loaded the whole PC; the hook now adds a 2 second pause (5 seconds when the loop reads a background task's output file, with a note to wait for the completion notice). `poll_guard_busy_loop: warn` or `off`, or `poll_guard: false`, changes that.
 - **The cpu-busy figure is steady.** Admission and `status` read a moving average of the cpu samples (half-life 10 s) instead of one 300 ms sample, so holds and `why` lines no longer flap by several cores. `cpu.busyHalfLifeS: 0` brings back raw samples.
 - **Interrupt time is no longer counted twice on Windows,** which had overstated busy cores slightly. `status` also says what "outside load" is: busy cores that held units do not explain.
-- **Fixed: the ledger failing open on EPERM.** TODO(0.36.4 release): placeholder, replace with the landed fix or remove if it does not land.
+- **A brief file error no longer lets a job skip the queue.** On a loaded Windows box, a virus scan or indexer holding the ledger for a moment made a job log "the ledger failed" and run unqueued. The queue now keeps the job's place and retries for up to 60 seconds (`CI_LOCAL_LEDGER_RETRY_MS`); only a ledger that stays broken, or an error that will not clear such as a full disk, runs the job without the queue.
+- **Every bypass is recorded.** Each run that skipped the queue after a ledger error adds a row to `bypass.jsonl` in the ledger folder, with the place it failed, the error code, how long it retried and the job's label and resources.
 
 ## 0.36.3 — 2026-12-09
 
