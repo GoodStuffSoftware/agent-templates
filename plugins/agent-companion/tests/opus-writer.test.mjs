@@ -388,7 +388,8 @@ test('the plan leg is sent no writer clause: no scope, writer or tier clause, an
   assert.match(marked.upd.prompt, /^ROLE: other \(inferred\)\n/);
   // The write leg still gets all three.
   const write = spawn({ subagent_type: RUNG, prompt: 'TYPE: large-refactor\nROLE: writer\nbuild it' }, { sid: 'sess-fix-plan-write' });
-  for (const m of [WRITER_MARKER, SCOPE_MARKER, TIER_MARKER]) assert.ok(write.upd.prompt.includes(m), m);
+  for (const m of [WRITER_MARKER, TIER_MARKER]) assert.ok(write.upd.prompt.includes(m), m);
+  assert.ok(!write.upd.prompt.includes(SCOPE_MARKER), 'the scope clause was cut in 0.36.1');
 });
 
 test('a model-only rewrite (general-purpose, no rung swap) still tells the lead the writer has no self-review protocol', () => {

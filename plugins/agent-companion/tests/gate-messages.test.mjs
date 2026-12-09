@@ -88,7 +88,7 @@ test('scout block and capacity line: the lead gets them, a compacting subagent g
     }));
     const opts = { cwd: fx.dir };
     const leadScout = runHook('hooks/scout-surface.mjs', LEAD, opts);
-    assert.match(leadScout.json.hookSpecificOutput.additionalContext, /spawn_activity/);
+    assert.equal(leadScout.stdout.trim(), '', 'the passive scout list is cut in 0.36.1');
     assert.equal(runHook('hooks/scout-surface.mjs', WORKER, opts).stdout.trim(), '');
 
     const leadCap = runHook('hooks/capacity-probe.mjs', LEAD, opts);

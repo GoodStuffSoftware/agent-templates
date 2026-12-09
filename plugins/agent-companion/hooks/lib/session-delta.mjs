@@ -7,7 +7,8 @@ import {
 } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
-import { claudeDir, stateDir, writeJsonAtomic, readJson } from './context.mjs';
+import { claudeDir, stateDir, writeJsonAtomic, readJson, dataDirs, scoutSuppressed, stateRootPath } from './context.mjs';
+import { unattendedReason } from '../../scripts/lib/usage/surface.mjs';
 import { readRules, rulesPath } from './rules.mjs';
 import { legacySuppressed, activeKnowledgeTexts } from './knowledge-hook-mode.mjs';
 import { isCrossSessionMessage, mentionsCrossSessionTag } from './cross-session.mjs';
@@ -223,6 +224,51 @@ const hhmm = (ms) => {
 
 // Returns { note, state }: note is '' when nothing is new; state is the
 // updated state to persist, or null when nothing changed.
+
+// Scout signals that are new to this session: one line per new flag, on a prompt of an attended
+// main session only. Replaces the scout_surface line (session start, every signal, every time).
+// Sources: scout-latest.json (at most 7 days old) and the open release-watch flags this session
+// was not already shown. A key is recorded in `st.scoutShown` once listed, so it never repeats.
+export const SCOUT_MAX_AGE_DAYS = 7;
+const SCOUT_OWN_LINE = new Set(['cli_release_available', 'decision_review_due', 'oss_watch']); // each has its own line elsewhere
+function scoutKeys(sessionId) {
+  const out = [];
+  let latest = null;
+  for (const d of [stateDir(), ...dataDirs()]) {
+    try {
+      const j = JSON.parse(readFileSync(join(d, 'scout-latest.json'), 'utf8'));
+      if (!latest || Date.parse(j.checkedAt) > Date.parse(latest.checkedAt)) latest = j;
+    } catch { /* absent or unreadable: skip */ }
+  }
+  if (latest && Array.isArray(latest.signals) && (Date.now() - Date.parse(latest.checkedAt)) / 86400000 <= SCOUT_MAX_AGE_DAYS) {
+    const hidden = scoutSuppressed();
+    for (const sig of latest.signals) {
+      const kind = String((sig && sig.kind) || 'unknown');
+      if (hidden.has(kind) || SCOUT_OWN_LINE.has(kind)) continue;
+      out.push({ key: `scout:${kind}`, label: kind });
+    }
+  }
+  const ff = readJson(join(stateDir(), 'release-watch-flag.json'));
+  if (ff && Array.isArray(ff.flags) && ff.flags.length && !ff.clearedAt && !ff.ackedAt && !(sessionId && (ff.shownTo || {})[sessionId])) {
+    for (const x of ff.flags) if (x && x.name) out.push({ key: `rw:${ff.openedAt}:${x.name}`, label: `release-watch ${x.name}` });
+  }
+  return out;
+}
+export function scoutNewLine(p, next, { unattended = unattendedReason } = {}) {
+  let keys;
+  try { keys = scoutKeys(p.session_id); } catch { return null; }
+  const shown = new Set(Array.isArray(next.scoutShown) ? next.scoutShown : []);
+  const fresh = keys.filter((k) => !shown.has(k.key));
+  if (!fresh.length) return null;
+  let why = null;
+  try { why = unattended({ payload: p, root: stateRootPath() }); } catch { why = null; }
+  if (why) return null; // unattended: not shown, not marked
+  const seen = new Set();
+  const labels = fresh.filter((k) => (seen.has(k.label) ? false : seen.add(k.label))).map((k) => k.label);
+  next.scoutShown = [...shown, ...fresh.map((k) => k.key)].slice(-200);
+  return `New flags: ${labels.join(', ')}`;
+}
+
 export function diffSession(p, st, { now = Date.now() } = {}) {
   const legacy = !st;
   let t0 = st ? st.t0 : null;
@@ -341,6 +387,9 @@ export function diffSession(p, st, { now = Date.now() } = {}) {
     for (const r of picked) { next.rules[r.id] = r.h; changed = true; }
     parts.unshift(`${first}${picked.length ? `\n${picked.map(lineOf).join('\n')}` : ''}${tail}`);
   }
+
+  const scoutLine = scoutNewLine(p, next);
+  if (scoutLine) { parts.push(scoutLine); changed = true; }
 
   if (knowChanged.length) parts.push(`Knowledge records changed: ${knowChanged.slice(0, 8).join(', ')}${knowChanged.length > 8 ? `, +${knowChanged.length - 8} more` : ''}; /ac knowledge show <id>`);
 

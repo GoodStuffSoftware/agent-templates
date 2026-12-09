@@ -60,6 +60,14 @@ A check enforces what it can; a reviewer reads for the rest. Examples are from t
   - Don't: `Since 0.31.97 the plugin re-injects checkpoint state`
   - Do: `The plugin re-injects checkpoint state after compaction.`
 
+## Cross-project rules
+
+A standing rule carries a rule to every project, so a repo never restates it.
+
+- A repo with its own guide for the topic puts the "how" in that guide and adds ONE CLAUDE.md trigger row pointing to it.
+- A repo without such a guide adds nothing.
+- A CLAUDE.md that restates a standing rule's text is a finding.
+
 ## Checks
 
 Rules 2, 8 and relative links: from the repo root (Git Bash or CI), run

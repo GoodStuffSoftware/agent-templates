@@ -2087,7 +2087,7 @@ test('0.31.84 CLI: dismiss and verdict commands exit 0 on success and 2 with the
   assert.equal(cli('verdict', '--real', '--false', '--cause', 'x').status, 2);
   const v = cli('verdict', '--real', '--cause', 'it was a real regression after all');
   assert.equal(v.status, 0, v.stderr); assert.match(v.stdout, /real/);
-  assert.match(cli('status').stdout, /verdict REAL \(it was a real regression after all\) by lead/);
+  assert.match(cli('status', '--full').stdout, /verdict REAL \(it was a real regression after all\) by lead/);
   assert.match(cli('nonsense').stderr, /dismiss --cause designed\|miscount --reason .* verdict --real\|--false --cause/);
 });
 
@@ -2182,4 +2182,78 @@ test('a denied review-round spawns row is not a spawn: not in the count, active 
   assert.equal(m.spawns.since, 1, 'only the real spawn counts');
   assert.equal(m.activeHours.since, 1, 'the denied attempt opens no active hour');
   assert.equal(m.leadHours.since, 1, 'the denied attempt adds no lead-hour');
+});
+
+// ---- status: short summary, --flags-only, --json, --version, detail file ----
+const flaggedTick = () => W.tick({ at: T + HOUR, installed: installed(), run: () => metrics({ telemetry: gt(25, 40) }), holdMinutes: 30 });
+const statusCli = (...a) => spawnSync(process.execPath, [SCRIPT, 'status', ...a], { env: { ...env(), AGENT_COMPANION_FAKE_NOW: String(T + HOUR + 1000) }, encoding: 'utf8', windowsHide: true });
+
+test('status --json: exactly the contract shape, with the detail path', () => {
+  flaggedTick();
+  const r = statusCli('--json');
+  assert.equal(r.status, 0, r.stderr);
+  const j = JSON.parse(r.stdout);
+  assert.deepEqual(Object.keys(j), ['generatedAt', 'detailPath', 'versions']);
+  assert.equal(typeof j.generatedAt, 'string');
+  assert.ok(j.detailPath && existsSync(j.detailPath));
+  assert.equal(j.versions.length, 1);
+  const v = j.versions[0];
+  assert.deepEqual(Object.keys(v), ['version', 'installedAt', 'state', 'check', 'hold', 'flags']);
+  assert.equal(v.version, '1.2.3');
+  assert.equal(v.installedAt, iso(T));
+  assert.deepEqual(Object.keys(v.check), ['n', 'of', 'nextAt']);
+  assert.equal(v.check.of, 8);
+  assert.equal(typeof v.hold, 'boolean');
+  assert.ok(v.flags.length > 0);
+  for (const f of v.flags) {
+    assert.deepEqual(Object.keys(f), ['id', 'kind', 'detail', 'since', 'acknowledged']);
+    assert.equal(f.id, `1.2.3:${f.kind}`);
+    assert.equal(f.acknowledged, false);
+  }
+});
+
+test('status --version filters the versions; an unknown version gives none', () => {
+  flaggedTick();
+  assert.equal(JSON.parse(statusCli('--json', '--version', '1.2.3').stdout).versions.length, 1);
+  assert.deepEqual(JSON.parse(statusCli('--json', '--version', '9.9.9').stdout).versions, []);
+  assert.match(statusCli('--flags-only', '--version', '9.9.9').stdout, /^no open flags\n/);
+});
+
+test('status --flags-only: one "<version>: <kind> <detail>" line per open flag, or "no open flags"', () => {
+  assert.match(statusCli('--flags-only').stdout, /^no open flags\ndetail: /);
+  flaggedTick();
+  const lines = statusCli('--flags-only').stdout.trimEnd().split('\n');
+  assert.match(lines[lines.length - 1], /^detail: /);
+  const flagLines = lines.slice(0, -1);
+  const f = JSON.parse(statusCli('--json').stdout).versions[0].flags;
+  assert.ok(f.length > 0);
+  assert.equal(flagLines.length, f.length);
+  assert.equal(flagLines[0], `1.2.3: ${f[0].kind} ${f[0].detail}`);
+});
+
+test('status writes the full detail to a file and prints "detail: <path>" last', () => {
+  flaggedTick();
+  for (const a of [[], ['--flags-only'], ['--full']]) {
+    const lines = statusCli(...a).stdout.trimEnd().split('\n');
+    const last = lines[lines.length - 1];
+    assert.match(last, /^detail: /, a.join(' '));
+    const p = last.slice('detail: '.length);
+    assert.ok(existsSync(p));
+    assert.match(readFileSync(p, 'utf8'), /FLAG/);
+  }
+});
+
+test('status default text is a short per-version summary; --full keeps the old text', () => {
+  flaggedTick();
+  const short = statusCli().stdout;
+  assert.match(short, /^release 1\.2\.3 installed 2026-03-01T10:00Z: .*check 2 of 8 next .*open flag/);
+  const full = statusCli('--full').stdout;
+  assert.ok(full.length > short.length);
+  assert.equal(full.split('\n').slice(0, -2).join('\n') + '\n', W.status(T + HOUR + 1000) + '\n', '--full prints the old status text, then the detail line');
+});
+
+test('status exit codes stay 0', () => {
+  assert.equal(statusCli().status, 0);
+  flaggedTick();
+  for (const a of [[], ['--full'], ['--json'], ['--flags-only']]) assert.equal(statusCli(...a).status, 0);
 });

@@ -12,7 +12,7 @@
 // Two INDEPENDENT sources feed one combined output, each gated by its own
 // option, neither allowed to early-exit the whole hook (a single early
 // `passthrough()` would silence the other):
-//   1. scout_surface — the full scout-latest.json signal list, as before.
+//   1. the triage line for sessions in scout_triage_cwds (the passive signal list is now a catch-up item).
 //   2. ci_status_signal — a one-line "main CI red since ..." note, read ONLY
 //      from the cache detect.mjs's main_ci_red check already wrote to
 //      baseline.json (state/baseline.json's `ciStatusCache`). This NEVER
@@ -21,12 +21,12 @@
 //      metadata only) and looks up that repo's cached status. A cache miss,
 //      a green cache, or a repo the cache does not cover is silent.
 
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { join, dirname } from 'node:path';
+import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  readStdin, opt, dataDirs, stateDir, stateFile, passthrough, sessionIsSubagent, scoutSuppressed, stateRootPath,
+  readStdin, opt, stateDir, stateFile, passthrough, sessionIsSubagent, scoutSuppressed, stateRootPath,
 } from './lib/context.mjs';
 import { syncLegacy } from './lib/state-sync.mjs';
 import { normalizeGitUrl } from '../scripts/lib/publication-sweep.mjs';
@@ -45,21 +45,7 @@ const RELEASE_KIND = 'cli_release_available';
 const REGISTER_KIND = 'decision_review_due';
 const OSS_KIND = 'oss_watch'; // library flags live in the scout report only: nothing is injected into a session
 
-// --- Piece 1: the generic scout-signal list --------------------------------
-// The same kind can fire several times in one scout run (a measured session
-// start named routing_trial_review_due and model_benchmark_suggested four
-// times each in a 15-signal list). The line says each kind once, with a
-// count when it repeats; the full list stays in scout-latest.json.
-function dedupeKinds(signals) {
-  const counts = new Map();
-  for (const sig of Array.isArray(signals) ? signals : []) {
-    const k = String(sig && sig.kind ? sig.kind : 'unknown');
-    counts.set(k, (counts.get(k) || 0) + 1);
-  }
-  return [...counts.entries()].map(([k, n]) => (n > 1 ? `${k} x${n}` : k));
-}
-
-// --- Piece 1b: the actionable line for a triage session -----------------------
+// --- Piece 1: the actionable line for a triage session -----------------------
 // Sessions whose cwd matches the scout_triage_cwds option get the top unacknowledged
 // signals (with days repeating) and the pointers to scout-delta.md and the ack
 // command, instead of the passive kinds list. Every other session is unchanged.
@@ -88,58 +74,12 @@ function buildTriageBlock() {
 }
 
 function buildScoutBlock(payload) {
-  if (!opt('scout_surface', true)) return null;
-  if (isTriageCwd((payload && payload.cwd) || process.cwd(), parseTriagePatterns(opt('scout_triage_cwds', '')))) {
-    // The triage line is shown once per session start; a compact start of the same
-    // session does not repeat it.
-    if (payload && payload.source === 'compact') return null;
-    let triage;
-    try { triage = buildTriageBlock(); } catch { triage = undefined; } // a damaged hand-off file falls back to the passive line
-    if (triage !== undefined) return triage;
-  }
-
-  let latest = null;
-  let latestFile = null;
-  const primary = join(stateDir(), 'scout-latest.json');
-  if (existsSync(primary)) {
-    try { latest = JSON.parse(readFileSync(primary, 'utf8')); latestFile = primary; } catch { /* fall through */ }
-  }
-  if (!latest) {
-    // Several data dirs can exist (one per marketplace, plus -inline). Take
-    // the freshest scout result across all of them.
-    for (const d of dataDirs()) {
-      const f = join(d, 'scout-latest.json');
-      if (!existsSync(f)) continue;
-      try {
-        const j = JSON.parse(readFileSync(f, 'utf8'));
-        if (!latest || Date.parse(j.checkedAt) > Date.parse(latest.checkedAt)) { latest = j; latestFile = f; }
-      } catch { /* unreadable: skip */ }
-    }
-  }
-  if (!latest || !Array.isArray(latest.signals)) return null;
-  // Drop what the operator suppressed (a result written before the option was
-  // set still carries it) and the release and decision-review signals, which
-  // have their own lines below.
-  const hidden = scoutSuppressed();
-  hidden.add(RELEASE_KIND);
-  hidden.add(REGISTER_KIND);
-  hidden.add(OSS_KIND);
-  latest = { ...latest, signals: latest.signals.filter((s) => !hidden.has(String((s && s.kind) || 'unknown'))) };
-  if (latest.signals.length === 0) return null;
-
-  const ageDays = (Date.now() - Date.parse(latest.checkedAt)) / 86400000;
-  if (!(ageDays <= MAX_AGE_DAYS)) return null; // stale results are not news
-
-  const when = latest.checkedAt.slice(0, 16).replace('T', ' ');
-
-  return {
-    summary: `agent-companion scout (${when}): ${latest.signals.length} signal(s) — ${dedupeKinds(latest.signals).join(', ')}`,
-    // A pointer, not the signal list: the full text (kind, detail, dispatch per
-    // signal) stays in scout-latest.json, read only if the user asks.
-    context:
-      `[agent-companion] Scout ${when}: ${latest.signals.length} drift signal(s) (not errors): ${dedupeKinds(latest.signals).join(', ')}. ` +
-      `Details: ${latestFile}. Mention only if asked about routing, models, guards or costs.`,
-  };
+  // Triage sessions only. The passive signal list moved to the catch-up note (hooks/lib/session-delta.mjs): once per new flag, on a prompt.
+  if (!isTriageCwd((payload && payload.cwd) || process.cwd(), parseTriagePatterns(opt('scout_triage_cwds', '')))) return null;
+  // The triage line is shown once per session start; a compact start of the same
+  // session does not repeat it.
+  if (payload && payload.source === 'compact') return null;
+  try { return buildTriageBlock() || null; } catch { return null; } // a damaged hand-off file shows nothing
 }
 
 // --- Piece 2: the cheap, cache-only "main CI red" note --------------------
