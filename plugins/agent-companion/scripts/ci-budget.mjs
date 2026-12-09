@@ -2052,6 +2052,18 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     // room pass (box and RAM still fit after the grant), with no pass cap, no aging stop and no cpu term. Part of the aging rule.
     const laneBlocked = backfillOn && ageMs > 0 && Object.entries(e.resources ?? {}).find(([n, u]) => n !== BOX && u > 0 && u > capacityOf(ctx.rules, ctx.env, n) - (held[n] ?? 0));
     const normalPass = num(e.passed) < BACKFILL_MAX_PASSES && !headAged;
+    // F4: a box-only head that cannot start now even without this request (box, RAM or cpu short after the reservations ahead of
+    // it) is not delayed by this grant. Its reservation lies in the future, so it adds nothing to the reserved totals. The pass cap
+    // is the starvation guard and applies to aged heads too. Off with shadowBackfill: false.
+    if (shared.length === 1 && shared[0] === BOX && backfillOn && num(e.passed) < BACKFILL_MAX_PASSES) {
+      // Only a box shortfall counts: a head short on cpu or RAM keeps the 0.36.2 shadow and extra rules (their tests and
+      // their protection of such heads), which a blanket blocked pass would replace.
+      const eFitsNow = boxLimit - t.held - reservedBox >= headBox;
+      if (!eFitsNow) {
+        passed.push(e.id); passes.push({ id: e.id, kind: 'blocked', shadowAt: 0 });
+        continue;
+      }
+    }
     if (shared.length === 1 && shared[0] === BOX && (laneBlocked || normalPass)) {
       const free = boxLimit - t.held - chargeReq - reservedBox >= headBox;
       const ramOk = !(headRam > 0) || ramFree - ramReq - reservedRam >= headRam;
