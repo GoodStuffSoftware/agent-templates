@@ -9,6 +9,10 @@
   },
   "notes": "Defaults for the machine-wide resource queue (scripts/resource-queue.mjs; spec: docs/resource-queue.md). Override per user in <claude dir>/agent-companion/config/resource-rules.json (objects merge key by key, 'rules' merges by id, 'classes' merges by id, other arrays replace) or point AC_RESOURCE_RULES at a file. M = measured, E = estimate; E values are conservative placeholders. A value of null or 0 turns a limit off.",
   "reservationIdleLapseMinutes": 20,
+  "pushGate": {
+    "trustSelfLeasingHooks": true,
+    "trustSelfLeasingHooksNote": "true: a git push whose pre-push hook file itself calls the resource queue takes no outer push-gate lease, since the hook leases each heavy step with its own class. false takes the push-gate lease for every heavy pre-push hook, as before 0.36.4."
+  },
   "admission": {
     "shadowBackfill": true,
     "shadowBackfillNote": "false turns the 0.36.2 backfill off: a later request then passes a waiting head by 0.36.1's rule (room on box and RAM, then its own cpu test), with no shadow or extra passes. Aging stays governed by headAgeMinutes.",
