@@ -2,6 +2,7 @@
 // per row of its table, plus the MCP and Monitor notes. Pure function tests.
 
 import test from 'node:test';
+import './isolate.mjs';
 import assert from 'node:assert/strict';
 import {
   matcherField,

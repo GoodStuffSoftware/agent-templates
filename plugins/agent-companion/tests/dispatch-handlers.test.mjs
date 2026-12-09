@@ -2,6 +2,7 @@
 // hooks.json registers today, field for field, in hooks.json order.
 
 import test from 'node:test';
+import './isolate.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';

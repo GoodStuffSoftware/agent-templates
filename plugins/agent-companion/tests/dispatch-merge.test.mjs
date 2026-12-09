@@ -4,6 +4,7 @@
 // suppressOutput, exit 2, plain-text stdout, timeouts). Pure function tests.
 
 import test from 'node:test';
+import './isolate.mjs';
 import assert from 'node:assert/strict';
 import { mergeResults, classifyResult, SIZE_GUARD } from '../hooks/lib/dispatch-merge.mjs';
 
