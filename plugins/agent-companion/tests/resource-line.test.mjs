@@ -350,3 +350,26 @@ test('alerts: the signature changes when an alert opens or closes, not when its 
   assert.notEqual(resourceSignature(held, now), resourceSignature(a(1), now));
   assert.equal(resourceSignature(a(1), now), resourceSignature(a(5), now + 30_000));
 });
+
+test('alerts: an alert with nothing else reads cleanly, with no empty body before it', () => {
+  const now = Date.now();
+  const st = { ok: true, resources: [], queue: [], recentClears: [], alerts: [{ key: 'freeze', kind: 'freeze', since: now - 60_000, lastAt: now, summary: '' }] };
+  const line = renderSharedResources(st, { now });
+  assert.equal(line, 'Shared resources: ALERT: freeze 60s (resource-queue.mjs status).');
+});
+
+test('alerts: a row with no readable firstAt or lastAt counts as expired', () => {
+  const now = Date.now();
+  const dir = alertDir({
+    v: 1, checkedAt: now, open: {
+      none: { kind: 'freeze', count: 1, summary: '' },
+      junk: { kind: 'freeze', firstAt: 'soon', lastAt: 'later', summary: '' },
+      noFirst: { kind: 'freeze', lastAt: now, summary: '' },
+      noLast: { kind: 'long-wait', firstAt: now - 60_000, summary: '' },
+    },
+  });
+  assert.deepEqual(readOpenAlerts(dir, now), []);
+  assert.deepEqual(readOpenAlerts(dir, now + 30 * 24 * H), []);
+  const st = { ...held, alerts: [{ key: 'freeze', kind: 'freeze', summary: '' }] };
+  assert.ok(!renderSharedResources(st, { now }).includes('ALERT'));
+});

@@ -61,10 +61,11 @@ function normalizeAlerts(list, now) {
     const kind = String(a.kind ?? key.split(':')[0]);
     if (!kind) continue;
     const since = Number(a.since ?? a.firstAt);
-    const lastAt = Number(a.lastAt ?? since);
+    const lastAt = Number(a.lastAt);
     if (Number.isFinite(Number(a.expiresAt)) && Number(a.expiresAt) > 0 && Number(a.expiresAt) <= now) continue;
     if (kind === 'reap' && Number.isFinite(since) && now - since >= ALERT_EVENT_TTL_MS) continue;
-    if (Number.isFinite(lastAt) && now - lastAt >= ALERT_STALE_MS) continue;
+    // A row without readable timestamps cannot be aged, so it counts as expired (a stale file must not show a permanent alert).
+    if (!Number.isFinite(since) || !Number.isFinite(lastAt) || now - lastAt >= ALERT_STALE_MS) continue;
     out.push({ key: key || kind, kind, since: Number.isFinite(since) ? since : null, summary: String(a.summary ?? '') });
   }
   const rank = (a) => ALERT_RANK[a.kind] ?? 9;
@@ -228,8 +229,9 @@ export function renderSharedResources(status, { now = Date.now(), max = LINE_MAX
   const hint = flagged ? ` ${releaseHint(flagged)}.` : '';
   // The lead warning and the release hint are reserved first; the body is clipped to what is left.
   const tail = `${warn}${hint}${ap ? ` ${ap}.` : ''}`;
-  let line = `Shared resources: ${parts.join('; ')}.`;
-  if (line.length > max - tail.length) line = `${line.slice(0, Math.max(1, max - tail.length - 2))}~.`;
+  // An alert with nothing else to show reads "Shared resources: ALERT: ...", not "Shared resources: . ALERT: ...".
+  let line = parts.length ? `Shared resources: ${parts.join('; ')}.` : 'Shared resources:';
+  if (parts.length && line.length > max - tail.length) line = `${line.slice(0, Math.max(1, max - tail.length - 2))}~.`;
   return `${line}${tail}`;
 }
 

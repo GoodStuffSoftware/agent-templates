@@ -1250,3 +1250,54 @@ test('test concurrency: a quoted concurrency flag counts as set; npm test (no no
   assert.deepEqual(rw.classes, ['node-test-full']);
   assert.equal(queuedBody(rw.command), 'npm test', 'known gap: the script keeps node default concurrency');
 });
+
+// --- husky v9: core.hooksPath = .husky/_, a stub per hook that runs .husky/<hook> only if it exists ---
+
+const HUSKY9_STUB = '#!/usr/bin/env sh\n. "$(dirname "$0")/h"\n';
+const husky9 = (real) => fakeFs({
+  '/work/app/.husky/_/pre-push': HUSKY9_STUB,
+  '/work/app/.husky/_/h': '#!/usr/bin/env sh\n',
+  '/work/app/.git/config': '[core]\n\thooksPath = .husky/_\n',
+  ...(real === undefined ? {} : { '/work/app/.husky/pre-push': real }),
+}, ['/work/app/.git']);
+
+test('push-gate: husky v9 with a real heavy .husky/pre-push is gated', async () => {
+  const fs = husky9('#!/bin/sh\nnpm test\n');
+  assert.deepEqual(classes('git push', fs), ['push-gate']);
+  assert.equal((await pushDec(fs, pushRules())).action, 'deny');
+});
+
+test('push-gate: husky v9 with no .husky/pre-push (the stub runs nothing) is not gated', async () => {
+  const fs = husky9();
+  assert.deepEqual(classes('git push', fs), []);
+  assert.equal((await pushDec(fs, pushRules())).action, 'none');
+  assert.deepEqual(classes('git -c core.hooksPath=.husky/_ push', fakeFs({ '/work/app/.husky/_/pre-push': HUSKY9_STUB }, ['/work/app/.git'])), []);
+});
+
+test('push-gate: husky v9 with a light .husky/pre-push is not gated', () => {
+  assert.deepEqual(classes('git push', husky9('#!/bin/sh\ngit lfs pre-push "$@"\n')), []);
+});
+
+test('push-gate: husky v9 with a self-leasing .husky/pre-push takes no outer lease', async () => {
+  const fs = husky9(SELF_LEASING_HOOK);
+  assert.deepEqual(classes('git push', fs), ['push-gate']);
+  const d = await pushDec(fs, pushRules());
+  assert.equal(d.action, 'none');
+  assert.deepEqual(d.classes, []);
+  assert.match(d.note, /pre-push hook leases its own steps/);
+  assert.equal((await pushDec(fs, pushRules(false))).action, 'deny', 'the kill switch keeps the lease');
+});
+
+test('push-gate: a stub recognised by its body, not only by the folder name', () => {
+  const fs = fakeFs({ '/work/app/cfg/hooks/pre-push': HUSKY9_STUB, '/work/app/cfg/pre-push': '#!/bin/sh\nnpm test\n', '/work/app/.git/config': '[core]\n\thooksPath = cfg/hooks\n' }, ['/work/app/.git']);
+  assert.deepEqual(classes('git push', fs), ['push-gate']);
+  const none = fakeFs({ '/work/app/cfg/hooks/pre-push': HUSKY9_STUB, '/work/app/.git/config': '[core]\n\thooksPath = cfg/hooks\n' }, ['/work/app/.git']);
+  assert.deepEqual(classes('git push', none), []);
+});
+
+test('push-gate: with core.hooksPath set, git runs only that folder, so no fallback to .husky or .githooks', () => {
+  const fs = fakeFs({ '/work/app/.husky/pre-push': '#!/bin/sh\nnpm test\n', '/work/app/.githooks/pre-push': '#!/bin/sh\nnpm test\n', '/work/app/.git/config': '[core]\n\thooksPath = elsewhere\n' }, ['/work/app/.git']);
+  assert.deepEqual(classes('git push', fs), []);
+  assert.deepEqual(classes('git -c core.hooksPath=elsewhere push', fs), []);
+  assert.deepEqual(classes('git -c core.hooksPath=.githooks push', fs), ['push-gate'], 'a -c path that holds a hook still gates');
+});

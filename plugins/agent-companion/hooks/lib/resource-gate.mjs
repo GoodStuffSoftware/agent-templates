@@ -32,7 +32,7 @@
 // Everything fails open: any error here means "not heavy".
 
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve, isAbsolute } from 'node:path';
+import { basename, dirname, join, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isCloudSession } from './context.mjs';
 import { holdDenyMessage } from './release-watch-state.mjs';
@@ -581,19 +581,33 @@ function pushClass(words, ctx) {
   const root = findUp(ctx, '.git', cwd);
   const base = root ? dirname(root) : cwd;
   const gitDir = root ? commonGitDir(ctx, root) : null;
-  const candidates = [];
-  if (hooksPath) candidates.push(isAbsolute(hooksPath) ? hooksPath : resolve(base, hooksPath));
-  else if (gitDir) {
-    const cfg = configHooksPath(ctx, gitDir);
-    if (cfg) candidates.push(isAbsolute(cfg) ? cfg : resolve(base, cfg));
-  }
-  candidates.push(join(base, '.husky'), join(base, '.githooks'), join(gitDir ?? join(base, '.git'), 'hooks'));
+  // When core.hooksPath is set, git runs only that folder: no fallback to the usual hook folders.
+  let setPath = hooksPath;
+  if (!setPath && gitDir) setPath = configHooksPath(ctx, gitDir);
+  const candidates = setPath
+    ? [isAbsolute(setPath) ? setPath : resolve(base, setPath)]
+    : [join(base, '.husky'), join(base, '.githooks'), join(gitDir ?? join(base, '.git'), 'hooks')];
   const hookDir = candidates.find((d) => ctx.exists(join(d, 'pre-push')));
   if (!hookDir) return null;
+  let hookFile = join(hookDir, 'pre-push');
+  // husky v9: core.hooksPath is `.husky/_`, whose pre-push is a stub that runs `.husky/pre-push` only if it exists.
+  if (huskyShim(ctx, hookDir, hookFile)) {
+    hookFile = join(dirname(hookDir), 'pre-push');
+    if (!ctx.exists(hookFile)) return null;
+  }
   // agent-templates: the pre-push hook is ci-local, which holds its own lease.
   if (ctx.exists(join(base, 'scripts', 'ci-local.mjs'))) return 'ci-local';
-  if (lightPrePushHook(ctx, join(hookDir, 'pre-push'))) return null;
-  return selfLeasingPrePushHook(ctx, join(hookDir, 'pre-push')) ? 'push-gate:self-leasing' : 'push-gate';
+  if (lightPrePushHook(ctx, hookFile)) return null;
+  return selfLeasingPrePushHook(ctx, hookFile) ? 'push-gate:self-leasing' : 'push-gate';
+}
+
+/** True for husky v9's generated stub: a hook folder named `_`, or a body that only sources `<dir>/h`. */
+function huskyShim(ctx, hookDir, file) {
+  if (basename(hookDir) === '_') return true;
+  try {
+    const lines = String(ctx.read(file) ?? '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+    return lines.length > 0 && lines.every((l) => /^\.\s+.*\/h["']?$/.test(l));
+  } catch { return false; }
 }
 
 /** The common git dir for a `.git` entry: the folder itself, or, for a worktree's `.git` file, the dir its `gitdir:` and `commondir` name. */
