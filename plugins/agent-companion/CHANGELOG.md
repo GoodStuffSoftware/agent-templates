@@ -4,7 +4,7 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 
 ## 0.36.5 — 2026-12-09
 
-- **Fixed: the Agent-tool tick no longer times out under the dispatcher.** After an Agent call, the advisory-b tick (keep-warm line, overdue-worker and long-run notes) ran out its 5 second limit in 8 of 44 runs in 0.36.4, against 0 of 30 as its own process in 0.36.3. It is back in its own process; every other tool's tick stays in a worker thread, where it got faster. The exact blocking call was not found; no sleeping lock or retry is on that path.
+- **Agent-tool tick moved back to its own process.** After an Agent call, the advisory-b tick (keep-warm line, overdue-worker and long-run notes) ran out its 5 second limit in 8 of 44 runs in 0.36.4, against 0 of 30 as its own process in 0.36.3. It is back in its own process; every other tool's tick stays in a worker thread, where it got faster. The exact blocking call was not found (no sleeping lock or retry is on that path); the cause is not established, so the effect is unmeasured until after install.
 - **Fewer files read per Agent call.** The tick used to read every worker name file of the session, over 2,000 in long ones, to name the few workers that are running. It now reads only those.
 
 ## 0.36.4 — 2026-12-09

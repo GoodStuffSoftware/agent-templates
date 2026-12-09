@@ -21,7 +21,7 @@ import { createInterface } from 'node:readline';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { flattenRegistrations, runScenario, PLUGIN_ROOT } from './lib/dispatch-equivalence.mjs';
+import { flattenRegistrations, foldRegistryRows, runScenario, PLUGIN_ROOT } from './lib/dispatch-equivalence.mjs';
 
 export const PRIORITY_TOOLS = ['Agent', 'Bash', 'PowerShell', 'Read', 'Write', 'Edit', 'SendMessage'];
 const MAX_FILE_BYTES = 150 * 1024 * 1024;
@@ -168,7 +168,7 @@ export async function main(argv) {
 
   const tests = join(PLUGIN_ROOT, 'tests');
   const regs = flattenRegistrations(JSON.parse(readFileSync(join(tests, 'fixtures', 'hooks-0.36.2.json'), 'utf8')));
-  const rows = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'handlers.json'), 'utf8'));
+  const rows = foldRegistryRows(JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'handlers.json'), 'utf8')));
   const ids = rows.map((r) => r.id); const groups = rows.map((r) => r.group);
   const keep = new Set(MODE_KEEP[o.mode]);
 

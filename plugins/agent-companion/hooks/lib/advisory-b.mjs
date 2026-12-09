@@ -221,7 +221,7 @@ export function agentNames(transcriptPath, sessionId, ids = null) {
   if (ids) {
     for (const id of new Set([...ids].map(String))) {
       for (const dir of dirs) {
-        for (const stem of [`agent-${id}`, id]) {
+        for (const stem of [`agent-${safe(id)}`, safe(id)]) {
           try {
             const meta = JSON.parse(readFileSync(join(dir, `${stem}.meta.json`), 'utf8'));
             if (meta && typeof meta.name === 'string' && meta.name) names.set(id, meta.name);
@@ -292,7 +292,7 @@ export function longRunNotices(p, { now = Date.now() } = {}) {
     const t = Date.parse(r.ts);
     if (!Number.isFinite(t) || now - t > LONG_RUN_NOTICE_WINDOW_MS) continue;
     if (!claimOnce('long-run-told', sid, `${r.agentId}@${r.steps}`)) continue;
-    if (!names) names = agentNames(p.transcript_path, sid);
+    if (!names) names = agentNames(p.transcript_path, sid, rows.filter((x) => x && x.agentId).map((x) => x.agentId));
     out.push(leadLongRunText(names.get(r.agentId) || r.agentType || r.agentId, r.steps, r.durationMin));
   }
   return out;
