@@ -109,7 +109,18 @@ A request is admitted when every part of it fits at once:
 4. **RAM.** A request that states RAM (`--ram` or its class's `ramMb`) needs `free RAM - reserve - committed >= request`, where `reserve = max(ram.reserveMinMb 2048, ram.reserveFraction 0.125 * total RAM)` (the **floor is `max(2 GB, 12.5%)`**: 8 GB on a 64 GB machine, 2 GB up to 16 GB; a number in `ram.reserveMb` overrides it) and `committed` is the RAM of leases younger than `ram.rampMs` (default 60 s): granted but not yet at their peak. The check is skipped while nothing else is held.
 5. **No reservation against it.** See "Reservations, hold and bound leases".
 
-The grant is atomic: the admitter takes `admit.lock`, re-reads the ledger, and writes one lease holding every resource. The wait is bounded like a full run's (`CI_LOCAL_QUEUE_MAX_WAIT_MS`, 30 minutes, or `--max-wait` seconds): after it the run takes its lease over budget and prints one line saying so. Time spent held or passed over for a reservation does not count. A waiter prints a `waiting` line saying what blocks it (`blockedBy`) at the start and every 60 s. A ledger error runs the command without the queue (fail open). Once a job has waited `cloud_test_hint_min` minutes (default 10, 0 = off) and the repo of its working directory has a cloud test runner registered (`config/cloud-test-runners.json`), the waiter prints one more line, once per wait, suggesting that the agent commit, push and send the lead `CLOUD-TEST: <branch> <sha40>`; with no registry file there is no git call.
+The grant is atomic: the admitter takes `admit.lock`, re-reads the ledger, and writes one lease holding every resource. The wait is bounded like a full run's (`CI_LOCAL_QUEUE_MAX_WAIT_MS`, 30 minutes, or `--max-wait` seconds): after it the run takes its lease over budget and prints one line saying so. Time spent held or passed over for a reservation does not count. A waiter prints a `waiting` line saying what blocks it (`blockedBy`) at the start and every 60 s. A ledger error that does not clear runs the command without the queue (fail open); see "When the ledger fails". Once a job has waited `cloud_test_hint_min` minutes (default 10, 0 = off) and the repo of its working directory has a cloud test runner registered (`config/cloud-test-runners.json`), the waiter prints one more line, once per wait, suggesting that the agent commit, push and send the lead `CLOUD-TEST: <branch> <sha40>`; with no registry file there is no git call.
+
+### When the ledger fails
+
+A file error in the ledger must not let heavy work skip admission. On Windows, `EPERM`, `EACCES` and `EBUSY` from an open, rename or unlink are usually transient: a virus scanner, the search indexer or a reader without share-delete holds the file for a moment. The queue treats exactly those three as transient.
+
+- **Transient error while waiting.** The poll is skipped, the ticket stays in line, and the next poll tries again.
+- **Transient error creating the ledger folder or the ticket.** Retried with backoff (50 ms, doubling to 2 s).
+- **Fail open only after the window.** If the errors last longer than `CI_LOCAL_LEDGER_RETRY_MS` (default 60000, measured on this project's Windows dev box; 0 = no retry), the command runs without the queue. A non-transient error (disk full, read-only folder) fails open at once.
+- **Every fail-open is recorded.** One row is appended to `bypass.jsonl` in the ledger directory: `at` (epoch ms), `site` (`mkdir`, `ticket-create` or `poll`), `code`, `retried_ms`, `label`, `resources` (`{name: units}`), and `project`, `repo`, `worktree` when known. If the append fails too, the row goes to stderr. The log line says how long the queue retried.
+
+The rename that writes a ticket heartbeat already retries these codes briefly, and so does the admit lock. `EBUDGETTIMEOUT` and `CI_LOCAL_LOCK=0` are not affected.
 
 ### The rules file
 

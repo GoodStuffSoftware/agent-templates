@@ -68,7 +68,7 @@
 //   (90 s). Stale entries are removed by whoever notices.
 
 import {
-  mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, unlinkSync, statSync, existsSync,
+  mkdirSync, writeFileSync, appendFileSync, readFileSync, readdirSync, renameSync, unlinkSync, statSync, existsSync,
 } from 'node:fs';
 import {
   BOX, ruleOf, limitsFor, loadRules, capacityOf, claudeHome, ramReserveMb, liveVerdict, liveCeilingMs, appendClear, recentClears, appendGrant, readGrants, summarizeGrants, scanStrays, NAME_RE, processTable, nativeSamplerOn,
@@ -104,6 +104,9 @@ export const DEFAULT_HEAVY_MAX_WAIT_MS = 600_000;
 export const DEFAULT_LOAD_PCT = 90; // busy share of the cores above which admission slows
 export const DEFAULT_SLICE_FILES = 6; // test files per worker in one slice of a long pass
 export const DEFAULT_QUEUE_MAX_WAIT_MS = 30 * 60_000; // a full run's queue wait
+// How long a ledger that errors with a transient code is retried before the queue fails open. 60 s was measured on this
+// project's Windows dev box: an antivirus scan or indexer pass over the ledger folder clears within a few seconds there.
+export const DEFAULT_LEDGER_RETRY_MS = 60_000;
 export const DEFAULT_EXPRESS_MAX_WAIT_MS = 5 * 60_000; // a targeted run's wait
 const LEGACY_MAX_AGE_MS = 45 * 60 * 1000; // the old mutex's own age cap
 // A live holder's lock is never stolen inside this window. The slowest thing done under the lock is the
@@ -119,7 +122,24 @@ export const BACKFILL_MAX_PASSES = 6;
 // The tombstone of a cleared lease outlives 300 s for as long as the old holder's pid lives (see readState).
 const TOMBSTONE_MAX_AGE_MS = 7 * 24 * 3600_000;
 const DEBRIS_MAX_AGE_MS = 600_000; // *.tmp-* / *.stale-* left by a crash between write and rename
+// Transient on Windows: an antivirus scanner, the search indexer or a reader without share-delete holds the file or folder
+// for a moment, and open, rename and unlink fail with one of these (graceful-fs retries rename for the same three).
+// Anything else (ENOSPC, EROFS, ENOENT of the ledger root, a bug) will not clear by waiting.
 const ADMIT_RETRY_CODES = ['EPERM', 'EBUSY', 'EACCES'];
+const isTransientFsError = (err) => ADMIT_RETRY_CODES.includes(err?.code);
+
+// Run a sync ledger step; on a transient error retry with backoff (50 ms doubling to 2 s) until `ctx.ledgerRetryMs` has
+// passed, then rethrow with `retriedMs` set. A non-transient error is rethrown at once (retriedMs 0).
+function retryLedgerStep(ctx, fn) {
+  const start = ctx.now();
+  for (let attempt = 0; ; attempt += 1) {
+    try { return fn(); } catch (err) {
+      const elapsed = ctx.now() - start;
+      if (!isTransientFsError(err) || elapsed >= ctx.ledgerRetryMs) { err.retriedMs = isTransientFsError(err) ? elapsed : 0; throw err; }
+      ctx.sleep(Math.max(1, Math.min(50 * 2 ** attempt, 2000, ctx.ledgerRetryMs - elapsed)));
+    }
+  }
+}
 export const MAX_RESERVATION_MS = 4 * 3600_000; // a reservation never lasts longer than this
 export const MAX_PAUSE_MS = 4 * 3600_000; // nor does a hold on one's own queued entries
 
@@ -294,12 +314,13 @@ export function resolveBudgetConfig(env = process.env, { cores = availableParall
   const staleMs = posInt(env, 'CI_LOCAL_BUDGET_STALE_MS', DEFAULT_STALE_MS, warnings);
   const heavyMaxWaitMs = posInt(env, 'CI_LOCAL_HEAVY_MAX_WAIT_MS', DEFAULT_HEAVY_MAX_WAIT_MS, warnings);
   const queueMaxWaitMs = posInt(env, 'CI_LOCAL_QUEUE_MAX_WAIT_MS', DEFAULT_QUEUE_MAX_WAIT_MS, warnings);
+  const ledgerRetryMs = posInt(env, 'CI_LOCAL_LEDGER_RETRY_MS', DEFAULT_LEDGER_RETRY_MS, warnings, { min: 0 });
   const expressMaxWaitMs = posInt(env, 'CI_LOCAL_EXPRESS_MAX_WAIT_MS', DEFAULT_EXPRESS_MAX_WAIT_MS, warnings);
   const reserve = Math.min(posInt(env, 'CI_LOCAL_RESERVE', defaultReserve(cores), warnings, { min: 0 }), Math.max(0, cores - 1));
   const loadPct = Math.min(100, posInt(env, 'CI_LOCAL_LOAD_PCT', DEFAULT_LOAD_PCT, warnings));
   const sliceFactor = posInt(env, 'CI_LOCAL_SLICE', DEFAULT_SLICE_FILES, warnings, { min: 0 });
   return {
-    off, cores, budget, heavyCost, heavyMax, express, maxFull, pollMs, staleMs, heavyMaxWaitMs, queueMaxWaitMs, expressMaxWaitMs,
+    off, cores, budget, heavyCost, heavyMax, express, maxFull, pollMs, staleMs, heavyMaxWaitMs, queueMaxWaitMs, ledgerRetryMs, expressMaxWaitMs,
     reserve, loadPct, sliceFactor,
     heartbeatMs: DEFAULT_HEARTBEAT_MS, announceMs: DEFAULT_ANNOUNCE_MS, sampleMs: DEFAULT_SAMPLE_MS,
     dir: budgetDir(env), warnings,
@@ -309,7 +330,7 @@ export function resolveBudgetConfig(env = process.env, { cores = availableParall
 const CTX_KEYS = [
   'dir', 'budget', 'heavyCost', 'heavyMax', 'express', 'maxFull', 'pollMs', 'staleMs',
   'heartbeatMs', 'announceMs', 'sampleMs', 'off', 'legacyDir', 'foreignDirs', 'legacyUnits', 'heavyMaxWaitMs',
-  'queueMaxWaitMs', 'expressMaxWaitMs', 'reserve', 'loadPct', 'sliceFactor', 'rules', 'session', 'project', 'freemem', 'totalmem', 'delay',
+  'queueMaxWaitMs', 'ledgerRetryMs', 'expressMaxWaitMs', 'reserve', 'loadPct', 'sliceFactor', 'rules', 'session', 'project', 'freemem', 'totalmem', 'delay',
   'reap', 'reapSeams', 'live', 'liveCfg', 'stuck', 'mirrorDir',
 ];
 
@@ -558,7 +579,7 @@ function writeAtomic(ctx, file, obj) {
   writeFileSync(tmp, JSON.stringify(obj));
   for (let attempt = 0; ; attempt += 1) {
     try { renameSync(tmp, file); return; } catch (err) {
-      if (attempt >= 8 || !['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) { tryUnlink(tmp); throw err; }
+      if (attempt >= 8 || !isTransientFsError(err)) { tryUnlink(tmp); throw err; }
       ctx.sleep(10 + attempt * 10); // Windows: a reader holds the target for a moment
     }
   }
@@ -2194,11 +2215,25 @@ export async function acquireResources(opts = {}) {
   const req = normalizeRequest(ctx, opts);
   for (const w of req.warnings) ctx.log(w);
   if (ctx.off) return noopRunLease(req);
-  try {
-    mkdirSync(ctx.dir, { recursive: true });
-  } catch (err) {
-    ctx.log(`resource-queue: the ledger directory ${ctx.dir} is unusable (${err.code || err.message}); running without the queue.`);
+  // Every fail-open is recorded: one best-effort row in bypass.jsonl (stderr only if that append fails too) and a log line
+  // that says how long the ledger was retried.
+  const failOpen = (site, err, retriedMs) => {
+    const code = err.code || err.message;
+    const row = {
+      at: ctx.now(), site, code, retried_ms: Math.round(retriedMs), label: String(opts.label ?? ''),
+      resources: { ...(req.box > 0 ? { [BOX]: req.box } : {}), ...req.named },
+      ...(ctx.project ? { project: ctx.project } : {}), ...(ctx.repo ? { repo: ctx.repo } : {}), ...(ctx.worktree ? { worktree: ctx.worktree } : {}),
+    };
+    try { appendFileSync(join(ctx.dir, 'bypass.jsonl'), `${JSON.stringify(row)}\n`); } catch (e) {
+      console.error(`resource-queue: could not record the bypass in ${join(ctx.dir, 'bypass.jsonl')} (${e.code || e.message}): ${JSON.stringify(row)}`);
+    }
+    ctx.log(`resource-queue: ${site === 'mkdir' ? `the ledger directory ${ctx.dir} is unusable` : `the ledger failed at ${site}`} (${code}) after retrying ${(retriedMs / 1000).toFixed(1)} s; running without the queue.`);
     return noopRunLease(req);
+  };
+  try {
+    retryLedgerStep(ctx, () => mkdirSync(ctx.dir, { recursive: true }));
+  } catch (err) {
+    return failOpen('mkdir', err, err.retriedMs ?? 0);
   }
   const label = String(opts.label ?? '');
   const begin = ctx.now();
@@ -2245,10 +2280,9 @@ export async function acquireResources(opts = {}) {
     return lease;
   };
   try {
-    writeFileSync(ticketFile, JSON.stringify(ticket), { flag: 'wx' });
+    retryLedgerStep(ctx, () => writeFileSync(ticketFile, JSON.stringify(ticket), { flag: 'wx' }));
   } catch (err) {
-    ctx.log(`resource-queue: the ledger failed (${err.code || err.message}); running without the queue.`);
-    return noopRunLease(req);
+    return failOpen('ticket-create', err, err.retriedMs ?? 0);
   }
   const unregister = register(ctx, dropTicket);
   let lastAnnounce = -Infinity; let lastPos = -1; let announced = false;
@@ -2256,8 +2290,10 @@ export async function acquireResources(opts = {}) {
   // cloud_test_hint_min: one line per wait, once the queue has held this job that long (0 = off).
   const hintMs = Math.max(0, Number(opt('cloud_test_hint_min', 10)) || 0) * 60_000; let hinted = false;
   let excluded = 0; let lastTick = begin; let lastPolicy = false; // time held or passed over does not count toward the bounded wait
+  let ledgerFailSince = null; // first poll in the current run of transient ledger errors
   try {
     for (;;) {
+      try { // per-poll guard (body not re-indented, to keep the diff small): a transient ledger error skips this poll and keeps the ticket
       // The sweep: every join and every poll evaluates the rules over every holder and ticket.
       const state = readState(ctx, { reclaim: true });
       for (const r of state.reclaimed) {
@@ -2356,12 +2392,17 @@ export async function acquireResources(opts = {}) {
         const hint = cloudQueueHint(ctx.worktree, waited);
         if (hint) ctx.log(hint);
       }
+      ledgerFailSince = null;
+      } catch (err) {
+        if (err.code === 'EBUDGETTIMEOUT' || !isTransientFsError(err)) throw err;
+        ledgerFailSince ??= ctx.now();
+        if (ctx.now() - ledgerFailSince >= ctx.ledgerRetryMs) { err.retriedMs = ctx.now() - ledgerFailSince; throw err; }
+      }
       await ctx.delay(ctx.pollMs);
     }
   } catch (err) {
     if (err.code === 'EBUDGETTIMEOUT') throw err;
-    ctx.log(`resource-queue: the ledger failed (${err.code || err.message}); running without the queue.`);
-    return noopRunLease(req);
+    return failOpen('poll', err, err.retriedMs ?? 0);
   } finally {
     dropTicket();
     unregister();

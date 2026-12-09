@@ -2,6 +2,11 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.4 — unreleased
+
+- **A brief file error no longer lets a job skip the queue.** On a loaded Windows box, a virus scan or indexer holding the ledger for a moment made a job log "the ledger failed" and run unqueued. The queue now keeps the job's place and retries for up to 60 seconds (`CI_LOCAL_LEDGER_RETRY_MS`); only a ledger that stays broken, or an error that will not clear such as a full disk, runs the job without the queue.
+- **Every bypass is recorded.** Each run that skipped the queue after a ledger error adds a row to `bypass.jsonl` in the ledger folder, with the place it failed, the error code, how long it retried and the job's label and resources.
+
 ## 0.36.3 — 2026-12-09
 
 - **A request waiting for a lane no longer freezes the queue.** After 10 minutes, a first-in-line request blocked only on a named lane such as `app-e2e` stopped every box-only job behind it, even with most of the box idle. Box-only jobs now go ahead of it as long as its box units and RAM still fit.
