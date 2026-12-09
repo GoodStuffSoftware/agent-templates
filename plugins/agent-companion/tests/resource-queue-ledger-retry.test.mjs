@@ -148,3 +148,25 @@ test('when the bypass row cannot be written, the row goes to stderr and the job 
     assert.ok(errLines.some((l) => /could not record the bypass/.test(l) && /noappend/.test(l)));
   } finally { r2(); r1(); console.error = realErr; w.done(); }
 });
+
+test('a transient error after the lease is written and before the ticket is dropped never grants a second lease', async () => {
+  let w; let armed = true; let faults = 0;
+  // The first ctx.now() call made by grant() itself (its accrue step), which runs right after createLease returned, throws once.
+  const now = () => {
+    if (armed && w.leases().length === 1 && /at grant /.test(new Error().stack) && !/createLease/.test(new Error().stack)) { armed = false; faults += 1; throw fault('EPERM'); }
+    return w.t;
+  };
+  w = makeWorld({ ledgerRetryMs: 60_000, now });
+  try {
+    const lease = await w.acq({ box: 2, label: 'once' });
+    assert.equal(faults, 1, 'the fault fired at the grant, after the lease file existed');
+    assert.equal(lease.off, undefined, 'the real lease, not the no-op one');
+    assert.equal(w.leases().length, 1, 'one lease file, no orphan from a second grant');
+    assert.equal(w.leases()[0].id, lease.id, 'the file on disk is the lease the caller holds');
+    assert.equal(w.tickets().length, 0, 'the ticket is dropped');
+    assert.equal(w.polls, 0, 'no second poll: the job is admitted once');
+    assert.deepEqual(bypassRows(w), []);
+    lease.release();
+    assert.equal(w.leases().length, 0);
+  } finally { w.done(); }
+});

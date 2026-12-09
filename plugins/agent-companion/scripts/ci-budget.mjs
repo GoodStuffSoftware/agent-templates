@@ -1396,9 +1396,14 @@ function createLease(ctx, {
       try { writeFileSync(file, JSON.stringify({ ...rec, heartbeatAt: ctx.now() }), { flag: 'wx' }); } catch { /* raced */ }
     }
   };
-  heartbeat = bindPid > 0
-    ? { stop: () => Promise.resolve(), stopSync() {}, setRecord() {} }
-    : startHeartbeat(ctx, { leaseFile: file, hbFile, clearedFile, rec: { ...rec }, beat, onCleared });
+  try {
+    heartbeat = bindPid > 0
+      ? { stop: () => Promise.resolve(), stopSync() {}, setRecord() {} }
+      : startHeartbeat(ctx, { leaseFile: file, hbFile, clearedFile, rec: { ...rec }, beat, onCleared });
+  } catch (err) { // no half-made lease: the caller never sees this one, so it must not stay in the ledger (a retry would grant twice)
+    tryUnlink(file); tryUnlink(hbFile); mirrorLease(ctx, id, null); tryUnlink(actFile);
+    throw err;
+  }
 
   const lease = {
     id, kind, dir: ctx.dir, waitedMs, file, clearedFile, actFile,
@@ -2287,6 +2292,7 @@ export async function acquireResources(opts = {}) {
       limits: opts.limits ?? null, monitored: Boolean(opts.monitored), group: req.group, bindPid: alive ? req.bindPid : 0,
       ...(req.box > 0 && liveOn(ctx) ? { ukey: keys.exact, key2: keys.coarse, cls, expCpu: exp ? exp.cpu : null, expRamMb: exp ? exp.ramMb : 0, expDurMs: exp?.durMs ?? null } : {}),
     });
+    granted = lease;
     accrue(ctx.now());
     recordGrant(ctx, lease, {
       label, box: units, named: req.named, ramMb: req.ramMb, waitedMs: ctx.now() - begin,
@@ -2306,6 +2312,12 @@ export async function acquireResources(opts = {}) {
   const hintMs = Math.max(0, Number(opt('cloud_test_hint_min', 10)) || 0) * 60_000; let hinted = false;
   let excluded = 0; let lastTick = begin; let lastPolicy = false; // time held or passed over does not count toward the bounded wait
   let ledgerFailSince = null; // first poll in the current run of transient ledger errors
+  // Idempotent grant: once createLease has returned, this request owns that lease and never takes another. A transient
+  // error after that point (before the ticket is dropped, or while the admit lock is released) is swallowed by the poll
+  // guard and the next poll would otherwise grant again, leaving the first lease as an orphan that holds capacity until
+  // the stale rules reclaim it. Returning the lease we already hold is cheaper and safer than a second grant or a
+  // lookup in the ledger: the lease object (heartbeat, tracker) exists only here, and nothing is written twice.
+  let granted = null;
   try {
     for (;;) {
       try { // per-poll guard (body not re-indented, to keep the diff small): a transient ledger error skips this poll and keeps the ticket
@@ -2409,6 +2421,11 @@ export async function acquireResources(opts = {}) {
       }
       ledgerFailSince = null;
       } catch (err) {
+        if (granted) { // the lease exists: hand it over, whatever came after it; never fall through to a second grant
+          dropTicket(); unregister();
+          if (announced) ctx.log(`resource-queue: granted ${wantsText(req)} after ${Math.round((ctx.now() - begin) / 1000)} s.`);
+          return granted;
+        }
         if (err.code === 'EBUDGETTIMEOUT' || !isTransientFsError(err)) throw err;
         ledgerFailSince ??= ctx.now();
         if (ctx.now() - ledgerFailSince >= ctx.ledgerRetryMs) { err.retriedMs = ctx.now() - ledgerFailSince; throw err; }
