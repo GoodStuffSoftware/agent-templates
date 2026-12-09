@@ -1,0 +1,324 @@
+// Admission backfill of the resource queue: shadow-time (EASY) backfill over box, cpu and RAM, the head aging clamp, the
+// overrun guard, the per-head pass cap, strict FIFO on exclusive lanes, and the new grant-row fields. Fake clock, fake
+// load, fake RAM; every ledger is a fresh temp dir. Spec: docs/resource-queue.md.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import './isolate.mjs';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { appendUsage } from '../scripts/lib/live-capacity.mjs';
+import { BACKFILL_MAX_PASSES } from '../scripts/ci-budget.mjs';
+import { makeWorld, baseRules, settle } from './resource-queue-world.mjs';
+
+const MB = 1024 * 1024;
+const MIN = 60_000;
+const world = (over = {}) => makeWorld({ live: true, rules: { ...baseRules(), rules: [] }, cores: 32, budget: 16, reserve: 4, loadPct: Infinity, ...over });
+const grantRows = (w) => {
+  const f = join(w.dir, 'grants.jsonl');
+  return existsSync(f) ? readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+};
+const rowOf = (w, label) => grantRows(w).filter((r) => r.label === label).pop();
+const passedFiles = (w) => readdirSync(w.dir).filter((n) => /^ticket-[0-9a-f]+\.passed$/.test(n));
+
+/** Seed a job's history (3 runs): one throwaway lease gives the key the ledger derives for (cls, label). */
+async function seed(w, { cls, label, cpuP90 = 0.5, ramMaxMb = 100, durMs = null, box = 1 }) {
+  const l = await w.acq({ box, label, cls, pid: 8000 });
+  const rec = w.leases().find((x) => x.id === l.id);
+  for (let i = 0; i < 3; i += 1) appendUsage(w.dir, { ts: 1000 + i, key: rec.ukey, key2: rec.key2, cls: rec.cls, cpuP90, ramMaxMb, n: 5, ...(durMs ? { durMs } : {}) });
+  l.release();
+}
+
+/** Start a request and keep its result. */
+function want(w, extra) {
+  const r = { lease: null };
+  r.p = w.acq({ maxWaitMs: 1e12, ...extra }).then((l) => { r.lease = l; return l; });
+  return r;
+}
+
+/**
+ * The cpu-blocked head: two box:1 holders that history says use 8 cores each and run 10 minutes, a head box:6 that history
+ * says needs 16.2 cores and 3 GB of RAM. Accounting holds 2 of 16 units; free cpu is 28 - 16 promised = 12, so the head waits
+ * on cpu. Its shadow is the holders' end (10 minutes); the spare cpu then is 28 - 16.2 = 11.8.
+ */
+async function cpuJam(w) {
+  await seed(w, { cls: 'hold', label: 'holder job', cpuP90: 8, ramMaxMb: 500, durMs: 10 * MIN });
+  await seed(w, { cls: 'head', label: 'big job', box: 6, cpuP90: 16.2, ramMaxMb: 3000, durMs: 5 * MIN });
+  const h1 = await w.acq({ box: 1, label: 'holder job', cls: 'hold', pid: 9001 });
+  const h2 = await w.acq({ box: 1, label: 'holder job', cls: 'hold', pid: 9002 });
+  const head = want(w, { box: 6, label: 'big job', cls: 'head', pid: 9003 });
+  await settle(10);
+  assert.equal(head.lease, null, 'the head waits on cpu');
+  return { h1, h2, head };
+}
+async function finish(...parts) {
+  for (const p of parts) { if (p.lease) p.lease.release(); else if (p.release) p.release(); }
+}
+
+// ---------------------------------------------------------------- cpu-blocked head
+
+test('a head that waits for cpu is passed by a short job that ends before its shadow time', async () => {
+  const w = world();
+  try {
+    await seed(w, { cls: 'short', label: 'short job', box: 2, cpuP90: 11.9, durMs: 60_000 }); // 11.9 cores: more than the 11.8 spare, so only the shadow admits it
+    const { h1, h2, head } = await cpuJam(w);
+    const s = want(w, { box: 2, label: 'short job', cls: 'short', pid: 9010 });
+    await settle(20);
+    assert.ok(s.lease && !s.lease.off, 'short job goes ahead of the head');
+    assert.equal(head.lease, null, 'the head still waits');
+    const row = rowOf(w, 'short job');
+    assert.equal(row.backfilled, true);
+    assert.equal(row.backfillKind, 'shadow');
+    assert.ok(row.shadowAt > w.opts.now() - 1, 'shadowAt is a time in the future');
+    assert.equal(row.expDurMs, 60_000);
+    assert.equal(row.blockedBy.length, 1, 'blocked by the head ticket');
+    const files = passedFiles(w);
+    assert.equal(files.length, 1);
+    assert.match(readFileSync(join(w.dir, files[0]), 'utf8'), /^1 \d+$/, 'one pass, with the shadow time kept for the overrun guard');
+    s.lease.release(); await finish(h1, h2); await head.p; head.lease.release();
+  } finally { w.done(); }
+});
+
+test('a job that would run past the shadow time and does not fit in the spare room is refused', async () => {
+  const w = world();
+  try {
+    await seed(w, { cls: 'long', label: 'long job', box: 2, cpuP90: 11.9, durMs: 40 * MIN });
+    const { h1, h2, head } = await cpuJam(w);
+    const l = want(w, { box: 2, label: 'long job', cls: 'long', pid: 9010 });
+    await settle(30);
+    assert.equal(l.lease, null, '40 minutes past a 10 minute shadow, 11.9 cores against 11.8 spare');
+    assert.equal(head.lease, null);
+    assert.deepEqual(passedFiles(w), []);
+    await finish(h1, h2); await head.p; head.lease.release(); await l.p; l.lease.release();
+  } finally { w.done(); }
+});
+
+// ---------------------------------------------------------------- RAM-blocked head
+
+test('a RAM-blocked head is passed by a short job that ends before its shadow time', async () => {
+  const w = world();
+  try {
+    w.free = 4500 * MB; w.total = 64 * 1024 * MB; // reserve 1000 MB
+    await seed(w, { cls: 'hold', label: 'holder job', ramMaxMb: 1500, durMs: 10 * MIN });
+    await seed(w, { cls: 'head', label: 'ram job', box: 2, ramMaxMb: 3000, durMs: 5 * MIN });
+    await seed(w, { cls: 'short', label: 'short job', ramMaxMb: 600, durMs: 60_000 });
+    await seed(w, { cls: 'long', label: 'long job', ramMaxMb: 600, durMs: 40 * MIN });
+    const h = await w.acq({ box: 1, label: 'holder job', cls: 'hold', pid: 9001 });
+    const head = want(w, { box: 2, label: 'ram job', cls: 'head', pid: 9003 });
+    await settle(10);
+    assert.equal(head.lease, null, '2000 MB free of the 3000 the head needs');
+    const long = want(w, { box: 1, label: 'long job', cls: 'long', pid: 9011 });
+    await settle(20);
+    assert.equal(long.lease, null, 'ends after the shadow time and 600 MB is more than the 500 spare');
+    h.release(); await settle(5); await head.p; head.lease.release(); await long.p; long.lease.release();
+  } finally { w.done(); }
+  const w2 = world();
+  try {
+    w2.free = 4500 * MB; w2.total = 64 * 1024 * MB;
+    await seed(w2, { cls: 'hold', label: 'holder job', ramMaxMb: 1500, durMs: 10 * MIN });
+    await seed(w2, { cls: 'head', label: 'ram job', box: 2, ramMaxMb: 3000, durMs: 5 * MIN });
+    await seed(w2, { cls: 'short', label: 'short job', ramMaxMb: 600, durMs: 60_000 });
+    const h = await w2.acq({ box: 1, label: 'holder job', cls: 'hold', pid: 9001 });
+    const head = want(w2, { box: 2, label: 'ram job', cls: 'head', pid: 9003 });
+    await settle(10);
+    const s = want(w2, { box: 1, label: 'short job', cls: 'short', pid: 9010 });
+    await settle(20);
+    assert.ok(s.lease && !s.lease.off, 'the short job goes ahead of the RAM-blocked head');
+    assert.equal(head.lease, null);
+    assert.equal(rowOf(w2, 'short job').backfillKind, 'shadow');
+    s.lease.release(); h.release(); await settle(5); await head.p; head.lease.release();
+  } finally { w2.done(); }
+});
+
+// ---------------------------------------------------------------- no history
+
+test('a request with no duration history gets room or extra only, never a shadow pass', async () => {
+  const w = world();
+  try {
+    const { h1, h2, head } = await cpuJam(w);
+    const big = want(w, { box: 12, label: 'new big job', cls: 'nohist', pid: 9010 });
+    await settle(20);
+    assert.equal(big.lease, null, 'no history: no shadow pass, and 12 cores do not fit the spare room');
+    assert.deepEqual(passedFiles(w), []);
+    await finish(h1, h2); await head.p; head.lease.release(); await big.p; big.lease.release();
+  } finally { w.done(); }
+  const w2 = world();
+  try {
+    const { h1, h2, head } = await cpuJam(w2);
+    const tiny = want(w2, { box: 1, label: 'new tiny job', cls: 'nohist2', pid: 9011 });
+    await settle(20);
+    assert.ok(tiny.lease && !tiny.lease.off, 'small enough for the spare room the head will not need');
+    assert.equal(rowOf(w2, 'new tiny job').backfillKind, 'extra', 'extra, not shadow');
+    assert.equal(rowOf(w2, 'new tiny job').expDurMs, undefined);
+    tiny.lease.release(); await finish(h1, h2); await head.p; head.lease.release();
+  } finally { w2.done(); }
+});
+
+// ---------------------------------------------------------------- pass cap, exclusive lanes
+
+test('the 6-pass cap: a head at the cap is not passed again, even by a short job', async () => {
+  const w = world();
+  try {
+    await seed(w, { cls: 'short', label: 'short job', durMs: 60_000 });
+    const { h1, h2, head } = await cpuJam(w);
+    writeFileSync(join(w.dir, `ticket-${w.tickets()[0].id}.passed`), String(BACKFILL_MAX_PASSES));
+    const s = want(w, { box: 1, label: 'short job', cls: 'short', pid: 9010 });
+    await settle(20);
+    assert.equal(s.lease, null, 'the head used its passes');
+    await finish(h1, h2); await head.p; head.lease.release(); await s.p; s.lease.release();
+  } finally { w.done(); }
+});
+
+test('passes are counted on the head: three short jobs, three passes', async () => {
+  const w = world();
+  try {
+    await seed(w, { cls: 'short', label: 'short job', durMs: 60_000 });
+    const { h1, h2, head } = await cpuJam(w);
+    const got = [];
+    for (let i = 0; i < 3; i += 1) {
+      const s = want(w, { box: 1, label: 'short job', cls: 'short', pid: 9010 + i });
+      await settle(20);
+      assert.ok(s.lease && !s.lease.off, `short job ${i + 1} goes ahead`);
+      got.push(s.lease);
+    }
+    assert.match(readFileSync(join(w.dir, passedFiles(w)[0]), 'utf8'), /^3 \d+$/);
+    for (const l of got) l.release();
+    await finish(h1, h2); await head.p; head.lease.release();
+  } finally { w.done(); }
+});
+
+test('an exclusive lane stays strict FIFO even for a short job with history', async () => {
+  const w = world();
+  try {
+    await seed(w, { cls: 'short', label: 'short lane job', durMs: 10_000 });
+    const a = await w.acq({ box: 1, resources: { 'app-e2e': 1 }, label: 'A' });
+    const b = want(w, { box: 1, resources: { 'app-e2e': 1 }, label: 'B', pid: 9020 });
+    await settle(5);
+    const c = want(w, { box: 1, resources: { 'app-e2e': 1 }, label: 'short lane job', cls: 'short', pid: 9021 });
+    await settle(20);
+    assert.equal(c.lease, null, 'C waits for B on the lane');
+    assert.equal(b.lease, null);
+    a.release(); await b.p; assert.equal(c.lease, null, 'B first'); b.lease.release(); await c.p; c.lease.release();
+  } finally { w.done(); }
+});
+
+// ---------------------------------------------------------------- aging
+
+test('aging: after 10 minutes the head needs only the capped cpu, and it is granted with agedHead', async () => {
+  const w = world();
+  try {
+    await seed(w, { cls: 'head', label: 'big job', box: 6, cpuP90: 16.2, ramMaxMb: 3000, durMs: 5 * MIN });
+    const holder = await w.acq({ box: 1, label: 'plain holder', pid: 9001 });
+    w.busy = 14; // 28 - 14 = 14 free cores once the holder's promise lapses; the head wants 16.2
+    const head = want(w, { box: 6, label: 'big job', cls: 'head', pid: 9003 });
+    await settle(10);
+    assert.equal(head.lease, null);
+    w.t += 9 * MIN; await settle(10);
+    assert.equal(head.lease, null, 'at 9 minutes it still waits for 16.2 cores');
+    w.t += 1.2 * MIN; await settle(10);
+    assert.ok(head.lease && !head.lease.off, 'past 10 minutes it needs min(16.2, max(6, 16 / 2)) = 8 cores');
+    const row = rowOf(w, 'big job');
+    assert.equal(row.agedHead, true);
+    assert.ok(row.waitedMs >= 10 * MIN);
+    assert.ok(row.blockedBy.length > 0, 'the row names what it waited on');
+    head.lease.release(); holder.release();
+  } finally { w.done(); }
+});
+
+test('aging: nothing may go ahead of an aged head, even a short job with a shadow', async () => {
+  const w = world();
+  try {
+    await seed(w, { cls: 'short', label: 'short job', durMs: 60_000 });
+    const { h1, h2, head } = await cpuJam(w);
+    w.busy = 22; // after the promises lapse: 28 - 22 = 6 free, the capped head needs 8
+    w.t += 8 * MIN; await settle(10);
+    const s = want(w, { box: 1, label: 'short job', cls: 'short', pid: 9010 });
+    await settle(20);
+    assert.ok(s.lease && !s.lease.off, 'at 8 minutes the head is not aged: the short job still passes');
+    s.lease.release();
+    w.t += 2.5 * MIN; await settle(10);
+    const s2 = want(w, { box: 1, label: 'short job', cls: 'short', pid: 9011 });
+    await settle(20);
+    assert.equal(head.lease, null, 'the head cannot start either: 6 free cores');
+    assert.equal(s2.lease, null, 'the aged head blocks every pass');
+    w.busy = 14;
+    await settle(20);
+    assert.ok(head.lease && !head.lease.off, 'the head starts when 8 cores are free');
+    assert.equal(rowOf(w, 'big job').agedHead, true);
+    await s2.p; s2.lease.release(); head.lease.release(); await finish(h1, h2);
+  } finally { w.done(); }
+});
+
+// ---------------------------------------------------------------- overrun guard
+
+test('overrun guard: a head still waiting after an earlier shadow time blocks further shadow passes', async () => {
+  for (const guarded of [false, true]) {
+    const w = world();
+    try {
+      await seed(w, { cls: 'short', label: 'short job', box: 2, cpuP90: 11.9, durMs: 60_000 }); // 11.9 cores: more than the 11.8 spare, so only the shadow admits it
+      const { h1, h2, head } = await cpuJam(w);
+      if (guarded) writeFileSync(join(w.dir, `ticket-${w.tickets()[0].id}.passed`), `1 ${w.t - 1000}`);
+      const s = want(w, { box: 2, label: 'short job', cls: 'short', pid: 9010 });
+      await settle(20);
+      if (guarded) {
+        assert.equal(s.lease, null, 'the head outlived the shadow time of an earlier pass');
+        await finish(h1, h2); await head.p; head.lease.release(); await s.p; s.lease.release();
+      } else {
+        assert.ok(s.lease && !s.lease.off, 'control: without an earlier shadow the same job passes');
+        s.lease.release(); await finish(h1, h2); await head.p; head.lease.release();
+      }
+    } finally { w.done(); }
+  }
+});
+
+// ---------------------------------------------------------------- regression: a jam modelled on a real one
+
+test('regression: a box:6 head that expects 16.2 cores waits on cpu; small jobs go ahead, and the head is granted once aged', async () => {
+  const w = world();
+  try {
+    await seed(w, { cls: 'small', label: 'small job a', box: 1, cpuP90: 0.6, ramMaxMb: 200, durMs: 45_000 });
+    await seed(w, { cls: 'small2', label: 'small job b', box: 2, cpuP90: 1.5, ramMaxMb: 300, durMs: 90_000 });
+    const { h1, h2, head } = await cpuJam(w);
+    const got = [];
+    for (const [i, [label, cls, box]] of [['small job a', 'small', 1], ['small job b', 'small2', 2], ['small job a', 'small', 1]].entries()) {
+      const s = want(w, { box, label, cls, pid: 9100 + i });
+      await settle(20);
+      assert.ok(s.lease && !s.lease.off, `${label} goes ahead of the blocked head`);
+      got.push(s.lease);
+    }
+    assert.equal(head.lease, null);
+    assert.equal(grantRows(w).filter((r) => r.backfilled).length, 3);
+    for (const l of got) l.release();
+    // The outside load rises while the head waits; once it has aged it is granted on the capped need.
+    w.busy = 14;
+    w.t += 11 * MIN; await settle(20);
+    assert.ok(head.lease && !head.lease.off, 'the aged head is granted');
+    const row = rowOf(w, 'big job');
+    assert.equal(row.agedHead, true);
+    assert.ok(row.waitedMs >= 10 * MIN);
+    head.lease.release(); await finish(h1, h2);
+  } finally { w.done(); }
+});
+
+// ---------------------------------------------------------------- grant rows
+
+test('grant rows carry the new fields only when they apply', async () => {
+  const w = world();
+  try {
+    const plain = await w.acq({ box: 1, label: 'plain job' });
+    const row = rowOf(w, 'plain job');
+    for (const k of ['backfillKind', 'shadowAt', 'expDurMs', 'blockedBy', 'agedHead']) assert.equal(k in row, false, `${k} absent on a plain grant`);
+    plain.release();
+    await seed(w, { cls: 'short', label: 'short job', box: 2, cpuP90: 11.9, durMs: 60_000 }); // 11.9 cores: more than the 11.8 spare, so only the shadow admits it
+    const { h1, h2, head } = await cpuJam(w);
+    const s = want(w, { box: 2, label: 'short job', cls: 'short', pid: 9010 });
+    await settle(20);
+    const r = rowOf(w, 'short job');
+    assert.equal(r.backfillKind, 'shadow');
+    assert.equal(typeof r.shadowAt, 'number');
+    assert.equal(r.expDurMs, 60_000);
+    assert.ok(Array.isArray(r.blockedBy) && r.blockedBy.length === 1);
+    assert.equal('agedHead' in r, false);
+    s.lease.release(); await finish(h1, h2); await head.p; head.lease.release();
+  } finally { w.done(); }
+});

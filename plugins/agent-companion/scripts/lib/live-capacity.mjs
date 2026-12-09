@@ -346,7 +346,8 @@ function readRows(dir) {
 /**
  * Expected usage of a job from its history: {cpu, ramMb, runs, basis} or null (unknown: declared stays).
  * The exact key first; else the class key; each needs minRuns rows, the newest histRuns are used.
- * cpu / ramMb = the pct percentile over runs of the runs' own cpuP90 / peak RAM.
+ * cpu / ramMb = the pct percentile over runs of the runs' own cpuP90 / peak RAM; durMs = the same percentile of the run times
+ * (null with fewer than minRuns timed rows). Same cached rows: no extra read on the admission path.
  */
 export function expectedFor(dir, keys, cfg = LIVE_DEFAULTS) {
   const rows = readRows(dir);
@@ -354,7 +355,11 @@ export function expectedFor(dir, keys, cfg = LIVE_DEFAULTS) {
     if (!k) continue;
     const mine = rows.filter((r) => (basis === 'exact' ? r.key : r.key2) === k).slice(-cfg.histRuns);
     if (mine.length >= cfg.minRuns) {
-      return { cpu: percentile(mine.map((r) => num(r.cpuP90)), cfg.pct), ramMb: percentile(mine.map((r) => num(r.ramMaxMb)), cfg.pct), runs: mine.length, basis };
+      const durs = mine.map((r) => num(r.durMs)).filter((d) => d > 0);
+      return {
+        cpu: percentile(mine.map((r) => num(r.cpuP90)), cfg.pct), ramMb: percentile(mine.map((r) => num(r.ramMaxMb)), cfg.pct), runs: mine.length, basis,
+        durMs: durs.length >= cfg.minRuns ? percentile(durs, cfg.pct) : null, // how long such a run takes (backfill's shadow test); null: unknown
+      };
     }
   }
   return null;

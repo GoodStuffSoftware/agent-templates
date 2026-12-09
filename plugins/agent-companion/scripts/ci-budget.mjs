@@ -761,9 +761,15 @@ function tombstoneHeld(ctx, file) {
     return Boolean(d && typeof d === 'object' && num(d.pid) > 0 && ctx.isAlive(num(d.pid)) && ctx.now() - num(d.at) < TOMBSTONE_MAX_AGE_MS);
   } catch { return false; }
 }
-function readCount(file) {
-  try { const n = Math.trunc(Number(readFileSync(file, 'utf8'))); return Number.isFinite(n) && n > 0 ? n : 0; } catch { return 0; }
+// The .passed sidecar: "<passes>" or "<passes> <lastShadowAt>" (the latter once a time-based backfill went ahead of the head).
+function readPassed(file) {
+  try {
+    const [a, b] = readFileSync(file, 'utf8').trim().split(/\s+/);
+    const n = Math.trunc(Number(a)); const at = Math.trunc(Number(b));
+    return { count: Number.isFinite(n) && n > 0 ? n : 0, shadowAt: Number.isFinite(at) && at > 0 ? at : 0 };
+  } catch { return { count: 0, shadowAt: 0 }; }
 }
+const readCount = (file) => readPassed(file).count;
 
 /**
  * Read the ledger. With reclaim, stale leases and tickets are removed (and
@@ -807,6 +813,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
       // Live capacity: the wrapper's measured usage of this lease (sidecar) and what the job was expected to need.
       e.expCpu = d.expCpu == null ? null : Math.max(0, num(d.expCpu));
       e.expRamMb = Math.max(0, Math.trunc(num(d.expRamMb)));
+      e.expDurMs = d.expDurMs > 0 ? num(d.expDurMs) : null;
       e.ukey = typeof d.ukey === 'string' ? d.ukey : '';
       e.use = null; e.measure = null;
       e.progFile = progFile(ctx.dir, m[1]);
@@ -915,7 +922,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
       ticketIds.add(m[1]);
       e.pausedFile = join(ctx.dir, `ticket-${m[1]}.paused`);
       const pause = readPause(ctx, e.pausedFile);
-      e.passedFile = join(ctx.dir, `ticket-${m[1]}.passed`); e.passed = readCount(e.passedFile);
+      e.passedFile = join(ctx.dir, `ticket-${m[1]}.passed`); { const pr = readPassed(e.passedFile); e.passed = pr.count; e.lastShadowAt = pr.shadowAt; }
       e.paused = Boolean(pause); e.pausedBy = pause ? pause.by : ''; e.pausedUntil = pause ? pause.until : null;
       const why = staleReason(ctx, e);
       if (why) {
@@ -1253,7 +1260,8 @@ function heldAtGrant(ctx, state) {
 /**
  * One row in grants.jsonl per grant (docs/resource-queue.md): ts, id, kind, label, project, requested
  * ({box, <lane>: units}), ramMb, waitedMs, waitedBy ({resource: ms} while it waited), limiting (the resources
- * that blocked it at any point), backfilled, overCapacity (+ overCap: what it went over), held ({box, ramMb}
+ * that blocked it at any point), backfilled (+ backfillKind room | shadow | extra, shadowAt, see evaluateFit; expDurMs of the
+ * request; blockedBy up to 3 ids that blocked it while it waited; agedHead when its cpu need was capped), overCapacity (+ overCap: what it went over), held ({box, ramMb}
  * before this grant). Never throws.
  */
 function recordGrant(ctx, lease, f) {
@@ -1263,7 +1271,10 @@ function recordGrant(ctx, lease, f) {
       requested: { box: f.box ?? lease.units, ...(f.named ?? {}) }, ramMb: f.ramMb ?? 0,
       waitedMs: Math.max(0, Math.round(f.waitedMs ?? lease.waitedMs ?? 0)),
       waitedBy: f.waitedBy ?? {}, limiting: f.limiting ?? [], backfilled: Boolean(f.backfilled),
-      overCapacity: Boolean(f.overCapacity), ...(f.overCap?.length ? { overCap: f.overCap } : {}), held: f.held ?? { box: 0, ramMb: 0 },
+      overCapacity: Boolean(f.overCapacity),
+      ...(f.backfillKind ? { backfillKind: f.backfillKind } : {}), ...(f.shadowAt > 0 ? { shadowAt: Math.round(f.shadowAt) } : {}),
+      ...(f.expDurMs > 0 ? { expDurMs: Math.round(f.expDurMs) } : {}), ...(f.blockedBy?.length ? { blockedBy: f.blockedBy.slice(0, 3) } : {}),
+      ...(f.agedHead ? { agedHead: true } : {}), ...(f.overCap?.length ? { overCap: f.overCap } : {}), held: f.held ?? { box: 0, ramMb: 0 },
     });
   } catch { /* a log failure never blocks the queue */ }
 }
@@ -1279,7 +1290,7 @@ function grantBoxLease(ctx, s, lo, extra = {}) {
 
 function createLease(ctx, {
   kind, units, heavy = 0, label = '', waitedMs = 0, resources = {}, ramMb = 0, limits = null, monitored = false,
-  group = '', bindPid = 0, ukey = '', key2 = '', cls = '', expCpu = null, expRamMb = 0,
+  group = '', bindPid = 0, ukey = '', key2 = '', cls = '', expCpu = null, expRamMb = 0, expDurMs = null,
 }) {
   const id = newId();
   const file = join(ctx.dir, `lease-${id}.json`);
@@ -1305,6 +1316,7 @@ function createLease(ctx, {
   if (ukey) { rec.ukey = ukey; if (key2) rec.key2 = key2; if (cls) rec.cls = cls; }
   if (expCpu != null && expCpu >= 0) rec.expCpu = expCpu;
   if (expRamMb > 0) rec.expRamMb = Math.trunc(expRamMb);
+  if (expDurMs > 0) rec.expDurMs = Math.round(expDurMs);
   writeFileSync(file, JSON.stringify(rec), { flag: 'wx' });
   mirrorLease(ctx, id, rec);
   const tracker = makeUseTracker(lc(ctx)); // live capacity: this lease's measured usage, fed by track()
@@ -1881,11 +1893,66 @@ function legacyBlock(ctx, name) {
 const holdersOf = (state, name) => state.leases.filter((l) => (name === BOX ? l.units > 0 : l.resources?.[name] > 0));
 const who = (l, now) => `pid ${l.pid}${l.label ? ` "${l.label}"` : ''} for ${Math.round((now - num(l.startedAt)) / 1000)} s`;
 
+// Aging: a head that has waited this long (rules admission.headAgeMinutes, default 10; 0 or null = off) has its cpu need capped
+// and nothing may go ahead of it. Tuned on a 32-core, 64 GB workstation (2026-12).
+const DEFAULT_HEAD_AGE_MINUTES = 10;
+function headAgeMs(ctx) {
+  const v = ctx.rules?.admission?.headAgeMinutes;
+  const m = v === undefined ? DEFAULT_HEAD_AGE_MINUTES : Number(v);
+  return Number.isFinite(m) && m > 0 ? m * 60_000 : 0;
+}
+// An overdue estimate counts as ending at the next pass (Slurm treats overdue jobs the same way).
+const OVERDUE_END_MS = 60_000;
+const SHADOW_MARGIN = 1.25; // a backfilled request must be expected to end this much earlier than the head's shadow time
+
+/**
+ * EASY backfill's shadow time for the waiting head (depth 1). Pure on its inputs; no file reads (the leases are in `state`).
+ * `free` = {box, cpu (null: not measured), ram} available now; `need` = the head's {box, cpu, ram}. Holders release in order of
+ * their expected end (startedAt + their history duration, else their max-hold limit, else PROG_DEFAULTS.defaultHoldMs); a pid-bound
+ * daemon never releases. Returns {shadowAt, extra: {box, cpu, ram} (the spare once the head has what it needs), order (lease ids
+ * released up to shadowAt)} or null when the head cannot fit from the leases alone.
+ */
+export function headShadow(ctx, state, now, free, need, ramOf) {
+  const rel = [];
+  for (const l of state.leases) {
+    if (l.boundPid > 0) continue;
+    const box = charge(ctx, l);
+    const ram = ramOf(l);
+    const cpu = Math.max(0, l.use?.cpu ?? l.expCpu ?? declaredOf(ctx, l));
+    if (!(box > 0) && !(ram > 0)) continue;
+    const mh = limitsFor(ctx.rules, l).maxHoldMs;
+    const est = l.expDurMs > 0 ? l.expDurMs : (mh > 0 ? mh : PROG_DEFAULTS.defaultHoldMs);
+    let end = num(l.startedAt) + est;
+    if (!(end > now)) end = now + OVERDUE_END_MS;
+    rel.push({ id: l.id, end, box, cpu, ram });
+  }
+  rel.sort((a, b) => a.end - b.end);
+  let box = free.box; let cpu = free.cpu; let ram = free.ram;
+  const fits = () => box >= need.box && (cpu === null || cpu >= need.cpu) && ram >= need.ram;
+  const order = []; let at = now;
+  if (!fits()) {
+    let found = false;
+    for (const r of rel) {
+      box += r.box; if (cpu !== null) cpu += r.cpu; ram += r.ram; order.push(r.id); at = r.end;
+      if (fits()) { found = true; break; }
+    }
+    if (!found) return null;
+  }
+  return { shadowAt: at, extra: { box: box - need.box, cpu: cpu === null ? null : cpu - need.cpu, ram: ram - need.ram }, order };
+}
+
 /**
  * Does request `req` fit right now, behind the tickets ahead of `id`? Pure on
  * (ctx, state). `external` is the sampled outside load (null: not sampled, the
  * box check is skipped and `needsSample` says so); only the part past the budget's
- * headroom is charged (countedExternal). Returns {ok, reasons[{resource, text}], needsSample}.
+ * headroom is charged (countedExternal). Returns {ok, reasons[{resource, text}], needsSample, policy, passed (head ids gone ahead of),
+ * passes [{id, kind, shadowAt}], backfillKind (the most speculative kind used: shadow > extra > room), shadowAt, blockedBy, agedHead}.
+ *
+ * Backfill (EASY, Slurm sched/backfill with the head as the one shadow reservation): a later request may go ahead of a waiting head
+ * that shares only the box when it fits now and (room) the head still fits afterwards on box, cpu and RAM; or (extra) it uses only
+ * what the head will not need at its shadow time; or (shadow) its expected run time (history, x1.25) ends before the shadow time.
+ * A request with no history gets room and extra only. A head waiting past the aging limit is not passed at all (its cpu need is
+ * capped instead, so it can start). Exclusive and named lanes stay strict FIFO.
  */
 function evaluateFit(ctx, state, req, id, external, load = null) {
   const reasons = [];
@@ -1926,6 +1993,22 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
   const ramFree = !ramGate ? Infinity
     : Math.round(ctx.freemem() / MB) - ramReserveMb(ctx.rules, ctx.totalmem() / MB)
       - state.leases.filter((l) => now - num(l.startedAt) < (ctx.rules?.ram?.rampMs ?? 60_000)).reduce((a, l) => a + ramOf(l), 0);
+  // Free CPU (only with a sample): the cores the machine really has idle (above the load threshold's reserve), less what leases
+  // that are still starting have promised but not yet used (their load is not in `busy` yet).
+  const ageMs = headAgeMs(ctx);
+  let cpuRoom = null;
+  if (live && load && Number.isFinite(load.busy) && req.box > 0 && t.held > 0 && external !== null) {
+    const commit = state.leases
+      .filter((l) => l.kind === 'run' && !(l.boundPid > 0) && !l.measure?.charge && now - num(l.startedAt) < cfg.warmingMs)
+      .reduce((a, l) => a + Math.max(0, (l.expCpu != null ? l.expCpu : declaredOf(ctx, l)) - (l.use?.cpu ?? 0)), 0);
+    cpuRoom = overloadThreshold(ctx) - load.busy - commit;
+  }
+  const countedExt = external !== null ? countedExternal(ctx, external) : 0;
+  const capCpu = (need, declared) => Math.min(need, Math.max(declared, boxLimit / 2)); // the aging clamp
+  const cpuWanted = req.expCpu != null ? req.expCpu : req.box;
+  const ownAged = Boolean(mine) && ageMs > 0 && now - num(mine.createdAt) >= ageMs;
+  const cpuReq = ownAged ? capCpu(cpuWanted, req.box) : cpuWanted;
+  const passes = []; const blockedBy = []; let reservedCpu = 0;
   for (const e of ahead) {
     // A ticket ahead that is itself held or passed over cannot take anything now, so it blocks no one.
     if (passedOver(state, e)) continue;
@@ -1933,16 +2016,39 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     if (req.box > 0 && usesBox(e)) shared.push(BOX);
     for (const n of Object.keys(req.named)) if (e.resources?.[n]) shared.push(n);
     if (!shared.length) continue;
+    const headDecl = e.kind === 'run' ? e.boxUnits : 1;
     const headBox = e.kind === 'run' ? (live ? effectiveBox(e.boxUnits, e.expCpu, cfg) : e.boxUnits) : 1;
     const headRam = live && e.expRamMb > 0 ? e.expRamMb : e.ramMb;
-    const free = boxLimit - t.held - chargeReq - reservedBox >= headBox;
-    const ramOk = !(headRam > 0) || ramFree - ramReq - reservedRam >= headRam;
-    if (shared.length === 1 && shared[0] === BOX && num(e.passed) < BACKFILL_MAX_PASSES && free && ramOk) {
-      passed.push(e.id); reservedBox += headBox; reservedRam += headRam || 0;
-      continue;
+    const headAged = ageMs > 0 && now - num(e.createdAt) >= ageMs;
+    const headCpuRaw = e.kind === 'run' && e.expCpu != null ? e.expCpu : headDecl;
+    const headCpu = headAged ? capCpu(headCpuRaw, headDecl) : headCpuRaw;
+    if (shared.length === 1 && shared[0] === BOX && num(e.passed) < BACKFILL_MAX_PASSES && !headAged) {
+      const free = boxLimit - t.held - chargeReq - reservedBox >= headBox;
+      const ramOk = !(headRam > 0) || ramFree - ramReq - reservedRam >= headRam;
+      const cpuOk = cpuRoom === null || cpuRoom - cpuReq - reservedCpu >= headCpu;
+      if (free && ramOk && cpuOk) { // room: the head still fits after this grant
+        passed.push(e.id); passes.push({ id: e.id, kind: 'room', shadowAt: 0 });
+        reservedBox += headBox; reservedRam += headRam || 0; reservedCpu += headCpu;
+        continue;
+      }
+      // The head is blocked (or this grant would block it): EASY backfill against its shadow time.
+      const sh = headShadow(ctx, state, now, {
+        box: boxLimit - t.held - countedExt - reservedBox, cpu: cpuRoom === null ? null : cpuRoom - reservedCpu, ram: ramFree - reservedRam,
+      }, { box: headBox, cpu: headCpu, ram: headRam > 0 ? headRam : 0 }, ramOf);
+      if (sh) {
+        const extraOk = chargeReq <= sh.extra.box && (sh.extra.cpu === null || cpuReq <= sh.extra.cpu) && ramReq <= sh.extra.ram;
+        const shadowOk = req.expDurMs > 0 && !(e.lastShadowAt > 0 && now > e.lastShadowAt) // overrun guard: the head outlived an earlier shadow
+          && now + SHADOW_MARGIN * req.expDurMs <= sh.shadowAt;
+        if (extraOk || shadowOk) {
+          passed.push(e.id); passes.push({ id: e.id, kind: extraOk ? 'extra' : 'shadow', shadowAt: sh.shadowAt });
+          reservedBox += headBox; reservedRam += headRam || 0; reservedCpu += headCpu;
+          continue;
+        }
+      }
     }
-    reasons.push({ resource: shared[0], text: `queued behind pid ${e.pid} (${shared.join(', ')})` });
-    passed.length = 0;
+    reasons.push({ resource: shared[0], text: `queued behind pid ${e.pid} (${shared.join(', ')})${headAged ? ' (waited past the aging limit, nothing goes ahead)' : ''}` });
+    blockedBy.push(e.id);
+    passed.length = 0; passes.length = 0;
     break;
   }
   for (const [name, u] of Object.entries(req.named)) {
@@ -1954,7 +2060,7 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     const lb = legacyBlock(ctx, name);
     if (lb) reasons.push({ resource: name, text: lb });
   }
-  let needsSample = false;
+  let needsSample = false; let agedHead = false;
   if (req.box > 0 && t.held > 0) { // alone on the box: always progress
     if (external === null) needsSample = true;
     else {
@@ -1968,13 +2074,10 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
             + `${counted} count against the budget after ${Math.max(0, ctx.cores - ctx.budget)} cores of headroom)`,
         });
       } else if (live && load && Number.isFinite(load.busy)) {
-        // Free CPU: the cores the machine really has idle (above the load threshold's reserve), less what leases that
-        // are still starting have promised but not yet used (their load is not in `busy` yet).
-        const cpuReq = req.expCpu != null ? req.expCpu : req.box;
-        const commit = state.leases
-          .filter((l) => l.kind === 'run' && !(l.boundPid > 0) && !l.measure?.charge && now - num(l.startedAt) < cfg.warmingMs)
-          .reduce((a, l) => a + Math.max(0, (l.expCpu != null ? l.expCpu : declaredOf(ctx, l)) - (l.use?.cpu ?? 0)), 0);
-        const room = overloadThreshold(ctx) - load.busy - commit;
+        // Free CPU test (cpuRoom, cpuReq above). An aged request asks for its capped need, so it can start.
+        const room = cpuRoom;
+        if (ownAged && cpuWanted > room && cpuReq <= room) agedHead = true;
+        const commit = overloadThreshold(ctx) - load.busy - room;
         if (cpuReq > room) {
           reasons.push({
             resource: BOX,
@@ -1993,7 +2096,17 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     const free = Math.round(ctx.freemem() / MB) - reserve - committed;
     if (free < ramReq) reasons.push({ resource: 'ram', text: `RAM ${ramReq} MB needed${ramReq !== req.ramMb ? ' (expected)' : ''}, ${Math.max(0, free)} MB free after a ${reserve} MB reserve and ${committed} MB still ramping up` });
   }
-  return { ok: reasons.length === 0, reasons, needsSample, policy, passed };
+  if (reasons.length && !blockedBy.length && reasons.some((r) => r.resource === BOX || r.resource === 'ram')) {
+    // No ticket ahead: the box holders (largest charge first) are what it waits on.
+    blockedBy.push(...state.leases.filter((l) => charge(ctx, l) > 0).sort((a, b) => charge(ctx, b) - charge(ctx, a)).slice(0, 3).map((l) => l.id));
+  }
+  const rank = { room: 1, extra: 2, shadow: 3 };
+  const top = passes.reduce((a, p) => (!a || rank[p.kind] > rank[a.kind] ? p : a), null);
+  const shadows = passes.filter((p) => p.shadowAt > 0).map((p) => p.shadowAt);
+  return {
+    ok: reasons.length === 0, reasons, needsSample, policy, passed, passes, blockedBy: blockedBy.slice(0, 3), agedHead,
+    backfillKind: top ? top.kind : null, shadowAt: shadows.length ? Math.min(...shadows) : 0,
+  };
 }
 
 function wantsText(req) {
@@ -2040,13 +2153,14 @@ export async function acquireResources(opts = {}) {
   const keys = usageKeys(cls, ctx.repo, label);
   let exp = null;
   if (req.box > 0 && liveOn(ctx)) { try { exp = expectedFor(ctx.dir, keys, lc(ctx)); } catch { exp = null; } }
-  if (exp) { req.expCpu = exp.cpu; req.expRamMb = exp.ramMb; }
+  if (exp) { req.expCpu = exp.cpu; req.expRamMb = exp.ramMb; req.expDurMs = exp.durMs ?? null; }
   const ticket = {
     id, pid: ctx.pid, createdAt: begin, heartbeatAt: begin, repo: ctx.repo, worktree: ctx.worktree, kind: 'run',
     desired: Math.max(1, req.box), boxUnits: req.box, resources: { ...req.named }, ramMb: req.ramMb, label,
     ...(ctx.project ? { project: ctx.project } : {}), ...(ctx.session ? { session: ctx.session } : {}),
     ...(req.group ? { group: req.group } : {}),
     ...(exp ? { expCpu: exp.cpu, expRamMb: exp.ramMb } : {}),
+    ...(exp?.durMs > 0 ? { expDurMs: exp.durMs } : {}),
   };
   // Which resource blocked this request, and for how long: each poll interval is split over the resources
   // that blocked it at the start of the interval; the last interval is closed at the grant.
@@ -2055,6 +2169,7 @@ export async function acquireResources(opts = {}) {
     const dt = to - lastAccrue; lastAccrue = to;
     if (dt > 0) for (const r of prevBlockers) waitedBy[r] = (waitedBy[r] ?? 0) + dt / prevBlockers.length;
   };
+  let lastBlockedBy = []; // the latest blockers named by an evaluation (ticket ids ahead, else the biggest box holders)
   const grant = (units, s, extra = {}) => {
     const alive = req.bindPid > 0 && ctx.isAlive(req.bindPid);
     if (req.bindPid > 0 && !alive) ctx.log(`resource-queue: the bound pid ${req.bindPid} is not running any more; the lease belongs to this process instead.`);
@@ -2062,12 +2177,12 @@ export async function acquireResources(opts = {}) {
     const lease = createLease(ctx, {
       kind: 'run', units, label, waitedMs: ctx.now() - begin, resources: req.named, ramMb: req.ramMb,
       limits: opts.limits ?? null, monitored: Boolean(opts.monitored), group: req.group, bindPid: alive ? req.bindPid : 0,
-      ...(req.box > 0 && liveOn(ctx) ? { ukey: keys.exact, key2: keys.coarse, cls, expCpu: exp ? exp.cpu : null, expRamMb: exp ? exp.ramMb : 0 } : {}),
+      ...(req.box > 0 && liveOn(ctx) ? { ukey: keys.exact, key2: keys.coarse, cls, expCpu: exp ? exp.cpu : null, expRamMb: exp ? exp.ramMb : 0, expDurMs: exp?.durMs ?? null } : {}),
     });
     accrue(ctx.now());
     recordGrant(ctx, lease, {
       label, box: units, named: req.named, ramMb: req.ramMb, waitedMs: ctx.now() - begin,
-      waitedBy: Object.fromEntries(Object.entries(waitedBy).map(([k, v]) => [k, Math.round(v)])), limiting: [...limited], held, ...extra,
+      waitedBy: Object.fromEntries(Object.entries(waitedBy).map(([k, v]) => [k, Math.round(v)])), limiting: [...limited], held, expDurMs: req.expDurMs ?? 0, blockedBy: lastBlockedBy, ...extra,
     });
     return lease;
   };
@@ -2099,19 +2214,26 @@ export async function acquireResources(opts = {}) {
         writeAtomic(ctx, ticketFile, ticket);
       }
       const fit = evaluateFit(ctx, state, req, id, null);
-      let reasons = fit.reasons; let policy = fit.policy;
+      let reasons = fit.reasons; let policy = fit.policy; let blk = fit.blockedBy;
       if (!reasons.length) {
         const load = req.box > 0 ? measureLoad(ctx) : null;
         const external = load ? load.external : 0;
         const got = withAdmit(ctx, () => {
           const s = readState(ctx, { reclaim: true });
           const f = evaluateFit(ctx, s, req, id, external, load);
-          if (!f.ok) return { reasons: f.reasons, policy: f.policy };
-          const lease = grant(req.box, s, { backfilled: (f.passed ?? []).length > 0 });
+          if (!f.ok) return { reasons: f.reasons, policy: f.policy, blockedBy: f.blockedBy };
+          const lease = grant(req.box, s, {
+            backfilled: (f.passed ?? []).length > 0, backfillKind: f.backfillKind, shadowAt: f.shadowAt, agedHead: f.agedHead,
+            ...(lastBlockedBy.length ? {} : { blockedBy: f.passed ?? [] }), // never blocked: the heads it went ahead of
+          });
           dropTicket();
-          for (const hid of f.passed ?? []) { // starvation bound: count this pass on every head we went ahead of
-            const pf = join(ctx.dir, `ticket-${hid}.passed`);
-            try { writeFileSync(pf, String(readCount(pf) + 1)); } catch { /* best effort */ }
+          for (const ps of f.passes ?? []) { // starvation bound: count this pass on every head we went ahead of
+            const pf = join(ctx.dir, `ticket-${ps.id}.passed`);
+            try {
+              const cur = readPassed(pf);
+              const at = ps.kind === 'room' ? cur.shadowAt : ps.shadowAt; // the overrun guard keeps the last shadow a head was passed under
+              writeFileSync(pf, `${cur.count + 1}${at > 0 ? ` ${Math.round(at)}` : ''}`);
+            } catch { /* best effort */ }
           }
           return { lease };
         });
@@ -2120,8 +2242,9 @@ export async function acquireResources(opts = {}) {
           if (announced) ctx.log(`resource-queue: granted ${wantsText(req)} after ${Math.round((ctx.now() - begin) / 1000)} s.`);
           return got.lease;
         }
-        reasons = got.reasons; policy = got.policy;
+        reasons = got.reasons; policy = got.policy; blk = got.blockedBy;
       }
+      if (reasons.length) lastBlockedBy = blk ?? [];
       const tickAt = ctx.now();
       accrue(tickAt);
       prevBlockers = [...new Set(reasons.map((r) => r.resource).filter(Boolean))];
