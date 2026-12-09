@@ -2,6 +2,14 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.1 — unreleased
+
+- **API review turn cap scales with the diff.** Big diffs get more turns (30 to 90) or are declined at once as too_large, a capped run prints its findings as PARTIAL, and exit-4 telemetry rows now record repo, cwd, reason code and diff size.
+- **Review failover between API orgs.** When one org's budget, cap, credit or quota is exhausted, including a pinned target, the review moves to the other org and falls back to the subagent only when both are exhausted; rows record `target_tried`, `target_used` and `failover_reason`.
+- **Writer split warning.** The lead is warned when a writer brief looks too big for one worker, with a proposed split, and writers get line ranges of large files from the code index.
+- **Transcript search filters.** `search --kind transcript` takes `--session`, `--since` and `--cwd`, `--json` hits carry the cwd, and `stats --json` probes the transcript store.
+<!-- L7: add L1, L5b, L5c, L5e, L5f entries -->
+
 ## 0.36.0 — 2026-12-07
 
 - **Added: own code index (`code_store`, `code_index`).** A local index of the definitions and text of your repos across projects (SQLite with FTS5 and tree-sitter grammars, fetched and hash-checked at the first build). `scripts/code-index.mjs` answers `search`, `outline` and more with one capped answer. With `code_index` on, a session-start line and a spawn line point agents at it, and whole-word or fixed-string `grep` and `rg` calls in Bash are rewritten to an index answer that prints what grep would print (one in 20 is checked against the real grep; two mismatches in 24 hours switch the rewrite off for that repo). `code_index_read_narrow` narrows a whole-file Read to the symbol just searched for. `code_index_projects` selects the repos; unset or empty applies to no repo. See [docs/CODE-INDEX.md](docs/CODE-INDEX.md).
