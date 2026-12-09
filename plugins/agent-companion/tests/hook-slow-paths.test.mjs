@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { makeFixture, runHook } from './helpers.mjs';
 import { agentNames, agentNameIndex, NAME_INDEX_DIR } from '../hooks/lib/advisory-b.mjs';
 import { scheduledRuns } from '../scripts/lib/routine-model-drift.mjs';
-import { unattendedReason, SCHEDULED_RECORD_MTIME_SLACK_MS } from '../scripts/lib/usage/surface.mjs';
+import { unattendedReason, oldRecordsFile, SCHEDULED_RECORD_MTIME_SLACK_MS } from '../scripts/lib/usage/surface.mjs';
 
 const SID = 'lead-sess-slow';
 
@@ -237,6 +237,68 @@ describe('scheduledRuns mtime slack (unattended check)', () => {
       const env = { AGENT_COMPANION_SESSIONS_DIR: root };
       assert.match(unattendedReason({ env, payload: { cwd: 'C:/proj/routine' }, root: join(root, 'state') }), /session record/);
       assert.equal(unattendedReason({ env, payload: { cwd: 'C:/proj/elsewhere' }, root: join(root, 'state') }), null);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test('knownOld skips the listed files and report lists what was found old; the verdict is the same as without them', () => {
+    const { root, dir } = store();
+    try {
+      rec(dir, 'local_fresh.json', { createdAt: Date.now() - 30000 }, 20000);
+      rec(dir, 'local_old1.json', { createdAt: Date.now() - 6 * 3600000 }, 6 * 3600000);
+      rec(dir, 'local_old2.json', { createdAt: Date.now() - 7 * 3600000 }, 7 * 3600000);
+      const now = Date.now();
+      const opts = { mtimeSlackMs: 60000 };
+      const cold = {};
+      const first = scheduledRuns(root, now, 180000, { ...opts, report: cold });
+      assert.equal(first.length, 1);
+      assert.deepEqual(cold.newlyOld.map((f) => f.split(/[\\/]/).pop()).sort(), ['local_old1.json', 'local_old2.json']);
+      assert.equal(cold.files.length, 3);
+      const warm = {};
+      const second = scheduledRuns(root, now, 180000, { ...opts, knownOld: new Set(cold.newlyOld), report: warm });
+      assert.deepEqual(second, first);
+      assert.deepEqual(warm.newlyOld, []);
+      // a listed file is not looked at again (one that would match is skipped: proves no stat or read happens for it)
+      const skipFresh = scheduledRuns(root, now, 180000, { ...opts, knownOld: new Set(cold.files) });
+      assert.equal(skipFresh.length, 0);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test('unattendedReason keeps a cache of old records, finds a new record and prunes a removed one; verdicts match the uncached run', () => {
+    const { root, dir } = store();
+    try {
+      const env = { AGENT_COMPANION_SESSIONS_DIR: root };
+      const state = join(root, 'state');
+      const cacheFile = oldRecordsFile(state);
+      const ask = (cwd) => unattendedReason({ env, payload: { cwd }, root: state });
+      rec(dir, 'local_old1.json', { createdAt: Date.now() - 6 * 3600000, cwd: 'C:/proj/old' }, 6 * 3600000);
+      rec(dir, 'local_old2.json', { createdAt: Date.now() - 7 * 3600000, cwd: 'C:/proj/old' }, 7 * 3600000);
+      assert.equal(existsSync(cacheFile), false);
+      assert.equal(ask('C:/proj/routine'), null);                 // cold: stats every record, writes the cache
+      const cache = JSON.parse(readFileSync(cacheFile, 'utf8'));
+      assert.deepEqual(cache.old.sort(), ['acct/org/local_old1.json', 'acct/org/local_old2.json']);
+      assert.equal(ask('C:/proj/routine'), null);                 // warm: same verdict
+      rec(dir, 'local_new.json', { createdAt: Date.now() - 20000, cwd: 'C:/proj/routine' }, 10000);
+      assert.match(ask('C:/proj/routine'), /session record/);     // a record the cache has not seen is still read
+      assert.equal(ask('C:/proj/elsewhere'), null);
+      rmSync(join(dir, 'local_old2.json'));
+      assert.match(ask('C:/proj/routine'), /session record/);
+      assert.deepEqual(JSON.parse(readFileSync(cacheFile, 'utf8')).old, ['acct/org/local_old1.json']); // the removed file is pruned
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test('a cache built at a smaller threshold is not trusted; a corrupt cache is ignored', () => {
+    const { root, dir } = store();
+    try {
+      const env = { AGENT_COMPANION_SESSIONS_DIR: root };
+      const state = join(root, 'state');
+      const cacheFile = oldRecordsFile(state);
+      mkdirSync(join(state, 'state'), { recursive: true });
+      rec(dir, 'local_new.json', { createdAt: Date.now() - 20000, cwd: 'C:/proj/routine' }, 10000);
+      // a cache that lists the live record as old, but was built at a smaller threshold than this call's
+      writeFileSync(cacheFile, JSON.stringify({ v: 1, sroot: root, thresholdMs: 1000, old: ['acct/org/local_new.json'] }));
+      assert.match(unattendedReason({ env, payload: { cwd: 'C:/proj/routine' }, root: state }), /session record/);
+      writeFileSync(cacheFile, '{not json');
+      assert.match(unattendedReason({ env, payload: { cwd: 'C:/proj/routine' }, root: state }), /session record/);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
