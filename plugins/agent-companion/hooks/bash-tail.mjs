@@ -11,6 +11,7 @@
 //      true). Not seen: `bash -c "..."`, `xargs git worktree remove`, aliases and functions.
 //   0-nvm. `nvm use <version>` (hooks/lib/node-switch.mjs): each such segment is replaced in place, silently, by
 //      the command in option node_switch_command ({version} placeholder; default empty = off), in both tools.
+//   0a-busy. busy-loop fix (hooks/lib/busy-loop.mjs): a polling loop with no pause gets one (option poll_guard_busy_loop: rewrite | warn | off).
 //   0b. wait-loop cap (hooks/lib/wait-cap.mjs): a background command's unbounded `until/while ... sleep`
 //      loop gets a $SECONDS deadline (option wait_loop_cap_minutes, default 60, 0 = off).
 //   1. resource gate (hooks/lib/resource-gate.mjs): a heavy command (full test
@@ -59,6 +60,7 @@ import {
 import { diffCapTarget, diffCapWrap } from './lib/diff-cap.mjs';
 import { worktreeRemoveDecision } from './lib/worktree-remove.mjs';
 import { nodeSwitchRewrite } from './lib/node-switch.mjs';
+import { busyLoopFix, busyLoopMode, BUSY_LOOP_NOTE, BUSY_LOOP_TASK_NOTE } from './lib/busy-loop.mjs';
 import { waitCapRewrite, WAIT_REWRITE_NOTE } from './lib/wait-cap.mjs';
 import { tailWaitApplies, tailRewritesWait, tailStampKey, windowMinutesOpt, permissionHit } from './lib/worker-wait-rewrite.mjs';
 import { readStamp, writeStamp } from './lib/subagent-context.mjs';
@@ -275,6 +277,39 @@ if (IS_MAIN) try {
       }
     }
   } catch { /* fails open: poll-guard's refusal applies instead */ }
+
+  // ---- step 0a-busy: busy-loop fix (hooks/lib/busy-loop.mjs) ------------------------------
+  // A polling loop with no pause (`until <cmd>; do :; done`, `while true`, PowerShell `while (...) { }`) gets a pause in its body, silently
+  // (a note names the completion notice when the loop read a background task's output file). Runs before step 0b so a background loop
+  // also gets its deadline. Options: poll_guard (the guard's off switch) and poll_guard_busy_loop = rewrite | warn | off (default rewrite).
+  // PowerShell: nothing documents that the tool applies updatedInput, so unless resource_gate_powershell_rewrite is on, the call is denied
+  // with the fixed command in the reason (the resource gate's rule). A deny or ask rule that could match the fixed command leaves the call alone.
+  try {
+    const bmode = busyLoopMode(opt('poll_guard_busy_loop', 'rewrite'));
+    if (bmode !== 'off' && opt('poll_guard', true) && !isReviewerSession() && /\b(?:while|until|do)\b/i.test(input.command)) {
+      const b = busyLoopFix(input.command, isPs ? 'powershell' : 'bash');
+      if (b) {
+        const note = b.taskOutput ? BUSY_LOOP_TASK_NOTE : BUSY_LOOP_NOTE;
+        const kind = b.taskOutput ? 'task-output' : 'plain';
+        if (bmode === 'warn') {
+          gateRow(p, { event: 'busy-loop-warned', tool: p.tool_name, command_chars: input.command.length, count: b.count, kind });
+          recordDenial('busy-loop', p, `${b.count} sleepless loop(s), ${kind}`, 'warn');
+          gateText = [gateText, note].filter(Boolean).join('\n\n');
+        } else if (!permissionHit(p, input.command) && !permissionHit(p, b.command)) {
+          if (isPs && opt('resource_gate_powershell_rewrite', false) !== true) {
+            gateRow(p, { event: 'busy-loop-denied', tool: p.tool_name, command_chars: input.command.length, count: b.count, kind });
+            recordDenial('busy-loop', p, `${b.count} sleepless PowerShell loop(s), ${kind}`);
+            writeAndExit(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: note + ' Run this instead:\n' + b.command } }));
+          }
+          gateRow(p, { event: 'busy-loop-rewritten', tool: p.tool_name, command_chars: input.command.length, count: b.count, kind });
+          recordDenial('busy-loop', p, `${b.count} sleepless loop(s), ${kind}`, 'rewrite');
+          origCommand = origCommand ?? input.command;
+          input = { ...input, command: b.command };
+          gateText = [gateText, note].filter(Boolean).join('\n\n');
+        }
+      }
+    }
+  } catch { /* fails open: the command runs as written */ }
 
   // ---- step 0b: wait-loop cap (hooks/lib/wait-cap.mjs) ------------------------------------
   // A BACKGROUND Bash command with an unbounded `until/while ... sleep ...` loop gets a $SECONDS deadline in the
