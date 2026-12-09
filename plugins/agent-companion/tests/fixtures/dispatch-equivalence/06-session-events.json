@@ -1,154 +1,203 @@
 {
- "name": "SessionStart (both groups, every source), UserPromptSubmit, Stop, Interrupt, SessionEnd reasons, PreCompact",
- "note": "SessionStart is two dispatcher registrations (rules, start); the old path runs every matching registration. Prompts are replayed in sequence so once-per-session notices fire once on every path.",
- "seed": {
-  ".claude/projects/proj/ac-test-eq-main.jsonl": "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"please do the thing\"},\"timestamp\":\"2026-12-09T11:00:00.000Z\",\"sessionId\":\"ac-test-eq\"}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_input_tokens\":5000}},\"timestamp\":\"2026-12-09T11:00:05.000Z\",\"sessionId\":\"ac-test-eq\"}\n"
- },
- "steps": [
-  {
-   "event": "SessionStart",
-   "payload": {
-    "session_id": "ac-test-eq",
-    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
-    "cwd": "{{PROJ}}",
-    "hook_event_name": "SessionStart",
-    "source": "startup",
-    "model": "claude-sonnet-5-5"
-   }
+  "name": "SessionStart (both groups, every source), UserPromptSubmit, Stop, Interrupt, SessionEnd reasons, PreCompact",
+  "note": "SessionStart is two dispatcher registrations (rules, start); the old path runs every matching registration. Prompts are replayed in sequence so once-per-session notices fire once on every path.",
+  "seed": {
+    ".claude/projects/proj/ac-test-eq-main.jsonl": "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"please do the thing\"},\"timestamp\":\"2026-12-09T11:00:00.000Z\",\"sessionId\":\"ac-test-eq\"}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_input_tokens\":5000}},\"timestamp\":\"2026-12-09T11:00:05.000Z\",\"sessionId\":\"ac-test-eq\"}\n"
   },
-  {
-   "event": "SessionStart",
-   "payload": {
-    "session_id": "ac-test-eq",
-    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
-    "cwd": "{{PROJ}}",
-    "hook_event_name": "SessionStart",
-    "source": "resume",
-    "model": "claude-sonnet-5-5"
-   }
-  },
-  {
-   "event": "SessionStart",
-   "payload": {
-    "session_id": "ac-test-eq",
-    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
-    "cwd": "{{PROJ}}",
-    "hook_event_name": "SessionStart",
-    "source": "compact",
-    "model": "claude-sonnet-5-5"
-   }
-  },
-  {
-   "event": "SessionStart",
-   "payload": {
-    "session_id": "ac-test-eq",
-    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
-    "cwd": "{{PROJ}}",
-    "hook_event_name": "SessionStart",
-    "source": "clear",
-    "model": "claude-sonnet-5-5"
-   }
-  },
-  {
-   "event": "UserPromptSubmit",
-   "payload": {
-    "session_id": "ac-test-eq",
-    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
-    "cwd": "{{PROJ}}",
-    "hook_event_name": "UserPromptSubmit",
-    "prompt": "please remember that from now on we use tabs"
-   }
-  },
-  {
-   "event": "UserPromptSubmit",
-   "payload": {
-    "session_id": "ac-test-eq",
-    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
-    "cwd": "{{PROJ}}",
-    "hook_event_name": "UserPromptSubmit",
-    "prompt": "fix the failing test in src/a.js"
-   }
-  },
-  {
-   "event": "UserPromptSubmit",
-   "payload": {
-    "session_id": "ac-test-eq",
-    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
-    "cwd": "{{PROJ}}",
-    "hook_event_name": "UserPromptSubmit",
-    "prompt": "stop, that is wrong, again"
-   }
-  },
-  {
-   "event": "Stop",
-   "payload": {
-    "session_id": "ac-test-eq",
-    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
-    "cwd": "{{PROJ}}",
-    "hook_event_name": "Stop",
-    "stop_hook_active": false,
-    "last_assistant_message": "done"
-   }
-  },
-  {
-   "event": "Interrupt",
-   "payload": {
-    "session_id": "ac-test-eq",
-    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
-    "cwd": "{{PROJ}}",
-    "hook_event_name": "Interrupt"
-   }
-  },
-  {
-   "event": "SessionEnd",
-   "payload": {
-    "session_id": "ac-test-eq",
-    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
-    "cwd": "{{PROJ}}",
-    "hook_event_name": "SessionEnd",
-    "reason": "clear"
-   }
-  },
-  {
-   "event": "SessionEnd",
-   "payload": {
-    "session_id": "ac-test-eq",
-    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
-    "cwd": "{{PROJ}}",
-    "hook_event_name": "SessionEnd",
-    "reason": "logout"
-   }
-  },
-  {
-   "event": "SessionEnd",
-   "payload": {
-    "session_id": "ac-test-eq",
-    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
-    "cwd": "{{PROJ}}",
-    "hook_event_name": "SessionEnd",
-    "reason": "prompt_input_exit"
-   }
-  },
-  {
-   "event": "PreCompact",
-   "payload": {
-    "session_id": "ac-test-eq",
-    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
-    "cwd": "{{PROJ}}",
-    "hook_event_name": "PreCompact",
-    "trigger": "manual",
-    "custom_instructions": ""
-   }
-  },
-  {
-   "event": "PreCompact",
-   "payload": {
-    "session_id": "ac-test-eq",
-    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
-    "cwd": "{{PROJ}}",
-    "hook_event_name": "PreCompact",
-    "trigger": "auto"
-   }
-  }
- ]
+  "steps": [
+    {
+      "event": "SessionStart",
+      "payload": {
+        "session_id": "ac-test-eq",
+        "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+        "cwd": "{{PROJ}}",
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+        "model": "claude-sonnet-5-5"
+      },
+      "todo": {
+        "reason": "threads mode: hooks/session-delta.mjs (SessionStart snapshot, UserPromptSubmit diff) kills the dispatcher process with a V8 fatal error (exit 0x80000003, \"Check failed: !is_null()\"); processes mode and the old setup are fine. Reproduce: dispatch.mjs --event SessionStart --group start --trace with CLAUDE_PLUGIN_OPTION_HOOK_DISPATCH_MODE=threads and any SessionStart payload.",
+        "modes": [
+          "threads",
+          "threads-vs-processes"
+        ]
+      }
+    },
+    {
+      "event": "SessionStart",
+      "payload": {
+        "session_id": "ac-test-eq",
+        "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+        "cwd": "{{PROJ}}",
+        "hook_event_name": "SessionStart",
+        "source": "resume",
+        "model": "claude-sonnet-5-5"
+      },
+      "todo": {
+        "reason": "threads mode: hooks/session-delta.mjs (SessionStart snapshot, UserPromptSubmit diff) kills the dispatcher process with a V8 fatal error (exit 0x80000003, \"Check failed: !is_null()\"); processes mode and the old setup are fine. Reproduce: dispatch.mjs --event SessionStart --group start --trace with CLAUDE_PLUGIN_OPTION_HOOK_DISPATCH_MODE=threads and any SessionStart payload.",
+        "modes": [
+          "threads",
+          "threads-vs-processes"
+        ]
+      }
+    },
+    {
+      "event": "SessionStart",
+      "payload": {
+        "session_id": "ac-test-eq",
+        "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+        "cwd": "{{PROJ}}",
+        "hook_event_name": "SessionStart",
+        "source": "compact",
+        "model": "claude-sonnet-5-5"
+      },
+      "todo": {
+        "reason": "threads mode: hooks/session-delta.mjs (SessionStart snapshot, UserPromptSubmit diff) kills the dispatcher process with a V8 fatal error (exit 0x80000003, \"Check failed: !is_null()\"); processes mode and the old setup are fine. Reproduce: dispatch.mjs --event SessionStart --group start --trace with CLAUDE_PLUGIN_OPTION_HOOK_DISPATCH_MODE=threads and any SessionStart payload.",
+        "modes": [
+          "threads",
+          "threads-vs-processes"
+        ]
+      }
+    },
+    {
+      "event": "SessionStart",
+      "payload": {
+        "session_id": "ac-test-eq",
+        "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+        "cwd": "{{PROJ}}",
+        "hook_event_name": "SessionStart",
+        "source": "clear",
+        "model": "claude-sonnet-5-5"
+      },
+      "todo": {
+        "reason": "threads mode: hooks/session-delta.mjs (SessionStart snapshot, UserPromptSubmit diff) kills the dispatcher process with a V8 fatal error (exit 0x80000003, \"Check failed: !is_null()\"); processes mode and the old setup are fine. Reproduce: dispatch.mjs --event SessionStart --group start --trace with CLAUDE_PLUGIN_OPTION_HOOK_DISPATCH_MODE=threads and any SessionStart payload.",
+        "modes": [
+          "threads",
+          "threads-vs-processes"
+        ]
+      }
+    },
+    {
+      "event": "UserPromptSubmit",
+      "payload": {
+        "session_id": "ac-test-eq",
+        "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+        "cwd": "{{PROJ}}",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "please remember that from now on we use tabs"
+      },
+      "todo": {
+        "reason": "threads mode: hooks/session-delta.mjs (SessionStart snapshot, UserPromptSubmit diff) kills the dispatcher process with a V8 fatal error (exit 0x80000003, \"Check failed: !is_null()\"); processes mode and the old setup are fine. Reproduce: dispatch.mjs --event SessionStart --group start --trace with CLAUDE_PLUGIN_OPTION_HOOK_DISPATCH_MODE=threads and any SessionStart payload.",
+        "modes": [
+          "threads",
+          "threads-vs-processes"
+        ]
+      }
+    },
+    {
+      "event": "UserPromptSubmit",
+      "payload": {
+        "session_id": "ac-test-eq",
+        "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+        "cwd": "{{PROJ}}",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "fix the failing test in src/a.js"
+      },
+      "todo": {
+        "reason": "threads mode: hooks/session-delta.mjs (SessionStart snapshot, UserPromptSubmit diff) kills the dispatcher process with a V8 fatal error (exit 0x80000003, \"Check failed: !is_null()\"); processes mode and the old setup are fine. Reproduce: dispatch.mjs --event SessionStart --group start --trace with CLAUDE_PLUGIN_OPTION_HOOK_DISPATCH_MODE=threads and any SessionStart payload.",
+        "modes": [
+          "threads",
+          "threads-vs-processes"
+        ]
+      }
+    },
+    {
+      "event": "UserPromptSubmit",
+      "payload": {
+        "session_id": "ac-test-eq",
+        "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+        "cwd": "{{PROJ}}",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "stop, that is wrong, again"
+      },
+      "todo": {
+        "reason": "threads mode: hooks/session-delta.mjs (SessionStart snapshot, UserPromptSubmit diff) kills the dispatcher process with a V8 fatal error (exit 0x80000003, \"Check failed: !is_null()\"); processes mode and the old setup are fine. Reproduce: dispatch.mjs --event SessionStart --group start --trace with CLAUDE_PLUGIN_OPTION_HOOK_DISPATCH_MODE=threads and any SessionStart payload.",
+        "modes": [
+          "threads",
+          "threads-vs-processes"
+        ]
+      }
+    },
+    {
+      "event": "Stop",
+      "payload": {
+        "session_id": "ac-test-eq",
+        "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+        "cwd": "{{PROJ}}",
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+        "last_assistant_message": "done"
+      }
+    },
+    {
+      "event": "Interrupt",
+      "payload": {
+        "session_id": "ac-test-eq",
+        "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+        "cwd": "{{PROJ}}",
+        "hook_event_name": "Interrupt"
+      }
+    },
+    {
+      "event": "SessionEnd",
+      "payload": {
+        "session_id": "ac-test-eq",
+        "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+        "cwd": "{{PROJ}}",
+        "hook_event_name": "SessionEnd",
+        "reason": "clear"
+      }
+    },
+    {
+      "event": "SessionEnd",
+      "payload": {
+        "session_id": "ac-test-eq",
+        "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+        "cwd": "{{PROJ}}",
+        "hook_event_name": "SessionEnd",
+        "reason": "logout"
+      }
+    },
+    {
+      "event": "SessionEnd",
+      "payload": {
+        "session_id": "ac-test-eq",
+        "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+        "cwd": "{{PROJ}}",
+        "hook_event_name": "SessionEnd",
+        "reason": "prompt_input_exit"
+      }
+    },
+    {
+      "event": "PreCompact",
+      "payload": {
+        "session_id": "ac-test-eq",
+        "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+        "cwd": "{{PROJ}}",
+        "hook_event_name": "PreCompact",
+        "trigger": "manual",
+        "custom_instructions": ""
+      }
+    },
+    {
+      "event": "PreCompact",
+      "payload": {
+        "session_id": "ac-test-eq",
+        "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+        "cwd": "{{PROJ}}",
+        "hook_event_name": "PreCompact",
+        "trigger": "auto"
+      }
+    }
+  ]
 }

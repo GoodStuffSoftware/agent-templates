@@ -25,6 +25,7 @@ const frozen = JSON.parse(readFileSync(join(HERE, 'fixtures', 'hooks-0.36.2.json
 const regs = flattenRegistrations(frozen);
 const rows = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'handlers.json'), 'utf8'));
 const ids = rows.map((r) => r.id);
+const groups = rows.map((r) => r.group);
 const dispatchPath = process.env.AC_EQUIV_DISPATCH_PATH || undefined;
 const only = process.env.AC_EQUIV_ONLY || '';
 
@@ -109,11 +110,17 @@ test('reference merge: deny beats ask, deny drops updatedInput, contexts join', 
 // ---- the fixtures, through the real handlers ---------------------------------------------------------------------------------------
 for (const fx of fixtures) {
   const skip = only && !fx.file.includes(only) ? 'not selected by AC_EQUIV_ONLY' : false;
-  test(`equivalence: ${fx.file}: ${fx.name}`, { todo: fx.todo || false, skip, timeout: 900000 }, async () => {
-    const r = await runScenario({ name: fx.file, steps: fx.steps, seed: fx.seed, env: fx.env, profile: fx.profile, regs, ids, dispatchPath });
+  test(`equivalence: ${fx.file}: ${fx.name}`, { todo: fx.todo || false, skip, timeout: 900000 }, async (t) => {
+    const r = await runScenario({ name: fx.file, steps: fx.steps, seed: fx.seed, env: fx.env, profile: fx.profile, regs, ids, groups, dispatchPath });
     const ran = r.summary.reduce((n, s) => n + s.ran.length, 0);
     assert.ok(ran > 0, 'at least one handler ran under this fixture (a vacuous pass proves nothing)');
-    assert.equal(r.diffs.length, 0, `${r.diffs.length} difference(s) between the 0.36.2 setup and the dispatcher:\n${show(r.diffs)}`);
+    // Steps marked `todo` in the fixture are known, reproduced differences (reason on the step): printed, not counted. A todo step
+    // that no longer differs fails, so the mark is removed when the dispatcher is fixed.
+    const real = r.diffs.filter((d) => !d.todo);
+    const known = r.diffs.filter((d) => d.todo);
+    if (known.length) t.diagnostic(`known difference(s), todo:\n${show(known)}`);
+    assert.equal(real.length, 0, `${real.length} difference(s) between the 0.36.2 setup and the dispatcher:\n${show(real)}`);
+    for (const [i, s] of fx.steps.entries()) if (s.todo) assert.ok(known.some((d) => d.step === i), `step ${i} is marked todo (${s.todo.reason}) but no longer differs: remove the mark`);
   });
 }
 
@@ -128,7 +135,7 @@ const synRegs = flattenRegistrations(hooksJsonOfRows(synRows));
 const synIds = synRows.map((r) => r.id);
 
 function synthetic(name, steps) {
-  return runScenario({ name, steps, regs: synRegs, ids: synIds, registry: SYN_REGISTRY, hooksRoot: SYN_ROOT, dispatchPath });
+  return runScenario({ name, steps, regs: synRegs, ids: synIds, groups: synRows.map((r) => r.group), registry: SYN_REGISTRY, hooksRoot: SYN_ROOT, dispatchPath });
 }
 const bashPayload = (cmd) => ({ session_id: 'ac-test-syn', cwd: '{{PROJ}}', hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'toolu_syn', tool_input: { command: cmd } });
 

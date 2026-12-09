@@ -76,7 +76,8 @@ const TEST_OPTIONS = {
 // A fresh sandbox root: HOME and state dir inside it, nothing of the operator's ~/.claude reachable through the environment.
 // Returns { root, home, proj, state, env, dispose() }. The same root is used by one path (old, threads or processes) of one scenario.
 export function makeSandbox(label, { profile = 'test', env: extra = {}, now = FIXED_NOW } = {}) {
-  const root = join(realTmp(), `ac-equiv-${process.pid}-${label}-${Math.random().toString(36).slice(2, 8)}`);
+  // Same-length name for every label: a hook that shortens a long path with a leading ellipsis keeps the same tail on every path.
+  const root = join(realTmp(), `ac-equiv-${process.pid}-${label.slice(0, 1)}${Math.random().toString(36).slice(2, 7).padEnd(5, '0')}`);
   const home = join(root, 'home');
   const proj = join(home, 'proj');
   const state = join(home, '.claude', 'agent-companion');
@@ -249,7 +250,9 @@ export function makeNormaliser(roots = []) {
   rules.push(['iso-time', /\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z?/g, '<ISO>']);
   rules.push(['epoch-ms', /\b1[6-9]\d{11}\b/g, '<EPOCH>']);
   rules.push(['uuid', /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, '<UUID>']);
-  rules.push(['ac-equiv-dir', /ac-equiv-\d+-[a-z0-9]+-[a-z]+-[a-z0-9]{6}/g, '<SBXDIR>']);
+  rules.push(['ac-equiv-dir', /ac-equiv-\d+-[a-z][a-z0-9]{5}/g, '<SBXDIR>']);
+  // advisory-b prints the machine's free memory and the session budget derived from it; both move between two runs.
+  rules.push(['capacity-line', /[\d.]+ GB free -> budget \d+ concurrent/g, '<N> GB free -> budget <N> concurrent']);
   const fn = (s) => {
     if (typeof s !== 'string') return s;
     let t = s;
@@ -263,7 +266,7 @@ export function makeNormaliser(roots = []) {
 
 // ---- compare one step: old results vs a dispatcher trace (or two) --------------------------------------------------------------------
 // Returns [{ event, handler, field, old, new }]. `norm` is a makeNormaliser() function; `newTraces` = [{ group, trace }] of one mode.
-export function compareStep({ event, payload, oldResults, newTraces, norm, mode }) {
+export function compareStep({ event, payload, oldResults, newTraces, norm, mode, groups }) {
   const diffs = [];
   const add = (handler, field, o, n) => diffs.push({ event, mode, handler, field, old: o, new: n });
   const toolName = payload && payload.tool_name;
@@ -283,7 +286,12 @@ export function compareStep({ event, payload, oldResults, newTraces, norm, mode 
     if (o.exit === 2 && norm(String(o.stderr).trimEnd()) !== norm(String(n.stderr).trimEnd())) add(o.id, 'stderr', norm(o.stderr).slice(0, 300), norm(n.stderr).slice(0, 300));
   }
   // 2. merged: the dispatcher's reply(ies) against the reference merge of the old results
-  const items = oldResults.map((o) => ({ ...o, owns: ownsInput(o.script, toolName) }));
+  // A SessionStart's handlers are registered as two dispatcher entries (rules, then start; hooks.json order), so the dispatcher's
+  // contexts come out grouped; the old setup interleaved the two groups in registration order. The reference follows the new
+  // registration order: a designed, cosmetic departure (the contexts are the same, joined in group order).
+  const gpos = (o) => { const g = groups && groups[o.index]; const k = invocations(event).findIndex((x) => x.group === g); return k < 0 ? 0 : k; };
+  const ordered = oldResults.map((o, i) => ({ o, i })).sort((a, b) => gpos(a.o) - gpos(b.o) || a.i - b.i).map((x) => x.o);
+  const items = ordered.map((o) => ({ ...o, owns: ownsInput(o.script, toolName) }));
   const { verdict: refV, flags } = refMerge(items, event);
   for (const f of flags) add(f.handler, f.field, 'dropped by the dispatcher', f.note);
   const newV = newTraces.length === 1 ? verdictOfReply(newTraces[0].trace, event) : combineReplies(newTraces.map((x) => x.trace), event);
@@ -334,7 +342,9 @@ const subst = (x, sbx) => (typeof x === 'string'
 
 export const LABELS = ['old', 'threads', 'processes'];
 
-export async function runScenario({ name = 'scenario', steps, seed = {}, env = {}, profile = 'test', regs, ids, registry, hooksRoot = PLUGIN_ROOT, dispatchPath, setup }) {
+// A step may carry `todo: { reason, modes }`: a known, reproduced difference. Its diffs in those modes (modes defaults to every
+// mode) get `todo: reason`; the caller prints them and does not count them as failures.
+export async function runScenario({ name = 'scenario', steps, seed = {}, env = {}, profile = 'test', regs, ids, groups, registry, hooksRoot = PLUGIN_ROOT, dispatchPath, setup }) {
   const sbxs = Object.fromEntries(LABELS.map((l) => [l, makeSandbox(l, { profile, env })]));
   const diffs = []; const summary = [];
   try {
@@ -359,11 +369,12 @@ export async function runScenario({ name = 'scenario', steps, seed = {}, env = {
       const event = step.event;
       const o = got.old[i];
       const stepDiffs = [];
-      for (const l of ['threads', 'processes']) stepDiffs.push(...compareStep({ event, payload: o.payload, oldResults: o.results, newTraces: got[l][i].traces, norm, mode: l }));
+      for (const l of ['threads', 'processes']) stepDiffs.push(...compareStep({ event, payload: o.payload, oldResults: o.results, newTraces: got[l][i].traces, norm, mode: l, groups }));
       stepDiffs.push(...compareModes(event, got.threads[i].traces, got.processes[i].traces, norm));
       const { verdict } = refMerge(o.results.map((r) => ({ ...r, owns: ownsInput(r.script, o.payload.tool_name) })), event);
       summary.push({ step: i, event, tool: o.payload.tool_name, ran: o.results.map((r) => r.id), emitters: verdict.emitters, verdict: { ...verdict, emitters: undefined } });
-      for (const d of stepDiffs) diffs.push({ scenario: name, step: i, ...d });
+      const td = step.todo;
+      for (const d of stepDiffs) diffs.push({ scenario: name, step: i, ...d, ...(td && (!td.modes || td.modes.includes(d.mode)) ? { todo: td.reason } : {}) });
     });
     return { diffs, summary, normalised: { ...norm.counts } };
   } finally { for (const l of LABELS) sbxs[l].dispose(); }
