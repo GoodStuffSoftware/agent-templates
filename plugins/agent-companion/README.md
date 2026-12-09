@@ -1343,33 +1343,27 @@ fails on drift, so when the table moves a type to another rung the block
 has to move with it, and a hand edit is caught. A listed type spawned on any
 other ladder rung (a routing profile or a local table override can put it
 there) gets the same text, sized to that rung, appended to its brief by the
-spawn guard. That append is the `self_review_parity` option (default on) and it acts only on rungs without the protocol built in, that is below `ac-sonnet-high` (`ac-haiku`, `ac-sonnet-low`, `ac-sonnet-medium`, and any other rung whose agent file has no protocol block). Off: nothing is appended, the spawn row records `self_review_expected: false`, and the lead's review clause applies to that writer. On `ac-sonnet-high` and up it changes nothing: the protocol is already in the agent file, and the reviewer-rung note (effort floor and cap) stays. The text tells the writer to:
+spawn guard. That append is the `self_review_parity` option (default on) and it acts only on rungs without the protocol built in, that is below `ac-sonnet-high` (`ac-haiku`, `ac-sonnet-low`, `ac-sonnet-medium`, and any other rung whose agent file has no protocol block). Off: nothing is appended, the spawn row records `self_review_expected: false`, and the lead's review clause applies to that writer. On `ac-sonnet-high` and up it changes nothing: the protocol is already in the agent file, and the reviewer-rung note (effort floor and cap) stays. The block is short (about 1,500 characters) and points at the long form in [docs/SELF-REVIEW.md](docs/SELF-REVIEW.md) for the batch rule, the risk cells, the API review route and the reviewer brief. It tells the writer to:
 
-0. finish every task first (no self-chosen sections or milestone stops), running
-   only the unit tests of the code it changes meanwhile, and the complete tests
-   once at the end (e2e tests it writes run only then);
-1. commit, then spawn ONE foreground reviewer on the rung matching its own
-   model and effort, with `TYPE: code-review` and `WRITER: <model>/<effort>`;
-2. give that reviewer the lead's brief (verbatim or its path), the branch, sha
-   and diff range, the raw output of its own test and build runs, the adversarial
-   read-only instruction (assume the change is wrong and hunt for what the writer
-   missed, by reading the diff, the touched code and its callers and consumers,
-   never by building or launching, and checking it against the repo's ADRs, CLAUDE.md and the patterns of neighbouring code, a deviation being a finding unless the change updates or adds the ADR; at most the tests that cover the changed code,
-   and only when they need no compile or build step; the reply is a report to the
-   main agent of what it missed: verdict `PASS` or `FIX`, findings ranked
-   blocker/should-fix/nit with file:line and the reading that shows it), the
-   review file path (the lead's, else `REVIEW-<name>.md` next to the report),
-   and a checkout of its own to work in;
-3. do one fix round, list the findings it disputes, and never re-review (the one
-   exception: a standing rule in its brief that asks for a narrow re-check of
-   blocking findings);
-4. land its own work (merge, and verify the deploy where the repo deploys on
-   merge), keeping every release gate the repo requires;
-5. return the report, the reviewer's verdict line verbatim, the review path,
-   the post-fix sha, the merge sha and the disputed findings. A review that
-   comes back with no `VERDICT:` line (the reviewer ran out of context, say)
-   counts as no review: the writer does not land or merge, and reports "review
-   incomplete" (verdict line: none) for the lead to settle.
+0. run unit tests as it goes and e2e once per batch and tree, keeping the raw
+   test output;
+1. remove or flag anything the brief did not ask for, and commit;
+2. state `RISK: low|mid|high` with the reason (never below its tier clause's
+   floor) and apply that cell; a cell with no reviewer skips to step 6;
+3. spawn ONE foreground reviewer on its own rung (or the rung the recommender
+   names) with `TYPE: code-review` and `WRITER: <model>/<effort>`, unless the
+   API route decides `api`; the brief carries the lead's brief, the branch, sha
+   and diff range, the raw test output, the adversarial read-only instruction and
+   the review file path, and narrows nothing;
+4. do the configured fix rounds on blocker and should-fix findings, list the
+   findings it disputes, and spawn no second full reviewer (a standing rule's
+   narrow re-check of blocking findings excepted);
+5. land its own work (merge, and verify the deploy where the repo deploys on
+   merge), except when the reviewer gave no `VERDICT:` line ("review
+   incomplete"), a blocker is disputed or unfixed, or a gate is pending: then it
+   returns unmerged;
+6. return the report, `RISK:`, `REVIEW:`, the verdict line and review path,
+   the shas and the disputed findings.
 
 A brief carrying `REVIEW: lead` on a line of its own opts that spawn out: the
 lead reviews it as before. A built-in type (its effort is not pinned) or a

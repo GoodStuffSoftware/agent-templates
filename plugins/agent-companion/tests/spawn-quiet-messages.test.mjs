@@ -64,7 +64,7 @@ test('self-review append: the brief still carries the protocol, the lead gets no
     assert.equal(res.status, 0, res.stderr);
     const prompt = res.json?.hookSpecificOutput?.updatedInput?.prompt || '';
     assert.match(prompt, /## Self-review before you return/);
-    assert.match(prompt, /Land your own work/);
+    assert.match(prompt, /5. Land unless/);
     assert.doesNotMatch(res.json?.systemMessage || '', /self-review\)|does not carry the protocol/);
     assert.notEqual(decisionOf(res.json), 'deny');
     assert.equal(readJsonl(join(stateDir, 'telemetry', 'spawns.jsonl'))[0].self_review_injected, true);

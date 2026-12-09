@@ -140,11 +140,11 @@ test('reviewerRungFor: the recommender\'s rung on the same model, else null (gen
   const r = rung('sonnet', 'high');
   const plain = sr.selfReviewBlock(r, sr.selfReviewConfig());
   assert.match(plain, /subagent_type: "agent-companion:ac-sonnet-high"/);
-  assert.match(plain, /this rung, which matches your own model and effort/);
+  assert.match(plain, /\(own rung\)/);
   const raised = sr.selfReviewBlock(r, sr.selfReviewConfig(), 'agent-companion', rung('sonnet', 'xhigh'));
   assert.match(raised, /subagent_type: "agent-companion:ac-sonnet-xhigh"/);
-  assert.match(raised, /^ {3}WRITER: sonnet\/high$/m, 'the WRITER line stays the writer\'s own pair');
-  assert.match(raised, /sonnet\/xhigh, not your own rung/);
+  assert.match(raised, /`WRITER: sonnet\/high`/, 'the WRITER line stays the writer\'s own pair');
+  assert.match(raised, /rung for a review of sonnet\/xhigh/);
   assert.doesNotMatch(raised, /--consequence critical/, 'same-model answer: no consequence flag in the pointer');
   const crit = sr.selfReviewBlock(r, sr.selfReviewConfig(), 'agent-companion', rung('opus', 'xhigh'));
   assert.match(crit, /--type code-review --writer sonnet\/high --consequence critical/);
@@ -194,26 +194,26 @@ test('spawn guard: the self-review text appended to a sonnet writer names the re
     for (const [agent, pair] of [['ac-sonnet-medium', 'sonnet/medium'], ['ac-sonnet-low', 'sonnet/low']]) {
       const p = spawn(agent, brief);
       assert.match(p, new RegExp(`subagent_type: "agent-companion:${agent}"`), `${agent} unfloored`);
-      assert.match(p, new RegExp(`^ {3}WRITER: ${pair}$`, 'm'));
+      assert.match(p, new RegExp(`\`WRITER: ${pair}\``));
     }
     mkdirSync(f.stateDir, { recursive: true });
     writeFileSync(join(f.stateDir, 'model-tiers.json'), JSON.stringify({ reviewerEffortFloor: FLOOR }));
     for (const [agent, pair] of [['ac-sonnet-medium', 'sonnet/medium'], ['ac-sonnet-low', 'sonnet/low']]) {
       const p = spawn(agent, brief);
       assert.match(p, /subagent_type: "agent-companion:ac-sonnet-xhigh"/, `${agent} floored`);
-      assert.match(p, new RegExp(`^ {3}WRITER: ${pair}$`, 'm'), 'the WRITER line is still the writer\'s own pair');
-      assert.match(p, /sonnet\/xhigh, not your own rung/);
+      assert.match(p, new RegExp(`\`WRITER: ${pair}\``), 'the WRITER line is still the writer\'s own pair');
+      assert.match(p, /rung for a review of sonnet\/xhigh/);
     }
     // sonnet/xhigh already is the floor: its own rung.
     const x = spawn('ac-sonnet-xhigh', brief + '\nRung: the floor rung itself under test');
     assert.match(x, /subagent_type: "agent-companion:ac-sonnet-xhigh"/);
-    assert.doesNotMatch(x, /not your own rung/);
+    assert.doesNotMatch(x, /rung for a review of/);
     // A critical consequence (stated, or implied by TYPE: critical-change) names the opus reviewer the recommender picks.
     for (const b of ['TYPE: bounded-feature\nCONSEQUENCE: critical\ndo a thing', 'TYPE: critical-change\ndo a thing']) {
       const c = spawn('ac-sonnet-medium', b);
       assert.match(c, /subagent_type: "agent-companion:ac-opus-xhigh"/, b);
       assert.match(c, /--consequence critical/);
-      assert.match(c, /^ {3}WRITER: sonnet\/medium$/m);
+      assert.match(c, /`WRITER: sonnet\/medium`/);
     }
     // A routine type is unchanged.
     assert.match(spawn('ac-sonnet-medium', brief), /subagent_type: "agent-companion:ac-sonnet-xhigh"/);

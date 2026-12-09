@@ -299,7 +299,7 @@ const NATIVE_REPORT_FILE_RE = /^(REPORT|SUMMARY|FINDINGS|ANALYSIS).*\.md$/i;
 
 test('contract: the long-detail example file name does not match the native report-file refusal', () => {
   const text = buildContract('general-purpose');
-  const m = text.match(/write (<task>-detail\.md)/);
+  const m = text.match(/Detail: (<task>-detail\.md)/);
   assert.ok(m, `contract must name the <task>-detail.md convention: ${text}`);
   for (const task of ['build', 'lint-run', 'review', 'x']) {
     const name = m[1].replace('<task>', task);
@@ -312,7 +312,7 @@ test('contract: the long-detail example file name does not match the native repo
   // starts with a stem must be covered by it.
   const stems = NATIVE_REPORT_FILE_RE.source.match(/\(([A-Z|]+)\)/)[1].split('|').map((x) => x.toLowerCase());
   assert.deepEqual([...stems].sort(), ['analysis', 'findings', 'report', 'summary'], 'the native pattern changed: update the contract clause');
-  const clause = text.match(/never name a file ([a-z/]+)\*\.md/);
+  const clause = text.match(/never ([a-z/]+)\*\.md/);
   assert.ok(clause, `contract must carry the never-name clause: ${text}`);
   const forbidden = clause[1].split('/');
   for (const stem of stems) assert.ok(forbidden.includes(stem), `the contract's never-name clause omits "${stem}"`);
@@ -331,7 +331,7 @@ test('contract: the long-detail example file name does not match the native repo
   for (const bad of ['report.md', 'REPORT.md', 'summary-final.md', 'findings-a.md', 'analysis-2.md']) {
     assert.equal(NATIVE_REPORT_FILE_RE.test(bad), true, bad);
   }
-  assert.match(text, /never name a file report\/summary\/findings\/analysis\*\.md/);
+  assert.match(text, /never report\/summary\/findings\/analysis\*\.md/);
   assert.doesNotMatch(text, /file path plus summary/);
 });
 
@@ -553,10 +553,10 @@ test('contract states the ~300 token cap and the no-interim-notice rule, within 
   const { cleanup } = makeFixture();
   try {
     const text = buildContract('general-purpose');
-    assert.match(text, /final message \(max ~300 tokens\)/);
-    assert.match(text, /Detail beyond that: write <task>-detail\.md/);
+    assert.match(text, /Final message max ~300 tokens/);
+    assert.match(text, /Detail: <task>-detail\.md/);
     assert.match(text, /Only blockers and the final message wake the lead/);
-    assert.match(text, /A hook will tell you when to hand off, and how\./); // 0.31.60
+    assert.match(text, /A hook says when to hand off\./); // 0.31.60
     assert.ok(text.trim().length <= 450, `contract is ${text.trim().length} chars`); // 757 before 0.36.1
   } finally {
     cleanup();
