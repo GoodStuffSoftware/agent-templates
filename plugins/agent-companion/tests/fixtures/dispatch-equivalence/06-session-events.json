@@ -14,13 +14,6 @@
         "hook_event_name": "SessionStart",
         "source": "startup",
         "model": "claude-sonnet-5-5"
-      },
-      "todo": {
-        "reason": "threads mode: hooks/session-delta.mjs (SessionStart snapshot, UserPromptSubmit diff) kills the dispatcher process with a V8 fatal error (exit 0x80000003, \"Check failed: !is_null()\"); processes mode and the old setup are fine. Reproduce: dispatch.mjs --event SessionStart --group start --trace with CLAUDE_PLUGIN_OPTION_HOOK_DISPATCH_MODE=threads and any SessionStart payload.",
-        "modes": [
-          "threads",
-          "threads-vs-processes"
-        ]
       }
     },
     {
@@ -32,13 +25,6 @@
         "hook_event_name": "SessionStart",
         "source": "resume",
         "model": "claude-sonnet-5-5"
-      },
-      "todo": {
-        "reason": "threads mode: hooks/session-delta.mjs (SessionStart snapshot, UserPromptSubmit diff) kills the dispatcher process with a V8 fatal error (exit 0x80000003, \"Check failed: !is_null()\"); processes mode and the old setup are fine. Reproduce: dispatch.mjs --event SessionStart --group start --trace with CLAUDE_PLUGIN_OPTION_HOOK_DISPATCH_MODE=threads and any SessionStart payload.",
-        "modes": [
-          "threads",
-          "threads-vs-processes"
-        ]
       }
     },
     {
@@ -50,13 +36,6 @@
         "hook_event_name": "SessionStart",
         "source": "compact",
         "model": "claude-sonnet-5-5"
-      },
-      "todo": {
-        "reason": "threads mode: hooks/session-delta.mjs (SessionStart snapshot, UserPromptSubmit diff) kills the dispatcher process with a V8 fatal error (exit 0x80000003, \"Check failed: !is_null()\"); processes mode and the old setup are fine. Reproduce: dispatch.mjs --event SessionStart --group start --trace with CLAUDE_PLUGIN_OPTION_HOOK_DISPATCH_MODE=threads and any SessionStart payload.",
-        "modes": [
-          "threads",
-          "threads-vs-processes"
-        ]
       }
     },
     {
@@ -68,13 +47,6 @@
         "hook_event_name": "SessionStart",
         "source": "clear",
         "model": "claude-sonnet-5-5"
-      },
-      "todo": {
-        "reason": "threads mode: hooks/session-delta.mjs (SessionStart snapshot, UserPromptSubmit diff) kills the dispatcher process with a V8 fatal error (exit 0x80000003, \"Check failed: !is_null()\"); processes mode and the old setup are fine. Reproduce: dispatch.mjs --event SessionStart --group start --trace with CLAUDE_PLUGIN_OPTION_HOOK_DISPATCH_MODE=threads and any SessionStart payload.",
-        "modes": [
-          "threads",
-          "threads-vs-processes"
-        ]
       }
     },
     {
@@ -85,13 +57,6 @@
         "cwd": "{{PROJ}}",
         "hook_event_name": "UserPromptSubmit",
         "prompt": "please remember that from now on we use tabs"
-      },
-      "todo": {
-        "reason": "threads mode: hooks/session-delta.mjs (SessionStart snapshot, UserPromptSubmit diff) kills the dispatcher process with a V8 fatal error (exit 0x80000003, \"Check failed: !is_null()\"); processes mode and the old setup are fine. Reproduce: dispatch.mjs --event SessionStart --group start --trace with CLAUDE_PLUGIN_OPTION_HOOK_DISPATCH_MODE=threads and any SessionStart payload.",
-        "modes": [
-          "threads",
-          "threads-vs-processes"
-        ]
       }
     },
     {
@@ -102,13 +67,6 @@
         "cwd": "{{PROJ}}",
         "hook_event_name": "UserPromptSubmit",
         "prompt": "fix the failing test in src/a.js"
-      },
-      "todo": {
-        "reason": "threads mode: hooks/session-delta.mjs (SessionStart snapshot, UserPromptSubmit diff) kills the dispatcher process with a V8 fatal error (exit 0x80000003, \"Check failed: !is_null()\"); processes mode and the old setup are fine. Reproduce: dispatch.mjs --event SessionStart --group start --trace with CLAUDE_PLUGIN_OPTION_HOOK_DISPATCH_MODE=threads and any SessionStart payload.",
-        "modes": [
-          "threads",
-          "threads-vs-processes"
-        ]
       }
     },
     {
@@ -119,13 +77,6 @@
         "cwd": "{{PROJ}}",
         "hook_event_name": "UserPromptSubmit",
         "prompt": "stop, that is wrong, again"
-      },
-      "todo": {
-        "reason": "threads mode: hooks/session-delta.mjs (SessionStart snapshot, UserPromptSubmit diff) kills the dispatcher process with a V8 fatal error (exit 0x80000003, \"Check failed: !is_null()\"); processes mode and the old setup are fine. Reproduce: dispatch.mjs --event SessionStart --group start --trace with CLAUDE_PLUGIN_OPTION_HOOK_DISPATCH_MODE=threads and any SessionStart payload.",
-        "modes": [
-          "threads",
-          "threads-vs-processes"
-        ]
       }
     },
     {

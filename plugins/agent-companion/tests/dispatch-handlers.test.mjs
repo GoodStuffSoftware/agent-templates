@@ -51,7 +51,7 @@ test('rows equal the hooks.json entries field for field, in order', () => {
 test('ids are unique and rows carry only known fields', () => {
   const ids = rows.map((r) => r.id);
   assert.equal(new Set(ids).size, ids.length);
-  const known = new Set(['id', 'event', 'matcher', 'args', 'timeout', 'async', 'if', 'group', 'updatesInputFor']);
+  const known = new Set(['id', 'event', 'matcher', 'args', 'timeout', 'async', 'if', 'group', 'updatesInputFor', 'isolate']);
   for (const r of rows) {
     assert.ok(typeof r.id === 'string' && r.id);
     for (const k of Object.keys(r)) assert.ok(known.has(k), `${r.id}: unknown field ${k}`);
