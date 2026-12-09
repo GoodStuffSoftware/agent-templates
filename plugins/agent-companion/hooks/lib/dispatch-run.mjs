@@ -46,8 +46,10 @@ export function drainWorkers(ms) {
 }
 /**
  * End this process now without waiting for stuck worker threads. A kill is the only exit that does not join them; its exit code is
- * the platform's kill code (1 on Windows, 128+9 elsewhere), not 0 or 2. The reply is already flushed, and Claude Code applies the
- * fields of a valid JSON reply whatever the exit code ("Exit code output", hooks reference). Falls back to process.exit().
+ * the platform's kill result (code 1 on Windows, measured; elsewhere the process dies by signal SIGKILL, not measured against the
+ * harness), not 0 or 2. The reply is already flushed, and Claude Code applies the fields of a valid JSON reply whatever the exit
+ * code ("Exit code output", hooks reference). Plain-text output counts only on exit 0 and an empty reply is a non-blocking error
+ * on any other code: dispatch.mjs prints `{}` first in that case. Falls back to process.exit().
  */
 export function forceExit(code) {
   try { process.kill(process.pid, 'SIGKILL'); } catch { /* fall through */ }
@@ -58,8 +60,9 @@ export function forceExit(code) {
 // ---- the in-flight marker ---------------------------------------------------------------------------------------------------------
 // A dispatcher the V8 worker abort (nodejs/node#67550) or a kill ends leaves no JS behind. So each dispatcher writes one small file
 // before it starts the handlers and removes it when it has printed its reply; the next dispatcher's post-reply step turns a marker
-// whose process is gone (or very old) into a hook-timing row `{ hook: "dispatch", outcome: "aborted" }`. `node scripts/hook-timing.mjs`
-// counts those. The state root is resolved the way context.mjs stateRootPath() does (tests/dispatch-run.test.mjs checks they agree).
+// whose process is gone (or very old) into a hook-timing row `{ hook: "dispatch-aborted", via: "dispatch", outcome: "aborted" }`.
+// `node scripts/hook-timing.mjs` counts those. The state root is resolved the way context.mjs stateRootPath() does, and
+// tests/dispatch-worker-safety.test.mjs checks the two agree.
 export function inflightDir(env = process.env) {
   const root = env.AGENT_COMPANION_STATE_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion');
   return join(root, 'telemetry', 'dispatch-inflight');
@@ -83,7 +86,14 @@ export function markStart({ event, group, payload, rows, mode, env = process.env
 }
 export function clearStart(file) {
   if (!file) return;
-  try { unlinkSync(file); } catch { /* already gone */ }
+  // A virus scanner or indexer can hold a just-created file for a few ms on Windows (EBUSY, EPERM): a marker that stayed would turn
+  // a good run into a false `aborted` row, so those codes are retried a few times (a missing file is done).
+  for (let i = 0; i < 4; i++) {
+    try { unlinkSync(file); return; } catch (e) {
+      if (!e || e.code === 'ENOENT' || i === 3) return;
+      try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 * (i + 1)); } catch { /* no wait: retry at once */ }
+    }
+  }
 }
 const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return !!e && e.code === 'EPERM'; } };
 /** A marker older than this is aborted even if its pid is alive (the pid may have been reused). The longest entry timeout is 18 s. */

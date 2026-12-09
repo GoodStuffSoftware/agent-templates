@@ -16,7 +16,7 @@
 //
 // A registry row may carry `isolate: "process"`: that handler runs in a child process even in threads mode (lib/dispatch-run.mjs).
 //
-// --trace (the equivalence tests): print ONE JSON object { reply, stderr, exit, results, meta } instead of the reply, and exit 0.
+// --trace (the equivalence tests): print ONE JSON object { reply, stderr, exit, results, meta } instead of the reply, and exit 0 (1 when a stuck worker made it a forced exit).
 // AC_DISPATCH_REGISTRY: a registry file other than hooks/handlers.json; its directory is then the handlers' directory (tests).
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -81,6 +81,9 @@ async function main() {
   // Give worker threads that are still stopping a moment to end; one that is stuck in a native call will not, and finish() kills.
   const flushedAt = Date.now();
   const stuck = !(await drainWorkers(STUCK_CHECK_MS));
+  // An empty reply on a non-zero exit is a hook error to Claude Code, and the kill below is one: print an empty JSON object, which
+  // is a valid reply that decides nothing. (Only when a worker is stuck; an ordinary empty run prints nothing, as before.)
+  if (stuck && !trace && !run.stdout) await write(process.stdout, '{}');
 
   // The dispatcher's own timing rows, after the reply: a failure here changes nothing.
   // Every dispatcher process that read a registry writes one, even when no row matched: the process count of a window is the

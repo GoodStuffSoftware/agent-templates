@@ -170,7 +170,7 @@ function eventSaving(procs, ev, floor) {
 // Dispatcher view (null when the window has no dispatcher and no handler rows, so an old log reads exactly as before).
 //   noOp.rate   percent of handler runs that printed nothing (`out: false`) among handler runs that say (`out` is a
 //               boolean). A row without `out` is left out of both counts.
-//   outcomes    handler runs by `outcome` (ok, timeout, crash, exit:<n>); a row without one counts as `unknown`.
+//   outcomes    handler runs by `outcome` (ok, timeout, crash, aborted, exit:<n>); a row without one counts as `unknown`.
 //   byHandler   the same per handler (`handler`, else `hook`). A timeout or crash row the dispatcher wrote itself has
 //               cpu_ms 0 (unknown), so it stays out of the CPU figures.
 //   byEvent     dispatcher processes per event: wall ms, handlers started, and the sums of `over` and `conflict`

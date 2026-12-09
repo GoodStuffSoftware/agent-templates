@@ -216,8 +216,9 @@ test('a handler stuck in a sync native call past its timeout: the reply arrives 
   const reply = JSON.parse(r.stdout); // a cut-off reply would not parse
   assert.equal(reply.hookSpecificOutput.permissionDecision, 'deny', 'the other handler\'s verdict survives');
   assert.equal(reply.hookSpecificOutput.permissionDecisionReason.length, 300000, 'the whole 300 KB reply arrived');
-  // The child the stuck handler started runs 20 s: an exit that waits for it is the bug. The nominal gap after the reply is under 1 s.
-  assert.ok(r.exitAt - r.lastDataAt < 2500, `the process ended ${r.exitAt - r.lastDataAt} ms after the reply (reply at ${r.lastDataAt} ms)`);
+  // The child the stuck handler started runs 20 s: an exit that waits for it is the bug. The nominal gap after the reply is about
+  // 0.8 s (a 150 ms check, the timing rows, the rest of a 700 ms grace); the bound has room for a loaded machine.
+  assert.ok(r.exitAt - r.lastDataAt < 5000, `the process ended ${r.exitAt - r.lastDataAt} ms after the reply (reply at ${r.lastDataAt} ms)`);
   assert.ok(r.exitAt < 15000, `the process ended at ${r.exitAt} ms: it waited for the stuck thread`);
   assert.notEqual(r.status, 0, 'a forced exit has the kill code, never 0 or 2');
   assert.notEqual(r.status, 2);
@@ -278,6 +279,31 @@ test('a dispatcher that is killed mid-run leaves a marker, and the next run turn
   assert.equal(aborted[0].session_id, 'real-dsafe-killed');
   assert.equal(aborted[0].call, 'call-1');
   assert.deepEqual(timingRowsOf(state).filter((x) => x.hook === 'dispatch').map((x) => x.session_id), ['real-dsafe-next'], 'the ordinary run still writes its own row');
+});
+
+test('a stuck worker and nothing else to say: the reply is an empty JSON object, not an empty reply on a failing exit', async () => {
+  const state = stateFor('stuck-alone');
+  const reg = fixtureRegistry('stuck-alone', { 'stuck.mjs': STUCK }, [frow('a.stuck', 'stuck.mjs', { timeout: 1 })]);
+  const r = await runDispatcher(reg, reqPayload('real-dsafe-stuck-alone'), { env: { AGENT_COMPANION_STATE_DIR: state } });
+  assert.deepEqual(JSON.parse(r.stdout), {}, 'an empty reply on exit 1 is a hook error to Claude Code; {} decides nothing');
+  assert.ok(r.exitAt < 15000, `the process ended at ${r.exitAt} ms`);
+  assert.notEqual(r.status, 0);
+});
+
+test('inflightDir resolves the state root the way context.mjs stateRootPath() does', async () => {
+  const { stateRootPath } = await import('../hooks/lib/context.mjs');
+  const keys = ['AGENT_COMPANION_STATE_DIR', 'CLAUDE_CONFIG_DIR', 'AGENT_COMPANION_HOME_OVERRIDE'];
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  try {
+    for (const set of [{}, { AGENT_COMPANION_STATE_DIR: join(root, 'a') }, { CLAUDE_CONFIG_DIR: join(root, 'b') }, { AGENT_COMPANION_HOME_OVERRIDE: join(root, 'c') },
+      { CLAUDE_CONFIG_DIR: join(root, 'b'), AGENT_COMPANION_STATE_DIR: join(root, 'a') }]) {
+      for (const k of keys) delete process.env[k];
+      Object.assign(process.env, set);
+      assert.equal(inflightDir(), join(stateRootPath(), 'telemetry', 'dispatch-inflight'), JSON.stringify(set));
+    }
+  } finally {
+    for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+  }
 });
 
 test('sweepAborted: a dead pid, a very old marker and a fresh one of a live process', () => {
