@@ -8,7 +8,7 @@ import './isolate.mjs';
 import { existsSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { appendUsage } from '../scripts/lib/live-capacity.mjs';
-import { BACKFILL_MAX_PASSES } from '../scripts/ci-budget.mjs';
+import { BACKFILL_MAX_PASSES, resourceStatus, grantsSummary } from '../scripts/ci-budget.mjs';
 import { makeWorld, baseRules, settle } from './resource-queue-world.mjs';
 
 const MB = 1024 * 1024;
@@ -360,5 +360,164 @@ test('an orphan .shadow sidecar (no ticket, older than a minute) is swept, a you
     l.release();
     assert.equal(existsSync(old), false, 'the old orphan is swept');
     assert.equal(existsSync(young), true, 'a young one may be in flight');
+  } finally { w.done(); }
+});
+
+// ---------------------------------------------------------------- 0.36.3: lane relief, the real aging cap, the named cause
+
+/**
+ * The live case: a lane holder keeps app-e2e, two more small holders (box 3 of 16 held), outside load leaves 5.8 free cores, and
+ * the head wants box:8 + app-e2e:1 (declared cpu 8, more than the free 5.8). The head ages past the 10 minute limit.
+ */
+async function laneJam(w) {
+  const lane = await w.acq({ box: 1, resources: { 'app-e2e': 1 }, label: 'lane-holder', pid: 9001 });
+  const h2 = await w.acq({ box: 1, label: 'plain-holder', pid: 9002 });
+  const h3 = await w.acq({ box: 1, label: 'plain-holder-b', pid: 9004 });
+  w.busy = 22.2; // 28 - 22.2 = 5.8 free cores
+  const head = want(w, { box: 8, resources: { 'app-e2e': 1 }, label: 'head-e2e', pid: 9003 });
+  await settle(10);
+  assert.equal(head.lease, null, 'the head waits on the lane');
+  w.t += 11 * MIN; await settle(10); // aged
+  return { lane, h2, h3, head };
+}
+
+test('lane relief: an aged head blocked on app-e2e does not stop box-only jobs of box 1 to 5, and keeps its place', async () => {
+  const w = world();
+  try {
+    const { lane, h2, h3, head } = await laneJam(w);
+    for (let b = 1; b <= 5; b += 1) {
+      const s = want(w, { box: b, label: `small-job-${b}`, pid: 9100 + b });
+      await settle(20);
+      assert.ok(s.lease && !s.lease.off, `box:${b} goes ahead of the aged lane-blocked head`);
+      const row = rowOf(w, `small-job-${b}`);
+      assert.equal(row.backfilled, true);
+      assert.equal(row.backfillKind, 'room');
+      s.lease.release();
+    }
+    assert.equal(head.lease, null, 'the head still waits for the lane');
+    assert.equal(w.tickets().length, 1, 'the head keeps its ticket');
+    lane.release(); await settle(20);
+    assert.ok(head.lease && !head.lease.off, 'the head starts when the lane frees');
+    head.lease.release(); h2.release(); h3.release();
+  } finally { w.done(); }
+});
+
+test('lane relief: the head cpu term is not required (declared 8, 5.8 free) but the request still passes its own cpu test', async () => {
+  const w = world();
+  try {
+    const { lane, h2, h3, head } = await laneJam(w);
+    w.busy = 24.5; // 3.5 free: a box:5 request wants 5 cores, so its own cpu test fails
+    const big = want(w, { box: 5, label: 'big-job', pid: 9110 });
+    await settle(20);
+    assert.equal(big.lease, null, 'its own cpu test still applies');
+    w.busy = 22.2; await settle(20);
+    assert.ok(big.lease && !big.lease.off, 'with 5.8 free it passes');
+    big.lease.release(); lane.release(); await head.p; head.lease.release(); h2.release(); h3.release();
+  } finally { w.done(); }
+});
+
+test('lane relief: the pass cap does not apply to a lane-blocked head (6 passes already)', async () => {
+  const w = world();
+  try {
+    const { lane, h2, h3, head } = await laneJam(w);
+    writeFileSync(join(w.dir, `ticket-${w.tickets()[0].id}.passed`), String(BACKFILL_MAX_PASSES));
+    const s = want(w, { box: 1, label: 'small-job', pid: 9120 });
+    await settle(20);
+    assert.ok(s.lease && !s.lease.off, 'room pass past the cap');
+    s.lease.release(); lane.release(); await head.p; head.lease.release(); h2.release(); h3.release();
+  } finally { w.done(); }
+});
+
+test('lane relief: a request that also wants app-e2e stays strict FIFO behind the head', async () => {
+  const w = world();
+  try {
+    const { lane, h2, h3, head } = await laneJam(w);
+    const s = want(w, { box: 1, resources: { 'app-e2e': 1 }, label: 'lane-job', pid: 9130 });
+    await settle(20);
+    assert.equal(s.lease, null, 'shares the lane: waits behind the head');
+    lane.release(); await head.p; assert.equal(s.lease, null, 'the head first');
+    head.lease.release(); await s.p; s.lease.release(); h2.release(); h3.release();
+  } finally { w.done(); }
+});
+
+test('lane relief: the head box still has to fit after the grant, and no shadow or extra pass goes past an aged head', async () => {
+  const w = world();
+  try {
+    await seed(w, { cls: 'short', label: 'short-job', box: 1, durMs: 30_000 });
+    const { lane, h2, h3, head } = await laneJam(w);
+    const s = want(w, { box: 6, label: 'short-job', cls: 'short', pid: 9140 }); // 16 - 3 - 6 = 7 left, the head wants 8
+    await settle(20);
+    assert.equal(s.lease, null, 'no room for the head afterwards');
+    lane.release(); await head.p; head.lease.release(); await s.p; s.lease.release(); h2.release(); h3.release();
+  } finally { w.done(); }
+});
+
+test('aged head blocked on box units: box-only jobs are still refused, and their wait is filed under queue', async () => {
+  const w = world();
+  try {
+    const hold = await w.acq({ box: 6, label: 'big-holder', pid: 9001 });
+    w.busy = 6;
+    const head = want(w, { box: 12, label: 'head-box', pid: 9003 }); // 10 free, wants 12
+    await settle(10);
+    w.t += 11 * MIN; await settle(10);
+    const s = want(w, { box: 1, label: 'small-job', pid: 9150 });
+    await settle(20);
+    assert.equal(head.lease, null);
+    assert.equal(s.lease, null, 'nothing goes ahead of an aged head waiting on the box');
+    hold.release(); await head.p; head.lease.release(); await s.p; s.lease.release();
+    const row = rowOf(w, 'small-job');
+    assert.ok(row.limiting.includes('queue'));
+    assert.ok(row.waitedBy.queue > 0);
+  } finally { w.done(); }
+});
+
+test('aging cap: an aged head that declares 5 cores is granted at 4 free cores (a quarter of the box budget)', async () => {
+  const w = world();
+  try {
+    const holder = await w.acq({ box: 1, label: 'plain-holder', pid: 9001 });
+    w.busy = 24; // 28 - 24 = 4 free cores
+    const head = want(w, { box: 5, label: 'head-cpu', pid: 9003 });
+    await settle(10);
+    assert.equal(head.lease, null, 'at the start it wants 5 cores');
+    w.t += 9 * MIN; await settle(10);
+    assert.equal(head.lease, null, 'at 9 minutes it still waits');
+    w.t += 1.5 * MIN; await settle(10);
+    assert.ok(head.lease && !head.lease.off, 'past 10 minutes it needs min(5, max(1, 16 / 4)) = 4 cores');
+    assert.equal(rowOf(w, 'head-cpu').agedHead, true);
+    head.lease.release(); holder.release();
+  } finally { w.done(); }
+});
+
+test('the waiting reason names cpu with the free cores, and the grant row files the wait under cpu', async () => {
+  const w = world();
+  try {
+    const holder = await w.acq({ box: 1, label: 'plain-holder', pid: 9001 });
+    w.busy = 22.2;
+    const head = want(w, { box: 8, label: 'head-cpu', pid: 9003 });
+    await settle(10);
+    const st = resourceStatus({ ...w.opts, sample: true });
+    const e = st.queue[0];
+    assert.deepEqual(e.blockedBy, ['cpu']);
+    assert.equal(e.cpuFree, 5.8);
+    w.busy = 0; await settle(20); await head.p;
+    head.lease.release(); holder.release();
+    const row = rowOf(w, 'head-cpu');
+    assert.ok(row.limiting.includes('cpu'));
+    assert.ok(row.waitedBy.cpu > 0);
+    const g = grantsSummary({ ...w.opts, hours: 24 });
+    assert.ok(Math.abs(g.limiting.reduce((a, r) => a + r.share, 0) - 1) < 0.01, 'the shares still total 100%');
+  } finally { w.done(); }
+});
+
+for (const off of ['shadowBackfill', 'headAgeMinutes']) test(`kill switch: admission.${off} off restores the earlier rule for an aged lane-blocked head`, async () => {
+  const admission = off === 'shadowBackfill' ? { shadowBackfill: false } : { headAgeMinutes: 0 };
+  const w = world({ rules: { ...baseRules(), rules: [], admission } });
+  try {
+    const { lane, h2, h3, head } = await laneJam(w);
+    const s = want(w, { box: 1, label: 'small-job', pid: 9160 });
+    await settle(20);
+    if (off === 'headAgeMinutes') assert.ok(s.lease && !s.lease.off, 'no aging: the 0.36.1 room pass');
+    else assert.equal(s.lease, null, 'shadowBackfill off keeps the 0.36.2 aging stop');
+    lane.release(); await head.p; head.lease.release(); await s.p; s.lease.release(); h2.release(); h3.release();
   } finally { w.done(); }
 });
