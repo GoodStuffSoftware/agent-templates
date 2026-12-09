@@ -252,7 +252,8 @@ export function makeNormaliser(roots = []) {
   rules.push(['uuid', /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, '<UUID>']);
   rules.push(['ac-equiv-dir', /ac-equiv-\d+-[a-z][a-z0-9]{5}/g, '<SBXDIR>']);
   // advisory-b prints the machine's free memory and the session budget derived from it; both move between two runs.
-  rules.push(['capacity-line', /[\d.]+ GB free -> budget \d+ concurrent/g, '<N> GB free -> budget <N> concurrent']);
+  // Its wording changes with the free memory too (budget line, below-reserve line), so the whole sentence is one named pattern.
+  rules.push(['capacity-line', /\[agent-companion\] capacity: [^"\\\n]*?(?:idle teammates OK|stop teammates between rounds)/g, '[agent-companion] capacity: <varies with free memory>']);
   const fn = (s) => {
     if (typeof s !== 'string') return s;
     let t = s;
