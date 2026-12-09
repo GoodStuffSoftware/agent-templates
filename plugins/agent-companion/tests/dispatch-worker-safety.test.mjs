@@ -5,15 +5,20 @@
 //   1. a static scan of every script in hooks/handlers.json (V8's own parse, tests/helpers/tla-graph.cjs): a script with a
 //      top-level-await module under it needs top-level await itself, or `isolate: "process"` on every one of its rows;
 //   2. fixture handlers with the safe shapes run through the dispatcher in threads mode, and the real session-delta rows too.
+//   3. a stuck worker (a sync native call that outlives its row timeout) must not hold the dispatcher open: the reply arrives whole and
+//      the process ends right after it (forced exit, code 1); the in-flight marker is written and cleared; a marker left by a dispatcher
+//      that was killed becomes an `aborted` row on the next run; no dispatcher entry in hooks.json can turn that exit code into a block;
+//      no library module a handler imports has a top-level process.exit.
 // The unsafe shape is never run through the dispatcher here, except in one child whose abort is the expected result.
 import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, existsSync, mkdtempSync, rmSync, cpSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { makeFixture, childEnv, realTmpdir, PLUGIN_ROOT } from './helpers.mjs';
-import { isolatesProcess } from '../hooks/lib/dispatch-run.mjs';
+import { isolatesProcess, inflightDir, markStart, sweepAborted, INFLIGHT_STALE_MS } from '../hooks/lib/dispatch-run.mjs';
 
 const HOOKS = join(PLUGIN_ROOT, 'hooks');
 const DISPATCH = join(HOOKS, 'dispatch.mjs');
@@ -171,4 +176,184 @@ test('threads mode: the real session-delta rows (SessionStart snapshot, UserProm
     assert.equal(prompt.json.exit, 0);
     assert.deepEqual(prompt.json.results.map((x) => [x.id, x.outcome]), [['userpromptsubmit.session-delta.diff', 'ok']]);
   } finally { fx.cleanup(); }
+});
+
+// ---- 3. a stuck worker, the in-flight marker, the exit scan ------------------------------------------------------------------------
+// Runs the dispatcher (no --trace: the real reply and the real exit) and reports when the reply arrived, when it ended and how.
+function runDispatcher(registry, payload, { env = {}, timeout = 90000 } = {}) {
+  return new Promise((resolve) => {
+    const e = childEnv({ CLAUDE_PLUGIN_OPTION_HOOK_DISPATCH_MODE: 'threads', ...env });
+    e.AC_DISPATCH_REGISTRY = registry;
+    const t0 = Date.now();
+    const c = spawn(process.execPath, [DISPATCH, '--event', 'PreToolUse'], { windowsHide: true, env: e, stdio: ['pipe', 'pipe', 'pipe'] });
+    const chunks = [];
+    let lastDataAt = 0;
+    c.stdout.on('data', (d) => { lastDataAt = Date.now() - t0; chunks.push(d); });
+    c.stderr.resume();
+    const killer = setTimeout(() => c.kill(), timeout);
+    c.on('close', (status, signal) => {
+      clearTimeout(killer);
+      resolve({ status, signal, stdout: Buffer.concat(chunks).toString('utf8'), lastDataAt, exitAt: Date.now() - t0 });
+    });
+    c.stdin.end(JSON.stringify(payload));
+  });
+}
+const timingRowsOf = (stateDir) => {
+  try { return readFileSync(join(stateDir, 'telemetry', 'hook-timing.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; }
+};
+const markerFiles = (stateDir) => { try { return readdirSync(inflightDir({ AGENT_COMPANION_STATE_DIR: stateDir })).filter((n) => n.endsWith('.json')); } catch { return []; } };
+const stateFor = (name) => { const d = join(root, name, 'state'); mkdirSync(d, { recursive: true }); return d; };
+const reqPayload = (sid) => ({ ...PAYLOAD, session_id: sid }); // test-* sessions are not written to hook-timing: real-* ones are
+
+const DENY_BIG = "process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'r'.repeat(300000) } }));\n";
+const STUCK = "import { spawnSync } from 'node:child_process';\nspawnSync(process.execPath, ['-e', 'setTimeout(()=>{},20000)'], { windowsHide: true });\n";
+
+test('a handler stuck in a sync native call past its timeout: the reply arrives whole, the process ends right after it', async () => {
+  const state = stateFor('stuck');
+  const reg = fixtureRegistry('stuck', { 'stuck.mjs': STUCK, 'deny.mjs': DENY_BIG },
+    [frow('a.stuck', 'stuck.mjs', { timeout: 1 }), frow('b.deny', 'deny.mjs', { timeout: 1 })]);
+  const r = await runDispatcher(reg, reqPayload('real-dsafe-stuck'), { env: { AGENT_COMPANION_STATE_DIR: state } });
+  const reply = JSON.parse(r.stdout); // a cut-off reply would not parse
+  assert.equal(reply.hookSpecificOutput.permissionDecision, 'deny', 'the other handler\'s verdict survives');
+  assert.equal(reply.hookSpecificOutput.permissionDecisionReason.length, 300000, 'the whole 300 KB reply arrived');
+  // The child the stuck handler started runs 20 s: an exit that waits for it is the bug. The nominal gap after the reply is under 1 s.
+  assert.ok(r.exitAt - r.lastDataAt < 2500, `the process ended ${r.exitAt - r.lastDataAt} ms after the reply (reply at ${r.lastDataAt} ms)`);
+  assert.ok(r.exitAt < 15000, `the process ended at ${r.exitAt} ms: it waited for the stuck thread`);
+  assert.notEqual(r.status, 0, 'a forced exit has the kill code, never 0 or 2');
+  assert.notEqual(r.status, 2);
+  const d = timingRowsOf(state).find((x) => x.hook === 'dispatch');
+  assert.ok(d, 'the dispatcher wrote its timing row before it ended');
+  assert.equal(d.forced, true, 'the timing row says the run was forced');
+  assert.ok(!timingRowsOf(state).some((x) => x.outcome === 'aborted'), 'a forced exit after the reply is not an abort');
+});
+
+test('an ordinary run exits 0 on its own: no forced exit, no marker left', async () => {
+  const state = stateFor('ordinary');
+  const reg = fixtureRegistry('ordinary', { 'where.mjs': WHERE }, [frow('p.where', 'where.mjs')]);
+  const r = await runDispatcher(reg, reqPayload('real-dsafe-ordinary'), { env: { AGENT_COMPANION_STATE_DIR: state } });
+  assert.equal(r.status, 0, r.stdout);
+  assert.match(r.stdout, /"thread"/);
+  assert.deepEqual(markerFiles(state), [], 'the marker is cleared');
+  const d = timingRowsOf(state).find((x) => x.hook === 'dispatch');
+  assert.ok(d && !d.forced, 'not forced');
+});
+
+test('the in-flight marker exists while the handlers run and is gone when the reply is printed', async () => {
+  const state = stateFor('marker');
+  const reg = fixtureRegistry('marker', {
+    'mark.mjs': "import { readdirSync, readFileSync } from 'node:fs';\nimport { join } from 'node:path';\n"
+      + "const dir = join(process.env.AGENT_COMPANION_STATE_DIR, 'telemetry', 'dispatch-inflight');\nlet seen = [];\n"
+      + "try { seen = readdirSync(dir).map((n) => JSON.parse(readFileSync(join(dir, n), 'utf8'))); } catch { /* none */ }\n"
+      + "process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: JSON.stringify(seen) } }));\n",
+  }, [frow('p.mark', 'mark.mjs')]);
+  const r = await runDispatcher(reg, reqPayload('real-dsafe-marker'), { env: { AGENT_COMPANION_STATE_DIR: state } });
+  assert.equal(r.status, 0);
+  const seen = JSON.parse(JSON.parse(r.stdout).hookSpecificOutput.additionalContext);
+  assert.equal(seen.length, 1, 'the handler saw exactly one marker: its own dispatcher\'s');
+  assert.equal(seen[0].event, 'PreToolUse');
+  assert.equal(seen[0].session_id, 'real-dsafe-marker');
+  assert.equal(seen[0].call, 'call-1');
+  assert.deepEqual(seen[0].handlers, ['p.mark']);
+  assert.ok(Number.isInteger(seen[0].pid) && seen[0].pid !== process.pid);
+  assert.deepEqual(markerFiles(state), [], 'cleared once the reply was printed');
+});
+
+test('a dispatcher that is killed mid-run leaves a marker, and the next run turns it into an aborted row', async () => {
+  const state = stateFor('killed');
+  const killReg = fixtureRegistry('killed', { 'selfkill.mjs': "process.kill(process.pid, 'SIGKILL');\n" }, [frow('p.selfkill', 'selfkill.mjs')]);
+  const k = await runDispatcher(killReg, reqPayload('real-dsafe-killed'), { env: { AGENT_COMPANION_STATE_DIR: state } });
+  assert.notEqual(k.status, 0, 'the dispatcher did not end normally');
+  assert.equal(markerFiles(state).length, 1, 'the killed run left its marker');
+  // A marker younger than 2 s may belong to a process that is still exiting: the sweep leaves it alone.
+  await sleep(2300);
+  const okReg = fixtureRegistry('killed-next', { 'where.mjs': WHERE }, [frow('p.where', 'where.mjs')]);
+  const r = await runDispatcher(okReg, reqPayload('real-dsafe-next'), { env: { AGENT_COMPANION_STATE_DIR: state } });
+  assert.equal(r.status, 0);
+  assert.deepEqual(markerFiles(state), [], 'the orphan marker was removed');
+  const aborted = timingRowsOf(state).filter((x) => x.outcome === 'aborted');
+  assert.equal(aborted.length, 1, JSON.stringify(timingRowsOf(state)));
+  assert.equal(aborted[0].hook, 'dispatch-aborted');
+  assert.equal(aborted[0].via, 'dispatch');
+  assert.equal(aborted[0].event, 'PreToolUse');
+  assert.equal(aborted[0].session_id, 'real-dsafe-killed');
+  assert.equal(aborted[0].call, 'call-1');
+  assert.deepEqual(timingRowsOf(state).filter((x) => x.hook === 'dispatch').map((x) => x.session_id), ['real-dsafe-next'], 'the ordinary run still writes its own row');
+});
+
+test('sweepAborted: a dead pid, a very old marker and a fresh one of a live process', () => {
+  const dir = join(root, 'sweep-unit');
+  const env = { AGENT_COMPANION_STATE_DIR: dir };
+  const base = { event: 'PreToolUse', group: undefined, payload: { session_id: 'real-x', tool_name: 'Bash', tool_use_id: 'c9' }, rows: [{ id: 'h1' }, { id: 'h2' }], mode: 'threads', env };
+  const now = Date.now();
+  const dead = markStart({ ...base, pid: 2147483000, now: now - 5000 });
+  const deadFresh = markStart({ ...base, pid: 2147482000, now: now - 500 }); // may still be being written: left alone
+  const liveFresh = markStart({ ...base, now: now - 1000 });
+  const liveOld = markStart({ ...base, pid: process.pid, now: now - INFLIGHT_STALE_MS - 1000 }); // a reused pid: stale by age
+  const self = markStart({ ...base, pid: 2147481000, now: now - 9000 });
+  assert.ok(dead && deadFresh && liveFresh && liveOld && self, 'markers written');
+  const rows = sweepAborted({ self, env, nowMs: now });
+  assert.equal(rows.length, 2, JSON.stringify(rows));
+  for (const x of rows) {
+    assert.equal(x.outcome, 'aborted');
+    assert.equal(x.hook, 'dispatch-aborted');
+    assert.equal(x.event, 'PreToolUse');
+    assert.equal(x.handlers, 2);
+    assert.equal(x.tool, 'Bash');
+  }
+  assert.deepEqual(markerFiles(dir).sort(), [deadFresh, liveFresh, self].map((f) => f.split(/[\\/]/).pop()).sort(), 'only the swept markers were removed');
+  assert.deepEqual(sweepAborted({ self, env, nowMs: now }), [], 'a second sweep finds nothing new');
+});
+
+test('no dispatcher entry in hooks/hooks.json sets onFailure "block" (the forced exit has code 1, which would then block)', () => {
+  const cfg = JSON.parse(readFileSync(join(HOOKS, 'hooks.json'), 'utf8'));
+  let dispatcherEntries = 0;
+  const offenders = [];
+  for (const [event, groups] of Object.entries(cfg.hooks)) {
+    for (const g of groups) {
+      for (const h of g.hooks || []) {
+        const isDispatcher = [h.command, ...(h.args || [])].some((s) => typeof s === 'string' && /hooks[\\/]dispatch\.mjs$/.test(s));
+        if (!isDispatcher) continue;
+        dispatcherEntries += 1;
+        if (Object.hasOwn(h, 'onFailure') && h.onFailure !== 'continue') offenders.push(`${event}: onFailure ${JSON.stringify(h.onFailure)}`);
+      }
+    }
+  }
+  assert.ok(dispatcherEntries >= 5, `found ${dispatcherEntries} dispatcher entries: the test is not reading hooks.json`);
+  assert.deepEqual(offenders, [], 'onFailure "block" turns the dispatcher\'s forced exit (code 1) into a blocked action: docs/adr/0013-hook-dispatcher.md, "A stuck worker"');
+});
+
+// A top-level process.exit in a library module a handler imports ends the worker thread while the module graph is still being
+// evaluated: the same stop as a terminate (nodejs/node#67550). Today one module has one, behind a guard that is false in a handler.
+const EXIT_ALLOWED = {
+  'hooks/lib/context.mjs': /^if \(isHookProcess\(\) && isReviewerSession\(\) && REVIEWER_OFF_HOOKS\.includes\(basename\(process\.argv\[1\]\)\.replace\(\/\.mjs\$\/i, ''\)\)\) process\.exit\(0\);$/,
+};
+
+test('no library module under a handler has an unguarded top-level process.exit', () => {
+  const scanned = scan(HOOKS);
+  const hit = new Set(scanned.flatMap((s) => s.exitDeps));
+  assert.deepEqual([...hit].filter((f) => !EXIT_ALLOWED[f]), [], 'a library module a handler imports runs process.exit at top level: remove it, or allow it here with the guard that keeps it out of handlers');
+  for (const [f, guard] of Object.entries(EXIT_ALLOWED)) {
+    assert.ok(hit.has(f), `${f} no longer has a top-level process.exit: drop it from the allow list`);
+    const src = readFileSync(join(PLUGIN_ROOT, f), 'utf8');
+    const lines = src.split(/\r?\n/).filter((l) => /^(?:(?:if|while)\s*\(.*\)\s*|else\s+)?process\s*\.\s*(?:exit|reallyExit|abort)\s*\(/.test(l));
+    assert.deepEqual(lines.filter((l) => !guard.test(l)), [], `${f}: a top-level exit that is not the reviewer-session guard`);
+  }
+});
+
+test('the exit scan is not vacuous: it names a library with a top-level exit, ignores one inside a function, a comment or the entry', () => {
+  const dir = join(root, 'exitscan', 'hooks');
+  mkdirSync(join(dir, 'lib'), { recursive: true });
+  writeFileSync(join(dir, 'lib', 'bad.mjs'), 'export const a = 1;\nprocess.exit(0);\n');
+  writeFileSync(join(dir, 'lib', 'guarded.mjs'), 'export const b = 1;\nif (a && b) process.exit(0);\n');
+  writeFileSync(join(dir, 'lib', 'fine.mjs'), "export function done() {\n  process.exit(0);\n}\n// process.exit(1);\nexport const c = 'process.exit(1)';\n");
+  writeFileSync(join(dir, 'lib', 'deep.mjs'), "export { x } from './bad.mjs';\n");
+  writeFileSync(join(dir, 'h1.mjs'), "import './lib/fine.mjs';\nprocess.exit(0);\n");
+  writeFileSync(join(dir, 'h2.mjs'), "import './lib/deep.mjs';\nimport('./lib/guarded.mjs');\n");
+  const registry = join(dir, 'handlers.json');
+  writeFileSync(registry, JSON.stringify([
+    { id: 'h1', event: 'PreToolUse', matcher: '', args: ['h1.mjs'], timeout: 5 }, { id: 'h2', event: 'PreToolUse', matcher: '', args: ['h2.mjs'], timeout: 5 },
+  ]));
+  const by = Object.fromEntries(scan(dir, registry).map((s) => [s.script, s.exitDeps.sort()]));
+  assert.deepEqual(by['h1.mjs'], [], 'the entry\'s own exit, a function body, a comment and a string are not top-level exits of a library');
+  assert.deepEqual(by['h2.mjs'], ['hooks/lib/bad.mjs', 'hooks/lib/guarded.mjs'], 'found through a re-export and a dynamic import, guarded or not');
 });

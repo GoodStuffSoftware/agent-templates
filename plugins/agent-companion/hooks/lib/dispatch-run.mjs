@@ -65,14 +65,14 @@ export function inflightDir(env = process.env) {
   return join(root, 'telemetry', 'dispatch-inflight');
 }
 /** Write the marker; returns its path, or '' when it could not be written (fail open). */
-export function markStart({ event, group, payload, rows, mode, env = process.env, now = Date.now() }) {
+export function markStart({ event, group, payload, rows, mode, env = process.env, now = Date.now(), pid = process.pid }) {
   try {
     const dir = inflightDir(env);
     mkdirSync(dir, { recursive: true });
-    const file = join(dir, `${process.pid}-${now}.json`);
+    const file = join(dir, `${pid}-${now}.json`);
     const p = payload || {};
     writeFileSync(file, JSON.stringify({
-      at: now, pid: process.pid, event, group: group || null, mode,
+      at: now, pid, event, group: group || null, mode,
       tool: typeof p.tool_name === 'string' ? p.tool_name : null,
       call: typeof p.tool_use_id === 'string' && p.tool_use_id ? p.tool_use_id : null,
       session_id: String(p.session_id ?? ''),

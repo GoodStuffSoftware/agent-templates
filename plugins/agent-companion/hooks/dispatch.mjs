@@ -7,7 +7,8 @@
 // their replies the way Claude Code merges separate hooks (lib/dispatch-merge.mjs), prints the result and exits.
 //
 // Fail open, like every hook: a registry that is missing or bad, a payload that is not JSON, any error in here prints nothing and
-// exits 0. The only non-zero exit is 2, when a handler exited 2 (today's blocking verdict for that handler).
+// exits 0. The only non-zero exit is 2, when a handler exited 2 (today's blocking verdict for that handler), and the kill code (1 on
+// Windows) when a worker thread is stuck in a native call and the process is ended by force after the reply (see finish() below).
 //
 // Before the reply is printed this file imports node built-ins, lib/hook-io.mjs and lib/dispatch-*.mjs only; lib/context.mjs
 // (3,600 lines) loads afterwards, to write the dispatcher's own hook-timing rows.
