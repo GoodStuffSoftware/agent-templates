@@ -681,3 +681,59 @@ test('usage mentions the sha forms and --run with --sha is refused', () => {
     assert.equal(t.run('--run', '--sha', SHA).code, 3);
   } finally { t.fx.cleanup(); }
 });
+
+// ---- cancelled duplicates (a concurrency group cancels the superseded run of the same workflow) ----
+const prOn = (runs) => setup(onSha('sha-1', [pr('OPEN', 'sha-1')], [checks(...runs)]));
+
+test('a cancelled run is dropped when a same-name run passed: PASS', () => {
+  const t = prOn([cr('build', 'completed', 'cancelled'), cr('build', 'completed', 'success')]);
+  try {
+    const r = t.run('31', '--repo', 'o/r');
+    assert.equal(r.code, 0, r.stdout);
+    assert.match(r.final, /OPEN PASS @sha-1 \| checks 1 passed, 0 failed, 1 total/);
+  } finally { t.fx.cleanup(); }
+});
+
+test('a cancelled run is dropped when a same-name run failed: FAIL names the real failure once', () => {
+  const t = prOn([cr('build', 'completed', 'cancelled'), cr('build', 'completed', 'failure', 'https://ci.example/real')]);
+  try {
+    const r = t.run('31', '--repo', 'o/r');
+    assert.equal(r.code, 1);
+    assert.match(r.final, /OPEN FAIL @sha-1 \| checks 0 passed, 1 failed, 1 total/);
+    assert.deepEqual(r.detail, ['FAIL build https://ci.example/real']);
+  } finally { t.fx.cleanup(); }
+});
+
+test('a cancelled run is dropped while a same-name run is pending: the wait goes on, then PASS', () => {
+  const t = setup(onSha('sha-1', [pr('OPEN', 'sha-1')], [
+    checks(cr('build', 'completed', 'cancelled'), cr('build', 'in_progress')),
+    checks(cr('build', 'completed', 'cancelled'), cr('build', 'completed', 'success')),
+  ]));
+  try {
+    const r = t.run('31', '--repo', 'o/r');
+    assert.equal(r.code, 0, r.stdout);
+    assert.match(r.final, /OPEN PASS @sha-1/);
+  } finally { t.fx.cleanup(); }
+});
+
+test('every run of a workflow cancelled: CANCELLED, exit 1, not FAIL', () => {
+  const t = prOn([cr('build', 'completed', 'cancelled', 'https://ci.example/c1'), cr('build', 'completed', 'cancelled', 'https://ci.example/c2'), cr('test', 'completed', 'success')]);
+  try {
+    const r = t.run('31', '--repo', 'o/r');
+    assert.equal(r.code, 1);
+    assert.match(r.final, /OPEN CANCELLED @sha-1 \| checks 1 passed, 0 failed, 2 total, 1 cancelled/);
+    assert.doesNotMatch(r.stdout, /FAIL/);
+    assert.equal(r.detail.length, 1);
+    assert.match(r.detail[0], /^CANCELLED build /);
+  } finally { t.fx.cleanup(); }
+});
+
+test('a real failure elsewhere still lists the all-cancelled workflow', () => {
+  const t = prOn([cr('build', 'completed', 'cancelled'), cr('test', 'completed', 'failure', 'https://ci.example/t')]);
+  try {
+    const r = t.run('31', '--repo', 'o/r');
+    assert.equal(r.code, 1);
+    assert.match(r.final, /OPEN FAIL @sha-1 \| checks 0 passed, 2 failed, 2 total/);
+    assert.ok(r.detail.some((l) => /^FAIL build /.test(l)) && r.detail.some((l) => /^FAIL test /.test(l)), r.stdout);
+  } finally { t.fx.cleanup(); }
+});

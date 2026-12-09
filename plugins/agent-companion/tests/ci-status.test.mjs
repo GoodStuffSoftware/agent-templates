@@ -7,7 +7,7 @@
 import './isolate.mjs'; // sandbox the state paths first (tests/isolate.mjs)
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { checkRepoCiStatus, streakFromRuns, githubOwnerRepoFromUrl, repoCacheKey } from '../scripts/lib/ci-status.mjs';
+import { checkRepoCiStatus, streakFromRuns, collapseCancelled, githubOwnerRepoFromUrl, repoCacheKey } from '../scripts/lib/ci-status.mjs';
 import { normalizeGitUrl } from '../scripts/lib/publication-sweep.mjs';
 
 // A scripted `exec` that answers by matching on the gh subcommand: the first
@@ -172,4 +172,32 @@ test('githubOwnerRepoFromUrl: parses a github origin, null for a non-GitHub remo
 test('repoCacheKey: stable, case-insensitive', () => {
   assert.equal(repoCacheKey('Me', 'Proj'), 'me/proj');
   assert.equal(repoCacheKey('me', 'proj'), repoCacheKey('ME', 'PROJ'));
+});
+
+test('streakFromRuns: a cancelled run beside a passing run of the same head sha is not red', () => {
+  const runs = [
+    { conclusion: 'cancelled', created_at: '2026-09-24T10:00:02Z', html_url: '.../runs/2', head_sha: 'aaa' },
+    { conclusion: 'success', created_at: '2026-09-24T10:00:00Z', html_url: '.../runs/1', head_sha: 'aaa' },
+  ];
+  assert.equal(streakFromRuns(runs), null);
+});
+
+test('streakFromRuns: a cancelled run alone on its head sha still counts as red; a cancelled duplicate of a failure is not counted twice', () => {
+  const alone = [{ conclusion: 'cancelled', created_at: '2026-09-24T10:00:00Z', html_url: '.../runs/2', head_sha: 'bbb' }];
+  assert.equal(streakFromRuns(alone).failingRunCount, 1);
+  const dup = [
+    { conclusion: 'cancelled', created_at: '2026-09-24T10:00:02Z', html_url: '.../runs/3', head_sha: 'ccc' },
+    { conclusion: 'failure', created_at: '2026-09-24T10:00:00Z', html_url: '.../runs/2', head_sha: 'ccc' },
+  ];
+  const s = streakFromRuns(dup);
+  assert.equal(s.failingRunCount, 1);
+  assert.equal(s.latestUrl, '.../runs/2');
+});
+
+test('collapseCancelled: drops the superseded cancelled item; an all-cancelled workflow keeps one item with verdict cancelled', () => {
+  const c = collapseCancelled([
+    { name: 'ci', verdict: 'fail', cancelled: true }, { name: 'ci', verdict: 'pass' },
+    { name: 'lint', verdict: 'fail', cancelled: true }, { name: 'lint', verdict: 'fail', cancelled: true },
+  ]);
+  assert.deepEqual(c.map((x) => [x.name, x.verdict]), [['ci', 'pass'], ['lint', 'cancelled']]);
 });

@@ -82,7 +82,7 @@ function fetchCompletedRuns(owner, repo, workflowId, branch, exec, timeout) {
     const q = `repos/${owner}/${repo}/actions/workflows/${workflowId}/runs`
       + `?branch=${encodeURIComponent(branch)}&status=completed&per_page=${CI_STATUS_RUNS_PER_PAGE}`;
     const out = exec('gh', [
-      'api', q, '--jq', '.workflow_runs[] | {conclusion, created_at, html_url}',
+      'api', q, '--jq', '.workflow_runs[] | {conclusion, created_at, html_url, head_sha}',
     ], { timeout, windowsHide: true });
     const runs = [];
     for (const line of String(out || '').split(/\r?\n/)) {
@@ -98,10 +98,29 @@ function fetchCompletedRuns(owner, repo, workflowId, branch, exec, timeout) {
   }
 }
 
+// A workflow's concurrency group cancels the duplicate it superseded (a push-event run beside a pull_request-event run of the same head
+// commit): 2 to 3 seconds, no steps, conclusion cancelled. That is not a failure while a sibling of the same workflow (same name) passed, failed
+// on its own, or is still running. items: [{ name, verdict: 'pass'|'fail'|'pending', cancelled?: boolean, ... }] for ONE commit.
+// Returns the items with each superseded cancelled one dropped; a workflow whose every run was cancelled keeps ONE item, verdict 'cancelled'.
+export function collapseCancelled(items) {
+  const byName = new Map();
+  for (const it of items) { const k = String(it.name); if (!byName.has(k)) byName.set(k, []); byName.get(k).push(it); }
+  const out = [];
+  for (const group of byName.values()) {
+    const live = group.filter((it) => !it.cancelled);
+    if (live.length) out.push(...live);
+    else out.push({ ...group[0], verdict: 'cancelled' });
+  }
+  return out;
+}
+
 // Given one workflow's completed runs (newest first), is the CURRENT streak
 // red, and if so since when / which URLs. Returns null when the latest run
 // is green (nothing to report) or there are no completed runs at all.
-export function streakFromRuns(runs) {
+export function streakFromRuns(input) {
+  // A cancelled run whose head commit has a sibling run that did not end cancelled was superseded, not red (see collapseCancelled).
+  const settled = new Set((Array.isArray(input) ? input : []).filter((r) => r && r.head_sha && r.conclusion !== 'cancelled').map((r) => r.head_sha));
+  const runs = Array.isArray(input) ? input.filter((r) => !(r && r.conclusion === 'cancelled' && r.head_sha && settled.has(r.head_sha))) : input;
   if (!Array.isArray(runs) || runs.length === 0) return null;
   if (!RED_CONCLUSIONS.has(runs[0].conclusion)) return null; // latest is green: not red
   let streakEnd = runs.length; // exclusive — index of the first non-red run, or the page end
