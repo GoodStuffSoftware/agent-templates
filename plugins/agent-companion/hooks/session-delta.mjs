@@ -5,6 +5,11 @@
 import { readStdin, opt, appendLog, passthrough, callerIsSubagent, sessionIsSubagent } from './lib/context.mjs';
 import { takeSnapshot, readState, writeState, diffSession } from './lib/session-delta.mjs';
 
+// Top-level await on purpose: this script imports modules with top-level await (lib/rules.mjs, lib/knowledge-hook-mode.mjs).
+// An entry without one of its own aborts the whole hook dispatcher (V8 fatal) when it exits inside a worker thread;
+// see docs/adr/0013-hook-dispatcher.md, "Worker entry modules". tests/dispatch-worker-safety.test.mjs enforces the rule.
+await null;
+
 try {
   if (!opt('catchup_note', true)) passthrough();
   const p = readStdin();

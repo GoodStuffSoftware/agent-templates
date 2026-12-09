@@ -6,6 +6,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import './isolate.mjs';
+import { registrations } from './lib/registrations.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SCRIPT = join(ROOT, 'scripts', 'release-watch.mjs');
@@ -377,8 +378,8 @@ test('hook modes: --watch prints the flag line and leaves queued notices alone; 
 });
 
 test('hooks.json: UserPromptSubmit registers runaway-notice twice, --no-watch (10 s) and --watch (5 s); PostToolUse stays on the plain form', () => {
-  const h = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
-  const reg = (ev) => (h[ev] || []).flatMap((g) => g.hooks.map((x) => ({ ...x, matcher: g.matcher }))).filter((x) => (x.args || []).some((a) => a.endsWith('runaway-notice.mjs')));
+  const regs = registrations(); // per-handler view: hooks.json holds dispatcher entries only
+  const reg = (ev) => regs.filter((x) => x.event === ev && (x.args || []).some((a) => a.endsWith('runaway-notice.mjs')));
   const ups = reg('UserPromptSubmit');
   assert.equal(ups.length, 2);
   const nw = ups.find((x) => x.args.includes('--no-watch')); const w = ups.find((x) => x.args.includes('--watch'));

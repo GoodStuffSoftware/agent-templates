@@ -1,0 +1,70 @@
+{
+ "name": "SubagentStart with agent_type, SubagentStop, with the spawn-log and brevity state in sequence",
+ "note": "SubagentStart carries agent_type (the matcher field for that event); no registration has a matcher on it today.",
+ "seed": {
+  ".claude/projects/proj/ac-test-eq-main.jsonl": "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"please do the thing\"},\"timestamp\":\"2026-12-09T11:00:00.000Z\",\"sessionId\":\"ac-test-eq\"}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_input_tokens\":5000}},\"timestamp\":\"2026-12-09T11:00:05.000Z\",\"sessionId\":\"ac-test-eq\"}\n"
+ },
+ "steps": [
+  {
+   "event": "SubagentStart",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "SubagentStart",
+    "agent_id": "agent-eq-1",
+    "agent_type": "agent-companion:ac-sonnet-high"
+   }
+  },
+  {
+   "event": "SubagentStart",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "SubagentStart",
+    "agent_id": "agent-eq-2",
+    "agent_type": "general-purpose"
+   }
+  },
+  {
+   "event": "SubagentStart",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "SubagentStart",
+    "agent_id": "agent-eq-3",
+    "agent_type": "Explore"
+   }
+  },
+  {
+   "event": "SubagentStop",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "SubagentStop",
+    "agent_id": "agent-eq-1",
+    "agent_type": "agent-companion:ac-sonnet-high",
+    "stop_hook_active": false,
+    "agent_transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main/subagents/agent-agent-eq-1.jsonl",
+    "last_assistant_message": "STATUS: done\nfiles: src/a.js"
+   }
+  },
+  {
+   "event": "SubagentStop",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "SubagentStop",
+    "agent_id": "agent-eq-2",
+    "agent_type": "general-purpose",
+    "stop_hook_active": false,
+    "agent_transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main/subagents/agent-agent-eq-2.jsonl",
+    "last_assistant_message": "VERDICT: approve\nno findings"
+   }
+  }
+ ]
+}

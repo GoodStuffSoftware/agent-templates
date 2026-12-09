@@ -1,7 +1,10 @@
 // hooks/handlers.json is the dispatcher's registry: one row per handler that
-// hooks.json registers today, field for field, in hooks.json order.
+// the 0.36.2 hooks.json registered, field for field, in that file's order.
+// hooks.json itself now lists dispatcher entries only, so the comparison runs
+// against the frozen copy in fixtures/hooks-0.36.2.json (dispatch-registration.test.mjs covers hooks.json).
 
 import test from 'node:test';
+import './isolate.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -13,9 +16,9 @@ const GROUPS = ['rules', 'start'];
 const OWNERS = { 'spawn-guard.mjs': '^Agent$', 'bash-tail.mjs': '^(Bash|PowerShell)$', 'read-cap.mjs': '^Read$' };
 
 const rows = JSON.parse(fs.readFileSync(path.join(HOOKS, 'handlers.json'), 'utf8'));
-const hooksJson = JSON.parse(fs.readFileSync(path.join(HOOKS, 'hooks.json'), 'utf8'));
+const hooksJson = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'hooks-0.36.2.json'), 'utf8'));
 
-// Flatten hooks.json to the per-handler entries the registry must mirror.
+// Flatten the frozen 0.36.2 hooks.json to the per-handler entries the registry must mirror.
 function flatten() {
   const out = [];
   for (const [event, groups] of Object.entries(hooksJson.hooks)) {
@@ -26,13 +29,13 @@ function flatten() {
   return out;
 }
 
-test('row count equals the hooks.json handler count, none missing, none extra', () => {
+test('row count equals the frozen 0.36.2 handler count, none missing, none extra', () => {
   const flat = flatten();
   assert.equal(rows.length, flat.length);
   assert.equal(rows.length, 78);
 });
 
-test('rows equal the hooks.json entries field for field, in order', () => {
+test('rows equal the frozen 0.36.2 entries field for field, in order', () => {
   const flat = flatten();
   flat.forEach(({ event, matcher, x }, i) => {
     const r = rows[i];
@@ -51,7 +54,7 @@ test('rows equal the hooks.json entries field for field, in order', () => {
 test('ids are unique and rows carry only known fields', () => {
   const ids = rows.map((r) => r.id);
   assert.equal(new Set(ids).size, ids.length);
-  const known = new Set(['id', 'event', 'matcher', 'args', 'timeout', 'async', 'if', 'group', 'updatesInputFor']);
+  const known = new Set(['id', 'event', 'matcher', 'args', 'timeout', 'async', 'if', 'group', 'updatesInputFor', 'isolate']);
   for (const r of rows) {
     assert.ok(typeof r.id === 'string' && r.id);
     for (const k of Object.keys(r)) assert.ok(known.has(k), `${r.id}: unknown field ${k}`);
