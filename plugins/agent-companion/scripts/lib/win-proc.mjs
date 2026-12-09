@@ -48,12 +48,15 @@ static class AcProc
     static extern IntPtr CreateJobObjectW(IntPtr attrs, string name);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool AssignProcessToJobObject(IntPtr job, IntPtr proc);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr OpenJobObjectW(int access, bool inherit, string name);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool QueryInformationJobObject(IntPtr job, int cls, IntPtr buf, int len, out int ret);
 
     const int PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     const int PROCESS_SET_QUOTA = 0x0100;
     const int PROCESS_TERMINATE = 0x0001;
+    const int JOB_OBJECT_QUERY = 0x0004;
     const long EPOCH_DIFF_MS = 11644473600000L;
 
     static void Esc(StringBuilder sb, string s)
@@ -246,16 +249,21 @@ static class AcProc
     static string JobQuery(bool wrap)
     {
         if (job == IntPtr.Zero) return "{\"ok\":false,\"reason\":\"no job in this helper\"}";
+        return JobQueryOf(job, wrap);
+    }
+
+    static string JobQueryOf(IntPtr h, bool wrap)
+    {
         IntPtr buf = Marshal.AllocHGlobal(48);
         try
         {
             int ret;
-            if (!QueryInformationJobObject(job, 1, buf, 48, out ret)) return Fail("QueryInformationJobObject", Marshal.GetLastWin32Error());
+            if (!QueryInformationJobObject(h, 1, buf, 48, out ret)) return Fail("QueryInformationJobObject", Marshal.GetLastWin32Error());
             long user = Marshal.ReadInt64(buf, 0);
             long kernel = Marshal.ReadInt64(buf, 8);
             int total = Marshal.ReadInt32(buf, 36);
             int active = Marshal.ReadInt32(buf, 40);
-            string pids = JobPids();
+            string pids = JobPids(h);
             StringBuilder sb = new StringBuilder();
             sb.Append(wrap ? "{\"ok\":true,\"q\":{" : "{\"ok\":true,");
             sb.Append("\"cpuMs\":").Append(((user + kernel) / 10000.0).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture));
@@ -267,7 +275,7 @@ static class AcProc
     }
 
     // Live members, "null" when the list cannot be read. The buffer grows on ERROR_MORE_DATA (234).
-    static string JobPids()
+    static string JobPids(IntPtr h)
     {
         int cap = 256;
         for (int attempt = 0; attempt < 5; attempt++)
@@ -277,7 +285,7 @@ static class AcProc
             try
             {
                 int ret;
-                bool ok = QueryInformationJobObject(job, 3, buf, size, out ret);
+                bool ok = QueryInformationJobObject(h, 3, buf, size, out ret);
                 int err = ok ? 0 : Marshal.GetLastWin32Error();
                 int assigned = Marshal.ReadInt32(buf, 0);
                 if (!ok && err == 234) { cap = Math.Max(cap * 2, assigned + 64); continue; }
@@ -315,6 +323,16 @@ static class AcProc
         return JobQuery(true);
     }
 
+    // Read-only: open a job by name (any process in the session can, for the Local\ namespace) and list its members.
+    static string JobPidsByName(string name)
+    {
+        IntPtr h = OpenJobObjectW(JOB_OBJECT_QUERY, false, name);
+        int err = Marshal.GetLastWin32Error();
+        if (h == IntPtr.Zero) return Fail("OpenJobObject", err);
+        try { return JobQueryOf(h, false); }
+        finally { CloseHandle(h); }
+    }
+
     static string Handle(string cmd)
     {
         string[] a = cmd.Split(' ');
@@ -323,6 +341,7 @@ static class AcProc
         if (a[0] == "self") return Self();
         if (a[0] == "jobcreate" && a.Length == 3) return JobCreate(a[1], int.Parse(a[2]));
         if (a[0] == "jobquery") return JobQuery(false);
+        if (a[0] == "jobpids" && a.Length == 2) return JobPidsByName(a[1]);
         throw new InvalidOperationException("unknown request");
     }
 
@@ -348,7 +367,7 @@ static class AcProc
                 }
                 return 0;
             }
-            byte[] bytes = utf8.GetBytes(Handle(mode));
+            byte[] bytes = utf8.GetBytes(Handle(string.Join(" ", args)));
             stdout.Write(bytes, 0, bytes.Length);
             stdout.Flush();
             return 0;
@@ -501,13 +520,13 @@ function oneShot(kind, { env = process.env, spawn = spawnSync, platform = proces
   const exe = ensureHelper({ env, spawn, platform, ...(src ? { src } : {}) });
   if (!exe) return null;
   try {
-    const r = spawn(exe, [kind], { encoding: 'utf8', windowsHide: true, timeout: ONESHOT_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 });
-    if (r.status !== 0 || !r.stdout) { noteFail(exe); nativeWhy = `ac-proc ${kind} failed (exit ${r.status ?? 'none'})`; return null; }
+    const r = spawn(exe, [].concat(kind), { encoding: 'utf8', windowsHide: true, timeout: ONESHOT_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 });
+    if (r.status !== 0 || !r.stdout) { noteFail(exe); nativeWhy = `ac-proc ${[].concat(kind)[0]} failed (exit ${r.status ?? 'none'})`; return null; }
     const out = JSON.parse(r.stdout);
     noteOk(exe);
     nativeWhy = null;
     return out;
-  } catch { noteFail(exe); nativeWhy = `ac-proc ${kind} returned unreadable output`; return null; }
+  } catch { noteFail(exe); nativeWhy = `ac-proc ${[].concat(kind)[0]} returned unreadable output`; return null; }
 }
 
 /** One native snapshot as reaper rows, or null (fall back). No persistent child: for status, strays and the reaper's default table. */
@@ -521,6 +540,23 @@ export function snapOnce(opts = {}) {
 export function portsOnce(opts = {}) {
   const out = oneShot('ports', opts);
   return Array.isArray(out) ? out : null;
+}
+
+/**
+ * Members of a named job (read-only; opens it with query access only). Returns {ok:true, cpuMs, total, active, pids}
+ * or {ok:false, reason} (no such job, access denied), or null when there is no helper or the name is not a job name.
+ * A name with a space or other odd character is rejected here, before anything is spawned.
+ */
+export function jobPidsOnce(name, opts = {}) {
+  if (typeof name !== 'string' || !JOB_NAME_RE.test(name)) return null;
+  return jobReply(oneShot(['jobpids', name], opts));
+}
+
+function jobReply(v) {
+  if (!v || typeof v !== 'object') return null;
+  if (v.ok === false) return { ok: false, reason: String(v.reason ?? 'the job could not be read').slice(0, 160) };
+  if (v.ok !== true || !Array.isArray(v.pids)) return v.ok === true ? { ok: false, reason: 'the helper could not list the job members' } : null;
+  return { ok: true, cpuMs: Number(v.cpuMs) || 0, total: Number(v.total) || 0, active: Number(v.active) || 0, pids: v.pids.filter((p) => Number.isInteger(p) && p > 0) };
 }
 
 // ---------------------------------------------------------------- persistent helper (the wrapper)
@@ -576,6 +612,8 @@ export function startHelper({ env = process.env, spawn = nodeSpawn, ensure = ens
     // Leg B: the lease job. Replies are values, never errors: {ok:false, reason} says why the job is not in use.
     jobCreate: async ({ name, pid }) => (JOB_NAME_RE.test(String(name)) && Number.isInteger(pid) && pid > 0 ? request(`jobcreate ${name} ${pid}`) : null),
     jobQuery: async () => request('jobquery'),
+    // Read-only: members of a named job (see jobPidsOnce for the reply shapes). null for a bad name or no answer.
+    jobPids: async (name) => (typeof name === 'string' && JOB_NAME_RE.test(name) ? jobReply(await request(`jobpids ${name}`)) : null),
     close() { dead = true; failAll(); try { child.stdin.end(); } catch { /* gone */ } try { rl.close(); } catch { /* closed */ } try { child.kill(); } catch { /* gone */ } },
   };
 }
