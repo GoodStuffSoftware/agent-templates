@@ -334,7 +334,7 @@ const subst = (x, sbx) => (typeof x === 'string'
 
 export const LABELS = ['old', 'threads', 'processes'];
 
-export async function runScenario({ name = 'scenario', steps, seed = {}, env = {}, profile = 'test', regs, ids, registry, hooksRoot = PLUGIN_ROOT, setup }) {
+export async function runScenario({ name = 'scenario', steps, seed = {}, env = {}, profile = 'test', regs, ids, registry, hooksRoot = PLUGIN_ROOT, dispatchPath, setup }) {
   const sbxs = Object.fromEntries(LABELS.map((l) => [l, makeSandbox(l, { profile, env })]));
   const diffs = []; const summary = [];
   try {
@@ -352,7 +352,7 @@ export async function runScenario({ name = 'scenario', steps, seed = {}, env = {
         const sbx = sbxs[l];
         const payload = subst(step.payload, sbx);
         if (l === 'old') got.old.push({ payload, results: withScripts(await runOld({ regs, ids, event, payload, sbx, hooksRoot }), regs) });
-        else got[l].push({ payload, traces: await Promise.all(invocations(event).map(async (inv) => ({ group: inv.group, trace: await runNew({ event, group: inv.group, payload, sbx, mode: l, registry }) }))) });
+        else got[l].push({ payload, traces: await Promise.all(invocations(event).map(async (inv) => ({ group: inv.group, trace: await runNew({ event, group: inv.group, payload, sbx, mode: l, registry, dispatchPath }) }))) });
       }
     }
     steps.forEach((step, i) => {
