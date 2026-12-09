@@ -208,9 +208,12 @@ function both(dir, p, env) {
   const e = { CLAUDE_PLUGIN_DATA: join(dir, '.claude', 'plugins', 'data', 'agent-companion-x'), ...env };
   return { tail: runHook('hooks/bash-tail.mjs', p, { env: e }), poll: runHook('hooks/poll-guard.mjs', p, { env: e }) };
 }
+// 0.36.6: a loop that waits and re-checks is refused by the wait-loop guard before the cap runs, so the background rewrite of a repeat
+// loop is only reachable with poll_guard_busy_loop off (or warn).
 test('rewrite: a repeat Bash wait runs in the background (updatedInput from bash-tail), poll-guard does not deny, and it is logged as a rewrite', () => {
   const { dir, cleanup } = makeFixture();
   try {
+    const REWRITE = { CLAUDE_PLUGIN_OPTION_WORKER_WAIT_REWRITE: '1', CLAUDE_PLUGIN_OPTION_POLL_GUARD_BUSY_LOOP: 'off' };
     const first = both(dir, payload({ agent_id: 'g-rw' }), { ...at(0), ...REWRITE });
     assert.equal(first.tail.json?.hookSpecificOutput?.updatedInput, undefined, 'the first match is still only a hint');
     const b = both(dir, payload({ agent_id: 'g-rw' }), { ...at(5), ...REWRITE });

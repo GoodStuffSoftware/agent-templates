@@ -605,7 +605,6 @@ test('wait-loop guard: no loop is found inside quotes, heredocs, here-strings or
     "cat <<'EOF' > run.sh\nwhile true; do ls; done\nEOF",
     'cat <<< "until [ -f x ]; do :; done"',
     'git commit -m "wait until the do loop is done"',
-    'bash -c \'until [ -f x ]; do :; done\'',
     'echo $(echo "until [ -f x ]; do :; done")',
     '# until [ -f x ]; do :; done\necho hi',
   ]) assert.equal(verdict(cmd), null, cmd);
@@ -618,6 +617,8 @@ test('wait-loop guard: no loop is found inside quotes, heredocs, here-strings or
     '<# while ($true) { Test-Path x } #> Get-Date',
     '# while ($true) { Test-Path x }\nGet-Date',
   ]) assert.equal(verdict(cmd, 'powershell'), null, cmd);
+  // The program quoted for `bash -c` is a command, not text: its loop is found (0.36.6 review fix).
+  assert.ok(verdict('bash -c \'until [ -f x ]; do :; done\''));
   // A loop after a here-string is still found.
   assert.ok(verdict("@'\nit's here\nwhile ($true) { Test-Path x }\n'@ | Set-Content f.ps1\nwhile ($true) { Test-Path y }", 'powershell'));
 });
@@ -815,7 +816,7 @@ test('wait-loop hook: commands with no waiting loop get byte-identical output wi
       'while true; do inotifywait -e modify /work/job/f; done',
       'echo "until [ -f x ]; do :; done"', "echo 'while true; do ls; done'",
       ['cat <<EOF', 'until [ -f x ]; do :; done', 'EOF'].join('\n'),
-      'git commit -m "wait until the do loop is done"', 'bash -c \'until [ -f x ]; do :; done\'',
+      'git commit -m "wait until the do loop is done"', 'bash -c \'echo hi; sleep 1\'',
       'node --test plugins/x/tests/a.test.mjs', 'npm run build', 'sleep 5; echo done',
       'if [ -f x ]; then echo yes; else echo no; fi', 'tasks=1; echo "tasks/1.output"',
     ];

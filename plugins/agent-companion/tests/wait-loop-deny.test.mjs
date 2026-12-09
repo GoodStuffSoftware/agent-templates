@@ -298,7 +298,31 @@ const SCOPE_PASS = [
   ['bash', 'while [ $# -gt 0 ]; do shift; done'],
   ['powershell', '$p = $PID; while ($p) { $p = (Get-CimInstance Win32_Process -Filter "ProcessId=$p").ParentProcessId }'],
   ['powershell', 'while ($i -lt 10) { $i++ }'],
+  // review fixes: a list of ids is work items even when they are numbers, a gh call that changes something is not a re-check of CI,
+  // an argument-parsing loop with an unknown helper in its body is a compute loop
+  ['bash', 'for pr in 101 102 103; do gh pr merge $pr; sleep 2; done'],
+  ['powershell', 'foreach ($pr in 101..103) { gh pr merge $pr; Start-Sleep 2 }'],
+  ['bash', 'while true; do case "$1" in -h) usage;; *) break;; esac; shift; done'],
 ];
+
+// review fix: the loop inside bash -c / pwsh -Command is still a loop, so the advice to wrap the command in `timeout` is no way round
+const SCOPE_WRAPPED = [
+  ['file', 'bash', "timeout 600 bash -c 'until [ -f /tmp/ok ]; do sleep 1; done'"],
+  ['generic', 'bash', 'nohup sh -c "while true; do echo hi; sleep 5; done" &'],
+  ['process', 'powershell', 'pwsh -NoProfile -Command "while (Get-Process -Id 4242 -ErrorAction SilentlyContinue) { Start-Sleep 2 }"'],
+];
+for (const [kind, shell, cmd] of SCOPE_WRAPPED) {
+  test(`wait-loop deny (wrapped in a shell -c): ${kind}: ${cmd.slice(0, 60)}`, () => {
+    const r = waitLoopDeny(cmd, shell);
+    assert.ok(r, cmd);
+    assert.equal(r.kind, kind, cmd);
+  });
+}
+test('wait-loop deny (wrapped in a shell -c): a program with no loop, and a loop that is no wait, still pass', () => {
+  for (const cmd of ["bash -c 'echo hi; sleep 2'", 'bash -c "for f in a b c; do echo $f; done"', "sh -c 'tail -5 /tmp/x.log'"]) {
+    assert.equal(waitLoopDeny(cmd, 'bash'), null, cmd);
+  }
+});
 
 for (const [kind, shell, cmd] of SCOPE_DENY) {
   test(`wait-loop deny (no loop watching): ${shell} ${kind}: ${cmd.slice(0, 70)}`, () => {

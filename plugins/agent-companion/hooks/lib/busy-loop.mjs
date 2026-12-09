@@ -457,7 +457,9 @@ function scanPs(raw) {
 // What a loop re-checks, by the one alternative that fits (hooks/lib/loop-alternatives.mjs). A re-check that fits none of these
 // (a network probe, a `break` on a condition, a sleep around anything) is the 'generic' kind.
 const AGENT_PATH = /subagents[\\/]|[\\/]agent-[0-9a-f]{6,}|transcript|\.jsonl\b/i;
-const PS_CI = /(?<![\w.$:-])gh\b[^\n;|]*?\b(?:run|pr|api|workflow|checks?)\b/i;
+// A gh call that changes something (merge, create, rerun ...) is work, not a re-check of CI.
+const GH_MUTATION = /^(?:merge|create|close|reopen|edit|comment|review|ready|delete|rerun|cancel|lock|unlock|label|update-branch|checkout)$/;
+const PS_CI = /(?<![\w.$:-])gh\b(?![^\n;|]*\b(?:merge|create|close|reopen|edit|comment|review|ready|delete|rerun|cancel|lock|unlock|label|update-branch|checkout)\b)[^\n;|]*?\b(?:run|pr|api|workflow|checks?)\b/i;
 const PS_PROCESS = /(?<![\w.$:-])(?:Get-Process|gps|ps|tasklist|pgrep|Wait-Process)(?![\w-])|(?:Get-CimInstance|Get-WmiObject|gwmi)\b[^\n;|]*Win32_Process/i;
 const PS_READ = /(?<![\w.$:-])(?:Get-Content|gc|cat|Select-String|sls|tail|head|grep|egrep|rg|wc)(?![\w-])/i;
 const PS_TEST = /(?<![\w.$:-])(?:Test-Path|Get-Item|gi|Get-ChildItem|gci|ls|dir|stat|Resolve-Path)(?![\w-])|\[(?:System\.)?IO\.(?:File|Directory)\]::(?:Exists|GetFiles|Get\w+)/i;
@@ -471,7 +473,7 @@ const BREAK = /(?<![\w$.-])break(?![\w-])/i;
 
 function bashKind(cmds, raw) {
   const has = (f) => cmds.some(f);
-  if (has((x) => x.c === 'gh' && x.rest.some((r) => /^(?:run|pr|api|workflow|checks?)$/.test(r)))) return 'ci';
+  if (has((x) => x.c === 'gh' && x.rest.some((r) => /^(?:run|pr|api|workflow|checks?)$/.test(r)) && !x.rest.some((r) => GH_MUTATION.test(r)))) return 'ci';
   if (has((x) => BASH_PROCESS.has(x.c) || (x.c === 'kill' && x.rest[0] === '-0'))) return 'process';
   const reads = has((x) => BASH_READ.has(x.c) || ((x.c === '[' || x.c === 'test' || x.c === '[[') && x.rest.includes('-s')));
   const tests = has((x) => BASH_TEST.has(x.c) || ((x.c === '[' || x.c === 'test' || x.c === '[[') && FILE_TEST.test(` ${x.rest.join(' ')}`)));
@@ -513,6 +515,7 @@ function loopFacts(l, shell) {
   const H = scanBash(l.header);
   const B = scanBash(l.body);
   if (!l.forLoop && H.cmds.some((x) => x.c === 'read' || x.c === 'mapfile' || x.c === 'readarray')) return { exempt: true }; // finite input, and read blocks
+  if (!l.forLoop && B.cmds.some((x) => x.c === 'shift') && !hasSleep(B.text)) return { exempt: true }; // an argument-parsing loop consumes its input
   const cmds = l.forLoop ? B.cmds : [...H.cmds, ...B.cmds];
   const t = l.forLoop ? B.text : `${H.text}\n${B.text}`;
   return {
@@ -542,7 +545,7 @@ function loopVerdict(l, f, monitor) {
 }
 
 /** { kind, count } for a command whose loop waits and re-checks (see above), or null. kind: output | ci | process | file | agent | generic. */
-export function waitLoopDeny(command, shell = 'bash', { monitor = false } = {}) {
+export function waitLoopDeny(command, shell = 'bash', { monitor = false, depth = 0 } = {}) {
   try {
     const src = typeof command === 'string' ? command : '';
     if (!src || HEREDOC.test(src) || !/\b(?:while|until|do|for|foreach)\b|\.\.\s*\d*\s*\|/i.test(src)) return null;
@@ -556,6 +559,14 @@ export function waitLoopDeny(command, shell = 'bash', { monitor = false } = {}) 
         if (!k) continue;
         count += 1;
         kind = kind || k;
+      }
+    }
+    if (!kind && depth < 2) {
+      // The loop inside `bash -c '...'` / `pwsh -Command "..."` is still a loop: `timeout 600 bash -c 'until ...; do sleep 1; done'` is
+      // the form this guard's own advice invites. Each quoted program is judged by itself.
+      for (const m of src.matchAll(/(?<![\w.$-])((?:ba|z|da|k)?sh|pwsh|powershell)(?:\.exe)?\s+(?:-[\w-]+\s+)*?-(?:c|command)\s+(["'])((?:\\[\s\S]|(?!\2)[\s\S])*)\2/gi)) {
+        const inner = waitLoopDeny(m[3], /sh$/i.test(m[1]) && !/^(?:pwsh|powershell)$/i.test(m[1]) ? 'bash' : 'powershell', { monitor, depth: depth + 1 });
+        if (inner) return inner;
       }
     }
     return kind ? { kind, count } : null;

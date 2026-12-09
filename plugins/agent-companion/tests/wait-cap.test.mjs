@@ -17,6 +17,9 @@ const payload = (command, extra = {}, input = {}) => ({
 });
 const hook = (command, env = {}, input = {}) => runHook('hooks/bash-tail.mjs', payload(command, {}, input), { env });
 const rewritten = (r) => r.json?.hookSpecificOutput?.updatedInput?.command;
+// 0.36.6: the wait-loop guard (poll_guard_busy_loop, default deny) refuses a loop that waits and re-checks before step 0b runs,
+// so the cap sees such a loop only with the guard off or on warn. These hook tests turn it off.
+const GUARD_OFF = { CLAUDE_PLUGIN_OPTION_POLL_GUARD_BUSY_LOOP: 'off' };
 
 const ISSUE = 'until grep -q "^# duration_ms" /tmp/x.log; do sleep 10; done; tail -12 /tmp/x.log';
 
@@ -69,7 +72,7 @@ test('lib: 0, negative and junk minutes are off', () => {
 });
 
 test('hook: a background loop is rewritten through updatedInput, silently', () => {
-  const r = hook(ISSUE);
+  const r = hook(ISSUE, GUARD_OFF);
   assert.equal(r.status, 0);
   const out = r.json.hookSpecificOutput;
   assert.equal(out.permissionDecision, undefined);
@@ -78,12 +81,20 @@ test('hook: a background loop is rewritten through updatedInput, silently', () =
   assert.match(out.updatedInput.command, /wait-cap: gave up after 60 min/);
 });
 
+test('hook: with the wait-loop guard at its default, the loop is refused and the cap never runs', () => {
+  const r = hook(ISSUE);
+  assert.equal(r.json.hookSpecificOutput.permissionDecision, 'deny');
+  assert.equal(rewritten(r), undefined);
+  const warn = hook(ISSUE, { CLAUDE_PLUGIN_OPTION_POLL_GUARD_BUSY_LOOP: 'warn' });
+  assert.match(rewritten(warn), /wait-cap: gave up after 60 min/, 'under warn the cap still applies');
+});
+
 test('hook: option off (0), foreground calls and bounded loops pass through untouched', () => {
-  assert.equal(rewritten(hook(ISSUE, { CLAUDE_PLUGIN_OPTION_WAIT_LOOP_CAP_MINUTES: '0' })), undefined);
-  assert.equal(rewritten(hook(ISSUE, {}, { run_in_background: false })), undefined);
-  assert.equal(rewritten(hook(ISSUE, {}, { run_in_background: undefined })), undefined);
-  assert.equal(rewritten(hook('until [ -f /tmp/a ] || [ $SECONDS -gt 9 ]; do sleep 1; done')), undefined);
-  const custom = hook(ISSUE, { CLAUDE_PLUGIN_OPTION_WAIT_LOOP_CAP_MINUTES: '15' });
+  assert.equal(rewritten(hook(ISSUE, { ...GUARD_OFF, CLAUDE_PLUGIN_OPTION_WAIT_LOOP_CAP_MINUTES: '0' })), undefined);
+  assert.equal(rewritten(hook(ISSUE, GUARD_OFF, { run_in_background: false })), undefined);
+  assert.equal(rewritten(hook(ISSUE, GUARD_OFF, { run_in_background: undefined })), undefined);
+  assert.equal(rewritten(hook('until [ -f /tmp/a ] || [ $SECONDS -gt 9 ]; do sleep 1; done', GUARD_OFF)), undefined);
+  const custom = hook(ISSUE, { ...GUARD_OFF, CLAUDE_PLUGIN_OPTION_WAIT_LOOP_CAP_MINUTES: '15' });
   assert.match(rewritten(custom), /gave up after 15 min/);
 });
 
