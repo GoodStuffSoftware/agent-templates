@@ -276,6 +276,34 @@ test('status --json prints the schema-v1 object of the ledger; --resource filter
   } finally { holder.release(); b.done(); }
 });
 
+test('jobs: a real process lists a seeded lease (job or tree, one snapshot), an unknown id exits 2, read only', async () => {
+  const b = box();
+  const holder = await acquireResources({
+    dir: b.ledger, env: b.env, legacyDir: b.legacy, box: 2, label: 'jobs-cli-holder', heartbeat: 'off', registerExit: false, log: () => {},
+  });
+  try {
+    const r = b.run(['jobs', '--json', '--no-sample']);
+    assert.equal(r.status, 0, r.stderr);
+    const rep = JSON.parse(r.stdout);
+    assert.equal(rep.ok, true);
+    assert.equal(rep.sampleMs, null);
+    assert.equal(rep.leases.length, 1);
+    const l = rep.leases[0];
+    assert.equal(l.id, holder.id);
+    assert.equal(l.label, 'jobs-cli-holder');
+    assert.ok(l.source === 'job' || l.source === 'tree');
+    assert.ok(Array.isArray(l.members) && l.totals.count === l.members.length);
+    if (l.source === 'tree' && process.platform === 'win32') assert.match(l.reason, /^job: /, 'a tree on Windows says why the job was not used');
+    assert.match(b.run(['jobs', holder.id, '--no-sample']).stdout, new RegExp(`^lease ${holder.id} pid `));
+    const none = b.run(['jobs', 'nosuch']);
+    assert.equal(none.status, 2);
+    assert.match(none.stderr, new RegExp(`no lease "nosuch"; live leases: ${holder.id}`));
+    assert.equal(b.run(['jobs', '--nonsense']).status, 2);
+    assert.equal(b.run(['status', '--json']).status, 0);
+    assert.equal(JSON.parse(b.run(['status', '--json']).stdout).resources[0].holders.length, 1, 'jobs released nothing');
+  } finally { holder.release(); b.done(); }
+});
+
 test('status text samples the cpu when something is queued, so it can say why; --json does not', () => {
   const b = box();
   try {
