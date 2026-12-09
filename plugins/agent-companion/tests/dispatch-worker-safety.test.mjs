@@ -9,7 +9,7 @@
 import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, mkdtempSync, rmSync, cpSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { makeFixture, childEnv, realTmpdir, PLUGIN_ROOT } from './helpers.mjs';
@@ -130,14 +130,28 @@ test('threads mode: the bare shape aborts the dispatcher (the bug the gate exist
   assert.ok([3, 134, 0x80000003, -2147483645].includes(r.status) || r.signal === 'SIGABRT', `expected the V8 abort (0x80000003, 3 or 134), got status ${r.status} signal ${r.signal}`);
 });
 
-// The real session-delta rows, copied from hooks/handlers.json into a registry beside it (the handlers import ../../scripts, so they
-// must run from the plugin's own hooks directory); the registry has a name of its own and is removed afterwards.
+// The real session-delta rows, run from a temp copy of the plugin (the handlers import ../scripts and read files beside hooks/, so
+// the registry must sit in a hooks/ directory with the plugin around it). The real hooks/ directory is never written to: parallel
+// runs and a crash cannot leave a stray registry in the repo. Tests, benchmarks and evals are left out of the copy.
+let pluginCopy = null;
+function copiedPlugin() {
+  if (pluginCopy) return pluginCopy;
+  const dest = join(root, 'plugin-copy');
+  mkdirSync(dest, { recursive: true });
+  const skip = new Set(['tests', 'bench', 'evals', 'node_modules']);
+  for (const e of readdirSync(PLUGIN_ROOT, { withFileTypes: true })) {
+    if (skip.has(e.name)) continue;
+    cpSync(join(PLUGIN_ROOT, e.name), join(dest, e.name), { recursive: true });
+  }
+  pluginCopy = dest;
+  return dest;
+}
+
 function realRegistry(ids) {
   const rows = JSON.parse(readFileSync(join(HOOKS, 'handlers.json'), 'utf8')).filter((r) => ids.includes(r.id));
   assert.equal(rows.length, ids.length, 'the rows are in handlers.json');
-  const file = join(HOOKS, `handlers.test-dsafe-${process.pid}.json`);
+  const file = join(copiedPlugin(), 'hooks', 'handlers.json');
   writeFileSync(file, JSON.stringify(rows));
-  process.on('exit', () => { try { rmSync(file, { force: true }); } catch { /* best effort */ } });
   return file;
 }
 
@@ -156,5 +170,5 @@ test('threads mode: the real session-delta rows (SessionStart snapshot, UserProm
     assert.equal(prompt.status, 0, prompt.stderr + prompt.stdout.slice(0, 500));
     assert.equal(prompt.json.exit, 0);
     assert.deepEqual(prompt.json.results.map((x) => [x.id, x.outcome]), [['userpromptsubmit.session-delta.diff', 'ok']]);
-  } finally { try { rmSync(reg, { force: true }); } catch { /* best effort */ } fx.cleanup(); }
+  } finally { fx.cleanup(); }
 });

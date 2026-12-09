@@ -542,6 +542,18 @@ most about 16 MB is kept. Read with `node scripts/hook-timing.mjs`.
 
 The row is written after both clocks are read, so the write is not in the figures.
 
+Since 0.36.4 most hooks run inside a dispatcher process ([ADR 0013](../../../docs/adr/0013-hook-dispatcher.md)), and a handler that ran there carries five more fields. A handler row's `cpu_ms` is its worker thread's CPU, not the process's.
+
+| field | type | meaning |
+|---|---|---|
+| `via` | string | absent | `dispatch` when the dispatcher ran the handler or wrote the row; absent for a standalone hook process |
+| `handler` | string | the handler's id in `hooks/handlers.json`; on a handler row only |
+| `out` | boolean | the handler printed something; `false` is a no-op run, the input for cutting handlers that never say anything |
+| `outcome` | string | `ok`, `timeout` (cut at its own timeout), `crash` (output over the cap, or the worker did not start) or `exit:<n>` (a non-zero exit code) |
+| `chars` | number | characters the handler printed |
+
+The dispatcher also writes one row per run with `hook: "dispatch"`. It has the common fields above, with `cpu_ms` and `wall_ms` for the whole process, plus `via`, `group` (which of an event's dispatchers ran), `handlers` (started), `emitters` (printed something), `chars` (printed after merging), `over` (the merged text passed the 10,000-character cap), `conflict` (handlers that both changed the tool input), `mode` (`threads` or `processes`, from `hook_dispatch_mode`), `exit`, and `deadline` and `skipped` when set. A handler the dispatcher ended itself (timeout, crash) gets its row from the dispatcher, with `cpu_ms` 0.
+
 ### `memory-search.jsonl` — one record per memory search
 
 Appended by `scripts/memory-search.mjs` after each search (not by the spawn-time memory brief, which calls the engine in-process). A write failure is silent and never changes the output or exit code. Read with `node scripts/memory-search.mjs stats [--since 7d]`.
