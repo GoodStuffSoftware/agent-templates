@@ -28,6 +28,6 @@ Option C is rejected for now. Letting the charge follow the measure changes who 
 ## Consequences
 
 - Status has two outside figures, labelled: the one admission counts and the true one.
-- No ledger change; reversal is dropping the new status fields.
+- One additive ledger field: a lease taken under another lease records it as `parent`, so a nested lease's processes are counted once in the true outside figure. Reversal is dropping the new status fields and the field.
 - A job that overruns its box is visible but not charged for it. The headroom meant for hooks and interactive work can still absorb the overage.
 - `npm test` and `bash -c` strings get no concurrency flag, so those runs can still overrun until the overage column says it matters.

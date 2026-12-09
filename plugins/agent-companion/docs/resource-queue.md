@@ -90,7 +90,7 @@ Part 1 describes the budget and the lease files. The queue adds named resources,
 
 ### Run leases and tickets
 
-A command run through the queue (`resource-queue.mjs run`, Part 3) is a lease of `kind` `run`. Its extra fields on `lease-<id>.json`: `project`, `session`, `resources` (`{name: n}`), `ramMb`, `limits` (`{maxHoldMs, idleMs, minHoldMs}`), `monitored`, and, when asked, `group`, and for a bound lease `boundPid` and `wrapperPid`. A queued run is a `ticket-<id>.json` with `kind: "run"`, `boxUnits`, `resources`, `ramMb`, `label`, `project`, `session`, and optionally `group`.
+A command run through the queue (`resource-queue.mjs run`, Part 3) is a lease of `kind` `run`. Its extra fields on `lease-<id>.json`: `project`, `session`, `resources` (`{name: n}`), `ramMb`, `limits` (`{maxHoldMs, idleMs, minHoldMs}`), `monitored`, and, when asked, `group`, `parent` (0.36.7: the lease this one was taken under, from `AC_RESOURCE_LEASE`), and for a bound lease `boundPid` and `wrapperPid`. A queued run is a `ticket-<id>.json` with `kind: "run"`, `boxUnits`, `resources`, `ramMb`, `label`, `project`, `session`, and optionally `group`.
 
 Sidecars next to a lease or ticket:
 
@@ -223,7 +223,7 @@ Option `live_capacity` (default `on`; `off`, `false`, `0`, `no`, or `CLAUDE_PLUG
 
 **Admission** of a box request: (1) the budget test against `min(budget, physical cores) - held (charged) - counted external`, using the expected charge when history exists; (2) a free-CPU test: the expected cores must fit in `cores - reserve - busy - promised`, where `promised` is what leases still warming are expected to use (skipped when the box is empty); (3) a hard cap: charged units plus the request never exceed the physical core count; (4) RAM uses the expected peak when history exists. FIFO, backfill, exclusive lanes, tombstones and the over-capacity grant after the bounded wait are unchanged.
 
-**Overage and outside load.** A job can use more than its declared box (a whole-directory `node --test` declared at 8 has measured 15 cores). Status shows that apart from the charge: each holder row gains `overage` (cores above declared, 0 unless the measure is warm and fresh), shown as `OVER +N`, and the machine block gains `oursCores`, `chargedCores`, `overageCores` and `outsideCores` (busy minus what our jobs use; null unless sampled). Text form: `cpu busy 31.7 cores: ours 15 (charged 8, overage 7), outside ~16.7; admission counts ~24 (busy minus charged)`. `externalCores` keeps its meaning, busy minus charged, which is what admission counts, so admission is unchanged ([ADR 0014](../../../docs/adr/0014-lease-overage-and-outside-load.md)).
+**Overage and outside load.** A job can use more than its declared box (a whole-directory `node --test` declared at 8 has measured 15 cores). Status shows that apart from the charge: each holder row gains `overage` (cores above declared, 0 unless the measure is warm and fresh), shown as `OVER +N`, and the machine block gains `oursCores`, `chargedCores`, `overageCores` and `outsideCores` (busy minus what our jobs use; null unless sampled). Text form: `cpu busy 31.7 cores: ours 15 (charged 8, overage 7), outside ~16.7; admission counts ~24 (busy minus charged)`. `externalCores` keeps its meaning, busy minus charged, which is what admission counts, so admission is unchanged ([ADR 0014](../../../docs/adr/0014-lease-overage-and-outside-load.md)). A lease taken under another lease (its `parent`) adds nothing to `oursCores` or `overageCores` while that parent has a warm, fresh measure, because the parent's job already holds its processes; its charge still counts. While the parent is unmeasured, both leases count, so `outsideCores` can read low by up to the nested lease's size.
 
 **Measured RAM.** On Windows a lease's measured RAM, like its cpu, is summed over the members of its Job Object, so a database a test run starts in the background is counted in status and in the next run's expected RAM. The reap tree is still the parent walk unless `cpu.jobReap` is on.
 
@@ -243,12 +243,12 @@ Status: holder rows gain `progress` and `stuck`; text `STUCK (no progress Nm on 
 
 ### Queue alerts
 
-The queue writes its own alerts; no watcher runs. They are evaluated inside the waiter tick, `status` and the reap log, at most once a minute machine-wide, and never start a process.
+The queue writes its own alerts; no watcher runs. They are evaluated inside the waiter tick, `status` and the reap log, about once a minute machine-wide (a caller that has a cpu figure may run once more in the minute after a check that had none), and never start a process. A check whose state file cannot be written does not run and appends nothing, so a stuck file cannot repeat rows. A time in the state file more than a minute ahead of the clock (a clock stepped back) is dropped or clamped when read.
 
 | Kind | Opens when | Closes |
 |---|---|---|
 | `freeze` | The oldest box waiter has waited 10 minutes, the box is at most half held, outside load is under 8 cores and nothing was granted for 10 minutes. | The condition clears. |
-| `long-wait` | A request has waited 20 minutes. | The wait ends. |
+| `long-wait` | A request has waited 20 minutes (a paused request does not count). | The wait ends. |
 | `outside-load` | True outside load is 12 cores or more on 2 checks at least 50 seconds apart, with a non-empty queue. | The load drops. |
 | `reap` | A reap that is not a routine release, or a reap that failed. | 15 minutes after it opened. |
 
@@ -256,7 +256,7 @@ Files in the ledger folder: `alerts.jsonl` gets a row when an alert opens, every
 
 ### Reading a lease's processes
 
-`resource-queue.mjs jobs [<lease-id>] [--json] [--no-sample] [--all]` lists each live lease's processes with cpu (cores, from two snapshots one second apart) and RAM. On Windows the members come from the lease's job `Local\ac-lease-<id>`, so detached children appear; the native helper's `jobpids <name>` opens the job with query access only. A bound or foreign lease, a job that is gone, or a denied open shows the recorded process tree with the reason. An unknown id exits 2 and lists the live ids. It only reads. Changing the helper source recompiles `ac-proc` once per machine.
+`resource-queue.mjs jobs [<lease-id>] [--json] [--no-sample] [--all]` lists each live lease's processes with cpu (cores, from two snapshots one second apart) and RAM (RAM is read on Windows with the native helper only; elsewhere and on the PowerShell fallback it shows as `-`). On Windows the members come from the lease's job `Local\ac-lease-<id>`, so detached children appear; the native helper's `jobpids <name>` opens the job with query access only. A bound or foreign lease, a job that is gone, or a denied open shows the recorded process tree with the reason. An unknown id exits 2 and lists the live ids. It only reads. Changing the helper source recompiles `ac-proc` once per machine.
 
 ### The native sampler (Windows)
 
@@ -320,8 +320,8 @@ node <plugin>/scripts/resource-queue.mjs install-launcher
 
 - `run` queues, takes every resource in one lease, runs the command below normal priority with `windowsHide`, keeps the lease alive, and releases it when the command ends or on a signal. Its exit code is the command's: a signal is `128 + n`, a program that is not found is 127. `--class` fills in units, resources and RAM from the rules; explicit `--resource` and `--ram` flags win.
 - **How the command runs.** Several arguments after `--` are the exact argv, run with no shell and with quoting kept. One argument holding shell syntax is run through Git Bash (`CLAUDE_CODE_GIT_BASH_PATH`) or `sh`. A lone argument that is an existing file is a program (so `C:\Program Files\nodejs\node.exe` is not mangled by a shell). Windows `.cmd` and `.bat` files run through `cmd.exe`.
-- **Re-entry.** The child's environment carries `AC_RESOURCE_LEASE=<id>`. A nested `run` subtracts what that live lease already holds, and the gate does not wrap a command that carries it.
-- **Leased jobs know their box.** The child's environment also carries `AC_RESOURCE_BOX`, the box units the lease holds (after the queue clamps the request to the budget). A nested run for a size the parent holds keeps the parent's value. Not set for named-only requests or when the queue is off.
+- **Re-entry.** The child's environment carries `AC_RESOURCE_LEASE=<id>`. A nested `run` subtracts what that live lease already holds, and the gate does not wrap a command that carries it. The in-process budget lease of `ci-budget.mjs` `acquire` (the one `ci-local` takes) does the same since 0.36.7: when `AC_RESOURCE_LEASE` names a live lease in this ledger, it takes no second lease, logs one line, and caps its workers at that lease's box. Before, a suite run as `resource-queue run --resource box:6 -- <ci-local>` held 14 of 16 units: the 6 plus a second lease of about 8. With no variable (the push gate's own lease, a plain run) nothing changes.
+- **Leased jobs know their box.** The child's environment also carries `AC_RESOURCE_BOX`, the box units the lease holds (after the queue clamps the request to the budget). A nested run for a size the parent holds keeps the parent's value. A request with only named resources, and a run with the queue off, leave the variable as inherited.
 - **Opt-out.** `RESOURCE_QUEUE=0` or `CI_LOCAL_LOCK=0` runs the command directly, no files written.
 - `status` reads the ledger (reading sweeps, as in Part 1, so a dead entry is cleared and logged rather than shown). `sweep` runs the clear rules on demand. `--sample` adds a CPU sample of the outside load (the text form takes one by itself whenever the queue is not empty, to say why the head is blocked; `--json` never does unless asked); `--strays` lists processes matching the `strays` rules while their resource is unheld.
 - `jobs` lists what each lease is running; see "Reading a lease's processes" in Part 2.
