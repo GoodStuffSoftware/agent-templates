@@ -10,6 +10,7 @@ import { makeFixture, runHook, readJsonl, PLUGIN_ROOT, queueFreeEnv } from './he
 import {
   classifyCommand, scanCommand, wordsOf, rewriteCommand, wrapSegment, wrapLosesCwd, gateDecision, bannedCommand, gateMode, gateDisabledByEnv, DEFAULT_GATE_MODE, rewriteNote,
 } from '../hooks/lib/resource-gate.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 // A pretend file system: a set of existing paths and a map of file contents.
 function fakeFs(files = {}, dirs = []) {
@@ -930,7 +931,7 @@ test('plugin.json: resource_gate_powershell_rewrite is declared, boolean, off by
 // --- hooks.json: who sees PowerShell calls ------------------------------------------------------------
 
 function hooksFor(tool) {
-  const hj = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8'));
+  const hj = hooksConfig();
   const found = [];
   for (const g of hj.hooks?.PreToolUse ?? []) {
     if (!g.matcher || !new RegExp(g.matcher).test(tool)) continue;

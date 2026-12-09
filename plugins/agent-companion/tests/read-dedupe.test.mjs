@@ -11,6 +11,7 @@ import {
   addRange, covers, requestOf, decide, record, invalidate, pathKeyOf, pathHash, denyText,
   MIN_CHARS, MAX_AGE_MS, DEFAULT_LIMIT, LINE_PREFIX_CHARS,
 } from '../hooks/lib/read-dedupe.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 // --- unit: ranges and the request ---------------------------------------------
 
@@ -796,7 +797,7 @@ test('a served (remote) call is never judged', () => withFx((fx) => {
 // --- registration and docs ------------------------------------------------------------
 
 test('registration: hooks.json wires every event and plugin.json declares the toggle, on by default', () => {
-  const hooks = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const hooks = hooksConfig().hooks;
   const find = (event, matcher) => (hooks[event] || []).find((h) => h.matcher === matcher
     && h.hooks.some((x) => x.args.some((arg) => arg.endsWith('hooks/read-dedupe.mjs'))));
   const evArg = (entry) => entry.hooks.find((x) => x.args.some((arg) => arg.endsWith('hooks/read-dedupe.mjs'))).args.slice(-1)[0];

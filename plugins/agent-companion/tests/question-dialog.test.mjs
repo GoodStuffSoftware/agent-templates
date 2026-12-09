@@ -8,6 +8,7 @@ import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { makeFixture, runHook, decisionOf, PLUGIN_ROOT } from './helpers.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const DENY_TEXT = 'Do not open a question dialog. It holds this session\'s turn open until the operator answers, '
   + 'and every message from other agents and every worker result waits behind it, sometimes for hours. Carry on with everything '
@@ -283,7 +284,7 @@ test('plugin.json: the option text names the stream the rows go to', () => {
 });
 
 test('registered in hooks.json on exactly ^AskUserQuestion$ (the publish check keeps its own entry); question_dialog is declared with default auto', () => {
-  const hooks = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks.PreToolUse;
+  const hooks = hooksConfig().hooks.PreToolUse;
   const mine = hooks.filter((e) => e.hooks.some((h) => h.args.some((a) => a.endsWith('/hooks/question-dialog.mjs'))));
   assert.equal(mine.length, 1);
   assert.equal(mine[0].matcher, '^AskUserQuestion$');

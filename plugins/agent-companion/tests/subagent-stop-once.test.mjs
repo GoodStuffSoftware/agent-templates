@@ -15,6 +15,7 @@ import { makeFixture, runHook, readJsonl } from './helpers.mjs';
 import { telemetryDir, stateDir } from '../hooks/lib/context.mjs';
 import { readWorkers } from '../hooks/lib/advisory-b.mjs';
 import { knowledgePath } from '../hooks/lib/knowledge-store.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const SID = 'sess-once';
 const ID = 'agent-once-1';
@@ -30,7 +31,7 @@ function transcript(dir, n) {
 }
 
 test('hooks.json wires exactly these five handlers to SubagentStop', () => {
-  const h = JSON.parse(readFileSync(new URL('../hooks/hooks.json', import.meta.url), 'utf8'));
+  const h = hooksConfig();
   const cmds = h.hooks.SubagentStop.flatMap((g) => g.hooks.map((x) => (x.args || []).join(' ')));
   for (const want of ['subagent-brevity.mjs --event stop', 'runaway-check.mjs', 'review-verdict.mjs --event stop', 'advisory-b.mjs --event worker-stop', 'knowledge-capture.mjs --event stop']) {
     assert.ok(cmds.some((c) => c.includes(want)), `${want} is wired`);

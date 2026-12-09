@@ -9,6 +9,7 @@ import { makeFixture, runHook, runScript } from './helpers.mjs';
 import { stateDir } from '../hooks/lib/context.mjs';
 import { parseUsage } from '../hooks/lib/plan-meter.mjs';
 import { applyPlan, readSamples, dedupeReadings } from '../scripts/calibrate-weights.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 // The real shape of a get_usage result (desktop app, 2026-11-03), trimmed of the context block's detail.
 const usageResult = (over = {}) => ({
@@ -90,7 +91,7 @@ test('sampler: bad input exits 0 silently and writes nothing', () => {
 });
 
 test('the sampler is registered on the get_usage tool only', () => {
-  const hooks = JSON.parse(readFileSync(new URL('../hooks/hooks.json', import.meta.url), 'utf8')).hooks.PostToolUse;
+  const hooks = hooksConfig().hooks.PostToolUse;
   const g = hooks.find((h) => h.hooks.some((x) => x.args.some((a) => a.endsWith('plan-meter-sample.mjs'))));
   assert.ok(g, 'registered');
   assert.ok(new RegExp(g.matcher).test(TOOL));

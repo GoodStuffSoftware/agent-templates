@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { makeFixture, runHook, PLUGIN_ROOT } from './helpers.mjs';
 import { writeMarkerAtomic, buildMarker } from '../scripts/lib/checkpoint.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const HOOK = 'hooks/checkpoint-trigger.mjs';
 const SID = '12345678-1111-4222-8333-444444444444';
@@ -176,7 +177,7 @@ test('malformed stdin fails open: exit 0, no output', () => {
 });
 
 test('hooks.json holds the four checkpoint entries with the designed matchers, command node, timeout <= 5', () => {
-  const hooks = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const hooks = hooksConfig().hooks;
   const find = (ev, arg) => {
     const hits = [];
     for (const g of hooks[ev]) for (const h of g.hooks) {

@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runScript, PLUGIN_ROOT } from './helpers.mjs';
 import { buildContext, expand, parseArgs, encodeCwd, projectDir, DEFAULT_MAX_CHARS, HARNESS_CAP } from '../shims/global-hooks/agent-companion-reinject.mjs';
+import { hooksText } from './lib/registrations.mjs';
 
 const SHIM = join(PLUGIN_ROOT, 'shims', 'global-hooks', 'agent-companion-reinject.mjs');
 const tmp = (p) => mkdtempSync(join(tmpdir(), p));
@@ -21,7 +22,7 @@ function runHook(input, args = [], env = {}) {
 }
 
 test('the hook is NOT wired into the always-on plugin hooks.json', () => {
-  const hooks = readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8');
+  const hooks = hooksText();
   assert.doesNotMatch(hooks, /reinject/i);
 });
 
