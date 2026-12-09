@@ -131,8 +131,10 @@ test('threads mode: the bare shape aborts the dispatcher (the bug the gate exist
   }, [frow('p.bare', 'bare.mjs')]);
   const r = trace(reg, 'PreToolUse', PAYLOAD);
   if (r.status === 0 && r.json && r.json.results[0].outcome === 'ok') { t.skip(`this Node (${process.version}) does not abort`); return; }
-  // Windows reports 0x80000003 as an unsigned 2147483651 here, others as 3 or 134 (SIGABRT).
-  assert.ok([3, 134, 0x80000003, -2147483645].includes(r.status) || r.signal === 'SIGABRT', `expected the V8 abort (0x80000003, 3 or 134), got status ${r.status} signal ${r.signal}`);
+  // Windows reports 0x80000003 as an unsigned 2147483651 here. A POSIX shell reports the abort as exit status 134 (128 + SIGABRT) or
+  // 3; spawnSync reports it as status null with the signal: SIGABRT, or SIGTRAP (V8's breakpoint trap, measured on Linux CI).
+  const posixSignal = r.status === null && (r.signal === 'SIGABRT' || r.signal === 'SIGTRAP');
+  assert.ok([3, 134, 0x80000003, -2147483645].includes(r.status) || posixSignal, `expected the V8 abort (0x80000003, 3, 134, SIGABRT or SIGTRAP), got status ${r.status} signal ${r.signal}`);
 });
 
 // The real session-delta rows, run from a temp copy of the plugin (the handlers import ../scripts and read files beside hooks/, so

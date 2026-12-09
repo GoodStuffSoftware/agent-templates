@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { makeFixture, childEnv, readJsonl, realTmpdir, PLUGIN_ROOT } from './helpers.mjs';
 import {
-  dispatch, runHandlers, planHandlers, loadRegistry, dispatchMode, timingRows, MAX_OUT_BYTES, REVIEWER_OFF_HOOKS as RUN_REVIEWER_OFF,
+  dispatch, runHandlers, planHandlers, loadRegistry, dispatchMode, timingRows, childNodeArgs, MAX_OUT_BYTES, REVIEWER_OFF_HOOKS as RUN_REVIEWER_OFF,
 } from '../hooks/lib/dispatch-run.mjs';
 import { REVIEWER_OFF_HOOKS as CTX_REVIEWER_OFF } from '../hooks/lib/context.mjs';
 
@@ -261,6 +261,15 @@ test('processes mode gives the same merged output and exit as threads mode on a 
   assert.equal(p.exit, t.exit);
   assert.deepEqual(p.meta.emitters, t.meta.emitters);
   assert.deepEqual(p.results.map((r) => [r.id, r.exit === 0, r.timedOut]), t.results.map((r) => [r.id, r.exit === 0, r.timedOut]));
+});
+
+test('a child process gets the blocking-stdout preload on macOS and Linux, none on Windows', () => {
+  assert.deepEqual(childNodeArgs('win32'), []);
+  for (const p of ['linux', 'darwin']) {
+    const a = childNodeArgs(p);
+    assert.equal(a[0], '--require');
+    assert.ok(existsSync(a[1]), 'the preload file exists');
+  }
 });
 
 // ---- the file-lock case ----------------------------------------------------------------------------------------------------------

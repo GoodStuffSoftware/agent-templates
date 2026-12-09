@@ -10,6 +10,7 @@ import { readFileSync, readdirSync, writeFileSync, unlinkSync, mkdirSync, statSy
 import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { selectHandlers } from './dispatch-match.mjs';
 import { mergeResults } from './dispatch-merge.mjs';
@@ -276,6 +277,16 @@ function runInWorker(row, ctx) {
   };
 }
 
+const STDIO_BLOCKING = fileURLToPath(new URL('./stdio-blocking.cjs', import.meta.url));
+/**
+ * Node flags for a handler's child process. On macOS and Linux a child's stdout pipe is written asynchronously, so a handler that
+ * prints a large reply with process.stdout.write() and then calls process.exit() loses the part still queued (measured on Linux CI:
+ * a 2 MB reply arrived as about 140 KB). The preload makes those writes blocking; Windows needs none (its pipes are synchronous).
+ */
+export function childNodeArgs(platform = process.platform) {
+  return platform === 'win32' ? [] : ['--require', STDIO_BLOCKING];
+}
+
 function runInProcess(row, ctx) {
   const startedAt = Date.now();
   const { st, result } = makeCollector(row, startedAt);
@@ -296,7 +307,7 @@ function runInProcess(row, ctx) {
     giveUp = setTimeout(finish, TERMINATE_WAIT_MS);
   };
   try {
-    child = spawn(process.execPath, [join(ctx.hooksDir, scriptName(row)), ...row.args.slice(1).map(String)], {
+    child = spawn(process.execPath, [...childNodeArgs(), join(ctx.hooksDir, scriptName(row)), ...row.args.slice(1).map(String)], {
       env: ctx.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     });
   } catch (e) {
