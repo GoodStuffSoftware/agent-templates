@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { makeFixture, runHook, decisionOf, readJsonl } from './helpers.mjs';
-import { waitLoopDeny, busyLoopFix } from '../hooks/lib/busy-loop.mjs';
+import { waitLoopDeny } from '../hooks/lib/busy-loop.mjs';
 import { loopDenyReason, LOOP_KINDS } from '../hooks/lib/loop-alternatives.mjs';
 import { isDesignedDeny } from '../hooks/lib/designed-denies.mjs';
 
@@ -132,7 +132,6 @@ const FINE_BASH = [
   'echo "until [ -f x ]; do :; done"',
   "echo 'while true; do tail f; done'",
   'git commit -m "wait until the file is there; loop done"',
-  'until curl -sf localhost:8080/health; do sleep 2; done', // pauses and names no file, CI or process: out of scope
   'tail -5 /work/job/out.log',
   'ls /work/job',
   'sleep 5; cat /work/job/out.log',
@@ -142,7 +141,6 @@ const FINE_PS = [
   'foreach ($f in Get-ChildItem C:\\work) { Get-Content $f.FullName -Tail 5 }',
   'Get-ChildItem C:\\work | ForEach-Object { Get-Content $_.FullName }',
   'for ($i = 0; $i -lt 3; $i++) { Get-Content C:\\work\\f$i.txt }',
-  'for ($i = 0; $i -lt 3; $i++) { Test-Path C:\\work\\f$i.txt; Start-Sleep 1 }',
   'while ($p) { Write-Host $p; $p = (Get-CimInstance Win32_Process -Filter "ProcessId=$p").ParentProcessId }',
   'while ($p -and $p -ne 0) { $proc = Get-Process -Id $p; $p = (Get-CimInstance Win32_Process -Filter "ProcessId=$p").ParentProcessId }',
   'while ($i -lt 5) { $i++ }',
@@ -165,11 +163,11 @@ for (const cmd of FINE_PS) {
   });
 }
 
-test('wait-loop deny: a chain walk is no poll, so the pause fix leaves it alone too (it used to insert a Start-Sleep)', () => {
+test('wait-loop deny: a chain walk is no poll, so it is never denied (the 0.36.4 pause fix used to add a Start-Sleep to it)', () => {
   const walk = 'while ($p) { Write-Host $p; $p = (Get-CimInstance Win32_Process -Filter "ProcessId=$p").ParentProcessId }';
-  assert.equal(busyLoopFix(walk, 'powershell'), null);
+  assert.equal(waitLoopDeny(walk, 'powershell'), null);
   const bashWalk = 'p=$$; while [ -n "$p" ]; do echo $p; p=$(ps -o ppid= -p $p); done';
-  assert.equal(busyLoopFix(bashWalk, 'bash'), null);
+  assert.equal(waitLoopDeny(bashWalk, 'bash'), null);
   // A real poll that assigns from outside state without reading its own value is still a poll.
   const poll = 'while ($st -ne "done") { $st = (gh run view 1 --json status).status }';
   assert.equal(waitLoopDeny(poll, 'powershell')?.kind, 'ci');
@@ -240,5 +238,92 @@ test('wait-loop deny hook: poll_guard_busy_loop=warn only notes, off and poll_gu
       assert.notEqual(decisionOf(w.json), 'deny', `${hook} warn`);
       assert.match(JSON.stringify(w.json), /Refused: (a shell loop|Monitor with a loop) that re-checks a lock or marker file/);
     }
+  } finally { fx.cleanup(); }
+});
+
+// ---- the operator's scope (0.36.6, second cut): no loop watching, whatever the loop checks -----------------------------
+// [kind, shell, command]. A loop that waits and re-checks is denied; a loop with a sleep and no named check is the generic kind.
+const SCOPE_DENY = [
+  // while / until that sleep, whatever they test
+  ['generic', 'bash', 'while true; do echo hi; sleep 5; done'],
+  ['generic', 'bash', 'i=0; while [ $i -lt 5 ]; do echo $i; sleep 1; i=$((i+1)); done'],
+  ['generic', 'bash', 'until [ "$x" = done ]; do x=$(compute); sleep 2; done'],
+  ['generic', 'bash', 'until curl -sf localhost:8080/health; do sleep 2; done'],
+  ['generic', 'bash', 'while true; do timeout 5 echo x; done'],
+  ['generic', 'powershell', 'while ($true) { Write-Host hi; Start-Sleep 5 }'],
+  ['generic', 'powershell', 'do { Start-Sleep 5 } until ($done)'],
+  ['generic', 'powershell', 'while ($i -lt 5) { $i++; Start-Sleep -Milliseconds 200 }'],
+  // busy loops with no sleep that re-check
+  ['generic', 'bash', 'until curl -sf localhost:8080/health; do :; done'],
+  ['generic', 'bash', 'while true; do curl -s localhost/x && break; done'],
+  ['file', 'bash', 'while [ ! -f /tmp/x ]; do :; done'],
+  ['generic', 'powershell', 'do { $r = Invoke-RestMethod http://localhost:8080/health } until ($r.ok)'],
+  ['file', 'powershell', 'while (-not (Test-Path C:\\x\\out.txt)) { }'],
+  // counted for loops that sleep and re-check, or re-check and break
+  ['file', 'bash', 'for i in $(seq 1 30); do [ -f /tmp/x ] && break; sleep 1; done'],
+  ['generic', 'bash', 'for i in {1..30}; do curl -sf localhost && break; sleep 2; done'],
+  ['output', 'bash', 'for ((i=0;i<30;i++)); do if [ -s out ]; then break; fi; sleep 1; done'],
+  ['generic', 'bash', 'for i in 1 2 3 4 5; do sleep 1; if [ "$x" = done ]; then break; fi; done'],
+  ['output', 'bash', 'for i in $(seq 1 100); do grep -q x f && break; done'],
+  ['output', 'bash', 'for i in $(seq 1 10); do tail -1 /work/job/out.log; sleep 2; done'],
+  ['file', 'bash', 'for ((;;)); do ls x; sleep 2; done'],
+  ['file', 'powershell', 'for ($i=0; $i -lt 30; $i++) { if (Test-Path x) { break }; Start-Sleep 1 }'],
+  ['file', 'powershell', 'for ($i = 0; $i -lt 3; $i++) { Test-Path C:\\work\\f$i.txt; Start-Sleep 1 }'],
+  ['file', 'powershell', 'foreach ($i in 1..30) { if (Test-Path x) { break }; Start-Sleep 1 }'],
+  ['generic', 'powershell', 'foreach ($i in 1..$n) { if ($ok) { break }; Start-Sleep 1 }'],
+  ['file', 'powershell', '1..30 | ForEach-Object { if (Test-Path x) { break }; Start-Sleep 1 }'],
+  ['file', 'powershell', 'for (;;) { Test-Path x; Start-Sleep 1 }'],
+  // a list of items that sleeps and breaks on a re-check
+  ['file', 'bash', 'for f in a b c; do [ -f $f ] && break; sleep 1; done'],
+];
+const SCOPE_PASS = [
+  // a for loop over a list of work items, even with a pacing sleep, that does not break on a re-check
+  ['bash', 'for f in a b c; do echo $f; sleep 1; done'],
+  ['bash', 'for f in *.txt; do cat $f; sleep 1; done'],
+  ['bash', 'for f in $(ls *.log); do wc -l $f; done'],
+  ['bash', 'for f in a b c; do grep -q x $f && break; done'],
+  ['bash', 'for i in $(seq 1 5); do echo $i; sleep 1; done'],
+  ['bash', 'for i in $(seq 1 5); do echo $i; done'],
+  ['bash', 'for i in 1 2 3; do cat f$i; done'],
+  ['powershell', 'foreach ($f in $files) { Write-Output $f; Start-Sleep 1 }'],
+  ['powershell', 'foreach ($f in Get-ChildItem *.log) { Get-Content $f; Start-Sleep 1 }'],
+  ['powershell', 'foreach ($i in 1..3) { Write-Output $i }'],
+  ['powershell', 'for ($i=0; $i -lt 3; $i++) { Write-Output $i }'],
+  ['powershell', '1..3 | ForEach-Object { $_ * 2 }'],
+  // streams, compute loops, the parent-chain walk
+  ['bash', 'while read -r l; do echo "$l"; sleep 1; done < list'],
+  ['bash', 'cat f | while IFS= read -r l; do echo $l; done'],
+  ['bash', 'i=0; while [ $i -lt 5 ]; do i=$((i+1)); done'],
+  ['bash', 'until [ -f "$dir/.git" ]; do dir=$(dirname "$dir"); done'],
+  ['bash', 'while [ $# -gt 0 ]; do shift; done'],
+  ['powershell', '$p = $PID; while ($p) { $p = (Get-CimInstance Win32_Process -Filter "ProcessId=$p").ParentProcessId }'],
+  ['powershell', 'while ($i -lt 10) { $i++ }'],
+];
+
+for (const [kind, shell, cmd] of SCOPE_DENY) {
+  test(`wait-loop deny (no loop watching): ${shell} ${kind}: ${cmd.slice(0, 70)}`, () => {
+    const r = waitLoopDeny(cmd, shell);
+    assert.ok(r, cmd);
+    assert.equal(r.kind, kind, cmd);
+  });
+}
+for (const [shell, cmd] of SCOPE_PASS) {
+  test(`wait-loop deny (no loop watching): ${shell} passes: ${cmd.slice(0, 70)}`, () => {
+    assert.equal(waitLoopDeny(cmd, shell), null, cmd);
+  });
+}
+
+test('wait-loop deny: the pause rewrite is gone, so a refused loop is never rewritten and a passing command is never changed', () => {
+  const fx = makeFixture();
+  try {
+    for (const [tool, command] of [['Bash', 'until curl -sf localhost:8080/health; do :; done'], ['PowerShell', 'while ($true) { Write-Host hi; Start-Sleep 5 }'], ['Bash', 'for i in $(seq 1 30); do [ -f /tmp/x ] && break; sleep 1; done']]) {
+      const r = runHook('hooks/bash-tail.mjs', payload(tool, { command }));
+      assert.equal(decisionOf(r.json), 'deny', command);
+      assert.equal(r.json.hookSpecificOutput.updatedInput, undefined, 'no rewrite');
+      assert.doesNotMatch(r.json.hookSpecificOutput.permissionDecisionReason, /pause was added|Run this instead/);
+    }
+    const ok = runHook('hooks/bash-tail.mjs', payload('Bash', { command: 'for f in a b c; do echo $f; sleep 1; done' }));
+    assert.notEqual(decisionOf(ok.json), 'deny');
+    assert.equal(ok.json?.hookSpecificOutput?.updatedInput, undefined);
   } finally { fx.cleanup(); }
 });
