@@ -14,6 +14,8 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 - **An aged request's cpu need is capped when judging what a job leaves it,** and the cpu that a still-starting job has promised counts as freed when that job releases, so the test no longer fails on a request that declares more cpu than the machine will ever show busy.
 - **`vitest-full` declares 8 box units, not 12.** No measured full test run used more than 8.2 cores, and a request of 12 of 16 could not start while any 5 units were held.
 - **A polling loop with no pause gets one.** An `until`, `while true` or PowerShell `while` loop that re-runs its check with no sleep started a process dozens of times a second and loaded the whole PC; the hook now adds a 2 second pause (5 seconds when the loop reads a background task's output file, with a note to wait for the completion notice). `poll_guard_busy_loop: warn` or `off`, or `poll_guard: false`, changes that.
+- **The cpu-busy figure is steady.** Admission and `status` read a moving average of the cpu samples (half-life 10 s) instead of one 300 ms sample, so holds and `why` lines no longer flap by several cores. `cpu.busyHalfLifeS: 0` brings back raw samples.
+- **Interrupt time is no longer counted twice on Windows,** which had overstated busy cores slightly. `status` also says what "outside load" is: busy cores that held units do not explain.
 - **Fixed: the ledger failing open on EPERM.** TODO(0.36.4 release): placeholder, replace with the landed fix or remove if it does not land.
 
 ## 0.36.3 — 2026-12-09
