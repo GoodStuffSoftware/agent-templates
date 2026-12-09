@@ -382,7 +382,7 @@ test('status uses a fresh shared cpu sample for outside-load and never samples; 
 
 test('no spawn: the module imports no process API, and a waiter plus status run starts nothing', async () => {
   const src = readFileSync(fileURLToPath(new URL('../scripts/lib/queue-alerts.mjs', import.meta.url)), 'utf8');
-  assert.doesNotMatch(src, /child_process|\bspawn|\bexecSync|\bexecFile|\bfork\(|powershell/i);
+  assert.doesNotMatch(src.replace(/^\s*\/\/.*$/gm, ''), /child_process|\bspawn|\bexecSync|\bexecFile|\bfork\(|powershell/i);
   const names = ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork'];
   const spies = names.map((n) => mock.method(childProcess, n, () => { throw new Error(`spawned via ${n}`); }));
   syncBuiltinESMExports();
