@@ -1,0 +1,546 @@
+// win-proc.mjs: the native process sampler for the resource queue (Windows).
+//
+// What it replaces: a hidden `powershell.exe Get-CimInstance Win32_Process` per sample (0.4 to 1 s of cpu each),
+// `netstat -ano` for listening ports and, for the sampler tick, nothing else. One small C# helper (ac-proc)
+// reads the same data from one NtQuerySystemInformation(SystemProcessInformation) call, the way psutil and
+// Process Explorer do: no per-process handle for cpu, time, memory or I/O, no elevation, about 10 to 20 ms.
+//
+// The helper is compiled once, with the csc.exe that ships with Windows (.NET Framework 4.x, no SDK, no
+// Add-Type, no PowerShell host), into <state dir>/cache/ac-proc-<hash of the source>.exe. Everything here
+// spawns with windowsHide: true. Every failure (no csc, AppLocker or WDAC, Defender quarantine, a crash, a
+// timeout) returns null, and the callers fall back to the PowerShell and netstat paths they had before. A
+// failed compile or a helper that keeps failing is remembered for the process lifetime: no retry per tick.
+//
+// Shapes. Helper rows are {p, pp, n, e, c, w, k, s, io}: pid, parent pid, image name, exe path, command line,
+// working set bytes, kernel+user time in 100 ns units, creation time in epoch ms, I/O bytes. parseRows() turns
+// them into the reaper's table shape; toProcessTable() into the sampler's.
+//
+// CLI: `node win-proc.mjs --selftest` measures the helper against the old PowerShell path (read-only).
+
+import { createHash } from 'node:crypto';
+import {
+  closeSync, existsSync, mkdirSync, openSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { spawn as nodeSpawn, spawnSync } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { isMain } from './is-main.mjs';
+
+// C# 5 only: the csc.exe that ships with Windows is the .NET Framework 4 compiler (no ?., no $"", no =>).
+export const AC_PROC_SOURCE = String.raw`using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+static class AcProc
+{
+    [DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int cls, IntPtr buf, int len, out int ret);
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int cls, IntPtr buf, int len, out int ret);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool QueryFullProcessImageNameW(IntPtr h, int flags, StringBuilder sb, ref int size);
+    [DllImport("iphlpapi.dll", SetLastError = true)]
+    static extern int GetExtendedTcpTable(IntPtr table, ref int size, bool sort, int af, int cls, int reserved);
+
+    const int PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    const long EPOCH_DIFF_MS = 11644473600000L;
+
+    static void Esc(StringBuilder sb, string s)
+    {
+        sb.Append('"');
+        if (s != null)
+        {
+            foreach (char c in s)
+            {
+                if (c == '"') sb.Append("\\\"");
+                else if (c == '\\') sb.Append("\\\\");
+                else if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("x4"));
+                else sb.Append(c);
+            }
+        }
+        sb.Append('"');
+    }
+
+    static string CommandLine(IntPtr h)
+    {
+        int size = 4096;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            IntPtr buf = Marshal.AllocHGlobal(size);
+            try
+            {
+                int ret;
+                int st = NtQueryInformationProcess(h, 60, buf, size, out ret);
+                if (st == 0)
+                {
+                    int bytes = Marshal.ReadInt16(buf, 0) & 0xFFFF;
+                    IntPtr p = Marshal.ReadIntPtr(buf, IntPtr.Size == 8 ? 8 : 4);
+                    if (bytes == 0 || p == IntPtr.Zero) return "";
+                    return Marshal.PtrToStringUni(p, bytes / 2);
+                }
+                if (ret > size) { size = ret + 64; continue; }
+                return "";
+            }
+            finally { Marshal.FreeHGlobal(buf); }
+        }
+        return "";
+    }
+
+    static string ExePath(IntPtr h)
+    {
+        StringBuilder sb = new StringBuilder(1024);
+        int size = sb.Capacity;
+        return QueryFullProcessImageNameW(h, 0, sb, ref size) ? sb.ToString() : "";
+    }
+
+    // A process's command line and exe path never change, so a serve helper reads them once per (pid, creation time).
+    static System.Collections.Generic.Dictionary<string, string[]> cache = new System.Collections.Generic.Dictionary<string, string[]>();
+
+    static string Snap()
+    {
+        System.Collections.Generic.Dictionary<string, string[]> keep = new System.Collections.Generic.Dictionary<string, string[]>();
+        int size = 1 << 20;
+        IntPtr buf = IntPtr.Zero;
+        try
+        {
+            for (int attempt = 0; attempt < 8; attempt++)
+            {
+                buf = Marshal.AllocHGlobal(size);
+                int ret;
+                int st = NtQuerySystemInformation(5, buf, size, out ret);
+                if (st == 0) break;
+                Marshal.FreeHGlobal(buf); buf = IntPtr.Zero;
+                if (st == unchecked((int)0xC0000004)) size = Math.Max(size * 2, ret + (1 << 16));
+                else throw new InvalidOperationException("NtQuerySystemInformation " + st.ToString("x"));
+            }
+            if (buf == IntPtr.Zero) throw new InvalidOperationException("process list kept growing");
+            StringBuilder sb = new StringBuilder(1 << 16);
+            sb.Append('[');
+            int off = 0;
+            bool first = true;
+            while (true)
+            {
+                int next = Marshal.ReadInt32(buf, off);
+                long create = Marshal.ReadInt64(buf, off + 32);
+                long user = Marshal.ReadInt64(buf, off + 40);
+                long kernel = Marshal.ReadInt64(buf, off + 48);
+                int nameLen = Marshal.ReadInt16(buf, off + 56) & 0xFFFF;
+                IntPtr namePtr = Marshal.ReadIntPtr(buf, off + 64);
+                long pid = Marshal.ReadIntPtr(buf, off + 80).ToInt64();
+                long ppid = Marshal.ReadIntPtr(buf, off + 88).ToInt64();
+                long ws = Marshal.ReadIntPtr(buf, off + 144).ToInt64();
+                long io = Marshal.ReadInt64(buf, off + 232) + Marshal.ReadInt64(buf, off + 240) + Marshal.ReadInt64(buf, off + 248);
+                string name = pid == 0 ? "System Idle Process" : (namePtr == IntPtr.Zero || nameLen == 0 ? "" : Marshal.PtrToStringUni(namePtr, nameLen / 2));
+                string cmd = "", exe = "";
+                if (pid > 4)
+                {
+                    string key = pid.ToString() + ":" + create.ToString();
+                    string[] hit;
+                    if (cache.TryGetValue(key, out hit)) { cmd = hit[0]; exe = hit[1]; }
+                    else
+                    {
+                        IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (int)pid);
+                        if (h != IntPtr.Zero)
+                        {
+                            try { cmd = CommandLine(h); exe = ExePath(h); } catch (Exception) { }
+                            CloseHandle(h);
+                        }
+                        hit = new string[] { cmd, exe };
+                    }
+                    keep[key] = hit;
+                }
+                if (!first) sb.Append(',');
+                first = false;
+                sb.Append("{\"p\":").Append(pid).Append(",\"pp\":").Append(ppid).Append(",\"n\":");
+                Esc(sb, name);
+                sb.Append(",\"e\":"); Esc(sb, exe);
+                sb.Append(",\"c\":"); Esc(sb, cmd);
+                sb.Append(",\"w\":").Append(ws).Append(",\"k\":").Append(user + kernel);
+                sb.Append(",\"s\":").Append(create > 0 ? (create / 10000 - EPOCH_DIFF_MS).ToString() : "null");
+                sb.Append(",\"io\":").Append(io).Append('}');
+                if (next == 0) break;
+                off += next;
+            }
+            sb.Append(']');
+            cache = keep;
+            return sb.ToString();
+        }
+        finally { if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf); }
+    }
+
+    static int Port(int raw) { return ((raw & 0xFF) << 8) | ((raw >> 8) & 0xFF); }
+
+    static void Listeners(StringBuilder sb, int af, ref bool first)
+    {
+        int size = 0;
+        GetExtendedTcpTable(IntPtr.Zero, ref size, false, af, 3, 0);
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            IntPtr buf = Marshal.AllocHGlobal(size + 4096);
+            try
+            {
+                int sz = size + 4096;
+                int rc = GetExtendedTcpTable(buf, ref sz, false, af, 3, 0);
+                if (rc == 122) { size = sz; continue; }
+                if (rc != 0) return;
+                int n = Marshal.ReadInt32(buf, 0);
+                int rowLen = af == 2 ? 24 : 56;
+                for (int i = 0; i < n; i++)
+                {
+                    int o = 4 + i * rowLen;
+                    int port, pid;
+                    if (af == 2) { port = Port(Marshal.ReadInt32(buf, o + 8)); pid = Marshal.ReadInt32(buf, o + 20); }
+                    else { port = Port(Marshal.ReadInt32(buf, o + 20)); pid = Marshal.ReadInt32(buf, o + 52); }
+                    if (!first) sb.Append(',');
+                    first = false;
+                    sb.Append("{\"port\":").Append(port).Append(",\"pid\":").Append(pid).Append('}');
+                }
+                return;
+            }
+            finally { Marshal.FreeHGlobal(buf); }
+        }
+    }
+
+    static string Ports()
+    {
+        StringBuilder sb = new StringBuilder();
+        sb.Append('[');
+        bool first = true;
+        Listeners(sb, 2, ref first);
+        Listeners(sb, 23, ref first);
+        sb.Append(']');
+        return sb.ToString();
+    }
+
+    static string Self()
+    {
+        double ms = Process.GetCurrentProcess().TotalProcessorTime.TotalMilliseconds;
+        return "{\"cpuMs\":" + ms.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + "}";
+    }
+
+    static string Handle(string cmd)
+    {
+        if (cmd == "snap") return Snap();
+        if (cmd == "ports") return Ports();
+        if (cmd == "self") return Self();
+        throw new InvalidOperationException("unknown request");
+    }
+
+    static int Main(string[] args)
+    {
+        Stream stdout = Console.OpenStandardOutput();
+        UTF8Encoding utf8 = new UTF8Encoding(false);
+        try
+        {
+            string mode = args.Length > 0 ? args[0] : "";
+            if (mode == "serve")
+            {
+                string line;
+                while ((line = Console.In.ReadLine()) != null)
+                {
+                    line = line.Trim();
+                    if (line.Length == 0) continue;
+                    string reply;
+                    try { reply = Handle(line); } catch (Exception e) { reply = "{\"error\":\"" + e.Message.Replace("\\", "/").Replace("\"", "'") + "\"}"; }
+                    byte[] b = utf8.GetBytes(reply + "\n");
+                    stdout.Write(b, 0, b.Length);
+                    stdout.Flush();
+                }
+                return 0;
+            }
+            byte[] bytes = utf8.GetBytes(Handle(mode));
+            stdout.Write(bytes, 0, bytes.Length);
+            stdout.Flush();
+            return 0;
+        }
+        catch (Exception e)
+        {
+            Console.Error.WriteLine(e.Message);
+            return 1;
+        }
+    }
+}
+`;
+
+const CSC_REL = ['Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'];
+const LOCK_STALE_MS = 120_000;
+const COMPILE_TIMEOUT_MS = 60_000;
+const ONESHOT_TIMEOUT_MS = 10_000;
+const REQUEST_TIMEOUT_MS = 5_000;
+const MAX_FAILS = 3;
+
+export const sourceHash = (src = AC_PROC_SOURCE) => createHash('sha256').update(src).digest('hex').slice(0, 12);
+
+function stateDir(env) {
+  if (env.AGENT_COMPANION_STATE_DIR) return env.AGENT_COMPANION_STATE_DIR;
+  const base = env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || env.USERPROFILE || env.HOME || '.', '.claude');
+  return join(base, 'agent-companion');
+}
+
+/** Where the compiled helper lives: <state dir>/cache/ac-proc-<hash>.exe (outside the plugin dir: reinstalls and session sync do not hold it). */
+export function helperPath(env = process.env, src = AC_PROC_SOURCE) {
+  return join(stateDir(env), 'cache', `ac-proc-${sourceHash(src)}.exe`);
+}
+
+/** The csc.exe that ships with Windows, or null. */
+export function findCsc(env = process.env, exists = existsSync) {
+  const win = env.WINDIR || env.SystemRoot || 'C:\\Windows';
+  const p = join(win, ...CSC_REL);
+  return exists(p) ? p : null;
+}
+
+// Per process: compile attempts that failed (never retried), and helpers that have failed too often.
+const failedCompile = new Set();
+const failCount = new Map();
+/** Test seam: forget remembered failures. */
+export function resetHelperState() { failedCompile.clear(); failCount.clear(); }
+
+function noteFail(exe) { failCount.set(exe, (failCount.get(exe) ?? 0) + 1); }
+function noteOk(exe) { failCount.delete(exe); }
+function broken(exe) { return (failCount.get(exe) ?? 0) >= MAX_FAILS; }
+
+function tidyOld(dir, keep) {
+  try {
+    for (const n of readdirSync(dir)) {
+      if (!/^ac-proc-[0-9a-f]{12}\.(exe|cs)$/.test(n) || n.startsWith(keep)) continue;
+      const f = join(dir, n);
+      try { if (Date.now() - statSync(f).mtimeMs > 7 * 86_400_000) unlinkSync(f); } catch { /* in use or gone */ }
+    }
+  } catch { /* best effort */ }
+}
+
+/**
+ * The path of a ready helper, compiling it first when needed, or null (then the caller falls back). Compiles at
+ * most once per source hash: an O_EXCL lock file keeps concurrent wrappers from compiling together, and the
+ * loser gets null for this call. `spawn` is a seam (spawnSync shape).
+ */
+export function ensureHelper({
+  env = process.env, spawn = spawnSync, platform = process.platform, src = AC_PROC_SOURCE, exists = existsSync,
+} = {}) {
+  if (platform !== 'win32') return null;
+  const exe = helperPath(env, src);
+  if (broken(exe) || failedCompile.has(exe)) return null;
+  if (exists(exe)) return exe;
+  const csc = findCsc(env, exists);
+  if (!csc) { failedCompile.add(exe); return null; }
+  const dir = join(exe, '..');
+  const lock = `${exe}.lock`;
+  let fd = null;
+  try {
+    mkdirSync(dir, { recursive: true });
+    try { fd = openSync(lock, 'wx'); } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      let stale = false;
+      try { stale = Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS; } catch { /* gone */ }
+      if (!stale) return null; // someone else is compiling: fall back for this call
+      try { unlinkSync(lock); fd = openSync(lock, 'wx'); } catch { return null; }
+    }
+    if (exists(exe)) return exe; // the other compile finished between our checks
+    const base = exe.slice(0, -4);
+    const cs = `${base}.${process.pid}.cs`;
+    const tmp = `${base}.${process.pid}.tmp.exe`;
+    writeFileSync(cs, src, 'utf8');
+    const r = spawn(csc, ['/nologo', '/optimize+', '/platform:x64', '/target:exe', `/out:${tmp}`, cs], {
+      encoding: 'utf8', windowsHide: true, timeout: COMPILE_TIMEOUT_MS,
+    });
+    try { unlinkSync(cs); } catch { /* best effort */ }
+    if (r.status !== 0 || !exists(tmp)) {
+      try { unlinkSync(tmp); } catch { /* none */ }
+      failedCompile.add(exe);
+      return null;
+    }
+    renameSync(tmp, exe);
+    tidyOld(dir, `ac-proc-${sourceHash(src)}`);
+    return exe;
+  } catch {
+    failedCompile.add(exe);
+    return null;
+  } finally {
+    if (fd !== null) { try { closeSync(fd); } catch { /* ignore */ } try { unlinkSync(lock); } catch { /* ignore */ } }
+  }
+}
+
+// ---------------------------------------------------------------- row shapes
+
+/** Helper snap JSON (array of {p, pp, n, e, c, w, k, s, io}) -> reaper rows {pid, ppid, name, exe, cmd, creationTime, memMb, cpuMs, ioBytes}. */
+export function parseRows(input) {
+  const arr = typeof input === 'string' ? JSON.parse(input) : input;
+  if (!Array.isArray(arr)) throw new Error('not an array');
+  return arr.map((x) => {
+    const row = {
+      pid: x.p, ppid: x.pp, name: String(x.n ?? ''), exe: x.e ? String(x.e) : '', cmd: String(x.c ?? ''),
+      creationTime: x.s == null ? null : Number(x.s), memMb: x.w == null ? null : Math.round(Number(x.w) / 1048576),
+    };
+    if (x.k != null && Number.isFinite(Number(x.k))) row.cpuMs = Math.round(Number(x.k) / 10000);
+    if (x.io != null && Number.isFinite(Number(x.io))) row.ioBytes = Number(x.io);
+    return row;
+  });
+}
+
+/** Reaper rows -> the sampler's table shape {pid, ppid, name, cmd, cpuMs, startedAt}. */
+export const toProcessTable = (rows) => rows.map((r) => ({
+  pid: r.pid, ppid: r.ppid, name: r.name, cmd: r.cmd, cpuMs: r.cpuMs ?? 0, startedAt: r.creationTime ?? null,
+}));
+/** Reaper rows are the native rows themselves (kept as a function so the two shapes read the same at call sites). */
+export const toReaperTable = (rows) => rows;
+
+// ---------------------------------------------------------------- one-shot (every other caller)
+
+function oneShot(kind, { env = process.env, spawn = spawnSync, platform = process.platform, src } = {}) {
+  const exe = ensureHelper({ env, spawn, platform, ...(src ? { src } : {}) });
+  if (!exe) return null;
+  try {
+    const r = spawn(exe, [kind], { encoding: 'utf8', windowsHide: true, timeout: ONESHOT_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 });
+    if (r.status !== 0 || !r.stdout) { noteFail(exe); return null; }
+    const out = JSON.parse(r.stdout);
+    noteOk(exe);
+    return out;
+  } catch { noteFail(exe); return null; }
+}
+
+/** One native snapshot as reaper rows, or null (fall back). No persistent child: for status, strays and the reaper's default table. */
+export function snapOnce(opts = {}) {
+  const rows = oneShot('snap', opts);
+  if (!rows) return null;
+  try { return parseRows(rows); } catch { return null; }
+}
+
+/** Listening TCP ports as [{port, pid}] (IPv4 and IPv6), or null (fall back to netstat). */
+export function portsOnce(opts = {}) {
+  const out = oneShot('ports', opts);
+  return Array.isArray(out) ? out : null;
+}
+
+// ---------------------------------------------------------------- persistent helper (the wrapper)
+
+/**
+ * Start `ac-proc serve`: one child per wrapper, line protocol (request line in, one JSON line out, FIFO).
+ * It exits when stdin closes, so it dies with the wrapper. Returns {snap(), ports(), self(), close(), pid} or
+ * null when there is no helper. Each request resolves to its parsed value, or null on a timeout or error
+ * (and after MAX_FAILS in a row the helper reports itself dead and callers fall back). `spawn` is a seam.
+ */
+export function startHelper({ env = process.env, spawn = nodeSpawn, ensure = ensureHelper, ensureOpts = {} } = {}) {
+  const exe = ensure({ env, ...ensureOpts });
+  if (!exe) return null;
+  let child;
+  try {
+    child = spawn(exe, ['serve'], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  } catch { noteFail(exe); return null; }
+  if (!child?.stdin || !child?.stdout) return null;
+  const waiting = []; // {resolve, timer}
+  let dead = false;
+  const failAll = () => { for (const w of waiting.splice(0)) { clearTimeout(w.timer); w.resolve(null); } };
+  const die = () => { if (dead) return; dead = true; noteFail(exe); failAll(); try { child.kill(); } catch { /* gone */ } };
+  const rl = createInterface({ input: child.stdout });
+  rl.on('line', (line) => {
+    const w = waiting.shift();
+    if (!w) return;
+    clearTimeout(w.timer);
+    try {
+      const v = JSON.parse(line);
+      if (v && v.error) { noteFail(exe); w.resolve(null); } else { noteOk(exe); w.resolve(v); }
+    } catch { noteFail(exe); w.resolve(null); }
+  });
+  child.on?.('error', () => { dead = true; failAll(); });
+  child.on?.('exit', () => { dead = true; failAll(); });
+  child.stdin.on?.('error', () => { dead = true; failAll(); });
+  const request = (kind) => new Promise((resolve) => {
+    if (dead || broken(exe)) { resolve(null); return; }
+    const w = { resolve, timer: null };
+    w.timer = setTimeout(() => { const i = waiting.indexOf(w); if (i >= 0) waiting.splice(i, 1); resolve(null); die(); }, REQUEST_TIMEOUT_MS);
+    waiting.push(w);
+    try { child.stdin.write(`${kind}\n`); } catch { dead = true; failAll(); }
+  });
+  child.unref?.(); child.stdout.unref?.(); child.stdin.unref?.();
+  return {
+    pid: child.pid,
+    get dead() { return dead || broken(exe); },
+    snap: async () => { const v = await request('snap'); try { return v ? parseRows(v) : null; } catch { noteFail(exe); return null; } },
+    ports: async () => { const v = await request('ports'); return Array.isArray(v) ? v : null; },
+    self: async () => request('self'),
+    close() { dead = true; failAll(); try { child.stdin.end(); } catch { /* gone */ } try { rl.close(); } catch { /* closed */ } try { child.kill(); } catch { /* gone */ } },
+  };
+}
+
+/**
+ * One native snapshot per tick, shared by every consumer of a wrapper (the idle probe, the lease's track() and
+ * the port check). refresh() takes a new snapshot unless the last one is younger than ttlMs; concurrent calls
+ * share one request. rows() / table() / reaperTable() read the cache and return null once it is stale, so a
+ * consumer never reads old data as new (it then falls back). `snaps` counts the snapshots taken.
+ */
+export function sharedSnapshot(helper, { ttlMs = 5000, now = Date.now, ports = false } = {}) {
+  let rows = null; let at = 0; let listen = null; let inflight = null; let snaps = 0; let mapped = null;
+  const fresh = () => rows !== null && now() - at <= ttlMs;
+  const take = async () => {
+    try {
+      const r = helper ? await helper.snap() : null;
+      if (!Array.isArray(r)) return false;
+      rows = r; at = now(); snaps += 1; mapped = null;
+      listen = ports ? await helper.ports() : null;
+      return true;
+    } catch { return false; } finally { inflight = null; }
+  };
+  return {
+    refresh() { if (fresh()) return Promise.resolve(true); inflight ??= take(); return inflight; },
+    rows: () => (fresh() ? rows : null),
+    reaperTable: () => (fresh() ? toReaperTable(rows) : null),
+    table: () => { if (!fresh()) return null; mapped ??= toProcessTable(rows); return mapped; },
+    ports: () => (fresh() ? listen : null),
+    get snaps() { return snaps; },
+  };
+}
+
+// ---------------------------------------------------------------- selftest (read-only)
+
+const median = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[s.length >> 1] : null; };
+
+async function selftest() {
+  if (process.platform !== 'win32') { console.log('selftest: Windows only'); return 0; }
+  const t0 = Date.now();
+  const exe = ensureHelper({});
+  if (!exe) { console.log('selftest: helper unavailable (no csc, blocked, or compile failed); the queue uses its PowerShell fallback'); return 1; }
+  console.log(`helper: ${exe} (ready in ${Date.now() - t0} ms)`);
+  const h = startHelper({});
+  if (!h) { console.log('selftest: could not start the helper'); return 1; }
+  const deltas = []; const wall = []; let rows = null;
+  for (let i = 0; i < 20; i += 1) {
+    const a = await h.self(); const w0 = Date.now();
+    rows = await h.snap();
+    const b = await h.self();
+    if (!a || !b || !rows) { console.log('selftest: a request failed'); h.close(); return 1; }
+    wall.push(Date.now() - w0); deltas.push(b.cpuMs - a.cpuMs);
+  }
+  const ports = await h.ports();
+  h.close();
+  console.log(`native snap x20: median helper cpu ${median(deltas)} ms, median wall ${median(wall)} ms, ${rows.length} rows, ${ports?.length ?? 'no'} listeners`);
+  const ps = '$ErrorActionPreference="Stop";Get-CimInstance Win32_Process | ForEach-Object { '
+    + '[pscustomobject]@{p=$_.ProcessId;pp=$_.ParentProcessId;n=$_.Name;c=$_.CommandLine;'
+    + 'k=[int64]$_.KernelModeTime+[int64]$_.UserModeTime;s=$_.CreationDate} } | ConvertTo-Json -Compress;'
+    + '[Console]::Error.WriteLine([Diagnostics.Process]::GetCurrentProcess().TotalProcessorTime.TotalMilliseconds)';
+  const cim = []; let cimRows = null;
+  for (let i = 0; i < 5; i += 1) {
+    const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8', windowsHide: true, timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
+    if (r.status !== 0) continue;
+    cim.push(Number(String(r.stderr).trim().split(/\r?\n/).pop()));
+    try { cimRows = [].concat(JSON.parse(r.stdout)); } catch { /* keep the previous */ }
+  }
+  console.log(`CIM x${cim.length}: median powershell.exe cpu ${median(cim) === null ? 'n/a' : Math.round(median(cim))} ms (its own process only; WmiPrvSE cpu is on top)`);
+  if (cimRows) {
+    // Churn: the table moves while CIM runs, so compare with native snaps taken just before and just after it.
+    const h2 = startHelper({}); const after = h2 ? await h2.snap() : null; h2?.close();
+    const a = new Set([...rows, ...(after ?? [])].map((r) => r.pid)); const b = new Set(cimRows.map((r) => r.p));
+    let diff = 0; for (const p of b) if (!a.has(p)) diff += 1;
+    const pct = (diff / Math.max(1, b.size)) * 100;
+    console.log(`pid sets: ${b.size} CIM pids, ${diff} absent from the native before/after union (${pct.toFixed(1)}%, ${pct < 5 ? 'ok' : 'TOO MANY'})`);
+  }
+  const me = rows.find((r) => r.pid === process.pid);
+  const file = fileURLToPath(import.meta.url);
+  const okCmd = Boolean(me && me.cmd.includes('--selftest') && me.cmd.toLowerCase().includes('win-proc'));
+  console.log(`own command line read: ${okCmd ? 'ok' : 'MISMATCH'} (${me?.cmd?.slice(0, 120) ?? 'row missing'}; ${file})`);
+  return 0;
+}
+
+if (isMain(import.meta.url) && process.argv.includes('--selftest')) selftest().then((c) => process.exit(c));
