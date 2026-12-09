@@ -343,3 +343,35 @@ test('status shows why the sampler fell back: the named reason reaches the use s
   } finally { w.done(); }
   resetHelperState();
 });
+
+// ---------------------------------------------------------------- measured RAM: job members count
+
+test('track(): measured RAM includes job members the parent walk cannot reach; the reap tree still follows cpu.jobReap', async () => {
+  const run = async ({ pids, jobReap }) => {
+    const w = world();
+    try {
+      const rt = fakeProcs();
+      const a = await w.acq({
+        box: 4, label: 'job ram', cls: 'tests', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: { table: rt.table, kill: () => ({ ok: true }) },
+        jobCpu: () => (pids ? { pids, cpuMs: null } : null), jobReap,
+      });
+      a.track();
+      for (let i = 0; i < 4; i += 1) { w.t += 25_000; rt.cpuMs += 25_000; a.track(); }
+      const use = readUse(w.dir, a.id);
+      const treePids = (readTree(w.dir, a.id)?.procs ?? []).map((p) => p.pid);
+      a.release();
+      return { ramMb: use.ramMb, treePids };
+    } finally { w.done(); }
+  };
+  // 100 MB per fake row. The recorded tree holds the wrapper's descendants (the child), not the wrapper itself.
+  const off = await run({ pids: [CHILD, DETACHED], jobReap: false });
+  assert.equal(off.ramMb, 200, 'RAM counts the detached member');
+  assert.equal(off.treePids.includes(DETACHED), false, 'the reap tree is unchanged with jobReap off');
+  const on = await run({ pids: [CHILD, DETACHED], jobReap: true });
+  assert.equal(on.ramMb, 200, 'the member is counted once, not doubled, when it is also in the reap tree');
+  assert.equal(on.treePids.includes(DETACHED), true);
+  const noList = await run({ pids: null, jobReap: false });
+  assert.equal(noList.ramMb, 100, 'no pid list: the recorded tree alone (the old behaviour)');
+  const wrapperOnly = await run({ pids: [WRAPPER, CHILD], jobReap: false });
+  assert.equal(wrapperOnly.ramMb, 100, 'the wrapper is never added from the job list');
+});
