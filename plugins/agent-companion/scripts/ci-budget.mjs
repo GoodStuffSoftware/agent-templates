@@ -310,7 +310,7 @@ const CTX_KEYS = [
   'dir', 'budget', 'heavyCost', 'heavyMax', 'express', 'maxFull', 'pollMs', 'staleMs',
   'heartbeatMs', 'announceMs', 'sampleMs', 'off', 'legacyDir', 'foreignDirs', 'legacyUnits', 'heavyMaxWaitMs',
   'queueMaxWaitMs', 'expressMaxWaitMs', 'reserve', 'loadPct', 'sliceFactor', 'rules', 'session', 'project', 'freemem', 'totalmem', 'delay',
-  'reap', 'reapSeams', 'live', 'liveCfg', 'stuck', 'mirrorDir',
+  'reap', 'reapSeams', 'live', 'liveCfg', 'stuck', 'mirrorDir', 'jobCpu', 'sampleNote', 'jobReap',
 ];
 
 // ---------------------------------------------------------------- live capacity (scripts/lib/live-capacity.mjs)
@@ -1442,9 +1442,24 @@ function createLease(ctx, {
         if (!Array.isArray(table)) return null;
         const costMs = Date.now() - t0;
         const tree = recordTree(table, ctx.pid, { prev: readTree(ctx.dir, id), now: ctx.now(), costMs });
+        // Job Object (leg B), supplied by the wrapper: the lease's cpu total, and the live members. A job whose
+        // members escaped the parent walk (a detached daemon) joins the recorded tree only when cpu.jobReap is on,
+        // so the reaper can stop it at lease end; otherwise the recorded tree is what it always was.
+        let jc = null;
+        try { jc = typeof ctx.jobCpu === 'function' ? ctx.jobCpu() : null; } catch { jc = null; }
+        if (tree && ctx.jobReap === true && Array.isArray(jc?.pids)) {
+          const have = new Set(tree.procs.map((p) => p.pid));
+          for (const r of table) {
+            if (!jc.pids.includes(r.pid) || have.has(r.pid) || r.pid === ctx.pid || r.creationTime == null) continue;
+            tree.procs.push({ pid: r.pid, creationTime: r.creationTime, image: r.name, parentPid: r.ppid });
+          }
+        }
         if (tree) writeTree(ctx.dir, id, tree);
         if (tree && liveOn(ctx)) {
-          const u = tracker.add(tree, table, ctx.now(), rec.units + rec.heavy * ctx.heavyCost);
+          let note = null;
+          try { note = typeof ctx.sampleNote === 'function' ? ctx.sampleNote() : null; } catch { note = null; }
+          const u = tracker.add(tree, table, ctx.now(), rec.units + rec.heavy * ctx.heavyCost,
+            { totalCpuMs: Number.isFinite(jc?.cpuMs) ? jc.cpuMs : null, note });
           if (u) writeUse(ctx.dir, id, u);
         }
         if (tree) {
@@ -2474,7 +2489,7 @@ function holderOut(ctx, l, units, stale, now) {
     units, ramMb: l.ramMb || 0, startedAt: num(l.startedAt) || null, heartbeatAt: hb || null,
     // Live capacity: declared size, what it is charged now, and what its tree measured (null: not tracked or no sample yet).
     declared: declaredOf(ctx, l), charged: charge(ctx, l),
-    measured: l.measure ? { cpu: l.measure.cpu, ramMb: l.measure.ramMb, n: l.measure.n, ageMs: l.measure.ageMs, warm: l.measure.warm, fresh: l.measure.fresh } : null,
+    measured: l.measure ? { cpu: l.measure.cpu, ramMb: l.measure.ramMb, n: l.measure.n, ageMs: l.measure.ageMs, warm: l.measure.warm, fresh: l.measure.fresh, ...(l.measure.src ? { src: l.measure.src } : {}) } : null,
     expected: l.expCpu != null ? { cpu: l.expCpu, ramMb: l.expRamMb || 0 } : null,
     ageMs: Math.max(0, now - num(l.startedAt)), heartbeatAgeMs: Math.max(0, now - hb),
     lastActivityAt: l.act ? l.act.activeAt : null, idleMs: l.act ? Math.max(0, now - l.act.activeAt) : null,
@@ -2657,7 +2672,7 @@ export function formatResourceStatus(st) {
         h.stuck || h.overTime || h.idleFlag || h.hbStale
           ? `[flagged live holder: ${h.stuck?.policy === 'release' ? 'released at the next sweep (stuck), or when it exits' : `released by the sweep at ${h.ceilingMs ? `${dur(h.ceilingMs)} held` : 'no ceiling (never)'}, or when it exits`}; release by hand: ${h.releaseCommand}]` : ''].filter(Boolean).join(' ');
       const liveTxt = h.measured || (h.charged != null && h.charged !== h.declared)
-        ? `  declared ${h.declared} / charged ${h.charged}${h.measured ? ` / measured ${h.measured.cpu} cpu ${h.measured.ramMb} MB${h.measured.warm && h.measured.fresh ? '' : ' (warming up or stale: charged as declared)'}` : ' (expected from history)'}` : '';
+        ? `  declared ${h.declared} / charged ${h.charged}${h.measured ? ` / measured ${h.measured.cpu} cpu ${h.measured.ramMb} MB${h.measured.warm && h.measured.fresh ? '' : ' (warming up or stale: charged as declared)'}${h.measured.src ? ` [${h.measured.src}]` : ''}` : ' (expected from history)'}` : '';
       lines.push(`  ${h.kind.padEnd(8)} pid ${String(h.pid).padEnd(7)} ${h.units}u${liveTxt}  age ${dur(h.ageMs)}  heartbeat ${h.heartbeatAgeMs === null ? 'n/a' : `${dur(h.heartbeatAgeMs)} ago`}`
         + `${h.idleMs !== null ? `  idle ${dur(h.idleMs)}` : ''}  ${h.project || ''} ${h.worktree}${h.label ? `  [${h.label}]` : ''}${h.session ? `  session ${h.session.slice(0, 8)}` : ''}${flags ? `  ${flags}` : ''}`);
     }

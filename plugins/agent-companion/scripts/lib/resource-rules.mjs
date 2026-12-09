@@ -14,7 +14,7 @@ import { join, dirname, win32 } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { snapOnce, portsOnce, toProcessTable } from './win-proc.mjs';
+import { snapOnce, portsOnce, toProcessTable, nativeFallbackReason, noteNative } from './win-proc.mjs';
 
 export const BOX = 'box';
 export const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
@@ -359,6 +359,7 @@ export function processTable({ native = snapOnce, spawn = spawnSync, env = proce
         let rows = null;
         try { rows = native(); } catch { rows = null; }
         if (Array.isArray(rows)) return toProcessTable(rows);
+        if (!nativeFallbackReason()) noteNative('the native snapshot returned nothing'); // status names why PowerShell is in use
       }
       const ps = '$ErrorActionPreference="Stop";Get-CimInstance Win32_Process | ForEach-Object { '
         + '[pscustomobject]@{p=$_.ProcessId;pp=$_.ParentProcessId;n=$_.Name;c=$_.CommandLine;'
@@ -634,6 +635,7 @@ export function isBusyChild(p, names) {
 }
 export function sampleTree(rootPid, {
   prev, minCpuPct = 5, ports = [], busyChildren = [], now = Date.now(), table = processTable, listen = listeningPorts, msys = table === processTable ? msysLinks : () => [],
+  job = null,
 } = {}) {
   const t = table();
   if (!t) return null;
@@ -671,13 +673,20 @@ export function sampleTree(rootPid, {
     const b0 = prev?.born?.[p.pid];
     if (b0 != null && Math.abs(Number(p.startedAt) - Number(b0)) <= START_SLACK_MS) extra.push({ pid: p.pid, ppid: rootPid });
   }
+  // Job Object membership (leg B): the kernel's own list of every live process the wrapper started, whatever its
+  // parent is now. With it the tree is the parent walk plus those members, and msys parent links are not read
+  // at all (no `ps` spawn): membership is exact, so the unreadable-chain "unknown" case cannot arise.
+  const jobOn = Boolean(job && Array.isArray(job.pids) && Number.isFinite(job.cpuMs));
+  if (jobOn) for (const pid of job.pids) if (pid !== rootPid && alive.has(pid)) extra.push({ pid, ppid: rootPid });
   const walk = (more) => [t.find((p) => p.pid === rootPid), ...descendants(t, rootPid, more)].filter(Boolean);
   let tree = walk(extra);
   // msys links are read only when an msys process is in the tree (the hook's sh stays alive
   // while it runs), so a missing or unreadable list there is "unknown", never "no links".
   const shells = tree.filter(isMsys);
   let links = [];
-  if (shells.length) {
+  // An unreadable member list (listed: false) is not exact membership: the msys link read stays as the fallback.
+  if (jobOn && job.listed !== false) links = [];
+  else if (shells.length) {
     links = msys({ near: [...new Set(shells.map(exeDir).filter(Boolean))] });
     if (links?.length) tree = walk([...extra, ...links]);
   }
@@ -698,11 +707,14 @@ export function sampleTree(rootPid, {
     n: (prev?.ev?.n ?? 0) + 1, size: tree.length, shells: shells.length, links: links === null ? null : links.length,
     cpuMs: null, dtMs: null, pct: null, kids: 0, ports: null,
   };
+  if (jobOn) ev.job = { cpuMs: Math.round(job.cpuMs), total: job.total ?? null, active: job.active ?? null };
   let why = null;
   if (prev && now > prev.at) {
     const before = prev.cpu ?? {};
     let used = 0;
-    for (const p of tree) used += Math.max(0, p.cpuMs - (before[p.pid] ?? 0));
+    // The job's cpu counts processes that came and went between two samples; the per-pid sum cannot see them.
+    if (jobOn && Number.isFinite(prev.jobCpuMs)) used = Math.max(0, job.cpuMs - prev.jobCpuMs);
+    else for (const p of tree) used += Math.max(0, p.cpuMs - (before[p.pid] ?? 0));
     const pct = (used / (now - prev.at)) * 100;
     ev.cpuMs = Math.round(used); ev.dtMs = now - prev.at; ev.pct = Math.round(pct * 10) / 10;
     if (pct >= minCpuPct) why = `cpu ${pct.toFixed(1)}%`;
@@ -722,7 +734,10 @@ export function sampleTree(rootPid, {
       if (hits.length) why = `listening on ${hits[0].port}`;
     }
   }
-  return { cpuMs, cpu, seen, born, gone, rootStart, size: tree.length, at: now, active: Boolean(why), why, ev: { ...ev, why } };
+  return {
+    cpuMs, cpu, seen, born, gone, rootStart, size: tree.length, at: now, active: Boolean(why), why, ev: { ...ev, why },
+    ...(jobOn ? { jobCpuMs: job.cpuMs } : {}),
+  };
 }
 
 /**

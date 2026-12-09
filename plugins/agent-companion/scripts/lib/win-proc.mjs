@@ -44,8 +44,16 @@ static class AcProc
     static extern bool QueryFullProcessImageNameW(IntPtr h, int flags, StringBuilder sb, ref int size);
     [DllImport("iphlpapi.dll", SetLastError = true)]
     static extern int GetExtendedTcpTable(IntPtr table, ref int size, bool sort, int af, int cls, int reserved);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateJobObjectW(IntPtr attrs, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool AssignProcessToJobObject(IntPtr job, IntPtr proc);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool QueryInformationJobObject(IntPtr job, int cls, IntPtr buf, int len, out int ret);
 
     const int PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    const int PROCESS_SET_QUOTA = 0x0100;
+    const int PROCESS_TERMINATE = 0x0001;
     const long EPOCH_DIFF_MS = 11644473600000L;
 
     static void Esc(StringBuilder sb, string s)
@@ -221,11 +229,100 @@ static class AcProc
         return "{\"cpuMs\":" + ms.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + "}";
     }
 
+    // ---- lease job (leg B): one Job Object per wrapper, created with no limits at all (no kill on close, no breakaway
+    // flags), holding the wrapper itself, so every process the wrapper starts, detached or orphaned or not, is a member.
+    static IntPtr job = IntPtr.Zero;
+
+    static string Fail(string what, int err)
+    {
+        string hint = err == 5 ? " (access denied: the wrapper may sit in a job that does not allow nesting)" : "";
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\"ok\":false,\"reason\":");
+        Esc(sb, what + " failed, Win32 error " + err + hint);
+        sb.Append('}');
+        return sb.ToString();
+    }
+
+    static string JobQuery(bool wrap)
+    {
+        if (job == IntPtr.Zero) return "{\"ok\":false,\"reason\":\"no job in this helper\"}";
+        IntPtr buf = Marshal.AllocHGlobal(48);
+        try
+        {
+            int ret;
+            if (!QueryInformationJobObject(job, 1, buf, 48, out ret)) return Fail("QueryInformationJobObject", Marshal.GetLastWin32Error());
+            long user = Marshal.ReadInt64(buf, 0);
+            long kernel = Marshal.ReadInt64(buf, 8);
+            int total = Marshal.ReadInt32(buf, 36);
+            int active = Marshal.ReadInt32(buf, 40);
+            string pids = JobPids();
+            StringBuilder sb = new StringBuilder();
+            sb.Append(wrap ? "{\"ok\":true,\"q\":{" : "{\"ok\":true,");
+            sb.Append("\"cpuMs\":").Append(((user + kernel) / 10000.0).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture));
+            sb.Append(",\"total\":").Append(total).Append(",\"active\":").Append(active).Append(",\"pids\":").Append(pids);
+            sb.Append(wrap ? "}}" : "}");
+            return sb.ToString();
+        }
+        finally { Marshal.FreeHGlobal(buf); }
+    }
+
+    // Live members, "null" when the list cannot be read. The buffer grows on ERROR_MORE_DATA (234).
+    static string JobPids()
+    {
+        int cap = 256;
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            int size = 8 + cap * IntPtr.Size;
+            IntPtr buf = Marshal.AllocHGlobal(size);
+            try
+            {
+                int ret;
+                bool ok = QueryInformationJobObject(job, 3, buf, size, out ret);
+                int err = ok ? 0 : Marshal.GetLastWin32Error();
+                int assigned = Marshal.ReadInt32(buf, 0);
+                if (!ok && err == 234) { cap = Math.Max(cap * 2, assigned + 64); continue; }
+                if (!ok) return "null";
+                int n = Marshal.ReadInt32(buf, 4);
+                StringBuilder sb = new StringBuilder();
+                sb.Append('[');
+                for (int i = 0; i < n; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append(Marshal.ReadIntPtr(buf, 8 + i * IntPtr.Size).ToInt64());
+                }
+                sb.Append(']');
+                return sb.ToString();
+            }
+            finally { Marshal.FreeHGlobal(buf); }
+        }
+        return "null";
+    }
+
+    static string JobCreate(string name, int pid)
+    {
+        if (job != IntPtr.Zero) return "{\"ok\":false,\"reason\":\"this helper already holds a job\"}";
+        IntPtr h = CreateJobObjectW(IntPtr.Zero, name);
+        int cerr = Marshal.GetLastWin32Error();
+        if (h == IntPtr.Zero) return Fail("CreateJobObject", cerr);
+        if (cerr == 183) { CloseHandle(h); return Fail("CreateJobObject (the job name is taken)", cerr); }
+        IntPtr p = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid);
+        if (p == IntPtr.Zero) { int e = Marshal.GetLastWin32Error(); CloseHandle(h); return Fail("OpenProcess on the wrapper", e); }
+        bool ok = AssignProcessToJobObject(h, p);
+        int aerr = ok ? 0 : Marshal.GetLastWin32Error();
+        CloseHandle(p);
+        if (!ok) { CloseHandle(h); return Fail("AssignProcessToJobObject", aerr); }
+        job = h;
+        return JobQuery(true);
+    }
+
     static string Handle(string cmd)
     {
-        if (cmd == "snap") return Snap();
-        if (cmd == "ports") return Ports();
-        if (cmd == "self") return Self();
+        string[] a = cmd.Split(' ');
+        if (a[0] == "snap") return Snap();
+        if (a[0] == "ports") return Ports();
+        if (a[0] == "self") return Self();
+        if (a[0] == "jobcreate" && a.Length == 3) return JobCreate(a[1], int.Parse(a[2]));
+        if (a[0] == "jobquery") return JobQuery(false);
         throw new InvalidOperationException("unknown request");
     }
 
@@ -271,6 +368,7 @@ const COMPILE_TIMEOUT_MS = 60_000;
 const ONESHOT_TIMEOUT_MS = 10_000;
 const REQUEST_TIMEOUT_MS = 5_000;
 const MAX_FAILS = 3;
+const JOB_NAME_RE = /^(Local\\)?[A-Za-z0-9_.-]{1,120}$/; // optional Local\ namespace prefix, then plain characters (no spaces: the protocol is one line)
 
 export const sourceHash = (src = AC_PROC_SOURCE) => createHash('sha256').update(src).digest('hex').slice(0, 12);
 
@@ -295,8 +393,15 @@ export function findCsc(env = process.env, exists = existsSync) {
 // Per process: compile attempts that failed (never retried), and helpers that have failed too often.
 const failedCompile = new Set();
 const failCount = new Map();
-/** Test seam: forget remembered failures. */
-export function resetHelperState() { failedCompile.clear(); failCount.clear(); }
+// Why the native sampler is not serving right now, as a short phrase for status (null = it is serving). Set at each
+// point where a caller falls back to PowerShell, cleared by the next good snapshot. One value per process.
+let nativeWhy = null;
+/** The current reason the native sampler is not in use, or null. */
+export const nativeFallbackReason = () => nativeWhy;
+/** Record (or, with null, clear) the reason. */
+export function noteNative(reason) { nativeWhy = reason ?? null; }
+/** Test seam: forget remembered failures and the reason. */
+export function resetHelperState() { failedCompile.clear(); failCount.clear(); nativeWhy = null; }
 
 function noteFail(exe) { failCount.set(exe, (failCount.get(exe) ?? 0) + 1); }
 function noteOk(exe) { failCount.delete(exe); }
@@ -322,10 +427,11 @@ export function ensureHelper({
 } = {}) {
   if (platform !== 'win32') return null;
   const exe = helperPath(env, src);
-  if (broken(exe) || failedCompile.has(exe)) return null;
+  if (broken(exe)) { nativeWhy = 'ac-proc failed three times in a row'; return null; }
+  if (failedCompile.has(exe)) { nativeWhy ??= 'ac-proc could not be compiled earlier in this process'; return null; }
   if (exists(exe)) return exe;
   const csc = findCsc(env, exists);
-  if (!csc) { failedCompile.add(exe); return null; }
+  if (!csc) { failedCompile.add(exe); nativeWhy = 'no csc.exe found to compile ac-proc'; return null; }
   const dir = join(exe, '..');
   const lock = `${exe}.lock`;
   let fd = null;
@@ -335,8 +441,8 @@ export function ensureHelper({
       if (e.code !== 'EEXIST') throw e;
       let stale = false;
       try { stale = Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS; } catch { /* gone */ }
-      if (!stale) return null; // someone else is compiling: fall back for this call
-      try { unlinkSync(lock); fd = openSync(lock, 'wx'); } catch { return null; }
+      if (!stale) { nativeWhy = 'ac-proc is being compiled by another process'; return null; } // fall back for this call
+      try { unlinkSync(lock); fd = openSync(lock, 'wx'); } catch { nativeWhy = 'ac-proc is being compiled by another process'; return null; }
     }
     if (exists(exe)) return exe; // the other compile finished between our checks
     const base = exe.slice(0, -4);
@@ -350,13 +456,15 @@ export function ensureHelper({
     if (r.status !== 0 || !exists(tmp)) {
       try { unlinkSync(tmp); } catch { /* none */ }
       failedCompile.add(exe);
+      nativeWhy = `compiling ac-proc failed (csc exit ${r.status ?? 'none'})`;
       return null;
     }
     renameSync(tmp, exe);
     tidyOld(dir, `ac-proc-${sourceHash(src)}`);
     return exe;
-  } catch {
+  } catch (e) {
     failedCompile.add(exe);
+    nativeWhy = `compiling ac-proc failed (${String(e?.code ?? e?.message ?? e).slice(0, 60)})`;
     return null;
   } finally {
     if (fd !== null) { try { closeSync(fd); } catch { /* ignore */ } try { unlinkSync(lock); } catch { /* ignore */ } }
@@ -394,11 +502,12 @@ function oneShot(kind, { env = process.env, spawn = spawnSync, platform = proces
   if (!exe) return null;
   try {
     const r = spawn(exe, [kind], { encoding: 'utf8', windowsHide: true, timeout: ONESHOT_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 });
-    if (r.status !== 0 || !r.stdout) { noteFail(exe); return null; }
+    if (r.status !== 0 || !r.stdout) { noteFail(exe); nativeWhy = `ac-proc ${kind} failed (exit ${r.status ?? 'none'})`; return null; }
     const out = JSON.parse(r.stdout);
     noteOk(exe);
+    nativeWhy = null;
     return out;
-  } catch { noteFail(exe); return null; }
+  } catch { noteFail(exe); nativeWhy = `ac-proc ${kind} returned unreadable output`; return null; }
 }
 
 /** One native snapshot as reaper rows, or null (fall back). No persistent child: for status, strays and the reaper's default table. */
@@ -428,12 +537,12 @@ export function startHelper({ env = process.env, spawn = nodeSpawn, ensure = ens
   let child;
   try {
     child = spawn(exe, ['serve'], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
-  } catch { noteFail(exe); return null; }
-  if (!child?.stdin || !child?.stdout) return null;
+  } catch { noteFail(exe); nativeWhy = 'ac-proc could not be started'; return null; }
+  if (!child?.stdin || !child?.stdout) { nativeWhy = 'ac-proc could not be started'; return null; }
   const waiting = []; // {resolve, timer}
   let dead = false;
   const failAll = () => { for (const w of waiting.splice(0)) { clearTimeout(w.timer); w.resolve(null); } };
-  const die = () => { if (dead) return; dead = true; noteFail(exe); failAll(); try { child.kill(); } catch { /* gone */ } };
+  const die = () => { if (dead) return; dead = true; noteFail(exe); nativeWhy = 'ac-proc stopped answering'; failAll(); try { child.kill(); } catch { /* gone */ } };
   const rl = createInterface({ input: child.stdout });
   rl.on('line', (line) => {
     const w = waiting.shift();
@@ -441,11 +550,11 @@ export function startHelper({ env = process.env, spawn = nodeSpawn, ensure = ens
     clearTimeout(w.timer);
     try {
       const v = JSON.parse(line);
-      if (v && v.error) { noteFail(exe); w.resolve(null); } else { noteOk(exe); w.resolve(v); }
-    } catch { noteFail(exe); w.resolve(null); }
+      if (v && v.error) { noteFail(exe); nativeWhy = `ac-proc reported an error (${String(v.error).slice(0, 60)})`; w.resolve(null); } else { noteOk(exe); w.resolve(v); }
+    } catch { noteFail(exe); nativeWhy = 'ac-proc sent an unreadable reply'; w.resolve(null); }
   });
-  child.on?.('error', () => { dead = true; failAll(); });
-  child.on?.('exit', () => { dead = true; failAll(); });
+  child.on?.('error', () => { dead = true; nativeWhy ??= 'ac-proc could not run'; failAll(); });
+  child.on?.('exit', () => { if (!dead) nativeWhy ??= 'ac-proc exited early'; dead = true; failAll(); });
   child.stdin.on?.('error', () => { dead = true; failAll(); });
   const request = (kind) => new Promise((resolve) => {
     if (dead || broken(exe)) { resolve(null); return; }
@@ -458,9 +567,15 @@ export function startHelper({ env = process.env, spawn = nodeSpawn, ensure = ens
   return {
     pid: child.pid,
     get dead() { return dead || broken(exe); },
-    snap: async () => { const v = await request('snap'); try { return v ? parseRows(v) : null; } catch { noteFail(exe); return null; } },
+    snap: async () => {
+      const v = await request('snap');
+      try { const rows = v ? parseRows(v) : null; if (rows) nativeWhy = null; return rows; } catch { noteFail(exe); nativeWhy = 'ac-proc sent an unreadable snapshot'; return null; }
+    },
     ports: async () => { const v = await request('ports'); return Array.isArray(v) ? v : null; },
     self: async () => request('self'),
+    // Leg B: the lease job. Replies are values, never errors: {ok:false, reason} says why the job is not in use.
+    jobCreate: async ({ name, pid }) => (JOB_NAME_RE.test(String(name)) && Number.isInteger(pid) && pid > 0 ? request(`jobcreate ${name} ${pid}`) : null),
+    jobQuery: async () => request('jobquery'),
     close() { dead = true; failAll(); try { child.stdin.end(); } catch { /* gone */ } try { rl.close(); } catch { /* closed */ } try { child.kill(); } catch { /* gone */ } },
   };
 }
@@ -490,6 +605,58 @@ export function sharedSnapshot(helper, { ttlMs = 5000, now = Date.now, ports = f
     table: () => { if (!fresh()) return null; mapped ??= toProcessTable(rows); return mapped; },
     ports: () => (fresh() ? listen : null),
     get snaps() { return snaps; },
+  };
+}
+
+// ---------------------------------------------------------------- lease job (leg B)
+
+const processCpuMs = () => { const u = process.cpuUsage(); return (u.user + u.system) / 1000; };
+
+/**
+ * The wrapper's Job Object meter. start() asks the helper to create a limit-free job named `name`, holding this
+ * wrapper (so every process the wrapper starts afterwards is a member, wherever it re-parents), and takes a
+ * baseline. refresh() reads the job; read() returns the last reading, or null once it is older than maxAgeMs.
+ * `cpuMs` is the LEASE's cpu: the job's total (live and already-exited processes) minus the wrapper's own cpu
+ * (the wrapper is the tree root and is not counted, as in the parent walk), as a change since the baseline,
+ * never decreasing. `pids` are the live members other than the wrapper.
+ * A failed start leaves on === false and a named `reason` (shown by status); three failed reads in a row turn
+ * the meter off the same way. The caller then keeps the parent-walk tree. `selfMs` and `now` are seams.
+ */
+export function makeJobMeter(helper, { name, pid = process.pid, selfMs = processCpuMs, now = Date.now, maxAgeMs = 15_000 } = {}) {
+  let on = false; let reason = 'not started'; let base = null; let last = null; let peak = 0; let fails = 0;
+  const reading = (q, self) => {
+    const raw = (Number(q.cpuMs) - base.job) - (self - base.self);
+    peak = Math.max(peak, Number.isFinite(raw) ? raw : 0);
+    const pids = Array.isArray(q.pids) ? q.pids.filter((x) => Number.isInteger(x) && x !== pid) : [];
+    return { at: now(), cpuMs: peak, total: Number(q.total) || 0, active: Number(q.active) || 0, pids, listed: Array.isArray(q.pids) };
+  };
+  return {
+    get on() { return on; },
+    get reason() { return on ? null : reason; },
+    async start() {
+      if (!helper?.jobCreate) { reason = 'no native helper'; return false; }
+      let r = null;
+      try { r = await helper.jobCreate({ name, pid }); } catch { r = null; }
+      if (!r) { reason = 'the helper did not answer the job request'; return false; }
+      if (!r.ok || !r.q || !Number.isFinite(Number(r.q.cpuMs))) { reason = String(r.reason || 'the job request was refused').slice(0, 160); return false; }
+      base = { job: Number(r.q.cpuMs), self: selfMs() };
+      on = true; reason = null; last = reading(r.q, base.self);
+      return true;
+    },
+    async refresh() {
+      if (!on) return null;
+      let q = null;
+      try { q = await helper.jobQuery(); } catch { q = null; }
+      const self = selfMs();
+      if (!q || !q.ok || !Number.isFinite(Number(q.cpuMs))) {
+        fails += 1; last = null;
+        if (fails >= 3) { on = false; reason = String(q?.reason || 'job reads kept failing').slice(0, 160); }
+        return null;
+      }
+      fails = 0; last = reading(q, self);
+      return last;
+    },
+    read() { return on && last && now() - last.at <= maxAgeMs ? last : null; },
   };
 }
 
@@ -543,4 +710,74 @@ async function selftest() {
   return 0;
 }
 
-if (isMain(import.meta.url) && process.argv.includes('--selftest')) selftest().then((c) => process.exit(c));
+// ---------------------------------------------------------------- job selftest (read-only on the ledger; own processes only)
+
+const WORKER_JS = "const t=Date.now();while(Date.now()-t<200);const u=process.cpuUsage();"
+  + "require('fs').appendFileSync(process.env.AC_SELFTEST_FILE,'w '+(u.user+u.system)/1000+'\\n')";
+const GRAND_JS = "const {spawn}=require('child_process');const fs=require('fs');const F=process.env.AC_SELFTEST_FILE;let n=0;let done=0;"
+  + `const W=${JSON.stringify(WORKER_JS)};`
+  + "const t=setInterval(()=>{if(n>=40){clearInterval(t);return;}n+=1;"
+  + "const c=spawn(process.execPath,['-e',W],{windowsHide:true,stdio:'ignore'});"
+  + "c.on('exit',()=>{done+=1;if(done===40){const u=process.cpuUsage();fs.appendFileSync(F,'g '+(u.user+u.system)/1000+'\\n');fs.appendFileSync(F,'done\\n');}});},200);";
+const FIRST_JS = "const {spawn}=require('child_process');"
+  + `const g=spawn(process.execPath,['-e',${JSON.stringify(GRAND_JS)}],{detached:true,windowsHide:true,stdio:'ignore'});g.unref();`
+  + "const u=process.cpuUsage();require('fs').appendFileSync(process.env.AC_SELFTEST_FILE,'a '+(u.user+u.system)/1000+'\\n');";
+
+/**
+ * `node win-proc.mjs --selftest-job`: this process joins its own job (the lease path), runs a detached grandchild
+ * that starts 40 short cpu burners (5 per second), plus a Git Bash exec chain, and compares the job's cpu with the
+ * cpu the burners report themselves and with what the 0.36.3 parent-walk sampler sees. Only processes it starts.
+ */
+async function selftestJob() {
+  if (process.platform !== 'win32') { console.log('selftest-job: Windows only'); return 0; }
+  const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { sampleTree, processTable, descendants } = await import('./resource-rules.mjs');
+  const h = startHelper({});
+  if (!h) { console.log(`selftest-job: no helper (${nativeFallbackReason() ?? 'unavailable'})`); return 1; }
+  const meter = makeJobMeter(h, { name: `Local\\ac-selftest-${process.pid}` });
+  if (!(await meter.start())) { console.log(`selftest-job: job off (${meter.reason}); the queue keeps the parent walk`); h.close(); return 1; }
+  console.log(`joined job Local\\ac-selftest-${process.pid}`);
+  const dir = mkdtempSync(join(tmpdir(), 'ac-selftest-job-'));
+  const file = join(dir, 'cpu.txt');
+  const env = { ...process.env, AC_SELFTEST_FILE: file };
+  writeFileSync(file, '');
+  const first = nodeSpawn(process.execPath, ['-e', FIRST_JS], { windowsHide: true, stdio: 'ignore', env });
+  const bashExe = ['ProgramFiles', 'ProgramW6432', 'LocalAppData'].map((v) => process.env[v] && join(process.env[v], v === 'LocalAppData' ? 'Programs/Git/bin/bash.exe' : 'Git/bin/bash.exe')).find((x) => x && existsSync(x));
+  const bash = bashExe ? nodeSpawn(bashExe, ['-c', 'cmd /c ver >/dev/null; cmd /c ver >/dev/null; sleep 6'], { windowsHide: true, stdio: 'ignore', env }) : null;
+  let prev = sampleTree(first.pid, { table: processTable }); // the 0.36.3 path: first sample right after the start
+  const t0 = Date.now(); let midPids = null; let midTable = null;
+  const text = () => { try { return readFileSync(file, 'utf8'); } catch { return ''; } };
+  while (!text().includes('done') && Date.now() - t0 < 60_000) {
+    await new Promise((r) => setTimeout(r, 250));
+    if (!midPids && Date.now() - t0 > 3000) { await meter.refresh(); midPids = meter.read()?.pids ?? null; midTable = processTable(); }
+  }
+  await new Promise((r) => setTimeout(r, 1500)); // let the last workers finish exiting
+  const q = await meter.refresh();
+  const lines = text().trim().split('\n');
+  const truth = lines.filter((l) => /^[wga] /.test(l)).reduce((x, l) => x + Number(l.slice(2)), 0);
+  const old = sampleTree(first.pid, { table: processTable, prev });
+  const oldCpu = old?.ev?.cpuMs ?? 0;
+  console.log(`workers reported: ${lines.filter((l) => l.startsWith('w ')).length} of 40; truth (self-reported cpu, workers + node chain): ${Math.round(truth)} ms`);
+  const jobCpu = q?.cpuMs ?? null;
+  const wallMs = Math.max(1, Date.now() - t0 - 1500);
+  console.log(`job cpu (lease total, wrapper excluded): ${jobCpu === null ? 'unreadable' : `${Math.round(jobCpu)} ms (${(((jobCpu - truth) / truth) * 100).toFixed(1)}% vs the self-reported truth, which leaves out start-up, exit and console-host cpu)`}`);
+  console.log(`0.36.3 parent-walk path, samples at start and end: ${Math.round(oldCpu)} ms (${((oldCpu / truth) * 100).toFixed(1)}% of truth)`);
+  console.log(`cores over ${(wallMs / 1000).toFixed(1)} s of wall time: real (self-reported) ${(truth / wallMs).toFixed(2)}, charged by the job ${jobCpu === null ? 'n/a' : (jobCpu / wallMs).toFixed(2)}, charged by the 0.36.3 parent walk ${(oldCpu / wallMs).toFixed(2)}`);
+  if (midPids && midTable) {
+    const walk = descendants(midTable, process.pid).length;
+    const names = new Map(midTable.map((r) => [r.pid, r.name.toLowerCase()]));
+    const inJob = (n) => midPids.some((p) => names.get(p) === n);
+    console.log(`members mid-run: ${midPids.length} in the job, ${walk} by parent walk from this process; conhost.exe in job: ${inJob('conhost.exe')}; bash.exe in job: ${inJob('bash.exe')}; cmd.exe in job: ${inJob('cmd.exe')}`);
+  }
+  console.log(`job totals: ${q?.total ?? '?'} processes started, ${q?.active ?? '?'} still running`);
+  const ok = jobCpu !== null && jobCpu >= truth * 0.95 && jobCpu <= truth * 1.5 && oldCpu < jobCpu * 0.5;
+  console.log(ok ? 'PASS: the job holds at least the self-reported truth (and not wildly more) and the parent walk is well below it' : 'CHECK: outside the pass band (see numbers above)');
+  for (const c of [first, bash]) { try { if (c && c.exitCode === null) c.kill(); } catch { /* gone */ } }
+  h.close();
+  try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+  return ok ? 0 : 1;
+}
+
+if (isMain(import.meta.url) && process.argv.includes('--selftest-job')) selftestJob().then((c) => process.exit(c));
+else if (isMain(import.meta.url) && process.argv.includes('--selftest')) selftest().then((c) => process.exit(c));
