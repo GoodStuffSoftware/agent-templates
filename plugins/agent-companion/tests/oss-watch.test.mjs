@@ -370,11 +370,7 @@ test('scout-surface: the passive line and the triage line never list oss_watch',
       assert.equal(res.status, 0, res.stderr);
       return res.json?.hookSpecificOutput?.additionalContext || '';
     };
-    const passive = ctxOf({});
-    assert.match(passive, /1 drift signal\(s\)/); assert.match(passive, /spawn_activity/);
-    assert.doesNotMatch(passive, /oss_watch|oss-watch/);
-    // only the hidden kind: nothing to say at all
-    writeFileSync(join(dir, 'scout-latest.json'), JSON.stringify({ checkedAt, signals: [signals[0]] }));
+    // the passive list is cut in 0.36.1 (a catch-up item now): silent without triage
     assert.equal(ctxOf({}), '');
     // the triage block (hand-off state)
     const state = applyRun(emptyState(), { checkedAt, signals }).state;

@@ -73,7 +73,7 @@ export const REGISTRY = [
   // counter is still reported per session.
   { id: 'memory_brief', class: T, options: ['memory_brief*', 'memory_search*'], hooks: [], guards: [], cost: 'inject',
     saving: hold('worker Read calls of memory files and worker usage per spawn, held-out vs control'), benefit: null },
-  { id: 'memory_budget', class: T, options: ['memory_budget*'], hooks: ['memory-budget.mjs'], guards: [], cost: 'inject',
+  { id: 'memory_budget', class: T, options: ['memory_budget*'], hooks: ['memory-budget.mjs'], guards: [], cost: 'none', // deprecated 0.36.1: no-op
     saving: none('memory file growth avoided'), benefit: null, proposed: 'deprecate' },
   // unitsPer 0.077: the 10-16 measured units of one gh poll result, used as the stand-in for one git-state call result.
   { id: 'git_brief', class: T, holdout: ho('off', 'git_state_calls', 0.077), options: ['git_brief'], hooks: ['git-brief.mjs'], guards: [], cost: 'inject',
@@ -89,7 +89,7 @@ export const REGISTRY = [
     cost: 'inject+deny', saving: none('premium spawns avoided'), benefit: obs('spawns corrected or refused') },
   { id: 'fit_guard', class: T, options: ['fit_*', 'inherit_guard', 'warrant_required', 'effort_fit_policy', 'haiku_fit_leak_min_count', 'lookup_role_policy', 'role_line_nudge', 'type_line_nudge', 'lead_effort_*', 'foreground_guard', 'isolation_demotion_notice', 'shared_tree_notice'],
     hooks: [], guards: ['fit', 'inherit', 'warrant'], cost: 'deny', saving: est('worker spend avoided by a cheaper tier'), benefit: null },
-  { id: 'namegate', class: T, options: ['namegate*'], hooks: [], guards: [], cost: 'inject',
+  { id: 'namegate', class: T, options: ['namegate*'], hooks: [], guards: [], cost: 'none', // 0.36.1: the auto-name note is cut, naming stays
     saving: est('autofilled workers later addressed by name x median fresh-spawn startup units', 'namegate'), benefit: null },
   { id: 'resume_guard', class: T, options: ['resume_guard*'], hooks: ['resume-guard.mjs'], guards: [], cost: 'inject',
     saving: none('cold resumes avoided'), benefit: null, proposed: 'deprecate' },
@@ -102,7 +102,7 @@ export const REGISTRY = [
     saving: hold('post-compaction re-reads of already-read files per compaction, held-out vs control'), benefit: null },
   { id: 'compact_floor', class: T, options: ['main_compact_floor_tokens', 'compact_window_drift_pct'], hooks: ['compact-floor.mjs'], guards: [],
     cost: 'inject', saving: none('early compactions avoided'), benefit: null, proposed: 'deprecate' },
-  { id: 'scope_tripwire', class: T, options: ['scope_tripwire*'], hooks: ['scope-tripwire.mjs'], guards: ['scope-tripwire'], cost: 'inject+deny',
+  { id: 'scope_tripwire', class: T, options: ['scope_tripwire*'], hooks: ['scope-tripwire.mjs'], guards: ['scope-tripwire'], cost: 'deny', // 0.36.1: the spawn clause is cut, the deny path stays
     saving: none('scope growth avoided'), benefit: obs('scope overruns stopped') },
   // Writer split (0.36.1): warns the lead about an oversized writer brief and maps large files. Unmeasured unitsPer 1.0: a writer that
   // ends partial costs at least one follow-on spawn (a startup plus a few turns); conservative.
@@ -160,10 +160,12 @@ export const REGISTRY = [
   { id: 'code_store', class: T, infrastructure: true, options: ['code_store', 'code_store_roots', 'code_store_excludes', 'transcript_store', 'transcript_store_keep_days'], hooks: ['code-store.mjs'], guards: [], cost: 'none',
     saving: none('storage for code_index and lesson_recall'), benefit: null },
   // Safety: machine contention (out-of-memory and stalled runs); the benefit is heavy runs that waited for another one.
-  { id: 'resource_gate', class: S, options: ['resource_gate*', 'worktree_remove_safe', 'node_switch_command', 'cloud_test_hint_min', 'shared_resources_line', 'reap_*', 'stuck_holder_policy', 'live_capacity'],
+  { id: 'resource_gate', class: S, options: ['resource_gate*', 'worktree_remove_safe', 'node_switch_command', 'cloud_test_hint_min', 'shared_resources_line', 'reap_*', 'stuck_holder_policy', 'live_capacity',
+      'capacity_per_agent_mb', 'capacity_headroom_gb', 'capacity_concurrency_threshold'],
     hooks: [], guards: [], cost: 'inject', saving: null,
     benefit: src('heavy runs serialized behind another heavy run', 'grants.jsonl', 'resource_gate_serialized') },
-  { id: 'capacity_probe', class: T, options: ['capacity_*', 'interrupted_worker_notice'], hooks: ['capacity-probe.mjs'], guards: [], cost: 'inject',
+  // 0.36.1: the line moved into the resource_gate session line (advisory-b); the option is a deprecated no-op.
+  { id: 'capacity_probe', class: T, options: ['capacity_probe', 'interrupted_worker_notice'], hooks: [], guards: [], cost: 'none',
     saving: none('overload avoided'), benefit: null, proposed: 'merge:resource_gate' },
   // Safety: a broken or stale ladder is a failure.
   { id: 'ladder_check', class: S, options: ['ladder_check'], hooks: ['ladder-check.mjs'], guards: [], cost: 'inject', saving: null,
@@ -213,7 +215,7 @@ export const REGISTRY = [
   // window_check was split out of status_checks (2026-12-07): the operator's hard rule is that nothing may open a window.
   { id: 'window_check', class: S, options: ['window_check'], hooks: ['window-check.mjs'], guards: [], cost: 'inject', saving: null,
     benefit: src('window-opening notes followed by a windowsHide fix to the same file', 'telemetry/status-checks.jsonl', 'window_check_resolved') },
-  { id: 'status_checks', class: T, options: ['chip_check', 'publish_check'], hooks: ['chip-check.mjs', 'publish-check.mjs'], guards: [], cost: 'inject',
+  { id: 'status_checks', class: T, options: ['chip_check', 'publish_check'], hooks: ['chip-check.mjs', 'publish-check.mjs'], guards: [], cost: 'none', // deprecated 0.36.1: no-op
     saving: none('stale status surprises avoided'), benefit: null, proposed: 'deprecate' },
   { id: 'publication_leak', class: S, options: ['publication_leak*'], hooks: [], guards: [], cost: 'none', saving: null, benefit: obs('leaks found by the sweep') },
   // No holdout: turning the option off also stops the meter writing allowance.jsonl, so there would be no control data. The

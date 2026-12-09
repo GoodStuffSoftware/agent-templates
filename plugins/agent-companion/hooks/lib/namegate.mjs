@@ -274,20 +274,4 @@ export function reserveUniqueName(sid, candidate, existing, { now = Date.now() }
   return makeUnique(candidate, existing);
 }
 
-// The boilerplate appended to an autofilled worker's own prompt: who it is,
-// who its lead is, and who its already-named peers are (this session's
-// other named spawns, per sessionSpawnNames() above — the guard can only
-// know about a peer once THAT peer's own spawn has already gone through
-// this hook and been logged; a peer spawned later is not listed here, the
-// same "point-in-time" limit spawns.jsonl already has for every other
-// consumer of it).
-export function buildNamegateBrief({ name, peers }) {
-  const peerLine = peers && peers.length
-    ? `Peer workers this session so far: ${peers.join(', ')}.`
-    : 'No other named workers from this session are known yet.';
-  return `\n\nYou are worker \`${name}\` (name auto-assigned by agent-companion's namegate guard, ` +
-    'since this spawn ran in the background with no name). Your lead is `main` ' +
-    `(SendMessage to "main"). ${peerLine}`;
-}
-
 export const NAMEGATE_MAX_NAME = MAX_NAME;

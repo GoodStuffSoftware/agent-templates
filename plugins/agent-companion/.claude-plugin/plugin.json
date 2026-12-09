@@ -94,14 +94,14 @@
     "memory_budget": {
       "type": "boolean",
       "title": "Memory budget monitor",
-      "description": "Warn when always-loaded instruction files get too large, and write a refactor prompt.",
+      "description": "Deprecated in 0.36.1, no-op: the instruction-budget notice was cut (no measured benefit). The setting is still accepted and ignored. The same size check still runs in the doctor.",
       "default": true
     },
     "memory_budget_tokens": {
       "type": "number",
       "title": "Memory budget (tokens)",
       "default": 3000,
-      "description": "Token ceiling for a single always-loaded instruction file before it is flagged."
+      "description": "Token ceiling for a single always-loaded instruction file before the doctor flags it. The session-start notice that used it was cut in 0.36.1."
     },
     "spawn_telemetry": {
       "type": "boolean",
@@ -214,7 +214,7 @@
     "scout_surface": {
       "type": "boolean",
       "title": "Scout surface",
-      "description": "At session start, surface unresolved signals from the last locally scheduled scout run. Silent when the scout found nothing.",
+      "description": "Deprecated in 0.36.1, no-op: merged into the catch-up note, which lists each new scout flag (and open release-watch flags) once, on a prompt of an attended main session. Turn that off with catchup_note. The setting is still accepted and ignored.",
       "default": true
     },
     "scout_suppress": {
@@ -694,7 +694,7 @@
     "namegate_autofill": {
       "type": "boolean",
       "title": "Namegate autofill",
-      "description": "When namegate fires, also set a unique name (`<project>-<type>-<slug>`, sanitised to [A-Za-z0-9._-]) via updatedInput instead of only advising. Proven honoured by the harness (2026-09-25, live probe outside this repo: an injected `updatedInput.name` on a nameless background spawn was later reachable by SendMessage under that exact name). The autofilled worker's own brief gets a short addition naming itself, `main` as its lead, and this session's other already-named workers as peers. Off: namegate still advises, but never rewrites the spawn.",
+      "description": "When namegate fires, also set a unique name (`<project>-<type>-<slug>`, sanitised to [A-Za-z0-9._-]) via updatedInput instead of only advising. Proven honoured by the harness (2026-09-25, live probe outside this repo: an injected `updatedInput.name` on a nameless background spawn was later reachable by SendMessage under that exact name). The worker's own brief gets no addition (the self-naming note was cut in 0.36.1). Off: namegate still advises, but never rewrites the spawn.",
       "default": true
     },
     "version_notice": {
@@ -867,8 +867,8 @@
     },
     "capacity_probe": {
       "type": "boolean",
-      "title": "Machine capacity probe",
-      "description": "At session start, surface a compact line estimating how many concurrent Claude Code SESSIONS this machine can carry right now, derived from free memory, cpu count, and (best-effort) a count of live Claude Code session processes (excludes the desktop app and its Electron helpers; does not separately count in-process subagents/teammates, which share their parent session’s process and memory). Read-only and cheap; wrapped so a slow or failing probe never blocks the hook.",
+      "title": "Machine capacity probe (deprecated, no effect)",
+      "description": "Deprecated since 0.36.1 and ignored: the capacity line is now part of the session-start resource line, controlled by shared_resources_line. A config that still sets this option keeps working and changes nothing. The line estimates how many concurrent Claude Code SESSIONS this machine can carry right now, derived from free memory, cpu count, and (best-effort) a count of live Claude Code session processes (excludes the desktop app and its Electron helpers; does not separately count in-process subagents/teammates, which share their parent session’s process and memory). Read-only and cheap; wrapped so a slow or failing probe never blocks the hook.",
       "default": true
     },
     "capacity_per_agent_mb": {
@@ -1336,7 +1336,7 @@
     "publish_check": {
       "type": "boolean",
       "title": "UI sign-off check",
-      "description": "Before an Artifact call, or a question asking the operator to approve UI work, add one short note: capture a narrow-width screenshot, try each input once, attach a screenshot or dev URL to the sign-off. Advisory only; never blocks.",
+      "description": "Deprecated in 0.36.1, no-op: the UI sign-off note was cut (no measured benefit). The setting is still accepted and ignored.",
       "default": true
     },
     "question_dialog": {
@@ -1354,7 +1354,7 @@
     "chip_check": {
       "type": "boolean",
       "title": "Chip check",
-      "description": "Before the desktop spawn_task (chip) tool, add one short note: an idle lead that holds the context should do the follow-up itself. Advisory only; never blocks.",
+      "description": "Deprecated in 0.36.1, no-op: the chip note was cut (no measured benefit). The setting is still accepted and ignored.",
       "default": true
     },
     "live_sessions": {

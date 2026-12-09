@@ -132,9 +132,10 @@ function usageOf(line) {
 // subagent_handoff_limits (the old /subagent context/ -> runaway line charged them to runaway); the runaway spawn note stays with runaway.
 export const TEXT_FEATURE = [
   [/\[agent-companion: standing rules\]/, 'standing_rules'], [/\[agent-companion: reporting contract\]/, 'brevity'], [/\[agent-companion: memory/, 'memory_brief'],
-  [/self-review protocol/, 'self_review_parity'], [/^\s*Git: /, 'git_brief'], [/\[agent-companion\] capacity:/, 'capacity_probe'], [/Context at \d+K/, 'subagent_handoff_limits'],
+  [/self-review protocol/, 'self_review_parity'], [/^\s*Git: /, 'git_brief'], [/\[agent-companion\] capacity:/, 'resource_gate'], [/Context at \d+K/, 'subagent_handoff_limits'],
   [/added since this session/, 'session_signals'], [/read budget|distinct lines/, 'read_budget'], [/environment variable VALUES/, 'env_dump_guard'],
-  [/\[agent-companion\] Scout |calibration scout/, 'scout_surface'],
+  [/^New flags: /, 'session_signals'], // 0.36.1: scout_surface merged into the catch-up note
+  [/\[agent-companion\] Scout |calibration scout/, 'scout_surface'], // kept for transcripts written before 0.36.1 (also the triage line)
   [/\[agent-companion\] subagent context:|\] subagent .* handed off: "DONE: partial/, 'subagent_handoff_limits'],
   [/\[agent-companion\] \d+ of \d+ steps used:|\[agent-companion\] Step \d+: the checkpoint your brief set/, 'step_budget'],
   [/namegate guard/, 'namegate'], [/third attempt at this task/, 'redo_alert'],

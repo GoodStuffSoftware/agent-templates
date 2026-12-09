@@ -475,3 +475,50 @@ test('active knowledge mode: replaced legacy rules are not tracked, changed reco
     } finally { fx.cleanup(); }
   }
 });
+
+// scout_surface was merged into the catch-up note (0.36.1): one line per NEW flag, attended main sessions only.
+function scoutFlags(fx, kinds, rw) {
+  const st = join(fx.stateDir, 'state');
+  mkdirSync(st, { recursive: true });
+  writeFileSync(join(st, 'scout-latest.json'), JSON.stringify({ checkedAt: new Date().toISOString(), signals: kinds.map((kind) => ({ kind, detail: 'd' })) }));
+  if (rw) writeFileSync(join(st, 'release-watch-flag.json'), JSON.stringify({ openedAt: '2026-12-08T00:00:00Z', flags: rw.map((name) => ({ name })) }));
+}
+
+test('scout flags: a new flag shows once, is not repeated, and a later new flag shows alone', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx);
+    runHook(HOOK, { ...s.payload, source: 'startup' }, { args: SNAP });
+    scoutFlags(fx, ['spawn_activity']);
+    const n = ctx(runHook(HOOK, s.payload, { args: DIFF }));
+    assert.match(n, /New flags: spawn_activity/);
+    assert.equal(runHook(HOOK, s.payload, { args: DIFF }).stdout.trim(), '', 'same flag, same session: silent');
+    scoutFlags(fx, ['spawn_activity', 'session_outdated']);
+    const n2 = ctx(runHook(HOOK, s.payload, { args: DIFF }));
+    assert.match(n2, /New flags: session_outdated/);
+    assert.doesNotMatch(n2, /spawn_activity/);
+  } finally { fx.cleanup(); }
+});
+
+test('scout flags: open release-watch flags are included', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx);
+    runHook(HOOK, { ...s.payload, source: 'startup' }, { args: SNAP });
+    scoutFlags(fx, [], ['cli-2.1.300']);
+    assert.match(ctx(runHook(HOOK, s.payload, { args: DIFF })), /New flags: release-watch cli-2\.1\.300/);
+  } finally { fx.cleanup(); }
+});
+
+test('scout flags: silent in a subagent and in an unattended (scheduled) session', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx);
+    runHook(HOOK, { ...s.payload, source: 'startup' }, { args: SNAP });
+    scoutFlags(fx, ['spawn_activity']);
+    assert.equal(runHook(HOOK, { ...s.payload, agent_id: 'w1' }, { args: DIFF }).stdout.trim(), '', 'subagent');
+    assert.equal(runHook(HOOK, { ...s.payload, scheduledTaskId: 'task-1' }, { args: DIFF }).stdout.trim(), '', 'unattended');
+    // not marked shown while silent: the attended session still gets it
+    assert.match(ctx(runHook(HOOK, s.payload, { args: DIFF })), /New flags: spawn_activity/);
+  } finally { fx.cleanup(); }
+});

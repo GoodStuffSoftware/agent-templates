@@ -1,16 +1,10 @@
-// Scope rule: one short clause appended to a spawn brief so a worker does not
-// build what the brief did not ask for (token bleed guard, phase 1). Pure
-// functions: spawn-guard.mjs merges the text into the updatedInput it is
-// already building, like lib/brevity.mjs.
-//
-// Which clause: by the brief's TYPE first (the writer types and the
-// lookup/research/verify types below), else by its ROLE line. Reviews,
-// operate work, docs and anything undeclared get no clause.
+// Scope kind: which kind of helper a spawn is, by the brief's TYPE first (the writer types and the
+// lookup/research/verify types below), else by its ROLE line. Reviews, operate work, docs and anything
+// undeclared are neither. The new-file tripwire (scope-tripwire.mjs) and the writer clauses read it.
+// Since 0.36.1 the spawn no longer carries a scope clause; SCOPE_MARKER stays so briefs sent by an older
+// version are still stripped when a brief is compared.
 
 export const SCOPE_MARKER = '[agent-companion: scope]';
-
-export const SCOPE_WRITER_CLAUSE = 'Build the smallest change that meets the ask. Before creating a script, workflow, module, test file or feature the brief does not name, stop and report the proposal to the lead instead of building it.';
-export const SCOPE_LOOKUP_CLAUSE = 'Create no new files beyond the requested output and the <task>-detail.md detail file.';
 
 export const SCOPE_WRITER_TYPES = [
   'bounded-feature', 'bounded-feature-small', 'integration', 'debug-root-cause', 'large-refactor',
@@ -28,12 +22,4 @@ export function scopeKind(type, role) {
   if (r === 'writer' || r === 'fixer') return 'writer';
   if (r === 'lookup') return 'lookup';
   return null;
-}
-
-// The text to append, or '' when none applies or the brief already has it.
-export function buildScopeClause(type, role, brief = '') {
-  const kind = scopeKind(type, role);
-  if (!kind) return '';
-  if (String(brief).includes(SCOPE_MARKER)) return '';
-  return `\n\n${SCOPE_MARKER} ${kind === 'writer' ? SCOPE_WRITER_CLAUSE : SCOPE_LOOKUP_CLAUSE}`;
 }
