@@ -579,15 +579,53 @@ function pushClass(words, ctx) {
   if (rest.includes('--tags') && refs.length <= 1) return null; // tags only (the remote name is the one positional)
   const root = findUp(ctx, '.git', cwd);
   const base = root ? dirname(root) : cwd;
+  const gitDir = root ? commonGitDir(ctx, root) : null;
   const candidates = [];
   if (hooksPath) candidates.push(isAbsolute(hooksPath) ? hooksPath : resolve(base, hooksPath));
-  candidates.push(join(base, '.husky'), join(base, '.githooks'), join(base, '.git', 'hooks'));
+  else if (gitDir) {
+    const cfg = configHooksPath(ctx, gitDir);
+    if (cfg) candidates.push(isAbsolute(cfg) ? cfg : resolve(base, cfg));
+  }
+  candidates.push(join(base, '.husky'), join(base, '.githooks'), join(gitDir ?? join(base, '.git'), 'hooks'));
   const hookDir = candidates.find((d) => ctx.exists(join(d, 'pre-push')));
   if (!hookDir) return null;
   // agent-templates: the pre-push hook is ci-local, which holds its own lease.
   if (ctx.exists(join(base, 'scripts', 'ci-local.mjs'))) return 'ci-local';
   if (lightPrePushHook(ctx, join(hookDir, 'pre-push'))) return null;
-  return 'push-gate';
+  return selfLeasingPrePushHook(ctx, join(hookDir, 'pre-push')) ? 'push-gate:self-leasing' : 'push-gate';
+}
+
+/** The common git dir for a `.git` entry: the folder itself, or, for a worktree's `.git` file, the dir its `gitdir:` and `commondir` name. */
+function commonGitDir(ctx, dotGit) {
+  let text = '';
+  try { text = String(ctx.read(dotGit) ?? ''); } catch { return dotGit; } // a folder cannot be read as a file
+  const m = /^gitdir:\s*(.+?)\s*$/m.exec(text);
+  if (!m) return dotGit;
+  const own = isAbsolute(m[1]) ? m[1] : resolve(dirname(dotGit), m[1]);
+  try {
+    const c = String(ctx.read(join(own, 'commondir')) ?? '').trim();
+    if (c) return isAbsolute(c) ? c : resolve(own, c);
+  } catch { /* no commondir file: the gitdir is the common dir */ }
+  return own;
+}
+
+/** `core.hooksPath` from the common git dir's config file, or null. */
+function configHooksPath(ctx, gitDir) {
+  let text;
+  try { text = String(ctx.read(join(gitDir, 'config')) ?? ''); } catch { return null; }
+  let inCore = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const sec = /^\s*\[([^\]\s]+)[^\]]*\]/.exec(raw);
+    if (sec) { inCore = sec[1].toLowerCase() === 'core'; continue; }
+    const kv = inCore && /^\s*hookspath\s*=\s*(.*?)\s*$/i.exec(raw);
+    if (kv && kv[1]) return kv[1].replace(/^"(.*)"$/, '$1');
+  }
+  return null;
+}
+
+/** True when the pre-push hook file itself calls the resource queue, so it leases each heavy step on its own. */
+export function selfLeasingPrePushHook(ctx, file) {
+  try { return /resource-queue/.test(String(ctx.read(file) ?? '').split(/\r?\n/).filter((l) => !/^\s*#/.test(l)).join('\n')); } catch { return false; }
 }
 
 /**
@@ -646,7 +684,7 @@ export function classifyWords(rawWords, ctx, depth = 0) {
     if (inner !== null) {
       const found = classifyText(inner, ctx, depth + 1);
       const heavy = found.heavy[0];
-      if (heavy) return { class: heavy.class, inner: true };
+      if (heavy) return { class: heavy.class, inner: true, ...(heavy.selfLeasing ? { selfLeasing: true } : {}) };
       return found.passed.length ? { pass: found.passed[0] } : null;
     }
   }
@@ -688,7 +726,7 @@ export function classifyWords(rawWords, ctx, depth = 0) {
     return /^emulators:(?:start|exec)$/.test(targs.find((a) => !isFlag(a)) ?? '') ? { class: 'fs-emulator' } : null;
   }
   if (tool === 'cap') return ['sync', 'build', 'run'].includes(targs[0]) ? { class: 'gradle' } : null;
-  if (tool === 'git') { const c = pushClass(words, ctx); return c === 'ci-local' ? { pass: 'ci-local' } : c ? { class: c } : null; }
+  if (tool === 'git') { const c = pushClass(words, ctx); return c === 'ci-local' ? { pass: 'ci-local' } : c === 'push-gate:self-leasing' ? { class: 'push-gate', selfLeasing: true } : c ? { class: c } : null; }
   if (tool === 'node') {
     if (targs.includes('--test')) {
       const files = positionals(targs, new Set(['--test-concurrency', '--test-name-pattern', '--test-reporter', '--import', '--require', '-r', '--test-reporter-destination']));
@@ -771,7 +809,7 @@ export function classifyText(command, ctx, depth = 0) {
     try { r = classifyWords(wordsOf(seg.text), ctx, depth); } catch { r = null; }
     if (!r) continue;
     if (r.pass) { out.passed.push(r.pass); continue; }
-    if (r.class) out.heavy.push({ class: r.class, start: seg.start, end: seg.end });
+    if (r.class) out.heavy.push({ class: r.class, start: seg.start, end: seg.end, ...(r.selfLeasing ? { selfLeasing: true } : {}) });
   }
   return out;
 }
@@ -915,6 +953,7 @@ function launcherFor(claudeHome, exists = existsSync) {
   return toSlash(exists(stable) ? stable : join(SCRIPTS, 'resource-queue.mjs'));
 }
 
+export const SELF_LEASE_NOTE = 'Resource gate: no push-gate lease taken, the pre-push hook leases its own steps.';
 /** The note that goes with a rewrite: at most REWRITE_NOTE_MAX characters, whatever the class list. */
 export const REWRITE_NOTE_MAX = 160;
 export function rewriteNote(weight, classes) {
@@ -967,7 +1006,12 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     const loaded = rulesInline ? { rules: rulesInline, claudeHome: rulesInline.claudeHome ?? '' } : await loadRulesSafe(env);
     if (!loaded) return none;
     const { rules } = loaded;
-    const heavy = found.heavy.filter((h) => isClass(rules, h.class));
+    let heavy = found.heavy.filter((h) => isClass(rules, h.class));
+    // A pre-push hook that leases its own steps needs no outer push-gate lease (pushGate.trustSelfLeasingHooks, default true).
+    if (rules?.pushGate?.trustSelfLeasingHooks !== false && heavy.some((h) => h.selfLeasing)) {
+      heavy = heavy.filter((h) => !h.selfLeasing);
+      if (!heavy.length) return { ...none, note: SELF_LEASE_NOTE };
+    }
     if (!heavy.length) return none;
     const classes = [...new Set(heavy.map((h) => h.class))];
     const heldText = holdDenyMessage('this heavy command', payload);

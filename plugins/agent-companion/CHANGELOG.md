@@ -2,6 +2,10 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.7 — 2026-12-09
+
+- **A push no longer waits for a lease its pre-push hook does not need.** When the repository's pre-push hook calls the resource queue itself, the gate takes no outer `push-gate` lease (which could wait for the `app-e2e` lane for minutes) and prints one line saying so; the hook leases each heavy step on its own. A linked worktree now finds the hook in the main repository's git dir, so a heavy hook there is gated too (before, it was not found). The skip is logged as `push-gate-skipped`. `pushGate.trustSelfLeasingHooks: false` brings back the outer lease.
+
 ## 0.36.5 — 2026-12-09
 
 - **Agent-tool tick moved back to its own process.** After an Agent call, the advisory-b tick (keep-warm line, overdue-worker and long-run notes) ran out its 5 second limit in 8 of 44 runs in 0.36.4, against 0 of 30 as its own process in 0.36.3. It is back in its own process; every other tool's tick stays in a worker thread, where it got faster. The exact blocking call was not found (no sleeping lock or retry is on that path); the cause is not established, so the effect is unmeasured until after install.
