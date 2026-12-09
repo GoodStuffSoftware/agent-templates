@@ -75,6 +75,9 @@ import {
 } from './lib/resource-rules.mjs';
 import { snapOnce } from './lib/win-proc.mjs';
 import {
+  ALERT_DEFAULTS, runAlertCheck, recordAlertEvent, readAlertsState, openAlerts, lastGrantAt, minText,
+} from './lib/queue-alerts.mjs';
+import {
   reapTree, reapOrphans, readTree, writeTree, removeTree, listTrees, recordTree, normalizePolicy, parseNever,
   processSnapshot, realKill, treeFile, planReap,
 } from './lib/reaper.mjs';
@@ -439,6 +442,7 @@ function reapCfg(ctx) {
 function reapLog(ctx, results) {
   for (const { result } of results) {
     if (!result) continue;
+    alertReap(ctx, result);
     const killed = result.targets.filter((t) => t.ok);
     if (result.policy === 'on' && killed.length) {
       ctx.log(`resource-queue: stopped ${killed.length} leftover process${killed.length === 1 ? '' : 'es'} of lease ${result.lease} (${[...new Set(killed.map((t) => t.image))].join(', ')}); logged in reaps.jsonl`);
@@ -774,6 +778,73 @@ export function ourCpu(ctx, state) {
     ours += inJob(ctx, l); charged += charge(ctx, l); overage += overageOf(ctx, l);
   }
   return { ours, charged, overage };
+}
+
+// ---------------------------------------------------------------- queue-raised alerts (lib/queue-alerts.mjs)
+
+/** The alert input from the ledger state and an optional cpu load ({busy, ageMs}); reads no process table and spawns nothing. */
+function alertInput(ctx, state, load, now, whyById = {}) {
+  const t = totals(ctx, state);
+  const tickets = state.tickets.map((q) => ({
+    id: q.id, label: q.label || '', waitedMs: Math.max(0, now - num(q.createdAt)), wantsBox: usesBox(q), paused: Boolean(q.paused),
+    ...(whyById[q.id] ? { why: whyById[q.id] } : {}),
+  }));
+  let cpu = null;
+  if (load && Number.isFinite(Number(load.busy))) {
+    const our = ourCpu(ctx, state);
+    const top = state.leases.filter((l) => declaredOf(ctx, l) > 0)
+      .map((l) => ({ id: l.id, label: l.label || '', declared: declaredOf(ctx, l), measured: Math.round(inJob(ctx, l) * 100) / 100 }))
+      .sort((a, b) => b.measured - a.measured).slice(0, 3);
+    cpu = {
+      busy: Number(load.busy), ours: our.ours, charged: our.charged, overage: our.overage,
+      outside: Math.max(0, Number(load.busy) - our.ours), sampleAgeMs: Math.max(0, Math.round(load.ageMs ?? 0)), top,
+    };
+  }
+  const needGrant = tickets.some((q) => q.waitedMs >= ALERT_DEFAULTS.freezeWaitMs);
+  return { box: { held: t.held, capacity: ctx.budget }, queue: tickets, cpu, lastGrantAt: needGrant ? lastGrantAt(ctx.dir) : null };
+}
+
+/**
+ * One alert evaluation, at most once a minute machine-wide (the guard is alerts-state.json's own timestamp). `getLoad()`
+ * gives the cpu load or null and runs only when the check will happen. Best effort: it never throws and never waits
+ * beyond what `getLoad` does. Returns the open alerts for a status, or null when unavailable.
+ */
+function maybeAlerts(ctx, state, { getLoad = () => null, withCpu = false, whyById = {} } = {}) {
+  try {
+    const now = ctx.now();
+    runAlertCheck({ dir: ctx.dir, now, withCpu, build: () => alertInput(ctx, state, getLoad(), now, whyById) });
+    return openAlerts(readAlertsState(ctx.dir), now);
+  } catch { return null; /* an alert never fails or delays the queue */ }
+}
+
+/** The shared cpu sample file, when it is younger than busyStaleS: {busy, ageMs} (the smoothed figure admission uses), else null. */
+function freshCpuSample(ctx, now) {
+  try {
+    const d = JSON.parse(readFileSync(join(ctx.dir, 'cpu-sample.json'), 'utf8'));
+    const age = now - Number(d.ts);
+    const stale = Number(ctx.busyStaleS) > 0 ? Number(ctx.busyStaleS) : DEFAULT_BUSY_STALE_S;
+    if (d.v === 1 && Number.isFinite(Number(d.ewma)) && age >= 0 && age <= stale * 1000) return { busy: Number(d.ewma), ageMs: age };
+  } catch { /* none */ }
+  return null;
+}
+
+/** A reap that is not the routine release (or one that failed): an alert event keyed by its lease. */
+function alertReap(ctx, result) {
+  try {
+    if (!result || result.policy !== 'on' || !Array.isArray(result.targets) || !result.targets.length) return;
+    if (result.why === 'release' && !result.targets.some((t) => t.ok === false)) return;
+    const killed = result.targets.filter((t) => t.ok);
+    const failed = result.targets.filter((t) => t.ok === false);
+    const images = [...new Set(result.targets.map((t) => t.image))].slice(0, 4).join(', ');
+    recordAlertEvent({
+      dir: ctx.dir, now: ctx.now(),
+      event: {
+        kind: 'reap', key: `reap:${result.lease ?? 'unknown'}`,
+        summary: `${result.why} reap of lease ${result.lease ?? 'unknown'}: stopped ${killed.length}${failed.length ? `, ${failed.length} failed` : ''} (${images})`,
+        evidence: { why: result.why, lease: result.lease ?? null, killed: killed.length, failed: failed.length, images },
+      },
+    });
+  } catch { /* best effort */ }
 }
 
 // ---------------------------------------------------------------- reservations and holds
@@ -1546,11 +1617,11 @@ function createLease(ctx, {
           }
         }
         if (tree) writeTree(ctx.dir, id, tree);
+        // Measured cpu already comes from the job total; measured RAM and progress must see the same processes, so the measuring
+        // tree is the recorded tree plus the job's live members (a detached child the parent walk cannot reach).
+        // The reap tree written above is unchanged: cpu.jobReap alone decides what the reaper may stop.
+        const measureTree = jobMembersTree(tree, table, jc, ctx.pid);
         if (tree && liveOn(ctx)) {
-          // Measured cpu already comes from the job total; measured RAM must see the same processes, so the measuring
-          // tree is the recorded tree plus the job's live members (a detached child the parent walk cannot reach).
-          // The reap tree written above is unchanged: cpu.jobReap alone decides what the reaper may stop.
-          const measureTree = jobMembersTree(tree, table, jc, ctx.pid);
           let note = null;
           try { note = typeof ctx.sampleNote === 'function' ? ctx.sampleNote() : null; } catch { note = null; }
           const u = tracker.add(measureTree, table, ctx.now(), rec.units + rec.heavy * ctx.heavyCost,
@@ -1558,7 +1629,7 @@ function createLease(ctx, {
           if (u) writeUse(ctx.dir, id, u);
         }
         if (tree) {
-          const pr = progress.add(tree, table, ctx.now());
+          const pr = progress.add(measureTree, table, ctx.now());
           if (pr) writeProg(ctx.dir, id, pr);
         }
         reapOrphanPass(ctx, 'orphan', table);
@@ -2587,6 +2658,14 @@ export async function acquireResources(opts = {}) {
       if (pos !== lastPos || ctx.now() - lastAnnounce >= ctx.announceMs || (exclusiveWait && !exclusiveLogged)) {
         if (exclusiveWait) exclusiveLogged = true;
         lastPos = pos; lastAnnounce = ctx.now(); announced = true;
+        // Alerts ride on this tick: one machine-wide check a minute, at most one bounded cpu sample, no process spawned.
+        maybeAlerts(ctx, state, {
+          withCpu: true,
+          getLoad: () => {
+            const l = cachedLoad ?? recentLoad(ctx) ?? measureLoad(ctx);
+            return l && Number.isFinite(l.busy) ? { busy: l.busy, ageMs: Math.max(0, ctx.now() - (lastLoads.get(ctx)?.at ?? ctx.now())) } : null;
+          },
+        });
         ctx.log(`resource-queue: waiting, position ${pos + 1} of ${state.tickets.length || 1} (needs ${wantsText(req)}): ${exclusiveWait}${reasons.map((r) => r.text).join('; ')}`);
       }
       if (hintMs > 0 && !hinted && waited >= hintMs) {
@@ -2733,6 +2812,16 @@ export function resourceStatus(opts = {}) {
         passedOver: fit.policy,
       };
     });
+    // Open alerts: evaluated here at most once a minute machine-wide (a frozen or dead poller cannot report itself); never samples
+    // cpu (a fresh shared sample, or the status sample when asked for, gives the outside figure), never spawns.
+    // alerts:false (or sweep:false) only reads what is open, writes nothing.
+    let alerts;
+    if (opts.alerts !== false && opts.sweep !== false) {
+      const load = busyCores !== null ? { busy: busyCores, ageMs: 0 } : freshCpuSample(ctx, now);
+      const whyById = Object.fromEntries(queue.filter((q) => q.blockedReason).map((q) => [q.id, q.blockedReason]));
+      alerts = maybeAlerts(ctx, state, { withCpu: load !== null, getLoad: () => load, whyById });
+    }
+    alerts = (alerts ?? openAlerts(readAlertsState(ctx.dir), now)).map((a) => ({ ...a, ageMs: Math.max(0, now - a.since) }));
     const reservations = state.reservations.map((r) => ({
       id: r.id, resource: r.resource, forGroup: r.forGroup, owner: { pid: r.owner.pid, session: r.owner.session },
       ownerAlive: r.owner.pid > 0 ? ctx.isAlive(r.owner.pid) : null, createdAt: r.createdAt, expiresAt: r.endsAt,
@@ -2760,13 +2849,13 @@ export function resourceStatus(opts = {}) {
         outsideCores: busyCores === null ? null : Math.round(Math.max(0, busyCores - our.ours) * 10) / 10,
         liveCapacity: liveOn(ctx),
       },
-      resources, queue, reservations, recentClears: recentClears(ctx.dir, { now }), legacyLocks, strays,
+      resources, queue, alerts, reservations, recentClears: recentClears(ctx.dir, { now }), legacyLocks, strays,
       foreign: foreignSummary(state),
     };
   } catch (err) {
     return {
       ...base, ok: false, error: String(err && err.message || err), dir: null, machine: null,
-      resources: [], queue: [], reservations: [], recentClears: [], legacyLocks: [], strays: null,
+      resources: [], queue: [], alerts: [], reservations: [], recentClears: [], legacyLocks: [], strays: null,
       foreign: { count: 0, dirs: [] },
     };
   }
@@ -2838,6 +2927,14 @@ export function formatResourceStatus(st) {
       lines.push(`  ${h.kind.padEnd(8)} pid ${String(h.pid).padEnd(7)} ${h.units}u${liveTxt}  age ${dur(h.ageMs)}  heartbeat ${h.heartbeatAgeMs === null ? 'n/a' : `${dur(h.heartbeatAgeMs)} ago`}`
         + `${h.idleMs !== null ? `  idle ${dur(h.idleMs)}` : ''}  ${h.project || ''} ${h.worktree}${h.label ? `  [${h.label}]` : ''}${h.session ? `  session ${h.session.slice(0, 8)}` : ''}${flags ? `  ${flags}` : ''}`);
     }
+  }
+  if (!st.alerts?.length) {
+    lines.push('');
+    lines.push('Alerts: none open');
+  } else {
+    lines.push('');
+    lines.push(`Alerts (${st.alerts.length} open):`);
+    for (const a of st.alerts) lines.push(`  ${a.kind} ${minText(a.ageMs ?? 0)} (since ${new Date(a.since).toISOString().slice(11, 16)} UTC): ${a.summary}`);
   }
   if (st.reservations?.length) {
     lines.push('');
