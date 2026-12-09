@@ -16,7 +16,7 @@ import {
 } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
-import { stateDir, telemetryDir, claudeDir, tailRecords } from './context.mjs';
+import { stateDir, telemetryDir, claudeDir, tailRecords, writeTextAtomic } from './context.mjs';
 import { prunePromptCacheFiles } from './prompt-cache.mjs';
 import { resolveAgentTranscript } from './runaway.mjs';
 import { parseStatus, lastAssistantText } from './status-line.mjs';
@@ -108,7 +108,7 @@ export function pruneState(now = Date.now()) {
     const gate = join(stateDir(), 'advisory-prune.stamp');
     try { if (now - statSync(gate).mtimeMs < PRUNE_EVERY_MS) return; } catch { /* first run */ }
     writeFileSync(gate, String(now));
-    for (const d of ['worker-ledger', 'peer-warned', 'peer-known', 'overdue-flagged', 'live-sessions', 'keep-warm', 'keep-warm-told', 'event-turn-told', 'interrupted-told', 'interrupted-scan', 'interrupt-events']) pruneOld(d);
+    for (const d of ['worker-ledger', 'peer-warned', 'peer-known', 'overdue-flagged', 'live-sessions', 'keep-warm', 'keep-warm-told', 'event-turn-told', 'interrupted-told', 'interrupted-scan', 'interrupt-events', 'agent-name-index']) pruneOld(d);
     prunePromptCacheFiles(STATE_TTL_MS, { now });
   } catch { /* best effort */ }
 }
@@ -127,10 +127,17 @@ export function taskStopWrite(p, now = Date.now()) {
   const workers = readWorkers(p.session_id, { now: 0 });
   const given = String((p.tool_input || {}).task_id || '').trim();
   const cands = [String(resp.task_id || '').trim(), given].filter(Boolean);
-  if (given && p.transcript_path) {
-    try { for (const [aid, nm] of agentNames(p.transcript_path, p.session_id)) if (nm === given) cands.push(aid); } catch { /* best effort */ }
+  const isRunning = (c) => workers.has(c) && workers.get(c).running;
+  let id = cands.find(isRunning);
+  if (!id && given && p.transcript_path) {
+    // Only a running worker can be the answer, so only the sidecars of running workers are read (0.36.6; this used to read every
+    // sidecar of the session). Same-named running workers are tried in id order, as the old directory listing gave them.
+    try {
+      const running = [...workers].filter(([, w]) => w.running).map(([i]) => i);
+      const hits = [...agentNames(p.transcript_path, p.session_id, running)].filter(([, nm]) => nm === given).map(([aid]) => aid).sort();
+      id = hits.find(isRunning);
+    } catch { /* best effort */ }
   }
-  const id = cands.find((c) => workers.has(c) && workers.get(c).running);
   if (!id) return false;
   const w = workers.get(id);
   ledgerWrite(p.session_id, 'stop', { agent_id: id, agent_type: w.agent_type }, now);
@@ -246,6 +253,49 @@ export function agentNames(transcriptPath, sessionId, ids = null) {
   return names;
 }
 
+// agent_id -> name for EVERY sidecar of the session, without re-reading the ones read before (0.36.6). A session can hold thousands
+// of sidecars and each read is one slow open on a busy Windows box (about 8 ms measured, 16 s for 2000), so a full scan on every
+// SendMessage timed out the hook. The index (state/agent-name-index/<session>.json: id -> name, '' for a sidecar with no name) is
+// extended from one directory listing: only sidecars not yet in it are read, within `maxMs`. A sidecar is written once at spawn, so
+// a cached name does not go stale. Returns { names: Map (same entries as agentNames(...) full scan), complete }: complete is false
+// only when the budget ran out before every new sidecar was read (the next call carries on from where this one stopped).
+export const NAME_INDEX_DIR = 'agent-name-index';
+export const NAME_INDEX_BUDGET_MS = 2000;
+export function agentNameIndex(transcriptPath, sessionId, { maxMs = NAME_INDEX_BUDGET_MS, now = () => Date.now() } = {}) {
+  const names = new Map();
+  if (!transcriptPath) return { names, complete: true };
+  const base = dirname(String(transcriptPath));
+  const dirs = [join(base, safe(sessionId), 'subagents'), join(base, 'subagents')];
+  const file = join(sub(NAME_INDEX_DIR), `${safe(sessionId)}.json`);
+  let cache = {};
+  try { const j = JSON.parse(readFileSync(file, 'utf8')); if (j && typeof j === 'object' && !Array.isArray(j)) cache = j; } catch { /* cold */ }
+  const deadline = now() + maxMs;
+  const pending = [];
+  const listed = new Set();
+  for (const dir of dirs) {
+    let entries; try { entries = readdirSync(dir); } catch { continue; }
+    for (const f of entries) {
+      if (!f.endsWith('.meta.json')) continue;
+      const stem = f.slice(0, -'.meta.json'.length);
+      const id = stem.startsWith('agent-') ? stem.slice(6) : stem;
+      listed.add(id);
+      if (typeof cache[id] !== 'string') pending.push([id, join(dir, f)]);
+    }
+  }
+  let complete = true; let added = 0;
+  for (const [id, f] of pending) {
+    if (now() > deadline) { complete = false; break; }
+    try {
+      const meta = JSON.parse(readFileSync(f, 'utf8'));
+      cache[id] = meta && typeof meta.name === 'string' && meta.name ? meta.name : '';
+      added += 1;
+    } catch { /* unreadable or half-written: tried again next call */ }
+  }
+  for (const id of listed) if (typeof cache[id] === 'string' && cache[id]) names.set(id, cache[id]);
+  if (added) writeTextAtomic(file, JSON.stringify(cache));
+  return { names, complete };
+}
+
 // --- F14 ---------------------------------------------------------------------
 export function overdueNotices(p, { minutes = OVERDUE_DEFAULT_MINUTES, now = Date.now() } = {}) {
   if (!(minutes > 0)) return [];
@@ -305,7 +355,7 @@ export async function logLongRunSummary(p) {
     if (!p || !p.agent_id) return null;
     const lr = await import('./long-run.mjs');
     if (lr.stepsSoFar(p.agent_id) < lr.LONG_RUN_FIRST) return null;
-    const name = agentNames(p.transcript_path, p.session_id).get(p.agent_id) || null;
+    const name = agentNames(p.transcript_path, p.session_id, [p.agent_id]).get(p.agent_id) || null;
     const row = lr.longRunSummaryRow(p, { transcript: resolveAgentTranscript(p), name });
     if (row) lr.logLongRun(row);
     return row;
@@ -358,13 +408,18 @@ export function peerMessageNote(p, { knownPeers = [] } = {}) {
   const workers = readWorkers(p.session_id, { transcriptPath: p.transcript_path });
   const running = [...workers].filter(([, w]) => w.running).map(([id]) => id);
   if (!running.length) return null;
-  const names = agentNames(p.transcript_path, p.session_id);
-  // Own subagent, running or not: not a peer session.
-  for (const id of workers.keys()) if (id === to || names.get(id) === to) return null;
-  for (const n of names.values()) if (n === to) return null;
-  // (a) the target wrote to this session: sending to it is a reply.
-  // Already warned, or already known as a sender: skip the transcript scan.
+  // Cheap answers first (0.36.6): an agent id of this session, or a target already warned about or known as a sender. Each is a silent
+  // null with no side effect, as it was when the sidecar scan came before them.
+  for (const id of workers.keys()) if (id === to) return null;
   if (hasClaim('peer-warned', p.session_id, to) || hasClaim('peer-known', p.session_id, to)) return null;
+  // Own subagent by name, running or not: not a peer session. Every sidecar is consulted, through the per-session name index, so only
+  // sidecars new since the last call are read. If the index could not be finished within its time budget the answer is not known:
+  // stay silent (fail open) and let the next call carry on, rather than call a worker of this session a stranger.
+  const { names, complete } = agentNameIndex(p.transcript_path, p.session_id);
+  for (const id of workers.keys()) if (names.get(id) === to) return null;
+  for (const n of names.values()) if (n === to) return null;
+  if (!complete) return null;
+  // (a) the target wrote to this session: sending to it is a reply.
   if (p.transcript_path && receivedPeers(p.transcript_path).has(norm(to))) { claimOnce('peer-known', p.session_id, to); return null; }
   if (!claimOnce('peer-warned', p.session_id, to)) return null;
   const list = running.map((id) => names.get(id) || workers.get(id).agent_type || id);
