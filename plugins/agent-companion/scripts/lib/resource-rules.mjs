@@ -684,7 +684,8 @@ export function sampleTree(rootPid, {
   // while it runs), so a missing or unreadable list there is "unknown", never "no links".
   const shells = tree.filter(isMsys);
   let links = [];
-  if (jobOn) links = [];
+  // An unreadable member list (listed: false) is not exact membership: the msys link read stays as the fallback.
+  if (jobOn && job.listed !== false) links = [];
   else if (shells.length) {
     links = msys({ near: [...new Set(shells.map(exeDir).filter(Boolean))] });
     if (links?.length) tree = walk([...extra, ...links]);

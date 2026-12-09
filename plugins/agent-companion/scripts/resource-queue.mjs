@@ -358,7 +358,10 @@ export async function runUnderQueue({
     // ever starts (detached, orphaned, msys exec chains) inherits it. The helper was started above, so it stays outside.
     if (sampler.helper && jobWanted && lease.id) {
       sampler.job = makeJobMeter(sampler.helper, { name: `Local\\ac-lease-${lease.id}`, ...(io.jobMeterOpts ?? {}) });
+      // The early signal handlers stay armed across this await (up to the helper's request timeout): a Ctrl-C then still releases the lease.
+      for (const [s, h] of early) process.on(s, h);
       try { await sampler.job.start(); } catch { /* a failed start names its reason; the parent walk stands */ }
+      for (const [s, h] of early) process.off(s, h);
     }
   }
   let child;
@@ -445,6 +448,11 @@ export async function runUnderQueue({
   clearInterval(probeTimer);
   stopped = true;
   clearTimeout(reapTimer);
+  // jobReap: one last job read and one last tick record before the helper closes, so a daemon started since the last
+  // tick is a reap target too. Best effort; without it the record is as of the last tick.
+  if (sampler.job && rulesNow?.cpu?.jobReap === true && lease && !lease.off && !lease.released) {
+    try { await Promise.all([sampler.shared?.refresh(), sampler.job.refresh()]); lease.track(); } catch { /* best effort */ }
+  }
   sampler.shared = null; // release's reap reads a fresh snapshot, not the last tick's
   sampler.job = null; // the job handle lives in the helper: closing it ends it, and the job (no kill limit) just stops being watched
   sampler.helper?.close();

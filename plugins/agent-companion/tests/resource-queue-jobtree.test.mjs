@@ -19,7 +19,7 @@ import { makeWorld, baseRules } from './resource-queue-world.mjs';
 const proc = (pid, ppid, name, cpuMs, cmd = name, extra = {}) => ({ pid, ppid, name, cmd, cpuMs, startedAt: null, ...extra });
 const ROOT = 10;
 
-// ---------------------------------------------------------------- detached database server (the pd7 shape)
+// ---------------------------------------------------------------- detached database server (the detached database server shape)
 
 /**
  * The wrapper (10) started node A, which started a detached `pg-up` node B and exited (A is gone, B's ppid is dead);
@@ -108,6 +108,13 @@ test('the job path makes no ps call: sampleTree with a job never calls its msys 
   assert.equal(calls, 1);
 });
 
+test('an unreadable job member list (listed: false) keeps the msys link read as the fallback', () => {
+  const rows = [proc(ROOT, 1, 'sh.exe', 5, '/usr/bin/sh'), proc(11, ROOT, 'bash.exe', 5, '/usr/bin/bash')];
+  let calls = 0;
+  sampleTree(ROOT, { now: 0, table: () => rows, msys: () => { calls += 1; return []; }, job: { pids: [], listed: false, cpuMs: 10, total: 2, active: 2 } });
+  assert.equal(calls, 1, 'no exact membership, so the links are still read');
+});
+
 // ---------------------------------------------------------------- the job meter
 
 /** A fake helper: jobcreate returns `create`, each jobquery the next of `reads` (then repeats the last). */
@@ -179,7 +186,7 @@ test('startHelper.jobCreate sends the request only for a plain, Local\\-prefixed
 
 // ---------------------------------------------------------------- the wrapper
 
-const wrapperRun = async ({ rules, helper, probe, ledger, rulesCpu }) => {
+const wrapperRun = async ({ rules, helper, probe, ledger, rulesCpu, order }) => {
   let ctx = null; let child = null; let ticks = 0;
   const lease = {
     id: 'lease1', dir: '', trackable: true, bound: false, off: false, cleared: false, released: false,
@@ -191,7 +198,7 @@ const wrapperRun = async ({ rules, helper, probe, ledger, rulesCpu }) => {
     env: { RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '' }, err: () => {}, platform: 'win32', rules: { cpu: rulesCpu ?? {}, rules: [{ id: 'idle', sampleMs: 15 }], ...(rules ?? {}) },
     startHelper: () => helper, snapTtlMs: 15, probeMs: 15,
     acquire: async (c) => { ctx = c; return lease; },
-    spawn: () => { const c = new EventEmitter(); c.pid = 5; c.kill = () => {}; child = c; setTimeout(() => c.emit('exit', 0, null), 5000); return c; },
+    spawn: () => { order?.push('spawn'); const c = new EventEmitter(); c.pid = 5; c.kill = () => {}; child = c; setTimeout(() => c.emit('exit', 0, null), 5000); return c; },
     ledger: { reap: { policy: 'on', firstTickMs: 10, trackMs: 20 }, ...(ledger ?? {}) },
     probe,
   };
@@ -211,22 +218,24 @@ test('wrapper: the job is created before the command starts, the probe gets the 
     jobQuery: async () => ({ ok: true, cpuMs: 4000, total: 3, active: 2, pids: [process.pid, 77] }),
   });
   const { code } = await wrapperRun({
-    helper,
+    helper, order,
     probe: (_pid, o) => { jobOpts.push(o.job ?? null); return { at: Date.now(), active: false, ev: { n: 1 } }; },
   });
   assert.equal(code, 0);
-  assert.deepEqual(order, ['jobCreate Local\\ac-lease-lease1'], 'one job, named after the lease');
+  assert.deepEqual(order, ['jobCreate Local\\ac-lease-lease1', 'spawn'], 'one job, named after the lease, created before the command starts');
   assert.ok(jobOpts.some((j) => j && j.pids.includes(77)), 'the probe received the job pids');
 });
 
 test('wrapper fallback: a job that cannot be created keeps the 0.36.3 probe options and records "job: off (reason)" in the ev', async () => {
-  const helper = baseHelper({ jobCreate: async () => ({ ok: false, reason: 'AssignProcessToJobObject: access denied (5)' }), jobQuery: async () => assert.fail('no job: no reads') });
+  const queried = [];
+  const helper = baseHelper({ jobCreate: async () => ({ ok: false, reason: 'AssignProcessToJobObject: access denied (5)' }), jobQuery: async () => { queried.push('jobQuery'); return null; } });
   const seen = [];
   const { code, lease } = await wrapperRun({
     helper,
     probe: (_pid, o) => { seen.push(o); return { at: Date.now(), active: false, ev: { n: 1 } }; },
   });
   assert.equal(code, 0);
+  assert.deepEqual(queried, [], 'no job: no reads');
   assert.ok(seen.length > 0 && seen.every((o) => !('job' in o)), 'no job option reaches sampleTree: today\'s path');
   assert.match(lease.evs[0].job, /^off \(.*access denied/);
   const r2 = await wrapperRun({ helper, probe: () => null });
@@ -235,9 +244,11 @@ test('wrapper fallback: a job that cannot be created keeps the 0.36.3 probe opti
 });
 
 test('wrapper: cpu.jobTree false never asks for a job and says so', async () => {
-  const helper = baseHelper({ jobCreate: async () => assert.fail('switch off'), jobQuery: async () => assert.fail('switch off') });
+  const asked = [];
+  const helper = baseHelper({ jobCreate: async () => { asked.push('jobCreate'); return null; }, jobQuery: async () => { asked.push('jobQuery'); return null; } });
   const { code, ctx, lease } = await wrapperRun({ helper, rulesCpu: { jobTree: false }, probe: () => null });
   assert.equal(code, 0);
+  assert.deepEqual(asked, [], 'the helper is never asked for a job');
   assert.match(lease.notes[0], /cpu\.jobTree is false/);
   assert.equal(ctx.jobReap, false);
 });

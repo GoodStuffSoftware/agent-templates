@@ -21,7 +21,7 @@
     "jobTree": true,
     "jobTreeNote": "true (the default) puts each leased run in a Windows Job Object (created through ac-proc, no elevation, no limits) so the lease is charged the cpu of every process the command ever started, including children that detach or outlive their parent (database servers, browser engines, console hosts); the old parent walk undercounted those by an order of magnitude. false, a missing native helper (cpu.nativeSampler false), or a job that cannot be created (the host already put the wrapper in a job that refuses nesting, or any assignment error) keeps the previous parent walk plus msys links; status names which. Windows only. Measured 2026-12 on a 32-core, 64 GB Windows 11 workstation.",
     "jobReap": false,
-    "jobReapNote": "false (the default): at lease end only the parent-walk tree is stopped, as before, so a daemon started on purpose (a database server a test run leaves up) survives. true: every live process the lease's job still holds is also recorded and stopped at lease end (pid by pid, only processes that job started). Needs cpu.jobTree. Windows only."
+    "jobReapNote": "false (the default): at lease end only the parent-walk tree is stopped, as before, so a daemon started on purpose (a database server a test run leaves up) survives. true: every live process the lease's job holds at each tracking tick and at command exit is also recorded and stopped at lease end (pid by pid, only processes that job started). Needs cpu.jobTree. Windows only."
   },
   "ram": {
     "reserveMb": null,
