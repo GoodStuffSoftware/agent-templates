@@ -24,6 +24,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PLUGIN_ROOT } from './helpers.mjs';
 import { cleanGitEnv } from '../scripts/lib/git-env.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 // Paths relative to PLUGIN_ROOT, `/`-separated. -z: no quoting of unusual
 // names. cleanGitEnv(): under the pre-push hook GIT_DIR is exported, and in
@@ -65,7 +66,7 @@ test('the plugin has no top-level bin', () => {
 test('bash-exit hook files ship and are wired on PostToolUse and PostToolUseFailure', () => {
   const files = pluginFiles();
   for (const f of ['hooks/bash-exit.mjs', 'hooks/lib/bash-exit.mjs']) assert.ok(files.includes(f), `${f} must ship`);
-  const hooks = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const hooks = hooksConfig().hooks;
   for (const ev of ['PostToolUse', 'PostToolUseFailure']) {
     const hits = (hooks[ev] || []).filter((e) => e.matcher === '^Bash$'
       && e.hooks.some((h) => h.args.some((a) => a.endsWith('/hooks/bash-exit.mjs'))));
@@ -80,7 +81,7 @@ test('bash-exit hook files ship and are wired on PostToolUse and PostToolUseFail
 // carries every function hook; each command hook path must also resolve to a shipped file.
 test('hooks.json names exactly one hooks module and every hook path resolves to a file', () => {
   const files = pluginFiles();
-  const cfg = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8'));
+  const cfg = hooksConfig();
   assert.ok(Array.isArray(cfg.modules), 'hooks.json must have a modules array');
   assert.ok(cfg.modules.length <= 1, `hooks.json "modules" may name at most one module, got ${cfg.modules.length}`);
   assert.equal(cfg.modules.length, 1, 'the function hooks live in one module');

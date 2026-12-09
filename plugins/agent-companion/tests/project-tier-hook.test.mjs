@@ -7,6 +7,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, PLUGIN_ROOT } from './helpers.mjs';
 import { tiersPath } from '../hooks/lib/project-tier.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 function withRepo(config, fn) {
   const fx = makeFixture();
@@ -99,7 +100,7 @@ test('a malformed file, bad stdin and a missing cwd never break the session', ()
 });
 
 test('hooks.json registers it once, under SessionStart, with a timeout', () => {
-  const hooks = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const hooks = hooksConfig().hooks;
   const hits = [];
   for (const [event, entries] of Object.entries(hooks)) {
     for (const e of entries) for (const h of e.hooks || []) if ((h.args || []).some((a) => a.endsWith('/hooks/project-tier.mjs'))) hits.push({ event, h });

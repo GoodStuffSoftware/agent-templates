@@ -21,6 +21,7 @@ import {
 } from '../hooks/lib/delegation.mjs';
 import { acquireLock, releaseLock } from '../hooks/lib/file-lock.mjs';
 import { callerIsSubagent, isMainThread } from '../hooks/lib/context.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const TOOL_INPUT = {
   Bash: { command: 'git status', description: 'Show status' },
@@ -264,7 +265,7 @@ test('never blocked: delegation, messaging, tool discovery, operator questions, 
     'mcp__00000000-0000-4000-8000-000000000000__agent_send', 'mcp__00000000-0000-4000-8000-000000000000__agent_inbox_wait',
   ];
   // 1. The hook is never even invoked for them: hooks.json's matcher is exactly EXECUTION_TOOLS.
-  const hooks = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const hooks = hooksConfig().hooks;
   const entries = hooks.PreToolUse.filter((e) => e.hooks.some((x) => x.args.some((a) => a.endsWith('/hooks/delegation-guard.mjs'))));
   assert.equal(entries.length, 1);
   const re = new RegExp(entries[0].matcher);

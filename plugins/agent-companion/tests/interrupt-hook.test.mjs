@@ -8,6 +8,7 @@ import { writeFileSync, mkdirSync, existsSync, readFileSync, utimesSync } from '
 import { join } from 'node:path';
 import { makeFixture, runHook, PLUGIN_ROOT } from './helpers.mjs';
 import { interruptEventsFile } from '../hooks/lib/interrupted-workers.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 // Backdate the events file: a scan also runs for two minutes after an event (interrupt-and-send race), so a test that wants the quiet case ages it.
 const age = (sid) => { const old = new Date(Date.now() - 3600e3); utimesSync(interruptEventsFile(sid), old, old); };
@@ -108,7 +109,7 @@ test('unknown-event safety: other events, garbage input and subagent payloads wr
     assert.equal(garbled.stderr.trim(), '');
     assert.equal(existsSync(interruptEventsFile('ih-safe2')), false);
     assert.equal(t.prompt().stdout.trim(), '');
-    const hooks = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
+    const hooks = hooksConfig().hooks;
     assert.ok(hooks.Interrupt && hooks.Interrupt[0].hooks[0].args[0].endsWith('/hooks/interrupt-event.mjs'));
   } finally { fx.cleanup(); }
 });

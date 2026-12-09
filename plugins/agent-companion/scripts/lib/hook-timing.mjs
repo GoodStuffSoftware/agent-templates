@@ -33,6 +33,18 @@
 // It is an estimate: it assumes in-process hooks cost what their out-of-process
 // work costs, no extra cost for loading all the hook code in one process, and the
 // same harness spawn cost per process. Everything it produces is labelled E.
+//
+// Dispatcher rows (0.36.4, hooks/dispatch.mjs: one process per event runs the plugin's handlers in worker threads).
+// Three kinds of row share the file:
+//   standalone   no `via`: one hook script in its own process (a hook run outside a dispatcher, or before 0.36.4).
+//   dispatcher   `hook: "dispatch"`: one row per dispatcher process (event, group, handlers started, emitters, chars,
+//                over, conflict, cpu_ms and wall_ms of the whole process).
+//   handler      `via: "dispatch"` and any other hook name: one handler's run inside a dispatcher thread (out, outcome,
+//                chars, thread cpu_ms, handler). A thread is not a process: these rows are never counted as processes,
+//                and their cpu_ms (thread CPU) is already part of the dispatcher row's process CPU, so it is not summed.
+// Process count of any window = dispatcher rows + standalone rows. The no-op rate and the outcomes come from handler
+// rows. A handler row the dispatcher wrote for a handler that timed out or crashed may lack cpu_ms and t0; it is kept.
+// A log with no dispatcher and no handler rows reads exactly as before: `dispatch` is null and nothing else changes.
 
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -58,6 +70,27 @@ const round1 = (x) => (x === null || x === undefined ? null : Math.round(x * 10)
 const sum = (xs) => xs.reduce((a, b) => a + b, 0);
 const stat = (xs) => ({ median: round1(median(xs)), p90: round1(percentile(xs, 90)) });
 
+// The dispatcher's own per-process row.
+export const isDispatcherRow = (r) => !!r && r.hook === 'dispatch';
+// One handler's run inside a dispatcher (a worker thread, not a process).
+export const isHandlerRow = (r) => !!r && r.via === 'dispatch' && r.hook !== 'dispatch';
+// A process: a dispatcher row or a standalone row (no `via`). Handler rows are not.
+export const isProcessRow = (r) => !isHandlerRow(r);
+const isStandaloneRow = (r) => !isHandlerRow(r) && !isDispatcherRow(r);
+
+// A row the readers can use. Every row needs cpu_ms, wall_ms, t0 and t1 as numbers, except a handler row, which the
+// dispatcher may write for a handler that timed out or crashed: that one needs only an end time (t1, else `at`), and
+// gets t0 and wall_ms filled in when absent. cpu_ms may stay absent on it. Anything else is dropped (null).
+function usable(r) {
+  if (!r || typeof r !== 'object') return null;
+  if (num(r.cpu_ms) && num(r.wall_ms) && num(r.t0) && num(r.t1)) return r;
+  if (!isHandlerRow(r)) return null;
+  const t1 = num(r.t1) ? r.t1 : Date.parse(r.at);
+  if (!Number.isFinite(t1)) return null;
+  const wall = num(r.wall_ms) ? r.wall_ms : num(r.t0) ? Math.max(0, t1 - r.t0) : 0;
+  return { ...r, t1, t0: num(r.t0) ? r.t0 : t1 - wall, wall_ms: wall };
+}
+
 // Rows from the rotated file (older) then the live file. A malformed line is skipped.
 export function readTimingRows({ dir = telemetryDir(), files } = {}) {
   const paths = files || [join(dir, HOOK_TIMING_ROTATED), join(dir, HOOK_TIMING_FILE)];
@@ -69,8 +102,8 @@ export function readTimingRows({ dir = telemetryDir(), files } = {}) {
     for (const line of text.split('\n')) {
       if (!line.trim()) continue;
       try {
-        const r = JSON.parse(line);
-        if (r && num(r.cpu_ms) && num(r.wall_ms) && num(r.t0) && num(r.t1)) rows.push(r);
+        const r = usable(JSON.parse(line));
+        if (r) rows.push(r);
       } catch { /* torn or foreign line */ }
     }
   }
@@ -134,16 +167,91 @@ function eventSaving(procs, ev, floor) {
   };
 }
 
+// Dispatcher view (null when the window has no dispatcher and no handler rows, so an old log reads exactly as before).
+//   noOp.rate   percent of handler runs that printed nothing (`out: false`) among handler runs that say (`out` is a
+//               boolean). A row without `out` is left out of both counts.
+//   outcomes    handler runs by `outcome` (ok, timeout, crash, aborted, exit:<n>); a row without one counts as `unknown`.
+//   byHandler   the same per handler (`handler`, else `hook`). A timeout or crash row the dispatcher wrote itself has
+//               cpu_ms 0 (unknown), so it stays out of the CPU figures.
+//   byEvent     dispatcher processes per event: wall ms, handlers started, and the sums of `over` and `conflict`
+//               (both expected 0).
+const flagN = (x) => (num(x) ? x : x ? 1 : 0);
+function dispatchSummary(procs, handlerRows) {
+  const dispatchers = procs.filter(isDispatcherRow);
+  if (!dispatchers.length && !handlerRows.length) return null;
+  const outcomesOf = (rs) => {
+    const o = {};
+    for (const r of rs) { const k = typeof r.outcome === 'string' && r.outcome ? r.outcome : 'unknown'; o[k] = (o[k] || 0) + 1; }
+    return o;
+  };
+  const noOpOf = (rs) => {
+    const known = rs.filter((r) => typeof r.out === 'boolean');
+    const noOp = known.filter((r) => r.out === false).length;
+    return { runs: known.length, noOp, rate: known.length ? round1((100 * noOp) / known.length) : null };
+  };
+  const byHandlerMap = new Map();
+  for (const r of handlerRows) {
+    const h = r.handler || r.hook;
+    if (!byHandlerMap.has(h)) byHandlerMap.set(h, []);
+    byHandlerMap.get(h).push(r);
+  }
+  const byHandler = [...byHandlerMap].map(([handler, rs]) => ({
+    handler, runs: rs.length, noOp: noOpOf(rs), outcomes: outcomesOf(rs),
+    cpuMs: stat(rs.filter((r) => num(r.cpu_ms) && r.outcome !== 'timeout' && r.outcome !== 'crash').map((r) => r.cpu_ms)), wallMs: stat(rs.map((r) => r.wall_ms)),
+    chars: median(rs.filter((r) => num(r.chars)).map((r) => r.chars)),
+  })).sort((a, b) => b.runs - a.runs);
+  const evMap = new Map();
+  for (const r of dispatchers) {
+    const k = r.event || '(no event recorded)';
+    if (!evMap.has(k)) evMap.set(k, []);
+    evMap.get(k).push(r);
+  }
+  const byEvent = [...evMap].map(([event, rs]) => ({
+    event, processes: rs.length, wallMs: stat(rs.map((r) => r.wall_ms)), cpuMs: stat(rs.map((r) => r.cpu_ms)),
+    handlersMedian: median(rs.filter((r) => num(r.handlers)).map((r) => r.handlers)),
+    over: sum(rs.map((r) => flagN(r.over))), conflict: sum(rs.map((r) => flagN(r.conflict))),
+    spilledRuns: rs.filter((r) => num(r.spilled) && r.spilled > 0).length, spilledChars: sum(rs.map((r) => (num(r.spilled) ? r.spilled : 0))),
+  })).sort((a, b) => b.processes - a.processes);
+  return {
+    dispatcherProcesses: dispatchers.length,
+    standaloneProcesses: procs.length - dispatchers.length,
+    handlerRuns: handlerRows.length,
+    noOp: noOpOf(handlerRows),
+    outcomes: outcomesOf(handlerRows),
+    byHandler,
+    byEvent,
+  };
+}
+
 const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
 
 export function analyze(rowsIn) {
-  const rows = rowsIn.filter((r) => r && num(r.cpu_ms) && num(r.wall_ms) && num(r.t0) && num(r.t1));
-  const floor = processFloor(rows);
+  const rows = rowsIn.map(usable).filter(Boolean);
+  // Processes are dispatcher and standalone rows; handler rows (threads inside a dispatcher) are read apart, below.
+  const handlerRows = rows.filter(isHandlerRow);
+  // A dispatcher row that carries no call id takes the call id and tool of a handler row of the same session and event
+  // that ran inside its span, so its tool call still counts as one call (and its two dispatcher processes as two).
+  const hByKey = new Map();
+  for (const h of handlerRows) {
+    if (!h.call) continue;
+    const k = `${h.session_id}\u0000${h.event ?? ''}`;
+    if (!hByKey.has(k)) hByKey.set(k, []);
+    hByKey.get(k).push(h);
+  }
+  const SLACK_MS = 5;
+  const adopt = (r) => {
+    if (!isDispatcherRow(r) || r.call) return r;
+    const h = (hByKey.get(`${r.session_id}\u0000${r.event ?? ''}`) || []).find((x) => x.t0 >= r.t0 - SLACK_MS && x.t1 <= r.t1 + SLACK_MS);
+    return h ? { ...r, call: h.call, tool: r.tool || h.tool } : r;
+  };
+  const procs = rows.filter(isProcessRow).map(adopt);
+  // The floor is the cost of a standalone hook process (what a dispatcher replaces), so a dispatcher row never sets it.
+  const floor = processFloor(rows.filter(isStandaloneRow));
 
   // Events and tool calls (rows with a call id) versus the rest.
   const events = new Map(); // sid|call|event -> procs
   const other = [];
-  for (const r of rows) {
+  for (const r of procs) {
     if (!r.call) { other.push(r); continue; }
     const k = `${r.session_id}\u0000${r.call}\u0000${r.event ?? ''}`;
     if (!events.has(k)) events.set(k, []);
@@ -221,7 +329,7 @@ export function analyze(rowsIn) {
 
   // Each hook's own cost.
   const hookMap = new Map();
-  for (const r of rows) {
+  for (const r of procs) {
     if (!hookMap.has(r.hook)) hookMap.set(r.hook, []);
     hookMap.get(r.hook).push(r);
   }
@@ -248,7 +356,7 @@ export function analyze(rowsIn) {
     if (!dayMap.has(d)) dayMap.set(d, { day: d, processes: 0, toolCalls: 0, cpuMs: 0, processWallMs: 0, toolCallWallMs: 0, estimate: { label: 'E', processesSaved: 0, cpuMsSaved: 0, wallMsSaved: 0 } });
     return dayMap.get(d);
   };
-  for (const r of rows) {
+  for (const r of procs) {
     const d = dayOfRow(r.t1);
     d.processes += 1; d.cpuMs += r.cpu_ms; d.processWallMs += r.wall_ms;
   }
@@ -263,9 +371,9 @@ export function analyze(rowsIn) {
   }));
 
   const tot = {
-    processes: rows.length,
+    processes: procs.length,
     toolCalls: callRows.length,
-    cpuMs: round1(sum(rows.map((r) => r.cpu_ms))),
+    cpuMs: round1(sum(procs.map((r) => r.cpu_ms))),
     estimate: {
       label: 'E',
       processesSaved: sum(callRows.map((c) => c.savedProcs)),
@@ -275,8 +383,8 @@ export function analyze(rowsIn) {
   };
 
   return {
-    from: rows.length ? new Date(Math.min(...rows.map((r) => r.t0))).toISOString() : null,
-    to: rows.length ? new Date(Math.max(...rows.map((r) => r.t1))).toISOString() : null,
+    from: rows.length ? new Date(rows.reduce((m, r) => Math.min(m, r.t0), Infinity)).toISOString() : null,
+    to: rows.length ? new Date(rows.reduce((m, r) => Math.max(m, r.t1), -Infinity)).toISOString() : null,
     floor: { cpuMs: round1(floor.cpuMs), wallMs: round1(floor.wallMs), hook: floor.hook, basis: floor.basis },
     totals: tot,
     byTool,
@@ -284,6 +392,7 @@ export function analyze(rowsIn) {
     byHook,
     otherEvents,
     perDay,
+    dispatch: dispatchSummary(procs, handlerRows),
   };
 }
 
@@ -294,11 +403,12 @@ const rpad = (s, n) => String(s).padStart(n);
 export function renderText(res, windowLabel = '') {
   const L = [];
   L.push(`hook-timing${windowLabel ? ` — ${windowLabel}` : ''}`);
-  if (!res.totals.processes) {
+  if (!res.totals.processes && !res.dispatch) {
     L.push('no hook-timing rows in this window (option hook_timing_telemetry on? file: telemetry/hook-timing.jsonl)');
     return L.join('\n');
   }
   L.push(`rows: ${res.totals.processes} processes, ${res.totals.toolCalls} tool calls, ${res.from} to ${res.to}`);
+  if (res.dispatch) L.push(`processes = ${res.dispatch.dispatcherProcesses} dispatcher + ${res.dispatch.standaloneProcesses} standalone; ${res.dispatch.handlerRuns} handler runs inside dispatchers are threads, not counted`);
   L.push('Time is process start to exit, Node startup included (OS process creation not counted).');
   L.push('');
   L.push('Processes and cost per tool call, by tool (a call = its Pre and Post events together)');
@@ -338,6 +448,27 @@ export function renderText(res, windowLabel = '') {
     L.push('Processes with no tool-call id (session, prompt and subagent events)');
     for (const o of res.otherEvents) {
       L.push(`  ${pad(o.event, 24)}${rpad(o.processes, 7)} processes, cpu med ${f1(o.cpuMs.median)} ms, wall med ${f1(o.wallMs.median)} ms`);
+    }
+  }
+  const d = res.dispatch;
+  if (d) {
+    L.push('');
+    L.push('Dispatcher (measured, not an estimate: processes per call above already count one per event)');
+    L.push('  E above covers standalone processes only; a dispatcher event is one process and saves nothing more.');
+    const oc = Object.entries(d.outcomes).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(', ');
+    L.push(`  handler runs ${d.handlerRuns}; no-op rate ${d.noOp.rate === null ? '-' : `${d.noOp.rate}%`} (${d.noOp.noOp} of ${d.noOp.runs} runs printed nothing); outcomes: ${oc || '-'}`);
+    if (d.byEvent.length) {
+      L.push(`  ${pad('event', 20)}${rpad('processes', 10)}${rpad('wall med', 10)}${rpad('wall p90', 10)}${rpad('handlers', 10)}${rpad('over', 6)}${rpad('conflict', 10)}`);
+      for (const e of d.byEvent) L.push(`  ${pad(e.event, 20)}${rpad(e.processes, 10)}${rpad(f1(e.wallMs.median), 10)}${rpad(f1(e.wallMs.p90), 10)}${rpad(f1(e.handlersMedian), 10)}${rpad(e.over, 6)}${rpad(e.conflict, 10)}`);
+    }
+    const spilledRuns = sum(d.byEvent.map((e) => e.spilledRuns));
+    if (spilledRuns > 0) L.push(`  spilled: ${spilledRuns} dispatcher runs moved ${sum(d.byEvent.map((e) => e.spilledChars))} characters of over-cap context to files`);
+    if (d.byHandler.length) {
+      L.push(`  ${pad('handler', 22)}${rpad('runs', 7)}${rpad('no-op %', 9)}${rpad('cpu med', 9)}${rpad('wall med', 10)}  outcomes`);
+      for (const h of d.byHandler) {
+        const o = Object.entries(h.outcomes).map(([k, v]) => `${k} ${v}`).join(', ');
+        L.push(`  ${pad(h.handler, 22)}${rpad(h.runs, 7)}${rpad(h.noOp.rate === null ? '-' : h.noOp.rate, 9)}${rpad(f1(h.cpuMs.median), 9)}${rpad(f1(h.wallMs.median), 10)}  ${o}`);
+      }
     }
   }
   return L.join('\n');

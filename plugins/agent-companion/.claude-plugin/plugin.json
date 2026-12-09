@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.36.3",
+  "version": "0.36.4",
   "license": "PolyForm-Small-Business-1.0.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
@@ -144,6 +144,12 @@
       "title": "Hook timing telemetry",
       "description": "Record, for every hook process this plugin starts, the hook, event, tool, tool-call id, session, the process's own CPU time and its wall time from process start to exit (Node startup included) in telemetry/hook-timing.jsonl, so the cost of one process per registered hook can be measured from normal use. Passive: never changes a hook's decision, output or exit code; any failure is silent. The file is capped at 8 MB and rotated once (about 16 MB at most). Read it with `node scripts/hook-timing.mjs`. Independent of spawn_telemetry.",
       "default": true
+    },
+    "hook_dispatch_mode": {
+      "type": "string",
+      "title": "Hook dispatch mode",
+      "description": "How the hook dispatcher runs the handlers of one event. \"threads\" (default): each handler runs in its own worker thread inside one dispatcher process. \"processes\": each handler runs in its own process; it is the fallback if threads mode misbehaves. Any other value reads as \"threads\".",
+      "default": "threads"
     },
     "memory_doctor": {
       "type": "boolean",
@@ -997,6 +1003,12 @@
       "description": "Default 60; 0 = off. A background Bash command (run_in_background) that holds an unbounded `until ...; do ... sleep ...; done` or `while` loop is rewritten, by the bash-tail.mjs hook, so the loop ends after this many minutes: it prints `wait-cap: gave up after N min; condition never met` and exits 124, and the agent learns it on the task notification. The deadline is a $SECONDS test inside the loop (no `timeout`, which on Windows Git Bash can be System32's timeout.exe). Loops that already have a bound (timeout, $SECONDS, a counter, date +%s) and foreground commands are left alone. Silent: no transcript note.",
       "default": 60
     },
+    "poll_guard_busy_loop": {
+      "type": "string",
+      "title": "Busy-loop guard (rewrite | warn | off)",
+      "description": "Default rewrite. A Bash or PowerShell loop that polls something outside the shell (a command such as `grep`, `cat`, `ls`, `gh` or `curl`, or a file test) and never pauses starts its check as fast as the machine allows, which loads the whole PC. The bash-tail.mjs hook adds a 2 second pause at the top of the loop body (5 seconds when it reads a background task's output file, with a note to wait for the completion notice instead). rewrite: do that; warn: only the note; off: nothing. A PowerShell loop is denied with the fixed command in the reason unless resource_gate_powershell_rewrite is on. Left alone: loops that already pause or block (`sleep` in any form, Start-Sleep, `wait`, `read`, `tail -f`, `inotifywait`, `gh ... watch`, `timeout N`, `nc -l`, Wait-Job, Wait-Process, ReadLine), counter and compute loops whose condition only tests shell variables, loops whose body reads `$?`, `for` loops, `while read` loops, and text inside quotes, heredocs and PowerShell here-strings. The `poll_guard` option turns this off too.",
+      "default": "rewrite"
+    },
     "shared_resources_line": {
       "type": "boolean",
       "title": "Shared resources line",
@@ -1414,7 +1426,7 @@
     "poll_guard": {
       "type": "boolean",
       "title": "Polling-wake guard",
-      "description": "Hint on ScheduleWakeup/Monitor when recent wakes are a short-interval poll producing no new work (cache-advisor guard b). Advisory only — never blocks.",
+      "description": "Hint on ScheduleWakeup/Monitor when recent wakes are a short-interval poll producing no new work (cache-advisor guard b). Advisory for ScheduleWakeup and Monitor. The busy-loop fix (poll_guard_busy_loop) is part of it: off here turns that off too.",
       "default": true
     },
     "worker_wait_advisory": {

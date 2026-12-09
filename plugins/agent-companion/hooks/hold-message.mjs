@@ -9,7 +9,8 @@
 //                 mcp__ccd_session_mgmt__send_message with `session_id`), blocks ONCE with the missing ids. Never a second block.
 // Fails open on every path.
 
-import { openSync, readSync, closeSync, fstatSync, existsSync, readFileSync } from 'node:fs';
+import { openSync, readSync, closeSync, fstatSync, existsSync } from 'node:fs';
+import { readStdinRaw } from './lib/hook-io.mjs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 
@@ -20,7 +21,7 @@ const holdFilePath = () => join(process.env.AGENT_COMPANION_STATE_DIR || join(pr
 if (process.argv[process.argv.indexOf('--event') + 1] === 'pre') {
   let none = false;
   try { none = !existsSync(holdFilePath()); } catch { none = false; }
-  if (none) { try { readFileSync(0); } catch { /* no stdin */ } process.exit(0); }
+  if (none) { try { readStdinRaw(); } catch { /* no stdin */ } process.exit(0); }
 }
 const { readStdin, passthrough, deny, recordDenial } = await import('./lib/context.mjs');
 const { MESSAGE_LINE, releaseActionDeny, withoutSelf, clearInstruction, notePendingMessages, readPendingMessages, settlePendingMessages, takeOwedMessages, INSTALL_CMD_RE, noteInstaller } = await import('./lib/release-watch-state.mjs');

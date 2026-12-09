@@ -6,6 +6,7 @@ import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, PLUGIN_ROOT } from './helpers.mjs';
 import { NOTE_MAX } from '../hooks/lib/routine-placement.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const CREATE = 'mcp__scheduled-tasks__create_scheduled_task';
 const UPDATE = 'mcp__scheduled-tasks__update_scheduled_task';
@@ -124,7 +125,7 @@ test('other tools and empty stdin: silent, exit 0', () => {
 });
 
 test('registered in hooks.json with a matcher for both tools, and declared in plugin.json', () => {
-  const hooks = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8'));
+  const hooks = hooksConfig();
   const entry = hooks.hooks.PreToolUse.find((e) => JSON.stringify(e).includes('routine-placement.mjs'));
   assert.ok(entry);
   const re = new RegExp(entry.matcher);

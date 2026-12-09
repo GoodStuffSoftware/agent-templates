@@ -68,11 +68,12 @@
 //   (90 s). Stale entries are removed by whoever notices.
 
 import {
-  mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, unlinkSync, statSync, existsSync,
+  mkdirSync, writeFileSync, appendFileSync, readFileSync, readdirSync, renameSync, unlinkSync, statSync, existsSync,
 } from 'node:fs';
 import {
-  BOX, ruleOf, limitsFor, loadRules, capacityOf, claudeHome, ramReserveMb, liveVerdict, liveCeilingMs, appendClear, recentClears, appendGrant, readGrants, summarizeGrants, scanStrays, NAME_RE, processTable,
+  BOX, ruleOf, limitsFor, loadRules, capacityOf, claudeHome, ramReserveMb, liveVerdict, liveCeilingMs, appendClear, recentClears, appendGrant, readGrants, summarizeGrants, scanStrays, NAME_RE, processTable, nativeSamplerOn,
 } from './lib/resource-rules.mjs';
+import { snapOnce } from './lib/win-proc.mjs';
 import {
   reapTree, reapOrphans, readTree, writeTree, removeTree, listTrees, recordTree, normalizePolicy, parseNever,
   processSnapshot, realKill, treeFile, planReap,
@@ -99,10 +100,19 @@ export const DEFAULT_ANNOUNCE_MS = 60_000;
 export const DEFAULT_STALE_MS = 90_000;
 export const DEFAULT_HEARTBEAT_MS = 20_000;
 export const DEFAULT_SAMPLE_MS = 300;
+export const STATUS_SAMPLE_MS = 1000; // `status` can afford a longer window than admission's 300 ms
+// Smoothing of the cpu-busy figure (cpu.busyHalfLifeS, cpu.busyStaleS in the rules file). Tuned on this project's 32-core
+// Windows dev box, where one 300 ms sample swung 19.8 to 31.8 busy cores around a true 25: a 10 s half-life brings that
+// within about 1.5 cores, and a file older than 30 s no longer describes the machine. Other hosts can change both.
+export const DEFAULT_BUSY_HALF_LIFE_S = 10;
+export const DEFAULT_BUSY_STALE_S = 30;
 export const DEFAULT_HEAVY_MAX_WAIT_MS = 600_000;
 export const DEFAULT_LOAD_PCT = 90; // busy share of the cores above which admission slows
 export const DEFAULT_SLICE_FILES = 6; // test files per worker in one slice of a long pass
 export const DEFAULT_QUEUE_MAX_WAIT_MS = 30 * 60_000; // a full run's queue wait
+// How long a ledger that errors with a transient code is retried before the queue fails open. 60 s is a chosen default,
+// long enough for an antivirus scan or indexer pass over the ledger folder to finish; CI_LOCAL_LEDGER_RETRY_MS changes it.
+export const DEFAULT_LEDGER_RETRY_MS = 60_000;
 export const DEFAULT_EXPRESS_MAX_WAIT_MS = 5 * 60_000; // a targeted run's wait
 const LEGACY_MAX_AGE_MS = 45 * 60 * 1000; // the old mutex's own age cap
 // A live holder's lock is never stolen inside this window. The slowest thing done under the lock is the
@@ -118,7 +128,24 @@ export const BACKFILL_MAX_PASSES = 6;
 // The tombstone of a cleared lease outlives 300 s for as long as the old holder's pid lives (see readState).
 const TOMBSTONE_MAX_AGE_MS = 7 * 24 * 3600_000;
 const DEBRIS_MAX_AGE_MS = 600_000; // *.tmp-* / *.stale-* left by a crash between write and rename
+// Transient on Windows: an antivirus scanner, the search indexer or a reader without share-delete holds the file or folder
+// for a moment, and open, rename and unlink fail with one of these (graceful-fs retries rename for the same three).
+// Anything else (ENOSPC, EROFS, ENOENT of the ledger root, a bug) will not clear by waiting.
 const ADMIT_RETRY_CODES = ['EPERM', 'EBUSY', 'EACCES'];
+const isTransientFsError = (err) => ADMIT_RETRY_CODES.includes(err?.code);
+
+// Run a sync ledger step; on a transient error retry with backoff (50 ms doubling to 2 s) until `ctx.ledgerRetryMs` has
+// passed, then rethrow with `retriedMs` set. A non-transient error is rethrown at once (retriedMs 0).
+function retryLedgerStep(ctx, fn) {
+  const start = ctx.now();
+  for (let attempt = 0; ; attempt += 1) {
+    try { return fn(); } catch (err) {
+      const elapsed = ctx.now() - start;
+      if (!isTransientFsError(err) || elapsed >= ctx.ledgerRetryMs) { err.retriedMs = isTransientFsError(err) ? elapsed : 0; throw err; }
+      ctx.sleep(Math.max(1, Math.min(50 * 2 ** attempt, 2000, ctx.ledgerRetryMs - elapsed)));
+    }
+  }
+}
 export const MAX_RESERVATION_MS = 4 * 3600_000; // a reservation never lasts longer than this
 export const MAX_PAUSE_MS = 4 * 3600_000; // nor does a hold on one's own queued entries
 
@@ -293,12 +320,13 @@ export function resolveBudgetConfig(env = process.env, { cores = availableParall
   const staleMs = posInt(env, 'CI_LOCAL_BUDGET_STALE_MS', DEFAULT_STALE_MS, warnings);
   const heavyMaxWaitMs = posInt(env, 'CI_LOCAL_HEAVY_MAX_WAIT_MS', DEFAULT_HEAVY_MAX_WAIT_MS, warnings);
   const queueMaxWaitMs = posInt(env, 'CI_LOCAL_QUEUE_MAX_WAIT_MS', DEFAULT_QUEUE_MAX_WAIT_MS, warnings);
+  const ledgerRetryMs = posInt(env, 'CI_LOCAL_LEDGER_RETRY_MS', DEFAULT_LEDGER_RETRY_MS, warnings, { min: 0 });
   const expressMaxWaitMs = posInt(env, 'CI_LOCAL_EXPRESS_MAX_WAIT_MS', DEFAULT_EXPRESS_MAX_WAIT_MS, warnings);
   const reserve = Math.min(posInt(env, 'CI_LOCAL_RESERVE', defaultReserve(cores), warnings, { min: 0 }), Math.max(0, cores - 1));
   const loadPct = Math.min(100, posInt(env, 'CI_LOCAL_LOAD_PCT', DEFAULT_LOAD_PCT, warnings));
   const sliceFactor = posInt(env, 'CI_LOCAL_SLICE', DEFAULT_SLICE_FILES, warnings, { min: 0 });
   return {
-    off, cores, budget, heavyCost, heavyMax, express, maxFull, pollMs, staleMs, heavyMaxWaitMs, queueMaxWaitMs, expressMaxWaitMs,
+    off, cores, budget, heavyCost, heavyMax, express, maxFull, pollMs, staleMs, heavyMaxWaitMs, queueMaxWaitMs, ledgerRetryMs, expressMaxWaitMs,
     reserve, loadPct, sliceFactor,
     heartbeatMs: DEFAULT_HEARTBEAT_MS, announceMs: DEFAULT_ANNOUNCE_MS, sampleMs: DEFAULT_SAMPLE_MS,
     dir: budgetDir(env), warnings,
@@ -308,8 +336,9 @@ export function resolveBudgetConfig(env = process.env, { cores = availableParall
 const CTX_KEYS = [
   'dir', 'budget', 'heavyCost', 'heavyMax', 'express', 'maxFull', 'pollMs', 'staleMs',
   'heartbeatMs', 'announceMs', 'sampleMs', 'off', 'legacyDir', 'foreignDirs', 'legacyUnits', 'heavyMaxWaitMs',
-  'queueMaxWaitMs', 'expressMaxWaitMs', 'reserve', 'loadPct', 'sliceFactor', 'rules', 'session', 'project', 'freemem', 'totalmem', 'delay',
-  'reap', 'reapSeams', 'live', 'liveCfg', 'stuck', 'mirrorDir',
+  'queueMaxWaitMs', 'ledgerRetryMs', 'expressMaxWaitMs', 'reserve', 'loadPct', 'sliceFactor', 'rules', 'session', 'project', 'freemem', 'totalmem', 'delay',
+  'reap', 'reapSeams', 'live', 'liveCfg', 'stuck', 'mirrorDir', 'jobCpu', 'sampleNote', 'jobReap',
+  'busyHalfLifeS', 'busyStaleS', 'rawSample',
 ];
 
 // ---------------------------------------------------------------- live capacity (scripts/lib/live-capacity.mjs)
@@ -374,6 +403,16 @@ export function reapPlan(opts = {}) {
   return out;
 }
 
+/** The reaper's own snapshot: the native helper's one-shot on Windows (unless rules.cpu.nativeSampler is false), else the PowerShell / ps path. */
+export function defaultReapTable({ native = snapOnce, fallback = processSnapshot, on = nativeSamplerOn, platform = process.platform } = {}) {
+  if (platform === 'win32' && on()) {
+    let rows = null;
+    try { rows = native(); } catch { rows = null; }
+    if (Array.isArray(rows)) return rows;
+  }
+  return fallback();
+}
+
 export function reapSettings(o = {}) {
   let r = o.reap ?? null;
   if (!r) {
@@ -381,7 +420,7 @@ export function reapSettings(o = {}) {
     try { r.policy = opt('reap_policy', 'on'); r.never = opt('reap_never', ''); } catch { /* defaults: on, nothing extra */ }
   }
   const seam = o.reapSeams?.table;
-  const tableFn = typeof seam === 'function' ? seam : Array.isArray(seam) ? () => seam : () => processSnapshot();
+  const tableFn = typeof seam === 'function' ? seam : Array.isArray(seam) ? () => seam : () => defaultReapTable();
   return {
     policy: normalizePolicy(r.policy),
     never: parseNever(r.never ?? ''),
@@ -449,12 +488,18 @@ function makeCtx(o = {}) {
   ctx.repo = o.repo ?? ((o.env ?? process.env).CI_BUDGET_REPO || repoLabel(ctx.worktree));
   ctx.env = o.env ?? process.env;
   ctx.rules ??= loadRules(ctx.env);
+  // cpu.busyHalfLifeS: 0 or null is the kill switch (raw samples, no file). Absent means the default.
+  const cpuRules = ctx.rules?.cpu ?? {};
+  if (ctx.busyHalfLifeS === undefined) ctx.busyHalfLifeS = 'busyHalfLifeS' in cpuRules ? cpuRules.busyHalfLifeS : DEFAULT_BUSY_HALF_LIFE_S;
+  if (ctx.busyStaleS === undefined) ctx.busyStaleS = 'busyStaleS' in cpuRules ? cpuRules.busyStaleS : DEFAULT_BUSY_STALE_S;
   ctx.session = o.session ?? (ctx.env.CLAUDE_CODE_SESSION_ID || '');
   ctx.project = o.project ?? projectLabel(ctx.worktree);
   ctx.freemem = o.freemem ?? freemem;
   ctx.totalmem = o.totalmem ?? totalmem;
   ctx.delay = o.delay ?? ((ms) => new Promise((r) => { setTimeout(r, ms); }));
-  ctx.sampler = o.sampler ?? (() => sampleBusyCores({ ms: ctx.sampleMs }));
+  // An injected `sampler` stays raw. The default smooths the sample (see smoothedBusy); `rawSample(ms)` is a test seam.
+  const rawSample = ctx.rawSample ?? ((ms) => sampleBusyCores({ ms }));
+  ctx.sampler = o.sampler ?? (() => smoothedBusy(ctx, rawSample(ctx.sampleMs)));
   ctx.registerExit = o.registerExit ?? true;
   ctx.timeoutMs = o.timeoutMs ?? Infinity;
   ctx.heartbeat = o.heartbeat ?? 'worker';
@@ -468,19 +513,49 @@ function makeCtx(o = {}) {
  * Busy cores over a window: sum over cores of (1 - idle share). Spawns nothing.
  * `read` and `sleep` are injectable so a test can feed fixed cpu times.
  */
-export function sampleBusyCores({ ms = DEFAULT_SAMPLE_MS, sleep = sleepMs, read = cpus } = {}) {
+export function sampleBusyCores({ ms = DEFAULT_SAMPLE_MS, sleep = sleepMs, read = cpus, platform = process.platform } = {}) {
   const a = read();
   sleep(ms);
   const b = read();
   let busy = 0;
   for (let i = 0; i < Math.min(a.length, b.length); i += 1) {
     const ta = a[i].times; const tb = b[i].times;
-    const sum = (t) => t.user + t.nice + t.sys + t.idle + t.irq;
+    // libuv's `sys` on Windows is KernelTime - IdleTime, which already contains interrupt time, so adding `irq` there
+    // counts it twice and inflates the total. Other systems report irq separately.
+    const sum = (t) => t.user + t.nice + t.sys + t.idle + (platform === 'win32' ? 0 : t.irq);
     const total = sum(tb) - sum(ta);
     const idle = tb.idle - ta.idle;
     if (total > 0) busy += Math.min(1, Math.max(0, 1 - idle / total));
   }
   return busy;
+}
+
+/**
+ * Steady cpu-busy figure: an exponentially weighted moving average of the raw samples, shared by every process through
+ * `<ledger>/cpu-sample.json` = {v:1, ts, busy, ewma}. alpha = 1 - 2^(-dt / halfLife), so a burst reaches half its size after
+ * one half-life. A missing, corrupt or stale (older than busyStaleS) file restarts the average at the raw sample.
+ * busyHalfLifeS 0 or null: returns the raw sample and touches no file. Concurrent writers: the last rename wins, which is
+ * harmless because each has folded in a fresh sample. The file is advisory; any fs error falls back to the raw sample.
+ */
+export function smoothedBusy(ctx, raw) {
+  const half = Number(ctx.busyHalfLifeS);
+  if (!ctx.busyHalfLifeS || !(half > 0) || !Number.isFinite(raw)) return raw;
+  const file = join(ctx.dir, 'cpu-sample.json');
+  const now = ctx.now();
+  let ewma = raw;
+  try {
+    const prev = JSON.parse(readFileSync(file, 'utf8'));
+    const dt = (now - prev.ts) / 1000;
+    const stale = Number(ctx.busyStaleS);
+    if (prev.v === 1 && Number.isFinite(prev.ewma) && Number.isFinite(dt) && dt >= 0 && dt <= (stale > 0 ? stale : DEFAULT_BUSY_STALE_S)) {
+      ewma = prev.ewma + (1 - 2 ** (-dt / half)) * (raw - prev.ewma);
+    }
+  } catch { /* missing or corrupt: start from the raw sample */ }
+  try {
+    mkdirSync(ctx.dir, { recursive: true });
+    writeAtomic(ctx, file, { v: 1, ts: now, busy: raw, ewma });
+  } catch { /* advisory */ }
+  return ewma;
 }
 
 /**
@@ -547,7 +622,7 @@ function writeAtomic(ctx, file, obj) {
   writeFileSync(tmp, JSON.stringify(obj));
   for (let attempt = 0; ; attempt += 1) {
     try { renameSync(tmp, file); return; } catch (err) {
-      if (attempt >= 8 || !['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) { tryUnlink(tmp); throw err; }
+      if (attempt >= 8 || !isTransientFsError(err)) { tryUnlink(tmp); throw err; }
       ctx.sleep(10 + attempt * 10); // Windows: a reader holds the target for a moment
     }
   }
@@ -1272,7 +1347,7 @@ function heldAtGrant(ctx, state) {
 /**
  * One row in grants.jsonl per grant (docs/resource-queue.md): ts, id, kind, label, project, requested
  * ({box, <lane>: units}), ramMb, waitedMs, waitedBy ({resource: ms} while it waited), limiting (the resources
- * that blocked it at any point), backfilled (+ backfillKind room | shadow | extra, shadowAt, see evaluateFit; expDurMs of the
+ * that blocked it at any point), backfilled (+ backfillKind blocked | safe-extra | room | shadow | extra, shadowAt, see evaluateFit; expDurMs of the
  * request; blockedBy up to 3 ids that blocked it while it waited; agedHead when its cpu need was capped), overCapacity (+ overCap: what it went over), held ({box, ramMb}
  * before this grant). Never throws.
  */
@@ -1364,9 +1439,14 @@ function createLease(ctx, {
       try { writeFileSync(file, JSON.stringify({ ...rec, heartbeatAt: ctx.now() }), { flag: 'wx' }); } catch { /* raced */ }
     }
   };
-  heartbeat = bindPid > 0
-    ? { stop: () => Promise.resolve(), stopSync() {}, setRecord() {} }
-    : startHeartbeat(ctx, { leaseFile: file, hbFile, clearedFile, rec: { ...rec }, beat, onCleared });
+  try {
+    heartbeat = bindPid > 0
+      ? { stop: () => Promise.resolve(), stopSync() {}, setRecord() {} }
+      : startHeartbeat(ctx, { leaseFile: file, hbFile, clearedFile, rec: { ...rec }, beat, onCleared });
+  } catch (err) { // no half-made lease: the caller never sees this one, so it must not stay in the ledger (a retry would grant twice)
+    tryUnlink(file); tryUnlink(hbFile); mirrorLease(ctx, id, null); tryUnlink(actFile);
+    throw err;
+  }
 
   const lease = {
     id, kind, dir: ctx.dir, waitedMs, file, clearedFile, actFile,
@@ -1431,9 +1511,24 @@ function createLease(ctx, {
         if (!Array.isArray(table)) return null;
         const costMs = Date.now() - t0;
         const tree = recordTree(table, ctx.pid, { prev: readTree(ctx.dir, id), now: ctx.now(), costMs });
+        // Job Object (leg B), supplied by the wrapper: the lease's cpu total, and the live members. A job whose
+        // members escaped the parent walk (a detached daemon) joins the recorded tree only when cpu.jobReap is on,
+        // so the reaper can stop it at lease end; otherwise the recorded tree is what it always was.
+        let jc = null;
+        try { jc = typeof ctx.jobCpu === 'function' ? ctx.jobCpu() : null; } catch { jc = null; }
+        if (tree && ctx.jobReap === true && Array.isArray(jc?.pids)) {
+          const have = new Set(tree.procs.map((p) => p.pid));
+          for (const r of table) {
+            if (!jc.pids.includes(r.pid) || have.has(r.pid) || r.pid === ctx.pid || r.creationTime == null) continue;
+            tree.procs.push({ pid: r.pid, creationTime: r.creationTime, image: r.name, parentPid: r.ppid });
+          }
+        }
         if (tree) writeTree(ctx.dir, id, tree);
         if (tree && liveOn(ctx)) {
-          const u = tracker.add(tree, table, ctx.now(), rec.units + rec.heavy * ctx.heavyCost);
+          let note = null;
+          try { note = typeof ctx.sampleNote === 'function' ? ctx.sampleNote() : null; } catch { note = null; }
+          const u = tracker.add(tree, table, ctx.now(), rec.units + rec.heavy * ctx.heavyCost,
+            { totalCpuMs: Number.isFinite(jc?.cpuMs) ? jc.cpuMs : null, note });
           if (u) writeUse(ctx.dir, id, u);
         }
         if (tree) {
@@ -1790,7 +1885,7 @@ export function acquire(opts = {}) {
 
 /** Non-mutating snapshot of the ledger. `sample: false` skips the 300 ms cpu sample. */
 export function status(opts = {}) {
-  const ctx = makeCtx({ ...opts, log: opts.log ?? (() => {}) });
+  const ctx = makeCtx({ sampleMs: STATUS_SAMPLE_MS, ...opts, log: opts.log ?? (() => {}) });
   const state = readState(ctx, { reclaim: opts.sweep !== false, cheap: true }); // a status call sweeps too (cheap: no process-table call)
   const t = totals(ctx, state);
   const now = ctx.now();
@@ -1836,7 +1931,7 @@ export function formatStatus(st) {
     + (st.maxFull ? `; at most ${st.maxFull} full runs` : ''));
   lines.push(st.busyCores === null
     ? '  outside load: not sampled'
-    : `  outside load: ~${st.external} cores (cpu busy ${st.busyCores} cores, minus our held units)`);
+    : `  outside load: ~${st.external} cores (busy cores not explained by held units: services, Defender, tool calls, and leased jobs above their charge)`);
   if (st.loadThreshold !== undefined) {
     lines.push(`  load guard: ${st.reserve} cores kept idle for interactive work and hooks; admission slows above ${st.loadThreshold} busy cores`
       + (st.loaded === null ? '' : st.loaded ? ' (loaded now: new workers admitted one per lane)' : ' (not loaded now)'));
@@ -1965,11 +2060,58 @@ export function headShadow(ctx, state, now, free, need, ramOf) {
 }
 
 /**
+ * The spare a blocked head leaves whatever order its holders release in, with no duration used (0.36.4). A head starts the first
+ * moment free + (released leases) covers its need, so its deficit D = need.box - free.box is covered by SOME set of releasable
+ * leases whose box total is at least D. Whatever that set is, the spare at the head's start is at least
+ * min{s - D : s >= D, s = box total of a subset}, and its RAM and cpu are at least the least RAM / cpu of such a subset. A request
+ * charged within that spare cannot move the head's start, even if it never ends. `free` = {box, cpu|null, ram}, `need` = {box, cpu,
+ * ram}; `cpuOf(lease)` is the cpu a release frees. Pid-bound daemons never release and are left out. Returns {box, cpu|null, ram}
+ * or null (the head is not box-short, or the releasable leases cannot cover D: no bound).
+ */
+export function orderFreeExtra(ctx, state, now, free, need, ramOf, cpuOf) {
+  const D = need.box - free.box;
+  if (!(D > 1e-9)) return null;
+  const items = [];
+  for (const l of state.leases) {
+    if (l.boundPid > 0) continue;
+    const b = charge(ctx, l);
+    if (!(b > 0)) continue;
+    items.push({ b, ram: Math.max(0, num(ramOf(l))), cpu: Math.max(0, num(cpuOf(l))) });
+  }
+  // Sums below D, by exact (milli-unit) key, each with the least RAM and cpu of a subset reaching it. A subset that reaches D is
+  // recorded as a result at once: any larger subset has a larger sum and at least the same RAM and cpu.
+  const key = (x) => Math.round(x * 1000);
+  let states = new Map([[0, { s: 0, ram: 0, cpu: 0 }]]);
+  let minS = Infinity; let minRam = Infinity; let minCpu = Infinity;
+  for (const it of items) {
+    const next = new Map(states);
+    for (const st of states.values()) {
+      const s = st.s + it.b; const ram = st.ram + it.ram; const cpu = st.cpu + it.cpu;
+      if (s >= D - 1e-9) {
+        minS = Math.min(minS, s); minRam = Math.min(minRam, ram); minCpu = Math.min(minCpu, cpu);
+      } else {
+        const k = key(s); const cur = next.get(k);
+        if (!cur) next.set(k, { s, ram, cpu });
+        else { cur.ram = Math.min(cur.ram, ram); cur.cpu = Math.min(cur.cpu, cpu); }
+      }
+    }
+    if (next.size > 4000) return null; // no bound rather than an unsafe one
+    states = next;
+  }
+  if (!Number.isFinite(minS)) return null;
+  return {
+    box: Math.max(0, minS - D),
+    ram: free.ram + minRam - need.ram,
+    cpu: free.cpu === null ? null : free.cpu + minCpu - need.cpu,
+  };
+}
+
+/**
  * Does request `req` fit right now, behind the tickets ahead of `id`? Pure on
  * (ctx, state). `external` is the sampled outside load (null: not sampled, the
  * box check is skipped and `needsSample` says so); only the part past the budget's
  * headroom is charged (countedExternal). Returns {ok, reasons[{resource, text}], needsSample, policy, passed (head ids gone ahead of),
- * passes [{id, kind, shadowAt}], backfillKind (the most speculative kind used: shadow > extra > room), shadowAt, blockedBy, agedHead}.
+ * passes [{id, kind, shadowAt}], backfillKind (the most speculative kind used: shadow > extra > room > safe-extra > blocked), shadowAt, blockedBy, agedHead}.
  *
  * Backfill (EASY, Slurm sched/backfill with the head as the one shadow reservation): a later request may go ahead of a waiting head
  * that shares only the box when it fits now and (room) the head still fits afterwards on box, cpu and RAM; or (extra) it uses only
@@ -1977,6 +2119,10 @@ export function headShadow(ctx, state, now, free, need, ramOf) {
  * A request with no history gets room and extra only. A head waiting past the aging limit is not passed at all (its cpu need is
  * capped instead, so it can start), unless it waits on a named lane the request does not use: then room passes still apply.
  * A request that shares a named lane with the head stays strict FIFO.
+ *
+ * Safe extra (0.36.4): past a box-short head that the passes above do not let it pass (aged, or at the pass cap), a request still
+ * goes ahead when its charge, RAM and cpu fit in orderFreeExtra's spare, which holds for any release order and any duration. It
+ * reserves nothing and does not count as a pass on the head (the pass cap guards the speculative passes only).
  */
 function evaluateFit(ctx, state, req, id, external, load = null) {
   const reasons = [];
@@ -2035,6 +2181,12 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
   const ownAged = Boolean(mine) && ageMs > 0 && now - num(mine.createdAt) >= ageMs;
   const cpuReq = ownAged ? capCpu(cpuWanted) : cpuWanted;
   const passes = []; const blockedBy = []; let reservedCpu = 0;
+  // Needs of the heads this request passed without reserving anything (blocked and safe-extra passes): they start before any head
+  // behind them, so a later head's deficit is counted on top of them (else one spare could be spent against two heads).
+  let ahBox = 0; let ahRam = 0; let ahCpu = 0;
+  const cpuOfRelease = (l) => (l.kind === 'run' && !l.measure?.charge && now - num(l.startedAt) < cfg.warmingMs
+    ? Math.max(l.use?.cpu ?? 0, l.expCpu ?? declaredOf(ctx, l)) // a warming lease frees its promise too (the commit term of cpuRoom)
+    : Math.max(0, l.use?.cpu ?? 0)); // an unmeasured lease is credited nothing: the bound must not exceed what a release frees
   for (const e of ahead) {
     // A ticket ahead that is itself held or passed over cannot take anything now, so it blocks no one.
     if (passedOver(state, e)) continue;
@@ -2047,7 +2199,7 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     const headRam = live && e.expRamMb > 0 ? e.expRamMb : e.ramMb;
     const headAged = ageMs > 0 && now - num(e.createdAt) >= ageMs;
     const headCpuRaw = e.kind === 'run' && e.expCpu != null ? e.expCpu : headDecl;
-    const headCpu = headCpuRaw; // an aged head blocks the shadow and extra passes below (lane relief and the blocked pass aside)
+    const headCpu = headAged ? capCpu(headCpuRaw) : headCpuRaw; // an aged head asks for its capped cpu, as its own admission does
     // A head blocked on a named lane this request does not use (it waits for the lane, not the box or cpu) gets lane relief: a
     // room pass (box and RAM still fit after the grant), with no pass cap, no aging stop and no cpu term. Part of the aging rule.
     const laneBlocked = backfillOn && ageMs > 0 && headAged && Object.entries(e.resources ?? {}).find(([n, u]) => n !== BOX && u > 0 && u > capacityOf(ctx.rules, ctx.env, n) - (held[n] ?? 0));
@@ -2061,6 +2213,7 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
       const eFitsNow = boxLimit - t.held - reservedBox >= headBox;
       if (!eFitsNow) {
         passed.push(e.id); passes.push({ id: e.id, kind: 'blocked', shadowAt: 0 });
+        ahBox += headBox; ahRam += headRam > 0 ? headRam : 0; ahCpu += headCpu;
         continue;
       }
     }
@@ -2098,6 +2251,18 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
           reservedBox += headBox; reservedRam += headRam || 0; reservedCpu += headCpu;
           continue;
         }
+      }
+    }
+    if (backfillOn && shared.length === 1 && shared[0] === BOX && !normalPass && !laneBlocked) {
+      // Safe extra: the head starts when its deficit is covered by some leases releasing; the spare at that moment is bounded
+      // from below over every release order (orderFreeExtra), so a request inside it cannot delay the head.
+      const ox = orderFreeExtra(ctx, state, now, {
+        box: boxLimit - t.held - countedExt - reservedBox, cpu: cpuRoom === null ? null : cpuRoom - reservedCpu, ram: ramFree - reservedRam,
+      }, { box: headBox + ahBox, cpu: headCpu + ahCpu, ram: (headRam > 0 ? headRam : 0) + ahRam }, ramOf, cpuOfRelease);
+      if (ox && chargeReq <= ox.box && ramReq <= ox.ram && (ox.cpu === null || cpuReq <= ox.cpu)) {
+        passed.push(e.id); passes.push({ id: e.id, kind: 'safe-extra', shadowAt: 0 });
+        ahBox += headBox; ahRam += headRam > 0 ? headRam : 0; ahCpu += headCpu;
+        continue; // nothing reserved: the head's start is unchanged whatever this request does
       }
     }
     const agedNote = !headAged ? '' : laneBlocked ? ` (aged; waits on ${laneBlocked[0]})` : ' (waited past the aging limit, nothing goes ahead)';
@@ -2159,7 +2324,7 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     // No ticket ahead: the box holders (largest charge first) are what it waits on.
     blockedBy.push(...state.leases.filter((l) => charge(ctx, l) > 0).sort((a, b) => charge(ctx, b) - charge(ctx, a)).slice(0, 3).map((l) => l.id));
   }
-  const rank = { blocked: 0, room: 1, extra: 2, shadow: 3 };
+  const rank = { blocked: 0, 'safe-extra': 0.5, room: 1, extra: 2, shadow: 3 };
   const top = passes.reduce((a, p) => (!a || rank[p.kind] > rank[a.kind] ? p : a), null);
   const shadows = passes.filter((p) => p.shadowAt > 0).map((p) => p.shadowAt);
   return {
@@ -2195,11 +2360,25 @@ export async function acquireResources(opts = {}) {
   const req = normalizeRequest(ctx, opts);
   for (const w of req.warnings) ctx.log(w);
   if (ctx.off) return noopRunLease(req);
-  try {
-    mkdirSync(ctx.dir, { recursive: true });
-  } catch (err) {
-    ctx.log(`resource-queue: the ledger directory ${ctx.dir} is unusable (${err.code || err.message}); running without the queue.`);
+  // Every fail-open is recorded: one best-effort row in bypass.jsonl (stderr only if that append fails too) and a log line
+  // that says how long the ledger was retried.
+  const failOpen = (site, err, retriedMs) => {
+    const code = err.code || err.message;
+    const row = {
+      at: ctx.now(), site, code, retried_ms: Math.round(retriedMs), label: String(opts.label ?? ''),
+      resources: { ...(req.box > 0 ? { [BOX]: req.box } : {}), ...req.named },
+      ...(ctx.project ? { project: ctx.project } : {}), ...(ctx.repo ? { repo: ctx.repo } : {}), ...(ctx.worktree ? { worktree: ctx.worktree } : {}),
+    };
+    try { appendFileSync(join(ctx.dir, 'bypass.jsonl'), `${JSON.stringify(row)}\n`); } catch (e) {
+      console.error(`resource-queue: could not record the bypass in ${join(ctx.dir, 'bypass.jsonl')} (${e.code || e.message}): ${JSON.stringify(row)}`);
+    }
+    ctx.log(`resource-queue: ${site === 'mkdir' ? `the ledger directory ${ctx.dir} is unusable` : `the ledger failed at ${site}`} (${code}) after retrying ${(retriedMs / 1000).toFixed(1)} s; running without the queue.`);
     return noopRunLease(req);
+  };
+  try {
+    retryLedgerStep(ctx, () => mkdirSync(ctx.dir, { recursive: true }));
+  } catch (err) {
+    return failOpen('mkdir', err, err.retriedMs ?? 0);
   }
   const label = String(opts.label ?? '');
   const begin = ctx.now();
@@ -2229,6 +2408,12 @@ export async function acquireResources(opts = {}) {
     if (dt > 0) for (const r of prevBlockers) waitedBy[r] = (waitedBy[r] ?? 0) + dt / prevBlockers.length;
   };
   let lastBlockedBy = []; // the latest blockers named by an evaluation (ticket ids ahead, else the biggest box holders)
+  // Idempotent grant: once createLease has returned, this request owns that lease and never takes another. A transient
+  // error after that point (before the ticket is dropped, or while the admit lock is released) is swallowed by the poll
+  // guard and the next poll would otherwise grant again, leaving the first lease as an orphan that holds capacity until
+  // the stale rules reclaim it. Returning the lease we already hold is cheaper and safer than a second grant or a
+  // lookup in the ledger: the lease object (heartbeat, tracker) exists only here, and nothing is written twice.
+  let granted = null;
   const grant = (units, s, extra = {}) => {
     const alive = req.bindPid > 0 && ctx.isAlive(req.bindPid);
     if (req.bindPid > 0 && !alive) ctx.log(`resource-queue: the bound pid ${req.bindPid} is not running any more; the lease belongs to this process instead.`);
@@ -2238,6 +2423,7 @@ export async function acquireResources(opts = {}) {
       limits: opts.limits ?? null, monitored: Boolean(opts.monitored), group: req.group, bindPid: alive ? req.bindPid : 0,
       ...(req.box > 0 && liveOn(ctx) ? { ukey: keys.exact, key2: keys.coarse, cls, expCpu: exp ? exp.cpu : null, expRamMb: exp ? exp.ramMb : 0, expDurMs: exp?.durMs ?? null } : {}),
     });
+    granted = lease;
     accrue(ctx.now());
     recordGrant(ctx, lease, {
       label, box: units, named: req.named, ramMb: req.ramMb, waitedMs: ctx.now() - begin,
@@ -2246,10 +2432,13 @@ export async function acquireResources(opts = {}) {
     return lease;
   };
   try {
-    writeFileSync(ticketFile, JSON.stringify(ticket), { flag: 'wx' });
+    // A failed attempt may have created the file before it failed (write or close): drop it so the retry's 'wx' does not hit EEXIST.
+    retryLedgerStep(ctx, () => {
+      try { writeFileSync(ticketFile, JSON.stringify(ticket), { flag: 'wx' }); } catch (e) { tryUnlink(ticketFile); throw e; }
+    });
   } catch (err) {
-    ctx.log(`resource-queue: the ledger failed (${err.code || err.message}); running without the queue.`);
-    return noopRunLease(req);
+    dropTicket();
+    return failOpen('ticket-create', err, err.retriedMs ?? 0);
   }
   const unregister = register(ctx, dropTicket);
   let lastAnnounce = -Infinity; let lastPos = -1; let announced = false;
@@ -2257,8 +2446,10 @@ export async function acquireResources(opts = {}) {
   // cloud_test_hint_min: one line per wait, once the queue has held this job that long (0 = off).
   const hintMs = Math.max(0, Number(opt('cloud_test_hint_min', 10)) || 0) * 60_000; let hinted = false;
   let excluded = 0; let lastTick = begin; let lastPolicy = false; // time held or passed over does not count toward the bounded wait
+  let ledgerFailSince = null; // first poll in the current run of transient ledger errors
   try {
     for (;;) {
+      try { // per-poll guard (body not re-indented, to keep the diff small): a transient ledger error skips this poll and keeps the ticket
       // The sweep: every join and every poll evaluates the rules over every holder and ticket.
       const state = readState(ctx, { reclaim: true });
       for (const r of state.reclaimed) {
@@ -2288,6 +2479,7 @@ export async function acquireResources(opts = {}) {
           });
           dropTicket();
           for (const ps of f.passes ?? []) { // starvation bound: count this pass on every head we went ahead of
+            if (ps.kind === 'safe-extra') continue; // provably does not move the head's start: it spends no cap
             const pf = join(ctx.dir, `ticket-${ps.id}.passed`);
             try {
               const cur = readPassed(pf);
@@ -2357,12 +2549,22 @@ export async function acquireResources(opts = {}) {
         const hint = cloudQueueHint(ctx.worktree, waited);
         if (hint) ctx.log(hint);
       }
+      ledgerFailSince = null;
+      } catch (err) {
+        if (granted) { // the lease exists: hand it over, whatever came after it; never fall through to a second grant
+          dropTicket(); unregister();
+          if (announced) ctx.log(`resource-queue: granted ${wantsText(req)} after ${Math.round((ctx.now() - begin) / 1000)} s.`);
+          return granted;
+        }
+        if (err.code === 'EBUDGETTIMEOUT' || !isTransientFsError(err)) throw err;
+        ledgerFailSince ??= ctx.now();
+        if (ctx.now() - ledgerFailSince >= ctx.ledgerRetryMs) { err.retriedMs = ctx.now() - ledgerFailSince; throw err; }
+      }
       await ctx.delay(ctx.pollMs);
     }
   } catch (err) {
     if (err.code === 'EBUDGETTIMEOUT') throw err;
-    ctx.log(`resource-queue: the ledger failed (${err.code || err.message}); running without the queue.`);
-    return noopRunLease(req);
+    return failOpen('poll', err, err.retriedMs ?? 0);
   } finally {
     dropTicket();
     unregister();
@@ -2392,7 +2594,7 @@ function holderOut(ctx, l, units, stale, now) {
     units, ramMb: l.ramMb || 0, startedAt: num(l.startedAt) || null, heartbeatAt: hb || null,
     // Live capacity: declared size, what it is charged now, and what its tree measured (null: not tracked or no sample yet).
     declared: declaredOf(ctx, l), charged: charge(ctx, l),
-    measured: l.measure ? { cpu: l.measure.cpu, ramMb: l.measure.ramMb, n: l.measure.n, ageMs: l.measure.ageMs, warm: l.measure.warm, fresh: l.measure.fresh } : null,
+    measured: l.measure ? { cpu: l.measure.cpu, ramMb: l.measure.ramMb, n: l.measure.n, ageMs: l.measure.ageMs, warm: l.measure.warm, fresh: l.measure.fresh, ...(l.measure.src ? { src: l.measure.src } : {}) } : null,
     expected: l.expCpu != null ? { cpu: l.expCpu, ramMb: l.expRamMb || 0 } : null,
     ageMs: Math.max(0, now - num(l.startedAt)), heartbeatAgeMs: Math.max(0, now - hb),
     lastActivityAt: l.act ? l.act.activeAt : null, idleMs: l.act ? Math.max(0, now - l.act.activeAt) : null,
@@ -2419,7 +2621,7 @@ export function resourceStatus(opts = {}) {
   const generatedAt = Date.now();
   const base = { schema: 'resource-queue-status', schemaVersion: STATUS_SCHEMA_VERSION, ok: true, generatedAt };
   try {
-    const ctx = makeCtx({ ...opts, log: () => {}, registerExit: false });
+    const ctx = makeCtx({ sampleMs: STATUS_SAMPLE_MS, ...opts, log: () => {}, registerExit: false });
     const state = readState(ctx, { reclaim: opts.sweep !== false, cheap: true }); // sweeps expired, dead and over-ceiling entries; no process-table call, no admit lock
     // The orphan pass takes a process snapshot (slow), so only a caller that asks (the status CLI) pays for it; hooks never do.
     if (opts.reap === true && opts.sweep !== false) reapOrphanPass(ctx, 'sweep');
@@ -2575,7 +2777,7 @@ export function formatResourceStatus(st) {
         h.stuck || h.overTime || h.idleFlag || h.hbStale
           ? `[flagged live holder: ${h.stuck?.policy === 'release' ? 'released at the next sweep (stuck), or when it exits' : `released by the sweep at ${h.ceilingMs ? `${dur(h.ceilingMs)} held` : 'no ceiling (never)'}, or when it exits`}; release by hand: ${h.releaseCommand}]` : ''].filter(Boolean).join(' ');
       const liveTxt = h.measured || (h.charged != null && h.charged !== h.declared)
-        ? `  declared ${h.declared} / charged ${h.charged}${h.measured ? ` / measured ${h.measured.cpu} cpu ${h.measured.ramMb} MB${h.measured.warm && h.measured.fresh ? '' : ' (warming up or stale: charged as declared)'}` : ' (expected from history)'}` : '';
+        ? `  declared ${h.declared} / charged ${h.charged}${h.measured ? ` / measured ${h.measured.cpu} cpu ${h.measured.ramMb} MB${h.measured.warm && h.measured.fresh ? '' : ' (warming up or stale: charged as declared)'}${h.measured.src ? ` [${h.measured.src}]` : ''}` : ' (expected from history)'}` : '';
       lines.push(`  ${h.kind.padEnd(8)} pid ${String(h.pid).padEnd(7)} ${h.units}u${liveTxt}  age ${dur(h.ageMs)}  heartbeat ${h.heartbeatAgeMs === null ? 'n/a' : `${dur(h.heartbeatAgeMs)} ago`}`
         + `${h.idleMs !== null ? `  idle ${dur(h.idleMs)}` : ''}  ${h.project || ''} ${h.worktree}${h.label ? `  [${h.label}]` : ''}${h.session ? `  session ${h.session.slice(0, 8)}` : ''}${flags ? `  ${flags}` : ''}`);
     }

@@ -186,7 +186,7 @@ export const REGISTRY = [
     benefit: obs('characters read per watch check (release-watch status: summary, --flags-only or --json instead of the full text), trending down') },
 
   // --- Telemetry (infrastructure: no prompt text, cost still reported) ------------------------------------------
-  { id: 'telemetry', class: T, options: ['telemetry_*', 'hook_timing_telemetry', 'holdout_*'], hooks: ['telemetry-send.mjs', 'settings-journal.mjs', 'interrupt-event.mjs'], guards: [],
+  { id: 'telemetry', class: T, options: ['telemetry_*', 'hook_timing_telemetry', 'hook_dispatch_mode', 'holdout_*'], hooks: ['telemetry-send.mjs', 'settings-journal.mjs', 'interrupt-event.mjs', 'dispatch.mjs'], guards: [],
     cost: 'none', infrastructure: true, saving: none('measurement for the other features'), benefit: null },
 
   { id: 'feature_ledger', class: T, options: ['feature_ledger'], hooks: [], guards: [], cost: 'none', infrastructure: true, saving: none('measurement for the other features'), benefit: null },

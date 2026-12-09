@@ -6,6 +6,7 @@ import { writeFileSync, mkdirSync, readFileSync, existsSync, readdirSync, rmSync
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { makeFixture, runHook, PLUGIN_ROOT, childEnv, realTmpdir } from './helpers.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const URL1 = 'https://claude.ai/artifact/TestArtifactAAAA1';
 const URL2 = 'https://claude.ai/artifact/TestArtifactBBBB2';
@@ -254,7 +255,7 @@ test('CLI simulate prints the directive once, nothing the second time, and never
 });
 
 test('hooks are registered and the option defaults on', () => {
-  const hooks = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const hooks = hooksConfig().hooks;
   const has = (ev, re, file) => hooks[ev].some((g) => re.test(g.matcher || '') && g.hooks.some((h) => h.args.join(' ').includes(file)));
   assert.ok(has('PostToolUse', /ArtifactComments/, 'artifact-watch.mjs'));
   assert.ok(has('SessionStart', /resume/, 'artifact-watch-start.mjs'));

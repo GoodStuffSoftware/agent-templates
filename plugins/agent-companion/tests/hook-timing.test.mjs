@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, writeFileSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, runScript, readJsonl, PLUGIN_ROOT } from './helpers.mjs';
-import { analyze, judgeEvent, median, percentile, readTimingRows, inWindow } from '../scripts/lib/hook-timing.mjs';
+import { analyze, judgeEvent, median, percentile, readTimingRows, inWindow, renderText } from '../scripts/lib/hook-timing.mjs';
 
 const tele = (fx, name = 'hook-timing.jsonl') => join(fx.stateDir, 'telemetry', name);
 const rowsOf = (fx, name) => (existsSync(tele(fx, name)) ? readJsonl(tele(fx, name)) : []);
@@ -256,6 +256,164 @@ test('CLI: --day and --json; text output names parallel or sequence and labels t
     const none = runScript('scripts/hook-timing.mjs', ['--day', '2025-01-01']);
     assert.equal(none.status, 0);
     assert.match(none.stdout, /no hook-timing rows/);
+  } finally { fx.cleanup(); }
+});
+
+// ------------------------------------------------ dispatcher rows (0.36.4) --
+// One dispatcher process per event: its own row (hook "dispatch") and one row per handler run inside it (via "dispatch").
+const disp = (o) => row({ hook: 'dispatch', group: 'g', handlers: 3, emitters: 1, chars: 10, over: false, conflict: false, ...o });
+const hrow = (o) => row({ via: 'dispatch', out: false, outcome: 'ok', chars: 0, ...o });
+// Call d1 (Bash): a Pre dispatcher (3 handlers: one printed, one printed nothing, one timed out) and a Post dispatcher (2 handlers, both silent).
+const D1 = [
+  disp({ call: 'd1', cpu_ms: 90, wall_ms: 70, t0: 1000, t1: 1070, handlers: 3, emitters: 1, chars: 40 }),
+  hrow({ hook: 'spawn-guard', handler: 'spawn-guard', call: 'd1', cpu_ms: 12, wall_ms: 20, t0: 1010, t1: 1030, out: true, chars: 40 }),
+  hrow({ hook: 'bash-tail', handler: 'bash-tail', call: 'd1', cpu_ms: 8, wall_ms: 15, t0: 1010, t1: 1025 }),
+  // The dispatcher writes this one itself when it ends a handler: cpu_ms 0 means unknown.
+  hrow({ hook: 'slow-one', handler: 'slow-one', call: 'd1', cpu_ms: 0, wall_ms: 58, t0: 1010, t1: 1068, outcome: 'timeout' }),
+  disp({ event: 'PostToolUse', call: 'd1', cpu_ms: 50, wall_ms: 40, t0: 2000, t1: 2040, handlers: 2, emitters: 0, chars: 0 }),
+  hrow({ hook: 'bash-exit', handler: 'bash-exit', event: 'PostToolUse', call: 'd1', cpu_ms: 6, wall_ms: 12, t0: 2005, t1: 2017 }),
+  hrow({ hook: 'bash-tail', handler: 'bash-tail', event: 'PostToolUse', call: 'd1', cpu_ms: 5, wall_ms: 10, t0: 2005, t1: 2015, outcome: 'crash' }),
+];
+
+test('dispatcher rows: handler rows are threads, not processes; the process count is dispatcher rows plus standalone rows', () => {
+  const res = analyze([...D1, ...C3]); // C3: one standalone process of another call
+  assert.equal(res.totals.processes, 3, '2 dispatcher + 1 standalone; the 5 handler rows add none');
+  assert.equal(res.totals.toolCalls, 2);
+  assert.equal(res.dispatch.dispatcherProcesses, 2);
+  assert.equal(res.dispatch.standaloneProcesses, 1);
+  assert.equal(res.dispatch.handlerRuns, 5);
+  const bash = res.byTool.find((t) => t.tool === 'Bash');
+  assert.equal(bash.calls, 2);
+  assert.equal(bash.processesPerCall.mean, 1.5, 'd1 = 2 processes, c3 = 1');
+  assert.equal(bash.processesPerCall.max, 2);
+  // Process CPU is the dispatcher's: thread CPU of the handlers is already inside it and is not summed again.
+  assert.deepEqual(bash.cpuMsPerCall, { median: 95, p90: 140 }); // d1: 90 + 50 = 140; c3: 50
+  assert.equal(res.totals.cpuMs, 90 + 50 + 50);
+  // Handler rows never reach the per-hook process table or the per-day process count.
+  assert.deepEqual(res.byHook.map((h) => h.hook).sort(), ['a', 'dispatch']);
+  assert.equal(res.byHook.find((h) => h.hook === 'dispatch').processes, 2);
+  assert.equal(res.perDay[0].processes, 3);
+  // No estimate for a dispatcher event: it is one process already.
+  assert.equal(bash.estimate.processesSavedPerCall, 0);
+  assert.equal(res.floor.hook, null);
+  assert.equal(res.floor.cpuMs, 50, 'the floor is the standalone process, never the dispatcher');
+});
+
+test('dispatcher rows: no-op rate, outcomes, per handler and per event', () => {
+  const res = analyze(D1);
+  const d = res.dispatch;
+  assert.deepEqual(d.noOp, { runs: 5, noOp: 4, rate: 80 }, 'only spawn-guard printed');
+  assert.deepEqual(d.outcomes, { ok: 3, timeout: 1, crash: 1 });
+  const tail = d.byHandler.find((h) => h.handler === 'bash-tail');
+  assert.equal(tail.runs, 2);
+  assert.deepEqual(tail.outcomes, { ok: 1, crash: 1 });
+  assert.deepEqual(tail.noOp, { runs: 2, noOp: 2, rate: 100 });
+  assert.deepEqual(d.byHandler.find((h) => h.handler === 'spawn-guard').noOp, { runs: 1, noOp: 0, rate: 0 });
+  const slow = d.byHandler.find((h) => h.handler === 'slow-one');
+  assert.deepEqual(slow.outcomes, { timeout: 1 });
+  assert.equal(slow.cpuMs.median, null, 'a timed-out handler has no CPU figure (cpu_ms 0 is "unknown")');
+  assert.equal(slow.wallMs.median, 58);
+  assert.equal(d.byHandler.find((h) => h.handler === 'bash-tail').cpuMs.median, 8, 'the crash row is out of the CPU figure, the ok row (8) stays');
+  const pre = d.byEvent.find((e) => e.event === 'PreToolUse');
+  assert.equal(pre.processes, 1);
+  assert.equal(pre.wallMs.median, 70);
+  assert.equal(pre.handlersMedian, 3);
+  assert.deepEqual([pre.over, pre.conflict], [0, 0]);
+  const withConflict = analyze([disp({ call: 'x', cpu_ms: 1, wall_ms: 1, t0: 5, t1: 6, over: 2, conflict: true })]).dispatch.byEvent[0];
+  assert.deepEqual([withConflict.over, withConflict.conflict], [2, 1]);
+  assert.deepEqual([pre.spilledRuns, pre.spilledChars], [0, 0]);
+  const spilled = analyze([disp({ call: 'y', cpu_ms: 1, wall_ms: 1, t0: 5, t1: 6, spilled: 1200 }), disp({ call: 'z', cpu_ms: 1, wall_ms: 1, t0: 8, t1: 9 })]).dispatch.byEvent[0];
+  assert.deepEqual([spilled.spilledRuns, spilled.spilledChars], [1, 1200]);
+});
+
+test('dispatcher rows: a handler row with no `out` or no `outcome` is left out of that count, never guessed', () => {
+  const res = analyze([
+    hrow({ hook: 'a', call: 'k1', cpu_ms: 1, wall_ms: 1, t0: 1, t1: 2, out: true }),
+    hrow({ hook: 'a', call: 'k1', cpu_ms: 1, wall_ms: 1, t0: 3, t1: 4, out: undefined, outcome: undefined }),
+    hrow({ hook: 'b', handler: 'b', call: 'k1', cpu_ms: 1, wall_ms: 1, t0: 5, t1: 6, out: false, outcome: 'exit:1' }),
+  ]).dispatch;
+  assert.deepEqual(res.noOp, { runs: 2, noOp: 1, rate: 50 });
+  assert.deepEqual(res.outcomes, { ok: 1, unknown: 1, 'exit:1': 1 });
+});
+
+test('dispatcher rows: a window of old and new rows counts processes both ways; extra unknown fields are tolerated', () => {
+  const mixed = [...C1, ...D1.map((r) => ({ ...r, future_field: { x: 1 } }))];
+  const res = analyze(mixed);
+  assert.equal(res.totals.processes, 5 + 2);
+  assert.equal(res.totals.toolCalls, 2);
+  assert.equal(res.dispatch.standaloneProcesses, 5);
+  // The standalone event still carries estimate E (c1: 3 + 2 processes), the dispatcher one adds none.
+  assert.equal(res.totals.estimate.processesSaved, 3);
+});
+
+test('dispatcher rows: a dispatcher row with no call id takes the call of the handlers that ran inside it', () => {
+  const rows = D1.map((r) => (r.hook === 'dispatch' ? { ...r, call: undefined, tool: undefined } : r));
+  const res = analyze(rows);
+  assert.equal(res.totals.toolCalls, 1, 'both dispatcher processes join call d1');
+  assert.equal(res.byTool[0].tool, 'Bash');
+  assert.equal(res.byTool[0].processesPerCall.mean, 2);
+  assert.equal(res.otherEvents.length, 0);
+});
+
+test('dispatcher rows: readTimingRows keeps a dispatcher-written timeout row without cpu or start time, and still drops other rows missing them', () => {
+  const fx = makeFixture();
+  try {
+    mkdirSync(join(fx.stateDir, 'telemetry'), { recursive: true });
+    const bare = { hook: 'slow-one', via: 'dispatch', event: 'PreToolUse', session_id: 's1', outcome: 'timeout', at: new Date(BASE + 500).toISOString() };
+    const lines = [
+      JSON.stringify(bare),
+      JSON.stringify({ hook: 'standalone-no-cpu', event: 'PreToolUse', t0: BASE, t1: BASE + 5, wall_ms: 5 }), // dropped as before
+      JSON.stringify({ hook: 'h', via: 'dispatch', outcome: 'timeout' }), // no end time at all: dropped
+      JSON.stringify(D1[0]),
+    ];
+    writeFileSync(tele(fx), `${lines.join('\n')}\n`);
+    const rows = readTimingRows();
+    assert.deepEqual(rows.map((r) => r.hook), ['slow-one', 'dispatch']);
+    assert.equal(rows[0].t1, BASE + 500);
+    assert.equal(rows[0].wall_ms, 0);
+    assert.equal(inWindow(rows, { sinceMs: BASE + 400, untilMs: BASE + 600 }).length, 1, 'a derived end time lets the window cut it');
+  } finally { fx.cleanup(); }
+});
+
+test('no dispatcher rows: the numbers are exactly those of the old reader, and `dispatch` is null', () => {
+  const rows = [...C1, ...C3, ...C2, ...S1];
+  const res = analyze(rows);
+  assert.equal(res.dispatch, null);
+  assert.equal(res.totals.processes, 8);
+  assert.equal(res.totals.toolCalls, 3);
+  assert.equal(res.totals.cpuMs, 40 + 45 + 42 + 40 + 35 + 50 + 36 + 60);
+  assert.equal(res.perDay[0].processes, 7);
+  assert.equal(res.floor.cpuMs, 35);
+  assert.deepEqual(res.totals.estimate, { label: 'E', processesSaved: 3, cpuMsSaved: 105, wallMsSaved: 30 });
+  assert.deepEqual(res.byHook.map((h) => h.hook).sort(), ['a', 'b', 'c', 'd', 'e', 'f', 'g']);
+  assert.equal(res.byHook.find((h) => h.hook === 'a').processes, 2);
+  assert.deepEqual(res.byTool.find((t) => t.tool === 'Bash').processesPerCall, { mean: 3, median: 3, max: 5 });
+  // An unrelated `via` value is not a dispatcher row either.
+  assert.equal(analyze(rows.map((r) => ({ ...r, via: 'cli' }))).totals.processes, 8);
+  assert.match(renderText(res, 'w'), /rows: 8 processes, 3 tool calls/);
+  assert.doesNotMatch(renderText(res, 'w'), /Dispatcher/);
+});
+
+test('renderText: the dispatcher section names process split, no-op rate and outcomes', () => {
+  const t = renderText(analyze([...D1, ...C3]), 'w');
+  assert.match(t, /rows: 3 processes, 2 tool calls/);
+  assert.match(t, /processes = 2 dispatcher \+ 1 standalone; 5 handler runs inside dispatchers are threads, not counted/);
+  assert.match(t, /no-op rate 80% \(4 of 5 runs printed nothing\)/);
+  assert.match(t, /outcomes: ok 3, timeout 1, crash 1/);
+  assert.match(t, /PreToolUse\s+1\s+70/);
+  assert.match(t, /bash-tail\s+2\s+100/);
+});
+
+test('CLI: a log with dispatcher rows reports the dispatcher section in --json', () => {
+  const fx = makeFixture();
+  try {
+    mkdirSync(join(fx.stateDir, 'telemetry'), { recursive: true });
+    writeFileSync(tele(fx), [...D1, ...C3].map((r) => JSON.stringify(r)).join('\n') + '\n');
+    const j = runScript('scripts/hook-timing.mjs', ['--day', '2026-10-16', '--json']);
+    assert.equal(j.status, 0, j.stderr);
+    assert.equal(j.json.totals.processes, 3);
+    assert.equal(j.json.dispatch.handlerRuns, 5);
+    assert.equal(j.json.dispatch.noOp.rate, 80);
   } finally { fx.cleanup(); }
 });
 

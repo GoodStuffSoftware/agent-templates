@@ -9,6 +9,7 @@ import { makeFixture, runHook, decisionOf, readJsonl } from './helpers.mjs';
 import { briefSketch, sketchSimilarity, briefBody, firstUserText } from '../hooks/lib/brief-match.mjs';
 import { redoNote, REDO_NOTE } from '../hooks/lib/redo-alert.mjs';
 import { LOOKUP_DENY_REASON, WRITER_DENY_REASON, isNamedOrExempt } from '../hooks/lib/scope-tripwire.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 // --- Fixtures -------------------------------------------------------------------------
 
@@ -210,7 +211,7 @@ test('tripwire: the plugin\'s appended clauses do not name files (the brief prop
 });
 
 test('hooks.json registers the tripwire on Write only', () => {
-  const hooks = JSON.parse(readFileSync(new URL('../hooks/hooks.json', import.meta.url), 'utf8'));
+  const hooks = hooksConfig();
   const e = hooks.hooks.PreToolUse.find((x) => x.hooks.some((h) => h.args.join(' ').includes('scope-tripwire.mjs')));
   assert.ok(e);
   assert.equal(e.matcher, '^Write$');

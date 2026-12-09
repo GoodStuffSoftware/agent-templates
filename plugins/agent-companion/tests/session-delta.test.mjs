@@ -295,7 +295,7 @@ test('resumed session with no snapshot: rule added after t0 only; changed files 
 });
 
 test('hooks.json registers both events; the option is declared', () => {
-  const hooks = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const hooks = hooksConfig().hooks;
   const has = (ev, arg) => hooks[ev].some((g) => g.hooks.some((h) => (h.args || []).some((a) => a.endsWith('session-delta.mjs')) && h.args.includes(arg)));
   assert.ok(has('SessionStart', 'snapshot'));
   assert.ok(has('UserPromptSubmit', 'diff'));
@@ -315,6 +315,7 @@ test('garbage stdin fails open', () => {
 // Integration with the rules CLI (0.31.15): `rules.mjs add` stamps `added` on the raw
 // file entry; compileRule() drops it, so the catch-up hook must read it from the raw file.
 import { runScript } from './helpers.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 test('a rule added through rules.mjs add after session start is reported (snapshot path)', () => {
   const fx = makeFixture();

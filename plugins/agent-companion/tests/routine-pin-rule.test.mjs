@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, PLUGIN_ROOT } from './helpers.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const CLOUD = 'hooks/cloud-routine-pin.mjs';
 const CHECK = 'hooks/routine-pin-check.mjs';
@@ -194,7 +195,7 @@ test('placement note, create in a model-keyed folder (model not known yet): says
 });
 
 test('hook registrations: RemoteTrigger pre, scheduled-task create post, option declared', () => {
-  const h = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const h = hooksConfig().hooks;
   const pre = h.PreToolUse.find((e) => JSON.stringify(e).includes('cloud-routine-pin.mjs'));
   assert.ok(pre && new RegExp(pre.matcher).test('RemoteTrigger'));
   assert.ok(!new RegExp(pre.matcher).test('Agent'));

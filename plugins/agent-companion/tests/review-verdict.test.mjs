@@ -9,6 +9,7 @@ import { makeFixture, runHook, readJsonl, PLUGIN_ROOT } from './helpers.mjs';
 import { telemetryDir } from '../hooks/lib/context.mjs';
 import { parseVerdict } from '../hooks/lib/review-verdict.mjs';
 import { evalMetric, emptyState, readSpawnRows } from '../scripts/lib/decision-register.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const REVIEW_BRIEF = 'TYPE: code-review\nROLE: reviewer\nReview the diff.';
 const post = (o = {}) => ({
@@ -118,7 +119,7 @@ test('copies declared_risk, project_tier and tier_source from the reviewer spawn
 });
 
 test('hooks.json registers the hook on PostToolUse ^Agent$ only', () => {
-  const h = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const h = hooksConfig().hooks;
   const groups = (h.PostToolUse || []).filter((g) => g.hooks.some((x) => x.args.some((a) => a.endsWith('review-verdict.mjs'))));
   assert.equal(groups.length, 1);
   assert.equal(groups[0].matcher, '^Agent$');

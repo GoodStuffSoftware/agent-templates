@@ -1,0 +1,747 @@
+[
+  {
+    "id": "pretooluse.spawn-guard",
+    "event": "PreToolUse",
+    "matcher": "^Agent$",
+    "args": [
+      "spawn-guard.mjs"
+    ],
+    "timeout": 10,
+    "updatesInputFor": "^Agent$"
+  },
+  {
+    "id": "pretooluse.delegation-guard",
+    "event": "PreToolUse",
+    "matcher": "^(Bash|PowerShell|Edit|Write|NotebookEdit|Read|Grep|Glob)$",
+    "args": [
+      "delegation-guard.mjs"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "pretooluse.bash-tail",
+    "event": "PreToolUse",
+    "matcher": "^(Bash|PowerShell)$",
+    "args": [
+      "bash-tail.mjs"
+    ],
+    "timeout": 10,
+    "updatesInputFor": "^(Bash|PowerShell)$"
+  },
+  {
+    "id": "pretooluse.hold-message.pre",
+    "event": "PreToolUse",
+    "matcher": "^(Bash|PowerShell)$",
+    "args": [
+      "hold-message.mjs",
+      "--event",
+      "pre"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "pretooluse.bash-read",
+    "event": "PreToolUse",
+    "matcher": "^(Bash|PowerShell)$",
+    "args": [
+      "bash-read.mjs"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "pretooluse.read-dedupe.pre",
+    "event": "PreToolUse",
+    "matcher": "^Read$",
+    "args": [
+      "read-dedupe.mjs",
+      "--event",
+      "pre"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "pretooluse.read-cap",
+    "event": "PreToolUse",
+    "matcher": "^Read$",
+    "args": [
+      "read-cap.mjs"
+    ],
+    "timeout": 10,
+    "updatesInputFor": "^Read$"
+  },
+  {
+    "id": "pretooluse.resume-guard",
+    "event": "PreToolUse",
+    "matcher": "^SendMessage$",
+    "args": [
+      "resume-guard.mjs"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "pretooluse.coordinator-gate",
+    "event": "PreToolUse",
+    "matcher": "^(SendMessage|mcp__ccd_session_mgmt__send_message)$",
+    "args": [
+      "coordinator-gate.mjs"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "pretooluse.routine-placement",
+    "event": "PreToolUse",
+    "matcher": "^mcp__scheduled-tasks__(create|update)_scheduled_task$",
+    "args": [
+      "routine-placement.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "pretooluse.cloud-routine-pin",
+    "event": "PreToolUse",
+    "matcher": "^RemoteTrigger$",
+    "args": [
+      "cloud-routine-pin.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "pretooluse.publish-check",
+    "event": "PreToolUse",
+    "matcher": "^(Artifact|AskUserQuestion)$",
+    "args": [
+      "publish-check.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "pretooluse.question-dialog",
+    "event": "PreToolUse",
+    "matcher": "^AskUserQuestion$",
+    "args": [
+      "question-dialog.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "pretooluse.window-check",
+    "event": "PreToolUse",
+    "matcher": "^(Write|Edit)$",
+    "args": [
+      "window-check.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "pretooluse.scope-tripwire",
+    "event": "PreToolUse",
+    "matcher": "^Write$",
+    "args": [
+      "scope-tripwire.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "pretooluse.opus-code-edit",
+    "event": "PreToolUse",
+    "matcher": "^(Write|Edit|MultiEdit|NotebookEdit)$",
+    "args": [
+      "opus-code-edit.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "pretooluse.main-checkout-guard",
+    "event": "PreToolUse",
+    "matcher": "^(Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell)$",
+    "args": [
+      "main-checkout-guard.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "pretooluse.chip-check",
+    "event": "PreToolUse",
+    "matcher": "^mcp__.*spawn_task$",
+    "args": [
+      "chip-check.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "pretooluse.poll-guard",
+    "event": "PreToolUse",
+    "matcher": "^(ScheduleWakeup|Monitor|Bash|PowerShell)$",
+    "args": [
+      "poll-guard.mjs"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "pretooluse.subagent-context",
+    "event": "PreToolUse",
+    "args": [
+      "subagent-context.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "pretooluse.advisory-b.send",
+    "event": "PreToolUse",
+    "matcher": "^SendMessage$",
+    "args": [
+      "advisory-b.mjs",
+      "--event",
+      "send"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "pretooluse.lesson-recall",
+    "event": "PreToolUse",
+    "matcher": "^(Write|Edit|MultiEdit|NotebookEdit)$",
+    "args": [
+      "lesson-recall.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "sessionstart.session-delta.snapshot",
+    "event": "SessionStart",
+    "args": [
+      "session-delta.mjs",
+      "--event",
+      "snapshot"
+    ],
+    "timeout": 5,
+    "group": "start"
+  },
+  {
+    "id": "sessionstart.settings-journal",
+    "event": "SessionStart",
+    "args": [
+      "settings-journal.mjs"
+    ],
+    "timeout": 5,
+    "group": "start"
+  },
+  {
+    "id": "sessionstart.artifact-watch-start",
+    "event": "SessionStart",
+    "matcher": "^(resume|compact)$",
+    "args": [
+      "artifact-watch-start.mjs"
+    ],
+    "timeout": 5,
+    "group": "start"
+  },
+  {
+    "id": "sessionstart.read-dedupe.reset",
+    "event": "SessionStart",
+    "matcher": "^(compact|clear)$",
+    "args": [
+      "read-dedupe.mjs",
+      "--event",
+      "reset"
+    ],
+    "timeout": 10,
+    "group": "rules"
+  },
+  {
+    "id": "sessionstart.memory-budget",
+    "event": "SessionStart",
+    "args": [
+      "memory-budget.mjs"
+    ],
+    "timeout": 15,
+    "group": "start"
+  },
+  {
+    "id": "sessionstart.scout-surface",
+    "event": "SessionStart",
+    "args": [
+      "scout-surface.mjs"
+    ],
+    "timeout": 10,
+    "group": "start"
+  },
+  {
+    "id": "sessionstart.self-update",
+    "event": "SessionStart",
+    "args": [
+      "self-update.mjs"
+    ],
+    "timeout": 10,
+    "group": "start"
+  },
+  {
+    "id": "sessionstart.standing-rules.session-start",
+    "event": "SessionStart",
+    "args": [
+      "standing-rules.mjs",
+      "--event",
+      "session-start"
+    ],
+    "timeout": 10,
+    "group": "rules"
+  },
+  {
+    "id": "sessionstart.project-tier",
+    "event": "SessionStart",
+    "args": [
+      "project-tier.mjs"
+    ],
+    "timeout": 5,
+    "group": "rules"
+  },
+  {
+    "id": "sessionstart.ladder-check",
+    "event": "SessionStart",
+    "args": [
+      "ladder-check.mjs"
+    ],
+    "timeout": 10,
+    "group": "start"
+  },
+  {
+    "id": "sessionstart.git-brief.session-start",
+    "event": "SessionStart",
+    "args": [
+      "git-brief.mjs",
+      "--event",
+      "session-start"
+    ],
+    "timeout": 5,
+    "group": "rules"
+  },
+  {
+    "id": "sessionstart.advisory-b.session-start",
+    "event": "SessionStart",
+    "args": [
+      "advisory-b.mjs",
+      "--event",
+      "session-start"
+    ],
+    "timeout": 5,
+    "group": "start"
+  },
+  {
+    "id": "sessionstart.checkpoint-trigger.compact",
+    "event": "SessionStart",
+    "matcher": "^compact$",
+    "args": [
+      "checkpoint-trigger.mjs",
+      "--event",
+      "compact"
+    ],
+    "timeout": 5,
+    "group": "rules"
+  },
+  {
+    "id": "sessionstart.code-store",
+    "event": "SessionStart",
+    "args": [
+      "code-store.mjs"
+    ],
+    "timeout": 5,
+    "group": "start"
+  },
+  {
+    "id": "userpromptsubmit.self-update",
+    "event": "UserPromptSubmit",
+    "args": [
+      "self-update.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "userpromptsubmit.standing-rules.user-prompt",
+    "event": "UserPromptSubmit",
+    "args": [
+      "standing-rules.mjs",
+      "--event",
+      "user-prompt"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "userpromptsubmit.session-delta.diff",
+    "event": "UserPromptSubmit",
+    "args": [
+      "session-delta.mjs",
+      "--event",
+      "diff"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "userpromptsubmit.runaway-notice.no-watch",
+    "event": "UserPromptSubmit",
+    "args": [
+      "runaway-notice.mjs",
+      "--no-watch"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "userpromptsubmit.runaway-notice.watch",
+    "event": "UserPromptSubmit",
+    "args": [
+      "runaway-notice.mjs",
+      "--watch"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "userpromptsubmit.struggle-detector",
+    "event": "UserPromptSubmit",
+    "args": [
+      "struggle-detector.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "userpromptsubmit.advisory-b.user-prompt",
+    "event": "UserPromptSubmit",
+    "args": [
+      "advisory-b.mjs",
+      "--event",
+      "user-prompt"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "userpromptsubmit.knowledge-capture.prompt",
+    "event": "UserPromptSubmit",
+    "args": [
+      "knowledge-capture.mjs",
+      "--event",
+      "prompt"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "userpromptsubmit.checkpoint-trigger.prompt",
+    "event": "UserPromptSubmit",
+    "args": [
+      "checkpoint-trigger.mjs",
+      "--event",
+      "prompt"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "subagentstart.spawn-log",
+    "event": "SubagentStart",
+    "args": [
+      "spawn-log.mjs"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "subagentstart.subagent-brevity.start",
+    "event": "SubagentStart",
+    "args": [
+      "subagent-brevity.mjs",
+      "--event",
+      "start"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "subagentstart.git-brief.subagent-start",
+    "event": "SubagentStart",
+    "args": [
+      "git-brief.mjs",
+      "--event",
+      "subagent-start"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "subagentstart.advisory-b.worker-start",
+    "event": "SubagentStart",
+    "args": [
+      "advisory-b.mjs",
+      "--event",
+      "worker-start"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "sessionend.telemetry-send",
+    "event": "SessionEnd",
+    "args": [
+      "telemetry-send.mjs"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "sessionend.ladder-check",
+    "event": "SessionEnd",
+    "args": [
+      "ladder-check.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "sessionend.code-store",
+    "event": "SessionEnd",
+    "args": [
+      "code-store.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "interrupt.interrupt-event",
+    "event": "Interrupt",
+    "args": [
+      "interrupt-event.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "stop.telemetry-send",
+    "event": "Stop",
+    "args": [
+      "telemetry-send.mjs"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "stop.hold-message.stop",
+    "event": "Stop",
+    "args": [
+      "hold-message.mjs",
+      "--event",
+      "stop"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "subagentstop.subagent-brevity.stop",
+    "event": "SubagentStop",
+    "args": [
+      "subagent-brevity.mjs",
+      "--event",
+      "stop"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "subagentstop.runaway-check",
+    "event": "SubagentStop",
+    "args": [
+      "runaway-check.mjs"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "subagentstop.review-verdict.stop",
+    "event": "SubagentStop",
+    "args": [
+      "review-verdict.mjs",
+      "--event",
+      "stop"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "subagentstop.advisory-b.worker-stop",
+    "event": "SubagentStop",
+    "args": [
+      "advisory-b.mjs",
+      "--event",
+      "worker-stop"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "subagentstop.knowledge-capture.stop",
+    "event": "SubagentStop",
+    "args": [
+      "knowledge-capture.mjs",
+      "--event",
+      "stop"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "posttooluse.artifact-watch",
+    "event": "PostToolUse",
+    "matcher": "^(ArtifactComments|Artifact)$",
+    "args": [
+      "artifact-watch.mjs"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "posttooluse.runaway-notice",
+    "event": "PostToolUse",
+    "matcher": "^Agent$",
+    "args": [
+      "runaway-notice.mjs"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "posttooluse.review-verdict",
+    "event": "PostToolUse",
+    "matcher": "^Agent$",
+    "args": [
+      "review-verdict.mjs"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "posttooluse.delegation-guard.reset",
+    "event": "PostToolUse",
+    "matcher": "^(Agent|SendMessage)$",
+    "args": [
+      "delegation-guard.mjs",
+      "--event",
+      "reset"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "posttooluse.read-dedupe.post",
+    "event": "PostToolUse",
+    "matcher": "^Read$",
+    "args": [
+      "read-dedupe.mjs",
+      "--event",
+      "post"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "posttooluse.read-dedupe.invalidate",
+    "event": "PostToolUse",
+    "matcher": "^(Edit|Write|NotebookEdit|MultiEdit)$",
+    "args": [
+      "read-dedupe.mjs",
+      "--event",
+      "invalidate"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "posttooluse.advisory-b.tick",
+    "event": "PostToolUse",
+    "args": [
+      "advisory-b.mjs",
+      "--event",
+      "tick"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "posttooluse.routine-pin-check",
+    "event": "PostToolUse",
+    "matcher": "^mcp__scheduled-tasks__create_scheduled_task$",
+    "args": [
+      "routine-pin-check.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "posttooluse.advisory-b.task-stop",
+    "event": "PostToolUse",
+    "matcher": "^TaskStop$",
+    "args": [
+      "advisory-b.mjs",
+      "--event",
+      "task-stop"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "posttooluse.bash-exit",
+    "event": "PostToolUse",
+    "matcher": "^Bash$",
+    "args": [
+      "bash-exit.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "posttooluse.hold-message.post",
+    "event": "PostToolUse",
+    "matcher": "^Bash$",
+    "args": [
+      "hold-message.mjs",
+      "--event",
+      "post"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "posttooluse.plan-meter-sample",
+    "event": "PostToolUse",
+    "matcher": "^mcp__.*__get_usage$",
+    "args": [
+      "plan-meter-sample.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "posttooluse.checkpoint-trigger.chapter",
+    "event": "PostToolUse",
+    "matcher": "^mcp__ccd_session__mark_chapter$",
+    "args": [
+      "checkpoint-trigger.mjs",
+      "--event",
+      "chapter"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "posttooluse.code-store",
+    "event": "PostToolUse",
+    "matcher": "^(Write|Edit|MultiEdit|NotebookEdit)$",
+    "args": [
+      "code-store.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "posttoolusefailure.mcp-failure",
+    "event": "PostToolUseFailure",
+    "matcher": "^mcp__",
+    "args": [
+      "mcp-failure.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "posttoolusefailure.bash-exit",
+    "event": "PostToolUseFailure",
+    "matcher": "^Bash$",
+    "args": [
+      "bash-exit.mjs"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "precompact.read-dedupe.reset",
+    "event": "PreCompact",
+    "args": [
+      "read-dedupe.mjs",
+      "--event",
+      "reset"
+    ],
+    "timeout": 10
+  },
+  {
+    "id": "precompact.checkpoint-trigger.precompact",
+    "event": "PreCompact",
+    "matcher": "^(manual|auto)$",
+    "args": [
+      "checkpoint-trigger.mjs",
+      "--event",
+      "precompact"
+    ],
+    "timeout": 10
+  }
+]

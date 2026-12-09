@@ -94,6 +94,10 @@ export const ALLOWED = {
     "// honoured ONLY when the row's/override's source is operator-observed",
     "// integration's trial override carries this waiver (opus/medium,",
   ],
+  // 0.36.4: the in-flight marker directory. It must not import lib/context.mjs (dispatch-run.mjs loads before the reply is printed; a test pins that), so it repeats stateRootPath()'s lookup, as the release-hold line above does. It relocates state, no task type's trial.
+  "hooks/lib/dispatch-run.mjs": [
+    "const root = env.AGENT_COMPANION_STATE_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion');",
+  ],
   "hooks/lib/memory-index.mjs": [
     "// itself honours AGENT_COMPANION_HOME_OVERRIDE/CLAUDE_CONFIG_DIR — this used",
     "// memory files even with the override set.",
@@ -217,6 +221,10 @@ export const ALLOWED = {
     "try { over = JSON.parse(readFileSync(configFilePath('model-pricing.json', stateRoot()), 'utf8')); } catch { /* no override: expected */ }",
     "// at module scope and a test that writes an override needs the next call to",
   ],
+  // 0.36.4 leg 4: the equivalence engine's sandbox env sets the *_OVERRIDE home variable; it only relocates state, no task type's trial.
+  "scripts/lib/dispatch-equivalence.mjs": [
+    "AGENT_COMPANION_HOME_OVERRIDE: home, AGENT_COMPANION_STATE_DIR: state, AGENT_COMPANION_DESKTOP_DIR: join(home, 'desktop'),",
+  ],
   "scripts/lib/leak-scan-core.mjs": [
     "// Checked FIRST and OVERRIDES the generic placeholder set — a real handle",
   ],
@@ -274,6 +282,9 @@ export const ALLOWED = {
   ],
   // 0.31.18 usage-analysis config loader: "override" here is one config layer (user > project > shipped)
   // overriding another scenario field by field. Unrelated to taskTypes.<type>.override.
+  "scripts/lib/win-proc.mjs": [
+    "const base = env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || env.USERPROFILE || env.HOME || '.', '.claude');",
+  ],
   "scripts/lib/usage/config.mjs": [
     "// through `overrides`, field by field.",
     "// exclusions, disable and overrides, every one scoped to the",

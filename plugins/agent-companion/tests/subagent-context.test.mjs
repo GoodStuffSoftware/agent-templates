@@ -17,6 +17,7 @@ import { makeFixture, runHook, runScript, readJsonl, PLUGIN_ROOT } from './helpe
 import { selfReviewBriefText } from '../hooks/lib/self-review.mjs';
 import { telemetryDir } from '../hooks/lib/context.mjs';
 import { readContextSignal, subagentNoticeText, noticeVariant, BOUNDARY_FRESH_TURNS } from '../hooks/lib/subagent-context.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const SID = 'sess-ctx';
 const AGENT = 'worker-ctx-test-1';
@@ -303,7 +304,7 @@ test('SubagentStop reads the transcript from the payload when it is given', () =
 });
 
 test('hooks.json: a PreToolUse entry with NO matcher runs the hook, the plugin declares the option', () => {
-  const h = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const h = hooksConfig().hooks;
   const g = (h.PreToolUse || []).find((x) => x.hooks.some((y) => y.args.some((a) => a.endsWith('subagent-context.mjs'))));
   assert.ok(g, 'registered on PreToolUse');
   assert.equal(g.matcher, undefined, 'every tool, so a subagent is checked on each call');

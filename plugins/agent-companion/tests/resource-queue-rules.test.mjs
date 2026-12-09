@@ -637,7 +637,7 @@ test('runUnderQueue hands every sample record to the lease sidecar, and a failed
   const request = { box: 1, resources: {}, ramMb: 0, limits: {}, monitored: true, probe: {} };
   setTimeout(() => child.emit('exit', 0, null), 120);
   const code = await runUnderQueue({ request, label: 't', cmd: ['x'] }, {
-    env: { PATH: '' }, err: () => {}, spawn: () => child, acquire: async () => lease, probe, probeMs: 10, rules: { rules: [{ id: 'idle', sampleMs: 10 }] },
+    env: { PATH: '' }, err: () => {}, spawn: () => child, acquire: async () => lease, startHelper: () => null, probe, probeMs: 10, rules: { rules: [{ id: 'idle', sampleMs: 10 }] },
   });
   assert.equal(code, 0);
   assert.ok(calls.length >= 2, 'sampled at least twice');
