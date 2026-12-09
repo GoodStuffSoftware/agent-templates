@@ -43,6 +43,7 @@ function sandbox() {
   delete env.AC_RESOURCE_LEASE;
   delete env.AC_RESOURCE_BOX;
   delete env.RESOURCE_QUEUE;
+  delete env.CI_LOCAL_LOCK; // the CI workflow sets CI_LOCAL_LOCK=0 (queue off); a real-queue test must not inherit it
   return { dir, env, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
