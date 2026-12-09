@@ -2058,11 +2058,23 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     const headRam = live && e.expRamMb > 0 ? e.expRamMb : e.ramMb;
     const headAged = ageMs > 0 && now - num(e.createdAt) >= ageMs;
     const headCpuRaw = e.kind === 'run' && e.expCpu != null ? e.expCpu : headDecl;
-    const headCpu = headCpuRaw; // an aged head blocks every pass below, so its capped need is only used by its own grant
+    const headCpu = headCpuRaw; // an aged head blocks the shadow and extra passes below (lane relief and the blocked pass aside)
     // A head blocked on a named lane this request does not use (it waits for the lane, not the box or cpu) gets lane relief: a
     // room pass (box and RAM still fit after the grant), with no pass cap, no aging stop and no cpu term. Part of the aging rule.
-    const laneBlocked = backfillOn && ageMs > 0 && Object.entries(e.resources ?? {}).find(([n, u]) => n !== BOX && u > 0 && u > capacityOf(ctx.rules, ctx.env, n) - (held[n] ?? 0));
+    const laneBlocked = backfillOn && ageMs > 0 && headAged && Object.entries(e.resources ?? {}).find(([n, u]) => n !== BOX && u > 0 && u > capacityOf(ctx.rules, ctx.env, n) - (held[n] ?? 0));
     const normalPass = num(e.passed) < BACKFILL_MAX_PASSES && !headAged;
+    // F4: a box-only head that cannot start now even without this request (box short after the reservations ahead of
+    // it) is not delayed by this grant. Its reservation lies in the future, so it adds nothing to the reserved totals. The pass cap
+    // is the starvation guard and applies to aged heads too. Off with shadowBackfill: false.
+    if (shared.length === 1 && shared[0] === BOX && backfillOn && ageMs > 0 && num(e.passed) < BACKFILL_MAX_PASSES) {
+      // Only a box shortfall counts: a head short on cpu or RAM keeps the 0.36.2 shadow and extra rules (their tests and
+      // their protection of such heads), which a blanket blocked pass would replace.
+      const eFitsNow = boxLimit - t.held - reservedBox >= headBox;
+      if (!eFitsNow) {
+        passed.push(e.id); passes.push({ id: e.id, kind: 'blocked', shadowAt: 0 });
+        continue;
+      }
+    }
     if (shared.length === 1 && shared[0] === BOX && (laneBlocked || normalPass)) {
       const free = boxLimit - t.held - chargeReq - reservedBox >= headBox;
       const ramOk = !(headRam > 0) || ramFree - ramReq - reservedRam >= headRam;
@@ -2158,7 +2170,7 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     // No ticket ahead: the box holders (largest charge first) are what it waits on.
     blockedBy.push(...state.leases.filter((l) => charge(ctx, l) > 0).sort((a, b) => charge(ctx, b) - charge(ctx, a)).slice(0, 3).map((l) => l.id));
   }
-  const rank = { room: 1, extra: 2, shadow: 3 };
+  const rank = { blocked: 0, room: 1, extra: 2, shadow: 3 };
   const top = passes.reduce((a, p) => (!a || rank[p.kind] > rank[a.kind] ? p : a), null);
   const shadows = passes.filter((p) => p.shadowAt > 0).map((p) => p.shadowAt);
   return {

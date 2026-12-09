@@ -239,14 +239,14 @@ test('aging: nothing may go ahead of an aged head, even a short job with a shado
     await settle(20);
     assert.ok(s.lease && !s.lease.off, 'at 8 minutes the head is not aged: the short job still passes');
     s.lease.release();
-    w.t += 2.5 * MIN; await settle(10);
+    w.t += 2.5 * MIN; w.busy = 25; await settle(10); // aged: its capped need is a quarter of the budget (4 cores), 3 are free
     const s2 = want(w, { box: 1, label: 'short job', cls: 'short', pid: 9011 });
     await settle(20);
-    assert.equal(head.lease, null, 'the head cannot start either: 6 free cores');
+    assert.equal(head.lease, null, 'the head cannot start either: 3 free cores');
     assert.equal(s2.lease, null, 'the aged head blocks every pass');
     w.busy = 14;
     await settle(20);
-    assert.ok(head.lease && !head.lease.off, 'the head starts when 8 cores are free');
+    assert.ok(head.lease && !head.lease.off, 'the head starts when its capped 4 cores are free');
     assert.equal(rowOf(w, 'big job').agedHead, true);
     await s2.p; s2.lease.release(); head.lease.release(); await finish(h1, h2);
   } finally { w.done(); }
@@ -443,7 +443,7 @@ test('lane relief: a request that also wants app-e2e stays strict FIFO behind th
 test('lane relief: the head box still has to fit after the grant, and no shadow or extra pass goes past an aged head', async () => {
   const w = world();
   try {
-    await seed(w, { cls: 'short', label: 'short-job', box: 1, durMs: 30_000 });
+    await seed(w, { cls: 'short', label: 'short-job', box: 6, cpuP90: 6, durMs: 30_000 }); // history says it really uses 6 cores
     const { lane, h2, h3, head } = await laneJam(w);
     const s = want(w, { box: 6, label: 'short-job', cls: 'short', pid: 9140 }); // 16 - 3 - 6 = 7 left, the head wants 8
     await settle(20);
@@ -452,22 +452,91 @@ test('lane relief: the head box still has to fit after the grant, and no shadow 
   } finally { w.done(); }
 });
 
-test('aged head blocked on box units: box-only jobs are still refused, and their wait is filed under queue', async () => {
+test('aged head blocked on box units: a small job goes ahead as a blocked pass (F4) until the pass cap, then waits under queue', async () => {
   const w = world();
   try {
     const hold = await w.acq({ box: 6, label: 'big-holder', pid: 9001 });
     w.busy = 6;
-    const head = want(w, { box: 12, label: 'head-box', pid: 9003 }); // 10 free, wants 12
+    const head = want(w, { box: 12, label: 'head-box', pid: 9003 }); // 10 free, wants 12: cannot start with or without the request
     await settle(10);
     w.t += 11 * MIN; await settle(10);
     const s = want(w, { box: 1, label: 'small-job', pid: 9150 });
     await settle(20);
     assert.equal(head.lease, null);
-    assert.equal(s.lease, null, 'nothing goes ahead of an aged head waiting on the box');
-    hold.release(); await head.p; head.lease.release(); await s.p; s.lease.release();
-    const row = rowOf(w, 'small-job');
+    assert.ok(s.lease && !s.lease.off, 'the head cannot start now anyway: a blocked pass');
+    assert.equal(rowOf(w, 'small-job').backfillKind, 'blocked');
+    s.lease.release();
+    writeFileSync(join(w.dir, `ticket-${w.tickets()[0].id}.passed`), String(BACKFILL_MAX_PASSES));
+    const s2 = want(w, { box: 1, label: 'small-job-2', pid: 9151 });
+    await settle(20);
+    assert.equal(s2.lease, null, 'at the pass cap an aged head holds the queue again');
+    hold.release(); await head.p; head.lease.release(); await s2.p; s2.lease.release();
+    const row = rowOf(w, 'small-job-2');
     assert.ok(row.limiting.includes('queue'));
     assert.ok(row.waitedBy.queue > 0);
+  } finally { w.done(); }
+});
+
+/** The live case: held 3 of 16 (13 free), #1 box:8 + app-e2e aged, #2 box:8 waiting; later small jobs. */
+async function f4Jam(w) {
+  const j = await laneJam(w);
+  const head2 = want(w, { box: 8, label: 'head-box-8', pid: 9200 });
+  await settle(10);
+  assert.equal(head2.lease, null);
+  return { ...j, head2 };
+}
+
+test('F4: behind a lane-blocked head and a box:8 head that cannot start, box:1 and box:2 go ahead; box:6 is refused by present room', async () => {
+  const w = world();
+  try {
+    const { lane, h2, h3, head, head2 } = await f4Jam(w);
+    const s1 = want(w, { box: 1, label: 'small-job-1', pid: 9201 });
+    await settle(20);
+    assert.ok(s1.lease && !s1.lease.off, 'box:1 goes ahead');
+    assert.equal(rowOf(w, 'small-job-1').backfilled, true);
+    const s2 = want(w, { box: 2, label: 'small-job-2', pid: 9202 });
+    await settle(20);
+    assert.ok(s2.lease && !s2.lease.off, 'box:2 goes ahead');
+    const s6 = want(w, { box: 6, label: 'small-job-6', pid: 9206 });
+    await settle(20);
+    assert.equal(s6.lease, null, '16 - 6 held - 6 = 4 left for the first head that needs 8');
+    s1.lease.release(); s2.lease.release(); lane.release();
+    await head.p; head.lease.release(); await head2.p; head2.lease.release(); await s6.p; s6.lease.release(); h2.release(); h3.release();
+  } finally { w.done(); }
+});
+
+test('F4: starvation guard, a head passed 6 times is not passed a 7th time', async () => {
+  const w = world();
+  try {
+    const { lane, h2, h3, head, head2 } = await f4Jam(w);
+    const id2 = w.tickets().find((t) => t.pid === 9200).id;
+    writeFileSync(join(w.dir, `ticket-${id2}.passed`), String(BACKFILL_MAX_PASSES));
+    const s = want(w, { box: 1, label: 'small-job', pid: 9210 });
+    await settle(20);
+    assert.equal(s.lease, null, 'the cap is reached');
+    lane.release(); await head.p; head.lease.release(); await head2.p; head2.lease.release(); await s.p; s.lease.release(); h2.release(); h3.release();
+  } finally { w.done(); }
+});
+
+test('F4: admission.shadowBackfill false restores the earlier refusal', async () => {
+  const w = world({ rules: { ...baseRules(), rules: [], admission: { shadowBackfill: false } } });
+  try {
+    const { lane, h2, h3, head, head2 } = await f4Jam(w);
+    const s = want(w, { box: 1, label: 'small-job', pid: 9220 });
+    await settle(20);
+    assert.equal(s.lease, null, 'no blocked pass with the switch off');
+    lane.release(); await head.p; head.lease.release(); await head2.p; head2.lease.release(); await s.p; s.lease.release(); h2.release(); h3.release();
+  } finally { w.done(); }
+});
+
+test('F4: admission.headAgeMinutes 0 restores the earlier refusal', async () => {
+  const w = world({ rules: { ...baseRules(), rules: [], admission: { headAgeMinutes: 0 } } });
+  try {
+    const { lane, h2, h3, head, head2 } = await f4Jam(w);
+    const s = want(w, { box: 1, label: 'small-job', pid: 9221 });
+    await settle(20);
+    assert.equal(s.lease, null, 'no blocked pass with aging off');
+    void lane; void h2; void h3; void head; void head2; // left held: w.done() closes the world
   } finally { w.done(); }
 });
 
@@ -498,7 +567,7 @@ test('the waiting reason names cpu with the free cores, and the grant row files 
     const st = resourceStatus({ ...w.opts, sample: true });
     const e = st.queue[0];
     assert.deepEqual(e.blockedBy, ['cpu']);
-    assert.equal(e.cpuFree, 5.8);
+    assert.equal(e.cpuFree, 4.8); // 28 - 22.2 busy, less the 1 core the warming holder has promised
     w.busy = 0; await settle(20); await head.p;
     head.lease.release(); holder.release();
     const row = rowOf(w, 'head-cpu');
@@ -516,8 +585,8 @@ for (const off of ['shadowBackfill', 'headAgeMinutes']) test(`kill switch: admis
     const { lane, h2, h3, head } = await laneJam(w);
     const s = want(w, { box: 1, label: 'small-job', pid: 9160 });
     await settle(20);
-    if (off === 'headAgeMinutes') assert.ok(s.lease && !s.lease.off, 'no aging: the 0.36.1 room pass');
-    else assert.equal(s.lease, null, 'shadowBackfill off keeps the 0.36.2 aging stop');
+    assert.equal(s.lease, null, 'either switch alone leaves the 0.36.2 pass rule (no history: no shadow or extra pass past a cpu-short head)');
+    w.busy = 0; // without aging the cpu-short head only starts once the load drops
     lane.release(); await head.p; head.lease.release(); await s.p; s.lease.release(); h2.release(); h3.release();
   } finally { w.done(); }
 });
