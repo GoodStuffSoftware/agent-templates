@@ -1003,6 +1003,12 @@
       "description": "Default 60; 0 = off. A background Bash command (run_in_background) that holds an unbounded `until ...; do ... sleep ...; done` or `while` loop is rewritten, by the bash-tail.mjs hook, so the loop ends after this many minutes: it prints `wait-cap: gave up after N min; condition never met` and exits 124, and the agent learns it on the task notification. The deadline is a $SECONDS test inside the loop (no `timeout`, which on Windows Git Bash can be System32's timeout.exe). Loops that already have a bound (timeout, $SECONDS, a counter, date +%s) and foreground commands are left alone. Silent: no transcript note.",
       "default": 60
     },
+    "poll_guard_busy_loop": {
+      "type": "string",
+      "title": "Busy-loop guard (rewrite | warn | off)",
+      "description": "Default rewrite. A Bash or PowerShell polling loop with no pause in its body (`until <cmd>; do :; done`, `while true`, `while :`, `while ! <cmd>`, PowerShell `while (...) { }` and `do { } until (...)`) starts its condition command as fast as the machine allows, which loads the whole PC. The bash-tail.mjs hook adds a 2 second pause to the loop (5 seconds when it reads a background task's output file, with a note to wait for the completion notice instead). rewrite: do that; warn: only the note; off: nothing. A PowerShell loop is denied with the fixed command in the reason unless resource_gate_powershell_rewrite is on. Loops that already pause (sleep of 1 s or more, Start-Sleep, timeout /t, ping -n, read -t), `for` loops and `while read` loops are left alone. The `poll_guard` option turns this off too.",
+      "default": "rewrite"
+    },
     "shared_resources_line": {
       "type": "boolean",
       "title": "Shared resources line",

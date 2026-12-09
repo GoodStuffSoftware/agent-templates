@@ -217,6 +217,10 @@ export const ALLOWED = {
     "try { over = JSON.parse(readFileSync(configFilePath('model-pricing.json', stateRoot()), 'utf8')); } catch { /* no override: expected */ }",
     "// at module scope and a test that writes an override needs the next call to",
   ],
+  // 0.36.4 leg 4: the equivalence engine's sandbox env sets the *_OVERRIDE home variable; it only relocates state, no task type's trial.
+  "scripts/lib/dispatch-equivalence.mjs": [
+    "AGENT_COMPANION_HOME_OVERRIDE: home, AGENT_COMPANION_STATE_DIR: state, AGENT_COMPANION_DESKTOP_DIR: join(home, 'desktop'),",
+  ],
   "scripts/lib/leak-scan-core.mjs": [
     "// Checked FIRST and OVERRIDES the generic placeholder set — a real handle",
   ],

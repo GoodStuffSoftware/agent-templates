@@ -10,6 +10,7 @@
 // A fixture with a "todo" field is a known, reproduced difference: it runs, its diffs are printed, the test is marked todo.
 // AC_EQUIV_ONLY=<substring of a fixture file name> runs just those fixtures; AC_EQUIV_DISPATCH_PATH points the new path at another
 // copy of dispatch.mjs (the sabotage check).
+import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';

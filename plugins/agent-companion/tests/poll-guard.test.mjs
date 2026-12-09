@@ -519,3 +519,189 @@ test('hook: a hint is logged to denials.jsonl as guard poll-guard, outcome warn;
     fx.cleanup();
   }
 });
+
+// --- busy-loop guard (0.36.4): a polling loop with no pause gets one ------------------------------------------
+// hooks/lib/busy-loop.mjs (detection + fix) is wired as step 0a-busy of hooks/bash-tail.mjs, the one hook whose
+// updatedInput survives a Bash or PowerShell call (hooks/lib/dispatch-merge.mjs).
+import { existsSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { busyLoops, busyLoopFix, busyLoopMode } from '../hooks/lib/busy-loop.mjs';
+import { mergeResults } from '../hooks/lib/dispatch-merge.mjs';
+
+const GIT_BASH_BL = 'C:\\Program Files\\Git\\bin\\bash.exe';
+const BASH_BL = process.platform === 'win32' && existsSync(GIT_BASH_BL) ? GIT_BASH_BL : 'bash';
+const INCIDENT = 'until grep -q "ALL DONE" /work/job/tasks/bq81x2.output; do :; done';
+
+test('busy-loop: the incident command is flagged as a task-output loop and gets a longer pause', () => {
+  const loops = busyLoops(INCIDENT);
+  assert.equal(loops.length, 1);
+  assert.equal(loops[0].taskOutput, true);
+  const fix = busyLoopFix(INCIDENT);
+  assert.equal(fix.command, 'until grep -q "ALL DONE" /work/job/tasks/bq81x2.output; do sleep 5; :; done');
+  assert.equal(fix.taskOutput, true);
+  assert.equal(spawnSync(BASH_BL, ['-n', '-c', fix.command], { windowsHide: true }).status, 0, 'the fixed command parses');
+});
+
+for (const [name, cmd, want] of [
+  ['until', 'until [ -f /tmp/x ]; do :; done', 'until [ -f /tmp/x ]; do sleep 2; :; done'],
+  ['while !', 'while ! [ -f /tmp/x ]; do echo waiting; done; echo ok', 'while ! [ -f /tmp/x ]; do sleep 2; echo waiting; done; echo ok'],
+  ['while true', 'while true; do curl -s localhost:80 && break; done', 'while true; do sleep 2; curl -s localhost:80 && break; done'],
+  ['while :', 'while :; do ls /tmp/x; done', 'while :; do sleep 2; ls /tmp/x; done'],
+  ['multi-line', 'until [ -f /tmp/x ]\ndo\n  :\ndone', 'until [ -f /tmp/x ]\ndo sleep 2;\n  :\ndone'],
+  ['sleep under one second', 'until [ -f /tmp/x ]; do sleep 0.5; done', 'until [ -f /tmp/x ]; do sleep 2; sleep 0.5; done'],
+]) {
+  test(`busy-loop: flags and fixes a sleepless ${name} loop`, () => {
+    const fix = busyLoopFix(cmd);
+    assert.ok(fix, name);
+    assert.equal(fix.command, want);
+    assert.equal(spawnSync(BASH_BL, ['-n', '-c', fix.command], { windowsHide: true }).status, 0, 'the fixed command parses');
+  });
+}
+
+for (const [name, cmd] of [
+  ['until with sleep 2', 'until [ -f /tmp/x ]; do sleep 2; done'],
+  ['until with sleep 1s', 'until [ -f /tmp/x ]; do sleep 1; done'],
+  ['while true with a sleep variable', 'while true; do sleep "$n"; done'],
+  ['while true with read -t', 'while true; do read -t 2 line; done'],
+  ['while true with ping -n', 'while true; do ping -n 3 127.0.0.1 > /dev/null; done'],
+  ['while true with timeout /t', 'while true; do timeout /t 3; done'],
+  ['for loop', 'for f in a b c; do echo $f; done'],
+  ['C-style for loop', 'for ((i=0;i<3;i++)); do echo $i; done'],
+  ['while read over a file', 'while read line; do echo "$line"; done < /tmp/list'],
+  ['while IFS= read -r over a pipe', 'cat /tmp/list | while IFS= read -r line; do echo "$line"; done'],
+  ['no loop', 'echo "until the end"; grep until f'],
+  ['loop words in a quoted string', 'echo "while true; do :; done"'],
+]) {
+  test(`busy-loop: leaves ${name} alone`, () => {
+    assert.equal(busyLoopFix(cmd), null, name);
+  });
+}
+
+test('busy-loop: sleep 0 and sleep 0.9 are not a pause; sleep 1 is', () => {
+  assert.equal(busyLoops('until x; do sleep 0; done').length, 1);
+  assert.equal(busyLoops('until x; do sleep 0.9; done').length, 1);
+  assert.equal(busyLoops('until x; do sleep 1; done').length, 0);
+  assert.equal(busyLoops('until x; do sleep 1m; done').length, 0);
+});
+
+test('busy-loop: only the sleepless loop of two is fixed', () => {
+  const fix = busyLoopFix('until a; do sleep 3; done; until b; do :; done');
+  assert.equal(fix.count, 1);
+  assert.equal(fix.command, 'until a; do sleep 3; done; until b; do sleep 2; :; done');
+});
+
+test('busy-loop: PowerShell while, do-until and do-while get Start-Sleep', () => {
+  const w = busyLoopFix('while (-not (Test-Path C:\\x\\done.txt)) { }', 'powershell');
+  assert.equal(w.command, 'while (-not (Test-Path C:\\x\\done.txt)) { Start-Sleep -Seconds 2; }');
+  const t = busyLoopFix('while ($true) { if (Test-Path x) { break } }', 'powershell');
+  assert.match(t.command, /^while \(\$true\) \{ Start-Sleep -Seconds 2; if/);
+  const d = busyLoopFix('do { $r = Get-Content C:\\t\\tasks\\b1.output } until ($r -match "done")', 'powershell');
+  assert.equal(d.taskOutput, true);
+  assert.match(d.command, /^do \{ Start-Sleep -Seconds 5; \$r = /);
+  const dw = busyLoopFix('do { gh run view 1 } while ($LASTEXITCODE -ne 0)', 'powershell');
+  assert.match(dw.command, /^do \{ Start-Sleep -Seconds 2; gh run view 1 \}/);
+});
+
+test('busy-loop: PowerShell loops that pause, or that are plain counters, are left alone', () => {
+  assert.equal(busyLoopFix('while ($true) { Start-Sleep -Seconds 2; Get-Process }', 'powershell'), null);
+  assert.equal(busyLoopFix('do { Start-Sleep 5; Test-Path x } until ($?)', 'powershell'), null);
+  assert.equal(busyLoopFix('while ($i -lt 10) { $i++ }', 'powershell'), null);
+  assert.equal(busyLoopFix('foreach ($f in $files) { Write-Output $f }', 'powershell'), null);
+  assert.equal(busyLoopFix('Write-Output "while ($true) { }"', 'powershell'), null);
+  assert.equal(busyLoopFix('while ($true) { Start-Sleep -Milliseconds 200; Test-Path x }', 'powershell')?.count, 1, 'a sub-second sleep is not a pause');
+});
+
+test('busy-loop: option mode parses, default is rewrite', () => {
+  assert.equal(busyLoopMode(undefined), 'rewrite');
+  assert.equal(busyLoopMode('WARN'), 'warn');
+  assert.equal(busyLoopMode('off'), 'off');
+  assert.equal(busyLoopMode('nonsense'), 'rewrite');
+});
+
+const blPayload = (command, extra = {}, tool = 'Bash', input = {}) => ({
+  hook_event_name: 'PreToolUse', session_id: 'sess-bl', tool_name: tool,
+  tool_input: { command, ...input }, permission_mode: 'bypassPermissions', cwd: process.env.AGENT_COMPANION_HOME_OVERRIDE, ...extra,
+});
+
+test('busy-loop hook: bash-tail rewrites the incident command and notes the completion notice', () => {
+  const fx = makeFixture();
+  try {
+    const r = runHook('hooks/bash-tail.mjs', blPayload(INCIDENT));
+    const hs = r.json.hookSpecificOutput;
+    assert.match(hs.updatedInput.command, /do sleep 5; :; done$/);
+    assert.match(hs.additionalContext, /notifies you when it finishes/);
+    assert.equal(decisionOf(r.json), undefined, 'no permission decision: the normal flow applies');
+    const rows = readJsonl(join(fx.stateDir, 'telemetry', 'denials.jsonl'));
+    assert.ok(rows.some((x) => x.guard === 'busy-loop' && x.outcome === 'rewrite'));
+  } finally { fx.cleanup(); }
+});
+
+test('busy-loop hook: poll_guard=false and poll_guard_busy_loop=off both turn the fix off; warn only notes', () => {
+  const fx = makeFixture();
+  try {
+    for (const env of [{ CLAUDE_PLUGIN_OPTION_POLL_GUARD: 'false' }, { CLAUDE_PLUGIN_OPTION_POLL_GUARD_BUSY_LOOP: 'off' }]) {
+      const r = runHook('hooks/bash-tail.mjs', blPayload('until [ -f /tmp/x ]; do :; done'), { env });
+      assert.equal(r.json, null, JSON.stringify(env));
+    }
+    const w = runHook('hooks/bash-tail.mjs', blPayload('until [ -f /tmp/x ]; do :; done'), { env: { CLAUDE_PLUGIN_OPTION_POLL_GUARD_BUSY_LOOP: 'warn' } });
+    assert.equal(w.json.hookSpecificOutput.updatedInput, undefined);
+    assert.match(w.json.hookSpecificOutput.additionalContext, /no pause/);
+  } finally { fx.cleanup(); }
+});
+
+test('busy-loop hook: a loop with a pause passes through untouched', () => {
+  const fx = makeFixture();
+  try {
+    const r = runHook('hooks/bash-tail.mjs', blPayload('until [ -f /tmp/x ]; do sleep 2; done'));
+    assert.equal(r.json, null);
+  } finally { fx.cleanup(); }
+});
+
+test('busy-loop hook: PowerShell is denied with the fixed command unless the PowerShell rewrite option is on', () => {
+  const fx = makeFixture();
+  try {
+    const cmd = 'while ($true) { Test-Path C:\\x\\done.txt }';
+    const d = runHook('hooks/bash-tail.mjs', blPayload(cmd, {}, 'PowerShell'));
+    assert.equal(decisionOf(d.json), 'deny');
+    assert.match(d.json.hookSpecificOutput.permissionDecisionReason, /Start-Sleep -Seconds 2;/);
+    const ok = runHook('hooks/bash-tail.mjs', blPayload(cmd, {}, 'PowerShell'), { env: { CLAUDE_PLUGIN_OPTION_RESOURCE_GATE_POWERSHELL_REWRITE: 'true' } });
+    assert.match(ok.json.hookSpecificOutput.updatedInput.command, /^while \(\$true\) \{ Start-Sleep -Seconds 2; Test-Path/);
+    const none = runHook('hooks/bash-tail.mjs', blPayload('while ($i -lt 3) { $i++ }', {}, 'PowerShell'));
+    assert.equal(none.json, null);
+  } finally { fx.cleanup(); }
+});
+
+test('busy-loop hook: a background sleepless loop gets the pause AND the wait-loop deadline in one updatedInput', () => {
+  const fx = makeFixture();
+  try {
+    const r = runHook('hooks/bash-tail.mjs', blPayload('until [ -f /tmp/x ]; do :; done', {}, 'Bash', { run_in_background: true }));
+    const u = r.json.hookSpecificOutput.updatedInput;
+    assert.equal(u.run_in_background, true);
+    assert.match(u.command, /do : "\$\{__ac_wc1:=.*wait-cap.*; sleep 2; :; done$/);
+  } finally { fx.cleanup(); }
+});
+
+test('busy-loop and poll-guard on one command: only bash-tail rewrites, and the merge keeps its updatedInput with no conflict', () => {
+  const fx = makeFixture();
+  try {
+    const cmd = 'until [ -f /tmp/x ]; do :; done';
+    const pg = runHook('hooks/poll-guard.mjs', blPayload(cmd));
+    const bt = runHook('hooks/bash-tail.mjs', blPayload(cmd));
+    assert.equal(pg.json?.hookSpecificOutput?.updatedInput, undefined, 'poll-guard.mjs does not rewrite');
+    const res = (id, r, own) => ({ id, exit: r.status, stdout: r.stdout || '', stderr: r.stderr || '', ...(own ? { updatesInputFor: '^(Bash|PowerShell)$' } : {}) });
+    const m = mergeResults({ event: 'PreToolUse', toolName: 'Bash', results: [res('pretooluse.poll-guard', pg), res('pretooluse.bash-tail', bt, true)] });
+    const out = JSON.parse(m.stdout).hookSpecificOutput;
+    assert.equal(out.updatedInput.command, 'until [ -f /tmp/x ]; do sleep 2; :; done');
+    assert.equal(m.meta.droppedUpdatedInput, false);
+    assert.deepEqual(m.meta.conflicts, []);
+  } finally { fx.cleanup(); }
+});
+
+test('busy-loop hook: the fix and the resource gate compose on one command', () => {
+  const fx = makeFixture();
+  try {
+    const r = runHook('hooks/bash-tail.mjs', blPayload('until [ -f /tmp/x ]; do :; done; node --test plugins/x/tests/*.test.mjs'), { env: { CLAUDE_PLUGIN_OPTION_RESOURCE_GATE: 'rewrite' } });
+    const c = r.json.hookSpecificOutput.updatedInput.command;
+    assert.match(c, /do sleep 2; :; done/, 'the pause survives the gate rewrite');
+  } finally { fx.cleanup(); }
+});
