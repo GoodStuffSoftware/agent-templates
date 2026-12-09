@@ -637,3 +637,79 @@ test('io counters missing for the tree (elevated child) while other processes ha
   const withIo = sampleProgress(null, tree, [{ ...mine, ioBytes: 7 }, other], 100_000);
   assert.equal(withIo.haveIo, true);
 });
+
+// ---------------------------------------------------------------- overage (0.36.7): status only, admission unchanged
+
+test('overage: 0 below declared and while warming; above declared it is measured minus declared, and the charge stays capped', async () => {
+  const w = world({ cores: 64, budget: 16 });
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 4, label: 'overrunner', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    assert.equal(boxHolder(w, 'overrunner').overage, 0, 'nothing measured yet');
+    a.track(); pump(w, rt, a, 9, 1);
+    assert.equal(boxHolder(w, 'overrunner').overage, 0, 'still warming: not trusted');
+    pump(w, rt, a, 9, 4);
+    let h = boxHolder(w, 'overrunner');
+    assert.equal(h.measured.cpu, 9);
+    assert.equal(h.charged, 4, 'the charge is capped at declared');
+    assert.equal(h.overage, 5, 'measured 9 minus declared 4');
+    assert.match(formatResourceStatus(resourceStatus({ ...w.opts })), /declared 4 \/ charged 4 \/ measured 9 cpu .* OVER \+5/);
+    pump(w, rt, a, 2, 4);
+    h = boxHolder(w, 'overrunner');
+    assert.equal(h.measured.cpu, 2);
+    assert.equal(h.overage, 0, 'below declared: no overage');
+    assert.doesNotMatch(formatResourceStatus(resourceStatus({ ...w.opts })), /OVER \+/);
+    w.t += LIVE_DEFAULTS.staleMs + 1_000;
+    assert.equal(boxHolder(w, 'overrunner').overage, 0, 'a stale measure is not trusted');
+    a.release();
+  } finally { w.done(); }
+});
+
+test('overage: status splits busy cores into ours and outside; admission still counts busy minus charged (numbers unchanged)', async () => {
+  const w = world({ cores: 32, budget: 16 }); // 16 cores of headroom, as on the measured day
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 8, label: 'suite-x', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 15, 6); // the job uses 15 cores against a declared 8
+    w.busy = 31.7;
+    const st = resourceStatus({ ...w.opts, sample: true });
+    const m = st.machine;
+    assert.equal(m.busyCores, 31.7);
+    assert.equal(st.resources.find((r) => r.name === 'box').held, 8, 'charged is still capped at declared');
+    assert.equal(m.externalCores, 24, 'admission figure: busy minus charged, as before');
+    assert.equal(m.oursCores, 15);
+    assert.equal(m.chargedCores, 8);
+    assert.equal(m.overageCores, 7);
+    assert.equal(m.outsideCores, 16.7, 'busy minus what our jobs use');
+    assert.equal(boxHolder(w, 'suite-x').overage, 7);
+    const text = formatResourceStatus(st);
+    assert.match(text, /cpu busy 31\.7 cores: ours 15 \(charged 8, overage 7\), outside ~16\.7; admission counts ~24 \(busy minus charged\)/);
+    // Admission: counted outside = 24 - 16 headroom = 8, so 16 - 8 held - 8 counted = 0 free: a one-unit request still waits.
+    let b = null;
+    const pb = w.acq({ box: 1, label: 'waiter', pid: 9003 }).then((l) => { b = l; });
+    await settle(40);
+    assert.equal(b, null, 'the overrun still holds admission back, exactly as before');
+    assert.match(reasonOf(w, 'waiter'), /box:1 wanted, 0 available of 16 \(8 held, outside load ~24 cores; 8 count against the budget after 16 cores of headroom\)/);
+    a.release();
+    await settle(40);
+    await pb;
+    b?.release();
+  } finally { w.done(); }
+});
+
+test('overage: a lease still warming counts its charge as ours; with no lease the old one-figure line stays', async () => {
+  const w = world({ cores: 32, budget: 16 });
+  try {
+    w.busy = 5;
+    assert.match(formatResourceStatus(resourceStatus({ ...w.opts, sample: true })), /cpu busy 5 cores, outside load ~5/, 'nothing of ours runs: the whole load is outside');
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 6, label: 'warming', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    w.busy = 9;
+    const m = resourceStatus({ ...w.opts, sample: true }).machine;
+    assert.equal(m.oursCores, 6, 'unmeasured: its charge stands in');
+    assert.equal(m.overageCores, 0);
+    assert.equal(m.outsideCores, 3);
+    assert.equal(resourceStatus({ ...w.opts }).machine.outsideCores, null, 'not sampled: no outside figure');
+    a.release();
+  } finally { w.done(); }
+});
