@@ -71,8 +71,9 @@ import {
   mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, unlinkSync, statSync, existsSync,
 } from 'node:fs';
 import {
-  BOX, ruleOf, limitsFor, loadRules, capacityOf, claudeHome, ramReserveMb, liveVerdict, liveCeilingMs, appendClear, recentClears, appendGrant, readGrants, summarizeGrants, scanStrays, NAME_RE, processTable,
+  BOX, ruleOf, limitsFor, loadRules, capacityOf, claudeHome, ramReserveMb, liveVerdict, liveCeilingMs, appendClear, recentClears, appendGrant, readGrants, summarizeGrants, scanStrays, NAME_RE, processTable, nativeSamplerOn,
 } from './lib/resource-rules.mjs';
+import { snapOnce } from './lib/win-proc.mjs';
 import {
   reapTree, reapOrphans, readTree, writeTree, removeTree, listTrees, recordTree, normalizePolicy, parseNever,
   processSnapshot, realKill, treeFile, planReap,
@@ -374,6 +375,16 @@ export function reapPlan(opts = {}) {
   return out;
 }
 
+/** The reaper's own snapshot: the native helper's one-shot on Windows (unless rules.cpu.nativeSampler is false), else the PowerShell / ps path. */
+export function defaultReapTable({ native = snapOnce, fallback = processSnapshot, on = nativeSamplerOn, platform = process.platform } = {}) {
+  if (platform === 'win32' && on()) {
+    let rows = null;
+    try { rows = native(); } catch { rows = null; }
+    if (Array.isArray(rows)) return rows;
+  }
+  return fallback();
+}
+
 export function reapSettings(o = {}) {
   let r = o.reap ?? null;
   if (!r) {
@@ -381,7 +392,7 @@ export function reapSettings(o = {}) {
     try { r.policy = opt('reap_policy', 'on'); r.never = opt('reap_never', ''); } catch { /* defaults: on, nothing extra */ }
   }
   const seam = o.reapSeams?.table;
-  const tableFn = typeof seam === 'function' ? seam : Array.isArray(seam) ? () => seam : () => processSnapshot();
+  const tableFn = typeof seam === 'function' ? seam : Array.isArray(seam) ? () => seam : () => defaultReapTable();
   return {
     policy: normalizePolicy(r.policy),
     never: parseNever(r.never ?? ''),
@@ -1975,7 +1986,8 @@ export function headShadow(ctx, state, now, free, need, ramOf) {
  * that shares only the box when it fits now and (room) the head still fits afterwards on box, cpu and RAM; or (extra) it uses only
  * what the head will not need at its shadow time; or (shadow) its expected run time (history, x1.25) ends before the shadow time.
  * A request with no history gets room and extra only. A head waiting past the aging limit is not passed at all (its cpu need is
- * capped instead, so it can start). Exclusive and named lanes stay strict FIFO.
+ * capped instead, so it can start), unless it waits on a named lane the request does not use: then room passes still apply.
+ * A request that shares a named lane with the head stays strict FIFO.
  */
 function evaluateFit(ctx, state, req, id, external, load = null) {
   const reasons = [];
@@ -2028,10 +2040,11 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     cpuRoom = overloadThreshold(ctx) - load.busy - commit;
   }
   const countedExt = external !== null ? countedExternal(ctx, external) : 0;
-  const capCpu = (need, declared) => Math.min(need, Math.max(declared, boxLimit / 2)); // the aging clamp
+  // The aging clamp: an aged request starts once a quarter of the box budget is idle beyond the reserve (never asks for less than 1 core).
+  const capCpu = (need) => Math.min(need, Math.max(1, boxLimit / 4));
   const cpuWanted = req.expCpu != null ? req.expCpu : req.box;
   const ownAged = Boolean(mine) && ageMs > 0 && now - num(mine.createdAt) >= ageMs;
-  const cpuReq = ownAged ? capCpu(cpuWanted, req.box) : cpuWanted;
+  const cpuReq = ownAged ? capCpu(cpuWanted) : cpuWanted;
   const passes = []; const blockedBy = []; let reservedCpu = 0;
   for (const e of ahead) {
     // A ticket ahead that is itself held or passed over cannot take anything now, so it blocks no one.
@@ -2046,17 +2059,26 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     const headAged = ageMs > 0 && now - num(e.createdAt) >= ageMs;
     const headCpuRaw = e.kind === 'run' && e.expCpu != null ? e.expCpu : headDecl;
     const headCpu = headCpuRaw; // an aged head blocks every pass below, so its capped need is only used by its own grant
-    if (shared.length === 1 && shared[0] === BOX && num(e.passed) < BACKFILL_MAX_PASSES && !headAged) {
+    // A head blocked on a named lane this request does not use (it waits for the lane, not the box or cpu) gets lane relief: a
+    // room pass (box and RAM still fit after the grant), with no pass cap, no aging stop and no cpu term. Part of the aging rule.
+    const laneBlocked = backfillOn && ageMs > 0 && Object.entries(e.resources ?? {}).find(([n, u]) => n !== BOX && u > 0 && u > capacityOf(ctx.rules, ctx.env, n) - (held[n] ?? 0));
+    const normalPass = num(e.passed) < BACKFILL_MAX_PASSES && !headAged;
+    if (shared.length === 1 && shared[0] === BOX && (laneBlocked || normalPass)) {
       const free = boxLimit - t.held - chargeReq - reservedBox >= headBox;
       const ramOk = !(headRam > 0) || ramFree - ramReq - reservedRam >= headRam;
-      const cpuOk = !backfillOn || cpuRoom === null ||cpuRoom - cpuReq - reservedCpu >= headCpu;
-      if (free && ramOk && cpuOk) { // room: the head still fits after this grant
+      const cpuOk = !backfillOn || cpuRoom === null || cpuRoom - cpuReq - reservedCpu >= headCpu;
+      if (laneBlocked && free && ramOk) { // lane relief: the head's box and RAM still fit; its cpu is not what it waits on
+        passed.push(e.id); passes.push({ id: e.id, kind: 'room', shadowAt: 0 });
+        reservedBox += headBox; reservedRam += headRam || 0;
+        continue;
+      }
+      if (free && ramOk && cpuOk && normalPass) { // room: the head still fits after this grant
         passed.push(e.id); passes.push({ id: e.id, kind: 'room', shadowAt: 0 });
         reservedBox += headBox; reservedRam += headRam || 0; reservedCpu += headCpu;
         continue;
       }
-      // The head is blocked (or this grant would block it): EASY backfill against its shadow time.
-      const sh = !backfillOn ? null : headShadow(ctx, state, now, {
+      // The head is blocked (or this grant would block it): EASY backfill against its shadow time (extra and shadow keep their limits).
+      const sh = !backfillOn || !normalPass ? null : headShadow(ctx, state, now, {
         box: boxLimit - t.held - countedExt - reservedBox, cpu: cpuRoom === null ? null : cpuRoom - reservedCpu, ram: ramFree - reservedRam,
       }, { box: headBox, cpu: headCpu, ram: headRam > 0 ? headRam : 0 }, ramOf);
       if (!sh && free && ramOk) {
@@ -2077,7 +2099,12 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
         }
       }
     }
-    reasons.push({ resource: shared[0], text: `queued behind pid ${e.pid} (${shared.join(', ')})${headAged ? ' (waited past the aging limit, nothing goes ahead)' : ''}` });
+    const agedNote = !headAged ? '' : laneBlocked ? ` (aged; waits on ${laneBlocked[0]})` : ' (waited past the aging limit, nothing goes ahead)';
+    // An aged head holding the queue is filed under 'queue' (not under the box), so the display can say "behind <n>)".
+    reasons.push({
+      resource: headAged ? 'queue' : shared[0], ...(headAged ? { kind: 'aged-head', behindId: e.id } : {}),
+      text: `queued behind pid ${e.pid} (${shared.join(', ')})${agedNote}`,
+    });
     blockedBy.push(e.id);
     passed.length = 0; passes.length = 0;
     break;
@@ -2111,7 +2138,7 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
         const commit = overloadThreshold(ctx) - load.busy - room;
         if (cpuReq > room) {
           reasons.push({
-            resource: BOX,
+            resource: 'cpu', cpuFree: Math.round(Math.max(0, room) * 10) / 10,
             text: `cpu ${Math.round(cpuReq * 10) / 10} wanted${req.expCpu != null ? ' (expected)' : ' (declared)'}, ${Math.round(Math.max(0, room) * 10) / 10} free `
               + `(${Math.round(load.busy * 10) / 10} cores busy of ${ctx.cores}, ${ctx.reserve} kept idle, ${Math.round(commit * 10) / 10} promised to jobs still starting)`,
           });
@@ -2127,7 +2154,7 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     const free = Math.round(ctx.freemem() / MB) - reserve - committed;
     if (free < ramReq) reasons.push({ resource: 'ram', text: `RAM ${ramReq} MB needed${ramReq !== req.ramMb ? ' (expected)' : ''}, ${Math.max(0, free)} MB free after a ${reserve} MB reserve and ${committed} MB still ramping up` });
   }
-  if (reasons.length && !blockedBy.length && reasons.some((r) => r.resource === BOX || r.resource === 'ram')) {
+  if (reasons.length && !blockedBy.length && reasons.some((r) => r.resource === BOX || r.resource === 'cpu' || r.resource === 'ram')) {
     // No ticket ahead: the box holders (largest charge first) are what it waits on.
     blockedBy.push(...state.leases.filter((l) => charge(ctx, l) > 0).sort((a, b) => charge(ctx, b) - charge(ctx, a)).slice(0, 3).map((l) => l.id));
   }
@@ -2449,6 +2476,8 @@ export function resourceStatus(opts = {}) {
         ramMb: req.ramMb, createdAt: num(q.createdAt) || null, heartbeatAt: hb || null,
         waitedMs: Math.max(0, now - num(q.createdAt)), blockedBy: [...new Set(fit.reasons.map((r) => r.resource))],
         blockedReason: fit.reasons.map((r) => r.text).join('; '),
+        ...(fit.reasons.some((r) => r.resource === 'cpu') ? { cpuFree: fit.reasons.find((r) => r.resource === 'cpu').cpuFree } : {}),
+        ...(fit.reasons.some((r) => r.behindId) ? { behind: state.tickets.findIndex((x) => x.id === fit.reasons.find((r) => r.behindId).behindId) + 1 || null } : {}),
         group: q.group || '', paused: Boolean(q.paused), pausedBy: q.pausedBy || '', pausedUntil: q.pausedUntil ?? null,
         passedOver: fit.policy,
       };
@@ -2564,7 +2593,7 @@ export function formatResourceStatus(st) {
   for (const q of st.queue) {
     lines.push(`  #${q.position} pid ${String(q.pid).padEnd(7)} wants ${Object.entries(q.wants).map(([n, u]) => `${n}:${u}`).join(' ')}  waiting ${dur(q.waitedMs)}`
       + `  ${q.project || ''} ${q.worktree}${q.label ? `  [${q.label}]` : ''}${q.group ? `  group ${q.group}` : ''}${q.paused ? '  PAUSED' : ''}`
-      + `${q.blockedBy.length ? `  blocked on ${q.blockedBy.join(', ')}` : ''}${q.alive ? '' : '  PID DEAD'}`);
+      + `${q.blockedBy.length ? `  blocked on ${q.blockedBy.map((r) => (r === 'queue' ? `behind ${q.behind ?? '?'})` : r === 'cpu' && q.cpuFree != null ? `cpu (${q.cpuFree} free)` : r)).join(', ')}` : ''}${q.alive ? '' : '  PID DEAD'}`);
     if (q.blockedReason) lines.push(`       why: ${q.blockedReason}`);
   }
   if (st.recentClears.length) {

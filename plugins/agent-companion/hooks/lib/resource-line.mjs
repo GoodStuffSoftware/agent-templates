@@ -57,6 +57,15 @@ function reservationText(r, now) {
   return `${res} for ${forWho}${left}`.trim();
 }
 
+// What a queue entry waits on: 'queue' reads "behind <n>)" (the ticket ahead), 'cpu' reads "cpu (F free)", anything else its name.
+function blockText(e) {
+  const b = e.blockedBy ?? [];
+  if (!b.length) return '';
+  const item = (r) => (r === 'queue' ? `behind ${e.behind ?? '?'})` : r === 'cpu' && Number.isFinite(Number(e.cpuFree)) ? `cpu (${e.cpuFree} free)` : r);
+  const ordered = [...b.filter((r) => r === 'queue'), ...b.filter((r) => r !== 'queue')];
+  return `${ordered[0] === 'queue' ? ' ' : ' for '}${ordered.map(item).join('+')}`;
+}
+
 /** Recent clears inside the window, newest first. */
 export function recentClearsIn(status, now) {
   return (status.recentClears ?? []).filter((c) => Number(c.at) >= now - CLEARED_WINDOW_MS && Number(c.at) <= now + 60_000);
@@ -138,8 +147,12 @@ export function renderSharedResources(status, { now = Date.now(), max = LINE_MAX
     parts.push(`${r.name} ${r.held}/${r.capacity}${list.length ? `: ${list.join(', ')}` : ''}`);
   }
   const q = status.queue ?? [];
+  const m = status.machine;
+  if (q.some((e) => (e.blockedBy ?? []).includes('cpu')) && m && Number.isFinite(Number(m.busyCores)) && Number.isFinite(Number(m.cores))) {
+    parts.push(`cpu ${m.busyCores}/${m.cores} busy${Number.isFinite(Number(m.externalCores)) ? ` (${m.externalCores} outside)` : ''}`);
+  }
   if (q.length) {
-    parts.push(`queue: ${q.slice(0, 4).map((e, i) => `${i + 1}) ${clip(e.label || e.session || e.id, 14)}${e.project ? `@${clip(e.project, 10)}` : ''} ${ageText(e.waitedMs)}${e.alive === false ? ' DEAD' : ''}${(e.blockedBy ?? []).length ? ` for ${e.blockedBy.join('+')}` : ''}`).join(', ')}${q.length > 4 ? ` +${q.length - 4}` : ''}`);
+    parts.push(`queue: ${q.slice(0, 4).map((e, i) => `${i + 1}) ${clip(e.label || e.session || e.id, 14)}${e.project ? `@${clip(e.project, 10)}` : ''} ${ageText(e.waitedMs)}${e.alive === false ? ' DEAD' : ''}${blockText(e)}`).join(', ')}${q.length > 4 ? ` +${q.length - 4}` : ''}`);
   }
   const rs = status.reservations ?? [];
   if (rs.length) parts.push(`reserved: ${rs.slice(0, 2).map((r) => reservationText(r, now)).join(', ')}${rs.length > 2 ? ` +${rs.length - 2}` : ''}`);
