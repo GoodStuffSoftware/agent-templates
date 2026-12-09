@@ -368,7 +368,7 @@ const COMPILE_TIMEOUT_MS = 60_000;
 const ONESHOT_TIMEOUT_MS = 10_000;
 const REQUEST_TIMEOUT_MS = 5_000;
 const MAX_FAILS = 3;
-const JOB_NAME_RE = /^[A-Za-z0-9_.\-]{1,120}$/;
+const JOB_NAME_RE = /^(Local\\)?[A-Za-z0-9_.-]{1,120}$/; // optional Local\ namespace prefix, then plain characters (no spaces: the protocol is one line)
 
 export const sourceHash = (src = AC_PROC_SOURCE) => createHash('sha256').update(src).digest('hex').slice(0, 12);
 
@@ -760,8 +760,10 @@ async function selftestJob() {
   const oldCpu = old?.ev?.cpuMs ?? 0;
   console.log(`workers reported: ${lines.filter((l) => l.startsWith('w ')).length} of 40; truth (self-reported cpu, workers + node chain): ${Math.round(truth)} ms`);
   const jobCpu = q?.cpuMs ?? null;
-  console.log(`job cpu (lease total, wrapper excluded): ${jobCpu === null ? 'unreadable' : `${Math.round(jobCpu)} ms (${(((jobCpu - truth) / truth) * 100).toFixed(1)}% vs truth)`}`);
+  const wallMs = Math.max(1, Date.now() - t0 - 1500);
+  console.log(`job cpu (lease total, wrapper excluded): ${jobCpu === null ? 'unreadable' : `${Math.round(jobCpu)} ms (${(((jobCpu - truth) / truth) * 100).toFixed(1)}% vs the self-reported truth, which leaves out start-up, exit and console-host cpu)`}`);
   console.log(`0.36.3 parent-walk path, samples at start and end: ${Math.round(oldCpu)} ms (${((oldCpu / truth) * 100).toFixed(1)}% of truth)`);
+  console.log(`cores over ${(wallMs / 1000).toFixed(1)} s of wall time: real (self-reported) ${(truth / wallMs).toFixed(2)}, charged by the job ${jobCpu === null ? 'n/a' : (jobCpu / wallMs).toFixed(2)}, charged by the 0.36.3 parent walk ${(oldCpu / wallMs).toFixed(2)}`);
   if (midPids && midTable) {
     const walk = descendants(midTable, process.pid).length;
     const names = new Map(midTable.map((r) => [r.pid, r.name.toLowerCase()]));
@@ -769,8 +771,8 @@ async function selftestJob() {
     console.log(`members mid-run: ${midPids.length} in the job, ${walk} by parent walk from this process; conhost.exe in job: ${inJob('conhost.exe')}; bash.exe in job: ${inJob('bash.exe')}; cmd.exe in job: ${inJob('cmd.exe')}`);
   }
   console.log(`job totals: ${q?.total ?? '?'} processes started, ${q?.active ?? '?'} still running`);
-  const ok = jobCpu !== null && Math.abs(jobCpu - truth) / truth <= 0.05 && oldCpu < jobCpu * 0.5;
-  console.log(ok ? 'PASS: job cpu within 5% of the truth and the parent walk well below it' : 'CHECK: outside the pass band (see numbers above)');
+  const ok = jobCpu !== null && jobCpu >= truth * 0.95 && jobCpu <= truth * 1.5 && oldCpu < jobCpu * 0.5;
+  console.log(ok ? 'PASS: the job holds at least the self-reported truth (and not wildly more) and the parent walk is well below it' : 'CHECK: outside the pass band (see numbers above)');
   for (const c of [first, bash]) { try { if (c && c.exitCode === null) c.kill(); } catch { /* gone */ } }
   h.close();
   try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
