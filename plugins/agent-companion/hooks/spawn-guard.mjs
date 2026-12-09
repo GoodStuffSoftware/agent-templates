@@ -121,7 +121,7 @@ try {
     gate1Applicable, gate1Exempt, gate1Mode, gate2Fired, gate4Applicable, gate3Fired, gateMessage,
   } = memoryAndShapeGatesOut;
   let {
-    memoryAddition, memoryFacts, namegateSuffix, selfReviewSuffix, gate1Action, gate4Action, namegateName,
+    memoryAddition, memoryFacts, selfReviewSuffix, gate1Action, gate4Action, namegateName,
   } = memoryAndShapeGatesOut;
   ({ updatedInput } = memoryAndShapeGatesOut);
   const fitAndParityOut = fitAndParity({
@@ -197,7 +197,7 @@ try {
   if (opusRw) fit = null;
   await finishSpawn({
     selfReviewSuffix, input, isCanary, sid, ladderRewrite, declaredType, declaredRole, declaredTypeRaw, decls,
-    brief, memoryAddition, namegateSuffix, roleInserted, parityRoute, writer, writerInferred, declaredWeight,
+    brief, memoryAddition, roleInserted, parityRoute, writer, writerInferred, declaredWeight,
     autofilled, model, routeLabel, routeLayerNote, route, autofillAdvisory, fit, def, parityFloorLabel,
     parityNote, typeReqIsRung, isPremiumForSpawn, pinned, spawnAlias, browserVariants, isLadderSpawn,
     neededTools, browserVariantFor, missingModelNote, parityNoWriter, writerInferNote, parityNoWriterNote,

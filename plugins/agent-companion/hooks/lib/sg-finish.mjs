@@ -10,7 +10,6 @@ import {
 } from './context.mjs';
 import { matchRules, renderRules, gateSatisfied, logRuleFires } from './rules.mjs';
 import { knowledgeSpawn } from './knowledge-hook.mjs';
-import { buildScopeClause } from './scope-rule.mjs';
 import { buildWriterClause, buildWorktreeClause } from './writer-brief.mjs';
 import { buildCommandsBlock } from './project-commands.mjs';
 import { knowledgeDecision, knowledgeClause, holdKnowledgeNotice } from './knowledge-check.mjs';
@@ -22,7 +21,7 @@ import { allowWith,combineNotes, commonTypeRoutes } from './sg-helpers.mjs';
 
 export async function finishSpawn({
   selfReviewSuffix, input, isCanary, sid, ladderRewrite, declaredType, declaredRole, declaredTypeRaw, decls,
-  brief, memoryAddition, namegateSuffix, roleInserted, parityRoute, writer, writerInferred, declaredWeight,
+  brief, memoryAddition, roleInserted, parityRoute, writer, writerInferred, declaredWeight,
   autofilled, model, routeLabel, routeLayerNote, route, autofillAdvisory, fit, def, parityFloorLabel,
   parityNote, typeReqIsRung, isPremiumForSpawn, pinned, spawnAlias, browserVariants, isLadderSpawn,
   neededTools, browserVariantFor, missingModelNote, parityNoWriter, writerInferNote, parityNoWriterNote,
@@ -74,12 +73,9 @@ export async function finishSpawn({
     } catch { /* fail open: no contract, spawn proceeds untouched */ }
 
     // The read-only PLAN leg of a two-leg type (ROLE: other / plan, lib/legs.mjs) edits nothing: it gets none of the writer clauses
-    // below (scope, writer, tier), which tell a writer to build, commit, push and run the suite.
+    // below (writer, tier), which tell a writer to build, commit, push and run the suite.
     let planLeg = false;
     try { planLeg = planLegSpawn(declaredType, declaredRole, input.prompt); } catch { /* fail open */ }
-
-    // 1b. The scope rule: one short clause by task type or role (lib/scope-rule.mjs).
-    try { if (!planLeg) suffix += buildScopeClause(declaredType, declaredRole, input.prompt); } catch { /* fail open */ }
 
     // 1b2. The writer clause (lib/writer-brief.mjs): handoff, test running, and staging for a brief with more than 4 deliverables.
     try { if (!planLeg) suffix += buildWriterClause(declaredType, declaredRole, input.prompt); } catch { /* fail open */ }
@@ -133,10 +129,6 @@ export async function finishSpawn({
     // 3. The memory addition, already computed above so its facts can reach
     //    the telemetry row whether or not this spawn is ultimately allowed.
     suffix += memoryAddition || '';
-
-    // 4. Namegate's own brief boilerplate for a worker this guard just named
-    //    (see Gate 4 below): who it is, its lead, its known peers.
-    suffix += namegateSuffix || '';
 
     // 5. The code index line (lib/sg-brief.mjs): one line naming the search command, only when code_index is on and the repo is listed.
     suffix += codeIndexBriefAddition(p, { isCanary });

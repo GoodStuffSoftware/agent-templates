@@ -55,10 +55,9 @@ test('namegate: background + no name -> autofill, no message (0.31.36; default o
     assert.match(assignedName, /^[A-Za-z0-9._-]+$/, 'name must be sanitised to the safe character set');
     assert.match(assignedName, /^my-project-general-purpose-probe-thing/);
 
-    // Brief boilerplate: names the worker itself, main as lead, peers.
+    // The self-naming note was cut in 0.36.1: the brief is left as sent.
     const prompt = res.json?.hookSpecificOutput?.updatedInput?.prompt || '';
-    assert.match(prompt, new RegExp(`worker \`${assignedName}\``));
-    assert.match(prompt, /lead is `main`/);
+    assert.doesNotMatch(prompt, /auto-assigned by agent-companion|Your lead is/);
 
     const row = readJsonl(join(stateDir, 'telemetry', 'spawns.jsonl'))[0];
     assert.equal(row.gate4_applicable, true);
@@ -169,7 +168,7 @@ test('namegate: two collision-shaped spawns in the same session get distinct nam
     assert.match(name2, /-2$/, 'first collision resolves to a -2 suffix');
 
     const prompt2 = res2.json?.hookSpecificOutput?.updatedInput?.prompt || '';
-    assert.match(prompt2, new RegExp(name1.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'peer list names the first worker');
+    assert.doesNotMatch(prompt2, /Peer workers this session/, 'the peer note was cut in 0.36.1');
   } finally {
     cleanup();
   }
