@@ -3644,9 +3644,14 @@ if (isHookProcess()) {
       // Both clocks first: nothing below is counted in the row. In a dispatcher worker the CPU is the thread's own
       // (process.cpuUsage() there is the whole dispatcher process, every handler's thread included) and the clock origin is the
       // worker's start; a Node without threadCpuUsage falls back to the process figure.
-      const wallMs = performance.now();
+      // performance.now() and timeOrigin in a worker are the PROCESS's (measured on Node 26: a worker started 1.5 s into the
+      // dispatcher reads 1.5 s at its first line); nodeTiming.environment is when this worker's own environment was created, so
+      // the worker's span is measured from there.
+      const origin = inDispatchWorker() ? Number(performance.nodeTiming && performance.nodeTiming.environment) : 0;
+      const since = Number.isFinite(origin) && origin > 0 ? origin : 0;
+      const wallMs = performance.now() - since;
       const cpu = (inDispatchWorker() && typeof process.threadCpuUsage === 'function' ? process.threadCpuUsage() : null) || process.cpuUsage();
-      writeHookTiming(cpu.user + cpu.system, performance.timeOrigin, wallMs, code);
+      writeHookTiming(cpu.user + cpu.system, performance.timeOrigin + since, wallMs, code);
     } catch { /* fail open: a timing row is never worth a hook's exit */ }
   });
 }

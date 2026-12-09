@@ -329,7 +329,8 @@ test('hook-timing: a standalone row has no dispatch fields; a worker row adds vi
     assert.equal(row.outcome, 'ok');
     assert.equal(row.chars, JSON.stringify({ direct: true, keys: Object.keys(JSON.parse(PAYLOAD)) }).length);
     assert.ok(row.cpu_ms >= 0 && Number.isFinite(row.cpu_ms), `cpu_ms ${row.cpu_ms}`);
-    assert.ok(row.wall_ms > 0 && row.wall_ms < 20000, `wall_ms ${row.wall_ms}`);
+    // the worker's own span, not the test process's age (performance.now() in a worker counts from the process start)
+    assert.ok(row.wall_ms > 0 && row.wall_ms < 5000, `wall_ms ${row.wall_ms}`);
     assert.ok(Number.isInteger(row.t0) && row.t1 >= row.t0);
     assert.ok(row.t0 > Date.now() - 60000 && row.t1 <= Date.now() + 1000, 'the worker start time, in epoch ms');
   } finally { b.cleanup(); }
