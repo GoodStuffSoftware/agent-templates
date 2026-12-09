@@ -98,6 +98,10 @@ test('the replies that can grow with caller input go through writeAndExit, not s
   for (const rel of ['hooks/lib/sg-helpers.mjs', 'hooks/bash-tail.mjs', 'hooks/poll-guard.mjs', 'hooks/lib/context.mjs']) {
     const src = readFileSync(join(PLUGIN_ROOT, rel), 'utf8').split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n'); // code only, not comments
     assert.ok(/writeAndExit\(/.test(src), `${rel} does not call writeAndExit`);
-    assert.ok(!/process\.stdout\.write\(/.test(src), `${rel} writes to process.stdout directly`);
+    // Exempt only the dispatcher-worker branch of writeAndExit: in a worker thread process.stdout is a pipe to the dispatcher
+    // (not fd 1), and process.exit(0) there ends the worker only, so the loss this test guards against (exit cutting a reply
+    // over a pipe buffer) does not apply; a 3 MB write then exit arrives whole at the parent.
+    const checked = src.replace(/try \{ process\.stdout\.write\(String\(text \?\? ''\)\); \} catch/, 'try { /* dispatch-worker write */ } catch');
+    assert.ok(!/process\.stdout\.write\(/.test(checked), `${rel} writes to process.stdout directly`);
   }
 });
