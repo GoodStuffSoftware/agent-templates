@@ -12,6 +12,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { sqliteAvailable } from '../scripts/lib/code-index/db.mjs';
 import { ensureAll } from '../scripts/lib/code-index/grammars.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGIN = join(HERE, '..');
@@ -24,7 +25,7 @@ const OPTION_KEYS = ['CLAUDE_PLUGIN_OPTION_CODE_STORE', 'CLAUDE_PLUGIN_OPTION_CO
 
 // ---------------------------------------------------------------- static: one owner per tool --
 
-const hooksJson = JSON.parse(readFileSync(join(PLUGIN, 'hooks', 'hooks.json'), 'utf8'));
+const hooksJson = hooksConfig();
 const scriptOf = (h) => { const a = [...(h.args || []), ...String(h.command || '').split(/\s+/)].find((x) => /hooks[\\/][\w.-]+\.mjs/.test(x)); return a ? /hooks[\\/]([\w.-]+\.mjs)/.exec(a)[1] : null; };
 const emitsUpdatedInput = (file) => readFileSync(join(PLUGIN, 'hooks', file), 'utf8').split('\n').some((l) => /updatedInput/.test(l) && !/^\s*(\/\/|\*|\/\*)/.test(l));
 const hooksFor = (tool) => hooksJson.hooks.PreToolUse

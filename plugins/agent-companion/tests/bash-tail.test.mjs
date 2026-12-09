@@ -13,6 +13,7 @@ import {
   readPermissionRules, blockingPermissionRule, WRAPPER_HELPERS,
   FULL_MAX_LINES, TAIL_FAILED_LINES, TAIL_PASSED_LINES, KEEP_FILES_MS,
 } from '../hooks/lib/bash-tail.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 // Git Bash on Windows (PATH may hold WSL's bash.exe first), plain bash elsewhere.
 const GIT_BASH = 'C:\\Program Files\\Git\\bin\\bash.exe';
@@ -401,7 +402,7 @@ test('hook: a fixture session does not write result rows into the production str
 });
 
 test('hook: hooks.json registers it on exactly ^Bash$ and plugin.json declares both options', () => {
-  const hooks = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks.PreToolUse;
+  const hooks = hooksConfig().hooks.PreToolUse;
   const entry = hooks.find((h) => h.matcher === '^(Bash|PowerShell)$');
   assert.ok(entry);
   assert.ok(entry.hooks[0].args[0].endsWith('hooks/bash-tail.mjs'));

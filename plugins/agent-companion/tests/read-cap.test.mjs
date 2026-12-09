@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, PLUGIN_ROOT } from './helpers.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const lines = (n) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
 
@@ -114,8 +115,8 @@ test('options: read_cap=false turns it off (env), read_cap_lines changes the thr
 });
 
 test('registered beside read-dedupe on the Read matcher, with the options declared', () => {
-  const hooks = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8'));
-  const block = hooks.hooks.PreToolUse.find((b) => b.matcher === '^Read$');
+  const hooks = hooksConfig();
+  const block = { hooks: hooks.hooks.PreToolUse.filter((b) => b.matcher === '^Read$').flatMap((b) => b.hooks) };
   assert.ok(block.hooks.some((h) => h.args.some((a) => a.endsWith('hooks/read-cap.mjs'))));
   const cfg = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).userConfig;
   assert.equal(cfg.read_cap.default, true);

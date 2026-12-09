@@ -13,6 +13,7 @@ import { createServer } from 'node:net';
 import { makeFixture, runHook, runScript, readJsonl } from './helpers.mjs';
 import { cleanGitEnv } from '../scripts/lib/git-env.mjs';
 import { gitBrief, landed, runFetch, findGitDir, STAMP_FILE, CACHE_FILE, CACHE_TTL_MS, FETCH_FRESH_MS, SQUASH_NOTE } from '../scripts/git-brief.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const IDENT = {
   GIT_AUTHOR_NAME: 'fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
@@ -518,7 +519,7 @@ test('hook: outside a repository, with an unknown event, or with a garbled paylo
 });
 
 test('hooks.json registers the hook on SessionStart and SubagentStart; plugin.json declares git_brief on by default', () => {
-  const hooks = JSON.parse(readFileSync(new URL('../hooks/hooks.json', import.meta.url), 'utf8')).hooks;
+  const hooks = hooksConfig().hooks;
   const uses = (ev, arg) => hooks[ev].some((g) => g.hooks.some((h) => (h.args || []).join(' ').includes(`git-brief.mjs --event ${arg}`)));
   assert.ok(uses('SessionStart', 'session-start'));
   assert.ok(uses('SubagentStart', 'subagent-start'));

@@ -192,6 +192,41 @@ export function isFailureClear(r) {
   return true;
 }
 
+// ---------- hook dispatcher rows (0.36.4) ----------
+// With the dispatcher (hooks/dispatch.mjs) one process runs many handlers in worker threads. A handler that times out or crashes is ended by the dispatcher,
+// which still exits 0, so Claude Code writes no hook_cancelled or hook_non_blocking_error record for it and the transcript-based hook-timeout-share and
+// hook-error-share would read 0 however many handlers failed. The dispatcher records every handler run in hook-timing.jsonl (via "dispatch", outcome ok|timeout|crash|exit:<n>);
+// those rows are counted here on top of the transcript records:
+//   outcome timeout                    -> a hook timeout (hook-timeout-share)
+//   outcome crash, exit:<n> n not 0/2  -> a hook error (hook-error-share): the non-blocking error the same hook run standalone would have produced
+//   exit:2 (a deliberate block) and ok -> neither
+// The dispatcher's own row (hook "dispatch", no outcome) is not a handler run. A row is attributed to a worker by its tool call id (the payload's tool_use_id, which is
+// the id of the tool_use block in the worker's transcript), else by its agent_id (the transcript's agent-<id>.jsonl); a row with neither belongs to no worker and is only counted in
+// dispatchHookRows. Like the attachment records, one worker counts a run once.
+export function handlerFailureKind(r) {
+  if (!r || r.via !== 'dispatch' || r.hook === 'dispatch') return null;
+  const o = String(r.outcome || '');
+  if (o === 'timeout') return 'timeout';
+  if (o === 'crash') return 'error';
+  const m = /^exit:(\d+)$/.exec(o);
+  return m && m[1] !== '0' && m[1] !== '2' ? 'error' : null;
+}
+const HANDLER_FAIL_RE = /"outcome"\s*:\s*"(?:timeout|crash|exit:\d+)"/;
+// The failing handler rows of hook-timing.jsonl (rotated file first) as [{ r, kind }]; the files are scanned by line, only a matching line is parsed.
+export function handlerFailureRows(telDir) {
+  const out = [];
+  for (const f of ['hook-timing.1.jsonl', 'hook-timing.jsonl']) {
+    let text = ''; try { text = readFileSync(join(telDir, f), 'utf8'); } catch { continue; }
+    for (const l of text.split('\n')) {
+      if (!l || !HANDLER_FAIL_RE.test(l)) continue;
+      let r; try { r = JSON.parse(l); } catch { continue; }
+      const kind = handlerFailureKind(r);
+      if (kind && !SYNTHETIC_SESSIONS.has(r.session_id)) out.push({ r, kind });
+    }
+  }
+  return out;
+}
+
 // T: the install time of the newest release; the baseline is the `days` days before baseTo (default T; since 0.31.76 the tick passes the NEWEST install time,
 // so an earlier release's own hours never fall into a later release's baseline, and the window starts no earlier than that install). winFrom: start of the window measured now (default baseTo; the tick passes the last
 // conclusive check's time, so each check is a rate over its own window, not a running count since install). releases: [{version, T}] of a
@@ -253,10 +288,18 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   const pick = [...fresh.slice(0, scanCap).map((f) => f.fp), ...old.filter((_, i) => i % step === 0).map((f) => f.fp)];
   const seen = new Set(); const WRall = [];
   const gapMin = gapOpt ?? outageGapMinutes(); const calls = []; const startFails = [];
+  // 0.36.4: failing handler rows of the dispatcher (handlerFailureRows, above), indexed once by tool call id, else by agent id, for the rows in the analysed span.
+  const hdByCall = new Map(); const hdByAgent = new Map(); const hdRows = { since: { timeout: 0, error: 0 }, base: { timeout: 0, error: 0 } };
+  for (const { r, kind } of handlerFailureRows(telDir)) {
+    const t = ts(r); if (!(t >= B0 && t <= nowMs) || inHold(t)) continue;
+    const w = win(r, null); if (w) hdRows[w][kind]++;
+    const idx = r.call ? hdByCall : r.agent_id ? hdByAgent : null; if (!idx) continue;
+    const k = String(r.call || r.agent_id); const e = idx.get(k) || { timeout: 0, error: 0 }; e[kind]++; idx.set(k, e);
+  }
   for (const fp of pick) {
     let L; try { L = readFileSync(fp, 'utf8').split('\n'); } catch { continue; }
     let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let probe = false; let seenUser = false; let lastT = 0;
-    const bashIds = new Set(); const resIds = new Set(); let bash = 0; let refusal = 0; let bashFail = 0; const sigs = []; const hookRuns = new Set(); let hookTo = 0; const acts = [];
+    const bashIds = new Set(); const resIds = new Set(); let bash = 0; let refusal = 0; let bashFail = 0; const sigs = []; const hookRuns = new Set(); let hookTo = 0; const acts = []; const hdSeen = new Set();
     for (let li = 0; li < L.length; li++) {
       const l = L[li];
       if (!l) continue; let o; try { o = JSON.parse(l); } catch { continue; }
@@ -287,6 +330,8 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       }
       if (Array.isArray(c)) for (const b of c) {
         if (gapMin > 0 && b && b.type === 'tool_use' && o.type === 'assistant' && tm >= W0 && tm <= nowMs) { acts.push(tm); if (OUTAGE_CALL_TOOLS.has(b.name)) calls.push({ t: tm, id: fp }); }
+        // 0.36.4: a handler of the dispatcher that timed out or crashed on this tool call (the dispatcher's own hook-timing rows; Claude Code saw a clean exit). One tool call id counts once.
+        if (hdByCall.size && b && b.type === 'tool_use' && b.id && !hdSeen.has(b.id)) { hdSeen.add(b.id); const e = hdByCall.get(String(b.id)); if (e) { hookTo += e.timeout; hook += e.error; } }
         // Transcripts repeat a tool_result inside api-request-blob records: one tool_use_id counts once, for every signature below.
         if (b && b.type === 'tool_result' && b.tool_use_id) { if (resIds.has(b.tool_use_id)) continue; resIds.add(b.tool_use_id); }
         if (b.type === 'tool_use' && b.name === 'Bash' && o.type === 'assistant' && b.id && !bashIds.has(b.id)) { bashIds.add(b.id); if (!inHold(Date.parse(o.timestamp))) bash++; }
@@ -305,6 +350,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
         }
       }
     }
+    if (hdByAgent.size) { const e = hdByAgent.get((/^agent-(.+)\.jsonl$/.exec(fp.replace(/^.*[\\/]/, '')) || [])[1]); if (e) { hookTo += e.timeout; hook += e.error; } }
     if (!first || first < B0 || first > nowMs) continue;
     const w = first >= W0 ? 'since' : first < BT ? 'base' : null;
     if (!w || inHold(first)) continue;
@@ -484,6 +530,8 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   };
   const out = build(null);
   if (outages) out.outages = outages;
+  // 0.36.4: every failing handler row of the dispatcher in the two windows, whether or not a worker could be told for it (leads' own calls are rows too); info only.
+  if (hdRows.since.timeout + hdRows.since.error + hdRows.base.timeout + hdRows.base.error) out.dispatchHookRows = hdRows;
   if (noSpawnRow) { out.noSpawnRow = noSpawnRow; out.spawnRowGap = spawnRowGap; }
   if (rel) { const by = { spawn: 0, time: 0 }; for (const x of WR) if (x.w === 'since') by[workerVer(x).by]++; out.workerVersionBasis = by; }
   if (rel) { out.byVersion = {}; for (const r of rel) out.byVersion[r.v] = build(r.v); }

@@ -12,6 +12,7 @@ import { telemetryDir, stateDir } from '../hooks/lib/context.mjs';
 import {
   measureTranscript, derivedAgentTranscript, resolveAgentTranscript, pruneRunawayState,
 } from '../hooks/lib/runaway.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 // n requests, each written as two assistant lines sharing a requestId (the
 // streaming shape), output growing on the second line.
@@ -121,7 +122,7 @@ test('PostToolUse on Agent drains for the lead only, once; a subagent-side paylo
 });
 
 test('hooks.json registers the drainer on UserPromptSubmit and PostToolUse ^Agent$, and the check on SubagentStop', () => {
-  const h = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const h = hooksConfig().hooks;
   const has = (ev, file, matcher) => (h[ev] || []).some((g) => (matcher === undefined || g.matcher === matcher)
     && g.hooks.some((x) => x.args.some((a) => a.endsWith(file))));
   assert.ok(has('UserPromptSubmit', 'runaway-notice.mjs'));

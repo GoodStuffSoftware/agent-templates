@@ -8,6 +8,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, decisionOf } from './helpers.mjs';
 import { OPUS_CODE_EDIT_REASON, isExemptFile, briefJudgedRole } from '../hooks/lib/opus-code-edit.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const SID = 'lead-oce-1';
 
@@ -121,7 +122,7 @@ test('opus-code-edit: unit - exempt files and the judged roles', () => {
 test('hooks.json registers opus-code-edit on Write, Edit, MultiEdit and NotebookEdit', async () => {
   const { readFileSync } = await import('node:fs');
   const { fileURLToPath } = await import('node:url');
-  const cfg = JSON.parse(readFileSync(fileURLToPath(new URL('../hooks/hooks.json', import.meta.url)), 'utf8'));
+  const cfg = hooksConfig();
   const entry = cfg.hooks.PreToolUse.find((e) => e.hooks.some((h) => h.args.some((a) => a.endsWith('/hooks/opus-code-edit.mjs'))));
   assert.ok(entry, 'registered');
   assert.equal(entry.matcher, '^(Write|Edit|MultiEdit|NotebookEdit)$');

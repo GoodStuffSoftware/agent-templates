@@ -19,6 +19,7 @@ import {
 } from '../hooks/lib/session-budget.mjs';
 import { usageOf } from '../hooks/lib/runaway.mjs';
 import { _resetPlanWeightsForTests, unitsPerPercent, modelWeight } from '../hooks/lib/plan-allowance.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const SID = 'sess-budget';
 const OPUS = 'claude-opus-5-5';
@@ -286,7 +287,7 @@ test('the plugin declares session_budget_units (default 350) and the hook timeou
   const cfg = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8'));
   assert.equal(cfg.userConfig.session_budget_units.default, 350);
   assert.equal(cfg.userConfig.session_budget_units.type, 'number');
-  const h = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const h = hooksConfig().hooks;
   for (const ev of ['UserPromptSubmit', 'PostToolUse']) {
     const hook = h[ev].flatMap((g) => g.hooks).find((x) => x.args.some((a) => a.endsWith('runaway-notice.mjs')));
     assert.ok(hook.timeout >= 10, `${ev} runaway-notice timeout ${hook.timeout}`);

@@ -3550,9 +3550,11 @@ function hookTimingSeen(p) {
   if (hookTimingPayload === null && p && typeof p === 'object' && !Array.isArray(p) && Object.keys(p).length) hookTimingPayload = p;
 }
 
+// The dispatcher (hooks/dispatch.mjs) loads this file only to write its own timing rows through appendHookTimingRows(); it is not a
+// handler, so it arms none of the per-hook machinery below (a second, empty row for it, the reviewer skip).
 function isHookProcess() {
   const script = process.argv[1];
-  return !!script && /\.mjs$/i.test(script) && basename(dirname(resolve(script))) === 'hooks';
+  return !!script && /\.mjs$/i.test(script) && basename(dirname(resolve(script))) === 'hooks' && basename(script) !== 'dispatch.mjs';
 }
 
 // In a dispatcher worker the handler's output is counted as it is written (process.stdout.write is wrapped below), so its row can
@@ -3611,6 +3613,20 @@ function writeHookTiming(cpuMicros, startMs, wallMs, exitCode) {
     row.chars = dispatchOutChars;
   }
   appendFileSync(file, JSON.stringify(row) + '\n');
+}
+
+// The dispatcher's own rows (hook: "dispatch", and the rows of handlers it ended before they could write theirs): plain objects from
+// hooks/lib/dispatch-run.mjs timingRows(), written under the same switch, fixture filter and rotation as writeHookTiming().
+export function appendHookTimingRows(rows) {
+  if (!opt('hook_timing_telemetry', true)) return;
+  const live = (rows || []).filter((r) => r && !isFixtureSession(r.session_id));
+  if (!live.length) return;
+  const dir = telemetryDir();
+  const file = join(dir, HOOK_TIMING_FILE);
+  try {
+    if (statSync(file).size >= HOOK_TIMING_MAX_BYTES) renameSync(file, join(dir, HOOK_TIMING_ROTATED));
+  } catch { /* no file yet, or a racing process already rotated it */ }
+  appendFileSync(file, live.map((r) => JSON.stringify({ v: TELEMETRY_SCHEMA, ...r })).join('\n') + '\n');
 }
 
 // ---------------------------------------------------------------------------

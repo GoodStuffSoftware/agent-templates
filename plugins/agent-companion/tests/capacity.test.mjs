@@ -25,6 +25,7 @@ import {
   isClaudeCodeSessionProcess,
   isElectronDesktopProcess,
 } from '../scripts/capacity.mjs';
+import { hooksText } from './lib/registrations.mjs';
 
 const PLUGIN = 'agent-companion';
 const PLUGIN_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -406,7 +407,7 @@ test('advisory-b session-start: a lead gets the capacity line, and there is no c
     assert.equal(res.json.hookSpecificOutput.hookEventName, 'SessionStart');
     assert.match(res.json.hookSpecificOutput.additionalContext, /\[agent-companion\] capacity: /);
     assert.equal(existsSync(join(PLUGIN_DIR, 'hooks', 'capacity-probe.mjs')), false, 'the hook file is gone');
-    assert.doesNotMatch(readFileSync(join(PLUGIN_DIR, 'hooks', 'hooks.json'), 'utf8'), /capacity-probe/, 'and so is its wiring');
+    assert.doesNotMatch(hooksText(), /capacity-probe/, 'and so is its wiring');
   } finally {
     cleanup();
   }

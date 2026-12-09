@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { makeFixture, runHook, readJsonl, PLUGIN_ROOT } from './helpers.mjs';
 import { telemetryDir } from '../hooks/lib/context.mjs';
 import { evalMetric, emptyState, readSpawnRows } from '../scripts/lib/decision-register.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const REVIEW_BRIEF = 'TYPE: code-review\nROLE: reviewer\nReview the diff.';
 const WRITER_BRIEF = 'TYPE: bounded-feature\nROLE: writer\nBuild it.';
@@ -194,7 +195,7 @@ test('copies the reviewer spawn row\'s effort and writer link on the background 
 });
 
 test('hooks.json registers the stop path on SubagentStop and keeps the PostToolUse ^Agent$ one', () => {
-  const h = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const h = hooksConfig().hooks;
   const has = (g) => g.hooks.some((x) => x.args.some((a) => a.endsWith('review-verdict.mjs')));
   const stopGroups = (h.SubagentStop || []).filter(has);
   assert.equal(stopGroups.length, 1);
