@@ -52,7 +52,7 @@
 // step writes `worktree-remove-denied` and `worktree-remove-rewritten` rows to the same stream
 // (tool, command_chars, count; no mode or classes).
 
-import { isReviewerSession, recordDenial, readStdin, opt, passthrough, noteAgentType, appendLog, telemetryDir, callerIsSubagent, isFixtureSession, writeAndExit } from './lib/context.mjs';
+import { isReviewerSession, recordDenial, readStdin, opt, optNoHoldout, passthrough, noteAgentType, appendLog, telemetryDir, callerIsSubagent, isFixtureSession, writeAndExit } from './lib/context.mjs';
 import { isServedCall } from './lib/delegation.mjs';
 import {
   analyze, wrapCommand, outputTarget, pruneOldOutputs, modeAllowed, shellPath, TELEMETRY_STREAM, WRAP_MAX_CHARS_DEFAULT,
@@ -288,8 +288,8 @@ if (IS_MAIN) try {
   // items, a `while read` stream and a compute loop pass. Runs before step 0b. Options: poll_guard (the guard's off switch) and
   // poll_guard_busy_loop = deny | warn (a note only) | off (default deny).
   try {
-    const bmode = busyLoopMode(opt('poll_guard_busy_loop', 'deny'));
-    if (bmode !== 'off' && opt('poll_guard', true) && !isReviewerSession() && /\b(?:while|until|do|for|foreach)\b|\.\.\s*\d*\s*\|/i.test(input.command)) {
+    const bmode = busyLoopMode(optNoHoldout('poll_guard_busy_loop', 'deny'));
+    if (bmode !== 'off' && optNoHoldout('poll_guard', true) && !isReviewerSession() && /\b(?:while|until|do|for|foreach)\b|\.\.\s*\d*\s*\|/i.test(input.command)) {
       const wd = waitLoopDeny(input.command, isPs ? 'powershell' : 'bash');
       if (wd) {
         const reason = loopDenyReason(wd.kind, process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url)), { tool: p.tool_name });
