@@ -10,7 +10,7 @@ import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { mock } from 'node:test';
 import {
-  mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync,
+  mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -250,6 +250,50 @@ test('a corrupt, empty, wrongly shaped or half-valid state file recovers: the qu
   assert.deepEqual(Object.keys(readAlertsState(dir).open), ['ok'], 'one bad entry does not cost the good one');
   assert.equal(writeAlertsState(join(dir, 'no-such', 'deeper'), emptyState()), true, 'a missing folder is created');
   assert.equal(writeAlertsState(join(dir, 'alerts.jsonl', 'under-a-file'), emptyState()), false, 'an unwritable target is a false, not a throw');
+}));
+
+test('a state file that cannot be written: no rows are appended, the check does not count as run, and an event leaves nothing behind', () => withTmp((dir) => {
+  mkdirSync(alertsStateFile(dir)); // a folder where the state file belongs: the replace fails every time
+  const q = [waiter(30 * MIN)];
+  for (let i = 0; i < 3; i += 1) {
+    const res = runAlertCheck({ dir, now: T + i * 5 * MIN, build: () => inp(T + i * 5 * MIN, { queue: q, box: { held: 16, capacity: 16 } }) });
+    assert.equal(res.ran, false, 'a check whose state did not land did not run');
+    assert.deepEqual(res.rows, []);
+  }
+  assert.equal(existsSync(alertsFile(dir)), false, 'no duplicate open rows while the state is stuck');
+  const ev = recordAlertEvent({ dir, now: T, event: { key: 'reap:ab12', summary: 'sweep reap of lease ab12: stopped 2' } });
+  assert.deepEqual(ev.rows, []);
+  assert.equal(existsSync(alertsFile(dir)), false);
+  rmSync(alertsStateFile(dir), { recursive: true });
+  assert.equal(runAlertCheck({ dir, now: T, build: () => inp(T, { queue: q, box: { held: 16, capacity: 16 } }) }).ran, true, 'writable again: it runs and writes once');
+  assert.equal(rowsOf(dir).length, 1);
+}));
+
+test('a recorded time in the future (clock stepped back, corrupt value) cannot pin an alert or stop one from opening', () => withTmp((dir) => {
+  const FUTURE = T + 3 * 3600_000;
+  writeFileSync(alertsStateFile(dir), JSON.stringify({
+    v: 1, checkedAt: FUTURE, cpuAt: FUTURE, streak: { 'outside-load': { n: 1, lastAt: FUTURE }, keep: { n: 1, lastAt: T - MIN } },
+    open: {
+      'reap:ab12': { kind: 'reap', firstAt: FUTURE, lastAt: FUTURE, lastWrittenAt: FUTURE, count: 1, summary: 's', expiresAt: FUTURE + CFG.eventTtlMs },
+      'reap:cd34': { kind: 'reap', firstAt: T - MIN, lastAt: T - MIN, count: 1, summary: 's', expiresAt: T + 10 * MIN },
+    },
+  }));
+  assert.equal(readAlertsState(dir).checkedAt, FUTURE, 'without a clock the file is read as is');
+  const st = readAlertsState(dir, T);
+  assert.equal(st.checkedAt, 0); assert.equal(st.cpuAt, 0);
+  assert.deepEqual(Object.keys(st.streak), ['keep'], 'a streak from the future is dropped, a sane one kept');
+  assert.equal(st.open['reap:ab12'].firstAt, T); assert.equal(st.open['reap:ab12'].lastAt, T);
+  assert.equal(st.open['reap:ab12'].expiresAt, T + CFG.eventTtlMs + 60_000, 'an expiry further out than an event can live is pulled in');
+  assert.equal(st.open['reap:cd34'].expiresAt, T + 10 * MIN, 'a sane expiry is untouched');
+  // Once the repaired state is written back, the pinned reap closes after its TTL; the future checkedAt no longer blocks a check, and a streak can start.
+  writeAlertsState(dir, st);
+  const later = T + CFG.eventTtlMs + 2 * MIN;
+  assert.deepEqual(openAlerts(readAlertsState(dir, later), later).map((a) => a.key), []);
+  const res = runAlertCheck({ dir, now: T, build: () => inp(T, { queue: [waiter(30 * MIN)], box: { held: 16, capacity: 16 } }) });
+  assert.equal(res.ran, true, 'a future checkedAt does not make the check look fresh forever');
+  const cpuCheck = (now) => runAlertCheck({ dir, now, withCpu: true, build: () => inp(now, { cpu: cpuOf(20), queue: [waiter(MIN)] }) });
+  cpuCheck(T + 2 * MIN);
+  assert.ok(cpuCheck(T + 4 * MIN).rows.some((r) => r.kind === 'outside-load' && r.state === 'open'), 'outside load opens on the second sighting');
 }));
 
 test('a build that throws leaves both files as they were', () => withTmp((dir) => {

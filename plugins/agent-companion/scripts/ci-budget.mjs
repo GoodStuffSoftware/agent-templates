@@ -491,6 +491,8 @@ function makeCtx(o = {}) {
   ctx.worktree = o.worktree ?? process.cwd();
   ctx.repo = o.repo ?? ((o.env ?? process.env).CI_BUDGET_REPO || repoLabel(ctx.worktree));
   ctx.env = o.env ?? process.env;
+  // The lease this process already runs under (the queue sets AC_RESOURCE_LEASE on a leased command's children): a lease taken here is nested in it.
+  ctx.parentLease = /^[0-9a-f]{12}$/.test(String(ctx.env[REENTRY_ENV] ?? '')) ? String(ctx.env[REENTRY_ENV]) : '';
   ctx.rules ??= loadRules(ctx.env);
   // cpu.busyHalfLifeS: 0 or null is the kill switch (raw samples, no file). Absent means the default.
   const cpuRules = ctx.rules?.cpu ?? {};
@@ -769,13 +771,26 @@ const overageOf = (ctx, l) => (trustedMeasure(l) ? Math.max(0, Number(l.measure.
  * Our own cpu, from the ledger only (no sample): over the live box leases (and old run locks, at their flat cost),
  * `ours` = what the jobs use, `charged` = what admission charges for them, `overage` = the sum of each lease's use above
  * its declared size. `ours - charged` is not the overage: a lease under its declared size lowers it.
+ * A lease nested in another live lease's job (it recorded that lease as its `parent`) adds nothing to `ours` or `overage`
+ * while the parent has a trusted measure: that measure already holds the nested processes, and counting them again
+ * would read the outside load too low. Its charge is unchanged (admission still counts every held unit). While the
+ * parent has no trusted measure, the nested lease's own figure stands, as the parent's figure is only its charge.
  */
 export function ourCpu(ctx, state) {
   const legacy = state.legacy.length * ctx.legacyUnits;
   let ours = legacy; let charged = legacy; let overage = 0;
+  const byId = new Map(state.leases.map((l) => [l.id, l]));
   for (const l of state.leases) {
     if (declaredOf(ctx, l) <= 0) continue; // a named-resource lease does not use the box
-    ours += inJob(ctx, l); charged += charge(ctx, l); overage += overageOf(ctx, l);
+    charged += charge(ctx, l);
+    let inside = false; // inside a measured job somewhere up the parent chain (depth-capped: a cycle cannot loop)
+    for (let up = l.parent, n = 0; up && n < 4 && !inside; n += 1) {
+      const outer = up !== l.id ? byId.get(up) : null;
+      if (!outer) break;
+      inside = trustedMeasure(outer); up = outer.parent;
+    }
+    if (inside) continue; // counted in that job's measure
+    ours += inJob(ctx, l); overage += overageOf(ctx, l);
   }
   return { ours, charged, overage };
 }
@@ -813,7 +828,7 @@ function maybeAlerts(ctx, state, { getLoad = () => null, withCpu = false, whyByI
   try {
     const now = ctx.now();
     runAlertCheck({ dir: ctx.dir, now, withCpu, build: () => alertInput(ctx, state, getLoad(), now, whyById) });
-    return openAlerts(readAlertsState(ctx.dir), now);
+    return openAlerts(readAlertsState(ctx.dir, now), now);
   } catch { return null; /* an alert never fails or delays the queue */ }
 }
 
@@ -1418,13 +1433,15 @@ function startHeartbeat(ctx, { leaseFile, hbFile, clearedFile, rec, beat, onClea
   return { stop: () => { clearInterval(t); return Promise.resolve(); }, stopSync: () => clearInterval(t), setRecord() {} };
 }
 
-function noopLease(ctx, units, kind) {
+function noopLease(ctx, units, kind, cap = Infinity) {
+  // `cap`: the box of the lease a nested run reuses; plain workers never exceed it, heavy workers (heavyCost units each) fit in it.
+  const heavyCap = Number.isFinite(cap) ? Math.max(1, Math.floor(cap / Math.max(1, ctx.heavyCost))) : Infinity;
   const lease = {
-    id: 'off', kind, units, heavy: 0, workers: units, charge: units, waitedMs: 0, off: true,
+    id: 'off', kind, units: Math.min(units, cap), heavy: 0, workers: Math.min(units, cap), charge: Math.min(units, cap), waitedMs: 0, off: true,
     beat() {}, release() {},
     resize(spec) {
       const s = typeof spec === 'number' ? { units: spec } : spec;
-      lease.units = s.units ?? lease.units; lease.heavy = s.heavy ?? lease.heavy;
+      lease.units = Math.min(s.units ?? lease.units, cap); lease.heavy = Math.min(s.heavy ?? lease.heavy, heavyCap);
       lease.workers = lease.units + lease.heavy;
       return { units: lease.units, heavy: lease.heavy };
     },
@@ -1485,6 +1502,7 @@ function createLease(ctx, {
   // A pid-bound lease (a daemon): it lives as long as `bindPid`, whoever wrote it. The wrapper's own
   // pid is kept for the record; no heartbeat is written and none is needed.
   if (bindPid > 0) { rec.boundPid = bindPid; rec.wrapperPid = ctx.pid; }
+  if (ctx.parentLease) rec.parent = ctx.parentLease; // nested in that lease's job: `ourCpu` counts its processes once
   if (group) rec.group = group;
   // Additive fields (docs/resource-queue.md): written only when there is something to say.
   if (ctx.project) rec.project = ctx.project;
@@ -1971,13 +1989,25 @@ function acquireExpress(ctx, opts) {
  *
  * Returns a lease: {id, kind, units, heavy, workers, charge, waitedMs,
  * beat(), resize(spec, {wait, resample}), release()}. With CI_LOCAL_LOCK=0 (or off: true) it
- * returns a no-op lease granting `desired` and touches no files.
+ * returns a no-op lease granting `desired` and touches no files. So does a run under a live queue lease that holds
+ * box units (AC_RESOURCE_LEASE in env, found in this ledger): the workers are capped at that lease's box.
  */
 export function acquire(opts = {}) {
   const ctx = makeCtx(opts);
   const kind = opts.kind === 'targeted' ? 'targeted' : 'full';
   const asked = kind === 'targeted' ? 1 : Math.max(1, Math.trunc(opts.desired ?? ctx.budget));
   if (ctx.off) return noopLease(ctx, asked, kind);
+  // Already running under a queue lease (resource-queue run sets AC_RESOURCE_LEASE on its child): that lease holds the
+  // box, so a second one here would charge it twice. Reuse it: no ledger entry, workers capped at its box. A lease id
+  // that is not in this ledger (a stale variable, another ledger) is ignored and the run leases as before.
+  // A lease with no box units (named resources only) holds no box: the run leases its own as before.
+  if (ctx.parentLease) {
+    const outer = inspectLease(ctx.parentLease, opts);
+    if (outer && outer.box > 0) {
+      ctx.log(`ci-budget: running under queue lease ${outer.id} (box ${outer.box}); using it instead of taking a second one.`);
+      return noopLease(ctx, asked, kind, outer.box);
+    }
+  }
   try {
     mkdirSync(ctx.dir, { recursive: true });
   } catch (err) { // never fail a run over the ledger: say so and run unmanaged
@@ -2821,7 +2851,7 @@ export function resourceStatus(opts = {}) {
       const whyById = Object.fromEntries(queue.filter((q) => q.blockedReason).map((q) => [q.id, q.blockedReason]));
       alerts = maybeAlerts(ctx, state, { withCpu: load !== null, getLoad: () => load, whyById });
     }
-    alerts = (alerts ?? openAlerts(readAlertsState(ctx.dir), now)).map((a) => ({ ...a, ageMs: Math.max(0, now - a.since) }));
+    alerts = (alerts ?? openAlerts(readAlertsState(ctx.dir, now), now)).map((a) => ({ ...a, ageMs: Math.max(0, now - a.since) }));
     const reservations = state.reservations.map((r) => ({
       id: r.id, resource: r.resource, forGroup: r.forGroup, owner: { pid: r.owner.pid, session: r.owner.session },
       ownerAlive: r.owner.pid > 0 ? ctx.isAlive(r.owner.pid) : null, createdAt: r.createdAt, expiresAt: r.endsAt,

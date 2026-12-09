@@ -40,24 +40,35 @@ export function minText(ms) { return `${Math.max(0, Math.round(num(ms) / 60_000)
 
 export const emptyState = () => ({ v: 1, checkedAt: 0, cpuAt: 0, streak: {}, open: {} });
 
-/** The state file, repaired: any missing, corrupt or odd content gives (the valid part of) an empty state. Never throws. */
-export function readAlertsState(dir) {
+const FUTURE_SLACK_MS = 60_000; // a recorded time further ahead of the clock than this is a clock step or a corrupt value
+
+/**
+ * The state file, repaired: any missing, corrupt or odd content gives (the valid part of) an empty state. Never throws.
+ * With `now`, a time more than a minute ahead of it is not trusted (a clock stepped back, a corrupt value): `checkedAt`,
+ * `cpuAt` and a streak with such a time are dropped, an alert's `firstAt`, `lastAt` and `lastWrittenAt` are clamped to
+ * `now`, and an `expiresAt` further out than an event can live is clamped to `now + eventTtlMs`. Without `now`, no check.
+ */
+export function readAlertsState(dir, now = null, cfg = ALERT_DEFAULTS) {
   const out = emptyState();
+  const limit = Number.isFinite(now) ? now + FUTURE_SLACK_MS : Infinity;
+  const past = (v) => (v > limit ? now : v);
   let d;
   try { d = JSON.parse(readFileSync(alertsStateFile(dir), 'utf8')); } catch { return out; }
   if (!d || typeof d !== 'object' || Array.isArray(d)) return out;
   out.checkedAt = Math.max(0, num(d.checkedAt)); out.cpuAt = Math.max(0, num(d.cpuAt));
+  if (out.checkedAt > limit) out.checkedAt = 0;
+  if (out.cpuAt > limit) out.cpuAt = 0;
   if (d.streak && typeof d.streak === 'object' && !Array.isArray(d.streak)) {
-    for (const [k, v] of Object.entries(d.streak)) if (v && typeof v === 'object' && num(v.n) > 0) out.streak[k] = { n: Math.trunc(num(v.n)), lastAt: num(v.lastAt) };
+    for (const [k, v] of Object.entries(d.streak)) if (v && typeof v === 'object' && num(v.n) > 0 && num(v.lastAt) <= limit) out.streak[k] = { n: Math.trunc(num(v.n)), lastAt: num(v.lastAt) };
   }
   if (d.open && typeof d.open === 'object' && !Array.isArray(d.open)) {
     for (const [k, a] of Object.entries(d.open)) {
       if (!a || typeof a !== 'object' || typeof a.kind !== 'string' || !a.kind) continue;
-      const firstAt = num(a.firstAt);
+      const firstAt = past(num(a.firstAt));
       out.open[k] = {
-        kind: a.kind, firstAt, lastAt: num(a.lastAt) || firstAt, lastWrittenAt: num(a.lastWrittenAt) || firstAt,
+        kind: a.kind, firstAt, lastAt: past(num(a.lastAt)) || firstAt, lastWrittenAt: past(num(a.lastWrittenAt)) || firstAt,
         count: Math.max(1, Math.trunc(num(a.count)) || 1), summary: String(a.summary ?? ''),
-        ...(num(a.expiresAt) > 0 ? { expiresAt: num(a.expiresAt) } : {}),
+        ...(num(a.expiresAt) > 0 ? { expiresAt: Number.isFinite(now) ? Math.min(num(a.expiresAt), now + cfg.eventTtlMs + FUTURE_SLACK_MS) : num(a.expiresAt) } : {}),
       };
     }
   }
@@ -260,7 +271,7 @@ export function openAlerts(state, now, cfg = ALERT_DEFAULTS) {
  * outside-load detection). Returns { ran, state, rows }. Throws only what `build` throws.
  */
 export function runAlertCheck({ dir, now, build, withCpu = false, cfg = ALERT_DEFAULTS }) {
-  const prev = readAlertsState(dir);
+  const prev = readAlertsState(dir, now, cfg);
   const age = now - prev.checkedAt;
   const cpuAge = now - prev.cpuAt;
   const fresh = age >= 0 && age < cfg.checkMs;
@@ -270,11 +281,12 @@ export function runAlertCheck({ dir, now, build, withCpu = false, cfg = ALERT_DE
   if (!input) return { ran: false, state: prev, rows: [] };
   const { state, rows } = evaluateAlerts({ ...input, now }, prev, cfg);
   // A second process may have checked while we built the input: then its result stands and ours is dropped.
-  const again = readAlertsState(dir);
+  const again = readAlertsState(dir, now, cfg);
   if (again.checkedAt > prev.checkedAt && now - again.checkedAt < cfg.checkMs && (!input.cpu || now - again.cpuAt < cfg.checkMs)) return { ran: false, state: again, rows: [] };
   // Events noted since we read stay open.
   for (const [k, a] of Object.entries(again.open)) if (!prev.open[k] && !state.open[k]) state.open[k] = a;
-  writeAlertsState(dir, state);
+  // A state that cannot be written would bring this evaluation back on every call and append the same rows each time: write nothing.
+  if (!writeAlertsState(dir, state)) return { ran: false, state: prev, rows: [] };
   for (const r of rows) appendAlert(dir, r);
   return { ran: true, state, rows };
 }
@@ -282,8 +294,8 @@ export function runAlertCheck({ dir, now, build, withCpu = false, cfg = ALERT_DE
 /** Record an event (a reap) in both files. Not throttled: an event is rare and one-off. Never throws. */
 export function recordAlertEvent({ dir, now, event, cfg = ALERT_DEFAULTS }) {
   try {
-    const { state, rows } = noteEvent(readAlertsState(dir), event, now, cfg);
-    writeAlertsState(dir, state);
+    const { state, rows } = noteEvent(readAlertsState(dir, now, cfg), event, now, cfg);
+    if (!writeAlertsState(dir, state)) return { state: emptyState(), rows: [] }; // a state that did not land must not leave rows behind
     for (const r of rows) appendAlert(dir, r);
     return { state, rows };
   } catch { return { state: emptyState(), rows: [] }; }

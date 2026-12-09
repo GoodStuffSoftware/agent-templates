@@ -11,7 +11,7 @@ import './isolate.mjs';
 import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { resourceStatus, formatResourceStatus } from '../scripts/ci-budget.mjs';
+import { resourceStatus, formatResourceStatus, ourCpu } from '../scripts/ci-budget.mjs';
 import {
   LIVE_DEFAULTS, normalizeLive, percentile, usageKeys, measureOf, sampleUse, makeUseTracker, expectedFor, effectiveBox,
   appendUsage, usageFile, useFile, readUse, PROG_DEFAULTS, procIo, sampleProgress, makeProgressTracker, stuckOf,
@@ -694,6 +694,37 @@ test('overage: status splits busy cores into ours and outside; admission still c
     await settle(40);
     await pb;
     b?.release();
+  } finally { w.done(); }
+});
+
+test('ours: a lease nested in a measured lease is counted once (its processes are in the outer job); the charge and an unmeasured parent are unchanged', () => {
+  const ctx = { heavyCost: 3, legacyUnits: 0 };
+  const lease = (id, units, over = {}) => ({ id, kind: 'full', units, heavy: 0, ...over });
+  const measured = { warm: true, fresh: true, cpu: 7 };
+  const alone = ourCpu(ctx, { legacy: [], leases: [lease('a'.repeat(12), 6, { measure: measured }), lease('b'.repeat(12), 8)] });
+  assert.deepEqual(alone, { ours: 7 + 8, charged: 14, overage: 1 }, 'no parent link: both count, as before');
+  const nested = ourCpu(ctx, { legacy: [], leases: [lease('a'.repeat(12), 6, { measure: measured }), lease('b'.repeat(12), 8, { parent: 'a'.repeat(12) })] });
+  assert.deepEqual(nested, { ours: 7, charged: 14, overage: 1 }, 'the nested lease adds nothing to ours or the overage; admission still charges both');
+  const unmeasured = ourCpu(ctx, { legacy: [], leases: [lease('a'.repeat(12), 6), lease('b'.repeat(12), 8, { parent: 'a'.repeat(12) })] });
+  assert.deepEqual(unmeasured, { ours: 14, charged: 14, overage: 0 }, 'the parent has only its charge, so the nested lease still counts');
+  const chain = ourCpu(ctx, { legacy: [], leases: [lease('a'.repeat(12), 6, { measure: measured }), lease('b'.repeat(12), 2, { parent: 'a'.repeat(12) }), lease('c'.repeat(12), 2, { parent: 'b'.repeat(12) })] });
+  assert.equal(chain.ours, 7, 'a lease two levels down is inside the measured job too');
+  const cycle = ourCpu(ctx, { legacy: [], leases: [lease('a'.repeat(12), 2, { parent: 'b'.repeat(12) }), lease('b'.repeat(12), 2, { parent: 'a'.repeat(12) })] });
+  assert.equal(cycle.ours, 4, 'a parent cycle with no measure terminates and counts both');
+  const gone = ourCpu(ctx, { legacy: [], leases: [lease('b'.repeat(12), 8, { parent: 'c'.repeat(12) })] });
+  assert.equal(gone.ours, 8, 'a parent that is no longer held leaves the lease counted');
+});
+
+test('a lease taken under another lease records it as its parent (from AC_RESOURCE_LEASE); a bad value records nothing', async () => {
+  const w = world({ cores: 64, budget: 16 });
+  try {
+    const outer = '000000000042';
+    const a = await w.acq({ box: 2, label: 'inner', pid: WRAPPER, env: { ...w.opts.env, AC_RESOURCE_LEASE: outer } });
+    assert.equal(w.leases()[0].parent, outer);
+    a.release();
+    const b = await w.acq({ box: 2, label: 'odd', pid: WRAPPER, env: { ...w.opts.env, AC_RESOURCE_LEASE: 'not-an-id' } });
+    assert.equal('parent' in w.leases()[0], false);
+    b.release();
   } finally { w.done(); }
 });
 

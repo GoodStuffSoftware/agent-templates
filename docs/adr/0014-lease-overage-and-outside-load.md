@@ -19,7 +19,7 @@ A lease is charged at most its declared box. A whole-directory `node --test` dec
 
 ## Decision
 
-Option B for 0.36.7. Admission is unchanged. Status shows each lease's overage (what its job uses above its declared box) and, per machine, ours, overage and the true outside load next to the figure admission counts. Alerts use the true figure, so our own overrun does not raise an outside-load alert.
+Option B for 0.36.7. Admission is unchanged by the overage work. Status shows each lease's overage (what its job uses above its declared box) and, per machine, ours, overage and the true outside load next to the figure admission counts. Alerts use the true figure, so our own overrun does not raise an outside-load alert.
 
 The cause is removed separately: leased jobs get `AC_RESOURCE_BOX`, and the gate and ci-local cap `node --test` concurrency to it.
 
@@ -28,6 +28,6 @@ Option C is rejected for now. Letting the charge follow the measure changes who 
 ## Consequences
 
 - Status has two outside figures, labelled: the one admission counts and the true one.
-- No ledger change; reversal is dropping the new status fields.
+- One additive ledger field: a lease taken under another lease records it as `parent`, so a nested lease's processes are counted once in the true outside figure. Reversal is dropping the new status fields and the field.
 - A job that overruns its box is visible but not charged for it. The headroom meant for hooks and interactive work can still absorb the overage.
 - `npm test` and `bash -c` strings get no concurrency flag, so those runs can still overrun until the overage column says it matters.

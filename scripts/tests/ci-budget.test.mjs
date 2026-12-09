@@ -814,6 +814,51 @@ test('a sparse or mistyped lease from another writer cannot break totals or stat
   } finally { t.cleanup(); }
 });
 
+test('under a queue lease (AC_RESOURCE_LEASE names a live lease) a run reuses it: no second lease, workers capped at its box', () => {
+  const { dir, cleanup } = tmp();
+  try {
+    const outer = writeLease(dir, { units: 4, kind: 'run' });
+    const env = { ...world(dir).opts.env, AC_RESOURCE_LEASE: outer };
+    const w = world(dir, { env });
+    const full = w.acquire({ desired: 8 });
+    assert.equal(full.off, true, 'a stand-in lease: nothing is written to the ledger');
+    assert.equal(full.units, 4, 'plain workers never exceed the outer box');
+    assert.equal(full.resize({ units: 6, heavy: 0 }).units, 4);
+    assert.equal(full.resize({ units: 0, heavy: 5 }).heavy, 1, 'heavy workers (3 units each) fit the outer box of 4');
+    full.release();
+    const targeted = w.acquire({ kind: 'targeted' });
+    assert.equal(targeted.off, true);
+    assert.deepEqual(files(dir, /^lease-.*\.json$/), [`lease-${outer}.json`], 'only the outer lease is held');
+    assert.ok(w.lines.some((l) => l.includes(outer) && /instead of taking a second one/.test(l)));
+    assert.equal(w.status().held, 4, 'the box is charged once');
+  } finally { cleanup(); }
+});
+
+test('under a lease with no box units (named resources only) a run still takes its own box lease', () => {
+  const { dir, cleanup } = tmp();
+  try {
+    const outer = writeLease(dir, { units: 0, kind: 'run' });
+    const w = world(dir, { env: { CI_LOCAL_LOCK_DIR: process.env.CI_LOCAL_LOCK_DIR, AC_RESOURCE_LEASE: outer } });
+    const lease = w.acquire({ desired: 3 });
+    assert.notEqual(lease.off, true);
+    assert.equal(lease.units, 3);
+    assert.equal(files(dir, /^lease-.*\.json$/).length, 2);
+    lease.release();
+  } finally { cleanup(); }
+});
+
+test('an AC_RESOURCE_LEASE that names no live lease here (stale, another ledger) is ignored: the run leases as before', () => {
+  const { dir, cleanup } = tmp();
+  try {
+    const w = world(dir, { env: { CI_LOCAL_LOCK_DIR: process.env.CI_LOCAL_LOCK_DIR, AC_RESOURCE_LEASE: '000000000043' } });
+    const lease = w.acquire({ desired: 3 });
+    assert.notEqual(lease.off, true);
+    assert.equal(lease.units, 3);
+    assert.equal(files(dir, /^lease-.*\.json$/).length, 1);
+    lease.release();
+  } finally { cleanup(); }
+});
+
 test('an unusable ledger directory never fails a run: it runs unmanaged and says so', () => {
   const t = tmp();
   try {
