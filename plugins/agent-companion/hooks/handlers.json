@@ -629,6 +629,19 @@
   {
     "id": "posttooluse.advisory-b.tick",
     "event": "PostToolUse",
+    "matcher": "^(?!Agent$)",
+    "args": [
+      "advisory-b.mjs",
+      "--event",
+      "tick"
+    ],
+    "timeout": 5
+  },
+  {
+    "id": "posttooluse.advisory-b.tick-agent",
+    "event": "PostToolUse",
+    "matcher": "^Agent$",
+    "isolate": "process",
     "args": [
       "advisory-b.mjs",
       "--event",

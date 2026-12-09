@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { makeFixture, childEnv, readJsonl, realTmpdir, PLUGIN_ROOT } from './helpers.mjs';
 import {
-  dispatch, runHandlers, planHandlers, loadRegistry, dispatchMode, timingRows, childNodeArgs, MAX_OUT_BYTES, REVIEWER_OFF_HOOKS as RUN_REVIEWER_OFF,
+  dispatch, runHandlers, planHandlers, loadRegistry, dispatchMode, timingRows, childNodeArgs, isolatesProcess, MAX_OUT_BYTES, REVIEWER_OFF_HOOKS as RUN_REVIEWER_OFF,
 } from '../hooks/lib/dispatch-run.mjs';
 import { REVIEWER_OFF_HOOKS as CTX_REVIEWER_OFF } from '../hooks/lib/context.mjs';
 
@@ -527,4 +527,18 @@ test('hooks/handlers.json loads through the runner; every row names a script tha
     if (r.event === 'SessionStart') assert.ok(r.group, `${r.id}: SessionStart row without a group`);
   }
   assert.equal(MAX_OUT_BYTES, 3 * 1024 * 1024);
+});
+
+test('the advisory-b tick: the Agent tool runs in its own process, every other tool stays in threads', () => {
+  const rows = loadRegistry(join(PLUGIN_ROOT, 'hooks', 'handlers.json'));
+  const ticks = (tool) => planHandlers({ rows, event: 'PostToolUse', payload: { tool_name: tool }, env: {} }).run
+    .filter((r) => r.args.includes('advisory-b.mjs') && r.args.includes('tick'));
+  const agent = ticks('Agent');
+  assert.equal(agent.length, 1, 'exactly one tick row for Agent');
+  assert.ok(isolatesProcess(agent[0]), 'the Agent tick is isolated in a process');
+  for (const tool of ['Bash', 'Read', 'Edit', 'SendMessage', 'TaskStop', 'AgentX', 'mcp__a__Agent', '']) {
+    const t = ticks(tool);
+    assert.equal(t.length, 1, `exactly one tick row for ${tool || '(empty)'}`);
+    assert.ok(!isolatesProcess(t[0]), `${tool || '(empty)'} tick stays in threads`);
+  }
 });

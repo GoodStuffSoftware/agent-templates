@@ -110,7 +110,7 @@ function running(p, now, exceptId = null) {
   const ids = [...workers].filter(([id, w]) => w.running && id !== exceptId).map(([id]) => id);
   if (!ids.length) return [];
   let names = new Map();
-  try { names = agentNames(p.transcript_path, p.session_id); } catch { /* names are a courtesy */ }
+  try { names = agentNames(p.transcript_path, p.session_id, ids); } catch { /* names are a courtesy */ }
   return ids.map((id) => names.get(id) || workers.get(id).agent_type || id);
 }
 

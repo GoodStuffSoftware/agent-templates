@@ -265,6 +265,21 @@ export function makeNormaliser(roots = []) {
   return fn;
 }
 
+// 0.36.5 split the PostToolUse advisory-b tick into two registry rows (the Agent tool in its own process, every other tool in
+// threads). The frozen 0.36.2 file has the one row. foldRegistryRows() turns the registry back into that shape (the general row
+// without its matcher, the Agent row dropped) so rows line up with the frozen registrations by index; canonHandlerId() names the
+// Agent row's results as the one handler they were.
+export const TICK_ID = 'posttooluse.advisory-b.tick';
+export const TICK_AGENT_ID = 'posttooluse.advisory-b.tick-agent';
+export const canonHandlerId = (id) => (id === TICK_AGENT_ID ? TICK_ID : id);
+export function foldRegistryRows(rows) {
+  return rows.filter((r) => r.id !== TICK_AGENT_ID).map((r) => {
+    if (r.id !== TICK_ID) return r;
+    const { matcher, ...rest } = r; // eslint-disable-line no-unused-vars
+    return rest;
+  });
+}
+
 // ---- compare one step: old results vs a dispatcher trace (or two) --------------------------------------------------------------------
 // Returns [{ event, handler, field, old, new }]. `norm` is a makeNormaliser() function; `newTraces` = [{ group, trace }] of one mode.
 export function compareStep({ event, payload, oldResults, newTraces, norm, mode, groups }) {
@@ -272,7 +287,7 @@ export function compareStep({ event, payload, oldResults, newTraces, norm, mode,
   const add = (handler, field, o, n) => diffs.push({ event, mode, handler, field, old: o, new: n });
   const toolName = payload && payload.tool_name;
   for (const nt of newTraces) if (nt.trace.error) { add('dispatch', 'trace', 'ok', nt.trace.error); return diffs; }
-  const newResults = newTraces.flatMap((nt) => nt.trace.results);
+  const newResults = newTraces.flatMap((nt) => nt.trace.results).map((r) => (r.id === TICK_AGENT_ID ? { ...r, id: TICK_ID } : r));
   const byId = new Map(newResults.map((r) => [r.id, r]));
   // 1. per handler: the same set ran; same exit, stdout (normalised), blocking stderr
   const oldIds = new Set(oldResults.map((r) => r.id));

@@ -15,7 +15,8 @@ const PREFIX = '${CLAUDE_PLUGIN_ROOT}/hooks/';
 const GROUPS = ['rules', 'start'];
 const OWNERS = { 'spawn-guard.mjs': '^Agent$', 'bash-tail.mjs': '^(Bash|PowerShell)$', 'read-cap.mjs': '^Read$' };
 
-const rows = JSON.parse(fs.readFileSync(path.join(HOOKS, 'handlers.json'), 'utf8'));
+import { foldRegistryRows } from '../scripts/lib/dispatch-equivalence.mjs';
+const rows = foldRegistryRows(JSON.parse(fs.readFileSync(path.join(HOOKS, 'handlers.json'), 'utf8')));
 const hooksJson = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'hooks-0.36.2.json'), 'utf8'));
 
 // Flatten the frozen 0.36.2 hooks.json to the per-handler entries the registry must mirror.
