@@ -6,6 +6,9 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 
 - **Hold limit follows the job's history.** A run lease whose job has at least 3 recorded runs is flagged OVER TIME only past 1.5 times its p90 duration (never below the class limit), and status and the session line say `limit from N runs`; long scheduled jobs no longer show a false over-time alarm.
 - **Stale measure charges the expected size.** A lease whose usage sidecar went stale is charged what its cpu history expects, not the declared size.
+- **Queue backfill follows the head's shadow time.** A short job with a run-time history may now go ahead of a waiting first-in-line request when it is expected to finish before that request could start, or when it uses only room the request will not need; this covers requests blocked on cpu or RAM, not only on box units. Requests with no history keep the old rule.
+- **Aged heads can start.** A first-in-line request that has waited 10 minutes (`admission.headAgeMinutes`) asks for a capped cpu need so it starts on fewer idle cores, and nothing goes ahead of it meanwhile.
+- **Grant rows say how they were backfilled.** `grants.jsonl` records `backfillKind`, `shadowAt`, `expDurMs`, `blockedBy` and `agedHead`, so the saving can be measured from the ledger.
 - **Ledger fields for waits.** Cleared tickets (`requester-gone`) record when they were enqueued and how long they waited, and `grants.jsonl` keeps at least 14 days of history (extra generations when the box is busy).
 
 ## 0.36.1 — 2026-12-08
