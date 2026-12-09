@@ -1976,6 +1976,53 @@ export function headShadow(ctx, state, now, free, need, ramOf) {
 }
 
 /**
+ * The spare a blocked head leaves whatever order its holders release in, with no duration used (0.36.4). A head starts the first
+ * moment free + (released leases) covers its need, so its deficit D = need.box - free.box is covered by SOME set of releasable
+ * leases whose box total is at least D. Whatever that set is, the spare at the head's start is at least
+ * min{s - D : s >= D, s = box total of a subset}, and its RAM and cpu are at least the least RAM / cpu of such a subset. A request
+ * charged within that spare cannot move the head's start, even if it never ends. `free` = {box, cpu|null, ram}, `need` = {box, cpu,
+ * ram}; `cpuOf(lease)` is the cpu a release frees. Pid-bound daemons never release and are left out. Returns {box, cpu|null, ram}
+ * or null (the head is not box-short, or the releasable leases cannot cover D: no bound).
+ */
+export function orderFreeExtra(ctx, state, now, free, need, ramOf, cpuOf) {
+  const D = need.box - free.box;
+  if (!(D > 1e-9)) return null;
+  const items = [];
+  for (const l of state.leases) {
+    if (l.boundPid > 0) continue;
+    const b = charge(ctx, l);
+    if (!(b > 0)) continue;
+    items.push({ b, ram: Math.max(0, num(ramOf(l))), cpu: Math.max(0, num(cpuOf(l))) });
+  }
+  // Sums below D, by exact (milli-unit) key, each with the least RAM and cpu of a subset reaching it. A subset that reaches D is
+  // recorded as a result at once: any larger subset has a larger sum and at least the same RAM and cpu.
+  const key = (x) => Math.round(x * 1000);
+  let states = new Map([[0, { s: 0, ram: 0, cpu: 0 }]]);
+  let minS = Infinity; let minRam = Infinity; let minCpu = Infinity;
+  for (const it of items) {
+    const next = new Map(states);
+    for (const st of states.values()) {
+      const s = st.s + it.b; const ram = st.ram + it.ram; const cpu = st.cpu + it.cpu;
+      if (s >= D - 1e-9) {
+        minS = Math.min(minS, s); minRam = Math.min(minRam, ram); minCpu = Math.min(minCpu, cpu);
+      } else {
+        const k = key(s); const cur = next.get(k);
+        if (!cur) next.set(k, { s, ram, cpu });
+        else { cur.ram = Math.min(cur.ram, ram); cur.cpu = Math.min(cur.cpu, cpu); }
+      }
+    }
+    if (next.size > 4000) return null; // no bound rather than an unsafe one
+    states = next;
+  }
+  if (!Number.isFinite(minS)) return null;
+  return {
+    box: Math.max(0, minS - D),
+    ram: free.ram + minRam - need.ram,
+    cpu: free.cpu === null ? null : free.cpu + minCpu - need.cpu,
+  };
+}
+
+/**
  * Does request `req` fit right now, behind the tickets ahead of `id`? Pure on
  * (ctx, state). `external` is the sampled outside load (null: not sampled, the
  * box check is skipped and `needsSample` says so); only the part past the budget's
@@ -1988,6 +2035,10 @@ export function headShadow(ctx, state, now, free, need, ramOf) {
  * A request with no history gets room and extra only. A head waiting past the aging limit is not passed at all (its cpu need is
  * capped instead, so it can start), unless it waits on a named lane the request does not use: then room passes still apply.
  * A request that shares a named lane with the head stays strict FIFO.
+ *
+ * Safe extra (0.36.4): past a box-short head that the passes above do not let it pass (aged, or at the pass cap), a request still
+ * goes ahead when its charge, RAM and cpu fit in orderFreeExtra's spare, which holds for any release order and any duration. It
+ * reserves nothing and does not count as a pass on the head (the pass cap guards the speculative passes only).
  */
 function evaluateFit(ctx, state, req, id, external, load = null) {
   const reasons = [];
@@ -2058,7 +2109,7 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     const headRam = live && e.expRamMb > 0 ? e.expRamMb : e.ramMb;
     const headAged = ageMs > 0 && now - num(e.createdAt) >= ageMs;
     const headCpuRaw = e.kind === 'run' && e.expCpu != null ? e.expCpu : headDecl;
-    const headCpu = headCpuRaw; // an aged head blocks the shadow and extra passes below (lane relief and the blocked pass aside)
+    const headCpu = headAged ? capCpu(headCpuRaw) : headCpuRaw; // an aged head asks for its capped cpu, as its own admission does
     // A head blocked on a named lane this request does not use (it waits for the lane, not the box or cpu) gets lane relief: a
     // room pass (box and RAM still fit after the grant), with no pass cap, no aging stop and no cpu term. Part of the aging rule.
     const laneBlocked = backfillOn && ageMs > 0 && headAged && Object.entries(e.resources ?? {}).find(([n, u]) => n !== BOX && u > 0 && u > capacityOf(ctx.rules, ctx.env, n) - (held[n] ?? 0));
@@ -2109,6 +2160,20 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
           reservedBox += headBox; reservedRam += headRam || 0; reservedCpu += headCpu;
           continue;
         }
+      }
+    }
+    if (backfillOn && shared.length === 1 && shared[0] === BOX && !normalPass && !laneBlocked) {
+      // Safe extra: the head starts when its deficit is covered by some leases releasing; the spare at that moment is bounded
+      // from below over every release order (orderFreeExtra), so a request inside it cannot delay the head.
+      const cpuOfRelease = (l) => (l.kind === 'run' && !l.measure?.charge && now - num(l.startedAt) < cfg.warmingMs
+        ? Math.max(l.use?.cpu ?? 0, l.expCpu ?? declaredOf(ctx, l))
+        : Math.max(0, l.use?.cpu ?? l.expCpu ?? declaredOf(ctx, l)));
+      const ox = orderFreeExtra(ctx, state, now, {
+        box: boxLimit - t.held - countedExt - reservedBox, cpu: cpuRoom === null ? null : cpuRoom - reservedCpu, ram: ramFree - reservedRam,
+      }, { box: headBox, cpu: headCpu, ram: headRam > 0 ? headRam : 0 }, ramOf, cpuOfRelease);
+      if (ox && chargeReq <= ox.box && ramReq <= ox.ram && (ox.cpu === null || cpuReq <= ox.cpu)) {
+        passed.push(e.id); passes.push({ id: e.id, kind: 'safe-extra', shadowAt: 0 });
+        continue; // nothing reserved: the head's start is unchanged whatever this request does
       }
     }
     const agedNote = !headAged ? '' : laneBlocked ? ` (aged; waits on ${laneBlocked[0]})` : ' (waited past the aging limit, nothing goes ahead)';
@@ -2170,7 +2235,7 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     // No ticket ahead: the box holders (largest charge first) are what it waits on.
     blockedBy.push(...state.leases.filter((l) => charge(ctx, l) > 0).sort((a, b) => charge(ctx, b) - charge(ctx, a)).slice(0, 3).map((l) => l.id));
   }
-  const rank = { blocked: 0, room: 1, extra: 2, shadow: 3 };
+  const rank = { blocked: 0, room: 1, 'safe-extra': 2, extra: 2, shadow: 3 };
   const top = passes.reduce((a, p) => (!a || rank[p.kind] > rank[a.kind] ? p : a), null);
   const shadows = passes.filter((p) => p.shadowAt > 0).map((p) => p.shadowAt);
   return {
@@ -2299,6 +2364,7 @@ export async function acquireResources(opts = {}) {
           });
           dropTicket();
           for (const ps of f.passes ?? []) { // starvation bound: count this pass on every head we went ahead of
+            if (ps.kind === 'safe-extra') continue; // provably does not move the head's start: it spends no cap
             const pf = join(ctx.dir, `ticket-${ps.id}.passed`);
             try {
               const cur = readPassed(pf);
