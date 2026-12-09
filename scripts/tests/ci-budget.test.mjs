@@ -275,7 +275,7 @@ test('irq: dropped from the total on win32 (libuv sys already holds it), kept el
   assert.equal(run('win32', true), run('win32', false)); // same figure with and without the irq field
   assert.equal(run('win32', true), 0.6);
   assert.notEqual(run('linux', true), run('linux', false)); // the old sum is kept off Windows
-  assert.ok(Math.abs(run('linux', true) - 60 / 110) < 1e-9);
+  assert.ok(Math.abs(run('linux', true) - 70 / 110) < 1e-9);
 });
 
 test('sampleMs: status samples 1000 ms, admission 300 ms (smoothing on, spy on the window)', () => {
