@@ -2,6 +2,11 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.5 — 2026-12-09
+
+- **Fixed: the Agent-tool tick no longer times out under the dispatcher.** After an Agent call, the advisory-b tick (keep-warm line, overdue-worker and long-run notes) ran out its 5 second limit in 8 of 44 runs in 0.36.4, against 0 of 30 as its own process in 0.36.3. It is back in its own process; every other tool's tick stays in a worker thread, where it got faster. The exact blocking call was not found; no sleeping lock or retry is on that path.
+- **Fewer files read per Agent call.** The tick used to read every worker name file of the session, over 2,000 in long ones, to name the few workers that are running. It now reads only those.
+
 ## 0.36.4 — 2026-12-09
 
 - **Hooks start far fewer processes.** The plugin registered 78 hooks, each starting its own Node process on every matching event. It now registers 13 (10 dispatcher entries and 3 standalone ones), so a tool call starts 2 of our Node processes instead of about 7 to 10. The dispatcher runs the same handlers in worker threads of one process and merges their replies, and a handler that throws, hangs or exits early still loses only its own output. Modelled saving: about 10 Node starts a second at the measured peak Bash rate, about 70 to 77% of our hook processes ([TOKEN-SAVINGS.md](docs/TOKEN-SAVINGS.md)); the measured figure comes after install.

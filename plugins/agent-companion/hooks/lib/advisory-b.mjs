@@ -211,11 +211,27 @@ function telemetryStarts(sessionId) {
 // agent_id -> name, from the sidecars next to each subagent transcript. The
 // real layout is <project>/<session>/subagents; the test-fixture layout used
 // by the resume guard is <dir>/subagents.
-export function agentNames(transcriptPath, sessionId) {
+// 0.36.5: with `ids` (an iterable of agent ids) only those sidecars are read, no directory listing: a session can hold
+// thousands of them and the Agent-tool tick only needs the running workers' names. Without `ids`, every sidecar.
+export function agentNames(transcriptPath, sessionId, ids = null) {
   const names = new Map();
   if (!transcriptPath) return names;
   const base = dirname(String(transcriptPath));
-  for (const dir of [join(base, safe(sessionId), 'subagents'), join(base, 'subagents')]) {
+  const dirs = [join(base, safe(sessionId), 'subagents'), join(base, 'subagents')];
+  if (ids) {
+    for (const id of new Set([...ids].map(String))) {
+      for (const dir of dirs) {
+        for (const stem of [`agent-${id}`, id]) {
+          try {
+            const meta = JSON.parse(readFileSync(join(dir, `${stem}.meta.json`), 'utf8'));
+            if (meta && typeof meta.name === 'string' && meta.name) names.set(id, meta.name);
+          } catch { /* skip */ }
+        }
+      }
+    }
+    return names;
+  }
+  for (const dir of dirs) {
     let entries; try { entries = readdirSync(dir); } catch { continue; }
     for (const f of entries) {
       if (!f.endsWith('.meta.json')) continue;
@@ -245,7 +261,7 @@ export function overdueNotices(p, { minutes = OVERDUE_DEFAULT_MINUTES, now = Dat
     const ran = (now - start) / 60000;
     if (!(ran > minutes)) continue;
     if (!claimOnce('overdue-flagged', p.session_id, `${id}@${start}`)) continue;
-    if (!names) names = agentNames(p.transcript_path, p.session_id);
+    if (!names) names = agentNames(p.transcript_path, p.session_id, [...workers].filter(([, x]) => x.running).map(([i]) => i));
     const label = names.get(id) || w.agent_type || id;
     out.push(`${label} has run ${Math.round(ran)} min, past 1.5x the 15-minute worker size. Probe its output file or worktree now and tell the operator what it is doing.`);
   }
