@@ -31,6 +31,7 @@ All paths are under the state root (`--root DIR` moves it).
 | Report | `reports/usage/usage-<day>.md` (move with `--report-dir` or the option `usage_analysis_report_dir`) |
 | 3-line summary | `state/usage-analysis-latest.json` |
 | Status (last run, deferred days, errors) | `state/usage-analysis-status.json` |
+| Session records known to be old (the unattended check skips their stat; safe to delete) | `state/session-records-old.json` |
 
 The layers merge as user > project > shipped. A project file can add scenarios scoped to its own repo (shown as `project:<label>/<id>`) and cannot set `environment`, `llm`, plan values, session ids or regexes. Fields the shipped file does not own are changed through `overrides`. The merge, the refusals and the schema are in `config/usage-analysis.example.json` and `scripts/lib/usage/config.mjs`.
 
