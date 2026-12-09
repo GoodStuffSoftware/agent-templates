@@ -182,11 +182,11 @@ export function selfReviewBlock(rung, sr = selfReviewConfig(), plugin = 'agent-c
   const L = [
     SELF_REVIEW_BEGIN,
     '## Self-review before you return',
-    `Only for \`TYPE:\` ${types.replace(/`/g, '')}, and no \`${sr.optOut.line}\` line. \`code-review\`: spawn none. Doc: \`<plugin>/docs/SELF-REVIEW.md\` (<plugin> = the agent-companion folder above \`scripts/\`).`,
+    `Only for \`TYPE:\` ${types.replace(/`/g, '')}, no \`${sr.optOut.line}\` line (the lead reviews then), not throwaway test code only. \`code-review\`: spawn none. No Skill tool here: this text plus \`<plugin>/docs/SELF-REVIEW.md\` (<plugin> = the agent-companion folder above \`scripts/\`) is the recipe.`,
     '0. Unit tests as you go; e2e once per batch and tree (doc "Batch rule"). Keep raw test output.',
     '1. Remove or flag anything unasked; commit.',
     '2. State `RISK: low|mid|high` and why, at least your tier clause\'s floor; apply its cell (no reviewer: skip to 6). No clause: doc "Risk cells".',
-    `3. Reviewer cell: unless it checks the running app, run \`node "<plugin>/scripts/api-credits.mjs" decide review\`: \`api\` = doc "API review"; else spawn ONE foreground \`subagent_type: "${spawnAs}"\` (${rv ? `rung for a review of ${rvPair}; \`/ac recommend --type code-review --writer ${pair}${ptr}\` agrees` : 'own rung'}), brief per doc "Subagent reviewer brief" (\`WRITER: ${pair}\`). Narrow nothing.`,
+    `3. Reviewer cell: unless it checks the running app, run \`node "<plugin>/scripts/api-credits.mjs" decide review\`: \`api\` = doc "API review"; else spawn ONE foreground \`subagent_type: "${spawnAs}"\` (${rv ? `rung for a review of ${rvPair}; \`/ac recommend --type code-review --writer ${pair}${ptr}\` agrees` : 'own rung'}), brief per doc "Subagent reviewer brief" (\`TYPE: code-review\`, \`WRITER: ${pair}\`, \`ROLE: reviewer\`). Narrow nothing.`,
     `4. ${fix}`,
     '5. Land unless the reviewer gave no `VERDICT:` line ("review incomplete"), a blocker is disputed or unfixed, or a gate is pending: return unmerged. Else merge as the repo says, verify the deploy; no way given: push.',
     '6. Return: report, `RISK:`, `REVIEW:`, verdict line and review path, shas, disputed findings. No reviewer spawnable: say so.',
