@@ -2,6 +2,13 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.3 — 2026-12-09
+
+- **A request waiting for a lane no longer freezes the queue.** After 10 minutes, a first-in-line request blocked only on a named lane such as `app-e2e` stopped every box-only job behind it, even with most of the box idle. Box-only jobs now go ahead of it as long as its box units and RAM still fit.
+- **The aging cap now lowers the cpu a waiting request needs.** After 10 minutes a request starts once a quarter of the box budget is idle beyond the reserve (4 cores here); before, the cap could never fall below what the request had declared.
+- **Waits name their real cause.** Status and the shared-resources line say `for cpu (5.8 free)` when the cpu test blocks and `behind 1)` when a request waits in line, and the line shows how many cores are busy. Grant rows record those waits under `cpu` and `queue` instead of `box`.
+- **Turn it off.** `admission.shadowBackfill: false` or `admission.headAgeMinutes: 0` each bring back the earlier pass rule, without the lane change.
+
 ## 0.36.2 — 2026-12-09
 
 - **Shorter jobs may go ahead of a waiting request.** A short job with a run history is let through when it is expected to finish before the waiting request could start, or when it fits in room that request will not need; this now covers requests held up by cpu or RAM, not only by box units, and a request with no history keeps the old rule.

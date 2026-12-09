@@ -14,6 +14,7 @@ import { join, dirname, win32 } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { snapOnce, portsOnce, toProcessTable } from './win-proc.mjs';
 
 export const BOX = 'box';
 export const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
@@ -340,18 +341,29 @@ export function summarizeGrants(rows) {
 
 // ---------------------------------------------------------------- process table (spawns; never on the hook path)
 
+/** Kill switch: rules.cpu.nativeSampler false (shipped file or the user's) restores the PowerShell / netstat / ps paths. */
+export function nativeSamplerOn(env = process.env) {
+  try { return loadRules(env)?.cpu?.nativeSampler !== false; } catch { return true; }
+}
+
 /**
  * One snapshot of the process table: [{pid, ppid, name, cmd, cpuMs, startedAt}].
  * Windows: one hidden PowerShell Get-CimInstance Win32_Process call, about 0.4 to
  * 1 s of cpu per call. Linux: /proc, no spawn. Elsewhere: ps. Returns null on failure.
  */
-export function processTable() {
+export function processTable({ native = snapOnce, spawn = spawnSync, env = process.env } = {}) {
   try {
     if (process.platform === 'win32') {
+      if (nativeSamplerOn(env)) {
+        // The compiled helper (win-proc.mjs): about 50 ms of cpu instead of 1 s. null (no csc, blocked, failed) falls through to CIM.
+        let rows = null;
+        try { rows = native(); } catch { rows = null; }
+        if (Array.isArray(rows)) return toProcessTable(rows);
+      }
       const ps = '$ErrorActionPreference="Stop";Get-CimInstance Win32_Process | ForEach-Object { '
         + '[pscustomobject]@{p=$_.ProcessId;pp=$_.ParentProcessId;n=$_.Name;c=$_.CommandLine;'
         + 'k=[int64]$_.KernelModeTime+[int64]$_.UserModeTime;s=$_.CreationDate} } | ConvertTo-Json -Compress';
-      const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      const r = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
         encoding: 'utf8', windowsHide: true, timeout: 20_000, maxBuffer: 32 * 1024 * 1024,
       });
       if (r.status !== 0 || !r.stdout) return null;
@@ -553,9 +565,14 @@ export function descendants(table, rootPid, links = []) {
 }
 
 /** Listening TCP ports with owner pids (netstat -ano), as [{port, pid}]. One hidden spawn. */
-export function listeningPorts() {
+export function listeningPorts({ native = portsOnce, spawn = spawnSync, env = process.env } = {}) {
   try {
-    const r = spawnSync('netstat', process.platform === 'win32' ? ['-ano', '-p', 'tcp'] : ['-lnt'], {
+    if (process.platform === 'win32' && nativeSamplerOn(env)) {
+      let ports = null;
+      try { ports = native(); } catch { ports = null; }
+      if (Array.isArray(ports)) return ports.map((x) => ({ port: Number(x.port), pid: Number(x.pid) }));
+    }
+    const r = spawn('netstat', process.platform === 'win32' ? ['-ano', '-p', 'tcp'] : ['-lnt'], {
       encoding: 'utf8', windowsHide: true, timeout: 10_000,
     });
     if (r.status !== 0) return null;

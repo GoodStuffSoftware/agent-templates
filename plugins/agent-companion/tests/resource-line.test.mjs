@@ -242,3 +242,24 @@ test('a live holder with a stuck verdict shows STUCK (not IDLE?/OVER) and change
     a.release();
   } finally { w.done(); }
 });
+
+test('0.36.3: a queue entry waiting on cpu reads "for cpu (F free)", a queue wait reads "behind n)", and the cpu busy part shows only with cpu', () => {
+  const machine = { cores: 32, busyCores: 22.2, externalCores: 19 };
+  const base = { ok: true, resources: [{ name: 'box', held: 3, capacity: 16, holders: [] }], recentClears: [], reservations: [], machine };
+  const st = {
+    ...base,
+    queue: [
+      { id: 'a', label: 'head-e2e', waitedMs: 11 * 60_000, blockedBy: ['app-e2e', 'cpu'], cpuFree: 5.8 },
+      { id: 'b', label: 'small-job', waitedMs: 9 * 60_000, blockedBy: ['queue', 'cpu'], behind: 1, cpuFree: 5.8 },
+      { id: 'c', label: 'other-job', waitedMs: 9 * 60_000, blockedBy: ['queue'], behind: 1 },
+    ],
+  };
+  const line = renderSharedResources(st, { now: 0, max: 600 });
+  assert.match(line, /cpu 22\.2\/32 busy \(19 outside\)/);
+  assert.match(line, /1\) head-e2e 11m for app-e2e\+cpu \(5\.8 free\)/);
+  assert.match(line, /2\) small-job 9m behind 1\)\+cpu \(5\.8 free\)/);
+  assert.match(line, /3\) other-job 9m behind 1\)/);
+  const noCpu = renderSharedResources({ ...base, queue: [st.queue[2]] }, { now: 0, max: 600 });
+  assert.doesNotMatch(noCpu, /busy/);
+  assert.match(noCpu, /behind 1\)/);
+});
