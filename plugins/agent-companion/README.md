@@ -222,13 +222,28 @@ Options that have no row in the Features table above. Descriptions are shortened
 | `worker_wait_rewrite` | `true` | With worker_wait_guard deny-repeat: a subagent's repeat sleep, poll or watch loop in Bash is not refused but run as the sanctioned one-wait form (run_in_background, with the loop cap) and the agent is told in one line. |
 | `poll_guard_noop_streak` | `2` | Consecutive prior ScheduleWakeup calls with noop:true that trip the hint on the next short-delay call. |
 | `poll_guard_short_delay_seconds` | `600` | A ScheduleWakeup delaySeconds at or below this reads as a poll cadence rather than a long fallback heartbeat. |
-| `poll_guard_busy_loop` | `rewrite` | `rewrite`, `warn` or `off`. A Bash or PowerShell loop that polls something outside the shell (`grep`, `cat`, `ls`, `gh`, `curl`, a file test) and never pauses (`until <cmd>; do :; done`, `while true`, `while ! <cmd>`, PowerShell `while (...) { }`) gets a 2 second pause at the top of its body (5 seconds when it reads a background task's output file); `warn` only adds a note. Left alone: loops that already pause or block (`sleep` in any form, `wait`, `read`, `tail -f`, `inotifywait`, `gh ... watch`, `timeout N`, `Start-Sleep`, `Wait-Job`), counter loops, loops whose body reads `$?`, `for` loops, `while read` loops, and text inside quotes, heredocs and here-strings. `poll_guard=false` turns it off too, and `false` or `0` for this option also mean `off`. |
+| `poll_guard_busy_loop` | `deny` | `deny`, `warn` or `off`; the old value `rewrite` now means `deny`. A Bash or PowerShell loop, or a Monitor command, that waits and re-checks is refused, whatever it checks and however long it sleeps: `while` or `until` with a sleep, PowerShell `do`/`while`, a counted `for` or `foreach` over `1..N` that sleeps and re-checks or breaks, a `for` over a list that sleeps and breaks on a re-check, and a `while` or `until` that re-checks with no pause at all. The refusal names the one alternative that fits what the loop waits on (table below). `warn` adds the note and lets the command run. Left alone: a `for` over a list of work items, even with a pacing sleep, that never breaks on a re-check; `while read` streams; compute loops with no wait and no outside read; a walk up the parent chain; and text inside quotes, heredocs and here-strings. `poll_guard=false` turns it off too, and `false` or `0` for this option also mean `off`. Since 0.36.6 nothing is rewritten: the 2 second pause that 0.36.4 inserted is gone. |
 | `poll_guard_monitor_rearm_streak` | `2` | Consecutive prior Monitor calls with the identical description that trip the hint on the next re-arm. |
 | `poll_guard_monitor_short_timeout_ms` | `600000` | A Monitor arm's own timeout_ms at or below this reads as a short-interval watch by construction; above it, a re-arm only counts toward the streak when it happened before that arm's own timeout could have naturally expired (a persistent/long watch re-armed... |
 | `poll_guard_tail_bytes` | `131072` | How much of the caller's own transcript (tail, most recent bytes) the guard reads for prior ScheduleWakeup/Monitor history. |
 
 Premium tiers are **capped and audited, never banned**. The failure mode was
 unexamined defaults, not the model itself.
+
+### Wait-loop guard: what a refused loop is told to do
+
+One rule behind every row: wait once, on a completion, with a timeout, never in a loop. Each pass of a shell loop starts a process outside the resource queue, and antivirus scans every start.
+
+| Loop re-checks | Use instead |
+|---|---|
+| a task output or log file | Run the command that writes it in the background with a `timeout`; read the output once, after the exit notice. |
+| CI or a PR (`gh run`, `gh pr`, `gh api`) | `scripts/pr-wait.mjs <pr\|branch\|sha>` in the background; it ends on its own timeout. |
+| a process (`Get-Process`, `tasklist`, `ps`, `pgrep`, `kill -0`) | Start it in the background with a timeout and act on the exit notice, or run one `Wait-Process -Id <pid> -Timeout <s>` with no loop around it. |
+| a lock or marker file | One background command that blocks on the file event with a timeout (`FileSystemWatcher.WaitForChanged`), or ask the owning session to report when done. |
+| a subagent's output or transcript | Spawn it in the background and wait for its task notification. |
+| anything else | Run what you wait on in the background with a timeout; for something you did not start, end the turn or ask its owner to report. |
+
+Two behaviours to know. A `while` loop that checks a process (`Get-Process`, `tasklist`, `pgrep`) is refused with the process alternative even when a blocking call such as `WaitForExit` sits next to the check. The wait-loop cap (`wait_loop_cap_minutes`) now only sees a loop when `poll_guard_busy_loop` is `warn` or `off`, because the guard refuses it first.
 
 ## Code graph (opt-in)
 
