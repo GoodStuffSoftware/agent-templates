@@ -31,6 +31,8 @@ import { envDumpGuard } from './lib/env-dump-guard.mjs';
 import { pushDeleteGuard } from './lib/push-delete-guard.mjs';
 import { claimOnce, readStamp, writeStamp } from './lib/subagent-context.mjs';
 import { fileURLToPath } from 'node:url';
+import { busyLoopMode, waitLoopDeny } from './lib/busy-loop.mjs';
+import { loopDenyReason } from './lib/loop-alternatives.mjs';
 import {
   evaluate, POLL_TOOLS, TAIL_BYTES, workerWaitPattern, workerWaitHint, workerWaitDenyText, workerWaitDecision,
   workerWaitMode, WORKER_WAIT_WINDOW_MINUTES,
@@ -157,6 +159,22 @@ try {
   if (!POLL_TOOLS.includes(toolName)) passthrough();
 
   const input = p.tool_input || {};
+  // 0.36.6: Monitor with a loop that re-checks (until / while / for (;;)) is a watcher: refused, with the one alternative that fits
+  // what it waits on. A stream (`tail -f x | grep ...`, `... | while read`) is not a loop that re-checks and passes. Option
+  // poll_guard_busy_loop: rewrite (deny) | warn (note only) | off. Logged in denials.jsonl under this guard, outcome deny.
+  if (toolName === 'Monitor' && typeof input.command === 'string') {
+    const bmode = busyLoopMode(opt('poll_guard_busy_loop', 'rewrite'));
+    const wd = bmode === 'off' ? null : waitLoopDeny(input.command, 'bash', { monitor: true });
+    if (wd) {
+      const reason = loopDenyReason(wd.kind, process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url)), { tool: 'Monitor' });
+      if (bmode === 'warn') {
+        try { recordDenial('poll-guard', p, `monitor-loop ${wd.kind}: Monitor`, 'warn'); } catch { /* telemetry never blocks */ }
+        hint(reason);
+      }
+      try { recordDenial('poll-guard', p, `monitor-loop ${wd.kind}: Monitor`); } catch { /* telemetry never blocks */ }
+      deny(reason);
+    }
+  }
   const path = callerTranscriptPath(p);
   // Both assistant tool_use lines (launches) AND user task-notification
   // lines (their completions) are needed — hasInFlightLaunch() pairs the

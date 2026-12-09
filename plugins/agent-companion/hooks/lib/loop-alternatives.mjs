@@ -1,0 +1,51 @@
+// What a refused wait loop is told to do instead (0.36.6). One table, used by the Bash / PowerShell guard
+// (hooks/bash-tail.mjs) and the Monitor guard (hooks/poll-guard.mjs); the README's loop-guard section carries the same table.
+//
+// The rule behind every row: ONE wait on a completion, with a timeout, and never a loop. A shell loop that re-checks a
+// file, a log or a process starts a process every pass, outside the resource queue, and antivirus scans each start. The
+// alternatives are harness notifications (a background command's exit notice, a subagent's task notice, pr-wait.mjs), or,
+// for something the agent did not start, ONE blocking call with a timeout or the owner's own message.
+//
+//   loopDenyReason(kind, pluginRoot, { tool }) -> the deny text, about two lines
+//
+// kind: what the loop was waiting on, read from what is inside it (hooks/lib/busy-loop.mjs, waitLoopDeny):
+//   output   a task output or log file read with tail / cat / head / grep / Get-Content / Select-String
+//   ci       gh run / gh pr / gh api ... (CI or a PR)
+//   process  Get-Process / tasklist / ps / pgrep / kill -0 (a process exiting)
+//   file     a lock or marker file tested with test -f / [ -f / Test-Path / ls / stat
+//   agent    a subagent's output file or transcript
+//   generic  anything else (reached by a Monitor loop that matches none of the above)
+
+export const LOOP_KINDS = ['output', 'ci', 'process', 'file', 'agent', 'generic'];
+
+const WAITING_ON = {
+  output: 'a task output or log file',
+  ci: 'CI or a PR',
+  process: 'a process',
+  file: 'a lock or marker file',
+  agent: "a subagent's output or transcript",
+  generic: 'something outside the shell',
+};
+
+function root(pluginRoot) {
+  return String(pluginRoot || '<plugin>').replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
+const ALTERNATIVE = {
+  output: () => 'Run the command that writes it with run_in_background and a bound (`timeout <s> <cmd>`); the harness notifies when it exits. Read the output once, after that notice, never while it runs; a worker never reads a task output file.',
+  ci: (r) => `Run node "${r}/scripts/pr-wait.mjs" <pr|branch|sha> with run_in_background and act on its completion notice; it ends on its own timeout (exit 2).`,
+  process: () => 'If you started it, run it with run_in_background and a timeout and act on the exit notice. If you did not, run ONE background `Wait-Process -Id <pid> -Timeout <s>` (PowerShell) or `timeout <s> tail --pid=<pid> -f /dev/null` (Linux), with no loop around it.',
+  file: () => 'Run ONE background command that blocks on the file event with a timeout, with no loop around it: PowerShell `[IO.FileSystemWatcher]::new(<dir>, <name>).WaitForChanged([IO.WatcherChangeTypes]::All, <timeoutMs>)`. If another session owns the file, ask it with SendMessage to report when it is done.',
+  agent: () => "Spawn the subagent in the background (run_in_background) and wait for its task notification; never read its output file or transcript.",
+  generic: () => 'Run what you wait on with run_in_background and a timeout and act on its notice. For something you did not start, end the turn and let its owner wake you, or ask the owner with SendMessage to report when it is done.',
+};
+
+/** The deny text for a wait loop of this kind. tool: 'Monitor' for the Monitor tool, otherwise a shell call. */
+export function loopDenyReason(kind, pluginRoot, { tool = 'Bash' } = {}) {
+  const k = LOOP_KINDS.includes(kind) ? kind : 'generic';
+  const what = WAITING_ON[k];
+  const head = tool === 'Monitor'
+    ? `[agent-companion] Refused: Monitor with a loop that re-checks ${what} is a watcher; it starts a process every pass and loads the whole PC.`
+    : `[agent-companion] Refused: a shell loop that re-checks ${what} starts a process every pass, outside the resource queue, and loads the whole PC.`;
+  return `${head} Wait once, with a timeout, never in a loop. ${ALTERNATIVE[k](root(pluginRoot))}`;
+}

@@ -93,6 +93,8 @@ function polls(H, B, statusCond) {
 const E = '\u0001E'; // a command substitution that runs an outside command
 const P = '\u0001P'; // a command substitution of shell builtins only
 const A = '\u0001A'; // arithmetic
+const TAG_OPEN = '\u0002'; // after E: the names of the variables the substitution reads, comma-joined, up to TAG_CLOSE
+const TAG_CLOSE = '\u0003';
 const T = '\u0001T'; // a [[ ]] test
 
 const BUILTINS = new Set([':', 'true', 'false', 'echo', 'printf', 'test', '[', 'let', 'export', 'local', 'declare', 'typeset', 'readonly', 'unset', 'set', 'shift', 'break', 'continue', 'return', 'exit', 'cd', 'pwd', 'read', 'wait', 'trap', 'alias', 'unalias', 'umask', 'getopts', 'mapfile', 'readarray', 'pushd', 'popd', 'dirs', 'jobs', 'fg', 'bg', 'times', 'ulimit', 'shopt', 'kill', 'history', 'help', 'enable', 'builtin']);
@@ -120,7 +122,7 @@ function matchParen(s, i) {
 
 /** What a stretch of bash does: { ext, vars, assigns }. Quoted text is blanked; substitutions are scanned. */
 function scanBash(text, depth = 0) {
-  const info = { ext: false, vars: new Set(), assigns: [] };
+  const info = { ext: false, vars: new Set(), assigns: [], cmds: [], text: '' };
   const n = text.length;
   const arith = (content) => {
     if (content.includes('$(') || content.includes('`')) info.ext = true;
@@ -131,7 +133,8 @@ function scanBash(text, depth = 0) {
     if (depth >= 4) { info.ext = true; return E; }
     const r = scanBash(inner, depth + 1);
     for (const v of r.vars) info.vars.add(v);
-    if (r.ext) { info.ext = true; return E; }
+    info.cmds.push(...r.cmds);
+    if (r.ext) { info.ext = true; return E + TAG_OPEN + [...r.vars].join(',') + TAG_CLOSE; }
     return P;
   };
   let s = '';
@@ -196,7 +199,11 @@ function scanBash(text, depth = 0) {
     s += c;
     i += 1;
   }
-  s = s.replace(/(?<![\w$])\[\[\s([\s\S]*?)\s\]\]/g, (m, inner) => { if (FILE_TEST.test(` ${inner}`)) info.ext = true; return ` ${T} `; });
+  s = s.replace(/(?<![\w$])\[\[\s([\s\S]*?)\s\]\]/g, (m, inner) => {
+    if (FILE_TEST.test(` ${inner}`)) { info.ext = true; info.cmds.push({ c: '[[', rest: inner.trim().split(/\s+/) }); }
+    return ` ${T} `;
+  });
+  info.text = s;
   // simple commands: split on ; & | newline and subshell parens; a `)` with no `(` ends a case pattern and is dropped
   const segs = [];
   let cur = '';
@@ -211,7 +218,14 @@ function scanBash(text, depth = 0) {
     cur += ch;
   }
   segs.push(cur);
-  const note = (m) => info.assigns.push({ name: m[1], state: m[3].includes(E) });
+  // An assignment from an outside command is state the loop waits on, unless the value is computed from the variable
+  // itself (`p=$(ps -o ppid= -p $p)`): that walks a chain, it does not poll.
+  const note = (m) => {
+    const rhs = m[3];
+    const tag = rhs.includes(TAG_OPEN) ? rhs.slice(rhs.indexOf(TAG_OPEN) + 1, rhs.indexOf(TAG_CLOSE)).split(',') : [];
+    const selfRef = tag.includes(m[1]) || new RegExp(`\\$\\{?${m[1]}\\b`).test(rhs);
+    info.assigns.push({ name: m[1], state: rhs.includes(E) && !selfRef });
+  };
   for (const seg of segs) {
     const w = seg.trim().split(/\s+/).filter(Boolean);
     let k = 0;
@@ -224,6 +238,7 @@ function scanBash(text, depth = 0) {
     const c = w[k].replace(/^["']+/, '');
     const rest = w.slice(k + 1);
     if (c === T || c === A) continue;
+    info.cmds.push({ c: c.replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase(), rest });
     if (['export', 'local', 'declare', 'typeset', 'readonly'].includes(c)) { for (const r of rest) { const m = ASSIGN.exec(r); if (m) note(m); } continue; }
     if (c === 'let') { for (const r of rest) arith(r); continue; }
     if (c === '[' || c === 'test') { if (FILE_TEST.test(` ${rest.join(' ')}`)) info.ext = true; continue; }
@@ -248,8 +263,12 @@ function bashLoops(src) {
       if (top && top.doEnd === null) { top.doStart = w.start; top.doEnd = w.end; }
     } else if (w.text === 'done') {
       const l = stack.pop();
-      if (!l || l.doEnd === null || (l.kind !== 'while' && l.kind !== 'until')) continue;
-      found.push({ kind: l.kind, header: src.slice(l.headEnd, l.doStart), body: src.slice(l.doEnd, w.start), doEnd: l.doEnd });
+      if (!l || l.doEnd === null) continue;
+      const header = src.slice(l.headEnd, l.doStart);
+      // `for ((;;))` runs until it breaks: the one `for` that is a wait loop. Every other `for` walks a list or counts.
+      const forever = l.kind === 'for' && /^\s*\(\(\s*[^;()]*;\s*;[^;()]*\)\)\s*[;\n]?\s*$/.test(header);
+      if (l.kind !== 'while' && l.kind !== 'until' && !forever) continue;
+      found.push({ kind: l.kind, header, body: src.slice(l.doEnd, w.start), doEnd: l.doEnd, forever });
     }
   }
   return found;
@@ -325,12 +344,22 @@ function psLoops(src) {
     if (k !== i) { i = k - 1; prev = 'x'; continue; }
     const c = src[i];
     if (/[A-Za-z]/.test(c) && !/[\w-]/.test(src[i - 1] || ' ')) {
-      const m = /^(while|do)\b/i.exec(src.slice(i, i + 6));
+      const m = /^(while|do|for)\b/i.exec(src.slice(i, i + 6));
       if (m && /[;{}(\n|&]/.test(prev)) {
         const kw = m[1].toLowerCase();
         let j = i + kw.length;
         while (/[ \t\r\n]/.test(src[j] || '')) j += 1;
-        if (kw === 'while' && src[j] === '(') {
+        if (kw === 'for' && src[j] === '(') {
+          // `for (;;)`: no condition, runs until it breaks. A `for` with a condition counts or walks a list: not a wait loop.
+          const cEnd = close(j);
+          const parts = cEnd > 0 ? src.slice(j + 1, cEnd).split(';') : [];
+          let b = cEnd + 1;
+          while (cEnd > 0 && /[ \t\r\n]/.test(src[b] || '')) b += 1;
+          if (parts.length === 3 && !parts[1].trim() && src[b] === '{') {
+            const bEnd = close(b);
+            if (bEnd > 0) found.push({ cond: '', body: src.slice(b + 1, bEnd), insertAt: b + 1, whileLoop: true, forever: true });
+          }
+        } else if (kw === 'while' && src[j] === '(') {
           const cEnd = close(j);
           let b = cEnd + 1;
           while (cEnd > 0 && /[ \t\r\n]/.test(src[b] || '')) b += 1;
@@ -415,8 +444,12 @@ function scanPs(raw) {
   const assigns = [];
   for (const m of t.matchAll(/\$(?:\w+:)?([A-Za-z_]\w*)\s*(?:\+\+|--)/g)) assigns.push({ name: m[1].toLowerCase(), state: false });
   for (const m of t.matchAll(/(?:\+\+|--)\s*\$(?:\w+:)?([A-Za-z_]\w*)/g)) assigns.push({ name: m[1].toLowerCase(), state: false });
-  for (const m of t.matchAll(/\$(?:\w+:)?([A-Za-z_]\w*)\s*([-+*/%]?)=\s*([^\n;]*)/g)) assigns.push({ name: m[1].toLowerCase(), state: m[2] === '' && PS_EXT.test(m[3]) });
-  return { ext: PS_EXT.test(t), vars, assigns, status: /\$(?:lastexitcode|\?)/i.test(t) };
+  // A value computed from the variable itself (`$p = (Get-CimInstance ... "ProcessId=$p").ParentProcessId`) walks a chain: not state.
+  for (const m of t.matchAll(/\$(?:\w+:)?([A-Za-z_]\w*)\s*([-+*/%]?)=\s*([^\n;]*)/g)) {
+    const selfRef = new RegExp(`\\$(?:\\w+:)?\\{?${m[1]}\\b`, 'i').test(m[3]);
+    assigns.push({ name: m[1].toLowerCase(), state: m[2] === '' && PS_EXT.test(m[3]) && !selfRef });
+  }
+  return { ext: PS_EXT.test(t), vars, assigns, status: /\$(?:lastexitcode|\?)/i.test(t), text: t };
 }
 
 function psPolling(l) {
@@ -435,17 +468,102 @@ export function busyLoops(command, shell = 'bash') {
   if (shell === 'powershell') {
     if (!/\b(?:while|do)\b/i.test(src)) return [];
     for (const l of psLoops(src)) {
+      if (l.forever) continue; // `for (;;)` is a wait loop for waitLoopDeny only; the pause rewrite leaves it as it was
       if (hasPause(l.cond, shell) || hasPause(l.body, shell) || !psPolling(l)) continue;
       out.push({ taskOutput: TASK_OUTPUT.test(l.cond) || TASK_OUTPUT.test(l.body), insertAt: l.insertAt, form: l.whileLoop ? 'ps-while' : 'ps-do' });
     }
   } else {
     if (!/\b(?:while|until)\b/.test(src)) return [];
     for (const l of bashLoops(src)) {
-      if (hasPause(l.header, shell) || hasPause(l.body, shell) || !bashPolling(l)) continue;
+      if (l.forever || hasPause(l.header, shell) || hasPause(l.body, shell) || !bashPolling(l)) continue;
       out.push({ taskOutput: TASK_OUTPUT.test(l.header) || TASK_OUTPUT.test(l.body), insertAt: l.doEnd, form: l.kind });
     }
   }
   return out;
+}
+
+// ---- the deny: a loop that waits on a file, a log, CI or a process (0.36.6) ----------------------------------------------
+// The pause above only slows a wait loop down; a loop that re-checks a file, a log, CI or a process is the wrong wait at
+// any speed (a process per check, outside the resource queue, scanned by antivirus). So such a loop is refused, whatever
+// its sleep, with the one alternative that fits what it waits on (hooks/lib/loop-alternatives.mjs). Which loops:
+//   - bash `while` / `until` / `for ((;;))`, PowerShell `while` / `do ... while|until` / `for (;;)`;
+//   - the loop's condition or body reads or tests a file, runs `gh run|pr|api`, or checks a process (kinds below);
+//   - and it either pauses (any sleep) or spins (the same test as the pause fix: it polls outside state).
+// Not refused: `for` loops over a list or a counter, `while read` loops (finite input), counter and compute loops, loops
+// with no file read, CI call or process check, and a chain walk (`while ($p) { ...; $p = <parent of $p> }`).
+// A Monitor command is refused for any such loop (`monitor: true`), categorised or not: Monitor is for a stream of events,
+// not for a loop that re-checks. Fails open: any error is null.
+const AGENT_PATH = /subagents[\\/]|[\\/]agent-[0-9a-f]{6,}|transcript|\.jsonl\b/i;
+const PS_CI = /(?<![\w.$:-])gh\b[^\n;|]*?\b(?:run|pr|api|workflow|checks?)\b/i;
+const PS_PROCESS = /(?<![\w.$:-])(?:Get-Process|gps|ps|tasklist|pgrep|Wait-Process)(?![\w-])|(?:Get-CimInstance|Get-WmiObject|gwmi)\b[^\n;|]*Win32_Process/i;
+const PS_READ = /(?<![\w.$:-])(?:Get-Content|gc|cat|Select-String|sls|tail|head|grep|egrep|rg|wc)(?![\w-])/i;
+const PS_TEST = /(?<![\w.$:-])(?:Test-Path|Get-Item|gi|Get-ChildItem|gci|ls|dir|stat|Resolve-Path)(?![\w-])|\[(?:System\.)?IO\.(?:File|Directory)\]::(?:Exists|GetFiles|Get\w+)/i;
+const PS_BLOCKING_READ = /\breadline\b|\bread-host\b|\[console\]::read/i;
+const BASH_READ = new Set(['tail', 'cat', 'head', 'grep', 'egrep', 'fgrep', 'rg', 'wc', 'less', 'more']);
+const BASH_TEST = new Set(['ls', 'dir', 'stat', 'find']);
+const BASH_PROCESS = new Set(['ps', 'pgrep', 'pidof', 'tasklist']);
+
+function bashKind(cmds, raw) {
+  const has = (f) => cmds.some(f);
+  if (has((x) => x.c === 'gh' && x.rest.some((r) => /^(?:run|pr|api|workflow|checks?)$/.test(r)))) return 'ci';
+  if (has((x) => BASH_PROCESS.has(x.c) || (x.c === 'kill' && x.rest[0] === '-0'))) return 'process';
+  const reads = has((x) => BASH_READ.has(x.c) || ((x.c === '[' || x.c === 'test' || x.c === '[[') && x.rest.includes('-s')));
+  const tests = has((x) => BASH_TEST.has(x.c) || ((x.c === '[' || x.c === 'test' || x.c === '[[') && FILE_TEST.test(` ${x.rest.join(' ')}`)));
+  if ((reads || tests) && AGENT_PATH.test(raw)) return 'agent';
+  if (reads) return 'output';
+  if (tests) return 'file';
+  return null;
+}
+
+function psKind(t, raw) {
+  if (PS_CI.test(t)) return 'ci';
+  if (PS_PROCESS.test(t)) return 'process';
+  const reads = PS_READ.test(t);
+  const tests = PS_TEST.test(t);
+  if ((reads || tests) && AGENT_PATH.test(raw)) return 'agent';
+  if (reads) return 'output';
+  if (tests) return 'file';
+  return null;
+}
+
+// What a loop does: { exempt, kind, pause, spins }.
+function loopFacts(l, shell) {
+  if (shell === 'powershell') {
+    if (PS_BLOCKING_READ.test(l.cond)) return { exempt: true };
+    const H = scanPs(l.cond);
+    const B = scanPs(l.body);
+    const t = `${H.text}\n${B.text}`;
+    return { exempt: false, kind: psKind(t, `${l.cond}\n${l.body}`), pause: hasPause(t, shell), spins: polls(H, B, H.status) };
+  }
+  const H = scanBash(l.header);
+  const B = scanBash(l.body);
+  if (H.cmds.some((x) => x.c === 'read' || x.c === 'mapfile' || x.c === 'readarray')) return { exempt: true }; // finite input, and read blocks
+  return {
+    exempt: false,
+    kind: bashKind([...H.cmds, ...B.cmds], `${l.header}\n${l.body}`),
+    pause: hasPause(`${H.text}\n${B.text}`, shell),
+    spins: polls(H, B, false),
+  };
+}
+
+/** { kind, count } for a command whose loop waits on something (see above), or null. kind: output | ci | process | file | agent | generic. */
+export function waitLoopDeny(command, shell = 'bash', { monitor = false } = {}) {
+  try {
+    const src = typeof command === 'string' ? command : '';
+    if (!src || HEREDOC.test(src) || !/\b(?:while|until|do|for)\b/i.test(src)) return null;
+    let kind = null;
+    let count = 0;
+    for (const sh of monitor ? ['bash', 'powershell'] : [shell]) {
+      for (const l of sh === 'powershell' ? psLoops(src) : bashLoops(src)) {
+        const f = loopFacts(l, sh);
+        if (f.exempt) continue;
+        if (monitor ? !(f.kind || f.pause || f.spins || l.forever) : !(f.kind && (f.pause || f.spins || l.forever))) continue;
+        count += 1;
+        kind = kind || f.kind || 'generic';
+      }
+    }
+    return kind ? { kind, count } : null;
+  } catch { return null; }
 }
 
 export function busyLoopFix(command, shell = 'bash', { pauseSeconds = 2, taskPauseSeconds = 5 } = {}) {
@@ -469,5 +587,5 @@ export function busyLoopMode(v) {
   return s === 'warn' || s === 'off' ? s : 'rewrite';
 }
 
-export const BUSY_LOOP_NOTE = '[agent-companion] That loop polled with no pause, which starts the condition command as fast as the machine allows and loads the whole PC. A pause was added. To wait for your own background command, end the turn: its completion notice arrives on its own. To watch a file or a service, use Monitor with a loop that sleeps (`until <check>; do sleep 5; done`).';
-export const BUSY_LOOP_TASK_NOTE = '[agent-companion] That loop read a background task\'s output file with no pause, and a pause was added. A background command you started notifies you when it finishes: end the turn and wait for that notice instead of polling its output file. To follow its output while it runs, use Monitor with a loop that sleeps.';
+export const BUSY_LOOP_NOTE = '[agent-companion] That loop polled with no pause, which starts the condition command as fast as the machine allows and loads the whole PC. A pause was added, but a loop that re-checks is the wrong wait at any speed. Run what you wait on with run_in_background and a timeout and act on its completion notice. For something you did not start, end the turn and let its owner wake you, or ask the owner with SendMessage to report when it is done.';
+export const BUSY_LOOP_TASK_NOTE = '[agent-companion] That loop read a background task output file with no pause, and a pause was added. Do not poll an output file: run the command that writes it with run_in_background and a timeout; the harness notifies when it exits. Read the output once, after that notice.';

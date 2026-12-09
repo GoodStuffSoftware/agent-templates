@@ -11,7 +11,7 @@
 //      true). Not seen: `bash -c "..."`, `xargs git worktree remove`, aliases and functions.
 //   0-nvm. `nvm use <version>` (hooks/lib/node-switch.mjs): each such segment is replaced in place, silently, by
 //      the command in option node_switch_command ({version} placeholder; default empty = off), in both tools.
-//   0a-busy. busy-loop fix (hooks/lib/busy-loop.mjs): a polling loop with no pause gets one (option poll_guard_busy_loop: rewrite | warn | off).
+//   0a-busy. busy-loop guard (hooks/lib/busy-loop.mjs): a loop that waits on a file, log, CI or process is refused with the right alternative; any other polling loop with no pause gets one (option poll_guard_busy_loop: rewrite | warn | off).
 //   0b. wait-loop cap (hooks/lib/wait-cap.mjs): a background command's unbounded `until/while ... sleep`
 //      loop gets a $SECONDS deadline (option wait_loop_cap_minutes, default 60, 0 = off).
 //   1. resource gate (hooks/lib/resource-gate.mjs): a heavy command (full test
@@ -60,7 +60,8 @@ import {
 import { diffCapTarget, diffCapWrap } from './lib/diff-cap.mjs';
 import { worktreeRemoveDecision } from './lib/worktree-remove.mjs';
 import { nodeSwitchRewrite } from './lib/node-switch.mjs';
-import { busyLoopFix, busyLoopMode, BUSY_LOOP_NOTE, BUSY_LOOP_TASK_NOTE } from './lib/busy-loop.mjs';
+import { busyLoopFix, busyLoopMode, waitLoopDeny, BUSY_LOOP_NOTE, BUSY_LOOP_TASK_NOTE } from './lib/busy-loop.mjs';
+import { loopDenyReason } from './lib/loop-alternatives.mjs';
 import { waitCapRewrite, WAIT_REWRITE_NOTE } from './lib/wait-cap.mjs';
 import { tailWaitApplies, tailRewritesWait, tailStampKey, windowMinutesOpt, permissionHit } from './lib/worker-wait-rewrite.mjs';
 import { readStamp, writeStamp } from './lib/subagent-context.mjs';
@@ -279,7 +280,10 @@ if (IS_MAIN) try {
     }
   } catch { /* fails open: poll-guard's refusal applies instead */ }
 
-  // ---- step 0a-busy: busy-loop fix (hooks/lib/busy-loop.mjs) ------------------------------
+  // ---- step 0a-busy: busy-loop guard (hooks/lib/busy-loop.mjs) ------------------------------
+  // 0.36.6: a shell loop that re-checks a file, a log, CI or a process is DENIED at any sleep length, with the one alternative that fits
+  // what it waits on (hooks/lib/loop-alternatives.mjs). The deny is logged in the existing busy-loop row (event busy-loop-denied, kind
+  // loop-<what>) and in denials.jsonl (guard busy-loop, outcome deny). Mode warn only adds the text as a note; off skips all of it.
   // A polling loop with no pause (`until <cmd>; do :; done`, `while true`, PowerShell `while (...) { }`) gets a pause in its body, silently
   // (a note names the completion notice when the loop read a background task's output file). Runs before step 0b so a background loop
   // also gets its deadline. Options: poll_guard (the guard's off switch) and poll_guard_busy_loop = rewrite | warn | off (default rewrite).
@@ -287,8 +291,22 @@ if (IS_MAIN) try {
   // with the fixed command in the reason (the resource gate's rule). A deny or ask rule that could match the fixed command leaves the call alone.
   try {
     const bmode = busyLoopMode(opt('poll_guard_busy_loop', 'rewrite'));
-    if (bmode !== 'off' && opt('poll_guard', true) && !isReviewerSession() && /\b(?:while|until|do)\b/i.test(input.command)) {
-      const b = busyLoopFix(input.command, isPs ? 'powershell' : 'bash');
+    if (bmode !== 'off' && opt('poll_guard', true) && !isReviewerSession() && /\b(?:while|until|do|for)\b/i.test(input.command)) {
+      const wd = waitLoopDeny(input.command, isPs ? 'powershell' : 'bash');
+      if (wd) {
+        const reason = loopDenyReason(wd.kind, process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url)), { tool: p.tool_name });
+        if (bmode === 'warn') {
+          gateRow(p, { event: 'busy-loop-warned', tool: p.tool_name, command_chars: input.command.length, count: wd.count, kind: 'loop-' + wd.kind });
+          recordDenial('busy-loop', p, `${wd.count} wait loop(s), ${wd.kind}`, 'warn');
+          gateText = [gateText, reason].filter(Boolean).join('\n\n');
+          busyNote = reason;
+        } else {
+          gateRow(p, { event: 'busy-loop-denied', tool: p.tool_name, command_chars: input.command.length, count: wd.count, kind: 'loop-' + wd.kind });
+          recordDenial('busy-loop', p, `${wd.count} wait loop(s), ${wd.kind}`);
+          writeAndExit(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }));
+        }
+      }
+      const b = wd ? null : busyLoopFix(input.command, isPs ? 'powershell' : 'bash');
       if (b) {
         const note = b.taskOutput ? BUSY_LOOP_TASK_NOTE : BUSY_LOOP_NOTE;
         const kind = b.taskOutput ? 'task-output' : 'plain';
