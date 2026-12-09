@@ -223,6 +223,10 @@ Option `live_capacity` (default `on`; `off`, `false`, `0`, `no`, or `CLAUDE_PLUG
 
 **Admission** of a box request: (1) the budget test against `min(budget, physical cores) - held (charged) - counted external`, using the expected charge when history exists; (2) a free-CPU test: the expected cores must fit in `cores - reserve - busy - promised`, where `promised` is what leases still warming are expected to use (skipped when the box is empty); (3) a hard cap: charged units plus the request never exceed the physical core count; (4) RAM uses the expected peak when history exists. FIFO, backfill, exclusive lanes, tombstones and the over-capacity grant after the bounded wait are unchanged.
 
+**Overage and outside load.** A job can use more than its declared box (a whole-directory `node --test` declared at 8 has measured 15 cores). Status shows that apart from the charge: each holder row gains `overage` (cores above declared, 0 unless the measure is warm and fresh), shown as `OVER +N`, and the machine block gains `oursCores`, `chargedCores`, `overageCores` and `outsideCores` (busy minus what our jobs use; null unless sampled). Text form: `cpu busy 31.7 cores: ours 15 (charged 8, overage 7), outside ~16.7; admission counts ~24 (busy minus charged)`. `externalCores` keeps its meaning, busy minus charged, which is what admission counts, so admission is unchanged ([ADR 0014](../../../docs/adr/0014-lease-overage-and-outside-load.md)).
+
+**Measured RAM.** On Windows a lease's measured RAM, like its cpu, is summed over the members of its Job Object, so a database a test run starts in the background is counted in status and in the next run's expected RAM. The reap tree is still the parent walk unless `cpu.jobReap` is on.
+
 **Status.** Holder rows gain `declared`, `charged`, `measured` (`{cpu, ramMb, n, ageMs, warm, fresh}` or null) and `expected`; text form `declared 8 / charged 1 / measured 0.1 cpu 310 MB`; the machine block gains `liveCapacity`; every waiter shows a `why:` line. All keys are additive (schema version unchanged).
 
 **Files (ledger dir).** `usage.jsonl`: one row per released tracked lease with at least 3 valid samples (`key, key2, cls, repo, label, project, declared, durMs, ts, cpuP90, cpuMax, ramMaxMb, n`); delete rows to reset a poisoned history. `lease-<id>.use`: written by the wrapper tick (`{v, at, n, win, cpu, ramMb, ramPeakMb}`); a missing or torn file reads as no measure. The lease record gains `ukey, key2, cls, expCpu, expRamMb, expDurMs`, a ticket `expCpu, expRamMb, expDurMs`. A ticket also has a `ticket-<id>.passed` sidecar (a bare integer, the passes so far) and, once a shadow pass happened, `ticket-<id>.shadow` (the earliest shadow time it was passed under, epoch ms); both go with the ticket.
@@ -236,6 +240,23 @@ A run lease with no progress (CPU time, I/O counters, new or ended processes, id
 Option `stuck_holder_policy`: `flag` (default) keeps the lease; `release` lets the sweep free it, logged once, without stopping the process. A release is sticky: the `.cleared` tombstone stops the heartbeat from reviving it, and the wrapper logs that it "was released ... keeps running without it". Any other value counts as `flag`. Progress sampling rides the reap tick, so it needs `reap_policy` not `off`.
 
 Status: holder rows gain `progress` and `stuck`; text `STUCK (no progress Nm on cpu, io: held Nm > expected Nm; policy flag: kept)` replaces OVER TIME / IDLE?, and the session line shows ` STUCK <age>`. Signals: Windows I/O is read, write and other transfer bytes; Linux reads `/proc/<pid>/io`; macOS has no I/O counter, so cpu, spawn and probe only. Sidecar: `lease-<id>.prog`.
+
+### Queue alerts
+
+The queue writes its own alerts; no watcher runs. They are evaluated inside the waiter tick, `status` and the reap log, at most once a minute machine-wide, and never start a process.
+
+| Kind | Opens when | Closes |
+|---|---|---|
+| `freeze` | The oldest box waiter has waited 10 minutes, the box is at most half held, outside load is under 8 cores and nothing was granted for 10 minutes. | The condition clears. |
+| `long-wait` | A request has waited 20 minutes. | The wait ends. |
+| `outside-load` | True outside load is 12 cores or more on 2 checks at least 50 seconds apart, with a non-empty queue. | The load drops. |
+| `reap` | A reap that is not a routine release, or a reap that failed. | 15 minutes after it opened. |
+
+Files in the ledger folder: `alerts.jsonl` gets a row when an alert opens, every 30 minutes while it stays open, and when it resolves; `alerts-state.json` holds the open set, which `status` reads (`status.alerts`, text `Alerts (N open):` or `Alerts: none open`) and the session line reads for its `ALERT:` part. Without a fresh cpu sample, outside-load stays undecided and goes stale after 2 hours. Progress watching (the STUCK flag) now includes a lease's job members.
+
+### Reading a lease's processes
+
+`resource-queue.mjs jobs [<lease-id>] [--json] [--no-sample] [--all]` lists each live lease's processes with cpu (cores, from two snapshots one second apart) and RAM. On Windows the members come from the lease's job `Local\ac-lease-<id>`, so detached children appear; the native helper's `jobpids <name>` opens the job with query access only. A bound or foreign lease, a job that is gone, or a denied open shows the recorded process tree with the reason. An unknown id exits 2 and lists the live ids. It only reads. Changing the helper source recompiles `ac-proc` once per machine.
 
 ### The native sampler (Windows)
 
@@ -292,6 +313,7 @@ node <plugin>/scripts/resource-queue.mjs status [--json] [--resource <name>] [--
 node <plugin>/scripts/resource-queue.mjs grants [--hours N] [--json]
 node <plugin>/scripts/resource-queue.mjs sweep
 node <plugin>/scripts/resource-queue.mjs reap --dry-run [--json]
+node <plugin>/scripts/resource-queue.mjs jobs [<lease-id>] [--json] [--no-sample] [--all]
 node <plugin>/scripts/resource-queue.mjs release <lease-id>
 node <plugin>/scripts/resource-queue.mjs install-launcher
 ```
@@ -299,8 +321,10 @@ node <plugin>/scripts/resource-queue.mjs install-launcher
 - `run` queues, takes every resource in one lease, runs the command below normal priority with `windowsHide`, keeps the lease alive, and releases it when the command ends or on a signal. Its exit code is the command's: a signal is `128 + n`, a program that is not found is 127. `--class` fills in units, resources and RAM from the rules; explicit `--resource` and `--ram` flags win.
 - **How the command runs.** Several arguments after `--` are the exact argv, run with no shell and with quoting kept. One argument holding shell syntax is run through Git Bash (`CLAUDE_CODE_GIT_BASH_PATH`) or `sh`. A lone argument that is an existing file is a program (so `C:\Program Files\nodejs\node.exe` is not mangled by a shell). Windows `.cmd` and `.bat` files run through `cmd.exe`.
 - **Re-entry.** The child's environment carries `AC_RESOURCE_LEASE=<id>`. A nested `run` subtracts what that live lease already holds, and the gate does not wrap a command that carries it.
+- **Leased jobs know their box.** The child's environment also carries `AC_RESOURCE_BOX`, the box units the lease holds (after the queue clamps the request to the budget). A nested run for a size the parent holds keeps the parent's value. Not set for named-only requests or when the queue is off.
 - **Opt-out.** `RESOURCE_QUEUE=0` or `CI_LOCAL_LOCK=0` runs the command directly, no files written.
 - `status` reads the ledger (reading sweeps, as in Part 1, so a dead entry is cleared and logged rather than shown). `sweep` runs the clear rules on demand. `--sample` adds a CPU sample of the outside load (the text form takes one by itself whenever the queue is not empty, to say why the head is blocked; `--json` never does unless asked); `--strays` lists processes matching the `strays` rules while their resource is unheld.
+- `jobs` lists what each lease is running; see "Reading a lease's processes" in Part 2.
 - `release <lease-id>` releases one lease by hand, for a hung live holder the ceiling has not reached yet. The id is the 12 hex characters `status` shows, or a unique prefix of 4 or more. It writes the tombstone, removes the lease files and logs the clear as rule `manual` (evidence `by: manual`); the process is not touched. Exit 2 for a bad, ambiguous or unknown id. The stable launcher takes the same command: `node ~/.claude/agent-companion/bin/resource-queue.mjs release <lease-id>`. `status` prints the exact command (`releaseCommand`) beside a flagged holder.
 - Exit 2 for a usage error (a missing `--for` or `--until`, `hold` with no session id).
 
@@ -348,6 +372,10 @@ A heavy command started bare overloads the machine and, because the hooks share 
 
 **What counts as heavy.** The classifier matches whole-suite and whole-project work, using the measured classes: end-to-end runs, a full or directory-wide vitest, `node --test` over a directory, a push gate with heavy checks, lint and typecheck of a project, an Android emulator, gradle, and `npm ci`. Each match names a class from the rules file. It does not touch: a targeted run (one test file, a single-file eslint), a command already wrapped in the queue, agent-templates `ci-local` (which holds its own lease), quoted or echoed text, or anything when `RESOURCE_QUEUE=0` or `AC_RESOURCE_LEASE` is in the environment. `bash -c` strings, wrappers, heredocs and groups are followed or wrapped whole. Known limits: bare `vitest` counts as a full run; a positional filter without a slash counts as targeted; `npm run check` counts as lint.
 
+**Push gate and self-leasing hooks.** A `git push` whose pre-push hook is heavy is classed `push-gate` (box 8 plus the `app-e2e` lane). When the hook file itself mentions `resource-queue`, it leases each heavy step with its own class, so an outer `push-gate` lease only adds waiting: the gate takes none, lets the push run and adds one line, "pre-push hook leases its own steps". The hook is found the way git finds it: `core.hooksPath` (the `-c` option, then the repository config), then `.husky`, `.githooks`, then the hooks folder of the common git dir, so a linked worktree reads the main repository's hooks. Only that one file is read, not the scripts it calls. Set `pushGate.trustSelfLeasingHooks` to `false` in the rules file to take the outer lease for every heavy pre-push hook, as before.
+
+**Test concurrency under a lease.** Each wrapped whole-directory `node --test` segment gets `--test-concurrency` set to the lease's box, read from `AC_RESOURCE_BOX` where it runs (the class's box is the fallback), instead of node's default of every core but one. The gate leaves a command alone when it already sets a concurrency (in any spelling, quoted too), when `--test` is not an option ahead of the first non-option word, or when anything before it is quoted. The gap: `npm test` (whose script is `node --test`) and `bash -c '...'` strings have no plain `node` word to extend, so they keep node's default; pass `npm test -- --test-concurrency=N` yourself. ci-local honours the same variable: under a lease it never runs more test files at once than the box (`CI_LOCAL_TEST_CONCURRENCY` still wins).
+
 **Tools and classes (0.31.62).** The gate covers the Bash and PowerShell tools (`hooks.json` matcher `^(Bash|PowerShell)$`). Besides the classes above it has `build` (box 6: xcodebuild, cargo build/check/clippy, dotnet build/publish, msbuild, go build, mvn/mvnw/mvnd, docker build/buildx/compose build|up, vite/quasar/nuxt/next/webpack build, `npm run build`) and `test-suite` (box 8: cargo test, dotnet test, go test, pytest, jest, npm e2e or test-suite scripts). A user override file merges by class id and can change a class's box share or patterns.
 
 **PowerShell.** Forms such as `.\gradlew.bat build`, `& .\gradlew.bat build` and `cd app; .\gradlew.bat build` are recognised; the queued command uses `resource-queue.mjs run --shell powershell`. Opt a command out with `$env:RESOURCE_QUEUE = 0; <command>` (Bash: `RESOURCE_QUEUE=0 <command>`). In `rewrite` mode a PowerShell command is denied by default, with the queued command in the reason, because the hooks docs do not state that the PowerShell tool honours `updatedInput`; set `resource_gate_powershell_rewrite` to `true` once a live check shows a rewritten command runs. Deny, hint and off are unaffected.
@@ -386,3 +414,5 @@ Shared resources: box 3/8: full-suite@agent-templ~ 0s; app-e2e 1/1: e2e-run@app 
 (The sample is a real render from a test ledger with three leases and tickets and one reservation.) A holder is spelled out the first time it appears; later resources name it by label only. The prompt-time line is re-added only when the holders, the queue, the reservations or the recent clears change, not as ages tick. Turning the line off does not stop SessionStart installing the launcher.
 
 **Lead count (0.31.32).** The line also says how many orchestration sessions ("leads") are active on this machine: a lead is a session with a helper spawn in the last hour, read from the plugin's per-session worker ledger (`state/worker-ledger/<session>.jsonl`, one stat per file, a tail read only of files touched in the last hour). From two leads the line carries `leads active (helper spawn in the last hour): N` (it appears even with an idle queue); above 4 it adds `More than 4 leads active: each extra lead adds cold re-reads of its whole conversation.` The warning and the release hint are reserved before the body is clipped to 300 characters. The prompt-time signature holds the count only as a level (under 2, 2 to 4, over 4), so a change of count inside a level adds nothing.
+
+**Alerts (0.36.7).** When the queue has open alerts the line ends with `ALERT: <kind figure>, ...` (for example `ALERT: freeze 14m, outside-load ~17`), most severe first (freeze, outside-load, long-wait, reap), at most 90 characters, reserved like the release hint. The hook reads `alerts-state.json` itself and hides an alert once it has expired. See "Queue alerts" in Part 2.

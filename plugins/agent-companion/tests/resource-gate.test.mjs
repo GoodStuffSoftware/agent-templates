@@ -8,7 +8,7 @@ import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { makeFixture, runHook, readJsonl, PLUGIN_ROOT, queueFreeEnv } from './helpers.mjs';
 import {
-  classifyCommand, scanCommand, wordsOf, rewriteCommand, wrapSegment, wrapLosesCwd, gateDecision, bannedCommand, gateMode, gateDisabledByEnv, DEFAULT_GATE_MODE, rewriteNote,
+  classifyCommand, scanCommand, wordsOf, rewriteCommand, wrapSegment, wrapLosesCwd, withTestConcurrency, gateDecision, bannedCommand, gateMode, gateDisabledByEnv, DEFAULT_GATE_MODE, rewriteNote,
 } from '../hooks/lib/resource-gate.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
 
@@ -1071,4 +1071,182 @@ test('banned: AC_ALLOW_BANNED=1 is the explicit way around, from the environment
   assert.equal((await dec('AC_ALLOW_BANNED=1 pkill demoapp', { mode: 'deny' })).action, 'none');
   assert.equal((await dec('pkill demoapp', { mode: 'deny', env: { AC_ALLOW_BANNED: '1' } })).action, 'none');
   assert.equal((await dec('pkill demoapp', { mode: 'deny' })).banned, 'kill-by-image-name');
+});
+
+// --- push-gate and a pre-push hook that leases its own steps ------------------------
+
+const SELF_LEASING_HOOK = '#!/bin/sh\nnode "$HOME/.claude/agent-companion/bin/resource-queue.mjs" run --class lint -- npm run lint\n';
+const pushRules = (trust) => ({ classes: [{ id: 'push-gate', box: 8 }], claudeHome: '/nonexistent-home', ...(trust === undefined ? {} : { pushGate: { trustSelfLeasingHooks: trust } }) });
+const pushDec = (fs, rules, cwd = CWD) => gateDecision('git push -u origin feat/x', { cwd, mode: 'deny', env: { AGENT_COMPANION_HOME_OVERRIDE: '/nonexistent-home' }, rulesInline: rules, ...fs });
+
+test('push-gate: a husky hooksPath hook that leases its own steps takes no outer lease', async () => {
+  const fs = fakeFs({ '/work/app/.husky/pre-push': SELF_LEASING_HOOK, '/work/app/.git/config': '[core]\n\thooksPath = .husky\n' }, ['/work/app/.git']);
+  assert.deepEqual(classes('git push', fs), ['push-gate']); // the classifier still sees it ...
+  const d = await pushDec(fs, pushRules());
+  assert.equal(d.action, 'none'); // ... the decision drops it, with one line saying why
+  assert.deepEqual(d.classes, []);
+  assert.match(d.note, /pre-push hook leases its own steps/);
+});
+
+test('push-gate: a plain .git/hooks/pre-push without the queue is gated as before', async () => {
+  const fs = fakeFs({ '/work/app/.git/hooks/pre-push': '#!/bin/sh\nnpm test\n' }, ['/work/app/.git']);
+  const d = await pushDec(fs, pushRules());
+  assert.equal(d.action, 'deny');
+  assert.deepEqual(d.classes, ['push-gate']);
+  assert.equal(d.note, undefined);
+});
+
+test('push-gate: a .git/hooks/pre-push that does lease its own steps takes no outer lease', async () => {
+  const fs = fakeFs({ '/work/app/.git/hooks/pre-push': SELF_LEASING_HOOK }, ['/work/app/.git']);
+  assert.equal((await pushDec(fs, pushRules())).action, 'none');
+});
+
+test('push-gate: no hook at all is not gated, no note', async () => {
+  const d = await pushDec(fakeFs({}, ['/work/app/.git']), pushRules());
+  assert.deepEqual(d, { action: 'none', classes: [] });
+});
+
+test('push-gate: a worktree finds the hook in the common git dir', async () => {
+  const wt = (hook) => fakeFs({
+    '/main/.git/hooks/pre-push': hook,
+    '/main/.git/worktrees/wt/commondir': '../..\n',
+    '/work/app/.git': 'gitdir: /main/.git/worktrees/wt\n',
+  }, ['/main/.git']);
+  const plain = await pushDec(wt('#!/bin/sh\nnpm test\n'), pushRules());
+  assert.equal(plain.action, 'deny');
+  assert.deepEqual(plain.classes, ['push-gate']);
+  const leasing = await pushDec(wt(SELF_LEASING_HOOK), pushRules());
+  assert.equal(leasing.action, 'none');
+  assert.match(leasing.note, /leases its own steps/);
+});
+
+test('push-gate: a worktree with core.hooksPath in the common config reads that hook', async () => {
+  const fs = fakeFs({
+    '/main/.git/config': '[core]\n\thooksPath = .husky\n',
+    '/work/app/.husky/pre-push': SELF_LEASING_HOOK,
+    '/main/.git/worktrees/wt/commondir': '../..\n',
+    '/work/app/.git': 'gitdir: /main/.git/worktrees/wt\n',
+  }, ['/main/.git']);
+  assert.equal((await pushDec(fs, pushRules())).action, 'none');
+});
+
+test('push-gate: pushGate.trustSelfLeasingHooks false keeps the outer lease', async () => {
+  const fs = fakeFs({ '/work/app/.husky/pre-push': SELF_LEASING_HOOK }, ['/work/app/.git']);
+  const d = await pushDec(fs, pushRules(false));
+  assert.equal(d.action, 'deny');
+  assert.deepEqual(d.classes, ['push-gate']);
+  assert.equal((await pushDec(fs, pushRules(true))).action, 'none');
+});
+
+test('push-gate: the shipped rules turn the switch on', async () => {
+  const rules = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'config', 'resource-rules.json'), 'utf8'));
+  assert.equal(rules.pushGate.trustSelfLeasingHooks, true);
+});
+
+test('push-gate: core.hooksPath from the repo config finds a hook outside the conventional folders', async () => {
+  const fs = fakeFs({ '/work/app/scripts/hooks/pre-push': SELF_LEASING_HOOK, '/work/app/.git/config': '[core]\n\thooksPath = scripts/hooks\n' }, ['/work/app/.git']);
+  assert.equal((await pushDec(fs, pushRules())).action, 'none');
+  const bare = fakeFs({ '/work/app/scripts/hooks/pre-push': SELF_LEASING_HOOK }, ['/work/app/.git']);
+  assert.deepEqual(await pushDec(bare, pushRules()), { action: 'none', classes: [] }, 'without the config the hook is not found');
+});
+
+test('push-gate: a comment that names the queue does not count; a push inside bash -c keeps the flag', async () => {
+  const comment = fakeFs({ '/work/app/.husky/pre-push': '#!/bin/sh\n# see resource-queue docs\nnpm test\n' }, ['/work/app/.git']);
+  assert.equal((await pushDec(comment, pushRules())).action, 'deny');
+  const fs = fakeFs({ '/work/app/.husky/pre-push': SELF_LEASING_HOOK }, ['/work/app/.git']);
+  const d = await gateDecision("bash -c 'git push origin x'", { cwd: CWD, mode: 'deny', env: { AGENT_COMPANION_HOME_OVERRIDE: '/nonexistent-home' }, rulesInline: pushRules(), ...fs });
+  assert.equal(d.action, 'none');
+  assert.match(d.note, /leases its own steps/);
+});
+
+// --- 0.36.7: a wrapped node --test runs at the box its lease declares ----------------------------
+
+const BOX_FLAG = '--test-concurrency="${AC_RESOURCE_BOX:-8}"';
+const queuedBody = (command) => { const m = /--shell (?:bash|powershell) -- '([\s\S]*)'$/m.exec(command); return m ? m[1] : null; };
+
+test('test concurrency: a whole-directory node --test is wrapped with the lease box, read where it runs, 8 as the fallback', async () => {
+  const rw = await dec('node --test plugins/agent-companion/tests/', { mode: 'rewrite' });
+  assert.equal(rw.action, 'rewrite');
+  assert.deepEqual(rw.classes, ['node-test-full']);
+  assert.equal(queuedBody(rw.command), `node --test ${BOX_FLAG} plugins/agent-companion/tests/`);
+  // The leading cd stays outside; options before --test and a glob work the same.
+  const cd = await dec('cd plugins/agent-companion && node --import ./x.mjs --test tests/*.test.mjs', { mode: 'rewrite' });
+  assert.ok(cd.command.startsWith('cd plugins/agent-companion && node '), cd.command);
+  assert.equal(queuedBody(cd.command), `node --import ./x.mjs --test ${BOX_FLAG} tests/*.test.mjs`);
+  // Deny mode shows the same command.
+  const deny = await dec('node --test tests/', { mode: 'deny' });
+  assert.ok(deny.text.includes(BOX_FLAG), deny.text);
+});
+
+test('test concurrency: only the node --test segment changes, in a line with other heavy commands', async () => {
+  const rw = await dec('npm ci && node --test tests/ && npx vitest run', { mode: 'rewrite' });
+  assert.equal(rw.action, 'rewrite');
+  assert.equal(queuedBody(rw.command), `npm ci && node --test ${BOX_FLAG} tests/ && npx vitest run`);
+  const two = await dec('node --test tests/ && node --test other/', { mode: 'rewrite' });
+  assert.equal(queuedBody(two.command), `node --test ${BOX_FLAG} tests/ && node --test ${BOX_FLAG} other/`);
+});
+
+test('test concurrency: a concurrency already on the command line is left alone, in every spelling', async () => {
+  for (const c of [
+    'node --test --test-concurrency=2 tests/',
+    'node --test --test-concurrency 2 tests/',
+    'node --test-concurrency=2 --test tests/',
+    'node --test tests/ --test-concurrency=4',
+  ]) {
+    const rw = await dec(c, { mode: 'rewrite' });
+    assert.equal(rw.action, 'rewrite', c);
+    assert.equal(queuedBody(rw.command), c, `untouched: ${c}`);
+  }
+});
+
+test('test concurrency: not a node --test runner, or --test not an option of node itself, is untouched', async () => {
+  for (const c of ['npx vitest run', 'npm ci', 'cargo test']) {
+    const rw = await dec(c, { mode: 'rewrite' });
+    assert.equal(rw.action, 'rewrite', c);
+    assert.equal(queuedBody(rw.command), c, c);
+  }
+  // node --test inside a shell string, --test as the argument of a script, a quoted --test: no flag is guessed.
+  for (const c of ["bash -c 'node --test tests/'", 'node build.mjs --test', 'node "--test" tests/']) {
+    assert.equal(withTestConcurrency(c, 'bash', 8), c, c);
+  }
+  // No box size known: nothing is added. The old rewriteCommand call shape (no box lookup) is unchanged.
+  assert.equal(withTestConcurrency('node --test tests/', 'bash', 0), 'node --test tests/');
+  const f = classifyCommand('node --test tests/', { cwd: CWD, ...NOFS });
+  assert.equal(queuedBody(rewriteCommand('node --test tests/', f.heavy, f.flags, '/x/rq.mjs', (cs) => cs[0])), 'node --test tests/');
+});
+
+test('test concurrency: quoting around the inserted flag is kept', () => {
+  assert.equal(withTestConcurrency(`FOO="a b" node --test "my dir/" 'it'\\''s'`, 'bash', 8), `FOO="a b" node --test ${BOX_FLAG} "my dir/" 'it'\\''s'`);
+  assert.equal(withTestConcurrency("node --test --test-name-pattern 'a b' tests/", 'bash', 8), `node --test ${BOX_FLAG} --test-name-pattern 'a b' tests/`);
+  assert.equal(withTestConcurrency('node --test "unbalanced', 'bash', 8), 'node --test "unbalanced');
+});
+
+test('test concurrency (PowerShell): the flag reads $env:AC_RESOURCE_BOX with the class box as fallback, inside the single-quoted line', async () => {
+  const rw = await psDec('node --test tests/', { mode: 'rewrite' });
+  assert.equal(rw.action, 'rewrite');
+  assert.ok(rw.command.startsWith("$env:AC_RQ_COMMAND = 'node --test --test-concurrency=$(if ($env:AC_RESOURCE_BOX) { $env:AC_RESOURCE_BOX } else { 8 }) tests/'; node '"), rw.command);
+  const set = await psDec('node --test --test-concurrency=3 tests/', { mode: 'rewrite' });
+  assert.ok(set.command.startsWith("$env:AC_RQ_COMMAND = 'node --test --test-concurrency=3 tests/'; node '"), set.command);
+});
+
+test('test concurrency: a push whose pre-push hook leases its own steps is not touched; a node --test next to it still is', async () => {
+  const fs = fakeFs({ '/work/app/.husky/pre-push': SELF_LEASING_HOOK, '/work/app/.git/config': '[core]\n\thooksPath = .husky\n' }, ['/work/app/.git']);
+  const env = { AGENT_COMPANION_HOME_OVERRIDE: '/nonexistent-home' };
+  const rules = { classes: [{ id: 'push-gate', box: 8 }, { id: 'node-test-full', box: 8 }], claudeHome: '/nonexistent-home' };
+  const push = await gateDecision('git push origin x', { cwd: CWD, mode: 'rewrite', env, rulesInline: rules, ...fs });
+  assert.equal(push.action, 'none', 'the self-leasing push takes no outer lease, so nothing is rewritten');
+  assert.match(push.note, /leases its own steps/);
+  const both = await gateDecision('node --test tests/ && git push origin x', { cwd: CWD, mode: 'rewrite', env, rulesInline: rules, ...fs });
+  assert.equal(both.action, 'rewrite');
+  assert.deepEqual(both.classes, ['node-test-full']);
+  assert.equal(queuedBody(both.command), `node --test ${BOX_FLAG} tests/ && git push origin x`);
+});
+
+test('test concurrency: a quoted concurrency flag counts as set; npm test (no node word to extend) is left as it is', async () => {
+  assert.equal(withTestConcurrency('node --test "--test-concurrency=4" tests/', 'bash', 8), 'node --test "--test-concurrency=4" tests/');
+  const pkg = fakeFs({ '/work/app/package.json': JSON.stringify({ scripts: { test: 'node --test' } }) });
+  const rw = await dec('npm test', { mode: 'rewrite', ...pkg });
+  assert.equal(rw.action, 'rewrite');
+  assert.deepEqual(rw.classes, ['node-test-full']);
+  assert.equal(queuedBody(rw.command), 'npm test', 'known gap: the script keeps node default concurrency');
 });

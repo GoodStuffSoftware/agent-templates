@@ -54,11 +54,14 @@ function listRecordFiles(root) {
 }
 
 // Scheduled runs created within `windowMs` before `nowMs`, oldest first.
-export function scheduledRuns(root, nowMs, windowMs) {
+// `mtimeSlackMs` is how far past the window a file may have gone untouched and still be read (default a day). A record is written when
+// the run is created and only touched after, so a record created within the window has an mtime inside it; a short slack skips reading
+// the thousands of old records (0.36.6: the per-prompt unattended check read about 1 s of them).
+export function scheduledRuns(root, nowMs, windowMs, { mtimeSlackMs = DAY } = {}) {
   const runs = [];
   for (const f of listRecordFiles(root)) {
     try {
-      if (nowMs - statSync(f).mtimeMs > windowMs + DAY) continue; // untouched for longer than the window
+      if (nowMs - statSync(f).mtimeMs > windowMs + mtimeSlackMs) continue; // untouched for longer than the window
     } catch { continue; }
     const j = readJson(f);
     if (!j || typeof j !== 'object' || typeof j.scheduledTaskId !== 'string' || !j.scheduledTaskId) continue;

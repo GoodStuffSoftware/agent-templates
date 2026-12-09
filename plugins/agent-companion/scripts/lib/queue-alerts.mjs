@@ -1,0 +1,290 @@
+// plugins/agent-companion/scripts/lib/queue-alerts.mjs: the resource queue raises its own alerts.
+//
+// Four kinds: freeze (a waiter is stuck with the box mostly free and no grants), long-wait, outside-load
+// (sustained cpu that is neither ours nor admission's) and reap (leftover processes stopped outside the normal release).
+// Computed only inside work the queue already does (the waiter's announce tick, resourceStatus(), the reap log): no
+// daemon, timer or loop, and nothing here spawns a process. Machine-wide, an evaluation runs at most once a minute,
+// guarded by `checkedAt` in <ledger>/alerts-state.json.
+//
+// Files in the ledger folder (both advisory; a failure to read or write either never reaches the queue):
+//   alerts.jsonl        one row per open, repeat (at most every repeatMs while still true) and resolve.
+//   alerts-state.json   {v:1, checkedAt, cpuAt, streak, open: {<key>: {kind, firstAt, lastAt, lastWrittenAt, count, summary, expiresAt?}}}
+// The session-line hook (hooks/lib/resource-line.mjs) reads `open` directly, so `kind`, `firstAt`, `lastAt` and `summary`
+// are a contract: the outside-load summary contains "outside ~N"; reap events hide 15 min after firstAt; a condition
+// alert nobody re-checked for 2 h is hidden.
+import {
+  readFileSync, writeFileSync, renameSync, unlinkSync, statSync, openSync, readSync, closeSync, mkdirSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { appendRotatingJsonl } from './resource-rules.mjs';
+
+export const ALERT_DEFAULTS = Object.freeze({
+  checkMs: 60_000, // one evaluation per minute machine-wide
+  freezeWaitMs: 10 * 60_000, freezeBoxShare: 0.5, freezeOutsideMax: 8, freezeNoGrantMs: 10 * 60_000,
+  longWaitMs: 20 * 60_000,
+  outsideCores: 12, outsideStreak: 2, outsideStreakGapMs: 50_000, outsideStreakMaxGapMs: 10 * 60_000,
+  repeatMs: 30 * 60_000, // an open alert is written again at most this often
+  eventTtlMs: 15 * 60_000, // reap alerts close by themselves after this
+  staleMs: 2 * 3600_000, // an open condition nobody could re-check for this long is closed
+  maxOpen: 20,
+});
+
+export const alertsFile = (dir) => join(dir, 'alerts.jsonl');
+export const alertsStateFile = (dir) => join(dir, 'alerts-state.json');
+
+const RANK = { freeze: 0, 'outside-load': 1, 'long-wait': 2, reap: 3 };
+const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+const clip = (s, n) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}~` : t; };
+const round1 = (n) => Math.round(num(n) * 10) / 10;
+export function minText(ms) { return `${Math.max(0, Math.round(num(ms) / 60_000))}m`; }
+
+export const emptyState = () => ({ v: 1, checkedAt: 0, cpuAt: 0, streak: {}, open: {} });
+
+/** The state file, repaired: any missing, corrupt or odd content gives (the valid part of) an empty state. Never throws. */
+export function readAlertsState(dir) {
+  const out = emptyState();
+  let d;
+  try { d = JSON.parse(readFileSync(alertsStateFile(dir), 'utf8')); } catch { return out; }
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return out;
+  out.checkedAt = Math.max(0, num(d.checkedAt)); out.cpuAt = Math.max(0, num(d.cpuAt));
+  if (d.streak && typeof d.streak === 'object' && !Array.isArray(d.streak)) {
+    for (const [k, v] of Object.entries(d.streak)) if (v && typeof v === 'object' && num(v.n) > 0) out.streak[k] = { n: Math.trunc(num(v.n)), lastAt: num(v.lastAt) };
+  }
+  if (d.open && typeof d.open === 'object' && !Array.isArray(d.open)) {
+    for (const [k, a] of Object.entries(d.open)) {
+      if (!a || typeof a !== 'object' || typeof a.kind !== 'string' || !a.kind) continue;
+      const firstAt = num(a.firstAt);
+      out.open[k] = {
+        kind: a.kind, firstAt, lastAt: num(a.lastAt) || firstAt, lastWrittenAt: num(a.lastWrittenAt) || firstAt,
+        count: Math.max(1, Math.trunc(num(a.count)) || 1), summary: String(a.summary ?? ''),
+        ...(num(a.expiresAt) > 0 ? { expiresAt: num(a.expiresAt) } : {}),
+      };
+    }
+  }
+  return out;
+}
+
+const sleepSync = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* no wait available */ } };
+
+/** Write-temp-then-rename. A Windows reader can hold the target for a moment, so a rename is retried a few times. Never throws. */
+export function writeAlertsState(dir, state) {
+  const file = alertsStateFile(dir);
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(tmp, JSON.stringify(state));
+    for (let attempt = 0; ; attempt += 1) {
+      try { renameSync(tmp, file); return true; } catch (err) {
+        if (attempt >= 6 || !['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) throw err;
+        sleepSync(10 + attempt * 10);
+      }
+    }
+  } catch {
+    try { unlinkSync(tmp); } catch { /* not there */ }
+    return false;
+  }
+}
+
+/** Append one row to alerts.jsonl (512 KB, one rotated generation). Never throws. */
+export function appendAlert(dir, rowObj) { appendRotatingJsonl(alertsFile(dir), rowObj); }
+
+/** The `ts` of the newest row in grants.jsonl (its last 16 KB only), or null. Never throws. */
+export function lastGrantAt(dir) {
+  let fd = null;
+  try {
+    const file = join(dir, 'grants.jsonl');
+    const size = statSync(file).size;
+    const len = Math.min(size, 16 * 1024);
+    const buf = Buffer.alloc(len);
+    fd = openSync(file, 'r');
+    readSync(fd, buf, 0, len, size - len);
+    const lines = buf.toString('utf8').split('\n');
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (!lines[i]) continue;
+      try { const ts = Number(JSON.parse(lines[i]).ts); if (Number.isFinite(ts) && ts > 0) return ts; } catch { /* torn first line or partial write */ }
+    }
+  } catch { /* none */ } finally { if (fd !== null) try { closeSync(fd); } catch { /* closed */ } }
+  return null;
+}
+
+// ---------------------------------------------------------------- conditions
+
+function conditions(input, cfg, state, now) {
+  const queue = Array.isArray(input.queue) ? input.queue : [];
+  const box = input.box ?? { held: 0, capacity: 0 };
+  const cpu = input.cpu ?? null;
+  const outside = cpu && cpu.outside !== null && cpu.outside !== undefined && Number.isFinite(Number(cpu.outside)) ? Number(cpu.outside) : null;
+  const decided = new Set(['freeze', 'long-wait']);
+  const active = {};
+  const boxTxt = `box ${round1(box.held)}/${num(box.capacity)}`;
+
+  const waiting = queue.filter((t) => !t.paused).sort((a, b) => num(b.waitedMs) - num(a.waitedMs));
+  // freeze: the oldest box waiter has waited long, the box is at most half held, outside load is small or unknown, and nothing was granted lately.
+  const head = waiting.find((t) => t.wantsBox !== false);
+  const sinceGrant = input.lastGrantAt == null ? null : now - num(input.lastGrantAt);
+  if (head && num(head.waitedMs) >= cfg.freezeWaitMs && num(box.held) <= cfg.freezeBoxShare * num(box.capacity)
+    && (outside === null || outside < cfg.freezeOutsideMax) && (sinceGrant === null || sinceGrant >= cfg.freezeNoGrantMs)) {
+    active.freeze = {
+      kind: 'freeze',
+      summary: `oldest waiter [${clip(head.label || head.id, 40)}] waited ${minText(head.waitedMs)} with ${boxTxt}, `
+        + `${outside === null ? 'outside unknown' : `outside ~${round1(outside)}`}, ${sinceGrant === null ? 'no grant on record' : `no grant for ${minText(sinceGrant)}`}`,
+      evidence: {
+        id: head.id, label: clip(head.label, 60), waitedMs: num(head.waitedMs), box: { held: round1(box.held), capacity: num(box.capacity) }, outside,
+        lastGrantAt: input.lastGrantAt ?? null, ...(head.why ? { why: clip(head.why, 200) } : {}),
+      },
+    };
+  }
+  // long-wait: any waiter that is not paused has waited the long-wait time.
+  const longs = waiting.filter((t) => num(t.waitedMs) >= cfg.longWaitMs);
+  if (longs.length) {
+    const top = longs[0];
+    active['long-wait'] = {
+      kind: 'long-wait',
+      summary: `${longs.length} waiting ${minText(cfg.longWaitMs)}+, longest ${minText(top.waitedMs)} [${clip(top.label || top.id, 40)}]${top.why ? `: ${clip(top.why, 120)}` : ''}`,
+      evidence: { count: longs.length, id: top.id, label: clip(top.label, 60), waitedMs: num(top.waitedMs), ...(top.why ? { why: clip(top.why, 200) } : {}) },
+    };
+  }
+  // outside-load: needs a known outside figure and a non-empty queue, on outsideStreak checks at least outsideStreakGapMs apart.
+  const streak = { ...state.streak };
+  if (outside !== null) {
+    decided.add('outside-load');
+    if (outside >= cfg.outsideCores && queue.length > 0) {
+      const prev = streak['outside-load'];
+      if (!prev || now - prev.lastAt > cfg.outsideStreakMaxGapMs) streak['outside-load'] = { n: 1, lastAt: now };
+      else if (now - prev.lastAt >= cfg.outsideStreakGapMs) streak['outside-load'] = { n: prev.n + 1, lastAt: now };
+    } else delete streak['outside-load'];
+    const s = streak['outside-load'];
+    if (s && s.n >= cfg.outsideStreak) {
+      active['outside-load'] = {
+        kind: 'outside-load',
+        summary: `outside ~${round1(outside)} cores on ${s.n} checks, ${queue.length} waiting, ${boxTxt}`,
+        evidence: {
+          busy: round1(cpu.busy), ours: round1(cpu.ours), charged: round1(cpu.charged), overage: round1(cpu.overage), outside: round1(outside),
+          sampleAgeMs: cpu.sampleAgeMs ?? null, queue: queue.length,
+          top: (Array.isArray(cpu.top) ? cpu.top : []).slice(0, 3).map((l) => ({ id: l.id, label: clip(l.label, 40), declared: l.declared, measured: l.measured })),
+        },
+      };
+    }
+  }
+  return { active, decided, streak };
+}
+
+// ---------------------------------------------------------------- evaluation
+
+function mkRow(now, key, a, st, extra = {}) {
+  return { v: 1, at: now, kind: a.kind, key, state: st, count: a.count ?? 1, firstAt: a.firstAt, summary: a.summary, ...extra };
+}
+
+/**
+ * Pure: input = { now, box: {held, capacity}, queue: [{id, label, waitedMs, wantsBox, paused, why?}],
+ *   cpu: {busy, ours, charged, overage, outside, sampleAgeMs, top: [{id, label, declared, measured}]} | null,
+ *   lastGrantAt: ms | null }. Returns { state, rows } for the caller to persist; prevState is not changed.
+ * An alert opens on the first evaluation it is true, is repeated at most every repeatMs while it stays true, and is
+ * resolved on the first evaluation it is false. A condition the input cannot decide (outside load without a cpu figure)
+ * keeps its state, until it has gone staleMs without a check.
+ */
+export function evaluateAlerts(input, prevState, cfg = ALERT_DEFAULTS) {
+  const now = num(input.now);
+  const prev = prevState ?? emptyState();
+  const { active, decided, streak } = conditions(input, cfg, prev, now);
+  const open = {}; const rows = [];
+  for (const [key, a] of Object.entries(prev.open)) open[key] = { ...a };
+  for (const key of ['freeze', 'long-wait', 'outside-load']) {
+    if (!decided.has(key)) continue;
+    const cur = open[key]; const act = active[key];
+    if (act && !cur) {
+      open[key] = { kind: act.kind, firstAt: now, lastAt: now, lastWrittenAt: now, count: 1, summary: act.summary };
+      rows.push(mkRow(now, key, open[key], 'open', { evidence: act.evidence }));
+    } else if (act && cur) {
+      cur.lastAt = now; cur.count += 1; cur.summary = act.summary;
+      if (now - cur.lastWrittenAt >= cfg.repeatMs) { cur.lastWrittenAt = now; rows.push(mkRow(now, key, cur, 'repeat', { evidence: act.evidence })); }
+    } else if (!act && cur) {
+      rows.push(mkRow(now, key, cur, 'resolved', { durationMs: Math.max(0, now - cur.firstAt) }));
+      delete open[key];
+    }
+  }
+  // Housekeeping: events past their TTL close by themselves; a condition nobody could re-check for staleMs is closed.
+  for (const [key, a] of Object.entries(open)) {
+    const isEvent = a.kind === 'reap';
+    const expired = isEvent ? (num(a.expiresAt) > 0 ? now >= a.expiresAt : now - a.firstAt >= cfg.eventTtlMs)
+      : (!decided.has(key) && now - a.lastAt >= cfg.staleMs);
+    if (expired) { rows.push(mkRow(now, key, a, 'resolved', { durationMs: Math.max(0, now - a.firstAt), reason: isEvent ? 'expired' : 'stale' })); delete open[key]; }
+  }
+  // Cap: the oldest-checked entries go first.
+  const keys = Object.keys(open);
+  if (keys.length > cfg.maxOpen) {
+    for (const key of keys.sort((x, y) => open[x].lastAt - open[y].lastAt).slice(0, keys.length - cfg.maxOpen)) {
+      rows.push(mkRow(now, key, open[key], 'resolved', { reason: 'cap' })); delete open[key];
+    }
+  }
+  return { state: { v: 1, checkedAt: now, cpuAt: input.cpu ? now : prev.cpuAt, streak, open }, rows };
+}
+
+/** Pure: record an event (a reap). Opens `key` once (its TTL starts then); the same key again only counts. Returns { state, rows }. */
+export function noteEvent(prevState, { kind = 'reap', key, summary, evidence = null }, now, cfg = ALERT_DEFAULTS) {
+  const prev = prevState ?? emptyState();
+  const open = { ...prev.open };
+  const rows = [];
+  const cur = open[key];
+  if (cur) { open[key] = { ...cur, lastAt: now, count: cur.count + 1, summary: clip(summary, 200) }; return { state: { ...prev, open }, rows }; }
+  open[key] = { kind, firstAt: now, lastAt: now, lastWrittenAt: now, count: 1, summary: clip(summary, 200), expiresAt: now + cfg.eventTtlMs };
+  rows.push(mkRow(now, key, open[key], 'open', { evidence }));
+  const keys = Object.keys(open);
+  if (keys.length > cfg.maxOpen) { // drop the oldest, never the one just opened
+    const victim = keys.filter((k) => k !== key).sort((x, y) => open[x].lastAt - open[y].lastAt)[0];
+    if (victim) { rows.push(mkRow(now, victim, open[victim], 'resolved', { reason: 'cap' })); delete open[victim]; }
+  }
+  return { state: { ...prev, open }, rows };
+}
+
+/** The open alerts that are still showing, most severe first, then oldest first: [{key, kind, since, lastAt, count, summary}]. Pure. */
+export function openAlerts(state, now, cfg = ALERT_DEFAULTS) {
+  const out = [];
+  for (const [key, a] of Object.entries(state?.open ?? {})) {
+    if (!a || typeof a.kind !== 'string') continue;
+    if (num(a.expiresAt) > 0 && now >= a.expiresAt) continue;
+    if (a.kind === 'reap' && now - num(a.firstAt) >= cfg.eventTtlMs) continue;
+    if (now - num(a.lastAt) >= cfg.staleMs) continue;
+    out.push({ key, kind: a.kind, since: num(a.firstAt), lastAt: num(a.lastAt), count: num(a.count) || 1, summary: String(a.summary ?? '') });
+  }
+  return out.sort((x, y) => (RANK[x.kind] ?? 9) - (RANK[y.kind] ?? 9) || x.since - y.since);
+}
+
+// ---------------------------------------------------------------- the persisted paths
+
+/**
+ * One guarded evaluation: read the state file, skip when the last check is under checkMs old, else build the input,
+ * evaluate, write the state (atomically) and append the rows. `build()` runs only when the check will happen, so a
+ * throttled call costs one small file read. `withCpu` says the caller can supply a cpu figure: such a caller may run
+ * once more within the minute after a check that had none (so a status call that saw no sample cannot starve
+ * outside-load detection). Returns { ran, state, rows }. Throws only what `build` throws.
+ */
+export function runAlertCheck({ dir, now, build, withCpu = false, cfg = ALERT_DEFAULTS }) {
+  const prev = readAlertsState(dir);
+  const age = now - prev.checkedAt;
+  const cpuAge = now - prev.cpuAt;
+  const fresh = age >= 0 && age < cfg.checkMs;
+  const cpuFresh = cpuAge >= 0 && cpuAge < cfg.checkMs;
+  if (fresh && (!withCpu || cpuFresh)) return { ran: false, state: prev, rows: [] };
+  const input = build();
+  if (!input) return { ran: false, state: prev, rows: [] };
+  const { state, rows } = evaluateAlerts({ ...input, now }, prev, cfg);
+  // A second process may have checked while we built the input: then its result stands and ours is dropped.
+  const again = readAlertsState(dir);
+  if (again.checkedAt > prev.checkedAt && now - again.checkedAt < cfg.checkMs && (!input.cpu || now - again.cpuAt < cfg.checkMs)) return { ran: false, state: again, rows: [] };
+  // Events noted since we read stay open.
+  for (const [k, a] of Object.entries(again.open)) if (!prev.open[k] && !state.open[k]) state.open[k] = a;
+  writeAlertsState(dir, state);
+  for (const r of rows) appendAlert(dir, r);
+  return { ran: true, state, rows };
+}
+
+/** Record an event (a reap) in both files. Not throttled: an event is rare and one-off. Never throws. */
+export function recordAlertEvent({ dir, now, event, cfg = ALERT_DEFAULTS }) {
+  try {
+    const { state, rows } = noteEvent(readAlertsState(dir), event, now, cfg);
+    writeAlertsState(dir, state);
+    for (const r of rows) appendAlert(dir, r);
+    return { state, rows };
+  } catch { return { state: emptyState(), rows: [] }; }
+}

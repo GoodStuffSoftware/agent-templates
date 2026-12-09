@@ -75,6 +75,9 @@ import {
 } from './lib/resource-rules.mjs';
 import { snapOnce } from './lib/win-proc.mjs';
 import {
+  ALERT_DEFAULTS, runAlertCheck, recordAlertEvent, readAlertsState, openAlerts, lastGrantAt, minText,
+} from './lib/queue-alerts.mjs';
+import {
   reapTree, reapOrphans, readTree, writeTree, removeTree, listTrees, recordTree, normalizePolicy, parseNever,
   processSnapshot, realKill, treeFile, planReap,
 } from './lib/reaper.mjs';
@@ -439,6 +442,7 @@ function reapCfg(ctx) {
 function reapLog(ctx, results) {
   for (const { result } of results) {
     if (!result) continue;
+    alertReap(ctx, result);
     const killed = result.targets.filter((t) => t.ok);
     if (result.policy === 'on' && killed.length) {
       ctx.log(`resource-queue: stopped ${killed.length} leftover process${killed.length === 1 ? '' : 'es'} of lease ${result.lease} (${[...new Set(killed.map((t) => t.image))].join(', ')}); logged in reaps.jsonl`);
@@ -753,6 +757,95 @@ const charge = (ctx, l) => {
   if (l.expCpu != null && m?.warm && !m.fresh) return effectiveBox(d, l.expCpu, lc(ctx));
   return d;
 };
+
+// Overage (status only; admission never reads it): a lease whose warm, fresh measure is above its declared size uses more
+// than it is charged (the charge is capped at declared). `inJob` is what its job uses now, or its charge while there is
+// no trusted measure; `overageOf` is the part above declared, 0 while warming or stale.
+const trustedMeasure = (l) => l.measure != null && l.measure.warm === true && l.measure.fresh === true && Number.isFinite(Number(l.measure.cpu));
+const inJob = (ctx, l) => (trustedMeasure(l) ? Math.max(0, Number(l.measure.cpu)) : charge(ctx, l));
+const overageOf = (ctx, l) => (trustedMeasure(l) ? Math.max(0, Number(l.measure.cpu) - declaredOf(ctx, l)) : 0);
+
+/**
+ * Our own cpu, from the ledger only (no sample): over the live box leases (and old run locks, at their flat cost),
+ * `ours` = what the jobs use, `charged` = what admission charges for them, `overage` = the sum of each lease's use above
+ * its declared size. `ours - charged` is not the overage: a lease under its declared size lowers it.
+ */
+export function ourCpu(ctx, state) {
+  const legacy = state.legacy.length * ctx.legacyUnits;
+  let ours = legacy; let charged = legacy; let overage = 0;
+  for (const l of state.leases) {
+    if (declaredOf(ctx, l) <= 0) continue; // a named-resource lease does not use the box
+    ours += inJob(ctx, l); charged += charge(ctx, l); overage += overageOf(ctx, l);
+  }
+  return { ours, charged, overage };
+}
+
+// ---------------------------------------------------------------- queue-raised alerts (lib/queue-alerts.mjs)
+
+/** The alert input from the ledger state and an optional cpu load ({busy, ageMs}); reads no process table and spawns nothing. */
+function alertInput(ctx, state, load, now, whyById = {}) {
+  const t = totals(ctx, state);
+  const tickets = state.tickets.map((q) => ({
+    id: q.id, label: q.label || '', waitedMs: Math.max(0, now - num(q.createdAt)), wantsBox: usesBox(q), paused: Boolean(q.paused),
+    ...(whyById[q.id] ? { why: whyById[q.id] } : {}),
+  }));
+  let cpu = null;
+  if (load && Number.isFinite(Number(load.busy))) {
+    const our = ourCpu(ctx, state);
+    const top = state.leases.filter((l) => declaredOf(ctx, l) > 0)
+      .map((l) => ({ id: l.id, label: l.label || '', declared: declaredOf(ctx, l), measured: Math.round(inJob(ctx, l) * 100) / 100 }))
+      .sort((a, b) => b.measured - a.measured).slice(0, 3);
+    cpu = {
+      busy: Number(load.busy), ours: our.ours, charged: our.charged, overage: our.overage,
+      outside: Math.max(0, Number(load.busy) - our.ours), sampleAgeMs: Math.max(0, Math.round(load.ageMs ?? 0)), top,
+    };
+  }
+  const needGrant = tickets.some((q) => q.waitedMs >= ALERT_DEFAULTS.freezeWaitMs);
+  return { box: { held: t.held, capacity: ctx.budget }, queue: tickets, cpu, lastGrantAt: needGrant ? lastGrantAt(ctx.dir) : null };
+}
+
+/**
+ * One alert evaluation, at most once a minute machine-wide (the guard is alerts-state.json's own timestamp). `getLoad()`
+ * gives the cpu load or null and runs only when the check will happen. Best effort: it never throws and never waits
+ * beyond what `getLoad` does. Returns the open alerts for a status, or null when unavailable.
+ */
+function maybeAlerts(ctx, state, { getLoad = () => null, withCpu = false, whyById = {} } = {}) {
+  try {
+    const now = ctx.now();
+    runAlertCheck({ dir: ctx.dir, now, withCpu, build: () => alertInput(ctx, state, getLoad(), now, whyById) });
+    return openAlerts(readAlertsState(ctx.dir), now);
+  } catch { return null; /* an alert never fails or delays the queue */ }
+}
+
+/** The shared cpu sample file, when it is younger than busyStaleS: {busy, ageMs} (the smoothed figure admission uses), else null. */
+function freshCpuSample(ctx, now) {
+  try {
+    const d = JSON.parse(readFileSync(join(ctx.dir, 'cpu-sample.json'), 'utf8'));
+    const age = now - Number(d.ts);
+    const stale = Number(ctx.busyStaleS) > 0 ? Number(ctx.busyStaleS) : DEFAULT_BUSY_STALE_S;
+    if (d.v === 1 && Number.isFinite(Number(d.ewma)) && age >= 0 && age <= stale * 1000) return { busy: Number(d.ewma), ageMs: age };
+  } catch { /* none */ }
+  return null;
+}
+
+/** A reap that is not the routine release (or one that failed): an alert event keyed by its lease. */
+function alertReap(ctx, result) {
+  try {
+    if (!result || result.policy !== 'on' || !Array.isArray(result.targets) || !result.targets.length) return;
+    if (result.why === 'release' && !result.targets.some((t) => t.ok === false)) return;
+    const killed = result.targets.filter((t) => t.ok);
+    const failed = result.targets.filter((t) => t.ok === false);
+    const images = [...new Set(result.targets.map((t) => t.image))].slice(0, 4).join(', ');
+    recordAlertEvent({
+      dir: ctx.dir, now: ctx.now(),
+      event: {
+        kind: 'reap', key: `reap:${result.lease ?? 'unknown'}`,
+        summary: `${result.why} reap of lease ${result.lease ?? 'unknown'}: stopped ${killed.length}${failed.length ? `, ${failed.length} failed` : ''} (${images})`,
+        evidence: { why: result.why, lease: result.lease ?? null, killed: killed.length, failed: failed.length, images },
+      },
+    });
+  } catch { /* best effort */ }
+}
 
 // ---------------------------------------------------------------- reservations and holds
 
@@ -1524,15 +1617,19 @@ function createLease(ctx, {
           }
         }
         if (tree) writeTree(ctx.dir, id, tree);
+        // Measured cpu already comes from the job total; measured RAM and progress must see the same processes, so the measuring
+        // tree is the recorded tree plus the job's live members (a detached child the parent walk cannot reach).
+        // The reap tree written above is unchanged: cpu.jobReap alone decides what the reaper may stop.
+        const measureTree = jobMembersTree(tree, table, jc, ctx.pid);
         if (tree && liveOn(ctx)) {
           let note = null;
           try { note = typeof ctx.sampleNote === 'function' ? ctx.sampleNote() : null; } catch { note = null; }
-          const u = tracker.add(tree, table, ctx.now(), rec.units + rec.heavy * ctx.heavyCost,
+          const u = tracker.add(measureTree, table, ctx.now(), rec.units + rec.heavy * ctx.heavyCost,
             { totalCpuMs: Number.isFinite(jc?.cpuMs) ? jc.cpuMs : null, note });
           if (u) writeUse(ctx.dir, id, u);
         }
         if (tree) {
-          const pr = progress.add(tree, table, ctx.now());
+          const pr = progress.add(measureTree, table, ctx.now());
           if (pr) writeProg(ctx.dir, id, pr);
         }
         reapOrphanPass(ctx, 'orphan', table);
@@ -1700,6 +1797,23 @@ function createLease(ctx, {
   // A pid-bound lease belongs to the bound pid: this process ending must not release it.
   const unregister = bindPid > 0 ? () => {} : register(ctx, () => lease.release());
   return lease;
+}
+
+/**
+ * The tree a lease's usage is measured over: the recorded tree plus every live process-table row whose pid is a
+ * member of the lease's Job Object (jc.pids). The wrapper (rootPid) is never added (the recorded tree has it), and a
+ * pid already in the tree is not doubled. With no pid list the recorded tree is returned as is. Pure: neither argument
+ * is changed, so the reap tree the caller writes stays exactly what the parent walk recorded.
+ */
+export function jobMembersTree(tree, table, jc, rootPid) {
+  if (!tree || !Array.isArray(jc?.pids) || !Array.isArray(table)) return tree;
+  const have = new Set((tree.procs ?? []).map((p) => p.pid));
+  const extra = [];
+  for (const r of table) {
+    if (!jc.pids.includes(r.pid) || have.has(r.pid) || r.pid === rootPid) continue;
+    extra.push({ pid: r.pid, creationTime: r.creationTime ?? null, image: r.name, parentPid: r.ppid });
+  }
+  return extra.length ? { ...tree, procs: [...(tree.procs ?? []), ...extra] } : tree;
 }
 
 // ---------------------------------------------------------------- acquire
@@ -1966,6 +2080,8 @@ export function formatStatus(st) {
 const MB = 1024 * 1024;
 export const STATUS_SCHEMA_VERSION = 1;
 export const REENTRY_ENV = 'AC_RESOURCE_LEASE';
+/** The box size a leased command was granted, passed down to the command (set by the CLI wrapper). */
+export const BOX_ENV = 'AC_RESOURCE_BOX';
 
 // Resources, wanted amounts, clamped to what can ever be free: a request for more
 // than the whole box (or a resource's capacity) would wait for ever.
@@ -2542,6 +2658,14 @@ export async function acquireResources(opts = {}) {
       if (pos !== lastPos || ctx.now() - lastAnnounce >= ctx.announceMs || (exclusiveWait && !exclusiveLogged)) {
         if (exclusiveWait) exclusiveLogged = true;
         lastPos = pos; lastAnnounce = ctx.now(); announced = true;
+        // Alerts ride on this tick: one machine-wide check a minute, at most one bounded cpu sample, no process spawned.
+        maybeAlerts(ctx, state, {
+          withCpu: true,
+          getLoad: () => {
+            const l = cachedLoad ?? recentLoad(ctx) ?? measureLoad(ctx);
+            return l && Number.isFinite(l.busy) ? { busy: l.busy, ageMs: Math.max(0, ctx.now() - (lastLoads.get(ctx)?.at ?? ctx.now())) } : null;
+          },
+        });
         ctx.log(`resource-queue: waiting, position ${pos + 1} of ${state.tickets.length || 1} (needs ${wantsText(req)}): ${exclusiveWait}${reasons.map((r) => r.text).join('; ')}`);
       }
       if (hintMs > 0 && !hinted && waited >= hintMs) {
@@ -2594,6 +2718,8 @@ function holderOut(ctx, l, units, stale, now) {
     units, ramMb: l.ramMb || 0, startedAt: num(l.startedAt) || null, heartbeatAt: hb || null,
     // Live capacity: declared size, what it is charged now, and what its tree measured (null: not tracked or no sample yet).
     declared: declaredOf(ctx, l), charged: charge(ctx, l),
+    // Cores the lease's job uses above its declared size (0 below it, and while the measure is warming up or stale).
+    overage: Math.round(overageOf(ctx, l) * 100) / 100,
     measured: l.measure ? { cpu: l.measure.cpu, ramMb: l.measure.ramMb, n: l.measure.n, ageMs: l.measure.ageMs, warm: l.measure.warm, fresh: l.measure.fresh, ...(l.measure.src ? { src: l.measure.src } : {}) } : null,
     expected: l.expCpu != null ? { cpu: l.expCpu, ramMb: l.expRamMb || 0 } : null,
     ageMs: Math.max(0, now - num(l.startedAt)), heartbeatAgeMs: Math.max(0, now - hb),
@@ -2630,6 +2756,7 @@ export function resourceStatus(opts = {}) {
     const held = namedHeld(state);
     const totalMb = Math.round(ctx.totalmem() / MB);
     let busyCores = null; let external = null; let loaded = null;
+    const our = ourCpu(ctx, state);
     if (opts.sample === true) {
       try {
         busyCores = Number(ctx.sampler());
@@ -2685,6 +2812,16 @@ export function resourceStatus(opts = {}) {
         passedOver: fit.policy,
       };
     });
+    // Open alerts: evaluated here at most once a minute machine-wide (a frozen or dead poller cannot report itself); never samples
+    // cpu (a fresh shared sample, or the status sample when asked for, gives the outside figure), never spawns.
+    // alerts:false (or sweep:false) only reads what is open, writes nothing.
+    let alerts;
+    if (opts.alerts !== false && opts.sweep !== false) {
+      const load = busyCores !== null ? { busy: busyCores, ageMs: 0 } : freshCpuSample(ctx, now);
+      const whyById = Object.fromEntries(queue.filter((q) => q.blockedReason).map((q) => [q.id, q.blockedReason]));
+      alerts = maybeAlerts(ctx, state, { withCpu: load !== null, getLoad: () => load, whyById });
+    }
+    alerts = (alerts ?? openAlerts(readAlertsState(ctx.dir), now)).map((a) => ({ ...a, ageMs: Math.max(0, now - a.since) }));
     const reservations = state.reservations.map((r) => ({
       id: r.id, resource: r.resource, forGroup: r.forGroup, owner: { pid: r.owner.pid, session: r.owner.session },
       ownerAlive: r.owner.pid > 0 ? ctx.isAlive(r.owner.pid) : null, createdAt: r.createdAt, expiresAt: r.endsAt,
@@ -2704,16 +2841,21 @@ export function resourceStatus(opts = {}) {
       ...base, dir: ctx.dir,
       machine: {
         cores: ctx.cores, totalRamMb: totalMb, freeRamMb: Math.round(ctx.freemem() / MB), ramReserveMb: ramReserveMb(ctx.rules, totalMb),
-        busyCores: busyCores === null ? null : Math.round(busyCores * 10) / 10, externalCores: external, loaded,
+        busyCores: busyCores === null ? null : Math.round(busyCores * 10) / 10,
+        // externalCores: busy minus what admission charges (what it counts, before the headroom). It includes our own
+        // overage. outsideCores: busy minus what our jobs use, the load that is really not ours (null: not sampled).
+        externalCores: external, loaded,
+        oursCores: Math.round(our.ours * 10) / 10, chargedCores: Math.round(our.charged * 10) / 10, overageCores: Math.round(our.overage * 10) / 10,
+        outsideCores: busyCores === null ? null : Math.round(Math.max(0, busyCores - our.ours) * 10) / 10,
         liveCapacity: liveOn(ctx),
       },
-      resources, queue, reservations, recentClears: recentClears(ctx.dir, { now }), legacyLocks, strays,
+      resources, queue, alerts, reservations, recentClears: recentClears(ctx.dir, { now }), legacyLocks, strays,
       foreign: foreignSummary(state),
     };
   } catch (err) {
     return {
       ...base, ok: false, error: String(err && err.message || err), dir: null, machine: null,
-      resources: [], queue: [], reservations: [], recentClears: [], legacyLocks: [], strays: null,
+      resources: [], queue: [], alerts: [], reservations: [], recentClears: [], legacyLocks: [], strays: null,
       foreign: { count: 0, dirs: [] },
     };
   }
@@ -2761,7 +2903,11 @@ export function formatResourceStatus(st) {
     lines.push(`  WARNING: split ledger: ${st.foreign.count} live lease${st.foreign.count === 1 ? '' : 's'} in another ledger (${st.foreign.dirs.map((d) => `${d.dir}: ${d.count}`).join('; ')}); counted toward capacity, read only. Older versions still write there.`);
   }
   lines.push(`  machine: ${m.cores} cores, RAM ${m.freeRamMb} MB free of ${m.totalRamMb} (reserve ${m.ramReserveMb} MB)`
-    + (m.busyCores === null ? '' : `, cpu busy ${m.busyCores} cores, outside load ~${m.externalCores}${m.loaded ? ', LOADED' : ''}`));
+    + (m.busyCores === null ? '' : m.oursCores > 0
+      // Our jobs run: split the busy cores so a lease's overage is not read as outside load. Admission still counts busy minus charged.
+      ? `, cpu busy ${m.busyCores} cores: ours ${m.oursCores} (charged ${m.chargedCores}${m.overageCores > 0 ? `, overage ${m.overageCores}` : ''}), outside ~${m.outsideCores}`
+        + `${m.externalCores !== null && m.externalCores !== Math.round(m.outsideCores) ? `; admission counts ~${m.externalCores} (busy minus charged)` : ''}${m.loaded ? ', LOADED' : ''}`
+      : `, cpu busy ${m.busyCores} cores, outside load ~${m.externalCores}${m.loaded ? ', LOADED' : ''}`));
   for (const r of st.resources) {
     lines.push('');
     lines.push(`${r.name}: ${r.held}/${r.capacity} held, ${r.free} free`);
@@ -2777,10 +2923,18 @@ export function formatResourceStatus(st) {
         h.stuck || h.overTime || h.idleFlag || h.hbStale
           ? `[flagged live holder: ${h.stuck?.policy === 'release' ? 'released at the next sweep (stuck), or when it exits' : `released by the sweep at ${h.ceilingMs ? `${dur(h.ceilingMs)} held` : 'no ceiling (never)'}, or when it exits`}; release by hand: ${h.releaseCommand}]` : ''].filter(Boolean).join(' ');
       const liveTxt = h.measured || (h.charged != null && h.charged !== h.declared)
-        ? `  declared ${h.declared} / charged ${h.charged}${h.measured ? ` / measured ${h.measured.cpu} cpu ${h.measured.ramMb} MB${h.measured.warm && h.measured.fresh ? '' : ' (warming up or stale: charged as declared)'}${h.measured.src ? ` [${h.measured.src}]` : ''}` : ' (expected from history)'}` : '';
+        ? `  declared ${h.declared} / charged ${h.charged}${h.measured ? ` / measured ${h.measured.cpu} cpu ${h.measured.ramMb} MB${h.measured.warm && h.measured.fresh ? '' : ' (warming up or stale: charged as declared)'}${h.measured.src ? ` [${h.measured.src}]` : ''}${h.overage > 0 ? ` OVER +${h.overage}` : ''}` : ' (expected from history)'}` : '';
       lines.push(`  ${h.kind.padEnd(8)} pid ${String(h.pid).padEnd(7)} ${h.units}u${liveTxt}  age ${dur(h.ageMs)}  heartbeat ${h.heartbeatAgeMs === null ? 'n/a' : `${dur(h.heartbeatAgeMs)} ago`}`
         + `${h.idleMs !== null ? `  idle ${dur(h.idleMs)}` : ''}  ${h.project || ''} ${h.worktree}${h.label ? `  [${h.label}]` : ''}${h.session ? `  session ${h.session.slice(0, 8)}` : ''}${flags ? `  ${flags}` : ''}`);
     }
+  }
+  if (!st.alerts?.length) {
+    lines.push('');
+    lines.push('Alerts: none open');
+  } else {
+    lines.push('');
+    lines.push(`Alerts (${st.alerts.length} open):`);
+    for (const a of st.alerts) lines.push(`  ${a.kind} ${minText(a.ageMs ?? 0)} (since ${new Date(a.since).toISOString().slice(11, 16)} UTC): ${a.summary}`);
   }
   if (st.reservations?.length) {
     lines.push('');
