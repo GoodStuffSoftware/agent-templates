@@ -126,9 +126,9 @@ function writerOf(decls) {
 }
 
 // The ac-haiku prompt that runs the API review and hands its stdout back unchanged.
-export function runnerPrompt({ briefFile, reviewFile, range, writer, risk, cwd, sid, tu, reviewModel = 'sonnet', reviewEffort = 'high', target = null }) {
+export function runnerPrompt({ briefFile, reviewFile, range, writer, risk, cwd, sid, tu, reviewModel = 'sonnet', reviewEffort = 'high', target = null, failover = null }) {
   // --session-id and --tool-use-id are the ORIGINAL spawn's: the runner writes them on its verdict row so the reviewer-quality readers join it.
-  const cmd = `node ${q(`${PLUGIN_ROOT}/scripts/api-review.mjs`)} run --brief-file ${q(briefFile)} --diff-ref ${q(range)} --model ${reviewModel} --effort ${reviewEffort}${target ? ` --target ${target}` : ''}${writer ? ` --writer ${writer}` : ''}${risk ? ` --risk ${risk}` : ''}${sid && tu ? ` --session-id ${q(sid)} --tool-use-id ${q(tu)}` : ''} --review-file ${q(reviewFile)} --cwd ${q(cwd)}`;
+  const cmd = `node ${q(`${PLUGIN_ROOT}/scripts/api-review.mjs`)} run --brief-file ${q(briefFile)} --diff-ref ${q(range)} --model ${reviewModel} --effort ${reviewEffort}${target ? ` --target ${target}` : ''}${failover && /^[a-z0-9][a-z0-9_-]{0,40}$/.test(String(failover.from)) ? ` --failover-from ${failover.from} --failover-why ${/^[a-z_]{1,24}$/.test(String(failover.why)) ? failover.why : 'capped'}` : ''}${writer ? ` --writer ${writer}` : ''}${risk ? ` --risk ${risk}` : ''}${sid && tu ? ` --session-id ${q(sid)} --tool-use-id ${q(tu)}` : ''} --review-file ${q(reviewFile)} --cwd ${q(cwd)}`;
   return [
     'TYPE: operate',
     'ROLE: other',
@@ -191,6 +191,8 @@ export async function routeReview({
       const why = String((d && d.reason) || '');
       if (/^alternation/.test(why)) return plan('plan-alternation');
       if (/^(no API key|failed closed|API runs failed)/.test(why) || !d) return plan('governor-fallback');
+      // 0.36.1: every org of the review list is exhausted: the subagent reviewer runs, and the lead is told why.
+      if (/^(both API orgs|all \d+ API targets) (are|is) exhausted/.test(why)) return { ...plan('plan-cap'), notice: `agent-companion: ${why.slice(0, 300)}. This review runs as a plan subagent reviewer.` };
       return plan('plan-cap');
     }
     const id = String(p && p.tool_use_id || '').replace(/[^\w-]/g, '') || randomUUID();
@@ -204,7 +206,7 @@ export async function routeReview({
       ...(updatedInput || input),
       subagent_type: 'agent-companion:ac-haiku',
       model: 'haiku',
-      prompt: runnerPrompt({ briefFile, reviewFile, range, writer: writerOf(decls || {}), risk, cwd: worktreeOf(brief, p && p.cwd), sid: (p && p.session_id) || sid, tu: p && p.tool_use_id, reviewModel: marker === 'opus' ? 'opus' : 'sonnet', target: d.target || tgt || null }),
+      prompt: runnerPrompt({ briefFile, reviewFile, range, writer: writerOf(decls || {}), risk, cwd: worktreeOf(brief, p && p.cwd), sid: (p && p.session_id) || sid, tu: p && p.tool_use_id, reviewModel: marker === 'opus' ? 'opus' : 'sonnet', target: d.target || tgt || null, failover: d.failover || null }),
     };
     delete out.effort;
     delete out.isolation; // a worktree for a command runner is wasted, and the runner must see the brief's own worktree path

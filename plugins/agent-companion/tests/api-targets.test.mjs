@@ -123,15 +123,16 @@ test('an ordinary 429 is retried and does not fail over', async () => {
   } finally { t.fx.cleanup(); }
 });
 
-test('explicit --target b: runs on b, and fails over only to the targets after it', async () => {
+test('explicit --target b: runs on b first, and fails over to the other targets of the review list (0.36.1)', async () => {
   const t = rig();
   try {
     const f = keyed({ [KB]: OK });
     const r = await t.run(f, { extra: ['--target', 'b'] });
     assert.equal(r.code, 0, r.out);
     assert.deepEqual(f.calls, { [KB]: 1 });
-    assert.deepEqual(resolveTargets('review', CFG_LIST, 'a').map((x) => x.name), ['a', 'b']);
-    assert.deepEqual(resolveTargets('review', CFG_LIST, 'b').map((x) => x.name), ['b']);
+    assert.deepEqual(resolveTargets('review', CFG_LIST, 'a').map((x) => x.name), ['a', PRIMARY, 'b']);
+    assert.deepEqual(resolveTargets('review', CFG_LIST, 'b').map((x) => x.name), ['b', PRIMARY, 'a']);
+    assert.deepEqual(resolveTargets('workers', CFG_LIST, 'b').map((x) => x.name), ['b'], 'workers keep the old rule: only the targets after the pin');
   } finally { t.fx.cleanup(); }
 });
 
@@ -289,7 +290,8 @@ const AK = 'ANTHROPIC_API_KEY';
 const D = (s) => Date.parse(s);
 function gfx() { const t = makeFixture(); return { t, path: join(t.dir, 'ledger', 'api-credits.json') }; }
 const book = (path, usd, target, now, cfg = GCFG) => record('review', usd, 'x', { cfg, path, apiKeySource: AK, target, now: D(now) });
-const dec = (path, target, now, cfg = GCFG) => decide('review', { cfg, env: ENV, path, target, now: D(now) });
+const GENV = { AC_KEY_A: KA, AC_KEY_B: KB }; // no primary key: a pinned member that is exhausted has no org to fail over to (0.36.1), so these tests still see "plan"
+const dec = (path, target, now, cfg = GCFG) => decide('review', { cfg, env: GENV, path, target, now: D(now) });
 
 test('groups: option unset means no groups; bad config lands in targetErrors and is not applied', () => {
   assert.deepEqual(mk({ api_targets: GT }).groups, {});
@@ -506,19 +508,19 @@ test('groups: on the SDK path credit exhaustion blocks both members, a workspace
   try {
     const r = await sdkRun(cfg, 'a', sdkFailing({ assistantError: 'billing_error', text: 'Your credit balance is too low to access the Anthropic API.' }));
     assert.equal(r.ok, false); assert.equal(r.unavailable, true);
-    assert.equal(decide('review', { cfg, env: ENV, target: 'b' }).decision, 'plan', 'credit: both members');
+    assert.equal(decide('review', { cfg, env: GENV, target: 'b' }).decision, 'plan', 'credit: both members');
   } finally { fx.cleanup(); }
   fx = makeFixture();
   try {
     await sdkRun(cfg, 'a', sdkFailing({ text: SPEND400.body.error.message }));
-    assert.equal(decide('review', { cfg, env: ENV, target: 'a' }).decision, 'plan');
-    assert.equal(decide('review', { cfg, env: ENV, target: 'b' }).decision, 'api', 'a workspace limit is a only');
+    assert.equal(decide('review', { cfg, env: GENV, target: 'a' }).decision, 'plan');
+    assert.equal(decide('review', { cfg, env: GENV, target: 'b' }).decision, 'api', 'a workspace limit is a only');
   } finally { fx.cleanup(); }
   fx = makeFixture();
   try {
     for (let i = 0; i < TRIP_AFTER; i++) await sdkRun(cfg, 'a', sdkFailing({ assistantError: 'authentication_failed', text: 'invalid x-api-key' }));
-    assert.equal(decide('review', { cfg, env: ENV, target: 'a' }).decision, 'plan');
-    assert.equal(decide('review', { cfg, env: ENV, target: 'b' }).decision, 'api', 'a bad key is a only');
+    assert.equal(decide('review', { cfg, env: GENV, target: 'a' }).decision, 'plan');
+    assert.equal(decide('review', { cfg, env: GENV, target: 'b' }).decision, 'api', 'a bad key is a only');
   } finally { fx.cleanup(); }
 });
 
