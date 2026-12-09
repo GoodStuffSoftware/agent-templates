@@ -7,6 +7,8 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 - **A small job may use the box units an aged request leaves idle, when it cannot delay that request.** Since 0.36.3, once a waiting request had been passed 6 times or had aged past 10 minutes, every job behind it waited, even with half the box idle. A job now goes ahead when its box units, RAM and cpu fit in what the request is guaranteed to have spare at its start, whichever running jobs finish first and however long they run. These passes do not count toward the 6-pass limit. `admission.shadowBackfill: false` turns them off.
 - **An aged request's cpu need is capped when judging what a job leaves it,** and the cpu that a still-starting job has promised counts as freed when that job releases, so the test no longer fails on a request that declares more cpu than the machine will ever show busy.
 - **`vitest-full` declares 8 box units, not 12.** No measured full test run used more than 8.2 cores, and a request of 12 of 16 could not start while any 5 units were held.
+- **The cpu-busy figure is steady.** Admission and `status` read a moving average of the cpu samples (half-life 10 s) instead of one 300 ms sample, so holds and `why` lines no longer flap by several cores. `cpu.busyHalfLifeS: 0` brings back raw samples.
+- **Interrupt time is no longer counted twice on Windows,** which had overstated busy cores slightly. `status` also says what "outside load" is: busy cores that held units do not explain.
 
 ## 0.36.3 — 2026-12-09
 

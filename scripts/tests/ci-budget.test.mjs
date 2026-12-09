@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  acquire, status, formatStatus, resolveBudgetConfig, budgetDir, sampleBusyCores, isPidAlive, legacyRunUnits,
+  acquire, status, formatStatus, resolveBudgetConfig, budgetDir, sampleBusyCores, smoothedBusy, isPidAlive, legacyRunUnits,
 } from '../../plugins/agent-companion/scripts/ci-budget.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -215,6 +215,81 @@ test('the sampler: busy cores over a window from two os.cpus() reads, no spawn',
   const busy = sampleBusyCores({ ms: 300, sleep: (ms) => { slept = ms; }, read: () => reads.shift() });
   assert.equal(slept, 300);
   assert.equal(busy, 1.5); // half busy + fully busy + idle
+});
+
+// ---------------------------------------------------------------- steady cpu-busy figure
+
+test('smoothing: the raw swing settles near the true load, and one spike moves the figure under half way', () => {
+  const t = tmp();
+  try {
+    let now = T0;
+    const ctx = { dir: t.dir, now: () => now, busyHalfLifeS: 10, busyStaleS: 30 };
+    const raws = [25, 31.8, 23.8, 19.8, 25, 32, 25, 19.8, 25, 31.8, 25, 23.8, 25, 19.8, 25, 32, 25, 25, 23.8, 25];
+    const out = raws.map((r) => { const v = smoothedBusy(ctx, r); now += 1000; return v; });
+    assert.equal(out[0], raws[0]); // no file yet: starts at the raw sample
+    for (const v of out.slice(8)) assert.ok(Math.abs(v - 25) <= 1.5, `ewma ${v} strays more than 1.5 from 25`);
+    // A single 32 spike over a settled 25: less than half of the 7 cores shows.
+    now += 1000;
+    const spiked = smoothedBusy(ctx, 32);
+    assert.ok(spiked - out[out.length - 1] < 3.5, `spike moved the figure ${spiked - out[out.length - 1]}`);
+    const rec = JSON.parse(readFileSync(join(t.dir, 'cpu-sample.json'), 'utf8'));
+    assert.equal(rec.v, 1); assert.equal(rec.busy, 32); assert.equal(rec.ewma, spiked);
+  } finally { t.cleanup(); }
+});
+
+test('smoothing: a stale, corrupt or missing file gives the raw sample and is rewritten; half-life 0 touches no file', () => {
+  const t = tmp();
+  try {
+    const file = join(t.dir, 'cpu-sample.json');
+    let now = T0;
+    const ctx = { dir: t.dir, now: () => now, busyHalfLifeS: 10, busyStaleS: 30 };
+    smoothedBusy(ctx, 10);
+    now += 31_000; // older than busyStaleS
+    assert.equal(smoothedBusy(ctx, 30), 30);
+    writeFileSync(file, '{not json');
+    now += 1000;
+    assert.equal(smoothedBusy(ctx, 20), 20);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).ewma, 20); // rewritten
+    rmSync(file);
+    assert.equal(smoothedBusy(ctx, 12), 12);
+    assert.ok(existsSync(file));
+    // Kill switch (0 and null): raw samples, no read, no write, not even the folder.
+    for (const off of [0, null]) {
+      const gone = join(t.dir, `never-${off}`);
+      assert.equal(smoothedBusy({ dir: gone, now: () => now, busyHalfLifeS: off }, 17), 17);
+      assert.equal(existsSync(gone), false);
+    }
+    const before = readFileSync(file, 'utf8');
+    assert.equal(smoothedBusy({ ...ctx, busyHalfLifeS: 0 }, 99), 99);
+    assert.equal(readFileSync(file, 'utf8'), before);
+  } finally { t.cleanup(); }
+});
+
+test('irq: dropped from the total on win32 (libuv sys already holds it), kept elsewhere', () => {
+  const rows = (user, sys, idle, irq) => [{ times: { user, nice: 0, sys, idle, irq } }];
+  const run = (platform, withIrq) => {
+    // 100 ticks: 40 user, 20 sys (irq inside it on win32), 40 idle; irq field is 10 ticks.
+    const reads = [rows(0, 0, 0, 0), rows(40, 20, 40, withIrq ? 10 : 0)];
+    return sampleBusyCores({ ms: 1, sleep: () => {}, read: () => reads.shift(), platform });
+  };
+  assert.equal(run('win32', true), run('win32', false)); // same figure with and without the irq field
+  assert.equal(run('win32', true), 0.6);
+  assert.notEqual(run('linux', true), run('linux', false)); // the old sum is kept off Windows
+  assert.ok(Math.abs(run('linux', true) - 60 / 110) < 1e-9);
+});
+
+test('sampleMs: status samples 1000 ms, admission 300 ms (smoothing on, spy on the window)', () => {
+  const t = tmp();
+  try {
+    const seen = [];
+    const w = world(t.dir, { sampler: undefined, rawSample: (ms) => { seen.push(ms); return 3; } });
+    w.status({ sample: true });
+    assert.deepEqual(seen, [1000]);
+    seen.length = 0;
+    w.acquire({ desired: 2, pid: 301 });
+    assert.ok(seen.length > 0 && seen.every((ms) => ms === 300), `admission windows ${seen}`);
+    assert.match(formatStatus(w.status({ sample: true, sampler: () => 3 })), /outside load: ~1 cores \(busy cores not explained by held units/);
+  } finally { t.cleanup(); }
 });
 
 test('maxFull (CI_LOCAL_MAX_PARALLEL) caps concurrent full runs, not targeted ones', () => {
