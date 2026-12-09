@@ -57,11 +57,20 @@ function listRecordFiles(root) {
 // `mtimeSlackMs` is how far past the window a file may have gone untouched and still be read (default a day). A record is written when
 // the run is created and only touched after, so a record created within the window has an mtime inside it; a short slack skips reading
 // the thousands of old records (0.36.6: the per-prompt unattended check read about 1 s of them).
-export function scheduledRuns(root, nowMs, windowMs, { mtimeSlackMs = DAY } = {}) {
+// `knownOld` (a Set of file paths) and `report` (an object) let a caller skip the stat of files it already found old: a record's mtime
+// only moves forward, so a file that was untouched for longer than the window stays out of it. This function still writes nothing: it
+// fills `report.files` (every record path listed) and `report.newlyOld` (paths found old on this call) for the caller to persist.
+export function scheduledRuns(root, nowMs, windowMs, { mtimeSlackMs = DAY, knownOld = null, report = null } = {}) {
   const runs = [];
-  for (const f of listRecordFiles(root)) {
+  const files = listRecordFiles(root);
+  if (report) { report.files = files; report.newlyOld = []; }
+  for (const f of files) {
+    if (knownOld && knownOld.has(f)) continue;
     try {
-      if (nowMs - statSync(f).mtimeMs > windowMs + mtimeSlackMs) continue; // untouched for longer than the window
+      if (nowMs - statSync(f).mtimeMs > windowMs + mtimeSlackMs) { // untouched for longer than the window
+        if (report) report.newlyOld.push(f);
+        continue;
+      }
     } catch { continue; }
     const j = readJson(f);
     if (!j || typeof j !== 'object' || typeof j.scheduledTaskId !== 'string' || !j.scheduledTaskId) continue;
