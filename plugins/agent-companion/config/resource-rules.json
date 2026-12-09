@@ -9,6 +9,12 @@
   },
   "notes": "Defaults for the machine-wide resource queue (scripts/resource-queue.mjs; spec: docs/resource-queue.md). Override per user in <claude dir>/agent-companion/config/resource-rules.json (objects merge key by key, 'rules' merges by id, 'classes' merges by id, other arrays replace) or point AC_RESOURCE_RULES at a file. M = measured, E = estimate; E values are conservative placeholders. A value of null or 0 turns a limit off.",
   "reservationIdleLapseMinutes": 20,
+  "admission": {
+    "shadowBackfill": true,
+    "shadowBackfillNote": "false turns the 0.36.2 backfill off: a later request then passes a waiting head by 0.36.1's rule (room on box and RAM, then its own cpu test), with no shadow or extra passes. Aging stays governed by headAgeMinutes.",
+    "headAgeMinutes": 10,
+    "headAgeNote": "E: a first-in-line request that has waited this long has its cpu need capped at the larger of its declared box and half the lower of the box budget and the physical cores, and nothing may go ahead of it. Tuned on a 32-core, 64 GB workstation, 2026-12; 0 or null turns it off."
+  },
   "ram": {
     "reserveMb": null,
     "reserveMinMb": 2048,

@@ -346,7 +346,8 @@ function readRows(dir) {
 /**
  * Expected usage of a job from its history: {cpu, ramMb, runs, basis} or null (unknown: declared stays).
  * The exact key first; else the class key; each needs minRuns rows, the newest histRuns are used.
- * cpu / ramMb = the pct percentile over runs of the runs' own cpuP90 / peak RAM.
+ * cpu / ramMb = the pct percentile over runs of the runs' own cpuP90 / peak RAM; durMs = the same percentile of the run times
+ * (null with fewer than minRuns timed rows). Same cached rows: no extra read on the admission path.
  */
 export function expectedFor(dir, keys, cfg = LIVE_DEFAULTS) {
   const rows = readRows(dir);
@@ -354,10 +355,32 @@ export function expectedFor(dir, keys, cfg = LIVE_DEFAULTS) {
     if (!k) continue;
     const mine = rows.filter((r) => (basis === 'exact' ? r.key : r.key2) === k).slice(-cfg.histRuns);
     if (mine.length >= cfg.minRuns) {
-      return { cpu: percentile(mine.map((r) => num(r.cpuP90)), cfg.pct), ramMb: percentile(mine.map((r) => num(r.ramMaxMb)), cfg.pct), runs: mine.length, basis };
+      const durs = mine.map((r) => num(r.durMs)).filter((d) => d > 0);
+      return {
+        cpu: percentile(mine.map((r) => num(r.cpuP90)), cfg.pct), ramMb: percentile(mine.map((r) => num(r.ramMaxMb)), cfg.pct), runs: mine.length, basis,
+        durMs: durs.length >= cfg.minRuns ? percentile(durs, cfg.pct) : null, // how long such a run takes (backfill's shadow test); null: unknown
+      };
     }
   }
   return null;
+}
+
+/**
+ * Hold limit of a run lease from its own history: max(class limit, holdMult x p90 of the durations) when the exact key has at
+ * least minRuns rows with a duration (newest histRuns used; the single longest dropped when under 10, capped at ceilingMs when given); null when the history is thin (the class limit stands).
+ * {limitMs, classMs, derived (true when history raised it), runs, p90Ms}. Uses the same cached rows as expectedFor.
+ */
+export const HOLD_MULT = 1.5;
+export function holdLimitFor(dir, ukey, classMs, cfg = LIVE_DEFAULTS, ceilingMs = 0) {
+  if (!ukey || !(classMs > 0)) return null;
+  const durs = readRows(dir).filter((r) => r.key === ukey && num(r.durMs) > 0).slice(-cfg.histRuns).map((r) => num(r.durMs));
+  if (durs.length < cfg.minRuns) return null;
+  // Nearest-rank p90 of fewer than 10 runs is the longest run, so one hung run would set the limit: drop the single longest first.
+  const basis = durs.length < 10 ? [...durs].sort((a, b) => a - b).slice(0, -1) : durs;
+  const p90Ms = percentile(basis, cfg.pct);
+  let fromHistory = Math.round(HOLD_MULT * p90Ms);
+  if (ceilingMs > 0) fromHistory = Math.min(fromHistory, ceilingMs); // never past the live-holder ceiling; the class limit still wins
+  return { limitMs: Math.max(classMs, fromHistory), classMs, derived: fromHistory > classMs, runs: durs.length, p90Ms };
 }
 
 /** Charge a request would take on the box: expected cpu rounded up, within [floor, declared]; declared when unknown. */
