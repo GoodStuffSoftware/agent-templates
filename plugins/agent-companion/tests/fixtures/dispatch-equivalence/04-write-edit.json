@@ -1,0 +1,187 @@
+{
+ "name": "Write, Edit, MultiEdit, NotebookEdit: window-check, scope-tripwire, opus-code-edit, main-checkout-guard, lesson-recall, code-store",
+ "note": "A Write in the main checkout by a subagent; an Edit; MultiEdit and NotebookEdit; the PostToolUse side (read-dedupe invalidate, code-store).",
+ "seed": {
+  ".claude/projects/proj/ac-test-eq-main.jsonl": "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"please do the thing\"},\"timestamp\":\"2026-12-09T11:00:00.000Z\",\"sessionId\":\"ac-test-eq\"}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_input_tokens\":5000}},\"timestamp\":\"2026-12-09T11:00:05.000Z\",\"sessionId\":\"ac-test-eq\"}\n",
+  "proj/.git/HEAD": "ref: refs/heads/main\n",
+  "proj/src/a.js": "export const a = 1;\n"
+ },
+ "steps": [
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Write",
+    "tool_use_id": "toolu_eq_yh2zop",
+    "tool_input": {
+     "file_path": "{{PROJ}}/src/new.js",
+     "content": "export const b = 2;\n"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Write",
+    "tool_use_id": "toolu_eq_mthbr0",
+    "tool_input": {
+     "file_path": "{{PROJ}}/src/new.js",
+     "content": "export const b = 2;\n"
+    },
+    "agent_id": "agent-eq-1",
+    "agent_type": "general-purpose"
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Edit",
+    "tool_use_id": "toolu_eq_2o4k6e",
+    "tool_input": {
+     "file_path": "{{PROJ}}/src/a.js",
+     "old_string": "a = 1",
+     "new_string": "a = 3"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Edit",
+    "tool_use_id": "toolu_eq_7gv2uv",
+    "tool_input": {
+     "file_path": "{{PROJ}}/src/a.js",
+     "old_string": "a = 1",
+     "new_string": "a = 3"
+    },
+    "agent_id": "agent-eq-1",
+    "agent_type": "general-purpose"
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "MultiEdit",
+    "tool_use_id": "toolu_eq_q79y4r",
+    "tool_input": {
+     "file_path": "{{PROJ}}/src/a.js",
+     "edits": [
+      {
+       "old_string": "a = 1",
+       "new_string": "a = 4"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "NotebookEdit",
+    "tool_use_id": "toolu_eq_mp0dgw",
+    "tool_input": {
+     "notebook_path": "{{PROJ}}/n.ipynb",
+     "new_source": "x = 1",
+     "cell_id": "c1"
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Write",
+    "tool_use_id": "toolu_eq_ohqd72",
+    "tool_input": {
+     "file_path": "{{PROJ}}/src/new.js",
+     "content": "export const b = 2;\n"
+    },
+    "tool_response": {
+     "type": "create",
+     "filePath": "{{PROJ}}/src/new.js"
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Edit",
+    "tool_use_id": "toolu_eq_xjwtny",
+    "tool_input": {
+     "file_path": "{{PROJ}}/src/a.js",
+     "old_string": "a = 1",
+     "new_string": "a = 3"
+    },
+    "tool_response": {
+     "filePath": "{{PROJ}}/src/a.js"
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "MultiEdit",
+    "tool_use_id": "toolu_eq_5noh4c",
+    "tool_input": {
+     "file_path": "{{PROJ}}/src/a.js",
+     "edits": []
+    },
+    "tool_response": {
+     "filePath": "{{PROJ}}/src/a.js"
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "NotebookEdit",
+    "tool_use_id": "toolu_eq_u5rm69",
+    "tool_input": {
+     "notebook_path": "{{PROJ}}/n.ipynb",
+     "new_source": "x = 1"
+    },
+    "tool_response": {
+     "ok": true
+    }
+   }
+  }
+ ]
+}

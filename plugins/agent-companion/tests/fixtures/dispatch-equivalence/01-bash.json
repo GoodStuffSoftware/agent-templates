@@ -1,0 +1,156 @@
+{
+ "name": "Bash: context, rewrite and deny on one call; Monitor selected by a Bash matcher; PowerShell",
+ "note": "bash-tail owns updatedInput for Bash and PowerShell; main-checkout-guard denies a commit in the main checkout; two handlers can answer one call.",
+ "seed": {
+  ".claude/projects/proj/ac-test-eq-main.jsonl": "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"please do the thing\"},\"timestamp\":\"2026-12-09T11:00:00.000Z\",\"sessionId\":\"ac-test-eq\"}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_input_tokens\":5000}},\"timestamp\":\"2026-12-09T11:00:05.000Z\",\"sessionId\":\"ac-test-eq\"}\n",
+  "proj/.git/HEAD": "ref: refs/heads/main\n"
+ },
+ "steps": [
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_use_id": "toolu_eq_38fxcw",
+    "tool_input": {
+     "command": "git status"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_use_id": "toolu_eq_1rkt93",
+    "tool_input": {
+     "command": "git commit -am m"
+    },
+    "agent_id": "agent-eq-1",
+    "agent_type": "general-purpose"
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_use_id": "toolu_eq_ze1s9p",
+    "tool_input": {
+     "command": "sleep 30 && echo done"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_use_id": "toolu_eq_bp5lqr",
+    "tool_input": {
+     "command": "cd {{PROJ}} && node --version | cat"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_use_id": "toolu_eq_j5ifpt",
+    "tool_input": {
+     "command": "npm test"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_use_id": "toolu_eq_t4zz7w",
+    "tool_input": {
+     "command": "git worktree remove --force {{PROJ}}/wt"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_use_id": "toolu_eq_bui1f4",
+    "tool_input": {
+     "command": "cat src/a.js"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Monitor",
+    "tool_use_id": "toolu_eq_w3f0qc",
+    "tool_input": {
+     "command": "tail -f app.log",
+     "description": "watch the log"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "PowerShell",
+    "tool_use_id": "toolu_eq_3b7uk4",
+    "tool_input": {
+     "command": "Get-ChildItem | Select-Object -First 3"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_use_id": "toolu_eq_6vga67",
+    "tool_input": {
+     "command": "echo hi",
+     "run_in_background": false
+    },
+    "agent_id": "agent-eq-1",
+    "agent_type": "general-purpose"
+   }
+  }
+ ]
+}

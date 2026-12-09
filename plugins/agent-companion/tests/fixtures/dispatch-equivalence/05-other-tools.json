@@ -1,0 +1,406 @@
+{
+ "name": "ScheduleWakeup, scheduled tasks, RemoteTrigger, Artifact, AskUserQuestion, spawn_task, usage, chapters, an unmatched tool",
+ "note": "One call per remaining matcher of handlers.json. subagent-context has no matcher and runs on every tool call.",
+ "seed": {
+  ".claude/projects/proj/ac-test-eq-main.jsonl": "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"please do the thing\"},\"timestamp\":\"2026-12-09T11:00:00.000Z\",\"sessionId\":\"ac-test-eq\"}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_input_tokens\":5000}},\"timestamp\":\"2026-12-09T11:00:05.000Z\",\"sessionId\":\"ac-test-eq\"}\n"
+ },
+ "steps": [
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "ScheduleWakeup",
+    "tool_use_id": "toolu_eq_mwlcx9",
+    "tool_input": {
+     "delaySeconds": 60,
+     "reason": "poll",
+     "prompt": "x"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "ScheduleWakeup",
+    "tool_use_id": "toolu_eq_y4mgua",
+    "tool_input": {
+     "delaySeconds": 60,
+     "reason": "poll",
+     "prompt": "x"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "mcp__scheduled-tasks__create_scheduled_task",
+    "tool_use_id": "toolu_eq_rp4qmg",
+    "tool_input": {
+     "taskId": "eq-task",
+     "prompt": "do a thing",
+     "cronExpression": "0 9 * * *",
+     "description": "eq"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "mcp__scheduled-tasks__update_scheduled_task",
+    "tool_use_id": "toolu_eq_tc0sf0",
+    "tool_input": {
+     "taskId": "eq-task",
+     "prompt": "do another thing"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "RemoteTrigger",
+    "tool_use_id": "toolu_eq_70r1eh",
+    "tool_input": {
+     "action": "create",
+     "body": {
+      "name": "eq",
+      "job_config": {
+       "ccr": {
+        "session_context": {
+         "model": "claude-sonnet-5-5"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Artifact",
+    "tool_use_id": "toolu_eq_bsre3f",
+    "tool_input": {
+     "id": "eq-art",
+     "title": "EQ",
+     "html": "<p>hello</p>"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "AskUserQuestion",
+    "tool_use_id": "toolu_eq_pufcki",
+    "tool_input": {
+     "questions": [
+      {
+       "question": "Pick one?",
+       "header": "Pick",
+       "options": [
+        {
+         "label": "A",
+         "description": "a"
+        },
+        {
+         "label": "B",
+         "description": "b"
+        }
+       ],
+       "multiSelect": false
+      }
+     ]
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "mcp__plug__spawn_task",
+    "tool_use_id": "toolu_eq_l76nff",
+    "tool_input": {
+     "title": "side task",
+     "prompt": "do it",
+     "tldr": "x"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "WebFetch",
+    "tool_use_id": "toolu_eq_45yxny",
+    "tool_input": {
+     "url": "https://example.invalid/",
+     "prompt": "summarise"
+    },
+    "agent_id": "agent-eq-1",
+    "agent_type": "general-purpose"
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "TodoWrite",
+    "tool_use_id": "toolu_eq_bf9nbh",
+    "tool_input": {
+     "todos": [
+      {
+       "content": "one",
+       "status": "pending",
+       "activeForm": "doing one"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Artifact",
+    "tool_use_id": "toolu_eq_s9awfi",
+    "tool_input": {
+     "id": "eq-art",
+     "title": "EQ",
+     "html": "<p>hello</p>"
+    },
+    "tool_response": {
+     "ok": true
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "ArtifactComments",
+    "tool_use_id": "toolu_eq_xg4hl7",
+    "tool_input": {
+     "id": "eq-art"
+    },
+    "tool_response": {
+     "comments": []
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "mcp__scheduled-tasks__create_scheduled_task",
+    "tool_use_id": "toolu_eq_tg3xtq",
+    "tool_input": {
+     "taskId": "eq-task",
+     "prompt": "do a thing",
+     "cronExpression": "0 9 * * *"
+    },
+    "tool_response": {
+     "ok": true
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "mcp__plug__get_usage",
+    "tool_use_id": "toolu_eq_bb4n00",
+    "tool_input": {},
+    "tool_response": {
+     "content": [
+      {
+       "type": "text",
+       "text": "{\"five_hour\":{\"utilization\":12},\"seven_day\":{\"utilization\":30}}"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "mcp__ccd_session__mark_chapter",
+    "tool_use_id": "toolu_eq_eawj0o",
+    "tool_input": {
+     "title": "Phase one",
+     "summary": "start"
+    },
+    "tool_response": {
+     "ok": true
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Bash",
+    "tool_use_id": "toolu_eq_se8qsl",
+    "tool_input": {
+     "command": "git status"
+    },
+    "tool_response": {
+     "stdout": "On branch main",
+     "stderr": "",
+     "exit_code": 0
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Bash",
+    "tool_use_id": "toolu_eq_yuof2z",
+    "tool_input": {
+     "command": "false"
+    },
+    "tool_response": {
+     "stdout": "",
+     "stderr": "failed",
+     "exit_code": 3
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Bash",
+    "tool_use_id": "toolu_eq_chud4l",
+    "tool_input": {
+     "command": "sleep 1; echo hi"
+    },
+    "tool_response": {
+     "stdout": "hi",
+     "stderr": "",
+     "interrupted": false
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "WebFetch",
+    "tool_use_id": "toolu_eq_be01wc",
+    "tool_input": {
+     "url": "https://example.invalid/"
+    },
+    "tool_response": {
+     "result": "x"
+    }
+   }
+  },
+  {
+   "event": "PostToolUseFailure",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUseFailure",
+    "tool_name": "mcp__plug__get_thing",
+    "tool_use_id": "toolu_eq_f1",
+    "tool_input": {},
+    "error": "MCP server not connected"
+   }
+  },
+  {
+   "event": "PostToolUseFailure",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUseFailure",
+    "tool_name": "Bash",
+    "tool_use_id": "toolu_eq_f2",
+    "tool_input": {
+     "command": "false"
+    },
+    "error": "Exit code 1\nboom"
+   }
+  },
+  {
+   "event": "PostToolUseFailure",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUseFailure",
+    "tool_name": "Read",
+    "tool_use_id": "toolu_eq_f3",
+    "tool_input": {
+     "file_path": "{{PROJ}}/nope"
+    },
+    "error": "File does not exist"
+   }
+  }
+ ]
+}
