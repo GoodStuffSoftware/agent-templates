@@ -6,9 +6,11 @@
 // A handler's failure is its own result and nothing else: a throw, a hang past its timeout, a process.exit, an exit code, more
 // than MAX_OUT_BYTES of output each end that handler's worker (or child) and mark that handler's result, while the others run to
 // the end. The dispatcher never throws out of runHandlers().
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync, unlinkSync, mkdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { basename, dirname, join } from 'node:path';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { selectHandlers } from './dispatch-match.mjs';
 import { mergeResults } from './dispatch-merge.mjs';
@@ -24,7 +26,97 @@ const DRAIN_WAIT_MS = 250;
 /** After terminate()/kill(), how long to wait for the exit event before giving the handler up. */
 const TERMINATE_WAIT_MS = 1000;
 
+/** After the reply is flushed, how long the dispatcher waits for worker threads that are still stopping before it ends the process by force. */
+export const FORCE_EXIT_GRACE_MS = 700;
+/** A worker runs this module first (execArgv --import): it bounds every synchronous child-process call to the row's remaining time. */
+const WORKER_SHIM = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'dispatch-worker-shim.mjs')).href;
+
 export const MODES = Object.freeze(['threads', 'processes']);
+
+// ---- worker threads still alive ---------------------------------------------------------------------------------------------------
+// process.exit() joins every worker thread, and a thread stuck in a blocking native call (spawnSync, sync I/O) never ends:
+// worker.terminate() cannot interrupt it. Measured on Windows (Node 26): process.exit() and process.reallyExit() both wait for the
+// stuck thread (30 s for a 30 s child). So the entry point asks here before it exits.
+const liveWorkers = new Set();
+export const liveWorkerCount = () => liveWorkers.size;
+/** Resolve true once every worker thread has ended, false after `ms` with some still alive. */
+export function drainWorkers(ms) {
+  if (!liveWorkers.size) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const t = setTimeout(() => { clearInterval(iv); resolve(liveWorkers.size === 0); }, ms);
+    const iv = setInterval(() => { if (!liveWorkers.size) { clearTimeout(t); clearInterval(iv); resolve(true); } }, 10);
+  });
+}
+/**
+ * End this process now without waiting for stuck worker threads. A kill is the only exit that does not join them; its exit code is
+ * the platform's kill code (1 on Windows, 128+9 elsewhere), not 0 or 2. The reply is already flushed, and Claude Code applies the
+ * fields of a valid JSON reply whatever the exit code ("Exit code output", hooks reference). Falls back to process.exit().
+ */
+export function forceExit(code) {
+  try { process.kill(process.pid, 'SIGKILL'); } catch { /* fall through */ }
+  try { process.reallyExit(code); } catch { /* fall through */ }
+  process.exit(code);
+}
+
+// ---- the in-flight marker ---------------------------------------------------------------------------------------------------------
+// A dispatcher the V8 worker abort (nodejs/node#67550) or a kill ends leaves no JS behind. So each dispatcher writes one small file
+// before it starts the handlers and removes it when it has printed its reply; the next dispatcher's post-reply step turns a marker
+// whose process is gone (or very old) into a hook-timing row `{ hook: "dispatch", outcome: "aborted" }`. `node scripts/hook-timing.mjs`
+// counts those. The state root is resolved the way context.mjs stateRootPath() does (tests/dispatch-run.test.mjs checks they agree).
+export function inflightDir(env = process.env) {
+  const root = env.AGENT_COMPANION_STATE_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion');
+  return join(root, 'telemetry', 'dispatch-inflight');
+}
+/** Write the marker; returns its path, or '' when it could not be written (fail open). */
+export function markStart({ event, group, payload, rows, mode, env = process.env, now = Date.now() }) {
+  try {
+    const dir = inflightDir(env);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `${process.pid}-${now}.json`);
+    const p = payload || {};
+    writeFileSync(file, JSON.stringify({
+      at: now, pid: process.pid, event, group: group || null, mode,
+      tool: typeof p.tool_name === 'string' ? p.tool_name : null,
+      call: typeof p.tool_use_id === 'string' && p.tool_use_id ? p.tool_use_id : null,
+      session_id: String(p.session_id ?? ''),
+      handlers: (rows || []).map((r) => r.id),
+    }));
+    return file;
+  } catch { return ''; }
+}
+export function clearStart(file) {
+  if (!file) return;
+  try { unlinkSync(file); } catch { /* already gone */ }
+}
+const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return !!e && e.code === 'EPERM'; } };
+/** A marker older than this is aborted even if its pid is alive (the pid may have been reused). The longest entry timeout is 18 s. */
+export const INFLIGHT_STALE_MS = 120000;
+/** Markers of other dispatchers that are gone, as hook-timing rows; their files are removed. `self` is this process's own marker. */
+export function sweepAborted({ self = '', env = process.env, nowMs = Date.now(), limit = 50 } = {}) {
+  const rows = [];
+  try {
+    const dir = inflightDir(env);
+    const names = readdirSync(dir).filter((n) => n.endsWith('.json'));
+    for (const n of names.slice(0, limit)) {
+      const f = join(dir, n);
+      if (f === self) continue;
+      let m = null;
+      try { m = JSON.parse(readFileSync(f, 'utf8')); } catch { /* torn write or foreign file: treat as empty */ }
+      const at = m && Number.isFinite(m.at) ? m.at : (() => { try { return statSync(f).mtimeMs; } catch { return nowMs; } })();
+      const gone = !(m && Number.isInteger(m.pid) && pidAlive(m.pid));
+      if (!gone && nowMs - at < INFLIGHT_STALE_MS) continue;
+      if (gone && nowMs - at < 2000) continue; // a marker still being written, or a process mid-exit
+      try { unlinkSync(f); } catch { continue; }
+      if (!m) continue;
+      rows.push({
+        at: new Date(nowMs).toISOString(), hook: 'dispatch', event: m.event ?? null, tool: m.tool ?? null, call: m.call ?? null,
+        session_id: String(m.session_id ?? ''), group: m.group ?? null, handlers: Array.isArray(m.handlers) ? m.handlers.length : 0,
+        via: 'dispatch', mode: m.mode ?? null, outcome: 'aborted', t0: Math.round(at), pid: m.pid,
+      });
+    }
+  } catch { /* no directory: nothing aborted */ }
+  return rows;
+}
 
 // A copy of REVIEWER_OFF_HOOKS in context.mjs (that file cannot be loaded before the reply is printed). tests/dispatch-run.test.mjs
 // fails when the two lists differ.
