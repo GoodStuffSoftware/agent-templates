@@ -22,8 +22,9 @@ export const DEFAULT_TIMEOUT_S = 15;
 export const SELF_DEADLINE_MARGIN_MS = 1000;
 /** After a worker exits, how long to wait for the last of its stdout to arrive. */
 const DRAIN_WAIT_MS = 250;
-/** After terminate()/kill(), how long to wait for the exit event before giving the handler up. */
-const TERMINATE_WAIT_MS = 1000;
+/** After terminate()/kill(), how long to wait for the exit event before giving the handler up. Kept below SELF_DEADLINE_MARGIN_MS, so a
+ * handler its own row timer stopped gives up before the dispatcher's self-deadline, which then finds nothing left to wait for. */
+export const TERMINATE_WAIT_MS = 800;
 
 /** After the reply is flushed, how long the dispatcher waits for worker threads that are still stopping before it ends the process by force. */
 export const FORCE_EXIT_GRACE_MS = 700;
@@ -224,8 +225,8 @@ function runInWorker(row, ctx) {
   };
   const stop = () => {
     if (!worker) { finish(); return; }
+    if (giveUp) return; // idempotent: a second stop (the self-deadline's abort) must not push an armed give-up later
     try { worker.terminate().catch(() => {}); } catch { /* already gone */ }
-    clearTimeout(giveUp);
     giveUp = setTimeout(finish, TERMINATE_WAIT_MS); // a worker that will not die must not hold the reply
   };
   try {
@@ -290,8 +291,8 @@ function runInProcess(row, ctx) {
     resolveIt(result());
   };
   const stop = () => {
+    if (giveUp) return; // idempotent, as in runInWorker
     try { if (child) child.kill(); } catch { /* already gone */ }
-    clearTimeout(giveUp);
     giveUp = setTimeout(finish, TERMINATE_WAIT_MS);
   };
   try {
