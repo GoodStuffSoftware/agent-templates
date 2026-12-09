@@ -1525,9 +1525,13 @@ function createLease(ctx, {
         }
         if (tree) writeTree(ctx.dir, id, tree);
         if (tree && liveOn(ctx)) {
+          // Measured cpu already comes from the job total; measured RAM must see the same processes, so the measuring
+          // tree is the recorded tree plus the job's live members (a detached child the parent walk cannot reach).
+          // The reap tree written above is unchanged: cpu.jobReap alone decides what the reaper may stop.
+          const measureTree = jobMembersTree(tree, table, jc, ctx.pid);
           let note = null;
           try { note = typeof ctx.sampleNote === 'function' ? ctx.sampleNote() : null; } catch { note = null; }
-          const u = tracker.add(tree, table, ctx.now(), rec.units + rec.heavy * ctx.heavyCost,
+          const u = tracker.add(measureTree, table, ctx.now(), rec.units + rec.heavy * ctx.heavyCost,
             { totalCpuMs: Number.isFinite(jc?.cpuMs) ? jc.cpuMs : null, note });
           if (u) writeUse(ctx.dir, id, u);
         }
@@ -1700,6 +1704,23 @@ function createLease(ctx, {
   // A pid-bound lease belongs to the bound pid: this process ending must not release it.
   const unregister = bindPid > 0 ? () => {} : register(ctx, () => lease.release());
   return lease;
+}
+
+/**
+ * The tree a lease's usage is measured over: the recorded tree plus every live process-table row whose pid is a
+ * member of the lease's Job Object (jc.pids). The wrapper (rootPid) is never added (the recorded tree has it), and a
+ * pid already in the tree is not doubled. With no pid list the recorded tree is returned as is. Pure: neither argument
+ * is changed, so the reap tree the caller writes stays exactly what the parent walk recorded.
+ */
+export function jobMembersTree(tree, table, jc, rootPid) {
+  if (!tree || !Array.isArray(jc?.pids) || !Array.isArray(table)) return tree;
+  const have = new Set((tree.procs ?? []).map((p) => p.pid));
+  const extra = [];
+  for (const r of table) {
+    if (!jc.pids.includes(r.pid) || have.has(r.pid) || r.pid === rootPid) continue;
+    extra.push({ pid: r.pid, creationTime: r.creationTime ?? null, image: r.name, parentPid: r.ppid });
+  }
+  return extra.length ? { ...tree, procs: [...(tree.procs ?? []), ...extra] } : tree;
 }
 
 // ---------------------------------------------------------------- acquire
