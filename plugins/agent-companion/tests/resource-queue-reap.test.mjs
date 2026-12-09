@@ -9,6 +9,7 @@ import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { sweepLedger } from '../scripts/ci-budget.mjs';
+import { readAlertsState } from '../scripts/lib/queue-alerts.mjs';
 import { runUnderQueue, cli, buildRequest } from '../scripts/resource-queue.mjs';
 import { treeFile, reapsFile, parseWinJson, processSnapshot } from '../scripts/lib/reaper.mjs';
 import { makeWorld } from './resource-queue-world.mjs';
@@ -288,4 +289,47 @@ test('the Windows snapshot asks for the three transfer counters; the rows come b
   assert.match(script, /WriteTransferCount/);
   assert.match(script, /OtherTransferCount/);
   assert.equal(rows[0].ioBytes, 777);
+});
+
+// ---- queue-raised reap alerts (0.36.7): through the real reap log, state read back from alerts-state.json
+
+const openAlertKeys = (w) => Object.keys(readAlertsState(w.dir).open ?? {});
+
+test('a routine release reap raises no alert', async () => {
+  const w = makeWorld();
+  try {
+    const rt = fakeProcs(baseRows());
+    const lease = await w.acq({ box: 2, label: 'run', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    lease.track();
+    lease.release();
+    assert.equal(rt.kills.length, 2, 'the reap itself ran');
+    assert.deepEqual(openAlertKeys(w), []);
+  } finally { w.done(); }
+});
+
+test('a release reap whose target failed to stop raises a reap alert', async () => {
+  const w = makeWorld();
+  try {
+    const rt = fakeProcs(baseRows());
+    rt.reapSeams.kill = () => ({ ok: false });
+    const lease = await w.acq({ box: 2, label: 'run', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    lease.track();
+    lease.release();
+    assert.deepEqual(openAlertKeys(w), [`reap:${lease.id}`]);
+    assert.match(readAlertsState(w.dir).open[`reap:${lease.id}`].summary, /failed/);
+  } finally { w.done(); }
+});
+
+test('a sweep reap of a dead holder raises a reap alert', async () => {
+  const w = makeWorld();
+  try {
+    const rt = fakeProcs(baseRows());
+    const lease = await w.acq({ box: 2, label: 'crashed', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    lease.track();
+    w.dead.add(WRAPPER);
+    rt.rows = rt.rows.filter((r) => r.pid !== WRAPPER);
+    sweepLedger({ ...w.opts, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    assert.deepEqual(openAlertKeys(w), [`reap:${lease.id}`]);
+    assert.match(readAlertsState(w.dir).open[`reap:${lease.id}`].summary, /^sweep reap/);
+  } finally { w.done(); }
 });
