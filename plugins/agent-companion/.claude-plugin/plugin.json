@@ -145,6 +145,12 @@
       "description": "Record, for every hook process this plugin starts, the hook, event, tool, tool-call id, session, the process's own CPU time and its wall time from process start to exit (Node startup included) in telemetry/hook-timing.jsonl, so the cost of one process per registered hook can be measured from normal use. Passive: never changes a hook's decision, output or exit code; any failure is silent. The file is capped at 8 MB and rotated once (about 16 MB at most). Read it with `node scripts/hook-timing.mjs`. Independent of spawn_telemetry.",
       "default": true
     },
+    "hook_dispatch_mode": {
+      "type": "string",
+      "title": "Hook dispatch mode",
+      "description": "How the hook dispatcher runs the handlers of one event. \"threads\" (default): each handler runs in its own worker thread inside one dispatcher process. \"processes\": each handler runs in its own process; it is the fallback if threads mode misbehaves. Any other value reads as \"threads\".",
+      "default": "threads"
+    },
     "memory_doctor": {
       "type": "boolean",
       "title": "Memory doctor",
