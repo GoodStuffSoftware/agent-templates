@@ -78,6 +78,25 @@ test('hold limit: a history shorter than the class limit never lowers it', () =>
   } finally { w.done(); }
 });
 
+test('hold limit: under 10 runs the single longest is dropped, and the limit never passes the live-holder ceiling', () => {
+  const w = world();
+  try {
+    const CEIL = 240 * MIN;
+    const put = (ukey, mins) => mins.forEach((m) => appendUsage(w.dir, { key: ukey, durMs: m * MIN }));
+    put('c|r|three', [10, 10, 240]); // one hung 4 h run among 3
+    const a = holdLimitFor(w.dir, 'c|r|three', 12 * MIN, LIVE_DEFAULTS, CEIL);
+    assert.equal(a.p90Ms, 10 * MIN, 'the 4 h run does not set the p90');
+    assert.equal(a.limitMs, 15 * MIN);
+    put('c|r|twelve', [10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 100, 200]); // 12 rows: nothing dropped, p90 = 11th of 12
+    const b = holdLimitFor(w.dir, 'c|r|twelve', 12 * MIN, LIVE_DEFAULTS, CEIL);
+    assert.equal(b.p90Ms, 100 * MIN);
+    assert.equal(b.limitMs, 150 * MIN);
+    put('c|r|long', Array(10).fill(200)); // 1.5 x 200 min = 5 h: capped at the 4 h ceiling
+    assert.equal(holdLimitFor(w.dir, 'c|r|long', 12 * MIN, LIVE_DEFAULTS, CEIL).limitMs, CEIL);
+    assert.equal(holdLimitFor(w.dir, 'c|r|long', 300 * MIN, LIVE_DEFAULTS, CEIL).limitMs, 300 * MIN, 'never below the class limit');
+  } finally { w.done(); }
+});
+
 test('hold limit: the session line carries the derived limit and its source', async () => {
   const w = world();
   try {

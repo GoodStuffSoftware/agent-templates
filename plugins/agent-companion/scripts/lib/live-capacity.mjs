@@ -367,16 +367,19 @@ export function expectedFor(dir, keys, cfg = LIVE_DEFAULTS) {
 
 /**
  * Hold limit of a run lease from its own history: max(class limit, holdMult x p90 of the durations) when the exact key has at
- * least minRuns rows with a duration (newest histRuns used); null when the history is thin (the class limit stands).
+ * least minRuns rows with a duration (newest histRuns used; the single longest dropped when under 10, capped at ceilingMs when given); null when the history is thin (the class limit stands).
  * {limitMs, classMs, derived (true when history raised it), runs, p90Ms}. Uses the same cached rows as expectedFor.
  */
 export const HOLD_MULT = 1.5;
-export function holdLimitFor(dir, ukey, classMs, cfg = LIVE_DEFAULTS) {
+export function holdLimitFor(dir, ukey, classMs, cfg = LIVE_DEFAULTS, ceilingMs = 0) {
   if (!ukey || !(classMs > 0)) return null;
   const durs = readRows(dir).filter((r) => r.key === ukey && num(r.durMs) > 0).slice(-cfg.histRuns).map((r) => num(r.durMs));
   if (durs.length < cfg.minRuns) return null;
-  const p90Ms = percentile(durs, cfg.pct);
-  const fromHistory = Math.round(HOLD_MULT * p90Ms);
+  // Nearest-rank p90 of fewer than 10 runs is the longest run, so one hung run would set the limit: drop the single longest first.
+  const basis = durs.length < 10 ? [...durs].sort((a, b) => a - b).slice(0, -1) : durs;
+  const p90Ms = percentile(basis, cfg.pct);
+  let fromHistory = Math.round(HOLD_MULT * p90Ms);
+  if (ceilingMs > 0) fromHistory = Math.min(fromHistory, ceilingMs); // never past the live-holder ceiling; the class limit still wins
   return { limitMs: Math.max(classMs, fromHistory), classMs, derived: fromHistory > classMs, runs: durs.length, p90Ms };
 }
 
