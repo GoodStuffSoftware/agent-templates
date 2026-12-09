@@ -20,6 +20,10 @@ import {
   PROFILE_FILE, INVALID_MARKER_FILE,
 } from './routing-profile.mjs';
 import { eligibleFeatures, isHeldOut, clampRate, holdoutChange, listOption } from './holdout.mjs';
+import { readStdinRaw, dispatchInfo, inDispatchWorker } from './hook-io.mjs';
+// The stdin/worker seam lives in hook-io.mjs (node built-ins only, so a hook can read its input without loading this file);
+// re-exported so a hook that already loads context.mjs has one import.
+export { readStdinRaw, dispatchInfo, inDispatchWorker };
 
 // The feature registry, loaded fail-open: a missing or broken scripts/lib/feature-registry.mjs must not take any
 // hook down (safety guards included); holdouts are simply off without it.
@@ -2183,7 +2187,7 @@ let _hookProcess = false;
 export function readStdin() {
   _hookProcess = true;
   try {
-    let raw = readFileSync(0, 'utf8') || '';
+    let raw = readStdinRaw() || '';
     // PowerShell prepends a UTF-8 BOM to piped stdin on Windows. Without this
     // strip, JSON.parse throws, the caller's fail-open catch swallows it, and
     // the hook silently does nothing — indistinguishable from "no issues
@@ -3464,8 +3468,16 @@ export function callerTranscriptPath(p) {
 // error ends the attempt: the hook then exits 0 with what it could send, which Claude Code
 // treats as no opinion. It never throws, so a hook's catch-all (passthrough) cannot run after it.
 // scripts/pr-wait.mjs uses the same writeSync(1) idea for its final line.
+//
+// In a hook-dispatcher worker thread (inDispatchWorker()) fd 1 is the dispatcher's own stdout, not this handler's: the text goes
+// through process.stdout (piped to the dispatcher, which merges the handlers' replies), then process.exit(0) ends this worker only.
+// Measured on Node 26: a 3 MB write followed by exit arrives whole at the parent.
 const STDOUT_STALL_MS = 5000;
 export function writeAndExit(text) {
+  if (inDispatchWorker()) {
+    try { process.stdout.write(String(text ?? '')); } catch { /* fail open: exit 0 below */ }
+    process.exit(0);
+  }
   try {
     const buf = Buffer.from(String(text ?? ''), 'utf8');
     let off = 0;
@@ -3543,9 +3555,31 @@ function isHookProcess() {
   return !!script && /\.mjs$/i.test(script) && basename(dirname(resolve(script))) === 'hooks';
 }
 
-function writeHookTiming(cpuMicros, startMs, wallMs) {
+// In a dispatcher worker the handler's output is counted as it is written (process.stdout.write is wrapped below), so its row can
+// say whether it printed anything and how much; standalone rows carry none of the dispatch fields.
+let dispatchOutChars = 0;
+if (inDispatchWorker() && isHookProcess()) {
+  const realWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk, ...rest) => {
+    try { dispatchOutChars += typeof chunk === 'string' ? chunk.length : (chunk && chunk.length) || 0; } catch { /* counting only */ }
+    return realWrite(chunk, ...rest);
+  };
+}
+
+// The payload of a worker whose code never called readStdin(): the stdin text the dispatcher handed over.
+function dispatchPayload(d) {
+  try {
+    let raw = typeof d.stdin === 'string' ? d.stdin : '';
+    if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
+    const p = raw.trim() ? JSON.parse(raw) : null;
+    return p && typeof p === 'object' && !Array.isArray(p) ? p : null;
+  } catch { return null; }
+}
+
+function writeHookTiming(cpuMicros, startMs, wallMs, exitCode) {
   if (!opt('hook_timing_telemetry', true)) return;
-  const p = hookTimingPayload || {};
+  const d = dispatchInfo();
+  const p = hookTimingPayload || (d && dispatchPayload(d)) || {};
   const sid = String(p.session_id ?? '');
   if (isFixtureSession(sid)) return; // verification and canary runs never reach the production stream
   const dir = telemetryDir();
@@ -3558,7 +3592,7 @@ function writeHookTiming(cpuMicros, startMs, wallMs) {
     v: TELEMETRY_SCHEMA,
     at: new Date(t0 + Math.round(wallMs)).toISOString(),
     hook: basename(process.argv[1]).replace(/\.mjs$/i, ''),
-    event: typeof p.hook_event_name === 'string' ? p.hook_event_name : null,
+    event: typeof p.hook_event_name === 'string' ? p.hook_event_name : (d && typeof d.event === 'string' ? d.event : null),
     tool: typeof p.tool_name === 'string' ? p.tool_name : null,
     call: typeof p.tool_use_id === 'string' && p.tool_use_id ? p.tool_use_id : null,
     session_id: sid,
@@ -3567,6 +3601,15 @@ function writeHookTiming(cpuMicros, startMs, wallMs) {
     t0,
     t1: t0 + Math.round(wallMs),
   };
+  if (d) {
+    // A handler run by the dispatcher (cpu_ms above is this thread's CPU, not the process's). The dispatcher writes the row itself
+    // for a handler that times out or crashes before it gets here.
+    if (typeof d.handlerId === 'string' && d.handlerId) row.handler = d.handlerId;
+    row.via = 'dispatch';
+    row.out = dispatchOutChars > 0;
+    row.outcome = !exitCode ? 'ok' : `exit:${exitCode}`;
+    row.chars = dispatchOutChars;
+  }
   appendFileSync(file, JSON.stringify(row) + '\n');
 }
 
@@ -3596,12 +3639,14 @@ export const REVIEWER_OFF_HOOKS = Object.freeze([
 if (isHookProcess() && isReviewerSession() && REVIEWER_OFF_HOOKS.includes(basename(process.argv[1]).replace(/.mjs$/i, ''))) process.exit(0);
 
 if (isHookProcess()) {
-  process.on('exit', () => {
+  process.on('exit', (code) => {
     try {
-      // Both clocks first: nothing below is counted in the row.
+      // Both clocks first: nothing below is counted in the row. In a dispatcher worker the CPU is the thread's own
+      // (process.cpuUsage() there is the whole dispatcher process, every handler's thread included) and the clock origin is the
+      // worker's start; a Node without threadCpuUsage falls back to the process figure.
       const wallMs = performance.now();
-      const cpu = process.cpuUsage();
-      writeHookTiming(cpu.user + cpu.system, performance.timeOrigin, wallMs);
+      const cpu = (inDispatchWorker() && typeof process.threadCpuUsage === 'function' ? process.threadCpuUsage() : null) || process.cpuUsage();
+      writeHookTiming(cpu.user + cpu.system, performance.timeOrigin, wallMs, code);
     } catch { /* fail open: a timing row is never worth a hook's exit */ }
   });
 }

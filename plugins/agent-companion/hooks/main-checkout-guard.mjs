@@ -7,11 +7,11 @@
 // Cost: stdin is read here and the call is passed on from lib/main-checkout-fast.mjs (node:fs and node:path only) when it
 // needs no check (the large majority); context.mjs and the full guard load only for a call that might be denied.
 
-import { readFileSync } from 'node:fs';
+import { readStdinRaw } from './lib/hook-io.mjs';
 import { quickPass } from './lib/main-checkout-fast.mjs';
 
 try {
-  let raw = readFileSync(0, 'utf8') || '';
+  let raw = readStdinRaw() || '';
   if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
   raw = raw.trim();
   const p = raw ? JSON.parse(raw) : {};

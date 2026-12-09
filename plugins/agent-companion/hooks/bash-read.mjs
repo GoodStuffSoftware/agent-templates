@@ -19,12 +19,12 @@
 // and tool output (*.log, *.out, tmp directories), and a file over 2 MB. Fails open: any error lets the command run.
 // Cost: a call that is not a read costs one JSON.parse and a regex; the rest of the code is loaded only for a read-shaped command.
 
-import { readFileSync } from 'node:fs';
+import { readStdinRaw } from './lib/hook-io.mjs';
 
 function pass() { process.exit(0); }
 
 let raw = '';
-try { raw = readFileSync(0, 'utf8'); } catch { pass(); }
+try { raw = readStdinRaw(); } catch { pass(); }
 if (!raw.includes('"agent_id"')) pass(); // main thread: nothing to do, and no further code loaded
 let p;
 try { p = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw); } catch { pass(); }
