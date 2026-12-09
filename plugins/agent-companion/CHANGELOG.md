@@ -2,11 +2,19 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
-## 0.36.4 — unreleased
+## 0.36.4 — 2026-12-09
 
+- **Hooks start far fewer processes.** The plugin registered 78 hooks, each starting its own Node process on every matching event. It now registers 13 (10 dispatcher entries and 3 standalone ones), so a tool call starts 2 of our Node processes instead of about 7 to 10. The dispatcher runs the same handlers in worker threads of one process and merges their replies, and a handler that throws, hangs or exits early still loses only its own output. Modelled saving: about 10 Node starts a second at the measured peak Bash rate, about 70 to 77% of our hook processes ([TOKEN-SAVINGS.md](docs/TOKEN-SAVINGS.md)); the measured figure comes after install.
+- **`hook_dispatch_mode`.** `threads` (default) runs handlers in worker threads; `processes` runs each as a hidden child process, as one process per handler did before, for diagnosing a handler without waiting for a release.
+- **Hook timing shows what each handler did.** Rows gain `via`, `handler`, `out`, `outcome` and `chars`, and each dispatcher run adds a `dispatch` row. The hook-timing report and release-watch count dispatcher rows, so handler timeouts and crashes still feed the timeout and error shares ([TELEMETRY.md](docs/TELEMETRY.md)).
+- **Worked around a Node crash in worker threads.** A top-level await in a handler could abort the process (nodejs/node#67550). Handlers avoid it, and a test fails if one brings it back.
+- **A job is charged for its child processes' cpu (Windows).** The queue puts a job and everything it starts into a Windows Job Object, so a database server or browser that a test script detaches is still counted. Before, such a job could be charged about 0.5 cores while using about 24. `cpu.jobTree: false` restores the parent walk.
+- **The queue reads processes natively (Windows).** The idle probe and process tracking use one small compiled helper instead of PowerShell: about 47 ms of cpu a snapshot against about 1.2 s. `cpu.nativeSampler: false` restores the old paths.
 - **A small job may use the box units an aged request leaves idle, when it cannot delay that request.** Since 0.36.3, once a waiting request had been passed 6 times or had aged past 10 minutes, every job behind it waited, even with half the box idle. A job now goes ahead when its box units, RAM and cpu fit in what the request is guaranteed to have spare at its start, whichever running jobs finish first and however long they run. These passes do not count toward the 6-pass limit. `admission.shadowBackfill: false` turns them off.
 - **An aged request's cpu need is capped when judging what a job leaves it,** and the cpu that a still-starting job has promised counts as freed when that job releases, so the test no longer fails on a request that declares more cpu than the machine will ever show busy.
 - **`vitest-full` declares 8 box units, not 12.** No measured full test run used more than 8.2 cores, and a request of 12 of 16 could not start while any 5 units were held.
+- **The cpu-busy figure is steady.** Admission and `status` read a moving average of the cpu samples (half-life 10 s) instead of one 300 ms sample, so holds and `why` lines no longer flap by several cores. `cpu.busyHalfLifeS: 0` brings back raw samples.
+- **Interrupt time is no longer counted twice on Windows,** which had overstated busy cores slightly. `status` also says what "outside load" is: busy cores that held units do not explain.
 - **A brief file error no longer lets a job skip the queue.** On a loaded Windows box, a virus scan or indexer holding the ledger for a moment made a job log "the ledger failed" and run unqueued. The queue now keeps the job's place and retries for up to 60 seconds (`CI_LOCAL_LEDGER_RETRY_MS`); only a ledger that stays broken, or an error that will not clear such as a full disk, runs the job without the queue.
 - **Every bypass is recorded.** Each run that skipped the queue after a ledger error adds a row to `bypass.jsonl` in the ledger folder, with the place it failed, the error code, how long it retried and the job's label and resources.
 

@@ -100,6 +100,12 @@ export const DEFAULT_ANNOUNCE_MS = 60_000;
 export const DEFAULT_STALE_MS = 90_000;
 export const DEFAULT_HEARTBEAT_MS = 20_000;
 export const DEFAULT_SAMPLE_MS = 300;
+export const STATUS_SAMPLE_MS = 1000; // `status` can afford a longer window than admission's 300 ms
+// Smoothing of the cpu-busy figure (cpu.busyHalfLifeS, cpu.busyStaleS in the rules file). Tuned on this project's 32-core
+// Windows dev box, where one 300 ms sample swung 19.8 to 31.8 busy cores around a true 25: a 10 s half-life brings that
+// within about 1.5 cores, and a file older than 30 s no longer describes the machine. Other hosts can change both.
+export const DEFAULT_BUSY_HALF_LIFE_S = 10;
+export const DEFAULT_BUSY_STALE_S = 30;
 export const DEFAULT_HEAVY_MAX_WAIT_MS = 600_000;
 export const DEFAULT_LOAD_PCT = 90; // busy share of the cores above which admission slows
 export const DEFAULT_SLICE_FILES = 6; // test files per worker in one slice of a long pass
@@ -332,6 +338,7 @@ const CTX_KEYS = [
   'heartbeatMs', 'announceMs', 'sampleMs', 'off', 'legacyDir', 'foreignDirs', 'legacyUnits', 'heavyMaxWaitMs',
   'queueMaxWaitMs', 'ledgerRetryMs', 'expressMaxWaitMs', 'reserve', 'loadPct', 'sliceFactor', 'rules', 'session', 'project', 'freemem', 'totalmem', 'delay',
   'reap', 'reapSeams', 'live', 'liveCfg', 'stuck', 'mirrorDir', 'jobCpu', 'sampleNote', 'jobReap',
+  'busyHalfLifeS', 'busyStaleS', 'rawSample',
 ];
 
 // ---------------------------------------------------------------- live capacity (scripts/lib/live-capacity.mjs)
@@ -481,12 +488,18 @@ function makeCtx(o = {}) {
   ctx.repo = o.repo ?? ((o.env ?? process.env).CI_BUDGET_REPO || repoLabel(ctx.worktree));
   ctx.env = o.env ?? process.env;
   ctx.rules ??= loadRules(ctx.env);
+  // cpu.busyHalfLifeS: 0 or null is the kill switch (raw samples, no file). Absent means the default.
+  const cpuRules = ctx.rules?.cpu ?? {};
+  if (ctx.busyHalfLifeS === undefined) ctx.busyHalfLifeS = 'busyHalfLifeS' in cpuRules ? cpuRules.busyHalfLifeS : DEFAULT_BUSY_HALF_LIFE_S;
+  if (ctx.busyStaleS === undefined) ctx.busyStaleS = 'busyStaleS' in cpuRules ? cpuRules.busyStaleS : DEFAULT_BUSY_STALE_S;
   ctx.session = o.session ?? (ctx.env.CLAUDE_CODE_SESSION_ID || '');
   ctx.project = o.project ?? projectLabel(ctx.worktree);
   ctx.freemem = o.freemem ?? freemem;
   ctx.totalmem = o.totalmem ?? totalmem;
   ctx.delay = o.delay ?? ((ms) => new Promise((r) => { setTimeout(r, ms); }));
-  ctx.sampler = o.sampler ?? (() => sampleBusyCores({ ms: ctx.sampleMs }));
+  // An injected `sampler` stays raw. The default smooths the sample (see smoothedBusy); `rawSample(ms)` is a test seam.
+  const rawSample = ctx.rawSample ?? ((ms) => sampleBusyCores({ ms }));
+  ctx.sampler = o.sampler ?? (() => smoothedBusy(ctx, rawSample(ctx.sampleMs)));
   ctx.registerExit = o.registerExit ?? true;
   ctx.timeoutMs = o.timeoutMs ?? Infinity;
   ctx.heartbeat = o.heartbeat ?? 'worker';
@@ -500,19 +513,49 @@ function makeCtx(o = {}) {
  * Busy cores over a window: sum over cores of (1 - idle share). Spawns nothing.
  * `read` and `sleep` are injectable so a test can feed fixed cpu times.
  */
-export function sampleBusyCores({ ms = DEFAULT_SAMPLE_MS, sleep = sleepMs, read = cpus } = {}) {
+export function sampleBusyCores({ ms = DEFAULT_SAMPLE_MS, sleep = sleepMs, read = cpus, platform = process.platform } = {}) {
   const a = read();
   sleep(ms);
   const b = read();
   let busy = 0;
   for (let i = 0; i < Math.min(a.length, b.length); i += 1) {
     const ta = a[i].times; const tb = b[i].times;
-    const sum = (t) => t.user + t.nice + t.sys + t.idle + t.irq;
+    // libuv's `sys` on Windows is KernelTime - IdleTime, which already contains interrupt time, so adding `irq` there
+    // counts it twice and inflates the total. Other systems report irq separately.
+    const sum = (t) => t.user + t.nice + t.sys + t.idle + (platform === 'win32' ? 0 : t.irq);
     const total = sum(tb) - sum(ta);
     const idle = tb.idle - ta.idle;
     if (total > 0) busy += Math.min(1, Math.max(0, 1 - idle / total));
   }
   return busy;
+}
+
+/**
+ * Steady cpu-busy figure: an exponentially weighted moving average of the raw samples, shared by every process through
+ * `<ledger>/cpu-sample.json` = {v:1, ts, busy, ewma}. alpha = 1 - 2^(-dt / halfLife), so a burst reaches half its size after
+ * one half-life. A missing, corrupt or stale (older than busyStaleS) file restarts the average at the raw sample.
+ * busyHalfLifeS 0 or null: returns the raw sample and touches no file. Concurrent writers: the last rename wins, which is
+ * harmless because each has folded in a fresh sample. The file is advisory; any fs error falls back to the raw sample.
+ */
+export function smoothedBusy(ctx, raw) {
+  const half = Number(ctx.busyHalfLifeS);
+  if (!ctx.busyHalfLifeS || !(half > 0) || !Number.isFinite(raw)) return raw;
+  const file = join(ctx.dir, 'cpu-sample.json');
+  const now = ctx.now();
+  let ewma = raw;
+  try {
+    const prev = JSON.parse(readFileSync(file, 'utf8'));
+    const dt = (now - prev.ts) / 1000;
+    const stale = Number(ctx.busyStaleS);
+    if (prev.v === 1 && Number.isFinite(prev.ewma) && Number.isFinite(dt) && dt >= 0 && dt <= (stale > 0 ? stale : DEFAULT_BUSY_STALE_S)) {
+      ewma = prev.ewma + (1 - 2 ** (-dt / half)) * (raw - prev.ewma);
+    }
+  } catch { /* missing or corrupt: start from the raw sample */ }
+  try {
+    mkdirSync(ctx.dir, { recursive: true });
+    writeAtomic(ctx, file, { v: 1, ts: now, busy: raw, ewma });
+  } catch { /* advisory */ }
+  return ewma;
 }
 
 /**
@@ -1842,7 +1885,7 @@ export function acquire(opts = {}) {
 
 /** Non-mutating snapshot of the ledger. `sample: false` skips the 300 ms cpu sample. */
 export function status(opts = {}) {
-  const ctx = makeCtx({ ...opts, log: opts.log ?? (() => {}) });
+  const ctx = makeCtx({ sampleMs: STATUS_SAMPLE_MS, ...opts, log: opts.log ?? (() => {}) });
   const state = readState(ctx, { reclaim: opts.sweep !== false, cheap: true }); // a status call sweeps too (cheap: no process-table call)
   const t = totals(ctx, state);
   const now = ctx.now();
@@ -1888,7 +1931,7 @@ export function formatStatus(st) {
     + (st.maxFull ? `; at most ${st.maxFull} full runs` : ''));
   lines.push(st.busyCores === null
     ? '  outside load: not sampled'
-    : `  outside load: ~${st.external} cores (cpu busy ${st.busyCores} cores, minus our held units)`);
+    : `  outside load: ~${st.external} cores (busy cores not explained by held units: services, Defender, tool calls, and leased jobs above their charge)`);
   if (st.loadThreshold !== undefined) {
     lines.push(`  load guard: ${st.reserve} cores kept idle for interactive work and hooks; admission slows above ${st.loadThreshold} busy cores`
       + (st.loaded === null ? '' : st.loaded ? ' (loaded now: new workers admitted one per lane)' : ' (not loaded now)'));
@@ -2578,7 +2621,7 @@ export function resourceStatus(opts = {}) {
   const generatedAt = Date.now();
   const base = { schema: 'resource-queue-status', schemaVersion: STATUS_SCHEMA_VERSION, ok: true, generatedAt };
   try {
-    const ctx = makeCtx({ ...opts, log: () => {}, registerExit: false });
+    const ctx = makeCtx({ sampleMs: STATUS_SAMPLE_MS, ...opts, log: () => {}, registerExit: false });
     const state = readState(ctx, { reclaim: opts.sweep !== false, cheap: true }); // sweeps expired, dead and over-ceiling entries; no process-table call, no admit lock
     // The orphan pass takes a process snapshot (slow), so only a caller that asks (the status CLI) pays for it; hooks never do.
     if (opts.reap === true && opts.sweep !== false) reapOrphanPass(ctx, 'sweep');
