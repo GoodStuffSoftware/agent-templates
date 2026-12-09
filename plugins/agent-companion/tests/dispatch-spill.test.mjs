@@ -53,7 +53,10 @@ test('applySpills: nothing spilled changes nothing; an unwritable folder says so
   writeFileSync(blocker, 'x'); // a folder cannot be created under a file
   const bad = merged([bigLines('one', 400), bigLines('two', 400)]);
   await applySpills(bad, { dir: join(blocker, 'sub') });
-  assert.match(JSON.parse(bad.stdout).hookSpecificOutput.additionalContext, /could not be saved/);
+  const badCtx = JSON.parse(bad.stdout).hookSpecificOutput.additionalContext;
+  assert.match(badCtx, /more characters did not fit and could not be saved./);
+  assert.ok(!badCtx.includes('were saved to'), 'the pointer does not claim a file');
+  assert.equal(bad.meta.spillFailed, bad.meta.spilled);
 });
 
 test('applySpills: files older than a week are removed, newer ones stay', async () => {

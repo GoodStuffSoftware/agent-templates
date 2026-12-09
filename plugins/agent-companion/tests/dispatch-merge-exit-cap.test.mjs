@@ -22,8 +22,8 @@ const parse = (r) => JSON.parse(r.stdout);
 // Exit 2 is a "Blocking error": "If your hook also printed JSON that makes a blocking decision, Claude Code uses that decision's
 // reason instead", so the fields are read there too. Exit 0 applies the JSON fields; plain stdout reaches Claude only on
 // UserPromptSubmit, UserPromptExpansion, SessionStart and PostModelSwitch.
-// (The reference adds that a hook "whose failure blocks the action" counts a non-zero exit as a failure even with JSON; none of
-// the events the dispatcher serves is one.)
+// (The reference adds that a hook "whose failure blocks the action" counts a non-zero exit as a failure even with JSON. That is a
+// per-hook setting (onFailure); no registration of this plugin sets it.)
 // `standalone` below is that reference for ONE hook, written without the dispatcher's code: what Claude Code does with the output.
 // Each case runs the handler alone and next to a second emitter, and the merged outcome must match.
 const denyJson = J(pre({ permissionDecision: 'deny', permissionDecisionReason: 'no' }));
@@ -49,12 +49,16 @@ test('exit 0, 1, 2, 3 x JSON, plain text, broken JSON, nothing: the merge reads 
         cases += 1;
         const where = `${event} exit ${exit} ${label}`;
         const want = standalone(event, exit, stdout);
-        const stderr = exit === 2 ? 'stderr says why' : '';
+        const stderr = 'stderr says why'; // every handler writes some
         const alone = mergeResults({ event, results: [res('h', stdout, { exit, stderr })] });
         const other = res('o', J({ hookSpecificOutput: { hookEventName: event, additionalContext: 'OTHER' } }));
         const both = mergeResults({ event, results: [res('h', stdout, { exit, stderr }), other] });
         assert.equal(alone.exit, exit === 2 ? 2 : 0, `${where}: dispatcher exit`);
-        assert.equal(alone.stderr, stderr, `${where}: stderr travels on exit 2 only`);
+        // The dispatcher forwards stderr on exit 2 only (the block message). On exit 1 or 3 a standalone hook's stderr would show as
+        // a "hook failed" notice in the transcript; the dispatcher drops it, which is a known difference and changes no decision.
+        assert.equal(alone.stderr, exit === 2 ? stderr : '', `${where}: stderr travels on exit 2 only`);
+        assert.equal(both.exit, exit === 2 ? 2 : 0, `${where}: merged exit`);
+        assert.equal(both.stderr, exit === 2 ? stderr : '', `${where}: merged stderr`);
         if (want.reads === 'json') {
           const hs = want.json.hookSpecificOutput || {};
           assert.equal(alone.stdout, stdout, `${where}: alone, byte for byte`);
@@ -154,6 +158,17 @@ test('cap: a first context over the cap by itself is cut at a line break, so the
   assert.ok(huge.startsWith(inline), 'a prefix of the context');
   assert.equal(huge[inline.length], '\n', 'cut at a line break');
   assert.equal(r.meta.spills[0].text, `${huge.slice(inline.length + 1)}\n\ntail`);
+});
+
+test('cap: a short first line in front of one long line still leaves the model nearly the whole cap', () => {
+  const huge = `header
+${'w'.repeat(20000)}`;
+  const r = mergeResults({ event: 'SessionStart', results: [res('a', sctx(huge)), res('b', sctx('x'))] });
+  const inline = inlineOf(ctxOf(r));
+  assert.ok(inline.length > CONTEXT_CAP - 700, `${inline.length}`);
+  assert.equal(`${inline}${r.meta.spills[0].text}`, `${huge}
+
+x`);
 });
 
 test('cap: a hard cut never splits a surrogate pair', () => {

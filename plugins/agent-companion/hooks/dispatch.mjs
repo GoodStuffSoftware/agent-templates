@@ -10,7 +10,8 @@
 // exits 0. The only non-zero exit is 2, when a handler exited 2 (today's blocking verdict for that handler).
 //
 // Before the reply is printed this file imports node built-ins, lib/hook-io.mjs and lib/dispatch-*.mjs only; lib/context.mjs
-// (3,600 lines) loads afterwards, to write the dispatcher's own hook-timing rows.
+// (3,600 lines) loads afterwards, to write the dispatcher's own hook-timing rows. The one exception: a merged context over the
+// 10,000-character cap (rare) loads it first, through lib/dispatch-spill.mjs, to find the state directory for the spill file.
 //
 // A registry row may carry `isolate: "process"`: that handler runs in a child process even in threads mode (lib/dispatch-run.mjs).
 //
@@ -74,7 +75,12 @@ async function main() {
       const wallMs = performance.now();
       const cpu = process.cpuUsage();
       const rows = timingRows({ event, group, run, payload: run.payload, started: run.started, nowMs, t0: T0, cpuMs: cpu.user + cpu.system, wallMs });
-      if (run.meta && run.meta.spilled > 0) { const d = rows.find((r) => r.hook === 'dispatch'); if (d) d.spilled = run.meta.spilled; }
+      if (run.meta && run.meta.spilled > 0) {
+        const d = rows.find((r) => r.hook === 'dispatch');
+        const lost = run.meta.spillFailed || 0;
+        if (d && run.meta.spilled - lost > 0) d.spilled = run.meta.spilled - lost;
+        if (d && lost > 0) d.spill_failed = lost;
+      }
       const { appendHookTimingRows } = await import('./lib/context.mjs');
       appendHookTimingRows(rows);
     } catch { /* fail open */ }

@@ -53,8 +53,10 @@ export const SPILL_PATH_ROOM = 400;
 /** What stands in for the spill file's path in the merged text until dispatch-spill.mjs has written the file. */
 export const spillToken = (i) => `@@AC-SPILL-${i}@@`;
 
-const spillPointer = (chars, token) =>
-  `[agent-companion] This context passed the ${CONTEXT_CAP}-character limit. ${chars} more characters were saved to ${token}; read that file for the rest.`;
+/** The sentence that names the spill file: dispatch-spill.mjs swaps the token for the path, or the whole sentence for spillLost() when no file could be written. */
+export const spillSentence = (chars, token) => `${chars} more characters were saved to ${token}`;
+export const spillLost = (chars) => `${chars} more characters did not fit and could not be saved`;
+const spillPointer = (chars, token) => `[agent-companion] Context over the ${CONTEXT_CAP}-character limit: ${spillSentence(chars, token)}.`;
 
 /** deny > defer > ask > allow (reference "PreToolUse decision control"). */
 export const DECISION_ORDER = ['deny', 'defer', 'ask', 'allow'];
@@ -148,8 +150,8 @@ function ownsUpdatedInput(result, toolName, event) {
 /**
  * Join handler strings with a blank line and hold the result to CONTEXT_CAP. Over it, whole handler strings stay in registry
  * order up to the cap minus the pointer line; the rest goes to meta.spills (dispatch-spill.mjs writes it to a file) and one
- * pointer line closes the text. Only when the FIRST string alone does not fit is it cut, at its last line break that fits,
- * so the model still sees as much as the cap allows. Under the cap the plain join comes back unchanged.
+ * pointer line closes the text. Only when the FIRST string alone does not fit is it cut, at its last line break in the second half of
+ * the room (else hard), so the model still sees nearly as much as the cap allows. Under the cap the plain join comes back unchanged.
  */
 function capJoin(pieces, field, meta) {
   const list = pieces.filter(nonEmptyStr);
@@ -172,7 +174,7 @@ function capJoin(pieces, field, meta) {
     let rest = list[i];
     if (kept.length === 0 && room > 0) {
       let cut = rest.lastIndexOf('\n', room);
-      if (cut <= 0) {
+      if (cut < room / 2) { // no line break near the end of the room: a short first line must not cost the model the rest of the cap
         cut = room;
         const c = rest.charCodeAt(cut - 1);
         if (c >= 0xd800 && c <= 0xdbff) cut -= 1; // never split a surrogate pair
