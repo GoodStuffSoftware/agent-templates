@@ -1006,7 +1006,7 @@
     "poll_guard_busy_loop": {
       "type": "string",
       "title": "Busy-loop guard (rewrite | warn | off)",
-      "description": "Default rewrite. A Bash or PowerShell polling loop with no pause in its body (`until <cmd>; do :; done`, `while true`, `while :`, `while ! <cmd>`, PowerShell `while (...) { }` and `do { } until (...)`) starts its condition command as fast as the machine allows, which loads the whole PC. The bash-tail.mjs hook adds a 2 second pause to the loop (5 seconds when it reads a background task's output file, with a note to wait for the completion notice instead). rewrite: do that; warn: only the note; off: nothing. A PowerShell loop is denied with the fixed command in the reason unless resource_gate_powershell_rewrite is on. Loops that already pause (sleep of 1 s or more, Start-Sleep, timeout /t, ping -n, read -t), `for` loops and `while read` loops are left alone. The `poll_guard` option turns this off too.",
+      "description": "Default rewrite. A Bash or PowerShell loop that polls something outside the shell (a command such as `grep`, `cat`, `ls`, `gh` or `curl`, or a file test) and never pauses starts its check as fast as the machine allows, which loads the whole PC. The bash-tail.mjs hook adds a 2 second pause at the top of the loop body (5 seconds when it reads a background task's output file, with a note to wait for the completion notice instead). rewrite: do that; warn: only the note; off: nothing. A PowerShell loop is denied with the fixed command in the reason unless resource_gate_powershell_rewrite is on. Left alone: loops that already pause or block (`sleep` in any form, Start-Sleep, `wait`, `read`, `tail -f`, `inotifywait`, `gh ... watch`, `timeout N`, `nc -l`, Wait-Job, Wait-Process, ReadLine), counter and compute loops whose condition only tests shell variables, loops whose body reads `$?`, `for` loops, `while read` loops, and text inside quotes, heredocs and PowerShell here-strings. The `poll_guard` option turns this off too.",
       "default": "rewrite"
     },
     "shared_resources_line": {
@@ -1426,7 +1426,7 @@
     "poll_guard": {
       "type": "boolean",
       "title": "Polling-wake guard",
-      "description": "Hint on ScheduleWakeup/Monitor when recent wakes are a short-interval poll producing no new work (cache-advisor guard b). Advisory only — never blocks.",
+      "description": "Hint on ScheduleWakeup/Monitor when recent wakes are a short-interval poll producing no new work (cache-advisor guard b). Advisory for ScheduleWakeup and Monitor. The busy-loop fix (poll_guard_busy_loop) is part of it: off here turns that off too.",
       "default": true
     },
     "worker_wait_advisory": {
