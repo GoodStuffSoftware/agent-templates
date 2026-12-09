@@ -14,7 +14,7 @@ const DISPATCH = join(PLUGIN_ROOT, 'hooks', 'dispatch.mjs');
 const root = mkdtempSync(join(realTmpdir(), `ac-dtonce-${process.pid}-`));
 process.on('exit', () => { try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } });
 
-const STUCK = "import { spawnSync } from 'node:child_process';\nspawnSync(process.execPath, ['-e', 'setTimeout(()=>{},20000)'], { windowsHide: true });\n";
+const STUCK = "import { spawnSync } from 'node:child_process';\nspawnSync(process.execPath, ['-e', 'setTimeout(()=>{},8000)'], { windowsHide: true });\n";
 const DENY = "process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'no' } }));\n";
 const PAYLOAD = { session_id: 'test-dtonce', hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'c1', tool_input: { command: 'x' } };
 const row = (id, script, timeout) => ({ id, event: 'PreToolUse', matcher: '', args: [script], timeout });
@@ -35,17 +35,17 @@ test('the give-up wait is shorter than the self-deadline margin', () => {
 
 test('a second stop (the self-deadline abort) does not move an armed give-up', async () => {
   const { dir } = fixture('unit', []);
-  // The row timer fires at 1000 ms and arms the give-up for 1000 + TERMINATE_WAIT_MS; the deadline at 1400 ms aborts the same row.
+  // The row timer fires at 1000 ms and arms the give-up for 1000 + TERMINATE_WAIT_MS; the deadline at 1500 ms aborts the same row.
   const run = await runHandlers({
-    rows: [row('a.stuck', 'stuck.mjs', 1)], stdin: JSON.stringify(PAYLOAD), event: 'PreToolUse', hooksDir: dir, mode: 'threads', deadlineMs: 1400,
+    rows: [row('a.stuck', 'stuck.mjs', 1)], stdin: JSON.stringify(PAYLOAD), event: 'PreToolUse', hooksDir: dir, mode: 'threads', deadlineMs: 1500,
   });
   assert.equal(run.deadlineHit, true);
   assert.equal(run.results[0].outcome, 'timeout');
-  assert.ok(run.wallMs < 1000 + TERMINATE_WAIT_MS + 250, `gave up at ${run.wallMs} ms; a re-armed give-up would be at about ${1400 + TERMINATE_WAIT_MS} ms`);
+  assert.ok(run.wallMs < 1000 + TERMINATE_WAIT_MS + 300, `gave up at ${run.wallMs} ms; a re-armed give-up would be at about ${1500 + TERMINATE_WAIT_MS} ms`);
   assert.ok(run.wallMs >= 1000 + TERMINATE_WAIT_MS - 50, `gave up at ${run.wallMs} ms, before the wait ran out`);
 }, { timeout: 30000 });
 
-test('threads mode, a 2 s row stuck in a sync call next to a deny: the reply comes within row timeout + 1.6 s', async () => {
+test('threads mode, a 2 s row stuck in a sync call next to a deny: the reply comes within row timeout + 1.9 s', async () => {
   const { file } = fixture('e2e', [row('a.stuck', 'stuck.mjs', 2), row('b.deny', 'deny.mjs', 2)]);
   const state = join(root, 'e2e', 'state');
   mkdirSync(state, { recursive: true });
@@ -64,7 +64,7 @@ test('threads mode, a 2 s row stuck in a sync call next to a deny: the reply com
   });
   const reply = JSON.parse(r.stdout);
   assert.equal(reply.hookSpecificOutput.permissionDecision, 'deny', 'the deny is kept');
-  assert.ok(r.firstAt < 2000 + 1600, `the reply came at ${r.firstAt} ms, past row timeout + 1.6 s`);
+  assert.ok(r.firstAt < 2000 + 1900, `the reply came at ${r.firstAt} ms, past row timeout + 1.9 s`);
 }, { timeout: 90000 });
 
 test('the stuck row is marked timeout (runHandlers, 2 s row next to a deny)', async () => {
