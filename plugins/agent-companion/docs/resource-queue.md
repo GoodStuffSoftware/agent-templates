@@ -223,9 +223,21 @@ Option `stuck_holder_policy`: `flag` (default) keeps the lease; `release` lets t
 
 Status: holder rows gain `progress` and `stuck`; text `STUCK (no progress Nm on cpu, io: held Nm > expected Nm; policy flag: kept)` replaces OVER TIME / IDLE?, and the session line shows ` STUCK <age>`. Signals: Windows I/O is read, write and other transfer bytes; Linux reads `/proc/<pid>/io`; macOS has no I/O counter, so cpu, spawn and probe only. Sidecar: `lease-<id>.prog`.
 
+### The native sampler (Windows)
+
+The idle probe, tree tracking and the listening-port check used to start `powershell.exe Get-CimInstance Win32_Process` (about 1.2 s of cpu a call, plus the WMI host), `netstat` and `ps -a -l`. On Windows they now read one native snapshot instead.
+
+- **The helper.** `ac-proc` is a small C# program whose source ships in `scripts/lib/win-proc.mjs`. It is compiled once with the `csc.exe` that comes with Windows (.NET Framework 4, no SDK, no `Add-Type`, no elevation) into `<state dir>/cache/ac-proc-<hash of the source>.exe`. A changed source gets a new hash and recompiles by itself; an exclusive lock file keeps several wrappers from compiling together, and the one that loses uses the old path for that call. Every compile and run is hidden.
+- **One snapshot per tick.** Each `run` wrapper keeps one `ac-proc serve` child, started after the lease is granted and before the command runs, and closed when the command ends (it also exits when the wrapper dies). The tick takes one `NtQuerySystemInformation` snapshot and both the probe and `lease.track()` read it, so a tick costs one snapshot, not two. When a lease has both, the probe rides on the tracking tick. A snapshot older than 5 s is never read as new. Listening ports come from the same helper (`GetExtendedTcpTable`).
+- **Cost.** Measured on a 32-core workstation with about 1,200 processes: about 47 ms of helper cpu per snapshot, against about 1.2 s for PowerShell. Per lease-hour that is about 120 snapshots at 47 ms (under 6 s) against about 264 at 1.2 s (about 320 s).
+- **Same data.** Rows carry pid, parent, name, command line, cpu time, creation time, working set and I/O bytes. A process the helper cannot open (protected or SYSTEM) has an empty command line, the same as CIM read without elevation. `msysLinks` (`ps -a -l`) still runs, only when the tree holds an msys process.
+- **Fallback.** No csc, a failed compile, a blocked or crashing helper, or a request that times out puts that call back on the PowerShell, `netstat` and `ps` paths unchanged. A failed compile is remembered for the life of the process, and a helper that fails three times in a row is dropped, so nothing retries on every tick. Other systems always use their own paths.
+- **Kill switch.** `"cpu": {"nativeSampler": false}` in the rules file (your own file under `<claude dir>/agent-companion/config/`, or `AC_RESOURCE_RULES`) restores the old paths everywhere and never compiles or starts the helper. `node plugins/agent-companion/scripts/lib/win-proc.mjs --selftest` compiles or reuses the helper, compares it with the PowerShell path and prints both costs; it changes nothing.
+- **Why no shared snapshot file.** Wrappers do not share a snapshot through a file: a native snapshot costs about 50 ms, a shared cache would save a few milliseconds per lease and add staleness and locking.
+
 ### Reaping a lease's children
 
-The wrapper of a `run` lease records its process tree (pid + creation time) in `lease-<id>.tree` (a timer, first tick at about 3 s, then every 25 s; one process snapshot per tick, about 1.2 s on Windows, always outside the ledger lock). Bound leases, non-run leases and ci-local record nothing; a class can opt out with `reapTree: false`.
+The wrapper of a `run` lease records its process tree (pid + creation time) in `lease-<id>.tree` (a timer, first tick at about 3 s, then every 25 s; one process snapshot per tick, outside the ledger lock; see "The native sampler" for the cost on Windows). Bound leases, non-run leases and ci-local record nothing; a class can opt out with `reapTree: false`.
 
 **When it stops processes:** at release (`why: release`: the recorded tree plus live descendants of the wrapper); in the sweep (`sweep`, `status`, a heartbeat sweep that reclaimed a dead lease) for trees whose lease is gone and whose wrapper is no longer running (`why: sweep`); and in each tick's orphan pass (`why: orphan`). A lease hand-released with `release <id>` while its wrapper runs is not an orphan. Hooks never snapshot.
 
