@@ -834,6 +834,19 @@ test('under a queue lease (AC_RESOURCE_LEASE names a live lease) a run reuses it
   } finally { cleanup(); }
 });
 
+test('under a lease with no box units (named resources only) a run still takes its own box lease', () => {
+  const { dir, cleanup } = tmp();
+  try {
+    const outer = writeLease(dir, { units: 0, kind: 'run' });
+    const w = world(dir, { env: { CI_LOCAL_LOCK_DIR: process.env.CI_LOCAL_LOCK_DIR, AC_RESOURCE_LEASE: outer } });
+    const lease = w.acquire({ desired: 3 });
+    assert.notEqual(lease.off, true);
+    assert.equal(lease.units, 3);
+    assert.equal(files(dir, /^lease-.*\.json$/).length, 2);
+    lease.release();
+  } finally { cleanup(); }
+});
+
 test('an AC_RESOURCE_LEASE that names no live lease here (stale, another ledger) is ignored: the run leases as before', () => {
   const { dir, cleanup } = tmp();
   try {

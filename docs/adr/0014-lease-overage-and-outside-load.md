@@ -19,7 +19,7 @@ A lease is charged at most its declared box. A whole-directory `node --test` dec
 
 ## Decision
 
-Option B for 0.36.7. Admission is unchanged. Status shows each lease's overage (what its job uses above its declared box) and, per machine, ours, overage and the true outside load next to the figure admission counts. Alerts use the true figure, so our own overrun does not raise an outside-load alert.
+Option B for 0.36.7. Admission is unchanged by the overage work. Status shows each lease's overage (what its job uses above its declared box) and, per machine, ours, overage and the true outside load next to the figure admission counts. Alerts use the true figure, so our own overrun does not raise an outside-load alert.
 
 The cause is removed separately: leased jobs get `AC_RESOURCE_BOX`, and the gate and ci-local cap `node --test` concurrency to it.
 

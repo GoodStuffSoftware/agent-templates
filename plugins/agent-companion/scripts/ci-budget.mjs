@@ -783,8 +783,13 @@ export function ourCpu(ctx, state) {
   for (const l of state.leases) {
     if (declaredOf(ctx, l) <= 0) continue; // a named-resource lease does not use the box
     charged += charge(ctx, l);
-    const outer = l.parent && l.parent !== l.id ? byId.get(l.parent) : null;
-    if (outer && trustedMeasure(outer)) continue; // inside a measured job: counted there
+    let inside = false; // inside a measured job somewhere up the parent chain (depth-capped: a cycle cannot loop)
+    for (let up = l.parent, n = 0; up && n < 4 && !inside; n += 1) {
+      const outer = up !== l.id ? byId.get(up) : null;
+      if (!outer) break;
+      inside = trustedMeasure(outer); up = outer.parent;
+    }
+    if (inside) continue; // counted in that job's measure
     ours += inJob(ctx, l); overage += overageOf(ctx, l);
   }
   return { ours, charged, overage };
@@ -1984,7 +1989,8 @@ function acquireExpress(ctx, opts) {
  *
  * Returns a lease: {id, kind, units, heavy, workers, charge, waitedMs,
  * beat(), resize(spec, {wait, resample}), release()}. With CI_LOCAL_LOCK=0 (or off: true) it
- * returns a no-op lease granting `desired` and touches no files.
+ * returns a no-op lease granting `desired` and touches no files. So does a run under a live queue lease that holds
+ * box units (AC_RESOURCE_LEASE in env, found in this ledger): the workers are capped at that lease's box.
  */
 export function acquire(opts = {}) {
   const ctx = makeCtx(opts);
@@ -1994,11 +2000,12 @@ export function acquire(opts = {}) {
   // Already running under a queue lease (resource-queue run sets AC_RESOURCE_LEASE on its child): that lease holds the
   // box, so a second one here would charge it twice. Reuse it: no ledger entry, workers capped at its box. A lease id
   // that is not in this ledger (a stale variable, another ledger) is ignored and the run leases as before.
-  if (ctx.parentLease && opts.reuseOuter !== false) {
+  // A lease with no box units (named resources only) holds no box: the run leases its own as before.
+  if (ctx.parentLease) {
     const outer = inspectLease(ctx.parentLease, opts);
-    if (outer) {
-      ctx.log(`ci-budget: running under queue lease ${outer.id}${outer.box > 0 ? ` (box ${outer.box})` : ''}; using it instead of taking a second one.`);
-      return noopLease(ctx, asked, kind, outer.box > 0 ? outer.box : Infinity);
+    if (outer && outer.box > 0) {
+      ctx.log(`ci-budget: running under queue lease ${outer.id} (box ${outer.box}); using it instead of taking a second one.`);
+      return noopLease(ctx, asked, kind, outer.box);
     }
   }
   try {

@@ -707,6 +707,10 @@ test('ours: a lease nested in a measured lease is counted once (its processes ar
   assert.deepEqual(nested, { ours: 7, charged: 14, overage: 1 }, 'the nested lease adds nothing to ours or the overage; admission still charges both');
   const unmeasured = ourCpu(ctx, { legacy: [], leases: [lease('a'.repeat(12), 6), lease('b'.repeat(12), 8, { parent: 'a'.repeat(12) })] });
   assert.deepEqual(unmeasured, { ours: 14, charged: 14, overage: 0 }, 'the parent has only its charge, so the nested lease still counts');
+  const chain = ourCpu(ctx, { legacy: [], leases: [lease('a'.repeat(12), 6, { measure: measured }), lease('b'.repeat(12), 2, { parent: 'a'.repeat(12) }), lease('c'.repeat(12), 2, { parent: 'b'.repeat(12) })] });
+  assert.equal(chain.ours, 7, 'a lease two levels down is inside the measured job too');
+  const cycle = ourCpu(ctx, { legacy: [], leases: [lease('a'.repeat(12), 2, { parent: 'b'.repeat(12) }), lease('b'.repeat(12), 2, { parent: 'a'.repeat(12) })] });
+  assert.equal(cycle.ours, 4, 'a parent cycle with no measure terminates and counts both');
   const gone = ourCpu(ctx, { legacy: [], leases: [lease('b'.repeat(12), 8, { parent: 'c'.repeat(12) })] });
   assert.equal(gone.ours, 8, 'a parent that is no longer held leaves the lease counted');
 });
