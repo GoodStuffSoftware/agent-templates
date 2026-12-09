@@ -68,7 +68,7 @@
 //   (90 s). Stale entries are removed by whoever notices.
 
 import {
-  mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, unlinkSync, statSync, existsSync,
+  mkdirSync, writeFileSync, appendFileSync, readFileSync, readdirSync, renameSync, unlinkSync, statSync, existsSync,
 } from 'node:fs';
 import {
   BOX, ruleOf, limitsFor, loadRules, capacityOf, claudeHome, ramReserveMb, liveVerdict, liveCeilingMs, appendClear, recentClears, appendGrant, readGrants, summarizeGrants, scanStrays, NAME_RE, processTable, nativeSamplerOn,
@@ -100,10 +100,19 @@ export const DEFAULT_ANNOUNCE_MS = 60_000;
 export const DEFAULT_STALE_MS = 90_000;
 export const DEFAULT_HEARTBEAT_MS = 20_000;
 export const DEFAULT_SAMPLE_MS = 300;
+export const STATUS_SAMPLE_MS = 1000; // `status` can afford a longer window than admission's 300 ms
+// Smoothing of the cpu-busy figure (cpu.busyHalfLifeS, cpu.busyStaleS in the rules file). Tuned on this project's 32-core
+// Windows dev box, where one 300 ms sample swung 19.8 to 31.8 busy cores around a true 25: a 10 s half-life brings that
+// within about 1.5 cores, and a file older than 30 s no longer describes the machine. Other hosts can change both.
+export const DEFAULT_BUSY_HALF_LIFE_S = 10;
+export const DEFAULT_BUSY_STALE_S = 30;
 export const DEFAULT_HEAVY_MAX_WAIT_MS = 600_000;
 export const DEFAULT_LOAD_PCT = 90; // busy share of the cores above which admission slows
 export const DEFAULT_SLICE_FILES = 6; // test files per worker in one slice of a long pass
 export const DEFAULT_QUEUE_MAX_WAIT_MS = 30 * 60_000; // a full run's queue wait
+// How long a ledger that errors with a transient code is retried before the queue fails open. 60 s is a chosen default,
+// long enough for an antivirus scan or indexer pass over the ledger folder to finish; CI_LOCAL_LEDGER_RETRY_MS changes it.
+export const DEFAULT_LEDGER_RETRY_MS = 60_000;
 export const DEFAULT_EXPRESS_MAX_WAIT_MS = 5 * 60_000; // a targeted run's wait
 const LEGACY_MAX_AGE_MS = 45 * 60 * 1000; // the old mutex's own age cap
 // A live holder's lock is never stolen inside this window. The slowest thing done under the lock is the
@@ -119,7 +128,24 @@ export const BACKFILL_MAX_PASSES = 6;
 // The tombstone of a cleared lease outlives 300 s for as long as the old holder's pid lives (see readState).
 const TOMBSTONE_MAX_AGE_MS = 7 * 24 * 3600_000;
 const DEBRIS_MAX_AGE_MS = 600_000; // *.tmp-* / *.stale-* left by a crash between write and rename
+// Transient on Windows: an antivirus scanner, the search indexer or a reader without share-delete holds the file or folder
+// for a moment, and open, rename and unlink fail with one of these (graceful-fs retries rename for the same three).
+// Anything else (ENOSPC, EROFS, ENOENT of the ledger root, a bug) will not clear by waiting.
 const ADMIT_RETRY_CODES = ['EPERM', 'EBUSY', 'EACCES'];
+const isTransientFsError = (err) => ADMIT_RETRY_CODES.includes(err?.code);
+
+// Run a sync ledger step; on a transient error retry with backoff (50 ms doubling to 2 s) until `ctx.ledgerRetryMs` has
+// passed, then rethrow with `retriedMs` set. A non-transient error is rethrown at once (retriedMs 0).
+function retryLedgerStep(ctx, fn) {
+  const start = ctx.now();
+  for (let attempt = 0; ; attempt += 1) {
+    try { return fn(); } catch (err) {
+      const elapsed = ctx.now() - start;
+      if (!isTransientFsError(err) || elapsed >= ctx.ledgerRetryMs) { err.retriedMs = isTransientFsError(err) ? elapsed : 0; throw err; }
+      ctx.sleep(Math.max(1, Math.min(50 * 2 ** attempt, 2000, ctx.ledgerRetryMs - elapsed)));
+    }
+  }
+}
 export const MAX_RESERVATION_MS = 4 * 3600_000; // a reservation never lasts longer than this
 export const MAX_PAUSE_MS = 4 * 3600_000; // nor does a hold on one's own queued entries
 
@@ -294,12 +320,13 @@ export function resolveBudgetConfig(env = process.env, { cores = availableParall
   const staleMs = posInt(env, 'CI_LOCAL_BUDGET_STALE_MS', DEFAULT_STALE_MS, warnings);
   const heavyMaxWaitMs = posInt(env, 'CI_LOCAL_HEAVY_MAX_WAIT_MS', DEFAULT_HEAVY_MAX_WAIT_MS, warnings);
   const queueMaxWaitMs = posInt(env, 'CI_LOCAL_QUEUE_MAX_WAIT_MS', DEFAULT_QUEUE_MAX_WAIT_MS, warnings);
+  const ledgerRetryMs = posInt(env, 'CI_LOCAL_LEDGER_RETRY_MS', DEFAULT_LEDGER_RETRY_MS, warnings, { min: 0 });
   const expressMaxWaitMs = posInt(env, 'CI_LOCAL_EXPRESS_MAX_WAIT_MS', DEFAULT_EXPRESS_MAX_WAIT_MS, warnings);
   const reserve = Math.min(posInt(env, 'CI_LOCAL_RESERVE', defaultReserve(cores), warnings, { min: 0 }), Math.max(0, cores - 1));
   const loadPct = Math.min(100, posInt(env, 'CI_LOCAL_LOAD_PCT', DEFAULT_LOAD_PCT, warnings));
   const sliceFactor = posInt(env, 'CI_LOCAL_SLICE', DEFAULT_SLICE_FILES, warnings, { min: 0 });
   return {
-    off, cores, budget, heavyCost, heavyMax, express, maxFull, pollMs, staleMs, heavyMaxWaitMs, queueMaxWaitMs, expressMaxWaitMs,
+    off, cores, budget, heavyCost, heavyMax, express, maxFull, pollMs, staleMs, heavyMaxWaitMs, queueMaxWaitMs, ledgerRetryMs, expressMaxWaitMs,
     reserve, loadPct, sliceFactor,
     heartbeatMs: DEFAULT_HEARTBEAT_MS, announceMs: DEFAULT_ANNOUNCE_MS, sampleMs: DEFAULT_SAMPLE_MS,
     dir: budgetDir(env), warnings,
@@ -309,8 +336,9 @@ export function resolveBudgetConfig(env = process.env, { cores = availableParall
 const CTX_KEYS = [
   'dir', 'budget', 'heavyCost', 'heavyMax', 'express', 'maxFull', 'pollMs', 'staleMs',
   'heartbeatMs', 'announceMs', 'sampleMs', 'off', 'legacyDir', 'foreignDirs', 'legacyUnits', 'heavyMaxWaitMs',
-  'queueMaxWaitMs', 'expressMaxWaitMs', 'reserve', 'loadPct', 'sliceFactor', 'rules', 'session', 'project', 'freemem', 'totalmem', 'delay',
+  'queueMaxWaitMs', 'ledgerRetryMs', 'expressMaxWaitMs', 'reserve', 'loadPct', 'sliceFactor', 'rules', 'session', 'project', 'freemem', 'totalmem', 'delay',
   'reap', 'reapSeams', 'live', 'liveCfg', 'stuck', 'mirrorDir', 'jobCpu', 'sampleNote', 'jobReap',
+  'busyHalfLifeS', 'busyStaleS', 'rawSample',
 ];
 
 // ---------------------------------------------------------------- live capacity (scripts/lib/live-capacity.mjs)
@@ -460,12 +488,18 @@ function makeCtx(o = {}) {
   ctx.repo = o.repo ?? ((o.env ?? process.env).CI_BUDGET_REPO || repoLabel(ctx.worktree));
   ctx.env = o.env ?? process.env;
   ctx.rules ??= loadRules(ctx.env);
+  // cpu.busyHalfLifeS: 0 or null is the kill switch (raw samples, no file). Absent means the default.
+  const cpuRules = ctx.rules?.cpu ?? {};
+  if (ctx.busyHalfLifeS === undefined) ctx.busyHalfLifeS = 'busyHalfLifeS' in cpuRules ? cpuRules.busyHalfLifeS : DEFAULT_BUSY_HALF_LIFE_S;
+  if (ctx.busyStaleS === undefined) ctx.busyStaleS = 'busyStaleS' in cpuRules ? cpuRules.busyStaleS : DEFAULT_BUSY_STALE_S;
   ctx.session = o.session ?? (ctx.env.CLAUDE_CODE_SESSION_ID || '');
   ctx.project = o.project ?? projectLabel(ctx.worktree);
   ctx.freemem = o.freemem ?? freemem;
   ctx.totalmem = o.totalmem ?? totalmem;
   ctx.delay = o.delay ?? ((ms) => new Promise((r) => { setTimeout(r, ms); }));
-  ctx.sampler = o.sampler ?? (() => sampleBusyCores({ ms: ctx.sampleMs }));
+  // An injected `sampler` stays raw. The default smooths the sample (see smoothedBusy); `rawSample(ms)` is a test seam.
+  const rawSample = ctx.rawSample ?? ((ms) => sampleBusyCores({ ms }));
+  ctx.sampler = o.sampler ?? (() => smoothedBusy(ctx, rawSample(ctx.sampleMs)));
   ctx.registerExit = o.registerExit ?? true;
   ctx.timeoutMs = o.timeoutMs ?? Infinity;
   ctx.heartbeat = o.heartbeat ?? 'worker';
@@ -479,19 +513,49 @@ function makeCtx(o = {}) {
  * Busy cores over a window: sum over cores of (1 - idle share). Spawns nothing.
  * `read` and `sleep` are injectable so a test can feed fixed cpu times.
  */
-export function sampleBusyCores({ ms = DEFAULT_SAMPLE_MS, sleep = sleepMs, read = cpus } = {}) {
+export function sampleBusyCores({ ms = DEFAULT_SAMPLE_MS, sleep = sleepMs, read = cpus, platform = process.platform } = {}) {
   const a = read();
   sleep(ms);
   const b = read();
   let busy = 0;
   for (let i = 0; i < Math.min(a.length, b.length); i += 1) {
     const ta = a[i].times; const tb = b[i].times;
-    const sum = (t) => t.user + t.nice + t.sys + t.idle + t.irq;
+    // libuv's `sys` on Windows is KernelTime - IdleTime, which already contains interrupt time, so adding `irq` there
+    // counts it twice and inflates the total. Other systems report irq separately.
+    const sum = (t) => t.user + t.nice + t.sys + t.idle + (platform === 'win32' ? 0 : t.irq);
     const total = sum(tb) - sum(ta);
     const idle = tb.idle - ta.idle;
     if (total > 0) busy += Math.min(1, Math.max(0, 1 - idle / total));
   }
   return busy;
+}
+
+/**
+ * Steady cpu-busy figure: an exponentially weighted moving average of the raw samples, shared by every process through
+ * `<ledger>/cpu-sample.json` = {v:1, ts, busy, ewma}. alpha = 1 - 2^(-dt / halfLife), so a burst reaches half its size after
+ * one half-life. A missing, corrupt or stale (older than busyStaleS) file restarts the average at the raw sample.
+ * busyHalfLifeS 0 or null: returns the raw sample and touches no file. Concurrent writers: the last rename wins, which is
+ * harmless because each has folded in a fresh sample. The file is advisory; any fs error falls back to the raw sample.
+ */
+export function smoothedBusy(ctx, raw) {
+  const half = Number(ctx.busyHalfLifeS);
+  if (!ctx.busyHalfLifeS || !(half > 0) || !Number.isFinite(raw)) return raw;
+  const file = join(ctx.dir, 'cpu-sample.json');
+  const now = ctx.now();
+  let ewma = raw;
+  try {
+    const prev = JSON.parse(readFileSync(file, 'utf8'));
+    const dt = (now - prev.ts) / 1000;
+    const stale = Number(ctx.busyStaleS);
+    if (prev.v === 1 && Number.isFinite(prev.ewma) && Number.isFinite(dt) && dt >= 0 && dt <= (stale > 0 ? stale : DEFAULT_BUSY_STALE_S)) {
+      ewma = prev.ewma + (1 - 2 ** (-dt / half)) * (raw - prev.ewma);
+    }
+  } catch { /* missing or corrupt: start from the raw sample */ }
+  try {
+    mkdirSync(ctx.dir, { recursive: true });
+    writeAtomic(ctx, file, { v: 1, ts: now, busy: raw, ewma });
+  } catch { /* advisory */ }
+  return ewma;
 }
 
 /**
@@ -558,7 +622,7 @@ function writeAtomic(ctx, file, obj) {
   writeFileSync(tmp, JSON.stringify(obj));
   for (let attempt = 0; ; attempt += 1) {
     try { renameSync(tmp, file); return; } catch (err) {
-      if (attempt >= 8 || !['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) { tryUnlink(tmp); throw err; }
+      if (attempt >= 8 || !isTransientFsError(err)) { tryUnlink(tmp); throw err; }
       ctx.sleep(10 + attempt * 10); // Windows: a reader holds the target for a moment
     }
   }
@@ -1375,9 +1439,14 @@ function createLease(ctx, {
       try { writeFileSync(file, JSON.stringify({ ...rec, heartbeatAt: ctx.now() }), { flag: 'wx' }); } catch { /* raced */ }
     }
   };
-  heartbeat = bindPid > 0
-    ? { stop: () => Promise.resolve(), stopSync() {}, setRecord() {} }
-    : startHeartbeat(ctx, { leaseFile: file, hbFile, clearedFile, rec: { ...rec }, beat, onCleared });
+  try {
+    heartbeat = bindPid > 0
+      ? { stop: () => Promise.resolve(), stopSync() {}, setRecord() {} }
+      : startHeartbeat(ctx, { leaseFile: file, hbFile, clearedFile, rec: { ...rec }, beat, onCleared });
+  } catch (err) { // no half-made lease: the caller never sees this one, so it must not stay in the ledger (a retry would grant twice)
+    tryUnlink(file); tryUnlink(hbFile); mirrorLease(ctx, id, null); tryUnlink(actFile);
+    throw err;
+  }
 
   const lease = {
     id, kind, dir: ctx.dir, waitedMs, file, clearedFile, actFile,
@@ -1816,7 +1885,7 @@ export function acquire(opts = {}) {
 
 /** Non-mutating snapshot of the ledger. `sample: false` skips the 300 ms cpu sample. */
 export function status(opts = {}) {
-  const ctx = makeCtx({ ...opts, log: opts.log ?? (() => {}) });
+  const ctx = makeCtx({ sampleMs: STATUS_SAMPLE_MS, ...opts, log: opts.log ?? (() => {}) });
   const state = readState(ctx, { reclaim: opts.sweep !== false, cheap: true }); // a status call sweeps too (cheap: no process-table call)
   const t = totals(ctx, state);
   const now = ctx.now();
@@ -1862,7 +1931,7 @@ export function formatStatus(st) {
     + (st.maxFull ? `; at most ${st.maxFull} full runs` : ''));
   lines.push(st.busyCores === null
     ? '  outside load: not sampled'
-    : `  outside load: ~${st.external} cores (cpu busy ${st.busyCores} cores, minus our held units)`);
+    : `  outside load: ~${st.external} cores (busy cores not explained by held units: services, Defender, tool calls, and leased jobs above their charge)`);
   if (st.loadThreshold !== undefined) {
     lines.push(`  load guard: ${st.reserve} cores kept idle for interactive work and hooks; admission slows above ${st.loadThreshold} busy cores`
       + (st.loaded === null ? '' : st.loaded ? ' (loaded now: new workers admitted one per lane)' : ' (not loaded now)'));
@@ -2291,11 +2360,25 @@ export async function acquireResources(opts = {}) {
   const req = normalizeRequest(ctx, opts);
   for (const w of req.warnings) ctx.log(w);
   if (ctx.off) return noopRunLease(req);
-  try {
-    mkdirSync(ctx.dir, { recursive: true });
-  } catch (err) {
-    ctx.log(`resource-queue: the ledger directory ${ctx.dir} is unusable (${err.code || err.message}); running without the queue.`);
+  // Every fail-open is recorded: one best-effort row in bypass.jsonl (stderr only if that append fails too) and a log line
+  // that says how long the ledger was retried.
+  const failOpen = (site, err, retriedMs) => {
+    const code = err.code || err.message;
+    const row = {
+      at: ctx.now(), site, code, retried_ms: Math.round(retriedMs), label: String(opts.label ?? ''),
+      resources: { ...(req.box > 0 ? { [BOX]: req.box } : {}), ...req.named },
+      ...(ctx.project ? { project: ctx.project } : {}), ...(ctx.repo ? { repo: ctx.repo } : {}), ...(ctx.worktree ? { worktree: ctx.worktree } : {}),
+    };
+    try { appendFileSync(join(ctx.dir, 'bypass.jsonl'), `${JSON.stringify(row)}\n`); } catch (e) {
+      console.error(`resource-queue: could not record the bypass in ${join(ctx.dir, 'bypass.jsonl')} (${e.code || e.message}): ${JSON.stringify(row)}`);
+    }
+    ctx.log(`resource-queue: ${site === 'mkdir' ? `the ledger directory ${ctx.dir} is unusable` : `the ledger failed at ${site}`} (${code}) after retrying ${(retriedMs / 1000).toFixed(1)} s; running without the queue.`);
     return noopRunLease(req);
+  };
+  try {
+    retryLedgerStep(ctx, () => mkdirSync(ctx.dir, { recursive: true }));
+  } catch (err) {
+    return failOpen('mkdir', err, err.retriedMs ?? 0);
   }
   const label = String(opts.label ?? '');
   const begin = ctx.now();
@@ -2325,6 +2408,12 @@ export async function acquireResources(opts = {}) {
     if (dt > 0) for (const r of prevBlockers) waitedBy[r] = (waitedBy[r] ?? 0) + dt / prevBlockers.length;
   };
   let lastBlockedBy = []; // the latest blockers named by an evaluation (ticket ids ahead, else the biggest box holders)
+  // Idempotent grant: once createLease has returned, this request owns that lease and never takes another. A transient
+  // error after that point (before the ticket is dropped, or while the admit lock is released) is swallowed by the poll
+  // guard and the next poll would otherwise grant again, leaving the first lease as an orphan that holds capacity until
+  // the stale rules reclaim it. Returning the lease we already hold is cheaper and safer than a second grant or a
+  // lookup in the ledger: the lease object (heartbeat, tracker) exists only here, and nothing is written twice.
+  let granted = null;
   const grant = (units, s, extra = {}) => {
     const alive = req.bindPid > 0 && ctx.isAlive(req.bindPid);
     if (req.bindPid > 0 && !alive) ctx.log(`resource-queue: the bound pid ${req.bindPid} is not running any more; the lease belongs to this process instead.`);
@@ -2334,6 +2423,7 @@ export async function acquireResources(opts = {}) {
       limits: opts.limits ?? null, monitored: Boolean(opts.monitored), group: req.group, bindPid: alive ? req.bindPid : 0,
       ...(req.box > 0 && liveOn(ctx) ? { ukey: keys.exact, key2: keys.coarse, cls, expCpu: exp ? exp.cpu : null, expRamMb: exp ? exp.ramMb : 0, expDurMs: exp?.durMs ?? null } : {}),
     });
+    granted = lease;
     accrue(ctx.now());
     recordGrant(ctx, lease, {
       label, box: units, named: req.named, ramMb: req.ramMb, waitedMs: ctx.now() - begin,
@@ -2342,10 +2432,13 @@ export async function acquireResources(opts = {}) {
     return lease;
   };
   try {
-    writeFileSync(ticketFile, JSON.stringify(ticket), { flag: 'wx' });
+    // A failed attempt may have created the file before it failed (write or close): drop it so the retry's 'wx' does not hit EEXIST.
+    retryLedgerStep(ctx, () => {
+      try { writeFileSync(ticketFile, JSON.stringify(ticket), { flag: 'wx' }); } catch (e) { tryUnlink(ticketFile); throw e; }
+    });
   } catch (err) {
-    ctx.log(`resource-queue: the ledger failed (${err.code || err.message}); running without the queue.`);
-    return noopRunLease(req);
+    dropTicket();
+    return failOpen('ticket-create', err, err.retriedMs ?? 0);
   }
   const unregister = register(ctx, dropTicket);
   let lastAnnounce = -Infinity; let lastPos = -1; let announced = false;
@@ -2353,8 +2446,10 @@ export async function acquireResources(opts = {}) {
   // cloud_test_hint_min: one line per wait, once the queue has held this job that long (0 = off).
   const hintMs = Math.max(0, Number(opt('cloud_test_hint_min', 10)) || 0) * 60_000; let hinted = false;
   let excluded = 0; let lastTick = begin; let lastPolicy = false; // time held or passed over does not count toward the bounded wait
+  let ledgerFailSince = null; // first poll in the current run of transient ledger errors
   try {
     for (;;) {
+      try { // per-poll guard (body not re-indented, to keep the diff small): a transient ledger error skips this poll and keeps the ticket
       // The sweep: every join and every poll evaluates the rules over every holder and ticket.
       const state = readState(ctx, { reclaim: true });
       for (const r of state.reclaimed) {
@@ -2454,12 +2549,22 @@ export async function acquireResources(opts = {}) {
         const hint = cloudQueueHint(ctx.worktree, waited);
         if (hint) ctx.log(hint);
       }
+      ledgerFailSince = null;
+      } catch (err) {
+        if (granted) { // the lease exists: hand it over, whatever came after it; never fall through to a second grant
+          dropTicket(); unregister();
+          if (announced) ctx.log(`resource-queue: granted ${wantsText(req)} after ${Math.round((ctx.now() - begin) / 1000)} s.`);
+          return granted;
+        }
+        if (err.code === 'EBUDGETTIMEOUT' || !isTransientFsError(err)) throw err;
+        ledgerFailSince ??= ctx.now();
+        if (ctx.now() - ledgerFailSince >= ctx.ledgerRetryMs) { err.retriedMs = ctx.now() - ledgerFailSince; throw err; }
+      }
       await ctx.delay(ctx.pollMs);
     }
   } catch (err) {
     if (err.code === 'EBUDGETTIMEOUT') throw err;
-    ctx.log(`resource-queue: the ledger failed (${err.code || err.message}); running without the queue.`);
-    return noopRunLease(req);
+    return failOpen('poll', err, err.retriedMs ?? 0);
   } finally {
     dropTicket();
     unregister();
@@ -2516,7 +2621,7 @@ export function resourceStatus(opts = {}) {
   const generatedAt = Date.now();
   const base = { schema: 'resource-queue-status', schemaVersion: STATUS_SCHEMA_VERSION, ok: true, generatedAt };
   try {
-    const ctx = makeCtx({ ...opts, log: () => {}, registerExit: false });
+    const ctx = makeCtx({ sampleMs: STATUS_SAMPLE_MS, ...opts, log: () => {}, registerExit: false });
     const state = readState(ctx, { reclaim: opts.sweep !== false, cheap: true }); // sweeps expired, dead and over-ceiling entries; no process-table call, no admit lock
     // The orphan pass takes a process snapshot (slow), so only a caller that asks (the status CLI) pays for it; hooks never do.
     if (opts.reap === true && opts.sweep !== false) reapOrphanPass(ctx, 'sweep');

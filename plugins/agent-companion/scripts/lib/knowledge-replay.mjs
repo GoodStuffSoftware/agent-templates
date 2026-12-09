@@ -25,7 +25,8 @@ export const MISS_REASONS = ['hook-not-registered', 'stale-installed-copy', 'sub
 export const GATE_MIN_HOURS = 24;
 const RESULT_MAX = 4000;
 const EVENT_TURN_TEXT_MAX = 20000; // the same cap the live hook puts on an event turn's text (hooks/lib/knowledge-hook.mjs knowledgePrompt)
-const HOOKS_JSON = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'hooks', 'hooks.json');
+// hooks/hooks.json lists the dispatcher entries only (no matchers); the per-handler matchers live in hooks/handlers.json.
+const HANDLERS_JSON = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'hooks', 'handlers.json');
 
 const textOf = (c) => {
   if (typeof c === 'string') return c;
@@ -123,12 +124,19 @@ export function expectedFires(events, kn) {
   return out;
 }
 
-// Which hook events register for a tool name, from hooks/hooks.json. A hook entry with no matcher covers every tool.
-export function loadRegistration(file = HOOKS_JSON) {
+// Which hook events register for a tool name, from the handler registry hooks/handlers.json (rows of {event, matcher?}).
+// A row with no matcher covers every tool. A file in the old hooks.json shape ({hooks: {Event: [{matcher?, hooks}]}}) is
+// still read, so a pre-dispatcher copy keeps working.
+export function loadRegistration(file = HANDLERS_JSON) {
   try {
-    const doc = JSON.parse(readFileSync(file, 'utf8')).hooks || {};
-    const compile = (list) => (list || []).map((e) => (e.matcher == null || e.matcher === '' ? null : new RegExp(e.matcher)));
-    return { 'before-tool': compile(doc.PreToolUse), 'after-tool': compile(doc.PostToolUse) };
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    const compile = (list) => list.map((e) => (e.matcher == null || e.matcher === '' ? null : new RegExp(e.matcher)));
+    if (Array.isArray(doc)) {
+      const rowsOf = (event) => doc.filter((r) => r.event === event);
+      return { 'before-tool': compile(rowsOf('PreToolUse')), 'after-tool': compile(rowsOf('PostToolUse')) };
+    }
+    const hooks = doc.hooks || {};
+    return { 'before-tool': compile(hooks.PreToolUse || []), 'after-tool': compile(hooks.PostToolUse || []) };
   } catch { return null; }
 }
 export function toolRegistered(reg, channel, tool) {

@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { makeFixture, childEnv, readJsonl, realTmpdir, PLUGIN_ROOT } from './helpers.mjs';
 import {
-  dispatch, runHandlers, planHandlers, loadRegistry, dispatchMode, timingRows, MAX_OUT_BYTES, REVIEWER_OFF_HOOKS as RUN_REVIEWER_OFF,
+  dispatch, runHandlers, planHandlers, loadRegistry, dispatchMode, timingRows, childNodeArgs, isolatesProcess, MAX_OUT_BYTES, REVIEWER_OFF_HOOKS as RUN_REVIEWER_OFF,
 } from '../hooks/lib/dispatch-run.mjs';
 import { REVIEWER_OFF_HOOKS as CTX_REVIEWER_OFF } from '../hooks/lib/context.mjs';
 
@@ -36,7 +36,8 @@ const FIXTURES = {
   'big': "process.stdout.write('x'.repeat(3 * 1024 * 1024 + 1024));\nprocess.exit(0);\n",
   'big-ok': `process.stdout.write('{"pad":"' + 'y'.repeat(2 * 1024 * 1024) + '"}');\nprocess.exit(0);\n`,
   'timer-leak': `process.stdout.write(${JSON.stringify(ctxJson('LEAK'))});\nsetInterval(() => {}, 1000);\n`,
-  'exit-quiet': 'process.exit(0);\n',
+  'execargv': "process.stdout.write(JSON.stringify(process.execArgv));\nprocess.exit(0);\n",
+  'exit-quiet':'process.exit(0);\n',
   'echo': `import { readStdinRaw } from '${HOOK_IO}';\nprocess.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: JSON.stringify({ raw: readStdinRaw(), argv: process.argv.slice(2) }) } }));\nprocess.exit(0);\n`,
   'owner': `process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', updatedInput: { command: 'rewritten' } } }));\nprocess.exit(0);\n`,
   'denier': `process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'fixture deny' } }));\nprocess.exit(0);\n`,
@@ -261,6 +262,31 @@ test('processes mode gives the same merged output and exit as threads mode on a 
   assert.equal(p.exit, t.exit);
   assert.deepEqual(p.meta.emitters, t.meta.emitters);
   assert.deepEqual(p.results.map((r) => [r.id, r.exit === 0, r.timedOut]), t.results.map((r) => [r.id, r.exit === 0, r.timedOut]));
+});
+
+test('a child process gets the blocking-stdout preload on macOS and Linux, none on Windows', () => {
+  assert.deepEqual(childNodeArgs('win32'), []);
+  for (const p of ['linux', 'darwin']) {
+    const a = childNodeArgs(p);
+    assert.equal(a[0], '--require');
+    assert.ok(existsSync(a[1]), 'the preload file exists');
+  }
+});
+
+test('the blocking-stdout preload loads cleanly and a 2 MB write followed by process.exit arrives whole (every platform)', () => {
+  const [flag, file] = childNodeArgs('linux');
+  const r = spawnSync(process.execPath, [flag, file, '-e', "process.stdout.write('x'.repeat(2e6)); process.exit(0);"], {
+    encoding: 'buffer', windowsHide: true, maxBuffer: 16 * 1024 * 1024,
+  });
+  assert.equal(r.status, 0, String(r.stderr));
+  assert.equal(r.stdout.length, 2e6);
+});
+
+test('processes mode starts the child with the preload on macOS and Linux only', async () => {
+  const w = row('execargv');
+  const r = byId(await run([w], { mode: 'processes' }));
+  const argv = JSON.parse(r[w.id].stdout);
+  assert.deepEqual(argv, childNodeArgs());
 });
 
 // ---- the file-lock case ----------------------------------------------------------------------------------------------------------
@@ -501,4 +527,18 @@ test('hooks/handlers.json loads through the runner; every row names a script tha
     if (r.event === 'SessionStart') assert.ok(r.group, `${r.id}: SessionStart row without a group`);
   }
   assert.equal(MAX_OUT_BYTES, 3 * 1024 * 1024);
+});
+
+test('the advisory-b tick: the Agent tool runs in its own process, every other tool stays in threads', () => {
+  const rows = loadRegistry(join(PLUGIN_ROOT, 'hooks', 'handlers.json'));
+  const ticks = (tool) => planHandlers({ rows, event: 'PostToolUse', payload: { tool_name: tool }, env: {} }).run
+    .filter((r) => r.args.includes('advisory-b.mjs') && r.args.includes('tick'));
+  const agent = ticks('Agent');
+  assert.equal(agent.length, 1, 'exactly one tick row for Agent');
+  assert.ok(isolatesProcess(agent[0]), 'the Agent tick is isolated in a process');
+  for (const tool of ['Bash', 'Read', 'Edit', 'SendMessage', 'TaskStop', 'AgentX', 'mcp__a__Agent', '']) {
+    const t = ticks(tool);
+    assert.equal(t.length, 1, `exactly one tick row for ${tool || '(empty)'}`);
+    assert.ok(!isolatesProcess(t[0]), `${tool || '(empty)'} tick stays in threads`);
+  }
 });

@@ -26,7 +26,7 @@ const OPENERS = new Set(['do', 'then', 'else', 'elif', '{', '!', 'while', 'until
 const BOUND = /\btimeout\b|\bSECONDS\b|\bEPOCHSECONDS\b|\(\(|\blet\b|\bexpr\b|\+\+|\bdate\s+[^;\n]*%s/;
 
 /** Words of a bash line with offsets: [{ text, start, end, cmd }] (cmd: the word is at command position). */
-function words(src) {
+export function words(src) {
   const out = [];
   const n = src.length;
   let i = 0;

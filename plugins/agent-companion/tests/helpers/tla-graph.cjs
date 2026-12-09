@@ -4,6 +4,7 @@
 //
 // For each distinct script of the registry (default <hooksDir>/handlers.json) it prints, as one JSON array:
 //   { script, selfTla, asyncDeps: [modules of its STATIC relative import graph, entry excluded, that have top-level await],
+//     exitDeps: [library modules reached by any literal relative import, entry excluded, with a top-level process.exit],
 //     rows: [{ id, isolate }] }
 // Dynamic import() is not followed: a module reached only that way is not part of the graph V8 evaluates before the entry's body.
 'use strict';
@@ -46,6 +47,31 @@ function asyncDeps(entry) {
   return hits;
 }
 
+// Library modules, reached by static or dynamic import() of a literal relative path, whose body runs process.exit() (or
+// reallyExit, abort) at top level: a statement at column 0, alone or behind a one-line `if (...)`. Such a module ends the worker
+// thread while the module graph is still being evaluated, the same stop as a terminate (nodejs/node#67550). The entry is not
+// listed: its own process.exit is the normal way a handler ends.
+const stripComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' ')).replace(/(^|[^:\\'"`])\/\/[^\n]*/g, (m, p) => p + ' '.repeat(m.length - p.length));
+const TOP_EXIT = /^(?:(?:if|while)\s*\(.*\)\s*|else\s+)?process\s*\.\s*(?:exit|reallyExit|abort)\s*\(/m;
+const IMPORT_RE = /(?:\bfrom|\bimport\s*\(?|\brequire\s*\()\s*['"](\.{1,2}\/[^'"]+)['"]/g;
+function exitDeps(entry) {
+  const seen = new Set();
+  const hits = [];
+  const walk = (f) => {
+    if (seen.has(f)) return;
+    seen.add(f);
+    let src;
+    try { src = stripComments(fs.readFileSync(f, 'utf8')); } catch { return; }
+    if (f !== entry && TOP_EXIT.test(src)) hits.push(path.relative(path.dirname(hooksDir), f).split(path.sep).join('/'));
+    for (const m of src.matchAll(IMPORT_RE)) {
+      const t = path.resolve(path.dirname(f), m[1]);
+      if (/\.(?:mjs|js|cjs)$/.test(t) && fs.existsSync(t)) walk(t);
+    }
+  };
+  walk(entry);
+  return hits;
+}
+
 const rows = JSON.parse(fs.readFileSync(registry, 'utf8').replace(/^﻿/, ''));
 const byScript = new Map();
 for (const r of rows) {
@@ -57,6 +83,6 @@ const out = [];
 for (const [script, rs] of byScript) {
   const entry = path.join(hooksDir, script);
   const self = load(entry);
-  out.push({ script, selfTla: self.tla, asyncDeps: asyncDeps(entry), rows: rs, error: self.error || null });
+  out.push({ script, selfTla: self.tla, asyncDeps: asyncDeps(entry), exitDeps: exitDeps(entry), rows: rs, error: self.error || null });
 }
 process.stdout.write(JSON.stringify(out));

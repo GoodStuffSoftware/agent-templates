@@ -7,6 +7,7 @@ import { mkdirSync, writeFileSync, utimesSync, readFileSync, existsSync } from '
 import { join } from 'node:path';
 import { makeFixture, runHook, PLUGIN_ROOT } from './helpers.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
+import { agentNames } from '../hooks/lib/advisory-b.mjs';
 
 const HOOK = 'hooks/advisory-b.mjs';
 const SID = 'lead-sess-1';
@@ -250,7 +251,8 @@ test('registration: hooks.json wires the events and plugin.json declares the opt
   assert.ok(has('PreToolUse', '^SendMessage$', 'send'));
   assert.ok(has('SessionStart', '', 'session-start'));
   assert.ok(has('UserPromptSubmit', '', 'user-prompt'));
-  assert.ok(has('PostToolUse', '', 'tick'));
+  assert.ok(has('PostToolUse', '^(?!Agent$)', 'tick'));
+  assert.ok(has('PostToolUse', '^Agent$', 'tick'));
   assert.ok(has('SubagentStart', '', 'worker-start'));
   assert.ok(has('SubagentStop', '', 'worker-stop'));
   assert.ok(has('PostToolUse', '^TaskStop$', 'task-stop'));
@@ -493,4 +495,24 @@ test('worker ledger writes nothing when both options are off', () => {
     stopMsg('a1', 'STATUS: done', {}, env);
     assert.equal(existsSync(join(fx.stateDir, 'state', 'worker-ledger', `${SID}.jsonl`)), false);
   } finally { fx.cleanup(); }
+});
+
+describe('agentNames with ids (0.36.5)', () => {
+  test('reads only the named sidecars; without ids it reads all, with the same result for those ids', () => {
+    const fx = makeFixture();
+    const proj = join(fx.dir, '.claude', 'projects', 'slug');
+    const transcript = join(proj, `${SID}.jsonl`);
+    const subDir = join(proj, SID, 'subagents');
+    mkdirSync(subDir, { recursive: true });
+    writeFileSync(transcript, '{}\n');
+    writeFileSync(join(subDir, 'agent-aaa.meta.json'), JSON.stringify({ name: 'alpha' }));
+    writeFileSync(join(subDir, 'agent-bbb.meta.json'), JSON.stringify({ name: 'beta' }));
+    writeFileSync(join(subDir, 'agent-ccc.meta.json'), '{ not json');
+    const all = agentNames(transcript, SID);
+    assert.deepEqual([...all], [['aaa', 'alpha'], ['bbb', 'beta']]);
+    const some = agentNames(transcript, SID, ['bbb', 'ccc', 'missing']);
+    assert.deepEqual([...some], [['bbb', 'beta']]);
+    assert.equal(agentNames(transcript, SID, []).size, 0);
+    assert.equal(agentNames(transcript, SID, new Set(['aaa'])).get('aaa'), 'alpha');
+  });
 });

@@ -10,12 +10,13 @@
 // A fixture with a "todo" field is a known, reproduced difference: it runs, its diffs are printed, the test is marked todo.
 // AC_EQUIV_ONLY=<substring of a fixture file name> runs just those fixtures; AC_EQUIV_DISPATCH_PATH points the new path at another
 // copy of dispatch.mjs (the sabotage check).
+import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { flattenRegistrations, hooksJsonOfRows, refSelect, runScenario, compareStep, makeNormaliser, withScripts, refMerge, PLUGIN_ROOT } from '../scripts/lib/dispatch-equivalence.mjs';
+import { flattenRegistrations, hooksJsonOfRows, refSelect, runScenario, compareStep, makeNormaliser, withScripts, refMerge, foldRegistryRows, PLUGIN_ROOT } from '../scripts/lib/dispatch-equivalence.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIXDIR = join(HERE, 'fixtures', 'dispatch-equivalence');
@@ -23,7 +24,7 @@ const PREFIX = '${CLAUDE_PLUGIN_ROOT}/hooks/';
 
 const frozen = JSON.parse(readFileSync(join(HERE, 'fixtures', 'hooks-0.36.2.json'), 'utf8'));
 const regs = flattenRegistrations(frozen);
-const rows = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'handlers.json'), 'utf8'));
+const rows = foldRegistryRows(JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'handlers.json'), 'utf8')));
 const ids = rows.map((r) => r.id);
 const groups = rows.map((r) => r.group);
 const dispatchPath = process.env.AC_EQUIV_DISPATCH_PATH || undefined;

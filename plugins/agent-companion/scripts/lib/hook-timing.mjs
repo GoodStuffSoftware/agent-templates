@@ -170,7 +170,7 @@ function eventSaving(procs, ev, floor) {
 // Dispatcher view (null when the window has no dispatcher and no handler rows, so an old log reads exactly as before).
 //   noOp.rate   percent of handler runs that printed nothing (`out: false`) among handler runs that say (`out` is a
 //               boolean). A row without `out` is left out of both counts.
-//   outcomes    handler runs by `outcome` (ok, timeout, crash, exit:<n>); a row without one counts as `unknown`.
+//   outcomes    handler runs by `outcome` (ok, timeout, crash, aborted, exit:<n>); a row without one counts as `unknown`.
 //   byHandler   the same per handler (`handler`, else `hook`). A timeout or crash row the dispatcher wrote itself has
 //               cpu_ms 0 (unknown), so it stays out of the CPU figures.
 //   byEvent     dispatcher processes per event: wall ms, handlers started, and the sums of `over` and `conflict`
@@ -210,6 +210,7 @@ function dispatchSummary(procs, handlerRows) {
     event, processes: rs.length, wallMs: stat(rs.map((r) => r.wall_ms)), cpuMs: stat(rs.map((r) => r.cpu_ms)),
     handlersMedian: median(rs.filter((r) => num(r.handlers)).map((r) => r.handlers)),
     over: sum(rs.map((r) => flagN(r.over))), conflict: sum(rs.map((r) => flagN(r.conflict))),
+    spilledRuns: rs.filter((r) => num(r.spilled) && r.spilled > 0).length, spilledChars: sum(rs.map((r) => (num(r.spilled) ? r.spilled : 0))),
   })).sort((a, b) => b.processes - a.processes);
   return {
     dispatcherProcesses: dispatchers.length,
@@ -460,6 +461,8 @@ export function renderText(res, windowLabel = '') {
       L.push(`  ${pad('event', 20)}${rpad('processes', 10)}${rpad('wall med', 10)}${rpad('wall p90', 10)}${rpad('handlers', 10)}${rpad('over', 6)}${rpad('conflict', 10)}`);
       for (const e of d.byEvent) L.push(`  ${pad(e.event, 20)}${rpad(e.processes, 10)}${rpad(f1(e.wallMs.median), 10)}${rpad(f1(e.wallMs.p90), 10)}${rpad(f1(e.handlersMedian), 10)}${rpad(e.over, 6)}${rpad(e.conflict, 10)}`);
     }
+    const spilledRuns = sum(d.byEvent.map((e) => e.spilledRuns));
+    if (spilledRuns > 0) L.push(`  spilled: ${spilledRuns} dispatcher runs moved ${sum(d.byEvent.map((e) => e.spilledChars))} characters of over-cap context to files`);
     if (d.byHandler.length) {
       L.push(`  ${pad('handler', 22)}${rpad('runs', 7)}${rpad('no-op %', 9)}${rpad('cpu med', 9)}${rpad('wall med', 10)}  outcomes`);
       for (const h of d.byHandler) {

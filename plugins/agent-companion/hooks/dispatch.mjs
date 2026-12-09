@@ -7,21 +7,28 @@
 // their replies the way Claude Code merges separate hooks (lib/dispatch-merge.mjs), prints the result and exits.
 //
 // Fail open, like every hook: a registry that is missing or bad, a payload that is not JSON, any error in here prints nothing and
-// exits 0. The only non-zero exit is 2, when a handler exited 2 (today's blocking verdict for that handler).
+// exits 0. The only non-zero exit is 2, when a handler exited 2 (today's blocking verdict for that handler), and the kill code (1 on
+// Windows) when a worker thread is stuck in a native call and the process is ended by force after the reply (see finish() below).
 //
 // Before the reply is printed this file imports node built-ins, lib/hook-io.mjs and lib/dispatch-*.mjs only; lib/context.mjs
-// (3,600 lines) loads afterwards, to write the dispatcher's own hook-timing rows.
+// (3,600 lines) loads afterwards, to write the dispatcher's own hook-timing rows. The one exception: a merged context over the
+// 10,000-character cap (rare) loads it first, through lib/dispatch-spill.mjs, to find the state directory for the spill file.
 //
 // A registry row may carry `isolate: "process"`: that handler runs in a child process even in threads mode (lib/dispatch-run.mjs).
 //
-// --trace (the equivalence tests): print ONE JSON object { reply, stderr, exit, results, meta } instead of the reply, and exit 0.
+// --trace (the equivalence tests): print ONE JSON object { reply, stderr, exit, results, meta } instead of the reply, and exit 0 (1 when a stuck worker made it a forced exit).
 // AC_DISPATCH_REGISTRY: a registry file other than hooks/handlers.json; its directory is then the handlers' directory (tests).
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { readStdinRaw } from './lib/hook-io.mjs';
-import { dispatch, timingRows } from './lib/dispatch-run.mjs';
+import {
+  dispatch, timingRows, clearStart, sweepAborted, liveWorkerCount, drainWorkers, forceExit, FORCE_EXIT_GRACE_MS,
+} from './lib/dispatch-run.mjs';
+import { applySpills } from './lib/dispatch-spill.mjs';
 
 const T0 = performance.timeOrigin;
+/** After the reply is flushed, how long to wait for a worker that is still stopping before the timing row says the run was forced. */
+const STUCK_CHECK_MS = 150;
 
 function argValue(name) {
   const i = process.argv.indexOf(name);
@@ -34,11 +41,16 @@ const write = (stream, text) => new Promise((resolve) => {
   try { stream.write(text, () => resolve()); } catch { resolve(); }
 });
 
+// The end. process.exit() joins every worker thread, and a thread stuck in a blocking native call (a spawnSync that outlives its row
+// timeout) cannot be stopped, so exit() would wait for it (30 s for a 30 s child, measured). When a worker is still alive the reply
+// is already flushed (finish() runs after it) and the only exit that does not join is a kill (forceExit): its code is not 0 or 2,
+// but Claude Code applies a valid JSON reply whatever the exit code (docs/adr/0013-hook-dispatcher.md, "A stuck worker").
 let done = false;
 function finish(code) {
   if (done) return;
   done = true;
-  process.exit(code);
+  if (liveWorkerCount() > 0) forceExit(code);
+  else process.exit(code);
 }
 
 async function main() {
@@ -48,10 +60,13 @@ async function main() {
   let stdin = '';
   try { stdin = readStdinRaw(); } catch { /* no stdin: handlers get none either */ }
   const registryPath = process.env.AC_DISPATCH_REGISTRY || join(dirname(fileURLToPath(import.meta.url)), 'handlers.json');
-  const run = await dispatch({ event, group, stdin, registryPath });
+  const run = await dispatch({ event, group, stdin, registryPath, mark: true });
 
   // Backstop: nothing below may hold the process open for long (a stuck pipe, a slow import).
   setTimeout(() => finish(run.exit === 2 ? 2 : 0), 4000).unref();
+
+  // A merged context over the 10,000-character cap: write the overflow to a file and put its path in the pointer line (rare).
+  if (run.meta && run.meta.spilled > 0) { try { await applySpills(run, { event }); } catch { /* fail open */ } }
 
   if (trace) {
     const slim = run.results.map((r) => ({ id: r.id, exit: r.exit, stdout: r.stdout, stderr: r.stderr, timedOut: r.timedOut, crashed: r.crashed, ms: r.ms, outcome: r.outcome }));
@@ -61,19 +76,37 @@ async function main() {
     await write(process.stdout, run.stdout);
   }
 
+  // The reply is out: this run is no longer in flight. A marker left behind is how a killed or aborted run is told apart later.
+  clearStart(run.marker);
+  // Give worker threads that are still stopping a moment to end; one that is stuck in a native call will not, and finish() kills.
+  const flushedAt = Date.now();
+  const stuck = !(await drainWorkers(STUCK_CHECK_MS));
+  // An empty reply on a non-zero exit is a hook error to Claude Code, and the kill below is one: print an empty JSON object, which
+  // is a valid reply that decides nothing. (Only when a worker is stuck; an ordinary empty run prints nothing, as before.)
+  if (stuck && !trace && !run.stdout) await write(process.stdout, '{}');
+
   // The dispatcher's own timing rows, after the reply: a failure here changes nothing.
   // Every dispatcher process that read a registry writes one, even when no row matched: the process count of a window is the
-  // dispatch rows plus the rows without `via`.
+  // dispatch rows plus the rows without `via`. Markers of earlier dispatchers that never finished become `aborted` rows here.
   if (run.registry) {
     try {
       const nowMs = Date.now();
       const wallMs = performance.now();
       const cpu = process.cpuUsage();
-      const rows = timingRows({ event, group, run, payload: run.payload, started: run.started, nowMs, t0: T0, cpuMs: cpu.user + cpu.system, wallMs });
+      const rows = timingRows({ event, group, run, payload: run.payload, started: run.started, nowMs, t0: T0, cpuMs: cpu.user + cpu.system, wallMs, forced: stuck });
+      if (run.meta && run.meta.spilled > 0) {
+        const d = rows.find((r) => r.hook === 'dispatch');
+        const lost = run.meta.spillFailed || 0;
+        if (d && run.meta.spilled - lost > 0) d.spilled = run.meta.spilled - lost;
+        if (d && lost > 0) d.spill_failed = lost;
+      }
+      rows.push(...sweepAborted({ self: run.marker, nowMs }));
       const { appendHookTimingRows } = await import('./lib/context.mjs');
       appendHookTimingRows(rows);
     } catch { /* fail open */ }
   }
+  // The rows took their share of the grace period; a worker that is still alive now is stuck.
+  await drainWorkers(Math.max(0, FORCE_EXIT_GRACE_MS - (Date.now() - flushedAt)));
   finish(trace ? 0 : run.exit === 2 ? 2 : 0);
 }
 

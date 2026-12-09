@@ -6,9 +6,11 @@
 // A handler's failure is its own result and nothing else: a throw, a hang past its timeout, a process.exit, an exit code, more
 // than MAX_OUT_BYTES of output each end that handler's worker (or child) and mark that handler's result, while the others run to
 // the end. The dispatcher never throws out of runHandlers().
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync, unlinkSync, mkdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { selectHandlers } from './dispatch-match.mjs';
 import { mergeResults } from './dispatch-merge.mjs';
@@ -21,10 +23,112 @@ export const DEFAULT_TIMEOUT_S = 15;
 export const SELF_DEADLINE_MARGIN_MS = 1000;
 /** After a worker exits, how long to wait for the last of its stdout to arrive. */
 const DRAIN_WAIT_MS = 250;
-/** After terminate()/kill(), how long to wait for the exit event before giving the handler up. */
-const TERMINATE_WAIT_MS = 1000;
+/** After terminate()/kill(), how long to wait for the exit event before giving the handler up. Kept below SELF_DEADLINE_MARGIN_MS, so a
+ * handler its own row timer stopped gives up before the dispatcher's self-deadline, which then finds nothing left to wait for. */
+export const TERMINATE_WAIT_MS = 800;
+
+/** After the reply is flushed, how long the dispatcher waits for worker threads that are still stopping before it ends the process by force. */
+export const FORCE_EXIT_GRACE_MS = 700;
 
 export const MODES = Object.freeze(['threads', 'processes']);
+
+// ---- worker threads still alive ---------------------------------------------------------------------------------------------------
+// process.exit() joins every worker thread, and a thread stuck in a blocking native call (spawnSync, sync I/O) never ends:
+// worker.terminate() cannot interrupt it. Measured on Windows (Node 26): process.exit() and process.reallyExit() both wait for the
+// stuck thread (30 s for a 30 s child). So the entry point asks here before it exits.
+const liveWorkers = new Set();
+export const liveWorkerCount = () => liveWorkers.size;
+/** Resolve true once every worker thread has ended, false after `ms` with some still alive. */
+export function drainWorkers(ms) {
+  if (!liveWorkers.size) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const t = setTimeout(() => { clearInterval(iv); resolve(liveWorkers.size === 0); }, ms);
+    const iv = setInterval(() => { if (!liveWorkers.size) { clearTimeout(t); clearInterval(iv); resolve(true); } }, 10);
+  });
+}
+/**
+ * End this process now without waiting for stuck worker threads. A kill is the only exit that does not join them; its exit code is
+ * the platform's kill result (code 1 on Windows, measured; elsewhere the process dies by signal SIGKILL, not measured against the
+ * harness), not 0 or 2. The reply is already flushed, and Claude Code applies the fields of a valid JSON reply whatever the exit
+ * code ("Exit code output", hooks reference). Plain-text output counts only on exit 0 and an empty reply is a non-blocking error
+ * on any other code: dispatch.mjs prints `{}` first in that case. Falls back to process.exit().
+ */
+export function forceExit(code) {
+  try { process.kill(process.pid, 'SIGKILL'); } catch { /* fall through */ }
+  try { process.reallyExit(code); } catch { /* fall through */ }
+  process.exit(code);
+}
+
+// ---- the in-flight marker ---------------------------------------------------------------------------------------------------------
+// A dispatcher the V8 worker abort (nodejs/node#67550) or a kill ends leaves no JS behind. So each dispatcher writes one small file
+// before it starts the handlers and removes it when it has printed its reply; the next dispatcher's post-reply step turns a marker
+// whose process is gone (or very old) into a hook-timing row `{ hook: "dispatch-aborted", via: "dispatch", outcome: "aborted" }`.
+// `node scripts/hook-timing.mjs` counts those. The state root is resolved the way context.mjs stateRootPath() does, and
+// tests/dispatch-worker-safety.test.mjs checks the two agree.
+export function inflightDir(env = process.env) {
+  const root = env.AGENT_COMPANION_STATE_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion');
+  return join(root, 'telemetry', 'dispatch-inflight');
+}
+/** Write the marker; returns its path, or '' when it could not be written (fail open). */
+export function markStart({ event, group, payload, rows, mode, env = process.env, now = Date.now(), pid = process.pid }) {
+  try {
+    const dir = inflightDir(env);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `${pid}-${now}.json`);
+    const p = payload || {};
+    writeFileSync(file, JSON.stringify({
+      at: now, pid, event, group: group || null, mode,
+      tool: typeof p.tool_name === 'string' ? p.tool_name : null,
+      call: typeof p.tool_use_id === 'string' && p.tool_use_id ? p.tool_use_id : null,
+      session_id: String(p.session_id ?? ''),
+      handlers: (rows || []).map((r) => r.id),
+    }));
+    return file;
+  } catch { return ''; }
+}
+export function clearStart(file) {
+  if (!file) return;
+  // A virus scanner or indexer can hold a just-created file for a few ms on Windows (EBUSY, EPERM): a marker that stayed would turn
+  // a good run into a false `aborted` row, so those codes are retried a few times (a missing file is done).
+  for (let i = 0; i < 4; i++) {
+    try { unlinkSync(file); return; } catch (e) {
+      if (!e || e.code === 'ENOENT' || i === 3) return;
+      try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 * (i + 1)); } catch { /* no wait: retry at once */ }
+    }
+  }
+}
+const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return !!e && e.code === 'EPERM'; } };
+/** A marker older than this is aborted even if its pid is alive (the pid may have been reused). The longest entry timeout is 18 s. */
+export const INFLIGHT_STALE_MS = 120000;
+/** Markers of other dispatchers that are gone, as hook-timing rows; their files are removed. `self` is this process's own marker. */
+export function sweepAborted({ self = '', env = process.env, nowMs = Date.now(), limit = 50 } = {}) {
+  const rows = [];
+  try {
+    const dir = inflightDir(env);
+    const names = readdirSync(dir).filter((n) => n.endsWith('.json'));
+    for (const n of names.slice(0, limit)) {
+      const f = join(dir, n);
+      if (f === self) continue;
+      let m = null;
+      try { m = JSON.parse(readFileSync(f, 'utf8')); } catch { /* torn write or foreign file: treat as empty */ }
+      const at = m && Number.isFinite(m.at) ? m.at : (() => { try { return statSync(f).mtimeMs; } catch { return nowMs; } })();
+      const gone = !(m && Number.isInteger(m.pid) && pidAlive(m.pid));
+      if (!gone && nowMs - at < INFLIGHT_STALE_MS) continue;
+      if (gone && nowMs - at < 2000) continue; // a marker still being written, or a process mid-exit
+      try { unlinkSync(f); } catch { continue; }
+      if (!m) continue;
+      // A handler-shaped row (via dispatch, a hook other than "dispatch"): scripts/lib/hook-timing.mjs keeps it with only an end
+      // time, counts it by outcome and never mistakes it for a process of the window. Its time is the event's, not the sweep's.
+      rows.push({
+        at: new Date(nowMs).toISOString(), hook: 'dispatch-aborted', handler: 'dispatch-aborted', event: m.event ?? null,
+        tool: m.tool ?? null, call: m.call ?? null, session_id: String(m.session_id ?? ''), group: m.group ?? null,
+        handlers: Array.isArray(m.handlers) ? m.handlers.length : 0, via: 'dispatch', mode: m.mode ?? null, outcome: 'aborted',
+        out: false, chars: 0, wall_ms: 0, t0: Math.round(at), t1: Math.round(at), pid: m.pid,
+      });
+    }
+  } catch { /* no directory: nothing aborted */ }
+  return rows;
+}
 
 // A copy of REVIEWER_OFF_HOOKS in context.mjs (that file cannot be loaded before the reply is printed). tests/dispatch-run.test.mjs
 // fails when the two lists differ.
@@ -122,8 +226,8 @@ function runInWorker(row, ctx) {
   };
   const stop = () => {
     if (!worker) { finish(); return; }
+    if (giveUp) return; // idempotent: a second stop (the self-deadline's abort) must not push an armed give-up later
     try { worker.terminate().catch(() => {}); } catch { /* already gone */ }
-    clearTimeout(giveUp);
     giveUp = setTimeout(finish, TERMINATE_WAIT_MS); // a worker that will not die must not hold the reply
   };
   try {
@@ -139,6 +243,8 @@ function runInWorker(row, ctx) {
     finish();
     return { promise, abort() { finish(); } };
   }
+  liveWorkers.add(worker);
+  worker.once('exit', () => { liveWorkers.delete(worker); });
   let stdoutEnded = false;
   worker.stdout.on('data', (c) => {
     if (st.done) return;
@@ -171,6 +277,16 @@ function runInWorker(row, ctx) {
   };
 }
 
+const STDIO_BLOCKING = fileURLToPath(new URL('./stdio-blocking.cjs', import.meta.url));
+/**
+ * Node flags for a handler's child process. On macOS and Linux a child's stdout pipe is written asynchronously, so a handler that
+ * prints a large reply with process.stdout.write() and then calls process.exit() loses the part still queued (measured on Linux CI:
+ * a 2 MB reply arrived as about 140 KB). The preload makes those writes blocking; Windows needs none (its pipes are synchronous).
+ */
+export function childNodeArgs(platform = process.platform) {
+  return platform === 'win32' ? [] : ['--require', STDIO_BLOCKING];
+}
+
 function runInProcess(row, ctx) {
   const startedAt = Date.now();
   const { st, result } = makeCollector(row, startedAt);
@@ -186,12 +302,12 @@ function runInProcess(row, ctx) {
     resolveIt(result());
   };
   const stop = () => {
+    if (giveUp) return; // idempotent, as in runInWorker
     try { if (child) child.kill(); } catch { /* already gone */ }
-    clearTimeout(giveUp);
     giveUp = setTimeout(finish, TERMINATE_WAIT_MS);
   };
   try {
-    child = spawn(process.execPath, [join(ctx.hooksDir, scriptName(row)), ...row.args.slice(1).map(String)], {
+    child = spawn(process.execPath, [...childNodeArgs(), join(ctx.hooksDir, scriptName(row)), ...row.args.slice(1).map(String)], {
       env: ctx.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     });
   } catch (e) {
@@ -276,7 +392,7 @@ function parsePayload(stdin) {
 
 // registry rows + one stdin text -> { stdout, stderr, exit, results, meta, payload, started, skipped, deadlineHit, mode }
 // stdout/stderr/exit are what the dispatcher prints and exits with. A registry that is missing or bad: nothing printed, exit 0.
-export async function dispatch({ event, group, stdin, registryPath, rows, hooksDir, env = process.env, mode }) {
+export async function dispatch({ event, group, stdin, registryPath, rows, hooksDir, env = process.env, mode, mark = false }) {
   const empty = { stdout: '', stderr: '', exit: 0, results: [], meta: null, payload: {}, started: [], skipped: [], deadlineHit: false, mode: mode || 'threads', registry: false };
   if (!event) return empty;
   const reg = rows || (registryPath ? loadRegistry(registryPath) : null);
@@ -288,6 +404,7 @@ export async function dispatch({ event, group, stdin, registryPath, rows, hooksD
   const out = { ...empty, payload, skipped, mode: useMode, registry: true };
   if (!run.length) return out;
   out.started = run;
+  if (mark) out.marker = markStart({ event, group, payload, rows: run, mode: useMode, env });
   const ran = await runHandlers({ rows: run, stdin, event, hooksDir: dir, mode: useMode, env });
   out.results = ran.results;
   out.deadlineHit = ran.deadlineHit;
@@ -305,7 +422,7 @@ export async function dispatch({ event, group, stdin, registryPath, rows, hooksD
 //  - one `hook: "dispatch"` row for the process: event, group, handlers (started), emitters, chars (printed), over, conflict,
 //    cpu_ms and wall_ms of the whole process, mode, exit, plus deadline and skipped when set.
 // `nowMs` is the end of the process, `t0` its start (both epoch ms), `cpuMs` the process's CPU.
-export function timingRows({ event, group, run, payload, started, nowMs, t0, cpuMs, wallMs }) {
+export function timingRows({ event, group, run, payload, started, nowMs, t0, cpuMs, wallMs, forced = false }) {
   const sid = String((payload && payload.session_id) ?? '');
   const tool = payload && typeof payload.tool_name === 'string' ? payload.tool_name : null;
   const call = payload && typeof payload.tool_use_id === 'string' && payload.tool_use_id ? payload.tool_use_id : null;
@@ -357,6 +474,7 @@ export function timingRows({ event, group, run, payload, started, nowMs, t0, cpu
     exit: run.exit,
   };
   if (run.deadlineHit) d.deadline = true;
+  if (forced) d.forced = true;
   if (run.skipped && run.skipped.length) d.skipped = run.skipped.length;
   rows.push(d);
   return rows;

@@ -1,4 +1,5 @@
 // scripts/dispatch-replay.mjs: payload extraction from a fake transcript (no dispatcher is run, no real transcript is read).
+import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
