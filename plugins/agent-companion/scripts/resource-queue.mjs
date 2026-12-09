@@ -367,10 +367,12 @@ export async function runUnderQueue({
   // When both the probe and the tree tracking run on the native sampler, the probe rides on the tracking tick
   // (see below), so one snapshot serves both. Otherwise it keeps its own timer.
   const probeOnTrack = Boolean(shared && wantsProbe && wantsReap);
-  let probeTimer = null;
+  let probeTimer = null; let stopped = false;
   if (wantsProbe && !probeOnTrack) {
     probeTimer = setInterval(async () => {
+      if (stopped || lease.released || lease.checkCleared()) return; // no snapshot for a lease nobody reads
       if (shared) await shared.refresh();
+      if (stopped || lease.released) return; // the command ended while the snapshot ran
       probeOnce();
     }, sampleMs);
     probeTimer.unref?.();
@@ -378,7 +380,7 @@ export async function runUnderQueue({
 
   // Tree tracking (reaper.mjs): a timer of this wrapper, not the heartbeat thread. Each tick takes ONE process
   // snapshot (slow on Windows), outside any ledger lock, records the lease's tree, then runs the orphan pass.
-  let reapTimer = null; let stopped = false;
+  let reapTimer = null;
   if (wantsReap) {
     const rc = reapSettings(ledger);
     let lastProbe = -Infinity;
@@ -415,6 +417,7 @@ export async function runUnderQueue({
   clearInterval(probeTimer);
   stopped = true;
   clearTimeout(reapTimer);
+  sampler.shared = null; // release's reap reads a fresh snapshot, not the last tick's
   sampler.helper?.close();
   clearTimeout(abort.timer);
   for (const [s, h] of handlers) process.off(s, h);

@@ -274,6 +274,9 @@ export const ALLOWED = {
   ],
   // 0.31.18 usage-analysis config loader: "override" here is one config layer (user > project > shipped)
   // overriding another scenario field by field. Unrelated to taskTypes.<type>.override.
+  "scripts/lib/win-proc.mjs": [
+    "const base = env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || env.USERPROFILE || env.HOME || '.', '.claude');",
+  ],
   "scripts/lib/usage/config.mjs": [
     "// through `overrides`, field by field.",
     "// exclusions, disable and overrides, every one scoped to the",
