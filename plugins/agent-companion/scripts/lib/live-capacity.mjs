@@ -66,6 +66,7 @@ export function readUse(dir, id) {
     return {
       at: num(u.at), n: Math.max(0, Math.trunc(num(u.n))), cpu: num(u.cpu), ramMb: num(u.ramMb), ramPeakMb: num(u.ramPeakMb),
       win: Array.isArray(u.win) ? u.win.map(num) : [], hold: u.hold == null ? null : num(u.hold),
+      ...(typeof u.src === 'string' && u.src ? { src: u.src.slice(0, 200) } : {}),
     };
   } catch { return null; }
 }
@@ -89,7 +90,7 @@ export function measureOf(use, declared, now, cfg = LIVE_DEFAULTS, expCpu = null
     const peak = Math.max(0, ...use.win.slice(-cfg.winN), Number.isFinite(use.hold) ? use.hold : 0, Number.isFinite(expCpu) ? expCpu : 0);
     charge = Math.min(declared, Math.max(Math.min(cfg.floor, declared), Math.ceil(peak - 1e-9)));
   }
-  return { warm, fresh, charge, cpu: use.cpu, ramMb: use.ramMb, n: use.n, ageMs };
+  return { warm, fresh, charge, cpu: use.cpu, ramMb: use.ramMb, n: use.n, ageMs, ...(use.src ? { src: use.src } : {}) };
 }
 
 // ---------------------------------------------------------------- tree sampling
@@ -101,7 +102,7 @@ export function measureOf(use, declared, now, cfg = LIVE_DEFAULTS, expCpu = null
  * first reading (no baseline). A pid with no earlier reading counts its whole cpu time only when it started after
  * the previous reading (so its work is all inside the interval); an old pid with no baseline counts 0.
  */
-export function sampleUse(prev, tree, table, now) {
+export function sampleUse(prev, tree, table, now, { totalCpuMs = null } = {}) {
   if (!tree || !Array.isArray(table) || !table.some((r) => Number.isFinite(r.cpuMs))) return null;
   const byPid = new Map(table.map((r) => [r.pid, r]));
   const cpuMap = {}; let ramMb = 0;
@@ -112,7 +113,11 @@ export function sampleUse(prev, tree, table, now) {
     if (Number.isFinite(r.cpuMs)) cpuMap[p.pid] = r.cpuMs;
   }
   let cores = null;
-  if (prev && now - prev.at >= 2000) {
+  // The lease's Job Object total (processes that exited between readings included), when both readings have one.
+  const total = Number.isFinite(totalCpuMs) ? totalCpuMs : null;
+  if (prev && now - prev.at >= 2000 && total !== null && Number.isFinite(prev.totalCpuMs)) {
+    cores = Math.max(0, total - prev.totalCpuMs) / (now - prev.at);
+  } else if (prev && now - prev.at >= 2000) {
     let used = 0;
     for (const [pid, ms] of Object.entries(cpuMap)) {
       const before = prev.cpuMap[pid];
@@ -124,7 +129,7 @@ export function sampleUse(prev, tree, table, now) {
     }
     cores = used / (now - prev.at);
   }
-  return { at: now, cpuMap, ramMb, cores };
+  return { at: now, cpuMap, ramMb, cores, ...(total !== null ? { totalCpuMs: total } : {}) };
 }
 
 /** Accumulates one lease's readings; `use()` is the sidecar record, `row()` the history row. */
@@ -135,8 +140,8 @@ export function makeUseTracker(cfg = LIVE_DEFAULTS) {
   return {
     get n() { return n; },
     /** Feed one snapshot (`declared` = the lease's size, where the hold starts). Returns the .use record to write, or null (no cpu data: nothing to record). */
-    add(tree, table, now, declared = null) {
-      const s = sampleUse(prev, tree, table, now);
+    add(tree, table, now, declared = null, extra = {}) {
+      const s = sampleUse(prev, tree, table, now, extra);
       if (!s) return null;
       prev = s;
       ramPeak = Math.max(ramPeak, s.ramMb);
@@ -151,6 +156,7 @@ export function makeUseTracker(cfg = LIVE_DEFAULTS) {
       }
       if (n === 0) return null; // still the baseline reading
       last = { v: 1, at: now, n, win: win.map((x) => Math.round(x * 100) / 100), cpu: Math.round(win[win.length - 1] * 100) / 100, hold: Math.round((hold ?? 0) * 100) / 100, ramMb: Math.round(s.ramMb), ramPeakMb: Math.round(ramPeak) };
+      if (typeof extra.note === 'string' && extra.note) last.src = extra.note.slice(0, 200);
       return last;
     },
     /** History row of this run, or null when it was too short to trust. */
