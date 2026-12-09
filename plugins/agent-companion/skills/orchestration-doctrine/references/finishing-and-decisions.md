@@ -12,6 +12,8 @@
 
 A watcher or background job is a notification mechanism, not a delegate. While something long runs, stay on it or advance other work. If the expected time passes with no notification, read the job's exit or log file and act; never end a turn on "I'll wait for the notification" as the only wake path. A completion-shaped report with work in flight is a bug.
 
+Post-release watch: when a scheduled watch notifier is running (see the README, "Post-release watch notifier"), the lead does not arm per-step watch timers. It acts on the notifications. A release is still not finished until its +24 h check is clean.
+
 ## No-stall decisions
 
 1. Decide: the best defensible default, preferring reversible shapes (branch not merge, flag not delete, draft not send).
