@@ -250,8 +250,7 @@ export function appendRotatingJsonl(file, rec, keep = 1, { minAgeMs = 0, hardKee
         renameSync(file, `${file}.1`);
       }
     } catch { /* no log yet */ }
-    appendFileSync(file, `${JSON.stringify(rec)}
-`);
+    appendFileSync(file, `${JSON.stringify(rec)}\n`);
   } catch { /* a log failure never blocks the queue */ }
 }
 

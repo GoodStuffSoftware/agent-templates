@@ -74,7 +74,10 @@ test('a head that waits for cpu is passed by a short job that ends before its sh
     assert.equal(row.blockedBy.length, 1, 'blocked by the head ticket');
     const files = passedFiles(w);
     assert.equal(files.length, 1);
-    assert.match(readFileSync(join(w.dir, files[0]), 'utf8'), /^1 \d+$/, 'one pass, with the shadow time kept for the overrun guard');
+    assert.equal(readFileSync(join(w.dir, files[0]), 'utf8'), '1', 'one pass; .passed holds only the integer, as 0.36.1 reads it');
+    const shadows = readdirSync(w.dir).filter((n) => /^ticket-[0-9a-f]+\.shadow$/.test(n));
+    assert.equal(shadows.length, 1);
+    assert.match(readFileSync(join(w.dir, shadows[0]), 'utf8'), /^\d+$/, 'the shadow time sits in its own sidecar');
     s.lease.release(); await finish(h1, h2); await head.p; head.lease.release();
   } finally { w.done(); }
 });
@@ -181,7 +184,7 @@ test('passes are counted on the head: three short jobs, three passes', async () 
       assert.ok(s.lease && !s.lease.off, `short job ${i + 1} goes ahead`);
       got.push(s.lease);
     }
-    assert.match(readFileSync(join(w.dir, passedFiles(w)[0]), 'utf8'), /^3 \d+$/);
+    assert.match(readFileSync(join(w.dir, passedFiles(w)[0]), 'utf8'), /^3$/);
     for (const l of got) l.release();
     await finish(h1, h2); await head.p; head.lease.release();
   } finally { w.done(); }
@@ -257,7 +260,7 @@ test('overrun guard: a head still waiting after an earlier shadow time blocks fu
     try {
       await seed(w, { cls: 'short', label: 'short job', box: 2, cpuP90: 11.9, durMs: 60_000 }); // 11.9 cores: more than the 11.8 spare, so only the shadow admits it
       const { h1, h2, head } = await cpuJam(w);
-      if (guarded) writeFileSync(join(w.dir, `ticket-${w.tickets()[0].id}.passed`), `1 ${w.t - 1000}`);
+      if (guarded) { writeFileSync(join(w.dir, `ticket-${w.tickets()[0].id}.passed`), "1"); writeFileSync(join(w.dir, `ticket-${w.tickets()[0].id}.shadow`), String(w.t - 1000)); }
       const s = want(w, { box: 2, label: 'short job', cls: 'short', pid: 9010 });
       await settle(20);
       if (guarded) {
@@ -297,6 +300,28 @@ test('regression: a box:6 head that expects 16.2 cores waits on cpu; small jobs 
     assert.equal(row.agedHead, true);
     assert.ok(row.waitedMs >= 10 * MIN);
     head.lease.release(); await finish(h1, h2);
+  } finally { w.done(); }
+});
+
+// ---------------------------------------------------------------- a head blocked by outside load
+
+for (const off of [false, true]) test(`outside load blocks a head and no shadow exists: a small request is still granted (0.36.1 room test)${off ? ', admission.shadowBackfill off' : ''}`, async () => {
+  const w = world(off ? { rules: { ...baseRules(), rules: [], admission: { shadowBackfill: false } } } : {});
+  try {
+    await seed(w, { cls: 'head', label: 'big job', box: 6, cpuP90: 8, ramMaxMb: 300, durMs: 5 * MIN });
+    await seed(w, { cls: 'small', label: 'small job', box: 1, cpuP90: 0.5, ramMaxMb: 100, durMs: 45_000 });
+    const l1 = await w.acq({ box: 2, label: 'holder', cls: 'plain', pid: 9001 }); // declared 2 cores, no history
+    w.busy = 21; // outside work keeps the machine busy: about 5 idle cores left, the head wants 8, the holder frees only 2
+    const head = want(w, { box: 6, label: 'big job', cls: 'head', pid: 9003 });
+    await settle(10);
+    assert.equal(head.lease, null, 'the head waits on cpu that lease releases cannot free');
+    const s = want(w, { box: 1, label: 'small job', cls: 'small', pid: 9010 });
+    await settle(20);
+    assert.ok(s.lease && !s.lease.off, 'the small request passes on box and RAM room and its own cpu');
+    assert.equal(head.lease, null);
+    assert.equal(rowOf(w, 'small job').backfillKind, 'room');
+    assert.equal(rowOf(w, 'small job').shadowAt, undefined, 'no shadow pass');
+    s.lease.release(); w.busy = 0; l1.release(); await settle(10); await head.p; head.lease.release();
   } finally { w.done(); }
 });
 

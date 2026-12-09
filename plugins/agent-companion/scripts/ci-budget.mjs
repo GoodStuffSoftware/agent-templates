@@ -503,10 +503,20 @@ export function countedExternal(ctx, external) {
 function measureLoad(ctx) {
   const busy = Number(ctx.sampler());
   const held = totals(ctx, readState(ctx, { reclaim: false })).held;
-  if (!Number.isFinite(busy)) return { busy: NaN, external: 0, counted: 0, over: false };
-  const at = overloadThreshold(ctx);
-  const external = Math.max(0, Math.round(busy - held));
-  return { busy, external, counted: countedExternal(ctx, external), over: busy > at };
+  const load = !Number.isFinite(busy) ? { busy: NaN, external: 0, counted: 0, over: false }
+    : (() => { const external = Math.max(0, Math.round(busy - held)); return { busy, external, counted: countedExternal(ctx, external), over: busy > overloadThreshold(ctx) }; })();
+  lastLoads.set(ctx, { at: ctx.now(), load });
+  return load;
+}
+// The last sample per process (per ctx), so a waiter's pre-check can skip the sample and the admit lock when a request
+// cannot pass anyway. Fresh for one poll interval (plus the half second the poll's own work takes); the check under the lock
+// always takes a fresh sample.
+const lastLoads = new WeakMap();
+function recentLoad(ctx) {
+  const c = lastLoads.get(ctx);
+  if (!c) return null;
+  const age = ctx.now() - c.at;
+  return age >= 0 && age <= num(ctx.pollMs) + 500 && Number.isFinite(c.load.busy) ? c.load : null;
 }
 
 // ---------------------------------------------------------------- files
@@ -761,14 +771,16 @@ function tombstoneHeld(ctx, file) {
     return Boolean(d && typeof d === 'object' && num(d.pid) > 0 && ctx.isAlive(num(d.pid)) && ctx.now() - num(d.at) < TOMBSTONE_MAX_AGE_MS);
   } catch { return false; }
 }
-// The .passed sidecar: "<passes>" or "<passes> <lastShadowAt>" (the latter once a time-based backfill went ahead of the head).
-function readPassed(file) {
+// The .passed sidecar is a bare integer (the pass count; 0.36.1 pollers read it the same way). The shadow time a head was last
+// passed under (overrun guard) lives in the ticket's own .shadow sidecar, a bare epoch ms.
+const shadowFileOf = (passedFile) => passedFile.replace(/\.passed$/, '.shadow');
+function readInt(file) {
   try {
-    const [a, b] = readFileSync(file, 'utf8').trim().split(/\s+/);
-    const n = Math.trunc(Number(a)); const at = Math.trunc(Number(b));
-    return { count: Number.isFinite(n) && n > 0 ? n : 0, shadowAt: Number.isFinite(at) && at > 0 ? at : 0 };
-  } catch { return { count: 0, shadowAt: 0 }; }
+    const n = Math.trunc(Number(readFileSync(file, 'utf8').trim()));
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch { return 0; }
 }
+function readPassed(file) { return { count: readInt(file), shadowAt: readInt(shadowFileOf(file)) }; }
 const readCount = (file) => readPassed(file).count;
 
 /**
@@ -858,7 +870,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         let ev = e; let hl = null;
         const classHold = limitsFor(ctx.rules, e).maxHoldMs;
         if (classHold && e.kind === 'run' && e.ukey && liveOn(ctx) && ctx.now() - num(e.startedAt) > classHold) {
-          try { hl = holdLimitFor(ctx.dir, e.ukey, classHold, lc(ctx)); } catch { hl = null; }
+          try { hl = holdLimitFor(ctx.dir, e.ukey, classHold, lc(ctx), liveCeilingMs(ctx.rules)); } catch { hl = null; }
           if (hl?.derived) ev = { ...e, limits: { ...(e.limits && typeof e.limits === 'object' ? e.limits : {}), maxHoldMs: hl.limitMs } };
         }
         let v = liveVerdict(ctx.rules, ev, ctx.now(), ctx.env, { alive: holderAlive });
@@ -928,7 +940,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
       if (why) {
         staleEntries.push({ ...e, type: 'ticket', stale: why });
         if (reclaim) {
-          if (dropFile(file, e.pausedFile, e.passedFile)) {
+          if (dropFile(file, e.pausedFile, e.passedFile, shadowFileOf(e.passedFile))) {
             reclaimed.push({ type: 'ticket', pid: e.pid, worktree: e.worktree, why });
             noteClear(ctx, e, 'ticket', ruleFor(why, 'ticket'), { why, pid: e.pid, ...(num(e.createdAt) > 0 ? { enqueuedAt: num(e.createdAt), waitedMs: Math.max(0, ctx.now() - num(e.createdAt)) } : {}) });
           }
@@ -1901,6 +1913,12 @@ function headAgeMs(ctx) {
   const m = v === undefined ? DEFAULT_HEAD_AGE_MINUTES : Number(v);
   return Number.isFinite(m) && m > 0 ? m * 60_000 : 0;
 }
+// The 0.36.2 backfill (cpu in the room test, shadow and extra passes) can be turned off with admission.shadowBackfill = false:
+// the pass rule is then 0.36.1's (room test on box and RAM, then the request's own cpu test), aging unchanged.
+function shadowBackfillOn(ctx) {
+  const v = ctx.rules?.admission?.shadowBackfill;
+  return !(v === false || v === 0 || v === 'false');
+}
 // An overdue estimate counts as ending at the next pass (Slurm treats overdue jobs the same way).
 const OVERDUE_END_MS = 60_000;
 const SHADOW_MARGIN = 1.25; // a backfilled request must be expected to end this much earlier than the head's shadow time
@@ -1935,6 +1953,11 @@ export function headShadow(ctx, state, now, free, need, ramOf) {
     for (const r of rel) {
       box += r.box; if (cpu !== null) cpu += r.cpu; ram += r.ram; order.push(r.id); at = r.end;
       if (fits()) { found = true; break; }
+    }
+    if (found) { // holders ending at the same instant all release by then
+      for (let k = order.length; k < rel.length && rel[k].end <= at; k += 1) {
+        const r = rel[k]; box += r.box; if (cpu !== null) cpu += r.cpu; ram += r.ram; order.push(r.id);
+      }
     }
     if (!found) return null;
   }
@@ -1996,6 +2019,7 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
   // Free CPU (only with a sample): the cores the machine really has idle (above the load threshold's reserve), less what leases
   // that are still starting have promised but not yet used (their load is not in `busy` yet).
   const ageMs = headAgeMs(ctx);
+  const backfillOn = shadowBackfillOn(ctx);
   let cpuRoom = null;
   if (live && load && Number.isFinite(load.busy) && req.box > 0 && t.held > 0 && external !== null) {
     const commit = state.leases
@@ -2021,20 +2045,27 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     const headRam = live && e.expRamMb > 0 ? e.expRamMb : e.ramMb;
     const headAged = ageMs > 0 && now - num(e.createdAt) >= ageMs;
     const headCpuRaw = e.kind === 'run' && e.expCpu != null ? e.expCpu : headDecl;
-    const headCpu = headAged ? capCpu(headCpuRaw, headDecl) : headCpuRaw;
+    const headCpu = headCpuRaw; // an aged head blocks every pass below, so its capped need is only used by its own grant
     if (shared.length === 1 && shared[0] === BOX && num(e.passed) < BACKFILL_MAX_PASSES && !headAged) {
       const free = boxLimit - t.held - chargeReq - reservedBox >= headBox;
       const ramOk = !(headRam > 0) || ramFree - ramReq - reservedRam >= headRam;
-      const cpuOk = cpuRoom === null || cpuRoom - cpuReq - reservedCpu >= headCpu;
+      const cpuOk = !backfillOn || cpuRoom === null ||cpuRoom - cpuReq - reservedCpu >= headCpu;
       if (free && ramOk && cpuOk) { // room: the head still fits after this grant
         passed.push(e.id); passes.push({ id: e.id, kind: 'room', shadowAt: 0 });
         reservedBox += headBox; reservedRam += headRam || 0; reservedCpu += headCpu;
         continue;
       }
       // The head is blocked (or this grant would block it): EASY backfill against its shadow time.
-      const sh = headShadow(ctx, state, now, {
+      const sh = !backfillOn ? null : headShadow(ctx, state, now, {
         box: boxLimit - t.held - countedExt - reservedBox, cpu: cpuRoom === null ? null : cpuRoom - reservedCpu, ram: ramFree - reservedRam,
       }, { box: headBox, cpu: headCpu, ram: headRam > 0 ? headRam : 0 }, ramOf);
+      if (!sh && free && ramOk) {
+        // The head cannot start from lease releases alone (the shortfall is outside load, or not ours to wait out): the shadow gives
+        // no bound, so fall back to the 0.36.1 room test without the cpu term. This request still passes its own cpu test below.
+        passed.push(e.id); passes.push({ id: e.id, kind: 'room', shadowAt: 0 });
+        reservedBox += headBox; reservedRam += headRam || 0;
+        continue;
+      }
       if (sh) {
         const extraOk = chargeReq <= sh.extra.box && (sh.extra.cpu === null || cpuReq <= sh.extra.cpu) && ramReq <= sh.extra.ram;
         const shadowOk = req.expDurMs > 0 && !(e.lastShadowAt > 0 && now > e.lastShadowAt) // overrun guard: the head outlived an earlier shadow
@@ -2147,7 +2178,7 @@ export async function acquireResources(opts = {}) {
   const maxWait = opts.maxWaitMs ?? ctx.queueMaxWaitMs;
   const id = newId();
   const ticketFile = join(ctx.dir, `ticket-${id}.json`);
-  const dropTicket = () => { tryUnlink(ticketFile); tryUnlink(join(ctx.dir, `ticket-${id}.paused`)); tryUnlink(join(ctx.dir, `ticket-${id}.passed`)); };
+  const dropTicket = () => { tryUnlink(ticketFile); tryUnlink(join(ctx.dir, `ticket-${id}.paused`)); tryUnlink(join(ctx.dir, `ticket-${id}.passed`)); tryUnlink(join(ctx.dir, `ticket-${id}.shadow`)); };
   // Live capacity: what this kind of job used last times (usage.jsonl), when the ledger knows it; else declared.
   const cls = String(opts.cls ?? '');
   const keys = usageKeys(cls, ctx.repo, label);
@@ -2213,7 +2244,8 @@ export async function acquireResources(opts = {}) {
         ticket.heartbeatAt = ctx.now();
         writeAtomic(ctx, ticketFile, ticket);
       }
-      const fit = evaluateFit(ctx, state, req, id, null);
+      const cachedLoad = req.box > 0 ? recentLoad(ctx) : null; // a request that cannot pass on the last sample skips the sample and the lock
+      const fit = cachedLoad ? evaluateFit(ctx, state, req, id, cachedLoad.external, cachedLoad) : evaluateFit(ctx, state, req, id, null);
       let reasons = fit.reasons; let policy = fit.policy; let blk = fit.blockedBy;
       if (!reasons.length) {
         const load = req.box > 0 ? measureLoad(ctx) : null;
@@ -2231,8 +2263,12 @@ export async function acquireResources(opts = {}) {
             const pf = join(ctx.dir, `ticket-${ps.id}.passed`);
             try {
               const cur = readPassed(pf);
-              const at = ps.kind === 'room' ? cur.shadowAt : ps.shadowAt; // the overrun guard keeps the last shadow a head was passed under
-              writeFileSync(pf, `${cur.count + 1}${at > 0 ? ` ${Math.round(at)}` : ''}`);
+              writeFileSync(pf, String(cur.count + 1)); // a bare integer, as 0.36.1 reads it
+              // The overrun guard keeps the EARLIEST shadow time a head was passed under while it still waits.
+              if (ps.kind !== 'room' && ps.shadowAt > 0) {
+                const at = cur.shadowAt > 0 ? Math.min(cur.shadowAt, Math.round(ps.shadowAt)) : Math.round(ps.shadowAt);
+                writeFileSync(shadowFileOf(pf), String(at));
+              }
             } catch { /* best effort */ }
           }
           return { lease };
