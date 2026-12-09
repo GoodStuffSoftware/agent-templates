@@ -385,8 +385,8 @@ export async function runUnderQueue({
     const jr = sampler.job?.read() ?? null;
     if (jr) own.job = jr; // exact membership: sampleTree then reads no msys links (no `ps` spawn)
     const s = (io.probe ?? sampleTree)(child.pid, { prev: probePrev, minCpuPct: idleRule.minCpuPct ?? 5, ...own, ...request.probe });
-    if (!s) return;
-    if (s.ev && typeof s.ev === 'object' && !jr && jobWanted) s.ev.job = `off (${jobWhy()})`; // unreadable: leave the sidecar alone, the lease reads "unknown", never "idle"
+    if (!s) return; // unreadable: leave the sidecar alone, the lease reads "unknown", never "idle"
+    if (s.ev && typeof s.ev === 'object' && !jr && sampler.job) s.ev.job = `off (${jobWhy()})`; // the fallback reason, as the replay record shows it
     probePrev = s;
     if (s.active) probeActiveAt = s.at;
     lease.recordActivity(s.at, probeActiveAt, s.ev);

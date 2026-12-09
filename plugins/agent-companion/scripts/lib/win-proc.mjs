@@ -710,4 +710,72 @@ async function selftest() {
   return 0;
 }
 
-if (isMain(import.meta.url) && process.argv.includes('--selftest')) selftest().then((c) => process.exit(c));
+// ---------------------------------------------------------------- job selftest (read-only on the ledger; own processes only)
+
+const WORKER_JS = "const t=Date.now();while(Date.now()-t<200);const u=process.cpuUsage();"
+  + "require('fs').appendFileSync(process.env.AC_SELFTEST_FILE,'w '+(u.user+u.system)/1000+'\\n')";
+const GRAND_JS = "const {spawn}=require('child_process');const fs=require('fs');const F=process.env.AC_SELFTEST_FILE;let n=0;let done=0;"
+  + `const W=${JSON.stringify(WORKER_JS)};`
+  + "const t=setInterval(()=>{if(n>=40){clearInterval(t);return;}n+=1;"
+  + "const c=spawn(process.execPath,['-e',W],{windowsHide:true,stdio:'ignore'});"
+  + "c.on('exit',()=>{done+=1;if(done===40){const u=process.cpuUsage();fs.appendFileSync(F,'g '+(u.user+u.system)/1000+'\\n');fs.appendFileSync(F,'done\\n');}});},200);";
+const FIRST_JS = "const {spawn}=require('child_process');"
+  + `const g=spawn(process.execPath,['-e',${JSON.stringify(GRAND_JS)}],{detached:true,windowsHide:true,stdio:'ignore'});g.unref();`
+  + "const u=process.cpuUsage();require('fs').appendFileSync(process.env.AC_SELFTEST_FILE,'a '+(u.user+u.system)/1000+'\\n');";
+
+/**
+ * `node win-proc.mjs --selftest-job`: this process joins its own job (the lease path), runs a detached grandchild
+ * that starts 40 short cpu burners (5 per second), plus a Git Bash exec chain, and compares the job's cpu with the
+ * cpu the burners report themselves and with what the 0.36.3 parent-walk sampler sees. Only processes it starts.
+ */
+async function selftestJob() {
+  if (process.platform !== 'win32') { console.log('selftest-job: Windows only'); return 0; }
+  const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { sampleTree, processTable, descendants } = await import('./resource-rules.mjs');
+  const h = startHelper({});
+  if (!h) { console.log(`selftest-job: no helper (${nativeFallbackReason() ?? 'unavailable'})`); return 1; }
+  const meter = makeJobMeter(h, { name: `Local\\ac-selftest-${process.pid}` });
+  if (!(await meter.start())) { console.log(`selftest-job: job off (${meter.reason}); the queue keeps the parent walk`); h.close(); return 1; }
+  console.log(`joined job Local\\ac-selftest-${process.pid}`);
+  const dir = mkdtempSync(join(tmpdir(), 'ac-selftest-job-'));
+  const file = join(dir, 'cpu.txt');
+  const env = { ...process.env, AC_SELFTEST_FILE: file };
+  writeFileSync(file, '');
+  const first = nodeSpawn(process.execPath, ['-e', FIRST_JS], { windowsHide: true, stdio: 'ignore', env });
+  const bashExe = ['ProgramFiles', 'ProgramW6432', 'LocalAppData'].map((v) => process.env[v] && join(process.env[v], v === 'LocalAppData' ? 'Programs/Git/bin/bash.exe' : 'Git/bin/bash.exe')).find((x) => x && existsSync(x));
+  const bash = bashExe ? nodeSpawn(bashExe, ['-c', 'cmd /c ver >/dev/null; cmd /c ver >/dev/null; sleep 6'], { windowsHide: true, stdio: 'ignore', env }) : null;
+  let prev = sampleTree(first.pid, { table: processTable }); // the 0.36.3 path: first sample right after the start
+  const t0 = Date.now(); let midPids = null; let midTable = null;
+  const text = () => { try { return readFileSync(file, 'utf8'); } catch { return ''; } };
+  while (!text().includes('done') && Date.now() - t0 < 60_000) {
+    await new Promise((r) => setTimeout(r, 250));
+    if (!midPids && Date.now() - t0 > 3000) { await meter.refresh(); midPids = meter.read()?.pids ?? null; midTable = processTable(); }
+  }
+  await new Promise((r) => setTimeout(r, 1500)); // let the last workers finish exiting
+  const q = await meter.refresh();
+  const lines = text().trim().split('\n');
+  const truth = lines.filter((l) => /^[wga] /.test(l)).reduce((x, l) => x + Number(l.slice(2)), 0);
+  const old = sampleTree(first.pid, { table: processTable, prev });
+  const oldCpu = old?.ev?.cpuMs ?? 0;
+  console.log(`workers reported: ${lines.filter((l) => l.startsWith('w ')).length} of 40; truth (self-reported cpu, workers + node chain): ${Math.round(truth)} ms`);
+  const jobCpu = q?.cpuMs ?? null;
+  console.log(`job cpu (lease total, wrapper excluded): ${jobCpu === null ? 'unreadable' : `${Math.round(jobCpu)} ms (${(((jobCpu - truth) / truth) * 100).toFixed(1)}% vs truth)`}`);
+  console.log(`0.36.3 parent-walk path, samples at start and end: ${Math.round(oldCpu)} ms (${((oldCpu / truth) * 100).toFixed(1)}% of truth)`);
+  if (midPids && midTable) {
+    const walk = descendants(midTable, process.pid).length;
+    const names = new Map(midTable.map((r) => [r.pid, r.name.toLowerCase()]));
+    const inJob = (n) => midPids.some((p) => names.get(p) === n);
+    console.log(`members mid-run: ${midPids.length} in the job, ${walk} by parent walk from this process; conhost.exe in job: ${inJob('conhost.exe')}; bash.exe in job: ${inJob('bash.exe')}; cmd.exe in job: ${inJob('cmd.exe')}`);
+  }
+  console.log(`job totals: ${q?.total ?? '?'} processes started, ${q?.active ?? '?'} still running`);
+  const ok = jobCpu !== null && Math.abs(jobCpu - truth) / truth <= 0.05 && oldCpu < jobCpu * 0.5;
+  console.log(ok ? 'PASS: job cpu within 5% of the truth and the parent walk well below it' : 'CHECK: outside the pass band (see numbers above)');
+  for (const c of [first, bash]) { try { if (c && c.exitCode === null) c.kill(); } catch { /* gone */ } }
+  h.close();
+  try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+  return ok ? 0 : 1;
+}
+
+if (isMain(import.meta.url) && process.argv.includes('--selftest-job')) selftestJob().then((c) => process.exit(c));
+else if (isMain(import.meta.url) && process.argv.includes('--selftest')) selftest().then((c) => process.exit(c));
