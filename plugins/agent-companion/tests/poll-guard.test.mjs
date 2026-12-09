@@ -899,7 +899,7 @@ test('busy-loop hook: commands with no flagged loop get byte-identical output wi
       "@'\nit's a script\nwhile ($true) { Test-Path x }\n'@ | Set-Content f.ps1",
       'Write-Output "while ($true) { Test-Path x }"',
     ];
-    const mask = (t) => String(t ?? '').replace(/[0-9a-f]{8,}/gi, '#').split(fx.dir).join('<tree>').split(fx.dir.replace(/\\/g, '/')).join('<tree>');
+    const mask = (t) => String(t ?? '').replace(/ac-bash-tail\/[\w-]+\.log/g, 'ac-bash-tail/#.log').replace(/[0-9a-f]{8,}/gi, '#').split(fx.dir).join('<tree>').split(fx.dir.replace(/\\/g, '/')).join('<tree>');
     let n = 0;
     for (const [tool, list] of [['Bash', bash], ['PowerShell', ps]]) {
       for (const cmd of list) {
