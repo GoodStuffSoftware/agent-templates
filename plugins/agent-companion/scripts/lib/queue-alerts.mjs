@@ -51,7 +51,7 @@ const FUTURE_SLACK_MS = 60_000; // a recorded time further ahead of the clock th
 export function readAlertsState(dir, now = null, cfg = ALERT_DEFAULTS) {
   const out = emptyState();
   const limit = Number.isFinite(now) ? now + FUTURE_SLACK_MS : Infinity;
-  const past = (v) => Math.min(v, Number.isFinite(now) && v > limit ? now : v);
+  const past = (v) => (v > limit ? now : v);
   let d;
   try { d = JSON.parse(readFileSync(alertsStateFile(dir), 'utf8')); } catch { return out; }
   if (!d || typeof d !== 'object' || Array.isArray(d)) return out;
