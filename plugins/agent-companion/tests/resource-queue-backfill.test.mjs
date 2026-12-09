@@ -733,3 +733,50 @@ test('safe extra: a head blocked on a named lane keeps lane relief (a room pass)
     s.lease.release(); lane.release(); await head.p; head.lease.release(); h2.release(); h3.release();
   } finally { w.done(); }
 });
+
+test('safe extra: with two box-short heads ahead one spare is not spent against both', async () => {
+  const w = world();
+  try {
+    const a = await w.acq({ box: 7, label: 'holder-a', pid: 9401 });
+    const b = await w.acq({ box: 7, label: 'holder-b', pid: 9402 });
+    w.busy = 2;
+    const h1 = want(w, { box: 8, label: 'head-1', pid: 9403 });
+    const h2 = want(w, { box: 8, label: 'head-2', pid: 9404 });
+    await settle(10);
+    assert.equal(h1.lease, null);
+    assert.equal(h2.lease, null);
+    w.t += 11 * MIN; await settle(10);
+    for (const tk of w.tickets().filter((q) => q.pid === 9403 || q.pid === 9404)) writeFileSync(join(w.dir, `ticket-${tk.id}.passed`), String(BACKFILL_MAX_PASSES));
+    // Each head alone has a spare of 1 (7 + 2 free covers 8 with 1 over), but R would be held against both: after head-1 starts
+    // and holder-b ends, head-2 has 16 - 8 - 1 = 7 free, short of its 8.
+    const r = want(w, { box: 1, label: 'small-r', pid: 9405 });
+    await settle(20);
+    assert.equal(r.lease, null, 'the spare of head-1 is spoken for: head-2 starts after it on the same units');
+    a.release(); b.release(); await h1.p; h1.lease.release(); await h2.p; h2.lease.release(); await r.p; r.lease.release();
+  } finally { w.done(); }
+});
+
+test('orderFreeExtra: never above the true spare at the head start, for every release order (brute force)', () => {
+  let seed = 12345;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+  for (let n = 0; n < 200; n += 1) {
+    const k = 1 + Math.floor(rnd() * 5);
+    const leases = Array.from({ length: k }, () => lease(1 + Math.floor(rnd() * 6), { ramMb: Math.floor(rnd() * 2000) }));
+    const freeBox = Math.floor(rnd() * 4);
+    const need = freeBox + 1 + Math.floor(rnd() * 8);
+    const r = extra(leases, FREE(freeBox, 10, 1000), NEED(need, 0, 200));
+    // Walk every release order; the head starts at the first prefix whose box total covers the need.
+    const perm = (xs) => (xs.length < 2 ? [xs] : xs.flatMap((x, i) => perm([...xs.slice(0, i), ...xs.slice(i + 1)]).map((p) => [x, ...p])));
+    for (const order of perm(leases)) {
+      let box = freeBox; let ram = 1000; let started = false;
+      for (const l of order) {
+        box += l.units; ram += l.ramMb;
+        if (box >= need) { started = true; break; }
+      }
+      if (!started) { assert.equal(r, null, 'covered by no order: no bound'); continue; }
+      assert.ok(r, 'a covering order exists, so there is a bound');
+      assert.ok(r.box <= box - need + 1e-9, `box spare ${r.box} above the true ${box - need}`);
+      assert.ok(r.ram <= ram - 200 + 1e-9, `ram spare ${r.ram} above the true ${ram - 200}`);
+    }
+  }
+});

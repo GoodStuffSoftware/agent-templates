@@ -1283,7 +1283,7 @@ function heldAtGrant(ctx, state) {
 /**
  * One row in grants.jsonl per grant (docs/resource-queue.md): ts, id, kind, label, project, requested
  * ({box, <lane>: units}), ramMb, waitedMs, waitedBy ({resource: ms} while it waited), limiting (the resources
- * that blocked it at any point), backfilled (+ backfillKind room | shadow | extra, shadowAt, see evaluateFit; expDurMs of the
+ * that blocked it at any point), backfilled (+ backfillKind blocked | safe-extra | room | shadow | extra, shadowAt, see evaluateFit; expDurMs of the
  * request; blockedBy up to 3 ids that blocked it while it waited; agedHead when its cpu need was capped), overCapacity (+ overCap: what it went over), held ({box, ramMb}
  * before this grant). Never throws.
  */
@@ -2027,7 +2027,7 @@ export function orderFreeExtra(ctx, state, now, free, need, ramOf, cpuOf) {
  * (ctx, state). `external` is the sampled outside load (null: not sampled, the
  * box check is skipped and `needsSample` says so); only the part past the budget's
  * headroom is charged (countedExternal). Returns {ok, reasons[{resource, text}], needsSample, policy, passed (head ids gone ahead of),
- * passes [{id, kind, shadowAt}], backfillKind (the most speculative kind used: shadow > extra > room), shadowAt, blockedBy, agedHead}.
+ * passes [{id, kind, shadowAt}], backfillKind (the most speculative kind used: shadow > extra > room > safe-extra > blocked), shadowAt, blockedBy, agedHead}.
  *
  * Backfill (EASY, Slurm sched/backfill with the head as the one shadow reservation): a later request may go ahead of a waiting head
  * that shares only the box when it fits now and (room) the head still fits afterwards on box, cpu and RAM; or (extra) it uses only
@@ -2097,6 +2097,12 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
   const ownAged = Boolean(mine) && ageMs > 0 && now - num(mine.createdAt) >= ageMs;
   const cpuReq = ownAged ? capCpu(cpuWanted) : cpuWanted;
   const passes = []; const blockedBy = []; let reservedCpu = 0;
+  // Needs of the heads this request passed without reserving anything (blocked and safe-extra passes): they start before any head
+  // behind them, so a later head's deficit is counted on top of them (else one spare could be spent against two heads).
+  let ahBox = 0; let ahRam = 0; let ahCpu = 0;
+  const cpuOfRelease = (l) => (l.kind === 'run' && !l.measure?.charge && now - num(l.startedAt) < cfg.warmingMs
+    ? Math.max(l.use?.cpu ?? 0, l.expCpu ?? declaredOf(ctx, l)) // a warming lease frees its promise too (the commit term of cpuRoom)
+    : Math.max(0, l.use?.cpu ?? 0)); // an unmeasured lease is credited nothing: the bound must not exceed what a release frees
   for (const e of ahead) {
     // A ticket ahead that is itself held or passed over cannot take anything now, so it blocks no one.
     if (passedOver(state, e)) continue;
@@ -2123,6 +2129,7 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
       const eFitsNow = boxLimit - t.held - reservedBox >= headBox;
       if (!eFitsNow) {
         passed.push(e.id); passes.push({ id: e.id, kind: 'blocked', shadowAt: 0 });
+        ahBox += headBox; ahRam += headRam > 0 ? headRam : 0; ahCpu += headCpu;
         continue;
       }
     }
@@ -2165,14 +2172,12 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     if (backfillOn && shared.length === 1 && shared[0] === BOX && !normalPass && !laneBlocked) {
       // Safe extra: the head starts when its deficit is covered by some leases releasing; the spare at that moment is bounded
       // from below over every release order (orderFreeExtra), so a request inside it cannot delay the head.
-      const cpuOfRelease = (l) => (l.kind === 'run' && !l.measure?.charge && now - num(l.startedAt) < cfg.warmingMs
-        ? Math.max(l.use?.cpu ?? 0, l.expCpu ?? declaredOf(ctx, l))
-        : Math.max(0, l.use?.cpu ?? l.expCpu ?? declaredOf(ctx, l)));
       const ox = orderFreeExtra(ctx, state, now, {
         box: boxLimit - t.held - countedExt - reservedBox, cpu: cpuRoom === null ? null : cpuRoom - reservedCpu, ram: ramFree - reservedRam,
-      }, { box: headBox, cpu: headCpu, ram: headRam > 0 ? headRam : 0 }, ramOf, cpuOfRelease);
+      }, { box: headBox + ahBox, cpu: headCpu + ahCpu, ram: (headRam > 0 ? headRam : 0) + ahRam }, ramOf, cpuOfRelease);
       if (ox && chargeReq <= ox.box && ramReq <= ox.ram && (ox.cpu === null || cpuReq <= ox.cpu)) {
         passed.push(e.id); passes.push({ id: e.id, kind: 'safe-extra', shadowAt: 0 });
+        ahBox += headBox; ahRam += headRam > 0 ? headRam : 0; ahCpu += headCpu;
         continue; // nothing reserved: the head's start is unchanged whatever this request does
       }
     }
@@ -2235,7 +2240,7 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     // No ticket ahead: the box holders (largest charge first) are what it waits on.
     blockedBy.push(...state.leases.filter((l) => charge(ctx, l) > 0).sort((a, b) => charge(ctx, b) - charge(ctx, a)).slice(0, 3).map((l) => l.id));
   }
-  const rank = { blocked: 0, room: 1, 'safe-extra': 2, extra: 2, shadow: 3 };
+  const rank = { blocked: 0, 'safe-extra': 0.5, room: 1, extra: 2, shadow: 3 };
   const top = passes.reduce((a, p) => (!a || rank[p.kind] > rank[a.kind] ? p : a), null);
   const shadows = passes.filter((p) => p.shadowAt > 0).map((p) => p.shadowAt);
   return {
