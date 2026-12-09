@@ -12,6 +12,7 @@ import {
   parseFloor, decideCompact, appendBounded, register,
   MIN_FLOOR, MAX_FLOOR, WINDOW_MARGIN, LOG_MAX_LINES, SKIP_REASON, SKIP_REASON_PREFIX,
 } from '../hooks/compact-floor.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const FLOOR = 367000;
 const WINDOW_1M = 1000000;
@@ -287,7 +288,7 @@ test('register: a trailing backslash or slash on the state dir is stripped befor
 // ---- manifest ------------------------------------------------------------
 
 test('hooks.json names the module and still carries the classic hooks', () => {
-  const j = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8'));
+  const j = hooksConfig();
   assert.deepEqual(j.modules, ['./compact-floor.mjs']);
   assert.ok(j.hooks && Object.keys(j.hooks).length >= 5, 'classic hooks survive the merge');
   assert.ok(Array.isArray(j.hooks.PreCompact), 'the existing PreCompact command hook is intact');

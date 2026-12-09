@@ -2148,6 +2148,106 @@ test('0.31.84 hook-timeout-share is judged like hook-error-share (same windows),
   assert.equal(late.status, 'flag'); assert.equal(late.newUntil, undefined);
 });
 
+// ---- 0.36.4 hook dispatcher: a handler that timed out or crashed inside the dispatcher is invisible to the harness; its hook-timing rows feed the shares ----
+// A worker's transcript line that makes one tool call (the tool_use id is the `call` of the hook-timing rows of that call).
+const toolCall = (min, id) => ({ type: 'assistant', timestamp: wts(min), requestId: `rq-${id}`, message: { role: 'assistant', model: 'claude-sonnet-4', usage: { input_tokens: 10, output_tokens: 5 }, content: [{ type: 'tool_use', id, name: 'Read', input: {} }] } });
+// A handler row as the dispatcher writes it (via "dispatch"); the dispatcher's own row has hook "dispatch" and no outcome.
+const hrow = (min, o) => ({ v: 2, at: wts(min), via: 'dispatch', hook: 'guard-x', handler: 'guard-x', event: 'PreToolUse', tool: 'Read', session_id: 'sess', outcome: 'ok', out: false, ...o });
+const putHookTiming = (rows) => putRows('hook-timing.jsonl', rows);
+
+test('0.36.4 handler timeout and crash rows feed hook-timeout-share and hook-error-share, per worker; ok, exit:2 and the dispatcher row feed neither', () => {
+  putWorker('w-to', [prompt71(0), toolCall(1, 'tu-to')]);
+  putWorker('w-crash', [prompt71(0), toolCall(1, 'tu-crash')]);
+  putWorker('w-exit1', [prompt71(0), toolCall(1, 'tu-exit1')]);
+  putWorker('w-ok', [prompt71(0), toolCall(1, 'tu-ok')]);
+  putWorker('w-block', [prompt71(0), toolCall(1, 'tu-block')]);
+  putWorker('w-disp', [prompt71(0), toolCall(1, 'tu-disp')]);
+  putHookTiming([
+    hrow(1, { call: 'tu-to', outcome: 'timeout' }),
+    hrow(1, { call: 'tu-crash', outcome: 'crash' }),
+    hrow(1, { call: 'tu-exit1', outcome: 'exit:1' }),
+    hrow(1, { call: 'tu-ok' }),
+    hrow(1, { call: 'tu-block', outcome: 'exit:2', out: true }),
+    { v: 2, at: wts(1), hook: 'dispatch', event: 'PreToolUse', call: 'tu-disp', session_id: 'sess', cpu_ms: 50, wall_ms: 60, t0: 1, t1: 61, handlers: 7, over: false, conflict: false },
+  ]);
+  const m = W.analyze({ T, nowMs: T + 3 * HOUR });
+  assert.equal(m.workers.since.n, 6);
+  assert.equal(m.workers.since.hookTimeoutWorkersPct, 16.7, 'one worker of six');
+  assert.equal(m.workers.since.hookErrorWorkersPct, 33.3, 'crash and exit:1: two of six');
+  assert.deepEqual(m.hookSignatures.since, {}, 'handler rows make no signature');
+  assert.deepEqual(m.dispatchHookRows.since, { timeout: 1, error: 2 });
+});
+
+test('0.36.4 a handler row is told to its worker by tool call id, else by agent_id; a row with neither counts in dispatchHookRows only', () => {
+  putWorker('byagent', [prompt71(0)]);
+  putWorker('plain', [prompt71(0), toolCall(1, 'tu-p')]);
+  putHookTiming([
+    hrow(2, { event: 'SubagentStop', tool: null, agent_id: 'byagent', outcome: 'timeout' }),
+    hrow(2, { event: 'SessionStart', tool: null, outcome: 'crash' }), // a lead's session event: no worker owns it
+    hrow(2, { call: 'tu-of-the-lead', outcome: 'crash' }), // a lead's tool call: in no worker's transcript
+  ]);
+  const m = W.analyze({ T, nowMs: T + 3 * HOUR });
+  assert.equal(m.workers.since.hookTimeoutWorkersPct, 50, 'the agent_id row reaches worker byagent');
+  assert.equal(m.workers.since.hookErrorWorkersPct, 0);
+  assert.deepEqual(m.dispatchHookRows.since, { timeout: 1, error: 2 });
+});
+
+test('0.36.4 a worker with several failing handlers counts once; a transcript timeout of the same worker adds none; rows outside the analysed span or in the baseline are placed by their time', () => {
+  putWorker('multi', [prompt71(0), toolCall(1, 'tu-m1'), toolCall(2, 'tu-m2'), attach(3, { type: 'hook_cancelled', command: 'node dispatch.mjs', timedOut: true })]);
+  putWorker('other', [prompt71(0)]);
+  putHookTiming([
+    hrow(1, { call: 'tu-m1', outcome: 'timeout' }), hrow(1, { call: 'tu-m1', handler: 'guard-y', hook: 'guard-y', outcome: 'timeout' }), hrow(2, { call: 'tu-m2', outcome: 'crash' }),
+    { ...hrow(0, { call: 'tu-m1', outcome: 'timeout' }), at: new Date(T - 30 * DAY).toISOString() }, // older than the baseline window: not read
+    { ...hrow(0, { outcome: 'timeout' }), at: new Date(T - 3 * DAY).toISOString() }, // baseline window, no worker
+  ]);
+  const m = W.analyze({ T, nowMs: T + 3 * HOUR });
+  assert.equal(m.workers.since.hookTimeoutWorkersPct, 50);
+  assert.equal(m.workers.since.hookErrorWorkersPct, 50);
+  assert.deepEqual(m.dispatchHookRows, { since: { timeout: 2, error: 1 }, base: { timeout: 1, error: 0 } });
+});
+
+test('0.36.4 a log with no dispatcher rows reads exactly as before: standalone rows and fine handler rows change nothing', () => {
+  const mk = () => { putWorker('a', [prompt71(0), toolCall(1, 'tu-a'), attach(2, { type: 'hook_cancelled', command: 'node x.mjs', timedOut: true })]); putWorker('b', [prompt71(0), toolCall(1, 'tu-b'), attach(2, { type: 'hook_non_blocking_error', command: 'node x.mjs', stderr: 'x', exitCode: 1 })]); putWorker('c', [prompt71(0)]); };
+  mk();
+  const before = W.analyze({ T, nowMs: T + 3 * HOUR });
+  assert.equal(before.workers.since.hookTimeoutWorkersPct, 33.3);
+  assert.equal(before.workers.since.hookErrorWorkersPct, 33.3);
+  assert.equal(before.dispatchHookRows, undefined);
+  // Standalone rows (no via), even ones that carry an outcome field, and handler rows that are fine: the same numbers.
+  putHookTiming([
+    { v: 2, at: wts(1), hook: 'bash-exit', event: 'PostToolUse', tool: 'Read', call: 'tu-a', session_id: 'sess', cpu_ms: 40, wall_ms: 50, t0: 1, t1: 51 },
+    { v: 2, at: wts(1), hook: 'bash-exit', event: 'PostToolUse', tool: 'Read', call: 'tu-b', session_id: 'sess', cpu_ms: 40, wall_ms: 50, t0: 1, t1: 51, outcome: 'timeout' },
+    hrow(1, { call: 'tu-a' }), hrow(1, { call: 'tu-b', out: true, outcome: 'exit:0' }),
+  ]);
+  const after = W.analyze({ T, nowMs: T + 3 * HOUR });
+  assert.deepEqual(after.workers, before.workers);
+  assert.deepEqual(after.hookSignatures, before.hookSignatures);
+  assert.equal(after.dispatchHookRows, undefined);
+});
+
+test('0.36.4 the rotated hook-timing file is read too, and a synthetic live-check session never counts', () => {
+  putWorker('rot', [prompt71(0), toolCall(1, 'tu-rot')]);
+  putRows('hook-timing.1.jsonl', [hrow(1, { call: 'tu-rot', outcome: 'timeout' }), hrow(1, { call: 'tu-rot', outcome: 'crash', session_id: 'live-check' })]);
+  const m = W.analyze({ T, nowMs: T + 3 * HOUR });
+  assert.equal(m.workers.since.hookTimeoutWorkersPct, 100);
+  assert.equal(m.workers.since.hookErrorWorkersPct, 0);
+});
+
+test('0.36.4 handlerFailureKind: timeout, crash and a non-zero exit other than 2 only, and only for handler rows', () => {
+  const k = W.handlerFailureKind;
+  assert.equal(k({ via: 'dispatch', hook: 'h', outcome: 'timeout' }), 'timeout');
+  assert.equal(k({ via: 'dispatch', hook: 'h', outcome: 'crash' }), 'error');
+  assert.equal(k({ via: 'dispatch', hook: 'h', outcome: 'exit:1' }), 'error');
+  assert.equal(k({ via: 'dispatch', hook: 'h', outcome: 'exit:137' }), 'error');
+  assert.equal(k({ via: 'dispatch', hook: 'h', outcome: 'exit:2' }), null, 'a deliberate block');
+  assert.equal(k({ via: 'dispatch', hook: 'h', outcome: 'exit:0' }), null);
+  assert.equal(k({ via: 'dispatch', hook: 'h', outcome: 'ok' }), null);
+  assert.equal(k({ via: 'dispatch', hook: 'h' }), null);
+  assert.equal(k({ hook: 'h', outcome: 'timeout' }), null, 'a standalone row is not a handler row');
+  assert.equal(k({ via: 'dispatch', hook: 'dispatch', outcome: 'timeout' }), null, 'the dispatcher row is not a handler row');
+  assert.equal(k(null), null);
+});
+
 test('0.31.84 new-metric grace covers guard keys and metrics the plugin adds, never hook signatures; the option is read', () => {
   // The rule: a metric kind the plugin newly adds (METRIC_FIRST_SEEN) or a guard key first seen shortly before the install is report-only; a hook-signature key is always judged.
   const Tn = Date.parse('2026-11-20T00:00:00Z');

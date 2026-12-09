@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { makeFixture, runHook, readJsonl } from './helpers.mjs';
 import { workerWaitPattern, workerWaitHint } from '../hooks/lib/poll-guard.mjs';
 import { matchRules, readRules } from '../hooks/lib/rules.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const MATCH = [
   ['gh pr checks 31', 'gh-check'],
@@ -165,7 +166,7 @@ test('rule: worker-one-wait is a builtin spawn rule, short, and follows worker_w
 });
 
 test('hooks.json matcher covers Bash and PowerShell for poll-guard', () => {
-  const hooks = JSON.parse(readFileSync(new URL('../hooks/hooks.json', import.meta.url), 'utf8'));
+  const hooks = hooksConfig();
   const entry = hooks.hooks.PreToolUse.find((e) => e.hooks.some((h) => (h.args || []).some((a) => a.endsWith('hooks/poll-guard.mjs'))));
   assert.ok(entry);
   assert.equal(entry.matcher, '^(ScheduleWakeup|Monitor|Bash|PowerShell)$');

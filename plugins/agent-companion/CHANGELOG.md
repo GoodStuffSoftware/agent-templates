@@ -2,11 +2,18 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## Unreleased
+
+- **A small job may use the box units an aged request leaves idle, when it cannot delay that request.** Since 0.36.3, once a waiting request had been passed 6 times or had aged past 10 minutes, every job behind it waited, even with half the box idle. A job now goes ahead when its box units, RAM and cpu fit in what the request is guaranteed to have spare at its start, whichever running jobs finish first and however long they run. These passes do not count toward the 6-pass limit. `admission.shadowBackfill: false` turns them off.
+- **An aged request's cpu need is capped when judging what a job leaves it,** and the cpu that a still-starting job has promised counts as freed when that job releases, so the test no longer fails on a request that declares more cpu than the machine will ever show busy.
+- **`vitest-full` declares 8 box units, not 12.** No measured full test run used more than 8.2 cores, and a request of 12 of 16 could not start while any 5 units were held.
+
 ## 0.36.3 — 2026-12-09
 
 - **A request waiting for a lane no longer freezes the queue.** After 10 minutes, a first-in-line request blocked only on a named lane such as `app-e2e` stopped every box-only job behind it, even with most of the box idle. Box-only jobs now go ahead of it as long as its box units and RAM still fit.
+- **Jobs no longer queue behind a request that cannot start anyway.** A waiting request whose box units do not fit now, with or without the job behind it, no longer holds that job back. The job goes ahead, at most 6 times per waiting request, and that request keeps its place. Before, two large requests at the front could hold back every small job while most of the box sat idle.
 - **The aging cap now lowers the cpu a waiting request needs.** After 10 minutes a request starts once a quarter of the box budget is idle beyond the reserve (4 cores here); before, the cap could never fall below what the request had declared.
-- **Waits name their real cause.** Status and the shared-resources line say `for cpu (5.8 free)` when the cpu test blocks and `behind 1)` when a request waits in line, and the line shows how many cores are busy. Grant rows record those waits under `cpu` and `queue` instead of `box`.
+- **Waits name their real cause.** Status and the shared-resources line say `for cpu (5.8 free)` when the cpu test blocks and `behind 1)` when a request waits in line, and a sampled status also shows how many cores are busy (the session line shows only `behind 1)`, since it does not sample). Grant rows record those waits under `cpu` and `queue` instead of `box`.
 - **Turn it off.** `admission.shadowBackfill: false` or `admission.headAgeMinutes: 0` each bring back the earlier pass rule, without the lane change.
 
 ## 0.36.2 — 2026-12-09

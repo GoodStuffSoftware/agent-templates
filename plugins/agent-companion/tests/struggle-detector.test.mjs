@@ -9,6 +9,7 @@ import {
   scorePrompt, step, emptyState, loadUserPatterns, operatorMessage, leadMessage, liveEffort,
   WINDOW, COOLDOWN, MAX_FIRES,
 } from '../hooks/lib/struggle.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const HOOK = 'hooks/struggle-detector.mjs';
 const score = (t, o) => scorePrompt(t, o).n;
@@ -303,7 +304,7 @@ test('hook: fails open on empty, garbage and unwritable state', () => {
 });
 
 test('hooks.json registers the detector on UserPromptSubmit', () => {
-  const h = JSON.parse(readFileSync(new URL('../hooks/hooks.json', import.meta.url), 'utf8'));
+  const h = hooksConfig();
   const cmds = h.hooks.UserPromptSubmit.flatMap((g) => g.hooks.map((x) => x.args.join(' ')));
   assert.ok(cmds.some((c) => c.endsWith('hooks/struggle-detector.mjs')));
 });

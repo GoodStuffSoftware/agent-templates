@@ -8,7 +8,7 @@ import './isolate.mjs';
 import { existsSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { appendUsage } from '../scripts/lib/live-capacity.mjs';
-import { BACKFILL_MAX_PASSES, resourceStatus, grantsSummary } from '../scripts/ci-budget.mjs';
+import { BACKFILL_MAX_PASSES, orderFreeExtra, resourceStatus, grantsSummary } from '../scripts/ci-budget.mjs';
 import { makeWorld, baseRules, settle } from './resource-queue-world.mjs';
 
 const MB = 1024 * 1024;
@@ -239,14 +239,14 @@ test('aging: nothing may go ahead of an aged head, even a short job with a shado
     await settle(20);
     assert.ok(s.lease && !s.lease.off, 'at 8 minutes the head is not aged: the short job still passes');
     s.lease.release();
-    w.t += 2.5 * MIN; await settle(10);
+    w.t += 2.5 * MIN; w.busy = 25; await settle(10); // aged: its capped need is a quarter of the budget (4 cores), 3 are free
     const s2 = want(w, { box: 1, label: 'short job', cls: 'short', pid: 9011 });
     await settle(20);
-    assert.equal(head.lease, null, 'the head cannot start either: 6 free cores');
+    assert.equal(head.lease, null, 'the head cannot start either: 3 free cores');
     assert.equal(s2.lease, null, 'the aged head blocks every pass');
     w.busy = 14;
     await settle(20);
-    assert.ok(head.lease && !head.lease.off, 'the head starts when 8 cores are free');
+    assert.ok(head.lease && !head.lease.off, 'the head starts when its capped 4 cores are free');
     assert.equal(rowOf(w, 'big job').agedHead, true);
     await s2.p; s2.lease.release(); head.lease.release(); await finish(h1, h2);
   } finally { w.done(); }
@@ -443,7 +443,7 @@ test('lane relief: a request that also wants app-e2e stays strict FIFO behind th
 test('lane relief: the head box still has to fit after the grant, and no shadow or extra pass goes past an aged head', async () => {
   const w = world();
   try {
-    await seed(w, { cls: 'short', label: 'short-job', box: 1, durMs: 30_000 });
+    await seed(w, { cls: 'short', label: 'short-job', box: 6, cpuP90: 6, durMs: 30_000 }); // history says it really uses 6 cores
     const { lane, h2, h3, head } = await laneJam(w);
     const s = want(w, { box: 6, label: 'short-job', cls: 'short', pid: 9140 }); // 16 - 3 - 6 = 7 left, the head wants 8
     await settle(20);
@@ -452,22 +452,92 @@ test('lane relief: the head box still has to fit after the grant, and no shadow 
   } finally { w.done(); }
 });
 
-test('aged head blocked on box units: box-only jobs are still refused, and their wait is filed under queue', async () => {
+test('aged head blocked on box units: a small job goes ahead as a blocked pass (F4) until the pass cap, then waits under queue', async () => {
   const w = world();
   try {
     const hold = await w.acq({ box: 6, label: 'big-holder', pid: 9001 });
     w.busy = 6;
-    const head = want(w, { box: 12, label: 'head-box', pid: 9003 }); // 10 free, wants 12
+    const head = want(w, { box: 12, label: 'head-box', pid: 9003 }); // 10 free, wants 12: cannot start with or without the request
     await settle(10);
     w.t += 11 * MIN; await settle(10);
     const s = want(w, { box: 1, label: 'small-job', pid: 9150 });
     await settle(20);
     assert.equal(head.lease, null);
-    assert.equal(s.lease, null, 'nothing goes ahead of an aged head waiting on the box');
-    hold.release(); await head.p; head.lease.release(); await s.p; s.lease.release();
-    const row = rowOf(w, 'small-job');
+    assert.ok(s.lease && !s.lease.off, 'the head cannot start now anyway: a blocked pass');
+    assert.equal(rowOf(w, 'small-job').backfillKind, 'blocked');
+    s.lease.release();
+    writeFileSync(join(w.dir, `ticket-${w.tickets()[0].id}.passed`), String(BACKFILL_MAX_PASSES));
+    // box:5 is over the head's guaranteed spare (6 held, deficit 2: spare 4), so no safe-extra pass either
+    const s2 = want(w, { box: 5, label: 'small-job-2', pid: 9151 });
+    await settle(20);
+    assert.equal(s2.lease, null, 'at the pass cap an aged head holds the queue again');
+    hold.release(); await head.p; head.lease.release(); await s2.p; s2.lease.release();
+    const row = rowOf(w, 'small-job-2');
     assert.ok(row.limiting.includes('queue'));
     assert.ok(row.waitedBy.queue > 0);
+  } finally { w.done(); }
+});
+
+/** The live case: held 3 of 16 (13 free), #1 box:8 + app-e2e aged, #2 box:8 waiting; later small jobs. */
+async function f4Jam(w) {
+  const j = await laneJam(w);
+  const head2 = want(w, { box: 8, label: 'head-box-8', pid: 9200 });
+  await settle(10);
+  assert.equal(head2.lease, null);
+  return { ...j, head2 };
+}
+
+test('F4: behind a lane-blocked head and a box:8 head that cannot start, box:1 and box:2 go ahead; box:6 is refused by present room', async () => {
+  const w = world();
+  try {
+    const { lane, h2, h3, head, head2 } = await f4Jam(w);
+    const s1 = want(w, { box: 1, label: 'small-job-1', pid: 9201 });
+    await settle(20);
+    assert.ok(s1.lease && !s1.lease.off, 'box:1 goes ahead');
+    assert.equal(rowOf(w, 'small-job-1').backfilled, true);
+    const s2 = want(w, { box: 2, label: 'small-job-2', pid: 9202 });
+    await settle(20);
+    assert.ok(s2.lease && !s2.lease.off, 'box:2 goes ahead');
+    const s6 = want(w, { box: 6, label: 'small-job-6', pid: 9206 });
+    await settle(20);
+    assert.equal(s6.lease, null, '16 - 6 held - 6 = 4 left for the first head that needs 8');
+    s1.lease.release(); s2.lease.release(); lane.release();
+    await head.p; head.lease.release(); await head2.p; head2.lease.release(); await s6.p; s6.lease.release(); h2.release(); h3.release();
+  } finally { w.done(); }
+});
+
+test('F4: starvation guard, a head passed 6 times is not passed a 7th time', async () => {
+  const w = world();
+  try {
+    const { lane, h2, h3, head, head2 } = await f4Jam(w);
+    const id2 = w.tickets().find((t) => t.pid === 9200).id;
+    writeFileSync(join(w.dir, `ticket-${id2}.passed`), String(BACKFILL_MAX_PASSES));
+    const s = want(w, { box: 1, label: 'small-job', pid: 9210 });
+    await settle(20);
+    assert.equal(s.lease, null, 'the cap is reached');
+    lane.release(); await head.p; head.lease.release(); await head2.p; head2.lease.release(); await s.p; s.lease.release(); h2.release(); h3.release();
+  } finally { w.done(); }
+});
+
+test('F4: admission.shadowBackfill false restores the earlier refusal', async () => {
+  const w = world({ rules: { ...baseRules(), rules: [], admission: { shadowBackfill: false } } });
+  try {
+    const { lane, h2, h3, head, head2 } = await f4Jam(w);
+    const s = want(w, { box: 1, label: 'small-job', pid: 9220 });
+    await settle(20);
+    assert.equal(s.lease, null, 'no blocked pass with the switch off');
+    lane.release(); await head.p; head.lease.release(); await head2.p; head2.lease.release(); await s.p; s.lease.release(); h2.release(); h3.release();
+  } finally { w.done(); }
+});
+
+test('F4: admission.headAgeMinutes 0 restores the earlier refusal', async () => {
+  const w = world({ rules: { ...baseRules(), rules: [], admission: { headAgeMinutes: 0 } } });
+  try {
+    const { lane, h2, h3, head, head2 } = await f4Jam(w);
+    const s = want(w, { box: 1, label: 'small-job', pid: 9221 });
+    await settle(20);
+    assert.equal(s.lease, null, 'no blocked pass with aging off');
+    void lane; void h2; void h3; void head; void head2; // left held: w.done() closes the world
   } finally { w.done(); }
 });
 
@@ -498,7 +568,7 @@ test('the waiting reason names cpu with the free cores, and the grant row files 
     const st = resourceStatus({ ...w.opts, sample: true });
     const e = st.queue[0];
     assert.deepEqual(e.blockedBy, ['cpu']);
-    assert.equal(e.cpuFree, 5.8);
+    assert.equal(e.cpuFree, 4.8); // 28 - 22.2 busy, less the 1 core the warming holder has promised
     w.busy = 0; await settle(20); await head.p;
     head.lease.release(); holder.release();
     const row = rowOf(w, 'head-cpu');
@@ -516,8 +586,197 @@ for (const off of ['shadowBackfill', 'headAgeMinutes']) test(`kill switch: admis
     const { lane, h2, h3, head } = await laneJam(w);
     const s = want(w, { box: 1, label: 'small-job', pid: 9160 });
     await settle(20);
-    if (off === 'headAgeMinutes') assert.ok(s.lease && !s.lease.off, 'no aging: the 0.36.1 room pass');
-    else assert.equal(s.lease, null, 'shadowBackfill off keeps the 0.36.2 aging stop');
+    assert.equal(s.lease, null, 'either switch alone leaves the 0.36.2 pass rule (no history: no shadow or extra pass past a cpu-short head)');
+    w.busy = 0; // without aging the cpu-short head only starts once the load drops
     lane.release(); await head.p; head.lease.release(); await s.p; s.lease.release(); h2.release(); h3.release();
   } finally { w.done(); }
+});
+
+// ---------------------------------------------------------------- 0.36.4: safe extra past a head that blocks
+
+const ctxOf = () => ({ heavyCost: 3, now: () => 0, rules: {}, budget: 16, cores: 16 });
+const lease = (units, over = {}) => ({ id: `l${units}-${Math.random()}`, kind: 'full', units, heavy: 0, ramMb: 0, startedAt: 0, ...over });
+const ramOfL = (l) => l.ramMb ?? 0;
+const cpuOfL = (l) => l.units;
+const FREE = (box, cpu = 10, ram = 1e9) => ({ box, cpu, ram });
+const NEED = (box, cpu = 0, ram = 0) => ({ box, cpu, ram });
+const extra = (leases, free, need, cpuOf = cpuOfL) => orderFreeExtra(ctxOf(), { leases }, 0, free, need, ramOfL, cpuOf);
+
+test('orderFreeExtra: one lease of 8, free 8, need 12 leaves 4 spare', () => {
+  assert.equal(extra([lease(8)], FREE(8), NEED(12)).box, 4);
+});
+
+test('orderFreeExtra: the spare holds for every release order (3, 5, 6; free 2; need 10 gives 0, not the 3 one order shows)', () => {
+  // Deficit 8: subsets reaching it total 8, 9, 11 or 14. The 3 + 6 = 9 order alone would say 1; 3 + 5 = 8 gives 0.
+  assert.equal(extra([lease(3), lease(5), lease(6)], FREE(2), NEED(10)).box, 0);
+});
+
+test('orderFreeExtra: no spare bound when the releasable leases cannot cover the deficit', () => {
+  assert.equal(extra([lease(8, { boundPid: 4242 }), lease(4)], FREE(4), NEED(12)), null, 'a pid-bound daemon never releases');
+});
+
+test('orderFreeExtra: a head that is not box-short has no bound', () => {
+  assert.equal(extra([lease(8)], FREE(12), NEED(12)), null);
+  assert.equal(extra([lease(8)], FREE(16), NEED(12)), null);
+});
+
+test('orderFreeExtra: a warming lease credits its declared cpu, not its first reading', () => {
+  const l = lease(8, { kind: 'run', use: { cpu: 0.05 } });
+  const cpuOf = (x) => Math.max(x.use?.cpu ?? 0, x.expCpu ?? x.units);
+  assert.equal(extra([l], FREE(8, 5.4), NEED(12, 4), cpuOf).cpu, 5.4 + 8 - 4);
+});
+
+test('orderFreeExtra: an unmeasured cpu stays unmeasured', () => {
+  assert.equal(extra([lease(8)], { box: 8, cpu: null, ram: 1e9 }, NEED(12, 4)).cpu, null);
+});
+
+test('orderFreeExtra: RAM spare uses the least RAM a covering subset releases', () => {
+  const r = extra([lease(4, { ramMb: 1000 }), lease(4, { ramMb: 5000 })], FREE(4, 10, 2000), NEED(8, 0, 500));
+  assert.equal(r.ram, 2000 + 1000 - 500);
+  assert.equal(r.box, 0, 'either lease alone covers the deficit of 4');
+});
+
+/**
+ * The live case: one holder keeps 8 of 16, the head wants box:12 and has aged; outside load leaves a little cpu. Optionally the
+ * head has been passed BACKFILL_MAX_PASSES times, so the blocked pass (F4) is spent.
+ */
+async function agedBoxJam(w, { passed = BACKFILL_MAX_PASSES, busy = 14.6, age = true } = {}) {
+  const hold = await w.acq({ box: 8, label: 'big-holder', pid: 9001 });
+  w.busy = busy;
+  const head = want(w, { box: 12, label: 'head-box-12', pid: 9003 });
+  await settle(10);
+  assert.equal(head.lease, null, 'the head waits: 8 free, wants 12');
+  if (age) { w.t += 11 * MIN; await settle(10); }
+  writeFileSync(join(w.dir, `ticket-${w.tickets()[0].id}.passed`), String(passed));
+  return { hold, head };
+}
+const headPassed = (w) => Number(readFileSync(join(w.dir, `ticket-${w.tickets().find((t) => t.pid === 9003).id}.passed`), 'utf8'));
+
+test('safe extra: past an aged head at the pass cap, a box:4 job goes ahead, box:8 does not, and the head spends no pass', async () => {
+  const w = world();
+  try {
+    const { hold, head } = await agedBoxJam(w);
+    const s4 = want(w, { box: 4, label: 'small-job-4', pid: 9301 });
+    await settle(20);
+    assert.ok(s4.lease && !s4.lease.off, 'box:4 cannot delay the head: 8 free + 8 released - 4 = 12');
+    const row = rowOf(w, 'small-job-4');
+    assert.equal(row.backfilled, true);
+    assert.equal(row.backfillKind, 'safe-extra');
+    assert.equal(headPassed(w), BACKFILL_MAX_PASSES, 'a safe pass is not counted on the head');
+    const s8 = want(w, { box: 8, label: 'small-job-8', pid: 9302 });
+    await settle(20);
+    assert.equal(s8.lease, null, 'box:8 would take units the head needs');
+    s4.lease.release(); hold.release(); await head.p; head.lease.release(); await s8.p; s8.lease.release();
+  } finally { w.done(); }
+});
+
+test('safe extra: regression, head box:12, 8 held by one lease, waiters box:4 and box:8: only box:4 passes', async () => {
+  const w = world();
+  try {
+    const { hold, head } = await agedBoxJam(w);
+    const a = want(w, { box: 4, label: 'waiter-4', pid: 9311 });
+    await settle(20);
+    const b = want(w, { box: 8, label: 'waiter-8', pid: 9312 });
+    await settle(20);
+    assert.ok(a.lease && !a.lease.off, 'box:4 passes');
+    assert.equal(b.lease, null, 'box:8 waits');
+    assert.equal(head.lease, null);
+    a.lease.release(); hold.release(); await head.p; head.lease.release(); await b.p; b.lease.release();
+  } finally { w.done(); }
+});
+
+test('safe extra: once a box:4 job holds its units the head has no spare left, a second box:4 job waits', async () => {
+  const w = world();
+  try {
+    const { hold, head } = await agedBoxJam(w);
+    const a = want(w, { box: 4, label: 'small-a', pid: 9321 });
+    await settle(20);
+    assert.ok(a.lease && !a.lease.off);
+    const b = want(w, { box: 4, label: 'small-b', pid: 9322 });
+    await settle(20);
+    assert.equal(b.lease, null, 'deficit is now 8 and the cheapest cover (8) leaves 0');
+    a.lease.release(); hold.release(); await head.p; head.lease.release(); await b.p; b.lease.release();
+  } finally { w.done(); }
+});
+
+test('safe extra: a head that is not aged but at the pass cap is still passed within the spare', async () => {
+  const w = world();
+  try {
+    const { hold, head } = await agedBoxJam(w, { age: false, busy: 6 });
+    const s = want(w, { box: 4, label: 'small-job', pid: 9331 });
+    await settle(20);
+    assert.ok(s.lease && !s.lease.off);
+    assert.equal(rowOf(w, 'small-job').backfillKind, 'safe-extra');
+    s.lease.release(); hold.release(); await head.p; head.lease.release();
+  } finally { w.done(); }
+});
+
+test('safe extra: admission.shadowBackfill false turns it off', async () => {
+  const w = world({ rules: { ...baseRules(), rules: [], admission: { shadowBackfill: false } } });
+  try {
+    const { hold, head } = await agedBoxJam(w);
+    const s = want(w, { box: 4, label: 'small-job', pid: 9341 });
+    await settle(20);
+    assert.equal(s.lease, null);
+    hold.release(); await head.p; head.lease.release(); await s.p; s.lease.release();
+  } finally { w.done(); }
+});
+
+test('safe extra: a head blocked on a named lane keeps lane relief (a room pass), not safe extra', async () => {
+  const w = world();
+  try {
+    const { lane, h2, h3, head } = await laneJam(w);
+    const s = want(w, { box: 2, label: 'small-job', pid: 9351 });
+    await settle(20);
+    assert.ok(s.lease && !s.lease.off);
+    assert.equal(rowOf(w, 'small-job').backfillKind, 'room');
+    s.lease.release(); lane.release(); await head.p; head.lease.release(); h2.release(); h3.release();
+  } finally { w.done(); }
+});
+
+test('safe extra: with two box-short heads ahead one spare is not spent against both', async () => {
+  const w = world();
+  try {
+    const a = await w.acq({ box: 7, label: 'holder-a', pid: 9401 });
+    const b = await w.acq({ box: 7, label: 'holder-b', pid: 9402 });
+    w.busy = 2;
+    const h1 = want(w, { box: 8, label: 'head-1', pid: 9403 });
+    const h2 = want(w, { box: 8, label: 'head-2', pid: 9404 });
+    await settle(10);
+    assert.equal(h1.lease, null);
+    assert.equal(h2.lease, null);
+    w.t += 11 * MIN; await settle(10);
+    for (const tk of w.tickets().filter((q) => q.pid === 9403 || q.pid === 9404)) writeFileSync(join(w.dir, `ticket-${tk.id}.passed`), String(BACKFILL_MAX_PASSES));
+    // Each head alone has a spare of 1 (7 + 2 free covers 8 with 1 over), but R would be held against both: after head-1 starts
+    // and holder-b ends, head-2 has 16 - 8 - 1 = 7 free, short of its 8.
+    const r = want(w, { box: 1, label: 'small-r', pid: 9405 });
+    await settle(20);
+    assert.equal(r.lease, null, 'the spare of head-1 is spoken for: head-2 starts after it on the same units');
+    a.release(); b.release(); await h1.p; h1.lease.release(); await h2.p; h2.lease.release(); await r.p; r.lease.release();
+  } finally { w.done(); }
+});
+
+test('orderFreeExtra: never above the true spare at the head start, for every release order (brute force)', () => {
+  let seed = 12345;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+  for (let n = 0; n < 200; n += 1) {
+    const k = 1 + Math.floor(rnd() * 5);
+    const leases = Array.from({ length: k }, () => lease(1 + Math.floor(rnd() * 6), { ramMb: Math.floor(rnd() * 2000) }));
+    const freeBox = Math.floor(rnd() * 4);
+    const need = freeBox + 1 + Math.floor(rnd() * 8);
+    const r = extra(leases, FREE(freeBox, 10, 1000), NEED(need, 0, 200));
+    // Walk every release order; the head starts at the first prefix whose box total covers the need.
+    const perm = (xs) => (xs.length < 2 ? [xs] : xs.flatMap((x, i) => perm([...xs.slice(0, i), ...xs.slice(i + 1)]).map((p) => [x, ...p])));
+    for (const order of perm(leases)) {
+      let box = freeBox; let ram = 1000; let started = false;
+      for (const l of order) {
+        box += l.units; ram += l.ramMb;
+        if (box >= need) { started = true; break; }
+      }
+      if (!started) { assert.equal(r, null, 'covered by no order: no bound'); continue; }
+      assert.ok(r, 'a covering order exists, so there is a bound');
+      assert.ok(r.box <= box - need + 1e-9, `box spare ${r.box} above the true ${box - need}`);
+      assert.ok(r.ram <= ram - 200 + 1e-9, `ram spare ${r.ram} above the true ${ram - 200}`);
+    }
+  }
 });

@@ -8,13 +8,14 @@ import { makeFixture, runHook, PLUGIN_ROOT } from './helpers.mjs';
 import {
   PUBLISH_NOTE, WINDOW_NOTE, CHIP_NOTE, claim, stateFilePath, CLAIM_KEEP_MS, addsUnhiddenSpawn, signoffQuestion, isSpawnTask,
 } from '../hooks/lib/advisory-a.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const note = (r) => r.json && r.json.hookSpecificOutput && r.json.hookSpecificOutput.additionalContext;
 const quiet = (r) => { assert.equal(r.status, 0); assert.equal(r.stdout.trim(), ''); };
 const OFF = (k) => ({ env: { [`CLAUDE_PLUGIN_OPTION_${k}`]: 'false' } });
 
 test('hooks.json registers the three hooks with the right matchers', () => {
-  const j = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks/hooks.json'), 'utf8'));
+  const j = hooksConfig();
   const find = (f) => j.hooks.PreToolUse.find((e) => e.hooks.some((h) => h.args.some((a) => a.endsWith(f))));
   assert.equal(find('publish-check.mjs').matcher, '^(Artifact|AskUserQuestion)$');
   assert.equal(find('window-check.mjs').matcher, '^(Write|Edit)$');

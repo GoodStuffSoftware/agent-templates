@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, utimesSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, PLUGIN_ROOT } from './helpers.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const HOOK = 'hooks/advisory-b.mjs';
 const SID = 'lead-sess-1';
@@ -243,7 +244,7 @@ test('malformed stdin and unknown events fail open with no output', () => {
 });
 
 test('registration: hooks.json wires the events and plugin.json declares the options defaulting on', () => {
-  const h = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const h = hooksConfig().hooks;
   const has = (ev, matcher, event) => (h[ev] || []).some((g) => (g.matcher || '') === matcher
     && g.hooks.some((x) => (x.args || []).some((a) => String(a).endsWith('advisory-b.mjs')) && x.args.includes(event)));
   assert.ok(has('PreToolUse', '^SendMessage$', 'send'));

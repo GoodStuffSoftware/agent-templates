@@ -10,6 +10,7 @@ import { makeFixture, runHook, decisionOf, readJsonl, PLUGIN_ROOT } from './help
 import {
   tagOf, TAGS, DENY_REASON, modeFrom, sessionRecord, parentOf, resolveTargetSession, sessionForAddress, STANDING_RULE_TEXT,
 } from '../hooks/lib/coordinator-gate.mjs';
+import { hooksConfig } from './lib/registrations.mjs';
 
 const COORD = 'local_orchard-coord-0001'; // the coordinator
 const CHILD = 'local_orchard-child-0002'; // started by COORD
@@ -148,7 +149,7 @@ test('hook: the mcp send_message form is gated the same way (session_id is the t
 });
 
 test('hook: hooks.json registers it on both send tools, and the option is declared with default block', () => {
-  const hooks = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks.PreToolUse;
+  const hooks = hooksConfig().hooks.PreToolUse;
   const entry = hooks.find((h) => h.hooks.some((x) => x.args.some((a) => a.endsWith('hooks/coordinator-gate.mjs'))));
   assert.ok(entry, 'registered');
   const re = new RegExp(entry.matcher);
