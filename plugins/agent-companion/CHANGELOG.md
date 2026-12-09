@@ -2,6 +2,16 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.6 — 2026-12-09
+
+- **A loop that waits and re-checks is refused, not slowed down.** A Bash or PowerShell loop, or a Monitor command, that sleeps and re-checks a file, a log, CI, a process or anything else started a process every pass, outside the resource queue, and loaded the whole PC. The hook now refuses it at any sleep length: `while` or `until` with a sleep, PowerShell `do`/`while`, a counted `for` or `foreach`, and a loop that re-checks with no pause at all. The refusal names the one alternative that fits what the loop waits on: a background command with a timeout and its exit notice, the PR wait script for CI, one `Wait-Process` with a timeout, a file watcher with a timeout, or a subagent's task notice.
+- **The 2 second pause is gone.** 0.36.4 inserted a pause into a loop with no sleep; that rewrite no longer exists, and a loop with no sleep that re-checks is refused instead. `poll_guard_busy_loop` takes `deny` (default), `warn` or `off`; the old value `rewrite` now means `deny`, and `false` or `0` still mean off.
+- **Left alone.** A `for` over a list of work items, even with a pacing sleep, as long as it never breaks on a re-check; `while read` streams; compute loops with no wait and no outside read; a walk up the parent chain; and text inside quotes, heredocs and here-strings.
+- **The wait-loop cap only sees loops in `warn` or `off`.** `wait_loop_cap_minutes` caps a background loop with a `sleep`, but the guard now refuses that loop before the cap runs, so the cap applies only when `poll_guard_busy_loop` is `warn` or `off`.
+- **A process check next to a blocking call is refused.** A `while` loop that tests a process (`Get-Process`, `tasklist`, `pgrep`) beside `Wait-Process`, `timeout` or another blocking call is refused with the process alternative. Before, the blocking call was read as the loop's pause and the loop passed.
+- **A loop wrapped in `bash -c` is still a loop.** The program quoted for `bash -c`, `sh -c` or `pwsh -Command` is checked too, so `timeout 600 bash -c 'until ...'` is refused. A `gh` call that changes something (merge, create, rerun) is work, not a CI re-check, and an argument-parsing loop that `shift`s passes.
+- **Logs.** Refusals of a shell call are `busy-loop-denied` rows in `resource-gate.jsonl` with kind `loop-<what>` (a Monitor refusal is written to `denials.jsonl` only); `busy-loop-rewritten` rows end ([TELEMETRY.md](docs/TELEMETRY.md)). Every other guard's verdicts are unchanged.
+
 ## 0.36.5 — 2026-12-09
 
 - **Agent-tool tick moved back to its own process.** After an Agent call, the advisory-b tick (keep-warm line, overdue-worker and long-run notes) ran out its 5 second limit in 8 of 44 runs in 0.36.4, against 0 of 30 as its own process in 0.36.3. It is back in its own process; every other tool's tick stays in a worker thread, where it got faster. The exact blocking call was not found (no sleeping lock or retry is on that path); the cause is not established, so the effect is unmeasured until after install.

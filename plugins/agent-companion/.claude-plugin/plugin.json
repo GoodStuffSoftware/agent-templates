@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.36.5",
+  "version": "0.36.6",
   "license": "PolyForm-Small-Business-1.0.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
@@ -1005,9 +1005,9 @@
     },
     "poll_guard_busy_loop": {
       "type": "string",
-      "title": "Busy-loop guard (rewrite | warn | off)",
-      "description": "Default rewrite. A Bash or PowerShell loop that polls something outside the shell (a command such as `grep`, `cat`, `ls`, `gh` or `curl`, or a file test) and never pauses starts its check as fast as the machine allows, which loads the whole PC. The bash-tail.mjs hook adds a 2 second pause at the top of the loop body (5 seconds when it reads a background task's output file, with a note to wait for the completion notice instead). rewrite: do that; warn: only the note; off: nothing. A PowerShell loop is denied with the fixed command in the reason unless resource_gate_powershell_rewrite is on. Left alone: loops that already pause or block (`sleep` in any form, Start-Sleep, `wait`, `read`, `tail -f`, `inotifywait`, `gh ... watch`, `timeout N`, `nc -l`, Wait-Job, Wait-Process, ReadLine), counter and compute loops whose condition only tests shell variables, loops whose body reads `$?`, `for` loops, `while read` loops, and text inside quotes, heredocs and PowerShell here-strings. The `poll_guard` option turns this off too.",
-      "default": "rewrite"
+      "title": "Wait-loop guard (deny | warn | off)",
+      "description": "Default deny. A Bash or PowerShell loop (or a Monitor command) that waits and re-checks is refused, whatever it checks and however long it sleeps: while/until, PowerShell do/while, a counted for or foreach, a loop that contains a sleep, and a busy loop that re-checks with no pause. Each check starts a process outside the resource queue, and antivirus scans every start. The refusal names the one alternative that fits what the loop waits on: a background command with a timeout and its completion notice, pr-wait.mjs for CI, one Wait-Process with a timeout for a process, a file watcher with a timeout, or a subagent's task notice. deny: refuse; warn: only the note; off: nothing (the old value rewrite means deny). Left alone: a for loop over a list of work items, even with a pacing sleep, that does not break on a re-check; while read streams; compute loops with no wait and no outside read; a walk up the parent chain; and text inside quotes, heredocs and PowerShell here-strings (the program quoted for bash -c or pwsh -Command is still checked). The poll_guard option turns this off too.",
+      "default": "deny"
     },
     "shared_resources_line": {
       "type": "boolean",
@@ -1426,7 +1426,7 @@
     "poll_guard": {
       "type": "boolean",
       "title": "Polling-wake guard",
-      "description": "Hint on ScheduleWakeup/Monitor when recent wakes are a short-interval poll producing no new work (cache-advisor guard b). Advisory for ScheduleWakeup and Monitor. The busy-loop fix (poll_guard_busy_loop) is part of it: off here turns that off too.",
+      "description": "Hint on ScheduleWakeup/Monitor when recent wakes are a short-interval poll producing no new work (cache-advisor guard b). Advisory for ScheduleWakeup and Monitor. The wait-loop deny (poll_guard_busy_loop) is part of it: off here turns that off too.",
       "default": true
     },
     "worker_wait_advisory": {
