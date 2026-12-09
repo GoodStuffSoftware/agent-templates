@@ -1,0 +1,5 @@
+[
+  { "id": "syn.pre.block", "event": "PreToolUse", "matcher": "^Bash$", "args": ["syn-block.mjs"], "timeout": 10 },
+  { "id": "syn.pre.context", "event": "PreToolUse", "matcher": "^Bash$", "args": ["syn-context.mjs", "PreToolUse"], "timeout": 10 },
+  { "id": "syn.post.context", "event": "PostToolUse", "matcher": "^Bash$", "args": ["syn-context.mjs", "PostToolUse"], "timeout": 10 }
+]

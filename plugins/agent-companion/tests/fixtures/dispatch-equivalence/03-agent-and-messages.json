@@ -1,0 +1,184 @@
+{
+ "name": "Agent spawn, SendMessage, coordinator gate; their PostToolUse hooks",
+ "note": "spawn-guard owns updatedInput for Agent. SendMessage runs resume-guard, coordinator-gate and advisory-b.",
+ "seed": {
+  ".claude/projects/proj/ac-test-eq-main.jsonl": "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"please do the thing\"},\"timestamp\":\"2026-12-09T11:00:00.000Z\",\"sessionId\":\"ac-test-eq\"}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_input_tokens\":5000}},\"timestamp\":\"2026-12-09T11:00:05.000Z\",\"sessionId\":\"ac-test-eq\"}\n"
+ },
+ "steps": [
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Agent",
+    "tool_use_id": "toolu_eq_ruo1el",
+    "tool_input": {
+     "description": "change a function",
+     "subagent_type": "agent-companion:ac-sonnet-high",
+     "model": "sonnet",
+     "prompt": "TYPE: bounded-feature\nROLE: writer\nREVIEW: lead\n\nGoal: change one function in src/a.js and add a test.\nFiles: src/a.js, tests/a.test.js.\nAcceptance: tests pass.\n"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Agent",
+    "tool_use_id": "toolu_eq_3ylfod",
+    "tool_input": {
+     "description": "no type line",
+     "subagent_type": "agent-companion:ac-sonnet-high",
+     "prompt": "do the thing in src/a.js"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Agent",
+    "tool_use_id": "toolu_eq_a5j1oy",
+    "tool_input": {
+     "description": "opus writer",
+     "subagent_type": "agent-companion:ac-opus-high",
+     "prompt": "TYPE: bounded-feature\nROLE: writer\nREVIEW: lead\n\nGoal: change one function in src/a.js and add a test.\nFiles: src/a.js, tests/a.test.js.\nAcceptance: tests pass.\n"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Agent",
+    "tool_use_id": "toolu_eq_17j270",
+    "tool_input": {
+     "description": "general",
+     "subagent_type": "general-purpose",
+     "prompt": "look at the repo and report"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "SendMessage",
+    "tool_use_id": "toolu_eq_vn166k",
+    "tool_input": {
+     "to": "agent-eq-1",
+     "message": "please continue"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "SendMessage",
+    "tool_use_id": "toolu_eq_eu9pao",
+    "tool_input": {
+     "to": "main",
+     "message": "status"
+    },
+    "agent_id": "agent-eq-1",
+    "agent_type": "general-purpose"
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "mcp__ccd_session_mgmt__send_message",
+    "tool_use_id": "toolu_eq_8b7kiv",
+    "tool_input": {
+     "sessionId": "local_x",
+     "message": "hello"
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Agent",
+    "tool_use_id": "toolu_eq_78yc9m",
+    "tool_input": {
+     "description": "change a function",
+     "subagent_type": "agent-companion:ac-sonnet-high",
+     "prompt": "TYPE: bounded-feature\nROLE: writer\nREVIEW: lead\n\nGoal: change one function in src/a.js and add a test.\nFiles: src/a.js, tests/a.test.js.\nAcceptance: tests pass.\n"
+    },
+    "tool_response": {
+     "status": "completed",
+     "agentId": "agent-eq-1",
+     "content": [
+      {
+       "type": "text",
+       "text": "done: changed src/a.js\nVERDICT: approve"
+      }
+     ],
+     "totalTokens": 120000,
+     "totalToolUseCount": 40
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "SendMessage",
+    "tool_use_id": "toolu_eq_ksq73g",
+    "tool_input": {
+     "to": "agent-eq-1",
+     "message": "please continue"
+    },
+    "tool_response": {
+     "success": true
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "TaskStop",
+    "tool_use_id": "toolu_eq_h5rtiz",
+    "tool_input": {
+     "task_id": "task-1"
+    },
+    "tool_response": {
+     "message": "stopped"
+    }
+   }
+  }
+ ]
+}

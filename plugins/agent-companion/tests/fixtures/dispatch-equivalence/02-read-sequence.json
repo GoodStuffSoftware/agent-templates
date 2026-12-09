@@ -1,0 +1,171 @@
+{
+ "name": "Read: read-cap rewrite, read-dedupe sequence, delegation-guard count",
+ "note": "A subagent Read of a long file is capped (updatedInput + context). The dedupe pair is replayed in order: PostToolUse records the read, the next PreToolUse sees it.",
+ "seed": {
+  ".claude/projects/proj/ac-test-eq-main.jsonl": "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"please do the thing\"},\"timestamp\":\"2026-12-09T11:00:00.000Z\",\"sessionId\":\"ac-test-eq\"}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_input_tokens\":5000}},\"timestamp\":\"2026-12-09T11:00:05.000Z\",\"sessionId\":\"ac-test-eq\"}\n",
+  "proj/big.txt": {
+   "lines": 1000
+  },
+  "proj/small.txt": {
+   "lines": 20
+  }
+ },
+ "steps": [
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Read",
+    "tool_use_id": "toolu_eq_avzjpo",
+    "tool_input": {
+     "file_path": "{{PROJ}}/big.txt"
+    },
+    "agent_id": "agent-eq-1",
+    "agent_type": "general-purpose"
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Read",
+    "tool_use_id": "toolu_eq_ixukop",
+    "tool_input": {
+     "file_path": "{{PROJ}}/big.txt"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Read",
+    "tool_use_id": "toolu_eq_dl2f92",
+    "tool_input": {
+     "file_path": "{{PROJ}}/small.txt"
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Read",
+    "tool_use_id": "toolu_eq_i5uegp",
+    "tool_input": {
+     "file_path": "{{PROJ}}/small.txt"
+    },
+    "tool_response": {
+     "type": "text",
+     "file": {
+      "filePath": "{{PROJ}}/small.txt",
+      "numLines": 20,
+      "totalLines": 20
+     }
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Read",
+    "tool_use_id": "toolu_eq_4e7euu",
+    "tool_input": {
+     "file_path": "{{PROJ}}/small.txt"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Read",
+    "tool_use_id": "toolu_eq_vmbjkg",
+    "tool_input": {
+     "file_path": "{{PROJ}}/small.txt"
+    }
+   }
+  },
+  {
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Edit",
+    "tool_use_id": "toolu_eq_ec3j7t",
+    "tool_input": {
+     "file_path": "{{PROJ}}/small.txt",
+     "old_string": "line 1",
+     "new_string": "line one"
+    },
+    "tool_response": {
+     "success": true
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Read",
+    "tool_use_id": "toolu_eq_h2rwud",
+    "tool_input": {
+     "file_path": "{{PROJ}}/small.txt"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Grep",
+    "tool_use_id": "toolu_eq_hwtfhc",
+    "tool_input": {
+     "pattern": "line",
+     "path": "{{PROJ}}"
+    }
+   }
+  },
+  {
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "ac-test-eq",
+    "transcript_path": "{{HOME}}/.claude/projects/proj/ac-test-eq-main.jsonl",
+    "cwd": "{{PROJ}}",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Glob",
+    "tool_use_id": "toolu_eq_vunhbi",
+    "tool_input": {
+     "pattern": "**/*.txt"
+    }
+   }
+  }
+ ]
+}

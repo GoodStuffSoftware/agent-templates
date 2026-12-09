@@ -57,7 +57,11 @@ export function dispatchMode(env = process.env) {
 }
 
 // ---- the registry ----------------------------------------------------------------------------------------------------------------
-// hooks/handlers.json: a JSON array of rows { id, event, matcher, args, timeout, group?, updatesInputFor? } in registration order.
+// hooks/handlers.json: a JSON array of rows { id, event, matcher, args, timeout, group?, updatesInputFor?, isolate? } in registration order.
+// `isolate: "process"` runs that row in a child process in every mode. It is the escape hatch for a handler script that has no
+// top-level await of its own but imports a module that has one: such a script aborts the whole dispatcher inside a worker thread
+// (V8 bug, nodejs/node#67550; docs/adr/0013-hook-dispatcher.md, "Worker entry modules"). tests/dispatch-worker-safety.test.mjs
+// fails for a script that needs the flag and does not carry it.
 // null when the file is missing, unreadable, not an array, or holds no usable row; the dispatcher then prints nothing and exits 0.
 // A row that is not an object with a string id, a string event and a non-empty args array starting with a string is dropped.
 export function loadRegistry(file) {
@@ -72,6 +76,8 @@ export function loadRegistry(file) {
 // The script of a row: its name without a directory part (a row never reaches outside the hooks directory).
 export const scriptName = (row) => basename(String(row.args[0]));
 export const handlerName = (row) => scriptName(row).replace(/\.mjs$/i, '');
+
+export const isolatesProcess = (row) => !!row && row.isolate === 'process';
 
 export function timeoutMs(row) {
   const s = Number(row && row.timeout);
@@ -236,10 +242,11 @@ export function planHandlers({ rows, event, payload, group, env = process.env })
 // return { results (registry order), deadlineHit, wallMs, mode }. Never throws.
 export async function runHandlers({ rows, stdin, event, hooksDir, mode = 'threads', env = process.env, deadlineMs }) {
   const t0 = Date.now();
-  const starter = mode === 'processes' ? runInProcess : runInWorker;
+  // A row with `isolate: "process"` always gets its own child process, even in threads mode (see isolatesProcess()).
+  const starter = (row) => (mode === 'processes' || isolatesProcess(row) ? runInProcess : runInWorker);
   const runs = [];
   for (const row of rows) {
-    try { runs.push(starter(row, { stdin, event, hooksDir, env })); } catch (e) {
+    try { runs.push(starter(row)(row, { stdin, event, hooksDir, env })); } catch (e) {
       const r = { id: row.id, exit: 1, stdout: '', stderr: String((e && e.message) || e), timedOut: false, crashed: true, ms: 0, outcome: 'crash', started: Date.now(), chars: 0, reason: 'start-failed' };
       if (row.updatesInputFor !== undefined) r.updatesInputFor = row.updatesInputFor;
       runs.push({ promise: Promise.resolve(r), abort() {} });
