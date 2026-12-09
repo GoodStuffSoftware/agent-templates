@@ -17,7 +17,9 @@
 //   stderr  what it writes to stderr ('' = nothing)
 //   exit    0, or 2 when any handler exited 2
 //   meta    { mode, emitters, ignored, conflicts, droppedUpdatedInput, over,
-//             chars, blockedBy }
+//             chars, blockedBy, spilled, spills }
+//             spilled: characters moved out of an over-cap merged string; spills: [{ field, token, text, chars }]
+//             (dispatch-spill.mjs writes each text to a file and puts its path where the token is)
 //             mode: 'none' | 'single' | 'merged' | 'merged-empty'
 //
 // Verdict rules (reference):
@@ -29,13 +31,30 @@
 //   any other exit                  non-blocking error, but JSON that passes
 //                                   validation still applies ("the fields alone
 //                                   decide"); plain text and empty are ignored
+//   merged string over 10,000       additionalContext and systemMessage are capped per string (reference "JSON output"):
+//                                   whole handler contexts stay in registry order, the rest is spilled (capJoin below)
 //   timeout or crash                no output, non-blocking
 //   unparseable JSON-looking stdout non-blocking error: ignored
 
 import { matchesMatcher } from './dispatch-match.mjs';
 
-/** A joined string longer than this sets meta.over (reference cap is 10,000 per string). */
+/** A joined string longer than this sets meta.over. */
 export const SIZE_GUARD = 9500;
+
+/**
+ * The reference's cap on one `additionalContext` or `systemMessage` string ("JSON output": 10,000 characters; over it Claude Code
+ * saves the text to a file and shows the model the path and the first 2,000 characters). Merged strings over this are spilled.
+ */
+export const CONTEXT_CAP = 10000;
+
+/** Room kept for the spill file's path inside the pointer line (the path is filled in after the merge, by dispatch-spill.mjs). */
+export const SPILL_PATH_ROOM = 400;
+
+/** What stands in for the spill file's path in the merged text until dispatch-spill.mjs has written the file. */
+export const spillToken = (i) => `@@AC-SPILL-${i}@@`;
+
+const spillPointer = (chars, token) =>
+  `[agent-companion] This context passed the ${CONTEXT_CAP}-character limit. ${chars} more characters were saved to ${token}; read that file for the rest.`;
 
 /** deny > defer > ask > allow (reference "PreToolUse decision control"). */
 export const DECISION_ORDER = ['deny', 'defer', 'ask', 'allow'];
@@ -126,6 +145,50 @@ function ownsUpdatedInput(result, toolName, event) {
   return list.some((m) => typeof m === 'string' && m !== '' && matchesMatcher(m, toolName, { event }));
 }
 
+/**
+ * Join handler strings with a blank line and hold the result to CONTEXT_CAP. Over it, whole handler strings stay in registry
+ * order up to the cap minus the pointer line; the rest goes to meta.spills (dispatch-spill.mjs writes it to a file) and one
+ * pointer line closes the text. Only when the FIRST string alone does not fit is it cut, at its last line break that fits,
+ * so the model still sees as much as the cap allows. Under the cap the plain join comes back unchanged.
+ */
+function capJoin(pieces, field, meta) {
+  const list = pieces.filter(nonEmptyStr);
+  const joined = list.join('\n\n');
+  if (joined.length <= CONTEXT_CAP) return joined;
+
+  const token = spillToken(meta.spills.length);
+  const room = CONTEXT_CAP - (spillPointer('9999999', token).length - token.length + SPILL_PATH_ROOM) - 2;
+  const kept = [];
+  let used = 0;
+  let i = 0;
+  for (; i < list.length; i++) {
+    const add = (kept.length > 0 ? 2 : 0) + list[i].length;
+    if (used + add > room) break;
+    kept.push(list[i]);
+    used += add;
+  }
+  const spilled = [];
+  if (i < list.length) {
+    let rest = list[i];
+    if (kept.length === 0 && room > 0) {
+      let cut = rest.lastIndexOf('\n', room);
+      if (cut <= 0) {
+        cut = room;
+        const c = rest.charCodeAt(cut - 1);
+        if (c >= 0xd800 && c <= 0xdbff) cut -= 1; // never split a surrogate pair
+      }
+      kept.push(rest.slice(0, cut));
+      rest = rest.slice(cut).replace(/^\r?\n/, '');
+    }
+    if (rest !== '') spilled.push(rest);
+    spilled.push(...list.slice(i + 1));
+  }
+  const text = spilled.join('\n\n');
+  meta.spills.push({ field, token, text, chars: text.length });
+  meta.spilled += text.length;
+  return [...kept, spillPointer(text.length, token)].join('\n\n');
+}
+
 function overOf(parts) {
   return parts.some((s) => typeof s === 'string' && s.length > SIZE_GUARD);
 }
@@ -147,6 +210,8 @@ export function mergeResults({ event, toolName, results } = {}) {
     over: false,
     chars: 0,
     blockedBy: [],
+    spilled: 0,
+    spills: [],
   };
 
   const entries = [];
@@ -299,7 +364,7 @@ function mergeEntries(event, toolName, entries, meta) {
     if (decisionReason !== '') hso.permissionDecisionReason = decisionReason;
   }
   if (updatedInput !== undefined) hso.updatedInput = updatedInput;
-  const ctx = joinBlank(contexts);
+  const ctx = capJoin(contexts, 'additionalContext', meta);
   if (ctx !== '') hso.additionalContext = ctx;
   Object.assign(hso, hsExtra);
 
@@ -314,13 +379,13 @@ function mergeEntries(event, toolName, entries, meta) {
     const reason = joinBlank(blockReasons);
     if (reason !== '') out.reason = reason;
   }
-  const sys = joinBlank(systemMessages);
+  const sys = capJoin(systemMessages, 'systemMessage', meta);
   if (sys !== '') out.systemMessage = sys;
   if (terminal.length > 0) out.terminalSequence = terminal.join('');
   Object.assign(out, topExtra);
   if (Object.keys(hso).length > 0) out.hookSpecificOutput = { hookEventName: event, ...hso };
 
-  meta.over = overOf([ctx, sys, out.reason]);
+  meta.over = meta.spilled > 0 || overOf([ctx, sys, out.reason]);
   if (Object.keys(out).length === 0) return '';
   return JSON.stringify(out);
 }

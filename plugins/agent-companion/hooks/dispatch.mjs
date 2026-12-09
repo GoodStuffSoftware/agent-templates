@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { readStdinRaw } from './lib/hook-io.mjs';
 import { dispatch, timingRows } from './lib/dispatch-run.mjs';
+import { applySpills } from './lib/dispatch-spill.mjs';
 
 const T0 = performance.timeOrigin;
 
@@ -53,6 +54,9 @@ async function main() {
   // Backstop: nothing below may hold the process open for long (a stuck pipe, a slow import).
   setTimeout(() => finish(run.exit === 2 ? 2 : 0), 4000).unref();
 
+  // A merged context over the 10,000-character cap: write the overflow to a file and put its path in the pointer line (rare).
+  if (run.meta && run.meta.spilled > 0) { try { await applySpills(run, { event }); } catch { /* fail open */ } }
+
   if (trace) {
     const slim = run.results.map((r) => ({ id: r.id, exit: r.exit, stdout: r.stdout, stderr: r.stderr, timedOut: r.timedOut, crashed: r.crashed, ms: r.ms, outcome: r.outcome }));
     await write(process.stdout, JSON.stringify({ reply: run.stdout, stderr: run.stderr, exit: run.exit, results: slim, meta: run.meta }));
@@ -70,6 +74,7 @@ async function main() {
       const wallMs = performance.now();
       const cpu = process.cpuUsage();
       const rows = timingRows({ event, group, run, payload: run.payload, started: run.started, nowMs, t0: T0, cpuMs: cpu.user + cpu.system, wallMs });
+      if (run.meta && run.meta.spilled > 0) { const d = rows.find((r) => r.hook === 'dispatch'); if (d) d.spilled = run.meta.spilled; }
       const { appendHookTimingRows } = await import('./lib/context.mjs');
       appendHookTimingRows(rows);
     } catch { /* fail open */ }

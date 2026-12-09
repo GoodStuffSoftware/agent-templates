@@ -3,7 +3,7 @@
 **Status:** Accepted (2026-12-09). This file holds the part of the decision that guards the worker-thread runner; the rest of the dispatcher design (registry, merge rules, equivalence tests) is described in the headers of the files under Code.
 **Date:** 2026-12-09
 **Owner:** agent-companion plugin (`plugins/agent-companion/`)
-**Code:** `plugins/agent-companion/hooks/dispatch.mjs`, `hooks/lib/dispatch-run.mjs`, `hooks/lib/dispatch-match.mjs`, `hooks/lib/dispatch-merge.mjs`, `hooks/handlers.json`, `tests/dispatch-worker-safety.test.mjs`.
+**Code:** `plugins/agent-companion/hooks/dispatch.mjs`, `hooks/lib/dispatch-run.mjs`, `hooks/lib/dispatch-match.mjs`, `hooks/lib/dispatch-merge.mjs`, `hooks/lib/dispatch-spill.mjs`, `hooks/handlers.json`, `tests/dispatch-worker-safety.test.mjs`.
 
 ## Decision
 

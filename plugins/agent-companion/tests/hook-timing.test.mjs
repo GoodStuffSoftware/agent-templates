@@ -321,6 +321,9 @@ test('dispatcher rows: no-op rate, outcomes, per handler and per event', () => {
   assert.deepEqual([pre.over, pre.conflict], [0, 0]);
   const withConflict = analyze([disp({ call: 'x', cpu_ms: 1, wall_ms: 1, t0: 5, t1: 6, over: 2, conflict: true })]).dispatch.byEvent[0];
   assert.deepEqual([withConflict.over, withConflict.conflict], [2, 1]);
+  assert.deepEqual([pre.spilledRuns, pre.spilledChars], [0, 0]);
+  const spilled = analyze([disp({ call: 'y', cpu_ms: 1, wall_ms: 1, t0: 5, t1: 6, spilled: 1200 }), disp({ call: 'z', cpu_ms: 1, wall_ms: 1, t0: 8, t1: 9 })]).dispatch.byEvent[0];
+  assert.deepEqual([spilled.spilledRuns, spilled.spilledChars], [1, 1200]);
 });
 
 test('dispatcher rows: a handler row with no `out` or no `outcome` is left out of that count, never guessed', () => {
