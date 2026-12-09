@@ -26,6 +26,7 @@ const LEDGER_TAIL_BYTES = 256 * 1024;
 export const ALERT_PART_MAX = 90;
 export const ALERT_EVENT_TTL_MS = 15 * 60_000; // a reap event closes by itself after this
 export const ALERT_STALE_MS = 2 * 3600_000; // a condition alert nobody re-checked for this long is not shown
+export const ALERT_FUTURE_SLACK_MS = 60_000; // a recorded time further ahead of the clock than this is a clock step or a corrupt value (same slack as queue-alerts.mjs)
 const ALERT_RANK = { freeze: 0, 'outside-load': 1, 'long-wait': 2 };
 
 const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts');
@@ -66,6 +67,9 @@ function normalizeAlerts(list, now) {
     if (kind === 'reap' && Number.isFinite(since) && now - since >= ALERT_EVENT_TTL_MS) continue;
     // A row without readable timestamps cannot be aged, so it counts as expired (a stale file must not show a permanent alert).
     if (!Number.isFinite(since) || !Number.isFinite(lastAt) || now - lastAt >= ALERT_STALE_MS) continue;
+    // A time ahead of the clock never ages (now - lastAt stays negative), so it would pin the alert on screen. This read-only path
+    // cannot write a clamped value back as readAlertsState does, so such a row counts as expired too.
+    if (since > now + ALERT_FUTURE_SLACK_MS || lastAt > now + ALERT_FUTURE_SLACK_MS) continue;
     out.push({ key: key || kind, kind, since: Number.isFinite(since) ? since : null, lastAt, summary: String(a.summary ?? '') });
   }
   const rank = (a) => ALERT_RANK[a.kind] ?? 9;

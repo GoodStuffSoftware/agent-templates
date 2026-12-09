@@ -344,6 +344,20 @@ test('alerts: expired ones are hidden (reap event past its TTL, stale condition,
   assert.ok(!renderSharedResources(st, { now }).includes('ALERT'));
 });
 
+test('alerts: a time more than a minute ahead of the clock does not pin an alert as visible', () => {
+  const now = Date.now();
+  const future = (kind, at) => ({ kind, firstAt: at, lastAt: at, lastWrittenAt: at, count: 1, summary: '' });
+  const dir = alertDir({ v: 1, checkedAt: now, open: {
+    freeze: future('freeze', now + 3 * H),
+    'reap:x': future('reap', now + 10 * 60_000),
+    'long-wait': { ...future('long-wait', now - 60_000), lastAt: now + 5 * 60_000 },
+  } });
+  assert.deepEqual(readOpenAlerts(dir, now), []);
+  // Within the slack (a few seconds of clock skew) an alert still shows.
+  const near = alertDir({ v: 1, checkedAt: now, open: { freeze: future('freeze', now + 20_000) } });
+  assert.deepEqual(readOpenAlerts(near, now).map((a) => a.kind), ['freeze']);
+});
+
 test('alerts: the signature changes when an alert opens or closes, not when its count changes', () => {
   const now = Date.now();
   const a = (count) => ({ ...held, alerts: [{ key: 'freeze', kind: 'freeze', since: now - 60_000, lastAt: now, count, summary: '' }] });
