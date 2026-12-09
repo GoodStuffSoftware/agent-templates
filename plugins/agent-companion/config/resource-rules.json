@@ -13,7 +13,7 @@
     "shadowBackfill": true,
     "shadowBackfillNote": "false turns the 0.36.2 backfill off: a later request then passes a waiting head by 0.36.1's rule (room on box and RAM, then its own cpu test), with no shadow or extra passes. Aging stays governed by headAgeMinutes.",
     "headAgeMinutes": 10,
-    "headAgeNote": "E: a first-in-line request that has waited this long has its cpu need capped at the larger of its declared box and half the lower of the box budget and the physical cores, and nothing may go ahead of it. Tuned on a 32-core, 64 GB workstation, 2026-12; 0 or null turns it off."
+    "headAgeNote": "E: a first-in-line request that has waited this long has its cpu need capped at a quarter of the lower of the box budget and the physical cores (at least 1), and nothing may go ahead of it, except box-only requests when it waits on a named lane they do not use. Tuned on a 32-core, 64 GB workstation, 2026-12; 0 or null turns it off."
   },
   "ram": {
     "reserveMb": null,
