@@ -1,0 +1,356 @@
+// The hook dispatcher's runner: starts the handlers of one hook event, each in its own worker thread (or, in the `processes`
+// fallback mode, its own child process), waits for them under per-handler timeouts and a dispatcher self-deadline, and hands back
+// one result per started handler for dispatch-merge.mjs. hooks/dispatch.mjs is the entry point; docs/adr/0013-hook-dispatcher.md
+// says why. Imports node built-ins and dispatch-*.mjs only: nothing here may load context.mjs before the reply is printed.
+//
+// A handler's failure is its own result and nothing else: a throw, a hang past its timeout, a process.exit, an exit code, more
+// than MAX_OUT_BYTES of output each end that handler's worker (or child) and mark that handler's result, while the others run to
+// the end. The dispatcher never throws out of runHandlers().
+import { readFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { basename, dirname, join } from 'node:path';
+import { Worker } from 'node:worker_threads';
+import { selectHandlers } from './dispatch-match.mjs';
+import { mergeResults } from './dispatch-merge.mjs';
+
+/** A handler's stdout (and, separately, its stderr) past this many bytes ends the handler: its result is a crash, not a reply. */
+export const MAX_OUT_BYTES = 3 * 1024 * 1024;
+/** A row without a usable timeout gets this many seconds (the largest timeout hooks.json ever carried). */
+export const DEFAULT_TIMEOUT_S = 15;
+/** The dispatcher answers at the largest handler timeout of the event plus this many ms, with what it has. */
+export const SELF_DEADLINE_MARGIN_MS = 1000;
+/** After a worker exits, how long to wait for the last of its stdout to arrive. */
+const DRAIN_WAIT_MS = 250;
+/** After terminate()/kill(), how long to wait for the exit event before giving the handler up. */
+const TERMINATE_WAIT_MS = 1000;
+
+export const MODES = Object.freeze(['threads', 'processes']);
+
+// A copy of REVIEWER_OFF_HOOKS in context.mjs (that file cannot be loaded before the reply is printed). tests/dispatch-run.test.mjs
+// fails when the two lists differ.
+export const REVIEWER_OFF_HOOKS = Object.freeze([
+  'delegation-guard', 'standing-rules', 'advisory-b', 'session-delta', 'struggle-detector', 'memory-budget', 'settings-journal',
+  'self-update', 'scout-surface', 'ladder-check', 'git-brief', 'telemetry-send',
+  'spawn-guard', 'spawn-log', 'resume-guard', 'coordinator-gate', 'subagent-brevity', 'review-verdict', 'runaway-check', 'runaway-notice',
+  'chip-check', 'publish-check', 'question-dialog', 'cloud-routine-pin', 'routine-placement', 'routine-pin-check',
+]);
+
+// ---- the hook_dispatch_mode option ------------------------------------------------------------------------------------------------
+// Read the way context.mjs opt() reads every option, without loading context.mjs: the environment first
+// (CLAUDE_PLUGIN_OPTION_<KEY> uppercased, then the verbatim key), then the settings home <state root>/config/settings.json. Anything
+// but a known mode, an unreadable file and a missing key all resolve to `threads`.
+export function dispatchMode(env = process.env) {
+  const key = 'hook_dispatch_mode';
+  let raw;
+  for (const name of [`CLAUDE_PLUGIN_OPTION_${key.toUpperCase()}`, `CLAUDE_PLUGIN_OPTION_${key}`]) {
+    if (env[name] !== undefined && env[name] !== '') { raw = env[name]; break; }
+  }
+  if (raw === undefined) {
+    try {
+      const root = env.AGENT_COMPANION_STATE_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.USERPROFILE || env.HOME || '', '.claude'), 'agent-companion');
+      const v = JSON.parse(readFileSync(join(root, 'config', 'settings.json'), 'utf8').replace(/^﻿/, ''))[key];
+      if (typeof v === 'string') raw = v;
+    } catch { /* no file, or not JSON: the default */ }
+  }
+  const mode = String(raw ?? '').trim().toLowerCase();
+  return MODES.includes(mode) ? mode : 'threads';
+}
+
+// ---- the registry ----------------------------------------------------------------------------------------------------------------
+// hooks/handlers.json: a JSON array of rows { id, event, matcher, args, timeout, group?, updatesInputFor? } in registration order.
+// null when the file is missing, unreadable, not an array, or holds no usable row; the dispatcher then prints nothing and exits 0.
+// A row that is not an object with a string id, a string event and a non-empty args array starting with a string is dropped.
+export function loadRegistry(file) {
+  let rows;
+  try { rows = JSON.parse(readFileSync(file, 'utf8').replace(/^﻿/, '')); } catch { return null; }
+  if (!Array.isArray(rows)) return null;
+  const ok = rows.filter((r) => r && typeof r === 'object' && typeof r.id === 'string' && r.id && typeof r.event === 'string'
+    && Array.isArray(r.args) && r.args.length > 0 && typeof r.args[0] === 'string' && r.args[0]);
+  return ok.length ? ok : null;
+}
+
+// The script of a row: its name without a directory part (a row never reaches outside the hooks directory).
+export const scriptName = (row) => basename(String(row.args[0]));
+export const handlerName = (row) => scriptName(row).replace(/\.mjs$/i, '');
+
+export function timeoutMs(row) {
+  const s = Number(row && row.timeout);
+  return (Number.isFinite(s) && s > 0 ? s : DEFAULT_TIMEOUT_S) * 1000;
+}
+
+// ---- one handler -----------------------------------------------------------------------------------------------------------------
+// Both runners return { promise, abort(reason) }. The promise always resolves (never rejects) to
+//   { id, exit, stdout, stderr, timedOut, crashed, ms, outcome, started, reason?, updatesInputFor? }
+// outcome: ok | timeout | crash | exit:<n>. `exit` is the handler's exit code (1 for a crash or a timeout).
+function makeCollector(row, startedAt) {
+  const st = {
+    out: [], err: [], outBytes: 0, errBytes: 0, exit: null, timedOut: false, crashed: false, reason: null, done: false,
+  };
+  const result = () => {
+    const ms = Date.now() - startedAt;
+    const stdout = st.crashed || st.timedOut ? '' : Buffer.concat(st.out).toString('utf8');
+    const stderr = Buffer.concat(st.err).toString('utf8').slice(0, 64 * 1024);
+    const exit = st.exit === null || st.crashed || st.timedOut ? 1 : st.exit;
+    const outcome = st.timedOut ? 'timeout' : st.crashed ? 'crash' : exit === 0 ? 'ok' : `exit:${exit}`;
+    const r = { id: row.id, exit, stdout, stderr, timedOut: st.timedOut, crashed: st.crashed, ms, outcome, started: startedAt, chars: st.outBytes };
+    if (st.reason) r.reason = st.reason;
+    if (row.updatesInputFor !== undefined) r.updatesInputFor = row.updatesInputFor;
+    return r;
+  };
+  return { st, result };
+}
+
+function runInWorker(row, ctx) {
+  const startedAt = Date.now();
+  const { st, result } = makeCollector(row, startedAt);
+  let resolveIt;
+  const promise = new Promise((r) => { resolveIt = r; });
+  let worker = null;
+  let timer = null;
+  let giveUp = null;
+  const finish = () => {
+    if (st.done) return;
+    st.done = true;
+    clearTimeout(timer); clearTimeout(giveUp);
+    resolveIt(result());
+  };
+  const stop = () => {
+    if (!worker) { finish(); return; }
+    try { worker.terminate().catch(() => {}); } catch { /* already gone */ }
+    clearTimeout(giveUp);
+    giveUp = setTimeout(finish, TERMINATE_WAIT_MS); // a worker that will not die must not hold the reply
+  };
+  try {
+    worker = new Worker(join(ctx.hooksDir, scriptName(row)), {
+      argv: row.args.slice(1).map(String),
+      workerData: { acDispatch: { stdin: ctx.stdin, handlerId: row.id, event: ctx.event } },
+      stdout: true,
+      stderr: true,
+      env: ctx.env,
+    });
+  } catch (e) {
+    st.crashed = true; st.reason = 'start-failed'; st.err.push(Buffer.from(String((e && e.message) || e)));
+    finish();
+    return { promise, abort() { finish(); } };
+  }
+  let stdoutEnded = false;
+  worker.stdout.on('data', (c) => {
+    if (st.done) return;
+    st.outBytes += c.length;
+    if (st.outBytes > MAX_OUT_BYTES) { st.crashed = true; st.reason = 'output-cap'; st.out = []; stop(); return; }
+    st.out.push(c);
+  });
+  worker.stdout.on('end', () => { stdoutEnded = true; });
+  worker.stderr.on('data', (c) => {
+    if (st.done) return;
+    st.errBytes += c.length;
+    if (st.errBytes > MAX_OUT_BYTES) { st.crashed = true; st.reason = 'output-cap'; st.err = []; stop(); return; }
+    st.err.push(c);
+  });
+  worker.on('error', (e) => {
+    st.crashed = true; st.reason = st.reason || 'uncaught';
+    try { st.err.push(Buffer.from(String((e && e.stack) || e))); } catch { /* best effort */ }
+  });
+  worker.on('exit', (code) => {
+    st.exit = code;
+    // The stdout stream delivers what was written before the exit a moment later: wait for its end (bounded), then answer.
+    if (stdoutEnded) { setImmediate(finish); return; }
+    const t = setTimeout(finish, DRAIN_WAIT_MS);
+    worker.stdout.once('end', () => { clearTimeout(t); setImmediate(finish); });
+  });
+  timer = setTimeout(() => { if (st.done) return; st.timedOut = true; st.reason = 'timeout'; stop(); }, ctx.timeoutMs ?? timeoutMs(row));
+  return {
+    promise,
+    abort(reason) { if (st.done) return; st.timedOut = true; st.reason = reason || 'deadline'; stop(); },
+  };
+}
+
+function runInProcess(row, ctx) {
+  const startedAt = Date.now();
+  const { st, result } = makeCollector(row, startedAt);
+  let resolveIt;
+  const promise = new Promise((r) => { resolveIt = r; });
+  let child = null;
+  let timer = null;
+  let giveUp = null;
+  const finish = () => {
+    if (st.done) return;
+    st.done = true;
+    clearTimeout(timer); clearTimeout(giveUp);
+    resolveIt(result());
+  };
+  const stop = () => {
+    try { if (child) child.kill(); } catch { /* already gone */ }
+    clearTimeout(giveUp);
+    giveUp = setTimeout(finish, TERMINATE_WAIT_MS);
+  };
+  try {
+    child = spawn(process.execPath, [join(ctx.hooksDir, scriptName(row)), ...row.args.slice(1).map(String)], {
+      env: ctx.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  } catch (e) {
+    st.crashed = true; st.reason = 'start-failed'; st.err.push(Buffer.from(String((e && e.message) || e)));
+    finish();
+    return { promise, abort() { finish(); } };
+  }
+  child.stdin.on('error', () => { /* a handler that never reads its input */ });
+  try { child.stdin.end(ctx.stdin); } catch { /* the child is gone */ }
+  child.stdout.on('data', (c) => {
+    if (st.done) return;
+    st.outBytes += c.length;
+    if (st.outBytes > MAX_OUT_BYTES) { st.crashed = true; st.reason = 'output-cap'; st.out = []; stop(); return; }
+    st.out.push(c);
+  });
+  child.stderr.on('data', (c) => {
+    if (st.done) return;
+    st.errBytes += c.length;
+    if (st.errBytes > MAX_OUT_BYTES) { st.crashed = true; st.reason = 'output-cap'; st.err = []; stop(); return; }
+    st.err.push(c);
+  });
+  child.on('error', (e) => {
+    st.crashed = true; st.reason = st.reason || 'start-failed';
+    try { st.err.push(Buffer.from(String((e && e.message) || e))); } catch { /* best effort */ }
+    finish();
+  });
+  child.on('close', (code, signal) => { st.exit = code === null && signal ? 1 : code; finish(); });
+  timer = setTimeout(() => { if (st.done) return; st.timedOut = true; st.reason = 'timeout'; stop(); }, ctx.timeoutMs ?? timeoutMs(row));
+  return {
+    promise,
+    abort(reason) { if (st.done) return; st.timedOut = true; st.reason = reason || 'deadline'; stop(); },
+  };
+}
+
+// ---- one event -------------------------------------------------------------------------------------------------------------------
+// Which rows of `rows` run for this call: the event, matcher and group filter of selectHandlers(), minus the reviewer-session skip
+// (a handler on REVIEWER_OFF_HOOKS is not started when AC_REVIEWER_SESSION=1; today it exits 0 at import with no output).
+export function planHandlers({ rows, event, payload, group, env = process.env }) {
+  const picked = selectHandlers(rows, event, payload, { group });
+  const reviewer = String((env && env.AC_REVIEWER_SESSION) || '') === '1';
+  if (!reviewer) return { run: picked, skipped: [] };
+  const run = []; const skipped = [];
+  for (const r of picked) (REVIEWER_OFF_HOOKS.includes(handlerName(r)) ? skipped : run).push(r);
+  return { run, skipped };
+}
+
+// Start every row at once (the handlers run in parallel, as separate hooks do), wait for all of them or for the self-deadline, and
+// return { results (registry order), deadlineHit, wallMs, mode }. Never throws.
+export async function runHandlers({ rows, stdin, event, hooksDir, mode = 'threads', env = process.env, deadlineMs }) {
+  const t0 = Date.now();
+  const starter = mode === 'processes' ? runInProcess : runInWorker;
+  const runs = [];
+  for (const row of rows) {
+    try { runs.push(starter(row, { stdin, event, hooksDir, env })); } catch (e) {
+      const r = { id: row.id, exit: 1, stdout: '', stderr: String((e && e.message) || e), timedOut: false, crashed: true, ms: 0, outcome: 'crash', started: Date.now(), chars: 0, reason: 'start-failed' };
+      if (row.updatesInputFor !== undefined) r.updatesInputFor = row.updatesInputFor;
+      runs.push({ promise: Promise.resolve(r), abort() {} });
+    }
+  }
+  const limit = deadlineMs ?? (rows.reduce((m, r) => Math.max(m, timeoutMs(r)), 0) + SELF_DEADLINE_MARGIN_MS);
+  let deadlineHit = false;
+  let deadlineTimer = null;
+  const deadline = new Promise((res) => { deadlineTimer = setTimeout(() => { deadlineHit = true; res(); }, limit); });
+  await Promise.race([Promise.all(runs.map((r) => r.promise)), deadline]);
+  clearTimeout(deadlineTimer);
+  // Every runner resolves within TERMINATE_WAIT_MS of an abort, so waiting for them all stays bounded.
+  if (deadlineHit) for (const r of runs) r.abort('deadline');
+  const results = await Promise.all(runs.map((r) => r.promise));
+  return { results, deadlineHit, wallMs: Date.now() - t0, mode };
+}
+
+// ---- the whole dispatch ----------------------------------------------------------------------------------------------------------
+function parsePayload(stdin) {
+  try {
+    let raw = typeof stdin === 'string' ? stdin : '';
+    if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
+    const p = raw.trim() ? JSON.parse(raw) : null;
+    return p && typeof p === 'object' && !Array.isArray(p) ? p : {};
+  } catch { return {}; }
+}
+
+// registry rows + one stdin text -> { stdout, stderr, exit, results, meta, payload, started, skipped, deadlineHit, mode }
+// stdout/stderr/exit are what the dispatcher prints and exits with. A registry that is missing or bad: nothing printed, exit 0.
+export async function dispatch({ event, group, stdin, registryPath, rows, hooksDir, env = process.env, mode }) {
+  const empty = { stdout: '', stderr: '', exit: 0, results: [], meta: null, payload: {}, started: [], skipped: [], deadlineHit: false, mode: mode || 'threads', registry: false };
+  if (!event) return empty;
+  const reg = rows || (registryPath ? loadRegistry(registryPath) : null);
+  if (!reg) return empty;
+  const payload = parsePayload(stdin);
+  const dir = hooksDir || (registryPath ? dirname(registryPath) : '.');
+  const useMode = mode || dispatchMode(env);
+  const { run, skipped } = planHandlers({ rows: reg, event, payload, group, env });
+  const out = { ...empty, payload, skipped, mode: useMode, registry: true };
+  if (!run.length) return out;
+  out.started = run;
+  const ran = await runHandlers({ rows: run, stdin, event, hooksDir: dir, mode: useMode, env });
+  out.results = ran.results;
+  out.deadlineHit = ran.deadlineHit;
+  try {
+    const merged = mergeResults({ event, toolName: typeof payload.tool_name === 'string' ? payload.tool_name : undefined, results: ran.results });
+    out.stdout = merged.stdout; out.stderr = merged.stderr; out.exit = merged.exit; out.meta = merged.meta;
+  } catch { /* a merge that throws prints nothing: fail open */ }
+  return out;
+}
+
+// ---- telemetry rows --------------------------------------------------------------------------------------------------------------
+// The rows the dispatcher itself writes, as plain objects (context.mjs appendHookTimingRows() adds `v` and writes them):
+//  - one per handler the dispatcher ended itself, which therefore never reached its own exit listener (a terminated worker runs
+//    none): outcome timeout, or crash for the output cap and a worker that did not start;
+//  - one `hook: "dispatch"` row for the process: event, group, handlers (started), emitters, chars (printed), over, conflict,
+//    cpu_ms and wall_ms of the whole process, mode, exit, plus deadline and skipped when set.
+// `nowMs` is the end of the process, `t0` its start (both epoch ms), `cpuMs` the process's CPU.
+export function timingRows({ event, group, run, payload, started, nowMs, t0, cpuMs, wallMs }) {
+  const sid = String((payload && payload.session_id) ?? '');
+  const tool = payload && typeof payload.tool_name === 'string' ? payload.tool_name : null;
+  const call = payload && typeof payload.tool_use_id === 'string' && payload.tool_use_id ? payload.tool_use_id : null;
+  const rows = [];
+  const byId = new Map((started || []).map((r) => [r.id, r]));
+  for (const r of run.results) {
+    // A worker that throws runs its own exit listener (context.mjs writes outcome exit:1 from the thread), so only the endings
+    // the dispatcher itself caused have no row of the handler's own: a timeout, the output cap, a worker that did not start.
+    if (r.outcome !== 'timeout' && !(r.outcome === 'crash' && (r.reason === 'output-cap' || r.reason === 'start-failed'))) continue;
+    const row = byId.get(r.id);
+    rows.push({
+      at: new Date(r.started + r.ms).toISOString(),
+      hook: row ? handlerName(row) : r.id,
+      event,
+      tool,
+      call,
+      session_id: sid,
+      cpu_ms: 0,
+      wall_ms: Math.round(r.ms * 10) / 10,
+      t0: r.started,
+      t1: r.started + r.ms,
+      handler: r.id,
+      via: 'dispatch',
+      out: r.chars > 0 && !r.timedOut && !r.crashed,
+      outcome: r.outcome,
+      chars: r.chars || 0,
+    });
+  }
+  const meta = run.meta || {};
+  const d = {
+    at: new Date(nowMs).toISOString(),
+    hook: 'dispatch',
+    event,
+    tool,
+    call,
+    session_id: sid,
+    group: group || null,
+    handlers: (started || []).length,
+    emitters: Array.isArray(meta.emitters) ? meta.emitters.length : 0,
+    chars: Number.isFinite(meta.chars) ? meta.chars : 0,
+    over: !!meta.over,
+    conflict: Array.isArray(meta.conflicts) ? meta.conflicts.length : 0,
+    cpu_ms: Math.round(cpuMs / 100) / 10,
+    wall_ms: Math.round(wallMs * 10) / 10,
+    t0: Math.round(t0),
+    t1: Math.round(t0 + wallMs),
+    via: 'dispatch',
+    mode: run.mode,
+    exit: run.exit,
+  };
+  if (run.deadlineHit) d.deadline = true;
+  if (run.skipped && run.skipped.length) d.skipped = run.skipped.length;
+  rows.push(d);
+  return rows;
+}

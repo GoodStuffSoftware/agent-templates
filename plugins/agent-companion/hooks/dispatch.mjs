@@ -1,0 +1,80 @@
+// The hook dispatcher: one process per hook event instead of one per registered handler (docs/adr/0013-hook-dispatcher.md).
+//
+//   node dispatch.mjs --event <HookEventName> [--group rules|start] [--trace]
+//
+// Reads the hook JSON from stdin once, selects the rows of hooks/handlers.json for that event (matcher, and for SessionStart the
+// group), runs each handler's script in its own worker thread (hook_dispatch_mode = processes: its own child process), merges
+// their replies the way Claude Code merges separate hooks (lib/dispatch-merge.mjs), prints the result and exits.
+//
+// Fail open, like every hook: a registry that is missing or bad, a payload that is not JSON, any error in here prints nothing and
+// exits 0. The only non-zero exit is 2, when a handler exited 2 (today's blocking verdict for that handler).
+//
+// Before the reply is printed this file imports node built-ins, lib/hook-io.mjs and lib/dispatch-*.mjs only; lib/context.mjs
+// (3,600 lines) loads afterwards, to write the dispatcher's own hook-timing rows.
+//
+// --trace (the equivalence tests): print ONE JSON object { reply, stderr, exit, results, meta } instead of the reply, and exit 0.
+// AC_DISPATCH_REGISTRY: a registry file other than hooks/handlers.json; its directory is then the handlers' directory (tests).
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { readStdinRaw } from './lib/hook-io.mjs';
+import { dispatch, timingRows } from './lib/dispatch-run.mjs';
+
+const T0 = performance.timeOrigin;
+
+function argValue(name) {
+  const i = process.argv.indexOf(name);
+  return i >= 0 && i + 1 < process.argv.length && !process.argv[i + 1].startsWith('--') ? process.argv[i + 1] : '';
+}
+
+// Write one stream and call back when it has been handed to the OS (a pipe may take a few turns of the event loop for a big reply).
+const write = (stream, text) => new Promise((resolve) => {
+  if (!text) { resolve(); return; }
+  try { stream.write(text, () => resolve()); } catch { resolve(); }
+});
+
+let done = false;
+function finish(code) {
+  if (done) return;
+  done = true;
+  process.exit(code);
+}
+
+async function main() {
+  const event = argValue('--event');
+  const group = argValue('--group');
+  const trace = process.argv.includes('--trace');
+  let stdin = '';
+  try { stdin = readStdinRaw(); } catch { /* no stdin: handlers get none either */ }
+  const registryPath = process.env.AC_DISPATCH_REGISTRY || join(dirname(fileURLToPath(import.meta.url)), 'handlers.json');
+  const run = await dispatch({ event, group, stdin, registryPath });
+
+  // Backstop: nothing below may hold the process open for long (a stuck pipe, a slow import).
+  setTimeout(() => finish(run.exit === 2 ? 2 : 0), 4000).unref();
+
+  if (trace) {
+    const slim = run.results.map((r) => ({ id: r.id, exit: r.exit, stdout: r.stdout, stderr: r.stderr, timedOut: r.timedOut, crashed: r.crashed, ms: r.ms, outcome: r.outcome }));
+    await write(process.stdout, JSON.stringify({ reply: run.stdout, stderr: run.stderr, exit: run.exit, results: slim, meta: run.meta }));
+  } else {
+    if (run.stderr) await write(process.stderr, run.stderr);
+    await write(process.stdout, run.stdout);
+  }
+
+  // The dispatcher's own timing rows, after the reply: a failure here changes nothing.
+  // Every dispatcher process that read a registry writes one, even when no row matched: the process count of a window is the
+  // dispatch rows plus the rows without `via`.
+  if (run.registry) {
+    try {
+      const nowMs = Date.now();
+      const wallMs = performance.now();
+      const cpu = process.cpuUsage();
+      const rows = timingRows({ event, group, run, payload: run.payload, started: run.started, nowMs, t0: T0, cpuMs: cpu.user + cpu.system, wallMs });
+      const { appendHookTimingRows } = await import('./lib/context.mjs');
+      appendHookTimingRows(rows);
+    } catch { /* fail open */ }
+  }
+  finish(trace ? 0 : run.exit === 2 ? 2 : 0);
+}
+
+process.on('uncaughtException', () => finish(0));
+process.on('unhandledRejection', () => finish(0));
+main().catch(() => finish(0));
