@@ -1229,8 +1229,24 @@ test('test concurrency (PowerShell): the flag reads $env:AC_RESOURCE_BOX with th
   assert.ok(set.command.startsWith("$env:AC_RQ_COMMAND = 'node --test --test-concurrency=3 tests/'; node '"), set.command);
 });
 
-test('test concurrency: a push whose pre-push hook leases its own steps is not touched', async () => {
-  const fs = fakeFs({ '/work/app/.husky/pre-push': 'node --test tests/\n' }, ['/work/app/.git']);
-  const d = await gateDecision('git push origin x', { cwd: CWD, mode: 'rewrite', env: { AGENT_COMPANION_HOME_OVERRIDE: '/nonexistent-home' }, ...fs });
-  assert.doesNotMatch(d.command ?? '', /test-concurrency/);
+test('test concurrency: a push whose pre-push hook leases its own steps is not touched; a node --test next to it still is', async () => {
+  const fs = fakeFs({ '/work/app/.husky/pre-push': SELF_LEASING_HOOK, '/work/app/.git/config': '[core]\n\thooksPath = .husky\n' }, ['/work/app/.git']);
+  const env = { AGENT_COMPANION_HOME_OVERRIDE: '/nonexistent-home' };
+  const rules = { classes: [{ id: 'push-gate', box: 8 }, { id: 'node-test-full', box: 8 }], claudeHome: '/nonexistent-home' };
+  const push = await gateDecision('git push origin x', { cwd: CWD, mode: 'rewrite', env, rulesInline: rules, ...fs });
+  assert.equal(push.action, 'none', 'the self-leasing push takes no outer lease, so nothing is rewritten');
+  assert.match(push.note, /leases its own steps/);
+  const both = await gateDecision('node --test tests/ && git push origin x', { cwd: CWD, mode: 'rewrite', env, rulesInline: rules, ...fs });
+  assert.equal(both.action, 'rewrite');
+  assert.deepEqual(both.classes, ['node-test-full']);
+  assert.equal(queuedBody(both.command), `node --test ${BOX_FLAG} tests/ && git push origin x`);
+});
+
+test('test concurrency: a quoted concurrency flag counts as set; npm test (no node word to extend) is left as it is', async () => {
+  assert.equal(withTestConcurrency('node --test "--test-concurrency=4" tests/', 'bash', 8), 'node --test "--test-concurrency=4" tests/');
+  const pkg = fakeFs({ '/work/app/package.json': JSON.stringify({ scripts: { test: 'node --test' } }) });
+  const rw = await dec('npm test', { mode: 'rewrite', ...pkg });
+  assert.equal(rw.action, 'rewrite');
+  assert.deepEqual(rw.classes, ['node-test-full']);
+  assert.equal(queuedBody(rw.command), 'npm test', 'known gap: the script keeps node default concurrency');
 });

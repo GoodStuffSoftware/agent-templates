@@ -41,6 +41,7 @@ function sandbox() {
     CLAUDE_CONFIG_DIR: join(dir, '.claude'),
   };
   delete env.AC_RESOURCE_LEASE;
+  delete env.AC_RESOURCE_BOX;
   delete env.RESOURCE_QUEUE;
   return { dir, env, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }

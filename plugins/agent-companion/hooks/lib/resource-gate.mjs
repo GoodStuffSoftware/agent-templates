@@ -21,8 +21,9 @@
 //     passes through without looking at what is inside it;
 //   - agent-templates' own ci-local (and a push in a repo whose pre-push is
 //     ci-local) passes through: it holds its own lease.
-// Rule of the rewrite: the whole command line goes into the queue unchanged (see
-// rewriteCommand), never one segment of it.
+// Rule of the rewrite: the whole command line goes into the queue, never one segment of it. The one edit
+// inside it: a `node --test` segment gets a --test-concurrency flag sized to the lease (withTestConcurrency).
+// Known gap: `npm test` whose script is `node --test` has no node word to put it after, so it keeps node's default.
 // The PowerShell tool goes through the same classifier (shell 'powershell': backticks and backslashes
 // blanked for the scan, `$env:RESOURCE_QUEUE = 0` opts out) and is rewritten into
 // `$env:AC_RQ_COMMAND = '<line>'; node <launcher> run --class <id> --label <id> --shell powershell`
@@ -895,7 +896,7 @@ export function withTestConcurrency(text, shell = 'bash', fallbackBox = 0) {
   const ps = shell === 'powershell';
   const toks = rawTokens(body, ps);
   if (!toks) return body;
-  if (toks.some((t) => /^--test-concurrency(?:=|$)/.test(t.raw))) return body;
+  if (toks.some((t) => /^["']?--test-concurrency(?:=|["']?$)/.test(t.raw))) return body;
   const n = toks.findIndex((t) => !t.quoted && baseName(t.raw) === 'node');
   if (n < 0) return body;
   for (let i = n + 1; i < toks.length; i += 1) {
