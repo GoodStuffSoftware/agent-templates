@@ -2,7 +2,7 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
-## 0.36.1 — unreleased
+## 0.36.1 — 2026-12-08
 
 - **API review turn cap scales with the diff.** Big diffs get more turns (30 to 90) or are declined at once as too_large, a capped run prints its findings as PARTIAL, and exit-4 telemetry rows now record repo, cwd, reason code and diff size.
 - **Review failover between API orgs.** When one org's budget, cap, credit or quota is exhausted, including a pinned target, the review moves to the other org and falls back to the subagent only when both are exhausted; rows record `target_tried`, `target_used` and `failover_reason`.

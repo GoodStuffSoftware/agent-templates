@@ -22,7 +22,7 @@ Run this only when your cell has a reviewer that reads (not one that checks the 
    `node "<plugin>/scripts/api-review.mjs" run --brief-file <file> --diff-ref <base>..<head> --model <your reviewer model> [--effort <effort>] --writer <your model/effort> --risk <your risk> --review-file <review file> --cwd <your worktree>`
 
 3. The API reviewer only reads (read-only tools, no shell: it cannot run even the targeted tests and says which it would have run). Its stdout is the reviewer's result, with the same VERDICT rules: no verdict line, no land.
-4. If `decide review` printed `plan`, or the runner errors or exits nonzero (stdout starts `API review unavailable` or `API review failed`), spawn the subagent reviewer at once. When stdout ends with `(review id: <id>)`, first run `node "<plugin>/scripts/api-credits.mjs" record-fallback <id> --reason "<why>"`, which counts the double-spent review.
+4. If `decide review` printed `plan`, or the runner errors or exits nonzero (stdout starts `API review unavailable` or `API review failed`), spawn the subagent reviewer at once. An exit 4 with `too_large` is a decline, not a fault: nothing was spent and nothing was booked, so there is no id and no `record-fallback`; spawn the reviewer. When stdout ends with `(review id: <id>)`, first run `node "<plugin>/scripts/api-credits.mjs" record-fallback <id> --reason "<why>"`, which counts the double-spent review.
 
 ## Subagent reviewer brief
 

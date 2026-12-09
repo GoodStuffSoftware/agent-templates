@@ -83,7 +83,7 @@ test('committed rungs: only ac-sonnet-high (the write leg of the selfReview type
       // 0.36.1 trim kept these two duties as short clauses: the throwaway-test-code skip, and the lead reviewing under REVIEW: lead.
       assert.match(block, /not throwaway test code only/);
       assert.match(block, /`REVIEW: lead` line \(the lead reviews then\)/);
-      assert.ok(block.length <= 1650, `${block.length} chars`);
+      assert.ok(block.length <= 1775, `${block.length} chars`);
       assert.match(readFileSync(join(PLUGIN_ROOT, 'docs', 'SELF-REVIEW.md'), 'utf8'), /the lead's original brief, verbatim/);
       assert.match(readFileSync(join(PLUGIN_ROOT, 'docs', 'SELF-REVIEW.md'), 'utf8'), /VERDICT: PASS/);
       assert.match(block, /verdict line and review path/);

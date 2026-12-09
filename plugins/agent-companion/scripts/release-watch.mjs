@@ -1227,12 +1227,12 @@ export function main(A = process.argv.slice(2)) {
     if (cmd === 'tick') { const r = tick(); if (A.includes('--json')) console.log(JSON.stringify(r)); return 0; }
     if (cmd === 'status') {
       const at = S.now();
-      const detail = writeStatusDetail(at);
       // --full keeps the old output (tests and the hold-message flow read its lines); the detail path goes last.
-      if (A.includes('--full')) { console.log(status(at, { all: A.includes('--all'), json: A.includes('--json') })); if (!A.includes('--json')) console.log('detail: ' + detail); return 0; }
+      if (A.includes('--full')) { console.log(status(at, { all: A.includes('--all'), json: A.includes('--json') })); if (!A.includes('--json')) { const d = writeStatusDetail(at); if (d) console.log('detail: ' + d); } return 0; }
+      const detail = writeStatusDetail(at);
       const data = statusData(at, { version: argOf(A, '--version') || null, detailPath: detail });
       if (A.includes('--json')) console.log(JSON.stringify(data, null, 1));
-      else console.log((A.includes('--flags-only') ? flagsOnlyText(data) : summaryText(data)) + '\ndetail: ' + detail);
+      else console.log((A.includes('--flags-only') ? flagsOnlyText(data) : summaryText(data)) + (detail ? '\ndetail: ' + detail : ''));
       return 0;
     }
     if (cmd === 'held') {
