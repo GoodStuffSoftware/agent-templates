@@ -625,7 +625,7 @@ function configHooksPath(ctx, gitDir) {
 
 /** True when the pre-push hook file itself calls the resource queue, so it leases each heavy step on its own. */
 export function selfLeasingPrePushHook(ctx, file) {
-  try { return /resource-queue/.test(String(ctx.read(file) ?? '')); } catch { return false; }
+  try { return /resource-queue/.test(String(ctx.read(file) ?? '').split(/\r?\n/).filter((l) => !/^\s*#/.test(l)).join('\n')); } catch { return false; }
 }
 
 /**
@@ -684,7 +684,7 @@ export function classifyWords(rawWords, ctx, depth = 0) {
     if (inner !== null) {
       const found = classifyText(inner, ctx, depth + 1);
       const heavy = found.heavy[0];
-      if (heavy) return { class: heavy.class, inner: true };
+      if (heavy) return { class: heavy.class, inner: true, ...(heavy.selfLeasing ? { selfLeasing: true } : {}) };
       return found.passed.length ? { pass: found.passed[0] } : null;
     }
   }
@@ -953,8 +953,8 @@ function launcherFor(claudeHome, exists = existsSync) {
   return toSlash(exists(stable) ? stable : join(SCRIPTS, 'resource-queue.mjs'));
 }
 
-/** The note that goes with a rewrite: at most REWRITE_NOTE_MAX characters, whatever the class list. */
 export const SELF_LEASE_NOTE = 'Resource gate: no push-gate lease taken, the pre-push hook leases its own steps.';
+/** The note that goes with a rewrite: at most REWRITE_NOTE_MAX characters, whatever the class list. */
 export const REWRITE_NOTE_MAX = 160;
 export function rewriteNote(weight, classes) {
   const make = (w) => `Heavy command (${w}) queued: it runs through the resource queue and waits its turn if the box is busy.`;

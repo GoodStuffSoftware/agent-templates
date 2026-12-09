@@ -325,7 +325,10 @@ if (IS_MAIN) try {
           hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: d.text },
         }));
       }
-      if (d.note) gateText = d.note;
+      if (d.note) {
+        gateRow(p, { event: 'push-gate-skipped', mode, tool: p.tool_name, command_chars: input.command.length });
+        gateText = gateText ? `${gateText} ${d.note}` : d.note;
+      }
       if (d.action === 'hint') {
         gateRow(p, { event: 'hinted', mode, classes: d.classes, command_chars: input.command.length });
         gateText = d.text;

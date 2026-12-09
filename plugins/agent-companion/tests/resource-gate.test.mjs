@@ -1142,3 +1142,19 @@ test('push-gate: the shipped rules turn the switch on', async () => {
   const rules = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'config', 'resource-rules.json'), 'utf8'));
   assert.equal(rules.pushGate.trustSelfLeasingHooks, true);
 });
+
+test('push-gate: core.hooksPath from the repo config finds a hook outside the conventional folders', async () => {
+  const fs = fakeFs({ '/work/app/scripts/hooks/pre-push': SELF_LEASING_HOOK, '/work/app/.git/config': '[core]\n\thooksPath = scripts/hooks\n' }, ['/work/app/.git']);
+  assert.equal((await pushDec(fs, pushRules())).action, 'none');
+  const bare = fakeFs({ '/work/app/scripts/hooks/pre-push': SELF_LEASING_HOOK }, ['/work/app/.git']);
+  assert.deepEqual(await pushDec(bare, pushRules()), { action: 'none', classes: [] }, 'without the config the hook is not found');
+});
+
+test('push-gate: a comment that names the queue does not count; a push inside bash -c keeps the flag', async () => {
+  const comment = fakeFs({ '/work/app/.husky/pre-push': '#!/bin/sh\n# see resource-queue docs\nnpm test\n' }, ['/work/app/.git']);
+  assert.equal((await pushDec(comment, pushRules())).action, 'deny');
+  const fs = fakeFs({ '/work/app/.husky/pre-push': SELF_LEASING_HOOK }, ['/work/app/.git']);
+  const d = await gateDecision("bash -c 'git push origin x'", { cwd: CWD, mode: 'deny', env: { AGENT_COMPANION_HOME_OVERRIDE: '/nonexistent-home' }, rulesInline: pushRules(), ...fs });
+  assert.equal(d.action, 'none');
+  assert.match(d.note, /leases its own steps/);
+});
