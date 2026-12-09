@@ -2224,6 +2224,7 @@ export async function acquireResources(opts = {}) {
           if (!f.ok) return { reasons: f.reasons, policy: f.policy, blockedBy: f.blockedBy };
           const lease = grant(req.box, s, {
             backfilled: (f.passed ?? []).length > 0, backfillKind: f.backfillKind, shadowAt: f.shadowAt, agedHead: f.agedHead,
+            ...(lastBlockedBy.length ? {} : { blockedBy: f.passed ?? [] }), // never blocked: the heads it went ahead of
           });
           dropTicket();
           for (const ps of f.passes ?? []) { // starvation bound: count this pass on every head we went ahead of
