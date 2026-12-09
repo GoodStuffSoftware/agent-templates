@@ -36,7 +36,8 @@ const FIXTURES = {
   'big': "process.stdout.write('x'.repeat(3 * 1024 * 1024 + 1024));\nprocess.exit(0);\n",
   'big-ok': `process.stdout.write('{"pad":"' + 'y'.repeat(2 * 1024 * 1024) + '"}');\nprocess.exit(0);\n`,
   'timer-leak': `process.stdout.write(${JSON.stringify(ctxJson('LEAK'))});\nsetInterval(() => {}, 1000);\n`,
-  'exit-quiet': 'process.exit(0);\n',
+  'execargv': "process.stdout.write(JSON.stringify(process.execArgv));\nprocess.exit(0);\n",
+  'exit-quiet':'process.exit(0);\n',
   'echo': `import { readStdinRaw } from '${HOOK_IO}';\nprocess.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: JSON.stringify({ raw: readStdinRaw(), argv: process.argv.slice(2) }) } }));\nprocess.exit(0);\n`,
   'owner': `process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', updatedInput: { command: 'rewritten' } } }));\nprocess.exit(0);\n`,
   'denier': `process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'fixture deny' } }));\nprocess.exit(0);\n`,
@@ -270,6 +271,22 @@ test('a child process gets the blocking-stdout preload on macOS and Linux, none 
     assert.equal(a[0], '--require');
     assert.ok(existsSync(a[1]), 'the preload file exists');
   }
+});
+
+test('the blocking-stdout preload loads cleanly and a 2 MB write followed by process.exit arrives whole (every platform)', () => {
+  const [flag, file] = childNodeArgs('linux');
+  const r = spawnSync(process.execPath, [flag, file, '-e', "process.stdout.write('x'.repeat(2e6)); process.exit(0);"], {
+    encoding: 'buffer', windowsHide: true, maxBuffer: 16 * 1024 * 1024,
+  });
+  assert.equal(r.status, 0, String(r.stderr));
+  assert.equal(r.stdout.length, 2e6);
+});
+
+test('processes mode starts the child with the preload on macOS and Linux only', async () => {
+  const w = row('execargv');
+  const r = byId(await run([w], { mode: 'processes' }));
+  const argv = JSON.parse(r[w.id].stdout);
+  assert.deepEqual(argv, childNodeArgs());
 });
 
 // ---- the file-lock case ----------------------------------------------------------------------------------------------------------
