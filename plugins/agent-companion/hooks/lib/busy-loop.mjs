@@ -1,53 +1,42 @@
-// Busy-loop guard: a polling loop with no pause in its body re-runs its condition as fast as the machine
-// allows. The incident: `until grep -q "<marker>" <dir>/tasks/<id>.output; do :; done` spawned grep about 44
-// times a second for minutes, Defender scanned every start, and the whole shared machine slowed down.
+// Wait-loop guard (0.36.6): a shell loop that waits and re-checks is refused, whatever it checks and however long it sleeps.
+// The incident: `until grep -q "<marker>" <dir>/tasks/<id>.output; do :; done` spawned grep about 44 times a second for
+// minutes, Defender scanned every start, and the whole shared machine slowed down. A 0.36.4 fix slowed such a loop to one
+// pass every 2 s; that is still a process per pass, outside the resource queue. The operator's rule is "no loop watching":
+// a wait is ONE blocking call with a timeout, or a harness notification.
 //
-//   busyLoopFix(command, shell, { pauseSeconds, taskPauseSeconds }) -> { command, count, taskOutput, forms } | null
+//   waitLoopDeny(command, shell, { monitor }) -> { kind, count } | null
 //
-// Chosen action: (a), a silent fix-up, not a deny. A pause is inserted at the top of the loop body
-// (bash: `do sleep 2;`, PowerShell: `{ Start-Sleep -Seconds 2;`). Why not a deny:
-//  - The operator's standing preference is a quiet fix through updatedInput wherever it is safe and unambiguous.
-//    The fix is safe only for a loop that polls state outside the shell and never pauses; the rule below keeps it
-//    to those, and a loop whose body reads `$?` is left alone because the inserted `sleep` would reset it.
-//  - Claude Code's docs (tools reference, Bash tool) say a foreground command that hits its timeout moves to the
-//    background "unless the command starts with `sleep`"; they do not forbid `sleep` inside a loop. The harness's own
-//    refusal of a leading `sleep N` points agents at an until-loop that sleeps (`until <check>; do sleep 2; done`),
-//    so the loop this fix produces is the form the harness itself recommends and does not trip it. The command
-//    still starts with `until`/`while`, never with `sleep`.
-//  - Agents write the sleepless form to dodge that leading-sleep refusal, so a deny here would send them back into it.
-//  - Only one hook's updatedInput survives a call (hooks/lib/dispatch-merge.mjs: the registry row that owns the
-//    rewrite for the tool wins, a second rewriter is dropped as a conflict), and bash-tail.mjs is that owner for Bash
-//    and PowerShell. So the fix lives in bash-tail's ordered pipeline (step 0a-busy), not in a second handler: the
-//    pause, the wait-loop cap, the resource gate and the output tail all land in one updatedInput.
-// A loop that reads a background task's own output file (`tasks/<id>.output`) gets a longer pause and a note: the
-// completion notice (or Monitor over a sleeping loop) is the right wait, and the poll is the wrong one.
-//
-// The rule (one rule, both shells). A `while` or `until` loop is flagged when
-//   1. it polls state outside the shell: its condition runs an external command or a file or path test (bash:
-//      `grep`, `cat`, `ls`, `gh`, `curl`, `[ -f x ]`, `kill -0`; PowerShell: `Test-Path`, `Get-*`, `gh`, `git`, ...), or
-//      its condition is constant (`true`, `:`, `$true`) or only reads the status of the last command and its body runs
-//      such a command, or the condition tests a variable the body re-reads from outside (`r=$(cat f)`), and
-//   2. neither the condition nor the body pauses or blocks: `sleep` in any form (sub-second counts), `Start-Sleep`,
-//      `wait`, `read`, `tail -f`, `inotifywait`, `gh ... watch`, `timeout N`, `curl --max-time`, `nc -l`, `ping -n`,
-//      `Wait-Job`, `Wait-Process`, `ReadLine`, `Read-Host`, `-Wait`, and the like.
-// Left alone: counter and compute loops (the condition only tests shell variables, or tests a variable the body
-// advances by arithmetic or a pure command, which is a bounded walk and not a wait), `for` and `select`, `while read`
-// loops (read blocks), and any loop whose header or body reads `$?` or PIPESTATUS (bash) or `$?` in the body
-// (PowerShell): the inserted pause would change that value. The pause goes at the top of the body, so the loop's
-// own exit status and output are those of the original.
+// What is refused (bash and PowerShell, and the Monitor tool's command):
+//   1. a `while` / `until` / `do ... while|until` / `for (;;)` loop that contains a sleep (sleep, usleep, Start-Sleep,
+//      Thread.Sleep, `timeout N`, a ping delay), whatever it tests;
+//   2. a `while` / `until` loop that re-checks outside state with no pause and no blocking call (the busy loop);
+//   3. a `while` / `until` loop that pauses or blocks and reads or tests a file, a log, CI or a process;
+//   4. a counted `for` (`seq`, `{1..N}`, `for ((;;))`, PowerShell `for (...)`, `foreach ($i in 1..N)`, `1..N | ForEach-Object`)
+//      that sleeps and re-checks (a file, output, process, CI or network test, or a `break`), or that re-checks and breaks;
+//   5. a `for` over a list of items that sleeps and breaks on such a re-check.
+// Each refusal names the one alternative that fits what the loop waits on (hooks/lib/loop-alternatives.mjs).
+// Not refused: a `for` over a list of work items, even with a pacing sleep, that does not break on a re-check; `while read`
+// streams; compute and counter loops that neither wait nor read outside state; a chain walk (`while ($p) { ...; $p = <parent of $p> }`).
+// A Monitor command is refused for any `while` / `until` / `for (;;)` loop that re-checks, pauses, spins or runs forever: Monitor is
+// for a stream of events (`tail -f x | grep ...`, `... | while read`), not a loop.
 // Not scanned: text inside quotes, `$()` and backticks, a command with a heredoc (whole command), PowerShell
 // here-strings (`@'...'@`, `@"..."@`) and comments. Fails open: any error is null.
 
 import { words } from './wait-cap.mjs';
 
 const HEREDOC = /(^|[^<])<<-?[ \t]*['"\\]?[A-Za-z_]/;
-const TASK_OUTPUT = /tasks[\\/]|\.output\b[^\n]{0,200}tasks/i;
 
 // ---- pauses and blocking calls (tested on the raw text, so a mention inside a string only makes the guard more cautious) ----
-const PAUSE_COMMON = [
+// A sleep: the call that is a wait by itself.
+const SLEEP = [
   /(?<![\w$.-])u?sleep(?![\w-])/i, // sleep in any form, usleep, /bin/sleep, PowerShell's `sleep` alias
   /\bstart-sleep\b/i,
   /(?:\.|::)sleep\b/i, // Thread.Sleep, time.sleep(
+  /(?<![\w$.-])timeout(?:\.exe)?\s+(?:\/t\b|(?:-\S+\s+(?:[a-z]{3,}\s+)?)*[\d$])/i,
+  /(?<![\w$.-])ping(?:\.exe)?\b[^;&|\n]*\s-[nc]\s*\d/i,
+];
+const PAUSE_COMMON = [
+  ...SLEEP,
   /\bwait-(?:job|process|event|debugger)\b/i,
   /\bread-host\b/i,
   /\breadline\b/i,
@@ -56,8 +45,6 @@ const PAUSE_COMMON = [
   /\s-wait\b/i, // Get-Content -Wait, Start-Process -Wait, Receive-Job -Wait
   /--(?:wait|watch|follow)\b/i,
   /\[console\]::read/i,
-  /(?<![\w$.-])timeout(?:\.exe)?\s+(?:\/t\b|(?:-\S+\s+(?:[a-z]{3,}\s+)?)*[\d$])/i,
-  /(?<![\w$.-])ping(?:\.exe)?\b[^;&|\n]*\s-[nc]\s*\d/i,
   /(?<![\w$.-])tail\b[^;&|\n]*\s(?:-[a-z]*f[a-z]*\b|--follow\b)/i,
   /(?<![\w$.-])(?:inotifywait|inotifywatch|fswatch|entr|watchman-wait|socat)(?![\w-])/i,
   /(?<![\w$.-])(?:nc|ncat|netcat)\b[^;&|\n]*\s-[a-z]*l/i, // listening
@@ -73,6 +60,7 @@ function hasPause(text, shell) {
   if (PAUSE_COMMON.some((r) => r.test(text))) return true;
   return shell !== 'powershell' && PAUSE_BASH.some((r) => r.test(text));
 }
+const hasSleep = (text) => SLEEP.some((r) => r.test(text));
 
 // Whether the loop is a poll of outside state, from what the condition (H) and the body (B) do.
 //   H, B: { ext: runs a command or test that reads outside state, vars: Set of names read, assigns: [{ name, state }] }
@@ -265,20 +253,15 @@ function bashLoops(src) {
       const l = stack.pop();
       if (!l || l.doEnd === null) continue;
       const header = src.slice(l.headEnd, l.doStart);
-      // `for ((;;))` runs until it breaks: the one `for` that is a wait loop. Every other `for` walks a list or counts.
+      // `for ((;;))` runs until it breaks: a wait loop like `while true`. Every other `for` walks a list or counts:
+      // `for` is one of 'counter' (seq, {1..N}, (( )), plain numbers) or 'list' (items), and is judged by its body alone.
       const forever = l.kind === 'for' && /^\s*\(\(\s*[^;()]*;\s*;[^;()]*\)\)\s*[;\n]?\s*$/.test(header);
-      if (l.kind !== 'while' && l.kind !== 'until' && !forever) continue;
-      found.push({ kind: l.kind, header, body: src.slice(l.doEnd, w.start), doEnd: l.doEnd, forever });
+      if (l.kind === 'select') continue;
+      const counted = l.kind === 'for' && !forever && /\(\(|\bseq\b|\bjot\b|\{\s*-?\d+\s*\.\.\s*-?\d+|^\s*\w+\s+in\s+(?:-?\d+\s+)*-?\d+\s*[;\n]*\s*$/.test(header);
+      found.push({ kind: l.kind, header, body: src.slice(l.doEnd, w.start), doEnd: l.doEnd, forever, forLoop: l.kind === 'for' && !forever ? (counted ? 'counter' : 'list') : null });
     }
   }
   return found;
-}
-
-const STATUS_BASH = /\$\?|\$\{\?|PIPESTATUS/;
-
-function bashPolling(l) {
-  if (STATUS_BASH.test(l.header) || STATUS_BASH.test(l.body)) return false; // the inserted pause would reset $?
-  return polls(scanBash(l.header), scanBash(l.body), false);
 }
 
 // ---- PowerShell -------------------------------------------------------------------------------------------------
@@ -343,29 +326,47 @@ function psLoops(src) {
     const k = skipLiteral(src, i);
     if (k !== i) { i = k - 1; prev = 'x'; continue; }
     const c = src[i];
+    if (/\d/.test(c) && !/[\w.$]/.test(src[i - 1] || ' ')) {
+      // `1..30 | ForEach-Object { ... }`: a counted loop
+      const rm = /^\d+\s*\.\.\s*(?:\d+|\$\w+)\s*\|\s*(?:ForEach-Object|foreach|%)\s*(?:-Process\s*)?\{/i.exec(src.slice(i, i + 80));
+      if (rm) {
+        const b = i + rm[0].length - 1;
+        const bEnd = close(b);
+        if (bEnd > 0) found.push({ cond: '', body: src.slice(b + 1, bEnd), forLoop: 'counter' });
+      }
+    }
     if (/[A-Za-z]/.test(c) && !/[\w-]/.test(src[i - 1] || ' ')) {
-      const m = /^(while|do|for)\b/i.exec(src.slice(i, i + 6));
+      const m = /^(while|do|foreach|for)\b/i.exec(src.slice(i, i + 8));
       if (m && /[;{}(\n|&]/.test(prev)) {
         const kw = m[1].toLowerCase();
         let j = i + kw.length;
         while (/[ \t\r\n]/.test(src[j] || '')) j += 1;
-        if (kw === 'for' && src[j] === '(') {
-          // `for (;;)`: no condition, runs until it breaks. A `for` with a condition counts or walks a list: not a wait loop.
+        if ((kw === 'for' || kw === 'foreach') && src[j] === '(') {
+          // `for (;;)` has no condition and runs until it breaks: a wait loop. `for (init; cond; step)` counts, `foreach ($i in 1..N)`
+          // counts, `foreach ($f in <items>)` walks a list; those three are judged by their body alone.
           const cEnd = close(j);
-          const parts = cEnd > 0 ? src.slice(j + 1, cEnd).split(';') : [];
+          const inner = cEnd > 0 ? src.slice(j + 1, cEnd) : '';
           let b = cEnd + 1;
           while (cEnd > 0 && /[ \t\r\n]/.test(src[b] || '')) b += 1;
-          if (parts.length === 3 && !parts[1].trim() && src[b] === '{') {
-            const bEnd = close(b);
-            if (bEnd > 0) found.push({ cond: '', body: src.slice(b + 1, bEnd), insertAt: b + 1, whileLoop: true, forever: true });
+          const bEnd = cEnd > 0 && src[b] === '{' ? close(b) : -1;
+          if (bEnd > 0) {
+            const body = src.slice(b + 1, bEnd);
+            if (kw === 'foreach') found.push({ cond: '', body, forLoop: /\.\./.test(inner) ? 'counter' : 'list' });
+            else {
+              const parts = inner.split(';');
+              if (parts.length === 3 && !parts[1].trim()) found.push({ cond: '', body, whileLoop: true, forever: true });
+              else if (parts.length === 3) found.push({ cond: '', body, forLoop: 'counter' });
+            }
           }
+        } else if (kw === 'foreach') {
+          // `... | foreach { }`: the pipeline alias, not a loop statement
         } else if (kw === 'while' && src[j] === '(') {
           const cEnd = close(j);
           let b = cEnd + 1;
           while (cEnd > 0 && /[ \t\r\n]/.test(src[b] || '')) b += 1;
           if (cEnd > 0 && src[b] === '{') {
             const bEnd = close(b);
-            if (bEnd > 0) found.push({ cond: src.slice(j + 1, cEnd), body: src.slice(b + 1, bEnd), insertAt: b + 1, whileLoop: true });
+            if (bEnd > 0) found.push({ cond: src.slice(j + 1, cEnd), body: src.slice(b + 1, bEnd), whileLoop: true });
           }
         } else if (kw === 'do' && src[j] === '{') {
           const bEnd = close(j);
@@ -378,7 +379,7 @@ function psLoops(src) {
               while (/[ \t\r\n]/.test(src[t] || '')) t += 1;
               if (src[t] === '(') {
                 const cEnd = close(t);
-                if (cEnd > 0) found.push({ cond: src.slice(t + 1, cEnd), body: src.slice(j + 1, bEnd), insertAt: j + 1, whileLoop: false });
+                if (cEnd > 0) found.push({ cond: src.slice(t + 1, cEnd), body: src.slice(j + 1, bEnd), whileLoop: false });
               }
             }
           }
@@ -452,56 +453,21 @@ function scanPs(raw) {
   return { ext: PS_EXT.test(t), vars, assigns, status: /\$(?:lastexitcode|\?)/i.test(t), text: t };
 }
 
-function psPolling(l) {
-  if (/\$\?/.test(l.body) || (/\$\?/.test(l.cond) && !l.body.trim())) return false; // the inserted pause would reset $?
-  const H = scanPs(l.cond);
-  return polls(H, scanPs(l.body), H.status);
-}
-
-// ---- entry ------------------------------------------------------------------------------------------------------
-
-/** The loops that poll with no pause: [{ taskOutput, insertAt }] in source order. Exposed for tests. */
-export function busyLoops(command, shell = 'bash') {
-  const src = typeof command === 'string' ? command : '';
-  if (!src || HEREDOC.test(src)) return [];
-  const out = [];
-  if (shell === 'powershell') {
-    if (!/\b(?:while|do)\b/i.test(src)) return [];
-    for (const l of psLoops(src)) {
-      if (l.forever) continue; // `for (;;)` is a wait loop for waitLoopDeny only; the pause rewrite leaves it as it was
-      if (hasPause(l.cond, shell) || hasPause(l.body, shell) || !psPolling(l)) continue;
-      out.push({ taskOutput: TASK_OUTPUT.test(l.cond) || TASK_OUTPUT.test(l.body), insertAt: l.insertAt, form: l.whileLoop ? 'ps-while' : 'ps-do' });
-    }
-  } else {
-    if (!/\b(?:while|until)\b/.test(src)) return [];
-    for (const l of bashLoops(src)) {
-      if (l.forever || hasPause(l.header, shell) || hasPause(l.body, shell) || !bashPolling(l)) continue;
-      out.push({ taskOutput: TASK_OUTPUT.test(l.header) || TASK_OUTPUT.test(l.body), insertAt: l.doEnd, form: l.kind });
-    }
-  }
-  return out;
-}
-
-// ---- the deny: a loop that waits on a file, a log, CI or a process (0.36.6) ----------------------------------------------
-// The pause above only slows a wait loop down; a loop that re-checks a file, a log, CI or a process is the wrong wait at
-// any speed (a process per check, outside the resource queue, scanned by antivirus). So such a loop is refused, whatever
-// its sleep, with the one alternative that fits what it waits on (hooks/lib/loop-alternatives.mjs). Which loops:
-//   - bash `while` / `until` / `for ((;;))`, PowerShell `while` / `do ... while|until` / `for (;;)`;
-//   - the loop's condition or body reads or tests a file, runs `gh run|pr|api`, or checks a process (kinds below);
-//   - and it either pauses (any sleep) or spins (the same test as the pause fix: it polls outside state).
-// Not refused: `for` loops over a list or a counter, `while read` loops (finite input), counter and compute loops, loops
-// with no file read, CI call or process check, and a chain walk (`while ($p) { ...; $p = <parent of $p> }`).
-// A Monitor command is refused for any such loop (`monitor: true`), categorised or not: Monitor is for a stream of events,
-// not for a loop that re-checks. Fails open: any error is null.
+// ---- the verdict ----------------------------------------------------------------------------------------------------------
+// What a loop re-checks, by the one alternative that fits (hooks/lib/loop-alternatives.mjs). A re-check that fits none of these
+// (a network probe, a `break` on a condition, a sleep around anything) is the 'generic' kind.
 const AGENT_PATH = /subagents[\\/]|[\\/]agent-[0-9a-f]{6,}|transcript|\.jsonl\b/i;
 const PS_CI = /(?<![\w.$:-])gh\b[^\n;|]*?\b(?:run|pr|api|workflow|checks?)\b/i;
 const PS_PROCESS = /(?<![\w.$:-])(?:Get-Process|gps|ps|tasklist|pgrep|Wait-Process)(?![\w-])|(?:Get-CimInstance|Get-WmiObject|gwmi)\b[^\n;|]*Win32_Process/i;
 const PS_READ = /(?<![\w.$:-])(?:Get-Content|gc|cat|Select-String|sls|tail|head|grep|egrep|rg|wc)(?![\w-])/i;
 const PS_TEST = /(?<![\w.$:-])(?:Test-Path|Get-Item|gi|Get-ChildItem|gci|ls|dir|stat|Resolve-Path)(?![\w-])|\[(?:System\.)?IO\.(?:File|Directory)\]::(?:Exists|GetFiles|Get\w+)/i;
+const PS_NET = /(?<![\w.$:-])(?:Invoke-WebRequest|Invoke-RestMethod|iwr|irm|curl|wget|Test-Connection|Test-NetConnection|ping|nslookup|Resolve-DnsName)(?![\w-])/i;
 const PS_BLOCKING_READ = /\breadline\b|\bread-host\b|\[console\]::read/i;
 const BASH_READ = new Set(['tail', 'cat', 'head', 'grep', 'egrep', 'fgrep', 'rg', 'wc', 'less', 'more']);
 const BASH_TEST = new Set(['ls', 'dir', 'stat', 'find']);
 const BASH_PROCESS = new Set(['ps', 'pgrep', 'pidof', 'tasklist']);
+const BASH_NET = new Set(['curl', 'wget', 'nc', 'ncat', 'netcat', 'ping', 'nslookup', 'dig', 'host', 'telnet']);
+const BREAK = /(?<![\w$.-])break(?![\w-])/i;
 
 function bashKind(cmds, raw) {
   const has = (f) => cmds.some(f);
@@ -526,66 +492,79 @@ function psKind(t, raw) {
   return null;
 }
 
-// What a loop does: { exempt, kind, pause, spins }.
+// What a loop does: { exempt, kind, net, sleeps, pause, spins, breaks }. A `for` loop is judged by its body alone: its header
+// lists the items or counts, and a list built with `ls` or `Get-ChildItem` is not a re-check.
 function loopFacts(l, shell) {
   if (shell === 'powershell') {
     if (PS_BLOCKING_READ.test(l.cond)) return { exempt: true };
     const H = scanPs(l.cond);
     const B = scanPs(l.body);
-    const t = `${H.text}\n${B.text}`;
-    return { exempt: false, kind: psKind(t, `${l.cond}\n${l.body}`), pause: hasPause(t, shell), spins: polls(H, B, H.status) };
+    const t = l.forLoop ? B.text : `${H.text}\n${B.text}`;
+    return {
+      exempt: false,
+      kind: psKind(t, l.forLoop ? l.body : `${l.cond}\n${l.body}`),
+      net: PS_NET.test(t),
+      sleeps: hasSleep(t),
+      pause: hasPause(t, shell),
+      spins: l.forLoop ? false : polls(H, B, H.status),
+      breaks: BREAK.test(B.text),
+    };
   }
   const H = scanBash(l.header);
   const B = scanBash(l.body);
-  if (H.cmds.some((x) => x.c === 'read' || x.c === 'mapfile' || x.c === 'readarray')) return { exempt: true }; // finite input, and read blocks
+  if (!l.forLoop && H.cmds.some((x) => x.c === 'read' || x.c === 'mapfile' || x.c === 'readarray')) return { exempt: true }; // finite input, and read blocks
+  const cmds = l.forLoop ? B.cmds : [...H.cmds, ...B.cmds];
+  const t = l.forLoop ? B.text : `${H.text}\n${B.text}`;
   return {
     exempt: false,
-    kind: bashKind([...H.cmds, ...B.cmds], `${l.header}\n${l.body}`),
-    pause: hasPause(`${H.text}\n${B.text}`, shell),
-    spins: polls(H, B, false),
+    kind: bashKind(cmds, l.forLoop ? l.body : `${l.header}\n${l.body}`),
+    net: cmds.some((x) => BASH_NET.has(x.c)),
+    sleeps: hasSleep(t),
+    pause: hasPause(t, shell),
+    spins: l.forLoop ? false : polls(H, B, false),
+    breaks: BREAK.test(B.text),
   };
 }
 
-/** { kind, count } for a command whose loop waits on something (see above), or null. kind: output | ci | process | file | agent | generic. */
+// The verdict for one loop: the kind of the deny, or null to let it pass. See the header for the five shapes.
+function loopVerdict(l, f, monitor) {
+  const recheck = Boolean(f.kind || f.net);
+  const generic = f.kind || 'generic';
+  if (l.forLoop === 'counter') {
+    return (f.sleeps && (recheck || f.breaks)) || (recheck && f.breaks) ? generic : null;
+  }
+  if (l.forLoop === 'list') return f.sleeps && f.breaks && recheck ? generic : null;
+  // while / until / do-while / for (;;)
+  if (f.sleeps || (f.spins && !f.pause)) return generic;
+  if (f.kind && (f.pause || f.spins || l.forever)) return f.kind;
+  if (monitor && (f.pause || f.spins || l.forever)) return generic;
+  return null;
+}
+
+/** { kind, count } for a command whose loop waits and re-checks (see above), or null. kind: output | ci | process | file | agent | generic. */
 export function waitLoopDeny(command, shell = 'bash', { monitor = false } = {}) {
   try {
     const src = typeof command === 'string' ? command : '';
-    if (!src || HEREDOC.test(src) || !/\b(?:while|until|do|for)\b/i.test(src)) return null;
+    if (!src || HEREDOC.test(src) || !/\b(?:while|until|do|for|foreach)\b|\.\.\s*\d*\s*\|/i.test(src)) return null;
     let kind = null;
     let count = 0;
     for (const sh of monitor ? ['bash', 'powershell'] : [shell]) {
       for (const l of sh === 'powershell' ? psLoops(src) : bashLoops(src)) {
         const f = loopFacts(l, sh);
         if (f.exempt) continue;
-        if (monitor ? !(f.kind || f.pause || f.spins || l.forever) : !(f.kind && (f.pause || f.spins || l.forever))) continue;
+        const k = loopVerdict(l, f, monitor);
+        if (!k) continue;
         count += 1;
-        kind = kind || f.kind || 'generic';
+        kind = kind || k;
       }
     }
     return kind ? { kind, count } : null;
   } catch { return null; }
 }
 
-export function busyLoopFix(command, shell = 'bash', { pauseSeconds = 2, taskPauseSeconds = 5 } = {}) {
-  try {
-    const loops = busyLoops(command, shell);
-    if (!loops.length) return null;
-    let out = command;
-    // Last loop first: each insert only shifts the text after it.
-    for (const l of [...loops].sort((a, b) => b.insertAt - a.insertAt)) {
-      const n = l.taskOutput ? taskPauseSeconds : pauseSeconds;
-      const ins = shell === 'powershell' ? ` Start-Sleep -Seconds ${n};` : ` sleep ${n};`;
-      out = out.slice(0, l.insertAt) + ins + out.slice(l.insertAt);
-    }
-    return { command: out, count: loops.length, taskOutput: loops.some((l) => l.taskOutput), forms: loops.map((l) => l.form) };
-  } catch { return null; }
-}
-
+/** The option poll_guard_busy_loop: deny (the default; the old value `rewrite` means the same), warn (a note only) or off. */
 export function busyLoopMode(v) {
-  const s = String(v ?? 'rewrite').toLowerCase();
+  const s = String(v ?? 'deny').toLowerCase();
   if (s === 'false' || s === '0' || s === 'no' || s === 'none' || s === 'disabled') return 'off';
-  return s === 'warn' || s === 'off' ? s : 'rewrite';
+  return s === 'warn' || s === 'off' ? s : 'deny';
 }
-
-export const BUSY_LOOP_NOTE = '[agent-companion] That loop polled with no pause, which starts the condition command as fast as the machine allows and loads the whole PC. A pause was added, but a loop that re-checks is the wrong wait at any speed. Run what you wait on with run_in_background and a timeout and act on its completion notice. For something you did not start, end the turn and let its owner wake you, or ask the owner with SendMessage to report when it is done.';
-export const BUSY_LOOP_TASK_NOTE = '[agent-companion] That loop read a background task output file with no pause, and a pause was added. Do not poll an output file: run the command that writes it with run_in_background and a timeout; the harness notifies when it exits. Read the output once, after that notice.';

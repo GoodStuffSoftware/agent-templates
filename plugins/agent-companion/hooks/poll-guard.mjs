@@ -161,9 +161,9 @@ try {
   const input = p.tool_input || {};
   // 0.36.6: Monitor with a loop that re-checks (until / while / for (;;)) is a watcher: refused, with the one alternative that fits
   // what it waits on. A stream (`tail -f x | grep ...`, `... | while read`) is not a loop that re-checks and passes. Option
-  // poll_guard_busy_loop: rewrite (deny) | warn (note only) | off. Logged in denials.jsonl under this guard, outcome deny.
+  // poll_guard_busy_loop: deny (the default) | warn (note only) | off. Logged in denials.jsonl under this guard, outcome deny.
   if (toolName === 'Monitor' && typeof input.command === 'string') {
-    const bmode = busyLoopMode(opt('poll_guard_busy_loop', 'rewrite'));
+    const bmode = busyLoopMode(opt('poll_guard_busy_loop', 'deny'));
     const wd = bmode === 'off' ? null : waitLoopDeny(input.command, 'bash', { monitor: true });
     if (wd) {
       const reason = loopDenyReason(wd.kind, process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url)), { tool: 'Monitor' });
