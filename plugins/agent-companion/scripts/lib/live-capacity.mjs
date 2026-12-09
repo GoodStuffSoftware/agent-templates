@@ -360,6 +360,21 @@ export function expectedFor(dir, keys, cfg = LIVE_DEFAULTS) {
   return null;
 }
 
+/**
+ * Hold limit of a run lease from its own history: max(class limit, holdMult x p90 of the durations) when the exact key has at
+ * least minRuns rows with a duration (newest histRuns used); null when the history is thin (the class limit stands).
+ * {limitMs, classMs, derived (true when history raised it), runs, p90Ms}. Uses the same cached rows as expectedFor.
+ */
+export const HOLD_MULT = 1.5;
+export function holdLimitFor(dir, ukey, classMs, cfg = LIVE_DEFAULTS) {
+  if (!ukey || !(classMs > 0)) return null;
+  const durs = readRows(dir).filter((r) => r.key === ukey && num(r.durMs) > 0).slice(-cfg.histRuns).map((r) => num(r.durMs));
+  if (durs.length < cfg.minRuns) return null;
+  const p90Ms = percentile(durs, cfg.pct);
+  const fromHistory = Math.round(HOLD_MULT * p90Ms);
+  return { limitMs: Math.max(classMs, fromHistory), classMs, derived: fromHistory > classMs, runs: durs.length, p90Ms };
+}
+
 /** Charge a request would take on the box: expected cpu rounded up, within [floor, declared]; declared when unknown. */
 export function effectiveBox(declared, expCpu, cfg = LIVE_DEFAULTS) {
   if (!(declared > 0) || !(expCpu >= 0) || expCpu === undefined || expCpu === null) return declared;

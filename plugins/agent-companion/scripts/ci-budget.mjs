@@ -78,7 +78,7 @@ import {
   processSnapshot, realKill, treeFile, planReap,
 } from './lib/reaper.mjs';
 import {
-  LIVE_DEFAULTS, normalizeLive, usageKeys, readUse, writeUse, removeUse, measureOf, makeUseTracker, appendUsage, expectedFor, effectiveBox, useFile,
+  LIVE_DEFAULTS, normalizeLive, usageKeys, readUse, writeUse, removeUse, measureOf, makeUseTracker, appendUsage, expectedFor, holdLimitFor, effectiveBox, useFile,
   PROG_DEFAULTS, progFile, readProg, writeProg, procIo, makeProgressTracker, stuckOf,
 } from './lib/live-capacity.mjs';
 import { opt } from '../hooks/lib/context.mjs';
@@ -664,6 +664,8 @@ const charge = (ctx, l) => {
   const m = l.measure;
   if (m?.charge != null) return Math.min(d, m.charge);
   if (l.expCpu != null && !m?.warm && ctx.now() - num(l.startedAt) < lc(ctx).warmingMs) return effectiveBox(d, l.expCpu, lc(ctx));
+  // A measure that went stale, but the job has a cpu history: its expected size, not the declared one.
+  if (l.expCpu != null && m?.warm && !m.fresh) return effectiveBox(d, l.expCpu, lc(ctx));
   return d;
 };
 
@@ -845,13 +847,20 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         // whatever the probe read: the verdict comes back as a flag (max-hold -> overTime,
         // idle -> idleFlag), with the sample evidence, and the lease is kept.
         const holderAlive = ctx.isAlive(e.pid) || (e.boundPid > 0 && ctx.isAlive(e.boundPid));
-        let v = liveVerdict(ctx.rules, e, ctx.now(), ctx.env, { alive: holderAlive });
-        if (v?.keep) { if (v.rule === 'idle') e.idleFlag = v.evidence; else e.overTime = v.evidence; }
+        // The hold limit is the class's, or more when this job's own history says it runs longer (only looked up once the class limit is passed).
+        let ev = e; let hl = null;
+        const classHold = limitsFor(ctx.rules, e).maxHoldMs;
+        if (classHold && e.kind === 'run' && e.ukey && liveOn(ctx) && ctx.now() - num(e.startedAt) > classHold) {
+          try { hl = holdLimitFor(ctx.dir, e.ukey, classHold, lc(ctx)); } catch { hl = null; }
+          if (hl?.derived) ev = { ...e, limits: { ...(e.limits && typeof e.limits === 'object' ? e.limits : {}), maxHoldMs: hl.limitMs } };
+        }
+        let v = liveVerdict(ctx.rules, ev, ctx.now(), ctx.env, { alive: holderAlive });
+        if (v?.keep) { if (v.rule === 'idle') e.idleFlag = v.evidence; else e.overTime = hl?.derived && v.rule === 'max-hold' ? { ...v.evidence, limitSource: 'history', limitRuns: hl.runs } : v.evidence; }
         if (v?.alsoIdle) e.idleFlag = v.alsoIdle;
         // Progress (cpu, io, spawn, probe): stuck = quiet for the rule's window AND past the expected hold. Live holders only.
         const stuckRule = ruleOf(ctx.rules, 'stuck');
         if (e.prog && holderAlive && stuckRule?.enabled !== false) {
-          e.progress = stuckOf({ prog: e.prog, act: e.act, startedAt: e.startedAt, maxHoldMs: limitsFor(ctx.rules, e).maxHoldMs, rule: stuckRule, now: ctx.now() });
+          e.progress = stuckOf({ prog: e.prog, act: e.act, startedAt: e.startedAt, maxHoldMs: limitsFor(ctx.rules, ev).maxHoldMs, rule: stuckRule, now: ctx.now() });
           if (e.progress?.stuck) e.stuck = e.progress;
         }
         // Held only by a stale heartbeat (no max-hold or idle verdict past the ceiling): the same ceiling.
@@ -914,7 +923,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         if (reclaim) {
           if (dropFile(file, e.pausedFile, e.passedFile)) {
             reclaimed.push({ type: 'ticket', pid: e.pid, worktree: e.worktree, why });
-            noteClear(ctx, e, 'ticket', ruleFor(why, 'ticket'), { why, pid: e.pid });
+            noteClear(ctx, e, 'ticket', ruleFor(why, 'ticket'), { why, pid: e.pid, ...(num(e.createdAt) > 0 ? { enqueuedAt: num(e.createdAt), waitedMs: Math.max(0, ctx.now() - num(e.createdAt)) } : {}) });
           }
         }
       } else tickets.push(e);
@@ -2201,7 +2210,7 @@ function holderOut(ctx, l, units, stale, now) {
     ageMs: Math.max(0, now - num(l.startedAt)), heartbeatAgeMs: Math.max(0, now - hb),
     lastActivityAt: l.act ? l.act.activeAt : null, idleMs: l.act ? Math.max(0, now - l.act.activeAt) : null,
     stale: stale || null, group: l.group || '', bound: l.boundPid > 0, boundPid: l.boundPid > 0 ? l.boundPid : null,
-    overTime: l.overTime ? { heldMs: l.overTime.heldMs, maxHoldMs: l.overTime.maxHoldMs, activity: l.overTime.activity, ...(l.overTime.sample ? { sampleAgeMs: l.overTime.sampleAgeMs, sample: l.overTime.sample } : {}) } : null,
+    overTime: l.overTime ? { heldMs: l.overTime.heldMs, maxHoldMs: l.overTime.maxHoldMs, activity: l.overTime.activity, ...(l.overTime.limitSource ? { limitSource: l.overTime.limitSource, limitRuns: l.overTime.limitRuns } : {}), ...(l.overTime.sample ? { sampleAgeMs: l.overTime.sampleAgeMs, sample: l.overTime.sample } : {}) } : null,
     idleFlag: l.idleFlag ? { idleMs: l.idleFlag.idleMs, idleLimitMs: l.idleFlag.idleLimitMs, sampleAgeMs: l.idleFlag.sampleAgeMs ?? null, sample: l.idleFlag.sample ?? null } : null,
     hbStale: l.hbStale ? { heartbeatAgeMs: l.hbStale.heartbeatAgeMs, staleMs: l.hbStale.staleMs } : null,
     // Progress (cpu, io, spawn, probe): quietMs is the time since the last sign of work; stuck is set only when every signal is silent
@@ -2369,7 +2378,7 @@ export function formatResourceStatus(st) {
     for (const h of r.holders) {
       const flags = [h.bound ? 'BOUND to this pid' : '', h.group ? `group ${h.group}` : '', h.stale ? `STALE (${h.stale})` : '', h.kind !== 'legacy' && !h.alive ? 'PID DEAD' : '',
         h.stuck ? `STUCK (no progress ${dur(h.stuck.quietMs)} on ${(h.stuck.signals || []).filter((x) => x !== 'spawn').join(', ')}: held ${dur(h.stuck.heldMs)} > expected ${dur(h.stuck.expectedHoldMs)}; policy ${h.stuck.policy}: ${h.stuck.policy === 'release' ? 'released at the next sweep' : 'kept'})` : '',
-        h.overTime && !h.stuck ? `OVER TIME (${dur(h.overTime.heldMs)} > ${dur(h.overTime.maxHoldMs)} limit, ${h.overTime.activity}: kept, not released)` : '',
+        h.overTime && !h.stuck ? `OVER TIME (${dur(h.overTime.heldMs)} > ${dur(h.overTime.maxHoldMs)} limit${h.overTime.limitSource ? ` from ${h.overTime.limitRuns} runs` : ''}, ${h.overTime.activity}: kept, not released)` : '',
         h.idleFlag && !h.stuck ? (h.progress && h.progress.quietMs < h.idleFlag.idleLimitMs
           ? `quiet cpu but io active (last progress ${dur(h.progress.quietMs)} ago on ${h.progress.by || 'a signal'}; holder alive: kept)`
           : `IDLE? (quiet ${dur(h.idleFlag.idleMs)} > ${dur(h.idleFlag.idleLimitMs)}, holder alive: kept, not released)`) : '',

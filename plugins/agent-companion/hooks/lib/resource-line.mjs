@@ -38,7 +38,7 @@ function who(h, long) {
   const name = clip(h.label || (h.session ? String(h.session).slice(0, 8) : h.id), 16);
   if (!long) return name;
   const proj = clip(h.project || h.repo || '', 12);
-  return `${name}${proj ? `@${proj}` : ''} ${ageText(h.ageMs)}${h.alive === false ? ' DEAD' : h.stale ? ' STALE' : ''}${h.stuck ? ` STUCK ${ageText(h.stuck.quietMs)}` : ''}${isQuiet(h) && !h.stuck && !recentProgress(h) ? ' IDLE?' : ''}${h.overTime && !h.stuck ? ' OVER' : ''}${h.hbStale ? ' HB?' : ''}`;
+  return `${name}${proj ? `@${proj}` : ''} ${ageText(h.ageMs)}${h.alive === false ? ' DEAD' : h.stale ? ' STALE' : ''}${h.stuck ? ` STUCK ${ageText(h.stuck.quietMs)}` : ''}${isQuiet(h) && !h.stuck && !recentProgress(h) ? ' IDLE?' : ''}${h.overTime && !h.stuck ? ` OVER${h.overTime.limitSource ? ` (limit ${ageText(h.overTime.maxHoldMs)} from ${h.overTime.limitRuns} runs)` : ''}` : ''}${h.hbStale ? ' HB?' : ''}`;
 }
 
 // A holder over time AND measured quiet shows both flags (the sweep sets idleFlag beside overTime; a

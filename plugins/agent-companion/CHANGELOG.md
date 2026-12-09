@@ -2,6 +2,12 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.2
+
+- **Hold limit follows the job's history.** A run lease whose job has at least 3 recorded runs is flagged OVER TIME only past 1.5 times its p90 duration (never below the class limit), and status and the session line say `limit from N runs`; long scheduled jobs no longer show a false over-time alarm.
+- **Stale measure charges the expected size.** A lease whose usage sidecar went stale is charged what its cpu history expects, not the declared size.
+- **Ledger fields for waits.** Cleared tickets (`requester-gone`) record when they were enqueued and how long they waited, and `grants.jsonl` keeps at least 14 days of history (extra generations when the box is busy).
+
 ## 0.36.1 — 2026-12-08
 
 - **API review turn cap scales with the diff.** Big diffs get more turns (30 to 90) or are declined at once as too_large, a capped run prints its findings as PARTIAL, and exit-4 telemetry rows now record repo, cwd, reason code and diff size.

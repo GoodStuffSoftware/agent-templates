@@ -22,6 +22,8 @@ const CLEARS_MAX_BYTES = 512 * 1024;
 // grants.jsonl keeps 20 generations of 512 KB: the feature ledger's 28-day window needs the whole span. Measured row rate: about 800 grants
 // a day at about 330 bytes, so 512 KB holds about two days and 20 generations about 40 days (about 10 MB).
 export const GRANTS_KEEP = 20;
+export const GRANTS_MIN_AGE_MS = 14 * 24 * 3600_000; // the kept grants span at least this long: past GRANTS_KEEP files, more are kept (up to GRANTS_HARD_KEEP)
+export const GRANTS_HARD_KEEP = 60;
 
 export function claudeHome(env = process.env) {
   return env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude');
@@ -233,15 +235,23 @@ export function appendClear(dir, rec) {
  * oldest is overwritten). Never throws: a log failure never blocks the queue. Shared by clears.jsonl, grants.jsonl and reaps.jsonl
  * (scripts/lib/reaper.mjs).
  */
-export function appendRotatingJsonl(file, rec, keep = 1) {
+export function appendRotatingJsonl(file, rec, keep = 1, { minAgeMs = 0, hardKeep = keep, maxBytes = CLEARS_MAX_BYTES, now = Date.now() } = {}) {
   try {
     try {
-      if (statSync(file).size > CLEARS_MAX_BYTES) {
-        for (let i = keep - 1; i >= 1; i -= 1) { try { renameSync(`${file}.${i}`, `${file}.${i + 1}`); } catch { /* generation not there yet */ } }
+      if (statSync(file).size > maxBytes) {
+        // Highest generation present. At the keep count the oldest is dropped only when its last write is older than minAgeMs
+        // (so the kept history spans at least that long); busier than that, one more generation is kept, up to hardKeep.
+        let top = 0;
+        while (top < hardKeep) { try { statSync(`${file}.${top + 1}`); top += 1; } catch { break; } }
+        let drop = top >= keep;
+        if (drop && minAgeMs > 0 && top < hardKeep) { try { drop = statSync(`${file}.${top}`).mtimeMs <= now - minAgeMs; } catch { drop = true; } }
+        const from = drop ? top - 1 : top;
+        for (let i = from; i >= 1; i -= 1) { try { renameSync(`${file}.${i}`, `${file}.${i + 1}`); } catch { /* generation not there yet */ } }
         renameSync(file, `${file}.1`);
       }
     } catch { /* no log yet */ }
-    appendFileSync(file, `${JSON.stringify(rec)}\n`);
+    appendFileSync(file, `${JSON.stringify(rec)}
+`);
   } catch { /* a log failure never blocks the queue */ }
 }
 
@@ -269,17 +279,17 @@ export const grantsFile = (dir) => join(dir, 'grants.jsonl');
  * Append one grant row (the shape is documented in docs/resource-queue.md). Same 512 KB rotation as
  * clears.jsonl (to grants.jsonl.1). Never throws: a log failure never blocks the queue.
  */
-export function appendGrant(dir, rec) {
-  appendRotatingJsonl(grantsFile(dir), rec, GRANTS_KEEP);
+export function appendGrant(dir, rec, opts = {}) {
+  appendRotatingJsonl(grantsFile(dir), rec, GRANTS_KEEP, { minAgeMs: GRANTS_MIN_AGE_MS, hardKeep: GRANTS_HARD_KEEP, ...opts });
 }
 
 /**
- * Grant rows with ts >= now - sinceMs, oldest first (reads every kept generation, grants.jsonl.<GRANTS_KEEP> down to .1, then the live
+ * Grant rows with ts >= now - sinceMs, oldest first (reads every kept generation, grants.jsonl.<GRANTS_HARD_KEEP> down to .1, then the live
  * file). A generation whose last write is older than the cutoff holds no row inside it and is skipped. Torn lines are skipped.
  */
 export function readGrants(dir, { sinceMs = 24 * 3600_000, now = Date.now() } = {}) {
   const out = [];
-  const files = [grantsFile(dir)]; for (let i = 1; i <= GRANTS_KEEP; i += 1) files.unshift(`${grantsFile(dir)}.${i}`);
+  const files = [grantsFile(dir)]; for (let i = 1; i <= GRANTS_HARD_KEEP; i += 1) files.unshift(`${grantsFile(dir)}.${i}`);
   for (const file of files) {
     let raw = '';
     try { if (statSync(file).mtimeMs < now - sinceMs) continue; raw = readFileSync(file, 'utf8'); } catch { continue; }
