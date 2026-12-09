@@ -66,7 +66,7 @@ function normalizeAlerts(list, now) {
     if (kind === 'reap' && Number.isFinite(since) && now - since >= ALERT_EVENT_TTL_MS) continue;
     // A row without readable timestamps cannot be aged, so it counts as expired (a stale file must not show a permanent alert).
     if (!Number.isFinite(since) || !Number.isFinite(lastAt) || now - lastAt >= ALERT_STALE_MS) continue;
-    out.push({ key: key || kind, kind, since: Number.isFinite(since) ? since : null, summary: String(a.summary ?? '') });
+    out.push({ key: key || kind, kind, since: Number.isFinite(since) ? since : null, lastAt, summary: String(a.summary ?? '') });
   }
   const rank = (a) => ALERT_RANK[a.kind] ?? 9;
   return out.sort((x, y) => rank(x) - rank(y) || (x.since ?? Infinity) - (y.since ?? Infinity));
