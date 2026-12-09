@@ -13,7 +13,8 @@ const SID = 'lead-sess-1';
 function run(event, payload, env) {
   return runHook(HOOK, payload, { args: ['--event', event], env });
 }
-const ctx = (r) => r.json?.hookSpecificOutput?.additionalContext || '';
+// The session-start capacity line (0.36.1, was its own hook) is always there for a lead; tests/capacity.test.mjs covers it.
+const ctx = (r) => (r.json?.hookSpecificOutput?.additionalContext || '').replace(/\n?\[agent-companion\] capacity:[^\n]*/, '');
 
 function layout(fx) {
   const proj = join(fx.dir, '.claude', 'projects', 'slug');

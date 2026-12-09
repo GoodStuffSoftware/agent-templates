@@ -22,3 +22,4 @@ PROVENANCE.local.md
 # claude plugin eval output (agent-companion routing canaries). Run results are
 # local, carry per-run cost figures, and never belong in version control.
 plugins/agent-companion/evals/results/
+Microsoft/

@@ -373,6 +373,8 @@ const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 // ---------------------------------------------------------------- classification
 
 const TEST_MARK = /\.(?:test|spec)\.[cm]?[jt]sx?$|\.(?:test|spec)\./i;
+const SHELL_GLOB = /[*?[\]{}]|\$\(|`/; // a wildcard or a substitution that expands to many files
+const NODE_TEST_MANY_FILES = 8; // `node --test` over this many named files counts as a suite
 const FILE_EXT = /\.[a-z0-9]{1,5}$/i;
 const VITEST_VALUE_FLAGS = new Set(['-t', '--testNamePattern', '--reporter', '--outputFile', '--config', '-c', '--root', '-r', '--project', '--pool', '--shard',
   '--dir', '--environment', '--mode', '--maxWorkers', '--minWorkers', '--exclude', '--retry', '--bail', '--silent', '--logHeapUsage', '--testTimeout', '--hookTimeout']);
@@ -690,7 +692,10 @@ export function classifyWords(rawWords, ctx, depth = 0) {
   if (tool === 'node') {
     if (targs.includes('--test')) {
       const files = positionals(targs, new Set(['--test-concurrency', '--test-name-pattern', '--test-reporter', '--import', '--require', '-r', '--test-reporter-destination']));
-      return files.some((f) => TEST_MARK.test(f)) ? null : { class: 'node-test-full' };
+      // Targeted = a few named test files. A glob (`tests/*.test.mjs` ends in `.test.mjs` too, but is the whole suite),
+      // a directory, or a long file list is a full run.
+      const targeted = files.length > 0 && files.length < NODE_TEST_MANY_FILES && files.every((f) => TEST_MARK.test(f) && !SHELL_GLOB.test(f));
+      return targeted ? null : { class: 'node-test-full' };
     }
     const script = targs.find((a) => !isFlag(a));
     if (script && /(?:^|\/)scripts\/run-(?:test-e2e|affected-e2e)\.mjs$/.test(script.replace(/\\/g, '/'))) {
@@ -910,6 +915,14 @@ function launcherFor(claudeHome, exists = existsSync) {
   return toSlash(exists(stable) ? stable : join(SCRIPTS, 'resource-queue.mjs'));
 }
 
+/** The note that goes with a rewrite: at most REWRITE_NOTE_MAX characters, whatever the class list. */
+export const REWRITE_NOTE_MAX = 160;
+export function rewriteNote(weight, classes) {
+  const make = (w) => `Heavy command (${w}) queued: it runs through the resource queue and waits its turn if the box is busy.`;
+  const t = make(weight);
+  return t.length <= REWRITE_NOTE_MAX ? t : make(classes.join(', ')).slice(0, REWRITE_NOTE_MAX);
+}
+
 const boxOf = (rules, id) => {
   const c = (rules?.classes ?? []).find((x) => x.id === id);
   return c ? Math.max(0, Math.trunc(c.box ?? 0)) : 0;
@@ -970,7 +983,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     const losesCwd = mode === 'rewrite' && canRewrite && wrapLosesCwd(command, shell);
     const effective = mode === 'rewrite' && (!canRewrite || losesCwd) ? 'deny' : mode;
     if (effective === 'rewrite') {
-      return { action: 'rewrite', classes, command: wrapped, text: `Heavy command (${weight}) runs through the machine-wide resource queue so agents do not overload the box; it waits for its turn if the box is busy.` };
+      return { action: 'rewrite', classes, command: wrapped, text: rewriteNote(weight, classes) };
     }
     const big = classes.some((c) => ['e2e', 'e2e-spec', 'push-gate', 'vitest-full', 'node-test-full', 'emulator', 'test-suite'].includes(c));
     const how = `Run it through the machine-wide resource queue so agents do not overload the box. Exact command to run instead:\n${wrapped}\n`;

@@ -160,10 +160,12 @@ export const REGISTRY = [
   { id: 'code_store', class: T, infrastructure: true, options: ['code_store', 'code_store_roots', 'code_store_excludes', 'transcript_store', 'transcript_store_keep_days'], hooks: ['code-store.mjs'], guards: [], cost: 'none',
     saving: none('storage for code_index and lesson_recall'), benefit: null },
   // Safety: machine contention (out-of-memory and stalled runs); the benefit is heavy runs that waited for another one.
-  { id: 'resource_gate', class: S, options: ['resource_gate*', 'worktree_remove_safe', 'node_switch_command', 'cloud_test_hint_min', 'shared_resources_line', 'reap_*', 'stuck_holder_policy', 'live_capacity'],
+  { id: 'resource_gate', class: S, options: ['resource_gate*', 'worktree_remove_safe', 'node_switch_command', 'cloud_test_hint_min', 'shared_resources_line', 'reap_*', 'stuck_holder_policy', 'live_capacity',
+      'capacity_per_agent_mb', 'capacity_headroom_gb', 'capacity_concurrency_threshold'],
     hooks: [], guards: [], cost: 'inject', saving: null,
     benefit: src('heavy runs serialized behind another heavy run', 'grants.jsonl', 'resource_gate_serialized') },
-  { id: 'capacity_probe', class: T, options: ['capacity_*', 'interrupted_worker_notice'], hooks: ['capacity-probe.mjs'], guards: [], cost: 'inject',
+  // 0.36.1: the line moved into the resource_gate session line (advisory-b); the option is a deprecated no-op.
+  { id: 'capacity_probe', class: T, options: ['capacity_probe', 'interrupted_worker_notice'], hooks: [], guards: [], cost: 'none',
     saving: none('overload avoided'), benefit: null, proposed: 'merge:resource_gate' },
   // Safety: a broken or stale ladder is a failure.
   { id: 'ladder_check', class: S, options: ['ladder_check'], hooks: ['ladder-check.mjs'], guards: [], cost: 'inject', saving: null,

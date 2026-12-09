@@ -132,7 +132,7 @@ function usageOf(line) {
 // subagent_handoff_limits (the old /subagent context/ -> runaway line charged them to runaway); the runaway spawn note stays with runaway.
 export const TEXT_FEATURE = [
   [/\[agent-companion: standing rules\]/, 'standing_rules'], [/\[agent-companion: reporting contract\]/, 'brevity'], [/\[agent-companion: memory/, 'memory_brief'],
-  [/self-review protocol/, 'self_review_parity'], [/^\s*Git: /, 'git_brief'], [/\[agent-companion\] capacity:/, 'capacity_probe'], [/Context at \d+K/, 'subagent_handoff_limits'],
+  [/self-review protocol/, 'self_review_parity'], [/^\s*Git: /, 'git_brief'], [/\[agent-companion\] capacity:/, 'resource_gate'], [/Context at \d+K/, 'subagent_handoff_limits'],
   [/added since this session/, 'session_signals'], [/read budget|distinct lines/, 'read_budget'], [/environment variable VALUES/, 'env_dump_guard'],
   [/^New flags: /, 'session_signals'], // 0.36.1: scout_surface merged into the catch-up note
   [/\[agent-companion\] Scout |calibration scout/, 'scout_surface'], // kept for transcripts written before 0.36.1 (also the triage line)
@@ -145,9 +145,10 @@ export const TEXT_FEATURE = [
   [/agent-companion \(writer split\)|\[code-index\] Read these line ranges/, 'writer_split'],
   [/\[code-index\] /, 'code_index'],
   [/\[oss-watch\]/, 'oss_watch'],
+  [/^\s*Keep-warm/m, 'keep_warm'], [/\[agent-companion\] outline of /, 'read_budget'], [/Artifact watches may have dropped/, 'artifact_watch'],
   [/^\s*Shared resources:|Heavy command \(|machine-wide resource queue/, 'resource_gate'],
 ];
-export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'namegate', 'redo_alert', 'knowledge_check', 'worker_wait', 'code_graph', 'code_index', 'oss_watch', 'resource_gate', 'writer_split']);
+export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'namegate', 'redo_alert', 'knowledge_check', 'worker_wait', 'code_graph', 'code_index', 'oss_watch', 'resource_gate', 'keep_warm', 'writer_split']);
 // Spawn-prompt clauses the spawn guard appends, each costed to the feature that owns it (writer: the handoff and staging
 // sentences; worktree: the main-checkout guard's marker; commands: the queue-wrapped project commands).
 export const SUFFIX_MARKS = [
@@ -172,7 +173,9 @@ export function attributeLines(script, text, chars = String(text).length) {
   const s = String(text); const lines = s.split('\n');
   if (lines.length < 2 || !s.length) return [[attribute(script, s), chars]];
   const scale = chars / s.length; const by = new Map();
-  lines.forEach((ln, i) => { const f = attribute(script, ln); by.set(f, (by.get(f) || 0) + (ln.length + (i < lines.length - 1 ? 1 : 0)) * scale); });
+  // No owning script and no marker on this line (a continuation of a multi-line block): it belongs to the line before it.
+  let prev = null;
+  lines.forEach((ln, i) => { let f = attribute(script, ln); if (f == null && !script) f = prev; prev = f; by.set(f, (by.get(f) || 0) + (ln.length + (i < lines.length - 1 ? 1 : 0)) * scale); });
   return [...by];
 }
 const scriptOf = (cmd) => (String(cmd || '').match(/([\w.-]+\.mjs)/) || [])[1] || null;
@@ -195,7 +198,7 @@ export function injectionUnits(calls, from, seg, chars) {
 const firstAfter = (calls, seq) => { let lo = 0; let hi = calls.length; while (lo < hi) { const m = (lo + hi) >> 1; if (calls[m].seq > seq) hi = m; else lo = m + 1; } return lo; };
 
 // Bump when scanOne's output changes: every cached transcript result is then rescanned.
-export const SCAN_VERSION = 6; // 6: the extra state carries the per-call list of the code_index and lesson_recall readers (ci). 5: 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
+export const SCAN_VERSION = 7; // 7: a marker-less line with no owning script takes the previous line's feature; Keep-warm, outline-of and artifact-watch text carry markers. 6: the extra state carries the per-call list of the code_index and lesson_recall readers (ci). 5: 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
 
 // Operator-correction proxy: a real user turn (main transcript only) that opens with a refusal, a reversal or a rebuke.
 const CORRECTION_RE = /^\s*(no[,.!:;\s]|no$|nope\b|stop\b|wrong\b|that'?s (not|wrong)\b|don'?t\b|do not\b|i said\b|i told you\b|why (did|are|would) you\b|undo\b|revert (that|it)\b)/i;

@@ -66,6 +66,7 @@ function setup(extra = {}) {
     LOCALAPPDATA: join(fx.dir, 'local'),
     CLAUDE_CONFIG_DIR: join(fx.dir, '.claude'),
     RESOURCE_QUEUE: '0',
+    CLAUDE_PLUGIN_OPTION_SHARED_RESOURCES_LINE: '0',
     CLAUDE_PLUGIN_OPTION_CODE_GRAPH: 'nudge',
     CLAUDE_PLUGIN_OPTION_CODE_GRAPH_PROJECTS: 'trialapp',
     CLAUDE_PLUGIN_OPTION_CODE_GRAPH_BIN: bin,

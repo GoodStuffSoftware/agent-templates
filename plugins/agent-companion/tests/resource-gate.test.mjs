@@ -8,7 +8,7 @@ import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { makeFixture, runHook, readJsonl, PLUGIN_ROOT, queueFreeEnv } from './helpers.mjs';
 import {
-  classifyCommand, scanCommand, wordsOf, rewriteCommand, wrapSegment, wrapLosesCwd, gateDecision, bannedCommand, gateMode, gateDisabledByEnv, DEFAULT_GATE_MODE,
+  classifyCommand, scanCommand, wordsOf, rewriteCommand, wrapSegment, wrapLosesCwd, gateDecision, bannedCommand, gateMode, gateDisabledByEnv, DEFAULT_GATE_MODE, rewriteNote,
 } from '../hooks/lib/resource-gate.mjs';
 
 // A pretend file system: a set of existing paths and a map of file contents.
@@ -359,6 +359,54 @@ test('decision: rewrite returns the wrapped command; hint returns text and no co
   assert.equal((await dec('npx vitest run src/a.test.ts', { mode: 'deny' })).action, 'none');
   assert.equal((await dec('npm ci', { mode: 'deny', env: { RESOURCE_QUEUE: '0' } })).action, 'none');
   assert.equal((await dec('npm ci', { mode: 'deny', env: { AC_RESOURCE_LEASE: 'x' } })).action, 'none');
+});
+
+// 0.36.1: workers ran `node --test plugins/agent-companion/tests/*.test.mjs` unqueued. The glob ends in .test.mjs, so the old
+// "any positional is a test file" rule took it for one targeted file. A glob, a directory or a long file list is a suite.
+test('classify: node --test over a glob, a directory or many files is a full run; a few named files stay targeted', () => {
+  for (const c of [
+    'node --test plugins/agent-companion/tests/*.test.mjs',
+    'node --test --test-concurrency=4 plugins/agent-companion/tests/*.test.mjs',
+    'node --test "plugins/agent-companion/tests/*.test.mjs"',
+    "node --test 'tests/**/*.test.mjs'",
+    'node --test tests/{a,b}.test.mjs',
+    'cd plugins/agent-companion && node --test tests/*.test.mjs',
+    'node --test tests/a.test.mjs tests/',
+    'node --test $(ls tests/*.test.mjs)',
+    `node --test ${Array.from({ length: 8 }, (_, i) => `tests/f${i}.test.mjs`).join(' ')}`,
+  ]) assert.deepEqual(classes(c), ['node-test-full'], c);
+  for (const c of [
+    'node --test tests/a.test.mjs',
+    'node --test --test-name-pattern=foo tests/a.test.mjs',
+    'node --test --test-concurrency=4 tests/a.test.mjs tests/b.test.mjs tests/c.test.mjs',
+    `node --test ${Array.from({ length: 7 }, (_, i) => `tests/f${i}.test.mjs`).join(' ')}`,
+  ]) assert.equal(heavy(c), false, c);
+});
+
+test('decision: a globbed node --test is rewritten into the queue; an already-queued one passes untouched, once', async () => {
+  const cmd = 'node --test plugins/agent-companion/tests/*.test.mjs';
+  const rw = await dec(cmd, { mode: 'rewrite' });
+  assert.equal(rw.action, 'rewrite');
+  assert.deepEqual(rw.classes, ['node-test-full']);
+  assert.match(rw.command, /resource-queue.mjs' run --class node-test-full /);
+  // The rewritten command is the queued form: feeding it back must not queue it again.
+  const again = await dec(rw.command, { mode: 'rewrite' });
+  assert.equal(again.action, 'none');
+  assert.equal(again.queued, true);
+  const manual = 'node ~/.claude/agent-companion/bin/resource-queue.mjs run --resource box:4 --label "tests" -- node --test --test-concurrency=4 plugins/agent-companion/tests/*.test.mjs';
+  const m = await dec(manual, { mode: 'rewrite' });
+  assert.equal(m.action, 'none');
+  assert.equal(m.queued, true);
+  assert.equal((await dec(cmd, { mode: 'deny' })).action, 'deny');
+});
+
+test('decision: the rewrite note is at most 160 characters, for one class or several', async () => {
+  const rw = await dec('node --test plugins/agent-companion/tests/*.test.mjs', { mode: 'rewrite' });
+  assert.ok(rw.text.length <= 160, `${rw.text.length}: ${rw.text}`);
+  assert.ok(rw.text.startsWith('Heavy command ('));
+  const many = await dec('npm run test:e2e && npx vitest run && node --test tests/ && npm ci', { mode: 'rewrite' });
+  assert.ok(many.text.length <= 160, `${many.text.length}: ${many.text}`);
+  assert.ok(rewriteNote('x'.repeat(400), ['y'.repeat(400)]).length <= 160);
 });
 
 test('decision: in a cloud session a heavy command passes untouched in every mode; locally it is still gated', async () => {

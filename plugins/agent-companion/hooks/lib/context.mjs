@@ -14,6 +14,7 @@ import { join, dirname, basename, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import {
   readProfile, rowShapeErrors, typeShapeErrors, ACTIVE_STATES,
   PROFILE_FILE, INVALID_MARKER_FILE,
@@ -22,9 +23,16 @@ import { eligibleFeatures, isHeldOut, clampRate, holdoutChange, listOption } fro
 
 // The feature registry, loaded fail-open: a missing or broken scripts/lib/feature-registry.mjs must not take any
 // hook down (safety guards included); holdouts are simply off without it.
-let featureRegistry = null;
-try { featureRegistry = await import('../../scripts/lib/feature-registry.mjs'); } catch { featureRegistry = null; }
-const entriesForOption = (key) => { try { return featureRegistry ? featureRegistry.entriesForOption(key) : []; } catch { return []; } };
+// It loads on first use (the holdout path), synchronously through require(esm), so a hook that never asks for a
+// holdout does not parse its 30 KB.
+let _featureRegistry; // undefined = not tried, null = unavailable
+function getFeatureRegistry() {
+  if (_featureRegistry === undefined) {
+    try { _featureRegistry = createRequire(import.meta.url)('../../scripts/lib/feature-registry.mjs'); } catch { _featureRegistry = null; }
+  }
+  return _featureRegistry;
+}
+const entriesForOption = (key) => { try { const r = getFeatureRegistry(); return r ? r.entriesForOption(key) : []; } catch { return []; } };
 
 
 // --- installed_plugins.json readers ----------------------------------------
@@ -2169,7 +2177,11 @@ export function runningCopyStamp(cwd, sid, loadedAtMs) {
   return out;
 }
 
+// Set once a hook process has read its payload: a hook lives well under a second, so inside it a settings file is stat-ed
+// once (readSettings) instead of on every opt() call. Code that never calls readStdin (tests, scripts) keeps the per-call stat.
+let _hookProcess = false;
 export function readStdin() {
+  _hookProcess = true;
   try {
     let raw = readFileSync(0, 'utf8') || '';
     // PowerShell prepends a UTF-8 BOM to piped stdin on Windows. Without this
@@ -2230,10 +2242,15 @@ export function stateRootPath() {
   return process.env.AGENT_COMPANION_STATE_DIR || join(claudeDir(), 'agent-companion');
 }
 
+// mkdir only when the directory is missing: a hook asks for the same three directories on every call, and a stat is cheaper than mkdir.
+function ensureDir(d) {
+  try { if (!existsSync(d)) mkdirSync(d, { recursive: true }); } catch { /* fail open */ }
+}
+
 export function stateRoot() {
   const d = stateRootPath();
   try {
-    mkdirSync(d, { recursive: true });
+    ensureDir(d);
     const readme = join(d, 'README.txt');
     if (!existsSync(readme)) {
       try { writeFileSync(readme, STATE_ROOT_README, { flag: 'wx' }); } catch { /* race or unwritable: fine */ }
@@ -2244,13 +2261,13 @@ export function stateRoot() {
 
 export function telemetryDir() {
   const d = join(stateRoot(), 'telemetry');
-  try { mkdirSync(d, { recursive: true }); } catch { /* fail open */ }
+  ensureDir(d);
   return d;
 }
 
 export function stateDir() {
   const d = join(stateRoot(), 'state');
-  try { mkdirSync(d, { recursive: true }); } catch { /* fail open */ }
+  ensureDir(d);
   return d;
 }
 
@@ -2261,7 +2278,7 @@ export function stateDir() {
 // operator's brevity toggles and standing rules.
 export function configDir() {
   const d = join(stateRoot(), 'config');
-  try { mkdirSync(d, { recursive: true }); } catch { /* fail open */ }
+  ensureDir(d);
   return d;
 }
 
@@ -2345,7 +2362,7 @@ export function configFileStatus(root = stateRootPath()) {
 export function dataDir() {
   const d = process.env.CLAUDE_PLUGIN_DATA || preferredDataDir()
     || join(pluginDataRoot(), 'agent-companion-agent-templates');
-  try { mkdirSync(d, { recursive: true }); } catch { /* fail open */ }
+  ensureDir(d);
   return d;
 }
 
@@ -2483,16 +2500,17 @@ function currentMarketplace() {
 // rest of this file relies on, where every resolver recomputes at call time.
 const _settingsCache = new Map(); // path -> { mtimeMs, size, parsed }
 function readSettings(file) {
+  if (_hookProcess) { const memo = _settingsCache.get(file); if (memo?.seen) return memo.parsed; }
   let st = null;
-  try { st = statSync(file); } catch { return null; } // absent: the common case
+  try { st = statSync(file); } catch { if (_hookProcess) _settingsCache.set(file, { seen: true, parsed: null }); return null; } // absent: the common case
   const hit = _settingsCache.get(file);
-  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.parsed;
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) { if (_hookProcess) hit.seen = true; return hit.parsed; }
   let parsed = null;
   try {
     const obj = JSON.parse(readFileSync(file, 'utf8'));
     if (obj && typeof obj === 'object' && !Array.isArray(obj)) parsed = obj;
   } catch { /* unreadable or malformed: indistinguishable from absent, on purpose */ }
-  _settingsCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, parsed });
+  _settingsCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, parsed, seen: _hookProcess });
   return parsed;
 }
 
@@ -2744,6 +2762,7 @@ function holdoutAssignment(sid) {
   const features = new Map();
   const override = new Set(listOption(resolveOptionBase('holdout_override_explicit').raw));
   const rate = clampRate(coerceOption(resolveOptionBase('holdout_rate').raw, 0.1));
+  const featureRegistry = rate > 0 ? getFeatureRegistry() : null;
   if (rate > 0 && featureRegistry) {
     const listed = new Set(listOption(resolveOptionBase('holdout_features').raw ?? 'checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,redo_alert,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index,lesson_recall'));
     for (const e of eligibleFeatures(featureRegistry.REGISTRY)) {
@@ -3569,7 +3588,7 @@ export const isReviewerSession = (env = process.env) => String((env && env[REVIE
 export const REVIEWER_OFF_HOOKS = Object.freeze([
   // lead and orchestration behaviour
   'delegation-guard', 'standing-rules', 'advisory-b', 'session-delta', 'struggle-detector', 'memory-budget', 'settings-journal',
-  'self-update', 'scout-surface', 'capacity-probe', 'ladder-check', 'git-brief', 'telemetry-send',
+  'self-update', 'scout-surface', 'ladder-check', 'git-brief', 'telemetry-send',
   // spawn, worker and routine hooks (their tools are not in a reviewer's toolset)
   'spawn-guard', 'spawn-log', 'resume-guard', 'coordinator-gate', 'subagent-brevity', 'review-verdict', 'runaway-check', 'runaway-notice',
   'chip-check', 'publish-check', 'question-dialog', 'cloud-routine-pin', 'routine-placement', 'routine-pin-check',

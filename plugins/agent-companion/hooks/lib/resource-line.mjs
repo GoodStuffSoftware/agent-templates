@@ -210,3 +210,15 @@ export async function ensureLauncher() {
     return mod.installLauncher();
   } catch { return 'failed'; }
 }
+
+/**
+ * SessionStart, lead only: the one-line machine capacity estimate (free memory and cpu count -> how many
+ * concurrent sessions fit). It lives here since 0.36.1: it used to be its own hook, option `capacity_probe`
+ * (now a deprecated no-op). Read-only, no process spawn; null on any failure.
+ */
+export async function capacityNote() {
+  try {
+    const m = await import(pathToFileURL(join(SCRIPTS, 'capacity.mjs')).href);
+    return m.formatHookLine(m.buildReport({ includeProcessCount: false }));
+  } catch { return null; }
+}

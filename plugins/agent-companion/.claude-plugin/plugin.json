@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.36.0",
+  "version": "0.36.1",
   "license": "PolyForm-Small-Business-1.0.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
@@ -867,8 +867,8 @@
     },
     "capacity_probe": {
       "type": "boolean",
-      "title": "Machine capacity probe",
-      "description": "At session start, surface a compact line estimating how many concurrent Claude Code SESSIONS this machine can carry right now, derived from free memory, cpu count, and (best-effort) a count of live Claude Code session processes (excludes the desktop app and its Electron helpers; does not separately count in-process subagents/teammates, which share their parent session’s process and memory). Read-only and cheap; wrapped so a slow or failing probe never blocks the hook.",
+      "title": "Machine capacity probe (deprecated, no effect)",
+      "description": "Deprecated since 0.36.1 and ignored: the capacity line is now part of the session-start resource line, controlled by shared_resources_line. A config that still sets this option keeps working and changes nothing. The line estimates how many concurrent Claude Code SESSIONS this machine can carry right now, derived from free memory, cpu count, and (best-effort) a count of live Claude Code session processes (excludes the desktop app and its Electron helpers; does not separately count in-process subagents/teammates, which share their parent session’s process and memory). Read-only and cheap; wrapped so a slow or failing probe never blocks the hook.",
       "default": true
     },
     "capacity_per_agent_mb": {

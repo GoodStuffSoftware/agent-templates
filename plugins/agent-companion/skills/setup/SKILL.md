@@ -65,7 +65,7 @@ in. The defaults are the recommended ones. Two are worth a conscious decision:
   that would inherit BOTH model and effort from a premium-tier lead (opus,
   fable, mythos) with no `WEIGHT:` line and no `TYPE:` the table knows
   (un-TYPEd Explore/Plan spawns included); the deny says what to add.
-- `capacity_probe` — a session-start line estimating how many concurrent Claude Code SESSIONS (not individual subagents/teammates, which run in-process) THIS machine can carry, from free memory and cpu count, with a policy of idle-teammates-ok or stop-between-rounds. Useful alongside `premium_max_concurrent` when sizing fan-out width: `node scripts/capacity.mjs --text`.
+- `capacity_probe` — deprecated since 0.36.1, no effect (the line now comes with `shared_resources_line`). A session-start line estimating how many concurrent Claude Code SESSIONS (not individual subagents/teammates, which run in-process) THIS machine can carry, from free memory and cpu count, with a policy of idle-teammates-ok or stop-between-rounds. Useful alongside `premium_max_concurrent` when sizing fan-out width: `node scripts/capacity.mjs --text`.
 - `publication_leak_sweep` — EMPTY/OFF BY DEFAULT (fully disabled, silent,
   zero git/API activity). The master switch for the daily scout's
   after-the-fact backstop against a real-name leak reaching origin — not a

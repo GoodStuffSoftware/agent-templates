@@ -21,7 +21,7 @@ import { readContextSignal, subagentNoticeText, noticeVariant, BOUNDARY_FRESH_TU
 const SID = 'sess-ctx';
 const AGENT = 'worker-ctx-test-1';
 const TH = { CLAUDE_PLUGIN_OPTION_SUBAGENT_CONTEXT_NOTICE_TOKENS: '300000', CLAUDE_PLUGIN_OPTION_SUBAGENT_CONTEXT_NOTICE_HIGH_TOKENS: '300000', CLAUDE_PLUGIN_OPTION_SUBAGENT_CONTEXT_WARN_TOKENS: '0' }; // an operator who raised the option back to the pre-0.31.54 value
-const HAND = 'commit and push any work in progress to your branch, write a handoff file <task>-handoff.md next to your detail file (done, remaining, files touched, branch and sha, the exact next step; keep the file under about 4,000 chars, name files and line ranges instead of pasting code, and give the exact next step), then end with "DONE: partial, handoff at <path>".';
+const HAND = 'commit and push WIP, write <task>-handoff.md (done, remaining, files, branch and sha, next step; under 4,000 chars, no pasted code), end with "DONE: partial, handoff at <path>".';
 const NOTE = (k) => `[agent-companion] Context at ${k}K: finish the current step, ${HAND}`; // the hard limit is off in tests (helpers.mjs), so no "limit" is named
 
 // An assistant request whose context (input + cache_read + cache_write) is `ctx`.
@@ -51,7 +51,7 @@ const pre = (lead, extra = {}) => ({
 const stopPayload = (lead, extra = {}) => ({
   hook_event_name: 'SubagentStop', session_id: SID, transcript_path: lead, agent_id: AGENT, agent_type: 'general-purpose', last_assistant_message: 'STATUS: done', ...extra,
 });
-const noTranscript = (s) => String(s).replace(/ Put the line `transcript: [^`]*` at the top of the handoff file .*$/m, ''); // 0.31.66 sentence, pinned in subagent-context.test.mjs
+const noTranscript = (s) => String(s).replace(/ Top line: transcript: .*$/m, ''); // 0.31.66 sentence, pinned in subagent-context.test.mjs
 const ctxText = (r) => noTranscript(r.json?.hookSpecificOutput?.additionalContext || '');
 const leadDrain = (lead) => runHook('hooks/runaway-notice.mjs', {
   hook_event_name: 'UserPromptSubmit', session_id: SID, transcript_path: lead, prompt: 'go',
@@ -87,8 +87,8 @@ test('0.31.54: with no option set the default 110,000 fires the hand-off notice 
     writeFileSync(agentFile, user('go') + turn('r1', 90000) + turn('r2', 118000));
     const r = runHook('hooks/subagent-context.mjs', pre(lead));
     assert.equal(ctxText(r), NOTE(118));
-    assert.match(ctxText(r), /commit and push any work in progress to your branch/);
-    assert.match(ctxText(r), /<task>-handoff\.md next to your detail file \(done, remaining, files touched, branch and sha, the exact next step; keep the file under about 4,000 chars[^)]*\)/);
+    assert.match(ctxText(r), /commit and push WIP/);
+    assert.match(ctxText(r), /<task>-handoff\.md \(done, remaining, files, branch and sha, next step; under 4,000 chars[^)]*\)/);
     appendFileSync(agentFile, turn('r3', 160000));
     assert.equal(runHook('hooks/subagent-context.mjs', pre(lead)).stdout.trim(), '', 'once per worker');
     assert.equal(rows().length, 1, 'exactly one telemetry line');
@@ -312,7 +312,7 @@ test('hooks.json: a PreToolUse entry with NO matcher runs the hook, the plugin d
   assert.equal(cfg.userConfig.subagent_context_notice_tokens.default, 110000);
   assert.equal(subagentNoticeText(['size'], 110000).startsWith('[agent-companion] Context at 110K: finish the current step, '), true);
   assert.equal(subagentNoticeText(['size'], 110000, 'writer', { ctx: 126000, hard: 150000 }), `[agent-companion] Context at 126K, limit 150K: finish the current step, ${HAND}`);
-  assert.match(subagentNoticeText(['size'], 110000, 'writer', { ctx: 120000, hard: 150000, transcript: '/w/agent-a1.jsonl' }), /Put the line `transcript: \/w\/agent-a1\.jsonl` at the top of the handoff file/);
+  assert.match(subagentNoticeText(['size'], 110000, 'writer', { ctx: 120000, hard: 150000, transcript: '/w/agent-a1.jsonl' }), / Top line: transcript: \/w\/agent-a1\.jsonl/);
   assert.doesNotMatch(subagentNoticeText(['size'], 110000, 'readonly', { transcript: '/w/agent-a1.jsonl' }), /transcript:/);
   assert.equal(subagentNoticeText(['compaction', 'size'], 110000), `[agent-companion] You just compacted. Context at 110K: finish the current step, ${HAND}`);
   assert.equal(subagentNoticeText(['compaction'], 110000), '[agent-companion] You compacted; re-read only what the next step needs and continue.');
