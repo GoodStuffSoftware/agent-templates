@@ -41,6 +41,7 @@ ${AGENT_COMPANION_STATE_DIR}                      # override, mostly for tests
     decision-register-details.md  # decision register: one section per open flag, written when a flag appears
     version-notice-state.json    # per-session plugin-staleness notice state, and each session's plugin-load time (loadedAt, loadedAtFrom)
     process-loads/                # one <pid>.json per Claude Code process: when it loaded its plugins, the session it runs now, and a SessionEnd "resume" it just raised
+    dispatch-spill/               # spill-*.txt: the part of a merged hook context that passed the 10,000-character cap; files older than 7 days are removed on the next spill
     ladder-rewrites.json          # per session: when the guard began recording every spawn (armedAt), the pending spawns, and whether the harness ignored a rewrite
     upload-state.json            # telemetry-upload cursor (opt-in feature)
     import-cursors.json          # legacy-import cursors, keyed by source file path
@@ -552,7 +553,7 @@ Since 0.36.4 most hooks run inside a dispatcher process ([ADR 0013](../../../doc
 | `outcome` | string | `ok`, `timeout` (cut at its own timeout), `crash` (output over the cap, or the worker did not start) or `exit:<n>` (a non-zero exit code) |
 | `chars` | number | characters the handler printed |
 
-The dispatcher also writes one row per run with `hook: "dispatch"`. It has the common fields above, with `cpu_ms` and `wall_ms` for the whole process, plus `via`, `group` (which of an event's dispatchers ran), `handlers` (started), `emitters` (printed something), `chars` (printed after merging), `over` (the merged text passed the 10,000-character cap), `conflict` (handlers that both changed the tool input), `mode` (`threads` or `processes`, from `hook_dispatch_mode`), `exit`, and `deadline` and `skipped` when set. A handler the dispatcher ended itself (timeout, crash) gets its row from the dispatcher, with `cpu_ms` 0.
+The dispatcher also writes one row per run with `hook: "dispatch"`. It has the common fields above, with `cpu_ms` and `wall_ms` for the whole process, plus `via`, `group` (which of an event's dispatchers ran), `handlers` (started), `emitters` (printed something), `chars` (printed after merging), `over` (the merged text passed the 10,000-character cap), `spilled` (set only when a merged context went over the cap: the characters saved to a file under `state/dispatch-spill/` and named in a pointer line at the end of the inline text), `spill_failed` (the characters that did not fit and could not be saved, when the file could not be written), `conflict` (handlers that both changed the tool input), `mode` (`threads` or `processes`, from `hook_dispatch_mode`), `exit`, and `deadline` and `skipped` when set. A handler the dispatcher ended itself (timeout, crash) gets its row from the dispatcher, with `cpu_ms` 0.
 
 ### `memory-search.jsonl` — one record per memory search
 

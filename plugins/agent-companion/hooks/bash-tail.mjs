@@ -183,6 +183,7 @@ let gateCommand = null; // the command after step 1, when the gate rewrote it
 let origCommand = null; // the caller's command, when step 0 rewrote it (steps 1 and 2 then see the rewritten text)
 let bgRewrite = false; // step 0a made the call a background command (the worker one-wait rewrite)
 let gateText = null; // additionalContext from step 1 (hint mode, rewrite note)
+let busyNote = null; // the busy-loop note (step 0a-busy): step 1 sets gateText afresh, and this note must survive it
 
 // What the call becomes once the tail step is done (or skipped): the gate's
 // rewrite and note if there were any, otherwise nothing at all.
@@ -295,6 +296,7 @@ if (IS_MAIN) try {
           gateRow(p, { event: 'busy-loop-warned', tool: p.tool_name, command_chars: input.command.length, count: b.count, kind });
           recordDenial('busy-loop', p, `${b.count} sleepless loop(s), ${kind}`, 'warn');
           gateText = [gateText, note].filter(Boolean).join('\n\n');
+          busyNote = note;
         } else if (!permissionHit(p, input.command) && !permissionHit(p, b.command)) {
           if (isPs && opt('resource_gate_powershell_rewrite', false) !== true) {
             gateRow(p, { event: 'busy-loop-denied', tool: p.tool_name, command_chars: input.command.length, count: b.count, kind });
@@ -306,6 +308,7 @@ if (IS_MAIN) try {
           origCommand = origCommand ?? input.command;
           input = { ...input, command: b.command };
           gateText = [gateText, note].filter(Boolean).join('\n\n');
+          busyNote = note;
         }
       }
     }
@@ -362,12 +365,12 @@ if (IS_MAIN) try {
       }
       if (d.action === 'hint') {
         gateRow(p, { event: 'hinted', mode, classes: d.classes, command_chars: input.command.length });
-        gateText = d.text;
+        gateText = busyNote ? [busyNote, d.text].filter(Boolean).join('\n\n') : d.text;
       }
       if (d.action === 'rewrite') {
         gateRow(p, { event: 'rewritten', mode, classes: d.classes, tool: p.tool_name, command_chars: input.command.length, run_in_background: Boolean(input.run_in_background) });
         gateCommand = d.command;
-        gateText = d.text;
+        gateText = busyNote ? [busyNote, d.text].filter(Boolean).join('\n\n') : d.text;
       }
     }
   } catch { /* the gate fails open: the command runs as written */ }

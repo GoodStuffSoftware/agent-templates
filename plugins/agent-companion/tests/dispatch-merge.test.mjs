@@ -381,12 +381,13 @@ test('terminalSequence: concatenated in order', () => {
   assert.equal(parse(r).terminalSequence, '\u001b]0;a\u0007\u0007');
 });
 
-test('size guard: meta.over is set when a joined string passes the limit; output still printed whole', () => {
+test('size guard: meta.over is set when a joined string passes the limit; under the cap the output is printed whole', () => {
   const big = 'x'.repeat(SIZE_GUARD - 100);
   const ctx = (s) => J({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: s } });
-  const r = mergeResults({ event: 'SessionStart', results: [res('a', ctx(big)), res('b', ctx(big))] });
+  const r = mergeResults({ event: 'SessionStart', results: [res('a', ctx(big)), res('b', ctx('y'.repeat(300)))] });
   assert.equal(r.meta.over, true);
-  assert.equal(parse(r).hookSpecificOutput.additionalContext, `${big}\n\n${big}`);
+  assert.equal(parse(r).hookSpecificOutput.additionalContext, `${big}\n\n${'y'.repeat(300)}`);
+  assert.equal(r.meta.spilled, 0, 'between the guard and the cap nothing is spilled');
   const small = mergeResults({ event: 'SessionStart', results: [res('a', ctx('a')), res('b', ctx('b'))] });
   assert.equal(small.meta.over, false);
   const single = mergeResults({ event: 'SessionStart', results: [res('a', ctx('x'.repeat(SIZE_GUARD + 1)))] });

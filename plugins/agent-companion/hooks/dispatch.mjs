@@ -11,7 +11,8 @@
 // Windows) when a worker thread is stuck in a native call and the process is ended by force after the reply (see finish() below).
 //
 // Before the reply is printed this file imports node built-ins, lib/hook-io.mjs and lib/dispatch-*.mjs only; lib/context.mjs
-// (3,600 lines) loads afterwards, to write the dispatcher's own hook-timing rows.
+// (3,600 lines) loads afterwards, to write the dispatcher's own hook-timing rows. The one exception: a merged context over the
+// 10,000-character cap (rare) loads it first, through lib/dispatch-spill.mjs, to find the state directory for the spill file.
 //
 // A registry row may carry `isolate: "process"`: that handler runs in a child process even in threads mode (lib/dispatch-run.mjs).
 //
@@ -23,6 +24,7 @@ import { readStdinRaw } from './lib/hook-io.mjs';
 import {
   dispatch, timingRows, clearStart, sweepAborted, liveWorkerCount, drainWorkers, forceExit, FORCE_EXIT_GRACE_MS,
 } from './lib/dispatch-run.mjs';
+import { applySpills } from './lib/dispatch-spill.mjs';
 
 const T0 = performance.timeOrigin;
 /** After the reply is flushed, how long to wait for a worker that is still stopping before the timing row says the run was forced. */
@@ -63,6 +65,9 @@ async function main() {
   // Backstop: nothing below may hold the process open for long (a stuck pipe, a slow import).
   setTimeout(() => finish(run.exit === 2 ? 2 : 0), 4000).unref();
 
+  // A merged context over the 10,000-character cap: write the overflow to a file and put its path in the pointer line (rare).
+  if (run.meta && run.meta.spilled > 0) { try { await applySpills(run, { event }); } catch { /* fail open */ } }
+
   if (trace) {
     const slim = run.results.map((r) => ({ id: r.id, exit: r.exit, stdout: r.stdout, stderr: r.stderr, timedOut: r.timedOut, crashed: r.crashed, ms: r.ms, outcome: r.outcome }));
     await write(process.stdout, JSON.stringify({ reply: run.stdout, stderr: run.stderr, exit: run.exit, results: slim, meta: run.meta }));
@@ -86,6 +91,12 @@ async function main() {
       const wallMs = performance.now();
       const cpu = process.cpuUsage();
       const rows = timingRows({ event, group, run, payload: run.payload, started: run.started, nowMs, t0: T0, cpuMs: cpu.user + cpu.system, wallMs, forced: stuck });
+      if (run.meta && run.meta.spilled > 0) {
+        const d = rows.find((r) => r.hook === 'dispatch');
+        const lost = run.meta.spillFailed || 0;
+        if (d && run.meta.spilled - lost > 0) d.spilled = run.meta.spilled - lost;
+        if (d && lost > 0) d.spill_failed = lost;
+      }
       rows.push(...sweepAborted({ self: run.marker, nowMs }));
       const { appendHookTimingRows } = await import('./lib/context.mjs');
       appendHookTimingRows(rows);
