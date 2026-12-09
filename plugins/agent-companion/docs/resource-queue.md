@@ -35,6 +35,7 @@ Contents: Part 1 is the lease protocol the pre-push gate (`scripts/ci-local.mjs`
 | `CI_LOCAL_EXPRESS_MAX_WAIT_MS` | `300000` (5 min) | longest a targeted run waits at the express headroom; then it starts over budget and logs one line |
 | `CI_LOCAL_RESERVE` | `max(1, round(cores / 8))` (4 on 32 logical cores; `0` = none; at most `cores - 1`) | cores kept idle for interactive work and hooks; see "Headroom for hooks" |
 | `CI_LOCAL_LOAD_PCT` | `90` (1 to 100) | busy share of the cores above which the machine counts as loaded |
+| `CI_LOCAL_LEDGER_RETRY_MS` | `60000` (`0` = no retry) | how long a transient ledger error (EPERM, EBUSY and similar) is retried before the queue fails open |
 | `CI_LOCAL_SLICE` | `6` (`0` = off) | test files per granted worker in one slice of a long ci-local pass; each slice re-samples the load (ci-local only; not part of the lease protocol) |
 | `CI_BUDGET_REPO` | basename of the git top-level directory above the worktree (walk up for `.git`, no process spawned), else the worktree basename | `repo` label written into leases |
 
@@ -117,7 +118,7 @@ A file error in the ledger must not let heavy work skip admission. On Windows, `
 
 - **Transient error while waiting.** The poll is skipped, the ticket stays in line, and the next poll tries again.
 - **Transient error creating the ledger folder or the ticket.** Retried with backoff (50 ms, doubling to 2 s).
-- **Fail open only after the window.** If the errors last longer than `CI_LOCAL_LEDGER_RETRY_MS` (default 60000, measured on this project's Windows dev box; 0 = no retry), the command runs without the queue. A non-transient error (disk full, read-only folder) fails open at once.
+- **Fail open only after the window.** If the errors last longer than `CI_LOCAL_LEDGER_RETRY_MS` (default 60000, a chosen value; 0 = no retry), the command runs without the queue. A non-transient error (disk full, read-only folder) fails open at once.
 - **Every fail-open is recorded.** One row is appended to `bypass.jsonl` in the ledger directory: `at` (epoch ms), `site` (`mkdir`, `ticket-create` or `poll`), `code`, `retried_ms`, `label`, `resources` (`{name: units}`), and `project`, `repo`, `worktree` when known. If the append fails too, the row goes to stderr. The log line says how long the queue retried.
 
 The rename that writes a ticket heartbeat already retries these codes briefly, and so does the admit lock. `EBUDGETTIMEOUT` and `CI_LOCAL_LOCK=0` are not affected.

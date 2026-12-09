@@ -104,8 +104,8 @@ export const DEFAULT_HEAVY_MAX_WAIT_MS = 600_000;
 export const DEFAULT_LOAD_PCT = 90; // busy share of the cores above which admission slows
 export const DEFAULT_SLICE_FILES = 6; // test files per worker in one slice of a long pass
 export const DEFAULT_QUEUE_MAX_WAIT_MS = 30 * 60_000; // a full run's queue wait
-// How long a ledger that errors with a transient code is retried before the queue fails open. 60 s was measured on this
-// project's Windows dev box: an antivirus scan or indexer pass over the ledger folder clears within a few seconds there.
+// How long a ledger that errors with a transient code is retried before the queue fails open. 60 s is a chosen default,
+// long enough for an antivirus scan or indexer pass over the ledger folder to finish; CI_LOCAL_LEDGER_RETRY_MS changes it.
 export const DEFAULT_LEDGER_RETRY_MS = 60_000;
 export const DEFAULT_EXPRESS_MAX_WAIT_MS = 5 * 60_000; // a targeted run's wait
 const LEGACY_MAX_AGE_MS = 45 * 60 * 1000; // the old mutex's own age cap
@@ -2365,6 +2365,12 @@ export async function acquireResources(opts = {}) {
     if (dt > 0) for (const r of prevBlockers) waitedBy[r] = (waitedBy[r] ?? 0) + dt / prevBlockers.length;
   };
   let lastBlockedBy = []; // the latest blockers named by an evaluation (ticket ids ahead, else the biggest box holders)
+  // Idempotent grant: once createLease has returned, this request owns that lease and never takes another. A transient
+  // error after that point (before the ticket is dropped, or while the admit lock is released) is swallowed by the poll
+  // guard and the next poll would otherwise grant again, leaving the first lease as an orphan that holds capacity until
+  // the stale rules reclaim it. Returning the lease we already hold is cheaper and safer than a second grant or a
+  // lookup in the ledger: the lease object (heartbeat, tracker) exists only here, and nothing is written twice.
+  let granted = null;
   const grant = (units, s, extra = {}) => {
     const alive = req.bindPid > 0 && ctx.isAlive(req.bindPid);
     if (req.bindPid > 0 && !alive) ctx.log(`resource-queue: the bound pid ${req.bindPid} is not running any more; the lease belongs to this process instead.`);
@@ -2383,8 +2389,12 @@ export async function acquireResources(opts = {}) {
     return lease;
   };
   try {
-    retryLedgerStep(ctx, () => writeFileSync(ticketFile, JSON.stringify(ticket), { flag: 'wx' }));
+    // A failed attempt may have created the file before it failed (write or close): drop it so the retry's 'wx' does not hit EEXIST.
+    retryLedgerStep(ctx, () => {
+      try { writeFileSync(ticketFile, JSON.stringify(ticket), { flag: 'wx' }); } catch (e) { tryUnlink(ticketFile); throw e; }
+    });
   } catch (err) {
+    dropTicket();
     return failOpen('ticket-create', err, err.retriedMs ?? 0);
   }
   const unregister = register(ctx, dropTicket);
@@ -2394,12 +2404,6 @@ export async function acquireResources(opts = {}) {
   const hintMs = Math.max(0, Number(opt('cloud_test_hint_min', 10)) || 0) * 60_000; let hinted = false;
   let excluded = 0; let lastTick = begin; let lastPolicy = false; // time held or passed over does not count toward the bounded wait
   let ledgerFailSince = null; // first poll in the current run of transient ledger errors
-  // Idempotent grant: once createLease has returned, this request owns that lease and never takes another. A transient
-  // error after that point (before the ticket is dropped, or while the admit lock is released) is swallowed by the poll
-  // guard and the next poll would otherwise grant again, leaving the first lease as an orphan that holds capacity until
-  // the stale rules reclaim it. Returning the lease we already hold is cheaper and safer than a second grant or a
-  // lookup in the ledger: the lease object (heartbeat, tracker) exists only here, and nothing is written twice.
-  let granted = null;
   try {
     for (;;) {
       try { // per-poll guard (body not re-indented, to keep the diff small): a transient ledger error skips this poll and keeps the ticket
