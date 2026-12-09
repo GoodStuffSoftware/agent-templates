@@ -12,6 +12,8 @@
 // Before the reply is printed this file imports node built-ins, lib/hook-io.mjs and lib/dispatch-*.mjs only; lib/context.mjs
 // (3,600 lines) loads afterwards, to write the dispatcher's own hook-timing rows.
 //
+// A registry row may carry `isolate: "process"`: that handler runs in a child process even in threads mode (lib/dispatch-run.mjs).
+//
 // --trace (the equivalence tests): print ONE JSON object { reply, stderr, exit, results, meta } instead of the reply, and exit 0.
 // AC_DISPATCH_REGISTRY: a registry file other than hooks/handlers.json; its directory is then the handlers' directory (tests).
 import { fileURLToPath } from 'node:url';
