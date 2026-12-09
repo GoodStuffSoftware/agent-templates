@@ -53,10 +53,10 @@ function rowsOf(entry) {
   return rows.filter((r) => r.event === event && (group === undefined ? r.group === undefined : r.group === group));
 }
 
-test('hooks.json holds 13 registrations: 11 dispatcher entries and the 2 standalone ones', () => {
+test('hooks.json holds 13 registrations: 10 dispatcher entries and 3 standalone ones (two events)', () => {
   assert.equal(registrations.length, EXPECTED_REGISTRATIONS);
-  assert.equal(dispatchers.length, 10 + 1); // nine events once, SessionStart twice
-  assert.equal(registrations.length - dispatchers.length, 2);
+  assert.equal(dispatchers.length, 9 + 1); // nine events once, SessionStart twice
+  assert.equal(registrations.length - dispatchers.length, 3); // Interrupt (1) and PostToolUseFailure (2: mcp and Bash)
 });
 
 test('every dispatcher entry is exec form, matcher-free, and carries only --event (and --group on SessionStart)', () => {
