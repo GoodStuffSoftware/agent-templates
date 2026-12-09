@@ -19,9 +19,13 @@
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { readStdinRaw } from './lib/hook-io.mjs';
-import { dispatch, timingRows } from './lib/dispatch-run.mjs';
+import {
+  dispatch, timingRows, clearStart, sweepAborted, liveWorkerCount, drainWorkers, forceExit, FORCE_EXIT_GRACE_MS,
+} from './lib/dispatch-run.mjs';
 
 const T0 = performance.timeOrigin;
+/** After the reply is flushed, how long to wait for a worker that is still stopping before the timing row says the run was forced. */
+const STUCK_CHECK_MS = 150;
 
 function argValue(name) {
   const i = process.argv.indexOf(name);
@@ -34,11 +38,16 @@ const write = (stream, text) => new Promise((resolve) => {
   try { stream.write(text, () => resolve()); } catch { resolve(); }
 });
 
+// The end. process.exit() joins every worker thread, and a thread stuck in a blocking native call (a spawnSync that outlives its row
+// timeout) cannot be stopped, so exit() would wait for it (30 s for a 30 s child, measured). When a worker is still alive the reply
+// is already flushed (finish() runs after it) and the only exit that does not join is a kill (forceExit): its code is not 0 or 2,
+// but Claude Code applies a valid JSON reply whatever the exit code (docs/adr/0013-hook-dispatcher.md, "A stuck worker").
 let done = false;
 function finish(code) {
   if (done) return;
   done = true;
-  process.exit(code);
+  if (liveWorkerCount() > 0) forceExit(code);
+  else process.exit(code);
 }
 
 async function main() {
@@ -48,7 +57,7 @@ async function main() {
   let stdin = '';
   try { stdin = readStdinRaw(); } catch { /* no stdin: handlers get none either */ }
   const registryPath = process.env.AC_DISPATCH_REGISTRY || join(dirname(fileURLToPath(import.meta.url)), 'handlers.json');
-  const run = await dispatch({ event, group, stdin, registryPath });
+  const run = await dispatch({ event, group, stdin, registryPath, mark: true });
 
   // Backstop: nothing below may hold the process open for long (a stuck pipe, a slow import).
   setTimeout(() => finish(run.exit === 2 ? 2 : 0), 4000).unref();
@@ -61,19 +70,28 @@ async function main() {
     await write(process.stdout, run.stdout);
   }
 
+  // The reply is out: this run is no longer in flight. A marker left behind is how a killed or aborted run is told apart later.
+  clearStart(run.marker);
+  // Give worker threads that are still stopping a moment to end; one that is stuck in a native call will not, and finish() kills.
+  const flushedAt = Date.now();
+  const stuck = !(await drainWorkers(STUCK_CHECK_MS));
+
   // The dispatcher's own timing rows, after the reply: a failure here changes nothing.
   // Every dispatcher process that read a registry writes one, even when no row matched: the process count of a window is the
-  // dispatch rows plus the rows without `via`.
+  // dispatch rows plus the rows without `via`. Markers of earlier dispatchers that never finished become `aborted` rows here.
   if (run.registry) {
     try {
       const nowMs = Date.now();
       const wallMs = performance.now();
       const cpu = process.cpuUsage();
-      const rows = timingRows({ event, group, run, payload: run.payload, started: run.started, nowMs, t0: T0, cpuMs: cpu.user + cpu.system, wallMs });
+      const rows = timingRows({ event, group, run, payload: run.payload, started: run.started, nowMs, t0: T0, cpuMs: cpu.user + cpu.system, wallMs, forced: stuck });
+      rows.push(...sweepAborted({ self: run.marker, nowMs }));
       const { appendHookTimingRows } = await import('./lib/context.mjs');
       appendHookTimingRows(rows);
     } catch { /* fail open */ }
   }
+  // The rows took their share of the grace period; a worker that is still alive now is stuck.
+  await drainWorkers(Math.max(0, FORCE_EXIT_GRACE_MS - (Date.now() - flushedAt)));
   finish(trace ? 0 : run.exit === 2 ? 2 : 0);
 }
 

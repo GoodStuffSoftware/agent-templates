@@ -10,7 +10,6 @@ import { readFileSync, readdirSync, writeFileSync, unlinkSync, mkdirSync, statSy
 import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { basename, dirname, join } from 'node:path';
-import { pathToFileURL, fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { selectHandlers } from './dispatch-match.mjs';
 import { mergeResults } from './dispatch-merge.mjs';
@@ -28,8 +27,6 @@ const TERMINATE_WAIT_MS = 1000;
 
 /** After the reply is flushed, how long the dispatcher waits for worker threads that are still stopping before it ends the process by force. */
 export const FORCE_EXIT_GRACE_MS = 700;
-/** A worker runs this module first (execArgv --import): it bounds every synchronous child-process call to the row's remaining time. */
-const WORKER_SHIM = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'dispatch-worker-shim.mjs')).href;
 
 export const MODES = Object.freeze(['threads', 'processes']);
 
@@ -108,10 +105,13 @@ export function sweepAborted({ self = '', env = process.env, nowMs = Date.now(),
       if (gone && nowMs - at < 2000) continue; // a marker still being written, or a process mid-exit
       try { unlinkSync(f); } catch { continue; }
       if (!m) continue;
+      // A handler-shaped row (via dispatch, a hook other than "dispatch"): scripts/lib/hook-timing.mjs keeps it with only an end
+      // time, counts it by outcome and never mistakes it for a process of the window. Its time is the event's, not the sweep's.
       rows.push({
-        at: new Date(nowMs).toISOString(), hook: 'dispatch', event: m.event ?? null, tool: m.tool ?? null, call: m.call ?? null,
-        session_id: String(m.session_id ?? ''), group: m.group ?? null, handlers: Array.isArray(m.handlers) ? m.handlers.length : 0,
-        via: 'dispatch', mode: m.mode ?? null, outcome: 'aborted', t0: Math.round(at), pid: m.pid,
+        at: new Date(nowMs).toISOString(), hook: 'dispatch-aborted', handler: 'dispatch-aborted', event: m.event ?? null,
+        tool: m.tool ?? null, call: m.call ?? null, session_id: String(m.session_id ?? ''), group: m.group ?? null,
+        handlers: Array.isArray(m.handlers) ? m.handlers.length : 0, via: 'dispatch', mode: m.mode ?? null, outcome: 'aborted',
+        out: false, chars: 0, wall_ms: 0, t0: Math.round(at), t1: Math.round(at), pid: m.pid,
       });
     }
   } catch { /* no directory: nothing aborted */ }
@@ -231,6 +231,8 @@ function runInWorker(row, ctx) {
     finish();
     return { promise, abort() { finish(); } };
   }
+  liveWorkers.add(worker);
+  worker.once('exit', () => { liveWorkers.delete(worker); });
   let stdoutEnded = false;
   worker.stdout.on('data', (c) => {
     if (st.done) return;
@@ -368,7 +370,7 @@ function parsePayload(stdin) {
 
 // registry rows + one stdin text -> { stdout, stderr, exit, results, meta, payload, started, skipped, deadlineHit, mode }
 // stdout/stderr/exit are what the dispatcher prints and exits with. A registry that is missing or bad: nothing printed, exit 0.
-export async function dispatch({ event, group, stdin, registryPath, rows, hooksDir, env = process.env, mode }) {
+export async function dispatch({ event, group, stdin, registryPath, rows, hooksDir, env = process.env, mode, mark = false }) {
   const empty = { stdout: '', stderr: '', exit: 0, results: [], meta: null, payload: {}, started: [], skipped: [], deadlineHit: false, mode: mode || 'threads', registry: false };
   if (!event) return empty;
   const reg = rows || (registryPath ? loadRegistry(registryPath) : null);
@@ -380,6 +382,7 @@ export async function dispatch({ event, group, stdin, registryPath, rows, hooksD
   const out = { ...empty, payload, skipped, mode: useMode, registry: true };
   if (!run.length) return out;
   out.started = run;
+  if (mark) out.marker = markStart({ event, group, payload, rows: run, mode: useMode, env });
   const ran = await runHandlers({ rows: run, stdin, event, hooksDir: dir, mode: useMode, env });
   out.results = ran.results;
   out.deadlineHit = ran.deadlineHit;
@@ -397,7 +400,7 @@ export async function dispatch({ event, group, stdin, registryPath, rows, hooksD
 //  - one `hook: "dispatch"` row for the process: event, group, handlers (started), emitters, chars (printed), over, conflict,
 //    cpu_ms and wall_ms of the whole process, mode, exit, plus deadline and skipped when set.
 // `nowMs` is the end of the process, `t0` its start (both epoch ms), `cpuMs` the process's CPU.
-export function timingRows({ event, group, run, payload, started, nowMs, t0, cpuMs, wallMs }) {
+export function timingRows({ event, group, run, payload, started, nowMs, t0, cpuMs, wallMs, forced = false }) {
   const sid = String((payload && payload.session_id) ?? '');
   const tool = payload && typeof payload.tool_name === 'string' ? payload.tool_name : null;
   const call = payload && typeof payload.tool_use_id === 'string' && payload.tool_use_id ? payload.tool_use_id : null;
@@ -449,6 +452,7 @@ export function timingRows({ event, group, run, payload, started, nowMs, t0, cpu
     exit: run.exit,
   };
   if (run.deadlineHit) d.deadline = true;
+  if (forced) d.forced = true;
   if (run.skipped && run.skipped.length) d.skipped = run.skipped.length;
   rows.push(d);
   return rows;
