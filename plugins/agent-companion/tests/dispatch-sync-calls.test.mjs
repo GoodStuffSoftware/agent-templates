@@ -195,9 +195,9 @@ test('the rule flags a missing, too-long or unreadable timeout and accepts a sho
   put('none.mjs', "import { spawnSync } from 'node:child_process';\nspawnSync('git', ['status'], { windowsHide: true });\n");
   put('long.mjs', "import { execFileSync } from 'node:child_process';\nconst LIMIT = 9000;\nexecFileSync('git', [], { timeout: LIMIT });\n");
   put('short.mjs', "import { execSync } from 'node:child_process';\nconst T = 1500;\nexecSync('git status', { timeout: T + 500 });\n");
-  put('computed.mjs', "import { spawnSync } from 'node:child_process';\nexport function f(o) { return spawnSync('git', [], { timeout: o.ms }); }\n");
+  put('computed.mjs', "import { spawnSync } from 'node:child_process';\nexport function f(o) { return spawnSync('git', [], { timeout: o.ms, windowsHide: true }); }\n");
   put('via-lib.mjs', "import './lib/deep.mjs';\n");
-  put('lib/deep.mjs', "import { execFileSync } from 'node:child_process';\nexport const g = () => execFileSync('git', [], {});\n");
+  put('lib/deep.mjs', "import { execFileSync } from 'node:child_process';\nexport const g = () => execFileSync('git', [], { windowsHide: true });\n");
   put('lazy.mjs', "const m = await import('./lib/deep.mjs');\n");
   put('commented.mjs', "// spawnSync('git', [])\n/* execSync('x', {}) */\nexport const x = 1;\n");
   put('wrapped.mjs', "import { spawnSyncHidden } from './lib/proc.mjs';\nspawnSyncHidden('git', [], { timeout: 100 });\nspawnSyncHidden('git', []);\n");
@@ -222,7 +222,7 @@ test('the rule flags a missing, too-long or unreadable timeout and accepts a sho
 test('the scan keys a call by its top-level function', () => {
   const dir = join(root, 'hooks2');
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'h.mjs'), "import { spawnSync } from 'node:child_process';\nexport function alpha() {\n  const x = 1;\n  return spawnSync('git', []);\n}\nexport const beta = (a) => spawnSync('git', [a], { timeout: 10 });\n");
+  writeFileSync(join(dir, 'h.mjs'), "import { spawnSync } from 'node:child_process';\nexport function alpha() {\n  const x = 1;\n  return spawnSync('git', [], { windowsHide: true });\n}\nexport const beta = (a) => spawnSync('git', [a], { timeout: 10, windowsHide: true });\n");
   const sites = scanSyncCalls(dir, [{ id: 'z', event: 'Stop', args: ['h.mjs'], timeout: 5 }]);
   assert.deepEqual(sites.map((s) => [s.key.split('::')[1], s.ok]), [['alpha', false], ['beta', true]]);
 });
