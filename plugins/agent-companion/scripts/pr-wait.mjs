@@ -16,7 +16,8 @@
 // A commit sha (7-40 hex with a letter in it, or --sha), and a branch that has
 // NO open PR (main after a direct push), wait for EVERY workflow run of that
 // commit (for a branch: its current head commit, re-read each poll) and exit 0
-// only when all succeeded; any failed or cancelled run exits 1. Runs of a fresh
+// only when all succeeded; a failed run exits 1, and so does a workflow whose runs were ALL cancelled (reported CANCELLED, not FAIL; a cancelled
+// duplicate beside a passing or running run of the same workflow is ignored). Runs of a fresh
 // push register a few seconds late, so zero runs is waited on for the no-checks
 // grace (90 s), then reported as NO-RUNS (exit 0, "nothing failed").
 //
@@ -70,6 +71,7 @@ import { writeSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { appendLog } from '../hooks/lib/context.mjs';
+import { collapseCancelled } from './lib/ci-status.mjs';
 
 const MAX_DETAIL_LINES = 9; // plus the final line = the 10 lines the contract allows
 const DEFAULT_TIMEOUT_MS = 20 * 60 * 1000;
@@ -282,16 +284,22 @@ export function classifyCheck(c) {
   if (status === 'COMPLETED') {
     verdict = ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(conclusion) ? 'pass' : 'fail';
   }
-  return { name: String(c?.name || c?.workflowName || 'check'), url: c?.detailsUrl || c?.details_url || c?.html_url || c?.url || '', verdict };
+  return { name: String(c?.name || c?.workflowName || 'check'), url: c?.detailsUrl || c?.details_url || c?.html_url || c?.url || '', verdict, ...(status === 'COMPLETED' && conclusion === 'CANCELLED' ? { cancelled: true } : {}) };
 }
 
-function tally(items) {
-  const t = { pass: 0, fail: 0, pending: 0, total: items.length, failed: [], waiting: [] };
+// Cancelled runs are first collapsed (see collapseCancelled): a duplicate the workflow's concurrency group cancelled is not a failure when
+// a run of the same workflow passed or is still going. A workflow whose every run was cancelled is counted as `cancelled`, not failed,
+// unless something really failed: then it is named among the failures as before.
+function tally(list, collapse = true) {
+  const items = collapse ? collapseCancelled(list) : list;
+  const t = { pass: 0, fail: 0, pending: 0, cancelled: 0, total: items.length, failed: [], waiting: [], cancelledItems: [], items };
   for (const it of items) {
     t[it.verdict] += 1;
     if (it.verdict === 'fail') t.failed.push(it);
     if (it.verdict === 'pending') t.waiting.push(it);
+    if (it.verdict === 'cancelled') t.cancelledItems.push(it);
   }
+  if (t.fail > 0 && t.cancelled > 0) { t.fail += t.cancelled; t.failed.push(...t.cancelledItems); t.cancelled = 0; t.cancelledItems = []; }
   return t;
 }
 
@@ -305,7 +313,7 @@ function detailLines(prefix, items, total) {
 const sha7 = (sha) => (sha ? ` @${String(sha).slice(0, 7)}` : '');
 
 function countsText(t, noun = 'checks') {
-  return `${noun} ${t.pass} passed, ${t.fail} failed, ${t.total} total${t.pending ? `, ${t.pending} pending` : ''}`;
+  return `${noun} ${t.pass} passed, ${t.fail} failed, ${t.total} total${t.cancelled ? `, ${t.cancelled} cancelled` : ''}${t.pending ? `, ${t.pending} pending` : ''}`;
 }
 
 // ---------------------------------------------------------------- PR mode
@@ -398,11 +406,13 @@ async function waitPr(opts) {
         settle = { sig: '', at: 0 };
       } else if (t.fail > 0) {
         finish(1, 'failed', [`PR ${num} ${state} FAIL${at} | ${countsText(t)} | ${elapsed()}`, ...detailLines('FAIL', t.failed)]);
+      } else if (t.cancelled > 0) {
+        finish(1, 'cancelled', [`PR ${num} ${state} CANCELLED${at} | ${countsText(t)} | ${elapsed()}`, ...detailLines('CANCELLED', t.cancelledItems)]);
       } else {
         // Complete and green. Declare PASS only once this exact set (head
         // commit, check names, verdicts) has held for SETTLE_MS; a different
         // set restarts the clock.
-        const sig = `${sha}|${items.map((c) => `${c.name}:${c.verdict}`).sort().join(',')}`;
+        const sig = `${sha}|${t.items.map((c) => `${c.name}:${c.verdict}`).sort().join(',')}`;
         if (settle.sig !== sig) settle = { sig, at: Date.now(), seen: 1 };
         else settle.seen += 1;
         const held = Date.now() - settle.at;
@@ -489,10 +499,12 @@ async function waitCommit(opts, kind, backoff = makeBackoff()) {
         settle = { sig: '', at: 0 };
       } else if (t.fail > 0) {
         finish(1, 'failed', [`COMMIT${at} FAIL | ${countsText(t, 'runs')} | ${elapsed()}`, ...detailLines('FAIL', t.failed)]);
+      } else if (t.cancelled > 0) {
+        finish(1, 'cancelled', [`COMMIT${at} CANCELLED | ${countsText(t, 'runs')} | ${elapsed()}`, ...detailLines('CANCELLED', t.cancelledItems)]);
       } else {
         // All finished and green: PASS only once the same set of runs has held
         // for SETTLE_MS, so a second workflow that registers late is not missed.
-        const sig = `${sha}|${items.map((c) => `${c.name}:${c.verdict}`).sort().join(',')}`;
+        const sig = `${sha}|${t.items.map((c) => `${c.name}:${c.verdict}`).sort().join(',')}`;
         if (settle.sig !== sig) settle = { sig, at: Date.now(), seen: 1 };
         else settle.seen += 1;
         const held = Date.now() - settle.at;
@@ -554,7 +566,7 @@ async function waitRun(opts) {
     if (runId) {
       const run = await ghJson(['run', 'view', runId, ...scope, '--json', RUN_FIELDS], backoff);
       const jobs = (Array.isArray(run.jobs) ? run.jobs : []).map(classifyCheck);
-      const t = tally(jobs);
+      const t = tally(jobs, false);
       const status = String(run.status || '').toLowerCase();
       const conclusion = String(run.conclusion || '').toLowerCase();
       const label = `RUN ${runId}${run.workflowName ? ` (${run.workflowName})` : ''}`;
