@@ -4,7 +4,16 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 
 ## 0.36.7 — 2026-12-09
 
+- **The queue raises its own alerts.** A frozen queue, a long wait, sustained outside load and reaped leftovers are written to `alerts.jsonl` and shown in `status`, with no watcher running ([resource-queue.md](docs/resource-queue.md)).
+- **Alerts in the session line.** The shared-resources line names the queue's open alerts, most severe first.
+- **Overage is no longer called outside load.** Status shows what each lease uses above its declared box, and an outside-load figure that leaves our own jobs out. Admission is unchanged ([ADR 0014](../../docs/adr/0014-lease-overage-and-outside-load.md)).
+- **RAM of detached children is now counted.** A lease's measured memory includes every process in its job, so a database a test run starts in the background shows up in status and in the next run's expected RAM.
+- **Fewer false STUCK flags.** Progress now watches a lease's job members too.
+- **See what a lease is running.** `resource-queue.mjs jobs [<lease>]` lists each lease's processes with cpu and memory, read from its Windows job, or from its process tree elsewhere. The helper changed, so every machine recompiles `ac-proc` once.
+- **Leased jobs know their box.** The job gets `AC_RESOURCE_BOX`, and whole-directory `node --test` runs are capped to it instead of every core but one; ci-local honours it too. `npm test` and `bash -c` strings keep node's default.
 - **A push no longer waits for a lease its pre-push hook does not need.** When the repository's pre-push hook calls the resource queue itself, the gate takes no outer `push-gate` lease (which could wait for the `app-e2e` lane for minutes) and prints one line saying so; the hook leases each heavy step on its own. A linked worktree now finds the hook in the main repository's git dir, so a heavy hook there is gated too (before, it was not found). The skip is logged as `push-gate-skipped`. `pushGate.trustSelfLeasingHooks: false` brings back the outer lease.
+- **Hooks that waited on the session's agent files no longer time out.** Sending a message to another session, stopping a background agent by name, and logging a long run used to open every agent file of the session, which took 16 s for 2,000 of them on a busy Windows box and hit the 5 s limit. They now read only the files they need, and the peer-message check keeps a small per-session name list that grows only when new agents appear. Expect advisory-b timeouts at 0 of N on send and task-stop in the hook timing log under threads.
+- **The unattended check on each prompt is about 60% cheaper.** It read every recently edited desktop session record to see whether a scheduled run had started; it now reads only the ones touched in the last minute (1.16 s down to 0.42 s of CPU on a store of 3,200 records). Measure the `userpromptsubmit.runaway-notice.watch` handler: p95 should fall from about 1.9 s to about 0.7 s, and its timeouts at the 5 s limit should reach 0. Session start reads the same records, so scout-surface gets the same saving.
 
 ## 0.36.5 — 2026-12-09
 
