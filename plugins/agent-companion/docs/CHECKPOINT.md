@@ -36,11 +36,11 @@ Off with the option `checkpoint_auto_precompact` (default true): behaviour as be
 
 ## Trigger line
 
-```
+```text
 CHECKPOINT: account switch (session-sync)
 ```
 
-It must open the message: a whole line within the first 8 lines (the cross-session wrapper puts one tag line above the body), outside a code fence, and not a `- ` bullet. Leading spaces, tabs, `>`, `*`, `_` and backtick are allowed; trailing spaces, tabs, `*`, `_`, backtick and CRLF are allowed. So a wrapped cross-session message matches, and a pasted doc, a fenced copy, a bullet or a quoted mention does not. Only the first 64K characters of a prompt are read. Subagents are never nudged, and no checkpoint hook prints anything in a subagent.
+It must open the message: a whole line within the first 8 lines (the cross-session wrapper puts one tag line above the body), outside a code fence, and not a `-` bullet. Leading spaces, tabs, `>`, `*`, `_` and backtick are allowed; trailing spaces, tabs, `*`, `_`, backtick and CRLF are allowed. So a wrapped cross-session message matches, and a pasted doc, a fenced copy, a bullet or a quoted mention does not. Only the first 64K characters of a prompt are read. Subagents are never nudged, and no checkpoint hook prints anything in a subagent.
 
 ## Files (under `plugins/agent-companion/`)
 
