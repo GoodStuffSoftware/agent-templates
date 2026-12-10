@@ -25,6 +25,9 @@ test('withoutHelper drops the helper and its children only, and leaves the table
   const t = procs();
   assert.deepEqual(withoutHelper(t, HELPER).map((r) => r.pid), [WRAPPER, CHILD, LEFTOVER]);
   assert.equal(withoutHelper(t, 0), t);
+  // The one-shot snapshot at lease end: an ac-proc image under the wrapper, found by name, with its console host.
+  const shot = [...t.filter((r) => r.pid !== HELPER && r.pid !== CONHOST), row(9300, WRAPPER, 'ac-proc-abc123.exe', 4000), row(9301, 9300, 'conhost.exe', 4001), row(9302, CHILD, 'ac-proc-x.exe', 4002)];
+  assert.deepEqual(withoutHelper(shot, 0, WRAPPER).map((r) => r.pid), [WRAPPER, CHILD, LEFTOVER, 9302], 'only an ac-proc directly under the wrapper, and its children');
   assert.equal(withoutHelper(null, HELPER), null);
 });
 
@@ -44,13 +47,13 @@ test('track(): the helper and its console host are not in the recorded tree, a r
   }
 });
 
-test('track(): without a helper pid the table is recorded as it was (the exclusion is opt-in)', async () => {
+test('track(): with no helper pid, an ac-proc image directly under the wrapper and its console host are still left out (the one-shot snapshot at lease end)', async () => {
   const w = makeWorld();
   try {
     const a = await w.acq({ box: 4, label: 'no helper', cls: 'tests', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: { table: procs, kill: () => ({ ok: true }) } });
     a.track();
     const pids = (readTree(w.dir, a.id)?.procs ?? []).map((p) => p.pid).sort();
-    assert.deepEqual(pids, [CHILD, HELPER, CONHOST, LEFTOVER]);
+    assert.deepEqual(pids, [CHILD, LEFTOVER]);
     a.release();
   } finally { w.done(); }
 });

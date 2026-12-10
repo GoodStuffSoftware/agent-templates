@@ -1621,7 +1621,7 @@ function createLease(ctx, {
         const cfg = reapCfg(ctx);
         const t0 = Date.now();
         // The helper (ac-proc) and its console host are the wrapper's own plumbing, never part of the lease's tree.
-        const table = withoutHelper(cfg.table(), helperPidOf(ctx));
+        const table = withoutHelper(cfg.table(), helperPidOf(ctx), ctx.pid);
         if (!Array.isArray(table)) return null;
         // The real cost of the snapshot (the helper's last `snap`), else the time this read took.
         const snapMs = helperSnapMs(ctx);
@@ -1805,7 +1805,7 @@ function createLease(ctx, {
       if (cfg.policy === 'off') return;
       const tree = readTree(ctx.dir, id);
       if (!tree) { removeTree(ctx.dir, id); return; }
-      const table = withoutHelper(cfg.table(), helperPidOf(ctx));
+      const table = withoutHelper(cfg.table(), helperPidOf(ctx), ctx.pid);
       if (!Array.isArray(table)) return; // unreadable: the tree stays for the orphan pass
       const result = reapTree({
         table, tree, selfPid: process.pid, policy: cfg.policy, never: cfg.never, kill: cfg.kill, why: 'release', lease: id, logDir: ctx.dir, now: ctx.now(),
@@ -1832,14 +1832,19 @@ function helperSnapMs(ctx) {
   try { const v = typeof ctx.snapCostMs === 'function' ? ctx.snapCostMs() : null; return Number.isFinite(v) && v >= 0 ? v : null; } catch { return null; }
 }
 
+const AC_PROC_IMAGE = /^ac-proc(-[0-9a-f]+)?(\.exe)?$/i;
+
 /**
- * The process table without the helper's own pid and its direct children (its console host). Only that pid and its
- * children are dropped, never another process, so the reaper still stops real leftovers. A table that is not an
- * array, or no helper pid, comes back unchanged.
+ * The process table without the wrapper's own native helper (ac-proc) and its console host. Dropped: the persistent
+ * helper's pid (`helperPid`), any ac-proc image that is a direct child of the wrapper (`rootPid`: the one-shot snapshot
+ * the reaper takes at lease end), and the direct children of those. Nothing else leaves the table, so the reaper still
+ * stops real leftovers. A table that is not an array, or no helper pid and no root pid, comes back unchanged.
  */
-export function withoutHelper(table, helperPid) {
-  if (!Array.isArray(table) || !(helperPid > 0)) return table;
-  return table.filter((r) => r.pid !== helperPid && r.ppid !== helperPid);
+export function withoutHelper(table, helperPid, rootPid = 0) {
+  if (!Array.isArray(table) || !(helperPid > 0 || rootPid > 0)) return table;
+  const own = new Set(table.filter((r) => (helperPid > 0 && r.pid === helperPid)
+    || (rootPid > 0 && r.ppid === rootPid && AC_PROC_IMAGE.test(String(r.name ?? '')))).map((r) => r.pid));
+  return own.size ? table.filter((r) => !own.has(r.pid) && !own.has(r.ppid)) : table;
 }
 
 /**
