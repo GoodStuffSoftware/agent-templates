@@ -2,6 +2,10 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.8 — 2026-12-09
+
+- **Runaway notice is faster.** The unattended check caches session records already known to be old, so a prompt no longer stats every session record (`--watch` about 550 ms to about 190 ms). The cache is `state/session-records-old.json`; it is rebuilt on its own if deleted.
+
 ## 0.36.7 — 2026-12-09
 
 - **The queue raises its own alerts.** A frozen queue, a long wait, sustained outside load and reaped leftovers are written to `alerts.jsonl` and shown in `status`, with no watcher running ([resource-queue.md](docs/resource-queue.md)).

@@ -8,7 +8,7 @@
 // state/usage-analysis-surfaced.json. An unattended session is never shown the summary and never marks
 // it shown: the 04:10 scout and the other routines would otherwise consume it before the operator sees it.
 import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, relative } from 'node:path';
 import { sessionRecordRoot, scheduledRuns } from '../routine-model-drift.mjs';
 
 export const SURFACE_MAX_AGE_MS = 72 * 3600000;
@@ -17,6 +17,8 @@ export const ATTENDED_ENV = 'CLAUDE_CODE_SESSION_ATTENDED';
 export const SCHEDULED_RECORD_WINDOW_MS = 3 * 60 * 1000;
 // Only records touched this recently are read: a record created in the window was written in it (see scheduledRuns).
 export const SCHEDULED_RECORD_MTIME_SLACK_MS = 60 * 1000;
+// The records found old, so the next prompt skips their stat (3,000+ records cost about 0.35 s of stats per prompt on Windows).
+export const oldRecordsFile = (root) => join(root, 'state', 'session-records-old.json');
 export const DAY_OFFSET_MS = 8 * 3600000; // a checkup day runs 08:00Z to 08:00Z
 
 export const latestFile = (root) => join(root, 'state', 'usage-analysis-latest.json');
@@ -74,6 +76,23 @@ export function routineFolders(root) {
   return Object.values(f).filter((v) => typeof v === 'string' && v && !v.includes('{{'));
 }
 
+// The cache of records known to be old: { v, sroot, thresholdMs, old: [path relative to sroot] }. Old at one threshold is old at any
+// smaller one, so it is used only when built at a threshold at least as large as this call's. Fail-open: any problem means no cache.
+function readOldRecords(root, sroot, thresholdMs) {
+  const j = readJson(oldRecordsFile(root));
+  if (!isObj(j) || j.v !== 1 || j.sroot !== sroot || !Array.isArray(j.old) || !(Number(j.thresholdMs) >= thresholdMs)) return new Set();
+  return new Set(j.old.filter((r) => typeof r === 'string').map((r) => join(sroot, r)));
+}
+function writeOldRecords(root, sroot, thresholdMs, paths) {
+  try {
+    const f = oldRecordsFile(root);
+    mkdirSync(dirname(f), { recursive: true });
+    const tmp = `${f}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ v: 1, sroot, thresholdMs, old: paths.map((p) => relative(sroot, p).split('\\').join('/')) }));
+    renameSync(tmp, f);
+  } catch { /* a cache: the next call just stats again */ }
+}
+
 /**
  * Why this session is unattended, or null when it is attended (or cannot be told: fail toward showing).
  *   - the env the struggle detector uses: CLAUDE_CODE_SESSION_ATTENDED === '0'
@@ -94,7 +113,17 @@ export function unattendedReason({
     if (records) {
       const sroot = sessionRecordRoot({ env });
       if (existsSync(sroot)) {
-        for (const r of scheduledRuns(sroot, nowT, SCHEDULED_RECORD_WINDOW_MS, { mtimeSlackMs: SCHEDULED_RECORD_MTIME_SLACK_MS })) {
+        const threshold = SCHEDULED_RECORD_WINDOW_MS + SCHEDULED_RECORD_MTIME_SLACK_MS;
+        const knownOld = readOldRecords(root, sroot, threshold);
+        const report = {};
+        const runs = scheduledRuns(sroot, nowT, SCHEDULED_RECORD_WINDOW_MS, { mtimeSlackMs: SCHEDULED_RECORD_MTIME_SLACK_MS, knownOld, report });
+        // Persist only a change: new old records, or cached ones whose file is gone.
+        if (report.files) {
+          const listed = new Set(report.files);
+          const kept = [...knownOld].filter((p) => listed.has(p));
+          if (report.newlyOld.length || kept.length !== knownOld.size) writeOldRecords(root, sroot, threshold, [...kept, ...report.newlyOld]);
+        }
+        for (const r of runs) {
           if (r.cwd && under(dir, r.cwd) && under(r.cwd, dir)) return 'scheduledTaskId (session record)';
         }
       }
