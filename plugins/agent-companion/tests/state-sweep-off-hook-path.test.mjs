@@ -161,7 +161,7 @@ test('a stale stamp starts one detached, windowless child that sweeps the long-r
     const keeps = SWEPT.map((d) => { const f = join(sdir(fx, d), 'new-1.cnt'); writeFileSync(f, '.'); return f; });
     const calls = [];
     let child = null;
-    const spawnFn = (cmd, args, opts) => { calls.push(opts); return (child = spawn(cmd, args, opts)); };
+    const spawnFn = (cmd, args, opts) => { calls.push(opts); return (child = spawn(cmd, args, { ...opts, windowsHide: true })); };
     assert.equal(schedulePruneContextState(Date.now(), { spawnFn }), true);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].windowsHide, true);
