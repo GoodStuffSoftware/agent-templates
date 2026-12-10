@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resourceStatus, formatResourceStatus, ourCpu } from '../scripts/ci-budget.mjs';
 import {
-  LIVE_DEFAULTS, normalizeLive, percentile, usageKeys, measureOf, sampleUse, makeUseTracker, expectedFor, effectiveBox,
+  LIVE_DEFAULTS, overDeclared, hardCapRate, normalizeLive, percentile, usageKeys, measureOf, sampleUse, makeUseTracker, expectedFor, effectiveBox,
   appendUsage, usageFile, useFile, readUse, PROG_DEFAULTS, procIo, sampleProgress, makeProgressTracker, stuckOf,
 } from '../scripts/lib/live-capacity.mjs';
 import { parsePsTime, parsePsOutput, parseWinJson } from '../scripts/lib/reaper.mjs';
@@ -725,6 +725,125 @@ test('a lease taken under another lease records it as its parent (from AC_RESOUR
     const b = await w.acq({ box: 2, label: 'odd', pid: WRAPPER, env: { ...w.opts.env, AC_RESOURCE_LEASE: 'not-an-id' } });
     assert.equal('parent' in w.leases()[0], false);
     b.release();
+  } finally { w.done(); }
+});
+
+// ---------------------------------------------------------------- rate control (ADR 0015)
+
+test('overDeclared and hardCapRate: over means more than 2x declared and 4 cores above it, warm only; the cap is declared plus slack over the cores', () => {
+  assert.equal(overDeclared(6, 1), true);
+  assert.equal(overDeclared(5, 1), true, 'exactly 4 cores above and past 2x');
+  assert.equal(overDeclared(4.9, 1), false, 'under 4 cores above declared');
+  assert.equal(overDeclared(9, 5), false, 'not past 2x declared');
+  assert.equal(overDeclared(20, 5), true);
+  assert.equal(overDeclared(20, 5, { warm: false }), false, 'a warming lease is not judged');
+  assert.equal(overDeclared(NaN, 1), false);
+  assert.equal(hardCapRate(1, 32), Math.round((3 / 32) * 10000), 'slack is at least 2 cores');
+  assert.equal(hardCapRate(16, 32), Math.round((20 / 32) * 10000), 'slack is 25% of a large declared size');
+  assert.equal(hardCapRate(64, 32), 10000, 'never above the whole machine');
+});
+
+/** A world with a stubbed helper: every rate request lands in `calls`. */
+function rateWorld(extra = {}, reply = { ok: true }) {
+  const calls = [];
+  const w = world({ cores: 32, budget: 16, jobRate: (want) => { calls.push(want); return reply; }, ...extra });
+  return { w, calls };
+}
+
+test('rate control: a lease declared 1 that measures 6 cores once warm gets weight 1, and weight 5 again after it is back under', async () => {
+  const { w, calls } = rateWorld();
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    a.track(); pump(w, rt, a, 6, 2);
+    await settle();
+    assert.deepEqual(calls, [], 'still warming: nothing is sent');
+    pump(w, rt, a, 6, 1);
+    await settle();
+    assert.deepEqual(calls, [{ weight: 1 }], 'warm and over: one request');
+    pump(w, rt, a, 6, 3);
+    await settle();
+    assert.equal(calls.length, 1, 'no request while nothing changes');
+    let h = boxHolder(w, 'hog');
+    assert.equal(h.overDeclared, true);
+    assert.equal(h.rateAction, 'demoted (weight 1)');
+    assert.match(formatResourceStatus(resourceStatus({ ...w.opts })), /OVER \+5, demoted \(weight 1\)/);
+    // back to 1 core: the window still holds a 6 until winN quiet ticks have passed (that tick is the first under), the next one restores it
+    pump(w, rt, a, 1, LIVE_DEFAULTS.winN);
+    await settle();
+    assert.equal(calls.length, 1, 'the window forgets the peak, but one under tick is not enough');
+    pump(w, rt, a, 1, 1);
+    await settle();
+    assert.deepEqual(calls, [{ weight: 1 }, null], 'two quiet ticks: back to the neutral weight');
+    h = boxHolder(w, 'hog');
+    assert.equal(h.overDeclared, false);
+    assert.equal(h.rateAction, '');
+    a.release();
+  } finally { w.done(); }
+});
+
+test('rate control: a brief dip while over does not restore the weight (hysteresis)', async () => {
+  const { w, calls } = rateWorld();
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 6, 4);
+    pump(w, rt, a, 1, LIVE_DEFAULTS.winN); pump(w, rt, a, 6, 1); pump(w, rt, a, 1, 2);
+    await settle();
+    assert.deepEqual(calls, [{ weight: 1 }]);
+    a.release();
+  } finally { w.done(); }
+});
+
+test('rate control: "off" sends nothing and never flags a rate, "hard" sends the cap, a refusal is logged and the lease runs on', async () => {
+  const off = rateWorld({ rateControl: 'off' });
+  try {
+    const rt = fakeProcs();
+    const a = await off.w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(off.w, rt, a, 6, 5);
+    await settle();
+    assert.deepEqual(off.calls, [], 'off: the helper hears nothing');
+    assert.equal(boxHolder(off.w, 'hog').rateAction, 'flagged only');
+    a.release();
+  } finally { off.w.done(); }
+  const hard = rateWorld({ rateControl: 'hard' });
+  try {
+    const rt = fakeProcs();
+    const a = await hard.w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(hard.w, rt, a, 6, 5);
+    await settle();
+    assert.deepEqual(hard.calls, [{ cap: hardCapRate(1, 32) }]);
+    pump(hard.w, rt, a, 6, 1); // the accepted rate shows on the next record
+    assert.match(boxHolder(hard.w, 'hog').rateAction, /^capped at 3 cores$/);
+    a.release();
+  } finally { hard.w.done(); }
+  const refused = rateWorld({}, { ok: false, reason: 'error 50' });
+  try {
+    const rt = fakeProcs();
+    const a = await refused.w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(refused.w, rt, a, 6, 5);
+    await settle();
+    assert.equal(refused.calls.length, 1, 'asked once, not every tick');
+    assert.ok(refused.w.lines.some((l) => /rate request .* refused \(error 50\); the lease runs on/.test(l)));
+    assert.equal(boxHolder(refused.w, 'hog').rateAction, 'flagged only');
+    a.release();
+  } finally { refused.w.done(); }
+});
+
+test('rate control off Windows (no helper): nothing is sent, the lease is flagged and the alert opens and closes', async () => {
+  const w = world({ cores: 32, budget: 16 });
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 6, 4);
+    assert.equal(boxHolder(w, 'hog').rateAction, 'flagged only');
+    const open = resourceStatus({ ...w.opts }).alerts.filter((x) => x.kind === 'lease-over-declared');
+    assert.equal(open.length, 1);
+    assert.match(open[0].summary, /\[hog\] uses 6 cores, declared 1: flagged only/);
+    pump(w, rt, a, 1, LIVE_DEFAULTS.winN + 2);
+    w.t += 61_000; // the alert check runs at most once a minute
+    assert.equal(resourceStatus({ ...w.opts }).alerts.filter((x) => x.kind === 'lease-over-declared').length, 0, 'back under: closed');
+    a.release();
   } finally { w.done(); }
 });
 

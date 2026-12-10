@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn as spawnChild } from 'node:child_process';
 import {
-  AC_PROC_SOURCE, parseRows, toProcessTable, ensureHelper, helperPath, resetHelperState, sharedSnapshot, startHelper, snapOnce, sourceHash, jobPidsOnce,
+  AC_PROC_SOURCE, parseRows, toProcessTable, ensureHelper, helperPath, resetHelperState, sharedSnapshot, startHelper, snapOnce, sourceHash, jobPidsOnce, makeJobMeter,
 } from '../scripts/lib/win-proc.mjs';
 import { parseWinJson } from '../scripts/lib/reaper.mjs';
 import { processTable, listeningPorts, nativeSamplerOn } from '../scripts/lib/resource-rules.mjs';
@@ -276,7 +276,10 @@ test('the helper source has the read-only jobpids verb: OpenJobObjectW with quer
   assert.match(AC_PROC_SOURCE, /JOB_OBJECT_QUERY = 0x0004/);
   assert.match(AC_PROC_SOURCE, /a\[0\] == "jobpids" && a\.Length == 2/);
   assert.match(AC_PROC_SOURCE, /OpenJobObjectW\(JOB_OBJECT_QUERY, false, name\)[\s\S]*?finally \{ CloseHandle\(h\); \}/);
-  assert.doesNotMatch(AC_PROC_SOURCE, /JOB_OBJECT_TERMINATE|TerminateJobObject|SetInformationJobObject/, 'no write access to a job');
+  assert.doesNotMatch(AC_PROC_SOURCE, /JOB_OBJECT_TERMINATE|TerminateJobObject/, 'no terminate access to a job');
+  const pidsPath = /static string JobPidsByName[\s\S]*?\n    \}/.exec(AC_PROC_SOURCE)?.[0] ?? '';
+  assert.ok(pidsPath.length > 0, 'found the by-name read path');
+  assert.doesNotMatch(pidsPath, /SetInformationJobObject|JobRate/, 'the read-only jobpids path never writes to a job');
   assert.match(AC_PROC_SOURCE, /Handle\(string\.Join\(" ", args\)\)/, 'the one-shot path passes the verb argument');
   assert.doesNotMatch(AC_PROC_SOURCE, /\?\.|\$"/, 'C# 5: no ?. and no interpolated strings');
 });
@@ -353,4 +356,55 @@ test('live: a second helper lists the members of a job another helper made (Wind
     assert.equal(missing.ok, false);
     assert.match(missing.reason, /OpenJobObject/);
   } finally { kid.kill(); owner.close(); resetHelperState(); }
+});
+
+// ---------------------------------------------------------------- jobrate (ADR 0015): the meter's setRate
+
+const rateHelper = (replies) => {
+  const sent = []; let i = 0;
+  return {
+    sent,
+    jobCreate: async () => ({ ok: true, q: { cpuMs: 0, pids: [] } }),
+    jobQuery: async () => ({ ok: true, cpuMs: 0, pids: [] }),
+    jobRate: async (mode, value) => { sent.push(`${mode} ${value}`); return replies[Math.min(i++, replies.length - 1)]; },
+  };
+};
+
+test('the helper source has the jobrate verb', () => {
+  assert.match(AC_PROC_SOURCE, /a\[0\] == "jobrate" && a\.Length == 3/);
+  assert.match(AC_PROC_SOURCE, /static string JobRate\(string mode, int value\)/);
+});
+
+test('setRate: one request per change and none when the mode is already in place', async () => {
+  const h = rateHelper([{ ok: true }]);
+  const m = makeJobMeter(h, { name: 'Local\\ac-lease-r', selfMs: () => 0 });
+  await m.start();
+  assert.deepEqual(await m.setRate({ weight: 1 }), { ok: true, changed: true, reason: null });
+  assert.deepEqual(m.rate, { weight: 1 });
+  assert.equal((await m.setRate({ weight: 1 })).changed, false, 'same mode: nothing sent');
+  await m.setRate({ weight: 1 });
+  assert.deepEqual(h.sent, ['weight 1']);
+  assert.equal((await m.setRate(null)).changed, true);
+  assert.equal((await m.setRate(null)).changed, false);
+  assert.equal((await m.setRate({ cap: 3125 })).changed, true);
+  assert.deepEqual(h.sent, ['weight 1', 'off 0', 'cap 3125']);
+});
+
+test('setRate: a refused or unanswered request is a value with its reason, keeps the old rate, and is retried on the next call', async () => {
+  const h = rateHelper([{ ok: false, reason: 'SetInformationJobObject (cpu rate): error 50' }, null, { ok: true }]);
+  const m = makeJobMeter(h, { name: 'Local\\ac-lease-r', selfMs: () => 0 });
+  await m.start();
+  const refused = await m.setRate({ weight: 1 });
+  assert.equal(refused.ok, false);
+  assert.match(refused.reason, /error 50/);
+  assert.equal(m.rate, null, 'the job keeps its old rate');
+  assert.equal(m.on, true, 'the lease keeps being measured');
+  assert.match((await m.setRate({ weight: 1 })).reason, /did not answer/);
+  assert.equal((await m.setRate({ weight: 1 })).ok, true);
+  assert.equal(h.sent.length, 3);
+  // an older cached helper without jobrate, and a meter that never started, fail soft
+  const old = makeJobMeter({ jobCreate: async () => ({ ok: true, q: { cpuMs: 0 } }), jobQuery: async () => null }, { name: 'Local\\ac-lease-o', selfMs: () => 0 });
+  await old.start();
+  assert.equal((await old.setRate({ weight: 1 })).ok, false);
+  assert.equal((await makeJobMeter(null, { name: 'x' }).setRate({ weight: 1 })).ok, false);
 });
