@@ -70,7 +70,8 @@ A standing rule carries a rule to every project, so a repo never restates it.
 
 ## Checks
 
-Rules 2, 8 and relative links: from the repo root (Git Bash or CI), run
+Rules 2, 8, 14 and relative links: from the repo root (Git Bash or CI), run
 `npx --yes -p markdownlint-cli2@0.24.2 -p markdownlint-rule-relative-links@5.1.4 -p markdownlint-rule-search-replace@1.2.0 markdownlint-cli2`.
+Rule 14 is the `size-caps.cjs` rule in this folder; a repo sets its own caps in the config (see [markdownlint.jsonc](markdownlint.jsonc)).
 Rule 12 is checked by the repo's own changelog style check if it has one; otherwise a reviewer reads for it.
 To adopt it in a repo, see [adopting.md](adopting.md).

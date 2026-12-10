@@ -3,7 +3,7 @@
 **Status:** Accepted (2026-12-07)
 **Date:** 2026-12-07
 **Owner:** agent-companion plugin (`plugins/agent-companion/`)
-**Code:** `plugins/agent-companion/skills/docs-standard/` (`SKILL.md`, `markdownlint.jsonc`), `.markdownlint-cli2.jsonc`, `.github/workflows/docs-check.yml`.
+**Code:** `plugins/agent-companion/skills/docs-standard/` (`SKILL.md`, `markdownlint.jsonc`, `size-caps.cjs`), `.markdownlint-cli2.jsonc`, `.github/workflows/docs-check.yml`.
 
 ## Decision
 
@@ -27,12 +27,16 @@ The standard was trialled on a second repo on 2026-12-08, and the adoption guida
 ## Staged clean-up
 
 1. Stage 1 (this change): everything outside `plugins/agent-companion/`, plus the new skill folder, passes the check.
-2. Stage 2 (after the 0.36.0 release merges, 2026-12-07 plan): lint `plugins/agent-companion/**`, fix it, register the skill in the feature ledger and add a changelog line.
+2. Stage 2, done 2026-12-10: the plugin is linted. Two paths are excluded in `.markdownlint-cli2.jsonc`: `plugins/agent-companion/LICENSE.md`, because it is the licence's legal text and is not restyled, and `plugins/agent-companion/tests/fixtures/**`, because those files are deliberate test inputs. Registering the skill in the feature ledger and the changelog line stay with the release that ships it.
 3. Stage 3: each other repo adopts the config the next time a change touches its docs.
 
 ## Em dashes (2026-12-08)
 
 The owner's direction on 2026-12-08: "anything that points to generated text should be scrubbed. All documents should read like I have written them." Rule 2 now says so, and the check flags the em dash (U+2014) in prose through `markdownlint-rule-search-replace`, skipping code. A changelog heading format that a repo's own changelog check fixes is exempt. Repo docs outside the plugin are scrubbed on the same PR; the plugin's own docs follow in stage 2.
+
+## Size-cap check (2026-12-10)
+
+Rule 14 is now checked by `size-caps.cjs`, a local markdownlint custom rule in the skill folder. It flags a SKILL.md over 500 lines and a CLAUDE.md over 200, matched on the file name, and a repo sets its own caps in the rule's config. It runs in the same command as the other checks, so it adds no script, dependency or runtime. The base config is now version 3.
 
 ## Benefit measure
 
