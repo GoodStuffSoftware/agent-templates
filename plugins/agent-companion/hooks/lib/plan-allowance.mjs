@@ -16,7 +16,7 @@
 // are found through the parentAgentId in the agent-<id>.meta.json files that sit next to the transcripts.
 
 import {
-  readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, rmSync, openSync, readSync, closeSync, fstatSync, existsSync, renameSync,
+  readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, openSync, readSync, closeSync, fstatSync, existsSync, renameSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,9 +26,9 @@ import { readBrief } from './step-budget.mjs';
 import { usageOf, safe } from './runaway.mjs';
 import { claimOnce } from './subagent-context.mjs';
 import { currentAccount } from './account.mjs';
+import { dropIfExpired, freshExists, readFreshText, sweepDir } from './state-ttl.mjs';
 import { latestSample } from './plan-meter.mjs';
 
-const STATE_TTL_MS = 7 * 86400000;
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 export const NOTE_MAX_CHARS = 330; // "about 300": the text plus a typical plugin path and an agent id
 
@@ -241,13 +241,9 @@ function pluginRoot() {
 const allowDir = () => join(stateRootPath(), 'state', 'allowance'); // paths only: a read (scripts/allowance.mjs) never creates the state root; the writer makes the dir
 export const allowanceFile = (agentId) => join(allowDir(), `${safe(agentId)}.json`);
 
-function pruneAllowanceState(now = Date.now()) {
-  let names = [];
-  try { names = readdirSync(allowDir()); } catch { return; }
-  for (const n of names) {
-    const f = join(allowDir(), n);
-    try { if (now - statSync(f).mtimeMs > STATE_TTL_MS) rmSync(f, { force: true }); } catch { /* best effort */ }
-  }
+// The TTL sweep of state/allowance. No hook calls it (0.36.12): the detached child (hooks/lib/subagent-context-prune-run.mjs) runs it, at most hourly.
+export function pruneAllowanceState(now = Date.now()) {
+  sweepDir(allowDir(), { now });
 }
 
 // The hook side. On a helper's FIRST tool call: read its brief; write its record (always, so the brief is read once);
@@ -256,7 +252,8 @@ export function allowanceNote(p, { transcript, sig = null, noticePct = 80 } = {}
   try {
     if (!p || !p.agent_id || !transcript) return null;
     const file = allowanceFile(p.agent_id);
-    if (existsSync(file)) return null;
+    if (freshExists(file)) return null; // one stat, as before; a record past the TTL counts as absent (the hourly sweep is not on this path)
+    dropIfExpired(file); // an expired record is removed so the exclusive create below can write the new one
     const brief = readBrief(transcript);
     if (!brief) return null; // brief unreadable: try again on the next call
     const pct = briefAllowancePct(brief);
@@ -268,7 +265,6 @@ export function allowanceNote(p, { transcript, sig = null, noticePct = 80 } = {}
         at: new Date().toISOString(),
       }), { flag: 'wx' });
     } catch { return null; } // another call of this agent won the claim
-    pruneAllowanceState();
     if (!pct) return null;
     return allowanceNoteText({ pct, alias: rung.alias, effort: rung.effort, assumed: rung.assumed, root: pluginRoot(), agentId: p.agent_id, noticePct });
   } catch {
@@ -408,11 +404,11 @@ function meterAgent(p, { noticePct, final }) {
     if (!(noticePct > 0) || !p || !p.agent_id) return null;
     const id = p.agent_id;
     let rec;
-    try { rec = JSON.parse(readFileSync(allowanceFile(id), 'utf8')); } catch { return null; } // no record: no allowance, or the first call
+    try { rec = JSON.parse(readFreshText(allowanceFile(id))); } catch { return null; } // no record: no allowance, or the first call
     if (!rec || typeof rec.pct !== 'number' || !(rec.pct > 0) || typeof rec.transcript !== 'string') return null;
     const marks = noticePct >= 100 ? [100] : [noticePct, 100];
     let st = null;
-    try { st = JSON.parse(readFileSync(meterFile(id), 'utf8')); } catch { /* first look */ }
+    try { st = JSON.parse(readFreshText(meterFile(id))); } catch { /* first look */ }
     if (!st || st.v !== 1 || !st.own) st = { v: 1, own: freshMeter(), kids: {}, skip: [], dirMtime: 0, fired: [] };
     // Both notices gone: keep reading (final_pct is where the worker ended), but not on every call.
     if (!final && marks.every((m) => st.fired.includes(m)) && Date.now() - (st.at || 0) < ALL_FIRED_GAP_MS) return null;
@@ -522,7 +518,7 @@ const idOk = (s) => /^[A-Za-z0-9_-]+$/.test(String(s || ''));
 export function findAgentTranscript(agentId, claudeDirPath) {
   if (!idOk(agentId)) return null;
   try {
-    const rec = JSON.parse(readFileSync(allowanceFile(agentId), 'utf8'));
+    const rec = JSON.parse(readFreshText(allowanceFile(agentId)));
     if (rec && rec.agent_id === agentId && typeof rec.transcript === 'string' && existsSync(rec.transcript)) return { transcript: rec.transcript, record: rec };
   } catch { /* no record: scan */ }
   const root = join(claudeDirPath, 'projects');

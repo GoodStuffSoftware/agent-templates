@@ -44,12 +44,13 @@
 
 import {
   openSync, fstatSync, readSync, closeSync, mkdirSync, writeFileSync, appendFileSync, readFileSync,
-  readdirSync, statSync, rmSync, renameSync, utimesSync,
+  statSync, renameSync, utimesSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { canonicalTaskType, stateDir } from './context.mjs';
+import { canonicalTaskType, stateDir, stateRootPath } from './context.mjs';
+import { sweepDir } from './state-ttl.mjs';
 import { BRIEF_ROLES, briefDeclarations, briefMarksPlanLeg, declarationValue } from './brief-directives.mjs';
 import { safe } from './runaway.mjs';
 import { legsOf } from './legs.mjs';
@@ -58,7 +59,6 @@ export const CONTEXT_DEFAULT_TOKENS = 110000;
 export const CTX_TAIL_BYTES = 1024 * 1024;
 export const CTX_TAIL_WIDE_BYTES = 8 * 1024 * 1024;
 export const BOUNDARY_FRESH_TURNS = 3;
-const STATE_TTL_MS = 7 * 86400000;
 const PRUNE_EVERY_MS = 3600000;
 const PRUNE_RETRY_MS = 300000; // after a failed child start: the next try is 5 minutes out, not an hour and not on every call
 
@@ -196,24 +196,21 @@ export function readEvents(agentId) {
 // At most once an hour: with a large state directory the stat of every file cost seconds, and nothing is
 // past the TTL for days. The stamp file's mtime is the throttle (same shape as advisory-prune.stamp).
 // Returns false when skipped, true when it ran.
-const pruneGate = () => join(stateDir(), 'subagent-context-prune.stamp');
+// 0.36.12: a plain path (no stateDir(), which stats the state root and its README), so the gate check on the hook path is one stat.
+const statePath = (...parts) => join(stateRootPath(), 'state', ...parts);
+const pruneGate = () => statePath('subagent-context-prune.stamp');
 // The throttle: true when this caller owns the prune now, and the stamp is written (before any file is touched).
+// A stamp that cannot be written (read-only or full state directory) means nothing is claimed: with no stamp the gate would never close,
+// and the hook would start a child on every subagent call. There is nothing to sweep in a directory nothing can be written to.
 function claimPrune(now) {
   const gate = pruneGate();
   try { if (now - statSync(gate).mtimeMs < PRUNE_EVERY_MS) return false; } catch { /* first run */ }
-  try { mkdirSync(stateDir(), { recursive: true }); writeFileSync(gate, String(now)); } catch { /* best effort */ }
+  try { mkdirSync(stateDir(), { recursive: true }); writeFileSync(gate, String(now)); } catch { return false; }
   return true;
 }
 // The sweep itself, no throttle: every claim and event file past the TTL.
 export function pruneContextFiles(now = Date.now()) {
-  for (const dir of [claimDir(), eventsDir()]) {
-    let names = [];
-    try { names = readdirSync(dir); } catch { continue; }
-    for (const n of names) {
-      const f = join(dir, n);
-      try { if (now - statSync(f).mtimeMs > STATE_TTL_MS) rmSync(f, { recursive: true, force: true }); } catch { /* best effort */ }
-    }
-  }
+  for (const dir of [statePath('subagent-context-claims'), statePath('subagent-context')]) sweepDir(dir, { now, recursive: true });
 }
 export function pruneContextState(now = Date.now()) {
   if (!claimPrune(now)) return false;
@@ -225,6 +222,8 @@ export function pruneContextState(now = Date.now()) {
 // sweep runs in a detached child (no window, no pipe to the dispatcher), so the handler goes straight on to its verdict. Returns false
 // when the stamp is fresh, true when a child was started. If the child cannot be started (a throw, or an 'error' event) the stamp is
 // back-dated so the next try is 5 minutes out: a permanent spawn failure costs one attempt per 5 minutes, not one per subagent call.
+// 0.36.12: the hook calls this on every subagent call (a fresh stamp costs one stat), and the child now sweeps the long-run, allowance and
+// step-budget state too (hooks/lib/subagent-context-prune-run.mjs), which no longer have a sweep of their own on the hook path.
 const PRUNE_SCRIPT = fileURLToPath(new URL('./subagent-context-prune-run.mjs', import.meta.url));
 function backOffPrune(now) {
   try {

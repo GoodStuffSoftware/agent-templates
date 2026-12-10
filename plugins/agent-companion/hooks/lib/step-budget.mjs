@@ -44,9 +44,10 @@
 // helper can still hand over what it has. It is a deny, not continue:false,
 // whose scope inside a subagent is unconfirmed.
 
-import { openSync, fstatSync, readSync, closeSync, mkdirSync, appendFileSync, statSync, writeFileSync, existsSync, readdirSync, rmSync } from 'node:fs';
+import { openSync, fstatSync, readSync, closeSync, mkdirSync, appendFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, basename } from 'node:path';
-import { opt, stateDir } from './context.mjs';
+import { opt, stateDir, stateRootPath } from './context.mjs';
+import { dropIfExpired, freshSize, freshExists, sweepDir } from './state-ttl.mjs';
 import { claimOnce, BOUNDARY_FRESH_TURNS } from './subagent-context.mjs';
 import { briefDeclarations, declarationValue, splitBudget, briefAllowancePct, BUDGET_STEPS_SRC } from './brief-directives.mjs';
 import { safe } from './runaway.mjs';
@@ -62,9 +63,9 @@ export const BUDGET_MIN = 10;
 export const LOOKUP_TYPES = ['lookup', 'research', 'survey', 'explore', 'verify'];
 export const STOP_REASON = 'Step budget reached: write your report now and stop.';
 const BRIEF_HEAD_BYTES = [64 * 1024, 1024 * 1024];
-const STATE_TTL_MS = 7 * 86400000;
 
 function budgetDir() { return join(stateDir(), 'step-budget'); }
+function budgetDirPath() { return join(stateRootPath(), 'state', 'step-budget'); } // paths only: the sweep never creates anything
 
 // The first user message of the helper's transcript, as text ('' when unreadable).
 // Reads only the head of the file: the brief is the first record.
@@ -142,6 +143,7 @@ export function countCall(agentId) {
   try {
     mkdirSync(budgetDir(), { recursive: true });
     const f = join(budgetDir(), `${safe(agentId)}.cnt`);
+    dropIfExpired(f); // a counter past the TTL starts again at 1: the hourly sweep is not on this path
     appendFileSync(f, '.');
     return statSync(f).size;
   } catch {
@@ -169,9 +171,10 @@ function countCompaction(agentId, sig) {
     if (sig && sig.boundary && sig.turnsAfterBoundary <= BOUNDARY_FRESH_TURNS
       && claimOnce(`budget-compact-${agentId}-${sig.boundary.id}`)) {
       mkdirSync(budgetDir(), { recursive: true });
+      dropIfExpired(f);
       appendFileSync(f, '.');
     }
-    return existsSync(f) ? statSync(f).size : 0;
+    return freshSize(f);
   } catch {
     return 0;
   }
@@ -187,13 +190,9 @@ function markCompactionStop(agentId) {
   } catch { /* best effort */ }
 }
 
+// The TTL sweep of state/step-budget. No hook calls it (0.36.12): the detached child (hooks/lib/subagent-context-prune-run.mjs) runs it, at most hourly.
 export function pruneStepState(now = Date.now()) {
-  let names = [];
-  try { names = readdirSync(budgetDir()); } catch { return; }
-  for (const n of names) {
-    const f = join(budgetDir(), n);
-    try { if (now - statSync(f).mtimeMs > STATE_TTL_MS) rmSync(f, { force: true }); } catch { /* best effort */ }
-  }
+  sweepDir(budgetDirPath(), { now });
 }
 
 export const warnText = (n, m) => `[agent-companion] ${n} of ${m} steps used: finish, write your detail file, report what is left.`;
@@ -218,7 +217,6 @@ export function stepBudgetCheck(p, { transcript, sig = null }) {
   const caps = capsFor(info);
   const n = countCall(p.agent_id);
   if (n === null) return null;
-  if (n === 1) pruneStepState();
   const base = () => ({
     at: new Date().toISOString(), session_id: p.session_id, agent_id: p.agent_id, agent_type: p.agent_type,
     tool: p.tool_name, steps: n, type: info.type, caps: { warn: caps.warn, stop: caps.stop, kind: caps.kind },
@@ -235,7 +233,7 @@ export function stepBudgetCheck(p, { transcript, sig = null }) {
   // step_budget_deny on (opt-in): the old cap. A deny past the stop value and at the compaction stop; the warning at 80% of the stop.
   const compactionLimit = opt('step_budget_compaction_stop', COMPACTION_STOP_DEFAULT);
   if (compactionLimit > 0 && compactions >= compactionLimit) markCompactionStop(p.agent_id);
-  const compactionStop = compactionLimit > 0 && existsSync(stopMarker(p.agent_id)); // 0 = off, also for a marker left earlier
+  const compactionStop = compactionLimit > 0 && freshExists(stopMarker(p.agent_id)); // 0 = off, also for a marker left earlier
   const stepStop = caps.stop > 0 && n > caps.stop;
   if ((stepStop || compactionStop) && !isReportWrite(p.tool_name, p.tool_input)) {
     return { deny: STOP_REASON, row: { ...base(), kind: 'stop', why: stepStop ? 'steps' : 'compactions' } };

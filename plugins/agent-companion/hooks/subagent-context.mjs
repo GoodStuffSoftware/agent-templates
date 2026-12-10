@@ -149,7 +149,9 @@ if (IS_MAIN) try {
   if (kinds.includes('size')) { noteFirst(p.agent_id, sig.ctx); appendLog(HANDOFF_LOG, handoffRow(p, sig, 'soft', 'notice', sizeLine)); }
   if (repeatNote) appendLog(HANDOFF_LOG, handoffRow(p, sig, 'soft', 'repeat', sizeLine));
   if (warn) appendLog(HANDOFF_LOG, handoffRow(p, sig, 'warn', 'warn', warnAt));
-  if (kinds.length || nudge || repeatNote || warn) schedulePruneContextState(); // a detached child: the sweep must never sit on the verdict's path
+  // The hourly state sweep (subagent-context, long-run, allowance and step-budget files past their TTL), every call: with a fresh stamp this is one stat.
+  // A detached child does the work: a sweep must never sit on the verdict's path.
+  schedulePruneContextState();
 
   // The auto handoff record (0.31.67, lib/auto-handoff.mjs): written once, at the first hand-off notice; the notices below and the hard-stop
   // deny name it. Never throws; a failed write leaves the old notice wording.
