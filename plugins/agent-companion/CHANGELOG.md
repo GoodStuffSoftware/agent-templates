@@ -2,6 +2,13 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.15 — 2026-12-10
+
+- **Hook-timing history now covers over 5 hours at peak load.** The hook-timing log kept one 8 MiB file plus the live one, which at the peak rate of 350 rows a minute was about an hour, so the release watch could report a gap that was really lost rows. It now keeps five rotated files of 8 MiB (up to about 48 MiB on disk) and drops the oldest. The hook timing report and the release watch read all of them.
+- **No hook reads more than before.** Hooks only check the live file's size and append to it; the rotation cost is unchanged apart from a few renames when a file fills.
+
+**Decision note (why generations, not a bigger file).** A single 40 MiB cap would have meant no reader changes, but the file would hold up to 80 MiB, every existing rotation test would have needed a new size, and a reader would parse one huge file. Five 8 MiB generations keep the rotation size and rename semantics as they were, and two readers (the report and the release watch) now share one file list. The default is 5 generations: 350 rows a minute at peak, 2026-12-10, at about 373 bytes a row, over a 4-hour watch window plus margin is about 39 MB, and 5 x 8 MiB is 41.9 MB, enough right after a rotation, the worst case. Two processes rotating at the same moment can still lose one generation, as before.
+
 ## 0.36.14 — 2026-12-10
 
 - **Queued runs get their own temp folder, on by default.** Every command the resource queue runs under a lease now gets a private folder, `<temp>/ac-lease-<id>`, as `TEMP`, `TMP` and `TMPDIR`, removed when the lease ends, so leftover test sandboxes stop piling up in your temp folder. With nothing set, `TEMP` and `TMP` are redirected for every queued run. Set `lease_tmp_dir` to an absolute folder (an antivirus-excluded one keeps temp files from being scanned), or to `"off"` to leave `TEMP` alone. Status shows each lease's folder.

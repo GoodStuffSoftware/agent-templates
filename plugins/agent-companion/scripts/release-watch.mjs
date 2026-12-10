@@ -16,7 +16,7 @@
 import { readFileSync, readdirSync, statSync, openSync, readSync, closeSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { claudeDir, stateRootPath, opt } from '../hooks/lib/context.mjs';
+import { claudeDir, stateRootPath, opt, hookTimingFiles } from '../hooks/lib/context.mjs';
 import * as S from '../hooks/lib/release-watch-state.mjs';
 import { isDesignedDeny, isStructuredRefusal, hookFailureKind, normalizeSignature } from '../hooks/lib/designed-denies.mjs';
 import { unitsPerPercent } from '../hooks/lib/plan-allowance.mjs';
@@ -212,11 +212,11 @@ export function handlerFailureKind(r) {
   return m && m[1] !== '0' && m[1] !== '2' ? 'error' : null;
 }
 const HANDLER_FAIL_RE = /"outcome"\s*:\s*"(?:timeout|crash|exit:\d+)"/;
-// The failing handler rows of hook-timing.jsonl (rotated file first) as [{ r, kind }]; the files are scanned by line, only a matching line is parsed.
+// The failing handler rows of hook-timing.jsonl (rotated files first, oldest first) as [{ r, kind }]; the files are scanned by line, only a matching line is parsed.
 export function handlerFailureRows(telDir) {
   const out = [];
-  for (const f of ['hook-timing.1.jsonl', 'hook-timing.jsonl']) {
-    let text = ''; try { text = readFileSync(join(telDir, f), 'utf8'); } catch { continue; }
+  for (const f of hookTimingFiles(telDir)) {
+    let text = ''; try { text = readFileSync(f, 'utf8'); } catch { continue; }
     for (const l of text.split('\n')) {
       if (!l || !HANDLER_FAIL_RE.test(l)) continue;
       let r; try { r = JSON.parse(l); } catch { continue; }

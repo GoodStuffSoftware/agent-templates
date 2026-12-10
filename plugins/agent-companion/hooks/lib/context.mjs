@@ -3552,9 +3552,33 @@ export function passthrough() { process.exit(0); }
 // The listener's own work (the write) is not part of the measurement.
 export const HOOK_TIMING_FILE = 'hook-timing.jsonl';
 export const HOOK_TIMING_ROTATED = 'hook-timing.1.jsonl';
-// Growth bound: when the live file reaches this size it is renamed over the
-// rotated file, so at most two files, about twice this, are ever kept.
+// Growth bound and history length. When the live file reaches HOOK_TIMING_MAX_BYTES the rotated files shift up one place
+// (hook-timing.1.jsonl -> .2 ... the oldest, .5, is dropped) and the live file becomes .1. So up to 5 x 8 MiB of history
+// survives a rotation, plus the live file (at most about 48 MiB on disk).
+// Default's source: at peak the plugin wrote 350 rows a minute (measured 2026-12-10) at about 373 bytes a row, so 5 hours
+// (the 4-hour watch window plus margin) is about 39 MB; 5 files of 8 MiB (41.9 MB) cover it right after a rotation, the
+// worst case. Before 0.36.15 one 8 MiB file was kept: about 63 minutes at peak.
 export const HOOK_TIMING_MAX_BYTES = 8 * 1024 * 1024;
+export const HOOK_TIMING_GENERATIONS = 5;
+const hookTimingGen = (n) => (n === 0 ? HOOK_TIMING_FILE : `hook-timing.${n}.jsonl`);
+// Every hook-timing file in `dir`, oldest first, the live file last. Readers use this so they see all kept history.
+export function hookTimingFiles(dir) {
+  const out = [];
+  for (let n = HOOK_TIMING_GENERATIONS; n >= 0; n--) out.push(join(dir, hookTimingGen(n)));
+  return out;
+}
+// Rotate when the live file is full. Same rename semantics as before (renameSync over the target); a failure, a missing file or
+// a racing process that already rotated is swallowed. The size is read right before the shift.
+function rotateHookTiming(dir) {
+  const file = join(dir, HOOK_TIMING_FILE);
+  try {
+    if (statSync(file).size < HOOK_TIMING_MAX_BYTES) return;
+    for (let n = HOOK_TIMING_GENERATIONS - 1; n >= 1; n--) {
+      try { renameSync(join(dir, hookTimingGen(n)), join(dir, hookTimingGen(n + 1))); } catch { /* generation not there yet */ }
+    }
+    renameSync(file, join(dir, HOOK_TIMING_ROTATED));
+  } catch { /* no file yet, or a racing process already rotated it */ }
+}
 
 let hookTimingPayload = null;
 // readStdin() reports each non-empty hook input here; the first one wins.
@@ -3598,9 +3622,7 @@ function writeHookTiming(cpuMicros, startMs, wallMs, exitCode) {
   if (isFixtureSession(sid)) return; // verification and canary runs never reach the production stream
   const dir = telemetryDir();
   const file = join(dir, HOOK_TIMING_FILE);
-  try {
-    if (statSync(file).size >= HOOK_TIMING_MAX_BYTES) renameSync(file, join(dir, HOOK_TIMING_ROTATED));
-  } catch { /* no file yet, or a racing process already rotated it */ }
+  rotateHookTiming(dir);
   const t0 = Math.round(startMs);
   const row = {
     v: TELEMETRY_SCHEMA,
@@ -3636,9 +3658,7 @@ export function appendHookTimingRows(rows) {
   if (!live.length) return;
   const dir = telemetryDir();
   const file = join(dir, HOOK_TIMING_FILE);
-  try {
-    if (statSync(file).size >= HOOK_TIMING_MAX_BYTES) renameSync(file, join(dir, HOOK_TIMING_ROTATED));
-  } catch { /* no file yet, or a racing process already rotated it */ }
+  rotateHookTiming(dir);
   appendFileSync(file, live.map((r) => JSON.stringify({ v: TELEMETRY_SCHEMA, hook_version: pluginVersion(), ...r })).join('\n') + '\n');
 }
 
