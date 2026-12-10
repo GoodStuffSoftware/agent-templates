@@ -27,7 +27,7 @@ The standard was trialled on a second repo on 2026-12-08, and the adoption guida
 ## Staged clean-up
 
 1. Stage 1 (this change): everything outside `plugins/agent-companion/`, plus the new skill folder, passes the check.
-2. Stage 2, done 2026-12-10: the plugin is linted. Two paths are excluded in `.markdownlint-cli2.jsonc`: `plugins/agent-companion/LICENSE.md`, because it is the licence's legal text and is not restyled, and `plugins/agent-companion/tests/fixtures/**`, because those files are deliberate test inputs. Registering the skill in the feature ledger and the changelog line stay with the release that ships it.
+2. Stage 2, done 2026-12-10: the plugin is linted. Two paths are excluded in `.markdownlint-cli2.jsonc`: `plugins/agent-companion/LICENSE.md`, because it is the licence's legal text and is not restyled, and `plugins/agent-companion/tests/fixtures/**`, because those files are deliberate test inputs. Generated docs, such as `docs/ROUTING.md`, are fixed in their generator and regenerated. The em-dash exemption now also covers an unbracketed changelog version heading (`## 1.2.3` followed by an em dash and the date), which the plugin's release script parses. The feature-ledger entry and the changelog line shipped with 0.36.0.
 3. Stage 3: each other repo adopts the config the next time a change touches its docs.
 
 ## Em dashes (2026-12-08)
