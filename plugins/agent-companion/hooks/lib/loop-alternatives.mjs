@@ -58,7 +58,7 @@ export function loopDenyReason(kind, pluginRoot, { tool = 'Bash' } = {}) {
 export function timerDenyReason(pluginRoot) {
   return '[agent-companion] Refused: this command only waits for the clock (sleep, Start-Sleep, sleep infinity, tail -f /dev/null); it waits on nothing. ' +
     'Wait on the thing itself with ONE run_in_background command that ends when it ends: `tail --pid=<pid> -f /dev/null` (Linux) or `Wait-Process -Id <pid> -Timeout <s>` (PowerShell) for a process, ' +
-    'node "' + root(pluginRoot) + '/scripts/pr-wait.mjs" <pr|branch|sha> for a PR, `gh run watch <id>` for a run, or the command that does the work, with a timeout. ' +
+    'node "' + root(pluginRoot) + '/scripts/pr-wait.mjs" <pr|branch|sha> for a PR (or --run <id> for a run; never gh run watch, parallel watchers emptied the hourly GitHub limit), or the command that does the work, with a timeout. ' +
     'Or end the turn and wait for the notification.';
 }
 
