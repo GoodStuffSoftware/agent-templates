@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.36.10",
+  "version": "0.36.11",
   "license": "PolyForm-Small-Business-1.0.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
@@ -988,8 +988,8 @@
     "max_wrapped_command_chars": {
       "type": "number",
       "title": "Largest rewritten Bash command (characters)",
-      "description": "Default 30000; 0 = no cap. The largest Bash command the hooks will produce by rewriting. The output tail embeds the command twice plus about 2.3K of fixed text, and the resource gate adds about 150-250 characters; Windows Claude Code 2.1.334 cuts commands above about 32K and 2.1.335 and later may refuse them. Above this size the output tail and diff cap are skipped (the command runs as written) and the resource gate denies with the queue command in the text instead of rewriting. Telemetry: `skipped` rows with reason size-cap in telemetry/bash-tail.jsonl and `size-capped` rows in telemetry/resource-gate.jsonl. Default measured on one Windows machine, Claude Code 2.1.336: the largest gated command seen in 10,546 gate rows was 24,735 characters, so 30000 leaves it untouched and stays under the 32,767-character process limit.",
-      "default": 30000
+      "description": "Default 26000 (was 30000 before 0.36.11); 0 = no cap. The largest Bash command the hooks will send after every rewrite has run. The output tail embeds the command twice plus about 2.3K of fixed text, and the resource gate adds about 150-250 characters; Windows Claude Code 2.1.334 cuts commands above about 32K and 2.1.335 and later may refuse them. Above this size the output tail and diff cap are skipped (the command runs as written) and the resource gate denies with the queue command in the text instead of rewriting. Telemetry: `skipped` rows with reason size-cap in telemetry/bash-tail.jsonl and `size-capped` rows in telemetry/resource-gate.jsonl. Measured 2026-12-10 on Windows, Claude Code 2.1.336 and 2.1.341: a command bash received at 27,793 characters ran and one of about 28,793 was refused before it ran (the process limit is 32,767 and about 4.1K is overhead), so 26000 keeps a margin under the real limit of about 28.6K.",
+      "default": 26000
     },
     "cloud_test_hint_min": {
       "type": "number",
@@ -1006,7 +1006,7 @@
     "poll_guard_busy_loop": {
       "type": "string",
       "title": "Wait-loop guard (deny | warn | off)",
-      "description": "Default deny. A Bash or PowerShell loop (or a Monitor command) that waits and re-checks is refused, whatever it checks and however long it sleeps: while/until, PowerShell do/while, a counted for or foreach, a loop that contains a sleep, and a busy loop that re-checks with no pause. Each check starts a process outside the resource queue, and antivirus scans every start. The refusal names the one alternative that fits what the loop waits on: a background command with a timeout and its completion notice, pr-wait.mjs for CI, one Wait-Process with a timeout for a process, a file watcher with a timeout, or a subagent's task notice. deny: refuse; warn: only the note; off: nothing (the old value rewrite means deny). Left alone: a for loop over a list of work items, even with a pacing sleep, that does not break on a re-check; while read streams; compute loops with no wait and no outside read; a walk up the parent chain; and text inside quotes, heredocs and PowerShell here-strings (the program quoted for bash -c or pwsh -Command is still checked). The poll_guard option turns this off too.",
+      "description": "Default deny. A Bash or PowerShell loop (or a Monitor command) that waits and re-checks is refused, whatever it checks and however long it sleeps: while/until, PowerShell do/while, a counted for or foreach, a loop that contains a sleep, and a busy loop that re-checks with no pause. Each check starts a process outside the resource queue, and antivirus scans every start. The refusal names the one alternative that fits what the loop waits on: a background command with a timeout and its completion notice, pr-wait.mjs for CI, one Wait-Process with a timeout for a process, a file watcher with a timeout, or a subagent's task notice. deny: refuse; warn: only the note; off: nothing (the old value rewrite means deny). Left alone: a for loop over a list of work items, even with a pacing sleep, that does not break on a re-check; while read streams; compute loops with no wait and no outside read; a walk up the parent chain; and text inside quotes, heredocs and PowerShell here-strings (the program quoted for bash -c or pwsh -Command is still checked). It also refuses a follow that nothing ends (tail -f, Get-Content -Wait, logs -f), in the foreground or background; a follow that ends on its own is allowed. The poll_guard option turns this off too.",
       "default": "deny"
     },
     "shared_resources_line": {

@@ -14,7 +14,7 @@ import { PUSH_DELETE_MSG } from './push-delete-guard.mjs';
 import { PY_MSG } from './python-stdin.mjs';
 import { denyText } from './handoff-limit.mjs';
 import { workerWaitDenyText } from './poll-guard.mjs';
-import { loopDenyReason } from './loop-alternatives.mjs';
+import { loopDenyReason, followDenyReason } from './loop-alternatives.mjs';
 
 const HEAD = 40; // long enough that a crash message cannot share it, short enough to survive a wording change later in the text
 const head = (s) => String(s).slice(0, HEAD);
@@ -35,6 +35,7 @@ export const designedDenyPrefixes = () => cached || (cached = [
   head(workerWaitDenyText('')),                       // hooks/lib/poll-guard.mjs: a second sleep, poll or watch loop
   head(loopDenyReason('output', '')),                 // hooks/lib/loop-alternatives.mjs: a shell loop that re-checks a file, CI or a process
   head(loopDenyReason('output', '', { tool: 'Monitor' })), // the same for a Monitor loop
+  head(followDenyReason('')),                         // hooks/lib/loop-alternatives.mjs: tail -f or Get-Content -Wait with nothing that ends it
   /^\d+ calls refused: write the handoff now/,        // hooks/lib/handoff-limit.mjs streakPrefix
   // Guards that run outside this plugin (the operator's own PreToolUse hooks) have no constant here to import; their wording is listed literally.
   'DESTRUCTIVE GIT (backup rule',

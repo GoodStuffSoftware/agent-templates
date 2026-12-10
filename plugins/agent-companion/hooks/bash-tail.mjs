@@ -61,7 +61,8 @@ import { diffCapTarget, diffCapWrap } from './lib/diff-cap.mjs';
 import { worktreeRemoveDecision } from './lib/worktree-remove.mjs';
 import { nodeSwitchRewrite } from './lib/node-switch.mjs';
 import { busyLoopMode, waitLoopDeny } from './lib/busy-loop.mjs';
-import { loopDenyReason } from './lib/loop-alternatives.mjs';
+import { loopDenyReason, followDenyReason } from './lib/loop-alternatives.mjs';
+import { followWaitDeny } from './lib/follow-wait.mjs';
 import { waitCapRewrite, WAIT_REWRITE_NOTE } from './lib/wait-cap.mjs';
 import { tailWaitApplies, tailRewritesWait, tailStampKey, windowMinutesOpt, permissionHit } from './lib/worker-wait-rewrite.mjs';
 import { readStamp, writeStamp } from './lib/subagent-context.mjs';
@@ -183,6 +184,9 @@ let input = null;
 let gateCommand = null; // the command after step 1, when the gate rewrote it
 let origCommand = null; // the caller's command, when step 0 rewrote it (steps 1 and 2 then see the rewritten text)
 let bgRewrite = false; // step 0a made the call a background command (the worker one-wait rewrite)
+let callerCommand = null; // the command exactly as the caller wrote it (the fallback of the final size guard)
+let hookPayload = {};
+let finalCap = 0; // option max_wrapped_command_chars, applied to the final command in finish()
 let gateText = null; // additionalContext from step 1 (hint mode, rewrite note)
 let busyNote = null; // the busy-loop note (step 0a-busy): step 1 sets gateText afresh, and this note must survive it
 
@@ -190,7 +194,16 @@ let busyNote = null; // the busy-loop note (step 0a-busy): step 1 sets gateText 
 // rewrite and note if there were any, otherwise nothing at all.
 function finish(command, extra = {}) {
   const out = { hookEventName: 'PreToolUse' };
-  const cmd = command ?? gateCommand ?? (origCommand ? input.command : null);
+  let cmd = command ?? gateCommand ?? (origCommand ? input.command : null);
+  // Final size guard: the cap applies to what is actually sent, after every rewriter has run, so chained rewrites cannot
+  // stack past it. Over the cap the call runs as the caller wrote it. A caller command that was already over the cap is left to the
+  // rewriters, as on 0.36.10 (the step 0 safety rewrite of `git worktree remove` must still apply).
+  if (cmd && finalCap && cmd.length > finalCap && callerCommand !== null && callerCommand.length <= finalCap && cmd !== callerCommand) {
+    row(hookPayload, { event: 'skipped', reason: 'size-cap', step: 'final', wrapped_chars: cmd.length });
+    cmd = callerCommand;
+    input = { ...input, command: callerCommand };
+    origCommand = null;
+  }
   if (cmd && input && cmd !== (origCommand ?? input.command)) out.updatedInput = { ...input, command: cmd };
   if (bgRewrite) out.updatedInput = { ...input, command: cmd ?? input.command, run_in_background: true };
   if (gateText) out.additionalContext = gateText;
@@ -213,6 +226,8 @@ if (IS_MAIN) try {
   // Bash commands). 0 = no cap. Option max_wrapped_command_chars.
   const capNum = Number(opt('max_wrapped_command_chars', WRAP_MAX_CHARS_DEFAULT));
   const capChars = Number.isFinite(capNum) && capNum > 0 ? capNum : 0;
+  finalCap = capChars;
+  callerCommand = input.command; hookPayload = p;
   let sizeCapped = 0; // the wrapped length when the gate's rewrite was refused for size
 
   // ---- step 0: worktree remove over junctions (scripts/worktree-remove-safe.mjs) ---------
@@ -280,7 +295,7 @@ if (IS_MAIN) try {
     }
   } catch { /* fails open: poll-guard's refusal applies instead */ }
 
-  // ---- step 0a-busy: wait-loop guard (hooks/lib/busy-loop.mjs) -------------------------------
+  // ---- step 0a-busy: wait-loop guard (hooks/lib/busy-loop.mjs, hooks/lib/follow-wait.mjs) -------------------------------
   // 0.36.6: a shell loop that waits and re-checks is DENIED, whatever it checks and at any sleep length (while/until, PowerShell
   // do/while, a counted for or foreach, a loop that sleeps, a busy loop that re-checks), with the one alternative that fits what it waits on
   // (hooks/lib/loop-alternatives.mjs). Nothing is rewritten: the 0.36.4 pause insertion is gone. The deny is logged in the existing
@@ -289,18 +304,23 @@ if (IS_MAIN) try {
   // poll_guard_busy_loop = deny | warn (a note only) | off (default deny).
   try {
     const bmode = busyLoopMode(optNoHoldout('poll_guard_busy_loop', 'deny'));
-    if (bmode !== 'off' && optNoHoldout('poll_guard', true) && !isReviewerSession() && /\b(?:while|until|do|for|foreach)\b|\.\.\s*\d*\s*\|/i.test(input.command)) {
-      const wd = waitLoopDeny(input.command, isPs ? 'powershell' : 'bash');
+    if (bmode !== 'off' && optNoHoldout('poll_guard', true) && !isReviewerSession()) {
+      let wd = /\b(?:while|until|do|for|foreach)\b|\.\.\s*\d*\s*\|/i.test(input.command) ? waitLoopDeny(input.command, isPs ? 'powershell' : 'bash') : null;
+      // 0.36.11: a follow that nothing ends (tail -f, Get-Content -Wait, docker logs -f) is a watcher too (hooks/lib/follow-wait.mjs).
+      // One that ends on its own passes (background: the sanctioned single wait; foreground: the worker one-wait notice in step 0a).
+      if (!wd) wd = followWaitDeny(input.command, isPs ? 'powershell' : 'bash');
       if (wd) {
-        const reason = loopDenyReason(wd.kind, process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url)), { tool: p.tool_name });
+        const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url));
+        const detail = wd.kind === 'follow' ? `${wd.count} unbounded follow(s)` : `${wd.count} wait loop(s), ${wd.kind}`;
+        const reason = wd.kind === 'follow' ? followDenyReason(pluginRoot, { tool: p.tool_name }) : loopDenyReason(wd.kind, pluginRoot, { tool: p.tool_name });
         if (bmode === 'warn') {
           gateRow(p, { event: 'busy-loop-warned', tool: p.tool_name, command_chars: input.command.length, count: wd.count, kind: 'loop-' + wd.kind });
-          recordDenial('busy-loop', p, `${wd.count} wait loop(s), ${wd.kind}`, 'warn');
+          recordDenial('busy-loop', p, detail, 'warn');
           gateText = [gateText, reason].filter(Boolean).join('\n\n');
           busyNote = reason;
         } else {
           gateRow(p, { event: 'busy-loop-denied', tool: p.tool_name, command_chars: input.command.length, count: wd.count, kind: 'loop-' + wd.kind });
-          recordDenial('busy-loop', p, `${wd.count} wait loop(s), ${wd.kind}`);
+          recordDenial('busy-loop', p, detail);
           writeAndExit(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }));
         }
       }
