@@ -36,8 +36,8 @@ through unchanged.
 | *(nothing)* | print this table | none |
 
 Invoke the plugin skill with the Skill tool when it is loaded in this session.
-If it is not, an older plugin version, or a session that started before an
-update, use the Direct fallback, resolving the root first:
+If it is not (an older plugin version, or a session that started before an
+update), use the Direct fallback, resolving the root first:
 
 ```bash
 AC="$(ls -d "$HOME"/.claude/plugins/marketplaces/*/plugins/agent-companion 2>/dev/null | head -1)"

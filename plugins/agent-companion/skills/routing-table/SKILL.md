@@ -28,7 +28,7 @@ For machine-readable output of the shipped table, run it with `--json` in place 
 `docs/ROUTING.md`; the `routing-doc` audit check fails if it drifts from the
 config, and `--fix` regenerates it. That default output is the SHIPPED table
 only. Add `--profile` to render it as this machine resolves it, with any row
-from the operator's routing profile marked, use that when showing the table
+from the operator's routing profile marked. Use that when showing the table
 to the operator (`/ac routing` with no arguments).
 
 ## Your routing profile (`/ac routing set|unset|show|why|rollback`)

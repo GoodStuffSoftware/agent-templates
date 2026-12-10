@@ -8,7 +8,7 @@ description: Judge whether the running (or about-to-spawn) agent is provisioned 
 `recommend` is the question *before* the spawn: what should this run on?
 This is the question *during*: is what is running right for what the task
 turned out to be? Same table, read the other way. The difference between the
-two answers is where money and mistakes come from, a task briefed at weight 2
+two answers is where money and mistakes come from: a task briefed at weight 2
 that became a weight-4 debug, or a Fable session spending the afternoon on
 renames.
 
@@ -35,7 +35,7 @@ $AC = (Get-ChildItem "$env:USERPROFILE/.claude/plugins/marketplaces/*/plugins/ag
   the wrong effort is still OVER or UNDER. A spawn with no effort set runs at
   the lead's effort (a ladder agent `ac-<model>-<effort>` fixes it); without
   `--effort` the script can only check the model and says `no effort given`.
-- **the task as it turned out**, not as it was briefed, a task type from
+- **the task as it turned out**, not as it was briefed: a task type from
   `recommend.mjs --list`, or weight / kind / consequence. That gap is the
   whole point of asking.
 
@@ -86,7 +86,7 @@ The spawn guard applies the same table to every brief that declares `WEIGHT:`
   restate the weight or consequence honestly. A warrant that contradicts its
   own weight is the over-provisioning the guard exists to stop.
 - **A review (`TYPE: code-review`)** is sized to the writer it gates, named on
-  a `WRITER:` line, `WRITER: opus/xhigh` (or `opus xhigh`), or
+  a `WRITER:` line: `WRITER: opus/xhigh` (or `opus xhigh`), or
   `WRITER: <agent-name>` read from that agent's definition. The reviewer is
   judged against its parity route, the writer's pair after the floors (below,
   above, or on an inherited effort that cannot be verified), in notes only,

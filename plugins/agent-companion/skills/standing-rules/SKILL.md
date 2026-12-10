@@ -72,7 +72,7 @@ and state which direction the migration runs.'` does.
 
 Scope it as narrowly as it will go. `user-prompt` with a real `when` costs
 nothing on the turns it does not match. `always` is paid on every single turn of
-every session, the CLI warns when you add one, and only one rule ships with
+every session. The CLI warns when you add one, and only one rule ships with
 that scope (see `delegate-reminder` below, which is gated).
 
 Match on the words you actually use, not the words you would use in
@@ -83,15 +83,15 @@ documentation. `--when 'deploy|ship it|push to prod'` beats `--when
 
 | id | scope | fires when |
 |---|---|---|
-| `copyable-prompt` | `user-prompt` | you ask for a prompt, requires the answer to contain the whole prompt in one fenced block, with commentary kept outside the fence |
-| `knowledge-check-howto` | `user-prompt` | you ask how to set something up or for steps (narrow pattern), while `knowledge_check` is on, the lead reads the current official docs first and says the date it checked |
+| `copyable-prompt` | `user-prompt` | you ask for a prompt (it requires the answer to contain the whole prompt in one fenced block, with commentary kept outside the fence) |
+| `knowledge-check-howto` | `user-prompt` | you ask how to set something up or for steps (narrow pattern), while `knowledge_check` is on: the lead reads the current official docs first and says the date it checked |
 | `lead-brevity` | `session-start` | every session, while brevity is globally on: report at outcome level, blockers in full, detail to files |
-| `delegate-first` | `session-start` | every session, the orchestrator rules, restated where they are read |
-| `delegate-reminder` | `always` | **only once this session has actually drifted**, see below |
+| `delegate-first` | `session-start` | every session: the orchestrator rules, restated where they are read |
+| `delegate-reminder` | `always` | **only once this session has actually drifted** (see below) |
 | `agent-brevity` | `spawn` | disabled; it exists so `list` shows you the spawn scope is available |
-| `poll-guard-doctrine` | `session-start` | every session, one completion wait, never per-item wakes (cache-advisor guard b, `hooks/poll-guard.mjs`) |
+| `poll-guard-doctrine` | `session-start` | every session: one completion wait, never per-item wakes (cache-advisor guard b, `hooks/poll-guard.mjs`) |
 | `event-turn-quiet` | `event-turn` | on every event turn, on by default: the agent updates its task list instead of writing a report, writes at most one line and only for something new, and keeps working. The first firing in a session injects the full text, later ones a short reminder (`thenLater`). Disable with `disable event-turn-quiet` |
-| `pr-wait-hint` | `session-start` | every session, while the `pr_wait` option is on, one line pointing at `scripts/pr-wait.mjs` (README "PR and CI wait"); `standing_rules: false` removes it too |
+| `pr-wait-hint` | `session-start` | every session, while the `pr_wait` option is on: one line pointing at `scripts/pr-wait.mjs` (README "PR and CI wait"); `standing_rules: false` removes it too |
 | `cloud-test-lead` | `session-start` | the lead, only while the gate `cloud-test-runners` is open (the private registry `config/cloud-test-runners.json` lists a trigger for the repo of the session cwd, read from the git config origin, a worktree counting as its main repo; a missing, empty or corrupt file, or a cwd outside a checkout, closes it at session start; the handling record opens on a turn carrying a worker's CLOUD-TEST line): how to handle a worker's `CLOUD-TEST: <branch> <sha40> [suite]` line, in two short lines |
 | `cloud-test-worker` | `spawn` | the same per-repo gate (the spawner cwd decides; from a cwd outside every registered repo the brief decides: it must name a registered repo by owner/repo slug or a path segment equal to the repo name; a repo with no runner never fires), and a brief that runs tests (`npm test`, `npm run test`, vitest, jest, pytest, e2e, "test suite", "run the tests", a full or regression test): when the repo has a cloud runner and the worker needs a full regression test, it commits, pushes, sends the lead `CLOUD-TEST: <branch> <sha40> [suite]` and waits for the reply instead of running the full suite locally; the result is committed onto the tested branch and the worker merges it (`git pull --no-rebase`) |
 | `lead-effort-check` | `session-start` | disabled by default (enable with `{"id":"lead-effort-check","enabled":true}`): an orchestrating session below xhigh states its effort once in its first report and that orchestration is tuned for xhigh, then continues; it never asks and never waits (the lead cannot self-set; the operator uses the app's effort control); silent at xhigh or above |
@@ -127,7 +127,7 @@ disable and remove refuse to write and leave it untouched (fix or remove it,
 then retry).
 
 A malformed file never breaks a turn: bad JSON, an unknown scope, a missing
-directive, an uncompilable regex, each entry is dropped and the rest still
+directive, an uncompilable regex: each entry is dropped and the rest still
 work. A pattern never stops a rule: there is no length limit on a `when` or `after.when`, and a slow one is not refused. Only a `when` that does not compile keeps the rule off (it says why), and `rules.mjs add` and `enable` refuse to save one, naming the field. A pattern that compiles but is slow on adversarial input (such as `(a+)+$`, on short or on long input) stays on and is marked time-limited. It is classified lazily, only when about to be evaluated: a static check clears most patterns, the rest get a trial whose verdict is cached once per machine. Each match then runs under a 50 ms cap and a 1 s evaluation-only budget per hook run, a timeout counts as no match and writes a row to `telemetry/regex-timeouts.jsonl`. `rules.mjs list`, `show` and `test` print `off (invalid: ...)` for a hand-edited non-compiling pattern and `[time-limited]` for a slow one; `rules.mjs lint` lists the first as a failure (exit 1) and the second as a warning, and session start tells the main session in one line about the first; the same covers an `after.when` overlay and knowledge records.
 
 ## Scheduling a rule or a routing row (`activeFrom`, 0.31.7)

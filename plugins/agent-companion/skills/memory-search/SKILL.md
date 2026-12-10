@@ -27,7 +27,7 @@ recall) and for cross-project or repo-wide lookups.
 
 ## The cloud-session limitation
 
-**In a cloud session there is no `~/.claude/projects` at all**, the user
+**In a cloud session there is no `~/.claude/projects` at all**. The user
 scope comes back empty, always. The repo scope still works fully, because the
 cloned repository is right there. This means cross-project recall (the
 original point of this tool) is simply unavailable in the cloud; what remains
@@ -38,7 +38,7 @@ just mean the machine that holds that memory is not this one.
 
 ## When to reach for it
 
-- The task smells previously-solved, a config quirk, a flaky test, a deploy
+- The task smells previously-solved: a config quirk, a flaky test, a deploy
   step that always trips people up.
 - An error message or stack trace looks generic enough that another project
   has probably hit it too.
@@ -91,7 +91,7 @@ snippet) for a caller that wants to post-process rather than read prose.
 `--stats` reports both scopes' size separately (projects/files/chunks for
 user; files/chunks/skipped-for-size/truncated for repo) with no query, useful
 for sanity-checking that either corpus sees anything at all. `--cwd <path>`
-resolves the repo scope from a directory other than the current one, the
+resolves the repo scope from a directory other than the current one. The
 spawn-time hook needs this since its cwd is the spawning agent's, not this
 script's own.
 
@@ -105,7 +105,7 @@ indexes `CLAUDE.md`, `CLAUDE.local.md`, `.claude/**/*.md`, `docs/**/*.md`, and
 `memory_search_repo_globs`; per-file and total-size caps apply and are
 reported by `--stats`). **If that root is itself a git worktree**, its
 `.git` is a file rather than a directory, and it has its own checked-out
-branch distinct from the main checkout, a repo-scope hit found there is
+branch distinct from the main checkout: a repo-scope hit found there is
 labeled `[worktree:<branch>]` (or `[unmerged:<branch>]` in a spawn brief),
 because that content is real and searchable but not yet on the main line. The
 scope always excludes its own `.claude/worktrees/**`: those are SIBLING
@@ -117,7 +117,7 @@ whole repository once per worktree and swamp the ranking.
 Each hit is `score  place · heading trail`, followed by a snippet, where
 `place` is `project · file` for a user-scope hit or `repo[:worktree tag] ·
 file` (relative to the repo root) for a repo-scope hit. These are **pointers,
-not the content itself**, open the file at the given heading for the real
+not the content itself**. Open the file at the given heading for the real
 thing before acting on it. Memories carry **no expiry**: a hit may describe a
 decision that was later reversed, a bug since fixed, or a constraint that no
 longer holds. Check the date and surrounding context in the file itself; do
@@ -126,7 +126,7 @@ not treat a hit as current just because it ranked highly.
 ## The honest limitation
 
 This is **BM25 lexical ranking, not semantic search**. It matches shared
-words, not shared meaning. A specific, multi-word technical query works well,
+words, not shared meaning. A specific, multi-word technical query works well:
 error strings, flag names, file names ("firebase emulator boot failure",
 "ETIMEDOUT wrangler dev"). A vague conceptual query works poorly ("how do we
 do deploys") because it shares few literal terms with whatever text actually

@@ -45,7 +45,7 @@ node "$AC/scripts/brevity.mjs" show [--agent <type>]  # the exact text that woul
 node "$AC/scripts/brevity.mjs" --json               # the same status, machine-readable
 ```
 
-Changes take effect on the **next spawn**, the toggles are read at spawn time,
+Changes take effect on the **next spawn**: the toggles are read at spawn time,
 not cached at session start, so nothing needs restarting.
 
 When someone asks "is this actually on?", run `status` and read the winning

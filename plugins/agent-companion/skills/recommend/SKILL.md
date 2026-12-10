@@ -69,7 +69,7 @@ If none fits, classify directly on three axes:
 - **weight 1–5**: how much *capability* the task needs. 1–2 lookups and one-step
   transforms; 3 bounded multi-step; 4 multi-file and cross-referencing; 5
   architecture, novel reasoning, migrations. **Round down when unsure** and
-  escalate on failure, over-provisioning is a rule violation, not a margin.
+  escalate on failure. Over-provisioning is a rule violation, not a margin.
 - **kind**: how much the answer *benefits from search*. `mechanical` has one
   right shape (a rename, a routing table). `bounded` has a known shape to fill
   in. `diagnostic` is a search for an answer that exists. `novel-design` has no
@@ -77,7 +77,7 @@ If none fits, classify directly on three axes:
 - **consequence**: how bad it is if this is wrong. `routine` is reversible.
   `elevated` costs other people time (shared config, pipelines, public API).
   `critical` is expensive or irreversible (production data, migrations, auth,
-  billing, secrets). **Consequence is a floor and cannot be undercut by kind**,
+  billing, secrets). **Consequence is a floor and cannot be undercut by kind**:
   a one-line prod migration is mechanical AND critical, and the floor wins.
 
 ## Step 2: resolve it
@@ -107,8 +107,8 @@ State the recommendation and the rationale it printed. Then:
 - **Spawn the ladder agent for it**: `agent-companion:ac-<model>-<effort>`
   (e.g. `opus/low` → `ac-opus-low`). A bare `model:` with no effort runs at
   the lead's effort, not the routed one.
-- **If it names a premium tier, the spawn brief needs a `WARRANT:` line**,
-  the guard denies premium spawns without one. The script prints the template.
+- **If it names a premium tier, the spawn brief needs a `WARRANT:` line**.
+  The guard denies premium spawns without one. The script prints the template.
   A warrant you cannot write honestly is a downgrade in disguise; take it.
 - **If it names `fable`, try the cheaper alternative first.** The best-sourced
   finding on Fable is that its edge is *procedural discipline*, not
@@ -122,7 +122,7 @@ State the recommendation and the rationale it printed. Then:
   to opus, which still needs a WARRANT (F2). A reviewer sized below the writer
   catches the errors it would itself have avoided and waves through the ones
   it would itself have made. **Name the writer in the review brief** on a line
-  of its own next to `TYPE:`, `WRITER: <model>/<effort>` (`opus xhigh` and
+  of its own next to `TYPE:`: `WRITER: <model>/<effort>` (`opus xhigh` and
   `opus at xhigh` read the same) or `WRITER: <agent-name>` (a ladder rung or
   project agent):
 
@@ -147,7 +147,7 @@ State the recommendation and the rationale it printed. Then:
   spawns its own parity reviewer, does one fix round, lands its own work and
   returns the reviewer's verdict line, so the lead does not spawn the reviewer
   printed above. Leave that alone unless the lead must review this one itself: then
-  add a line of its own to the writer's brief,
+  add a line of its own to the writer's brief:
 
   ```text
   TYPE: novel-design

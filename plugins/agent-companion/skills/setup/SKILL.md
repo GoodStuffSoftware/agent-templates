@@ -31,7 +31,7 @@ command is unavailable. Re-run the canary. Prefer update-then-reload over
 uninstall-and-reinstall: a CLI `claude plugin uninstall` wipes this plugin's
 `pluginConfigs`, so any chosen options silently revert to defaults. If the
 plugin is also used from claude.ai, its marketplace cache is separate and has
-to be removed and re-added there, the local update sequence above does not
+to be removed and re-added there. The local update sequence above does not
 reach it. The README's "five stale-state traps" section covers the variants.
 
 The plugin belongs at **user scope only**, one install per machine. If the
@@ -49,8 +49,8 @@ differs from the default, `/ac settings get <option>` shows where a value comes
 from, `/ac settings where` prints the paths). It refuses an unknown name, a value
 of the wrong type and a `sensitive` option. The older place still works and is
 read after the settings home: a toggle under
-`pluginConfigs.<qualified-plugin-id>.options` in `settings.json`, the `options`
-wrapper is required, omitting it fails silently, and `pluginConfigs` only takes
+`pluginConfigs.<qualified-plugin-id>.options` in `settings.json`. The `options`
+wrapper is required (omitting it fails silently), and `pluginConfigs` only takes
 effect in user or managed scope. A user who already has options there can run
 `/ac settings migrate --dry-run`, then `/ac settings migrate`, to copy them into
 the settings home (it never edits `settings.json`; it lists the keys that can now
@@ -84,7 +84,7 @@ real spawn activity, inherited-model spawns, unknown agent types) live in
 `~/.claude/plugins/data/agent-companion-<marketplace>/`. Only a session on this
 machine can read them.
 
-Use the desktop app's `scheduled-tasks` MCP, the `schedule` skill wraps it,
+Use the desktop app's `scheduled-tasks` MCP (the `schedule` skill wraps it)
 with `create_scheduled_task`:
 
 - `taskId`: `agent-companion-scout`
@@ -158,13 +158,13 @@ Use the Claude Code `schedule` skill, which calls `RemoteTrigger`:
 - `events[0].data.message.content`: the same hydrated prompt as step 2
 
 **Check `mcp_connections` in the create response.** The API attaches every
-connector on the account by default, Gmail, Drive, Calendar, whatever is
-connected, to a routine that only reads docs. Clear them immediately with an
+connector on the account by default (Gmail, Drive, Calendar, whatever is
+connected) to a routine that only reads docs. Clear them immediately with an
 `update` carrying `{"clear_mcp_connections": true}`; the scout needs none, and
 a prompt rule against sending email is not a substitute for not holding the
 handle.
 
-Then `run` it once and read the run log, a first run you can read beats
+Then `run` it once and read the run log: a first run you can read beats
 trusting that tomorrow's will fire. Routines cannot be deleted from the CLI;
 that is <https://claude.ai/code/routines>.
 
@@ -274,7 +274,7 @@ If that still does not register the ladder, `scripts/install-ladder-agents.mjs`
 is the fallback: it copies the ladder's `agents/ac-*.md` files to **user-level**
 agent definitions at `~/.claude/agents/`, a separate registration path from a
 plugin's own `agents/` directory. **This session never runs it for you and
-never installs anything without your explicit yes**, offer it, and only run
+never installs anything without your explicit yes**. Offer it, and only run
 `--yes` after you say to:
 
 ```bash
@@ -303,7 +303,7 @@ What it guarantees, enforced by the script itself, not just documented here:
 
 **UNVERIFIED, recorded here rather than assumed:** whether a user-level agent
 definition actually registers **mid-session** (without starting a fresh one)
-is not confirmed by this track, the script only makes the files exist in the
+is not confirmed by this track: the script only makes the files exist in the
 right place. Test that separately: after `--yes`, try a trivial spawn of the
 BARE `ac-opus-low` in the SAME session first (a user-level copy registers
 under its bare name; `agent-companion:ac-opus-low` exercises the plugin copy,
@@ -353,7 +353,7 @@ agent-companion@<marketplace> --scope user`; never update a project copy.
 ### Install the global hook: makes the checker itself un-stale-able
 
 `version_notice`'s checker lives inside the plugin, so, like every other
-hook: it is bound to whichever installed-plugin-cache folder a session
+hook, it is bound to whichever installed-plugin-cache folder a session
 loaded at startup: a stale session runs a stale checker. One command installs
 it instead as a user-level hook at a fixed path
 (`~/.claude/hooks/agent-companion-staleness.mjs`) that never needs updating,
@@ -366,7 +366,7 @@ node "$AC/scripts/install-global-hooks.mjs"
 
 Idempotent (safe to re-run), backs up `settings.json` first, and `--dry-run`
 previews the change without touching anything. `--uninstall` removes it.
-Optional, `version_notice` already works without it, just one
+Optional: `version_notice` already works without it, just one
 `/reload-plugins` behind on the one thing only a fresh load can see.
 
 ### Optional: re-inject saved state after compaction (ask first)
@@ -426,7 +426,7 @@ node "$AC/scripts/install-compact-instructions.mjs" --uninstall  # removes it ag
 ```
 
 Releasing: bump `version` in **both** `plugin.json` and the plugin's entry in
-`marketplace.json`, Claude Code reads the first, the claude.ai plugin
+`marketplace.json`: Claude Code reads the first, the claude.ai plugin
 directory keys on the second, and the manifest check fails if they differ.
 
 ## Publication-leak sweep (optional)
@@ -438,5 +438,5 @@ Off by default. Before turning on `publication_leak_sweep`, or when asked about 
 A machine is set up when all four are true: canary PASSES, options are a
 decision rather than a default, a local task exists with a cron, a cloud
 routine exists with a cron and has one readable run. Anything less is
-"installed", which is not the same thing, an installed plugin whose scout
+"installed", which is not the same thing: an installed plugin whose scout
 never runs is exactly the silent drift it was built to catch.

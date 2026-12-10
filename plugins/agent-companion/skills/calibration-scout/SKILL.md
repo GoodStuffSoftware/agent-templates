@@ -28,7 +28,7 @@ PowerShell:
 $AC = (Get-ChildItem "$env:USERPROFILE/.claude/plugins/marketplaces/*/plugins/agent-companion" -Directory | Select-Object -First 1).FullName
 ```
 
-(Forward slashes on purpose, PowerShell accepts them on Windows, and they
+(Forward slashes on purpose: PowerShell accepts them on Windows, and they
 survive being copied through shells and JSON without backslash mangling.)
 
 Every command below assumes `$AC` is set.
@@ -54,8 +54,8 @@ Only for signals that fired:
 | `harness_version_changed` | harness-surface diff, then the canary (the CLI or the desktop app bundle moved) |
 | `host_version_gate_reached` | info: every host reached a version a pending decision waits for; quote the gate note once |
 | `new_agent_type` | harness-surface diff |
-| `zero_denials` | canary, guards may have stopped matching |
-| `attended_env_missing` | harness-surface diff (`CLAUDE_CODE_SESSION_ATTENDED` below), main-thread calls were counted for a day and no session's hooks saw the variable, so `delegation_guard_scope: attended` can no longer tell a headless worker from the operator's lead |
+| `zero_denials` | canary: guards may have stopped matching |
+| `attended_env_missing` | harness-surface diff (`CLAUDE_CODE_SESSION_ATTENDED` below): main-thread calls were counted for a day and no session's hooks saw the variable, so `delegation_guard_scope: attended` can no longer tell a headless worker from the operator's lead |
 | `inherited_model_spawns` | routing review |
 | `inherited_effort_spawns` | routing review (spawns that ran at the lead's effort) |
 | `project_agent_drift` | routing review (a project's `routingType:` agents off the table, or a writer with no parity reviewer) |
@@ -69,7 +69,7 @@ Only for signals that fired:
 | `teammates_probe_suggested` | the installed Claude Code changed: **suggest** `node "$AC/scripts/teammates-probe.mjs"` in one report line; never run a live teammate test yourself. The binary's team strings are a hint only |
 | `teammates_available` | report to the operator: desktop teammates appeared on this build (evidence: a team config listing a teammate). Say that team-era workers cost 0.110 plan units per call against 0.056 now, so a teammate is not a saving by itself |
 | `oss_watch` | npm library flags (new minor or major release, deprecation or repository move of a watched library, or a new package that fits our feature areas), at most 5 lines plus "N more". Quote the lines in the report; the operator decides with `node "$AC/scripts/oss-watch.mjs" ack <pkg> adopt\|evaluate\|ignore`. Never install or run a package yourself |
-| `main_ci_red` | report to the operator (repo, workflow, red-since, run URL), suggestion only, never re-run or fix the workflow yourself |
+| `main_ci_red` | report to the operator (repo, workflow, red-since, run URL); suggestion only, never re-run or fix the workflow yourself |
 | `harness_version_changed`, `lineup_drift`, `model_retirement_approaching`, or any change to `config/model-tiers.json` | **suggest** the routing eval suite (below) in the report; never run it yourself |
 
 ### routing eval suite: suggest only, never auto-run
@@ -113,9 +113,9 @@ still exists:
   `-p` / SDK / background ones. It is undocumented; the delegation guard's
   default scope (`delegation_guard_scope: attended`) is the only reader. If
   it is gone, the guard counts headless workers again (an absent value
-  counts), a break, and `attended_env_missing` is the runtime symptom
+  counts). That is a break, and `attended_env_missing` is the runtime symptom
 
-Anything missing or renamed is a **break, not a curiosity**, open a fix
+Anything missing or renamed is a **break, not a curiosity**. Open a fix
 immediately, because the guards are already silently inert.
 
 ### guardrail canary
@@ -151,14 +151,14 @@ It will report, in rough order of how much they cost you:
 - a reviewer sized **below** the writer it gates, in model or in effort
 - an agent with **no model**, silently inheriting the lead's tier
 - an effort a model **does not accept** (checked against that tier's `efforts` list in `config/model-tiers.json`)
-- a model the tier table **does not recognise**, treated as premium, and a sign
+- a model the tier table **does not recognise**: treated as premium, and a sign
   the table needs an entry rather than that the agent is wrong
 - a pin to a model marked **unavailable** on this account
 - always-loaded instruction files over budget
 
 Treat a NEW finding as the interesting one. A standing finding you have already
 decided to live with is noise; a finding that appeared since the last run means
-something changed, a new agent, a new model, or a table that has gone stale.
+something changed: a new agent, a new model, or a table that has gone stale.
 
 ### regenerate the routing doc: every time the config changes
 
@@ -184,8 +184,8 @@ the orchestration doctrine. Check specifically:
   maths as much as one getting dearer)
 - effort levels and thinking semantics that changed meaning
 
-Open a PR against the doctrine on any divergence. Do not silently correct it,
-the diff is the record.
+Open a PR against the doctrine on any divergence. Do not silently correct it.
+The diff is the record.
 
 ### spend attribution
 

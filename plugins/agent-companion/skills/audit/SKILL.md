@@ -28,7 +28,7 @@ PowerShell:
 $AC = (Get-ChildItem "$env:USERPROFILE/.claude/plugins/marketplaces/*/plugins/agent-companion" -Directory | Select-Object -First 1).FullName
 ```
 
-(Forward slashes on purpose, PowerShell accepts them on Windows, and they
+(Forward slashes on purpose: PowerShell accepts them on Windows, and they
 survive being copied through shells and JSON without backslash mangling.)
 
 Every command below assumes `$AC` is set.
@@ -92,7 +92,7 @@ you expected to run reports `SKIP`, find out why before concluding anything.
   warns natively when an index is over that size, so this check only mirrors
   the same limits (WARN over either one) and names the worst offender;
   reachability (memory-index) is the audit's real memory check. Read-only; not
-  fixable, trimming an index is a judgement call, not a mechanical repair.
+  fixable: trimming an index is a judgement call, not a mechanical repair.
 - **memory-store-forks**: the memory directory is keyed by an encoding of the
   working-directory path, so the same project opened from two paths (a
   Windows drive letter, a WSL mount, a native Linux path) becomes two
@@ -104,7 +104,7 @@ you expected to run reports `SKIP`, find out why before concluding anything.
 - **memory-near-duplicates**: reuses the BM25 engine from
   `hooks/lib/memory-index.mjs` to find chunks in *different* files that score
   above a tuned similarity threshold, capped to the top matches. High lexical
-  similarity means near-duplication, not contradiction, two memories that
+  similarity means near-duplication, not contradiction: two memories that
   disagree about the same fact can score just as high as two that agree, so
   this only flags a pair as worth a human or model look. Reported as a pointer
   only: to merge the pair, use Claude Code's built-in `consolidate-memory`
@@ -115,7 +115,7 @@ you expected to run reports `SKIP`, find out why before concluding anything.
   check that proves the 5-minute cache cliff, gap-cause and tool-wait
   breakdowns, per-model and per-agentType×model deltas, a three-way policy
   comparison (all-5m / all-1h / 1h-for-opus-and-fable-only), and a one-line
-  verdict. Purely informational, the finding itself never fails or warns;
+  verdict. Purely informational: the finding itself never fails or warns;
   only the check's ability to run is graded. Read-only; not fixable: this
   never writes a setting or an agent definition, and never will. Runs
   standalone too: `node "$AC/scripts/cache-ttl.mjs" --days 30 [--json]`. See
@@ -141,7 +141,7 @@ deleted.
 
 **Consolidating overlapping memories is deliberately not automated.** Merging
 needs judgement and doing it wrong loses knowledge permanently. If the index is
-over budget after a fix, that is expected, re-linking unreachable rules makes
+over budget after a fix, that is expected: re-linking unreachable rules makes
 the index larger. Reachability and size are separate problems and `--fix` only
 addresses the first. Propose a consolidation plan and get it approved before
 touching content.
@@ -156,7 +156,7 @@ different urgency, and conflating them buries the one that matters.
 
 Every check currently shipped reads Claude Code's own layout (hooks,
 `.claude/agents`, `~/.claude/projects`), so all are tagged `vendor: anthropic`.
-The enforcement machinery does not port, hooks are a Claude Code feature. What
+The enforcement machinery does not port: hooks are a Claude Code feature. What
 ports is the knowledge: inheritance defaults are the expensive case, unreachable
 knowledge is worse than missing knowledge, and a guard measured by non-events
 needs a canary. Add a vendor's checks when there is a real project on it, not
