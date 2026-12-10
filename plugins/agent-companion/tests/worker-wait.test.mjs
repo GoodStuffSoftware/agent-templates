@@ -152,7 +152,7 @@ test('rule: worker-one-wait is a builtin spawn rule, short, and follows worker_w
   try {
     const r = readRules().rules.find((x) => x.id === 'worker-one-wait');
     assert.ok(r && r.builtin && r.scope === 'spawn' && r.enabled);
-    assert.ok(r.then.length <= 460, `${r.then.length} chars`);
+    assert.ok(r.then.length <= 330, `${r.then.length} chars`);
     assert.match(r.then, /No interim notice for a planned wait/);
     assert.match(r.then, /Never Read a whole file over about 300 lines/);
     const op = readRules().rules.find((x) => x.id === 'worker-one-wait-operate');

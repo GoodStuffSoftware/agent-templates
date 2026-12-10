@@ -178,7 +178,7 @@ export function builtinRecords() {
     {
       id: 'pr-wait-script',
       kind: 'rule',
-      text: at('PR/CI wait: run_in_background (foreground dies at 2m), no gh/sleep loops, never gh run watch or gh pr checks --watch (parallel watchers emptied the hourly GitHub limit): node "@/scripts/pr-wait.mjs" <pr|branch|sha>'),
+      text: at('PR/CI wait: run_in_background (foreground dies at 2m), no gh/sleep loops, never gh run watch or gh pr checks --watch: node "@/scripts/pr-wait.mjs" <pr|branch|sha>'),
       scope: LEAD,
       triggers: [bt('^(?:Bash|PowerShell)$', String.raw`\bgh\s+(?:pr\s+(?:checks|status)|run\s+(?:watch|list|view))\b|\bsleep\s+\d{2,}`)],
       enforce: 'remind',

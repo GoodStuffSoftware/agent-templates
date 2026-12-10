@@ -36,7 +36,7 @@ import { loopDenyReason } from './lib/loop-alternatives.mjs';
 import {
   evaluate, POLL_TOOLS, TAIL_BYTES, workerWaitPattern, workerWaitHint, workerWaitDenyText, workerWaitDecision,
   workerWaitMode, WORKER_WAIT_WINDOW_MINUTES,
-  ghWatchMode, ghWatchTargets, ghWatchKey, ghWatchTtlMs, ghWatchFresh, ghWatchDenyText,
+  ghWatchMode, ghWatchTargets, ghWatchKey, ghWatchTtlMs, ghWatchFresh, ghWatchDenyText, ghWatchSameCommandDenyText, GH_PREFILTER,
 } from './lib/poll-guard.mjs';
 
 // The clock; AGENT_COMPANION_FAKE_NOW (an ISO time) moves it for tests.
@@ -64,6 +64,53 @@ function claimGhWatch(key, ttlMs, now, p) {
   }
   writeStamp(key, mine);
   return { ok: true };
+}
+
+// gh watch guard (0.36.16, option gh_watch_guard deny | off): while a fresh claim exists for the same repo and run (or PR), a second
+// `gh run watch` / `gh pr checks --watch` from ANY caller (lead or subagent, any session) is refused, and so is one command that holds
+// two watches on one key; see ghWatch* in lib/poll-guard.mjs. The claim is a stamp (readStamp / writeStamp / claimOnce) keyed
+// gh-watch-<repo>-<run|pr>-<id>, not by agent. Reviewer sessions are exempt. Only a command that mentions `gh` is read at all (the
+// hot path pays nothing else). Fail-open: a throw in here passes the call.
+//
+// It runs from finish(), that is AFTER the python-stdin deny and after the worker one-wait decision: a call this hook refuses for
+// those reasons never takes a claim (a worker's refused second watch used to leave one behind, and the lead was then told another
+// task was watching). A claim taken in here is given back if a later deny of THIS hook fires (a second target of the same command
+// that is already claimed). A deny by another dispatcher handler (the resource gate, bash-tail) comes after this hook has answered
+// and cannot be undone from here: that claim stays until its TTL, which is the call's own lifetime (ghWatchTtlMs).
+function ghWatchGuard(p, toolName) {
+  const input = p.tool_input || {};
+  const cmdText = typeof input.command === 'string' ? input.command : '';
+  if (!GH_PREFILTER.test(cmdText) || isReviewerSession() || ghWatchMode(optNoHoldout('gh_watch_guard', 'deny')) !== 'deny') return;
+  const targets = ghWatchTargets(cmdText);
+  if (!targets.length) return;
+  const cwd = typeof p.cwd === 'string' && p.cwd ? p.cwd : process.cwd();
+  const now = fakeNowMs();
+  const root = process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url));
+  const keyed = targets.map((t) => ({ t, key: ghWatchKey(t, cwd) })).filter((x) => x.key);
+  const refuse = (t, text, detail) => {
+    appendLog('worker-wait.jsonl', {
+      ts: new Date().toISOString(), session_id: p.session_id || null, agent_id: p.agent_id,
+      agent_type: p.agent_type || null, tool: toolName, kind: 'gh-watch', first: false, action: 'deny',
+    });
+    try { recordDenial('gh-watch', p, detail); } catch { /* telemetry never blocks */ }
+    deny(text);
+  };
+  const seen = new Set();
+  for (const { t, key } of keyed) {
+    if (t.fanout || seen.has(key)) refuse(t, ghWatchSameCommandDenyText(root, t), `${t.sub === 'run' ? 'run' : 'PR'} watch started more than once by one command`);
+    seen.add(key);
+  }
+  if (!keyed.length) return;
+  const ttl = ghWatchTtlMs(cmdText, { background: input.run_in_background === true, toolTimeoutMs: input.timeout });
+  const taken = [];
+  for (const { t, key } of keyed) {
+    const claim = claimGhWatch(key, ttl, now, p);
+    if (claim.ok) { taken.push(key); continue; }
+    // Give back what this call took a moment ago: it is refused as a whole, so it holds no claim. A fresh t keeps the
+    // claim-after generation unused, so the next caller wins it cleanly.
+    for (const k of taken) writeStamp(k, { t: now, released: true });
+    refuse(t, ghWatchDenyText(root, t, claim.stamp && claim.stamp.t), `second ${t.sub === 'run' ? 'run' : 'PR'} watch on a claimed target`);
+  }
 }
 
 // The hint, and NO permissionDecision: "allow" would also skip the permission
@@ -115,31 +162,6 @@ try {
         deny(pd.message);
       }
     } catch { /* fail open */ }
-    // gh watch guard (0.36.16, option gh_watch_guard deny | off): while a fresh claim exists for the same repo and run (or PR), a
-    // second `gh run watch` / `gh pr checks --watch` from ANY caller (lead or subagent, any session) is refused; see ghWatch* in
-    // lib/poll-guard.mjs. Only for a command that mentions `gh ` (the hot path pays nothing else). Reviewer sessions are exempt. The claim is a
-    // stamp (readStamp / writeStamp / claimOnce) keyed gh-watch-<repo>-<id>, not by agent. Fail-open: any error passes the call.
-    try {
-      const cmdText = p.tool_input && typeof p.tool_input.command === 'string' ? p.tool_input.command : '';
-      if (/gh\s/i.test(cmdText) && !isReviewerSession() && ghWatchMode(optNoHoldout('gh_watch_guard', 'deny')) === 'deny') {
-        const targets = ghWatchTargets(cmdText).filter((t) => t.id);
-        if (targets.length) {
-          const cwd = typeof p.cwd === 'string' && p.cwd ? p.cwd : process.cwd();
-          const now = fakeNowMs();
-          const ttl = ghWatchTtlMs(cmdText);
-          for (const t of targets) {
-            const claim = claimGhWatch(ghWatchKey(t, cwd), ttl, now, p);
-            if (claim.ok) continue;
-            appendLog('worker-wait.jsonl', {
-              ts: new Date().toISOString(), session_id: p.session_id || null, agent_id: p.agent_id,
-              agent_type: p.agent_type || null, tool: toolName, kind: 'gh-watch', first: false, action: 'deny',
-            });
-            try { recordDenial('gh-watch', p, `second ${t.sub === 'run' ? 'run' : 'PR'} watch on a claimed target`); } catch { /* telemetry never blocks */ }
-            deny(ghWatchDenyText(process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url)), t, claim.stamp && claim.stamp.t));
-          }
-        }
-      }
-    } catch { /* fail open */ }
     if (toolName === 'Bash') {
       try {
         const mode = String(opt('python_stdin_guard', 'deny')).toLowerCase();
@@ -149,6 +171,8 @@ try {
       } catch { /* fail open */ }
     }
     const finish = (advisory) => {
+      // Every way out of this block that is not a deny comes through here, so the gh watch claim is taken only for a call that runs.
+      try { ghWatchGuard(p, toolName); } catch { /* fail open */ }
       const parts = [pyNote, advisory].filter(Boolean);
       if (!parts.length) passthrough();
       writeAndExit(JSON.stringify({
