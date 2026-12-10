@@ -22,14 +22,15 @@
   // Off: table column spacing is cosmetic.
   "MD060": false,
   // Rule 2: no em dash (U+2014) in prose. Code spans and fences are skipped.
-  // The lookbehind exempts a changelog heading such as "## [1.2.3] - date"
-  // written with an em dash, a format a repo's own changelog check may fix.
+  // The lookbehind exempts a changelog version heading, "## [1.2.3] - date"
+  // or "## 1.2.3 - date", written with an em dash: a format a repo's own
+  // changelog check or release script may parse.
   "search-replace": {
     "rules": [
       {
         "name": "no-em-dash",
         "message": "Em dash: rewrite with a comma, colon, full stop or parentheses (docs standard, rule 2).",
-        "searchPattern": "/(?<!^#+ \\[[^\\]]+\\] )\\u2014/gm",
+        "searchPattern": "/(?<!^#+ (?:\\[[^\\]]+\\]|v?\\d+\\.\\d+[\\w.-]*) )\\u2014/gm",
         "searchScope": "text"
       }
     ]
