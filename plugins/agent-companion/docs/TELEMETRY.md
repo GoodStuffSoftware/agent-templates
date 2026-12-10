@@ -635,6 +635,7 @@ ran in a fixture session, whose results are kept out of this file).
 | `runner` | string | `wrapped`, `skipped` | the known runner that matched, e.g. `npm test`, `cargo build` |
 | `command_chars` | number | `wrapped` | length of the original command (the command text is never logged) |
 | `reason` | string | `skipped` | why a known runner was left alone: comma-separated blockers (`pipe`, `redirect`, `background`, `subshell`, `substitution`, `unterminated`, `output-flag`, `compound`, `shell-word:<word>`, `never-ends:<what>` for a dev server, watcher or interactive command anywhere in the chain, `other-command:<name>` for a chain segment that is not a known runner) or `permission_mode:<mode>` or `permission-rule:deny` / `permission-rule:ask` (a settings rule could match the original or a helper the wrapper adds) |
+| `step`, `wrapped_chars` | string, number | `skipped` with reason `size-cap` | where the cap applied and how long the command was. `step: 'final'` (0.36.11) is the check on the final command after every rewrite has run (the command is sent as the caller wrote it); `diff-cap` is the diff cap's own check; a row with no `step` is the output tail's check. `wrapped_chars` is the length that went over `max_wrapped_command_chars` |
 | `rc` | number | `result` | the command's exit status |
 | `lines`, `bytes` | number | `result` | what the command wrote (stdout and stderr merged) |
 | `shown_chars` | number | `result` | characters returned to context: the whole output for a short run, header plus tail otherwise |

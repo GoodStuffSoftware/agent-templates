@@ -196,8 +196,9 @@ function finish(command, extra = {}) {
   const out = { hookEventName: 'PreToolUse' };
   let cmd = command ?? gateCommand ?? (origCommand ? input.command : null);
   // Final size guard: the cap applies to what is actually sent, after every rewriter has run, so chained rewrites cannot
-  // stack past it. Over the cap the call runs as the caller wrote it, as for a command already over the cap.
-  if (cmd && finalCap && cmd.length > finalCap && callerCommand !== null && cmd !== callerCommand) {
+  // stack past it. Over the cap the call runs as the caller wrote it. A caller command that was already over the cap is left to the
+  // rewriters, as on 0.36.10 (the step 0 safety rewrite of `git worktree remove` must still apply).
+  if (cmd && finalCap && cmd.length > finalCap && callerCommand !== null && callerCommand.length <= finalCap && cmd !== callerCommand) {
     row(hookPayload, { event: 'skipped', reason: 'size-cap', step: 'final', wrapped_chars: cmd.length });
     cmd = callerCommand;
     input = { ...input, command: callerCommand };
@@ -307,18 +308,19 @@ if (IS_MAIN) try {
       let wd = /\b(?:while|until|do|for|foreach)\b|\.\.\s*\d*\s*\|/i.test(input.command) ? waitLoopDeny(input.command, isPs ? 'powershell' : 'bash') : null;
       // 0.36.11: a follow that nothing ends (tail -f, Get-Content -Wait, docker logs -f) is a watcher too (hooks/lib/follow-wait.mjs).
       // One that ends on its own passes (background: the sanctioned single wait; foreground: the worker one-wait notice in step 0a).
-      if (!wd) wd = followWaitDeny(input.command, isPs ? 'powershell' : 'bash', { background: input.run_in_background === true });
+      if (!wd) wd = followWaitDeny(input.command, isPs ? 'powershell' : 'bash');
       if (wd) {
         const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url));
-        const reason = wd.kind === 'follow' ? followDenyReason(pluginRoot) : loopDenyReason(wd.kind, pluginRoot, { tool: p.tool_name });
+        const detail = wd.kind === 'follow' ? `${wd.count} unbounded follow(s)` : `${wd.count} wait loop(s), ${wd.kind}`;
+        const reason = wd.kind === 'follow' ? followDenyReason(pluginRoot, { tool: p.tool_name }) : loopDenyReason(wd.kind, pluginRoot, { tool: p.tool_name });
         if (bmode === 'warn') {
           gateRow(p, { event: 'busy-loop-warned', tool: p.tool_name, command_chars: input.command.length, count: wd.count, kind: 'loop-' + wd.kind });
-          recordDenial('busy-loop', p, `${wd.count} wait loop(s), ${wd.kind}`, 'warn');
+          recordDenial('busy-loop', p, detail, 'warn');
           gateText = [gateText, reason].filter(Boolean).join('\n\n');
           busyNote = reason;
         } else {
           gateRow(p, { event: 'busy-loop-denied', tool: p.tool_name, command_chars: input.command.length, count: wd.count, kind: 'loop-' + wd.kind });
-          recordDenial('busy-loop', p, `${wd.count} wait loop(s), ${wd.kind}`);
+          recordDenial('busy-loop', p, detail);
           writeAndExit(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }));
         }
       }

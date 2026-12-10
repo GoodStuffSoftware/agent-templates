@@ -2,6 +2,11 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.11 — 2026-12-10
+
+- **Long rewritten Bash commands no longer risk a refused call on Windows.** The size cap on commands the hooks rewrite drops from 30000 to 26000 characters, and it now applies to the final command after every rewrite, so chained rewrites cannot stack past it. Windows Bash ran a 27793-character command and refused one of about 28793 (Claude Code 2.1.336 and 2.1.341). If you set `max_wrapped_command_chars` to 30000 yourself, that value is kept: lower it.
+- **The busy-loop guard now catches unbounded follows.** `tail -f`, `Get-Content -Wait` and `logs -f` with nothing that ends them are refused, in the foreground or background, and a follow that ends on its own (`timeout 60 tail -f x | grep -m1 DONE`) is allowed. The existing `poll_guard_busy_loop` option governs both.
+
 ## 0.36.10 — 2026-12-10
 
 - **The state cleanup can no longer cost a deny.** The hourly sweep of old subagent notice state now runs in a detached background process, so a slow sweep cannot push the hook past the dispatcher's timeout and lose a verdict. If the process cannot start, the next try is five minutes later, not on every call.
