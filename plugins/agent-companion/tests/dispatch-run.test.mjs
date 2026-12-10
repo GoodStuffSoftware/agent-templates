@@ -502,12 +502,12 @@ test('timingRows(): the dispatcher row names the SessionStart group and counts s
 });
 
 // ---- the dispatcher stays light and safe -----------------------------------------------------------------------------------------
-test('dispatch.mjs and dispatch-run.mjs import only node: built-ins, hook-io and dispatch-* libraries (context.mjs loads after the reply)', () => {
+test('dispatch.mjs and dispatch-run.mjs import only node: built-ins, hook-io, redact and dispatch-* libraries (context.mjs loads after the reply)', () => {
   for (const f of ['hooks/dispatch.mjs', 'hooks/lib/dispatch-run.mjs']) {
     const src = readFileSync(join(PLUGIN_ROOT, f), 'utf8');
     const statics = [...src.matchAll(/^import\s[^;]*?from\s+'([^']+)'/gm)].map((m) => m[1]);
     assert.ok(statics.length > 3, f);
-    for (const spec of statics) assert.ok(/^node:/.test(spec) || /^\.\/(lib\/)?(hook-io|dispatch-[a-z]+)\.mjs$/.test(spec), `${f} imports ${spec}`);
+    for (const spec of statics) assert.ok(/^node:/.test(spec) || /^\.\/(lib\/)?(hook-io|redact|dispatch-[a-z]+)\.mjs$/.test(spec), `${f} imports ${spec}`);
   }
   const main = readFileSync(DISPATCH, 'utf8');
   assert.ok(/await import\('\.\/lib\/context\.mjs'\)/.test(main), 'context.mjs is a dynamic import');

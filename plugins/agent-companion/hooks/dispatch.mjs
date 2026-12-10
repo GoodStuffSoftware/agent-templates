@@ -100,7 +100,26 @@ async function main() {
         if (d && run.meta.spilled - lost > 0) d.spilled = run.meta.spilled - lost;
         if (d && lost > 0) d.spill_failed = lost;
       }
-      rows.push(...sweepAborted({ self: run.marker, nowMs }));
+      // A PreToolUse dispatcher that was killed (Claude Code's timeout) let its tool call run without the checks, and nobody told the
+      // model: each such marker gets one notice, queued for that session and agent, delivered once at their next PostToolUse
+      // (hooks/advisory-b.mjs tick). runaway.mjs is loaded only when there is one to queue.
+      const orphans = [];
+      rows.push(...sweepAborted({ self: run.marker, nowMs, notify: (o) => orphans.push(o) }));
+      if (orphans.length) {
+        try {
+          const { queueNotice, cutoffNoticeText, hookTimeoutSeconds } = await import('./lib/runaway.mjs');
+          for (const o of orphans) {
+            const text = cutoffNoticeText(o, { timeoutS: hookTimeoutSeconds(o.event) });
+            if (!queueNotice(o.session_id, text, o.agent_id)) continue;
+            // One row per notice queued, in the shape of the aborted row (scripts/lib/hook-timing.mjs counts it under outcome "queued").
+            rows.push({
+              at: new Date(nowMs).toISOString(), hook: 'cutoff-notice', handler: 'cutoff-notice', event: o.event, tool: o.tool, call: o.call,
+              session_id: o.session_id, ...(o.agent_id ? { agent_id: o.agent_id } : {}), group: null, handlers: 0, via: 'dispatch', mode: null,
+              outcome: 'queued', out: true, chars: text.length, wall_ms: 0, t0: Math.round(nowMs), t1: Math.round(nowMs),
+            });
+          }
+        } catch { /* the notice is best effort */ }
+      }
       const { appendHookTimingRows } = await import('./lib/context.mjs');
       appendHookTimingRows(rows);
     } catch { /* fail open */ }

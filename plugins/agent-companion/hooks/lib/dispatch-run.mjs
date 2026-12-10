@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { selectHandlers } from './dispatch-match.mjs';
 import { mergeResults } from './dispatch-merge.mjs';
+import { redact } from './redact.mjs';
 
 /** A handler's stdout (and, separately, its stderr) past this many bytes ends the handler: its result is a crash, not a reply. */
 export const MAX_OUT_BYTES = 3 * 1024 * 1024;
@@ -69,6 +70,19 @@ export function inflightDir(env = process.env) {
   const root = env.AGENT_COMPANION_STATE_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion');
   return join(root, 'telemetry', 'dispatch-inflight');
 }
+/** How many characters of the command the marker keeps. */
+export const MARKER_CMD_HEAD = 60;
+/**
+ * The first MARKER_CMD_HEAD characters of a command, on one line, with secrets redacted: it is redacted BEFORE it is cut, so a token that
+ * straddles the cut is replaced whole. Backticks are dropped (the notice wraps the head in them). '' when there is no command.
+ */
+export function commandHead(command) {
+  if (typeof command !== 'string' || !command) return '';
+  try {
+    const one = redact(command.slice(0, 400)).replace(/\s+/g, ' ').replace(/`/g, "'").trim();
+    return one.length > MARKER_CMD_HEAD ? `${one.slice(0, MARKER_CMD_HEAD - 3)}...` : one;
+  } catch { return ''; }
+}
 /** Write the marker; returns its path, or '' when it could not be written (fail open). */
 export function markStart({ event, group, payload, rows, mode, env = process.env, now = Date.now(), pid = process.pid }) {
   try {
@@ -76,11 +90,16 @@ export function markStart({ event, group, payload, rows, mode, env = process.env
     mkdirSync(dir, { recursive: true });
     const file = join(dir, `${pid}-${now}.json`);
     const p = payload || {};
+    // agent_id and the command head tell the cutoff notice (sweepAborted) whom to warn and what ran unchecked. Only a PreToolUse call has a
+    // command worth naming, so the head is built for that event alone.
+    const head = event === 'PreToolUse' && p.tool_input ? commandHead(p.tool_input.command) : '';
     writeFileSync(file, JSON.stringify({
       at: now, pid, event, group: group || null, mode,
       tool: typeof p.tool_name === 'string' ? p.tool_name : null,
       call: typeof p.tool_use_id === 'string' && p.tool_use_id ? p.tool_use_id : null,
       session_id: String(p.session_id ?? ''),
+      ...(typeof p.agent_id === 'string' && p.agent_id ? { agent_id: p.agent_id } : {}),
+      ...(head ? { cmd: head } : {}),
       handlers: (rows || []).map((r) => r.id),
     }));
     return file;
@@ -98,10 +117,14 @@ export function clearStart(file) {
   }
 }
 const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return !!e && e.code === 'EPERM'; } };
-/** A marker older than this is aborted even if its pid is alive (the pid may have been reused). The longest entry timeout is 18 s. */
+/** A marker older than this is aborted even if its pid is alive (the pid may have been reused). The longest entry timeout is 30 s (PreToolUse). */
 export const INFLIGHT_STALE_MS = 120000;
-/** Markers of other dispatchers that are gone, as hook-timing rows; their files are removed. `self` is this process's own marker. */
-export function sweepAborted({ self = '', env = process.env, nowMs = Date.now(), limit = 50 } = {}) {
+/**
+ * Markers of other dispatchers that are gone, as hook-timing rows; their files are removed. `self` is this process's own marker.
+ * `notify(orphan)` is called once for each gone PreToolUse marker (the call ran without its checks), with
+ * `{ at, event, tool, call, session_id, agent_id, cmd, nowMs }`; the dispatcher passes the one that queues the cutoff notice. A throw from it is ignored.
+ */
+export function sweepAborted({ self = '', env = process.env, nowMs = Date.now(), limit = 50, notify = null } = {}) {
   const rows = [];
   try {
     const dir = inflightDir(env);
@@ -125,6 +148,14 @@ export function sweepAborted({ self = '', env = process.env, nowMs = Date.now(),
         handlers: Array.isArray(m.handlers) ? m.handlers.length : 0, via: 'dispatch', mode: m.mode ?? null, outcome: 'aborted',
         out: false, chars: 0, wall_ms: 0, t0: Math.round(at), t1: Math.round(at), pid: m.pid,
       });
+      if (notify && m.event === 'PreToolUse') {
+        try {
+          notify({
+            at, event: m.event, tool: m.tool ?? null, call: m.call ?? null, session_id: String(m.session_id ?? ''),
+            agent_id: typeof m.agent_id === 'string' ? m.agent_id : '', cmd: typeof m.cmd === 'string' ? m.cmd : '', nowMs,
+          });
+        } catch { /* the notice is best effort */ }
+      }
     }
   } catch { /* no directory: nothing aborted */ }
   return rows;

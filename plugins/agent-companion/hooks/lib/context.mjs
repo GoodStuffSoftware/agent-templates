@@ -2275,6 +2275,14 @@ export function stateDir() {
   return d;
 }
 
+// The notice queue file of one lead session, or of one agent inside it (lib/runaway.mjs queueNotice / drainNotices). A path only: it
+// creates nothing, so a hook can ask "is anything queued?" with one existsSync before it loads anything heavy.
+export const queueSafe = (s) => String(s || 'unknown').replace(/[^A-Za-z0-9._-]/g, '_');
+export function noticeQueueFile(sessionId, agentId = '') {
+  const base = queueSafe(sessionId);
+  return join(stateRootPath(), 'state', 'runaway-queue', agentId ? `${base}.agent-${queueSafe(agentId)}.jsonl` : `${base}.jsonl`);
+}
+
 // USER-AUTHORED configuration — the one directory under the state root whose
 // contents a person chose rather than the plugin derived. Kept separate from
 // state/ precisely so the "safe to delete to reset history" advice that

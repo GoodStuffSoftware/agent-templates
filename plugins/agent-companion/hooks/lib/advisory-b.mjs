@@ -16,9 +16,9 @@ import {
 } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
-import { stateDir, telemetryDir, claudeDir, tailRecords, writeTextAtomic } from './context.mjs';
+import { stateDir, telemetryDir, claudeDir, tailRecords, writeTextAtomic, appendHookTimingRows } from './context.mjs';
 import { prunePromptCacheFiles } from './prompt-cache.mjs';
-import { resolveAgentTranscript } from './runaway.mjs';
+import { resolveAgentTranscript, drainNotices, renderNotices } from './runaway.mjs';
 import { parseStatus, lastAssistantText } from './status-line.mjs';
 import { crossSessionSenders, startsWithCrossSessionMessage, TAGS } from './cross-session.mjs';
 
@@ -325,6 +325,26 @@ export function overdueNotices(p, { minutes = OVERDUE_DEFAULT_MINUTES, now = Dat
 export const LONG_RUN_LOG = 'long-runs.jsonl';
 export const LONG_RUN_NOTICE_WINDOW_MS = 6 * 3600000;
 const LONG_RUN_TAIL_BYTES = 256 * 1024;
+
+// Hook cutoff notices (lib/runaway.mjs cutoffNoticeText, queued by the dispatcher's sweep): the lead's own queue for a lead payload, the
+// agent's queue for a subagent payload, so a subagent's orphan reaches that subagent only. Called at every PostToolUse tick, so the
+// no-notice path is one existsSync (drainNotices checks the queue file first) and nothing else. One telemetry row per delivery.
+export function cutoffNotices(p) {
+  try {
+    const sid = p && p.session_id;
+    if (!sid) return [];
+    const agent = typeof p.agent_id === 'string' ? p.agent_id : '';
+    const list = drainNotices(sid, agent);
+    if (!list.length) return [];
+    const now = Date.now();
+    appendHookTimingRows(list.map((text) => ({
+      at: new Date(now).toISOString(), hook: 'cutoff-notice', handler: 'cutoff-notice', event: 'PostToolUse', tool: typeof p.tool_name === 'string' ? p.tool_name : null,
+      call: typeof p.tool_use_id === 'string' && p.tool_use_id ? p.tool_use_id : null, session_id: String(sid), ...(agent ? { agent_id: agent } : {}),
+      group: null, handlers: 0, via: 'dispatch', mode: null, outcome: 'delivered', out: true, chars: String(text).length, wall_ms: 0, t0: now, t1: now,
+    })));
+    return [renderNotices(list)];
+  } catch { return []; }
+}
 
 export const leadLongRunText = (label, steps, minutes) =>
   `Long run: ${label} is at ${steps} steps${Number.isFinite(minutes) ? `, ${Math.max(0, Math.round(minutes))} min` : ''}. Nothing stops it.`;

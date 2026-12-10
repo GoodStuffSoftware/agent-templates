@@ -14,7 +14,7 @@ import { knowledgeSessionStart, knowledgePrompt, knowledgeAfterTool } from './li
 import { sharedResourcesNote, ensureLauncher, capacityNote } from './lib/resource-line.mjs';
 import { keepWarmToolNote, keepWarmPingNote, KEEP_WARM_MAX_DEFAULT_MIN } from './lib/keep-warm.mjs';
 import {
-  ledgerWrite, workerStatus, taskStopWrite, pruneState, overdueNotices, longRunNotices, logLongRunSummary, peerMessageNote, parseKnownPeers, liveSessionsNote, parseRelated, OVERDUE_DEFAULT_MINUTES,
+  ledgerWrite, workerStatus, taskStopWrite, pruneState, overdueNotices, longRunNotices, cutoffNotices, logLongRunSummary, peerMessageNote, parseKnownPeers, liveSessionsNote, parseRelated, OVERDUE_DEFAULT_MINUTES,
 } from './lib/advisory-b.mjs';
 
 const i = process.argv.indexOf('--event');
@@ -45,7 +45,10 @@ try {
   }
   // Knowledge action triggers (lib/knowledge-hook.mjs, docs/KNOWLEDGE.md section B): the after-tool channel also covers subagents.
   const kn = EVENT === 'tick' ? await knowledgeAfterTool(p) : EVENT === 'user-prompt' ? await knowledgePrompt(p) : EVENT === 'session-start' && !callerIsSubagent(p) ? (await knowledgeSessionStart(p)).context : '';
-  if (callerIsSubagent(p)) { if (kn) emit('PostToolUse', kn); passthrough(); }
+  // Hook cutoff notice (the dispatcher's sweep queues it when Claude Code killed a PreToolUse dispatcher and the call ran unchecked): delivered
+  // once at the next tool of the same session and agent, in the lead and in a subagent. No notice queued costs one existsSync.
+  const cut = EVENT === 'tick' ? cutoffNotices(p) : [];
+  if (callerIsSubagent(p)) { const t = [kn, ...cut].filter(Boolean).join('\n'); if (t) emit('PostToolUse', t); passthrough(); }
 
   if (EVENT === 'send') {
     if (!wantF10) passthrough();
@@ -106,6 +109,7 @@ try {
       } catch { /* advisory */ }
     }
     if (kn) parts.push(kn);
+    parts.push(...cut);
     if (parts.length) emit({ 'session-start': 'SessionStart', 'user-prompt': 'UserPromptSubmit', tick: 'PostToolUse' }[EVENT], parts.join('\n'));
   }
 } catch { /* fail open */ }
