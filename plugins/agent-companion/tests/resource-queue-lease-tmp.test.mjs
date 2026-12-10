@@ -193,3 +193,31 @@ test('status shows the lease temp folder: one short item in the text, a field in
     assert.equal(existsSync(tmpNoteFile(w.dir, lease.id)), false, 'release drops the note');
   } finally { rmSync(base, { recursive: true, force: true }); w.done(); }
 });
+
+test('a live Windows Job Object member keeps the folder at release; once it is gone the folder goes', { skip: process.platform !== 'win32' }, async () => {
+  const base = sandbox();
+  try {
+    const runWith = async (members) => {
+      const helper = {
+        snap: async () => [], ports: async () => [], close() {},
+        jobCreate: async () => ({ ok: true, q: { cpuMs: 0, total: 1, active: 1, pids: [process.pid] } }),
+        jobQuery: async () => ({ ok: true, cpuMs: 1, total: 1 + members.length, active: 1 + members.length, pids: [process.pid, ...members] }),
+      };
+      const h = harness({
+        base, request: { ...BASE_REQ, reapTree: true },
+        ledger: { reap: { policy: 'on', firstTickMs: 10, trackMs: 20 }, reapSeams: { table: () => members.map((pid) => ({ pid, ppid: 1, name: 'db.exe', creationTime: 1 })) } },
+      });
+      h.lease.trackable = true; h.lease.track = () => {};
+      Object.assign(h.io, { platform: 'win32', startHelper: () => helper, rules: { cpu: {}, rules: [] } });
+      return { h, code: await h.run() };
+    };
+    const dir = join(base, `ac-lease-${ID}`);
+    const a = await runWith([4321]);
+    assert.equal(a.code, 0);
+    assert.equal(existsSync(dir), true, 'a live job member keeps the folder');
+    assert.ok(a.h.seen.lines.some((l) => /still running/.test(l)));
+    const b = await runWith([]);
+    assert.equal(b.code, 0);
+    assert.equal(existsSync(dir), false, 'no member left: the folder goes');
+  } finally { rmSync(base, { recursive: true, force: true }); }
+});

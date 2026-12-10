@@ -310,6 +310,18 @@ test('rewrite: poll-guard judges bash-tail\'s stamp as of before this call, so t
   } finally { cleanup(); }
 });
 
+// 0.36.13: the pure-timer deny reads the caller's own run_in_background, not the flag step 0a sets when it rewrites a repeat wait.
+test('rewrite: a repeat foreground sleep 30 is rewritten to the background and not refused as a pure timer', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const p = () => payload({ agent_id: 'g-timer', tool_input: { command: 'sleep 30' } });
+    both(dir, p(), { ...at(0), ...REWRITE });
+    const b = both(dir, p(), { ...at(3), ...REWRITE });
+    assert.equal(decisionOf(b.tail), undefined, 'not a deny');
+    assert.equal(b.tail.json.hookSpecificOutput.updatedInput.run_in_background, true);
+  } finally { cleanup(); }
+});
+
 // 0.31.80: the worker-wait.jsonl row records the real outcome; release-watch counts action 'deny' rows as refusals.
 test('rewrite: the worker-wait row says stand-down when bash-tail rewrites, deny when poll-guard refuses', () => {
   const { dir, cleanup } = makeFixture();

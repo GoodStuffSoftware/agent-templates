@@ -3,17 +3,16 @@
 {
   // The base rules live in the plugin skill; this repo extends them.
   "config": { "extends": "./plugins/agent-companion/skills/docs-standard/markdownlint.jsonc" },
-  "customRules": ["markdownlint-rule-relative-links", "markdownlint-rule-search-replace"],
-  // Globs are applied in order, so the last line adds the new skill folder
-  // back after the plugin folder is excluded.
+  "customRules": ["markdownlint-rule-relative-links", "markdownlint-rule-search-replace", "./plugins/agent-companion/skills/docs-standard/size-caps.cjs"],
   "globs": [
     "**/*.md",
     "!node_modules/**",
     // Generated file: rebuilt from lessons/, never edited by hand.
     "!lessons/INDEX.md",
-    // Stage 2 (2026-12-07): the plugin is excluded until the 0.36.0 release
-    // merges, then it is linted and fixed. See docs/adr/0012-docs-standard.md.
-    "!plugins/agent-companion/**",
-    "plugins/agent-companion/skills/docs-standard/**/*.md"
+    // 2026-12-10: the licence is legal text (PolyForm Small Business 1.0.0),
+    // kept verbatim, so it is not restyled.
+    "!plugins/agent-companion/LICENSE.md",
+    // 2026-12-10: deliberate fixtures, some written to break the rules.
+    "!plugins/agent-companion/tests/fixtures/**"
   ]
 }
