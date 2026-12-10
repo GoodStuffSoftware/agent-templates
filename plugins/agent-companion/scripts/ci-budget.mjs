@@ -341,7 +341,7 @@ const CTX_KEYS = [
   'dir', 'budget', 'heavyCost', 'heavyMax', 'express', 'maxFull', 'pollMs', 'staleMs',
   'heartbeatMs', 'announceMs', 'sampleMs', 'off', 'legacyDir', 'foreignDirs', 'legacyUnits', 'heavyMaxWaitMs',
   'queueMaxWaitMs', 'ledgerRetryMs', 'expressMaxWaitMs', 'reserve', 'loadPct', 'sliceFactor', 'rules', 'session', 'project', 'freemem', 'totalmem', 'delay',
-  'reap', 'reapSeams', 'live', 'liveCfg', 'stuck', 'mirrorDir', 'jobCpu', 'sampleNote', 'jobReap',
+  'reap', 'reapSeams', 'live', 'liveCfg', 'stuck', 'mirrorDir', 'jobCpu', 'sampleNote', 'jobReap', 'helperPid', 'snapCostMs',
   'busyHalfLifeS', 'busyStaleS', 'rawSample',
 ];
 
@@ -1620,9 +1620,12 @@ function createLease(ctx, {
       try {
         const cfg = reapCfg(ctx);
         const t0 = Date.now();
-        const table = cfg.table();
+        // The helper (ac-proc) and its console host are the wrapper's own plumbing, never part of the lease's tree.
+        const table = withoutHelper(cfg.table(), helperPidOf(ctx));
         if (!Array.isArray(table)) return null;
-        const costMs = Date.now() - t0;
+        // The real cost of the snapshot (the helper's last `snap`), else the time this read took.
+        const snapMs = helperSnapMs(ctx);
+        const costMs = snapMs ?? Date.now() - t0;
         const tree = recordTree(table, ctx.pid, { prev: readTree(ctx.dir, id), now: ctx.now(), costMs });
         // Job Object (leg B), supplied by the wrapper: the lease's cpu total, and the live members. A job whose
         // members escaped the parent walk (a detached daemon) joins the recorded tree only when cpu.jobReap is on,
@@ -1802,7 +1805,7 @@ function createLease(ctx, {
       if (cfg.policy === 'off') return;
       const tree = readTree(ctx.dir, id);
       if (!tree) { removeTree(ctx.dir, id); return; }
-      const table = cfg.table();
+      const table = withoutHelper(cfg.table(), helperPidOf(ctx));
       if (!Array.isArray(table)) return; // unreadable: the tree stays for the orphan pass
       const result = reapTree({
         table, tree, selfPid: process.pid, policy: cfg.policy, never: cfg.never, kill: cfg.kill, why: 'release', lease: id, logDir: ctx.dir, now: ctx.now(),
@@ -1817,6 +1820,34 @@ function createLease(ctx, {
   // A pid-bound lease belongs to the bound pid: this process ending must not release it.
   const unregister = bindPid > 0 ? () => {} : register(ctx, () => lease.release());
   return lease;
+}
+
+/** The wrapper's native helper pid (resource-queue passes `helperPid`), or 0 when there is none. */
+function helperPidOf(ctx) {
+  try { const p = typeof ctx.helperPid === 'function' ? ctx.helperPid() : ctx.helperPid; return Number.isInteger(p) && p > 0 ? p : 0; } catch { return 0; }
+}
+
+/** The wall time of the helper's last snapshot in ms, or null when the wrapper has none. */
+function helperSnapMs(ctx) {
+  try { const v = typeof ctx.snapCostMs === 'function' ? ctx.snapCostMs() : null; return Number.isFinite(v) && v >= 0 ? v : null; } catch { return null; }
+}
+
+/**
+ * The process table without the helper's own pid and its direct children (its console host). Only that pid and its
+ * children are dropped, never another process, so the reaper still stops real leftovers. A table that is not an
+ * array, or no helper pid, comes back unchanged.
+ */
+export function withoutHelper(table, helperPid) {
+  if (!Array.isArray(table) || !(helperPid > 0)) return table;
+  return table.filter((r) => r.pid !== helperPid && r.ppid !== helperPid);
+}
+
+/**
+ * The next waiter poll delay. The head of the queue, or any change since the last poll (`sig` differs from
+ * `lastSig`), polls at the base interval; a waiter further back whose picture did not change polls at twice it.
+ */
+export function nextPollMs(baseMs, pos, sig, lastSig) {
+  return pos <= 0 || sig !== lastSig ? baseMs : baseMs * 2;
 }
 
 /**
@@ -2595,6 +2626,7 @@ export async function acquireResources(opts = {}) {
   const hintMs = Math.max(0, Number(opt('cloud_test_hint_min', 10)) || 0) * 60_000; let hinted = false;
   let excluded = 0; let lastTick = begin; let lastPolicy = false; // time held or passed over does not count toward the bounded wait
   let ledgerFailSince = null; // first poll in the current run of transient ledger errors
+  let lastSig = null; let pollDelay = ctx.pollMs; // waiter back-off: the base at the head or after a change, twice it otherwise
   try {
     for (;;) {
       try { // per-poll guard (body not re-indented, to keep the diff small): a transient ledger error skips this poll and keeps the ticket
@@ -2706,6 +2738,10 @@ export async function acquireResources(opts = {}) {
         if (hint) ctx.log(hint);
       }
       ledgerFailSince = null;
+      // The picture this poll saw: position, who holds and who waits, and which resources block. Volatile figures stay out.
+      const sig = [pos, state.leases.map((l) => l.id).sort().join(','), state.tickets.map((q) => q.id).join(','),
+        reasons.map((r) => `${r.resource ?? ''}:${r.kind ?? ''}`).join(',')].join('|');
+      pollDelay = nextPollMs(ctx.pollMs, pos, sig, lastSig); lastSig = sig;
       } catch (err) {
         if (granted) { // the lease exists: hand it over, whatever came after it; never fall through to a second grant
           dropTicket(); unregister();
@@ -2716,7 +2752,7 @@ export async function acquireResources(opts = {}) {
         ledgerFailSince ??= ctx.now();
         if (ctx.now() - ledgerFailSince >= ctx.ledgerRetryMs) { err.retriedMs = ctx.now() - ledgerFailSince; throw err; }
       }
-      await ctx.delay(ctx.pollMs);
+      await ctx.delay(pollDelay);
     }
   } catch (err) {
     if (err.code === 'EBUDGETTIMEOUT') throw err;

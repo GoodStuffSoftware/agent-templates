@@ -625,12 +625,14 @@ export function startHelper({ env = process.env, spawn = nodeSpawn, ensure = ens
  * consumer never reads old data as new (it then falls back). `snaps` counts the snapshots taken.
  */
 export function sharedSnapshot(helper, { ttlMs = 5000, now = Date.now, ports = false } = {}) {
-  let rows = null; let at = 0; let listen = null; let inflight = null; let snaps = 0; let mapped = null;
+  let rows = null; let at = 0; let listen = null; let inflight = null; let snaps = 0; let mapped = null; let lastSnapMs = null;
   const fresh = () => rows !== null && now() - at <= ttlMs;
   const take = async () => {
     try {
+      const t0 = now();
       const r = helper ? await helper.snap() : null;
       if (!Array.isArray(r)) return false;
+      lastSnapMs = Math.max(0, now() - t0);
       rows = r; at = now(); snaps += 1; mapped = null;
       listen = ports ? await helper.ports() : null;
       return true;
@@ -643,6 +645,8 @@ export function sharedSnapshot(helper, { ttlMs = 5000, now = Date.now, ports = f
     table: () => { if (!fresh()) return null; mapped ??= toProcessTable(rows); return mapped; },
     ports: () => (fresh() ? listen : null),
     get snaps() { return snaps; },
+    /** Wall time of the last successful `snap` in ms, or null before the first one. */
+    get lastSnapMs() { return lastSnapMs; },
   };
 }
 
