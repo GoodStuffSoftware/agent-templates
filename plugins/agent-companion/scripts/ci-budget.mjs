@@ -380,8 +380,17 @@ function stuckPolicy(ctx) {
 // kill seam; defaults are the real process snapshot and realKill. Resolved lazily, once per ctx, so a ledger call
 // that never reaps never reads an option. The process snapshot is slow (about 1.2 s on Windows) and is NEVER taken
 // while the admit lock is held: every call below runs after the ledger call that needed the lock has returned.
+// Tick schedule (queue timers, C.2): warm-up ticks at 3, 13, 23 and 33 s so the first measured use is ready at about
+// 33 s, then every 25 s while the lease changes. After 4 quiet steady ticks the delay goes to 40 s, then 60 s, and it
+// never exceeds REAP_MAX_TICK_MS. Any change snaps it back to 25 s. Bound: an orphan is swept within 60 s while any
+// lease is live, because every live lease ticks at least that often and every tick runs the orphan pass; .use and .prog
+// stay well inside their 150 s staleMs, so stuck flagging (prog.n >= 2) keeps two fresh readings.
 const REAP_FIRST_TICK_MS = 3_000;
+const REAP_WARM_STEP_MS = 10_000;
+const REAP_WARM_TICKS = 4; // ticks at 3, 13, 23, 33 s
 const REAP_TICK_MS = 25_000;
+const REAP_MAX_TICK_MS = 60_000;
+const REAP_QUIET_TICKS = 4; // quiet steady ticks before the delay grows
 
 /**
  * Read-only plan for `resource-queue.mjs reap --dry-run`: one snapshot, then for every recorded tree whose lease is
@@ -430,8 +439,34 @@ export function reapSettings(o = {}) {
     never: parseNever(r.never ?? ''),
     firstTickMs: r.firstTickMs ?? REAP_FIRST_TICK_MS,
     trackMs: r.trackMs ?? REAP_TICK_MS,
+    // A trackMs override (tests) without the new fields keeps one flat cadence.
+    warmStepMs: r.warmStepMs ?? r.trackMs ?? REAP_WARM_STEP_MS,
+    maxTrackMs: r.maxTrackMs ?? r.trackMs ?? REAP_MAX_TICK_MS,
     table: tableFn,
     kill: o.reapSeams?.kill ?? realKill,
+  };
+}
+
+/**
+ * The reap tick schedule: `first()` is the delay before the first tick, `next(changed)` the delay after a tick that did
+ * (`changed` true) or did not see the lease change. Warm-up, steady, back-off: see the note at REAP_FIRST_TICK_MS.
+ * No timer of its own: the caller reschedules its one setTimeout with these delays.
+ */
+export function makeTickSchedule(cfg) {
+  const trackMs = cfg.trackMs; const maxMs = Math.max(trackMs, cfg.maxTrackMs ?? trackMs);
+  const midMs = Math.min(maxMs, Math.round(trackMs * 1.6));
+  let ticks = 0; let quiet = 0;
+  return {
+    first: () => cfg.firstTickMs,
+    next(changed) {
+      ticks += 1;
+      if (ticks < REAP_WARM_TICKS) return cfg.warmStepMs; // still warming up: a change does not shorten a 10 s step
+      if (ticks === REAP_WARM_TICKS) { quiet = 0; return trackMs; }
+      if (changed) { quiet = 0; return trackMs; }
+      quiet += 1;
+      return quiet < REAP_QUIET_TICKS ? trackMs : quiet === REAP_QUIET_TICKS ? midMs : maxMs;
+    },
+    get quiet() { return quiet; },
   };
 }
 
@@ -1556,6 +1591,7 @@ function createLease(ctx, {
     if (rateState.over) u.over = true;
     if (rateState.rate) u.rate = rateState.rate;
   }
+  let trackChanged = false; let lastPidKey = null; let lastJobKey = null; let lastCores = null; // change signal of track()
   const progress = makeProgressTracker(PROG_DEFAULTS, { ioOf: procIo }); // stuck-holder detector: cpu / io / spawn / output, fed by track()
   try { writeFileSync(hbFile, String(t0)); } catch { /* best effort: heartbeatAt in the lease still counts */ }
   if (monitored) { try { writeFileSync(actFile, `${t0} ${t0}`); } catch { /* best effort */ } }
@@ -1653,6 +1689,7 @@ function createLease(ctx, {
     get trackable() { return !released && !disowned && bindPid === 0 && kind === 'run' && reapCfg(ctx).policy !== 'off'; },
     /** Reap tick (called by the wrapper's timer, never by the heartbeat thread): one snapshot, record the tree, then the orphan pass. */
     track() {
+      trackChanged = false;
       if (!lease.trackable) return null;
       try {
         const cfg = reapCfg(ctx);
@@ -1676,7 +1713,13 @@ function createLease(ctx, {
             tree.procs.push({ pid: r.pid, creationTime: r.creationTime, image: r.name, parentPid: r.ppid });
           }
         }
-        if (tree) writeTree(ctx.dir, id, tree);
+        // Skip the write while the pid set is unchanged: the recorded tree is what it was.
+        const pidKey = tree ? tree.procs.map((p) => `${p.pid}:${p.creationTime}`).sort().join(',') : null;
+        const pidsChanged = pidKey !== lastPidKey;
+        if (tree && pidsChanged) { writeTree(ctx.dir, id, tree); lastPidKey = pidKey; }
+        const jobKey = jc ? `${jc.total ?? ''}/${jc.active ?? ''}` : null;
+        let changed = pidsChanged || jobKey !== lastJobKey;
+        lastJobKey = jobKey;
         // Measured cpu already comes from the job total; measured RAM and progress must see the same processes, so the measuring
         // tree is the recorded tree plus the job's live members (a detached child the parent walk cannot reach).
         // The reap tree written above is unchanged: cpu.jobReap alone decides what the reaper may stop.
@@ -1689,6 +1732,9 @@ function createLease(ctx, {
           if (u) {
             try { rateStep(u, rec.units + rec.heavy * ctx.heavyCost); } catch { /* the rate is best effort */ }
             writeUse(ctx.dir, id, u);
+            if (lastCores !== null && Math.abs(u.cpu - lastCores) >= 1) changed = true;
+            lastCores = u.cpu;
+            if (rateState.over) changed = true; // an over-declared lease is watched at the steady rate
           }
         }
         if (tree) {
@@ -1696,9 +1742,12 @@ function createLease(ctx, {
           if (pr) writeProg(ctx.dir, id, pr);
         }
         reapOrphanPass(ctx, 'orphan', table);
+        trackChanged = changed;
         return tree;
       } catch { return null; }
     },
+    /** True when the last track() saw the lease change (pid set, job counts, measured cores by 1+, or over-declared). The wrapper's tick schedule reads it. */
+    get changed() { return trackChanged; },
     /**
      * Change this lease's size. `spec` is a number (plain units) or
      * {units, heavy, label}. A shrink applies at once. A grow goes through

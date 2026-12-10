@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { appendRotatingJsonl } from './resource-rules.mjs';
 
 export const LIVE_DEFAULTS = Object.freeze({
-  warmN: 3, // valid cpu samples before a lease's charge follows its measure (~80 s of 25 s ticks)
+  warmN: 3, // valid cpu samples before a lease's charge follows its measure (~33 s: warm-up ticks at 3, 13, 23 and 33 s)
   winN: 4, // the charge is the max over this many latest samples
   staleMs: 150_000, // a measure older than this is not trusted: declared charge again
   floor: 1, // a holder never costs less than this many units

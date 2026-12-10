@@ -30,7 +30,7 @@ import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from
 import { constants as osConstants } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, REENTRY_ENV, BOX_ENV, reapSettings, reapPlan, defaultReapTable,
+  acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, REENTRY_ENV, BOX_ENV, reapSettings, makeTickSchedule, reapPlan, defaultReapTable,
   reserveResource, unreserveResource, holdMine, resumeMine, releaseLease,
 } from './ci-budget.mjs';
 import {
@@ -471,16 +471,17 @@ export async function runUnderQueue({
   if (wantsReap) {
     const rc = reapSettings(ledger);
     let lastProbe = -Infinity;
+    const schedule = makeTickSchedule(rc);
     const tick = async () => {
       if (stopped || lease.released || lease.checkCleared()) return; // released from outside: stop tracking, the child finishes unleased
       if (shared) await Promise.all([shared.refresh(), sampler.job?.refresh()]); // ONE snapshot (and one job read) for this tick: track() and the probe below both read it
       if (stopped || lease.released) return;
       try { lease.track(); } catch { /* best effort */ }
       if (probeOnTrack && Date.now() - lastProbe >= sampleMs / 2) { lastProbe = Date.now(); try { probeOnce(); } catch { /* best effort */ } }
-      reapTimer = setTimeout(tick, rc.trackMs);
+      reapTimer = setTimeout(tick, schedule.next(lease.changed));
       reapTimer.unref?.();
     };
-    reapTimer = setTimeout(tick, rc.firstTickMs);
+    reapTimer = setTimeout(tick, schedule.first());
     reapTimer.unref?.();
   }
 

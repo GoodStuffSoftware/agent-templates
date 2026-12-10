@@ -190,7 +190,7 @@ const wrapperRun = async ({ rules, helper, probe, ledger, rulesCpu, order }) => 
   let ctx = null; let child = null; let ticks = 0;
   const lease = {
     id: 'lease1', dir: '', trackable: true, bound: false, off: false, cleared: false, released: false,
-    track() { ticks += 1; (lease.notes ??= []).push(ctx.sampleNote()); (lease.jobs ??= []).push(ctx.jobCpu()); if (ticks >= 3) setImmediate(() => child.emit('exit', 0, null)); },
+    track() { ticks += 1; lease.ticks = ticks; (lease.notes ??= []).push(ctx.sampleNote()); (lease.jobs ??= []).push(ctx.jobCpu()); if (ticks >= 3) setImmediate(() => child.emit('exit', 0, null)); },
     release() { this.released = true; }, checkCleared: () => false,
     recordActivity(_at, _act, ev) { (lease.evs ??= []).push(ev); },
   };
@@ -374,4 +374,15 @@ test('track(): measured RAM includes job members the parent walk cannot reach; t
   assert.equal(noList.ramMb, 100, 'no pid list: the recorded tree alone (the old behaviour)');
   const wrapperOnly = await run({ pids: [WRAPPER, CHILD], jobReap: false });
   assert.equal(wrapperOnly.ramMb, 100, 'the wrapper is never added from the job list');
+});
+
+test('wrapper: jobReap takes one last tick after the command ends (a daemon started since the last tick is recorded); off, it does not', async () => {
+  const helper = baseHelper({
+    jobCreate: async () => ({ ok: true, q: { cpuMs: 0, total: 1, active: 1, pids: [process.pid] } }),
+    jobQuery: async () => ({ ok: true, cpuMs: 0, total: 1, active: 1, pids: [process.pid] }),
+  });
+  const on = await wrapperRun({ helper, rulesCpu: { jobReap: true }, probe: () => null });
+  assert.equal(on.lease.ticks, 4, 'three scheduled ticks, then the last one before the helper closes');
+  const off = await wrapperRun({ helper, rulesCpu: { jobReap: false }, probe: () => null });
+  assert.equal(off.lease.ticks, 3);
 });
