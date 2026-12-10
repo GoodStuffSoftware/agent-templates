@@ -36,6 +36,7 @@ import { loopDenyReason } from './lib/loop-alternatives.mjs';
 import {
   evaluate, POLL_TOOLS, TAIL_BYTES, workerWaitPattern, workerWaitHint, workerWaitDenyText, workerWaitDecision,
   workerWaitMode, WORKER_WAIT_WINDOW_MINUTES,
+  ghWatchMode, ghWatchTargets, ghWatchKey, ghWatchTtlMs, ghWatchFresh, ghWatchDenyText,
 } from './lib/poll-guard.mjs';
 
 // The clock; AGENT_COMPANION_FAKE_NOW (an ISO time) moves it for tests.
@@ -43,6 +44,26 @@ function fakeNowMs() {
   const fake = process.env.AGENT_COMPANION_FAKE_NOW;
   if (fake) { const t = Date.parse(fake); if (Number.isFinite(t)) return t; }
   return Date.now();
+}
+
+// One claim on a gh watch target: { ok: true } (this call holds the claim now, or it is its own re-check) or { ok: false, stamp } (a
+// fresh claim by another call). The claim is a stamp; claimOnce on a key made of the stale stamp's time decides between concurrent
+// callers (parallel hooks of one assistant turn), so exactly one of them wins a stale or empty key. A loser waits a few ms for the
+// winner's stamp; if none comes (the winner died) the loser takes the claim itself, so a crash never locks a key.
+function claimGhWatch(key, ttlMs, now, p) {
+  if (!key) return { ok: true };
+  const mine = { t: now, ttl: ttlMs, id: typeof p.tool_use_id === 'string' ? p.tool_use_id : null, s: String(p.session_id ?? ''), a: String(p.agent_id ?? '') };
+  const prev = readStamp(key);
+  if (ghWatchFresh(prev, now)) return prev.id && prev.id === mine.id ? { ok: true } : { ok: false, stamp: prev };
+  const gen = key + '-after-' + (prev && Number.isFinite(prev.t) ? prev.t : 0);
+  if (claimOnce(gen)) { writeStamp(key, mine); return { ok: true }; }
+  for (let i = 0; i < 10; i++) {
+    try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); } catch { /* no wait */ }
+    const s = readStamp(key);
+    if (ghWatchFresh(s, now)) return { ok: false, stamp: s };
+  }
+  writeStamp(key, mine);
+  return { ok: true };
 }
 
 // The hint, and NO permissionDecision: "allow" would also skip the permission
@@ -92,6 +113,31 @@ try {
       if (pd) {
         try { recordDenial(pd.kind, p, pd.detail, 'deny'); } catch { /* telemetry never blocks */ }
         deny(pd.message);
+      }
+    } catch { /* fail open */ }
+    // gh watch guard (0.36.16, option gh_watch_guard deny | off): while a fresh claim exists for the same repo and run (or PR), a
+    // second `gh run watch` / `gh pr checks --watch` from ANY caller (lead or subagent, any session) is refused; see ghWatch* in
+    // lib/poll-guard.mjs. Only for a command that mentions `gh ` (the hot path pays nothing else). Reviewer sessions are exempt. The claim is a
+    // stamp (readStamp / writeStamp / claimOnce) keyed gh-watch-<repo>-<id>, not by agent. Fail-open: any error passes the call.
+    try {
+      const cmdText = p.tool_input && typeof p.tool_input.command === 'string' ? p.tool_input.command : '';
+      if (/gh\s/i.test(cmdText) && !isReviewerSession() && ghWatchMode(optNoHoldout('gh_watch_guard', 'deny')) === 'deny') {
+        const targets = ghWatchTargets(cmdText).filter((t) => t.id);
+        if (targets.length) {
+          const cwd = typeof p.cwd === 'string' && p.cwd ? p.cwd : process.cwd();
+          const now = fakeNowMs();
+          const ttl = ghWatchTtlMs(cmdText);
+          for (const t of targets) {
+            const claim = claimGhWatch(ghWatchKey(t, cwd), ttl, now, p);
+            if (claim.ok) continue;
+            appendLog('worker-wait.jsonl', {
+              ts: new Date().toISOString(), session_id: p.session_id || null, agent_id: p.agent_id,
+              agent_type: p.agent_type || null, tool: toolName, kind: 'gh-watch', first: false, action: 'deny',
+            });
+            try { recordDenial('gh-watch', p, `second ${t.sub === 'run' ? 'run' : 'PR'} watch on a claimed target`); } catch { /* telemetry never blocks */ }
+            deny(ghWatchDenyText(process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url)), t, claim.stamp && claim.stamp.t));
+          }
+        }
       }
     } catch { /* fail open */ }
     if (toolName === 'Bash') {

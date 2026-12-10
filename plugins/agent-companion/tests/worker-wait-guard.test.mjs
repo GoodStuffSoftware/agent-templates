@@ -43,7 +43,8 @@ test('first poll gets the hint only, and the hint warns that a repeat is refused
     assert.match(ctxOf(a), /One-wait rule for workers/);
     assert.match(ctxOf(a), /is refused/);
     assert.match(ctxOf(a), /run_in_background/);
-    assert.match(ctxOf(a), /gh run watch/);
+    assert.match(ctxOf(a), /pr-wait\.mjs/);
+    assert.doesNotMatch(ctxOf(a), /gh run watch/, 'the sanctioned wait never advertises a gh watch (0.36.16)');
     assert.doesNotMatch(ctxOf(a), /STATUS: partial|the lead waits/);
     assert.equal(denialsOf(dir).length, 0);
     assert.deepEqual(rowsOf(dir).map((r) => [r.first, r.action]), [[true, 'hint']]);
@@ -60,7 +61,7 @@ test('a repeat by the same agent inside the window is denied, names the sanction
     const why = b.json.hookSpecificOutput.permissionDecisionReason;
     assert.match(why, /run_in_background/);
     assert.match(why, /scripts\/pr-wait\.mjs/);
-    assert.match(why, /gh run watch/);
+    assert.doesNotMatch(why, /gh run watch/, 'the sanctioned wait never advertises a gh watch (0.36.16)');
     assert.doesNotMatch(why, /STATUS: partial|the lead waits/);
     const d = denialsOf(dir);
     assert.equal(d.length, 1);

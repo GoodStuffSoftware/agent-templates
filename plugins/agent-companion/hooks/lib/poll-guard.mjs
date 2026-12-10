@@ -18,11 +18,13 @@
 //     Monitor's own docs distinguish a genuine recurring-event stream from
 //     re-arming as a substitute for a single completion wait.
 //
-// This module is pure (no I/O, no process.exit) so it is unit-testable
+// This module is pure (no process.exit; the only reads are the few files ghRepoIdentity() looks at) so it is unit-testable
 // without spawning a child process; hooks/poll-guard.mjs is the thin
 // PreToolUse wrapper that feeds it real stdin + a transcript tail.
 
 import { followEndsOnItsOwn } from './follow-wait.mjs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 
 export const POLL_TOOLS = ['ScheduleWakeup', 'Monitor'];
 
@@ -374,13 +376,169 @@ export function workerWaitPattern(command, { background = false } = {}) {
 }
 
 // The sanctioned wait, named in both the hint and the deny: one run_in_background command that
-// notifies on finish. pr-wait.mjs covers a PR (or, with --run, a run id or branch); for a
-// main-branch run a background `gh run watch` does the same job.
+// notifies on finish. pr-wait.mjs covers a PR (or, with --run, a run id or branch), main-branch runs
+// included. 0.36.16: it never advertises `gh run watch` (3 s polls, see the gh watch guard below).
 function sanctionedWait(pluginRoot) {
   const root = String(pluginRoot || '<plugin>').replace(/\\/g, '/').replace(/\/+$/, '');
   return 'Run the wait as ONE command with run_in_background (it notifies when it finishes), then wait for ' +
-    'that completion notice: for a PR or CI run, node "' + root + '/scripts/pr-wait.mjs" <pr|branch> ' +
-    '(or --run <run-id|branch>); for a main-branch run, gh run watch <run-id> in the background.';
+    'that completion notice: for a PR, a branch or a CI run (a main-branch run too), node "' + root + '/scripts/pr-wait.mjs" <pr|branch> ' +
+    '(or --run <run-id|branch>).';
+}
+
+// --- gh watch guard (0.36.16) -------------------------------------------------------------------------------------------
+//
+// On 2026-12-10 one worker ran 13 parallel `gh run watch <id>` on one run. Each polls every 3 s with 2+ REST calls per poll, and
+// together they emptied the account's 5,000/hour REST limit. Two measures, both fail-open:
+//   1. Dedupe: while a fresh claim exists for the same repo and run (or PR), a second watch from ANY caller, in ANY session, is
+//      refused. The claim is a stamp keyed gh-watch-<repo>-<id> (hooks/poll-guard.mjs writes and checks it); its TTL is the command's
+//      `timeout N`, else 10 minutes.
+//   2. Interval floor: a watch that passes gets `--interval 30` (hooks/bash-tail.mjs, silently, through updatedInput).
+// This part is the pure read of a command: what it watches, the claim key and TTL, the rewritten command, the deny text.
+
+export const GH_WATCH_DEFAULT_TTL_MS = 10 * 60 * 1000;
+export const GH_WATCH_MAX_TTL_MS = 6 * 60 * 60 * 1000; // a typo'd `timeout 999999` must not park a claim for days
+export const GH_WATCH_MIN_INTERVAL_S = 30;
+
+// off | deny, from option gh_watch_guard (a plugin option of false or "off" reads as off).
+export function ghWatchMode(v) {
+  const s = String(v ?? 'deny').trim().toLowerCase();
+  return s === 'off' || s === 'false' || s === '0' || s === 'no' || s === 'none' || s === 'disabled' ? 'off' : 'deny';
+}
+
+const GH_WATCH_RE = /(?<![\w./-])(gh\s+(?:run\s+watch|pr\s+checks))\b([^\n;&|)]*)/gi;
+const GH_VALUE_FLAGS = new Set(['-R', '--repo', '-i', '--interval', '--json', '-q', '--jq', '-t', '--template']);
+const GH_URL_RE = /github\.com\/([^/\s]+\/[^/\s]+)\/(?:pull|actions\/runs)\/(\d+)/i;
+const unquote = (t) => t.replace(/^["']+|["']+$/g, '');
+
+// One match's arguments: { watch, repo, id, interval } (interval: null = no flag, NaN = a value this cannot read).
+function parseGhArgs(sub, argText) {
+  const toks = argText.split(/\s+/).filter(Boolean);
+  let watch = /^gh\s+run/i.test(sub);
+  let repo = null; let id = null; let interval = null;
+  for (let i = 0; i < toks.length; i++) {
+    const t = unquote(toks[i]);
+    if (/^(?:\d*>|&>|<|#)/.test(t)) break; // a redirect or comment ends the arguments
+    if (t.startsWith('-')) {
+      let name = t; let val = null;
+      const eq = t.indexOf('=');
+      if (t.startsWith('--') && eq > 0) { name = t.slice(0, eq); val = t.slice(eq + 1); } else if (!t.startsWith('--') && t.length > 2 && GH_VALUE_FLAGS.has(t.slice(0, 2))) { name = t.slice(0, 2); val = t.slice(2).replace(/^=/, ''); }
+      if (GH_VALUE_FLAGS.has(name) && val === null) val = unquote(toks[++i] ?? '');
+      else if (val !== null) val = unquote(val);
+      if (name === '-w' || name === '--watch') { if (val === null || val === 'true') watch = true; } else if (name === '-R' || name === '--repo') repo = val || null;
+      else if (name === '-i' || name === '--interval') interval = val !== null && /^\d+(?:\.\d+)?$/.test(val) ? Number(val) : NaN;
+    } else if (id === null) {
+      const u = GH_URL_RE.exec(t);
+      if (u) { repo = repo || u[1]; id = u[2]; } else id = t;
+    }
+  }
+  if (id !== null && /[$`(]/.test(id)) id = null; // a shell variable or substitution: the id is not known here
+  return { watch, repo, id, interval };
+}
+
+// The gh watches in a command, in order: [{ sub, repo, id, interval, ... }]. Empty for anything else, and for
+// `echo "gh run watch 1"` (quoted text is not a command; scanText strips it, wrapper bodies stay). `edit` is the
+// match's place in the raw command, present only when raw and scanned text agree on the matches (a rewrite needs it).
+export function ghWatchTargets(command) {
+  try {
+    const raw = String(command || '');
+    if (!/gh\s+(?:run\s+watch|pr\s+checks)/i.test(raw) || /pr-wait\.mjs/.test(raw)) return [];
+    const s = scanText(raw);
+    const scanned = [...s.matchAll(GH_WATCH_RE)];
+    if (!scanned.length) return [];
+    const rawMs = [...raw.matchAll(GH_WATCH_RE)];
+    const aligned = rawMs.length === scanned.length;
+    const out = [];
+    for (const m of aligned ? rawMs : scanned) {
+      const a = parseGhArgs(m[1], m[2]);
+      if (!a.watch) continue;
+      out.push({ sub: /^gh\s+run/i.test(m[1]) ? 'run' : 'pr', ...a, ...(aligned ? { edit: { headEnd: m.index + m[1].length, argStart: m.index + m[0].length - m[2].length, args: m[2] } } : {}) });
+    }
+    return out;
+  } catch { return []; }
+}
+
+// The command's `timeout N[smhd]` as ms (the TTL of its claim), else 10 minutes.
+export function ghWatchTtlMs(command) {
+  try {
+    const s = scanText(String(command || ''));
+    const m = /(?:^|[;&|(\s])timeout\s+((?:-[^\s]+\s+)*)(\d+(?:\.\d+)?)([smhd]?)(?=\s)/i.exec(s);
+    if (m) {
+      const ms = Number(m[2]) * UNIT_SECONDS[(m[3] || 's').toLowerCase()] * 1000;
+      if (Number.isFinite(ms) && ms > 0) return Math.min(ms, GH_WATCH_MAX_TTL_MS);
+    }
+  } catch { /* the default */ }
+  return GH_WATCH_DEFAULT_TTL_MS;
+}
+
+// The repo a watch without -R belongs to: the main checkout of the git repo around cwd (a worktree reads as its main
+// checkout), as a short key part. Best effort; '_' when nothing is found.
+export function ghRepoIdentity(cwd) {
+  try {
+    let dir = String(cwd || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    for (let i = 0; dir && i < 40; i++) {
+      const g = dir + '/.git';
+      if (existsSync(g)) {
+        let main = dir;
+        if (statSync(g).isFile()) {
+          const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(g, 'utf8'));
+          if (m) main = m[1].trim().replace(/\\/g, '/').split('/.git/worktrees/')[0];
+        }
+        return main.split('/').filter(Boolean).pop() + '-' + createHash('sha1').update(main.toLowerCase()).digest('hex').slice(0, 8);
+      }
+      const up = dir.replace(/\/[^/]*$/, '');
+      if (up === dir) break;
+      dir = up;
+    }
+  } catch { /* '_' */ }
+  return '_';
+}
+
+// The claim key for one target: gh-watch-<repo>-<id>, or null when the id is not known (no dedupe then).
+export function ghWatchKey(target, cwd) {
+  if (!target || !target.id) return null;
+  const repo = target.repo ? String(target.repo).toLowerCase() : ghRepoIdentity(cwd);
+  return 'gh-watch-' + repo + '-' + String(target.id).toLowerCase();
+}
+
+// A claim is fresh while now is inside [t, t + ttl). A stamp that is not a claim reads as stale.
+export function ghWatchFresh(stamp, nowMs) {
+  if (!stamp || !Number.isFinite(stamp.t) || !Number.isFinite(stamp.ttl)) return false;
+  const age = nowMs - stamp.t;
+  return age > -60000 && age < stamp.ttl;
+}
+
+// The command with the interval floor applied to each watch: no --interval gets `--interval 30` right after the subcommand, one
+// under 30 is raised to 30; 30 and up (-i 60), and a value this cannot read, stay. null when nothing changes.
+export function ghWatchIntervalRewrite(command, targets = ghWatchTargets(command)) {
+  try {
+    let out = String(command);
+    let changed = false;
+    for (const t of [...targets].reverse()) {
+      if (!t.edit) continue;
+      if (t.interval === null) {
+        out = out.slice(0, t.edit.headEnd) + ' --interval ' + GH_WATCH_MIN_INTERVAL_S + out.slice(t.edit.headEnd);
+        changed = true;
+      } else if (Number.isFinite(t.interval) && t.interval < GH_WATCH_MIN_INTERVAL_S) {
+        const args = t.edit.args.replace(/((?:^|\s)(?:--interval(?:=|\s+)|-i(?:=|\s*)))(["']?)(\d+(?:\.\d+)?)\2/, (_, a, q) => a + q + GH_WATCH_MIN_INTERVAL_S + q);
+        if (args === t.edit.args) continue;
+        out = out.slice(0, t.edit.argStart) + args + out.slice(t.edit.argStart + t.edit.args.length);
+        changed = true;
+      }
+    }
+    return changed ? out : null;
+  } catch { return null; }
+}
+
+// The refusal. startedMs: when the claim was made (the other task's watch). Plain words; names pr-wait, never a gh watch.
+export function ghWatchDenyText(pluginRoot, target, startedMs) {
+  const root = String(pluginRoot || '<plugin>').replace(/\\/g, '/').replace(/\/+$/, '');
+  const run = target.sub === 'run';
+  const repo = target.repo ? ' --repo ' + target.repo : '';
+  const cmd = 'node "' + root + '/scripts/pr-wait.mjs" ' + (run ? '--run ' : '') + target.id + repo;
+  const at = Number.isFinite(startedMs) ? ' (started ' + new Date(startedMs).toISOString().slice(11, 16) + ' UTC)' : '';
+  return '[agent-companion] Refused: another task is already watching this ' + (run ? 'run' : 'PR\'s checks') + at + '. Do not start a second watcher: ' +
+    'each one polls GitHub every 3 seconds, and parallel watchers emptied the account\'s 5,000/hour GitHub REST limit on 2026-12-10. ' +
+    'Wait for that task\'s completion notice, or run ' + cmd + ' in the background (one slow poll that ends on its own timeout).';
 }
 
 export function workerWaitHint(pluginRoot, { denyRepeat = false, windowMinutes = WORKER_WAIT_WINDOW_MINUTES } = {}) {

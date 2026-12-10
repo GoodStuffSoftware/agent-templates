@@ -66,6 +66,7 @@ import { followWaitDeny } from './lib/follow-wait.mjs';
 import { waitCapRewrite, WAIT_REWRITE_NOTE } from './lib/wait-cap.mjs';
 import { tailWaitApplies, tailRewritesWait, tailStampKey, windowMinutesOpt, permissionHit } from './lib/worker-wait-rewrite.mjs';
 import { readStamp, writeStamp } from './lib/subagent-context.mjs';
+import { ghWatchMode, ghWatchTargets, ghWatchKey, ghWatchFresh, ghWatchIntervalRewrite } from './lib/poll-guard.mjs';
 import { gateDecision, gateMode, DEFAULT_GATE_MODE, TELEMETRY_STREAM as GATE_STREAM } from './lib/resource-gate.mjs';
 import { resolve as resolvePath, join as joinPath } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -188,13 +189,43 @@ let callerCommand = null; // the command exactly as the caller wrote it (the fal
 let hookPayload = {};
 let finalCap = 0; // option max_wrapped_command_chars, applied to the final command in finish()
 let gateText = null; // additionalContext from step 1 (hint mode, rewrite note)
+let ghCtx = null; // { p, isPs } of this call, for the gh watch interval floor in finish()
 let busyNote = null; // the busy-loop note (step 0a-busy): step 1 sets gateText afresh, and this note must survive it
+
+// 0.36.16 interval floor: a gh watch (`gh run watch`, `gh pr checks --watch`) with no --interval, or one under 30, gets `--interval 30`,
+// silently (no note). Only when no other rewrite applies (one updatedInput survives a call: finish() has no wrapped command, no
+// gate or step-0 rewrite, no background rewrite), only in Bash, and not for a call poll-guard.mjs refuses (a fresh claim by another call
+// on the same target; that hook writes the claim and denies). Option gh_watch_guard (deny | off). Fail-open: the command runs as written.
+function ghIntervalFloor(p) {
+  const c = input.command;
+  if (typeof c !== 'string' || !/gh\s/i.test(c) || ghWatchMode(optNoHoldout('gh_watch_guard', 'deny')) === 'off' || isReviewerSession()) return null;
+  const targets = ghWatchTargets(c);
+  if (!targets.length) return null;
+  const fake = Date.parse(process.env.AGENT_COMPANION_FAKE_NOW || '');
+  const now = Number.isFinite(fake) ? fake : Date.now();
+  const cwd = typeof p.cwd === 'string' && p.cwd ? p.cwd : process.cwd();
+  const id = typeof p.tool_use_id === 'string' && p.tool_use_id ? p.tool_use_id : null;
+  for (const t of targets) {
+    const key = ghWatchKey(t, cwd);
+    const s = key ? readStamp(key) : null;
+    // A fresh claim that is not this call's own: poll-guard refuses this call, so there is nothing to rewrite.
+    if (ghWatchFresh(s, now) && !(id ? s.id === id : Math.abs(now - s.t) < 1000)) return null;
+  }
+  const rewritten = ghWatchIntervalRewrite(c, targets);
+  if (!rewritten) return null;
+  appendLog('worker-wait.jsonl', {
+    ts: new Date().toISOString(), session_id: p.session_id || null, agent_id: p.agent_id,
+    agent_type: p.agent_type || null, tool: p.tool_name, kind: 'gh-watch', first: false, action: 'rewrite',
+  });
+  return rewritten;
+}
 
 // What the call becomes once the tail step is done (or skipped): the gate's
 // rewrite and note if there were any, otherwise nothing at all.
 function finish(command, extra = {}) {
   const out = { hookEventName: 'PreToolUse' };
   let cmd = command ?? gateCommand ?? (origCommand ? input.command : null);
+  if (cmd === null && ghCtx && !ghCtx.isPs && !bgRewrite) { try { cmd = ghIntervalFloor(ghCtx.p); } catch { cmd = null; } }
   // Final size guard: the cap applies to what is actually sent, after every rewriter has run, so chained rewrites cannot
   // stack past it. Over the cap the call runs as the caller wrote it. A caller command that was already over the cap is left to the
   // rewriters, as on 0.36.10 (the step 0 safety rewrite of `git worktree remove` must still apply).
@@ -227,7 +258,7 @@ if (IS_MAIN) try {
   const capNum = Number(opt('max_wrapped_command_chars', WRAP_MAX_CHARS_DEFAULT));
   const capChars = Number.isFinite(capNum) && capNum > 0 ? capNum : 0;
   finalCap = capChars;
-  callerCommand = input.command; hookPayload = p;
+  callerCommand = input.command; hookPayload = p; ghCtx = { p, isPs };
   let sizeCapped = 0; // the wrapped length when the gate's rewrite was refused for size
 
   // ---- step 0: worktree remove over junctions (scripts/worktree-remove-safe.mjs) ---------
