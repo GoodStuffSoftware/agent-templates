@@ -298,6 +298,23 @@ The wrapper of a `run` lease records its process tree (pid + creation time) in `
 
 **`reaps.jsonl`** (ledger dir, rotates at 512 KB): one row per process `{ts, mode: 'kill'|'would-kill', why, lease, pid, image, creationTime, parentPid, memMb, how: 'recorded'|'descendant', ok}`. The wrapper prints one stderr line when it stops something.
 
+### Per-lease temp folder
+
+A command run under a lease gets its own temp folder: `<base>/ac-lease-<lease id>`, set as `TEMP`, `TMP` and `TMPDIR` in its environment (one key each, whatever the casing of the inherited names) and also as `AC_LEASE_TMP`. The queue creates it before the command starts and removes it when the lease ends. Point the base at a folder your antivirus already excludes and the temp files of every queued test and build stop being scanned; nothing piles up in the shared temp folder either.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `lease_tmp_dir` | empty (`os.tmpdir()`) | The base folder. `off` (also `0`, `false`, `no`, `none`) leaves `TEMP` untouched. |
+| `lease_tmp_stale_hours` | `24` | Age after which a leftover folder is swept. |
+
+Example: `lease_tmp_dir` = `D:\ac-tmp` (Windows) or `/var/tmp/ac` (elsewhere).
+
+- **Cannot create or write the base:** the run keeps its normal temp folder, one line goes to the queue's log (stderr), and the run is never failed over it.
+- **Nested runs** (a queued command that starts another) reuse the outer lease's folder: no new folder, and the inner run never removes it.
+- **Removal** happens at release, after the reap step. If a process of the lease is still running (a Job Object member on Windows, a recorded tree process elsewhere), for example a detached database server, the folder stays. A locked file that blocks the removal also leaves it; neither is an error.
+- **Stale sweep:** the same release also removes leftover `ac-lease-<id>` folders under the base whose lease and recorded tree are gone and that are older than `lease_tmp_stale_hours`. At most once an hour machine-wide (stamp file `leasetmp-sweep.stamp` in the ledger directory); no timer or watcher. Only `<base>/ac-lease-*` is ever touched.
+- **Status:** `resource-queue.mjs status` prints `tmp <path>` on each lease's line, and `status --json` has it as the holder's `tmp` field (`null` when the lease has no folder). The path is kept in `lease-<id>.tmpdir` in the ledger directory while the lease runs.
+
 ## Part 3: the CLI, the launcher and the status schema
 
 ### CLI

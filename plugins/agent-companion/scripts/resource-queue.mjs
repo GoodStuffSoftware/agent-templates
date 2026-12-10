@@ -23,7 +23,7 @@
 
 import { spawn } from 'node:child_process';
 import {
-  existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, statSync,
+  existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, statSync, unlinkSync,
 } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
@@ -39,6 +39,10 @@ import {
 import { startHelper, sharedSnapshot, makeJobMeter, nativeFallbackReason } from './lib/win-proc.mjs';
 import { collectJobsReport, formatJobs, JOB_ROWS_DEFAULT } from './lib/lease-jobs.mjs';
 import { readTree } from './lib/reaper.mjs';
+import { opt } from '../hooks/lib/context.mjs';
+import {
+  leaseTmpSettings, prepareLeaseTmp, applyLeaseTmpEnv, leaseProcsAlive, removeLeaseTmp, sweepStaleLeaseTmp, tmpNoteFile,
+} from './lib/lease-tmp.mjs';
 
 import { holdDenyMessage } from '../hooks/lib/release-watch-state.mjs';
 
@@ -282,13 +286,14 @@ export async function runUnderQueue({
   }
   lowerOwnPriority();
   const off = String(env.RESOURCE_QUEUE ?? '').trim() === '0' || String(env.CI_LOCAL_LOCK ?? '').trim() === '0';
-  let req = request; let lease = null;
+  let req = request; let lease = null; let nestedIn = false;
 
   // Re-entrancy: an ancestor `run` already holds (part of) this request.
   const token = env[REENTRY_ENV];
   if (!off && token) {
     const held = inspectLease(token, { env, ...(io.ledger ?? {}) });
     if (held) {
+      nestedIn = true;
       req = subtractHeld(request, held);
       if (!req) err(`resource-queue: ${wantsLine(request)} is already held by this process tree (lease ${token}); running without queueing.`);
       else err(`resource-queue: part of the request is already held (lease ${token}); queueing only for ${wantsLine(req)}.`);
@@ -348,7 +353,34 @@ export async function runUnderQueue({
   // A request with no box units (named resources only) leaves the variable alone: an inherited value stays.
   const leased = Boolean(lease && !lease.off);
   const boxUnits = leased && request.box > 0 ? ((req?.box === request.box && lease.units > 0) ? lease.units : request.box) : 0;
-  const childEnv = { ...env, ...(leased ? { [REENTRY_ENV]: lease.id } : {}), ...(boxUnits > 0 ? { [BOX_ENV]: String(boxUnits) } : {}) };
+  let childEnv = { ...env, ...(leased ? { [REENTRY_ENV]: lease.id } : {}), ...(boxUnits > 0 ? { [BOX_ENV]: String(boxUnits) } : {}) };
+  // Per-lease temp folder (docs/resource-queue.md): a lease of its own gets <base>/ac-lease-<id> as TEMP, TMP and TMPDIR;
+  // a nested run keeps the outer lease's folder (the environment already carries it) and never removes it.
+  const lt = io.leaseTmp ?? leaseTmpSettings(opt);
+  let tmpDir = null;
+  if (leased && !lease.bound && !nestedIn && lt.on) {
+    tmpDir = prepareLeaseTmp({ base: lt.base, id: lease.id, log: err });
+    if (tmpDir) {
+      childEnv = applyLeaseTmpEnv(childEnv, tmpDir);
+      if (lease.dir) { try { writeFileSync(tmpNoteFile(lease.dir, lease.id), tmpDir); } catch { /* status just shows none */ } }
+    }
+  }
+  // What the lease's processes were, read BEFORE release (release removes a reaped tree file); then, after release and reap,
+  // the folder goes only if none of them is left.
+  const tmpCapture = (jobPids) => (tmpDir ? { tree: lease.dir ? readTree(lease.dir, lease.id) : null, jobPids } : null);
+  const tmpFinish = (cap) => {
+    try {
+      if (tmpDir && cap) {
+        const pending = (cap.jobPids ?? []).some((p) => p !== process.pid) || (cap.tree?.procs ?? []).some((p) => p.pid !== process.pid && p.pid !== cap.tree.root?.pid);
+        const table = pending ? reapSettings(ledger).table() : [];
+        if (leaseProcsAlive({ table, jobPids: cap.jobPids, tree: cap.tree, selfPids: [process.pid] })) err(`resource-queue: lease ${lease.id}: a process of the lease is still running; its temp folder ${tmpDir} was left in place (the stale sweep removes it later).`);
+        else if (!removeLeaseTmp(tmpDir, io.rm)) err(`resource-queue: lease ${lease.id}: could not remove its temp folder ${tmpDir} (a locked file?); left in place (the stale sweep retries).`);
+        if (lease.dir) { try { unlinkSync(tmpNoteFile(lease.dir, lease.id)); } catch { /* gone */ } }
+      }
+      // The stale sweep rides this release: rate-limited machine-wide (once an hour, stamp file in the ledger dir), prefix-only.
+      if (leased && lt.on && lease.dir) sweepStaleLeaseTmp({ base: lt.base, ledgerDir: lease.dir, staleMs: lt.staleMs, skip: [lease.id], now: io.now?.() ?? Date.now() });
+    } catch { /* best effort: temp cleanup never changes the exit code */ }
+  };
   let plan;
   if (bash) {
     childEnv[SHELL_COMMAND_ENV] = cmd[0];
@@ -379,7 +411,9 @@ export async function runUnderQueue({
     });
   } catch (e) {
     sampler.helper?.close();
+    const capEarly = tmpCapture(null);
     lease?.release();
+    tmpFinish(capEarly);
     err(`resource-queue: cannot start "${cmd[0]}": ${e.message}`);
     return e.code === 'EACCES' ? 126 : 127;
   }
@@ -461,12 +495,16 @@ export async function runUnderQueue({
   if (sampler.job && rulesNow?.cpu?.jobReap === true && lease && !lease.off && !lease.released) {
     try { await Promise.all([sampler.shared?.refresh(), sampler.job.refresh()]); lease.track(); } catch { /* best effort */ }
   }
+  let jobPids = null;
+  if (tmpDir && sampler.job) { try { await sampler.job.refresh(); jobPids = sampler.job.read()?.pids ?? null; } catch { jobPids = null; } }
   sampler.shared = null; // release's reap reads a fresh snapshot, not the last tick's
   sampler.job = null; // the job handle lives in the helper: closing it ends it, and the job (no kill limit) just stops being watched
   sampler.helper?.close();
   clearTimeout(abort.timer);
   for (const [s, h] of handlers) process.off(s, h);
+  const cap = tmpCapture(jobPids);
   if (!lease?.bound) lease?.release();
+  tmpFinish(cap);
   return code;
 }
 
