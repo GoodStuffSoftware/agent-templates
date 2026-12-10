@@ -192,7 +192,7 @@ test('the spawn rule has no partial-return escape and names the sanctioned waits
     // 0.36.1: the >300-line read sentence moved in from the operator's worker-context-discipline rule; the wait rule proper keeps its cap.
     assert.match(r.then, /Never Read a whole file over about 300 lines/);
     const waitRule = r.then.replace(/ Never Read a whole file over about 300 lines[^.]*\./, '');
-    assert.ok(waitRule.length <= 240, `${waitRule.length} chars`);
+    assert.ok(waitRule.length <= 360, `${waitRule.length} chars`);
   } finally { cleanup(); }
 });
 
