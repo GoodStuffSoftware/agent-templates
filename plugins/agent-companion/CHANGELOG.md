@@ -2,6 +2,15 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.16 — 2026-12-10
+
+- **A second `gh run watch` on the same run is refused.** Thirteen parallel watchers on one run used up the account's GitHub API limit and stalled every agent's `gh` calls. While one call watches a run or PR (`gh run watch`, `gh pr checks --watch`), any other caller's watch of the same repo and run or PR is refused with a pointer to `pr-wait.mjs`, and so are two watches of one target in a single command. A watch with no `--interval`, or under 30, silently runs with `--interval 30`. The new option `gh_watch_guard` is `deny` by default; `off` turns it off.
+- **`pr-wait.mjs` backs off when the API budget runs low.** It checks the core and GraphQL limits about once a minute and waits for the reset when under 300 calls remain. If the reset is later than its deadline it exits with the new code 4 and `RATE-LIMITED`, naming the bucket. A 403 or 429 while the budget is fine is treated as a secondary limit and waited out for 60 seconds.
+- **Several waits on one target now share one.** Waiters on the same PR, run or commit attach to one running `pr-wait.mjs` and read its answer. Only a final pass or fail is shared; after a timeout, rate limit or gh error each waiter carries on under its own deadline.
+- **The model is told when a hook run was cut off.** When Claude Code kills a PreToolUse hook that ran too long, the tool call has already gone ahead without the plugin's checks and nothing said so. The session or subagent now gets one notice at its next tool result, naming the hook, the tool and the start of the command (secrets redacted), and saying it was stopped after N seconds by a stall or an abort.
+- **The PreToolUse hook timeout is 30 seconds, up from 13.** A stalled dispatcher gets more time to print its answer before the kill; other events keep 13 seconds.
+- **Wait advice no longer mentions `gh run watch`.** The one-wait text given to workers and the matching knowledge entries point to `pr-wait.mjs` only. The release watch counts watch refusals separately (`ghwatch:`), not as polling waste.
+
 ## 0.36.15 — 2026-12-10
 
 - **Hook-timing history now covers over 5 hours at peak load.** The hook-timing log kept one 8 MiB file plus the live one, which at the peak rate of 350 rows a minute was about an hour, so the release watch could report a gap that was really lost rows. It now keeps five rotated files of 8 MiB (up to about 48 MiB on disk) and drops the oldest. The hook timing report and the release watch read all of them.

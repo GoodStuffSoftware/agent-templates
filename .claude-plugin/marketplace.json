@@ -7,7 +7,7 @@
     {
       "name": "agent-companion",
       "source": "./plugins/agent-companion",
-      "version": "0.36.15",
+      "version": "0.36.16",
       "license": "PolyForm-Small-Business-1.0.0",
       "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift."
     }

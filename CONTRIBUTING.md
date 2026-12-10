@@ -105,8 +105,10 @@ The same runs also pass `--test-force-exit`, which ends the run once every test 
 **Post-push:** after a push to `release/**` (or `main`), or any push to a branch with an open PR into `main`, watch the run rather than walking away from it:
 
 ```bash
-gh run watch <run-id> --exit-status
+node plugins/agent-companion/scripts/pr-wait.mjs --run <run-id>
 ```
+
+Run it in the background. It exits 0 on success and 1 on a failed run, and backs off when GitHub's API limit runs low. Do not use `gh run watch`: parallel watchers on one run have used up the API limit, and a second watch of the same run is refused.
 
 Treat red as a failed step, not noise. Read the log, fix it, and push a fix commit. Never push again to a branch CI is currently red on without first fixing what made it red. If CI is red and you didn't expect that, check **main's own latest run first**. If main is already red, fix the baseline before spending time blaming your diff for it.
 
@@ -183,7 +185,7 @@ The same principle governs cutting a versioned release (e.g. the `agent-companio
    node ~/.claude/agent-companion/bin/resource-queue.mjs run --resource box:4 --class test-suite -- node scripts/ci-local.mjs --suite agent-companion-tests --suite scripts-tests
    ```
 
-   Run it in a checkout with `core.autocrlf` false, and note the tree id (`git rev-parse HEAD^{tree}`) with the result: an unchanged tree is not run twice. Wait in the background, with `gh run list --commit <sha>` and then `gh run watch <id> --exit-status` for each run, or with `node plugins/agent-companion/scripts/pr-wait.mjs` `<sha>` (it waits for every workflow run of that commit, including runs that have not registered yet).
+   Run it in a checkout with `core.autocrlf` false, and note the tree id (`git rev-parse HEAD^{tree}`) with the result: an unchanged tree is not run twice. Wait in the background with `node plugins/agent-companion/scripts/pr-wait.mjs` `<sha>` (it waits for every workflow run of that commit, including runs that have not registered yet).
 3. **Then fast-forward `main` to that same sha** (`git push origin <sha>:main`). The tree was tested as it stands, so no new merge commit and no second full run is needed; after the push, confirm the runs on `main` start and go green.
 4. **Install only after green** (rules R7 to R10 below). Red CI, or a red local Windows run, is a failed release step.
 5. **Check the install loaded.** After installing, `claude plugin list --json` must show no `errors` for agent-companion. The suites cannot see a manifest the host refuses (0.31.87 shipped two `modules` entries and no hook ran), so a load error is a failed release step.
