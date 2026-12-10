@@ -258,9 +258,10 @@ test('the interval floor applies only when no other rewrite does, and not to a c
     const before = watchRows(dir).length;
     assert.equal(updated(tail(dir, call(cmd, { agent: 'a2' }), at(5))), undefined, 'a refused repeat is not rewritten');
     assert.equal(watchRows(dir).length, before);
-    // a worktree remove (bash-tail's own rewrite) wins: no second rewrite on top
-    const wt = tail(dir, call('git worktree remove x; gh run watch 9021', { agent: 'a1' }), at(0));
-    assert.doesNotMatch(updated(wt)?.command ?? '', /--interval 30/);
+    // another rewrite of bash-tail's own (the nvm switch) wins: one updatedInput per call, no second rewrite on top
+    const other = tail(dir, call('nvm use 22; gh run watch 9021', { agent: 'a1' }), { ...at(0), CLAUDE_PLUGIN_OPTION_NODE_SWITCH_COMMAND: 'echo switched {version}' });
+    assert.match(updated(other)?.command ?? '', /echo switched 22/, 'the nvm rewrite applied');
+    assert.doesNotMatch(updated(other)?.command ?? '', /--interval/);
   } finally { cleanup(); }
 });
 
