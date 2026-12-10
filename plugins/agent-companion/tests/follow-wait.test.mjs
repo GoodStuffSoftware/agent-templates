@@ -95,14 +95,13 @@ for (const [shell, cmd] of WATCHERS) {
   test(`follow-wait: refused (${shell}): ${cmd.slice(0, 70)}`, () => {
     const r = followWaitDeny(cmd, shell);
     assert.equal(r?.kind, 'follow', cmd);
-    assert.equal(followWaitDeny(cmd, shell, { background: true })?.kind, 'follow', 'a watcher is refused in the background too');
     assert.equal(followEndsOnItsOwn(cmd), false, cmd);
   });
 }
 
 for (const [shell, cmd] of ENDS) {
   test(`follow-wait: a follow that ends on its own is the one wait, not refused (${shell}): ${cmd.slice(0, 70)}`, () => {
-    for (const background of [false, true]) assert.equal(followWaitDeny(cmd, shell, { background }), null, `${background}: ${cmd}`);
+    assert.equal(followWaitDeny(cmd, shell), null, cmd);
     assert.equal(followEndsOnItsOwn(cmd), true, cmd);
     assert.equal(followScan(cmd, shell)?.watchers, 0, cmd);
   });
@@ -110,7 +109,7 @@ for (const [shell, cmd] of ENDS) {
 
 for (const [shell, cmd] of FINE) {
   test(`follow-wait: not refused (${shell}): ${cmd.split('\n')[0].slice(0, 70)}`, () => {
-    for (const background of [false, true]) assert.equal(followWaitDeny(cmd, shell, { background }), null, cmd);
+    assert.equal(followWaitDeny(cmd, shell), null, cmd);
     assert.equal(followEndsOnItsOwn(cmd), false, cmd);
   });
 }
@@ -205,4 +204,103 @@ test('follow-wait hook: Monitor still accepts a stream; poll_guard_busy_loop=war
       assert.notEqual(decisionOf(r.json), 'deny', JSON.stringify(env));
     }
   } finally { fx.cleanup(); }
+});
+
+// ---- 0.36.11 fix round: substitutions, wrappers, sleep kind, awk, timeout, PowerShell sinks, deny text, size guard ----------
+test('follow-wait: a follow inside a command substitution is read, not hidden by its pipe', () => {
+  assert.equal(followWaitDeny('tail -f $(ls -t logs/* | head -1)')?.kind, 'follow');
+  assert.equal(followWaitDeny('tail -f `ls -t logs/* | head -1`')?.kind, 'follow');
+  assert.equal(followWaitDeny('echo $(tail -f x)')?.kind, 'follow', 'a follow inside a substitution is still a follow');
+  assert.equal(followWaitDeny('tail -n 5 $(ls -t logs/* | head -1)'), null, 'no follow flag, nothing to refuse');
+});
+
+test('follow-wait: wrappers around an unbounded follow are refused; the bounded form is allowed', () => {
+  const unbounded = [
+    'sudo tail -f /var/log/x',
+    'sudo -u u tail -f /var/log/x',
+    "ssh host 'tail -f x'",
+    'docker exec c tail -f x',
+    'podman exec c tail -f x',
+    'kubectl exec p -- tail -f x',
+    'ls *.log | xargs tail -f',
+  ];
+  for (const cmd of unbounded) assert.equal(followWaitDeny(cmd)?.kind, 'follow', cmd);
+  const bounded = [
+    'sudo -u u timeout 60 tail -f x',
+    "ssh host 'tail -f x | grep -m1 y'",
+    'docker exec c timeout 60 tail -f x',
+    'kubectl exec p -- tail -f x | grep -m1 y',
+    'ls *.log | xargs timeout 60 tail -f',
+    'sudo -u u tail -n 5 x',
+    'docker exec c ls /x',
+  ];
+  for (const cmd of bounded) assert.equal(followWaitDeny(cmd), null, cmd);
+});
+
+test('follow-wait: a mixed sleep and bounded follow keeps the sleep kind', () => {
+  assert.equal(workerWaitPattern('sleep 60; tail -f x | grep -m1 y')?.kind, 'sleep');
+  assert.equal(workerWaitPattern('tail -f x | grep -m1 y')?.kind, 'follow');
+});
+
+test('follow-wait: awk counts as a stop only when exit is a statement', () => {
+  assert.equal(followWaitDeny("tail -f x | awk '/exit code/ {print}'")?.kind, 'follow', 'exit inside a pattern is text');
+  assert.equal(followWaitDeny("tail -f x | awk '/x/{exit}'"), null);
+  assert.equal(followWaitDeny("tail -f x | awk '/x/ {print; exit}'"), null);
+});
+
+test('follow-wait: a timeout in front of a later pipe stage bounds the follow', () => {
+  assert.equal(followWaitDeny('tail -f x | timeout 5 grep E'), null);
+  assert.equal(followWaitDeny('tail -f x | grep E')?.kind, 'follow');
+});
+
+test('follow-wait: PowerShell -Wait:$false is no follow; a follow into a file sink is still unbounded', () => {
+  assert.equal(followWaitDeny('Get-Content x -Wait:$false', 'powershell'), null);
+  assert.equal(followWaitDeny('Get-Content x -Wait', 'powershell')?.kind, 'follow');
+  for (const sink of ['Out-File y', 'Set-Content y', 'Add-Content y', 'Tee-Object y']) {
+    assert.equal(followWaitDeny(`Get-Content x -Wait | ${sink}`, 'powershell')?.kind, 'follow', sink);
+  }
+});
+
+test('follow-wait: a backgrounded unbounded follow is refused, a bounded one is not', () => {
+  assert.equal(followWaitDeny('tail -f x &')?.kind, 'follow');
+  assert.equal(followWaitDeny('timeout 60 tail -f x &'), null);
+});
+
+test('follow-wait: the deny text does not claim a load it does not cause, never suggests Monitor, and gives PowerShell its own form', () => {
+  const bash = followDenyReason('C:/p');
+  const ps = followDenyReason('C:/p', { tool: 'PowerShell' });
+  for (const why of [bash, ps]) {
+    assert.doesNotMatch(why, /loads the whole PC/);
+    assert.doesNotMatch(why, /Monitor/);
+  }
+  assert.match(bash, /timeout <s> tail -f <file> \| grep -m1 <marker>/);
+  assert.doesNotMatch(bash, /Select-Object/);
+  assert.match(ps, /Get-Content <file> -Wait \| Select-Object -First 1/);
+  assert.doesNotMatch(ps, /tail -f <file> \| grep/);
+});
+
+test('follow-wait hook: a PowerShell caller gets the PowerShell replacement, the denial row says follow, and a backgrounded follow is refused', () => {
+  const fx = makeFixture();
+  try {
+    const r = runHook('hooks/bash-tail.mjs', payload('PowerShell', { command: 'Get-Content C:\\w\\o.log -Wait' }));
+    assert.equal(decisionOf(r.json), 'deny');
+    assert.match(r.json.hookSpecificOutput.permissionDecisionReason, /Select-Object -First 1/);
+    const rows = readJsonl(join(fx.stateDir, 'telemetry', 'denials.jsonl')).filter((x) => x.guard === 'busy-loop');
+    assert.equal(rows.length, 1);
+    const text = JSON.stringify(rows[0]);
+    assert.match(text, /unbounded follow/);
+    assert.doesNotMatch(text, /wait loop/);
+    const bg = runHook('hooks/bash-tail.mjs', payload('Bash', { command: 'tail -f x &' }));
+    assert.equal(decisionOf(bg.json), 'deny');
+  } finally { fx.cleanup(); }
+});
+
+test('follow-wait: an input over the scan size guard returns quickly and fails open', () => {
+  const huge = 'tail -f ' + 'x '.repeat(40000);
+  assert.ok(huge.length > 60000);
+  const t0 = Date.now();
+  assert.equal(followScan(huge), null);
+  assert.equal(followWaitDeny(huge), null);
+  assert.ok(Date.now() - t0 < 500, `${Date.now() - t0} ms`);
+  assert.equal(followWaitDeny('tail -f ' + 'x '.repeat(100))?.kind, 'follow', 'a long but under-guard command is still judged');
 });
