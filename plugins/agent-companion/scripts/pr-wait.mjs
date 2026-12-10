@@ -167,8 +167,9 @@ function finish(code, outcome, lines) {
     if (id) row.session_id = id;
     appendLog('pr-wait.jsonl', row);
   } catch { /* telemetry is never allowed to change the answer */ }
-  // Publish the result for attached waiters (an interrupted owner publishes nothing, so one of them takes over).
-  if (share) release(share.key, share.state, outcome === 'interrupted' ? null : { code, outcome, lines: lines || [] });
+  // Publish only a final answer (0 passed, 1 failed) for attached waiters. A timeout, rate limit, gh error or
+  // interruption is this owner's own (its deadline, its budget): publish nothing, so an attacher takes over under its own deadline.
+  if (share) release(share.key, share.state, code === 0 || code === 1 ? { code, outcome, lines: lines || [] } : null);
   process.exit(code);
 }
 
@@ -309,26 +310,34 @@ function probeRate() {
     if (!probeOn()) return null;
     if (Date.now() - rate.at < RATE_PROBE_MS) return rate.last ? { ...rate.last, fresh: false } : null;
     rate.at = Date.now();
-    const r = ghCall(['api', 'rate_limit', '--jq', '.resources.core'], false, process.env.PR_WAIT_RATE_SCRIPT || '', 15000);
+    const r = ghCall(['api', 'rate_limit', '--jq', '.resources | {core, graphql}'], false, process.env.PR_WAIT_RATE_SCRIPT || '', 15000);
     const d = r.ok ? r.data : null;
-    rate.last = d && Number.isFinite(Number(d.remaining)) && Number.isFinite(Number(d.reset))
-      ? { remaining: Number(d.remaining), limit: Number(d.limit) || 5000, reset: Number(d.reset) } : null;
+    // Core and GraphQL are separate budgets (gh pr view spends GraphQL): the lower one rules. A flat bucket is accepted too.
+    const buckets = d && (d.core || d.graphql) ? [['core', d.core], ['graphql', d.graphql]] : [['core', d]];
+    let low = null;
+    for (const [name, b] of buckets) {
+      if (!b || !Number.isFinite(Number(b.remaining)) || !Number.isFinite(Number(b.reset))) continue;
+      if (!low || Number(b.remaining) < low.remaining) low = { name, remaining: Number(b.remaining), limit: Number(b.limit) || 5000, reset: Number(b.reset) };
+    }
+    rate.last = low;
     return rate.last ? { ...rate.last, fresh: true } : null;
   } catch { return null; }
 }
 
 function rateLine(r) {
-  return `RATE-LIMITED core ${r ? `${r.remaining}/${r.limit}, resets ${new Date(r.reset * 1000).toISOString().slice(11, 16)} UTC` : 'unknown, gh reported a rate limit and no reset time is known'}`;
+  return `RATE-LIMITED ${r?.name || 'core'} ${r ? `${r.remaining}/${r.limit}, resets ${new Date(r.reset * 1000).toISOString().slice(11, 16)} UTC` : 'unknown, gh reported a rate limit and no reset time is known'}`;
 }
 
 // Sleep until the reset (never past the deadline); exit 4 when the reset is after the deadline.
+// A limit hit while budget is left (a secondary or per-endpoint limit) says nothing about the reset: wait the fallback.
 async function rateWait(r) {
   const now = Date.now();
   const left = deadlineAt - now;
-  const resetMs = r ? r.reset * 1000 : 0;
-  if (left <= 0 || (r && resetMs > deadlineAt)) finish(4, 'rate-limited', [rateLine(r)]);
+  const budgetLeft = Boolean(r) && r.remaining >= RATE_FLOOR;
+  const resetMs = r && !budgetLeft ? r.reset * 1000 : 0;
+  if (left <= 0 || (resetMs && resetMs > deadlineAt)) finish(4, 'rate-limited', [rateLine(r)]);
   rateWaits += 1;
-  const wait = r && resetMs > now ? resetMs - now + RATE_SLACK_MS : RATE_FALLBACK_MS;
+  const wait = resetMs > now ? resetMs - now + RATE_SLACK_MS : RATE_FALLBACK_MS;
   await sleep(Math.min(wait, left));
 }
 
