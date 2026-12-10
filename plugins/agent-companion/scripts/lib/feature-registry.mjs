@@ -131,7 +131,7 @@ export const REGISTRY = [
     saving: none('review rounds capped'), benefit: obs('review loops stopped') },
 
   // --- Output kept out of the context ----------------------------------------------------------------------------
-  { id: 'worker_wait', class: T, options: ['worker_wait*'], hooks: [], guards: ['worker-wait'], cost: 'inject+deny',
+  { id: 'worker_wait', class: T, options: ['worker_wait*', 'gh_watch_guard'], hooks: [], guards: ['worker-wait', 'gh-watch'], cost: 'inject+deny',
     saving: est('worker calls avoided by background waits'), benefit: null },
   // unitsPer 0.13: one no-op wake is one cache-read turn (the 0.13 u keep-warm ping figure at 200K opus).
   { id: 'poll_guard', class: T, holdout: ho('off', 'noop_wakes', 0.13), options: ['poll_guard*', 'wait_loop_cap_minutes'], hooks: ['poll-guard.mjs'], guards: ['poll-guard'], cost: 'inject',

@@ -188,11 +188,11 @@ test('the spawn rule has no partial-return escape and names the sanctioned waits
     assert.match(r.then, /run_in_background/);
     assert.match(r.then, /pr-wait\.mjs/);
     // 0.36.16: gh run watch is no longer a sanctioned wait; the rule forbids it and names pr-wait.
-    assert.match(r.then, /never gh run watch or gh pr checks --watch/);
+    assert.match(r.then, /never gh run watch/);
     // 0.36.1: the >300-line read sentence moved in from the operator's worker-context-discipline rule; the wait rule proper keeps its cap.
     assert.match(r.then, /Never Read a whole file over about 300 lines/);
     const waitRule = r.then.replace(/ Never Read a whole file over about 300 lines[^.]*\./, '');
-    assert.ok(waitRule.length <= 360, `${waitRule.length} chars`);
+    assert.ok(waitRule.length <= 240, `${waitRule.length} chars`);
   } finally { cleanup(); }
 });
 
