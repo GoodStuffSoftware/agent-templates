@@ -432,6 +432,8 @@ test('hook-timing: one dispatch row per process, one row per handler (via dispat
     assert.equal(d.mode, 'threads');
     assert.equal(d.exit, 0);
     assert.equal(d.via, 'dispatch');
+    const version = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).version;
+    assert.equal(d.hook_version, version, 'the dispatcher row names the plugin version');
     assert.equal(d.group, null);
     assert.ok(typeof d.cpu_ms === 'number' && d.cpu_ms >= 0);
     assert.ok(typeof d.wall_ms === 'number' && d.wall_ms > 0 && d.t1 > d.t0);
@@ -442,12 +444,14 @@ test('hook-timing: one dispatch row per process, one row per handler (via dispat
     assert.equal(okRows[0].handler, ok.id);
     assert.equal(okRows[0].outcome, 'ok');
     assert.equal(okRows[0].out, true);
+    assert.equal(okRows[0].hook_version, version, 'a handler row carries it too');
     // the hung handler was terminated before any exit listener: the dispatcher wrote its row
     const hungRows = rows.filter((x) => x.hook === 'ctx-hangs');
     assert.equal(hungRows.length, 1);
     assert.equal(hungRows[0].outcome, 'timeout');
     assert.equal(hungRows[0].handler, hung.id);
     assert.equal(hungRows[0].via, 'dispatch');
+    assert.equal(hungRows[0].hook_version, version, 'and so does a row the dispatcher wrote for a cut handler');
     assert.equal(hungRows[0].out, false);
     assert.ok(hungRows[0].wall_ms >= 580);
     assert.equal(hungRows[0].session_id, 'sess-timing');

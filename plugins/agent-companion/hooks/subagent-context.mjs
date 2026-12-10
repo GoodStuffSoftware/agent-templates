@@ -109,7 +109,7 @@ if (IS_MAIN) try {
   }
   // Only a subagent needs the rest, so the lead's calls never load it.
   const { resolveAgentTranscript } = await import('./lib/runaway.mjs');
-  const { readContextSignal, claimSignals, claimOnce, recordEvent, subagentNoticeText, noticeVariant, pruneContextState } = await import('./lib/subagent-context.mjs');
+  const { readContextSignal, claimSignals, claimOnce, recordEvent, subagentNoticeText, noticeVariant, schedulePruneContextState } = await import('./lib/subagent-context.mjs');
   const { CEILING_DEFAULT_TOKENS, CEILING_REPEAT_DEFAULT_TOKENS, CEILING_LOG, ceilingCheck } = await import('./lib/context-ceiling.mjs');
   const { HANDOFF_LOG, handoffThreshold, warnThreshold, warnText, handoffConfig, handoffActive, noteFirst, repeatDue, hardCheck, handoffRow, denyText, noteDeny, clearDeny, streakPrefix } = await import('./lib/handoff-limit.mjs');
   const { STEP_LOG, stepBudgetCheck, readBrief } = await import('./lib/step-budget.mjs');
@@ -149,7 +149,7 @@ if (IS_MAIN) try {
   if (kinds.includes('size')) { noteFirst(p.agent_id, sig.ctx); appendLog(HANDOFF_LOG, handoffRow(p, sig, 'soft', 'notice', sizeLine)); }
   if (repeatNote) appendLog(HANDOFF_LOG, handoffRow(p, sig, 'soft', 'repeat', sizeLine));
   if (warn) appendLog(HANDOFF_LOG, handoffRow(p, sig, 'warn', 'warn', warnAt));
-  if (kinds.length || nudge || repeatNote || warn) pruneContextState();
+  if (kinds.length || nudge || repeatNote || warn) schedulePruneContextState(); // a detached child: the sweep must never sit on the verdict's path
 
   // The auto handoff record (0.31.67, lib/auto-handoff.mjs): written once, at the first hand-off notice; the notices below and the hard-stop
   // deny name it. Never throws; a failed write leaves the old notice wording.
