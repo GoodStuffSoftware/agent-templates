@@ -23,9 +23,10 @@
 // helper's transcript), startedAt the transcript's first timestamp; null when unknown.
 // When a worker that passed the first mark ends, one more row, kind "summary", is appended (longRunSummaryRow, below).
 
-import { openSync, fstatSync, readSync, closeSync, mkdirSync, appendFileSync, statSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { openSync, fstatSync, readSync, closeSync, mkdirSync, appendFileSync, statSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { stateDir, modelTiers } from './context.mjs';
+import { stateDir, stateRootPath, modelTiers } from './context.mjs';
+import { dropIfExpired, freshSize, sweepDir } from './state-ttl.mjs';
 import { claimOnce } from './subagent-context.mjs';
 import { readBrief, briefAllowanceOnly, briefStepInfo } from './step-budget.mjs';
 import { safe } from './runaway.mjs';
@@ -34,10 +35,10 @@ import { handoffConfig, handoffActive } from './handoff-limit.mjs';
 export const LONG_RUN_FIRST = 150;
 export const LONG_RUN_EVERY = 100;
 export const LONG_RUN_LOG = 'long-runs.jsonl';
-const STATE_TTL_MS = 7 * 86400000;
 const DESC_MAX = 200;
 
 const countDir = () => join(stateDir(), 'long-runs');
+const countDirPath = () => join(stateRootPath(), 'state', 'long-runs'); // paths only: the sweep never creates anything
 
 // The highest threshold (150, 250, 350, ...) at or below n, or null below the first.
 export function thresholdFor(n) {
@@ -55,6 +56,7 @@ function countCall(agentId) {
   try {
     mkdirSync(countDir(), { recursive: true });
     const f = join(countDir(), `${safe(agentId)}.cnt`);
+    dropIfExpired(f); // a counter past the TTL starts again at 1: the hourly sweep is not on this path
     appendFileSync(f, '.');
     return statSync(f).size;
   } catch {
@@ -62,13 +64,9 @@ function countCall(agentId) {
   }
 }
 
-function pruneState(now = Date.now()) {
-  let names = [];
-  try { names = readdirSync(countDir()); } catch { return; }
-  for (const n of names) {
-    const f = join(countDir(), n);
-    try { if (now - statSync(f).mtimeMs > STATE_TTL_MS) rmSync(f, { force: true }); } catch { /* best effort */ }
-  }
+// The TTL sweep of state/long-runs. No hook calls it: the detached child (hooks/lib/subagent-context-prune-run.mjs) runs it, at most hourly.
+export function pruneLongRunState(now = Date.now()) {
+  sweepDir(countDirPath(), { now });
 }
 
 // The timestamp on the first record of the transcript that has one (ISO), else null.
@@ -137,7 +135,6 @@ export function longRunCheck(p, { transcript = null, now = new Date() } = {}) {
     if (!p || !p.agent_id) return null;
     const n = countCall(p.agent_id);
     if (n === null) return null;
-    if (n === 1) pruneState();
     const t = thresholdFor(n);
     if (t === null || !claimOnce(`long-run-${p.agent_id}-${t}`)) return null;
     // A helper on a `BUDGET: N%` allowance alone gets its own 80% / 100% notices instead: the crossing is still logged, the note is not sent.
@@ -162,7 +159,7 @@ export function longRunCheck(p, { transcript = null, now = new Date() } = {}) {
 
 // Tool calls the hook has counted for this worker so far (0 when none).
 export function stepsSoFar(agentId) {
-  try { return statSync(join(countDir(), `${safe(agentId)}.cnt`)).size; } catch { return 0; }
+  return freshSize(join(countDir(), `${safe(agentId)}.cnt`));
 }
 
 // { toolCounts: {tool: n}, failedCommands } from a worker transcript. A failed command is a Bash tool result flagged is_error.

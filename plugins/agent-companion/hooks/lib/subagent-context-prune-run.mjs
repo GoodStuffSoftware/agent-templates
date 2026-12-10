@@ -1,5 +1,16 @@
-// The detached child of schedulePruneContextState() (lib/subagent-context.mjs): sweeps the subagent-context state past its TTL, off the
-// hook's decision path. The throttle stamp is already written by the hook that started this process. Not a hook; never prints.
-import { pruneContextFiles } from './subagent-context.mjs';
+// The detached child of schedulePruneContextState() (lib/subagent-context.mjs): the hourly sweep of every per-agent state directory past its
+// TTL, off the hook's decision path. The throttle stamp is already written by the hook that started this process. Not a hook; never prints.
+//
+// 0.36.10 ran the subagent-context sweep here. 0.36.12 adds the three that used to run unthrottled inside the hook on every subagent's first
+// call (state/long-runs, state/allowance, state/step-budget: about 3000 files each, about 850 ms of CPU on that call). Each sweep has its own
+// try, and its own import, so a failure in one never skips the others.
+const SWEEPS = [
+  ['./subagent-context.mjs', 'pruneContextFiles'],
+  ['./long-run.mjs', 'pruneLongRunState'],
+  ['./plan-allowance.mjs', 'pruneAllowanceState'],
+  ['./step-budget.mjs', 'pruneStepState'],
+];
 
-try { pruneContextFiles(); } catch { /* best effort */ }
+for (const [mod, fn] of SWEEPS) {
+  try { (await import(mod))[fn](); } catch { /* best effort */ }
+}
