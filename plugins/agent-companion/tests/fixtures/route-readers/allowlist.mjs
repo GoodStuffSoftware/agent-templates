@@ -349,4 +349,8 @@ export const ALLOWED = {
     "const home = process.env.AGENT_COMPANION_HOME_OVERRIDE || homedir();",
     "const home = process.env.AGENT_COMPANION_HOME_OVERRIDE || homedir();",
   ],
+  "scripts/lib/decision-register.mjs": [
+    "rungOverride: 'boolean', // the lead named the rung (spawns row rung_override); absent counts as false",
+    "case 'rungOverride': if (!!row.rung_override !== v) return false; break;",
+  ],
 };
