@@ -8,7 +8,7 @@ description: Judge whether the running (or about-to-spawn) agent is provisioned 
 `recommend` is the question *before* the spawn: what should this run on?
 This is the question *during*: is what is running right for what the task
 turned out to be? Same table, read the other way. The difference between the
-two answers is where money and mistakes come from — a task briefed at weight 2
+two answers is where money and mistakes come from, a task briefed at weight 2
 that became a weight-4 debug, or a Fable session spending the afternoon on
 renames.
 
@@ -26,20 +26,20 @@ PowerShell (forward slashes on purpose):
 $AC = (Get-ChildItem "$env:USERPROFILE/.claude/plugins/marketplaces/*/plugins/agent-companion" -Directory | Select-Object -First 1).FullName
 ```
 
-## Step 1 — state what is actually running
+## Step 1: state what is actually running
 
-- **model** — from your own system prompt ("You are powered by the model
+- **model**: from your own system prompt ("You are powered by the model
   named …"). Give the alias: `fable`, `opus`, `sonnet`, `haiku`.
-- **effort** — always pass it. The verdict compares actual (model, effort)
+- **effort**: always pass it. The verdict compares actual (model, effort)
   against the routed (model, effort) for the task type, and a right model at
   the wrong effort is still OVER or UNDER. A spawn with no effort set runs at
   the lead's effort (a ladder agent `ac-<model>-<effort>` fixes it); without
   `--effort` the script can only check the model and says `no effort given`.
-- **the task as it turned out**, not as it was briefed — a task type from
+- **the task as it turned out**, not as it was briefed, a task type from
   `recommend.mjs --list`, or weight / kind / consequence. That gap is the
   whole point of asking.
 
-## Step 2 — run it
+## Step 2: run it
 
 ```bash
 node "$AC/scripts/evaluate.mjs" --model sonnet --effort high --type debug-root-cause
@@ -49,14 +49,14 @@ node "$AC/scripts/evaluate.mjs" --model sonnet --effort high --type code-review 
 
 Exit code 0 is fit, 1 over-provisioned, 2 under-provisioned.
 
-## Step 3 — act on the verdict, honestly
+## Step 3: act on the verdict, honestly
 
 - **OVER** is a cost problem, not a correctness problem. Finish the current
   step, then hand the remainder down to the (model, effort) it printed as
   `expected:`, spawned as the matching ladder agent
   (`agent-companion:ac-<model>-<effort>`, e.g. `ac-opus-low`) so the effort
   is pinned rather than inherited (the `ho` skill exists for this). Premium only: if a cheaper tier genuinely cannot do
-  the rest, say so with a `WARRANT:` line — and if you cannot write that line
+  the rest, say so with a `WARRANT:` line, and if you cannot write that line
   honestly, hand off. "It's already running, may as well" is the reasoning
   the premium cap exists to interrupt.
 - **UNDER** is a correctness problem. Escalate to the (model, effort) it
@@ -64,11 +64,11 @@ Exit code 0 is fit, 1 over-provisioned, 2 under-provisioned.
   a `WARRANT:` line if premium). Treat what you have already produced as
   suspect wherever it needed the missing capability, and say so in the
   handoff rather than letting it pass as reviewed.
-- **FIT** — continue. One line if asked.
-- **UNKNOWN** — the model is not in the tier table; the guards treat it as
+- **FIT**: continue. One line if asked.
+- **UNKNOWN**: the model is not in the tier table; the guards treat it as
   premium. Add it to `config/model-tiers.json`.
 
-## Spawns are evaluated automatically — best fit, both directions
+## Spawns are evaluated automatically: best fit, both directions
 
 The spawn guard applies the same table to every brief that declares `WEIGHT:`
 (or `WARRANT: weight N`), reading `KIND:` and `CONSEQUENCE:` too:
@@ -86,7 +86,7 @@ The spawn guard applies the same table to every brief that declares `WEIGHT:`
   restate the weight or consequence honestly. A warrant that contradicts its
   own weight is the over-provisioning the guard exists to stop.
 - **A review (`TYPE: code-review`)** is sized to the writer it gates, named on
-  a `WRITER:` line — `WRITER: opus/xhigh` (or `opus xhigh`), or
+  a `WRITER:` line, `WRITER: opus/xhigh` (or `opus xhigh`), or
   `WRITER: <agent-name>` read from that agent's definition. The reviewer is
   judged against its parity route, the writer's pair after the floors (below,
   above, or on an inherited effort that cannot be verified), in notes only,
@@ -95,6 +95,6 @@ The spawn guard applies the same table to every brief that declares `WEIGHT:`
 
 Every case is recorded (`fit`, `fit_expected`, `model_autofilled`), so the
 `spawn-audit` check can say how often spawns land over, under, or on the
-table. Declaring weight on every brief — not only premium ones — is what makes
+table. Declaring weight on every brief, not only premium ones, is what makes
 that data exist. `fit_guard: false` turns the whole thing back into
 telemetry-only.

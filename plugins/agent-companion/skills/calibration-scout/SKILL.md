@@ -13,7 +13,7 @@ ignore it, and then it is useless on the morning that matters.
 
 `${CLAUDE_PLUGIN_ROOT}` is set **only inside hooks**. In an ordinary shell it
 is empty, so a command written with it collapses to `/scripts/audit.mjs` and
-fails to resolve — quietly, and in a way that reads like the tool is missing
+fails to resolve, quietly, and in a way that reads like the tool is missing
 rather than the path being wrong. Resolve it explicitly:
 
 ```bash
@@ -28,12 +28,12 @@ PowerShell:
 $AC = (Get-ChildItem "$env:USERPROFILE/.claude/plugins/marketplaces/*/plugins/agent-companion" -Directory | Select-Object -First 1).FullName
 ```
 
-(Forward slashes on purpose — PowerShell accepts them on Windows, and they
+(Forward slashes on purpose, PowerShell accepts them on Windows, and they
 survive being copied through shells and JSON without backslash mangling.)
 
 Every command below assumes `$AC` is set.
 
-## Step 1 — detect (deterministic, no judgement)
+## Step 1: detect (deterministic, no judgement)
 
 ```bash
 node "$AC/scripts/transcript-harvest.mjs" --churn   # refreshes session-churn.jsonl for session_churn
@@ -45,7 +45,7 @@ Returns `{ changed, signals[], baseline }`. Each signal names its own `dispatch`
 **If `changed` is false: stop. Emit nothing.** Do not summarise, do not confirm,
 do not report that you checked. Silence is the success case.
 
-## Step 2 — dispatch
+## Step 2: dispatch
 
 Only for signals that fired:
 
@@ -54,8 +54,8 @@ Only for signals that fired:
 | `harness_version_changed` | harness-surface diff, then the canary (the CLI or the desktop app bundle moved) |
 | `host_version_gate_reached` | info: every host reached a version a pending decision waits for; quote the gate note once |
 | `new_agent_type` | harness-surface diff |
-| `zero_denials` | canary — guards may have stopped matching |
-| `attended_env_missing` | harness-surface diff (`CLAUDE_CODE_SESSION_ATTENDED` below) — main-thread calls were counted for a day and no session's hooks saw the variable, so `delegation_guard_scope: attended` can no longer tell a headless worker from the operator's lead |
+| `zero_denials` | canary, guards may have stopped matching |
+| `attended_env_missing` | harness-surface diff (`CLAUDE_CODE_SESSION_ATTENDED` below), main-thread calls were counted for a day and no session's hooks saw the variable, so `delegation_guard_scope: attended` can no longer tell a headless worker from the operator's lead |
 | `inherited_model_spawns` | routing review |
 | `inherited_effort_spawns` | routing review (spawns that ran at the lead's effort) |
 | `project_agent_drift` | routing review (a project's `routingType:` agents off the table, or a writer with no parity reviewer) |
@@ -69,10 +69,10 @@ Only for signals that fired:
 | `teammates_probe_suggested` | the installed Claude Code changed: **suggest** `node "$AC/scripts/teammates-probe.mjs"` in one report line; never run a live teammate test yourself. The binary's team strings are a hint only |
 | `teammates_available` | report to the operator: desktop teammates appeared on this build (evidence: a team config listing a teammate). Say that team-era workers cost 0.110 plan units per call against 0.056 now, so a teammate is not a saving by itself |
 | `oss_watch` | npm library flags (new minor or major release, deprecation or repository move of a watched library, or a new package that fits our feature areas), at most 5 lines plus "N more". Quote the lines in the report; the operator decides with `node "$AC/scripts/oss-watch.mjs" ack <pkg> adopt\|evaluate\|ignore`. Never install or run a package yourself |
-| `main_ci_red` | report to the operator (repo, workflow, red-since, run URL) — suggestion only, never re-run or fix the workflow yourself |
+| `main_ci_red` | report to the operator (repo, workflow, red-since, run URL), suggestion only, never re-run or fix the workflow yourself |
 | `harness_version_changed`, `lineup_drift`, `model_retirement_approaching`, or any change to `config/model-tiers.json` | **suggest** the routing eval suite (below) in the report; never run it yourself |
 
-### routing eval suite — suggest only, never auto-run
+### routing eval suite: suggest only, never auto-run
 
 The canaries in `evals/` (`claude plugin eval`) check that a live session
 consults the routing guidance and lands on whatever `config/model-tiers.json`
@@ -93,7 +93,7 @@ partial. docs/BENCHMARK.md "Routing eval suite" has the case list and costs.
 ### harness-surface diff
 
 Claude Code ships as a compiled binary, and its hook surface is greppable from
-it. This is how a renamed matcher gets caught — it produces no error, the guards
+it. This is how a renamed matcher gets caught: it produces no error, the guards
 simply stop firing.
 
 Locate the binary (`which claude` / `Get-Command claude`), then confirm each
@@ -101,8 +101,8 @@ still exists:
 
 - the hook event list
 - the `Agent` tool name (the spawn matcher; **not** `TaskCreate`, which is the
-  to-do tool — these have been confused before)
-- `agent_type`, `agent_id` in the hook payload builder — and that the
+  to-do tool: these have been confused before)
+- `agent_type`, `agent_id` in the hook payload builder, and that the
   hook-input schema still describes `agent_id` as present only inside a
   subagent and absent for the main thread (the plugin's main-thread test,
   `callerIsSubagent()` in hooks/lib/context.mjs, reads `agent_id`, never
@@ -113,9 +113,9 @@ still exists:
   `-p` / SDK / background ones. It is undocumented; the delegation guard's
   default scope (`delegation_guard_scope: attended`) is the only reader. If
   it is gone, the guard counts headless workers again (an absent value
-  counts) — a break, and `attended_env_missing` is the runtime symptom
+  counts), a break, and `attended_env_missing` is the runtime symptom
 
-Anything missing or renamed is a **break, not a curiosity** — open a fix
+Anything missing or renamed is a **break, not a curiosity**, open a fix
 immediately, because the guards are already silently inert.
 
 ### guardrail canary
@@ -136,7 +136,7 @@ attended session (`CLAUDE_CODE_SESSION_ATTENDED=1`) must be denied at the
 second call, and the same calls from a headless one (`=0`) never. Any finding
 means the guard is broken.
 
-### roster sweep — run this whenever a routing signal fires
+### roster sweep: run this whenever a routing signal fires
 
 The drift detectors above watch the harness. This watches the rosters, and it is
 where new routing problems actually surface. Run the roster checks across every
@@ -151,16 +151,16 @@ It will report, in rough order of how much they cost you:
 - a reviewer sized **below** the writer it gates, in model or in effort
 - an agent with **no model**, silently inheriting the lead's tier
 - an effort a model **does not accept** (checked against that tier's `efforts` list in `config/model-tiers.json`)
-- a model the tier table **does not recognise** — treated as premium, and a sign
+- a model the tier table **does not recognise**, treated as premium, and a sign
   the table needs an entry rather than that the agent is wrong
 - a pin to a model marked **unavailable** on this account
 - always-loaded instruction files over budget
 
 Treat a NEW finding as the interesting one. A standing finding you have already
 decided to live with is noise; a finding that appeared since the last run means
-something changed — a new agent, a new model, or a table that has gone stale.
+something changed, a new agent, a new model, or a table that has gone stale.
 
-### regenerate the routing doc — every time the config changes
+### regenerate the routing doc: every time the config changes
 
 `docs/ROUTING.md` is generated from `config/model-tiers.json`. If either the
 lineup or the table changed, regenerate it so what people read is what the
@@ -184,7 +184,7 @@ the orchestration doctrine. Check specifically:
   maths as much as one getting dearer)
 - effort levels and thinking semantics that changed meaning
 
-Open a PR against the doctrine on any divergence. Do not silently correct it —
+Open a PR against the doctrine on any divergence. Do not silently correct it,
 the diff is the record.
 
 ### spend attribution
@@ -193,7 +193,7 @@ Aggregate transcripts by model and by agent type. Report cost share, tier mix,
 and whether the cheapest tier is actually being used. A near-zero share at the
 bottom tier means the routing table's lower rows are decorative.
 
-## Step 2b — decide (releases and stale signals)
+## Step 2b: decide (releases and stale signals)
 
 Detecting a Claude Code release or a signal nobody acknowledged is not the end of a cycle. The scheduled scout runs the decide step (routine STEP 2.9):
 
@@ -205,7 +205,7 @@ node "$AC/scripts/intake-decide.mjs" mark <version>...   # only after the findin
 - **Releases:** one "decide" finding per run (a `uw-*` doc from the cloud Update Watch does not block it; add `See also: <uw ids>` to its detail when that fits in 300 characters; only a doc with the finding's own `docId` means it is already written), covering every unseen release that has an `adopt` item. `adopt` needs a concrete change: the file or option and what to change in it. An item that only touches an area we use is `watch`, and a release with only watch or side-topic items is marked decided with no finding (listed in `state/cli-release-decisions.md`, which each run with undecided releases rewrites). The `adopt` releases are marked decided only once the finding is in the findings store, so a failed write is retried.
 - **Stale signals:** a signal unacknowledged for more than 7 days becomes a "decide" finding (what it means; fix, ack with a reason, or retire the detector by adding the kind to `scout_suppress`). The SessionStart triage line stops listing it and says it is in the morning brief.
 
-## Step 3 — report
+## Step 3: report
 
 Only if something fired. Lead with what changed and what you did about it. One
 screen maximum. Link to detail; do not paste it.
@@ -228,6 +228,7 @@ Triage each unacknowledged signal (act on it, or decide to leave it), then recor
 node "$AC/scripts/scout-ack.mjs" add <kind> --note "<decision reference>" [--match "<detail text>"] [--days 14 | --expires YYYY-MM-DD]
 node "$AC/scripts/scout-ack.mjs" remove <id>
 ```
+
 `add` is refused (exit 1, nothing written) until the scout has run once and written its hand-off state; a corrupt state file gets its own message.
 
 An ack holds until it expires (default 14 days) or the signal changes materially: it grows
