@@ -157,8 +157,8 @@ test('a repeated gh run watch on one run is denied for any caller, foreground or
     assert.match(reason(second), /another task is already watching this run \(started 21:11 UTC\)/);
     assert.match(reason(second), /pr-wait\.mjs" --run 9001 --repo example\/repo/);
     assert.equal(denied(poll(dir, call(cmd, { agent: 'a1', session: 's1', background: true }), at(10))), true, 'a background repeat');
-    assert.equal(denied(poll(dir, call('gh run watch 9002 -R example/repo', { agent: 'a1', session: 's1' }), at(11))), false, 'a different run');
-    assert.equal(denied(poll(dir, call('gh run watch 9001 -R example/other', { agent: 'a1', session: 's1' }), at(12))), false, 'the same id in another repo');
+    assert.equal(denied(poll(dir, call('gh run watch 9002 -R example/repo', { agent: 'a5', session: 's5' }), at(11))), false, 'a different run');
+    assert.equal(denied(poll(dir, call('gh run watch 9001 -R example/other', { agent: 'a6', session: 's6' }), at(12))), false, 'the same id in another repo');
     assert.equal(denied(poll(dir, call(cmd, { agent: 'a3', session: 's3' }), at(599))), true, 'still inside the 10 minutes');
     assert.equal(denied(poll(dir, call(cmd, { agent: 'a3', session: 's3' }), at(601))), false, 'after the TTL it passes');
     assert.equal(denied(poll(dir, call(cmd, { agent: 'a4', session: 's4' }), at(610))), true, 'and that pass is the new claim');

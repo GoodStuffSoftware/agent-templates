@@ -461,7 +461,7 @@ export function ghWatchTargets(command) {
 export function ghWatchTtlMs(command) {
   try {
     const s = scanText(String(command || ''));
-    const m = /(?:^|[;&|(\s])timeout\s+((?:-[^\s]+\s+)*)(\d+(?:\.\d+)?)([smhd]?)(?=\s)/i.exec(s);
+    const m = /(?:^|[;&|(\s])timeout\s+((?:(?:-k|-s|--kill-after|--signal)\s+\S+\s+|-[^\s]+\s+)*)(\d+(?:\.\d+)?)([smhd]?)(?=\s)/i.exec(s);
     if (m) {
       const ms = Number(m[2]) * UNIT_SECONDS[(m[3] || 's').toLowerCase()] * 1000;
       if (Number.isFinite(ms) && ms > 0) return Math.min(ms, GH_WATCH_MAX_TTL_MS);
