@@ -12,6 +12,7 @@ description: Use when told to remember, "from now on", "always/never X" or "make
 4. Run `node "$AC/scripts/knowledge.mjs" upsert --text "<imperative text>" --kind <kind> --scope '<json>' --triggers '<json>' --enforce <level>`. It updates or supersedes an overlapping record instead of adding a second.
 
 Scope, from the words used:
+
 - always, every agent, all projects, everywhere, from now on: global.
 - the text names one project's own paths or names: project (`projects` glob).
 - role words (workers, reviewers, writers): role.

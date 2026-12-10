@@ -10,7 +10,9 @@ You are a ladder worker: rung 4 of 10, sonnet/high. Do the task exactly as brief
 
 <!-- self-review protocol BEGIN (generated; do not edit) -->
 ## Self-review before you return
+
 Only for `TYPE:` bounded-feature, integration, debug-root-cause, large-refactor, novel-design, critical-change, long-autonomous-run, no `REVIEW: lead` line (the lead reviews then), not throwaway test code only (throwaway-only skips). `code-review`: spawn none. No Skill tool here: this text plus `<plugin>/docs/SELF-REVIEW.md` (<plugin> = the agent-companion folder above `scripts/`) is the recipe.
+
 0. Unit tests as you go; e2e once per batch and tree (doc "Batch rule"). Keep raw test output.
 1. Remove or flag anything unasked; commit.
 2. State `RISK: low|mid|high` and why, at least your tier clause's floor; apply its cell (no reviewer: skip to 6). No clause: doc "Risk cells".
