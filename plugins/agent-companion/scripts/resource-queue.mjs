@@ -333,7 +333,7 @@ export async function runUnderQueue({
     ? { ...(io.ledger ?? {}), reapSeams: { ...(io.ledger?.reapSeams ?? {}), table: () => sampler.shared?.reaperTable() ?? defaultReapTable() } }
     : (io.ledger ?? {});
   const ledger = onWindows
-    ? { jobCpu: () => sampler.job?.read() ?? null, helperPid: () => sampler.helper?.pid ?? 0, snapCostMs: () => sampler.shared?.lastSnapMs ?? null, sampleNote, jobReap: rulesNow?.cpu?.jobReap === true, ...ledger0 }
+    ? { jobCpu: () => sampler.job?.read() ?? null, helperPid: () => sampler.helper?.pid ?? 0, snapCostMs: () => sampler.shared?.lastSnapMs ?? null, sampleNote, jobReap: rulesNow?.cpu?.jobReap === true, rateControl: ['off', 'weight', 'hard'].includes(rulesNow?.cpu?.rateControl) ? rulesNow.cpu.rateControl : 'weight', jobRate: async (want) => (sampler.job?.on ? sampler.job.setRate(want) : { ok: false, reason: 'no job meter' }), ...ledger0 }
     : ledger0;
   const abort = { done: false, code: 0 };
   const onEarly = (code) => () => { releaseAll(); process.exit(code); };

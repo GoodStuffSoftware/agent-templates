@@ -67,6 +67,8 @@ export function readUse(dir, id) {
       at: num(u.at), n: Math.max(0, Math.trunc(num(u.n))), cpu: num(u.cpu), ramMb: num(u.ramMb), ramPeakMb: num(u.ramPeakMb),
       win: Array.isArray(u.win) ? u.win.map(num) : [], hold: u.hold == null ? null : num(u.hold),
       ...(typeof u.src === 'string' && u.src ? { src: u.src.slice(0, 200) } : {}),
+      ...(u.over === true ? { over: true } : {}),
+      ...(typeof u.rate === 'string' && /^(weight[1-9]|cap:\d{1,5})$/.test(u.rate) ? { rate: u.rate } : {}),
     };
   } catch { return null; }
 }
@@ -90,7 +92,21 @@ export function measureOf(use, declared, now, cfg = LIVE_DEFAULTS, expCpu = null
     const peak = Math.max(0, ...use.win.slice(-cfg.winN), Number.isFinite(use.hold) ? use.hold : 0, Number.isFinite(expCpu) ? expCpu : 0);
     charge = Math.min(declared, Math.max(Math.min(cfg.floor, declared), Math.ceil(peak - 1e-9)));
   }
-  return { warm, fresh, charge, cpu: use.cpu, ramMb: use.ramMb, n: use.n, ageMs, ...(use.src ? { src: use.src } : {}) };
+  return { warm, fresh, charge, cpu: use.cpu, ramMb: use.ramMb, n: use.n, ageMs, ...(use.src ? { src: use.src } : {}), ...(use.over ? { over: true } : {}), ...(use.rate ? { rate: use.rate } : {}) };
+}
+
+/**
+ * Over its declared size: the busiest recent sample is more than `factor` times the declared size AND at least `minOver`
+ * cores above it (a 1-unit lease at 3 cores is noise; at 6 it is not). Only a warm lease is judged.
+ */
+export function overDeclared(peak, declared, { warm = true, factor = 2, minOver = 4 } = {}) {
+  return warm === true && Number.isFinite(peak) && Number.isFinite(declared) && declared > 0 && peak > declared * factor && peak - declared >= minOver;
+}
+
+/** The hard cap, in percent x 100 of the whole machine: (declared + slack) / cores, slack = max(2 cores, 25% of declared). */
+export function hardCapRate(declared, cores) {
+  const slack = Math.max(2, declared * 0.25);
+  return Math.max(1, Math.min(10000, Math.round(((declared + slack) / Math.max(1, cores)) * 10000)));
 }
 
 // ---------------------------------------------------------------- tree sampling

@@ -82,7 +82,7 @@ import {
   processSnapshot, realKill, treeFile, planReap,
 } from './lib/reaper.mjs';
 import {
-  LIVE_DEFAULTS, normalizeLive, usageKeys, readUse, writeUse, removeUse, measureOf, makeUseTracker, appendUsage, expectedFor, holdLimitFor, effectiveBox, useFile,
+  LIVE_DEFAULTS, overDeclared, hardCapRate, normalizeLive, usageKeys, readUse, writeUse, removeUse, measureOf, makeUseTracker, appendUsage, expectedFor, holdLimitFor, effectiveBox, useFile,
   PROG_DEFAULTS, progFile, readProg, writeProg, procIo, makeProgressTracker, stuckOf,
 } from './lib/live-capacity.mjs';
 import { opt } from '../hooks/lib/context.mjs';
@@ -341,7 +341,7 @@ const CTX_KEYS = [
   'dir', 'budget', 'heavyCost', 'heavyMax', 'express', 'maxFull', 'pollMs', 'staleMs',
   'heartbeatMs', 'announceMs', 'sampleMs', 'off', 'legacyDir', 'foreignDirs', 'legacyUnits', 'heavyMaxWaitMs',
   'queueMaxWaitMs', 'ledgerRetryMs', 'expressMaxWaitMs', 'reserve', 'loadPct', 'sliceFactor', 'rules', 'session', 'project', 'freemem', 'totalmem', 'delay',
-  'reap', 'reapSeams', 'live', 'liveCfg', 'stuck', 'mirrorDir', 'jobCpu', 'sampleNote', 'jobReap', 'helperPid', 'snapCostMs',
+  'reap', 'reapSeams', 'live', 'liveCfg', 'stuck', 'mirrorDir', 'jobCpu', 'sampleNote', 'jobReap', 'helperPid', 'snapCostMs', 'jobRate', 'rateControl',
   'busyHalfLifeS', 'busyStaleS', 'rawSample',
 ];
 
@@ -817,7 +817,11 @@ function alertInput(ctx, state, load, now, whyById = {}) {
     };
   }
   const needGrant = tickets.some((q) => q.waitedMs >= ALERT_DEFAULTS.freezeWaitMs);
-  return { box: { held: t.held, capacity: ctx.budget }, queue: tickets, cpu, lastGrantAt: needGrant ? lastGrantAt(ctx.dir) : null };
+  // Leases the wrapper flagged as far over their declared size (use.over), with the action taken: the lease-over-declared alert.
+  const over = state.leases.filter((l) => l.measure?.over === true && trustedMeasure(l)).map((l) => ({
+    id: l.id, label: l.label || '', declared: declaredOf(ctx, l), measured: Math.round(inJob(ctx, l) * 100) / 100, action: rateActionText(ctx, l.measure),
+  }));
+  return { box: { held: t.held, capacity: ctx.budget }, queue: tickets, cpu, over, lastGrantAt: needGrant ? lastGrantAt(ctx.dir) : null };
 }
 
 /**
@@ -1519,6 +1523,39 @@ function createLease(ctx, {
   writeFileSync(file, JSON.stringify(rec), { flag: 'wx' });
   mirrorLease(ctx, id, rec);
   const tracker = makeUseTracker(lc(ctx)); // live capacity: this lease's measured usage, fed by track()
+  // Rate control (ADR 0015): a warm lease far over its declared size is flagged, and on Windows demoted (cpu.rateControl)
+  // until it has been back under for UNDER_TICKS ticks. No timer: it runs inside track(), the reap tick that already exists.
+  const UNDER_TICKS = 2;
+  const rateState = { over: false, under: 0, want: null, rate: null, refused: null };
+  const rateWant = (declared) => {
+    const mode = ctx.rateControl === 'off' || ctx.rateControl === 'hard' ? ctx.rateControl : 'weight';
+    if (mode === 'off') return null;
+    return mode === 'hard' ? { cap: hardCapRate(declared, ctx.cores) } : { weight: 1 };
+  };
+  const rateLabel = (w) => (w ? (w.cap != null ? `cap:${w.cap}` : `weight${w.weight}`) : null);
+  function rateStep(u, declared) {
+    const warm = u.n >= lc(ctx).warmN;
+    const peak = Math.max(0, ...u.win);
+    const over = overDeclared(peak, declared, { warm });
+    if (over) { rateState.over = true; rateState.under = 0; } else if (rateState.over && warm) {
+      rateState.under += 1;
+      if (rateState.under >= UNDER_TICKS) rateState.over = false;
+    }
+    const want = rateState.over ? rateWant(declared) : null;
+    const key = rateLabel(want);
+    if (typeof ctx.jobRate === 'function' && ctx.rateControl !== 'off' && key !== rateLabel(rateState.want)) {
+      rateState.want = want; rateState.refused = null;
+      let p = null;
+      try { p = ctx.jobRate(want); } catch { p = null; }
+      Promise.resolve(p).then((r) => {
+        if (r && r.ok) { rateState.rate = key; return; }
+        rateState.refused = r?.reason || 'no answer from the helper';
+        ctx.log(`ci-budget: the CPU rate request for lease ${id} was refused (${rateState.refused}); the lease runs on at its current rate.`);
+      }).catch(() => {});
+    }
+    if (rateState.over) u.over = true;
+    if (rateState.rate) u.rate = rateState.rate;
+  }
   const progress = makeProgressTracker(PROG_DEFAULTS, { ioOf: procIo }); // stuck-holder detector: cpu / io / spawn / output, fed by track()
   try { writeFileSync(hbFile, String(t0)); } catch { /* best effort: heartbeatAt in the lease still counts */ }
   if (monitored) { try { writeFileSync(actFile, `${t0} ${t0}`); } catch { /* best effort */ } }
@@ -1649,7 +1686,10 @@ function createLease(ctx, {
           try { note = typeof ctx.sampleNote === 'function' ? ctx.sampleNote() : null; } catch { note = null; }
           const u = tracker.add(measureTree, table, ctx.now(), rec.units + rec.heavy * ctx.heavyCost,
             { totalCpuMs: Number.isFinite(jc?.cpuMs) ? jc.cpuMs : null, note });
-          if (u) writeUse(ctx.dir, id, u);
+          if (u) {
+            try { rateStep(u, rec.units + rec.heavy * ctx.heavyCost); } catch { /* the rate is best effort */ }
+            writeUse(ctx.dir, id, u);
+          }
         }
         if (tree) {
           const pr = progress.add(measureTree, table, ctx.now());
@@ -2788,6 +2828,16 @@ function readTmpNote(dir, id) {
   try { return readFileSync(tmpNoteFile(dir, id), 'utf8').trim() || null; } catch { return null; }
 }
 
+/** What was done about a lease that is over its declared size: "demoted (weight 1)", "capped at 3.1 cores", or "flagged only". "" when it is not over. */
+function rateActionText(ctx, m) {
+  if (!m || m.over !== true) return '';
+  const r = typeof m.rate === 'string' ? m.rate : '';
+  if (/^weight\d$/.test(r)) return `demoted (weight ${r.slice(6)})`;
+  const cap = /^cap:(\d+)$/.exec(r);
+  if (cap) return `capped at ${Math.round((Number(cap[1]) / 10000) * Number(ctx.cores) * 10) / 10} cores`;
+  return 'flagged only';
+}
+
 function holderOut(ctx, l, units, stale, now) {
   const hb = Math.max(num(l.heartbeatAt), num(l.hbSide), num(l.startedAt));
   return {
@@ -2798,6 +2848,8 @@ function holderOut(ctx, l, units, stale, now) {
     declared: declaredOf(ctx, l), charged: charge(ctx, l),
     // Cores the lease's job uses above its declared size (0 below it, and while the measure is warming up or stale).
     overage: Math.round(overageOf(ctx, l) * 100) / 100,
+    // Rate control (ADR 0015): flagged as over its declared size, and the action taken ("" when none).
+    overDeclared: l.measure?.over === true, rateAction: rateActionText(ctx, l.measure),
     measured: l.measure ? { cpu: l.measure.cpu, ramMb: l.measure.ramMb, n: l.measure.n, ageMs: l.measure.ageMs, warm: l.measure.warm, fresh: l.measure.fresh, ...(l.measure.src ? { src: l.measure.src } : {}) } : null,
     expected: l.expCpu != null ? { cpu: l.expCpu, ramMb: l.expRamMb || 0 } : null,
     ageMs: Math.max(0, now - num(l.startedAt)), heartbeatAgeMs: Math.max(0, now - hb),
@@ -3002,7 +3054,7 @@ export function formatResourceStatus(st) {
         h.stuck || h.overTime || h.idleFlag || h.hbStale
           ? `[flagged live holder: ${h.stuck?.policy === 'release' ? 'released at the next sweep (stuck), or when it exits' : `released by the sweep at ${h.ceilingMs ? `${dur(h.ceilingMs)} held` : 'no ceiling (never)'}, or when it exits`}; release by hand: ${h.releaseCommand}]` : ''].filter(Boolean).join(' ');
       const liveTxt = h.measured || (h.charged != null && h.charged !== h.declared)
-        ? `  declared ${h.declared} / charged ${h.charged}${h.measured ? ` / measured ${h.measured.cpu} cpu ${h.measured.ramMb} MB${h.measured.warm && h.measured.fresh ? '' : ' (warming up or stale: charged as declared)'}${h.measured.src ? ` [${h.measured.src}]` : ''}${h.overage > 0 ? ` OVER +${h.overage}` : ''}` : ' (expected from history)'}` : '';
+        ? `  declared ${h.declared} / charged ${h.charged}${h.measured ? ` / measured ${h.measured.cpu} cpu ${h.measured.ramMb} MB${h.measured.warm && h.measured.fresh ? '' : ' (warming up or stale: charged as declared)'}${h.measured.src ? ` [${h.measured.src}]` : ''}${h.overage > 0 ? ` OVER +${h.overage}${h.rateAction ? `, ${h.rateAction}` : ''}` : ''}` : ' (expected from history)'}` : '';
       lines.push(`  ${h.kind.padEnd(8)} pid ${String(h.pid).padEnd(7)} ${h.units}u${liveTxt}  age ${dur(h.ageMs)}  heartbeat ${h.heartbeatAgeMs === null ? 'n/a' : `${dur(h.heartbeatAgeMs)} ago`}`
         + `${h.idleMs !== null ? `  idle ${dur(h.idleMs)}` : ''}  ${h.project || ''} ${h.worktree}${h.label ? `  [${h.label}]` : ''}${h.session ? `  session ${h.session.slice(0, 8)}` : ''}${h.tmp ? `  tmp ${h.tmp}` : ''}${flags ? `  ${flags}` : ''}`);
     }

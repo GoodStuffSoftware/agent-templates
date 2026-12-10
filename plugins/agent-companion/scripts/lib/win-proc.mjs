@@ -52,7 +52,13 @@ static class AcProc
     static extern IntPtr OpenJobObjectW(int access, bool inherit, string name);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool QueryInformationJobObject(IntPtr job, int cls, IntPtr buf, int len, out int ret);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetInformationJobObject(IntPtr job, int cls, IntPtr buf, int len);
 
+    const int JOB_CPU_RATE_CLASS = 15;
+    const int CPU_RATE_ENABLE = 1;
+    const int CPU_RATE_WEIGHT_BASED = 2;
+    const int CPU_RATE_HARD_CAP = 4;
     const int PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     const int PROCESS_SET_QUOTA = 0x0100;
     const int PROCESS_TERMINATE = 0x0001;
@@ -268,8 +274,42 @@ static class AcProc
             sb.Append(wrap ? "{\"ok\":true,\"q\":{" : "{\"ok\":true,");
             sb.Append("\"cpuMs\":").Append(((user + kernel) / 10000.0).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture));
             sb.Append(",\"total\":").Append(total).Append(",\"active\":").Append(active).Append(",\"pids\":").Append(pids);
+            sb.Append(",\"rate\":").Append(JobRateOf(h));
             sb.Append(wrap ? "}}" : "}");
             return sb.ToString();
+        }
+        finally { Marshal.FreeHGlobal(buf); }
+    }
+
+    // The job's CPU rate control as {"flags":n,"value":n} (flags 0 = none), "null" when it cannot be read.
+    static string JobRateOf(IntPtr h)
+    {
+        IntPtr buf = Marshal.AllocHGlobal(8);
+        try
+        {
+            int ret;
+            if (!QueryInformationJobObject(h, JOB_CPU_RATE_CLASS, buf, 8, out ret)) return "null";
+            return "{\"flags\":" + Marshal.ReadInt32(buf, 0) + ",\"value\":" + Marshal.ReadInt32(buf, 4) + "}";
+        }
+        finally { Marshal.FreeHGlobal(buf); }
+    }
+
+    // jobrate weight 1..9 | cap 1..10000 (percent x 100 of the whole machine) | off (back to the neutral weight 5).
+    static string JobRate(string mode, int value)
+    {
+        if (job == IntPtr.Zero) return "{\"ok\":false,\"reason\":\"no job in this helper\"}";
+        int flags;
+        if (mode == "weight") { if (value < 1 || value > 9) return "{\"ok\":false,\"reason\":\"weight must be 1 to 9\"}"; flags = CPU_RATE_ENABLE | CPU_RATE_WEIGHT_BASED; }
+        else if (mode == "cap") { if (value < 1 || value > 10000) return "{\"ok\":false,\"reason\":\"cap must be 1 to 10000\"}"; flags = CPU_RATE_ENABLE | CPU_RATE_HARD_CAP; }
+        else if (mode == "off") { flags = CPU_RATE_ENABLE | CPU_RATE_WEIGHT_BASED; value = 5; }
+        else return "{\"ok\":false,\"reason\":\"unknown rate mode\"}";
+        IntPtr buf = Marshal.AllocHGlobal(8);
+        try
+        {
+            Marshal.WriteInt32(buf, 0, flags);
+            Marshal.WriteInt32(buf, 4, value);
+            if (!SetInformationJobObject(job, JOB_CPU_RATE_CLASS, buf, 8)) return Fail("SetInformationJobObject (cpu rate)", Marshal.GetLastWin32Error());
+            return "{\"ok\":true}";
         }
         finally { Marshal.FreeHGlobal(buf); }
     }
@@ -341,6 +381,7 @@ static class AcProc
         if (a[0] == "self") return Self();
         if (a[0] == "jobcreate" && a.Length == 3) return JobCreate(a[1], int.Parse(a[2]));
         if (a[0] == "jobquery") return JobQuery(false);
+        if (a[0] == "jobrate" && a.Length == 3) return JobRate(a[1], int.Parse(a[2]));
         if (a[0] == "jobpids" && a.Length == 2) return JobPidsByName(a[1]);
         throw new InvalidOperationException("unknown request");
     }
@@ -586,7 +627,7 @@ export function startHelper({ env = process.env, spawn = nodeSpawn, ensure = ens
     clearTimeout(w.timer);
     try {
       const v = JSON.parse(line);
-      if (v && v.error) { noteFail(exe); nativeWhy = `ac-proc reported an error (${String(v.error).slice(0, 60)})`; w.resolve(null); } else { noteOk(exe); w.resolve(v); }
+      if (v && v.error === 'unknown request') { noteOk(exe); w.resolve({ ok: false, reason: 'this helper build does not know the request' }); } else if (v && v.error) { noteFail(exe); nativeWhy = `ac-proc reported an error (${String(v.error).slice(0, 60)})`; w.resolve(null); } else { noteOk(exe); w.resolve(v); }
     } catch { noteFail(exe); nativeWhy = 'ac-proc sent an unreadable reply'; w.resolve(null); }
   });
   child.on?.('error', () => { dead = true; nativeWhy ??= 'ac-proc could not run'; failAll(); });
@@ -612,6 +653,8 @@ export function startHelper({ env = process.env, spawn = nodeSpawn, ensure = ens
     // Leg B: the lease job. Replies are values, never errors: {ok:false, reason} says why the job is not in use.
     jobCreate: async ({ name, pid }) => (JOB_NAME_RE.test(String(name)) && Number.isInteger(pid) && pid > 0 ? request(`jobcreate ${name} ${pid}`) : null),
     jobQuery: async () => request('jobquery'),
+    // CPU rate of the lease job: mode weight (1..9) | cap (1..10000) | off. Reply {ok, reason}; null for a bad request or no answer.
+    jobRate: async (mode, value) => (['weight', 'cap', 'off'].includes(mode) && Number.isInteger(value) ? request(`jobrate ${mode} ${value}`) : null),
     // Read-only: members of a named job (see jobPidsOnce for the reply shapes). null for a bad name or no answer.
     jobPids: async (name) => (typeof name === 'string' && JOB_NAME_RE.test(name) ? jobReply(await request(`jobpids ${name}`)) : null),
     close() { dead = true; failAll(); try { child.stdin.end(); } catch { /* gone */ } try { rl.close(); } catch { /* closed */ } try { child.kill(); } catch { /* gone */ } },
@@ -670,8 +713,15 @@ export function makeJobMeter(helper, { name, pid = process.pid, selfMs = process
     const raw = (Number(q.cpuMs) - base.job) - (self - base.self);
     peak = Math.max(peak, Number.isFinite(raw) ? raw : 0);
     const pids = Array.isArray(q.pids) ? q.pids.filter((x) => Number.isInteger(x) && x !== pid) : [];
-    return { at: now(), cpuMs: peak, total: Number(q.total) || 0, active: Number(q.active) || 0, pids, listed: Array.isArray(q.pids) };
+    return { at: now(), cpuMs: peak, total: Number(q.total) || 0, active: Number(q.active) || 0, pids, listed: Array.isArray(q.pids), rate: rateOf(q.rate) };
   };
+  // What the job reports back: null (none or unreadable), {weight}, or {cap} (percent x 100).
+  const rateOf = (r) => {
+    if (!r || typeof r !== 'object' || !(Number(r.flags) & 1)) return null;
+    return Number(r.flags) & 4 ? { cap: Number(r.value) } : { weight: Number(r.value) };
+  };
+  let rate = null; // the last rate that was set and accepted: null | {weight} | {cap}
+  const key = (r) => (r ? (r.cap != null ? `cap:${r.cap}` : `weight:${r.weight}`) : 'none');
   return {
     get on() { return on; },
     get reason() { return on ? null : reason; },
@@ -699,6 +749,24 @@ export function makeJobMeter(helper, { name, pid = process.pid, selfMs = process
       return last;
     },
     read() { return on && last && now() - last.at <= maxAgeMs ? last : null; },
+    /** The rate last accepted by the helper (null = untouched). */
+    get rate() { return rate; },
+    /**
+     * Set the job's CPU rate: {weight} | {cap} | null (back to the neutral weight). One request per change, none when
+     * the mode is already in place. Resolves {ok, changed, reason}: a refused or unanswered request is a value, never
+     * an error, and the job keeps its old rate (the lease runs on). A refusal is retried on the next change only.
+     */
+    async setRate(want) {
+      if (!on || !helper?.jobRate) return { ok: false, changed: false, reason: 'no job meter' };
+      if (key(want ?? null) === key(rate)) return { ok: true, changed: false, reason: null };
+      const [mode, value] = want == null ? ['off', 0] : want.cap != null ? ['cap', want.cap] : ['weight', want.weight];
+      let r = null;
+      try { r = await helper.jobRate(mode, value); } catch { r = null; }
+      if (!r) return { ok: false, changed: false, reason: 'the helper did not answer the rate request' };
+      if (!r.ok) return { ok: false, changed: false, reason: String(r.reason || 'the rate request was refused').slice(0, 160) };
+      rate = want ?? null;
+      return { ok: true, changed: true, reason: null };
+    },
   };
 }
 

@@ -1,7 +1,8 @@
 // plugins/agent-companion/scripts/lib/queue-alerts.mjs: the resource queue raises its own alerts.
 //
-// Four kinds: freeze (a waiter is stuck with the box mostly free and no grants), long-wait, outside-load
-// (sustained cpu that is neither ours nor admission's) and reap (leftover processes stopped outside the normal release).
+// Five kinds: freeze (a waiter is stuck with the box mostly free and no grants), long-wait, outside-load
+// (sustained cpu that is neither ours nor admission's), lease-over-declared (a warm lease far over its declared size,
+// ADR 0015) and reap (leftover processes stopped outside the normal release).
 // Computed only inside work the queue already does (the waiter's announce tick, resourceStatus(), the reap log): no
 // daemon, timer or loop, and nothing here spawns a process. Machine-wide, an evaluation runs at most once a minute,
 // guarded by `checkedAt` in <ledger>/alerts-state.json.
@@ -32,7 +33,7 @@ export const ALERT_DEFAULTS = Object.freeze({
 export const alertsFile = (dir) => join(dir, 'alerts.jsonl');
 export const alertsStateFile = (dir) => join(dir, 'alerts-state.json');
 
-const RANK = { freeze: 0, 'outside-load': 1, 'long-wait': 2, reap: 3 };
+const RANK = { freeze: 0, 'outside-load': 1, 'long-wait': 2, 'lease-over-declared': 3, reap: 4 };
 const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 const clip = (s, n) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}~` : t; };
 const round1 = (n) => Math.round(num(n) * 10) / 10;
@@ -177,6 +178,20 @@ function conditions(input, cfg, state, now) {
       };
     }
   }
+  // lease-over-declared: one alert per lease the wrapper flagged (use.over), keyed over:<lease id>. It closes when the
+  // lease comes back under (the wrapper clears the flag after two quiet ticks) or ends. Decided whenever the input lists leases.
+  if (Array.isArray(input.over)) {
+    for (const k of Object.keys(state.open ?? {})) if (k.startsWith('over:')) decided.add(k);
+    for (const l of input.over.slice(0, 10)) {
+      const key = `over:${l.id}`;
+      decided.add(key);
+      active[key] = {
+        kind: 'lease-over-declared',
+        summary: `lease [${clip(l.label || l.id, 40)}] uses ${round1(l.measured)} cores, declared ${round1(l.declared)}: ${l.action || 'flagged only'}`,
+        evidence: { id: l.id, label: clip(l.label, 60), declared: round1(l.declared), measured: round1(l.measured), action: l.action || 'flagged only' },
+      };
+    }
+  }
   return { active, decided, streak };
 }
 
@@ -200,7 +215,7 @@ export function evaluateAlerts(input, prevState, cfg = ALERT_DEFAULTS) {
   const { active, decided, streak } = conditions(input, cfg, prev, now);
   const open = {}; const rows = [];
   for (const [key, a] of Object.entries(prev.open)) open[key] = { ...a };
-  for (const key of ['freeze', 'long-wait', 'outside-load']) {
+  for (const key of new Set(['freeze', 'long-wait', 'outside-load', ...Object.keys(active), ...Object.keys(open).filter((k) => k.startsWith('over:'))])) {
     if (!decided.has(key)) continue;
     const cur = open[key]; const act = active[key];
     if (act && !cur) {
