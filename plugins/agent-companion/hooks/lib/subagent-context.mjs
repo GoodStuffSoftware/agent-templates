@@ -44,9 +44,11 @@
 
 import {
   openSync, fstatSync, readSync, closeSync, mkdirSync, writeFileSync, appendFileSync, readFileSync,
-  readdirSync, statSync, rmSync, renameSync,
+  readdirSync, statSync, rmSync, renameSync, utimesSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { canonicalTaskType, stateDir } from './context.mjs';
 import { BRIEF_ROLES, briefDeclarations, briefMarksPlanLeg, declarationValue } from './brief-directives.mjs';
 import { safe } from './runaway.mjs';
@@ -58,6 +60,7 @@ export const CTX_TAIL_WIDE_BYTES = 8 * 1024 * 1024;
 export const BOUNDARY_FRESH_TURNS = 3;
 const STATE_TTL_MS = 7 * 86400000;
 const PRUNE_EVERY_MS = 3600000;
+const PRUNE_RETRY_MS = 300000; // after a failed child start: the next try is 5 minutes out, not an hour and not on every call
 
 function readTail(path, bytes) {
   let fd;
@@ -193,10 +196,16 @@ export function readEvents(agentId) {
 // At most once an hour: with a large state directory the stat of every file cost seconds, and nothing is
 // past the TTL for days. The stamp file's mtime is the throttle (same shape as advisory-prune.stamp).
 // Returns false when skipped, true when it ran.
-export function pruneContextState(now = Date.now()) {
-  const gate = join(stateDir(), 'subagent-context-prune.stamp');
+const pruneGate = () => join(stateDir(), 'subagent-context-prune.stamp');
+// The throttle: true when this caller owns the prune now, and the stamp is written (before any file is touched).
+function claimPrune(now) {
+  const gate = pruneGate();
   try { if (now - statSync(gate).mtimeMs < PRUNE_EVERY_MS) return false; } catch { /* first run */ }
   try { mkdirSync(stateDir(), { recursive: true }); writeFileSync(gate, String(now)); } catch { /* best effort */ }
+  return true;
+}
+// The sweep itself, no throttle: every claim and event file past the TTL.
+export function pruneContextFiles(now = Date.now()) {
   for (const dir of [claimDir(), eventsDir()]) {
     let names = [];
     try { names = readdirSync(dir); } catch { continue; }
@@ -205,6 +214,31 @@ export function pruneContextState(now = Date.now()) {
       try { if (now - statSync(f).mtimeMs > STATE_TTL_MS) rmSync(f, { recursive: true, force: true }); } catch { /* best effort */ }
     }
   }
+}
+export function pruneContextState(now = Date.now()) {
+  if (!claimPrune(now)) return false;
+  pruneContextFiles(now);
+  return true;
+}
+// The hook's way in (0.36.10): the sweep stats thousands of files (1.2 s on an idle machine), and the dispatcher cuts a handler at its
+// own timeout and drops its output, so a sweep on the handler's path could turn a deny into a pass. The same throttle and stamp, but the
+// sweep runs in a detached child (no window, no pipe to the dispatcher), so the handler goes straight on to its verdict. Returns false
+// when the stamp is fresh, true when a child was started. If the child cannot be started (a throw, or an 'error' event) the stamp is
+// back-dated so the next try is 5 minutes out: a permanent spawn failure costs one attempt per 5 minutes, not one per subagent call.
+const PRUNE_SCRIPT = fileURLToPath(new URL('./subagent-context-prune-run.mjs', import.meta.url));
+function backOffPrune(now) {
+  try {
+    const t = (now - (PRUNE_EVERY_MS - PRUNE_RETRY_MS)) / 1000;
+    utimesSync(pruneGate(), t, t);
+  } catch { /* best effort: with no stamp the next call simply retries */ }
+}
+export function schedulePruneContextState(now = Date.now(), { script = PRUNE_SCRIPT, spawnFn = spawn } = {}) {
+  if (!claimPrune(now)) return false;
+  try {
+    const child = spawnFn(process.execPath, [script], { detached: true, stdio: 'ignore', windowsHide: true, env: process.env });
+    child.on('error', () => backOffPrune(now));
+    child.unref();
+  } catch { backOffPrune(now); }
   return true;
 }
 

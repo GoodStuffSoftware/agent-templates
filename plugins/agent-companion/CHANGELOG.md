@@ -2,6 +2,14 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.10 — 2026-12-10
+
+- **The state cleanup can no longer cost a deny.** The hourly sweep of old subagent notice state now runs in a detached background process, so a slow sweep cannot push the hook past the dispatcher's timeout and lose a verdict. If the process cannot start, the next try is five minutes later, not on every call.
+- **Plugin version on hook-timing rows.** Every `hook-timing.jsonl` row carries `hook_version`, so a window can be split by release instead of by install time ([TELEMETRY.md](docs/TELEMETRY.md)).
+- **Fewer false misses in the decision register.** Exercise triggers can skip rung-override rows (`rungOverride`), parity reviews of medium or low writers (`declaredWriterEffortNotIn`) and rows from before a rule took hold (`atOrAfter`), and can name values a row must not have (`expectNotIn`). These need 0.36.10 or later: an older copy reads a register that uses them as unexercised, so edit `decision-register.json` only after the update is installed. An `atOrAfter` that is not a readable date is now rejected when the register loads.
+- **Long-runs label.** A slow api-review reads "N turns (slow review)" instead of being counted as steps past the 150-step mark.
+- **Review fixes.** The prune tests have wider timing margins, a test pins that the hook uses the background sweep, and the telemetry note on `hook_version` says when the version file is read.
+
 ## 0.36.9 — 2026-12-10
 
 - **The subagent context hook times out far less on a large state directory.** Its cleanup of old notice state statted every file each time a notice fired, which took seconds under load and could hit the 5 s limit, dropping a deny from the same call. The cleanup now runs at most once an hour (stamp `state/subagent-context-prune.stamp`; safe to delete). Verdicts are unchanged.

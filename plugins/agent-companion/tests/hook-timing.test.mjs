@@ -39,6 +39,7 @@ test('a hook process appends one row: hook, event, tool, call key, session, cpu 
     assert.equal(row.call, 'call-1');
     assert.equal(row.session_id, 'sess-ht');
     assert.equal(row.v, 2);
+    assert.equal(row.hook_version, JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).version, 'a standalone row names the plugin version that wrote it');
     assert.ok(row.cpu_ms > 0, `cpu_ms ${row.cpu_ms}`);
     assert.ok(row.wall_ms > 0, `wall_ms ${row.wall_ms}`);
     assert.ok(Number.isInteger(row.t0) && Number.isInteger(row.t1) && row.t1 >= row.t0);

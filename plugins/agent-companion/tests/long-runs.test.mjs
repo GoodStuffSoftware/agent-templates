@@ -97,3 +97,16 @@ test('the scout (detect.mjs) lists long runs as an informational signal, and say
     assert.match(sg.detail, /250 steps/);
   } finally { fx.cleanup(); }
 });
+
+test('api-review rows are labelled as slow reviews, never as past 150 steps (regression for the 0.31.50 header)', () => {
+  const rev = (o) => row({ agentId: 'api-review-1', agentType: 'api-review', steps: 43, description: 'review x', ...o });
+  writeFileSync(file, jl([rev({}), rev({ agentId: 'api-review-2', steps: 37 })]));
+  const only = longRuns({ file, now: NOW });
+  assert.match(only.line, /^Long runs \(24h\): 2 api-review past the slow-review soft limit/);
+  assert.doesNotMatch(only.line.split('\n')[0], /150/);
+  assert.match(only.line, /43 turns \(slow review\)/);
+  assert.doesNotMatch(only.line, /43 steps/);
+  writeFileSync(file, jl([rev({}), row({ agentId: 'a9', steps: 150 })]));
+  const mixed = longRuns({ file, now: NOW }).line.split('\n')[0];
+  assert.match(mixed, /1 past the long-run mark \(150 steps.*; 1 api-review past the slow-review soft limit/);
+});

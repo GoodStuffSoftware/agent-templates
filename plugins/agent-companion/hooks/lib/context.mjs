@@ -3604,6 +3604,7 @@ function writeHookTiming(cpuMicros, startMs, wallMs, exitCode) {
   const t0 = Math.round(startMs);
   const row = {
     v: TELEMETRY_SCHEMA,
+    hook_version: pluginVersion(),
     at: new Date(t0 + Math.round(wallMs)).toISOString(),
     hook: basename(process.argv[1]).replace(/\.mjs$/i, ''),
     event: typeof p.hook_event_name === 'string' ? p.hook_event_name : (d && typeof d.event === 'string' ? d.event : null),
@@ -3638,7 +3639,7 @@ export function appendHookTimingRows(rows) {
   try {
     if (statSync(file).size >= HOOK_TIMING_MAX_BYTES) renameSync(file, join(dir, HOOK_TIMING_ROTATED));
   } catch { /* no file yet, or a racing process already rotated it */ }
-  appendFileSync(file, live.map((r) => JSON.stringify({ v: TELEMETRY_SCHEMA, ...r })).join('\n') + '\n');
+  appendFileSync(file, live.map((r) => JSON.stringify({ v: TELEMETRY_SCHEMA, hook_version: pluginVersion(), ...r })).join('\n') + '\n');
 }
 
 // ---------------------------------------------------------------------------
