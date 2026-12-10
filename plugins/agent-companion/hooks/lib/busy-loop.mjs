@@ -23,6 +23,7 @@
 // here-strings (`@'...'@`, `@"..."@`) and comments. Fails open: any error is null.
 
 import { words } from './wait-cap.mjs';
+import { HEREDOC_BODY } from './follow-wait.mjs';
 
 const HEREDOC = /(^|[^<])<<-?[ \t]*['"\\]?[A-Za-z_]/;
 
@@ -600,7 +601,7 @@ export function timerWaitDeny(command, shell = 'bash', { background = false } = 
   try {
     const src = typeof command === 'string' ? command : '';
     if (!src || src.length > 2000 || !/sleep/i.test(src)) return null;
-    const text = src.replace(/"(?:[^"\\]|\\[\s\S])*"|'[^']*'/g, '""');
+    const text = src.replace(HEREDOC_BODY, "$1").replace(/"(?:[^"\\]|\\[\s\S])*"|'[^']*'/g, '""');
     if (INFINITE_SLEEP.test(text)) return { kind: 'timer', count: 1 };
     if (background) {
       const m = BG_SLEEP.exec(text);

@@ -65,6 +65,12 @@ test('timer: foreground sleeps, short and pacing sleeps, and sleeps inside scrip
   }
 });
 
+test('timer: sleep infinity inside a heredoc body is not judged, one outside it is', () => {
+  const body = "cat > t.sh <<'EOF'\n#!/bin/sh\nserver &\nsleep infinity\nEOF\nchmod +x t.sh";
+  assert.equal(timerWaitDeny(body, 'bash'), null);
+  assert.equal(timerWaitDeny(body + '\nsleep infinity', 'bash')?.kind, 'timer');
+});
+
 test('timer: sanctioned waits and ordinary follows stay allowed', () => {
   for (const c of [
     'timeout 590 tail -f /work/job/out.log | grep -m1 X',
@@ -104,9 +110,9 @@ test('timer hook: bash-tail refuses the timers with the timer text, logs them, a
   const fx = makeFixture();
   try {
     const deny = [
-      ['Bash', { command: 'timeout 590 tail -f /dev/null; true', run_in_background: true }, 'loop-follow'],
-      ['Bash', { command: 'timeout 590 tail -f /dev/null; true' }, 'loop-follow'],
-      ['PowerShell', { command: 'Get-Content NUL -Wait' }, 'loop-follow'],
+      ['Bash', { command: 'timeout 590 tail -f /dev/null; true', run_in_background: true }, 'loop-timer'],
+      ['Bash', { command: 'timeout 590 tail -f /dev/null; true' }, 'loop-timer'],
+      ['PowerShell', { command: 'Get-Content NUL -Wait' }, 'loop-timer'],
       ['Bash', { command: 'sleep infinity' }, 'loop-timer'],
       ['Bash', { command: 'sleep 300', run_in_background: true }, 'loop-timer'],
       ['PowerShell', { command: 'Start-Sleep 600', run_in_background: true }, 'loop-timer'],

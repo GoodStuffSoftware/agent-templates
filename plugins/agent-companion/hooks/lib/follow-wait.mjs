@@ -24,7 +24,7 @@
 // The Monitor tool keeps allowing a stream: this is not called for it. Fails open: any error is null.
 
 const MAX_SCAN_CHARS = 60000;
-const HEREDOC_BODY = /(<<-?[ \t]*(["']?)([A-Za-z_]\w*)\2[^\n]*)\n[\s\S]*?(?:\n[ \t]*\3[ \t]*(?=\n|$)|$)/g;
+export const HEREDOC_BODY = /(<<-?[ \t]*(["']?)([A-Za-z_]\w*)\2[^\n]*)\n[\s\S]*?(?:\n[ \t]*\3[ \t]*(?=\n|$)|$)/g;
 // Unrolled loop: each character is consumed one way only, so a failed match backtracks in linear time.
 const QUOTED = /"[^"\\]*(?:\\[\s\S][^"\\]*)*"|'[^']*'/g;
 const MARK = '\u0001';

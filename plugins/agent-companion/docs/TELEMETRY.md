@@ -660,7 +660,7 @@ Written by `hooks/bash-tail.mjs` (the gate is its first step) when a heavy Bash 
 | `tool` | string | `Bash` or `PowerShell`; `rewritten` and `worktree-remove-*` rows |
 | `command_chars` | number | length of the command |
 | `count` | number | `worktree-remove-rewritten` rows only: how many `git worktree remove` calls were rewritten |
-| `kind` | string | `busy-loop-*` rows only: `loop-<what>` with what the loop waited on: `output`, `ci`, `process`, `file`, `agent` or `generic`; `loop-follow` (0.36.11) for a `tail -f`, `Get-Content -Wait` or `docker logs -f` that nothing ends |
+| `kind` | string | `busy-loop-*` rows only: `loop-<what>` with what the loop waited on: `output`, `ci`, `process`, `file`, `agent` or `generic`; `loop-follow` (0.36.11) for a `tail -f`, `Get-Content -Wait` or `docker logs -f` that nothing ends; `loop-timer` (0.36.13) for `sleep infinity`, a background whole-command `sleep N` and a follow of `/dev/null` or `nul` without `--pid` |
 | `run_in_background` | boolean | `rewritten` rows only |
 
 The queue itself keeps its own log of cleared leases, `clears.jsonl`, in the ledger directory (machine-wide, outside this folder; see resource-queue.md, "The clears log").
