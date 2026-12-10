@@ -96,7 +96,7 @@ test('timer: the deny text names the sanctioned wait and never a Monitor loop', 
   assert.match(t, /tail --pid/);
   assert.match(t, /Wait-Process/);
   assert.match(t, /pr-wait\.mjs/);
-  assert.match(t, /gh run watch/);
+  assert.match(t, /never gh run watch/);
   assert.match(t, /end the turn/);
   assert.doesNotMatch(t, /monitor/i);
 });

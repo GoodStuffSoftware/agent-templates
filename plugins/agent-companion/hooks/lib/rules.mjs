@@ -378,7 +378,7 @@ function builtinRules() {
       scope: 'spawn',
       gate: 'worker_wait',
       when: OPERATE_NOT_DECLARED_WHEN,
-      then: 'One-wait rule: no sleep, poll or watch loops. One blocking call, or one run_in_background command that notifies on finish. PR/CI: pr-wait.mjs; main-branch run: gh run watch (both in background). No interim notice for a planned wait. Never Read a whole file over about 300 lines: grep -n the names, then Read with offset and limit.',
+      then: 'One-wait rule: no sleep, poll or watch loops. One blocking call, or one run_in_background command that notifies on finish. CI: pr-wait.mjs <pr|branch|sha> in the background; never gh run watch. No interim notice for a planned wait. Never Read a whole file over about 300 lines: grep -n the names, then Read with offset and limit.',
       note: "Origin: one operator's experience of helper agents sleeping or polling for CI; enforced by hooks/poll-guard.mjs; date not recorded.",
     },
     {

@@ -18,11 +18,14 @@
 //     Monitor's own docs distinguish a genuine recurring-event stream from
 //     re-arming as a substitute for a single completion wait.
 //
-// This module is pure (no I/O, no process.exit) so it is unit-testable
+// This module is pure (no process.exit; the only reads are the few files ghRepoIdentity() looks at) so it is unit-testable
 // without spawning a child process; hooks/poll-guard.mjs is the thin
 // PreToolUse wrapper that feeds it real stdin + a transcript tail.
 
 import { followEndsOnItsOwn } from './follow-wait.mjs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { join, resolve } from 'node:path';
 
 export const POLL_TOOLS = ['ScheduleWakeup', 'Monitor'];
 
@@ -374,13 +377,264 @@ export function workerWaitPattern(command, { background = false } = {}) {
 }
 
 // The sanctioned wait, named in both the hint and the deny: one run_in_background command that
-// notifies on finish. pr-wait.mjs covers a PR (or, with --run, a run id or branch); for a
-// main-branch run a background `gh run watch` does the same job.
+// notifies on finish. pr-wait.mjs covers a PR (or, with --run, a run id or branch), main-branch runs
+// included. 0.36.16: it never advertises `gh run watch` (3 s polls, see the gh watch guard below).
 function sanctionedWait(pluginRoot) {
   const root = String(pluginRoot || '<plugin>').replace(/\\/g, '/').replace(/\/+$/, '');
   return 'Run the wait as ONE command with run_in_background (it notifies when it finishes), then wait for ' +
-    'that completion notice: for a PR or CI run, node "' + root + '/scripts/pr-wait.mjs" <pr|branch> ' +
-    '(or --run <run-id|branch>); for a main-branch run, gh run watch <run-id> in the background.';
+    'that completion notice: for a PR, a branch or a CI run (a main-branch run too), node "' + root + '/scripts/pr-wait.mjs" <pr|branch> ' +
+    '(or --run <run-id|branch>).';
+}
+
+// --- gh watch guard (0.36.16) -------------------------------------------------------------------------------------------
+//
+// On 2026-12-10 one worker ran 13 parallel `gh run watch <id>` on one run. Each polls every 3 s with 2+ REST calls per poll, and
+// together they emptied the account's 5,000/hour REST limit. Two measures, both fail-open:
+//   1. Dedupe: while a fresh claim exists for the same repo and run (or PR), a second watch from ANY caller, in ANY session, is
+//      refused; so is a command that holds two watches on one key (`gh run watch 5 & gh run watch 5`, or a loop that backgrounds
+//      one). The claim is a stamp keyed gh-watch-<repo>-<run|pr>-<id> (hooks/poll-guard.mjs writes and checks it). Its TTL is the
+//      time the call can live: a background call keeps its `timeout N` (else 10 minutes); a foreground call dies at the tool
+//      timeout (default 2 minutes), so its claim ends with it.
+//   2. Interval floor: a watch that passes gets `--interval 30` (hooks/bash-tail.mjs, silently, through updatedInput).
+// This part is the pure read of a command: what it watches, the claim key and TTL, the rewritten command, the deny text.
+
+export const GH_WATCH_DEFAULT_TTL_MS = 10 * 60 * 1000;
+export const GH_WATCH_MAX_TTL_MS = 6 * 60 * 60 * 1000; // a typo'd `timeout 999999` must not park a claim for days
+export const GH_WATCH_MIN_INTERVAL_S = 30;
+export const GH_WATCH_FOREGROUND_TIMEOUT_MS = 120 * 1000; // the Bash tool's default timeout
+export const GH_WATCH_FOREGROUND_MARGIN_MS = 10 * 1000;
+// The cheap test before any parse or file read: does the command mention gh at all (`gh`, `gh.exe`, a path ending in either).
+export const GH_PREFILTER = /gh(?:\.exe)?\s/i;
+
+// off | deny, from option gh_watch_guard (a plugin option of false or "off" reads as off).
+export function ghWatchMode(v) {
+  const s = String(v ?? 'deny').trim().toLowerCase();
+  return s === 'off' || s === 'false' || s === '0' || s === 'no' || s === 'disabled' || s === 'none' ? 'off' : 'deny';
+}
+
+// A gh invocation that watches: `gh`, `gh.exe` or a path to either, optional global -R/--repo flags, then `run watch` or `pr checks`.
+// head = everything up to the end of the subcommand (the interval flag is inserted there), args = the rest up to a command separator.
+const GH_WATCH_RE = /(?<![\w.-])(?<head>(?:[^\s;&|()"'`=]*[/\\])?gh(?:\.exe)?(?<glob>(?:\s+(?:-R|--repo)(?:=|\s+)[^\s;&|()]+)*)\s+(?<sub>run\s+watch|pr\s+checks))\b(?<args>[^\n;&|)]*)/gi;
+const GH_VALUE_FLAGS = new Set(['-R', '--repo', '-i', '--interval', '--json', '-q', '--jq', '-t', '--template']);
+const GH_URL_RE = /github\.com\/([^/\s]+\/[^/\s]+)\/(?:pull|actions\/runs)\/(\d+)/i;
+const unquote = (t) => t.replace(/^["']+|["']+$/g, '');
+
+// One match's arguments: { watch, repo, id, idless, interval } (interval: null = no flag, NaN = a value this cannot read; idless: the
+// command names no run or PR at all, as opposed to naming one this cannot read, like $RUN_ID).
+function parseGhArgs(sub, argText, globRepo = null) {
+  const toks = argText.split(/\s+/).filter(Boolean);
+  let watch = /^run/i.test(sub);
+  let repo = globRepo; let id = null; let interval = null; let sawId = false;
+  for (let i = 0; i < toks.length; i++) {
+    const t = unquote(toks[i]);
+    if (/^(?:\d*>|&>|<|#)/.test(t)) break; // a redirect or comment ends the arguments
+    if (t.startsWith('-')) {
+      let name = t; let val = null;
+      const eq = t.indexOf('=');
+      if (t.startsWith('--') && eq > 0) { name = t.slice(0, eq); val = t.slice(eq + 1); } else if (!t.startsWith('--') && t.length > 2 && GH_VALUE_FLAGS.has(t.slice(0, 2))) { name = t.slice(0, 2); val = t.slice(2).replace(/^=/, ''); }
+      if (GH_VALUE_FLAGS.has(name) && val === null) val = unquote(toks[++i] ?? '');
+      else if (val !== null) val = unquote(val);
+      if (name === '-w' || name === '--watch') { if (val === null || val === 'true') watch = true; } else if (name === '-R' || name === '--repo') repo = val || null;
+      else if (name === '-i' || name === '--interval') interval = val !== null && /^\d+(?:\.\d+)?$/.test(val) ? Number(val) : NaN;
+    } else if (!sawId) {
+      sawId = true;
+      const u = GH_URL_RE.exec(t);
+      if (u) { repo = repo || u[1]; id = u[2]; } else id = t;
+    }
+  }
+  if (id !== null && /[$`(]/.test(id)) id = null; // a shell variable or substitution: the id is not known here
+  return { watch, repo, id, idless: !sawId, interval };
+}
+
+// The body ranges [from, to) of the for / while / until loops in scanned text (nesting counted).
+function loopBodies(s) {
+  const out = [];
+  const stack = [];
+  for (const m of s.matchAll(/\b(for|while|until|do|done)\b/g)) {
+    if (m[1] === 'do') { const top = stack[stack.length - 1]; if (top && top.from === null) top.from = m.index + 2; } else if (m[1] === 'done') {
+      const top = stack.pop();
+      if (top && top.from !== null) out.push([top.from, m.index]);
+    } else stack.push({ from: null });
+  }
+  return out;
+}
+
+// Is the command that starts at `at` in scanned text put in the background (a trailing single `&`; `&&`, `&>` and `2>&1` are not)?
+function startsInBackground(s, at) {
+  const rest = s.slice(at).replace(/&>|\d*>&\d*|\d*<&\d*/g, ' ');
+  const stop = /&&|\|\||[\n;|)]|\bdone\b|&/.exec(rest);
+  return !!stop && stop[0] === '&';
+}
+
+// The gh watches in a command, in order: [{ sub, repo, id, idless, interval, fanout, ... }]. Empty for anything else, and for
+// `echo "gh run watch 1"` (quoted text is not a command; scanText strips it, wrapper bodies stay). `edit` is the
+// match's place in the raw command, present only when raw and scanned text agree on the matches (a rewrite needs it).
+// `fanout`: the watch sits in a loop body and is backgrounded there, so one watch in the text is many at run time.
+// A command that also runs pr-wait.mjs is read like any other: only a command with no gh watch in it has nothing to find.
+export function ghWatchTargets(command) {
+  try {
+    const raw = String(command || '');
+    if (!GH_PREFILTER.test(raw) || !/(?:run\s+watch|pr\s+checks)/i.test(raw)) return [];
+    const s = scanText(raw);
+    const scanned = [...s.matchAll(GH_WATCH_RE)];
+    if (!scanned.length) return [];
+    const rawMs = [...raw.matchAll(GH_WATCH_RE)];
+    const aligned = rawMs.length === scanned.length;
+    const bodies = loopBodies(s);
+    const out = [];
+    for (let i = 0; i < scanned.length; i++) {
+      const m = aligned ? rawMs[i] : scanned[i];
+      const sm = scanned[i];
+      const g = m.groups;
+      const gr = /(?:-R|--repo)(?:=|\s+)([^\s;&|()]+)/i.exec(g.glob || '');
+      const a = parseGhArgs(g.sub.replace(/\s+/g, ' ').split(' ')[0], g.args, gr ? unquote(gr[1]) : null);
+      if (!a.watch) continue;
+      const fanout = bodies.some(([from, to]) => sm.index >= from && sm.index < to) && startsInBackground(s, sm.index);
+      out.push({
+        sub: /^run/i.test(g.sub) ? 'run' : 'pr', ...a, fanout,
+        ...(aligned ? { edit: { headEnd: m.index + g.head.length, argStart: m.index + m[0].length - g.args.length, args: g.args } } : {}),
+      });
+    }
+    return out;
+  } catch { return []; }
+}
+
+// The command's `timeout N[smhd]` in ms, or null.
+function timeoutMsOf(command) {
+  try {
+    const s = scanText(String(command || ''));
+    const m = /(?:^|[;&|(\s])timeout\s+((?:(?:-k|-s|--kill-after|--signal)\s+\S+\s+|-[^\s]+\s+)*)(\d+(?:\.\d+)?)([smhd]?)(?=\s)/i.exec(s);
+    if (m) {
+      const ms = Number(m[2]) * UNIT_SECONDS[(m[3] || 's').toLowerCase()] * 1000;
+      if (Number.isFinite(ms) && ms > 0) return ms;
+    }
+  } catch { /* none */ }
+  return null;
+}
+
+// How long a claim lives: as long as the call can. A background call keeps its `timeout N`, else 10 minutes (capped at 6 hours).
+// A foreground call is killed at the tool timeout (toolTimeoutMs, default 2 minutes; a `timeout N` below it ends it sooner), so its
+// claim ends with it plus a small margin: a re-watch after a failed or finished foreground watch must not meet a claim nobody holds.
+// With no options the read is the background one.
+export function ghWatchTtlMs(command, { background = true, toolTimeoutMs = null } = {}) {
+  const n = timeoutMsOf(command);
+  if (background) return n ? Math.min(n, GH_WATCH_MAX_TTL_MS) : GH_WATCH_DEFAULT_TTL_MS;
+  const tool = Number.isFinite(Number(toolTimeoutMs)) && Number(toolTimeoutMs) > 0 ? Number(toolTimeoutMs) : GH_WATCH_FOREGROUND_TIMEOUT_MS;
+  return Math.min((n ? Math.min(n, tool) : tool) + GH_WATCH_FOREGROUND_MARGIN_MS, GH_WATCH_MAX_TTL_MS);
+}
+
+// The git dir that holds HEAD for the checkout around cwd, and the checkout's main directory, from the files alone (no git process).
+// A worktree's `.git` is a file that points at its own gitdir (HEAD is there); the repo's main checkout is the part before /.git/worktrees/.
+function gitPlace(cwd) {
+  let dir = String(cwd || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  for (let i = 0; dir && i < 40; i++) {
+    const g = dir + '/.git';
+    if (existsSync(g)) {
+      if (!statSync(g).isFile()) return { main: dir, gitDir: g };
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(g, 'utf8'));
+      if (!m) return null;
+      const gitDir = resolve(dir, m[1].trim()).replace(/\\/g, '/');
+      const parts = gitDir.split('/.git/worktrees/');
+      return { main: parts.length > 1 ? parts[0] : dir, gitDir };
+    }
+    const up = dir.replace(/\/[^/]*$/, '');
+    if (up === dir) break;
+    dir = up;
+  }
+  return null;
+}
+
+// The repo a watch without -R belongs to: the main checkout of the git repo around cwd (a worktree reads as its main
+// checkout), as a short key part. Best effort; '_' when nothing is found.
+export function ghRepoIdentity(cwd) {
+  try {
+    const g = gitPlace(cwd);
+    if (g) return g.main.split('/').filter(Boolean).pop() + '-' + createHash('sha1').update(g.main.toLowerCase()).digest('hex').slice(0, 8);
+  } catch { /* '_' */ }
+  return '_';
+}
+
+// The branch checked out around cwd, read from HEAD in the git dir (a worktree's own gitdir for a worktree). null when it cannot be
+// resolved: no repo, a detached HEAD, an unreadable file.
+export function ghBranch(cwd) {
+  try {
+    const g = gitPlace(cwd);
+    if (!g) return null;
+    const m = /^ref:\s*refs\/heads\/(.+?)\s*$/m.exec(readFileSync(join(g.gitDir, 'HEAD'), 'utf8'));
+    return m ? m[1] : null;
+  } catch { return null; }
+}
+
+// The claim key for one target: gh-watch-<repo>-<run|pr>-<id>, so a PR number and a run id never share a key. null when there is no
+// key (no dedupe then):
+//   - `gh pr checks --watch` with no number watches the PR of the current branch: the id part is a hash of the branch, read from
+//     HEAD. No branch (detached, no repo, unreadable) = no key = no claim.
+//   - `gh run watch $RUN_ID` (or `$(...)`) stays unkeyed on purpose: the id is only known at run time, and keying on the text would
+//     make every such watch in a repo collide. It gets the interval floor only. A bare `gh run watch` prompts for a run: unkeyed too.
+export function ghWatchKey(target, cwd) {
+  if (!target) return null;
+  let idPart = null;
+  if (target.id) idPart = String(target.id).toLowerCase();
+  else if (target.sub === 'pr' && target.idless) {
+    const b = ghBranch(cwd);
+    if (b) idPart = 'branch-' + createHash('sha1').update(b).digest('hex').slice(0, 12);
+  }
+  if (!idPart) return null;
+  const repo = target.repo ? String(target.repo).toLowerCase() : ghRepoIdentity(cwd);
+  return 'gh-watch-' + repo + '-' + (target.sub === 'run' ? 'run' : 'pr') + '-' + idPart;
+}
+
+// A claim is fresh while now is inside [t, t + ttl). A stamp that is not a claim reads as stale.
+export function ghWatchFresh(stamp, nowMs) {
+  if (!stamp || !Number.isFinite(stamp.t) || !Number.isFinite(stamp.ttl)) return false;
+  const age = nowMs - stamp.t;
+  return age > -60000 && age < stamp.ttl;
+}
+
+// The command with the interval floor applied to each watch: no --interval gets `--interval 30` right after the subcommand, one
+// under 30 is raised to 30; 30 and up (-i 60), and a value this cannot read, stay. null when nothing changes.
+export function ghWatchIntervalRewrite(command, targets = ghWatchTargets(command)) {
+  try {
+    let out = String(command);
+    let changed = false;
+    for (const t of [...targets].reverse()) {
+      if (!t.edit) continue;
+      if (t.interval === null) {
+        out = out.slice(0, t.edit.headEnd) + ' --interval ' + GH_WATCH_MIN_INTERVAL_S + out.slice(t.edit.headEnd);
+        changed = true;
+      } else if (Number.isFinite(t.interval) && t.interval < GH_WATCH_MIN_INTERVAL_S) {
+        const args = t.edit.args.replace(/((?:^|\s)(?:--interval(?:=|\s+)|-i(?:=|\s*)))(["']?)(\d+(?:\.\d+)?)\2/, (_, a, q) => a + q + GH_WATCH_MIN_INTERVAL_S + q);
+        if (args === t.edit.args) continue;
+        out = out.slice(0, t.edit.argStart) + args + out.slice(t.edit.argStart + t.edit.args.length);
+        changed = true;
+      }
+    }
+    return changed ? out : null;
+  } catch { return null; }
+}
+
+// What a refusal tells the caller to do instead: one pr-wait in the background. Plain words; names pr-wait, never a gh watch.
+function ghWatchInstead(pluginRoot, target) {
+  const root = String(pluginRoot || '<plugin>').replace(/\\/g, '/').replace(/\/+$/, '');
+  const run = target.sub === 'run';
+  const repo = target.repo ? ' --repo ' + target.repo : '';
+  return 'node "' + root + '/scripts/pr-wait.mjs" ' + (run ? '--run ' : '') + (target.id || '<pr|branch>') + repo;
+}
+const GH_WATCH_WHY = 'each one polls GitHub every 3 seconds, and parallel watchers emptied the account\'s 5,000/hour GitHub REST limit on 2026-12-10. ';
+
+// The refusal. startedMs: when the claim was made (the other task's watch).
+export function ghWatchDenyText(pluginRoot, target, startedMs) {
+  const run = target.sub === 'run';
+  const at = Number.isFinite(startedMs) ? ' (started ' + new Date(startedMs).toISOString().slice(11, 16) + ' UTC)' : '';
+  return '[agent-companion] Refused: another task is already watching this ' + (run ? 'run' : 'PR\'s checks') + at + '. Do not start a second watcher: ' +
+    GH_WATCH_WHY + 'Wait for that task\'s completion notice, or run ' + ghWatchInstead(pluginRoot, target) + ' in the background (one slow poll that ends on its own timeout).';
+}
+
+// The refusal for one command that holds more than one watch on the same run or PR (two in the text, or one a loop starts many times).
+export function ghWatchSameCommandDenyText(pluginRoot, target) {
+  const run = target.sub === 'run';
+  return '[agent-companion] Refused: this command starts more than one watcher on the same ' + (run ? 'run' : 'PR\'s checks') + '. Start one: ' +
+    GH_WATCH_WHY + 'Run ' + ghWatchInstead(pluginRoot, target) + ' in the background (one slow poll that ends on its own timeout), or one watch.';
 }
 
 export function workerWaitHint(pluginRoot, { denyRepeat = false, windowMinutes = WORKER_WAIT_WINDOW_MINUTES } = {}) {

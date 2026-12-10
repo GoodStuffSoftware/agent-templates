@@ -43,7 +43,8 @@ test('first poll gets the hint only, and the hint warns that a repeat is refused
     assert.match(ctxOf(a), /One-wait rule for workers/);
     assert.match(ctxOf(a), /is refused/);
     assert.match(ctxOf(a), /run_in_background/);
-    assert.match(ctxOf(a), /gh run watch/);
+    assert.match(ctxOf(a), /pr-wait\.mjs/);
+    assert.doesNotMatch(ctxOf(a), /gh run watch/, 'the sanctioned wait never advertises a gh watch (0.36.16)');
     assert.doesNotMatch(ctxOf(a), /STATUS: partial|the lead waits/);
     assert.equal(denialsOf(dir).length, 0);
     assert.deepEqual(rowsOf(dir).map((r) => [r.first, r.action]), [[true, 'hint']]);
@@ -60,7 +61,7 @@ test('a repeat by the same agent inside the window is denied, names the sanction
     const why = b.json.hookSpecificOutput.permissionDecisionReason;
     assert.match(why, /run_in_background/);
     assert.match(why, /scripts\/pr-wait\.mjs/);
-    assert.match(why, /gh run watch/);
+    assert.doesNotMatch(why, /gh run watch/, 'the sanctioned wait never advertises a gh watch (0.36.16)');
     assert.doesNotMatch(why, /STATUS: partial|the lead waits/);
     const d = denialsOf(dir);
     assert.equal(d.length, 1);
@@ -186,7 +187,8 @@ test('the spawn rule has no partial-return escape and names the sanctioned waits
     assert.match(r.then, /no sleep, poll or watch loops/);
     assert.match(r.then, /run_in_background/);
     assert.match(r.then, /pr-wait\.mjs/);
-    assert.match(r.then, /gh run watch/);
+    // 0.36.16: gh run watch is no longer a sanctioned wait; the rule forbids it and names pr-wait.
+    assert.match(r.then, /never gh run watch/);
     // 0.36.1: the >300-line read sentence moved in from the operator's worker-context-discipline rule; the wait rule proper keeps its cap.
     assert.match(r.then, /Never Read a whole file over about 300 lines/);
     const waitRule = r.then.replace(/ Never Read a whole file over about 300 lines[^.]*\./, '');

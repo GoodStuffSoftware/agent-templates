@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.36.15",
+  "version": "0.36.16",
   "license": "PolyForm-Small-Business-1.0.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
@@ -1458,6 +1458,12 @@
       "title": "Worker one-wait guard: run a repeat wait in the background",
       "description": "With worker_wait_guard deny-repeat: a subagent's repeat sleep, poll or watch loop in Bash is not refused but run as the sanctioned one-wait form (run_in_background, with the loop cap) and the agent is told in one line. Only bash-tail.mjs rewrites the call. PowerShell, a command the resource gate, a long-runner wrap or the worktree-remove rewrite would change, and a command a deny or ask rule in your settings matches keep the refusal. Off: every repeat is refused. Needs worker_wait_advisory on.",
       "default": true
+    },
+    "gh_watch_guard": {
+      "type": "string",
+      "title": "GitHub watch guard",
+      "description": "While one agent's gh run watch or gh pr checks --watch holds a claim on a run or PR, a second watch on the same target is refused. \"deny\" (default): refuse it and name pr-wait. \"off\": no refusal.",
+      "default": "deny"
     },
     "worker_wait_repeat_window_minutes": {
       "type": "number",

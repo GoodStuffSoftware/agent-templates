@@ -10,9 +10,11 @@
 // exits 0. The only non-zero exit is 2, when a handler exited 2 (today's blocking verdict for that handler), and the kill code (1 on
 // Windows) when a worker thread is stuck in a native call and the process is ended by force after the reply (see finish() below).
 //
-// Before the reply is printed this file imports node built-ins, lib/hook-io.mjs and lib/dispatch-*.mjs only; lib/context.mjs
+// Before the reply is printed this file imports node built-ins, lib/hook-io.mjs, lib/redact.mjs and lib/dispatch-*.mjs only; lib/context.mjs
 // (3,600 lines) loads afterwards, to write the dispatcher's own hook-timing rows. The one exception: a merged context over the
 // 10,000-character cap (rare) loads it first, through lib/dispatch-spill.mjs, to find the state directory for the spill file.
+// After the reply, the sweep of earlier dispatchers' markers queues the hook cutoff notice (fs only, in lib/dispatch-run.mjs) in the same
+// synchronous step that claims the marker, before any await: the 4 s backstop below can end the process at an await, and no notice may be lost to it.
 //
 // A registry row may carry `isolate: "process"`: that handler runs in a child process even in threads mode (lib/dispatch-run.mjs).
 //
@@ -23,6 +25,7 @@ import { dirname, join } from 'node:path';
 import { readStdinRaw } from './lib/hook-io.mjs';
 import {
   dispatch, timingRows, clearStart, sweepAborted, liveWorkerCount, drainWorkers, forceExit, FORCE_EXIT_GRACE_MS,
+  queueCutoffNotice, cutoffNoticeText, hookTimeoutSeconds,
 } from './lib/dispatch-run.mjs';
 import { applySpills } from './lib/dispatch-spill.mjs';
 
@@ -100,7 +103,28 @@ async function main() {
         if (d && run.meta.spilled - lost > 0) d.spilled = run.meta.spilled - lost;
         if (d && lost > 0) d.spill_failed = lost;
       }
-      rows.push(...sweepAborted({ self: run.marker, nowMs }));
+      // A PreToolUse dispatcher that was killed (Claude Code's timeout) let its tool call run without the checks, and nobody told the
+      // model: each such marker gets one notice, queued for that session and agent in the cutoff queue, delivered once at their next
+      // PostToolUse (hooks/advisory-b.mjs tick). The notice is written by sweepAborted's notify, synchronously (fs only, no import and no
+      // await) BEFORE the marker is removed, so the 4 s backstop cannot drop it; the rows are built from what was queued.
+      const queued = [];
+      rows.push(...sweepAborted({
+        self: run.marker, nowMs,
+        notify: (o) => {
+          const text = cutoffNoticeText(o, { timeoutS: hookTimeoutSeconds(o.event) });
+          const ok = queueCutoffNotice(o.session_id, text, o.agent_id);
+          if (ok) queued.push({ o, text });
+          return ok;
+        },
+      }));
+      for (const { o, text } of queued) {
+        // One row per notice queued, in the shape of the aborted row (scripts/lib/hook-timing.mjs counts it under outcome "queued").
+        rows.push({
+          at: new Date(nowMs).toISOString(), hook: 'cutoff-notice', handler: 'cutoff-notice', event: o.event, tool: o.tool, call: o.call,
+          session_id: o.session_id, ...(o.agent_id ? { agent_id: o.agent_id } : {}), group: null, handlers: 0, via: 'dispatch', mode: null,
+          outcome: 'queued', out: true, chars: text.length, wall_ms: 0, t0: Math.round(nowMs), t1: Math.round(nowMs),
+        });
+      }
       const { appendHookTimingRows } = await import('./lib/context.mjs');
       appendHookTimingRows(rows);
     } catch { /* fail open */ }

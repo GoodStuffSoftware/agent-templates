@@ -6,7 +6,7 @@
 // A handler's failure is its own result and nothing else: a throw, a hang past its timeout, a process.exit, an exit code, more
 // than MAX_OUT_BYTES of output each end that handler's worker (or child) and mark that handler's result, while the others run to
 // the end. The dispatcher never throws out of runHandlers().
-import { readFileSync, readdirSync, writeFileSync, unlinkSync, mkdirSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync, unlinkSync, mkdirSync, statSync, renameSync, appendFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { basename, dirname, join } from 'node:path';
@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { selectHandlers } from './dispatch-match.mjs';
 import { mergeResults } from './dispatch-merge.mjs';
+import { redact } from './redact.mjs';
 
 /** A handler's stdout (and, separately, its stderr) past this many bytes ends the handler: its result is a crash, not a reply. */
 export const MAX_OUT_BYTES = 3 * 1024 * 1024;
@@ -65,9 +66,25 @@ export function forceExit(code) {
 // whose process is gone (or very old) into a hook-timing row `{ hook: "dispatch-aborted", via: "dispatch", outcome: "aborted" }`.
 // `node scripts/hook-timing.mjs` counts those. The state root is resolved the way context.mjs stateRootPath() does, and
 // tests/dispatch-worker-safety.test.mjs checks the two agree.
+function stateRoot(env = process.env) {
+  return env.AGENT_COMPANION_STATE_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion');
+}
 export function inflightDir(env = process.env) {
-  const root = env.AGENT_COMPANION_STATE_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion');
-  return join(root, 'telemetry', 'dispatch-inflight');
+  return join(stateRoot(env), 'telemetry', 'dispatch-inflight');
+}
+/** How many characters of the command the marker keeps. */
+export const MARKER_CMD_HEAD = 60;
+/**
+ * The first MARKER_CMD_HEAD characters of a command, on one line, with secrets redacted: the WHOLE command is redacted first (redact()
+ * looks at 64 KB at most), then cut, so a token or a quoted value that straddles the cut is replaced whole. Backticks are dropped (the
+ * notice wraps the head in them). '' when there is no command.
+ */
+export function commandHead(command) {
+  if (typeof command !== 'string' || !command) return '';
+  try {
+    const one = redact(command).replace(/\s+/g, ' ').replace(/`/g, "'").trim();
+    return one.length > MARKER_CMD_HEAD ? `${one.slice(0, MARKER_CMD_HEAD - 3)}...` : one;
+  } catch { return ''; }
 }
 /** Write the marker; returns its path, or '' when it could not be written (fail open). */
 export function markStart({ event, group, payload, rows, mode, env = process.env, now = Date.now(), pid = process.pid }) {
@@ -76,11 +93,16 @@ export function markStart({ event, group, payload, rows, mode, env = process.env
     mkdirSync(dir, { recursive: true });
     const file = join(dir, `${pid}-${now}.json`);
     const p = payload || {};
+    // agent_id and the command head tell the cutoff notice (sweepAborted) whom to warn and what ran unchecked. Only a PreToolUse call has a
+    // command worth naming, so the head is built for that event alone.
+    const head = event === 'PreToolUse' && p.tool_input ? commandHead(p.tool_input.command) : '';
     writeFileSync(file, JSON.stringify({
       at: now, pid, event, group: group || null, mode,
       tool: typeof p.tool_name === 'string' ? p.tool_name : null,
       call: typeof p.tool_use_id === 'string' && p.tool_use_id ? p.tool_use_id : null,
       session_id: String(p.session_id ?? ''),
+      ...(typeof p.agent_id === 'string' && p.agent_id ? { agent_id: p.agent_id } : {}),
+      ...(head ? { cmd: head } : {}),
       handlers: (rows || []).map((r) => r.id),
     }));
     return file;
@@ -98,10 +120,20 @@ export function clearStart(file) {
   }
 }
 const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return !!e && e.code === 'EPERM'; } };
-/** A marker older than this is aborted even if its pid is alive (the pid may have been reused). The longest entry timeout is 18 s. */
+/** A marker older than this is aborted even if its pid is alive (the pid may have been reused). The longest entry timeout is 30 s (PreToolUse). */
 export const INFLIGHT_STALE_MS = 120000;
-/** Markers of other dispatchers that are gone, as hook-timing rows; their files are removed. `self` is this process's own marker. */
-export function sweepAborted({ self = '', env = process.env, nowMs = Date.now(), limit = 50 } = {}) {
+/** How long a marker whose cutoff notice could not be queued stays for the next sweep to try again. */
+const CUTOFF_RETRY_MS = 600000;
+/**
+ * Markers of other dispatchers that are gone, as hook-timing rows; their files are removed. `self` is this process's own marker.
+ * `notify(orphan)` is called once for each gone PreToolUse marker (the call ran without its checks), with
+ * `{ at, event, tool, call, session_id, agent_id, cmd, nowMs }`; the dispatcher passes the one that queues the cutoff notice. It runs
+ * BEFORE the marker is removed and must be synchronous: nothing may await between the claim of a marker and its notice, because the
+ * dispatcher's 4 s backstop can end the process at any await. A marker is claimed by renaming it (one sweeper wins, so a notice is queued
+ * once even when two dispatchers sweep together), the notice is queued, then the claim is removed. A throw from `notify` is ignored;
+ * a return of exactly `false` (the queue could not be written) puts the marker back so the next sweep tries again, for 10 minutes.
+ */
+export function sweepAborted({ self = '', env = process.env, nowMs = Date.now(), limit = 50, notify = null } = {}) {
   const rows = [];
   try {
     const dir = inflightDir(env);
@@ -115,7 +147,19 @@ export function sweepAborted({ self = '', env = process.env, nowMs = Date.now(),
       const gone = !(m && Number.isInteger(m.pid) && pidAlive(m.pid));
       if (!gone && nowMs - at < INFLIGHT_STALE_MS) continue;
       if (gone && nowMs - at < 2000) continue; // a marker still being written, or a process mid-exit
-      try { unlinkSync(f); } catch { continue; }
+      const claim = `${f}.claimed`;
+      try { renameSync(f, claim); } catch { continue; }
+      let retry = false;
+      if (m && notify && m.event === 'PreToolUse') {
+        try {
+          retry = notify({
+            at, event: m.event, tool: m.tool ?? null, call: m.call ?? null, session_id: String(m.session_id ?? ''),
+            agent_id: typeof m.agent_id === 'string' ? m.agent_id : '', cmd: typeof m.cmd === 'string' ? m.cmd : '', nowMs,
+          }) === false;
+        } catch { /* the notice is best effort */ }
+      }
+      if (retry && nowMs - at < CUTOFF_RETRY_MS) { try { renameSync(claim, f); continue; } catch { /* could not put it back: drop it */ } }
+      try { unlinkSync(claim); } catch { /* a leftover .claimed file is not a marker: it is never swept again */ }
       if (!m) continue;
       // A handler-shaped row (via dispatch, a hook other than "dispatch"): scripts/lib/hook-timing.mjs keeps it with only an end
       // time, counts it by outcome and never mistakes it for a process of the window. Its time is the event's, not the sweep's.
@@ -128,6 +172,46 @@ export function sweepAborted({ self = '', env = process.env, nowMs = Date.now(),
     }
   } catch { /* no directory: nothing aborted */ }
   return rows;
+}
+
+// ---- the hook cutoff notice ------------------------------------------------------------------------------------------------------
+// Claude Code kills a command hook at its timeout and tells only the transcript, never the model; a timed-out PreToolUse hook does not
+// block, so the call ran without the dispatcher's checks. sweepAborted finds the marker the killed dispatcher left behind and the
+// dispatcher queues the notice below, keyed to that session and agent, in a queue file of its own next to the runaway queue
+// (state/runaway-queue/<session>[.agent-<id>].cutoff.jsonl). The next PostToolUse of the same session and agent delivers it once
+// (hooks/advisory-b.mjs tick, lib/advisory-b.mjs cutoffNotices). Nothing here imports lib/context.mjs or lib/runaway.mjs: it is fs and
+// path only, so the notice is on disk before the dispatcher's first await after its sweep. tests/hook-cutoff-notice.test.mjs checks
+// that the file name agrees with the one lib/advisory-b.mjs drains.
+const queueSafe = (s) => String(s || 'unknown').replace(/[^A-Za-z0-9._-]/g, '_');
+export function cutoffQueueFile(sessionId, agentId = '', env = process.env) {
+  const base = queueSafe(sessionId);
+  return join(stateRoot(env), 'state', 'runaway-queue', agentId ? `${base}.agent-${queueSafe(agentId)}.cutoff.jsonl` : `${base}.cutoff.jsonl`);
+}
+/** Queue one cutoff notice synchronously. true: queued; false: the file could not be written; null: no session, nobody to tell. */
+export function queueCutoffNotice(sessionId, text, agentId = '', env = process.env) {
+  if (!sessionId) return null;
+  try {
+    const f = cutoffQueueFile(sessionId, agentId, env);
+    mkdirSync(dirname(f), { recursive: true });
+    appendFileSync(f, `${JSON.stringify({ at: new Date().toISOString(), text })}\n`);
+    return true;
+  } catch { return false; }
+}
+/** The timeout in seconds hooks/hooks.json gives an event's dispatcher entry, or 0 when it cannot be read. */
+export function hookTimeoutSeconds(event, file = join(dirname(fileURLToPath(import.meta.url)), '..', 'hooks.json')) {
+  try {
+    const g = JSON.parse(readFileSync(file, 'utf8')).hooks?.[event];
+    const t = Number(g?.[0]?.hooks?.[0]?.timeout);
+    return t > 0 ? t : 0;
+  } catch { return 0; }
+}
+/** The notice for one orphaned PreToolUse marker (fields as sweepAborted passes them to notify). */
+export function cutoffNoticeText(o, { timeoutS = 0 } = {}) {
+  const age = Math.max(0, Math.round(((Number(o.nowMs) || Date.now()) - (Number(o.at) || Date.now())) / 1000));
+  const secs = timeoutS > 0 ? Math.min(age, timeoutS) : age; // stopped at its limit; a shorter age means it ended sooner
+  const hms = new Date(Number(o.at) || Date.now()).toISOString().slice(11, 19);
+  const what = `${o.tool || 'tool'} call at ${hms}Z${o.cmd ? ` (\`${o.cmd}\`)` : ''}`;
+  return `Your ${what} ran without agent-companion's safety checks: the check was stopped after ${secs} s, by a stall or an abort. Check that it did what you meant.`;
 }
 
 // A copy of REVIEWER_OFF_HOOKS in context.mjs (that file cannot be loaded before the reply is printed). tests/dispatch-run.test.mjs

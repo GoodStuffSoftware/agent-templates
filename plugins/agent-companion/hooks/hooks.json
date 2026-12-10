@@ -14,7 +14,7 @@
               "--event",
               "PreToolUse"
             ],
-            "timeout": 13
+            "timeout": 30
           }
         ]
       }

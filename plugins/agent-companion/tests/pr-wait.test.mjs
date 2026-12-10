@@ -4,7 +4,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { writeFileSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -71,7 +71,7 @@ function setup(scenario, extraEnv = {}) {
   };
   const calls = () => (existsSync(join(fx.dir, 'calls.log')) ? readFileSync(join(fx.dir, 'calls.log'), 'utf8').split('\n').filter(Boolean) : []);
   const rows = () => readJsonl(join(fx.stateDir, 'telemetry', 'pr-wait.jsonl'));
-  return { fx, run, calls, rows };
+  return { fx, run, calls, rows, env };
 }
 
 // API-shaped check run / status, as `gh api .../commits/<sha>/check-runs` returns them.
@@ -735,5 +735,206 @@ test('a real failure elsewhere still lists the all-cancelled workflow', () => {
     assert.equal(r.code, 1);
     assert.match(r.final, /OPEN FAIL @sha-1 \| checks 0 passed, 2 failed, 2 total/);
     assert.ok(r.detail.some((l) => /^FAIL build /.test(l)) && r.detail.some((l) => /^FAIL test /.test(l)), r.stdout);
+  } finally { t.fx.cleanup(); }
+});
+
+// ---- rate limit and shared waits
+
+// Stub for `gh api rate_limit`: plays rate.json ([{ remaining, resetIn }], the last step repeats), logs every call to rate.log.
+const RATE_STUB = `
+import { readFileSync, writeFileSync, appendFileSync, existsSync } from 'node:fs';
+const dir = process.env.PR_WAIT_STUB_DIR;
+appendFileSync(dir + '/rate.log', process.argv.slice(2).join(' ') + '\\n');
+const sc = JSON.parse(readFileSync(dir + '/rate.json', 'utf8'));
+const cf = dir + '/rate-counter.txt';
+const i = existsSync(cf) ? Number(readFileSync(cf, 'utf8')) : 0;
+writeFileSync(cf, String(i + 1));
+const s = sc[Math.min(i, sc.length - 1)];
+const bucket = (remaining, resetIn) => ({ limit: 5000, remaining, used: 5000 - remaining, reset: Math.floor(Date.now() / 1000) + resetIn });
+process.stdout.write(JSON.stringify(s.graphql ? { core: bucket(s.remaining, s.resetIn), graphql: bucket(s.graphql.remaining, s.graphql.resetIn) } : { core: bucket(s.remaining, s.resetIn) }));
+`;
+
+function withRate(t, steps, extraEnv = {}) {
+  writeFileSync(join(t.fx.dir, 'rate-stub.mjs'), RATE_STUB);
+  writeFileSync(join(t.fx.dir, 'rate.json'), JSON.stringify(steps));
+  Object.assign(t.env, { PR_WAIT_RATE_SCRIPT: join(t.fx.dir, 'rate-stub.mjs'), PR_WAIT_RATE_SLACK_MS: '50', ...extraEnv });
+  return () => (existsSync(join(t.fx.dir, 'rate.log')) ? readFileSync(join(t.fx.dir, 'rate.log'), 'utf8').split('\n').filter(Boolean) : []);
+}
+
+const pending = (n) => Array.from({ length: n }, () => checks(cr('build', 'in_progress')));
+const green = checks(cr('build', 'completed', 'success'));
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// A pr-wait started in the background: { child, done }; done resolves { code, stdout, lines, final }.
+function startAsync(t, ...args) {
+  const child = spawn(process.execPath, [SCRIPT, ...args], { env: t.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '';
+  child.stdout.on('data', (d) => { stdout += d; });
+  child.stderr.on('data', () => {});
+  const done = new Promise((resolve) => child.on('close', (code) => {
+    const lines = stdout.split('\n').filter(Boolean);
+    resolve({ code, stdout, lines, final: lines[1] });
+  }));
+  return { child, done };
+}
+
+test('rate limit: a low budget sleeps until the reset, then the wait resumes and passes', () => {
+  const t = setup(onSha('sha-1', [pr('OPEN', 'sha-1')], [...pending(2), green, green]));
+  const rateCalls = withRate(t, [{ remaining: 10, resetIn: 1 }, { remaining: 5000, resetIn: 3600 }], { PR_WAIT_RATE_PROBE_MS: '0' });
+  try {
+    const r = t.run('31', '--repo', 'o/r');
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.match(r.final, /^PR 31 OPEN PASS/);
+    const end = t.rows().find((x) => x.event === 'end');
+    assert.equal(end.rate_waits, 1);
+    assert.equal(end.attached, false);
+    assert.match(rateCalls()[0], /^api rate_limit --jq \.resources \| \{core, graphql\}$/);
+  } finally { t.fx.cleanup(); }
+});
+
+test('rate limit: a reset after the deadline exits 4 with the reset time', () => {
+  const t = setup(onSha('sha-1', [pr('OPEN', 'sha-1')], pending(1)));
+  withRate(t, [{ remaining: 10, resetIn: 3600 }], { PR_WAIT_RATE_PROBE_MS: '0' });
+  try {
+    const r = t.run('31', '--repo', 'o/r', '--timeout', '3');
+    assert.equal(r.code, 4, r.stdout + r.stderr);
+    assert.equal(r.lines.length, 2);
+    assert.match(r.final, /^RATE-LIMITED core 10\/5000, resets \d\d:\d\d UTC$/);
+    const end = t.rows().find((x) => x.event === 'end');
+    assert.deepEqual([end.outcome, end.exit_code], ['rate-limited', 4]);
+  } finally { t.fx.cleanup(); }
+});
+
+test('rate limit: the probe runs at most once per interval', () => {
+  const t = setup(onSha('sha-1', [pr('OPEN', 'sha-1')], [...pending(6), green, green]));
+  const rateCalls = withRate(t, [{ remaining: 5000, resetIn: 3600 }]); // default 60 s interval
+  try {
+    const r = t.run('31', '--repo', 'o/r');
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.ok(t.rows().find((x) => x.event === 'end').cycles >= 7, 'many cycles ran');
+    assert.equal(rateCalls().length, 1, 'one probe for all of them');
+  } finally { t.fx.cleanup(); }
+});
+
+test('rate limit: the probe stays off under a stubbed gh without a rate script', () => {
+  const t = setup(onSha('sha-1', [pr('OPEN', 'sha-1')], [...pending(2), green, green]));
+  try {
+    assert.equal(t.run('31', '--repo', 'o/r').code, 0);
+    assert.ok(!t.calls().some((c) => c.startsWith('api rate_limit')));
+  } finally { t.fx.cleanup(); }
+});
+
+test('rate limit: a probe that fails never stops the wait', () => {
+  const t = setup(onSha('sha-1', [pr('OPEN', 'sha-1')], [...pending(2), green, green]));
+  withRate(t, [{ remaining: 5000, resetIn: 1 }], { PR_WAIT_RATE_PROBE_MS: '0', PR_WAIT_RATE_SCRIPT: join(t.fx.dir, 'no-such-script.mjs') });
+  try {
+    assert.equal(t.run('31', '--repo', 'o/r').code, 0);
+  } finally { t.fx.cleanup(); }
+});
+
+for (const [label, err] of [['403', 'gh: API rate limit exceeded for user ID 1. (HTTP 403)'], ['429', 'gh: Too Many Requests (HTTP 429)']]) {
+  test(`rate limit: an HTTP ${label} from gh is waited out, not a gh error (exit 3)`, () => {
+    const t = setup({ pr: [{ err, code: 1 }, { err, code: 1 }, pr('OPEN', 'sha-1')], checkRuns: { 'sha-1': [green, green] } }, { PR_WAIT_RATE_FALLBACK_MS: '50' });
+    try {
+      const r = t.run('31', '--repo', 'o/r');
+      assert.equal(r.code, 0, r.stdout + r.stderr);
+      assert.equal(t.rows().find((x) => x.event === 'end').rate_waits, 2);
+      assert.ok(t.calls().filter((c) => c.startsWith('pr view')).length >= 3, 'it came back for the PR after waiting');
+    } finally { t.fx.cleanup(); }
+  });
+}
+
+test('rate limit: a gh rate-limit error that outlasts the deadline exits 4, never 3', () => {
+  const err = 'gh: API rate limit exceeded (HTTP 403)';
+  const t = setup({ pr: [{ err, code: 1 }] }, { PR_WAIT_RATE_FALLBACK_MS: '100' });
+  try {
+    const r = t.run('31', '--repo', 'o/r', '--timeout', '1');
+    assert.equal(r.code, 4, r.stdout + r.stderr);
+    assert.match(r.final, /^RATE-LIMITED core unknown/);
+  } finally { t.fx.cleanup(); }
+});
+
+test('shared wait: a second pr-wait on the same PR attaches, makes no gh call, and ends the same way', async () => {
+  const t = setup(onSha('sha-1', [pr('OPEN', 'sha-1')], [...pending(6), green, green]), { PR_WAIT_POLL_MS: '150', PR_WAIT_POLL_MAX_MS: '150', PR_WAIT_ATTACH_POLL_MS: '40' });
+  try {
+    const owner = startAsync(t, '31', '--repo', 'o/r');
+    await sleepMs(500);
+    const second = startAsync(t, '31', '--repo', 'o/r');
+    const [a, b] = await Promise.all([owner.done, second.done]);
+    assert.equal(a.code, 0, a.stdout);
+    assert.equal(b.code, a.code);
+    assert.equal(b.final, a.final);
+    assert.match(b.lines[0], /attached to a wait already running/);
+    const ends = t.rows().filter((x) => x.event === 'end');
+    const att = ends.find((x) => x.attached === true);
+    const own = ends.find((x) => x.attached === false);
+    assert.ok(att && own, JSON.stringify(ends));
+    assert.equal(att.polls, 0);
+    assert.equal(t.calls().length, own.polls, "every gh call in the log is the owner's");
+  } finally { t.fx.cleanup(); }
+});
+
+test('shared wait: the same PR waited on again after the first finished does not attach', () => {
+  const t = setup(onSha('sha-1', [pr('OPEN', 'sha-1')], [green, green]));
+  try {
+    assert.equal(t.run('31', '--repo', 'o/r').code, 0);
+    assert.equal(t.run('31', '--repo', 'o/r').code, 0);
+    assert.deepEqual(t.rows().filter((x) => x.event === 'end').map((x) => x.attached), [false, false]);
+  } finally { t.fx.cleanup(); }
+});
+
+test('shared wait: an owner killed mid-wait is taken over by the attached waiter, which finishes', async () => {
+  const t = setup(onSha('sha-1', [pr('OPEN', 'sha-1')], [...pending(12), green, green]), { PR_WAIT_POLL_MS: '100', PR_WAIT_POLL_MAX_MS: '100', PR_WAIT_ATTACH_POLL_MS: '40' });
+  try {
+    const owner = startAsync(t, '31', '--repo', 'o/r');
+    await sleepMs(500);
+    const waiter = startAsync(t, '31', '--repo', 'o/r');
+    await sleepMs(300);
+    const before = t.calls().length;
+    owner.child.kill('SIGKILL');
+    await owner.done;
+    const w = await waiter.done;
+    assert.equal(w.code, 0, w.stdout);
+    assert.match(w.final, /^PR 31 OPEN PASS/);
+    assert.ok(t.calls().length > before, 'the waiter polled after taking over');
+    const end = t.rows().filter((x) => x.event === 'end');
+    assert.equal(end.length, 1, 'the killed owner wrote no end row');
+    assert.equal(end[0].attached, false);
+  } finally { t.fx.cleanup(); }
+});
+
+test('shared wait: an owner that times out does not hand its timeout to a longer-deadline attacher, which takes over and finishes', async () => {
+  const t = setup(onSha('sha-1', [pr('OPEN', 'sha-1')], [...pending(40), green, green]), { PR_WAIT_POLL_MS: '150', PR_WAIT_POLL_MAX_MS: '150', PR_WAIT_ATTACH_POLL_MS: '40' });
+  try {
+    const owner = startAsync(t, '31', '--repo', 'o/r', '--timeout', '3s');
+    await sleepMs(500);
+    const waiter = startAsync(t, '31', '--repo', 'o/r', '--timeout', '20m');
+    const [o, w] = await Promise.all([owner.done, waiter.done]);
+    assert.equal(o.code, 2, o.stdout);
+    assert.equal(w.code, 0, w.stdout);
+    assert.match(w.final, /^PR 31 OPEN PASS/);
+    const ends = t.rows().filter((x) => x.event === 'end');
+    assert.ok(ends.some((x) => x.exit_code === 0 && x.attached === false), 'the waiter took over as owner: ' + JSON.stringify(ends));
+  } finally { t.fx.cleanup(); }
+});
+
+test('rate limit: a 403 while the probe shows budget left waits the fallback, not the core reset', () => {
+  const err = 'gh: You have exceeded a secondary rate limit (HTTP 403)';
+  const t = setup({ pr: [{ err, code: 1 }, pr('OPEN', 'sha-1')], checkRuns: { 'sha-1': [green, green] } }, { PR_WAIT_RATE_FALLBACK_MS: '50' });
+  withRate(t, [{ remaining: 4000, resetIn: 3600 }], { PR_WAIT_RATE_PROBE_MS: '0' });
+  try {
+    const r = t.run('31', '--repo', 'o/r', '--timeout', '60s');
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.equal(t.rows().find((x) => x.event === 'end').rate_waits, 1);
+  } finally { t.fx.cleanup(); }
+});
+
+test('rate limit: the lower of the core and GraphQL budgets rules, and names itself', () => {
+  const t = setup(onSha('sha-1', [pr('OPEN', 'sha-1')], pending(1)));
+  withRate(t, [{ remaining: 5000, resetIn: 3600, graphql: { remaining: 10, resetIn: 3600 } }], { PR_WAIT_RATE_PROBE_MS: '0' });
+  try {
+    const r = t.run('31', '--repo', 'o/r', '--timeout', '3');
+    assert.equal(r.code, 4, r.stdout + r.stderr);
+    assert.match(r.final, /^RATE-LIMITED graphql 10\/5000, resets \d\d:\d\d UTC$/);
   } finally { t.fx.cleanup(); }
 });

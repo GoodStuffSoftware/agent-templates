@@ -45,7 +45,7 @@ import {
   renameSync, readFileSync, unlinkSync, existsSync, writeFileSync, readdirSync, statSync, rmSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { stateDir, telemetryDir, tailRecords } from './context.mjs';
+import { stateDir, telemetryDir, tailRecords, noticeQueueFile, queueSafe } from './context.mjs';
 import { priceUsage } from '../../scripts/lib/pricing.mjs';
 
 export const RUNAWAY_READ_BYTES = 8 * 1024 * 1024;
@@ -126,8 +126,7 @@ export function runawayReasons(m, { turns, usd }) {
   return out;
 }
 
-export const safe = (s) => String(s || 'unknown').replace(/[^A-Za-z0-9._-]/g, '_');
-function queueDir() { return join(stateDir(), 'runaway-queue'); }
+export const safe = queueSafe;
 
 // Once per agent_id: SubagentStop fires again when a stopped worker is
 // continued with SendMessage and stops again (before Claude Code 2.1.311 it
@@ -147,21 +146,24 @@ export function claimAgentOnce(agentId) {
 export function queueNotice(sessionId, text) {
   if (!sessionId) return false;
   try {
-    const dir = queueDir();
-    mkdirSync(dir, { recursive: true });
-    appendFileSync(join(dir, `${safe(sessionId)}.jsonl`), `${JSON.stringify({ at: new Date().toISOString(), text })}\n`);
+    const f = noticeQueueFile(sessionId);
+    mkdirSync(dirname(f), { recursive: true });
+    appendFileSync(f, `${JSON.stringify({ at: new Date().toISOString(), text })}\n`);
     return true;
   } catch {
     return false;
   }
 }
 
-// Every queued notice for this session, exactly once. The fast path is one
-// existsSync, because a drainer runs on the lead's hot path.
+// Every queued notice for this session, exactly once. The fast path is one existsSync, because a drainer runs on the lead's hot path.
 export function drainNotices(sessionId) {
   if (!sessionId) return [];
-  const f = join(queueDir(), `${safe(sessionId)}.jsonl`);
-  if (!existsSync(f)) return [];
+  return drainQueueFile(noticeQueueFile(sessionId));
+}
+
+// The same drain for any queue file (the hook cutoff queue, lib/advisory-b.mjs cutoffNotices, uses it with its own file).
+export function drainQueueFile(f) {
+  if (!f || !existsSync(f)) return [];
   try { if (!statSync(f).isFile()) return []; } catch { return []; }
   const claimed = `${f}.${process.pid}.${Date.now()}.draining`;
   try { renameSync(f, claimed); } catch { return []; } // another drainer won

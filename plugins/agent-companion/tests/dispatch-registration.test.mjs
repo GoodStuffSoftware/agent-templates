@@ -92,10 +92,15 @@ test('no dispatcher entry runs zero rows, and each dispatched event is one the r
   for (const d of dispatchers) assert.ok(events.has(d.event), d.event);
 });
 
-test('each registration timeout is the largest handler timeout in its entry plus 3', () => {
+// 0.36.16: PreToolUse alone carries a longer limit (30 s). Claude Code kills a timed-out hook, the tool call then runs unchecked, and the
+// model is never told, so the limit leaves room for a machine stall of 15 to 20 s on top of the handlers' own 10 s.
+const LONGER_ENTRY_TIMEOUT = { PreToolUse: 30 };
+test('each registration timeout is the largest handler timeout in its entry plus 3 (PreToolUse: 30, still above that sum)', () => {
   for (const d of dispatchers) {
     const slowest = Math.max(...rowsOf(d).map((r) => r.timeout));
-    assert.equal(d.handler.timeout, slowest + TIMEOUT_MARGIN, `${d.event} ${argValue(d.handler.args, '--group') || ''}`.trim());
+    const want = LONGER_ENTRY_TIMEOUT[d.event] ?? slowest + TIMEOUT_MARGIN;
+    assert.ok(want >= slowest + TIMEOUT_MARGIN, `${d.event}: the longer limit must still cover the slowest handler`);
+    assert.equal(d.handler.timeout, want, `${d.event} ${argValue(d.handler.args, '--group') || ''}`.trim());
   }
 });
 

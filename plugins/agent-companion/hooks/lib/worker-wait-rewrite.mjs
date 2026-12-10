@@ -19,7 +19,7 @@ import { readStamp } from './subagent-context.mjs';
 import { analyze as analyzeTail, readPermissionRules, blockingPermissionRule } from './bash-tail.mjs';
 import { classifyCommand } from './resource-gate.mjs';
 import { worktreeRemoveDecision } from './worktree-remove.mjs';
-import { workerWaitPattern, workerWaitDecision, workerWaitMode, WORKER_WAIT_WINDOW_MINUTES } from './poll-guard.mjs';
+import { workerWaitPattern, workerWaitDecision, workerWaitMode, WORKER_WAIT_WINDOW_MINUTES, ghWatchTargets } from './poll-guard.mjs';
 
 // Enterprise-managed settings, where Claude Code reads them.
 function managedSettingsPaths() {
@@ -64,6 +64,9 @@ export function tailWaitApplies(p, isPs) {
 // Whether bash-tail rewrites this call to run in the background. prev = bash-tail's own stamp before this call.
 export function tailRewritesWait(p, { isPs = false, prev, nowMs }) {
   if (isServedCall(p) || !tailWaitApplies(p, isPs)) return false;
+  // 0.36.16: a foreground repeat of a gh watch is refused, never run as a background watcher: that rewrite multiplied the watchers
+  // (13 parallel `gh run watch` on one run emptied the account's REST limit). poll-guard.mjs then keeps its refusal.
+  if (ghWatchTargets(p.tool_input.command).length) return false;
   const d = workerWaitDecision({
     mode: 'deny-repeat', prev, sessionId: p.session_id, nowMs, windowMs: windowMinutesOpt() * 60000, firstClaim: false,
   });
