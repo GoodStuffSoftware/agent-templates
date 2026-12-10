@@ -10,6 +10,7 @@ on:
       - '**/*.md'
       - '.markdownlint-cli2.jsonc'
       - 'plugins/agent-companion/skills/docs-standard/markdownlint.jsonc'
+      - 'plugins/agent-companion/skills/docs-standard/size-caps.cjs'
       - '.node-version'
       - '.github/workflows/docs-check.yml'
   pull_request:
@@ -17,6 +18,7 @@ on:
       - '**/*.md'
       - '.markdownlint-cli2.jsonc'
       - 'plugins/agent-companion/skills/docs-standard/markdownlint.jsonc'
+      - 'plugins/agent-companion/skills/docs-standard/size-caps.cjs'
       - '.node-version'
       - '.github/workflows/docs-check.yml'
   workflow_dispatch:
