@@ -16,7 +16,7 @@ taste at every spawn. This skill is the front door to it.
 AC="$(ls -d "$HOME"/.claude/plugins/marketplaces/*/plugins/agent-companion 2>/dev/null | head -1)"
 ```
 
-PowerShell (forward slashes on purpose: they survive copy-paste):
+PowerShell (forward slashes on purpose — they survive copy-paste):
 
 ```powershell
 $AC = (Get-ChildItem "$env:USERPROFILE/.claude/plugins/marketplaces/*/plugins/agent-companion" -Directory | Select-Object -First 1).FullName
@@ -24,7 +24,7 @@ $AC = (Get-ChildItem "$env:USERPROFILE/.claude/plugins/marketplaces/*/plugins/ag
 
 ## Quick answer for a named task type (no shell needed)
 
-When the task clearly matches one of these types, this table IS the answer,
+When the task clearly matches one of these types, this table IS the answer —
 the same resolution `recommend.mjs --type <name>` prints, generated from the
 config. Use it directly when no shell is available (a read-only session, an
 eval sandbox); use the script for anything that needs `--weight`, `--kind`,
@@ -50,13 +50,13 @@ Config v9 (updated 2026-11-27). **Premium** = the spawn brief needs a `WARRANT:`
 | `code-review` | writer's model, floored to opus/xhigh if critical and never fable; effort ≥ writer's | as writer (opus if critical or fable) | adversarial review of a diff; sized to the writer it gates |
 | `long-autonomous-run` | `opus/high` plan leg, then `sonnet/high` write leg (routing trial) | yes | an agent session expected to run for hours with minimal supervision |
 | `subagent-worker` | `sonnet/low` (routing trial) | no | a delegated worker doing a bounded, well-specified piece of a larger task (lean worker shape: a Sonnet writer makes edits itself) |
-| `verify` | `sonnet/low` (routing trial) | no | confirm a claim against reality: read a file, check a value, take a screenshot, does X exist/match Y, reports back, changes nothing |
-| `operate` | `sonnet/low` (routing trial) | no | execute an ordered procedure or change a live system, even when every individual step looks trivial in isolation |
+| `verify` | `sonnet/low` (routing trial) | no | confirm a claim against reality: read a file, check a value, take a screenshot, does X exist/match Y — reports back, changes nothing |
+| `operate` | `sonnet/low` (routing trial) | no | execute an ordered procedure or change a live system — even when every individual step looks trivial in isolation |
 
 **Self-review:** a writer spawned as `bounded-feature`, `integration`, `debug-root-cause`, `large-refactor`, `novel-design`, `critical-change`, `long-autonomous-run` reviews its own work before it returns (it commits, states its change risk (low, mid or high) and applies the project tier's cell for it; when the cell names a reviewer it spawns ONE foreground parity reviewer on its own rung, or the rung the table names for a review of its pair when the operator has set a reviewer effort cap or floor, runs one fix round, and returns the verdict line verbatim), unless its brief carries the line `REVIEW: lead`. The protocol is in the body of `agent-companion:ac-sonnet-high`; on any other ladder rung (a routing profile or a local copy of the table can put a listed type there) the spawn guard appends the same text to the brief. A built-in or project agent does not self-review unless its own definition says so (give it the protocol and the `Agent` tool); until then the lead reviews it.
 <!-- routing-table:task-types END -->
 
-## Step 1: classify the task
+## Step 1 — classify the task
 
 Pick the closest named task type:
 
@@ -66,21 +66,21 @@ node "$AC/scripts/recommend.mjs" --list
 
 If none fits, classify directly on three axes:
 
-- **weight 1–5**: how much *capability* the task needs. 1–2 lookups and one-step
+- **weight 1–5** — how much *capability* the task needs. 1–2 lookups and one-step
   transforms; 3 bounded multi-step; 4 multi-file and cross-referencing; 5
   architecture, novel reasoning, migrations. **Round down when unsure** and
-  escalate on failure. Over-provisioning is a rule violation, not a margin.
-- **kind**: how much the answer *benefits from search*. `mechanical` has one
+  escalate on failure — over-provisioning is a rule violation, not a margin.
+- **kind** — how much the answer *benefits from search*. `mechanical` has one
   right shape (a rename, a routing table). `bounded` has a known shape to fill
   in. `diagnostic` is a search for an answer that exists. `novel-design` has no
   known-good shape to copy (a message bus, a protocol, concurrency).
-- **consequence**: how bad it is if this is wrong. `routine` is reversible.
+- **consequence** — how bad it is if this is wrong. `routine` is reversible.
   `elevated` costs other people time (shared config, pipelines, public API).
   `critical` is expensive or irreversible (production data, migrations, auth,
-  billing, secrets). **Consequence is a floor and cannot be undercut by kind**:
+  billing, secrets). **Consequence is a floor and cannot be undercut by kind** —
   a one-line prod migration is mechanical AND critical, and the floor wins.
 
-## Step 2: resolve it
+## Step 2 — resolve it
 
 ```bash
 node "$AC/scripts/recommend.mjs" --type debug-root-cause
@@ -100,33 +100,33 @@ preset skips the profile and trial layers and answers from the grid; one
 equal to the preset just restates the type. Use it when the answer surprises you or
 someone asks why.
 
-## Step 3: act on the result, honestly
+## Step 3 — act on the result, honestly
 
 State the recommendation and the rationale it printed. Then:
 
-- **Spawn the ladder agent for it**: `agent-companion:ac-<model>-<effort>`
+- **Spawn the ladder agent for it** — `agent-companion:ac-<model>-<effort>`
   (e.g. `opus/low` → `ac-opus-low`). A bare `model:` with no effort runs at
   the lead's effort, not the routed one.
-- **If it names a premium tier, the spawn brief needs a `WARRANT:` line**.
-  The guard denies premium spawns without one. The script prints the template.
+- **If it names a premium tier, the spawn brief needs a `WARRANT:` line** —
+  the guard denies premium spawns without one. The script prints the template.
   A warrant you cannot write honestly is a downgrade in disguise; take it.
 - **If it names `fable`, try the cheaper alternative first.** The best-sourced
   finding on Fable is that its edge is *procedural discipline*, not
   intelligence: stating a hypothesis before editing, labelling claims
   VERIFIED / REASONED / ASSUMED. A brief that carries that checklist on `opus`
   closes most of the gap. Fable also prefers whole-file rewrites and over-infers
-  beyond explicit limits, a poor fit for scoped work even when warranted.
+  beyond explicit limits — a poor fit for scoped work even when warranted.
 - **Pair the reviewer it printed.** At least the writer's model and effort
   (effort may exceed, must not drop); a critical change raises it to
   opus/xhigh whatever the writer (F1), and a fable writer's reviewer is capped
   to opus, which still needs a WARRANT (F2). A reviewer sized below the writer
   catches the errors it would itself have avoided and waves through the ones
   it would itself have made. **Name the writer in the review brief** on a line
-  of its own next to `TYPE:`: `WRITER: <model>/<effort>` (`opus xhigh` and
+  of its own next to `TYPE:` — `WRITER: <model>/<effort>` (`opus xhigh` and
   `opus at xhigh` read the same) or `WRITER: <agent-name>` (a ladder rung or
   project agent):
 
-  ```text
+  ```
   TYPE: code-review
   WRITER: opus/xhigh
   ROLE: reviewer
@@ -135,8 +135,8 @@ State the recommendation and the rationale it printed. Then:
   The spawn guard then sizes the reviewer the same way and notes one below,
   above, or with an effort it cannot verify; a reviewer on its parity route's
   model (the writer's, after the floors) needs no WARRANT and is not counted
-  by the premium cap. Without the line the guard cannot size a review at all,
-  unless a subagent is spawning it, when the writer is read from that
+  by the premium cap. Without the line the guard cannot size a review at all
+  — unless a subagent is spawning it, when the writer is read from that
   subagent's own definition and a note says so; a line with no effort, or an
   effort it cannot read, is checked on the model alone, and the note says so.
 - **A `TYPE:` line is now required on ladder-rung spawns** (`agent-companion:ac-*`): a rung brief with no `TYPE:`, `WEIGHT:`, `KIND:` or weighted `WARRANT:` line is denied (`type_line_required`, `warn` to downgrade). Built-in, project and browser agents are unaffected.
@@ -147,9 +147,9 @@ State the recommendation and the rationale it printed. Then:
   spawns its own parity reviewer, does one fix round, lands its own work and
   returns the reviewer's verdict line, so the lead does not spawn the reviewer
   printed above. Leave that alone unless the lead must review this one itself: then
-  add a line of its own to the writer's brief:
+  add a line of its own to the writer's brief —
 
-  ```text
+  ```
   TYPE: novel-design
   REVIEW: lead
   ```
@@ -173,7 +173,7 @@ State the recommendation and the rationale it printed. Then:
 
 ## When the table is wrong
 
-It will be: lineups change. If the recommendation looks off, say so with the
+It will be — lineups change. If the recommendation looks off, say so with the
 task in hand, and change the config (`config/model-tiers.json`), not the
 answer. `docs/ROUTING.md` regenerates from it, and the `routing-doc` audit
 check fails if it is left stale. A judgement that leaves no trace cannot be

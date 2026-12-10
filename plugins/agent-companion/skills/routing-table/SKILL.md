@@ -6,7 +6,7 @@ description: Show the live model routing table and manage the personal routing p
 # Show the routing table
 
 The table is **data** (`config/model-tiers.json`) and the display is **generated
-from it**. Never type the table by hand: a typed table goes stale the moment
+from it**. Never type the table by hand — a typed table goes stale the moment
 the config changes, which is the failure the whole design exists to prevent.
 
 Resolve the plugin root (`${CLAUDE_PLUGIN_ROOT}` is set only inside hooks):
@@ -28,7 +28,7 @@ For machine-readable output of the shipped table, run it with `--json` in place 
 `docs/ROUTING.md`; the `routing-doc` audit check fails if it drifts from the
 config, and `--fix` regenerates it. That default output is the SHIPPED table
 only. Add `--profile` to render it as this machine resolves it, with any row
-from the operator's routing profile marked. Use that when showing the table
+from the operator's routing profile marked — use that when showing the table
 to the operator (`/ac routing` with no arguments).
 
 ## Your routing profile (`/ac routing set|unset|show|why|rollback`)
@@ -64,7 +64,7 @@ node "$AC/scripts/routing-profile.mjs" rollback --to <revision>
 
 ## Presenting it
 
-Show the whole rendered output: it is already organised. If the person asked
+Show the whole rendered output — it is already organised. If the person asked
 a narrower question ("what does weight 4 diagnostic get?"), answer that line
 directly and point at the grid rather than pasting everything.
 

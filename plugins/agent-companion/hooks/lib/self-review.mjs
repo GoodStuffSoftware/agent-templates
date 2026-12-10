@@ -182,9 +182,7 @@ export function selfReviewBlock(rung, sr = selfReviewConfig(), plugin = 'agent-c
   const L = [
     SELF_REVIEW_BEGIN,
     '## Self-review before you return',
-    '',
     `Only for \`TYPE:\` ${types.replace(/`/g, '')}, no \`${sr.optOut.line}\` line (the lead reviews then), not throwaway test code only (throwaway-only skips). \`code-review\`: spawn none. No Skill tool here: this text plus \`<plugin>/docs/SELF-REVIEW.md\` (<plugin> = the agent-companion folder above \`scripts/\`) is the recipe.`,
-    '',
     '0. Unit tests as you go; e2e once per batch and tree (doc "Batch rule"). Keep raw test output.',
     '1. Remove or flag anything unasked; commit.',
     '2. State `RISK: low|mid|high` and why, at least your tier clause\'s floor; apply its cell (no reviewer: skip to 6). No clause: doc "Risk cells".',

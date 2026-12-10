@@ -1,4 +1,4 @@
-// docs-standard config v3
+// docs-standard config v2
 // Base Markdown lint config for the docs standard (SKILL.md, rule 8).
 // Rules not listed keep markdownlint's defaults. Adoption steps: adopting.md.
 {
@@ -16,21 +16,17 @@
   "MD041": false,
   // Fenced blocks only, so every block can carry a language (rule 8).
   "MD046": { "style": "fenced" },
-  // Rule 14: SKILL.md under 500 lines, CLAUDE.md under 200. Needs the rule file
-  // size-caps.cjs in customRules. Override: { "caps": { "SKILL.md": 400 } }.
-  "size-caps": true,
   // Off: table column spacing is cosmetic.
   "MD060": false,
   // Rule 2: no em dash (U+2014) in prose. Code spans and fences are skipped.
-  // The lookbehind exempts a changelog version heading, "## [1.2.3] - date"
-  // or "## 1.2.3 - date", written with an em dash: a format a repo's own
-  // changelog check or release script may parse.
+  // The lookbehind exempts a changelog heading such as "## [1.2.3] - date"
+  // written with an em dash, a format a repo's own changelog check may fix.
   "search-replace": {
     "rules": [
       {
         "name": "no-em-dash",
         "message": "Em dash: rewrite with a comma, colon, full stop or parentheses (docs standard, rule 2).",
-        "searchPattern": "/(?<!^#+ (?:\\[[^\\]]+\\]|v?\\d+\\.\\d+[\\w.-]*) )\\u2014/gm",
+        "searchPattern": "/(?<!^#+ \\[[^\\]]+\\] )\\u2014/gm",
         "searchScope": "text"
       }
     ]

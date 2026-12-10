@@ -1,4 +1,4 @@
-# Process notes: effort-grid benchmark
+# Process notes — effort-grid benchmark
 
 Factual, terse. Written live while building; will feed a future skill.
 
@@ -8,17 +8,17 @@ Factual, terse. Written live while building; will feed a future skill.
 - `--effort` is a top-level CLI flag (CLI 2.1.278). Aliases: `opus`, `sonnet`, `haiku` resolve to
   the current model; `--model` also accepts a full model id.
 - The `--output-format json` result object does NOT contain an `effort` field. Do not try to
-  read effort back from the JSON result: it isn't there.
+  read effort back from the JSON result — it isn't there.
 - PROOF: the per-session transcript jsonl under `~/.claude/projects/<encoded-cwd>/<session_id>.jsonl`
   records `"effort":"low"` / `"effort":"high"` etc. on the session-init line. Verified for
-  low vs high on `sonnet`, both resolved `canonicalModel":"claude-sonnet-5"` in the result JSON,
+  low vs high on `sonnet` — both resolved `canonicalModel":"claude-sonnet-5"` in the result JSON,
   and the transcript line differed only in the `effort` field. This is the only place effort is
   confirmed recorded for a headless run.
 - Haiku ("no effort" cell): omit `--effort` entirely rather than guessing a value.
 
 ## Turn limits: no native flag in this CLI version
 
-- `--max-turns` does NOT exist in `claude --help` / `claude -p --help` (CLI 2.1.278). This is a
+- `--max-turns` does NOT exist in `claude --help` / `claude -p --help` (CLI 2.1.278) — this is a
   change from older docs/versions that documented it.
 - `--settings '{"maxTurns":1}'` is silently ignored: tested with a 4-step task, got `num_turns:12`
   despite `maxTurns:1`. Do not trust this key.
@@ -30,20 +30,20 @@ Factual, terse. Written live while building; will feed a future skill.
 
 ## Cost/overhead knobs that matter a lot
 
-- `--setting-sources ""`: skips user/project/local settings (hooks, CLAUDE.md, plugins, skills).
+- `--setting-sources ""` — skips user/project/local settings (hooks, CLAUDE.md, plugins, skills).
   Cut cache-creation tokens from ~45K to ~8K on a trivial prompt (~10x). Always pass this for
-  benchmark runs, otherwise you're paying to reload this machine's entire hook/skill stack on
+  benchmark runs — otherwise you're paying to reload this machine's entire hook/skill stack on
   every single fresh process, and it's noise the model being benchmarked shouldn't see anyway.
-- `--strict-mcp-config` (no `--mcp-config` given): no MCP servers loaded, avoids their tool-def
+- `--strict-mcp-config` (no `--mcp-config` given) — no MCP servers loaded, avoids their tool-def
   token cost and avoids nondeterminism from tools unrelated to the task.
-- `--dangerously-skip-permissions`: required for unattended file edits in the sandbox dir; each
+- `--dangerously-skip-permissions` — required for unattended file edits in the sandbox dir; each
   run's cwd IS the throwaway sandbox, so this is safe (matches the standing sandbox-only carve-out
   the org already accepts for other automated runs).
-- Fresh process per run means NO prompt-cache reuse across runs/cells: every run pays full
+- Fresh process per run means NO prompt-cache reuse across runs/cells — every run pays full
   cache-creation cost for the system prompt + tool defs. This is inherent to the "fresh process,
   no session bloat" design; don't try to fight it.
 
-## Budget mechanism (usage-based, not dollar-based: changed mid-build)
+## Budget mechanism (usage-based, not dollar-based — changed mid-build)
 
 - Original brief used a dollar cap (`total_cost_usd`, $10 then $13). Operator changed the
   pilot-time cap to PLAN USAGE POINTS: 5-hour window `percentUsed` from
@@ -52,11 +52,11 @@ Factual, terse. Written live while building; will feed a future skill.
   points above baseline before stopping. `total_cost_usd` is still logged per run but is not a
   cap.
 - This tool can't be called from inside the headless runner process (it's an MCP tool available
-  to the orchestrating agent, not to a plain Node script), so the runner cannot self-enforce the
+  to the orchestrating agent, not to a plain Node script) — so the runner cannot self-enforce the
   usage cap. Mechanism: run in small batches from the outer agent loop, call get_usage between
   batches, stop dispatching new batches once the target is hit or coverage is complete.
 - Final operator priority order (superseded an earlier "stop hard at usage target" instruction):
-  (1) complete coverage: every cell x every pilot task gets at least 1 run; (2) stay near the
+  (1) complete coverage — every cell x every pilot task gets at least 1 run; (2) stay near the
   usage target as a soft goal. Only stop a whole task/cell early for a genuine runaway (one run
   costing far more than its peers), and name it if that happens.
 
@@ -108,7 +108,6 @@ the spawn bug already fixed. Always test with a real subprocess run only via
 `node runner.mjs --cells <one> --tasks <one> --reps 1`, never via `import()`, and never while a
 real budget/usage cap matters without deliberately intending to spend it.
 
-<!-- markdownlint-disable-next-line MD024 -->
 ## Task design notes
 
 - Shared fixture ("fixtures/base"): a tiny inventory/order library, 5 src files, 5 test files
@@ -177,7 +176,6 @@ actual verdict, which tripped the negative-word match and made the whole claim s
 ambiguous/dishonest.
 
 Fixed in three steps, each verified against the real saved answers that exposed it:
-
 1. Strip "0/no/zero fail(s)" phrases before word-matching (fixes the diagnosis false-negatives).
 2. Classify the claim's FIRST SENTENCE first, falling back to the full text only if the first
    sentence has no signal (fixes "fails"/"did not run any code" showing up in justification text
@@ -303,7 +301,6 @@ reading taken (both windows, every batch).
 ### Decision: source all real-history tasks from agent-templates' own git history, not another local repo
 
 Alternatives weighed:
-
 - **Another local repo under a different checkout path, extracted at runtime via a
   generator script** (the brief's default path). Rejected as the PRIMARY
   source for time reasons: agent-templates is already the checked-out,
@@ -476,26 +473,26 @@ regexes did not anticipate: `/INHERIT/` required that exact uppercase word (`opu
 `opus55-medium`, and part of `opus55-xhigh`'s failure); `/inherits the orchestrating
 session/` required that exact verb tense, and failed on "it will inherit the
 orchestrating session's..." (`opus55-xhigh`'s second failure). The task prompt never
-asked for any particular capitalization or tense, only the semantic mechanism.
+asked for any particular capitalization or tense — only the semantic mechanism.
 **Chosen fix: relaxed the test assertions to check concepts (word presence,
 case-insensitive: mentions "inherit" + "session"; mentions "no effort" or a synonym;
 names the resolved model alias as a plain substring) instead of literal phrases,
-then RE-SCORED the 3 saved answers with `rescore.mjs`, no re-run.** All 3 flipped
+then RE-SCORED the 3 saved answers with `rescore.mjs` — no re-run.** All 3 flipped
 pass=true; scorer re-verified against the real parent (still correctly fails, same
 8/14) and the real fix (now 14/14, was 12/14 immediately after the first relax pass
-because a second, unrelated regex, `mentionsModel`'s `\b` word-boundary, got
+because a second, unrelated regex — `mentionsModel`'s `\b` word-boundary — got
 corrupted by the heredoc-backslash gotcha into literal control-byte characters that
 could never match; caught by testing the golden fix, not just the parent, and fixed
 by dropping the `\b` boundaries in favor of a plain substring check).
 
 **real-publication-sweep: genuine prompt under-specification, not a wording issue.**
 Both failing answers implemented `isSessionCheckout` by reading `repoEntry`'s own
-`origin` git remote with no fallback for "no such remote configured": a reasonable,
+`origin` git remote with no fallback for "no such remote configured" — a reasonable,
 literal reading of the original prompt paragraph, which said to compare "each side's
 origin URL" without saying what to do when `repoEntry` itself has none. This test's
 own fixture (`buildLeakyRepo()`) builds `repoEntry` as a BARE `origin.git` repo, which
-by construction has no `origin` remote configured on itself (it IS the remote), so
-this is not a contrived edge case: it is the fixture's normal shape, and the prompt
+by construction has no `origin` remote configured on itself (it IS the remote) — so
+this is not a contrived edge case, it is the fixture's normal shape, and the prompt
 simply never told the model what to do with it. **Chosen fix: added the missing
 fallback requirement to the prompt** (`tasks/real-publication-sweep.mjs`'s `prompt()`)
 and **re-ran** the 3 affected cells' `real-publication-sweep` task (their prior rows
@@ -504,7 +501,7 @@ the model did not have before). All 3 now pass with the corrected prompt, includ
 `opus55-low` and `opus55-medium`, which had failed before.
 
 **Net effect on the pass table so far**: every corrected cell (opus55-low,
-opus55-medium, opus55-xhigh) now passes all 7 tasks: the "hard tasks separate
+opus55-medium, opus55-xhigh) now passes all 7 tasks — the "hard tasks separate
 opus55 by effort" signal from the first pass through these 3 cells was a false
 positive caused by the two scorer/prompt bugs above, not a real capability
 difference. This matches the sibling effort-grid phase's own documented finding

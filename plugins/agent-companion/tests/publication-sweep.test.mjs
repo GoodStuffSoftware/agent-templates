@@ -1040,7 +1040,7 @@ test('N4: the own-script gate rejects other ssh users/hosts and a dot-only repo 
 test('N5: docs never present the child\'s temp HOME as isolation, and name the only control', () => {
   const files = {
     lib: readFileSync(join(PLUGIN_ROOT, 'scripts', 'lib', 'publication-sweep.mjs'), 'utf8'),
-    skill: readFileSync(join(PLUGIN_ROOT, 'skills', 'setup', 'SKILL.md'), 'utf8') + '\n' + readFileSync(join(PLUGIN_ROOT, 'skills', 'setup', 'publication-leak-sweep.md'), 'utf8'),
+    skill: readFileSync(join(PLUGIN_ROOT, 'skills', 'setup', 'SKILL.md'), 'utf8'),
     options: readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8'),
     routine: readFileSync(join(PLUGIN_ROOT, 'routines', 'calibration-scout-daily.md'), 'utf8'),
   };

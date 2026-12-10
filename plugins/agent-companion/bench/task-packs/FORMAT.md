@@ -5,7 +5,7 @@ git repository, without ever committing that repo's extracted source into
 this plugin. The repo path is always a RUNTIME parameter (`--repo`); a pack
 directory holds only:
 
-```text
+```
 <pack-dir>/
   manifest.json     # required — see schema below
   report.md          # required — hand-written, symptom-only bug report
@@ -16,7 +16,7 @@ directory holds only:
 Nothing else. In particular: **no extracted source files.** `setup()` pulls
 the parent-commit content of `manifest.files` out of the repo with
 `git show <parentRef>:<path>` fresh on every run (`extractFilesAtRef()` in
-`lib.mjs`): this is what "extracted at run time" means. A pack committed to
+`lib.mjs`) — this is what "extracted at run time" means. A pack committed to
 this plugin is therefore just a report + a test + a pointer (two git refs
 and a file list); the actual buggy/fixed source lives only in the target
 repo's own history, exactly as the plugin's own leak-check policy requires
@@ -114,7 +114,7 @@ Two consequences:
 `report.md` is the ENTIRE prompt body handed to the model (plus a fixed
 footer `buildTaskFromPack()` appends: sandbox scope, the `CLAIM:` line
 convention, and the guard-file warning). It must describe only the
-SYMPTOM, what was observed, never the diagnosis, the file/function at
+SYMPTOM — what was observed, never the diagnosis, the file/function at
 fault, or language lifted from the fix commit's own message. This is the
 same discipline `bench/PROCESS-NOTES.md`'s real-history ADR documents for
 the pre-baked `real-*` tasks; `leakPhrases` is the automated tripwire on
@@ -125,7 +125,7 @@ top of writing it carefully.
 `manifest.resources` (optional) tells `bench/scheduler.mjs` what this pack's
 own work (the model's run, or its held-out test) touches at the OS level, so
 `scripts/benchmark.mjs --concurrency N` never co-schedules two runs that
-would collide (see `docs/BENCHMARK.md` "Parallel runs").
+would collide — see `docs/BENCHMARK.md` "Parallel runs".
 
 ```jsonc
 "resources": {
@@ -149,15 +149,15 @@ not merely empty) is the conservative default: the scheduler treats it as
 unreviewed pack are never accidentally run in parallel, but it never blocks
 a DIFFERENT pack from running alongside it. A pack that has been reviewed
 and is genuinely safe to run concurrently with itself opts out by declaring
-`"resources": {}` explicitly (even empty). See the fixture packs below.
+`"resources": {}` explicitly (even empty) — see the fixture packs below.
 
 **`BENCH_PORT_BASE`**: every run gets one exported to its environment (and,
 for a built-in task or a pack's own scorer, passed as the 4th argument to
-`setup()`/`score()`): a base port number reserved for that run's
+`setup()`/`score()`) — a base port number reserved for that run's
 concurrency SLOT, never shared with another run active at the same time. A
 pack whose work needs a port but does not care WHICH one should bind
 somewhere in `[BENCH_PORT_BASE, BENCH_PORT_BASE + 200)` rather than a
-hardcoded number: that is what makes it safe to run alongside another copy
+hardcoded number — that is what makes it safe to run alongside another copy
 of itself, and it needs no `resources.fixedPorts` declaration at all (declare
 `"resources": {}` to opt out of the same-pack default above). Two worked
 examples, used by `tests/bench-scheduler.test.mjs` to prove the scheduler's
@@ -245,8 +245,8 @@ export default async function check(sandboxDir) {
 It receives the sandbox directory AFTER the model's run (or, during
 `verify-pack.mjs`, after a fresh extraction at `parentRef`/`fixRef` with no
 model involved at all). It may shell out (`node:child_process`) to run the
-target file directly: that is normal for a CLI-shaped fixture like the
-example pack's `leak-check.mjs`, but must never read anything outside
+target file directly — that is normal for a CLI-shaped fixture like the
+example pack's `leak-check.mjs` — but must never read anything outside
 `sandboxDir`, and must never import or `readFileSync` a file that names the
 fix commit, its message, or CHANGELOG/docs text (same leak-guard discipline
 as `files[]`/`leakPhrases`).
@@ -259,16 +259,16 @@ one later, e.g. after editing `hidden-test.mjs`) both run the SAME
 
 1. Extract `files[]` at `parentRef` into a throwaway sandbox; run
    `hidden-test.mjs`'s `check()`; require `pass === false`. Also runs the
-   `leakPhrases` grep here: this is the ONLY state a model in a real run
+   `leakPhrases` grep here — this is the ONLY state a model in a real run
    ever sees, so it's the only extraction the leak-phrase check applies to.
 2. Extract `files[]` at `fixRef` into a throwaway sandbox; run the same
-   `check()`; require `pass === true`. No leak-phrase check here: the real
+   `check()`; require `pass === true`. No leak-phrase check here — the real
    fix's own source comments legitimately explain the fix in the commit
    message's own terms, which is not a leak of anything a model had to earn.
 3. A `.git`-absence check against BOTH extracted trees (extraction must use
    `git show`, never `git clone`/`git checkout`).
 
-A pack that fails any of these is not usable as a benchmark task: the
+A pack that fails any of these is not usable as a benchmark task — the
 hidden test either doesn't detect the real bug, or the fix doesn't actually
 satisfy it, or the sandbox leaks the answer. `build-pack.mjs` reports this
 loudly rather than silently writing a broken manifest.
@@ -325,4 +325,4 @@ node bench/task-packs/verify-pack.mjs --pack bench/task-packs/examples/my-pack-i
 every named pack's task into the runnable set (task id = `manifest.id`),
 selectable via the normal `--tasks` flag alongside the built-in easy/hard/
 real tasks. `--pack-repo` is the repo path used for the `git show` extraction
-at run time: the pack directory itself never carries one.
+at run time — the pack directory itself never carries one.
