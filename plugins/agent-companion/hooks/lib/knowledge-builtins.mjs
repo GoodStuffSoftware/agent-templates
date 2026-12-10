@@ -114,7 +114,7 @@ export function builtinRecords() {
     {
       id: 'one-wait-no-poll-loops',
       kind: 'rule',
-      text: 'One completion wait: run long work in the background and block once for its result. No sleep, watch or poll loops.',
+      text: 'One completion wait: run long work in the background and block once for its result. No sleep, watch or poll loops. For CI, pr-wait in the background; never gh run watch.',
       scope: { level: 'global' },
       triggers: [bt('^(?:Bash|PowerShell)$', POLL_LOOP)],
       enforce: 'remind',
@@ -178,7 +178,7 @@ export function builtinRecords() {
     {
       id: 'pr-wait-script',
       kind: 'rule',
-      text: at('PR/CI wait: run_in_background (foreground dies at 2m), no gh/sleep loops: node "@/scripts/pr-wait.mjs" <pr|branch|sha>'),
+      text: at('PR/CI wait: run_in_background (foreground dies at 2m), no gh/sleep loops, never gh run watch or gh pr checks --watch (parallel watchers emptied the hourly GitHub limit): node "@/scripts/pr-wait.mjs" <pr|branch|sha>'),
       scope: LEAD,
       triggers: [bt('^(?:Bash|PowerShell)$', String.raw`\bgh\s+(?:pr\s+(?:checks|status)|run\s+(?:watch|list|view))\b|\bsleep\s+\d{2,}`)],
       enforce: 'remind',
