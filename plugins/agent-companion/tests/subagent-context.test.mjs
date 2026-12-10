@@ -467,10 +467,13 @@ test('prune throttle: the hook verdict is byte-identical with a fresh stamp and 
       if (fresh) { mkdirSync(join(fx.stateDir, 'state'), { recursive: true }); writeFileSync(stampPath(fx), '0'); }
       const r = runHook('hooks/subagent-context.mjs', pre(lead));
       // Only the fixture's own temp dir differs between the two runs; mask it, compare every other byte.
-      out.push({ status: r.status, stdout: r.stdout.split(JSON.stringify(fx.dir).slice(1, -1)).join('<FX>') });
+      out.push({ stamp: existsSync(stampPath(fx)) ? readFileSync(stampPath(fx), 'utf8') : null, status: r.status, stdout: r.stdout.split(JSON.stringify(fx.dir).slice(1, -1)).join('<FX>') });
       assert.ok(r.stdout.includes('Context at 310K'));
     } finally { fx.cleanup(); }
   }
   assert.equal(out[0].status, out[1].status);
   assert.equal(out[0].stdout, out[1].stdout);
+  assert.equal(out[0].stamp, '0', 'fresh stamp: the handler skipped the prune');
+  assert.notEqual(out[1].stamp, null, 'no stamp: the handler pruned and stamped');
+  assert.notEqual(out[1].stamp, '0');
 });

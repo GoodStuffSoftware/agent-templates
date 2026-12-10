@@ -4,7 +4,7 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 
 ## 0.36.9 — 2026-12-10
 
-- **The subagent context hook no longer times out on a large state directory.** Its cleanup of old notice state statted every file each time a notice fired, which took seconds under load and could hit the 5 s limit, dropping a deny from the same call. The cleanup now runs at most once an hour (stamp `state/subagent-context-prune.stamp`; safe to delete). Verdicts are unchanged.
+- **The subagent context hook times out far less on a large state directory.** Its cleanup of old notice state statted every file each time a notice fired, which took seconds under load and could hit the 5 s limit, dropping a deny from the same call. The cleanup now runs at most once an hour (stamp `state/subagent-context-prune.stamp`; safe to delete). Verdicts are unchanged.
 
 ## 0.36.8 — 2026-12-09
 
