@@ -56,8 +56,13 @@ export const SUMMARY_MAX_LINES = 5;
 export const SUMMARY_LINE_CHARS = 300;
 export const KEEP_FILES_MS = 3 * 24 * 60 * 60 * 1000;
 export const TELEMETRY_STREAM = 'bash-tail.jsonl';
-// Largest command text the hooks produce by rewriting (option max_wrapped_command_chars; 0 = no cap). See docs/adr/0004.
-export const WRAP_MAX_CHARS_DEFAULT = 30000;
+// Largest command text the hooks send after every rewrite has run (option max_wrapped_command_chars; 0 = no cap). See docs/adr/0004.
+// Why 26000: measured 2026-12-10 on Windows with Git Bash, Claude Code 2.1.336 and desktop 2.1.341 (same result on both): a
+// command that bash received at 27,793 characters ran (Win32 command line 31,904 on 2.1.336, 31,913 on 2.1.341; the Windows
+// limit is 32,767), and one of about 28,793 was refused before it ran ("too long to hand to the shell on Windows in one piece").
+// The overhead between the length bash receives and the Win32 line is about 4.1K for plain ASCII and grows with longer install
+// or snapshot paths and with quote escaping, so the real limit is about 28.6K. 26000 leaves about 2.6K of margin on top of that.
+export const WRAP_MAX_CHARS_DEFAULT = 26000;
 // Matches the usual "how did it go" lines of test runners and package managers.
 export const SUMMARY_PATTERN = 'FAIL|[Ff]ailed|[Ff]ailing|[Pp]assed|[Pp]assing|Tests:|Test Suites:|ERR!|SUMMARY|[Ss]ummary';
 

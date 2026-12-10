@@ -183,6 +183,9 @@ let input = null;
 let gateCommand = null; // the command after step 1, when the gate rewrote it
 let origCommand = null; // the caller's command, when step 0 rewrote it (steps 1 and 2 then see the rewritten text)
 let bgRewrite = false; // step 0a made the call a background command (the worker one-wait rewrite)
+let callerCommand = null; // the command exactly as the caller wrote it (the fallback of the final size guard)
+let hookPayload = {};
+let finalCap = 0; // option max_wrapped_command_chars, applied to the final command in finish()
 let gateText = null; // additionalContext from step 1 (hint mode, rewrite note)
 let busyNote = null; // the busy-loop note (step 0a-busy): step 1 sets gateText afresh, and this note must survive it
 
@@ -190,7 +193,15 @@ let busyNote = null; // the busy-loop note (step 0a-busy): step 1 sets gateText 
 // rewrite and note if there were any, otherwise nothing at all.
 function finish(command, extra = {}) {
   const out = { hookEventName: 'PreToolUse' };
-  const cmd = command ?? gateCommand ?? (origCommand ? input.command : null);
+  let cmd = command ?? gateCommand ?? (origCommand ? input.command : null);
+  // Final size guard: the cap applies to what is actually sent, after every rewriter has run, so chained rewrites cannot
+  // stack past it. Over the cap the call runs as the caller wrote it, as for a command already over the cap.
+  if (cmd && finalCap && cmd.length > finalCap && callerCommand !== null && cmd !== callerCommand) {
+    row(hookPayload, { event: 'skipped', reason: 'size-cap', step: 'final', wrapped_chars: cmd.length });
+    cmd = callerCommand;
+    input = { ...input, command: callerCommand };
+    origCommand = null;
+  }
   if (cmd && input && cmd !== (origCommand ?? input.command)) out.updatedInput = { ...input, command: cmd };
   if (bgRewrite) out.updatedInput = { ...input, command: cmd ?? input.command, run_in_background: true };
   if (gateText) out.additionalContext = gateText;
@@ -213,6 +224,8 @@ if (IS_MAIN) try {
   // Bash commands). 0 = no cap. Option max_wrapped_command_chars.
   const capNum = Number(opt('max_wrapped_command_chars', WRAP_MAX_CHARS_DEFAULT));
   const capChars = Number.isFinite(capNum) && capNum > 0 ? capNum : 0;
+  finalCap = capChars;
+  callerCommand = input.command; hookPayload = p;
   let sizeCapped = 0; // the wrapped length when the gate's rewrite was refused for size
 
   // ---- step 0: worktree remove over junctions (scripts/worktree-remove-safe.mjs) ---------
