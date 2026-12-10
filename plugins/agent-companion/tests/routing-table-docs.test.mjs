@@ -24,7 +24,7 @@ test('the generated table includes the effort ladder and reference-model section
   });
   assert.match(out, /## Effort ladder \(cheapest to dearest\)/);
   assert.match(out, /agent-companion:ac-opus-xhigh/);
-  assert.match(out, /## Reference models \(older pinned ids — not routable\)/);
+  assert.match(out, /## Reference models \(older pinned ids, not routable\)/);
   assert.match(out, /opus-4-6/);
 });
 

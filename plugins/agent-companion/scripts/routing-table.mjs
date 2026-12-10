@@ -109,8 +109,8 @@ function taskTypeBlock() {
   B.push('|---|---|---|---|');
   const premiumOf = (alias) => !!(cfg.tiers?.[alias]?.premium);
   for (const [name, t] of Object.entries(cfg.taskTypes || {})) {
-    let route = '—';
-    let premium = '—';
+    let route = 'n/a';
+    let premium = 'n/a';
     if (typeof t.weight === 'number') {
       const tr = typeRoute(name);
       route = tr.won
@@ -593,9 +593,9 @@ if (has('--json')) {
 const L = [];
 L.push(`# Model routing table`);
 L.push(``);
-L.push(`_Generated from \`config/model-tiers.json\` v${cfg.version} (updated ${cfg.updated}) by \`scripts/routing-table.mjs\`. Do not edit by hand — change the config and regenerate._`);
+L.push(`_Generated from \`config/model-tiers.json\` v${cfg.version} (updated ${cfg.updated}) by \`scripts/routing-table.mjs\`. Do not edit by hand: change the config and regenerate._`);
 L.push(``);
-L.push(`For WHY the table is shaped this way — lowest-sufficient tier, effort as a separate lever, reviewer parity, self-review, the consequence floors, trials and per-user profiles, cost basis, and haiku-as-validator — see [\`docs/ROUTING-RATIONALE.md\`](./ROUTING-RATIONALE.md), a hand-written companion doc (this file is generated and cannot carry hand-written prose).`);
+L.push(`For WHY the table is shaped this way (lowest-sufficient tier, effort as a separate lever, reviewer parity, self-review, the consequence floors, trials and per-user profiles, cost basis, and haiku-as-validator), see [\`docs/ROUTING-RATIONALE.md\`](./ROUTING-RATIONALE.md), a hand-written companion doc (this file is generated and cannot carry hand-written prose).`);
 L.push(``);
 
 L.push(`## Tiers`);
@@ -607,7 +607,7 @@ for (const [alias, t] of tiers) {
   L.push(`| \`${alias}\` | ${t.rank} | ${t.premium ? 'yes' : 'no'} | ${t.available === false ? '**no**' : 'yes'} | ${eff} | ${t.note || ''} |`);
 }
 L.push(``);
-if (cfg.unknownIsPremium !== false) L.push(`An unrecognised model is treated as **premium** and flagged — it fails toward the expensive assumption until the table has an entry.`);
+if (cfg.unknownIsPremium !== false) L.push(`An unrecognised model is treated as **premium** and flagged: it fails toward the expensive assumption until the table has an entry.`);
 L.push(``);
 
 L.push(`## Effort levels`);
@@ -620,7 +620,7 @@ L.push(``);
 if (Array.isArray(cfg.ladder) && cfg.ladder.length) {
   L.push(`## Effort ladder (cheapest to dearest)`);
   L.push(``);
-  L.push(`The same routing grid's (model, effort) pairs, ordered, each mapped to a spawnable generic worker definition under \`agents/\` — namespaced \`agent-companion:<agent>\` when spawned from outside this repo. Fable stays outside the ladder as a warranted exception, never a routine destination.`);
+  L.push(`The same routing grid's (model, effort) pairs, ordered, each mapped to a spawnable generic worker definition under \`agents/\`, namespaced \`agent-companion:<agent>\` when spawned from outside this repo. Fable stays outside the ladder as a warranted exception, never a routine destination.`);
   L.push(``);
   L.push(`| Rung | Model | Effort | Cache TTL | Spawn as |`);
   L.push(`|---|---|---|---|---|`);
@@ -646,13 +646,13 @@ if (Array.isArray(cfg.ladder) && cfg.ladder.length) {
   }
   const oneHourRungs = cfg.ladder.filter((r) => r.cacheTtl === '1h');
   if (oneHourRungs.length) {
-    L.push(`Rungs ${oneHourRungs.map((r) => `\`${r.agent}\``).join(', ')} carry \`experimental: { cacheTtl: "1h" }\` in their \`agents/ac-*.md\` frontmatter — generated from each rung's \`cacheTtl\` field above by this script (\`--sync-agent-descriptions\`), never hand-edited. The saving there does not come from being resumed: 30 days of real traffic showed close to zero message-level resumes on any ladder rung. It comes from slow tool waits (long \`Bash\` calls, test suites, builds) idling the cache past 5 minutes inside a single task — the all-cause measurement captures that, the resume-only measurement does not. \`ac-opus-low\` and every non-opus rung stay on the 5m default: resume doctrine is unchanged (continue a stopped worker only while its cache is warm — now up to an hour on these four rungs — and only for a short follow-on, about 10 calls or fewer; otherwise spawn a fresh ladder worker with a short handoff; see \`hooks/resume-guard.mjs\`).`);
+    L.push(`Rungs ${oneHourRungs.map((r) => `\`${r.agent}\``).join(', ')} carry \`experimental: { cacheTtl: "1h" }\` in their \`agents/ac-*.md\` frontmatter, generated from each rung's \`cacheTtl\` field above by this script (\`--sync-agent-descriptions\`), never hand-edited. The saving there does not come from being resumed: 30 days of real traffic showed close to zero message-level resumes on any ladder rung. It comes from slow tool waits (long \`Bash\` calls, test suites, builds) idling the cache past 5 minutes inside a single task: the all-cause measurement captures that, the resume-only measurement does not. \`ac-opus-low\` and every non-opus rung stay on the 5m default: resume doctrine is unchanged (continue a stopped worker only while its cache is warm, now up to an hour on these four rungs, and only for a short follow-on, about 10 calls or fewer; otherwise spawn a fresh ladder worker with a short handoff; see \`hooks/resume-guard.mjs\`).`);
     L.push(``);
   }
 }
 
 if (cfg.referenceModels && Object.keys(cfg.referenceModels).length) {
-  L.push(`## Reference models (older pinned ids — not routable)`);
+  L.push(`## Reference models (older pinned ids, not routable)`);
   L.push(``);
   L.push(`Non-routable entries for OLDER full/dated model ids, kept only so an agent definition pinned to one of these has its effort validated against what THAT version actually supports, not the current alias tier's (possibly wider) list.`);
   L.push(``);
@@ -704,10 +704,10 @@ if (cfg.consequence) {
   L.push(`| Level | Effort floor | Model floor | Triggers |`);
   L.push(`|---|---|---|---|`);
   for (const [c, s] of Object.entries(cfg.consequence)) {
-    L.push(`| \`${c}\` | ${s.effortFloor ? `\`${s.effortFloor}\`` : '—'} | ${s.modelFloor ? `\`${s.modelFloor}\`` : '—'} | ${(s.triggers || []).join(', ') || '—'} |`);
+    L.push(`| \`${c}\` | ${s.effortFloor ? `\`${s.effortFloor}\`` : 'n/a'} | ${s.modelFloor ? `\`${s.modelFloor}\`` : 'n/a'} | ${(s.triggers || []).join(', ') || 'n/a'} |`);
   }
   L.push(``);
-  L.push(`Example: a one-line production migration is \`mechanical\` by kind (effort down) but \`critical\` by consequence (floor up) — the floor wins.`);
+  L.push(`Example: a one-line production migration is \`mechanical\` by kind (effort down) but \`critical\` by consequence (floor up): the floor wins.`);
   L.push(``);
 }
 
@@ -720,11 +720,11 @@ if (cfg.reviewerParity) {
   L.push(`- Effort may fall below the writer's: **${p.effortMayNotDrop ? 'no' : 'yes'}**`);
   L.push(``);
   const critFloor = cfg.consequence?.critical || {};
-  L.push(`That parity match is then floored, same as any other route (operator-decided 2026-09-24, see resolveRoute() in hooks/lib/context.mjs): a **critical** review is never sized below \`${critFloor.modelFloor}\`/\`${critFloor.effortFloor}\` (F1), never routed to fable — capped to the best available tier that is not one, which still demands its own WARRANT (F2) — and refused outright for a writer model outside the tier table, or unavailable with no staged replacement (F4). A per-user routing profile row for a parity type may only raise the resulting minimum effort further; it can never name a model.`);
+  L.push(`That parity match is then floored, same as any other route (operator-decided 2026-09-24, see resolveRoute() in hooks/lib/context.mjs): a **critical** review is never sized below \`${critFloor.modelFloor}\`/\`${critFloor.effortFloor}\` (F1), never routed to fable, capped to the best available tier that is not one, which still demands its own WARRANT (F2), and refused outright for a writer model outside the tier table, or unavailable with no staged replacement (F4). A per-user routing profile row for a parity type may only raise the resulting minimum effort further; it can never name a model.`);
   L.push(``);
   L.push(`**One operator exception (0.31.7), empty as shipped:** \`reviewerEffortCap\` in the per-user \`model-tiers.json\` lets an operator size a NON-critical review on one model below its writer's effort (for example opus non-critical reviews at \`high\` against an \`xhigh\` writer), optionally scheduled with \`activeFrom\` and with named writer task types (\`exceptWriterTypes\`) that keep full parity. A **critical** review ignores it and stays at the F1 floor. It only lowers, never raises a lower writer's effort. Its mirror, \`reviewerEffortFloor\` (0.31.10), sizes a NON-critical review on one model at LEAST at a given effort (for example sonnet reviews always at \`xhigh\`, whatever the writer's effort); a floor only raises, takes the same \`activeFrom\` and \`exceptWriterTypes\`, and is applied after the cap. The recommender, the spawn guard and the self-review text a spawn appends to a writer's brief (the reviewer rung) all read both.`);
   L.push(``);
-  L.push(`**At spawn time** a review brief names its writer on a line of its own, next to \`TYPE:\` — \`WRITER: <model>/<effort>\` (\`opus xhigh\` and \`opus at xhigh\` read the same) or \`WRITER: <agent-name>\` (a ladder rung or project agent, read from its definition). Example: \`TYPE: code-review\` + \`WRITER: opus/xhigh\` is sized to \`opus/xhigh\`, so spawn \`ac-opus-xhigh\`. The spawn guard then judges the reviewer against that parity route (the writer's pair after the floors above) in notes only: below it, above it, or on an inherited effort it cannot verify. A reviewer on the parity route's model needs no WARRANT and is not counted by the premium cap. With no WRITER line the guard cannot size a review at all, and says so; a WRITER line with no effort, or an effort it cannot read, is checked on the model alone, and the note says so.`);
+  L.push(`**At spawn time** a review brief names its writer on a line of its own, next to \`TYPE:\`, \`WRITER: <model>/<effort>\` (\`opus xhigh\` and \`opus at xhigh\` read the same) or \`WRITER: <agent-name>\` (a ladder rung or project agent, read from its definition). Example: \`TYPE: code-review\` + \`WRITER: opus/xhigh\` is sized to \`opus/xhigh\`, so spawn \`ac-opus-xhigh\`. The spawn guard then judges the reviewer against that parity route (the writer's pair after the floors above) in notes only: below it, above it, or on an inherited effort it cannot verify. A reviewer on the parity route's model needs no WARRANT and is not counted by the premium cap. With no WRITER line the guard cannot size a review at all, and says so; a WRITER line with no effort, or an effort it cannot read, is checked on the model alone, and the note says so.`);
   L.push(``);
   if (p.liveEvidence) {
     L.push(`**Live evidence:** ${p.liveEvidence}`);
@@ -758,12 +758,12 @@ if (selfReview.types.length) {
 if (cfg.taskTypes) {
   L.push(`## Task types → routing (the task model list)`);
   L.push(``);
-  L.push(`Each named task type is a preset over (weight, kind, consequence) and resolves through the same grid. \`parity\` weight = sized to the writer being reviewed (see Reviewer parity); \`inherit\` consequence = take the change's consequence. **\`--type\` is the preferred input over raw \`--weight\`/\`--kind\`** — a named type is the only place a measured routing-trial override (below) attaches; resolving by weight/kind alone always uses the plain grid.`);
+  L.push(`Each named task type is a preset over (weight, kind, consequence) and resolves through the same grid. \`parity\` weight = sized to the writer being reviewed (see Reviewer parity); \`inherit\` consequence = take the change's consequence. **\`--type\` is the preferred input over raw \`--weight\`/\`--kind\`**: a named type is the only place a measured routing-trial override (below) attaches; resolving by weight/kind alone always uses the plain grid.`);
   L.push(``);
   L.push(`| Task type | Weight | Kind | Consequence | Resolves to | What it is |`);
   L.push(`|---|---|---|---|---|---|`);
   for (const [name, t] of Object.entries(cfg.taskTypes)) {
-    let resolved = '—';
+    let resolved = 'n/a';
     if (typeof t.weight === 'number') {
       const tr = typeRoute(name);
       if (tr.won) {
@@ -797,7 +797,7 @@ if (cfg.taskTypes) {
   }
   L.push(`<details><summary>Provenance per task type</summary>`);
   L.push(``);
-  for (const [name, t] of Object.entries(cfg.taskTypes)) L.push(`- **\`${name}\`** — ${t.provenance || 'none recorded'}`);
+  for (const [name, t] of Object.entries(cfg.taskTypes)) L.push(`- **\`${name}\`**: ${t.provenance || 'none recorded'}`);
   L.push(``);
   L.push(`</details>`);
   L.push(``);
@@ -808,18 +808,18 @@ if (cfg.taskTypes) {
   if (overridden.length) {
     L.push(`### Routing trial (benchmark overrides, not the plain grid)`);
     L.push(``);
-    L.push(`These task types resolve to a benchmark-backed (model, effort) pair that supersedes their own weight/kind/consequence grid resolution for the trial window below. The override applies only when the type is used as-is — passing an explicit \`--weight\`/\`--kind\`/\`--consequence\` that departs from the type's preset falls back to the plain grid (one equal to the preset restates the type and keeps the trial). Every OTHER task type in the list above is **UNBENCHMARKED** by this trial and keeps its grid-resolved routing unchanged.`);
+    L.push(`These task types resolve to a benchmark-backed (model, effort) pair that supersedes their own weight/kind/consequence grid resolution for the trial window below. The override applies only when the type is used as-is: passing an explicit \`--weight\`/\`--kind\`/\`--consequence\` that departs from the type's preset falls back to the plain grid (one equal to the preset restates the type and keeps the trial). Every OTHER task type in the list above is **UNBENCHMARKED** by this trial and keeps its grid-resolved routing unchanged.`);
     L.push(``);
     L.push(`| Task type | Trial | Grid would say | Since | Review by | Evidence |`);
     L.push(`|---|---|---|---|---|---|`);
     for (const [name, , ov] of overridden) {
       const gridLabel = typeRoute(name).grid;
       const trialLabel = `${ov.model}${ov.effort ? '/' + ov.effort : ''}` + (ov.overridesKindDelta ? ' _(overrides kind delta)_' : '');
-      const evid = ov.evidence ? `${ov.evidence.source || ''}${ov.evidence.date ? ' (' + ov.evidence.date + ')' : ''}` : '—';
-      L.push(`| \`${name}\` | \`${trialLabel}\` | \`${gridLabel}\` | ${ov.trialSince || '—'} | ${ov.reviewBy || '—'} | ${evid} |`);
+      const evid = ov.evidence ? `${ov.evidence.source || ''}${ov.evidence.date ? ' (' + ov.evidence.date + ')' : ''}` : 'n/a';
+      L.push(`| \`${name}\` | \`${trialLabel}\` | \`${gridLabel}\` | ${ov.trialSince || 'n/a'} | ${ov.reviewBy || 'n/a'} | ${evid} |`);
     }
     L.push(``);
-    for (const [name, , ov] of overridden) L.push(`- **\`${name}\`** — ${ov.reason}`);
+    for (const [name, , ov] of overridden) L.push(`- **\`${name}\`**: ${ov.reason}`);
     L.push(``);
   }
 }
@@ -860,10 +860,10 @@ if (Array.isArray(fableNotes) && fableNotes.length) {
 if (cfg.calibration) {
   L.push(`## Open calibration questions`);
   L.push(``);
-  L.push(`Real findings not settled enough to encode as rules. Each names the measurement that would settle it — telemetry answers these, not opinion.`);
+  L.push(`Real findings not settled enough to encode as rules. Each names the measurement that would settle it: telemetry answers these, not opinion.`);
   L.push(``);
   for (const [id, q] of Object.entries(cfg.calibration)) {
-    L.push(`### \`${id}\` — ${q.status || 'open'}`);
+    L.push(`### \`${id}\`: ${q.status || 'open'}`);
     L.push(``);
     L.push(`**Question:** ${q.question}`);
     L.push(``);
@@ -878,12 +878,12 @@ for (const [alias, t] of tiers) {
   if (t.retiresAfter) {
     L.push(`> ⚠ \`${alias}\` retires no sooner than **${t.retiresAfter}**. ${t.retirementNote || ''}`);
     if (t.replacement && t.replacement.model) {
-      L.push('> Staged replacement: **' + t.replacement.model + (t.replacement.effort ? '/' + t.replacement.effort : '') + '** — routing rows on `' + alias + '` switch to it only once the operator sets `tiers.' + alias + '.retired` to `true` (after confirming the alias no longer resolves); the date drives warnings only. ' + (t.replacement.note || ''));
+      L.push('> Staged replacement: **' + t.replacement.model + (t.replacement.effort ? '/' + t.replacement.effort : '') + '**: routing rows on `' + alias + '` switch to it only once the operator sets `tiers.' + alias + '.retired` to `true` (after confirming the alias no longer resolves); the date drives warnings only. ' + (t.replacement.note || ''));
     }
     L.push(``);
   }
 }
 
-const md = L.join('\n') + '\n';
+const md = L.join('\n').replace(/\n+$/, '') + '\n';
 const out = val('--out');
 if (out) { writeFileSync(out, md); console.log(`wrote ${out}`); } else { process.stdout.write(md); }
