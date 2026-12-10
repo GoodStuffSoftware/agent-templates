@@ -119,8 +119,8 @@ export function longRuns({ since = '24h', now = Date.now(), file } = {}) {
     const mins = r.minutes != null ? `${Math.max(0, Math.round(r.minutes))} min` : '? min';
     const sm = r.summary ? `\n    why: ${r.summary.name || 'unnamed'}, TYPE ${r.summary.type || '?'}, rung ${r.summary.rung ?? '?'}, ${r.summary.steps} steps in ${r.summary.minutes != null ? Math.max(0, Math.round(r.summary.minutes)) : '?'} min; tools: ${toolsText(r.summary.toolCounts) || 'none'}; ${r.summary.failedCommands ?? '?'} failed commands; brief ${r.summary.briefChars ?? '?'} chars` : '';
     // An api-review row is a slow review (turns, past the soft time limit), not a step-mark crossing: label it as its own source.
-    const own = isReviewRow(r) ? ` (slow review, ${r.steps} turns)` : '';
-    return `- ${r.type || 'agent'}, ${r.model || 'model ?'}, ${r.steps} steps${own}${f}, ${mins}, ${r.compactions ?? '?'} compactions: ${short(r.description, 80) || '(no description)'}${sm}`;
+    const count = isReviewRow(r) ? `${r.steps} turns (slow review)` : `${r.steps} steps`;
+    return `- ${r.type || 'agent'}, ${r.model || 'model ?'}, ${count}${f}, ${mins}, ${r.compactions ?? '?'} compactions: ${short(r.description, 80) || '(no description)'}${sm}`;
   });
   const slow = runs.filter(isReviewRow).length;
   const marks = runs.length - slow;

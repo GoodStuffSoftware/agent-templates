@@ -206,6 +206,7 @@ function validateTrigger(t, where, decision, rollout, errors, premiseIds, usage)
         for (const [k, v] of Object.entries(t.where)) {
           const want = WHERE_PREDICATES[k];
           if (want === 'string' && typeof v !== 'string') err(`where.${k} must be a string`);
+          else if (k === 'atOrAfter' && !Number.isFinite(Date.parse(v))) err('where.atOrAfter must be a date or ISO time Date.parse can read (for example 2026-12-01T00:00:00Z)');
           else if (want === 'boolean' && typeof v !== 'boolean') err(`where.${k} must be true or false`);
           else if (want === 'stringArray' && !(Array.isArray(v) && v.every((x) => typeof x === 'string'))) err(`where.${k} must be a list of strings`);
           else if (!want && !['string', 'number', 'boolean'].includes(typeof v)) err(`where.${k} must be a string, number or boolean`);

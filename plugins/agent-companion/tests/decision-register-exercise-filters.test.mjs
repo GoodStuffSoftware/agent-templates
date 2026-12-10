@@ -77,4 +77,11 @@ test('expectNotIn must be an object of string lists', () => {
   });
   assert.equal(validateRegister(reg({ expectNotIn: { effective_effort: ['xhigh'] } })).errors.some((e) => /expectNotIn/.test(e)), false);
   assert.equal(validateRegister(reg({ expectNotIn: { effective_effort: 'xhigh' } })).errors.some((e) => /expectNotIn/.test(e)), true);
+  // where.atOrAfter must be a date Date.parse can read: an unreadable one never matches a row and ends in a false "unexercised" flag.
+  const atErrors = (v) => validateRegister(reg({ where: { atOrAfter: v } })).errors.filter((e) => /atOrAfter/.test(e));
+  assert.equal(atErrors('2026-12-01T00:00:00Z').length, 0);
+  assert.equal(atErrors('2026-12-01').length, 0);
+  assert.equal(atErrors('soon').length, 1);
+  assert.equal(atErrors('').length, 1);
+  assert.equal(atErrors(20261201).length, 1);
 });

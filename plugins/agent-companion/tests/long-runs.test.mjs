@@ -104,7 +104,8 @@ test('api-review rows are labelled as slow reviews, never as past 150 steps (reg
   const only = longRuns({ file, now: NOW });
   assert.match(only.line, /^Long runs \(24h\): 2 api-review past the slow-review soft limit/);
   assert.doesNotMatch(only.line.split('\n')[0], /150/);
-  assert.match(only.line, /43 steps \(slow review, 43 turns\)/);
+  assert.match(only.line, /43 turns \(slow review\)/);
+  assert.doesNotMatch(only.line, /43 steps/);
   writeFileSync(file, jl([rev({}), row({ agentId: 'a9', steps: 150 })]));
   const mixed = longRuns({ file, now: NOW }).line.split('\n')[0];
   assert.match(mixed, /1 past the long-run mark \(150 steps.*; 1 api-review past the slow-review soft limit/);

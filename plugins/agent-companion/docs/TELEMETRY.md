@@ -541,7 +541,7 @@ most about 16 MB is kept. Read with `node scripts/hook-timing.mjs`.
 | `cpu_ms` | number | the process's own CPU time, user plus system, from `process.cpuUsage()`; Node's startup is in it |
 | `wall_ms` | number | process start to exit (`performance.now()` since Node's time origin); the OS creating the process is not in it |
 | `t0`, `t1` | number | start and exit as epoch milliseconds; the report reads them to tell parallel from sequential |
-| `hook_version` | string \| null | the plugin version of the copy that wrote the row (its own `plugin.json`, read once per process), on every row including the dispatcher's. Split a window by release with it instead of by install time. Rows written before 0.36.10 have no key at all |
+| `hook_version` | string \| null | the plugin version of the copy that wrote the row (its own `plugin.json`, read once per module instance: a dispatcher worker thread reads it once more), on every row including the dispatcher's. Split a window by release with it instead of by install time. Rows written before 0.36.10 have no key at all |
 
 The row is written after both clocks are read, so the write is not in the figures.
 
