@@ -5,7 +5,9 @@
 //   - structure: the first call does no readdir and touches no seeded file, and its fs calls do not grow with the number of state files
 //     (counted by an fs preload; nothing here is timed)
 //   - the gate costs one stat; the child sweeps every directory, step-budget included, and creates nothing
-//   - verdicts: expired files left on disk change no allow, deny or notice (the reads ignore them)
+//   - verdicts: expired files left on disk change no allow, deny or notice (the reads ignore them); a live agent's verdicts are pinned
+//     to what 0.36.11 printed for the same call sequences (the one deliberate change: a worker resumed after 7 days starts from zero)
+//   - the read rule on the allowance meter and the transcript lookup; an unwritable state directory starts no child
 
 import './isolate.mjs';
 import test from 'node:test';
@@ -13,11 +15,12 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, existsSync, utimesSync, readdirSync } from 'node:fs';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { makeFixture, childEnv, PLUGIN_ROOT } from './helpers.mjs';
-import { schedulePruneContextState } from '../hooks/lib/subagent-context.mjs';
+import { schedulePruneContextState, pruneContextState } from '../hooks/lib/subagent-context.mjs';
+import { allowanceWatch, findAgentTranscript } from '../hooks/lib/plan-allowance.mjs';
 import { dropIfExpired, freshSize, freshExists, readFreshText, sweepDir, STATE_TTL_MS } from '../hooks/lib/state-ttl.mjs';
 import { pruneStepState, countCall as stepCount } from '../hooks/lib/step-budget.mjs';
 import { stepsSoFar } from '../hooks/lib/long-run.mjs';
@@ -248,6 +251,10 @@ test('an expired counter starts again at 1 (the step budget and the long-run mar
 });
 
 // ---- verdicts: expired files on disk change nothing ----------------------------------------------------------------------------
+// These compare a clean run with a run on polluted state, both on the NEW code. They are not a regression guard against 0.36.11: the three
+// that name an expired file of the agent's OWN id document the one deliberate change (a worker resumed after 7 days starts from zero;
+// 0.36.11 counted on until some other agent's first call swept the file). "Many expired files ... change nothing" (other agents' files)
+// is true on both. The tests that pin 0.36.11's output for a live agent are at the end of this file.
 
 // Run one first call twice, in two fresh fixtures: on a clean state directory, and on one that also holds expired files (many, in every
 // swept directory, plus whatever `pollute(fx)` leaves for this very agent). Returns both runs, masked.
@@ -309,4 +316,141 @@ test('the hook asks for the sweep on every subagent call and never runs one itse
   const child = readFileSync(join(PLUGIN_ROOT, 'hooks', 'lib', 'subagent-context-prune-run.mjs'), 'utf8');
   for (const fn of ['pruneContextFiles', 'pruneLongRunState', 'pruneAllowanceState', 'pruneStepState']) assert.match(child, new RegExp(fn));
 });
+
+// ---- the read rule reaches the allowance meter and the transcript lookup ----------------------------------------------------------------
+
+test('meterAgent (allowanceWatch) and findAgentTranscript read an expired allowance record as absent', () => {
+  const fx = makeFixture();
+  try {
+    const dir = sdir(fx, 'allowance');
+    mkdirSync(dir, { recursive: true });
+    const lead = layout(fx);
+    const transcript = join(dirname(lead), SID, 'subagents', `agent-${AGENT}.jsonl`);
+    // a transcript far past 100% of a 1% allowance, so a live record would speak at once
+    writeFileSync(transcript, user(BRIEF) + Array.from({ length: 20 }, (_, i) => turn(`big${i}`).replace('"cache_read_input_tokens":10000', '"cache_read_input_tokens":10000000')).join(''));
+    const rec = join(dir, `${AGENT}.json`);
+    const record = { agent_id: AGENT, pct: 1, transcript, at: new Date().toISOString() };
+    writeFileSync(rec, JSON.stringify(record));
+    const claude = fx.dir; // the scan looks under <claude dir>/projects, which is where layout() builds them
+
+    // an expired record: the lookup falls back to the scan (no record), and the meter says nothing and writes nothing
+    assert.deepEqual(findAgentTranscript(AGENT, claude), { transcript, record });
+    expireFile(rec);
+    assert.deepEqual(findAgentTranscript(AGENT, claude), { transcript, record: null }, 'found by the scan, not by the record');
+    assert.equal(allowanceWatch({ agent_id: AGENT, session_id: SID }, { noticePct: 80 }), null);
+    assert.ok(!existsSync(join(dir, `${AGENT}.meter.json`)), 'no meter file was written from an expired record');
+
+    // a fresh record: the meter speaks. An expired meter file next to it is not trusted (80 and 100 are marked fired in it).
+    writeFileSync(rec, JSON.stringify(record));
+    const meter = join(dir, `${AGENT}.meter.json`);
+    writeFileSync(meter, JSON.stringify({ v: 1, own: { off: 0, units: 0, open: null }, kids: {}, skip: [], dirMtime: 0, fired: [80, 100], at: Date.now() }));
+    expireFile(meter);
+    assert.match(String(allowanceWatch({ agent_id: AGENT, session_id: SID }, { noticePct: 80 })), /allowance/, 'the expired meter is ignored, so the notice still comes');
+  } finally { fx.cleanup(); }
+});
+
+test('findAgentTranscript with a fresh record is unchanged: the record wins over the scan', () => {
+  const fx = makeFixture();
+  try {
+    const dir = sdir(fx, 'allowance');
+    mkdirSync(dir, { recursive: true });
+    layout(fx);
+    const other = join(fx.dir, 'elsewhere.jsonl');
+    writeFileSync(other, '');
+    writeFileSync(join(dir, `${AGENT}.json`), JSON.stringify({ agent_id: AGENT, pct: 5, transcript: other, at: new Date().toISOString() }));
+    assert.equal(findAgentTranscript(AGENT, fx.dir).transcript, other);
+  } finally { fx.cleanup(); }
+});
+
+// ---- an unwritable state directory never starts a child --------------------------------------------------------------------------------
+
+test('the prune gate claims nothing when the stamp cannot be written: no child starts, on any number of calls', () => {
+  const fx = makeFixture();
+  try {
+    const blocker = join(fx.dir, 'not-a-directory');
+    writeFileSync(blocker, 'a file where the state directory should be');
+    process.env.AGENT_COMPANION_STATE_DIR = join(blocker, 'agent-companion'); // fx.cleanup() puts the fixture's value back
+    let spawned = 0;
+    const spawnFn = () => { spawned++; throw new Error('must not start'); };
+    for (let i = 0; i < 5; i++) assert.equal(schedulePruneContextState(Date.now(), { spawnFn }), false);
+    assert.equal(pruneContextState(), false);
+    assert.equal(spawned, 0);
+  } finally { fx.cleanup(); }
+});
+
+test('the prune gate still claims once when the stamp can be written, then stays closed', () => {
+  const fx = makeFixture();
+  try {
+    let spawned = 0;
+    const spawnFn = () => { spawned++; return { on() {}, unref() {} }; };
+    assert.equal(schedulePruneContextState(Date.now(), { spawnFn }), true);
+    assert.equal(schedulePruneContextState(Date.now(), { spawnFn }), false);
+    assert.equal(spawned, 1);
+    assert.ok(existsSync(stampPath(fx)));
+  } finally { fx.cleanup(); }
+});
+
+// ---- verdicts of a live agent: what 0.36.11 printed, pinned -------------------------------------------------------------------------------
+// The "expired" tests above document the one deliberate change (a worker resumed after 7 days starts from zero). These run agents whose
+// state is fresh through a fixed call sequence and pin status and stdout as 0.36.11 printed them for the same sequence: the expected
+// values were recorded from the v0.36.11 hooks, and this same test passes on that tree.
+
+// `calls` PreToolUse calls of one agent: [status, stdout] per call, the fixture path masked. `seed` pre-writes fresh state files.
+function sequence({ env = {}, brief = BRIEF, calls, seed = {} }) {
+  const fx = makeFixture();
+  try {
+    const lead = layout(fx, brief);
+    freshStamp(fx); // the sweep child is not under test and must not run
+    for (const [dirName, files] of Object.entries(seed)) {
+      mkdirSync(sdir(fx, dirName), { recursive: true });
+      for (const [name, text] of Object.entries(files)) writeFileSync(join(sdir(fx, dirName), name.replace('AGENT', AGENT)), text);
+    }
+    const out = [];
+    for (let i = 0; i < calls; i++) {
+      const res = spawnSync(process.execPath, [hookScript], {
+        windowsHide: true, input: JSON.stringify(pre(lead)), encoding: 'utf8', cwd: fx.dir, timeout: 30000, env: childEnv({ ...OFF_CTX, ...env }),
+      });
+      out.push([res.status, mask(fx, res.stdout).split(PLUGIN_ROOT.replace(/\\/g, '/')).join('<PLUGIN>')]);
+    }
+    return out;
+  } finally { fx.cleanup(); }
+}
+
+const SEQUENCES = {
+  allowance: () => sequence({ calls: 4 }),
+  stepDeny: () => sequence({ env: { CLAUDE_PLUGIN_OPTION_STEP_BUDGET_DENY: 'true' }, brief: 'TYPE: bounded-feature\nBUDGET: 10\nbuild it', calls: 13 }),
+  plain: () => sequence({ env: { CLAUDE_PLUGIN_OPTION_STEP_BUDGET: 'false' }, brief: 'TYPE: bounded-feature\nbuild it', calls: 3 }),
+  marker: () => sequence({ env: { CLAUDE_PLUGIN_OPTION_STEP_BUDGET: 'false' }, brief: 'TYPE: bounded-feature\nbuild it', calls: 4, seed: { 'long-runs': { 'AGENT.cnt': '.'.repeat(148) } } }),
+};
+
+const hookJson = (o) => JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...o } });
+const STEP_DENY = hookJson({ permissionDecision: 'deny', permissionDecisionReason: 'Step budget reached: write your report now and stop.' });
+// calls: how many calls ran; says: the call index (from 0) -> exactly what stdout held. Every other call printed nothing; every call exited 0.
+const PINNED_0_36_11 = {
+  allowance: {
+    calls: 4,
+    says: { 0: hookJson({ additionalContext: 'Allowance: 3% of the weekly limit (85.8 units), about 270 million tokens at sonnet/high\'s usual mix. Plan your work to fit. You get a notice at 80% and 100%; nothing stops you. Spend: node "<PLUGIN>/scripts/allowance.mjs" worker-sweep-test-1' }) },
+  },
+  stepDeny: {
+    calls: 13,
+    says: {
+      7: hookJson({ additionalContext: '[agent-companion] 8 of 10 steps used: finish, write your detail file, report what is left.' }),
+      10: STEP_DENY, 11: STEP_DENY, 12: STEP_DENY,
+    },
+  },
+  plain: { calls: 3, says: {} },
+  marker: {
+    calls: 4,
+    says: { 1: hookJson({ additionalContext: '[agent-companion] Step 150: this is a progress marker, not a cap, and nothing will interrupt your run. Carry on as you were; the only ask is that you keep your detail file current.' }) },
+  },
+};
+
+for (const [name, pinned] of Object.entries(PINNED_0_36_11)) {
+  test(`verdicts of a live agent are the 0.36.11 ones: ${name}`, () => {
+    const got = SEQUENCES[name]();
+    assert.equal(got.length, pinned.calls);
+    assert.deepEqual(got.map(([status]) => status), Array(pinned.calls).fill(0));
+    assert.deepEqual(got.map(([, out]) => out), Array.from({ length: pinned.calls }, (_, i) => pinned.says[i] ?? ''));
+  });
+}
 

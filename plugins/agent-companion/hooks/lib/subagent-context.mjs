@@ -200,10 +200,12 @@ export function readEvents(agentId) {
 const statePath = (...parts) => join(stateRootPath(), 'state', ...parts);
 const pruneGate = () => statePath('subagent-context-prune.stamp');
 // The throttle: true when this caller owns the prune now, and the stamp is written (before any file is touched).
+// A stamp that cannot be written (read-only or full state directory) means nothing is claimed: with no stamp the gate would never close,
+// and the hook would start a child on every subagent call. There is nothing to sweep in a directory nothing can be written to.
 function claimPrune(now) {
   const gate = pruneGate();
   try { if (now - statSync(gate).mtimeMs < PRUNE_EVERY_MS) return false; } catch { /* first run */ }
-  try { mkdirSync(stateDir(), { recursive: true }); writeFileSync(gate, String(now)); } catch { /* best effort */ }
+  try { mkdirSync(stateDir(), { recursive: true }); writeFileSync(gate, String(now)); } catch { return false; }
   return true;
 }
 // The sweep itself, no throttle: every claim and event file past the TTL.
