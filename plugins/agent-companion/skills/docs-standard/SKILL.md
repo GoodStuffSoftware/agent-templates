@@ -14,7 +14,7 @@ A check enforces what it can; a reviewer reads for the rest. Examples are from t
 - **1. Lead with what the reader needs.** The first sentence gives the outcome or action; history and reasons come after, if at all.
   - Don't: `**Revision:** 2 - wave 2 added ... **corrected ... which was wrong.**`
   - Do: `**Revision:** 2. Corrects revision 1's recommendation.`
-- **2. Read as the owner wrote it.** The check flags em dashes: use a comma, colon, full stop or parentheses. A changelog heading format fixed by the repo's own changelog check is exempt. The reviewer reads for the rest: stock phrases ("It's worth noting", "In summary"), "it's not just X, it's Y", "delve", lists of three for rhythm, a bold label on every bullet, closing recaps, filler intensifiers.
+- **2. Read as the owner wrote it.** The check flags em dashes: use a comma, colon, full stop or parentheses. A changelog version heading that the repo's own changelog check or release script parses is exempt. The reviewer reads for the rest: stock phrases ("It's worth noting", "In summary"), "it's not just X, it's Y", "delve", lists of three for rhythm, a bold label on every bullet, closing recaps, filler intensifiers.
   - Don't: `Entries here are **not yet applied** - a maintainer folds each one into ...` (em dash)
   - Do: `Entries here are **not yet applied**: a maintainer folds each one into ...`
 - **3. Say it once; cut what the reader won't miss.** Lists are for steps or three or more parallel items.
@@ -70,7 +70,8 @@ A standing rule carries a rule to every project, so a repo never restates it.
 
 ## Checks
 
-Rules 2, 8 and relative links: from the repo root (Git Bash or CI), run
+Rules 2, 8, 14 and relative links: from the repo root (Git Bash or CI), run
 `npx --yes -p markdownlint-cli2@0.24.2 -p markdownlint-rule-relative-links@5.1.4 -p markdownlint-rule-search-replace@1.2.0 markdownlint-cli2`.
+Rule 14 is the `size-caps.cjs` rule in this folder; a repo sets its own caps in the config (see [markdownlint.jsonc](markdownlint.jsonc)).
 Rule 12 is checked by the repo's own changelog style check if it has one; otherwise a reviewer reads for it.
 To adopt it in a repo, see [adopting.md](adopting.md).

@@ -3,7 +3,7 @@ name: version
 description: Say which agent-companion version is running and whether every installed copy (CLI cache, desktop app copy, marketplace clone) is current. Use for "what version", "which agent-companion version", "is the plugin up to date", "is the desktop app on the new version", "why is the old routing still in effect", or "/ac version".
 ---
 
-# version — which copy is running, and are they all current
+# version: which copy is running, and are they all current
 
 Claude Code keeps more than one copy of this plugin:
 

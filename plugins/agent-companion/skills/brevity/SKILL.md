@@ -3,7 +3,7 @@ name: brevity
 description: Turn the agent reporting contract on or off, globally or per agent type. Use to make agents less verbose, or to exempt one agent.
 ---
 
-# brevity — the agent reporting contract
+# brevity: the agent reporting contract
 
 Subagents narrate. The caller wanted blockers and an outcome and received a
 journey, and the journey is billed. This feature appends a short reporting
@@ -24,7 +24,7 @@ Three layers, highest first:
 |---|---|---|
 | per-agent | `brevity on\|off --agent <type>` | everything |
 | runtime global | `brevity on\|off` | the plugin option |
-| plugin option | `brevity` in settings, or `/config` | — |
+| plugin option | `brevity` in settings, or `/config` | none |
 
 **The per-agent layer is bidirectional, and that is the point.** `--agent X on`
 turns the contract on for X while the global switch is off; `--agent X off`
@@ -45,7 +45,7 @@ node "$AC/scripts/brevity.mjs" show [--agent <type>]  # the exact text that woul
 node "$AC/scripts/brevity.mjs" --json               # the same status, machine-readable
 ```
 
-Changes take effect on the **next spawn** — the toggles are read at spawn time,
+Changes take effect on the **next spawn**: the toggles are read at spawn time,
 not cached at session start, so nothing needs restarting.
 
 When someone asks "is this actually on?", run `status` and read the winning
@@ -56,10 +56,10 @@ per-agent override is exactly the thing that makes that answer wrong.
 
 `show` prints it verbatim. Two shapes:
 
-- **contract on** — status line, blockers in full and never compressed, outcome
+- **contract on**: status line, blockers in full and never compressed, outcome
   as facts, no progress narration, long output to a file. It ends with the
   peer-brevity sentence.
-- **contract off** — only the peer-brevity sentence, because succinctness
+- **contract off**: only the peer-brevity sentence, because succinctness
   between agents was asked for unconditionally. `brevity_peer` in the plugin
   options is the separate switch for that clause; turning the contract off does
   not silence it.
@@ -68,14 +68,14 @@ per-agent override is exactly the thing that makes that answer wrong.
 
 Three tie-ins, so a failure of one is not a failure of the feature:
 
-1. **Spawn time** — `hooks/spawn-guard.mjs` appends the contract to the brief
+1. **Spawn time**: `hooks/spawn-guard.mjs` appends the contract to the brief
    the subagent receives. This is the primary path.
-2. **Subagent start** — `hooks/subagent-brevity.mjs` checks the prompt the
+2. **Subagent start**: `hooks/subagent-brevity.mjs` checks the prompt the
    subagent *actually got*. If the marker is there it stays silent; if the
    rewrite did not take, it injects the contract as context. It cannot
    double-inject, which matters: a brevity feature that paid its own tax twice
    would refute itself.
-3. **Subagent stop** — the report's length is recorded per agent type, so the
+3. **Subagent stop**: the report's length is recorded per agent type, so the
    claim "this made reports shorter" is checkable rather than believed.
 
 ## Who is actually verbose
@@ -85,19 +85,19 @@ node -e "const {readFileSync}=require('fs');const p=process.env.HOME+'/.claude/a
 ```
 
 Sort that by median and you have the list of agent types worth a per-agent
-override — or worth a better brief, which is usually the real fix.
+override, or worth a better brief, which is usually the real fix.
 
 ## The experimental gate
 
 `brevity_stop_gate` (off by default) blocks an over-long final report once and
 asks for it again in the contract shape. It is off because the block feeds the
-reason back to the *same* subagent, costing a full extra turn — it only pays
+reason back to the *same* subagent, costing a full extra turn: it only pays
 where reports are routinely enormous. It is hard-capped at one block per agent
 so it can never loop. Recommend it only after the telemetry above shows a
 genuine problem.
 
 ## Related
 
-- `/agent-companion:standing-rules` — the general "always do X if Y" mechanism.
+- `/agent-companion:standing-rules`: the general "always do X if Y" mechanism.
   The main session's own outcome-level reporting rule lives there, as
   `lead-brevity`, and is gated on this feature being globally on.
