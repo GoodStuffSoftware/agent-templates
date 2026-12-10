@@ -2,6 +2,12 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.12 — 2026-12-10
+
+- **A subagent's first tool call is fast again.** The first call of every subagent used to pay about 850 ms of CPU to sweep thousands of old state files, which showed up as the p95 of the subagent hook. No sweep runs on the hook path any more: one background process deletes state older than 7 days at most once an hour, and a fresh check costs a single file stat.
+- **Old step-budget state is now cleaned up.** Its files were never deleted for workers that are not step-counted, so they piled up. The same hourly sweep removes them.
+- **Expired state reads as absent.** A counter, stop marker or allowance record older than 7 days is ignored even before the sweep reaches it, so what a hook allows, denies or says does not depend on when the sweep last ran.
+
 ## 0.36.11 — 2026-12-10
 
 - **Long rewritten Bash commands no longer risk a refused call on Windows.** The size cap on commands the hooks rewrite drops from 30000 to 26000 characters, and it now applies to the final command after every rewrite, so chained rewrites cannot stack past it. Windows Bash ran a 27793-character command and refused one of about 28793 (Claude Code 2.1.336 and 2.1.341). If you set `max_wrapped_command_chars` to 30000 yourself, that value is kept: lower it.

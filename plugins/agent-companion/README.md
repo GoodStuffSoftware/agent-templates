@@ -1960,6 +1960,7 @@ Drift is judged against the machine's adopted routing profile row when one exist
 | `state/scout-history.jsonl` | state root | append-only: one line per scout run |
 | `state/version-notice-state.json` | state root | per-session `loadedAt`, which (plugin, lastUpdated) pairs already got the staleness notice, and — once the global hook is installed — the `loadedVersion` recorded for the self-check handoff; pruned after a week |
 | `state/upload-state.json` | state root | opt-in telemetry-upload cursor |
+| `state/long-runs/`, `state/allowance/`, `state/step-budget/`, `state/subagent-context/`, `state/subagent-context-claims/` | state root | per-subagent counters, allowance records and notice claims. Since 0.36.12 one detached background process deletes the files older than 7 days, at most once an hour (stamp: `state/subagent-context-prune.stamp`), and a file past 7 days reads as absent until then. The hook path never lists these directories |
 | `state/import-cursors.json` | state root | legacy-import cursors, keyed by source file path |
 | `state/migrated.json` | state root | written once, after the first legacy-data import |
 | `config/settings.json` | state root | the settings home: plugin option values you chose, read before every other source (see [Settings](#settings)) |
