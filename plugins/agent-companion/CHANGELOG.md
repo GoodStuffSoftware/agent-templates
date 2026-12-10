@@ -2,6 +2,12 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.13 — 2026-12-10
+
+- **Disguised timers are refused.** A follow of `/dev/null` or `nul` with no `--pid` (even under `timeout`), `sleep infinity`, and a background `sleep N` of 30 seconds or more that is the whole command (optionally followed by one echo or file read) wait on the clock, not on anything. The refusal says so and names the sanctioned waits: `wait` or `run_in_background` on the work itself, `tail --pid`, `pr-wait.mjs`. A keep-alive after real work (`server & sleep infinity`) is refused too. A `sleep infinity` line inside a heredoc body is not judged.
+- **The log says timer for a null-device follow.** Those denials are logged as `loop-timer`, matching the text shown, not `loop-follow`.
+- **Not caught.** A sleep inside a larger script, `nohup sleep infinity &`, `bash -c "sleep 300"`, `timeout N sleep N`, and a sleep followed by a check command (`sleep 60; gh run view`) still run.
+
 ## 0.36.12 — 2026-12-10
 
 - **A subagent's first tool call is fast again.** The first call of every subagent used to pay about 850 ms of CPU to sweep thousands of old state files, which showed up as the p95 of the subagent hook. No sweep runs on the hook path any more: one background process deletes state older than 7 days at most once an hour, and a fresh check costs a single file stat.

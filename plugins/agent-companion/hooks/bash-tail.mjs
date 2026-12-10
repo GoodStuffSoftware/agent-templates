@@ -60,8 +60,8 @@ import {
 import { diffCapTarget, diffCapWrap } from './lib/diff-cap.mjs';
 import { worktreeRemoveDecision } from './lib/worktree-remove.mjs';
 import { nodeSwitchRewrite } from './lib/node-switch.mjs';
-import { busyLoopMode, waitLoopDeny } from './lib/busy-loop.mjs';
-import { loopDenyReason, followDenyReason } from './lib/loop-alternatives.mjs';
+import { busyLoopMode, waitLoopDeny, timerWaitDeny } from './lib/busy-loop.mjs';
+import { loopDenyReason, followDenyReason, timerDenyReason } from './lib/loop-alternatives.mjs';
 import { followWaitDeny } from './lib/follow-wait.mjs';
 import { waitCapRewrite, WAIT_REWRITE_NOTE } from './lib/wait-cap.mjs';
 import { tailWaitApplies, tailRewritesWait, tailStampKey, windowMinutesOpt, permissionHit } from './lib/worker-wait-rewrite.mjs';
@@ -309,17 +309,21 @@ if (IS_MAIN) try {
       // 0.36.11: a follow that nothing ends (tail -f, Get-Content -Wait, docker logs -f) is a watcher too (hooks/lib/follow-wait.mjs).
       // One that ends on its own passes (background: the sanctioned single wait; foreground: the worker one-wait notice in step 0a).
       if (!wd) wd = followWaitDeny(input.command, isPs ? 'powershell' : 'bash');
+      // 0.36.13: a pure timer (sleep infinity, a background sleep N as the whole command) waits on nothing (hooks/lib/busy-loop.mjs).
+      // The background flag is the caller's own: a repeat foreground sleep that step 0a rewrote to the background is the one-wait path, not a timer.
+      if (!wd) wd = timerWaitDeny(input.command, isPs ? 'powershell' : 'bash', { background: input.run_in_background === true && !bgRewrite });
       if (wd) {
         const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url));
-        const detail = wd.kind === 'follow' ? `${wd.count} unbounded follow(s)` : `${wd.count} wait loop(s), ${wd.kind}`;
-        const reason = wd.kind === 'follow' ? followDenyReason(pluginRoot, { tool: p.tool_name }) : loopDenyReason(wd.kind, pluginRoot, { tool: p.tool_name });
+        const logKind = wd.nullSource ? 'timer' : wd.kind; // a null-device follow is a timer: kind and deny text agree
+        const detail = logKind === 'timer' ? 'pure timer' : wd.kind === 'follow' ? `${wd.count} unbounded follow(s)` : `${wd.count} wait loop(s), ${wd.kind}`;
+        const reason = wd.kind === 'timer' || wd.nullSource ? timerDenyReason(pluginRoot) : wd.kind === 'follow' ? followDenyReason(pluginRoot, { tool: p.tool_name }) : loopDenyReason(wd.kind, pluginRoot, { tool: p.tool_name });
         if (bmode === 'warn') {
-          gateRow(p, { event: 'busy-loop-warned', tool: p.tool_name, command_chars: input.command.length, count: wd.count, kind: 'loop-' + wd.kind });
+          gateRow(p, { event: 'busy-loop-warned', tool: p.tool_name, command_chars: input.command.length, count: wd.count, kind: 'loop-' + logKind });
           recordDenial('busy-loop', p, detail, 'warn');
           gateText = [gateText, reason].filter(Boolean).join('\n\n');
           busyNote = reason;
         } else {
-          gateRow(p, { event: 'busy-loop-denied', tool: p.tool_name, command_chars: input.command.length, count: wd.count, kind: 'loop-' + wd.kind });
+          gateRow(p, { event: 'busy-loop-denied', tool: p.tool_name, command_chars: input.command.length, count: wd.count, kind: 'loop-' + logKind });
           recordDenial('busy-loop', p, detail);
           writeAndExit(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }));
         }
