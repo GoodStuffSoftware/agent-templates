@@ -439,7 +439,7 @@ export function reapSettings(o = {}) {
     never: parseNever(r.never ?? ''),
     firstTickMs: r.firstTickMs ?? REAP_FIRST_TICK_MS,
     trackMs: r.trackMs ?? REAP_TICK_MS,
-    // A trackMs override (tests) without the new fields keeps one flat cadence.
+    // A trackMs value set by tests without the new fields keeps one flat cadence.
     warmStepMs: r.warmStepMs ?? r.trackMs ?? REAP_WARM_STEP_MS,
     maxTrackMs: r.maxTrackMs ?? r.trackMs ?? REAP_MAX_TICK_MS,
     table: tableFn,
