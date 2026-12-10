@@ -16,9 +16,9 @@ import {
 } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
-import { stateDir, telemetryDir, claudeDir, tailRecords, writeTextAtomic, appendHookTimingRows } from './context.mjs';
+import { stateDir, telemetryDir, claudeDir, tailRecords, writeTextAtomic, appendHookTimingRows, stateRootPath, queueSafe } from './context.mjs';
 import { prunePromptCacheFiles } from './prompt-cache.mjs';
-import { resolveAgentTranscript, drainNotices, renderNotices } from './runaway.mjs';
+import { resolveAgentTranscript, drainQueueFile } from './runaway.mjs';
 import { parseStatus, lastAssistantText } from './status-line.mjs';
 import { crossSessionSenders, startsWithCrossSessionMessage, TAGS } from './cross-session.mjs';
 
@@ -326,15 +326,24 @@ export const LONG_RUN_LOG = 'long-runs.jsonl';
 export const LONG_RUN_NOTICE_WINDOW_MS = 6 * 3600000;
 const LONG_RUN_TAIL_BYTES = 256 * 1024;
 
-// Hook cutoff notices (lib/runaway.mjs cutoffNoticeText, queued by the dispatcher's sweep): the lead's own queue for a lead payload, the
-// agent's queue for a subagent payload, so a subagent's orphan reaches that subagent only. Called at every PostToolUse tick, so the
-// no-notice path is one existsSync (drainNotices checks the queue file first) and nothing else. One telemetry row per delivery.
+// Hook cutoff notices (lib/dispatch-run.mjs cutoffNoticeText, queued by the dispatcher's sweep into the cutoff queue, a file of its own: the
+// runaway and budget notices of the lead's queue are never drained here). The lead's cutoff file for a lead payload, the agent's for a
+// subagent payload, so a subagent's orphan reaches that subagent only. Called at every PostToolUse tick, so the no-notice path is one
+// existsSync and nothing else. One telemetry row per notice delivered, and only for these notices.
+// The queue file is named like lib/dispatch-run.mjs cutoffQueueFile (the dispatcher cannot load context.mjs before its reply, so the
+// name is built twice; tests/hook-cutoff-notice.test.mjs fails when the two differ).
+export function cutoffQueueFileOf(sessionId, agentId = '') {
+  const base = queueSafe(sessionId);
+  return join(stateRootPath(), 'state', 'runaway-queue', agentId ? `${base}.agent-${queueSafe(agentId)}.cutoff.jsonl` : `${base}.cutoff.jsonl`);
+}
 export function cutoffNotices(p) {
   try {
     const sid = p && p.session_id;
     if (!sid) return [];
     const agent = typeof p.agent_id === 'string' ? p.agent_id : '';
-    const list = drainNotices(sid, agent);
+    const f = cutoffQueueFileOf(sid, agent);
+    if (!existsSync(f)) return [];
+    const list = drainQueueFile(f);
     if (!list.length) return [];
     const now = Date.now();
     appendHookTimingRows(list.map((text) => ({
@@ -342,7 +351,7 @@ export function cutoffNotices(p) {
       call: typeof p.tool_use_id === 'string' && p.tool_use_id ? p.tool_use_id : null, session_id: String(sid), ...(agent ? { agent_id: agent } : {}),
       group: null, handlers: 0, via: 'dispatch', mode: null, outcome: 'delivered', out: true, chars: String(text).length, wall_ms: 0, t0: now, t1: now,
     })));
-    return [renderNotices(list)];
+    return [list.slice(0, 5).join('\n') + (list.length > 5 ? `\n(+${list.length - 5} more hook cutoffs)` : '')];
   } catch { return []; }
 }
 

@@ -45,7 +45,6 @@ import {
   renameSync, readFileSync, unlinkSync, existsSync, writeFileSync, readdirSync, statSync, rmSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { stateDir, telemetryDir, tailRecords, noticeQueueFile, queueSafe } from './context.mjs';
 import { priceUsage } from '../../scripts/lib/pricing.mjs';
 
@@ -144,12 +143,10 @@ export function claimAgentOnce(agentId) {
   }
 }
 
-// `agentId` (optional) keys the notice to one subagent inside the session: the lead never drains it, only a drain for that agent does
-// (hooks/advisory-b.mjs tick, PostToolUse). Without it the notice is the lead's, as before.
-export function queueNotice(sessionId, text, agentId = '') {
+export function queueNotice(sessionId, text) {
   if (!sessionId) return false;
   try {
-    const f = noticeQueueFile(sessionId, agentId);
+    const f = noticeQueueFile(sessionId);
     mkdirSync(dirname(f), { recursive: true });
     appendFileSync(f, `${JSON.stringify({ at: new Date().toISOString(), text })}\n`);
     return true;
@@ -158,12 +155,15 @@ export function queueNotice(sessionId, text, agentId = '') {
   }
 }
 
-// Every queued notice for this session (or, with `agentId`, for that agent), exactly once. The fast path is one
-// existsSync, because a drainer runs on the lead's hot path.
-export function drainNotices(sessionId, agentId = '') {
+// Every queued notice for this session, exactly once. The fast path is one existsSync, because a drainer runs on the lead's hot path.
+export function drainNotices(sessionId) {
   if (!sessionId) return [];
-  const f = noticeQueueFile(sessionId, agentId);
-  if (!existsSync(f)) return [];
+  return drainQueueFile(noticeQueueFile(sessionId));
+}
+
+// The same drain for any queue file (the hook cutoff queue, lib/advisory-b.mjs cutoffNotices, uses it with its own file).
+export function drainQueueFile(f) {
+  if (!f || !existsSync(f)) return [];
   try { if (!statSync(f).isFile()) return []; } catch { return []; }
   const claimed = `${f}.${process.pid}.${Date.now()}.draining`;
   try { renameSync(f, claimed); } catch { return []; } // another drainer won
@@ -181,30 +181,6 @@ export function drainNotices(sessionId, agentId = '') {
 export function renderNotices(list) {
   if (!list.length) return '';
   return list.slice(0, 5).join('\n') + (list.length > 5 ? `\n(+${list.length - 5} more in runaway.jsonl)` : '');
-}
-
-// --- Hook cutoff notice ---------------------------------------------------------
-// Claude Code kills a command hook at its timeout and tells only the transcript, never the model; a timed-out PreToolUse hook does not
-// block, so the call ran without the dispatcher's checks. The dispatcher's sweep (lib/dispatch-run.mjs sweepAborted) finds the marker the
-// killed dispatcher left behind and queues this one-line notice, keyed to that session and agent; the next PostToolUse of the same
-// session and agent delivers it once (hooks/advisory-b.mjs tick).
-
-/** The timeout in seconds hooks/hooks.json gives an event's dispatcher entry, or 0 when it cannot be read. */
-export function hookTimeoutSeconds(event, file = join(dirname(fileURLToPath(import.meta.url)), '..', 'hooks.json')) {
-  try {
-    const g = JSON.parse(readFileSync(file, 'utf8')).hooks?.[event];
-    const t = Number(g?.[0]?.hooks?.[0]?.timeout);
-    return t > 0 ? t : 0;
-  } catch { return 0; }
-}
-
-/** The notice for one orphaned PreToolUse marker (fields as sweepAborted passes them to notify). */
-export function cutoffNoticeText(o, { timeoutS = 0 } = {}) {
-  const age = Math.max(0, Math.round(((Number(o.nowMs) || Date.now()) - (Number(o.at) || Date.now())) / 1000));
-  const secs = timeoutS > 0 ? Math.min(age, timeoutS) : age; // stopped at its limit; a shorter age means it ended sooner
-  const hms = new Date(Number(o.at) || Date.now()).toISOString().slice(11, 19);
-  const what = `${o.tool || 'tool'} call at ${hms}Z${o.cmd ? ` (\`${o.cmd}\`)` : ''}`;
-  return `Your ${what} ran without agent-companion's safety checks: the check was stopped after ${secs} s, most likely a machine stall. Check that it did what you meant.`;
 }
 
 // --- Which transcript -------------------------------------------------------

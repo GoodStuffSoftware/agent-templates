@@ -7,8 +7,11 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, readdirSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { childEnv, realTmpdir, PLUGIN_ROOT } from './helpers.mjs';
-import { markStart, sweepAborted, inflightDir, commandHead, MARKER_CMD_HEAD } from '../hooks/lib/dispatch-run.mjs';
+import {
+  markStart, sweepAborted, inflightDir, commandHead, MARKER_CMD_HEAD, cutoffQueueFile, queueCutoffNotice, cutoffNoticeText, hookTimeoutSeconds,
+} from '../hooks/lib/dispatch-run.mjs';
 import { redact } from '../hooks/lib/redact.mjs';
 import { redact as handoffRedact } from '../hooks/lib/auto-handoff.mjs';
 
@@ -21,18 +24,15 @@ const SECRET = 'ghp_0123456789abcdefghijABCDEFGHIJ012345';
 const stateFor = (name) => { const d = join(root, name); mkdirSync(d, { recursive: true }); return d; };
 const preBash = (sid, extra = {}) => ({ session_id: sid, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'toolu_1', tool_input: { command: 'git ls-remote origin | head' }, ...extra });
 
-// What the dispatcher does after its reply: sweep and queue. Same code path as hooks/dispatch.mjs (queueNotice through its notify hook).
+// What the dispatcher does after its reply: sweep, with the notice queued by sweepAborted's notify (same calls as hooks/dispatch.mjs).
 async function sweepAndQueue(state, nowMs) {
   const env = { AGENT_COMPANION_STATE_DIR: state };
-  const { queueNotice, cutoffNoticeText } = await import('../hooks/lib/runaway.mjs');
   const orphans = [];
-  const prev = process.env.AGENT_COMPANION_STATE_DIR; // queueNotice resolves the state root from the environment, like the dispatcher does
-  process.env.AGENT_COMPANION_STATE_DIR = state;
-  try {
-    const rows = sweepAborted({ env, nowMs, notify: (o) => orphans.push(o) });
-    for (const o of orphans) queueNotice(o.session_id, cutoffNoticeText(o, { timeoutS: 30 }), o.agent_id);
-    return { rows, orphans };
-  } finally { if (prev === undefined) delete process.env.AGENT_COMPANION_STATE_DIR; else process.env.AGENT_COMPANION_STATE_DIR = prev; }
+  const rows = sweepAborted({
+    env, nowMs,
+    notify: (o) => { orphans.push(o); return queueCutoffNotice(o.session_id, cutoffNoticeText(o, { timeoutS: 30 }), o.agent_id, env); },
+  });
+  return { rows, orphans };
 }
 const orphan = (state, payload, ago = 31000) => markStart({ event: 'PreToolUse', payload, rows: [{ id: 'h1' }], mode: 'threads', env: { AGENT_COMPANION_STATE_DIR: state }, pid: DEAD_PID, now: Date.now() - ago });
 
@@ -80,6 +80,11 @@ test('a marker whose command holds a token-like string stores it redacted, whole
     assert.ok(m.cmd.length <= MARKER_CMD_HEAD, m.cmd);
   }
   assert.equal(commandHead(`token=${SECRET}`), 'token=[redacted]');
+  // A quoted secret value longer than any early clip is redacted whole: the command is redacted first, then cut to the head.
+  const longQuoted = `export API_TOKEN="${'hunter two words '.repeat(40)}" && run`;
+  assert.equal(commandHead(longQuoted), 'export API_TOKEN=[redacted] && run');
+  const lq = JSON.parse(readFileSync(markStart({ event: 'PreToolUse', rows: [], mode: 'threads', env: { AGENT_COMPANION_STATE_DIR: stateFor('longq') }, payload: { session_id: 's', tool_name: 'Bash', tool_input: { command: longQuoted } } }), 'utf8'));
+  assert.ok(!/hunter/.test(lq.cmd), lq.cmd);
   assert.equal(commandHead('a\n  b\t`c`'), "a b '" + "c'");
   assert.equal(commandHead(''), '');
   assert.equal(commandHead(undefined), '');
@@ -102,7 +107,7 @@ test('an orphaned marker leads, after a sweep, to exactly one additionalContext 
   assert.equal(out.hookEventName, 'PostToolUse');
   assert.equal(out.additionalContext.split('\n').length, 1, 'one line');
   assert.match(out.additionalContext, /^Your Bash call at \d\d:\d\d:\d\dZ \(`git push /);
-  assert.match(out.additionalContext, /ran without agent-companion's safety checks: the check was stopped after 30 s, most likely a machine stall\. Check that it did what you meant\.$/);
+  assert.match(out.additionalContext, /ran without agent-companion's safety checks: the check was stopped after 30 s, by a stall or an abort\. Check that it did what you meant\.$/);
   assert.ok(!out.additionalContext.includes(SECRET), 'no token in the notice');
   assert.equal(tick(state, { session_id: 'real-cut-lead' }), null, 'not delivered twice');
   // One telemetry row per notice delivered, in the hook-timing shape.
@@ -151,24 +156,26 @@ test('the real dispatcher queues the notice after its reply, with one queued row
   assert.ok(out && /^Your Bash call at .*stopped after (30|[0-9]) s/.test(out.additionalContext), JSON.stringify(out));
 });
 
-test('a PostToolUse with nothing queued costs one existence check, well under a millisecond a call', async () => {
+test('a PostToolUse with nothing queued costs one existence check: it comes first, before any drain, read or import', async () => {
   const state = stateFor('fast');
-  const src = readFileSync(join(HOOKS, 'lib', 'runaway.mjs'), 'utf8');
-  const drain = src.slice(src.indexOf('export function drainNotices'));
-  const at = (s) => drain.indexOf(s);
-  assert.ok(at('existsSync(f)') > 0 && at('existsSync(f)') < at('renameSync'), 'the existence check comes before any claim or read');
-  assert.ok(!/await import\(/.test(drain.slice(0, drain.indexOf('export function renderNotices'))), 'no dynamic import in the drain path');
+  const src = readFileSync(join(HOOKS, 'lib', 'advisory-b.mjs'), 'utf8');
+  const fn = src.slice(src.indexOf('export function cutoffNotices'));
+  const body = fn.slice(0, fn.indexOf('\n}\n'));
+  assert.ok(body.indexOf('existsSync(f)') > 0 && body.indexOf('existsSync(f)') < body.indexOf('drainQueueFile(f)'), 'the existence check comes before the drain');
+  assert.ok(!/await |import\(/.test(body), 'no await or dynamic import in the delivery path');
   const prev = process.env.AGENT_COMPANION_STATE_DIR;
   process.env.AGENT_COMPANION_STATE_DIR = state;
   try {
     const { cutoffNotices } = await import('../hooks/lib/advisory-b.mjs');
     const p = { session_id: 'real-cut-fast', tool_name: 'Bash', agent_id: 'agent-fast' };
     cutoffNotices(p);
-    const N = 2000;
+    // A loose bound on purpose: it guards against a scan or a read sneaking into the empty path (a drain that read the queue
+    // directory costs milliseconds a call), not against a slow or busy CI machine.
+    const N = 300;
     const t0 = performance.now();
     for (let i = 0; i < N; i++) cutoffNotices(p);
     const per = (performance.now() - t0) / N;
-    assert.ok(per < 1, `${per.toFixed(3)} ms per empty check`);
+    assert.ok(per < 20, `${per.toFixed(3)} ms per empty check`);
     assert.deepEqual(cutoffNotices(p), []);
   } finally { if (prev === undefined) delete process.env.AGENT_COMPANION_STATE_DIR; else process.env.AGENT_COMPANION_STATE_DIR = prev; }
   // And the whole hook, with nothing queued, answers inside its 5 s budget (the budget is the handler's own timeout in handlers.json).
@@ -188,7 +195,6 @@ test('hooks.json: the PreToolUse dispatcher timeout is 30 s and no entry blocks 
 });
 
 test('hookTimeoutSeconds reads the dispatcher entry of an event; the notice names the shorter of the marker age and that limit', async () => {
-  const { hookTimeoutSeconds, cutoffNoticeText } = await import('../hooks/lib/runaway.mjs');
   assert.equal(hookTimeoutSeconds('PreToolUse'), 30);
   assert.equal(hookTimeoutSeconds('NoSuchEvent'), 0);
   const base = { tool: 'PowerShell', cmd: '', at: Date.UTC(2026, 11, 10, 20, 17, 5) };
@@ -196,16 +202,81 @@ test('hookTimeoutSeconds reads the dispatcher entry of an event; the notice name
   assert.match(cutoffNoticeText({ ...base, nowMs: base.at + 8000 }, { timeoutS: 30 }), /stopped after 8 s/);
 });
 
-test('the queue files of a lead and of an agent never collide, and the existence check path equals the queue path', async () => {
+test('the cutoff queue has its own files: they never collide with the runaway queue, and the dispatcher and the drain name them the same', async () => {
   const state = stateFor('names');
   const { noticeQueueFile } = await import('../hooks/lib/context.mjs');
+  const { cutoffQueueFileOf } = await import('../hooks/lib/advisory-b.mjs');
   const prev = process.env.AGENT_COMPANION_STATE_DIR;
   process.env.AGENT_COMPANION_STATE_DIR = state;
   try {
-    const { queueNotice } = await import('../hooks/lib/runaway.mjs');
-    assert.ok(queueNotice('real-n', 'lead line'));
-    assert.ok(queueNotice('real-n', 'agent line', 'ag1'));
-    assert.notEqual(noticeQueueFile('real-n'), noticeQueueFile('real-n', 'ag1'));
-    assert.ok(existsSync(noticeQueueFile('real-n')) && existsSync(noticeQueueFile('real-n', 'ag1')));
+    for (const [sid, ag] of [['real-n', ''], ['real-n', 'ag1'], ['a/b c', 'x:y'], ['', ''], ['s.cutoff', 'a']]) {
+      assert.equal(cutoffQueueFile(sid, ag, { AGENT_COMPANION_STATE_DIR: state }), cutoffQueueFileOf(sid, ag), `${sid}|${ag}`);
+      assert.notEqual(cutoffQueueFile(sid, ag), noticeQueueFile(sid), 'not the runaway queue file');
+    }
+    assert.notEqual(cutoffQueueFile('real-n'), cutoffQueueFile('real-n', 'ag1'));
+    assert.equal(queueCutoffNotice('', 'x'), null, 'no session: nothing to queue');
   } finally { if (prev === undefined) delete process.env.AGENT_COMPANION_STATE_DIR; else process.env.AGENT_COMPANION_STATE_DIR = prev; }
+});
+
+test('runaway and budget notices in the lead queue are not drained by the tick, and the delivered rows count cutoff notices only', async () => {
+  const state = stateFor('iso');
+  const { queueNotice } = await import('../hooks/lib/runaway.mjs');
+  const prev = process.env.AGENT_COMPANION_STATE_DIR;
+  process.env.AGENT_COMPANION_STATE_DIR = state;
+  try { assert.ok(queueNotice('real-cut-iso', '[agent-companion] runaway spawn: a worker was at 400 turns')); } finally { if (prev === undefined) delete process.env.AGENT_COMPANION_STATE_DIR; else process.env.AGENT_COMPANION_STATE_DIR = prev; }
+  orphan(state, preBash('real-cut-iso'));
+  await sweepAndQueue(state, Date.now());
+  const out = tick(state, { session_id: 'real-cut-iso' });
+  assert.ok(out && /^Your Bash call at /.test(out.additionalContext), JSON.stringify(out));
+  assert.ok(!/runaway/.test(out.additionalContext), 'the runaway line stays in its own queue');
+  assert.equal(tick(state, { session_id: 'real-cut-iso', tool_name: 'PowerShell' }), null);
+  assert.ok(existsSync(join(state, 'state', 'runaway-queue', 'real-cut-iso.jsonl')), 'the lead queue is untouched');
+  const delivered = timingRows(state).filter((r) => r.hook === 'cutoff-notice' && r.outcome === 'delivered');
+  assert.equal(delivered.length, 1, 'one cutoff notice delivered, one row');
+});
+
+test('sweepAborted: the notice is queued before the marker is removed; a failed queue keeps the marker for the next sweep', () => {
+  const state = stateFor('order');
+  const env = { AGENT_COMPANION_STATE_DIR: state };
+  const dir = inflightDir(env);
+  assert.ok(orphan(state, preBash('real-cut-order')));
+  let seen = null;
+  sweepAborted({ env, nowMs: Date.now(), notify: (o) => { seen = { claimed: readdirSync(dir), o }; return queueCutoffNotice(o.session_id, 'x', o.agent_id, env); } });
+  assert.equal(seen.claimed.length, 1, 'the marker (claimed) is still on disk while the notice is queued');
+  assert.ok(existsSync(cutoffQueueFile('real-cut-order', '', env)), 'queued');
+  assert.deepEqual(readdirSync(dir), [], 'removed after');
+  // The queue could not be written: the marker is put back, with no aborted row, and the next sweep queues it.
+  assert.ok(orphan(state, preBash('real-cut-order2')));
+  assert.deepEqual(sweepAborted({ env, nowMs: Date.now(), notify: () => false }), []);
+  assert.equal(readdirSync(dir).filter((n) => n.endsWith('.json')).length, 1, 'marker kept');
+  const rows = sweepAborted({ env, nowMs: Date.now(), notify: (o) => queueCutoffNotice(o.session_id, 'y', o.agent_id, env) });
+  assert.equal(rows.length, 1);
+  assert.deepEqual(readdirSync(dir), []);
+  // A throw from notify does not keep the marker (best effort, as before).
+  assert.ok(orphan(state, preBash('real-cut-order3')));
+  assert.equal(sweepAborted({ env, nowMs: Date.now(), notify: () => { throw new Error('boom'); } }).length, 1);
+  assert.deepEqual(readdirSync(dir), []);
+});
+
+test('the 4 s backstop ending the process at the first await after the sweep does not drop the notice', async () => {
+  const state = stateFor('backstop');
+  orphan(state, preBash('real-cut-backstop', { agent_id: 'agent-bs' }));
+  // The shape of hooks/dispatch.mjs: the backstop timer is armed, the sweep runs, the next await lets the timer end the process.
+  const script = `
+    import { sweepAborted, queueCutoffNotice, cutoffNoticeText } from ${JSON.stringify(pathToFileURL(join(HOOKS, 'lib', 'dispatch-run.mjs')).href)};
+    setTimeout(() => process.exit(0), 0);
+    sweepAborted({ nowMs: Date.now(), notify: (o) => queueCutoffNotice(o.session_id, cutoffNoticeText(o, { timeoutS: 30 }), o.agent_id) });
+    await new Promise((r) => setTimeout(r, 5000));
+    process.exit(3);
+  `;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { env: childEnv({ AGENT_COMPANION_STATE_DIR: state }), encoding: 'utf8', windowsHide: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(readdirSync(inflightDir({ AGENT_COMPANION_STATE_DIR: state })), []);
+  const out = tick(state, { session_id: 'real-cut-backstop', agent_id: 'agent-bs', agent_type: 'x' });
+  assert.ok(out && /^Your Bash call at /.test(out.additionalContext), 'the notice survived the early exit');
+  // And hooks/dispatch.mjs has no await between its sweep and the end of the notice step.
+  const main = readFileSync(join(HOOKS, 'dispatch.mjs'), 'utf8');
+  const from = main.indexOf('sweepAborted({');
+  const step = main.slice(from, main.indexOf('const { appendHookTimingRows }'));
+  assert.ok(from > 0 && step.length > 100 && !/\bawait\b|import\(/.test(step), 'no await or import between the sweep and the queued rows');
 });

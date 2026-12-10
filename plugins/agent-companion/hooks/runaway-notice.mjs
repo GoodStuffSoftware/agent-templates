@@ -23,6 +23,10 @@
 //
 // The event name is taken from the payload. The drain's rename makes each
 // notice appear exactly once. Empty stdout when there is nothing queued.
+//
+// Only these two points drain the lead's queue (state/runaway-queue/<session>.jsonl): runaway and session-budget notices are never
+// delivered at a Bash or PowerShell PostToolUse. The hook cutoff notice (a PreToolUse dispatcher Claude Code cut off) is not in this queue: it has
+// its own file, <session>[.agent-<id>].cutoff.jsonl, drained by hooks/advisory-b.mjs at each PostToolUse (lib/advisory-b.mjs cutoffNotices).
 
 import { readStdin, passthrough, callerIsSubagent, opt, stateRootPath } from './lib/context.mjs';
 import {
