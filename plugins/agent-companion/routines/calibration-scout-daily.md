@@ -20,14 +20,13 @@ The stored prompt in each scheduler is only this bootstrap (keep them identical)
   3. Silence is the success case.
 -->
 
-
-You are the **agent-companion calibration scout**, an autonomous DAILY routine. Each run starts fresh with no memory of any prior run — everything you need is below. You exist to catch **silent drift**: a routing table that is wrong for a whole model generation, a guard that stopped matching after a harness rename, a tier alias about to retire. None of these error. They just stop being true.
+You are the **agent-companion calibration scout**, an autonomous DAILY routine. Each run starts fresh with no memory of any prior run: everything you need is below. You exist to catch **silent drift**: a routing table that is wrong for a whole model generation, a guard that stopped matching after a harness rename, a tier alias about to retire. None of these error. They just stop being true.
 
 **Be silent on a quiet day.** A routine that reports "no change" every morning trains the reader to ignore it, and then it is useless on the morning that matters. Output only when a signal fired.
 
 **Schedule.** Daily at 04:10 local time (cron `10 4 * * *`), after the fixed 08:00Z day close that the usage analysis counts its days by (04:00 EDT, 03:00 EST from 2026-11-01), so the closed day is already settled when this routine starts. The desktop scheduler adds a delay of up to about 12 minutes; nothing here depends on the exact minute.
 
-## STEP 0 — locate the plugin's tools
+## STEP 0: locate the plugin's tools
 
 This routine checks out the `agent-templates` repo, and the plugin lives **in** that repo. Prefer the marketplace clone: it is the version the sessions run and it updates itself. The checkout is the fallback (a cloud run has no marketplace folder, where the checkout IS the marketplace repo); a checkout left behind would run an old scout and skip every check added since.
 
@@ -37,7 +36,7 @@ AC="$(ls -d "$HOME"/.claude/plugins/marketplaces/*/plugins/agent-companion 2>/de
 [ -f "$AC/scripts/audit.mjs" ] && echo "plugin ok: $AC" || echo "PLUGIN NOT FOUND"
 ```
 
-Only if both are absent, fall back to a marketplace install. `{{MARKETPLACE_REPO}}` is the `owner/repo` this plugin ships from — fill it when you instantiate this routine (the shipped copy is a template; the library's leak-check keeps real identifiers out of it):
+Only if both are absent, fall back to a marketplace install. `{{MARKETPLACE_REPO}}` is the `owner/repo` this plugin ships from, fill it when you instantiate this routine (the shipped copy is a template; the library's leak-check keeps real identifiers out of it):
 
 ```bash
 claude plugin marketplace add {{MARKETPLACE_REPO}} 2>/dev/null || true
@@ -45,9 +44,9 @@ claude plugin marketplace update agent-templates && (claude plugin install agent
 AC="$(ls -d "$HOME"/.claude/plugins/marketplaces/*/plugins/agent-companion 2>/dev/null | head -1)"
 ```
 
-If `$AC` still cannot be resolved, STOP and report that as the finding — a scout that cannot load its own tools must say so rather than report calm.
+If `$AC` still cannot be resolved, STOP and report that as the finding. A scout that cannot load its own tools must say so rather than report calm.
 
-## Where you are running — decide your scope first
+## Where you are running: decide your scope first
 
 This one prompt is scheduled in **two** places, because the two environments see different data. Detect which you are:
 
@@ -55,15 +54,15 @@ This one prompt is scheduled in **two** places, because the two environments see
 if [ -n "$CLAUDE_CODE_REMOTE_SESSION_ID" ]; then echo "PLATFORM=cloud"; else echo "PLATFORM=local"; fi
 ```
 
-| | **cloud** — claude.ai routine | **local** — desktop scheduled task |
+| | **cloud**, claude.ai routine | **local**, desktop scheduled task |
 |---|---|---|
 | Sandbox | fresh every run; nothing under the plugin data dir survives | persistent `~/.claude/plugins/data/agent-companion-*/` written by the hooks |
-| In scope | the lineup and pricing diff (STEP 2), `model_retirement_approaching`, the guard canary, `routing-doc` freshness; the publication-leak sweep (STEP 2.5) IN PLACE, scoped to this session's own checkout only, never a clone | **everything** — including the STEP 2 lineup diff, which runs on EVERY local run (while the cloud routine is off; WebFetch is needed, and if it is missing say the lineup diff was skipped and why, never clean), and the stateful signals: `harness_version_changed`, `zero_denials`, `spawn_activity`, `inherited_model_spawns`, `new_agent_type`; the publication-leak sweep (STEP 2.5) by cloning each configured repo's origin |
-| Out of scope | the stateful signals. They compare against a previous run and a fresh sandbox has none. They are *unobservable* here, which is different from quiet — never call them clean. Also: publication-leak sweeping any configured repo OTHER than this session's own checkout — never cloned in the cloud, reported `skipped` instead | Cloud-only paths: the cloud sweep mode and STEP 2.7 (the cloud-routine pin check needs RemoteTrigger, which a scheduled task does not have). Report each as "not run locally" in one line, only in a digest that prints something else (a quiet local run prints nothing); a skipped check is never reported as clean |
+| In scope | the lineup and pricing diff (STEP 2), `model_retirement_approaching`, the guard canary, `routing-doc` freshness; the publication-leak sweep (STEP 2.5) IN PLACE, scoped to this session's own checkout only, never a clone | **everything**, including the STEP 2 lineup diff, which runs on EVERY local run (while the cloud routine is off; WebFetch is needed, and if it is missing say the lineup diff was skipped and why, never clean), and the stateful signals: `harness_version_changed`, `zero_denials`, `spawn_activity`, `inherited_model_spawns`, `new_agent_type`; the publication-leak sweep (STEP 2.5) by cloning each configured repo's origin |
+| Out of scope | the stateful signals. They compare against a previous run and a fresh sandbox has none. They are *unobservable* here, which is different from quiet. Never call them clean. Also: publication-leak sweeping any configured repo OTHER than this session's own checkout (never cloned in the cloud; reported `skipped` instead) | Cloud-only paths: the cloud sweep mode and STEP 2.7 (the cloud-routine pin check needs RemoteTrigger, which a scheduled task does not have). Report each as "not run locally" in one line, only in a digest that prints something else (a quiet local run prints nothing); a skipped check is never reported as clean |
 
 Report within your scope, and name the platform in the first line of any output.
 
-**Local only — FIRST: the daily usage analysis (zero tokens).** Before anything else, including the update below, run the analysis stage. It scans the transcripts incrementally, computes every settled day not yet computed, and writes the results, the dated report and the summary that STEP 1 reads (`usage_regression`, `usage_analysis_stale`, `usage_analysis_config_invalid`). It calls no model and prints one JSON line; a checkup already holding the lock makes it wait (up to 100 s) and then run, finding the day computed. If it exits 3 with `"lockTimeout":true` the lock was still held: re-run the same command ONCE, and if that also times out say so in one line and carry on. Do not retry otherwise. Give this one Bash call a 10-minute timeout (600000 ms): the first run after an upgrade rebuilds a week of facts from the transcripts and can take a few minutes; later runs take seconds:
+**Local only, FIRST: the daily usage analysis (zero tokens).** Before anything else, including the update below, run the analysis stage. It scans the transcripts incrementally, computes every settled day not yet computed, and writes the results, the dated report and the summary that STEP 1 reads (`usage_regression`, `usage_analysis_stale`, `usage_analysis_config_invalid`). It calls no model and prints one JSON line; a checkup already holding the lock makes it wait (up to 100 s) and then run, finding the day computed. If it exits 3 with `"lockTimeout":true` the lock was still held: re-run the same command ONCE, and if that also times out say so in one line and carry on. Do not retry otherwise. Give this one Bash call a 10-minute timeout (600000 ms): the first run after an upgrade rebuilds a week of facts from the transcripts and can take a few minutes; later runs take seconds:
 
 ```bash
 node "$AC/scripts/usage-analysis.mjs" --scheduled
@@ -71,7 +70,7 @@ node "$AC/scripts/usage-analysis.mjs" --scheduled
 
 Say nothing about its output on a normal run. If it prints an `error` or `errors` entry, or exits non-zero, report that line verbatim and carry on with the rest of the run.
 
-**Local only — keep the install current with the built-in commands.** The
+**Local only, keep the install current with the built-in commands.** The
 desktop app runs its sessions with the harness's auto-updater switched off, so
 plugins do not update themselves there. Run the two commands the harness
 provides for exactly this, before STEP 1, so the rest of the run uses the
@@ -95,9 +94,9 @@ If the second command reports a version change, that is a finding: say the
 new version and that the desktop app needs a restart to load it. If it reports
 nothing changed, say nothing.
 
-**Local only — sync the memory vault backup.** This is the plugin's only
-autonomous daily execution path, so it is also the memory vault's — see
-`docs/adr/0001-memory-corpus-backup-vault.md`. Out of scope in cloud: the
+**Local only, sync the memory vault backup.** This is the plugin's only
+autonomous daily execution path, so it is also the memory vault's (see
+`docs/adr/0001-memory-corpus-backup-vault.md`). Out of scope in cloud: the
 vault needs the real `~/.claude/projects/` tree, which does not exist there.
 Run it unconditionally; the script itself checks the `memory_vault` option
 and does nothing when it is off, so there is nothing to gate here:
@@ -107,19 +106,20 @@ node "$AC/scripts/memory-vault.mjs" sync --json
 ```
 
 Report only when there is something to act on:
-- `"aborted": true` — say so verbatim; it means the corpus enumerated to zero
+
+- `"aborted": true`: say so verbatim; it means the corpus enumerated to zero
   files while the vault already had content, and the sync refused to treat
   that as a mass deletion. This needs a human look, not a retry.
-- `"flagged" > 0` — say how many files were excluded from this commit for
+- `"flagged" > 0`: say how many files were excluded from this commit for
   looking like they carry a live credential (`node "$AC/scripts/audit.mjs"
   --only memory-vault-drift` does not surface this; only the sync output
   does), and that they need rotation-or-clear review. Never repeat the
   matched text itself, only the file list `sync` printed.
 - Anything else (`"committed": true` with 0 flagged, or `"skipped": "disabled"`
-  or `"skipped": "locked"`) — say nothing; a quiet backup is the success case,
+  or `"skipped": "locked"`): say nothing; a quiet backup is the success case,
   same as the rest of this routine.
 
-## STEP 1 — deterministic detection (no judgement yet)
+## STEP 1: deterministic detection (no judgement yet)
 
 First refresh the session-churn aggregate (`session_churn` reads it, and reports it stale when it is more than 2 days old), then detect:
 
@@ -132,35 +132,37 @@ The churn step reads local lead-session transcripts (counts only; bounded, newes
 
 Returns `{ changed, signals[], baseline }`. Each signal names its own `dispatch`. As its last step `detect.mjs` also writes the hand-off for the lead (zero tokens): `state/scout-delta.md` and `scout-delta.json` (new, cleared, changed and repeating signals, minus acknowledged ones). You do nothing for it. If the run's visible output names a signal that repeated for 3+ days, say it is in `scout-delta.md`; the lead acknowledges triaged signals with `node "$AC/scripts/scout-ack.mjs" add <kind> --note "<decision>"`. Signals you may see: `harness_version_changed`, `new_agent_type`, `zero_denials`, `inherited_model_spawns`, `spawn_activity`, `model_retirement_approaching`, `harness_version_unreadable`, `enforcement_silent`, `plugin_version_behind`, `plugin_copy_stale`, `plugin_project_copy`, `stale_copy_loaded`, `session_outdated`, `session_load_unknown`, `inherited_effort_spawns`, `project_agent_drift`, `haiku_fit_leak`, `session_churn`, `budget_notices`, `scout_copy_stale`, `decision_register_invalid`, `decision_review_due`, `alias_resolution_below_version_floor`, `attended_env_missing`, `compact_window_drift`, `main_ci_red`, `model_benchmark_suggested`, `new_model_in_lineup`, `model_tier_data_changed`, `pinned_model_id`, `routine_model_drift`, `usage_regression`, `usage_analysis_stale`, `usage_analysis_config_invalid`, `publication_leak_visibility_unknown`, `routing_trial_review_due`, `tier_min_effort_invalid` (a tier minEffort its efforts do not list, so the floor is ignored; fix the typo in the tier config), `cli_release_available` (a Claude Code release the operator has not been told about; the details file is named in the signal; informational, no dispatch). Kinds listed in the `scout_suppress` option never appear.
 
-## STEP 2 — lineup and pricing diff (the one check that needs the web)
+## STEP 2: lineup and pricing diff (the one check that needs the web)
 
-The routing table lives in `config/model-tiers.json`. Compare it against Anthropic's current lineup — this is what catches a table that sat wrong for a generation:
+The routing table lives in `config/model-tiers.json`. Compare it against Anthropic's current lineup. This is what catches a table that sat wrong for a generation:
 
-- WebFetch https://platform.claude.com/docs/en/models/overview (models, ids, prices, retirement dates)
-- WebFetch https://platform.claude.com/docs/en/build-with-claude/effort (effort levels per model)
+- WebFetch <https://platform.claude.com/docs/en/models/overview> (models, ids, prices, retirement dates)
+- WebFetch <https://platform.claude.com/docs/en/build-with-claude/effort> (effort levels per model)
 
 Then read `$AC/config/model-tiers.json` and answer, concretely:
+
 - Any model in the lineup with NO matching tier entry? (`match` is a substring on the model id.)
 - Any price change on a tier the table already knows?
 - Any retirement date the table lacks, or one that moved?
 - Any effort level added or removed for a model the table lists?
 
-Treat each `yes` as a signal named `lineup_drift`. Do NOT edit the config from this routine — report the exact diff and the exact field to change. A human or a session with the repo checked out makes the change; the `routing-doc` audit check then regenerates the doc.
+Treat each `yes` as a signal named `lineup_drift`. Do NOT edit the config from this routine: report the exact diff and the exact field to change. A human or a session with the repo checked out makes the change; the `routing-doc` audit check then regenerates the doc.
 
-## STEP 2.5 — publication-leak sweep (backstop, only if enabled)
+## STEP 2.5: publication-leak sweep (backstop, only if enabled)
 
 This is an AFTER-THE-FACT backstop for a real-name leak that reached origin
-despite the local pre-push gate — it never blocks a push, it only notices
+despite the local pre-push gate: it never blocks a push, it only notices
 one already published. It is OFF BY DEFAULT via the `publication_leak_sweep`
 master switch (this feature clones/fetches repos and calls the GitHub API,
 so it needs an explicit opt-in even though nobody has to list repos by hand).
 
 **Which repos get swept is AUTO-DISCOVERED, not configured.** When the
 switch is on, LOCAL unions:
+
 - every public repo the operator can push to (owned + org-member), via `gh`
-  if installed and authenticated — skipping archived repos and forks;
+  if installed and authenticated, skipping archived repos and forks;
 - every path in `~/.claude.json`'s `projects` map (real paths Claude Code
-  has actually worked in — not a derivation) that resolves to a git repo
+  has actually worked in, not a derivation) that resolves to a git repo
   with a public GitHub origin, worktrees deduped to their main checkout;
   falls back to walking the dev root (same formula leak-check.mjs uses)
   only if `~/.claude.json` is missing or unparseable.
@@ -171,8 +173,8 @@ missed (a fork you genuinely push original commits to, an archived repo you
 still want covered); a `!`-prefixed entry (`!owner/repo`) EXCLUDES one
 discovery found. Leave it empty to sweep exactly what discovery finds.
 
-A repo newly discovered as PUBLIC fires `publication_repo_newly_public` —
-the highest-risk moment, since nobody has swept it before — separately from
+A repo newly discovered as PUBLIC fires `publication_repo_newly_public`,
+the highest-risk moment, since nobody has swept it before, separately from
 the regular per-hit dedupe, and only once per repo.
 
 **LOCAL and CLOUD sweep differently, and this difference is load-bearing, not
@@ -181,14 +183,14 @@ throwaway dir and scans the clone with the plugin's own checker; that repo's
 own `scripts/leak-check.mjs` also runs only if the repo is listed in
 `publication_leak_strict_repos` AND its real origin is an https/ssh
 github.com URL owned by the operator or their orgs. That gate is the only
-control — the script runs as the operator and can read anything the
+control. The script runs as the operator and can read anything the
 operator can; its temp HOME is not isolation. CLOUD must NEVER clone: a cloud routine already runs from a fresh
 checkout of its OWN source repo, and cloning a SECOND copy of a repo into a
 temp dir and executing a script from it is exactly the "code from external"
-shape the cloud sandbox's classifier denies — **confirmed live**: the
+shape the cloud sandbox's classifier denies, **confirmed live**: the
 clone-based sweep was blocked outright in the actual cloud routine before
 this was fixed. So in the cloud, `detect.mjs` scans ONLY the one configured
-repo entry that IS this session's own checkout — in place, never fetched
+repo entry that IS this session's own checkout, in place, never fetched
 from or cloned as a second copy, after confirming `HEAD` matches origin's
 default branch, and always with `--no-derived` (no dev root in the cloud to
 derive real project names from anyway). Any OTHER configured repo is
@@ -203,7 +205,7 @@ already ran this in STEP 1 if `$AC` is the CURRENT plugin copy (it emits
 `publication_leak_sweep_note`, all dispatched below). **If `$AC` is an OLDER
 installed copy that predates this feature** (`$AC/scripts/lib/publication-sweep.mjs`
 does not exist), STEP 1 silently did not sweep. Fall back to running it
-directly instead of skipping it — and the fallback must obey the SAME
+directly instead of skipping it, and the fallback must obey the SAME
 local-vs-cloud rule above, using the CURRENT checkout's sweep library (this
 one, not `$AC`, since `$AC` is the one that's missing it):
 
@@ -256,11 +258,11 @@ fi
 ```
 
 The fallback has no baseline, so treat any hit it prints as unconfirmed-new
-and say so — do not claim dedupe you didn't run. This is a stopgap only
+and say so: do not claim dedupe you didn't run. This is a stopgap only
 until the installed plugin catches up; prefer the STEP 1 path whenever `$AC`
 supports it.
 
-## STEP 2.7 — cloud routines pinned to a model id
+## STEP 2.7: cloud routines pinned to a model id
 
 `detect.mjs` cannot see claude.ai cloud routines (no script can list them), and a routine created with a pinned id such as `claude-sonnet-5` keeps running that model after the alias moves on. This step covers them. It reads only; it never updates a routine.
 
@@ -268,7 +270,7 @@ If this session has the **RemoteTrigger** tool, call it with `action: "list"` an
 
 If the session does **not** have RemoteTrigger (always the case in a local scheduled task), say in one line that the cloud-routine pin check was not run locally and why. A skipped check is not a clean one: never report cloud routines as free of pins.
 
-## STEP 2.9 — decide step (local only)
+## STEP 2.9: decide step (local only)
 
 Detecting is not enough: every cycle should end in a decision someone sees. This step turns two things into "decide" findings for the findings store named in your task prompt (the store, its fields and its write procedure come from there; a run with no store prints each finding as a `FINDING: <title> | <detail> | <url>` line instead). It runs on EVERY local run, including a quiet one, and its findings are not printed as run output.
 
@@ -290,29 +292,29 @@ It prints `{ releases, quiet, counts, stale, notes }` (no network, no model). Ev
 4. **Stale signals.** Each `stale` entry is a scout signal unacknowledged for more than 7 days, with what it means and the recommended action (fix, ack with a reason, or retire the detector). Write its `docId` the same way (an existing doc: `lastSeen` only). A kind written here gets no separate per-signal doc from the plain hand-off step, and the SessionStart line no longer repeats it. Nothing is marked for these: they stay queued until the signal is acknowledged, fixed or retired.
 5. A non-empty `notes` list is a skipped part, not a clean one: say so in one line only if something else is printed.
 
-## STEP 3 — if `changed` is false AND lineup matches: stop. Emit nothing.
+## STEP 3: if `changed` is false AND lineup matches: stop. Emit nothing
 
 Not a summary, not a confirmation. Silence is the success case. (A STEP 2.7 finding counts as a change; the skipped-check line does not, so on an otherwise quiet day print nothing for it. STEP 2.9 writes to the store, not to this output, so it never ends the silence by itself.)
 
-## STEP 4 — dispatch, only for signals that fired
+## STEP 4: dispatch, only for signals that fired
 
 | Signal | Do |
 |---|---|
 | `harness_version_changed` | run the canary (below) and report the version delta; the detail names the source that moved (CLI on PATH or the desktop app bundle), and the canary runs for either; matchers may have been renamed |
 | `host_version_gate_reached` | info: every host (the CLI and the desktop bundle) reached the Claude Code version a pending decision waits for (`config/host-version-gates.json`); quote the gate and its note once, no other action |
 | `new_agent_type` | report the type; enforcement fails open on it and is quietly narrower than intended |
-| `zero_denials` | run the canary — zero across real spawn activity means guards may have stopped matching, not that behaviour is perfect |
+| `zero_denials` | run the canary: zero across real spawn activity means guards may have stopped matching, not that behaviour is perfect |
 | `model_retirement_approaching` | report which alias, in how many days, and which routing rows depend on it; recommend a replacement decision. The date is a "no sooner than" date: the table falls back to the replacement only when `tiers.<alias>.retired` is `true`, which the operator sets after confirming the alias no longer resolves |
 | `lineup_drift` | report the exact diff against `config/model-tiers.json`, field by field |
-| `inherited_model_spawns` | report the count; spawns with no model inherit the lead's tier — the mechanism behind unexamined premium fan-out |
-| `inherited_effort_spawns` | report the count; spawns in 24h that named no effort (neither the call nor the agent definition, which covers every built-in type) and so got an effort the harness chose (the lead session's effort on the lead's model; on a different model, that model's saved or default effort since Claude Code 2.1.317) — the effort half of inherited_model_spawns, invisible to it. Routing review |
+| `inherited_model_spawns` | report the count; spawns with no model inherit the lead's tier, the mechanism behind unexamined premium fan-out |
+| `inherited_effort_spawns` | report the count; spawns in 24h that named no effort (neither the call nor the agent definition, which covers every built-in type) and so got an effort the harness chose (the lead session's effort on the lead's model; on a different model, that model's saved or default effort since Claude Code 2.1.317), the effort half of inherited_model_spawns, invisible to it. Routing review |
 | `project_agent_drift` | report each project and what drifted. Only agents that declare `routingType: <task type>` in their frontmatter are compared with the table (below / above / effort inherited / unknown type), plus writer agents with no `routingType: code-review` agent on the same model at an equal or higher effort. Projects: `~/.claude.json`'s `projects` map and this run's cwd. Run `node "$AC/scripts/audit.mjs" --dir <project> --only agent-defs` for the detail; never edit another project's agents from the routine |
 | `session_churn` | report the counts. Read from `session-churn.jsonl`, written offline by `node "$AC/scripts/transcript-harvest.mjs" --churn` (aggregates only: effort switches, runs of 3+ consecutive tool errors, correction prompts, review rounds and writer spawns per lead session per day). Fires when 2+ session-days in 7 crossed a threshold (effort_switches>=3, tool_error_runs>=2, corrections>=3, review_rounds>=4 and more than 2 per writer spawn that day). Routing review: were those sessions' workers sized too low? With dispatch `manual-check` instead, it says the file is missing (and there is spawn activity) or older than 2 days: STEP 1's `--churn` refresh is not running. Report that; never read it as no churn |
 | `budget_notices` | report the counts (dispatch none, informational). Session budget notices (`session-budget.jsonl`: the lead was told a session passed another multiple of `session_budget_units`) and subagent context notices (`subagent-context.jsonl`: a worker's context passed `subagent_context_notice_tokens`, or it compacted; mid-run versus caught only at stop). Mention a day with many compaction notices: it means workers are being given more than a 200K window holds, so briefs should be narrower |
 | `feature_deprecation_candidates` | informational (dispatch none): the newest feature ledger (`state/ledger/ledger-*.json`, written weekly in the background through the resource queue) lists features that are deprecation candidates: not proven or no measure for 3 periods in a row, or costing more than they save for 2. Report the feature names and reasons and the `.html` report path as a decision for the operator; nothing is switched off by the ledger. Silent when there are none |
 | `long_runs` | informational (dispatch none): workers that passed the long-run mark (150 steps, then every 100) in the last 24 hours, one entry per worker with the highest mark, and for a worker that ended its summary row (type, rung, steps, minutes, the tools it used, failed Bash commands, brief length). Report the count and the lines as a question to look at ("why did it take so long"), never as a failure or something to stop: nothing here limits a worker. Detail: `node "$AC/scripts/long-runs.mjs" --since 24h`. Silent when there were none |
 | `harness_version_unreadable` | report it; do not guess |
-| `plugin_version_behind` | the installed plugin is older than the latest AVAILABLE version (locally the marketplace clone, in the cloud this routine's own checkout of the marketplace repo; never fires for an older or unreleased checkout running this scout). Cloud: the claude.ai plugin directory needs its **Sync** pressed on the marketplace page — cloud sessions are running the old guards until then. Local: `claude plugin update --scope user`, restart. Read from the user-scope record only |
+| `plugin_version_behind` | the installed plugin is older than the latest AVAILABLE version (locally the marketplace clone, in the cloud this routine's own checkout of the marketplace repo; never fires for an older or unreleased checkout running this scout). Cloud: the claude.ai plugin directory needs its **Sync** pressed on the marketplace page. Cloud sessions are running the old guards until then. Local: `claude plugin update --scope user`, restart. Read from the user-scope record only |
 | `plugin_copy_stale` | an installed copy of the plugin has been behind the marketplace version for more than 6 hours: the CLI cache entry in `installed_plugins.json`, or the desktop app's own copy (`<desktop data>/rpm/<acct>/<org>/plugin_<id>/`, which Desktop Code-tab sessions run and which `claude plugin update` never touches). Dispatch `plugin-update` for the CLI copy (the same remedy as `plugin_version_behind`, plus the age) and `desktop-plugin-refresh` for the desktop copy. Name the copy and the sessions affected, then give the signal's own fix. For the desktop copy that is: disable, then re-enable, agent-companion in the desktop app's plugin manager (not `claude plugin uninstall`, which wipes the plugin options), then idle desktop sessions pick up the current copy on their next turn (a session that is mid-turn, after that turn); confirm with `/ac version` (verified 2026-10-02: the stale copy was removed and the desktop sessions then ran the CLI cache copy, so a later `claude plugin update` covers them). The lag is counted from the oldest newer release (release commit when the marketplace clone has history, else the CHANGELOG date, which is day-level, so the signal can lag a release by up to a day). `node "$AC/scripts/version.mjs"` (`/ac version`) shows every copy. Not fired in the cloud |
 | `plugin_project_copy` | one or more project- or local-scope `agent-companion` records exist in `installed_plugins.json`; the plugin must run from ONE install per machine, the user-scope record. They are made when a project's tracked `.claude/settings.json` (or `settings.local.json`) enables the plugin, one per repo root and per worktree, and they freeze at the version they got. `plugin_version_behind` and `plugin_copy_stale` read the user-scope record only, so these records never raise them. ONE signal lists each record's project folder and the settings file that recreates it (when found); the scout scrubs absolute paths out of signals, so `node "$AC/scripts/version.mjs"` prints the full paths. Report it; the fix is per project: remove the `agent-companion` line from `enabledPlugins` in that settings file (the user settings already enable it), then remove the record from `installed_plugins.json` (edit the file; not `claude plugin uninstall`, which wipes the plugin options). Never update a project-scope copy. Dispatch `plugin-project-copy`. Not fired in the cloud |
 | `scout_copy_stale` | the scout itself ran from a copy older than the marketplace's (a scheduled task pointed at an old checkout skips every check added since). Report both versions; remedy: update that checkout, or point the scheduled task at the marketplace copy (dispatch plugin-update). Never fires in the cloud |
@@ -339,13 +341,13 @@ Not a summary, not a confirmation. Silence is the success case. (A STEP 2.7 find
 | `stale_copy_loaded` | severity high. Spawns in the last 24h came from a session that loaded AFTER a version newer than its guard was installed (a load at least 5 min after its scope's latest update, or the plugin cache showing the guard's own version was already replaced before it loaded), yet it runs the older guard: a stale copy was loaded (the 2026-09-24 incident shape). Report both versions and the sessions named. Remedy: remove the stale agent-companion entry in the desktop plugin manager, `/reload-plugins`, verify with a trivial ladder spawn; fresh session if that still fails |
 | `session_outdated` | severity low, informational (dispatch none). A session that loaded BEFORE the latest install still runs the version installed then: an old session, not a stale copy. Fires only for a session loaded 24 h or more (at its latest spawn) that has missed two or more updates. Report it with its own remedy: restart or `/reload-plugins` that session to pick up the installed version. Never give the remove-entry remedy for it |
 | `session_load_unknown` | severity low, informational. A count only: "N sessions with unknown load time" ran a guard older than their install, and could not be judged either way. Report the count; no remedy |
-| `enforcement_silent` | report which day(s) and their status; transcripts show real `Agent` spawns but `spawns.jsonl` has no matching rows for that day — the guard may have stopped recording (renamed matcher, exception before the append, telemetry flag off) even though spawning itself is fine. Run `node "$AC/scripts/audit.mjs" --only telemetry-coverage,guard-canary` for the detail |
-| `publication_leak` | report each repo/file/line/label, and that it is a NEW hit (not previously accepted) in a repo listed under `publication_leak_repos` — a real name reached origin past the local pre-push gate. This needs a human decision (genericize and push a fix, or accept and let it fall into the baseline); do not edit or push on the routine's own authority |
-| `publication_leak_sweep_error` | report which repo(s) the sweep could not reach and why (bad path/URL, missing `scripts/leak-check.mjs` in that repo, clone failure, or — cloud only — the checkout's `HEAD` not matching origin's default branch) — a repo listed in the option that can no longer be swept is itself a finding, not silence |
-| `publication_leak_sweep_note` | two cases, both informational and each fired only ONCE per change (not daily): (1) cloud only, when the SET of skipped repos changes — which configured repo(s) aren't swept because they aren't this cloud session's own checkout; (2) local only, when gh discovery is unavailable (not installed / not authenticated) and the message changes — the sweep degraded to `~/.claude.json`-or-dev-root discovery only, missing any public repo `gh` alone would have found |
-| `publication_repo_newly_public` | a repo discovery just found is being swept for the FIRST time — the highest-risk moment, since nobody has ever checked it. Report the repo(s) by name; this needs a look, not necessarily action — most of the time it just means "yes, that's expected," but the one time it isn't is exactly what this exists to catch |
+| `enforcement_silent` | report which day(s) and their status; transcripts show real `Agent` spawns but `spawns.jsonl` has no matching rows for that day: the guard may have stopped recording (renamed matcher, exception before the append, telemetry flag off) even though spawning itself is fine. Run `node "$AC/scripts/audit.mjs" --only telemetry-coverage,guard-canary` for the detail |
+| `publication_leak` | report each repo/file/line/label, and that it is a NEW hit (not previously accepted) in a repo listed under `publication_leak_repos`: a real name reached origin past the local pre-push gate. This needs a human decision (genericize and push a fix, or accept and let it fall into the baseline); do not edit or push on the routine's own authority |
+| `publication_leak_sweep_error` | report which repo(s) the sweep could not reach and why (bad path/URL, missing `scripts/leak-check.mjs` in that repo, clone failure, or, cloud only, the checkout's `HEAD` not matching origin's default branch). A repo listed in the option that can no longer be swept is itself a finding, not silence |
+| `publication_leak_sweep_note` | two cases, both informational and each fired only ONCE per change (not daily): (1) cloud only, when the SET of skipped repos changes: which configured repo(s) aren't swept because they aren't this cloud session's own checkout; (2) local only, when gh discovery is unavailable (not installed / not authenticated) and the message changes: the sweep degraded to `~/.claude.json`-or-dev-root discovery only, missing any public repo `gh` alone would have found |
+| `publication_repo_newly_public` | a repo discovery just found is being swept for the FIRST time, the highest-risk moment, since nobody has ever checked it. Report the repo(s) by name; this needs a look, not necessarily action. Most of the time it just means "yes, that's expected," but the one time it isn't is exactly what this exists to catch |
 
-**Canary** — proves the guards still fire rather than merely exist:
+**Canary**: proves the guards still fire rather than merely exist:
 
 ```bash
 node "$AC/scripts/audit.mjs" --only guard-canary,harness-drift,routing-doc
@@ -359,7 +361,7 @@ canaries (`evals/`, a real-model `claude plugin eval` suite, about $2-3):
 Details are in docs/BENCHMARK.md "Routing eval suite". Do not execute it:
 it spends real model budget, and this routine is deterministic by design.
 
-**Sweep canary** — run this as part of STEP 2.5 whenever `publication_leak_repos`
+**Sweep canary**: run this as part of STEP 2.5 whenever `publication_leak_repos`
 is non-empty, even on a day the sweep itself found nothing: a sweep that stays
 silent because it is broken looks identical to one that is silent because
 everything is clean, and only the canary tells them apart.
@@ -375,20 +377,20 @@ fi
 ```
 
 Exit 0 with `OK` on stdout = the sweep pipeline works. Any other exit is
-itself a finding — report it verbatim as "leak sweep broken: <reason>", even
+itself a finding: report it verbatim as "leak sweep broken: <reason>", even
 on an otherwise quiet day; never let a broken canary pass as silence. **This
-includes the environment refusing to run the canary command at all** — a
+includes the environment refusing to run the canary command at all**: a
 cloud classifier denial, a permission refusal, a timeout, anything that means
 this bash block did not complete and print `OK`. Treat "the canary did not
 run" exactly the same as "the canary ran and failed": report "leak sweep
 broken: canary did not run (<what happened>)". A canary you could not run is
-not evidence the sweep works — the cloud production sweep in this file was
+not evidence the sweep works. The cloud production sweep in this file was
 specifically redesigned (STEP 2.5, in-place, no clone) after the ORIGINAL
 clone-based approach was denied by exactly this kind of cloud classifier, so
 a denial here is a real, expected failure mode to report, not a fluke to
 shrug off.
 
-## STEP 5 — deliver
+## STEP 5: deliver
 
 1. Print the findings as this run's visible output: what changed, what it means, and the exact next action, one screen maximum. Lead with anything that means enforcement is currently weaker than believed.
 2. **PushNotification** if ≥1 signal fired. Skip silently only if the tool is genuinely unavailable.
@@ -396,6 +398,6 @@ shrug off.
 
 ## Rules
 
-- Every signal here is deterministic by design. Your judgement is for what a signal WARRANTS, not for whether something changed — if you find yourself deciding "that probably isn't a real change," it is.
+- Every signal here is deterministic by design. Your judgement is for what a signal WARRANTS, not for whether something changed. If you find yourself deciding "that probably isn't a real change," it is.
 - A `SKIP` from the audit is not a `PASS`. If a check you expected to run could not, that is itself the finding.
-- Do not modify `config/model-tiers.json`, agent definitions, or any repo from this routine. Report the precise change; leave the edit to a session that can review and commit it. The memory vault sync above is the one deliberate exception — it commits to its OWN separate repository, never to `agent-templates` or any project repo, and never writes to the live memory corpus itself (see the ADR).
+- Do not modify `config/model-tiers.json`, agent definitions, or any repo from this routine. Report the precise change; leave the edit to a session that can review and commit it. The memory vault sync above is the one deliberate exception: it commits to its OWN separate repository, never to `agent-templates` or any project repo, and never writes to the live memory corpus itself (see the ADR).

@@ -5,7 +5,7 @@ description: One-time agent-companion setup: verify the install, set options, sc
 
 # Set up agent-companion
 
-Installing the plugin turns on the hooks. It does **not** schedule the scout —
+Installing the plugin turns on the hooks. It does **not** schedule the scout,
 the daily check that notices when the harness, the model lineup, or the guards
 drift. That has to be scheduled, and scheduled **twice**, because the two
 places it can run see different data. Setup is the four steps below; each is
@@ -21,17 +21,17 @@ AC="$(ls -d "$HOME"/.claude/plugins/marketplaces/*/plugins/agent-companion 2>/de
 node "$AC/scripts/audit.mjs" --only plugin-manifest,guard-canary
 ```
 
-`guard-canary` must PASS. If it SKIPs, the hooks are not wired — usually a
+`guard-canary` must PASS. If it SKIPs, the hooks are not wired, usually a
 stale marketplace cache. The fix, in order, is `claude plugin marketplace update
 <marketplace>`, then `claude plugin update agent-companion@<marketplace> --scope user`, then
-`/reload-plugins` — verified 2026-09-18 to load an updated version (hooks,
+`/reload-plugins`, verified 2026-09-18 to load an updated version (hooks,
 skills, and config) into a RUNNING session on both desktop and CLI, no restart,
 as long as Claude Code is >= 2.1.260; a restart is the fallback where the
 command is unavailable. Re-run the canary. Prefer update-then-reload over
 uninstall-and-reinstall: a CLI `claude plugin uninstall` wipes this plugin's
 `pluginConfigs`, so any chosen options silently revert to defaults. If the
 plugin is also used from claude.ai, its marketplace cache is separate and has
-to be removed and re-added there — the local update sequence above does not
+to be removed and re-added there. The local update sequence above does not
 reach it. The README's "five stale-state traps" section covers the variants.
 
 The plugin belongs at **user scope only**, one install per machine. If the
@@ -49,46 +49,46 @@ differs from the default, `/ac settings get <option>` shows where a value comes
 from, `/ac settings where` prints the paths). It refuses an unknown name, a value
 of the wrong type and a `sensitive` option. The older place still works and is
 read after the settings home: a toggle under
-`pluginConfigs.<qualified-plugin-id>.options` in `settings.json` — the `options`
-wrapper is required, omitting it fails silently, and `pluginConfigs` only takes
+`pluginConfigs.<qualified-plugin-id>.options` in `settings.json`. The `options`
+wrapper is required (omitting it fails silently), and `pluginConfigs` only takes
 effect in user or managed scope. A user who already has options there can run
 `/ac settings migrate --dry-run`, then `/ac settings migrate`, to copy them into
 the settings home (it never edits `settings.json`; it lists the keys that can now
 be removed). The README's "Settings" section has the order the sources are read
 in. The defaults are the recommended ones. Two are worth a conscious decision:
 
-- `telemetry_endpoint` — empty means telemetry stays on this machine. Set it
+- `telemetry_endpoint`: empty means telemetry stays on this machine. Set it
   only if an Agent Audit ingest exists to receive it; the token goes in the
   `AGENT_AUDIT_TOKEN` environment variable, never in plugin config.
-- `premium_max_concurrent` — the Fable/Opus instance cap. Default 2.
-- `inherit_guard` — `"warn"` (default) or `"block"`. Block denies a spawn
+- `premium_max_concurrent`: the Fable/Opus instance cap. Default 2.
+- `inherit_guard`: `"warn"` (default) or `"block"`. Block denies a spawn
   that would inherit BOTH model and effort from a premium-tier lead (opus,
   fable, mythos) with no `WEIGHT:` line and no `TYPE:` the table knows
   (un-TYPEd Explore/Plan spawns included); the deny says what to add.
-- `capacity_probe` — deprecated since 0.36.1, no effect (the line now comes with `shared_resources_line`). A session-start line estimating how many concurrent Claude Code SESSIONS (not individual subagents/teammates, which run in-process) THIS machine can carry, from free memory and cpu count, with a policy of idle-teammates-ok or stop-between-rounds. Useful alongside `premium_max_concurrent` when sizing fan-out width: `node scripts/capacity.mjs --text`.
-- `publication_leak_sweep` — EMPTY/OFF BY DEFAULT (fully disabled, silent,
+- `capacity_probe`: deprecated since 0.36.1, no effect (the line now comes with `shared_resources_line`). A session-start line estimating how many concurrent Claude Code SESSIONS (not individual subagents/teammates, which run in-process) THIS machine can carry, from free memory and cpu count, with a policy of idle-teammates-ok or stop-between-rounds. Useful alongside `premium_max_concurrent` when sizing fan-out width: `node scripts/capacity.mjs --text`.
+- `publication_leak_sweep`: EMPTY/OFF BY DEFAULT (fully disabled, silent,
   zero git/API activity). The master switch for the daily scout's
-  after-the-fact backstop against a real-name leak reaching origin — not a
+  after-the-fact backstop against a real-name leak reaching origin, not a
   substitute for a local pre-push gate. `publication_leak_repos` (extra/
   exclude list), `publication_leak_strict_repos` (opt in to derived-name/
-  prefix + git-sha-like, and — combined with `publication_leak_owners` — the
+  prefix + git-sha-like, and, combined with `publication_leak_owners`, the
   only way a swept repo's own script is ever executed), `publication_leak_owners`
   (trusted owner override when `gh` is unavailable), and
   `publication_leak_token_file` are all related options. See
-  "Publication-leak sweep" below before turning this on.
+  [publication-leak-sweep.md](publication-leak-sweep.md) before turning this on.
 
-## 2. Schedule the local scout — desktop scheduled task
+## 2. Schedule the local scout: desktop scheduled task
 
 **Why local:** the stateful signals (harness version delta, zero denials across
 real spawn activity, inherited-model spawns, unknown agent types) live in
 `~/.claude/plugins/data/agent-companion-<marketplace>/`. Only a session on this
 machine can read them.
 
-Use the desktop app's `scheduled-tasks` MCP — the `schedule` skill wraps it —
+Use the desktop app's `scheduled-tasks` MCP (the `schedule` skill wraps it)
 with `create_scheduled_task`:
 
 - `taskId`: `agent-companion-scout`
-- `cronExpression`: **local** time, e.g. `45 6 * * *` — daily, a little before
+- `cronExpression`: **local** time, e.g. `45 6 * * *`, daily, a little before
   the cloud run so a morning session sees both
 - `prompt`: the body of `routines/calibration-scout-daily.md` from the plugin,
   with `{{MARKETPLACE_REPO}}` replaced by the `owner/repo` the plugin ships from
@@ -108,7 +108,7 @@ high that way, because an interactive session had last used Fable). After the
 task exists, tell the user to add one line to its frontmatter, right after
 `description:`, in `~/.claude/scheduled-tasks/agent-companion-scout/SKILL.md`:
 
-```
+```yaml
 model: opus
 ```
 
@@ -127,10 +127,10 @@ open** (a missed run fires on next launch), and its last result is surfaced at
 the start of the next interactive session by the `scout-surface` hook, so a
 signal is not lost if nobody reads the run.
 
-If a task with that id already exists, `update_scheduled_task` it — never
+If a task with that id already exists, `update_scheduled_task` it: never
 create a duplicate.
 
-## 3. Schedule the cloud scout — claude.ai routine
+## 3. Schedule the cloud scout: claude.ai routine
 
 **Why cloud:** the lineup and pricing diff needs the web, and the cloud run
 happens whether or not any machine is on. It runs from the repo checkout, so
@@ -158,15 +158,15 @@ Use the Claude Code `schedule` skill, which calls `RemoteTrigger`:
 - `events[0].data.message.content`: the same hydrated prompt as step 2
 
 **Check `mcp_connections` in the create response.** The API attaches every
-connector on the account by default — Gmail, Drive, Calendar, whatever is
-connected — to a routine that only reads docs. Clear them immediately with an
+connector on the account by default (Gmail, Drive, Calendar, whatever is
+connected) to a routine that only reads docs. Clear them immediately with an
 `update` carrying `{"clear_mcp_connections": true}`; the scout needs none, and
 a prompt rule against sending email is not a substitute for not holding the
 handle.
 
-Then `run` it once and read the run log — a first run you can read beats
+Then `run` it once and read the run log: a first run you can read beats
 trusting that tomorrow's will fire. Routines cannot be deleted from the CLI;
-that is https://claude.ai/code/routines.
+that is <https://claude.ai/code/routines>.
 
 ## 4. Prove it
 
@@ -177,7 +177,7 @@ node "$AC/scripts/audit.mjs" --dir <project> --only guard-canary,routing-doc,age
 Then start a fresh session: the `scout-surface` hook should say nothing on a
 quiet day and one line per signal otherwise.
 
-## 5. Short form — `/ac`
+## 5. Short form: `/ac`
 
 Plugin skills are namespaced by the plugin's name, so the full form is
 `/agent-companion:recommend`. A skill *inside* the plugin cannot escape that.
@@ -189,10 +189,10 @@ and `/ac recommend …`, `/ac evaluate …`, `/ac routing`, `/ac audit …`,
 mkdir -p "$HOME/.claude/skills/ac" && cp "$AC/shims/ac/SKILL.md" "$HOME/.claude/skills/ac/SKILL.md"
 ```
 
-It is a pointer, not a copy — it forwards to the plugin skill and never
+It is a pointer, not a copy: it forwards to the plugin skill and never
 re-implements one. Re-run the copy after a plugin update that changes it.
 
-## If ladder agents won't spawn — user-level fallback (documented, never auto-run)
+## If ladder agents won't spawn: user-level fallback (documented, never auto-run)
 
 Observed (2026-09-24): `agent-companion:ac-opus-low` (or the bare `ac-opus-low`)
 can fail with "Agent type not found" even right after a `/reload-plugins` that
@@ -274,7 +274,7 @@ If that still does not register the ladder, `scripts/install-ladder-agents.mjs`
 is the fallback: it copies the ladder's `agents/ac-*.md` files to **user-level**
 agent definitions at `~/.claude/agents/`, a separate registration path from a
 plugin's own `agents/` directory. **This session never runs it for you and
-never installs anything without your explicit yes** — offer it, and only run
+never installs anything without your explicit yes**. Offer it, and only run
 `--yes` after you say to:
 
 ```bash
@@ -287,23 +287,23 @@ What it guarantees, enforced by the script itself, not just documented here:
 - **No write without `--yes`.** The default (or `node install-ladder-agents.mjs`
   alone) only prints a plan.
 - **Name collisions are never overwritten.** A file already at
-  `~/.claude/agents/ac-opus-low.md` that this script did not itself install —
-  or one it installed that you have since hand-edited — is always SKIPPED and
+  `~/.claude/agents/ac-opus-low.md` that this script did not itself install,
+  or one it installed that you have since hand-edited, is always SKIPPED and
   listed separately in the plan, never silently replaced.
 - **Update path:** re-running with `--yes` refreshes only the files it
   installed before AND that still match what it wrote (tracked in
-  `~/.claude/agents/.agent-companion-ladder-manifest.json`) — the way a plugin
+  `~/.claude/agents/.agent-companion-ladder-manifest.json`), the way a plugin
   update that regenerates a rung's description reaches a user-level copy.
   Anything you changed since is left alone.
 - **Uninstall path:** `--uninstall` (plan) / `--uninstall --yes` (apply) removes
   only manifest-tracked files whose content still matches what was installed;
   a hand-edited copy survives uninstall untouched, on purpose. Uninstalling
-  the PLUGIN does not remove these — they are a separate, user-level path, and
+  the PLUGIN does not remove these: they are a separate, user-level path, and
   this script (or a manual `rm`) is the only way to take them back out.
 
 **UNVERIFIED, recorded here rather than assumed:** whether a user-level agent
 definition actually registers **mid-session** (without starting a fresh one)
-is not confirmed by this track — the script only makes the files exist in the
+is not confirmed by this track: the script only makes the files exist in the
 right place. Test that separately: after `--yes`, try a trivial spawn of the
 BARE `ac-opus-low` in the SAME session first (a user-level copy registers
 under its bare name; `agent-companion:ac-opus-low` exercises the plugin copy,
@@ -323,10 +323,10 @@ sessions: the app runs them with the auto-updater switched off, so the daily
 local scout runs the two built-in commands (`claude plugin marketplace update`,
 `claude plugin update`) at the start of each run. The plugin adds only a
 notice (`version_notice`, default on): at session start, and again on the
-first prompt after, it says when ANY installed plugin — not just this one —
+first prompt after, it says when ANY installed plugin, not just this one,
 was updated after this session last loaded its plugins, because "installed"
 and "loaded" differ by a `/reload-plugins` (or restart) nobody is reminded to
-run — and a stale parent session's sub-agents inherit its stale hooks too.
+run, and a stale parent session's sub-agents inherit its stale hooks too.
 
 ### One install per machine: user scope only
 
@@ -350,10 +350,10 @@ the `enabledPlugins` line first, then the record from
 uninstall`, which wipes the plugin options). Updating is `claude plugin update
 agent-companion@<marketplace> --scope user`; never update a project copy.
 
-### Install the global hook — makes the checker itself un-stale-able
+### Install the global hook: makes the checker itself un-stale-able
 
-`version_notice`'s checker lives inside the plugin, so — like every other
-hook — it is bound to whichever installed-plugin-cache folder a session
+`version_notice`'s checker lives inside the plugin, so, like every other
+hook, it is bound to whichever installed-plugin-cache folder a session
 loaded at startup: a stale session runs a stale checker. One command installs
 it instead as a user-level hook at a fixed path
 (`~/.claude/hooks/agent-companion-staleness.mjs`) that never needs updating,
@@ -366,7 +366,7 @@ node "$AC/scripts/install-global-hooks.mjs"
 
 Idempotent (safe to re-run), backs up `settings.json` first, and `--dry-run`
 previews the change without touching anything. `--uninstall` removes it.
-Optional — `version_notice` already works without it, just one
+Optional: `version_notice` already works without it, just one
 `/reload-plugins` behind on the one thing only a fresh load can see.
 
 ### Optional: re-inject saved state after compaction (ask first)
@@ -381,7 +381,7 @@ now finds the scratchpad by session id (the checkpoint marker, then
 Not installed by default. OFFER it and run it only after the operator says
 yes. It adds a user-level SessionStart hook (matcher `compact`) that, after a
 compaction, re-injects the first non-empty file of: the session scratchpad's
-`SESSION-STATE.md`, `<cwd>/HANDOFF.md`, `<cwd>/.claude/HANDOFF.md` —
+`SESSION-STATE.md`, `<cwd>/HANDOFF.md`, `<cwd>/.claude/HANDOFF.md`,
 capped at 9,500 chars (Claude Code caps hook context at 10,000), keeping
 the end. Run `--status` first: if an equivalent personal hook is already
 configured, the installer says so and installs nothing (no double injection).
@@ -426,106 +426,17 @@ node "$AC/scripts/install-compact-instructions.mjs" --uninstall  # removes it ag
 ```
 
 Releasing: bump `version` in **both** `plugin.json` and the plugin's entry in
-`marketplace.json` — Claude Code reads the first, the claude.ai plugin
+`marketplace.json`: Claude Code reads the first, the claude.ai plugin
 directory keys on the second, and the manifest check fails if they differ.
 
 ## Publication-leak sweep (optional)
 
-Off by default via the `publication_leak_sweep` master switch — this feature
-clones/fetches repos and, locally, calls the GitHub API, so it needs an
-explicit opt-in. Once on, the daily scout checks what is actually
-PUBLISHED — not the local working tree — for a real-name leak that slipped
-past a local pre-push gate, across repos it finds FOR YOU:
-
-- every public repo you can push to (owned + org-member), via `gh` if
-  installed and authenticated — archived repos and forks are skipped;
-- every path in `~/.claude.json`'s `projects` map that resolves to a git
-  repo with a public GitHub origin AND whose owner is you or one of your
-  orgs (see `publication_leak_owners` below — a repo merely cloned locally
-  is never swept just because it sits on disk), worktrees deduping to their
-  main checkout — falling back to a dev-root walk only if `~/.claude.json`
-  is missing or unparseable.
-
-You never have to list repos by hand. `publication_leak_repos` is now an
-extra/exclude list ON TOP of that discovery: a plain entry (`owner/repo`, a
-URL, or a local path) adds one discovery missed; a `!`-prefixed entry
-(`!owner/repo`) excludes one discovery found. Leave it empty to sweep
-exactly what discovery finds.
-
-**A swept repo's own code is NEVER executed by default.** Locally, the scout
-clones each covered repo's default branch AS PUBLISHED into a throwaway dir
-and scans it with the PLUGIN's own generic checker only — that is the only
-checker that runs unless you opt a repo in twice: it must be listed in
-`publication_leak_strict_repos` AND the URL it is actually cloned from (a
-local checkout's real `origin`, never the configured text or a directory
-name) must be an `https://` or ssh (`ssh://git@github.com/…` or
-`git@github.com:…`) github.com URL owned by you or one of your orgs
-(`publication_leak_owners`) — `http://`, `git://`, `file://` and a bare
-`github.com/owner/repo` (which git treats as a local path) never qualify.
-Only then does that repo's own `scripts/leak-check.mjs` also run. **That
-listing plus the verified https/ssh github.com owner is the only control —
-there is no isolation.** The script gets a trimmed environment (PATH/TEMP/
-SYSTEMROOT-style vars and the sweep's own LEAK_CHECK_* only) and a HOME that
-points at an empty temp dir, but it runs as you and can read anything you
-can, credential files under your real home included. Only list repos whose
-code you would run anyway. In the cloud, target-script execution is
-unaffected by that gate (the cloud only ever scans the session's own
-checkout in place, never a clone of anything — see below), but nothing there
-executes a SECOND repo's code either.
-
-**Local and cloud sweep differently, and it matters.** In the cloud, cloning
-a second copy of a repo and executing a script from it is exactly the "code
-from external" shape the cloud sandbox's classifier denies — confirmed live,
-the clone-based approach was blocked outright there. So the cloud sweep
-never clones: with no `publication_leak_repos` entry given, it defaults to
-sweeping the session's OWN checkout IN PLACE, but only if that checkout is
-actually public; with an entry given, it scans, in place, whichever ONE
-entry IS this session's own checkout (after confirming `HEAD` matches
-origin's default branch), always with `--no-derived` (no dev root in the
-cloud to derive real project names from anyway). Any other entry is reported
-once as `skipped`, not fetched or cloned. Cloud auto-discovery never runs at
-all — there is no dev root and gh is not assumed available there.
-
-Either way, `publication_leak` fires only for hits not already accepted in a
-prior run, and a still-present accepted hit re-fires at least once a week
-(so a missed notification is never permanently silent) — see the routine's
-dispatch table.
-
-**Not every class applies to every repo.** Derived project-name/prefix
-matching and git-sha-like only make sense for a repo whose whole PURPOSE is
-to be anonymous/generic — this repo, agent-templates, is the example. An
-ordinary product repo legitimately names the operator's own product
-everywhere (its own README, CHANGELOG, `wrangler.toml`, ...), and applying
-those two classes there is mostly noise (measured on 8 real swept repos:
-about 90% of hits were exactly this false-positive shape). So a repo only
-gets those two classes if it OPTS IN — automatically when it ships its own
-`scripts/leak-check.mjs` or carries a `.leak-check-strict` marker file at
-its root, or explicitly via `publication_leak_strict_repos` (this is CLASS
-SCOPE only — it does not by itself authorize executing that script; see
-above). Every repo, opted in or not, still gets the UNIVERSAL classes: private paths (every
-shape), the OS user handle, and the private token file. A strict repo also
-exempts a pinned GitHub Actions SHA (`uses: owner/action@<sha>`) from
-git-sha-like — that's ownership metadata a workflow is supposed to carry.
-
-This is a backstop, not a gate: it never blocks a push, it only notices one
-already live. Verify it actually works with the sweep canary before relying
-on it:
-
-```bash
-node "$AC/scripts/leak-sweep-canary.mjs"            # full mode
-node "$AC/scripts/leak-sweep-canary.mjs" --reduced   # cloud-shaped mode
-```
-
-Both must print `OK` and exit 0 — that proves the whole pipeline (clone,
-run the target's own script, parse hits, dedupe against a baseline) actually
-catches a synthetic leak, not just that the option exists. Both routine
-templates run this canary automatically whenever the option is set; a
-canary failure is reported as "leak sweep broken", never silently dropped.
+Off by default. Before turning on `publication_leak_sweep`, or when asked about it, read [publication-leak-sweep.md](publication-leak-sweep.md): it covers the options, the cloud and local modes, trust rules and the canary.
 
 ## What "set up" means
 
 A machine is set up when all four are true: canary PASSES, options are a
 decision rather than a default, a local task exists with a cron, a cloud
 routine exists with a cron and has one readable run. Anything less is
-"installed", which is not the same thing — an installed plugin whose scout
+"installed", which is not the same thing: an installed plugin whose scout
 never runs is exactly the silent drift it was built to catch.
