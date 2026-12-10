@@ -196,8 +196,9 @@ function finish(command, extra = {}) {
   const out = { hookEventName: 'PreToolUse' };
   let cmd = command ?? gateCommand ?? (origCommand ? input.command : null);
   // Final size guard: the cap applies to what is actually sent, after every rewriter has run, so chained rewrites cannot
-  // stack past it. Over the cap the call runs as the caller wrote it, as for a command already over the cap.
-  if (cmd && finalCap && cmd.length > finalCap && callerCommand !== null && cmd !== callerCommand) {
+  // stack past it. Over the cap the call runs as the caller wrote it. A caller command that was already over the cap is left to the
+  // rewriters, as on 0.36.10 (the step 0 safety rewrite of `git worktree remove` must still apply).
+  if (cmd && finalCap && cmd.length > finalCap && callerCommand !== null && callerCommand.length <= finalCap && cmd !== callerCommand) {
     row(hookPayload, { event: 'skipped', reason: 'size-cap', step: 'final', wrapped_chars: cmd.length });
     cmd = callerCommand;
     input = { ...input, command: callerCommand };

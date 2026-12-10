@@ -41,14 +41,15 @@ test('final cap: a wrap just under 26000 is made, one just over passes through u
   } finally { fx.cleanup(); }
 });
 
-test('final cap: gate then tail never send a command past the cap', () => {
+test('final cap: the gate rewrite stacked with the tail wrap never sends a command past the cap', () => {
   const fx = makeFixture();
   try {
     for (const n of [200, 3000, 9000, 11500, 12500, 14000]) {
-      const r = runHook('hooks/bash-tail.mjs', payload(tailCmd(n)), { env: env(fx, { [GATE]: 'rewrite' }) });
-      const out = r.json?.hookSpecificOutput;
-      const sent = out?.updatedInput?.command ?? tailCmd(n);
+      const cmd = `npm ci ${pad(n)}`; // npm ci is an install: the gate queues it, then the tail wraps the queued command
+      const r = runHook('hooks/bash-tail.mjs', payload(cmd), { env: env(fx, { [GATE]: 'rewrite' }) });
+      const sent = r.json?.hookSpecificOutput?.updatedInput?.command ?? cmd;
       assert.ok(sent.length <= 26000, `n=${n} sent ${sent.length}`);
+      if (n === 200) { assert.match(sent, /resource-queue\.mjs/); assert.match(sent, /ac-bash-tail/); }
     }
   } finally { fx.cleanup(); }
 });
@@ -63,5 +64,17 @@ test('final cap: an earlier rewriter that grows the command past the cap is drop
     // control: with the cap off the same rewrite is made
     const r0 = runHook('hooks/bash-tail.mjs', payload('nvm use 20.1.0'), { env: env(fx, { [CAP]: '0', CLAUDE_PLUGIN_OPTION_NODE_SWITCH_COMMAND: tpl }) });
     assert.ok(r0.json.hookSpecificOutput.updatedInput.command.length > 27000);
+  } finally { fx.cleanup(); }
+});
+
+test('final cap: a caller command already over the cap still gets the rewrite, as on 0.36.10', () => {
+  const fx = makeFixture();
+  try {
+    const caller = `nvm use 20.1.0; echo ${pad(27000)}`;
+    assert.ok(caller.length > 26000);
+    const r = runHook('hooks/bash-tail.mjs', payload(caller), { env: env(fx, { CLAUDE_PLUGIN_OPTION_NODE_SWITCH_COMMAND: 'echo switched-{version}' }) });
+    assert.equal(r.status, 0);
+    const sent = r.json?.hookSpecificOutput?.updatedInput?.command;
+    assert.ok(sent && sent.startsWith('echo switched-20.1.0;'), 'the node switch rewrite is applied to an over-cap caller command');
   } finally { fx.cleanup(); }
 });
