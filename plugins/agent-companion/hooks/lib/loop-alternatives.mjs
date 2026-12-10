@@ -53,12 +53,15 @@ export function loopDenyReason(kind, pluginRoot, { tool = 'Bash' } = {}) {
 /**
  * The deny text for a follow that nothing ends (hooks/lib/follow-wait.mjs, kind 'follow' in the busy-loop row): tail -f, tail -F,
  * Get-Content -Wait, docker logs -f. It names the same replacements as the loop table: one backgrounded wait, pr-wait.mjs for CI.
- * Not part of LOOP_KINDS: it is not a loop and its head differs.
+ * Not part of LOOP_KINDS: it is not a loop and its head differs. `tool` is the caller's tool: PowerShell gets the PowerShell form.
  */
-export function followDenyReason(pluginRoot) {
+export function followDenyReason(pluginRoot, { tool } = {}) {
+  const once = tool === 'PowerShell'
+    ? 'run ONE command with run_in_background that ends on its own, `Get-Content <file> -Wait | Select-Object -First 1` (put `Where-Object { $_ -match "<marker>" }` before the Select-Object to wait for a marker), with a timeout on the call, and read the result after the completion notice; '
+    : 'run ONE command with run_in_background that ends on its own, `timeout <s> tail -f <file> | grep -m1 <marker>`, and read the result after the completion notice; ';
   return '[agent-companion] Refused: following a log or output (tail -f, Get-Content -Wait, docker logs -f) with nothing that ends it is a watcher: ' +
-    'it holds the call open and loads the whole PC. Wait once, with a timeout, never in a watcher. ' +
-    'To wait for one line, run ONE command with run_in_background that ends on its own, `timeout <s> tail -f <file> | grep -m1 <marker>`, and read the result after the completion notice; ' +
+    'it holds the call open for as long as the file or container lives. Wait once, with a timeout, never in a watcher. ' +
+    'To wait for one line, ' + once +
     'or run the command that writes the log with run_in_background and a bound (`timeout <s> <cmd>`). ' +
     'For CI run node "' + root(pluginRoot) + '/scripts/pr-wait.mjs" <pr|branch|sha> with run_in_background.';
 }

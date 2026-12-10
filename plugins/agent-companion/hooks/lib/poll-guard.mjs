@@ -303,12 +303,12 @@ export function evaluate({ toolName, input, records, opts = {} }) {
 // body of a shell wrapper (`bash -c '...'`, `powershell -Command "..."`, an ssh remote command)
 // is a command and is scanned too; heredoc bodies are file text and are dropped.
 function stripQuoted(s) {
-  return s.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, '""');
+  return s.replace(/"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*'/g, '""');
 }
 function stripHeredocs(s) {
   return s.replace(/(<<-?[ \t]*(["']?)([A-Za-z_]\w*)\2[^\n]*)\n[\s\S]*?(?:\n[ \t]*\3[ \t]*(?=\n|$)|$)/g, '$1');
 }
-const Q = String.raw`("(?:\\.|[^"\\])*"|'[^']*')`;
+const Q = String.raw`("[^"\\]*(?:\\.[^"\\]*)*"|'[^']*')`;
 const WRAPPER_RES = [
   new RegExp(String.raw`\b(?:bash|sh|zsh|dash)(?:\.exe)?\s+(?:-\w+\s+)*?-\w*c\s+` + Q, 'gi'),
   new RegExp(String.raw`\b(?:powershell|pwsh)(?:\.exe)?\s+(?:-\w+\s+)*?-(?:c|command)\s+` + Q, 'gi'),
@@ -358,14 +358,15 @@ export function workerWaitPattern(command, { background = false } = {}) {
       if (wait) return { kind: 'loop' };
     }
     if (GH_CHECK_RES.some((re) => re.test(s))) return { kind: 'gh-check' };
-    // 0.36.11: a foreground follow that ends on its own (tail -f x | grep -m1 DONE) is a wait; hooks/lib/follow-wait.mjs refuses the ones that never end.
-    if (followEndsOnItsOwn(raw)) return { kind: 'follow' };
     const sl = SLEEP_RE.exec(s);
     if (sl) {
       if (sl[1] !== undefined) {
         if (Number(sl[1]) * UNIT_SECONDS[(sl[2] || 's').toLowerCase()] >= 5) return { kind: 'sleep' };
       } else if (sl[3] === undefined || Number(sl[3]) >= 5) return { kind: 'sleep' };
     }
+    // 0.36.11: a foreground follow that ends on its own (tail -f x | grep -m1 DONE) is a wait too; hooks/lib/follow-wait.mjs refuses the ones that never end.
+    // After the sleep test, so a mixed `sleep 60; tail -f x | grep -m1 y` keeps the kind it had on 0.36.10.
+    if (followEndsOnItsOwn(raw)) return { kind: 'follow' };
     return null;
   } catch {
     return null;
