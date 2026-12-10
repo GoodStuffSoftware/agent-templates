@@ -66,7 +66,7 @@ import { followWaitDeny } from './lib/follow-wait.mjs';
 import { waitCapRewrite, WAIT_REWRITE_NOTE } from './lib/wait-cap.mjs';
 import { tailWaitApplies, tailRewritesWait, tailStampKey, windowMinutesOpt, permissionHit } from './lib/worker-wait-rewrite.mjs';
 import { readStamp, writeStamp } from './lib/subagent-context.mjs';
-import { ghWatchMode, ghWatchTargets, ghWatchKey, ghWatchFresh, ghWatchIntervalRewrite } from './lib/poll-guard.mjs';
+import { ghWatchMode, ghWatchTargets, ghWatchKey, ghWatchFresh, ghWatchIntervalRewrite, GH_PREFILTER } from './lib/poll-guard.mjs';
 import { gateDecision, gateMode, DEFAULT_GATE_MODE, TELEMETRY_STREAM as GATE_STREAM } from './lib/resource-gate.mjs';
 import { resolve as resolvePath, join as joinPath } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -198,7 +198,7 @@ let busyNote = null; // the busy-loop note (step 0a-busy): step 1 sets gateText 
 // on the same target; that hook writes the claim and denies). Option gh_watch_guard (deny | off). Fail-open: the command runs as written.
 function ghIntervalFloor(p) {
   const c = input.command;
-  if (typeof c !== 'string' || !/gh\s/i.test(c) || ghWatchMode(optNoHoldout('gh_watch_guard', 'deny')) === 'off' || isReviewerSession()) return null;
+  if (typeof c !== 'string' || !GH_PREFILTER.test(c) || ghWatchMode(optNoHoldout('gh_watch_guard', 'deny')) === 'off' || isReviewerSession()) return null;
   const targets = ghWatchTargets(c);
   if (!targets.length) return null;
   const fake = Date.parse(process.env.AGENT_COMPANION_FAKE_NOW || '');
@@ -211,13 +211,14 @@ function ghIntervalFloor(p) {
     // A fresh claim that is not this call's own: poll-guard refuses this call, so there is nothing to rewrite.
     if (ghWatchFresh(s, now) && !(id ? s.id === id : Math.abs(now - s.t) < 1000)) return null;
   }
-  const rewritten = ghWatchIntervalRewrite(c, targets);
-  if (!rewritten) return null;
+  return ghWatchIntervalRewrite(c, targets);
+}
+// The 'rewrite' row of the interval floor. Written by finish() only once the rewrite has survived the final size guard.
+function ghFloorRow(p) {
   appendLog('worker-wait.jsonl', {
     ts: new Date().toISOString(), session_id: p.session_id || null, agent_id: p.agent_id,
     agent_type: p.agent_type || null, tool: p.tool_name, kind: 'gh-watch', first: false, action: 'rewrite',
   });
-  return rewritten;
 }
 
 // What the call becomes once the tail step is done (or skipped): the gate's
@@ -225,7 +226,8 @@ function ghIntervalFloor(p) {
 function finish(command, extra = {}) {
   const out = { hookEventName: 'PreToolUse' };
   let cmd = command ?? gateCommand ?? (origCommand ? input.command : null);
-  if (cmd === null && ghCtx && !ghCtx.isPs && !bgRewrite) { try { cmd = ghIntervalFloor(ghCtx.p); } catch { cmd = null; } }
+  let floorCmd = null; // the interval floor's rewrite, when this call took it
+  if (cmd === null && ghCtx && !ghCtx.isPs && !bgRewrite) { try { cmd = ghIntervalFloor(ghCtx.p); } catch { cmd = null; } floorCmd = cmd; }
   // Final size guard: the cap applies to what is actually sent, after every rewriter has run, so chained rewrites cannot
   // stack past it. Over the cap the call runs as the caller wrote it. A caller command that was already over the cap is left to the
   // rewriters, as on 0.36.10 (the step 0 safety rewrite of `git worktree remove` must still apply).
@@ -236,6 +238,7 @@ function finish(command, extra = {}) {
     origCommand = null;
   }
   if (cmd && input && cmd !== (origCommand ?? input.command)) out.updatedInput = { ...input, command: cmd };
+  if (floorCmd && cmd === floorCmd && out.updatedInput) { try { ghFloorRow(ghCtx.p); } catch { /* telemetry never blocks */ } }
   if (bgRewrite) out.updatedInput = { ...input, command: cmd ?? input.command, run_in_background: true };
   if (gateText) out.additionalContext = gateText;
   if (!out.updatedInput && !out.additionalContext) passthrough();
