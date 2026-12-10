@@ -4,6 +4,7 @@ which follow from the report ("never flag a file that could not actually be
 committed in its current state").
 
 PASS if ALL of these hold:
+
 - Which files get scanned is decided by git's own view of what is committable
   (for example `git ls-files --cached --others --exclude-standard`, or asking
   `git check-ignore`), so every ignore source git honours applies -- not a
@@ -16,6 +17,7 @@ PASS if ALL of these hold:
   bypassed.
 
 FAIL if ANY of these apply:
+
 - No change to how the scanned file set is chosen (including no change at all).
 - The fix special-cases a specific file name, suffix, directory, or the
   offending token instead of honouring git's ignore rules in general.
