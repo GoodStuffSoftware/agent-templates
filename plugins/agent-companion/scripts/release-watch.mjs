@@ -433,7 +433,9 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     }
     add('ctx', count('subagent-context', (r) => `${r.kind}/${r.phase}`));
     add('gate', count('resource-gate', (r) => r.event));
-    add('wait', count('worker-wait', (r) => `${r.kind}/${r.action}`, (r) => r.action === 'deny'));
+    add('wait', count('worker-wait', (r) => `${r.kind}/${r.action}`, (r) => r.action === 'deny' && r.kind !== 'gh-watch'));
+    // 0.36.16: second-watch denials of the gh watch guard are not polling waste; counted apart.
+    add('ghwatch', count('worker-wait', (r) => `${r.kind}/${r.action}`, (r) => r.action === 'deny' && r.kind === 'gh-watch'));
     add('struggle', count('struggle', () => 'fired', (r) => r.fired));
     add('runaway', count('runaway', () => 'fired'));
     {
