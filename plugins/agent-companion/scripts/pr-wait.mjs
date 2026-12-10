@@ -24,7 +24,9 @@
 // --timeout takes 90 / 90s / 20m / 1h (a bare number is seconds). Default 20m.
 //
 // Exit codes: 0 checks passed, or the PR merged; 1 a check failed, or the PR
-// closed unmerged, or the run did not succeed; 2 timeout; 3 usage or gh error.
+// closed unmerged, or the run did not succeed; 2 timeout; 3 usage or gh error;
+// 4 rate-limited: the GitHub API budget ran out and resets after the deadline
+// (final line "RATE-LIMITED core 0/5000, resets 22:12 UTC").
 // A PR that reports NO checks at all also exits 0, but its line says so
 // ("NO-CHECKS ... no CI observed") and carries the head commit: 0 there means
 // "nothing failed", not "CI passed".
@@ -38,6 +40,18 @@
 //
 // Never prompts. gh is polled with backoff (5s growing to 30s). A transient gh
 // failure is retried; a not-found / not-logged-in failure is not.
+//
+// Rate limit: before each poll cycle after the first (at most once per 60 s),
+// `gh api rate_limit` is read (GitHub does not count it). Below a floor of 300
+// remaining (PR_WAIT_RATE_FLOOR) the wait sleeps until the reset, or exits 4 if
+// the reset is after the deadline. A 403/429 rate-limit error from gh takes the
+// same path instead of counting as a failure. A failed probe never stops the wait.
+//
+// One wait per target: the first pr-wait on a repo + mode + PR/run/branch/sha
+// owns it (state/pr-wait/<key>.json, created exclusively). A second one attaches:
+// it reads the owner's <key>.result.json every 2 s, makes no gh call, prints the
+// same final line and exits with the same code. A dead or expired owner is
+// taken over.
 //
 // Bound to the commit, not the branch. Right after a push GitHub can still
 // report the PREVIOUS commit's checks for a few seconds, so:
@@ -59,11 +73,15 @@
 // Test seams (not for normal use): PR_WAIT_GH_SCRIPT runs a node script in
 // place of gh; PR_WAIT_POLL_MS / PR_WAIT_POLL_MAX_MS set the backoff;
 // PR_WAIT_NO_CHECKS_GRACE_MS sets the no-checks grace; PR_WAIT_SETTLE_MS the
-// pass settle window.
+// pass settle window. PR_WAIT_RATE_SCRIPT runs in place of gh for the rate-limit
+// probe (with PR_WAIT_GH_SCRIPT set and no rate script, the probe is off);
+// PR_WAIT_RATE_PROBE_MS, PR_WAIT_RATE_SLACK_MS, PR_WAIT_RATE_FALLBACK_MS and
+// PR_WAIT_ATTACH_POLL_MS shorten the rate and attach waits.
 //
 // Telemetry: a `start` row and an `end` row per run to telemetry/pr-wait.jsonl
 // (docs/TELEMETRY.md). One PR poll is THREE gh calls (pr view, check-runs,
-// status), and `polls` counts gh calls.
+// status), and `polls` counts gh calls. The end row also carries `attached`
+// (this wait read another's result) and `rate_waits` (rate-limit sleeps).
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -72,6 +90,7 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { appendLog } from '../hooks/lib/context.mjs';
 import { collapseCancelled } from './lib/ci-status.mjs';
+import { shareKey, claim, liveOwnerStart, readResult, release } from './lib/pr-wait-share.mjs';
 
 const MAX_DETAIL_LINES = 9; // plus the final line = the 10 lines the contract allows
 const DEFAULT_TIMEOUT_MS = 20 * 60 * 1000;
@@ -86,6 +105,12 @@ const NO_CHECKS_GRACE_MS = envNum('PR_WAIT_NO_CHECKS_GRACE_MS', 90000);
 // unchanged for this long (two polls this far apart), so a late-registering
 // check is seen before the verdict.
 const SETTLE_MS = envNum('PR_WAIT_SETTLE_MS', 20000);
+// Rate limit: floor of remaining core calls, probe interval, pause after the reset, pause when gh is limited and no reset is known.
+const RATE_FLOOR = envNum('PR_WAIT_RATE_FLOOR', 300);
+const RATE_PROBE_MS = envNum('PR_WAIT_RATE_PROBE_MS', 60000);
+const RATE_SLACK_MS = envNum('PR_WAIT_RATE_SLACK_MS', 1000);
+const RATE_FALLBACK_MS = envNum('PR_WAIT_RATE_FALLBACK_MS', 60000);
+const ATTACH_POLL_MS = envNum('PR_WAIT_ATTACH_POLL_MS', 2000);
 
 function envNum(name, dflt) {
   const n = Number(process.env[name]);
@@ -96,6 +121,10 @@ const startedAt = Date.now();
 let polls = 0; // gh calls (a PR poll is three of them)
 let cycles = 0; // poll rounds
 let settleWaits = 0;
+let rateWaits = 0;
+let attached = false;
+let deadlineAt = Infinity; // this wait's deadline, for the rate-limit waits
+let share = null; // { key, state } while this process owns a shared wait
 let mode = 'pr';
 let finished = false;
 // What the end row reports besides the outcome; set as the run learns it.
@@ -123,6 +152,8 @@ function finish(code, outcome, lines) {
       polls,
       cycles,
       settle_waits: settleWaits,
+      rate_waits: rateWaits,
+      attached,
       duration_ms: Date.now() - startedAt,
       outcome,
       exit_code: code,
@@ -136,6 +167,8 @@ function finish(code, outcome, lines) {
     if (id) row.session_id = id;
     appendLog('pr-wait.jsonl', row);
   } catch { /* telemetry is never allowed to change the answer */ }
+  // Publish the result for attached waiters (an interrupted owner publishes nothing, so one of them takes over).
+  if (share) release(share.key, share.state, outcome === 'interrupted' ? null : { code, outcome, lines: lines || [] });
   process.exit(code);
 }
 
@@ -166,7 +199,9 @@ const HELP = `usage: pr-wait <pr-number|branch|url|sha> [--repo owner/repo] [--t
        pr-wait --run <run-id|branch> [--repo owner/repo] [--timeout 20m]
        pr-wait --sha <commit> [--repo owner/repo] [--timeout 20m]
   a sha, or a branch with no open PR, waits for all workflow runs of the commit
-exit: 0 passed or merged | 1 failed or closed unmerged | 2 timeout | 3 usage or gh error`;
+exit: 0 passed or merged | 1 failed or closed unmerged | 2 timeout | 3 usage or gh error
+      4 rate-limited (GitHub API budget out, resets after the deadline)
+  a second pr-wait on the same target attaches to the first: same final line and exit code, no gh calls`;
 
 function parseArgs(argv) {
   const out = { target: '', repo: '', timeoutMs: DEFAULT_TIMEOUT_MS, run: false, sha: false, help: false };
@@ -208,15 +243,17 @@ function parseArgs(argv) {
 // ---------------------------------------------------------------- gh
 
 // Failures that will not heal by waiting. Anything else is retried.
+// A rate-limit answer (HTTP 403 or 429): wait for the reset, never fail on it.
+const RATE_LIMITED = /rate limit|too many requests|abuse detection|http 429/i;
 const PERMANENT = /could not resolve|no pull requests? found|not found|no workflow runs? found|no commit found|not a git repository|gh auth login|not logged in|authentication|bad credentials|http 40[134]|invalid|unknown (?:flag|command)|accepts at most|required flag/i;
 
-function ghCall(args, lines = false) {
-  const script = process.env.PR_WAIT_GH_SCRIPT;
+function ghCall(args, lines = false, scriptOverride = '', timeout = 60000) {
+  const script = scriptOverride || process.env.PR_WAIT_GH_SCRIPT;
   const cmd = script ? process.execPath : 'gh';
   const full = script ? [script, ...args] : args;
   const r = spawnSync(cmd, full, {
     encoding: 'utf8',
-    timeout: 60000,
+    timeout,
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: '1' },
@@ -227,7 +264,8 @@ function ghCall(args, lines = false) {
   }
   if (r.status !== 0) {
     const msg = String(r.stderr || r.stdout || `gh exited ${r.status}`).trim().split('\n')[0].slice(0, 200);
-    return { ok: false, permanent: PERMANENT.test(msg), msg };
+    const rateLimited = RATE_LIMITED.test(msg);
+    return { ok: false, rateLimited, permanent: !rateLimited && PERMANENT.test(msg), msg };
   }
   try {
     // `lines`: newline-delimited JSON, what `gh api --paginate --jq '.x[]'` prints.
@@ -241,12 +279,14 @@ function ghCall(args, lines = false) {
 // One gh call with transient-failure retries (counted as polls: they are gh calls).
 async function ghJson(args, backoff, lines = false) {
   let last;
-  for (let attempt = 0; attempt < TRANSIENT_RETRIES; attempt += 1) {
+  for (let attempt = 0; attempt < TRANSIENT_RETRIES;) {
     polls += 1;
     const r = ghCall(args, lines);
     if (r.ok) return r.data;
     last = r;
+    if (r.rateLimited) { await rateWait(probeRate()); continue; } // not a failure and not a retry: wait for the reset
     if (r.permanent) break;
+    attempt += 1;
     await sleep(Math.min(backoff.current(), 5000));
   }
   process.stderr.write(`pr-wait: gh failed: ${last.msg}\n`);
@@ -255,6 +295,48 @@ async function ghJson(args, backoff, lines = false) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ---------------------------------------------------------------- rate limit
+
+// The probe is `gh api rate_limit` (free). Under PR_WAIT_GH_SCRIPT it runs only
+// when PR_WAIT_RATE_SCRIPT is set too, so a stubbed gh sees no extra call.
+const rate = { at: 0, last: null };
+function probeOn() { return !process.env.PR_WAIT_GH_SCRIPT || Boolean(process.env.PR_WAIT_RATE_SCRIPT); }
+
+// At most one gh call per RATE_PROBE_MS. Returns { remaining, limit, reset, fresh } or null; every failure fails open.
+function probeRate() {
+  try {
+    if (!probeOn()) return null;
+    if (Date.now() - rate.at < RATE_PROBE_MS) return rate.last ? { ...rate.last, fresh: false } : null;
+    rate.at = Date.now();
+    const r = ghCall(['api', 'rate_limit', '--jq', '.resources.core'], false, process.env.PR_WAIT_RATE_SCRIPT || '', 15000);
+    const d = r.ok ? r.data : null;
+    rate.last = d && Number.isFinite(Number(d.remaining)) && Number.isFinite(Number(d.reset))
+      ? { remaining: Number(d.remaining), limit: Number(d.limit) || 5000, reset: Number(d.reset) } : null;
+    return rate.last ? { ...rate.last, fresh: true } : null;
+  } catch { return null; }
+}
+
+function rateLine(r) {
+  return `RATE-LIMITED core ${r ? `${r.remaining}/${r.limit}, resets ${new Date(r.reset * 1000).toISOString().slice(11, 16)} UTC` : 'unknown, gh reported a rate limit and no reset time is known'}`;
+}
+
+// Sleep until the reset (never past the deadline); exit 4 when the reset is after the deadline.
+async function rateWait(r) {
+  const now = Date.now();
+  const left = deadlineAt - now;
+  const resetMs = r ? r.reset * 1000 : 0;
+  if (left <= 0 || (r && resetMs > deadlineAt)) finish(4, 'rate-limited', [rateLine(r)]);
+  rateWaits += 1;
+  const wait = r && resetMs > now ? resetMs - now + RATE_SLACK_MS : RATE_FALLBACK_MS;
+  await sleep(Math.min(wait, left));
+}
+
+// Top of every poll cycle after the first.
+async function rateGate() {
+  const r = probeRate();
+  if (r && r.fresh && r.remaining < RATE_FLOOR) await rateWait(r);
+}
 
 function makeBackoff() {
   let next = POLL_START_MS;
@@ -356,6 +438,7 @@ async function waitPr(opts) {
 
   for (;;) {
     cycles += 1;
+    if (cycles > 1) await rateGate();
     let pr;
     if (cycles === 1 && !/^\d+$/.test(opts.target) && !/^https?:\/\//.test(opts.target)) {
       // A branch may have no PR (main after a direct push): then its head commit's runs are the thing to wait on.
@@ -463,6 +546,7 @@ async function waitCommit(opts, kind, backoff = makeBackoff()) {
 
   for (;;) {
     cycles += 1;
+    if (cycles > 1) await rateGate();
     let sha = fixed;
     if (!sha) {
       if (kind === 'sha') {
@@ -549,6 +633,7 @@ async function waitRun(opts) {
 
   for (;;) {
     cycles += 1;
+    if (cycles > 1) await rateGate();
     if (!runId) {
       // The branch's CURRENT remote tip, then the newest run of that exact commit.
       const repo = opts.repo || '{owner}/{repo}';
@@ -601,6 +686,22 @@ async function waitRun(opts) {
 
 // ---------------------------------------------------------------- main
 
+// Poll the owner's result file until it appears (returned), the owner is gone
+// without one (null: take over), or this wait's own deadline passes.
+async function attachWait(key, start, opts) {
+  for (;;) {
+    const r = readResult(key, start);
+    if (r) return r;
+    const live = liveOwnerStart(key);
+    if (live === null) return readResult(key, start); // finished between the two reads, or dead
+    start = live;
+    if (Date.now() >= deadlineAt) {
+      finish(2, 'timeout', [`${mode.toUpperCase()} ${opts.target} TIMEOUT after ${fmtElapsed(opts.timeoutMs)} | still waiting on the shared wait | ${fmtElapsed(Date.now() - startedAt)}`]);
+    }
+    await sleep(Math.min(ATTACH_POLL_MS, Math.max(1, deadlineAt - Date.now())));
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.error) usageError(`${opts.error}\n${HELP}`);
@@ -625,7 +726,19 @@ async function main() {
     if (sid()) row.session_id = sid();
     appendLog('pr-wait.jsonl', row);
   } catch { /* telemetry is never allowed to change the answer */ }
-  out(`pr-wait: waiting on ${opts.run ? 'run' : commitKind ? 'commit' : 'PR'} ${opts.target}${opts.repo ? ` (${opts.repo})` : ''}, timeout ${fmtElapsed(opts.timeoutMs)}\n`);
+  deadlineAt = startedAt + opts.timeoutMs;
+  const key = shareKey({ repo: opts.repo, mode, target: opts.target, cwd: process.cwd() });
+  let claimed = claim(key, deadlineAt);
+  out(`pr-wait: waiting on ${opts.run ? 'run' : commitKind ? 'commit' : 'PR'} ${opts.target}${opts.repo ? ` (${opts.repo})` : ''}, timeout ${fmtElapsed(opts.timeoutMs)}${claimed.role === 'attach' ? ' (attached to a wait already running)' : ''}\n`);
+  // Attached: read the owner's result, no gh call. A dead owner is taken over.
+  while (claimed.role === 'attach') {
+    attached = true;
+    const r = await attachWait(key, claimed.start, opts);
+    if (r) finish(r.code, r.outcome, r.lines);
+    claimed = claim(key, deadlineAt);
+    attached = claimed.role === 'attach';
+  }
+  if (!claimed.untracked) share = { key, state: claimed };
   if (opts.run) await waitRun(opts);
   else if (commitKind) await waitCommit(opts, 'sha');
   else await waitPr(opts);
