@@ -2,6 +2,15 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.14 — 2026-12-10
+
+- **Queued runs get their own temp folder, on by default.** Every command the resource queue runs under a lease now gets a private folder, `<temp>/ac-lease-<id>`, as `TEMP`, `TMP` and `TMPDIR`, removed when the lease ends, so leftover test sandboxes stop piling up in your temp folder. With nothing set, `TEMP` and `TMP` are redirected for every queued run. Set `lease_tmp_dir` to an absolute folder (an antivirus-excluded one keeps temp files from being scanned), or to `"off"` to leave `TEMP` alone. Status shows each lease's folder.
+- **A relative `lease_tmp_dir` turns the feature off for that run.** A value such as `.`, `~/x` or `%TEMP%\x` is not expanded, so it no longer creates folders in the run's working directory; one line is logged instead. A leftover folder older than `lease_tmp_stale_hours` (default 24) is swept at most once an hour, and the sweep never follows a junction or symlink out of the temp folder.
+- **A hand-wrapped test run is sized like a gated one.** `resource-queue.mjs run -- node --test <many files>` with no `--resource` or `--class` now takes the suite class (8 units) instead of 1, and every `node --test` run gets `--test-concurrency` equal to its box, so the declared size matches what the run uses. On a Windows machine with no bash, where the queue falls back to `cmd.exe`, the flag carries the number itself instead of shell text. The lease label reads `node --test (N files)`.
+- **A lease far over its declared size is flagged and slowed.** A warm lease using more than twice its declared cores, and at least 4 above it, raises a `lease-over-declared` alert, and on Windows its job drops to CPU weight 1 until it is back under (it only matters while the machine is busy). `cpu.rateControl` is `"weight"` by default; `"off"` keeps only the flag, `"hard"` caps the job.
+- **The queue's per-lease check ticks less and measures sooner.** A new lease is measured at about 33 seconds instead of about 80, a steady lease ticks every 25 seconds, and one that has not changed backs off to 40 and then 60 seconds, snapping back to 25 on any change (new process, a core of load, or running over its declared size).
+- **The queue polls less and no longer reaps its own helper.** A waiter that is not at the head of the queue and sees no change now checks every 3 seconds instead of 1.5, the lease's native helper and its console host are no longer recorded or reported as leftovers at lease end, and the recorded snapshot cost is the real one instead of 0.
+
 ## 0.36.13 — 2026-12-10
 
 - **Disguised timers are refused.** A follow of `/dev/null` or `nul` with no `--pid` (even under `timeout`), `sleep infinity`, and a background `sleep N` of 30 seconds or more that is the whole command (optionally followed by one echo or file read) wait on the clock, not on anything. The refusal says so and names the sanctioned waits: `wait` or `run_in_background` on the work itself, `tail --pid`, `pr-wait.mjs`. A keep-alive after real work (`server & sleep infinity`) is refused too. A `sleep infinity` line inside a heredoc body is not judged.

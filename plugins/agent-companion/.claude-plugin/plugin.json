@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.36.13",
+  "version": "0.36.14",
   "license": "PolyForm-Small-Business-1.0.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
@@ -610,7 +610,7 @@
     "lease_tmp_dir": {
       "type": "string",
       "title": "Resource queue: base folder for per-lease temp folders",
-      "description": "Every command the resource queue runs under a lease gets its own temp folder, <base>/ac-lease-<lease id>, as TEMP, TMP, TMPDIR and AC_LEASE_TMP; the queue removes it when the lease ends (and leaves it if a process of the lease is still running). Empty (default) = the system temp folder (os.tmpdir()). Point it at a folder your antivirus already excludes, for example D:\\ac-tmp. \"off\" = leave TEMP untouched. If the folder cannot be created or written, the run keeps its normal temp folder and one line is logged. A nested queue run reuses the outer lease's folder.",
+      "description": "Every command the resource queue runs under a lease gets its own temp folder, <base>/ac-lease-<lease id>, as TEMP, TMP, TMPDIR and AC_LEASE_TMP; the queue removes it when the lease ends (and leaves it if a process of the lease is still running). Empty (default) = the system temp folder (os.tmpdir()). Point it at a folder your antivirus already excludes, for example D:\\ac-tmp. \"off\" = leave TEMP untouched. On by default: TEMP and TMP are redirected for every queued run. The value must be an absolute path; a relative or unexpanded one turns the feature off for that run. If the folder cannot be created or written, the run keeps its normal temp folder and one line is logged. A nested queue run reuses the outer lease's folder.",
       "default": ""
     },
     "lease_tmp_stale_hours": {

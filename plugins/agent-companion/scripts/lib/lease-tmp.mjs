@@ -5,7 +5,7 @@
 // The same pattern as Bazel's TEST_TMPDIR and the CI runners' RUNNER_TEMP: one scratch folder per job, deleted after it.
 
 import { mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync, lstatSync, existsSync, unlinkSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, resolve, isAbsolute } from 'node:path';
 import { tmpdir } from 'node:os';
 
 export const LEASE_TMP_PREFIX = 'ac-lease-';
@@ -31,6 +31,9 @@ export function leaseTmpSettings(get, { tmp = tmpdir } = {}) {
   if (OFF.has(raw.toLowerCase())) return { on: false, base: '', staleMs: hours * 3_600_000 };
   let base = raw;
   if (!base) { try { base = tmp(); } catch { base = ''; } }
+  // Only an absolute path counts: a relative or unexpanded value (".", "~/x", "%TEMP%\x") would put the folders in the
+  // run's working directory. Such a value turns the feature off for the run, with a reason for one log line.
+  if (base && !isAbsolute(base)) return { on: false, base: '', staleMs: hours * 3_600_000, reason: `lease_tmp_dir must be an absolute path (got "${base}"); the run keeps its normal temp folder.` };
   return { on: Boolean(base), base: base ? resolve(base) : '', staleMs: hours * 3_600_000 };
 }
 

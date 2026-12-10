@@ -917,7 +917,8 @@ export function withTestConcurrency(text, shell = 'bash', fallbackBox = 0) {
     const t = toks[i];
     if (t.quoted || !isFlag(t.raw)) return body;
     if (t.raw === '--test') {
-      const value = ps ? `$(if ($env:AC_RESOURCE_BOX) { $env:AC_RESOURCE_BOX } else { ${box} })` : `"\${AC_RESOURCE_BOX:-${box}}"`;
+      // shell 'cmd' (cmd.exe cannot expand ${VAR:-n}): the resolved number goes in as plain text.
+      const value = ps ? `$(if ($env:AC_RESOURCE_BOX) { $env:AC_RESOURCE_BOX } else { ${box} })` : shell === 'cmd' ? String(box) : `"\${AC_RESOURCE_BOX:-${box}}"`;
       return `${body.slice(0, t.end)} --test-concurrency=${value}${body.slice(t.end)}`;
     }
     if (NODE_TEST_VALUE_FLAGS.has(t.raw)) i += 1;

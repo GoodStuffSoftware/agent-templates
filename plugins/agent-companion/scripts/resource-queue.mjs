@@ -365,6 +365,7 @@ export async function runUnderQueue({
   // a nested run keeps the outer lease's folder (the environment already carries it) and never removes it.
   const lt = io.leaseTmp ?? leaseTmpSettings(opt);
   let tmpDir = null;
+  if (leased && !lease.bound && !nestedIn && lt.reason) err(`resource-queue: ${lt.reason}`);
   if (leased && !lease.bound && !nestedIn && lt.on) {
     tmpDir = prepareLeaseTmp({ base: lt.base, id: lease.id, log: err });
     if (tmpDir) {
@@ -392,7 +393,7 @@ export async function runUnderQueue({
   let runCmd = cmd;
   if (boxUnits > 0 && cmd.length) {
     if (shell) runCmd = [withTestConcurrency(cmd[0], shell, boxUnits)];
-    else if (cmd.length === 1 && /\s/.test(cmd[0]) && !isFile(cmd[0])) runCmd = [withTestConcurrency(cmd[0], 'bash', boxUnits)];
+    else if (cmd.length === 1 && /\s/.test(cmd[0]) && !isFile(cmd[0])) runCmd = [withTestConcurrency(cmd[0], shellFor(env).verbatim ? 'cmd' : 'bash', boxUnits)];
     else runCmd = withTestConcurrencyArgv(cmd, boxUnits);
   }
   let plan;

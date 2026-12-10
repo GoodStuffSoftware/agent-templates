@@ -8,15 +8,15 @@ import assert from 'node:assert/strict';
 import './isolate.mjs';
 import { EventEmitter } from 'node:events';
 import {
-  mkdtempSync, rmSync, existsSync, mkdirSync, writeFileSync, utimesSync,
+  mkdtempSync, rmSync, existsSync, mkdirSync, writeFileSync, utimesSync, symlinkSync, lstatSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { runUnderQueue } from '../scripts/resource-queue.mjs';
 import { resourceStatus, formatResourceStatus } from '../scripts/ci-budget.mjs';
 import { writeTree } from '../scripts/lib/reaper.mjs';
 import {
-  leaseTmpSettings, applyLeaseTmpEnv, sweepStaleLeaseTmp, leaseProcsAlive, tmpNoteFile, SWEEP_STAMP,
+  leaseTmpSettings, applyLeaseTmpEnv, removeLeaseTmp, sweepStaleLeaseTmp, leaseProcsAlive, tmpNoteFile, SWEEP_STAMP,
 } from '../scripts/lib/lease-tmp.mjs';
 import { makeWorld } from './resource-queue-world.mjs';
 
@@ -169,6 +169,57 @@ test('the stale sweep: age, prefix-only and the hourly rate limit', () => {
     assert.equal(r2.ran, true);
     assert.deepEqual(r2.removed, ['ac-lease-777777777777']);
   } finally { rmSync(base, { recursive: true, force: true }); rmSync(ledger, { recursive: true, force: true }); }
+});
+
+test('the stale sweep and removeLeaseTmp never follow a junction or symlink out of the base', (t) => {
+  const base = sandbox(); const ledger = sandbox(); const outside = sandbox();
+  try {
+    writeFileSync(join(outside, 'precious.txt'), 'keep');
+    const now = Date.now(); const old = (now - 48 * 3_600_000) / 1000;
+    const inside = join(base, `ac-lease-${'a1'.repeat(6)}`); mkdirSync(inside);
+    const linked = join(base, `ac-lease-${'b2'.repeat(6)}`);
+    try {
+      symlinkSync(outside, join(inside, 'link'), 'junction');
+      symlinkSync(outside, linked, 'junction');
+    } catch (e) { t.skip(`cannot create a junction or symlink here (${e.code || e.message})`); return; }
+    utimesSync(inside, old, old);
+    const r = sweepStaleLeaseTmp({ base, ledgerDir: ledger, staleMs: 24 * 3_600_000, now });
+    assert.deepEqual(r.removed, [`ac-lease-${'a1'.repeat(6)}`], 'the folder holding a link goes; a link named like a lease folder is skipped');
+    assert.equal(existsSync(inside), false);
+    assert.equal(existsSync(join(outside, 'precious.txt')), true, 'the link target outside the base survives the sweep');
+    assert.equal(lstatSync(linked).isSymbolicLink(), true, 'a link named like a lease folder is left alone');
+    const own = join(base, `ac-lease-${'c3'.repeat(6)}`); mkdirSync(own);
+    symlinkSync(outside, join(own, 'link'), 'junction');
+    assert.equal(removeLeaseTmp(own), true);
+    assert.equal(existsSync(join(outside, 'precious.txt')), true, 'the link target outside the base survives removeLeaseTmp');
+  } finally {
+    for (const d of [base, ledger, outside]) rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('a relative or unexpanded lease_tmp_dir turns the feature off with a reason; an absolute one stays on', () => {
+  const abs = resolve(tmpdir(), 'ac-abs');
+  for (const v of ['.', '..', 'tmp', '~/x', '%TEMP%\\x', '$TMPDIR/x']) {
+    const s = leaseTmpSettings((k) => (k === 'lease_tmp_dir' ? v : 24));
+    assert.equal(s.on, false, v);
+    assert.equal(s.base, '', v);
+    assert.match(s.reason, /absolute path/, v);
+  }
+  const ok = leaseTmpSettings((k) => (k === 'lease_tmp_dir' ? abs : 24));
+  assert.equal(ok.on, true);
+  assert.equal(ok.base, abs);
+  assert.equal(ok.reason, undefined);
+  assert.equal(leaseTmpSettings(() => '', { tmp: () => abs }).on, true, 'empty means the system temp folder');
+});
+
+test('a relative lease_tmp_dir logs one line and the run keeps its temp folder', async () => {
+  const cwdBefore = process.cwd();
+  const h = harness({ leaseTmp: leaseTmpSettings((k) => (k === 'lease_tmp_dir' ? '.' : 24)), env: { TEMP: 'C:\\mine' } });
+  assert.equal(await h.run(), 0);
+  assert.equal(h.seen.env.TEMP, 'C:\\mine');
+  assert.equal(h.seen.env.AC_LEASE_TMP, undefined);
+  assert.equal(h.seen.lines.filter((l) => /absolute path/.test(l)).length, 1);
+  assert.equal(existsSync(join(cwdBefore, `ac-lease-${ID}`)), false);
 });
 
 test('applyLeaseTmpEnv does not change its input', () => {

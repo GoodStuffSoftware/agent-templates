@@ -306,7 +306,7 @@ A command run under a lease gets its own temp folder: `<base>/ac-lease-<lease id
 
 | Option | Default | Meaning |
 |---|---|---|
-| `lease_tmp_dir` | empty (`os.tmpdir()`) | The base folder. `off` (also `0`, `false`, `no`, `none`) leaves `TEMP` untouched. |
+| `lease_tmp_dir` | empty (`os.tmpdir()`) | The base folder; must be an absolute path (a relative or unexpanded value such as `.`, `~/x` or `%TEMP%\x` turns the feature off for the run and logs one line). `off` (also `0`, `false`, `no`, `none`) leaves `TEMP` untouched. |
 | `lease_tmp_stale_hours` | `24` | Age after which a leftover folder is swept. |
 
 Example: `lease_tmp_dir` = `D:\ac-tmp` (Windows) or `/var/tmp/ac` (elsewhere).

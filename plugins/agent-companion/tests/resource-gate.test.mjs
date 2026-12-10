@@ -1221,6 +1221,12 @@ test('test concurrency: quoting around the inserted flag is kept', () => {
   assert.equal(withTestConcurrency('node --test "unbalanced', 'bash', 8), 'node --test "unbalanced');
 });
 
+test('test concurrency (cmd.exe fallback): the resolved number is inserted, no ${VAR:-n} text', () => {
+  assert.equal(withTestConcurrency('node --test tests/', 'cmd', 8), 'node --test --test-concurrency=8 tests/');
+  assert.equal(withTestConcurrency('node --test tests/', 'cmd', 0), 'node --test tests/');
+  assert.doesNotMatch(withTestConcurrency('node --test tests/', 'cmd', 8), /AC_RESOURCE_BOX/);
+});
+
 test('test concurrency (PowerShell): the flag reads $env:AC_RESOURCE_BOX with the class box as fallback, inside the single-quoted line', async () => {
   const rw = await psDec('node --test tests/', { mode: 'rewrite' });
   assert.equal(rw.action, 'rewrite');
