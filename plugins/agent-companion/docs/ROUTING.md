@@ -1,8 +1,8 @@
 # Model routing table
 
-_Generated from `config/model-tiers.json` v9 (updated 2026-11-27) by `scripts/routing-table.mjs`. Do not edit by hand, change the config and regenerate._
+_Generated from `config/model-tiers.json` v9 (updated 2026-11-27) by `scripts/routing-table.mjs`. Do not edit by hand: change the config and regenerate._
 
-For WHY the table is shaped this way, lowest-sufficient tier, effort as a separate lever, reviewer parity, self-review, the consequence floors, trials and per-user profiles, cost basis, and haiku-as-validator, see [`docs/ROUTING-RATIONALE.md`](./ROUTING-RATIONALE.md), a hand-written companion doc (this file is generated and cannot carry hand-written prose).
+For WHY the table is shaped this way (lowest-sufficient tier, effort as a separate lever, reviewer parity, self-review, the consequence floors, trials and per-user profiles, cost basis, and haiku-as-validator), see [`docs/ROUTING-RATIONALE.md`](./ROUTING-RATIONALE.md), a hand-written companion doc (this file is generated and cannot carry hand-written prose).
 
 ## Tiers
 
@@ -11,10 +11,10 @@ For WHY the table is shaped this way, lowest-sufficient tier, effort as a separa
 | `haiku` | 1 | no | yes | low, medium, high, xhigh, max | reads, searches, single commands |
 | `sonnet` | 2 | no | yes | low, medium, high, xhigh, max | bounded edits, short scripts, multi-file work |
 | `opus` | 3 | yes | yes | low, medium, high, xhigh, max | architecture, novel debugging |
-| `fable` | 4 | yes | yes | low, medium, high, xhigh, max | not a routing tier, an exception requiring a stated warrant |
-| `mythos` | 4 | yes | **no** | low, medium, high, xhigh, max | same tier and treatment as fable, but not available on this account, kept so it classifies correctly if access ever changes |
+| `fable` | 4 | yes | yes | low, medium, high, xhigh, max | not a routing tier: an exception requiring a stated warrant |
+| `mythos` | 4 | yes | **no** | low, medium, high, xhigh, max | same tier and treatment as fable, but not available on this account: kept so it classifies correctly if access ever changes |
 
-An unrecognised model is treated as **premium** and flagged, it fails toward the expensive assumption until the table has an entry.
+An unrecognised model is treated as **premium** and flagged: it fails toward the expensive assumption until the table has an entry.
 
 ## Effort levels
 
@@ -59,12 +59,12 @@ Non-routable entries for OLDER full/dated model ids, kept only so an agent defin
 | Key | Display name | Accepts effort | Note |
 |---|---|---|---|
 | `opus-5` | Opus 5 | low, medium, high, xhigh, max | Superseded by Opus 5.5. The `opus` alias resolved here on Claude Code < v2.1.280, kept as a reference entry so an agent definition pinned to the dated id (not the alias) still classifies correctly and its effort is validated against what THIS model actually supports, not the current `opus` tier's list. |
-| `fable-5` | Fable 5 | low, medium, high, xhigh, max | Superseded by Fable 5.1, then 5.2. Cache-hit pricing is the 0.1x rate, NOT the 0.025x rate of Fable 5.1 and 5.2, do not reuse their cache economics for a definition pinned to this id. |
+| `fable-5` | Fable 5 | low, medium, high, xhigh, max | Superseded by Fable 5.1, then 5.2. Cache-hit pricing is the 0.1x rate, NOT the 0.025x rate of Fable 5.1 and 5.2: do not reuse their cache economics for a definition pinned to this id. |
 | `fable-5-1` | Fable 5.1 | low, medium, high, xhigh, max | Superseded by Fable 5.2 ($8/$40, cache hit $0.20; Fable 5.1 pricing row read live 2026-11-27). Kept so a definition pinned to the dated id still classifies as 5.1 with its own price. |
 | `opus-4-8` | Opus 4.8 | low, medium, high, xhigh, max | Not validated by this table's effort checks for the thinking-omission hazard (agent definition frontmatter here carries no `thinking` field to check) - flagged as a known gap in the operator's global-doctrine patch, which is kept outside this repo, not silently assumed safe. |
 | `opus-4-7` | Opus 4.7 | low, medium, high, xhigh, max | Same thinking-omission caveat as opus-4-8. |
-| `opus-4-6` | Opus 4.6 | low, medium, high, max | NO xhigh, this generation stops at max/high/medium/low. An agent definition pinned to this id with effort: xhigh is invalid on this model, not just 'more than needed'; validated via referenceModels, not the current opus tier's effort list. |
-| `sonnet-4-6` | Sonnet 4.6 | low, medium, high, max | NO xhigh, same as opus-4-6, validated against this list, not the current sonnet tier's (which does have xhigh). |
+| `opus-4-6` | Opus 4.6 | low, medium, high, max | NO xhigh: this generation stops at max/high/medium/low. An agent definition pinned to this id with effort: xhigh is invalid on this model, not just 'more than needed'; validated via referenceModels, not the current opus tier's effort list. |
+| `sonnet-4-6` | Sonnet 4.6 | low, medium, high, max | NO xhigh, same as opus-4-6: validated against this list, not the current sonnet tier's (which does have xhigh). |
 | `sonnet-5` | Sonnet 5 | low, medium, high, xhigh, max | Superseded by Sonnet 5.5, which the `sonnet` alias resolves to. Cache reads cost $0.20/MTok here against $0.10 on Sonnet 5.5, so a cloud routine or agent definition pinned to this id pays double on reads and never follows the alias. Name the alias `sonnet` instead of this id. |
 | `haiku-4-5` | Haiku 4.5 | **none** | Legacy: Haiku 5.5 is the successor and the `haiku` alias resolves to it. Takes no effort parameter. Anthropic listed this model for retirement no sooner than 2026-10-15. Name the alias `haiku` instead of this id. |
 
@@ -72,11 +72,11 @@ Non-routable entries for OLDER full/dated model ids, kept only so an agent defin
 
 | Weight | Model | Effort | Task shape |
 |---|---|---|---|
-| 1 | `haiku` | `medium` | trivial, single lookup, read, echo |
-| 2 | `haiku` | `medium` | simple, one-step transform or search |
-| 3 | `sonnet` | `medium` | moderate, bounded multi-step, parse structured output |
-| 4 | `sonnet` | `high` | complex, multi-file, cross-referencing, integration |
-| 5 | `opus` | `xhigh` | deep, architecture, novel reasoning, migrations |
+| 1 | `haiku` | `medium` | trivial: single lookup, read, echo |
+| 2 | `haiku` | `medium` | simple: one-step transform or search |
+| 3 | `sonnet` | `medium` | moderate: bounded multi-step, parse structured output |
+| 4 | `sonnet` | `high` | complex: multi-file, cross-referencing, integration |
+| 5 | `opus` | `xhigh` | deep: architecture, novel reasoning, migrations |
 
 ## Weight × kind → effort (the decision grid)
 
@@ -107,7 +107,7 @@ A tier effort floor applies after the kind delta: `haiku` never resolves below `
 | `elevated` | `high` | n/a | shared config, build or release pipeline, anything other agents depend on, public API shape |
 | `critical` | `xhigh` | `opus` | production data writes, migrations, destructive operations, security or permission boundaries, auth, billing or money, secrets and credentials |
 
-Example: a one-line production migration is `mechanical` by kind (effort down) but `critical` by consequence (floor up), the floor wins.
+Example: a one-line production migration is `mechanical` by kind (effort down) but `critical` by consequence (floor up): the floor wins.
 
 ## Reviewer parity
 
@@ -201,7 +201,7 @@ Two-leg routes (0.31.54): a task type with `legs` is split into a read-only PLAN
 
 ### Routing trial (benchmark overrides, not the plain grid)
 
-These task types resolve to a benchmark-backed (model, effort) pair that supersedes their own weight/kind/consequence grid resolution for the trial window below. The override applies only when the type is used as-is, passing an explicit `--weight`/`--kind`/`--consequence` that departs from the type's preset falls back to the plain grid (one equal to the preset restates the type and keeps the trial). Every OTHER task type in the list above is **UNBENCHMARKED** by this trial and keeps its grid-resolved routing unchanged.
+These task types resolve to a benchmark-backed (model, effort) pair that supersedes their own weight/kind/consequence grid resolution for the trial window below. The override applies only when the type is used as-is: passing an explicit `--weight`/`--kind`/`--consequence` that departs from the type's preset falls back to the plain grid (one equal to the preset restates the type and keeps the trial). Every OTHER task type in the list above is **UNBENCHMARKED** by this trial and keeps its grid-resolved routing unchanged.
 
 | Task type | Trial | Grid would say | Since | Review by | Evidence |
 |---|---|---|---|---|---|
@@ -247,15 +247,15 @@ Cache-hit ($/MTok) rate per tier, read from tiers.*.resolvesTo.pricing.cacheHitP
 ## What is actually known about `fable`
 
 - OFFICIAL (whats-new-fable-5-1): prefers whole-file rewrites, fewer progress updates, less parallel tool batching. Whole-file rewrites make it a poor fit for scoped or mechanical edits even when a warrant exists.
-- OFFICIAL (whats-new-fable-5-1): Fable 5.1 was $10/$50, same as Fable 5, with cache reads at a quarter of the cost; Fable 5.2 is $8/$40 with cache reads $0.20/MTok = 0.025x base input (checked live 2026-11-27, <https://platform.claude.com/docs/en/about-claude/pricing>). A long session with a stable prefix is cheaper than sticker price implies - verify the number before relying on it. 2026-10-06: Fable's plan weight is UNVERIFIED (the measured data fits about 3x Sonnet, not the 5x its API price ratio suggests); planUsageMultipliers deliberately has no fable entry.
+- OFFICIAL (whats-new-fable-5-1): Fable 5.1 was $10/$50, same as Fable 5, with cache reads at a quarter of the cost; Fable 5.2 is $8/$40 with cache reads $0.20/MTok = 0.025x base input (checked live 2026-11-27, <https://platform.claude.com/docs/en/about-claude/pricing>). A long session with a stable prefix is cheaper than sticker price implies. Verify the number before relying on it. 2026-10-06: Fable's plan weight is UNVERIFIED (the measured data fits about 3x Sonnet, not the 5x its API price ratio suggests); planUsageMultipliers deliberately has no fable entry.
 - COMMUNITY, first-hand (Every.to, TheNeuronDaily): "sticks to what you tell it" is CONTESTED. Reports of overshooting explicit limits (1,000 words -> 1,288; 8-12 quotes -> 43, 5 fabricated) and unprompted style decisions. The friction is over-inference, not literalism. Do not route on an adherence claim.
 - COMMUNITY, first-hand (dev.to): the gap over Opus/Sonnet is procedural discipline, not intelligence - stating a hypothesis before editing, labelling claims VERIFIED/REASONED/ASSUMED. A brief that carries that checklist closes most of the gap on a cheaper tier, which is exactly what the warrant is meant to make you ask.
 
 ## Open calibration questions
 
-Real findings not settled enough to encode as rules. Each names the measurement that would settle it, telemetry answers these, not opinion.
+Real findings not settled enough to encode as rules. Each names the measurement that would settle it: telemetry answers these, not opinion.
 
-### `reviewer-effort-direction`, open
+### `reviewer-effort-direction`: open
 
 **Question:** Does a reviewer at HIGHER effort than the writer catch more, or less?
 
@@ -263,7 +263,7 @@ Real findings not settled enough to encode as rules. Each names the measurement 
 
 **Measure:** From telemetry: for reviews, compare findings-per-review and post-merge defect rate by reviewer effort relative to writer effort. Needs reviewers to report findings structurally.
 
-### `fable-cache-economics`, open
+### `fable-cache-economics`: open
 
 **Question:** Does Fable 5.2 cache-read pricing make long stable-prefix sessions competitive with Opus?
 
@@ -271,7 +271,7 @@ Real findings not settled enough to encode as rules. Each names the measurement 
 
 **Measure:** From telemetry: per-session cost by model with cache-read share. Compare fable vs opus on sessions of similar turn count.
 
-### `sonnet-vs-opus-at-weight-5`, open
+### `sonnet-vs-opus-at-weight-5`: open
 
 **Question:** Is Sonnet 5 sufficient for some weight-5 work?
 
@@ -279,7 +279,7 @@ Real findings not settled enough to encode as rules. Each names the measurement 
 
 **Measure:** From telemetry: escalation rate (a Sonnet spawn re-run at Opus) by task type. If weight-5 bounded work rarely escalates from Sonnet, lower the base.
 
-### `procedural-checklist-vs-tier`, open
+### `procedural-checklist-vs-tier`: open
 
 **Question:** Does a verification checklist in the brief substitute for a higher tier?
 

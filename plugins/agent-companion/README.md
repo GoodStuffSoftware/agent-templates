@@ -16,7 +16,7 @@ This plugin converts the rules that matter into structure.
 It was built after two observed failures:
 
 1. **Four premium-tier agents ran on a task that did not warrant one.** Nothing
-   had gone wrong with the *choice*, subagents inherit the lead's model when
+   had gone wrong with the *choice*: subagents inherit the lead's model when
    nothing specifies one, so no choice was ever made. A better-worded rule could
    not have caught it. Only a default or a gate could.
 2. **A routing table went stale without anyone noticing.** It was calibrated for
@@ -54,7 +54,7 @@ For one list of every feature that saves tokens, with its option names, default,
 | `opus_writer_policy` | No Opus writers (0.31.54). Opus plans, Sonnet writes: the routing rows that resolve to Opus and write (`debug-root-cause`, `large-refactor`, `novel-design`, `critical-change`, `long-autonomous-run`) are two legs, see [Two-leg routes](#two-leg-routes-opus-plans-sonnet-writes). A spawn that would run on Opus (an `ac-opus-*` rung, a `model` of `opus` or `claude-opus-*`, or an Opus model inherited from the caller) and whose brief says it writes (`ROLE: writer`, `fixer` or `lander`; with no usable `ROLE:` line, a `TYPE:` of `bounded-feature`, `bounded-feature-small`, `integration`, `large-refactor`, `critical-change`, `long-autonomous-run`, `mechanical-edit` or `subagent-worker`) is rewritten silently to the Sonnet writer rung (`agent-companion:ac-sonnet-high`, model `sonnet`): no note, one line in `telemetry/opus-writer-rewrites.jsonl`. Where the rung cannot be swapped in safely (a project agent, a brief that needs a tool the ladder drops, a rewrite the harness ignored earlier) only the `model` parameter changes. Never touched: reviewer, lookup, docs and operate spawns, `novel-design` and `debug-root-cause` with no writer `ROLE:`, a project agent whose own file pins Opus. `ROLE: operate` with `TYPE: critical-change` counts as a write leg and is rewritten. A PreToolUse hook (`opus-code-edit`, 0.31.61) also denies a Write or Edit of a code file in a git repo by an Opus subagent whose brief declares `ROLE: operate` or `other` (plans, `-detail` and handoff files stay allowed; denial logged as guard `opus-code-edit`; `"allow"` disables it). `"sonnet"` (shipped default) or `"allow"` (old behaviour). Default and why: operator data of 2026-11-13 showed execution calls (edits, tests, builds, git) were 37% of Opus worker cost, at Opus prices and large contexts; Opus designs, root-causes and reviews, Sonnet writes. | no |
 | `warrant_required` | Premium spawns must carry a `WARRANT:` line stating task weight and why a cheaper tier will not do. | yes |
 | `memory_budget` | Deprecated in 0.36.1, no-op: the session-start instruction-budget notice was cut (no measured benefit). The option is still accepted and ignored. | no |
-| `memory_doctor` | Detects memory files on disk that the index does not link, **unreachable rules**, plus broken index links. Repairs non-destructively. | no |
+| `memory_doctor` | Detects memory files on disk that the index does not link (**unreachable rules**), plus broken index links. Repairs non-destructively. | no |
 | `spawn_telemetry` | Records every spawn (model, agent type, effort) for the calibration routine. | no |
 | `bash_exit_telemetry` | Records each Bash call's exit status and a hash of the normalised command (no command text) in `telemetry/bash-exit.jsonl`, so "the same gate failed 3 times in a row" can be counted later. Record only; off when `spawn_telemetry` is off. Default on. | no |
 | `mcp_failure_hint` | Adds reconnect guidance when an MCP call fails with a connection error (see [MCP failure hint](#mcp-failure-hint)). On by default; `false` turns it off. | no |
@@ -81,10 +81,10 @@ For one list of every feature that saves tokens, with its option names, default,
 | `scout_suppress_reason` | Free text recording why; informational. | no |
 | `scout_triage_cwds` | Working-directory patterns (comma- or semicolon-separated path prefixes; `*` allowed; a repo path also covers its `.claude/worktrees/*`) naming the triage sessions. Their SessionStart scout line lists the top 3 unacknowledged signals with days repeating and points to `scout-delta.md` and the ack command. Empty by default: every session keeps the passive line. See [Scout hand-off](#scout-hand-off). | no |
 | `scout_repeat_days` | Days in a row an unacknowledged scout signal must fire to count as repeating in `scout-delta.md` (default 3). | no |
-| `ci_status_signal` | Detects a repo's default branch sitting on a red (failure/cancelled/timed_out) latest completed workflow run, via `gh`. Suggestion-only, never re-runs, cancels, or fixes anything. Surfaced two ways: a `main_ci_red` signal in the daily scout (repo, workflow name(s), "red since" timestamp, failing run URL(s)), and a one-line SessionStart note ("main CI red since ...") read from a 10-minute cache only, the SessionStart path never calls `gh` or the network itself. Silent when `gh` is missing, unauthenticated, or offline. Scope: the current project's own repo, plus any repo already confirmed public by `publication_leak_sweep`, see [Main-branch CI status](#main-branch-ci-status) for why. | no |
+| `ci_status_signal` | Detects a repo's default branch sitting on a red (failure/cancelled/timed_out) latest completed workflow run, via `gh`. Suggestion-only, never re-runs, cancels, or fixes anything. Surfaced two ways: a `main_ci_red` signal in the daily scout (repo, workflow name(s), "red since" timestamp, failing run URL(s)), and a one-line SessionStart note ("main CI red since ...") read from a 10-minute cache only: the SessionStart path never calls `gh` or the network itself. Silent when `gh` is missing, unauthenticated, or offline. Scope: the current project's own repo, plus any repo already confirmed public by `publication_leak_sweep` (see [Main-branch CI status](#main-branch-ci-status) for why). | no |
 | `version_notice` | At session start and on the next prompt, says once per (plugin, lastUpdated) pair when ANY installed plugin, not just this one, was updated after this session last loaded its plugins (session start, or the last `/reload-plugins`), catching a stale parent (and everything it spawns) mid-session, not just at startup. Also keeps this plugin's own running-vs-installed self-check, merged into the same notice when both fire, for the one case timestamps alone miss: a desktop session that loaded a stale app-extracted bundle at startup. Updating itself is the harness's job: the native autoupdater in terminal sessions, the built-in `plugin update` commands run by the daily local scout in desktop sessions. Install the global hook (see below) to run this checker itself from a fixed path that is never stale. | no |
-| `fit_guard` | Best fit at the spawn, both directions. A brief that declares `WEIGHT:` gets its model graded against the routing table: an under-provisioned spawn is allowed and the grade goes to the spawn row only (`silent_fixes`: `fit_under_logged`); an over-provisioned ladder rung is rewritten silently to the routed rung (`fit_over_autofix`); another cheap over-provisioned spawn is announced; a premium model over-provisioned for its own declared weight is denied with the correction. A review brief names the writer it gates on a `WRITER:` line, `WRITER: <model>/<effort>` (also `opus xhigh`, `opus at xhigh`, `Opus 5.5 xhigh`) or `WRITER: <agent-name>`, e.g. `TYPE: code-review` + `WRITER: opus/xhigh`, and the reviewer is judged for parity with it (below, above, or an inherited effort it cannot verify), in notes only. The line is read only on a parity-sized `TYPE:` (`code-review`); a missing or unreadable effort is said in a note, and parity is then checked on the model alone. When a **subagent** spawns a review with no `WRITER:` line, the writer is taken from the caller's own definition (its `agent_type` -> the agent file's `model`/`effort`), and a note says so. Nothing is inferred for a built-in or missing caller type, for `model: inherit`, or when the caller's own transcript shows it running on a different model than its definition (a model set on its spawn); a definition with no effort takes the effort the caller runs at, and a `WRITER:` line always wins. A [self-reviewing](#self-review-every-writer) writer that names a `WRITER:` below its own pair gets a note, and a critical-change writer's review is floored by F1. A self-reviewing type on a ladder rung without the protocol gets the protocol appended to its brief; on a built-in type, a note. | premium-over only (never on parity) |
-| `review_recursion_guard` | Reviewers never spawn reviewers. A parity-sized review (`TYPE: code-review`) spawned by a subagent is denied when that subagent's own spawn row in `spawns.jsonl` is itself a review, found by the id of the `Agent` call that started it (the harness's `subagents/agent-<id>.meta.json` names it; rows record it as `tool_use_id`). Anything short of that positive match, no sidecar, no id, no row, a row from another session, rows that disagree, allows. It looks one level up only, and a reviewer's other spawns (a search, a check) are not affected. The rows are its only input, so it does nothing while `spawn_telemetry` is off, and it relies on that harness sidecar: if the harness renames it, every lookup reads unknown and nothing is denied (`caller_row_found` goes false on every row). Default on. See [Self-review](#self-review-every-writer). | yes, on a positive match |
+| `fit_guard` | Best fit at the spawn, both directions. A brief that declares `WEIGHT:` gets its model graded against the routing table: an under-provisioned spawn is allowed and the grade goes to the spawn row only (`silent_fixes`: `fit_under_logged`); an over-provisioned ladder rung is rewritten silently to the routed rung (`fit_over_autofix`); another cheap over-provisioned spawn is announced; a premium model over-provisioned for its own declared weight is denied with the correction. A review brief names the writer it gates on a `WRITER:` line: `WRITER: <model>/<effort>` (also `opus xhigh`, `opus at xhigh`, `Opus 5.5 xhigh`) or `WRITER: <agent-name>`, e.g. `TYPE: code-review` + `WRITER: opus/xhigh`, and the reviewer is judged for parity with it (below, above, or an inherited effort it cannot verify), in notes only. The line is read only on a parity-sized `TYPE:` (`code-review`); a missing or unreadable effort is said in a note, and parity is then checked on the model alone. When a **subagent** spawns a review with no `WRITER:` line, the writer is taken from the caller's own definition (its `agent_type` -> the agent file's `model`/`effort`), and a note says so. Nothing is inferred for a built-in or missing caller type, for `model: inherit`, or when the caller's own transcript shows it running on a different model than its definition (a model set on its spawn); a definition with no effort takes the effort the caller runs at, and a `WRITER:` line always wins. A [self-reviewing](#self-review-every-writer) writer that names a `WRITER:` below its own pair gets a note, and a critical-change writer's review is floored by F1. A self-reviewing type on a ladder rung without the protocol gets the protocol appended to its brief; on a built-in type, a note. | premium-over only (never on parity) |
+| `review_recursion_guard` | Reviewers never spawn reviewers. A parity-sized review (`TYPE: code-review`) spawned by a subagent is denied when that subagent's own spawn row in `spawns.jsonl` is itself a review, found by the id of the `Agent` call that started it (the harness's `subagents/agent-<id>.meta.json` names it; rows record it as `tool_use_id`). Anything short of that positive match (no sidecar, no id, no row, a row from another session, rows that disagree) allows. It looks one level up only, and a reviewer's other spawns (a search, a check) are not affected. The rows are its only input, so it does nothing while `spawn_telemetry` is off, and it relies on that harness sidecar: if the harness renames it, every lookup reads unknown and nothing is denied (`caller_row_found` goes false on every row). Default on. See [Self-review](#self-review-every-writer). | yes, on a positive match |
 | `review_round_guard` | One review per change: `block` (default), `warn` or `off`. Denies a subagent's second review of the same change (one per caller and change; a brief with no confident change falls back to one per life; subagents get no `RE-REVIEW` escape), any review spawned by a subagent on a fix round (declared: its spawn row or its own brief has a `ROLE: fixer` line; prose about fixes or findings never counts), and the main session's second review of the same change unless the brief carries `RE-REVIEW: <reason>` (15 or more characters). The change is named by a `REVIEW-OF: <branch or PR>` line when the brief has one; otherwise a diff range's right-hand side (`origin/main...origin/release/x.y.z`, `A..B`), otherwise the branch named next to the review wording (not one named as a base), otherwise the one branch or PR the brief names. No confident change: never denied. Only a review the spawn guard actually allows counts (a review denied by the premium cap, or the API route's own `API: no` retry, does not); counted reviews are rows in `telemetry/review-rounds.jsonl`; denials and warnings go to `denials.jsonl` (guard `review-round`). Since 0.31.91 a denied review also leaves a `spawns.jsonl` row (`denied: true`, no `tool_use_id`, no `change_key`); spawn counters skip it, while the outage detector and the guard-coverage check count it on purpose. | |
 | `role_line_nudge` | Every spawn brief should carry a `ROLE:` line (one of `reviewer`, `fixer`, `lander`, `writer`, `docs`, `lookup`, `operate`, `other`) next to `TYPE:`: the role of its main deliverable. It is a usage-measurement tag and changes no routing. The spawn guard records it as `declared_role` and, since 0.31.36, when the line is missing or not one of those words, inserts one as the first line of the brief (inferred from the `TYPE:`: `lookup`, `research`, `survey`, `explore` and `verify` give `lookup`; `code-review` gives `reviewer`; the writer types give `writer`; anything else `other`) and says nothing (default `true`; false inserts nothing). It never denies or blocks a spawn. The self-review protocol makes a writer's reviewer carry `ROLE: reviewer`. | no |
 | `type_line_nudge` | A brief's `TYPE:` value should be a task type or one of its aliases (see [Task type aliases](#task-type-aliases)). When it is neither, the spawn guard adds one short line of context naming the valid types, because an unknown TYPE routes and measures nothing (default `true`). It never denies or blocks a spawn. The raw value is still recorded as `declared_type`, and the canonical type an alias resolved to as `declared_type_resolved`. | no |
@@ -136,8 +136,8 @@ For one list of every feature that saves tokens, with its option names, default,
 | `read_budget` | Per-file read budget for subagents (default **on**). Read and shell reads (`sed -n`, `cat`, `head`, `tail`, `Get-Content`, `awk` line ranges) of one file count together: a nudge at 75% of `read_budget_lines` distinct lines (grep -n for the symbol, then Read offset/limit) and a denial of further NEW lines at the budget; the identical call, repeated, runs. Handoff and brief files, logs, binaries and files outside the repository are exempt. Also `CLAUDE_PLUGIN_OPTION_READ_BUDGET=0`. See [Read dedupe](#read-dedupe). | yes, on a repeat of the denied call |
 | `read_budget_lines` | The budget of `read_budget`, in distinct lines of one file (default **400**; measured 2026-11-23 on 38 writers over 90K: 300 helped more writers but would deny a legitimate read of one 300-line module). | |
 | `interrupted_worker_notice` | Interrupted-worker notice (default **on**). On the lead's next prompt, one line per background subagent an interrupt of the lead cut off (its transcript ends with `[Request interrupted by user]`), once each: name, description, time, its last handoff file, and to respawn it fresh on the same rung. How they are found: on a session whose Claude Code build is 2.1.335 or newer, the `Interrupt` hook (`hooks/interrupt-event.mjs`, fires once when an interrupt ends the main turn) records the event and the transcript scan runs only on the prompt after one (and for two minutes after it, for a worker whose marker is flushed late), plus a safety scan at most every 15 minutes for a worker stopped alone; the gate applies only once this session has recorded a first Interrupt event, so a session that predates the hook (an in-place plugin update) or has it switched off, and any older or unknown build, scans on every prompt. Event files are pruned with the other state. A host that does not know the event ignores the hooks.json entry silently. Each worker is claimed once, so the hook path and the scan never report it twice. | |
-| `release_watch_hold_minutes` | Post-release watch hold delay in minutes (default **30**; 0 = notify only). `scripts/release-watch.mjs tick` (a scheduled job, every 10 minutes) checks the newest install at +1, +2, +4, +8, +12, +16, +20 and +24 h; a flagged check shows a line in lead sessions until answered, and unanswered for this long it writes a hold (`state/release-hold.json`). 0.31.89: only an explicit allow-list of waste and broken-worker flags can start a hold: `runaway`, `struggle`, `polling-waste`, `spawn-rewrites`, `queue-denied`, `no-final-status`, `partial-share`, `blocked-share`, `api-errors`, `hook-error-share`, `worker-bash-fail`, `handoff-hard-deny`, `handoff-end-block`, and the `guard:*` and `hook-signature:*` flags. Every other flag only notifies and never holds, including any flag added later: `units-per-worker`, `units-p90`, `context-over-150k`, `queue-clears`, `hook-timeout-share`, `worker-usage`, `usage-source-empty`, `spawn-row-gap`, `harness-refusals` and `insufficient-data`. Usage speed and usage cost are never a reason to hold; the flag notice tags each notify-only flag and says so, and tells agents that the check starts any hold by itself, so they never write `release-hold.json` and never stop work over usage speed. A hold file counts only when the check wrote it: `release-watch-checks.jsonl` must hold a `hold` row whose `at` equals the file's `since`, and a flag named in the file must be on the allow-list today (the `writtenBy: "release-watch"` marker alone is not enough, so a hand-written file that copies it is inert). A file that fails this blocks nothing at any scope; `status` (and `status --json` as `ignoredHold`) reports it as ignored, the next tick copies it to a dated `.ignored` file beside it and removes it, and `clear` or the operator's "clear hold" removes it and says "removed a hold file the release-watch check did not write" without announcing a lift. Lift with `node scripts/release-watch.mjs clear` or the operator's words "clear hold" / "release hold" (0.31.84: counted only at the start of a prompt, ending the clause, never as a question; only the operator lifts a hold, a lead's dismissal or an ack never does). `status` prints the schedule and flags, any dismissal, the verdict of each episode and how many episodes have none. Triage (0.31.84): the lead that sees a flag first analyses it. If the flagged events are designed behaviour or a counting error, it may run `release-watch.mjs dismiss --cause designed\|miscount --reason "<text>"` (no hold starts from that flag; the dismissal is logged in the operator's decision log); otherwise it relays the flag to the operator at once. Every flag ends with a verdict, `release-watch.mjs verdict --real\|--false --cause "<text>"`, or the operator's answer closes the episode as unknown. The operator overturns a dismissal with "reopen flag", which reopens the flag unanswered. An "ack" typed while a hold is on answers the flag but leaves the hold on. While held: new agents, resumes of idle workers, queue admissions and heavy commands are refused, and running workers are told to hand off (nothing is killed). Only a typed reply that says so answers the open flag ("ack", "acknowledged", "keep it", "it's fine", "no rollback" and plain equivalents); a question or a request for analysis leaves it open and the countdown running. The session that ran`claude plugin install\|update agent-companion` (the release owner, noted by `hooks/hold-message.mjs` in `state/release-owner.json`) sees the flag first while its transcript is live (written within 2 h); other leads see it only 20 minutes after the flag opened. With no known owner every lead sees it at once. The lead that sees it must relay it to the operator at once.`clear` also deletes `state/release-hold-sessions.json`(kept only while a lift still owes messages to the next lead). 0.31.91: the four hold options (`release_watch_hold_scope`,`release_watch_hold_minutes`,`release_watch_hold_min_events`,`release_watch_hold_min_n`) are the operator's to change, like clearing a hold: a subagent running`settings.mjs set` or `unset` on any of them is denied (the main thread is unchanged; `release_watch`, the changelog scout switch, is not a hold control and stays open). | |
-| `release_watch_hold_scope` | What a hold refuses. `releases` (default): only `claude plugin install\|update agent-companion`,`plugin marketplace update`, and`git push` / `git merge` / `gh pr merge\|create` naming a `release/` branch (also `gh pr merge <n>` of a PR whose head is a `release/` branch: the head is read with `gh pr view`, in the directory the command runs in (a`cd X &&` or `Set-Location X;` before it, `-R`/`--repo`,`GH_REPO` and a PR URL are honoured), only for that command and only during a hold. All lookups in one call share one 2.5 s budget; if a lookup fails, the budget runs out, or the directory or repo cannot be worked out, the merge is refused, since `gh pr merge` needs the same network). One more refusal is kept on purpose: any `gh pr merge` that names `agent-templates` or `agent-companion` is refused with no lookup, because a merge to that repo's main reaches every user through marketplace auto-update, which the hold cannot otherwise stop. Only real commands match: an echoed push line, a commit message, a PR body or a heredoc not read by a shell is text, while `timeout`/`xargs`/`sudo` prefixes, unquoted `cmd /c` and `pwsh -Command`,`bash <<EOF`,`\| bash`,`$(...)`, backticks,`iex` and `eval` are parsed as the commands they run (anything that cannot be parsed with confidence is refused: a false deny costs one retry, a bypass ships a release past the hold). All other agent work continues, with a once-per-session notice. `all`: also new agents, resumes, queue admissions and heavy commands, and running workers are told to hand off (the 0.31.63 behaviour). | |
+| `release_watch_hold_minutes` | Post-release watch hold delay in minutes (default **30**; 0 = notify only). `scripts/release-watch.mjs tick` (a scheduled job, every 10 minutes) checks the newest install at +1, +2, +4, +8, +12, +16, +20 and +24 h; a flagged check shows a line in lead sessions until answered, and unanswered for this long it writes a hold (`state/release-hold.json`). 0.31.89: only an explicit allow-list of waste and broken-worker flags can start a hold: `runaway`, `struggle`, `polling-waste`, `spawn-rewrites`, `queue-denied`, `no-final-status`, `partial-share`, `blocked-share`, `api-errors`, `hook-error-share`, `worker-bash-fail`, `handoff-hard-deny`, `handoff-end-block`, and the `guard:*` and `hook-signature:*` flags. Every other flag only notifies and never holds, including any flag added later: `units-per-worker`, `units-p90`, `context-over-150k`, `queue-clears`, `hook-timeout-share`, `worker-usage`, `usage-source-empty`, `spawn-row-gap`, `harness-refusals` and `insufficient-data`. Usage speed and usage cost are never a reason to hold; the flag notice tags each notify-only flag and says so, and tells agents that the check starts any hold by itself, so they never write `release-hold.json` and never stop work over usage speed. A hold file counts only when the check wrote it: `release-watch-checks.jsonl` must hold a `hold` row whose `at` equals the file's `since`, and a flag named in the file must be on the allow-list today (the `writtenBy: "release-watch"` marker alone is not enough, so a hand-written file that copies it is inert). A file that fails this blocks nothing at any scope; `status` (and `status --json` as `ignoredHold`) reports it as ignored, the next tick copies it to a dated `.ignored` file beside it and removes it, and `clear` or the operator's "clear hold" removes it and says "removed a hold file the release-watch check did not write" without announcing a lift. Lift with `node scripts/release-watch.mjs clear` or the operator's words "clear hold" / "release hold" (0.31.84: counted only at the start of a prompt, ending the clause, never as a question; only the operator lifts a hold, a lead's dismissal or an ack never does). `status` prints the schedule and flags, any dismissal, the verdict of each episode and how many episodes have none. Triage (0.31.84): the lead that sees a flag first analyses it. If the flagged events are designed behaviour or a counting error, it may run `release-watch.mjs dismiss --cause designed\|miscount --reason "<text>"` (no hold starts from that flag; the dismissal is logged in the operator's decision log); otherwise it relays the flag to the operator at once. Every flag ends with a verdict, `release-watch.mjs verdict --real\|--false --cause "<text>"`, or the operator's answer closes the episode as unknown. The operator overturns a dismissal with "reopen flag", which reopens the flag unanswered. An "ack" typed while a hold is on answers the flag but leaves the hold on. While held: new agents, resumes of idle workers, queue admissions and heavy commands are refused, and running workers are told to hand off (nothing is killed). Only a typed reply that says so answers the open flag ("ack", "acknowledged", "keep it", "it's fine", "no rollback" and plain equivalents); a question or a request for analysis leaves it open and the countdown running. The session that ran `claude plugin install\|update agent-companion` (the release owner, noted by `hooks/hold-message.mjs` in `state/release-owner.json`) sees the flag first while its transcript is live (written within 2 h); other leads see it only 20 minutes after the flag opened. With no known owner every lead sees it at once. The lead that sees it must relay it to the operator at once. `clear` also deletes `state/release-hold-sessions.json` (kept only while a lift still owes messages to the next lead). 0.31.91: the four hold options (`release_watch_hold_scope`, `release_watch_hold_minutes`, `release_watch_hold_min_events`, `release_watch_hold_min_n`) are the operator's to change, like clearing a hold: a subagent running `settings.mjs set` or `unset` on any of them is denied (the main thread is unchanged; `release_watch`, the changelog scout switch, is not a hold control and stays open). | |
+| `release_watch_hold_scope` | What a hold refuses. `releases` (default): only `claude plugin install\|update agent-companion`, `plugin marketplace update`, and `git push` / `git merge` / `gh pr merge\|create` naming a `release/` branch (also `gh pr merge <n>` of a PR whose head is a `release/` branch: the head is read with `gh pr view`, in the directory the command runs in (a `cd X &&` or `Set-Location X;` before it, `-R`/`--repo`, `GH_REPO` and a PR URL are honoured), only for that command and only during a hold. All lookups in one call share one 2.5 s budget; if a lookup fails, the budget runs out, or the directory or repo cannot be worked out, the merge is refused, since `gh pr merge` needs the same network). One more refusal is kept on purpose: any `gh pr merge` that names `agent-templates` or `agent-companion` is refused with no lookup, because a merge to that repo's main reaches every user through marketplace auto-update, which the hold cannot otherwise stop. Only real commands match: an echoed push line, a commit message, a PR body or a heredoc not read by a shell is text, while `timeout`/`xargs`/`sudo` prefixes, unquoted `cmd /c` and `pwsh -Command`, `bash <<EOF`, `\| bash`, `$(...)`, backticks, `iex` and `eval` are parsed as the commands they run (anything that cannot be parsed with confidence is refused: a false deny costs one retry, a bypass ships a release past the hold). All other agent work continues, with a once-per-session notice. `all`: also new agents, resumes, queue admissions and heavy commands, and running workers are told to hand off (the 0.31.63 behaviour). | |
 | `release_watch_owner_project` | Which project owns the release-watch flag and hold notices (default empty = detect). The notices go to the leads of the project that develops this plugin, not to every lead on the machine: a session owns them when its git root holds a `plugin.json` named like this plugin, or it ran the newest install. `*` = every lead (the old behaviour); a folder name or a path prefix (comma or semicolon separated) overrides the detection. Other sessions get no notice, and while a hold is on their guard text says the agent-companion lead handles it. | |
 | `release_watch_owner_idle_hours` | Hours with no owner session prompting before ONE other lead claims each flag or hold notice (default **2**; 0 = no fallback). | |
 | `release_watch_reminder_hours` | Each session is shown a flag or hold notice once, never on a turn the harness started itself (a worker result, a peer message, a timer); if it is still open this many hours after a session was shown it, that session gets one short reminder (default **12**; 0 = none). An ack typed in any session answers the flag only if it is an explicit ack (the word "ack" first, optionally with "flag", "release" or the version); a session that was shown the flag keeps the wider wording ("keep it", "no rollback", "looks good"). | |
@@ -156,7 +156,7 @@ For one list of every feature that saves tokens, with its option names, default,
 | `worker_wait_advisory` | Worker one-wait rule (default **on**; `CLAUDE_PLUGIN_OPTION_WORKER_WAIT_ADVISORY=0` turns it off (unless the settings home sets that option: it wins, see [Settings](#settings))). Workers get the lead's rule: one blocking call or one background command with a single completion check, no sleep, poll or watch loops. Two parts: the `worker-one-wait` spawn rule (one line in every spawn brief), and a hint from `hooks/poll-guard.mjs` the first time a subagent's Bash or PowerShell call looks like a wait loop (`gh pr checks`, `gh run watch`, a `sleep` of 5 s or more, a `while`/`until` loop that sleeps or polls). The hint names `scripts/pr-wait.mjs` and `run_in_background`; `run_in_background` calls and `pr-wait.mjs` itself are never flagged. Every match is logged to `telemetry/worker-wait.jsonl`. Whether a repeat is refused is `worker_wait_guard`. Separate from `poll_guard`. | only through `worker_wait_guard` |
 | `worker_wait_guard` | Worker one-wait guard (default **`deny-repeat`**; `hint` or `off`; needs `worker_wait_advisory` on). `deny-repeat`: the first sleep, poll or watch loop a subagent runs gets the hint; a repeat by the SAME agent in the SAME session within `worker_wait_repeat_window_minutes` of its previous match is refused, and the refusal names the sanctioned wait (one `run_in_background` command that notifies on finish: `scripts/pr-wait.mjs` for a PR or CI run, a background `gh run watch` for a main-branch run). After the window the hint is given again; every match restarts the window. `hint`: the hint once per worker, never a refusal (the 0.31.22 behaviour). `off`: the hook does nothing for workers. Refusals go to `telemetry/denials.jsonl` (guard `worker-wait`), every match to `telemetry/worker-wait.jsonl`. Only the loop shapes in `worker_wait_advisory` are matched; background calls and `pr-wait.mjs` never are. Evidence: on 10-16, 47% of hint rows were repeat polls by a worker that already had the hint; polling loops still cost 9.8 units a day. | yes, on a repeat inside the window |
 | `worker_wait_repeat_window_minutes` | Window for `worker_wait_guard: deny-repeat`, in minutes (default **15**). Sized from 87 gaps between consecutive matches by one worker in `worker-wait.jsonl` (10-13 to 10-16): 59% within 10 minutes, 82% within 15, 86% within 20. | no |
-| `brevity` | Appends a short reporting contract to every spawned agent's brief, status line, blockers in full, outcome as facts, no narration, plus a peer-brevity clause on inter-agent messages. | no (an opt-in sub-toggle can block once per agent) |
+| `brevity` | Appends a short reporting contract to every spawned agent's brief (status line, blockers in full, outcome as facts, no narration) plus a peer-brevity clause on inter-agent messages. | no (an opt-in sub-toggle can block once per agent) |
 | scope rule (no option) | Appends one short clause to a writer brief (build the smallest change that meets the ask; stop and report before creating a script, workflow, module, test file or feature the brief does not name) and to a lookup, research, survey, explore or verify brief (create no new files beyond the requested output and the `<task>-detail.md` detail file), chosen by `TYPE:`, else `ROLE:`. The self-review protocol gains one step: list anything built that the brief did not ask for, and remove it or flag it. Agent definitions (`ac-*`, `ac-browser*`) carry no `maxTurns`: a hard turn limit stops a worker that is making progress, so a long run is marked and reported (see the long-run row), never cut. | no |
 | writer clause (no option, 0.31.54) | Appends one clause, `[agent-companion: writer]`, to every writer brief (a writer `TYPE:`, else `ROLE: writer`, `fixer` or `lander`), silently. It says: finish the task, but on the context handoff notice finish the current step, commit and push WIP, write `<task>-handoff.md` (done / left / first next action) and return `DONE: partial, handoff at <path>`; while fixing run only the affected test files and the full suite once at the end, in the background (unless a tier clause says the lead runs it). A brief with more than 4 deliverables also gets: work in stages in the brief's order, commit after each stage, stop at the next stage boundary at the handoff notice. Deliverables are the longest run of top-level numbered or bulleted items of one kind (a prose line ends a run; nested items, code, quotes and declaration lines such as `- ROLE: writer` are not counted), so a brief's several lists are not added together. Fewer deliverables, or a non-writer: no staging sentence. | no |
 | `main_checkout_guard`, `main_checkout_notice_pattern` | Main-checkout guard (0.31.94). A session or subagent meant to run in its own worktree but sitting in the shared main checkout (a desktop worktree fallback, or an isolation "worktree" spawn that landed in its parent's tree) is denied a tracked-file edit and `git commit/switch/checkout/reset/merge/rebase/...` there, with one line: recover alone with `git worktree add` or EnterWorktree, then use absolute paths under it and `git -C <path>` (a worker already in a worktree is told to use that one). Only the main checkout the session itself sits in (or its worktree belongs to) is guarded: another repository's checkout, `git branch -d/-D` cleanup and a leading `cd <worktree> &&` pass. Cost: the hook exits on node:fs alone for every call that needs no check. A session that fell back and that the operator chooses to keep working in has no per-session way out: set `main_checkout_guard` to false. Reads, untracked files, linked worktrees and sessions never meant to be isolated (the operator's own use) pass. Main checkout = the nearest `.git` above cwd is a directory (same fact as `--git-dir` equal to `--git-common-dir`). "Meant to be isolated" = the first user message carries the `[agent-companion: worktree]` clause the spawn guard adds to isolation "worktree" spawns, or a non-user transcript record matches the desktop fallback notice pattern (wording unpublished: best-guess default, configurable). Cannot see: a fallback with neither marker nor a recognised notice looks like a deliberate main-checkout start and stays allowed; Bash writes other than those git verbs are out of scope. Denials are logged as guard `main-checkout`. | yes |
@@ -178,7 +178,7 @@ For one list of every feature that saves tokens, with its option names, default,
 | `code_store`, `code_store_roots`, `code_store_excludes`, `transcript_store`, `transcript_store_keep_days` | Local code and transcript store behind `code_index` and `lesson_recall` (default `off`, since 0.36.0). `code_store_roots` and `code_store_excludes` default empty; `transcript_store` defaults `off`; `transcript_store_keep_days` defaults `0` (keep all). Infrastructure: injects no text, never held out. | no |
 | `code_index`, `code_index_projects`, `code_index_budget_tokens`, `code_index_read_narrow` | Cross-project code index (default `off`, since 0.36.0; needs `code_store`). Answers `code-index.mjs search` from the local store, adds a session-start line, and silently rewrites whole-word or fixed-string `grep` calls in Bash to an index answer. `code_index_projects` (default empty = no repo) is a comma, semicolon or space separated list (a repo in it gets no code-graph output; see [Code graph](#code-graph-opt-in)); an entry matches when it is a case-insensitive prefix of the repo folder name (or of the main checkout's folder when you work in a linked worktree). `code_index_budget_tokens` defaults `1500` (answer size, counted at 2.4 characters per token). `code_index_read_narrow` (default `off`) narrows a whole-file Read of a big source file to the symbol just searched for. See [docs/CODE-INDEX.md](docs/CODE-INDEX.md). | no |
 | `lesson_recall` | Lessons anchored to a file, added as context before an Edit or Write of it (default `off`, since 0.36.0; needs `code_store`). Once per file per agent per session, at most 600 characters. Anchors are set with `code-index.mjs anchor`. See [docs/CODE-INDEX.md](docs/CODE-INDEX.md). | no |
-| `memory_vault` | Keeps a local git history of the memory corpus in a separate repository, so a rewrite or truncation is no longer unrecoverable. Strictly read-only against the live corpus. **Off by default**, see [Memory vault](#memory-vault). | no |
+| `memory_vault` | Keeps a local git history of the memory corpus in a separate repository, so a rewrite or truncation is no longer unrecoverable. Strictly read-only against the live corpus. **Off by default** (see [Memory vault](#memory-vault)). | no |
 | `capacity_probe` | **Deprecated since 0.36.1, no effect:** the line below now rides on the session-start resource line (`shared_resources_line`), with no hook of its own, and this option is ignored. At session start, a one-line estimate of how many concurrent Claude Code SESSIONS this machine can carry right now (free memory / cpu count -> a concurrency budget and an idle-teammates-ok vs stop-between-rounds policy). Counts OS-level session processes (excludes the desktop app); in-process subagents/teammates share their parent session's process rather than counting separately. Read-only, cheap, wrapped so a slow or failing probe never blocks the hook. `scripts/capacity.mjs` also runs standalone (`--text`, `--per-agent-mb`, `--headroom-gb`, `--threshold`). | no |
 
 ## More options
@@ -194,11 +194,11 @@ Options that have no row in the Features table above. Descriptions are shortened
 | `compact_window_drift_pct` | `20` | The daily scout raises `compact_window_drift` when the cache advisor's newest FULL-read recommended auto-compact window differs from the baseline recommendation by more than this percentage. |
 | `fit_autofill_ladder` | `true` | When best-fit autofill sets a model on a general-purpose (or unnamed) spawn and the route names an effort, also rewrite the spawn to the matching ladder agent (agent-companion:ac-<model>-<effort>) so effort is pinned too, but only to a type the session has... |
 | `isolation_demotion_notice` | `true` | Records gate2_fired in the spawn telemetry row when a spawn passes both a name and isolation; shows the caller no message. |
-| `shared_tree_notice` | `true` | Tell the caller when a spawn has NEITHER a name NOR isolation: it runs in the lead's own working tree (can commit there, moving HEAD) and has no address to re-brief it later, the worst-of-both-worlds shape. |
+| `shared_tree_notice` | `true` | Tell the caller when a spawn has NEITHER a name NOR isolation: it runs in the lead's own working tree (can commit there, moving HEAD) and has no address to re-brief it later: the worst-of-both-worlds shape. |
 | `namegate` | `true` | A background spawn from the main session with no name gets an advisory that an unnamed worker cannot be addressed later. |
 | `namegate_autofill` | `true` | When namegate fires, also set a unique name (`<project>-<type>-<slug>`, sanitised to [A-Za-z0-9._-]) via updatedInput instead of only advising. The worker's brief gets no self-naming note (cut in 0.36.1). |
 | `memory_brief` | `false` | Master switch for a spawn-time memory line in a subagent brief; the behaviour is chosen by memory_brief_mode, and memory_search must also be on. |
-| `memory_brief_mode` | `"nudge"` | Which spawn-time memory behaviour runs when memory_brief is on. "nudge" (default): threshold-free and relevance-blind, appends one short line saying a searchable memory corpus exists, how many files this project has, how many other projects have one, and... |
+| `memory_brief_mode` | `"nudge"` | Which spawn-time memory behaviour runs when memory_brief is on. "nudge" (default): threshold-free and relevance-blind: appends one short line saying a searchable memory corpus exists, how many files this project has, how many other projects have one, and... |
 | `memory_brief_max_hits` | `3` | How many memory pointers to append to a spawn brief at most. |
 | `memory_brief_min_score` | `25` | In "pointers" mode, the raw BM25 score the top hit must clear before any memory pointer is added; nudge mode ignores it. |
 | `memory_search_repo` | `true` | Also index the checked-out repository itself (walking up from cwd to the nearest .git) alongside the operator's user-scope memory corpus. |
@@ -214,7 +214,7 @@ Options that have no row in the Features table above. Descriptions are shortened
 | `publication_leak_repos` | `""` | Extra repos (local path, owner/repo or git URL) the publication leak sweep scans, added to auto-discovery; used only when publication_leak_sweep is on. |
 | `publication_leak_strict_repos` | `""` | Comma-separated repos the publication leak sweep treats as strict (class scope and own-script execution). |
 | `publication_leak_owners` | `""` | Comma-separated GitHub owner/org logins trusted to (a) have their locally-discovered repos included in auto-discovery at all, and (b) have a publication_leak_strict_repos-listed repo's own script actually executed. |
-| `publication_leak_token_file` | `""` | Path to a private token file (same format as LEAK_CHECK_TOKEN_FILE: one name per line, `prefix: xyz` for a prefix) fed into EVERY sweep scan, universal, applies regardless of a repo's strict status. |
+| `publication_leak_token_file` | `""` | Path to a private token file (same format as LEAK_CHECK_TOKEN_FILE: one name per line, `prefix: xyz` for a prefix) fed into EVERY sweep scan: universal, applies regardless of a repo's strict status. |
 | `checkpoint_auto_precompact` | `true` | On (default): every compaction of a main session writes a fresh data record (the same one checkpoint.mjs record writes, secrets redacted) and refreshes the checkpoint marker with no model step, so the restore after compaction always has something to bring... |
 | `checkpoint_compact_min_tokens` | `140000` | The checkpoint tells the operator whether /compact is worthwhile: yes at or above this many context tokens, no below it. |
 | `checkpoint_phase_min_minutes` | `20` | A chapter mark nudges a checkpoint only when the last checkpoint is older than this many minutes (or there is none). |
@@ -456,7 +456,7 @@ The result commit is a normal push, so the branch's CI runs on it like on any pu
 
 ## Brevity: the reporting contract
 
-The operator's token spend is dominated by subagents narrating their journey, tool-by-tool recaps, resolved dead ends, restatements of the brief, when the caller wanted a status line, blockers, and an outcome stated as fact. `brevity` appends a short reporting contract to every spawned agent's brief: STATUS (done/blocked/partial), blockers in full and never compressed, then the outcome as facts, with long output moved to a file instead of inlined. A separate peer-brevity clause covers agent-to-agent messages: one screen at most, no recap of context the recipient already has.
+The operator's token spend is dominated by subagents narrating their journey (tool-by-tool recaps, resolved dead ends, restatements of the brief) when the caller wanted a status line, blockers, and an outcome stated as fact. `brevity` appends a short reporting contract to every spawned agent's brief: STATUS (done/blocked/partial), blockers in full and never compressed, then the outcome as facts, with long output moved to a file instead of inlined. A separate peer-brevity clause covers agent-to-agent messages: one screen at most, no recap of context the recipient already has.
 
 ### Precedence, and why it is bidirectional
 
@@ -466,36 +466,36 @@ Three layers, most specific first:
 |---|---|---|
 | per-agent | `agents.<type>` in `config/brevity.json` | everything |
 | runtime global | `global` in the same file | the plugin option |
-| plugin option | `brevity` in settings |, |
+| plugin option | `brevity` in settings | nothing |
 
 The per-agent layer resolves in **both directions**: an override can force one agent type ON while the global switch is off, or force it OFF while the global switch is on. A switch that can only ever mute cannot express "brevity everywhere except the one agent type that still needs to narrate", or its mirror, "brevity nowhere except this one noisy type."
 
 ### Three tie-in points
 
-1. **Spawn time** (`hooks/spawn-guard.mjs`), the primary path. The contract is appended to the brief the subagent actually receives, merged into the same `updatedInput` rewrite that fills in the routing table's model; spawn-guard owns the single `PreToolUse` response for the `Agent` matcher, so a second hook writing its own `updatedInput` would silently clobber this instead of adding to it.
-2. **SubagentStart self-heal** (`hooks/subagent-brevity.mjs`), checks the prompt the subagent actually received for the exact contract marker. If it is present, the spawn-time rewrite worked and nothing more happens; if it is missing, a different hook's rewrite won, or a stale plugin copy ran, it injects the contract as `additionalContext` instead. That marker check runs before the telemetry write below it, because injecting the same text twice would double the token cost of a feature whose only job is cutting it.
-3. **SubagentStop telemetry** (`hooks/subagent-brevity.mjs`), every stop appends one row to `telemetry/brevity.jsonl`: agent type, report length, whether the contract was on, whether it was gated. This is what makes "brevity made reports shorter" a checked claim rather than a believed one.
+1. **Spawn time** (`hooks/spawn-guard.mjs`): the primary path. The contract is appended to the brief the subagent actually receives, merged into the same `updatedInput` rewrite that fills in the routing table's model; spawn-guard owns the single `PreToolUse` response for the `Agent` matcher, so a second hook writing its own `updatedInput` would silently clobber this instead of adding to it.
+2. **SubagentStart self-heal** (`hooks/subagent-brevity.mjs`): checks the prompt the subagent actually received for the exact contract marker. If it is present, the spawn-time rewrite worked and nothing more happens; if it is missing (a different hook's rewrite won, or a stale plugin copy ran), it injects the contract as `additionalContext` instead. That marker check runs before the telemetry write below it, because injecting the same text twice would double the token cost of a feature whose only job is cutting it.
+3. **SubagentStop telemetry** (`hooks/subagent-brevity.mjs`): every stop appends one row to `telemetry/brevity.jsonl`: agent type, report length, whether the contract was on, whether it was gated. This is what makes "brevity made reports shorter" a checked claim rather than a believed one.
 
 ### Peer brevity is deliberately separate
 
-`brevity_peer` stays on even when the reporting contract is off for a given agent, because succinct agent-to-agent messages were asked for unconditionally, exempting one noisy agent type from the reporting contract should not also license it to write long messages to its peers.
+`brevity_peer` stays on even when the reporting contract is off for a given agent, because succinct agent-to-agent messages were asked for unconditionally: exempting one noisy agent type from the reporting contract should not also license it to write long messages to its peers.
 
 ### The experimental stop gate
 
-`brevity_stop_gate` is off by default. When on, a final report over `brevity_report_max_chars` gets one `SubagentStop` block decision, feeding the same subagent a request to restate it in the contract shape. It defaults off because that costs a full extra turn, the subagent re-reads its own report and rewrites it, and only pays off where reports are routinely enormous. It is hard-capped at one block per agent (an exclusive-create marker file, the same race-free dedup pattern used for unknown-agent-type tracking), so it can never loop even if the rewritten report is still judged too long.
+`brevity_stop_gate` is off by default. When on, a final report over `brevity_report_max_chars` gets one `SubagentStop` block decision, feeding the same subagent a request to restate it in the contract shape. It defaults off because that costs a full extra turn (the subagent re-reads its own report and rewrites it) and only pays off where reports are routinely enormous. It is hard-capped at one block per agent (an exclusive-create marker file, the same race-free dedup pattern used for unknown-agent-type tracking), so it can never loop even if the rewritten report is still judged too long.
 
-Drive all of this from `/agent-companion:brevity` (`node scripts/brevity.mjs`), the skill has the exact commands.
+Drive all of this from `/agent-companion:brevity` (`node scripts/brevity.mjs`): the skill has the exact commands.
 
 ## Standing rules
 
-A rule written into `CLAUDE.md` is read once, at the top of a session, and then competes with everything that follows it, the same adherence problem described above. A standing rule is instead re-injected by a hook exactly when its condition is met, so it arrives at the moment it is relevant instead of hours earlier and forgotten.
+A rule written into `CLAUDE.md` is read once, at the top of a session, and then competes with everything that follows it: the same adherence problem described above. A standing rule is instead re-injected by a hook exactly when its condition is met, so it arrives at the moment it is relevant instead of hours earlier and forgotten.
 
 A rule is two independent conditions plus a directive:
 
 - **`when`**: a regex tested against the *text* of what is happening: the user's prompt, or a spawn brief. Answers "is this turn about X?"
 - **`gate`**: a *session state* check, independent of any text. Answers "is this session in a shape where the rule is worth its tokens?"
 
-The split exists because some rules need to fire on content regardless of history (`copyable-prompt`), and at least one needs to fire on history regardless of content (`delegate-reminder`, below), a single condition type cannot express both.
+The split exists because some rules need to fire on content regardless of history (`copyable-prompt`), and at least one needs to fire on history regardless of content (`delegate-reminder`, below). A single condition type cannot express both.
 
 A rule (and a routing-profile row, and a `reviewerEffortCap` or `reviewerEffortFloor` entry) may also carry `activeFrom`, a zoned UTC timestamp or a change id in `~/.claude/agent-companion/config/rollout.json` (`{"<change-id>": "<ISO UTC>"}`; a file at the old place, `~/.claude/agent-companion/rollout.json`, still works when there is no `config/` copy), with an optional `after` overlay: it switches on by the clock with nobody flipping it, and an unresolvable value counts as not yet reached. Write a scheduled change as the current behaviour plus `after` (a new rule: `"enabled": false` with `"after": {"enabled": true}`) so a copy of the plugin that ignores the keys never starts early. See `skills/standing-rules/SKILL.md`.
 
@@ -517,17 +517,17 @@ Sixteen rules ship built in:
 
 | id | scope | fires |
 |---|---|---|
-| `copyable-prompt` | `user-prompt` | the user asks for a prompt, puts the whole thing in one fenced block, commentary outside it |
+| `copyable-prompt` | `user-prompt` | the user asks for a prompt: puts the whole thing in one fenced block, commentary outside it |
 | `knowledge-check-howto` | `user-prompt` | the user asks how to set something up, configure it, install it or for steps (a narrow question-form pattern; "how does X work" and "install the plugin" do not match), while `knowledge_check` is on: read the current official docs first (one WebFetch, or a haiku worker) and say the date you checked. See [Knowledge check](#knowledge-check) |
 | `lead-brevity` | `session-start` | every session, while brevity resolves on globally |
 | `child-coordinator-messages` | `session-start` | a child session only (the app's record says another session started it), while `coordinator_message_gate` is not `off`: two lines, the seven message tags (`QUESTION:`, `BLOCKED:`, `DONE:`, `CHANGE:`, `FINDING:`, `ANSWER:`, `CLOUD-TEST:`) with a few words each, and "status goes on your task card or task list; never message the coordinator to report progress or acknowledge" |
-| `delegate-first` | `session-start` | every session, the orchestrator rules, restated where they are actually read |
-| `resume-doctrine` | `session-start` | every session, continue a worker only while its cache is warm (under 5 minutes) and the follow-on is short (about 10 calls or fewer); otherwise spawn fresh with a short handoff, because continuing re-reads all context each call (enforced by `hooks/resume-guard.mjs`) |
-| `delegate-reminder` | `always` | gated, see below |
+| `delegate-first` | `session-start` | every session: the orchestrator rules, restated where they are actually read |
+| `resume-doctrine` | `session-start` | every session: continue a worker only while its cache is warm (under 5 minutes) and the follow-on is short (about 10 calls or fewer); otherwise spawn fresh with a short handoff, because continuing re-reads all context each call (enforced by `hooks/resume-guard.mjs`) |
+| `delegate-reminder` | `always` | gated (see below) |
 | `agent-brevity` | `spawn` | disabled by default; reserved so the `spawn` scope shows up in `rules list` |
 | `poll-guard-doctrine` | `session-start` | every session, cache-advisor guard (b): "one completion wait, never per-item wakes" (see `hooks/poll-guard.mjs`) |
 | `event-turn-quiet` | `event-turn` | every event turn, on by default: update the task list instead of writing a report, one line at most and only for something new, keep working, one full report at the end. Full text on the first event turn of a session, a short reminder on later ones |
-| `pr-wait-hint` | `session-start` | every session, while `pr_wait` is on, one line pointing at `scripts/pr-wait.mjs` (see "PR and CI wait") |
+| `pr-wait-hint` | `session-start` | every session, while `pr_wait` is on: one line pointing at `scripts/pr-wait.mjs` (see "PR and CI wait") |
 | `worker-one-wait` | `spawn` | every spawn brief, while `worker_wait_advisory` is on: one line, no sleep, poll or watch loops; one blocking call or one `run_in_background` command that notifies on finish (`pr-wait.mjs` for PR/CI, a background `gh run watch` for a main-branch run); no "return partial instead" escape (see `hooks/poll-guard.mjs`) |
 | `cloud-test-lead` | `session-start` | the lead, only in a session whose repo (the origin of the session cwd, a worktree counting as its main repo) has a trigger in the cloud test runner registry (`config/cloud-test-runners.json`); a cwd outside a checkout closes it at session start (the handling record `cloud-test-lead-handling` still opens on the turn that carries a worker's line): how to handle a worker's `CLOUD-TEST: <branch> <sha40> [suite]` line (lookup, RemoteTrigger run, wait, reply with the exit code and summary line) |
 | `cloud-test-worker` | `spawn` | the same per-repo gate (the repo of the spawner cwd must have a registered runner; another repo, or a cwd that cannot be resolved, never fires, unless the brief names a registered repo by slug or path), a brief that runs tests (`npm test`, vitest, jest, pytest, e2e, "test suite", "run the tests", a full or regression test): when the repo has a cloud runner and the worker needs a full regression test, it commits, pushes, sends the lead `CLOUD-TEST: <branch> <sha40> [suite]` and waits for the reply instead of running the full suite locally; the runner commits its result onto the tested branch, which the worker merges (`git pull --no-rebase`) |
@@ -536,11 +536,11 @@ Sixteen rules ship built in:
 
 ### `delegate-reminder`: the direct answer to "my delegation rules stop being followed"
 
-This is the only shipped `always`-scope rule, and it is gated on purpose: its `delegation-drift` gate is satisfied only once `delegation_guard` has actually caught this session running execution-class tool calls on the main thread. Until then it injects nothing, a session that never drifts pays nothing for it. After each firing it is injected once, on the next prompt, and is then silent until the guard fires again.
+This is the only shipped `always`-scope rule, and it is gated on purpose: its `delegation-drift` gate is satisfied only once `delegation_guard` has actually caught this session running execution-class tool calls on the main thread. Until then it injects nothing: a session that never drifts pays nothing for it. After each firing it is injected once, on the next prompt, and is then silent until the guard fires again.
 
 That behaviour is exactly what a document read once at session start cannot have. A written rule's influence only ever decays as more context piles on top of it; a hook-injected rule can instead be conditional on the session's own behaviour, silent when it is not needed, and reappearing exactly when it has been earned, each time the behaviour it is correcting recurs.
 
-Drive this from `/agent-companion:standing-rules` (`node scripts/rules.mjs`), the skill has `add`/`test`/`enable`/`disable`.
+Drive this from `/agent-companion:standing-rules` (`node scripts/rules.mjs`): the skill has `add`/`test`/`enable`/`disable`.
 
 ### The session-start budget (0.31.57)
 
@@ -563,9 +563,9 @@ A builder that starts from remembered facts about a library, an API or a tool ca
 
 Three checks, warn-only (a false block stops legitimate work more than a bad spawn costs), the same posture as every other guard here:
 
-1. **Every spawn names a definition stating BOTH model and effort** (a ladder `ac-*` def or a project def). A spawn with no model, or a definition with no effort, inherits the lead's model and effort and counts as a violation. The "no effort stated" half already existed; `hooks/spawn-guard.mjs` now also warns on the "no model at all" half, previously silent whenever the brief declared no `WEIGHT:`, since `fit_autofill` (above) only fills a model in off a declared weight. That note covers both halves at once, naming the lead's own model and effort when its transcript shows them. The one opt-in exception to warn-only: `inherit_guard: block` denies the worst shape, model AND effort inherited from a premium-tier lead, with no `WEIGHT:` line and no `TYPE:` the table knows.
+1. **Every spawn names a definition stating BOTH model and effort** (a ladder `ac-*` def or a project def). A spawn with no model, or a definition with no effort, inherits the lead's model and effort and counts as a violation. The "no effort stated" half already existed; `hooks/spawn-guard.mjs` now also warns on the "no model at all" half, previously silent whenever the brief declared no `WEIGHT:`, since `fit_autofill` (above) only fills a model in off a declared weight. That note covers both halves at once, naming the lead's own model and effort when its transcript shows them. The one opt-in exception to warn-only: `inherit_guard: block` denies the worst shape: model AND effort inherited from a premium-tier lead, with no `WEIGHT:` line and no `TYPE:` the table knows.
 2. **Build check before opus/fable-tier work.** If the SESSION's own Claude Code build is below `config/model-tiers.json`'s `aliasResolution.minClaudeCodeVersion`, `hooks/spawn-guard.mjs` warns rather than letting the spawn pin around it. Read from the CALLING session's own transcript (`sessionBuildVersion()` in `hooks/lib/context.mjs`, a bounded tail-read of the `version` field every harness-written record carries), never from `claude --version` (what the daily scout's `scripts/detect.mjs` check does for the harness-wide signal), because the desktop app bundles its own build separate from the CLI on PATH and a session keeps the build it started with. Falls back to silence, never a guess, when the transcript is unreadable.
-3. **Verify the resolved model.** The model a spawn actually ran on (its subagent transcript's own last `type:"assistant"` record) must match what its definition's alias resolves to on that build. This cannot run at spawn time, the spawned agent's transcript does not exist yet, so it runs from the audit instead: `scripts/lib/model-mismatch.mjs` + the `model-resolution-mismatch` check (`node scripts/audit.mjs --only model-resolution-mismatch`). Correlates `spawns.jsonl` telemetry to subagent transcripts by nearest timestamp within a session (no field links the two directly, no agentId is known at spawn time), matched by closest-pair-first rather than per-row-in-order to avoid mismatching near-simultaneous spawns. Bounded to a fixed 48h window regardless of `--days`, an unbounded transcript walk over every project measured over two minutes.
+3. **Verify the resolved model.** The model a spawn actually ran on (its subagent transcript's own last `type:"assistant"` record) must match what its definition's alias resolves to on that build. This cannot run at spawn time (the spawned agent's transcript does not exist yet), so it runs from the audit instead: `scripts/lib/model-mismatch.mjs` + the `model-resolution-mismatch` check (`node scripts/audit.mjs --only model-resolution-mismatch`). Correlates `spawns.jsonl` telemetry to subagent transcripts by nearest timestamp within a session (no field links the two directly: no agentId is known at spawn time), matched by closest-pair-first rather than per-row-in-order to avoid mismatching near-simultaneous spawns. Bounded to a fixed 48h window regardless of `--days`: an unbounded transcript walk over every project measured over two minutes.
 
 ## Teammates watch (0.31.1)
 
@@ -590,7 +590,7 @@ The same release trims the rung bodies to one sentence and the generated listing
 The index is the source of truth for what is persisted, so a memory file the
 index does not link **can never be recalled**. For a dated finding that is
 harmless housekeeping. For a standing rule it is a correctness bug: you believe
-it is in effect and it silently is not, the same failure shape as a guard that
+it is in effect and it silently is not: the same failure shape as a guard that
 stopped matching.
 
 Run it against the current project, or any memory directory:
@@ -619,7 +619,7 @@ Reachability and size are separate problems, and this tool only fixes the first.
 branch can sit red for hours before anyone notices, because the only signal
 is a pile of GitHub Actions failure emails nobody reads until there are 60 of
 them. This checks `gh`'s own view of each covered repo's default branch and
-surfaces a red streak two ways, the daily scout, and a cheap SessionStart
+surfaces a red streak two ways: the daily scout and a cheap SessionStart
 note, never re-running, cancelling, or fixing anything.
 
 **How a repo counts as red:** its default branch's *latest completed* run of
@@ -627,7 +627,7 @@ an *active* workflow concluded `failure`, `cancelled`, or `timed_out`. Green,
 in progress, or no completed runs at all are all silent. The reported
 "red since" timestamp is the oldest run in the current unbroken red streak,
 within the last 30 completed runs fetched (a longer streak reports that
-oldest-fetched run as a lower bound rather than paginating further, this is
+oldest-fetched run as a lower bound rather than paginating further: this is
 a daily suggestion, not an incident timeline).
 
 **Scope (a deliberate choice between two safer options):** the brief asked
@@ -644,20 +644,20 @@ text exactly like any other private detail (see `scripts/lib/scrub.mjs`); an
 already-known-public repo's name and run URL stay readable.
 
 **Fails silent, on purpose:** `gh` missing, unauthenticated, or erroring
-(offline included), the signal simply does not fire that run. It is never
+(offline included): the signal simply does not fire that run. It is never
 itself reported as a finding; a human already gets told when `gh` is broken
 through other means.
 
 **Rate limiting:** results are cached per repo in `state/baseline.json`'s
 `ciStatusCache` for about 10 minutes, so a SessionStart hook firing on every
-new session never triggers its own `gh` call, it reads that cache only. The
+new session never triggers its own `gh` call: it reads that cache only. The
 daily scout (`scripts/detect.mjs`) is what actually refreshes the cache.
 
 **SessionStart note:** `hooks/scout-surface.mjs` reads `ciStatusCache` for
 whatever repo the CURRENT session's cwd resolves to (a local, no-network
 `git remote get-url origin`) and, when that entry is red, adds one line:
 `main CI red since <timestamp>, <workflow> — <url>`. This never blocks on
-the network, a cache miss or a repo the cache doesn't cover is silent. It is
+the network: a cache miss or a repo the cache doesn't cover is silent. It is
 independent of the catch-up note's scout flags: turning one off does not
 suppress the other.
 
@@ -747,7 +747,7 @@ Example setting (`settings.json`, under `pluginConfigs["agent-companion@agent-te
 
 ## Memory vault
 
-The corpus at `~/.claude/projects/*/memory/` was never under version control,
+The corpus at `~/.claude/projects/*/memory/` was never under version control:
 a rewritten `MEMORY.md` carries no history, so there is no way to tell what
 changed or whether anything was lost. `memory_vault` (off by default, see
 [Features](#features)) fixes that with a **mirrored** local git repository,
@@ -763,7 +763,7 @@ node scripts/memory-vault.mjs status           # report vault state
 ```
 
 **Read-only against the corpus, always.** Every read goes through the same
-`discoverFiles()` reader the audit and memory-search already use, nothing
+`discoverFiles()` reader the audit and memory-search already use: nothing
 here can call a git command, `writeFileSync`, or `unlink` against
 `~/.claude/projects/**`. The vault itself lives at
 `~/.claude/agent-companion/memory-vault/` (`stateRoot()`, survives an
@@ -786,14 +786,14 @@ git -C ~/.claude/agent-companion/memory-vault log -p -- projects/<project>/memor
   and deleted, and which projects were touched, **only if something
   changed**. A `sync` with nothing new stages and commits nothing.
 - Refuses to treat a suspiciously empty enumeration (corpus root briefly
-  unreadable) as "everything was deleted", if the corpus reports zero files
+  unreadable) as "everything was deleted": if the corpus reports zero files
   while the vault already holds tracked content, the sync aborts untouched
   rather than mass-deleting the vault's history.
 
 **Bytes in, the same bytes out.** `init` writes a `.gitattributes` containing
 `* -text`, which turns off git's line-ending conversion in both directions.
 Without it `core.autocrlf` (true by default on Windows) commits an LF-native
-store as LF and *checks it back out as CRLF*, nothing errors, nothing warns,
+store as LF and *checks it back out as CRLF*: nothing errors, nothing warns,
 and the rewrite is only visible at restore time, the one moment the vault is
 the last remaining copy. `status` reports `byte-exact`, and the audit's
 `memory-vault-drift` check warns if it is ever missing.
@@ -895,11 +895,11 @@ the vault's working tree or git history after `init` + `sync`.
 
 **Scheduling.** No new scheduler was created. `sync` runs from the existing
 daily calibration scout's **local-only** step (see
-[Routines](#routines), the vault needs the real `~/.claude/projects/` tree,
+[Routines](#routines): the vault needs the real `~/.claude/projects/` tree,
 which does not exist in a cloud sandbox) and self-gates on the
 `memory_vault` option, exactly like every other opt-in hook here.
 
-**Adding a remote is a separate, manual step**, this feature only ever
+**Adding a remote is a separate, manual step**: this feature only ever
 creates and commits to a purely local repository:
 
 ```bash
@@ -916,7 +916,7 @@ it never writes a setting or an agent definition, and never will.
 
 **Why this is not obvious.** Every subagent request writes its prompt cache
 with a 5-minute TTL by default. A cache write costs 1.25x the base input
-price under a 5m TTL, 2x under a 1h TTL, strictly more per write. But a 1h
+price under a 5m TTL, 2x under a 1h TTL: strictly more per write. But a 1h
 TTL keeps the cache warm through gaps a 5m TTL would have let expire, turning
 what would have been a fresh (2x-costing) write into a cheap read (a small
 fraction of input price). Whether the extra write cost gets paid back depends
@@ -927,8 +927,8 @@ which is exactly what this check measures instead of assumes.
 
 | Gap between requests | Under either TTL | 1h changes anything? |
 |---|---|---|
-| under 5 minutes | cache still warm | no, sanity check, not the opportunity |
-| 5–60 minutes | 5m cache expired, so today it rewrites | **yes**, this is the band 1h can pay off in |
+| under 5 minutes | cache still warm | no: sanity check, not the opportunity |
+| 5–60 minutes | 5m cache expired, so today it rewrites | **yes**: this is the band 1h can pay off in |
 | over 60 minutes | cold under either TTL | no |
 
 For a request in the 5-60 minute band, `convertedTokens` is how many of its
@@ -951,7 +951,7 @@ break-even    = 0.75 / (2 - rm)         (as a share of write tokens)
 `subagentPromptCacheTtl` also governs compaction, session-title generation,
 and workflow requests, none of which show up as ordinary subagent
 transcripts, so none of them are in any total above. Those are almost
-entirely ONE-SHOT writes, a compaction summary or a title is generated once
+entirely ONE-SHOT writes: a compaction summary or a title is generated once
 and never read back through the cache, so under a 1h TTL they pay the full
 2x write cost with essentially nothing to earn it back. That is a real cost
 this analysis cannot measure, and it only ever pushes in one direction: it
@@ -967,7 +967,7 @@ thresholds below account for that by being harder to satisfy in the
 |---|---|
 | global delta ≤ `SET_GLOBALLY_DELTA_PCT` (-1.0%) **and** no model tier carrying ≥ `MIN_TIER_SPEND_SHARE_PCT` (5%) of spend has a *positive* delta | set `subagentPromptCacheTtl` to `"1h"` globally |
 | global delta ≥ `DONT_SET_DELTA_PCT` (+1.0%) **and** the opus/fable-only policy is also non-negative | don't set it, full stop |
-| otherwise, tiers disagree, or the global delta sits inside the ±1% dead zone | don't set it globally; instead list every `agentType × model` row with a delta at or past `-MIN_AGENT_SAVING_PCT` (1.0%, a -0.24% "saving" is noise, not a reason to edit a definition), at least `MIN_REQUESTS_FOR_AGENT_ROW` (500) requests, and a **named, editable** agent definition, excluding harness built-ins (`general-purpose`, `Explore`, `Plan`, ...; reuses `KNOWN_AGENT_TYPES` from `hooks/lib/context.mjs`) and subagents with no sidecar `.meta.json` at all (`(no meta)`), neither of which has any frontmatter to set `experimental: { cacheTtl: "1h" }` on |
+| otherwise: tiers disagree, or the global delta sits inside the ±1% dead zone | don't set it globally; instead list every `agentType × model` row with a delta at or past `-MIN_AGENT_SAVING_PCT` (1.0%: a -0.24% "saving" is noise, not a reason to edit a definition), at least `MIN_REQUESTS_FOR_AGENT_ROW` (500) requests, and a **named, editable** agent definition, excluding harness built-ins (`general-purpose`, `Explore`, `Plan`, ...; reuses `KNOWN_AGENT_TYPES` from `hooks/lib/context.mjs`) and subagents with no sidecar `.meta.json` at all (`(no meta)`), neither of which has any frontmatter to set `experimental: { cacheTtl: "1h" }` on |
 
 Every delta is printed with its direction: negative means 1h is cheaper (`-0.85% (saves with 1h)`), positive means it costs more (`+1.93% (COSTS more with 1h)`). A "don't set globally" line can therefore sit next to a negative delta: the saving is inside the bar, and the line says so.
 
@@ -975,7 +975,7 @@ A candidate that qualifies for the per-agent list above but whose OWN
 definition **already** carries `experimental: { cacheTtl: "1h" }` (read live
 via `agentDefinition()`, not a hardcoded name list) is reported separately as
 "already on `experimental.cacheTtl: "1h"` (no action needed)" instead of
-being re-recommended, otherwise a rung that was already switched would show
+being re-recommended. Otherwise a rung that was already switched would show
 up as a fresh suggestion to make the same edit again, forever, as long as its
 measured delta stayed negative (`alreadyOneHourFrom()` in `scripts/lib/cache-ttl.mjs`).
 
@@ -999,14 +999,14 @@ ladder worker with a short handoff (`hooks/resume-guard.mjs`).
 
 A **compaction** immediately before a request (`isCompactSummary: true` on
 the synthetic user record, or its preceding `compact_boundary` system
-marker) forces a fresh cache write regardless of TTL, the old cache is
-discarded along with the summarised context, not merely expired, so its
+marker) forces a fresh cache write regardless of TTL (the old cache is
+discarded along with the summarised context, not merely expired), so its
 `convertedTokens` is pinned to 0 in every band and it is counted separately
 in the cause breakdown rather than folded into "unknown".
 
 The break-even line (observed rewrite share vs. the share required, per
 tier) is always printed alongside the verdict, regardless of which branch
-fired, it's the number that explains the call, not just the conclusion.
+fired: it's the number that explains the call, not just the conclusion.
 
 **What the report covers:** totals and a band table; the sanity check
 (observed `cache_read / (read+write)` per band, near 100% under 5 minutes,
@@ -1019,14 +1019,14 @@ conversation, and flags it if subagents are already partly writing 1h via an
 agent's own `experimental.cacheTtl` frontmatter); a three-way policy
 comparison (all-5m / all-1h / 1h only for the opus/fable tier); and a
 one-line verdict. Unknown models are excluded from every dollar total and
-listed separately, there is no safe number to guess for an unpriced model.
+listed separately: there is no safe number to guess for an unpriced model.
 
 ```bash
 node scripts/cache-ttl.mjs                  # last 30 days, human report
 node scripts/cache-ttl.mjs --days 60 --json  # a different window, machine-readable
 ```
 
-**Pricing is data, not code**, same rule as `config/model-tiers.json`, and
+**Pricing is data, not code**: same rule as `config/model-tiers.json`, and
 deliberately a SEPARATE table: `model-tiers.json` classifies generic routing
 aliases (haiku/sonnet/opus/fable) for the spawn guards, which is coarser than
 pricing needs (opus-5 and opus-5-5 route to the same guard tier but do not
@@ -1241,7 +1241,7 @@ there is no `config/` copy, and a legacy copy at
 `$CLAUDE_PLUGIN_DATA/model-tiers.json` is still honoured as a last fallback, so an
 override written before 0.17.0 keeps working). It merges **by alias, then per key within a tier** (one level deep), so
 adding one model needs one entry, and changing one field of a tier needs only
-`{"tiers":{"sonnet":{"match":"sonnet|newsonnet"}}}`, not a restatement of the table, a table
+`{"tiers":{"sonnet":{"match":"sonnet|newsonnet"}}}`, not a restatement of the table. A table
 you have to retype is a table you will not update:
 
 ```json
@@ -1298,9 +1298,9 @@ The profile can also define **local task types** (`types`, the same preset
 shape as the shipped ones). `TYPE:` resolves shipped types first, then local
 ones. `routing-table.mjs --profile` shows the table as this machine resolves
 it; the default output stays the shipped table, because it is committed as
-`docs/ROUTING.md`. For the reasoning behind the table's shape, lowest
+`docs/ROUTING.md`. For the reasoning behind the table's shape (lowest
 sufficient tier, effort as a separate lever, reviewer parity, the consequence
-floors, trials vs. profiles, cost basis, and haiku-as-validator, see
+floors, trials vs. profiles, cost basis, and haiku-as-validator), see
 [`docs/ROUTING-RATIONALE.md`](docs/ROUTING-RATIONALE.md).
 
 ### Task type aliases
@@ -1666,12 +1666,12 @@ backed by a real, in-plugin model x effort benchmark, not intuition:
 `model-benchmark` skill) drives `bench/runner.mjs`'s proven mechanics
 (headless `claude -p`, full model ids, effort proven from the transcript,
 `claude.exe` never `claude.cmd`, a throwaway sandbox per run, your normal
-OAuth session by default, `--isolate-home` opts into a throwaway
+OAuth session by default: `--isolate-home` opts into a throwaway
 HOME/USERPROFILE too, requires `ANTHROPIC_API_KEY`) against a synthetic task
 set (easy/hard variants, `bench/tasks/`) plus real-history tasks mined from
 this repo's own fix commits. An auth/login failure is classified distinctly
 (`status=auth_error`) and aborts the batch immediately rather than being
-misread as a 0%-pass run, see docs/BENCHMARK.md "Preconditions".
+misread as a 0%-pass run (see docs/BENCHMARK.md "Preconditions").
 
 **Results never live in this repo.** They land under the plugin's data dir
 (`benchmarks/<phase>-<date>/`, the same `dataDir()` resolver every other
@@ -1683,7 +1683,7 @@ script here uses), never committed.
 state at RUN TIME (`git show <ref>:<path>`, never `git clone`), verifies
 fail-at-parent/pass-at-fix before the pack is usable, and stores only a
 hand-written symptom-only report, a hidden test, and two base64-encoded git
-refs, a plaintext SHA is exactly the shape this repo's own
+refs: a plaintext SHA is exactly the shape this repo's own
 `scripts/leak-check.mjs` bans.
 
 **Results carry their own uncertainty and provenance.** Summaries report
@@ -1718,7 +1718,7 @@ When an endpoint *is* configured, emitted JSONL is POSTed to it:
 | Fires on | Behaviour |
 |---|---|
 | `Stop` (turn boundary) | sends only if the interval has elapsed since the last successful send |
-| `SessionEnd` | always sends, there may be no next turn |
+| `SessionEnd` | always sends: there may be no next turn |
 
 The interval defaults to **10 minutes in cloud sessions** and **60 locally**.
 Cloud sessions are shorter because their filesystem is destroyed with the
@@ -1729,7 +1729,7 @@ missed send costs nothing. Cloud is detected via `CLAUDE_CODE_REMOTE_SESSION_ID`
 either outlives its session (orphan) or dies with it (useless), and inside a
 cloud sandbox it is fragile besides. Letting an already-firing hook carry the
 work and rate-limiting it means nothing to schedule, nothing to leak, and no
-need to know how long a cloud session lives, the worst case is losing one
+need to know how long a cloud session lives: the worst case is losing one
 interval whenever it disappears. Below the interval the hook exits after a
 single file read.
 
@@ -1743,7 +1743,7 @@ being down must never surface as an error in someone's session, and must never
 lose data: the cursor only advances on success, and the local JSONL stays on
 disk to be swept up later.
 
-`SessionEnd` fires on deliberate endings only, its reasons are `clear`,
+`SessionEnd` fires on deliberate endings only: its reasons are `clear`,
 `resume`, `logout`, `prompt_input_exit`, `other`, `bypass_permissions_disabled`.
 There is no idle-timeout reason, and a crashed or killed process cannot run its
 own hook. So cloud coverage is a sample, not a census. Treat a gap as unknown
@@ -1753,7 +1753,7 @@ rather than as quiet.
 
 **A hook must never break a session.** Every guard wraps in try/catch and falls
 through to allow. Unparseable payload, unreadable state, unrecognised agent
-type, all allow.
+type: all allow.
 
 **Enforcement fails open; detection does not.** The main-thread test is
 `agent_id` absent (`callerIsSubagent()` in `hooks/lib/context.mjs`, shared by
@@ -1922,7 +1922,7 @@ the other place, and is read first):
 }
 ```
 
-Omitting the `options` wrapper fails **silently**, the block is not
+Omitting the `options` wrapper fails **silently**: the block is not
 recognised, no error is raised, and every option falls back to its default.
 `pluginConfigs` is honoured only in **user** or **managed** settings; it has no
 effect in project or local scope.
@@ -1968,7 +1968,7 @@ Drift is judged against the machine's adopted routing profile row when one exist
 | `config/settings.json` | state root | the settings home: plugin option values you chose, read before every other source (see [Settings](#settings)) |
 | `config/model-tiers.json` | state root | operator override of the shipped `config/model-tiers.json` in the plugin (optional); a copy at the old top-level place, then one under the plugin data dir, are still honoured as fallbacks |
 | `state/agent-types/*.seen` | state root | one marker file per seen unknown agent type (race-free dedup) |
-| `memory-vault/` | state root, or `AGENT_COMPANION_VAULT_DIR` when set | the vault repo itself, a separate git repository, see [Memory vault](#memory-vault) |
+| `memory-vault/` | state root, or `AGENT_COMPANION_VAULT_DIR` when set | the vault repo itself: a separate git repository, see [Memory vault](#memory-vault) |
 | `state/memory-vault-sync.lock` | state root | held for the duration of one `memory-vault.mjs sync`; stale after 120s and taken over |
 | `state/memory-vault-status.json` | state root | fast-read cache of the vault's last sync outcome, plus a record of every sync ATTEMPT, including the ones turned away before doing any work, which is how a sync that silently stopped running becomes reportable (git history is the source of truth for content, not this file) |
 | `migration/backup-<stamp>/...` | state root | verbatim backup of each legacy dir's durable files, taken before the first import |
@@ -1978,7 +1978,7 @@ Drift is judged against the machine's adopted routing profile row when one exist
 
 ## Install
 
-Installing turns on the hooks. It does **not** schedule the scout, that is a
+Installing turns on the hooks. It does **not** schedule the scout: that is a
 separate, two-environment step (a desktop scheduled task for the stateful
 signals, a claude.ai routine for the web-facing lineup diff). The `setup`
 skill walks it: `Run /agent-companion:setup`. The scheduled-task tool cannot set a model, so the setup
@@ -2013,10 +2013,10 @@ user-scope record only.
 **Desktop app:** install from the plugin directory UI. It shells out to the same
 CLI and reads the same `~/.claude/plugins/` cache, so everything below applies.
 
-**Cloud sessions:** install there too, cloud clones fresh, so it always gets
+**Cloud sessions:** install there too: cloud clones fresh, so it always gets
 the current version of `main`.
 
-**Development, without installing** (never self-updates, use only for testing):
+**Development, without installing** (never self-updates: use only for testing):
 
 ```bash
 claude --plugin-dir ./plugins/agent-companion
@@ -2063,7 +2063,7 @@ Where it is available, bind them into the running session with:
 (`--force` also rebuilds the conversation cache rather than reusing it.) A
 long-running agent can then gain the guards without losing its context.
 
-**That command is not available in every environment**, some surfaces report
+**That command is not available in every environment**: some surfaces report
 `/reload-plugins isn't available in this environment`. There, the only way to
 arm hooks is to start a new session. Skills still hot-load either way, so an
 in-flight agent keeps the diagnostics regardless; it is only the *enforcement*
@@ -2073,7 +2073,7 @@ that waits.
 
 `version_notice`'s own checker lives inside the plugin, so it is bound to
 whatever installed-plugin-cache folder a session loaded at startup, same as
-every other hook, a stale session runs a stale checker. Installing the
+every other hook: a stale session runs a stale checker. Installing the
 staleness shim as a **user-level** hook fixes that: it runs from a fixed path
 (`~/.claude/hooks/agent-companion-staleness.mjs`) that never needs updating,
 and re-resolves the currently installed agent-companion fresh on every
@@ -2086,8 +2086,8 @@ node "$AC/scripts/install-global-hooks.mjs" --uninstall
 ```
 
 Idempotent, backs up `settings.json` before writing, and once installed the
-plugin-registered hook defers to it instead of duplicating the notice, see
-`hooks/self-update.mjs` for the handoff. Optional: `version_notice` already
+plugin-registered hook defers to it instead of duplicating the notice (see
+`hooks/self-update.mjs` for the handoff). Optional: `version_notice` already
 catches most staleness without it, just one `/reload-plugins` (or restart)
 behind.
 
@@ -2108,10 +2108,10 @@ leaves you running old code **with no error at all**:
 Row 3 needs a caveat: on Claude Code 2.1.280 `/reload-plugins` left agents and hooks stale, so start a fresh session after an install. The install procedure (one user-scope record at the new sha, no project-scope enabling line, auto-update fires only on a session start, never `claude plugin uninstall`) is CONTRIBUTING.md, "Install a release (rules R7 to R10)".
 
 Three traps within the traps: `claude plugin update` needs the **fully qualified**
-`plugin@marketplace`, the bare name fails with a misleading *"Plugin not
+`plugin@marketplace`: the bare name fails with a misleading *"Plugin not
 found"*. `claude plugin details` reads the **cache**, not the installed copy,
 so it will happily describe components that are not actually running. And the
-local verification commands above cannot see the claude.ai cache at all,
+local verification commands above cannot see the claude.ai cache at all:
 "verified locally" says nothing about what a cloud session is running. A
 version bump alone does not invalidate it either; the marketplace has to be
 removed and re-added on the claude.ai side.
@@ -2184,10 +2184,10 @@ The `routine_model_drift` scout signal checks the same pin after the fact.
 The daily usage analysis ([`docs/USAGE-ANALYSIS.md`](docs/USAGE-ANALYSIS.md)) runs inside the calibration scout at 04:10 local, as one of the scout's own steps, so it is covered by the scout's pin and needs no pin or scheduled task of its own.
 
 The calibration scout's **local-only** step also drives `memory_vault`'s
-`sync` (see [Memory vault](#memory-vault)), no second scheduler was added
+`sync` (see [Memory vault](#memory-vault)): no second scheduler was added
 for it; it self-gates on the option and is silent when off or unchanged.
 
-The scout is deliberately silent when nothing changed, it reports only on a
+The scout is deliberately silent when nothing changed: it reports only on a
 real signal, so a daily cadence does not become noise you learn to ignore.
 Detection is deterministic (version strings, file hashes, counters); the model
 only decides which heavier routine a signal warrants.
@@ -2200,7 +2200,7 @@ only decides which heavier routine a signal warrants.
 - Token counts are estimated at ~4 chars/token. Fine for a budget alarm, not for
   billing.
 - The warrant check is deterministic (it looks for the line). It verifies that a
-  justification was *stated*, not that it is *good*, the audit does that.
+  justification was *stated*, not that it is *good*: the audit does that.
 
 ## License
 

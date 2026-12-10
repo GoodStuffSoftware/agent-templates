@@ -8,7 +8,7 @@ Factual, terse. Written live while building; will feed a future skill.
 - `--effort` is a top-level CLI flag (CLI 2.1.278). Aliases: `opus`, `sonnet`, `haiku` resolve to
   the current model; `--model` also accepts a full model id.
 - The `--output-format json` result object does NOT contain an `effort` field. Do not try to
-  read effort back from the JSON result, it isn't there.
+  read effort back from the JSON result: it isn't there.
 - PROOF: the per-session transcript jsonl under `~/.claude/projects/<encoded-cwd>/<session_id>.jsonl`
   records `"effort":"low"` / `"effort":"high"` etc. on the session-init line. Verified for
   low vs high on `sonnet`, both resolved `canonicalModel":"claude-sonnet-5"` in the result JSON,
@@ -18,7 +18,7 @@ Factual, terse. Written live while building; will feed a future skill.
 
 ## Turn limits: no native flag in this CLI version
 
-- `--max-turns` does NOT exist in `claude --help` / `claude -p --help` (CLI 2.1.278), this is a
+- `--max-turns` does NOT exist in `claude --help` / `claude -p --help` (CLI 2.1.278). This is a
   change from older docs/versions that documented it.
 - `--settings '{"maxTurns":1}'` is silently ignored: tested with a 4-step task, got `num_turns:12`
   despite `maxTurns:1`. Do not trust this key.
@@ -34,12 +34,12 @@ Factual, terse. Written live while building; will feed a future skill.
   Cut cache-creation tokens from ~45K to ~8K on a trivial prompt (~10x). Always pass this for
   benchmark runs, otherwise you're paying to reload this machine's entire hook/skill stack on
   every single fresh process, and it's noise the model being benchmarked shouldn't see anyway.
-- `--strict-mcp-config` (no `--mcp-config` given), no MCP servers loaded, avoids their tool-def
+- `--strict-mcp-config` (no `--mcp-config` given): no MCP servers loaded, avoids their tool-def
   token cost and avoids nondeterminism from tools unrelated to the task.
 - `--dangerously-skip-permissions`: required for unattended file edits in the sandbox dir; each
   run's cwd IS the throwaway sandbox, so this is safe (matches the standing sandbox-only carve-out
   the org already accepts for other automated runs).
-- Fresh process per run means NO prompt-cache reuse across runs/cells, every run pays full
+- Fresh process per run means NO prompt-cache reuse across runs/cells: every run pays full
   cache-creation cost for the system prompt + tool defs. This is inherent to the "fresh process,
   no session bloat" design; don't try to fight it.
 
@@ -56,7 +56,7 @@ Factual, terse. Written live while building; will feed a future skill.
   usage cap. Mechanism: run in small batches from the outer agent loop, call get_usage between
   batches, stop dispatching new batches once the target is hit or coverage is complete.
 - Final operator priority order (superseded an earlier "stop hard at usage target" instruction):
-  (1) complete coverage, every cell x every pilot task gets at least 1 run; (2) stay near the
+  (1) complete coverage: every cell x every pilot task gets at least 1 run; (2) stay near the
   usage target as a soft goal. Only stop a whole task/cell early for a genuine runaway (one run
   costing far more than its peers), and name it if that happens.
 
@@ -490,12 +490,12 @@ by dropping the `\b` boundaries in favor of a plain substring check).
 
 **real-publication-sweep: genuine prompt under-specification, not a wording issue.**
 Both failing answers implemented `isSessionCheckout` by reading `repoEntry`'s own
-`origin` git remote with no fallback for "no such remote configured", a reasonable,
+`origin` git remote with no fallback for "no such remote configured": a reasonable,
 literal reading of the original prompt paragraph, which said to compare "each side's
 origin URL" without saying what to do when `repoEntry` itself has none. This test's
 own fixture (`buildLeakyRepo()`) builds `repoEntry` as a BARE `origin.git` repo, which
 by construction has no `origin` remote configured on itself (it IS the remote), so
-this is not a contrived edge case, it is the fixture's normal shape, and the prompt
+this is not a contrived edge case: it is the fixture's normal shape, and the prompt
 simply never told the model what to do with it. **Chosen fix: added the missing
 fallback requirement to the prompt** (`tasks/real-publication-sweep.mjs`'s `prompt()`)
 and **re-ran** the 3 affected cells' `real-publication-sweep` task (their prior rows
@@ -504,7 +504,7 @@ the model did not have before). All 3 now pass with the corrected prompt, includ
 `opus55-low` and `opus55-medium`, which had failed before.
 
 **Net effect on the pass table so far**: every corrected cell (opus55-low,
-opus55-medium, opus55-xhigh) now passes all 7 tasks, the "hard tasks separate
+opus55-medium, opus55-xhigh) now passes all 7 tasks: the "hard tasks separate
 opus55 by effort" signal from the first pass through these 3 cells was a false
 positive caused by the two scorer/prompt bugs above, not a real capability
 difference. This matches the sibling effort-grid phase's own documented finding

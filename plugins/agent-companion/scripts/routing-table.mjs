@@ -593,9 +593,9 @@ if (has('--json')) {
 const L = [];
 L.push(`# Model routing table`);
 L.push(``);
-L.push(`_Generated from \`config/model-tiers.json\` v${cfg.version} (updated ${cfg.updated}) by \`scripts/routing-table.mjs\`. Do not edit by hand, change the config and regenerate._`);
+L.push(`_Generated from \`config/model-tiers.json\` v${cfg.version} (updated ${cfg.updated}) by \`scripts/routing-table.mjs\`. Do not edit by hand: change the config and regenerate._`);
 L.push(``);
-L.push(`For WHY the table is shaped this way, lowest-sufficient tier, effort as a separate lever, reviewer parity, self-review, the consequence floors, trials and per-user profiles, cost basis, and haiku-as-validator, see [\`docs/ROUTING-RATIONALE.md\`](./ROUTING-RATIONALE.md), a hand-written companion doc (this file is generated and cannot carry hand-written prose).`);
+L.push(`For WHY the table is shaped this way (lowest-sufficient tier, effort as a separate lever, reviewer parity, self-review, the consequence floors, trials and per-user profiles, cost basis, and haiku-as-validator), see [\`docs/ROUTING-RATIONALE.md\`](./ROUTING-RATIONALE.md), a hand-written companion doc (this file is generated and cannot carry hand-written prose).`);
 L.push(``);
 
 L.push(`## Tiers`);
@@ -607,7 +607,7 @@ for (const [alias, t] of tiers) {
   L.push(`| \`${alias}\` | ${t.rank} | ${t.premium ? 'yes' : 'no'} | ${t.available === false ? '**no**' : 'yes'} | ${eff} | ${t.note || ''} |`);
 }
 L.push(``);
-if (cfg.unknownIsPremium !== false) L.push(`An unrecognised model is treated as **premium** and flagged, it fails toward the expensive assumption until the table has an entry.`);
+if (cfg.unknownIsPremium !== false) L.push(`An unrecognised model is treated as **premium** and flagged: it fails toward the expensive assumption until the table has an entry.`);
 L.push(``);
 
 L.push(`## Effort levels`);
@@ -646,7 +646,7 @@ if (Array.isArray(cfg.ladder) && cfg.ladder.length) {
   }
   const oneHourRungs = cfg.ladder.filter((r) => r.cacheTtl === '1h');
   if (oneHourRungs.length) {
-    L.push(`Rungs ${oneHourRungs.map((r) => `\`${r.agent}\``).join(', ')} carry \`experimental: { cacheTtl: "1h" }\` in their \`agents/ac-*.md\` frontmatter, generated from each rung's \`cacheTtl\` field above by this script (\`--sync-agent-descriptions\`), never hand-edited. The saving there does not come from being resumed: 30 days of real traffic showed close to zero message-level resumes on any ladder rung. It comes from slow tool waits (long \`Bash\` calls, test suites, builds) idling the cache past 5 minutes inside a single task, the all-cause measurement captures that, the resume-only measurement does not. \`ac-opus-low\` and every non-opus rung stay on the 5m default: resume doctrine is unchanged (continue a stopped worker only while its cache is warm, now up to an hour on these four rungs, and only for a short follow-on, about 10 calls or fewer; otherwise spawn a fresh ladder worker with a short handoff; see \`hooks/resume-guard.mjs\`).`);
+    L.push(`Rungs ${oneHourRungs.map((r) => `\`${r.agent}\``).join(', ')} carry \`experimental: { cacheTtl: "1h" }\` in their \`agents/ac-*.md\` frontmatter, generated from each rung's \`cacheTtl\` field above by this script (\`--sync-agent-descriptions\`), never hand-edited. The saving there does not come from being resumed: 30 days of real traffic showed close to zero message-level resumes on any ladder rung. It comes from slow tool waits (long \`Bash\` calls, test suites, builds) idling the cache past 5 minutes inside a single task: the all-cause measurement captures that, the resume-only measurement does not. \`ac-opus-low\` and every non-opus rung stay on the 5m default: resume doctrine is unchanged (continue a stopped worker only while its cache is warm, now up to an hour on these four rungs, and only for a short follow-on, about 10 calls or fewer; otherwise spawn a fresh ladder worker with a short handoff; see \`hooks/resume-guard.mjs\`).`);
     L.push(``);
   }
 }
@@ -707,7 +707,7 @@ if (cfg.consequence) {
     L.push(`| \`${c}\` | ${s.effortFloor ? `\`${s.effortFloor}\`` : 'n/a'} | ${s.modelFloor ? `\`${s.modelFloor}\`` : 'n/a'} | ${(s.triggers || []).join(', ') || 'n/a'} |`);
   }
   L.push(``);
-  L.push(`Example: a one-line production migration is \`mechanical\` by kind (effort down) but \`critical\` by consequence (floor up), the floor wins.`);
+  L.push(`Example: a one-line production migration is \`mechanical\` by kind (effort down) but \`critical\` by consequence (floor up): the floor wins.`);
   L.push(``);
 }
 
@@ -808,7 +808,7 @@ if (cfg.taskTypes) {
   if (overridden.length) {
     L.push(`### Routing trial (benchmark overrides, not the plain grid)`);
     L.push(``);
-    L.push(`These task types resolve to a benchmark-backed (model, effort) pair that supersedes their own weight/kind/consequence grid resolution for the trial window below. The override applies only when the type is used as-is, passing an explicit \`--weight\`/\`--kind\`/\`--consequence\` that departs from the type's preset falls back to the plain grid (one equal to the preset restates the type and keeps the trial). Every OTHER task type in the list above is **UNBENCHMARKED** by this trial and keeps its grid-resolved routing unchanged.`);
+    L.push(`These task types resolve to a benchmark-backed (model, effort) pair that supersedes their own weight/kind/consequence grid resolution for the trial window below. The override applies only when the type is used as-is: passing an explicit \`--weight\`/\`--kind\`/\`--consequence\` that departs from the type's preset falls back to the plain grid (one equal to the preset restates the type and keeps the trial). Every OTHER task type in the list above is **UNBENCHMARKED** by this trial and keeps its grid-resolved routing unchanged.`);
     L.push(``);
     L.push(`| Task type | Trial | Grid would say | Since | Review by | Evidence |`);
     L.push(`|---|---|---|---|---|---|`);
@@ -860,10 +860,10 @@ if (Array.isArray(fableNotes) && fableNotes.length) {
 if (cfg.calibration) {
   L.push(`## Open calibration questions`);
   L.push(``);
-  L.push(`Real findings not settled enough to encode as rules. Each names the measurement that would settle it, telemetry answers these, not opinion.`);
+  L.push(`Real findings not settled enough to encode as rules. Each names the measurement that would settle it: telemetry answers these, not opinion.`);
   L.push(``);
   for (const [id, q] of Object.entries(cfg.calibration)) {
-    L.push(`### \`${id}\`, ${q.status || 'open'}`);
+    L.push(`### \`${id}\`: ${q.status || 'open'}`);
     L.push(``);
     L.push(`**Question:** ${q.question}`);
     L.push(``);
