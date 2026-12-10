@@ -15,6 +15,8 @@
 //     or when `tail --pid` ties it to a process. In the background that is the sanctioned wait (workerWaitPattern: a background wait is
 //     the one-wait rule's own form), so it passes. In the foreground it gets the worker one-wait rule's foreground treatment
 //     (workerWaitPattern returns kind 'follow': one notice, a repeat is run in the background); it is not refused.
+//   - 0.36.13: a follow whose only file is /dev/null or nul (no `--pid`) is a timer in disguise and is a watcher even with `timeout`
+//     or a stop stage: the file never produces a line. `tail --pid=<pid> -f /dev/null` ends with the process and stays allowed.
 //   - A follow piped into something this file cannot read (`python`, a `while read` loop) is not judged: it passes.
 // Read through: `$(...)`, backticks and `<(...)` bodies, the program inside `bash -c '...'` / `pwsh -Command "..."`, the remote command
 // of `ssh host ...`, `docker|podman exec c ...`, `kubectl exec p -- ...`, and the command of `xargs ...` and `sudo [-u user] ...`.
@@ -154,7 +156,21 @@ function stops(st, quoted) {
   return false;
 }
 
-const addTo = (acc, r) => { if (r) { acc.watchers += r.watchers; acc.ends += r.ends; } };
+const addTo = (acc, r) => { if (r) { acc.watchers += r.watchers; acc.ends += r.ends; acc.nulls += r.nulls || 0; } };
+
+const NULL_FILES = new Set(['/dev/null', 'nul', 'nul:', '$null', '/dev/zero']);
+// True when every file operand of a follow stage is the null device (flag values such as -n 5, -c 10, -Tail 5 are not operands).
+function nullSource(st, quoted) {
+  const ops = [];
+  for (let i = 0; i < st.args.length; i += 1) {
+    const a = expand(st.args[i], quoted);
+    if (/^-(?:n|c|s|-lines|-bytes|-sleep-interval|-max-unchanged-stats|Tail|TotalCount|Head|ReadCount|Encoding|Delimiter)$/i.test(a)) { i += 1; continue; }
+    if (/^-(?:Path|LiteralPath|PSPath)$/i.test(a)) { ops.push(expand(st.args[i + 1] || '', quoted)); i += 1; continue; }
+    if (a.startsWith('-')) continue;
+    ops.push(a);
+  }
+  return ops.length > 0 && ops.every((o) => NULL_FILES.has(o.toLowerCase()));
+}
 
 // One stage of a pipeline, with the stages after it. `bounded`: an enclosing `timeout` or a stop in a later stage of the outer pipeline.
 function judge(st, later, bounded, ctx, acc) {
@@ -181,12 +197,15 @@ function judge(st, later, bounded, ctx, acc) {
   if (!followKind(st, ps)) return;
   const pid = st.args.some((a) => /^--pid(?:=|$)/.test(a));
   const readable = later.every((x) => BASH_FILTERS.has(x.cmd) || PS_FILTERS.has(x.cmd));
+  // 0.36.13: a follow of /dev/null or nul never produces a line, so `timeout N tail -f /dev/null` is only a timer: a watcher, whatever
+  // wraps it or follows it. `--pid` outranks this: `tail --pid=<pid> -f /dev/null` is the sanctioned wait on a process.
+  if (!pid && nullSource(st, quoted)) { acc.watchers += 1; acc.nulls += 1; return; }
   if (ended || pid) acc.ends += 1;
   else if (readable) acc.watchers += 1;
 }
 
 function scanSegments(text, ctx, level) {
-  const acc = { watchers: 0, ends: 0 };
+  const acc = { watchers: 0, ends: 0, nulls: 0 };
   const { outer, inner } = extractSubst(text, ctx.ps);
   if (level < 4) for (const t of inner) addTo(acc, scanSegments(t, ctx, level + 1));
   for (const seg of outer.split(/\|\||&&|;|\n|&/)) {
@@ -213,7 +232,7 @@ export function followScan(command, shell = 'bash', { bounded = false, depth = 0
 /** { kind: 'follow', count } for a command that follows something with nothing that ends it (foreground or background), or null. */
 export function followWaitDeny(command, shell = 'bash') {
   const r = followScan(command, shell);
-  return r && r.watchers > 0 ? { kind: 'follow', count: r.watchers } : null;
+  return r && r.watchers > 0 ? { kind: 'follow', count: r.watchers, nullSource: r.nulls > 0 } : null;
 }
 
 /** True for a command whose only follows end on their own: the one completion wait (workerWaitPattern passes it in the background). */

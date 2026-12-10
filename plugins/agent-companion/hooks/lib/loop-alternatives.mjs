@@ -51,6 +51,18 @@ export function loopDenyReason(kind, pluginRoot, { tool = 'Bash' } = {}) {
 }
 
 /**
+ * The deny text for a pure timer (hooks/lib/busy-loop.mjs timerWaitDeny, kind 'timer'; also a follow of /dev/null or nul):
+ * `sleep infinity`, a background `sleep N`, `timeout N tail -f /dev/null`. A timer waits on the clock, not on the thing. It never
+ * suggests a Monitor loop: the guard denies those.
+ */
+export function timerDenyReason(pluginRoot) {
+  return '[agent-companion] Refused: this command only waits for the clock (sleep, Start-Sleep, sleep infinity, tail -f /dev/null); it waits on nothing. ' +
+    'Wait on the thing itself with ONE run_in_background command that ends when it ends: `tail --pid=<pid> -f /dev/null` (Linux) or `Wait-Process -Id <pid> -Timeout <s>` (PowerShell) for a process, ' +
+    'node "' + root(pluginRoot) + '/scripts/pr-wait.mjs" <pr|branch|sha> for a PR, `gh run watch <id>` for a run, or the command that does the work, with a timeout. ' +
+    'Or end the turn and wait for the notification.';
+}
+
+/**
  * The deny text for a follow that nothing ends (hooks/lib/follow-wait.mjs, kind 'follow' in the busy-loop row): tail -f, tail -F,
  * Get-Content -Wait, docker logs -f. It names the same replacements as the loop table: one backgrounded wait, pr-wait.mjs for CI.
  * Not part of LOOP_KINDS: it is not a loop and its head differs. `tool` is the caller's tool: PowerShell gets the PowerShell form.

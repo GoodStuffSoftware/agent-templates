@@ -579,3 +579,33 @@ export function busyLoopMode(v) {
   if (s === 'false' || s === '0' || s === 'no' || s === 'none' || s === 'disabled') return 'off';
   return s === 'warn' || s === 'off' ? s : 'deny';
 }
+
+// ---- pure timers (0.36.13) ------------------------------------------------------------------------------------------------
+// A command that only waits for the clock is not a wait on anything: `sleep infinity`, and a background `sleep N` / `Start-Sleep N`
+// (N of 30 s or more) that is the whole command, optionally followed by one echo or one file read. A sleep inside a larger script
+// (pacing) never matches: the command must be the sleep, and nothing else but that echo or read.
+const TIMER_MIN_SECONDS = 30;
+const SLEEP_STAGE = String.raw`(?:timeout(?:\.exe)?\s+(?:-\S+\s+)*\S+\s+)?`;
+const INFINITE_SLEEP = new RegExp(String.raw`(?:^|[;&|\n(]\s*)${SLEEP_STAGE}sleep\s+(?:infinity|inf)\s*(?=$|[;&|\n)])`, 'i');
+const TIMER_TAIL = String.raw`(?:\s*(?:;|&&)\s*(?:(?:echo|write-host|write-output)\b[^;&|\n]*|(?:cat|type|head|tail|get-content|gc)\s+[^;&|\n]*))?\s*$`;
+const BG_SLEEP = new RegExp(String.raw`^\s*(?:start-sleep|sleep)\s+(?:-(?:s|seconds)\s+)?(\d+(?:\.\d+)?)([smhd]?)${TIMER_TAIL}`, 'i');
+
+function timerSeconds(m) {
+  const n = Number(m[1]);
+  return n * ({ '': 1, s: 1, m: 60, h: 3600, d: 86400 }[m[2].toLowerCase()] || 1);
+}
+
+/** { kind: 'timer', count: 1 } for a command that is only a timer (see above), or null. background: the call has run_in_background. */
+export function timerWaitDeny(command, shell = 'bash', { background = false } = {}) {
+  try {
+    const src = typeof command === 'string' ? command : '';
+    if (!src || src.length > 2000 || !/sleep/i.test(src)) return null;
+    const text = src.replace(/"(?:[^"\\]|\\[\s\S])*"|'[^']*'/g, '""');
+    if (INFINITE_SLEEP.test(text)) return { kind: 'timer', count: 1 };
+    if (background) {
+      const m = BG_SLEEP.exec(text);
+      if (m && timerSeconds(m) >= TIMER_MIN_SECONDS) return { kind: 'timer', count: 1 };
+    }
+    return null;
+  } catch { return null; }
+}
