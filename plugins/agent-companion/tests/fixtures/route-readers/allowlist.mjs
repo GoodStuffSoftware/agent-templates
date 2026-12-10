@@ -96,7 +96,7 @@ export const ALLOWED = {
   ],
   // 0.36.4: the in-flight marker directory. It must not import lib/context.mjs (dispatch-run.mjs loads before the reply is printed; a test pins that), so it repeats stateRootPath()'s lookup, as the release-hold line above does. It relocates state, no task type's trial.
   "hooks/lib/dispatch-run.mjs": [
-    "const root = env.AGENT_COMPANION_STATE_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion');",
+    "return env.AGENT_COMPANION_STATE_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion');",
   ],
   "hooks/lib/memory-index.mjs": [
     "// itself honours AGENT_COMPANION_HOME_OVERRIDE/CLAUDE_CONFIG_DIR — this used",

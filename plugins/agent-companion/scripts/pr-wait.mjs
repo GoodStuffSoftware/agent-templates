@@ -248,8 +248,8 @@ function parseArgs(argv) {
 const RATE_LIMITED = /rate limit|too many requests|abuse detection|http 429/i;
 const PERMANENT = /could not resolve|no pull requests? found|not found|no workflow runs? found|no commit found|not a git repository|gh auth login|not logged in|authentication|bad credentials|http 40[134]|invalid|unknown (?:flag|command)|accepts at most|required flag/i;
 
-function ghCall(args, lines = false, scriptOverride = '', timeout = 60000) {
-  const script = scriptOverride || process.env.PR_WAIT_GH_SCRIPT;
+function ghCall(args, lines = false, scriptPath = '', timeout = 60000) {
+  const script = scriptPath || process.env.PR_WAIT_GH_SCRIPT;
   const cmd = script ? process.execPath : 'gh';
   const full = script ? [script, ...args] : args;
   const r = spawnSync(cmd, full, {
