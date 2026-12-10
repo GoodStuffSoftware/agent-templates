@@ -79,6 +79,6 @@ test('N4: operate briefs get the operate variant (worker waits itself); other ty
     assert.doesNotMatch(other.then, /STATUS: partial|the lead waits|Cannot wait/);
     assert.match(other.then, /run_in_background/);
     assert.match(other.then, /pr-wait.mjs/);
-    assert.match(other.then, /gh run watch/);
+    assert.match(other.then, /never gh run watch/);
   } finally { fx.cleanup(); }
 });
