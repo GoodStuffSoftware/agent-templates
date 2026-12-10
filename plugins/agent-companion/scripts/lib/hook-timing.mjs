@@ -48,7 +48,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { telemetryDir, HOOK_TIMING_FILE, HOOK_TIMING_ROTATED } from '../../hooks/lib/context.mjs';
+import { telemetryDir, hookTimingFiles } from '../../hooks/lib/context.mjs';
 
 const num = (x) => typeof x === 'number' && Number.isFinite(x);
 
@@ -91,9 +91,9 @@ function usable(r) {
   return { ...r, t1, t0: num(r.t0) ? r.t0 : t1 - wall, wall_ms: wall };
 }
 
-// Rows from the rotated file (older) then the live file. A malformed line is skipped.
+// Rows from every rotated file (oldest first) then the live file. A malformed line is skipped.
 export function readTimingRows({ dir = telemetryDir(), files } = {}) {
-  const paths = files || [join(dir, HOOK_TIMING_ROTATED), join(dir, HOOK_TIMING_FILE)];
+  const paths = files || hookTimingFiles(dir);
   const rows = [];
   for (const f of paths) {
     if (!existsSync(f)) continue;

@@ -2234,6 +2234,13 @@ test('0.36.4 the rotated hook-timing file is read too, and a synthetic live-chec
   assert.equal(m.workers.since.hookErrorWorkersPct, 0);
 });
 
+test('0.36.15 hook-timing rows in the oldest kept generation (.5) are still read', () => {
+  putWorker('rot5', [prompt71(0), toolCall(1, 'tu-rot5')]);
+  putRows('hook-timing.5.jsonl', [hrow(1, { call: 'tu-rot5', outcome: 'timeout' })]);
+  const m = W.analyze({ T, nowMs: T + 3 * HOUR });
+  assert.equal(m.workers.since.hookTimeoutWorkersPct, 100);
+});
+
 test('0.36.4 handlerFailureKind: timeout, crash and a non-zero exit other than 2 only, and only for handler rows', () => {
   const k = W.handlerFailureKind;
   assert.equal(k({ via: 'dispatch', hook: 'h', outcome: 'timeout' }), 'timeout');

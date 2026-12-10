@@ -121,6 +121,33 @@ test('growth is bounded: a full file is rotated once and the live file restarts'
   } finally { fx.cleanup(); }
 });
 
+test('retention: rotation keeps 5 rotated generations (5 x 8 MiB) and drops the oldest', () => {
+  const fx = makeFixture();
+  try {
+    mkdirSync(join(fx.stateDir, 'telemetry'), { recursive: true });
+    const cap = 8 * 1024 * 1024;
+    for (const c of ['a', 'b', 'c', 'd', 'e', 'f']) {
+      writeFileSync(tele(fx), Buffer.alloc(cap, c));
+      runHook('hooks/bash-exit.mjs', { cwd: fx.dir, ...post() });
+    }
+    const first = (n) => readFileSync(tele(fx, `hook-timing.${n}.jsonl`)).subarray(0, 1).toString();
+    // newest rotation is .1; 'a' (the oldest of six) has been dropped
+    assert.deepEqual([1, 2, 3, 4, 5].map(first), ['f', 'e', 'd', 'c', 'b']);
+    assert.equal(existsSync(tele(fx, 'hook-timing.6.jsonl')), false);
+    assert.equal(rowsOf(fx).length, 1);
+  } finally { fx.cleanup(); }
+});
+
+test('retention: readTimingRows finds rows across every rotated file, oldest first', () => {
+  const fx = makeFixture();
+  try {
+    mkdirSync(join(fx.stateDir, 'telemetry'), { recursive: true });
+    const names = ['hook-timing.5.jsonl', 'hook-timing.3.jsonl', 'hook-timing.1.jsonl', 'hook-timing.jsonl'];
+    names.forEach((n, i) => writeFileSync(tele(fx, n), `${JSON.stringify({ ...C1[0], hook: `h${i}` })}\n`));
+    assert.deepEqual(readTimingRows().map((r) => r.hook), ['h0', 'h1', 'h2', 'h3']);
+  } finally { fx.cleanup(); }
+});
+
 // ---------------------------------------------------------------- the report --
 
 const BASE = Date.parse('2026-10-16T12:00:00.000Z');

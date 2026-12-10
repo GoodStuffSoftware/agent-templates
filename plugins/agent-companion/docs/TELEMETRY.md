@@ -527,8 +527,11 @@ PostToolUse payload with an error or a non-zero exit field is also read as a fai
 One row per hook process, appended by the process itself as it exits (the exit listener in
 `hooks/lib/context.mjs`; no extra process, nothing printed, no effect on the hook's decision, output
 or exit code, every failure silent). Option `hook_timing_telemetry` (default on). Fixture and canary
-sessions are not recorded. Bounded: at 8 MB the file is renamed over `hook-timing.1.jsonl`, so at
-most about 16 MB is kept. Read with `node scripts/hook-timing.mjs`.
+sessions are not recorded. Bounded: at 8 MB the rotated files shift up one place
+(`hook-timing.1.jsonl` to `.2`, and so on up to `.5`; the oldest is dropped) and the live file becomes `.1`, so
+5 x 8 MB of history survives a rotation, at most about 48 MB on disk. That is over 5 hours at the measured peak of 350
+rows a minute (2026-12-10; the watch checks look back 4 hours). `scripts/hook-timing.mjs` and the release watch read all
+of the files. Read with `node scripts/hook-timing.mjs`.
 
 | field | type | meaning |
 |---|---|---|
