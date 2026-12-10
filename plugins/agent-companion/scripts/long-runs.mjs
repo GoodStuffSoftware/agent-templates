@@ -93,6 +93,8 @@ export function enrich(path) {
 
 const short = (s, n) => (s && s.length > n ? `${s.slice(0, n - 3)}...` : s || '');
 
+const isReviewRow = (r) => r.type === 'api-review';
+
 export function longRuns({ since = '24h', now = Date.now(), file } = {}) {
   const from = parseSince(since, now);
   const path = file || join(stateRootPath(), 'state', LONG_RUNS_FILE);
@@ -116,9 +118,16 @@ export function longRuns({ since = '24h', now = Date.now(), file } = {}) {
     const f = r.finalSteps != null ? ` (final ${r.finalSteps}${r.finished ? ', finished' : ', not finished'})` : '';
     const mins = r.minutes != null ? `${Math.max(0, Math.round(r.minutes))} min` : '? min';
     const sm = r.summary ? `\n    why: ${r.summary.name || 'unnamed'}, TYPE ${r.summary.type || '?'}, rung ${r.summary.rung ?? '?'}, ${r.summary.steps} steps in ${r.summary.minutes != null ? Math.max(0, Math.round(r.summary.minutes)) : '?'} min; tools: ${toolsText(r.summary.toolCounts) || 'none'}; ${r.summary.failedCommands ?? '?'} failed commands; brief ${r.summary.briefChars ?? '?'} chars` : '';
-    return `- ${r.type || 'agent'}, ${r.model || 'model ?'}, ${r.steps} steps${f}, ${mins}, ${r.compactions ?? '?'} compactions: ${short(r.description, 80) || '(no description)'}${sm}`;
+    // An api-review row is a slow review (turns, past the soft time limit), not a step-mark crossing: label it as its own source.
+    const own = isReviewRow(r) ? ` (slow review, ${r.steps} turns)` : '';
+    return `- ${r.type || 'agent'}, ${r.model || 'model ?'}, ${r.steps} steps${own}${f}, ${mins}, ${r.compactions ?? '?'} compactions: ${short(r.description, 80) || '(no description)'}${sm}`;
   });
-  return { line: `Long runs (24h): ${runs.length} past the long-run mark (150 steps, then every further 100; a marker, not a limit)\n${items.join('\n')}`, runs };
+  const slow = runs.filter(isReviewRow).length;
+  const marks = runs.length - slow;
+  const markText = 'past the long-run mark (150 steps, then every further 100; a marker, not a limit)';
+  const slowText = 'api-review past the slow-review soft limit (turns, not steps; not stopped)';
+  const head = !slow ? `${runs.length} ${markText}` : !marks ? `${runs.length} ${slowText}` : `${runs.length}: ${marks} ${markText}; ${slow} ${slowText}`;
+  return { line: `Long runs (24h): ${head}\n${items.join('\n')}`, runs };
 }
 
 export function main(argv, { out = (s) => process.stdout.write(`${s}\n`), ...inject } = {}) {

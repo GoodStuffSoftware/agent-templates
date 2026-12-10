@@ -68,6 +68,9 @@ const WHERE_PREDICATES = {
   callerTypeKnown: 'boolean',
   repeatForSameCaller: 'boolean',
   subagentTypeStartsWith: 'string',
+  rungOverride: 'boolean', // the lead named the rung (spawns row rung_override); absent counts as false
+  declaredWriterEffortNotIn: 'stringArray', // the writer label's effort (model/effort) is none of these; a writer without an effort passes
+  atOrAfter: 'string', // row.at is this ISO time or later (drops rows from before a rule took hold)
 };
 
 export function registerPath() { return join(configDir(), 'decision-register.json'); }
@@ -210,6 +213,10 @@ function validateTrigger(t, where, decision, rollout, errors, premiseIds, usage)
       }
       if (!isObj(t.expect)) err('expect must be an object (may be empty)');
       else for (const [k, v] of Object.entries(t.expect)) if (!['string', 'number', 'boolean'].includes(typeof v)) err(`expect.${k} must be a string, number or boolean`);
+      if (t.expectNotIn !== undefined) {
+        if (!isObj(t.expectNotIn)) err('expectNotIn must be an object of string lists');
+        else for (const [k, v] of Object.entries(t.expectNotIn)) if (!(Array.isArray(v) && v.every((x) => typeof x === 'string'))) err(`expectNotIn.${k} must be a list of strings`);
+      }
       needsRollout('an exercise trigger');
       break;
     }
@@ -743,6 +750,18 @@ export function matchesWhere(row, where, ctx = {}) {
         if (!(w === v || w.startsWith(`${v}/`))) return false;
         break;
       }
+      case 'rungOverride': if (!!row.rung_override !== v) return false; break;
+      case 'declaredWriterEffortNotIn': {
+        const eff = String(row.declared_writer || '').split('/')[1] || '';
+        if (eff && v.includes(eff)) return false;
+        break;
+      }
+      case 'atOrAfter': {
+        const a = Date.parse(row.at);
+        const b = Date.parse(v);
+        if (!(Number.isFinite(a) && Number.isFinite(b) && a >= b)) return false;
+        break;
+      }
       case 'callerTypeIn': if (!v.includes(row.caller_declared_type)) return false; break;
       case 'callerTypeNotIn': if (v.includes(row.caller_declared_type)) return false; break;
       case 'callerTypeKnown': if ((nonEmpty(row.caller_declared_type) !== null) !== v) return false; break;
@@ -780,7 +799,10 @@ export function evalExercise(ctx) {
     }
     const hits = after.filter((r) => matchesWhere(r, t.where, { reviewCounts }));
     const expect = isObj(t.expect) ? t.expect : {};
-    const wrongOf = (r) => Object.entries(expect).find(([f, want]) => r[f] !== want);
+    // expect: the field must equal the value. expectNotIn: the field must not be any listed value (a row without it passes).
+    const notIn = isObj(t.expectNotIn) ? t.expectNotIn : {};
+    const wrongOf = (r) => Object.entries(expect).find(([f, want]) => r[f] !== want)
+      || Object.entries(notIn).filter(([f, list]) => list.includes(r[f])).map(([f, list]) => [f, `${list.join(' or ')}`, true])[0];
     const wrong = hits.filter((r) => wrongOf(r));
     const events = [];
     const uKey = `${ctx.key}@unexercised`;
@@ -788,10 +810,10 @@ export function evalExercise(ctx) {
       ctx.state.flags[uKey].closed = new Date(ctx.nowT).toISOString().slice(0, 10);
     }
     if (wrong.length) {
-      const [field, want] = wrongOf(wrong[0]);
+      const [field, want, banned] = wrongOf(wrong[0]);
       events.push({
         suffix: `wrong-${wrong[0].at}`, severity: 'wrong',
-        summary: `${field} ${wrong[0][field] === undefined ? '(none)' : wrong[0][field]} not ${want} (${wrong.length} row${wrong.length === 1 ? '' : 's'})`,
+        summary: `${field} ${wrong[0][field] === undefined ? '(none)' : wrong[0][field]} ${banned ? 'is one of' : 'not'} ${want} (${wrong.length} row${wrong.length === 1 ? '' : 's'})`,
         rows: wrong.slice(0, DETAIL_ROWS),
       });
     }
