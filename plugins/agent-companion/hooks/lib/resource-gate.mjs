@@ -917,13 +917,48 @@ export function withTestConcurrency(text, shell = 'bash', fallbackBox = 0) {
     const t = toks[i];
     if (t.quoted || !isFlag(t.raw)) return body;
     if (t.raw === '--test') {
-      const value = ps ? `$(if ($env:AC_RESOURCE_BOX) { $env:AC_RESOURCE_BOX } else { ${box} })` : `"\${AC_RESOURCE_BOX:-${box}}"`;
+      // shell 'cmd' (cmd.exe cannot expand ${VAR:-n}): the resolved number goes in as plain text.
+      const value = ps ? `$(if ($env:AC_RESOURCE_BOX) { $env:AC_RESOURCE_BOX } else { ${box} })` : shell === 'cmd' ? String(box) : `"\${AC_RESOURCE_BOX:-${box}}"`;
       return `${body.slice(0, t.end)} --test-concurrency=${value}${body.slice(t.end)}`;
     }
     if (NODE_TEST_VALUE_FLAGS.has(t.raw)) i += 1;
   }
   return body;
 }
+
+/**
+ * The argv form of withTestConcurrency: `argv` (`node ... --test ...`, one word per element) with
+ * `--test-concurrency=<box>` right after `--test`. Argv words need no quoting. The same array comes back when a
+ * concurrency is already set, `--test` is not a node option in front of the first non-option word, or no box is known.
+ */
+export function withTestConcurrencyArgv(argv, box = 0) {
+  const n = Math.trunc(Number(box));
+  if (!Array.isArray(argv) || !(n > 0)) return argv;
+  if (argv.some((w) => /^--test-concurrency(?:=|$)/.test(String(w)))) return argv;
+  if (!argv.length || baseName(argv[0]) !== 'node') return argv;
+  for (let i = 1; i < argv.length; i += 1) {
+    const w = String(argv[i]);
+    if (!isFlag(w)) return argv;
+    if (w === '--test') return [...argv.slice(0, i + 1), `--test-concurrency=${n}`, ...argv.slice(i + 1)];
+    if (NODE_TEST_VALUE_FLAGS.has(w)) i += 1;
+  }
+  return argv;
+}
+
+/** How many named files a `node --test` word list covers (0 when it is not one). Value flags and their values are skipped. */
+export function nodeTestFileCount(words) {
+  if (!Array.isArray(words) || !words.length || baseName(words[0]) !== 'node') return 0;
+  const t = words.findIndex((w, i) => i > 0 && w === '--test');
+  if (t < 0) return 0;
+  let count = 0;
+  for (let i = t + 1; i < words.length; i += 1) {
+    const w = String(words[i]);
+    if (isFlag(w)) { if (NODE_TEST_VALUE_FLAGS.has(w)) i += 1; } else count += 1;
+  }
+  return count;
+}
+
+export const NODE_TEST_MANY = NODE_TEST_MANY_FILES;
 
 /**
  * Rewrite a command so it runs through the queue. The WHOLE command line is wrapped,

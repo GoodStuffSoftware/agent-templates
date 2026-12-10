@@ -23,14 +23,14 @@
 
 import { spawn } from 'node:child_process';
 import {
-  existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, statSync,
+  existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, statSync, unlinkSync,
 } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { constants as osConstants } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, REENTRY_ENV, BOX_ENV, reapSettings, reapPlan, defaultReapTable,
+  acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, REENTRY_ENV, BOX_ENV, reapSettings, makeTickSchedule, reapPlan, defaultReapTable,
   reserveResource, unreserveResource, holdMine, resumeMine, releaseLease,
 } from './ci-budget.mjs';
 import {
@@ -39,8 +39,15 @@ import {
 import { startHelper, sharedSnapshot, makeJobMeter, nativeFallbackReason } from './lib/win-proc.mjs';
 import { collectJobsReport, formatJobs, JOB_ROWS_DEFAULT } from './lib/lease-jobs.mjs';
 import { readTree } from './lib/reaper.mjs';
+import { opt } from '../hooks/lib/context.mjs';
+import {
+  leaseTmpSettings, prepareLeaseTmp, applyLeaseTmpEnv, leaseProcsAlive, removeLeaseTmp, sweepStaleLeaseTmp, tmpNoteFile,
+} from './lib/lease-tmp.mjs';
 
 import { holdDenyMessage } from '../hooks/lib/release-watch-state.mjs';
+import {
+  classifyCommand, withTestConcurrency, withTestConcurrencyArgv, nodeTestFileCount, NODE_TEST_MANY,
+} from '../hooks/lib/resource-gate.mjs';
 
 export { resourceStatus, formatResourceStatus, acquireResources, reserveResource, unreserveResource, holdMine, resumeMine, releaseLease };
 
@@ -244,7 +251,11 @@ const signalNumber = (sig) => osConstants.signals[sig] ?? 0;
 
 // ---------------------------------------------------------------- run
 
-function defaultLabel(cmd) {
+function defaultLabel(cmd, shell = '') {
+  // A suite named file by file reads as the whole run, not as its first file.
+  const words = shell ? String(cmd[0] ?? '').trim().split(/\s+/) : cmd;
+  const files = nodeTestFileCount(words);
+  if (files >= NODE_TEST_MANY) return `node --test (${files} files)`;
   const toks = cmd.filter((t) => !t.startsWith('-')).slice(0, 2).map((t) => basename(t).slice(0, 40));
   return toks.join(' ') || 'command';
 }
@@ -282,13 +293,14 @@ export async function runUnderQueue({
   }
   lowerOwnPriority();
   const off = String(env.RESOURCE_QUEUE ?? '').trim() === '0' || String(env.CI_LOCAL_LOCK ?? '').trim() === '0';
-  let req = request; let lease = null;
+  let req = request; let lease = null; let nestedIn = false;
 
   // Re-entrancy: an ancestor `run` already holds (part of) this request.
   const token = env[REENTRY_ENV];
   if (!off && token) {
     const held = inspectLease(token, { env, ...(io.ledger ?? {}) });
     if (held) {
+      nestedIn = true;
       req = subtractHeld(request, held);
       if (!req) err(`resource-queue: ${wantsLine(request)} is already held by this process tree (lease ${token}); running without queueing.`);
       else err(`resource-queue: part of the request is already held (lease ${token}); queueing only for ${wantsLine(req)}.`);
@@ -321,7 +333,7 @@ export async function runUnderQueue({
     ? { ...(io.ledger ?? {}), reapSeams: { ...(io.ledger?.reapSeams ?? {}), table: () => sampler.shared?.reaperTable() ?? defaultReapTable() } }
     : (io.ledger ?? {});
   const ledger = onWindows
-    ? { jobCpu: () => sampler.job?.read() ?? null, sampleNote, jobReap: rulesNow?.cpu?.jobReap === true, ...ledger0 }
+    ? { jobCpu: () => sampler.job?.read() ?? null, helperPid: () => sampler.helper?.pid ?? 0, snapCostMs: () => sampler.shared?.lastSnapMs ?? null, sampleNote, jobReap: rulesNow?.cpu?.jobReap === true, rateControl: ['off', 'weight', 'hard'].includes(rulesNow?.cpu?.rateControl) ? rulesNow.cpu.rateControl : 'weight', jobRate: async (want) => (sampler.job?.on ? sampler.job.setRate(want) : { ok: false, reason: 'no job meter' }), ...ledger0 }
     : ledger0;
   const abort = { done: false, code: 0 };
   const onEarly = (code) => () => { releaseAll(); process.exit(code); };
@@ -348,15 +360,50 @@ export async function runUnderQueue({
   // A request with no box units (named resources only) leaves the variable alone: an inherited value stays.
   const leased = Boolean(lease && !lease.off);
   const boxUnits = leased && request.box > 0 ? ((req?.box === request.box && lease.units > 0) ? lease.units : request.box) : 0;
-  const childEnv = { ...env, ...(leased ? { [REENTRY_ENV]: lease.id } : {}), ...(boxUnits > 0 ? { [BOX_ENV]: String(boxUnits) } : {}) };
+  let childEnv = { ...env, ...(leased ? { [REENTRY_ENV]: lease.id } : {}), ...(boxUnits > 0 ? { [BOX_ENV]: String(boxUnits) } : {}) };
+  // Per-lease temp folder (docs/resource-queue.md): a lease of its own gets <base>/ac-lease-<id> as TEMP, TMP and TMPDIR;
+  // a nested run keeps the outer lease's folder (the environment already carries it) and never removes it.
+  const lt = io.leaseTmp ?? leaseTmpSettings(opt);
+  let tmpDir = null;
+  if (leased && !lease.bound && !nestedIn && lt.reason) err(`resource-queue: ${lt.reason}`);
+  if (leased && !lease.bound && !nestedIn && lt.on) {
+    tmpDir = prepareLeaseTmp({ base: lt.base, id: lease.id, log: err });
+    if (tmpDir) {
+      childEnv = applyLeaseTmpEnv(childEnv, tmpDir);
+      if (lease.dir) { try { writeFileSync(tmpNoteFile(lease.dir, lease.id), tmpDir); } catch { /* status just shows none */ } }
+    }
+  }
+  // What the lease's processes were, read BEFORE release (release removes a reaped tree file); then, after release and reap,
+  // the folder goes only if none of them is left.
+  const tmpCapture = (jobPids) => (tmpDir ? { tree: lease.dir ? readTree(lease.dir, lease.id) : null, jobPids } : null);
+  const tmpFinish = (cap) => {
+    try {
+      if (tmpDir && cap) {
+        const pending = (cap.jobPids ?? []).some((p) => p !== process.pid) || (cap.tree?.procs ?? []).some((p) => p.pid !== process.pid && p.pid !== cap.tree.root?.pid);
+        const table = pending ? reapSettings(ledger).table() : [];
+        if (leaseProcsAlive({ table, jobPids: cap.jobPids, tree: cap.tree, selfPids: [process.pid] })) err(`resource-queue: lease ${lease.id}: a process of the lease is still running; its temp folder ${tmpDir} was left in place (the stale sweep removes it later).`);
+        else if (!removeLeaseTmp(tmpDir, io.rm)) err(`resource-queue: lease ${lease.id}: could not remove its temp folder ${tmpDir} (a locked file?); left in place (the stale sweep retries).`);
+        if (lease.dir) { try { unlinkSync(tmpNoteFile(lease.dir, lease.id)); } catch { /* gone */ } }
+      }
+      // The stale sweep rides this release: rate-limited machine-wide (once an hour, stamp file in the ledger dir), prefix-only.
+      if (leased && lt.on && lease.dir) sweepStaleLeaseTmp({ base: lt.base, ledgerDir: lease.dir, staleMs: lt.staleMs, skip: [lease.id], now: io.now?.() ?? Date.now() });
+    } catch { /* best effort: temp cleanup never changes the exit code */ }
+  };
+  // A `node --test` run uses the box its lease declared, not every core but one.
+  let runCmd = cmd;
+  if (boxUnits > 0 && cmd.length) {
+    if (shell) runCmd = [withTestConcurrency(cmd[0], shell, boxUnits)];
+    else if (cmd.length === 1 && /\s/.test(cmd[0]) && !isFile(cmd[0])) runCmd = [withTestConcurrency(cmd[0], shellFor(env).verbatim ? 'cmd' : 'bash', boxUnits)];
+    else runCmd = withTestConcurrencyArgv(cmd, boxUnits);
+  }
   let plan;
   if (bash) {
-    childEnv[SHELL_COMMAND_ENV] = cmd[0];
+    childEnv[SHELL_COMMAND_ENV] = runCmd[0];
     plan = { file: bash, args: ['-c', `eval "$${SHELL_COMMAND_ENV}"`], verbatim: false, mode: 'bash' };
   } else if (pwsh) {
-    childEnv[SHELL_COMMAND_ENV] = cmd[0];
+    childEnv[SHELL_COMMAND_ENV] = runCmd[0];
     plan = { file: pwsh, args: ['-NoProfile', '-NonInteractive', '-Command', POWERSHELL_WRAPPER], verbatim: false, mode: 'powershell' };
-  } else plan = planCommand(cmd, env);
+  } else plan = planCommand(runCmd, env);
   const wantsProbe = Boolean(lease && !lease.off && request.monitored);
   const wantsReap = Boolean(lease && !lease.off && !lease.bound && request.reapTree !== false && lease.trackable);
   if (nativeOn && (wantsProbe || wantsReap)) {
@@ -379,7 +426,9 @@ export async function runUnderQueue({
     });
   } catch (e) {
     sampler.helper?.close();
+    const capEarly = tmpCapture(null);
     lease?.release();
+    tmpFinish(capEarly);
     err(`resource-queue: cannot start "${cmd[0]}": ${e.message}`);
     return e.code === 'EACCES' ? 126 : 127;
   }
@@ -423,16 +472,17 @@ export async function runUnderQueue({
   if (wantsReap) {
     const rc = reapSettings(ledger);
     let lastProbe = -Infinity;
+    const schedule = makeTickSchedule(rc);
     const tick = async () => {
       if (stopped || lease.released || lease.checkCleared()) return; // released from outside: stop tracking, the child finishes unleased
       if (shared) await Promise.all([shared.refresh(), sampler.job?.refresh()]); // ONE snapshot (and one job read) for this tick: track() and the probe below both read it
       if (stopped || lease.released) return;
       try { lease.track(); } catch { /* best effort */ }
       if (probeOnTrack && Date.now() - lastProbe >= sampleMs / 2) { lastProbe = Date.now(); try { probeOnce(); } catch { /* best effort */ } }
-      reapTimer = setTimeout(tick, rc.trackMs);
+      reapTimer = setTimeout(tick, schedule.next(lease.changed));
       reapTimer.unref?.();
     };
-    reapTimer = setTimeout(tick, rc.firstTickMs);
+    reapTimer = setTimeout(tick, schedule.first());
     reapTimer.unref?.();
   }
 
@@ -461,12 +511,16 @@ export async function runUnderQueue({
   if (sampler.job && rulesNow?.cpu?.jobReap === true && lease && !lease.off && !lease.released) {
     try { await Promise.all([sampler.shared?.refresh(), sampler.job.refresh()]); lease.track(); } catch { /* best effort */ }
   }
+  let jobPids = null;
+  if (tmpDir && sampler.job) { try { await sampler.job.refresh(); jobPids = sampler.job.read()?.pids ?? null; } catch { jobPids = null; } }
   sampler.shared = null; // release's reap reads a fresh snapshot, not the last tick's
   sampler.job = null; // the job handle lives in the helper: closing it ends it, and the job (no kill limit) just stops being watched
   sampler.helper?.close();
   clearTimeout(abort.timer);
   for (const [s, h] of handlers) process.off(s, h);
+  const cap = tmpCapture(jobPids);
   if (!lease?.bound) lease?.release();
+  tmpFinish(cap);
   return code;
 }
 
@@ -570,6 +624,25 @@ function flagValue(args, i, name) {
   return v;
 }
 
+const wordQuote = (t) => (/^[\w@%+=:,./-]+$/.test(t) ? t : `'${String(t).replace(/'/g, `'\\''`)}'`);
+
+/**
+ * The class the gate's classifier gives a command that came with no --resource, --class or --bind-pid, or null.
+ * A hand-wrapped `node --test <whole suite>` then gets the suite's box, RAM and hold limit instead of one unit.
+ * Fails open: any error, an unknown class or no heavy class keeps the one-unit default.
+ */
+export function classFromCommand(command, shell, rules, { classify = classifyCommand, err = () => {}, cwd = process.cwd() } = {}) {
+  try {
+    const text = shell || command.length === 1 ? String(command[0]) : command.map((t) => wordQuote(String(t).replace(/\\/g, '/'))).join(' ');
+    const found = classify(text, { cwd, shell: shell || 'bash' });
+    const id = found?.heavy?.[0]?.class;
+    const klass = id ? classOf(rules, id) : null;
+    if (!klass) return null;
+    err(`resource-queue: no --resource given; sized as class ${id} (box ${Math.max(0, Math.trunc(klass.box ?? 0))})`);
+    return id;
+  } catch { return null; }
+}
+
 /** Parse and run argv (without node and script). Returns the exit code. */
 export async function cli(argv, io = {}) {
   const env = io.env ?? process.env;
@@ -614,9 +687,12 @@ export async function cli(argv, io = {}) {
       if (!command.length && !bindPid) throw new Error('run needs a command after "--" (or --bind-pid <pid> to hold for a running process)');
       if (shell && command.length !== 1) throw new Error(`--shell ${shell} takes exactly one command line (after "--" or, for powershell, in ${SHELL_COMMAND_ENV})`);
       const rules = io.rules ?? loadRules(env);
+      if (!resources.length && !cls && !bindPid && command.length) {
+        cls = classFromCommand(command, shell, rules, { classify: io.classify, err });
+      }
       const request = buildRequest({ resources, ram, cls }, rules);
       return await runUnderQueue({
-        request, label: label || (command.length ? defaultLabel(command) : `pid ${bindPid}`), cmd: command, maxWaitSeconds: maxWait, group, bindPid, shell,
+        request, label: label || (command.length ? defaultLabel(command, shell) : `pid ${bindPid}`), cmd: command, maxWaitSeconds: maxWait, group, bindPid, shell,
       }, { ...io, env, err, rules });
     }
     if (cmd === 'reserve') {

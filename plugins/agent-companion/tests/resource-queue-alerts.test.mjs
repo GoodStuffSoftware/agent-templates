@@ -131,6 +131,28 @@ test('outside-load: a dip, an empty queue, or a stale streak starts over', () =>
   assert.equal(run([[0, 11.9, q], [60, 11.9, q]]).length, 0);
 });
 
+test('lease-over-declared: one alert per flagged lease, repeats only count, and it closes when the lease is no longer listed', () => {
+  const over = (...ids) => ids.map((id) => ({ id, label: `suite-${id}`, declared: 1, measured: 6.04, action: 'demoted (weight 1)' }));
+  const a = evaluateAlerts(inp(T, { over: over('aa11', 'bb22') }), emptyState());
+  assert.deepEqual(a.rows.map((r) => `${r.key}:${r.state}`), ['over:aa11:open', 'over:bb22:open']);
+  assert.equal(a.rows[0].kind, 'lease-over-declared');
+  assert.match(a.rows[0].summary, /lease \[suite-aa11\] uses 6 cores, declared 1: demoted \(weight 1\)/);
+  assert.equal(a.rows[0].evidence.action, 'demoted (weight 1)');
+  const again = evaluateAlerts(inp(T + MIN, { over: over('aa11', 'bb22') }), a.state);
+  assert.deepEqual(again.rows, [], 'still over: no new row inside the repeat window');
+  assert.equal(again.state.open['over:aa11'].count, 2);
+  const one = evaluateAlerts(inp(T + 2 * MIN, { over: over('bb22') }), again.state);
+  assert.deepEqual(one.rows.map((r) => `${r.key}:${r.state}`), ['over:aa11:resolved']);
+  assert.deepEqual(Object.keys(one.state.open), ['over:bb22']);
+  const none = evaluateAlerts(inp(T + 3 * MIN, { over: [] }), one.state);
+  assert.deepEqual(none.rows.map((r) => `${r.key}:${r.state}`), ['over:bb22:resolved']);
+  assert.deepEqual(none.state.open, {});
+  assert.deepEqual(evaluateAlerts(inp(T), emptyState()).rows, [], 'an input without a lease list raises nothing');
+  const keep = evaluateAlerts(inp(T + 4 * MIN), a.state);
+  assert.deepEqual(Object.keys(keep.state.open).sort(), ['over:aa11', 'over:bb22'], 'no list: undecided, left as is');
+  assert.equal(openAlerts(a.state, T)[0].kind, 'lease-over-declared');
+});
+
 test('a reap is an event: it opens once, a second reap of the same lease only counts, and it closes after 15 min', () => {
   let r = noteEvent(emptyState(), { key: 'reap:ab12', summary: 'sweep reap of lease ab12: stopped 2', evidence: { killed: 2 } }, T);
   assert.deepEqual(r.rows.map((x) => `${x.key}:${x.state}`), ['reap:ab12:open']);

@@ -82,10 +82,11 @@ import {
   processSnapshot, realKill, treeFile, planReap,
 } from './lib/reaper.mjs';
 import {
-  LIVE_DEFAULTS, normalizeLive, usageKeys, readUse, writeUse, removeUse, measureOf, makeUseTracker, appendUsage, expectedFor, holdLimitFor, effectiveBox, useFile,
+  LIVE_DEFAULTS, overDeclared, hardCapRate, normalizeLive, usageKeys, readUse, writeUse, removeUse, measureOf, makeUseTracker, appendUsage, expectedFor, holdLimitFor, effectiveBox, useFile,
   PROG_DEFAULTS, progFile, readProg, writeProg, procIo, makeProgressTracker, stuckOf,
 } from './lib/live-capacity.mjs';
 import { opt } from '../hooks/lib/context.mjs';
+import { tmpNoteFile } from './lib/lease-tmp.mjs';
 import { cloudQueueHint } from '../hooks/lib/cloud-runners.mjs';
 import { join, basename, dirname, resolve } from 'node:path';
 import {
@@ -340,7 +341,7 @@ const CTX_KEYS = [
   'dir', 'budget', 'heavyCost', 'heavyMax', 'express', 'maxFull', 'pollMs', 'staleMs',
   'heartbeatMs', 'announceMs', 'sampleMs', 'off', 'legacyDir', 'foreignDirs', 'legacyUnits', 'heavyMaxWaitMs',
   'queueMaxWaitMs', 'ledgerRetryMs', 'expressMaxWaitMs', 'reserve', 'loadPct', 'sliceFactor', 'rules', 'session', 'project', 'freemem', 'totalmem', 'delay',
-  'reap', 'reapSeams', 'live', 'liveCfg', 'stuck', 'mirrorDir', 'jobCpu', 'sampleNote', 'jobReap',
+  'reap', 'reapSeams', 'live', 'liveCfg', 'stuck', 'mirrorDir', 'jobCpu', 'sampleNote', 'jobReap', 'helperPid', 'snapCostMs', 'jobRate', 'rateControl',
   'busyHalfLifeS', 'busyStaleS', 'rawSample',
 ];
 
@@ -379,8 +380,17 @@ function stuckPolicy(ctx) {
 // kill seam; defaults are the real process snapshot and realKill. Resolved lazily, once per ctx, so a ledger call
 // that never reaps never reads an option. The process snapshot is slow (about 1.2 s on Windows) and is NEVER taken
 // while the admit lock is held: every call below runs after the ledger call that needed the lock has returned.
+// Tick schedule (queue timers, C.2): warm-up ticks at 3, 13, 23 and 33 s so the first measured use is ready at about
+// 33 s, then every 25 s while the lease changes. After 4 quiet steady ticks the delay goes to 40 s, then 60 s, and it
+// never exceeds REAP_MAX_TICK_MS. Any change snaps it back to 25 s. Bound: an orphan is swept within 60 s while any
+// lease is live, because every live lease ticks at least that often and every tick runs the orphan pass; .use and .prog
+// stay well inside their 150 s staleMs, so stuck flagging (prog.n >= 2) keeps two fresh readings.
 const REAP_FIRST_TICK_MS = 3_000;
+const REAP_WARM_STEP_MS = 10_000;
+const REAP_WARM_TICKS = 4; // ticks at 3, 13, 23, 33 s
 const REAP_TICK_MS = 25_000;
+const REAP_MAX_TICK_MS = 60_000;
+const REAP_QUIET_TICKS = 4; // quiet steady ticks before the delay grows
 
 /**
  * Read-only plan for `resource-queue.mjs reap --dry-run`: one snapshot, then for every recorded tree whose lease is
@@ -429,8 +439,34 @@ export function reapSettings(o = {}) {
     never: parseNever(r.never ?? ''),
     firstTickMs: r.firstTickMs ?? REAP_FIRST_TICK_MS,
     trackMs: r.trackMs ?? REAP_TICK_MS,
+    // A trackMs value set by tests without the new fields keeps one flat cadence.
+    warmStepMs: r.warmStepMs ?? r.trackMs ?? REAP_WARM_STEP_MS,
+    maxTrackMs: r.maxTrackMs ?? r.trackMs ?? REAP_MAX_TICK_MS,
     table: tableFn,
     kill: o.reapSeams?.kill ?? realKill,
+  };
+}
+
+/**
+ * The reap tick schedule: `first()` is the delay before the first tick, `next(changed)` the delay after a tick that did
+ * (`changed` true) or did not see the lease change. Warm-up, steady, back-off: see the note at REAP_FIRST_TICK_MS.
+ * No timer of its own: the caller reschedules its one setTimeout with these delays.
+ */
+export function makeTickSchedule(cfg) {
+  const trackMs = cfg.trackMs; const maxMs = Math.max(trackMs, cfg.maxTrackMs ?? trackMs);
+  const midMs = Math.min(maxMs, Math.round(trackMs * 1.6));
+  let ticks = 0; let quiet = 0;
+  return {
+    first: () => cfg.firstTickMs,
+    next(changed) {
+      ticks += 1;
+      if (ticks < REAP_WARM_TICKS) return cfg.warmStepMs; // still warming up: a change does not shorten a 10 s step
+      if (ticks === REAP_WARM_TICKS) { quiet = 0; return trackMs; }
+      if (changed) { quiet = 0; return trackMs; }
+      quiet += 1;
+      return quiet < REAP_QUIET_TICKS ? trackMs : quiet === REAP_QUIET_TICKS ? midMs : maxMs;
+    },
+    get quiet() { return quiet; },
   };
 }
 
@@ -816,7 +852,11 @@ function alertInput(ctx, state, load, now, whyById = {}) {
     };
   }
   const needGrant = tickets.some((q) => q.waitedMs >= ALERT_DEFAULTS.freezeWaitMs);
-  return { box: { held: t.held, capacity: ctx.budget }, queue: tickets, cpu, lastGrantAt: needGrant ? lastGrantAt(ctx.dir) : null };
+  // Leases the wrapper flagged as far over their declared size (use.over), with the action taken: the lease-over-declared alert.
+  const over = state.leases.filter((l) => l.measure?.over === true && trustedMeasure(l)).map((l) => ({
+    id: l.id, label: l.label || '', declared: declaredOf(ctx, l), measured: Math.round(inJob(ctx, l) * 100) / 100, action: rateActionText(ctx, l.measure),
+  }));
+  return { box: { held: t.held, capacity: ctx.budget }, queue: tickets, cpu, over, lastGrantAt: needGrant ? lastGrantAt(ctx.dir) : null };
 }
 
 /**
@@ -1035,7 +1075,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         staleEntries.push({ ...e, type: 'lease', stale: why });
         // A cheap sweep (status, heartbeat) never asks the process table: a stale heartbeat with a live pid is left for a full sweep.
         if (reclaim && !(cheap && why === 'heartbeat is stale')) {
-          const won = dropFile(file, hbFile, e.actFile, liveFile, e.useFile, e.progFile);
+          const won = dropFile(file, hbFile, e.actFile, liveFile, e.useFile, e.progFile, tmpNoteFile(ctx.dir, e.id));
           mirrorLease(ctx, e.id, null);
           endedLeases.push(e);
           if (won) { // only the process that removed it reports and logs it
@@ -1080,7 +1120,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         if (v && !v.keep && reclaim) {
           // The tombstone first, so the owner's heartbeat does not put the lease back.
           writeTombstone(ctx, m[1], e.pid);
-          const won = dropFile(file, hbFile, e.actFile, liveFile, e.useFile, e.progFile);
+          const won = dropFile(file, hbFile, e.actFile, liveFile, e.useFile, e.progFile, tmpNoteFile(ctx.dir, e.id));
           mirrorLease(ctx, e.id, null);
           endedLeases.push(e);
           if (won) reclaimed.push({ type: 'lease', pid: e.pid, worktree: e.worktree, why: `rule ${v.rule}` });
@@ -1518,6 +1558,40 @@ function createLease(ctx, {
   writeFileSync(file, JSON.stringify(rec), { flag: 'wx' });
   mirrorLease(ctx, id, rec);
   const tracker = makeUseTracker(lc(ctx)); // live capacity: this lease's measured usage, fed by track()
+  // Rate control (ADR 0015): a warm lease far over its declared size is flagged, and on Windows demoted (cpu.rateControl)
+  // until it has been back under for UNDER_TICKS ticks. No timer: it runs inside track(), the reap tick that already exists.
+  const UNDER_TICKS = 2;
+  const rateState = { over: false, under: 0, want: null, rate: null, refused: null };
+  const rateWant = (declared) => {
+    const mode = ctx.rateControl === 'off' || ctx.rateControl === 'hard' ? ctx.rateControl : 'weight';
+    if (mode === 'off') return null;
+    return mode === 'hard' ? { cap: hardCapRate(declared, ctx.cores) } : { weight: 1 };
+  };
+  const rateLabel = (w) => (w ? (w.cap != null ? `cap:${w.cap}` : `weight${w.weight}`) : null);
+  function rateStep(u, declared) {
+    const warm = u.n >= lc(ctx).warmN;
+    const peak = Math.max(0, ...u.win);
+    const over = overDeclared(peak, declared, { warm });
+    if (over) { rateState.over = true; rateState.under = 0; } else if (rateState.over && warm) {
+      rateState.under += 1;
+      if (rateState.under >= UNDER_TICKS) rateState.over = false;
+    }
+    const want = rateState.over ? rateWant(declared) : null;
+    const key = rateLabel(want);
+    if (typeof ctx.jobRate === 'function' && ctx.rateControl !== 'off' && key !== rateLabel(rateState.want)) {
+      rateState.want = want; rateState.refused = null;
+      let p = null;
+      try { p = ctx.jobRate(want); } catch { p = null; }
+      Promise.resolve(p).then((r) => {
+        if (r && r.ok) { rateState.rate = key; return; }
+        rateState.refused = r?.reason || 'no answer from the helper';
+        ctx.log(`ci-budget: the CPU rate request for lease ${id} was refused (${rateState.refused}); the lease runs on at its current rate.`);
+      }).catch(() => {});
+    }
+    if (rateState.over) u.over = true;
+    if (rateState.rate) u.rate = rateState.rate;
+  }
+  let trackChanged = false; let lastPidKey = null; let lastJobKey = null; let lastCores = null; // change signal of track()
   const progress = makeProgressTracker(PROG_DEFAULTS, { ioOf: procIo }); // stuck-holder detector: cpu / io / spawn / output, fed by track()
   try { writeFileSync(hbFile, String(t0)); } catch { /* best effort: heartbeatAt in the lease still counts */ }
   if (monitored) { try { writeFileSync(actFile, `${t0} ${t0}`); } catch { /* best effort */ } }
@@ -1598,6 +1672,7 @@ function createLease(ctx, {
       tryUnlink(join(ctx.dir, `lease-${id}.live`));
       tryUnlink(useFile(ctx.dir, id));
       tryUnlink(progFile(ctx.dir, id));
+      tryUnlink(tmpNoteFile(ctx.dir, id));
       tryUnlink(clearedFile);
       if (ukey && liveOn(ctx)) { // one history row per measured run (null when the run was too short to trust)
         try {
@@ -1614,13 +1689,17 @@ function createLease(ctx, {
     get trackable() { return !released && !disowned && bindPid === 0 && kind === 'run' && reapCfg(ctx).policy !== 'off'; },
     /** Reap tick (called by the wrapper's timer, never by the heartbeat thread): one snapshot, record the tree, then the orphan pass. */
     track() {
+      trackChanged = false;
       if (!lease.trackable) return null;
       try {
         const cfg = reapCfg(ctx);
         const t0 = Date.now();
-        const table = cfg.table();
+        // The helper (ac-proc) and its console host are the wrapper's own plumbing, never part of the lease's tree.
+        const table = withoutHelper(cfg.table(), helperPidOf(ctx), ctx.pid);
         if (!Array.isArray(table)) return null;
-        const costMs = Date.now() - t0;
+        // The real cost of the snapshot (the helper's last `snap`), else the time this read took.
+        const snapMs = helperSnapMs(ctx);
+        const costMs = snapMs ?? Date.now() - t0;
         const tree = recordTree(table, ctx.pid, { prev: readTree(ctx.dir, id), now: ctx.now(), costMs });
         // Job Object (leg B), supplied by the wrapper: the lease's cpu total, and the live members. A job whose
         // members escaped the parent walk (a detached daemon) joins the recorded tree only when cpu.jobReap is on,
@@ -1634,7 +1713,13 @@ function createLease(ctx, {
             tree.procs.push({ pid: r.pid, creationTime: r.creationTime, image: r.name, parentPid: r.ppid });
           }
         }
-        if (tree) writeTree(ctx.dir, id, tree);
+        // Skip the write while the pid set is unchanged: the recorded tree is what it was.
+        const pidKey = tree ? tree.procs.map((p) => `${p.pid}:${p.creationTime}`).sort().join(',') : null;
+        const pidsChanged = pidKey !== lastPidKey;
+        if (tree && pidsChanged) { writeTree(ctx.dir, id, tree); lastPidKey = pidKey; }
+        const jobKey = jc ? `${jc.total ?? ''}/${jc.active ?? ''}` : null;
+        let changed = pidsChanged || jobKey !== lastJobKey;
+        lastJobKey = jobKey;
         // Measured cpu already comes from the job total; measured RAM and progress must see the same processes, so the measuring
         // tree is the recorded tree plus the job's live members (a detached child the parent walk cannot reach).
         // The reap tree written above is unchanged: cpu.jobReap alone decides what the reaper may stop.
@@ -1644,16 +1729,25 @@ function createLease(ctx, {
           try { note = typeof ctx.sampleNote === 'function' ? ctx.sampleNote() : null; } catch { note = null; }
           const u = tracker.add(measureTree, table, ctx.now(), rec.units + rec.heavy * ctx.heavyCost,
             { totalCpuMs: Number.isFinite(jc?.cpuMs) ? jc.cpuMs : null, note });
-          if (u) writeUse(ctx.dir, id, u);
+          if (u) {
+            try { rateStep(u, rec.units + rec.heavy * ctx.heavyCost); } catch { /* the rate is best effort */ }
+            writeUse(ctx.dir, id, u);
+            if (lastCores !== null && Math.abs(u.cpu - lastCores) >= 1) changed = true;
+            lastCores = u.cpu;
+            if (rateState.over) changed = true; // an over-declared lease is watched at the steady rate
+          }
         }
         if (tree) {
           const pr = progress.add(measureTree, table, ctx.now());
           if (pr) writeProg(ctx.dir, id, pr);
         }
         reapOrphanPass(ctx, 'orphan', table);
+        trackChanged = changed;
         return tree;
       } catch { return null; }
     },
+    /** True when the last track() saw the lease change (pid set, job counts, measured cores by 1+, or over-declared). The wrapper's tick schedule reads it. */
+    get changed() { return trackChanged; },
     /**
      * Change this lease's size. `spec` is a number (plain units) or
      * {units, heavy, label}. A shrink applies at once. A grow goes through
@@ -1800,7 +1894,7 @@ function createLease(ctx, {
       if (cfg.policy === 'off') return;
       const tree = readTree(ctx.dir, id);
       if (!tree) { removeTree(ctx.dir, id); return; }
-      const table = cfg.table();
+      const table = withoutHelper(cfg.table(), helperPidOf(ctx), ctx.pid);
       if (!Array.isArray(table)) return; // unreadable: the tree stays for the orphan pass
       const result = reapTree({
         table, tree, selfPid: process.pid, policy: cfg.policy, never: cfg.never, kill: cfg.kill, why: 'release', lease: id, logDir: ctx.dir, now: ctx.now(),
@@ -1815,6 +1909,39 @@ function createLease(ctx, {
   // A pid-bound lease belongs to the bound pid: this process ending must not release it.
   const unregister = bindPid > 0 ? () => {} : register(ctx, () => lease.release());
   return lease;
+}
+
+/** The wrapper's native helper pid (resource-queue passes `helperPid`), or 0 when there is none. */
+function helperPidOf(ctx) {
+  try { const p = typeof ctx.helperPid === 'function' ? ctx.helperPid() : ctx.helperPid; return Number.isInteger(p) && p > 0 ? p : 0; } catch { return 0; }
+}
+
+/** The wall time of the helper's last snapshot in ms, or null when the wrapper has none. */
+function helperSnapMs(ctx) {
+  try { const v = typeof ctx.snapCostMs === 'function' ? ctx.snapCostMs() : null; return Number.isFinite(v) && v >= 0 ? v : null; } catch { return null; }
+}
+
+const AC_PROC_IMAGE = /^ac-proc(-[0-9a-f]+)?(\.exe)?$/i;
+
+/**
+ * The process table without the wrapper's own native helper (ac-proc) and its console host. Dropped: the persistent
+ * helper's pid (`helperPid`), any ac-proc image that is a direct child of the wrapper (`rootPid`: the one-shot snapshot
+ * the reaper takes at lease end), and the direct children of those. Nothing else leaves the table, so the reaper still
+ * stops real leftovers. A table that is not an array, or no helper pid and no root pid, comes back unchanged.
+ */
+export function withoutHelper(table, helperPid, rootPid = 0) {
+  if (!Array.isArray(table) || !(helperPid > 0 || rootPid > 0)) return table;
+  const own = new Set(table.filter((r) => (helperPid > 0 && r.pid === helperPid)
+    || (rootPid > 0 && r.ppid === rootPid && AC_PROC_IMAGE.test(String(r.name ?? '')))).map((r) => r.pid));
+  return own.size ? table.filter((r) => !own.has(r.pid) && !own.has(r.ppid)) : table;
+}
+
+/**
+ * The next waiter poll delay. The head of the queue, or any change since the last poll (`sig` differs from
+ * `lastSig`), polls at the base interval; a waiter further back whose picture did not change polls at twice it.
+ */
+export function nextPollMs(baseMs, pos, sig, lastSig) {
+  return pos <= 0 || sig !== lastSig ? baseMs : baseMs * 2;
 }
 
 /**
@@ -2593,6 +2720,7 @@ export async function acquireResources(opts = {}) {
   const hintMs = Math.max(0, Number(opt('cloud_test_hint_min', 10)) || 0) * 60_000; let hinted = false;
   let excluded = 0; let lastTick = begin; let lastPolicy = false; // time held or passed over does not count toward the bounded wait
   let ledgerFailSince = null; // first poll in the current run of transient ledger errors
+  let lastSig = null; let pollDelay = ctx.pollMs; // waiter back-off: the base at the head or after a change, twice it otherwise
   try {
     for (;;) {
       try { // per-poll guard (body not re-indented, to keep the diff small): a transient ledger error skips this poll and keeps the ticket
@@ -2704,6 +2832,10 @@ export async function acquireResources(opts = {}) {
         if (hint) ctx.log(hint);
       }
       ledgerFailSince = null;
+      // The picture this poll saw: position, who holds and who waits, and which resources block. Volatile figures stay out.
+      const sig = [pos, state.leases.map((l) => l.id).sort().join(','), state.tickets.map((q) => q.id).join(','),
+        reasons.map((r) => `${r.resource ?? ''}:${r.kind ?? ''}`).join(',')].join('|');
+      pollDelay = nextPollMs(ctx.pollMs, pos, sig, lastSig); lastSig = sig;
       } catch (err) {
         if (granted) { // the lease exists: hand it over, whatever came after it; never fall through to a second grant
           dropTicket(); unregister();
@@ -2714,7 +2846,7 @@ export async function acquireResources(opts = {}) {
         ledgerFailSince ??= ctx.now();
         if (ctx.now() - ledgerFailSince >= ctx.ledgerRetryMs) { err.retriedMs = ctx.now() - ledgerFailSince; throw err; }
       }
-      await ctx.delay(ctx.pollMs);
+      await ctx.delay(pollDelay);
     }
   } catch (err) {
     if (err.code === 'EBUDGETTIMEOUT') throw err;
@@ -2740,6 +2872,21 @@ export function inspectLease(id, opts = {}) {
 // The CLI that releases a lease by hand (resource-queue.mjs release <lease-id>), named in every flag text.
 const RELEASE_SCRIPT = fileURLToPath(new URL('./resource-queue.mjs', import.meta.url));
 
+/** The lease's temp folder, from the wrapper's sidecar; null when it has none. */
+function readTmpNote(dir, id) {
+  try { return readFileSync(tmpNoteFile(dir, id), 'utf8').trim() || null; } catch { return null; }
+}
+
+/** What was done about a lease that is over its declared size: "demoted (weight 1)", "capped at 3.1 cores", or "flagged only". "" when it is not over. */
+function rateActionText(ctx, m) {
+  if (!m || m.over !== true) return '';
+  const r = typeof m.rate === 'string' ? m.rate : '';
+  if (/^weight\d$/.test(r)) return `demoted (weight ${r.slice(6)})`;
+  const cap = /^cap:(\d+)$/.exec(r);
+  if (cap) return `capped at ${Math.round((Number(cap[1]) / 10000) * Number(ctx.cores) * 10) / 10} cores`;
+  return 'flagged only';
+}
+
 function holderOut(ctx, l, units, stale, now) {
   const hb = Math.max(num(l.heartbeatAt), num(l.hbSide), num(l.startedAt));
   return {
@@ -2750,6 +2897,8 @@ function holderOut(ctx, l, units, stale, now) {
     declared: declaredOf(ctx, l), charged: charge(ctx, l),
     // Cores the lease's job uses above its declared size (0 below it, and while the measure is warming up or stale).
     overage: Math.round(overageOf(ctx, l) * 100) / 100,
+    // Rate control (ADR 0015): flagged as over its declared size, and the action taken ("" when none).
+    overDeclared: l.measure?.over === true, rateAction: rateActionText(ctx, l.measure),
     measured: l.measure ? { cpu: l.measure.cpu, ramMb: l.measure.ramMb, n: l.measure.n, ageMs: l.measure.ageMs, warm: l.measure.warm, fresh: l.measure.fresh, ...(l.measure.src ? { src: l.measure.src } : {}) } : null,
     expected: l.expCpu != null ? { cpu: l.expCpu, ramMb: l.expRamMb || 0 } : null,
     ageMs: Math.max(0, now - num(l.startedAt)), heartbeatAgeMs: Math.max(0, now - hb),
@@ -2763,6 +2912,7 @@ function holderOut(ctx, l, units, stale, now) {
     progress: l.progress ? { quietMs: l.progress.quietMs, quietLimitMs: l.progress.quietLimitMs, by: l.progress.by, signals: l.progress.signals, fresh: true, stuck: !!l.progress.stuck } : null,
     stuck: l.stuck ? { quietMs: l.stuck.quietMs, quietLimitMs: l.stuck.quietLimitMs, heldMs: l.stuck.heldMs, expectedHoldMs: l.stuck.expectedHoldMs, signals: l.stuck.signals, by: l.stuck.by, policy: stuckPolicy(ctx) } : null,
     ceilingMs: liveCeilingMs(ctx.rules) || null,
+    tmp: readTmpNote(ctx.dir, l.id),
     foreign: !!l.foreign, releaseCommand: l.foreign ? null : `node "${RELEASE_SCRIPT}" release ${l.id}`,
   };
 }
@@ -2953,9 +3103,9 @@ export function formatResourceStatus(st) {
         h.stuck || h.overTime || h.idleFlag || h.hbStale
           ? `[flagged live holder: ${h.stuck?.policy === 'release' ? 'released at the next sweep (stuck), or when it exits' : `released by the sweep at ${h.ceilingMs ? `${dur(h.ceilingMs)} held` : 'no ceiling (never)'}, or when it exits`}; release by hand: ${h.releaseCommand}]` : ''].filter(Boolean).join(' ');
       const liveTxt = h.measured || (h.charged != null && h.charged !== h.declared)
-        ? `  declared ${h.declared} / charged ${h.charged}${h.measured ? ` / measured ${h.measured.cpu} cpu ${h.measured.ramMb} MB${h.measured.warm && h.measured.fresh ? '' : ' (warming up or stale: charged as declared)'}${h.measured.src ? ` [${h.measured.src}]` : ''}${h.overage > 0 ? ` OVER +${h.overage}` : ''}` : ' (expected from history)'}` : '';
+        ? `  declared ${h.declared} / charged ${h.charged}${h.measured ? ` / measured ${h.measured.cpu} cpu ${h.measured.ramMb} MB${h.measured.warm && h.measured.fresh ? '' : ' (warming up or stale: charged as declared)'}${h.measured.src ? ` [${h.measured.src}]` : ''}${h.overage > 0 ? ` OVER +${h.overage}${h.rateAction ? `, ${h.rateAction}` : ''}` : ''}` : ' (expected from history)'}` : '';
       lines.push(`  ${h.kind.padEnd(8)} pid ${String(h.pid).padEnd(7)} ${h.units}u${liveTxt}  age ${dur(h.ageMs)}  heartbeat ${h.heartbeatAgeMs === null ? 'n/a' : `${dur(h.heartbeatAgeMs)} ago`}`
-        + `${h.idleMs !== null ? `  idle ${dur(h.idleMs)}` : ''}  ${h.project || ''} ${h.worktree}${h.label ? `  [${h.label}]` : ''}${h.session ? `  session ${h.session.slice(0, 8)}` : ''}${flags ? `  ${flags}` : ''}`);
+        + `${h.idleMs !== null ? `  idle ${dur(h.idleMs)}` : ''}  ${h.project || ''} ${h.worktree}${h.label ? `  [${h.label}]` : ''}${h.session ? `  session ${h.session.slice(0, 8)}` : ''}${h.tmp ? `  tmp ${h.tmp}` : ''}${flags ? `  ${flags}` : ''}`);
     }
   }
   if (!st.alerts?.length) {
@@ -3055,7 +3205,7 @@ export function releaseLease(opts = {}) {
   const e = uniq[0];
   const wasAlive = ctx.isAlive(e.pid) || (e.boundPid > 0 && ctx.isAlive(e.boundPid));
   writeTombstone(ctx, e.id, e.pid);
-  const won = dropFile(e.file, e.hbFile, e.actFile, join(ctx.dir, `lease-${e.id}.live`), useFile(ctx.dir, e.id), progFile(ctx.dir, e.id));
+  const won = dropFile(e.file, e.hbFile, e.actFile, join(ctx.dir, `lease-${e.id}.live`), useFile(ctx.dir, e.id), progFile(ctx.dir, e.id), tmpNoteFile(ctx.dir, e.id));
   mirrorLease(ctx, e.id, null);
   if (won) noteClear(ctx, e, 'lease', 'manual', {
     by: 'manual', session: ctx.session || null, byPid: num(ctx.env.CLAUDE_PID) || null, wasAlive,

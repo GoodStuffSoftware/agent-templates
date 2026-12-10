@@ -225,6 +225,8 @@ Option `live_capacity` (default `on`; `off`, `false`, `0`, `no`, or `CLAUDE_PLUG
 
 **Overage and outside load.** A job can use more than its declared box (a whole-directory `node --test` declared at 8 has measured 15 cores). Status shows that apart from the charge: each holder row gains `overage` (cores above declared, 0 unless the measure is warm and fresh), shown as `OVER +N`, and the machine block gains `oursCores`, `chargedCores`, `overageCores` and `outsideCores` (busy minus what our jobs use; null unless sampled). Text form: `cpu busy 31.7 cores: ours 15 (charged 8, overage 7), outside ~16.7; admission counts ~24 (busy minus charged)`. `externalCores` keeps its meaning, busy minus charged, which is what admission counts, so admission is unchanged ([ADR 0014](../../../docs/adr/0014-lease-overage-and-outside-load.md)). A lease taken under another lease (its `parent`) adds nothing to `oursCores` or `overageCores` while that parent has a warm, fresh measure, because the parent's job already holds its processes; its charge still counts. While the parent is unmeasured, both leases count, so `outsideCores` can read low by up to the nested lease's size.
 
+**CPU rate control.** A warm lease whose busiest recent sample is more than twice its declared size and at least 4 cores above it is flagged: status adds the action to `OVER +N` (holder fields `overDeclared`, `rateAction`) and a `lease-over-declared` alert opens until it is back under. On Windows the lease's Job Object is also demoted to CPU weight 1 (neutral is 5), which only matters while the machine is busy, and restored after two samples that are not over. A refused rate request is logged and the lease runs on. Rule `cpu.rateControl`, default `"weight"`: `"off"` sends no rate request (the flag and alert stay), `"hard"` caps the job at declared plus slack (the larger of 2 cores and 25%) instead, which stops every thread for the rest of an interval and so can fail timing-sensitive tests. Off Windows only the flag and alert apply. See [ADR 0015](../../../docs/adr/0015-cpu-rate-control-for-leases.md).
+
 **Measured RAM.** On Windows a lease's measured RAM, like its cpu, is summed over the members of its Job Object, so a database a test run starts in the background is counted in status and in the next run's expected RAM. The reap tree is still the parent walk unless `cpu.jobReap` is on.
 
 **Status.** Holder rows gain `declared`, `charged`, `measured` (`{cpu, ramMb, n, ageMs, warm, fresh}` or null) and `expected`; text form `declared 8 / charged 1 / measured 0.1 cpu 310 MB`; the machine block gains `liveCapacity`; every waiter shows a `why:` line. All keys are additive (schema version unchanged).
@@ -297,6 +299,23 @@ The wrapper of a `run` lease records its process tree (pid + creation time) in `
 **`reap --dry-run [--json]`** is read-only: one snapshot, and for every recorded tree whose lease is gone and wrapper not running it prints each process that would be stopped (pid, image, memory, lease id, why) and each spared one with its reason. Without `--dry-run` it is a usage error pointing to `sweep`.
 
 **`reaps.jsonl`** (ledger dir, rotates at 512 KB): one row per process `{ts, mode: 'kill'|'would-kill', why, lease, pid, image, creationTime, parentPid, memMb, how: 'recorded'|'descendant', ok}`. The wrapper prints one stderr line when it stops something.
+
+### Per-lease temp folder
+
+A command run under a lease gets its own temp folder: `<base>/ac-lease-<lease id>`, set as `TEMP`, `TMP` and `TMPDIR` in its environment (one key each, whatever the casing of the inherited names) and also as `AC_LEASE_TMP`. The queue creates it before the command starts and removes it when the lease ends. Point the base at a folder your antivirus already excludes and the temp files of every queued test and build stop being scanned; nothing piles up in the shared temp folder either.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `lease_tmp_dir` | empty (`os.tmpdir()`) | The base folder; must be an absolute path (a relative or unexpanded value such as `.`, `~/x` or `%TEMP%\x` turns the feature off for the run and logs one line). `off` (also `0`, `false`, `no`, `none`) leaves `TEMP` untouched. |
+| `lease_tmp_stale_hours` | `24` | Age after which a leftover folder is swept. |
+
+Example: `lease_tmp_dir` = `D:\ac-tmp` (Windows) or `/var/tmp/ac` (elsewhere).
+
+- **Cannot create or write the base:** the run keeps its normal temp folder, one line goes to the queue's log (stderr), and the run is never failed over it.
+- **Nested runs** (a queued command that starts another) reuse the outer lease's folder: no new folder, and the inner run never removes it.
+- **Removal** happens at release, after the reap step. If a process of the lease is still running (a Job Object member on Windows, a recorded tree process elsewhere), for example a detached database server, the folder stays. A locked file that blocks the removal also leaves it; neither is an error.
+- **Stale sweep:** the same release also removes leftover `ac-lease-<id>` folders under the base whose lease and recorded tree are gone and that are older than `lease_tmp_stale_hours`. At most once an hour machine-wide (stamp file `leasetmp-sweep.stamp` in the ledger directory); no timer or watcher. Only `<base>/ac-lease-*` is ever touched.
+- **Status:** `resource-queue.mjs status` prints `tmp <path>` on each lease's line, and `status --json` has it as the holder's `tmp` field (`null` when the lease has no folder). The path is kept in `lease-<id>.tmpdir` in the ledger directory while the lease runs.
 
 ## Part 3: the CLI, the launcher and the status schema
 

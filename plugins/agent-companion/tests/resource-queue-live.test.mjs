@@ -8,15 +8,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './isolate.mjs';
-import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { resourceStatus, formatResourceStatus, ourCpu } from '../scripts/ci-budget.mjs';
+import { resourceStatus, formatResourceStatus, ourCpu, makeTickSchedule, reapSettings, sweepLedger } from '../scripts/ci-budget.mjs';
 import {
-  LIVE_DEFAULTS, normalizeLive, percentile, usageKeys, measureOf, sampleUse, makeUseTracker, expectedFor, effectiveBox,
+  LIVE_DEFAULTS, overDeclared, hardCapRate, normalizeLive, percentile, usageKeys, measureOf, sampleUse, makeUseTracker, expectedFor, effectiveBox,
   appendUsage, usageFile, useFile, readUse, PROG_DEFAULTS, procIo, sampleProgress, makeProgressTracker, stuckOf,
 } from '../scripts/lib/live-capacity.mjs';
-import { parsePsTime, parsePsOutput, parseWinJson } from '../scripts/lib/reaper.mjs';
+import { parsePsTime, parsePsOutput, parseWinJson, readTree, treeFile } from '../scripts/lib/reaper.mjs';
 import { makeWorld, baseRules, settle, GB } from './resource-queue-world.mjs';
 
 const WRAPPER = 9100;
@@ -728,6 +728,125 @@ test('a lease taken under another lease records it as its parent (from AC_RESOUR
   } finally { w.done(); }
 });
 
+// ---------------------------------------------------------------- rate control (ADR 0015)
+
+test('overDeclared and hardCapRate: over means more than 2x declared and 4 cores above it, warm only; the cap is declared plus slack over the cores', () => {
+  assert.equal(overDeclared(6, 1), true);
+  assert.equal(overDeclared(5, 1), true, 'exactly 4 cores above and past 2x');
+  assert.equal(overDeclared(4.9, 1), false, 'under 4 cores above declared');
+  assert.equal(overDeclared(9, 5), false, 'not past 2x declared');
+  assert.equal(overDeclared(20, 5), true);
+  assert.equal(overDeclared(20, 5, { warm: false }), false, 'a warming lease is not judged');
+  assert.equal(overDeclared(NaN, 1), false);
+  assert.equal(hardCapRate(1, 32), Math.round((3 / 32) * 10000), 'slack is at least 2 cores');
+  assert.equal(hardCapRate(16, 32), Math.round((20 / 32) * 10000), 'slack is 25% of a large declared size');
+  assert.equal(hardCapRate(64, 32), 10000, 'never above the whole machine');
+});
+
+/** A world with a stubbed helper: every rate request lands in `calls`. */
+function rateWorld(extra = {}, reply = { ok: true }) {
+  const calls = [];
+  const w = world({ cores: 32, budget: 16, jobRate: (want) => { calls.push(want); return reply; }, ...extra });
+  return { w, calls };
+}
+
+test('rate control: a lease declared 1 that measures 6 cores once warm gets weight 1, and weight 5 again after it is back under', async () => {
+  const { w, calls } = rateWorld();
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    a.track(); pump(w, rt, a, 6, 2);
+    await settle();
+    assert.deepEqual(calls, [], 'still warming: nothing is sent');
+    pump(w, rt, a, 6, 1);
+    await settle();
+    assert.deepEqual(calls, [{ weight: 1 }], 'warm and over: one request');
+    pump(w, rt, a, 6, 3);
+    await settle();
+    assert.equal(calls.length, 1, 'no request while nothing changes');
+    let h = boxHolder(w, 'hog');
+    assert.equal(h.overDeclared, true);
+    assert.equal(h.rateAction, 'demoted (weight 1)');
+    assert.match(formatResourceStatus(resourceStatus({ ...w.opts })), /OVER \+5, demoted \(weight 1\)/);
+    // back to 1 core: the window still holds a 6 until winN quiet ticks have passed (that tick is the first under), the next one restores it
+    pump(w, rt, a, 1, LIVE_DEFAULTS.winN);
+    await settle();
+    assert.equal(calls.length, 1, 'the window forgets the peak, but one under tick is not enough');
+    pump(w, rt, a, 1, 1);
+    await settle();
+    assert.deepEqual(calls, [{ weight: 1 }, null], 'two quiet ticks: back to the neutral weight');
+    h = boxHolder(w, 'hog');
+    assert.equal(h.overDeclared, false);
+    assert.equal(h.rateAction, '');
+    a.release();
+  } finally { w.done(); }
+});
+
+test('rate control: a brief dip while over does not restore the weight (hysteresis)', async () => {
+  const { w, calls } = rateWorld();
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 6, 4);
+    pump(w, rt, a, 1, LIVE_DEFAULTS.winN); pump(w, rt, a, 6, 1); pump(w, rt, a, 1, 2);
+    await settle();
+    assert.deepEqual(calls, [{ weight: 1 }]);
+    a.release();
+  } finally { w.done(); }
+});
+
+test('rate control: "off" sends nothing and never flags a rate, "hard" sends the cap, a refusal is logged and the lease runs on', async () => {
+  const off = rateWorld({ rateControl: 'off' });
+  try {
+    const rt = fakeProcs();
+    const a = await off.w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(off.w, rt, a, 6, 5);
+    await settle();
+    assert.deepEqual(off.calls, [], 'off: the helper hears nothing');
+    assert.equal(boxHolder(off.w, 'hog').rateAction, 'flagged only');
+    a.release();
+  } finally { off.w.done(); }
+  const hard = rateWorld({ rateControl: 'hard' });
+  try {
+    const rt = fakeProcs();
+    const a = await hard.w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(hard.w, rt, a, 6, 5);
+    await settle();
+    assert.deepEqual(hard.calls, [{ cap: hardCapRate(1, 32) }]);
+    pump(hard.w, rt, a, 6, 1); // the accepted rate shows on the next record
+    assert.match(boxHolder(hard.w, 'hog').rateAction, /^capped at 3 cores$/);
+    a.release();
+  } finally { hard.w.done(); }
+  const refused = rateWorld({}, { ok: false, reason: 'error 50' });
+  try {
+    const rt = fakeProcs();
+    const a = await refused.w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(refused.w, rt, a, 6, 5);
+    await settle();
+    assert.equal(refused.calls.length, 1, 'asked once, not every tick');
+    assert.ok(refused.w.lines.some((l) => /rate request .* refused \(error 50\); the lease runs on/.test(l)));
+    assert.equal(boxHolder(refused.w, 'hog').rateAction, 'flagged only');
+    a.release();
+  } finally { refused.w.done(); }
+});
+
+test('rate control off Windows (no helper): nothing is sent, the lease is flagged and the alert opens and closes', async () => {
+  const w = world({ cores: 32, budget: 16 });
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 6, 4);
+    assert.equal(boxHolder(w, 'hog').rateAction, 'flagged only');
+    const open = resourceStatus({ ...w.opts }).alerts.filter((x) => x.kind === 'lease-over-declared');
+    assert.equal(open.length, 1);
+    assert.match(open[0].summary, /\[hog\] uses 6 cores, declared 1: flagged only/);
+    pump(w, rt, a, 1, LIVE_DEFAULTS.winN + 2);
+    w.t += 61_000; // the alert check runs at most once a minute
+    assert.equal(resourceStatus({ ...w.opts }).alerts.filter((x) => x.kind === 'lease-over-declared').length, 0, 'back under: closed');
+    a.release();
+  } finally { w.done(); }
+});
+
 test('overage: a lease still warming counts its charge as ours; with no lease the old one-figure line stays', async () => {
   const w = world({ cores: 32, budget: 16 });
   try {
@@ -741,6 +860,160 @@ test('overage: a lease still warming counts its charge as ours; with no lease th
     assert.equal(m.overageCores, 0);
     assert.equal(m.outsideCores, 3);
     assert.equal(resourceStatus({ ...w.opts }).machine.outsideCores, null, 'not sampled: no outside figure');
+    a.release();
+  } finally { w.done(); }
+});
+
+// ---------------------------------------------------------------- the reap tick schedule (adaptive, fake clock)
+
+/** Drive one lease the way the wrapper's timer does: every tick waits the schedule's delay; `step(i, delayMs)` moves the fake world first. */
+function drive(w, lease, ticks, step = () => {}) {
+  const sch = makeTickSchedule(reapSettings({}));
+  const at = []; const delays = [sch.first()]; let t = 0;
+  for (let i = 0; i < ticks; i += 1) {
+    const d = delays[delays.length - 1];
+    t += d; w.t += d; step(i, d);
+    lease.track(); at.push(t);
+    delays.push(sch.next(lease.changed));
+  }
+  return { at, delays, sch };
+}
+
+test('tick schedule: warm-up ticks at 3, 13, 23 and 33 s; the first measured use (n >= warmN) is ready at 33 s', async () => {
+  const w = world({ cores: 64, budget: 16 });
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 4, label: 'warm up', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    const { at } = drive(w, a, 4, (_i, d) => { rt.cpuMs += Math.round(1.5 * d); });
+    assert.deepEqual(at, [3000, 13000, 23000, 33000]);
+    const use = readUse(w.dir, a.id);
+    assert.equal(use.n, 3); assert.ok(use.n >= LIVE_DEFAULTS.warmN, 'warm at the fourth tick');
+    a.release();
+  } finally { w.done(); }
+});
+
+test('tick schedule: a stable tree reaches 60 s ticks after 4 steady ticks and never goes above 60 s; the tree file is written once', async () => {
+  const w = world({ cores: 64, budget: 16 });
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 4, label: 'stable', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    const { delays } = drive(w, a, 16, (_i, d) => { rt.cpuMs += Math.round(1.5 * d); });
+    assert.deepEqual(delays.slice(0, 12), [3000, 10000, 10000, 10000, 25000, 25000, 25000, 25000, 40000, 60000, 60000, 60000]);
+    assert.ok(Math.max(...delays) <= 60_000, 'never above 60 s');
+    assert.equal(delays[delays.length - 1], 60_000);
+    a.release();
+  } finally { w.done(); }
+});
+
+test('tick schedule: the tree file is not rewritten while the pid set is unchanged, and is when it changes', async () => {
+  const w = world({ cores: 64, budget: 16 });
+  try {
+    const rt = fakeProcs(); let extra = false;
+    const seams = { ...rt.reapSeams, table: () => [...rt.reapSeams.table(), ...(extra ? [proc(CHILD + 1, WRAPPER, 'extra.exe', 3000)] : [])] };
+    const a = await w.acq({ box: 4, label: 'tree write', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: seams });
+    a.track();
+    const pidsOf = () => readTree(w.dir, a.id).procs.map((p) => p.pid);
+    assert.deepEqual(pidsOf(), [CHILD]);
+    const file = treeFile(w.dir, a.id);
+    const m1 = statSync(file).mtimeMs; utimesSync(file, 1, 1); // mark the file: a rewrite replaces the mark
+    w.t += 25_000; rt.cpuMs += 25_000; a.track();
+    assert.equal(statSync(file).mtimeMs, 1000, 'unchanged pid set: no write');
+    assert.ok(m1 > 1000);
+    assert.equal(a.changed, false);
+    extra = true;
+    w.t += 25_000; a.track();
+    assert.deepEqual(pidsOf().sort(), [CHILD, CHILD + 1], 'a new pid: written');
+    assert.equal(a.changed, true);
+    a.release();
+  } finally { w.done(); }
+});
+
+/** Back off a stable lease to 60 s, then apply `perturb` and return the next delay. */
+async function afterPerturb({ perturb, label, extra = {}, box = 4 }) {
+  const w = world({ cores: 64, budget: 16 });
+  try {
+    const rt = fakeProcs();
+    const ctl = { total: 1, active: 1 };
+    const a = await w.acq({
+      box, label, pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams,
+      jobCpu: () => ({ cpuMs: rt.cpuMs, total: ctl.total, active: ctl.active, pids: [CHILD] }), ...extra,
+    });
+    const sch = makeTickSchedule(reapSettings({}));
+    let d = sch.first(); let last = d;
+    const tick = (mut) => { mut?.(); w.t += d; rt.cpuMs += Math.round(rt.cores * d); a.track(); last = d; d = sch.next(a.changed); };
+    rt.cores = 1;
+    for (let i = 0; i < 12; i += 1) tick();
+    assert.equal(d, 60_000, 'backed off first');
+    tick(() => perturb(rt, ctl));
+    return { delay: d, changed: a.changed, last };
+  } finally { w.done(); }
+}
+
+test('tick schedule: a new job member, a 1-core change or an over-declared lease resets the tick to 25 s', async () => {
+  const job = await afterPerturb({ label: 'new member', perturb: (_rt, ctl) => { ctl.total += 1; ctl.active += 1; } });
+  assert.equal(job.delay, 25_000, 'job total moved');
+  const active = await afterPerturb({ label: 'member exited', perturb: (_rt, ctl) => { ctl.active -= 1; } });
+  assert.equal(active.delay, 25_000, 'job active count moved');
+  const cores = await afterPerturb({ label: 'one core', perturb: (rt) => { rt.cores = 2.2; } });
+  assert.equal(cores.delay, 25_000, 'measured cores moved by more than 1');
+  const small = await afterPerturb({ label: 'small move', perturb: (rt) => { rt.cores = 1.4; } });
+  assert.equal(small.delay, 60_000, 'a move under one core is not a change');
+  const over = await afterPerturb({ label: 'over declared', box: 1, perturb: (rt) => { rt.cores = 1.2; } });
+  assert.equal(over.delay, 60_000, 'at its size: not over');
+});
+
+test('tick schedule: an over-declared lease stays at the steady rate', async () => {
+  const w = world({ cores: 64, budget: 16 });
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    const { delays } = drive(w, a, 14, (_i, d) => { rt.cpuMs += Math.round(5 * d); });
+    assert.equal(Math.max(...delays.slice(4)), 25_000, 'over its declared size the tick stays at 25 s');
+    a.release();
+  } finally { w.done(); }
+});
+
+test('tick schedule: no job (off Windows or job off) judges on the pid set and cores only, same schedule', async () => {
+  const w = world({ cores: 64, budget: 16 });
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 4, label: 'no job', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    const { delays } = drive(w, a, 12, (_i, d) => { rt.cpuMs += Math.round(1.5 * d); });
+    assert.deepEqual(delays.slice(0, 11), [3000, 10000, 10000, 10000, 25000, 25000, 25000, 25000, 40000, 60000, 60000]);
+    a.release();
+  } finally { w.done(); }
+});
+
+test('tick schedule: trackMs / firstTickMs overrides keep one flat cadence; warmStepMs and maxTrackMs are settings', () => {
+  const flat = makeTickSchedule(reapSettings({ reap: { policy: 'on', firstTickMs: 10, trackMs: 20 } }));
+  assert.equal(flat.first(), 10);
+  for (let i = 0; i < 12; i += 1) assert.equal(flat.next(false), 20);
+  const custom = reapSettings({ reap: { policy: 'on', warmStepMs: 5000, maxTrackMs: 30_000 } });
+  assert.equal(custom.warmStepMs, 5000); assert.equal(custom.maxTrackMs, 30_000);
+  const s = makeTickSchedule(custom);
+  const ds = Array.from({ length: 12 }, () => s.next(false));
+  assert.deepEqual(ds, [5000, 5000, 5000, 25000, 25000, 25000, 25000, 30000, 30000, 30000, 30000, 30000]);
+});
+
+test('orphan: swept within 60 s while another lease keeps ticking', async () => {
+  const w = world({ cores: 64, budget: 16 });
+  try {
+    const ORPHAN_WRAPPER = 9300; const ORPHAN_KID = 9301;
+    const kills = [];
+    let rows = [proc(WRAPPER, 1, 'node.exe', 1000), proc(CHILD, WRAPPER, 'worker.exe', 2000), proc(ORPHAN_WRAPPER, 1, 'node.exe', 1100), proc(ORPHAN_KID, ORPHAN_WRAPPER, 'daemon.exe', 2100)];
+    const seams = { table: () => rows.map((r) => ({ ...r })), kill: (t) => { kills.push(t.pid); rows = rows.filter((r) => r.pid !== t.pid); return { ok: true }; } };
+    const b = await w.acq({ box: 2, label: 'dies', pid: ORPHAN_WRAPPER, reap: { policy: 'on' }, reapSeams: seams });
+    const a = await w.acq({ box: 2, label: 'ticks on', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: seams });
+    b.track(); // records its tree
+    // b's wrapper dies without releasing: its lease is reclaimed, its daemon stays
+    w.dead.add(ORPHAN_WRAPPER);
+    rows = rows.filter((r) => r.pid !== ORPHAN_WRAPPER);
+    sweepLedger({ ...w.opts, reap: { policy: 'off' }, reapSeams: seams }); // reclaims the lease, no orphan pass
+    const { at } = drive(w, a, 12, () => {});
+    // the first tick of the surviving lease after the death is within 60 s of it at any point of the schedule
+    const gaps = at.slice(1).map((t, i) => t - at[i]);
+    assert.ok(Math.max(...gaps) <= 60_000);
+    assert.deepEqual(kills, [ORPHAN_KID], 'the orphan was stopped by the other lease tick');
     a.release();
   } finally { w.done(); }
 });

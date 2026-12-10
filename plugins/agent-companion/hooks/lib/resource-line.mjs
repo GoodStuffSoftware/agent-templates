@@ -27,7 +27,7 @@ export const ALERT_PART_MAX = 90;
 export const ALERT_EVENT_TTL_MS = 15 * 60_000; // a reap event closes by itself after this
 export const ALERT_STALE_MS = 2 * 3600_000; // a condition alert nobody re-checked for this long is not shown
 export const ALERT_FUTURE_SLACK_MS = 60_000; // a recorded time further ahead of the clock than this is a clock step or a corrupt value (same slack as queue-alerts.mjs)
-const ALERT_RANK = { freeze: 0, 'outside-load': 1, 'long-wait': 2 };
+const ALERT_RANK = { freeze: 0, 'outside-load': 1, 'long-wait': 2, 'lease-over-declared': 3 };
 
 const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts');
 

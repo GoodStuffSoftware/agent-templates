@@ -17,8 +17,8 @@ const TOP = ['alerts', 'dir', 'foreign', 'generatedAt', 'legacyLocks', 'machine'
 const MACHINE = ['busyCores', 'chargedCores', 'cores', 'externalCores', 'freeRamMb', 'liveCapacity', 'loaded', 'oursCores', 'outsideCores', 'overageCores', 'ramReserveMb', 'totalRamMb'];
 const RESOURCE = ['capacity', 'free', 'held', 'holders', 'name'];
 const HOLDER = [
-  'ageMs', 'alive', 'bound', 'boundPid', 'ceilingMs', 'charged', 'declared', 'expected', 'foreign', 'group', 'hbStale', 'heartbeatAgeMs', 'heartbeatAt', 'id', 'idleFlag', 'idleMs', 'kind', 'label', 'lastActivityAt', 'measured', 'overTime', 'overage', 'pid', 'progress', 'project', 'ramMb',
-  'releaseCommand', 'repo', 'session', 'stale', 'startedAt', 'stuck', 'units', 'worktree',
+  'ageMs', 'alive', 'bound', 'boundPid', 'ceilingMs', 'charged', 'declared', 'expected', 'foreign', 'group', 'hbStale', 'heartbeatAgeMs', 'heartbeatAt', 'id', 'idleFlag', 'idleMs', 'kind', 'label', 'lastActivityAt', 'measured', 'overDeclared', 'overTime', 'overage', 'pid', 'progress', 'project', 'ramMb', 'rateAction',
+  'releaseCommand', 'repo', 'session', 'stale', 'startedAt', 'stuck', 'tmp', 'units', 'worktree',
 ];
 const QUEUE = [
   'alive', 'blockedBy', 'blockedReason', 'createdAt', 'group', 'heartbeatAt', 'id', 'kind', 'label', 'passedOver', 'paused', 'pausedBy', 'pausedUntil', 'pid', 'position', 'project', 'ramMb', 'repo', 'session',
