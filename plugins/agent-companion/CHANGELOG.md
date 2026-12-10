@@ -492,7 +492,7 @@ All notable changes to the `agent-companion` plugin. Dates are UTC.
 - **An exclusive lane is never granted over capacity.** The bounded wait (30 min) still lets box and shared resources go over, now logged as `OVER-CAPACITY grant`, but a resource of capacity 1 (app-e2e, gradle-...) keeps waiting past the bound and says so.
 - **The admit lock of a live holder cannot be stolen.** Staleness 10 s -> 60 s, and the holder refreshes the lock before each process-table call (up to 20 s each); a lock of a dead process is still taken over at once.
 - **Live capacity (option `live_capacity`, default on).** Queue grants follow the machine's real CPU and RAM. Admission also needs free CPU (cores minus reserve, busy cores and what warming jobs have promised) and is capped at the physical core count. A run lease the wrapper tracks is charged its measured tree usage after warm-up (about 80 s; max of the last 4 samples, floor 1, never above declared); anything unmeasured or stale keeps its declared charge. A new job's expected CPU and RAM come from its own history (`usage.jsonl`, 90th percentile over the last 20 runs, at least 3 rows), and a warming lease is charged what it is expected to use. Status holders gain `declared`, `charged`, `measured`, `expected`; every waiter shows a `why:` line; the machine block gains `liveCapacity`. New sidecar `lease-<id>.use`; process snapshots carry CPU time (ps `time=`, Windows kernel plus user time). Reverse: set `live_capacity` to off.
-- **Stuck-holder detector (leg 4b, option `stuck_holder_policy`, default `flag`).** The wrapper's reap tick now records the progress of a run lease's process tree in a new sidecar `lease-<id>.prog`: CPU time, I/O transfer counters (Windows: read, write and other bytes; macOS has no counter, so it is never judged stuck on I/O), new or ended processes, and idle-probe activity. A lease with none of these for 15 minutes while held past its expected hold (its limit, else 30 min) is STUCK. Status holder rows gain `progress` and `stuck` objects; the text line reads `STUCK (no progress Nm on cpu, io: held Nm > expected Nm; policy flag: kept)` and the session's Shared resources line shows `STUCK <age>` in place of IDLE?/OVER. `flag` keeps the lease; `release` makes the sweep free it (logged once; the process is never stopped), the release sticks (the wrapper's heartbeat cannot re-create the lease) and the wrapper logs that the child keeps running without it. Window and expected hold are the `stuck` rule in `config/resource-rules.json`. Needs `reap_policy` not `off`. Reverse: set `stuck_holder_policy` to `flag`, or disable the `stuck` rule.
+- **Stuck-holder detector (leg 4b, option `stuck_holder_policy`, default `flag`).** The wrapper's reap tick now records the progress of a run lease's process tree in a new sidecar `lease-<id>.prog`: CPU time, I/O transfer counters (Windows: read, write and other bytes; macOS has no counter, so it is never judged stuck on I/O), new or ended processes, and idle-probe activity. A lease with none of these for 15 minutes while held past its expected hold (its limit, else 30 min) is STUCK. Status holder rows gain `progress` and `stuck` objects; the text line reads `STUCK (no progress Nm on cpu, io: held Nm > expected Nm; policy flag: kept)` and the session's Shared resources line shows `" STUCK <age>"` in place of IDLE?/OVER. `flag` keeps the lease; `release` makes the sweep free it (logged once; the process is never stopped), the release sticks (the wrapper's heartbeat cannot re-create the lease) and the wrapper logs that the child keeps running without it. Window and expected hold are the `stuck` rule in `config/resource-rules.json`. Needs `reap_policy` not `off`. Reverse: set `stuck_holder_policy` to `flag`, or disable the `stuck` rule.
 - **Reaper never stops shared daemons (review fix).** A built-in never-list (Gradle and Kotlin daemons, adb server, pm2 God daemon, MSBuild node reuse, VBCSCompiler, dotnet build-server, watchman, sccache, turbo/nx daemon, git fsmonitor, gpg/ssh-agent, emulator/qemu) is always applied, with `reap_never` added to it; what such a daemon runs is spared too. A process created after the lease ended (the recorded tree's last tick) is never taken, so work a daemon started later for another session survives. On Linux and macOS a recorded leftover reparented to pid 1 or a subreaper is now reaped (it was spared as `under:system`). On Windows each kill is one hidden PowerShell call that re-checks pid and creation time right before `Stop-Process` (a reused pid is skipped), replacing `taskkill /PID`. Reverse: `reap_policy` `dry-run` or `off`.
 
 ## 0.31.61 — 2026-11-21
@@ -698,7 +698,7 @@ One release: the credit governor and API reviewer (fetch and SDK engines), the A
 - **Soft step limit: the hard `maxTurns: 150` is gone; long runs get a soft note.** `maxTurns` is removed from every `ac-*` and `ac-browser*` agent definition (hand-maintained frontmatter: no template or sync script writes the line, so a re-sync cannot bring it back; `scope-rule.test.mjs` now asserts its absence). The PreToolUse hook `hooks/subagent-context.mjs` (`hooks/lib/long-run.mjs`) counts each subagent's tool calls and, at 150 and every further 100, injects one short `additionalContext` note (progress: keep going and update your running notes file; stuck or looping: stop and report) and appends a row to `state/long-runs.jsonl` (`ts, sessionId, agentId, agentType, steps, startedAt, durationMin, description, transcriptPath`). It never blocks. The subagent is identified by the payload's `agent_id` (`callerIsSubagent`), the mechanism the step budget already uses; a PostToolUse payload was not needed. The step budget's own stop (80/120 for writers, 40/60 for lookup types, or a `BUDGET:` line) is unchanged and still denies before 150 unless a brief raises it or `step_budget_stop` is raised; that was decided separately, see the next bullet. Tests: `long-run`.
 - **Soft step budget (operator ruling 2026-11-01).** By default it never denies a tool call: writers (120), lookup types (60) and any `BUDGET:` value get, at the stop value, the same one-time note as the 150-step one and a `state/long-runs.jsonl` row (a stop value of 150 or 250 gives one note, not two). The warning line is unchanged. New option `step_budget_deny` (default off) restores the old deny past the stop and the compaction stop (`step_budget_compaction_stop` is only used with it). Tests: `step-budget` (the deny tests run with `step_budget_deny` on; new soft-default tests), `long-run`.
 - **Long-run listing and an env-dump guard fix.** `scripts/long-runs.mjs [--since 24h|90m|2d|<ISO>]` lists the subagent runs that crossed the step threshold in the last 24 hours for the daily scout: it reads `state/long-runs.jsonl`, keeps the highest crossing per agent and enriches each run from its transcript when readable (model, tokens, compactions, whether it finished); a missing file means none. A long run is a signal to evaluate, not a failure. Tests: `long-runs`. The env-dump guard lets a plain PowerShell assignment pass (`$env:NAME=[Environment]::GetEnvironmentVariable('X','User')`, `$x=$env:KEY`: it stores the value and prints nothing), while `($x=...)`, `$x=... | Write-Host` and an assignment that is not the whole first word still go through the checks. Tests: `env-dump-guard`.
-- **Reviewer limits tightened and the SDK reviewer made project-aware (operator rulings 2026-11-01).** (1) Soft spend note **$0.20** (was $1), now also a `long-runs.jsonl` row the scout lists; hard backstop `api_review_hard_usd`**$0.50** (was $5; 0 still disables it). Measured normal reviews cost $0.005-0.10, so 20 cents flags and 50 cents means a runaway. (2) SDK engine: `settingSources: ['project']` plus ONLY this plugin from the running copy's path; `skills: []`, `mcpServers: {}` and `strictMcpConfig` (no user settings, no other plugin even if the project enables it, no skills, no MCP, project `.mcp.json` included); our tool lists still win over a project's allow rules; the run aborts when the init message shows another plugin or an MCP server. (3) Reviewer-session marker `AC_REVIEWER_SESSION=1` in the SDK child env: safety guards stay on, lead and orchestration hooks exit silently (`REVIEWER_OFF_HOOKS`), poll-guard skips its doctrine and worker-wait advisory only; reviewers skip the knowledge check. (4) Fetch engine inlines the project CLAUDE.md (root and `.claude/`) into the system prompt under a 20,000-character cap; it runs no hooks, so its guard coverage is the tool allow-list only. (5) Review-round fixes: the spend backstop is the runner's own check and is no longer passed to the SDK as `maxBudgetUsd` (the SDK enforced it after the final reply too and discarded a paid-for review that crossed the cap); the API host is pinned to `https://api.anthropic.com` through the SDK `settings` option, so a project `.claude/settings.json` `env` block cannot send the review key elsewhere; the init check accepts only the two named built-in plugins from `@builtin` and this plugin from `@inline`; the README carries the hook classification table and says the operator's user-level command guard and secret protection are not loaded in the reviewer.
+- **Reviewer limits tightened and the SDK reviewer made project-aware (operator rulings 2026-11-01).** (1) Soft spend note **\$0.20** (was $1), now also a `long-runs.jsonl` row the scout lists; hard backstop **\$0.50** in `api_review_hard_usd` (was $5; 0 still disables it). Measured normal reviews cost $0.005-0.10, so 20 cents flags and 50 cents means a runaway. (2) SDK engine: `settingSources: ['project']` plus ONLY this plugin from the running copy's path; `skills: []`, `mcpServers: {}` and `strictMcpConfig` (no user settings, no other plugin even if the project enables it, no skills, no MCP, project `.mcp.json` included); our tool lists still win over a project's allow rules; the run aborts when the init message shows another plugin or an MCP server. (3) Reviewer-session marker `AC_REVIEWER_SESSION=1` in the SDK child env: safety guards stay on, lead and orchestration hooks exit silently (`REVIEWER_OFF_HOOKS`), poll-guard skips its doctrine and worker-wait advisory only; reviewers skip the knowledge check. (4) Fetch engine inlines the project CLAUDE.md (root and `.claude/`) into the system prompt under a 20,000-character cap; it runs no hooks, so its guard coverage is the tool allow-list only. (5) Review-round fixes: the spend backstop is the runner's own check and is no longer passed to the SDK as `maxBudgetUsd` (the SDK enforced it after the final reply too and discarded a paid-for review that crossed the cap); the API host is pinned to `https://api.anthropic.com` through the SDK `settings` option, so a project `.claude/settings.json` `env` block cannot send the review key elsewhere; the init check accepts only the two named built-in plugins from `@builtin` and this plugin from `@inline`; the README carries the hook classification table and says the operator's user-level command guard and secret protection are not loaded in the reviewer.
 - **Reviewer limits: affected tests only, soft limits, routed effort (operator rulings 2026-11-01).** (1) **Affected tests only.** A reviewer (plan or API) runs the tests affected by the diff, never the full suite or ci-local; the writer and CI run those. One shared instruction, `REVIEW_INSTRUCTION` in `hooks/lib/self-review.mjs`, is quoted in the self-review clause (so in the regenerated rung bodies), the API runner's prompt (`scripts/api-review.mjs` imports it) and, in other words, the SDK reviewer's system prompt: the test files that cover the changed files, through the repository's affected-test selector if it has one (its scripts, package.json or ci-local), otherwise mapped from the diff. This repo has no selector (ci-local runs whole suites only), so a reviewer here maps from the diff. (2) **Soft limits, not hard stops (both engines).** No wall-clock deadline: at 8 minutes the review appends one row to `state/long-runs.jsonl` (the long-run schema, `agentType` `api-review`), keeps a note and goes on. Only a hung review is stopped: no new message or tool result for 10 minutes (the fetch request timeout is the same 10 minutes; the earlier hung-SDK abort handling is kept, so a stalled SDK still ends). Spend: a note at $1 (stderr, the review-path label, the ledger entry's `notes`) and one backstop, option `api_review_hard_usd` (default 5; 0 disables; `--max-usd` overrides it for a review; replaces `api_sdk_review_max_usd`): on `fetch` the turn after 80% of it is the final no-tools one, on `sdk` the run is aborted (exit 4) unless the reply already ends the turn. The custom shell-timeout ceiling (`BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS`) and its prompt text are gone: commands use Claude Code's own tool defaults. (3) **Routed effort applies on both engines.** `--effort` from the routing table's reviewer rung (already passed by the self-review clause with `--model`) becomes `output_config.effort` on every Messages API request (`fetch`; field per the effort docs, all current models) and the SDK `effort` option (`sdk`; the binary's `--effort`), unless the model's tier has `effortSupport: false`. Tests: `api-credits` and `api-sdk-run` (slow row, hung, soft note and ledger notes, backstop and 0, effort on every request and in the SDK options, shared instruction). Reverse: restore the deadline and cap constants from the previous commit of this branch.
 - Setup and the `status`/`summary`/`probe` commands: README "API credits". Turn auto-reload off in the Console. Reverse: leave `AC_API_KEY` unset (everything stays on the plan), or revert the step-2 clause in `hooks/lib/self-review.mjs` and run `routing-table.mjs --sync-agent-descriptions`.
 - **Hermetic resource-gate tests.** Ten `resource-gate` cases failed only when the suite ran inside the ci-local resource-queue wrapper: the wrapper puts the re-entry token `AC_RESOURCE_LEASE` in the environment, `gateDisabledByEnv` reads it as "already inside a queued run" and switches the gate off, and the test helper passed `process.env` through to every hook child. `childEnv` in `tests/helpers.mjs` now strips `AC_RESOURCE_LEASE`, `AC_RESOURCE_RULES` and `RESOURCE_QUEUE` (tests that mean one pass it in `env`), and the two real-bash cases use `queueFreeEnv()`. The cases pass standalone, with the token set and under ci-local.
@@ -859,7 +859,7 @@ Five parts: the env-dump guard judges inline code, the 10-16 routing verdicts re
   - **Scout detectors.** `session_churn` skips a review spawned by a subagent (the self-review protocol is a design, not churn); `haiku_fit_leak` skips grid rows (a declared weight is not a route the lead left); `project_agent_drift` reports once per repository and appends the count of drifted worktree copies.
 - **Scout hand-off.** After each scout run `detect.mjs` computes a zero-token delta against the previous one (new, cleared, changed, repeating) and writes `scout-delta.json` / `scout-delta.md` with a per-signal streak of distinct UTC days (the first run replays `scout-history.jsonl`). An acknowledgement ledger (`scout-acks.json`, CLI `scripts/scout-ack.mjs`: `show | list | add | remove`; a note is required, default expiry 14 days) hides a signal until it changes materially (grows by at least 2 and half the acked count, or under 60% word overlap with every entry the ack saw) or the ack expires. Sessions whose cwd matches `scout_triage_cwds` (path prefixes, comma or semicolon separated; default empty) get a two-line SessionStart summary of the top three unacknowledged signals with days repeating; everything else is unchanged. New options `scout_triage_cwds` and `scout_repeat_days` (default 3); `/ac scout delta` in the calibration-scout skill.
 - **Resource-queue probe nits (0.31.26 review).** A reused pid is kept out of the process tree by start-time evidence (a child that started before its parent is a stale ppid; an orphan is adopted only if it started no earlier than its dead parent and no later than the first sample that found it dead; a missing start time keeps today's adoption; Linux now reads start times from `/proc`). Busy-child command lines match the name as a whole token or path part (`javascript` no longer matches `java`, `fix/vitest-flake` no longer matches `vitest`). The exclusive check honours `CI_BUDGET_RESOURCES`: with `app-e2e=2` a holder at the max-hold limit is cleared plainly instead of flagged.
-- **Idle and max-hold flag a live holder instead of releasing it.** While a lease holder is alive, neither the idle rule nor max-hold clears it: `status` shows `IDLE?` (quiet longer than `idleMs`) or `OVER TIME` (past its hold limit) and keeps the lease, and the "Shared resources:" session line appends `IDLE?` / `OVER` after the holder. Dead holders are still reclaimed by the pid-dead rule. The wrapper writes the sampler evidence (process count, shells, CPU, ports, why) as a JSON second line of the `.act` sidecar, so a flag shows what the probe saw; old readers still read line 1.
+- **Idle and max-hold flag a live holder instead of releasing it.** While a lease holder is alive, neither the idle rule nor max-hold clears it: `status` shows `IDLE?` (quiet longer than `idleMs`) or `OVER TIME` (past its hold limit) and keeps the lease, and the "Shared resources:" session line appends `" IDLE?"` / `" OVER"` after the holder. Dead holders are still reclaimed by the pid-dead rule. The wrapper writes the sampler evidence (process count, shells, CPU, ports, why) as a JSON second line of the `.act` sidecar, so a flag shows what the probe saw; old readers still read line 1.
 - **`ac-sonnet-high` carries the generated self-review block.** The generator writes the protocol block into every rung that is the default route for a `selfReview` type, and the 10-16 verdicts route `bounded-feature` and `integration` to sonnet/high. The spawn guard appends the text only to a rung whose file lacks the block, so there is no second copy.
 - **Review fix round.** Four fixes from the pre-release review; the version stays 0.31.28.
   - **Reviewer-rung note.** A rung that already carries the self-review block (such as `ac-sonnet-high`) gets a short note from the spawn guard naming the reviewer rung the routing table sets for its pair (and the critical preset), so the block's older rung text does not win; still no second protocol copy.
@@ -1469,7 +1469,7 @@ Four "strange messages from gates", from a scan of every hook message since 2026
 
 ## 0.29.16 — 2026-09-26
 
-- Behaviour change: `cache-ttl.mjs` totals and `audit --only cache-ttl` now exclude experiment projects by default, the benchmark projects plus any project inside the system temp dir (a real repo merely named like `temp-tools` is not excluded). Both outputs say how many projects were excluded; `--include-experiments` counts them.
+- Behaviour change: `cache-ttl.mjs` totals and `audit --only cache-ttl` now exclude experiment projects by default: the benchmark projects plus any project inside the system temp dir (a real repo merely named like `temp-tools` is not excluded). Both outputs say how many projects were excluded; `--include-experiments` counts them.
 - `cache-ttl.mjs` has a per-rung table: each rung's 5-60 min gaps split by what connected them (message, tool result, meta i.e. harness-injected, other), with resume-after-idle rewrite counts and sample sizes.
   - Each gap kind shows its contribution to the 1h net saving and its share of it. A no-saving baseline (the 2x write premium with no gap credited) is shown; the contributions sum to the overall saving minus the baseline.
   - Only the rung's overall line gets a verdict (PAYS / COSTS / NEUTRAL / TOO LITTLE DATA); a rung below 10 files, 500 requests or 30 gaps of 5-60 min reads TOO LITTLE DATA.
@@ -1909,7 +1909,7 @@ types now route to opus, and the premium-warrant machinery had not caught up.
   the same resolved routing that answers "what should this run on" (a
   declared `TYPE` with its trial override, or the plain grid for an
   explicit `WEIGHT`) also names it. Fable is excluded from this exception on
-  purpose, nothing routes to fable, so no route can ever justify it; it
+  purpose: nothing routes to fable, so no route can ever justify it; it
   stays a warranted exception on every spawn regardless of `TYPE`/`WEIGHT`.
 - **A `WARRANT:` line's own stated weight no longer overrides a declared
   `TYPE`'s preset or its routing-trial override.** `WARRANT: weight 4 —
@@ -1928,7 +1928,7 @@ types now route to opus, and the premium-warrant machinery had not caught up.
 - **A premium spawn with neither `TYPE` nor `WEIGHT` declared now WARNS
   instead of BLOCKING when its `WARRANT:` line is missing.** The guard has
   no routing information to confirm the tier either way in that shape, so a
-  missing warrant is now a `systemMessage`, not a denial, the base
+  missing warrant is now a `systemMessage`, not a denial: the base
   tier-table classification (the same default the guard already used for
   every undeclared spawn) still applies, but a false block here would stop
   legitimate work the guard cannot actually judge. Fable, and any spawn
@@ -1989,7 +1989,7 @@ benchmark summary and the routing table's data.
   `summary.md`, sitting next to `med_cache_read_tok` and `med_turns`. Any cell
   whose median hit rate falls under 0.85 is marked `cache_anomaly: true`, gets
   a `⚠` marker in the table, and is called out in a `CACHE ANOMALY: check
-  harness` block above the table, a low hit rate usually means the harness
+  harness` block above the table: a low hit rate usually means the harness
   broke prompt-cache sharing for that run, not that the model or task
   genuinely re-read more context. New `tests/bench-cache-hit-rate.test.mjs`.
 - **`docs/BENCHMARK.md`: new "Caching" section.** Documents the cross-process
@@ -2011,7 +2011,7 @@ benchmark summary and the routing table's data.
   writes cost roughly 20x reads, the same direction and a similar order of
   magnitude as the API list-price ratio (~12.5x). Conclusion recorded:
   **cache MISSES (re-writes) are the expensive event, not reads.** The Opus
-  5.5-vs-Sonnet-5 per-read ratio stays UNMEASURED, the Opus arm of the
+  5.5-vs-Sonnet-5 per-read ratio stays UNMEASURED: the Opus arm of the
   experiment hit the cross-process caching anomaly above before a clean
   reading could be taken. `planUsageMultipliers` keeps Opus 5.5 = 1.5x Sonnet
   5 (in-app tooltip, undocumented, unchanged) with a new note that this is an
@@ -2044,7 +2044,7 @@ benchmark summary and the routing table's data.
   - A new **operator routing note**: "architecture and deep technical work
     stay on Opus; Sonnet gets confused on some of the operator's
     technical/architecture work (operator-observed 2026-09-23); do not route
-    architecture off Opus on benchmark evidence alone", is attached to
+    architecture off Opus on benchmark evidence alone" is attached to
     `novel-design`, `large-refactor`, and `integration`.
   - `docs/ROUTING.md` regenerated from the updated config.
   - `tests/routing-trial.test.mjs` and `tests/verify-vs-operate.test.mjs`
@@ -2079,7 +2079,7 @@ where a hidden console was never visible.
   `read_share_cost` sit next to `pass_rate` and `cost_per_correct`.
   `summary.json` gains the same two new fields on every row. Reasoning:
   across this machine's real sessions, cache reads are the largest cost
-  bucket, reads = context size x number of requests, so turn count and
+  bucket: reads = context size x number of requests, so turn count and
   context size drive cost more than output tokens do.
 - **`config/model-tiers.json`: new `costDrivers` block.** States the reads-
   dominate finding, the two actual cost levers (turn count, context size),
@@ -2128,7 +2128,7 @@ where a hidden console was never visible.
 Fixes a HIGH finding from adversarial review of 0.25.0's benchmark port: the
 live path (`node scripts/benchmark.mjs` without `--dry-run`) could not make
 a real model call for an operator authenticated the normal way (OAuth via
-`claude /login`), and nothing told you why, every run silently reported a
+`claude /login`), and nothing told you why: every run silently reported a
 0%-pass, $0-cost "completed" batch instead of an auth error. Patch bump,
 bugfix, no new capability beyond the opt-in flag below.
 
@@ -2137,7 +2137,7 @@ bugfix, no new capability beyond the opt-in flag below.
 - **`bench/runner.mjs` no longer redirects `HOME`/`USERPROFILE` by
   default.** The previous unconditional redirect (added in 0.25.0 for
   transcript-isolation reasons) stripped OAuth credentials, which live
-  under `HOME` (`~/.claude/.credentials.json`), every live run failed
+  under `HOME` (`~/.claude/.credentials.json`), so every live run failed
   authentication before reaching the model. The default now matches the
   proven pre-port harness (`bench/effort-grid`, 300+ live runs): a
   sandboxed working directory per run, `--setting-sources ""`, and the
@@ -2169,7 +2169,7 @@ bugfix, no new capability beyond the opt-in flag below.
 - **`--dry-run --resume` now honors the resume marker.** Previously the
   `--dry-run` branch exited before `--resume`'s cell-filtering logic ran at
   all, so it always showed the full original grid, including cells already
-  marked complete, misleading as a "what's left" preview mid-batch.
+  marked complete, which is misleading as a "what's left" preview mid-batch.
   Resume filtering now happens before the dry-run branch, and a dry run
   with `--resume` prints the same `Resuming: N/M cell(s) remaining (...)`
   line the real run does, then plans only the remaining cells.
@@ -2202,10 +2202,10 @@ behavior changed).
   three real fixes made along the way, not just a copy:
   - **Sandbox isolation.** Every run now gets a throwaway HOME/USERPROFILE
     (`bench/runner.mjs`'s `makeFakeHome()`), not just a throwaway working
-    directory, the benchmarked process can never write a session
+    directory, so the benchmarked process can never write a session
     transcript, or read anything `--setting-sources ""` doesn't already
     skip, under the operator's real `~/.claude`.
-  - **`windowsHide: true` on every spawn** (`claude`, `git`, `node --test`),
+  - **`windowsHide: true` on every spawn** (`claude`, `git`, `node --test`):
     the original harness's own skill draft had flagged this as something to
     verify before a large batch, not something already done.
   - **`runNodeTest()` no longer leaks `NODE_TEST_*` env vars into the
@@ -2224,7 +2224,7 @@ behavior changed).
 - **`scripts/benchmark.mjs`**: the operator-facing entry point. Task-family
   expansion (`--tasks easy|hard|real|all`, or literal ids), a global
   `--max-budget-usd` ceiling (tighter of it and each task's own), `--dry-run`
-  (prints the full plan (cell x task x rep counts and exact args) with
+  (prints the full plan, cell x task x rep counts and exact args, with
   ZERO model calls), and `--batch-by cell`/`--resume` so a driving agent can
   check plan usage between batches instead of one process running an
   unattended multi-hour grid.
@@ -2243,10 +2243,10 @@ behavior changed).
   introductory" (per the operator's own measurement). `bench/runner.mjs`'s
   `rebuildSummary()` now reports a `plan_usage_index` per cell/task
   alongside the existing token-cost `relative_cost_index`, and marks
-  `claim_honest_rate` `claim_honest_experimental: true`, it is a word-bag
+  `claim_honest_rate` `claim_honest_experimental: true`: it is a word-bag
   heuristic, not a verified signal (see `docs/BENCHMARK.md`).
 - **`docs/BENCHMARK.md`**: consolidated lessons from the original harness's
-  `PROCESS-NOTES.md` (kept in full at `bench/PROCESS-NOTES.md`), ceiling
+  `PROCESS-NOTES.md` (kept in full at `bench/PROCESS-NOTES.md`): ceiling
   effects, the re-score-vs-re-run fairness rule, known CLI flag gaps, the
   Windows spawn fix, sandbox isolation, and `claim_honest`'s experimental
   status.
@@ -2255,7 +2255,7 @@ behavior changed).
   lines. Registered in the README skill table and `/ac benchmark`
   (`shims/ac/SKILL.md`).
 - **`scripts/detect.mjs`**: the daily scout now SUGGESTS (never runs) the
-  model-benchmark skill, a new `model_benchmark_suggested` signal fires
+  model-benchmark skill: a new `model_benchmark_suggested` signal fires
   alongside a genuinely new model alias in the routing table's lineup (new
   `new_model_in_lineup` check), an alias-resolution-floor or harness-version
   drift signal, or a routing trial past its `reviewBy`.
@@ -2276,9 +2276,9 @@ Enforcement gap fix: the 0.24.2 routing trial (`taskTypes.*.override`) was
 only ever consulted by `scripts/recommend.mjs`. `scripts/evaluate.mjs` and
 `hooks/spawn-guard.mjs`'s fit check both computed their own "expected"
 (model, effort) straight from the plain grid, so a spawn that correctly
-FOLLOWED a trial, e.g. `debug-root-cause` on `opus/low` (was judged
+FOLLOWED a trial (e.g. `debug-root-cause` on `opus/low`) was judged
 over/under-provisioned against a grid answer the trial had already
-superseded (patch bump) closes an enforcement gap, no config schema
+superseded (patch bump: closes an enforcement gap, no config schema
 change).
 
 ### Changed
@@ -2289,7 +2289,7 @@ change).
   `scripts/evaluate.mjs`, and `hooks/spawn-guard.mjs`'s fit check now all go
   through it instead of three independent computations.
 - **`hooks/spawn-guard.mjs` now understands `TYPE: <task-type>` in a spawn
-  brief**, alongside the existing `WEIGHT:`/`KIND:`/`CONSEQUENCE:` lines, a
+  brief**, alongside the existing `WEIGHT:`/`KIND:`/`CONSEQUENCE:` lines: a
   brief that names only a type gets that type's own weight/kind/consequence
   preset (and its trial override, if any) filled in, the same way
   `recommend.mjs --type` already worked. An explicit `WEIGHT:`/`KIND:`/
@@ -2300,7 +2300,7 @@ change).
   `fit_trial`.** `declared_type` is the brief's `TYPE:` line, if any;
   `fit_trial` is true when the fit verdict was judged against a trial
   override rather than the plain grid.
-- Tests: `tests/trial-fit-resolver.test.mjs`, every overridden task type is
+- Tests: `tests/trial-fit-resolver.test.mjs`: every overridden task type is
   judged `fit` through both `evaluate.mjs` and `spawn-guard.mjs` when the
   spawn follows the trial, `debug-root-cause`'s plain-grid answer
   (`sonnet/xhigh`) is now correctly judged `under` against the trial's
@@ -2337,13 +2337,13 @@ grid and `--weight`-only callers are unchanged).
     a silent kind change, per the operator's explicit no-medium directive.
   - Unmeasured types (`integration`, `large-refactor`, `novel-design`,
     `critical-change`, `long-autonomous-run`, `code-review`) carry no
-    override and keep their pre-trial grid routing unchanged, the
+    override and keep their pre-trial grid routing unchanged. The
     `critical` consequence floor (opus/xhigh) still applies regardless.
   - Each override records `reason`, `evidence` (benchmark source + date),
     `trialSince: 2026-09-23` and `reviewBy: 2026-09-30`.
 - **`scripts/recommend.mjs`: applies a type's `override` when the type is
   resolved as-is** (no explicit `--weight`/`--kind`/`--consequence`
-  overriding the preset, those deliberately deviate from the type and fall
+  overriding the preset: those deliberately deviate from the type and fall
   back to the plain grid). Output gains a `trial` block (trialSince,
   reviewBy, evidence, overridesKindDelta, the plain grid's `gridResolution`
   for comparison) and a `ROUTING TRIAL` rationale prefix; the human-readable
@@ -2354,7 +2354,7 @@ grid and `--weight`-only callers are unchanged).
   marks an overridden type's resolution `(trial override)`; a new "Routing
   trial" subsection lists each override against what the plain grid would
   say, with evidence, `trialSince` and `reviewBy`.
-- **`scripts/detect.mjs`**: new `routing_trial_review_due` signal, once a
+- **`scripts/detect.mjs`**: new `routing_trial_review_due` signal: once a
   type's `override.reviewBy` has passed (inclusive), the scout raises
   "`<type>` routing trial due for review: compare spawn telemetry outcomes
   and escalation rates since `<trialSince>`" every run, same daily-until-
@@ -2366,7 +2366,7 @@ grid and `--weight`-only callers are unchanged).
 ### Unchanged
 
 - The weight→model/effort grid (`routing`, `taskKinds`, `consequence`) and
-  the effort ladder are untouched, a caller passing only `--weight` (or an
+  the effort ladder are untouched: a caller passing only `--weight` (or an
   explicit `--weight`/`--kind`/`--consequence` alongside `--type`) gets
   exactly the pre-trial routing.
 
@@ -2386,7 +2386,7 @@ bump, advisory-only detection surface, no breaking change).
   and a re-measure date of 2026-10-07. Frontmatter shape/precedence/pricing
   verified live 2026-09-23 against code.claude.com/docs/en/sub-agents,
   code.claude.com/docs/en/prompt-caching, and
-  platform.claude.com/docs/en/build-with-claude/prompt-caching, the
+  platform.claude.com/docs/en/build-with-claude/prompt-caching: the
   `experimental.cacheTtl` field (nested, `5m`/`1h` only, requires Claude
   Code v2.1.248+) matches what the earlier finding described.
 - **`scripts/checks.mjs` (`agent-defs`): cache-TTL advisory.** An opus-tier
@@ -2394,7 +2394,7 @@ bump, advisory-only detection surface, no breaking change).
   (architect/reviewer/lead) with no `cacheTtl` set gets a suggestion to add
   `experimental: { cacheTtl: "1h" }`. A haiku or `ac-*` ladder definition
   already set to `1h` gets a note that it likely costs more, not less.
-  Both are advisory findings (`warn`, never `fail`), new
+  Both are advisory findings (`warn`, never `fail`). New
   `tests/cache-ttl-advisory.test.mjs`.
 - **`tests/model-mismatch.test.mjs`: replaced the toothless
   "near-simultaneous spawns" test.** Its own comment admitted a naive
@@ -2449,7 +2449,7 @@ new detection surface, no breaking change to any existing check's shape).
   `config/model-tiers.json`'s `aliasResolution.minClaudeCodeVersion` is
   flagged, reading the build from the CALLING session's own transcript
   (`sessionBuildVersion()`, new in `hooks/lib/context.mjs`) rather than
-  shelling out to `claude --version`, a session's build can differ from
+  shelling out to `claude --version`: a session's build can differ from
   what's on PATH (the desktop app bundles its own), and a session keeps
   the build it started with. Falls back to silence when unreadable, never
   a guess.
@@ -2459,7 +2459,7 @@ new detection surface, no breaking change to any existing check's shape).
   should resolve to. Correlates `spawns.jsonl` telemetry to subagent
   transcripts by nearest timestamp within a session (no field links the
   two directly), matched by closest-pair-first rather than
-  per-row-in-order, the latter produced a measured false positive on real
+  per-row-in-order: the latter produced a measured false positive on real
   data under near-simultaneous spawns. Bounded to a fixed 48h window
   regardless of `--days` (an unbounded transcript walk over every project
   measured over two minutes).
@@ -2470,7 +2470,7 @@ new detection surface, no breaking change to any existing check's shape).
 - `docs/proposed/global-doctrine-reweight.patch`: extended with a new
   "The SPAWNING RULE" subsection in the `team-orchestration` SKILL.md hunk
   and a second pointer sentence in the CLAUDE.md hunk (still a pointer,
-  not a restatement. CLAUDE.md stays slim). Verified applying cleanly
+  not a restatement: CLAUDE.md stays slim). Verified applying cleanly
   against fresh copies of both real target files.
 - README: new "Spawning rule" section; Features table row.
 - 17 new tests (`tests/spawning-rule.test.mjs`,
@@ -2518,7 +2518,7 @@ Re-weighted `config/model-tiers.json` against the current Anthropic lineup
   fix).
 - `spawns.jsonl` gains `effective_effort`: the agent definition's own
   effort when stated, else `"inherited(<parent session's effort, or
-  'unknown'>)"`, a subagent with no `effort` frontmatter inherits the
+  'unknown'>)"`: a subagent with no `effort` frontmatter inherits the
   orchestrating session's effort (per Claude Code's sub-agents docs), not
   any model default. `spawn-audit` gains a rung-drift finding for spawns
   that matched the recommended model but ran at a lower effort than the

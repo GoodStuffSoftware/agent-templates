@@ -56,8 +56,8 @@ ${AGENT_COMPANION_STATE_DIR}                      # override, mostly for tests
 ```
 
 **A plugin uninstall deletes `~/.claude/plugins/data/agent-companion-<marketplace>/`
-only.** Nothing under `~/.claude/agent-companion/` is touched by an uninstall,
-that is the whole point of this location. Two uninstalls in the same week
+only.** Nothing under `~/.claude/agent-companion/` is touched by an uninstall.
+That is the whole point of this location. Two uninstalls in the same week
 (2026-09-12 and 2026-09-18) destroyed telemetry history under the old
 location before this change; this directory exists so that cannot happen
 again.
@@ -65,7 +65,7 @@ again.
 **To reset all history:** delete `~/.claude/agent-companion/` entirely. The
 plugin recreates it (empty) on next use.
 
-**Still in the plugin data directory** (disposable, regenerable caches,
+**Still in the plugin data directory** (disposable, regenerable caches:
 these do NOT need to survive an uninstall): `memory-index.json`,
 `memory-index-repo-*.json`, `memory-merge-status-*.json`,
 `refactor-prompt.md`, `transcript-harvest/`. See the README "State" table for
@@ -75,7 +75,7 @@ the full list.
 
 Before 0.17.0, durable state lived in the plugin data directory, split across
 however many `agent-companion*` sibling directories a machine had accumulated
-(one per marketplace, plus `-inline` for a dev load), see the "THREE
+(one per marketplace, plus `-inline` for a dev load). See the "THREE
 resolvers" problem this version fixes. `hooks/lib/state-sync.mjs`
 (`syncLegacy()`) imports that history into the new location:
 
@@ -108,15 +108,15 @@ resolvers" problem this version fixes. `hooks/lib/state-sync.mjs`
   destination doesn't already have one; `upload-state.json`'s offsets are set
   to the post-merge line counts, so already-imported history is never
   re-sent by an opt-in upload. `premium-window.json` and
-  `delegation-streak.json` are never imported, short-lived rolling state
+  `delegation-streak.json` are never imported: short-lived rolling state
   that is fine to start fresh.
 - **Fails open everywhere.** Any exception returns `{skipped: 'error:
   <message>'}`. A SessionStart hook must never block or throw because history
   recovery had a bad day.
 
 Not built (out of scope for this change, tracked as a possible follow-up):
-**backfilling days lost before this version shipped** from transcripts,
-the coverage check (below) can tell you a day was silent, but it cannot
+**backfilling days lost before this version shipped** from transcripts.
+The coverage check (below) can tell you a day was silent, but it cannot
 recreate a spawn row that was never written anywhere.
 
 ## Fixtures
@@ -124,7 +124,7 @@ recreate a spawn row that was never written anywhere.
 A session whose `session_id` matches `/^(canary|verify-|test-|fixture-)/i` is
 never treated as real activity:
 
-- **`canary...`** rows are dropped entirely, a guard-canary probe (see
+- **`canary...`** rows are dropped entirely: a guard-canary probe (see
   `checks.mjs`'s `guard-canary` check) must not inflate the very metric it is
   checked against. Unchanged from before this version.
 - **`verify-...`, `test-...`, `fixture-...`** rows are recorded, but into
@@ -146,19 +146,19 @@ Every emitted record carries `v`, the schema version that wrote it.
 - **Breaking changes** (removing a field, changing a type, changing the
   meaning of an existing field) increment `v`.
 - Consumers MUST skip records whose major version they do not understand
-  rather than guessing. Misreading a record is worse than ignoring it, a
+  rather than guessing. Misreading a record is worse than ignoring it: a
   wrong number on a dashboard is acted on, a missing one is investigated.
 
 Current version: **2**. Records written before versioning was introduced have
 no `v` field; treat a missing `v` as version 0 and read it as version 1 with
 fields possibly absent. **v1's `effort` field held the CALLER's effort**
-(ambiguous, see below); v2 replaces it with `caller_effort` /
+(ambiguous: see below); v2 replaces it with `caller_effort` /
 `spawn_effort` / `spawn_effort_source`, which say explicitly whose effort is
 whose.
 
 ## Files
 
-### `spawns.jsonl`, one record per subagent spawn, written before it starts
+### `spawns.jsonl`: one record per subagent spawn, written before it starts
 
 | field | type | meaning |
 |---|---|---|
@@ -191,7 +191,7 @@ whose.
 | `caller_effort` | string \| null | the CALLER's effort, what v1's `effort` field held |
 | `spawn_effort` | string \| null | the SPAWNED agent's own effort: the agent definition's frontmatter effort if it has one; null if the resolved model takes no effort parameter (a legacy id such as Haiku 4.5; every current tier takes one); otherwise the caller's effort (built-in types run at the caller's effort) |
 | `spawn_effort_source` | `definition` \| `guard-fill` \| `inherited` \| `none` | which rule produced `spawn_effort`. `guard-fill` (`project_effort_fill`): a project agent named a model but no effort, or a built-in type (0.31.43) was spawned with no effort, and the guard set the spawn's `effort` from the routing table or the model's default; `silent_fixes` then holds `effort_filled:<effort>` and `effort_definition` is null |
-| `effective_effort` | string \| null | what will ACTUALLY run: the agent definition's own effort when it names one (same value as `spawn_effort` in that case); otherwise `"inherited(<parent session's effort, or 'unknown'>)"`. CORRECTED 2026-09-23: an earlier version of this field recorded a model API default (`"unset(model-default:<level>)"`) for the no-effort case, per Claude Code's sub-agents docs (code.claude.com/docs/en/sub-agents), a definition with no `effort` frontmatter actually **inherits the orchestrating session's current effort**, not any model default, so that was wrong. `null` when the resolved model takes no effort parameter at all (haiku). Exists so a later join against a transcript's `output_tokens` can compute tokens-per-effort per model, transcripts do not record effort themselves. |
+| `effective_effort` | string \| null | what will ACTUALLY run: the agent definition's own effort when it names one (same value as `spawn_effort` in that case); otherwise `"inherited(<parent session's effort, or 'unknown'>)"`. CORRECTED 2026-09-23: an earlier version of this field recorded a model API default (`"unset(model-default:<level>)"`) for the no-effort case: per Claude Code's sub-agents docs (code.claude.com/docs/en/sub-agents), a definition with no `effort` frontmatter actually **inherits the orchestrating session's current effort**, not any model default, so that was wrong. `null` when the resolved model takes no effort parameter at all (haiku). Exists so a later join against a transcript's `output_tokens` can compute tokens-per-effort per model: transcripts do not record effort themselves. |
 | `effort_definition` | string \| null | the effort named in the agent definition, if any |
 | `declared_weight` | 1-5 or null | task weight declared in the brief (`WEIGHT:` or `WARRANT: weight N`). Every brief declaration (`TYPE:`, `WEIGHT:`, `WARRANT:`, `KIND:`, `CONSEQUENCE:`, `WRITER:`) is read only from a line of its own, which may be list-marked (`-`, `*`) and/or markdown-bold (`**TYPE:** x`); the same words mid-sentence are prose, not declarations, and so is any line inside fenced code, indented code (4+ columns) or a `>` blockquote. The first line declaring each label wins, whether or not its value is valid (`WEIGHT: 9` declares no weight, and a later `WEIGHT:` line does not replace it) |
 | `declared_kind` | string or null | task kind declared in the brief (`KIND:`) |
@@ -247,10 +247,10 @@ whose.
 | `gate1_exempt` | boolean | applicable, but excused: the resolved `model` (post-autofill) classifies as the plugin's own cheapest known tier (haiku) per `config/model-tiers.json` |
 | `gate1_action` | `none` \| `fix` \| `block` | what THIS spawn actually got, after mode and exemption: `fix` when `run_in_background: true` was set through updatedInput (0.31.36; `silent_fixes` has `background_set`); `none` when not applicable, exempt, mode is `off`, a `FOREGROUND:` justification, an explicit `run_in_background: false` or a teammate spawn; `block` when denied |
 | `gate2_fired` | boolean | `name` and `isolation` were both set. Telemetry only since 0.31.7: the lead-facing notice ("an ordinary subagent, not a teammate") was wrong on desktop and is gone |
-| `gate3_fired` | boolean | neither `name` nor `isolation` was set (after namegate's own autofill, if any (see `gate4_action`)) this spawn shares the lead's own working tree and has no address to re-brief it later |
-| `gate4_applicable` | boolean | main-session caller, `run_in_background` explicitly `true` (or just set by the foreground fix, 0.31.36), no `name`, and `namegate` is on, the population namegate (track "namegate", operator decision 2026-09-25) considers |
+| `gate3_fired` | boolean | neither `name` nor `isolation` was set (after namegate's own autofill, if any: see `gate4_action`): this spawn shares the lead's own working tree and has no address to re-brief it later |
+| `gate4_applicable` | boolean | main-session caller, `run_in_background` explicitly `true` (or just set by the foreground fix, 0.31.36), no `name`, and `namegate` is on: the population namegate (track "namegate", operator decision 2026-09-25) considers |
 | `gate4_action` | `none` \| `hint` \| `autofill` | what THIS spawn actually got: `none` when not applicable; `hint` when applicable but `namegate_autofill` is off; `autofill` when the guard set `name` via `updatedInput` |
-| `name_autofilled` | boolean | `gate4_action === 'autofill'`, namegate set the spawn's name via `updatedInput` |
+| `name_autofilled` | boolean | `gate4_action === 'autofill'`: namegate set the spawn's name via `updatedInput` |
 | `name_effective` | string \| null | what the spawn actually ran under: `name` as declared, or namegate's autofilled name when `name_autofilled` is true |
 
 **`model: "(inherited)"` is the field that matters most.** It means no model
@@ -260,9 +260,9 @@ report that groups only by resolved model name.
 
 Canary probes (session ids beginning `canary`) are deliberately **not**
 recorded. Fixture/verification sessions (`verify-`, `test-`, `fixture-`) are
-recorded, but into `telemetry/fixtures.jsonl` instead, see Fixtures above.
+recorded, but into `telemetry/fixtures.jsonl` instead. See Fixtures above.
 
-### `review-verdicts.jsonl`, one record per reviewer result with a verdict
+### `review-verdicts.jsonl`: one record per reviewer result with a verdict
 
 Written by `hooks/review-verdict.mjs` when a spawn whose brief declares
 `ROLE: reviewer` or `TYPE: code-review` returns a result with a `VERDICT:`
@@ -310,7 +310,7 @@ rows only).
 | `source` | `post-tool-use` \| `subagent-stop` | which path recorded it: foreground result or background SubagentStop (0.31.14; absent on rows written by 0.31.13, which are all `post-tool-use`) |
 | `agent_id` | string \| null | the background reviewer's agent id; null on the foreground path (0.31.14; absent on older rows) |
 
-### `review-outcomes.jsonl`, a defect found after a PASS (0.31.17)
+### `review-outcomes.jsonl`: a defect found after a PASS (0.31.17)
 
 Written by the same hook, in the same call, with no git and no child process. When a new verdict row is
 `FIX` or `BLOCK` and has a `reviewed_branch`, a bounded tail read of `review-verdicts.jsonl` (across
@@ -331,7 +331,7 @@ The decision register's `readSpawnRows()` reads this file once per evaluation an
 an upper bound, not a verdict-quality judgement: it also fires for a re-review after unrelated edits to
 the branch, and it misses briefs that name no branch.
 
-### `subagent-starts.jsonl`, one record per subagent actually starting
+### `subagent-starts.jsonl`: one record per subagent actually starting
 
 | field | type | meaning |
 |---|---|---|
@@ -348,7 +348,7 @@ the branch, and it misses briefs that name no branch.
 Pairing this against `spawns.jsonl` shows requested-versus-started. A spawn
 with no corresponding start was denied or failed.
 
-### `coordinator-messages.jsonl`, one record per gated coordinator message
+### `coordinator-messages.jsonl`: one record per gated coordinator message
 
 Written by `hooks/coordinator-gate.mjs` (option `coordinator_message_gate`, 0.31.53) when a child session sends to its coordinator. Never the message text.
 
@@ -363,7 +363,7 @@ Written by `hooks/coordinator-gate.mjs` (option `coordinator_message_gate`, 0.31
 | `tag` | string or null | the tag the message opened with, upper case; null when untagged |
 | `target` | string | how the coordinator was addressed: `session-id`, `address` or `name` |
 
-### `denials.jsonl`, one record per guard firing
+### `denials.jsonl`: one record per guard firing
 
 | field | type | meaning |
 |---|---|---|
@@ -387,7 +387,7 @@ this check.
 Canary and fixture/verification sessions are excluded the same way as
 `spawns.jsonl`, see Fixtures above.
 
-### `session-budget.jsonl`, one record per session budget notice
+### `session-budget.jsonl`: one record per session budget notice
 
 Written when the plan units a whole session has used (the lead plus every
 subagent) cross another multiple of `session_budget_units`
@@ -412,7 +412,7 @@ total that skips several multiples at once still writes one.
 | `unpriced_turns` | number | requests on a model with no price at all, counted as zero |
 | `by_account` | array | only with option `claude_accounts` set: `[{ id, units }]`, the session's units by the account active when each message was sent (`id` null = no listed account); the state file then also keeps `acct` (units by account) and `ts` (timestamp of the open request) |
 
-### `subagent-context.jsonl`, one record per subagent context notice
+### `subagent-context.jsonl`: one record per subagent context notice
 
 Written when a subagent's own context passes `subagent_context_notice_tokens`
 (default 110000 since 0.31.54: the worker is told to commit and push its WIP,
@@ -434,7 +434,7 @@ compaction once per compaction).
 | `threshold` | number | the handoff line for this agent type: `subagent_context_notice_tokens` as set, `subagent_context_notice_high_tokens` (default 130000 since 0.31.65) for `ac-sonnet-high` and `ac-sonnet-xhigh`, or `subagent_context_notice_opus_tokens` (default 120000 since 0.31.66) for the `ac-opus-*` rungs |
 | `trigger`, `pre_tokens` | string, number; `compaction` only | the boundary's `compactMetadata.trigger` (`auto` or `manual`) and the context it held before compacting |
 
-### `context-ceiling.jsonl`, one record per context-ceiling nudge
+### `context-ceiling.jsonl`: one record per context-ceiling nudge
 
 Written by `hooks/subagent-context.mjs` each time it tells a sonnet/high-or-above or opus subagent to write a handoff file and return (`subagent_ceiling_tokens`, default 0 = off since 0.31.39, so no rows unless it is set above 0), once per worker (a second row only if `subagent_ceiling_repeat_tokens` is set; default 0 = off). Haiku, sonnet/low and sonnet/medium are never nudged and write no row. Nothing is written while the rollout gate is closed (`rollout.json`, change id `context-ceiling`).
 
@@ -451,7 +451,7 @@ Written by `hooks/subagent-context.mjs` each time it tells a sonnet/high-or-abov
 | `rung_class` | string | `sonnet-high+` or `opus` |
 | `ceiling`, `repeat` | number | the two thresholds as set |
 
-### `handoff-limit.jsonl`, one record per handoff notice, repeat, hard deny and end-of-run request (0.31.60)
+### `handoff-limit.jsonl`: one record per handoff notice, repeat, hard deny and end-of-run request (0.31.60)
 
 Written by `hooks/subagent-context.mjs` (and, for `end-block` and `return`, `hooks/runaway-check.mjs`) for the worker handoff limits (README, "Worker handoff"). Subagents only; never the lead. No rows while `subagent_handoff_limits` is off.
 
@@ -468,13 +468,13 @@ Written by `hooks/subagent-context.mjs` (and, for `end-block` and `return`, `hoo
 | `action` | string | `notice` (first soft notice), `warn` (0.31.65: keep-the-handoff-file-current line, below the handoff line; not counted as a notice), `repeat` (a later one, every +`subagent_context_notice_repeat_tokens`), `deny` (hard limit, with `tool`), `end-block` (the one end-of-run request to write the handoff), `return` (0.31.61: the worker ended with `DONE: partial, handoff at <path>` and the lead was told, once, to spawn a fresh worker; `limit` is `soft`, `tokens` is null when the transcript had no reading) |
 | `tool` | string | only on `deny`: the tool that was denied |
 
-### `long-runs.jsonl` (in `state/`, not `telemetry/`), one record per long-run crossing, plus one summary per ended long run
+### `long-runs.jsonl` (in `state/`, not `telemetry/`): one record per long-run crossing, plus one summary per ended long run
 
 Written by `hooks/lib/long-run.mjs` when a subagent's tool-call count first reaches 150 and each further 100. It is a record, not a cap: nothing is stopped. Fields: `ts` (ISO), `sessionId`, `agentId`, `agentType` (string or null), `steps` (number), `startedAt` (ISO or null, the transcript's first timestamp), `durationMin` (number or null), `description` (first line of the brief, or null), `transcriptPath` (string or null). The lead session is told once per crossing from this log (the `Long run: ...` line, never shown to the worker).
 
 When a worker that passed the first mark ends, one more row is appended with `kind` `summary`: `ts`, `sessionId`, `agentId`, `agentType`, `name` (string or null), `type` (the brief's `TYPE:`, or null), `rung` (number or null), `steps` (number), `minutes` (number or null), `toolCounts` (object, tool name to calls), `failedCommands` (number, Bash results flagged as errors), `briefChars` (number). `scripts/long-runs.mjs` and the scout's informational `long_runs` signal (last 24 hours) read both kinds and show the summary beside the crossing.
 
-### `step-budget.jsonl`, one record per step-budget warning or denied call
+### `step-budget.jsonl`: one record per step-budget warning or denied call
 
 Written by `hooks/subagent-context.mjs` (`hooks/lib/step-budget.mjs`). By default (`step_budget_deny` off) the only row is `kind` `checkpoint`: a brief that carried its own `BUDGET: <n>` line got its one progress-marker note at n steps (once per worker; a brief with no `BUDGET` line gets no row and no note, and a `BUDGET` of 150 is covered by the long-run line instead). With `step_budget_deny` on, the old cap is back and writes `warn` (the subagent was told it has used its warning share of steps, once per worker) and `stop` (each time a call is denied past the stop value, or once the helper has reached `step_budget_compaction_stop` compactions, default 3). Rows with `kind` `soft-stop` come from versions before 0.31.50. The counter itself is `state/step-budget/<agent_id>.cnt` (one byte per call), not telemetry. Options `step_budget`, `step_budget_deny`, `step_budget_warn`, `step_budget_stop`, `step_budget_lookup_warn`, `step_budget_lookup_stop`, `step_budget_compaction_stop`.
 
@@ -490,7 +490,7 @@ Written by `hooks/subagent-context.mjs` (`hooks/lib/step-budget.mjs`). By defaul
 | `kind` | string | `checkpoint` (default), or with `step_budget_deny` on `warn` or `stop`; `soft-stop` on rows from before 0.31.50 |
 | `why` | string; `stop` only | `steps` (the stop value was reached) or `compactions` (the `step_budget_compaction_stop`th compaction) |
 
-### `mcp-failure.jsonl`, failed MCP calls
+### `mcp-failure.jsonl`: failed MCP calls
 
 One row per failed `mcp__` tool call, written by `hooks/mcp-failure.mjs` (PostToolUseFailure, `^mcp__`). The error text is never stored, only its class. Option `mcp_failure_hint`.
 
@@ -502,7 +502,7 @@ One row per failed `mcp__` tool call, written by `hooks/mcp-failure.mjs` (PostTo
 | `class` | string | `connection`, `auth`, `other`, `silent-interrupt`, `silent-hook` or `silent-ignored` |
 | `told` | boolean | whether a notice was given |
 
-### `bash-exit.jsonl`. Bash exit status
+### `bash-exit.jsonl`: Bash exit status
 
 One row per Bash call, written by `hooks/bash-exit.mjs` (record only; nothing is printed or blocked).
 Registered on `PostToolUse` (success: `exit` 0) and `PostToolUseFailure` (the `error` string begins
@@ -522,7 +522,7 @@ PostToolUse payload with an error or a non-zero exit field is also read as a fai
 | `failed` | boolean | `exit` is non-zero, or the failure had no parseable code |
 | `interrupted` | true \| absent | the call was aborted |
 
-### `hook-timing.jsonl`, hook process timing
+### `hook-timing.jsonl`: hook process timing
 
 One row per hook process, appended by the process itself as it exits (the exit listener in
 `hooks/lib/context.mjs`; no extra process, nothing printed, no effect on the hook's decision, output
@@ -557,7 +557,7 @@ Since 0.36.4 most hooks run inside a dispatcher process ([ADR 0013](../../../doc
 
 The dispatcher also writes one row per run with `hook: "dispatch"`. It has the common fields above, with `cpu_ms` and `wall_ms` for the whole process, plus `via`, `group` (which of an event's dispatchers ran), `handlers` (started), `emitters` (printed something), `chars` (printed after merging), `over` (the merged text passed the 10,000-character cap), `spilled` (set only when a merged context went over the cap: the characters saved to a file under `state/dispatch-spill/` and named in a pointer line at the end of the inline text), `spill_failed` (the characters that did not fit and could not be saved, when the file could not be written), `conflict` (handlers that both changed the tool input), `mode` (`threads` or `processes`, from `hook_dispatch_mode`), `exit`, and `deadline`, `skipped` and `forced` when set (`forced`: a handler's worker thread was still alive 150 ms after the reply was printed, stuck in a native call, so the dispatcher ended itself by force with exit code 1; the reply was already out). A handler the dispatcher ended itself (timeout, crash) gets its row from the dispatcher, with `cpu_ms` 0.
 
-### `memory-search.jsonl`, one record per memory search
+### `memory-search.jsonl`: one record per memory search
 
 Appended by `scripts/memory-search.mjs` after each search (not by the spawn-time memory brief, which calls the engine in-process). A write failure is silent and never changes the output or exit code. Read with `node scripts/memory-search.mjs stats [--since 7d]`.
 
@@ -575,7 +575,7 @@ Appended by `scripts/memory-search.mjs` after each search (not by the spawn-time
 | `duration_ms` | number | wall time of the search |
 | `session_id` | string \| absent | `CLAUDE_CODE_SESSION_ID` from the Bash tool environment, when set |
 
-### `code-graph.jsonl`, the opt-in code graph (0.32.0)
+### `code-graph.jsonl`: the opt-in code graph (0.32.0)
 
 Written only while option `code_graph` is on for a repo; nothing is written while it is off. Rows come from `scripts/code-graph.mjs` (status, build, update, query and the background worker) and from the SessionStart and PreToolUse hooks (session-start notes and nudges). A write failure is silent and never changes behaviour. Read with `node scripts/code-graph.mjs stats [--since 7d]`. Every row has `v` (schema version), `ts` (ISO 8601), `action` and `repo` (the graph key: the main checkout's folder name plus a short hash of the worktree or clone root); `session` and `session_id` carry the Claude Code session id when known. Rows of a calibration or fixture session follow the usual rules for telemetry (see Fixtures). Rows are told apart by `action`.
 
@@ -591,7 +591,7 @@ Written only while option `code_graph` is on for a repo; nothing is written whil
 
 `stats` also reads the session transcripts (the lead's `<session>.jsonl` and `<session>/subagents/agent-<id>.jsonl`) for the **follow-up rate**: the share of nudges followed by a code-graph query from the same agent within its next 5 tool calls. The 5 is a starting guess. The per-agent nudge counters and the refresh markers are state files under `state/`, not telemetry.
 
-### `code-index.jsonl`, the code index, lesson recall and the code store (0.36.0)
+### `code-index.jsonl`: the code index, lesson recall and the code store (0.36.0)
 
 The hooks write rows only while their option is on (`code_store`, `code_index`, `lesson_recall`, and `code_index_read_narrow` for the Read rows). `scripts/code-index.mjs` writes a row for every run, whatever the options say. Rows come from the hooks and from the CLI. A write failure is silent and never changes behaviour. The feature ledger reads it (see [CODE-INDEX.md](CODE-INDEX.md)). `code-graph.jsonl` (0.32.0, above) is still written in 0.36.0 for repos in the code-graph trial; its removal is deferred to a later release.
 
@@ -617,7 +617,7 @@ Two further pass reasons are decided when the rewritten command runs, so they ap
 
 `stats [--since 7d]` of `code-index.mjs` prints counts per action, query latency p50 and p95, and the fallback reasons. The ledger turns the same rows into guard rates: fallback, widen, shadow mismatches and the pass-through reasons.
 
-### `bash-tail.jsonl`, the Bash output tail
+### `bash-tail.jsonl`: the Bash output tail
 
 Three kinds of row, told apart by `event`. Read with `node scripts/bash-tail-report.mjs`.
 `wrapped` and `skipped` are written by the PreToolUse hook (`hooks/bash-tail.mjs`);
@@ -644,7 +644,7 @@ ran in a fixture session, whose results are kept out of this file).
 The effect for a review: `sum(bytes) - sum(shown_chars)` is what stayed out of
 context, per wrapped run. Characters, not tokens; convert with a measured ratio.
 
-### `resource-gate.jsonl`, the resource gate
+### `resource-gate.jsonl`: the resource gate
 
 Written by `hooks/bash-tail.mjs` (the gate is its first step) when a heavy Bash command is refused, hinted or rewritten for the machine-wide resource queue (`resource_gate`, default `deny`). Nothing is written for a command that is not heavy. The command text is not stored. Spec: [resource-queue.md](resource-queue.md).
 
@@ -665,7 +665,7 @@ Written by `hooks/bash-tail.mjs` (the gate is its first step) when a heavy Bash 
 
 The queue itself keeps its own log of cleared leases, `clears.jsonl`, in the ledger directory (machine-wide, outside this folder; see resource-queue.md, "The clears log").
 
-### `git-brief.jsonl`, the git brief (trial)
+### `git-brief.jsonl`: the git brief (trial)
 
 One row per hook injection and one per script run (`hooks/git-brief.mjs`, `scripts/git-brief.mjs`). Written through the same `appendLog` as every other stream, so fixture and canary sessions land in `fixtures.jsonl`. With `git_brief` off the hook writes nothing; a script run still logs.
 
@@ -692,7 +692,7 @@ One row per hook injection and one per script run (`hooks/git-brief.mjs`, `scrip
 
 The review: `sum(chars)` over `inject-*` rows is the context added per session and subagent; a drop in Bash `git status` / `git fetch` / `git rev-list` calls per agent (counted from transcripts) with the switch on, against off, is what it bought. `fetched` and `fetch_outcome` over `inject-*` rows show how often the 5-minute window absorbed the fetch and how often a fetch failed or timed out, and `duration_ms` plus `start_ms` the start-up cost. A `landed` run always fetches, so `answer` over `landed` rows with `rechecked_after_NOT` true is the rate of a NOT that survived a fresh fetch; with `fetch_outcome` not `ok` the line carries a staleness note.
 
-### `read-dedupe.jsonl`, the Read dedupe
+### `read-dedupe.jsonl`: the Read dedupe
 
 Written by the hook (`hooks/read-dedupe.mjs`): a row per denial, per denied
 request that was repeated and ran, per repeat-eligible read that was allowed
@@ -737,7 +737,7 @@ caught, and `allow_reason` says where the rest slipped through. Any `lock-timeou
 row is a miss to count: with per-agent state files it should be rare. The toggle
 is `read_dedupe`.
 
-### `struggle.jsonl`, the struggle detector
+### `struggle.jsonl`: the struggle detector
 
 Written by `hooks/struggle-detector.mjs` through the shared log writer: one row per operator prompt that was scored (a task notification, a pasted block and a message from another session are not scored and write nothing). Scores only; no prompt text is stored here or in the detector state (`state/struggle/<hash of session>.json` keeps scores, fire positions and hashed sentence stems).
 
@@ -754,7 +754,7 @@ Written by `hooks/struggle-detector.mjs` through the shared log writer: one row 
 
 The toggle is `struggle_detector`.
 
-### `pr-wait.jsonl`, the PR and CI wait script
+### `pr-wait.jsonl`: the PR and CI wait script
 
 Two rows per run of `scripts/pr-wait.mjs`, both written by the script itself: a `start` row as the wait begins and an `end` row when it exits. A `start` with no matching `end` is a run killed outright (a foreground call cut at the harness's two-minute limit, for one): that is the signal that the hint's `run_in_background` advice was not followed. A usage error exits before the wait begins and writes only an `end` row. Written whether or not the `pr_wait` hint option is on: that option only hides the discoverability line. A fixture session's row goes to `fixtures.jsonl`, as for every stream.
 
@@ -779,13 +779,13 @@ Two rows per run of `scripts/pr-wait.mjs`, both written by the script itself: a 
 
 The effect for a review: each `end` row stands for `polls` gh calls that never reached the model, and one tool call in place of the repeated `gh` and sleep calls an agent would otherwise have made. Compare transcript counts of those calls with the hint on and off. A `passed` PR row always has `settle_waits` of at least 1 (the first green round only starts the clock); a high count means the check set kept changing, which is the late-registering check the settle rule exists for. `start` rows with no `end` count the runs the harness cut off.
 
-### `review-rounds.jsonl`, review spawns the round guard judged
+### `review-rounds.jsonl`: review spawns the round guard judged
 
 Written by `hooks/lib/sg-review-rounds.mjs` (0.31.90, option `review_round_guard`). One row per review spawn the guard let through (`TYPE: code-review` or `ROLE: reviewer`; written when the spawn is actually allowed, so a review denied later by the premium cap leaves none, and the API route's `API: no` retry of a counted review writes none; a guard deny writes its `denied` row at once): `at`, `session_id`, `side` (`lead` or `subagent`), `caller_agent_id`, `change_key` (`branch:<name>` or `pr:<n>`: from a `REVIEW-OF:` line, a diff range's right-hand side, the branch next to the review wording, or the one branch or PR named; null when no confident change), `action` (`allowed`, `re-review-allowed`, `warned`, `denied`), `reason` (for `warned` and `denied`: `second-subagent-review`, `fix-round-review`, `lead-second-review`), `re_review_reason` (the brief's `RE-REVIEW:` text) and `counted` (true for rows that count toward the one-review limit). A deny or warning also writes a `denials.jsonl` row, guard `review-round`.
 
 Since 0.31.91 a guard deny also writes a `spawns.jsonl` row so the attempt is visible there: `at`, `session_id`, the running-copy stamp, `subagent_type`, `spawned_by_agent_type`, `caller_is_subagent`, `caller_agent_id`, `denied: true`, `denied_by: "review-round"` and `denied_reason` (the same `reason` as above). It has no `tool_use_id` (nothing ran) and no `change_key` (that is derived from the brief and `spawns.jsonl` is uploaded when telemetry is on; `review-rounds.jsonl` keeps it, local only). A denied row is not a spawn: the usage telemetry reader and the release event in usage events, the decision register, the model-mismatch scan, the scout, the spawn audit and the release-watch spawn metrics (spawn count, active hours, lead-hours) skip it. The release-watch hook-outage detector, the guard-coverage check and the guard-recording check still count it on purpose (they ask whether the hooks and the guard ran, and each denial matches a transcript Agent call), as do session churn (it has no task type) and the `tool_use_id` lookups.
 
-### `question-dialog.jsonl`, a question dialog turned away
+### `question-dialog.jsonl`: a question dialog turned away
 
 Written by `hooks/question-dialog.mjs` (0.31.51, option `question_dialog`) each time it refuses a main-session `AskUserQuestion` dialog, so the scout can count them later. One row per refusal; nothing for a dialog that was allowed. Its own stream, not `denials.jsonl`: a row there would count as a guard denial and hide a silent spawn guard from the zero-denials canary.
 
@@ -799,7 +799,7 @@ Written by `hooks/question-dialog.mjs` (0.31.51, option `question_dialog`) each 
 | `mode` | string | the option's value when it fired (`auto` or `end-turn`; any other value reads as `auto`) |
 | `permission_mode` | string \| null | the payload's permission mode (`default`, `acceptEdits`, `auto`, `dontAsk`, `bypassPermissions`; never `plan`, which is always allowed) |
 
-### `worker-wait.jsonl`, the worker one-wait rule
+### `worker-wait.jsonl`: the worker one-wait rule
 
 Written by `hooks/poll-guard.mjs` on a subagent's Bash or PowerShell call that looks like a wait loop (`gh pr checks`, `gh run watch`, a `sleep` of 5 s or more, a `while`/`until` loop that sleeps or polls). One row per match, not only the first; the command text is not stored. The lead's own calls write nothing. Toggles: `worker_wait_advisory` (all of it) and `worker_wait_guard` (`hint`, `deny-repeat` default, `off`); under `deny-repeat` a repeat by the same agent in the same session within `worker_wait_repeat_window_minutes` (default 15) of its previous match is refused and also written to `denials.jsonl` (guard `worker-wait`). Since 0.31.79 a repeat Bash wait is instead rewritten by `hooks/bash-tail.mjs` to run in the background (option `worker_wait_rewrite`, default true) when that hook will rewrite it; only a repeat it will not rewrite (PowerShell, a heavy or long-running command, a deny or ask rule) is refused.
 
@@ -818,13 +818,13 @@ Written by `hooks/poll-guard.mjs` on a subagent's Bash or PowerShell call that l
 
 Count matches per week against the 1,145 worker poll requests that cost 2.6% of the weekly limit in one measured week.
 
-### `api-task/runs.jsonl` (in `state/`, not `telemetry/`), the scheduled-task API fallback (0.31.81)
+### `api-task/runs.jsonl` (in `state/`, not `telemetry/`): the scheduled-task API fallback (0.31.81)
 
 Written by `scripts/lib/api-task.mjs` (`api-task.mjs sweep` and `run`): one row per decision to run or refuse an opted-in scheduled task. Fields: `t` (ISO), `task` (string), `slot` (ISO of the scheduled slot, or null), `action` (`run` or `refuse`), `outcome` (the worker's status: `done`, `failed`, `stopped_budget`, `stopped_turns`, `refused_budget`, `refused_key`, `refused_workspace`, `refused_model`, `refused_auth`, `refused_target`; or `refused_needs` for a task that needs connectors, a browser or web tools, `refused_no-task-file`, `refused_cwd`), `target` (`primary` or the named target that ran it; null on a refusal), `model` (string or null), `usd` (number, four decimals), `reason` (string, at most 300 characters; worker notes such as a capped target are appended in brackets). A row identical to the task's previous row (apart from `t`) is not written again, so a task refused every sweep is logged once. `--dry-run` writes nothing. There is no `v` field.
 
 Two sibling paths under `state/api-task/`: `claims/<task>@<slotMs>` (JSON `{t, pid}`, written before a run so a slot never runs twice; removed when the run was refused or failed having spent nothing) and `results/<task>@<slotMs>.txt` (the run's final text). The spend of a run is not written here: it is booked turn by turn in the api-credits ledger under category `workers`.
 
-### `scope-tripwire.jsonl`, the new-file tripwire
+### `scope-tripwire.jsonl`: the new-file tripwire
 
 Written by `hooks/scope-tripwire.mjs` when a helper's Write of a new file the brief does not name reaches a threshold: a row for the note and for each deny. Nothing for files under the threshold, for the lead, or for a brief the tripwire does not judge. Toggles: `scope_tripwire`, `scope_tripwire_lookup_deny`, `scope_tripwire_writer_note`, `scope_tripwire_writer_deny`.
 
@@ -839,7 +839,7 @@ Written by `hooks/scope-tripwire.mjs` when a helper's Write of a new file the br
 | `file` | string | the path, normalised and lowercased |
 | `agent_id`, `agent_type` | string | the helper |
 
-### `standing-rules.jsonl`, session-start rules lost to the budget (0.31.90)
+### `standing-rules.jsonl`: session-start rules lost to the budget (0.31.90)
 
 Written by `hooks/standing-rules.mjs` at a session start whose rule block did not fit the session-start budget (`standing_rules_session_start_max_chars`, else `standing_rules_max_chars`). The same session also gets a "WARNING, standing rules lost" line first in its rule block. Nothing is written when every rule fits.
 
@@ -855,7 +855,7 @@ Written by `hooks/standing-rules.mjs` at a session start whose rule block did no
 | `delivered` | number | characters that fit |
 | `dropped` | string[] | ids of the rules that did not reach the session |
 
-### `regex-timeouts.jsonl`, a time-limited pattern hit its cap (0.31.93)
+### `regex-timeouts.jsonl`: a time-limited pattern hit its cap (0.31.93)
 
 Written by `hooks/lib/regex-safety.mjs` (shared `appendLog`, append-only, a failed write is ignored) when a standing rule's `when` or `after.when`, or a knowledge record's trigger, `unless` or `after.unless`, is time-limited (it compiles but failed the slow-input trial, short and long probes, twice in a row) and one evaluation either ran past the per-call cap or found the per-hook evaluation budget already spent (classification trials are never charged to it). That evaluation counts as no match. A safe pattern writes a row only if its direct test throws (`error`, no match).
 
@@ -870,7 +870,7 @@ Written by `hooks/lib/regex-safety.mjs` (shared `appendLog`, append-only, a fail
 | `reason` | string | `timeout` (the 50 ms per-call cap), `budget` (the 1 s per-hook evaluation budget was spent, so it did not run) or `error` (a direct test of a safe pattern threw) |
 | `ms` | number | time spent on this evaluation; 0 for `budget` |
 
-### `standing-rules-fires.jsonl`, every standing rule injected (0.31.93)
+### `standing-rules-fires.jsonl`: every standing rule injected (0.31.93)
 
 Written by `hooks/standing-rules.mjs` (session-start, user-prompt) and the spawn guard (`hooks/lib/sg-finish.mjs`), one row per rule laid out for injection, same shape as `knowledge-fires.jsonl`. Append-only, nothing read, a failed write is ignored. A rule refused as invalid is never matched and writes nothing; a turn that injects nothing writes nothing. There is no rotation (the knowledge fire log has none either). Off: option `standing_rules_fire_log` (default on).
 
@@ -882,7 +882,7 @@ Written by `hooks/standing-rules.mjs` (session-start, user-prompt) and the spawn
 | `agent_id` | string | the agent that wrote the row: empty for the main thread; on a spawn row it is the spawning agent (whose spawn the rule was injected into), not the worker being started |
 | `id` | string | the rule |
 | `scope` | string | `session-start`, `always`, `user-prompt`, `event-turn` or `spawn` |
-| `chars` | number | characters the rule added (its `\n-` line); 0 when dropped |
+| `chars` | number | characters the rule added (its `"\n- "` line); 0 when dropped |
 | `dropped` | boolean | true when the character cap (`standing_rules_max_chars`, or the session-start cap) cut the rule |
 
 ### Knowledge records: files written (0.31.92)
@@ -914,7 +914,7 @@ In `state/`:
 | `knowledge-digest-shown.json` | the session-start digest line | what was last shown, so the line appears once per session and only when its text changed |
 | `knowledge-drops-seen.json` | the store | which dropped records were already logged, so `knowledge-drops.jsonl` gets one row per record |
 
-### `unknown-agent-types.jsonl`, harness drift signal
+### `unknown-agent-types.jsonl`: harness drift signal
 
 | field | type | meaning |
 |---|---|---|
@@ -924,13 +924,13 @@ In `state/`:
 
 Guards **allow** unrecognised agent types (never break a worker) but record
 them here, at most once per type: a `state/agent-types/<type>-<hash>.seen`
-marker (created with an atomic `wx` open) makes the dedup race-free, several
+marker (created with an atomic `wx` open) makes the dedup race-free: several
 hook processes racing on the same brand-new type can no longer produce more
 than one row for it. A new entry means the harness introduced something the
-guards do not yet classify, enforcement may be quietly narrower than
+guards do not yet classify: enforcement may be quietly narrower than
 intended.
 
-### `opus-writer-rewrites.jsonl`, the no-Opus-writers rewrite
+### `opus-writer-rewrites.jsonl`: the no-Opus-writers rewrite
 
 Written by `hooks/spawn-guard.mjs` (`hooks/lib/opus-writer.mjs`) once per spawn it rewrote from Opus to the Sonnet writer rung, as the spawn is allowed (a spawn the guard then denies writes nothing). Nothing for a spawn it left alone (a reviewer, lookup, docs, operate, design or root-cause-only spawn, a writer already off Opus, or `opus_writer_policy: "allow"`). The spawn's own row in `spawns.jsonl` also carries `silent_fixes: ["opus_writer_rewrite:<from>-><to>"]`.
 
@@ -947,15 +947,15 @@ Written by `hooks/spawn-guard.mjs` (`hooks/lib/opus-writer.mjs`) once per spawn 
 | `basis` | `role` \| `type` | why the brief counted as a writer's: a writer `ROLE:` line, or no usable `ROLE:` and a writing `TYPE:` |
 | `via` | `opus_model` \| `opus_agent` \| `inherited` | why the spawn would have run on Opus |
 
-### `fixtures.jsonl`, every row from a fixture/verification session
+### `fixtures.jsonl`: every row from a fixture/verification session
 
 Same record shape as whichever stream it would have gone to, plus a `stream`
 field naming that stream (`spawns.jsonl`, `denials.jsonl`,
 `subagent-starts.jsonl`, or `unknown-agent-types.jsonl`). Never read by any
-audit or scout check, it exists purely so a verification run leaves a trail
+audit or scout check: it exists purely so a verification run leaves a trail
 without ever touching production numbers.
 
-### `baseline.json`, last-seen state for drift detection
+### `baseline.json`: last-seen state for drift detection
 
 Not append-only. Holds the last observed Claude Code version and rolling
 counters. Rewritten each run of the calibration scout. Has exactly ONE writer
@@ -974,20 +974,20 @@ SessionStart note. Each entry:
 | `checkedAt` | ISO 8601 string | when this entry was last written |
 | `ok` | boolean | `false` means `gh` was missing/unauthenticated/erroring (offline included) for this repo this run: `red`/`workflows` are absent |
 | `red` | boolean | present when `ok` is true: whether at least one active workflow's latest completed run on the default branch is in a red streak |
-| `workflows` | array | present when `ok` is true: the RED workflows only (never the green ones), each `{ name, redSince, latestUrl, failingRunCount, boundedByPage }`, see `checkRepoCiStatus()` in `scripts/lib/ci-status.mjs` |
+| `workflows` | array | present when `ok` is true: the RED workflows only (never the green ones), each `{ name, redSince, latestUrl, failingRunCount, boundedByPage }` (see `checkRepoCiStatus()` in `scripts/lib/ci-status.mjs`) |
 
 Entries persist across runs within the 10-minute TTL; a stale entry is
 replaced (not merged) on the next check, whether that check succeeds or
-degrades. Safe to delete like the rest of this file, the next run rebuilds
+degrades. Safe to delete like the rest of this file: the next run rebuilds
 whatever entries it covers.
 
-### `scout-history.jsonl`, append-only scout run history
+### `scout-history.jsonl`: append-only scout run history
 
-One line per `scripts/detect.mjs` run, the same object written to
+One line per `scripts/detect.mjs` run: the same object written to
 `scout-latest.json` at that moment, which is itself overwritten every run and
 keeps no history of its own.
 
-### `daily-checkup-history.jsonl`, append-only, one line per closed day
+### `daily-checkup-history.jsonl`: append-only, one line per closed day
 
 Written by `scripts/daily-checkup.mjs` (the scout starts it in the background; see the README, Daily checkup). A day runs 08:00Z to 08:00Z and is named by its start date. No model call; the numbers come from the local transcripts. Fields:
 
@@ -1012,7 +1012,7 @@ Written by `scripts/daily-checkup.mjs` (the scout starts it in the background; s
 
 These files exist so the feature ledger can count a saving, a benefit or a holdout outcome for features that had none (ADR 0010, addendum 2026-12-07). Each row has `v` and `at` like the files above. Nothing here stores a command, a path or file text; every stored path is hashed (12 hex characters of a SHA-256). Which feature reads which file is in the registry (`benefit.source`), not here.
 
-#### `read-cap.jsonl`, a Read cut to the cap
+#### `read-cap.jsonl`: a Read cut to the cap
 
 Written by `hooks/read-cap.mjs` when a Read with no limit of a long file is rewritten to `read_cap_lines`.
 
@@ -1025,7 +1025,7 @@ Written by `hooks/read-cap.mjs` when a Read with no limit of a long file is rewr
 
 Kept-out estimate: `max(0, file_lines - capped_to)` lines, minus what the same agent read of that file beyond the cap later (from `read-dedupe.jsonl`).
 
-#### `api-reviews.jsonl`, a review routed to API credits
+#### `api-reviews.jsonl`: a review routed to API credits
 
 Written by `scripts/api-review.mjs`, one row per review, beside the `source: api-review` row in `review-verdicts.jsonl`.
 
@@ -1039,7 +1039,7 @@ Written by `scripts/api-review.mjs`, one row per review, beside the `source: api
 | `risk` | string | the RISK tier of the change |
 | `plan_equiv_units` | null | always null when written; the ledger fills the plan-equivalent units from the transcript scan |
 
-#### `allowance.jsonl`, the plan allowance line and where the worker ended
+#### `allowance.jsonl`: the plan allowance line and where the worker ended
 
 Written by `allowanceWatch` in `hooks/lib/plan-allowance.mjs` (called from `hooks/subagent-context.mjs`) on a mark crossing and at each 10-point step, and by `allowanceFinal` (called from `hooks/runaway-check.mjs` at SubagentStop), whose final row meters the worker's last turn.
 
@@ -1052,7 +1052,7 @@ Written by `allowanceWatch` in `hooks/lib/plan-allowance.mjs` (called from `hook
 
 Overrun is `final_pct > 100`. `plan_allowance` has no holdout.
 
-#### `ladder-check.jsonl`, the ladder check
+#### `ladder-check.jsonl`: the ladder check
 
 Written by `hooks/ladder-check.mjs` at session start. A problem row is written only when its `kind` or `problem` differs from that project's last row; a `none` row is always written and ends the run.
 
@@ -1066,7 +1066,7 @@ Written by `hooks/ladder-check.mjs` at session start. A problem row is written o
 
 The benefit is the rows with `kind` other than `none`.
 
-#### `self-update.jsonl`, the stale-copy check
+#### `self-update.jsonl`: the stale-copy check
 
 Written by `hooks/self-update.mjs` at session start.
 
@@ -1079,7 +1079,7 @@ Written by `hooks/self-update.mjs` at session start.
 | `shown` | boolean | whether the stale-copy notice was shown |
 | `recovered` | boolean | true when a `shown: true` stale row comes before the project's last row where `running` equals `installed`; the lookback survives a resume row |
 
-#### `artifact-watch.jsonl`, follow-up rows
+#### `artifact-watch.jsonl`: follow-up rows
 
 `hooks/artifact-watch.mjs` also writes a row when an ArtifactComments listing shows a watch that had raised an alert in `state/artifact-watch-alerts.jsonl` is connected again.
 
@@ -1092,7 +1092,7 @@ Written by `hooks/self-update.mjs` at session start.
 
 A row with `connected: true` counts as a failed watch caught and repaired.
 
-#### `oss-watch.jsonl`, the npm library watch
+#### `oss-watch.jsonl`: the npm library watch
 
 Written by the daily scout (`scripts/detect.mjs`, section 1e2) through `scripts/lib/oss-watch.mjs`, and by `node scripts/oss-watch.mjs ack`. A manual `run` writes no rows. Nothing is injected into a session; the flags live in the scout report only.
 
@@ -1107,11 +1107,11 @@ Written by the daily scout (`scripts/detect.mjs`, section 1e2) through `scripts/
 
 The benefit counter counts `ack` rows with `adopt` or `evaluate`, at most one per package.
 
-#### `checkpoint.jsonl`, no restore rows
+#### `checkpoint.jsonl`: no restore rows
 
 Restore rows were dropped before release (nothing read them, and the marker was an absolute path). Only the save rows written by `scripts/checkpoint.mjs` remain. The holdout counter `post_compact_rereads` is counted from transcripts, not from this file.
 
-#### `status-checks.jsonl`, the window check
+#### `status-checks.jsonl`: the window check
 
 Written by `hooks/window-check.mjs`, a PreToolUse check on Write and Edit. A row is written only when a note is shown or a finding is resolved, not on every run.
 
@@ -1125,7 +1125,7 @@ Written by `hooks/window-check.mjs`, a PreToolUse check on Write and Edit. A row
 
 `resolved` can under-count: an Edit whose `old_string` is not found, or a Write that removes `child_process`, does not resolve. A Write or Edit of a file that was never flagged reads no state.
 
-#### `session-signals.jsonl`, the catch-up line
+#### `session-signals.jsonl`: the catch-up line
 
 Written by `hooks/session-delta.mjs` on UserPromptSubmit. `session_signals` has no holdout.
 
@@ -1141,7 +1141,7 @@ Written by `hooks/session-delta.mjs` on UserPromptSubmit. `session_signals` has 
 - `resource-gate.jsonl` is unchanged. The gate's benefit is not read from it: the ledger reads the resource queue's `grants.jsonl` and counts only grants that were actually blocked (`limiting` non-empty and the total of `waitedBy` at least 1000 ms). `grants.jsonl` keeps 20 rotated generations of 512 KB each (about 40 days; it kept one before), so a 28-day window is covered; rotation is in `scripts/lib/resource-rules.mjs` (`appendRotatingJsonl`, `keep`). See docs/resource-queue.md.
 - `denials.jsonl`: a new `guard` value, `routine-pin` (written by `hooks/cloud-routine-pin.mjs`): a routine create or update with no model pin was denied.
 
-## Spawn nesting depth. NOT logged, and why
+## Spawn nesting depth: NOT logged, and why
 
 `spawns.jsonl` does not carry a `depth` field (how many spawn-levels deep this
 subagent is: 0 for a main-session spawn, 1 for a subagent's own spawn, and so
@@ -1151,11 +1151,11 @@ assumed missing:
 - The payload carries `agent_id` (set only when the CALLER is itself a
   subagent) and, via `callerTranscriptPath()`, at most ONE level of nested
   transcript path (`<dirname>/<basename>/subagents/agent-<id>.jsonl`). That
-  scheme has no slot for a grandparent id, a subagent-of-a-subagent's
+  scheme has no slot for a grandparent id: a subagent-of-a-subagent's
   transcript path does not encode its own caller's caller, so the path alone
   cannot be walked upward to recover full lineage.
 - `caller_is_subagent` (already logged) is therefore only a **1-bit**
-  signal ("this spawn's caller was itself a subagent") not a depth count.
+  signal ("this spawn's caller was itself a subagent"), not a depth count.
   A caller at depth 1 and a caller at depth 4 both log `caller_is_subagent:
   true` with nothing to tell them apart.
 - No other field in the PreToolUse payload (`p`) carries an integer depth,
@@ -1187,12 +1187,12 @@ answers this independently, by counting real `Agent` tool_use calls in
 session transcripts (ground truth the guard cannot influence) and comparing
 against `spawns.jsonl` day by day:
 
-- `status: 'silent'`, transcripts show spawns that day, `spawns.jsonl` has
+- `status: 'silent'`: transcripts show spawns that day, `spawns.jsonl` has
   none.
 - `status: 'partial'`: `spawns.jsonl` has fewer than half of what transcripts
   show (`coverage_partial_ratio`, default 0.5).
 - `status: 'ok'` or `'idle'` otherwise. **Today is never reported as
-  `silent`** (marked `partialDay: true` instead), a day still in progress is
+  `silent`** (marked `partialDay: true` instead). A day still in progress is
   not evidence.
 
 Surfaced two ways: the `telemetry-coverage` audit check (`node
@@ -1213,7 +1213,7 @@ cap applies).
   job; nothing here is deduplicated or synchronised.
 - **No rotation or size cap.** `spawns.jsonl`, `denials.jsonl`,
   `subagent-starts.jsonl`, and `unknown-agent-types.jsonl` grow unbounded
-  forever, nothing in this plugin trims them. Worth knowing before treating
+  forever: nothing in this plugin trims them. Worth knowing before treating
   this directory as permanent infrastructure on a long-lived machine.
 
 ## Stability promise

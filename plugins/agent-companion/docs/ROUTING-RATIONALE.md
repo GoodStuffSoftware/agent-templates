@@ -1,7 +1,7 @@
 # Why the routing table is shaped this way
 
 `docs/ROUTING.md` is generated from `config/model-tiers.json` and cannot carry
-hand-written prose, regenerating it would wipe anything typed directly into
+hand-written prose. Regenerating it would wipe anything typed directly into
 it. This is the companion doc that carries the reasoning: not what the table
 says (ROUTING.md, live), but why it says it. Update this file by hand when the
 reasoning changes; update the config (then regenerate ROUTING.md) when the
@@ -24,7 +24,7 @@ rounding up on a guess.
 
 Model tier answers "how much capability does this need." **Effort** answers a
 different question: "how much does the answer benefit from search." The two
-are genuinely independent, a mechanical, one-right-answer change (a rename, a
+are genuinely independent: a mechanical, one-right-answer change (a rename, a
 config edit, applying a known migration) and a hard diagnostic search (a flaky
 test, an unexplained regression) can touch the same number of files and
 deserve completely different amounts of thinking. The table captures this as
@@ -32,7 +32,7 @@ a **kind** axis (mechanical, bounded, diagnostic, novel-design) that shifts
 effort up or down independently of the model the weight already picked.
 
 The important operational fact: **effort scales the model's entire output**,
-not just its visible reasoning, thinking tokens, the answer itself, and every
+not just its visible reasoning: thinking tokens, the answer itself, and every
 tool call it makes all inflate together as effort rises. This is why a
 routing table needs the axis to be explicit and deliberate rather than
 "however much the model feels like doing": an unconsidered `max` on a
@@ -44,7 +44,7 @@ slowly and at several times the cost.
 The table has exactly three tiers a task can be *routed* to (cheap, mid,
 capable) plus one tier that is deliberately not a routing destination at
 all. The most expensive available model sits outside the weight ladder on
-purpose: it is reserved for a stated warrant ("weight *N*, here is why a
+purpose: it is reserved for a stated warrant ("weight *N*: here is why a
 cheaper tier provably cannot do this"), never a default outcome of scoring a
 task. Two properties keep it exceptional rather than aspirational: it is
 enforced (a spawn requesting it without a warrant is refused, not merely
@@ -70,7 +70,7 @@ must never drop below it. A critical-consequence change then raises that
 floor further, never below the table's top consequence floor, regardless of
 what the writer happened to run at. The cap runs the other way: since the
 warranted-exception tier is never a routing destination, a reviewer is never
-silently escalated *into* it either, a writer on that tier gets the best
+silently escalated *into* it either: a writer on that tier gets the best
 tier that *is* a routing destination as its reviewer, which still demands its
 own warrant rather than inheriting the writer's.
 
@@ -182,7 +182,7 @@ so the effect on blockers found and on cost can be measured.
 
 ## Consequence floors: six things that never depend on difficulty
 
-Difficulty and consequence are close to orthogonal, a one-line production
+Difficulty and consequence are close to orthogonal: a one-line production
 migration is trivial by *kind* (mechanical, small answer space) but severe by
 *consequence* (hard or impossible to undo if wrong). A floor applied only by
 kind would push effort *down* on exactly the change most likely to hurt, so
@@ -202,7 +202,7 @@ cannot be undercut by it. Each floor protects a specific failure mode:
   special case bolted on afterward.
 - **F4: availability.** A candidate naming a model that is not in the tier
   table, that is unavailable with no staged replacement, or an effort level
-  the model does not accept, is not passed through silently, it is skipped
+  the model does not accept, is not passed through silently: it is skipped
   or refused, so a bad route fails as a visible finding instead of a spawn
   that breaks at runtime.
 - **F5: elevated-consequence effort floor.** Softer than F1: an elevated
@@ -242,7 +242,7 @@ narrower and more provisional than the one below it:
   operator-specific row recording what actually worked for *this* user's own
   tasks, distinct from a generic benchmark. It only applies when it is not
   stale, breaks none of the inviolable floors, and the mechanism is turned
-  on, a file that fails to parse or validate is ignored as a whole and the
+  on: a file that fails to parse or validate is ignored as a whole and the
   shipped table answers, rather than a half-applied override silently
   changing behaviour.
 
@@ -348,7 +348,7 @@ so the haiku rows and rung 1 name medium explicitly. Haiku 4.5 is kept in
 
 An index that weights token counts by list price sounds like a cost measure
 but silently misrepresents anything with an unusual mix of thinking vs.
-output vs. cached-read tokens, a documented failure of exactly that kind
+output vs. cached-read tokens: a documented failure of exactly that kind
 under-counted a more expensive tier's real cost, because that tier's actual
 token mix was worse for a token-weighted index than its retail price alone
 would suggest. The fix is to cost every routing decision in **actual dollars
@@ -377,7 +377,7 @@ The cheapest tier's natural job is **verification**, not **execution**:
 "look at this and report exactly what it says" is bounded, single-pass, and
 matches a fast, shallow model well. "Carry out an ordered multi-step
 procedure against a live system, checking as you go" is a different shape of
-task even when every individual step looks trivial in isolation, the
+task even when every individual step looks trivial in isolation: the
 failure mode is a silently dropped or reordered step, not a wrong answer to a
 single question, and that failure compounds across tool-call boundaries in a
 way a one-shot check cannot. The table encodes this as two distinct task
