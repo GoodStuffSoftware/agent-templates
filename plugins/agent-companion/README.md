@@ -243,6 +243,8 @@ One rule behind every row: wait once, on a completion, with a timeout, never in 
 | a subagent's output or transcript | Spawn it in the background and wait for its task notification. |
 | anything else | Run what you wait on in the background with a timeout; for something you did not start, end the turn or ask its owner to report. |
 
+Since 0.36.11 the same guard refuses a follow that nothing ends: `tail -f`, `tail -F`, `tail --follow`, PowerShell `Get-Content -Wait`, `docker logs -f`, `kubectl logs -f`, `journalctl -f`, bare or piped only into filters with no stop condition (logged as `loop-follow`). It is told to run ONE background command that ends on its own, for example `timeout <s> tail -f <file> | grep -m1 <marker>`. A follow that ends on its own (a later `grep -m`/`-q`, `head`, `sed '/x/q'`, `awk '/x/{exit}'`, `Select-Object -First`, a `timeout` in front, or `tail --pid`) is the one completion wait and is not refused: in the background it passes, in the foreground a subagent gets the one-wait notice. A follow piped into a program the guard cannot read, and the Monitor tool's streams, are not judged.
+
 Two behaviours to know. A `while` loop that checks a process (`Get-Process`, `tasklist`, `pgrep`) is refused with the process alternative even when a blocking call such as `WaitForExit` sits next to the check. The wait-loop cap (`wait_loop_cap_minutes`) now only sees a loop when `poll_guard_busy_loop` is `warn` or `off`, because the guard refuses it first.
 
 ## Code graph (opt-in)

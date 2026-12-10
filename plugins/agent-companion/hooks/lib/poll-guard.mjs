@@ -22,6 +22,8 @@
 // without spawning a child process; hooks/poll-guard.mjs is the thin
 // PreToolUse wrapper that feeds it real stdin + a transcript tail.
 
+import { followEndsOnItsOwn } from './follow-wait.mjs';
+
 export const POLL_TOOLS = ['ScheduleWakeup', 'Monitor'];
 
 // Background launches that make harness-tracked work "in flight" — see
@@ -295,7 +297,7 @@ export function evaluate({ toolName, input, records, opts = {} }) {
 // workerWaitPattern() is a conservative, fail-open regex read of ONE Bash or
 // PowerShell command string; it returns { kind } or null and never throws.
 // Kinds: 'loop' (while/until body that sleeps or polls), 'gh-check' (a gh
-// status read), 'sleep' (a sleep of 5 s or more, or `watch`).
+// status read), 'sleep' (a sleep of 5 s or more, or `watch`), 'follow' (a tail -f style follow that ends on its own).
 
 // Quoted strings are removed first so `echo "sleep 5"` never matches. Two exceptions: the quoted
 // body of a shell wrapper (`bash -c '...'`, `powershell -Command "..."`, an ssh remote command)
@@ -356,6 +358,8 @@ export function workerWaitPattern(command, { background = false } = {}) {
       if (wait) return { kind: 'loop' };
     }
     if (GH_CHECK_RES.some((re) => re.test(s))) return { kind: 'gh-check' };
+    // 0.36.11: a foreground follow that ends on its own (tail -f x | grep -m1 DONE) is a wait; hooks/lib/follow-wait.mjs refuses the ones that never end.
+    if (followEndsOnItsOwn(raw)) return { kind: 'follow' };
     const sl = SLEEP_RE.exec(s);
     if (sl) {
       if (sl[1] !== undefined) {

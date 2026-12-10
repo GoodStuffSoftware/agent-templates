@@ -61,7 +61,8 @@ import { diffCapTarget, diffCapWrap } from './lib/diff-cap.mjs';
 import { worktreeRemoveDecision } from './lib/worktree-remove.mjs';
 import { nodeSwitchRewrite } from './lib/node-switch.mjs';
 import { busyLoopMode, waitLoopDeny } from './lib/busy-loop.mjs';
-import { loopDenyReason } from './lib/loop-alternatives.mjs';
+import { loopDenyReason, followDenyReason } from './lib/loop-alternatives.mjs';
+import { followWaitDeny } from './lib/follow-wait.mjs';
 import { waitCapRewrite, WAIT_REWRITE_NOTE } from './lib/wait-cap.mjs';
 import { tailWaitApplies, tailRewritesWait, tailStampKey, windowMinutesOpt, permissionHit } from './lib/worker-wait-rewrite.mjs';
 import { readStamp, writeStamp } from './lib/subagent-context.mjs';
@@ -280,7 +281,7 @@ if (IS_MAIN) try {
     }
   } catch { /* fails open: poll-guard's refusal applies instead */ }
 
-  // ---- step 0a-busy: wait-loop guard (hooks/lib/busy-loop.mjs) -------------------------------
+  // ---- step 0a-busy: wait-loop guard (hooks/lib/busy-loop.mjs, hooks/lib/follow-wait.mjs) -------------------------------
   // 0.36.6: a shell loop that waits and re-checks is DENIED, whatever it checks and at any sleep length (while/until, PowerShell
   // do/while, a counted for or foreach, a loop that sleeps, a busy loop that re-checks), with the one alternative that fits what it waits on
   // (hooks/lib/loop-alternatives.mjs). Nothing is rewritten: the 0.36.4 pause insertion is gone. The deny is logged in the existing
@@ -289,10 +290,14 @@ if (IS_MAIN) try {
   // poll_guard_busy_loop = deny | warn (a note only) | off (default deny).
   try {
     const bmode = busyLoopMode(optNoHoldout('poll_guard_busy_loop', 'deny'));
-    if (bmode !== 'off' && optNoHoldout('poll_guard', true) && !isReviewerSession() && /\b(?:while|until|do|for|foreach)\b|\.\.\s*\d*\s*\|/i.test(input.command)) {
-      const wd = waitLoopDeny(input.command, isPs ? 'powershell' : 'bash');
+    if (bmode !== 'off' && optNoHoldout('poll_guard', true) && !isReviewerSession()) {
+      let wd = /\b(?:while|until|do|for|foreach)\b|\.\.\s*\d*\s*\|/i.test(input.command) ? waitLoopDeny(input.command, isPs ? 'powershell' : 'bash') : null;
+      // 0.36.11: a follow that nothing ends (tail -f, Get-Content -Wait, docker logs -f) is a watcher too (hooks/lib/follow-wait.mjs).
+      // One that ends on its own passes (background: the sanctioned single wait; foreground: the worker one-wait notice in step 0a).
+      if (!wd) wd = followWaitDeny(input.command, isPs ? 'powershell' : 'bash', { background: input.run_in_background === true });
       if (wd) {
-        const reason = loopDenyReason(wd.kind, process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url)), { tool: p.tool_name });
+        const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url));
+        const reason = wd.kind === 'follow' ? followDenyReason(pluginRoot) : loopDenyReason(wd.kind, pluginRoot, { tool: p.tool_name });
         if (bmode === 'warn') {
           gateRow(p, { event: 'busy-loop-warned', tool: p.tool_name, command_chars: input.command.length, count: wd.count, kind: 'loop-' + wd.kind });
           recordDenial('busy-loop', p, `${wd.count} wait loop(s), ${wd.kind}`, 'warn');
