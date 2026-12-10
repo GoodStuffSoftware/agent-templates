@@ -750,7 +750,8 @@ const cf = dir + '/rate-counter.txt';
 const i = existsSync(cf) ? Number(readFileSync(cf, 'utf8')) : 0;
 writeFileSync(cf, String(i + 1));
 const s = sc[Math.min(i, sc.length - 1)];
-process.stdout.write(JSON.stringify({ limit: 5000, remaining: s.remaining, used: 5000 - s.remaining, reset: Math.floor(Date.now() / 1000) + s.resetIn }));
+const bucket = (remaining, resetIn) => ({ limit: 5000, remaining, used: 5000 - remaining, reset: Math.floor(Date.now() / 1000) + resetIn });
+process.stdout.write(JSON.stringify(s.graphql ? { core: bucket(s.remaining, s.resetIn), graphql: bucket(s.graphql.remaining, s.graphql.resetIn) } : { core: bucket(s.remaining, s.resetIn) }));
 `;
 
 function withRate(t, steps, extraEnv = {}) {
@@ -787,7 +788,7 @@ test('rate limit: a low budget sleeps until the reset, then the wait resumes and
     const end = t.rows().find((x) => x.event === 'end');
     assert.equal(end.rate_waits, 1);
     assert.equal(end.attached, false);
-    assert.match(rateCalls()[0], /^api rate_limit --jq \.resources\.core$/);
+    assert.match(rateCalls()[0], /^api rate_limit --jq \.resources \| \{core, graphql\}$/);
   } finally { t.fx.cleanup(); }
 });
 
@@ -899,5 +900,41 @@ test('shared wait: an owner killed mid-wait is taken over by the attached waiter
     const end = t.rows().filter((x) => x.event === 'end');
     assert.equal(end.length, 1, 'the killed owner wrote no end row');
     assert.equal(end[0].attached, false);
+  } finally { t.fx.cleanup(); }
+});
+
+test('shared wait: an owner that times out does not hand its timeout to a longer-deadline attacher, which takes over and finishes', async () => {
+  const t = setup(onSha('sha-1', [pr('OPEN', 'sha-1')], [...pending(40), green, green]), { PR_WAIT_POLL_MS: '150', PR_WAIT_POLL_MAX_MS: '150', PR_WAIT_ATTACH_POLL_MS: '40' });
+  try {
+    const owner = startAsync(t, '31', '--repo', 'o/r', '--timeout', '3s');
+    await sleepMs(500);
+    const waiter = startAsync(t, '31', '--repo', 'o/r', '--timeout', '20m');
+    const [o, w] = await Promise.all([owner.done, waiter.done]);
+    assert.equal(o.code, 2, o.stdout);
+    assert.equal(w.code, 0, w.stdout);
+    assert.match(w.final, /^PR 31 OPEN PASS/);
+    const ends = t.rows().filter((x) => x.event === 'end');
+    assert.ok(ends.some((x) => x.exit_code === 0 && x.attached === false), 'the waiter took over as owner: ' + JSON.stringify(ends));
+  } finally { t.fx.cleanup(); }
+});
+
+test('rate limit: a 403 while the probe shows budget left waits the fallback, not the core reset', () => {
+  const err = 'gh: You have exceeded a secondary rate limit (HTTP 403)';
+  const t = setup({ pr: [{ err, code: 1 }, pr('OPEN', 'sha-1')], checkRuns: { 'sha-1': [green, green] } }, { PR_WAIT_RATE_FALLBACK_MS: '50' });
+  withRate(t, [{ remaining: 4000, resetIn: 3600 }], { PR_WAIT_RATE_PROBE_MS: '0' });
+  try {
+    const r = t.run('31', '--repo', 'o/r', '--timeout', '60s');
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.equal(t.rows().find((x) => x.event === 'end').rate_waits, 1);
+  } finally { t.fx.cleanup(); }
+});
+
+test('rate limit: the lower of the core and GraphQL budgets rules, and names itself', () => {
+  const t = setup(onSha('sha-1', [pr('OPEN', 'sha-1')], pending(1)));
+  withRate(t, [{ remaining: 5000, resetIn: 3600, graphql: { remaining: 10, resetIn: 3600 } }], { PR_WAIT_RATE_PROBE_MS: '0' });
+  try {
+    const r = t.run('31', '--repo', 'o/r', '--timeout', '3');
+    assert.equal(r.code, 4, r.stdout + r.stderr);
+    assert.match(r.final, /^RATE-LIMITED graphql 10\/5000, resets \d\d:\d\d UTC$/);
   } finally { t.fx.cleanup(); }
 });
