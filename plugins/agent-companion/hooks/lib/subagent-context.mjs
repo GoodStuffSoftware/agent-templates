@@ -57,6 +57,7 @@ export const CTX_TAIL_BYTES = 1024 * 1024;
 export const CTX_TAIL_WIDE_BYTES = 8 * 1024 * 1024;
 export const BOUNDARY_FRESH_TURNS = 3;
 const STATE_TTL_MS = 7 * 86400000;
+const PRUNE_EVERY_MS = 3600000;
 
 function readTail(path, bytes) {
   let fd;
@@ -189,7 +190,13 @@ export function readEvents(agentId) {
   return out;
 }
 
+// At most once an hour: with a large state directory the stat of every file cost seconds, and nothing is
+// past the TTL for days. The stamp file's mtime is the throttle (same shape as advisory-prune.stamp).
+// Returns false when skipped, true when it ran.
 export function pruneContextState(now = Date.now()) {
+  const gate = join(stateDir(), 'subagent-context-prune.stamp');
+  try { if (now - statSync(gate).mtimeMs < PRUNE_EVERY_MS) return false; } catch { /* first run */ }
+  try { mkdirSync(stateDir(), { recursive: true }); writeFileSync(gate, String(now)); } catch { /* best effort */ }
   for (const dir of [claimDir(), eventsDir()]) {
     let names = [];
     try { names = readdirSync(dir); } catch { continue; }
@@ -198,6 +205,7 @@ export function pruneContextState(now = Date.now()) {
       try { if (now - statSync(f).mtimeMs > STATE_TTL_MS) rmSync(f, { recursive: true, force: true }); } catch { /* best effort */ }
     }
   }
+  return true;
 }
 
 // Which kinds fire for this signal. `fresh` demands a boundary that is just

@@ -11,12 +11,12 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, appendFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
+import { writeFileSync, appendFileSync, mkdirSync, existsSync, readFileSync, utimesSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { makeFixture, runHook, runScript, readJsonl, PLUGIN_ROOT } from './helpers.mjs';
 import { selfReviewBriefText } from '../hooks/lib/self-review.mjs';
 import { telemetryDir } from '../hooks/lib/context.mjs';
-import { readContextSignal, subagentNoticeText, noticeVariant, BOUNDARY_FRESH_TURNS } from '../hooks/lib/subagent-context.mjs';
+import { readContextSignal, subagentNoticeText, noticeVariant, pruneContextState, BOUNDARY_FRESH_TURNS } from '../hooks/lib/subagent-context.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
 
 const SID = 'sess-ctx';
@@ -408,4 +408,72 @@ test('noticeVariant: a plan marker on a type with no plan leg does not make a wr
   assert.equal(noticeVariant('TYPE: bounded-feature\nimplement per docs/foo-plan.md; keep fixtures read-only', 'general-purpose'), 'writer');
   assert.equal(noticeVariant('TYPE: novel-design\nwrite x-plan.md. Read-only.', 'general-purpose'), 'readonly');
   assert.equal(noticeVariant(`TYPE: novel-design\nbuild from x-plan.md${selfReviewBriefText('ac-sonnet-high')}`, 'general-purpose'), 'writer');
+});
+
+// --- prune throttle (0.36.9) ---------------------------------------------------------
+const OLD = (Date.now() - 8 * 86400000) / 1000;
+const stampPath = (fx) => join(fx.stateDir, 'state', 'subagent-context-prune.stamp');
+function seedOld(fx) {
+  const claims = join(fx.stateDir, 'state', 'subagent-context-claims');
+  const events = join(fx.stateDir, 'state', 'subagent-context');
+  mkdirSync(claims, { recursive: true });
+  mkdirSync(events, { recursive: true });
+  const a = join(claims, 'old.seen');
+  const b = join(events, 'old.jsonl');
+  const keep = join(claims, 'new.seen');
+  for (const f of [a, b, keep]) writeFileSync(f, '');
+  utimesSync(a, OLD, OLD);
+  utimesSync(b, OLD, OLD);
+  return { a, b, keep };
+}
+
+test('prune throttle: a second prune inside the hour is skipped', () => {
+  const fx = makeFixture();
+  try {
+    const f = seedOld(fx);
+    assert.equal(pruneContextState(), true);
+    assert.ok(existsSync(stampPath(fx)));
+    assert.ok(!existsSync(f.a));
+    const again = join(fx.stateDir, 'state', 'subagent-context-claims', 'old2.seen');
+    writeFileSync(again, '');
+    utimesSync(again, OLD, OLD);
+    assert.equal(pruneContextState(), false, 'skipped: stamp is fresh');
+    assert.ok(existsSync(again), 'the skipped prune deleted nothing');
+  } finally { fx.cleanup(); }
+});
+
+test('prune throttle: after the stamp is an hour old the prune runs and deletes expired entries only', () => {
+  const fx = makeFixture();
+  try {
+    const f = seedOld(fx);
+    writeFileSync(stampPath(fx), '0');
+    const t = (Date.now() - 3600000 - 60000) / 1000;
+    utimesSync(stampPath(fx), t, t);
+    assert.equal(pruneContextState(), true);
+    assert.ok(!existsSync(f.a));
+    assert.ok(!existsSync(f.b));
+    assert.ok(existsSync(f.keep));
+    assert.ok(Date.now() - statSync(stampPath(fx)).mtimeMs < 60000, 'stamp refreshed');
+  } finally { fx.cleanup(); }
+});
+
+test('prune throttle: the hook verdict is byte-identical with a fresh stamp and with a stale one', () => {
+  const out = [];
+  for (const fresh of [true, false]) {
+    const fx = makeFixture();
+    try {
+      const { lead, agentFile } = layout(fx);
+      writeFileSync(agentFile, user('go') + turn('r1', 120000) + turn('r2', 310000));
+      if (fresh) { mkdirSync(join(fx.stateDir, 'state'), { recursive: true }); writeFileSync(stampPath(fx), '0'); }
+      const r = runHook('hooks/subagent-context.mjs', pre(lead));
+      // Only the fixture's own temp dir differs between the two runs; mask it, compare every other byte.
+      out.push({ stamp: existsSync(stampPath(fx)) ? readFileSync(stampPath(fx), 'utf8') : null, status: r.status, stdout: r.stdout.split(JSON.stringify(fx.dir).slice(1, -1)).join('<FX>') });
+      assert.ok(r.stdout.includes('Context at 310K'));
+    } finally { fx.cleanup(); }
+  }
+  assert.equal(out[0].status, out[1].status);
+  assert.equal(out[0].stdout, out[1].stdout);
+  assert.equal(out[0].stamp, '0', 'fresh stamp: the handler skipped the prune');
+  assert.notEqual(out[1].stamp, null, 'no stamp: the handler pruned and stamped');
+  assert.notEqual(out[1].stamp, '0');
 });

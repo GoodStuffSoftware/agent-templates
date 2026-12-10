@@ -32,6 +32,7 @@ All paths are under the state root (`--root DIR` moves it).
 | 3-line summary | `state/usage-analysis-latest.json` |
 | Status (last run, deferred days, errors) | `state/usage-analysis-status.json` |
 | Session records known to be old (the unattended check skips their stat; safe to delete) | `state/session-records-old.json` |
+| Last cleanup of subagent notice state (throttles it to once an hour; safe to delete) | `state/subagent-context-prune.stamp` |
 
 The layers merge as user > project > shipped. A project file can add scenarios scoped to its own repo (shown as `project:<label>/<id>`) and cannot set `environment`, `llm`, plan values, session ids or regexes. Fields the shipped file does not own are changed through `overrides`. The merge, the refusals and the schema are in `config/usage-analysis.example.json` and `scripts/lib/usage/config.mjs`.
 
