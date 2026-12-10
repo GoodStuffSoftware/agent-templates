@@ -45,6 +45,9 @@ import {
 } from './lib/lease-tmp.mjs';
 
 import { holdDenyMessage } from '../hooks/lib/release-watch-state.mjs';
+import {
+  classifyCommand, withTestConcurrency, withTestConcurrencyArgv, nodeTestFileCount, NODE_TEST_MANY,
+} from '../hooks/lib/resource-gate.mjs';
 
 export { resourceStatus, formatResourceStatus, acquireResources, reserveResource, unreserveResource, holdMine, resumeMine, releaseLease };
 
@@ -248,7 +251,11 @@ const signalNumber = (sig) => osConstants.signals[sig] ?? 0;
 
 // ---------------------------------------------------------------- run
 
-function defaultLabel(cmd) {
+function defaultLabel(cmd, shell = '') {
+  // A suite named file by file reads as the whole run, not as its first file.
+  const words = shell ? String(cmd[0] ?? '').trim().split(/\s+/) : cmd;
+  const files = nodeTestFileCount(words);
+  if (files >= NODE_TEST_MANY) return `node --test (${files} files)`;
   const toks = cmd.filter((t) => !t.startsWith('-')).slice(0, 2).map((t) => basename(t).slice(0, 40));
   return toks.join(' ') || 'command';
 }
@@ -381,14 +388,21 @@ export async function runUnderQueue({
       if (leased && lt.on && lease.dir) sweepStaleLeaseTmp({ base: lt.base, ledgerDir: lease.dir, staleMs: lt.staleMs, skip: [lease.id], now: io.now?.() ?? Date.now() });
     } catch { /* best effort: temp cleanup never changes the exit code */ }
   };
+  // A `node --test` run uses the box its lease declared, not every core but one.
+  let runCmd = cmd;
+  if (boxUnits > 0 && cmd.length) {
+    if (shell) runCmd = [withTestConcurrency(cmd[0], shell, boxUnits)];
+    else if (cmd.length === 1 && /\s/.test(cmd[0]) && !isFile(cmd[0])) runCmd = [withTestConcurrency(cmd[0], 'bash', boxUnits)];
+    else runCmd = withTestConcurrencyArgv(cmd, boxUnits);
+  }
   let plan;
   if (bash) {
-    childEnv[SHELL_COMMAND_ENV] = cmd[0];
+    childEnv[SHELL_COMMAND_ENV] = runCmd[0];
     plan = { file: bash, args: ['-c', `eval "$${SHELL_COMMAND_ENV}"`], verbatim: false, mode: 'bash' };
   } else if (pwsh) {
-    childEnv[SHELL_COMMAND_ENV] = cmd[0];
+    childEnv[SHELL_COMMAND_ENV] = runCmd[0];
     plan = { file: pwsh, args: ['-NoProfile', '-NonInteractive', '-Command', POWERSHELL_WRAPPER], verbatim: false, mode: 'powershell' };
-  } else plan = planCommand(cmd, env);
+  } else plan = planCommand(runCmd, env);
   const wantsProbe = Boolean(lease && !lease.off && request.monitored);
   const wantsReap = Boolean(lease && !lease.off && !lease.bound && request.reapTree !== false && lease.trackable);
   if (nativeOn && (wantsProbe || wantsReap)) {
@@ -608,6 +622,25 @@ function flagValue(args, i, name) {
   return v;
 }
 
+const wordQuote = (t) => (/^[\w@%+=:,./-]+$/.test(t) ? t : `'${String(t).replace(/'/g, `'\\''`)}'`);
+
+/**
+ * The class the gate's classifier gives a command that came with no --resource, --class or --bind-pid, or null.
+ * A hand-wrapped `node --test <whole suite>` then gets the suite's box, RAM and hold limit instead of one unit.
+ * Fails open: any error, an unknown class or no heavy class keeps the one-unit default.
+ */
+export function classFromCommand(command, shell, rules, { classify = classifyCommand, err = () => {}, cwd = process.cwd() } = {}) {
+  try {
+    const text = shell || command.length === 1 ? String(command[0]) : command.map((t) => wordQuote(String(t).replace(/\\/g, '/'))).join(' ');
+    const found = classify(text, { cwd, shell: shell || 'bash' });
+    const id = found?.heavy?.[0]?.class;
+    const klass = id ? classOf(rules, id) : null;
+    if (!klass) return null;
+    err(`resource-queue: no --resource given; sized as class ${id} (box ${Math.max(0, Math.trunc(klass.box ?? 0))})`);
+    return id;
+  } catch { return null; }
+}
+
 /** Parse and run argv (without node and script). Returns the exit code. */
 export async function cli(argv, io = {}) {
   const env = io.env ?? process.env;
@@ -652,9 +685,12 @@ export async function cli(argv, io = {}) {
       if (!command.length && !bindPid) throw new Error('run needs a command after "--" (or --bind-pid <pid> to hold for a running process)');
       if (shell && command.length !== 1) throw new Error(`--shell ${shell} takes exactly one command line (after "--" or, for powershell, in ${SHELL_COMMAND_ENV})`);
       const rules = io.rules ?? loadRules(env);
+      if (!resources.length && !cls && !bindPid && command.length) {
+        cls = classFromCommand(command, shell, rules, { classify: io.classify, err });
+      }
       const request = buildRequest({ resources, ram, cls }, rules);
       return await runUnderQueue({
-        request, label: label || (command.length ? defaultLabel(command) : `pid ${bindPid}`), cmd: command, maxWaitSeconds: maxWait, group, bindPid, shell,
+        request, label: label || (command.length ? defaultLabel(command, shell) : `pid ${bindPid}`), cmd: command, maxWaitSeconds: maxWait, group, bindPid, shell,
       }, { ...io, env, err, rules });
     }
     if (cmd === 'reserve') {
