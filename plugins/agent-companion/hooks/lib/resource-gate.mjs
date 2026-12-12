@@ -1037,8 +1037,8 @@ function segmentDir(command, start, cwd, shell, exists) {
   const pre = command.slice(0, start);
   if (!/(?:^|[\s;&|(])(?:cd|chdir|pushd|popd|sl|set-location|push-location|pop-location)(?=$|[\s;&|)])/i.test(pre)) return cwd;
   const lead = leadingCd(command, shell);
-  if (!lead || !lead.dir || lead.rest > start) return null;
-  if (/(?:^|[\s;&|(])(?:cd|chdir|pushd|popd|sl|set-location|push-location|pop-location)(?=$|[\s;&|)])/i.test(pre.slice(lead.rest))) return null;
+  if (!lead || !lead.dir || lead.cdEnd > start) return null; // a segment starts right after the `&&`, before the blank that lead.rest skips
+  if (/(?:^|[\s;&|(])(?:cd|chdir|pushd|popd|sl|set-location|push-location|pop-location)(?=$|[\s;&|)])/i.test(pre.slice(lead.cdEnd))) return null;
   let p = lead.dir;
   if (/[$`~*?%]/.test(p) || p === '-') return null;
   if (process.platform === 'win32') {
