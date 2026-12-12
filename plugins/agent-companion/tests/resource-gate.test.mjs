@@ -19,6 +19,7 @@ function fakeFs(files = {}, dirs = []) {
   return { exists: (p) => have.has(norm(p)), read: (p) => { const v = files[Object.keys(files).find((k) => norm(k) === norm(p))]; if (v === undefined) throw new Error('ENOENT'); return v; } };
 }
 const NOFS = fakeFs();
+const WORKERS_FLAG = '${AC_TEST_WORKERS:+--maxWorkers="$AC_TEST_WORKERS"}'; // the gate's env-driven vitest flag (empty when the queue exports no number)
 const CWD = '/work/app';
 const classes = (command, fs = NOFS, cwd = CWD) => classifyCommand(command, { cwd, ...fs }).heavy.map((h) => h.class);
 const heavy = (c, fs, cwd) => classes(c, fs, cwd).length > 0;
@@ -337,10 +338,13 @@ test('cloud: CLAUDE_CODE_REMOTE=true switches the gate off; any other value leav
 const dec = (command, opts = {}) => gateDecision(command, { cwd: CWD, env: { AGENT_COMPANION_HOME_OVERRIDE: '/nonexistent-home' }, ...NOFS, ...opts });
 
 test('decision: deny names the exact wrapped command and suggests run_in_background for a full suite', async () => {
-  const d = await dec('cd app && npx vitest run', { mode: 'deny' });
+  const d = await dec('cd app && npx vitest run', { mode: 'deny', ...fakeFs({}, ['/work/app/app']) });
   assert.equal(d.action, 'deny');
   assert.deepEqual(d.classes, ['vitest-full']);
-  assert.match(d.text, /^cd app && node '.*resource-queue\.mjs' run --class vitest-full --label vitest-full --shell bash -- 'npx vitest run --maxWorkers="\$\{AC_TEST_WORKERS:-8\}"'$/m, 'the exact command is on a line of its own');
+  // The folder exists and has no vitest config: the flag reads the number the queue exports (empty: no flag).
+  assert.match(d.text, /^cd app && node '.*resource-queue\.mjs' run --class vitest-full --label vitest-full --shell bash -- 'npx vitest run \$\{AC_TEST_WORKERS:\+--maxWorkers="\$AC_TEST_WORKERS"\}'$/m, 'the exact command is on a line of its own');
+  const unknown = await dec('cd app && npx vitest run', { mode: 'deny' });
+  assert.match(unknown.text, /^cd app && node '.*resource-queue\.mjs' run --class vitest-full --label vitest-full --shell bash -- 'npx vitest run'$/m, 'a folder that cannot be checked gets no flag');
   assert.match(d.text, /run_in_background: true/);
   assert.match(d.text, /10-minute foreground limit/);
   const lint = await dec('npx eslint .', { mode: 'deny' });
@@ -1181,7 +1185,7 @@ test('test concurrency: a whole-directory node --test is wrapped with the lease 
 test('test concurrency: only the node --test segment changes, in a line with other heavy commands', async () => {
   const rw = await dec('npm ci && node --test tests/ && npx vitest run', { mode: 'rewrite' });
   assert.equal(rw.action, 'rewrite');
-  assert.equal(queuedBody(rw.command), `npm ci && node --test ${BOX_FLAG} tests/ && npx vitest run`);
+  assert.equal(queuedBody(rw.command), `npm ci && node --test ${BOX_FLAG} tests/ && npx vitest run ${WORKERS_FLAG}`);
   const two = await dec('node --test tests/ && node --test other/', { mode: 'rewrite' });
   assert.equal(queuedBody(two.command), `node --test ${BOX_FLAG} tests/ && node --test ${BOX_FLAG} other/`);
 });
