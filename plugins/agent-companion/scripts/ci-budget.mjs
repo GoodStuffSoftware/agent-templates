@@ -82,7 +82,7 @@ import {
   processSnapshot, realKill, treeFile, planReap,
 } from './lib/reaper.mjs';
 import {
-  LIVE_DEFAULTS, overDeclared, hardCapRate, normalizeLive, usageKeys, readUse, writeUse, removeUse, measureOf, makeUseTracker, appendUsage, expectedFor, holdLimitFor, effectiveBox, useFile,
+  LIVE_DEFAULTS, overDeclared, sustainedPeak, hardCapRate, normalizeLive, usageKeys, readUse, writeUse, removeUse, measureOf, makeUseTracker, appendUsage, expectedFor, holdLimitFor, effectiveBox, useFile,
   PROG_DEFAULTS, progFile, readProg, writeProg, procIo, makeProgressTracker, stuckOf,
 } from './lib/live-capacity.mjs';
 import { opt } from '../hooks/lib/context.mjs';
@@ -753,6 +753,13 @@ function normResources(v) {
   return out;
 }
 
+// The test workers a run lease was told to start (cpu.testWorkers): lease-<id>.tw holds one integer. A later run counts them
+// for the lease until it is warm (scripts/lib/test-workers.mjs); a lease without the file, or an old one, counts as before.
+const twFile = (dir, id) => join(dir, `lease-${id}.tw`);
+function readTw(file) {
+  try { const n = Math.trunc(Number(readFileSync(file, 'utf8').trim())); return n > 0 && n < 100_000 ? n : null; } catch { return null; }
+}
+
 // The activity sidecar of a monitored run lease: "<sampledAt> <activeAt>" in epoch ms.
 function readAct(file) {
   try {
@@ -854,9 +861,10 @@ function alertInput(ctx, state, load, now, whyById = {}) {
   const needGrant = tickets.some((q) => q.waitedMs >= ALERT_DEFAULTS.freezeWaitMs);
   // Leases the wrapper flagged as far over their declared size (use.over), with the action taken: the lease-over-declared alert.
   const over = state.leases.filter((l) => l.measure?.over === true && trustedMeasure(l)).map((l) => ({
-    id: l.id, label: l.label || '', declared: declaredOf(ctx, l), measured: Math.round(inJob(ctx, l) * 100) / 100, action: rateActionText(ctx, l.measure),
+    id: l.id, label: l.label || '', declared: declaredOf(ctx, l), measured: Math.round(inJob(ctx, l) * 100) / 100, ...(l.measure.trig != null ? { triggered: l.measure.trig } : {}), action: rateActionText(ctx, l.measure),
+    ...(l.cls ? { cls: l.cls } : {}),
   }));
-  return { box: { held: t.held, capacity: ctx.budget }, queue: tickets, cpu, over, lastGrantAt: needGrant ? lastGrantAt(ctx.dir) : null };
+  return { box: { held: t.held, capacity: ctx.budget }, queue: tickets, cpu, over, overloadThreshold: overloadThreshold(ctx), lastGrantAt: needGrant ? lastGrantAt(ctx.dir) : null };
 }
 
 /**
@@ -1044,6 +1052,8 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
       if (e.kind === 'full' && d.kind === 'run') e.kind = 'run';
       e.actFile = join(ctx.dir, `lease-${m[1]}.act`);
       e.act = readAct(e.actFile);
+      // Only a young lease needs it: the count stops mattering once the lease is warm (live capacity's warm-up is 33 s).
+      e.testWorkers = e.kind === 'run' && ctx.now() - num(e.startedAt) < 120_000 ? readTw(twFile(ctx.dir, m[1])) : null;
       e.useFile = useFile(ctx.dir, m[1]);
       // Live capacity: the wrapper's measured usage of this lease (sidecar) and what the job was expected to need.
       e.expCpu = d.expCpu == null ? null : Math.max(0, num(d.expCpu));
@@ -1075,7 +1085,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         staleEntries.push({ ...e, type: 'lease', stale: why });
         // A cheap sweep (status, heartbeat) never asks the process table: a stale heartbeat with a live pid is left for a full sweep.
         if (reclaim && !(cheap && why === 'heartbeat is stale')) {
-          const won = dropFile(file, hbFile, e.actFile, liveFile, e.useFile, e.progFile, tmpNoteFile(ctx.dir, e.id));
+          const won = dropFile(file, hbFile, e.actFile, liveFile, e.useFile, e.progFile, tmpNoteFile(ctx.dir, e.id), twFile(ctx.dir, e.id));
           mirrorLease(ctx, e.id, null);
           endedLeases.push(e);
           if (won) { // only the process that removed it reports and logs it
@@ -1120,7 +1130,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         if (v && !v.keep && reclaim) {
           // The tombstone first, so the owner's heartbeat does not put the lease back.
           writeTombstone(ctx, m[1], e.pid);
-          const won = dropFile(file, hbFile, e.actFile, liveFile, e.useFile, e.progFile, tmpNoteFile(ctx.dir, e.id));
+          const won = dropFile(file, hbFile, e.actFile, liveFile, e.useFile, e.progFile, tmpNoteFile(ctx.dir, e.id), twFile(ctx.dir, e.id));
           mirrorLease(ctx, e.id, null);
           endedLeases.push(e);
           if (won) reclaimed.push({ type: 'lease', pid: e.pid, worktree: e.worktree, why: `rule ${v.rule}` });
@@ -1229,7 +1239,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         try { if (Date.now() - statSync(join(ctx.dir, name)).mtimeMs > 60_000) tryUnlink(join(ctx.dir, name)); } catch { /* gone */ }
         continue;
       }
-      const m = /^lease-([0-9a-f]+)\.(?:hb|act|cleared|use|prog)$/.exec(name);
+      const m = /^lease-([0-9a-f]+)\.(?:hb|act|cleared|use|prog|tw)$/.exec(name);
       if (!m || leaseIds.has(m[1])) continue;
       if (name.endsWith('.cleared') && tombstoneHeld(ctx, join(ctx.dir, name))) continue;
       try { if (Date.now() - statSync(join(ctx.dir, name)).mtimeMs > 300_000) tryUnlink(join(ctx.dir, name)); } catch { /* gone */ }
@@ -1561,7 +1571,26 @@ function createLease(ctx, {
   // Rate control (ADR 0015): a warm lease far over its declared size is flagged, and on Windows demoted (cpu.rateControl)
   // until it has been back under for UNDER_TICKS ticks. No timer: it runs inside track(), the reap tick that already exists.
   const UNDER_TICKS = 2;
-  const rateState = { over: false, under: 0, want: null, rate: null, refused: null };
+  const rateState = { over: false, under: 0, want: null, rate: null, refused: null, trig: null, pending: false };
+  let rateSeq = 0; // the number of the newest rate request: an older answer is dropped
+  const rateErrText = () => String(rateState.refused ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  // The answer to rate request `seq` arrived (r: {ok, reason} or null). It counts only while the lease is live and it is still
+  // the current request; it then updates .use in place (never creating it: after release the file stays gone).
+  function settleRate(seq, key, r) {
+    if (released || disowned || seq !== rateSeq) return;
+    rateState.pending = false;
+    if (r && r.ok) { rateState.rate = key; rateState.refused = null; } else {
+      rateState.refused = r?.reason || 'no answer from the helper';
+      ctx.log(`ci-budget: the CPU rate request for lease ${id} was refused (${rateState.refused}); the lease runs on at its current rate.`);
+    }
+    try {
+      const cur = JSON.parse(readFileSync(useFile(ctx.dir, id), 'utf8')); // throws when the file is gone
+      delete cur.rate; delete cur.rateErr; delete cur.ratePend;
+      if (rateState.rate) cur.rate = rateState.rate;
+      if (rateState.refused) cur.rateErr = rateErrText();
+      writeUse(ctx.dir, id, cur);
+    } catch { /* no .use to update: the next track() writes the new state */ }
+  }
   const rateWant = (declared) => {
     const mode = ctx.rateControl === 'off' || ctx.rateControl === 'hard' ? ctx.rateControl : 'weight';
     if (mode === 'off') return null;
@@ -1570,26 +1599,34 @@ function createLease(ctx, {
   const rateLabel = (w) => (w ? (w.cap != null ? `cap:${w.cap}` : `weight${w.weight}`) : null);
   function rateStep(u, declared) {
     const warm = u.n >= lc(ctx).warmN;
-    const peak = Math.max(0, ...u.win);
-    const over = overDeclared(peak, declared, { warm });
-    if (over) { rateState.over = true; rateState.under = 0; } else if (rateState.over && warm) {
+    // Sustained, not a burst: the lowest of the last sustainN samples must be past the limit, and the newest must be
+    // above the declared size. A flagged lease is let go at the first sample at or under its declared size (ADR 0015).
+    const latest = Number.isFinite(Number(u.cpu)) ? Number(u.cpu) : 0;
+    const level = sustainedPeak(u.win, lc(ctx).sustainN ?? 2);
+    const over = latest > declared && overDeclared(level, declared, { warm });
+    if (over) {
+      if (!rateState.over) rateState.trig = Math.round(level * 100) / 100;
+      rateState.over = true; rateState.under = 0;
+    } else if (rateState.over && warm && overDeclared(latest, declared, { warm }) && latest > declared) {
+      rateState.under = 0; // already flagged: the newest sample alone keeps it
+    } else if (rateState.over && warm) {
       rateState.under += 1;
-      if (rateState.under >= UNDER_TICKS) rateState.over = false;
+      if (latest <= declared || rateState.under >= UNDER_TICKS) rateState.over = false;
     }
+    if (!rateState.over) rateState.trig = null;
     const want = rateState.over ? rateWant(declared) : null;
     const key = rateLabel(want);
     if (typeof ctx.jobRate === 'function' && ctx.rateControl !== 'off' && key !== rateLabel(rateState.want)) {
-      rateState.want = want; rateState.refused = null;
+      rateState.want = want; rateState.refused = null; rateState.pending = true;
+      const seq = rateSeq += 1;
       let p = null;
       try { p = ctx.jobRate(want); } catch { p = null; }
-      Promise.resolve(p).then((r) => {
-        if (r && r.ok) { rateState.rate = key; return; }
-        rateState.refused = r?.reason || 'no answer from the helper';
-        ctx.log(`ci-budget: the CPU rate request for lease ${id} was refused (${rateState.refused}); the lease runs on at its current rate.`);
-      }).catch(() => {});
+      Promise.resolve(p).then((r) => settleRate(seq, key, r), () => settleRate(seq, key, null)).catch(() => {});
     }
-    if (rateState.over) u.over = true;
+    if (rateState.over) { u.over = true; if (rateState.trig != null) u.trig = rateState.trig; }
     if (rateState.rate) u.rate = rateState.rate;
+    if (rateState.refused) u.rateErr = rateErrText();
+    if (rateState.pending) u.ratePend = true;
   }
   let trackChanged = false; let lastPidKey = null; let lastJobKey = null; let lastCores = null; // change signal of track()
   const progress = makeProgressTracker(PROG_DEFAULTS, { ioOf: procIo }); // stuck-holder detector: cpu / io / spawn / output, fed by track()
@@ -1645,6 +1682,12 @@ function createLease(ctx, {
     get disowned() { return disowned; },
     /** Notice a release from outside now (the wrapper's timers call this; the heartbeat thread usually got there first). */
     checkCleared() { if (!disowned && !released && !existsSync(file) && existsSync(clearedFile)) onCleared(); return disowned; },
+    /** Record the test workers this run was told to start, so a run granted right after counts them (see readTw). Best effort. */
+    noteTestWorkers(n) {
+      const w = Math.trunc(Number(n));
+      if (released || !(w > 0)) return;
+      try { writeFileSync(twFile(ctx.dir, id), String(w)); } catch { /* best effort: the next run counts the declared size */ }
+    },
     /** The child produced `bytes` of output (a progress signal; unused while the wrapper inherits stdio). */
     noteOutput(bytes) { progress.noteOutput(bytes, ctx.now()); },
     bound: bindPid > 0, boundPid: bindPid,
@@ -1673,10 +1716,11 @@ function createLease(ctx, {
       tryUnlink(useFile(ctx.dir, id));
       tryUnlink(progFile(ctx.dir, id));
       tryUnlink(tmpNoteFile(ctx.dir, id));
+      tryUnlink(twFile(ctx.dir, id));
       tryUnlink(clearedFile);
       if (ukey && liveOn(ctx)) { // one history row per measured run (null when the run was too short to trust)
         try {
-          const row = tracker.row({ key: ukey, key2, cls, repo: ctx.repo, label, project: ctx.project || '', declared: rec.units + rec.heavy * ctx.heavyCost, durMs: Math.max(0, ctx.now() - t0) }, ctx.now());
+          const row = tracker.row({ key: ukey, key2, cls, repo: ctx.repo, label, project: ctx.project || '', declared: rec.units + rec.heavy * ctx.heavyCost, durMs: Math.max(0, ctx.now() - t0), ...(rateState.refused && !rateState.rate ? { rateErr: rateErrText() } : {}) }, ctx.now());
           if (row) appendUsage(ctx.dir, row);
         } catch { /* best effort */ }
       }
@@ -2877,13 +2921,19 @@ function readTmpNote(dir, id) {
   try { return readFileSync(tmpNoteFile(dir, id), 'utf8').trim() || null; } catch { return null; }
 }
 
-/** What was done about a lease that is over its declared size: "demoted (weight 1)", "capped at 3.1 cores", or "flagged only". "" when it is not over. */
+/**
+ * What was done about a lease that is over its declared size: "demoted (weight 1)", "capped at 3.1 cores", "demotion pending"
+ * (the request is out, no answer yet), "not demoted: <reason>" (the answer was a refusal), or "flagged only" (rate control off,
+ * or no job meter on this platform: no request was made). "" when it is not over.
+ */
 function rateActionText(ctx, m) {
   if (!m || m.over !== true) return '';
   const r = typeof m.rate === 'string' ? m.rate : '';
   if (/^weight\d$/.test(r)) return `demoted (weight ${r.slice(6)})`;
   const cap = /^cap:(\d+)$/.exec(r);
   if (cap) return `capped at ${Math.round((Number(cap[1]) / 10000) * Number(ctx.cores) * 10) / 10} cores`;
+  if (typeof m.rateErr === 'string' && m.rateErr) return `not demoted: ${m.rateErr}`;
+  if (m.ratePend === true) return 'demotion pending';
   return 'flagged only';
 }
 
@@ -2901,6 +2951,7 @@ function holderOut(ctx, l, units, stale, now) {
     overDeclared: l.measure?.over === true, rateAction: rateActionText(ctx, l.measure),
     measured: l.measure ? { cpu: l.measure.cpu, ramMb: l.measure.ramMb, n: l.measure.n, ageMs: l.measure.ageMs, warm: l.measure.warm, fresh: l.measure.fresh, ...(l.measure.src ? { src: l.measure.src } : {}) } : null,
     expected: l.expCpu != null ? { cpu: l.expCpu, ramMb: l.expRamMb || 0 } : null,
+    testWorkers: l.testWorkers ?? null,
     ageMs: Math.max(0, now - num(l.startedAt)), heartbeatAgeMs: Math.max(0, now - hb),
     lastActivityAt: l.act ? l.act.activeAt : null, idleMs: l.act ? Math.max(0, now - l.act.activeAt) : null,
     stale: stale || null, group: l.group || '', bound: l.boundPid > 0, boundPid: l.boundPid > 0 ? l.boundPid : null,
@@ -3205,7 +3256,7 @@ export function releaseLease(opts = {}) {
   const e = uniq[0];
   const wasAlive = ctx.isAlive(e.pid) || (e.boundPid > 0 && ctx.isAlive(e.boundPid));
   writeTombstone(ctx, e.id, e.pid);
-  const won = dropFile(e.file, e.hbFile, e.actFile, join(ctx.dir, `lease-${e.id}.live`), useFile(ctx.dir, e.id), progFile(ctx.dir, e.id), tmpNoteFile(ctx.dir, e.id));
+  const won = dropFile(e.file, e.hbFile, e.actFile, join(ctx.dir, `lease-${e.id}.live`), useFile(ctx.dir, e.id), progFile(ctx.dir, e.id), tmpNoteFile(ctx.dir, e.id), twFile(ctx.dir, e.id));
   mirrorLease(ctx, e.id, null);
   if (won) noteClear(ctx, e, 'lease', 'manual', {
     by: 'manual', session: ctx.session || null, byPid: num(ctx.env.CLAUDE_PID) || null, wasAlive,

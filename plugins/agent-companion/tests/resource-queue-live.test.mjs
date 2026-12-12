@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resourceStatus, formatResourceStatus, ourCpu, makeTickSchedule, reapSettings, sweepLedger } from '../scripts/ci-budget.mjs';
 import {
-  LIVE_DEFAULTS, overDeclared, hardCapRate, normalizeLive, percentile, usageKeys, measureOf, sampleUse, makeUseTracker, expectedFor, effectiveBox,
+  LIVE_DEFAULTS, overDeclared, sustainedPeak, hardCapRate, normalizeLive, percentile, usageKeys, measureOf, sampleUse, makeUseTracker, expectedFor, effectiveBox,
   appendUsage, usageFile, useFile, readUse, PROG_DEFAULTS, procIo, sampleProgress, makeProgressTracker, stuckOf,
 } from '../scripts/lib/live-capacity.mjs';
 import { parsePsTime, parsePsOutput, parseWinJson, readTree, treeFile } from '../scripts/lib/reaper.mjs';
@@ -768,13 +768,10 @@ test('rate control: a lease declared 1 that measures 6 cores once warm gets weig
     assert.equal(h.overDeclared, true);
     assert.equal(h.rateAction, 'demoted (weight 1)');
     assert.match(formatResourceStatus(resourceStatus({ ...w.opts })), /OVER \+5, demoted \(weight 1\)/);
-    // back to 1 core: the window still holds a 6 until winN quiet ticks have passed (that tick is the first under), the next one restores it
-    pump(w, rt, a, 1, LIVE_DEFAULTS.winN);
-    await settle();
-    assert.equal(calls.length, 1, 'the window forgets the peak, but one under tick is not enough');
+    // back to 1 core (declared 1): the first sample at or under the declared size lets the lease go, whatever the window holds
     pump(w, rt, a, 1, 1);
     await settle();
-    assert.deepEqual(calls, [{ weight: 1 }, null], 'two quiet ticks: back to the neutral weight');
+    assert.deepEqual(calls, [{ weight: 1 }, null], 'one tick at declared: back to the neutral weight');
     h = boxHolder(w, 'hog');
     assert.equal(h.overDeclared, false);
     assert.equal(h.rateAction, '');
@@ -782,17 +779,68 @@ test('rate control: a lease declared 1 that measures 6 cores once warm gets weig
   } finally { w.done(); }
 });
 
-test('rate control: a brief dip while over does not restore the weight (hysteresis)', async () => {
+test('rate control: a dip that stays above the declared size does not restore the weight for one tick (hysteresis)', async () => {
   const { w, calls } = rateWorld();
   try {
     const rt = fakeProcs();
     const a = await w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
     warm(w, rt, a, 6, 4);
-    pump(w, rt, a, 1, LIVE_DEFAULTS.winN); pump(w, rt, a, 6, 1); pump(w, rt, a, 1, 2);
+    pump(w, rt, a, 3, 1); pump(w, rt, a, 6, 2);
     await settle();
-    assert.deepEqual(calls, [{ weight: 1 }]);
+    assert.deepEqual(calls, [{ weight: 1 }], 'one tick at 3 cores (declared 1) keeps the flag, the next 6 keeps it');
     a.release();
   } finally { w.done(); }
+});
+
+test('rate control: one burst is not sustained overuse, two samples in a row are', async () => {
+  const { w, calls } = rateWorld();
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'spiky', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 1, 4);
+    pump(w, rt, a, 12, 1); // one startup spike
+    await settle();
+    assert.deepEqual(calls, [], 'a single sample past the limit asks for nothing');
+    assert.equal(boxHolder(w, 'spiky').overDeclared, false);
+    pump(w, rt, a, 1, 3);
+    await settle();
+    assert.deepEqual(calls, [], 'and the spike leaving the window changes nothing');
+    pump(w, rt, a, 12, 2); // now it holds
+    await settle();
+    assert.deepEqual(calls, [{ weight: 1 }]);
+    assert.equal(boxHolder(w, 'spiky').overDeclared, true);
+    a.release();
+  } finally { w.done(); }
+});
+
+test('rate control: a lease whose newest sample is at its declared size is let go at once, and the alert reports the figure that triggered it', async () => {
+  const { w, calls } = rateWorld();
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 8, label: 'suite', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 24, 5);
+    await settle();
+    assert.deepEqual(calls, [{ weight: 1 }], 'declared 8, steady 24: caught and demoted');
+    pump(w, rt, a, 24, 1); // the accepted rate shows on the next record
+    const open = resourceStatus({ ...w.opts }).alerts.filter((x) => x.kind === 'lease-over-declared');
+    assert.equal(open.length, 1);
+    assert.match(open[0].summary, /ran at 24 cores \(declared 8\), now 24: demoted \(weight 1\)/);
+    pump(w, rt, a, 2, 1);
+    await settle();
+    assert.deepEqual(calls, [{ weight: 1 }, null], 'one tick back under declared restores the weight');
+    assert.equal(boxHolder(w, 'suite').overDeclared, false);
+    w.t += 61_000; // the alert check runs at most once a minute
+    assert.equal(resourceStatus({ ...w.opts }).alerts.filter((x) => x.kind === 'lease-over-declared').length, 0, 'the alert closes');
+    a.release();
+  } finally { w.done(); }
+});
+
+test('sustainedPeak: the lowest of the last n samples, 0 until n exist', () => {
+  assert.equal(sustainedPeak([1, 12], 2), 1);
+  assert.equal(sustainedPeak([1, 12, 12], 2), 12);
+  assert.equal(sustainedPeak([12], 2), 0);
+  assert.equal(sustainedPeak([], 2), 0);
+  assert.equal(sustainedPeak([12, 12, 1]), 1, 'default is LIVE_DEFAULTS.sustainN');
 });
 
 test('rate control: "off" sends nothing and never flags a rate, "hard" sends the cap, a refusal is logged and the lease runs on', async () => {
@@ -825,9 +873,109 @@ test('rate control: "off" sends nothing and never flags a rate, "hard" sends the
     await settle();
     assert.equal(refused.calls.length, 1, 'asked once, not every tick');
     assert.ok(refused.w.lines.some((l) => /rate request .* refused \(error 50\); the lease runs on/.test(l)));
-    assert.equal(boxHolder(refused.w, 'hog').rateAction, 'flagged only');
+    assert.equal(boxHolder(refused.w, 'hog').rateAction, 'not demoted: error 50', 'a refusal says why, not "flagged only"');
     a.release();
   } finally { refused.w.done(); }
+});
+
+// ---- the answer to a rate request reaches .use, the alert and the usage row (queue sizing plan, stage 2)
+
+/** A helper whose answers the test controls: each request waits for resolve(i, reply). */
+function slowRateWorld(extra = {}) {
+  const calls = []; const resolvers = [];
+  const w = world({ cores: 32, budget: 16, jobRate: (want) => { calls.push(want); return new Promise((res) => { resolvers.push(res); }); }, ...extra });
+  return { w, calls, answer: (i, reply) => resolvers[i](reply) };
+}
+const useOf = (w, lease) => readUse(w.dir, lease.id);
+const usageRows = (w) => (existsSync(usageFile(w.dir)) ? readFileSync(usageFile(w.dir), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+
+test('rate answer: pending until the answer, then .use and the alert carry the new rate in the same tick, with no later sample', async () => {
+  const { w, calls, answer } = slowRateWorld();
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 6, 5);
+    assert.equal(calls.length, 1);
+    assert.equal(useOf(w, a).ratePend, true);
+    assert.equal(useOf(w, a).rate, undefined);
+    assert.equal(boxHolder(w, 'hog').rateAction, 'demotion pending');
+    answer(0, { ok: true });
+    await settle();
+    assert.equal(useOf(w, a).rate, 'weight1', 'the answer is in .use before the next track()');
+    assert.equal(useOf(w, a).ratePend, undefined);
+    assert.equal(boxHolder(w, 'hog').rateAction, 'demoted (weight 1)');
+    a.release();
+  } finally { w.done(); }
+});
+
+test('rate answer: a refusal puts its reason in .use (clipped), the alert and the usage row', async () => {
+  const { w, calls, answer } = slowRateWorld();
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'hog job 1', cls: 'tests', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 6, 5);
+    answer(0, { ok: false, reason: `no job meter ${'x'.repeat(200)}` });
+    await settle();
+    assert.equal(calls.length, 1);
+    const u = useOf(w, a);
+    assert.equal(u.rate, undefined);
+    assert.equal(u.rateErr.length, 80);
+    assert.match(boxHolder(w, 'hog job 1').rateAction, /^not demoted: no job meter x+$/);
+    const open = resourceStatus({ ...w.opts }).alerts.filter((x) => x.kind === 'lease-over-declared');
+    assert.match(open[0].summary, /not demoted: no job meter/);
+    a.release();
+    const rows = usageRows(w);
+    assert.equal(rows.length, 1);
+    assert.match(rows[0].rateErr, /^no job meter x+$/);
+  } finally { w.done(); }
+});
+
+test('rate answer: an answer after the lease was released writes nothing and recreates no file', async () => {
+  const { w, answer } = slowRateWorld();
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 6, 5);
+    assert.equal(useOf(w, a).ratePend, true);
+    a.release();
+    assert.equal(existsSync(useFile(w.dir, a.id)), false);
+    answer(0, { ok: true });
+    await settle();
+    assert.equal(existsSync(useFile(w.dir, a.id)), false, 'a late answer must not bring .use back');
+    assert.deepEqual(w.files(/\.use(\.|$)/), []);
+  } finally { w.done(); }
+});
+
+test('rate answer: an answer to an older request is dropped when the current request is another', async () => {
+  const { w, calls, answer } = slowRateWorld();
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 6, 5);
+    pump(w, rt, a, 1, 1); // back under: a second request (restore) goes out while the first is unanswered
+    assert.deepEqual(calls, [{ weight: 1 }, null]);
+    answer(0, { ok: false, reason: 'old refusal' });
+    await settle();
+    assert.equal(useOf(w, a).rateErr, undefined, 'the stale answer changes nothing');
+    assert.equal(useOf(w, a).ratePend, true, 'the current request is still pending');
+    answer(1, { ok: true });
+    await settle();
+    assert.equal(useOf(w, a).ratePend, undefined);
+    a.release();
+  } finally { w.done(); }
+});
+
+test('rate answer: rate control off gives no pending and no refusal text, only "flagged only"', async () => {
+  const { w, calls } = slowRateWorld({ rateControl: 'off' });
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 6, 5);
+    assert.deepEqual(calls, []);
+    assert.equal(useOf(w, a).ratePend, undefined);
+    assert.equal(boxHolder(w, 'hog').rateAction, 'flagged only');
+    a.release();
+  } finally { w.done(); }
 });
 
 test('rate control off Windows (no helper): nothing is sent, the lease is flagged and the alert opens and closes', async () => {
@@ -839,7 +987,7 @@ test('rate control off Windows (no helper): nothing is sent, the lease is flagge
     assert.equal(boxHolder(w, 'hog').rateAction, 'flagged only');
     const open = resourceStatus({ ...w.opts }).alerts.filter((x) => x.kind === 'lease-over-declared');
     assert.equal(open.length, 1);
-    assert.match(open[0].summary, /\[hog\] uses 6 cores, declared 1: flagged only/);
+    assert.match(open[0].summary, /\[hog\] ran at 6 cores \(declared 1\), now 6: flagged only/);
     pump(w, rt, a, 1, LIVE_DEFAULTS.winN + 2);
     w.t += 61_000; // the alert check runs at most once a minute
     assert.equal(resourceStatus({ ...w.opts }).alerts.filter((x) => x.kind === 'lease-over-declared').length, 0, 'back under: closed');

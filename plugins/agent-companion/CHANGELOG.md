@@ -2,6 +2,15 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.17 — 2026-12-12
+
+- **The queue flags a lease for sustained overuse, not one burst.** A lease is marked over-declared (and, on Windows, demoted) only when its last two samples in a row, about 50 seconds, are both past the limit, so a startup spike no longer triggers it. The first sample at or under the declared size restores the weight at once, where before it took about 150 seconds.
+- **The over-declared alert shows what triggered it.** It reads "ran at 12 cores (declared 4), now 1.4" instead of only the current figure.
+- **Alerts say what happened to a demotion.** An over-size alert now reads "demoted", "demotion pending" or "not demoted: <reason>", and the reason is kept in the run's usage record. "Flagged only" is left for rate control switched off and for non-Windows machines.
+- **No duplicate alerts.** Two processes checking at the same moment now write one opening and one resolved entry. A check that finds the lock held skips its turn, and a lock left by a crash is cleared after 10 seconds.
+- **Quieter sessions.** An over-size alert for a run with a class shows in `status` but not in the line every session gets, unless the machine is overloaded. Runs without a class still reach every session, and every alert is still logged.
+- **Vitest runs start only the workers the machine can spare.** When a queued `vitest` or `npx vitest` run is granted, the queue adds `--maxWorkers`, sized from the cores free at that moment (never below 4 or the run's box, never above what vitest would use alone), and exports the number as `AC_TEST_WORKERS` for project configs. It adds nothing when the command or the project's vitest config sets its own workers, a minimum, a pool, file parallelism or a browser run, or when the queue has no number, so the project's own limit always wins. Turn it off with `cpu.testWorkers.enabled: false`.
+
 ## 0.36.16 — 2026-12-10
 
 - **A second `gh run watch` on the same run is refused.** Thirteen parallel watchers on one run used up the account's GitHub API limit and stalled every agent's `gh` calls. While one call watches a run or PR (`gh run watch`, `gh pr checks --watch`), any other caller's watch of the same repo and run or PR is refused with a pointer to `pr-wait.mjs`, and so are two watches of one target in a single command. A watch with no `--interval`, or under 30, silently runs with `--interval 30`. The new option `gh_watch_guard` is `deny` by default; `off` turns it off.
