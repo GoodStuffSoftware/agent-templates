@@ -976,7 +976,10 @@ function vitestFlagSite(ws, ctx = null) {
     }
   } else if (VITEST_PM.has(b)) {
     i += 1;
-    if (['exec', 'x', 'dlx'].includes(unq(ws[i] ?? ''))) i += 1;
+    const sub = unq(ws[i] ?? '');
+    if (['exec', 'x', 'dlx'].includes(sub)) i += 1;
+    // npm keeps options placed after the command for itself unless a `--` comes first; the flag would be lost (and warned about)
+    if (b === 'npm' && ['exec', 'x'].includes(sub) && unq(ws[i] ?? '') !== '--') return null;
     if (unq(ws[i] ?? '') === '--') i += 1;
   }
   if (i >= ws.length || baseName(unq(ws[i])) !== 'vitest') return null;

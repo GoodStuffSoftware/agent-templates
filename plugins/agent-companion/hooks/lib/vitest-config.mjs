@@ -7,6 +7,7 @@
 // spawned. `ctx` is { cwd, env, exists, read }; all but cwd have defaults.
 
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { builtinModules } from 'node:module';
 import { dirname, isAbsolute, resolve, join } from 'node:path';
 
 const EXTS = ['ts', 'mts', 'cts', 'js', 'mjs', 'cjs'];
@@ -19,6 +20,48 @@ export const CONFIG_LIMIT_WORDS = /\b(?:maxWorkers|minWorkers|maxThreads|minThre
 // A config that builds on a file next to it (`from './base'`, `import('../x')`, `require('./y')`), or on a computed path.
 const CONFIG_RELATIVE = /\b(?:from|import|require)\s*\(?\s*['"`]\.{1,2}(?:[\\/]|['"`])/;
 const CONFIG_DYNAMIC = /\b(?:import|require)\s*\(\s*[^'"`\s)]/;
+// Settings taken from elsewhere by package name or alias: a re-export, `createRequire`, a module taken as the whole config
+// (`module.exports = require('@acme/cfg')`, `defineConfig(await import('~/cfg'))`, a spread of one).
+const CONFIG_REEXPORT = /\bexport\s+(?:\*(?:\s+as\s+[\w$]+)?|\{[^}]*\})\s*from\b|\bcreateRequire\b/;
+const CONFIG_INLINE_MODULE = /(?:\bmodule\.exports\s*=|\bexport\s+default\b|\b(?:defineConfig|defineProject|mergeConfig)\s*\(|\.\.\.|\b(?:test|extends)\s*:)\s*(?:await\s+)?(?:require|import)\s*\(/;
+const IMPORT_BINDINGS = /\bimport\s+(?:type\s+)?([^'"`;()]+?)\s+from\s*['"]([^'"]+)['"]/g;
+const REQUIRE_BINDINGS = /\b(?:const|let|var)\s+([^=;]+?)\s*=\s*(?:await\s+)?(?:require|import)\s*\(\s*['"]([^'"]+)['"]/g;
+// Packages whose bindings are tools, not settings: vite, vitest, their plugins, Node itself.
+const TOOL_SPEC = /^(?:node:|vite(?:st)?(?:\/|$)|@vitest\/|@vitejs\/)/;
+const NODE_BUILTIN = new Set(builtinModules);
+
+const isToolSpec = (spec) => TOOL_SPEC.test(spec) || NODE_BUILTIN.has(spec) || /^\.{1,2}(?:[\\/]|$)/.test(spec);
+
+/** The names an import clause or a destructuring pattern binds: `a, { b as c, d: e }, * as f` gives a, c, e, f. */
+function boundNames(clause) {
+  const names = [];
+  for (const part of clause.replace(/[{}]/g, ',').split(',')) {
+    const p = part.trim();
+    if (!p) continue;
+    const tail = /(?:\bas\s+|:\s*)([\w$]+)$/.exec(p);
+    const m = tail ?? /^(?:\*\s+as\s+)?([\w$]+)$/.exec(p);
+    if (m) names.push(m[1]);
+  }
+  return names;
+}
+
+/** True when the config takes its settings from a package or alias module: a re-export, or an imported binding used as (or spread into) the config. */
+function usesSharedConfig(t) {
+  if (CONFIG_REEXPORT.test(t) || CONFIG_INLINE_MODULE.test(t)) return true;
+  const names = new Set();
+  for (const re of [IMPORT_BINDINGS, REQUIRE_BINDINGS]) {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(t))) if (!isToolSpec(m[2])) for (const n of boundNames(m[1])) names.add(n);
+  }
+  for (const n of names) {
+    const id = n.replace(/\$/g, '\\$');
+    const as = `(?<![\\w$])${id}(?![\\w$])`;
+    const used = new RegExp(`(?:\\.\\.\\.\\s*|\\bexport\\s+default\\s+|\\bmodule\\.exports\\s*=\\s*|\\b(?:defineConfig|defineProject|mergeConfig)\\s*\\(\\s*|\\b(?:test|extends)\\s*:\\s*)${as}`);
+    if (used.test(t)) return true;
+  }
+  return false;
+}
 
 const ENV_LIMIT = /^VITEST_(?:MIN|MAX)_(?:WORKERS|THREADS|FORKS)$/;
 const unq = (w) => String(w).replace(/^["']|["']$/g, '');
@@ -57,7 +100,7 @@ export function configTextLimit(text) {
   if (t.length > MAX_CONFIG_CHARS) return 'config too large to read';
   const m = CONFIG_LIMIT_WORDS.exec(t);
   if (m) return `config mentions ${m[0]}`;
-  if (CONFIG_RELATIVE.test(t) || CONFIG_DYNAMIC.test(t)) return 'config builds on another file';
+  if (CONFIG_RELATIVE.test(t) || CONFIG_DYNAMIC.test(t) || usesSharedConfig(t)) return 'config builds on another file';
   return '';
 }
 

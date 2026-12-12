@@ -272,6 +272,45 @@ test('config: a workspace, a config built on another file, an unreadable or huge
   assert.equal(withVitestWorkers(c, 'bash', 8, { cwd: '/work/app', env: {}, ...broken }), c, 'unreadable');
 });
 
+test('withVitestWorkers: npm exec without -- gets no flag (npm keeps it); with -- it does', () => {
+  assert.equal(withVitestWorkers('npm exec vitest run', 'bash', 8), 'npm exec vitest run');
+  assert.equal(withVitestWorkers('npm exec vitest run', 'bash', 'env'), 'npm exec vitest run');
+  assert.equal(withVitestWorkers('npm exec -- vitest run', 'bash', 8), 'npm exec -- vitest run --maxWorkers=8');
+  assert.equal(withVitestWorkers('pnpm exec vitest run', 'bash', 8), 'pnpm exec vitest run --maxWorkers=8');
+});
+
+const SHARED_INPUTS = {
+  'spread of a default import from a package': "import shared from '@acme/vitest-config'; export default defineConfig({ ...shared, test: { ...shared.test, include: ['a'] } });",
+  'spread of an alias import': "import shared from '@/vitest.shared'; export default { ...shared };",
+  'spread of a tilde alias import': "import shared from '~/cfg'; export default { ...shared };",
+  'spread of a hash alias import': "import shared from '#shared'; export default { ...shared };",
+  'a re-exported default': "export { default } from '@acme/vitest-config';",
+  'a star re-export': "export * from '@acme/vitest-config';",
+  'module.exports = require': "module.exports = require('@acme/vitest-config');",
+  'createRequire': "import { createRequire } from 'node:module'; export default createRequire(import.meta.url)('@acme/cfg');",
+  'namespace import spread': "import * as shared from '@acme/vitest-config'; export default { ...shared };",
+  'named import spread': "import { base } from '@acme/vitest-config'; export default { ...base };",
+  'named import with a rename': "import { base as b } from '@acme/vitest-config'; export default defineConfig(b);",
+  'imported binding as the config': "import shared from '@acme/vitest-config'; export default shared;",
+  'imported binding as the defineConfig argument': "import shared from '@acme/vitest-config'; export default defineConfig(shared);",
+  'require with destructuring': "const { base } = require('@acme/vitest-config'); module.exports = { ...base };",
+  'require with a plain binding': "const shared = require('@acme/vitest-config'); module.exports = shared;",
+};
+for (const [name, text] of Object.entries(SHARED_INPUTS)) {
+  test(`config: ${name} takes settings from elsewhere, so no flag`, () => {
+    const c = 'npx vitest run';
+    assert.equal(flag(c, { '/work/app/vitest.config.ts': text }), c);
+  });
+}
+
+test('config: a config that only imports and calls plugins still gets the flag', () => {
+  const c = 'npx vitest run';
+  for (const text of [
+    "import vue from '@vitejs/plugin-vue'; import tailwindcss from '@tailwindcss/vite'; import tsconfigPaths from 'vite-tsconfig-paths'; import AutoImport from 'unplugin-auto-import/vite';\nimport { defineConfig } from 'vitest/config'; import path from 'node:path';\nexport default defineConfig({ plugins: [vue(), tailwindcss(), tsconfigPaths(), AutoImport()], resolve: { alias: { '@': path.resolve('src') } }, test: { include: ['a'] } });",
+    "const vue = require('@vitejs/plugin-vue'); module.exports = { plugins: [vue()] };",
+  ]) assert.ok(flag(c, { '/work/app/vitest.config.ts': text }).includes(FLAGGED), text);
+});
+
 test('config: the folder the segment runs in is used, including after a leading cd', () => {
   const limit = 'export default { test: { maxWorkers: 1 } };';
   const env = { cwd: '/w', exists: () => false, read: () => '' };
