@@ -855,8 +855,9 @@ function alertInput(ctx, state, load, now, whyById = {}) {
   // Leases the wrapper flagged as far over their declared size (use.over), with the action taken: the lease-over-declared alert.
   const over = state.leases.filter((l) => l.measure?.over === true && trustedMeasure(l)).map((l) => ({
     id: l.id, label: l.label || '', declared: declaredOf(ctx, l), measured: Math.round(inJob(ctx, l) * 100) / 100, ...(l.measure.trig != null ? { triggered: l.measure.trig } : {}), action: rateActionText(ctx, l.measure),
+    ...(l.cls ? { cls: l.cls } : {}),
   }));
-  return { box: { held: t.held, capacity: ctx.budget }, queue: tickets, cpu, over, lastGrantAt: needGrant ? lastGrantAt(ctx.dir) : null };
+  return { box: { held: t.held, capacity: ctx.budget }, queue: tickets, cpu, over, overloadThreshold: overloadThreshold(ctx), lastGrantAt: needGrant ? lastGrantAt(ctx.dir) : null };
 }
 
 /**
@@ -1561,7 +1562,26 @@ function createLease(ctx, {
   // Rate control (ADR 0015): a warm lease far over its declared size is flagged, and on Windows demoted (cpu.rateControl)
   // until it has been back under for UNDER_TICKS ticks. No timer: it runs inside track(), the reap tick that already exists.
   const UNDER_TICKS = 2;
-  const rateState = { over: false, under: 0, want: null, rate: null, refused: null, trig: null };
+  const rateState = { over: false, under: 0, want: null, rate: null, refused: null, trig: null, pending: false };
+  let rateSeq = 0; // the number of the newest rate request: an older answer is dropped
+  const rateErrText = () => String(rateState.refused ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  // The answer to rate request `seq` arrived (r: {ok, reason} or null). It counts only while the lease is live and it is still
+  // the current request; it then updates .use in place (never creating it: after release the file stays gone).
+  function settleRate(seq, key, r) {
+    if (released || disowned || seq !== rateSeq) return;
+    rateState.pending = false;
+    if (r && r.ok) { rateState.rate = key; rateState.refused = null; } else {
+      rateState.refused = r?.reason || 'no answer from the helper';
+      ctx.log(`ci-budget: the CPU rate request for lease ${id} was refused (${rateState.refused}); the lease runs on at its current rate.`);
+    }
+    try {
+      const cur = JSON.parse(readFileSync(useFile(ctx.dir, id), 'utf8')); // throws when the file is gone
+      delete cur.rate; delete cur.rateErr; delete cur.ratePend;
+      if (rateState.rate) cur.rate = rateState.rate;
+      if (rateState.refused) cur.rateErr = rateErrText();
+      writeUse(ctx.dir, id, cur);
+    } catch { /* no .use to update: the next track() writes the new state */ }
+  }
   const rateWant = (declared) => {
     const mode = ctx.rateControl === 'off' || ctx.rateControl === 'hard' ? ctx.rateControl : 'weight';
     if (mode === 'off') return null;
@@ -1588,17 +1608,16 @@ function createLease(ctx, {
     const want = rateState.over ? rateWant(declared) : null;
     const key = rateLabel(want);
     if (typeof ctx.jobRate === 'function' && ctx.rateControl !== 'off' && key !== rateLabel(rateState.want)) {
-      rateState.want = want; rateState.refused = null;
+      rateState.want = want; rateState.refused = null; rateState.pending = true;
+      const seq = rateSeq += 1;
       let p = null;
       try { p = ctx.jobRate(want); } catch { p = null; }
-      Promise.resolve(p).then((r) => {
-        if (r && r.ok) { rateState.rate = key; return; }
-        rateState.refused = r?.reason || 'no answer from the helper';
-        ctx.log(`ci-budget: the CPU rate request for lease ${id} was refused (${rateState.refused}); the lease runs on at its current rate.`);
-      }).catch(() => {});
+      Promise.resolve(p).then((r) => settleRate(seq, key, r), () => settleRate(seq, key, null)).catch(() => {});
     }
     if (rateState.over) { u.over = true; if (rateState.trig != null) u.trig = rateState.trig; }
     if (rateState.rate) u.rate = rateState.rate;
+    if (rateState.refused) u.rateErr = rateErrText();
+    if (rateState.pending) u.ratePend = true;
   }
   let trackChanged = false; let lastPidKey = null; let lastJobKey = null; let lastCores = null; // change signal of track()
   const progress = makeProgressTracker(PROG_DEFAULTS, { ioOf: procIo }); // stuck-holder detector: cpu / io / spawn / output, fed by track()
@@ -1685,7 +1704,7 @@ function createLease(ctx, {
       tryUnlink(clearedFile);
       if (ukey && liveOn(ctx)) { // one history row per measured run (null when the run was too short to trust)
         try {
-          const row = tracker.row({ key: ukey, key2, cls, repo: ctx.repo, label, project: ctx.project || '', declared: rec.units + rec.heavy * ctx.heavyCost, durMs: Math.max(0, ctx.now() - t0) }, ctx.now());
+          const row = tracker.row({ key: ukey, key2, cls, repo: ctx.repo, label, project: ctx.project || '', declared: rec.units + rec.heavy * ctx.heavyCost, durMs: Math.max(0, ctx.now() - t0), ...(rateState.refused && !rateState.rate ? { rateErr: rateErrText() } : {}) }, ctx.now());
           if (row) appendUsage(ctx.dir, row);
         } catch { /* best effort */ }
       }
@@ -2886,13 +2905,19 @@ function readTmpNote(dir, id) {
   try { return readFileSync(tmpNoteFile(dir, id), 'utf8').trim() || null; } catch { return null; }
 }
 
-/** What was done about a lease that is over its declared size: "demoted (weight 1)", "capped at 3.1 cores", or "flagged only". "" when it is not over. */
+/**
+ * What was done about a lease that is over its declared size: "demoted (weight 1)", "capped at 3.1 cores", "demotion pending"
+ * (the request is out, no answer yet), "not demoted: <reason>" (the answer was a refusal), or "flagged only" (rate control off,
+ * or no job meter on this platform: no request was made). "" when it is not over.
+ */
 function rateActionText(ctx, m) {
   if (!m || m.over !== true) return '';
   const r = typeof m.rate === 'string' ? m.rate : '';
   if (/^weight\d$/.test(r)) return `demoted (weight ${r.slice(6)})`;
   const cap = /^cap:(\d+)$/.exec(r);
   if (cap) return `capped at ${Math.round((Number(cap[1]) / 10000) * Number(ctx.cores) * 10) / 10} cores`;
+  if (typeof m.rateErr === 'string' && m.rateErr) return `not demoted: ${m.rateErr}`;
+  if (m.ratePend === true) return 'demotion pending';
   return 'flagged only';
 }
 

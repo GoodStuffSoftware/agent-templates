@@ -873,9 +873,109 @@ test('rate control: "off" sends nothing and never flags a rate, "hard" sends the
     await settle();
     assert.equal(refused.calls.length, 1, 'asked once, not every tick');
     assert.ok(refused.w.lines.some((l) => /rate request .* refused \(error 50\); the lease runs on/.test(l)));
-    assert.equal(boxHolder(refused.w, 'hog').rateAction, 'flagged only');
+    assert.equal(boxHolder(refused.w, 'hog').rateAction, 'not demoted: error 50', 'a refusal says why, not "flagged only"');
     a.release();
   } finally { refused.w.done(); }
+});
+
+// ---- the answer to a rate request reaches .use, the alert and the usage row (queue sizing plan, stage 2)
+
+/** A helper whose answers the test controls: each request waits for resolve(i, reply). */
+function slowRateWorld(extra = {}) {
+  const calls = []; const resolvers = [];
+  const w = world({ cores: 32, budget: 16, jobRate: (want) => { calls.push(want); return new Promise((res) => { resolvers.push(res); }); }, ...extra });
+  return { w, calls, answer: (i, reply) => resolvers[i](reply) };
+}
+const useOf = (w, lease) => readUse(w.dir, lease.id);
+const usageRows = (w) => (existsSync(usageFile(w.dir)) ? readFileSync(usageFile(w.dir), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+
+test('rate answer: pending until the answer, then .use and the alert carry the new rate in the same tick, with no later sample', async () => {
+  const { w, calls, answer } = slowRateWorld();
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 6, 5);
+    assert.equal(calls.length, 1);
+    assert.equal(useOf(w, a).ratePend, true);
+    assert.equal(useOf(w, a).rate, undefined);
+    assert.equal(boxHolder(w, 'hog').rateAction, 'demotion pending');
+    answer(0, { ok: true });
+    await settle();
+    assert.equal(useOf(w, a).rate, 'weight1', 'the answer is in .use before the next track()');
+    assert.equal(useOf(w, a).ratePend, undefined);
+    assert.equal(boxHolder(w, 'hog').rateAction, 'demoted (weight 1)');
+    a.release();
+  } finally { w.done(); }
+});
+
+test('rate answer: a refusal puts its reason in .use (clipped), the alert and the usage row', async () => {
+  const { w, calls, answer } = slowRateWorld();
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'hog job 1', cls: 'tests', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 6, 5);
+    answer(0, { ok: false, reason: `no job meter ${'x'.repeat(200)}` });
+    await settle();
+    assert.equal(calls.length, 1);
+    const u = useOf(w, a);
+    assert.equal(u.rate, undefined);
+    assert.equal(u.rateErr.length, 80);
+    assert.match(boxHolder(w, 'hog job 1').rateAction, /^not demoted: no job meter x+$/);
+    const open = resourceStatus({ ...w.opts }).alerts.filter((x) => x.kind === 'lease-over-declared');
+    assert.match(open[0].summary, /not demoted: no job meter/);
+    a.release();
+    const rows = usageRows(w);
+    assert.equal(rows.length, 1);
+    assert.match(rows[0].rateErr, /^no job meter x+$/);
+  } finally { w.done(); }
+});
+
+test('rate answer: an answer after the lease was released writes nothing and recreates no file', async () => {
+  const { w, answer } = slowRateWorld();
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 6, 5);
+    assert.equal(useOf(w, a).ratePend, true);
+    a.release();
+    assert.equal(existsSync(useFile(w.dir, a.id)), false);
+    answer(0, { ok: true });
+    await settle();
+    assert.equal(existsSync(useFile(w.dir, a.id)), false, 'a late answer must not bring .use back');
+    assert.deepEqual(w.files(/\.use(\.|$)/), []);
+  } finally { w.done(); }
+});
+
+test('rate answer: an answer to an older request is dropped when the current request is another', async () => {
+  const { w, calls, answer } = slowRateWorld();
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 6, 5);
+    pump(w, rt, a, 1, 1); // back under: a second request (restore) goes out while the first is unanswered
+    assert.deepEqual(calls, [{ weight: 1 }, null]);
+    answer(0, { ok: false, reason: 'old refusal' });
+    await settle();
+    assert.equal(useOf(w, a).rateErr, undefined, 'the stale answer changes nothing');
+    assert.equal(useOf(w, a).ratePend, true, 'the current request is still pending');
+    answer(1, { ok: true });
+    await settle();
+    assert.equal(useOf(w, a).ratePend, undefined);
+    a.release();
+  } finally { w.done(); }
+});
+
+test('rate answer: rate control off gives no pending and no refusal text, only "flagged only"', async () => {
+  const { w, calls } = slowRateWorld({ rateControl: 'off' });
+  try {
+    const rt = fakeProcs();
+    const a = await w.acq({ box: 1, label: 'hog', pid: WRAPPER, reap: { policy: 'on' }, reapSeams: rt.reapSeams });
+    warm(w, rt, a, 6, 5);
+    assert.deepEqual(calls, []);
+    assert.equal(useOf(w, a).ratePend, undefined);
+    assert.equal(boxHolder(w, 'hog').rateAction, 'flagged only');
+    a.release();
+  } finally { w.done(); }
 });
 
 test('rate control off Windows (no helper): nothing is sent, the lease is flagged and the alert opens and closes', async () => {

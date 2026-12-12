@@ -71,6 +71,8 @@ export function readUse(dir, id) {
       ...(u.over === true ? { over: true } : {}),
       ...(u.over === true && u.trig != null && Number.isFinite(Number(u.trig)) ? { trig: num(u.trig) } : {}),
       ...(typeof u.rate === 'string' && /^(weight[1-9]|cap:\d{1,5})$/.test(u.rate) ? { rate: u.rate } : {}),
+      ...(typeof u.rateErr === 'string' && u.rateErr.trim() ? { rateErr: u.rateErr.replace(/\s+/g, ' ').trim().slice(0, 80) } : {}),
+      ...(u.ratePend === true ? { ratePend: true } : {}),
     };
   } catch { return null; }
 }
@@ -94,7 +96,7 @@ export function measureOf(use, declared, now, cfg = LIVE_DEFAULTS, expCpu = null
     const peak = Math.max(0, ...use.win.slice(-cfg.winN), Number.isFinite(use.hold) ? use.hold : 0, Number.isFinite(expCpu) ? expCpu : 0);
     charge = Math.min(declared, Math.max(Math.min(cfg.floor, declared), Math.ceil(peak - 1e-9)));
   }
-  return { warm, fresh, charge, cpu: use.cpu, ramMb: use.ramMb, n: use.n, ageMs, ...(use.src ? { src: use.src } : {}), ...(use.over ? { over: true } : {}), ...(use.over && use.trig != null ? { trig: use.trig } : {}), ...(use.rate ? { rate: use.rate } : {}) };
+  return { warm, fresh, charge, cpu: use.cpu, ramMb: use.ramMb, n: use.n, ageMs, ...(use.src ? { src: use.src } : {}), ...(use.over ? { over: true } : {}), ...(use.over && use.trig != null ? { trig: use.trig } : {}), ...(use.rate ? { rate: use.rate } : {}), ...(use.rateErr ? { rateErr: use.rateErr } : {}), ...(use.ratePend ? { ratePend: true } : {}) };
 }
 
 /**

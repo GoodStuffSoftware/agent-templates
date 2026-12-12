@@ -70,13 +70,15 @@ function normalizeAlerts(list, now) {
     // A time ahead of the clock never ages (now - lastAt stays negative), so it would pin the alert on screen. This read-only path
     // cannot write a clamped value back as readAlertsState does, so such a row counts as expired too.
     if (since > now + ALERT_FUTURE_SLACK_MS || lastAt > now + ALERT_FUTURE_SLACK_MS) continue;
-    out.push({ key: key || kind, kind, since: Number.isFinite(since) ? since : null, lastAt, summary: String(a.summary ?? '') });
+    out.push({ key: key || kind, kind, since: Number.isFinite(since) ? since : null, lastAt, summary: String(a.summary ?? ''), ...(a.quiet === true ? { quiet: true } : {}) });
   }
   const rank = (a) => ALERT_RANK[a.kind] ?? 9;
   return out.sort((x, y) => rank(x) - rank(y) || (x.since ?? Infinity) - (y.since ?? Infinity));
 }
 
-const openAlertsOf = (status, now) => normalizeAlerts(status?.alerts, now);
+// What a session sees: a quiet alert (an over-declared run with a known class on a machine that is not overloaded) is for
+// `status` only, so it is left out here. An entry without `quiet` (an older state file) shows as before.
+const openAlertsOf = (status, now) => normalizeAlerts(status?.alerts, now).filter((a) => a.quiet !== true);
 
 // "freeze 14m", "outside-load ~17", "long-wait 9m", "reap": the kind plus one figure.
 function alertItem(a, now) {
