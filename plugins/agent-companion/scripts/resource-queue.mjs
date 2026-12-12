@@ -368,7 +368,7 @@ export async function runUnderQueue({
   const leased = Boolean(lease && !lease.off);
   const boxUnits = leased && request.box > 0 ? ((req?.box === request.box && lease.units > 0) ? lease.units : request.box) : 0;
   // Test workers (cpu.testWorkers): sized once, here at the grant, from the cores that are free now; a nested run keeps the
-  // outer run's value. Never VITEST_MAX_WORKERS: vitest lets it override `fileParallelism: false`.
+  // outer run's value. Never VITEST_MAX_WORKERS: vitest lets it win over `fileParallelism: false`.
   // Only a run that may start test workers is sized (vitest, Playwright, jest, a test script, an e2e class): an eslint or a
   // cargo run reads nothing from the ledger and gets no variable.
   let workers = 0;

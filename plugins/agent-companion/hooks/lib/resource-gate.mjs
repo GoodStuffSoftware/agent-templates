@@ -995,7 +995,7 @@ function vitestFlagSite(ws, ctx = null) {
  * which writes the command before the lease exists: the flag then reads $AC_TEST_WORKERS where the command runs and is
  * empty when the queue exported none. Untouched (same string) when the command or the project's own config (see `ctx`,
  * vitestFlagSite) sets its workers, a minimum, file parallelism or a browser run, or the command watches, benchmarks, is
- * `npm test`, or when no size is known. VITEST_MAX_WORKERS is never set (vitest lets it override `fileParallelism: false`).
+ * `npm test`, or when no size is known. VITEST_MAX_WORKERS is never set (vitest 4 and 5 let it take precedence over `fileParallelism: false`).
  */
 export function withVitestWorkers(text, shell = 'bash', workers = 0, ctx = null) {
   const body = String(text);
