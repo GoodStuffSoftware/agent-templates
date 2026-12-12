@@ -43,3 +43,15 @@ A warm lease is over when its busiest recent sample is more than twice its decla
 - The alert records the figure that triggered it next to the current one: `ran at 21.5 cores (declared 8), now 1.4`.
 
 Off Windows, and with `rateControl` set to `"off"`, behaviour is as before: flag and alert only, no rate request. The `hard` mode uses the same decision.
+
+## Amendment 2026-12-12: alerts say what happened and reach sessions only when someone must act
+
+**Problem.** Of 135 alerts that read "flagged only" on Windows, most were a reporting race: the rate request is asynchronous, the usage sidecar was written before the answer, and the opening row was never corrected. A refusal's reason went only to the wrapper's log. Two processes checking at the same moment could both pass the re-read and write a duplicate opening row (4 of 247) or resolved row (2). Alerts for runs of a known class reached every session although the owner could do nothing about them.
+
+**Rule now.**
+
+- The answer to a rate request is written to the lease's `.use` file (`rate`, or `rateErr` clipped to 80 characters), but only while the lease is live and only if it answers the newest request. While a request is out, `.use` carries `ratePend`. The reason is also added to the run's usage row. The alert reads `demoted`, `demotion pending` or `not demoted: <reason>`; `flagged only` is kept for rate control off and for non-Windows. The wrapper marks the pending state because a reader of the ledger cannot tell a missing answer from a request never made.
+- One writer at a time: a check takes `alerts-state.lock` with an exclusive create around its read, write and append. A holder's lock is never waited for: the checker skips its turn. A lock older than 10 s is a crash and is broken. This replaces the re-read after the build, which left a window.
+- An over-declared alert for a run with a class is `quiet` while busy cores are not above `overloadThreshold` (and with no cpu figure): `status` lists it, the session line does not. Without a class, or when overloaded, it reaches sessions. `alerts.jsonl` records every row.
+
+Reversal: revert the change. The extra `.use` and state fields are ignored by older readers.

@@ -10,7 +10,7 @@ import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { mock } from 'node:test';
 import {
-  mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync,
+  mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync, utimesSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,7 +19,7 @@ import {
   ALERT_DEFAULTS as CFG, evaluateAlerts, noteEvent, openAlerts, readAlertsState, writeAlertsState, runAlertCheck, recordAlertEvent,
   lastGrantAt, alertsFile, alertsStateFile, emptyState,
 } from '../scripts/lib/queue-alerts.mjs';
-import { readOpenAlerts } from '../hooks/lib/resource-line.mjs';
+import { readOpenAlerts, hasActivity, renderSharedResources } from '../hooks/lib/resource-line.mjs';
 import { resourceStatus, formatResourceStatus } from '../scripts/ci-budget.mjs';
 import { makeWorld } from './resource-queue-world.mjs';
 
@@ -465,4 +465,95 @@ test('no spawn: the module imports no process API, and a waiter plus status run 
     syncBuiltinESMExports();
     w.done();
   }
+});
+
+// ---------------------------------------------------------------- the lock (queue sizing plan, stage 2)
+
+const lockPath = (dir) => join(dir, 'alerts-state.lock');
+const aged = (file, ms) => { const t = new Date(Date.now() - ms); utimesSync(file, t, t); };
+const buildWaiter = (now) => () => inp(now, { queue: [waiter(30 * MIN)], lastGrantAt: now - 40 * MIN });
+
+test('lock: a check that finds the lock held skips its turn, writes nothing and does not wait', () => withTmp((dir) => {
+  writeFileSync(lockPath(dir), 'other 1');
+  let built = false;
+  const res = runAlertCheck({ dir, now: T, build: () => { built = true; return buildWaiter(T)(); } });
+  assert.equal(res.ran, false);
+  assert.equal(built, false, 'it does not even build the input');
+  assert.equal(existsSync(alertsStateFile(dir)), false);
+  assert.deepEqual(rowsOf(dir), []);
+  assert.equal(existsSync(lockPath(dir)), true, 'the other holder\'s lock is left alone');
+}));
+
+test('lock: two checks at the same moment write one opening row and one resolved row', () => withTmp((dir) => {
+  // B starts inside A's build: A holds the lock, so B skips. After A finishes, B's turn is throttled by A's state.
+  let inner = null;
+  const a = runAlertCheck({ dir, now: T, build: () => { inner = runAlertCheck({ dir, now: T, build: buildWaiter(T) }); return buildWaiter(T)(); } });
+  assert.equal(a.ran, true);
+  assert.equal(inner.ran, false);
+  assert.equal(runAlertCheck({ dir, now: T, build: buildWaiter(T) }).ran, false, 'and a later one in the same minute is throttled');
+  const later = T + 2 * MIN;
+  runAlertCheck({ dir, now: later, build: () => inp(later) });
+  runAlertCheck({ dir, now: later, build: () => inp(later) });
+  assert.deepEqual(rowsOf(dir).filter((r) => r.key === 'freeze').map((r) => r.state), ['open', 'resolved']);
+}));
+
+test('lock: a lock left by a crash is broken after 10 s, and no lock is left after a check, a failed build or an event', () => withTmp((dir) => {
+  writeFileSync(lockPath(dir), 'crashed 1');
+  aged(lockPath(dir), 5_000);
+  assert.equal(runAlertCheck({ dir, now: T, build: buildWaiter(T) }).ran, false, 'a young lock still holds');
+  aged(lockPath(dir), 11_000);
+  assert.equal(runAlertCheck({ dir, now: T, build: buildWaiter(T) }).ran, true, 'an old lock is a crash: broken, alerts go on');
+  assert.equal(existsSync(lockPath(dir)), false);
+  assert.throws(() => runAlertCheck({ dir, now: T + 5 * MIN, build: () => { throw new Error('boom'); } }), /boom/);
+  assert.equal(existsSync(lockPath(dir)), false, 'released when build throws');
+  recordAlertEvent({ dir, now: T, event: { key: 'reap:ab12', summary: 'reap', evidence: null } });
+  assert.equal(existsSync(lockPath(dir)), false);
+}));
+
+test('lock: an event that finds a fresh lock gives up without waiting; with an old lock it is recorded', () => withTmp((dir) => {
+  writeFileSync(lockPath(dir), 'other 1');
+  const lost = recordAlertEvent({ dir, now: T, event: { key: 'reap:ab12', summary: 'reap', evidence: null } });
+  assert.deepEqual(lost.rows, []);
+  assert.equal(existsSync(alertsStateFile(dir)), false);
+  aged(lockPath(dir), 11_000);
+  assert.equal(recordAlertEvent({ dir, now: T, event: { key: 'reap:ab12', summary: 'reap', evidence: null } }).rows.length, 1);
+}));
+
+// ---------------------------------------------------------------- quiet alerts (stage 3)
+
+const overInp = (now, over, extra = {}) => inp(now, { over: [{ id: 'aa11', label: 'suite', declared: 8, measured: 20, triggered: 22, action: 'demoted (weight 1)', ...over }], overloadThreshold: 28, ...extra });
+const quietOf = (input) => evaluateAlerts(input, emptyState()).state.open['over:aa11'];
+
+test('quiet: a classed over-declared run on a calm machine is quiet; unclassed or overloaded is not; no cpu figure keeps a class quiet', () => {
+  assert.equal(quietOf(overInp(T, { cls: 'vitest-full' }, { cpu: cpuOf(3, { busy: 20 }) })).quiet, true);
+  assert.equal(quietOf(overInp(T, { cls: 'vitest-full' }, { cpu: cpuOf(3, { busy: 20 }) })).cls, 'vitest-full');
+  assert.equal(quietOf(overInp(T, { cls: 'vitest-full' }, { cpu: cpuOf(3, { busy: 28 }) })).quiet, true, 'at the threshold is not over it');
+  assert.equal(quietOf(overInp(T, { cls: 'vitest-full' }, { cpu: cpuOf(3, { busy: 29 }) })).quiet, undefined, 'overloaded: shown to sessions');
+  assert.equal(quietOf(overInp(T, {}, { cpu: cpuOf(3, { busy: 10 }) })).quiet, undefined, 'no class: always shown');
+  assert.equal(quietOf(overInp(T, { cls: 'vitest-full' })).quiet, true, 'no cpu figure: a known class is quiet');
+});
+
+test('quiet: every row still goes to alerts.jsonl, and the flag follows the load on the next check', () => withTmp((dir) => {
+  runAlertCheck({ dir, now: T, build: () => overInp(T, { cls: 'vitest-full' }, { cpu: cpuOf(3, { busy: 10 }) }) });
+  assert.equal(rowsOf(dir).filter((r) => r.key === 'over:aa11' && r.state === 'open').length, 1);
+  assert.equal(openAlerts(readAlertsState(dir, T), T)[0].quiet, true);
+  const t2 = T + 2 * MIN;
+  runAlertCheck({ dir, now: t2, build: () => overInp(t2, { cls: 'vitest-full' }, { cpu: cpuOf(3, { busy: 30 }) }) });
+  assert.equal(openAlerts(readAlertsState(dir, t2), t2)[0].quiet, undefined, 'the machine is now loaded: it reaches sessions');
+}));
+
+test('quiet: the session line skips quiet alerts, shows the others, and an old state file without the flag shows as before', () => {
+  const now = Date.now();
+  const row = (extra) => ({ kind: 'lease-over-declared', firstAt: now - 5 * MIN, lastAt: now, lastWrittenAt: now, count: 2, summary: 'lease [x] ran at 20 cores', ...extra });
+  const dir = mkdtempSync(join(tmpdir(), 'rq-quiet-'));
+  try {
+    writeFileSync(join(dir, 'alerts-state.json'), JSON.stringify({ v: 1, checkedAt: now, open: { 'over:q': row({ cls: 'vitest-full', quiet: true }), 'over:n': row({}) } }));
+    const al = readOpenAlerts(dir, now);
+    assert.equal(al.length, 2, 'the reader keeps both; the line decides');
+    const st = { ok: true, resources: [], queue: [], recentClears: [], alerts: al.filter((a) => a.key === 'over:q') };
+    assert.equal(hasActivity(st, now), false);
+    assert.doesNotMatch(String(renderSharedResources(st, { now }) ?? ''), /ALERT/);
+    assert.match(renderSharedResources({ ...st, alerts: al }, { now }), /ALERT: lease-over-declared 5m/);
+    assert.match(renderSharedResources({ ...st, alerts: al.filter((a) => a.key === 'over:n') }, { now }), /ALERT: lease-over-declared 5m/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
