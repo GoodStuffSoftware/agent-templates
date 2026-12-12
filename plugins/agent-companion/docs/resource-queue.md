@@ -395,6 +395,18 @@ A heavy command started bare overloads the machine and, because the hooks share 
 
 **Test concurrency under a lease.** Each wrapped whole-directory `node --test` segment gets `--test-concurrency` set to the lease's box, read from `AC_RESOURCE_BOX` where it runs (the class's box is the fallback), instead of node's default of every core but one. The gate leaves a command alone when it already sets a concurrency (in any spelling, quoted too), when `--test` is not an option ahead of the first non-option word, or when anything before it is quoted. The gap: `npm test` (whose script is `node --test`) and `bash -c '...'` strings have no plain `node` word to extend, so they keep node's default; pass `npm test -- --test-concurrency=N` yourself. ci-local honours the same variable: under a lease it never runs more test files at once than the box (`CI_LOCAL_TEST_CONCURRENCY` still wins).
 
+**Test workers under a lease.** A plain `vitest` or `npx vitest` run gets `--maxWorkers=<n>`, so it does not start every core but one next to other heavy work. The number is computed once, when the lease is granted, not when the command was queued (a run can wait minutes): `workers = clamp(cores - reserve - others, max(floor, box), cores - reserve)`. `others` is the larger of the fresh busy-core sample and the cores the other live leases use (measured or charged, whichever is larger); with no fresh sample it is the lease sum alone. On a calm machine a run keeps close to full speed; next to other heavy work it gets what is left, never less than `floor` or its own box. The value goes to the command as `AC_TEST_WORKERS`, next to `AC_RESOURCE_BOX`, and a nested run keeps the outer value. A command that sets `--maxWorkers`, turns file parallelism off, uses `watch` or `bench`, or is `npm test` is left as it is, and `VITEST_MAX_WORKERS` is never set (vitest lets it override `fileParallelism: false`). Rule `cpu.testWorkers`: `{ "enabled": true, "reserve": 4, "floor": 4 }`; `enabled: false` exports nothing and adds no flag. A project config can read the same value, which also covers `npm test` and Playwright:
+
+```js
+// vitest.config.js
+import { defineConfig } from 'vitest/config';
+const workers = Number(process.env.AC_TEST_WORKERS) || undefined;
+export default defineConfig({ test: { maxWorkers: workers } });
+
+// playwright.config.js
+export default { workers: Number(process.env.AC_TEST_WORKERS) || undefined };
+```
+
 **Tools and classes (0.31.62).** The gate covers the Bash and PowerShell tools (`hooks.json` matcher `^(Bash|PowerShell)$`). Besides the classes above it has `build` (box 6: xcodebuild, cargo build/check/clippy, dotnet build/publish, msbuild, go build, mvn/mvnw/mvnd, docker build/buildx/compose build|up, vite/quasar/nuxt/next/webpack build, `npm run build`) and `test-suite` (box 8: cargo test, dotnet test, go test, pytest, jest, npm e2e or test-suite scripts). A user override file merges by class id and can change a class's box share or patterns.
 
 **PowerShell.** Forms such as `.\gradlew.bat build`, `& .\gradlew.bat build` and `cd app; .\gradlew.bat build` are recognised; the queued command uses `resource-queue.mjs run --shell powershell`. Opt a command out with `$env:RESOURCE_QUEUE = 0; <command>` (Bash: `RESOURCE_QUEUE=0 <command>`). In `rewrite` mode a PowerShell command is denied by default, with the queued command in the reason, because the hooks docs do not state that the PowerShell tool honours `updatedInput`; set `resource_gate_powershell_rewrite` to `true` once a live check shows a rewritten command runs. Deny, hint and off are unaffected.
