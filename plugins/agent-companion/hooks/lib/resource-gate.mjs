@@ -993,7 +993,7 @@ function vitestFlagSite(ws) {
  * `text` (one plain `vitest run` / `npx vitest` command) with `--maxWorkers=<n>`, so the run uses the worker count the
  * queue chose at the grant instead of every core but one. The value is read where the command runs: the queue puts it in
  * $AC_TEST_WORKERS, and `fallback` stands in when it is not there. Untouched (same string) when the command sets its
- * workers or turns file parallelism off (vitest 4 and 5 let VITEST_MAX_WORKERS override that, so it is never set here),
+ * workers or turns file parallelism off (vitest 4 and 5 let VITEST_MAX_WORKERS take precedence over that, so it is never set here),
  * watches, benchmarks, is `npm test`, or when no size is known.
  */
 export function withVitestWorkers(text, shell = 'bash', fallback = 0) {

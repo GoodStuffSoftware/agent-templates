@@ -362,7 +362,7 @@ export async function runUnderQueue({
   const leased = Boolean(lease && !lease.off);
   const boxUnits = leased && request.box > 0 ? ((req?.box === request.box && lease.units > 0) ? lease.units : request.box) : 0;
   // Test workers (cpu.testWorkers): sized once, here at the grant, from the cores that are free now; a nested run keeps the
-  // outer run's value. Never VITEST_MAX_WORKERS: vitest lets it override `fileParallelism: false`.
+  // outer run's value. Never VITEST_MAX_WORKERS: vitest lets it win over `fileParallelism: false`.
   let workers = 0;
   const tw = testWorkersRule(rulesNow);
   if (tw.enabled && !off) {
