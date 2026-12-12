@@ -187,8 +187,10 @@ function conditions(input, cfg, state, now) {
       decided.add(key);
       active[key] = {
         kind: 'lease-over-declared',
-        summary: `lease [${clip(l.label || l.id, 40)}] uses ${round1(l.measured)} cores, declared ${round1(l.declared)}: ${l.action || 'flagged only'}`,
-        evidence: { id: l.id, label: clip(l.label, 60), declared: round1(l.declared), measured: round1(l.measured), action: l.action || 'flagged only' },
+        summary: Number.isFinite(l.triggered)
+          ? `lease [${clip(l.label || l.id, 40)}] ran at ${round1(l.triggered)} cores (declared ${round1(l.declared)}), now ${round1(l.measured)}: ${l.action || 'flagged only'}`
+          : `lease [${clip(l.label || l.id, 40)}] uses ${round1(l.measured)} cores, declared ${round1(l.declared)}: ${l.action || 'flagged only'}`,
+        evidence: { id: l.id, label: clip(l.label, 60), declared: round1(l.declared), measured: round1(l.measured), ...(Number.isFinite(l.triggered) ? { triggered: round1(l.triggered) } : {}), action: l.action || 'flagged only' },
       };
     }
   }

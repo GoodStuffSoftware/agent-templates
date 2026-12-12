@@ -82,7 +82,7 @@ import {
   processSnapshot, realKill, treeFile, planReap,
 } from './lib/reaper.mjs';
 import {
-  LIVE_DEFAULTS, overDeclared, hardCapRate, normalizeLive, usageKeys, readUse, writeUse, removeUse, measureOf, makeUseTracker, appendUsage, expectedFor, holdLimitFor, effectiveBox, useFile,
+  LIVE_DEFAULTS, overDeclared, sustainedPeak, hardCapRate, normalizeLive, usageKeys, readUse, writeUse, removeUse, measureOf, makeUseTracker, appendUsage, expectedFor, holdLimitFor, effectiveBox, useFile,
   PROG_DEFAULTS, progFile, readProg, writeProg, procIo, makeProgressTracker, stuckOf,
 } from './lib/live-capacity.mjs';
 import { opt } from '../hooks/lib/context.mjs';
@@ -854,7 +854,7 @@ function alertInput(ctx, state, load, now, whyById = {}) {
   const needGrant = tickets.some((q) => q.waitedMs >= ALERT_DEFAULTS.freezeWaitMs);
   // Leases the wrapper flagged as far over their declared size (use.over), with the action taken: the lease-over-declared alert.
   const over = state.leases.filter((l) => l.measure?.over === true && trustedMeasure(l)).map((l) => ({
-    id: l.id, label: l.label || '', declared: declaredOf(ctx, l), measured: Math.round(inJob(ctx, l) * 100) / 100, action: rateActionText(ctx, l.measure),
+    id: l.id, label: l.label || '', declared: declaredOf(ctx, l), measured: Math.round(inJob(ctx, l) * 100) / 100, ...(l.measure.trig != null ? { triggered: l.measure.trig } : {}), action: rateActionText(ctx, l.measure),
   }));
   return { box: { held: t.held, capacity: ctx.budget }, queue: tickets, cpu, over, lastGrantAt: needGrant ? lastGrantAt(ctx.dir) : null };
 }
@@ -1561,7 +1561,7 @@ function createLease(ctx, {
   // Rate control (ADR 0015): a warm lease far over its declared size is flagged, and on Windows demoted (cpu.rateControl)
   // until it has been back under for UNDER_TICKS ticks. No timer: it runs inside track(), the reap tick that already exists.
   const UNDER_TICKS = 2;
-  const rateState = { over: false, under: 0, want: null, rate: null, refused: null };
+  const rateState = { over: false, under: 0, want: null, rate: null, refused: null, trig: null };
   const rateWant = (declared) => {
     const mode = ctx.rateControl === 'off' || ctx.rateControl === 'hard' ? ctx.rateControl : 'weight';
     if (mode === 'off') return null;
@@ -1570,12 +1570,21 @@ function createLease(ctx, {
   const rateLabel = (w) => (w ? (w.cap != null ? `cap:${w.cap}` : `weight${w.weight}`) : null);
   function rateStep(u, declared) {
     const warm = u.n >= lc(ctx).warmN;
-    const peak = Math.max(0, ...u.win);
-    const over = overDeclared(peak, declared, { warm });
-    if (over) { rateState.over = true; rateState.under = 0; } else if (rateState.over && warm) {
+    // Sustained, not a burst: the lowest of the last sustainN samples must be past the limit, and the newest must be
+    // above the declared size. A flagged lease is let go at the first sample at or under its declared size (ADR 0015).
+    const latest = Number.isFinite(Number(u.cpu)) ? Number(u.cpu) : 0;
+    const level = sustainedPeak(u.win, lc(ctx).sustainN ?? 2);
+    const over = latest > declared && overDeclared(level, declared, { warm });
+    if (over) {
+      if (!rateState.over) rateState.trig = Math.round(level * 100) / 100;
+      rateState.over = true; rateState.under = 0;
+    } else if (rateState.over && warm && overDeclared(latest, declared, { warm }) && latest > declared) {
+      rateState.under = 0; // already flagged: the newest sample alone keeps it
+    } else if (rateState.over && warm) {
       rateState.under += 1;
-      if (rateState.under >= UNDER_TICKS) rateState.over = false;
+      if (latest <= declared || rateState.under >= UNDER_TICKS) rateState.over = false;
     }
+    if (!rateState.over) rateState.trig = null;
     const want = rateState.over ? rateWant(declared) : null;
     const key = rateLabel(want);
     if (typeof ctx.jobRate === 'function' && ctx.rateControl !== 'off' && key !== rateLabel(rateState.want)) {
@@ -1588,7 +1597,7 @@ function createLease(ctx, {
         ctx.log(`ci-budget: the CPU rate request for lease ${id} was refused (${rateState.refused}); the lease runs on at its current rate.`);
       }).catch(() => {});
     }
-    if (rateState.over) u.over = true;
+    if (rateState.over) { u.over = true; if (rateState.trig != null) u.trig = rateState.trig; }
     if (rateState.rate) u.rate = rateState.rate;
   }
   let trackChanged = false; let lastPidKey = null; let lastJobKey = null; let lastCores = null; // change signal of track()

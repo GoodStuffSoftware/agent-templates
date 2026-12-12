@@ -132,11 +132,12 @@ test('outside-load: a dip, an empty queue, or a stale streak starts over', () =>
 });
 
 test('lease-over-declared: one alert per flagged lease, repeats only count, and it closes when the lease is no longer listed', () => {
-  const over = (...ids) => ids.map((id) => ({ id, label: `suite-${id}`, declared: 1, measured: 6.04, action: 'demoted (weight 1)' }));
+  const over = (...ids) => ids.map((id) => ({ id, label: `suite-${id}`, declared: 1, measured: 6.04, triggered: 21.5, action: 'demoted (weight 1)' }));
   const a = evaluateAlerts(inp(T, { over: over('aa11', 'bb22') }), emptyState());
   assert.deepEqual(a.rows.map((r) => `${r.key}:${r.state}`), ['over:aa11:open', 'over:bb22:open']);
   assert.equal(a.rows[0].kind, 'lease-over-declared');
-  assert.match(a.rows[0].summary, /lease \[suite-aa11\] uses 6 cores, declared 1: demoted \(weight 1\)/);
+  assert.match(a.rows[0].summary, /lease \[suite-aa11\] ran at 21\.5 cores \(declared 1\), now 6: demoted \(weight 1\)/);
+  assert.equal(a.rows[0].evidence.triggered, 21.5);
   assert.equal(a.rows[0].evidence.action, 'demoted (weight 1)');
   const again = evaluateAlerts(inp(T + MIN, { over: over('aa11', 'bb22') }), a.state);
   assert.deepEqual(again.rows, [], 'still over: no new row inside the repeat window');

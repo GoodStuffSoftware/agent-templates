@@ -30,3 +30,16 @@ A warm lease is over when its busiest recent sample is more than twice its decla
 - No new timer, process or window: the decision runs in the tracking tick that already exists.
 - An old cached helper that does not know `jobrate` fails soft: the lease is flagged only until the helper recompiles.
 - Reversal: set `rateControl` to `"off"`; the helper then sends no rate request.
+
+## Amendment 2026-12-12: sustained overuse only
+
+**Problem.** The rule above judged the busiest of the last four samples. One burst (a test runner's startup, a build step) put the lease over for four ticks, then two more were needed to restore it, about 150 s. On one machine, of 247 alerts opened between 2026-12-10 and 2026-12-12, 61 had a measured use at or under the declared size when they opened and 83 at or under twice it. 112 were demoted and 135 flagged only. The median alert stayed open 116 s, the 90th percentile 155 s and the longest 35 min. Per-run history (`usage.jsonl`) agrees: of 340 runs whose maximum crossed the limit, 47 had a 90th percentile that did not.
+
+**Rule now.**
+
+- A lease is flagged or demoted only when its last two samples are both past the limit (more than twice declared and at least 4 cores above it). Two samples is the shortest definition that ignores a single burst: each sample already averages one tick (about 25 s), so overuse has to last about 50 s. Per-run history keeps no individual samples, so a longer window is not supported by the data; it can be raised with `sustainN` in the live-capacity settings if bursts of two ticks turn out to matter.
+- A lease whose newest sample is at or under its declared size is never newly flagged.
+- A flagged lease is released at the first sample at or under its declared size, which restores the neutral weight on that tick. While it stays above declared, it is held as long as the newest sample alone is past the limit, and released after two samples that are not.
+- The alert records the figure that triggered it next to the current one: `ran at 21.5 cores (declared 8), now 1.4`.
+
+Off Windows, and with `rateControl` set to `"off"`, behaviour is as before: flag and alert only, no rate request. The `hard` mode uses the same decision.

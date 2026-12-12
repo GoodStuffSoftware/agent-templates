@@ -11,6 +11,7 @@ import { appendRotatingJsonl } from './resource-rules.mjs';
 export const LIVE_DEFAULTS = Object.freeze({
   warmN: 3, // valid cpu samples before a lease's charge follows its measure (~33 s: warm-up ticks at 3, 13, 23 and 33 s)
   winN: 4, // the charge is the max over this many latest samples
+  sustainN: 2, // over-declared needs this many latest samples in a row past the limit (one burst is not enough)
   staleMs: 150_000, // a measure older than this is not trusted: declared charge again
   floor: 1, // a holder never costs less than this many units
   minRuns: 3, // history rows needed before a job is "known"
@@ -68,6 +69,7 @@ export function readUse(dir, id) {
       win: Array.isArray(u.win) ? u.win.map(num) : [], hold: u.hold == null ? null : num(u.hold),
       ...(typeof u.src === 'string' && u.src ? { src: u.src.slice(0, 200) } : {}),
       ...(u.over === true ? { over: true } : {}),
+      ...(u.over === true && u.trig != null && Number.isFinite(Number(u.trig)) ? { trig: num(u.trig) } : {}),
       ...(typeof u.rate === 'string' && /^(weight[1-9]|cap:\d{1,5})$/.test(u.rate) ? { rate: u.rate } : {}),
     };
   } catch { return null; }
@@ -92,7 +94,16 @@ export function measureOf(use, declared, now, cfg = LIVE_DEFAULTS, expCpu = null
     const peak = Math.max(0, ...use.win.slice(-cfg.winN), Number.isFinite(use.hold) ? use.hold : 0, Number.isFinite(expCpu) ? expCpu : 0);
     charge = Math.min(declared, Math.max(Math.min(cfg.floor, declared), Math.ceil(peak - 1e-9)));
   }
-  return { warm, fresh, charge, cpu: use.cpu, ramMb: use.ramMb, n: use.n, ageMs, ...(use.src ? { src: use.src } : {}), ...(use.over ? { over: true } : {}), ...(use.rate ? { rate: use.rate } : {}) };
+  return { warm, fresh, charge, cpu: use.cpu, ramMb: use.ramMb, n: use.n, ageMs, ...(use.src ? { src: use.src } : {}), ...(use.over ? { over: true } : {}), ...(use.over && use.trig != null ? { trig: use.trig } : {}), ...(use.rate ? { rate: use.rate } : {}) };
+}
+
+/**
+ * The level the lease held for its last `n` samples: the lowest of them, 0 until `n` samples exist. One burst never
+ * raises it, a steady load does (ADR 0015, amendment 2026-12-12).
+ */
+export function sustainedPeak(win, n = LIVE_DEFAULTS.sustainN) {
+  const w = Array.isArray(win) ? win.slice(-n) : [];
+  return w.length < n || w.some((x) => !Number.isFinite(x)) ? 0 : Math.min(...w);
 }
 
 /**
