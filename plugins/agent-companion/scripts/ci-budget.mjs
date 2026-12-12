@@ -753,6 +753,13 @@ function normResources(v) {
   return out;
 }
 
+// The test workers a run lease was told to start (cpu.testWorkers): lease-<id>.tw holds one integer. A later run counts them
+// for the lease until it is warm (scripts/lib/test-workers.mjs); a lease without the file, or an old one, counts as before.
+const twFile = (dir, id) => join(dir, `lease-${id}.tw`);
+function readTw(file) {
+  try { const n = Math.trunc(Number(readFileSync(file, 'utf8').trim())); return n > 0 && n < 100_000 ? n : null; } catch { return null; }
+}
+
 // The activity sidecar of a monitored run lease: "<sampledAt> <activeAt>" in epoch ms.
 function readAct(file) {
   try {
@@ -1045,6 +1052,8 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
       if (e.kind === 'full' && d.kind === 'run') e.kind = 'run';
       e.actFile = join(ctx.dir, `lease-${m[1]}.act`);
       e.act = readAct(e.actFile);
+      // Only a young lease needs it: the count stops mattering once the lease is warm (live capacity's warm-up is 33 s).
+      e.testWorkers = e.kind === 'run' && ctx.now() - num(e.startedAt) < 120_000 ? readTw(twFile(ctx.dir, m[1])) : null;
       e.useFile = useFile(ctx.dir, m[1]);
       // Live capacity: the wrapper's measured usage of this lease (sidecar) and what the job was expected to need.
       e.expCpu = d.expCpu == null ? null : Math.max(0, num(d.expCpu));
@@ -1076,7 +1085,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         staleEntries.push({ ...e, type: 'lease', stale: why });
         // A cheap sweep (status, heartbeat) never asks the process table: a stale heartbeat with a live pid is left for a full sweep.
         if (reclaim && !(cheap && why === 'heartbeat is stale')) {
-          const won = dropFile(file, hbFile, e.actFile, liveFile, e.useFile, e.progFile, tmpNoteFile(ctx.dir, e.id));
+          const won = dropFile(file, hbFile, e.actFile, liveFile, e.useFile, e.progFile, tmpNoteFile(ctx.dir, e.id), twFile(ctx.dir, e.id));
           mirrorLease(ctx, e.id, null);
           endedLeases.push(e);
           if (won) { // only the process that removed it reports and logs it
@@ -1121,7 +1130,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         if (v && !v.keep && reclaim) {
           // The tombstone first, so the owner's heartbeat does not put the lease back.
           writeTombstone(ctx, m[1], e.pid);
-          const won = dropFile(file, hbFile, e.actFile, liveFile, e.useFile, e.progFile, tmpNoteFile(ctx.dir, e.id));
+          const won = dropFile(file, hbFile, e.actFile, liveFile, e.useFile, e.progFile, tmpNoteFile(ctx.dir, e.id), twFile(ctx.dir, e.id));
           mirrorLease(ctx, e.id, null);
           endedLeases.push(e);
           if (won) reclaimed.push({ type: 'lease', pid: e.pid, worktree: e.worktree, why: `rule ${v.rule}` });
@@ -1230,7 +1239,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         try { if (Date.now() - statSync(join(ctx.dir, name)).mtimeMs > 60_000) tryUnlink(join(ctx.dir, name)); } catch { /* gone */ }
         continue;
       }
-      const m = /^lease-([0-9a-f]+)\.(?:hb|act|cleared|use|prog)$/.exec(name);
+      const m = /^lease-([0-9a-f]+)\.(?:hb|act|cleared|use|prog|tw)$/.exec(name);
       if (!m || leaseIds.has(m[1])) continue;
       if (name.endsWith('.cleared') && tombstoneHeld(ctx, join(ctx.dir, name))) continue;
       try { if (Date.now() - statSync(join(ctx.dir, name)).mtimeMs > 300_000) tryUnlink(join(ctx.dir, name)); } catch { /* gone */ }
@@ -1673,6 +1682,12 @@ function createLease(ctx, {
     get disowned() { return disowned; },
     /** Notice a release from outside now (the wrapper's timers call this; the heartbeat thread usually got there first). */
     checkCleared() { if (!disowned && !released && !existsSync(file) && existsSync(clearedFile)) onCleared(); return disowned; },
+    /** Record the test workers this run was told to start, so a run granted right after counts them (see readTw). Best effort. */
+    noteTestWorkers(n) {
+      const w = Math.trunc(Number(n));
+      if (released || !(w > 0)) return;
+      try { writeFileSync(twFile(ctx.dir, id), String(w)); } catch { /* best effort: the next run counts the declared size */ }
+    },
     /** The child produced `bytes` of output (a progress signal; unused while the wrapper inherits stdio). */
     noteOutput(bytes) { progress.noteOutput(bytes, ctx.now()); },
     bound: bindPid > 0, boundPid: bindPid,
@@ -1701,6 +1716,7 @@ function createLease(ctx, {
       tryUnlink(useFile(ctx.dir, id));
       tryUnlink(progFile(ctx.dir, id));
       tryUnlink(tmpNoteFile(ctx.dir, id));
+      tryUnlink(twFile(ctx.dir, id));
       tryUnlink(clearedFile);
       if (ukey && liveOn(ctx)) { // one history row per measured run (null when the run was too short to trust)
         try {
@@ -2935,6 +2951,7 @@ function holderOut(ctx, l, units, stale, now) {
     overDeclared: l.measure?.over === true, rateAction: rateActionText(ctx, l.measure),
     measured: l.measure ? { cpu: l.measure.cpu, ramMb: l.measure.ramMb, n: l.measure.n, ageMs: l.measure.ageMs, warm: l.measure.warm, fresh: l.measure.fresh, ...(l.measure.src ? { src: l.measure.src } : {}) } : null,
     expected: l.expCpu != null ? { cpu: l.expCpu, ramMb: l.expRamMb || 0 } : null,
+    testWorkers: l.testWorkers ?? null,
     ageMs: Math.max(0, now - num(l.startedAt)), heartbeatAgeMs: Math.max(0, now - hb),
     lastActivityAt: l.act ? l.act.activeAt : null, idleMs: l.act ? Math.max(0, now - l.act.activeAt) : null,
     stale: stale || null, group: l.group || '', bound: l.boundPid > 0, boundPid: l.boundPid > 0 ? l.boundPid : null,
@@ -3239,7 +3256,7 @@ export function releaseLease(opts = {}) {
   const e = uniq[0];
   const wasAlive = ctx.isAlive(e.pid) || (e.boundPid > 0 && ctx.isAlive(e.boundPid));
   writeTombstone(ctx, e.id, e.pid);
-  const won = dropFile(e.file, e.hbFile, e.actFile, join(ctx.dir, `lease-${e.id}.live`), useFile(ctx.dir, e.id), progFile(ctx.dir, e.id), tmpNoteFile(ctx.dir, e.id));
+  const won = dropFile(e.file, e.hbFile, e.actFile, join(ctx.dir, `lease-${e.id}.live`), useFile(ctx.dir, e.id), progFile(ctx.dir, e.id), tmpNoteFile(ctx.dir, e.id), twFile(ctx.dir, e.id));
   mirrorLease(ctx, e.id, null);
   if (won) noteClear(ctx, e, 'lease', 'manual', {
     by: 'manual', session: ctx.session || null, byPid: num(ctx.env.CLAUDE_PID) || null, wasAlive,

@@ -65,18 +65,22 @@ test('inputs: other live leases count max(measured, charged); own lease, dead an
 });
 
 // ---- the flag ----
-test('withVitestWorkers: plain vitest and npx vitest runs get the flag, read from the env where they run', () => {
-  assert.equal(withVitestWorkers('npx vitest run src', 'bash', 8), 'npx vitest run --maxWorkers="${AC_TEST_WORKERS:-8}" src');
-  assert.equal(withVitestWorkers('vitest', 'bash', 8), 'vitest --maxWorkers="${AC_TEST_WORKERS:-8}"');
+const ENV_FLAG = '${AC_TEST_WORKERS:+--maxWorkers="$AC_TEST_WORKERS"}';
+
+test('withVitestWorkers: plain vitest and npx vitest runs get the flag; the gate form reads the env where the command runs', () => {
+  assert.equal(withVitestWorkers('npx vitest run src', 'bash', 8), 'npx vitest run --maxWorkers=8 src');
+  assert.equal(withVitestWorkers('vitest', 'bash', 8), 'vitest --maxWorkers=8');
   assert.equal(withVitestWorkers('CI=1 pnpm exec vitest run', 'cmd', 8), 'CI=1 pnpm exec vitest run --maxWorkers=8');
-  assert.match(withVitestWorkers('vitest run', 'powershell', 8), /^vitest run --maxWorkers=\$\(if \(\$env:AC_TEST_WORKERS\)/);
+  assert.equal(withVitestWorkers('npx vitest run src', 'bash', 'env'), `npx vitest run ${ENV_FLAG} src`);
+  assert.match(withVitestWorkers('vitest run', 'powershell', 'env'), /^vitest run \$\(if \(\$env:AC_TEST_WORKERS\) \{ "--maxWorkers=\$env:AC_TEST_WORKERS" \}\)$/);
+  assert.equal(withVitestWorkers('vitest run', 'cmd', 'env'), 'vitest run', 'cmd.exe cannot expand a default: no flag');
 });
 
 test('withVitestWorkers: every command that fixes its own workers or is not a plain run is returned unchanged', () => {
   for (const c of [
     'npx vitest run --maxWorkers=2', 'vitest --max-workers 3', 'vitest run --no-file-parallelism', 'vitest run --fileParallelism=false',
     'vitest run --fileParallelism false', 'vitest watch', 'vitest --watch', 'vitest bench', 'vitest run --ui', 'npm test', 'npm run test',
-    'VITEST_MAX_WORKERS=2 vitest run', 'node script.mjs vitest', 'echo vitest',
+    'VITEST_MAX_WORKERS=2 vitest run', 'VITEST_MIN_WORKERS=2 vitest run', 'node script.mjs vitest', 'echo vitest',
   ]) assert.equal(withVitestWorkers(c, 'bash', 8), c, c);
   assert.equal(withVitestWorkers('vitest run', 'bash', 0), 'vitest run');
   for (const a of [['vitest', '--maxWorkers=2'], ['vitest', 'watch'], ['vitest', 'bench'], ['npm', 'test'], ['node', 'a.mjs']]) {
@@ -86,27 +90,29 @@ test('withVitestWorkers: every command that fixes its own workers or is not a pl
   assert.deepEqual(withVitestWorkersArgv(['vitest', 'src'], 6), ['vitest', '--maxWorkers=6', 'src']);
 });
 
-test('the gate adds the flag to a vitest segment (fallback = the class box) and nothing to other commands', () => {
+test('the gate adds the env-driven flag to a vitest segment and nothing to other commands', () => {
   const env = { cwd: '/w', exists: () => false, read: () => { throw new Error('ENOENT'); } };
   const rewrite = (c, fn) => {
     const { heavy, flags } = classifyCommand(c, env);
     return rewriteCommand(c, heavy, flags, 'LAUNCH', (cs) => cs[0], 'bash', () => 8, fn);
   };
-  assert.match(rewrite('npx vitest run', () => 8), /npx vitest run --maxWorkers="\$\{AC_TEST_WORKERS:-8\}"/);
-  assert.match(rewrite('npx vitest run src/a', () => 6), /--maxWorkers="\$\{AC_TEST_WORKERS:-6\}"/);
+  assert.ok(rewrite('npx vitest run', () => 'env').includes(`'npx vitest run ${ENV_FLAG}'`));
+  assert.ok(rewrite('npx vitest run src/a/', () => 'env').includes(ENV_FLAG));
   assert.doesNotMatch(rewrite('npx vitest run', () => 0), /maxWorkers/);
   assert.doesNotMatch(rewrite('npx vitest run', null), /maxWorkers/);
-  assert.doesNotMatch(rewrite('npm test', () => 8), /maxWorkers/);
-  assert.doesNotMatch(rewrite('npx vitest run --maxWorkers=2', () => 8), /maxWorkers="/);
+  assert.doesNotMatch(rewrite('npm test', () => 'env'), /maxWorkers/);
+  assert.doesNotMatch(rewrite('npx vitest run --maxWorkers=2', () => 'env'), /AC_TEST_WORKERS/);
 });
 
 // ---- run with a fake lease and a fake spawn ----
-async function run(args, { env = {}, rules = loadRules({}), input, units = null, held = null, onAcquire = null } = {}) {
-  const seen = { acquire: null, spawn: null, inputCalls: [] };
+const norm = (p) => String(p).replace(/\\/g, '/').replace(/^[A-Za-z]:/, '');
+async function run(args, { env = {}, rules = loadRules({}), input, units = null, held = null, onAcquire = null, files = new Map(), vitestCwd = '/work/app' } = {}) {
+  const seen = { acquire: null, spawn: null, inputCalls: [], noted: [] };
   const env0 = { RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '', ...env };
-  const lease = { id: '3c'.repeat(6), dir: '', trackable: false, bound: false, off: false, units: 0, release() {}, checkCleared: () => false };
+  const lease = { id: '3c'.repeat(6), dir: '', trackable: false, bound: false, off: false, units: 0, release() {}, checkCleared: () => false, noteTestWorkers: (n) => { seen.noted.push(n); } };
   const io = {
     env: { RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '', ...env },
+    cwd: vitestCwd, vitestCtx: { exists: (p) => files.has(norm(p)), read: (p) => { const v = files.get(norm(p)); if (v === undefined) throw new Error('ENOENT'); return v; } },
     err: () => {}, out: () => {}, rules, leaseTmp: { on: false }, startHelper: () => null,
     testWorkersInput: input ? (a) => { seen.inputCalls.push(a); return typeof input === 'function' ? input(seen) : input; } : () => ({ cores: 32, busy: null, leaseSum: 0 }),
     acquire: async (a) => { seen.acquire = a; if (onAcquire) await onAcquire(); return { ...lease, off: env0.RESOURCE_QUEUE === '0', units: units ?? a.box }; },

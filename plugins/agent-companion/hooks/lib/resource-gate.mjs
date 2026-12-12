@@ -36,6 +36,7 @@ import { basename, dirname, join, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isCloudSession } from './context.mjs';
 import { holdDenyMessage } from './release-watch-state.mjs';
+import { vitestOwnLimit, commandLineLimit } from './vitest-config.mjs';
 export const HEAVY_DENY_PREFIX = 'Heavy command ('; // the deny text starts with it; designed-denies.mjs lists it
 
 const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts');
@@ -955,12 +956,14 @@ const unq = (w) => String(w).replace(/^["']|["']$/g, '');
 /**
  * Where a plain `vitest` run's own options start in `ws` (words of one command, quotes still on): { at } is the index the
  * flag goes after (the `vitest` word, or `run` when that follows). Null when the command is not a plain vitest run, or
- * when it already fixes its workers, turns file parallelism off, watches, benchmarks or debugs.
+ * when it already fixes its workers, turns file parallelism off, watches, benchmarks or debugs. With `ctx`
+ * ({ cwd, env, exists, read }) it also looks at the project's own vitest config (vitest-config.mjs): a config with its own
+ * limit, a minimum, a browser run, a workspace, or one it cannot follow means no flag. Without `ctx` only the command line counts.
  */
-function vitestFlagSite(ws) {
+function vitestFlagSite(ws, ctx = null) {
   let i = 0;
   while (i < ws.length && ASSIGN.test(ws[i])) {
-    if (/^["']?VITEST_MAX_(?:WORKERS|THREADS|FORKS)=/.test(ws[i])) return null;
+    if (/^["']?VITEST_(?:MIN|MAX)_(?:WORKERS|THREADS|FORKS)=/.test(ws[i])) return null;
     i += 1;
   }
   if (i >= ws.length) return null;
@@ -979,53 +982,71 @@ function vitestFlagSite(ws) {
   if (i >= ws.length || baseName(unq(ws[i])) !== 'vitest') return null;
   const v = i;
   const rest = ws.slice(v + 1).map(unq);
-  if (rest.some((w, k) => /^--(?:maxWorkers|max-workers)(?:=|$)/.test(w)
-    || /^--no-(?:file-?parallelism|fileParallelism)$/i.test(w)
-    || /^--(?:file-?parallelism|fileParallelism)=(?:false|0)$/i.test(w)
-    || (/^--(?:file-?parallelism|fileParallelism)$/i.test(w) && /^(?:false|0)$/.test(rest[k + 1] ?? ''))
-    || /^(?:--watch|-w|--inspect|--inspect-brk|--ui|--help|-h|--version)(?:=|$)/.test(w))) return null;
+  if (rest.some((w) => /^(?:--watch|-w|--inspect|--inspect-brk|--ui|--help|-h|--version)(?:=|$)/.test(w))) return null;
   const first = rest[0];
   if (first && VITEST_OTHER_COMMANDS.has(first)) return null;
+  if (ctx ? vitestOwnLimit(rest, ctx) : commandLineLimit(rest)) return null;
   return { at: first === 'run' ? v + 1 : v };
 }
 
 /**
  * `text` (one plain `vitest run` / `npx vitest` command) with `--maxWorkers=<n>`, so the run uses the worker count the
- * queue chose at the grant instead of every core but one. The value is read where the command runs: the queue puts it in
- * $AC_TEST_WORKERS, and `fallback` stands in when it is not there. Untouched (same string) when the command sets its
- * workers or turns file parallelism off (vitest 4 and 5 let VITEST_MAX_WORKERS override that, so it is never set here),
- * watches, benchmarks, is `npm test`, or when no size is known.
+ * queue chose at the grant instead of every core but one. `workers` is that number (a literal flag), or 'env' for the gate,
+ * which writes the command before the lease exists: the flag then reads $AC_TEST_WORKERS where the command runs and is
+ * empty when the queue exported none. Untouched (same string) when the command or the project's own config (see `ctx`,
+ * vitestFlagSite) sets its workers, a minimum, file parallelism or a browser run, or the command watches, benchmarks, is
+ * `npm test`, or when no size is known. VITEST_MAX_WORKERS is never set (vitest lets it override `fileParallelism: false`).
  */
-export function withVitestWorkers(text, shell = 'bash', fallback = 0) {
+export function withVitestWorkers(text, shell = 'bash', workers = 0, ctx = null) {
   const body = String(text);
-  const n = Math.trunc(Number(fallback));
-  if (!(n > 0)) return body;
+  const viaEnv = workers === 'env';
+  const n = viaEnv ? 0 : Math.trunc(Number(workers));
+  if (!viaEnv && !(n > 0)) return body;
   const ps = shell === 'powershell';
+  if (viaEnv && shell === 'cmd') return body; // cmd.exe cannot expand a variable with a default; the queue gives it the number
   const toks = rawTokens(body, ps);
   if (!toks) return body;
-  const site = vitestFlagSite(toks.map((t) => t.raw));
+  const site = vitestFlagSite(toks.map((t) => t.raw), ctx);
   if (!site) return body;
   if (toks.slice(0, site.at + 1).some((t) => t.quoted && !ASSIGN.test(t.raw))) return body;
-  const value = ps ? `$(if ($env:${VITEST_WORKERS_ENV}) { $env:${VITEST_WORKERS_ENV} } else { ${n} })` : shell === 'cmd' ? String(n) : `"\${${VITEST_WORKERS_ENV}:-${n}}"`;
+  let flag = `--maxWorkers=${n}`;
+  if (viaEnv) flag = ps ? `$(if ($env:${VITEST_WORKERS_ENV}) { "--maxWorkers=$env:${VITEST_WORKERS_ENV}" })` : `\${${VITEST_WORKERS_ENV}:+--maxWorkers="$${VITEST_WORKERS_ENV}"}`;
   const t = toks[site.at];
-  return `${body.slice(0, t.end)} --maxWorkers=${value}${body.slice(t.end)}`;
+  return `${body.slice(0, t.end)} ${flag}${body.slice(t.end)}`;
 }
 
 /** The argv form of withVitestWorkers: `argv` with `--maxWorkers=<n>` after the vitest word; the same array when untouched. */
-export function withVitestWorkersArgv(argv, workers = 0) {
+export function withVitestWorkersArgv(argv, workers = 0, ctx = null) {
   const n = Math.trunc(Number(workers));
   if (!Array.isArray(argv) || !(n > 0)) return argv;
-  const site = vitestFlagSite(argv.map(String));
+  const site = vitestFlagSite(argv.map(String), ctx);
   if (!site) return argv;
   return [...argv.slice(0, site.at + 1), `--maxWorkers=${n}`, ...argv.slice(site.at + 1)];
 }
 
-/** The worker count the gate's command text falls back to when $AC_TEST_WORKERS is not set where it runs: 0 when the rule is off. */
-function vitestWorkersFallback(rules, box) {
-  const r = rules?.cpu?.testWorkers ?? {};
-  if (r.enabled === false) return 0;
-  const floor = Number(r.floor);
-  return Math.max(Number.isFinite(floor) && floor >= 1 ? Math.trunc(floor) : 4, Math.trunc(Number(box)) || 0);
+/** 'env' when the gate may put the env-driven flag in a vitest segment (the rule is on), else 0. The queue decides the number. */
+function vitestWorkersFallback(rules) {
+  return rules?.cpu?.testWorkers?.enabled === false ? 0 : 'env';
+}
+
+/**
+ * The folder the command segment starting at `start` runs in: `cwd` when no `cd` comes before it, the folder of a lone
+ * leading `cd <dir> &&`; null when it is anything else (another cd, a variable, a missing folder): the caller adds nothing.
+ */
+function segmentDir(command, start, cwd, shell, exists) {
+  const pre = command.slice(0, start);
+  if (!/(?:^|[\s;&|(])(?:cd|chdir|pushd|popd|sl|set-location|push-location|pop-location)(?=$|[\s;&|)])/i.test(pre)) return cwd;
+  const lead = leadingCd(command, shell);
+  if (!lead || !lead.dir || lead.rest > start) return null;
+  if (/(?:^|[\s;&|(])(?:cd|chdir|pushd|popd|sl|set-location|push-location|pop-location)(?=$|[\s;&|)])/i.test(pre.slice(lead.rest))) return null;
+  let p = lead.dir;
+  if (/[$`~*?%]/.test(p) || p === '-') return null;
+  if (process.platform === 'win32') {
+    if (/^\/[a-zA-Z](?:\/|$)/.test(p)) p = `${p[1]}:${p.slice(2) || '/'}`; // Git Bash /c/x is C:/x
+    else if (p.startsWith('/')) return null; // a POSIX path whose Windows place is not known here
+  }
+  const full = resolve(cwd, p);
+  return exists(full) ? full : null;
 }
 
 /** How many named files a `node --test` word list covers (0 when it is not one). Value flags and their values are skipped. */
@@ -1053,29 +1074,44 @@ export const NODE_TEST_MANY = NODE_TEST_MANY_FILES;
  * lost, and the directory change still lasts past the call as it would unwrapped.
  * `heavyestOf(classes)` picks the class.
  */
-export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs) => cs[0], shell = 'bash', boxFor = null, vitestFor = null) {
+export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs) => cs[0], shell = 'bash', boxFor = null, vitestFor = null, vitestCtx = null) {
   if (!heavy.length) return command;
-  let s = String(command);
+  const orig = String(command);
+  let s = orig;
   const cls = heavyestOf(heavy.map((h) => h.class));
-  // A `node --test` segment gets a concurrency flag sized to the lease (see withTestConcurrency). Last segment first,
-  // so the offsets of the ones before it stay true.
+  // Edits to a segment (all offsets are the ORIGINAL line's, so they are collected first and applied last segment first):
+  // a `node --test` segment gets a concurrency flag sized to the lease (withTestConcurrency); a plain vitest segment gets
+  // --maxWorkers (withVitestWorkers; the number is read from $AC_TEST_WORKERS where it runs, and nothing is added when the
+  // project's own vitest config, found from the folder the segment runs in, has a limit of its own).
+  const edits = [];
   const box = typeof boxFor === 'function' ? boxFor(cls) : 0;
   if (box > 0) {
-    for (const h of heavy.filter((x) => x.class === 'node-test-full').sort((a, b) => b.start - a.start)) {
-      const seg = s.slice(h.start, h.end);
+    for (const h of heavy.filter((x) => x.class === 'node-test-full')) {
+      const seg = orig.slice(h.start, h.end);
       const next = withTestConcurrency(seg, shell, box);
-      if (next !== seg) s = `${s.slice(0, h.start)}${next}${s.slice(h.end)}`;
+      if (next !== seg) edits.push({ start: h.start, end: h.end, next });
     }
   }
-  // A plain vitest segment gets --maxWorkers (see withVitestWorkers); the number is read from $AC_TEST_WORKERS where it runs.
   if (typeof vitestFor === 'function') {
-    for (const h of heavy.filter((x) => x.class === 'vitest-full' || x.class === 'vitest-dir').sort((a, b) => b.start - a.start)) {
+    for (const h of heavy.filter((x) => x.class === 'vitest-full' || x.class === 'vitest-dir')) {
       const n = vitestFor(h.class);
-      if (!(n > 0)) continue;
-      const seg = s.slice(h.start, h.end);
-      const next = withVitestWorkers(seg, shell, n);
-      if (next !== seg) s = `${s.slice(0, h.start)}${next}${s.slice(h.end)}`;
+      if (!n) continue;
+      let ctx = null;
+      if (vitestCtx) {
+        const dir = segmentDir(orig, h.start, vitestCtx.cwd, shell, vitestCtx.exists ?? existsSync);
+        if (!dir) continue;
+        ctx = { ...vitestCtx, cwd: dir };
+      }
+      const seg = orig.slice(h.start, h.end);
+      const next = withVitestWorkers(seg, shell, n, ctx);
+      if (next !== seg) edits.push({ start: h.start, end: h.end, next });
     }
+  }
+  let floor = Infinity;
+  for (const e of edits.sort((x, y) => y.start - x.start)) {
+    if (e.end > floor) continue; // overlapping segments: the later one already won
+    s = `${s.slice(0, e.start)}${e.next}${s.slice(e.end)}`;
+    floor = e.start;
   }
   const wrap = shell === 'powershell' ? wrapSegmentPs : wrapSegment;
   const lead = leadingCd(s, shell);
@@ -1103,9 +1139,9 @@ function leadingCd(s, shell = 'bash') {
   if (args.length > 1) return null;
   if (groupGap) {
     const open = s.indexOf('(', first.end);
-    return groupRestOk(s.slice(open)) ? { rest: open, cdEnd: first.end } : null;
+    return groupRestOk(s.slice(open)) ? { rest: open, cdEnd: first.end, dir: args[0] ?? '' } : null;
   }
-  return { rest: second.start + second.text.match(/^\s*/)[0].length, cdEnd: first.end };
+  return { rest: second.start + second.text.match(/^\s*/)[0].length, cdEnd: first.end, dir: args[0] ?? '' };
 }
 
 /**
@@ -1225,7 +1261,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     if (heldText) return { action: 'deny', classes, command: null, text: heldText, held: true };
     const launcher = launcherFor(loaded.claudeHome, exists ?? existsSync);
     const heaviest = (cs) => cs.slice().sort((a, b) => boxOf(rules, b) - boxOf(rules, a))[0];
-    const wrapped = rewriteCommand(command, heavy, found.flags, launcher, heaviest, shell, (c) => boxOf(rules, c), (c) => vitestWorkersFallback(rules, boxOf(rules, c)));
+    const wrapped = rewriteCommand(command, heavy, found.flags, launcher, heaviest, shell, (c) => boxOf(rules, c), () => vitestWorkersFallback(rules), { cwd: cwd || process.cwd(), env, exists, read });
     const weight = classes.map((c) => `${c} (box ${boxOf(rules, c)})`).join(', ');
     const ra = typeof rewriteAllowed === 'function' ? rewriteAllowed(wrapped) : rewriteAllowed;
     // A caller may answer with { ok, why, chars, cap } so the denial can name the real reason.
