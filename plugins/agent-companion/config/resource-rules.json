@@ -31,7 +31,7 @@
     "busyStaleS": 30,
     "busyStaleSNote": "A smoothed value older than this many seconds is ignored and the average restarts at the raw sample.",
     "testWorkers": { "enabled": true, "reserve": 4, "floor": 4 },
-    "testWorkersNote": "Sizes the worker pool of a test runner under a lease. At the grant the queue computes workers = clamp(cores - reserve - others, max(floor, the lease's box), cores - reserve), where others is the larger of the fresh busy-core sample and the cores the other live leases use (measured or charged, whichever is larger); with no fresh sample it is the lease sum alone. The value is exported once as AC_TEST_WORKERS (a nested run keeps the outer value) and a plain vitest run gets --maxWorkers=<n>. Runs that set --maxWorkers, turn file parallelism off, watch, bench or are npm test are left alone; VITEST_MAX_WORKERS is never set. enabled false exports nothing and adds no flag."
+    "testWorkersNote": "Sizes the worker pool of a test runner under a lease. At the grant the queue computes workers = clamp(cores - reserve - others, max(floor, the lease's box), cores - reserve), where others is the larger of the fresh busy-core sample and the cores the other live leases use (measured or charged, whichever is larger); with no fresh sample it is the lease sum alone. The value is exported once as AC_TEST_WORKERS (a nested run keeps the outer value) and a plain vitest run gets --maxWorkers=<n>. Runs whose command or vitest config sets its own workers, a minimum, a pool, file parallelism or a browser run, and runs that watch, bench or are npm test, are left alone, as is any run when no number can be computed; VITEST_MAX_WORKERS is never set. enabled false exports nothing and adds no flag."
   },
   "ram": {
     "reserveMb": null,

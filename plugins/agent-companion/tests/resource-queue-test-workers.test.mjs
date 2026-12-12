@@ -234,7 +234,7 @@ test('config: no config file at all keeps the flag; a config with no limit of it
 });
 
 test('config: every limit the project can set in its config rules the flag out', () => {
-  for (const word of ['maxWorkers: 1', 'minWorkers: 1', 'maxThreads: 2', 'minThreads: 1', 'maxForks: 2', 'minForks: 1', 'poolOptions: { forks: { singleFork: true } }', 'singleFork: true', 'singleThread: true', 'fileParallelism: false', 'browser: { enabled: true }', 'maxWorkers: Number(process.env.AC_TEST_WORKERS) || undefined']) {
+  for (const word of ['maxWorkers: 1', 'minWorkers: 1', 'maxThreads: 2', 'minThreads: 1', 'maxForks: 2', 'minForks: 1', 'poolOptions: { forks: { singleFork: true } }', 'singleFork: true', "pool: 'vmThreads'", 'singleThread: true', 'fileParallelism: false', 'browser: { enabled: true }', 'maxWorkers: Number(process.env.AC_TEST_WORKERS) || undefined']) {
     const text = `export default { test: { ${word} } };`;
     const c = 'npx vitest run';
     assert.equal(flag(c, { '/work/app/vitest.config.ts': text }), c, word);

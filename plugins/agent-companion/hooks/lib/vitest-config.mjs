@@ -15,7 +15,7 @@ const WORKSPACE_NAMES = ['vitest.workspace', 'vitest.projects'].flatMap((n) => [
 export const MAX_CONFIG_CHARS = 200_000;
 
 /** Words of the project's vitest config that mean it sets its own workers, or a browser run, or other files' settings. */
-export const CONFIG_LIMIT_WORDS = /\b(?:maxWorkers|minWorkers|maxThreads|minThreads|maxForks|minForks|singleFork|singleThread|fileParallelism|poolOptions|browser|workspace|projects|defineWorkspace|extends|mergeConfig)\b/;
+export const CONFIG_LIMIT_WORDS = /\b(?:maxWorkers|minWorkers|maxThreads|minThreads|maxForks|minForks|singleFork|singleThread|fileParallelism|pool|poolOptions|poolMatchGlobs|browser|workspace|projects|defineWorkspace|extends|mergeConfig)\b/;
 // A config that builds on a file next to it (`from './base'`, `import('../x')`, `require('./y')`), or on a computed path.
 const CONFIG_RELATIVE = /\b(?:from|import|require)\s*\(?\s*['"`]\.{1,2}(?:[\\/]|['"`])/;
 const CONFIG_DYNAMIC = /\b(?:import|require)\s*\(\s*[^'"`\s)]/;
