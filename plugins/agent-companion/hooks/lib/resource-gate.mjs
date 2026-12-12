@@ -1020,6 +1020,14 @@ export function withVitestWorkersArgv(argv, workers = 0) {
   return [...argv.slice(0, site.at + 1), `--maxWorkers=${n}`, ...argv.slice(site.at + 1)];
 }
 
+/** The worker count the gate's command text falls back to when $AC_TEST_WORKERS is not set where it runs: 0 when the rule is off. */
+function vitestWorkersFallback(rules, box) {
+  const r = rules?.cpu?.testWorkers ?? {};
+  if (r.enabled === false) return 0;
+  const floor = Number(r.floor);
+  return Math.max(Number.isFinite(floor) && floor >= 1 ? Math.trunc(floor) : 4, Math.trunc(Number(box)) || 0);
+}
+
 /** How many named files a `node --test` word list covers (0 when it is not one). Value flags and their values are skipped. */
 export function nodeTestFileCount(words) {
   if (!Array.isArray(words) || !words.length || baseName(words[0]) !== 'node') return 0;
@@ -1045,7 +1053,7 @@ export const NODE_TEST_MANY = NODE_TEST_MANY_FILES;
  * lost, and the directory change still lasts past the call as it would unwrapped.
  * `heavyestOf(classes)` picks the class.
  */
-export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs) => cs[0], shell = 'bash', boxFor = null) {
+export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs) => cs[0], shell = 'bash', boxFor = null, vitestFor = null) {
   if (!heavy.length) return command;
   let s = String(command);
   const cls = heavyestOf(heavy.map((h) => h.class));
@@ -1056,6 +1064,16 @@ export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs
     for (const h of heavy.filter((x) => x.class === 'node-test-full').sort((a, b) => b.start - a.start)) {
       const seg = s.slice(h.start, h.end);
       const next = withTestConcurrency(seg, shell, box);
+      if (next !== seg) s = `${s.slice(0, h.start)}${next}${s.slice(h.end)}`;
+    }
+  }
+  // A plain vitest segment gets --maxWorkers (see withVitestWorkers); the number is read from $AC_TEST_WORKERS where it runs.
+  if (typeof vitestFor === 'function') {
+    for (const h of heavy.filter((x) => x.class === 'vitest-full' || x.class === 'vitest-dir').sort((a, b) => b.start - a.start)) {
+      const n = vitestFor(h.class);
+      if (!(n > 0)) continue;
+      const seg = s.slice(h.start, h.end);
+      const next = withVitestWorkers(seg, shell, n);
       if (next !== seg) s = `${s.slice(0, h.start)}${next}${s.slice(h.end)}`;
     }
   }
@@ -1207,7 +1225,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     if (heldText) return { action: 'deny', classes, command: null, text: heldText, held: true };
     const launcher = launcherFor(loaded.claudeHome, exists ?? existsSync);
     const heaviest = (cs) => cs.slice().sort((a, b) => boxOf(rules, b) - boxOf(rules, a))[0];
-    const wrapped = rewriteCommand(command, heavy, found.flags, launcher, heaviest, shell, (c) => boxOf(rules, c));
+    const wrapped = rewriteCommand(command, heavy, found.flags, launcher, heaviest, shell, (c) => boxOf(rules, c), (c) => vitestWorkersFallback(rules, boxOf(rules, c)));
     const weight = classes.map((c) => `${c} (box ${boxOf(rules, c)})`).join(', ');
     const ra = typeof rewriteAllowed === 'function' ? rewriteAllowed(wrapped) : rewriteAllowed;
     // A caller may answer with { ok, why, chars, cap } so the denial can name the real reason.
