@@ -40,7 +40,7 @@ A warm lease is over when its busiest recent sample is more than twice its decla
 - A lease is flagged or demoted only when its last two samples are both past the limit (more than twice declared and at least 4 cores above it). Two samples is the shortest definition that ignores a single burst: each sample already averages one tick (about 25 s), so overuse has to last about 50 s. Per-run history keeps no individual samples, so a longer window is not supported by the data; it can be raised with `sustainN` in the live-capacity settings if bursts of two ticks turn out to matter.
 - A lease whose newest sample is at or under its declared size is never newly flagged.
 - A flagged lease is released at the first sample at or under its declared size, which restores the neutral weight on that tick. While it stays above declared, it is held as long as the newest sample alone is past the limit, and released after two samples that are not.
-- The alert records the figure that triggered it next to the current one: `ran at 21.5 cores (declared 8), now 1.4`.
+- The alert records the figure that triggered it next to the current one: `ran at 12 cores (declared 4), now 1.4`.
 
 Off Windows, and with `rateControl` set to `"off"`, behaviour is as before: flag and alert only, no rate request. The `hard` mode uses the same decision.
 
