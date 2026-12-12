@@ -49,7 +49,7 @@ test('inputs: other live leases count max(measured, charged); own lease, dead an
     dir: '/ledger', machine: { cores: 32 },
     resources: [{ name: 'box', holders: [
       { id: 'me', units: 8, charged: 8 },
-      { id: 'a', units: 8, charged: 8, measured: { cpu: 12, fresh: true } },
+      { id: 'a', units: 8, charged: 8, measured: { cpu: 12, fresh: true, warm: true } },
       { id: 'b', units: 4, charged: 4, measured: { cpu: 20, fresh: false } },
       { id: 'c', units: 6, charged: 6, alive: false },
       { id: 'd', units: 6, charged: 6, stale: 'dead' },
@@ -123,6 +123,14 @@ async function run(args, { env = {}, rules = loadRules({}), input, units = null,
 }
 
 const NODE = process.execPath;
+
+test('inputs: a lease that is not yet warm counts its largest of charge, fresh reading and expected cpu', () => {
+  const sum = (h) => testWorkersInputs({ dir: '/l', machine: { cores: 32 }, resources: [{ name: 'box', holders: [h] }] }, { ownId: 'me', readFile: () => { throw new Error('x'); } }).leaseSum;
+  assert.equal(sum({ id: 'a', units: 8, charged: 8, measured: null, expected: { cpu: 20, ramMb: 0 } }), 20, 'just started, with expected');
+  assert.equal(sum({ id: 'a', units: 8, charged: 8, measured: null, expected: null }), 8, 'just started, no expected');
+  assert.equal(sum({ id: 'a', units: 8, charged: 8, measured: { cpu: 15, fresh: true, warm: false }, expected: { cpu: 12, ramMb: 0 } }), 15, 'fresh but not warm');
+  assert.equal(sum({ id: 'a', units: 8, charged: 8, measured: { cpu: 3, fresh: true, warm: true }, expected: { cpu: 20, ramMb: 0 } }), 8, 'warm and fresh: measured vs charged only');
+});
 
 test('run: a run that waited gets the number from its grant, not from before the wait', async () => {
   const machine = { cores: 32, busy: 1, leaseSum: 0 }; // calm when the run joined the queue

@@ -36,8 +36,8 @@ export function testWorkers({ cores, box = 0, busy = null, leaseSum = 0, reserve
 
 /**
  * What the formula needs, read from a resource status (`resourceStatus` of ci-budget.mjs, no sweep, no alerts):
- * { cores, busy, leaseSum }. The other leases are the live holders of the box except `ownId`; each counts its fresh
- * measured cpu or its charge, whichever is larger. `busy` is the smoothed busy-core figure in the ledger folder when
+ * { cores, busy, leaseSum }. The other leases are the live holders of the box except `ownId`; each counts its warm, fresh
+ * measured cpu or its charge, whichever is larger (a lease not yet warm also counts a fresh reading and its expected cpu). `busy` is the smoothed busy-core figure in the ledger folder when
  * it is younger than `staleS`, else null (no fresh sample: the lease sum alone).
  */
 export function testWorkersInputs(status, { ownId = '', now = Date.now(), staleS = 30, readFile = readFileSync } = {}) {
@@ -48,7 +48,10 @@ export function testWorkersInputs(status, { ownId = '', now = Date.now(), staleS
     if (h.id === ownId || h.alive === false || h.stale) continue;
     const m = h.measured && h.measured.fresh ? finite(h.measured.cpu) ?? 0 : 0;
     const ch = finite(h.charged) ?? finite(h.units) ?? 0;
-    leaseSum += Math.max(m, ch);
+    // A lease with no warm, fresh measure may already use far more than its charge (it has just started): count the
+    // largest of its charge, any fresh reading and what past runs of the same job used.
+    const settled = Boolean(h.measured && h.measured.fresh && h.measured.warm);
+    leaseSum += settled ? Math.max(m, ch) : Math.max(m, ch, finite(h.expected?.cpu) ?? 0);
   }
   let busy = null;
   try {

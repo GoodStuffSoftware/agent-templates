@@ -404,7 +404,10 @@ const workers = Number(process.env.AC_TEST_WORKERS) || undefined;
 export default defineConfig({ test: { maxWorkers: workers } });
 
 // playwright.config.js
-export default { workers: Number(process.env.AC_TEST_WORKERS) || undefined };
+import os from 'node:os';
+const cap = Number(process.env.AC_TEST_WORKERS);
+// Playwright's default is half the logical cores; take the smaller of that and the cap.
+export default { workers: cap > 0 ? Math.min(cap, Math.max(1, Math.floor(os.cpus().length / 2))) : undefined };
 ```
 
 **Tools and classes (0.31.62).** The gate covers the Bash and PowerShell tools (`hooks.json` matcher `^(Bash|PowerShell)$`). Besides the classes above it has `build` (box 6: xcodebuild, cargo build/check/clippy, dotnet build/publish, msbuild, go build, mvn/mvnw/mvnd, docker build/buildx/compose build|up, vite/quasar/nuxt/next/webpack build, `npm run build`) and `test-suite` (box 8: cargo test, dotnet test, go test, pytest, jest, npm e2e or test-suite scripts). A user override file merges by class id and can change a class's box share or patterns.
