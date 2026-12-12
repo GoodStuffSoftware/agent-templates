@@ -945,6 +945,89 @@ export function withTestConcurrencyArgv(argv, box = 0) {
   return argv;
 }
 
+// ---- vitest worker cap (cpu.testWorkers) ----
+const VITEST_WORKERS_ENV = 'AC_TEST_WORKERS';
+const VITEST_OTHER_COMMANDS = new Set(['watch', 'dev', 'bench', 'benchmark', 'related', 'list', 'init', 'typecheck', 'doctor']);
+const VITEST_NPX = new Set(['npx', 'pnpx', 'bunx']);
+const VITEST_PM = new Set(['npm', 'pnpm', 'yarn', 'bun']);
+const unq = (w) => String(w).replace(/^["']|["']$/g, '');
+
+/**
+ * Where a plain `vitest` run's own options start in `ws` (words of one command, quotes still on): { at } is the index the
+ * flag goes after (the `vitest` word, or `run` when that follows). Null when the command is not a plain vitest run, or
+ * when it already fixes its workers, turns file parallelism off, watches, benchmarks or debugs.
+ */
+function vitestFlagSite(ws) {
+  let i = 0;
+  while (i < ws.length && ASSIGN.test(ws[i])) {
+    if (/^["']?VITEST_MAX_(?:WORKERS|THREADS|FORKS)=/.test(ws[i])) return null;
+    i += 1;
+  }
+  if (i >= ws.length) return null;
+  const b = baseName(unq(ws[i]));
+  if (VITEST_NPX.has(b)) {
+    i += 1;
+    while (i < ws.length && isFlag(unq(ws[i]))) {
+      if (/^-(?:p|-package)$/.test(unq(ws[i]))) return null;
+      i += 1;
+    }
+  } else if (VITEST_PM.has(b)) {
+    i += 1;
+    if (['exec', 'x', 'dlx'].includes(unq(ws[i] ?? ''))) i += 1;
+    if (unq(ws[i] ?? '') === '--') i += 1;
+  }
+  if (i >= ws.length || baseName(unq(ws[i])) !== 'vitest') return null;
+  const v = i;
+  const rest = ws.slice(v + 1).map(unq);
+  if (rest.some((w, k) => /^--(?:maxWorkers|max-workers)(?:=|$)/.test(w)
+    || /^--no-(?:file-?parallelism|fileParallelism)$/i.test(w)
+    || /^--(?:file-?parallelism|fileParallelism)=(?:false|0)$/i.test(w)
+    || (/^--(?:file-?parallelism|fileParallelism)$/i.test(w) && /^(?:false|0)$/.test(rest[k + 1] ?? ''))
+    || /^(?:--watch|-w|--inspect|--inspect-brk|--ui|--help|-h|--version)(?:=|$)/.test(w))) return null;
+  const first = rest[0];
+  if (first && VITEST_OTHER_COMMANDS.has(first)) return null;
+  return { at: first === 'run' ? v + 1 : v };
+}
+
+/**
+ * `text` (one plain `vitest run` / `npx vitest` command) with `--maxWorkers=<n>`, so the run uses the worker count the
+ * queue chose at the grant instead of every core but one. The value is read where the command runs: the queue puts it in
+ * $AC_TEST_WORKERS, and `fallback` stands in when it is not there. Untouched (same string) when the command sets its
+ * workers or turns file parallelism off (vitest 4 and 5 let VITEST_MAX_WORKERS override that, so it is never set here),
+ * watches, benchmarks, is `npm test`, or when no size is known.
+ */
+export function withVitestWorkers(text, shell = 'bash', fallback = 0) {
+  const body = String(text);
+  const n = Math.trunc(Number(fallback));
+  if (!(n > 0)) return body;
+  const ps = shell === 'powershell';
+  const toks = rawTokens(body, ps);
+  if (!toks) return body;
+  const site = vitestFlagSite(toks.map((t) => t.raw));
+  if (!site) return body;
+  if (toks.slice(0, site.at + 1).some((t) => t.quoted && !ASSIGN.test(t.raw))) return body;
+  const value = ps ? `$(if ($env:${VITEST_WORKERS_ENV}) { $env:${VITEST_WORKERS_ENV} } else { ${n} })` : shell === 'cmd' ? String(n) : `"\${${VITEST_WORKERS_ENV}:-${n}}"`;
+  const t = toks[site.at];
+  return `${body.slice(0, t.end)} --maxWorkers=${value}${body.slice(t.end)}`;
+}
+
+/** The argv form of withVitestWorkers: `argv` with `--maxWorkers=<n>` after the vitest word; the same array when untouched. */
+export function withVitestWorkersArgv(argv, workers = 0) {
+  const n = Math.trunc(Number(workers));
+  if (!Array.isArray(argv) || !(n > 0)) return argv;
+  const site = vitestFlagSite(argv.map(String));
+  if (!site) return argv;
+  return [...argv.slice(0, site.at + 1), `--maxWorkers=${n}`, ...argv.slice(site.at + 1)];
+}
+
+/** The worker count the gate's command text falls back to when $AC_TEST_WORKERS is not set where it runs: 0 when the rule is off. */
+function vitestWorkersFallback(rules, box) {
+  const r = rules?.cpu?.testWorkers ?? {};
+  if (r.enabled === false) return 0;
+  const floor = Number(r.floor);
+  return Math.max(Number.isFinite(floor) && floor >= 1 ? Math.trunc(floor) : 4, Math.trunc(Number(box)) || 0);
+}
+
 /** How many named files a `node --test` word list covers (0 when it is not one). Value flags and their values are skipped. */
 export function nodeTestFileCount(words) {
   if (!Array.isArray(words) || !words.length || baseName(words[0]) !== 'node') return 0;
@@ -970,7 +1053,7 @@ export const NODE_TEST_MANY = NODE_TEST_MANY_FILES;
  * lost, and the directory change still lasts past the call as it would unwrapped.
  * `heavyestOf(classes)` picks the class.
  */
-export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs) => cs[0], shell = 'bash', boxFor = null) {
+export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs) => cs[0], shell = 'bash', boxFor = null, vitestFor = null) {
   if (!heavy.length) return command;
   let s = String(command);
   const cls = heavyestOf(heavy.map((h) => h.class));
@@ -981,6 +1064,16 @@ export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs
     for (const h of heavy.filter((x) => x.class === 'node-test-full').sort((a, b) => b.start - a.start)) {
       const seg = s.slice(h.start, h.end);
       const next = withTestConcurrency(seg, shell, box);
+      if (next !== seg) s = `${s.slice(0, h.start)}${next}${s.slice(h.end)}`;
+    }
+  }
+  // A plain vitest segment gets --maxWorkers (see withVitestWorkers); the number is read from $AC_TEST_WORKERS where it runs.
+  if (typeof vitestFor === 'function') {
+    for (const h of heavy.filter((x) => x.class === 'vitest-full' || x.class === 'vitest-dir').sort((a, b) => b.start - a.start)) {
+      const n = vitestFor(h.class);
+      if (!(n > 0)) continue;
+      const seg = s.slice(h.start, h.end);
+      const next = withVitestWorkers(seg, shell, n);
       if (next !== seg) s = `${s.slice(0, h.start)}${next}${s.slice(h.end)}`;
     }
   }
@@ -1132,7 +1225,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     if (heldText) return { action: 'deny', classes, command: null, text: heldText, held: true };
     const launcher = launcherFor(loaded.claudeHome, exists ?? existsSync);
     const heaviest = (cs) => cs.slice().sort((a, b) => boxOf(rules, b) - boxOf(rules, a))[0];
-    const wrapped = rewriteCommand(command, heavy, found.flags, launcher, heaviest, shell, (c) => boxOf(rules, c));
+    const wrapped = rewriteCommand(command, heavy, found.flags, launcher, heaviest, shell, (c) => boxOf(rules, c), (c) => vitestWorkersFallback(rules, boxOf(rules, c)));
     const weight = classes.map((c) => `${c} (box ${boxOf(rules, c)})`).join(', ');
     const ra = typeof rewriteAllowed === 'function' ? rewriteAllowed(wrapped) : rewriteAllowed;
     // A caller may answer with { ok, why, chars, cap } so the denial can name the real reason.

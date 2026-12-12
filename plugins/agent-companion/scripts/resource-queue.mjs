@@ -46,8 +46,9 @@ import {
 
 import { holdDenyMessage } from '../hooks/lib/release-watch-state.mjs';
 import {
-  classifyCommand, withTestConcurrency, withTestConcurrencyArgv, nodeTestFileCount, NODE_TEST_MANY,
+  classifyCommand, withTestConcurrency, withTestConcurrencyArgv, withVitestWorkers, withVitestWorkersArgv, nodeTestFileCount, NODE_TEST_MANY,
 } from '../hooks/lib/resource-gate.mjs';
+import { testWorkers, testWorkersRule, testWorkersInputs, inheritedWorkers, TEST_WORKERS_ENV } from './lib/test-workers.mjs';
 
 export { resourceStatus, formatResourceStatus, acquireResources, reserveResource, unreserveResource, holdMine, resumeMine, releaseLease };
 
@@ -298,7 +299,7 @@ export async function runUnderQueue({
   // Re-entrancy: an ancestor `run` already holds (part of) this request.
   const token = env[REENTRY_ENV];
   if (!off && token) {
-    const held = inspectLease(token, { env, ...(io.ledger ?? {}) });
+    const held = (io.inspectLease ?? inspectLease)(token, { env, ...(io.ledger ?? {}) });
     if (held) {
       nestedIn = true;
       req = subtractHeld(request, held);
@@ -360,7 +361,22 @@ export async function runUnderQueue({
   // A request with no box units (named resources only) leaves the variable alone: an inherited value stays.
   const leased = Boolean(lease && !lease.off);
   const boxUnits = leased && request.box > 0 ? ((req?.box === request.box && lease.units > 0) ? lease.units : request.box) : 0;
-  let childEnv = { ...env, ...(leased ? { [REENTRY_ENV]: lease.id } : {}), ...(boxUnits > 0 ? { [BOX_ENV]: String(boxUnits) } : {}) };
+  // Test workers (cpu.testWorkers): sized once, here at the grant, from the cores that are free now; a nested run keeps the
+  // outer run's value. Never VITEST_MAX_WORKERS: vitest lets it override `fileParallelism: false`.
+  let workers = 0;
+  const tw = testWorkersRule(rulesNow);
+  if (tw.enabled && !off) {
+    workers = nestedIn ? inheritedWorkers(env[TEST_WORKERS_ENV]) : 0;
+    if (!workers && leased && boxUnits > 0) {
+      try {
+        const inputs = io.testWorkersInput
+          ? io.testWorkersInput({ ownId: lease.id })
+          : testWorkersInputs(resourceStatus({ env, sample: false, strays: false, sweep: false, alerts: false, ...(io.ledger ?? {}) }), { ownId: lease.id, now: io.now?.() ?? Date.now(), staleS: Number(rulesNow?.cpu?.busyStaleS) > 0 ? Number(rulesNow.cpu.busyStaleS) : 30 });
+        if (inputs && inputs.cores > 0) workers = testWorkers({ ...inputs, box: boxUnits, reserve: tw.reserve, floor: tw.floor });
+      } catch { workers = 0; /* best effort: no value, no flag */ }
+    }
+  }
+  let childEnv = { ...env, ...(leased ? { [REENTRY_ENV]: lease.id } : {}), ...(boxUnits > 0 ? { [BOX_ENV]: String(boxUnits) } : {}), ...(workers > 0 ? { [TEST_WORKERS_ENV]: String(workers) } : {}) };
   // Per-lease temp folder (docs/resource-queue.md): a lease of its own gets <base>/ac-lease-<id> as TEMP, TMP and TMPDIR;
   // a nested run keeps the outer lease's folder (the environment already carries it) and never removes it.
   const lt = io.leaseTmp ?? leaseTmpSettings(opt);
@@ -391,10 +407,10 @@ export async function runUnderQueue({
   };
   // A `node --test` run uses the box its lease declared, not every core but one.
   let runCmd = cmd;
-  if (boxUnits > 0 && cmd.length) {
-    if (shell) runCmd = [withTestConcurrency(cmd[0], shell, boxUnits)];
-    else if (cmd.length === 1 && /\s/.test(cmd[0]) && !isFile(cmd[0])) runCmd = [withTestConcurrency(cmd[0], shellFor(env).verbatim ? 'cmd' : 'bash', boxUnits)];
-    else runCmd = withTestConcurrencyArgv(cmd, boxUnits);
+  if ((boxUnits > 0 || workers > 0) && cmd.length) {
+    if (shell) runCmd = [withVitestWorkers(withTestConcurrency(cmd[0], shell, boxUnits), shell, workers)];
+    else if (cmd.length === 1 && /\s/.test(cmd[0]) && !isFile(cmd[0])) { const sh = shellFor(env).verbatim ? 'cmd' : 'bash'; runCmd = [withVitestWorkers(withTestConcurrency(cmd[0], sh, boxUnits), sh, workers)]; }
+    else runCmd = withVitestWorkersArgv(withTestConcurrencyArgv(cmd, boxUnits), workers);
   }
   let plan;
   if (bash) {

@@ -340,7 +340,7 @@ test('decision: deny names the exact wrapped command and suggests run_in_backgro
   const d = await dec('cd app && npx vitest run', { mode: 'deny' });
   assert.equal(d.action, 'deny');
   assert.deepEqual(d.classes, ['vitest-full']);
-  assert.match(d.text, /^cd app && node '.*resource-queue\.mjs' run --class vitest-full --label vitest-full --shell bash -- 'npx vitest run'$/m, 'the exact command is on a line of its own');
+  assert.match(d.text, /^cd app && node '.*resource-queue\.mjs' run --class vitest-full --label vitest-full --shell bash -- 'npx vitest run --maxWorkers="\$\{AC_TEST_WORKERS:-8\}"'$/m, 'the exact command is on a line of its own');
   assert.match(d.text, /run_in_background: true/);
   assert.match(d.text, /10-minute foreground limit/);
   const lint = await dec('npx eslint .', { mode: 'deny' });
@@ -1200,7 +1200,7 @@ test('test concurrency: a concurrency already on the command line is left alone,
 });
 
 test('test concurrency: not a node --test runner, or --test not an option of node itself, is untouched', async () => {
-  for (const c of ['npx vitest run', 'npm ci', 'cargo test']) {
+  for (const c of ['npm ci', 'cargo test']) {
     const rw = await dec(c, { mode: 'rewrite' });
     assert.equal(rw.action, 'rewrite', c);
     assert.equal(queuedBody(rw.command), c, c);
