@@ -2637,7 +2637,8 @@ export function evaluateFit(ctx, state, req, id, external, load = null) {
         continue; // nothing reserved: the head's start is unchanged whatever this request does
       }
     }
-    if (backfillOn && ageMs > 0 && shared.length === 1 && shared[0] === BOX) { // headAgeMinutes 0 turns it off with the rest of the aging rule
+    // ctx.laneExtraOff is an internal switch for the simulation (not a user option): the 0.36.17 rules without this one.
+    if (backfillOn && ctx.laneExtraOff !== true && ageMs > 0 && shared.length === 1 && shared[0] === BOX) { // headAgeMinutes 0 turns it off with the rest of the aging rule
       // Lane extra: the head waits for a named slot, so it starts no earlier than the holders' release; their box and RAM come back then.
       const slots = Object.entries(e.resources ?? {}).filter(([n, u]) => n !== BOX && u > 0 && u > capacityOf(ctx.rules, ctx.env, n) - (held[n] ?? 0));
       if (slots.length) {
@@ -2654,7 +2655,10 @@ export function evaluateFit(ctx, state, req, id, external, load = null) {
         // a number is unknown, not "no load": nothing goes ahead on it (external null is the pre-check before a sample; the lock decides).
         const loadKnown = external === null || (load !== null && Number.isFinite(load.busy));
         const cpuFits = spareCpu === null ? (external === null || !live) : cpuReq <= spareCpu;
-        if (loadKnown && cpuFits && chargeReq <= spareBox && ramReq <= spareRam) {
+        // A head that still fits the box now must still fit it with this request: if the grant made it box-short, the older blocked
+        // pass would then let later jobs go ahead of it too (the head only waits for its slot, not for box).
+        const flips = boxLimit - t.held - reservedBox >= headBox && boxLimit - t.held - chargeReq - reservedBox < headBox;
+        if (loadKnown && !flips && cpuFits && chargeReq <= spareBox && ramReq <= spareRam) {
           passed.push(e.id); passes.push({ id: e.id, kind: 'lane-extra', shadowAt: 0 });
           laneHeads.push({ units: e.resources, box: headBox, ram: headRam > 0 ? headRam : 0, cpu: headCpu });
           ahBox += headBox; ahRam += headRam > 0 ? headRam : 0; ahCpu += headCpu;
@@ -2671,6 +2675,14 @@ export function evaluateFit(ctx, state, req, id, external, load = null) {
     blockedBy.push(e.id);
     passed.length = 0; passes.length = 0;
     break;
+  }
+  // Lane extra counts only the heads up to the slot waiter. A head behind it that is passed by an older kind (blocked, room, extra,
+  // shadow) is not in that spare, so a grant that goes ahead of both would use box the later head is counting on: refused.
+  const laneAt = passes.findIndex((p) => p.kind === 'lane-extra');
+  if (laneAt >= 0 && passes.slice(laneAt + 1).some((p) => p.kind !== 'lane-extra' && p.kind !== 'safe-extra')) {
+    const lh = state.tickets.find((q) => q.id === passes[laneAt].id);
+    reasons.push({ resource: 'queue', kind: 'aged-head', behindId: lh.id, text: `queued behind pid ${lh.pid} (box)` });
+    blockedBy.push(lh.id); passed.length = 0; passes.length = 0;
   }
   for (const [name, u] of Object.entries(req.named)) {
     const cap = capacityOf(ctx.rules, ctx.env, name);
