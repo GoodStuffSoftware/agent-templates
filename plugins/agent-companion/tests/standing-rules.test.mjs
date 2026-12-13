@@ -1991,3 +1991,78 @@ test('fire log: nothing injected writes no row; the option turns the log off', (
     assert.equal(mine(fx).length, 1, 'default on');
   } finally { fx.cleanup(); }
 });
+
+// ---- the operator's own rules keep their place first when the block is too long ------------------------------------
+import { logRuleFires, isOperatorRule } from '../hooks/lib/rules.mjs';
+
+const own = (id, n) => ({ id, builtin: false, then: id.slice(0, 1).repeat(n) });
+const shipped = (id, n) => ({ id, builtin: true, then: id.slice(0, 1).repeat(n) });
+const HEAD = renderRules([{ then: '' }], { maxChars: 100000 }).length - 3; // header length (an empty rule adds the 3-char bullet)
+const LINE = 43; // a 40-char rule
+
+test('too long, operator rules listed last: they all stay, built-in rules are dropped and named, order unchanged (prompt and spawn text)', () => {
+  const list = [shipped('bb-one', 40), shipped('cc-two', 40), shipped('dd-three', 40), own('oo-mine', 40), own('pp-mine', 40)];
+  const out = renderRules(list, { maxChars: HEAD + 2 * LINE });
+  assert.ok(out.includes('o'.repeat(40)) && out.includes('p'.repeat(40)), 'an operator rule was lost');
+  assert.ok(out.indexOf('o'.repeat(40)) < out.indexOf('p'.repeat(40)));
+  for (const c of 'bcd') assert.ok(!out.includes(c.repeat(40)));
+  assert.match(out, /\(3 more rules dropped: over the \d+-char limit: bb-one, cc-two, dd-three\)$/);
+});
+
+test('too long: the kept rules stay in list order, built-ins fill what is left', () => {
+  const list = [shipped('bb-one', 40), own('oo-mine', 40), shipped('cc-two', 40), own('pp-mine', 40)];
+  const out = renderRules(list, { maxChars: HEAD + 3 * LINE });
+  assert.deepEqual(['b', 'o', 'p'].map((c) => out.indexOf(c.repeat(40)) >= 0), [true, true, true]);
+  assert.ok(out.indexOf('b'.repeat(40)) < out.indexOf('o'.repeat(40)) && out.indexOf('o'.repeat(40)) < out.indexOf('p'.repeat(40)));
+  assert.ok(!out.includes('c'.repeat(40)));
+  assert.match(out, /\(1 more rule dropped: over the \d+-char limit: cc-two\)$/);
+});
+
+test('operator rules alone over the limit: kept in order as far as they fit, the rest reported', () => {
+  const list = [shipped('bb-one', 40), own('oo-mine', 40), own('pp-mine', 40), own('qq-mine', 40)];
+  const out = renderRules(list, { maxChars: HEAD + 2 * LINE });
+  assert.ok(out.includes('o'.repeat(40)) && out.includes('p'.repeat(40)));
+  assert.ok(!out.includes('q'.repeat(40)) && !out.includes('b'.repeat(40)));
+  assert.match(out, /\(2 more rules dropped: over the \d+-char limit: bb-one, qq-mine\)$/);
+});
+
+test('everything fits: the same text as the plain in-order layout, no note', () => {
+  const list = [shipped('bb-one', 40), own('oo-mine', 40), shipped('cc-two', 40)];
+  const out = renderRules(list, { maxChars: 100000 });
+  assert.equal(out, '\n\n[agent-companion: standing rules]' + list.map((r) => `\n- ${r.then}`).join(''));
+});
+
+test('session start: the operator rule stays, the warning names the built-in rule that was dropped', () => {
+  const cap = sessionStartMaxChars();
+  const big = Math.floor(cap * 0.6);
+  const mid = Math.floor(cap * 0.4);
+  const list = [shipped('bb-one', big), own('oo-mine', mid), shipped('cc-two', 100)];
+  const res = renderSessionStart(list);
+  assert.deepEqual(res.dropped, ['bb-one']);
+  assert.ok(res.text.includes('o'.repeat(mid)) && res.text.includes('c'.repeat(100)) && !res.text.includes('b'.repeat(big)));
+  assert.match(res.text, /WARNING, standing rules lost: 1 session-start rule dropped: over the \d+-char limit: bb-one\./);
+});
+
+test('an operator rewrite of a built-in rule counts as the operator\'s', () => {
+  assert.equal(isOperatorRule({ builtin: true, operatorText: true }), true);
+  assert.equal(isOperatorRule({ builtin: true }), false);
+  assert.equal(isOperatorRule({ builtin: false }), true);
+  assert.equal(isOperatorRule({ then: 'x' }), false);
+});
+
+test('the fire log drops the same rules as the text and says whose they are', () => {
+  const fx = makeFixture();
+  const cleanup = fx.cleanup;
+  try {
+    const cap = sessionStartMaxChars();
+    const list = [shipped('bb-one', Math.floor(cap * 0.6)), own('oo-mine', Math.floor(cap * 0.4)), shipped('cc-two', 100)];
+    const res = renderSessionStart(list);
+    logRuleFires({ rules: list, scope: 'session-start', cap: res.cap, sessionId: 's-first' });
+    const rows = readJsonl(firesFile(fx)).filter((r) => r.session_id === 's-first');
+    assert.deepEqual(rows.filter((r) => r.dropped).map((r) => r.id), res.dropped);
+    assert.equal(rows.find((r) => r.id === 'oo-mine').operator, true);
+    assert.equal(rows.find((r) => r.id === 'bb-one').operator, false);
+  } finally {
+    cleanup();
+  }
+});

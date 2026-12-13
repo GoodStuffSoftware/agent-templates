@@ -59,6 +59,7 @@ node "$AC/scripts/rules.mjs" budget                  # read-only: session-start 
 
 `add`, `enable` and `disable` warn (stderr) when the session-start block would drop a rule for length,
 naming the rules, the block length and the cap `standing_rules_max_chars`. The edit still goes through.
+When rules do not all fit, your own rules keep their place first and built-in rules are the ones dropped; the block keeps the usual order.
 
 `test` is the one to reach for first. A regex that does not fire is the common
 failure, and `test` makes it visible without restarting a session.
