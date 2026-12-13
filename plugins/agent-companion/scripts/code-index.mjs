@@ -5,7 +5,7 @@
 //   search "<q>" --kind transcript [--session ID|PREFIX] [--since 36h|ISO] [--cwd PATH]     stats --json (transcript store probe)
 //   outline <file> [--symbol NAME] [--json]
 //   grep <grep args> --orig <base64 of the original command>   (rewrite target; any doubt execs the original)
-//   status | plan [--json] | build [--background] [--root P]... | catchup [--cwd P] | sweep [--landed BRANCH] | gc
+//   status | plan [--json] | build [--background] [--root P]... | catchup [--cwd P] | view [--root P] | sweep [--landed BRANCH] | gc
 //   grammars [--fetch] [--json]      refill [--direct] [--minutes N]      (the parser and the symbols of files indexed without them)
 //   ingest --session ID | --backfill      purge --transcripts
 //   anchor <memory.md> --repo KEY --path P [--symbol S]      anchors check | anchors suggest <memory.md>...
@@ -31,6 +31,8 @@ import { ensureGrammarsBackoff } from './lib/code-index/grammars.mjs';
 import { symbolsState } from './lib/code-index/symbols-state.mjs';
 import { runGrepCommand, dbIndex, runOriginal } from './lib/code-index/grep-compat.mjs';
 import { normPath, hashId, readHead, discoverRepos, listViews, git } from './lib/code-index/repos.mjs';
+import { checkoutRootOf, viewNeed } from './lib/code-index/new-views.mjs';
+import { debounce, isThrowawayCopy } from '../hooks/lib/code-index-hook.mjs';
 import { parseAnchors, readMemoryAnchors, suggestDerivedAnchors, storeFrontmatterAnchors, hash8 } from './lib/code-index/anchors.mjs';
 import { ingestMany, linkUnlinkedSessions, purgeTranscripts, pruneOlderThan, transcriptStats } from './lib/code-index/transcripts.mjs';
 
@@ -124,16 +126,49 @@ function viewContaining(views, cwd) {
   return best;
 }
 
+/** How long a folder is left alone after its own-view job was asked for (a failed job is asked for again after this). */
+export const NEWVIEW_PAUSE_MS = 3 * 60 * 1000;
+
+/**
+ * Ask for the own view of a new worktree: ONE single-folder `wtview` job, for a checkout of an indexed repository that has no view yet.
+ * `ro` is a read-only handle. Nothing starts for a throwaway copy, an excluded or not indexed repository, a folder that has its view, or code_store off.
+ * `paused` (default) leaves the folder alone for NEWVIEW_PAUSE_MS after the last ask (a hook that already took the pause passes false).
+ * Returns { started, reason }. Never throws.
+ */
+export function kickNewView(ro, cwd, { paused = true, now = Date.now() } = {}) {
+  try {
+    if (opt('code_store', false) !== true) return { started: false, reason: 'off' };
+    const root = checkoutRootOf(cwd);
+    if (!root) return { started: false, reason: 'not-a-checkout' };
+    if (isThrowawayCopy(root)) return { started: false, reason: 'throwaway' };
+    const need = viewNeed(ro, root);
+    if (need.state !== 'needs-view') return { started: false, reason: need.state };
+    if (paused && !debounce('newview', hashId(normPath(root)), NEWVIEW_PAUSE_MS, now)) return { started: false, reason: 'paused' };
+    return startWorker({ kind: 'wtview', root, excludes: String(opt('code_store_excludes', '')) });
+  } catch (e) { return { started: false, reason: `failed:${String(e?.message || e).slice(0, 80)}` }; }
+}
+
 /**
  * Bring the view containing cwd up to date: dirty list, HEAD move, quick sweep (at most once per 60 s).
- * Returns { view, partial, changed, why }. Never throws.
+ * Returns { view, partial, changed, why, borrowed }. Never throws. borrowed: cwd is a checkout (a new worktree) with no view of its own yet;
+ * `view` is then the main checkout's copy, its own view is asked for in the background (kickNewView), and nothing is freshened here.
  */
 export async function freshen(cwd, { force = false, cap = INLINE_CAP } = {}) {
-  const res = { view: null, partial: false, changed: 0, why: '' };
+  const res = { view: null, partial: false, changed: 0, why: '', borrowed: false };
   let ro;
   try {
     ro = openSearchDb({ transcripts: false });
-    const view = viewContaining(viewsOf(ro), cwd);
+    const views = viewsOf(ro);
+    const view = viewContaining(views, cwd);
+    const own = checkoutRootOf(cwd);
+    if (own && !(view && normPath(own) === normPath(view.path))) {
+      const need = viewNeed(ro, own);
+      if (need.state === 'needs-view' || (view && need.state !== 'has-view')) {
+        kickNewView(ro, own);
+        res.view = view; res.borrowed = true; res.why = 'no view of its own yet';
+        return res;
+      }
+    }
     if (!view) return res;
     res.view = view;
     const head = readHead(view.path);
@@ -238,6 +273,8 @@ async function cmdGrep(argv) {
   try {
     if (!sqliteAvailable() || !existsSync(codeDbPath())) return execOriginal(orig, cwd, 'no index');
     const fr = await freshen(cwd);
+    // A folder with no view of its own never answers from another checkout's copy: the real grep runs (the folder's files may differ).
+    if (fr.borrowed) return execOriginal(orig, cwd, 'no view of its own yet');
     if (!fr.view) return execOriginal(orig, cwd, 'not in an indexed view');
     if (fr.partial) return execOriginal(orig, cwd, 'index partial');
     const db = openSearchDb({ transcripts: false });
@@ -282,10 +319,23 @@ async function cmdBuild({ flags }) {
   return 0;
 }
 
+// view [--root P]: ask for the own view of one new worktree (ONE single-folder job). The edit hook calls it, detached; what to do is decided here, from the store.
+async function cmdView({ flags }) {
+  const t0 = Date.now();
+  if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('view: no index'); return 0; }
+  const ro = openSearchDb({ transcripts: false });
+  let k;
+  try { k = kickNewView(ro, flags.root || process.cwd(), { paused: false }); } finally { closeDb(ro); }
+  out(`view: ${k.started ? 'started in the background' : `not started (${k.reason})`}`);
+  row('index', { kind: 'view', ms: Date.now() - t0, outcome: k.started ? 'kicked' : k.reason });
+  return 0;
+}
+
 async function cmdCatchup({ flags }) {
   const t0 = Date.now();
   if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('catchup: no index'); return 0; }
   const fr = await freshen(flags.cwd || process.cwd(), { force: true });
+  if (fr.borrowed) { out('catchup: this folder has no view of its own yet; it is being built in the background'); row('index', { kind: 'catchup', files: 0, ms: Date.now() - t0, outcome: 'own-view-pending' }); return 0; }
   out(fr.view ? `catchup: ${fr.view.repo_key}@${fr.view.branch || 'detached'} ${fr.partial ? `partial (${fr.why}); background pass started` : `${fr.changed} file(s) updated`}` : 'catchup: not inside an indexed view');
   row('index', { kind: 'catchup', files: fr.changed, ms: Date.now() - t0, outcome: fr.partial ? 'partial' : 'ok' });
   return 0;
@@ -672,6 +722,7 @@ export async function main(argv) {
       case 'plan': return cmdPlan(a);
       case 'build': return await cmdBuild(a);
       case 'catchup': return await cmdCatchup(a);
+      case 'view': return await cmdView(a);
       case 'sweep': return await cmdSweep(a);
       case 'gc': return await cmdGc();
       case 'grammars': return await cmdGrammars(a);
@@ -683,7 +734,7 @@ export async function main(argv) {
       case 'stats': return cmdStats(a);
       case 'migrate': return cmdMigrate();
       default:
-        out('usage: code-index.mjs search|outline|grep|status|plan|build|catchup|sweep|gc|grammars|refill|ingest|purge|anchor|anchors|stats|migrate');
+        out('usage: code-index.mjs search|outline|grep|status|plan|build|catchup|view|sweep|gc|grammars|refill|ingest|purge|anchor|anchors|stats|migrate');
         return cmd ? 1 : 0;
     }
   } catch (e) {

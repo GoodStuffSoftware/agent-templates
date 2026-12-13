@@ -225,10 +225,29 @@ export async function reindexView(db, root, opts = {}) {
   }, { kind: 'view' });
 }
 
+/**
+ * The slow, store-free part of a view pass: the repo's identity, its stack, the merge base and the file listing (git and file reads, no write).
+ * A caller that takes the write lock itself (a new worktree's single-view job) runs this first and hands the result to reindexView as
+ * opts.prepared, so the lock is held for the store writes only. Null when the repo is not in the store yet (the pass then lists under the lock,
+ * since the repo's key, which the user excludes depend on, is not known before the repo row exists) or the folder is not a work tree.
+ */
+export function prepareViewListing(db, root, opts = {}) {
+  const info = repoInfo(root);
+  if (!info) return null;
+  const row = db.prepare('SELECT key FROM repo WHERE common_dir = ?').get(normPath(info.commonDir));
+  if (!row) return null;
+  const userDirs = opts.userDirs || userExcludeDirs([row.key, basename(info.mainPath)], opts.excludes || '');
+  const listing = listViewFiles(info.root, { userDirs });
+  const stack = (() => { try { return detectStack(info.mainPath); } catch { return []; } })();
+  const base = !listing.excluded && info.mainBranch ? mergeBase(info.root, info.mainBranch) : '';
+  return { info, listing, stack, base, key: row.key };
+}
+
 async function reindexViewLocked(db, root, opts) {
   const t0 = Date.now();
   const now = opts.now ?? Date.now();
-  const info = repoInfo(root);
+  const pre = opts.prepared && normPath(opts.prepared.info.root) === normPath(root) ? opts.prepared : null;
+  const info = pre ? pre.info : repoInfo(root);
   if (!info) {
     // The folder's own .git entry is gone (ENOENT): its view is retired like a vanished one, so it cannot hold the tokenizer mark back.
     // Any other lstat or read error, or a .git file that cannot be parsed, is no proof the repo is gone: the view stays.
@@ -242,10 +261,9 @@ async function reindexViewLocked(db, root, opts) {
     }
     return { ok: false, reason: 'not-a-repo' };
   }
-  const stack = (() => { try { return detectStack(info.mainPath); } catch { return []; } })();
+  const stack = pre ? pre.stack : (() => { try { return detectStack(info.mainPath); } catch { return []; } })();
   const { repoId, key } = transaction(db, () => upsertRepo(db, info, stack, now));
-  const userDirs = opts.userDirs || userExcludeDirs([key, basename(info.mainPath)], opts.excludes || '');
-  const listing = listViewFiles(info.root, { userDirs });
+  const listing = pre && pre.key === key ? pre.listing : listViewFiles(info.root, { userDirs: opts.userDirs || userExcludeDirs([key, basename(info.mainPath)], opts.excludes || '') });
   touchLock(db);
   if (listing.excluded) {
     transaction(db, () => {
@@ -264,7 +282,7 @@ async function reindexViewLocked(db, root, opts) {
     return { ok: false, reason: `excluded:${listing.excluded}`, repoKey: key };
   }
   const kind = viewKind(db, info, repoId);
-  const base = info.mainBranch ? mergeBase(info.root, info.mainBranch) : '';
+  const base = pre ? pre.base : (info.mainBranch ? mergeBase(info.root, info.mainBranch) : '');
   const viewId = transaction(db, () => {
     db.prepare('UPDATE repo SET excluded=0, exclude_reason=NULL WHERE repo_id=?').run(repoId);
     return upsertView(db, repoId, info.root, kind, info, base, now);

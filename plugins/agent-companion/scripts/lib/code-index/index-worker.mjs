@@ -5,8 +5,9 @@
 // heartbeat is older than 15 minutes is broken; the holder refreshes the lock's timestamp as batches finish), drops to below-normal priority, runs the job through indexer.mjs and removes the lock.
 // Large passes (kinds build and views) go through the machine resource queue when it is present (box:4, label code-index); small ones run directly.
 //
-// Job: { kind: 'view' | 'views' | 'paths' | 'build' | 'refill', root?, roots?, paths?, searchRoots?, excludes?, retry?, budgetMs?, chain? }
+// Job: { kind: 'view' | 'wtview' | 'views' | 'paths' | 'build' | 'refill', root?, roots?, paths?, searchRoots?, excludes?, retry?, budgetMs?, chain? }
 //   refill -> gives files stored without symbols their symbols (grammars.mjs installs the parser first); see runRefill
+//   wtview -> a new worktree's own view: the listing is made before the store lock, which is then waited for (runWtView); one marker per folder
 //   view  -> reindexView(root);  views -> reindexView for each of roots (the sweep's full passes; the lock is taken and released per root);  paths -> reindexPaths(root, paths);  build -> reindexRoots(searchRoots)
 // Queued kinds are single-flight through a pending marker taken before the spawn, so waiting in the queue counts as running. views has one
 // marker; a build has one per root set, so a queued build of one repo does not turn away the first build of another.
@@ -20,7 +21,7 @@ import { createHash } from 'node:crypto';
 import { constants as osConstants, setPriority } from 'node:os';
 import { stateRootPath, opt } from '../../../hooks/lib/context.mjs';
 import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable, takeLock, dropLock, lockHolder, lockPath, touchLock, adoptLock, breakStale, viewTokenizerStale, LOCK_STALE_MS } from './db.mjs';
-import { reindexView, reindexPaths, reindexRoots, refillPrepare, refillWrite, refillNeedsWrite, refillCounts, REFILL_BATCH } from './indexer.mjs';
+import { reindexView, prepareViewListing, reindexPaths, reindexRoots, refillPrepare, refillWrite, refillNeedsWrite, refillCounts, REFILL_BATCH } from './indexer.mjs';
 import { ensureGrammarsBackoff, grammarStatus, noNet, writeParseFailures } from './grammars.mjs';
 import { removeLegacyCodeGraph } from './sweep.mjs';
 import { normPath, readHead } from './repos.mjs';
@@ -76,12 +77,16 @@ export function planWorker(jobFile, job, env = process.env) {
 // exclusive create BEFORE it spawns, so two callers cannot both pass. It names the spawner first and the spawned process (the queue
 // wrapper, which lives from queue entry to job end, or the worker itself) once the spawn returns. The worker removes it on exit (only
 // when the token is still its own); a marker whose pid is gone, or that is older than PENDING_MAX_MS (a recycled pid), is stale.
-export const PENDING_KINDS = ['views', 'build', 'refill'];
+export const PENDING_KINDS = ['views', 'build', 'refill', 'wtview'];
 export const PENDING_MAX_MS = 4 * 3600 * 1000;
+// A single-folder pass is over in seconds: a marker older than this belongs to a worker that died (or a recycled pid), so the folder is not held for hours.
+export const WTVIEW_PENDING_MAX_MS = 10 * 60 * 1000;
+const pendingMaxFor = (kind) => (kind === 'wtview' ? WTVIEW_PENDING_MAX_MS : PENDING_MAX_MS);
 // `scope` narrows a marker to one piece of work (a build's root set); views has none.
 export const pendingPath = (kind, scope = '') => join(codeIndexDir(), `pending-${kind}${scope ? `-${scope}` : ''}.json`);
 /** The marker scope of a job: a build's root set (sorted, normalised, hashed: the same set gives the same marker); other kinds have none. */
 export function pendingScope(job) {
+  if (job?.kind === 'wtview') return createHash('sha1').update(String(job.root || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()).digest('hex').slice(0, 12);
   if (job?.kind !== 'build') return '';
   const roots = [...new Set((job.searchRoots || []).map((r) => String(r).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()))].sort();
   return createHash('sha1').update(roots.join('\n')).digest('hex').slice(0, 12);
@@ -93,13 +98,13 @@ function pidAlive(pid) {
 }
 
 /** The live pending marker at `path` ({ pid, at, token }), else null. A marker being written (empty, under 5 s old) counts as held. */
-export function pendingHolder(path, now = Date.now()) {
+export function pendingHolder(path, now = Date.now(), maxMs = PENDING_MAX_MS) {
   const raw = (() => { try { return readFileSync(path, 'utf8'); } catch { return null; } })();
   if (raw === null) return null;
   const m = readJson(path);
   if (!m) { try { return now - statSync(path).mtimeMs < 5000 ? { pid: 0, at: now, token: '' } : null; } catch { return null; } }
   if (!pidAlive(m.pid)) return null;
-  return now - Number(m.at || 0) > PENDING_MAX_MS ? null : m;
+  return now - Number(m.at || 0) > maxMs ? null : m;
 }
 
 /** Take the pending marker for a kind (O_EXCL). Returns { path, token } or null when a live marker exists. */
@@ -116,7 +121,7 @@ export function claimPending(kind, now = Date.now(), scope = '') {
       // Read the marker BEFORE judging it and hand that read to breakStale: it breaks the file only while it still holds those bytes, so a
       // live marker another claimer created in between is put back, never deleted.
       const seen = (() => { try { return readFileSync(path, 'utf8'); } catch { return null; } })();
-      if (pendingHolder(path, now)) return null;
+      if (pendingHolder(path, now, pendingMaxFor(kind))) return null;
       breakStale(path, seen);
     }
   }
@@ -148,7 +153,7 @@ export function startWorker(job, { env = process.env, spawn: spawnImpl = spawn }
   let pending = null;
   try {
     if (!sqliteAvailable()) return { started: false, reason: 'no-sqlite' };
-    if (job.kind !== 'views' && job.kind !== 'refill' && lockHolder()) return { started: false, reason: 'locked' };
+    if (job.kind !== 'views' && job.kind !== 'refill' && job.kind !== 'wtview' && lockHolder()) return { started: false, reason: 'locked' };
     if (PENDING_KINDS.includes(job.kind)) {
       pending = claimPending(job.kind, Date.now(), pendingScope(job));
       if (!pending) return { started: false, reason: 'pending' };
@@ -382,8 +387,52 @@ export async function runJob(job, opts = {}) {
   };
   if (job.kind === 'refill') return runRefill(job, opts);
   if (job.kind === 'views') return finish(await runViews(job, opts));
+  if (job.kind === 'wtview') return runWtView(job, opts); // no grammar step: a worktree's files are almost all content the repo's main view already holds
   // The lock is released before the small jobs' download starts (finish runs after the body below, never inside it).
   return finish(await runLocked(job, opts));
+}
+
+/** Seconds a new worktree's job waits for the store lock before it gives up (the next edit or search of that folder asks again after the pause). */
+export const WTVIEW_LOCK_WAIT_MS = 30_000;
+
+/**
+ * A new worktree's own view, as ONE single-folder pass. The slow part (git, the file listing, the binary probes) runs before the store lock
+ * is taken, with no lock held, so a few worktrees created at once do not queue behind each other's listing and a search elsewhere never sees
+ * the lock held for that. The lock is then waited for (up to wait ms) and held for the store writes only (the repo and view rows and the
+ * view's rows; a file whose content the store already has is a row, not a parse). Returns { ran, results, reason?, lockMs? }.
+ */
+async function runWtView(job, opts) {
+  const lp = opts.lockPath || lockPath();
+  let db;
+  try {
+    try { setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch { /* best effort */ }
+    db = openCodeDb(opts.dbPath ? { path: opts.dbPath } : {});
+    const o0 = { excludes: job.excludes || '' };
+    const prepared = prepareViewListing(db, job.root, o0);
+    const wait = Number(job.lockWaitMs ?? opts.lockWaitMs ?? WTVIEW_LOCK_WAIT_MS);
+    const deadline = Date.now() + wait;
+    let held = takeLock({ kind: 'wtview' }, lp);
+    while (!held && Date.now() < deadline) { await sleep(50); held = takeLock({ kind: 'wtview' }, lp); }
+    if (!held) { log(`wtview: ${job.root} left for the next try (index lock busy)`); return { ran: true, results: [{ ok: false, reason: 'locked' }] }; }
+    const t0 = Date.now();
+    const undo = adoptLock(db, lp);
+    try {
+      // Judged under the lock: an earlier pass may have made this view while this job waited.
+      if (db.prepare("SELECT 1 FROM view WHERE path = ? AND state = 'live'").get(normPath(job.root))) { log(`wtview: ${job.root} already has a view`); return { ran: true, results: [{ ok: true, current: true }] }; }
+      const parser = opts.parser !== undefined ? opts.parser : await loadParser({ dir: opts.grammars?.dir });
+      const firstProjects = job.firstProjects || String(opt('code_index_projects', '')).split(/[,;\s]+/).filter(Boolean);
+      const r = await reindexView(db, job.root, { parser, excludes: job.excludes || '', retry: false, firstProjects, prepared, onProgress: () => touchLock(db) });
+      const lockMs = Date.now() - t0;
+      log(`wtview: ${job.root} ${r.ok ? `done, ${r.files} file(s), ${r.added} added` : `not indexed (${r.reason})`}; lock held ${lockMs} ms`);
+      return { ran: true, results: [r], lockMs };
+    } catch (e) {
+      log(`wtview: ${job.root} failed: ${String(e?.message || e).slice(0, 120)}`);
+      return { ran: false, reason: `failed:${String(e?.message || e).slice(0, 120)}` };
+    } finally { undo(); dropLock(lp); }
+  } catch (e) {
+    log(`job wtview failed: ${String(e?.message || e).slice(0, 200)}`);
+    return { ran: false, reason: `failed:${String(e?.message || e).slice(0, 120)}` };
+  } finally { closeDb(db); }
 }
 
 async function runLocked(job, opts) {
