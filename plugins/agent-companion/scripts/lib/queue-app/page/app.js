@@ -531,7 +531,7 @@ if (typeof document !== 'undefined') (() => {
   const LOOK = 'Look at the list in a few seconds.';
   const ASKED = 'Asked to cancel. This line changes when a reading confirms it.';
   const CANCEL_READS = 3; // readings (about 6 s) with the job still there and not cancelling before the page stops saying it was asked
-  const RUN_ASK = 'Cancel this job? Everything it started ends now and its work so far is lost.';
+  const runAsk = (job) => `Cancel ${job.label || job.id}? Everything it started ends now and its work so far is lost.`;
 
   function runMark(job) {
     const c = job.control && typeof job.control === 'object' ? job.control : {};
@@ -586,7 +586,7 @@ if (typeof document !== 'undefined') (() => {
       btns.replaceChildren(...items);
       if (had) { const again = btns.querySelector('[data-act="' + had + '"]'); (again || btns.querySelector('button') || li.querySelector('summary')).focus({ preventScroll: true }); }
     }
-    swapAsk(btns, askBox, asking, RUN_ASK);
+    swapAsk(btns, askBox, asking, runAsk(job));
     if (hadAsk && !asking) (btns.querySelector('button') || li.querySelector('summary')).focus({ preventScroll: true });
     // What it cannot do says why, once; what is going on with it (left alone, still running) comes with it.
     const says = [];
@@ -1521,14 +1521,17 @@ if (typeof document !== 'undefined') (() => {
     // After the click has been handled (the same task), not before it.
     for (const t of ['pointerup', 'pointercancel']) document.addEventListener(t, () => setTimeout(pressEnd, 0), true);
     // The mouse over an opened job's buttons holds the waiting list still; leaving them (or the window) lets the reading go.
-    ui.waiting.addEventListener('mouseover', (e) => { if (e.target.closest && e.target.closest('.ctl')) { app.hover = true; app.lastMove = Date.now(); } });
-    ui.waiting.addEventListener('mousemove', (e) => { if (app.hover && e.target.closest && e.target.closest('.ctl')) app.lastMove = Date.now(); });
-    ui.waiting.addEventListener('mouseout', (e) => {
-      const to = e.relatedTarget;
-      if (to && to.closest && to.closest('.ctl')) return;
-      if (app.hover) { app.hover = false; flushDeferred(); }
-    });
-    ui.waiting.addEventListener('focusout', () => setTimeout(flushDeferred, 0));
+    // Both lists hold the reading: a row that ends above would shift the list and the click would land in another row.
+    for (const list of [ui.waiting, ui.running]) {
+      list.addEventListener('mouseover', (e) => { if (e.target.closest && e.target.closest('.ctl')) { app.hover = true; app.lastMove = Date.now(); } });
+      list.addEventListener('mousemove', (e) => { if (app.hover && e.target.closest && e.target.closest('.ctl')) app.lastMove = Date.now(); });
+      list.addEventListener('mouseout', (e) => {
+        const to = e.relatedTarget;
+        if (to && to.closest && to.closest('.ctl')) return;
+        if (app.hover) { app.hover = false; flushDeferred(); }
+      });
+      list.addEventListener('focusout', () => setTimeout(flushDeferred, 0));
+    }
     // The same for the outside list: the mouse on an End button holds it until the mouse has rested there.
     ui.groups.addEventListener('mouseover', (e) => { if (e.target.closest && e.target.closest('.end-ctl')) { app.outHover = true; app.outMove = Date.now(); } });
     ui.groups.addEventListener('mousemove', (e) => { if (app.outHover && e.target.closest && e.target.closest('.end-ctl')) app.outMove = Date.now(); });

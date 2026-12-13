@@ -738,7 +738,7 @@ test('the question of a running job opens with focus on "Keep it running", survi
   const row = t.doc.getElementById('running').children[0];
   await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
   assert.equal(row.querySelector('.ctl-ask').hidden, false);
-  assert.equal(row.querySelector('.ask-text').textContent, 'Cancel this job? Everything it started ends now and its work so far is lost.');
+  assert.equal(row.querySelector('.ask-text').textContent, 'Cancel job r1? Everything it started ends now and its work so far is lost.');
   assert.equal(t.doc.activeElement.textContent, 'Keep it running');
   assert.deepEqual(Array.from(row.querySelectorAll('.ask-btns button')).map((b) => b.textContent), ['Cancel the job', 'Keep it running']);
   t.state.view = runReading(4000);
@@ -1194,4 +1194,31 @@ test('a held reading that still has an ended process is filtered when drawn, and
   t.state.outside = stale(3);
   await t.pollOut(); // a cached reading that still has it, inside the 10 s rule
   assert.deepEqual(pids(), ['process 2'], 'the ended process does not come back early');
+});
+
+// ---- S6: the running list is held under the mouse like the waiting list ----
+
+test('the mouse on a running job\'s buttons holds the running list still until it leaves', async () => {
+  const t = boot(runReading(2000));
+  await t.settle();
+  const run = t.doc.getElementById('running');
+  const first = run.children[0];
+  const btn = first.querySelector('.ctl-btns button');
+  for (const f of run.listeners.mouseover) f({ target: btn });
+  const swapped = runReading(4000);
+  swapped.running = swapped.running.slice().reverse();
+  t.state.view = swapped;
+  await t.poll();
+  assert.equal(run.children[0], first, 'held while the mouse rests on the buttons');
+  assert.equal(run.children[0].dataset.key, 'r1');
+  for (const f of run.listeners.mouseout) f({ target: btn, relatedTarget: null });
+  assert.equal(run.children[0].dataset.key, 'r2', 'drawn when the mouse leaves');
+});
+
+test('the question of a running job names the job', async () => {
+  const t = boot(runReading(2000));
+  await t.settle();
+  const row = t.doc.getElementById('running').children[1];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
+  assert.match(row.querySelector('.ask-text').textContent, /^Cancel job r2\?/);
 });
