@@ -35,7 +35,7 @@ test('a rate trial: enough reviewed sessions over all projects, too few from pro
   assert.match(e.reason, /10 held-out and 10 normal sessions, 30 of each needed/);
   // the status line and the page show the same two counts
   const ledger = buildLedger({ scan: scanOf([...t, ...c], 'review_fix'), telemetry: { denials: [], bashTail: [], readDedupe: [], holdout: rows(t, c, 'self_review_parity'), reviewVerdicts: [...t, ...c].map((s) => ({ session_id: s[0] })) }, ...WINDOW });
-  const line = renderTable(ledger).split('\n').find((l) => l.startsWith('self_review_parity'));
+  const line = renderTable(ledger).split('\n').find((l) => l.startsWith('self_review_parity') && l.includes(' treated '));
   assert.match(line, /treated 10\/30 control 10\/30/);
   assert.match(line, /10 held-out and 10 normal sessions, 30 of each needed/);
   assert.match(renderHtml(ledger), /<td class="n">10 of 30 needed<\/td><td class="n">10 of 30 needed<\/td>/);
