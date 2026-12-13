@@ -82,7 +82,7 @@ import {
   processSnapshot, realKill, treeFile, planReap,
 } from './lib/reaper.mjs';
 import {
-  LIVE_DEFAULTS, overDeclared, sustainedPeak, hardCapRate, normalizeLive, usageKeys, readUse, writeUse, removeUse, measureOf, makeUseTracker, appendUsage, expectedFor, holdLimitFor, effectiveBox, useFile,
+  LIVE_DEFAULTS, overDeclared, sustainedPeak, hardCapRate, normalizeLive, usageKeys, readUse, writeUse, removeUse, measureOf, ramDiffers, makeUseTracker, appendUsage, expectedFor, holdLimitFor, effectiveBox, useFile,
   PROG_DEFAULTS, progFile, readProg, writeProg, procIo, makeProgressTracker, stuckOf,
 } from './lib/live-capacity.mjs';
 import { opt } from '../hooks/lib/context.mjs';
@@ -2986,7 +2986,7 @@ function holderOut(ctx, l, units, stale, now) {
     overage: Math.round(overageOf(ctx, l) * 100) / 100,
     // Rate control (ADR 0015): flagged as over its declared size, and the action taken ("" when none).
     overDeclared: l.measure?.over === true, rateAction: rateActionText(ctx, l.measure),
-    measured: l.measure ? { cpu: l.measure.cpu, ramMb: l.measure.ramMb, n: l.measure.n, ageMs: l.measure.ageMs, warm: l.measure.warm, fresh: l.measure.fresh, ...(l.measure.src ? { src: l.measure.src } : {}) } : null,
+    measured: l.measure ? { cpu: l.measure.cpu, ramMb: l.measure.ramMb, ...(l.measure.wsMb != null ? { wsMb: l.measure.wsMb } : {}), n: l.measure.n, ageMs: l.measure.ageMs, warm: l.measure.warm, fresh: l.measure.fresh, ...(l.measure.src ? { src: l.measure.src } : {}) } : null,
     expected: l.expCpu != null ? { cpu: l.expCpu, ramMb: l.expRamMb || 0 } : null,
     testWorkers: l.testWorkers ?? null,
     ageMs: Math.max(0, now - num(l.startedAt)), heartbeatAgeMs: Math.max(0, now - hb),
@@ -3191,7 +3191,7 @@ export function formatResourceStatus(st) {
         h.stuck || h.overTime || h.idleFlag || h.hbStale
           ? `[flagged live holder: ${h.stuck?.policy === 'release' ? 'released at the next sweep (stuck), or when it exits' : `released by the sweep at ${h.ceilingMs ? `${dur(h.ceilingMs)} held` : 'no ceiling (never)'}, or when it exits`}; release by hand: ${h.releaseCommand}]` : ''].filter(Boolean).join(' ');
       const liveTxt = h.measured || (h.charged != null && h.charged !== h.declared)
-        ? `  declared ${h.declared} / charged ${h.charged}${h.measured ? ` / measured ${h.measured.cpu} cpu ${h.measured.ramMb} MB${h.measured.warm && h.measured.fresh ? '' : ' (warming up or stale: charged as declared)'}${h.measured.src ? ` [${h.measured.src}]` : ''}${h.overage > 0 ? ` OVER +${h.overage}${h.rateAction ? `, ${h.rateAction}` : ''}` : ''}` : ' (expected from history)'}` : '';
+        ? `  declared ${h.declared} / charged ${h.charged}${h.measured ? ` / measured ${h.measured.cpu} cpu ${h.measured.ramMb} MB${ramDiffers(h.measured.ramMb, h.measured.wsMb) ? ` committed (working set ${h.measured.wsMb} MB)` : ''}${h.measured.warm && h.measured.fresh ? '' : ' (warming up or stale: charged as declared)'}${h.measured.src ? ` [${h.measured.src}]` : ''}${h.overage > 0 ? ` OVER +${h.overage}${h.rateAction ? `, ${h.rateAction}` : ''}` : ''}` : ' (expected from history)'}` : '';
       lines.push(`  ${h.kind.padEnd(8)} pid ${String(h.pid).padEnd(7)} ${h.units}u${liveTxt}  age ${dur(h.ageMs)}  heartbeat ${h.heartbeatAgeMs === null ? 'n/a' : `${dur(h.heartbeatAgeMs)} ago`}`
         + `${h.idleMs !== null ? `  idle ${dur(h.idleMs)}` : ''}  ${h.project || ''} ${h.worktree}${h.label ? `  [${h.label}]` : ''}${h.session ? `  session ${h.session.slice(0, 8)}` : ''}${h.tmp ? `  tmp ${h.tmp}` : ''}${flags ? `  ${flags}` : ''}`);
     }

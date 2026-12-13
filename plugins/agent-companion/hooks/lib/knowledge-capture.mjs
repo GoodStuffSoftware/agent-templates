@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { userOwnText } from './rules.mjs';
 import { configDir, stateDir, appendLog, telemetryDir, opt } from './context.mjs';
 import { knowledgeMode } from './knowledge-hook-mode.mjs';
-import { editKnowledge, upsertInto, isLive } from './knowledge-store.mjs';
+import { editKnowledge, upsertInto, retireIn, isLive, readKnowledgeFile, knowledgePath } from './knowledge-store.mjs';
 
 export const REMEMBER_MAX = 200;
 export const FRUSTRATION_MAX = 350;
@@ -267,6 +267,56 @@ export function guardRefusalCapture({ now = new Date(), file, throttleMs = 3600 
     return res.result;
   } catch (e) {
     captureError('guard', e, {});
+    return [];
+  }
+}
+
+// ---- retire stale pending records ----------------------------------------------------
+
+// A pending record is an agent's proposal that nobody confirmed. Measured on one real store on 2026-12-13: 1234 pending
+// records, every one written by an agent, none ever corroborated or activated; ages 0 to 7.3 days (median 4.3), so the store was
+// about a week old and no proposal had been confirmed in all that time. A week is long enough for a proposal that matters to be
+// seen again (a repeat updates the record and so renews it) or confirmed, and it leaves nothing retiring on the first day.
+// The older rule in scripts/lib/knowledge-lifecycle.mjs (30 days, only when `promote --auto` is run by hand) never ran, so
+// nothing retired. Setting: `knowledge_pending_days` (0 = never retire).
+export const PENDING_RETIRE_DAYS = 7;
+const DAY_MS = 24 * 3600 * 1000;
+
+// Last time anyone touched the record: creation, an update (a repeated proposal bumps it), or a confirmation.
+function lastTouchMs(r) {
+  const times = [r.valid_from, r.source?.at, r.updated_at, ...(Array.isArray(r.corroboration) ? r.corroboration.map((c) => c?.at) : [])]
+    .map((t) => Date.parse(t || '')).filter(Number.isFinite);
+  return times.length ? Math.max(...times) : NaN;
+}
+
+// Ids of pending records past `days` with no confirmation. A record with any corroboration entry is confirmed and stays;
+// one with no readable time is left alone. Only status "pending" is ever looked at.
+export function stalePendingIds(records, { now = Date.now(), days = PENDING_RETIRE_DAYS } = {}) {
+  if (!(days > 0)) return [];
+  return records.filter((r) => r && typeof r === 'object' && r.status === 'pending'
+    && !(Array.isArray(r.corroboration) && r.corroboration.length)
+    && (now - lastTouchMs(r)) > days * DAY_MS).map((r) => r.id);
+}
+
+// SubagentStop (throttled to once an hour, after the other captures so a proposal repeated just now has renewed itself):
+// retire stale pending records. Retired, never deleted: `knowledge.mjs restore <id>` brings one back. Returns the retired ids.
+export function retireStalePending({ now = new Date(), days, throttleMs = 3600 * 1000 } = {}) {
+  try {
+    const d = days ?? opt('knowledge_pending_days', PENDING_RETIRE_DAYS);
+    if (!(d > 0)) return [];
+    const marker = join(stateDir(), 'knowledge-pending-sweep.txt');
+    try { if (existsSync(marker) && Math.abs(now.getTime() - Date.parse(readFileSync(marker, 'utf8'))) < throttleMs) return []; } catch { /* run */ }
+    try { writeFileSync(marker, now.toISOString()); } catch { /* fail open */ }
+    const have = readKnowledgeFile(knowledgePath());
+    if (have.state === 'invalid') return [];
+    const ids = stalePendingIds(have.doc?.records || [], { now: now.getTime(), days: d });
+    if (!ids.length) return [];
+    const at = now.toISOString();
+    const res = editKnowledge((recs) => stalePendingIds(recs, { now: now.getTime(), days: d }).map((id) => retireIn(recs, id, { now: at }).id));
+    if (!res.ok) { captureError('pending', new Error(res.reason), {}); return []; }
+    return res.result;
+  } catch (e) {
+    captureError('pending', e, {});
     return [];
   }
 }

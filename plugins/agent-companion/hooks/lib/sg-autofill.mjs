@@ -5,7 +5,7 @@
 
 import {
   briefNeedsDroppedTools, callerTranscriptPath, classifyModel, effortSupported, isPremium, ladderVariants,
-  modelTiers, opt, parseSemver, readJson, referenceEffortSupported, rungFor, semverBelow, sessionBuildVersion,
+  modelTiers, opt, parseSemver, readJson, referenceEffortSupported, resolveRoute, rungFor, semverBelow, sessionBuildVersion,
   sessionLoadedAt, stateFile, unknownTypeHint,
 } from './context.mjs';
 import { ladderRewriteTarget } from './sg-helpers.mjs';
@@ -223,7 +223,7 @@ export async function autofillAndModelNotes({
       ? `TYPE: ${declaredType} is not a task type the table knows. ${unknownTypeHint(declaredType).replace(/^"[^"]*" is not a task type\. /, '')} Name a known type, or`
       : `TYPE: ${declaredType} did not resolve a route; name another type, or`;
   })();
-  const missingModelNote = (trulyInherited && !autofilled)
+  let missingModelNote = (trulyInherited && !autofilled)
     ? 'agent-companion (SPAWNING RULE 1): this spawn names no model, and its definition' +
       (input.subagent_type ? ` ("${input.subagent_type}")` : '') +
       ` states ${bothInherited ? 'neither model nor effort' : 'none either'} — it will inherit the lead's ` +
@@ -234,9 +234,24 @@ export async function autofillAndModelNotes({
     : null;
   const inheritModeRaw = String(opt('inherit_guard', 'warn')).toLowerCase();
   const inheritMode = ['warn', 'block'].includes(inheritModeRaw) ? inheritModeRaw : 'warn';
-  const inheritBlock = inheritMode === 'block' && bothInherited
+  let inheritBlock = inheritMode === 'block' && bothInherited
     && !!callerAlias && isPremium(callerModel)
     && typeWeight === null && !weightWasDeclared;
+  // The built-in web-fetch agent has no model or effort of its own and only ever reads pages: refusing it
+  // sends every first use back for a retry with a model. Under block the guard fills in the lookup route's
+  // model through updatedInput and lets it run (the same table row a `TYPE: lookup` brief gets). Any other
+  // spawn that would be blocked still is, and warn mode is untouched.
+  if (inheritBlock && input.subagent_type === 'web-fetch') {
+    try {
+      const lookup = resolveRoute({ type: 'lookup' });
+      if (lookup && lookup.model) {
+        model = lookup.model;
+        updatedInput = { ...input, model };
+        inheritBlock = false;
+        missingModelNote = `agent-companion: spawn of web-fetch named no model; set model=${model} from the routing table's lookup route, so it does not inherit the lead's ${leadLabel || callerAlias}.`;
+      }
+    } catch { /* table unreadable: the block stands */ }
+  }
 
   // --- Build-version floor (SPAWNING RULE 2) -------------------------------
   // config/model-tiers.json's aliasResolution.minClaudeCodeVersion records the
