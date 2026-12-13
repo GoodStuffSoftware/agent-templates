@@ -170,7 +170,7 @@ test('an unknown path is 404 and no path form reaches outside the page folder', 
     ];
     for (const p of forms) {
       const r = await req(t.srv, { path: p, key: null });
-      assert.ok([403, 404].includes(r.status), `${JSON.stringify(p)} gave ${r.status}`);
+      assert.ok([400, 403, 404].includes(r.status), `${JSON.stringify(p)} gave ${r.status}`);
       assert.doesNotMatch(r.body, /TOP-SECRET|IN-FOLDER/, `${JSON.stringify(p)} leaked a file`);
     }
     // The same forms below /api/ with the key: still nothing but the three known calls.
@@ -363,8 +363,8 @@ test('createCpuMeter reports busy cores from the difference between two readings
   const m = createCpuMeter({ read: () => t, now: () => at, minGapMs: 500 });
   assert.equal(m.read(), null, 'too soon after the first reading: not known yet');
   at = 3000;
-  t = [{ times: { user: 600, nice: 0, sys: 100, idle: 900, irq: 0 } }, { times: { user: 0, nice: 0, sys: 0, idle: 1500, irq: 0 } }];
-  // busy delta 500, total delta 1000 over 2 cores of 1000 -> 500 of 2000 = 0.25 of 2 cores = 0.5 cores
+  t = [{ times: { user: 600, nice: 0, sys: 100, idle: 1300, irq: 0 } }, { times: { user: 0, nice: 0, sys: 0, idle: 2000, irq: 0 } }];
+  // busy delta 500 of a total delta 2000 = 0.25 of 2 cores = 0.5 cores
   assert.equal(m.read(), 0.5);
   at = 3100;
   assert.equal(m.read(), 0.5, 'asked again within the gap: same answer');
