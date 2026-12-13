@@ -21,7 +21,8 @@ import { hash8 } from './anchors.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const QUERIES_DIR = join(HERE, '..', '..', '..', 'config', 'code-index-queries');
-export { QUERY_REV }; // kept in grammars.mjs with the per-language revisions; part of content.parser
+/** Bump when an override query or the extraction rules change: it is part of content.parser. */
+export { QUERY_REV }; // the number lives in grammars.mjs with the per-language ones
 export const MAX_PARSE_BYTES = 512 * 1024;   // above this a file is indexed identifiers-only
 export const PARSE_TIMEOUT_MS = 2000;        // parse + query time cap per file
 export const MAX_SYMBOLS = 4000;
