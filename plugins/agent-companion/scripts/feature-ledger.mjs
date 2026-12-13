@@ -54,7 +54,7 @@ export function renderTable(ledger) {
     out.push('', 'Holdout (treated = held out; net = what the feature saves per session, from usage with it off minus on)');
     for (const { holdout: top } of hs) for (const h of top.pairs || [top]) {
       const g = h.guardrail; const r = (x) => (x == null ? '-' : x.toFixed(2));
-      out.push(`${(h.feature + (h.pair ? ` ${h.pair}` : '')).padEnd(22)} treated ${h.treated_n}/${h.needed} control ${h.control_n}  net ${f2(h.net.share_pct)}% [${f2(h.net.lo_pct)}, ${f2(h.net.hi_pct)}]  ${h.status}: ${h.reason}`,
+      out.push(`${(h.feature + (h.pair ? ` ${h.pair}` : '')).padEnd(22)} treated ${h.paired?.treated ?? h.treated_n}/${h.needed} control ${h.paired?.control ?? h.control_n}/${h.needed}  net ${f2(h.net.share_pct)}% [${f2(h.net.lo_pct)}, ${f2(h.net.hi_pct)}]  ${h.status}: ${h.reason}`,
         `${''.padEnd(22)} guardrail (report-only) ${g.metric}: held out ${r(g.treated)}, on ${r(g.control)}`);
     }
   }

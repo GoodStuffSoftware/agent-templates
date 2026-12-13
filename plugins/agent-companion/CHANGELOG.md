@@ -2,6 +2,67 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.20 — 2026-12-13
+
+**Changed: your rules now reach agents by default, agents' own lessons no longer become rules, and held-out trials say "can't tell" where the data can't decide.** One thing to do after updating: run `node scripts/knowledge.mjs archive-lessons` (see Upgrading below).
+
+### Knowledge capture
+
+- **Your rules reach the agents by default.** The setting `knowledge_actions` now defaults to `operator`: every rule you stored with the `remember` skill is shown where it applies. Before, the default only logged. A rule that forbids a command appears as a reminder beside the call; it refuses the call only when `knowledge_actions` is `active`.
+- **Agents' lessons go into a log and reach no brief and no session.** About 1,300 had piled up on the maintainer's machine and none had ever been confirmed. A test showed that delivering them would save about 0.3% of a weekly limit. The reasons are in ADR 0016.
+- **New: a list of mistakes that keep coming back.** Once a week, with the feature ledger, a script groups the log and keeps at most ten problems that two or more leads ran into, each with a rough cost and a suggested permanent fix. `knowledge.mjs repeats` prints the list; `knowledge.mjs repeats --fixed <key> --how "<text>"` takes an item off. If the list leads to no fix within four weeks, the capture is removed too.
+- **Removed:** `promote --auto`, `promote <id> --to active`, the expiry of waiting lessons with its setting `knowledge_pending_days`, and the automatic proposals about repeated guard refusals.
+- **Workers in a worktree get clearer advice on commands.** 44% of them still ran into Claude Code's refusal of commands it can't check. The brief now says to give git its own call, and to save a script with Write instead of using a heredoc.
+
+### Light pushes
+
+- **More pushes take the light class.** In a repository with an approved pre-push hook, a push stays light with any of these around it: a Git Bash folder (`cd /c/work/app && git push`), a plain variable set before the `cd`, a `git commit -F - <<'EOF'` message on the lines before it, a second push later in the line, a trailing `;`, a script or note written with `cat > FILE <<'EOF'` (or `>>`) before or after the push, or the push output sent to a log file outside the repository. Only the push is queued; every other step runs as written. Before, such a line took the heavy class and the one test slot, and the variable-before-`cd` form was refused.
+- **Still heavy:** a log file inside the repository, with a variable or a glob, or a git config or ignore file; a here-document fed to a shell, an interpreter, `tee` or a pipe; an unquoted here-document with `$(` or a backtick in its body; a push inside `$( )`, a subshell, a loop or an `if`; `git -c core.hooksPath=...`; a `cd` with a variable or a substitution; and an assignment of `GIT_*`, `PATH`, `HOME` or any variable already in the environment.
+- **A here-document ends where bash ends it.** One whose delimiter had a hyphen or a dot ended in the wrong place, so a real step after it was taken for text and the push could be judged light by mistake. A here-document now counts as plain text only for a git command that can't run it, such as `git commit -F -`.
+
+### Code index
+
+- **A new worktree indexes itself.** A worktree made after the last full build had no index of its own, so a search there answered from the main checkout's files without saying so (67 of 81 worker folders in one measured stretch). The first edit, search, outline or session start in the folder now starts one small background job for it: about 2 seconds at the main checkout's HEAD, about 5 seconds when 945 files differ.
+- **The first search waits for it, up to 6 seconds,** so the first answer normally comes from the worktree's own files. `CODE_INDEX_NEWVIEW_WAIT_MS` changes the wait (`0` turns it off, `60000` is the most). The grep rewrite and the hooks never wait.
+- **A borrowed answer says so.** If the folder's index isn't ready in time, the first line says the answer is "from the main checkout's copy, not this folder". The main checkout is borrowed only when it has a finished index, and an unfinished view is never searched.
+- **Other searches aren't held up.** With three new worktrees of 1,000 to 2,000 files at once, a search in the main checkout took 250 ms at most. The index lock was held 119 ms at the longest, and about a second in the worst case seen; before, 3.6 to 5.9 seconds.
+- **A stopped job carries on where it was,** at the next edit, search or session start in the folder. Deleting a worktree isn't blocked while its job runs.
+- **Telemetry shows how many answers were borrowed.** Search and outline rows carry the worker, a hash of the folder, whether the answer came from the folder's own index or the main copy, and the time waited.
+- **`status` no longer overstates what is left.** "N files to go" leaves out files that can't be filled, and the first line shows when the index was last brought up to date.
+
+### Held-out trials (feature ledger)
+
+- **Three features were never really held back.** The git summary, the struggle detector and the split warning stayed on in sessions meant to run without them. The git summary and the struggle detector start counting again from zero; the split warning had no data yet.
+- **A session counts only from a fresh start, or from its first compaction after it was assigned.** A session that was already running still carries the feature's text in its context. Each trial lists how many sessions it left out and why, and a resumed session no longer looks like a new one.
+- **A trial says "can't tell" when its sample can't show an effect that matters.** That size is the feature's measured cost or estimated saving, or 2% of a normal session's usage when neither is known. It also says so when one group lost clearly more sessions than the other, and when the event a counter trial counts was seen in fewer than five sessions. Such a trial marks nothing as winning or losing. If the difference is far larger than expected, the status asks someone to look for the reason.
+- **Both groups need 30 sessions,** counting only projects that have sessions in both. Before, 30 held-out sessions against a handful of normal ones could read as a win or a loss.
+- **The code index and lesson recall trials say "can't tell" for now.** They still count a session whole, so they are not comparable with the others.
+- **What to expect:** don't count on these trials for decisions yet. Sessions differ so much that 30 held-out sessions show a difference of about 70 units at best, and the features cost 0.001 to 1.3 units a session. None of the running trials has 30 held-out sessions today. On today's data, 0.36.19 would have marked five features as losing at their deadline, and this version marks none.
+- **The first ledger run after the update reads every transcript once more.** It runs in the background and takes several minutes.
+- **The README names the 15 features held out by default.** It said 12.
+
+### Worker handoffs
+
+- **The lead hears about a worker that handed off at its limit.** The check knew only the exact line `DONE: partial, handoff at <path>`, and 26 of 30 such workers wrote it in other words, so their leads were never told. Now all 30 are reported. Besides the exact line, a `Handoff:` or `Handoff at` label naming a `.md` file counts, for a worker that was near a limit.
+- **Release watch counts such a worker as a planned handoff, not as unfinished work.** The worker must have written the handoff file itself, and must name it in its last report or have met a limit. A failed write, a file it only read, or more work after the report doesn't count. The share of partial workers drops from 31.8% to 14.0% for 0.36.18 and from 31.2% to 21.8% for 0.36.19.
+
+### Release watch
+
+Some numbers measured something other than what their names said, so some warnings blamed a release for a change it didn't make, and one real problem went unnoticed.
+
+- **A worker waiting for its background job isn't "without a final status".** It counts as running until the job reports back, for at most an hour. A report that opens with `DONE:`, `BLOCKED:`, `QUESTION:` or a reviewer's `VERDICT:` counts as a status.
+- **Delegation denials are counted over every hour a lead was active.** Before, a lead that was denied without starting a worker was left out.
+- **Context and units are compared with workers under the same limits.** The handoff limits were raised on 2026-12-09, so workers may grow bigger on purpose. The baseline now starts at the last change that held; a short trial of another limit doesn't count. With fewer than 20 workers since a change, fixed lines judge and the row says "no baseline yet". The warning line itself (1.5 times the baseline, p below 0.01) is unchanged.
+- **A stored warning shows its own release and its own start.** All stored warnings showed those of the first check.
+
+### Upgrading
+
+1. Run `node scripts/knowledge.mjs archive-lessons`. It shows what would move out of the rule store and writes nothing.
+2. Run `node scripts/knowledge.mjs archive-lessons --apply`. It makes a backup, then moves every lesson an agent wrote to the lesson log. Your own rules stay exactly as they are. Running it again moves only new lessons.
+3. To undo, run `node scripts/knowledge.mjs archive-lessons --undo`. It puts the moved lessons back and keeps everything added since.
+
+Nothing else needs doing. The first ledger run after the update reads all transcripts again and takes several minutes.
+
 ## 0.36.19 — 2026-12-13
 
 **Fixed: the code index now answers definition, reference and outline searches, and a push from a worktree can be light.** One thing to do: a repository you approved for light pushes under 0.36.18 with husky must be approved again (see Light pushes below).

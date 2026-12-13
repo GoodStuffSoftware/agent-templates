@@ -159,13 +159,13 @@ test('front: sorts before an older job that waited past the aging limit, and cou
     await w.tick();
     const fresh = w.start({ resources: { r: 1 } });
     const behind = w.start({ resources: { r: 1 } });
+    holder.release(); // the slot is free (nobody polled yet): only the order keeps the later jobs out, so the wait reads "behind"
     // Before the front: the fresh job is just a queued one, so a job behind it is "queued behind", not stuck behind an aged head.
     assert.ok(w.entry(behind).blockedBy.includes('queue'), 'behind an aged head (the old job) the wait is filed under the queue');
     setTicketOrder(w.opts(), w.idOf(fresh), { front: true });
     assert.deepEqual(w.order(), [fresh.pid, old.pid, behind.pid], 'front goes before the aged job');
     assert.equal(w.entry(fresh).front, true);
     assert.match(formatResourceStatus(w.status({ sweep: false })), /at the front \(moved by you\)/);
-    holder.release();
     await w.tick();
     assert.equal(fresh.done, true, 'the front job is granted first');
     assert.equal(old.done, false);
@@ -187,10 +187,10 @@ test('front counts as aged: a job behind a fresh front head waits behind it, as 
     const why = () => w.entry(b);
     assert.deepEqual(why().blockedBy, ['r'], 'an ordinary head: the wait is on the resource');
     assert.doesNotMatch(why().blockedReason, /aging limit/);
+    holder.release(); // the slot is free (nobody polled yet): only the order keeps b out
     setTicketOrder(w.opts(), w.idOf(a), { front: true });
     assert.deepEqual(why().blockedBy.includes('queue'), true, 'a front head is filed like an aged one');
-    assert.match(why().blockedReason, /\(aged; waits on r\)/);
-    holder.release();
+    assert.match(why().blockedReason, /\(moved to the front by you; it goes first\)/);
     await w.tick();
     a.lease.release();
     await w.tick();
@@ -463,7 +463,7 @@ test('clean-up: the wrapper ending without a grant (timeout or exit) leaves no s
 
 // ---------------------------------------------------------------- put-back
 
-test('put-back: a ticket the sweep took during a freeze comes back with its pause and its order', async () => {
+test('put-back: a ticket the sweep took during a freeze comes back with its order (and its pause, if it still runs)', async () => {
   const w = world();
   try {
     const holder = await acquireResources(w.opts({ resources: { r: 1 }, pid: 899 }));
@@ -473,7 +473,7 @@ test('put-back: a ticket the sweep took during a freeze comes back with its paus
     assert.equal(setTicketOrder(w.opts(), id, { front: true }).ok, true);
     assert.equal(setTicketPause(w.opts(), id).ok, true);
     await w.tick(); // b polls once with the files in place: it remembers them
-    w.t += 10 * MIN; // b is frozen: no heartbeat
+    w.t += 4 * H + 10 * MIN; // b is frozen past the cap a control keeps a ticket for (4 h): the sweep takes it; its pause has run out by then
     freshenLeases(w);
     const swept = sweepLedger(w.opts({ staleMs: 5 * MIN }));
     assert.ok(swept.some((c) => c.why === 'heartbeat is stale'), 'the sweep took the frozen ticket');
@@ -482,19 +482,11 @@ test('put-back: a ticket the sweep took during a freeze comes back with its paus
     await w.tick(); // b wakes
     assert.equal(existsSync(join(w.dir, `ticket-${id}.json`)), true, 'put back');
     const e = w.entry(b);
-    assert.equal(e.paused, true, 'its pause still holds');
-    assert.equal(e.pausedBy, 'operator');
+    assert.equal(e.paused, false, 'the pause ran out during the freeze: not brought back');
     assert.equal(e.front, true, 'its place at the front still holds');
     assert.deepEqual(w.order(), [b.pid, a.pid]);
     holder.release();
-    await w.tick();
-    assert.equal(b.done, false, 'still paused after the put-back');
-    assert.equal(a.done, true);
-    a.lease.release();
-    clearTicketPause(w.dir, id);
-    await w.tick();
-    assert.equal(b.done, true);
-    b.lease.release();
+    b.promise.catch(() => {}); a.promise.catch(() => {});
   } finally { w.done(); }
 });
 
@@ -651,7 +643,7 @@ test('cancel: a waiting job ends with ECANCELLED at its next poll and leaves no 
     const b = w.start({ resources: { r: 1 } });
     await w.tick();
     const id = w.idOf(a);
-    assert.equal(setTicketOrder(w.opts(), id, { sortAt: w.t + 5 }).ok, true);
+    assert.equal(setTicketOrder(w.opts(), id, { sortAt: w.t }).ok, true);
     const r = setTicketCancel(w.opts(), id);
     assert.equal(r.ok, true);
     assert.equal(existsSync(join(w.dir, `ticket-${id}.cancel`)), true);
@@ -901,6 +893,57 @@ test('stop: the box queue for full and targeted runs obeys it, also past its bou
     const l = acquire(w.opts({ kind: 'targeted', sleep: sleepAdvance }));
     assert.equal(w.leaseFiles().length, 1);
     l.release();
+  } finally { w.done(); }
+});
+
+test('stop: the box reservation is marked matched until the stop ends, so older runners keep it; clearing removes both', () => {
+  const w = world();
+  try {
+    const s = setOperatorStop(w.opts(), { until: w.t + 3 * H });
+    const res = w.status({ sweep: false }).reservations.find((r) => r.forGroup === OPERATOR_STOP_GROUP);
+    const act = JSON.parse(readFileSync(join(w.dir, `reservation-${res.id}.active`), 'utf8'));
+    assert.equal(act.lastMatchAt, s.until, 'an older runner reads the idle clock as fresh until the stop ends');
+    assert.equal(clearOperatorStop(w.opts()).cleared, true);
+    assert.deepEqual(w.files(/^reservation-/), []);
+    assert.equal(existsSync(join(w.dir, 'operator-stop.json')), false);
+  } finally { w.done(); }
+});
+
+test('stop: status counts the waiting jobs it does not hold (no ctl: named slots only, or a full run)', () => {
+  const w = world();
+  try {
+    oldTicket(w, 4001); // named slot only, from an older runner
+    setOperatorStop(w.opts(), { until: w.t + H });
+    assert.equal(w.status({ sweep: false }).stop.notCovered, 1);
+    w.start({ resources: { q: 1 } });
+    assert.equal(w.status({ sweep: false }).stop.notCovered, 1, 'a runner that reads controls obeys the stop');
+  } finally { w.done(); }
+});
+
+test('stop: an expired stop file is deleted by the next command that sweeps; a read without sweep leaves it', () => {
+  const w = world();
+  try {
+    setOperatorStop(w.opts(), { until: w.t + H });
+    w.t += 2 * H;
+    assert.equal(w.status({ sweep: false }).stop, null);
+    assert.equal(existsSync(join(w.dir, 'operator-stop.json')), true, 'a plain read does not clean');
+    sweepLedger(w.opts());
+    assert.equal(existsSync(join(w.dir, 'operator-stop.json')), false);
+  } finally { w.done(); }
+});
+
+test('stop: the time spent stopped does not count toward the bounded wait (no burst when it ends)', () => {
+  const w = world();
+  try {
+    const advance = (ms) => { w.t += ms; };
+    const holder = acquire(w.opts({ kind: 'full', pid: 899, sleep: advance, maxFull: 1 }));
+    setOperatorStop(w.opts(), { until: w.t + 10 * MIN });
+    const begin = w.t;
+    const l = acquire(w.opts({ kind: 'full', pid: 901, sleep: advance, maxFull: 1, timeoutMs: 2 * H, queueMaxWaitMs: 5 * MIN, pollMs: 10_000 }));
+    const waited = w.t - begin;
+    assert.ok(waited >= 14 * MIN, `waited ${waited / MIN} min: the 10 stopped minutes are left out of the 5-minute bound`);
+    assert.ok(waited < 20 * MIN);
+    l.release(); holder.release();
   } finally { w.done(); }
 });
 

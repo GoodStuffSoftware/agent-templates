@@ -108,7 +108,7 @@ export function renderHtml(ledger) {
     out.push('<h2>Held-out sessions</h2><p class="dim small">A few sessions run with one feature off. Net is what the feature saves per session, usage with it off minus on.</p><div class="wrap"><table><thead><tr><th>Feature</th><th>Held out</th><th>Normal</th><th>Net (90% range)</th><th>Result</th><th>Safety check</th></tr></thead><tbody>');
     for (const { holdout: top } of holds) for (const h of top.pairs || [top]) {
       const g = h.guardrail; const r = (x) => (x == null ? '-' : x.toFixed(2));
-      out.push(`<tr><td>${esc(h.feature)}${h.pair ? ` <span class="dim small">${esc(h.pair)}${h.pair === top.pair && (top.pairs || []).length > 1 ? ', sets status' : ''}</span>` : ''}</td><td class="n">${esc(h.treated_n)} of ${esc(h.needed)} needed</td><td class="n">${esc(h.control_n)}</td><td>${p2(h.net.share_pct)}${range(h.net.lo_pct, h.net.hi_pct)}</td>`
+      out.push(`<tr><td>${esc(h.feature)}${h.pair ? ` <span class="dim small">${esc(h.pair)}${h.pair === top.pair && (top.pairs || []).length > 1 ? ', sets status' : ''}</span>` : ''}</td><td class="n">${esc(h.paired?.treated ?? h.treated_n)} of ${esc(h.needed)} needed</td><td class="n">${esc(h.paired?.control ?? h.control_n)} of ${esc(h.needed)} needed</td><td>${p2(h.net.share_pct)}${range(h.net.lo_pct, h.net.hi_pct)}</td>`
         + `<td>${esc(STATUS_WORDS[h.status] || h.status)}<div class="dim small">${esc(h.reason)}</div></td><td>${esc(g.metric)}: held out ${r(g.treated)}, normal ${r(g.control)} <span class="dim">(report only)</span></td></tr>`);
     }
     out.push('</tbody></table></div>');

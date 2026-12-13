@@ -4,7 +4,7 @@
 import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -41,7 +41,8 @@ async function setup() {
   git(root, 'init', '-q', '--bare', remote);
   git(root, 'init', '-q', repo);
   git(repo, 'checkout', '-q', '-b', 'main');
-  writeFileSync(join(repo, '.githooks', 'pre-push'), HOOK);
+  writeFileSync(join(repo, '.githooks', 'pre-push'), HOOK, { mode: 0o755 });
+  chmodSync(join(repo, '.githooks', 'pre-push'), 0o755); // git on Linux ignores a hook without the executable bit
   writeFileSync(join(repo, 'scripts', 'check.mjs'), CHECK);
   writeFileSync(join(repo, 'tools', 'some-folder', 'x.txt'), 'x\n');
   writeFileSync(join(repo, 'package.json'), '{"name":"x","private":true,"scripts":{"check":"node scripts/check.mjs"}}\n');
