@@ -10,8 +10,10 @@
 //     says "Do one fix round", and lead briefs routinely mention findings and fixes;
 //   - the MAIN session's second and later review spawn for the same change is denied unless the brief carries
 //     `RE-REVIEW: <reason>` (at least 15 characters). Subagents get no RE-REVIEW escape: a further review is the lead's call.
-//   - 0.36.19: the second half of a split review is not a repeat: a brief that names a file scope (a `FILES:` / `SCOPE:` / `PATHS:` line or
-//     the pathspec after `--` of a git diff) that every earlier review of the change named differently passes, for the lead and for a subagent.
+//   - 0.36.19: the second half of a split review is not a repeat: a brief that names a file list (a `FILES:` / `SCOPE:` / `PATHS:` line, an
+//     `ONLY these paths [under <folder>]:` line or the pathspec after `--` of a git diff) that shares no file with the list of any earlier
+//     review of the change passes, for the lead and for a subagent. The same list, a narrower or an overlapping one is a repeat; a list that
+//     cannot be read with certainty counts as overlapping (an unreadable list as the whole change).
 //     So does the one retry of a review the API runner declined for free (diff over the size limit, nothing spent: review-verdicts.jsonl
 //     reason too_large, same brief or diff range, last hour). A whole-change review is still a repeat of any earlier review of it.
 //   - the change is named by `REVIEW-OF: <branch|PR>` when the brief has that line; else a diff range's right-hand side
@@ -110,21 +112,50 @@ export function changeKey(brief) {
 // pathspec after `--` in a `git diff` command of the brief. Single-path bullet lines right under such a line belong to it. Prose never
 // does. 0.36.19: the guard compares lists, not hashes: a review whose list overlaps an earlier one is a repeat of it.
 const MAX_SCOPE = 200;
-const SCOPE_HEAD_RE = /^[ \t>*_`-]*(?:FILES|SCOPE|PATHS)[ \t]*[:=][ \t*_`]*(.+)$/i;
-const ONLY_HEAD_RE = /^[ \t>*_`-]*ONLY[ \t]+(?:these|the following|the)[ \t]+(?:paths|files)(?:[ \t]+(?:under|in)[ \t]+(.*?))?[ \t]*:(?=[ \t*_`]|$)[ \t*_`]*(.*)$/i;
-const BULLET_RE = /^[ \t]*(?:[-*•]|\d+[.)])[ \t]+`?([^\s`,;]+)`?[ \t]*$/;
+const SCOPE_HEAD_RE = /^[ \t>*_`-]*(?:FILES|SCOPE|PATHS)[ \t]*[:=][ \t]*(?:(?:\*{1,3}|_{1,3}|`{1,3})(?=[ \t]|$)[ \t]*)?(.*)$/i; // after the colon only a closing mark of the heading goes (`**FILES:** a/b`), not a wildcard (`FILES: **/*.mjs`)
+const ONLY_HEAD_RE = /^[ \t>*_`-]*ONLY[ \t]+(?:these|the following|the)[ \t]+(?:paths|files)(?:[ \t]+(?:under|in)[ \t]+(.*?))?[ \t]*:(?=[ \t*_`]|$)(?:(?:\*{1,3}|_{1,3}|`{1,3})(?=[ \t]|$))?[ \t]*(.*)$/i;
+const BULLET_RE = /^[ \t]*(?:[-*•]|\d+[.)])[ \t]+(.*)$/;
+const LINE_SUFFIX_RE = /(?::\d+(?:[-:]\d+)*|#L\d+(?:-L?\d+)?)$/;
+// One token of a list as a path. Marks (`code`, **bold**, _italic_, quotes, brackets) are stripped only where they wrap the token in
+// a pair, so a wildcard at an end of a path (`**/*.mjs`, `*/lib/a.mjs`, `hooks/lib/knowledge-*`) stays. A line suffix (:10-40, #L10) is
+// the same file. An unpaired opening or closing bracket (from "(a/b.mjs, c/d.mjs)") goes.
+function cleanToken(raw) {
+  let t = String(raw);
+  for (let k = 0; k < 8; k++) {
+    const prev = t;
+    t = t.replace(/[,.;:]+$/, '');
+    let m = /^(`+|'+|"+)(.+)\1$/.exec(t);
+    if (m) t = m[2];
+    else if ((m = /^(\*{1,3}|_{1,3})(.+)\1$/.exec(t)) && !/^[/*?_]|[/*?_]$/.test(m[2]) && !/[*?]/.test(m[2])) t = m[2];
+    else if ((m = /^\((.+)\)$/.exec(t)) || (m = /^\[(.+)\]$/.exec(t))) t = m[1];
+    else {
+      if (/^[(\[]/.test(t) && !/[)\]]/.test(t)) t = t.slice(1);
+      if (/[)\]]$/.test(t) && !/[(\[]/.test(t)) t = t.slice(0, -1);
+    }
+    t = t.replace(LINE_SUFFIX_RE, '');
+    if (t === prev) break;
+  }
+  return t;
+}
+// Reads the lists of a brief. { set, bad }: bad = a block or a path that cannot be read with certainty (the list is then unreadable).
 function scopeEntries(brief) {
   const out = new Set();
+  let bad = false;
+  // Adds the paths of a chunk; returns how many path-shaped tokens it held.
   const add = (chunk, folder) => {
+    let n = 0;
     for (const raw of String(chunk).split(/[\s,;]+/)) {
-      let t = raw.replace(/^[`'"(\[*_]+|[`'")\],.;:*_]+$/g, '').replace(/\\/g, '/').replace(/^\.\//, '');
-      if (!t || /^[0-9.]+$/.test(t) || t.includes('..') || /^[a-z][a-z0-9+.-]*:\/\//i.test(t)) continue;
+      let t = cleanToken(raw).replace(/\\/g, '/').replace(/^\.\//, '');
+      if (!t || /^[0-9.]+$/.test(t) || /^[a-z][a-z0-9+.-]*:\/\//i.test(t)) continue;
       if (!(/\//.test(t) || /^[\w@-][\w@.-]*\.[A-Za-z0-9]{2,6}$/.test(t))) continue;
+      if (t.includes('..')) { bad = true; continue; } // a path that climbs out cannot be placed
+      n++;
       if (folder && !/^(?:[A-Za-z]:)?\//.test(t) && !t.toLowerCase().startsWith(folder.toLowerCase() + '/')) t = folder + '/' + t;
       t = t.replace(/\/{2,}/g, '/').toLowerCase();
       if (!/[*?]/.test(t) && !t.endsWith('/') && !/\.[^/]+$/.test(t)) t += '/'; // no extension: a folder
       out.add(t);
     }
+    return n;
   };
   const lines = String(brief || '').split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
@@ -133,18 +164,27 @@ function scopeEntries(brief) {
     if (head) {
       const folder = only && only[1] ? only[1].replace(/^[\s`'"*_<(]+|[\s`'"*_>):,.;/]+$/g, '').replace(/\\/g, '/') : '';
       const rest = only ? only[2] : head[1];
-      add(rest, folder);
-      for (let j = i + 1; j < lines.length; j++) { const b = BULLET_RE.exec(lines[j]); if (!b) break; add(b[1], folder); }
+      const inline = add(rest, folder);
+      // The block under the head: bullets (a note behind the path is fine). Under a head with no path of its own (`FILES:` alone) the
+      // block is the whole list: indented lines count too, and a line of it with no path makes the list unreadable.
+      for (let j = i + 1; j < lines.length; j++) {
+        const l = lines[j];
+        if (!l.trim()) break;
+        const b = BULLET_RE.exec(l);
+        const text = b ? b[1] : (!inline && /^[ \t]+\S/.test(l) ? l : null);
+        if (text === null) break;
+        if (!add(text, folder)) { if (!inline) bad = true; break; }
+      }
     }
     const gd = /\bgit\s+diff\b[^\n]*?\s--\s+([^\n]+)/i.exec(lines[i]);
     if (gd) add(gd[1], '');
   }
-  return out;
+  return { set: out, bad };
 }
 export function scopeList(brief) {
   try {
-    const set = scopeEntries(brief);
-    return set.size && set.size <= MAX_SCOPE ? [...set].sort() : null;
+    const { set, bad } = scopeEntries(brief);
+    return !bad && set.size && set.size <= MAX_SCOPE ? [...set].sort() : null;
   } catch { return null; }
 }
 // A short hash of the sorted list (kept on the row for the reader of the file), or null when the brief names no readable list.
@@ -156,49 +196,78 @@ export function scopeKey(brief) {
 }
 
 // ---- do two file lists share a file? Conservative: when unsure the answer is yes (a repeat needs RE-REVIEW) ----------
-const kindOf = (e) => (/[*?]/.test(e) ? 'g' : e.endsWith('/') ? 'd' : 'f');
-const staticPart = (g) => g.slice(0, g.search(/[*?]/));
-function globRe(g) {
-  let s = '';
-  for (let i = 0; i < g.length; i++) {
-    const c = g[i];
-    if (c === '*' && g[i + 1] === '*') { if (g[i + 2] === '/') { s += '(?:.*/)?'; i += 2; } else { s += '.*'; i += 1; } }
-    else if (c === '*') s += '[^/]*';
-    else if (c === '?') s += '[^/]';
-    else s += c.replace(/[\\^$.|+()[\]{}]/g, '\\$&');
-  }
-  return new RegExp('^' + s + '$');
+// An entry is a row of path segments: a segment may hold * or ?, a whole `**` segment matches any number of segments, and a folder (or a
+// pattern whose last segment is a wildcard, which may name a folder) ends in `**`. The two lists may differ by a leading folder
+// (plugins/agent-companion/ in front or not): one entry may lack the first k segments of the other. Segments compare whole.
+const hasWild = (s) => /[*?]/.test(s);
+function entryTokens(e) {
+  const segs = String(e).split('/').filter(Boolean).map((s) => (s.includes('**') ? '**' : s));
+  if (String(e).endsWith('/') || (segs.length && hasWild(segs[segs.length - 1]) && segs[segs.length - 1] !== '**')) segs.push('**');
+  return segs;
 }
-function entriesOverlap(a, b) {
-  const ka = kindOf(a), kb = kindOf(b);
-  if (ka === 'f' && kb === 'f') return a === b || a.endsWith('/' + b) || b.endsWith('/' + a);
-  if (ka === 'd' && kb === 'd') return a.startsWith(b) || b.startsWith(a);
-  if (ka === 'g' && kb === 'g') { const x = staticPart(a), y = staticPart(b); return x.startsWith(y) || y.startsWith(x); }
-  const [x, y] = ka === 'f' || (ka === 'd' && kb === 'g') ? [a, b] : [b, a]; // x: file or folder, y: folder or glob
-  const kx = kindOf(x), ky = kindOf(y);
-  if (kx === 'f' && ky === 'd') return x.startsWith(y) || x.includes('/' + y);
-  if (kx === 'f' && ky === 'g') return globRe(y).test(x);
-  const s = staticPart(y); // folder against glob
-  return x.startsWith(s) || s.startsWith(x);
+const segGlob = (g) => new RegExp('^' + [...g].map((c) => (c === '*' ? '[^/]*' : c === '?' ? '[^/]' : c.replace(/[\\^$.|+()[\]{}]/g, '\\$&'))).join('') + '$');
+function segCompat(x, y) {
+  const wx = hasWild(x), wy = hasWild(y);
+  if (!wx && !wy) return x === y;
+  if (wx && !wy) return segGlob(x).test(y);
+  if (wy && !wx) return segGlob(y).test(x);
+  const px = x.slice(0, x.search(/[*?]/)), py = y.slice(0, y.search(/[*?]/));
+  const sx = x.slice(Math.max(x.lastIndexOf('*'), x.lastIndexOf('?')) + 1), sy = y.slice(Math.max(y.lastIndexOf('*'), y.lastIndexOf('?')) + 1);
+  return (px.startsWith(py) || py.startsWith(px)) && (sx.endsWith(sy) || sy.endsWith(sx));
+}
+function tokensIntersect(a, b) {
+  const memo = new Map();
+  const go = (i, j) => {
+    const key = i * 1000 + j;
+    if (memo.has(key)) return memo.get(key);
+    let r;
+    if (i === a.length) r = b.slice(j).every((t) => t === '**');
+    else if (j === b.length) r = a.slice(i).every((t) => t === '**');
+    else if (a[i] === '**') r = go(i + 1, j) || go(i, j + 1);
+    else if (b[j] === '**') r = go(i, j + 1) || go(i + 1, j);
+    else r = segCompat(a[i], b[j]) && go(i + 1, j + 1);
+    memo.set(key, r);
+    return r;
+  };
+  return go(0, 0);
+}
+function entriesOverlap(x, y) {
+  const a = entryTokens(x), b = entryTokens(y);
+  if (a.length > 200 || b.length > 200) return true;
+  // Dropping the first k segments of one: never so many that only `**` is left (that would match everything).
+  const room = (t) => t.findLastIndex((s) => s !== '**') + 1;
+  for (let k = 0; k < Math.max(room(a), room(b), 1); k++) {
+    if (k < Math.max(room(a), 1) && tokensIntersect(a.slice(k), b)) return true;
+    if (k < Math.max(room(b), 1) && tokensIntersect(a, b.slice(k))) return true;
+  }
+  return false;
 }
 export function scopesOverlap(l1, l2) {
   try { return l1.some((a) => l2.some((b) => entriesOverlap(a, b))); } catch { return true; }
 }
 
 const DECLINE_WINDOW_MS = 60 * 60000;
+// 0.36.19: the one hash of a review brief that the guard and the API runner both use: the text with its `API: no|opus|plan` marker lines
+// removed, line ends as \n, trailing whitespace cut. The runner reads the brief file as spawned (markers in, maybe no final newline), the
+// guard sees the prompt: hashing each side's text as it stands made the same brief two hashes. Rows carry it as `brief_hash_c`; `brief_hash`
+// (the old form, still written) is matched too, so state files from before stay harmless.
+export function reviewBriefHash(text) {
+  return briefHash(stripMarkerLines(text).replace(/\r\n?/g, '\n').replace(/\s+$/, ''));
+}
+const sameBrief = (r, c, legacy) => !!r && (r.brief_hash_c === c || r.brief_hash === legacy);
 // The one free retry of a review the API runner declined for size (nothing spent). It belongs to THAT review: this session's own
 // row of this very brief (hash with its API marker lines removed, the runner's verdict row carries the same hash), written before the
 // decline, and nothing of this brief since: no later row of the session for it (a review that ran, the API: no retry, an earlier retry).
 function freeDeclineOpen(brief, prior, allRows, file, now) {
   try {
-    const hash = briefHash(stripMarkerLines(brief));
-    if (!prior.some((r) => r.brief_hash === hash)) return false;
-    const declines = tailRecords(file, { bytes: 1024 * 1024, filter: (l) => l.includes(hash) })
-      .filter((r) => r && r.source === 'api-review' && r.ok === false && r.reason === 'too_large' && r.brief_hash === hash && now - Date.parse(r.at) <= DECLINE_WINDOW_MS)
+    const c = reviewBriefHash(brief), legacy = briefHash(stripMarkerLines(brief));
+    if (!prior.some((r) => sameBrief(r, c, legacy))) return false;
+    const declines = tailRecords(file, { bytes: 1024 * 1024, filter: (l) => l.includes(c) || l.includes(legacy) })
+      .filter((r) => r && r.source === 'api-review' && r.ok === false && r.reason === 'too_large' && sameBrief(r, c, legacy) && now - Date.parse(r.at) <= DECLINE_WINDOW_MS)
       .map((r) => Date.parse(r.at)).filter(Number.isFinite);
     if (!declines.length) return false;
     const d = Math.max(...declines);
-    const last = Math.max(...allRows.filter((r) => r.brief_hash === hash && r.action !== 'denied').map((r) => Date.parse(r.at)).filter(Number.isFinite));
+    const last = Math.max(...allRows.filter((r) => sameBrief(r, c, legacy) && r.action !== 'denied').map((r) => Date.parse(r.at)).filter(Number.isFinite));
     return last <= d;
   } catch { return false; }
 }
@@ -302,7 +371,7 @@ export function reviewRoundGuard({ isReview, isCanary, p, input, brief, subagent
       // The same review again after the API runner failed: never denied, never counted. An uncounted marker row records that it ran, so a
       // free decline (freeDeclineOpen) is spent once the review has run.
       const subR = !!subagentCaller || callerIsSubagent(p);
-      pending = { rows: [{ at: new Date().toISOString(), session_id: session, side: subR ? 'subagent' : 'lead', caller_agent_id: subR && p.agent_id ? String(p.agent_id) : null, change_key: changeKey(brief), action: 'api-retry', counted: false, brief_hash: briefHash(stripMarkerLines(brief)) }], denial: null };
+      pending = { rows: [{ at: new Date().toISOString(), session_id: session, side: subR ? 'subagent' : 'lead', caller_agent_id: subR && p.agent_id ? String(p.agent_id) : null, change_key: changeKey(brief), action: 'api-retry', counted: false, brief_hash: briefHash(stripMarkerLines(brief)), brief_hash_c: reviewBriefHash(brief) }], denial: null };
       return { note: null };
     }
     const rows = priorRounds(session);
@@ -312,7 +381,7 @@ export function reviewRoundGuard({ isReview, isCanary, p, input, brief, subagent
     const key = changeKey(brief);
     const scopeL = scopeList(brief);
     const scope = scopeL ? scopeKey(brief) : null;
-    const base = { at: new Date().toISOString(), session_id: session, side: sub ? 'subagent' : 'lead', caller_agent_id: callerId, change_key: key, brief_hash: briefHash(stripMarkerLines(brief)), ...(scope ? { scope_key: scope, scope_paths: scopeL } : {}) };
+    const base = { at: new Date().toISOString(), session_id: session, side: sub ? 'subagent' : 'lead', caller_agent_id: callerId, change_key: key, brief_hash: briefHash(stripMarkerLines(brief)), brief_hash_c: reviewBriefHash(brief), ...(scope ? { scope_key: scope, scope_paths: scopeL } : {}) };
     // Read lazily: only a would-be repeat looks at the verdicts file.
     const declinedFree = (prior) => freeDeclineOpen(brief, prior, allRows, join(telemetryDir(), 'review-verdicts.jsonl'), Date.now());
     let exempt = null; // 'split-scope' | 'decline-retry': an earlier review exists, this one is not a repeat of it
