@@ -92,9 +92,9 @@ test('shipped pushGate.repos is empty and push-light is a small class with no sl
   const d = tmp();
   try {
     const file = join(d, 'user.json');
-    writeFileSync(file, JSON.stringify({ pushGate: { repos: { 'C:/work/app': 'push-light' } } }));
+    writeFileSync(file, JSON.stringify({ pushGate: { repos: { 'C:/work/app': { class: 'push-light', files: { '.husky/pre-push': 'a'.repeat(64) } } } } }));
     const u = loadRules({ AC_RESOURCE_RULES: file });
-    assert.deepEqual(u.pushGate.repos, { 'C:/work/app': 'push-light' });
+    assert.deepEqual(u.pushGate.repos, { 'C:/work/app': { class: 'push-light', files: { '.husky/pre-push': 'a'.repeat(64) } } });
     assert.equal(u.pushGate.trustSelfLeasingHooks, true);
   } finally { rm(d); }
 });

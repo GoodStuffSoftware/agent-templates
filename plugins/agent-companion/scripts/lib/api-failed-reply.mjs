@@ -6,12 +6,13 @@
 // (state/api-credits.json) lives, and the failure text names the file.
 //
 // Same redaction as everything else that leaves the engines: the key is cut out of the text, and so is anything shaped like any
-// Console key (a reviewer can echo a key it read from the repository). Size limits: one file holds at most MAX_CHARS characters of the
+// Console key or matched by hooks/lib/redact.mjs (a reviewer can echo a secret it read from the repository). Size limits: one file holds at most MAX_CHARS characters of the
 // reply, and the folder keeps the newest KEEP_FILES files. Never throws: a reply that cannot be saved is simply not kept.
 
 import { mkdirSync, writeFileSync, readdirSync, statSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { ledgerPath } from './api-credits.mjs';
+import { redact } from '../../hooks/lib/redact.mjs';
 
 export const REPLY_DIR_NAME = 'api-failed-replies';
 export const MAX_CHARS = 32768;
@@ -23,7 +24,8 @@ const KEY_SHAPE = /sk-ant-[A-Za-z0-9_-]{6,}/g;
 export function redactReply(text, key = '') {
   let t = String(text ?? '');
   if (key) t = t.split(key).join('[key removed]');
-  return t.replace(KEY_SHAPE, '[key removed]');
+  // The plugin's one rule list (hooks/lib/redact.mjs): GitHub and cloud tokens, Bearer, NAME=secret, private keys.
+  return redact(t.replace(KEY_SHAPE, '[key removed]'));
 }
 
 const safeId = (id) => String(id || '').replace(/[^\w.-]/g, '').slice(0, 40) || 'run';

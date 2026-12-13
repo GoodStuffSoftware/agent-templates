@@ -157,7 +157,7 @@ test('the scout: never audited once a week at most, then quiet after the audit i
     assert.equal(first[0].dispatch, 'manual-check');
     assert.match(first[0].detail, /my test texts: never audited/);
     assert.match(first[0].detail, /\/doctor prompt-audit <path>/);
-    assert.match(first[0].detail, /set mine with `\/doctor prompt-audit <path>`, then record it with `scout-ack\.mjs prompt-audited mine`/);
+    assert.match(first[0].detail, /set mine with `\/doctor prompt-audit <path>` \(Claude Code's own command, not part of this plugin; needs Claude Code 2\.1\.283 or later\), then record it with `scout-ack\.mjs prompt-audited mine`/);
     assert.match(first[0].detail, /the 1 file of set/);
     assert.doesNotMatch(first[0].detail, /nobody wrote/, 'a set with no files here is skipped');
     assert.equal(run('2026-12-03T00:00:00Z').length, 0, 'not again within a week');
@@ -188,4 +188,32 @@ test('the signal kind is documented where the scout is', () => {
     assert.match(readFileSync(join(root, ...f), 'utf8'), /prompt_audit_due/, f.join('/'));
   }
   assert.match(readFileSync(join(root, 'scripts', 'lib', 'intake-decide.mjs'), 'utf8'), /prompt_audit_due/);
+});
+
+test('a set whose only existing files ship with the plugin is not due (a machine with no files of its own)', () => {
+  const sets = [{ id: 'p', label: 'p', paths: ['/own/CLAUDE.md', '{plugin}/skills/a/SKILL.md'], due: { afterDays: 30 } }];
+  const expand = (p) => (p.startsWith('{plugin}') ? ['/plugin/skills/a/SKILL.md'] : []);
+  assert.deepEqual(promptAuditFindings({ sets, record: { sets: {} }, now: T0, version: '1.0.0', families: [], expand }), []);
+  const withOwn = (p) => (p.startsWith('{plugin}') ? ['/plugin/skills/a/SKILL.md'] : ['/own/CLAUDE.md']);
+  const f = promptAuditFindings({ sets, record: { sets: {} }, now: T0, version: '1.0.0', families: [], expand: withOwn });
+  assert.equal(f.length, 1, 'the user has a file: due');
+  assert.equal(f[0].paths.length, 2);
+});
+
+test('the shipped sets are quiet on a machine with an empty Claude folder', () => {
+  const { cleanup } = makeFixture();
+  try {
+    assert.deepEqual(promptAuditFindings({ sets: DEFAULT_SETS, record: { sets: {} }, now: T0, version: '1.0.0', families: [] }), []);
+  } finally { cleanup(); }
+});
+
+test('a record holding "sets": [] is damaged: recordAudit still writes the audit', () => {
+  const { cleanup } = makeFixture();
+  try {
+    const file = stateFile(RECORD_FILE);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ version: 1, sets: [] }));
+    recordAudit(['x'], { now: T0, version: '9.9.9', families: [] });
+    assert.equal(readRecord().sets.x.at, T0.toISOString());
+  } finally { cleanup(); }
 });

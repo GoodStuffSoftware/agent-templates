@@ -312,6 +312,7 @@ export async function runApiSdk({
 
   const ac = new AbortController();
   let abortReason = null;
+  let lastText = ''; // the newest assistant text; kept when a stop comes before a result
   let wake = () => {};
   const aborted = new Promise((resolve) => { wake = resolve; }); // lets the loop stop even when the SDK ignores the abort
   const abort = (r) => { if (!abortReason) { abortReason = r; ac.abort(); wake(); } };
@@ -358,7 +359,6 @@ export async function runApiSdk({
     if (slowTimer.unref) slowTimer.unref();
 
     const seen = new Map(); // assistant message id -> usage already counted (one API call can arrive as several messages)
-    let lastText = '';
     let lastAssistantError = null;
     let lastStop = null;
     let lastStopDetails = null;
@@ -447,8 +447,8 @@ export async function runApiSdk({
     }
     if (sdkUsd > usd) usd = sdkUsd;
 
-    if (abortReason === 'hung') return fail(false, hungReason());
-    if (abortReason === 'spend-cap') return fail(false, capReason());
+    if (abortReason === 'hung') return fail(false, hungReason(), false, null, lastText);
+    if (abortReason === 'spend-cap') return fail(false, capReason(), false, null, lastText);
     const text = scrub(((result && result.subtype === 'success' && typeof result.result === 'string' && result.result.trim()) || lastText), key).trim();
     // A refusal is a failure that says so, whatever came with it and whether a verdict is required; no other model is tried (0.36.18).
     if (((result && result.stop_reason) || lastStop) === 'refusal') return fail(false, refusalReason((result && result.stop_details) || lastStopDetails), false, null, text);
@@ -474,8 +474,8 @@ export async function runApiSdk({
   } catch (e) {
     stopTimers();
     const reason = scrub(String((e && e.message) || e), key).slice(0, 200);
-    if (abortReason === 'hung') return fail(false, hungReason());
-    if (abortReason === 'spend-cap') return fail(false, capReason());
+    if (abortReason === 'hung') return fail(false, hungReason(), false, null, lastText);
+    if (abortReason === 'spend-cap') return fail(false, capReason(), false, null, lastText);
     if (e && e.configFailure) noteFailure(reason);
     return { ...fail(!!(e && e.configFailure), reason), ...(e && e.keyFailure ? { keyFailed: true } : {}) };
   }
