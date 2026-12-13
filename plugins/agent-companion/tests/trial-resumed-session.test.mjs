@@ -33,8 +33,8 @@ test('a session that started before the window is not fresh at a later assignmen
     const scan = await scanTranscripts({ root, since: SINCE, until: UNTIL });
     const s = scan.sessions.get('sess-1');
     assert.ok(s.start > AT - 2 * MIN, 'the window cut the start: its first call inside the window follows the assignment');
-    assert.equal(s.first, T0, 'the first call ever is kept');
     assert.equal(trialView(s, AT).reason, 'running-at-assignment'); // old code: a view counted from AT, as if fresh
+    assert.equal(s.first, T0, 'the first call ever is kept');
     // a window that holds the true start gives the same answer
     const whole = await scanTranscripts({ root, since: T0 - DAY, until: UNTIL });
     assert.equal(trialView(whole.sessions.get('sess-1'), AT).reason, 'running-at-assignment');
