@@ -177,13 +177,15 @@ function openFlagLocked({ version, T, chain, check, flags, window, at = now() } 
     const stamp = (f, v, c, w) => ({ ...f, version: f.version ?? v ?? null, check: f.check ?? c ?? null, ...((f.window ?? w) ? { window: f.window ?? w } : {}) });
     const freshS = fresh.map((f) => stamp(f, version, check, window));
     const merged = open ? [...old.flags.filter((o) => !freshS.some((f) => f.name === o.name)).map((o) => stamp(o, old.version, old.check, old.window)), ...freshS] : freshS;
+    // The top-level release, T, check and window all come from ONE check: the open flag's own when there is one, else this check's. (A mix of the two named a window the release was not measured on.)
+    const top = open ? { version: old.version ?? null, T: old.T ?? null, check: old.check ?? null, window: old.window } : { version: version ?? null, T: T ?? null, check: check ?? null, window };
     const next = {
       v: 2,
-      version: (open ? old.version : null) ?? version ?? null,
-      T: (open ? old.T : null) ?? T ?? null,
+      version: top.version,
+      T: top.T,
       chain: chain ?? old?.chain ?? null,
-      check: (open ? old.check : null) ?? check ?? null,
-      ...((open && old.window) || window ? { window: (open && old.window) || window } : {}),
+      check: top.check,
+      ...(top.window ? { window: top.window } : {}),
       flags: merged,
       openedAt: open ? old.openedAt : iso(at),
       // notifiedAt stays null until a session actually shows the flag (noteShown): the hold countdown starts at that first showing, not at the tick.
