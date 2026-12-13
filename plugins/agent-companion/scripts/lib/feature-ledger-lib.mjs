@@ -741,8 +741,11 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
     const driven = oc && !oc.report_only && oc.net.lo_pct != null;
     const dn = driven ? oc.net : { lo_pct: share(u.lo), hi_pct: share(u.hi) }; const dd = driven ? oc.diff : u.diff;
     // A driving rate (review_fix) compares only the sessions that had a review: maturity counts those treated sessions.
-    const nT = driven && oc.kind === 'rate' ? oc.treated_n : treated.length; const nC = driven && oc.kind === 'rate' ? oc.control_n : control.length;
-    const enough = nT >= minTreated;
+    // Only projects with sessions in both groups feed the interval, so only their sessions count; each group needs the same minimum.
+    const projT = new Set(treated.map((s) => s.proj)); const projC = new Set(control.map((s) => s.proj));
+    const paired = { treated: treated.filter((s) => projC.has(s.proj)).length, control: control.filter((s) => projT.has(s.proj)).length };
+    const nT = driven && oc.kind === 'rate' ? oc.treated_n : paired.treated; const nC = driven && oc.kind === 'rate' ? oc.control_n : paired.control;
+    const enough = nT >= minTreated && nC >= minTreated;
     // can the sample show an effect of the size that matters? (trialPower); the driver's own interval, in units per session
     // the default size is a share of a normal session's usage, also when an outcome counter drives (its own mean is only part of a session)
     const drv = driven ? { lo: oc.lo, hi: oc.hi, controlMean: u.control_mean } : { lo: u.lo, hi: u.hi, controlMean: u.control_mean };
@@ -752,7 +755,7 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
     const mature = enough && !cant && !skew; // 'mature' = the trial may give a verdict; a trial that cannot tell is not done
     let status = 'unproven'; let reason;
     if (dd == null) reason = `holdout: ${nT} of ${minTreated} treated sessions, ${nC} control, no project has both arms`;
-    else if (!enough) reason = `holdout: ${nT} of ${minTreated} treated sessions, ${nC} control`;
+    else if (!enough) reason = `holdout: ${nT} held-out and ${nC} normal sessions, ${minTreated} of each needed`;
     else if (skew) { status = CANT_TELL; reason = `${driven ? `holdout ${oc.counter}` : 'holdout usage'}: ${nT} treated, ${nC} control sessions, can't tell: the share of sessions left out differs between the arms by more than chance, so the sessions kept may not be alike`; } else if (cant) { status = CANT_TELL; reason = cantTellReason(driven ? `holdout ${oc.counter}` : 'holdout usage', power, nT, nC); } else {
       const what = driven ? `holdout ${oc.counter} saving net of the feature cost` : 'holdout net saving';
       if (dn.lo_pct > 0) { status = 'proven'; reason = `${what}: 90% lower bound above 0`; } else if (dn.hi_pct < 0) { status = 'negative'; reason = `${what}: 90% upper bound below 0`; } else reason = `${what} interval spans 0`;
@@ -760,7 +763,7 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
     if (leftOut.total) reason = `${reason}; left out ${leftOut.total} (${Object.entries(left).map(([k, o]) => `${o.treated + o.control} ${LEFT_OUT[k]}`).join(', ')}); share left out: ${leftOutShares(leftOut)}`;
     return {
       feature: id, pair: g.pair, base: g.base, mode: g.mode, metric: reg?.saving?.metric || null, benefit_metric: reg?.benefit?.metric || null, first_at: Number.isFinite(g.first) ? new Date(g.first).toISOString() : null,
-      treated_n: treated.length, control_n: control.length, treated_missing: missing, left_out: leftOut, needed: minTreated, enough_sessions: enough, mature, power, status, reason,
+      treated_n: treated.length, control_n: control.length, paired, treated_missing: missing, left_out: leftOut, needed: minTreated, enough_sessions: enough, mature, power, status, reason,
       net: driven ? { per_session: oc.diff, share_pct: oc.net.share_pct, lo_pct: oc.net.lo_pct, hi_pct: oc.net.hi_pct, driver: 'outcome' }
         : { per_session: u.diff, share_pct: share(u.diff), lo_pct: share(u.lo), hi_pct: share(u.hi), driver: 'usage' },
       usage: u, ...(oc ? { outcome: oc } : {}),
@@ -864,9 +867,13 @@ function ciArms(scan, rows, feature) {
 const ciSummary = (d) => ({ treated_mean: d.treated_mean, control_mean: d.control_mean, diff: d.diff, lo: d.lo, hi: d.hi });
 const ciCompare = (sessions, seed) => ciSummary(holdoutDifference(sessions, { seed }));
 // A positive difference (treated minus control) is a saving of the feature: the held-out arm runs without it.
+const CI_USES_SHARED_RULES = false; // set to true when ciArms goes through trialView and leftOutBalance
 function ciVerdict(d, nT, nC, minTreated, what) {
   if (d.diff == null) return { status: 'unproven', mature: false, reason: `${what}: ${nT} of ${minTreated} treated sessions, ${nC} control, no project has both arms` };
-  if (nT < minTreated) return { status: 'unproven', mature: false, reason: `${what}: ${nT} of ${minTreated} treated sessions, ${nC} control` };
+  if (nT < minTreated || nC < minTreated) return { status: 'unproven', mature: false, reason: `${what}: ${nT} held-out and ${nC} normal sessions, ${minTreated} of each needed` };
+  // These readers do not yet use the shared trial rules (a session counts from its assignment, sessions left out are tallied and balanced
+  // between the arms), so their sample is not comparable with the others: until they do, the trial cannot tell.
+  if (!CI_USES_SHARED_RULES) return { status: CANT_TELL, mature: false, reason: `${what}: ${nT} treated, ${nC} control sessions, can't tell: this trial does not yet count sessions from their assignment or check the sessions left out` };
   // the readers compare a measure with no cost or saving of its own in the ledger: the default size (2% of the normal arm's mean) applies
   const power = trialPower({ diff: d.diff, lo: d.lo, hi: d.hi, controlMean: d.control_mean, nT, minTreated });
   if (!power.powered) return { status: CANT_TELL, mature: false, power, reason: cantTellReason(what, power, nT, nC) };
