@@ -190,6 +190,20 @@ export function debounce(name, key, ms, now = Date.now()) {
   } catch { return false; }
 }
 
+/**
+ * Does the checkout at `root` (a worktree) still lack its own view while its repository is indexed and not excluded? One read-only store query
+ * with the 50 ms busy timeout, no process. False on any doubt (no store, a view exists, repo unknown or excluded, any error): the hook then starts nothing.
+ */
+export async function needsOwnView(root) {
+  let db = null;
+  try {
+    db = await openIndexRo();
+    if (!db) return false;
+    const nv = await import('../../scripts/lib/code-index/new-views.mjs');
+    return nv.viewNeed(db, root).state === 'needs-view';
+  } catch { return false; } finally { closeQuiet(db); }
+}
+
 /** Age in ms of a file in the index dir, or Infinity when it does not exist. */
 export function ageMs(name, now = Date.now()) {
   try { return now - statSync(join(indexDir(), name)).mtimeMs; } catch { return Infinity; }

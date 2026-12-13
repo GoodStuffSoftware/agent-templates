@@ -135,7 +135,7 @@ export const NEWVIEW_PAUSE_MS = 3 * 60 * 1000;
  * `paused` (default) leaves the folder alone for NEWVIEW_PAUSE_MS after the last ask (a hook that already took the pause passes false).
  * Returns { started, reason }. Never throws.
  */
-export function kickNewView(ro, cwd, { paused = true, now = Date.now() } = {}) {
+export function kickNewView(ro, cwd, { paused = true, now = Date.now(), start = startWorker } = {}) {
   try {
     if (opt('code_store', false) !== true) return { started: false, reason: 'off' };
     const root = checkoutRootOf(cwd);
@@ -144,7 +144,7 @@ export function kickNewView(ro, cwd, { paused = true, now = Date.now() } = {}) {
     const need = viewNeed(ro, root);
     if (need.state !== 'needs-view') return { started: false, reason: need.state };
     if (paused && !debounce('newview', hashId(normPath(root)), NEWVIEW_PAUSE_MS, now)) return { started: false, reason: 'paused' };
-    return startWorker({ kind: 'wtview', root, excludes: String(opt('code_store_excludes', '')) });
+    return start({ kind: 'wtview', root, excludes: String(opt('code_store_excludes', '')) });
   } catch (e) { return { started: false, reason: `failed:${String(e?.message || e).slice(0, 80)}` }; }
 }
 
@@ -153,7 +153,7 @@ export function kickNewView(ro, cwd, { paused = true, now = Date.now() } = {}) {
  * Returns { view, partial, changed, why, borrowed }. Never throws. borrowed: cwd is a checkout (a new worktree) with no view of its own yet;
  * `view` is then the main checkout's copy, its own view is asked for in the background (kickNewView), and nothing is freshened here.
  */
-export async function freshen(cwd, { force = false, cap = INLINE_CAP } = {}) {
+export async function freshen(cwd, { force = false, cap = INLINE_CAP, start } = {}) {
   const res = { view: null, partial: false, changed: 0, why: '', borrowed: false };
   let ro;
   try {
@@ -164,7 +164,7 @@ export async function freshen(cwd, { force = false, cap = INLINE_CAP } = {}) {
     if (own && !(view && normPath(own) === normPath(view.path))) {
       const need = viewNeed(ro, own);
       if (need.state === 'needs-view' || (view && need.state !== 'has-view')) {
-        kickNewView(ro, own);
+        kickNewView(ro, own, start ? { start } : {});
         res.view = view; res.borrowed = true; res.why = 'no view of its own yet';
         return res;
       }
