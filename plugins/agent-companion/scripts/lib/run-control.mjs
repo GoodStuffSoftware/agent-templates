@@ -18,6 +18,8 @@ export const CANCEL_EXIT = 79; // same value as resource-queue.mjs; kept here so
 export const CHECK_MS = 2000; // one timer for both request files
 export const PASS_BURST = 3; // passes in a row, with no wait, while the last one still found targets
 export const MAX_END_ARG_CHARS = 30_000; // the Windows command line limit is 32767; win-proc uses the same figure
+const RENAME_RETRIES = 3;
+const pauseSync = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* no wait */ } };
 export const MEMBERS_MAX_AGE_MS = 60_000; // last known members older than this are not used without the helper
 
 export const cancelFile = (dir, id) => join(dir, `lease-${id}.cancel`);
@@ -194,8 +196,13 @@ export function createRunControl({
     if (text === lastCtl) return; // nothing changed: no write, no new time
     try {
       writeFileSync(`${files.ctl}.tmp`, JSON.stringify(body));
-      renameSync(`${files.ctl}.tmp`, files.ctl);
-      lastCtl = text;
+      for (let attempt = 0; ; attempt += 1) { // Windows: a reader may hold the target for a moment (the ledger's writer retries the same way)
+        try { renameSync(`${files.ctl}.tmp`, files.ctl); break; } catch (e) {
+          if (attempt >= RENAME_RETRIES) throw e;
+          pauseSync(10 + attempt * 10);
+        }
+      }
+      lastCtl = text; // only a write that took counts: a failed one is made good at the next check
     } catch (e) { log(`run-control: could not write ${files.ctl}: ${e?.code ?? e?.message ?? e}`); try { rmSync(`${files.ctl}.tmp`, { force: true }); } catch { /* gone */ } }
   }
 
@@ -336,6 +343,7 @@ export function createRunControl({
     timer = null;
     if (stopped) return;
     try {
+      writeCtl(); // a no-op while nothing changed; after a failed write it makes good what the page missed
       if (cancelled) { await runPasses(); return; }
       const v = pendingCancel();
       if (v) {

@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './isolate.mjs';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -491,4 +491,22 @@ test('a refused cancel removes its request file, so the next click is a new requ
     await g.fire();
     assert.equal(ctl(g.dir, 'a1').req, T0 + 2000, 'answered again');
   } finally { g.done(); }
+});
+
+// ---------------------------------------------------------------- finding 3: .ctl catches up after a failed write
+
+test('a failed .ctl write is made good at the next check; a limited job shows its slow state', async () => {
+  const h = harness();
+  try {
+    mkdirSync(ctlFile(h.dir, 'a1')); // the target cannot be replaced: every write fails
+    h.rc.start();
+    writeFileSync(slowFile(h.dir, 'a1'), '{}');
+    await h.fire(); // the cap is applied, its answer cannot be written
+    assert.deepEqual(h.slowCalls, [true]);
+    rmSync(ctlFile(h.dir, 'a1'), { recursive: true, force: true }); // the reader lets go
+    await h.fire(); // nothing changed in the control itself: the next check still writes what was missed
+    const c = ctl(h.dir, 'a1');
+    assert.equal(c.slow, true, 'the page can offer normal speed');
+    assert.deepEqual(h.slowCalls, [true], 'the cap was not applied twice');
+  } finally { h.done(); }
 });
