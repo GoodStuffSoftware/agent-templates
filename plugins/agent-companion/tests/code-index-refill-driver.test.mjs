@@ -122,7 +122,7 @@ test('refill start check: kickRefill starts one driver (marker names it), a seco
 
 test('refill pause: the batch (work + pause) lasts REFILL_REST_FACTOR times the lock hold, never less than the plain gap', () => {
   assert.equal(REFILL_REST_FACTOR, 4);
-  // held 1000 ms, 300 ms already spent parsing: rest 3700 ms, so 300 + 1000 + 3700 = 5000?? no: active = parse + wait + write
+  // active = parse + wait + write of the batch; the pause makes active + pause = 4 x the hold
   assert.equal(refillPause(1000, 1300), 2700, 'active 1300 (parse 300 + hold 1000): pause 2700 so the batch is 4000 = 4 x 1000');
   assert.equal(refillPause(1000, 5000), VIEWS_GAP_MS, 'a long parse already rested the lock: the plain gap only');
   assert.equal(refillPause(0, 0), VIEWS_GAP_MS);
