@@ -58,7 +58,8 @@ test('a reading is drawn at once when nothing holds the list', () => {
 });
 
 test('a drag or a press always holds the reading', () => {
-  assert.equal(readingWaits({ ...idle, drag: true, since: 0 }), true);
+  assert.equal(readingWaits({ ...idle, drag: true, since: 95000 }), true);
+  assert.equal(readingWaits({ ...idle, drag: true, since: null }), true);
   assert.equal(readingWaits({ ...idle, pressed: true, since: 0 }), true);
 });
 
@@ -77,6 +78,11 @@ test('a mouse hold ends once the mouse has rested 10 s, however long ago the fir
   assert.equal(readingWaits({ ...idle, hover: true, since: 10000, lastMove: 95000 }), true);
   assert.equal(readingWaits({ ...idle, hover: true, since: 10000, lastMove: 90001 }), true);
   assert.equal(readingWaits({ ...idle, hover: true, since: 99000, lastMove: 90000 }), false);
+});
+
+test('a drag whose end never came lets a reading in after a minute', () => {
+  assert.equal(readingWaits({ ...idle, drag: true, since: 100000 - 59000 }), true);
+  assert.equal(readingWaits({ ...idle, drag: true, since: 100000 - 61000 }), false);
 });
 
 test('the longest wait can be given', () => {
@@ -195,16 +201,19 @@ test('the page draws a reading with running, waiting and paused jobs, and the sa
 
 // ---- cancel and stop new jobs, against the same stand-in document ----
 
-function boot(first, answers = {}, outside = null) {
+function boot(first, answers = {}, outside = null, opts = {}) {
+  const clock = opts.clock || null; // { now }: the page's Date.now follows it
+  const FakeDate = clock ? class extends Date { static now() { return clock.now; } } : Date;
   const doc = makeDom();
   const win = { scrolls: [], scrollBy(x, y) { win.scrolls.push(y); } };
   const timers = [];
   const posts = [];
-  const state = { view: first, outside };
-  const fetch = async (path, opts) => {
-    if (path === '/api/here') return new Promise(() => {});
+  const state = { view: first, outside, here: opts.here || null };
+  const fetch = async (path, opts2) => {
+    if (path === '/api/here') return state.here ? state.here() : new Promise(() => {});
+    if (state.down && path !== '/api/action') throw new Error('network');
     if (path === '/api/action') {
-      const body = JSON.parse(opts.body);
+      const body = JSON.parse(opts2.body);
       posts.push(body);
       if (answers[body.action] === 'throw') throw new Error('no answer');
       if (answers[body.action] === 'unreadable') return { status: 502, ok: false, json: async () => { throw new Error('not json'); }, text: async () => '' };
@@ -212,11 +221,12 @@ function boot(first, answers = {}, outside = null) {
       return { status: out.ok ? 200 : 409, ok: Boolean(out.ok), json: async () => out, text: async () => '' };
     }
     if (path === '/api/outside') state.outsideFetches = (state.outsideFetches || 0) + 1;
+    if (path === '/api/queue') state.queueFetches = (state.queueFetches || 0) + 1;
     const body = path === '/api/queue' ? state.view : path === '/api/outside' && state.outside ? state.outside : { ok: false, error: 'not tested' };
     return { status: 200, ok: true, json: async () => body, text: async () => '' };
   };
   const sb = { module: { exports: {} }, document: doc, window: win, location: { hash: '', pathname: '/', search: '' }, history: { replaceState() {} }, sessionStorage: { getItem: () => '', setItem() {} },
-    performance: { now: () => 0 }, fetch, Date, Map, Set, Math, Number, String, Array, Object, JSON, Promise, Boolean, console, clearTimeout() {}, setTimeout: (f) => timers.push(f) };
+    performance: { now: () => 0 }, fetch, Date: FakeDate, Map, Set, Math, Number, String, Array, Object, JSON, Promise, Boolean, console, clearTimeout() {}, setTimeout: (f) => timers.push(f) };
   runInNewContext(readFileSync(file, 'utf8'), sb, { filename: 'app.js' });
   const settle = () => new Promise((r) => setImmediate(r));
   const poll = async () => { timers.filter((f) => f.name === 'pollQueue').at(-1)(); await settle(); await settle(); };
@@ -277,7 +287,7 @@ test('"Keep it" and Escape both close the question and send nothing', async () =
   assert.deepEqual(t.posts, []);
 });
 
-test('"Cancel the job" sends the cancel and the row says "Cancelling" until a reading has no job', async () => {
+test('"Cancel the job" sends the cancel and the row says "Asked to cancel" until a reading has no job', async () => {
   const t = boot(cancelReading(2000), { cancel: { ok: true, message: 'Cancelling.' } });
   await t.settle();
   const row = t.wait.children[0];
@@ -287,10 +297,10 @@ test('"Cancel the job" sends the cancel and the row says "Cancelling" until a re
   assert.equal(t.posts[0].action, 'cancel');
   assert.equal(t.posts[0].id, 'w1');
   assert.equal(row.querySelector('.ctl-ask').hidden, true);
-  assert.equal(row.querySelector('.mark').textContent, 'Cancelling');
+  assert.equal(row.querySelector('.mark').textContent, 'Asked to cancel');
   assert.equal(row.querySelector('.ctl-btns button[data-act="cancel"]'), null, 'no second cancel while it cancels');
   await t.poll();
-  assert.equal(t.wait.children[0].querySelector('.mark').textContent, 'Cancelling');
+  assert.equal(t.wait.children[0].querySelector('.mark').textContent, 'Asked to cancel');
   const gone = cancelReading(6000);
   gone.waiting = gone.waiting.slice(1);
   t.state.view = gone;
@@ -737,7 +747,7 @@ test('the question of a running job opens with focus on "Keep it running", survi
   const row = t.doc.getElementById('running').children[0];
   await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
   assert.equal(row.querySelector('.ctl-ask').hidden, false);
-  assert.equal(row.querySelector('.ask-text').textContent, 'Cancel this job? Everything it started ends now and its work so far is lost.');
+  assert.equal(row.querySelector('.ask-text').textContent, 'Cancel job r1? Everything it started ends now and its work so far is lost.');
   assert.equal(t.doc.activeElement.textContent, 'Keep it running');
   assert.deepEqual(Array.from(row.querySelectorAll('.ask-btns button')).map((b) => b.textContent), ['Cancel the job', 'Keep it running']);
   t.state.view = runReading(4000);
@@ -794,9 +804,9 @@ test('after Cancel the row says Cancelling with no buttons; the answer stays in 
   await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
   await t.click(Array.from(row.querySelectorAll('.ctl-ask button')).find((b) => b.textContent === 'Cancel the job'));
   assert.equal(t.posts[0].action, 'cancel-run');
-  assert.equal(row.querySelector('summary .mark').textContent, 'Cancelling');
+  assert.equal(row.querySelector('summary .mark').textContent, 'Asked to cancel', 'asked, not yet confirmed by a reading');
   assert.equal(row.querySelectorAll('.ctl-btns button').length, 0);
-  assert.equal(row.querySelector('.ctl-msg').textContent, 'The job is being cancelled.');
+  assert.match(row.querySelector('.ctl-msg').textContent, /^Asked to cancel\./);
   t.state.view = runReading(4000, runCtl({ cancelling: true, label: 'Cancelling', can: { cancel: false, slow: false, normal: false } }));
   await t.poll();
   assert.equal(run.children[0].querySelector('summary .mark').textContent, 'Cancelling');
@@ -844,7 +854,7 @@ test('a cancelled running job that left something alone says so in its result li
   const row = run.children[0];
   await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
   await t.click(Array.from(row.querySelectorAll('.ctl-ask button')).find((b) => b.textContent === 'Cancel the job'));
-  assert.equal(row.querySelector('.ctl-msg').textContent, 'Cancelling. Everything it started is being ended now.', 'while it runs out the line is the answer');
+  assert.match(row.querySelector('.ctl-msg').textContent, /^Asked to cancel\./, 'while it runs out the line says only that it was asked');
   t.state.view = runReading(4000, runCtl({ cancelling: true, label: 'Cancelling', can: { cancel: false, slow: false, normal: false }, notes: ['Gradle keeps running; other jobs may use it.', 'Still running: node.'] }));
   await t.poll();
   const gone = runReading(6000);
@@ -860,7 +870,93 @@ test('a cancelled waiting job names itself in the line', async () => {
   const row = t.wait.children[0];
   await t.click(row.querySelector('.ctl-btns button[data-act="cancel"]'));
   await t.click(btnOf(row, 'Cancel the job'));
-  assert.equal(row.querySelector('.ctl-msg').textContent, 'job w1 was cancelled. Its command will not run, and the session that started it is told it was cancelled.');
+  assert.match(row.querySelector('.ctl-msg').textContent, /^Asked to cancel\./, 'not "was cancelled" before a reading has no ticket');
+});
+
+test('a cancel that was refused by the job: the reason shows and Cancel is offered again; a new click is a new request', async () => {
+  const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  const run = t.doc.getElementById('running');
+  const row = run.children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
+  await t.click(btnOf(row, 'Cancel the job'));
+  assert.equal(row.querySelector('summary .mark').textContent, 'Asked to cancel');
+  const refused = (at) => runReading(at, runCtl({ notes: ['Its processes could not be read. Nothing was ended.'] }));
+  for (const at of [4000, 5000]) { t.state.view = refused(at); await t.poll(); }
+  assert.equal(run.children[0].querySelector('summary .mark').textContent, 'Asked to cancel', 'a short grace: the wrapper may not have answered yet');
+  t.state.view = refused(7000);
+  await t.poll();
+  const r = run.children[0];
+  assert.equal(r.querySelector('summary .mark').textContent, '', 'no mark once the readings say it is not being cancelled');
+  assert.ok(r.querySelector('.ctl-btns button[data-act="cancel-run"]'), 'Cancel is offered again');
+  assert.equal(r.querySelector('.ctl-note').textContent, 'Its processes could not be read. Nothing was ended.');
+  assert.match(r.querySelector('.ctl-msg').textContent, /not cancelled/i);
+  await t.click(r.querySelector('.ctl-btns button[data-act="cancel-run"]'));
+  await t.click(btnOf(r, 'Cancel the job'));
+  assert.equal(t.posts.length, 2, 'the second click is a new request');
+});
+
+test('a reading that showed the job cancelling and then not drops the mark at once', async () => {
+  const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  const run = t.doc.getElementById('running');
+  const row = run.children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
+  await t.click(btnOf(row, 'Cancel the job'));
+  t.state.view = runReading(4000, runCtl({ cancelling: true, label: 'Cancelling', can: { cancel: false, slow: false, normal: false } }));
+  await t.poll();
+  assert.equal(run.children[0].querySelector('summary .mark').textContent, 'Cancelling', 'a reading confirmed it');
+  t.state.view = runReading(5000);
+  await t.poll();
+  assert.equal(run.children[0].querySelector('summary .mark').textContent, '');
+  assert.ok(run.children[0].querySelector('.ctl-btns button[data-act="cancel-run"]'));
+});
+
+test('a job that ended by itself after the ask is reported as finished, not as cancelled', async () => {
+  const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  const run = t.doc.getElementById('running');
+  const row = run.children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
+  await t.click(btnOf(row, 'Cancel the job'));
+  const gone = runReading(4000);
+  gone.running = gone.running.slice(1);
+  t.state.view = gone;
+  await t.poll();
+  const text = run.children[0].querySelector('.end-msg').textContent;
+  assert.match(text, /^job r1 finished\./);
+  assert.doesNotMatch(text, /was cancelled|Everything it started has ended/);
+});
+
+test('a waiting job whose ticket is still there after several readings is offered Cancel again', async () => {
+  const t = boot(cancelReading(2000), { cancel: { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  const row = t.wait.children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel"]'));
+  await t.click(btnOf(row, 'Cancel the job'));
+  for (const at of [3000, 4000, 5000]) { t.state.view = cancelReading(at); await t.poll(); }
+  const r = t.wait.children[0];
+  assert.equal(r.querySelector('.mark').textContent, '');
+  assert.ok(r.querySelector('.ctl-btns button[data-act="cancel"]'), 'Cancel is offered again');
+  assert.match(r.querySelector('.ctl-msg').textContent, /still waiting/);
+});
+
+test('a waiting job that started meanwhile: the running row says it is running now and can be cancelled there', async () => {
+  const t = boot(cancelReading(2000), { cancel: { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  const row = t.wait.children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel"]'));
+  await t.click(btnOf(row, 'Cancel the job'));
+  const started = cancelReading(4000);
+  started.waiting = started.waiting.slice(1);
+  started.running = [...started.running, job('w1', { control: runCtl() })];
+  t.state.view = started;
+  await t.poll();
+  const r = Array.from(t.doc.getElementById('running').children).find((li) => li.dataset.key === 'w1');
+  assert.ok(r, 'the job is in the running list');
+  assert.match(r.querySelector('.ctl-msg').textContent, /running now.*cancelled here/);
+  assert.equal(r.querySelector('summary .mark').textContent, '');
+  assert.ok(r.querySelector('.ctl-btns button[data-act="cancel-run"]'));
 });
 
 test('a job with only named slots shows the names and no "no slots"; "no slots" stays where there is neither', async () => {
@@ -1011,4 +1107,211 @@ test('Slow down and Normal speed: the line goes once the row shows the new state
   t.state.view = runReading(6000);
   await t.poll();
   assert.equal(row.querySelector('.ctl-msg').hidden, true);
+});
+
+test('one general rule hides every element with the hidden attribute, over any display set by the style sheet', () => {
+  const css = readFileSync(join(dirname(file), 'app.css'), 'utf8');
+  assert.match(css, /^\[hidden\] \{ display: none !important; \}/m, 'author display rules (flex, grid, block) would otherwise beat hidden');
+});
+
+// ---- S2: a failed reading keeps the last known controls but sends nothing ----
+
+test('a failed reading keeps the rows and their buttons, switches them off with the reason, and a click sends nothing', async () => {
+  const t = boot(runReading(2000));
+  await t.settle();
+  const run = t.doc.getElementById('running');
+  const row = run.children[0];
+  const before = Array.from(row.querySelectorAll('.ctl-btns button')).map((b) => b.textContent);
+  assert.ok(before.length > 0);
+  t.state.view = { ok: false, error: 'The queue could not be read.', at: null };
+  await t.poll();
+  assert.equal(t.doc.body.dataset.state, 'failed');
+  assert.match(t.doc.getElementById('ctl-line').textContent, /last reading failed.*switched off/i, 'the reason, not "View only."');
+  assert.doesNotMatch(t.doc.getElementById('ctl-line').textContent, /View only/);
+  assert.deepEqual(Array.from(row.querySelectorAll('.ctl-btns button')).map((b) => b.textContent), before, 'the last known controls stay');
+  for (const b of row.querySelectorAll('.ctl-btns button')) assert.equal(b.getAttribute('aria-disabled'), 'true', `${b.textContent} looks switched off`);
+  await t.click(row.querySelector('.ctl-btns button[data-act="slow-run"]'));
+  assert.deepEqual(t.posts, [], 'nothing is sent while the reading is failed');
+  assert.match(row.querySelector('.ctl-msg').textContent, /switched off/i);
+  t.state.view = runReading(6000);
+  await t.poll();
+  for (const b of run.children[0].querySelectorAll('.ctl-btns button')) assert.equal(b.getAttribute('aria-disabled'), null);
+  assert.match(t.doc.getElementById('ctl-line').textContent, /^Controls are on/);
+  await t.click(run.children[0].querySelector('.ctl-btns button[data-act="slow-run"]'));
+  assert.equal(t.posts.length, 1, 'a good reading is back: the click is sent');
+});
+
+test('Stop new jobs sends nothing while the reading is failed', async () => {
+  const t = boot(cancelReading(2000));
+  await t.settle();
+  t.state.view = { ok: false, error: 'x', at: null };
+  await t.poll();
+  await t.click(t.doc.getElementById('stop-btn'));
+  assert.deepEqual(t.posts, []);
+});
+
+// ---- S3: no "nothing was changed" after an answer that never came ----
+
+for (const how of ['throw', 'unreadable']) {
+  test(`an action whose answer is ${how === 'throw' ? 'missing' : 'unreadable'} does not claim nothing was changed, and the list is read again`, async () => {
+    const t = boot(runReading(2000), { 'cancel-run': how });
+    await t.settle();
+    const row = t.doc.getElementById('running').children[0];
+    await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
+    const before = t.state.queueFetches;
+    await t.click(btnOf(row, 'Cancel the job'));
+    const said = t.doc.getElementById('running').children[0].querySelector('.fail').textContent;
+    assert.match(said, /not known whether it was done/);
+    assert.match(said, /Look at the list in a few seconds/);
+    assert.doesNotMatch(said, /Nothing was changed|nothing was changed/);
+    assert.ok(t.state.queueFetches > before, 'a new reading was asked for');
+    assert.ok(t.doc.getElementById('running').children[0].querySelector('.ctl-btns button[data-act="cancel-run"]'), 'Cancel can be tried again');
+  });
+}
+
+test('Stop new jobs with no answer says it is not known, not that nothing changed', async () => {
+  const t = boot(cancelReading(2000), { stop: 'throw' });
+  await t.settle();
+  await t.click(t.doc.getElementById('stop-btn'));
+  assert.equal(t.posts.length, 1);
+  const text = t.doc.getElementById('strip-text').textContent;
+  assert.match(text, /not known whether it was done/);
+  assert.doesNotMatch(text, /nothing was changed/i);
+});
+
+// ---- S4: a held reading is filtered for ended programs once, when it is drawn ----
+
+test('a held reading that still has an ended process is filtered when drawn, and a later cached reading does not bring it back', async () => {
+  const stale = (at) => outsideView([group('app:a', [proc(1, { cores: 0.3, memMb: 100 }), proc(2, { cores: 0.3, memMb: 100 })], { cores: 0.6, memMb: 200 })], at);
+  const t = boot(reading(2000), { end: endOk(1) }, stale(1));
+  await t.settle();
+  const list = t.doc.getElementById('groups');
+  const li = list.children[0];
+  await t.click(li.querySelector('summary'));
+  const one = Array.from(li.querySelectorAll('.p-end')).find((c) => c._pid === 1);
+  await t.click(one.querySelector('.end-btns button'));
+  await t.click(one.querySelector('button[data-ask="yes"]'));
+  await t.pollOut();
+  const pids = () => Array.from(list.children[0].querySelectorAll('.procs > li')).map((r) => r.querySelector('.ppid').textContent);
+  assert.deepEqual(pids(), ['process 2']);
+  const btn = endBtn(list.children[0], '.g-end');
+  for (const f of list.listeners.mouseover) f({ target: btn });
+  t.state.outside = stale(2);
+  await t.pollOut(); // held under the mouse
+  for (const f of list.listeners.mouseout) f({ target: btn, relatedTarget: null }); // drawn now
+  assert.deepEqual(pids(), ['process 2'], 'the held reading is drawn without the ended process');
+  t.state.outside = stale(3);
+  await t.pollOut(); // a cached reading that still has it, inside the 10 s rule
+  assert.deepEqual(pids(), ['process 2'], 'the ended process does not come back early');
+});
+
+// ---- S6: the running list is held under the mouse like the waiting list ----
+
+test('the mouse on a running job\'s buttons holds the running list still until it leaves', async () => {
+  const t = boot(runReading(2000));
+  await t.settle();
+  const run = t.doc.getElementById('running');
+  const first = run.children[0];
+  const btn = first.querySelector('.ctl-btns button');
+  for (const f of run.listeners.mouseover) f({ target: btn });
+  const swapped = runReading(4000);
+  swapped.running = swapped.running.slice().reverse();
+  t.state.view = swapped;
+  await t.poll();
+  assert.equal(run.children[0], first, 'held while the mouse rests on the buttons');
+  assert.equal(run.children[0].dataset.key, 'r1');
+  for (const f of run.listeners.mouseout) f({ target: btn, relatedTarget: null });
+  assert.equal(run.children[0].dataset.key, 'r2', 'drawn when the mouse leaves');
+});
+
+test('the question of a running job names the job', async () => {
+  const t = boot(runReading(2000));
+  await t.settle();
+  const row = t.doc.getElementById('running').children[1];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
+  assert.match(row.querySelector('.ask-text').textContent, /^Cancel job r2\?/);
+});
+
+// ---- S7: one lost answer never ends the page for good ----
+
+const gonePage = (t) => t.doc.body.dataset.state === 'gone';
+const bannerText = (t) => t.doc.getElementById('banner').textContent;
+
+test('one or two lost answers do not end the page; the next good reading brings it back to normal', async () => {
+  const clock = { now: 100000 };
+  const t = boot(reading(2000), {}, null, { clock });
+  await t.settle();
+  t.state.down = true;
+  for (let i = 0; i < 3; i += 1) { clock.now += 2000; await t.poll(); }
+  assert.equal(gonePage(t), false, 'three lost answers within a few seconds: not closed');
+  t.state.down = false;
+  clock.now += 2000;
+  await t.poll();
+  assert.equal(t.doc.body.dataset.state, 'ok');
+  assert.equal(t.doc.getElementById('banner').hidden, true);
+  assert.equal(t.wait.children.length, 2);
+});
+
+test('a lost answer on the hold request does not end the page while the server answers again', async () => {
+  const t = boot(reading(2000), {}, null, { here: async () => { throw new Error('dropped'); } });
+  await t.settle();
+  assert.equal(gonePage(t), false);
+  const again = t.timers.find((f) => f.name === 'holdHere');
+  assert.ok(again, 'the hold is tried again later');
+  t.state.here = () => new Promise(() => {});
+  await t.poll();
+  assert.equal(t.doc.body.dataset.state, 'ok');
+});
+
+test('"closed" only after several failures in a row over at least 15 s; the page then keeps trying slowly and comes back by itself', async () => {
+  const clock = { now: 100000 };
+  const t = boot(reading(2000), {}, null, { clock });
+  await t.settle();
+  t.state.down = true;
+  for (let i = 0; i < 6; i += 1) { clock.now += 2000; await t.poll(); } // 12 s: many failures, too short
+  assert.equal(gonePage(t), false);
+  clock.now += 6000;
+  await t.poll();
+  assert.equal(gonePage(t), true, 'over 15 s of failures in a row');
+  assert.match(bannerText(t), /has closed/);
+  const retry = t.timers.filter((f) => f.name === 'retryGone').at(-1);
+  assert.ok(retry, 'it keeps trying, slowly');
+  t.state.down = false;
+  retry();
+  await t.settle(); await t.settle();
+  assert.equal(gonePage(t), false, 'the server answers: the page is back');
+  assert.equal(t.doc.getElementById('banner').hidden, true);
+  assert.ok(t.timers.some((f) => f.name === 'pollQueue'), 'polling goes on');
+});
+
+test('a malformed key in the link does not stop the page from starting', async () => {
+  const doc = makeDom();
+  const sb = { module: { exports: {} }, document: doc, window: {}, location: { hash: '#k=%E0%A4%A', pathname: '/', search: '' }, history: { replaceState() {} }, sessionStorage: { getItem: () => '', setItem() {} },
+    performance: { now: () => 0 }, fetch: async () => ({ status: 200, ok: true, json: async () => reading(2000), text: async () => '' }), Date, Map, Set, Math, Number, String, Array, Object, JSON, Promise, Boolean, console, clearTimeout() {}, setTimeout() {}, decodeURIComponent };
+  runInNewContext(readFileSync(file, 'utf8'), sb, { filename: 'app.js' });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(doc.body.dataset.state, 'ok');
+});
+
+// ---- M1 decided differently: Stop new jobs has no question; the way back shows at once ----
+
+test('Stop new jobs asks nothing, shows the way back at once even if the answer has no view, and a double click cannot stop and start again', async () => {
+  const until = new Date(2030, 0, 1, 18, 30).getTime();
+  const t = boot(cancelReading(2000), { stop: () => { t.state.view = cancelReading(3000, { stop: { at: 1000, until, notCovered: 0 } }); return { ok: true, message: 'ok' }; }, unstop: () => { t.state.view = cancelReading(4000); return { ok: true, message: 'ok' }; } });
+  await t.settle();
+  const strip = t.doc.getElementById('strip-btn');
+  assert.equal(strip.hidden, true);
+  const btn = t.doc.getElementById('stop-btn');
+  const first = t.click(btn);
+  const second = t.click(btn); // a double click: the second press comes before the answer
+  await first; await second;
+  assert.equal(t.posts.length, 1, 'only one stop is sent');
+  assert.equal(t.posts[0].action, 'stop');
+  assert.equal(strip.hidden, false, '"Let them start again" shows at once');
+  assert.equal(btn.getAttribute('aria-disabled'), 'true', 'Stop is off while stopped');
+  assert.ok(Array.from(t.doc.getElementById('waiting').querySelectorAll('.ctl-ask')).every((a) => a.hidden), 'no question is open: Stop asks nothing');
+  await t.click(btn);
+  assert.equal(t.posts.length, 1, 'a click on the stopped Stop sends nothing');
+  await t.click(strip);
+  assert.deepEqual(t.posts[1], { action: 'unstop' }, 'the way back works');
 });

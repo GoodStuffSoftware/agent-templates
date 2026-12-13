@@ -9,6 +9,7 @@ const Steady = (() => {
   const FULL_SHOW_AFTER = 3; // readings in a row that say "full" before the line shows
   const FULL_HIDE_AFTER = 3; // readings in a row that say "not full" before it goes
   const HOLD_MAX_MS = 10000; // the keyboard on a button holds the list for at most this long; a mouse over one, until it has rested this long
+  const DRAG_MAX_MS = 60000; // the longest a drag holds the reading, the first one that waited counted
 
   /** One reading in, the new state out: { shown, run }. `run` counts the readings in a row that disagree with `shown`. */
   function stepFull(state, isFull, opts = {}) {
@@ -28,12 +29,13 @@ const Steady = (() => {
    * null when none has); then one is drawn and the count starts again.
    */
   function readingWaits(s, maxMs = HOLD_MAX_MS) {
-    if (s.drag || s.pressed) return true;
+    if (s.pressed) return true;
+    if (s.drag) return s.since === null || s.since === undefined || s.now - s.since < DRAG_MAX_MS; // a dragend that never comes must not freeze the list
     const keyHolds = s.focus && (s.since === null || s.since === undefined || s.now - s.since < maxMs);
     const mouseHolds = s.hover && (s.lastMove === null || s.lastMove === undefined || s.now - s.lastMove < maxMs);
     return Boolean(keyHolds || mouseHolds);
   }
-  return { stepFull, readingWaits, FULL_SHOW_AFTER, FULL_HIDE_AFTER, HOLD_MAX_MS };
+  return { stepFull, readingWaits, FULL_SHOW_AFTER, FULL_HIDE_AFTER, HOLD_MAX_MS, DRAG_MAX_MS };
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = Steady;
 
@@ -43,6 +45,10 @@ if (typeof document !== 'undefined') (() => {
   const PALETTE = 8;
   const MAX_PROCS = 40;
   const ROOM_TEXT = 'There is room: waiting jobs start when their slots are free.';
+  const GONE_AFTER_FAILS = 4; // failures in a row ...
+  const GONE_AFTER_MS = 15000; // ... that began at least this long ago
+  const GONE_RETRY_MS = 15000; // after "closed" the page still looks, this slowly
+  const HOLD_RETRY_MS = 5000;
   const START_COMMAND = 'node ~/.claude/agent-companion/bin/resource-queue.mjs app';
   const KIND_NAMES = { app: 'App', agents: 'Agents', claude: 'Claude', antivirus: 'Antivirus', system: 'System', queue: 'Queue jobs' };
 
@@ -57,9 +63,9 @@ if (typeof document !== 'undefined') (() => {
     ctlLine: $('ctl-line'), runningHead: $('running-h'), waitingHead: $('waiting-h'), outside: $('outside'), outsideLine: $('outside-line'), outsideError: $('outside-error'), endWhy: $('end-why'), groups: $('groups'), outsideCount: $('outside-count'),
   };
 
-  const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
+  const app = { key: '', gone: false, readFailed: false, netFails: 0, failSince: null, holding: false, goneTimer: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
     controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, deferredSince: null, pressed: false, hover: false, lastMove: null, pressTimer: 0, full: { shown: false, run: 0 },
-    ask: null, cancelling: new Set(), stopBusy: false, stopMsg: null, runResult: null, runTimer: 0,
+    ask: null, cancelling: new Map(), stopBusy: false, stopMsg: null, runResult: null, runTimer: 0,
     endAsk: null, endBusy: false, endMsg: null, endNotes: null, endTimer: 0, outDeferred: null, outSince: null, outHover: false, outMove: null, outFresh: false, outAgain: false, lastOut: null, ended: new Map(), listHover: false, outOrder: null };
 
   // ---------- small helpers ----------
@@ -152,7 +158,7 @@ if (typeof document !== 'undefined') (() => {
   function readKey() {
     let key = '';
     const m = /(?:^#|&)k=([^&]+)/.exec(location.hash);
-    if (m) key = decodeURIComponent(m[1]);
+    if (m) { try { key = decodeURIComponent(m[1]); } catch (e) { key = ''; } } // a malformed link: no key, and the page still starts
     try {
       if (key) sessionStorage.setItem('queue-key', key);
       else key = sessionStorage.getItem('queue-key') || '';
@@ -191,10 +197,28 @@ if (typeof document !== 'undefined') (() => {
     setState('gone');
     setText(ui.updated, app.lastGoodAt ? `Closed. Last reading at ${fmtClock(app.lastGoodAt)}.` : 'Closed.');
     showBanner('gone', ['The queue app has closed. Start it again with:'], START_COMMAND);
+    clearTimeout(app.goneTimer);
+    app.goneTimer = setTimeout(retryGone, GONE_RETRY_MS); // it is not final: if the app answers again, the page comes back
+  }
+
+  async function retryGone() {
+    if (!app.gone || app.keyBad) return;
+    let res = null;
+    try { res = await api('/api/queue'); } catch (e) { res = null; }
+    if (res && (res.status === 401 || res.status === 403)) return keyRejected();
+    if (!res) { clearTimeout(app.goneTimer); app.goneTimer = setTimeout(retryGone, GONE_RETRY_MS); return; }
+    app.gone = false; // the app answers: back to normal
+    app.netFails = 0;
+    app.failSince = null;
+    hideBanner();
+    pollQueue();
+    if (ui.outside.open) pollOutside();
+    holdHere();
   }
 
   function keyRejected() {
     app.gone = true;
+    app.keyBad = true;
     clearTimeout(app.queueTimer);
     clearTimeout(app.outsideTimer);
     setState('gone');
@@ -204,6 +228,11 @@ if (typeof document !== 'undefined') (() => {
 
   // The app keeps one request open while this window is there. When it ends, the app has closed.
   async function holdHere() {
+    if (app.holding || app.gone) return;
+    app.holding = true;
+    try { await holdLoop(); } finally { app.holding = false; }
+  }
+  async function holdLoop() {
     let quick = 0;
     while (!app.gone) {
       const t0 = performance.now();
@@ -213,9 +242,12 @@ if (typeof document !== 'undefined') (() => {
         if (!res.ok) return;
         await res.text();
       } catch (e) {
-        markGone();
+        netFailed(); // one dropped connection is not the end; it is counted with the failed readings
+        if (!app.gone) setTimeout(holdHere, HOLD_RETRY_MS);
         return;
       }
+      app.netFails = 0;
+      app.failSince = null;
       quick = performance.now() - t0 < 1000 ? quick + 1 : 0;
       if (quick >= 3) return;
     }
@@ -242,13 +274,17 @@ if (typeof document !== 'undefined') (() => {
     clearTimeout(app.queueTimer);
     try {
       let res;
-      try { res = await api('/api/queue'); } catch (e) { return netFailed(); }
+      try { res = await api('/api/queue'); } catch (e) { app.readFailed = true; switchButtons(true); setText(ui.ctlLine, READ_OFF); return netFailed(); }
       app.netFails = 0;
+      app.failSince = null;
       if (res.status === 401 || res.status === 403) return keyRejected();
       let view = null;
       try { view = await res.json(); } catch (e) { view = null; }
       if (!view || typeof view !== 'object') view = { ok: false, error: `The queue app answered with an unreadable reply (status ${res.status}).`, at: null };
       else if (!res.ok && view.ok !== false) view = { ok: false, error: `The queue app answered with status ${res.status}.`, at: view.at ?? null };
+      const wasFailed = app.readFailed;
+      app.readFailed = view.ok === false; // set before the hold gate: a click is judged by the newest reading, drawn or not
+      if (wasFailed && !app.readFailed) switchButtons(false);
       renderQueue(view);
     } finally {
       app.queueBusy = false;
@@ -267,6 +303,7 @@ if (typeof document !== 'undefined') (() => {
       let res;
       try { res = await api('/api/outside'); } catch (e) { return netFailed(); }
       app.netFails = 0;
+      app.failSince = null;
       if (res.status === 401 || res.status === 403) return keyRejected();
       let view = null;
       try { view = await res.json(); } catch (e) { view = null; }
@@ -278,9 +315,11 @@ if (typeof document !== 'undefined') (() => {
     }
   }
 
+  // The app counts as closed only after several failures in a row over a while, never after one or two.
   function netFailed() {
     app.netFails += 1;
-    if (app.netFails >= 2) markGone();
+    if (app.failSince === null) app.failSince = Date.now();
+    if (app.netFails >= GONE_AFTER_FAILS && Date.now() - app.failSince >= GONE_AFTER_MS) markGone();
     else setText(ui.updated, 'Could not reach the queue app. Trying again...');
   }
 
@@ -459,7 +498,7 @@ if (typeof document !== 'undefined') (() => {
       const left = num(job.pausedUntil) !== null ? fmtSpan(job.pausedUntil - now) : null;
       parts.push(left === null ? 'paused by you' : `paused by you for ${left}`);
     }
-    if (app.cancelling.has(job.id)) return 'Cancelling';
+    if (app.cancelling.has(job.id)) return 'Asked to cancel';
     return parts.join(', ');
   }
 
@@ -524,11 +563,16 @@ if (typeof document !== 'undefined') (() => {
   // ---------- controls of a running job: Slow down / Normal speed, and Cancel with its question ----------
 
   const SLOW_HINT = 'It keeps running with very little processor time and keeps its place in the queue.'; // only when the job's wrapper did not say how many cores
-  const RUN_ASK = 'Cancel this job? Everything it started ends now and its work so far is lost.';
+  const READ_OFF = 'The last reading failed, so the buttons are switched off until a good reading is back.';
+  const LOOK = 'Look at the list in a few seconds.';
+  const ASKED = 'Asked to cancel. This line changes when a reading confirms it.';
+  const CANCEL_READS = 3; // readings (about 6 s) with the job still there and not cancelling before the page stops saying it was asked
+  const runAsk = (job) => `Cancel ${job.label || job.id}? Everything it started ends now and its work so far is lost.`;
 
   function runMark(job) {
     const c = job.control && typeof job.control === 'object' ? job.control : {};
-    if (app.cancelling.has(job.id) || c.cancelling) return 'Cancelling';
+    if (c.cancelling) return 'Cancelling'; // a reading said so
+    if (app.cancelling.has(job.id)) return 'Asked to cancel'; // only asked: no reading has confirmed it yet
     return typeof c.label === 'string' ? c.label : '';
   }
 
@@ -578,7 +622,7 @@ if (typeof document !== 'undefined') (() => {
       btns.replaceChildren(...items);
       if (had) { const again = btns.querySelector('[data-act="' + had + '"]'); (again || btns.querySelector('button') || li.querySelector('summary')).focus({ preventScroll: true }); }
     }
-    swapAsk(btns, askBox, asking, RUN_ASK);
+    swapAsk(btns, askBox, asking, runAsk(job));
     if (hadAsk && !asking) (btns.querySelector('button') || li.querySelector('summary')).focus({ preventScroll: true });
     // What it cannot do says why, once; what is going on with it (left alone, still running) comes with it.
     const says = [];
@@ -605,6 +649,19 @@ if (typeof document !== 'undefined') (() => {
   // The row's controls, whichever kind of row it is.
   function paintControls(li, job, now) {
     if (li._kind === 'running') updateRunControls(li, job, now); else updateControls(li, job, now);
+  }
+
+  // The buttons of the rows look switched off while the reading is failed (and are put back at the first good one).
+  function switchButtons(off) {
+    for (const list of [ui.running, ui.waiting]) {
+      for (const sel of ['.ctl-btns button', '.ctl-ask button']) {
+        for (const b of list.querySelectorAll(sel)) {
+          const li = b.closest ? b.closest('li') : null;
+          if (off) b.setAttribute('aria-disabled', 'true');
+          else if (!li || li.dataset.busy !== '1') b.removeAttribute('aria-disabled');
+        }
+      }
+    }
   }
 
   function openAsk(li) {
@@ -646,6 +703,12 @@ if (typeof document !== 'undefined') (() => {
 
   async function doAction(li, job, name, extra = {}) {
     if (!job || li.dataset.busy === '1' || app.gone) return;
+    if (app.readFailed) { // nothing is sent on an old reading
+      app.ask = null;
+      app.msgs.set(job.id, { ok: false, text: READ_OFF, at: Date.now(), act: name });
+      paintControls(li, job, app.lastGoodAt || Date.now());
+      return;
+    }
     li.dataset.busy = '1';
     app.msgs.delete(job.id);
     for (const b of li.querySelectorAll('.ctl-btns button')) setBusy(b, true);
@@ -654,33 +717,35 @@ if (typeof document !== 'undefined') (() => {
     try {
       const res = await post('/api/action', { action: name, id: job.id, queuedAt: job.queuedAt, startedAt: job.startedAt, label: job.label, ...extra });
       try { out = await res.json(); } catch (e) { out = null; }
-      if (!out || typeof out !== 'object') out = { ok: false, message: `The queue app gave an unreadable answer (status ${res.status}). Nothing was changed.` };
+      if (!out || typeof out !== 'object') out = { ok: false, message: `The queue app gave an unreadable answer (status ${res.status}), so it is not known whether it was done. ${LOOK}`, unknown: true };
     } catch (e) {
-      out = { ok: false, message: 'The queue app did not answer, so nothing was changed.' };
+      out = { ok: false, message: `The queue app did not answer, so it is not known whether it was done. ${LOOK}`, unknown: true };
     }
     delete li.dataset.busy;
     // Whatever the answer carried (a view or not), the row's buttons are usable again now; a reading that follows may change them.
     for (const b of li.querySelectorAll('button')) setBusy(b, false);
     if (name === 'cancel' || name === 'cancel-run') {
       app.ask = null;
-      if (out.ok === true) app.cancelling.add(job.id); // "Cancelling" stays until a reading no longer has the job
+      if (out.ok === true) app.cancelling.set(job.id, { kind: name === 'cancel-run' ? 'running' : 'waiting', reads: 0, lastAt: app.lastGood ? app.lastGood.at : null, saw: false }); // "Asked to cancel" stays until a reading says more
       if (out.ok === true && name === 'cancel-run') {
         const at = app.lastGood && Array.isArray(app.lastGood.running) ? app.lastGood.running.findIndex((j) => j.id === job.id) : -1;
         clearTimeout(app.runTimer);
-        app.runResult = { id: job.id, label: job.label || job.id, spared: [], plain: false, text: out.message || 'Done.', ok: true, at: Math.max(0, at), goneAt: null };
+        app.runResult = { id: job.id, label: job.label || job.id, spared: [], plain: false, saw: false, text: ASKED, ok: true, at: Math.max(0, at), goneAt: null };
       }
     }
     let said = out.message || (out.ok ? 'Done.' : 'It could not be done.');
-    // A waiting job that was cancelled is gone as the answer comes: its name leads the line.
-    if (out.ok === true && name === 'cancel' && /^Cancelling\./.test(said)) said = `${job.label || job.id} was cancelled.${said.slice('Cancelling.'.length)}`;
+    // "Done" for a cancel means the queue was asked; only a reading can say more.
+    if (out.ok === true && (name === 'cancel' || name === 'cancel-run')) said = ASKED;
     app.msgs.set(job.id, { ok: out.ok === true, text: said, at: Date.now(), act: name });
     const view = out.view && typeof out.view === 'object' && out.view.ok !== false ? out.view : app.lastGood;
-    if (view) { app.deferred = null; renderQueue(view, true); }
+    if (view) { app.deferred = null; renderQueue(view, true, true); }
+    if (out.unknown) pollQueue(); // it may have been done: read again
   }
 
   // Stop new jobs / let them start again: no job, so no row; the answer shows in the strip's place until the next reading.
   async function globalAction(name, extra) {
     if (app.stopBusy || app.gone || !app.controls.enabled) return;
+    if (app.readFailed) { app.stopMsg = { text: READ_OFF, at: Date.now() }; if (app.lastGood) renderQueue(app.lastGood, true); return; }
     if (name === 'stop' && app.stopped) return;
     app.stopBusy = true;
     for (const b of [ui.stopBtn, ui.stripBtn]) b.setAttribute('aria-disabled', 'true');
@@ -688,17 +753,20 @@ if (typeof document !== 'undefined') (() => {
     try {
       const res = await post('/api/action', { action: name, ...extra });
       try { out = await res.json(); } catch (e) { out = null; }
-      if (!out || typeof out !== 'object') out = { ok: false, message: `The queue app gave an unreadable answer (status ${res.status}). Nothing was changed.` };
+      if (!out || typeof out !== 'object') out = { ok: false, message: `The queue app gave an unreadable answer (status ${res.status}), so it is not known whether it was done. ${LOOK}`, unknown: true };
     } catch (e) {
-      out = { ok: false, message: 'The queue app did not answer, so nothing was changed.' };
+      out = { ok: false, message: `The queue app did not answer, so it is not known whether it was done. ${LOOK}`, unknown: true };
     }
     app.stopBusy = false;
     ui.stripBtn.removeAttribute('aria-disabled');
     if (!(app.stopped && name === 'stop')) ui.stopBtn.removeAttribute('aria-disabled');
     app.stopMsg = out.ok ? null : { text: out.message || 'It could not be done.', at: Date.now() };
-    const view = out.view && typeof out.view === 'object' && out.view.ok !== false ? out.view : app.lastGood;
+    const own = out.view && typeof out.view === 'object' && out.view.ok !== false ? out.view : null;
+    let view = own || app.lastGood;
+    // Answered with no view: the strip shows the new state at once (the way back, or the stop); the next reading has the real one.
+    if (out.ok && !own && view) view = { ...view, stop: name === 'stop' ? { at: Date.now(), until: Date.now() + (Number(extra && extra.minutes) || 60) * 60000, notCovered: 0 } : null };
     if (view) { app.deferred = null; renderQueue(view, true); }
-    if (out.ok) pollQueue();
+    if (out.ok || out.unknown) pollQueue();
   }
 
   // A click is a press and a release on the same element. A redraw between the two (rows moved, buttons replaced) loses it, so
@@ -890,7 +958,7 @@ if (typeof document !== 'undefined') (() => {
     renderQueue(v);
   }
 
-  function renderQueue(view, force) {
+  function renderQueue(view, force, own) {
     if (!force && readingMustWait()) {
       if (app.deferredSince === null) app.deferredSince = Date.now();
       app.deferred = view;
@@ -899,11 +967,13 @@ if (typeof document !== 'undefined') (() => {
     app.deferredSince = null;
     app.deferred = null;
     const at = num(view.at);
-    app.controls = view.controls && typeof view.controls === 'object' ? view.controls : { enabled: false, why: '' };
-    setText(ui.ctlLine, app.controls.enabled ? 'Controls are on. Open a waiting job to move, pause or cancel it, or drag it by its handle. Open a running job to slow it down or cancel it.' : (app.controls.why || 'View only.'));
-    ui.ctlLine.dataset.mode = app.controls.enabled ? 'on' : 'view';
+    // A failed reading carries no controls: the last known ones stay, and nothing is sent until a good reading is back.
+    if (view.ok !== false) app.controls = view.controls && typeof view.controls === 'object' ? view.controls : { enabled: false, why: '' };
+    setText(ui.ctlLine, app.readFailed || view.ok === false ? READ_OFF : app.controls.enabled ? 'Controls are on. Open a waiting job to move, pause or cancel it, or drag it by its handle. Open a running job to slow it down or cancel it.' : (app.controls.why || 'View only.'));
+    ui.ctlLine.dataset.mode = app.controls.enabled && !app.readFailed && view.ok !== false ? 'on' : 'view';
     if (view.ok === false) {
       setState('failed');
+      switchButtons(true);
       const lines = [view.error || 'The queue could not be read.'];
       lines.push(app.lastGood ? `Showing the last good reading from ${fmtClock(app.lastGoodAt)}. Trying again every 2 seconds.` : 'Trying again every 2 seconds.');
       showBanner('warn', lines);
@@ -920,9 +990,11 @@ if (typeof document !== 'undefined') (() => {
     }
     app.lastGood = view;
     app.lastGoodAt = at === null ? Date.now() : at;
-    setState('ok');
-    hideBanner();
-    setText(ui.updated, `Updated ${fmtClock(app.lastGoodAt)}`);
+    if (!app.readFailed) { // a redraw of the last good reading during a failed one must not hide the failure
+      setState('ok');
+      hideBanner();
+      setText(ui.updated, `Updated ${fmtClock(app.lastGoodAt)}`);
+    }
     const now = at === null ? Date.now() : at;
     const running = Array.isArray(view.running) ? view.running : [];
     const waiting = Array.isArray(view.waiting) ? view.waiting : [];
@@ -931,7 +1003,8 @@ if (typeof document !== 'undefined') (() => {
 
     const waitingIds = new Set(waiting.map((j) => j.id));
     if (app.ask !== null && !waitingIds.has(app.ask) && !ids.has(app.ask)) app.ask = null;
-    for (const id of Array.from(app.cancelling)) if (!waitingIds.has(id) && !ids.has(id)) app.cancelling.delete(id);
+    settleCancels(view, running, waiting, own === true);
+    for (const [id, m] of Array.from(app.msgs)) if (Date.now() - m.at >= MSG_MS) app.msgs.delete(id); // a line past its time is never shown again
     // The answer to a Cancel stays readable: in the job's row, and in a row of its own, where the job was, for 20 s after it has gone.
     const runItems = running.slice();
     const rr = app.runResult;
@@ -942,7 +1015,8 @@ if (typeof document !== 'undefined') (() => {
     }
     if (rr && !ids.has(rr.id)) {
       if (rr.goneAt === null) {
-        rr.text = `${rr.label} was cancelled. ${rr.spared.length ? rr.spared.join(' ') : 'Everything it started has ended.'}`;
+        // "Cancelled" only when a reading showed the job being cancelled; else it ended on its own, or too fast to be seen.
+        rr.text = rr.saw ? `${rr.label} was cancelled. ${rr.spared.length ? rr.spared.join(' ') : 'Everything it started has ended.'}` : `${rr.label} finished. It was asked to cancel, but no reading showed it being cancelled.`;
         rr.plain = true;
         rr.goneAt = Date.now();
         clearTimeout(app.runTimer);
@@ -961,6 +1035,31 @@ if (typeof document !== 'undefined') (() => {
     setText(ui.waitingCount, String(waiting.length));
     renderSummary(view, now);
     document.title = `Resource queue: ${running.length} running, ${waiting.length} waiting`;
+  }
+
+  // What the readings say about the cancels that were asked: confirmed (the job shows "Cancelling"), refused or not taken up
+  // (the job is there and is not being cancelled), or over (the job is gone, or a waiting one now runs).
+  function settleCancels(view, running, waiting, own) {
+    for (const [id, e] of Array.from(app.cancelling)) {
+      if (!own && view.at !== e.lastAt) { e.reads += 1; e.lastAt = view.at; }
+      const r = running.find((j) => j.id === id);
+      const w = waiting.find((j) => j.id === id);
+      const say = (text) => app.msgs.set(id, { ok: false, text, at: Date.now(), act: 'cancel' });
+      if (e.kind === 'waiting' && r) { // it started before the cancel reached it
+        app.cancelling.delete(id);
+        say(`${r.label || id} is running now. It can be cancelled here.`);
+      } else if (e.kind === 'waiting' && w) {
+        if (e.reads >= CANCEL_READS) { app.cancelling.delete(id); say('Its ticket is still waiting. The cancel has not taken effect. You can ask again.'); }
+      } else if (e.kind === 'running' && r) {
+        const c = r.control && typeof r.control === 'object' ? r.control : {};
+        if (c.cancelling === true) { e.saw = true; if (app.runResult && app.runResult.id === id) app.runResult.saw = true; }
+        else if (e.saw || e.reads >= CANCEL_READS) { // it was being cancelled and is not any more, or nothing came of the ask: refused
+          app.cancelling.delete(id);
+          if (app.runResult && app.runResult.id === id) { clearTimeout(app.runTimer); app.runResult = null; }
+          say('It was not cancelled. You can ask again.');
+        }
+      } else app.cancelling.delete(id); // the job is not in the lists any more
+    }
   }
 
   // ---------- rendering: outside the queue ----------
@@ -1371,15 +1470,14 @@ if (typeof document !== 'undefined') (() => {
 
   // A new reading waits while an End question is open or the mouse or keyboard is on an End control (see outsideMustWait).
   function renderOutside(view, force) {
-    view = withoutEnded(view);
-    if (!force && app.haveOutside && outsideMustWait()) {
+    if (!force && app.haveOutside && outsideMustWait()) { // held: kept as it came; the ended programs are taken out once, when it is drawn
       if (app.outSince === null) app.outSince = Date.now();
       app.outDeferred = view;
       return;
     }
     app.outSince = null;
     app.outDeferred = null;
-    drawOutside(view);
+    drawOutside(withoutEnded(view));
   }
 
   function drawOutside(view) {
@@ -1463,14 +1561,17 @@ if (typeof document !== 'undefined') (() => {
     // After the click has been handled (the same task), not before it.
     for (const t of ['pointerup', 'pointercancel']) document.addEventListener(t, () => setTimeout(pressEnd, 0), true);
     // The mouse over an opened job's buttons holds the waiting list still; leaving them (or the window) lets the reading go.
-    ui.waiting.addEventListener('mouseover', (e) => { if (e.target.closest && e.target.closest('.ctl')) { app.hover = true; app.lastMove = Date.now(); } });
-    ui.waiting.addEventListener('mousemove', (e) => { if (app.hover && e.target.closest && e.target.closest('.ctl')) app.lastMove = Date.now(); });
-    ui.waiting.addEventListener('mouseout', (e) => {
-      const to = e.relatedTarget;
-      if (to && to.closest && to.closest('.ctl')) return;
-      if (app.hover) { app.hover = false; flushDeferred(); }
-    });
-    ui.waiting.addEventListener('focusout', () => setTimeout(flushDeferred, 0));
+    // Both lists hold the reading: a row that ends above would shift the list and the click would land in another row.
+    for (const list of [ui.waiting, ui.running]) {
+      list.addEventListener('mouseover', (e) => { if (e.target.closest && e.target.closest('.ctl')) { app.hover = true; app.lastMove = Date.now(); } });
+      list.addEventListener('mousemove', (e) => { if (app.hover && e.target.closest && e.target.closest('.ctl')) app.lastMove = Date.now(); });
+      list.addEventListener('mouseout', (e) => {
+        const to = e.relatedTarget;
+        if (to && to.closest && to.closest('.ctl')) return;
+        if (app.hover) { app.hover = false; flushDeferred(); }
+      });
+      list.addEventListener('focusout', () => setTimeout(flushDeferred, 0));
+    }
     // The same for the outside list: the mouse on an End button holds it until the mouse has rested there.
     ui.groups.addEventListener('mouseover', (e) => { if (e.target.closest && e.target.closest('.end-ctl')) { app.outHover = true; app.outMove = Date.now(); } });
     ui.groups.addEventListener('mousemove', (e) => { if (app.outHover && e.target.closest && e.target.closest('.end-ctl')) app.outMove = Date.now(); });
