@@ -137,7 +137,14 @@ export function startQueueServer({
       if (!view || typeof view !== 'object') return { v: 1, at, ok: false, error: 'The queue view came back empty.' };
       const on = Boolean(actions) && controls.enabled === true;
       try { decorateView(view, status, { enabled: on }); } catch { /* the page then shows no controls */ }
-      view.controls = { enabled: on, why: on ? '' : (controls.why || 'View only.') };
+      // End has its own switch: an agent session turns it off even where the other controls work (a queue of its own). endOnly: the one
+      // program file name End is limited to, when it is. The page leaves the End button out when endEnabled is false.
+      const endOn = on && controls.end?.enabled !== false;
+      view.controls = {
+        enabled: on, why: on ? '' : (controls.why || 'View only.'),
+        endEnabled: endOn, endWhy: endOn ? '' : (on ? (controls.end?.why || 'Ending programs is off.') : (controls.why || 'View only.')),
+        endOnly: endOn ? (controls.end?.only ?? null) : null,
+      };
       return view;
     } catch (e) {
       return { v: 1, at, ok: false, error: `The queue could not be read: ${plainMessage(e, key)}` };

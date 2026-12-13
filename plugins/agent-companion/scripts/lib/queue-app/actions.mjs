@@ -276,9 +276,21 @@ export function decorateView(view, status, { enabled }) {
 export function controlMode(env, defaultDir, dir) {
   const agent = Boolean(env.CLAUDECODE || env.CLAUDE_CODE_SESSION_ID);
   const own = Boolean(env.CI_BUDGET_DIR) && String(dir) !== String(defaultDir);
-  if (!agent) return { enabled: true, why: '' };
-  if (own) return { enabled: true, why: '' };
-  return { enabled: false, why: 'View only: this window was started from inside an agent session, so it cannot change the real queue. Start the app from a normal terminal to get the controls.' };
+  if (!agent) return { enabled: true, why: '', end: { enabled: true, why: '', only: null } };
+  // End reaches real programs whatever queue folder is used, so a queue of its own does not turn it on. The one exception, for
+  // trials: QUEUE_APP_END_ONLY=<program file name> turns it on for processes of exactly that file name and nothing else.
+  const only = endOnlyName(env.QUEUE_APP_END_ONLY);
+  const end = only ? { enabled: true, why: '', only } : { enabled: false, why: END_OFF_SENTENCE, only: null };
+  if (own) return { enabled: true, why: '', end };
+  return { enabled: false, why: 'View only: this window was started from inside an agent session, so it cannot change the real queue. Start the app from a normal terminal to get the controls.', end: { enabled: false, why: END_OFF_SENTENCE, only: null } };
+}
+
+export const END_OFF_SENTENCE = 'Ending programs is off, because this page was started from an agent session. Start it from your own terminal to use it.';
+
+/** A program file name (no folder part), lower case; null when not given or not a plain file name. */
+export function endOnlyName(v) {
+  const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
+  return s && s.length <= 80 && !/[\\/:*?"<>|\r\n\t]/.test(s) ? s : null;
 }
 
 /**
@@ -304,7 +316,7 @@ export function appendLogRow(file, row) {
  * The runner of actions. seams: dir (the ledger folder), readStatus() -> a fresh status, now(), log(row) -> true when written.
  * run(body) -> { ok: true, action, id, message } or { ok: false, code, message }; never throws.
  */
-export function createActions({ dir, readStatus, now = Date.now, log = null, ops = null, ender = null } = {}) {
+export function createActions({ dir, readStatus, now = Date.now, log = null, ops = null, ender = null, endOff = '' } = {}) {
   const writeLog = log ?? ((row) => appendLogRow(join(dir, CONTROL_LOG), row));
   let chain = Promise.resolve();
 
@@ -322,6 +334,7 @@ export function createActions({ dir, readStatus, now = Date.now, log = null, ops
   // End programs outside the queue (end.mjs): a fresh reading, the same one row in the log, then the processes. Nothing is
   // ended when the row cannot be written.
   async function doEnd(b) {
+    if (endOff) return { ok: false, code: 'end-off', message: typeof endOff === 'string' ? endOff : END_OFF_SENTENCE };
     if (!ender) return { ok: false, code: 'not-possible', message: 'Ending programs is not available here.' };
     const prep = await ender.prepare(b);
     if (!prep.ok) return prep;

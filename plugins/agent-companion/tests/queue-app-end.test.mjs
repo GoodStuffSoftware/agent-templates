@@ -410,3 +410,16 @@ test('end action: a log row that cannot be written to an existing file ends noth
   assert.equal(kills, 0);
   rmSync(dir, { recursive: true, force: true });
 });
+
+test('End limited to one program file name: the fresh reading decides, whatever the request says', async () => {
+  const mixed = view([proc(101, 1000, { name: 'zz-waiter.exe' }), proc(102, 2000, { name: 'waiter.exe' }), proc(103, 3000, { name: 'ZZ-WAITER.EXE' })]);
+  const killed = [];
+  const ender = createEnder({ outsideView: async () => mixed, kill: (t) => { killed.push(t.pid); return { ok: true }; }, only: 'zz-waiter.exe' });
+  const out = await ender.execute(await ender.prepare({ items: [{ pid: 101, start: 1000 }, { pid: 102, start: 2000 }, { pid: 103, start: 3000 }], group: 'app:waiter', name: 'zz-waiter.exe' }));
+  assert.deepEqual(killed, [101, 103]);
+  assert.equal(out.ended, 2);
+  assert.deepEqual(out.leftAlone.map((l) => l.pid), [102]);
+  const none = createEnder({ outsideView: async () => mixed, kill: never, only: 'zz-waiter.exe' });
+  const o2 = await none.execute(await none.prepare({ items: [{ pid: 102, start: 2000 }] }));
+  assert.equal(o2.ended, 0);
+});

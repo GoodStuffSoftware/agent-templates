@@ -50,7 +50,7 @@ export function parseItems(body) {
  * Compare the request with a fresh outside view. -> { targets, gone, leftAlone } where targets are the processes to end
  * (oldest start first), gone are items that no longer run, and leftAlone is [{ pid, name, why }].
  */
-export function vet(items, view, group = null) {
+export function vet(items, view, group = null, only = null) {
   const found = new Map(); // pid -> { proc, group }
   let anyHidden = false;
   for (const g of Array.isArray(view?.groups) ? view.groups : []) {
@@ -72,6 +72,7 @@ export function vet(items, view, group = null) {
     if (p.protected || g.kind === 'queue' || g.kind === 'claude' || g.kind === 'antivirus' || g.kind === 'system') {
       leftAlone.push({ pid: it.pid, name, why: (typeof p.why === 'string' && p.why) || 'It is protected.' }); continue;
     }
+    if (only && String(p.name ?? '').trim().toLowerCase() !== only) { leftAlone.push({ pid: it.pid, name, why: 'Ending is limited to one program here, and this is not it.' }); continue; }
     if (typeof group === 'string' && group && g.key !== group) { leftAlone.push({ pid: it.pid, name, why: 'It is no longer part of the group shown.' }); continue; }
     targets.push({ pid: it.pid, start: it.start, name, cores: num(p.cores), memMb: num(p.memMb), group: g.key, groupName: clip(g.name) });
   }
@@ -151,7 +152,7 @@ export function stateIn(view, t) {
   return anyHidden ? 'unknown' : 'gone';
 }
 
-export function createEnder({ outsideView, kill = null, platform = process.platform, endBatch = endProcessesOnce, killAsync = psKillAsync, clock = Date.now } = {}) {
+export function createEnder({ outsideView, kill = null, platform = process.platform, endBatch = endProcessesOnce, killAsync = psKillAsync, clock = Date.now, only = null } = {}) {
   const doKill = kill ?? defaultKill(platform);
   const useBatch = !kill && platform === 'win32';
   // -> { results: one per target in order, reread } or { unknown: true } when the helper failed and the list could not be read again.
@@ -193,7 +194,7 @@ export function createEnder({ outsideView, kill = null, platform = process.platf
       if (parsed.items.length > 1 && view.groups.some((g) => g?.shared === true && (g.key === group || (Array.isArray(g.procs) && g.procs.some((p) => named.has(p?.pid)))))) {
         return { ok: false, code: 'shared-group', message: 'These are separate programs that all run on the same thing. Nothing was ended; end them one by one.' };
       }
-      return { ok: true, group, ...vet(parsed.items, view, group), asked: parsed.items.length };
+      return { ok: true, group, ...vet(parsed.items, view, group, only), asked: parsed.items.length };
     },
     async execute(prep) {
       const ended = []; const failed = []; const gone = [...prep.gone]; const leftAlone = [...prep.leftAlone];
