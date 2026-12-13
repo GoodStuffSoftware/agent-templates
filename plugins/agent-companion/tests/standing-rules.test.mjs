@@ -1460,7 +1460,7 @@ test('B1: sessionStartBudget names the dropped rule for a lead and not for a wor
       assert.deepEqual(lead.dropped, [], 'the lead block still fits at 4200 here');
       writeFileSync(rulesPath(), JSON.stringify([BIG_RULE, { id: 'big-two', scope: 'session-start', then: `C${'y'.repeat(900)}` }]));
       const over = sessionStartBudget('lead');
-      assert.deepEqual(over.dropped, ['big-two']);
+      assert.ok(over.dropped.length > 0 && !over.dropped.includes('big-two') && !over.dropped.includes('big-user-rule'), 'the operator rules keep their place, a built-in rule is dropped');
       assert.ok(over.wanted > over.cap);
       assert.ok(over.rules.find((r) => r.id === 'big-user-rule').chars > 2400);
       assert.deepEqual(sessionStartBudget('subagent').dropped, [], 'a worker has fewer rules, so it fits');
@@ -1482,7 +1482,8 @@ test('B1: rules.mjs add, enable and disable warn about a dropped rule after the 
     assert.equal(add.status, 0, 'the edit is not refused');
     assert.match(add.stdout, /added "fill-two"/);
     assert.match(add.stderr, /WARNING: the session-start block is over its budget/);
-    assert.match(add.stderr, /lead: 1 rule would drop \(fill-two\); the block needs \d+ chars, the cap is 4200/);
+    assert.match(add.stderr, /lead: \d+ rules? would drop \([^)]*\); the block needs \d+ chars, the cap is 4200/);
+    assert.doesNotMatch(add.stderr, /would drop \([^)]*fill-two/, 'the operator rule is kept, a built-in rule drops');
     assert.match(add.stderr, /lead-child: /);
     assert.doesNotMatch(add.stderr, /subagent: /, 'the worker block still fits');
     assert.match(add.stderr, /shorten a rule and keep its long form in a spec or doc file[^\n]*raise the standing_rules_max_chars option/);
@@ -1492,7 +1493,7 @@ test('B1: rules.mjs add, enable and disable warn about a dropped rule after the 
     assert.doesNotMatch(off.stderr, /WARNING/, 'disabling the rule clears the overflow');
     const on = runScript('scripts/rules.mjs', ['enable', 'fill-two'], { env });
     assert.equal(on.status, 0, on.stderr);
-    assert.match(on.stderr, /WARNING[\s\S]*fill-two/);
+    assert.match(on.stderr, /WARNING/);
     const raised = runScript('scripts/rules.mjs', ['enable', 'fill-two'], { env: { ...env, CLAUDE_PLUGIN_OPTION_STANDING_RULES_MAX_CHARS: '6000' } });
     assert.doesNotMatch(raised.stderr, /WARNING/, 'a raised cap fits it');
   } finally { cleanup(); }
@@ -1510,12 +1511,13 @@ test('B1: rules.mjs budget prints both audiences with each rule\'s length, and a
     const before = readRules().rules.length;
     writeFileSync(rulesPath(), JSON.stringify([BIG_RULE, { id: 'big-two', scope: 'session-start', then: `C${'y'.repeat(900)}` }]));
     r = runScript('scripts/rules.mjs', ['budget'], { env });
-    assert.match(r.stdout, /big-two\s+\(DROPPED\)/);
+    assert.match(r.stdout, /\(DROPPED\)/);
+    assert.doesNotMatch(r.stdout, /big-two\s+\(DROPPED\)/);
     assert.match(r.stdout, /OVER by \d+/);
     const j = runScript('scripts/rules.mjs', ['budget', '--json'], { env });
     const parsed = JSON.parse(j.stdout);
     assert.deepEqual(parsed.audiences.map((a) => a.audience), ['lead', 'lead-child', 'subagent']);
-    assert.deepEqual(parsed.audiences[0].dropped, ['big-two']);
+    assert.ok(parsed.audiences[0].dropped.length > 0 && !parsed.audiences[0].dropped.includes('big-two'));
     assert.equal(readRules().rules.length, before + 2, 'budget wrote nothing');
   } finally { cleanup(); }
 });
@@ -1535,7 +1537,8 @@ test('B2: the scout raises standing_rules_overflow when the config drops a rule,
     const hit = run(env);
     assert.equal(hit.length, 1);
     assert.equal(hit[0].dispatch, 'manual-check');
-    assert.match(hit[0].detail, /lead: 1 rule would drop \(big-two\)/);
+    assert.match(hit[0].detail, /lead: \d+ rules? would drop \(/);
+    assert.doesNotMatch(hit[0].detail, /lead: [^;]*would drop \([^)]*big-two/);
     assert.match(hit[0].detail, /the cap is 4200/);
     assert.match(hit[0].detail, /rules\.mjs budget/);
     assert.equal(run({ CLAUDE_PLUGIN_OPTION_STANDING_RULES_MAX_CHARS: '6000' }).length, 0, 'a raised cap clears it');
