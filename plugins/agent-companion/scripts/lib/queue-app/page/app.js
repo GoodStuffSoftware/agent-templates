@@ -57,7 +57,7 @@ if (typeof document !== 'undefined') (() => {
     ctlLine: $('ctl-line'), runningHead: $('running-h'), waitingHead: $('waiting-h'), outside: $('outside'), outsideLine: $('outside-line'), outsideError: $('outside-error'), endWhy: $('end-why'), groups: $('groups'), outsideCount: $('outside-count'),
   };
 
-  const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
+  const app = { key: '', gone: false, readFailed: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
     controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, deferredSince: null, pressed: false, hover: false, lastMove: null, pressTimer: 0, full: { shown: false, run: 0 },
     ask: null, cancelling: new Map(), stopBusy: false, stopMsg: null, runResult: null, runTimer: 0,
     endAsk: null, endBusy: false, endMsg: null, endNotes: null, endTimer: 0, outDeferred: null, outSince: null, outHover: false, outMove: null, outFresh: false, outAgain: false, lastOut: null, ended: new Map(), listHover: false, outOrder: null };
@@ -242,13 +242,16 @@ if (typeof document !== 'undefined') (() => {
     clearTimeout(app.queueTimer);
     try {
       let res;
-      try { res = await api('/api/queue'); } catch (e) { return netFailed(); }
+      try { res = await api('/api/queue'); } catch (e) { app.readFailed = true; return netFailed(); }
       app.netFails = 0;
       if (res.status === 401 || res.status === 403) return keyRejected();
       let view = null;
       try { view = await res.json(); } catch (e) { view = null; }
       if (!view || typeof view !== 'object') view = { ok: false, error: `The queue app answered with an unreadable reply (status ${res.status}).`, at: null };
       else if (!res.ok && view.ok !== false) view = { ok: false, error: `The queue app answered with status ${res.status}.`, at: view.at ?? null };
+      const wasFailed = app.readFailed;
+      app.readFailed = view.ok === false; // set before the hold gate: a click is judged by the newest reading, drawn or not
+      if (wasFailed && !app.readFailed) switchButtons(false);
       renderQueue(view);
     } finally {
       app.queueBusy = false;
@@ -524,6 +527,7 @@ if (typeof document !== 'undefined') (() => {
   // ---------- controls of a running job: Slow down / Normal speed, and Cancel with its question ----------
 
   const SLOW_HINT = 'It keeps running with very little processor time and keeps its place in the queue.'; // only when the job's wrapper did not say how many cores
+  const READ_OFF = 'The last reading failed, so the buttons are switched off until a good reading is back.';
   const ASKED = 'Asked to cancel. This line changes when a reading confirms it.';
   const CANCEL_READS = 3; // readings (about 6 s) with the job still there and not cancelling before the page stops saying it was asked
   const RUN_ASK = 'Cancel this job? Everything it started ends now and its work so far is lost.';
@@ -610,6 +614,19 @@ if (typeof document !== 'undefined') (() => {
     if (li._kind === 'running') updateRunControls(li, job, now); else updateControls(li, job, now);
   }
 
+  // The buttons of the rows look switched off while the reading is failed (and are put back at the first good one).
+  function switchButtons(off) {
+    for (const list of [ui.running, ui.waiting]) {
+      for (const sel of ['.ctl-btns button', '.ctl-ask button']) {
+        for (const b of list.querySelectorAll(sel)) {
+          const li = b.closest ? b.closest('li') : null;
+          if (off) b.setAttribute('aria-disabled', 'true');
+          else if (!li || li.dataset.busy !== '1') b.removeAttribute('aria-disabled');
+        }
+      }
+    }
+  }
+
   function openAsk(li) {
     const job = li._job;
     if (!job || li.dataset.busy === '1') return;
@@ -649,6 +666,12 @@ if (typeof document !== 'undefined') (() => {
 
   async function doAction(li, job, name, extra = {}) {
     if (!job || li.dataset.busy === '1' || app.gone) return;
+    if (app.readFailed) { // nothing is sent on an old reading
+      app.ask = null;
+      app.msgs.set(job.id, { ok: false, text: READ_OFF, at: Date.now(), act: name });
+      paintControls(li, job, app.lastGoodAt || Date.now());
+      return;
+    }
     li.dataset.busy = '1';
     app.msgs.delete(job.id);
     for (const b of li.querySelectorAll('.ctl-btns button')) setBusy(b, true);
@@ -684,6 +707,7 @@ if (typeof document !== 'undefined') (() => {
   // Stop new jobs / let them start again: no job, so no row; the answer shows in the strip's place until the next reading.
   async function globalAction(name, extra) {
     if (app.stopBusy || app.gone || !app.controls.enabled) return;
+    if (app.readFailed) { app.stopMsg = { text: READ_OFF, at: Date.now() }; if (app.lastGood) renderQueue(app.lastGood, true); return; }
     if (name === 'stop' && app.stopped) return;
     app.stopBusy = true;
     for (const b of [ui.stopBtn, ui.stripBtn]) b.setAttribute('aria-disabled', 'true');
@@ -902,11 +926,13 @@ if (typeof document !== 'undefined') (() => {
     app.deferredSince = null;
     app.deferred = null;
     const at = num(view.at);
-    app.controls = view.controls && typeof view.controls === 'object' ? view.controls : { enabled: false, why: '' };
-    setText(ui.ctlLine, app.controls.enabled ? 'Controls are on. Open a waiting job to move, pause or cancel it, or drag it by its handle. Open a running job to slow it down or cancel it.' : (app.controls.why || 'View only.'));
-    ui.ctlLine.dataset.mode = app.controls.enabled ? 'on' : 'view';
+    // A failed reading carries no controls: the last known ones stay, and nothing is sent until a good reading is back.
+    if (view.ok !== false) app.controls = view.controls && typeof view.controls === 'object' ? view.controls : { enabled: false, why: '' };
+    setText(ui.ctlLine, app.readFailed || view.ok === false ? READ_OFF : app.controls.enabled ? 'Controls are on. Open a waiting job to move, pause or cancel it, or drag it by its handle. Open a running job to slow it down or cancel it.' : (app.controls.why || 'View only.'));
+    ui.ctlLine.dataset.mode = app.controls.enabled && !app.readFailed && view.ok !== false ? 'on' : 'view';
     if (view.ok === false) {
       setState('failed');
+      switchButtons(true);
       const lines = [view.error || 'The queue could not be read.'];
       lines.push(app.lastGood ? `Showing the last good reading from ${fmtClock(app.lastGoodAt)}. Trying again every 2 seconds.` : 'Trying again every 2 seconds.');
       showBanner('warn', lines);
@@ -923,9 +949,11 @@ if (typeof document !== 'undefined') (() => {
     }
     app.lastGood = view;
     app.lastGoodAt = at === null ? Date.now() : at;
-    setState('ok');
-    hideBanner();
-    setText(ui.updated, `Updated ${fmtClock(app.lastGoodAt)}`);
+    if (!app.readFailed) { // a redraw of the last good reading during a failed one must not hide the failure
+      setState('ok');
+      hideBanner();
+      setText(ui.updated, `Updated ${fmtClock(app.lastGoodAt)}`);
+    }
     const now = at === null ? Date.now() : at;
     const running = Array.isArray(view.running) ? view.running : [];
     const waiting = Array.isArray(view.waiting) ? view.waiting : [];

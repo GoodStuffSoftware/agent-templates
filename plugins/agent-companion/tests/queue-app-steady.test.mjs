@@ -1103,3 +1103,39 @@ test('one general rule hides every element with the hidden attribute, over any d
   const css = readFileSync(join(dirname(file), 'app.css'), 'utf8');
   assert.match(css, /^\[hidden\] \{ display: none !important; \}/m, 'author display rules (flex, grid, block) would otherwise beat hidden');
 });
+
+// ---- S2: a failed reading keeps the last known controls but sends nothing ----
+
+test('a failed reading keeps the rows and their buttons, switches them off with the reason, and a click sends nothing', async () => {
+  const t = boot(runReading(2000));
+  await t.settle();
+  const run = t.doc.getElementById('running');
+  const row = run.children[0];
+  const before = Array.from(row.querySelectorAll('.ctl-btns button')).map((b) => b.textContent);
+  assert.ok(before.length > 0);
+  t.state.view = { ok: false, error: 'The queue could not be read.', at: null };
+  await t.poll();
+  assert.equal(t.doc.body.dataset.state, 'failed');
+  assert.match(t.doc.getElementById('ctl-line').textContent, /last reading failed.*switched off/i, 'the reason, not "View only."');
+  assert.doesNotMatch(t.doc.getElementById('ctl-line').textContent, /View only/);
+  assert.deepEqual(Array.from(row.querySelectorAll('.ctl-btns button')).map((b) => b.textContent), before, 'the last known controls stay');
+  for (const b of row.querySelectorAll('.ctl-btns button')) assert.equal(b.getAttribute('aria-disabled'), 'true', `${b.textContent} looks switched off`);
+  await t.click(row.querySelector('.ctl-btns button[data-act="slow-run"]'));
+  assert.deepEqual(t.posts, [], 'nothing is sent while the reading is failed');
+  assert.match(row.querySelector('.ctl-msg').textContent, /switched off/i);
+  t.state.view = runReading(6000);
+  await t.poll();
+  for (const b of run.children[0].querySelectorAll('.ctl-btns button')) assert.equal(b.getAttribute('aria-disabled'), null);
+  assert.match(t.doc.getElementById('ctl-line').textContent, /^Controls are on/);
+  await t.click(run.children[0].querySelector('.ctl-btns button[data-act="slow-run"]'));
+  assert.equal(t.posts.length, 1, 'a good reading is back: the click is sent');
+});
+
+test('Stop new jobs sends nothing while the reading is failed', async () => {
+  const t = boot(cancelReading(2000));
+  await t.settle();
+  t.state.view = { ok: false, error: 'x', at: null };
+  await t.poll();
+  await t.click(t.doc.getElementById('stop-btn'));
+  assert.deepEqual(t.posts, []);
+});
