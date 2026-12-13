@@ -17,7 +17,7 @@ import { dirname, join, relative, resolve, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readStdin, opt, passthrough, writeAndExit } from './lib/context.mjs';
 import {
-  gateOn, findRoot, viewKey, loadRepos, loadDb, openIndexRo, closeQuiet, kickCli, debounce, ageMs, appendDirty, logRow, editedPath, isMain, projectListed, isThrowawayCopy, fillUnfinished, needsOwnView,
+  gateOn, findRoot, viewKey, loadRepos, loadDb, openIndexRo, closeQuiet, kickCli, debounce, ageMs, appendDirty, logRow, editedPath, isMain, projectListed, isThrowawayCopy, fillUnfinished, needsOwnView, needsOwnViewIn,
 } from './lib/code-index-hook.mjs';
 
 const SWEEP_EVERY_MS = 6 * 3600 * 1000;
@@ -65,9 +65,16 @@ export async function onSessionStart(p, { now = Date.now() } = {}) {
       const r = await loadRepos();
       const head = r.readHead(root);
       let row = null;
-      if (db) { try { row = db.prepare('SELECT head FROM view WHERE path = ?').get(r.normPath(root)); } catch { /* old schema */ } }
-      // No code.db, or no view for this repo: the first build (catch-up cannot create a view). Else catch up when HEAD moved.
-      if (!row) { if (debounce('build', await viewKey(root), FIRST_BUILD_EVERY_MS, now)) kickCli(['build', '--background', '--root', root], { cwd: root }); }
+      if (db) { try { row = db.prepare("SELECT head FROM view WHERE path = ? AND state = 'live'").get(r.normPath(root)); } catch { /* old schema */ } }
+      // No code.db, or no view for this folder. A checkout of a repository that is already indexed (a new worktree) gets the ONE single-folder
+      // `view` job, at the pause the edit and search paths share; the whole-repository `build` is for a repository that is not indexed yet.
+      // Else catch up when HEAD moved.
+      if (!row) {
+        const key = await viewKey(root);
+        const state = db ? await needsOwnViewIn(db, root) : 'not-indexed';
+        if (state === 'needs-view') { if (debounce('newview', key, NEWVIEW_EVERY_MS, now)) kickCli(['view', '--root', root], { cwd: root }); }
+        else if (state !== 'excluded' && debounce('build', key, FIRST_BUILD_EVERY_MS, now)) kickCli(['build', '--background', '--root', root], { cwd: root });
+      }
       else if (head && row.head !== head && debounce('catchup', await viewKey(root), CATCHUP_EVERY_MS, now)) kickCli(['catchup', '--cwd', root], { cwd: root });
     }
     if (!db) return '';

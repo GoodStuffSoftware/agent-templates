@@ -204,6 +204,11 @@ export async function needsOwnView(root) {
   } catch { return false; } finally { closeQuiet(db); }
 }
 
+/** The viewNeed state of `root` read on an open read-only handle ('needs-view', 'not-indexed', 'excluded', 'has-view', ...); 'not-indexed' on any error. */
+export async function needsOwnViewIn(db, root) {
+  try { return (await import('../../scripts/lib/code-index/new-views.mjs')).viewNeed(db, root).state; } catch { return 'not-indexed'; }
+}
+
 /** Age in ms of a file in the index dir, or Infinity when it does not exist. */
 export function ageMs(name, now = Date.now()) {
   try { return now - statSync(join(indexDir(), name)).mtimeMs; } catch { return Infinity; }

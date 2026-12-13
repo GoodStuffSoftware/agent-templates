@@ -602,3 +602,29 @@ test('new worktree: the hook adds only a stat and, once per pause, one read-only
     assert.ok(q(withKick, 0.9) < 100);
   } finally { s.cleanup(); }
 });
+
+test('new worktree: a session that starts there kicks the single-folder `view` job, never a whole-repository build; one kick per pause, shared with the edit path', async () => {
+  const s = setup();
+  try {
+    const wt = linkedWorktree(s);
+    const t0 = Date.now(); // the first stamp takes the real clock, so the later calls count from it
+    await onSessionStart(start(s, { cwd: wt }), { now: t0 });
+    assert.deepEqual(viewKicks(s), [['view', '--root', wt]]);
+    assert.ok(!s.kicksNow().some((k) => k[0] === 'build'), 'no build for a checkout of an indexed repository');
+    await onSessionStart(start(s, { cwd: wt, session_id: 'sess-2' }), { now: t0 + 1000 });
+    await onPostEdit(postAt(wt), { now: t0 + 2000 });
+    assert.equal(viewKicks(s).length, 1, 'the start and the first edit share one pause');
+    // a view that is still being built does not count as a view: the job is asked for again after the pause
+    const db = openCodeDb({ path: join(indexDir(), 'code.db') });
+    try { const rid = db.prepare('SELECT repo_id FROM repo').get().repo_id; db.prepare("INSERT INTO view(repo_id, path, kind, head, state) VALUES(?,?,?,?,'building')").run(rid, normPath(wt), 'worktree', NEW_HEAD); } finally { closeDb(db); }
+    await onSessionStart(start(s, { cwd: wt, session_id: 'sess-3' }), { now: t0 + 181000 });
+    assert.equal(viewKicks(s).length, 2);
+    assert.ok(!s.kicksNow().some((k) => k[0] === 'build'), 'no build for a view that is not live either');
+    // an excluded repository gets nothing; a repository the store does not know gets the first build
+    const db2 = openCodeDb({ path: join(indexDir(), 'code.db') });
+    try { db2.prepare('UPDATE repo SET excluded = 1').run(); } finally { closeDb(db2); }
+    await onSessionStart(start(s, { cwd: wt, session_id: 'sess-4' }), { now: t0 + 400000 });
+    assert.equal(viewKicks(s).length, 2);
+    assert.ok(!s.kicksNow().some((k) => k[0] === 'build'));
+  } finally { s.cleanup(); }
+});

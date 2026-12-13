@@ -487,7 +487,9 @@ async function reindexPathsLocked(db, root, paths, opts) {
   const now = opts.now ?? Date.now();
   const info = repoInfo(root);
   if (!info) return { ok: false, reason: 'not-a-repo' };
-  const viewRow = db.prepare('SELECT v.view_id, v.repo_id, v.kind, r.key FROM view v JOIN repo r ON r.repo_id = v.repo_id WHERE v.path = ?').get(normPath(info.root));
+  const viewRow = db.prepare(`SELECT v.view_id, v.repo_id, v.kind, r.key FROM view v JOIN repo r ON r.repo_id = v.repo_id WHERE v.path = ? AND v.state = 'live'`).get(normPath(info.root));
+  // A view still being built is not this pass's to write: the job that is building it finishes it (a full pass here would flip it live, half filled, under one long hold).
+  if (!viewRow && db.prepare("SELECT 1 FROM view WHERE path = ? AND state = 'building'").get(normPath(info.root))) return { ok: false, reason: 'view-building' };
   if (!viewRow) return reindexView(db, root, opts);
   const viewId = Number(viewRow.view_id);
   const rels = [...new Set([].concat(paths || []).map((p) => String(p).replace(/\\/g, '/').replace(/^\.\//, '')).filter(Boolean))];
