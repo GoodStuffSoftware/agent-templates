@@ -2087,6 +2087,9 @@ export function ladderToolPolicy() {
     keepOn,
     // denyOn { tool: [agent...] }: dropped only on the listed agents.
     denyOn: Object.fromEntries(Object.entries(t.denyOn && typeof t.denyOn === 'object' && !Array.isArray(t.denyOn) ? t.denyOn : {}).map(([tool, agents]) => [tool, list(agents, [])])),
+    // compact { glob: [member...] }: a glob that stands for exactly those names
+    // in the generated line (0.36.18). Empty or missing: every name is listed.
+    compact: Object.fromEntries(Object.entries(t.compact && typeof t.compact === 'object' && !Array.isArray(t.compact) ? t.compact : {}).map(([glob, members]) => [glob, list(members, [])]).filter(([glob, m]) => glob && m.length > 0)),
   };
 }
 
@@ -2103,7 +2106,29 @@ export function expectedDisallowedTools(agent) {
   if (!(v && v.browser)) out.push(...pol.browserOnly);
   for (const [server, agents] of Object.entries(pol.keepOn)) if (!agents.includes(agent)) out.push(server);
   for (const [tool, agents] of Object.entries(pol.denyOn)) if (agents.includes(agent)) out.push(tool);
+  return compactDisallowed(out, pol.compact);
+}
+
+// The Claude Code agent listing prints the disallowedTools line once per
+// agent, so the line is the cost. A glob in `compact` replaces its members at
+// the first member's place, but only when every member is on the list; an agent
+// that keeps one member (ac-haiku and ccd_session_mgmt) lists the rest by name.
+export function compactDisallowed(list, compact) {
+  const names = Array.isArray(list) ? list : [];
+  const groups = Object.entries(compact || {}).filter(([, members]) => members.length > 0 && members.every((m) => names.includes(m)));
+  const out = [];
+  const seen = new Set();
+  for (const name of names) {
+    const g = groups.find(([, members]) => members.includes(name));
+    if (!g) { out.push(name); continue; }
+    if (!seen.has(g[0])) { seen.add(g[0]); out.push(g[0]); }
+  }
   return out;
+}
+// The inverse, for a test or a doc: a compacted line back to the names it
+// stands for (a name that is not a configured glob stays as it is).
+export function expandDisallowed(list, compact = ladderToolPolicy().compact) {
+  return (Array.isArray(list) ? list : []).flatMap((x) => (compact && compact[x] ? compact[x] : [x]));
 }
 
 // What a brief names that the ladder workers no longer carry: the browser

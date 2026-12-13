@@ -238,3 +238,14 @@ test('0.31.91: lead caller: denied second review (lead-second-review) writes the
     assert.equal(h.rows().filter((r) => r.action === 'denied')[0].change_key, 'branch:release/0.31.91', 'review-rounds.jsonl still keeps the key');
   } finally { h.cleanup(); }
 });
+
+test('0.36.18: a first API: no (no recorded failure) is a counted review; the next review of the change is denied', () => {
+  const h = harness({ CLAUDE_PLUGIN_OPTION_API_REVIEW_ROUTE: 'all' });
+  try {
+    const range = 'main..release/0.36.18';
+    const brief = (extra = '') => `TYPE: code-review\nWRITER: opus/xhigh\n${extra}review the diff ${range}`;
+    assert.equal(h.sub('w1', brief('API: no\n')).decision, 'proceed', 'honoured (caller-no-first), not routed to the API');
+    assert.equal(h.rows().filter((r) => r.action === 'allowed').length, 1, 'it counts, unlike the retry after a failed run');
+    assert.equal(h.sub('w1', brief()).decision, 'deny', 'so a second review of the same change is the guard\'s to deny');
+  } finally { h.cleanup(); }
+});
