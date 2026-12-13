@@ -54,6 +54,14 @@ function world(extra = {}) {
   return w;
 }
 
+// The sweep after a freeze is measured against the waiters; the holder is alive and heartbeating, so its lease stays fresh.
+function freshenLeases(w) {
+  for (const n of w.files(/^lease-[0-9a-f]+\.json$/)) {
+    const f = join(w.dir, n);
+    writeFileSync(f, JSON.stringify({ ...JSON.parse(readFileSync(f, 'utf8')), heartbeatAt: w.t }));
+  }
+}
+
 // A ticket as a runner from before the controls wrote it: no ctl.
 function oldTicket(w, pid, extra = {}) {
   const id = String(pid).padStart(12, 'a').slice(-12).replace(/[^0-9a-f]/g, 'b');
@@ -465,6 +473,7 @@ test('put-back: a ticket the sweep took during a freeze comes back with its paus
     assert.equal(setTicketPause(w.dir, id).ok, true);
     await w.tick(); // b polls once with the files in place: it remembers them
     w.t += 10 * MIN; // b is frozen: no heartbeat
+    freshenLeases(w);
     const swept = sweepLedger(w.opts({ staleMs: 5 * MIN }));
     assert.ok(swept.some((c) => c.why === 'heartbeat is stale'), 'the sweep took the frozen ticket');
     assert.equal(existsSync(join(w.dir, `ticket-${id}.json`)), false);
@@ -499,6 +508,7 @@ test('put-back: a pause that was lifted before the freeze is not brought back', 
     clearTicketPause(w.dir, id);
     await w.tick(); // the next poll sees no pause: nothing to remember
     w.t += 10 * MIN;
+    freshenLeases(w);
     sweepLedger(w.opts({ staleMs: 5 * MIN }));
     await w.tick();
     assert.equal(w.entry(a).paused, false);
