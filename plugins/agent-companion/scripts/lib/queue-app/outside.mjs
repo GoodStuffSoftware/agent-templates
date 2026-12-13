@@ -65,6 +65,40 @@ const TOKEN_SHAPES = [
 ];
 const LONG_BLOB = /(?<![\w/\\.+=-])[A-Za-z0-9_-]{32,}={0,2}(?![\w/\\.+=-])/g; // a long unbroken run with a digit and a letter
 
+// Short flags that carry a password for one named program only (-p is a port for most others). Checked per command of a chain.
+// [program, other word the command must hold, flag pattern]
+const TOOL_PASSWORD_FLAGS = [
+  [/^(?:redis|valkey|keydb)-cli(?:\.exe)?$/i, null, /(\s)(-a)(\s+)(VALUE)/g],
+  [/^(?:docker|podman|nerdctl)(?:\.exe)?$/i, /^login$/i, /(\s)(-p|--password)(\s+)(VALUE)/g],
+  [/^sqlcmd(?:\.exe)?$/i, null, /(\s)(-P)(\s*)(VALUE)/g],
+  [/^(?:psexec|psexec64)(?:\.exe)?$/i, null, /(\s)(-p)(\s+)(VALUE)/g],
+  [/^(?:mongo|mongosh)(?:\.exe)?$/i, null, /(\s)(-p)(\s+)(VALUE)/g],
+  [/^(?:curl|wget)(?:\.exe)?$/i, null, /(\s)(-u|--user|--proxy-user|-U)(\s+|=)(VALUE)/g, true],
+];
+
+function maskToolFlags(s) {
+  return s.split(/([|;&]+)/).map((seg) => {
+    const words = seg.trim().split(/\s+/);
+    const prog = baseName(words.find((w) => !/^[A-Za-z_][\w]*=/.test(w)) ?? '').replace(/^["']|["']$/g, '');
+    let out = seg;
+    for (const [name, needs, flag, userPass] of TOOL_PASSWORD_FLAGS) {
+      if (!name.test(prog) || (needs && !words.some((w) => needs.test(w)))) continue;
+      const re = new RegExp(flag.source.replace('VALUE', VALUE), 'g');
+      out = out.replace(re, (m, pre, fl, sep, val) => {
+        if (val.startsWith('-')) return m;
+        if (userPass) {
+          const q = /^["']/.test(val) ? val[0] : '';
+          const inner = q ? val.slice(1).replace(/["']$/, '') : val;
+          const i = inner.indexOf(':');
+          return i < 0 ? m : `${pre}${fl}${sep}${q}${inner.slice(0, i)}:***${q}`;
+        }
+        return `${pre}${fl}${sep}***`;
+      });
+    }
+    return out;
+  }).join('');
+}
+
 /** Mask values that look like secrets in a command line, then cut it to `max` characters. Never throws. */
 export function maskCommand(cmd, max = MAX_CMD_CHARS) {
   let s = String(cmd ?? '');
@@ -73,11 +107,22 @@ export function maskCommand(cmd, max = MAX_CMD_CHARS) {
   try {
     // user:password@ in an address
     s = s.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@"']+@/gi, '$1***@');
+    // the fragment of an address (#k=key of this app, #access_token=...): never sent to a server, so it is only ever a secret
+    s = s.replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s"'#]*)#[^\s"']+/gi, '$1#***');
     // header lines: Authorization: Bearer xyz, Cookie: ..., X-Api-Key: ...
     s = s.replace(new RegExp(`(\\b(?:proxy-)?authorization\\s*[:=]\\s*|\\b(?:x-api-key|x-auth-token|x-access-token|set-cookie|cookie)\\s*[:=]\\s*)(?:(?:Bearer|Basic|Token)\\s+)?(?:${VALUE})`, 'gi'), '$1***');
     s = s.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/g, '$1 ***');
-    // JSON fields: "apiKey":"abc" (also the escaped form \"apiKey\":\"abc\")
-    s = s.replace(/(\\?"([\w.-]+)\\?"\s*:\s*\\?")([^"\\]*)/g, (m, head, name) => (secretName(name) ? `${head}***` : m));
+    // JSON fields and Python dictionaries: "apiKey":"abc", 'password': 'abc' (also the escaped form \"apiKey\":\"abc\")
+    s = s.replace(/(\\?["']([\w.-]+)\\?["']\s*:\s*\\?["'])([^"'\\]*)/g, (m, head, name) => (secretName(name) ? `${head}***` : m));
+    // user:password@host without a scheme (scp, rsync)
+    s = s.replace(/(?<![\w:/.-])([A-Za-z][\w.-]+):[^\s:@/"']+@(?=[\w.-])/g, '$1:***@');
+    // chat webhooks carry their secret in the path
+    s = s.replace(/(hooks\.slack\.com\/services\/)[^\s"']+/gi, '$1***');
+    s = s.replace(/(discord(?:app)?\.com\/api\/webhooks\/)[^\s"']+/gi, '$1***');
+    // openssl -passin pass:secret, net use \\\\share secret
+    s = s.replace(/(\s-pass(?:in|out)\s+(?:pass|env|file):)[^\s"']+/gi, '$1***');
+    s = s.replace(/(\bnet(?:\.exe)?\s+use\s+(?:[A-Za-z]:\s+|\*\s+)?\\\\\S+\s+)(?![/*])[^\s"']+/gi, '$1***');
+    s = maskToolFlags(s);
     // mysql -pSecret, sshpass -p secret
     s = s.replace(/\b(mysql|mysqladmin|mysqldump)(\.exe)?\b([^|;&]*?\s)-p(?!\s)\S+/gi, '$1$2$3-p***');
     s = s.replace(/\b(sshpass(?:\.exe)?\s+(?:[^|;&]*?\s)?-p\s+)\S+/gi, '$1***');
@@ -164,6 +209,8 @@ const PRODUCTS = new Map(Object.entries({
   dropbox: 'Dropbox', steam: 'Steam', steamwebhelper: 'Steam', steamservice: 'Steam', epicgameslauncher: 'Epic Games Launcher',
   obs64: 'OBS Studio', 'notepad++': 'Notepad++', node: 'Node.js', python: 'Python', pythonw: 'Python', py: 'Python',
   java: 'Java', javaw: 'Java', dotnet: '.NET host', git: 'Git', bash: 'Bash',
+  sh: 'Shell', dash: 'Shell', ash: 'Shell', ksh: 'Shell', csh: 'Shell', tcsh: 'Shell', zsh: 'Zsh', fish: 'Fish', perl: 'Perl', php: 'PHP', lua: 'Lua',
+  wscript: 'Windows Script Host', cscript: 'Windows Script Host',
   powershell: 'PowerShell', pwsh: 'PowerShell', cmd: 'Command Prompt', ruby: 'Ruby', deno: 'Deno', bun: 'Bun',
   conhost: 'Console Window Host', windowsterminal: 'Windows Terminal', wt: 'Windows Terminal', 'com.docker.backend': 'Docker Desktop',
   'docker desktop': 'Docker Desktop', dockerd: 'Docker', adb: 'Android Debug Bridge', emulator: 'Android Emulator',
@@ -171,10 +218,20 @@ const PRODUCTS = new Map(Object.entries({
   streamdeck: 'Stream Deck', vmware: 'VMware', 'vmware-vmx': 'VMware', virtualbox: 'VirtualBox', vboxheadless: 'VirtualBox',
 }));
 
+// Other file names the same runtime goes by: python3, python3.12, pythonw3.12, nodejs, npm, npx, pnpm, yarn, tsx, bunx, ruby3.2, ...
+// Anchored on the whole name, so "pythonista" or "nodemon" are ordinary programs.
+const RUNTIME_ALIASES = [
+  [/^py(?:thonw?)?\d*(?:\.\d+)*$/, 'python'],
+  [/^(?:nodejs|npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack|tsx|ts-node)$/, 'node'],
+  [/^bunx$/, 'bun'],
+  [/^ruby\d+(?:\.\d+)*$/, 'ruby'],
+  [/^(?:javaw?|java\d+)$/, 'java'],
+];
+
 // Runtimes and shells that many unrelated programs and sessions run on. A group of one of these is a pile of separate things, so
 // "End all" is never offered for it (the page says so; end.mjs refuses an end of more than one process of it).
 const SHARED_KEYS = new Set(['app:node.js', 'app:python', 'app:bash', 'app:git', 'app:powershell', 'app:command prompt', 'app:java', 'app:.net host',
-  'app:ruby', 'app:deno', 'app:bun', 'app:console window host', 'app:windows terminal', 'agents:unknown']);
+  'app:ruby', 'app:deno', 'app:bun', 'app:shell', 'app:zsh', 'app:fish', 'app:perl', 'app:php', 'app:lua', 'app:windows script host', 'app:console window host', 'app:windows terminal', 'agents:unknown']);
 export const isSharedGroup = (key) => SHARED_KEYS.has(key);
 
 // A game's build suffix ("Game-Win64-Shipping", "Tool Win32 Shipping", "App-Shipping") is no part of its name.
@@ -196,7 +253,8 @@ export function programOf(row) {
     .replace(/[ _-]helper(?: \((?:renderer|gpu|plugin|alerts)\))?$/i, '')
     .replace(/[ _-](?:renderer|gpu-process)$/i, '')
     .replace(/^crashpad[_-]handler$/i, 'crashpad handler');
-  const product = PRODUCTS.get(main.toLowerCase());
+  const lowerMain = main.toLowerCase();
+  const product = PRODUCTS.get(RUNTIME_ALIASES.find(([re]) => re.test(lowerMain))?.[1] ?? lowerMain);
   if (product) return { key: product.toLowerCase(), name: product };
   const tidy = splitRunTogether(main.replace(SHIPPING_END, '').replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim());
   const name = tidy === tidy.toLowerCase() ? tidy.replace(/(^|\s)([a-z])/g, (m, x, y) => x + y.toUpperCase()) : tidy;
@@ -260,9 +318,12 @@ function pathCandidates(cmd) {
   return out;
 }
 
-function makeProjectFinder({ fsx, homeDir, systemRoot, now }) {
+const PROJECT_TTL_MS = 5 * 60_000; // an answer about a folder is kept this long
+const PROJECT_CACHE_MAX = 5000;
+
+export function makeProjectFinder({ fsx, homeDir, systemRoot, now }) {
   const home = lowerNorm(homeDir).replace(/\/+$/, '');
-  const cache = new Map(); // dir -> {name, at}
+  const cache = new Map(); // dir -> {name, at}; kept between readings by the sampler
   const skip = (p) => {
     const l = lowerNorm(p);
     const root = lowerNorm(systemRoot).replace(/\/+$/, '');
@@ -274,10 +335,12 @@ function makeProjectFinder({ fsx, homeDir, systemRoot, now }) {
   };
   const repoName = (dir) => {
     const hit = cache.get(dir);
-    if (hit && now() - hit.at < 30_000) return hit.name;
+    if (hit && now() - hit.at < PROJECT_TTL_MS) return hit.name;
     let name = null;
     let d = dir;
+    const walked = [];
     for (let i = 0; i < 40 && d; i += 1) {
+      walked.push(d);
       if (home && lowerNorm(d).replace(/\/+$/, '') === home) break; // the home folder is never a project
       const g = d.endsWith('/') ? `${d}.git` : `${d}/.git`;
       if (fsx.exists(g)) {
@@ -296,8 +359,9 @@ function makeProjectFinder({ fsx, homeDir, systemRoot, now }) {
       if (!up || up === d) break;
       d = up;
     }
-    if (cache.size > 5000) cache.clear();
-    cache.set(dir, { name, at: now() });
+    if (cache.size + walked.length > PROJECT_CACHE_MAX) cache.clear();
+    const at = now();
+    for (const w of walked) cache.set(w, { name, at }); // every folder on the way up has the same answer
     return name;
   };
   return (cmd) => {
@@ -390,7 +454,7 @@ export function createSessionLookup({ claudeHome = null, homeDir = os.homedir(),
 export function computeOutside({
   prevRows, curRows, spanMs, at, cpuPrev = null, cpuCur = null, leasePids = [], ownPids = [], never = [],
   platform = process.platform, systemRoot = process.env.SystemRoot || 'C:\\Windows', homeDir = os.homedir(),
-  fsx = realFsx, now = Date.now, totalCores = null, prevAt = null, sessions = null,
+  fsx = realFsx, now = Date.now, totalCores = null, prevAt = null, sessions = null, findProject: findProjectIn = null,
 }) {
   const total = totalCores ?? (cpuCur?.length || os.availableParallelism?.() || 1);
   const rows = curRows.filter((r) => Number.isInteger(r.pid) && r.pid > 0);
@@ -471,7 +535,7 @@ export function computeOutside({
     return (r) => up(r, 0);
   })();
 
-  const findProject = makeProjectFinder({ fsx, homeDir, systemRoot, now });
+  const findProject = findProjectIn ?? makeProjectFinder({ fsx, homeDir, systemRoot, now });
   const projectMemo = new Map();
   const projectOf = (r, depth = 0) => {
     if (projectMemo.has(r.pid)) return projectMemo.get(r.pid);
@@ -621,6 +685,7 @@ export function createOutsideSampler({
   maxSpanMs = 30_000, minSpanMs = 400, exitHook = true, sessions = null, claudeHome = null, env = process.env,
 } = {}) {
   const sessionLookup = sessions ?? createSessionLookup({ claudeHome, homeDir, env, now });
+  const findProject = makeProjectFinder({ fsx, homeDir, systemRoot, now }); // one for the sampler: its answers outlive a reading
   let live = helper;
   let baseline = null; // {rows, at, cpu}
   let last = null; // the last good view, handed back for a call that comes right after it
@@ -643,7 +708,7 @@ export function createOutsideSampler({
         try { live = startHelper(); } catch { live = null; }
         if (!live) {
           const why = nativeFallbackReason();
-          return { error: `The process reader could not be started${why ? ` (${why})` : ''}. It will be tried again on the next reading.` };
+          return { error: `The process reader could not be started${why ? ` (${why})` : ''}. It is tried again after a pause, and the list returns on its own.` };
         }
       }
       try { rows = await live.snap(); } catch { rows = null; }
@@ -684,7 +749,7 @@ export function createOutsideSampler({
     const ownPids = [pid, live?.pid].filter(Number.isInteger);
     const view = computeOutside({
       prevRows: base.rows, curRows: b.rows, spanMs: b.at - base.at, at: b.at, prevAt: base.at, cpuPrev: base.cpu, cpuCur: b.cpu,
-      leasePids, ownPids, never, platform, systemRoot, homeDir, fsx, now, totalCores: b.cpu?.length || total, sessions: sessionLookup,
+      leasePids, ownPids, never, platform, systemRoot, homeDir, fsx, now, totalCores: b.cpu?.length || total, sessions: sessionLookup, findProject,
     });
     view.readMs = Math.max(0, now() - started);
     last = view;
