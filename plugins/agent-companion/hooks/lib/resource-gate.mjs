@@ -1013,7 +1013,11 @@ export function wrapSegment(text, cls, launcher, { checkPush = false } = {}) {
   // starts with / or -, or whose first word is NAME=/... (`/usr/bin/x` arrives as
   // `C:/Program Files/Git/usr/bin/x`). A leading newline stops that and is a blank line to eval.
   const body = /^[/-]|^\S*=/.test(text) ? `\n${text}` : text;
-  return `node ${shq(launcher)} run --class ${cls} --label ${cls} --shell bash${checkPush && cls === APPROVED_CLASS ? ' --check-push' : ''} -- ${shq(body)}`;
+  // `--check-push` needs a queue script that knows it: the copy beside this hook, not the stable launcher (which starts the newest
+  // installed copy, possibly older than this hook during an install). A version mismatch must not fail a push.
+  const withCheck = checkPush && cls === APPROVED_CLASS;
+  const script = withCheck ? toSlash(join(SCRIPTS, 'resource-queue.mjs')) : launcher;
+  return `node ${shq(script)} run --class ${cls} --label ${cls} --shell bash${withCheck ? ' --check-push' : ''} -- ${shq(body)}`;
 }
 
 // Test runners that take a concurrency flag, by class id, and where it goes. Under a lease of box N a runner that

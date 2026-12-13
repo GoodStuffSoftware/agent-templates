@@ -381,7 +381,12 @@ export async function runUnderQueue({
   };
   await settle();
   // The grant may come long after the first check (the approval can change while the push waits): ask again right before the push starts.
-  if (lightCheck && request === requestIn && !stillLight()) {
+  // Fresh rules: an approval withdrawn or replaced while the push waited counts. Unreadable rules mean push-gate.
+  const stillLightFresh = () => {
+    let fresh; try { fresh = (io.loadRules ?? loadRules)(env); } catch { return false; }
+    return pushStillLight(cmd[0], { env, cwd: io.cwd ?? process.cwd(), rules: fresh, exists: io.exists, read: io.read, decide: io.pushDecision });
+  };
+  if (lightCheck && request === requestIn && !stillLightFresh()) {
     err('resource-queue: the push is not light any more (the approval changed while it waited); releasing the light lease and queueing it as push-gate.');
     lease?.release(); lease = null;
     request = pushGateRequest;

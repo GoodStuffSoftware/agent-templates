@@ -8,6 +8,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { cli, bashFor, pushStillLight } from '../scripts/resource-queue.mjs';
 import { gateDecision } from '../hooks/lib/resource-gate.mjs';
@@ -76,7 +77,11 @@ async function runLine(s, command, { cwd = s.repo, env = {} } = {}) {
   const d = await gate(s, command, { cwd });
   assert.equal(d.action, 'rewrite', d.text);
   assert.ok(d.command.includes('--check-push'), `the line was not wrapped as a checked push: ${d.command}`);
-  const r = spawnSync(bash, ['-c', d.command], { cwd, encoding: 'utf8', windowsHide: true, env: { ...process.env, ...s.env, JP_LOG: s.log, JP_RULES: JSON.stringify(rulesOf(s)), GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com', ...env } });
+  // A checked push calls the queue script beside the hook; the test swaps in the stub launcher (real `run` code, fake lease).
+  const own = slash(fileURLToPath(new URL('../scripts/resource-queue.mjs', import.meta.url)));
+  const stub = slash(join(s.home, 'agent-companion', 'bin', 'resource-queue.mjs'));
+  assert.ok(d.command.includes(own), d.command);
+  const r = spawnSync(bash, ['-c', d.command.split(own).join(stub)], { cwd, encoding: 'utf8', windowsHide: true, env: { ...process.env, ...s.env, JP_LOG: s.log, JP_RULES: JSON.stringify(rulesOf(s)), GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com', ...env } });
   return { d, r };
 }
 
@@ -220,6 +225,58 @@ test('the approval changes while the push waits in the queue: the light lease is
     const code = await cli(['run', '--class', 'push-light', '--shell', 'bash', '--check-push', '--', 'git push origin main'], io);
     assert.equal(code, 0);
     assert.deepEqual(seen.filter((x) => !x.startsWith('err')), ['grant push-light', 'release push-light', 'grant push-gate', 'spawn', 'release push-gate']);
+  } finally { cleanup(s); }
+});
+
+test('the approval entry is removed from the rules file while the push waits: files unchanged, the push is queued again as push-gate', async () => {
+  const s = await setup();
+  try {
+    const seen = [];
+    let n = 0;
+    const lease = (cls) => ({ id: 'cd'.repeat(6), dir: '', trackable: false, bound: false, off: false, units: 0, release() { seen.push(`release ${cls}`); }, checkCleared: () => false });
+    const io = {
+      env: { ...process.env, ...s.env, RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '' }, rules: rulesOf(s), leaseTmp: { on: false }, startHelper: () => null, cwd: s.repo, err: () => {}, out: () => {},
+      acquire: async (a) => {
+        seen.push(`grant ${a.cls}`);
+        n += 1;
+        if (n === 1) writeFileSync(s.rulesFile, '{}\n'); // the approval is withdrawn during the wait; the hook and script files stay as they are
+        return lease(a.cls);
+      },
+      spawn: () => { seen.push('spawn'); const c = new EventEmitter(); c.pid = 5; c.kill = () => {}; setImmediate(() => c.emit('exit', 0, null)); return c; },
+    };
+    assert.equal(await cli(['run', '--class', 'push-light', '--shell', 'bash', '--check-push', '--', 'git push origin main'], io), 0);
+    assert.deepEqual(seen, ['grant push-light', 'release push-light', 'grant push-gate', 'spawn', 'release push-gate']);
+  } finally { cleanup(s); }
+});
+
+test('rules that cannot be read after the grant: the push is queued again as push-gate', async () => {
+  const s = await setup();
+  try {
+    const seen = [];
+    const lease = (cls) => ({ id: 'cd'.repeat(6), dir: '', trackable: false, bound: false, off: false, units: 0, release() { seen.push(`release ${cls}`); }, checkCleared: () => false });
+    const io = {
+      env: { ...process.env, ...s.env, RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '' }, rules: rulesOf(s), leaseTmp: { on: false }, startHelper: () => null, cwd: s.repo, err: () => {}, out: () => {},
+      loadRules: () => { throw new Error('unreadable'); },
+      acquire: async (a) => { seen.push(`grant ${a.cls}`); return lease(a.cls); },
+      spawn: () => { seen.push('spawn'); const c = new EventEmitter(); c.pid = 5; c.kill = () => {}; setImmediate(() => c.emit('exit', 0, null)); return c; },
+    };
+    assert.equal(await cli(['run', '--class', 'push-light', '--shell', 'bash', '--check-push', '--', 'git push origin main'], io), 0);
+    assert.deepEqual(seen, ['grant push-light', 'release push-light', 'grant push-gate', 'spawn', 'release push-gate']);
+  } finally { cleanup(s); }
+});
+
+test('a checked push calls the queue script beside the hook, other wraps keep the stable launcher; both count as already queued', async () => {
+  const s = await setup();
+  try {
+    const own = slash(new URL('../scripts/resource-queue.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+    const d = await gate(s, 'git add . && git push origin main');
+    assert.ok(d.command.includes('--check-push') && !d.command.includes(slash(join(s.home, 'agent-companion'))), d.command);
+    assert.ok(d.command.toLowerCase().includes(own.toLowerCase().split('/scripts/')[0]), d.command);
+    const again = await gate(s, d.command);
+    assert.equal(again.action, 'none');
+    assert.equal(again.queued, true);
+    const heavy = await gate(s, 'npx vitest run');
+    assert.ok(heavy.command.includes(slash(join(s.home, 'agent-companion', 'bin', 'resource-queue.mjs'))), heavy.command);
   } finally { cleanup(s); }
 });
 
