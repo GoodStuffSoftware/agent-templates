@@ -447,6 +447,8 @@ export async function drive(job, opts = {}) {
       r = await run({ kind: 'refill', chain: n });
       if (!(r && r.ran && r.remaining > 0 && r.progress > 0)) break;
     }
+    // Stopped by a limit (slices, time) with files still waiting and progress made: leave a note so a later hook trigger carries on. Otherwise clear it.
+    fillState(!!(r && r.ran && r.remaining > 0 && r.progress > 0));
     return out;
   } finally {
     releasePending(refillMarker);
@@ -454,7 +456,13 @@ export async function drive(job, opts = {}) {
   }
 }
 
-/** Remove job and result files no worker can still use: older than ten minutes and not named by a live marker or a live driver. */
+/** The note the session-start hook reads (hooks/lib/code-index-hook.mjs fillUnfinished): a fill stopped with files still waiting. */
+function fillState(unfinished) {
+  const f = join(codeIndexDir(), 'fill-state.json');
+  try { if (unfinished) writeFileSync(f, JSON.stringify({ unfinished: true, at: Date.now() })); else unlinkSync(f); } catch { /* none to clear, or fail open */ }
+}
+
+/** Remove job and result files no worker can still use: not named by a live marker or a live driver (files that name neither: older than ten minutes). */
 export function sweepJobFiles(now = Date.now()) {
   let names = [];
   try { names = readdirSync(jobsDir()); } catch { return 0; }
@@ -462,8 +470,10 @@ export function sweepJobFiles(now = Date.now()) {
   for (const f of names) {
     const p = join(jobsDir(), f);
     try {
-      if (now - statSync(p).mtimeMs < 10 * 60 * 1000) continue;
       const j = f.endsWith('.result.json') ? null : readJson(p);
+      // A file that names a worker (its marker, its driver) is judged by that worker at once; any other file by its age.
+      if (!(j?.pending?.path || j?.driverPid) && now - statSync(p).mtimeMs < 10 * 60 * 1000) continue;
+      if (j === null && now - statSync(p).mtimeMs < 10 * 60 * 1000) continue;
       if (j?.pending?.path && pendingHolder(j.pending.path, now)?.token === j.pending.token) continue; // its worker is queued or running
       if (j?.driverPid && pidAlive(j.driverPid)) continue;
       unlinkSync(p); n++;

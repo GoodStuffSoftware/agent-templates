@@ -230,6 +230,26 @@ test('a marker that names a dead process is cleared by the next start; job files
   }
 });
 
+test('two starts at the same moment over a dead marker start one driver', { skip }, () => {
+  const state = mkdtempSync(join(tmpdir(), 'ci-drv-state-'));
+  const prev = process.env.AGENT_COMPANION_STATE_DIR;
+  process.env.AGENT_COMPANION_STATE_DIR = state;
+  try {
+    mkdirSync(join(state, 'state', 'code-index'), { recursive: true });
+    writeFileSync(pendingPath('refill'), JSON.stringify({ pid: DEAD_PID, at: Date.now(), token: 'old', kind: 'refill' }));
+    const spawned = [];
+    const fake = (file, args, o) => { spawned.push({ file, args, o }); return { pid: process.pid, on() {}, unref() {} }; };
+    const a = startWorker({ kind: 'refill' }, { spawn: fake });
+    const b = startWorker({ kind: 'refill' }, { spawn: fake });
+    assert.deepEqual([a.started, b.started, b.reason], [true, false, 'pending']);
+    assert.equal(spawned.length, 1);
+    releasePending({ path: pendingPath('refill'), token: JSON.parse(readFileSync(pendingPath('refill'), 'utf8')).token });
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_COMPANION_STATE_DIR; else process.env.AGENT_COMPANION_STATE_DIR = prev;
+    rmSync(state, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
 test('refill slice: stops at the next batch when its driver is gone, so a stopped driver never leaves two fills side by side', { skip }, async () => {
   const w = await world(); const c = cfg();
   try {

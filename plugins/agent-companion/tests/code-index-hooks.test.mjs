@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { mkdtempSync } from 'node:fs';
 import { symlinkSync, rmSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { makeFixture, runHook, readJsonl } from './helpers.mjs';
@@ -12,7 +14,7 @@ import { openCodeDb, internName, closeDb, setMeta, recordRetokFailure, TOKENIZER
 import { normPath, hashId } from '../scripts/lib/code-index/repos.mjs';
 import { onSessionStart, onPostEdit, onSessionEnd, sessionLine, listedRepoBelow } from '../hooks/code-store.mjs';
 import { recallFor, formatRecall, editRanges, RECALL_MAX_CHARS } from '../hooks/lesson-recall.mjs';
-import { debounce, noteNamedSymbol, namedSymbols, indexDir, findRoot, projectListed } from '../hooks/lib/code-index-hook.mjs';
+import { debounce, noteNamedSymbol, namedSymbols, indexDir, findRoot, projectListed, fillUnfinished, isThrowawayCopy } from '../hooks/lib/code-index-hook.mjs';
 
 const OLD_HEAD = 'a'.repeat(40);
 const NEW_HEAD = 'b'.repeat(40);
@@ -424,4 +426,86 @@ test('SessionStart: the upgrade sweep debounce backs off with a view whose pass 
     await onSessionStart(start(s), { now: t0 + 90 * 60 * 1000 });
     assert.equal(sweeps(), 2, 'a store with no stale view is back on 6 h, whatever the store mark says');
   } finally { s.cleanup(); }
+});
+
+// 0.36.19: a fill stopped by a reboot or a killed driver carries on at the next session start, whatever the 6 h sweep stamp says.
+const DEAD_PID = 2 ** 22 + 12345; // far above any live pid here
+const refillKicks = (s) => s.kicksNow().filter((k) => k[0] === 'refill');
+const marker = (pid) => writeFileSync(join(indexDir(), 'pending-refill.json'), JSON.stringify({ pid, at: Date.now(), token: 't', kind: 'refill' }));
+
+test('restart: a dead refill marker restarts the fill at once, with the sweep stamp fresh; a live marker or nothing unfinished starts nothing', async () => {
+  const s = setup({ head: NEW_HEAD });
+  try {
+    const t0 = Date.now();
+    await onSessionStart(start(s), { now: t0 });          // first start: sweep stamp is now fresh
+    assert.equal(refillKicks(s).length, 0, 'nothing unfinished: nothing starts');
+    marker(process.pid);                                   // a live driver
+    await onSessionStart(start(s), { now: t0 + 6 * 60 * 1000 });
+    assert.equal(refillKicks(s).length, 0, 'live marker: left alone');
+    marker(DEAD_PID);
+    await onSessionStart(start(s), { now: t0 + 12 * 60 * 1000 });
+    assert.equal(refillKicks(s).length, 1, 'dead marker: restart');
+    assert.equal(s.kicksNow().filter((k) => k[0] === 'sweep').length, 1, 'the sweep stamp still held (6 h)');
+  } finally { s.cleanup(); }
+});
+
+test('restart: no marker but the driver left an unfinished note restarts; a cleared note does not', async () => {
+  const s = setup({ head: NEW_HEAD });
+  try {
+    assert.equal(fillUnfinished(), false);
+    writeFileSync(join(indexDir(), 'fill-state.json'), JSON.stringify({ unfinished: true, at: 1 }));
+    assert.equal(fillUnfinished(), true);
+    await onSessionStart(start(s), { now: Date.now() });
+    assert.equal(refillKicks(s).length, 1);
+    rmSync(join(indexDir(), 'fill-state.json'));
+    assert.equal(fillUnfinished(), false);
+  } finally { s.cleanup(); }
+});
+
+test('restart: a driver that keeps dying is restarted at most once per pause (5 min)', async () => {
+  const s = setup({ head: NEW_HEAD });
+  try {
+    marker(DEAD_PID);
+    const t0 = Date.now();
+    await onSessionStart(start(s), { now: t0 });
+    await onSessionStart(start(s), { now: t0 + 60 * 1000 });
+    await onSessionStart(start(s), { now: t0 + 4 * 60 * 1000 });
+    assert.equal(refillKicks(s).length, 1, 'inside the pause: no second restart');
+    await onSessionStart(start(s), { now: t0 + 6 * 60 * 1000 });
+    assert.equal(refillKicks(s).length, 2, 'after the pause: again');
+  } finally { s.cleanup(); }
+});
+
+test('restart: the check is a small file read (median and p90 of 20 calls, ms)', () => {
+  const s = setup();
+  try {
+    marker(DEAD_PID);
+    const ms = [];
+    for (let i = 0; i < 20; i++) { const t = process.hrtime.bigint(); fillUnfinished(); ms.push(Number(process.hrtime.bigint() - t) / 1e6); }
+    ms.sort((a, b) => a - b);
+    console.log(`fillUnfinished: median ${ms[9].toFixed(3)} ms, p90 ${ms[17].toFixed(3)} ms`);
+    assert.ok(ms[17] < 5);
+  } finally { s.cleanup(); }
+});
+
+test('throwaway review copy: session start and an edit start no build, sweep, refill or catch-up; the line still shows', async () => {
+  const s = setup();
+  const parent = mkdtempSync(join(tmpdir(), 'ac-review-'));
+  try {
+    const wt = join(parent, 'wt');
+    mkdirSync(join(wt, '.git'), { recursive: true });
+    writeFileSync(join(wt, '.git', 'HEAD'), NEW_HEAD + '\n');
+    mkdirSync(join(wt, 'src'), { recursive: true });
+    writeFileSync(join(wt, 'src', 'a.js'), FILE_LINES);
+    marker(DEAD_PID);
+    assert.equal(isThrowawayCopy(wt), true);
+    assert.equal(isThrowawayCopy(s.root), false, 'a normal repo is not a throwaway copy');
+    const text = await onSessionStart(start(s, { cwd: wt }), { now: Date.now() });
+    assert.deepEqual(s.kicksNow(), [], 'no kick of any kind');
+    assert.equal(typeof text, 'string');
+    await onPostEdit({ session_id: 'x', tool_name: 'Edit', cwd: wt, tool_input: { file_path: join(wt, 'src', 'a.js') } }, { now: Date.now() });
+    assert.deepEqual(s.kicksNow(), [], 'an edit starts no catch-up either');
+    await onSessionStart(start(s), { now: Date.now() });
+    assert.ok(s.kicksNow().length > 0, 'the main checkout still kicks');
+  } finally { rmSync(parent, { recursive: true, force: true }); s.cleanup(); }
 });
