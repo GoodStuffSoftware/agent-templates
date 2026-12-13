@@ -2069,3 +2069,43 @@ test('the fire log drops the same rules as the text and says whose they are', ()
     cleanup();
   }
 });
+
+// A scheduled run arrives as one <scheduled-task name="..." file="..."> block holding the task's own text. That text
+// is not the user's words for user-prompt rules; words typed outside the block still are.
+const SCHED_OPEN = '<scheduled-task name="nightly-demo" file="C:\\demo\\tasks\\nightly-demo\\SKILL.md">';
+const SCHED_BODY = 'write me a prompt for a reviewer';
+const SCHED_BLOCK = `${SCHED_OPEN}\n${SCHED_BODY}\n</scheduled-task>`;
+const fireIds = (text) => matchRules({ scope: 'user-prompt', text }).map((r) => r.id);
+
+test('a scheduled run fires no user-prompt rule by its body; the same words typed by a user still fire', () => {
+  const { cleanup } = makeFixture();
+  try {
+    assert.deepEqual(fireIds(SCHED_BLOCK), []);
+    assert.deepEqual(fireIds(SCHED_BODY), ['copyable-prompt']);
+    assert.equal(userOwnText(SCHED_BLOCK).trim(), '');
+  } finally { cleanup(); }
+});
+
+test('words typed next to a scheduled-task block still count, before or after it', () => {
+  const { cleanup } = makeFixture();
+  try {
+    assert.deepEqual(fireIds(`${SCHED_BLOCK}\nwrite me a prompt for a builder`), ['copyable-prompt']);
+    assert.deepEqual(fireIds(`write me a prompt for a builder\n${SCHED_BLOCK}`), ['copyable-prompt']);
+    assert.equal(userOwnText(`before ${SCHED_BLOCK} after`).replace(/\s+/g, ' ').trim(), 'before after');
+  } finally { cleanup(); }
+});
+
+test('a scheduled-task block with no closing tag swallows the rest; a stray closing tag is dropped', () => {
+  const { cleanup } = makeFixture();
+  try {
+    assert.deepEqual(fireIds(`${SCHED_OPEN}\n${SCHED_BODY}`), []);
+    assert.equal(userOwnText(`typed words first\n${SCHED_OPEN}\n${SCHED_BODY}`).trim(), 'typed words first');
+    assert.equal(userOwnText('</scheduled-task> fix the bug').trim(), 'fix the bug');
+    assert.match(userOwnText(`${SCHED_OPEN}\n${SCHED_BODY}`, { strict: true }), /write me a prompt/);
+  } finally { cleanup(); }
+});
+
+test('isEventTurn: a scheduled-task block beside a complete event block is an event turn; alone it is not', () => {
+  assert.equal(isEventTurn(`${SCHED_BLOCK}\n<task-notification>done</task-notification>`), true);
+  assert.equal(isEventTurn(SCHED_BLOCK), false);
+});
