@@ -813,10 +813,16 @@ export function gateSatisfied(gate, sessionId, assumeChild = false, text = '', c
 // <command-args>, <local-command-stdout> and <local-command-caveat> are the
 // harness's record of a slash command and its output. None of them is the
 // user asking for something in their own words.
+//
+// A scheduled run arrives as <scheduled-task name="..." file="...">the task's
+// text</scheduled-task>. The task text was written ahead of time, not typed
+// for this turn, so it is not the user's words either; words typed outside
+// the wrapper still count.
 const WRAPPER_TAGS = [
   'cross-session-message', 'task-notification', 'agent-message', 'system-reminder',
   'teammate-message', 'command-message', 'command-name', 'command-args',
   'local-command-stdout', 'local-command-caveat', 'side-sessions-event', 'ci-monitor-event',
+  'scheduled-task',
 ].join('|');
 // A candidate tag: "<name" or "</name" followed by whitespace or ">". An
 // opening tag runs to the next ">", unless another candidate starts before
