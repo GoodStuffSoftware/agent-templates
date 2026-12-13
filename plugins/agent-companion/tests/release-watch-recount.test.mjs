@@ -23,7 +23,7 @@ beforeEach(() => {
 const W = await import('../scripts/release-watch.mjs');
 
 let T0 = T + HOUR; const ts = (min) => new Date(T0 + min * 60e3).toISOString();
-// blocks: [{ text } | { bg: true } | { tool: 'Bash' }]; `last` = minutes after the start of the last record; t0 = start of the worker.
+// blocks: [{ text } | { bg: true } | { tool: 'Bash', input? }]; `last` = minutes after the start of the last record; t0 = start of the worker.
 function put(id, { blocks = [], peak = 1000, finished = true, atype = 'agent-companion:ac-sonnet-high', last = 5, t0 = T + HOUR } = {}) {
   T0 = t0;
   const sd = join(claude, 'projects', 'C--rec', 'sess', 'subagents'); mkdirSync(sd, { recursive: true });
@@ -34,7 +34,7 @@ function put(id, { blocks = [], peak = 1000, finished = true, atype = 'agent-com
         : { type: 'user', timestamp: ts(1), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `${id}-t${i - 1}`, content: b.monitorResult ? `Monitor started (task ${b.monitorResult}, expires in 10m unless the source ends first; you get one notice at expiry)` : `Command running in background with ID: ${b.bgResult}. Output is being written to: x` }] } });
       return;
     }
-    const content = b.text != null ? [{ type: 'text', text: b.text }] : [{ type: 'tool_use', id: `${id}-t${i}`, name: b.tool || 'Bash', input: b.bg ? { command: 'x', run_in_background: true } : { command: 'x' } }];
+    const content = b.text != null ? [{ type: 'text', text: b.text }] : [{ type: 'tool_use', id: `${id}-t${i}`, name: b.tool || 'Bash', input: b.input || (b.bg ? { command: 'x', run_in_background: true } : { command: 'x' }) }];
     L.push({ type: 'assistant', timestamp: ts(i === blocks.length - 1 ? last : 1), requestId: `${id}-r${i}`, message: { role: 'assistant', model: 'claude-sonnet', usage: { input_tokens: i === 0 ? peak : 10, output_tokens: 10 }, content } });
   });
   writeFileSync(join(sd, `agent-${id}.jsonl`), L.map((l) => JSON.stringify(l)).join('\n'));
@@ -87,7 +87,7 @@ test('1d a closing line "DONE: ..." is done, "BLOCKED: ..." is blocked; "DONE: p
   put('d2', { blocks: [{ text: '**DONE:** the plan is written.\nFiles: x.md' }] });
   put('b1', { blocks: [{ text: 'BLOCKED: no credentials for the staging host.' }] });
   put('q1', { blocks: [{ text: 'QUESTION: which of the two layouts?' }] });
-  put('h1', { blocks: [{ text: 'DONE: partial, handoff at C:/x/task-handoff.md' }] });
+  put('h1', { blocks: [{ tool: 'Write', input: { file_path: 'C:/x/task-handoff.md', content: 'notes' } }, { text: 'DONE: partial, handoff at C:/x/task-handoff.md' }] }); // the worker wrote the file itself (the planned count needs that)
   put('p1', { blocks: [{ text: 'Looked at it.\nDONE: not at the start of the report' }] });
   const ws = run();
   assert.equal(ws.noStatusFinished, 6); assert.equal(ws.noStatusPct, 16.7, 'only the prose one has no status');
