@@ -247,7 +247,7 @@ test('SessionStart writes one v:2 row per eligible feature per session, injects 
       assert.equal(r.v, 2);
       assert.equal(r.feature, 'delegation_guard');
       assert.ok(Number.isFinite(Date.parse(r.at)));
-      assert.deepEqual(Object.keys(r).sort(), ['arm', 'at', 'base', 'feature', 'mode', 'project', 'session_id', 'v']);
+      assert.deepEqual(Object.keys(r).sort(), ['arm', 'at', 'base', 'feature', 'mode', 'project', 'rev', 'session_id', 'v']); // rev: the revision stamp of the hook that applied the arm
     }
     // A subagent's start (same session) writes nothing more; rate 0 writes nothing; an explicit setting without
     // consent writes nothing.
