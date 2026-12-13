@@ -21,7 +21,7 @@ const HOLDER = [
   'releaseCommand', 'repo', 'session', 'stale', 'startedAt', 'stuck', 'testWorkers', 'tmp', 'units', 'worktree',
 ];
 const QUEUE = [
-  'alive', 'blockedBy', 'blockedReason', 'createdAt', 'group', 'heartbeatAt', 'id', 'kind', 'label', 'passedOver', 'paused', 'pausedBy', 'pausedUntil', 'pid', 'position', 'project', 'ramMb', 'repo', 'session',
+  'alive', 'blockedBy', 'blockedReason', 'createdAt', 'ctl', 'front', 'group', 'heartbeatAt', 'id', 'kind', 'label', 'passedOver', 'paused', 'pausedBy', 'pausedUntil', 'pid', 'position', 'project', 'ramMb', 'repo', 'session', 'sortAt',
   'waitedMs', 'wants', 'worktree',
 ];
 const CLEAR = ['at', 'evidence', 'id', 'label', 'pid', 'project', 'repo', 'resources', 'rule', 'session', 'type', 'worktree'];

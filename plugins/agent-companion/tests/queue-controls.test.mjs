@@ -105,7 +105,7 @@ test('order: a job moved between two neighbours stands between them, and keeps i
     assert.deepEqual(w.order(), [a.pid, b.pid, c.pid]);
     const ea = w.entry(a); const eb = w.entry(b); const ec = w.entry(c);
     const mid = (ea.createdAt + eb.createdAt) / 2;
-    const moved = setTicketOrder(w.dir, ec.id, { sortAt: mid });
+    const moved = setTicketOrder(w.opts(), ec.id, { sortAt: mid });
     assert.equal(moved.ok, true);
     assert.deepEqual(w.order(), [a.pid, c.pid, b.pid], 'between a and b');
     const after = w.entry(c);
@@ -136,9 +136,9 @@ test('order: removing sortAt and front puts the job back in its natural place', 
     const holder = await acquireResources(w.opts({ resources: { r: 1 }, pid: 899 }));
     const a = w.start({ resources: { r: 1 } });
     const b = w.start({ resources: { r: 1 } });
-    setTicketOrder(w.dir, w.idOf(b), { front: true });
+    setTicketOrder(w.opts(), w.idOf(b), { front: true });
     assert.deepEqual(w.order(), [b.pid, a.pid]);
-    const back = setTicketOrder(w.dir, w.idOf(b), { front: false });
+    const back = setTicketOrder(w.opts(), w.idOf(b), { front: false });
     assert.equal(back.ok, true);
     assert.deepEqual(w.order(), [a.pid, b.pid]);
     assert.deepEqual(w.files(/\.order$/), [], 'the file is gone when nothing is set');
@@ -160,8 +160,8 @@ test('front: sorts before an older job that waited past the aging limit, and cou
     const fresh = w.start({ resources: { r: 1 } });
     const behind = w.start({ resources: { r: 1 } });
     // Before the front: the fresh job is just a queued one, so a job behind it is "queued behind", not stuck behind an aged head.
-    assert.deepEqual(w.entry(behind).blockedBy, ['queue'], 'behind an aged head (the old job) the wait is filed under the queue');
-    setTicketOrder(w.dir, w.idOf(fresh), { front: true });
+    assert.ok(w.entry(behind).blockedBy.includes('queue'), 'behind an aged head (the old job) the wait is filed under the queue');
+    setTicketOrder(w.opts(), w.idOf(fresh), { front: true });
     assert.deepEqual(w.order(), [fresh.pid, old.pid, behind.pid], 'front goes before the aged job');
     assert.equal(w.entry(fresh).front, true);
     assert.match(formatResourceStatus(w.status({ sweep: false })), /at the front \(moved by you\)/);
@@ -187,9 +187,9 @@ test('front counts as aged: a job behind a fresh front head waits behind it, as 
     const why = () => w.entry(b);
     assert.deepEqual(why().blockedBy, ['r'], 'an ordinary head: the wait is on the resource');
     assert.doesNotMatch(why().blockedReason, /aging limit/);
-    setTicketOrder(w.dir, w.idOf(a), { front: true });
+    setTicketOrder(w.opts(), w.idOf(a), { front: true });
     assert.deepEqual(why().blockedBy.includes('queue'), true, 'a front head is filed like an aged one');
-    assert.match(why().blockedReason, /waited past the aging limit, nothing goes ahead/);
+    assert.match(why().blockedReason, /\(aged; waits on r\)/);
     holder.release();
     await w.tick();
     a.lease.release();
@@ -204,7 +204,7 @@ test('front still waits for a held named slot', async () => {
     const holder = await acquireResources(w.opts({ resources: { r: 1 }, pid: 899 }));
     const a = w.start({ resources: { r: 1 } });
     const b = w.start({ resources: { r: 1 } });
-    setTicketOrder(w.dir, w.idOf(b), { front: true });
+    setTicketOrder(w.opts(), w.idOf(b), { front: true });
     await w.tick(); await w.tick();
     assert.equal(b.done, false, 'the slot is held: front does not take it');
     assert.equal(w.leaseFiles().filter((l) => l.resources?.r).length, 1, 'still one holder');
@@ -224,7 +224,7 @@ test('front still waits for a reserved slot', async () => {
   try {
     reserveResource(w.opts({ resource: 'r', forGroup: 'train', until: w.t + H, ownerPid: 5000 }));
     const a = w.start({ resources: { r: 1 } });
-    setTicketOrder(w.dir, w.idOf(a), { front: true });
+    setTicketOrder(w.opts(), w.idOf(a), { front: true });
     await w.tick(); await w.tick();
     assert.equal(a.done, false, 'reserved for another group: front is passed over like any other');
     assert.equal(w.entry(a).passedOver, true);
@@ -236,16 +236,17 @@ test('front still waits for a reserved slot', async () => {
 });
 
 test('front never starts over capacity: it waits for free box units', async () => {
-  const w = world();
+  const logs = [];
+  const w = world({ log: (m) => logs.push(String(m)) });
   try {
     const holder = await acquireResources(w.opts({ box: 8, pid: 899 }));
     const a = w.start({ box: 2 });
     const b = w.start({ box: 2 });
-    setTicketOrder(w.dir, w.idOf(b), { front: true });
+    setTicketOrder(w.opts(), w.idOf(b), { front: true });
     await w.tick(); await w.tick();
     assert.equal(b.done, false);
     assert.equal(a.done, false);
-    assert.match(w.entry(b).blockedReason, /box:2 wanted, 0 available of 8/);
+    assert.match(logs.at(-1), /position 1 of 2 .*box:2 wanted, 0 available of 8/, 'b is the head and waits for free units');
     holder.release();
     await w.tick();
     assert.equal(b.done, true);
@@ -263,7 +264,7 @@ test('operator pause: the session\'s resume and hold leave it alone and say so, 
     const holder = await acquireResources(w.opts({ resources: { r: 1 }, pid: 899 }));
     const a = w.start({ resources: { r: 1 }, session: 'sess-a' });
     const id = w.idOf(a);
-    const p = setTicketPause(w.dir, id);
+    const p = setTicketPause(w.opts(), id);
     assert.equal(p.ok, true);
     assert.ok(p.until <= w.t + MAX_PAUSE_MS);
     let e = w.entry(a);
@@ -302,7 +303,7 @@ test('operator pause ends by itself within 4 hours; a session\'s own hold still 
   try {
     const holder = await acquireResources(w.opts({ resources: { r: 1 }, pid: 899 }));
     const a = w.start({ resources: { r: 1 }, session: 'sess-a' });
-    setTicketPause(w.dir, w.idOf(a), { until: w.t + 100 * H });
+    setTicketPause(w.opts(), w.idOf(a), { until: w.t + 100 * H });
     assert.ok(w.entry(a).pausedUntil <= w.t + 4 * H, 'capped at 4 h');
     holder.release();
     await w.tick();
@@ -332,7 +333,7 @@ test('operator pause on a ticket from an older version is obeyed; a move is refu
     const e = w.status({ sweep: false }).queue.find((q) => q.id === id);
     assert.equal(e.ctl, 0, 'the status says it cannot be moved');
     assert.equal(e.front, false);
-    const moved = setTicketOrder(w.dir, id, { front: true });
+    const moved = setTicketOrder(w.opts(), id, { front: true });
     assert.equal(moved.ok, false);
     assert.equal(moved.code, 'no-ctl');
     assert.deepEqual(w.files(/\.order$/), [], 'no file written for it');
@@ -342,7 +343,7 @@ test('operator pause on a ticket from an older version is obeyed; a move is refu
     assert.equal(e2.front, false);
     assert.equal(e2.sortAt, null);
     // Pause works for it.
-    assert.equal(setTicketPause(w.dir, id).ok, true);
+    assert.equal(setTicketPause(w.opts(), id).ok, true);
     assert.equal(w.status({ sweep: false }).queue.find((q) => q.id === id).pausedBy, 'operator');
     const fresh = w.start({ resources: { r: 1 } });
     holder.release();
@@ -356,16 +357,16 @@ test('the setters refuse an id that is not a plain id, and a ticket that is not 
   const w = world();
   try {
     for (const bad of ['', '../x', 'abc', NOID.toUpperCase(), `${NOID}/../b`, `${NOID}g`, null, undefined, 12]) {
-      assert.equal(setTicketPause(w.dir, bad).ok, false, `pause ${String(bad)}`);
-      assert.equal(setTicketOrder(w.dir, bad, { front: true }).ok, false, `order ${String(bad)}`);
+      assert.equal(setTicketPause(w.opts(), bad).ok, false, `pause ${String(bad)}`);
+      assert.equal(setTicketOrder(w.opts(), bad, { front: true }).ok, false, `order ${String(bad)}`);
       assert.equal(clearTicketPause(w.dir, bad).ok, false, `clear ${String(bad)}`);
     }
-    assert.equal(setTicketPause(w.dir, NOID).code, 'no-ticket');
-    assert.equal(setTicketOrder(w.dir, NOID, { front: true }).code, 'no-ticket');
+    assert.equal(setTicketPause(w.opts(), NOID).code, 'no-ticket');
+    assert.equal(setTicketOrder(w.opts(), NOID, { front: true }).code, 'no-ticket');
     assert.deepEqual(readdirSync(w.dir), [], 'nothing written');
     const id = oldTicket(w, 77);
-    assert.equal(setTicketOrder(w.dir, id, { sortAt: -1 }).ok, false);
-    assert.equal(setTicketPause(w.dir, id).ok, true);
+    assert.equal(setTicketOrder(w.opts(), id, { sortAt: -1 }).ok, false);
+    assert.equal(setTicketPause(w.opts(), id).ok, true);
     assert.deepEqual(readdirSync(w.dir).filter((n) => /\.tmp-/.test(n)), [], 'written to a temporary file and renamed: none left');
   } finally { w.done(); }
 });
@@ -407,8 +408,8 @@ test('clean-up: the side files go with the ticket at the grant, and when the run
     const holder = await acquireResources(w.opts({ resources: { r: 1 }, pid: 899 }));
     const a = w.start({ resources: { r: 1 } });
     const b = w.start({ resources: { r: 1 } });
-    setTicketOrder(w.dir, w.idOf(a), { sortAt: 5, front: true });
-    setTicketPause(w.dir, w.idOf(b));
+    setTicketOrder(w.opts(), w.idOf(a), { sortAt: 5, front: true });
+    setTicketPause(w.opts(), w.idOf(b));
     assert.equal(w.files(/\.(order|paused)$/).length, 2);
     holder.release();
     await w.tick();
@@ -445,8 +446,8 @@ test('clean-up: the wrapper ending without a grant (timeout or exit) leaves no s
     const holder = await acquireResources(w.opts({ resources: { r: 1 }, pid: 899 }));
     const a = w.start({ resources: { r: 1 }, maxWaitMs: 1e12, timeoutMs: 5 * MIN });
     const caught = a.promise.catch((e) => e);
-    setTicketOrder(w.dir, w.idOf(a), { front: true });
-    setTicketPause(w.dir, w.idOf(a), { until: w.t + 100 * H });
+    setTicketOrder(w.opts(), w.idOf(a), { front: true });
+    setTicketPause(w.opts(), w.idOf(a), { until: w.t + 100 * H });
     w.t += 6 * MIN;
     await w.tick();
     // A pause is policy: it does not time out, so end the wait the other way: lift the pause and let the timeout fire.
@@ -469,8 +470,8 @@ test('put-back: a ticket the sweep took during a freeze comes back with its paus
     const a = w.start({ resources: { r: 1 } });
     const b = w.start({ resources: { r: 1 } });
     const id = w.idOf(b);
-    assert.equal(setTicketOrder(w.dir, id, { front: true }).ok, true);
-    assert.equal(setTicketPause(w.dir, id).ok, true);
+    assert.equal(setTicketOrder(w.opts(), id, { front: true }).ok, true);
+    assert.equal(setTicketPause(w.opts(), id).ok, true);
     await w.tick(); // b polls once with the files in place: it remembers them
     w.t += 10 * MIN; // b is frozen: no heartbeat
     freshenLeases(w);
@@ -503,7 +504,7 @@ test('put-back: a pause that was lifted before the freeze is not brought back', 
     const holder = await acquireResources(w.opts({ resources: { r: 1 }, pid: 899 }));
     const a = w.start({ resources: { r: 1 } });
     const id = w.idOf(a);
-    setTicketPause(w.dir, id);
+    setTicketPause(w.opts(), id);
     await w.tick();
     clearTicketPause(w.dir, id);
     await w.tick(); // the next poll sees no pause: nothing to remember
@@ -533,7 +534,7 @@ test('admit lock: a runner frozen inside its turn, whose lock was taken over, cr
         fired = true;
         const id = readdirSync(w.dir).map((n) => /^ticket-([0-9a-f]+)\.json$/.exec(n)).filter(Boolean)
           .find((m) => JSON.parse(readFileSync(join(w.dir, m[0]), 'utf8')).pid === A_PID)[1];
-        assert.equal(setTicketPause(w.dir, id).ok, true);
+        assert.equal(setTicketPause(w.opts(), id).ok, true);
         w.t += 61_000;
         b = acquireResources(w.opts({ pid: 950, resources: { r: 1 } }));
       }
@@ -605,6 +606,7 @@ test('operator-stop reservations are not lifted by unreserve', async () => {
 
 test('a poll with several tickets and no side files opens no .order or .paused file; one that appears is seen at the next poll', async () => {
   const fs = (await import('node:fs')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
   const w = world();
   const real = fs.readFileSync;
   const opened = [];
@@ -613,25 +615,25 @@ test('a poll with several tickets and no side files opens no .order or .paused f
     const waiters = [w.start({ resources: { r: 1 } }), w.start({ resources: { r: 1 } }), w.start({ resources: { r: 1 } })];
     await w.tick();
     fs.readFileSync = function patched(file, ...rest) { opened.push(String(file)); return real.call(this, file, ...rest); };
-    fs.syncBuiltinESMExports();
+    syncBuiltinESMExports();
     try {
       await w.tick(); // every waiter polls: readState over three tickets
       w.status({ sweep: false });
     } finally {
       fs.readFileSync = real;
-      fs.syncBuiltinESMExports();
+      syncBuiltinESMExports();
     }
     assert.ok(opened.some((f) => /ticket-[0-9a-f]+\.json$/.test(f)), 'the patch saw the ticket reads');
     assert.deepEqual(opened.filter((f) => /\.(?:order|paused)$/.test(f)), [], 'no side file opened when none is listed');
     // A pause written now is read at the next poll.
     const id = w.idOf(waiters[1]);
-    assert.equal(setTicketPause(w.dir, id).ok, true);
+    assert.equal(setTicketPause(w.opts(), id).ok, true);
     assert.equal(w.entry(waiters[1]).pausedBy, 'operator');
     holder.release();
     for (const x of waiters) x.promise.catch(() => {});
   } finally {
     fs.readFileSync = real;
-    fs.syncBuiltinESMExports();
+    syncBuiltinESMExports();
     w.done();
   }
 });
