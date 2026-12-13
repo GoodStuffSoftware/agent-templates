@@ -76,6 +76,7 @@ const USAGE = [
   '       resource-queue.mjs sweep',
   '       resource-queue.mjs reap --dry-run [--json]    show which leftover processes of finished leases would be stopped (stops nothing, writes nothing)',
   '       resource-queue.mjs push-light <repo folder> <file> [<file>...] | --list | --remove <repo folder>    approve a repository\'s pre-push hook as light (no end-to-end slot) while those files stay as read',
+  '       resource-queue.mjs app [--no-open]    open the live queue page in its own window (read only; it closes itself after the window does; --no-open prints the address instead)',
   '       resource-queue.mjs install-launcher',
 ].join('\n');
 
@@ -928,6 +929,7 @@ export async function cli(argv, io = {}) {
       return 0;
     }
     if (cmd === 'push-light') return pushLightCommand(rest, { env, out, err, cwd: io.cwd ?? process.cwd() });
+    if (cmd === 'app') return (await import('./queue-app.mjs')).run(rest, { env, out, err });
     if (cmd === 'install-launcher') {
       const r = installLauncher(env);
       out(`${launcherPath(env)}: ${r}`);

@@ -1,0 +1,244 @@
+#!/usr/bin/env node
+// The queue app: a live, read-only page of the resource queue, in its own window.
+//
+//   node queue-app.mjs [--no-open] [--foreground]      (also: resource-queue.mjs app [--no-open])
+//
+// Default: starts a small local server in the background (detached, no console, no output) and opens the page
+// as an app window (Edge or Chrome with --app=<url>, else the system's default browser). The command returns at
+// once. The server ends by itself 10 s after the last window closes, or after 60 s if no window ever opened.
+// --no-open: print the address (it carries the key) instead of opening a window.
+// --foreground: run the server in this terminal (tests, debugging); Ctrl-C ends it.
+//
+// The key. A random key is made by the background server and sent to this command over a pipe that only the two
+// of them hold. It reaches the browser in the address (http://127.0.0.1:<port>/#k=<key>): the part after # is
+// never sent to a server, but the address is on the browser's command line, which other processes of the same
+// user can read (they can also read the ledger itself). It is never written to a file or a log, and the page
+// moves it to sessionStorage and removes it from the address bar. Everything the server shows is read only:
+// the ledger is read without sampling, sweeping, alerts or a lock.
+//
+// Test seams (environment): QUEUE_APP_IDLE_MS, QUEUE_APP_START_MS shorten the two end timers.
+
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { cpus, platform as osPlatform } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const LIB = join(HERE, 'lib', 'queue-app');
+const SELF = fileURLToPath(import.meta.url);
+
+// ---------------------------------------------------------------- busy cores from our own cpu times
+
+/** Busy cores between two calls: cpu times are read now and compared with the previous reading. null until known. */
+export function createCpuMeter({ read = cpus, now = Date.now, minGapMs = 500 } = {}) {
+  const snap = () => {
+    let busy = 0; let total = 0;
+    const list = read();
+    for (const c of list) {
+      const t = c.times ?? {};
+      const all = (t.user ?? 0) + (t.nice ?? 0) + (t.sys ?? 0) + (t.idle ?? 0) + (t.irq ?? 0);
+      total += all; busy += all - (t.idle ?? 0);
+    }
+    return { busy, total, cores: list.length, at: now() };
+  };
+  let prev = null; let last = null;
+  try { prev = snap(); } catch { prev = null; }
+  return {
+    read() {
+      let cur;
+      try { cur = snap(); } catch { return last; }
+      if (!prev) { prev = cur; return last; }
+      if (cur.at - prev.at < minGapMs) return last; // a second window asking at once: same answer
+      const dTotal = cur.total - prev.total;
+      if (dTotal > 0 && cur.cores > 0) last = Math.round(((cur.busy - prev.busy) / dTotal) * cur.cores * 10) / 10;
+      prev = cur;
+      return last;
+    },
+  };
+}
+
+// ---------------------------------------------------------------- lazy modules
+
+async function importLib(name) {
+  const file = join(LIB, name);
+  if (!existsSync(file)) throw new Error(`the queue app is missing ${name}`);
+  return import(pathToFileURL(file).href);
+}
+
+// ---------------------------------------------------------------- opening a window
+
+const WIN_BROWSERS = [
+  ['PROGRAMFILES(X86)', 'Microsoft\\Edge\\Application\\msedge.exe'], ['PROGRAMFILES', 'Microsoft\\Edge\\Application\\msedge.exe'],
+  ['PROGRAMFILES', 'Google\\Chrome\\Application\\chrome.exe'], ['PROGRAMFILES(X86)', 'Google\\Chrome\\Application\\chrome.exe'],
+  ['LOCALAPPDATA', 'Google\\Chrome\\Application\\chrome.exe'],
+];
+const MAC_BROWSERS = [['Microsoft Edge', '/Applications/Microsoft Edge.app'], ['Google Chrome', '/Applications/Google Chrome.app']];
+const LINUX_BROWSERS = ['microsoft-edge', 'microsoft-edge-stable', 'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'];
+
+function onPath(name, env, exists) {
+  for (const d of String(env.PATH ?? env.Path ?? '').split(delimiter)) {
+    if (d && exists(join(d, name))) return join(d, name);
+  }
+  return null;
+}
+
+/** What to run to open `url`: { file, args, kind: 'app' | 'default' }. Pure (the seams say what exists). */
+export function planOpen(url, { platform = osPlatform(), env = process.env, exists = existsSync } = {}) {
+  if (platform === 'win32') {
+    for (const [v, rel] of WIN_BROWSERS) {
+      const base = env[v];
+      if (base && exists(join(base, rel))) return { file: join(base, rel), args: [`--app=${url}`], kind: 'app' };
+    }
+    return { file: 'rundll32.exe', args: ['url.dll,FileProtocolHandler', url], kind: 'default' };
+  }
+  if (platform === 'darwin') {
+    for (const [name, dir] of MAC_BROWSERS) {
+      if (exists(dir)) return { file: 'open', args: ['-na', name, '--args', `--app=${url}`], kind: 'app' };
+    }
+    return { file: 'open', args: [url], kind: 'default' };
+  }
+  for (const b of LINUX_BROWSERS) {
+    const found = onPath(b, env, exists);
+    if (found) return { file: found, args: [`--app=${url}`], kind: 'app' };
+  }
+  return { file: 'xdg-open', args: [url], kind: 'default' };
+}
+
+/** Open the page. The browser is a window program (no console of its own), so it is not asked to hide: hiding would hide the window. */
+export function openWindow(url, { spawnFn = spawn, ...plan } = {}) {
+  const p = planOpen(url, plan);
+  const child = spawnFn(p.file, p.args, { detached: true, stdio: 'ignore', windowsHide: p.kind === 'default' });
+  child.on?.('error', () => { /* no such program: the address was printed or can be run again */ });
+  child.unref?.();
+  return p;
+}
+
+// ---------------------------------------------------------------- the server, wired
+
+/** Start the server with the real reader, view and outside sampler. Returns the server handle. */
+export async function startWired({ env = process.env, startServer = null, startHelper = null } = {}) {
+  const [{ resourceStatus }, serverMod] = await Promise.all([
+    import('./ci-budget.mjs'),
+    startServer ? Promise.resolve({ startQueueServer: startServer }) : importLib('server.mjs'),
+  ]);
+  const meter = createCpuMeter();
+  const readStatus = () => resourceStatus({ sample: false, strays: false, sweep: false, alerts: false });
+
+  // view.mjs and outside.mjs are separate modules: a missing one is a clear message on the page, not a crash.
+  let viewMod = null; let viewErr = null;
+  try { viewMod = await importLib('view.mjs'); } catch (e) { viewErr = e; }
+  const buildView = (status) => {
+    if (!viewMod?.buildQueueView) throw new Error(`the queue view is not available (${viewErr?.message ?? 'view.mjs has no buildQueueView'})`);
+    return viewMod.buildQueueView({ status, busyCores: meter.read(), cores: cpus().length, now: Date.now() });
+  };
+
+  let outside = null;
+  try {
+    const mod = await importLib('outside.mjs');
+    let helper = null;
+    if (osPlatform() === 'win32') {
+      try { helper = (startHelper ?? (await import('./lib/win-proc.mjs')).startHelper)({ env }) ?? null; } catch { helper = null; }
+    }
+    const sampler = mod.createOutsideSampler({ helper, now: Date.now });
+    outside = {
+      sample: (o) => sampler.sample(o),
+      close: () => { try { sampler.close(); } finally { try { helper?.close(); } catch { /* gone */ } } },
+    };
+  } catch (e) {
+    const why = e.message;
+    outside = { sample: async () => { throw new Error(`the outside reading is not available (${why})`); }, close() {} };
+  }
+
+  const ms = (name) => { const n = Number(env[name]); return Number.isFinite(n) && n > 0 ? n : undefined; };
+  return serverMod.startQueueServer({
+    readStatus, buildView, outside, pageDir: join(LIB, 'page'), idleMs: ms('QUEUE_APP_IDLE_MS'), startMs: ms('QUEUE_APP_START_MS'),
+  });
+}
+
+// ---------------------------------------------------------------- background start
+
+/** Start the server in a background process; resolves with its address once it is listening. */
+function startInBackground({ env, nodePath = process.execPath, timeoutMs = 20_000 }) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(nodePath, [SELF, '--child'], { detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], env });
+    } catch (e) { reject(e); return; }
+    let buf = ''; let done = false;
+    const finish = (fn, v) => {
+      if (done) return;
+      done = true; clearTimeout(t);
+      try { child.stdout.destroy(); } catch { /* gone */ }
+      child.unref();
+      fn(v);
+    };
+    const t = setTimeout(() => { try { child.kill(); } catch { /* gone */ } finish(reject, new Error('the queue app did not start in time')); }, timeoutMs);
+    child.on('error', (e) => finish(reject, e));
+    child.on('exit', (code) => finish(reject, new Error(`the queue app stopped while starting (exit ${code})`)));
+    child.stdout.on('data', (d) => {
+      buf += d;
+      const nl = buf.indexOf('\n');
+      if (nl < 0) return;
+      try {
+        const msg = JSON.parse(buf.slice(0, nl));
+        if (msg.error) finish(reject, new Error(msg.error));
+        else finish(resolve, msg);
+      } catch { finish(reject, new Error('the queue app gave an unreadable start message')); }
+    });
+  });
+}
+
+// ---------------------------------------------------------------- command
+
+export async function run(argv, io = {}) {
+  const env = io.env ?? process.env;
+  const out = io.out ?? ((l) => process.stdout.write(`${l}\n`));
+  const err = io.err ?? ((l) => process.stderr.write(`${l}\n`));
+  const open = io.openWindow ?? openWindow;
+  const flags = new Set(argv);
+  for (const f of flags) {
+    if (!['--no-open', '--foreground', '--child'].includes(f)) {
+      err(`queue-app: unknown option "${f}"`);
+      err('usage: queue-app.mjs [--no-open] [--foreground]');
+      return 2;
+    }
+  }
+
+  // The background server itself: report the address to the starter over stdout, then keep serving.
+  if (flags.has('--child')) {
+    try {
+      const srv = await startWired({ env });
+      process.stdout.write(`${JSON.stringify({ url: srv.url, pageUrl: srv.pageUrl, port: srv.port })}\n`);
+      await srv.closed;
+      return 0;
+    } catch (e) {
+      try { process.stdout.write(`${JSON.stringify({ error: `the queue app could not start: ${e.message}` })}\n`); } catch { /* starter gone */ }
+      return 1;
+    }
+  }
+
+  try {
+    if (flags.has('--foreground')) {
+      const srv = await (io.startWired ?? startWired)({ env });
+      const stop = () => { srv.close(); };
+      process.once('SIGINT', stop); process.once('SIGTERM', stop);
+      if (flags.has('--no-open')) out(`Queue app: ${srv.pageUrl}`);
+      else { open(srv.pageUrl); out('Queue app: opened in a window (Ctrl-C ends it).'); }
+      await srv.closed;
+      process.off('SIGINT', stop); process.off('SIGTERM', stop);
+      return 0;
+    }
+    const started = await (io.startInBackground ?? startInBackground)({ env });
+    if (flags.has('--no-open')) out(`Queue app: ${started.pageUrl}`);
+    else { open(started.pageUrl); out('Queue app: opened in a window. It ends by itself after the window closes.'); }
+    return 0;
+  } catch (e) {
+    err(`queue-app: ${e.message}`);
+    return 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exitCode = await run(process.argv.slice(2));
+}
