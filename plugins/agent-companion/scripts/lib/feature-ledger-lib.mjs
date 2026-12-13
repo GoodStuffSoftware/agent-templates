@@ -733,7 +733,8 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
     const nT = driven && oc.kind === 'rate' ? oc.treated_n : treated.length; const nC = driven && oc.kind === 'rate' ? oc.control_n : control.length;
     const enough = nT >= minTreated;
     // can the sample show an effect of the size that matters? (trialPower); the driver's own interval, in units per session
-    const drv = driven ? { lo: oc.lo, hi: oc.hi, controlMean: oc.control_units } : { lo: u.lo, hi: u.hi, controlMean: u.control_mean };
+    // the default size is a share of a normal session's usage, also when an outcome counter drives (its own mean is only part of a session)
+    const drv = driven ? { lo: oc.lo, hi: oc.hi, controlMean: u.control_mean } : { lo: u.lo, hi: u.hi, controlMean: u.control_mean };
     const power = dd == null ? null : trialPower({ ...drv, diff: dd, nT, minTreated, size: sizeOf(id, control.map((s) => ids.get(s))) });
     const cant = enough && power && !power.powered;
     const skew = enough && leftOut.skewed; // the arms lost different shares of their sessions: the sessions kept are not alike

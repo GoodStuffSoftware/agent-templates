@@ -253,8 +253,10 @@ test('holdoutEstimates: treated = arm holdout, control = arm control; sessions w
 
 const build = (nTreated, { base = 'warn', mode = 'off', nControl = 60, prefix = 't' } = {}) => {
   const s = []; const rows = [];
-  for (let i = 0; i < nTreated; i++) { s.push([`${prefix}${i}`, 'p', 20 + (i % 3), 1]); rows.push(hrow(`${prefix}${i}`, 'standing_rules', 'holdout', base, mode)); }
-  for (let i = 0; i < nControl; i++) { s.push([`${prefix}c${i}`, 'p', 10 + (i % 3), 2]); rows.push(hrow(`${prefix}c${i}`, 'standing_rules', 'control', base, mode)); }
+  // Sessions of about 1000 units, the treated arm 10 higher: the default size that matters is 2% of a session (20 units), which a sample
+  // this tight can show. (At 10 to 22 units a session the default is 0.2 and 30 sessions cannot show it: the trial says can't tell.)
+  for (let i = 0; i < nTreated; i++) { s.push([`${prefix}${i}`, 'p', 1020 + (i % 3), 1]); rows.push(hrow(`${prefix}${i}`, 'standing_rules', 'holdout', base, mode)); }
+  for (let i = 0; i < nControl; i++) { s.push([`${prefix}c${i}`, 'p', 1010 + (i % 3), 2]); rows.push(hrow(`${prefix}c${i}`, 'standing_rules', 'control', base, mode)); }
   return { s, rows };
 };
 

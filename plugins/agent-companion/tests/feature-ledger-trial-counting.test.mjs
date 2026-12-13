@@ -114,7 +114,8 @@ test('c: rows of git_brief and struggle_detector from hooks that did not apply t
 test('a real difference between the arms still shows', () => {
   const map = {}; const rows = [];
   for (let i = 0; i < 40; i++) {
-    for (const [arm, base] of [['holdout', 30], ['control', 10]]) {
+    // sessions of about 1000 units: the default size that matters is 2% of that, which a sample this tight can show
+    for (const [arm, base] of [['holdout', 1030], ['control', 1010]]) {
       const sid = `${arm}-${i}`; map[sid] = sess(PROJ[i % 4], [[AT + 2 * MIN, base + (i % 5)]]);
       rows.push(row(sid, 'standing_rules', arm));
     }

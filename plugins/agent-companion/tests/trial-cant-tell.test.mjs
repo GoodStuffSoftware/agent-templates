@@ -182,3 +182,16 @@ test('gap: a difference clearly outside chance, far bigger than the feature shou
   assert.match(html, /far bigger than this feature should cause/);
   assert.ok(html.includes('standing_rules'));
 });
+
+test('d: a trial driven by an outcome counter takes the default size from a normal session, not from the counter', () => {
+  const mk = (arm, i, count) => { const s = sess(PROJ[i % 4], 100); s.outcomes = { git_state_calls: { count, units: 0 } }; return [`${arm}-${i}`, s]; };
+  const map = new Map(); const rows = [];
+  for (let i = 0; i < 40; i++) {
+    map.set(...mk('holdout', i, 4 + (i % 3))); map.set(...mk('control', i, 1 + (i % 3)));
+    for (const arm of ['holdout', 'control']) rows.push({ v: 2, rev: 2, session_id: `${arm}-${i}`, feature: 'git_brief', arm, base: 'true', mode: arm === 'holdout' ? 'false' : 'true', _t: AT });
+  }
+  const [e] = holdoutEstimates({ scan: { sessions: map, injections: [], totalUnits: 8000, files: 1, denyRows: [] }, rows, total: 8000 });
+  assert.equal(e.net.driver, 'outcome');
+  assert.equal(e.power.size_source, 'default');
+  assert.ok(Math.abs(e.power.size - 0.02 * 100) < 1e-9, `2% of a 100-unit session, got ${e.power.size}`);
+});
