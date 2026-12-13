@@ -410,7 +410,7 @@ async function cmdRefill({ flags }) {
     const r = await runJob({ kind: 'refill', budgetMs: Number(flags.minutes) > 0 ? Number(flags.minutes) * 60000 : undefined });
     if (!r.ran) { out(`refill skipped (${r.reason})`); return 0; }
     const x = r.results[0] || {};
-    out(`refill: ${r.reason || 'done'}, ${x.files || 0} file(s) filled, ${x.failed || 0} left text-only, ${x.symbols || 0} symbol(s) in ${Date.now() - t0} ms; ${r.remaining || 0} still to go`);
+    out(`refill: ${r.reason || 'done'}, ${x.files || 0} file(s) filled, ${x.failed || 0} left text-only, ${x.symbols || 0} symbol(s) in ${Date.now() - t0} ms, store lock held ${x.lockMs || 0} ms in total (longest ${x.lockMaxMs || 0} ms); ${r.remaining || 0} still to go`);
     return 0;
   }
   const r = kickRefill();

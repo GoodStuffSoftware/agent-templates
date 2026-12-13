@@ -8,7 +8,7 @@ It replaces the opt-in code graph of 0.32.0 (the graphify tool, options `code_gr
 
 - Node with the built-in `node:sqlite` module and FTS5 (current Node LTS has both). Without it the index does nothing and every hook passes through.
 - Transcripts are compressed with zstd from `node:zlib` when it is there, and with gzip when it is not.
-- Tree-sitter grammars for the languages in your repos. They are not shipped. The first build downloads each one from the npm registry, checks it against the version and sha512 hash pinned in `config/code-index-grammars.json`, and keeps it under the plugin's state folder. A language whose grammar cannot be fetched or verified is indexed by identifiers only (search works, no outline) and retried at the next build.
+- Tree-sitter grammars for the languages in your repos. They are not shipped; see [Symbols and the parser](#symbols-and-the-parser). Until they are installed, search works on identifiers and file names only.
 - `git` on the path.
 
 The store is `code.db` (and `transcripts.db`) under the plugin's state folder, `code-index/`. That folder is outside the plugin folder, so it survives updates and is shared by every installed version. No code text is stored: snippets are read from the working file at query time.
@@ -35,6 +35,18 @@ All options default off or empty. Set them with `node scripts/settings.mjs set <
 `node scripts/code-index.mjs migrate` prints the settings that correspond to your old `code_graph*` values. It writes nothing.
 
 A first setup, for example: `code_store` on, `code_store_roots` set to your development folder, `code_index` on, `code_index_projects` set to the repos you want, then start a session. The session start kicks the first build.
+
+## Symbols and the parser
+
+Definitions, references and outlines come from tree-sitter. The parser is not shipped: a background build downloads it the first time it runs and again only when something is missing.
+
+- **When.** The detached build worker (and a whole-view or refill job) fetches before it parses; a small catch-up after an edit fetches after its own work, never while it holds the store lock. No hook downloads anything and no search waits for a download.
+- **What and how big.** The `web-tree-sitter` runtime and one package per language family (JavaScript, TypeScript and TSX, Python, C and C++, C#, Go, Rust, Java), about 17 MB on disk under `<state>/code-index/grammars/`, kept after the first fetch and shared by every version of the plugin. Only the `.wasm` files, the runtime scripts and `queries/tags.scm` are extracted; nothing from a package is run.
+- **Pinned hashes.** `config/code-index-grammars.json` pins an exact version and a sha512 hash for each package. A download that does not match its hash is refused and nothing is kept; a folder left half-written by a stopped run does not count as installed.
+- **Failures wait.** After a failed try (offline, a bad hash, an error from the registry) the next try waits 10 minutes, then 20, doubling to 6 hours. One download runs at a time across sessions and worktrees. In the meantime the index stays text-only and `search --kind text`, `--kind file` and grep work.
+- **Old stores.** Files stored without symbols (built before the parser was installed) are given theirs by a background refill. It parses outside the store lock and takes the lock only for each short write, so a build or catch-up gets in between. `refill --direct [--minutes N]` runs one now; `grammars --fetch` fetches now.
+- **Off switches.** Turn `code_store` off and nothing runs. To keep the index text-only and make no download at all, set `AGENT_COMPANION_GRAMMAR_FETCH_NO_NET=1` in the environment (`0` or unset allows it).
+- **What an empty answer says.** An empty `search --kind def`, `--kind refs` or `outline` answer ends with a note when the parser is missing (`symbols are off (parser not installed: <reason>)`), is still filling (`symbols are still filling (N file(s) to go)`) or lacks one language (`no grammar installed yet for <languages>`). Without a note, an empty answer means the name is not defined in the indexed files. `status` shows the same state on one line: `symbols: on | filling | OFF`.
 
 ## The command line
 

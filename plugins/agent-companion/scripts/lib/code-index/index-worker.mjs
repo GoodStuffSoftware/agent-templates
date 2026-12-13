@@ -285,7 +285,7 @@ async function runRefill(job, opts) {
     const limit = Number(job.batch ?? opts.batch ?? REFILL_BATCH);
     const wait = Number(opts.lockWaitMs ?? REFILL_LOCK_WAIT_MS);
     const t0 = Date.now();
-    const tot = { files: 0, failed: 0, symbols: 0, batches: 0 };
+    const tot = { files: 0, failed: 0, symbols: 0, batches: 0, lockMs: 0, lockMaxMs: 0 };
     let remaining = refillCounts(db, st.languages).pending;
     while (remaining > 0 && Date.now() - t0 < budget) {
       // Parse first with no lock (the slow part), then take the store lock only for the one short write transaction.
@@ -296,14 +296,15 @@ async function runRefill(job, opts) {
       while (!held && Date.now() < deadline) { await sleep(100); held = takeLock({ kind: 'refill' }, lp); }
       if (!held) { log('refill: index lock busy, stopping until the next kick'); break; }
       const undo = adoptLock(db, lp);
+      const lockT0 = Date.now();
       let r;
       try { r = refillWrite(db, prep.jobs); }
-      finally { undo(); dropLock(lp); }
+      finally { undo(); dropLock(lp); const held = Date.now() - lockT0; tot.lockMs += held; tot.lockMaxMs = Math.max(tot.lockMaxMs, held); }
       tot.files += r.filled; tot.failed += r.failed; tot.symbols += r.symbols; tot.batches++;
       remaining = refillCounts(db, st.languages).pending;
       await sleep(opts.gapMs ?? VIEWS_GAP_MS);
     }
-    return { ran: true, results: [{ files: tot.files, failed: tot.failed, symbols: tot.symbols, batches: tot.batches, ms: Date.now() - t0 }], remaining, progress: tot.files + tot.failed };
+    return { ran: true, results: [{ files: tot.files, failed: tot.failed, symbols: tot.symbols, batches: tot.batches, lockMs: tot.lockMs, lockMaxMs: tot.lockMaxMs, ms: Date.now() - t0 }], remaining, progress: tot.files + tot.failed };
   } catch (e) {
     log(`job refill failed: ${String(e?.message || e).slice(0, 200)}`);
     return { ran: false, reason: `failed:${String(e?.message || e).slice(0, 120)}` };
@@ -363,7 +364,7 @@ async function main(argv) {
   let r;
   try { r = await runJob(job); } finally { releasePending(job.pending); }
   const done = (r.results || []).reduce((n, x) => n + (x.files || 0), 0);
-  if (job.kind === 'refill') log(`job refill: ${r.ran ? `${r.reason || 'done'}, ${r.results.map((x) => `${x.files} file(s) filled, ${x.failed} left without symbols, ${x.symbols} symbol(s), ${x.batches} batch(es), ${x.ms} ms`).join('')}${r.remaining ? `; ${r.remaining} still waiting` : ''}` : `skipped (${r.reason})`}`);
+  if (job.kind === 'refill') log(`job refill: ${r.ran ? `${r.reason || 'done'}, ${r.results.map((x) => `${x.files} file(s) filled, ${x.failed} left without symbols, ${x.symbols} symbol(s), ${x.batches} batch(es), ${x.ms} ms, store lock held ${x.lockMs} ms in total (longest ${x.lockMaxMs} ms)`).join('')}${r.remaining ? `; ${r.remaining} still waiting` : ''}` : `skipped (${r.reason})`}`);
   else log(`job ${job.kind}: ${r.ran ? `done, ${r.results.length} view(s), ${done} file(s)` : `skipped (${r.reason})`}`);
   try { unlinkSync(jobFile); } catch { /* gone */ }
   // Next work, after this worker's marker is gone: a refill continues while it makes progress (capped chain); a build or a fresh grammar
