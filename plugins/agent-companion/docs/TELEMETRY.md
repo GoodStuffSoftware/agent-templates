@@ -465,7 +465,7 @@ Written by `hooks/subagent-context.mjs` (and, for `end-block` and `return`, `hoo
 | `tokens` | number | its context size at that request (input + cache read + cache write) |
 | `limit` | string | `soft`, `hard`, or `warn` (0.31.65: the once-only warn line, `subagent_context_warn_tokens`) |
 | `limit_tokens` | number | that limit as set |
-| `action` | string | `notice` (first soft notice), `warn` (0.31.65: keep-the-handoff-file-current line, below the handoff line; not counted as a notice), `repeat` (a later one, every +`subagent_context_notice_repeat_tokens`), `deny` (hard limit, with `tool`), `end-block` (the one end-of-run request to write the handoff), `return` (0.31.61: the worker ended with `DONE: partial, handoff at <path>` and the lead was told, once, to spawn a fresh worker; `limit` is `soft`, `tokens` is null when the transcript had no reading) |
+| `action` | string | `notice` (first soft notice), `warn` (0.31.65: keep-the-handoff-file-current line, below the handoff line; not counted as a notice), `repeat` (a later one, every +`subagent_context_notice_repeat_tokens`), `deny` (hard limit, with `tool`), `end-block` (the one end-of-run request to write the handoff), `return` (0.31.61: the worker ended with `DONE: partial, handoff at <path>` and the lead was told, once, to spawn a fresh worker; since 0.36.20 also when it closed with `STATUS: partial` and a `Handoff:` line or the exact words naming a `.md` file it wrote itself, whatever the file's name; `limit` is `soft`, `tokens` is null when the transcript had no reading) |
 | `tool` | string | only on `deny`: the tool that was denied |
 
 ### `long-runs.jsonl` (in `state/`, not `telemetry/`): one record per long-run crossing, plus one summary per ended long run

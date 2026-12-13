@@ -614,3 +614,79 @@ test('0.31.66 bashWritesHandoff matches the file NAME only: a directory called h
   assert.equal(bashWritesHandoff('cat > notes.md'), false);
   assert.equal(bashWritesHandoff(undefined), false);
 });
+
+// --- 0.36.20: the closing line is not always the exact words; the worker's own writes decide ---------------------
+// A worker that hit its limit closes with "STATUS: partial. Handoff at <path>" (the reporting contract's STATUS line first). The lead must still be told,
+// and a worker that only names the handoff it was started from, a done or blocked worker, or a placeholder must not be.
+const leadNoticeFor = ({ msg, body, mkFile = true, brief = 'go', file = 'task-handoff.md' }) => {
+  const fx = makeFixture();
+  try {
+    const { lead, agentFile } = layout(fx);
+    const hf = join(fx.dir, file).replace(/\\/g, '/');
+    if (mkFile) writeFileSync(hf, '# handoff\n');
+    writeFileSync(agentFile, user(brief.replace('{hf}', hf)) + turn('r1', 100000) + (body ? body(hf) : ''));
+    endRun(lead, msg(hf));
+    const t = text(runHook('hooks/runaway-notice.mjs', { hook_event_name: 'UserPromptSubmit', session_id: SID, transcript_path: lead, prompt: 'go' }, { env: ON }));
+    return { told: t.includes('handed off:'), t, rows: rows().map((x) => x.action) };
+  } finally { fx.cleanup(); }
+};
+
+test('0.36.20 the lead is told when the worker wrote its own handoff and closed with STATUS: partial and a path in other words', () => {
+  const word = (hf) => `STATUS: partial. Handoff at ${hf}`;
+  let r = leadNoticeFor({ msg: word, body: (hf) => toolCall('Write', hf) + toolResult('toolu_w1') });
+  assert.equal(r.told, true, r.t); assert.deepEqual(r.rows, ['return']);
+  assert.match(r.t, /handoff at .*task-handoff\.md/);
+  r = leadNoticeFor({ msg: (hf) => `STATUS: partial. DONE: partial, handoff at ${hf}`, body: null });
+  assert.equal(r.told, true, 'the exact words after a STATUS: partial prefix need no extra proof');
+  r = leadNoticeFor({ msg: (hf) => `STATUS: partial\nFILES: x.mjs\nHandoff: \`${hf}\``, body: (hf) => toolCall('Edit', hf) + toolResult('toolu_w1') });
+  assert.equal(r.told, true, 'a path on its own line, the worker edited it');
+  r = leadNoticeFor({ msg: word, body: (hf) => bashCall(`cat > ${hf} <<EOF\nnotes\nEOF`) + toolResult('toolu_b1') });
+  assert.equal(r.told, true, 'a handoff written through a shell command counts as the worker\'s own');
+});
+
+test('0.36.20 the lead is not told: no own write, the handoff it started from, a failed write, a done or blocked worker, a placeholder, a file that is gone', () => {
+  const word = (hf) => `STATUS: partial. Handoff at ${hf}`;
+  const told = (o) => leadNoticeFor(o).told;
+  assert.equal(told({ msg: word, body: null }), false, 'names a file it never wrote');
+  assert.equal(told({ msg: (hf) => `STATUS: partial. DONE: partial, handoff at ${hf}`, body: null, brief: 'continue from {hf}' }), false, 'the handoff it was started from');
+  assert.equal(told({ msg: word, body: (hf) => toolCall('Write', hf) + toolResult('toolu_w1', true) }), false, 'the write failed');
+  assert.equal(told({ msg: (hf) => `STATUS: done\nDONE: partial, handoff at ${hf}`, body: (hf) => toolCall('Write', hf) + toolResult('toolu_w1') }), false, 'a done worker');
+  assert.equal(told({ msg: (hf) => `STATUS: blocked\nHandoff at ${hf}`, body: (hf) => toolCall('Write', hf) + toolResult('toolu_w1') }), false, 'a blocked worker');
+  assert.equal(told({ msg: () => 'STATUS: partial. Handoff at <path>', body: (hf) => toolCall('Write', hf) + toolResult('toolu_w1') }), false, 'a placeholder');
+  assert.equal(told({ msg: word, body: (hf) => toolCall('Write', hf) + toolResult('toolu_w1'), mkFile: false }), false, 'the hook still checks that the file exists');
+  assert.equal(told({ msg: (hf) => `STATUS: partial\nNotes in ${hf.replace('task-handoff', 'task-detail')}`, body: null }), false, 'a detail file is not a handoff');
+});
+
+test('0.36.20 SubagentStop: a worker past the soft limit that closed with STATUS: partial and its own handoff path is not asked to write another', () => {
+  const fx = makeFixture();
+  try {
+    const { lead, agentFile } = layout(fx);
+    const hf = join(fx.dir, 'task-handoff.md').replace(/\\/g, '/');
+    writeFileSync(hf, '# handoff\n');
+    writeFileSync(agentFile, user('go') + turn('r1', 120000) + toolCall('Write', hf) + toolResult('toolu_w1'));
+    assert.equal(endRun(lead, `STATUS: partial. Handoff at ${hf}`).stdout.trim(), '');
+    assert.equal(rows().some((x) => x.action === 'end-block'), false);
+  } finally { fx.cleanup(); }
+});
+
+test('0.36.20 a declared file counts whatever its name when the worker wrote it (the exact words or a Handoff label); a state file only mentioned does not', () => {
+  const o = { file: 'pd8-build-state.md' };
+  const wrote = (hf) => toolCall('Write', hf) + toolResult('toolu_w1');
+  const t = (x) => leadNoticeFor({ ...o, ...x });
+  let r = t({ msg: (hf) => `STATUS: partial. DONE: partial, handoff at ${hf}`, body: wrote });
+  assert.equal(r.told, true, r.t); assert.deepEqual(r.rows, ['return']); assert.match(r.t, /handoff at .*pd8-build-state\.md/);
+  assert.equal(t({ msg: (hf) => `DONE: partial, handoff at ${hf}`, body: (hf) => bashCall(`cat > ${hf} <<EOF\nx\nEOF`) + toolResult('toolu_b1') }).told, true, 'a shell write of a non-handoff name');
+  assert.equal(t({ msg: (hf) => `STATUS: partial\nHandoff: \`${hf}\``, body: (hf) => toolCall('Edit', hf) + toolResult('toolu_w1') }).told, true, 'a Handoff label');
+  assert.equal(t({ msg: (hf) => `STATUS: partial. Handoff at ${hf}`, body: wrote }).told, true, 'a Handoff at label');
+  for (const [why, x] of Object.entries({
+    'not written by the worker (exact words)': { msg: (hf) => `STATUS: partial. DONE: partial, handoff at ${hf}`, body: null },
+    'not written by the worker (label)': { msg: (hf) => `STATUS: partial\nHandoff: ${hf}`, body: null },
+    'only mentioned in prose': { msg: (hf) => `STATUS: partial\nthe state is in ${hf}`, body: wrote },
+    'only in a FILES list': { msg: (hf) => `STATUS: partial\nFILES: ${hf}, a.mjs`, body: wrote },
+    'a State label': { msg: (hf) => `STATUS: partial\nState: ${hf}`, body: wrote },
+    'the write failed': { msg: (hf) => `STATUS: partial. DONE: partial, handoff at ${hf}`, body: (hf) => toolCall('Write', hf) + toolResult('toolu_w1', true) },
+    'a blocked worker': { msg: (hf) => `STATUS: blocked\nHandoff: ${hf}`, body: wrote },
+    'a placeholder': { msg: () => 'STATUS: partial\nHandoff: <path>.md', body: wrote },
+    'the file is gone (the disk check stays)': { msg: (hf) => `STATUS: partial. DONE: partial, handoff at ${hf}`, body: wrote, mkFile: false },
+  })) assert.equal(t(x).told, false, why);
+});
