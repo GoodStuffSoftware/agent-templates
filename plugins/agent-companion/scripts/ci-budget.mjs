@@ -1483,6 +1483,7 @@ function withAdmit(ctx, fn) {
   for (let turn = 1; ; turn += 1) {
     try { return withAdmitOnce(ctx, fn); } catch (err) {
       if (err.code !== 'EADMITLOST' || turn >= ADMIT_LOST_TRIES) throw err;
+      if (ctx.lockDeadline && Date.now() > ctx.lockDeadline) { const b = new Error('ci-budget: the queue lock was busy'); b.code = 'EADMITBUSY'; throw b; }
     }
   }
 }
@@ -1490,6 +1491,7 @@ function withAdmitOnce(ctx, fn) {
   const file = join(ctx.dir, 'admit.lock');
   const token = newId();
   for (let tries = 0; ; tries += 1) {
+    if (ctx.lockDeadline && Date.now() > ctx.lockDeadline) { const b = new Error('ci-budget: the queue lock was busy'); b.code = 'EADMITBUSY'; throw b; }
     try {
       writeFileSync(file, JSON.stringify({ pid: ctx.pid, at: ctx.now(), token }), { flag: 'wx' });
       break;
@@ -3621,8 +3623,18 @@ const PLAIN_ID_RE = /^[0-9a-f]{12}$/;
 // A ledger argument is the folder, or an object of makeCtx options (a ctx's own opts, with seams). Never throws.
 function ctlCtx(ledger) {
   const o = typeof ledger === 'string' ? { dir: ledger } : { ...(ledger ?? {}) };
-  return makeCtx({ ...o, log: () => {}, registerExit: false });
+  const ctx = makeCtx({ ...o, log: () => {}, registerExit: false });
+  ctx.lockWaitMs = Number(o.lockWaitMs) > 0 ? Number(o.lockWaitMs) : SETTER_LOCK_WAIT_MS;
+  ctx.afterCtlWrite = typeof o.afterCtlWrite === 'function' ? o.afterCtlWrite : null; // test seam: a freeze between the write and the check
+  return ctx;
 }
+// A setter is called by the app's server, which must not freeze: it waits for the admit lock this long (real time), then says busy.
+const SETTER_LOCK_WAIT_MS = 3000;
+function setterAdmit(ctx, fn) {
+  ctx.lockDeadline = Date.now() + ctx.lockWaitMs;
+  try { return withAdmit(ctx, fn); } finally { ctx.lockDeadline = 0; }
+}
+const BUSY = { ok: false, error: 'The queue is busy. Try again.', code: 'busy' };
 // Checks shared by the setters: a plain id, and a ticket that exists (a side file for a missing ticket would be an orphan).
 function ctlTicket(ctx, id) {
   if (typeof id !== 'string' || !PLAIN_ID_RE.test(id)) return { error: `bad ticket id "${String(id).slice(0, 40)}" (the 12-character hex id from status)`, code: 'bad-id' };
@@ -3735,7 +3747,7 @@ export function setTicketCancel(ledger, id) {
     if (typeof id !== 'string' || !PLAIN_ID_RE.test(id)) return { ok: false, error: `bad ticket id "${String(id).slice(0, 40)}" (the 12-character hex id from status)`, code: 'bad-id' };
     let out;
     try {
-      out = withAdmit(ctx, () => {
+      out = setterAdmit(ctx, () => {
         const c = ctlTicket(ctx, id);
         if (c.error) {
           const started = readState(ctx, { reclaim: false }).leases.some((l) => l.tid === id);
@@ -3743,11 +3755,18 @@ export function setTicketCancel(ledger, id) {
         }
         if (num(c.ticket.ctl) < CTL_VERSION || c.ticket.kind !== 'run') return { ok: false, error: `ticket ${id} belongs to a runner from an older version (or is not a queued run) and cannot be cancelled`, code: 'no-ctl' };
         if (readState(ctx, { reclaim: false }).leases.some((l) => l.tid === id)) return { ok: false, error: `job ${id} started already; it cannot be cancelled now`, code: 'started' };
-        writeAtomic(ctx, join(ctx.dir, `ticket-${id}.cancel`), { at: ctx.now(), by: OPERATOR });
+        const file = join(ctx.dir, `ticket-${id}.cancel`);
+        writeAtomic(ctx, file, { at: ctx.now(), by: OPERATOR });
+        if (ctx.afterCtlWrite) { const f = ctx.afterCtlWrite; ctx.afterCtlWrite = null; f(); }
+        // This setter may have frozen after the check: the lock may be another's now and the job started. Only a cancel written
+        // under a lock still ours, on a ticket still there, is an ok; otherwise take it back.
+        if (!admitStillOurs(ctx)) { tryUnlink(file); throw admitLostError(); }
+        if (!existsSync(join(ctx.dir, `ticket-${id}.json`))) { tryUnlink(file); return { ok: false, error: `job ${id} started already; it cannot be cancelled now`, code: 'started' }; }
         return { ok: true };
       });
     } catch (err) {
-      return { ok: false, error: err.code === 'EADMITLOST' ? 'the queue was busy; try again' : `the ledger is not writable (${err.code || err.message})`, code: err.code === 'EADMITLOST' ? 'busy' : 'io' };
+      if (err.code === 'EADMITLOST' || err.code === 'EADMITBUSY') return BUSY;
+      return { ok: false, error: `the ledger is not writable (${err.code || err.message})`, code: 'io' };
     }
     return out;
   } catch (err) { return { ok: false, error: `the ledger is not writable (${err.code || err.message})`, code: 'io' }; }

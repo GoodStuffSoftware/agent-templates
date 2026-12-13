@@ -250,3 +250,74 @@ test('order: over mixed queues, no sequence of moves, fronts and clears makes tw
     } finally { w.done(); }
   }
 });
+
+// ---------------------------------------------------------------- 3 and 8: the setter under the lock
+
+const TOKEN_HEX = () => ['f', 'e', 'd', 'c'].join('').repeat(3);
+
+test('cancel setter: frozen after its write while the job started: it does not say ok and leaves no cancel behind', async () => {
+  const w = world();
+  try {
+    const holder = await acquireResources(w.opts({ resources: { r: 1 }, pid: 1 }));
+    const a = w.start({ resources: { r: 1 } });
+    await w.tick();
+    const id = w.idOf(a);
+    const leaseName = w.files(/^lease-[0-9a-f]+\.json$/)[0];
+    const hook = () => {
+      // while the setter was frozen: its lock was taken over, the job got its grant, the ticket is gone
+      writeFileSync(join(w.dir, 'admit.lock'), JSON.stringify({ pid: 4242, at: w.t, token: 'other' }));
+      const l = JSON.parse(readFileSync(join(w.dir, leaseName), 'utf8'));
+      writeFileSync(join(w.dir, `lease-${TOKEN_HEX()}.json`), JSON.stringify({ ...l, id: TOKEN_HEX(), pid: a.pid, tid: id }));
+      rmSync(join(w.dir, `ticket-${id}.json`));
+      rmSync(join(w.dir, 'admit.lock')); // and the other turn ended
+    };
+    const r = setTicketCancel(w.opts({ afterCtlWrite: hook }), id);
+    assert.equal(r.ok, false, 'a job that started is not cancelled');
+    assert.equal(r.code, 'started');
+    assert.deepEqual(w.files(/\.cancel$/), [], 'the cancel file was taken back');
+    holder.release();
+    a.promise.catch(() => {});
+  } finally { w.done(); }
+});
+
+test('cancel setter: the lock was taken over but the job still waits: the cancel is written again under a lock that is ours', async () => {
+  const w = world();
+  try {
+    const holder = await acquireResources(w.opts({ resources: { r: 1 }, pid: 1 }));
+    const a = w.start({ resources: { r: 1 } });
+    await w.tick();
+    const id = w.idOf(a);
+    const hook = () => {
+      writeFileSync(join(w.dir, 'admit.lock'), JSON.stringify({ pid: 4242, at: w.t, token: 'other' }));
+      rmSync(join(w.dir, 'admit.lock'));
+    };
+    const r = setTicketCancel(w.opts({ afterCtlWrite: hook }), id);
+    assert.equal(r.ok, true);
+    assert.ok(existsSync(join(w.dir, `ticket-${id}.cancel`)));
+    assert.equal(existsSync(join(w.dir, 'admit.lock')), false, 'the lock is released');
+    holder.release();
+    await w.tick(); await w.tick();
+    assert.equal(a.err?.code, 'ECANCELLED');
+  } finally { w.done(); }
+});
+
+test('cancel setter: a lock held by a live process makes it answer busy within the wait limit and change nothing', async () => {
+  const w = world();
+  try {
+    const holder = await acquireResources(w.opts({ resources: { r: 1 }, pid: 1 }));
+    const a = w.start({ resources: { r: 1 } });
+    await w.tick();
+    const id = w.idOf(a);
+    writeFileSync(join(w.dir, 'admit.lock'), JSON.stringify({ pid: 4242, at: w.t, token: 'other' }));
+    const t0 = Date.now();
+    const r = setTicketCancel(w.opts({ lockWaitMs: 100 }), id);
+    assert.equal(r.ok, false);
+    assert.equal(r.code, 'busy');
+    assert.ok(Date.now() - t0 < 2500, 'it did not wait for the 60 s of a runner');
+    assert.deepEqual(w.files(/\.cancel$/), []);
+    assert.ok(existsSync(join(w.dir, 'admit.lock')), 'the other\'s lock is untouched');
+    rmSync(join(w.dir, 'admit.lock'));
+    holder.release();
+    a.promise.catch(() => {});
+  } finally { w.done(); }
+});
