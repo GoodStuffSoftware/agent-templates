@@ -5,7 +5,7 @@
 // only reports; the audit itself is Claude Code's own `/doctor prompt-audit <path>` (a command of Claude Code, not of this plugin; it needs
 // Claude Code 2.1.283 or later), and this file never runs it.
 //
-// The sets and their cadence are plain data (DEFAULT_SETS below). An operator overrides or adds sets in
+// The sets and their cadence are plain data (DEFAULT_SETS below). An operator can replace or add sets in
 // <state root>/config/prompt-audit-sets.json: { "sets": [ { "id", "label", "paths": [...], "due": {...}, "enabled": false? } ] }.
 // An entry with a shipped id replaces it; any other id is added. A path may start with {claude} (the Claude config folder),
 // {plugin} (this plugin) or {rules} (the standing-rules file), and a whole path segment may be `*` (every folder at that level).
