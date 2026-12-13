@@ -78,7 +78,7 @@ export function languageForExtension(ext, cfg = loadPins()) {
   return null;
 }
 
-/** Bump when an override query or the extraction rules change: it is part of content.parser (the `+qN` at its end). */
+/** Bump when a query file or the extraction rules change: it is part of content.parser (the `+qN` at its end). */
 export const QUERY_REV = 2;
 /**
  * A language whose queries changed later has its own revision here; every other language stays on QUERY_REV, so a change to one language
