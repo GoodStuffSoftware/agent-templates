@@ -13,7 +13,7 @@ import { makeWorld, settle } from './resource-queue-world.mjs';
 
 const keys = (o) => Object.keys(o).sort();
 
-const TOP = ['alerts', 'dir', 'foreign', 'generatedAt', 'legacyLocks', 'machine', 'ok', 'queue', 'recentClears', 'reservations', 'resources', 'schema', 'schemaVersion', 'strays'];
+const TOP = ['alerts', 'dir', 'foreign', 'generatedAt', 'legacyLocks', 'machine', 'ok', 'queue', 'recentClears', 'reservations', 'resources', 'schema', 'schemaVersion', 'stop', 'strays'];
 const MACHINE = ['busyCores', 'chargedCores', 'cores', 'externalCores', 'freeRamMb', 'liveCapacity', 'loaded', 'oursCores', 'outsideCores', 'overageCores', 'ramReserveMb', 'totalRamMb'];
 const RESOURCE = ['capacity', 'free', 'held', 'holders', 'name'];
 const HOLDER = [
@@ -21,7 +21,7 @@ const HOLDER = [
   'releaseCommand', 'repo', 'session', 'stale', 'startedAt', 'stuck', 'testWorkers', 'tmp', 'units', 'worktree',
 ];
 const QUEUE = [
-  'alive', 'blockedBy', 'blockedReason', 'createdAt', 'group', 'heartbeatAt', 'id', 'kind', 'label', 'passedOver', 'paused', 'pausedBy', 'pausedUntil', 'pid', 'position', 'project', 'ramMb', 'repo', 'session',
+  'alive', 'blockedBy', 'blockedReason', 'createdAt', 'ctl', 'front', 'group', 'heartbeatAt', 'id', 'kind', 'label', 'passedOver', 'paused', 'pausedBy', 'pausedUntil', 'pid', 'position', 'project', 'ramMb', 'repo', 'session', 'sortAt',
   'waitedMs', 'wants', 'worktree',
 ];
 const CLEAR = ['at', 'evidence', 'id', 'label', 'pid', 'project', 'repo', 'resources', 'rule', 'session', 'type', 'worktree'];
