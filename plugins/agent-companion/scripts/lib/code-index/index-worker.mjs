@@ -176,7 +176,7 @@ export function startWorker(job, { env = process.env, spawn: spawnImpl = spawn }
     const plan = planWorker(jobFile, job, env);
     // A queued job is never started from inside another queued job (the queue ends everything a job started when it ends): what is spawned
     // here is the driver, which lives outside any lease and runs each queued slice in turn (see drive).
-    const child = spawnImpl(plan.file, plan.queued ? [SELF, '--drive', jobFile] : plan.args, { detached: true, windowsHide: true, stdio: 'ignore', env });
+    const child = spawnImpl(plan.file, plan.queued ? [SELF, '--drive', jobFile] : plan.args, { detached: true, windowsHide: true, stdio: 'ignore', env, ...(job.kind === 'wtview' ? { cwd: jobsDir() } : {}) });
     child.on('error', () => { releasePending(pending); });
     child.unref();
     if (pending) { if (child.pid) bindPending(pending, child.pid); else releasePending(pending); }

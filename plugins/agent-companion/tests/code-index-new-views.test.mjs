@@ -240,6 +240,19 @@ test('the pending marker: one job per folder at a time, several folders do not b
   assert.ok(spawns.length >= 3);
 });
 
+test('the job of a new worktree does not run in that worktree (on Windows a process whose cwd is a folder keeps it from being deleted)', { skip }, () => {
+  const marker = (r) => pendingPath('wtview', pendingScope({ kind: 'wtview', root: r }));
+  rmSync(marker(wtOut), { force: true });
+  const opts = [];
+  const fakeSpawn = (file, args, o) => { opts.push(o); return { pid: process.pid, on() {}, unref() {} }; };
+  assert.equal(startWorker({ kind: 'wtview', root: wtOut }, { env: { ...process.env, RESOURCE_QUEUE: '0' }, spawn: fakeSpawn }).started, true);
+  rmSync(marker(wtOut), { force: true });
+  assert.equal(opts.length, 1);
+  assert.ok(opts[0].cwd, 'the job is given a working folder of its own');
+  assert.notEqual(normPath(opts[0].cwd), normPath(wtOut));
+  assert.ok(existsSync(opts[0].cwd));
+});
+
 test('the wtview job gives the worktree its own view with the lock held for the store writes only; the answer is then its own, fresh, and from its own files', { skip }, async () => {
   await indexMain();
   for (const wt of [wtOut, wtIn]) {
