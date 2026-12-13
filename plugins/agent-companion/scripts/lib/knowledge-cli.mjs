@@ -14,6 +14,7 @@ import {
 } from '../../hooks/lib/knowledge-store.mjs';
 import { memoryRoot, loadOrBuildIndex, search, breadcrumb, displayText } from '../../hooks/lib/memory-index.mjs';
 import { dataDir } from '../../hooks/lib/context.mjs';
+import { appendLessons } from '../../hooks/lib/knowledge-lesson-log.mjs';
 
 export const COMMAND_DIR = join(dirname(fileURLToPath(import.meta.url)), 'knowledge-cmds');
 
@@ -187,6 +188,12 @@ const upsert = {
       if (v !== undefined) incoming[k] = v;
     }
     if (flags['deny-first'] === true) incoming.deny_first = true;
+    if (incoming.source?.by === 'agent') { // an agent's report is a lesson, never a record: it goes to the lesson log and knowledge.json is not touched
+      const src = incoming.source;
+      appendLessons([{ at: new Date().toISOString(), session: String(src.session ?? ''), agent_id: String(src.agent_id ?? ''), agent_type: String(src.agent_type ?? ''), role: String(src.role ?? ''), project: String(src.project ?? ''), text: incoming.text }]);
+      out('logged as a lesson (knowledge-lessons.jsonl); knowledge.json is unchanged. Only the operator turns a lesson into a record.');
+      return 0;
+    }
     const mode = str(flags.mode) || 'auto';
     if (!['auto', 'add', 'update', 'supersede'].includes(mode)) { err('--mode must be auto, add, update or supersede'); return 1; }
     const r = editKnowledge((recs) => upsertInto(recs, incoming, { mode }));

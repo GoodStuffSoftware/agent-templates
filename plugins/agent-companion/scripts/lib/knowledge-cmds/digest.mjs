@@ -33,7 +33,7 @@ export function buildDigest({ sinceMs = 7 * DAY, now = Date.now(), deadline } = 
   const records = loadKnowledge().records;
   const rows = readRows(PROMOTIONS_FILE, since);
   const count = (a) => rows.filter((r) => a.includes(r.action)).length;
-  const promotions = { promoted: count(['promote', 'auto-promote']), demoted: count(['demote']), activated: count(['activate', 'pending-activate']), retired: count(['pending-retire']) };
+  const promotions = { promoted: count(['promote']), demoted: count(['demote']) };
   const supersedes = records.filter((r) => r.status === 'superseded').length;
   const ignoredAll = readRows(IGNORED_FILE, now - Math.max(sinceMs, UPGRADE_WINDOW_DAYS * DAY));
   const ignored = {};
@@ -102,7 +102,7 @@ export function digestLine(d) {
   if (!total(d)) return '';
   const bits = [];
   const p = d.promotions;
-  if (p.promoted || p.demoted || p.activated || p.retired) bits.push(`${p.promoted} promoted, ${p.demoted} demoted, ${p.activated} activated, ${p.retired} retired`);
+  if (p.promoted || p.demoted) bits.push(`${p.promoted} promoted, ${p.demoted} demoted`);
   if (d.overlaps.length) bits.push(`${d.overlaps.length} overlap flag${d.overlaps.length === 1 ? '' : 's'}`);
   const ig = Object.values(d.ignored).reduce((a, b) => a + b, 0);
   if (ig) bits.push(`${ig} ignored`);
@@ -172,7 +172,7 @@ export const command = {
     if (json) { out(JSON.stringify(d, null, 2)); return 0; }
     const p = d.promotions;
     out(`Knowledge digest, last ${d.sinceDays} days`);
-    out(`promotions: ${p.promoted} promoted, ${p.demoted} demoted, ${p.activated} activated, ${p.retired} retired; ${d.supersedes} superseded record${d.supersedes === 1 ? '' : 's'} in the file`);
+    out(`promotions: ${p.promoted} promoted, ${p.demoted} demoted; ${d.supersedes} superseded record${d.supersedes === 1 ? '' : 's'} in the file`);
     out(`ignored: ${Object.keys(d.ignored).length ? Object.entries(d.ignored).map(([k, n]) => `${k} x${n}`).join(', ') : 'none'}`);
     out(`overlap flags: ${d.overlaps.length ? d.overlaps.map((o) => `${o.kind} ${o.ids.join(' / ')}`).join('; ') : 'none'}`);
     out(`proposed upgrades: ${d.upgrades.length ? d.upgrades.map((u) => `${u.id} ${u.from} -> ${u.to} (ignored ${u.ignored}x in ${UPGRADE_WINDOW_DAYS} days)`).join('; ') : 'none'}`);
