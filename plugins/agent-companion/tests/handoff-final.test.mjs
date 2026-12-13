@@ -1,7 +1,7 @@
 // The shared reading of "this final message is a planned handoff" (0.36.20): hooks/lib/handoff-final.mjs, used by the SubagentStop hook and release-watch.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { plannedHandoff, createEvidence, bashHandoffNames, handoffNamesIn, statusOf, plannedByLimit } from '../hooks/lib/handoff-final.mjs';
+import { plannedHandoff, createEvidence, bashHandoffNames, bashMdNames, handoffNamesIn, statusOf, plannedByLimit } from '../hooks/lib/handoff-final.mjs';
 
 const own = (...names) => new Set(names);
 const P = 'C:/w/tmp/task-handoff.md';
@@ -23,8 +23,10 @@ test('a path in other words needs the worker\'s own write; a partial with no STA
   const cases = [`STATUS: partial. Handoff at ${P}`, `STATUS: partial\nFILES: a.mjs\nHandoff: \`${P}\``, `STATUS: partial\nthe design is in ${P}.`, `STATUS: partial\nSee C:\\w\\tmp\\Task-Handoff.md for next steps`];
   for (const m of cases) {
     assert.equal(plannedHandoff(m), null, `no evidence: ${m}`);
-    assert.equal(plannedHandoff(m, { own: own('task-handoff.md') })?.form, 'named', m);
+    assert.ok(['named', 'declared'].includes(plannedHandoff(m, { own: own('task-handoff.md') })?.form), m);
   }
+  assert.equal(plannedHandoff(cases[0], { own: own('task-handoff.md') }).form, 'declared');
+  assert.equal(plannedHandoff(cases[2], { own: own('task-handoff.md') }).form, 'named');
   assert.equal(plannedHandoff(`Handoff at ${P}`, { own: own('task-handoff.md') }), null, 'no STATUS line, no exact words');
   assert.equal(plannedHandoff('STATUS: partial\nHandoff at <task>-handoff.md', { own: own('-handoff.md') }), null, 'a placeholder never counts');
 });
@@ -55,7 +57,38 @@ test('evidence: Write, Edit, shell redirect and tee count; a failed call, a Read
   ev.feed({ type: 'attachment', attachment: { type: 'hook_success', stdout: '{"hookSpecificOutput":{"additionalContext":"[agent-companion] Context at 163K: the record is at C:\\\\s\\\\auto\\\\ac-x-1234-auto-handoff.md; append at most 10 lines"}}' } });
   assert.equal(ev.written.has('ac-x-1234-auto-handoff.md'), false);
   assert.equal(ev.own.has('ac-x-1234-auto-handoff.md'), true);
-  assert.equal(plannedHandoff('STATUS: partial\nHandoff: C:/s/auto/ac-x-1234-auto-handoff.md', { own: ev.own })?.form, 'named');
+  assert.equal(plannedHandoff('STATUS: partial\nHandoff: C:/s/auto/ac-x-1234-auto-handoff.md', { own: ev.own })?.form, 'declared');
+  assert.deepEqual([...ev.writtenMd].sort(), ['a-handoff.md', 'c-handoff.md', 'd-handoff.md', 'notes.md'], 'writtenMd: any .md the worker wrote (a Write of a .ts file is not one)');
+});
+
+test('a declared file may have any name when the worker wrote it (the DONE words, or a Handoff label)', () => {
+  const S = 'C:/w/tmp/pd8-build-state.md';
+  const wrote = own('pd8-build-state.md');
+  for (const m of [`DONE: partial, handoff at ${S}`, `STATUS: partial. DONE: partial, handoff at ${S}`, `STATUS: partial\nHandoff: ${S}`, `STATUS: partial\n**Handoff:** \`${S}\``, `STATUS: partial. Handoff at ${S}`, `STATUS: partial\n- Handoff file: ${S}.`]) {
+    assert.equal(plannedHandoff(m), null, `not written: ${m}`);
+    assert.equal(plannedHandoff(m, { own: own('other-handoff.md') }), null, `another file written: ${m}`);
+    assert.equal(plannedHandoff(m, { own: wrote })?.path, S, m);
+  }
+  assert.equal(plannedHandoff(`DONE: partial, handoff at ${S}`, { own: wrote }).form, 'exact');
+  // still partial: a state file only mentioned (prose, FILES list, "State:" label), a quoted rule, a placeholder, a closing that is not partial
+  for (const m of [`STATUS: partial\nthe state is in ${S}`, `STATUS: partial\nFILES: ${S}, a.mjs`, `STATUS: partial\nState: ${S}`, `STATUS: partial\nNotes at ${S}`, 'STATUS: partial\nHandoff: <path>.md',
+    `STATUS: partial\nRule: "Handoff: ${S}" is what the lead reads`, `STATUS: done\nDONE: partial, handoff at ${S}`, `STATUS: blocked\nHandoff: ${S}`, `STATUS: fail\nHandoff: ${S}`, `Handoff: ${S}`]) {
+    assert.equal(plannedHandoff(m, { own: wrote }), null, m);
+  }
+  // the exists check still applies to a declared file
+  assert.equal(plannedHandoff(`DONE: partial, handoff at ${S}`, { own: wrote, exists: () => false }), null);
+  assert.equal(plannedHandoff(`STATUS: partial\nHandoff: ${S}`, { own: wrote, exists: () => false }), null);
+});
+
+test('evidence for a declared file: the shell write and the Edit of a non-handoff name, a failed write and a Read do not count', () => {
+  const use = (name, input, id) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] } });
+  const res = (id, err) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, is_error: err }] } });
+  const ev = createEvidence();
+  for (const o of [use('Write', { file_path: 'C:\\w\\Build-State.md' }, 'a'), res('a', false), use('Bash', { command: 'cat >> /w/notes/pd-detail.md <<EOF\nx\nEOF' }, 'b'), res('b', false),
+    use('Edit', { file_path: '/w/failed.md' }, 'c'), res('c', true), use('Read', { file_path: '/w/read.md' }, 'd'), use('Bash', { command: 'git diff > /w/out.txt' }, 'e')]) ev.feed(o);
+  assert.deepEqual([...ev.own].sort(), ['build-state.md', 'pd-detail.md']);
+  assert.equal(ev.written.size, 0, 'the limit rule and the end guard still read handoff names only');
+  assert.deepEqual(bashMdNames('echo x > /w/a.md && cat b.md | tee -a "/w/c.md"'), ['a.md', 'c.md']);
 });
 
 test('small helpers', () => {

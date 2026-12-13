@@ -2414,3 +2414,26 @@ test('0.36.20 partial-share: the verdict does not depend on the disk (every name
   const b = W.analyze({ T, nowMs: T + 3 * HOUR }).workers.base;
   assert.equal(b.plannedHandoffs, m.workers.since.plannedHandoffs, 'baseline plans the same workers');
 });
+
+test('0.36.20 partial-share: a declared handoff file counts whatever its name when the worker wrote it; a state file only mentioned stays partial', () => {
+  const S = 'C:/gone/tmp/pd8-build-state.md'; // never on disk
+  const put = (id, recs) => putWorker(id, [prompt71(0), ...recs]);
+  const wrote = (id, path = S) => [useRec(2, 'Write', { file_path: path, content: 'x' }, id), resRec(3, id)];
+  put('exactState', [...wrote('a1'), say(4, `STATUS: partial. DONE: partial, handoff at ${S}`)]);
+  put('exactStateOnly', [...wrote('a2'), say(4, `DONE: partial, handoff at ${S}`)]);
+  put('labelState', [...wrote('a3'), say(4, `STATUS: partial\nFILES: a.mjs\nHandoff: \`${S}\``)]);
+  put('shellState', [useRec(2, 'Bash', { command: `cat > ${S} <<EOF\nnotes\nEOF` }, 'a4'), resRec(3, 'a4'), say(4, `STATUS: partial. Handoff at ${S}`)]);
+  put('declaredNotWritten', [say(1, `STATUS: partial. DONE: partial, handoff at ${S}`)]);
+  put('labelNotWritten', [say(1, `STATUS: partial\nHandoff: ${S}`)]);
+  put('otherFileWritten', [...wrote('a5', 'C:/gone/tmp/other.md'), say(4, `STATUS: partial. DONE: partial, handoff at ${S}`)]);
+  put('prose', [...wrote('a6'), say(4, `STATUS: partial\nthe state is in ${S}`)]);
+  put('filesList', [...wrote('a7'), say(4, `STATUS: partial\nFILES: ${S}, a.mjs`)]);
+  put('failedWrite', [useRec(2, 'Write', { file_path: S, content: 'x' }, 'a8'), resRec(3, 'a8', true), say(4, `STATUS: partial. DONE: partial, handoff at ${S}`)]);
+  put('blockedLabel', [...wrote('a9'), say(4, `STATUS: blocked\nHandoff: ${S}`)]);
+  put('doneLabel', [...wrote('a10'), say(4, `STATUS: done\nDONE: partial, handoff at ${S}`)]);
+  put('placeholder', [...wrote('a11'), say(4, 'STATUS: partial\nRule: DONE: partial, handoff at <path>.md')]);
+  const ws = W.analyze({ T, nowMs: T + 3 * HOUR }).workers.since;
+  assert.equal(ws.finished, 13);
+  assert.equal(ws.plannedHandoffs, 4, 'the exact words, the exact words alone, a Handoff label, a shell write: each with the worker\'s own write');
+  assert.equal(ws.partialPct, +(100 * 7 / 9).toFixed(1), 'not planned: 7 partials (no write, another file written, prose, a FILES list, a failed write, a placeholder); the planned 4 leave both sides, blocked and done count in the 9');
+});
