@@ -475,20 +475,36 @@ export const HOLDOUT_ROW_REV_MIN = { git_brief: 2, struggle_detector: 2 };
 export const CANT_TELL = 'cant-tell';
 export const TRIAL_DEFAULT_SIZE = 0.02;
 export const TRIAL_SANE_FACTOR = 10;
-export function trialPower({ lo, hi, controlMean, nT, minTreated, size = null }) {
+//
+// One gap that rule leaves: a feature expected to cost 0.2 units that really costs 300 would read "can't tell" for ever and nobody would
+// look. So when the difference seen lies clearly outside chance (its 99% interval does not touch 0) although the sample cannot show the
+// expected size, the verdict stays "can't tell" and nothing is marked automatically, but the trial carries a note (power.unexplained,
+// power.note) that the status line and the page show: someone must look for the reason. The 99% interval is the 90% bootstrap interval
+// widened by z99/z90 on each side of the difference (a bootstrap of a few hundred draws is too coarse at the 0.5% tail).
+const Z90 = 1.645; const Z99 = 2.576;
+export const TRIAL_FAR = 2; // "far bigger": more than this many times the size that matters
+export function trialPower({ diff = null, lo, hi, controlMean, nT, minTreated, size = null }) {
   const mde = Number.isFinite(lo) && Number.isFinite(hi) ? (hi - lo) / 2 : null;
   const known = !!(size && size.value > 0);
   const matter = known ? size.value : Number.isFinite(controlMean) ? Math.abs(controlMean) * TRIAL_DEFAULT_SIZE : null;
   const powered = mde != null && matter != null && mde <= matter;
   const raw = mde != null && matter > 0 && nT > 0 ? Math.ceil(nT * (mde / matter) ** 2) : null;
   const reachable = powered || (raw != null && raw <= TRIAL_SANE_FACTOR * minTreated);
-  return { mde, size: matter, size_source: known ? size.source : 'default', powered, needed_treated: powered ? nT : reachable ? Math.max(raw, nT) : null, reachable };
+  const out = { mde, size: matter, size_source: known ? size.source : 'default', powered, needed_treated: powered ? nT : reachable ? Math.max(raw, nT) : null, reachable, unexplained: null, note: null };
+  if (!powered && mde != null && matter != null && Number.isFinite(diff)) {
+    const k = Z99 / Z90; const lo99 = diff - k * (diff - lo); const hi99 = diff + k * (hi - diff);
+    if ((lo99 > 0 || hi99 < 0) && Math.abs(diff) > TRIAL_FAR * matter) {
+      out.unexplained = { diff, lo99, hi99 };
+      out.note = `needs a look: the difference seen, ${unitsText(diff)} units per session (its 99% interval, ${unitsText(lo99)} to ${unitsText(hi99)}, does not touch 0), is far bigger than this feature should cause (${unitsText(matter)}); the trial cannot say what the feature is worth, so someone must look for the reason`;
+    }
+  }
+  return out;
 }
 const unitsText = (x) => (x == null ? '-' : Math.abs(x) >= 100 ? String(Math.round(x)) : Math.abs(x) >= 1 ? x.toFixed(1) : x.toFixed(2));
 const SIZE_WORDS = { cost: "the feature's measured cost", saving: 'its estimated saving', default: 'the default, 2% of a normal session' };
 function cantTellReason(what, p, nT, nC) {
   const need = p.needed_treated != null ? `about ${p.needed_treated} held-out sessions would show it` : 'no reachable number of sessions would show it';
-  return `${what}: ${nT} treated, ${nC} control sessions, can't tell: the smallest difference this sample can show is ${unitsText(p.mde)} units per session, the size that matters is ${unitsText(p.size)} (${SIZE_WORDS[p.size_source] || p.size_source}); ${need}`;
+  return `${what}: ${nT} treated, ${nC} control sessions, can't tell: the smallest difference this sample can show is ${unitsText(p.mde)} units per session, the size that matters is ${unitsText(p.size)} (${SIZE_WORDS[p.size_source] || p.size_source}); ${need}${p.note ? `; ${p.note}` : ''}`;
 }
 
 const sum = (a) => a.reduce((s, x) => s + x, 0);
@@ -699,7 +715,7 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
     const enough = nT >= minTreated;
     // can the sample show an effect of the size that matters? (trialPower); the driver's own interval, in units per session
     const drv = driven ? { lo: oc.lo, hi: oc.hi, controlMean: oc.control_units } : { lo: u.lo, hi: u.hi, controlMean: u.control_mean };
-    const power = dd == null ? null : trialPower({ ...drv, nT, minTreated, size: sizeOf(id, control.map((s) => ids.get(s))) });
+    const power = dd == null ? null : trialPower({ ...drv, diff: dd, nT, minTreated, size: sizeOf(id, control.map((s) => ids.get(s))) });
     const cant = enough && power && !power.powered;
     const mature = enough && !cant; // 'mature' = the trial may give a verdict; a trial that cannot tell is not done
     let status = 'unproven'; let reason;
@@ -820,7 +836,7 @@ function ciVerdict(d, nT, nC, minTreated, what) {
   if (d.diff == null) return { status: 'unproven', mature: false, reason: `${what}: ${nT} of ${minTreated} treated sessions, ${nC} control, no project has both arms` };
   if (nT < minTreated) return { status: 'unproven', mature: false, reason: `${what}: ${nT} of ${minTreated} treated sessions, ${nC} control` };
   // the readers compare a measure with no cost or saving of its own in the ledger: the default size (2% of the normal arm's mean) applies
-  const power = trialPower({ lo: d.lo, hi: d.hi, controlMean: d.control_mean, nT, minTreated });
+  const power = trialPower({ diff: d.diff, lo: d.lo, hi: d.hi, controlMean: d.control_mean, nT, minTreated });
   if (!power.powered) return { status: CANT_TELL, mature: false, power, reason: cantTellReason(what, power, nT, nC) };
   const mature = true;
   if (d.lo > 0) return { status: 'proven', mature, reason: `${what}: 90% lower bound above 0` };
@@ -1064,6 +1080,9 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
       status: verdict.status, status_reason: verdict.reason, history: [...prior, verdict.status], deprecation: dep,
     };
     if (rd) entry.outcome_reader = rd;
+    // a trial that cannot tell but sees a difference clearly outside chance (trialPower): shown in the status line and on the page; marks nothing
+    const look = (ho?.status === CANT_TELL && ho.power?.note) || (rd?.status === CANT_TELL && rd.power?.note) || null;
+    if (look) entry.needs_look = look;
     if (e.id === 'plan_allowance') entry.allowance = allowanceOverrun(telemetry.allowance);
     if (ho) {
       entry.holdout = ho;

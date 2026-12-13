@@ -81,11 +81,18 @@ export function renderHtml(ledger) {
     for (const f of cands) out.push(`<li class="cand">${esc(f.id)} <span class="dim" style="font-weight:400">${esc(f.deprecation.reason)}</span></li>`);
     out.push('</ul>');
   } else out.push('<p>No deprecation candidates.</p>');
+  // a trial that can't tell but sees a difference far outside chance: nothing is marked, but someone must look
+  const looks = ledger.features.filter((f) => f.needs_look);
+  if (looks.length) {
+    out.push('<h2>Needs a look</h2><ul>');
+    for (const f of looks) out.push(`<li class="cand">${esc(f.id)} <span class="dim" style="font-weight:400">${esc(f.needs_look)}</span></li>`);
+    out.push('</ul>');
+  }
 
   out.push('<h2>Per feature</h2><div class="wrap"><table><thead><tr><th>Feature</th><th>Cost</th><th>Saving (90% range)</th><th>Benefit</th><th>Net</th><th>Status</th><th>How measured</th></tr></thead><tbody>');
   for (const f of ledger.features) {
     out.push(`<tr><td>${esc(f.id)}${f.deprecation.candidate ? ' <span class="cand">candidate</span>' : ''}${f.proposed ? ` <span class="warn small">${esc(proposedWords(f.proposed))}</span>` : ''}</td><td class="n">${p2(f.cost.share_pct)}</td><td>${savingText(f)}</td><td>${benefitText(f)}</td>`
-      + `<td class="n">${f.net ? `${p2(f.net.share_pct)}${range(f.net.lo_pct, f.net.hi_pct)}` : '-'}</td><td class="${esc(f.status)}">${esc(STATUS_WORDS[f.status] || f.status)}<div class="dim small">${esc(f.status_reason)}</div></td><td>${methodText(f)}</td></tr>`);
+      + `<td class="n">${f.net ? `${p2(f.net.share_pct)}${range(f.net.lo_pct, f.net.hi_pct)}` : '-'}</td><td class="${esc(f.status)}">${esc(STATUS_WORDS[f.status] || f.status)}<div class="dim small">${esc(f.status_reason)}</div>${f.needs_look ? '<div class="cand small">Needs a look</div>' : ''}</td><td>${methodText(f)}</td></tr>`);
   }
   out.push('</tbody></table></div>');
 
