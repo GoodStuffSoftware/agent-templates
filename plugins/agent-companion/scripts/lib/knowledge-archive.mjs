@@ -18,6 +18,13 @@ import { writeTextAtomic } from '../../hooks/lib/context.mjs';
 export const BACKUP_PREFIX = 'knowledge-archive-backup-';
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 export const isAgentRecord = (r) => isObj(r) && isObj(r.source) && r.source.by === 'agent';
+// An agent record that undo can find again: its id is a string and no other record in the store has that id. Any other agent
+// record (no id, a numeric id, a duplicated id) stays in the store, and the plan and the result say how many.
+export const movableAgents = (recs) => {
+  const seen = new Map();
+  for (const r of recs) if (isObj(r) && typeof r.id === 'string') seen.set(r.id, (seen.get(r.id) || 0) + 1);
+  return recs.filter((r) => isAgentRecord(r) && typeof r.id === 'string' && seen.get(r.id) === 1);
+};
 const stampOf = (d) => d.toISOString().replace(/[:.]/g, '-');
 const sizeOf = (f) => { try { return statSync(f).size; } catch { return null; } };
 
@@ -42,14 +49,15 @@ export function planArchive(file) {
   const logFile = logPathFor(file);
   if (f.state === 'invalid') return { ok: false, reason: `${file} is not valid JSON with a top-level "records" array (${f.reason}); nothing was read further` };
   const recs = f.doc.records;
-  const agents = recs.filter(isAgentRecord);
+  const agents = movableAgents(recs);
+  const skipped = recs.filter(isAgentRecord).length - agents.length;
   const byStatus = {};
   for (const r of agents) byStatus[r.status || 'active'] = (byStatus[r.status || 'active'] || 0) + 1;
-  const keep = recs.filter((r) => !isAgentRecord(r));
+  const keep = recs.filter((r) => !agents.includes(r));
   const before = sizeOf(file) ?? 0;
   const after = f.state === 'missing' ? 0 : Buffer.byteLength(`${JSON.stringify({ ...f.doc, records: keep }, null, 2)}\n`, 'utf8');
   return {
-    ok: true, file, logFile, state: f.state, total: recs.length, moved: agents.length, kept: keep.length, byStatus,
+    ok: true, file, logFile, state: f.state, total: recs.length, moved: agents.length, skipped, kept: keep.length, byStatus,
     storeBytes: before, storeBytesAfter: after, movedBytes: agents.reduce((n, r) => n + jsonBytes(r), 0),
     logRows: archivedRows(logFile).length, logBytes: sizeOf(logFile) ?? 0,
   };
@@ -76,17 +84,26 @@ function rollbackLog(logFile, oldSize) {
 // -> { ok:true, moved, backup, ... } | { ok:false, reason }. `edit` and `append` are for tests (a write that fails half way).
 export function applyArchive({ file, now = new Date(), edit = editKnowledge, append = appendLessons } = {}) {
   const logFile = logPathFor(file);
+  // Nothing to move (or no store): do not take the lock and write; a missing store must not turn into an empty file.
+  const plan = planArchive(file);
+  if (plan.ok && !plan.moved) return { ok: true, moved: 0, skipped: plan.skipped, backup: null, logFile };
   const backup = join(dirname(file), `${BACKUP_PREFIX}${stampOf(now)}`);
-  let oldLogSize = null; let appended = 0; let moved = 0; let made = false;
+  let oldLogSize = null; let appended = 0; let moved = 0; let made = false; let skipped = 0;
   const r = edit((recs) => {
-    const agents = recs.filter(isAgentRecord);
+    const agents = movableAgents(recs);
+    skipped = recs.filter(isAgentRecord).length - agents.length;
     if (!agents.length) return { moved: 0 };
     // 1. backup, inside the lock so it matches the bytes about to change
     mkdirSync(backup, { recursive: true }); made = true;
     copyFileSync(file, join(backup, basename(file)));
     if (existsSync(logFile)) copyFileSync(logFile, join(backup, basename(logFile)));
     const manifestRows = [];
-    recs.forEach((rec, i) => { if (isAgentRecord(rec)) manifestRows.push({ id: rec.id, after: i > 0 && isObj(recs[i - 1]) ? recs[i - 1].id ?? null : null }); });
+    const movable = new Set(agents);
+    const idCount = new Map();
+    for (const x of recs) if (isObj(x) && typeof x.id === 'string') idCount.set(x.id, (idCount.get(x.id) || 0) + 1);
+    // `after`: the id of the record before it, when that id is a string no other record shares (else the place is found by `index`).
+    const prevId = (i) => (i > 0 && isObj(recs[i - 1]) && typeof recs[i - 1].id === 'string' && idCount.get(recs[i - 1].id) === 1 ? recs[i - 1].id : undefined);
+    recs.forEach((rec, i) => { if (movable.has(rec)) manifestRows.push({ id: rec.id, after: i === 0 ? null : prevId(i), index: i }); });
     writeFileSync(join(backup, 'manifest.json'), JSON.stringify({ at: now.toISOString(), store: file, moved: manifestRows }, null, 2));
     // 2. log rows first; a row already in the log (an earlier half-finished run) is not written twice
     oldLogSize = sizeOf(logFile);
@@ -95,7 +112,7 @@ export function applyArchive({ file, now = new Date(), edit = editKnowledge, app
     append(rows, logFile);
     appended = rows.length;
     // 3. the store loses them (in place; the order of the others is untouched)
-    for (let i = recs.length - 1; i >= 0; i -= 1) if (isAgentRecord(recs[i])) recs.splice(i, 1);
+    for (let i = recs.length - 1; i >= 0; i -= 1) if (movable.has(recs[i])) recs.splice(i, 1);
     moved = agents.length;
     return { moved };
   }, { builtins: false, file });
@@ -103,7 +120,7 @@ export function applyArchive({ file, now = new Date(), edit = editKnowledge, app
     const cut = appended ? rollbackLog(logFile, oldLogSize) : true;
     return { ok: false, reason: `${r.reason}${appended && !cut ? ' (the log rows could not be cut back; a second run will not write them twice)' : ''}`, backup: made ? backup : null };
   }
-  return { ok: true, moved: r.result.moved, backup: r.result.moved ? backup : null, logFile };
+  return { ok: true, moved: r.result.moved, skipped, backup: r.result.moved ? backup : null, logFile };
 }
 
 // The neighbour each moved record had, from every backup manifest (newest wins).
@@ -112,7 +129,7 @@ function slotHints(dir) {
   let names = [];
   try { names = readdirSync(dir).filter((n) => n.startsWith(BACKUP_PREFIX)).sort(); } catch { /* none */ }
   for (const n of names) {
-    try { for (const m of JSON.parse(readFileSync(join(dir, n, 'manifest.json'), 'utf8')).moved || []) hints.set(m.id, m.after ?? null); } catch { /* unreadable manifest: that batch goes to the end */ }
+    try { for (const m of JSON.parse(readFileSync(join(dir, n, 'manifest.json'), 'utf8')).moved || []) hints.set(m.id, { after: m.after, index: m.index }); } catch { /* unreadable manifest: that batch goes to the end */ }
   }
   return hints;
 }
@@ -138,9 +155,10 @@ export function undoArchive({ file, now = new Date(), edit = editKnowledge } = {
       }
       let at = recs.length;
       if (hints.has(id)) {
-        const after = hints.get(id);
+        const { after, index } = hints.get(id);
         if (after === null) at = 0;
-        else { const k = recs.findIndex((x) => isObj(x) && x.id === after); if (k >= 0) at = k + 1; }
+        else if (after !== undefined) { const k = recs.findIndex((x) => isObj(x) && x.id === after); if (k >= 0) at = k + 1; else if (Number.isInteger(index)) at = Math.min(index, recs.length); }
+        else if (Number.isInteger(index)) at = Math.min(index, recs.length);
       }
       recs.splice(at, 0, row.record);
       removable.add(id); restored += 1;
