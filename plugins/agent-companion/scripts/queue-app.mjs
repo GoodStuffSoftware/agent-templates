@@ -14,7 +14,7 @@
 // never sent to a server, but the address is on the browser's command line, which other processes of the same
 // user can read (they can also read the ledger itself). It is never written to a file or a log, and the page
 // moves it to sessionStorage and removes it from the address bar. Everything the server shows is read only:
-// the ledger is read without sampling, sweeping, alerts or a lock.
+// the ledger is read without sweeping, alerts or a lock; the busy cores the server measures itself are handed to the status as its sample (no extra sample, no process).
 //
 // Test seams (environment): QUEUE_APP_IDLE_MS, QUEUE_APP_START_MS shorten the two end timers.
 
@@ -123,14 +123,20 @@ export async function startWired({ env = process.env, startServer = null, startH
     startServer ? Promise.resolve({ startQueueServer: startServer }) : importLib('server.mjs'),
   ]);
   const meter = createCpuMeter();
-  const readStatus = () => resourceStatus({ sample: false, strays: false, sweep: false, alerts: false });
+  // One cpu reading per queue reading, shared by the status (its reasons then say whether cores are the limit) and the view.
+  // The status asks its `sampler` for it: no extra sample is taken and no process is started. Not known -> NaN -> no reading.
+  let lastBusy = null;
+  const readStatus = () => {
+    lastBusy = meter.read();
+    return resourceStatus({ sample: true, sampler: () => (lastBusy === null ? NaN : lastBusy), strays: false, sweep: false, alerts: false });
+  };
 
   // view.mjs and outside.mjs are separate modules: a missing one is a clear message on the page, not a crash.
   let viewMod = null; let viewErr = null;
   try { viewMod = await importLib('view.mjs'); } catch (e) { viewErr = e; }
   const buildView = (status) => {
     if (!viewMod?.buildQueueView) throw new Error(`the queue view is not available (${viewErr?.message ?? 'view.mjs has no buildQueueView'})`);
-    return viewMod.buildQueueView({ status, busyCores: meter.read(), cores: cpus().length, now: Date.now() });
+    return viewMod.buildQueueView({ status, busyCores: lastBusy, cores: cpus().length, now: Date.now() });
   };
 
   let outside = null;

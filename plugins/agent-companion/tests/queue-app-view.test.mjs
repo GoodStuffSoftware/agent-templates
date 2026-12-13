@@ -32,7 +32,7 @@ test('an empty queue gives empty lists and a free box', () => {
   assert.equal(v.ok, true);
   assert.equal(v.error, null);
   assert.equal(v.at, NOW);
-  assert.deepEqual(v.box, { capacity: 16, held: 0, free: 16 });
+  assert.deepEqual(v.box, { capacity: 16, held: 0, lost: null, free: 16 });
   assert.deepEqual(v.running, []);
   assert.deepEqual(v.waiting, []);
   assert.deepEqual(v.named, []);
@@ -86,7 +86,7 @@ test('waiting: next in line, and a plain wait in line', () => {
   assert.equal(v.waiting[0].queuedAt, NOW - 60000);
   assert.equal(v.waiting[0].position, 1);
   assert.equal(v.waiting[0].idleMs, 3000);
-  assert.deepEqual(v.waiting[0].blockedBy, ['Next in line; it should start in a moment.']);
+  assert.deepEqual(v.waiting[0].blockedBy, ['Next in line; the slots and cores it needs are free, so it should start in a moment.']);
   assert.deepEqual(v.waiting[1].blockedBy, ['Waiting its turn in line.']);
 });
 
@@ -117,7 +117,7 @@ test('waiting on free CPU and on memory', () => {
     ],
   });
   const w = view(s).waiting;
-  assert.deepEqual(w[0].blockedBy, ['Waiting for free CPU: it needs about 3 cores and 1.2 are free.']);
+  assert.deepEqual(w[0].blockedBy, ['Waiting for free processor cores: it needs about 3 and 1.2 are free. 28 of 32 cores are busy.']);
   assert.deepEqual(w[1].blockedBy, ['Waiting for memory: it needs 2.9 GB and 1.2 GB is free.']);
 });
 
@@ -169,7 +169,7 @@ test('a failed status gives ok false, a plain error and no rows', () => {
   assert.equal(v.ok, false);
   assert.equal(v.error, 'The queue could not be read: ledger folder not readable');
   assert.deepEqual([v.running, v.waiting, v.named], [[], [], []]);
-  assert.deepEqual(v.box, { capacity: null, held: null, free: null });
+  assert.deepEqual(v.box, { capacity: null, held: null, lost: null, free: null });
   assert.equal(view(null).ok, false);
   assert.equal(view(undefined).ok, false);
   assert.equal(view('nope').ok, false);
@@ -216,4 +216,59 @@ test('the page files hold no inline script, inline style, innerHTML or outside a
   }
   // every file the page names is one of the three it ships
   for (const m of html.matchAll(/(?:src|href)="([^"]+)"/g)) assert.ok(['app.css', 'app.js'].includes(m[1]), `unexpected file ${m[1]}`);
+});
+
+// ---------------------------------------------------------------- stage 1 join: cores in the reasons, slots lost, clean labels
+
+test('a first waiting job that waits for cores says so, with the busy cores, and never "should start in a moment"', () => {
+  const s = status({
+    machine: { cores: 32, busyCores: 27, oursCores: 8, outsideCores: 19, externalCores: 19, liveCapacity: true },
+    resources: [{ name: 'box', capacity: 16, held: 8, free: 8, holders: [holder('a', 'shop-app suite', 8)] }],
+    queue: [ticket(1, 'w', 'shop-app lint', { box: 4 }, {
+      blockedBy: ['cpu'], cpuFree: 1.5, blockedReason: 'cpu 4 wanted (declared), 1.5 free (27 cores busy of 32, 3.5 kept idle, 0 promised to jobs still starting)',
+    })],
+  });
+  const w = view(s).waiting[0];
+  assert.match(w.blockedBy[0], /processor cores/);
+  assert.match(w.blockedBy[0], /27 of 32 cores are busy/);
+  assert.doesNotMatch(w.blockedBy.join(' '), /moment/);
+});
+
+test('with no cpu reading the first job does not claim cores are free', () => {
+  const s = status({ machine: { cores: 32 }, queue: [ticket(1, 'w', 'shop-app lint', { box: 4 })] });
+  const text = view(s).waiting[0].blockedBy[0];
+  assert.doesNotMatch(text, /moment/);
+  assert.match(text, /not measured/);
+  const measured = view(status({ queue: [ticket(1, 'w', 'shop-app lint', { box: 4 })] })).waiting[0].blockedBy[0];
+  assert.match(measured, /should start/);
+});
+
+test('slots lost to outside work follow the queue rule: only the outside cores above the headroom count', () => {
+  const base = { resources: [{ name: 'box', capacity: 16, held: 6, free: 10, holders: [] }] };
+  // 32 cores, budget 16: 16 cores of headroom. 18 outside cores -> 2 slots lost.
+  let v = view(status({ ...base, machine: { cores: 32, busyCores: 24, externalCores: 18, liveCapacity: true } }));
+  assert.deepEqual(v.box, { capacity: 16, held: 6, lost: 2, free: 8 });
+  // within the headroom nothing is lost
+  v = view(status({ ...base, machine: { cores: 32, busyCores: 20, externalCores: 14, liveCapacity: true } }));
+  assert.deepEqual(v.box, { capacity: 16, held: 6, lost: 0, free: 10 });
+  // never more than what is not held
+  v = view(status({ ...base, machine: { cores: 32, busyCores: 32, externalCores: 31, liveCapacity: true } }));
+  assert.deepEqual(v.box, { capacity: 16, held: 6, lost: 10, free: 0 });
+  // not sampled: lost is not known, free stays the plain figure
+  v = view(status({ ...base, machine: { cores: 32 } }));
+  assert.deepEqual(v.box, { capacity: 16, held: 6, lost: null, free: 10 });
+});
+
+test('labels left over from a shell command become one clean line', () => {
+  const lbl = (label) => view(status({
+    resources: [{ name: 'box', capacity: 16, held: 1, free: 15, holders: [holder('a', label, 1)] }],
+  })).running[0].label;
+  assert.equal(lbl('"shop-app tests"'), 'shop-app tests');
+  assert.equal(lbl('shop-app\r\n  tests\nrun'), 'shop-app tests run');
+  assert.equal(lbl('\\"shop-app tests\\"'), 'shop-app tests');
+  assert.equal(lbl("'it\\'s'"), "it's");
+  assert.equal(lbl('say "hi" now'), 'say "hi" now'); // inner quotes of a real phrase stay
+  assert.equal(lbl('x'.repeat(400)).length, 160);
+  const w = view(status({ queue: [ticket(1, 'w', 'a\nb "c"', { box: 1 })] })).waiting[0];
+  assert.equal(w.label, 'a b "c"');
 });

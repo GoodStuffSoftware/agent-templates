@@ -118,6 +118,7 @@ body[data-state="gone"] main { opacity: 0.45; }
 .bar > span.c6, .dot.c6 { background: var(--c6); }
 .bar > span.c7, .dot.c7 { background: var(--c7); }
 .bar > span.other { background: var(--other); }
+.bar > span.lost { background: repeating-linear-gradient(45deg, var(--outside) 0 3px, transparent 3px 6px); }
 .bar > span.outside { background: var(--outside); }
 .bar > span.ours { background: var(--c0); }
 #cpu-note { margin-top: 6px; }
@@ -214,3 +215,5 @@ details[open] > .sum::after, .outside[open] > summary::after { transform: rotate
 @media (prefers-reduced-motion: reduce) {
   .sum::after { transition: none; }
 }
+
+.pstart.old { color: var(--warn); font-weight: 600; }

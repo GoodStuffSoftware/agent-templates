@@ -5,11 +5,13 @@
 // field never throws; the view then says what it could not read.
 //
 // QueueView = { v: 1, at, ok, error,
-//   box: { capacity, held, free }, cpu: { busy, cores, outside },
+//   box: { capacity, held, lost, free }, cpu: { busy, cores, outside },
 //   named: [{ name, capacity, held, holders: [{ label, project }] }],
 //   running: [Job], waiting: [Job] }
 // Job = { id, label, project, session, worktree, resources, state, startedAt | queuedAt, position,
 //         paused, blockedBy: [plain sentences], idleMs, pid }
+// box.lost = slots taken away by work outside the queue (the queue's own rule, countedExternal in ci-budget.mjs: only the busy
+// cores above what the budget leaves to outside work count); box.free = the slots the queue would hand out now.
 
 const BOX = 'box';
 
@@ -30,10 +32,24 @@ function minutesText(ms) {
   return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`;
 }
 
+/** One clean line from a label that came out of a shell command: no line breaks, no stray quotes or escapes, no double spaces. */
+export function cleanLabel(x) {
+  let t = str(x);
+  if (!t) return '';
+  t = t.replace(/\\[nrt]/g, ' ').replace(/\\(["'])/g, '$1').replace(/[\r\n\t\v\f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
+  for (let i = 0; i < 3; i += 1) { // quotes that wrap the whole label, also doubled
+    const m = /^(["'`])(.*)\1$/.exec(t);
+    if (!m) break;
+    t = m[2].trim();
+  }
+  t = t.replace(/^["'`]+(?=\S)/, (q) => (t.slice(q.length).includes(q[0]) ? q : '')).replace(/(?<=\S)["'`]+$/, (q) => (t.slice(0, -q.length).includes(q[0]) ? q : '')).trim();
+  return t.length > 160 ? `${t.slice(0, 159).trimEnd()}\u2026` : t;
+}
+
 // A name for a job in a sentence: its label, else its project, else a neutral phrase.
 function nameOf(x) {
   const o = obj(x);
-  return str(o.label).trim() || str(o.project).trim() || 'another job';
+  return cleanLabel(o.label) || str(o.project).trim() || 'another job';
 }
 
 function holdersText(holders) {
@@ -102,9 +118,11 @@ function reasonsFor(q, status, byName, at) {
     if (r === 'cpu') {
       const free = num(q.cpuFree);
       const need = /cpu ([\d.]+) wanted/.exec(text);
+      const busyOf = /([\d.]+) cores busy of (\d+)/.exec(text);
+      const how = busyOf ? ` ${round1(Number(busyOf[1]))} of ${busyOf[2]} cores are busy.` : '';
       out.push(free !== null && need
-        ? `Waiting for free CPU: it needs about ${round1(Number(need[1]))} cores and ${free} are free.`
-        : 'Waiting for free CPU: the machine is busy.');
+        ? `Waiting for free processor cores: it needs about ${round1(Number(need[1]))} and ${free} are free.${how}`
+        : `Waiting for free processor cores: the machine is busy.${how}`);
     } else if (r === 'ram') {
       const m = /RAM (\d+) MB needed.*?, (\d+) MB free/.exec(text);
       out.push(m ? `Waiting for memory: it needs ${mbText(Number(m[1]))} and ${mbText(Number(m[2]))} is free.` : 'Waiting for free memory.');
@@ -129,7 +147,10 @@ function reasonsFor(q, status, byName, at) {
     }
   }
   if (out.length === 0) {
-    out.push(num(q.position) === 1 ? 'Next in line; it should start in a moment.' : 'Waiting its turn in line.');
+    const measured = num(obj(status.machine).busyCores) !== null;
+    out.push(num(q.position) !== 1 ? 'Waiting its turn in line.'
+      : measured ? 'Next in line; the slots and cores it needs are free, so it should start in a moment.'
+        : 'Next in line. The processor load was not measured, so it is not known whether cores are free.');
   }
   if (q.alive === false) out.push('Its process has gone; the queue will clear it soon.');
   return out;
@@ -148,7 +169,7 @@ function runningJobs(status) {
       if (!job) {
         const stuck = h.stuck != null || obj(h.progress).stuck === true;
         job = {
-          id, label: str(h.label), project: str(h.project) || str(h.repo), session: str(h.session), worktree: str(h.worktree),
+          id, label: cleanLabel(h.label), project: str(h.project) || str(h.repo), session: str(h.session), worktree: str(h.worktree),
           resources: {},
           state: str(h.stale) ? 'stale' : h.alive === false ? 'stale' : stuck ? 'stuck' : 'running',
           startedAt: num(h.startedAt), position: null, paused: false, blockedBy: [],
@@ -177,7 +198,7 @@ function waitingJobs(status, byName, at) {
     const paused = q.paused === true;
     const heartbeat = num(q.heartbeatAt);
     return {
-      id: str(q.id) || `ticket-${i}`, label: str(q.label), project: str(q.project) || str(q.repo), session: str(q.session),
+      id: str(q.id) || `ticket-${i}`, label: cleanLabel(q.label), project: str(q.project) || str(q.repo), session: str(q.session),
       worktree: str(q.worktree), resources: wants, state: paused ? 'paused' : 'waiting',
       queuedAt: num(q.createdAt), position: num(q.position) ?? i + 1, paused,
       blockedBy: reasonsFor(q, status, byName, at),
@@ -186,11 +207,26 @@ function waitingJobs(status, byName, at) {
   }).sort((a, b) => a.position - b.position);
 }
 
+// The queue's rule for the slots outside work takes away (countedExternal in ci-budget.mjs): only the outside cores above
+// the cores the budget leaves to outside work (cores - capacity) count. Needs a sampled reading (machine.externalCores).
+function boxOf(capacity, held, statusFree, machine) {
+  const m = obj(machine);
+  const cores = num(m.cores);
+  const external = num(m.externalCores);
+  const plain = statusFree ?? (capacity !== null && held !== null ? Math.max(0, capacity - held) : null);
+  if (capacity === null || held === null || cores === null || external === null) return { capacity, held, lost: null, free: plain };
+  const limit = m.liveCapacity === false || m.liveCapacity == null ? capacity : Math.min(capacity, cores);
+  const counted = Math.max(0, external - Math.max(0, cores - capacity));
+  const room = Math.max(0, limit - held);
+  const lost = Math.min(counted, room);
+  return { capacity, held, lost, free: room - lost };
+}
+
 export function buildQueueView({ status, busyCores, cores, now } = {}) {
   const at = num(now);
   const base = {
     v: 1, at, ok: true, error: null,
-    box: { capacity: null, held: null, free: null },
+    box: { capacity: null, held: null, lost: null, free: null },
     cpu: { busy: null, cores: null, outside: null },
     named: [], running: [], waiting: [],
   };
@@ -210,7 +246,7 @@ export function buildQueueView({ status, busyCores, cores, now } = {}) {
   const box = obj(byName.get(BOX));
   const capacity = num(box.capacity);
   const held = num(box.held);
-  base.box = { capacity, held, free: num(box.free) ?? (capacity !== null && held !== null ? Math.max(0, capacity - held) : null) };
+  base.box = boxOf(capacity, held, num(box.free), s.machine);
   base.named = [...byName.values()].filter((r) => r.name !== BOX).map((r) => ({
     name: r.name, capacity: num(r.capacity), held: num(r.held),
     holders: arr(r.holders).map((h) => ({ label: nameOf(h), project: str(obj(h).project) || str(obj(h).repo) })),

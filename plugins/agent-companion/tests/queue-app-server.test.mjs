@@ -590,3 +590,20 @@ test('resource-queue usage lists the app verb; an unknown option to app is exit 
   const b = spawnSync(process.execPath, [RQ, 'app', '--bogus'], { windowsHide: true, encoding: 'utf8' });
   assert.equal(b.status, 2);
 });
+
+// ---------------------------------------------------------------- stage 1 join: the status gets the busy cores the server measured
+
+test('the status reads busy cores from the injected sampler and only reads the ledger', async () => {
+  const { resourceStatus } = await import('../scripts/ci-budget.mjs');
+  const ledger = tmp('qa-sample-');
+  try {
+    const before = JSON.stringify(readdirSync(ledger, { recursive: true }).sort());
+    const known = resourceStatus({ dir: ledger, sample: true, sampler: () => 21.4, strays: false, sweep: false, alerts: false });
+    assert.equal(known.ok, true);
+    assert.equal(known.machine.busyCores, 21.4);
+    assert.equal(typeof known.machine.externalCores, 'number');
+    const unknown = resourceStatus({ dir: ledger, sample: true, sampler: () => NaN, strays: false, sweep: false, alerts: false });
+    assert.equal(unknown.machine.busyCores, null);
+    assert.equal(JSON.stringify(readdirSync(ledger, { recursive: true }).sort()), before, 'the ledger folder is unchanged');
+  } finally { rmSync(ledger, { recursive: true, force: true }); }
+});

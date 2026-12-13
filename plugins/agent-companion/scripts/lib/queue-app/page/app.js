@@ -350,13 +350,14 @@
     const cap = num(box.capacity);
     const held = num(box.held);
     const free = num(box.free);
+    const lost = num(box.lost) || 0;
     if (cap === null || held === null) {
       setText(ui.boxText, 'Not known');
       renderBar(ui.boxBar, [], 1);
     } else {
       const waiting = Array.isArray(view.waiting) ? view.waiting.length : 0;
       setText(ui.boxText, `${held} of ${cap} slots in use`);
-      const dim = el('span', 'dim', `  ${free === null ? '' : `${free} free`}${waiting ? `, ${waiting} waiting` : ''}`);
+      const dim = el('span', 'dim', `  ${free === null ? '' : `${free} free`}${lost > 0 ? `, ${plural(lost, 'slot', 'slots')} lost to work outside the queue` : ''}${waiting ? `, ${waiting} waiting` : ''}`);
       if (ui.boxText.lastChild && ui.boxText.lastChild.className === 'dim') ui.boxText.lastChild.remove();
       ui.boxText.appendChild(dim);
       const whole = Math.max(cap, held);
@@ -367,8 +368,9 @@
         if (u > 0) { sum += u; parts.push({ key: j.id, cls: `c${colorFor(j.id)}`, value: u, title: `${j.label || j.id}: ${plural(u, 'slot', 'slots')}` }); }
       }
       if (held > sum) parts.push({ key: 'other', cls: 'other', value: held - sum, title: `Other holders: ${plural(held - sum, 'slot', 'slots')}` });
+      if (lost > 0) parts.push({ key: 'lost', cls: 'lost', value: lost, title: `${plural(lost, 'slot', 'slots')} lost to work outside the queue` });
       renderBar(ui.boxBar, parts, whole);
-      ui.boxBar.setAttribute('aria-label', `${held} of ${cap} box slots in use`);
+      ui.boxBar.setAttribute('aria-label', `${held} of ${cap} box slots in use${lost > 0 ? `, ${plural(lost, 'slot', 'slots')} lost to work outside the queue` : ''}`);
     }
 
     const cpu = view.cpu || {};
@@ -507,7 +509,9 @@
         setText(pli.querySelector('.ppid'), `process ${p.pid}`);
         setText(pli.querySelector('.pcores'), fmtCores(p.cores));
         setText(pli.querySelector('.pmem'), fmtMem(p.memMb));
-        setText(pli.querySelector('.pstart'), p.startedAt ? `started ${fmtClock(p.startedAt, true)}` : '');
+        const age = p.startedAt ? Date.now() - p.startedAt : null;
+        setText(pli.querySelector('.pstart'), p.startedAt ? `${age !== null && age >= 0 ? `running ${fmtDur(age)}, ` : ''}started ${fmtClock(p.startedAt, true)}` : '');
+        setClass(pli.querySelector('.pstart'), age !== null && age > 86400000 ? 'pstart old' : 'pstart muted');
         const gone = pli.querySelector('.pgone');
         setText(gone, p.starterGone ? 'its starter has exited' : '');
         setHidden(gone, !p.starterGone);

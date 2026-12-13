@@ -161,8 +161,8 @@ test('processes land in the right groups with plain names', () => {
 });
 
 test('groups are sorted by cores, then memory', () => {
-  const prev = [row(1, 0, 'a.exe', T0, { cpuMs: 0, memMb: 5 }), row(2, 0, 'b.exe', T0, { cpuMs: 0, memMb: 900 }), row(3, 0, 'c.exe', T0, { cpuMs: 0, memMb: 50 })];
-  const cur = [row(1, 0, 'a.exe', T0, { cpuMs: 2000, memMb: 5 }), row(2, 0, 'b.exe', T0, { cpuMs: 0, memMb: 900 }), row(3, 0, 'c.exe', T0, { cpuMs: 0, memMb: 50 })];
+  const prev = [row(101, 0, 'a.exe', T0, { cpuMs: 0, memMb: 5 }), row(102, 0, 'b.exe', T0, { cpuMs: 0, memMb: 900 }), row(103, 0, 'c.exe', T0, { cpuMs: 0, memMb: 50 })];
+  const cur = [row(101, 0, 'a.exe', T0, { cpuMs: 2000, memMb: 5 }), row(102, 0, 'b.exe', T0, { cpuMs: 0, memMb: 900 }), row(103, 0, 'c.exe', T0, { cpuMs: 0, memMb: 50 })];
   assert.deepEqual(view(prev, cur).groups.map((g) => g.name), ['A', 'B', 'C']);
 });
 
@@ -199,7 +199,7 @@ test('a database server is protected wherever it was started', () => {
   const rows2 = [
     row(50, 0, 'claude.exe', T0), row(60, 50, 'node.exe', T0 + 1, { cmd: 'node C:/work/shop-app/a.js' }),
     row(61, 50, 'mongod.exe', T0 + 2, { cmd: 'mongod --dbpath C:/work/shop-app/db' }),
-    row(62, 50, 'redis-server.exe', T0 + 3, { cmd: 'redis-server' }),
+    row(62, 50, 'redis-server.exe', T0 + 3, { cmd: 'redis-server C:/work/shop-app/redis.conf' }),
   ];
   const w = view(rows2, rows2);
   const g = group(w, 'agents:shop-app');
@@ -234,7 +234,7 @@ test('programs: helpers count to the main program, the product name comes from a
   assert.deepEqual(programOf({ name: 'Code.exe', exe: 'C:\\Apps\\Code.exe' }), { key: 'visual studio code', name: 'Visual Studio Code' });
   assert.deepEqual(programOf({ name: 'steamwebhelper.exe', exe: '' }), { key: 'steam', name: 'Steam' });
   assert.equal(programOf({ name: 'shop_sync-agent.exe', exe: '' }).name, 'Shop Sync Agent');
-  assert.equal(programOf({ name: 'ShopApp.exe', exe: 'C:\\x\\ShopApp.exe' }).name, 'ShopApp');
+  assert.equal(programOf({ name: 'ShopApp.exe', exe: 'C:\\x\\ShopApp.exe' }).name, 'Shop App');
   assert.equal(programOf({ name: 'Widget Helper (GPU)', exe: '' }).key, 'widget');
   assert.equal(programOf({ name: '', exe: '' }).name, 'Unknown program');
 });
@@ -285,7 +285,7 @@ test('a shell tool whose starter is gone still counts as an agent leftover; othe
     row(11, 998, 'notepad.exe', T0, { exe: 'C:\\Apps\\notepad.exe' }),
   ];
   const v = view(rows, rows);
-  assert.equal(procOf(v, 10).starterGone, true);
+  assert.equal(procOf(v, 10).starterGone, null); // Git Bash: its Windows parent always ends, so it is not known
   assert.equal(group(v, 'agents:unknown').procs[0].pid, 10);
   assert.equal(group(v, 'app:notepad').count, 1);
 });
@@ -538,4 +538,64 @@ test('without a native helper on Windows the reading says so instead of falling 
   const v = await s.sample();
   assert.equal(v.ok, false);
   assert.match(v.error, /could not be started/);
+});
+
+// ---------------------------------------------------------------- stage 1 join: memory, queue runners, Git Bash, names
+
+test('memory outside the queue is the working set, not the larger reserved figure', () => {
+  const rows = [row(700, 1, 'worker.exe', T0, { memMb: 900 }), row(701, 1, 'worker.exe', T0 + 1, { memMb: 800 })];
+  rows[0].wsMb = 300; rows[1].wsMb = 200;
+  const v = view(rows, rows);
+  const g = group(v, 'app:worker');
+  assert.equal(g.memMb, 500);
+  assert.equal(procOf(v, 700).memMb, 300);
+  const noWs = [row(702, 1, 'plain.exe', T0, { memMb: 120 })]; // no working set figure (other systems): memMb stands
+  assert.equal(group(view(noWs, noWs), 'app:plain').memMb, 120);
+});
+
+const HELPER = `ac-proc-${'ab12'.repeat(3)}`;
+test('a waiting resource-queue runner and the ac-proc helper belong to the queue group, with no lease on their pids', () => {
+  const rows = [
+    row(50, 0, 'claude.exe', T0),
+    row(800, 50, 'node.exe', T0 + 1, { exe: 'C:/Program Files/nodejs/node.exe', cmd: 'node C:/p/scripts/resource-queue.mjs run --resource box:1 -- node --test' }),
+    row(801, 1, `${HELPER}.exe`, T0 + 2, { exe: `C:/state/cache/${HELPER}.exe`, cmd: `${HELPER}.exe` }),
+    row(802, 50, 'node.exe', T0 + 3, { exe: 'C:/Program Files/nodejs/node.exe', cmd: 'node C:/work/shop-app/not-resource-queue.mjs' }),
+  ];
+  const v = view(rows, rows, { leasePids: [] });
+  const q = group(v, 'queue');
+  assert.deepEqual(q.procs.map((p) => p.pid).sort(), [800, 801]);
+  assert.equal(procOf(v, 800).protected, true);
+  assert.equal(group(v, 'agents:shop-app').procs.some((p) => p.pid === 802), true);
+});
+
+test('starterGone is not known (null) for Git Bash programs, and still true or false for others', () => {
+  const bash = 'C:/Program Files/Git/usr/bin/bash.exe';
+  const rows = [
+    row(50, 0, 'claude.exe', T0),
+    row(810, 9999, 'bash.exe', T0 + 5, { exe: bash, cmd: 'bash -c "find C:/work/shop-app"' }), // parent not running
+    row(811, 9999, 'worker.exe', T0 + 6, { exe: 'C:/Apps/worker.exe' }),
+    row(812, 50, 'worker2.exe', T0 + 7, { exe: 'C:/Apps/worker2.exe' }),
+  ];
+  const v = view(rows, rows);
+  assert.equal(procOf(v, 810).starterGone, null);
+  assert.equal(procOf(v, 811).starterGone, true);
+  assert.equal(procOf(v, 812).starterGone, false);
+  assert.equal(group(v, 'agents:shop-app')?.procs.some((p) => p.pid === 810), true); // still listed with the agents
+});
+
+test('names a person knows: build endings dropped, run-together words split, Stream Deck add-ons grouped', () => {
+  assert.equal(programOf({ exe: 'C:/g/HarborQuest-Win64-Shipping.exe' }).name, 'Harbor Quest');
+  assert.equal(programOf({ exe: 'C:/g/some_game-Win64-Shipping.exe' }).name, 'Some Game');
+  assert.equal(programOf({ exe: 'C:/g/Tool_Win32_Shipping.exe' }).name, 'Tool');
+  assert.equal(programOf({ exe: 'C:/x/McAfee.exe' }).name, 'McAfee'); // short parts: left whole
+  assert.equal(programOf({ exe: 'C:/x/OneDrive.exe' }).name, 'OneDrive');
+  const rows = [
+    row(900, 1, 'StreamDeck.exe', T0, { exe: 'C:/Program Files/Elgato/StreamDeck/StreamDeck.exe' }),
+    row(901, 900, 'com.vendor.plugin.exe', T0 + 1, { exe: 'C:/Users/dev/AppData/Roaming/Elgato/Plugins/com.vendor.plugin.exe' }),
+    row(902, 901, 'helper.exe', T0 + 2, { exe: 'C:/Other/helper.exe' }),
+  ];
+  const v = view(rows, rows);
+  const g = group(v, 'app:stream deck');
+  assert.equal(g.name, 'Stream Deck');
+  assert.deepEqual(g.procs.map((p) => p.pid).sort(), [900, 901, 902]);
 });

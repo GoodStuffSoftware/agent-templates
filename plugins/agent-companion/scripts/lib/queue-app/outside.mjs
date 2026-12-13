@@ -32,6 +32,8 @@ const NEW_PROC_SLACK_MS = 500;
 
 const round3 = (x) => Math.round(x * 1000) / 1000;
 const num = (x) => (Number.isFinite(Number(x)) ? Number(x) : 0);
+// Memory in use now: the working set. memMb is the larger of working set and reserved (commit) memory, which adds up to more than the machine has.
+const inUseMb = (r) => num(r.wsMb ?? r.memMb);
 
 // ---------------------------------------------------------------- masking secrets in a command line
 
@@ -158,6 +160,11 @@ function isSystemProcess(row, { systemRoot, platform }) {
 // its link to the session, yet is still an agent's leftover: it is listed with the agents, not as a program of its own.
 const isShellTool = (row) => /\/git\/(usr\/bin|bin|cmd|mingw(?:32|64)\/bin)\//.test(lowerNorm(row.exe));
 
+// The queue's own processes, also when no lease holds their pid: a runner that still waits for its turn (resource-queue.mjs) and
+// the native process reader (ac-proc-<hash>.exe) every reading uses.
+const isQueueProcess = (row) => /^ac-proc-[0-9a-f]{12}$/i.test(stem(baseName(row.exe) || row.name))
+  || (/^node(js)?$/i.test(stem(baseName(row.exe) || row.name)) && /(^|[\s"'\\/])resource-queue\.mjs(?=$|[\s"'])/i.test(String(row.cmd ?? '')));
+
 const isAntivirus = (row) => AV_NAMES.has(stem(row.name).toLowerCase()) || AV_PATH.test(lowerNorm(row.exe));
 
 // Programs whose product name is worth more than a tidy file name. Keyed by file name without extension, lower case.
@@ -172,8 +179,19 @@ const PRODUCTS = new Map(Object.entries({
   java: 'Java', javaw: 'Java', dotnet: '.NET', git: 'Git', bash: 'Bash', 'com.docker.backend': 'Docker Desktop',
   'docker desktop': 'Docker Desktop', dockerd: 'Docker', adb: 'Android Debug Bridge', emulator: 'Android Emulator',
   'qemu-system-x86_64': 'Android Emulator', gradle: 'Gradle', msbuild: 'MSBuild', vbcscompiler: 'C# compiler server',
-  vmware: 'VMware', 'vmware-vmx': 'VMware', virtualbox: 'VirtualBox', vboxheadless: 'VirtualBox',
+  streamdeck: 'Stream Deck', vmware: 'VMware', 'vmware-vmx': 'VMware', virtualbox: 'VirtualBox', vboxheadless: 'VirtualBox',
 }));
+
+// A game's build suffix ("Game-Win64-Shipping", "Tool Win32 Shipping", "App-Shipping") is no part of its name.
+const SHIPPING_END = /[ _-]*(?:win(?:32|64)|x64|x86)?[ _-]*(?:shipping|development|debug)$/i;
+
+// "HarborQuest" -> "Harbor Quest". Only a single word of letters, split where a small letter meets a capital, and only when
+// every part is at least three letters: an acronym or a brand written with an inner capital ("iPhone", "McAfee") stays whole.
+function splitRunTogether(name) {
+  if (!/^[A-Za-z]+$/.test(name) || !/[a-z][A-Z]/.test(name)) return name;
+  const parts = name.replace(/([a-z])([A-Z])/g, '$1 $2').split(' ');
+  return parts.length <= 4 && parts.every((w) => w.length >= 3) ? parts.join(' ') : name;
+}
 
 /** The program a process belongs to: {key, name}. Helpers count to the main program ("Code Helper (Renderer)" -> Code). */
 export function programOf(row) {
@@ -185,7 +203,7 @@ export function programOf(row) {
     .replace(/^crashpad[_-]handler$/i, 'crashpad handler');
   const product = PRODUCTS.get(main.toLowerCase());
   if (product) return { key: product.toLowerCase(), name: product };
-  const tidy = main.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const tidy = splitRunTogether(main.replace(SHIPPING_END, '').replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim());
   const name = tidy === tidy.toLowerCase() ? tidy.replace(/(^|\s)([a-z])/g, (m, x, y) => x + y.toUpperCase()) : tidy;
   return { key: tidy.toLowerCase() || 'unknown', name: name || 'Unknown program' };
 }
@@ -343,12 +361,15 @@ export function computeOutside({
     const p = byPid.get(r.ppid);
     return p && p.pid !== r.pid && !(p.creationTime != null && r.creationTime != null && r.creationTime < p.creationTime) ? p : null;
   };
-  const starterGone = (r) => {
+  const parentEnded = (r) => {
     if (!(r.ppid > 0) || r.ppid === r.pid) return false;
     const p = byPid.get(r.ppid);
     if (!p) return true; // the parent is not running any more
     return p.creationTime != null && r.creationTime != null && r.creationTime < p.creationTime; // its pid now belongs to a later process
   };
+  // What the page may say. Git Bash programs (bash, find, grep, everything under Git's usr/bin) start through a launcher whose
+  // Windows parent always ends at once, whether or not the session that started them is alive: not known (null).
+  const starterGone = (r) => (isShellTool(r) ? null : parentEnded(r));
 
   // queue: the lease processes and everything below them
   const kids = new Map();
@@ -401,19 +422,28 @@ export function computeOutside({
     const p = parentOf(r);
     return Boolean(p && r.exe && p.exe && exeDir(r.exe) === exeDir(p.exe) && d < 16 && (isClaudeRow(p) || claudeHelper(p, d + 1)));
   };
+  // an add-on the Stream Deck software started (its plugins are programs of their own, with names nobody knows)
+  const isStreamDeck = (r) => /^streamdeck$/i.test(stem(baseName(r.exe) || r.name));
+  const underStreamDeck = (r) => {
+    let cur = r;
+    for (let i = 0; i < 16 && cur; i += 1) { const p = parentOf(cur); if (!p) return false; if (isStreamDeck(p)) return true; cur = p; }
+    return false;
+  };
   const classMemo = new Map();
   const classify = (r, depth = 0) => {
     if (classMemo.has(r.pid)) return classMemo.get(r.pid);
     let c;
-    if (inQueue.has(r.pid)) c = { kind: 'queue', key: 'queue', name: 'Resource queue jobs' };
+    if (inQueue.has(r.pid) || isQueueProcess(r)) c = { kind: 'queue', key: 'queue', name: 'Resource queue jobs' };
     else if (isClaudeRow(r)) c = { kind: 'claude', key: 'claude', name: 'Claude app and sessions' };
     else if (claudeHelper(r)) c = { kind: 'claude', key: 'claude', name: 'Claude app and sessions' };
     else if (isAntivirus(r)) c = { kind: 'antivirus', key: 'antivirus', name: 'Antivirus' };
-    else if (hasClaudeAbove(r) || (starterGone(r) && isShellTool(r))) {
+    else if (hasClaudeAbove(r) || (parentEnded(r) && isShellTool(r))) {
       const project = projectOf(r);
       c = project
         ? { kind: 'agents', key: `agents:${project}`, name: `Agents: ${project}` }
         : { kind: 'agents', key: 'agents:unknown', name: 'Agents, project not known' };
+    } else if (underStreamDeck(r)) {
+      c = { kind: 'app', key: 'app:stream deck', name: 'Stream Deck' };
     } else if (isSystemProcess(r, { systemRoot, platform })) c = { kind: 'system', key: 'system', name: platform === 'win32' ? 'Windows and system services' : 'System and services' };
     else {
       const prog = programOf(r);
@@ -441,7 +471,7 @@ export function computeOutside({
     else if (isDatabaseServer(r)) reason = 'database';
     else reason = protectedReason(r, never);
     g.cores += cores;
-    g.memMb += num(r.memMb);
+    g.memMb += inUseMb(r);
     g.count += 1;
     g.procs.push({ row: r, cores, reason });
   }
@@ -449,7 +479,7 @@ export function computeOutside({
   const out = [];
   let accounted = 0;
   for (const g of groups.values()) {
-    g.procs.sort((a, b) => b.cores - a.cores || num(b.row.memMb) - num(a.row.memMb) || a.row.pid - b.row.pid);
+    g.procs.sort((a, b) => b.cores - a.cores || inUseMb(b.row) - inUseMb(a.row) || a.row.pid - b.row.pid);
     const protectedCount = g.procs.filter((p) => p.reason).length;
     const reasons = new Set(g.procs.filter((p) => p.reason).map((p) => whyFor(p.reason)));
     const allProtected = protectedCount === g.count && g.count > 0;
@@ -459,7 +489,7 @@ export function computeOutside({
       cmd: maskCommand(p.row.cmd),
       cmdKnown: Boolean(p.row.cmd),
       cores: round3(p.cores),
-      memMb: Math.round(num(p.row.memMb)),
+      memMb: Math.round(inUseMb(p.row)),
       startedAt: p.row.creationTime ?? null,
       starterGone: starterGone(p.row),
       protected: Boolean(p.reason),
