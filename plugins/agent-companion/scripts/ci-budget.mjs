@@ -3890,6 +3890,7 @@ function leaseSetter(ledger, id, startedAt, what, action) {
   try {
     const ctx = ctlCtx(ledger);
     if (typeof id !== 'string' || !PLAIN_ID_RE.test(id)) return { ok: false, error: `bad lease id "${String(id).slice(0, 40)}" (the 12-character hex id from status)`, code: 'bad-id' };
+    if (startedAt == null) return { ok: false, error: 'the request does not say which run of the job it is for (startedAt)', code: 'bad-start' };
     const leaseFile = join(ctx.dir, `lease-${id}.json`);
     const file = join(ctx.dir, `lease-${id}.${what === 'cancel' ? 'cancel' : 'slow'}`);
     const lease = readJson(leaseFile);
@@ -3912,11 +3913,11 @@ function leaseSetter(ledger, id, startedAt, what, action) {
   } catch (err) { return { ok: false, error: `the ledger is not writable (${err.code || err.message})`, code: 'io' }; }
 }
 
-/** Cancel a running job: lease-<id>.cancel. Codes: bad-id, ended, no-ctl, not-possible, io. {ok: true} (also {already: true}) or {ok: false, error, code}; never throws. */
+/** Cancel a running job: lease-<id>.cancel. Codes: bad-id, bad-start, ended, no-ctl, not-possible, io. {ok: true} (also {already: true}) or {ok: false, error, code}; never throws. */
 export function setLeaseCancel(ledger, id, { startedAt } = {}) { return leaseSetter(ledger, id, startedAt, 'cancel', 'set'); }
 /** Slow a running job down: lease-<id>.slow. Same codes and answers as setLeaseCancel. */
 export function setLeaseSlow(ledger, id, { startedAt } = {}) { return leaseSetter(ledger, id, startedAt, 'slow', 'set'); }
-/** Back to normal speed: removes lease-<id>.slow. Codes: bad-id, ended, io; it needs neither a .ctl nor a wrapper that can slow. */
+/** Back to normal speed: removes lease-<id>.slow. Codes: bad-id, bad-start, ended, io; it needs neither a .ctl nor a wrapper that can slow. */
 export function clearLeaseSlow(ledger, id, { startedAt } = {}) { return leaseSetter(ledger, id, startedAt, 'slow', 'clear'); }
 
 /**

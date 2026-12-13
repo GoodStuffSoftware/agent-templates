@@ -8,8 +8,7 @@
 
 import { join } from 'node:path';
 import { existsSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs';
-import { protectedReason } from './reaper.mjs';
-import { isDatabaseServer } from './queue-app/outside.mjs';
+import { protectedReason, isDatabaseServer } from './reaper.mjs';
 
 // ---------------------------------------------------------------- names shared with the ledger side
 

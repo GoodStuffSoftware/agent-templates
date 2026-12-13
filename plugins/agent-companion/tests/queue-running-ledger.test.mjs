@@ -188,7 +188,8 @@ test('setters: a different start time is another run, answered ended, and its fi
     assert.equal(setLeaseCancel(w.opts(), id, { startedAt: startedAt + 1 }).code, 'ended');
     assert.equal(clearLeaseSlow(w.opts(), id, { startedAt: startedAt + 1 }).code, 'ended');
     assert.equal(existsSync(join(w.dir, `lease-${id}.slow`)), true);
-    assert.equal(setLeaseSlow(w.opts(), id).ok, true, 'no startedAt: only the id is checked');
+    assert.equal(setLeaseSlow(w.opts(), id).code, 'bad-start', 'no startedAt: refused');
+    assert.equal(setLeaseSlow(w.opts(), id, { startedAt }).ok, true);
   } finally { w.done(); }
 });
 
@@ -415,5 +416,17 @@ test('cancelling: a cheap sweep never reads the process table; a recorded pid th
     sweepLedger(w.opts());
     assert.equal(w.reads, 1, 'the full sweep reads once and finds none of them');
     assert.equal(countedCheap(w, a.id), false);
+  } finally { w.done(); }
+});
+
+test('setters refuse a request without startedAt, so the run is always checked', () => {
+  const w = world();
+  try {
+    const { id } = w.lease();
+    w.ctl(id);
+    for (const r of [setLeaseCancel(w.opts(), id), setLeaseSlow(w.opts(), id, {}), clearLeaseSlow(w.opts(), id)]) {
+      assert.equal(r.ok, false); assert.equal(r.code, 'bad-start');
+    }
+    assert.deepEqual(w.files(/\.(cancel|slow)$/), []);
   } finally { w.done(); }
 });

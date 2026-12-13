@@ -742,6 +742,7 @@ export async function runUnderQueue({
     return wasCancelled ? cancelRunExit(cancelAt, err) : code;
   } catch (e) { // a throw: the same rule as every other way out; the lease stays until a cancelled job's processes are gone
     await controlDone();
+    if (sampler.job?.on) { try { await rateGate.release(); } catch { /* best effort */ } } // the Slow down limit does not outlive the wrapper
     controlEnd();
     throw e;
   }

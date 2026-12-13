@@ -277,7 +277,7 @@ export function runControlOf(holder) {
   if (cancelling) {
     const left = [...new Set(arr(c.left).map((p) => cleanLabel(obj(p).name)).filter(Boolean))];
     if (left.length) notes.push(`Still running: ${left.join(', ')}.`);
-  } else if (c !== null && c.state === 'refused') notes.push(NOT_READ_SENTENCE);
+  } else if (c !== null && c.state === 'refused') notes.push((typeof c.refusal === 'string' ? whySentence(c.refusal) : null) ?? NOT_READ_SENTENCE);
   return {
     slowed, cancelling,
     can: { cancel: !cancelling && noCancel === '', slow: !cancelling && !slowed && noSlow === '', normal: slowed && !cancelling },

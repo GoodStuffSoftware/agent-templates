@@ -23,7 +23,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import { startHelper as realStartHelper, nativeFallbackReason } from '../win-proc.mjs';
-import { protectedReason, processSnapshot } from '../reaper.mjs';
+import { protectedReason, processSnapshot, isDatabaseServer } from '../reaper.mjs';
 
 export const MAX_CMD_CHARS = 300;
 const PRE_CUT = 8000; // a longer line is cut before masking: nothing past 300 characters is shown anyway
@@ -104,20 +104,7 @@ const baseName = (p) => { const n = norm(p).replace(/\/+$/, ''); const i = n.las
 const exeDir = (p) => { const n = norm(p); const i = n.lastIndexOf('/'); return i > 0 ? n.slice(0, i).toLowerCase() : ''; };
 const stem = (s) => String(s ?? '').replace(/\.(exe|com|bat|cmd)$/i, '');
 
-const DB_NAMES = new Set([
-  'postgres', 'postmaster', 'mysqld', 'mysqld-nt', 'mariadbd', 'mongod', 'mongos', 'redis-server', 'valkey-server',
-  'sqlservr', 'cockroach', 'clickhouse-server', 'clickhouse', 'influxd', 'memcached', 'rethinkdb', 'arangod',
-  'couchdb', 'fbserver', 'firebird', 'dolt', 'surreal', 'qdrant', 'weaviate', 'milvus', 'etcd', 'cassandra',
-  'neo4j', 'oracle', 'tnslsnr', 'slapd', 'pg_ctl', 'sqlwriter', 'sqlceip', 'sqlagent',
-]);
-const DB_CMD = /org\.elasticsearch|org\.opensearch|CassandraDaemon|neo4j[\\/]|\bpostgres(?:ql)?\b.*\s-D\b|\bmongod\b|\bmysqld\b|\bredis-server\b|\bsqlservr\b/i;
-
-/** A database server, wherever it was started. */
-export function isDatabaseServer(row) {
-  const names = [stem(row.name), stem(baseName(row.exe))].map((n) => n.toLowerCase());
-  if (names.some((n) => DB_NAMES.has(n))) return true;
-  return DB_CMD.test(String(row.cmd ?? ''));
-}
+export { isDatabaseServer }; // lives in lib/reaper.mjs: the queue wrappers use it too and must not load this module
 
 const AV_NAMES = new Set([
   'msmpeng', 'nissrv', 'mpdefendercoreservice', 'mssense', 'senseir', 'sensecncproxy', 'sensendr', 'securityhealthservice',

@@ -443,3 +443,11 @@ test('a job whose cancel left programs alone says so in one sentence, naming the
   assert.deepEqual(three.notes, ['Gradle, Java and Kotlin keep running; other jobs may use them.']);
   assert.deepEqual(runOne(ctl({ spared: [] })).notes, []);
 });
+
+test('a refused cancel shows the sentence of its real reason; an unknown or missing reason keeps the not-read sentence', () => {
+  const c = runOne(ctl({ state: 'refused', refusal: 'nothing-to-end' }));
+  assert.equal(c.notes.length, 1);
+  assert.match(c.notes[0], /Nothing was ended/);
+  assert.doesNotMatch(c.notes[0], /could not be read/);
+  assert.deepEqual(runOne(ctl({ state: 'refused', refusal: 'no-such-code' })).notes, ['Its processes could not be read. Nothing was ended.']);
+});
