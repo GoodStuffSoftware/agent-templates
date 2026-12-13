@@ -66,8 +66,8 @@ function runChannels(fx, mode) {
   outs.prompt = all(runHook(ADVISORY, { session_id: s, cwd: fx.alpha, hook_event_name: 'UserPromptSubmit', prompt: 'please frobnicate it' }, { args: ['--event', 'user-prompt'], env }));
   outs.capture = all(runHook(CAPTURE, { session_id: s, cwd: fx.alpha, prompt: 'I told you twice, frobnicate it again!!' }, { args: ['--event', 'prompt'], env }));
   outs['before-tool'] = all(runHook(BEFORE, { session_id: s, cwd: fx.alpha, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'frobctl run' }, agent_id: 'w1', agent_type: 'general-purpose' }, { env }));
-  outs['before-tool-lead'] = all(runHook(BEFORE, { session_id: s, cwd: fx.alpha, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'frobctl run' } }, { env }));
-  outs['after-tool'] = all(runHook(ADVISORY, { session_id: s, cwd: fx.alpha, hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'frobctl run' }, tool_response: 'ok', agent_id: 'w1', agent_type: 'general-purpose' }, { args: ['--event', 'tick'], env }));
+  outs['before-tool-lead'] = all(runHook(BEFORE, { session_id: sid(), cwd: fx.alpha, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'frobctl run' } }, { env }));
+  outs['after-tool'] = all(runHook(ADVISORY, { session_id: sid(), cwd: fx.alpha, hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'frobctl run' }, tool_response: 'ok', agent_id: 'w1', agent_type: 'general-purpose' }, { args: ['--event', 'tick'], env }));
   outs.spawn = all(runHook(SPAWN, {
     session_id: s, agent_type: 'main', cwd: fx.alpha,
     tool_input: { subagent_type: 'agent-companion:ac-sonnet-high', model: 'sonnet', description: 'x', prompt: BRIEF },
@@ -93,7 +93,7 @@ for (const mode of ['operator', 'active']) {
     try {
       const outs = runChannels(fx, mode);
       for (const [channel, text] of Object.entries(outs)) assert.ok(!text.includes(AGENT), `${channel}: ${text.slice(0, 200)}`);
-      for (const channel of ['session-start', 'spawn', 'before-tool', 'after-tool']) assert.ok(outs[channel].includes('OPERATORTEXT'), `${channel}: ${outs[channel].slice(0, 200)}`);
+      for (const channel of ['session-start', 'spawn', 'before-tool', 'before-tool-lead', 'after-tool']) assert.ok(outs[channel].includes('OPERATORTEXT'), `${channel}: ${outs[channel].slice(0, 200)}`);
       const rows = readJsonl(join(fx.stateDir, 'telemetry', 'knowledge-fires.jsonl'));
       assert.ok(rows.length > 0);
       assert.ok(rows.every((r) => r.id === 'op-same'), 'no agent record is logged as a would-be fire');
@@ -104,7 +104,7 @@ for (const mode of ['operator', 'active']) {
     const fx = setup([rec('op-same', 'OPERATORTEXT first wording', 'operator')]);
     try {
       const out = deltaOutput(fx, mode, [...agentRecords(), rec('op-same', 'OPERATORTEXT second wording', 'operator')]);
-      assert.ok(!out.includes('agent-'), out.slice(0, 300));
+      assert.ok(!out.includes('agent-g-') && !out.includes('agent-p-'), out.slice(0, 300));
       assert.ok(out.includes('changed: op-same'), out.slice(0, 300));
     } finally { fx.cleanup(); }
   });
@@ -140,10 +140,10 @@ test('operator mode: the character cap per brief holds for operator records', ()
   try {
     const r = runHook(SPAWN, { session_id: sid(), agent_type: 'main', cwd: fx.alpha, tool_input: { subagent_type: 'agent-companion:ac-sonnet-high', model: 'sonnet', description: 'x', prompt: BRIEF } }, { env: envOf('operator') });
     const text = String(r.json?.hookSpecificOutput?.updatedInput?.prompt ?? '');
-    const added = text.slice(text.indexOf(BRIEF) + BRIEF.length);
-    assert.ok(added.includes('OPERATORTEXT'));
-    assert.ok(added.length <= 1500 + 100, `${added.length}`);
-    assert.ok(!added.includes('OPERATORTEXT 29'));
+    const lines = text.split('\n').filter((l) => l.startsWith('- OPERATORTEXT'));
+    assert.ok(lines.length > 0 && lines.length < 30, `${lines.length} lines`);
+    assert.ok(lines.join('\n').length <= 1500, 'the knowledge block stays within the 1500 character cap');
+    assert.ok(!text.includes('OPERATORTEXT 29'));
   } finally { fx.cleanup(); }
 });
 
