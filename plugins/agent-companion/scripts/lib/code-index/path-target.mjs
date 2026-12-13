@@ -8,7 +8,7 @@
 //   { kind: 'error', error }                 the argument names something that cannot be searched: say what is wrong
 //
 // Only a path WRITTEN as a folder or file (absolute, `~`, `.`, `..`, `./x`) can be an error. A plain name or pattern (`src/lib`, `auth`) that
-// resolves inside the current checkout, or does not exist, stays a prefix filter as before. Used by `search` and `outline`; `grep` needs no
+// resolves inside the current checkout, outside any checkout, or does not exist, stays a prefix filter as before. Used by `search` and `outline`; `grep` needs no
 // change: an operand outside the view already sends the real grep.
 
 import { existsSync, statSync, realpathSync } from 'node:fs';
@@ -56,7 +56,7 @@ export function resolvePathTarget(raw, cwd, what = '--path') {
   if (own && there && sameFolder(own, there)) return SAME; // inside the current checkout, a missing path included: a prefix as before
   const exists = existsSync(abs);
   if (!exists) return writtenAsPath(text) ? { kind: 'error', error: `${what} ${text}: no such file or folder` } : SAME;
-  if (!there) return { kind: 'error', error: `${what} ${text}: not inside a git checkout, so nothing is indexed there` };
+  if (!there) return writtenAsPath(text) ? { kind: 'error', error: `${what} ${text}: not inside a git checkout, so nothing is indexed there` } : SAME; // a plain name outside any checkout stays a filter
   let isDir = false;
   try { isDir = statSync(abs).isDirectory(); } catch { /* a file */ }
   const rel = relative(there, abs).replace(/\\/g, '/');

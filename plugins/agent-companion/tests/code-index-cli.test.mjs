@@ -721,3 +721,39 @@ T('grep with an operand in another checkout needs no change: the real grep runs 
   assert.equal(fb.length, before + 1);
   assert.match(fb.at(-1).reason, /^not handled: operand/);
 });
+
+T('search --path with a plain name in a folder that is no checkout stays a filter, not an error', () => {
+  const { base } = pathCo();
+  const plain = join(base, 'plainfolder');
+  mkdirSync(join(plain, 'docs'), { recursive: true });
+  const out = cli(['search', 'mainCoreFn', '--scope', 'all', '--path', 'docs'], { cwd: plain }).stdout;
+  assert.ok(!/^error:/m.test(out), out);
+  assert.ok(!NOTE.test(out), out);
+  const o = cli(['outline', 'docs'], { cwd: plain }).stdout;
+  assert.ok(!/not inside a git checkout/.test(o), o);
+  // written as a folder, the same place is still refused
+  assert.match(cli(['search', 'mainCoreFn', '--path', join(plain, 'docs')], { cwd: plain }).stdout, /^error: --path .*not inside a git checkout/m);
+});
+
+T('search --path in another checkout searches that checkout only, whatever --scope says', () => {
+  const { main, sib, other } = pathCo();
+  for (const scope of ['all', 'repo:orepo', 'stack:none']) {
+    for (const p of [sib, join(sib, 'src')]) {
+      const r = JSON.parse(cli(['search', 'otherRepoFn', '--scope', scope, '--path', p, '--json'], { cwd: main }).stdout);
+      assert.equal(r.scope, 'here', `${scope} ${p}`);
+      assert.equal(r.total, 0, `${scope} ${p}: the other repository is not searched`);
+    }
+  }
+  // the checkout's top folder as the path: this checkout is searched, the other repositories are not
+  const top = cli(['search', 'otherRepoFn', '--scope', 'all', '--path', sib], { cwd: main }).stdout;
+  assert.match(top.split('\n')[0], /^index: prepo@feat\/pc-sib fresh /, top);
+  assert.match(top, /no matches/, top);
+  assert.match(cli(['search', 'sibOnlyFn', '--scope', 'all', '--path', sib], { cwd: main }).stdout, /sibonly\.js:1-1/);
+  // the logged row says what was searched
+  assert.equal(logRows().filter((r) => r.action === 'query').at(-1).scope, 'here');
+  // a path of another repository, and a path inside the current checkout, keep their scope
+  assert.match(cli(['search', 'otherRepoFn', '--scope', 'all', '--path', other], { cwd: main }).stdout, /oth\.js:1-1/);
+  const own = JSON.parse(cli(['search', 'mainCoreFn', '--scope', 'all', '--path', 'src', '--json'], { cwd: main }).stdout);
+  assert.equal(own.scope, 'all');
+  assert.ok(own.total > 0);
+});
