@@ -1286,3 +1286,26 @@ test('a malformed key in the link does not stop the page from starting', async (
   await new Promise((r) => setImmediate(r));
   assert.equal(doc.body.dataset.state, 'ok');
 });
+
+// ---- M1 decided differently: Stop new jobs has no question; the way back shows at once ----
+
+test('Stop new jobs asks nothing, shows the way back at once even if the answer has no view, and a double click cannot stop and start again', async () => {
+  const until = new Date(2030, 0, 1, 18, 30).getTime();
+  const t = boot(cancelReading(2000), { stop: () => { t.state.view = cancelReading(3000, { stop: { at: 1000, until, notCovered: 0 } }); return { ok: true, message: 'ok' }; }, unstop: () => { t.state.view = cancelReading(4000); return { ok: true, message: 'ok' }; } });
+  await t.settle();
+  const strip = t.doc.getElementById('strip-btn');
+  assert.equal(strip.hidden, true);
+  const btn = t.doc.getElementById('stop-btn');
+  const first = t.click(btn);
+  const second = t.click(btn); // a double click: the second press comes before the answer
+  await first; await second;
+  assert.equal(t.posts.length, 1, 'only one stop is sent');
+  assert.equal(t.posts[0].action, 'stop');
+  assert.equal(strip.hidden, false, '"Let them start again" shows at once');
+  assert.equal(btn.getAttribute('aria-disabled'), 'true', 'Stop is off while stopped');
+  assert.ok(Array.from(t.doc.getElementById('waiting').querySelectorAll('.ctl-ask')).every((a) => a.hidden), 'no question is open: Stop asks nothing');
+  await t.click(btn);
+  assert.equal(t.posts.length, 1, 'a click on the stopped Stop sends nothing');
+  await t.click(strip);
+  assert.deepEqual(t.posts[1], { action: 'unstop' }, 'the way back works');
+});

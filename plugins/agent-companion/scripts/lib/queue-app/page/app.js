@@ -759,7 +759,10 @@ if (typeof document !== 'undefined') (() => {
     ui.stripBtn.removeAttribute('aria-disabled');
     if (!(app.stopped && name === 'stop')) ui.stopBtn.removeAttribute('aria-disabled');
     app.stopMsg = out.ok ? null : { text: out.message || 'It could not be done.', at: Date.now() };
-    const view = out.view && typeof out.view === 'object' && out.view.ok !== false ? out.view : app.lastGood;
+    const own = out.view && typeof out.view === 'object' && out.view.ok !== false ? out.view : null;
+    let view = own || app.lastGood;
+    // Answered with no view: the strip shows the new state at once (the way back, or the stop); the next reading has the real one.
+    if (out.ok && !own && view) view = { ...view, stop: name === 'stop' ? { at: Date.now(), until: Date.now() + (Number(extra && extra.minutes) || 60) * 60000, notCovered: 0 } : null };
     if (view) { app.deferred = null; renderQueue(view, true); }
     if (out.ok || out.unknown) pollQueue();
   }
