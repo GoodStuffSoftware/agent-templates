@@ -86,6 +86,8 @@ export function deprecationVerdict(statuses, { infrastructure = false } = {}) {
   const tail = (n) => statuses.slice(-n);
   if (statuses.length >= 2 && tail(2).every((s) => s === 'negative')) return { candidate: true, reason: 'negative in 2 consecutive periods' };
   if (statuses.length >= 3 && tail(3).every((s) => s === 'unproven' || s === 'no-metric')) return { candidate: true, reason: 'unproven or no-metric in 3 consecutive periods' };
+  // 'cant-tell' (a trial whose sample cannot show the feature's size) is not a loss and not an unproven period: it is in neither chain above
+  if (statuses.length && statuses[statuses.length - 1] === 'cant-tell') return { candidate: false, reason: "the held-out trial can't tell yet; it counts neither for nor against" };
   return { candidate: false, reason: statuses.length ? `${statuses.length} period(s) of history` : 'no history' };
 }
 
@@ -200,7 +202,7 @@ export function injectionUnits(calls, from, seg, chars) {
 const firstAfter = (calls, seq) => { let lo = 0; let hi = calls.length; while (lo < hi) { const m = (lo + hi) >> 1; if (calls[m].seq > seq) hi = m; else lo = m + 1; } return lo; };
 
 // Bump when scanOne's output changes: every cached transcript result is then rescanned.
-export const SCAN_VERSION = 7; // 7: a marker-less line with no owning script takes the previous line's feature; Keep-warm, outline-of and artifact-watch text carry markers. 6: the extra state carries the per-call list of the code_index and lesson_recall readers (ci). 5: 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
+export const SCAN_VERSION = 8; // 8: the record carries the compaction times (compacts), for the moment a trial starts counting a session. 7: a marker-less line with no owning script takes the previous line's feature; Keep-warm, outline-of and artifact-watch text carry markers. 6: the extra state carries the per-call list of the code_index and lesson_recall readers (ci). 5: 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
 
 // Operator-correction proxy: a real user turn (main transcript only) that opens with a refusal, a reversal or a rebuke.
 const CORRECTION_RE = /^\s*(no[,.!:;\s]|no$|nope\b|stop\b|wrong\b|that'?s (not|wrong)\b|don'?t\b|do not\b|i said\b|i told you\b|why (did|are|would) you\b|undo\b|revert (that|it)\b)/i;
@@ -242,7 +244,7 @@ async function scanOne(f, root) {
   let meta = {};
   if (sub) { try { meta = JSON.parse(readFileSync(f.replace(/\.jsonl$/, '.meta.json'), 'utf8')); } catch { /* none */ } }
   const calls = []; const seen = new Map(); const injs = []; const hookAll = []; const agentInputs = new Map(); const rawAtts = [];
-  const corr = []; const partial = []; const partialSeen = new Set(); const denyRaw = [];
+  const corr = []; const partial = []; const partialSeen = new Set(); const denyRaw = []; const compacts = [];
   let seq = 0; let seg = 0;
   const xst = newExtraState({ sid, proj, sub }); const ost = {}; const oEv = []; const oPrev = {}; let oLast = 0;
   const rl = createInterface({ input: createReadStream(f), crlfDelay: Infinity });
@@ -266,7 +268,7 @@ async function scanOne(f, root) {
       }
       continue;
     }
-    if (line.includes('"subtype":"compact_boundary"') && line.includes('"type":"system"')) { seg++; continue; }
+    if (line.includes('"subtype":"compact_boundary"') && line.includes('"type":"system"')) { seg++; const cts = tsOfLine(line); if (cts) compacts.push(cts); continue; }
     if (line.includes('"attachment":{"type"')) {
       let j; try { j = JSON.parse(line); } catch { continue; }
       if (j.type !== 'attachment') continue;
@@ -327,7 +329,7 @@ async function scanOne(f, root) {
   const coef = first == null ? 0 : (W_RATE * first + R_RATE * rm) / CPT / 1e6;
   return {
     proj, sub, sid, tu: sub && meta?.toolUseId ? meta.toolUseId : null, coef, extra: xst, outcomeEv: closeOutcomeEvents(ost, oPrev, oEv, oLast || (calls.length ? calls[calls.length - 1].ts : 0)),
-    calls: calls.map((c) => [c.ts, c.u]), atts, corr, partial,
+    calls: calls.map((c) => [c.ts, c.u]), atts, corr, partial, compacts,
     denies: denyRaw.map((d) => ({ ts: d.ts, nextU: d.nextIdx < calls.length ? calls[d.nextIdx].u : null })),
   };
 }
@@ -355,15 +357,24 @@ async function scanOneCachedRaw(f, root, st, { cacheDir, scanVersion = SCAN_VERS
 function mergeFile(rec, since, until, ctx) {
   const inWin = (ts) => ts >= since && ts <= until;
   const mine = rec.calls.filter(([ts]) => inWin(ts));
-  const sess = ctx.sessions.get(rec.sid) || { proj: rec.proj, mainUnits: 0, subUnits: 0, mainCalls: 0, subCalls: 0, subFiles: 0, start: Infinity, corrections: 0, partials: 0, denies: 0, outcomes: {} };
+  const sess = ctx.sessions.get(rec.sid) || { proj: rec.proj, mainUnits: 0, subUnits: 0, mainCalls: 0, subCalls: 0, subFiles: 0, start: Infinity, first: Infinity, corrections: 0, partials: 0, denies: 0, outcomes: {}, tl: [], compacts: [], ev: { corr: [], partial: [], deny: [], out: [] } };
   ctx.sessions.set(rec.sid, sess);
   let fileU = 0;
-  for (const [ts, u] of mine) { fileU += u; if (ts < sess.start) sess.start = ts; if (rec.sub) { sess.subUnits += u; sess.subCalls++; } else { sess.mainUnits += u; sess.mainCalls++; } }
+  const sub1 = rec.sub ? 1 : 0;
+  // the session's first call ever, window or not: the window cuts `start`, and a resumed session would look fresh (trialView)
+  for (const [ts] of rec.calls) if (ts < sess.first) sess.first = ts;
+  for (const [ts, u] of mine) { sess.tl.push([ts, u, sub1]); fileU += u; if (ts < sess.start) sess.start = ts; if (rec.sub) { sess.subUnits += u; sess.subCalls++; } else { sess.mainUnits += u; sess.mainCalls++; } }
   if (rec.sub) { sess.subFiles++; ctx.subFileUnits.push(fileU); }
   if (rec.extra) ctx.extraStates.push(rec.agent ? { ...rec.extra, agent: rec.agent } : rec.extra);
   // outcome counters: the events whose line timestamp is inside the window; a session sums its files
   for (const k of OUTCOME_COUNTERS) if (!sess.outcomes[k]) sess.outcomes[k] = { count: 0, units: 0 };
   for (const [ts, k, dc, du] of rec.outcomeEv || []) { if (!inWin(ts)) continue; const o = sess.outcomes[k] || (sess.outcomes[k] = { count: 0, units: 0 }); o.count += dc || 0; o.units += du || 0; }
+  // the timestamps behind the counters stay, so a trial can count from the moment a session was assigned (trialView)
+  if (!rec.sub) for (const ts of rec.compacts || []) if (inWin(ts)) sess.compacts.push(ts);
+  for (const e of rec.outcomeEv || []) if (inWin(e[0])) sess.ev.out.push(e);
+  for (const ts of rec.corr) if (inWin(ts)) sess.ev.corr.push(ts);
+  for (const ts of rec.partial) if (inWin(ts)) sess.ev.partial.push(ts);
+  for (const d of rec.denies) if (inWin(d.ts)) sess.ev.deny.push(d.ts);
   sess.corrections += rec.corr.filter(inWin).length;
   sess.partials += rec.partial.filter(inWin).length;
   for (const d of rec.denies) if (inWin(d.ts)) { sess.denies++; ctx.denyRows.push({ sid: rec.sid, ts: d.ts, nextU: d.nextU }); }
@@ -437,9 +448,119 @@ function savingEvents({ scan, denials, bashTail, readDedupe }) {
 
 export const HOLDOUT_MIN = 30; // treated sessions needed before the holdout estimate drives status
 
+// Where a trial starts counting a session. A session is put in its arm at its first SessionStart (the holdout row's time). Its context
+// carries the feature's rules from before then unless it began after that point, so a session counts only from a fresh start (its first
+// call is not before the assignment, give or take the slack) or from the first compaction after the assignment (the compaction empties
+// the old context; the SessionStart that follows applies the arm). Calls, corrections, denies and outcome events before that moment
+// are not the arm's. The assignment time is the holdout row's; compactions are the transcript's compact_boundary lines (scan.sessions
+// compacts). A session with no such moment is left out and the trial reports why.
+export const TRIAL_SLACK_MS = 2 * 60 * 1000;
+export const LEFT_OUT = {
+  'rows-before-fix': 'rows written before the hook applied the arm',
+  'running-at-assignment': 'already running when assigned, no compaction since',
+  'no-transcript': 'no transcript activity in the window',
+  'nothing-after': 'no activity after the starting moment',
+};
+// Holdout rows carry rev (hooks/lib/settings-journal.mjs HOLDOUT_ROW_REV). A feature listed here counts only rows of that revision or
+// later: the hook of git_brief and of struggle_detector asked for its option before it knew the session, so the held-out arm was never
+// held back. Rows of those sessions (both arms) are void; the stamp comes with the fixed hooks, so no date or version is guessed.
+export const HOLDOUT_ROW_REV_MIN = { git_brief: 2, struggle_detector: 2 };
+
+// When a trial may say that a feature wins or loses. Whole-session usage varies far more than a feature's own cost or saving, so a sample
+// can be too small to show an effect of the size the feature has. The smallest difference a sample can show is the half-width of its 90%
+// interval (a smaller difference stays inside the interval around zero). The size that matters is what the ledger knows of the feature:
+// the larger of its measured cost and its estimated saving per session. With neither, TRIAL_DEFAULT_SIZE of the normal arm's mean (a
+// feature that moves a session's usage by 2% is worth a verdict; the plugin's whole feature cost is of that order). A trial whose
+// smallest visible difference is larger than that size says 'can't tell', never proven or negative, and what it would take: the treated
+// sessions needed (an interval narrows with the square root of the sessions), unless that is more than TRIAL_SANE_FACTOR times the
+// planned sample, which is no plan.
+export const CANT_TELL = 'cant-tell';
+export const TRIAL_DEFAULT_SIZE = 0.02;
+export const TRIAL_SANE_FACTOR = 10;
+//
+// One gap that rule leaves: a feature expected to cost 0.2 units that really costs 300 would read "can't tell" for ever and nobody would
+// look. So when the difference seen lies clearly outside chance (its 99% interval does not touch 0) although the sample cannot show the
+// expected size, the verdict stays "can't tell" and nothing is marked automatically, but the trial carries a note (power.unexplained,
+// power.note) that the status line and the page show: someone must look for the reason. The 99% interval is the 90% bootstrap interval
+// widened by z99/z90 on each side of the difference (a bootstrap of a few hundred draws is too coarse at the 0.5% tail).
+const Z90 = 1.645; const Z99 = 2.576;
+export const TRIAL_FAR = 2; // "far bigger": more than this many times the size that matters
+export function trialPower({ diff = null, lo, hi, controlMean, nT, minTreated, size = null }) {
+  const mde = Number.isFinite(lo) && Number.isFinite(hi) ? (hi - lo) / 2 : null;
+  const known = !!(size && size.value > 0);
+  const matter = known ? size.value : Number.isFinite(controlMean) ? Math.abs(controlMean) * TRIAL_DEFAULT_SIZE : null;
+  const powered = mde != null && matter != null && mde <= matter;
+  const raw = mde != null && matter > 0 && nT > 0 ? Math.ceil(nT * (mde / matter) ** 2) : null;
+  const reachable = powered || (raw != null && raw <= TRIAL_SANE_FACTOR * minTreated);
+  const out = { mde, size: matter, size_source: known ? size.source : 'default', powered, needed_treated: powered ? nT : reachable ? Math.max(raw, nT) : null, reachable, unexplained: null, note: null };
+  if (!powered && mde != null && matter != null && Number.isFinite(diff)) {
+    const k = Z99 / Z90; const lo99 = diff - k * (diff - lo); const hi99 = diff + k * (hi - diff);
+    if ((lo99 > 0 || hi99 < 0) && Math.abs(diff) > TRIAL_FAR * matter) {
+      out.unexplained = { diff, lo99, hi99 };
+      out.note = `needs a look: the difference seen, ${unitsText(diff)} units per session (its 99% interval, ${unitsText(lo99)} to ${unitsText(hi99)}, does not touch 0), is far bigger than this feature should cause (${unitsText(matter)}); the trial cannot say what the feature is worth, so someone must look for the reason`;
+    }
+  }
+  return out;
+}
+const unitsText = (x) => (x == null ? '-' : Math.abs(x) >= 100 ? String(Math.round(x)) : Math.abs(x) >= 1 ? x.toFixed(1) : x.toFixed(2));
+const SIZE_WORDS = { cost: "the feature's measured cost", saving: 'its estimated saving', default: 'the default, 2% of a normal session' };
+function cantTellReason(what, p, nT, nC) {
+  const need = p.needed_treated != null ? `about ${p.needed_treated} held-out sessions would show it` : 'no reachable number of sessions would show it';
+  return `${what}: ${nT} treated, ${nC} control sessions, can't tell: the smallest difference this sample can show is ${unitsText(p.mde)} units per session, the size that matters is ${unitsText(p.size)} (${SIZE_WORDS[p.size_source] || p.size_source}); ${need}${p.note ? `; ${p.note}` : ''}`;
+}
+
 const sum = (a) => a.reduce((s, x) => s + x, 0);
 const meanOf = (a) => sum(a) / a.length;
 const varOf = (a) => { if (a.length < 2) return null; const m = meanOf(a); return sum(a.map((x) => (x - m) ** 2)) / (a.length - 1); };
+
+// Both arms should lose about the same share of their sessions. A feature changes how large the context grows, so it can change when a
+// session compacts, and a session that began before its assignment counts only after a compaction: the sessions kept can then differ
+// between the arms by an outcome of the arm. The two shares are compared with a two-proportion z test; a gap beyond chance (TRIAL_LOSS_Z)
+// makes the trial say "can't tell". assigned: sessions put in each arm, kept or left out.
+export const TRIAL_LOSS_Z = 1.96;
+export function leftOutBalance(left, assigned) {
+  const nT = assigned.treated; const nC = assigned.control;
+  if (!(nT > 0) || !(nC > 0)) return { share: { treated: null, control: null }, assigned, skewed: false };
+  const pT = left.treated / nT; const pC = left.control / nC; const p = (left.treated + left.control) / (nT + nC);
+  const se = Math.sqrt(p * (1 - p) * (1 / nT + 1 / nC));
+  const z = se > 0 ? (pT - pC) / se : 0;
+  return { share: { treated: pT, control: pC }, assigned, z, skewed: Math.abs(z) >= TRIAL_LOSS_Z };
+}
+const leftOutShares = (l) => (l.share.treated == null ? '-' : `treated ${Math.round(100 * l.share.treated)}% (${l.treated} of ${l.assigned.treated}), control ${Math.round(100 * l.share.control)}% (${l.control} of ${l.assigned.control})`);
+
+// A session's figures from the moment `from` on (see TRIAL_SLACK_MS). Sessions the scan kept no timeline for are whole-session only.
+function viewFrom(s, from) {
+  const view = { ...s, from, mainUnits: 0, subUnits: 0, mainCalls: 0, subCalls: 0, start: Infinity };
+  for (const [ts, u, sub] of s.tl) {
+    if (ts < from) continue;
+    if (ts < view.start) view.start = ts;
+    if (sub) { view.subUnits += u; view.subCalls++; } else { view.mainUnits += u; view.mainCalls++; }
+  }
+  const n = (a) => (a || []).filter((t) => t >= from).length;
+  view.corrections = n(s.ev?.corr); view.partials = n(s.ev?.partial); view.denies = n(s.ev?.deny);
+  view.outcomes = {};
+  for (const k of Object.keys(s.outcomes || {})) view.outcomes[k] = { count: 0, units: 0 };
+  for (const [ts, k, dc, du] of s.ev?.out || []) { if (ts < from) continue; const o = view.outcomes[k] || (view.outcomes[k] = { count: 0, units: 0 }); o.count += dc || 0; o.units += du || 0; }
+  return view;
+}
+
+// -> { view } with the session as the trial counts it, or { reason } (a LEFT_OUT key) when it never reaches a counting moment.
+export function trialView(s, at) {
+  if (!s || !Number.isFinite(s.start)) return { reason: 'no-transcript' };
+  if (!Number.isFinite(at)) return { reason: 'running-at-assignment' };
+  // `first` is the session's first call ever; `start` is only the first inside the ledger window (a hand-built session has no `first`)
+  const fresh = (Number.isFinite(s.first) ? s.first : s.start) >= at - TRIAL_SLACK_MS;
+  let from = null;
+  if (fresh) from = at;
+  else {
+    from = (s.compacts || []).filter((c) => c >= at - TRIAL_SLACK_MS).sort((a, b) => a - b)[0] ?? null;
+    if (from == null) return { reason: 'running-at-assignment' };
+  }
+  if (!s.tl) return fresh ? { view: { ...s, from: s.start } } : { reason: 'no-transcript' }; // hand-built or pre-timeline session: all of it is after a fresh start
+  const view = viewFrom(s, from);
+  if (!Number.isFinite(view.start)) return { reason: 'nothing-after' };
+  return { view };
+}
 
 // groups: Map project -> { t: [values], c: [values] }. Difference is treated - control. fallback: { t, c } arm variances for arms of one session.
 export function ebPool(groups, fallback = { t: 0, c: 0 }) {
@@ -492,24 +613,29 @@ export function holdoutDifference(sessions, { seed = 11, reps = 400 } = {}) {
 // every pair is listed in `pairs` with its own n and interval. Returns one estimate per feature that has rows.
 // reviews: Map session id -> number of reviewVerdicts rows in the session (the denominator of the review_fix rate). costOf(id): the feature's own
 // cost as % of total usage (netted from an outcome saving; the usage difference is already net of it).
-export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, minTreated = HOLDOUT_MIN, reviews = new Map(), costOf = () => 0 }) {
+export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, minTreated = HOLDOUT_MIN, reviews = new Map(), costOf = () => 0, sizeOf = () => null }) {
   const byFeature = new Map(); // feature -> Map(pair -> { base, mode, first, treated: Set, control: Set })
   const controls = new Map(); // feature -> Map(base -> { pair, first, ids: Set }): a control session ran the feature unchanged, whatever contrast the others were in
   const seen = new Set();
+  const voidControl = new Map(); // feature -> Set of control sessions whose rows predate the hook fix
   for (const r of rows || []) {
     if (r.v !== 2 || !r.feature || !r.session_id || (r.arm !== 'holdout' && r.arm !== 'control')) continue;
     const k = `${r.feature}\u0000${r.session_id}`; if (seen.has(k)) continue; seen.add(k);
+    const stale = HOLDOUT_ROW_REV_MIN[r.feature] != null && !(Number(r.rev) >= HOLDOUT_ROW_REV_MIN[r.feature]);
+    if (stale && r.arm === 'control') { (voidControl.get(r.feature) || voidControl.set(r.feature, new Set()).get(r.feature)).add(r.session_id); continue; }
     if (r.arm === 'control') {
       const cm = controls.get(r.feature) || new Map(); controls.set(r.feature, cm);
       const bk = String(r.base ?? '?');
-      const c = cm.get(bk) || { pair: `${r.base ?? '?'}->${r.mode ?? '?'}`, base: r.base ?? null, mode: r.mode ?? null, first: Infinity, ids: new Set() }; cm.set(bk, c);
-      c.first = Math.min(c.first, r._t); c.ids.add(r.session_id);
+      const c = cm.get(bk) || { pair: `${r.base ?? '?'}->${r.mode ?? '?'}`, base: r.base ?? null, mode: r.mode ?? null, first: Infinity, ids: new Set(), at: new Map() }; cm.set(bk, c);
+      c.first = Math.min(c.first, r._t); c.ids.add(r.session_id); c.at.set(r.session_id, r._t);
       continue;
     }
     const pair = `${r.base ?? '?'}->${r.mode ?? '?'}`;
     const pairs = byFeature.get(r.feature) || new Map(); byFeature.set(r.feature, pairs);
-    const g = pairs.get(pair) || { pair, base: r.base ?? null, mode: r.mode ?? null, first: Infinity, treated: new Set(), control: new Set() }; pairs.set(pair, g);
-    g.first = Math.min(g.first, r._t); g.treated.add(r.session_id);
+    const g = pairs.get(pair) || { pair, base: r.base ?? null, mode: r.mode ?? null, first: Infinity, treated: new Set(), control: new Set(), at: new Map(), voided: { treated: new Set(), control: new Set() } }; pairs.set(pair, g);
+    g.first = Math.min(g.first, r._t);
+    if (stale) { g.voided.treated.add(r.session_id); continue; }
+    g.treated.add(r.session_id); g.at.set(r.session_id, r._t);
   }
   // A control session is compared with every treated pair of its feature that has the same base value (block->warn and warn->off are
   // separate contrasts with separate bases, so a control never crosses into the other step). Sets: no session twice inside one pair.
@@ -517,19 +643,25 @@ export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, m
   for (const [feature, cm] of controls) {
     const pairs = byFeature.get(feature) || new Map(); byFeature.set(feature, pairs);
     for (const [bk, c] of cm) {
-      const targets = [...pairs.values()].filter((g) => String(g.base ?? '?') === bk && g.treated.size > 0);
+      const targets = [...pairs.values()].filter((g) => String(g.base ?? '?') === bk && (g.treated.size > 0 || g.voided.treated.size > 0));
       if (!targets.length) {
-        const g = pairs.get(c.pair) || { pair: c.pair, base: c.base, mode: c.mode, first: Infinity, treated: new Set(), control: new Set() }; pairs.set(c.pair, g);
-        g.first = Math.min(g.first, c.first); for (const id of c.ids) g.control.add(id);
+        const g = pairs.get(c.pair) || { pair: c.pair, base: c.base, mode: c.mode, first: Infinity, treated: new Set(), control: new Set(), at: new Map(), voided: { treated: new Set(), control: new Set() } }; pairs.set(c.pair, g);
+        g.first = Math.min(g.first, c.first); for (const id of c.ids) { g.control.add(id); g.at.set(id, c.at.get(id)); }
         continue;
       }
-      for (const g of targets) for (const id of c.ids) g.control.add(id);
+      for (const g of targets) for (const id of c.ids) { g.control.add(id); g.at.set(id, c.at.get(id)); }
     }
+  }
+  // a feature whose only rows predate the hook fix still shows, with its sessions left out
+  for (const [feature, ids] of voidControl) {
+    const pairs = byFeature.get(feature) || new Map(); byFeature.set(feature, pairs);
+    if (!pairs.size) pairs.set('?->?', { pair: '?->?', base: null, mode: null, first: Infinity, treated: new Set(), control: new Set(), at: new Map(), voided: { treated: new Set(), control: new Set() } });
+    for (const g of pairs.values()) for (const id of ids) g.voided.control.add(id);
   }
   const out = [];
   for (const [id, pairMap] of byFeature) {
     const reg = registry.find((e) => e.id === id);
-    const pairs = [...pairMap.values()].map((g) => pairEstimate({ scan, g, reg, id, total, minTreated, reviews, costPct: costOf(id) }))
+    const pairs = [...pairMap.values()].map((g) => pairEstimate({ scan, g, reg, id, total, minTreated, reviews, costPct: costOf(id), sizeOf }))
       .sort((a, b) => (b.treated_n + b.control_n) - (a.treated_n + a.control_n) || a.pair.localeCompare(b.pair));
     out.push({ ...pairs[0], pairs });
   }
@@ -545,7 +677,8 @@ function outcomeEstimate({ treated, control, ids, o, reviews, costPct, total, n 
   const counter = o.counter; const rate = counter === 'review_fix';
   const cnt = (s) => (counter === 'corrections' ? s.corrections || 0 : s.outcomes?.[counter]?.count || 0);
   const uni = (s) => (counter === 'corrections' ? 0 : s.outcomes?.[counter]?.units || 0);
-  const nRev = (s) => reviews.get(ids.get(s)) || 0;
+  // reviews: a count, or the times of the session's review rows (only those from the starting moment on count)
+  const nRev = (s) => { const v = reviews.get(ids.get(s)); return Array.isArray(v) ? v.filter((t) => t >= (s.from ?? -Infinity)).length : v || 0; };
   const inc = (arm) => (rate ? arm.filter((s) => nRev(s) > 0) : arm);
   const t = inc(treated); const c = inc(control); const both = [...t, ...c];
   const events = sum(both.map(cnt)); const meas = sum(both.map(uni));
@@ -562,17 +695,26 @@ function outcomeEstimate({ treated, control, ids, o, reviews, costPct, total, n 
   const net = (x) => (x == null ? null : x - costPct);
   return {
     counter, report_only: !!o.placeholder, kind: rate ? 'rate' : 'count', unit_each: unit, unit_source: measured ? 'measured' : 'registry', treated_n: t.length, control_n: c.length,
-    treated_mean: d.treated_mean, control_mean: d.control_mean, diff: sc(d.diff), lo: sc(d.lo), hi: sc(d.hi),
+    treated_mean: d.treated_mean, control_mean: d.control_mean, control_units: sc(d.control_mean), diff: sc(d.diff), lo: sc(d.lo), hi: sc(d.hi),
     saving: sv, cost_pct: costPct, net: { share_pct: net(sv.share_pct), lo_pct: net(sv.lo_pct), hi_pct: net(sv.hi_pct) },
   };
 }
 
-function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map(), costPct = 0 }) {
+function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map(), costPct = 0, sizeOf = () => null }) {
   const OUT = [['usage', (s) => s.mainUnits + s.subUnits], ['corrections', (s) => s.corrections || 0], ['partials', (s) => s.partials || 0], ['denies', (s) => s.denies || 0]];
   {
-    const treated = []; const control = []; let missing = 0;
-    for (const sid of g.treated) { const s = scan.sessions.get(sid); if (s && Number.isFinite(s.start)) treated.push(s); else missing++; }
-    for (const sid of g.control) { const s = scan.sessions.get(sid); if (s && Number.isFinite(s.start)) control.push(s); }
+    // Each session counts from its own moment (trialView); the others are left out and tallied by reason and arm.
+    const treated = []; const control = []; const ids = new Map(); const left = {};
+    const out = (reason, arm, n = 1) => { const o = left[reason] || (left[reason] = { treated: 0, control: 0 }); o[arm] += n; };
+    const take = (sid, arm, list) => { const v = trialView(scan.sessions.get(sid), g.at?.get(sid)); if (v.view) { list.push(v.view); ids.set(v.view, sid); } else out(v.reason, arm); };
+    for (const sid of g.treated) take(sid, 'treated', treated);
+    for (const sid of g.control) take(sid, 'control', control);
+    if (g.voided) { out('rows-before-fix', 'treated', g.voided.treated.size); out('rows-before-fix', 'control', g.voided.control.size); }
+    for (const k of Object.keys(left)) if (!left[k].treated && !left[k].control) delete left[k];
+    const leftOut = { treated: sum(Object.values(left).map((o) => o.treated)), control: sum(Object.values(left).map((o) => o.control)), reasons: left };
+    leftOut.total = leftOut.treated + leftOut.control;
+    Object.assign(leftOut, leftOutBalance(leftOut, { treated: treated.length + leftOut.treated, control: control.length + leftOut.control }));
+    const missing = left['no-transcript']?.treated || 0;
     const est = {};
     for (const [name, f] of OUT) {
       est[name] = holdoutDifference([...treated.map((s) => ({ project: s.proj, arm: 't', v: f(s) })), ...control.map((s) => ({ project: s.proj, arm: 'c', v: f(s) }))], { seed: 11 + name.length });
@@ -583,24 +725,31 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
     // an outcome whose registry unitsPer is a placeholder (dialog_queue_minutes, corrections): there the usage difference keeps driving and the outcome is reported (report_only).
     let oc = null;
     if (reg?.holdout?.outcome) {
-      const ids = new Map(); for (const sid of g.treated) { const s = scan.sessions.get(sid); if (s) ids.set(s, sid); } for (const sid of g.control) { const s = scan.sessions.get(sid); if (s) ids.set(s, sid); }
       oc = outcomeEstimate({ treated, control, ids, o: reg.holdout.outcome, reviews, costPct, total, n });
     }
     const driven = oc && !oc.report_only && oc.net.lo_pct != null;
     const dn = driven ? oc.net : { lo_pct: share(u.lo), hi_pct: share(u.hi) }; const dd = driven ? oc.diff : u.diff;
     // A driving rate (review_fix) compares only the sessions that had a review: maturity counts those treated sessions.
     const nT = driven && oc.kind === 'rate' ? oc.treated_n : treated.length; const nC = driven && oc.kind === 'rate' ? oc.control_n : control.length;
-    const mature = nT >= minTreated;
+    const enough = nT >= minTreated;
+    // can the sample show an effect of the size that matters? (trialPower); the driver's own interval, in units per session
+    // the default size is a share of a normal session's usage, also when an outcome counter drives (its own mean is only part of a session)
+    const drv = driven ? { lo: oc.lo, hi: oc.hi, controlMean: u.control_mean } : { lo: u.lo, hi: u.hi, controlMean: u.control_mean };
+    const power = dd == null ? null : trialPower({ ...drv, diff: dd, nT, minTreated, size: sizeOf(id, control.map((s) => ids.get(s))) });
+    const cant = enough && power && !power.powered;
+    const skew = enough && leftOut.skewed; // the arms lost different shares of their sessions: the sessions kept are not alike
+    const mature = enough && !cant && !skew; // 'mature' = the trial may give a verdict; a trial that cannot tell is not done
     let status = 'unproven'; let reason;
     if (dd == null) reason = `holdout: ${nT} of ${minTreated} treated sessions, ${nC} control, no project has both arms`;
-    else if (!mature) reason = `holdout: ${nT} of ${minTreated} treated sessions, ${nC} control`;
-    else {
+    else if (!enough) reason = `holdout: ${nT} of ${minTreated} treated sessions, ${nC} control`;
+    else if (skew) { status = CANT_TELL; reason = `${driven ? `holdout ${oc.counter}` : 'holdout usage'}: ${nT} treated, ${nC} control sessions, can't tell: the share of sessions left out differs between the arms by more than chance, so the sessions kept may not be alike`; } else if (cant) { status = CANT_TELL; reason = cantTellReason(driven ? `holdout ${oc.counter}` : 'holdout usage', power, nT, nC); } else {
       const what = driven ? `holdout ${oc.counter} saving net of the feature cost` : 'holdout net saving';
       if (dn.lo_pct > 0) { status = 'proven'; reason = `${what}: 90% lower bound above 0`; } else if (dn.hi_pct < 0) { status = 'negative'; reason = `${what}: 90% upper bound below 0`; } else reason = `${what} interval spans 0`;
     }
+    if (leftOut.total) reason = `${reason}; left out ${leftOut.total} (${Object.entries(left).map(([k, o]) => `${o.treated + o.control} ${LEFT_OUT[k]}`).join(', ')}); share left out: ${leftOutShares(leftOut)}`;
     return {
-      feature: id, pair: g.pair, base: g.base, mode: g.mode, metric: reg?.saving?.metric || null, benefit_metric: reg?.benefit?.metric || null, first_at: new Date(g.first).toISOString(),
-      treated_n: treated.length, control_n: control.length, treated_missing: missing, needed: minTreated, mature, status, reason,
+      feature: id, pair: g.pair, base: g.base, mode: g.mode, metric: reg?.saving?.metric || null, benefit_metric: reg?.benefit?.metric || null, first_at: Number.isFinite(g.first) ? new Date(g.first).toISOString() : null,
+      treated_n: treated.length, control_n: control.length, treated_missing: missing, left_out: leftOut, needed: minTreated, enough_sessions: enough, mature, power, status, reason,
       net: driven ? { per_session: oc.diff, share_pct: oc.net.share_pct, lo_pct: oc.net.lo_pct, hi_pct: oc.net.hi_pct, driver: 'outcome' }
         : { per_session: u.diff, share_pct: share(u.diff), lo_pct: share(u.lo), hi_pct: share(u.hi), driver: 'usage' },
       usage: u, ...(oc ? { outcome: oc } : {}),
@@ -706,8 +855,11 @@ const ciCompare = (sessions, seed) => ciSummary(holdoutDifference(sessions, { se
 // A positive difference (treated minus control) is a saving of the feature: the held-out arm runs without it.
 function ciVerdict(d, nT, nC, minTreated, what) {
   if (d.diff == null) return { status: 'unproven', mature: false, reason: `${what}: ${nT} of ${minTreated} treated sessions, ${nC} control, no project has both arms` };
-  const mature = nT >= minTreated;
-  if (!mature) return { status: 'unproven', mature, reason: `${what}: ${nT} of ${minTreated} treated sessions, ${nC} control` };
+  if (nT < minTreated) return { status: 'unproven', mature: false, reason: `${what}: ${nT} of ${minTreated} treated sessions, ${nC} control` };
+  // the readers compare a measure with no cost or saving of its own in the ledger: the default size (2% of the normal arm's mean) applies
+  const power = trialPower({ diff: d.diff, lo: d.lo, hi: d.hi, controlMean: d.control_mean, nT, minTreated });
+  if (!power.powered) return { status: CANT_TELL, mature: false, power, reason: cantTellReason(what, power, nT, nC) };
+  const mature = true;
   if (d.lo > 0) return { status: 'proven', mature, reason: `${what}: 90% lower bound above 0` };
   if (d.hi < 0) return { status: 'negative', mature, reason: `${what}: 90% upper bound below 0` };
   return { status: 'unproven', mature, reason: `${what} interval spans 0` };
@@ -892,9 +1044,18 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
 
   const reviews = new Map(); // session id -> reviewer results in the session (denominator of the review_fix rate)
   // API reviews (source api-review) never reach the transcript FIX counter, so they stay out of the denominator.
-  for (const r of telemetry.reviewVerdicts || []) if (r.session_id && r.source !== 'api-review') reviews.set(r.session_id, (reviews.get(r.session_id) || 0) + 1);
+  for (const r of telemetry.reviewVerdicts || []) if (r.session_id && r.source !== 'api-review') (reviews.get(r.session_id) || reviews.set(r.session_id, []).get(r.session_id)).push(Number.isFinite(r._t) ? r._t : Infinity);
   const costOf = (id) => pct([...(cells.get(id)?.values() || [])].reduce((s, r) => s + r.cost, 0), total);
-  const hold = holdoutEstimates({ scan, rows: telemetry.holdout, registry, total, reviews, costOf });
+  // what the ledger knows of a feature's size per session, over the given (control) sessions: the larger of its measured cost and its estimated saving
+  const sizeOf = (id, sids) => {
+    const m = cells.get(id); const ids = (sids || []).filter(Boolean);
+    if (!m || !ids.length) return null;
+    let c = 0; let s = 0;
+    for (const sid of ids) { const r = m.get(sid); if (r) { c += r.cost; s += r.saving; } }
+    c /= ids.length; s /= ids.length;
+    return Math.max(c, s) > 0 ? { value: Math.max(c, s), source: s > c ? 'saving' : 'cost' } : null;
+  };
+  const hold = holdoutEstimates({ scan, rows: telemetry.holdout, registry, total, reviews, costOf, sizeOf });
   const holdOf = new Map(hold.map((h) => [h.feature, h]));
   // L13: the code_index and lesson_recall outcome readers (a missing scan.calls or telemetry reads as no data: unproven)
   const readers = new Map();
@@ -922,10 +1083,12 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     let verdict = classifyStatus({ saving: e.saving, benefit, net, events: cnt.events });
     const ho = holdOf.get(e.id);
     // 30 or more held-out sessions: the holdout estimate supersedes the estimator. Fewer: status is untouched, the counts show.
+    // A trial that cannot tell (CANT_TELL) is not done and wins or loses nothing: the estimator's verdict stands, and with none of its own the feature reads 'cant-tell'.
     if (ho?.mature) verdict = { status: ho.status, reason: ho.reason };
-    else if (ho && verdict.status === 'unproven') verdict = { status: 'unproven', reason: ho.reason };
+    else if (ho && verdict.status === 'unproven') verdict = { status: ho.status === CANT_TELL ? CANT_TELL : 'unproven', reason: ho.reason };
     const rd = readers.get(e.id);
     if (rd?.mature) verdict = { status: rd.status, reason: rd.reason };
+    else if (rd?.status === CANT_TELL && verdict.status === 'unproven') verdict = { status: CANT_TELL, reason: rd.reason };
     const prior = history[e.id] || [];
     const dep = deprecationVerdict([...prior, verdict.status], { infrastructure: !!e.infrastructure });
     const entry = {
@@ -938,6 +1101,9 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
       status: verdict.status, status_reason: verdict.reason, history: [...prior, verdict.status], deprecation: dep,
     };
     if (rd) entry.outcome_reader = rd;
+    // a trial that cannot tell but sees a difference clearly outside chance (trialPower): shown in the status line and on the page; marks nothing
+    const look = (ho?.status === CANT_TELL && ho.power?.note) || (rd?.status === CANT_TELL && rd.power?.note) || null;
+    if (look) entry.needs_look = look;
     if (e.id === 'plan_allowance') entry.allowance = allowanceOverrun(telemetry.allowance);
     if (ho) {
       entry.holdout = ho;
@@ -994,13 +1160,26 @@ export function collectGrants(dir, since, until, info = null) {
     .map((r) => ({ ...r, at: new Date(Number(r.ts)).toISOString(), _t: Number(r.ts), event: 'queued', wait_ms: Number(r.waitedMs ?? r.wait_ms) || 0 }));
 }
 
+// Holdout rows: the rows inside the window, plus the first row ever of each (feature, session) that has one inside it. A session is put in
+// its arm at that first row, and a resumed session writes a new row at each start, so the window would otherwise move the assignment
+// to the resume (trialView tests the session against it). A session with no row inside the window is not read.
+export function collectHoldoutRows(dir, since, until) {
+  const all = readJsonl(join(dir, 'holdout.jsonl'), 'at', -Infinity, until).filter((r) => r.v === 2);
+  const key = (r) => `${r.feature}\u0000${r.session_id}`;
+  const firstOf = new Map(); const inside = new Set();
+  for (const r of all) { if (!firstOf.has(key(r))) firstOf.set(key(r), r); if (r._t >= since) inside.add(key(r)); }
+  const out = all.filter((r) => r._t >= since);
+  for (const k of inside) { const f = firstOf.get(k); if (f._t < since) out.push(f); }
+  return out.sort((a, b) => a._t - b._t);
+}
+
 // grantsDir: where the resource queue keeps grants.jsonl (ci-budget's budgetDir(); the CLI passes it); defaults to the telemetry dir.
 export async function collectTelemetry(dir, since, until, { grantsDir = dir } = {}) {
   const rd = (f, k) => readJsonl(join(dir, f), k, since, until);
   const grantsInfo = {};
   return {
     denials: rd('denials.jsonl', 'at'), bashTail: rd('bash-tail.jsonl', 'at'), readDedupe: rd('read-dedupe.jsonl', 'at'),
-    holdout: rd('holdout.jsonl', 'at').filter((r) => r.v === 2), subagentContext: rd('subagent-context.jsonl', 'at'),
+    holdout: collectHoldoutRows(dir, since, until), subagentContext: rd('subagent-context.jsonl', 'at'),
     ...Object.fromEntries(TELEMETRY_FILES.map(([key, file]) => [key, rd(file, 'at')])),
     resourceGrants: collectGrants(grantsDir, since, until, grantsInfo), resourceGrantsCoverage: grantsInfo,
   };
