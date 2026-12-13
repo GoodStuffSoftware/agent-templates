@@ -83,19 +83,30 @@ test('B3 a real rise after a change, with enough workers after it, still raises 
   assert.equal(get('context-over-150k').base, 10);
 });
 
-test('B4 too few workers after the change: not enough data, neither a flag nor ok', () => {
+test('B4 too few workers after the change: judged on the fixed lines, and the row says so', () => {
   raised(CHANGE);
   crowd(T - 7 * DAY + HOUR, CHANGE - HOUR, 60, 0);
   crowd(CHANGE + HOUR, T - HOUR, 5, 2); // 5 workers after the change, under the floor of 20
   crowd(T + 10 * 60e3, NOW - 10 * 60e3, 30, 15);
-  assert.deepEqual(statuses(), { 'context-over-150k': 'inconclusive', 'units-per-worker': 'inconclusive', 'units-p90': 'inconclusive' });
+  assert.deepEqual(statuses(), { 'context-over-150k': 'ok', 'units-per-worker': 'ok', 'units-p90': 'ok' });
+  for (const k of NAMES) assert.match(get(k).note, /no baseline yet: 5 of 20 workers since the limit change/);
+  assert.equal(get('context-over-150k').limit, W.CTX_CEILING_PCT);
 });
 
-test('B5 the change came after the baseline ended: nothing to compare with, not enough data', () => {
+test('B4b a very bad window still warns while the baseline is too small', () => {
+  raised(CHANGE);
+  crowd(T - 7 * DAY + HOUR, CHANGE - HOUR, 60, 0);
+  crowd(CHANGE + HOUR, T - HOUR, 5, 2);
+  crowd(T + 10 * 60e3, NOW - 10 * 60e3, 30, 28);
+  assert.equal(get('context-over-150k').status, 'flag');
+});
+
+test('B5 the change came after the baseline ended: nothing to compare with, the fixed lines judge and say so', () => {
   raised(T + HOUR);
   crowd(T - 7 * DAY + HOUR, T - HOUR, 90, 0);
   crowd(T + 10 * 60e3, NOW - 10 * 60e3, 30, 15);
-  assert.deepEqual(statuses(), { 'context-over-150k': 'inconclusive', 'units-per-worker': 'inconclusive', 'units-p90': 'inconclusive' });
+  assert.deepEqual(statuses(), { 'context-over-150k': 'ok', 'units-per-worker': 'ok', 'units-p90': 'ok' });
+  assert.match(get('units-p90').note, /no baseline yet: 0 of 20/);
 });
 
 test('B6 a single odd row at another line is not a change', () => {

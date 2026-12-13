@@ -730,6 +730,15 @@ export const TH = {
   apiWorkers: 3, apiNonUsage: 2, newGuardPer100: 10, hookErrorMinEv: 5, newMetricDays: 7,
   struggle100: 2, struggleMinEv: 3, unitsFactor: 1.5, unitsAbs: 1.9, unitsMinEv: 5, pollDeny100: 18, pollMinEv: 5,
 };
+// The fixed lines for the three metrics whose baseline starts after the last change of the handoff limits (limitChange), used while that baseline has fewer workers than the
+// floor (a change just happened, or it fell inside a release's watch, so no worker of the baseline exists yet). A very bad window still warns; a normal one does not.
+// Measured on the 303 workers that started after the change of 2026-12-09 (limits raised to 130k warn, 160k soft): 19% went over 150k, units per worker mean 1.07, p90 2.12.
+// Windows of 20 to 80 of those workers, slid over them, reached at most 70% over 150k (20 workers; 53% at 30), a mean of 1.97 and a p90 of 3.85 (20 workers).
+//  - over 150k: the usual floor (over150Pct, 5%) lies far below that normal and would bring the false warnings back, so the line is above the noisiest window seen.
+//  - units per worker: the usual floor (unitsAbs, 1.9) lies above the normal 1.07, so it is used as it is.
+//  - p90: has no floor of its own and unitsAbs lies below the normal p90 of 2.1, so the line is above the noisiest window seen.
+export const CTX_CEILING_PCT = 75;
+export const UNITS_P90_CEILING = 4.5;
 const REWRITE_GUARDS = new Set(['fit', 'inherit', 'type-required', 'routing-autofix']);
 
 const nOpt = (key, fallback) => { const v = Number(opt(key, fallback)); return v > 0 ? v : fallback; };
@@ -820,7 +829,7 @@ export function evaluate(m, opts = {}) {
   const cnt = (pct, n) => Math.round((pct || 0) * (n || 0) / 100);
   // level: the rate the flag is judged on later (per hour, per 100 spawns, a share). A count flag carries count / window hours.
   const alpha = alphaOf(opts);
-  const add = (name, { value, limit = null, base = null, n, minN = 0, events, minEv = 0, over, unit = '', detail = '', level = value, hold = S.canHold(name), stat = {} }) => {
+  const add = (name, { value, limit = null, base = null, n, minN = 0, events, minEv = 0, over, unit = '', detail = '', level = value, hold = S.canHold(name), stat = {}, note = '' }) => {
     let status = n < minN ? 'inconclusive' : (events < minEv || value == null) ? 'ok' : over ? 'flag' : 'ok';
     // A key whose first evidence is under release_watch_new_metric_days before the install has no full baseline: shown, never flagged or held.
     const fs0 = seen[name]; let newUntil;
@@ -831,7 +840,7 @@ export function evaluate(m, opts = {}) {
     const p = status === 'inconclusive' ? null : significance({ name, unit, n, events, base, value, ...stat });
     let notSignificant = false;
     if (status === 'flag' && p != null && !(p < alpha)) { status = 'ok'; notSignificant = true; }
-    metrics.push({ name, value, limit, base, n, events, status, hold, unit, detail: status === 'flag' || detail ? detail : '', level, ...(p != null ? { p } : {}), ...(notSignificant ? { notSignificant } : {}), ...(newUntil ? { newUntil } : {}) });
+    metrics.push({ name, value, limit, base, n, events, status, hold, unit, detail: status === 'flag' || detail ? detail : '', level, ...(p != null ? { p } : {}), ...(notSignificant ? { notSignificant } : {}), ...(newUntil ? { newUntil } : {}), ...(note ? { note } : {}) });
   };
   {
     // The token-bleed half of the watch has nothing to judge when the usage source is empty: that is an error, never a quiet "clean".
@@ -921,6 +930,7 @@ export function evaluate(m, opts = {}) {
   }
   const wn = ws.n; const bothN = Math.min(ws.n, wb.n);
   const lc = wb.afterChange || null; // set only when the limits changed after the baseline began (analyze)
+  const smallBase = !!lc && lc.n < FL.workers; // the baseline after the change is too small to compare with: the fixed lines judge (CTX_CEILING_PCT, UNITS_P90_CEILING, unitsAbs)
   {
     const lim = (wb.hookErrorWorkersPct ?? 0) + TH.hookErrorPp;
     add('hook-error-share', { value: ws.hookErrorWorkersPct, limit: lim, base: wb.hookErrorWorkersPct, n: bothN, minN: FL.workers, events: cnt(ws.hookErrorWorkersPct, wn), minEv: TH.hookErrorMinEv, stat: { trials: wn, baseN: wb.n },
@@ -936,10 +946,11 @@ export function evaluate(m, opts = {}) {
     add(`hook-signature:${sg}`, { stat: { baseN: wb.n }, value: n, limit: TH.newSigWorkers, base: m.hookSignatures.base[sg] || 0, n: wn, minN: FL.workers, events: n, minEv: TH.newSigWorkers, over: !m.hookSignatures.base[sg], unit: 'workers', detail: `new hook-error signature, ${n} workers, ${(m.hookSignatureEvents && m.hookSignatureEvents.since[sg]) ?? n} events`, level: +(n / spanH).toFixed(3) });
   }
   {
-    // 0.36.20: with a change of the limits inside the baseline, the baseline is the workers that started after it; too few of them: not enough data (never a flag, never ok).
-    const wc = lc || wb;
-    const lim150 = Math.max(TH.over150Pct, wc.n >= FL.workers ? 1.5 * (wc.over150kPct || 0) : 0);
-    add('context-over-150k', { value: ws.over150kPct, limit: +lim150.toFixed(1), base: wc.over150kPct, n: lc ? Math.min(wn, lc.n) : wn, minN: FL.workers, events: cnt(ws.over150kPct, wn), minEv: TH.over150MinEv, over: ws.over150kPct > lim150, unit: '%', detail: `p90 ${ws.peakCtxP90}, baseline ${wc.over150kPct}%${lc ? ` (workers after the limit change, ${lc.n})` : ''}` });
+    // 0.36.20: with a change of the limits inside the baseline, the baseline is the workers that started after it. With fewer than the floor of them (smallBase) the metric is judged on a fixed line, said in its row.
+    const wc = lc || wb; const fixedNote = smallBase ? `no baseline yet: ${lc.n} of ${FL.workers} workers since the limit change, judged on the fixed line` : '';
+    const lim150 = smallBase ? CTX_CEILING_PCT : Math.max(TH.over150Pct, wc.n >= FL.workers ? 1.5 * (wc.over150kPct || 0) : 0);
+    add('context-over-150k', { value: ws.over150kPct, limit: +lim150.toFixed(1), base: wc.over150kPct, n: wn, minN: FL.workers, events: cnt(ws.over150kPct, wn), minEv: TH.over150MinEv, over: ws.over150kPct > lim150, unit: '%',
+      stat: { trials: wn, ...(smallBase ? { base: 0 } : {}) }, note: fixedNote, detail: `p90 ${ws.peakCtxP90}, baseline ${wc.over150kPct}%${lc ? ` (workers after the limit change, ${lc.n})` : ''}${smallBase ? `; ${fixedNote}` : ''}` });
   }
   const nsFin = ws.noStatusFinished ?? ws.finished;
   add('no-final-status', { value: ws.noStatusPct, limit: TH.noStatusPct, base: wb.noStatusPct, n: nsFin, minN: TH.noStatusMinFinished, events: cnt(ws.noStatusPct, nsFin), minEv: TH.noStatusMinEv,
@@ -958,11 +969,11 @@ export function evaluate(m, opts = {}) {
   add('api-errors', { stat: { baseN: wb.n }, value: apiN, limit: TH.apiNonUsage, base: wb.apiNonUsageWorkers ?? null, n: wn, minN: FL.workers, events: apiN, minEv: 1,
     over: apiN >= TH.apiNonUsage, unit: 'workers', detail: `${apiN} non-usage-limit${ul ? `; usage limit hit at ${new Date(ws.usageLimitFirstAt).toISOString().slice(0, 16)}Z (${ul} workers)` : ''}`, level: +(apiN / spanH).toFixed(3) });
   {
-    const wc = lc || wb; const uN = lc ? Math.min(wn, lc.n) : wn;
+    const wc = lc || wb; const fixedNote = smallBase ? `no baseline yet: ${lc.n} of ${FL.workers} workers since the limit change, judged on the fixed line` : '';
     const lim = wc.n >= FL.workers ? TH.unitsFactor * wc.unitsPerWorker.mean : TH.unitsAbs;
-    add('units-per-worker', { value: ws.unitsPerWorker.mean, limit: +lim.toFixed(2), base: wc.unitsPerWorker.mean, n: uN, minN: FL.workers, events: wn, minEv: TH.unitsMinEv, over: ws.unitsPerWorker.mean > lim, unit: 'units', detail: `mean, baseline ${wc.unitsPerWorker.mean}${lc ? ` (workers after the limit change, ${lc.n})` : ''}` });
-    const bp = wc.unitsPerWorker.p90;
-    add('units-p90', { value: ws.unitsPerWorker.p90, limit: bp ? +(TH.unitsFactor * bp).toFixed(2) : null, base: bp, n: lc ? Math.min(ws.n, lc.n) : bothN, minN: FL.workers, events: wn, minEv: TH.unitsMinEv, over: !!bp && ws.unitsPerWorker.p90 > TH.unitsFactor * bp, unit: 'units', detail: 'p90 per worker' });
+    add('units-per-worker', { value: ws.unitsPerWorker.mean, limit: +lim.toFixed(2), base: wc.unitsPerWorker.mean, n: lc ? wn : bothN, minN: FL.workers, events: wn, minEv: TH.unitsMinEv, over: ws.unitsPerWorker.mean > lim, unit: 'units', note: fixedNote, detail: `mean, baseline ${wc.unitsPerWorker.mean}${lc ? ` (workers after the limit change, ${lc.n})` : ''}${smallBase ? `; ${fixedNote}` : ''}` });
+    const bp = wc.unitsPerWorker.p90; const lim90 = smallBase ? UNITS_P90_CEILING : bp ? TH.unitsFactor * bp : null;
+    add('units-p90', { value: ws.unitsPerWorker.p90, limit: lim90 == null ? null : +lim90.toFixed(2), base: bp, n: lc ? wn : bothN, minN: FL.workers, events: wn, minEv: TH.unitsMinEv, over: lim90 != null && ws.unitsPerWorker.p90 > lim90, unit: 'units', note: fixedNote, detail: `p90 per worker${smallBase ? `; ${fixedNote}` : ''}` });
   }
   const flags = metrics.filter((x) => x.status === 'flag').map((x) => ({ name: x.name, value: x.value, level: x.level, limit: x.limit, detail: x.detail, n: x.n, events: x.events, base: x.base, ...(x.p != null ? { p: x.p } : {}) }));
   const conclusive = sp.since >= FL.spawns && wn >= FL.workers && bs.n >= FL.bash;
@@ -988,7 +999,7 @@ const chainWinFrom = (rs) => Math.max(0, ...rs.releases.map((r) => r.lastConclus
 const iso = (t) => new Date(t).toISOString();
 const D7 = 7 * 24 * HOUR;
 const hoursOf = (r, i) => Math.round((r.due[i] - r.T) / HOUR);
-const mrow = (x) => ({ name: x.name, value: x.value, limit: x.limit, base: x.base, n: x.n, events: x.events, status: x.status, unit: x.unit, hold: x.hold, ...(x.p != null ? { p: x.p } : {}), ...(x.notSignificant ? { notSignificant: true } : {}), ...(x.newUntil ? { newUntil: x.newUntil } : {}), ...(x.status === 'flag' && x.detail ? { detail: x.detail } : {}) });
+const mrow = (x) => ({ name: x.name, value: x.value, limit: x.limit, base: x.base, n: x.n, events: x.events, status: x.status, unit: x.unit, hold: x.hold, ...(x.p != null ? { p: x.p } : {}), ...(x.notSignificant ? { notSignificant: true } : {}), ...(x.newUntil ? { newUntil: x.newUntil } : {}), ...(x.note ? { note: x.note } : {}), ...(x.status === 'flag' && x.detail ? { detail: x.detail } : {}) });
 // Per-version rows keep only what carries a signal: a conclusive metric with events or a flag, never the watch-health or noisy-by-nature ones.
 const keepForVersion = (x) => x.status !== 'inconclusive' && (x.events > 0 || x.status === 'flag') && x.name !== 'usage-source-empty' && x.name !== 'spawn-row-gap' && x.name !== 'queue-clears' && !x.name.startsWith('hook-signature:');
 
@@ -1330,7 +1341,7 @@ const f1 = (x) => (typeof x === 'number' ? (Number.isInteger(x) ? String(x) : x.
 const hhmm = (t) => iso(t).slice(11, 16) + 'Z';
 const metricLine = (x) => {
   const why = x.newUntil ? `new, report-only until ${x.newUntil}` : x.status === 'inconclusive' ? 'INCONCLUSIVE (n<min)' : x.status === 'flag' ? 'FLAG' : x.notSignificant ? 'ok (over the limit, not significant)' : 'ok';
-  return `       ${String(x.name).padEnd(20)} ${f1(x.value)}${x.unit && x.unit !== 'flag' ? ' ' + x.unit : ''}  limit ${f1(x.limit)}  base ${f1(x.base)}  n=${x.n} ev=${x.events}${x.p != null ? `  p=${x.p < 0.001 ? x.p.toExponential(1) : x.p}` : ''}  ${why}`;
+  return `       ${String(x.name).padEnd(20)} ${f1(x.value)}${x.unit && x.unit !== 'flag' ? ' ' + x.unit : ''}  limit ${f1(x.limit)}  base ${f1(x.base)}  n=${x.n} ev=${x.events}${x.p != null ? `  p=${x.p < 0.001 ? x.p.toExponential(1) : x.p}` : ''}  ${why}${x.note ? `  [${x.note}]` : ''}`;
 };
 // "hooks down 04:44Z-05:36Z, 5 workers excluded": the outage as its own fact (it never flags or holds).
 export const outageText = (o) => `hooks down ${o.intervals.map((v) => `${hhmm(Date.parse(v.from))}–${hhmm(Date.parse(v.to))}`).join(' and ')}, ${o.excluded} worker${o.excluded === 1 ? '' : 's'} excluded`;
@@ -1371,7 +1382,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
       if (r.outages && Array.isArray(r.outages.intervals)) lines.push(`       ${outageText(r.outages)}`);
       if (r.spawnRowGap && r.spawnRowGap.since && r.spawnRowGap.base) lines.push(`       ${spawnGapText(r.spawnRowGap)}`);
       // A v1 check row carries `metrics` as the old analysis object, not the v2 metric rows: it has no rows to print.
-      for (const x of (Array.isArray(r.metrics) ? r.metrics : []).filter((y) => all || y.status !== 'ok' || y.events > 0)) lines.push(metricLine(x));
+      for (const x of (Array.isArray(r.metrics) ? r.metrics : []).filter((y) => all || y.status !== 'ok' || y.events > 0 || y.note)) lines.push(metricLine(x));
       for (const [v, b] of Object.entries(r.byVersion || {})) {
         const sig = (b.metrics || []).filter((y) => y.status === 'flag');
         lines.push(`     ${v}: ${String(b.verdict).toUpperCase()}${sig.length ? ' ' + sig.map((y) => `${y.name}=${f1(y.value)}`).join(', ') : ''}`);
