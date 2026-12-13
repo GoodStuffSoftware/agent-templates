@@ -400,6 +400,9 @@ test('the stylesheet holds the spacing, outline and strip height the faults aske
   assert.match(css, /\.ctl-ask \.ask-text \{ margin: 0 0 6px;/);
   assert.match(css, /\.stop-ctl \.btn \{ border: 1px solid var\(--line\)/);
   assert.match(css, /\.strip \.strip-btn \{[^}]*margin: -1px 0 -1px 4px/);
+  assert.match(css, /\.proc-head \.pstart[^{]*\{[^}]*white-space: normal/, 'a long start time wraps at 380 px');
+  assert.match(css, /\.g-end \{ padding-top: 12px; \}/, 'the End button is clear of its heading');
+  assert.match(css, /\.rows\.groups > li \{[^}]*overflow-x: clip/, 'the turned arrow adds no width');
 });
 
 const proc = (pid, extra = {}) => ({ pid, name: `p${pid}.exe`, cmd: 'x', cmdKnown: true, cores: 0.2, memMb: 100, startedAt: 1000 + pid, starterGone: false, startedBy: null, protected: false, why: null, ...extra });

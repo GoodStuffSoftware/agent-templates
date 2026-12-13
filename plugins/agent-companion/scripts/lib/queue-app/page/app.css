@@ -206,6 +206,11 @@ details[open] > .sum::after, .outside[open] > summary::after { transform: rotate
 .proc-head { display: flex; flex-wrap: wrap; gap: 0 10px; font-size: 0.85rem; }
 .proc-head .pname { font-weight: 600; }
 .proc-head span { white-space: nowrap; }
+/* A long start time or file name wraps instead of pushing the page wider than a narrow window (380 px). */
+.proc-head { min-width: 0; }
+.proc-head .pstart, .proc-head .pname { white-space: normal; overflow-wrap: anywhere; min-width: 0; }
+/* The turned arrow at the edge of a row can never add scrollable width. */
+.rows.groups > li { overflow-x: clip; overflow-clip-margin: 4px; }
 .proc-head .muted { color: var(--muted); }
 .cmd { font-family: var(--mono); font-size: 0.76rem; color: var(--muted); overflow-wrap: anywhere; margin-top: 1px; }
 .more { color: var(--muted); font-size: 0.82rem; padding-top: 5px; }
@@ -272,12 +277,18 @@ details[open] > .sum::after, .outside[open] > summary::after { transform: rotate
 
 /* End for programs outside the queue. The question is the cancel question (.ctl-ask); the result line says it in words, with a mark besides the colour. */
 .end-ctl { padding: 4px 12px 4px 12px; }
-.end-ctl[hidden], .end-btns[hidden], .end-msg[hidden], .end-result[hidden], .pprot[hidden] { display: none; }
+.end-ctl[hidden], .end-btns[hidden], .end-msg[hidden], .pprot[hidden] { display: none; }
 .procs .end-ctl { padding: 4px 0 0 0; }
+/* The program's End button sits clear of its heading (it was 8 px). */
+.g-end { padding-top: 12px; }
+.g-shared { margin: 10px 12px 4px; color: var(--muted); font-size: 0.85rem; }
+.g-shared[hidden] { display: none; }
+.pnote { color: var(--warn); font-size: 0.82rem; overflow-wrap: anywhere; }
+.pnote[hidden] { display: none; }
 .btn-end { border-color: var(--bad); }
-.end-msg, .end-result { margin: 6px 12px; padding: 4px 8px; border-left: 3px solid var(--ok); font-size: 0.85rem; }
-.end-msg[data-ok="0"], .end-result[data-ok="0"] { border-left-color: var(--bad); background: var(--bad-bg); }
-.end-msg::before, .end-result::before { content: "Done: "; font-weight: 600; }
-.end-msg[data-ok="0"]::before, .end-result[data-ok="0"]::before { content: "Not done: "; }
+.end-msg { margin: 6px 12px; padding: 4px 8px; border-left: 3px solid var(--ok); font-size: 0.85rem; }
+.end-msg[data-ok="0"] { border-left-color: var(--bad); background: var(--bad-bg); }
+.end-msg::before { content: "Done: "; font-weight: 600; }
+.end-msg[data-ok="0"]::before { content: "Not done: "; }
 .pprot { white-space: normal; }
 .pprot.tag { color: var(--muted); }
