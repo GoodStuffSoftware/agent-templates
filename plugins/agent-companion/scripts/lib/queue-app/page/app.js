@@ -59,7 +59,7 @@ if (typeof document !== 'undefined') (() => {
 
   const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
     controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, deferredSince: null, pressed: false, hover: false, lastMove: null, pressTimer: 0, full: { shown: false, run: 0 },
-    ask: null, cancelling: new Set(), stopBusy: false, stopMsg: null,
+    ask: null, cancelling: new Set(), stopBusy: false, stopMsg: null, runResult: null, runTimer: 0,
     endAsk: null, endBusy: false, endMsg: null, endNotes: null, endTimer: 0, outDeferred: null, outSince: null, outHover: false, outMove: null, outFresh: false, outAgain: false, lastOut: null, listHover: false, outOrder: null };
 
   // ---------- small helpers ----------
@@ -580,7 +580,7 @@ if (typeof document !== 'undefined') (() => {
     for (const t of Array.isArray(c.notes) ? c.notes : []) if (typeof t === 'string' && t && !says.includes(t)) says.push(t);
     setText(li.querySelector('.ctl-note'), says.join(' '));
     const msg = app.msgs.get(job.id);
-    const live = msg && Date.now() - msg.at < MSG_MS && !(msg.ok && msg.act === 'cancel-run') ? msg : null;
+    const live = msg && Date.now() - msg.at < MSG_MS ? msg : null;
     const ctlMsg = li.querySelector('.ctl-msg');
     setText(ctlMsg, live ? live.text : '');
     ctlMsg.dataset.ok = live && live.ok ? '1' : '0';
@@ -655,6 +655,11 @@ if (typeof document !== 'undefined') (() => {
     if (name === 'cancel' || name === 'cancel-run') {
       app.ask = null;
       if (out.ok === true) app.cancelling.add(job.id); // "Cancelling" stays until a reading no longer has the job
+      if (out.ok === true && name === 'cancel-run') {
+        const at = app.lastGood && Array.isArray(app.lastGood.running) ? app.lastGood.running.findIndex((j) => j.id === job.id) : -1;
+        clearTimeout(app.runTimer);
+        app.runResult = { id: job.id, text: out.message || 'Done.', ok: true, at: Math.max(0, at), goneAt: null };
+      }
     }
     app.msgs.set(job.id, { ok: out.ok === true, text: out.message || (out.ok ? 'Done.' : 'It could not be done.'), at: Date.now(), act: name });
     const view = out.view && typeof out.view === 'object' && out.view.ok !== false ? out.view : app.lastGood;
@@ -915,7 +920,19 @@ if (typeof document !== 'undefined') (() => {
     const waitingIds = new Set(waiting.map((j) => j.id));
     if (app.ask !== null && !waitingIds.has(app.ask) && !ids.has(app.ask)) app.ask = null;
     for (const id of Array.from(app.cancelling)) if (!waitingIds.has(id) && !ids.has(id)) app.cancelling.delete(id);
-    syncList(ui.running, running, (j) => j.id, makeRow('running'), updateRow('running', now), ui.runningHead);
+    // The answer to a Cancel stays readable: in the job's row, and in a row of its own, where the job was, for 20 s after it has gone.
+    const runItems = running.slice();
+    const rr = app.runResult;
+    if (rr && !ids.has(rr.id)) {
+      if (rr.goneAt === null) {
+        rr.goneAt = Date.now();
+        clearTimeout(app.runTimer);
+        app.runTimer = setTimeout(clearRunResult, END_GONE_MS);
+      }
+      runItems.splice(Math.min(rr.at, runItems.length), 0, { id: RUN_RESULT_KEY, result: true });
+    }
+    const upRun = updateRow('running', now);
+    syncList(ui.running, runItems, (j) => j.id, (j) => (j.result ? makeResultRow() : makeRow('running')()), (li, j) => (j.result ? updateRunResultRow(li) : upRun(li, j)), ui.runningHead);
     syncList(ui.waiting, waiting, (j) => j.id, makeRow('waiting'), updateRow('waiting', now), ui.waitingHead);
     setText(ui.runningEmpty, 'Nothing is running.');
     setText(ui.waitingEmpty, 'Nothing is waiting.');
@@ -1254,6 +1271,19 @@ if (typeof document !== 'undefined') (() => {
     return app.listHover || Array.from(ui.groups.querySelectorAll('details')).some((d) => d.open);
   }
 
+  const RUN_RESULT_KEY = '__run-result__';
+  function updateRunResultRow(li) {
+    const msg = li.querySelector('.end-msg');
+    const rr = app.runResult;
+    setText(msg, rr ? rr.text : '');
+    msg.dataset.ok = rr && rr.ok ? '1' : '0';
+    setHidden(msg, !rr);
+  }
+  function clearRunResult() {
+    clearTimeout(app.runTimer);
+    app.runResult = null;
+    if (app.lastGood) renderQueue(app.lastGood, true);
+  }
   function makeResultRow() {
     const li = el('li', 'row end-row');
     li.appendChild(makeEndMsg());

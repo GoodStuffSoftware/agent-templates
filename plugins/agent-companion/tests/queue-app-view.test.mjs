@@ -434,3 +434,11 @@ test('the words never mention a pause for a running job', () => {
   const all = JSON.stringify([runOne(null), runOne(ctl()), runOne(ctl({ slow: true })), runOne(ctl({ state: 'cancelling' }))]);
   assert.doesNotMatch(all, /paus/i);
 });
+
+test('a job whose cancel left programs alone says so in one sentence, naming them all', () => {
+  const one = runOne(ctl({ state: 'running', spared: [{ pid: 9, name: 'Gradle' }] }));
+  assert.deepEqual(one.notes, ['Gradle keeps running; other jobs may use it.']);
+  const three = runOne(ctl({ state: 'running', spared: [{ pid: 9, name: 'Gradle' }, { pid: 10, name: 'Java' }, { pid: 11, name: 'Kotlin' }, { pid: 12, name: 'Java' }] }));
+  assert.deepEqual(three.notes, ['Gradle, Java and Kotlin keep running; other jobs may use them.']);
+  assert.deepEqual(runOne(ctl({ spared: [] })).notes, []);
+});

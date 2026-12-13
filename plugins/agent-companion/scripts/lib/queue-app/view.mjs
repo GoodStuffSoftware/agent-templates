@@ -258,8 +258,10 @@ export function runControlOf(holder) {
     if (can.slow !== true) noSlow = whyWords(why.slow);
   }
   const notes = [];
+  const spared = c === null ? [] : [...new Set(arr(c.spared).map((p) => cleanLabel(obj(p).name)).filter(Boolean))];
+  if (spared.length === 1) notes.push(sparedSentence(spared[0]));
+  else if (spared.length > 1) notes.push(`${spared.slice(0, -1).join(', ')} and ${spared[spared.length - 1]} keep running; other jobs may use them.`);
   if (cancelling) {
-    for (const p of arr(c.spared)) { const n = cleanLabel(obj(p).name); if (n) notes.push(sparedSentence(n)); }
     const left = [...new Set(arr(c.left).map((p) => cleanLabel(obj(p).name)).filter(Boolean))];
     if (left.length) notes.push(`Still running: ${left.join(', ')}.`);
   } else if (c !== null && c.state === 'refused') notes.push(NOT_READ_SENTENCE);
