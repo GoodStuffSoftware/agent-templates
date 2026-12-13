@@ -141,3 +141,25 @@ test('2c a real problem still raises the warning: the leads that delegate get st
   putRows('spawns.jsonl', [...b.sp, ...s.sp]); putRows('denials.jsonl', [...b.dn, ...s.dn]);
   const m = delegationMetric(); assert.equal(m.value, 4); assert.equal(m.status, 'flag');
 });
+
+const NL = '\n';
+// ---- 3 a reviewer's closing line "VERDICT: PASS|FIX" is a final status ----
+test('3a a report that starts with VERDICT: (a reviewer: PASS, FIX or any other verdict word) is a finished worker with a status; prose lower down is not a tag', () => {
+  put('v1', { blocks: [{ text: ['VERDICT: PASS', 'No findings.'].join(NL) }] });
+  put('v2', { blocks: [{ text: ['**VERDICT: FIX**', 'One blocker: the count is off.'].join(NL) }] });
+  put('v3', { blocks: [{ text: ['VERDICT: BLOCK', 'The change breaks the install.'].join(NL) }] });
+  put('v4', { blocks: [{ text: 'Looked at it.\nVERDICT: PASS lower down is not the first line' }] });
+  const ws = run();
+  assert.equal(ws.noStatusFinished, 4); assert.equal(ws.noStatusPct, 25, 'only the one with the verdict lower down has no status');
+  assert.equal(ws.blockedPct, 0, 'a verdict of BLOCK is a finished review, not a blocked reviewer');
+});
+
+test('3b a woken reviewer that waited on a job and then closed with VERDICT: ends the wait', () => {
+  put('w', { blocks: [{ bg: true }, { text: ['VERDICT: FIX', 'One should-fix.'].join(NL) }], last: 170 });
+  const ws = run(); assert.equal(ws.noStatusFinished, 1); assert.equal(ws.noStatusPct, 0);
+});
+
+test('3c a real problem still raises the warning: many workers that end in plain prose', () => {
+  for (let i = 0; i < 30; i++) put(`n${i}`, { blocks: [{ text: i < 10 ? 'Looked at it, the verdict is that it is fine.' : 'VERDICT: PASS' }] });
+  const m = metric('no-final-status'); assert.equal(m.status, 'flag'); assert.equal(m.value, 33.3);
+});

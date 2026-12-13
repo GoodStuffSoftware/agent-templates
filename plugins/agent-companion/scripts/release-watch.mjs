@@ -86,15 +86,16 @@ export const WAIT_GRACE_MS = 60 * 60e3;
 // A final report with no STATUS line but the words "DONE: partial, handoff at <anything>" still gives the worker the status partial (as before 0.36.20: the status
 // count is not touched by the new reading); whether that partial is planned is the shared reading's call.
 const DONE_WORDS_RE = /^[\s>*_`#-]*DONE:\s*partial,\s*handoff at\s+\S/im;
-// A worker may close in the tagged form the team-message rules give ("DONE: <what>", "BLOCKED: <what>", "QUESTION: <what>") instead of a STATUS line. The first line of the
-// final report decides: DONE is done, BLOCKED and QUESTION are blocked (it could not go on without an answer). "DONE: partial, handoff at ..." stays the handoff ending above.
+// A worker may close in the tagged form the team-message rules give ("DONE: <what>", "BLOCKED: <what>", "QUESTION: <what>") instead of a STATUS line, and a reviewer closes with
+// "VERDICT: <PASS|FIX|...>". The first line of the final report decides: DONE and VERDICT are done, BLOCKED and QUESTION are blocked (it could not go on without an answer). "DONE: partial, handoff at ..." stays the handoff ending above.
 // Prose lower down never counts, and a report with a STATUS line is read by that line only.
-const TAG_FIRST_RE = /^[\s>*_`#-]*(DONE|BLOCKED|QUESTION):[ \t]*(\S[^\n]*)?/;
+const TAG_FIRST_RE = /^[\s>*_`#-]*(DONE|BLOCKED|QUESTION|VERDICT):[ \t]*(\S[^\n]*)?/;
 export function tagStatus(text) {
   const first = String(text ?? '').split('\n').find((l) => l.trim());
   const m = first ? TAG_FIRST_RE.exec(first) : null;
   if (!m) return null;
   if (m[1] === 'DONE') return /^partial\b/i.test(m[2] || '') ? null : 'done';
+  if (m[1] === 'VERDICT') return m[2] ? 'done' : null; // a reviewer's closing line (PASS, FIX or another verdict word): the review is finished
   return 'blocked';
 }
 // A text that ends a wait: a report that gives a status in one of the forms above. An interim line ("Waiting for the suite", an empty text) leaves the worker waiting.
