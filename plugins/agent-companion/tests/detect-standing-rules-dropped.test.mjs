@@ -7,6 +7,7 @@ import { writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runScript } from './helpers.mjs';
 import { telemetryDir } from '../hooks/lib/context.mjs';
+import { normalizeDetail } from '../scripts/lib/scout-handoff.mjs';
 
 const NOW = '2026-12-13T12:00:00Z';
 const ago = (d) => new Date(Date.parse(NOW) - d * 86400000).toISOString();
@@ -47,5 +48,27 @@ test('stays quiet when nothing was dropped, and when there is no log', () => {
   try {
     assert.equal(kind(run(dir, null)).length, 0);
     assert.equal(kind(run(dir, [row({ dropped: false, chars: 40 }), row({ ts: ago(10) })])).length, 0);
+  } finally { cleanup(); }
+});
+
+test('the same rules with other counts, or the rows in another order, are not a new flag', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const a = kind(run(dir, [row({ id: 'b-rule' }), row({ id: 'a-rule', scope: 'user-prompt' }), row({ id: 'a-rule', scope: 'user-prompt' })]));
+    const b = kind(run(dir, [row({ id: 'a-rule', scope: 'user-prompt' }), row({ id: 'b-rule' }), row({ id: 'b-rule' }), row({ id: 'b-rule' }), row({ id: 'a-rule', scope: 'user-prompt' }), row({ id: 'a-rule', scope: 'user-prompt' })]));
+    assert.notEqual(a[0].detail, b[0].detail, 'the counts differ');
+    assert.equal(normalizeDetail(a[0].detail), normalizeDetail(b[0].detail), 'the scout hand-off sees the same flag');
+    assert.ok(a[0].detail.indexOf('a-rule') < a[0].detail.indexOf('b-rule'), 'sorted by id');
+    const other = kind(run(dir, [row({ id: 'c-rule' })]));
+    assert.notEqual(normalizeDetail(other[0].detail), normalizeDetail(a[0].detail), 'another rule is a new flag');
+  } finally { cleanup(); }
+});
+
+test('the advice for spawn briefs and prompts says to narrow or shorten the rule, not to run the session-start budget', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const hit = kind(run(dir, [row({ id: 'brief-rule' })]));
+    assert.match(hit[0].detail, /narrow the rule's `when` trigger/);
+    assert.ok(!/rules\.mjs budget/.test(hit[0].detail));
   } finally { cleanup(); }
 });

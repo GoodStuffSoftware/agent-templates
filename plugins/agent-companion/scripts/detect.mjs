@@ -775,7 +775,8 @@ function droppedRuleFires(nowT) {
       e.n += 1;
       by.set(k, e);
     }
-    return [...by.values()].sort((a, b) => b.n - a.n || a.id.localeCompare(b.id));
+    // Sorted by id, place: the order does not move with the counts, so the text only changes when the set of rules does.
+    return [...by.values()].sort((a, b) => a.id.localeCompare(b.id) || a.place.localeCompare(b.place) || Number(a.operator) - Number(b.operator));
   } catch { return []; }
 }
 
@@ -791,7 +792,9 @@ try {
   if (parts.length) {
     sig('standing_rules_overflow',
       `${parts.join('. ')}. ` +
-      'Run `rules.mjs budget` (plugin scripts folder), then shorten a rule (keep its long form in a spec or doc file) or raise standing_rules_max_chars',
+      (over.length ? 'Session start: run `rules.mjs budget` (plugin scripts folder) for the sizes. ' : '') +
+      (fired.length ? 'Spawn briefs and prompts: narrow the rule\'s `when` trigger so it fires less, or shorten the rule. ' : '') +
+      'Either way keep a rule\'s long form in a spec or doc file, or raise standing_rules_max_chars',
       'manual-check');
   }
 } catch { /* fail open */ }
