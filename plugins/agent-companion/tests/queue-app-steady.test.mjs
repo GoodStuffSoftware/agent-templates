@@ -307,6 +307,21 @@ test('a job that started meanwhile: the refusal shows in plain words and nothing
   assert.equal(row.querySelector('.ctl-ask').hidden, true);
 });
 
+for (const code of ['busy', 'started', 'old-neighbour', 'bad-order', 'no-ctl']) {
+  test(`a refused move (${code}) whose answer has no view leaves no button disabled and can be tried again`, async () => {
+    const t = boot(cancelReading(2000), { 'move-down': { ok: false, code, message: `refused: ${code}` } });
+    await t.settle();
+    const row = t.wait.children[0];
+    await t.click(row.querySelector('.ctl-btns button[data-act="move-down"]'));
+    assert.equal(t.posts.length, 1);
+    assert.equal(row.dataset.busy, undefined, 'the row is not busy any more');
+    for (const b of row.querySelectorAll('button')) assert.equal(b.getAttribute('aria-disabled'), null, `${b.textContent} is not disabled`);
+    assert.equal(row.querySelector('.fail').textContent, `refused: ${code}`);
+    await t.click(row.querySelector('.ctl-btns button[data-act="move-down"]'));
+    assert.equal(t.posts.length, 2, 'the button works again');
+  });
+}
+
 test('a job that cannot be cancelled has no Cancel button and says why in the note', async () => {
   const r = reading(2000);
   r.waiting[0].actions.cancel = { ok: false, why: 'This job was queued by an older version.' };
@@ -329,10 +344,10 @@ test('the strip says the stop, with its button; the "may still start" part shows
   assert.equal(t.doc.getElementById('stop-btn').attrs['aria-disabled'], 'true', 'a stop that is on is not asked again');
   t.state.view = cancelReading(4000, { stop: { at: 1000, until, notCovered: 2 } });
   await t.poll();
-  assert.match(t.doc.getElementById('strip-text').textContent, /Running jobs carry on\. 2 jobs from an older version may still start\.$/);
+  assert.match(t.doc.getElementById('strip-text').textContent, /Running jobs carry on\. 2 waiting jobs can't be stopped from here and may still start\.$/);
   t.state.view = cancelReading(6000, { stop: { at: 1000, until, notCovered: 1 } });
   await t.poll();
-  assert.match(t.doc.getElementById('strip-text').textContent, /1 job from an older version may still start\.$/);
+  assert.match(t.doc.getElementById('strip-text').textContent, /Running jobs carry on\. 1 waiting job can't be stopped from here and may still start\.$/);
   t.state.view = cancelReading(8000);
   await t.poll();
   assert.equal(t.doc.getElementById('strip-text').textContent, 'There is room: waiting jobs start when their slots are free.');

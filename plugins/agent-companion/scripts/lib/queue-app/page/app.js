@@ -568,6 +568,8 @@ if (typeof document !== 'undefined') (() => {
       out = { ok: false, message: 'The queue app did not answer, so nothing was changed.' };
     }
     delete li.dataset.busy;
+    // Whatever the answer carried (a view or not), the row's buttons are usable again now; a reading that follows may change them.
+    for (const b of li.querySelectorAll('button')) setBusy(b, false);
     if (name === 'cancel') {
       app.ask = null;
       if (out.ok === true) app.cancelling.add(job.id); // "Cancelling" stays until a reading no longer has the job
@@ -719,7 +721,7 @@ if (typeof document !== 'undefined') (() => {
       mode = 'stop';
       stripText = `New jobs are stopped until ${fmtHM(stop.until)}. Running jobs carry on.`;
       const nc = num(stop.notCovered) || 0;
-      if (nc > 0) stripText += ` ${plural(nc, 'job', 'jobs')} from an older version may still start.`;
+      if (nc > 0) stripText += ` ${nc === 1 ? '1 waiting job' : nc + ' waiting jobs'} can't be stopped from here and may still start.`;
     }
     // The answer to a refused stop or restart shows here for a while, in the same place.
     if (app.stopMsg && Date.now() - app.stopMsg.at < MSG_MS) stripText = app.stopMsg.text;
