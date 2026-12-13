@@ -148,7 +148,8 @@ export function createEvidence() {
   const failed = new Set();
   const notices = new Set(); // names of records the plugin named as the worker's own
   let briefNames = new Set();
-  const settled = () => events.map((e) => (e.id && failed.has(e.id) && e.file ? { ...e, names: [], work: false } : e));
+  // A failed call wrote nothing (a failed Write/Edit did nothing at all; a failed Bash may still have run something, so its work flag stays).
+  const settled = () => events.map((e) => (e.id && failed.has(e.id) ? { ...e, names: [], work: e.file ? false : e.work } : e));
   const nameSet = (a) => (a instanceof Set ? a : new Set(a));
   return {
     setBrief(text) { briefNames = handoffNamesIn(text); },
