@@ -1430,15 +1430,14 @@ if (typeof document !== 'undefined') (() => {
 
   // A new reading waits while an End question is open or the mouse or keyboard is on an End control (see outsideMustWait).
   function renderOutside(view, force) {
-    view = withoutEnded(view);
-    if (!force && app.haveOutside && outsideMustWait()) {
+    if (!force && app.haveOutside && outsideMustWait()) { // held: kept as it came; the ended programs are taken out once, when it is drawn
       if (app.outSince === null) app.outSince = Date.now();
       app.outDeferred = view;
       return;
     }
     app.outSince = null;
     app.outDeferred = null;
-    drawOutside(view);
+    drawOutside(withoutEnded(view));
   }
 
   function drawOutside(view) {

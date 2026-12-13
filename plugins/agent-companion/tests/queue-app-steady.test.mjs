@@ -1169,3 +1169,29 @@ test('Stop new jobs with no answer says it is not known, not that nothing change
   assert.match(text, /not known whether it was done/);
   assert.doesNotMatch(text, /nothing was changed/i);
 });
+
+// ---- S4: a held reading is filtered for ended programs once, when it is drawn ----
+
+test('a held reading that still has an ended process is filtered when drawn, and a later cached reading does not bring it back', async () => {
+  const stale = (at) => outsideView([group('app:a', [proc(1, { cores: 0.3, memMb: 100 }), proc(2, { cores: 0.3, memMb: 100 })], { cores: 0.6, memMb: 200 })], at);
+  const t = boot(reading(2000), { end: endOk(1) }, stale(1));
+  await t.settle();
+  const list = t.doc.getElementById('groups');
+  const li = list.children[0];
+  await t.click(li.querySelector('summary'));
+  const one = Array.from(li.querySelectorAll('.p-end')).find((c) => c._pid === 1);
+  await t.click(one.querySelector('.end-btns button'));
+  await t.click(one.querySelector('button[data-ask="yes"]'));
+  await t.pollOut();
+  const pids = () => Array.from(list.children[0].querySelectorAll('.procs > li')).map((r) => r.querySelector('.ppid').textContent);
+  assert.deepEqual(pids(), ['process 2']);
+  const btn = endBtn(list.children[0], '.g-end');
+  for (const f of list.listeners.mouseover) f({ target: btn });
+  t.state.outside = stale(2);
+  await t.pollOut(); // held under the mouse
+  for (const f of list.listeners.mouseout) f({ target: btn, relatedTarget: null }); // drawn now
+  assert.deepEqual(pids(), ['process 2'], 'the held reading is drawn without the ended process');
+  t.state.outside = stale(3);
+  await t.pollOut(); // a cached reading that still has it, inside the 10 s rule
+  assert.deepEqual(pids(), ['process 2'], 'the ended process does not come back early');
+});
