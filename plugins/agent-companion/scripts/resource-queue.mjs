@@ -31,7 +31,7 @@ import { constants as osConstants } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, REENTRY_ENV, BOX_ENV, reapSettings, makeTickSchedule, reapPlan, defaultReapTable,
-  reserveResource, unreserveResource, holdMine, resumeMine, releaseLease, setTicketPause, clearTicketPause, setTicketOrder,
+  reserveResource, unreserveResource, holdMine, resumeMine, releaseLease, setTicketPause, clearTicketPause, setTicketOrder, setTicketCancel, setOperatorStop, clearOperatorStop,
 } from './ci-budget.mjs';
 import {
   BOX, NAME_RE, loadRules, classOf, ruleOf, limitsFor, parseRam, sampleTree, claudeHome, processTable, listeningPorts, msysLinks,
@@ -59,7 +59,7 @@ function runsTests(cls, cmd) {
   return ['vitest-full', 'vitest-dir', 'e2e', 'e2e-spec', 'push-gate', 'push-light', 'test-suite'].includes(String(cls ?? '')) || TEST_RUN_WORDS.test((cmd ?? []).join(' '));
 }
 
-export { resourceStatus, formatResourceStatus, acquireResources, reserveResource, unreserveResource, holdMine, resumeMine, releaseLease, setTicketPause, clearTicketPause, setTicketOrder };
+export { resourceStatus, formatResourceStatus, acquireResources, reserveResource, unreserveResource, holdMine, resumeMine, releaseLease, setTicketPause, clearTicketPause, setTicketOrder, setTicketCancel, setOperatorStop, clearOperatorStop };
 
 const SELF = fileURLToPath(import.meta.url);
 const USAGE = [
@@ -287,6 +287,12 @@ export function pushStillLight(text, { env = process.env, cwd = process.cwd(), r
   } catch { return false; }
 }
 
+export const CANCEL_EXIT = 79;
+function cancelExit(e, err) {
+  err(`resource-queue: this job was cancelled by ${e.by}${e.at > 0 ? ` at ${new Date(e.at).toISOString()}` : ''} while it waited. The command was not run and nothing is held. Do not queue it again without asking.`);
+  return CANCEL_EXIT;
+}
+
 export async function runUnderQueue({
   request: requestIn, label, cmd, maxWaitSeconds = null, group = '', bindPid = 0, shell = '', checkPush = false, pushGateRequest = null,
 }, io = {}) {
@@ -359,6 +365,7 @@ export async function runUnderQueue({
   const early = [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]].map(([s, c]) => [s, onEarly(c)]);
   // Re-entrancy: an ancestor `run` already holds (part of) this request. Then the queue: one lease for what is left.
   const token = env[REENTRY_ENV];
+  let cancelled = null; // the queue app cancelled this job while it waited
   const settle = async () => {
     req = request; nestedIn = false;
     if (!off && token) {
@@ -372,14 +379,22 @@ export async function runUnderQueue({
     }
     if (!off && req) {
       for (const [s, h] of early) process.on(s, h);
-      lease = await (io.acquire ?? acquireResources)({
+      try {
+        lease = await (io.acquire ?? acquireResources)({
         env, cls: request.class ?? '', box: req.box, resources: req.resources, ramMb: req.ramMb, label, limits: req.limits, monitored: req.monitored,
         maxWaitMs: maxWaitSeconds === null ? undefined : maxWaitSeconds * 1000, log: err, group, bindPid, ...ledger,
-      });
+        });
+      } catch (e) {
+        for (const [s, h] of early) process.off(s, h);
+        if (e?.code !== 'ECANCELLED') throw e;
+        cancelled = e; // never the way that runs the command without the queue
+        return;
+      }
       for (const [s, h] of early) process.off(s, h);
     }
   };
   await settle();
+  if (cancelled) return cancelExit(cancelled, err);
   // The grant may come long after the first check (the approval can change while the push waits): ask again right before the push starts.
   // Fresh rules: an approval withdrawn or replaced while the push waited counts. Unreadable rules mean push-gate.
   const stillLightFresh = () => {
@@ -391,6 +406,7 @@ export async function runUnderQueue({
     lease?.release(); lease = null;
     request = pushGateRequest;
     await settle();
+    if (cancelled) return cancelExit(cancelled, err);
   }
   if (bindPid > 0 && lease?.bound) {
     // The lease now belongs to the bound pid (a daemon): no heartbeat, no release by this process.
