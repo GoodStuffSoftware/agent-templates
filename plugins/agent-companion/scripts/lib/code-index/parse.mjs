@@ -15,14 +15,13 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { installedGrammar, installedRuntime, languageForExtension, loadPins } from './grammars.mjs';
+import { installedGrammar, installedRuntime, languageForExtension, loadPins, QUERY_REV, queryRevOf } from './grammars.mjs';
 import { extractIdentifiers } from './tokens.mjs';
 import { hash8 } from './anchors.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const QUERIES_DIR = join(HERE, '..', '..', '..', 'config', 'code-index-queries');
-/** Bump when an override query or the extraction rules change: it is part of content.parser. */
-export const QUERY_REV = 2;
+export { QUERY_REV }; // kept in grammars.mjs with the per-language revisions; part of content.parser
 export const MAX_PARSE_BYTES = 512 * 1024;   // above this a file is indexed identifiers-only
 export const PARSE_TIMEOUT_MS = 2000;        // parse + query time cap per file
 export const MAX_SYMBOLS = 4000;
@@ -83,7 +82,7 @@ async function loadLanguage(st, language, grammarId, dir, cfg) {
     const queries = [new Query(lang, base)];
     const extra = readQuery(join(QUERIES_DIR, `${language}.extra.scm`));
     if (extra) { try { queries.push(new Query(lang, extra)); } catch { /* a broken extra never loses the base */ } }
-    entry = { lang, queries, parser: `web-tree-sitter@${st.runtime.version}+${cfg.grammars[grammarId].package}@${cfg.grammars[grammarId].version}+q${QUERY_REV}` };
+    entry = { lang, queries, parser: `web-tree-sitter@${st.runtime.version}+${cfg.grammars[grammarId].package}@${cfg.grammars[grammarId].version}+q${queryRevOf(language)}` };
   } catch (e) {
     entry = { error: String((e && e.message) || e).slice(0, 160) };
   }

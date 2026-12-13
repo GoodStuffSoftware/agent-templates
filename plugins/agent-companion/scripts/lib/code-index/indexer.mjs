@@ -25,7 +25,7 @@ import {
   pathExclusion, looksBinary, userExcludeDirs, MAX_FILE_BYTES,
 } from './repos.mjs';
 import { detectStack } from './stack.mjs';
-import { languageForExtension, loadPins } from './grammars.mjs';
+import { languageForExtension, loadPins, LANGUAGE_QUERY_REV, queryRevOf } from './grammars.mjs';
 import { hash8 } from './anchors.mjs';
 
 const BATCH = 100;
@@ -142,12 +142,14 @@ const isRetryRow = (row, retry) => !!(retry && row && (row.parse === 'idents-onl
  * here, not before the batch, so a row another writer added or gc removed in between is handled (INSERT ... ON CONFLICT(oid)
  * DO NOTHING). Returns the content id; an existing row is rewritten only when it is a retry target.
  */
-function writeContent(db, { oid, size, text, parsed, retry, now }) {
-  const row = db.prepare('SELECT content_id, parse, lang FROM content WHERE oid = ?').get(oid);
+function writeContent(db, { oid, size, text, parsed, retry, reread = false, now }) {
+  const row = db.prepare('SELECT content_id, parse, lang, parser FROM content WHERE oid = ?').get(oid);
   let contentId;
   if (row) {
     contentId = Number(row.content_id);
-    if (!isRetryRow(row, retry)) return contentId;
+    // reread: a refill's second kind of target, a row parsed by an older query set. Checked here, inside the write, so a row another process
+    // already rewrote (its parser now current) is left alone.
+    if (!isRetryRow(row, retry) && !(reread && isStaleRow(row))) return contentId;
     clearContentRows(db, contentId);
     db.prepare('UPDATE content SET lang=?, size=?, parse=?, parser=?, indexed_at=? WHERE content_id=?')
       .run(parsed.lang, size, parsed.parse, parsed.parser, now, contentId);
@@ -797,14 +799,39 @@ export function failureCause(res) {
 
 const WITHOUT = "parse IN ('idents-only','error') AND lang IS NOT NULL";
 
+// Re-read: a language with its own query revision (grammars.mjs LANGUAGE_QUERY_REV) has its stored rows read again when its queries change. A row
+// that parsed fine ('ok') with a lower `+qN` at the end of content.parser (or that carries the time-limit marker of an earlier re-read) is a target
+// of this same refill, in the same small batches. No other language's row is a target. A row with a NEWER revision than ours is left alone, so two
+// versions of the plugin never take rows back from each other. The state is the row itself: its parser changes in the transaction that rewrites it,
+// so a killed job loses nothing and the next one carries on from what the rows say.
+const STORED_PARSER = /^web-tree-sitter@.*\+q(\d+)$/;
+
+/** True for a row an older query set of its language parsed. */
+export function isStaleRow(row) {
+  if (!row || row.parse !== 'ok' || !Object.hasOwn(LANGUAGE_QUERY_REV, row.lang)) return false;
+  const p = String(row.parser || '');
+  if (p.startsWith(TIMEOUT)) return true;
+  const m = STORED_PARSER.exec(p);
+  return !!m && Number(m[1]) < queryRevOf(row.lang);
+}
+
+/** The same rows as an SQL condition (null for a language with no revision of its own). */
+function staleSql(lang) {
+  if (!Object.hasOwn(LANGUAGE_QUERY_REV, lang)) return null;
+  const older = [];
+  for (let r = 1; r < queryRevOf(lang); r++) older.push(`parser LIKE 'web-tree-sitter@%+q${r}'`);
+  return `(parse = 'ok' AND (${[...older, "parser LIKE 'timeout:%'"].join(' OR ')}))`;
+}
+
 /**
  * How much symbol work is left. languages: the languages the parser can use now (grammar and runtime installed).
- * Returns { pending: n, waiting: n, tried: n, byLanguage: {lang: n}, waitingLanguages: [lang] }:
- * pending = rows a refill can take now, waiting = rows of languages whose grammar is not installed, tried = rows given up on.
+ * Returns { pending: n, waiting: n, tried: n, byLanguage: {lang: n}, waitingLanguages: [lang], reread: n }:
+ * pending = rows without symbols a refill can take now, waiting = rows of languages whose grammar is not installed, tried = rows given up on,
+ * reread = rows that have symbols from an older query set (see isStaleRow); a refill takes those too, so its work is pending + reread.
  */
 export function refillCounts(db, languages = []) {
   const ready = new Set(languages);
-  const out = { pending: 0, waiting: 0, tried: 0, byLanguage: {}, waitingLanguages: [] };
+  const out = { pending: 0, waiting: 0, tried: 0, byLanguage: {}, waitingLanguages: [], reread: 0 };
   const langs = db.prepare(`SELECT lang, COUNT(*) AS n FROM content WHERE ${WITHOUT} GROUP BY lang`).all();
   const tried = db.prepare(`SELECT COUNT(*) AS n FROM content WHERE ${WITHOUT} AND lang = ? AND parser = ?`);
   for (const { lang, n } of langs) {
@@ -812,6 +839,10 @@ export function refillCounts(db, languages = []) {
     const t = Number(tried.get(lang, triedMarker(lang)).n);
     out.tried += t;
     if (Number(n) - t > 0) { out.pending += Number(n) - t; out.byLanguage[lang] = Number(n) - t; }
+  }
+  for (const lang of ready) {
+    const cond = staleSql(lang);
+    if (cond) out.reread += Number(db.prepare(`SELECT COUNT(*) AS n FROM content WHERE lang = ? AND ${cond}`).get(lang).n);
   }
   return out;
 }
@@ -834,8 +865,10 @@ export async function refillPrepare(db, opts = {}) {
   const rows = [];
   for (const lang of languages) {
     if (rows.length >= limit) break;
-    rows.push(...db.prepare(`SELECT content_id, oid, lang, size, parser FROM content WHERE ${WITHOUT} AND lang = ? AND COALESCE(parser, '') <> ? AND content_id > ? ORDER BY content_id LIMIT ?`)
-      .all(lang, triedMarker(lang), cursors.get(lang) ?? 0, limit - rows.length));
+    const stale = staleSql(lang);
+    rows.push(...db.prepare(`SELECT content_id, oid, lang, size, parser, parse FROM content WHERE lang = ? AND content_id > ?
+      AND ((${WITHOUT} AND COALESCE(parser, '') <> ?)${stale ? ` OR ${stale}` : ''}) ORDER BY content_id LIMIT ?`)
+      .all(lang, cursors.get(lang) ?? 0, triedMarker(lang), limit - rows.length));
   }
   const places = db.prepare(`SELECT v.path AS root, vf.path, vf.mtime_ms, vf.size FROM view_file vf JOIN view v ON v.view_id = vf.view_id
     WHERE vf.content_id = ? AND v.state = 'live' ORDER BY (v.kind = 'main') DESC, v.view_id LIMIT 6`);
@@ -895,7 +928,7 @@ export function refillWrite(db, jobs, { now = Date.now() } = {}) {
     const mark = db.prepare('UPDATE content SET parser = ? WHERE content_id = ?');
     for (const j of jobs) {
       if (j.kind === 'ok') {
-        writeContent(db, { oid: j.c.oid, size: j.c.size, text: j.text, parsed: j.parsed, retry: true, now });
+        writeContent(db, { oid: j.c.oid, size: j.c.size, text: j.text, parsed: j.parsed, retry: true, reread: true, now });
         out.filled++;
         out.symbols += j.parsed.symbols.length;
       } else if (j.kind === 'tried' || (j.kind === 'timeout' && j.strikes >= REFILL_TIMEOUT_SLICES)) {
