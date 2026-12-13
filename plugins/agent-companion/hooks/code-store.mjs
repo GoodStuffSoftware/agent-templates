@@ -16,7 +16,7 @@ import { dirname, join, relative, resolve, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readStdin, opt, passthrough, writeAndExit } from './lib/context.mjs';
 import {
-  gateOn, findRoot, viewKey, loadRepos, loadDb, openIndexRo, closeQuiet, kickCli, debounce, ageMs, appendDirty, logRow, editedPath, isMain, projectListed,
+  gateOn, findRoot, viewKey, loadRepos, loadDb, openIndexRo, closeQuiet, kickCli, debounce, ageMs, appendDirty, logRow, editedPath, isMain, projectListed, isThrowawayCopy, fillUnfinished,
 } from './lib/code-index-hook.mjs';
 
 const SWEEP_EVERY_MS = 6 * 3600 * 1000;
@@ -24,11 +24,13 @@ const UPGRADE_SWEEP_EVERY_MS = 10 * 60 * 1000;
 const GC_EVERY_MS = 7 * 86400 * 1000;
 const CATCHUP_EVERY_MS = 30 * 1000;
 const FIRST_BUILD_EVERY_MS = 3600 * 1000;
+const FILL_RESTART_EVERY_MS = 5 * 60 * 1000; // a driver that keeps dying is not restarted more often than this
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 
-export function sessionLine() {
+/** The session-start line. `--kind transcript` is advertised only while the transcript store is on (it is off by default, and a query there finds nothing). */
+export function sessionLine({ transcripts = gateOn('transcript_store') } = {}) {
   const script = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'code-index.mjs').split(sep).join('/');
-  return '[code-index] Search code with `node "' + script + '" search <name or words>` first (definitions, text, memory lessons; `--kind transcript` for earlier sessions). '
+  return '[code-index] Search code with `node "' + script + '" search <name or words>` first (definitions, text, memory lessons' + (transcripts ? '; `--kind transcript` for earlier sessions' : '') + '). '
     + 'Fall back to grep after an empty or ambiguous answer, and for logs, config and files created this session.';
 }
 
@@ -55,7 +57,9 @@ export async function onSessionStart(p, { now = Date.now() } = {}) {
   const root = findRoot(p.cwd, { unscoped: true });
   const db = await openIndexRo();
   try {
-    if (root) {
+    // A throwaway review copy starts nothing: the main checkout's own kick covers the same repository.
+    const quiet = !!root && isThrowawayCopy(root);
+    if (root && !quiet) {
       const r = await loadRepos();
       const head = r.readHead(root);
       let row = null;
@@ -69,9 +73,13 @@ export async function onSessionStart(p, { now = Date.now() } = {}) {
     // live views; a view whose pass keeps failing backs off (its delay grows to the 6 h cap), and with no stale view the normal debounce applies.
     let sweepEvery = SWEEP_EVERY_MS;
     try { const d = (await loadDb()).tokenizerSweepDelay(db); if (d !== null) sweepEvery = Math.min(SWEEP_EVERY_MS, Math.max(UPGRADE_SWEEP_EVERY_MS, d)); } catch { /* fail open: normal debounce */ }
-    if (debounce('sweep', 'all', sweepEvery, now)) kickCli(['sweep']);
-    if (ageMs('gc.json', now) > GC_EVERY_MS && debounce('gc', 'all', 6 * 3600 * 1000, now)) kickCli(['gc']);
-    if (gateOn('transcript_store') && debounce('ingest-backfill', 'all', SWEEP_EVERY_MS, now)) kickCli(['ingest', '--backfill']);
+    if (!quiet) {
+      if (debounce('sweep', 'all', sweepEvery, now)) kickCli(['sweep']);
+      // An unfinished fill with no live driver (stopped mid-fill) restarts now, whatever the sweep stamp says; a short pause keeps a driver that dies again from restarting at every hook call. The refill kick is single-flight (pending marker).
+      if (fillUnfinished() && debounce('fill-restart', 'all', FILL_RESTART_EVERY_MS, now)) kickCli(['refill']);
+      if (ageMs('gc.json', now) > GC_EVERY_MS && debounce('gc', 'all', 6 * 3600 * 1000, now)) kickCli(['gc']);
+      if (gateOn('transcript_store') && debounce('ingest-backfill', 'all', SWEEP_EVERY_MS, now)) kickCli(['ingest', '--backfill']);
+    }
     if (gateOn('code_index') && (root ? projectListed(root) : listedRepoBelow(p.cwd))) {
       const text = sessionLine();
       logRow('code_index', 'line', p, { where: 'session-start', chars: text.length });
@@ -93,7 +101,7 @@ export async function onPostEdit(p, { now = Date.now() } = {}) {
   if (!rel || rel.startsWith('..')) return false;
   const key = await viewKey(root);
   appendDirty(key, rel, now);
-  if (debounce('catchup', key, CATCHUP_EVERY_MS, now)) kickCli(['catchup', '--cwd', root], { cwd: root });
+  if (!isThrowawayCopy(root) && debounce('catchup', key, CATCHUP_EVERY_MS, now)) kickCli(['catchup', '--cwd', root], { cwd: root });
   return true;
 }
 

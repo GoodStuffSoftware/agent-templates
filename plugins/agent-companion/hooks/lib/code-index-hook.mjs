@@ -12,6 +12,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { realpathSync } from 'node:fs';
 import { appendLog, opt, stateDir } from './context.mjs';
@@ -125,6 +126,39 @@ export function kickCli(args, { cwd } = {}) {
     child.on('error', () => { /* a failed kick is never an error for the hook */ });
     child.unref();
     return true;
+  } catch { return false; }
+}
+
+/**
+ * True for a throwaway copy of a repository: a folder under the system temp folder with an `ac-review-` segment (the review runner's
+ * worktrees). The main checkout's own kick covers the same repository, so hooks start no build, sweep or refill from such a copy.
+ * Searching from it is not affected (this only gates kicks).
+ */
+export function isThrowawayCopy(root) {
+  try {
+    const norm = (x) => resolve(String(x)).replace(/\\/g, '/').toLowerCase();
+    const r = norm(root), t = norm(tmpdir()).replace(/\/+$/, '') + '/';
+    return r.startsWith(t) && r.slice(t.length).split('/').some((seg) => seg.startsWith('ac-review-'));
+  } catch { return false; }
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+}
+
+/**
+ * Is a symbol fill unfinished with no driver alive? Two small file reads, no process, no store: pending-refill.json names a dead pid
+ * (the driver was stopped mid-fill), or there is no live marker and fill-state.json (written by the driver when it stopped with files
+ * still waiting, whatever the reason; removed when nothing is left) says so. A marker being written, or alive, means a driver is on it.
+ */
+export function fillUnfinished() {
+  try {
+    const dir = indexDir();
+    let m = null;
+    try { m = JSON.parse(readFileSync(join(dir, 'pending-refill.json'), 'utf8')); } catch (e) { if (existsSync(join(dir, 'pending-refill.json'))) return false; }
+    if (m) return !pidAlive(m.pid);
+    try { return JSON.parse(readFileSync(join(dir, 'fill-state.json'), 'utf8')).unfinished === true; } catch { return false; }
   } catch { return false; }
 }
 

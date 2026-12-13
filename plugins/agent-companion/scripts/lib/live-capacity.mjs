@@ -66,6 +66,7 @@ export function readUse(dir, id) {
     if (!u || u.v !== 1 || !Number.isFinite(Number(u.at))) return null;
     return {
       at: num(u.at), n: Math.max(0, Math.trunc(num(u.n))), cpu: num(u.cpu), ramMb: num(u.ramMb), ramPeakMb: num(u.ramPeakMb),
+      ...(u.wsMb != null && Number.isFinite(Number(u.wsMb)) ? { wsMb: num(u.wsMb) } : {}),
       win: Array.isArray(u.win) ? u.win.map(num) : [], hold: u.hold == null ? null : num(u.hold),
       ...(typeof u.src === 'string' && u.src ? { src: u.src.slice(0, 200) } : {}),
       ...(u.over === true ? { over: true } : {}),
@@ -96,7 +97,7 @@ export function measureOf(use, declared, now, cfg = LIVE_DEFAULTS, expCpu = null
     const peak = Math.max(0, ...use.win.slice(-cfg.winN), Number.isFinite(use.hold) ? use.hold : 0, Number.isFinite(expCpu) ? expCpu : 0);
     charge = Math.min(declared, Math.max(Math.min(cfg.floor, declared), Math.ceil(peak - 1e-9)));
   }
-  return { warm, fresh, charge, cpu: use.cpu, ramMb: use.ramMb, n: use.n, ageMs, ...(use.src ? { src: use.src } : {}), ...(use.over ? { over: true } : {}), ...(use.over && use.trig != null ? { trig: use.trig } : {}), ...(use.rate ? { rate: use.rate } : {}), ...(use.rateErr ? { rateErr: use.rateErr } : {}), ...(use.ratePend ? { ratePend: true } : {}) };
+  return { warm, fresh, charge, cpu: use.cpu, ramMb: use.ramMb, ...(use.wsMb != null ? { wsMb: use.wsMb } : {}), n: use.n, ageMs, ...(use.src ? { src: use.src } : {}), ...(use.over ? { over: true } : {}), ...(use.over && use.trig != null ? { trig: use.trig } : {}), ...(use.rate ? { rate: use.rate } : {}), ...(use.rateErr ? { rateErr: use.rateErr } : {}), ...(use.ratePend ? { ratePend: true } : {}) };
 }
 
 /**
@@ -134,11 +135,13 @@ export function hardCapRate(declared, cores) {
 export function sampleUse(prev, tree, table, now, { totalCpuMs = null } = {}) {
   if (!tree || !Array.isArray(table) || !table.some((r) => Number.isFinite(r.cpuMs))) return null;
   const byPid = new Map(table.map((r) => [r.pid, r]));
-  const cpuMap = {}; let ramMb = 0;
+  const cpuMap = {}; let ramMb = 0; let wsMb = 0; let commit = true; let seen = 0;
   for (const p of tree.procs ?? []) {
     const r = byPid.get(p.pid);
     if (!r || (r.creationTime != null && p.creationTime != null && r.creationTime !== p.creationTime)) continue;
-    ramMb += num(r.memMb);
+    // memMb is already the larger of working set and private committed bytes (win-proc memFigures); wsMb the working set alone.
+    ramMb += num(r.memMb); wsMb += num(r.wsMb ?? r.memMb); seen += 1;
+    if (num(r.wsMb ?? r.memMb) > 0 && !Number.isFinite(r.privMb)) commit = false; // a row with a working set but no commit figure (ps, or a failed read): this sample is working set only; an empty row (exiting process) does not count against it
     if (Number.isFinite(r.cpuMs)) cpuMap[p.pid] = r.cpuMs;
   }
   let cores = null;
@@ -158,12 +161,12 @@ export function sampleUse(prev, tree, table, now, { totalCpuMs = null } = {}) {
     }
     cores = used / (now - prev.at);
   }
-  return { at: now, cpuMap, ramMb, cores, ...(total !== null ? { totalCpuMs: total } : {}) };
+  return { at: now, cpuMap, ramMb, wsMb, commit: commit && seen > 0, cores, ...(total !== null ? { totalCpuMs: total } : {}) };
 }
 
 /** Accumulates one lease's readings; `use()` is the sidecar record, `row()` the history row. */
 export function makeUseTracker(cfg = LIVE_DEFAULTS) {
-  let prev = null; let n = 0; let ramPeak = 0; let last = null;
+  let prev = null; let n = 0; let ramPeak = 0; let wsPeak = 0; let last = null; let commitAll = true;
   let hold = null; let holdAt = 0; // ramped peak: rises at once, falls rampDownPerS per second
   const win = []; const cpus = [];
   return {
@@ -173,7 +176,8 @@ export function makeUseTracker(cfg = LIVE_DEFAULTS) {
       const s = sampleUse(prev, tree, table, now, extra);
       if (!s) return null;
       prev = s;
-      ramPeak = Math.max(ramPeak, s.ramMb);
+      ramPeak = Math.max(ramPeak, s.ramMb); wsPeak = Math.max(wsPeak, s.wsMb);
+      if (!s.commit) commitAll = false;
       if (s.cores !== null) {
         n += 1; win.push(s.cores); cpus.push(s.cores);
         if (win.length > cfg.winN) win.shift();
@@ -184,7 +188,7 @@ export function makeUseTracker(cfg = LIVE_DEFAULTS) {
         if (cpus.length > 2000) cpus.shift();
       }
       if (n === 0) return null; // still the baseline reading
-      last = { v: 1, at: now, n, win: win.map((x) => Math.round(x * 100) / 100), cpu: Math.round(win[win.length - 1] * 100) / 100, hold: Math.round((hold ?? 0) * 100) / 100, ramMb: Math.round(s.ramMb), ramPeakMb: Math.round(ramPeak) };
+      last = { v: 1, at: now, n, win: win.map((x) => Math.round(x * 100) / 100), cpu: Math.round(win[win.length - 1] * 100) / 100, hold: Math.round((hold ?? 0) * 100) / 100, ramMb: Math.round(s.ramMb), wsMb: Math.round(s.wsMb), ramPeakMb: Math.round(ramPeak) };
       if (typeof extra.note === 'string' && extra.note) last.src = extra.note.slice(0, 200);
       return last;
     },
@@ -193,7 +197,9 @@ export function makeUseTracker(cfg = LIVE_DEFAULTS) {
       if (n < cfg.warmN) return null;
       return {
         ts: now, ...meta, cpuP90: Math.round(percentile(cpus, cfg.pct) * 100) / 100, cpuMax: Math.round(Math.max(...cpus) * 100) / 100,
-        ramMaxMb: Math.round(ramPeak), n,
+        // ramMaxMb is the peak working set (resident memory), as before 0.36.19: the queue compares it with physical memory.
+        // commitMaxMb, when every sample had it, is the peak of the larger of working set and private committed bytes: shown, never used to admit.
+        ramMaxMb: Math.round(wsPeak), n, ...(commitAll ? { commitMaxMb: Math.round(ramPeak) } : {}),
       };
     },
   };
@@ -377,6 +383,9 @@ function readRows(dir) {
   }
   return rows;
 }
+
+/** True when the committed figure is far above the working set (1.5x and 512 MB more): worth showing both. */
+export const ramDiffers = (ramMb, wsMb) => Number.isFinite(ramMb) && Number.isFinite(wsMb) && ramMb - wsMb >= 512 && ramMb >= wsMb * 1.5;
 
 /**
  * Expected usage of a job from its history: {cpu, ramMb, runs, basis} or null (unknown: declared stays).

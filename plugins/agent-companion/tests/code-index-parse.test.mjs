@@ -25,7 +25,7 @@ before(async () => {
   if (process.env.AGENT_COMPANION_TEST_GRAMMARS) { dir = process.env.AGENT_COMPANION_TEST_GRAMMARS; return; }
   ownDir = mkdtempSync(join(tmpdir(), 'ci-parse-'));
   try {
-    const r = await ensureAll(undefined, { dir: ownDir, timeoutMs: 120_000 });
+    const r = await ensureAll(undefined, { dir: ownDir, timeoutMs: 120_000, fetchImpl: globalThis.fetch });
     if (r.runtime.ok && Object.values(r.grammars).every((g) => g.ok)) dir = ownDir;
   } catch { /* stays null */ }
 });

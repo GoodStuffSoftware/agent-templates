@@ -5,10 +5,10 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { makeFixture, runHook } from './helpers.mjs';
 import {
-  detectRemember, scoreFrustration, promptCapture, extractLessons, harvestLessons, repeatedRefusals, guardRefusalCapture,
+  detectRemember, scoreFrustration, promptCapture, extractLessons, harvestLessons, repeatedRefusals, guardRefusalCapture, retireStalePending, stalePendingIds,
   REFINE_TEXT, REMEMBER_TEXT, FRUSTRATION_MAX, REMEMBER_MAX,
 } from '../hooks/lib/knowledge-capture.mjs';
-import { knowledgePath, readKnowledgeFile } from '../hooks/lib/knowledge-store.mjs';
+import { knowledgePath, readKnowledgeFile, restoreIn } from '../hooks/lib/knowledge-store.mjs';
 
 process.env.CLAUDE_PLUGIN_OPTION_KNOWLEDGE_ACTIONS = 'active'; // the capture hook delivers in active mode only (the shadow and off cases live in knowledge-hook.test.mjs)
 const HOOK = 'hooks/knowledge-capture.mjs';
@@ -236,4 +236,114 @@ test('guardRefusalCapture: a proposal whose id is retired or superseded is skipp
       assert.equal(recs.find((r) => r.id === 'guard-refusals-worker-wait-lookup').status, 'pending');
     } finally { fx.cleanup(); }
   }
+});
+
+// ---- stale pending records retire ------------------------------------------------
+
+const DAYS = 24 * 3600 * 1000;
+const pendingRec = (id, ago, extra = {}) => ({
+  id, kind: 'lesson', scope: { level: 'global' }, triggers: [], enforce: 'inform', text: `lesson text for ${id} that is long enough`,
+  status: 'pending', valid_from: new Date(NOW - ago * DAYS).toISOString(),
+  source: { by: 'agent', at: new Date(NOW - ago * DAYS).toISOString() }, ...extra,
+});
+const seed = (recs) => { mkdirSync(dirname(knowledgePath()), { recursive: true }); writeFileSync(knowledgePath(), JSON.stringify({ version: 1, records: recs })); };
+
+test('retireStalePending: an old unconfirmed pending record is retired (not deleted) and can be restored; the old code kept it pending', () => {
+  const fx = makeFixture();
+  try {
+    seed([pendingRec('old-one', 10)]);
+    assert.deepEqual(retireStalePending({ now: new Date(NOW), days: 7 }), ['old-one']);
+    const r = live().find((x) => x.id === 'old-one');
+    assert.equal(r.status, 'retired');
+    assert.equal(r.retired_from, 'pending');
+    const recs = live();
+    assert.equal(restoreIn(recs, 'old-one').id, 'old-one');
+    assert.equal(recs.find((x) => x.id === 'old-one').status, 'pending');
+  } finally { fx.cleanup(); }
+});
+
+test('retireStalePending: a recent, a confirmed, a recently renewed and an active record all stay; setting 0 turns it off; throttled once an hour', () => {
+  const fx = makeFixture();
+  try {
+    const recs = [
+      pendingRec('recent', 2),
+      pendingRec('confirmed', 20, { corroboration: [{ by: 'operator', at: new Date(NOW - DAYS).toISOString() }] }),
+      pendingRec('renewed', 20, { updated_at: new Date(NOW - 1 * DAYS).toISOString() }),
+      { ...pendingRec('active-old', 20), status: 'active' },
+      pendingRec('stale', 9),
+    ];
+    seed(recs);
+    assert.deepEqual(retireStalePending({ now: new Date(NOW), days: 0 }), [], 'off');
+    assert.deepEqual(retireStalePending({ now: new Date(NOW), days: 7 }), ['stale']);
+    const byId = Object.fromEntries(live().map((x) => [x.id, x.status]));
+    assert.deepEqual(byId, { recent: 'pending', confirmed: 'pending', renewed: 'pending', 'active-old': 'active', stale: 'retired' });
+    assert.deepEqual(retireStalePending({ now: new Date(NOW + 60000), days: 7 }), [], 'throttled');
+    assert.equal(stalePendingIds([pendingRec('x', 30)], { now: NOW }).length, 1, 'default is 7 days');
+  } finally { fx.cleanup(); }
+});
+
+// ---- fix round 0.36.19: sweep findings ---------------------------------------------------
+
+const denialRows = (file, pairs) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, pairs.flatMap(([g, a]) => [0, 1, 2].map((d) => JSON.stringify(denial(a, d, g)))).join('\n') + '\n'); };
+
+test('a proposal the sweep retired by itself is proposed again when the refusal returns; one a person retired stays closed', () => {
+  const fx = makeFixture();
+  try {
+    const file = join(process.env.AGENT_COMPANION_STATE_DIR, 'telemetry', 'denials.jsonl');
+    denialRows(file, [['release-hold', 'reviewer'], ['worker-wait', 'lookup']]);
+    const first = guardRefusalCapture({ now: new Date(NOW), file });
+    assert.equal(first.length, 2);
+    const idA = 'guard-refusals-release-hold-reviewer'; const idB = 'guard-refusals-worker-wait-lookup';
+    // age both, sweep retires them
+    const recs = live(); for (const r of recs) { r.valid_from = r.source.at = r.updated_at = new Date(NOW - 20 * DAYS).toISOString(); }
+    seed(recs);
+    assert.deepEqual(retireStalePending({ now: new Date(NOW), days: 7 }).sort(), [idA, idB].sort());
+    // a person closes B by hand (retire without the sweep mark)
+    const after = live(); const b = after.find((r) => r.id === idB); delete b.retired_by; seed(after);
+    // refusals come back
+    denialRows(file, [['release-hold', 'reviewer'], ['worker-wait', 'lookup']].map((x) => x));
+    const again = guardRefusalCapture({ now: new Date(NOW + 2 * 3600 * 1000), file });
+    const m = Object.fromEntries(live().map((r) => [r.id, r.status]));
+    assert.equal(m[idA], 'pending', 'sweep-retired proposal is back');
+    assert.equal(m[idB], 'retired', 'person-closed proposal stays closed');
+    assert.equal(rows('knowledge-capture-errors.jsonl').length, 0);
+    assert.ok(again.some((x) => x.id === idA));
+  } finally { fx.cleanup(); }
+});
+
+test('retireStalePending: an operator rule is never retired, also with a repeated id; one bad record does not stop the batch', () => {
+  const fx = makeFixture();
+  try {
+    seed([
+      { ...pendingRec('dup', 20), status: 'active', source: { by: 'operator', at: new Date(NOW - 20 * DAYS).toISOString() } },
+      pendingRec('dup', 20),
+      pendingRec('twin', 20), pendingRec('twin', 20),
+      pendingRec('other', 20),
+    ]);
+    const out = retireStalePending({ now: new Date(NOW), days: 7 });
+    const recs = live();
+    assert.equal(recs[0].status, 'active', 'operator rule untouched');
+    assert.equal(recs[1].status, 'retired');
+    assert.equal(recs[2].status, 'retired'); assert.equal(recs[3].status, 'retired');
+    assert.equal(recs[4].status, 'retired');
+    assert.equal(out.length, 4);
+    assert.equal(rows('knowledge-capture-errors.jsonl').length, 0, 'no error row');
+  } finally { fx.cleanup(); }
+});
+
+test('stalePendingIds: a second agent session does not confirm a proposal, a person does', () => {
+  const at = new Date(NOW - 15 * DAYS).toISOString();
+  const agent2 = pendingRec('a', 20, { corroboration: [{ by: 'agent', session: 's2', at }] });
+  const person = pendingRec('b', 20, { corroboration: [{ by: 'operator', at }] });
+  assert.deepEqual(stalePendingIds([agent2, person], { now: NOW }), ['a']);
+});
+
+test('retireStalePending: when the state folder cannot be written the whole file is not parsed at every stop', () => {
+  const fx = makeFixture();
+  try {
+    seed([pendingRec('old-one', 20)]);
+    mkdirSync(join(process.env.AGENT_COMPANION_STATE_DIR, 'state', 'knowledge-pending-sweep.txt'), { recursive: true }); // the marker cannot be written
+    assert.deepEqual(retireStalePending({ now: new Date(NOW), days: 7 }), []);
+    assert.equal(live()[0].status, 'pending', 'skipped, nothing read or changed');
+  } finally { fx.cleanup(); }
 });

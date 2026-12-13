@@ -149,7 +149,8 @@ export async function codeIndexRewrite(p, command, { random = Math.random } = {}
       if (recent.length >= 2) return pass('shadow-disabled', { candidates });
     } catch { /* no stamp */ }
     for (const t of comp.plan.tokens) if (CI_IDENT.test(t)) h.noteNamedSymbol(sid, aid, t);
-    h.logRow('code_index', 'rewrite', p, { tool: 'Bash', kind: 'grep-compat', outcome: 'rewritten', candidates, fresh: true, ms: Date.now() - t0 });
+    // cmd: the same short key the CLI puts on its query / fallback-exec rows of this command, so the ledger can join them (no command text stored)
+    h.logRow('code_index', 'rewrite', p, { tool: 'Bash', kind: 'grep-compat', outcome: 'rewritten', candidates, fresh: true, ms: Date.now() - t0, cmd: r.hashId(command).slice(0, 10) });
     if (!process.env.AC_CODE_INDEX_NO_SHADOW && random() < 1 / CI_SHADOW_EVERY) {
       try {
         mkdirSync(h.indexDir(), { recursive: true });
@@ -350,7 +351,7 @@ if (IS_MAIN) try {
         const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url));
         const logKind = wd.nullSource ? 'timer' : wd.kind; // a null-device follow is a timer: kind and deny text agree
         const detail = logKind === 'timer' ? 'pure timer' : wd.kind === 'follow' ? `${wd.count} unbounded follow(s)` : `${wd.count} wait loop(s), ${wd.kind}`;
-        const reason = wd.kind === 'timer' || wd.nullSource ? timerDenyReason(pluginRoot) : wd.kind === 'follow' ? followDenyReason(pluginRoot, { tool: p.tool_name }) : loopDenyReason(wd.kind, pluginRoot, { tool: p.tool_name });
+        const reason = wd.kind === 'timer' || wd.nullSource ? timerDenyReason(pluginRoot) : wd.kind === 'follow' ? followDenyReason(pluginRoot, { tool: p.tool_name }) : loopDenyReason(wd.kind, pluginRoot, { tool: p.tool_name, worker: callerIsSubagent(p) });
         if (bmode === 'warn') {
           gateRow(p, { event: 'busy-loop-warned', tool: p.tool_name, command_chars: input.command.length, count: wd.count, kind: 'loop-' + logKind });
           recordDenial('busy-loop', p, detail, 'warn');

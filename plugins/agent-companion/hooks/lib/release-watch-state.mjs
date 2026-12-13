@@ -153,7 +153,7 @@ export function openFlag(args = {}) {
     return locked(paths().flag, () => openFlagLocked(args));
   } catch { return null; }
 }
-function openFlagLocked({ version, T, chain, check, flags, at = now() } = {}) {
+function openFlagLocked({ version, T, chain, check, flags, window, at = now() } = {}) {
   try {
     const old = readFlag();
     const cool = (old && old.cooldown) || {};
@@ -172,13 +172,20 @@ function openFlagLocked({ version, T, chain, check, flags, at = now() } = {}) {
     // 0.31.77: also when a flag first notified below the hold floor now meets it (the old copy is not holdable): the grace runs from when the flag first
     // meets the floor, not from the earlier showing. An answered flag (ackedAt) stays answered.
     const renotify = !open || holdable(fresh).some((f) => { const o = oldByName.get(f.name); const lo = o && levelOf(o); const l = levelOf(f); return !o || (lo > 0 && l > lo * WORSEN_FACTOR) || (!old.ackedAt && !holdable([o]).length); });
-    const merged = open ? [...old.flags.filter((o) => !fresh.some((f) => f.name === o.name)), ...fresh] : fresh;
+    // 0.36.19: each flag keeps the release, check and window it was measured on. A later check of another release adds its own flags beside an open one;
+    // it never relabels the open ones (a number measured on one release was shown under the next).
+    const stamp = (f, v, c, w) => ({ ...f, version: f.version ?? v ?? null, check: f.check ?? c ?? null, ...((f.window ?? w) ? { window: f.window ?? w } : {}) });
+    const freshS = fresh.map((f) => stamp(f, version, check, window));
+    const merged = open ? [...old.flags.filter((o) => !freshS.some((f) => f.name === o.name)).map((o) => stamp(o, old.version, old.check, old.window)), ...freshS] : freshS;
+    // The top-level release, T, check and window all come from ONE check: the open flag's own when there is one, else this check's. (A mix of the two named a window the release was not measured on.)
+    const top = open ? { version: old.version ?? null, T: old.T ?? null, check: old.check ?? null, window: old.window } : { version: version ?? null, T: T ?? null, check: check ?? null, window };
     const next = {
       v: 2,
-      version: version ?? old?.version ?? null,
-      T: T ?? old?.T ?? null,
+      version: top.version,
+      T: top.T,
       chain: chain ?? old?.chain ?? null,
-      check: check ?? old?.check ?? null,
+      check: top.check,
+      ...(top.window ? { window: top.window } : {}),
       flags: merged,
       openedAt: open ? old.openedAt : iso(at),
       // notifiedAt stays null until a session actually shows the flag (noteShown): the hold countdown starts at that first showing, not at the tick.

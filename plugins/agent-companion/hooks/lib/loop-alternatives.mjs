@@ -40,14 +40,33 @@ const ALTERNATIVE = {
   generic: () => 'Run what you wait on with run_in_background and a timeout and act on its notice. For something you did not start, end the turn and let its owner wake you, or ask the owner with SendMessage to report when it is done.',
 };
 
-/** The deny text for a wait loop of this kind. tool: 'Monitor' for the Monitor tool, otherwise a shell call. */
-export function loopDenyReason(kind, pluginRoot, { tool = 'Bash' } = {}) {
+// What a worker is told instead (0.36.19). A foreground call ends at the tool's own timeout: 2 minutes unless the call sets its
+// `timeout` parameter (milliseconds), 10 minutes (600000) at most. So a worker waits in the foreground only up to that, with the
+// parameter set; a longer wait is ONE run_in_background command with a bound, whose completion notice arrives by itself (no polling,
+// no reading of a task output file). The first 0.36.19 text named the foreground form and never said to set the call's timeout, so
+// a wait over 2 minutes was cut. Every form here is one a worker can run: its own tool calls, and SendMessage to a session that owns
+// what it waits on.
+export const WORKER_CALL_LIMIT_S = 600;
+const WORKER_CALL = `A foreground call ends at the tool's timeout: 2 minutes unless the call sets its \`timeout\` parameter (milliseconds), at most ${WORKER_CALL_LIMIT_S * 1000} (${WORKER_CALL_LIMIT_S / 60} minutes).`;
+const WORKER_LONGER = ` For a wait that can take longer than ${WORKER_CALL_LIMIT_S / 60} minutes, run it as ONE command with run_in_background and a bound and act on its completion notice, which arrives by itself: no polling, never read a task output file. Or return to your lead naming what is still running and how to check it.`;
+const WORKER_ALTERNATIVE = {
+  output: () => `Run the command that writes it in the foreground with a bound (\`timeout <s> <cmd>\`) and set the call's \`timeout\` parameter just above <s>; read what it prints. ${WORKER_CALL}` + WORKER_LONGER,
+  ci: (r) => `Run node "${r}/scripts/pr-wait.mjs" <pr|branch|sha> --timeout 9m in the foreground with the call's \`timeout\` parameter set to ${WORKER_CALL_LIMIT_S * 1000}; exit 2 means the 9 minutes ran out, not that CI failed. ${WORKER_CALL}` + WORKER_LONGER,
+  process: () => `Run ONE foreground \`Wait-Process -Id <pid> -Timeout <s>\` (PowerShell) or \`timeout <s> tail --pid=<pid> -f /dev/null\` (Linux), with no loop around it and the call's \`timeout\` parameter just above <s>. ${WORKER_CALL}` + WORKER_LONGER,
+  file: () => `Run ONE foreground command that blocks on the file event, with no loop around it and the call's \`timeout\` parameter just above the wait: PowerShell \`[IO.FileSystemWatcher]::new(<dir>, <name>).WaitForChanged([IO.WatcherChangeTypes]::All, <timeoutMs>)\`. ${WORKER_CALL} If another session owns the file, ask it with SendMessage to report when it is done.` + WORKER_LONGER,
+  agent: ALTERNATIVE.agent,
+  generic: () => `Run what you wait on in the foreground with a bound and the call's \`timeout\` parameter just above it. ${WORKER_CALL} For something you did not start, ask its owner with SendMessage to report when it is done.` + WORKER_LONGER,
+};
+
+/** The deny text for a wait loop of this kind. tool: 'Monitor' for the Monitor tool, otherwise a shell call. worker: the caller is a subagent. */
+export function loopDenyReason(kind, pluginRoot, { tool = 'Bash', worker = false } = {}) {
   const k = LOOP_KINDS.includes(kind) ? kind : 'generic';
   const what = WAITING_ON[k];
   const head = tool === 'Monitor'
     ? `[agent-companion] Refused: Monitor with a loop that re-checks ${what} is a watcher; it starts a process every pass and loads the whole PC.`
     : `[agent-companion] Refused: a shell loop that re-checks ${what} starts a process every pass, outside the resource queue, and loads the whole PC.`;
-  return `${head} Wait once, with a timeout, never in a loop. ${ALTERNATIVE[k](root(pluginRoot))}`;
+  const table = worker ? WORKER_ALTERNATIVE : ALTERNATIVE;
+  return `${head} Wait once, with a timeout, never in a loop. ${table[k](root(pluginRoot))}`;
 }
 
 /**

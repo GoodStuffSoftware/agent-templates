@@ -34,7 +34,7 @@ before(async () => {
     if (process.env.AGENT_COMPANION_TEST_GRAMMARS) {
       try { symlinkSync(process.env.AGENT_COMPANION_TEST_GRAMMARS, grammars, 'junction'); } catch { cpSync(process.env.AGENT_COMPANION_TEST_GRAMMARS, grammars, { recursive: true }); }
     } else {
-      const r = await ensureAll(undefined, { dir: grammars, timeoutMs: 120_000 });
+      const r = await ensureAll(undefined, { dir: grammars, timeoutMs: 120_000, fetchImpl: globalThis.fetch });
       if (!r.runtime.ok || !Object.values(r.grammars).every((g) => g.ok)) skipWhy = 'grammars could not be installed (offline?)';
     }
   } catch { skipWhy = 'grammars could not be installed (offline?)'; }
@@ -416,6 +416,17 @@ T('landed queue: concurrent busy --landed sweeps each keep their entry', async (
   } finally { rmSync(lockFile(), { force: true }); rmSync(landedQueue(), { force: true }); }
 });
 
+T('search --kind transcript with transcript_store off: one line, nothing searched; the query row says off', () => {
+  const off = cli(['search', 'quokkaflux', '--kind', 'transcript', '--scope', 'all'], { env: { CLAUDE_PLUGIN_OPTION_TRANSCRIPT_STORE: 'false' } });
+  assert.equal(off.status, 0, off.stderr);
+  const lines = off.stdout.trim().split('\n');
+  assert.equal(lines.length, 1, off.stdout);
+  assert.match(lines[0], /transcript store is off.*not searched/);
+  assert.ok(logRows().some((r) => r.action === 'query' && r.kind === 'transcript' && r.outcome === 'off'));
+  const j = JSON.parse(cli(['search', 'x', '--kind', 'transcript', '--json'], { env: { CLAUDE_PLUGIN_OPTION_TRANSCRIPT_STORE: 'false' } }).stdout);
+  assert.equal(j.transcriptStore, 'off');
+});
+
 T('ingest: --session and --backfill ingest transcripts from the claude dir, re-runs see them unchanged, search finds them, purge removes them', async () => {
   const home = join(tmp, 'claude-home');
   const dir = join(home, 'projects', 'proj-a');
@@ -424,7 +435,7 @@ T('ingest: --session and --backfill ingest transcripts from the claude dir, re-r
   const f1 = join(dir, 'sess-ing-1.jsonl');
   writeFileSync(f1, line('user', 'u1', '2026-01-01T10:00:00.000Z', 'user', 'Please investigate the quokkaflux regression')
     + line('assistant', 'a1', '2026-01-01T10:00:05.000Z', 'assistant', [{ type: 'text', text: 'The quokkaflux module needs a retry.' }]));
-  const env2 = { CLAUDE_CONFIG_DIR: home };
+  const env2 = { CLAUDE_CONFIG_DIR: home, CLAUDE_PLUGIN_OPTION_TRANSCRIPT_STORE: 'true' };
   assert.equal(cli(['ingest'], { env: env2 }).status, 1, 'no flag: usage, exit 1');
   const i1 = cli(['ingest', '--session', 'sess-ing-1'], { env: env2 });
   assert.match(i1.stdout, /ingest: 1 file\(s\), 2 entr\(ies\), 0 unchanged, 0 error\(s\)/, i1.stdout + i1.stderr);
@@ -480,7 +491,7 @@ async function v1Store(name) {
   const e = { AGENT_COMPANION_STATE_DIR: st };
   const run = (args) => cli(args, { cwd: dir, env: e });
   const dbPath = join(st, 'state', 'code-index', 'code.db');
-  const q = async (query) => { const { DatabaseSync } = await import('node:sqlite'); const d = new DatabaseSync(dbPath, { readOnly: true }); try { return d.prepare(query).all(); } finally { d.close(); } };
+  const q = async (query) => { const { DatabaseSync } = await import('node:sqlite'); const d = new DatabaseSync(dbPath, { readOnly: true }); d.exec('PRAGMA busy_timeout = 5000'); try { return d.prepare(query).all(); } finally { d.close(); } };
   const b = run(['build', '--root', dir]);
   assert.match(b.stdout, /build: 1 view\(s\), 2 file\(s\)/, b.stdout + b.stderr);
   assert.match(run(['catchup', '--cwd', dir]).stdout, /catchup: /); // a sweep: leaves the directory snapshot
@@ -539,4 +550,16 @@ T('v1 code.db, session-start path: the first-build kick (what the hook sends whe
   assert.equal(v.head, gitAt(s.dir, ['rev-parse', 'HEAD']).stdout.trim());
   assert.ok(Number(v.synced_at) > 0);
   assert.match(s.run(['search', 'legacySymbolFn', '--kind', 'def']).stdout, /src\/old\.js/);
+});
+
+// ---- 0.36.19 review fixes ----
+T('a search that ends in an error is logged as an error, not as answered', () => {
+  const before = logRows().length;
+  const bad = cli(['search', 'fetchUserRecord', '--kind', 'nonsense']);
+  assert.match(bad.stdout, /^error: unknown kind/m);
+  const cur = cli(['search', 'fetchUserRecord', '--kind', 'def', '--cursor', 'bogus']);
+  assert.match(cur.stdout, /^error: /m);
+  const rows = logRows().slice(before).filter((r) => r.action === 'query');
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.map((r) => r.outcome), ['error', 'error']);
 });

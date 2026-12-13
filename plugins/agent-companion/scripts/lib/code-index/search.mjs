@@ -21,6 +21,7 @@ import { ftsMatchQuery, queryTokens, tokenBag, splitIdentifier } from './tokens.
 import { normPath } from './repos.mjs';
 import { stackMatches } from './stack.mjs';
 import { anchorsForPath } from './anchors.mjs';
+import { symbolsState } from './symbols-state.mjs';
 import { searchEntries, parseSinceArg, sessionPrefixError } from './transcripts.mjs';
 
 export const KINDS = ['def', 'refs', 'text', 'file', 'transcript', 'memory', 'any'];
@@ -553,6 +554,9 @@ export function search(db, query, opts = {}) {
   res.snapshot = snapshot;
   res.empty = all.length === 0;
   if (res.empty) res.fallback = `no index matches; fall back to grep -rn "${q.replace(/"/g, '\\"')}" ${opts.path || '.'}`;
+  // An empty definition or reference answer means nothing while symbols are off or still filling: say so (0.36.18 hid exactly this).
+  // With hits the note comes only while the symbols are still filling (the answer may miss definitions not yet indexed); never otherwise.
+  if (kind === 'def' || kind === 'refs' || kind === 'any') { const n = symbolsNote(db, opts, !res.empty); if (res.empty || n) res.symbolsNote = n; }
 
   // enrich the page only: lessons count (defs) and snippets (text), then drop internals
   // "also in N worktrees" counts every live view of the repo carrying the blob, in scope or not
@@ -573,6 +577,11 @@ export function search(db, query, opts = {}) {
   }
   for (const h of all) { delete h._vf; delete h._content; delete h._repoId; }
   return res;
+}
+
+/** One line on why an empty symbol answer may be wrong ('' when symbols are on and complete, or when the state cannot be read). Never throws. */
+function symbolsNote(db, opts = {}, fillingOnly = false) {
+  try { const s = symbolsState(db, { dir: opts.grammarsDir, cfg: opts.grammarsCfg }); return fillingOnly && s.state !== 'filling' ? '' : s.hint || ''; } catch { return ''; }
 }
 
 // ---------- output ----------
@@ -620,12 +629,15 @@ export function formatSearch(result, opts = {}) {
   if (!result.ok) return { text: `error: ${result.error}\nhas_more: no`, shown: 0, has_more: false, cursor: null };
   const head = [result.header];
   if (result.note) head.push(`note: ${result.note}`);
+  if (result.symbolsNote) head.push(result.symbolsNote);
+  if (result.snapshotChanged) head.push('note: index changed since this cursor was issued; results may repeat or skip');
   if (result.transcriptsUnavailable) head.push(result.transcriptsNeedUpgrade ? 'note: transcript store needs upgrading (the next ingest does it)' : 'note: transcript store not built');
   const lines = [];
   let hits = result.hits;
   if (result.ambiguous && result.offset === 0) {
     const a = result.ambiguous;
-    lines.push(`ambiguous: ${a.count} definitions of ${a.name}`);
+    const cut = a.count > a.candidates.length;
+    lines.push(`ambiguous: ${a.count} definitions of ${a.name}${cut ? ` (${a.candidates.length} shown)` : ''}`);
     for (const c of a.candidates) {
       lines.push(`  ${result.multiRepo ? c.repo + ':' : ''}${c.path}:${c.line} ${c.kind}${c.sig ? ' sig: ' + c.sig : ''}`);
     }
@@ -648,7 +660,11 @@ export function formatSearch(result, opts = {}) {
     shown++;
   }
   const ambiguousOnly = result.ambiguous && result.offset === 0;
-  const t = ambiguousOnly ? { more: result.has_more, cursor: result.cursor, line: result.has_more ? `has_more: yes cursor=${result.cursor}` : 'has_more: no' } : tailFor(shown);
+  // The candidate list is cut at MAX_AMBIGUOUS: the rest of the page (and the hits after it) are one cursor away, at the first candidate not listed.
+  const ambShown = ambiguousOnly ? result.ambiguous.candidates.length : 0;
+  const ambMore = ambiguousOnly && (result.has_more || result.ambiguous.count > ambShown || (result.total ?? 0) > ambShown);
+  const ambCursor = ambMore ? makeCursor(result.queryHash, result.offset + ambShown, result.snapshot) : null;
+  const t = ambiguousOnly ? { more: ambMore, cursor: ambCursor, line: ambMore ? `has_more: yes cursor=${ambCursor}` : 'has_more: no' } : tailFor(shown);
   const text = [...head, ...lines, ...body, t.line].join('\n');
   return { text, shown: ambiguousOnly ? 0 : shown, has_more: t.more, cursor: t.cursor };
 }
@@ -681,7 +697,15 @@ export function outline(db, file, opts = {}) {
   const picked = want
     ? symbols.filter((s) => s.name === want || s.qual === want || s.qual.endsWith('.' + want))
     : symbols;
-  return { ok: true, repo: view.repo_key, branch: view.branch || null, view: view.path, path: rel, symbols: picked, header: `index: ${view.repo_key}@${view.branch || 'detached'} ${freshness(view, opts)}` };
+  const out = { ok: true, repo: view.repo_key, branch: view.branch || null, view: view.path, path: rel, symbols: picked, header: `index: ${view.repo_key}@${view.branch || 'detached'} ${freshness(view, opts)}` };
+  // No symbols for a file the parser should cover: say whether symbols are off or still filling, so an empty outline is not read as "nothing in it".
+  if (!rows.length) {
+    try {
+      const c = db.prepare('SELECT lang, parse FROM content WHERE content_id = ?').get(vf.content_id);
+      if (c && c.lang && c.parse !== 'ok') out.symbolsNote = symbolsNote(db, opts);
+    } catch { /* no note */ }
+  }
+  return out;
 }
 
 export function formatOutline(o) {
@@ -689,5 +713,6 @@ export function formatOutline(o) {
   const lines = [o.header, `${o.path}`];
   for (const s of o.symbols) lines.push(`${'  '.repeat(s.depth)}${s.kind} ${s.name} ${s.start}-${s.end}${s.sig ? ' sig: ' + s.sig : ''}`);
   if (!o.symbols.length) lines.push('no symbols');
+  if (o.symbolsNote) lines.push(o.symbolsNote);
   return lines.join('\n');
 }

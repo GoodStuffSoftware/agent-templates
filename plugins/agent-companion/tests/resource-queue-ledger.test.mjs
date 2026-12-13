@@ -883,7 +883,7 @@ test('backfill: a small box ticket goes first when the blocked head still fits a
     const c = await w.acq({ box: 3, label: 'C' }); // 10 - 2 - 3 = 5 >= 4: cannot delay B
     assert.equal(c.units, 3, 'C backfilled');
     c.release();
-    const pD = w.acq({ box: 5, label: 'D' }); // 10 - 2 - 5 = 3 < 4: would delay B
+    const pD = w.acq({ box: 7, label: 'D' }); // lane room: 10 - 0 (A gives back 2) - 7 = 3 < 4: would delay B
     await settle();
     assert.equal(w.tickets().length, 2, 'D waits behind B');
     a.release();
@@ -892,7 +892,7 @@ test('backfill: a small box ticket goes first when the blocked head still fits a
   } finally { w.done(); }
 });
 
-test('backfill: an exclusive lane stays strict FIFO, and a head passed over the bound blocks backfill', async () => {
+test('backfill: an exclusive lane stays strict FIFO, and a lane-blocked head at the pass bound does not stop box-only backfill (0.36.19 lane room)', async () => {
   const w = makeWorld({ budget: 10 });
   try {
     const order = [];
@@ -912,7 +912,7 @@ test('backfill: an exclusive lane stays strict FIFO, and a head passed over the 
     w.t += 1;
     const pS = w.acq({ box: 1, label: 'S' });
     await settle();
-    assert.equal(w.tickets().length, 2, 'S is not backfilled past a head at the bound');
+    assert.equal(w.tickets().length, 1, 'S goes ahead of a head that waits for a full slot, whatever its pass count (lane room)');
     a2.release();
     (await pH).release(); (await pS).release();
   } finally { w.done(); }

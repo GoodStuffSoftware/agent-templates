@@ -645,3 +645,176 @@ function checkAnchorsLocked(db, { repoKey: onlyKey, paths, now = Date.now() } = 
   });
   return tally;
 }
+
+// ---- refill: symbols for files stored without them ----------------------------------------------------------------
+// A file stored as identifiers only (parse 'idents-only' or 'error', with a language in the grammar table) gets its symbols once the
+// runtime and that language's grammar are installed. The work is per CONTENT row (one git blob), not per view: a blob shared by 1,000
+// worktrees is parsed once. The file text is read from any live view that still holds that exact file (same mtime and size as indexed).
+// A row is stamped content.parser = 'tried:<grammar pkg>@<version>' ONLY for a reason that lies in the file itself (too large, a parse error in it),
+// and then left alone until that grammar's pinned version changes. Anything else leaves the row waiting: a parser that does not load, a failed runtime,
+// a file that changed or is gone since it was indexed, and a time limit passed (a loaded machine hits it too: only the REFILL_TIMEOUT_SLICES-th
+// separate slice that hits it again marks the file; the count is kept in the row as 'timeout:<n>:<grammar pkg>@<version>').
+
+
+// 25 rows: one write of 200 held the store lock up to 7 s on a real store (about 10 ms of FTS and symbol writes per file), longer than a grep waits for it.
+export const REFILL_BATCH = 25;
+// 25 files are not always a short write: a file may carry up to 4000 symbols and 20000 references. A batch is closed by the work in it too (symbols plus
+// references), so a batch of big files does not hold the store lock longer than other writers wait (3 s). A single large file may go alone.
+export const REFILL_WORK_CAP = 3000;
+// A file that runs into the time limit is marked only at this many separate slices (a loaded machine hits the limit too).
+export const REFILL_TIMEOUT_SLICES = 3;
+const TRIED = 'tried:';
+const TIMEOUT = 'timeout:';
+
+/** Marker stamped on a row that could not be parsed with the pinned grammar of `lang`. */
+export function triedMarker(lang) {
+  const cfg = pins();
+  if (cfg) for (const g of Object.values(cfg.grammars)) if (g.languages[lang]) return `${TRIED}${g.package}@${g.version}`;
+  return `${TRIED}${lang}`;
+}
+
+const pinTag = (lang) => triedMarker(lang).slice(TRIED.length);
+/** Marker of a row whose file ran into the time limit in `n` separate slices (not yet marked tried). Ends with the grammar's pinned version, like the tried marker. */
+export function timeoutMarker(lang, n) { return `${TIMEOUT}${n}:${pinTag(lang)}`; }
+function strikesOf(row) {
+  const p = row.parser;
+  if (typeof p !== 'string' || !p.startsWith(TIMEOUT) || !p.endsWith(`:${pinTag(row.lang)}`)) return 0;
+  const n = Number(p.slice(TIMEOUT.length).split(':')[0]);
+  return Number.isInteger(n) && n > 0 ? n : 0;
+}
+
+/**
+ * Why a parse gave no symbols, so a caller can tell a fault of the FILE from a fault of the machine. res is what the parser returned.
+ *   null           the parse is fine
+ *   'file'         the file itself (too large, a parse error in it): the same file fails the same way next time
+ *   'timeout'      the time limit passed: a busy machine does that too, so it says little about the file
+ *   'environment'  the runtime or the grammar is missing or does not load (parse.mjs reasons runtime-*, grammar-*): every file of the language fails
+ * A parser that gives no reason (a test parser, an older one) counts as 'file': that is what the stamp always meant.
+ */
+export function failureCause(res) {
+  if (res && typeof res === 'object' && res.parse === 'ok') return null;
+  const reason = String((res && res.reason) || '');
+  if (reason === 'timeout') return 'timeout';
+  if (/^(runtime-|grammar-|unsupported-language)/.test(reason)) return 'environment';
+  return 'file';
+}
+
+const WITHOUT = "parse IN ('idents-only','error') AND lang IS NOT NULL";
+
+/**
+ * How much symbol work is left. languages: the languages the parser can use now (grammar and runtime installed).
+ * Returns { pending: n, waiting: n, tried: n, byLanguage: {lang: n}, waitingLanguages: [lang] }:
+ * pending = rows a refill can take now, waiting = rows of languages whose grammar is not installed, tried = rows given up on.
+ */
+export function refillCounts(db, languages = []) {
+  const ready = new Set(languages);
+  const out = { pending: 0, waiting: 0, tried: 0, byLanguage: {}, waitingLanguages: [] };
+  const langs = db.prepare(`SELECT lang, COUNT(*) AS n FROM content WHERE ${WITHOUT} GROUP BY lang`).all();
+  const tried = db.prepare(`SELECT COUNT(*) AS n FROM content WHERE ${WITHOUT} AND lang = ? AND parser = ?`);
+  for (const { lang, n } of langs) {
+    if (!ready.has(lang)) { out.waiting += Number(n); out.waitingLanguages.push(lang); continue; }
+    const t = Number(tried.get(lang, triedMarker(lang)).n);
+    out.tried += t;
+    if (Number(n) - t > 0) { out.pending += Number(n) - t; out.byLanguage[lang] = Number(n) - t; }
+  }
+  return out;
+}
+
+/**
+ * First half of a batch, no store lock needed: pick up to `limit` rows, read each file and parse it (the slow part, WASM). Returns
+ * { picked, jobs, blocked, cursors }; hand the jobs to refillWrite. A content row is keyed by its blob id, so the text read here cannot go stale.
+ * opts: { parser, languages, limit, workCap, cursors }.
+ * cursors (a Map, language -> last content id visited) is kept by the caller across the batches of one slice: a row that was visited and left waiting
+ * (its file changed or is gone, its time limit passed, its language blocked) is not met again in the same slice, so a slice always ends.
+ * Each job has a kind: 'ok' (write the symbols), 'tried' (the file itself cannot be parsed: stamp it), 'timeout' (count one more slice), and 'none' or
+ * 'blocked' (nothing is written, the row stays waiting). blocked = { language: reason } for a language whose parser does not load: its remaining rows
+ * of this batch are not parsed, and the caller drops the language for the rest of the slice.
+ * The batch stops early when the work in it (symbols plus references) would pass workCap; the first file of a batch is always taken.
+ */
+export async function refillPrepare(db, opts = {}) {
+  const { parser, languages = [], limit = REFILL_BATCH, workCap = REFILL_WORK_CAP, cursors = new Map() } = opts;
+  const out = { picked: 0, jobs: [], blocked: {}, cursors };
+  if (!parser || !languages.length) return out;
+  const rows = [];
+  for (const lang of languages) {
+    if (rows.length >= limit) break;
+    rows.push(...db.prepare(`SELECT content_id, oid, lang, size, parser FROM content WHERE ${WITHOUT} AND lang = ? AND COALESCE(parser, '') <> ? AND content_id > ? ORDER BY content_id LIMIT ?`)
+      .all(lang, triedMarker(lang), cursors.get(lang) ?? 0, limit - rows.length));
+  }
+  const places = db.prepare(`SELECT v.path AS root, vf.path, vf.mtime_ms, vf.size FROM view_file vf JOIN view v ON v.view_id = vf.view_id
+    WHERE vf.content_id = ? AND v.state = 'live' ORDER BY (v.kind = 'main') DESC, v.view_id LIMIT 6`);
+  let work = 0;
+  for (const c of rows) {
+    let job;
+    if (out.blocked[c.lang]) job = { c, kind: 'blocked' };
+    else {
+      let text = null;
+      let path = '';
+      for (const p of places.all(c.content_id)) {
+        try {
+          const st = lstatSync(`${p.root}/${p.path}`);
+          if (!st.isFile() || Math.floor(st.mtimeMs) !== p.mtime_ms || st.size !== p.size) continue;
+          text = readFileSync(`${p.root}/${p.path}`, 'utf8');
+          path = p.path;
+          break;
+        } catch { /* try the next view */ }
+      }
+      // No live view holds this exact file any more (changed since it was indexed, moved on, deleted, drive away): the row WAITS. Nothing is
+      // stamped, because nothing is wrong with the file. A view refresh that meets the file again gives the row a place, and this slice moves on.
+      if (text === null) job = { c, kind: 'none' };
+      else {
+        let res = null;
+        let threw = null;
+        try { res = await parser.parse({ path, text, lang: c.lang }); } catch (e) { threw = String((e && e.message) || e).slice(0, 140); }
+        const parsed = normalizeParse(res, { lang: c.lang, parserName: parser.name || null });
+        const cause = threw ? 'environment' : parsed.parse === 'ok' ? null : failureCause(res);
+        if (threw) out.blocked[c.lang] = `the parser failed: ${threw}`;
+        else if (cause === 'environment') out.blocked[c.lang] = String(res.reason || 'the parser did not load').slice(0, 160);
+        job = { c, text, parsed, kind: cause === null ? 'ok' : cause === 'environment' ? 'blocked' : cause === 'timeout' ? 'timeout' : 'tried' };
+        if (job.kind === 'timeout') job.strikes = strikesOf(c) + 1;
+        const w = job.kind === 'ok' ? parsed.symbols.length + parsed.xrefs.length : 0;
+        if (work > 0 && work + w > workCap) break; // would make the write too long: this file opens the next batch (not visited here)
+        work += w;
+      }
+    }
+    out.picked++;
+    out.jobs.push(job);
+    cursors.set(c.lang, c.content_id);
+    if (work >= workCap) break;
+  }
+  return out;
+}
+
+/** True when a prepared batch has anything to write (so the store lock is worth taking): 'none' and 'blocked' rows only wait. */
+export function refillNeedsWrite(jobs) { return jobs.some((j) => j.kind === 'ok' || j.kind === 'tried' || j.kind === 'timeout'); }
+
+/**
+ * Second half: write the prepared results in ONE transaction. The caller holds the store lock for this call only; it is short
+ * (inserts, no parsing). Returns { filled, failed, retry, symbols }: failed = rows stamped tried (the file itself), retry = rows that hit the time limit
+ * and wait for another slice.
+ */
+export function refillWrite(db, jobs, { now = Date.now() } = {}) {
+  const out = { filled: 0, failed: 0, retry: 0, symbols: 0 };
+  transaction(db, () => {
+    const mark = db.prepare('UPDATE content SET parser = ? WHERE content_id = ?');
+    for (const j of jobs) {
+      if (j.kind === 'ok') {
+        writeContent(db, { oid: j.c.oid, size: j.c.size, text: j.text, parsed: j.parsed, retry: true, now });
+        out.filled++;
+        out.symbols += j.parsed.symbols.length;
+      } else if (j.kind === 'tried' || (j.kind === 'timeout' && j.strikes >= REFILL_TIMEOUT_SLICES)) {
+        mark.run(triedMarker(j.c.lang), j.c.content_id); out.failed++;
+      } else if (j.kind === 'timeout') {
+        mark.run(timeoutMarker(j.c.lang, j.strikes), j.c.content_id); out.retry++;
+      }
+    }
+  });
+  return out;
+}
+
+/** Both halves in a row (tests, simple callers). The caller holds the store lock for the whole call. Returns { picked, filled, failed, retry, symbols }. */
+export async function refillBatch(db, opts = {}) {
+  const p = await refillPrepare(db, opts);
+  const w = refillNeedsWrite(p.jobs) ? refillWrite(db, p.jobs, { now: opts.now }) : { filled: 0, failed: 0, retry: 0, symbols: 0 };
+  return { picked: p.picked, ...w };
+}

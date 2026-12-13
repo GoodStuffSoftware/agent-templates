@@ -5,7 +5,7 @@
 // reported as shares of total usage in the window (never bare units). Operator rule 2026-12-07 / ADR 0010.
 
 import { createReadStream, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join, sep } from 'node:path';
+import { join, sep, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { REGISTRY, BENEFIT_SOURCE_KEYS, featureOfHook, featureOfGuard, retiredFeatureOfHook } from './feature-registry.mjs';
@@ -14,6 +14,7 @@ import { CPT, W_RATE, R_RATE, RESIDENCY, MULT, family, median, keptOutUnits, tok
 import { newExtraState, scanExtra, extraWantsLine, mergeExtra, savingEventsExtra as savingEventsExtraA } from './feature-ledger-estimators.mjs';
 import { savingEventsExtra as savingEventsExtraB, BENEFIT_FILTERS, apiBudgetDollars, projectTierGuardrail } from './feature-ledger-estimators-telemetry.mjs';
 import { hashId } from './code-index/repos.mjs';
+import { codeIndexUse } from './feature-ledger-ci-use.mjs';
 import { outcomeCounters, finalizeOutcomes, OUTCOME_COUNTERS } from './feature-ledger-outcomes.mjs';
 
 export const LEDGER_VERSION = 2; // 2: apiBudget / projectTierGuardrail top-level, more cost markers (an older ledger never chains into this one's history)
@@ -335,7 +336,10 @@ async function scanOne(f, root) {
 
 const cacheFile = (dir, f) => join(dir, `${createHash('sha1').update(f).digest('hex')}.json`);
 
-export async function scanOneCached(f, root, st, { cacheDir, scanVersion = SCAN_VERSION, stats }) {
+// The worker's own id (its file name), attached after load: the cached record stays as it is and no rescan is needed.
+const withAgent = (rec, f) => { if (rec && rec.sub && rec.agent == null) rec.agent = basename(f, '.jsonl'); return rec; };
+export async function scanOneCached(f, root, st, o) { return withAgent(await scanOneCachedRaw(f, root, st, o), f); }
+async function scanOneCachedRaw(f, root, st, { cacheDir, scanVersion = SCAN_VERSION, stats }) {
   if (!cacheDir) return scanOne(f, root);
   const cf = cacheFile(cacheDir, f);
   try {
@@ -356,7 +360,7 @@ function mergeFile(rec, since, until, ctx) {
   let fileU = 0;
   for (const [ts, u] of mine) { fileU += u; if (ts < sess.start) sess.start = ts; if (rec.sub) { sess.subUnits += u; sess.subCalls++; } else { sess.mainUnits += u; sess.mainCalls++; } }
   if (rec.sub) { sess.subFiles++; ctx.subFileUnits.push(fileU); }
-  if (rec.extra) ctx.extraStates.push(rec.extra);
+  if (rec.extra) ctx.extraStates.push(rec.agent ? { ...rec.extra, agent: rec.agent } : rec.extra);
   // outcome counters: the events whose line timestamp is inside the window; a session sums its files
   for (const k of OUTCOME_COUNTERS) if (!sess.outcomes[k]) sess.outcomes[k] = { count: 0, units: 0 };
   for (const [ts, k, dc, du] of rec.outcomeEv || []) { if (!inWin(ts)) continue; const o = sess.outcomes[k] || (sess.outcomes[k] = { count: 0, units: 0 }); o.count += dc || 0; o.units += du || 0; }
@@ -620,6 +624,19 @@ const CI_STOP = new Set(['code', 'index', 'mjs', 'node', 'search', 'find', 'grep
 const SEARCH_CMD = /(^|[\s;|&(])(grep|egrep|fgrep|rg|find|select-string|ag|ack)(\s|$)|\bgit\s+grep\b|\bls\s+-\w*R|\b(gci|get-childitem|dir)\b[^|]*-recurse/i;
 const CI_EDIT = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const ciTerms = (s) => { const out = []; for (const m of String(s || '').toLowerCase().matchAll(/[a-z_]\w{2,}/g)) { if (!CI_STOP.has(m[0]) && !out.includes(m[0])) out.push(m[0]); if (out.length >= 8) break; } return out; };
+// The words of a code-index call: what follows `code-index.mjs search`, flags and their values left out (never the script's own path).
+const CI_VALUE_FLAGS = /^--(kind|scope|limit|cursor|lang|path|budget|session|since|cwd|root)$/;
+function ciIndexQuery(cmd) {
+  const m = /code-index\.mjs["']?\s*([\s\S]*)$/.exec(cmd);
+  let rest = (m ? m[1] : '').replace(/^search\b/, '');
+  const toks = rest.match(/"[^"]*"|'[^']*'|\S+/g) || []; const keep = [];
+  for (let i = 0; i < toks.length; i++) {
+    if (CI_VALUE_FLAGS.test(toks[i])) { i++; continue; }
+    if (/^--/.test(toks[i])) continue;
+    keep.push(toks[i]);
+  }
+  return keep.join(' ');
+}
 const ciHash = (p) => { try { return typeof p === 'string' && p ? hashId(p) : null; } catch { return null; } };
 const ciLen = (c) => (typeof c === 'string' ? c.length : Array.isArray(c) ? c.reduce((n, x) => n + (typeof x === 'string' ? x.length : String(x?.text || '').length), 0) : 0);
 
@@ -647,7 +664,7 @@ export function ciCapture(rec, st) {
     else if (CI_EDIT.has(p.name)) { e.k = 'e'; e.f = ciHash(inp.file_path || inp.notebook_path); }
     else if (p.name === 'Bash' || p.name === 'PowerShell') {
       const cmd = String(inp.command || '');
-      if (/code-index\.mjs/.test(cmd)) { e.k = 'i'; e.w = ciTerms(cmd); } else if (SEARCH_CMD.test(cmd)) { e.k = 'g'; e.w = ciTerms(cmd); } else e.k = 'b';
+      if (/code-index\.mjs/.test(cmd)) { e.k = 'i'; e.w = ciTerms(ciIndexQuery(cmd)); } else if (SEARCH_CMD.test(cmd)) { e.k = 'g'; e.w = ciTerms(cmd); } else e.k = 'b';
     }
     st.ciIdx[p.id] = st.ci.length; st.ci.push(e);
   }
@@ -661,7 +678,7 @@ export function mergeCalls(states, { since = -Infinity, until = Infinity } = {})
       const key = `${s.sid}|${e.t}|${e.k}|${e.f || ''}|${e.c}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      const { i, ...rest } = e; void i;
+      const { i, ...rest } = e; void i; if (s.agent) rest.a = s.agent;
       (out[s.sid] ||= []).push(rest);
     }
   }
@@ -710,7 +727,7 @@ export function codeIndexGuards({ scan, rows }) {
   const act = (a) => (rows || []).filter((r) => r.action === a);
   let fb = 0; let fbOpp = 0;
   for (const r of act('query')) {
-    if (!(r.empty || r.ambiguous)) continue;
+    if (r.outcome === 'off' || r.outcome === 'error' || !(r.empty || r.ambiguous)) continue;
     fbOpp++;
     const cs = calls[sess(r)] || []; const i = ciNearest(cs, r._t, ['i', 'g']);
     if (i < 0) continue;
@@ -765,6 +782,7 @@ export function codeIndexReader({ scan, telemetry, minTreated = HOLDOUT_MIN }) {
     treated_n: nT, control_n: nC, needed: minTreated, discovery_tokens: main, by_bucket,
     secondary: { discovery_calls: cmp((s) => s.calls, 23), calls_before_first_edit: cmp((s) => s.before, 24) },
     guards: codeIndexGuards({ scan, rows }),
+    use: codeIndexUse({ calls, rows }),
   };
 }
 

@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { sqliteAvailable } from '../scripts/lib/code-index/db.mjs';
 import { ensureAll } from '../scripts/lib/code-index/grammars.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
+import { codeIndexUse } from '../scripts/lib/feature-ledger-ci-use.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGIN = join(HERE, '..');
@@ -67,7 +68,7 @@ before(async () => {
     if (process.env.AGENT_COMPANION_TEST_GRAMMARS) {
       try { symlinkSync(process.env.AGENT_COMPANION_TEST_GRAMMARS, grammars, 'junction'); } catch { cpSync(process.env.AGENT_COMPANION_TEST_GRAMMARS, grammars, { recursive: true }); }
     } else {
-      const r = await ensureAll(undefined, { dir: grammars, timeoutMs: 120_000 });
+      const r = await ensureAll(undefined, { dir: grammars, timeoutMs: 120_000, fetchImpl: globalThis.fetch });
       if (!r.runtime.ok || !Object.values(r.grammars).every((g) => g.ok)) skipWhy = 'grammars could not be installed (offline?)';
     }
   } catch { skipWhy = 'grammars could not be installed (offline?)'; }
@@ -117,6 +118,32 @@ T('end to end: the rewritten grep prints what the real grep prints (any order) a
   assert.ok(fresh.some((r) => r.action === 'query' && r.source === 'rewrite'), JSON.stringify(fresh));
   assert.ok(!fresh.some((r) => r.action === 'fallback-exec'), 'no fallback exec');
   assert.ok(!fresh.some((r) => r.action === 'rewrite' && String(r.outcome).startsWith('pass:')));
+});
+
+T('end to end: the ledger joins the hook row and the CLI row of a rewritten grep by the command key (a hit, then a fallback)', async () => {
+  const sid = 'wire-join';
+  const env = { ...cliEnv, CLAUDE_CODE_SESSION_ID: sid };
+  const before = rows().length;
+  const hit = 'grep -rnw fetchUserRecord src README.md';
+  const fall = 'grep -rnw fetchUserRecord src nosuchfile.js'; // the CLI hands a missing operand to the real grep
+  for (const orig of [hit, fall]) {
+    const rw = await hook.bash.codeIndexRewrite(payload({ session_id: sid }), orig);
+    assert.ok(rw, 'rewritten: ' + orig);
+    spawnSync(bashExe(), ['-c', rw.command], { cwd: repo, env, encoding: 'utf8', windowsHide: true });
+  }
+  const fresh = rows().slice(before).filter((r) => r.session === sid);
+  const hooks = fresh.filter((r) => r.action === 'rewrite' && r.outcome === 'rewritten');
+  assert.equal(hooks.length, 2, JSON.stringify(fresh));
+  assert.notEqual(hooks[0].cmd, hooks[1].cmd);
+  const q = fresh.find((r) => r.action === 'query' && r.source === 'rewrite');
+  const f = fresh.find((r) => r.action === 'fallback-exec' && r.source === 'rewrite');
+  assert.ok(q && f, JSON.stringify(fresh));
+  assert.equal(q.cmd, hooks[0].cmd); assert.equal(q.outcome, 'answered');
+  assert.equal(f.cmd, hooks[1].cmd); assert.match(f.reason, /operand missing/);
+  const w = codeIndexUse({ rows: fresh.map((r) => ({ ...r, _t: Date.parse(r.ts) })) }).rewrites;
+  assert.deepEqual([w.rewritten, w.answered, w.fell_back, w.unjoined, w.workers], [2, 1, 1, 0, 2]);
+  assert.deepEqual(w.fallback_reasons, { 'not handled': 1 }); // the ledger groups every 'not handled: <detail>' under one code
+  assert.ok(w.chars_returned > 0);
 });
 
 // ---------------------------------------------------------------- 0.36.0 hooks fix: H1 and H3 --

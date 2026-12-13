@@ -5,21 +5,23 @@
 // heartbeat is older than 15 minutes is broken; the holder refreshes the lock's timestamp as batches finish), drops to below-normal priority, runs the job through indexer.mjs and removes the lock.
 // Large passes (kinds build and views) go through the machine resource queue when it is present (box:4, label code-index); small ones run directly.
 //
-// Job: { kind: 'view' | 'views' | 'paths' | 'build', root?, roots?, paths?, searchRoots?, excludes?, retry? }
+// Job: { kind: 'view' | 'views' | 'paths' | 'build' | 'refill', root?, roots?, paths?, searchRoots?, excludes?, retry?, budgetMs?, chain? }
+//   refill -> gives files stored without symbols their symbols (grammars.mjs installs the parser first); see runRefill
 //   view  -> reindexView(root);  views -> reindexView for each of roots (the sweep's full passes; the lock is taken and released per root);  paths -> reindexPaths(root, paths);  build -> reindexRoots(searchRoots)
 // Queued kinds are single-flight through a pending marker taken before the spawn, so waiting in the queue counts as running. views has one
 // marker; a build has one per root set, so a queued build of one repo does not turn away the first build of another.
 // Every spawn sets windowsHide: true. Fail open: any failure is logged and the process exits 0.
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, appendFileSync, statSync, openSync, writeSync, closeSync, renameSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, unlinkSync, appendFileSync, statSync, openSync, writeSync, closeSync, renameSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { constants as osConstants, setPriority } from 'node:os';
 import { stateRootPath, opt } from '../../../hooks/lib/context.mjs';
 import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable, takeLock, dropLock, lockHolder, lockPath, touchLock, adoptLock, breakStale, viewTokenizerStale, LOCK_STALE_MS } from './db.mjs';
-import { reindexView, reindexPaths, reindexRoots } from './indexer.mjs';
+import { reindexView, reindexPaths, reindexRoots, refillPrepare, refillWrite, refillNeedsWrite, refillCounts, REFILL_BATCH } from './indexer.mjs';
+import { ensureGrammarsBackoff, grammarStatus, noNet, writeParseFailures } from './grammars.mjs';
 import { removeLegacyCodeGraph } from './sweep.mjs';
 import { normPath, readHead } from './repos.mjs';
 
@@ -38,12 +40,12 @@ function log(line) {
 }
 
 /** Load the parser from parse.mjs when it exists and works; null (identifiers only) otherwise. */
-export async function loadParser() {
+export async function loadParser({ dir } = {}) {
   try {
     const mod = await import('./parse.mjs');
     if (typeof mod.parseFile !== 'function') return null;
     // L6 contract: parseFile(text, {language, path}) -> Promise<{ language, parse, parser, symbols, refs, idents }>, never throws.
-    return { name: 'parse.mjs', parse: ({ path, text, lang }) => mod.parseFile(text, { language: lang, path }) };
+    return { name: 'parse.mjs', parse: ({ path, text, lang }) => mod.parseFile(text, { language: lang, path, ...(dir ? { dir } : {}) }) };
   } catch { return null; }
 }
 
@@ -61,7 +63,7 @@ export function queueScript(env = process.env) {
 /** What to spawn for a job file: through the queue for a build or the sweep's whole-view passes when it is present, else node directly. */
 export function planWorker(jobFile, job, env = process.env) {
   const direct = [SELF, '--job', jobFile];
-  const q = job.kind === 'build' || job.kind === 'views' ? queueScript(env) : null;
+  const q = job.kind === 'build' || job.kind === 'views' || job.kind === 'refill' ? queueScript(env) : null;
   if (q) {
     return { queued: true, file: process.execPath, args: [q, 'run', '--resource', `box:${QUEUE_BOX_UNITS}`, '--label', 'code-index', '--', process.execPath, ...direct] };
   }
@@ -74,7 +76,7 @@ export function planWorker(jobFile, job, env = process.env) {
 // exclusive create BEFORE it spawns, so two callers cannot both pass. It names the spawner first and the spawned process (the queue
 // wrapper, which lives from queue entry to job end, or the worker itself) once the spawn returns. The worker removes it on exit (only
 // when the token is still its own); a marker whose pid is gone, or that is older than PENDING_MAX_MS (a recycled pid), is stale.
-export const PENDING_KINDS = ['views', 'build'];
+export const PENDING_KINDS = ['views', 'build', 'refill'];
 export const PENDING_MAX_MS = 4 * 3600 * 1000;
 // `scope` narrows a marker to one piece of work (a build's root set); views has none.
 export const pendingPath = (kind, scope = '') => join(codeIndexDir(), `pending-${kind}${scope ? `-${scope}` : ''}.json`);
@@ -139,14 +141,14 @@ export function releasePending(p) {
 /**
  * Start a worker detached and hidden and return at once. Single-flight: when the lock is held nothing starts (build, view, paths),
  * and a queued kind (views, build) also refuses while an earlier worker of that kind (for a build: of the same root set) is still queued or running ('pending').
- * A views job does not look at the lock: it takes the lock per root, so a held lock only delays it.
+ * A views or refill job does not look at the lock: it takes the lock per root or per batch, so a held lock only delays it.
  * Returns { started, reason, queued?, jobFile? }.
  */
-export function startWorker(job, { env = process.env } = {}) {
+export function startWorker(job, { env = process.env, spawn: spawnImpl = spawn } = {}) {
   let pending = null;
   try {
     if (!sqliteAvailable()) return { started: false, reason: 'no-sqlite' };
-    if (job.kind !== 'views' && lockHolder()) return { started: false, reason: 'locked' };
+    if (job.kind !== 'views' && job.kind !== 'refill' && lockHolder()) return { started: false, reason: 'locked' };
     if (PENDING_KINDS.includes(job.kind)) {
       pending = claimPending(job.kind, Date.now(), pendingScope(job));
       if (!pending) return { started: false, reason: 'pending' };
@@ -154,7 +156,9 @@ export function startWorker(job, { env = process.env } = {}) {
     const jobFile = join(jobsDir(), `${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}.json`);
     writeFileSync(jobFile, JSON.stringify(pending ? { ...job, pending } : job));
     const plan = planWorker(jobFile, job, env);
-    const child = spawn(plan.file, plan.args, { detached: true, windowsHide: true, stdio: 'ignore', env });
+    // A queued job is never started from inside another queued job (the queue ends everything a job started when it ends): what is spawned
+    // here is the driver, which lives outside any lease and runs each queued slice in turn (see drive).
+    const child = spawnImpl(plan.file, plan.queued ? [SELF, '--drive', jobFile] : plan.args, { detached: true, windowsHide: true, stdio: 'ignore', env });
     child.on('error', () => { releasePending(pending); });
     child.unref();
     if (pending) { if (child.pid) bindPending(pending, child.pid); else releasePending(pending); }
@@ -194,7 +198,7 @@ async function runViews(job, opts) {
   try {
     try { setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch { /* best effort */ }
     db = openCodeDb(opts.dbPath ? { path: opts.dbPath } : {});
-    const parser = opts.parser !== undefined ? opts.parser : await loadParser();
+    const parser = opts.parser !== undefined ? opts.parser : await loadParser({ dir: opts.grammars?.dir });
     const firstProjects = job.firstProjects || String(opt('code_index_projects', '')).split(/[,;\s]+/).filter(Boolean);
     const o = { parser, excludes: job.excludes || '', retry: !!job.retry, firstProjects, onProgress: () => touchLock(db) };
     const wait = Number(job.lockWaitMs ?? opts.lockWaitMs ?? VIEWS_LOCK_WAIT_MS);
@@ -225,19 +229,171 @@ async function runViews(job, opts) {
 }
 
 /**
+ * Fetch the tree-sitter runtime and grammars that are missing. This is the one place the build path installs them: the worker runs it, so
+ * no hook waits on a download. At most one fetch at a time across processes, and after a failure (offline, bad hash) the next try waits
+ * 10 minutes, doubling to a 6 hour cap (grammars.mjs). A caller that supplies its own parser (tests) skips it; opts.grammars passes
+ * options through to ensureGrammarsBackoff, opts.grammars === false switches it off.
+ */
+export async function grammarStep(opts = {}) {
+  if (opts.parser !== undefined || opts.grammars === false) return null;
+  try {
+    const r = await ensureGrammarsBackoff(opts.grammars || {});
+    if (r.ran) {
+      const fails = Object.entries(r.failed).map(([k, v]) => `${k}: ${String(v).slice(0, 80)}`).join('; ');
+      log(`grammars: ${r.reason}${r.installed.length ? `, installed ${r.installed.join(',')}` : ''}${fails ? `, failed (${fails}); next try ${r.nextAt ? new Date(r.nextAt).toISOString() : 'soon'}` : ''}`);
+    }
+    return r;
+  } catch { return null; }
+}
+
+/** Rows of symbol work a refill could take right now (0 when no grammar is installed). Read-only; never throws. */
+export function refillPending(opts = {}) {
+  return refillWork(opts).pending;
+}
+
+/**
+ * What a refill worker could do now: { pending: rows it can parse with the installed grammars, fetchDue: a grammar is missing, files wait for it,
+ * the download is allowed (no backoff running, not switched off) }. Read-only, no network; never throws. error: true when the store could not be read.
+ */
+export function refillWork(opts = {}) {
+  let db;
+  const none = { pending: 0, fetchDue: false, error: true }; // error: the store or the status could not be read, so this says nothing about the work
+  try {
+    const st = grammarStatus({ cfg: opts.grammars?.cfg, dir: opts.grammars?.dir });
+    db = openCodeDb({ readOnly: true, ...(opts.dbPath ? { path: opts.dbPath } : {}) });
+    const c = refillCounts(db, st.languages);
+    const allowed = !st.complete && (opts.now ?? Date.now()) >= st.state.nextAt && (opts.noNet !== undefined ? !opts.noNet : !noNet());
+    return { pending: c.pending, fetchDue: c.waiting > 0 && allowed };
+  } catch { return none; } finally { closeDb(db); }
+}
+
+/**
+ * Start the refill worker when there is work for it: rows to parse now, or files stored text-only because the parser was never installed (the
+ * worker fetches it first, once per backoff window). Single-flight (a pending marker), so every caller may ask.
+ */
+export function kickRefill(opts = {}) {
+  try {
+    const w = refillWork(opts);
+    if (!w.pending && !w.fetchDue) {
+      // Nothing left to fill: an old "unfinished" note must not make every session start run a process for nothing. A store that could not be read says nothing.
+      if (!w.error) fillState(false);
+      return { started: false, reason: 'nothing-to-fill' };
+    }
+    return startWorker({ kind: 'refill' }, opts);
+  } catch (e) { return { started: false, reason: `failed:${String(e?.message || e).slice(0, 80)}` }; }
+}
+
+export const REFILL_BUDGET_MS = 5 * 60 * 1000;   // one refill job; the next one is chained while there is progress
+export const REFILL_CHAIN_MAX = 40;              // at most this many chained jobs from one kick (about 3 hours of work)
+export const REFILL_LOCK_WAIT_MS = 60_000;
+// The store lock is held at most about a quarter of the time: one batch (its parse, its write and the pause after it) lasts at least this many times the hold.
+export const REFILL_REST_FACTOR = 4;
+/** Pause after a batch: the plain gap at least, and long enough that parse + write + pause is REFILL_REST_FACTOR times the hold (the parse, with the lock free, counts toward it). activeMs = parse + wait + write of this batch. */
+export function refillPause(heldMs, activeMs, gapMs = VIEWS_GAP_MS) { return Math.max(gapMs, Math.round(REFILL_REST_FACTOR * heldMs - activeMs)); }
+// Proof seam: AGENT_COMPANION_REFILL_BUDGET_MS shortens one job so the chained jobs can be watched without a store of 10,000 files.
+const budgetFromEnv = (env = process.env) => { const n = Number(env.AGENT_COMPANION_REFILL_BUDGET_MS); return Number.isFinite(n) && n > 0 ? n : undefined; };
+
+/**
+ * Give files stored without symbols their symbols, in batches. The store lock is taken per batch (REFILL_BATCH rows) for the write only, never during parsing
+ * and never held across batches, so a build or catch-up gets in between. Stops at job.budgetMs. Returns { ran, results: [{ files, ...}], remaining, progress }.
+ * Per content row, not per view: a file shared by many worktrees is parsed once.
+ */
+async function runRefill(job, opts) {
+  const lp = opts.lockPath || lockPath();
+  let db;
+  try {
+    try { setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch { /* best effort */ }
+    const parser = opts.parser !== undefined ? opts.parser : await loadParser({ dir: opts.grammars?.dir });
+    const st = grammarStatus({ cfg: opts.grammars?.cfg, dir: opts.grammars?.dir });
+    if (!parser || !st.languages.length) return { ran: true, results: [], remaining: 0, progress: 0, reason: 'no-grammars' };
+    db = openCodeDb(opts.dbPath ? { path: opts.dbPath } : {});
+    const budget = Number(job.budgetMs ?? opts.budgetMs ?? budgetFromEnv() ?? REFILL_BUDGET_MS);
+    const limit = Number(job.batch ?? opts.batch ?? REFILL_BATCH);
+    const wait = Number(opts.lockWaitMs ?? REFILL_LOCK_WAIT_MS);
+    const t0 = Date.now();
+    const tot = { files: 0, failed: 0, retry: 0, symbols: 0, batches: 0, lockMs: 0, lockMaxMs: 0 };
+    // Languages still being worked in this slice: one whose parser does not load is dropped (its reason is recorded for the status line) and its files wait.
+    let languages = [...st.languages];
+    const blocked = {};
+    const filled = new Set();
+    const cursors = new Map(); // a row visited and left waiting is not met again in this slice, so a slice always ends
+    let remaining = refillCounts(db, languages).pending;
+    let activeFrom = t0; // when the current batch started working (the last pause ended)
+    let lockBusy = false;
+    let orphans = 0; // rows met in this slice that no live view holds (file changed, moved, deleted, drive away): no slice can fill them until the file is back
+    while (remaining > 0 && Date.now() - t0 < budget) {
+      // A slice whose driver was stopped (by pid) stops too: a new driver starts the next one, and two fills never run side by side.
+      if (job.driverPid && !pidAlive(job.driverPid)) { log('refill: its driver is gone, stopping'); break; }
+      // Parse first with no lock (the slow part), then take the store lock only for the one short write transaction.
+      const prep = await refillPrepare(db, { parser, languages, limit, cursors });
+      for (const [lang, why] of Object.entries(prep.blocked)) {
+        blocked[lang] = why;
+        languages = languages.filter((l) => l !== lang);
+        log(`refill: the parser for ${lang} does not load (${why}); its files wait, work on it stops for this slice`);
+      }
+      if (!prep.picked) break;
+      for (const j of prep.jobs) if (j.kind === 'none') orphans++;
+      if (refillNeedsWrite(prep.jobs)) {
+        const deadline = Date.now() + wait;
+        let held = takeLock({ kind: 'refill' }, lp);
+        while (!held && Date.now() < deadline) { await sleep(100); held = takeLock({ kind: 'refill' }, lp); }
+        if (!held) { log('refill: index lock busy, stopping until the next kick'); lockBusy = true; break; }
+        const undo = adoptLock(db, lp);
+        const lockT0 = Date.now();
+        let r; let heldMs = 0;
+        try { r = refillWrite(db, prep.jobs); }
+        finally { undo(); dropLock(lp); const h = Date.now() - lockT0; tot.lockMs += h; tot.lockMaxMs = Math.max(tot.lockMaxMs, h); heldMs = h; }
+        tot.files += r.filled; tot.failed += r.failed; tot.retry += r.retry; tot.symbols += r.symbols; tot.batches++;
+        for (const j of prep.jobs) if (j.kind === 'ok') filled.add(j.c.lang);
+        remaining = refillCounts(db, languages).pending;
+        // Rest in proportion to the hold, so the lock is taken about a quarter of the time at most (parse time already counts as rest).
+        const pause = refillPause(heldMs, Date.now() - activeFrom, opts.gapMs ?? VIEWS_GAP_MS);
+        await sleep(pause);
+        activeFrom = Date.now();
+      } else remaining = refillCounts(db, languages).pending;
+    }
+    try { writeParseFailures(opts.grammars?.dir, { set: blocked, clear: [...filled].filter((l) => !blocked[l]) }); } catch { /* best effort */ }
+    // What still waits after this slice, blocked languages included: the driver keeps its note while there is any. `progress` is what the driver
+    // chains on: files filled or marked tried (a file that only counts one more time-limit slice, or only waits, is no progress).
+    // `remaining` is what a restart can still improve: rows no live view holds are left out (they are `orphans`), so they never keep the note.
+    const pendingNow = refillCounts(db, st.languages).pending;
+    const waiting = Math.max(0, pendingNow - orphans);
+    return { ran: true, results: [{ files: tot.files, failed: tot.failed, symbols: tot.symbols, batches: tot.batches, lockMs: tot.lockMs, lockMaxMs: tot.lockMaxMs, ms: Date.now() - t0, retry: tot.retry, blocked: Object.keys(blocked), lockBusy }], remaining: waiting, orphans: Math.min(orphans, pendingNow), progress: tot.files + tot.failed };
+  } catch (e) {
+    log(`job refill failed: ${String(e?.message || e).slice(0, 200)}`);
+    return { ran: false, reason: `failed:${String(e?.message || e).slice(0, 120)}` };
+  } finally { closeDb(db); }
+}
+
+/**
  * Run a job in this process under the store lock (the worker body; also callable directly by tests and the CLI).
  * opts.parser overrides the parse.mjs lookup. Returns { ran, reason?, results? }.
  */
 export async function runJob(job, opts = {}) {
   if (!sqliteAvailable()) return { ran: false, reason: 'no-sqlite' };
-  if (job.kind === 'views') return runViews(job, opts);
+  // Grammars first for the passes that parse many files (a build, whole-view passes, a refill); after the job for the small ones (an edit's
+  // catch-up must not wait for a download). Either way no download runs while this process holds the store lock.
+  const fetchFirst = job.kind === 'build' || job.kind === 'views' || job.kind === 'refill';
+  let fetched = fetchFirst ? await grammarStep(opts) : null;
+  const finish = async (r) => {
+    if (!fetchFirst) fetched = await grammarStep(opts);
+    if (r && fetched && fetched.installed && fetched.installed.length) r.grammarsInstalled = fetched.installed;
+    return r;
+  };
+  if (job.kind === 'refill') return runRefill(job, opts);
+  if (job.kind === 'views') return finish(await runViews(job, opts));
+  // The lock is released before the small jobs' download starts (finish runs after the body below, never inside it).
+  return finish(await runLocked(job, opts));
+}
+
+async function runLocked(job, opts) {
   if (!takeLock({ kind: job.kind }, opts.lockPath)) return { ran: false, reason: 'locked' };
   let db;
   try {
     try { setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch { /* best effort */ }
     db = openCodeDb(opts.dbPath ? { path: opts.dbPath } : {});
     adoptLock(db, opts.lockPath || lockPath()); // this process holds the lock: the indexer's own write locks join it
-    const parser = opts.parser !== undefined ? opts.parser : await loadParser();
+    const parser = opts.parser !== undefined ? opts.parser : await loadParser({ dir: opts.grammars?.dir });
     const firstProjects = job.firstProjects || String(opt('code_index_projects', '')).split(/[,;\s]+/).filter(Boolean);
     const o = { parser, excludes: job.excludes || '', retry: !!job.retry, firstProjects, onProgress: () => touchLock(db) };
     let results;
@@ -254,16 +410,159 @@ export async function runJob(job, opts = {}) {
   }
 }
 
+// ---- the driver: queued jobs run as slices, started from outside any lease ----------------------------------------------
+// The queue ends every process a leased job started when the job ends (docs/resource-queue.md, "Reaping a lease's children"), so a job must
+// never start the next job itself: the next wrapper would be stopped with its lease and marker left behind. startWorker therefore starts a
+// DRIVER for a queued job: a small hidden process outside every lease. The driver runs one slice (the job, through the queue wrapper), waits
+// for the wrapper to exit (lease released, nothing left behind), reads the slice's result file and starts the next slice. A build or views
+// slice is followed by refill slices while there is something to fill; a refill continues while it makes progress, up to REFILL_CHAIN_MAX
+// slices and DRIVER_MAX_MS. The driver holds the pending marker (its own pid); a stopped driver leaves a marker the next start clears.
+export const DRIVER_MAX_MS = PENDING_MAX_MS - 15 * 60 * 1000; // under the marker's age limit, so a marker never goes stale under a live driver
+// What a lease puts into the environment of its job (AC_RESOURCE_LEASE: "nested in a lease, no lease of its own"); a slice must not inherit it.
+const LEASE_ENV = ['AC_RESOURCE_LEASE', 'AC_RESOURCE_BOX', 'AC_TEST_WORKERS', 'AC_LEASE_TMP'];
+export function sliceEnv(env = process.env) {
+  const e = { ...env };
+  const tmp = env.AC_LEASE_TMP;
+  for (const k of LEASE_ENV) delete e[k];
+  if (tmp) for (const k of Object.keys(e)) if (/^(temp|tmp|tmpdir)$/i.test(k) && e[k] === tmp) delete e[k]; // the lease's temp folder goes with it
+  return e;
+}
+
+// A refill slice lasts at most its budget (5 minutes) plus the time it waits in the resource queue. The driver gives up on one that is still running
+// this long after its budget: it stops waiting and leaves the note, so the next start carries on. It never ends a process: the slice (a child of the
+// queue wrapper) is not its to stop, and it stops itself at its next batch once its driver is gone (driverPid). Builds and whole-view passes have no limit.
+export const REFILL_GIVE_UP_GRACE_MS = 30 * 60 * 1000;
+
+/** Run one slice: write its job file, run the (queue wrapped) worker as a child, wait for it, return its result file (or null when it left none or it ran far past its limit). */
+export function runSlice(sliceJob, { env = process.env, spawn: spawnImpl = spawn, giveUpMs } = {}) {
+  const id = `${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  const file = join(jobsDir(), `${id}.json`);
+  const resultFile = join(jobsDir(), `${id}.result.json`);
+  const cleanup = () => { for (const f of [file, resultFile]) { try { unlinkSync(f); } catch { /* gone */ } } };
+  try { writeFileSync(file, JSON.stringify({ ...sliceJob, slice: true, resultFile })); } catch { return Promise.resolve(null); }
+  const clean = sliceEnv(env);
+  const plan = planWorker(file, sliceJob, clean);
+  return new Promise((done) => {
+    let c;
+    try { c = spawnImpl(plan.file, plan.args, { windowsHide: true, stdio: 'ignore', env: clean }); } catch { done(null); return; }
+    const limit = giveUpMs ?? (sliceJob.kind === 'refill' ? Number(sliceJob.budgetMs ?? budgetFromEnv(env) ?? REFILL_BUDGET_MS) + REFILL_GIVE_UP_GRACE_MS : 0);
+    const timer = limit > 0 ? setTimeout(() => { log(`refill: a slice ran ${Math.round(limit / 60000)} min without ending; the driver stops waiting for it`); try { c.unref?.(); } catch { /* ignore */ } done(null); }, limit) : null;
+    c.on('error', () => { clearTimeout(timer); done(null); });
+    c.on('exit', () => { clearTimeout(timer); done(readJson(resultFile)); });
+  }).finally(cleanup);
+}
+
+/**
+ * The driver body. job = the job startWorker was given (with its pending marker). opts.runSlice(job) -> Promise<result|null> and opts.work() (what
+ * refillWork returns) are seams for tests. Returns { slices, refills }.
+ */
+export async function drive(job, opts = {}) {
+  const run = opts.runSlice || ((j) => runSlice({ ...j, driverPid: process.pid }, { env: opts.env }));
+  const work = opts.work || (() => refillWork(opts));
+  const t0 = Date.now();
+  const out = { slices: 0, refills: 0 };
+  let refillMarker = null;
+  const live = () => Date.now() - t0 < (opts.maxMs ?? DRIVER_MAX_MS);
+  try {
+    let r = null;
+    if (job.kind !== 'refill') {
+      const { pending, ...plain } = job;
+      out.slices++;
+      try { r = await run(plain); } finally { releasePending(pending); } // the build's marker ends with its slice; the refill phase takes its own
+      if (!(r && r.ran && (job.kind === 'build' || job.kind === 'views' || r.grammarsInstalled))) return out;
+      const w = work();
+      if (!w.pending && !w.fetchDue) { if (!w.error) fillState(false); return out; }
+      refillMarker = claimPending('refill');
+      if (!refillMarker) return out; // another driver is filling
+    }
+    for (let n = job.chain || 0; n < (opts.chainMax ?? REFILL_CHAIN_MAX) && live(); n++) {
+      out.slices++; out.refills++;
+      r = await run({ kind: 'refill', chain: n });
+      if (!(r && r.ran && r.remaining > 0 && r.progress > 0)) break;
+    }
+    // The note is for the NEXT start: keep it while files still wait, whatever stopped this driver (a limit, no progress, a busy lock, a language that
+    // does not load, a slice that left no result or ran too long). Clear it only when nothing is left. A slice that did not run (the job failed) says nothing.
+    if (out.refills && !(r && !r.ran)) fillState(!r || r.remaining > 0, r && r.ran ? r.orphans : 0);
+    return out;
+  } finally {
+    releasePending(refillMarker);
+    if (job.kind === 'refill') releasePending(job.pending);
+  }
+}
+
+/** The note the session-start hook reads (hooks/lib/code-index-hook.mjs fillUnfinished): a fill stopped with files still waiting. Removed when nothing is left (here, and by kickRefill). */
+// `orphans` (rows no live view holds, from the last complete pass) are kept in the note even when nothing is unfinished: the status line (symbols-state.mjs)
+// leaves them out of "filling", so it does not report work that no slice can do.
+function fillState(unfinished, orphans = 0) {
+  const f = join(codeIndexDir(), 'fill-state.json');
+  try {
+    if (unfinished || orphans > 0) writeFileSync(f, JSON.stringify({ unfinished: !!unfinished, orphans: Number(orphans) || 0, at: Date.now() }));
+    else unlinkSync(f);
+  } catch { /* none to clear, or fail open */ }
+}
+
+/** Remove job and result files no worker can still use: not named by a live marker or a live driver (files that name neither: older than ten minutes). */
+export function sweepJobFiles(now = Date.now()) {
+  let names = [];
+  try { names = readdirSync(jobsDir()); } catch { return 0; }
+  let n = 0;
+  for (const f of names) {
+    const p = join(jobsDir(), f);
+    try {
+      const j = f.endsWith('.result.json') ? null : readJson(p);
+      // A file that names a worker (its marker, its driver) is judged by that worker at once; any other file by its age.
+      if (!(j?.pending?.path || j?.driverPid) && now - statSync(p).mtimeMs < 10 * 60 * 1000) continue;
+      if (j === null && now - statSync(p).mtimeMs < 10 * 60 * 1000) continue;
+      if (j?.pending?.path && pendingHolder(j.pending.path, now)?.token === j.pending.token) continue; // its worker is queued or running
+      if (j?.driverPid && pidAlive(j.driverPid)) continue;
+      unlinkSync(p); n++;
+    } catch { /* leave it */ }
+  }
+  return n;
+}
+
+async function mainDrive(jobFile) {
+  const job = jobFile ? readJson(jobFile) : null;
+  if (!job) { log('no job file'); return; }
+  const t0 = Date.now();
+  sweepJobFiles(); // files a stopped worker left behind
+  let r = { slices: 0, refills: 0 };
+  try { r = await drive(job); } catch (e) { log(`driver failed: ${String(e?.message || e).slice(0, 160)}`); } finally { releasePending(job.pending); }
+  log(`driver ${job.kind}: ${r.slices} slice(s), ${r.refills} refill slice(s), ${Date.now() - t0} ms`);
+  try { unlinkSync(jobFile); } catch { /* gone */ }
+  sweepJobFiles();
+}
+
+function logResult(job, r, done) {
+  if (job.kind === 'refill') log(`job refill: ${r.ran ? `${r.reason || 'done'}, ${r.results.map((x) => `${x.files} file(s) filled, ${x.failed} left without symbols, ${x.symbols} symbol(s), ${x.batches} batch(es), ${x.ms} ms, store lock held ${x.lockMs} ms in total (longest ${x.lockMaxMs} ms)`).join('')}${r.remaining ? `; ${r.remaining} still waiting` : ''}` : `skipped (${r.reason})`}`);
+  else log(`job ${job.kind}: ${r.ran ? `done, ${r.results.length} view(s), ${done} file(s)` : `skipped (${r.reason})`}`);
+}
+
 async function main(argv) {
+  const d = argv.indexOf('--drive');
+  if (d >= 0) return mainDrive(argv[d + 1] || '');
   const i = argv.indexOf('--job');
   const jobFile = i >= 0 ? argv[i + 1] : '';
   const job = jobFile ? readJson(jobFile) : null;
   if (!job) { log('no job file'); return; }
   let r;
   try { r = await runJob(job); } finally { releasePending(job.pending); }
-  const done = (r.results || []).reduce((n, x) => n + (x.files || 0), 0);
-  log(`job ${job.kind}: ${r.ran ? `done, ${r.results.length} view(s), ${done} file(s)` : `skipped (${r.reason})`}`);
+  if (job.slice) {
+    // A slice of a driver: report to the driver through the result file; the driver decides what comes next.
+    const mark = (r.results || []).reduce((n, x) => n + (x.files || 0), 0);
+    logResult(job, r, mark);
+    try { if (job.resultFile) writeFileSync(job.resultFile, JSON.stringify({ ran: !!r.ran, remaining: r.remaining || 0, progress: r.progress || 0, grammarsInstalled: r.grammarsInstalled || null })); } catch { /* the driver sees none: it stops */ }
+    return;
+  }
+  logResult(job, r, (r.results || []).reduce((n, x) => n + (x.files || 0), 0));
   try { unlinkSync(jobFile); } catch { /* gone */ }
+  // Next work, after this worker's marker is gone: a refill continues while it makes progress (capped chain); a build or a fresh grammar
+  // install asks for one. Both go through the single-flight marker, so concurrent workers start at most one.
+  try {
+    if (job.kind === 'refill') {
+      if (r.ran && r.remaining > 0 && r.progress > 0 && (job.chain || 0) < REFILL_CHAIN_MAX) startWorker({ kind: 'refill', chain: (job.chain || 0) + 1 });
+    } else if (r.ran && (job.kind === 'build' || job.kind === 'views' || r.grammarsInstalled)) kickRefill();
+  } catch { /* fail open */ }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

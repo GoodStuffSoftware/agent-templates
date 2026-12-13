@@ -1252,6 +1252,19 @@ test('test concurrency: a push whose pre-push hook leases its own steps is not t
   assert.equal(queuedBody(both.command), `node --test ${BOX_FLAG} tests/ && git push origin x`);
 });
 
+test('bash -c with a self-leasing push and a browser run: the run is still queued, the push does not set the class', async () => {
+  const fs = fakeFs({ '/work/app/.husky/pre-push': SELF_LEASING_HOOK, '/work/app/.git/config': '[core]\n\thooksPath = .husky\n' }, ['/work/app/.git']);
+  const env = { AGENT_COMPANION_HOME_OVERRIDE: '/nonexistent-home' };
+  const rules = { classes: [{ id: 'push-gate', box: 8 }, { id: 'e2e', box: 4 }], claudeHome: '/nonexistent-home' };
+  for (const line of ["bash -c 'git push origin x && npx playwright test'", "bash -c 'npx playwright test && git push origin x'"]) {
+    const d = await gateDecision(line, { cwd: CWD, mode: 'rewrite', env, rulesInline: rules, ...fs });
+    assert.equal(d.action, 'rewrite', line);
+    assert.deepEqual(d.classes, ['e2e'], 'the self-leasing push (box 8) does not win the heaviest-class pick');
+  }
+  const only = await gateDecision("bash -c 'git push origin x'", { cwd: CWD, mode: 'rewrite', env, rulesInline: rules, ...fs });
+  assert.equal(only.action, 'none', 'a self-leasing push alone is still left to its hook');
+});
+
 test('test concurrency: a quoted concurrency flag counts as set; npm test (no node word to extend) is left as it is', async () => {
   assert.equal(withTestConcurrency('node --test "--test-concurrency=4" tests/', 'bash', 8), 'node --test "--test-concurrency=4" tests/');
   const pkg = fakeFs({ '/work/app/package.json': JSON.stringify({ scripts: { test: 'node --test' } }) });
@@ -1320,4 +1333,21 @@ test('push-light: the shipped rules approve no repository and size push-light sm
   const c = j.classes.find((x) => x.id === 'push-light');
   assert.equal(c.box, 2);
   assert.equal(c.resources, undefined);
+});
+
+test('gate classing: bash -c with several heavy steps takes the heaviest class, not the first', async () => {
+  const rules = { classes: [{ id: 'lint', box: 1 }, { id: 'e2e', box: 8 }], claudeHome: '/nonexistent-home' };
+  const run = (command) => gateDecision(command, { cwd: CWD, mode: 'deny', env: { AGENT_COMPANION_HOME_OVERRIDE: '/nonexistent-home' }, rulesInline: rules, ...NOFS });
+  assert.deepEqual((await run("bash -c 'npm run lint && npx playwright test'")).classes, ['e2e']);
+  assert.deepEqual((await run("bash -c 'npx playwright test && npm run lint'")).classes, ['e2e']);
+  assert.deepEqual((await run("bash -c 'npm run lint'")).classes, ['lint']);
+});
+
+test('gate classing: a push after cd or git -C is judged in that folder when the start folder is no repository', () => {
+  const fs = fakeFs({ '/work/app/.githooks/pre-push': '#!/bin/sh\nnpm test\n', '/work/app/.git/config': '[core]\n\thooksPath = .githooks\n' }, ['/work/app', '/work/app/.git', '/work/plain']);
+  assert.deepEqual(classes('cd ../app && git push origin main', fs, '/work/plain'), ['push-gate']);
+  assert.deepEqual(classes('git -C ../app push origin main', fs, '/work/plain'), ['push-gate']);
+  assert.deepEqual(classes('git push origin main', fs, '/work/plain'), [], 'no repository in either folder stays as it is');
+  const none = fakeFs({}, ['/work/other', '/work/plain']);
+  assert.deepEqual(classes('cd ../other && git push origin main', none, '/work/plain'), []);
 });

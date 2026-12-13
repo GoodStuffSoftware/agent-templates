@@ -193,6 +193,39 @@ test('def: equal matches in two repos are ambiguous, never picked', { skip }, ()
   assert.equal(one.hits[0].qual, 'UserService.getUser');
 }));
 
+test('ambiguous: a list cut at five says so and the cursor gives the rest', { skip }, () => {
+  const fx = makeFixture();
+  try {
+    const dir = manyDefs(fx, 11, 'dupHandler');
+    const db = openSearchDb();
+    try {
+      const r = search(db, 'dupHandler', { kind: 'def', cwd: dir });
+      assert.equal(r.ambiguous.count, 11);
+      assert.equal(r.ambiguous.candidates.length, 5);
+      const f = formatSearch(r);
+      assert.match(f.text, /ambiguous: 11 definitions of dupHandler \(5 shown\)/);
+      assert.equal(f.has_more, true);
+      assert.match(f.text.split('\n').at(-1), /^has_more: yes cursor=\S+$/);
+      assert.ok(f.cursor);
+      // the cursor lists the six not shown, none of the five again
+      const rest = search(db, 'dupHandler', { kind: 'def', cwd: dir, cursor: f.cursor });
+      assert.equal(rest.ok, true);
+      assert.equal(rest.offset, 5);
+      assert.equal(rest.hits.length, 6);
+      const shown = new Set(r.ambiguous.candidates.map((c) => c.path));
+      assert.ok(rest.hits.every((h) => !shown.has(h.path)), 'no candidate repeated');
+      assert.equal(formatSearch(rest).text.split('\n').at(-1), 'has_more: no');
+      // the default answer stays short: five candidate lines, one header, one tail
+      assert.ok(f.text.length < 700, 'default answer stays short: ' + f.text.length);
+    } finally { closeDb(db); }
+  } finally { fx.cleanup(); }
+});
+
+test('ambiguous: three definitions and nothing else end with has_more: no', { skip }, () => withStore((s) => {
+  const t = formatSearch(search(s.db, 'getUser', { kind: 'def', scope: 'all', ...here(s) })).text;
+  assert.doesNotMatch(t, /shown\)/);
+}));
+
 // ---- scope ----
 
 test('scope here is the current view; outside any view it widens to all with a note', { skip }, () => withStore((s) => {
@@ -399,14 +432,14 @@ test('transcript: store missing -> opens without it and reports so', { skip }, (
 
 // ---- limits, cursor, budget ----
 
-function manyDefs(fx, n) {
+function manyDefs(fx, n, same) {
   const w = openCodeDb();
   const rid = Number(w.prepare('INSERT INTO repo(common_dir,key,main_path,main_branch,stack,seen_at) VALUES(?,?,?,?,?,?)').run(join(fx.dir, 'big', '.git'), 'org/big', join(fx.dir, 'big'), 'main', '[]', 1).lastInsertRowid);
   const vid = Number(w.prepare('INSERT INTO view(repo_id,path,kind,branch,head,synced_at) VALUES(?,?,?,?,?,?)').run(rid, join(fx.dir, 'big'), 'main', 'main', 'h', 1).lastInsertRowid);
   for (let i = 0; i < n; i++) {
     const cid = Number(w.prepare('INSERT INTO content(oid,lang,size,parse,indexed_at) VALUES(?,?,?,?,?)').run('big-' + i, 'python', 10, 'ok', 1).lastInsertRowid);
     w.prepare('INSERT INTO view_file(view_id,path,content_id) VALUES(?,?,?)').run(vid, `pkg/m${i}.py`, cid);
-    const name = `handleEvent${i}`;
+    const name = same || `handleEvent${i}`;
     const sid = Number(w.prepare('INSERT INTO symbol(content_id,ord,name_id,qual,kind,sig,sig_hash,body_hash,start_line,end_line) VALUES(?,?,?,?,?,?,?,?,?,?)')
       .run(cid, 0, internName(w, name), name, 'function', `def ${name}(event, context, options)`, 's', 'b', 1, 5).lastInsertRowid);
     w.prepare('INSERT INTO symbol_fts(rowid,name,qual,sig) VALUES(?,?,?,?)').run(sid, symbolFtsText(name), symbolFtsText(name), '');
@@ -561,6 +594,41 @@ test('S1: a one-view search is not starved by better-ranked candidates that live
       const r = search(db, 'sprocket', { kind: 'def', cwd: A.dir, scope: 'here' });
       assert.equal(r.ok, true);
       assert.deepEqual(r.hits.map((h) => h.path), ['only/here.py'], 'the view A hit is found although 450 better-ranked rows exist in view B');
+    } finally { closeDb(db); }
+  } finally { fx.cleanup(); }
+});
+
+// ---- 0.36.19 review fixes: the answer says when it may be incomplete ----
+
+test('text mode says so when the store changed between two pages of one cursor', { skip }, () => {
+  const base = { ok: true, header: 'index: x', hits: [], total: 0, offset: 10, limit: 10, has_more: false, cursor: null, empty: true, fallback: 'grep', queryHash: 'q', snapshot: 's', multiRepo: false };
+  assert.match(formatSearch({ ...base, snapshotChanged: true }).text, /^note: index changed since this cursor was issued; results may repeat or skip$/m);
+  assert.doesNotMatch(formatSearch({ ...base, snapshotChanged: false }).text, /index changed/);
+  assert.doesNotMatch(formatSearch(base).text, /index changed/);
+});
+
+test('a definition answer with hits says so while symbols are still being filled, and only then', { skip }, () => {
+  const fx = makeFixture();
+  try {
+    const dir = manyDefs(fx, 3);
+    const w = openCodeDb();
+    w.prepare('INSERT INTO content(oid,lang,size,parse,indexed_at) VALUES(?,?,?,?,?)').run('pending-1', 'python', 10, 'idents-only', 1);
+    closeDb(w);
+    const gdir = join(fx.dir, 'grammars');
+    const cfg = { schema: 1, registry: 'x', runtime: { package: 'rt', version: '1.0.0', integrity: 'i1', files: ['rt.js', 'rt.wasm'], entry: 'rt.js', wasm: 'rt.wasm' }, grammars: { py: { package: 'gpy', version: '1.0.0', integrity: 'i2', languages: { python: { wasm: 'py.wasm', extensions: ['.py'] } } } } };
+    const mkPin = (folder, files) => { const d = join(gdir, folder); mkdirSync(d, { recursive: true }); for (const f of files) writeFileSync(join(d, f), ''); return d; };
+    const db = openSearchDb();
+    try {
+      const none = search(db, 'handleEvent0', { kind: 'def', cwd: dir, grammarsDir: gdir, grammarsCfg: cfg });
+      assert.equal(none.empty, false);
+      assert.doesNotMatch(formatSearch(none).text, /still filling/, 'parser not installed: no note on an answer with hits');
+      writeFileSync(join(mkPin('rt@1.0.0', ['rt.js', 'rt.wasm']), '.verified'), 'i1');
+      writeFileSync(join(mkPin('gpy@1.0.0', ['py.wasm']), '.verified'), 'i2');
+      const r = search(db, 'handleEvent0', { kind: 'def', cwd: dir, grammarsDir: gdir, grammarsCfg: cfg });
+      assert.equal(r.empty, false);
+      assert.match(formatSearch(r).text, /note: symbols are still filling/);
+      const txt = search(db, 'handleEvent0', { kind: 'text', cwd: dir, grammarsDir: gdir, grammarsCfg: cfg });
+      assert.doesNotMatch(formatSearch(txt).text, /still filling/);
     } finally { closeDb(db); }
   } finally { fx.cleanup(); }
 });

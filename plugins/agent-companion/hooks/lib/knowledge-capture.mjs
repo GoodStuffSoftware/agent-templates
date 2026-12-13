@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { userOwnText } from './rules.mjs';
 import { configDir, stateDir, appendLog, telemetryDir, opt } from './context.mjs';
 import { knowledgeMode } from './knowledge-hook-mode.mjs';
-import { editKnowledge, upsertInto, isLive } from './knowledge-store.mjs';
+import { editKnowledge, upsertInto, isLive, readKnowledgeFile, knowledgePath } from './knowledge-store.mjs';
 
 export const REMEMBER_MAX = 200;
 export const FRUSTRATION_MAX = 350;
@@ -255,7 +255,13 @@ export function guardRefusalCapture({ now = new Date(), file, throttleMs = 3600 
     const res = editKnowledge((recs) => found.flatMap(({ guard, agentType, n }) => {
       const id = `guard-refusals-${slug(guard)}-${slug(agentType)}`;
       const have = recs.find((r) => r && r.id === id);
-      if (have && !isLive(have)) return [];
+      if (have && !isLive(have)) {
+        // Retired by the pending sweep itself (its refusals stopped): the same refusal is back, so reopen it as pending.
+        // A record a person closed (no retired_by mark) or a superseded one stays closed.
+        if (!(have.status === 'retired' && have.retired_by === 'sweep')) return [];
+        for (const k of ['retired_from', 'retired_by', 'valid_to']) delete have[k];
+        have.status = 'pending';
+      }
       return [upsertInto(recs, {
         id,
         text: `The ${guard} guard keeps refusing ${agentType} workers: add a clause to the ${agentType} brief that avoids the refused call, or tune the guard.`,
@@ -267,6 +273,66 @@ export function guardRefusalCapture({ now = new Date(), file, throttleMs = 3600 
     return res.result;
   } catch (e) {
     captureError('guard', e, {});
+    return [];
+  }
+}
+
+// ---- retire stale pending records ----------------------------------------------------
+
+// A pending record is an agent's proposal that nobody confirmed. Measured on one real store on 2026-12-13: 1234 pending
+// records, every one written by an agent, none ever corroborated or activated; ages 0 to 7.3 days (median 4.3), so the store was
+// about a week old and no proposal had been confirmed in all that time. A week is long enough for a proposal that matters to be
+// seen again (a repeat updates the record and so renews it) or confirmed, and it leaves nothing retiring on the first day.
+// The older rule in scripts/lib/knowledge-lifecycle.mjs (30 days, only when `promote --auto` is run by hand) never ran, so
+// nothing retired. Setting: `knowledge_pending_days` (0 = never retire).
+export const PENDING_RETIRE_DAYS = 7;
+const DAY_MS = 24 * 3600 * 1000;
+
+// Last time anyone touched the record: creation, an update (a repeated proposal bumps it), or a confirmation.
+function lastTouchMs(r) {
+  const times = [r.valid_from, r.source?.at, r.updated_at, ...(Array.isArray(r.corroboration) ? r.corroboration.map((c) => c?.at) : [])]
+    .map((t) => Date.parse(t || '')).filter(Number.isFinite);
+  return times.length ? Math.max(...times) : NaN;
+}
+
+function stalePendingRecords(records, { now, days }) {
+  if (!(days > 0)) return [];
+  return records.filter((r) => r && typeof r === 'object' && r.status === 'pending' && r.source?.by === 'agent'
+    && !(Array.isArray(r.corroboration) && r.corroboration.some((c) => c && typeof c === 'object' && c.by && c.by !== 'agent'))
+    && (now - lastTouchMs(r)) > days * DAY_MS);
+}
+
+// Ids of pending records past `days` with no confirmation. A record with any corroboration entry is confirmed and stays;
+// one with no readable time is left alone. Only an agent's own pending record is ever looked at (never an operator's rule).
+// Confirmed means an entry from anyone but an agent: a second agent session proposing the same lesson is not a confirmation.
+export function stalePendingIds(records, { now = Date.now(), days = PENDING_RETIRE_DAYS } = {}) {
+  if (!(days > 0)) return [];
+  return stalePendingRecords(records, { now, days }).map((r) => r.id);
+}
+
+// SubagentStop (throttled to once an hour, after the other captures so a proposal repeated just now has renewed itself):
+// retire stale pending records. Retired, never deleted: `knowledge.mjs restore <id>` brings one back. Returns the retired ids.
+export function retireStalePending({ now = new Date(), days, throttleMs = 3600 * 1000 } = {}) {
+  try {
+    const d = days ?? opt('knowledge_pending_days', PENDING_RETIRE_DAYS);
+    if (!(d > 0)) return [];
+    const marker = join(stateDir(), 'knowledge-pending-sweep.txt');
+    try { if (existsSync(marker) && Math.abs(now.getTime() - Date.parse(readFileSync(marker, 'utf8'))) < throttleMs) return []; } catch { /* run */ }
+    // No marker means no throttle: with an unwritable state folder every stop would parse the whole file. Skip the sweep then.
+    try { writeFileSync(marker, now.toISOString()); } catch { return []; }
+    const have = readKnowledgeFile(knowledgePath());
+    if (have.state === 'invalid') return [];
+    const ids = stalePendingIds(have.doc?.records || [], { now: now.getTime(), days: d });
+    if (!ids.length) return [];
+    const at = now.toISOString();
+    // Per record object, not by id: ids can repeat after a hand edit, and one record that fails must not stop the rest.
+    const res = editKnowledge((recs) => stalePendingRecords(recs, { now: now.getTime(), days: d }).flatMap((r) => {
+      try { Object.assign(r, { retired_from: 'pending', status: 'retired', valid_to: at, retired_by: 'sweep' }); return [r.id]; } catch { return []; }
+    }));
+    if (!res.ok) { captureError('pending', new Error(res.reason), {}); return []; }
+    return res.result;
+  } catch (e) {
+    captureError('pending', e, {});
     return [];
   }
 }

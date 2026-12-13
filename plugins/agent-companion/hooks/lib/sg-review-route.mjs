@@ -117,11 +117,12 @@ export function failedRecently(hash, file, now) {
 // silently kept those reviews off the API.
 const FALLBACK_WINDOW_MS = 60 * 60000;
 export function stripMarkerLines(brief) { return String(brief || '').replace(/^[ \t>*_`-]*API[ \t]*:[ \t]*\**[ \t]*(?:no|opus|plan)\b[^\r\n]*(?:\r?\n|$)/gim, ''); }
-export function recentApiFailure(brief, range, file, now) {
+export function recentApiFailure(brief, range, file, now, reason = null) {
   try {
     const hash = briefHash(stripMarkerLines(brief));
     return tailRecords(file, { bytes: 1024 * 1024, filter: (l) => l.includes('api-review') })
       .some((r) => r && r.source === 'api-review' && r.ok === false && now - Date.parse(r.at) <= FALLBACK_WINDOW_MS
+        && (!reason || r.reason === reason)
         && (r.brief_hash === hash || (range && r.diff_ref === range)));
   } catch { return false; }
 }

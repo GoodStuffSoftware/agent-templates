@@ -6,6 +6,7 @@
 //   outline <file> [--symbol NAME] [--json]
 //   grep <grep args> --orig <base64 of the original command>   (rewrite target; any doubt execs the original)
 //   status | plan [--json] | build [--background] [--root P]... | catchup [--cwd P] | sweep [--landed BRANCH] | gc
+//   grammars [--fetch] [--json]      refill [--direct] [--minutes N]      (the parser and the symbols of files indexed without them)
 //   ingest --session ID | --backfill      purge --transcripts
 //   anchor <memory.md> --repo KEY --path P [--symbol S]      anchors check | anchors suggest <memory.md>...
 //   stats [--since 7d] | migrate
@@ -25,7 +26,9 @@ import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, transcr
 import { openSearchDb, search, formatSearch, outline, formatOutline } from './lib/code-index/search.mjs';
 import { reindexPaths, checkAnchors, gcOrphanContent } from './lib/code-index/indexer.mjs';
 import { sweepViews, removeLegacyCodeGraph } from './lib/code-index/sweep.mjs';
-import { startWorker, runJob, planWorker, queueScript, loadParser } from './lib/code-index/index-worker.mjs';
+import { startWorker, runJob, planWorker, queueScript, loadParser, kickRefill } from './lib/code-index/index-worker.mjs';
+import { ensureGrammarsBackoff } from './lib/code-index/grammars.mjs';
+import { symbolsState } from './lib/code-index/symbols-state.mjs';
 import { runGrepCommand, dbIndex, runOriginal } from './lib/code-index/grep-compat.mjs';
 import { normPath, hashId, readHead, discoverRepos, listViews, git } from './lib/code-index/repos.mjs';
 import { parseAnchors, readMemoryAnchors, suggestDerivedAnchors, storeFrontmatterAnchors, hash8 } from './lib/code-index/anchors.mjs';
@@ -41,7 +44,7 @@ const csv = (s) => String(s || '').split(/[,;\n]+/).map((x) => x.trim()).filter(
 export function parseArgs(argv) {
   const flags = {}; const pos = [];
   const multi = new Set(['root']);
-  const bool = new Set(['json', 'background', 'backfill', 'transcripts', 'direct']);
+  const bool = new Set(['json', 'background', 'backfill', 'transcripts', 'direct', 'fetch']);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith('--')) {
@@ -55,6 +58,9 @@ export function parseArgs(argv) {
 }
 
 // ---------- telemetry ----------
+/** A short key for one command, shared by the hook's rewrite row and the CLI's rows of that command. */
+const cmdKey = (cmd) => hashId(String(cmd)).slice(0, 10);
+
 function row(action, fields) {
   try {
     const sid = process.env.CLAUDE_CODE_SESSION_ID || '';
@@ -176,6 +182,13 @@ async function cmdSearch({ flags, pos }) {
   // For --kind transcript, --cwd is a filter on the session's working directory, not the place the search runs from.
   const trKind = flags.kind === 'transcript';
   const cwd = (!trKind && flags.cwd) || process.cwd();
+  // The transcript store is off by default: say so in one line instead of searching (and finding nothing).
+  if (trKind && opt('transcript_store', false) !== true) {
+    const line = 'transcript store is off (setting transcript_store), so --kind transcript is not searched';
+    out(flags.json ? JSON.stringify({ ok: true, kind: 'transcript', hits: [], total: 0, has_more: false, empty: true, transcriptStore: 'off', note: line }) : line);
+    row('query', { kind: 'transcript', scope: 'all', hits: 0, ambiguous: false, empty: true, outcome: 'off', has_more: false, out_chars: line.length, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
+    return 0;
+  }
   if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('index: none\nerror: code index not built (run: code-index.mjs build); use grep instead\nhas_more: no'); return 0; }
   const fr = await freshen(cwd);
   const db = openSearchDb({});
@@ -184,10 +197,9 @@ async function cmdSearch({ flags, pos }) {
     const trFiltered = trKind && !!(flags.session || flags.since || flags.cwd);
     const result = search(db, pos.join(' '), { kind: flags.kind, scope: flags.scope || (trFiltered ? 'all' : undefined), cwd, session: trKind ? flags.session : undefined, since: trKind ? flags.since : undefined, cwdPrefix: trKind ? flags.cwd : undefined, lang: flags.lang, path: flags.path, limit: flags.limit, cursor: flags.cursor, currentHead: (v) => readHead(v.path) });
     if (fr.partial && result.header) result.header = result.header.replace(/ (fresh|stale\(.*\))$/, ' partial');
-    if (flags.json) out(JSON.stringify(result));
-    else out(formatSearch(result, { budgetTokens: budget }).text);
-    const text = flags.json ? '' : formatSearch(result, { budgetTokens: budget }).text;
-    row('query', { kind: result.kind, scope: result.scope, hits: result.total ?? result.hits.length, ambiguous: !!result.ambiguous, empty: !!result.empty, has_more: !!result.has_more, out_chars: text.length, budget, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
+    const text = flags.json ? JSON.stringify(result) : formatSearch(result, { budgetTokens: budget }).text;
+    out(text);
+    row('query', { kind: result.kind, scope: result.scope, hits: result.total ?? result.hits.length, ambiguous: !!result.ambiguous, empty: !!result.empty, outcome: result.ok === false ? 'error' : result.empty ? 'empty' : result.ambiguous ? 'ambiguous' : 'answered', has_more: !!result.has_more, out_chars: text.length, budget, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
   } finally { closeDb(db); }
   return 0;
 }
@@ -205,8 +217,9 @@ async function cmdOutline({ flags, pos }) {
   return 0;
 }
 
-function execOriginal(orig, cwd, reason) {
-  row('fallback-exec', { reason });
+function execOriginalAt(orig, cwd, reason, t0 = Date.now()) {
+  // cmd joins this row to the hook's rewrite row of the same command (a short hash, never the command text)
+  row('fallback-exec', { reason, source: 'rewrite', cmd: cmdKey(orig), ms: Date.now() - t0 });
   // Git Bash (never System32's WSL bash.exe); with none, the command's own words run directly. Never a cmd.exe shell.
   const res = runOriginal(orig, { cwd });
   if (res.error) { writeSync(2, `code-index: cannot run the original command: ${String(res.error.message || res.error).slice(0, 120)}\n`); return 127; }
@@ -221,6 +234,7 @@ async function cmdGrep(argv) {
   const orig = i >= 0 && argv[i + 1] ? Buffer.from(argv[i + 1], 'base64').toString('utf8') : `grep ${args.map((a) => (/^[\w./=:@%+-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`)).join(' ')}`;
   const cwd = process.cwd();
   const t0 = Date.now();
+  const execOriginal = (o, c, reason) => execOriginalAt(o, c, reason, t0);
   try {
     if (!sqliteAvailable() || !existsSync(codeDbPath())) return execOriginal(orig, cwd, 'no index');
     const fr = await freshen(cwd);
@@ -236,9 +250,9 @@ async function cmdGrep(argv) {
     } finally { closeDb(db); }
     if (!r || !r.handled) return execOriginal(orig, cwd, r?.code ? `pass:${r.code}` : `not handled: ${r?.reason || 'unknown'}`.slice(0, 120));
     if (r.output?.length) writeSync(1, r.output);
-    row('query', { kind: 'grep', scope: 'here', hits: r.matches.length, empty: !r.matches.length, out_chars: r.output ? r.output.length : 0, ms: Date.now() - t0, source: 'rewrite' });
+    row('query', { kind: 'grep', scope: 'here', hits: r.matches.length, empty: !r.matches.length, outcome: r.matches.length ? 'answered' : 'empty', out_chars: r.output ? r.output.length : 0, ms: Date.now() - t0, source: 'rewrite', cmd: cmdKey(orig) });
     return r.exitCode;
-  } catch (e) { return execOriginal(orig, cwd, `error: ${String(e?.message || e).slice(0, 100)}`); }
+  } catch (e) { return execOriginal(orig, cwd, 'error'); }
 }
 
 // ---------- upkeep commands ----------
@@ -376,9 +390,42 @@ async function cmdSweep({ flags }) {
     }
     // "0 view(s)" with every view deferred must not read as "nothing swept": say how many went to the worker, and that a busy lock cut writes short.
     const notes = `${deferred ? `, ${deferred} view(s) deferred to the background pass` : ''}${replayed ? `, ${replayed} landed branch(es) replayed` : ''}${lockBusy ? ', index busy: some writes left for the next sweep' : ''}`;
+    // Files that were stored without symbols (an older build, or a grammar that arrived later): one single-flight background refill for the whole store.
+    const fill = kickRefill();
+    if (fill.started) fullNote += ', symbol refill started in the background';
     out(`sweep: ${r.views.length - deferred} view(s), ${changed} change(s), ${dropped.length} missing view(s) dropped${notes}${fullNote}`);
     row('sweep', { views_dropped: dropped.length, views: r.views.length - deferred, changes: changed, full_passes: fullRoots.length, deferred, ...(replayed ? { landed_replayed: replayed } : {}), ...(lockBusy ? { busy: 1 } : {}) });
   } finally { closeDb(db); }
+  return 0;
+}
+
+// The parser (tree-sitter runtime and grammars) and the symbol refill. Both normally run by themselves from the build and the sweep; these are for looking and for a manual push.
+async function cmdGrammars({ flags }) {
+  if (flags.fetch) {
+    const r = await ensureGrammarsBackoff({ force: true });
+    out(r.reason === 'complete' ? 'grammars: all installed' : `grammars: ${r.reason}${r.installed.length ? `, installed ${r.installed.join(', ')}` : ''}${Object.keys(r.failed).length ? `; failed: ${Object.entries(r.failed).map(([k, v]) => `${k} (${String(v).slice(0, 80)})`).join(', ')}` : ''}`);
+  }
+  if (!sqliteAvailable() || !existsSync(codeDbPath())) { if (!flags.fetch) out('grammars: no index yet; the first build installs them'); return 0; }
+  const db = openSearchDb({ transcripts: false });
+  try {
+    const st = symbolsState(db);
+    out(flags.json ? JSON.stringify(st) : st.text);
+  } finally { closeDb(db); }
+  return 0;
+}
+
+async function cmdRefill({ flags }) {
+  if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('refill: no index'); return 0; }
+  if (flags.direct) {
+    const t0 = Date.now();
+    const r = await runJob({ kind: 'refill', budgetMs: Number(flags.minutes) > 0 ? Number(flags.minutes) * 60000 : undefined });
+    if (!r.ran) { out(`refill skipped (${r.reason})`); return 0; }
+    const x = r.results[0] || {};
+    out(`refill: ${r.reason || 'done'}, ${x.files || 0} file(s) filled, ${x.failed || 0} left text-only, ${x.symbols || 0} symbol(s) in ${Date.now() - t0} ms, store lock held ${x.lockMs || 0} ms in total (longest ${x.lockMaxMs || 0} ms); ${r.remaining || 0} still to go`);
+    return 0;
+  }
+  const r = kickRefill();
+  out(`refill ${r.started ? 'started in the background' : `not started (${r.reason})`}${r.queued ? ' (queued)' : ''}`);
   return 0;
 }
 
@@ -458,6 +505,7 @@ function cmdStatus({ flags }) {
     });
     if (flags.json) { out(JSON.stringify(lines)); return 0; }
     out(`code index: ${lines.length} view(s), last index ${ago(Number(getMeta(db, 'last_index_at')))}`);
+    try { out(symbolsState(db).text); } catch { /* a status line must not fail the command */ }
     for (const l of lines) out(`${l.repo}@${l.branch} ${l.kind} ${l.files} files ${l.freshness} synced ${l.synced} swept ${l.swept}`);
   } finally { closeDb(db); }
   return 0;
@@ -626,6 +674,8 @@ export async function main(argv) {
       case 'catchup': return await cmdCatchup(a);
       case 'sweep': return await cmdSweep(a);
       case 'gc': return await cmdGc();
+      case 'grammars': return await cmdGrammars(a);
+      case 'refill': return await cmdRefill(a);
       case 'ingest': return await cmdIngest(a);
       case 'purge': return await cmdPurge(a);
       case 'anchor': return cmdAnchor(a);
@@ -633,7 +683,7 @@ export async function main(argv) {
       case 'stats': return cmdStats(a);
       case 'migrate': return cmdMigrate();
       default:
-        out('usage: code-index.mjs search|outline|grep|status|plan|build|catchup|sweep|gc|ingest|purge|anchor|anchors|stats|migrate');
+        out('usage: code-index.mjs search|outline|grep|status|plan|build|catchup|sweep|gc|grammars|refill|ingest|purge|anchor|anchors|stats|migrate');
         return cmd ? 1 : 0;
     }
   } catch (e) {
