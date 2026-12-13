@@ -426,6 +426,8 @@
         for (const [empty, text] of [[ui.runningEmpty, 'Nothing could be read.'], [ui.waitingEmpty, 'Nothing could be read.']]) { setText(empty, text); setHidden(empty, false); }
         setText(ui.boxText, 'Not known');
         setText(ui.cpuText, 'Not known');
+        setText(ui.cpuNote, '');
+        setText(ui.namedEmpty, 'Not known.');
       }
       return;
     }
