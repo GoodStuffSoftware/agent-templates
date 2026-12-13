@@ -5,9 +5,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync, mkdirSync, utimesSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import './isolate.mjs';
 import {
   acquire, resourceStatus, sweepLedger, releaseLease, setLeaseCancel, setLeaseSlow, clearLeaseSlow, defaultReapTable,
@@ -429,4 +430,58 @@ test('setters refuse a request without startedAt, so the run is always checked',
     }
     assert.deepEqual(w.files(/\.(cancel|slow)$/), []);
   } finally { w.done(); }
+});
+
+// ---------------------------------------------------------------- a signal while the wrapper waits for a cancelled job
+
+// A wrapper of the test's own: a real lease with the real exit and signal hooks (registerExit), a .ctl saying cancelling, a tree
+// naming one process, then waitForControl with a control that never settles. The signal is emitted by the process itself (on Windows
+// process.kill ends a process without its handlers), so the hooks and waitForControl's own handler both run, as for a real signal.
+const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
+const CHILD_SCRIPT = `
+import { readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { acquire } from ${JSON.stringify(pathToFileURL(join(SCRIPTS, 'ci-budget.mjs')).href)};
+import { waitForControl } from ${JSON.stringify(pathToFileURL(join(SCRIPTS, 'resource-queue.mjs')).href)};
+import { writeTree } from ${JSON.stringify(pathToFileURL(join(SCRIPTS, 'lib', 'reaper.mjs')).href)};
+const [dir, pid, ct] = process.argv.slice(2);
+acquire({
+  dir, kind: 'targeted', budget: 8, cores: 8, staleMs: 1e12, rules: { version: 1, resources: {}, classes: [], rules: [] }, env: {}, legacyDir: join(dir, 'legacy'),
+  log: () => {}, registerExit: true, heartbeat: 'off', session: '', project: 'p', repo: 'r', worktree: dir, sampler: () => 0,
+  freemem: () => 64 * 1024 ** 3, totalmem: () => 64 * 1024 ** 3, reap: { policy: 'off', never: '' },
+});
+const id = readdirSync(dir).find((n) => /^lease-[0-9a-f]+\\.json$/.test(n)).slice(6, -5);
+writeFileSync(join(dir, 'lease-' + id + '.ctl'), JSON.stringify({ v: 1, at: Date.now(), pid: process.pid, state: 'cancelling', req: 0, can: { cancel: true, slow: true }, why: { cancel: null, slow: null }, slow: false, ended: 0, left: [] }));
+writeTree(dir, id, { v: 1, root: { pid: process.pid, creationTime: 1 }, at: Date.now(), costMs: null, procs: [{ pid: Number(pid), creationTime: Number(ct), image: 'node.exe', parentPid: process.pid }] });
+console.log('ready ' + id);
+waitForControl({ childGone() {}, settled: () => new Promise(() => {}) }, {});
+setTimeout(() => process.emit('SIGTERM'), 200);
+`;
+
+test('a signal while the wrapper waits for a cancelled job keeps the lease and its side files; a sweep keeps it while a recorded process lives, then clears it', async () => {
+  const w = world({ reapSeams: {} });
+  const scriptDir = mkdtempSync(join(tmpdir(), 'rq-wrap-script-'));
+  const script = join(scriptDir, 'wrapper.mjs');
+  writeFileSync(script, CHILD_SCRIPT);
+  const waiter = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { windowsHide: true, stdio: 'ignore' });
+  let wrapper = null;
+  try {
+    await new Promise((r) => { waiter.once('spawn', r); });
+    const mine = defaultReapTable().find((r) => r.pid === waiter.pid);
+    assert.ok(mine && mine.creationTime != null, 'the job process is in the process table');
+    wrapper = spawn(process.execPath, [script, w.dir, String(waiter.pid), String(mine.creationTime)], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = ''; let err = '';
+    wrapper.stdout.on('data', (d) => { out += d; }); wrapper.stderr.on('data', (d) => { err += d; });
+    const code = await new Promise((r) => { wrapper.once('exit', r); });
+    assert.equal(code, 143, `the wrapper ended with the signal's code: ${err}`);
+    const id = /ready ([0-9a-f]+)/.exec(out)?.[1];
+    assert.ok(id, `the wrapper got as far as the wait: ${out} ${err}`);
+    assert.deepEqual(leaseFilesOf(w, id).filter((n) => !n.endsWith('.hb')).sort(), [`lease-${id}.ctl`, `lease-${id}.json`, `lease-${id}.tree`], 'lease, .ctl and tree stay');
+    assert.equal(w.read(`lease-${id}.ctl`).state, 'cancelling');
+    w.dead.add(wrapper.pid);
+    assert.equal(counted(w, id), true, 'a recorded process is alive: the lease is kept');
+    await new Promise((r) => { waiter.once('exit', r); waiter.kill(); });
+    w.t += 31_000;
+    assert.equal(counted(w, id), false, 'none alive: cleared');
+  } finally { waiter.kill(); wrapper?.kill(); rmSync(scriptDir, { recursive: true, force: true }); w.done(); }
 });

@@ -30,7 +30,7 @@ import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from
 import { constants as osConstants, cpus } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, REENTRY_ENV, BOX_ENV, reapSettings, makeTickSchedule, reapPlan, defaultReapTable,
+  acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, holdLeases, REENTRY_ENV, BOX_ENV, reapSettings, makeTickSchedule, reapPlan, defaultReapTable,
   reserveResource, unreserveResource, holdMine, resumeMine, releaseLease, setTicketPause, clearTicketPause, setTicketOrder, setTicketCancel, setOperatorStop, clearOperatorStop,
 } from './ci-budget.mjs';
 import {
@@ -305,12 +305,13 @@ function cancelRunExit(at, err) {
  * releasing anything: the ledger's rule for a dead wrapper then keeps the lease until the job's processes are gone or its limit
  * passes. Nothing cancelled: settled() resolves at once and no handler stays.
  */
-export async function waitForControl(control, { proc = process, exit = (c) => process.exit(c) } = {}) {
+export async function waitForControl(control, { proc = process, exit = (c) => process.exit(c), hold = holdLeases } = {}) {
   if (!control) return;
   control.childGone();
   const hs = [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]].map(([s, c]) => [s, () => exit(c)]);
   for (const [s, h] of hs) proc.on(s, h);
-  try { await control.settled(); } catch { /* settled never rejects */ } finally { for (const [s, h] of hs) proc.off(s, h); }
+  hold(true); // the exit and signal hooks of the ledger must not release while we wait: the lease stays for the ledger's rule
+  try { await control.settled(); } catch { /* settled never rejects */ } finally { hold(false); for (const [s, h] of hs) proc.off(s, h); }
 }
 /** One line for what a cancelled job still has after the wait hit its limit, or null when nothing is left. */
 export function giveUpNote(left) {
