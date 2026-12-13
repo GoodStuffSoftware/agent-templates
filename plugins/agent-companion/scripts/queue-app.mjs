@@ -117,8 +117,8 @@ export function openWindow(url, { spawnFn = spawn, ...plan } = {}) {
 // ---------------------------------------------------------------- the server, wired
 
 /** Start the server with the real reader, view and outside sampler. Returns the server handle. */
-export async function startWired({ env = process.env, startServer = null, startHelper = null } = {}) {
-  const [{ resourceStatus, resolveBudgetConfig, overloadThreshold, budgetDir }, serverMod] = await Promise.all([
+export async function startWired({ env = process.env, startServer = null, startHelper = null, reap = null, outsideSeams = {}, enderSeams = {} } = {}) {
+  const [{ resourceStatus, resolveBudgetConfig, overloadThreshold, budgetDir, reapSettings }, serverMod] = await Promise.all([
     import('./ci-budget.mjs'),
     startServer ? Promise.resolve({ startQueueServer: startServer }) : importLib('server.mjs'),
   ]);
@@ -145,6 +145,10 @@ export async function startWired({ env = process.env, startServer = null, startH
     return viewMod.buildQueueView({ status, busyCores: lastBusy, cores: nCores, now: Date.now(), loadLimit, latch });
   };
 
+  // The operator's reap_never list: programs that are never ended. The sampler marks them protected, and End checks the list again.
+  let never = [];
+  try { never = reapSettings(reap ? { reap } : {}).never ?? []; } catch { never = []; }
+
   let outside = null;
   try {
     const mod = await importLib('outside.mjs');
@@ -152,7 +156,7 @@ export async function startWired({ env = process.env, startServer = null, startH
     if (osPlatform() === 'win32') {
       try { helper = (startHelper ?? (await import('./lib/win-proc.mjs')).startHelper)({ env }) ?? null; } catch { helper = null; }
     }
-    const sampler = mod.createOutsideSampler({ helper, now: Date.now });
+    const sampler = mod.createOutsideSampler({ helper, now: Date.now, never, ...outsideSeams });
     outside = {
       sample: (o) => sampler.sample(o),
       close: () => { try { sampler.close(); } finally { try { helper?.close(); } catch { /* gone */ } } },
@@ -174,7 +178,7 @@ export async function startWired({ env = process.env, startServer = null, startH
       // End (stage 3): a fresh outside reading, with the queue's own processes included so they show as protected.
       const ender = (await importLib('end.mjs')).createEnder({
         outsideView: async () => outside.sample({ leasePids: serverMod.leasePidsOf(await readFresh()) }),
-        only: controls.end?.only ?? null,
+        only: controls.end?.only ?? null, never, ...enderSeams,
       });
       actions = mod.createActions({ dir, readStatus: readFresh, ender, endOff: controls.end?.enabled === false ? (controls.end.why || true) : '' });
     }

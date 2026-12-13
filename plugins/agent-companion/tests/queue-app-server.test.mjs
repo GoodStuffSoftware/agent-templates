@@ -666,3 +666,30 @@ test('the answer to an action carries a view read after the action, not one that
     await slow;
   } finally { release(); await t.done(); }
 });
+
+// ---- finding: reap_never reaches the sampler and End
+
+test('startWired passes the operator reap_never list to the outside reading and End leaves that program alone', async () => {
+  const ledger = tmp('qa-never-');
+  const T = 1_700_000_000_000;
+  const rows = () => [
+    { pid: 910001, ppid: 1, name: 'zz-keepme.exe', exe: '', cmd: 'zz-keepme.exe --serve', creationTime: T, memMb: 10, cpuMs: 0 },
+    { pid: 910002, ppid: 1, name: 'zz-other.exe', exe: '', cmd: 'zz-other.exe', creationTime: T, memMb: 10, cpuMs: 0 },
+  ];
+  const killed = [];
+  const env = { CI_BUDGET_DIR: ledger, CI_LOCAL_LOCK_DIR: join(ledger, 'legacy-none') };
+  const srv = await startWired({
+    env, startHelper: () => null, reap: { policy: 'on', never: 'zz-keepme' },
+    outsideSeams: { snapshot: async () => rows(), primeMs: 5, exitHook: false, minSpanMs: 0 },
+    enderSeams: { kill: (t) => { killed.push(t.pid); return { ok: true }; } },
+  });
+  try {
+    const o = JSON.parse((await get(srv.port, srv.key, '/api/outside')).body);
+    const p = o.groups.flatMap((g) => g.procs).find((x) => x.pid === 910001);
+    assert.equal(p.protected, true);
+    assert.match(p.why, /never-end list/);
+    const r = await postJson(srv, { action: 'end', items: [{ pid: 910001, start: T }] });
+    assert.equal(r.json.ended, 0);
+    assert.deepEqual(killed, []);
+  } finally { await srv.close(); rmSync(ledger, { recursive: true, force: true }); }
+});

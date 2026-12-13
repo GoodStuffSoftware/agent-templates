@@ -425,3 +425,11 @@ test('End limited to one program file name: the fresh reading decides, whatever 
   const o2 = await none.execute(await none.prepare({ items: [{ pid: 102, start: 2000 }] }));
   assert.equal(o2.ended, 0);
 });
+
+test('vet leaves alone a process that matches the reap_never list, even when the view did not mark it', async () => {
+  const { parseNever } = await import('../scripts/lib/reaper.mjs');
+  const v = view([proc(101, 1000, { name: 'zz-keepme.exe', cmd: 'zz-keepme --serve' }), proc(102, 2000)]);
+  const r = vet([{ pid: 101, start: 1000 }, { pid: 102, start: 2000 }], v, null, null, parseNever('zz-keepme'));
+  assert.deepEqual(r.targets.map((t) => t.pid), [102]);
+  assert.match(r.leftAlone[0].why, /never-end list \(zz-keepme\)/);
+});
