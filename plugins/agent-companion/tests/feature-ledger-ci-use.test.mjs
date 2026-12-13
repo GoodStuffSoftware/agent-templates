@@ -2,7 +2,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './helpers.mjs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { codeIndexUse } from '../scripts/lib/feature-ledger-ci-use.mjs';
+import { scanTranscripts } from '../scripts/lib/feature-ledger-lib.mjs';
 
 const T0 = Date.parse('2026-12-01T00:00:00Z');
 const q = (sec, extra) => ({ action: 'query', session: 's1', _t: T0 + sec * 1000, source: 'cli', ...extra });
@@ -66,4 +70,44 @@ test('no rows and no calls: zeros and nulls, never a throw', () => {
   assert.equal(u.searches.n, 0);
   assert.equal(u.searches.share_answered, null);
   assert.equal(u.repeat.rate, null);
+});
+
+// Real transcripts through the scan: a worker file carries its own id on its calls, so a repeat is counted per agent.
+test('repeat per agent from transcripts: a worker file gives calls[].a; the main session and other workers do not count for each other', async () => {
+  const usage = { input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 1000, cache_creation_input_tokens: 100 };
+  const at = (sec) => new Date(T0 + sec * 1000).toISOString();
+  let n = 0;
+  const file = (steps) => steps.map(([sec, name, input]) => {
+    const id = `tu${++n}`;
+    return JSON.stringify({ type: 'assistant', timestamp: at(sec), message: { model: 'claude-sonnet-5-5', id: `m${n}`, usage, content: [{ type: 'tool_use', id, name, input }] } })
+      + '\n' + JSON.stringify({ type: 'user', timestamp: at(sec + 0.1), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'x' }] } });
+  }).join('\n') + '\n';
+  const ci = (w) => ['Bash', { command: `node code-index.mjs search ${w}` }];
+  const gr = (w) => ['Grep', { pattern: w }];
+  const dir = mkdtempSync(join(tmpdir(), 'ledger-ci-use-'));
+  try {
+    const proj = join(dir, 'projects', 'projA'); const subs = join(proj, 's1', 'subagents');
+    mkdirSync(subs, { recursive: true });
+    writeFileSync(join(subs, 'agent-w1.jsonl'), file([
+      [100, ...ci('beta')], [102, ...gr('other')], // worker w1, other term: no repeat
+      [301, ...gr('delta')], // w1 greps the main session's term: not a repeat of main's search, and not w1's own search
+    ]));
+    writeFileSync(join(subs, 'agent-w2.jsonl'), file([
+      [200, ...ci('gamma')], [201, ...gr('gamma')], // worker w2 repeats its own search: counts
+    ]));
+    // main: repeats its own alpha (counts); greps beta inside w1's next calls (must not count for w1); delta then another term (no repeat)
+    writeFileSync(join(proj, 's1.jsonl'), file([
+      [0, ...ci('alpha')], [2, ...gr('alpha')], [101, ...gr('beta')], [300, ...ci('delta')], [320, ...gr('epsilon')],
+    ]));
+    const scan = await scanTranscripts({ root: join(dir, 'projects'), since: T0 - 1000, until: T0 + 1e7 });
+    const calls = scan.calls.s1;
+    assert.deepEqual([...new Set(calls.filter((c) => c.s).map((c) => c.a))].sort(), ['agent-w1', 'agent-w2']);
+    assert.ok(calls.filter((c) => !c.s).every((c) => !c.a), 'main calls carry no agent id');
+    const rows = [q(0), q(100), q(200), q(300)].map((r) => ({ ...r, outcome: 'answered' }));
+    const u = codeIndexUse({ calls: scan.calls, rows });
+    assert.equal(u.searches.by_source.main.n, 2);
+    assert.equal(u.searches.by_source.worker.n, 2);
+    assert.equal(u.repeat.opportunities, 4);
+    assert.equal(u.repeat.events, 2, 'main alpha and w2 gamma only');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
