@@ -196,6 +196,7 @@ test('the page draws a reading with running, waiting and paused jobs, and the sa
 
 function boot(first, answers = {}, outside = null) {
   const doc = makeDom();
+  const win = { scrolls: [], scrollBy(x, y) { win.scrolls.push(y); } };
   const timers = [];
   const posts = [];
   const state = { view: first, outside };
@@ -211,14 +212,14 @@ function boot(first, answers = {}, outside = null) {
     const body = path === '/api/queue' ? state.view : path === '/api/outside' && state.outside ? state.outside : { ok: false, error: 'not tested' };
     return { status: 200, ok: true, json: async () => body, text: async () => '' };
   };
-  const sb = { module: { exports: {} }, document: doc, window: {}, location: { hash: '', pathname: '/', search: '' }, history: { replaceState() {} }, sessionStorage: { getItem: () => '', setItem() {} },
+  const sb = { module: { exports: {} }, document: doc, window: win, location: { hash: '', pathname: '/', search: '' }, history: { replaceState() {} }, sessionStorage: { getItem: () => '', setItem() {} },
     performance: { now: () => 0 }, fetch, Date, Map, Set, Math, Number, String, Array, Object, JSON, Promise, Boolean, console, clearTimeout() {}, setTimeout: (f) => timers.push(f) };
   runInNewContext(readFileSync(file, 'utf8'), sb, { filename: 'app.js' });
   const settle = () => new Promise((r) => setImmediate(r));
   const poll = async () => { timers.filter((f) => f.name === 'pollQueue').at(-1)(); await settle(); await settle(); };
   const pollOut = async () => { timers.filter((f) => f.name === 'pollOutside').at(-1)(); await settle(); await settle(); };
   const click = async (n) => { for (const f of n.listeners.click || []) f(); await settle(); await settle(); };
-  return { doc, state, posts, settle, poll, pollOut, timers, click, wait: doc.getElementById('waiting') };
+  return { doc, win, state, posts, settle, poll, pollOut, timers, click, wait: doc.getElementById('waiting') };
 }
 
 const cancelReading = (at, extra = {}) => {
@@ -535,4 +536,89 @@ test('the stand-in lists are as strict as a browser: no find, map or filter on t
   }
   assert.equal(typeof ul.children.forEach, 'undefined', 'an HTMLCollection has no forEach');
   assert.equal(typeof ul.childNodes.forEach, 'function');
+});
+
+// ---- the outside list keeps its order while a program is open or the mouse is over it ----
+
+const cg = (key, cores, memMb = 500, extra = {}) => group(key, [proc(key.length)], { cores, memMb, ...extra });
+const keysOf = (list) => Array.from(list.children).map((li) => li.dataset.key);
+const labelOf = (li) => li.querySelector('.label').textContent;
+
+test('a program open: a new reading keeps the order, numbers change in place, new ones go last, gone ones leave', async () => {
+  const t = boot(reading(2000), {}, outsideView([cg('app:a', 2), cg('app:b', 1.5), cg('app:c', 1)]));
+  await t.settle();
+  const list = t.doc.getElementById('groups');
+  const b = list.children[1];
+  b.querySelector('details').open = true;
+  t.state.outside = outsideView([cg('app:c', 4), cg('app:d', 3), cg('app:b', 2.5), cg('app:a', 0.5, 500)], 9000);
+  await t.pollOut();
+  assert.deepEqual(keysOf(list), ['app:a', 'app:b', 'app:c', 'app:d'], 'same order, the new program last');
+  assert.equal(list.children[1], b, 'the open row is the same element');
+  assert.equal(b.querySelector('.gcores').textContent, '2.5 cores', 'the numbers changed in place');
+  assert.match(t.doc.getElementById('outside-line').textContent, /The order is held while a program is open\.$/);
+  t.state.outside = outsideView([cg('app:c', 4), cg('app:d', 3), cg('app:b', 2.5)], 12000);
+  await t.pollOut();
+  assert.deepEqual(keysOf(list), ['app:b', 'app:c', 'app:d'], 'a program that is gone leaves');
+  b.querySelector('details').open = false;
+  t.state.outside = outsideView([cg('app:c', 4), cg('app:d', 3), cg('app:b', 2.5)], 15000);
+  await t.pollOut();
+  assert.deepEqual(keysOf(list), ['app:c', 'app:d', 'app:b'], 'sorted again at the first reading after the last one closed');
+  assert.doesNotMatch(t.doc.getElementById('outside-line').textContent, /order is held/);
+});
+
+test('the mouse over the list holds the order too, until it leaves', async () => {
+  const t = boot(reading(2000), {}, outsideView([cg('app:a', 2), cg('app:b', 1)]));
+  await t.settle();
+  const list = t.doc.getElementById('groups');
+  for (const f of list.listeners.mouseover) f({ target: list.children[0] });
+  t.state.outside = outsideView([cg('app:b', 3), cg('app:a', 2)], 9000);
+  await t.pollOut();
+  assert.deepEqual(keysOf(list), ['app:a', 'app:b']);
+  assert.doesNotMatch(t.doc.getElementById('outside-line').textContent, /order is held/, 'no program is open, so no note');
+  for (const f of list.listeners.mouseleave) f({});
+  t.state.outside = outsideView([cg('app:b', 3), cg('app:a', 2)], 12000);
+  await t.pollOut();
+  assert.deepEqual(keysOf(list), ['app:b', 'app:a']);
+});
+
+test('the folded rest keeps its members while held, and new programs join it', async () => {
+  const small = (k, c = 0.01, m = 50) => cg(k, c, m);
+  const t = boot(reading(2000), {}, outsideView([cg('app:a', 2), small('app:x'), small('app:y')]));
+  await t.settle();
+  const list = t.doc.getElementById('groups');
+  assert.equal(list.children.length, 2, 'one program and the folded rest');
+  list.children[0].querySelector('details').open = true;
+  t.state.outside = outsideView([cg('app:a', 2), cg('app:x', 3, 900), small('app:y'), small('app:z')], 9000);
+  await t.pollOut();
+  assert.equal(list.children.length, 2, 'x grew big but stays in the rest while held');
+  const rest = list.children[1];
+  assert.deepEqual(keysOf(rest.querySelector('ul.groups')), ['app:x', 'app:y', 'app:z']);
+  list.children[0].querySelector('details').open = false;
+  t.state.outside = outsideView([cg('app:a', 2), cg('app:x', 3, 900), small('app:y'), small('app:z')], 12000);
+  await t.pollOut();
+  assert.deepEqual(keysOf(list).slice(0, 2), ['app:x', 'app:a'], 'x gets its own row at the next free reading');
+});
+
+test('the open row keeps its place on screen when rows above it leave', async () => {
+  const t = boot(reading(2000), {}, outsideView([cg('app:a', 3), cg('app:b', 2), cg('app:c', 1)]));
+  await t.settle();
+  const list = t.doc.getElementById('groups');
+  const b = list.children[1];
+  b.querySelector('details').open = true;
+  b.getBoundingClientRect = () => ({ top: 100 * Array.from(list.children).indexOf(b) });
+  t.state.outside = outsideView([cg('app:b', 2), cg('app:c', 1)], 9000);
+  await t.pollOut();
+  assert.deepEqual(keysOf(list), ['app:b', 'app:c']);
+  assert.deepEqual(t.win.scrolls, [-100], 'the page scrolled by the difference');
+});
+
+test('the processes of an open program keep their order too', async () => {
+  const g = (a, b) => group('app:a', [proc(1, { cores: a }), proc(2, { cores: b })]);
+  const t = boot(reading(2000), {}, outsideView([g(0.9, 0.1)]));
+  await t.settle();
+  const li = t.doc.getElementById('groups').children[0];
+  li.querySelector('details').open = true;
+  t.state.outside = outsideView([g(0.1, 0.9)], 9000);
+  await t.pollOut();
+  assert.deepEqual(keysOf(li.querySelector('.procs')), ['1', '2']);
 });

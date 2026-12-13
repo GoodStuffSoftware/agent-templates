@@ -60,7 +60,7 @@ if (typeof document !== 'undefined') (() => {
   const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
     controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, deferredSince: null, pressed: false, hover: false, lastMove: null, pressTimer: 0, full: { shown: false, run: 0 },
     ask: null, cancelling: new Set(), stopBusy: false, stopMsg: null,
-    endAsk: null, endBusy: false, endMsg: null, endTimer: 0, outDeferred: null, outSince: null, outHover: false, outMove: null, outFresh: false, outAgain: false, lastOut: null };
+    endAsk: null, endBusy: false, endMsg: null, endTimer: 0, outDeferred: null, outSince: null, outHover: false, outMove: null, outFresh: false, outAgain: false, lastOut: null, listHover: false, outOrder: null };
 
   // ---------- small helpers ----------
 
@@ -1023,7 +1023,7 @@ if (typeof document !== 'undefined') (() => {
     renderOutside(v, true);
   }
 
-  function updateGroup(maxCores, inRest) {
+  function updateGroup(maxCores, inRest, holdOrder) {
     return (li, g) => {
       const sum = li.querySelector('summary');
       setText(sum.querySelector('.label'), g.name || g.key);
@@ -1041,7 +1041,12 @@ if (typeof document !== 'undefined') (() => {
       const w = `${pct(num(g.cores) || 0, maxCores)}%`;
       const inner = sum.querySelector('.gbar > span');
       if (inner.style.width !== w) inner.style.width = w;
-      const procs = sortedProcs(g);
+      let procs = sortedProcs(g);
+      if (holdOrder && li._pidOrder) {
+        const at = (p) => { const i = li._pidOrder.indexOf(p.pid); return i < 0 ? Infinity : i; };
+        procs = procs.slice().sort((a, b) => (at(a) === at(b) ? 0 : at(a) < at(b) ? -1 : 1));
+      }
+      li._pidOrder = procs.map((p) => p.pid);
       const shown = procs.slice(0, MAX_PROCS);
       li._g = g;
       li._shown = shown;
@@ -1092,6 +1097,30 @@ if (typeof document !== 'undefined') (() => {
   const SHOW_MB = 200;
   const REST_KEY = '__rest__';
 
+  const gKey = (g) => g.key || g.name;
+  const ORDER_HELD = 'The order is held while a program is open.';
+  const isBigGroup = (g) => (num(g.cores) || 0) >= SHOW_CORES || (num(g.memMb) || 0) >= SHOW_MB;
+  function splitGroups(groups) {
+    const big = groups.filter(isBigGroup);
+    return { big, small: groups.filter((g) => !big.includes(g)) };
+  }
+  // The programs as the last reading placed them: numbers change in place, new ones go to the end, gone ones leave.
+  function keepOrder(groups) {
+    const left = new Map(groups.map((g) => [gKey(g), g]));
+    const take = (keys) => keys.map((k) => { const g = left.get(k); left.delete(k); return g; }).filter(Boolean);
+    const big = take(app.outOrder.big);
+    const small = take(app.outOrder.small);
+    for (const g of left.values()) (small.length || !isBigGroup(g) ? small : big).push(g);
+    return { big, small };
+  }
+  // The first program row (or the folded rest) that is open, else null.
+  function openGroup() {
+    return Array.from(ui.groups.children).find((li) => { const d = li.querySelector('details'); return Boolean(d && d.open); }) || null;
+  }
+  function orderHeld() {
+    return app.listHover || Array.from(ui.groups.querySelectorAll('details')).some((d) => d.open);
+  }
+
   function makeRest() {
     const li = el('li', 'row rest');
     const d = el('details');
@@ -1104,13 +1133,13 @@ if (typeof document !== 'undefined') (() => {
     return li;
   }
 
-  function updateRest(li, small) {
+  function updateRest(li, small, holdOrder) {
     const cores = small.reduce((a, g) => a + (num(g.cores) || 0), 0);
     const mem = small.reduce((a, g) => a + (num(g.memMb) || 0), 0);
     const text = `${plural(small.length, 'more program', 'more programs')}, ${cores < 0.05 ? 'idle' : fmtCores(cores)}${cores < 0.05 ? ',' : ' and'} ${fmtMem(mem)} together`;
     setText(li.querySelector('summary .name'), text);
     const maxSmall = Math.max(0.01, ...small.map((g) => num(g.cores) || 0));
-    syncList(li.querySelector('ul.groups'), small, (g) => g.key || g.name, makeGroup, updateGroup(maxSmall, true));
+    syncList(li.querySelector('ul.groups'), small, (g) => g.key || g.name, makeGroup, updateGroup(maxSmall, true, holdOrder));
   }
 
   // A new reading waits while an End question is open or the mouse or keyboard is on an End control (see outsideMustWait).
@@ -1148,11 +1177,15 @@ if (typeof document !== 'undefined') (() => {
       : 'Nothing noticeable is used by processes too short-lived to list.');
     const span = num(view.spanMs);
     if (span) parts.push(`Measured over ${fmtDur(span)}.`);
-    setText(ui.outsideLine, parts.join(' '));
     const groups = (Array.isArray(view.groups) ? view.groups : []).slice().sort((a, b) => (num(b.cores) || 0) - (num(a.cores) || 0) || (num(b.memMb) || 0) - (num(a.memMb) || 0));
     // A group is worth a row of its own at 0.1 core or 200 MB; the rest folds into one last row that opens to the list.
-    const big = groups.filter((g) => (num(g.cores) || 0) >= SHOW_CORES || (num(g.memMb) || 0) >= SHOW_MB);
-    const small = groups.filter((g) => !big.includes(g));
+    // While a program is open or the mouse is over the list, the order and the folded rest stay as they were (see keepOrder).
+    const holdOrder = app.outOrder !== null && orderHeld();
+    const { big, small } = holdOrder ? keepOrder(groups) : splitGroups(groups);
+    app.outOrder = { big: big.map(gKey), small: small.map(gKey) };
+    const openNote = holdOrder && openGroup() !== null;
+    if (openNote) parts.push(ORDER_HELD);
+    setText(ui.outsideLine, parts.join(' '));
     const maxCores = Math.max(0.01, ...groups.map((g) => num(g.cores) || 0));
     const items = small.length ? big.concat([{ key: REST_KEY, rest: small }]) : big;
     // A question about a group or process that is gone, or controls that went off, is no question any more.
@@ -1160,8 +1193,15 @@ if (typeof document !== 'undefined') (() => {
       const ag = groups.find((g) => (g.key || g.name) === app.endAsk.key);
       if (!ag || !app.controls.enabled || (app.endAsk.pid !== null && !sortedProcs(ag).slice(0, MAX_PROCS).some((p) => p.pid === app.endAsk.pid && canEnd(p)))) app.endAsk = null;
     }
-    const upGroup = updateGroup(maxCores, false);
-    syncList(ui.groups, items, (g) => g.key || g.name, (g) => (g.rest ? makeRest() : makeGroup()), (li, g) => (g.rest ? updateRest(li, g.rest) : upGroup(li, g)), ui.outside.querySelector('summary'));
+    const upGroup = updateGroup(maxCores, false, holdOrder);
+    // The open row stays where it is on screen when rows above it come or go.
+    const anchor = holdOrder ? openGroup() : null;
+    const top = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect().top : null;
+    syncList(ui.groups, items, (g) => g.key || g.name, (g) => (g.rest ? makeRest() : makeGroup()), (li, g) => (g.rest ? updateRest(li, g.rest, holdOrder) : upGroup(li, g)), ui.outside.querySelector('summary'));
+    if (top !== null && anchor.isConnected && window.scrollBy) {
+      const moved = anchor.getBoundingClientRect().top - top;
+      if (Math.abs(moved) >= 1) window.scrollBy(0, moved);
+    }
     // The result line: in the group's row while the row is there, else at the head of the list.
     const inBig = Boolean(app.endMsg && big.some((g) => (g.key || g.name) === app.endMsg.key));
     const head = Boolean(app.endMsg) && !inBig;
@@ -1201,10 +1241,14 @@ if (typeof document !== 'undefined') (() => {
     ui.groups.addEventListener('mousemove', (e) => { if (app.outHover && e.target.closest && e.target.closest('.end-ctl')) app.outMove = Date.now(); });
     ui.groups.addEventListener('mouseout', (e) => {
       const to = e.relatedTarget;
+      if (!to || !ui.groups.contains(to)) app.listHover = false; // out of the list: the order may change again
       if (to && to.closest && to.closest('.end-ctl')) return;
       if (app.outHover) { app.outHover = false; flushOutside(); }
     });
     ui.groups.addEventListener('focusout', () => setTimeout(flushOutside, 0));
+    // The order of the programs stays while the mouse is over the list (and while one is open).
+    ui.groups.addEventListener('mouseover', () => { app.listHover = true; });
+    ui.groups.addEventListener('mouseleave', () => { app.listHover = false; });
     if (ui.waitingHead.setAttribute) ui.waitingHead.setAttribute('tabindex', '-1'); // a heading can take the focus when its list has no row left
     if (ui.runningHead.setAttribute) ui.runningHead.setAttribute('tabindex', '-1');
     ui.waiting.addEventListener('dragover', dragOver);
