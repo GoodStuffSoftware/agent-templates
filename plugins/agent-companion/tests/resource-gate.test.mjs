@@ -8,7 +8,7 @@ import { join, dirname, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { makeFixture, runHook, readJsonl, PLUGIN_ROOT, queueFreeEnv } from './helpers.mjs';
 import {
-  classifyCommand, scanCommand, wordsOf, rewriteCommand, wrapSegment, wrapLosesCwd, withTestConcurrency, gateDecision, bannedCommand, gateMode, gateDisabledByEnv, DEFAULT_GATE_MODE, rewriteNote, declaredPushClass, REWRITE_NOTE_MAX,
+  classifyCommand, scanCommand, wordsOf, rewriteCommand, wrapSegment, wrapLosesCwd, withTestConcurrency, gateDecision, bannedCommand, gateMode, gateDisabledByEnv, DEFAULT_GATE_MODE, rewriteNote, REWRITE_NOTE_MAX,
 } from '../hooks/lib/resource-gate.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
 
@@ -1312,127 +1312,12 @@ test('push-gate: with core.hooksPath set, git runs only that folder, so no fallb
   assert.deepEqual(classes('git -c core.hooksPath=.githooks push', fs), ['push-gate'], 'a -c path that holds a hook still gates');
 });
 
-// --- pushGate.repos: a declared light push takes its own class -----------------------
+// --- pushGate.repos: the approval check is tested in push-approval.test.mjs ---------
 
-const slashOf = (p) => resolve(p).replace(/\\/g, '/');
-const LIGHT_HOOK = '#!/bin/sh\nnode scripts/check.mjs\n';
-const lightRules = (repos, extra = {}) => ({
-  classes: [{ id: 'push-gate', box: 8 }, { id: 'push-light', box: 2 }, { id: 'lint', box: 3 }],
-  claudeHome: '/nonexistent-home', pushGate: { repos, ...extra },
-});
-const lightFs = (hook = LIGHT_HOOK, more = {}) => fakeFs({ '/work/app/.git/hooks/pre-push': hook, '/work/app/scripts/check.mjs': 'console.log("ok");\n', ...more }, ['/work/app/.git']);
-const declared = { [slashOf('/work/app')]: 'push-light' };
-const wtFs = (hook = LIGHT_HOOK, more = {}) => fakeFs({
-  '/main/.git/hooks/pre-push': hook,
-  '/main/.git/worktrees/wt/commondir': '../..\n',
-  '/work/app/.git': 'gitdir: /main/.git/worktrees/wt\n',
-  '/work/app/scripts/check.mjs': 'console.log("ok");\n',
-  ...more,
-}, ['/main/.git']);
-
-test('push-light: a declared repository whose hook shows no end-to-end tooling takes push-light', async () => {
-  const d = await pushDec(lightFs(), lightRules(declared));
-  assert.deepEqual(d.classes, ['push-light']);
-  assert.match(d.command, /--class push-light/);
-  assert.doesNotMatch(d.command, /--class push-gate/);
-});
-
-test('push-light: a linked worktree matches the main checkout entry', async () => {
-  const d = await pushDec(wtFs(), lightRules({ [slashOf('/main')]: 'push-light' }));
-  assert.deepEqual(d.classes, ['push-light']);
-  assert.match(d.command, /--class push-light/);
-});
-
-test('push-light: inside bash -c and with git -C', async () => {
-  const inner = await gateDecision("bash -c 'git push'", { cwd: CWD, mode: 'deny', env: {}, rulesInline: lightRules(declared), ...lightFs() });
-  assert.deepEqual(inner.classes, ['push-light']);
-  const dashC = await gateDecision('git -C /work/app push', { cwd: '/elsewhere', mode: 'deny', env: {}, rulesInline: lightRules(declared), ...lightFs() });
-  assert.deepEqual(dashC.classes, ['push-light']);
-});
-
-test('push-light: the key may use backslashes, a trailing slash, and on Windows any case', async () => {
-  const k = slashOf('/work/app');
-  assert.deepEqual((await pushDec(lightFs(), lightRules({ [k.replace(/\//g, '\\') + '\\']: 'push-light' }))).classes, ['push-light']);
-  assert.deepEqual((await pushDec(lightFs(), lightRules({ [k + '/']: 'push-light' }))).classes, ['push-light']);
-  const push = { repo: 'C:/Work/App', base: 'C:/Work/App', hookFile: 'C:/Work/App/.git/hooks/pre-push', hookOverridden: false };
-  const fs = fakeFs({ 'C:/Work/App/.git/hooks/pre-push': LIGHT_HOOK });
-  const rules = lightRules({ 'c:\\work\\app\\': 'push-light' });
-  assert.equal(declaredPushClass(rules, push, { ...fs, platform: 'win32' }).class, 'push-light');
-  assert.equal(declaredPushClass(rules, push, { ...fs, platform: 'linux' }).class, 'push-gate');
-});
-
-test('push-light: a veto keeps push-gate and the text names the word and the file', async () => {
-  const fs = lightFs(LIGHT_HOOK, { '/work/app/scripts/check.mjs': 'import "playwright";\n' });
-  const d = await pushDec(fs, lightRules(declared));
-  assert.deepEqual(d.classes, ['push-gate']);
-  assert.match(d.text, /playwright in scripts\/check\.mjs/);
-  const r = await gateDecision('git push', { cwd: CWD, mode: 'rewrite', env: {}, rulesInline: lightRules(declared), ...fs });
-  assert.equal(r.action, 'rewrite');
-  assert.deepEqual(r.classes, ['push-gate']);
-  assert.match(r.text, /playwright in scripts\/check\.mjs/);
-  assert.ok(r.text.length <= REWRITE_NOTE_MAX);
-});
-
-test('push-light: the shipped rules declare no repository and size push-light small, with no slot', () => {
+test('push-light: the shipped rules approve no repository and size push-light small, with no slot', () => {
   const j = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'config', 'resource-rules.json'), 'utf8'));
   assert.deepEqual(j.pushGate.repos, {});
   const c = j.classes.find((x) => x.id === 'push-light');
   assert.equal(c.box, 2);
   assert.equal(c.resources, undefined);
-});
-
-test('push-light: stays push-gate when the gate cannot tell', async () => {
-  const gate = async (fs, repos, rulesExtra) => (await pushDec(fs, lightRules(repos, rulesExtra))).classes;
-  const key = slashOf('/work/app');
-  // no entry, or an entry for another repository
-  assert.deepEqual(await gate(lightFs(), {}), ['push-gate']);
-  assert.deepEqual(await gate(lightFs(), { [slashOf('/other')]: 'push-light' }), ['push-gate']);
-  // a bad entry
-  for (const bad of ['no-such-class', '', null, 7, ['push-light'], { id: 'push-light' }]) assert.deepEqual(await gate(lightFs(), { [key]: bad }), ['push-gate'], JSON.stringify(bad));
-  const noBox = { ...lightRules(declared), classes: [{ id: 'push-gate', box: 8 }, { id: 'push-light' }] };
-  assert.deepEqual((await pushDec(lightFs(), noBox)).classes, ['push-gate']);
-  // the entry is ignored when the hook names E2E tooling, directly or through scripts
-  assert.deepEqual(await gate(lightFs('#!/bin/sh\nnpx playwright test\n'), declared), ['push-gate']);
-  const viaCi = lightFs('#!/bin/sh\nnpm run ci\n', { '/work/app/package.json': JSON.stringify({ scripts: { ci: 'node scripts/ci.mjs' } }), '/work/app/scripts/ci.mjs': 'run("npm run test:e2e")\n' });
-  assert.deepEqual(await gate(viaCi, declared), ['push-gate']);
-  const nested = lightFs('#!/bin/sh\nnpm run a\n', { '/work/app/package.json': JSON.stringify({ scripts: { a: 'npm run b', b: 'start-emulator --avd x' } }) });
-  assert.deepEqual(await gate(nested, declared), ['push-gate']);
-  const post = lightFs('#!/bin/sh\nnpm run lint\n', { '/work/app/package.json': JSON.stringify({ scripts: { lint: 'eslint .', postlint: 'npx playwright test' } }) });
-  assert.deepEqual(await gate(post, declared), ['push-gate']);
-  // a push next to another heavy command in bash -c keeps push-gate
-  const both = await gateDecision("bash -c 'git push && npx playwright test'", { cwd: CWD, mode: 'deny', env: {}, rulesInline: { ...lightRules(declared), classes: [...lightRules(declared).classes, { id: 'e2e-spec', box: 5 }] }, ...lightFs() });
-  assert.ok(both.classes.includes('push-gate'), both.classes.join(','));
-  assert.ok(!both.classes.includes('push-light'), both.classes.join(','));
-  // -c core.hooksPath names a different hook from the declared one
-  const other = lightFs(LIGHT_HOOK, { '/work/app/other/pre-push': LIGHT_HOOK });
-  const hp = await gateDecision('git -c core.hooksPath=other push', { cwd: CWD, mode: 'deny', env: {}, rulesInline: lightRules(declared), ...other });
-  assert.deepEqual(hp.classes, ['push-gate']);
-  // the hook cannot be read, a limit is hit, a read fails part-way
-  const unreadable = { exists: lightFs().exists, read: () => { throw new Error('EACCES'); } };
-  assert.deepEqual(await gate(unreadable, declared), ['push-gate']);
-  const big = lightFs(LIGHT_HOOK, { '/work/app/scripts/check.mjs': 'x'.repeat(300 * 1024) });
-  assert.deepEqual(await gate(big, declared), ['push-gate']);
-  const many = lightFs(Array.from({ length: 40 }, (_, i) => `node scripts/s${i}.mjs`).join('\n'), Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`/work/app/scripts/s${i}.mjs`, '1'])));
-  assert.deepEqual(await gate(many, declared), ['push-gate']);
-  const base = lightFs(LIGHT_HOOK);
-  const flaky = { exists: base.exists, read: (f) => { if (/check\.mjs$/.test(String(f))) throw new Error('EIO'); return base.read(f); } };
-  assert.deepEqual(await gate(flaky, declared), ['push-gate']);
-});
-
-test('push-light: an evidence word in a comment is no veto, a path built at run time is none either', async () => {
-  const commented = lightFs('#!/bin/sh\n# no playwright here\nnode scripts/check.mjs\n', { '/work/app/scripts/check.mjs': '// e2e lives elsewhere\n/* playwright */\nconsole.log(1);\n' });
-  assert.deepEqual((await pushDec(commented, lightRules(declared))).classes, ['push-light']);
-  const runtime = lightFs('#!/bin/sh\nnode "$ROOT/scripts/run.mjs"\n');
-  assert.deepEqual((await pushDec(runtime, lightRules(declared))).classes, ['push-light']);
-});
-
-test('push-light: light and self-leasing hooks, ci-local and trustSelfLeasingHooks false keep their results with an entry', async () => {
-  const entry = lightRules(declared);
-  assert.equal((await pushDec(lightFs('#!/bin/sh\necho hi\n'), entry)).action, 'none');
-  const selfLeasing = await pushDec(lightFs(SELF_LEASING_HOOK), entry);
-  assert.equal(selfLeasing.action, 'none');
-  assert.match(selfLeasing.note, /leases its own steps/);
-  assert.deepEqual((await pushDec(lightFs(SELF_LEASING_HOOK), lightRules(declared, { trustSelfLeasingHooks: false }))).classes, ['push-gate']);
-  const ci = await pushDec(lightFs(LIGHT_HOOK, { '/work/app/scripts/ci-local.mjs': '' }), entry);
-  assert.deepEqual(ci.classes ?? [], []);
 });
