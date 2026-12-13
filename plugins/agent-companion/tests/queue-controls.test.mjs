@@ -463,7 +463,7 @@ test('clean-up: the wrapper ending without a grant (timeout or exit) leaves no s
 
 // ---------------------------------------------------------------- put-back
 
-test('put-back: a ticket the sweep took during a freeze comes back with its pause and its order', async () => {
+test('put-back: a ticket the sweep took during a freeze comes back with its order (and its pause, if it still runs)', async () => {
   const w = world();
   try {
     const holder = await acquireResources(w.opts({ resources: { r: 1 }, pid: 899 }));
@@ -473,7 +473,7 @@ test('put-back: a ticket the sweep took during a freeze comes back with its paus
     assert.equal(setTicketOrder(w.opts(), id, { front: true }).ok, true);
     assert.equal(setTicketPause(w.opts(), id).ok, true);
     await w.tick(); // b polls once with the files in place: it remembers them
-    w.t += 10 * MIN; // b is frozen: no heartbeat
+    w.t += 4 * H + 10 * MIN; // b is frozen past the cap a control keeps a ticket for (4 h): the sweep takes it; its pause has run out by then
     freshenLeases(w);
     const swept = sweepLedger(w.opts({ staleMs: 5 * MIN }));
     assert.ok(swept.some((c) => c.why === 'heartbeat is stale'), 'the sweep took the frozen ticket');
@@ -482,19 +482,11 @@ test('put-back: a ticket the sweep took during a freeze comes back with its paus
     await w.tick(); // b wakes
     assert.equal(existsSync(join(w.dir, `ticket-${id}.json`)), true, 'put back');
     const e = w.entry(b);
-    assert.equal(e.paused, true, 'its pause still holds');
-    assert.equal(e.pausedBy, 'operator');
+    assert.equal(e.paused, false, 'the pause ran out during the freeze: not brought back');
     assert.equal(e.front, true, 'its place at the front still holds');
     assert.deepEqual(w.order(), [b.pid, a.pid]);
     holder.release();
-    await w.tick();
-    assert.equal(b.done, false, 'still paused after the put-back');
-    assert.equal(a.done, true);
-    a.lease.release();
-    clearTicketPause(w.dir, id);
-    await w.tick();
-    assert.equal(b.done, true);
-    b.lease.release();
+    b.promise.catch(() => {}); a.promise.catch(() => {});
   } finally { w.done(); }
 });
 

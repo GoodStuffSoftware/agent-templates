@@ -1066,6 +1066,15 @@ function restoreCtl(ctx, id, cache) {
   if (orderOf(cache.order)) put('order', cache.order);
   return wrote;
 }
+// A ticket of a living wrapper that carries an operator control the sweep must not take (see readState).
+function ctlHolds(ctx, e) {
+  if (!e.ctl && !e.paused) return false;
+  if (!(e.cancel || e.paused || e.sortAt > 0 || e.front)) return false;
+  const hb = Math.max(num(e.heartbeatAt), num(e.createdAt));
+  return ctx.now() - hb < MAX_PAUSE_MS;
+}
+// The job's own entry among the tickets the sweep left out of the live list (stale, kept for a control on it).
+const ownStale = (state, id) => (state.stale ?? []).find((s) => s.type === 'ticket' && s.id === id) ?? null;
 const ctlCacheOf = (e) => (e && (e.pauseRaw || e.orderRaw) ? { pause: e.pauseRaw ?? null, order: e.orderRaw ?? null } : null);
 
 // The reservation (if any) that keeps a request with `group` from taking one of `names` now.
@@ -1272,7 +1281,10 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
       const why = staleReason(ctx, e);
       if (why) {
         staleEntries.push({ ...e, type: 'ticket', stale: why });
-        if (reclaim) {
+        // A frozen wrapper (live pid, stale heartbeat) keeps its ticket while the operator's cancel, pause or order is on it: the
+        // sweep would take the file with the control, and the job would run on as if it had never been given. Up to the pause cap.
+        const keepControlled = why === 'heartbeat is stale' && ctlHolds(ctx, e);
+        if (reclaim && !keepControlled) {
           if (dropFile(file, ...ticketSideFiles(ctx.dir, m[1]))) {
             reclaimed.push({ type: 'ticket', pid: e.pid, worktree: e.worktree, why });
             noteClear(ctx, e, 'ticket', ruleFor(why, 'ticket'), { why, pid: e.pid, ...(num(e.createdAt) > 0 ? { enqueuedAt: num(e.createdAt), waitedMs: Math.max(0, ctx.now() - num(e.createdAt)) } : {}) });
@@ -3000,7 +3012,12 @@ export async function acquireResources(opts = {}) {
       if (pos >= 0) ctlCache = ctlCacheOf(state.tickets[pos]);
       if (pos >= 0 && state.tickets[pos].cancel) throw cancelError(state.tickets[pos].cancel); // cancelled while it waited: nothing was granted
       if (pos < 0) { // reclaimed during a freeze: put it back, keeping its place (and its pause and order)
+        const kept = ownStale(state, id); // a ticket the sweep kept for a control on it (frozen past the limit, wrapper alive)
+        if (kept?.cancel) throw cancelError(kept.cancel);
+        if (kept) ctlCache = ctlCacheOf(kept) ?? ctlCache;
         const restored = restoreCtl(ctx, id, ctlCache); // before the ticket, so no poller sees it unpaused
+        if (kept) { try { writeAtomic(ctx, ticketFile, { ...ticket, heartbeatAt: ctx.now() }); } catch { /* raced */ } state = readState(ctx, { reclaim: false }); pos = state.tickets.findIndex((q) => q.id === id); }
+        else
         try { writeFileSync(ticketFile, JSON.stringify({ ...ticket, heartbeatAt: ctx.now() }), { flag: 'wx' }); } catch { /* raced */ }
         if (restored) { state = readState(ctx, { reclaim: false }); pos = state.tickets.findIndex((q) => q.id === id); }
         if (pos < 0) pos = placeAmong(state.tickets, { ...ticket, ...(orderOf(ctlCache?.order) ?? {}) });
@@ -3020,7 +3037,7 @@ export async function acquireResources(opts = {}) {
           const s = readState(ctx, { reclaim: true });
           // The cancel is decided here, under the same lock the setter takes: either it is on the ticket now and nothing is granted,
           // or the grant below completes (lease, then ticket gone) before the setter looks, and the setter refuses.
-          const mineNow = s.tickets.find((q) => q.id === id);
+          const mineNow = s.tickets.find((q) => q.id === id) ?? ownStale(s, id);
           if (mineNow?.cancel) return { cancelled: mineNow.cancel };
           const f = evaluateFit(ctx, s, req, id, external, load);
           if (!f.ok) return { reasons: f.reasons, shown: f.shown, policy: f.policy, blockedBy: f.blockedBy };
@@ -3079,7 +3096,8 @@ export async function acquireResources(opts = {}) {
       if (!policy && waited >= maxWait) { // no unbounded wait: go on over budget, but never over an exclusive lane
         const over = withAdmit(ctx, () => {
           const s = readState(ctx, { reclaim: true });
-          if (s.tickets.find((q) => q.id === id)?.cancel) return { cancelled: s.tickets.find((q) => q.id === id).cancel };
+          const mc = (s.tickets.find((q) => q.id === id) ?? ownStale(s, id))?.cancel;
+          if (mc) return { cancelled: mc };
           if (s.stop) return { stopped: true }; // the bounded wait never starts a job while the operator has stopped new ones
           const held = namedHeld(s);
           const blocked = []; const overCap = [];
