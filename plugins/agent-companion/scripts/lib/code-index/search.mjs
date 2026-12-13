@@ -584,7 +584,8 @@ export function search(db, query, opts = {}) {
   if (res.empty) res.fallback = `no index matches; fall back to grep -rn "${q.replace(/"/g, '\\"')}" ${opts.path || '.'}`;
   // An empty definition or reference answer means nothing while symbols are off or still filling: say so (0.36.18 hid exactly this).
   // With hits the note comes only while the symbols are still filling (the answer may miss definitions not yet indexed); never otherwise.
-  if (kind === 'def' || kind === 'refs' || kind === 'any') { const n = symbolsNote(db, opts, !res.empty); if (res.empty || n) res.symbolsNote = n; }
+  // The count is of the repositories this search covered, not of every repository in the store.
+  if (kind === 'def' || kind === 'refs' || kind === 'any') { const n = symbolsNote(db, opts, !res.empty, [...new Set(sc.views.map((v) => v.repo_id))]); if (res.empty || n) res.symbolsNote = n; }
 
   // enrich the page only: lessons count (defs) and snippets (text), then drop internals
   // "also in N worktrees" counts every live view of the repo carrying the blob, in scope or not
@@ -608,8 +609,8 @@ export function search(db, query, opts = {}) {
 }
 
 /** One line on why an empty symbol answer may be wrong ('' when symbols are on and complete, or when the state cannot be read). Never throws. */
-function symbolsNote(db, opts = {}, fillingOnly = false) {
-  try { const s = symbolsState(db, { dir: opts.grammarsDir, cfg: opts.grammarsCfg }); return fillingOnly && s.state !== 'filling' ? '' : s.hint || ''; } catch { return ''; }
+function symbolsNote(db, opts = {}, fillingOnly = false, repoIds = null) {
+  try { const s = symbolsState(db, { dir: opts.grammarsDir, cfg: opts.grammarsCfg, repoIds: repoIds && repoIds.length ? repoIds : null }); return fillingOnly && s.state !== 'filling' ? '' : s.hint || ''; } catch { return ''; }
 }
 
 // ---------- output ----------
@@ -731,7 +732,7 @@ export function outline(db, file, opts = {}) {
   if (!rows.length) {
     try {
       const c = db.prepare('SELECT lang, parse FROM content WHERE content_id = ?').get(vf.content_id);
-      if (c && c.lang && c.parse !== 'ok') out.symbolsNote = symbolsNote(db, opts);
+      if (c && c.lang && c.parse !== 'ok') out.symbolsNote = symbolsNote(db, opts, false, [view.repo_id]);
     } catch { /* no note */ }
   }
   return out;

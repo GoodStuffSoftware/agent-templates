@@ -6,6 +6,7 @@ import { makeFixture } from './helpers.mjs';
 import { join } from 'node:path';
 import { mkdirSync, writeFileSync, statSync, readFileSync, utimesSync } from 'node:fs';
 import { sqliteAvailable, openCodeDb, closeDb, internName, codeDbPath } from '../scripts/lib/code-index/db.mjs';
+import { symbolsState } from '../scripts/lib/code-index/symbols-state.mjs';
 import { symbolFtsText, tokenString } from '../scripts/lib/code-index/tokens.mjs';
 import { compressText, ftsText } from '../scripts/lib/code-index/transcripts.mjs';
 import {
@@ -607,16 +608,66 @@ test('text mode says so when the store changed between two pages of one cursor',
   assert.doesNotMatch(formatSearch(base).text, /index changed/);
 });
 
+/** A python file stored without symbols (waits for the fill), held by the live view of repo `key` (or by none when key is null). */
+function pendingRow(fx, oid, key, { state } = {}) {
+  const w = openCodeDb();
+  try {
+    const cid = Number(w.prepare('INSERT INTO content(oid,lang,size,parse,indexed_at) VALUES(?,?,?,?,?)').run(oid, 'python', 10, 'idents-only', 1).lastInsertRowid);
+    if (key) {
+      const v = w.prepare('SELECT v.view_id, v.repo_id, v.path FROM view v JOIN repo r ON r.repo_id = v.repo_id WHERE r.key = ? ORDER BY v.view_id').get(key);
+      let viewId = v.view_id;
+      // a view that is no longer live (its worktree was retired): a second view row of the same repository
+      if (state) viewId = Number(w.prepare('INSERT INTO view(repo_id,path,kind,branch,head,synced_at,state) VALUES(?,?,?,?,?,?,?)').run(v.repo_id, `${v.path}-${oid}`, 'worktree', 'x', 'h', 1, state).lastInsertRowid);
+      w.prepare('INSERT INTO view_file(view_id,path,content_id) VALUES(?,?,?)').run(viewId, `pending/${oid}.py`, cid);
+    }
+    return cid;
+  } finally { closeDb(w); }
+}
+
+/** A grammar folder with the runtime and python installed (the parser is "on"), the way the filling note needs it. */
+function pyGrammars(fx) {
+  const gdir = join(fx.dir, 'grammars');
+  const cfg = { schema: 1, registry: 'x', runtime: { package: 'rt', version: '1.0.0', integrity: 'i1', files: ['rt.js', 'rt.wasm'], entry: 'rt.js', wasm: 'rt.wasm' }, grammars: { py: { package: 'gpy', version: '1.0.0', integrity: 'i2', languages: { python: { wasm: 'py.wasm', extensions: ['.py'] } } } } };
+  const mkPin = (folder, files) => { const d = join(gdir, folder); mkdirSync(d, { recursive: true }); for (const f of files) writeFileSync(join(d, f), ''); return d; };
+  return { gdir, cfg, mkPin, install: () => { writeFileSync(join(mkPin('rt@1.0.0', ['rt.js', 'rt.wasm']), '.verified'), 'i1'); writeFileSync(join(mkPin('gpy@1.0.0', ['py.wasm']), '.verified'), 'i2'); } };
+}
+
+test('the "still filling" note counts only files a live view of the searched repository holds', { skip }, () => {
+  const fx = makeFixture();
+  try {
+    const dirBig = manyDefs(fx, 3);
+    // a second repository with its own defs and its own waiting file
+    const w = openCodeDb();
+    const rid = Number(w.prepare('INSERT INTO repo(common_dir,key,main_path,main_branch,stack,seen_at) VALUES(?,?,?,?,?,?)').run(join(fx.dir, 'other', '.git'), 'org/other', join(fx.dir, 'other'), 'main', '[]', 1).lastInsertRowid);
+    w.prepare('INSERT INTO view(repo_id,path,kind,branch,head,synced_at) VALUES(?,?,?,?,?,?)').run(rid, join(fx.dir, 'other'), 'main', 'main', 'h', 1);
+    closeDb(w);
+    const g = pyGrammars(fx); g.install();
+    const opts = { kind: 'def', cwd: dirBig, grammarsDir: g.gdir, grammarsCfg: g.cfg };
+    const note = (r) => /symbols are still filling \((\d+) file/.exec(formatSearch(r).text)?.[1] || null;
+    const db = openSearchDb();
+    try {
+      // a waiting file that no live view holds (its folder is gone: a retired view), and one that a view of ANOTHER repository holds
+      pendingRow(fx, 'nobody-1', null);
+      pendingRow(fx, 'gone-view-1', 'org/other', { state: 'gone' });
+      assert.equal(note(search(db, 'handleEvent0', opts)), null, 'files without a live view are not "to go"');
+      pendingRow(fx, 'elsewhere-1', 'org/other');
+      pendingRow(fx, 'elsewhere-2', 'org/other');
+      assert.equal(note(search(db, 'handleEvent0', opts)), null, 'files of another repository are not "to go" in this search');
+      pendingRow(fx, 'mine-1', 'org/big');
+      assert.equal(note(search(db, 'handleEvent0', opts)), '1', 'only the searched repository\'s own waiting file counts');
+      // the other repository, searched from its own folder, counts its own two live files and nothing of the first repository
+      assert.equal(note(search(db, 'noSuchNameAnywhere', { ...opts, cwd: join(fx.dir, 'other') })), '2');
+      // status keeps the total over all repositories, but only of live ones: 2 + 1, not the 5 stored rows
+      assert.equal(symbolsState(db, { dir: g.gdir, cfg: g.cfg }).pending, 3);    } finally { closeDb(db); }
+  } finally { fx.cleanup(); }
+});
+
 test('a definition answer with hits says so while symbols are still being filled, and only then', { skip }, () => {
   const fx = makeFixture();
   try {
     const dir = manyDefs(fx, 3);
-    const w = openCodeDb();
-    w.prepare('INSERT INTO content(oid,lang,size,parse,indexed_at) VALUES(?,?,?,?,?)').run('pending-1', 'python', 10, 'idents-only', 1);
-    closeDb(w);
-    const gdir = join(fx.dir, 'grammars');
-    const cfg = { schema: 1, registry: 'x', runtime: { package: 'rt', version: '1.0.0', integrity: 'i1', files: ['rt.js', 'rt.wasm'], entry: 'rt.js', wasm: 'rt.wasm' }, grammars: { py: { package: 'gpy', version: '1.0.0', integrity: 'i2', languages: { python: { wasm: 'py.wasm', extensions: ['.py'] } } } } };
-    const mkPin = (folder, files) => { const d = join(gdir, folder); mkdirSync(d, { recursive: true }); for (const f of files) writeFileSync(join(d, f), ''); return d; };
+    pendingRow(fx, 'pending-1', 'org/big');
+    const { gdir, cfg, mkPin } = pyGrammars(fx);
     const db = openSearchDb();
     try {
       const none = search(db, 'handleEvent0', { kind: 'def', cwd: dir, grammarsDir: gdir, grammarsCfg: cfg });

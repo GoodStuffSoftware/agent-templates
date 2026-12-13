@@ -849,26 +849,36 @@ function staleSql(lang) {
  * Returns { pending: n, waiting: n, tried: n, byLanguage: {lang: n}, waitingLanguages: [lang], reread: n }:
  * pending = rows without symbols a refill can take now, waiting = rows of languages whose grammar is not installed, tried = rows given up on,
  * reread = rows that have symbols from an older query set (see isStaleRow); a refill takes those too, so its work is pending + reread.
+ * Every count is of rows some live folder holds: without one no refill can read the row, and counting it would start a worker at every sweep
+ * for nothing (and put "N file(s) to go" into answers about files nobody has any more). The row is counted again once a folder holds it
+ * (view_file_content makes the lookup one index probe per row).
+ * opts.repoIds: count only rows a live folder of one of these repositories holds (a search asks about the repository it searched).
+ * opts.reread: false leaves `reread` at 0 and skips its scans (they are the costly part; only the refill worker needs the number).
  */
-export function refillCounts(db, languages = []) {
+export function refillCounts(db, languages = [], { repoIds = null, reread = true } = {}) {
   const ready = new Set(languages);
   const out = { pending: 0, waiting: 0, tried: 0, byLanguage: {}, waitingLanguages: [], reread: 0 };
-  const langs = db.prepare(`SELECT lang, COUNT(*) AS n FROM content WHERE ${WITHOUT} GROUP BY lang`).all();
-  const tried = db.prepare(`SELECT COUNT(*) AS n FROM content WHERE ${WITHOUT} AND lang = ? AND parser = ?`);
+  const held = heldByLive(repoIds);
+  const langs = db.prepare(`SELECT lang, COUNT(*) AS n FROM content WHERE ${WITHOUT} AND ${held} GROUP BY lang`).all();
+  const tried = db.prepare(`SELECT COUNT(*) AS n FROM content WHERE ${WITHOUT} AND lang = ? AND parser = ? AND ${held}`);
   for (const { lang, n } of langs) {
     if (!ready.has(lang)) { out.waiting += Number(n); out.waitingLanguages.push(lang); continue; }
     const t = Number(tried.get(lang, triedMarker(lang)).n);
     out.tried += t;
     if (Number(n) - t > 0) { out.pending += Number(n) - t; out.byLanguage[lang] = Number(n) - t; }
   }
-  for (const lang of ready) {
+  // The status line and the search note do not use `reread`: they ask for { reread: false } and skip the scans of the whole store it takes.
+  for (const lang of reread ? ready : []) {
     const cond = staleSql(lang);
-    // Only a row some live folder holds: without one no refill can read it, and counting it would start a worker at every sweep for nothing.
-    // The row is counted again once a folder holds it (view_file_content makes the lookup one index probe per stale row).
-    if (cond) out.reread += Number(db.prepare(`SELECT COUNT(*) AS n FROM content WHERE lang = ? AND ${cond}
-      AND EXISTS (SELECT 1 FROM view_file vf JOIN view v ON v.view_id = vf.view_id WHERE vf.content_id = content.content_id AND v.state = 'live')`).get(lang).n);
+    if (cond) out.reread += Number(db.prepare(`SELECT COUNT(*) AS n FROM content WHERE lang = ? AND ${cond} AND ${held}`).get(lang).n);
   }
   return out;
+}
+
+/** SQL condition on a content row: some live view (of one of repoIds when given) holds a file with it. */
+function heldByLive(repoIds = null) {
+  const ids = Array.isArray(repoIds) ? repoIds.map(Number).filter(Number.isInteger) : null;
+  return `EXISTS (SELECT 1 FROM view_file vf JOIN view v ON v.view_id = vf.view_id WHERE vf.content_id = content.content_id AND v.state = 'live'${ids ? ` AND v.repo_id IN (${ids.length ? ids.join(',') : 'NULL'})` : ''})`;
 }
 
 /**
@@ -891,7 +901,7 @@ export async function refillPrepare(db, opts = {}) {
     if (rows.length >= limit) break;
     const stale = staleSql(lang);
     rows.push(...db.prepare(`SELECT content_id, oid, lang, size, parser, parse FROM content WHERE lang = ? AND content_id > ?
-      AND ((${WITHOUT} AND COALESCE(parser, '') <> ?)${stale ? ` OR ${stale}` : ''}) ORDER BY content_id LIMIT ?`)
+      AND ((${WITHOUT} AND COALESCE(parser, '') <> ?)${stale ? ` OR ${stale}` : ''}) AND ${heldByLive()} ORDER BY content_id LIMIT ?`)
       .all(lang, cursors.get(lang) ?? 0, triedMarker(lang), limit - rows.length));
   }
   const places = db.prepare(`SELECT v.path AS root, vf.path, vf.mtime_ms, vf.size FROM view_file vf JOIN view v ON v.view_id = vf.view_id
