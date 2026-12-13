@@ -13,4 +13,8 @@ void run() {
   Box<int>::from(12);
   ::global(13);
   std::vector<int>::size_type size = 0;
+  auto a = static_cast<int>(x);
+  auto b = reinterpret_cast<char*>(p);
+  auto c = dynamic_cast<D*>(p);
+  auto d = const_cast<E*>(p);
 }

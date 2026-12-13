@@ -209,6 +209,7 @@ test('C++ calls: every call line gives exactly one row, and a type name is not a
   assert.equal(calls.length, Object.keys(CPP_CALLS).length);
   assert.equal(new Set(calls.map((x) => `${x.line}:${x.name}`)).size, calls.length);
   assert.ok(!calls.some((x) => x.line === 15), 'a template type is not a call');
+  assert.ok(!calls.some((x) => x.line >= 16 && x.line <= 19), 'a cast is not a call');
 });
 
 test('the query revision is per language: only cpp moved', async (t) => {
