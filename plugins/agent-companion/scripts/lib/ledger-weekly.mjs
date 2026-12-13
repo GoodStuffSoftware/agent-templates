@@ -1,6 +1,7 @@
 // Weekly feature ledger run (0.34.0, ADR 0010). The scout has no weekly cadence of its own, so the run is a 7-day freshness check:
 // when the newest ledger-*.json under <state>/ledger is older than 7 days (or none exists), the scout starts
-// scripts/feature-ledger.mjs --html as a detached, hidden background process through the resource queue and never waits for it.
+// scripts/weekly-ledger-run.mjs as a detached, hidden background process through the resource queue and never waits for it. That process
+// writes the knowledge repeat list (scripts/lib/knowledge-repeats.mjs, no model call) and then runs scripts/feature-ledger.mjs --html.
 // At most one attempt per 6 hours. The scout then reports the deprecation candidates of the newest ledger as a signal.
 // AGENT_COMPANION_DAILY_CHECKUP_NO_LAUNCH (the suite sets it) forbids the launch; the plugin option feature_ledger (default true) switches it off.
 // The queue run waits at most 3600 s for the box, so a busy box never stacks up ledger runs.
@@ -44,7 +45,7 @@ export function launchLedger({ nowT = Date.now(), spawnFn = spawn, dir = ledgerD
   try { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'weekly-attempt.json'), JSON.stringify({ at: nowT })); } catch { return { launched: false, reason: 'state-unwritable' }; }
   try {
     const child = spawnFn(process.execPath, [join(here, '..', 'resource-queue.mjs'), 'run', '--resource', 'box:4', '--max-wait', '3600', '--label', 'feature-ledger-weekly', '--',
-      process.execPath, join(here, '..', 'feature-ledger.mjs'), '--html'], { detached: true, stdio: 'ignore', windowsHide: true, env: process.env });
+      process.execPath, join(here, '..', 'weekly-ledger-run.mjs'), '--html'], { detached: true, stdio: 'ignore', windowsHide: true, env: process.env });
     if (child && typeof child.unref === 'function') child.unref();
     return { launched: true };
   } catch { return { launched: false, reason: 'spawn-failed' }; }

@@ -3,6 +3,7 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadKnowledge } from '../../../hooks/lib/knowledge-store.mjs';
+import { originAllowed } from '../../../hooks/lib/knowledge-hook-mode.mjs';
 import { stateDir } from '../../../hooks/lib/context.mjs';
 import { operatorLeakContext, sanitizeRecord, sanitizeText } from '../knowledge-public.mjs';
 
@@ -11,7 +12,7 @@ export const PROPOSALS_FILE = 'knowledge-public-proposals.json';
 export function buildProposals(records, ctx = operatorLeakContext()) {
   const proposals = []; const refused = [];
   for (const r of records) {
-    if (r.builtin || r.status !== 'active' || (r.scope?.level || 'global') !== 'global') continue;
+    if (r.builtin || !originAllowed(r) || r.status !== 'active' || (r.scope?.level || 'global') !== 'global') continue;
     const res = sanitizeRecord(r, ctx);
     if (res.ok) proposals.push({ from: sanitizeText(r.id, ctx).text, proposal: res.proposal, changes: res.changes });
     else refused.push({ id: r.id, reason: res.reason });

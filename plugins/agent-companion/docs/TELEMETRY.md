@@ -901,7 +901,7 @@ In `telemetry/`:
 | `knowledge-drops.jsonl` | the store when a record in `knowledge.json` is invalid and left out | `at`, `event: "record-dropped"`, `id`, `errors`, `source_file` |
 | `knowledge-frustration.jsonl` | the capture hook, one row per frustration hit | `ts`, `session_id`, `patterns` (ids), `score`, `excerpt` (at most 120 chars), `records`, `dropped`, `shadow` |
 | `knowledge-capture-errors.jsonl` | the capture hook on any error (it then captures nothing) | `ts`, `session_id`, `where`, `error` (at most 200 chars) |
-| `knowledge-promotions.jsonl` | `knowledge.mjs promote`, `promote --auto`, `demote` | `action` (`promote`, `activate`, `auto-promote`, `pending-activate`, `pending-retire`, `demote`), `id`, and `from`, `via`, `reason` or `restored` where they apply |
+| `knowledge-promotions.jsonl` | `knowledge.mjs promote`, `demote` | `action` (`promote`, `demote`; files from before 2026-12-13 also hold `activate`, `auto-promote`, `pending-activate` and `pending-retire`), `id`, and `from`, `reason` or `restored` where they apply |
 | `knowledge-ignored.jsonl` | `knowledge.mjs ignored <id>` | `id`, optional `note` and `session_id` |
 
 In `state/`:
@@ -913,7 +913,10 @@ In `state/`:
 | `knowledge-baseline.json` | `knowledge.mjs cost baseline` | today's measured rule-delivery cost per session (lead and worker medians and p90, weekly total) |
 | `knowledge-public-proposals.json` | `knowledge.mjs export-public` | sanitized proposals from active global records; never written into a repo |
 | `knowledge-digest-shown.json` | the session-start digest line | what was last shown, so the line appears once per session and only when its text changed |
+| `ledger/repeats-<date>.json` | the weekly background run, before the feature ledger | the repeat list of that week: at most ten problems that two or more lead sessions reported, with counts, cost and a suggested fix ([KNOWLEDGE.md](KNOWLEDGE.md#the-repeat-list)) |
 | `knowledge-drops-seen.json` | the store | which dropped records were already logged, so `knowledge-drops.jsonl` gets one row per record |
+
+Beside `knowledge.json` in `config/`: `knowledge-lessons.jsonl`, one row per `LESSON:` line of a worker (`at`, `session`, `agent_id`, `agent_type`, `role`, `project`, `text`, and `record` for a moved old record), and `knowledge-fixes.jsonl`, one row per fix recorded with `knowledge.mjs repeats --fixed`. No hook reads them back.
 
 ### `unknown-agent-types.jsonl`: harness drift signal
 

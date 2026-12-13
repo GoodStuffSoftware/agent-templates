@@ -50,7 +50,7 @@ const CONTRACT_BODY = [
   '- Then facts: files, commands, results. No narration or recaps.',
   '- Detail: <task>-detail.md, path here; never report/summary/findings/analysis*.md.',
   '- Only blockers and the final message wake the lead.',
-  '- A hook says when to hand off. Reusable rule: one `LESSON: <rule>` line.',
+  '- A hook says when to hand off. A failure others will hit: one `LESSON: <command or file, what went wrong, what works>` line.',
   '[end contract]',
 ].join('\n');
 
