@@ -896,6 +896,57 @@ test('stop: the box queue for full and targeted runs obeys it, also past its bou
   } finally { w.done(); }
 });
 
+test('stop: the box reservation is marked matched until the stop ends, so older runners keep it; clearing removes both', () => {
+  const w = world();
+  try {
+    const s = setOperatorStop(w.opts(), { until: w.t + 3 * H });
+    const res = w.status({ sweep: false }).reservations.find((r) => r.forGroup === OPERATOR_STOP_GROUP);
+    const act = JSON.parse(readFileSync(join(w.dir, `reservation-${res.id}.active`), 'utf8'));
+    assert.equal(act.lastMatchAt, s.until, 'an older runner reads the idle clock as fresh until the stop ends');
+    assert.equal(clearOperatorStop(w.opts()).cleared, true);
+    assert.deepEqual(w.files(/^reservation-/), []);
+    assert.equal(existsSync(join(w.dir, 'operator-stop.json')), false);
+  } finally { w.done(); }
+});
+
+test('stop: status counts the waiting jobs it does not hold (no ctl: named slots only, or a full run)', () => {
+  const w = world();
+  try {
+    oldTicket(w, 4001); // named slot only, from an older runner
+    setOperatorStop(w.opts(), { until: w.t + H });
+    assert.equal(w.status({ sweep: false }).stop.notCovered, 1);
+    w.start({ resources: { q: 1 } });
+    assert.equal(w.status({ sweep: false }).stop.notCovered, 1, 'a runner that reads controls obeys the stop');
+  } finally { w.done(); }
+});
+
+test('stop: an expired stop file is deleted by the next command that sweeps; a read without sweep leaves it', () => {
+  const w = world();
+  try {
+    setOperatorStop(w.opts(), { until: w.t + H });
+    w.t += 2 * H;
+    assert.equal(w.status({ sweep: false }).stop, null);
+    assert.equal(existsSync(join(w.dir, 'operator-stop.json')), true, 'a plain read does not clean');
+    sweepLedger(w.opts());
+    assert.equal(existsSync(join(w.dir, 'operator-stop.json')), false);
+  } finally { w.done(); }
+});
+
+test('stop: the time spent stopped does not count toward the bounded wait (no burst when it ends)', () => {
+  const w = world();
+  try {
+    const advance = (ms) => { w.t += ms; };
+    const holder = acquire(w.opts({ kind: 'full', pid: 899, sleep: advance, maxFull: 1 }));
+    setOperatorStop(w.opts(), { until: w.t + 10 * MIN });
+    const begin = w.t;
+    const l = acquire(w.opts({ kind: 'full', pid: 901, sleep: advance, maxFull: 1, timeoutMs: 2 * H, queueMaxWaitMs: 5 * MIN, pollMs: 10_000 }));
+    const waited = w.t - begin;
+    assert.ok(waited >= 14 * MIN, `waited ${waited / MIN} min: the 10 stopped minutes are left out of the 5-minute bound`);
+    assert.ok(waited < 20 * MIN);
+    l.release(); holder.release();
+  } finally { w.done(); }
+});
+
 test('stop: setters never throw on an unusable ledger', () => {
   const r = setOperatorStop({ dir: join(tmpdir(), 'rq-ctl-no', 'x\0y') }, {});
   assert.equal(r.ok, false);

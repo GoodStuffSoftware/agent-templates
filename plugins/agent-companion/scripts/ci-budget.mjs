@@ -1130,7 +1130,12 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
   const leaseIds = new Set(); const ticketIds = new Set(); const endedLeases = [];
   const listed = new Set(names); // a ticket's pause and order files are read only when this listing shows them (one that appears later is seen at the next poll)
   const legacy = readLegacy(ctx);
-  const stop = listed.has('operator-stop.json') ? stopOf(ctx, readJson(join(ctx.dir, 'operator-stop.json'))) : null;
+  let stop = null;
+  if (listed.has('operator-stop.json')) {
+    const stopRec = readJson(join(ctx.dir, 'operator-stop.json'));
+    stop = stopOf(ctx, stopRec);
+    if (!stop && reclaim && stopRec && typeof stopRec === 'object') tryUnlink(join(ctx.dir, 'operator-stop.json')); // expired: the next command that meets it removes it
+  }
   for (const name of names) {
     let m = /^lease-([0-9a-f]+)\.json$/.exec(name);
     if (m) {
@@ -2180,6 +2185,7 @@ function acquireFull(ctx, opts) {
   };
   writeFileSync(ticketFile, JSON.stringify(ticket), { flag: 'wx' });
   const unregister = register(ctx, () => dropTicketFiles(ctx.dir, id));
+  let stopExcluded = 0; let stopTickAt = begin; let stopWas = false;
   let lastAnnounce = -Infinity;
   let announced = false;
   let external = 0;
@@ -2251,7 +2257,10 @@ function acquireFull(ctx, opts) {
         const head = boxQueue[0] ?? {};
         why = `queue position ${pos + 1} of ${boxQueue.length}; head is pid ${head.pid} in ${head.worktree}`;
       }
-      if (ctx.now() - begin >= ctx.queueMaxWaitMs && !state.stop) { // no unbounded wait: go on with one worker, over budget (not while stopped)
+      const waitTick = ctx.now(); // time stopped by the operator does not count toward the bounded wait (no burst when the stop ends)
+      if (stopWas) stopExcluded += waitTick - stopTickAt;
+      stopTickAt = waitTick; stopWas = Boolean(state.stop);
+      if (waitTick - begin - stopExcluded >= ctx.queueMaxWaitMs && !state.stop) { // no unbounded wait: go on with one worker, over budget (not while stopped)
         const lease = withAdmit(ctx, () => {
           if (readState(ctx, { reclaim: false }).stop) return null;
           const l = grantBoxLease(ctx, readState(ctx, { reclaim: false }), { kind: 'full', units: 1, label: opts.label ?? '', waitedMs: ctx.now() - begin, tid: id }, { overCapacity: true });
@@ -2284,6 +2293,7 @@ function acquireExpress(ctx, opts) {
   const begin = ctx.now();
   let lastAnnounce = -Infinity;
   let stopped = false;
+  let stopExcluded = 0; let stopTickAt = begin; let stopWas = false;
   for (;;) {
     const lease = withAdmit(ctx, () => {
       const s = readState(ctx, { reclaim: true });
@@ -2294,7 +2304,10 @@ function acquireExpress(ctx, opts) {
       return grantBoxLease(ctx, s, { kind: 'targeted', units: 1, label: opts.label ?? '', waitedMs: ctx.now() - begin });
     });
     if (lease) return lease;
-    if (ctx.now() - begin >= ctx.expressMaxWaitMs && !stopped) { // no unbounded wait: go on over budget
+    const waitTick = ctx.now(); // stopped time does not count toward the bounded wait
+    if (stopWas) stopExcluded += waitTick - stopTickAt;
+    stopTickAt = waitTick; stopWas = stopped;
+    if (waitTick - begin - stopExcluded >= ctx.expressMaxWaitMs && !stopped) { // no unbounded wait: go on over budget
       const forced = withAdmit(ctx, () => {
         const s = readState(ctx, { reclaim: false });
         if (s.stop) return null;
@@ -3372,7 +3385,11 @@ export function resourceStatus(opts = {}) {
         liveCapacity: liveOn(ctx),
       },
       resources, queue, alerts, reservations, holds, recentClears: recentClears(ctx.dir, { now }), legacyLocks, strays,
-      foreign: foreignSummary(state), stop: state.stop ? { at: state.stop.at, until: state.stop.until } : null,
+      foreign: foreignSummary(state), stop: state.stop ? {
+        at: state.stop.at, until: state.stop.until,
+        // waiting jobs the stop may not hold: no ctl marker and either a full run or a request for named slots only (the box reservation covers the rest)
+        notCovered: state.tickets.filter((q) => !q.ctl && (q.kind !== 'run' || !usesBox(q))).length,
+      } : null,
     };
   } catch (err) {
     return {
@@ -3792,6 +3809,8 @@ export function setOperatorStop(ledger, opts = {}) {
     writeAtomic(ctx, join(ctx.dir, 'operator-stop.json'), { at: now, until });
     const r = reserveResource({ ...base, resource: BOX, forGroup: OPERATOR_STOP_GROUP, until, reason: 'stopped by the operator', ownerPid: 0 });
     if (!r.ok) { tryUnlink(join(ctx.dir, 'operator-stop.json')); return { ok: false, error: r.error, code: 'io' }; }
+    // Older runners lapse a reservation after 20 idle minutes; marking it matched until the stop ends keeps it for the whole stop.
+    writeLastMatch(ctx, r.reservation.id, Math.min(until, r.reservation.endsAt));
     return { ok: true, until };
   } catch (err) { return { ok: false, error: `the ledger is not writable (${err.code || err.message})`, code: 'io' }; }
 }
@@ -3802,10 +3821,11 @@ export function clearOperatorStop(ledger) {
     const ctx = ctlCtx(ledger);
     const file = join(ctx.dir, 'operator-stop.json');
     let had = existsSync(file);
-    tryUnlink(file);
+    // The reservation goes first, so older runners are never held by a stop file that is already gone, then the stop file.
     for (const r of readState(ctx, { reclaim: false }).reservations) {
       if (r.forGroup === OPERATOR_STOP_GROUP) { dropFile(r.file, activeFile(ctx.dir, r.id)); had = true; }
     }
+    tryUnlink(file);
     return { ok: true, cleared: had };
   } catch (err) { return { ok: false, error: `the ledger is not writable (${err.code || err.message})`, code: 'io' }; }
 }
