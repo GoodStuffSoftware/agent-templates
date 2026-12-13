@@ -8,7 +8,7 @@
 const Steady = (() => {
   const FULL_SHOW_AFTER = 3; // readings in a row that say "full" before the line shows
   const FULL_HIDE_AFTER = 3; // readings in a row that say "not full" before it goes
-  const HOLD_MAX_MS = 10000; // the longest the waiting list is held still for a mouse or the keyboard on its buttons
+  const HOLD_MAX_MS = 10000; // the keyboard on a button holds the list for at most this long; a mouse over one, until it has rested this long
 
   /** One reading in, the new state out: { shown, run }. `run` counts the readings in a row that disagree with `shown`. */
   function stepFull(state, isFull, opts = {}) {
@@ -23,13 +23,15 @@ const Steady = (() => {
 
   /**
    * Does a new reading wait instead of being drawn? { drag, pressed } always wait (a press has its own short timer, a drag ends
-   * with the drop). { hover, focus } (the mouse is over, or the keyboard is on, an opened waiting job's buttons) wait for at most
-   * maxMs after the first reading that had to wait (`since`, null when none has); then one is drawn and the count starts again.
+   * with the drop). A mouse over an opened waiting job's buttons (`hover`) holds until it has rested there, without moving, for
+   * maxMs (`lastMove`). The keyboard on one (`focus`) holds for at most maxMs after the first reading that had to wait (`since`,
+   * null when none has); then one is drawn and the count starts again.
    */
   function readingWaits(s, maxMs = HOLD_MAX_MS) {
     if (s.drag || s.pressed) return true;
-    if (!(s.hover || s.focus)) return false;
-    return s.since === null || s.since === undefined || s.now - s.since < maxMs;
+    const keyHolds = s.focus && (s.since === null || s.since === undefined || s.now - s.since < maxMs);
+    const mouseHolds = s.hover && (s.lastMove === null || s.lastMove === undefined || s.now - s.lastMove < maxMs);
+    return Boolean(keyHolds || mouseHolds);
   }
   return { stepFull, readingWaits, FULL_SHOW_AFTER, FULL_HIDE_AFTER, HOLD_MAX_MS };
 })();
@@ -40,13 +42,14 @@ if (typeof document !== 'undefined') (() => {
   const OUTSIDE_MS = 5000;
   const PALETTE = 8;
   const MAX_PROCS = 40;
+  const ROOM_TEXT = 'There is room: waiting jobs start when their slots are free.';
   const START_COMMAND = 'node ~/.claude/agent-companion/bin/resource-queue.mjs app';
   const KIND_NAMES = { app: 'App', agents: 'Agents', claude: 'Claude', antivirus: 'Antivirus', system: 'System', queue: 'Queue jobs' };
 
   const $ = (id) => document.getElementById(id);
   const ui = {
     live: $('live'), updated: $('updated'), banner: $('banner'),
-    boxText: $('box-text'), fullLine: $('full-line'), boxBar: $('box-bar'), cpuText: $('cpu-text'), cpuBar: $('cpu-bar'), cpuNote: $('cpu-note'),
+    boxText: $('box-text'), strip: $('strip'), boxBar: $('box-bar'), cpuText: $('cpu-text'), cpuBar: $('cpu-bar'), cpuNote: $('cpu-note'),
     named: $('named'), namedEmpty: $('named-empty'),
     running: $('running'), runningEmpty: $('running-empty'), runningCount: $('running-count'),
     waiting: $('waiting'), waitingEmpty: $('waiting-empty'), waitingCount: $('waiting-count'),
@@ -54,7 +57,7 @@ if (typeof document !== 'undefined') (() => {
   };
 
   const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
-    controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, deferredSince: null, pressed: false, hover: false, pressTimer: 0, full: { shown: false, run: 0 } };
+    controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, deferredSince: null, pressed: false, hover: false, lastMove: null, pressTimer: 0, full: { shown: false, run: 0 } };
 
   // ---------- small helpers ----------
 
@@ -306,12 +309,12 @@ if (typeof document !== 'undefined') (() => {
         const dd = el('dd', `f-${id}${id === 'session' || id === 'worktree' ? ' mono' : ''}`);
         facts.append(dt, dd);
       }
-      d.append(sum);
-      if (kind === 'waiting') d.append(ctl);
-      d.append(facts);
       // Controls. Each action is one button made from the job's `actions` list (see updateControls), so a new action needs no change here.
       const ctl = el('div', 'ctl');
       ctl.append(el('div', 'ctl-btns'), el('p', 'ctl-msg small'), el('p', 'ctl-note muted small'));
+      d.append(sum);
+      if (kind === 'waiting') d.append(ctl);
+      d.append(facts);
       // The handle for dragging sits beside the row, outside the summary, so it never opens or closes the job.
       const actions = el('div', 'row-actions');
       actions.dataset.slot = 'actions';
@@ -591,15 +594,14 @@ if (typeof document !== 'undefined') (() => {
       ui.boxBar.setAttribute('aria-label', `${held} of ${cap} box slots in use${lost > 0 ? `, ${plural(lost, 'slot', 'slots')} lost to work outside the queue` : ''}`);
     }
 
-    // The line has its own reserved place in the processor card and never changes the page's height. It shows after a few readings
-    // that say full and goes after a few that do not, so it does not flicker. The numbers are already in the card; the title has the app's own words.
+    // One strip with a fixed place above the lists, always there, the same height either way (see app.css). The machine-is-full wording
+    // shows after a few readings that say full and goes after a few that do not, so it does not flicker.
     const fullText = view.full && typeof view.full.text === 'string' ? view.full.text : '';
     app.full = Steady.stepFull(app.full, Boolean(fullText));
-    if (fullText) setTitle(ui.fullLine, fullText);
-    if (ui.fullLine.dataset.on !== (app.full.shown ? '1' : '0')) {
-      ui.fullLine.dataset.on = app.full.shown ? '1' : '0';
-      ui.fullLine.setAttribute('aria-hidden', app.full.shown ? 'false' : 'true');
-    }
+    if (fullText) app.fullText = fullText;
+    const full = app.full.shown && Boolean(app.fullText);
+    setText(ui.strip, full ? app.fullText : ROOM_TEXT);
+    if (ui.strip.dataset.mode !== (full ? 'full' : 'room')) ui.strip.dataset.mode = full ? 'full' : 'room';
 
     const cpu = view.cpu || {};
     const busy = num(cpu.busy);
@@ -650,7 +652,7 @@ if (typeof document !== 'undefined') (() => {
     return Boolean(a && a.closest && a.closest('#waiting .ctl-btns'));
   }
   function readingMustWait() {
-    return Steady.readingWaits({ drag: Boolean(app.drag), pressed: app.pressed, hover: app.hover, focus: onWaitingButtons(), since: app.deferredSince, now: Date.now() });
+    return Steady.readingWaits({ drag: Boolean(app.drag), pressed: app.pressed, hover: app.hover, lastMove: app.lastMove, focus: onWaitingButtons(), since: app.deferredSince, now: Date.now() });
   }
   // After a release, a mouse that left or a focus that moved: draw the reading that waited, unless something still holds it.
   function flushDeferred() {
@@ -860,7 +862,8 @@ if (typeof document !== 'undefined') (() => {
     // After the click has been handled (the same task), not before it.
     for (const t of ['pointerup', 'pointercancel']) document.addEventListener(t, () => setTimeout(pressEnd, 0), true);
     // The mouse over an opened job's buttons holds the waiting list still; leaving them (or the window) lets the reading go.
-    ui.waiting.addEventListener('mouseover', (e) => { if (e.target.closest && e.target.closest('.ctl-btns')) app.hover = true; });
+    ui.waiting.addEventListener('mouseover', (e) => { if (e.target.closest && e.target.closest('.ctl-btns')) { app.hover = true; app.lastMove = Date.now(); } });
+    ui.waiting.addEventListener('mousemove', (e) => { if (app.hover && e.target.closest && e.target.closest('.ctl-btns')) app.lastMove = Date.now(); });
     ui.waiting.addEventListener('mouseout', (e) => {
       const to = e.relatedTarget;
       if (to && to.closest && to.closest('.ctl-btns')) return;

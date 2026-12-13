@@ -105,13 +105,17 @@ body[data-state="gone"] main { opacity: 0.45; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; min-width: 0; }
 .panel h2 { color: var(--muted); font-weight: 600; font-size: 0.82rem; margin-bottom: 2px; }
 .big { font-size: 1.05rem; font-weight: 600; margin-bottom: 6px; line-height: 1.4; }
-/* Nothing above the lists may change its height when a reading arrives: each text that can wrap or come and go has its height reserved. */
-#box-text, #cpu-text { min-height: calc(1.05rem * 1.4 + 2px + 2 * 0.9rem * 1.4); }
+/* Nothing above the lists may change its height when a reading arrives: the one line of facts under the figure and the processor note
+   keep one line of room (two below 700 px), and the strip below has the same height in both its states. */
+#box-text { min-height: calc(1.05rem * 1.4 + 2px + 0.9rem * 1.4); }
 .big .fig { white-space: nowrap; }
 .big .dim { color: var(--muted); font-weight: 400; font-size: 0.9rem; display: flex; flex-wrap: wrap; column-gap: 0.9em; margin-top: 2px; }
 .big .fact { white-space: nowrap; }
-.full-line { margin: 8px 0 0; padding: 6px 10px; box-sizing: border-box; font-size: 0.85rem; line-height: 1.4; min-height: calc(2 * 0.85rem * 1.4 + 12px); border-left: 4px solid var(--warn); background: var(--warn-bg); border-radius: 4px; }
-.full-line[data-on="0"] { visibility: hidden; }
+.strip { margin: 0 0 12px; padding: 6px 12px; font-size: 0.85rem; line-height: 1.4; min-height: calc(0.85rem * 1.4 + 12px); border-left: 4px solid transparent; border-radius: 4px; color: var(--muted); }
+.strip[data-mode="full"] { border-left-color: var(--warn); background: var(--warn-bg); color: var(--text); }
+@media (max-width: 900px) { .strip { min-height: calc(2 * 0.85rem * 1.4 + 12px); } }
+@media (max-width: 520px) { .strip { min-height: calc(3 * 0.85rem * 1.4 + 12px); } }
+@media (max-width: 700px) { #box-text { min-height: calc(1.05rem * 1.4 + 2px + 2 * 0.9rem * 1.4); } }
 
 .bar { display: flex; gap: 1px; height: 14px; background: var(--track); border-radius: 4px; overflow: hidden; }
 .bar > span { flex: none; height: 100%; min-width: 2px; }
@@ -127,8 +131,7 @@ body[data-state="gone"] main { opacity: 0.45; }
 .bar > span.lost { background: repeating-linear-gradient(45deg, var(--outside) 0 3px, transparent 3px 6px); }
 .bar > span.outside { background: var(--outside); }
 .bar > span.ours { background: var(--c0); }
-#cpu-note { margin-top: 6px; line-height: 1.4; min-height: calc(2 * 0.82rem * 1.4); }
-.named-box { height: 4.6rem; overflow-y: auto; }
+#cpu-note { margin-top: 6px; line-height: 1.4; min-height: calc(0.82rem * 1.4); }
 
 .named li { display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: 2px 10px; align-items: center; padding: 3px 0; }
 .named .nm-name { font-weight: 600; }
@@ -227,7 +230,7 @@ details[open] > .sum::after, .outside[open] > summary::after { transform: rotate
 
 /* Controls (stage 2) */
 
-.ctl-line { margin: 0 0 10px; box-sizing: border-box; line-height: 1.4; min-height: calc(2 * 0.82rem * 1.4 + 12px); }
+.ctl-line { margin: 0 0 10px; line-height: 1.4; }
 .ctl-line[data-mode="view"] { padding: 6px 10px; border-left: 4px solid var(--muted); background: var(--info-bg); border-radius: 4px; color: var(--text); }
 .ctl { padding: 4px 12px 10px 2.5rem; }
 .ctl-btns { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -247,3 +250,4 @@ details[open] > .sum::after, .outside[open] > summary::after { transform: rotate
 .handle[hidden] { display: none; }
 .row.dragging { opacity: 0.55; }
 @media (max-width: 480px) { .ctl { padding-left: 12px; } .btn { min-height: 40px; } }
+@media (max-width: 700px) { #cpu-note { min-height: calc(2 * 0.82rem * 1.4); } }

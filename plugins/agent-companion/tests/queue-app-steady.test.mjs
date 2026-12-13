@@ -64,16 +64,114 @@ test('a drag or a press always holds the reading', () => {
 test('the mouse over the buttons, or focus on one, holds a reading', () => {
   assert.equal(readingWaits({ ...idle, hover: true }), true);
   assert.equal(readingWaits({ ...idle, focus: true }), true);
-  assert.equal(readingWaits({ ...idle, hover: true, since: 95000 }), true);
+  assert.equal(readingWaits({ ...idle, hover: true, lastMove: 95000 }), true);
 });
 
-test('a hover or focus hold ends 10 s after the first reading that had to wait', () => {
+test('a focus hold ends 10 s after the first reading that had to wait', () => {
   assert.equal(readingWaits({ ...idle, focus: true, since: 90001 }), true);
   assert.equal(readingWaits({ ...idle, focus: true, since: 90000 }), false);
-  assert.equal(readingWaits({ ...idle, hover: true, focus: true, since: 50000 }), false);
+});
+
+test('a mouse hold ends once the mouse has rested 10 s, however long ago the first reading waited', () => {
+  assert.equal(readingWaits({ ...idle, hover: true, since: 10000, lastMove: 95000 }), true);
+  assert.equal(readingWaits({ ...idle, hover: true, since: 10000, lastMove: 90001 }), true);
+  assert.equal(readingWaits({ ...idle, hover: true, since: 99000, lastMove: 90000 }), false);
 });
 
 test('the longest wait can be given', () => {
-  assert.equal(readingWaits({ ...idle, hover: true, since: 98000 }, 1000), false);
-  assert.equal(readingWaits({ ...idle, hover: true, since: 99500 }, 1000), true);
+  assert.equal(readingWaits({ ...idle, focus: true, since: 98000 }, 1000), false);
+  assert.equal(readingWaits({ ...idle, focus: true, since: 99500 }, 1000), true);
+});
+
+// ---- the whole page, drawn against a small stand-in for the browser's document ----
+
+function makeDom() {
+  const rx = (sel) => sel.trim().split(/\s+/).map((part) => {
+    const m = /^([a-z0-9]*)((?:\.[\w-]+)*)((?:\[[\w-]+="[^"]*"\])*)$/i.exec(part.replace(/^#/, ''));
+    return { id: part.startsWith('#') ? part.slice(1) : null, tag: part.startsWith('#') ? '' : m[1], cls: (m[2] || '').split('.').filter(Boolean), attrs: [...(m[3] || '').matchAll(/\[([\w-]+)="([^"]*)"\]/g)] };
+  });
+  const hit = (n, q) => n.nodeType === 1 && (!q.tag || n.tagName === q.tag.toUpperCase()) && (!q.id || n.id === q.id) && q.cls.every((c) => n.className.split(/\s+/).includes(c))
+    && q.attrs.every(([, k, v]) => (k.startsWith('data-') ? n.dataset[k.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase())] : n.getAttribute(k)) === v);
+  const chain = (n, qs) => hit(n, qs[qs.length - 1]) && (qs.length === 1 || up(n.parentNode, qs.slice(0, -1)));
+  const up = (n, qs) => { for (let a = n; a && a.nodeType === 1; a = a.parentNode) if (chain(a, qs)) return true; return false; };
+  class Node {
+    constructor(tag) { this.nodeType = tag === '#text' ? 3 : 1; this.tagName = tag.toUpperCase(); this.childNodes = []; this.parentNode = null; this.dataset = {}; this.style = {}; this.attrs = {}; this.className = ''; this.id = ''; this.hidden = false; this._t = ''; this.listeners = {}; }
+    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+    get firstChild() { return this.childNodes[0] || null; }
+    get firstElementChild() { return this.children[0] || null; }
+    get previousElementSibling() { const c = this.parentNode ? this.parentNode.children : []; return c[c.indexOf(this) - 1] || null; }
+    get nextElementSibling() { const c = this.parentNode ? this.parentNode.children : []; return c[c.indexOf(this) + 1] || null; }
+    get classList() { return { contains: (c) => this.className.split(/\s+/).includes(c), add: (c) => { this.className = `${this.className} ${c}`.trim(); }, remove: (c) => { this.className = this.className.split(/\s+/).filter((x) => x !== c).join(' '); } }; }
+    get isConnected() { let n = this; while (n.parentNode) n = n.parentNode; return n === doc.documentElement; }
+    get textContent() { return this.nodeType === 3 ? this._t : this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) { this.replaceChildren(...(v === '' ? [] : [doc.createTextNode(String(v))])); }
+    appendChild(c) { return this.insertBefore(c, null); }
+    append(...cs) { for (const c of cs) this.appendChild(typeof c === 'string' ? doc.createTextNode(c) : c); }
+    insertBefore(c, ref) { if (c.parentNode) c.remove(); c.parentNode = this; const i = ref ? this.childNodes.indexOf(ref) : -1; if (i < 0) this.childNodes.push(c); else this.childNodes.splice(i, 0, c); return c; }
+    replaceChildren(...cs) { for (const c of this.childNodes) c.parentNode = null; this.childNodes = []; this.append(...cs); }
+    remove() { if (this.parentNode) this.parentNode.childNodes.splice(this.parentNode.childNodes.indexOf(this), 1); this.parentNode = null; }
+    after(c) { this.parentNode.insertBefore(c, this.nextSibling()); }
+    nextSibling() { const c = this.parentNode.childNodes; return c[c.indexOf(this) + 1] || null; }
+    contains(n) { for (let x = n; x; x = x.parentNode) if (x === this) return true; return false; }
+    closest(sel) { const qs = rx(sel.split(',')[0]); for (let n = this; n && n.nodeType === 1; n = n.parentNode) if (chain(n, qs)) return n; return null; }
+    querySelectorAll(sel) { const qs = rx(sel); const out = []; const walk = (n) => { for (const c of n.childNodes) { if (c.nodeType === 1) { if (chain(c, qs)) out.push(c); walk(c); } } }; walk(this); return out; }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+    removeAttribute(k) { delete this.attrs[k]; }
+    addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); }
+    focus() { doc.activeElement = this; }
+  }
+  const doc = { listeners: {}, addEventListener() {}, title: '', visibilityState: 'visible', createElement: (t) => new Node(t), createTextNode: (t) => { const n = new Node('#text'); n._t = t; return n; } };
+  doc.documentElement = new Node('html');
+  doc.body = doc.documentElement; doc.activeElement = doc.body;
+  const ids = {};
+  doc.getElementById = (id) => {
+    if (!ids[id]) { ids[id] = Object.assign(doc.createElement(['named', 'running', 'waiting', 'groups'].includes(id) ? 'ul' : id === 'outside' ? 'details' : 'p'), { id }); doc.documentElement.appendChild(ids[id]); }
+    return ids[id];
+  };
+  return doc;
+}
+
+const job = (id, extra) => ({ id, label: `job ${id}`, project: 'proj', state: 'running', resources: { box: 2 }, session: 's', worktree: 'w', pid: 7, startedAt: 1000, queuedAt: 1000, idleMs: 500, actions: {}, ...extra });
+const act = (label) => ({ ok: true, label });
+const reading = (at) => ({
+  ok: true, at, controls: { enabled: true, why: '' }, box: { capacity: 8, held: 2, lost: 0, free: 6 }, cpu: { busy: 3, cores: 8, outside: 1 }, full: null, named: [],
+  running: [job('r1')],
+  waiting: [
+    job('w1', { state: 'waiting', position: 1, blockedBy: ['one', 'two'], canDrag: true, actions: { 'move-down': act('Move down'), pause: act('Pause'), front: { ok: false, why: 'It is first.' } } }),
+    job('w2', { state: 'paused', position: 2, pausedBy: 'you', pausedUntil: 3600000, blockedBy: ['paused by you'], canDrag: true, actions: { resume: act('Resume') } }),
+  ],
+});
+
+test('the page draws a reading with running, waiting and paused jobs, and the same reading again', async () => {
+  const doc = makeDom();
+  const timers = [];
+  const views = [reading(2000), reading(4000)];
+  const fetch = async (path) => {
+    if (path === '/api/here') return new Promise(() => {});
+    const body = path === '/api/queue' ? views.shift() : { ok: false, error: 'not tested' };
+    return { status: 200, ok: true, json: async () => body, text: async () => '' };
+  };
+  const sb = { module: { exports: {} }, document: doc, window: {}, location: { hash: '', pathname: '/', search: '' }, history: { replaceState() {} }, sessionStorage: { getItem: () => '', setItem() {} },
+    performance: { now: () => 0 }, fetch, Date, Map, Set, Math, Number, String, Array, Object, JSON, Promise, Boolean, console, clearTimeout() {}, setTimeout: (f) => timers.push(f) };
+  runInNewContext(readFileSync(file, 'utf8'), sb, { filename: 'app.js' });
+  const settle = () => new Promise((r) => setImmediate(r));
+  await settle();
+  const wait = doc.getElementById('waiting');
+  assert.equal(wait.children.length, 2, 'both waiting jobs are drawn');
+  assert.equal(doc.getElementById('running').children.length, 1);
+  assert.equal(doc.body.dataset.state, 'ok', 'the page left "loading"');
+  const first = wait.children[0];
+  const labels = first.querySelectorAll('.ctl-btns button').map((b) => b.textContent);
+  assert.deepEqual(labels, ['Move down', 'Pause'], 'the first waiting job has its buttons');
+  assert.equal(first.querySelector('details').children[1].className, 'ctl', 'the buttons come right after the heading');
+  const paused = wait.children[1];
+  assert.equal(paused.querySelector('dt.f-state').hidden, true, 'a paused job has no State line');
+  const again = timers.find((f) => f.name === 'pollQueue');
+  assert.ok(again, 'the next reading is scheduled');
+  again();
+  await settle();
+  assert.equal(wait.children.length, 2, 'the same reading again leaves the rows in place');
+  assert.equal(wait.children[0], first, 'the same row element is kept');
 });

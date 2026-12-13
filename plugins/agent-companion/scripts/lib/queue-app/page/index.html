@@ -29,16 +29,15 @@
       <p id="cpu-text" class="big">Reading...</p>
       <div id="cpu-bar" class="bar" role="img" aria-label="Processor cores busy"></div>
       <p id="cpu-note" class="muted small"></p>
-      <p id="full-line" class="full-line" role="status" data-on="0" aria-hidden="true">The machine is full. New jobs start when there is room again.</p>
     </div>
     <div class="panel">
       <h2>Named slots</h2>
-      <div class="named-box">
-        <ul id="named" class="named"></ul>
-        <p id="named-empty" class="muted small">Reading...</p>
-      </div>
+      <ul id="named" class="named"></ul>
+      <p id="named-empty" class="muted small">Reading...</p>
     </div>
   </section>
+
+  <p id="strip" class="strip" role="status" data-mode="room">There is room: waiting jobs start when their slots are free.</p>
 
   <div class="lists">
     <section aria-labelledby="running-h">
