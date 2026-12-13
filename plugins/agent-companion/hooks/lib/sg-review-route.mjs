@@ -9,9 +9,11 @@
 // Passes through (the spawn runs as written, with a route_reason for the telemetry row) when:
 //   - api_review_route is off (the default), or `writers` and the caller is the lead            -> off
 //   - the brief carries `API: no` AND an API run failed for that brief or its diff range in the    -> caller-no
-//     last 60 minutes (the retry marker after a failed API run; never loops). Without a recorded
-//     failure `API: no` is ignored and the review routes normally (route_reason caller-no-ignored
-//     on whatever it then does); `API: plan` is the deliberate opt-out                              -> caller-plan
+//     last 60 minutes (the retry marker after a failed API run; never loops; the round guard neither
+//     denies nor counts it). Without a recorded failure the caller asked for a subagent itself: honoured
+//     (0.36.18), as caller-no-first, which the round guard counts like any review. `API: plan` is the
+//     deliberate opt-out                                                                            -> caller-plan
+//   - the brief orders the reviewer to run its own experiment (needs-run, below; not with `API: target=`) -> needs-run
 //   - the same brief was routed and failed in the last 30 minutes (a caller that left `API: no`  -> repeat
 //     off would loop)
 //   - the review has no diff range in its brief (the runner needs one), or two ranges compete   -> no-range | ambiguous-range
@@ -65,6 +67,38 @@ export function diffRangeInfo(brief) {
   return { range: found[0] || null, ambiguous: false };
 }
 export function diffRangeOf(brief) { return diffRangeInfo(brief).range; }
+
+// 0.36.18: a brief that tells the reviewer to run its own experiment (execute something the API reviewer cannot: it has the diff and
+// can read files, nothing more) goes to a subagent at once, reason needs-run. Only CLEAR ORDERS match: write and run a probe or
+// script, run e2e specs, reproduce by running, run the tests yourself, run through the resource queue. A plain "run only the tests
+// covering the change" does not: the API reviewer answers those from the diff (measured: 4 of 4 got a verdict). A sentence with a
+// negation ("do not build or run tests", "no builds or runs", "read-only") or a bare "if you can" never matches.
+const NEEDS_RUN = [
+  /\b(?:write|create|author|craft|add)\b[^.;\n]{0,50}\b(?:probe|script|experiment|repro(?:duction)?|harness)\b[^.;\n]{0,50}\b(?:run|execute)\b/i, // write and run a probe
+  /\b(?:run|execute)\b[^.;\n]{0,30}\b(?:throwaway|scratch|temporary|temp|small|tiny|minimal)\s+(?:probe|script|experiment|repro(?:duction)?)/i,
+  /\bby\s+(?:running|executing)\b[^.;\n]{0,40}\b(?:probes?|scripts?|experiments?|commands?)\b/i, // by running small scripts
+  /\b(?:run|execute)\b[^.;\n]{0,40}\b(?:e2e|end-to-end|playwright|cypress)\b/i, // run e2e specs
+  /\b(?:run|execute)\s+(?:the|these|those|that|this|each|every)\s+(?:\w+\s+){0,2}specs?\b/i, // run the spec on chromium
+  /\breproduc\w*\b[^.;\n]{0,50}\b(?:by\s+)?(?:running|executing|a\s+run)\b/i, // reproduce by running
+  /\b(?:run|execute)\s+(?:the|these|those|all|your|each)\s+(?:\w+\s+){0,2}(?:tests?|suite|checks?|commands?|scripts?)\b[^.;\n]{0,40}\byourself\b/i, // run the tests yourself
+  /\b(?:run|execute)\s+(?:the|these|those|all|your|each)\s+(?:\w+\s+){0,2}(?:tests?|specs?|suite|checks?)\b[^.;\n]{0,40}\b(?:through|via|on)\s+the\s+(?:resource[ -])?queue\b/i, // run the tests through the queue
+];
+const RUN_NEGATION = /\b(?:do\s*n[o']t|don't|never|no|not|cannot|can't|without|avoid|nor|read-only|only read|instead of|rather than)\b/i;
+export function briefNeedsRun(brief) {
+  try {
+    const segs = String(brief || '').replace(/```[\s\S]*?```/g, ' ').split(/\r?\n|(?<=[.;!?])\s+(?=[A-Z`*(])/);
+    for (const raw of segs) {
+      const seg = raw.replace(/[*`]/g, ''); // markdown emphasis and code ticks sit between the words
+      for (const re of NEEDS_RUN) {
+        const m = re.exec(seg);
+        if (!m) continue;
+        if (RUN_NEGATION.test(seg.slice(Math.max(0, m.index - 60), m.index + m[0].length))) continue; // a negated or ruled-out run
+        return m[0].replace(/\s+/g, ' ').trim();
+      }
+    }
+  } catch { /* none */ }
+  return null;
+}
 
 // A short stable hash of the brief text: the repeat guard's key (api-review.mjs writes it on its failed rows).
 export function briefHash(brief) { return createHash('sha1').update(String(brief || '')).digest('hex').slice(0, 16); }
@@ -162,13 +196,15 @@ export async function routeReview({
     const marker = apiMarker(brief);
     if (marker === 'plan') return row('subagent', 'caller-plan');
     const info = diffRangeInfo(brief);
-    let noIgnored = false;
     if (marker === 'no') {
+      // After a recorded API failure it is the retry of that run (caller-no: the round guard neither denies nor counts it). Without one
+      // the caller asked for a subagent on its own (0.36.18: honoured, as caller-no-first, which the round guard counts as a review).
       const tdir0 = deps.telemetryDir ? deps.telemetryDir() : telemetryDir();
       if (recentApiFailure(brief, info.range, join(tdir0, 'review-verdicts.jsonl'), Date.now())) return row('subagent', 'caller-no');
-      noIgnored = true; // no recorded API failure: the marker is not honoured, route as if it were absent
+      return row('subagent', 'caller-no-first');
     }
-    const plan = (why) => row('subagent', noIgnored ? 'caller-no-ignored' : why);
+    const plan = (why) => row('subagent', why);
+    if (!apiTarget(brief) && briefNeedsRun(brief)) return plan('needs-run'); // the review has to run its own experiment: the API reviewer cannot
     if (!info.range) return plan(info.ambiguous ? 'ambiguous-range' : 'no-range');
     const range = info.range;
     const rm = declarationValue(decls || {}, 'RISK', '(low|mid|high)\\b');
@@ -211,7 +247,7 @@ export async function routeReview({
     delete out.effort;
     delete out.isolation; // a worktree for a command runner is wasted, and the runner must see the brief's own worktree path
     delete out.team_name;
-    return { route: 'api', route_reason: noIgnored ? 'caller-no-ignored' : 'api', updatedInput: out };
+    return { route: 'api', route_reason: 'api', updatedInput: out };
   } catch {
     return row('subagent', 'error'); // fail open: the spawn runs as written
   }
