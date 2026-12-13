@@ -546,3 +546,52 @@ test('cancel: processes it cannot end are waited for at most the limit (10 minut
     assert.equal(s, true);
   } finally { g.done(); }
 });
+
+// ---------------------------------------------------------------- finding 6: a remembered pid counts only with the start time it had
+
+test('cancel without the helper: a remembered pid that was reused (another start time) is left alone, with everything below it', async () => {
+  const dir = tmp();
+  try {
+    const calls = [];
+    let reads = 0;
+    let rows = machine();
+    const timers = [];
+    const rc = createRunControl({
+      dir, id: 'c3', startedAt: T0, helper: { pid: HELPER, jobQuery: async () => { reads += 1; return reads <= 2 ? { ok: true, pids: [300] } : null; } },
+      job: { name: 'Local\\ac-x' }, platform: 'win32', wrapperPid: WRAPPER,
+      snapshot: async () => rows.map((r) => ({ ...r })),
+      endProcesses: async (list) => { calls.push(list); return list.map((e) => ({ pid: e.pid, result: 'failed' })); },
+      now: () => T0 + 5000, setTimer: (fn) => { const t = { fn }; timers.push(t); return t; }, clearTimer: () => {}, log: () => {},
+    });
+    rc.start();
+    writeFileSync(cancelFile(dir, 'c3'), JSON.stringify({ at: T0 + 1, by: 'operator' }));
+    timers.shift().fn(); await flush();
+    const before = calls.length;
+    assert.ok(before >= 1);
+    // the helper is gone; the shell ended and its number went to a stranger that has a child of its own
+    rows = [...machine().filter((r) => ![300, 305, 310, 320].includes(r.pid)), row(300, WRAPPER, 'stranger.exe', T0 + 999), row(301, 300, 'child.exe', T0 + 1000)];
+    timers.shift().fn(); await flush();
+    for (const list of calls.slice(before)) assert.deepEqual(list.filter((e) => e.pid === 300 || e.pid === 301), [], 'the stranger and its child are not touched');
+    assert.equal(calls.slice(before).flat().length, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('cancel without the helper and no remembered start times (the helper was already gone at the first reading): the cancel is not carried out on a guess', async () => {
+  const dir = tmp();
+  try {
+    const calls = [];
+    const timers = [];
+    let reads = 0;
+    const rc = createRunControl({
+      dir, id: 'd4', startedAt: T0, helper: { pid: HELPER, jobQuery: async () => { reads += 1; return reads === 1 ? { ok: true, pids: [300] } : null; } },
+      job: { name: 'Local\\ac-x' }, platform: 'win32', wrapperPid: WRAPPER,
+      snapshot: async () => machine(),
+      endProcesses: async (list) => { calls.push(list); return list.map((e) => ({ pid: e.pid, result: 'ended' })); },
+      now: () => T0 + 5000, setTimer: (fn) => { const t = { fn }; timers.push(t); return t; }, clearTimer: () => {}, log: () => {},
+    });
+    rc.start();
+    writeFileSync(cancelFile(dir, 'd4'), JSON.stringify({ at: T0 + 1, by: 'operator' })); // the probe read (reads 1) is the only good one
+    timers.shift().fn(); await flush();
+    assert.equal(calls.length, 0, 'no start time was ever seen for the remembered pid');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

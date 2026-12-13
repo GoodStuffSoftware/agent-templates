@@ -175,7 +175,7 @@ export function createRunControl({
   let timer = null;
   let passing = false;
   let burst = 0;
-  let lastMembers = null; // {at, pids}
+  let lastMembers = null; // {at, pids, starts?: Map pid -> start time as the table showed it with the job reading}
   let waiters = [];
   let lastCtl = '';
   let everTargeted = false; // a pass has found something to end in this cancel
@@ -268,10 +268,11 @@ export function createRunControl({
     const body = q && q.ok !== false ? (q.q ?? q) : null;
     if (body && Array.isArray(body.pids)) {
       const pids = body.pids.filter((p) => Number.isInteger(p) && p > 0);
-      lastMembers = { at: now(), pids };
+      lastMembers = { at: now(), pids, starts: null };
       return { pids, checkJob: true };
     }
-    if (lastMembers && now() - lastMembers.at <= MEMBERS_MAX_AGE_MS) return { pids: lastMembers.pids, checkJob: false, rows: true };
+    // Without the helper only a remembered pid whose start time was seen counts (see pass): a pid that was reused is not the job's.
+    if (lastMembers?.starts && now() - lastMembers.at <= MEMBERS_MAX_AGE_MS) return { pids: lastMembers.pids, starts: lastMembers.starts, checkJob: false, rows: true };
     return null;
   }
 
@@ -291,7 +292,12 @@ export function createRunControl({
     let rows = null;
     try { rows = m ? await snapshot() : null; } catch { rows = null; }
     if (!m || !Array.isArray(rows)) return -1;
-    const memberPids = m.checkJob ? m.pids : withDescendants(rows, m.pids);
+    if (m.checkJob) { // remember each member with the start time it has now (the job reading just vouched for it)
+      const want = new Set(m.pids);
+      lastMembers.starts = new Map(rows.filter((r) => want.has(r.pid) && r.creationTime != null).map((r) => [r.pid, r.creationTime]));
+    }
+    const kept = m.checkJob ? m.pids : m.pids.filter((p) => { const r = rows.find((x) => x.pid === p); return r != null && m.starts.get(p) != null && timeOf(r.creationTime) === timeOf(m.starts.get(p)); });
+    const memberPids = m.checkJob ? m.pids : withDescendants(rows, kept);
     const plan = planCancel({ rows, memberPids, wrapperPid, helperPid: helper?.pid, never });
     spared = plan.spared.map(({ pid, name, why }) => ({ pid, name, why }));
     if (plan.targets.length === 0) { left = []; return 0; }
