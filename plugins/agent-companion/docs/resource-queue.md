@@ -12,7 +12,7 @@ The queue lets every agent and every project on one machine share its CPU, RAM a
 | PreToolUse resource gate | `hooks/lib/resource-gate.mjs`, called from `hooks/bash-tail.mjs` | 4 |
 | "Shared resources:" session line | `hooks/lib/resource-line.mjs`, called from `hooks/advisory-b.mjs` | 5 |
 
-Contents: Part 1 is the lease protocol the pre-push gate (`scripts/ci-local.mjs`) was built on, moved here from CONTRIBUTING.md. Part 2 extends it to the whole queue: resources, run leases, admission, rules, clears, reservations, hold and bound leases. Part 3 is the CLI, the stable launcher path and the `status --json` schema. Part 4 is the hook interface and the gate. Part 5 is the session line.
+Contents: Part 1 is the lease protocol the pre-push gate (`scripts/ci-local.mjs`) was built on, moved here from CONTRIBUTING.md. Part 2 extends it to the whole queue: resources, run leases, admission, rules, clears, reservations, hold and bound leases. Part 3 is the CLI, the stable launcher path and the `status --json` schema. Part 4 is the hook interface and the gate. Part 5 is the session line. Part 6 is the queue page: a live view with controls.
 
 ## Part 1: the shared CI budget (lease protocol)
 
@@ -479,3 +479,92 @@ Shared resources: box 3/8: full-suite@agent-templ~ 0s; app-e2e 1/1: e2e-run@app 
 **Lead count (0.31.32).** The line also says how many orchestration sessions ("leads") are active on this machine: a lead is a session with a helper spawn in the last hour, read from the plugin's per-session worker ledger (`state/worker-ledger/<session>.jsonl`, one stat per file, a tail read only of files touched in the last hour). From two leads the line carries `leads active (helper spawn in the last hour): N` (it appears even with an idle queue); above 4 it adds `More than 4 leads active: each extra lead adds cold re-reads of its whole conversation.` The warning and the release hint are reserved before the body is clipped to 300 characters. The prompt-time signature holds the count only as a level (under 2, 2 to 4, over 4), so a change of count inside a level adds nothing.
 
 **Alerts (0.36.7).** When the queue has open alerts the line ends with `ALERT: <kind figure>, ...` (for example `ALERT: freeze 14m, outside-load ~17`), most severe first (freeze, outside-load, long-wait, reap), at most 90 characters, reserved like the release hint. The hook reads `alerts-state.json` itself and hides an alert once it has expired. See "Queue alerts" in Part 2.
+
+## Part 6: the queue page
+
+The queue page shows the queue live in its own window and lets you steer it: move, pause or cancel waiting jobs, cancel or slow down running ones, stop new jobs, and end programs that run outside the queue.
+
+### Open it
+
+```text
+node ~/.claude/agent-companion/bin/resource-queue.mjs app [--no-open]
+```
+
+This is the [stable launcher](#the-stable-launcher-path); `scripts/queue-app.mjs` takes the same options. The command starts a small server in the background and returns at once. It opens the page as a browser app window (Edge or Chrome with `--app`, else your default browser). With `--no-open` it prints the address instead. `--foreground` runs the server in the terminal until Ctrl-C.
+
+- **It ends by itself.** The server stops 10 seconds after the last window closes, or after 60 seconds if no window ever opened. Start it again with the same command.
+- **It listens only on this computer.** The address is `127.0.0.1` with a free port. Every request must carry a random key made at start, and requests whose host or origin is not the app's own are refused. The key lives in memory and in the address given to the window (after the `#`, which a browser never sends); it is written to no file or log.
+- **Controls depend on who started it.** From your own terminal the page has its controls. Started from inside an agent session (`CLAUDECODE` or `CLAUDE_CODE_SESSION_ID` is set), it is view only, so an agent cannot change the real queue. The page says so in the line under the title.
+
+### What it shows
+
+- **Box slots.** How many of the box's slots are held, how many are taken by work outside the queue, and how many are free.
+- **Processor cores.** Busy cores of the machine, split into queue jobs and outside the queue. The reading is the app's own, taken from the operating system's processor times; it starts no extra process.
+- **Named slots.** Each named resource (an emulator, an end-to-end rig) with its slots held and who holds them.
+- **Running.** Each job the queue has started: what it runs, its project, folder, session, what it holds, how long it has run, and when it last showed a sign of life. A job that looks stale or stuck says so.
+- **Waiting.** The jobs in line, in order, each with the reason it waits, in plain words: for cores (needed and free), for memory, for box slots (free of capacity), for a named slot and who holds it, a reservation for another group, a pause, or a stop. A job says "waiting behind" another one only when the order alone keeps it back. A line above the lists says when the machine is full: new jobs then start when there is room again.
+- **Outside the queue.** What else uses the machine: groups of programs with their cores and memory, each process listed under its group. Queue jobs, the Claude app, antivirus and system services are marked protected.
+
+### Steer waiting jobs
+
+Open a waiting job to see its buttons. Each acts on that job only, and each is checked against a fresh reading first: if the job has started or is gone, nothing changes and the page says so.
+
+- **Move up, Move down, To the front, Normal place.** Drag the handle to put a job at a place. A job moved to the front goes before the other jobs at the front, but still waits for the slots, cores and memory it needs. Jobs at the front and the rest are two lines: a job moves within its own.
+- **Pause.** The job keeps its place and is passed over until its time is up or you resume it. The default is 60 minutes and the most is 4 hours. A session's own `hold` shows as paused too, but only the page resumes a pause set on the page.
+- **Cancel.** The job's wrapper ends it at its next poll and its command never runs. The session that queued it sees a message on stderr saying it was cancelled by the operator while it waited, that the command was not run and nothing is held, and not to queue it again without asking. The exit code is 79.
+- **Stop new jobs.** Next to the Waiting heading: 15 minutes, 1 hour or 4 hours (4 hours is the limit). Nothing new starts, running jobs carry on, and waiting jobs show "stopped by you until" the end time. "Let them start again" lifts it early.
+
+Not every job can be controlled. A job started by an older version of the queue can only be paused, and a full test run (the pre-push gate) can be neither paused nor cancelled; the page names the reason on the disabled button.
+
+### Steer running jobs
+
+Open a running job to cancel it or slow it down. The request goes to the job's own wrapper, which acts on it within a few seconds and answers; the page then shows "Cancelling" or "Slowed down".
+
+- **Cancel.** Everything the job started is ended. A shared service other jobs may use (a database server, a protected program) is left running and named on the page. The command's session sees a message on stderr saying the job was cancelled by the operator while it ran, that files it was writing may be incomplete, and not to queue it again without asking. The exit code is 79.
+- **Slow down.** A hard limit: the job may use at most `cpu.slowCores` processor cores (default 1, set in the resource rules). It keeps its place in the queue, and it frees room for other jobs at once. If the queue's wrapper for the job dies, the limit stays and the job still finishes. **Normal speed** removes the limit. Cancelling a slowed job removes the limit first, since ending processes needs processor time.
+
+Which running jobs cannot be controlled, and why (the page shows the sentence):
+
+- A job started by a version of the queue that cannot be stopped or slowed down here.
+- Any job on a system other than Windows: both controls work only there.
+- A job whose processes the queue cannot see in full (no native helper or no job object).
+- A job the queue has lost track of (its process is gone or stale).
+- A cancel when the processes cannot be read: nothing is ended, and the page says so.
+
+### End programs outside the queue
+
+In the "Outside the queue" list, a group or one program has an End button. It is meant for getting room back, and it asks first, naming what it will end and what it leaves.
+
+- **Protected programs stay.** The queue's own jobs, the Claude app and sessions, antivirus, system services, build and device daemons, and anything in the `reap_never` list are never ended. A process with no readable start time stays too.
+- **Shared runtimes go one by one.** Node.js, Python, shells, Java and similar programs serve many unrelated jobs. For these groups the page ends only the process you pick, never the whole group.
+- **Checked right before ending.** The request is compared with a fresh reading of the machine. A process that is gone, whose number now belongs to another program, or that moved to another group is left alone and named. Parents end before their children.
+- **A log row first.** One row goes to `control.jsonl` before anything is ended. If it cannot be written, nothing is ended.
+- **It cannot be undone.** An ended program stops at once, and what it had not saved is lost. A session that started it sees its command fail.
+- **Off for agent sessions.** The page started from an agent session cannot end programs (see `QUEUE_APP_END_ONLY` below).
+
+### Files the page writes
+
+Next to a ticket or lease in the ledger folder. The queue's own wrapper reads them at its next poll; the page edits no ticket or lease.
+
+| File | Written by | Meaning |
+|---|---|---|
+| `ticket-<id>.paused` | page, or a session's `hold` | pause: who, when, until |
+| `ticket-<id>.order` | page | moved place and the front flag |
+| `ticket-<id>.cancel` | page | cancel a waiting job |
+| `lease-<id>.cancel` | page | cancel a running job |
+| `lease-<id>.slow` | page | slow a running job down; removing it is Normal speed |
+| `lease-<id>.ctl` | the job's wrapper | what the job can do now, its state and what it left |
+| `operator-stop.json` | page | stop new jobs until a time (with a box reservation for the group `operator-stop`, for older runners) |
+| `control.jsonl` | page | one row per action, written before it |
+
+A job started by this version also carries a `ctl` marker in its ticket and the id of its ticket in its lease. Older runners ignore these files, which is why they can only be paused.
+
+### Settings and variables
+
+| Name | Default | Meaning |
+|---|---|---|
+| `QUEUE_APP_END_ONLY` | unset | A program file name (no folder, at most 80 characters). When the page was started from an agent session, End is off; with this set it works for processes of exactly that file name and no others. For trials. |
+| Agent-session rule | on | `CLAUDECODE` or `CLAUDE_CODE_SESSION_ID` in the environment turns the controls off. A queue folder of its own (`CI_BUDGET_DIR` pointing away from the default) turns them back on, but never End. |
+| `CI_BUDGET_DIR` | see Part 1 | The queue folder the page reads and writes. |
+| `QUEUE_APP_IDLE_MS`, `QUEUE_APP_START_MS` | `10000`, `60000` | Test seams: how long after the last window closes, or after start with no window, the server ends. |
+| `cpu.slowCores` | `1` | In `resource-rules.json`: the processor cores a slowed-down job may use. |
