@@ -2,6 +2,17 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.19 — 2026-12-13
+
+**Fixed: a push from a worktree can now be light when the repository's hook is in the main checkout.** Nothing to do on your side.
+
+- **The approval holds across both trees.** When `core.hooksPath` points at the main checkout and you push from a linked worktree, the push takes `push-light` while every approved file matches in the main checkout and in the worktree. Before, it was refused with "the pre-push hook is not an approved file", and approving again could not help.
+- **Everything else still takes the slot.** A hook in another worktree (even one inside the main checkout's folder), outside the repository or behind a link, a changed or missing file in either place, a worktree whose `.git` file points elsewhere, and a `.gitmodules` file in either tree.
+- **A light push now needs every file git starts.** Besides the hook itself, that is husky's `_/h` and the parent hook when the hook is husky's stub, and `reference-transaction` when the hooks folder has one. `push-light` asks for all of them by name, and an older entry that lists only `.husky/pre-push` takes the slot until you approve again. Git is asked in the folder you push from, and a push whose tree git does not use as read (`GIT_DIR`, `GIT_WORK_TREE`, `core.worktree`, a bare repository inside the tree) takes the slot. A shared hook in the main checkout or in `.git/hooks` is checked in both trees, and a `modules` folder in the git dir counts as submodules even when `.gitmodules` is gone. The note offers the approve command only when it would work.
+- **The note says where and whether approving helps.** It names the cause (outside the approved files, changed in the worktree, changed in the main checkout, missing, `.gitmodules`) and gives the approve command only after checking that running it would make the same push light; otherwise it says "Approve again would not help" and why. The command and the note use one decision, so they cannot disagree.
+- **Two gaps in 0.36.18 are closed.** With husky, an edited `_/h` or `_/pre-push` could run in a light push without being approved, and a push whose git working tree was another one than the folder it ran in (`GIT_WORK_TREE`, `core.worktree`, `GIT_DIR` from a subfolder) was judged by the wrong files. No check was skipped: a hook could only run at the light weight. None of the repositories approved on the maintainers' machine had either gap. A folder in the hooks folder named like a hook (`pre-push.d`) does not count as a start file, and the note after a deleted script says to approve the files the hook runs now.
+- **More routes keep the slot.** Every start-hook in the hooks folder (any extension, not `.sample`) must be approved; `push.recurseSubmodules`, `submodule.recurse`, a `hook.*` command or a receive program in git config, and a file that is not valid UTF-8, take the slot. Not checked: the ssh command, credential helpers, husky's `~/.config/husky/init.sh`, the hooks of a receiving repository on this machine, a file that changes between the check and the push, and routes that need unusual git configuration or environment variables set on purpose.
+
 ## 0.36.18 — 2026-12-13
 
 **Removed: four features that never showed a saving.** Nothing to do on your side.

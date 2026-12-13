@@ -7,11 +7,13 @@
 //
 // Entry: { "class": "push-light", "files": { "<path inside the tree>": "<sha256>" } }. A path under `.git/` is read from the
 // main checkout (a hook in the shared git dir); every other path from the tree the push runs in.
-// Runs on every push: a few file reads, no scanning. Any error means push-gate.
+// A push from a linked worktree can run the main checkout's hook (core.hooksPath set to an absolute path there). The approval then
+// holds only while every listed file matches in BOTH the main checkout and the worktree (see sharedHook below).
+// Runs on every push: a few file reads, no scanning, no process. Any error means push-gate.
 
 import { createHash } from 'node:crypto';
-import { isAbsolute, join, relative, resolve } from 'node:path';
-import { existsSync, readFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 
 export const APPROVED_CLASS = 'push-light';
 const HEX = /^[0-9a-f]{64}$/;
@@ -40,6 +42,7 @@ const sortedJson = (v) => (v && typeof v === 'object' && !Array.isArray(v)
 /** sha256 of a file's content: line endings do not count; package.json counts by its `scripts` part only. Throws when unreadable. */
 export function fingerprint(file, read = (f) => readFileSync(f, 'utf8')) {
   const text = String(read(file)).replace(/^﻿/, '');
+  if (text.includes('�')) throw new Error(`${file} is not valid UTF-8`); // two different bad bytes would decode and hash the same
   const body = /(^|[\\/])package\.json$/i.test(file) ? sortedJson(JSON.parse(text)?.scripts) : text.replace(/\r\n/g, '\n'); // only CRLF: a lone CR is not a line end in sh
   return createHash('sha256').update(body).digest('hex');
 }
@@ -179,14 +182,103 @@ export function lightPushDir(command, cwd, shell = 'bash', env = process.env) {
   } catch { return null; }
 }
 
-const boxOf = (rules, id) => { const c = (rules?.classes ?? []).find((x) => x.id === id); return c ? Math.trunc(c.box ?? 0) : 0; };
+const inside = (rel) => Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel);
+const isGitKey = (k) => k === '.git' || k.startsWith('.git/');
+const realFs = {
+  real: (p) => realpathSync.native(p),
+  isDir: (p) => { try { return statSync(p).isDirectory(); } catch { return false; } },
+  isFile: (p) => { try { return statSync(p).isFile(); } catch { return false; } },
+  exists: (p) => existsSync(p),
+};
 
 /**
- * The class a push takes. `push` is { repo, base, hookFile } from the gate. Returns { class: 'push-gate' } when there is no entry
- * (or on any error), { class: <id> } when the approval holds, and { class: 'push-gate', stale: { repo, reason, files, ... } } when
- * an entry exists but no longer holds (reason 'changed' with `changed`, 'hook' with `hookKey`, or 'damaged').
+ * { R, B } (real paths of the main checkout and the worktree) when `base` is a linked worktree of `repo`, else null. The link is
+ * checked from both ends: the worktree's `.git` file names a folder under the main checkout's `.git/worktrees`, and that folder's
+ * `gitdir` file names the worktree's `.git` file back. A `.git` file that points elsewhere fails.
  */
-export function approvedPushClass(rules, push, { read, platform = process.platform } = {}) {
+function linkedWorktree({ base, repo }, x, read) {
+  const R = x.real(repo);
+  const B = x.real(base);
+  if (repoKey(R) === repoKey(B) || !x.isDir(join(R, '.git'))) return null;
+  const dotGit = join(B, '.git');
+  if (!x.isFile(dotGit)) return null;
+  const m = /^gitdir:\s*(.+?)\s*$/m.exec(String(read(dotGit)));
+  if (!m) return null;
+  const own = x.real(isAbsolute(m[1]) ? m[1] : resolve(B, m[1]));
+  if (repoKey(dirname(own)) !== repoKey(x.real(join(R, '.git', 'worktrees')))) return null;
+  const back = String(read(join(own, 'gitdir'))).trim();
+  if (!back || repoKey(x.real(isAbsolute(back) ? back : resolve(own, back))) !== repoKey(x.real(dotGit))) return null;
+  return { R, B };
+}
+
+/**
+ * One rule for every approved file: its real path lies inside the real root of its tree, and no folder between the file and that
+ * root (the root itself excluded) holds a `.git` (a nested repository or another linked worktree). { path } (the real path) or
+ * { out: 'outside' | 'other-worktree' }. Throws when the file or the root cannot be resolved.
+ */
+export function within(x, root, file) {
+  const R = x.real(root);
+  const F = x.real(file);
+  if (!inside(relative(R, F))) return { out: 'outside' };
+  for (let d = dirname(F); inside(relative(R, d)); d = dirname(d)) if (x.exists(join(d, '.git'))) return { out: x.isFile(join(d, '.git')) ? 'other-worktree' : 'outside' };
+  return { path: F };
+}
+
+/** A file a linked worktree's push starts that lies in the main checkout: { key } (relative to it) or { where } ('outside' | 'other-worktree'). */
+function sharedHook(push, t, x, file) {
+  try {
+    const w = within(x, push.repo, file);
+    if (!w.path) return { where: w.out };
+    const key = slash(relative(t.R, w.path));
+    return inside(relative(t.B, w.path)) || isGitKey(key) ? { where: 'outside' } : { key }; // a link into the worktree itself, or the shared .git/hooks (fileKey's case)
+  } catch { return { where: 'outside' }; }
+}
+
+const boxOf = (rules, id) => { const c = (rules?.classes ?? []).find((x) => x.id === id); return c ? Math.trunc(c.box ?? 0) : 0; };
+
+/** The fingerprint the approve command records for `key` in the main checkout, or throws a plain message. */
+export function vouch(repo, key, { read, fs = realFs } = {}) {
+  const p = join(repo, key);
+  try {
+    const w = within(fs, repo, p);
+    if (!w.path) throw new Error(`${slash(p)} ${w.out === 'other-worktree' ? 'lies inside a linked worktree of the repository' : 'is reached through a link or a nested repository out of the main checkout'}; name the file as it is in ${slash(repo)}`);
+    return fingerprint(p, read);
+  } catch (e) { throw new Error(e.code ? `cannot read ${key} (${e.message})` : e.message); }
+}
+
+/**
+ * Where a push may run submodule hooks: null, or { in: 'repo' | 'main' | 'worktree' | 'both', file } (`file` true when a .gitmodules
+ * file shows it). Besides `.gitmodules`, a `modules` folder in the common git dir or in the worktree's own git dir counts: it stays
+ * when the tracked `.gitmodules` is deleted, and `push.recurseSubmodules` still makes the push run each submodule's hook.
+ */
+export function submoduleSign(exists, read, repo, base) {
+  const linked = repoKey(repo) !== repoKey(base);
+  let own = null;
+  if (linked) { try { const m = /^gitdir:\s*(.+?)\s*$/m.exec(String(read(join(base, '.git')))); own = m ? resolve(base, m[1]) : null; } catch { /* no .git file */ } }
+  const main = exists(join(repo, '.gitmodules')) || exists(join(repo, '.git', 'modules'));
+  const tree = linked && (exists(join(base, '.gitmodules')) || Boolean(own && exists(join(own, 'modules'))));
+  if (!main && !tree) return null;
+  return { in: !linked ? 'repo' : main && tree ? 'both' : main ? 'main' : 'worktree', file: exists(join(repo, '.gitmodules')) || (linked && exists(join(base, '.gitmodules'))) };
+}
+
+const probe = (fs, rd, root, k) => {
+  const p = join(root, k);
+  try {
+    if (!within(fs, root, p).path) return { s: 'unreadable' }; // a link out of the tree, or a nested repository or another worktree on the way
+    return { s: 'ok', fp: fingerprint(p, rd) };
+  } catch (e) { return { s: e?.code === 'ENOENT' ? 'missing' : 'unreadable' }; }
+};
+
+/**
+ * The class a push takes. `push` is { repo, base, hookFile, starts } from the gate (`starts`: every file git starts for the push; just
+ * the hook file when absent). Returns { class: 'push-gate' } when there is no entry (or on any error), { class: <id> } when the
+ * approval holds, and { class: 'push-gate', stale: { repo, reason, files, ... } } when an entry exists but no longer holds
+ * (reason 'changed' with `changed`, 'hook' with `hookKey`, or 'damaged').
+ * Every file git starts must be approved and must match; when one lies in the main checkout (or under `.git/`) and the push comes
+ * from a linked worktree, every approved file must match in both trees (`.git/` entries in the main checkout only).
+ */
+export function approvedPushClass(rules, push, { read, platform = process.platform, fs = realFs } = {}) {
+  const rd = read ?? ((f) => readFileSync(f, 'utf8'));
   const keep = { class: 'push-gate' };
   try {
     const repos = rules?.pushGate?.repos;
@@ -196,18 +288,65 @@ export function approvedPushClass(rules, push, { read, platform = process.platfo
     const name = Object.keys(repos).find((k) => repoKey(k, win) === want);
     if (name === undefined) return keep;
     const entry = repos[name];
-    const stale = (reason, more = {}) => ({ class: 'push-gate', stale: { repo: slash(push.repo), reason, files: [], ...more } });
     const files = entry && typeof entry === 'object' ? entry.files : null;
     const keys = files && typeof files === 'object' && !Array.isArray(files) ? Object.keys(files) : [];
     const id = entry?.class;
-    if (typeof id !== 'string' || !id || id === 'push-gate' || boxOf(rules, id) < 1 || !keys.length
-      || keys.some((k) => !k || isAbsolute(k) || /(^|[\\/])\.\.([\\/]|$)/.test(k) || typeof files[k] !== 'string' || !HEX.test(files[k]))) return stale('damaged', { files: keys });
-    const hookKey = fileKey(push.hookFile, push);
-    if (!hookKey || !keys.includes(hookKey)) return stale('hook', { files: keys, hookKey });
-    const changed = [];
-    for (const k of keys) {
-      try { if (fingerprint(keyPath(k, push), read) !== files[k]) changed.push(k); } catch { changed.push(k); }
+    const linked = want !== repoKey(push.base, win);
+    // every file git starts, as its key; `both` when one lies in the main checkout and the push is from a linked worktree
+    const startKeys = [];
+    let both = false;
+    let outside = null;
+    let tree = null;
+    if (linked) { try { tree = linkedWorktree(push, fs, rd); } catch { /* not provably a worktree of the repository */ } }
+    for (const f of push.starts?.length ? push.starts : [push.hookFile]) {
+      let key = fileKey(f, push);
+      if (!key) {
+        if (!linked) { outside = {}; break; } // not a linked worktree
+        const s = tree ? sharedHook(push, tree, fs, f) : { where: 'outside' };
+        if (!s.key) { outside = { where: s.where }; break; }
+        key = s.key;
+        both = true;
+      }
+      if (linked && isGitKey(key)) both = true;
+      startKeys.push(key);
     }
-    return changed.length ? stale('changed', { files: keys, changed }) : { class: id };
+    if (both && !outside && !tree) outside = { where: 'outside' };
+    if (!both) tree = null;
+    const validKeys = keys.filter((k) => k && !isAbsolute(k) && !/(^|[\\/])\.\.([\\/]|$)/.test(k));
+    const names = [...new Set([...validKeys, ...startKeys])];
+    const stale = (reason, more = {}) => ({ class: 'push-gate', stale: { repo: slash(push.repo), reason, files: names, ...more } });
+    if (typeof id !== 'string' || !id || id === 'push-gate' || boxOf(rules, id) < 1 || !keys.length
+      || keys.some((k) => !k || isAbsolute(k) || /(^|[\\/])\.\.([\\/]|$)/.test(k) || typeof files[k] !== 'string' || !HEX.test(files[k]))) return stale('damaged');
+    if (outside) return stale('hook', { hookKey: null, ...(outside.where ? { where: outside.where } : {}) });
+    const absent = startKeys.find((k) => !keys.includes(k));
+    if (absent !== undefined) return stale('hook', { hookKey: absent });
+    if (tree) return sharedDecision(id, keys, files, push, tree, fs, rd, stale);
+    const changed = [];
+    for (const k of keys) if (probe(fs, rd, isGitKey(k) ? push.repo : push.base, k).fp !== files[k]) changed.push(k);
+    return changed.length ? stale('changed', { changed }) : { class: id };
   } catch { return keep; }
+}
+
+/**
+ * The decision when a file git starts is in the main checkout (or under `.git/`) and the push is from a linked worktree: every
+ * approved file must match its fingerprint in the main checkout AND in the worktree (an entry under `.git/` in the main checkout
+ * only). Each file that does not goes into `issues` as { key, issue: 'changed' | 'missing' | 'unreadable', in: 'main' | 'worktree' | 'both' }.
+ */
+function sharedDecision(id, keys, files, push, { R, B }, fs, rd, stale) {
+  const issues = [];
+  for (const k of keys) {
+    const m = probe(fs, rd, push.repo, k);
+    const w = isGitKey(k) ? m : probe(fs, rd, push.base, k);
+    const bad = (r) => r.s !== 'ok' || r.fp !== files[k];
+    const inMain = bad(m);
+    const inWt = bad(w);
+    if (!inMain && !inWt) continue;
+    const at = inMain && inWt ? 'both' : inMain ? 'main' : 'worktree';
+    const worst = [inMain ? m : null, inWt ? w : null].filter(Boolean);
+    const kind = worst.some((r) => r.s === 'unreadable') ? 'unreadable' : worst.some((r) => r.s === 'missing') ? 'missing' : 'changed';
+    issues.push({ key: k, issue: kind, in: at });
+  }
+  if (!issues.length) return { class: id };
+  const kinds = new Set(issues.map((i) => i.issue));
+  return stale(kinds.size === 1 && kinds.has('missing') ? 'missing' : 'changed', { changed: issues.map((i) => i.key), shared: true, issues });
 }
