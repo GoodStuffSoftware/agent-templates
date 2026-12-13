@@ -3626,6 +3626,18 @@ function ctlTicket(ctx, id) {
   if (!d) return { error: `no ticket ${id} (it started, ended or was cancelled)`, code: 'no-ticket' };
   return { ticket: d };
 }
+// Every ticket file as it is on disk (live or stale): for a check that must not miss a job that is merely frozen.
+function ticketsOnDisk(ctx) {
+  const out = [];
+  let names = [];
+  try { names = readdirSync(ctx.dir); } catch { return out; }
+  for (const n of names) {
+    const m = /^ticket-([0-9a-f]+)\.json$/.exec(n);
+    const d = m ? readJson(join(ctx.dir, n)) : null;
+    if (d) out.push({ id: m[1], createdAt: d.createdAt, ctl: d.ctl });
+  }
+  return out;
+}
 // Write the side file, then check the ticket is still there: a ticket that went in between must not leave its file behind.
 function putTicketSide(ctx, id, ext, obj) {
   const file = join(ctx.dir, `ticket-${id}.${ext}`);
@@ -3684,6 +3696,20 @@ export function setTicketOrder(ledger, id, opts = {}) {
       else return { ok: false, error: 'sortAt must be a positive number or null', code: 'bad-order' };
     }
     if (opts.front !== undefined) front = opts.front === true;
+    // A place in the future would sort the job behind every job that queues after it, and the checks below could not see those.
+    if (sortAt > ctx.now()) return { ok: false, error: 'sortAt is in the future', code: 'bad-order' };
+    // Two jobs must never wait for each other. A runner from before the controls sorts by createdAt alone, a new one by the place.
+    // A job placed behind such a job that queued later than it would wait for that job (new view) while that job waits for it (old
+    // view). A job at the front waits for nobody, so only a place counts.
+    if (sortAt > 0 && !front) {
+      const mine = num(c.ticket.createdAt);
+      for (const t of ticketsOnDisk(ctx)) {
+        if (t.id === id || num(t.ctl) >= CTL_VERSION) continue;
+        if (num(t.createdAt) > mine && num(t.createdAt) < sortAt) {
+          return { ok: false, error: `it cannot go behind job ${t.id}, which an older version queued`, code: 'old-neighbour', neighbour: t.id };
+        }
+      }
+    }
     const file = join(ctx.dir, `ticket-${id}.order`);
     if (!sortAt && !front) { tryUnlink(file); return { ok: true, sortAt: null, front: false }; }
     if (!putTicketSide(ctx, id, 'order', { at: ctx.now(), sortAt: sortAt || null, front })) return { ok: false, error: `no ticket ${id} (it started or ended)`, code: 'no-ticket' };

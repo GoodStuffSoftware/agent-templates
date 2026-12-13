@@ -643,7 +643,7 @@ test('cancel: a waiting job ends with ECANCELLED at its next poll and leaves no 
     const b = w.start({ resources: { r: 1 } });
     await w.tick();
     const id = w.idOf(a);
-    assert.equal(setTicketOrder(w.opts(), id, { sortAt: w.t + 5 }).ok, true);
+    assert.equal(setTicketOrder(w.opts(), id, { sortAt: w.t }).ok, true);
     const r = setTicketCancel(w.opts(), id);
     assert.equal(r.ok, true);
     assert.equal(existsSync(join(w.dir, `ticket-${id}.cancel`)), true);

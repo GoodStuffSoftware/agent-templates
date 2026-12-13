@@ -131,3 +131,104 @@ test('freeze: an order set during the freeze is kept', async () => {
     a.lease.release();
   } finally { w.done(); }
 });
+
+// ---------------------------------------------------------------- 2: no order change makes two jobs wait for each other
+
+// A ticket file as a runner that reads the controls writes it (ctl 1), at a chosen time.
+function newTicket(w, pid, createdAt) {
+  const id = String(pid).padStart(12, 'c').slice(-12).replace(/[^0-9a-f]/g, 'd');
+  writeFileSync(join(w.dir, `ticket-${id}.json`), JSON.stringify({
+    id, pid, createdAt, heartbeatAt: w.t, repo: 'r', worktree: w.dir, kind: 'run', desired: 1, boxUnits: 0,
+    resources: { r: 1 }, ramMb: 0, label: 'new runner', ctl: 1,
+  }));
+  return id;
+}
+
+// Who each waiting job waits for: a new runner counts the jobs before its own place, an older one the jobs that queued before it.
+// (The comparison is the one the runners use: front first, then the place, then the real start, the pid and the id.)
+function waitsFor(w) {
+  const q = w.status().queue;
+  const newCmp = (a, b) => (b.front ? 1 : 0) - (a.front ? 1 : 0) || (a.sortAt || a.createdAt) - (b.sortAt || b.createdAt) || a.createdAt - b.createdAt || a.pid - b.pid || (a.id < b.id ? -1 : 1);
+  const oldCmp = (a, b) => a.createdAt - b.createdAt || a.pid - b.pid || (a.id < b.id ? -1 : 1);
+  const g = new Map();
+  for (const x of q) g.set(x.id, q.filter((y) => y.id !== x.id && (x.ctl ? newCmp(y, x) : oldCmp(y, x)) < 0).map((y) => y.id));
+  return g;
+}
+function cycleIn(g) {
+  const state = new Map();
+  const visit = (n, path) => {
+    if (state.get(n) === 2) return null;
+    if (state.get(n) === 1) return [...path.slice(path.indexOf(n)), n];
+    state.set(n, 1);
+    for (const m of g.get(n) ?? []) { const c = visit(m, [...path, n]); if (c) return c; }
+    state.set(n, 2);
+    return null;
+  };
+  for (const n of g.keys()) { const c = visit(n, []); if (c) return c; }
+  return null;
+}
+
+test('order: a job cannot be put behind an older version\'s job that queued after it; the queue keeps its order', () => {
+  const w = world();
+  try {
+    const t0 = w.t;
+    const n1 = newTicket(w, 11, t0 + 10);
+    const o = oldTicket(w, 12, { createdAt: t0 + 20 });
+    const n2 = newTicket(w, 13, t0 + 30);
+    w.t = t0 + 100;
+    const r = setTicketOrder(w.opts(), n1, { sortAt: t0 + 25 }); // between the old job and the next one: behind the old job
+    assert.equal(r.ok, false);
+    assert.equal(r.code, 'old-neighbour');
+    assert.equal(r.neighbour, o);
+    assert.equal(existsSync(join(w.dir, `ticket-${n1}.order`)), false, 'nothing written');
+    assert.equal(cycleIn(waitsFor(w)), null);
+    // behind a new job it is fine, and so is a place before the old one
+    assert.equal(setTicketOrder(w.opts(), n1, { sortAt: t0 + 35 }).code, 'old-neighbour', 'still behind the old job');
+    assert.equal(setTicketOrder(w.opts(), n2, { sortAt: t0 + 15 }).ok, true, 'ahead of the old job is fine');
+    assert.equal(setTicketOrder(w.opts(), n1, { front: true }).ok, true, 'the front waits for nobody');
+    assert.equal(cycleIn(waitsFor(w)), null);
+  } finally { w.done(); }
+});
+
+test('order: a place in the future is refused', () => {
+  const w = world();
+  try {
+    const a = newTicket(w, 21, w.t - 1000);
+    const r = setTicketOrder(w.opts(), a, { sortAt: w.t + 5 * MIN });
+    assert.equal(r.ok, false);
+    assert.equal(r.code, 'bad-order');
+    assert.equal(existsSync(join(w.dir, `ticket-${a}.order`)), false);
+    assert.equal(setTicketOrder(w.opts(), a, { sortAt: w.t }).ok, true, 'now is fine');
+  } finally { w.done(); }
+});
+
+test('order: over mixed queues, no sequence of moves, fronts and clears makes two jobs wait for each other', () => {
+  let seed = 12345; // a fixed generator: the same queues every run
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  for (let round = 0; round < 40; round += 1) {
+    const w = world();
+    try {
+      const t0 = w.t; const ids = []; const times = [];
+      const size = 3 + rnd(5);
+      for (let i = 0; i < size; i += 1) {
+        const at = t0 + (i + 1) * 100;
+        times.push(at);
+        ids.push(rnd(3) === 0 ? { id: oldTicket(w, 30 + i, { createdAt: at }), old: true } : { id: newTicket(w, 30 + i, at), old: false });
+      }
+      w.t = t0 + (size + 2) * 100;
+      for (let step = 0; step < 25; step += 1) {
+        const pick = ids[rnd(ids.length)];
+        const kind = rnd(5);
+        const when = times[rnd(times.length)] + (rnd(3) - 1) * 50;
+        let r;
+        if (kind === 0) r = setTicketOrder(w.opts(), pick.id, { front: true });
+        else if (kind === 1) r = setTicketOrder(w.opts(), pick.id, { front: false });
+        else if (kind === 2) r = setTicketOrder(w.opts(), pick.id, { sortAt: null });
+        else if (kind === 3) r = setTicketOrder(w.opts(), pick.id, { sortAt: when });
+        else r = setTicketOrder(w.opts(), pick.id, { sortAt: when, front: rnd(2) === 0 });
+        if (pick.old) assert.equal(r.code, 'no-ctl');
+        assert.equal(cycleIn(waitsFor(w)), null, `round ${round} step ${step}: ${JSON.stringify(r)}`);
+      }
+    } finally { w.done(); }
+  }
+});
