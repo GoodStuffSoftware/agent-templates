@@ -325,7 +325,7 @@ export const ALLOWED = {
   ],
   "hooks/lib/knowledge-hook.mjs": [
     "// that `knowledge.mjs cost` switched to injection (spec H.3, the deny-overrides file) no longer asks for a deny.",
-    "const ovr = group.some((f) => f.denyFirst) ? S.denyOverrides() : null;",
+    "const ovr = !textOnly && group.some((f) => f.denyFirst) ? S.denyOverrides() : null;",
   ],
   "hooks/lib/knowledge-store.mjs": [
     "export const DENY_OVERRIDES_FILE = 'knowledge-deny-overrides.json';",

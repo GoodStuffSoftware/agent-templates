@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { makeFixture, runHook, readJsonl } from './helpers.mjs';
 import { telemetryDir, stateDir } from '../hooks/lib/context.mjs';
 import { readWorkers } from '../hooks/lib/advisory-b.mjs';
-import { knowledgePath } from '../hooks/lib/knowledge-store.mjs';
+import { readLessons } from '../hooks/lib/knowledge-lesson-log.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
 
 const SID = 'sess-once';
@@ -79,8 +79,8 @@ test('one SubagentStop for one agent: every handler does its whole job on that s
     assert.equal(vr.length, 1);
     assert.equal(vr[0].review_verdict, 'PASS');
     assert.equal(vr[0].agent_id, ID);
-    // capture: the LESSON line became one pending record on this first firing.
-    assert.equal(JSON.parse(readFileSync(knowledgePath(), 'utf8')).records.length, 1);
+    // capture (0.36.20): the LESSON line went to the lesson log, once, on this first firing; no record is created for other agents.
+    assert.equal(readLessons().length, 1);
     // ledger: the stop row ends "running" and carries the final STATUS word.
     assert.equal(readWorkers(SID, { now: Date.now() }).get(ID)?.running, false);
     const rows = readFileSync(join(stateDir(), 'worker-ledger', `${SID}.jsonl`), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
