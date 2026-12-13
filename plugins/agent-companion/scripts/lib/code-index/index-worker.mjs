@@ -447,11 +447,19 @@ export async function drive(job, opts = {}) {
       r = await run({ kind: 'refill', chain: n });
       if (!(r && r.ran && r.remaining > 0 && r.progress > 0)) break;
     }
+    // Stopped by a limit (slices, time) with files still waiting and progress made: leave a note so a later hook trigger carries on. Otherwise clear it.
+    fillState(!!(r && r.ran && r.remaining > 0 && r.progress > 0));
     return out;
   } finally {
     releasePending(refillMarker);
     if (job.kind === 'refill') releasePending(job.pending);
   }
+}
+
+/** The note the session-start hook reads (hooks/lib/code-index-hook.mjs fillUnfinished): a fill stopped with files still waiting. */
+function fillState(unfinished) {
+  const f = join(codeIndexDir(), 'fill-state.json');
+  try { if (unfinished) writeFileSync(f, JSON.stringify({ unfinished: true, at: Date.now() })); else unlinkSync(f); } catch { /* none to clear, or fail open */ }
 }
 
 /** Remove job and result files no worker can still use: not named by a live marker or a live driver (files that name neither: older than ten minutes). */
