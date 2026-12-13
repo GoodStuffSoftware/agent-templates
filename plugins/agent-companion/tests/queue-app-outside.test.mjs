@@ -7,6 +7,7 @@ import './isolate.mjs';
 import {
   computeOutside, createOutsideSampler, maskCommand, programOf, isDatabaseServer, MAX_CMD_CHARS, createSessionLookup, sessionIdOfCommand,
 } from '../scripts/lib/queue-app/outside.mjs';
+import { noteNative } from '../scripts/lib/win-proc.mjs';
 
 const T0 = 1_700_000_000_000; // a full date: 2023-11-14
 const DAY = 24 * 3600_000;
@@ -690,4 +691,149 @@ test('a group of a shared runtime (Node.js, Chrome is not one) is marked shared;
   assert.equal(group(v, 'app:google chrome').shared, undefined);
   assert.equal(group(v, 'app:shop sync agent').shared, undefined);
   assert.equal(group(v, 'agents:shop-app').shared, undefined);
+});
+
+// ---------------------------------------------------------------- the project lookup keeps its answers
+
+const countingFs = () => {
+  const calls = { n: 0 };
+  const inner = fakeFs(['C:/work/shop-app/.git']);
+  return { calls, fsx: { exists: (p) => { calls.n += 1; return inner.exists(p); }, isFile: (p) => inner.isFile(p), read: (p) => inner.read(p) } };
+};
+
+test('project lookup: answers survive from one reading to the next, 600 agent processes ask the disk for next to nothing', async () => {
+  const { calls, fsx } = countingFs();
+  const c = { t: T0 };
+  const claude = row(900, 1, 'claude.exe', T0, { cmd: 'claude.exe --resume session-one' });
+  const agents = [claude, ...Array.from({ length: 600 }, (_, i) => row(1000 + i, 900, 'node.exe', T0 + 10, { cmd: `node C:/work/shop-app/pkg${i % 40}/deep/er/run.js` }))];
+  const sampler = createOutsideSampler({
+    snapshot: async () => { c.t += 20; return agents; }, cpus: () => cpuTimes(2, T_A), sleep: async (ms) => { c.t += ms; },
+    exitHook: false, ...common, fsx, now: () => c.t,
+  });
+  const v1 = await sampler.sample({ leasePids: [] });
+  assert.equal(v1.ok, true);
+  assert.ok(calls.n > 0);
+  const first = calls.n;
+  assert.ok(first <= 40 * 6, `first reading: ${first}`); // one walk per folder, not one per process
+  c.t += 5000;
+  calls.n = 0;
+  await sampler.sample({ leasePids: [] });
+  assert.equal(calls.n, 0);
+  // after a few minutes the answers are asked for again
+  c.t += 6 * 60_000;
+  await sampler.sample({ leasePids: [] });
+  assert.ok(calls.n > 0 && calls.n <= first);
+  sampler.close();
+});
+
+// ---------------------------------------------------------------- the app's own key
+
+test('maskCommand: the key in the address fragment never shows, however the browser was started', () => {
+  const key = ['aB3', 'xY7', 'qW9', 'eR5', 'tZ1', 'uI2', 'oP4', 'lK6', 'jH8', 'gF0'].join('');
+  const url = `http://127.0.0.1:50321/#k=${key}`;
+  const lines = [
+    `msedge.exe --app=${url}`,
+    `"C:\\Program Files\\Browser\\chrome.exe" --new-window --app="${url}"`,
+    `rundll32 url.dll,FileProtocolHandler ${url}`,
+    `xdg-open ${url}`,
+    `open ${url}`,
+    `cmd /c start "" "${url}"`,
+    `firefox -new-window ${url}`,
+    `google-chrome --app=${url.replace('#k=', '#x=1&k=')}`,
+    `tool ${url.replace('#', '?z=1#')}`,
+    `open http://127.0.0.1:50321/#${key}`,
+  ];
+  for (const l of lines) {
+    const out = maskCommand(l);
+    assert.ok(!out.includes(key), `${l} -> ${out}`);
+    assert.ok(!out.includes(key.slice(0, 12)), `${l} -> ${out}`);
+    assert.match(out, /127\.0\.0\.1:50321/, l); // the address itself stays readable
+  }
+  assert.equal(maskCommand('curl https://example.com/docs#intro'), 'curl https://example.com/docs#***');
+  assert.equal(maskCommand('echo # a comment'), 'echo # a comment');
+});
+
+// ---------------------------------------------------------------- passwords in common command forms
+
+test('maskCommand: passwords of common tools and forms are masked, ordinary short flags stay readable', () => {
+  const pw = ['zor', 'pq', '81x'].join('');
+  const cases = [
+    [`curl -u bob:${pw} https://example.com/api`, 'bob:'],
+    [`curl --user bob:${pw} https://example.com/api`, 'bob:'],
+    [`curl --proxy-user bob:${pw} https://example.com`, 'bob:'],
+    [`redis-cli -h cache.example -a ${pw} ping`, '-h cache.example'],
+    [`redis-cli.exe -a ${pw}`, null],
+    [`docker login -u bob -p ${pw} registry.example`, '-u bob'],
+    [`sqlcmd -S srv -U sa -P ${pw} -Q "select 1"`, '-U sa'],
+    [`sqlcmd -S srv -U sa -P${pw}`, '-U sa'],
+    [`mysql -u root -p${pw} db`, '-u root'],
+    [`psexec \\\\host -u bob -p ${pw} cmd`, '-u bob'],
+    [`PGPASSWORD=${pw} psql -h db -U bob`, 'psql -h db'],
+    [`tool postgres://bob:${pw}@db.example/x`, 'db.example'],
+    [`scp bob:${pw}@host.example:/x .`, 'host.example'],
+    [`tool --password ${pw} --port 80`, '--port 80'],
+    [`tool --password=${pw}`, null],
+    [`tool --token ${pw}`, null],
+    [`tool --api-key ${pw}`, null],
+    [`curl -H "Authorization: Basic ${pw}" https://example.com`, 'https://example.com'],
+    [`curl -H 'Authorization: Token ${pw}' https://example.com`, 'https://example.com'],
+    [`openssl rsa -passin pass:${pw} -in k.pem`, '-in k.pem'],
+    [`net use Z: \\\\srv\\share ${pw} /user:bob`, '/user:bob'],
+    [`python -c "x={'password': '${pw}', 'name': 'keep'}"`, "'name': 'keep'"],
+    [`curl -X POST https://hooks.slack.com/services/T0000/B0000/${pw}`, 'hooks.slack.com'],
+  ];
+  for (const [input, kept] of cases) {
+    const out = maskCommand(input);
+    assert.ok(!out.includes(pw), `${input} -> ${out}`);
+    assert.match(out, /\*\*\*/, input);
+    if (kept) assert.ok(out.includes(kept), `${input} -> ${out}`);
+  }
+  const plain = [
+    'node server.js -p 8080',
+    'docker run -p 8080:80 -u root nginx',
+    'ls -a',
+    'redis-server --port 6379',
+    'ssh -p 2222 -a host',
+    'sqlcmd -S srv -E -Q "select 1"',
+    'curl -s -o out.txt https://example.com/a?b=1',
+    'psql -U bob -h db -p 5432',
+    'net use Z: \\\\srv\\share /persistent:yes',
+    'python -c "x={\'name\': \'keep\'}"',
+  ];
+  for (const c of plain) assert.equal(maskCommand(c), c);
+});
+
+test('every shared runtime and shell is marked shared under its usual names, an ordinary program is not', () => {
+  const names = [
+    'python3', 'python3.12', 'python3.exe', 'python.exe', 'pythonw.exe', 'pythonw3.12', 'py.exe', 'nodejs', 'node.exe', 'npm', 'npm.cmd', 'npx', 'pnpm', 'yarn', 'tsx',
+    'sh', 'sh.exe', 'zsh', 'dash', 'fish', 'ash', 'ksh', 'bash.exe', 'deno', 'deno.exe', 'bun', 'bun.exe', 'bunx', 'ruby', 'ruby3.2', 'java', 'javaw.exe', 'dotnet', 'dotnet.exe',
+    'perl', 'php', 'pwsh', 'powershell.exe', 'cmd.exe', 'wscript', 'cscript',
+  ];
+  const prev = names.map((n, i) => row(500 + i, 1, n, T0, { cpuMs: 0 }));
+  const cur = names.map((n, i) => row(500 + i, 1, n, T0, { cpuMs: 100 }));
+  const v = view(prev, cur);
+  for (const [i, n] of names.entries()) {
+    const g = v.groups.find((x) => x.procs.some((p) => p.pid === 500 + i));
+    assert.ok(g && g.shared === true, `${n} -> ${g?.key}`);
+  }
+  const ordinary = ['pythonista', 'nodemon', 'shopsync', 'shell-companion', 'javelin', 'rubyist', 'bunny', 'dashboard', 'fisher', 'zshell', 'denote'];
+  const v2 = view(ordinary.map((n, i) => row(600 + i, 1, n, T0)), ordinary.map((n, i) => row(600 + i, 1, n, T0, { cpuMs: 100 })));
+  for (const g of v2.groups) assert.equal(g.shared, undefined, g.key);
+});
+
+test('while the helper is down the page says why and that it is tried again after a pause, then the list recovers on its own', async () => {
+  const clock = { t: T0 };
+  noteNative('ac-proc failed 3 times in a row; next try in about 5 s');
+  let up = false;
+  const mk = () => ({ dead: false, pid: 5, snap: async () => { clock.t += 10; return [row(300, 1, 'w.exe', T0, { cpuMs: 0 })]; }, close() {} });
+  const s = createOutsideSampler({ ...common, platform: 'win32', now: () => clock.t, startHelper: () => (up ? mk() : null), cpus: () => cpuTimes(2, T_A), sleep: async (ms) => { clock.t += ms; }, exitHook: false });
+  const down = await s.sample();
+  assert.equal(down.ok, false);
+  assert.match(down.error, /next try in about 5 s/);
+  assert.match(down.error, /after a pause/);
+  up = true;
+  noteNative(null);
+  const back = await s.sample();
+  assert.equal(back.ok, true);
+  s.close();
 });

@@ -13,7 +13,7 @@ import { tmpdir, cpus } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
-import { makeRateGate, CANCEL_EXIT } from '../scripts/resource-queue.mjs';
+import { makeRateGate, CANCEL_EXIT, waitForControl, giveUpNote } from '../scripts/resource-queue.mjs';
 import { ensureHelper } from '../scripts/lib/win-proc.mjs';
 import { slowCapOf } from '../scripts/lib/resource-rules.mjs';
 import { cancelFile, slowFile, ctlFile } from '../scripts/lib/run-control.mjs';
@@ -298,4 +298,38 @@ test('a run without a job object writes .ctl with can false, refuses a cancel an
     assert.doesNotMatch(r.stderr, /cancelled by the operator/);
     assert.deepEqual(r.leaseFiles(), []);
   } finally { r.done(); }
+});
+
+// ---------------------------------------------------------------- finding 4: a signal during the cancel wait
+
+test('waitForControl: a signal while it waits for a cancelled job ends the wrapper at once, with the right code, and settled never has to resolve', async () => {
+  const handlers = new Map();
+  const proc = { on: (s, h) => handlers.set(s, h), off: (s, h) => { if (handlers.get(s) === h) handlers.delete(s); } };
+  const exits = [];
+  let childGone = 0;
+  const control = { childGone: () => { childGone += 1; }, settled: () => new Promise(() => {}) }; // never settles
+  let returned = false;
+  waitForControl(control, { proc, exit: (c) => exits.push(c) }).then(() => { returned = true; });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(childGone, 1);
+  assert.deepEqual([...handlers.keys()].sort(), ['SIGHUP', 'SIGINT', 'SIGTERM']);
+  handlers.get('SIGTERM')();
+  handlers.get('SIGINT')();
+  assert.deepEqual(exits, [143, 130]);
+  assert.equal(returned, false, 'no release path is run');
+});
+
+test('waitForControl: when settled resolves the handlers are gone again; no control is a no-op', async () => {
+  const handlers = new Map();
+  const proc = { on: (s, h) => handlers.set(s, h), off: (s) => handlers.delete(s) };
+  await waitForControl({ childGone() {}, settled: async () => {} }, { proc, exit: () => assert.fail('no exit') });
+  assert.equal(handlers.size, 0);
+  await waitForControl(null, { proc });
+  assert.equal(handlers.size, 0);
+});
+
+test('giveUpNote names what is left after the limit', () => {
+  const t = giveUpNote([{ pid: 12, name: 'node.exe' }, { pid: 13, name: 'cmd.exe' }]);
+  assert.match(t, /10 minutes/); assert.match(t, /node\.exe/); assert.match(t, /13/);
+  assert.equal(giveUpNote([]), null);
 });

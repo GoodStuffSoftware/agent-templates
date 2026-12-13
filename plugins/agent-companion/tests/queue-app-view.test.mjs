@@ -443,3 +443,51 @@ test('a job whose cancel left programs alone says so in one sentence, naming the
   assert.deepEqual(three.notes, ['Gradle, Java and Kotlin keep running; other jobs may use them.']);
   assert.deepEqual(runOne(ctl({ spared: [] })).notes, []);
 });
+
+test('a refused cancel shows the sentence of its real reason; an unknown or missing reason keeps the not-read sentence', () => {
+  const c = runOne(ctl({ state: 'refused', refusal: 'nothing-to-end' }));
+  assert.equal(c.notes.length, 1);
+  assert.match(c.notes[0], /Nothing was ended/);
+  assert.doesNotMatch(c.notes[0], /could not be read/);
+  assert.deepEqual(runOne(ctl({ state: 'refused', refusal: 'no-such-code' })).notes, ['Its processes could not be read. Nothing was ended.']);
+});
+
+// ---------------------------------------------------------------- review fixes: path labels, slot words, absurd stop time
+
+test('a Windows path in a label stays readable; real control characters and colour codes still go', async () => {
+  const { cleanLabel } = await import('../scripts/lib/queue-app/view.mjs');
+  assert.equal(cleanLabel('node C:\\repo\\tests\\run.mjs'), 'node C:\\repo\\tests\\run.mjs');
+  assert.equal(cleanLabel('node C:\\repo\\new\\run.mjs --all'), 'node C:\\repo\\new\\run.mjs --all');
+  assert.equal(cleanLabel('first\u001b[31m red\u001b[0m\u0007 line\nsecond\tthird'), 'first red line second third');
+});
+
+const slotView = (cap, holders, want) => view(status({
+  resources: [
+    { name: 'box', capacity: 16, held: 0, free: 16, holders: [] },
+    { name: 'chrome', capacity: cap, held: holders.length, free: cap - holders.length, holders: holders.map((n, i) => holder(`h${i}`, n, 1)) },
+  ],
+  queue: [ticket(1, 'q1', 'browser check', { box: 1, chrome: want }, { blockedBy: ['chrome'], blockedReason: 'chrome blocked' })],
+})).waiting[0].blockedBy;
+
+test('a named slot says how many are really in use, with the right words', () => {
+  assert.deepEqual(slotView(3, ['a', 'b'], 2), ['Waiting for 2 chrome slots (2 of 3 are in use), held by a and b.']);
+  assert.deepEqual(slotView(3, ['a', 'b', 'c'], 1), ['Waiting for a chrome slot (all 3 are in use), held by a, b and 1 more.']);
+  assert.deepEqual(slotView(1, ['a'], 1), ['Waiting for the chrome slot, held by a.']);
+});
+
+test('an app-e2e slot takes "an"', () => {
+  const s = status({
+    resources: [{ name: 'app-e2e', capacity: 2, held: 2, free: 0, holders: [holder('a', 'one', 1), holder('b', 'two', 1)] }],
+    queue: [ticket(1, 'q1', 'x', { 'app-e2e': 1 }, { blockedBy: ['app-e2e'], blockedReason: '' })],
+  });
+  assert.deepEqual(view(s).waiting[0].blockedBy, ['Waiting for an app-e2e slot (all 2 are in use), held by one and two.']);
+});
+
+test('an absurd stop time never prints "Invalid Date"', () => {
+  const s = status({
+    queue: [ticket(1, 'q1', 'type check', { box: 2 }, { blockedBy: ['stop'], blockedReason: 'stop 1/1 held by operator' })],
+    stop: { at: NOW - 1000, until: 1e18, notCovered: 0 },
+  });
+  assert.doesNotMatch(JSON.stringify(view(s)), /Invalid Date/);
+  assert.deepEqual(view(s).waiting[0].blockedBy, ['New jobs are stopped.']);
+});

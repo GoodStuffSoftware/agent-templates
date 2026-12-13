@@ -4,12 +4,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './isolate.mjs';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import {
-  planCancel, chunkEntries, createRunControl, cancelFile, slowFile, ctlFile, cancelMessage, whySentence, WHY, CANCEL_EXIT,
+  planCancel, chunkEntries, createRunControl, CANCEL_WAIT_MAX_MS, cancelFile, slowFile, ctlFile, cancelMessage, whySentence, WHY, CANCEL_EXIT,
 } from '../scripts/lib/run-control.mjs';
 import { processSnapshot } from '../scripts/lib/reaper.mjs';
 
@@ -107,7 +107,7 @@ function harness(opts = {}) {
       });
     },
     setSlow: opts.noSetSlow ? null : async (on) => { slowCalls.push(on); if (opts.slowFails?.length) return opts.slowFails.shift() ? false : true; return true; },
-    wrapperPid: WRAPPER, never: [], now: () => T0 + 5000, setTimer: (fn, ms) => { const t = { fn, ms }; timers.push(t); return t; },
+    wrapperPid: WRAPPER, never: [], now: opts.now ?? (() => T0 + 5000), ...(opts.waitMaxMs != null ? { waitMaxMs: opts.waitMaxMs } : {}), setTimer: (fn, ms, o) => { const t = { fn, ms, ref: o?.ref === true }; timers.push(t); return t; },
     clearTimer: (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); }, log: (m) => logs.push(m),
   });
   const fire = async () => { const t = timers.shift(); assert.ok(t, 'a timer is armed'); t.fn(); await flush(); };
@@ -424,4 +424,174 @@ setInterval(() => {}, 1000);`);
     for (const p of ours) { try { process.kill(p); } catch { /* gone */ } }
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------- finding 1: nothing to end, and a wait that always resolves
+
+test('cancel with nothing it may end (only shared services, or no start time) is refused with a sentence; the job stays controllable', async () => {
+  const cases = [
+    ['a database server only', [...machine(), row(400, 300, 'postgres.exe', T0 + 20)], [400]],
+    ['a member without a start time', [...machine(), { pid: 401, ppid: 300, name: 'node.exe', exe: '', cmd: 'node', creationTime: null }], [401]],
+  ];
+  for (const [name, rows, members] of cases) {
+    const h = harness({ rows, members });
+    try {
+      h.rc.start(); h.ask();
+      await h.fire();
+      assert.equal(h.rc.cancelled, false, name);
+      assert.equal(h.rc.quiet, false, name);
+      const c = ctl(h.dir, 'a1');
+      assert.equal(c.state, 'refused', name); assert.equal(c.req, T0 + 1000, name);
+      assert.equal(c.refusal, WHY.nothingToEnd, name);
+      assert.ok(whySentence(WHY.nothingToEnd), name);
+      assert.deepEqual(c.can, { cancel: true, slow: true }, name);
+      assert.equal(h.world.calls.length, 0, name);
+      assert.equal(h.timers.length, 1, `${name}: the check goes on`);
+      let s = false; h.rc.settled().then(() => { s = true; }); await flush();
+      assert.equal(s, true, `${name}: nothing to wait for`);
+    } finally { h.done(); }
+  }
+});
+
+test('cancel: settled() resolves also when the last process went before the command exit was reported, and the wait timer keeps the process alive', async () => {
+  const h = harness();
+  try {
+    h.rc.start(); h.ask();
+    await h.fire(); // ends everything; the pass after it finds nothing
+    h.rc.childGone(); // the exit event comes only now
+    let s = false; h.rc.settled().then(() => { s = true; }); await flush();
+    assert.equal(s, true);
+  } finally { h.done(); }
+  const g = harness();
+  try {
+    g.rc.start(); g.ask(); g.world.deny.add(300);
+    await g.fire();
+    assert.equal(g.timers.length, 1);
+    assert.equal(g.timers[0].ref, true, 'a cancelling wrapper has no other work: its timer must not be unref-ed');
+  } finally { g.done(); }
+});
+
+// ---------------------------------------------------------------- finding 2: a refusal removes the request
+
+test('a refused cancel removes its request file, so the next click is a new request that is tried again', async () => {
+  const h = harness({ queryFails: true });
+  try {
+    h.rc.start(); h.ask();
+    await h.fire();
+    assert.equal(ctl(h.dir, 'a1').state, 'refused');
+    assert.equal(existsSync(cancelFile(h.dir, 'a1')), false);
+  } finally { h.done(); }
+  const g = harness({ rows: [...machine(), row(400, 300, 'postgres.exe', T0 + 20)], members: [400] });
+  try {
+    g.rc.start(); g.ask();
+    await g.fire();
+    assert.equal(ctl(g.dir, 'a1').state, 'refused');
+    assert.equal(existsSync(cancelFile(g.dir, 'a1')), false, 'also the refusal after the first reading');
+    g.ask(T0 + 2000); // the operator clicks again
+    await g.fire();
+    assert.equal(ctl(g.dir, 'a1').req, T0 + 2000, 'answered again');
+  } finally { g.done(); }
+});
+
+// ---------------------------------------------------------------- finding 3: .ctl catches up after a failed write
+
+test('a failed .ctl write is made good at the next check; a limited job shows its slow state', async () => {
+  const h = harness();
+  try {
+    mkdirSync(ctlFile(h.dir, 'a1')); // the target cannot be replaced: every write fails
+    h.rc.start();
+    writeFileSync(slowFile(h.dir, 'a1'), '{}');
+    await h.fire(); // the cap is applied, its answer cannot be written
+    assert.deepEqual(h.slowCalls, [true]);
+    rmSync(ctlFile(h.dir, 'a1'), { recursive: true, force: true }); // the reader lets go
+    await h.fire(); // nothing changed in the control itself: the next check still writes what was missed
+    const c = ctl(h.dir, 'a1');
+    assert.equal(c.slow, true, 'the page can offer normal speed');
+    assert.deepEqual(h.slowCalls, [true], 'the cap was not applied twice');
+  } finally { h.done(); }
+});
+
+// ---------------------------------------------------------------- finding 4: the wait has an upper bound
+
+test('cancel: processes it cannot end are waited for at most the limit (10 minutes), then settled() resolves and .ctl reports what is left', async () => {
+  assert.equal(CANCEL_WAIT_MAX_MS, 10 * 60_000);
+  let t = T0 + 5000;
+  const h = harness({ now: () => t });
+  try {
+    h.rc.start(); h.ask();
+    h.world.deny.add(320);
+    await h.fire();
+    let s = false; h.rc.settled().then(() => { s = true; });
+    await flush(); assert.equal(s, false, 'inside the limit it keeps waiting');
+    t += CANCEL_WAIT_MAX_MS - 10_000;
+    await h.fire(); await flush(); assert.equal(s, false);
+    t += 20_000;
+    await h.fire(); await flush();
+    assert.equal(s, true, 'past the limit it resolves');
+    assert.equal(h.rc.gaveUp, true);
+    assert.deepEqual(ctl(h.dir, 'a1').left, [{ pid: 320, name: 'node.exe' }]);
+    assert.equal(h.timers.length, 0, 'no more passes');
+    let again = false; h.rc.settled().then(() => { again = true; }); await flush();
+    assert.equal(again, true, 'a later settled() resolves at once');
+  } finally { h.done(); }
+  // a table that cannot be read counts the same
+  let u = T0 + 5000;
+  const g = harness({ now: () => u, endNull: true });
+  try {
+    g.rc.start(); g.ask();
+    await g.fire();
+    u += CANCEL_WAIT_MAX_MS + 1;
+    let s = false; g.rc.settled().then(() => { s = true; });
+    await g.fire(); await flush();
+    assert.equal(s, true);
+  } finally { g.done(); }
+});
+
+// ---------------------------------------------------------------- finding 6: a remembered pid counts only with the start time it had
+
+test('cancel without the helper: a remembered pid that was reused (another start time) is left alone, with everything below it', async () => {
+  const dir = tmp();
+  try {
+    const calls = [];
+    let reads = 0;
+    let rows = machine();
+    const timers = [];
+    const rc = createRunControl({
+      dir, id: 'c3', startedAt: T0, helper: { pid: HELPER, jobQuery: async () => { reads += 1; return reads <= 2 ? { ok: true, pids: [300] } : null; } },
+      job: { name: 'Local\\ac-x' }, platform: 'win32', wrapperPid: WRAPPER,
+      snapshot: async () => rows.map((r) => ({ ...r })),
+      endProcesses: async (list) => { calls.push(list); return list.map((e) => ({ pid: e.pid, result: 'failed' })); },
+      now: () => T0 + 5000, setTimer: (fn) => { const t = { fn }; timers.push(t); return t; }, clearTimer: () => {}, log: () => {},
+    });
+    rc.start();
+    writeFileSync(cancelFile(dir, 'c3'), JSON.stringify({ at: T0 + 1, by: 'operator' }));
+    timers.shift().fn(); await flush();
+    const before = calls.length;
+    assert.ok(before >= 1);
+    // the helper is gone; the shell ended and its number went to a stranger that has a child of its own
+    rows = [...machine().filter((r) => ![300, 305, 310, 320].includes(r.pid)), row(300, WRAPPER, 'stranger.exe', T0 + 999), row(301, 300, 'child.exe', T0 + 1000)];
+    timers.shift().fn(); await flush();
+    for (const list of calls.slice(before)) assert.deepEqual(list.filter((e) => e.pid === 300 || e.pid === 301), [], 'the stranger and its child are not touched');
+    assert.equal(calls.slice(before).flat().length, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('cancel without the helper and no remembered start times (the helper was already gone at the first reading): the cancel is not carried out on a guess', async () => {
+  const dir = tmp();
+  try {
+    const calls = [];
+    const timers = [];
+    let reads = 0;
+    const rc = createRunControl({
+      dir, id: 'd4', startedAt: T0, helper: { pid: HELPER, jobQuery: async () => { reads += 1; return reads === 1 ? { ok: true, pids: [300] } : null; } },
+      job: { name: 'Local\\ac-x' }, platform: 'win32', wrapperPid: WRAPPER,
+      snapshot: async () => machine(),
+      endProcesses: async (list) => { calls.push(list); return list.map((e) => ({ pid: e.pid, result: 'ended' })); },
+      now: () => T0 + 5000, setTimer: (fn) => { const t = { fn }; timers.push(t); return t; }, clearTimer: () => {}, log: () => {},
+    });
+    rc.start();
+    writeFileSync(cancelFile(dir, 'd4'), JSON.stringify({ at: T0 + 1, by: 'operator' })); // the probe read (reads 1) is the only good one
+    timers.shift().fn(); await flush();
+    assert.equal(calls.length, 0, 'no start time was ever seen for the remembered pid');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

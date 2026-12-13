@@ -1045,7 +1045,8 @@ function ctlRunOf(d) {
     why: { cancel: text(d.why?.cancel), slow: text(d.why?.slow) },
     slowCores: slowCoresOf(d.slowCores),
     slow: typeof d.slow === 'boolean' ? d.slow : typeof d.slow === 'string' ? d.slow.slice(0, 40) : null,
-    ended: d.ended ?? null,
+    ended: typeof d.ended === 'number' && Number.isFinite(d.ended) ? d.ended : null,
+    refusal: text(d.refusal),
     left: procList(d.left),
     spared: procList(d.spared), // processes a cancel leaves alone because other jobs may use them
   };
@@ -1057,18 +1058,22 @@ const TABLE_SHARE_MS = 30_000;
 function sharedTable(ctx) {
   const file = join(ctx.dir, 'cancel-table.json');
   const prev = readJson(file);
-  const prevRows = prev && Array.isArray(prev.rows) ? prev.rows : null;
+  // rows that are not all {pid} objects are a damaged file: treated as no rows, so the caller keeps the lease
+const okRows = (a) => Array.isArray(a) && a.every((r) => r && typeof r === 'object' && Number.isFinite(r.pid));
+const prevRows = prev && okRows(prev.rows) ? prev.rows : null;
   const now = ctx.now();
   if (prev && now - num(prev.at) < TABLE_SHARE_MS && now >= num(prev.at)) return prevRows ?? undefined; // undefined: another wrapper is reading now
   try { writeAtomic(ctx, file, { at: now, rows: prevRows }); } catch { /* read-only ledger: read without sharing */ }
   const rows = reapCfg(ctx).table();
-  if (!Array.isArray(rows)) return prevRows;
+  if (!okRows(rows)) return prevRows;
   const slim = rows.map((r) => ({ pid: r.pid, creationTime: r.creationTime ?? null }));
   try { writeAtomic(ctx, file, { at: ctx.now(), rows: slim }); } catch { /* not shared */ }
   return slim;
 }
 // True while a process of the lease's recorded tree is alive: same number AND same start time (a reused number is not ours).
-function cancelTreeWaits(ctx, e) {
+// What cannot be proved keeps the lease (still bounded by CANCEL_WAIT_MAX_MS): an unreadable or damaged table, a read that throws, a
+// recorded process without a start time, and any cheap sweep (status, heartbeat), which never asks the process table.
+function cancelTreeWaits(ctx, e, cheap = false) {
   try {
     const last = Math.max(num(e.heartbeatAt), num(e.hbSide), num(e.startedAt), num(e.createdAt), num(e.ctlRun.at));
     if (ctx.now() - last > CANCEL_WAIT_MAX_MS) return false;
@@ -1076,14 +1081,15 @@ function cancelTreeWaits(ctx, e) {
     if (!Array.isArray(procs) || !procs.length) return false;
     // readState runs in every waiting wrapper every few seconds, so this must stay cheap: first the pids alone (no process table),
     // and only for a pid that exists the start time, from a table read that is shared by the whole machine for 30 s.
-    const maybe = procs.filter((p) => p.creationTime != null && ctx.isAlive(num(p.pid)));
+    const maybe = procs.filter((p) => ctx.isAlive(num(p.pid)));
     if (!maybe.length) return false;
+    if (cheap) return true;
     const rows = sharedTable(ctx);
     if (rows === undefined) return true; // somebody else is reading the table this moment: keep the lease until the next look
-    if (!Array.isArray(rows)) return false;
+    if (!Array.isArray(rows)) return true; // could not read: the job may still be running
     const byPid = new Map(rows.map((r) => [r.pid, r.creationTime]));
-    return maybe.some((p) => byPid.get(p.pid) === p.creationTime);
-  } catch { return false; }
+    return maybe.some((p) => p.creationTime == null || byPid.get(p.pid) === p.creationTime);
+  } catch { return true; }
 }
 
 // Position keys, used everywhere tickets are sorted or placed. A ticket's key is sortAt (set by a move) else createdAt, which stays
@@ -1263,7 +1269,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
       }
       // A cancelled job whose wrapper has died: its processes may still run. The lease (and so its capacity) stays, counted, until
       // none of its recorded processes is alive (at most CANCEL_WAIT_MAX_MS), then the usual path clears it and the orphan pass runs.
-      if (why === 'process is gone' && e.ctlRun?.state === 'cancelling' && cancelTreeWaits(ctx, e)) { leases.push(e); continue; }
+      if (why === 'process is gone' && e.ctlRun?.state === 'cancelling' && cancelTreeWaits(ctx, e, cheap)) { leases.push(e); continue; }
       if (why) {
         staleEntries.push({ ...e, type: 'lease', stale: why });
         // A cheap sweep (status, heartbeat) never asks the process table: a stale heartbeat with a live pid is left for a full sweep.
@@ -3884,6 +3890,7 @@ function leaseSetter(ledger, id, startedAt, what, action) {
   try {
     const ctx = ctlCtx(ledger);
     if (typeof id !== 'string' || !PLAIN_ID_RE.test(id)) return { ok: false, error: `bad lease id "${String(id).slice(0, 40)}" (the 12-character hex id from status)`, code: 'bad-id' };
+    if (startedAt == null) return { ok: false, error: 'the request does not say which run of the job it is for (startedAt)', code: 'bad-start' };
     const leaseFile = join(ctx.dir, `lease-${id}.json`);
     const file = join(ctx.dir, `lease-${id}.${what === 'cancel' ? 'cancel' : 'slow'}`);
     const lease = readJson(leaseFile);
@@ -3897,7 +3904,7 @@ function leaseSetter(ledger, id, startedAt, what, action) {
     const ctl = ctlRunOf(readJson(join(ctx.dir, `lease-${id}.ctl`)));
     if (!ctl) return { ok: false, error: NO_CTL_TEXT, code: 'no-ctl' };
     if (!ctl.can[what]) return { ok: false, error: ctl.why[what] || `The job's wrapper says it cannot be ${what === 'cancel' ? 'stopped' : 'slowed down'}.`, code: 'not-possible' };
-    if (what === 'cancel' && (ctl.state === 'cancelling' || existsSync(file))) return { ok: true, already: true }; // a second request would only be a new `at` to answer
+    if (what === 'cancel' && (ctl.state === 'cancelling' || (existsSync(file) && ctl.state !== 'refused'))) return { ok: true, already: true }; // a second request would only be a new `at` to answer; after a refusal it is a new request
     try { writeAtomic(ctx, file, { at: ctx.now(), by: OPERATOR }); } catch (err) { return { ok: false, error: `the ledger is not writable (${err.code || err.message})`, code: 'io' }; }
     if (ctx.afterCtlWrite) { const f = ctx.afterCtlWrite; ctx.afterCtlWrite = null; f(); } // test seam: the job ends between the write and the look
     // The job may have ended between the look and the write: a file for a lease that is gone would be an orphan.
@@ -3906,11 +3913,11 @@ function leaseSetter(ledger, id, startedAt, what, action) {
   } catch (err) { return { ok: false, error: `the ledger is not writable (${err.code || err.message})`, code: 'io' }; }
 }
 
-/** Cancel a running job: lease-<id>.cancel. Codes: bad-id, ended, no-ctl, not-possible, io. {ok: true} (also {already: true}) or {ok: false, error, code}; never throws. */
+/** Cancel a running job: lease-<id>.cancel. Codes: bad-id, bad-start, ended, no-ctl, not-possible, io. {ok: true} (also {already: true}) or {ok: false, error, code}; never throws. */
 export function setLeaseCancel(ledger, id, { startedAt } = {}) { return leaseSetter(ledger, id, startedAt, 'cancel', 'set'); }
 /** Slow a running job down: lease-<id>.slow. Same codes and answers as setLeaseCancel. */
 export function setLeaseSlow(ledger, id, { startedAt } = {}) { return leaseSetter(ledger, id, startedAt, 'slow', 'set'); }
-/** Back to normal speed: removes lease-<id>.slow. Codes: bad-id, ended, io; it needs neither a .ctl nor a wrapper that can slow. */
+/** Back to normal speed: removes lease-<id>.slow. Codes: bad-id, bad-start, ended, io; it needs neither a .ctl nor a wrapper that can slow. */
 export function clearLeaseSlow(ledger, id, { startedAt } = {}) { return leaseSetter(ledger, id, startedAt, 'slow', 'clear'); }
 
 /**
