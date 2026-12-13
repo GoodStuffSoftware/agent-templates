@@ -20,6 +20,7 @@ import { claudeDir, stateRootPath, opt, hookTimingFiles } from '../hooks/lib/con
 import * as S from '../hooks/lib/release-watch-state.mjs';
 import { isDesignedDeny, isStructuredRefusal, hookFailureKind, normalizeSignature } from '../hooks/lib/designed-denies.mjs';
 import { unitsPerPercent } from '../hooks/lib/plan-allowance.mjs';
+import { STATUS_LINE_RE, createEvidence, plannedHandoff, plannedByLimit } from '../hooks/lib/handoff-final.mjs';
 
 // Session ids that only the install's live check writes (it feeds the guards invented commands and logs the denials). Exact ids, nothing guessed.
 export const SYNTHETIC_SESSIONS = new Set(['live-check']);
@@ -79,9 +80,9 @@ export const API_RELAY_RE = /^\s*API review (failed|unavailable)/i;
 // A worker whose last action is a background job (Bash run_in_background, Monitor) is waiting for that job's notice, not finished, while its last record is younger than this.
 // Past it the worker is counted as ended: nobody woke it.
 export const WAIT_GRACE_MS = 60 * 60e3;
-// The planned end of a worker at its hand-off line (handoff-limit.mjs): a line "DONE: partial, handoff at <path>".
-const PLANNED_HANDOFF_RE = /^[\s>*_`#-]*DONE:\s*partial,\s*handoff at\s+\S/im;
-const STATUS_LINE_RE = /^[\s>*_`#-]*STATUS:\s*(done|partial|blocked|fail(?:ed)?)/im;
+// The planned end of a worker at its hand-off (0.36.20): the shared reading in hooks/lib/handoff-final.mjs, the same one the SubagentStop hook uses for the lead's
+// notice. The worker's own writes of a handoff file (and the plugin's notice naming its record) are read from its transcript, never from the disk, so a
+// cleaned temp folder cannot flip a verdict later.
 // Claude Code's own PreToolUse blocks arrive in the SAME transcript shape as a hook's ("PreToolUse:Edit hook error: <text>", the record's
 // permissionDecision says source hook, and no attachment names the command), so the record cannot tell ours from the harness's; the harness
 // messages are known by their wording and are never counted as a hook error or a new signature (the worktree-isolation block is the one seen).
@@ -310,14 +311,15 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   const stopRows = new Map();
   for (const r of rd('handoff-limit')) {
     if (!r || !r.agent_id || !(ts(r) <= nowMs)) continue;
-    const e = stopRows.get(String(r.agent_id)) || { stop: false, hard: false };
+    const e = stopRows.get(String(r.agent_id)) || { stop: false, hard: false, limit: false };
+    if (r.limit === 'soft' || r.limit === 'hard') e.limit = true; // 0.36.20: the worker met a handoff limit (any row, any action)
     if (r.limit === 'soft') e.stop = true;
     if (r.limit === 'hard' && r.action === 'deny') e.hard = true;
     stopRows.set(String(r.agent_id), e);
   }
   for (const fp of pick) {
     let L; try { L = readFileSync(fp, 'utf8').split('\n'); } catch { continue; }
-    let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let probe = false; let seenUser = false; let lastT = 0; let tailBg = false;
+    let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let planned = false; const ev = createEvidence(); let probe = false; let seenUser = false; let lastT = 0; let tailBg = false;
     // The state at the start of this check's window (W0): was a status already given, was the last action a background job, when was the last record. A worker not final then is counted by the check it ends in.
     let stBefore = false; let snapped = false; let tailBgBefore = false; let lastBefore = 0; let tailEnd = false; let endedBefore = false;
     const bashIds = new Set(); const resIds = new Set(); let bash = 0; let refusal = 0; let bashFail = 0; const sigs = []; const hookRuns = new Set(); let hookTo = 0; const acts = []; const hdSeen = new Set();
@@ -329,7 +331,8 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       if (tm >= W0 && !snapped) { snapped = true; tailBgBefore = tailBg; endedBefore = tailEnd; }
       if (tm > 0 && tm < W0 && tm > lastBefore) lastBefore = tm;
       const c = o.message?.content;
-      if (o.type === 'user' && !seenUser) { seenUser = true; const t0 = typeof c === 'string' ? c : Array.isArray(c) ? (c.find((b) => b && b.type === 'text') || {}).text : ''; probe = PROBE_RE.test(String(t0 || '')); }
+      if (o.type === 'user' && !seenUser) { seenUser = true; const t0 = typeof c === 'string' ? c : Array.isArray(c) ? (c.find((b) => b && b.type === 'text') || {}).text : ''; probe = PROBE_RE.test(String(t0 || '')); ev.setBrief(t0); }
+      if (o.attachment || Array.isArray(c)) ev.feed(o);
       if (o.type === 'assistant' && o.message?.usage && o.message.model !== '<synthetic>') {
         const k = o.requestId || o.message.id || o.uuid;
         if (!seen.has(k)) {
@@ -369,7 +372,13 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
           const tx = b.type === 'text' ? b.text : b.input && b.input.message;
           // A report (text or handback) after a background job means the worker is no longer only waiting for it.
           tailBg = false; tailEnd = true;
-          if (typeof tx === 'string') { txt = tx; const m = STATUS_LINE_RE.exec(tx); if (m) { stLine = m[1].toLowerCase(); if (!(tm >= W0)) stBefore = true; } }
+          if (typeof tx === 'string') {
+            txt = tx; const m = STATUS_LINE_RE.exec(tx); if (m) { stLine = m[1].toLowerCase(); if (!(tm >= W0)) stBefore = true; }
+            // The worker handed off when a report says so; a later report keeps that unless it gives another status (done, blocked, fail). A woken worker that
+            // answers "STATUS: partial" with no handoff words (a queued job finished) has still handed off.
+            const pl = plannedHandoff(tx, { own: ev.own, brief: ev.briefNames });
+            if (pl) planned = true; else if (m && m[1].toLowerCase() !== 'partial') planned = false;
+          }
         }
         if (b.type === 'tool_result' && b.is_error) {
           terr++; const t = typeof b.content === 'string' ? b.content : JSON.stringify(b.content);
@@ -390,14 +399,15 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     }
     if (!w || inHold(first)) continue;
     const norm = (v) => (v === 'failed' ? 'fail' : v);
-    const status0 = stLine ? norm(stLine) : (PLANNED_HANDOFF_RE.test(txt) ? 'partial' : null);
+    const status0 = stLine ? norm(stLine) : (planned ? 'partial' : null);
     let fin = false; let atype = ''; let tu = null; try { const mt = JSON.parse(readFileSync(fp.replace(/\.jsonl$/, '.meta.json'), 'utf8')); fin = mt.finished === true; atype = String(mt.agentType || ''); tu = mt.toolUseId || null; } catch { /* none */ }
     const ex = probe ? 'probe' : NON_CONTRACT_TYPES.has(atype) ? atype : API_RELAY_RE.test(txt) ? 'api-relay' : null;
-    const planned = PLANNED_HANDOFF_RE.test(txt);
     // Waiting for its own background job when the check runs: not an ended worker (see WAIT_GRACE_MS); a worker with a status is unaffected.
     const waiting = !status0 && tailBg && nowMs - lastT < WAIT_GRACE_MS;
     const sr = stopRows.get((/^agent-(.+)\.jsonl$/.exec(fp.replace(/^.*[\\/]/, '')) || [])[1]);
     const stopRow = !!(sr && sr.stop && !sr.hard);
+    // 0.36.20: a partial worker that met the handoff limit AND wrote a handoff file is a planned handoff whatever its closing words (a limit row alone is not).
+    if (!planned && plannedByLimit({ status: status0, hitLimit: !!(sr && sr.limit), written: ev.written })) planned = true;
     WRall.push({ w, carry, acts, first, last: lastT || first, tu, planned, sigs, u, peak, hook, hookTo, terr, api, apiOther, usageAt, endUsage, bash, refusal, bashFail, ex, stopped: !!stopRow, status: status0 || (fin && !waiting ? 'none' : 'running') });
   }
   // Hook outages in the check window (0.31.84): workers that ran while the hooks were down are left out of the worker metrics below; usage keeps them.

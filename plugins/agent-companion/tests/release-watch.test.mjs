@@ -2365,3 +2365,52 @@ test('status exit codes stay 0', () => {
   flaggedTick();
   for (const a of [[], ['--full'], ['--json'], ['--flags-only']]) assert.equal(statusCli(...a).status, 0);
 });
+
+// ---- 0.36.20 planned handoffs: one reading shared with the SubagentStop hook, proved by the worker's own writes and the limit row ----
+const useRec = (min, name, input, id) => ({ type: 'assistant', timestamp: wts(min), requestId: `u${id}`, message: { role: 'assistant', model: 'claude-sonnet-4', usage: { input_tokens: 10, output_tokens: 5 }, content: [{ type: 'tool_use', id, name, input }] } });
+const resRec = (min, id, isError = false) => ({ type: 'user', timestamp: wts(min), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: isError, content: isError ? 'no' : 'ok' }] } });
+const promptWith = (min, text) => ({ type: 'user', timestamp: wts(min), message: { role: 'user', content: text } });
+const wroteHandoff = (path, id, isError = false) => [useRec(2, 'Write', { file_path: path, content: 'x' }, id), resRec(3, id, isError)];
+
+function plannedFixture(limitFor = []) {
+  const tdir = join(claude, 'agent-companion', 'telemetry'); mkdirSync(tdir, { recursive: true });
+  writeFileSync(join(tdir, 'handoff-limit.jsonl'), limitFor.map((id, i) => rowl({ at: T + HOUR + 5000 + i, session_id: 's', agent_id: id, limit: 'soft', action: 'notice' })).join(''));
+  const H = 'C:/gone/tmp/x-handoff.md'; // never on disk: the verdict must not need it
+  putWorker('exactMerged', [prompt71(0), say(1, `STATUS: partial. DONE: partial, handoff at ${H}`)]);
+  putWorker('statusWithWrite', [prompt71(0), ...wroteHandoff(H, 'w1'), say(4, `STATUS: partial. Handoff at ${H}`)]);
+  putWorker('woken', [prompt71(0), say(1, `Handed off.\nDONE: partial, handoff at ${H}`), say(30, 'STATUS: partial\nthe queued job finished')]);
+  putWorker('limitWrite', [prompt71(0), ...wroteHandoff('C:/gone/y-handoff.md', 'w2'), say(4, 'STATUS: partial\nstopped at the limit')]);
+  putWorker('limitShell', [prompt71(0), useRec(2, 'Bash', { command: 'cat > /t/z-handoff.md <<EOF\nnotes\nEOF' }, 'b1'), resRec(3, 'b1'), say(4, 'STATUS: partial\nstopped')]);
+  putWorker('statusNoWrite', [prompt71(0), say(1, `STATUS: partial. Handoff at ${H}`)]);
+  putWorker('startedFrom', [promptWith(0, 'Continue from C:/gone/tmp/x-handoff.md'), say(1, `STATUS: partial. DONE: partial, handoff at ${H}`)]);
+  putWorker('placeholder', [prompt71(0), say(1, 'STATUS: partial\nRule: DONE: partial, handoff at <path>')]);
+  putWorker('limitNoWrite', [prompt71(0), say(1, 'STATUS: partial\nstopped')]);
+  putWorker('writeNoLimit', [prompt71(0), ...wroteHandoff(H, 'w3'), say(4, 'STATUS: partial\nstopped')]);
+  putWorker('limitFailedWrite', [prompt71(0), ...wroteHandoff(H, 'w4', true), say(4, 'STATUS: partial\nstopped')]);
+  putWorker('blockedLimit', [prompt71(0), ...wroteHandoff(H, 'w5'), say(4, `STATUS: blocked\nHandoff at ${H}`)]);
+  putWorker('doneMentions', [prompt71(0), ...wroteHandoff(H, 'w6'), say(4, `STATUS: done\nDONE: partial, handoff at ${H}`)]);
+  return W.analyze({ T, nowMs: T + 3 * HOUR });
+}
+
+test('0.36.20 partial-share: a planned handoff is read from the worker\'s own writes, the exact words, and the limit row; a look-alike stays partial', () => {
+  const m = plannedFixture(['limitWrite', 'limitShell', 'limitNoWrite', 'limitFailedWrite', 'blockedLimit']);
+  const ws = m.workers.since;
+  assert.equal(ws.finished, 13);
+  assert.equal(ws.plannedHandoffs, 5, 'exact words merged into STATUS, own write + path, woken worker, limit row + own write, limit row + shell write');
+  assert.equal(ws.partialPct, +(100 * 6 / 8).toFixed(1), 'not planned: path without a write, the handoff it started from, a placeholder, a limit row with no file, a write with no limit row, a failed write');
+});
+
+test('0.36.20 partial-share: the verdict does not depend on the disk (every named file is absent) and the baseline is read the same way', () => {
+  const m = plannedFixture(['limitWrite']);
+  assert.ok(m.workers.since.plannedHandoffs >= 4);
+  assert.equal(existsSync('C:/gone/tmp/x-handoff.md'), false);
+  // the same workers started 6 days before T count in the baseline window with the same rules
+  const sd = join(claude, 'projects', 'C--p71', 'sess', 'subagents');
+  for (const f of readdirSync(sd)) if (f.endsWith('.jsonl')) {
+    const L = readFileSync(join(sd, f), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    const shift = -6 * DAY; for (const r of L) r.timestamp = new Date(Date.parse(r.timestamp) + shift).toISOString();
+    writeFileSync(join(sd, f), L.map((r) => JSON.stringify(r)).join('\n'));
+  }
+  const b = W.analyze({ T, nowMs: T + 3 * HOUR }).workers.base;
+  assert.equal(b.plannedHandoffs, m.workers.since.plannedHandoffs, 'baseline plans the same workers');
+});
