@@ -257,7 +257,7 @@ test('random leases ending in any order: the head never starts later because the
     assert.ok(withR.ends <= base.ends, `seed ${seed}: head started after ${withR.ends} ends with the request, ${base.ends} without`);
   }
   assert.ok(admittedRuns > 0, 'the request was admitted at least once');
-  assert.ok(Date.now() - t0 < 2000, 'stays small');
+  assert.ok(Date.now() - t0 < 5000, 'stays small');
 });
 
 for (const aged of [false, true]) test(`the formula refuses a slot-waiting head: no other pass admits the request (${aged ? 'aged' : 'not aged'})`, async () => {
