@@ -490,17 +490,9 @@ Written by `hooks/subagent-context.mjs` (`hooks/lib/step-budget.mjs`). By defaul
 | `kind` | string | `checkpoint` (default), or with `step_budget_deny` on `warn` or `stop`; `soft-stop` on rows from before 0.31.50 |
 | `why` | string; `stop` only | `steps` (the stop value was reached) or `compactions` (the `step_budget_compaction_stop`th compaction) |
 
-### `mcp-failure.jsonl`: failed MCP calls
+### `mcp-failure.jsonl`: removed in 0.36.18
 
-One row per failed `mcp__` tool call, written by `hooks/mcp-failure.mjs` (PostToolUseFailure, `^mcp__`). The error text is never stored, only its class. Option `mcp_failure_hint`.
-
-| field | type | meaning |
-|---|---|---|
-| `v`, `at` | number, ISO 8601 | schema version, when written |
-| `session_id`, `agent_id` | string, string \| null | who made the call |
-| `server` | string | the MCP server name |
-| `class` | string | `connection`, `auth`, `other`, `silent-interrupt`, `silent-hook` or `silent-ignored` |
-| `told` | boolean | whether a notice was given |
+Nothing writes this file any more. The MCP failure hint it served was removed in 0.36.18 because it never spoke: of 178 rows from 2026-12-04 to 2026-12-13, none had `told` true (see [Removed features](../README.md#removed-features)). An existing file stays on disk, nothing reads it, and you can delete it.
 
 ### `bash-exit.jsonl`: Bash exit status
 
@@ -1122,7 +1114,7 @@ Restore rows were dropped before release (nothing read them, and the marker was 
 
 #### `status-checks.jsonl`: the window check
 
-Written by `hooks/window-check.mjs`, a PreToolUse check on Write and Edit. A row is written only when a note is shown or a finding is resolved, not on every run.
+Written by `hooks/window-check.mjs`, a PreToolUse check on Write and Edit. A row is written only when a note is shown or a finding is resolved, not on every run. Rows from the removed `chip` and `publish` checks (cut in 0.36.1, removed in 0.36.18) may still be in an old file; they are ignored.
 
 | field | type | meaning |
 |---|---|---|
