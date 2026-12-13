@@ -211,6 +211,11 @@ function dropViewFiles(db, viewId, rows) {
   }
 }
 
+/** Thrown by an opts.yieldLock hook to stop a pass between two batches (the lock could not be taken again, or the job's time ran out). Not a failure of the view. */
+export class PassStopped extends Error {
+  constructor(reason) { super(`pass stopped: ${reason}`); this.name = 'PassStopped'; this.reason = reason; }
+}
+
 // ---- reindex: a whole view --------------------------------------------------------------------------------------
 
 /**
@@ -223,7 +228,7 @@ export async function reindexView(db, root, opts = {}) {
   return withWriteLock(db, async () => {
     try { return await reindexViewLocked(db, root, opts); } catch (e) {
       // A pass that throws is counted per view, so the sweep backs off (growing delay, capped at 6 h) instead of re-walking it every 10 minutes.
-      try { const v = db.prepare('SELECT view_id FROM view WHERE path = ?').get(normPath(root)); if (v) recordRetokFailure(db, v.view_id); } catch { /* best effort */ }
+      if (!(e instanceof PassStopped)) { try { const v = db.prepare('SELECT view_id FROM view WHERE path = ?').get(normPath(root)); if (v) recordRetokFailure(db, v.view_id); } catch { /* best effort */ } }
       throw e;
     }
   }, { kind: 'view' });
@@ -274,14 +279,36 @@ export async function prepareContentJobs(root, files, parser) {
 }
 
 /**
- * Store prepared content rows in ONE short transaction. The caller holds the write lock. The rows belong to no view yet, so a search cannot see them
- * (a view is only made by the pass that follows, from rows that are all there); a content row nobody uses is removed by gc.
+ * The invisible view row a new worktree's job fills (state 'building': no search or sweep reads it), made in one short transaction. The caller holds
+ * the write lock. Content stored with it (storePreparedContent, `view`) is referenced by its file rows at once, so neither gc nor an older version's gc
+ * can take it away as unused while the job is still running. Null when the listing does not allow a view (excluded, not a work tree).
  */
-export function storePreparedContent(db, jobs, { now = Date.now() } = {}) {
+export function startBuildingView(db, prepared, { now = Date.now() } = {}) {
+  if (!prepared || prepared.listing.excluded) return null;
+  return transaction(db, () => {
+    const { repoId } = upsertRepo(db, prepared.info, prepared.stack, now);
+    return upsertView(db, repoId, prepared.info.root, viewKind(db, prepared.info, repoId), prepared.info, prepared.base, now, true);
+  });
+}
+
+/**
+ * Store prepared content rows in ONE short transaction. The caller holds the write lock. With `view` ({ viewId, files }: the listing's files) each
+ * stored row is also given its file rows in that view, so the rows are never unused; without it (the older form) a row nobody uses is removed by gc.
+ */
+export function storePreparedContent(db, jobs, { now = Date.now(), view = null } = {}) {
   if (!jobs.length) return 0;
   let done = _retokDone.get(db);
   if (!done) { done = new Set(); _retokDone.set(db, done); }
-  const ids = transaction(db, () => jobs.map((j) => writeContent(db, { ...j, retry: false, now })));
+  const ids = transaction(db, () => {
+    const out = jobs.map((j) => writeContent(db, { ...j, retry: false, now }));
+    if (view) {
+      const up = db.prepare(`INSERT INTO view_file(view_id, path, content_id, mtime_ms, size) VALUES (?,?,?,?,?)
+        ON CONFLICT(view_id, path) DO UPDATE SET content_id=excluded.content_id, mtime_ms=excluded.mtime_ms, size=excluded.size`);
+      const idOf = new Map(jobs.map((j, i) => [j.oid, out[i]]));
+      for (const f of view.files) { const cid = idOf.get(f.oid); if (cid !== undefined) up.run(view.viewId, f.path, cid, f.mtimeMs, f.size); }
+    }
+    return out;
+  });
   for (const id of ids) done.add(id); // written by the current tokenizer: no rebuild when the view pass reuses them
   return ids.length;
 }
@@ -403,8 +430,9 @@ async function applyWork(db, root, viewId, work, stats, opts, now, { retokPass =
   // the view it joins may already be marked current: so any reused row not known to be rebuilt is rebuilt here, on every write path. A view that is
   // itself stale is skipped (its own whole-view pass rebuilds everything it uses).
   const rebuildReused = retokPass || (!settleTokenizerMark(db) && !viewTokenizerStale(db, viewId));
-  for (let i = 0; i < work.length; i += BATCH) {
-    const slice = work.slice(i, i + BATCH);
+  const step = opts.batch > 0 ? opts.batch : BATCH;
+  for (let i = 0; i < work.length; i += step) {
+    const slice = work.slice(i, i + step);
     const prepared = [];
     const rebuilt = []; // ids rewritten in this batch: they join `done` only once the batch commits
     const drops = []; // retok files that could not be re-tokenized: dropped from the view, so no old-tokenizer rows stay trusted
@@ -467,7 +495,9 @@ async function applyWork(db, root, viewId, work, stats, opts, now, { retokPass =
     });
     for (const id of rebuilt) done.add(id); // the transaction committed; a rolled-back batch never reaches here
     touchLock(db);
-    if (typeof opts.onProgress === 'function') { try { opts.onProgress({ done: Math.min(i + BATCH, work.length), total: work.length }); } catch { /* ignore */ } }
+    if (typeof opts.onProgress === 'function') { try { opts.onProgress({ done: Math.min(i + step, work.length), total: work.length }); } catch { /* ignore */ } }
+    // A caller that holds the lock in slices (a new worktree's job) lets go of it here, between two batches, and may stop the pass (PassStopped).
+    if (typeof opts.yieldLock === 'function') await opts.yieldLock();
   }
 }
 
