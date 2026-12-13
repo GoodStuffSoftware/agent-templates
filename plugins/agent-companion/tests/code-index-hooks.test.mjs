@@ -298,6 +298,11 @@ test('the session-start line begins with the marker the feature ledger attribute
   assert.ok(sessionLine().startsWith('[code-index] '));
 });
 
+test('the session-start line names --kind transcript only while the transcript store is on', () => {
+  assert.doesNotMatch(sessionLine({ transcripts: false }), /kind transcript/);
+  assert.match(sessionLine({ transcripts: true }), /--kind transcript/);
+});
+
 // ---- 0.36.0 hooks fix round -------------------------------------------------------------------------------------------
 
 test('H3 findRoot: code_index_projects unset, empty and listed (an empty list matches nothing, as docs/CODE-INDEX.md says)', () => {

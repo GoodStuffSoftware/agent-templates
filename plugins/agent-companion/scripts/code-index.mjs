@@ -58,6 +58,9 @@ export function parseArgs(argv) {
 }
 
 // ---------- telemetry ----------
+/** A short key for one command, shared by the hook's rewrite row and the CLI's rows of that command. */
+const cmdKey = (cmd) => hashId(String(cmd)).slice(0, 10);
+
 function row(action, fields) {
   try {
     const sid = process.env.CLAUDE_CODE_SESSION_ID || '';
@@ -179,6 +182,13 @@ async function cmdSearch({ flags, pos }) {
   // For --kind transcript, --cwd is a filter on the session's working directory, not the place the search runs from.
   const trKind = flags.kind === 'transcript';
   const cwd = (!trKind && flags.cwd) || process.cwd();
+  // The transcript store is off by default: say so in one line instead of searching (and finding nothing).
+  if (trKind && opt('transcript_store', false) !== true) {
+    const line = 'transcript store is off (setting transcript_store), so --kind transcript is not searched';
+    out(flags.json ? JSON.stringify({ ok: true, kind: 'transcript', hits: [], total: 0, has_more: false, empty: true, transcriptStore: 'off', note: line }) : line);
+    row('query', { kind: 'transcript', scope: 'all', hits: 0, ambiguous: false, empty: true, outcome: 'off', has_more: false, out_chars: line.length, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
+    return 0;
+  }
   if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('index: none\nerror: code index not built (run: code-index.mjs build); use grep instead\nhas_more: no'); return 0; }
   const fr = await freshen(cwd);
   const db = openSearchDb({});
@@ -187,10 +197,9 @@ async function cmdSearch({ flags, pos }) {
     const trFiltered = trKind && !!(flags.session || flags.since || flags.cwd);
     const result = search(db, pos.join(' '), { kind: flags.kind, scope: flags.scope || (trFiltered ? 'all' : undefined), cwd, session: trKind ? flags.session : undefined, since: trKind ? flags.since : undefined, cwdPrefix: trKind ? flags.cwd : undefined, lang: flags.lang, path: flags.path, limit: flags.limit, cursor: flags.cursor, currentHead: (v) => readHead(v.path) });
     if (fr.partial && result.header) result.header = result.header.replace(/ (fresh|stale\(.*\))$/, ' partial');
-    if (flags.json) out(JSON.stringify(result));
-    else out(formatSearch(result, { budgetTokens: budget }).text);
-    const text = flags.json ? '' : formatSearch(result, { budgetTokens: budget }).text;
-    row('query', { kind: result.kind, scope: result.scope, hits: result.total ?? result.hits.length, ambiguous: !!result.ambiguous, empty: !!result.empty, has_more: !!result.has_more, out_chars: text.length, budget, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
+    const text = flags.json ? JSON.stringify(result) : formatSearch(result, { budgetTokens: budget }).text;
+    out(text);
+    row('query', { kind: result.kind, scope: result.scope, hits: result.total ?? result.hits.length, ambiguous: !!result.ambiguous, empty: !!result.empty, outcome: result.empty ? 'empty' : result.ambiguous ? 'ambiguous' : 'answered', has_more: !!result.has_more, out_chars: text.length, budget, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
   } finally { closeDb(db); }
   return 0;
 }
@@ -208,8 +217,9 @@ async function cmdOutline({ flags, pos }) {
   return 0;
 }
 
-function execOriginal(orig, cwd, reason) {
-  row('fallback-exec', { reason });
+function execOriginalAt(orig, cwd, reason, t0 = Date.now()) {
+  // cmd joins this row to the hook's rewrite row of the same command (a short hash, never the command text)
+  row('fallback-exec', { reason, source: 'rewrite', cmd: cmdKey(orig), ms: Date.now() - t0 });
   // Git Bash (never System32's WSL bash.exe); with none, the command's own words run directly. Never a cmd.exe shell.
   const res = runOriginal(orig, { cwd });
   if (res.error) { writeSync(2, `code-index: cannot run the original command: ${String(res.error.message || res.error).slice(0, 120)}\n`); return 127; }
@@ -224,6 +234,7 @@ async function cmdGrep(argv) {
   const orig = i >= 0 && argv[i + 1] ? Buffer.from(argv[i + 1], 'base64').toString('utf8') : `grep ${args.map((a) => (/^[\w./=:@%+-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`)).join(' ')}`;
   const cwd = process.cwd();
   const t0 = Date.now();
+  const execOriginal = (o, c, reason) => execOriginalAt(o, c, reason, t0);
   try {
     if (!sqliteAvailable() || !existsSync(codeDbPath())) return execOriginal(orig, cwd, 'no index');
     const fr = await freshen(cwd);
@@ -239,7 +250,7 @@ async function cmdGrep(argv) {
     } finally { closeDb(db); }
     if (!r || !r.handled) return execOriginal(orig, cwd, r?.code ? `pass:${r.code}` : `not handled: ${r?.reason || 'unknown'}`.slice(0, 120));
     if (r.output?.length) writeSync(1, r.output);
-    row('query', { kind: 'grep', scope: 'here', hits: r.matches.length, empty: !r.matches.length, out_chars: r.output ? r.output.length : 0, ms: Date.now() - t0, source: 'rewrite' });
+    row('query', { kind: 'grep', scope: 'here', hits: r.matches.length, empty: !r.matches.length, outcome: r.matches.length ? 'answered' : 'empty', out_chars: r.output ? r.output.length : 0, ms: Date.now() - t0, source: 'rewrite', cmd: cmdKey(orig) });
     return r.exitCode;
   } catch (e) { return execOriginal(orig, cwd, `error: ${String(e?.message || e).slice(0, 100)}`); }
 }
