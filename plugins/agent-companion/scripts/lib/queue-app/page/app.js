@@ -55,7 +55,7 @@
     if (v === null) return '';
     return v >= 1024 ? `${round1(v / 1024)} GB` : `${Math.round(v)} MB`;
   }
-  function fmtCores(c) { const v = num(c); return v === null ? '' : `${round1(v)} ${v === 1 ? 'core' : 'cores'}`; }
+  function fmtCores(c) { const v = num(c); return v === null ? '' : v < 0.05 ? 'idle' : `${round1(v)} ${v === 1 ? 'core' : 'cores'}`; }
   function fmtClock(ms, withDate) {
     const v = num(ms);
     if (v === null) return '';
@@ -516,7 +516,7 @@
         const pli = el('li');
         const head = el('div', 'proc-head');
         head.append(el('span', 'pname'), el('span', 'ppid muted'), el('span', 'pcores'), el('span', 'pmem'), el('span', 'pstart muted'), el('span', 'pgone tag warn'));
-        pli.append(head, el('div', 'cmd'));
+        pli.append(head, el('div', 'by muted'), el('div', 'cmd'));
         return pli;
       }, (pli, p) => {
         setText(pli.querySelector('.pname'), p.name || 'unnamed');
@@ -529,6 +529,9 @@
         const gone = pli.querySelector('.pgone');
         setText(gone, p.starterGone ? 'its starter has exited' : '');
         setHidden(gone, !p.starterGone);
+        const by = pli.querySelector('.by');
+        setText(by, typeof p.startedBy === 'string' && p.startedBy ? `started by: ${p.startedBy}` : '');
+        setHidden(by, !by.textContent);
         setText(pli.querySelector('.cmd'), p.cmd || '');
         setHidden(pli.querySelector('.cmd'), !p.cmd);
       });
@@ -538,6 +541,31 @@
         setText(more, `and ${procs.length - shown.length} more`);
       } else if (more) more.remove();
     };
+  }
+
+  const SHOW_CORES = 0.1;
+  const SHOW_MB = 200;
+  const REST_KEY = '__rest__';
+
+  function makeRest() {
+    const li = el('li', 'row rest');
+    const d = el('details');
+    const sum = el('summary', 'sum');
+    const main = el('span', 'main');
+    main.appendChild(el('span', 'name'));
+    sum.appendChild(main);
+    d.append(sum, el('ul', 'rows groups'));
+    li.appendChild(d);
+    return li;
+  }
+
+  function updateRest(li, small) {
+    const cores = small.reduce((a, g) => a + (num(g.cores) || 0), 0);
+    const mem = small.reduce((a, g) => a + (num(g.memMb) || 0), 0);
+    const text = `${plural(small.length, 'more program', 'more programs')}, ${cores < 0.05 ? 'idle' : fmtCores(cores)}${cores < 0.05 ? ',' : ' and'} ${fmtMem(mem)} together`;
+    setText(li.querySelector('summary .name'), text);
+    const maxSmall = Math.max(0.01, ...small.map((g) => num(g.cores) || 0));
+    syncList(li.querySelector('ul.groups'), small, (g) => g.key || g.name, makeGroup, updateGroup(maxSmall));
   }
 
   function renderOutside(view) {
@@ -562,8 +590,13 @@
     if (span) parts.push(`Measured over ${fmtDur(span)}.`);
     setText(ui.outsideLine, parts.join(' '));
     const groups = (Array.isArray(view.groups) ? view.groups : []).slice().sort((a, b) => (num(b.cores) || 0) - (num(a.cores) || 0) || (num(b.memMb) || 0) - (num(a.memMb) || 0));
+    // A group is worth a row of its own at 0.1 core or 200 MB; the rest folds into one last row that opens to the list.
+    const big = groups.filter((g) => (num(g.cores) || 0) >= SHOW_CORES || (num(g.memMb) || 0) >= SHOW_MB);
+    const small = groups.filter((g) => !big.includes(g));
     const maxCores = Math.max(0.01, ...groups.map((g) => num(g.cores) || 0));
-    syncList(ui.groups, groups, (g) => g.key || g.name, makeGroup, updateGroup(maxCores));
+    const items = small.length ? big.concat([{ key: REST_KEY, rest: small }]) : big;
+    const upGroup = updateGroup(maxCores);
+    syncList(ui.groups, items, (g) => g.key || g.name, (g) => (g.rest ? makeRest() : makeGroup()), (li, g) => (g.rest ? updateRest(li, g.rest) : upGroup(li, g)));
     setText(ui.outsideCount, String(groups.length));
   }
 
