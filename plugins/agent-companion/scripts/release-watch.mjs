@@ -252,6 +252,54 @@ export function handlerFailureRows(telDir) {
   return out;
 }
 
+// ---------- the last change of the handoff limits (0.36.20) ----------
+// A higher context or more units per worker after the workers' limits were raised is intended, so the baseline of those two metrics starts after the last change.
+// The change is found from the recorded limit rows (handoff-limit.jsonl: `limit` warn|soft|hard, `agent_type`, `limit_tokens`, `agent_id`), never from a date.
+// Why these limits and not another reading of the data:
+//  - One series per (line, agent type); its rows read in time order make runs of one value. A change is two neighbouring runs with different values; the instant lies
+//    between the last row of the old run and the first row of the new one (the bracket).
+//  - A run counts only with 2 or more rows from 2 or more workers: one worker with its own setting (a single odd row) is not a change. Odd runs are dropped, and runs
+//    of the same value on either side of one are joined.
+//  - Rows are sparse: a rung that is rarely used (or a hard line, which is rare) shows its first row at the new line hours or days after the others. Brackets that
+//    share one instant are the same change, so those rungs do not make a second, later one. Clusters are made greedily over the brackets sorted by their start.
+//  - The baseline starts at the first row seen at a new line (the earliest point that is certainly after the change), so a worker is never counted under the old line.
+//    A per-worker comparison with its own line was not used: a worker that never reached a line has no row.
+//  - Rows after nowMs are ignored, so a replay of an earlier check sees what that check saw.
+export const LIMIT_RUN_MIN_ROWS = 2;
+export const LIMIT_RUN_MIN_WORKERS = 2;
+export function limitChange(rows, nowMs = Infinity) {
+  const series = new Map();
+  for (const r of rows || []) {
+    if (!r || !(r.limit === 'warn' || r.limit === 'soft' || r.limit === 'hard')) continue;
+    const v = Number(r.limit_tokens); if (!(v > 0)) continue;
+    const t = typeof r.at === 'number' ? r.at : Date.parse(r.at || r.ts || 0); if (!(t <= nowMs)) continue;
+    const k = `${r.limit}|${r.agent_type || ''}`;
+    if (!series.has(k)) series.set(k, []);
+    series.get(k).push({ t, v, a: String(r.agent_id || r.session_id || '') });
+  }
+  const trans = [];
+  for (const [key, a] of series) {
+    a.sort((x, y) => x.t - y.t);
+    const runs = [];
+    for (const r of a) { const l = runs[runs.length - 1]; if (l && l.v === r.v) { l.n++; l.ag.add(r.a); l.last = r.t; } else runs.push({ v: r.v, n: 1, ag: new Set([r.a]), first: r.t, last: r.t }); }
+    const est = [];
+    for (const r of runs) {
+      if (r.n < LIMIT_RUN_MIN_ROWS || r.ag.size < LIMIT_RUN_MIN_WORKERS) continue;
+      const l = est[est.length - 1];
+      if (l && l.v === r.v) { l.last = r.last; l.n += r.n; } else est.push({ ...r });
+    }
+    for (let i = 1; i < est.length; i++) trans.push({ key, from: est[i - 1].v, to: est[i].v, lo: est[i - 1].last, hi: est[i].first });
+  }
+  trans.sort((x, y) => x.lo - y.lo || x.hi - y.hi);
+  let cl = null; const clusters = [];
+  for (const t of trans) {
+    if (cl && t.lo < cl.hi) { cl.items.push(t); cl.hi = Math.min(cl.hi, t.hi); cl.lo = Math.max(cl.lo, t.lo); } else { cl = { lo: t.lo, hi: t.hi, items: [t] }; clusters.push(cl); }
+  }
+  const last = clusters[clusters.length - 1];
+  if (!last) return null;
+  return { at: last.hi, from: last.lo, series: last.items.length, lines: last.items.map((x) => `${x.key}: ${x.from} -> ${x.to}`) };
+}
+
 // T: the install time of the newest release; the baseline is the `days` days before baseTo (default T; since 0.31.76 the tick passes the NEWEST install time,
 // so an earlier release's own hours never fall into a later release's baseline, and the window starts no earlier than that install). winFrom: start of the window measured now (default baseTo; the tick passes the last
 // conclusive check's time, so each check is a rate over its own window, not a running count since install). releases: [{version, T}] of a
@@ -334,6 +382,8 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     if (r.limit === 'hard' && r.action === 'deny') e.hard = true;
     stopRows.set(String(r.agent_id), e);
   }
+  // 0.36.20: the last change of the handoff limits (see limitChange); the context and units baselines start after it.
+  const limChange = limitChange(rd('handoff-limit'), nowMs);
   for (const fp of pick) {
     let L; try { L = readFileSync(fp, 'utf8').split('\n'); } catch { continue; }
     let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let planned = false; let plannedLast = false; const ev = createEvidence(); let probe = false; let seenUser = false; let lastT = 0; let tailBg = false;
@@ -485,7 +535,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     const N = { since: 0, base: 0 };
     for (const r of rd('spawns')) { if (r.denied) continue; const w = win(r, vf); if (w) N[w]++; } // 0.31.91: a review-round denial row (denied: true) is not a spawn
     const span = { since: Math.max((nowMs - W0) / HOUR, 1e-3), base: Math.max((BT - B0) / HOUR, 1e-3) };
-    const out = { T: new Date(T).toISOString(), now: new Date(nowMs).toISOString(), spawns: { ...N, perHour: { since: +(N.since / span.since).toFixed(1), base: +(N.base / span.base).toFixed(1) } }, telemetry: {}, span, firstSeen };
+    const out = { T: new Date(T).toISOString(), now: new Date(nowMs).toISOString(), spawns: { ...N, perHour: { since: +(N.since / span.since).toFixed(1), base: +(N.base / span.base).toFixed(1) } }, telemetry: {}, span, firstSeen, ...(limChange ? { limitChange: { at: iso(limChange.at), lastOldRowAt: iso(limChange.from), series: limChange.series, lines: limChange.lines } } : {}) };
     const count = (file, keyf, filt = () => true) => {
       const c = {};
       for (const r of rd(file)) { const w = win(r, vf); if (!w || !filt(r)) continue; const k = keyf(r); (c[k] ??= { since: 0, base: 0 })[w]++; }
@@ -609,6 +659,12 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
         apiNonUsageWorkers: a.filter((x) => x.apiOther).length,
         usageLimitWorkers: a.filter((x) => x.usageAt != null).length, usageLimitFirstAt: a.reduce((m, x) => (x.usageAt != null && (m == null || x.usageAt < m) ? x.usageAt : m), null),
       };
+      // 0.36.20: when the limits changed after the baseline began, the baseline for context and units is the workers that started after the change (none when it came after the baseline ended).
+      if (w === 'base' && limChange && limChange.at > B0) {
+        const z = limChange.at >= BT ? [] : a.filter((x) => x.first >= limChange.at);
+        out.workers.base.afterChange = { from: iso(limChange.at), n: z.length, over150kPct: per(z.filter((x) => x.peak > 150000).length, z.length), peakCtxP90: quant(z.map((x) => x.peak), 0.9),
+          unitsPerWorker: { mean: +(sum(z, (x) => x.u) / Math.max(1, z.length)).toFixed(2), p90: quant(z.map((x) => x.u), 0.9) } };
+      }
     }
     const um = (w) => out.workers[w].usageUnitsMean ?? out.workers[w].unitsPerWorker.mean;
     out.estUnitsPerHour = { since: +(out.spawns.perHour.since * um('since')).toFixed(2), base: +(out.spawns.perHour.base * um('base')).toFixed(2) };
@@ -841,6 +897,7 @@ export function evaluate(m, opts = {}) {
     add('harness-refusals', { value: bs.refusalPer100, limit: TH.refusalPer100, base: bb.refusalPer100 ?? null, n: bs.n, minN: FL.bash, events: bs.refusals, minEv: TH.refusalMinEv, over: bs.refusalPer100 > TH.refusalPer100, unit: '/100 bash', detail: `${bs.refusals} refusals in ${bs.n} Bash calls` });
   }
   const wn = ws.n; const bothN = Math.min(ws.n, wb.n);
+  const lc = wb.afterChange || null; // set only when the limits changed after the baseline began (analyze)
   {
     const lim = (wb.hookErrorWorkersPct ?? 0) + TH.hookErrorPp;
     add('hook-error-share', { value: ws.hookErrorWorkersPct, limit: lim, base: wb.hookErrorWorkersPct, n: bothN, minN: FL.workers, events: cnt(ws.hookErrorWorkersPct, wn), minEv: TH.hookErrorMinEv, stat: { trials: wn, baseN: wb.n },
@@ -856,8 +913,10 @@ export function evaluate(m, opts = {}) {
     add(`hook-signature:${sg}`, { stat: { baseN: wb.n }, value: n, limit: TH.newSigWorkers, base: m.hookSignatures.base[sg] || 0, n: wn, minN: FL.workers, events: n, minEv: TH.newSigWorkers, over: !m.hookSignatures.base[sg], unit: 'workers', detail: `new hook-error signature, ${n} workers, ${(m.hookSignatureEvents && m.hookSignatureEvents.since[sg]) ?? n} events`, level: +(n / spanH).toFixed(3) });
   }
   {
-    const lim150 = Math.max(TH.over150Pct, wb.n >= FL.workers ? 1.5 * (wb.over150kPct || 0) : 0);
-    add('context-over-150k', { value: ws.over150kPct, limit: +lim150.toFixed(1), base: wb.over150kPct, n: wn, minN: FL.workers, events: cnt(ws.over150kPct, wn), minEv: TH.over150MinEv, over: ws.over150kPct > lim150, unit: '%', detail: `p90 ${ws.peakCtxP90}, baseline ${wb.over150kPct}%` });
+    // 0.36.20: with a change of the limits inside the baseline, the baseline is the workers that started after it; too few of them: not enough data (never a flag, never ok).
+    const wc = lc || wb;
+    const lim150 = Math.max(TH.over150Pct, wc.n >= FL.workers ? 1.5 * (wc.over150kPct || 0) : 0);
+    add('context-over-150k', { value: ws.over150kPct, limit: +lim150.toFixed(1), base: wc.over150kPct, n: lc ? Math.min(wn, lc.n) : wn, minN: FL.workers, events: cnt(ws.over150kPct, wn), minEv: TH.over150MinEv, over: ws.over150kPct > lim150, unit: '%', detail: `p90 ${ws.peakCtxP90}, baseline ${wc.over150kPct}%${lc ? ` (workers after the limit change, ${lc.n})` : ''}` });
   }
   const nsFin = ws.noStatusFinished ?? ws.finished;
   add('no-final-status', { value: ws.noStatusPct, limit: TH.noStatusPct, base: wb.noStatusPct, n: nsFin, minN: TH.noStatusMinFinished, events: cnt(ws.noStatusPct, nsFin), minEv: TH.noStatusMinEv,
@@ -876,10 +935,11 @@ export function evaluate(m, opts = {}) {
   add('api-errors', { stat: { baseN: wb.n }, value: apiN, limit: TH.apiNonUsage, base: wb.apiNonUsageWorkers ?? null, n: wn, minN: FL.workers, events: apiN, minEv: 1,
     over: apiN >= TH.apiNonUsage, unit: 'workers', detail: `${apiN} non-usage-limit${ul ? `; usage limit hit at ${new Date(ws.usageLimitFirstAt).toISOString().slice(0, 16)}Z (${ul} workers)` : ''}`, level: +(apiN / spanH).toFixed(3) });
   {
-    const lim = wb.n >= FL.workers ? TH.unitsFactor * wb.unitsPerWorker.mean : TH.unitsAbs;
-    add('units-per-worker', { value: ws.unitsPerWorker.mean, limit: +lim.toFixed(2), base: wb.unitsPerWorker.mean, n: wn, minN: FL.workers, events: wn, minEv: TH.unitsMinEv, over: ws.unitsPerWorker.mean > lim, unit: 'units', detail: `mean, baseline ${wb.unitsPerWorker.mean}` });
-    const bp = wb.unitsPerWorker.p90;
-    add('units-p90', { value: ws.unitsPerWorker.p90, limit: bp ? +(TH.unitsFactor * bp).toFixed(2) : null, base: bp, n: bothN, minN: FL.workers, events: wn, minEv: TH.unitsMinEv, over: !!bp && ws.unitsPerWorker.p90 > TH.unitsFactor * bp, unit: 'units', detail: 'p90 per worker' });
+    const wc = lc || wb; const uN = lc ? Math.min(wn, lc.n) : wn;
+    const lim = wc.n >= FL.workers ? TH.unitsFactor * wc.unitsPerWorker.mean : TH.unitsAbs;
+    add('units-per-worker', { value: ws.unitsPerWorker.mean, limit: +lim.toFixed(2), base: wc.unitsPerWorker.mean, n: uN, minN: FL.workers, events: wn, minEv: TH.unitsMinEv, over: ws.unitsPerWorker.mean > lim, unit: 'units', detail: `mean, baseline ${wc.unitsPerWorker.mean}${lc ? ` (workers after the limit change, ${lc.n})` : ''}` });
+    const bp = wc.unitsPerWorker.p90;
+    add('units-p90', { value: ws.unitsPerWorker.p90, limit: bp ? +(TH.unitsFactor * bp).toFixed(2) : null, base: bp, n: lc ? Math.min(ws.n, lc.n) : bothN, minN: FL.workers, events: wn, minEv: TH.unitsMinEv, over: !!bp && ws.unitsPerWorker.p90 > TH.unitsFactor * bp, unit: 'units', detail: 'p90 per worker' });
   }
   const flags = metrics.filter((x) => x.status === 'flag').map((x) => ({ name: x.name, value: x.value, level: x.level, limit: x.limit, detail: x.detail, n: x.n, events: x.events, base: x.base, ...(x.p != null ? { p: x.p } : {}) }));
   const conclusive = sp.since >= FL.spawns && wn >= FL.workers && bs.n >= FL.bash;
