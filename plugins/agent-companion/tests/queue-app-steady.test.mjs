@@ -622,3 +622,16 @@ test('the processes of an open program keep their order too', async () => {
   await t.pollOut();
   assert.deepEqual(keysOf(li.querySelector('.procs')), ['1', '2']);
 });
+
+test('a shared runtime group has no End for the group, says why, and keeps End on each process', async () => {
+  const g = group('app:node.js', [proc(1), proc(2)], { name: 'Node.js', shared: true });
+  const t = boot(reading(2000), {}, outsideView([g, group('app:other', [proc(5)])]));
+  await t.settle();
+  const [li, other] = Array.from(t.doc.getElementById('groups').children);
+  assert.equal(li.querySelector('.g-end').hidden, true);
+  assert.equal(li.querySelector('.g-shared').hidden, false);
+  assert.equal(li.querySelector('.g-shared').textContent, 'These are separate programs that all run on Node.js. End them one by one.');
+  assert.ok(Array.from(li.querySelectorAll('.p-end')).every((c) => !c.hidden), 'each process keeps its End');
+  assert.equal(other.querySelector('.g-end').hidden, false);
+  assert.equal(other.querySelector('.g-shared').hidden, true);
+});

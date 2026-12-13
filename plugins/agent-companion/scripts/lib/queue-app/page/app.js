@@ -859,7 +859,9 @@ if (typeof document !== 'undefined') (() => {
     meta.append(el('span', 'gcores'), el('span', 'time'));
     sum.append(main, meta);
     const procs = el('ul', 'procs');
-    d.append(sum, makeEnd(li, null), procs);
+    const shared = el('p', 'g-shared small');
+    shared.hidden = true;
+    d.append(sum, makeEnd(li, null), shared, procs);
     li.appendChild(d);
     return li;
   }
@@ -1002,7 +1004,13 @@ if (typeof document !== 'undefined') (() => {
     const key = g.key || g.name;
     const shown = li._shown || [];
     const on = app.controls.enabled;
-    paintEnd(li.querySelector('.g-end'), li, key, null, on && !g.protected && shown.some(canEnd), `End ${g.name || g.key}`);
+    // A runtime many programs share: no End for the whole group, a sentence in its place; each process keeps its own End.
+    const shared = g.shared === true;
+    paintEnd(li.querySelector('.g-end'), li, key, null, on && !g.protected && !shared && shown.some(canEnd), `End ${g.name || g.key}`);
+    const note = li.querySelector('.g-shared');
+    const showNote = shared && on && !g.protected && shown.some(canEnd);
+    setText(note, showNote ? `These are separate programs that all run on ${g.name || g.key}. End them one by one.` : '');
+    setHidden(note, !showNote);
     for (const c of li.querySelectorAll('.p-end')) {
       const p = shown.find((x) => x.pid === c._pid);
       paintEnd(c, li, key, c._pid, Boolean(on && canEnd(p)), `End ${p && p.name ? p.name : 'process'} (process ${c._pid})`);
