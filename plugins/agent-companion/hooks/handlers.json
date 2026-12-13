@@ -106,15 +106,6 @@
     "timeout": 5
   },
   {
-    "id": "pretooluse.publish-check",
-    "event": "PreToolUse",
-    "matcher": "^(Artifact|AskUserQuestion)$",
-    "args": [
-      "publish-check.mjs"
-    ],
-    "timeout": 5
-  },
-  {
     "id": "pretooluse.question-dialog",
     "event": "PreToolUse",
     "matcher": "^AskUserQuestion$",
@@ -156,15 +147,6 @@
     "matcher": "^(Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell)$",
     "args": [
       "main-checkout-guard.mjs"
-    ],
-    "timeout": 5
-  },
-  {
-    "id": "pretooluse.chip-check",
-    "event": "PreToolUse",
-    "matcher": "^mcp__.*spawn_task$",
-    "args": [
-      "chip-check.mjs"
     ],
     "timeout": 5
   },
@@ -246,15 +228,6 @@
     ],
     "timeout": 10,
     "group": "rules"
-  },
-  {
-    "id": "sessionstart.memory-budget",
-    "event": "SessionStart",
-    "args": [
-      "memory-budget.mjs"
-    ],
-    "timeout": 15,
-    "group": "start"
   },
   {
     "id": "sessionstart.scout-surface",
@@ -715,15 +688,6 @@
     "matcher": "^(Write|Edit|MultiEdit|NotebookEdit)$",
     "args": [
       "code-store.mjs"
-    ],
-    "timeout": 5
-  },
-  {
-    "id": "posttoolusefailure.mcp-failure",
-    "event": "PostToolUseFailure",
-    "matcher": "^mcp__",
-    "args": [
-      "mcp-failure.mjs"
     ],
     "timeout": 5
   },

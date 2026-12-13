@@ -382,9 +382,10 @@ export function accountsOf({ rows, used, history, rateFor }) {
 
 // ------------------------------------------------------------------ markers --
 
-export const MARKER_KEYS = ['claudeCode', 'agentCompanion', 'autoCompactWindow', 'mainCompactFloorTokens'];
+// A day result stored before 0.36.18 also carries mainCompactFloorTokens; it is not a marker any more and is ignored when read.
+export const MARKER_KEYS = ['claudeCode', 'agentCompanion', 'autoCompactWindow'];
 export const MARKER_LABELS = {
-  claudeCode: 'Claude Code', agentCompanion: 'agent-companion', autoCompactWindow: 'autoCompactWindow', mainCompactFloorTokens: 'main_compact_floor_tokens',
+  claudeCode: 'Claude Code', agentCompanion: 'agent-companion', autoCompactWindow: 'autoCompactWindow',
 };
 
 // "2.1.326" or "2.1.326 (5 sessions), 2.1.330 (1 session)" (most used first); null for none.
@@ -395,16 +396,15 @@ const versionsText = (counts) => {
 };
 
 /**
- * The four values for a day as display strings. `claudeCode`: the builds the day's lead transcripts name; `guardVersions`: the
- * guard_version counts of the day's spawn rows (the plugin copy that was loaded), else `pluginVersion`; `window` and `floor` are the
- * values read when the day was computed (null window = Claude Code's own default).
+ * The three values for a day as display strings. `claudeCode`: the builds the day's lead transcripts name; `guardVersions`: the
+ * guard_version counts of the day's spawn rows (the plugin copy that was loaded), else `pluginVersion`; `window` is the
+ * value read when the day was computed (null window = Claude Code's own default).
  */
-export function markerValues({ cc, guardVersions, pluginVersion, window, floor }) {
+export function markerValues({ cc, guardVersions, pluginVersion, window }) {
   return {
     claudeCode: versionsText(cc) || 'n/a',
     agentCompanion: versionsText(guardVersions) || nonEmpty(pluginVersion) || 'n/a',
     autoCompactWindow: Number.isInteger(window) ? String(window) : 'default',
-    mainCompactFloorTokens: Number.isFinite(floor) ? (floor === 0 ? '0 (off)' : String(floor)) : 'n/a',
   };
 }
 
@@ -422,7 +422,7 @@ const safe = (fn) => { try { return fn(); } catch (e) { return { gap: `could not
 
 /**
  * The efficiency block of one day's result. `f` is the day's facts, `seams` the injectable readers:
- *   handoffRows (array or function -> array of handoff-limit.jsonl rows, null when the file is absent), git, transcriptsRoot, accountHistory (array), rateFor(acct), spawnRows (Map), settings() -> { window, floor }, pluginVersion,
+ *   handoffRows (array or function -> array of handoff-limit.jsonl rows, null when the file is absent), git, transcriptsRoot, accountHistory (array), rateFor(acct), spawnRows (Map), settings() -> { window }, pluginVersion,
  *   prev (the previous day's stored markers or null), prior (this day's earlier stored markers or null), nowT, lateAfterMs,
  *   stop() (true once the run's time budget is used up: the slow parts, lead compactions and landings, then say so and are completed by
  *   the next run), reuse (this day's earlier efficiency block when its inputs are unchanged: a part of it that was measured is kept).
@@ -446,7 +446,7 @@ export function computeEfficiency({ f, fromMs, toMs, seams = {} }) {
     const guard = {};
     for (const s of spawns) { const r = s.id && seams.spawnRows ? seams.spawnRows.get(s.id) : null; const v = r && nonEmpty(r.guard_version); if (v) guard[v] = (guard[v] || 0) + 1; }
     const set = (seams.settings && seams.settings()) || {};
-    const values = markerValues({ cc: comp && comp.versions, guardVersions: guard, pluginVersion: seams.pluginVersion, window: set.window, floor: set.floor });
+    const values = markerValues({ cc: comp && comp.versions, guardVersions: guard, pluginVersion: seams.pluginVersion, window: set.window });
     const late = Number.isFinite(seams.nowT) && seams.nowT - toMs > (seams.lateAfterMs ?? 36 * HOUR_MS);
     return { values, changed: changedMarkers(seams.prev, values), prevDay: seams.prev ? seams.prevDay || null : null, late };
   });

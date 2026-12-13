@@ -8,7 +8,7 @@ import { createReadStream, readdirSync, readFileSync, statSync, mkdirSync, write
 import { join, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
-import { REGISTRY, BENEFIT_SOURCE_KEYS, featureOfHook, featureOfGuard } from './feature-registry.mjs';
+import { REGISTRY, BENEFIT_SOURCE_KEYS, featureOfHook, featureOfGuard, retiredFeatureOfHook } from './feature-registry.mjs';
 import { readGrants } from './resource-rules.mjs';
 import { CPT, W_RATE, R_RATE, RESIDENCY, MULT, family, median, keptOutUnits, tokenUnits } from './feature-ledger-units.mjs';
 import { newExtraState, scanExtra, extraWantsLine, mergeExtra, savingEventsExtra as savingEventsExtraA } from './feature-ledger-estimators.mjs';
@@ -164,8 +164,9 @@ export const featureOfText = (t) => {
   for (const [re, f] of TEXT_FEATURE) { if (!re.test(t)) continue; if (TEXT_FIRST.has(f)) return f; if (first == null) first = f; }
   return first;
 };
-// hook owner unless the text names a TEXT_FIRST feature
-export const attribute = (script, text) => { const tf = featureOfText(text); return tf && TEXT_FIRST.has(tf) ? tf : (featureOfHook(script) || tf); };
+// hook owner unless the text names a TEXT_FIRST feature. A script of a retired feature (0.36.18) is charged to the retired id, so text it put in a
+// transcript written before the removal is neither '(unattributed)' nor another feature's: buildLedger lists only the registry's features and drops it.
+export const attribute = (script, text) => { const tf = featureOfText(text); return tf && TEXT_FIRST.has(tf) ? tf : (featureOfHook(script) || retiredFeatureOfHook(script) || tf); };
 // One hook output can join several features' notices with '\n' (runaway-notice.mjs). Each line is attributed on its own (its marker, else the
 // hook owner) and costed with its own chars; a line's newline counts with it, so the parts sum to `chars` and nothing is counted twice.
 // Returns [[feature|null, chars]], same-feature lines merged, in first-seen order.

@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
   rowUnits, median, repoOf, landingRef, countLandings, landingsOf, compactionRecords, leadCompactionsOf, isWriterSpawn, opusSharesOf,
-  accountsOf, markerValues, changedMarkers, computeEfficiency, handoffOf,
+  accountsOf, markerValues, changedMarkers, computeEfficiency, handoffOf, MARKER_KEYS,
 } from '../scripts/lib/usage/efficiency.mjs';
 import { runAnalysis, readResult, efficiencyPending } from '../scripts/lib/usage/runner.mjs';
 import { efficiencyLines, renderReport } from '../scripts/lib/usage/report.mjs';
@@ -260,26 +260,37 @@ test('accounts: an hour inside a span of unknown switch time is "unattributed", 
 
 // ------------------------------------------------------------------- markers --
 
-test('markers: the four values, and the ones that differ from the previous day are the changed ones', () => {
-  const cur = markerValues({ cc: { '2.1.326': 3 }, guardVersions: { '0.31.58': 4 }, pluginVersion: '9.9.9', window: 250000, floor: 0 });
-  assert.deepEqual(cur, { claudeCode: '2.1.326', agentCompanion: '0.31.58', autoCompactWindow: '250000', mainCompactFloorTokens: '0 (off)' });
-  const mixed = markerValues({ cc: { '2.1.326': 3, '2.1.314': 1 }, guardVersions: {}, pluginVersion: '0.31.58', window: null, floor: 367000 });
+test('markers: the three values, and the ones that differ from the previous day are the changed ones', () => {
+  const cur = markerValues({ cc: { '2.1.326': 3 }, guardVersions: { '0.31.58': 4 }, pluginVersion: '9.9.9', window: 250000 });
+  assert.deepEqual(cur, { claudeCode: '2.1.326', agentCompanion: '0.31.58', autoCompactWindow: '250000' });
+  const mixed = markerValues({ cc: { '2.1.326': 3, '2.1.314': 1 }, guardVersions: {}, pluginVersion: '0.31.58', window: null });
   assert.equal(mixed.claudeCode, '2.1.326 (3), 2.1.314 (1)');
   assert.equal(mixed.agentCompanion, '0.31.58');
   assert.equal(mixed.autoCompactWindow, 'default');
-  assert.deepEqual(changedMarkers(cur, mixed), { claudeCode: '2.1.326', autoCompactWindow: '250000', mainCompactFloorTokens: '0 (off)' });
+  assert.deepEqual(changedMarkers(cur, mixed), { claudeCode: '2.1.326', autoCompactWindow: '250000' });
   assert.deepEqual(changedMarkers(null, mixed), {});
   assert.deepEqual(changedMarkers(cur, cur), {});
 });
 
+test('a day result stored before the compact floor was removed still reads: its old marker is not a marker and never shows as changed', () => {
+  assert.ok(!MARKER_KEYS.includes('mainCompactFloorTokens'));
+  const cur = markerValues({ cc: { '2.1.326': 3 }, guardVersions: { '0.31.58': 4 }, pluginVersion: '9.9.9', window: 250000 });
+  const stored = { ...cur, mainCompactFloorTokens: '367000' }; // the previous day's values, written by 0.36.17
+  assert.deepEqual(changedMarkers(stored, cur), {});
+  assert.deepEqual(changedMarkers({ ...stored, autoCompactWindow: '183000' }, cur), { autoCompactWindow: '183000' });
+  const text = efficiencyLines({ markers: { values: stored, changed: {}, prevDay: '2026-11-16' } }).join('\n');
+  assert.match(text, /\| autoCompactWindow \| 250000 \| same \|/);
+  assert.doesNotMatch(text, /main_compact_floor_tokens|367000/);
+});
+
 test('markers already stored for a day are kept on a recompute (today\'s settings are not stamped on an old day)', () => {
   const facts = { weightsUsed: USED, rows: [], spawns: [] };
-  const first = computeEfficiency({ f: facts, fromMs: FROM, toMs: TO, seams: { transcriptsRoot: null, settings: () => ({ window: 250000, floor: 0 }), pluginVersion: '0.31.58', nowT: TO + 3600000 } });
+  const first = computeEfficiency({ f: facts, fromMs: FROM, toMs: TO, seams: { transcriptsRoot: null, settings: () => ({ window: 250000 }), pluginVersion: '0.31.58', nowT: TO + 3600000 } });
   assert.equal(first.markers.values.autoCompactWindow, '250000');
   assert.equal(first.markers.late, false);
-  const again = computeEfficiency({ f: facts, fromMs: FROM, toMs: TO, seams: { transcriptsRoot: null, settings: () => ({ window: 183000, floor: 400000 }), pluginVersion: '0.31.99', prior: first.markers, nowT: TO + 9e9 } });
+  const again = computeEfficiency({ f: facts, fromMs: FROM, toMs: TO, seams: { transcriptsRoot: null, settings: () => ({ window: 183000 }), pluginVersion: '0.31.99', prior: first.markers, nowT: TO + 9e9 } });
   assert.deepEqual(again.markers.values, first.markers.values);
-  const late = computeEfficiency({ f: facts, fromMs: FROM, toMs: TO, seams: { transcriptsRoot: null, settings: () => ({ window: 1, floor: 0 }), nowT: TO + 5 * 86400000 } });
+  const late = computeEfficiency({ f: facts, fromMs: FROM, toMs: TO, seams: { transcriptsRoot: null, settings: () => ({ window: 1 }), nowT: TO + 5 * 86400000 } });
   assert.equal(late.markers.late, true);
   assert.match(efficiencyLines(late).join('\n'), /read when this report was computed/);
 });
@@ -313,7 +324,7 @@ test('the runner writes the sections into the report; the second day marks the s
     const settings = { window: 250000 };
     const eff = (extra = {}) => ({
       git: () => null, transcriptsRoot: join(fx.dir, 'no-transcripts'), accountHistory: [], pluginVersion: '0.31.58',
-      spawnRows: grow({ 'tu-1': { declared_role: 'reviewer', guard_version: '0.31.58' } }), settings: () => ({ ...settings, floor: 0 }), ...extra,
+      spawnRows: grow({ 'tu-1': { declared_role: 'reviewer', guard_version: '0.31.58' } }), settings: () => ({ ...settings }), ...extra,
     });
     const run = (nowT, extra = {}) => runAnalysis({ root, nowT, metrics: () => null, cwds: [], days: undefined, efficiency: eff(), ...extra });
     const r1 = run(Date.parse('2026-11-17T12:00:00Z'), { days: ['2026-11-16'] }); // the 16th is closed and settled
@@ -333,7 +344,7 @@ test('the runner writes the sections into the report; the second day marks the s
     assert.match(text, /\| Opus writers \| 0 \| 0% \|/);
     assert.match(text, /^account: single$/m);
     assert.match(text, /\| autoCompactWindow \| 183000 \| CHANGED \(was 250000\) \|/);
-    assert.match(text, /\| main_compact_floor_tokens \| 0 \(off\) \| same \|/);
+    assert.doesNotMatch(text, /main_compact_floor_tokens/, 'the removed compact floor is not a setting marker any more');
     // a forced recompute keeps the stored markers and so renders the same bytes
     settings.window = 1;
     const r3 = run(Date.parse('2026-11-18T12:00:00Z'), { days: ['2026-11-17'], force: true });
@@ -371,7 +382,7 @@ test('the time budget: the efficiency parts stop at it (first day included), the
     };
     const run = (extra = {}) => runAnalysis({
       root, nowT: Date.parse('2026-11-17T12:00:00Z'), metrics: () => null, cwds: [], days: [day], clock: () => clk.t,
-      efficiency: { git, transcriptsRoot: tdir, accountHistory: [], pluginVersion: '0.31.58', spawnRows: new Map(), settings: () => ({ window: 250000, floor: 0 }) }, ...extra,
+      efficiency: { git, transcriptsRoot: tdir, accountHistory: [], pluginVersion: '0.31.58', spawnRows: new Map(), settings: () => ({ window: 250000 }) }, ...extra,
     });
 
     // run 1: a 60 s budget. The three repositories are resolved (30 s) and one is counted (30 s more); the next is not started.

@@ -217,10 +217,10 @@ export function cutoffNoticeText(o, { timeoutS = 0 } = {}) {
 // A copy of REVIEWER_OFF_HOOKS in context.mjs (that file cannot be loaded before the reply is printed). tests/dispatch-run.test.mjs
 // fails when the two lists differ.
 export const REVIEWER_OFF_HOOKS = Object.freeze([
-  'delegation-guard', 'standing-rules', 'advisory-b', 'session-delta', 'struggle-detector', 'memory-budget', 'settings-journal',
+  'delegation-guard', 'standing-rules', 'advisory-b', 'session-delta', 'struggle-detector', 'settings-journal',
   'self-update', 'scout-surface', 'ladder-check', 'git-brief', 'telemetry-send',
   'spawn-guard', 'spawn-log', 'resume-guard', 'coordinator-gate', 'subagent-brevity', 'review-verdict', 'runaway-check', 'runaway-notice',
-  'chip-check', 'publish-check', 'question-dialog', 'cloud-routine-pin', 'routine-placement', 'routine-pin-check',
+  'question-dialog', 'cloud-routine-pin', 'routine-placement', 'routine-pin-check',
 ]);
 
 // ---- the hook_dispatch_mode option ------------------------------------------------------------------------------------------------

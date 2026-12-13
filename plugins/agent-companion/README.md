@@ -53,14 +53,9 @@ For one list of every feature that saves tokens, with its option names, default,
 | `inherit_guard` | A spawn that names no model, on a definition that states neither model nor effort, runs on the lead's own model AND effort. `"warn"` (default): one note naming the lead's pair and the line to add. `"block"`: deny it when the lead is on a premium tier (opus, fable, mythos) and the brief has no `WEIGHT:` line and no `TYPE:` the table knows (an unknown `TYPE:` routes nothing, so it does not lift the block); the deny says to add `TYPE: <task type>` or spawn a ladder rung. Block also stops un-TYPEd Explore, Plan and claude-code-guide spawns from such a lead. A lead whose model cannot be read or classified is never blocked. | only in `block` |
 | `opus_writer_policy` | No Opus writers (0.31.54). Opus plans, Sonnet writes: the routing rows that resolve to Opus and write (`debug-root-cause`, `large-refactor`, `novel-design`, `critical-change`, `long-autonomous-run`) are two legs, see [Two-leg routes](#two-leg-routes-opus-plans-sonnet-writes). A spawn that would run on Opus (an `ac-opus-*` rung, a `model` of `opus` or `claude-opus-*`, or an Opus model inherited from the caller) and whose brief says it writes (`ROLE: writer`, `fixer` or `lander`; with no usable `ROLE:` line, a `TYPE:` of `bounded-feature`, `bounded-feature-small`, `integration`, `large-refactor`, `critical-change`, `long-autonomous-run`, `mechanical-edit` or `subagent-worker`) is rewritten silently to the Sonnet writer rung (`agent-companion:ac-sonnet-high`, model `sonnet`): no note, one line in `telemetry/opus-writer-rewrites.jsonl`. Where the rung cannot be swapped in safely (a project agent, a brief that needs a tool the ladder drops, a rewrite the harness ignored earlier) only the `model` parameter changes. Never touched: reviewer, lookup, docs and operate spawns, `novel-design` and `debug-root-cause` with no writer `ROLE:`, a project agent whose own file pins Opus. `ROLE: operate` with `TYPE: critical-change` counts as a write leg and is rewritten. A PreToolUse hook (`opus-code-edit`, 0.31.61) also denies a Write or Edit of a code file in a git repo by an Opus subagent whose brief declares `ROLE: operate` or `other` (plans, `-detail` and handoff files stay allowed; denial logged as guard `opus-code-edit`; `"allow"` disables it). `"sonnet"` (shipped default) or `"allow"` (old behaviour). Default and why: operator data of 2026-11-13 showed execution calls (edits, tests, builds, git) were 37% of Opus worker cost, at Opus prices and large contexts; Opus designs, root-causes and reviews, Sonnet writes. | no |
 | `warrant_required` | Premium spawns must carry a `WARRANT:` line stating task weight and why a cheaper tier will not do. | yes |
-| `memory_budget` | Deprecated in 0.36.1, no-op: the session-start instruction-budget notice was cut (no measured benefit). The option is still accepted and ignored. | no |
 | `memory_doctor` | Detects memory files on disk that the index does not link (**unreachable rules**), plus broken index links. Repairs non-destructively. | no |
 | `spawn_telemetry` | Records every spawn (model, agent type, effort) for the calibration routine. | no |
 | `bash_exit_telemetry` | Records each Bash call's exit status and a hash of the normalised command (no command text) in `telemetry/bash-exit.jsonl`, so "the same gate failed 3 times in a row" can be counted later. Record only; off when `spawn_telemetry` is off. Default on. | no |
-| `mcp_failure_hint` | Adds reconnect guidance when an MCP call fails with a connection error (see [MCP failure hint](#mcp-failure-hint)). On by default; `false` turns it off. | no |
-| `mcp_failure_cooldown_min` | Minutes to stay silent about the same server for the same agent after a hint. Default 30; 0 means no cooldown (the 3-an-hour cap still applies). | no |
-| `mcp_failure_ignore_servers` | Servers the hint never speaks about, comma-separated, `*` allowed. Empty uses the built-in app-internal list. | no |
-| `mcp_failure_extra_hints` | JSON object: server-name regex to a sentence appended to the hint. Empty adds nothing. | no |
 | `hook_timing_telemetry` | Records one row per hook process this plugin starts, and per handler the dispatcher runs in a worker thread (hook, event, tool, tool-call id, session, the process's own CPU ms and its wall ms from process start to exit, Node startup included) in `telemetry/hook-timing.jsonl`, so the cost of hooks can be measured from normal use. The new fields are in [TELEMETRY.md](docs/TELEMETRY.md). Passive: never changes a hook's decision, output or exit code; any failure is silent. Capped at 8 MB and rotated once (about 16 MB at most). Read it with `node scripts/hook-timing.mjs` (`--day`, `--days`, `--since`/`--until`, `--json`): processes per tool call by tool, CPU and wall per call (median, p90), per-day totals, whether each event's hooks ran in parallel or in sequence, and an estimate (E) of what one process per event would save. Default on; independent of `spawn_telemetry`. | no |
 | `hook_dispatch_mode` | How the hook dispatcher runs the handlers of one event: `threads` (default) runs each in a worker thread of one dispatcher process; `processes` runs each in its own hidden child process, the layout before 0.36.4, for diagnosing a handler. Any other value reads as `threads`. Takes effect on the next hook start. The PreToolUse dispatcher has 30 s before Claude Code kills it (the other events 13 s). If it is killed, the tool call has already run without the plugin's checks: the next dispatcher queues one notice for that session or agent, delivered at its next tool result, naming the hook, the tool and a redacted 60-character head of the command (details in [TELEMETRY.md](docs/TELEMETRY.md#hook-timingjsonl-hook-process-timing)). | no |
 | `scout_surface` | Deprecated in 0.36.1, no-op: merged into the catch-up note, which lists each new scout flag (and open release-watch flags) once, on a prompt of an attended main session. Never in a subagent or an unattended session. The option is still accepted and ignored. | no |
@@ -95,10 +90,8 @@ For one list of every feature that saves tokens, with its option names, default,
 | `routine_placement_note` | Routine placement note (default `true`). A PreToolUse hook (`hooks/routine-placement.mjs`) on the desktop scheduled-task create tool, and on the update tool when it sets a `prompt`, adds one advisory note: the effort pin of the working folder (with the model the pin is keyed to, for example `low, for claude-opus-5-5`; the pin does nothing on another model, and a task whose `SKILL.md` has no `model:` line starts on the composer's last-selected model, which the note says), the effort a new task starts at, the `/ac recommend` placement rule (recommend for parent and worker, create from the folder pinned to the parent's level) and, when `config/routine-pins.json` exists, the folder map. It also states the pin rule (see [Routines](#routines)) and whether the working folder's pin applies. It never blocks and writes no telemetry. False turns the note off. | no |
 | `routine_pin_rule` | Routine pin rule (default `true`): the enforcement of the rule in [Routines](#routines). Two hooks: `hooks/cloud-routine-pin.mjs` (PreToolUse on `RemoteTrigger` create/update) and `hooks/routine-pin-check.mjs` (PostToolUse on the scheduled-task create tool). False turns both off. | no |
 | `scheduled_task_worktree_guard` | Scheduled-task worktree guard (default `true`). `hooks/routine-placement.mjs` denies the desktop `create_scheduled_task` tool when the session's working folder is under a `.claude/worktrees/` path (either slash, any case). The app records the creating session's folder as the task's folder and the tool has no folder input, so the task would break when the worktree is removed; create it from a session in a stable folder. `update_scheduled_task` is not checked. False turns the check off. | no |
-| `publish_check` | Deprecated in 0.36.1, no-op: the UI sign-off note was cut (no measured benefit). The option is still accepted and ignored. | no |
 | `question_dialog` | Question dialog (default **`auto`**; `end-turn` or `allow`). A PreToolUse hook (`hooks/question-dialog.mjs`) on `AskUserQuestion` in the main session. A question dialog holds the session's turn open until you answer and everything sent to the session waits behind it, so the hook turns the dialog away and tells the agent to put the question, the options and a recommendation in the closing message of the turn. `auto`: only when someone could be waiting; `end-turn`: always; `allow`: never. See [Question dialog](#question-dialog). | no |
 | `window_check` | windowsHide check (default `true`). A PreToolUse hook (`hooks/window-check.mjs`) on `Write` and `Edit` of `.js`, `.mjs`, `.cjs` and `.ts` files adds one advisory note when the new text adds a `child_process` `spawn`, `exec`, `execFile` or `fork` call (or its sync form) with no `windowsHide` in that call's arguments. Skips a call whose options are a variable or spread. Once per file per session; also runs in subagents. Never blocks; starts no process. | no |
-| `chip_check` | Deprecated in 0.36.1, no-op: the chip note was cut (no measured benefit). The option is still accepted and ignored. | no |
 | `struggle_detector` | Struggle detector (default `true`). A UserPromptSubmit hook (`hooks/struggle-detector.mjs`) scores each operator prompt (a message from another session is not an operator prompt and is skipped) for strong and weak corrections, repeated sentences and a correction right after the lead asked something. When 2 of the last 6 prompts score 2 or more it tells the operator (below xhigh: raising effort to xhigh may help; at xhigh or unknown: a missing fact or rule to name and record) and gives the lead one line. Cooldown 6 prompts, at most 2 per session, zero tokens otherwise, scores only in `telemetry/struggle.jsonl` (no prompt text). Extra patterns: `config/struggle-patterns.json` (example `config/struggle-patterns.example.json`). False turns it off. | no |
 | `catchup_note` | Catch-up note (default `true`). `hooks/session-delta.mjs` (SessionStart snapshot, UserPromptSubmit diff) adds one short note, once per item per session, listing what arrived after the session started: new session-start standing rules, new MEMORY.md index lines (project and user), new CLAUDE.md lines, and always/never/from-now-on sentences the operator typed in other sessions in the last 24 hours (labelled with the project, quoted as data, advisory context only; only turns the harness marks as typed by a human count, and text from a cross-session message is never read as a directive; each transcript is read from its last 256 KB only, so on a busy session only the last few turns are seen and an earlier directive typed within the 24 hours can be missed). Capped at 2,000 characters; silent when nothing is new; lead only; never blocks. A standing rule counts as new only when its file entry has an `added` timestamp later than the session start (`scripts/rules.mjs add` stamps it; hand-written entries have none). Since 0.31.91 the standing-rules part keeps whole rules: rules get room before memory, CLAUDE.md and directive lines, whole rules are fitted greedily in priority order, a rule that does not fit is dropped whole and named by id ("+N more: <ids>, see /ac rules show <id>", the tail counted in the cap, a long id list ending at an id boundary with an ellipsis), and a rule dropped for room stays unseen so a later delta delivers it. State: `state/session-delta/<session>.json` (hashes only). False turns it off. | no |
 | `live_sessions`, `related_repos` | Live sessions note (default `true`; `related_repos` default empty). A SessionStart hook (`hooks/advisory-b.mjs`) lists other sessions active in the last 2 hours in this repo and in the repos named by `related_repos` (a JSON map of repo name to related repo names, given as a string, for example `"{\"app\":[\"api\",\"docs\"]}"`; a native object or array in settings is ignored), and again on a prompt only when the set changed. Advisory, no tokens when none are live. | no |
@@ -378,16 +371,6 @@ A 7-day transcript count (2026-09-27 to 10-04) found about 5,100 Bash calls that
 - **Switch:** `git_brief` (default **on** for the trial). Off = `git_brief: false` in the plugin options, or `CLAUDE_PLUGIN_OPTION_GIT_BRIEF=0` in the environment (unless the settings home sets that option: it wins, see [Settings](#settings)): the hook then does nothing, with no git call, no output and no telemetry row. The script itself still works when called by name.
 - **Measure it:** every hook injection and every script run appends a row to `telemetry/git-brief.jsonl` (fields in `docs/TELEMETRY.md`): characters injected or returned, whether a fetch ran and how it ended, the outcome (so "nothing to say" is told from "could not say"), time per git step, and for `landed` the answer and whether a NOT survived a fresh fetch. Compare the count of Bash git-read calls per agent with the switch on and off.
 - **Not a duplicate of the coordination server's `branch_status` MCP tool:** it reports branch state across machines (and is a deferred tool plus a few KB of result). This reads only the repository the agent is in, locally, in about 100 bytes.
-
-## MCP failure hint
-
-When a call to an MCP server fails with a connection error (server down, disconnected, a 502-class gateway error, "not connected"), `hooks/mcp-failure.mjs` (PostToolUseFailure on `^mcp__`) adds a short note next to the error: re-dial the server through ToolSearch with its name; in a main session check the session connectors and reconnect the failed ones; otherwise use a connected server that serves the same thing; otherwise report the server name and status (a subagent reports to its lead). Main sessions and subagents get different wording, because workers have no connector tools.
-
-- **Silent for:** hook denials, rate limits, validation errors, a server that needs sign-in (the operator's to fix), interrupts, and app-internal or self-retrying servers (`ccd_*`, the Chrome and computer-use servers, scheduled tasks; change the list with `mcp_failure_ignore_servers`).
-- **Repeat control:** once per (session, agent, server), then a cooldown (`mcp_failure_cooldown_min`, 30), at most 3 notices per agent per hour, and a lock file so a batch of parallel failures gives one notice.
-- **Not covered:** a tool that is not in the tool list at all (server not connected at start, needs sign-in, or a mistyped name) fires no hook. That case relies on the harness's own failed-server note and the operator's rules.
-- **Measure it:** `telemetry/mcp-failure.jsonl` has one row per classified failure (class and whether a notice was given; never the error text).
-- **Opt out:** `mcp_failure_hint: false`. Advisory only: it never blocks and fails open.
 
 ## Read dedupe
 
@@ -725,6 +708,17 @@ Every feature of this plugin must show a measurable saving or benefit. Operator 
 - **The report.** `node scripts/feature-ledger.mjs --html` writes `state/ledger/ledger-<end date>.json` and one self-contained `.html` beside it (phone-readable, light and dark, no scripts); `--html <path>` writes it elsewhere, `--since`, `--until` and `--project-prefix` set the window, `--json` prints the data. A run with `--project-prefix` or a custom window writes under `state/ledger/adhoc/`: it never overwrites a weekly file and never counts toward deprecation history. Read it top down: the cards give total feature cost, the count per status and the candidates; the feature table gives cost, saving with its 90% range, benefit, net, status and how it was measured; the project table shows where the cost lands; the last lines show held-out sessions and the unattributed text (prompt text no feature owns).
 - **Weekly.** The scout starts the ledger in the background, through the resource queue, when the newest ledger file is older than 7 days (one attempt per 6 hours), and reports the deprecation candidates of the newest ledger as the `feature_deprecation_candidates` signal. The queue run waits at most one hour for the box. Set the `feature_ledger` option to false to turn the weekly run and the signal off (the CLI still works by hand).
 - **Ask.** `/ac ledger` runs the ledger and prints the path of the report it wrote.
+
+## Removed features
+
+Four features were removed in 0.36.18 because the ledger above found no measured saving or benefit for them. A settings file or `pluginConfigs` block that still names one of their options is read without an error or a warning and changes nothing. `node scripts/settings.mjs unset <option>` clears an old entry from the settings home. The figures are in [TOKEN-SAVINGS.md](docs/TOKEN-SAVINGS.md#removed-in-03618).
+
+| Feature | Options removed | Why |
+|---|---|---|
+| Subagent memory budget | `memory_budget` | The notices were already cut in 0.36.1 with no measured benefit. `memory_budget_tokens` stays for the instruction-budget check (`scripts/checks.mjs`), and `memory_doctor` stays. |
+| Status checks | `publish_check`, `chip_check` | The UI sign-off and chip notes were already cut in 0.36.1 with no measured benefit. `window_check` stays. |
+| MCP failure hint | `mcp_failure_hint`, `mcp_failure_cooldown_min`, `mcp_failure_ignore_servers`, `mcp_failure_extra_hints` | 178 failed MCP calls from 2026-12-04 to 2026-12-13, and the hint spoke on none of them. |
+| Main compact floor | `main_compact_floor_tokens` | Off since 2026-11-17 and never shown to save anything. Claude Code's own compact window covers it. |
 
 ## Suppressing scout signals
 
@@ -1175,65 +1169,6 @@ node scripts/cache-advisor.mjs --curve          # every model's full cost curve
 node scripts/cache-advisor.mjs --max-ms 20000   # time budget for reading
 ```
 
-## Main-session compaction floor (opt-in)
-
-Claude Code has one auto-compact window for the main session and every subagent
-(`autoCompactWindow` / `CLAUDE_CODE_AUTO_COMPACT_WINDOW`). A window small enough to keep
-long-lived subagents cheap makes the main session compact earlier than it needs to.
-This option lets the main session compact later while subagents keep the global
-window.
-
-`hooks/compact-floor.mjs` is a plugin **hooks module** (a function hook, named under
-`modules` in `hooks/hooks.json` next to the classic hooks). On `session.compact` it
-vetoes **automatic** compaction of the **main** session (and its early "precompute" of a
-summary) until its context reaches `main_compact_floor_tokens`. Subagents, manual
-`/compact` and the plugin trigger go straight to core. It fails open: a bad option value, a missing token count or any
-exception means compaction is not vetoed.
-
-| Option | Default | Meaning |
-| --- | --- | --- |
-| `main_compact_floor_tokens` | `0` (off) | Main-session floor in tokens, `100000` to `1000000`. `0` or unset: the module passes everything through. Outside the range: fails open and logs once. The floor actually enforced is `min(floor, model window - 150000)`: see the trade-off. |
-
-```json
-{ "pluginConfigs": { "agent-companion@agent-templates": { "options": { "main_compact_floor_tokens": 367000 } } } }
-```
-
-**Trade-off.** Below the floor the main session runs past the global window, so it carries
-a larger context (more cached-read tokens per turn) and a later, bigger compaction
-instead of several earlier small ones. The floor only matters when it is above the
-global window's trigger point; with a floor at or below it nothing is vetoed. The status
-line and `/context` still show "until auto-compact" against the **global** window, so
-they read as if compaction were imminent while the floor holds it back.
-
-**Wedge guard.** Claude Code blocks the prompt outright ("Prompt is too long") a little
-under the model window (about window minus 23K), and a vetoed compaction never lifts that,
-so an unguarded floor near the window would leave the session with no automatic way out.
-The module therefore enforces `min(floor, model window - 150000)`, reading the window from
-the session (`$.session.usage().context.window`): a 1M model with floor `367000` is held to
-367K, a floor of `990000` is held to 850K, and on a 200K model (for example a run pinned to an older 200K model,
-since plugin options are global) the enforced floor is 50K, which every auto-compaction
-already exceeds, so nothing is vetoed. An unknown window passes and logs once. Early
-"precompute" is vetoed below the floor too: core would otherwise build a summary at the
-early arm point (about 184K on a 250K window), keep it, and apply it at the floor as
-summary-of-the-first-184K plus every raw message since, a compaction that frees about half
-of what a fresh one would.
-
-**One early compaction can still happen.** Right after `/resume` of a large transcript, or
-right after a compaction, the session reports no token count until the next response
-arrives, and the module fails open on an unknown count, so a single compaction may fire
-below the floor in that window.
-
-**Requirements.** A Claude Code build that loads plugin hooks modules (the engine's
-`tengu_plugin_hooks_modules` rollout, on by default in 2.1.286; `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=0`
-turns it off, and so do `--bare`, `disableAllHooks` and `allowManagedHooksOnly` in managed
-settings). Elsewhere the option does nothing. The option is read when the plugin loads;
-restart the session after changing it.
-
-**Log.** `compact-floor.log` under the plugin's state root (`~/.claude/agent-companion/`, or `AGENT_COMPANION_STATE_DIR`; the plugin data directory is used when the engine exposes it to modules, which 2.1.286 does not), capped at 200 lines: one line at the session's first veto, one line per main-session pass (with the number of vetoes since the last line), one line per fail-open reason. Never one line per vetoed call.
-
-**Turn it off.** Set `main_compact_floor_tokens` to `0` (or remove it) and restart the
-session, or disable the plugin.
-
 ## Model tiers are data, not code
 
 Which models count as premium, and how they rank against each other, lives in
@@ -1450,10 +1385,10 @@ A plan that includes monthly Claude Platform API credits can run some writer rev
 |---|---|---|
 | bash-tail (Bash) | ON | holds the resource gate (heavy suites go through the queue) |
 | poll-guard (Bash, PowerShell, wakeups) | PARTIAL | kill-by-name, plugin-uninstall, env-dump, push-delete and python-stdin denials stay on; the poll doctrine hint and the worker one-wait advisory are off |
-| bash-exit, read-dedupe, window-check, scope-tripwire, subagent-context, compact-floor | ON | neutral record and efficiency hooks; none speaks to a lead |
+| bash-exit, read-dedupe, window-check, scope-tripwire, subagent-context, prompt-cache-bridge | ON | neutral record and efficiency hooks; none speaks to a lead |
 | delegation-guard, standing-rules (every built-in rule: lead-brevity, delegate-first, delegate-reminder, pr-wait-hint, lead-effort-check, poll-guard-doctrine, resume-doctrine and the rest), advisory-b (live sessions, overdue worker, shared resources, keep-warm) | OFF | lead and orchestration behaviour; the delegation guard would deny a reviewer's fourth execution call |
-| session-delta, struggle-detector, memory-budget, settings-journal, self-update, scout-surface, ladder-check, git-brief, telemetry-send | OFF | lead briefings, usage nags and operator bookkeeping |
-| spawn-guard, spawn-log, resume-guard, coordinator-gate, subagent-brevity, review-verdict, runaway-check, runaway-notice, chip-check, publish-check, cloud-routine-pin, routine-placement, routine-pin-check | OFF | spawn, worker, routine and publish hooks; their tools are not in a reviewer's toolset |
+| session-delta, struggle-detector, settings-journal, self-update, scout-surface, ladder-check, git-brief, telemetry-send | OFF | lead briefings, usage nags and operator bookkeeping |
+| spawn-guard, spawn-log, resume-guard, coordinator-gate, subagent-brevity, review-verdict, runaway-check, runaway-notice, cloud-routine-pin, routine-placement, routine-pin-check | OFF | spawn, worker, routine and publish hooks; their tools are not in a reviewer's toolset |
 
 **User guards (option `api_review_user_guards`, default on).** User settings are never a setting source of the reviewer and its config directory is private, so the operator's user-level hooks do not load. The guards among them are brought back without loading anything else: the `hooks.PreToolUse` entries of type `command` in the user `settings.json` (config dir resolved as Claude Code does: `CLAUDE_CONFIG_DIR`, else `~/.claude`) are wrapped as Agent SDK programmatic hook callbacks (`scripts/lib/api-sdk-guards.mjs`, the SDK `hooks` option), one matcher per hook with its own matcher string and `timeout` (Claude Code's 600-second default when it has none). Each callback runs the command with the hook input JSON on stdin and the reviewer child env plus `AC_REVIEWER_SESSION=1` and `CLAUDE_PROJECT_DIR` (the review key is removed from it), and maps the result as Claude Code does: exit 2 (stderr is the reason) or a JSON `permissionDecision: deny` (the legacy `decision: block` too) denies the tool call; anything else allows, a hook that errors or times out does not block (unless the hook sets `onFailure: "block"`). An allow is never passed on as an allow and `updatedInput` and context are dropped: they are guards only. Skipped and counted: other events (PostToolUse, SessionStart, UserPromptSubmit and the rest are lead-oriented), non-command and `async` hooks, hooks that point into this plugin (already loaded), a hook with an `if` other than a Bash or PowerShell command rule or a bare tool name, and everything when the user settings set `disableAllHooks`. The run result carries only counts and hook basenames (`userGuards`); commands and settings contents are never printed. No user plugin, MCP server, skill or setting is loaded, and the init check is unchanged. Set the option to false to run the reviewer without them. What stands in for the rest of the user layer (write-target and memory-routing guards of other event types, secret protection that is not a PreToolUse command): the explicit allow and deny lists above, a child environment holding only system variables and the review key, and this plugin's own safety guards in the table. A project's own `.claude/settings.json` hooks and `env` do run in the reviewer, with the review key in their environment, so review only repositories and diffs you trust; the API host is pinned to `https://api.anthropic.com` through the flag settings, which beat a project `env` block, so the key cannot be sent elsewhere that way. The two built-in `cc-plugin-*` plugins are the only ones besides this plugin the init check accepts, and only from the binary (`@builtin`); this plugin must come from the path given (`@inline`).
 
@@ -1790,7 +1725,7 @@ values by name, with real JSON types, and nothing else:
 
 ```json
 {
-  "main_compact_floor_tokens": 367000,
+  "keep_warm_max_minutes": 120,
   "scout_suppress": "model_benchmark_suggested",
   "bash_exit_telemetry": false
 }
@@ -1818,16 +1753,9 @@ type (boolean, number or string). Anything else is ignored and reported, never
 fatal: a key the plugin does not know, a value of the wrong type (`"true"` for a
 boolean), an option marked `sensitive` (secrets never go in a plain file; Claude
 Code keeps those in the system credential store), and a file that is not valid JSON
-(then the whole file is ignored). An empty string reads as unset, like an empty
-plugin option. The file is read once per process.
-
-**One exception to know about.** `main_compact_floor_tokens` is used by a hooks
-module that runs in Claude Code's sandbox and has no environment or plugin code. It
-reads the settings home itself, with the sandbox's own file access, on each
-compaction decision, and falls back to the plugin option when the file is missing, is
-not valid JSON, or holds no number for that key. The state folder it looks in is
-`AGENT_COMPANION_STATE_DIR`, else `CLAUDE_CONFIG_DIR/agent-companion`, else
-`~/.claude/agent-companion` (the user home Claude Code reports).
+(then the whole file is ignored). A key for an option that was removed in a later
+version (see [Removed features](#removed-features)) is skipped without a report. An
+empty string reads as unset, like an empty plugin option. The file is read once per process.
 
 **Config files in one folder.** The files you author (`standing-rules.json`,
 `brevity.json`, `routing-profile.json`, `project-tiers.json`, `rollout.json`,
@@ -1907,9 +1835,7 @@ the other place, and is read first):
         "routine_placement_note": true,
         "routine_pin_rule": true,
         "scheduled_task_worktree_guard": true,
-        "publish_check": true,
         "window_check": true,
-        "chip_check": true,
         "struggle_detector": true,
         "catchup_note": true,
         "live_sessions": true,

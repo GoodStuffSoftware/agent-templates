@@ -9,6 +9,7 @@ import { readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from 'n
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stateDir, opt } from '../../hooks/lib/context.mjs';
+import { REGISTRY } from './feature-registry.mjs';
 
 export const LEDGER_FRESH_MS = 7 * 864e5;
 export const LEDGER_RETRY_MS = 6 * 36e5;
@@ -49,12 +50,13 @@ export function launchLedger({ nowT = Date.now(), spawnFn = spawn, dir = ledgerD
   } catch { return { launched: false, reason: 'spawn-failed' }; }
 }
 
-// The scout signal text for the newest ledger, or null (none, unreadable, or no candidate).
-export function candidateSignal(dir = ledgerDir()) {
+// The scout signal text for the newest ledger, or null (none, unreadable, or no candidate). Only features the registry still has count:
+// a ledger written before a feature was removed (0.36.18) still lists it, and a removed feature is no candidate for anything.
+export function candidateSignal(dir = ledgerDir(), registry = REGISTRY) {
   const n = newestLedger(dir);
   if (!n) return null;
   let l; try { l = JSON.parse(readFileSync(n.file, 'utf8')); } catch { return null; }
-  const c = (l.features || []).filter((f) => f.deprecation?.candidate);
+  const c = (l.features || []).filter((f) => f.deprecation?.candidate && registry.some((e) => e.id === f.id));
   if (!c.length) return null;
   return `${c.length} feature(s) are deprecation candidates in the ledger ending ${String(l.window?.until || '').slice(0, 10)}: ${c.map((f) => `${f.id} (${f.deprecation.reason})`).join('; ')}. Report: ${n.file.replace(/\.json$/, '.html')}`;
 }

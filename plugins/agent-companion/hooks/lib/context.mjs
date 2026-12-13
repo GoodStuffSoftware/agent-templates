@@ -2641,6 +2641,21 @@ export function declaredOptions() {
   return [...declaredMap().values()].map((s) => ({ ...s }));
 }
 
+// Options that earlier versions declared and this one no longer does (their features were removed in 0.36.18). A
+// settings home file or a pluginConfigs entry that still holds one is accepted without a problem and without effect;
+// the settings tool says the option was removed when someone sets it, and can unset it.
+export const RETIRED_OPTIONS = Object.freeze([
+  'memory_budget',
+  'mcp_failure_hint',
+  'mcp_failure_cooldown_min',
+  'mcp_failure_ignore_servers',
+  'mcp_failure_extra_hints',
+  'main_compact_floor_tokens',
+  'publish_check',
+  'chip_check',
+]);
+export function isRetiredOption(key) { return RETIRED_OPTIONS.includes(key); }
+
 // Does a JSON value have the type an option declares? (the rule for the home file; the settings CLI uses it too)
 export function optionValueFits(type, v) { return homeValueFits(type, v); }
 
@@ -2684,6 +2699,7 @@ function loadSettingsHome(path = settingsHomePath()) {
   const declared = declaredMap();
   for (const key of Object.keys(obj)) {
     const spec = declared.get(key);
+    if (!spec && isRetiredOption(key)) continue; // removed feature: still accepted, never read
     if (!spec) { out.problems.push({ key, kind: 'unknown-key', message: `"${key}" is not an option this plugin declares; ignored` }); continue; }
     if (spec.sensitive) { out.problems.push({ key, kind: 'sensitive-key', message: `"${key}" is a sensitive option and is never read from this file; ignored` }); continue; }
     if (!homeValueFits(spec.type, obj[key])) {
@@ -3687,11 +3703,11 @@ export const REVIEWER_SESSION_ENV = 'AC_REVIEWER_SESSION';
 export const isReviewerSession = (env = process.env) => String((env && env[REVIEWER_SESSION_ENV]) || '') === '1';
 export const REVIEWER_OFF_HOOKS = Object.freeze([
   // lead and orchestration behaviour
-  'delegation-guard', 'standing-rules', 'advisory-b', 'session-delta', 'struggle-detector', 'memory-budget', 'settings-journal',
+  'delegation-guard', 'standing-rules', 'advisory-b', 'session-delta', 'struggle-detector', 'settings-journal',
   'self-update', 'scout-surface', 'ladder-check', 'git-brief', 'telemetry-send',
   // spawn, worker and routine hooks (their tools are not in a reviewer's toolset)
   'spawn-guard', 'spawn-log', 'resume-guard', 'coordinator-gate', 'subagent-brevity', 'review-verdict', 'runaway-check', 'runaway-notice',
-  'chip-check', 'publish-check', 'question-dialog', 'cloud-routine-pin', 'routine-placement', 'routine-pin-check',
+  'question-dialog', 'cloud-routine-pin', 'routine-placement', 'routine-pin-check',
 ]);
 if (isHookProcess() && isReviewerSession() && REVIEWER_OFF_HOOKS.includes(basename(process.argv[1]).replace(/.mjs$/i, ''))) process.exit(0);
 

@@ -1,6 +1,6 @@
 {
   "modules": [
-    "./compact-floor.mjs"
+    "./prompt-cache-bridge.mjs"
   ],
   "hooks": {
     "PreToolUse": [
@@ -164,19 +164,6 @@
       }
     ],
     "PostToolUseFailure": [
-      {
-        "matcher": "^mcp__",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/hooks/mcp-failure.mjs"
-            ],
-            "timeout": 5
-          }
-        ]
-      },
       {
         "matcher": "^Bash$",
         "hooks": [

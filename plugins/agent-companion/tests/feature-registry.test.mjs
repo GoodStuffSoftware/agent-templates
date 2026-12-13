@@ -6,7 +6,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import './helpers.mjs';
 import { declaredOptions } from '../hooks/lib/context.mjs';
-import { REGISTRY, BENEFIT_FILTER_KEYS, OUTCOME_NAMES, entriesForOption, entriesForHook, entryById, registryProblems } from '../scripts/lib/feature-registry.mjs';
+import { REGISTRY, BENEFIT_FILTER_KEYS, OUTCOME_NAMES, entriesForOption, entriesForHook, entryById, registryProblems, RETIRED_FEATURES, retiredFeatureOfHook, isRetiredFeature } from '../scripts/lib/feature-registry.mjs';
 
 const HOOKS = join(dirname(fileURLToPath(import.meta.url)), '..', 'hooks');
 const hookFiles = () => readdirSync(HOOKS, { withFileTypes: true }).filter((d) => d.isFile() && d.name.endsWith('.mjs')).map((d) => d.name);
@@ -32,6 +32,7 @@ test('every hook script maps to exactly one entry', () => {
   const multi = [];
   for (const f of hookFiles()) {
     const hits = entriesForHook(f);
+    if (retiredFeatureOfHook(f)) { if (hits.length) multi.push(`${f}: retired and current`); continue; } // a no-op stub left for a session that still calls it
     if (hits.length === 0) unmapped.push(f);
     if (hits.length > 1) multi.push(`${f}: ${hits.map((h) => h.id).join(', ')}`);
   }
@@ -50,16 +51,17 @@ test('no entry lists a hook script or an option that does not exist', () => {
   assert.deepEqual(dead, []);
 });
 
-// The 35 features of the 0.35.0 metric review (plan section 1), plus the split-out window_check.
-const REVIEWED = ['api_budget', 'artifact_watch', 'capacity_probe', 'checkpoint', 'compact_floor', 'coordinator_gate', 'daily_ops', 'git_brief', 'keep_warm',
-  'knowledge_capture', 'knowledge_check', 'ladder_check', 'mcp_failure', 'memory_brief', 'memory_budget', 'memory_vault', 'namegate', 'plan_allowance',
+// The features of the 0.35.0 metric review (plan section 1) that are still in the registry, plus the split-out window_check. The review had 35;
+// 0.36.18 removed four of them (memory_budget, compact_floor, mcp_failure, status_checks).
+const REVIEWED = ['api_budget', 'artifact_watch', 'capacity_probe', 'checkpoint', 'coordinator_gate', 'daily_ops', 'git_brief', 'keep_warm',
+  'knowledge_capture', 'knowledge_check', 'ladder_check', 'memory_brief', 'memory_vault', 'namegate', 'plan_allowance',
   'poll_guard', 'pr_wait', 'project_tier', 'question_dialog', 'read_cap', 'redo_alert', 'resource_gate', 'resume_guard', 'routine_pins', 'runaway',
-  'scout_surface', 'self_review_parity', 'self_update', 'session_signals', 'status_checks', 'struggle_detector', 'telemetry'];
+  'scout_surface', 'self_review_parity', 'self_update', 'session_signals', 'struggle_detector', 'telemetry'];
 // Holdout features whose arm cannot be assigned yet (listed in the leg report): their metric is declared, the holdout is not.
 const NO_ARM_YET = ['memory_brief', 'plan_allowance', 'session_signals'];
 
-test('every one of the 35 reviewed features has a metric spec or a proposed mark', () => {
-  assert.equal(REVIEWED.length, 35);
+test('every reviewed feature still in the registry has a metric spec or a proposed mark', () => {
+  assert.equal(REVIEWED.length, 31);
   const missing = [];
   for (const id of REVIEWED) {
     const e = entryById(id);
@@ -86,7 +88,7 @@ test('reclassifications: safety, infrastructure, window_check split', () => {
   for (const id of ['daily_ops', 'memory_vault', 'telemetry']) assert.equal(entryById(id).infrastructure, true, id);
   assert.deepEqual(entryById('window_check').hooks, ['window-check.mjs']);
   assert.deepEqual(entryById('window_check').options, ['window_check']);
-  assert.ok(!entryById('status_checks').hooks.includes('window-check.mjs'));
+  assert.equal(entryById('status_checks'), null, 'status_checks was removed in 0.36.18');
 });
 
 test('estimator ids are the feature ids; proposed marks are as decided', () => {
@@ -95,8 +97,8 @@ test('estimator ids are the feature ids; proposed marks are as decided', () => {
     assert.equal(entryById(id).saving.estimator, id);
   }
   const marks = Object.fromEntries(REGISTRY.filter((e) => e.proposed).map((e) => [e.id, e.proposed]));
-  assert.deepEqual(marks, { memory_budget: 'deprecate', runaway: 'merge:plan_allowance', resume_guard: 'deprecate', compact_floor: 'deprecate', capacity_probe: 'merge:resource_gate',
-    scout_surface: 'merge:session_signals', mcp_failure: 'deprecate', status_checks: 'deprecate' });
+  assert.deepEqual(marks, { runaway: 'merge:plan_allowance', resume_guard: 'deprecate', capacity_probe: 'merge:resource_gate',
+    scout_surface: 'merge:session_signals' });
 });
 
 test('every holdout differs from its option default; the holdout set is as declared', () => {
@@ -228,4 +230,30 @@ test('shippedOff exempts only the equals-default check', () => {
   assert.deepEqual(registryProblems(reg, { defaults: { f: false } }), []);
   reg[0].holdout = { mode: 'off' };
   assert.match(registryProblems(reg, { defaults: { f: false } }).join(), /equals the option default/);
+});
+
+// ---- 0.36.18: the four removed features --------------------------------------------------------------------------
+
+test('removed features: gone from the registry, kept as retired ids, and nothing else claims their hooks', () => {
+  assert.deepEqual(RETIRED_FEATURES.map((e) => e.id).sort(), ['compact_floor', 'mcp_failure', 'memory_budget', 'status_checks']);
+  for (const e of RETIRED_FEATURES) {
+    assert.equal(entryById(e.id), null, `${e.id} is not a current feature`);
+    assert.ok(isRetiredFeature(e.id), e.id);
+    for (const h of e.hooks) assert.deepEqual(entriesForHook(h), [], `${h} belongs to no current feature`);
+  }
+  assert.equal(isRetiredFeature('window_check'), false);
+  assert.equal(retiredFeatureOfHook('chip-check.mjs'), 'status_checks');
+  assert.equal(retiredFeatureOfHook('window-check.mjs'), null);
+  assert.ok(!REGISTRY.some((e) => e.id === 'window_check' && e.benefit.source.file !== 'telemetry/status-checks.jsonl'), 'window_check keeps the status-checks log');
+});
+
+test('options that outlive the removed features belong to the feature whose code reads them', () => {
+  assert.deepEqual(entriesForOption('memory_budget_tokens').map((e) => e.id), ['memory_vault']); // scripts/checks.mjs
+  assert.deepEqual(entriesForOption('compact_window_drift_pct').map((e) => e.id), ['scout_surface']); // scripts/detect.mjs
+  for (const o of ['memory_budget', 'main_compact_floor_tokens', 'mcp_failure_hint', 'chip_check', 'publish_check']) assert.deepEqual(entriesForOption(o), [], `${o} belongs to no feature`);
+  assert.deepEqual(entriesForOption('window_check').map((e) => e.id), ['window_check']);
+});
+
+test('the prompt-cache bridge module belongs to keep_warm (it was in the compact-floor file before 0.36.18)', () => {
+  assert.deepEqual(entriesForHook('prompt-cache-bridge.mjs').map((e) => e.id), ['keep_warm']);
 });
