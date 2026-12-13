@@ -26,9 +26,10 @@ const CATCHUP_EVERY_MS = 30 * 1000;
 const FIRST_BUILD_EVERY_MS = 3600 * 1000;
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 
-export function sessionLine() {
+/** The session-start line. `--kind transcript` is advertised only while the transcript store is on (it is off by default, and a query there finds nothing). */
+export function sessionLine({ transcripts = gateOn('transcript_store') } = {}) {
   const script = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'code-index.mjs').split(sep).join('/');
-  return '[code-index] Search code with `node "' + script + '" search <name or words>` first (definitions, text, memory lessons; `--kind transcript` for earlier sessions). '
+  return '[code-index] Search code with `node "' + script + '" search <name or words>` first (definitions, text, memory lessons' + (transcripts ? '; `--kind transcript` for earlier sessions' : '') + '). '
     + 'Fall back to grep after an empty or ambiguous answer, and for logs, config and files created this session.';
 }
 

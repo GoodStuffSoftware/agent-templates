@@ -21,7 +21,7 @@ import { constants as osConstants, setPriority } from 'node:os';
 import { stateRootPath, opt } from '../../../hooks/lib/context.mjs';
 import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable, takeLock, dropLock, lockHolder, lockPath, touchLock, adoptLock, breakStale, viewTokenizerStale, LOCK_STALE_MS } from './db.mjs';
 import { reindexView, reindexPaths, reindexRoots, refillPrepare, refillWrite, refillCounts, REFILL_BATCH } from './indexer.mjs';
-import { ensureGrammarsBackoff, grammarStatus } from './grammars.mjs';
+import { ensureGrammarsBackoff, grammarStatus, noNet } from './grammars.mjs';
 import { removeLegacyCodeGraph } from './sweep.mjs';
 import { normPath, readHead } from './repos.mjs';
 
@@ -246,19 +246,33 @@ export async function grammarStep(opts = {}) {
 
 /** Rows of symbol work a refill could take right now (0 when no grammar is installed). Read-only; never throws. */
 export function refillPending(opts = {}) {
-  let db;
-  try {
-    const st = grammarStatus({ cfg: opts.grammars?.cfg, dir: opts.grammars?.dir });
-    if (!st.languages.length) return 0;
-    db = openCodeDb({ readOnly: true, ...(opts.dbPath ? { path: opts.dbPath } : {}) });
-    return refillCounts(db, st.languages).pending;
-  } catch { return 0; } finally { closeDb(db); }
+  return refillWork(opts).pending;
 }
 
-/** Start the refill worker when there is work for it. Single-flight (a pending marker), so every caller may ask. */
+/**
+ * What a refill worker could do now: { pending: rows it can parse with the installed grammars, fetchDue: a grammar is missing, files wait for it,
+ * the download is allowed (no backoff running, not switched off) }. Read-only, no network; never throws.
+ */
+export function refillWork(opts = {}) {
+  let db;
+  const none = { pending: 0, fetchDue: false };
+  try {
+    const st = grammarStatus({ cfg: opts.grammars?.cfg, dir: opts.grammars?.dir });
+    db = openCodeDb({ readOnly: true, ...(opts.dbPath ? { path: opts.dbPath } : {}) });
+    const c = refillCounts(db, st.languages);
+    const allowed = !st.complete && (opts.now ?? Date.now()) >= st.state.nextAt && (opts.noNet !== undefined ? !opts.noNet : !noNet());
+    return { pending: c.pending, fetchDue: c.waiting > 0 && allowed };
+  } catch { return none; } finally { closeDb(db); }
+}
+
+/**
+ * Start the refill worker when there is work for it: rows to parse now, or files stored text-only because the parser was never installed (the
+ * worker fetches it first, once per backoff window). Single-flight (a pending marker), so every caller may ask.
+ */
 export function kickRefill(opts = {}) {
   try {
-    if (!refillPending(opts)) return { started: false, reason: 'nothing-to-fill' };
+    const w = refillWork(opts);
+    if (!w.pending && !w.fetchDue) return { started: false, reason: 'nothing-to-fill' };
     return startWorker({ kind: 'refill' }, opts);
   } catch (e) { return { started: false, reason: `failed:${String(e?.message || e).slice(0, 80)}` }; }
 }
@@ -266,6 +280,12 @@ export function kickRefill(opts = {}) {
 export const REFILL_BUDGET_MS = 5 * 60 * 1000;   // one refill job; the next one is chained while there is progress
 export const REFILL_CHAIN_MAX = 40;              // at most this many chained jobs from one kick (about 3 hours of work)
 export const REFILL_LOCK_WAIT_MS = 60_000;
+// The store lock is held at most about a quarter of the time: one batch (its parse, its write and the pause after it) lasts at least this many times the hold.
+export const REFILL_REST_FACTOR = 4;
+/** Pause after a batch: the plain gap at least, and long enough that parse + write + pause is REFILL_REST_FACTOR times the hold (the parse, with the lock free, counts toward it). activeMs = parse + wait + write of this batch. */
+export function refillPause(heldMs, activeMs, gapMs = VIEWS_GAP_MS) { return Math.max(gapMs, Math.round(REFILL_REST_FACTOR * heldMs - activeMs)); }
+// Proof seam: AGENT_COMPANION_REFILL_BUDGET_MS shortens one job so the chained jobs can be watched without a store of 10,000 files.
+const budgetFromEnv = (env = process.env) => { const n = Number(env.AGENT_COMPANION_REFILL_BUDGET_MS); return Number.isFinite(n) && n > 0 ? n : undefined; };
 
 /**
  * Give files stored without symbols their symbols, in batches. The store lock is taken per batch (REFILL_BATCH rows) for the write only, never during parsing
@@ -281,12 +301,13 @@ async function runRefill(job, opts) {
     const st = grammarStatus({ cfg: opts.grammars?.cfg, dir: opts.grammars?.dir });
     if (!parser || !st.languages.length) return { ran: true, results: [], remaining: 0, progress: 0, reason: 'no-grammars' };
     db = openCodeDb(opts.dbPath ? { path: opts.dbPath } : {});
-    const budget = Number(job.budgetMs ?? opts.budgetMs ?? REFILL_BUDGET_MS);
+    const budget = Number(job.budgetMs ?? opts.budgetMs ?? budgetFromEnv() ?? REFILL_BUDGET_MS);
     const limit = Number(job.batch ?? opts.batch ?? REFILL_BATCH);
     const wait = Number(opts.lockWaitMs ?? REFILL_LOCK_WAIT_MS);
     const t0 = Date.now();
     const tot = { files: 0, failed: 0, symbols: 0, batches: 0, lockMs: 0, lockMaxMs: 0 };
     let remaining = refillCounts(db, st.languages).pending;
+    let activeFrom = t0; // when the current batch started working (the last pause ended)
     while (remaining > 0 && Date.now() - t0 < budget) {
       // Parse first with no lock (the slow part), then take the store lock only for the one short write transaction.
       const prep = await refillPrepare(db, { parser, languages: st.languages, limit });
@@ -297,12 +318,15 @@ async function runRefill(job, opts) {
       if (!held) { log('refill: index lock busy, stopping until the next kick'); break; }
       const undo = adoptLock(db, lp);
       const lockT0 = Date.now();
-      let r;
+      let r; let heldMs = 0;
       try { r = refillWrite(db, prep.jobs); }
-      finally { undo(); dropLock(lp); const held = Date.now() - lockT0; tot.lockMs += held; tot.lockMaxMs = Math.max(tot.lockMaxMs, held); }
+      finally { undo(); dropLock(lp); const h = Date.now() - lockT0; tot.lockMs += h; tot.lockMaxMs = Math.max(tot.lockMaxMs, h); heldMs = h; }
       tot.files += r.filled; tot.failed += r.failed; tot.symbols += r.symbols; tot.batches++;
       remaining = refillCounts(db, st.languages).pending;
-      await sleep(opts.gapMs ?? VIEWS_GAP_MS);
+      // Rest in proportion to the hold, so the lock is taken about a quarter of the time at most (parse time already counts as rest).
+      const pause = refillPause(heldMs, Date.now() - activeFrom, opts.gapMs ?? VIEWS_GAP_MS);
+      await sleep(pause);
+      activeFrom = Date.now();
     }
     return { ran: true, results: [{ files: tot.files, failed: tot.failed, symbols: tot.symbols, batches: tot.batches, lockMs: tot.lockMs, lockMaxMs: tot.lockMaxMs, ms: Date.now() - t0 }], remaining, progress: tot.files + tot.failed };
   } catch (e) {
