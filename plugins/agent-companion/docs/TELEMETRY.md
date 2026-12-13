@@ -387,6 +387,24 @@ this check.
 Canary and fixture/verification sessions are excluded the same way as
 `spawns.jsonl`, see Fixtures above.
 
+#### How the release watch reads delegation denials
+
+Since 0.36.20 the post-release watch counts every `delegation` row with
+`outcome: "deny"` and divides it by the clock hours in which a lead was
+active, the same rule for the window and for the baseline. A session counts
+as active in an hour when that hour holds one of these rows of its own:
+
+| source | row that shows the lead working |
+|---|---|
+| `spawns.jsonl` | a spawn row that is not a denied one |
+| `denials.jsonl` | any row with no `agent_id` (the lead's own call, whatever the guard) |
+| `git-brief.jsonl` | an `inject-session` event (a prompt) |
+| `bash-exit.jsonl` | a row with `caller_is_subagent: false` |
+
+A worker's own rows never count as the lead working. A log that does not
+reach back to the start of the baseline is left out of both sides, and the
+metric row says so.
+
 ### `session-budget.jsonl`: one record per session budget notice
 
 Written when the plan units a whole session has used (the lead plus every
@@ -1262,4 +1280,4 @@ What the ledger counts of a session. The row's `at` is the moment the session wa
 
 The two arms must lose about the same share of their sessions: a feature can change when a session compacts, so the sessions that stay can differ by arm. The status reason shows both shares (`share left out: treated 40% (24 of 60), control 12% (7 of 60)`; `left_out.share` in the ledger). When they differ by more than chance (a two-proportion z test, 1.96) the trial says `cant-tell` with that reason and gives no verdict, however large the sample.
 
-A trial also says `cant-tell` when its sample cannot show an effect of the size that matters (`power` in the ledger). The smallest difference a sample can show is the half-width of its 90% interval. The size that matters is the larger of the feature's measured cost and its estimated saving per session; with neither, 2% of a normal session's usage (also for a trial an outcome counter drives, whose own mean is only part of a session). If the smallest visible difference is larger than that size, the trial reports it, the size, and how many held-out sessions it would take (no number when that is over ten times the planned sample). Whole-session usage varies far more than most features' cost, so at today's spread no running trial can reach a verdict, and the status stays `cant-tell` until the measure improves. `cant-tell` is in neither deprecation chain: it counts neither for nor against a feature. When the difference seen is clearly outside chance (its 99% interval does not touch 0) and more than twice the size that matters, the status carries a note that someone should look for the reason (`needs_look` in the ledger, "Needs a look" on the page); nothing is marked automatically.
+A trial also says `cant-tell` when its sample cannot show an effect of the size that matters (`power` in the ledger). The smallest difference a sample can show is the half-width of its 90% interval. The size that matters is the larger of the feature's measured cost and its estimated saving per session; with neither, 2% of a normal session's usage (also for a trial an outcome counter drives, whose own mean is only part of a session). If the smallest visible difference is larger than that size, the trial reports it, the size, and how many held-out sessions it would take (no number when that is over ten times the planned sample). Whole-session usage varies far more than most features' cost, so at today's spread no running trial can reach a verdict, and the status stays `cant-tell` until the measure improves. `cant-tell` is in neither deprecation chain: it counts neither for nor against a feature. When the difference seen is clearly outside chance (its 99% interval does not touch 0) and more than twice the size that matters, the status carries a note that someone should look for the reason (`needs_look` in the ledger, "Needs a look" on the page); nothing is marked automatically. A trial driven by a counter also says `cant-tell` while fewer than 5 sessions, both arms together, recorded an event (`TRIAL_MIN_EVENT_SESSIONS`; "the event was seen in N sessions; at least 5 are needed"), because a counter at 0 in nearly every session gives an interval with no width that would pass for a precise one; so does any interval without width, and neither shows a smallest difference.

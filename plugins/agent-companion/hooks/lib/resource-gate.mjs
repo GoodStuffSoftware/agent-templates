@@ -166,6 +166,58 @@ export function bannedCommand(command, env = process.env) {
 // ---------------------------------------------------------------- lexing
 
 /**
+ * Parse the here-document operator whose `<<` is at s[i] the way bash reads its delimiter: optional `-`, blanks, then ONE word that
+ * runs to the first unquoted blank, newline or one of ; & | ( ) < >. Quotes ('..', "..") and backslashes are removed from the word;
+ * any of them makes it quoted (the body is then not expanded). Returns { word, strip, quoted, end } (end: index after the word), or
+ * null when the word is missing or not read with certainty here ($'..' / $".." quoting, a backtick, `$(`, a backslash-newline,
+ * an unterminated quote); the caller then treats the line as not understood.
+ */
+function heredocOp(s, i) {
+  let p = i + 2;
+  const strip = s[p] === '-';
+  if (strip) p += 1;
+  while (s[p] === ' ' || s[p] === '\t') p += 1;
+  const from = p;
+  let word = '';
+  let quoted = false;
+  for (; p < s.length; p += 1) {
+    const c = s[p];
+    if (/[ \t\n;&|()<>]/.test(c)) { if (c === '(' && s[p - 1] === '$') return null; break; }
+    if (c === "'") {
+      const e = s.indexOf("'", p + 1);
+      if (e < 0) return null;
+      word += s.slice(p + 1, e); quoted = true; p = e; continue;
+    }
+    if (c === '"') {
+      let q = p + 1;
+      for (; q < s.length && s[q] !== '"'; q += 1) {
+        if (s[q] === '\\' && /[$`"\\]/.test(s[q + 1] ?? '')) q += 1;
+        else if (s[q] === '\\' && s[q + 1] === '\n') return null;
+        word += s[q];
+      }
+      if (q >= s.length) return null;
+      quoted = true; p = q; continue;
+    }
+    if (c === '\\') {
+      if (p + 1 >= s.length || s[p + 1] === '\n') return null;
+      word += s[p + 1]; quoted = true; p += 1; continue;
+    }
+    if (c === '`' || (c === '$' && (s[p + 1] === "'" || s[p + 1] === '"'))) return null;
+    word += c;
+  }
+  if (p === from) return null;
+  return { word, strip, quoted, end: p, unsure: false };
+}
+
+/** Does this body line end the here-document h? Bash compares the whole line (`<<-` drops leading tabs only); a line that matches only after dropping a CR is a match here but marks h unsure. */
+function terminates(line, h) {
+  const t = h.strip ? line.replace(/^\t+/, '') : line;
+  if (t === h.word) return true;
+  if (t.endsWith('\r') && t.slice(0, -1) === h.word) { h.unsure = true; return true; }
+  return false;
+}
+
+/**
  * Index of the `)` that closes the `$(` at s[i] (s.length when unbalanced). Quote and
  * heredoc aware: a heredoc body is data (apostrophes, quotes and parentheses in it do
  * not count), so a commit message in `"$(cat <<'EOF' ... EOF)"` never leaks out as commands.
@@ -182,8 +234,8 @@ function skipDollarParen(s, i) {
       continue;
     }
     if (c === '<' && s[j + 1] === '<' && s[j + 2] !== '<') {
-      const m = /^<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|\\?([A-Za-z0-9_]+))/.exec(s.slice(j, j + 200));
-      if (m) { pend.push({ word: m[2] ?? m[3] ?? m[4], strip: m[1] === '-' }); j += m[0].length - 1; continue; }
+      const op = heredocOp(s, j);
+      if (op) { pend.push(op); j = op.end - 1; continue; }
     }
     if (c === '\n' && pend.length) {
       let p = j + 1;
@@ -192,9 +244,9 @@ function skipDollarParen(s, i) {
         while (p < s.length) {
           let e = s.indexOf('\n', p);
           if (e < 0) e = s.length;
-          const line = s.slice(p, e).replace(/\r$/, '');
+          const line = s.slice(p, e);
           p = Math.min(s.length, e + 1);
-          if ((h.strip ? line.trim() : line) === h.word) break;
+          if (terminates(line, h)) break;
         }
       }
       j = p - 1;
@@ -247,10 +299,9 @@ export function scanCommand(command) {
     if (c === '<' && n === '<' && s[i + 2] === '<') { i += 2; continue; } // here-string
     if (c === '<' && n === '<') {
       flags.add('heredoc');
-      const m = /^<<(-?)\s*(?:'([^']*)'|"([^"]*)"|\\?([A-Za-z0-9_]+))/.exec(s.slice(i));
-      if (m) { const h = { word: m[2] ?? m[3] ?? m[4], strip: m[1] === '-', at: i, quoted: m[2] !== undefined || m[3] !== undefined || m[0].includes('\\'), from: -1, to: -1 }; pending.push(h); heredocs.push(h); }
-      else heredocs.push({ at: i, word: null, quoted: false, from: -1, to: -1 });
-      i += 1;
+      const op = heredocOp(s, i);
+      if (op) { const h = { ...op, at: i, from: -1, to: -1 }; pending.push(h); heredocs.push(h); i = op.end - 1; }
+      else { heredocs.push({ at: i, word: null, quoted: false, from: -1, to: -1 }); i += 1; }
       continue;
     }
     if (c === '\n') {
@@ -265,9 +316,11 @@ export function scanCommand(command) {
           if (e < 0) e = s.length;
           const line = s.slice(j, e);
           j = e + 1;
-          if ((h.strip ? line.trim() : line.replace(/\r$/, '')) === h.word) break;
+          if (terminates(line, h)) break;
         }
         h.to = Math.min(j, s.length);
+        if (!h.quoted && /\\\n/.test(s.slice(h.from, h.to))) h.unsure = true; // bash joins `\`-newline lines in an unquoted body before comparing
+        if (h.strip && h.word.startsWith('\t')) h.unsure = true;
       }
       i = Math.min(j, s.length) - 1;
       start = i + 1;
@@ -1477,6 +1530,21 @@ function catWriteStep(text) {
   return !/[$`\\{}]/.test(bare) && (file[0] === '"' || !/[*?[]/.test(bare));
 }
 
+// git subcommands that take text on stdin and never run it. Aliases cannot shadow these built-ins, but a leading `-c` (or any global
+// option not listed) can turn the step into something else (`-c alias.x=!sh x`), so those make the step not read.
+const GIT_TEXT_READERS = new Set(['commit', 'tag', 'notes', 'apply', 'am', 'hash-object', 'commit-tree', 'mktag', 'update-ref', 'cat-file']);
+const GIT_PLAIN_GLOBALS = new Set(['--no-pager', '--no-optional-locks', '--no-replace-objects', '--literal-pathspecs', '-P']);
+/** True when the words (git first) are a built-in that only reads its input as text. */
+function gitReadsOnly(w) {
+  let i = 1;
+  while (i < w.length && isFlag(w[i])) {
+    if (w[i] === '-C' && i + 1 < w.length) { i += 2; continue; }
+    if (!GIT_PLAIN_GLOBALS.has(w[i])) return false;
+    i += 1;
+  }
+  return i < w.length && GIT_TEXT_READERS.has(w[i]);
+}
+
 /**
  * True when every heredoc of a scanned line is one the gate reads with certainty: the body belongs to a plain `git` step that ends its
  * line (git reads the text, nothing runs it), or to a `cat` that writes a file (catWriteStep, quoted delimiter), and an unquoted
@@ -1485,12 +1553,13 @@ function catWriteStep(text) {
  */
 function heredocsReadable(command, scanned) {
   for (const h of scanned.heredocs ?? []) {
-    if (!h.word || h.from < 0 || h.to < 0) return false;
+    if (!h.word || h.unsure || h.from < 0 || h.to < 0) return false;
     const seg = scanned.segments.find((x) => x.start <= h.at && h.at < x.end);
     if (!seg || command[seg.end] !== '\n' || h.from !== seg.end + 1) return false;
     if (h.quoted && catWriteStep(seg.text)) continue;
     const w = stripPrefix(wordsOf(seg.text)).words;
     if (!w.length || baseName(w[0]) !== 'git' || /\$\(|`|^\s*\(/.test(seg.text)) return false;
+    if (!gitReadsOnly(w)) return false;
     if (!h.quoted && /\$\(|`/.test(command.slice(h.from, h.to))) return false;
   }
   return true;
