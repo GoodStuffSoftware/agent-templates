@@ -18,10 +18,11 @@
     named: $('named'), namedEmpty: $('named-empty'),
     running: $('running'), runningEmpty: $('running-empty'), runningCount: $('running-count'),
     waiting: $('waiting'), waitingEmpty: $('waiting-empty'), waitingCount: $('waiting-count'),
-    outside: $('outside'), outsideLine: $('outside-line'), outsideError: $('outside-error'), groups: $('groups'), outsideCount: $('outside-count'),
+    ctlLine: $('ctl-line'), outside: $('outside'), outsideLine: $('outside-line'), outsideError: $('outside-error'), groups: $('groups'), outsideCount: $('outside-count'),
   };
 
-  const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false };
+  const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
+    controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null };
 
   // ---------- small helpers ----------
 
@@ -104,6 +105,13 @@
 
   async function api(path) {
     return fetch(path, { headers: { 'x-queue-key': app.key }, cache: 'no-store', credentials: 'omit', redirect: 'error' });
+  }
+
+  async function post(path, body) {
+    return fetch(path, {
+      method: 'POST', headers: { 'x-queue-key': app.key, 'content-type': 'application/json' }, body: JSON.stringify(body),
+      cache: 'no-store', credentials: 'omit', redirect: 'error',
+    });
   }
 
   function setState(s) { if (document.body.dataset.state !== s) document.body.dataset.state = s; }
@@ -245,7 +253,7 @@
       const main = el('span', 'main');
       const name = el('span', 'name');
       name.append(el('span', 'label'), el('span', 'project'));
-      main.append(name, el('span', 'reason'));
+      main.append(name, el('span', 'mark'), el('span', 'reason'), el('span', 'fail'));
       const meta = el('span', 'meta');
       const slots = el('span', 'slots');
       slots.append(el('span', 'slotcount'), document.createTextNode(' '), el('span', 'tag'));
@@ -261,9 +269,22 @@
         facts.append(dt, dd);
       }
       d.append(sum, facts);
-      // Later stages put "Move up", "Pause", "Cancel" and "End" here, beside the row and outside the summary.
+      // Controls. Each action is one button made from the job's `actions` list (see updateControls), so a new action needs no change here.
+      const ctl = el('div', 'ctl');
+      ctl.append(el('div', 'ctl-btns'), el('p', 'ctl-note muted small'), el('p', 'ctl-msg small'));
+      if (kind === 'waiting') d.append(ctl);
+      // The handle for dragging sits beside the row, outside the summary, so it never opens or closes the job.
       const actions = el('div', 'row-actions');
       actions.dataset.slot = 'actions';
+      if (kind === 'waiting') {
+        const h = el('button', 'handle', ':::');
+        h.type = 'button';
+        h.title = 'Drag to change its place in line. The buttons in the opened job do the same.';
+        h.setAttribute('aria-label', 'Drag to change its place in line (or open the job and use the buttons)');
+        h.addEventListener('dragstart', (e) => dragStart(e, li));
+        h.addEventListener('dragend', (e) => dragEnd(e, li));
+        actions.append(h);
+      }
       li.append(d, actions);
       return li;
     };
@@ -325,7 +346,128 @@
       setText(fact(li, 'pid'), job.pid === null || job.pid === undefined ? 'not known' : String(job.pid));
       setText(fact(li, 'when'), since ? fmtClock(since, true) : 'not known');
       setText(fact(li, 'idle'), job.idleMs === null || job.idleMs === undefined ? 'not known' : `${fmtDur(job.idleMs)} ago`);
+      if (kind === 'waiting') updateControls(li, job, now);
     };
+  }
+
+  // ---------- controls ----------
+
+  const MSG_MS = 20000;
+
+  function markText(job, now) {
+    const parts = [];
+    if (job.front) parts.push('moved to the front by you');
+    else if (job.moved) parts.push('moved by you');
+    if (job.pausedBy === 'you') {
+      const left = num(job.pausedUntil) !== null ? Math.max(1, Math.round((job.pausedUntil - now) / 60000)) : null;
+      parts.push(left === null ? 'paused by you' : `paused by you for ${left} more min`);
+    }
+    return parts.join(', ');
+  }
+
+  function updateControls(li, job, now) {
+    li._job = job;
+    const mark = li.querySelector('.mark');
+    const m = markText(job, now);
+    setText(mark, m);
+    setHidden(mark, !m);
+    const on = app.controls.enabled && job.actions && typeof job.actions === 'object';
+    const handle = li.querySelector('.handle');
+    const canDrag = Boolean(on && job.canDrag);
+    setHidden(handle, !canDrag);
+    if (handle.draggable !== canDrag) handle.draggable = canDrag;
+    // Buttons: only the actions that work now; the ones that cannot say why instead (one line, no dead buttons).
+    const acts = on ? Object.entries(job.actions) : [];
+    const sig = JSON.stringify([on, acts]);
+    const btns = li.querySelector('.ctl-btns');
+    if (btns.dataset.sig !== sig) {
+      btns.dataset.sig = sig;
+      const had = document.activeElement && btns.contains(document.activeElement) ? document.activeElement.dataset.act : null;
+      btns.replaceChildren(...acts.filter(([, a]) => a.ok).map(([name, a]) => {
+        const b = el('button', name === 'pause' || name === 'resume' ? 'btn' : 'btn', a.label);
+        b.type = 'button';
+        b.dataset.act = name;
+        b.addEventListener('click', () => doAction(li, li._job, name));
+        return b;
+      }));
+      if (had) { const again = btns.querySelector(`[data-act="${had}"]`); (again || li.querySelector('summary')).focus({ preventScroll: true }); }
+    }
+    const why = on ? [...new Set(acts.filter(([, a]) => !a.ok).map(([, a]) => a.why))] : [app.controls.why || 'View only.'];
+    setText(li.querySelector('.ctl-note'), why.join(' '));
+    const msg = app.msgs.get(job.id);
+    const live = msg && Date.now() - msg.at < MSG_MS ? msg : null;
+    const ctlMsg = li.querySelector('.ctl-msg');
+    setText(ctlMsg, live ? live.text : '');
+    ctlMsg.dataset.ok = live && live.ok ? '1' : '0';
+    setHidden(ctlMsg, !live);
+    const fail = li.querySelector('.fail');
+    setText(fail, live && !live.ok ? live.text : '');
+    setHidden(fail, !(live && !live.ok));
+    const busy = li.dataset.busy === '1';
+    for (const b of btns.children) b.disabled = busy;
+  }
+
+  // The row changes at once; the server's answer then settles it (or puts it back, with the reason).
+  function optimistic(li, name, job) {
+    const ul = li.parentNode;
+    const focus = document.activeElement;
+    if (name === 'move-up' && li.previousElementSibling) ul.insertBefore(li, li.previousElementSibling);
+    else if (name === 'move-down' && li.nextElementSibling) li.nextElementSibling.after(li);
+    else if (name === 'front') ul.insertBefore(li, ul.firstElementChild);
+    else if (name === 'pause') { setText(li.querySelector('.mark'), 'paused by you for 60 more min'); setHidden(li.querySelector('.mark'), false); }
+    else if (name === 'resume') { setText(li.querySelector('.mark'), ''); setHidden(li.querySelector('.mark'), true); }
+    if (focus && focus.isConnected) focus.focus({ preventScroll: true });
+  }
+
+  async function doAction(li, job, name, extra = {}) {
+    if (!job || li.dataset.busy === '1' || app.gone) return;
+    li.dataset.busy = '1';
+    app.msgs.delete(job.id);
+    for (const b of li.querySelectorAll('.ctl-btns button')) b.disabled = true;
+    if (name !== 'place') optimistic(li, name, job);
+    let out;
+    try {
+      const res = await post('/api/action', { action: name, id: job.id, queuedAt: job.queuedAt, label: job.label, ...extra });
+      try { out = await res.json(); } catch (e) { out = null; }
+      if (!out || typeof out !== 'object') out = { ok: false, message: `The queue app gave an unreadable answer (status ${res.status}). Nothing was changed.` };
+    } catch (e) {
+      out = { ok: false, message: 'The queue app did not answer, so nothing was changed.' };
+    }
+    delete li.dataset.busy;
+    app.msgs.set(job.id, { ok: out.ok === true, text: out.message || (out.ok ? 'Done.' : 'It could not be done.'), at: Date.now() });
+    const view = out.view && typeof out.view === 'object' && out.view.ok !== false ? out.view : app.lastGood;
+    if (view) { app.deferred = null; renderQueue(view); }
+  }
+
+  // Dragging by the handle. While a drag is on, new readings wait (app.deferred), so the list does not jump under the pointer.
+  function dragStart(e, li) {
+    if (!li._job || !li._job.canDrag || li.dataset.busy === '1') { e.preventDefault(); return; }
+    app.drag = { li, next: li.nextElementSibling };
+    try { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', li._job.id); e.dataTransfer.setDragImage(li, 12, 12); } catch (x) { /* older browser */ }
+    li.classList.add('dragging');
+  }
+  function dragOver(e) {
+    if (!app.drag) return;
+    e.preventDefault();
+    const li = app.drag.li;
+    const rows = Array.from(ui.waiting.children).filter((r) => r !== li);
+    const after = rows.find((r) => { const b = r.getBoundingClientRect(); return e.clientY < b.top + b.height / 2; });
+    const want = after || null;
+    if (li.nextElementSibling !== want) ui.waiting.insertBefore(li, want);
+  }
+  function dragEnd(e, li) {
+    const d = app.drag;
+    app.drag = null;
+    li.classList.remove('dragging');
+    if (!d) return;
+    const dropped = e.dataTransfer && e.dataTransfer.dropEffect !== 'none';
+    const next = li.nextElementSibling;
+    if (!dropped || next === d.next) {
+      if (next !== d.next) ui.waiting.insertBefore(li, d.next);
+      if (app.deferred) { const v = app.deferred; app.deferred = null; renderQueue(v); }
+      return;
+    }
+    doAction(li, li._job, 'place', { before: next ? next.dataset.key : null });
   }
 
   function stateWords(s) {
@@ -430,7 +572,11 @@
   }
 
   function renderQueue(view) {
+    if (app.drag) { app.deferred = view; return; }
     const at = num(view.at);
+    app.controls = view.controls && typeof view.controls === 'object' ? view.controls : { enabled: false, why: '' };
+    setText(ui.ctlLine, app.controls.enabled ? 'Controls are on. Open a waiting job to move or pause it, or drag it by its handle.' : (app.controls.why || 'View only.'));
+    ui.ctlLine.dataset.mode = app.controls.enabled ? 'on' : 'view';
     if (view.ok === false) {
       setState('failed');
       const lines = [view.error || 'The queue could not be read.'];
@@ -583,6 +729,8 @@
     const short = num(c.short);
     const parts = [];
     if (busy !== null && total !== null) parts.push(`${round1(busy)} of ${total} cores are busy in total.`);
+    const queued = num(c.queue);
+    if (queued !== null && queued >= 0.05) parts.push(`${fmtCores(queued)} of that belong to the running queue jobs above.`);
     parts.push(short !== null && short >= 0.1
       ? `${fmtCores(short)} ${short === 1 ? 'is' : 'are'} used by processes too short-lived to list below.`
       : 'Nothing noticeable is used by processes too short-lived to list.');
@@ -613,6 +761,8 @@
     document.addEventListener('visibilitychange', () => {
       if (visible()) { pollQueue(); pollOutside(); } else { clearTimeout(app.queueTimer); clearTimeout(app.outsideTimer); }
     });
+    ui.waiting.addEventListener('dragover', dragOver);
+    ui.waiting.addEventListener('drop', (e) => { if (app.drag) e.preventDefault(); });
     holdHere();
     pollQueue();
     if (ui.outside.open) pollOutside();
