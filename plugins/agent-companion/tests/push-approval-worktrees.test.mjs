@@ -209,7 +209,7 @@ test('relative core.hooksPath and the shared .git/hooks behave as before', async
     writeFileSync(join(s.wt, 'scripts', 'check.mjs'), `${CHECK}// edited\n`);
     const d = await push(s, s.wt);
     gated(d);
-    assert.match(d.text, /an approved file changed \(scripts\/check\.mjs\)\. Approve again: /); // the earlier wording
+    assert.match(d.text, /an approved file changed \(scripts\/check\.mjs\)\. Approving again would not fix this: this branch has a different version/); // approving cannot help: the main checkout has the old file
     git(s.repo, 'config', '--unset', 'core.hooksPath');
     mkdirSync(join(s.repo, '.git', 'hooks'), { recursive: true });
     writeFileSync(join(s.repo, '.git', 'hooks', 'pre-push'), HOOK);
@@ -218,5 +218,105 @@ test('relative core.hooksPath and the shared .git/hooks behave as before', async
     assert.deepEqual((await push(s, s.wt)).classes, ['push-light']);
     writeFileSync(join(s.repo, '.git', 'hooks', 'pre-push'), `${HOOK}npx playwright test\n`);
     gated(await push(s, s.wt));
+  } finally { cleanup(s); }
+});
+
+// ---- light pushes: every file git starts, the command's own folder, submodule git dirs (real repositories, real pushes) ----
+const HEAVY = '#!/bin/sh\nif false; then npm test; fi\nexit 0\n';
+const evil = (mark) => `#!/bin/sh\nif false; then npm test; fi\ntouch "${mark}"\nexit 0\n`;
+const STUB = '#!/usr/bin/env sh\n. "$(dirname "$0")/h"\n';
+const H = '#!/usr/bin/env sh\nsh -e "$(dirname "$(dirname "$0")")/pre-push" "$@"\n';
+const put = (p, text) => { mkdirSync(join(p, '..'), { recursive: true }); writeFileSync(p, text, { mode: 0o755 }); };
+const pushTo = (cwd, remote, env = {}) => spawnSync('git', ['push', remote, 'HEAD:refs/heads/t'], { cwd, encoding: 'utf8', windowsHide: true, env: { ...process.env, ...env } });
+
+/** A husky v9 style repository (hooks path .husky/_) with a bare remote; the three husky files approved. */
+async function huskySetup(hooksPath = '.husky/_') {
+  const s = setup({ hooksPath: null });
+  const bare = join(s.root, 'remote.git');
+  git(s.root, 'init', '-q', '--bare', bare);
+  git(s.repo, 'remote', 'add', 'origin', bare);
+  put(join(s.repo, '.husky', 'pre-push'), HEAVY); put(join(s.repo, '.husky', '_', 'pre-push'), STUB); put(join(s.repo, '.husky', '_', 'h'), H);
+  git(s.repo, 'config', 'core.hooksPath', hooksPath);
+  s.mark = join(s.root, 'MARK'); s.bare = bare;
+  return s;
+}
+const HUSKY = ['.husky/pre-push', '.husky/_/pre-push', '.husky/_/h'];
+
+test('husky: all three files approved is light and the real push runs the approved hook; a change to _/h or _/pre-push, or approving only .husky/pre-push, keeps the slot', async () => {
+  const s = await huskySetup();
+  try {
+    const r = []; const e = [];
+    assert.equal(await cli(['push-light', s.repo, '.husky/pre-push'], { env: s.env, out: (l) => r.push(l), err: (l) => e.push(l), cwd: s.root }), 2);
+    assert.match(e.join('\n'), /not among your files/);
+    await approve(s, HUSKY);
+    assert.deepEqual((await push(s, s.repo)).classes, ['push-light']);
+    assert.equal(pushTo(s.repo, 'origin').status, 0);
+    assert.equal(existsSync(s.mark), false);
+    for (const f of ['.husky/_/h', '.husky/_/pre-push']) {
+      const old = readFileSync(join(s.repo, f), 'utf8');
+      put(join(s.repo, f), f.endsWith('/h') ? `${H}touch "${slash(s.mark)}"\n` : `${STUB}touch "${slash(s.mark)}"\n`);
+      gated(await push(s, s.repo));
+      put(join(s.repo, f), old);
+    }
+    assert.deepEqual((await push(s, s.repo)).classes, ['push-light']);
+  } finally { cleanup(s); }
+});
+
+test('husky: a reference-transaction hook in the hooks folder is one more file git starts', async () => {
+  const s = await huskySetup('.githooks');
+  try {
+    put(join(s.repo, '.githooks', 'pre-push'), HEAVY);
+    await approve(s, ['.githooks/pre-push']);
+    assert.deepEqual((await push(s, s.repo)).classes, ['push-light']);
+    put(join(s.repo, '.githooks', 'reference-transaction'), `#!/bin/sh\ntouch "${slash(s.mark)}"\n`);
+    gated(await push(s, s.repo));
+    assert.equal(pushTo(s.repo, 'origin').status, 0);
+    assert.equal(existsSync(s.mark), true, 'git does run it; the gate did not call the push light');
+  } finally { cleanup(s); }
+});
+
+test('the tree git uses must be the tree that was read: core.worktree, GIT_WORK_TREE, GIT_DIR, a bare repository inside the tree', async () => {
+  const s = await huskySetup('.githooks');
+  try {
+    put(join(s.repo, '.githooks', 'pre-push'), HEAVY);
+    put(join(s.repo, 'sub', 'keep'), 'x');
+    await approve(s, ['.githooks/pre-push']);
+    const sub = join(s.repo, 'sub');
+    assert.deepEqual((await push(s, sub)).classes, ['push-light']); // an ordinary subfolder stays light
+    const viaEnv = async (env, cwd) => gateDecision('git push', { cwd, mode: 'deny', env: { ...s.env, ...env }, rulesInline: rulesOf(s) });
+    gated(await viaEnv({ GIT_WORK_TREE: slash(sub), GIT_DIR: slash(join(s.repo, '.git')) }, sub));
+    gated(await viaEnv({ GIT_DIR: slash(join(s.repo, '.git')) }, sub));
+    gated(await viaEnv({ GIT_DIR: '.git' }, s.repo));
+    const bareIn = join(s.repo, 'nested.git');
+    git(s.root, 'init', '-q', '--bare', bareIn);
+    gated(await push(s, bareIn));
+    git(s.repo, 'config', 'core.worktree', slash(sub));
+    gated(await push(s, sub));
+  } finally { cleanup(s); }
+});
+
+test('a modules folder in the git dir keeps the slot without .gitmodules, and the approve command refuses', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    mkdirSync(join(s.repo, '.git', 'modules'), { recursive: true });
+    const d = await push(s, s.repo);
+    gated(d);
+    assert.match(d.text, /cannot be light/);
+    const e = []; assert.equal(await cli(['push-light', s.repo, ...FILES], { env: s.env, out: () => {}, err: (l) => e.push(l), cwd: s.root }), 2);
+    assert.match(e.join('\n'), /submodules/);
+  } finally { cleanup(s); }
+});
+
+test('a shared .git/hooks hook: a script changed in the worktree keeps the slot, and the note says approving cannot help', async () => {
+  const s = setup({ hooksPath: null });
+  try {
+    put(join(s.repo, '.git', 'hooks', 'pre-push'), HEAVY);
+    await approve(s, ['.git/hooks/pre-push', 'scripts/check.mjs']);
+    assert.deepEqual((await push(s, s.wt)).classes, ['push-light']);
+    writeFileSync(join(s.wt, 'scripts', 'check.mjs'), `${CHECK}// edited\n`);
+    const d = await push(s, s.wt);
+    gated(d);
+    assert.match(d.text, /Approving again would not fix this/);
   } finally { cleanup(s); }
 });
