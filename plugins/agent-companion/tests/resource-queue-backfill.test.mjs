@@ -794,6 +794,8 @@ async function slotJam(w, { slotBox = 8, otherBox = 0, headBox = 8, headRam = 0,
   await settle(10);
   assert.equal(head.lease, null, 'the head waits for the slot');
   if (age) { w.t += 11 * MIN; await settle(10); }
+  // The head has used its passes: the blocked pass (a box-short head, F4) is spent, so only the new rule can let a request through.
+  for (const tk of w.tickets().filter((q) => q.pid === 9003)) writeFileSync(join(w.dir, `ticket-${tk.id}.passed`), String(BACKFILL_MAX_PASSES));
   return { lane, other, head };
 }
 async function slotEnd(w, { lane, other, head }, ...reqs) {
@@ -817,7 +819,7 @@ for (const age of [true, false]) {
         assert.equal(rowOf(w, `small-${b}`).backfilled, true);
         s.lease.release();
       }
-      assert.equal(headCount(w), 0, 'no pass counted on the head');
+      assert.equal(headCount(w), BACKFILL_MAX_PASSES, 'no pass counted on the head');
       await slotEnd(w, j);
     } finally { w.done(); }
   });
@@ -826,20 +828,28 @@ for (const age of [true, false]) {
     const w = world();
     try {
       const j = await slotJam(w, { slotBox: 7, otherBox: 6, age });
-      const s3 = want(w, { box: 3, label: 'small-3', pid: 9201 });
-      await settle(20);
-      assert.equal(s3.lease, null, '3 + 7 + 3 free... spare is 2, so box:3 would delay the head');
-      const s1 = want(w, { box: 1, label: 'small-1', pid: 9202 });
-      await settle(20);
-      assert.ok(s1.lease && !s1.lease.off, 'box:1 fits the spare of 2');
-      assert.equal(rowOf(w, 'small-1').backfillKind, 'lane-extra');
       const s2 = want(w, { box: 2, label: 'small-2', pid: 9203 });
       await settle(20);
-      assert.equal(s2.lease, null, 'only 1 spare is left once box:1 holds its unit');
-      await slotEnd(w, j, s1, s3, s2);
+      assert.ok(s2.lease && !s2.lease.off, 'box:2 fits the spare of 2 (3 free + 7 returned - 8)');
+      assert.equal(rowOf(w, 'small-2').backfillKind, 'lane-extra');
+      const s1 = want(w, { box: 1, label: 'small-1', pid: 9202 });
+      await settle(20);
+      assert.equal(s1.lease, null, 'the spare is spent once box:2 holds its units');
+      await slotEnd(w, j, s2, s1);
     } finally { w.done(); }
   });
 }
+
+test('lane extra B: box:3 fits now (3 free) but not in the spare of 2, so it waits', async () => {
+  const w = world();
+  try {
+    const j = await slotJam(w, { slotBox: 7, otherBox: 6 });
+    const s3 = want(w, { box: 3, label: 'small-3', pid: 9211 });
+    await settle(20);
+    assert.equal(s3.lease, null);
+    await slotEnd(w, j, s3);
+  } finally { w.done(); }
+});
 
 test('lane extra: a request that fits now but not in the spare waits (slot holder 4, other job 6, head 8)', async () => {
   const w = world();
@@ -878,6 +888,7 @@ test('lane extra: a pool of capacity 2 with holders of 8 and 2 credits only the 
     await settle(10);
     assert.equal(head.lease, null);
     w.t += 11 * MIN; await settle(10);
+    for (const tk of w.tickets()) writeFileSync(join(w.dir, `ticket-${tk.id}.passed`), String(BACKFILL_MAX_PASSES));
     const s = want(w, { box: 1, label: 'small-1', pid: 9504 }); // 6 free + 2 - 8 = 0 spare
     await settle(20);
     assert.equal(s.lease, null, 'the head may be freed by the 2 alone');
@@ -894,6 +905,7 @@ test('lane extra: a pool of capacity 2 with holders of 3 and 4 and a 3 job: spar
     const head = want(w, { box: 8, resources: { pool: 1 }, label: 'head-pool', pid: 9514 });
     await settle(10);
     assert.equal(head.lease, null);
+    for (const tk of w.tickets()) writeFileSync(join(w.dir, `ticket-${tk.id}.passed`), String(BACKFILL_MAX_PASSES));
     const s2 = want(w, { box: 2, label: 'small-2', pid: 9515 });
     await settle(20);
     assert.equal(s2.lease, null, '6 free + 3 - 8 = 1');
