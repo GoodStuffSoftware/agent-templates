@@ -654,7 +654,11 @@ function cmdStatus({ flags }) {
       return { repo: v.repo_key, branch: v.branch || 'detached', kind: v.kind, files: Number(v.files), freshness: fresh, synced: ago(v.synced_at), swept: ago(v.swept_at), path: v.path };
     });
     if (flags.json) { out(JSON.stringify(lines)); return 0; }
-    out(`code index: ${lines.length} view(s), last index ${ago(Number(getMeta(db, 'last_index_at')))}`);
+    // "Brought up to date" is the newest of: a full pass (meta last_index_at), a smaller update or catch-up (view.synced_at) and a sweep that
+    // compared the disk with the index (view.swept_at). The full pass alone looks stale while smaller updates keep the index current.
+    const fullPass = Number(getMeta(db, 'last_index_at')) || 0;
+    const upToDate = Math.max(fullPass, ...rows.map((v) => Number(v.synced_at) || 0), ...rows.map((v) => Number(v.swept_at) || 0));
+    out(`code index: ${lines.length} view(s), ${upToDate ? `brought up to date ${ago(upToDate)}` : 'not brought up to date yet'}, last full pass ${ago(fullPass)}`);
     try { out(symbolsState(db).text); } catch { /* a status line must not fail the command */ }
     for (const l of lines) out(`${l.repo}@${l.branch} ${l.kind} ${l.files} files ${l.freshness} synced ${l.synced} swept ${l.swept}`);
   } finally { closeDb(db); }
