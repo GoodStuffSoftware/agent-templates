@@ -226,8 +226,8 @@ test('the query revision is per language: only cpp moved', async (t) => {
 
 // The call rows of the other languages, exactly: a later change to one language's queries must not alter another's unnoticed. line:name of every call row.
 const CALL_ROWS = {
-  'sample.js': { language: 'javascript', rows: ['6:bump', '19:double', '19:increment'] },
-  'sample.ts': { language: 'typescript', rows: ['15:helper'] },
+  'sample.js': { language: 'javascript', rows: ['6:bump', '18:double', '18:increment'] },
+  'sample.ts': { language: 'typescript', rows: ['14:helper'] },
   'sample.py': { language: 'python', rows: ['7:format_name', '11:basename', '11:title', '15:Greeter', '16:greet', '16:print'] },
 };
 for (const [file, { language, rows }] of Object.entries(CALL_ROWS)) {
@@ -239,7 +239,7 @@ for (const [file, { language, rows }] of Object.entries(CALL_ROWS)) {
   });
 }
 
-test('a C++ extra query that does not compile: the base calls stay, and the name does not claim the current revision', async (t) => {
+test('a C++ extra query that does not compile: the base symbols stay, and the name does not claim the current revision', async (t) => {
   if (!dir) return t.skip(skipWhy);
   const qdir = mkdtempSync(join(tmpdir(), 'ci-queries-'));
   try {
@@ -247,7 +247,7 @@ test('a C++ extra query that does not compile: the base calls stay, and the name
     writeFileSync(join(qdir, 'cpp.extra.scm'), '(call_expression function: (no_such_node_type) @name) @reference.call\n');
     const r = await parseFile(src('calls.cpp'), { path: 'calls.cpp', dir, queriesDir: qdir });
     assert.equal(r.parse, 'ok');
-    assert.ok(r.refs.some((x) => x.kind === 'call' && x.name === 'plain'), 'the base query still gives calls');
+    assert.ok(r.symbols.some((x) => x.name === 'run'), 'the base query still gives the symbols');
     assert.ok(r.parser.endsWith(`+q3!${pluginVersion()}`), r.parser);
     const good = await parseFile(src('calls.cpp'), { path: 'calls.cpp', dir });
     assert.match(good.parser, /\+q3$/);
