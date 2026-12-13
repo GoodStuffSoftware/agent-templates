@@ -41,7 +41,10 @@ export function minutesText(ms) {
 export function cleanLabel(x) {
   let t = str(x);
   if (!t) return '';
-  t = t.replace(/\\[nrt]/g, ' ').replace(/\\(["'])/g, '$1').replace(/[\r\n\t\v\f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
+  t = t.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/[\u0000-\u0008\u000e-\u001f\u007f]/g, '');
+  // \n, \r, \t written out as text are line breaks only when the label holds no Windows path (C:\repo\new\run.mjs).
+  if (!/(?:^|[^A-Za-z0-9])[A-Za-z]:\\|\\\\[^\s\\]|\\[^\s\\]+\\/.test(t)) t = t.replace(/\\[nrt]/g, ' ');
+  t = t.replace(/\\(["'])/g, '$1').replace(/[\r\n\t\v\f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
   for (let i = 0; i < 3; i += 1) { // quotes that wrap the whole label, also doubled
     const m = /^(["'`])(.*)\1$/.exec(t);
     if (!m) break;
@@ -176,7 +179,7 @@ function reasonsFor(q, status, byName, at) {
     if (r === 'stop' || r === 'operator-stop') {
       const until = num(obj(status.stop).until);
       const said = /until (\d{1,2}:\d{2}\s?[AP]M)/i.exec(text);
-      const when = until !== null ? new Date(until).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }) : said ? said[1] : null;
+      const when = until !== null && Number.isFinite(new Date(until).getTime()) ? new Date(until).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }) : said ? said[1] : null;
       out.push(when ? `New jobs are stopped until ${when}.` : 'New jobs are stopped.');
       continue;
     }
@@ -209,7 +212,11 @@ function reasonsFor(q, status, byName, at) {
       const res = obj(byName.get(r));
       const held = holdersText(holderOf(byName, r));
       const cap = num(res.capacity);
-      const lead = cap === 1 || cap === null ? `Waiting for the ${r} slot` : `Waiting for an ${r} slot (all ${cap} are in use)`;
+      const want = num(wants[r]);
+      const inUse = num(res.held) ?? holderOf(byName, r).length;
+      const slots = want !== null && want > 1 ? `${want} ${r} slots` : `${/^[aeiou]/i.test(r) ? 'an' : 'a'} ${r} slot`;
+      const lead = cap === 1 || cap === null ? `Waiting for the ${r} slot`
+        : `Waiting for ${slots} (${inUse >= cap ? `all ${cap}` : `${inUse} of ${cap}`} are in use)`;
       out.push(held ? `${lead}, held by ${held}.` : `${lead}.`);
     }
   }
