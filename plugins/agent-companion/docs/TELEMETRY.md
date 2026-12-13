@@ -618,7 +618,7 @@ Since 0.36.20 a `query`, `outline` or `fallback-exec` row from the CLI says whic
 | `from` | `own` (the folder's own view), `main-copy` (the answer said it came from the main checkout's copy), `none` (nothing answered) |
 | `kick` | what asking for the folder's own view came to: `started`, or the reason nothing started (for example `pending`: a job is already running, `paused`: asked within the last 3 minutes, `has-view`, `not-indexed`, `excluded`, `throwaway`, `off`); `null` when it was not asked |
 | `wait_ms` | how long the command waited for a new view, 0 when it did not wait |
-| `wait_why` | present only when it waited: `view` (the view came), `limit` (the wait ran out), `job-ended` (the job ended without a view), `no-view-expected:<state>`, `error` |
+| `wait_why` | present only when it waited: `view` (the view came), `limit` (the wait ran out), `job-ended` (the job ended without a view: it failed, was killed, or stopped on a busy lock or its time limit), `no-view-expected:<state>`, `error` |
 
 A field that does not apply to a row is left out (a rewritten grep has no wait, for example).
 
