@@ -751,3 +751,53 @@ test('maskCommand: the key in the address fragment never shows, however the brow
   assert.equal(maskCommand('curl https://example.com/docs#intro'), 'curl https://example.com/docs#***');
   assert.equal(maskCommand('echo # a comment'), 'echo # a comment');
 });
+
+// ---------------------------------------------------------------- passwords in common command forms
+
+test('maskCommand: passwords of common tools and forms are masked, ordinary short flags stay readable', () => {
+  const pw = ['zor', 'pq', '81x'].join('');
+  const cases = [
+    [`curl -u bob:${pw} https://example.com/api`, 'bob:'],
+    [`curl --user bob:${pw} https://example.com/api`, 'bob:'],
+    [`curl --proxy-user bob:${pw} https://example.com`, 'bob:'],
+    [`redis-cli -h cache.example -a ${pw} ping`, '-h cache.example'],
+    [`redis-cli.exe -a ${pw}`, null],
+    [`docker login -u bob -p ${pw} registry.example`, '-u bob'],
+    [`sqlcmd -S srv -U sa -P ${pw} -Q "select 1"`, '-U sa'],
+    [`sqlcmd -S srv -U sa -P${pw}`, '-U sa'],
+    [`mysql -u root -p${pw} db`, '-u root'],
+    [`psexec \\\\host -u bob -p ${pw} cmd`, '-u bob'],
+    [`PGPASSWORD=${pw} psql -h db -U bob`, 'psql -h db'],
+    [`tool postgres://bob:${pw}@db.example/x`, 'db.example'],
+    [`scp bob:${pw}@host.example:/x .`, 'host.example'],
+    [`tool --password ${pw} --port 80`, '--port 80'],
+    [`tool --password=${pw}`, null],
+    [`tool --token ${pw}`, null],
+    [`tool --api-key ${pw}`, null],
+    [`curl -H "Authorization: Basic ${pw}" https://example.com`, 'https://example.com'],
+    [`curl -H 'Authorization: Token ${pw}' https://example.com`, 'https://example.com'],
+    [`openssl rsa -passin pass:${pw} -in k.pem`, '-in k.pem'],
+    [`net use Z: \\\\srv\\share ${pw} /user:bob`, '/user:bob'],
+    [`python -c "x={'password': '${pw}', 'name': 'keep'}"`, "'name': 'keep'"],
+    [`curl -X POST https://hooks.slack.com/services/T0000/B0000/${pw}`, 'hooks.slack.com'],
+  ];
+  for (const [input, kept] of cases) {
+    const out = maskCommand(input);
+    assert.ok(!out.includes(pw), `${input} -> ${out}`);
+    assert.match(out, /\*\*\*/, input);
+    if (kept) assert.ok(out.includes(kept), `${input} -> ${out}`);
+  }
+  const plain = [
+    'node server.js -p 8080',
+    'docker run -p 8080:80 -u root nginx',
+    'ls -a',
+    'redis-server --port 6379',
+    'ssh -p 2222 -a host',
+    'sqlcmd -S srv -E -Q "select 1"',
+    'curl -s -o out.txt https://example.com/a?b=1',
+    'psql -U bob -h db -p 5432',
+    'net use Z: \\\\srv\\share /persistent:yes',
+    'python -c "x={\'name\': \'keep\'}"',
+  ];
+  for (const c of plain) assert.equal(maskCommand(c), c);
+});

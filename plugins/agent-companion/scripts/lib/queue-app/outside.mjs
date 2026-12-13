@@ -65,6 +65,40 @@ const TOKEN_SHAPES = [
 ];
 const LONG_BLOB = /(?<![\w/\\.+=-])[A-Za-z0-9_-]{32,}={0,2}(?![\w/\\.+=-])/g; // a long unbroken run with a digit and a letter
 
+// Short flags that carry a password for one named program only (-p is a port for most others). Checked per command of a chain.
+// [program, other word the command must hold, flag pattern]
+const TOOL_PASSWORD_FLAGS = [
+  [/^(?:redis|valkey|keydb)-cli(?:\.exe)?$/i, null, /(\s)(-a)(\s+)(VALUE)/g],
+  [/^(?:docker|podman|nerdctl)(?:\.exe)?$/i, /^login$/i, /(\s)(-p|--password)(\s+)(VALUE)/g],
+  [/^sqlcmd(?:\.exe)?$/i, null, /(\s)(-P)(\s*)(VALUE)/g],
+  [/^(?:psexec|psexec64)(?:\.exe)?$/i, null, /(\s)(-p)(\s+)(VALUE)/g],
+  [/^(?:mongo|mongosh)(?:\.exe)?$/i, null, /(\s)(-p)(\s+)(VALUE)/g],
+  [/^(?:curl|wget)(?:\.exe)?$/i, null, /(\s)(-u|--user|--proxy-user|-U)(\s+|=)(VALUE)/g, true],
+];
+
+function maskToolFlags(s) {
+  return s.split(/([|;&]+)/).map((seg) => {
+    const words = seg.trim().split(/\s+/);
+    const prog = baseName(words.find((w) => !/^[A-Za-z_][\w]*=/.test(w)) ?? '').replace(/^["']|["']$/g, '');
+    let out = seg;
+    for (const [name, needs, flag, userPass] of TOOL_PASSWORD_FLAGS) {
+      if (!name.test(prog) || (needs && !words.some((w) => needs.test(w)))) continue;
+      const re = new RegExp(flag.source.replace('VALUE', VALUE), 'g');
+      out = out.replace(re, (m, pre, fl, sep, val) => {
+        if (val.startsWith('-')) return m;
+        if (userPass) {
+          const q = /^["']/.test(val) ? val[0] : '';
+          const inner = q ? val.slice(1).replace(/["']$/, '') : val;
+          const i = inner.indexOf(':');
+          return i < 0 ? m : `${pre}${fl}${sep}${q}${inner.slice(0, i)}:***${q}`;
+        }
+        return `${pre}${fl}${sep}***`;
+      });
+    }
+    return out;
+  }).join('');
+}
+
 /** Mask values that look like secrets in a command line, then cut it to `max` characters. Never throws. */
 export function maskCommand(cmd, max = MAX_CMD_CHARS) {
   let s = String(cmd ?? '');
@@ -78,8 +112,17 @@ export function maskCommand(cmd, max = MAX_CMD_CHARS) {
     // header lines: Authorization: Bearer xyz, Cookie: ..., X-Api-Key: ...
     s = s.replace(new RegExp(`(\\b(?:proxy-)?authorization\\s*[:=]\\s*|\\b(?:x-api-key|x-auth-token|x-access-token|set-cookie|cookie)\\s*[:=]\\s*)(?:(?:Bearer|Basic|Token)\\s+)?(?:${VALUE})`, 'gi'), '$1***');
     s = s.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/g, '$1 ***');
-    // JSON fields: "apiKey":"abc" (also the escaped form \"apiKey\":\"abc\")
-    s = s.replace(/(\\?"([\w.-]+)\\?"\s*:\s*\\?")([^"\\]*)/g, (m, head, name) => (secretName(name) ? `${head}***` : m));
+    // JSON fields and Python dictionaries: "apiKey":"abc", 'password': 'abc' (also the escaped form \"apiKey\":\"abc\")
+    s = s.replace(/(\\?["']([\w.-]+)\\?["']\s*:\s*\\?["'])([^"'\\]*)/g, (m, head, name) => (secretName(name) ? `${head}***` : m));
+    // user:password@host without a scheme (scp, rsync)
+    s = s.replace(/(?<![\w:/.-])([A-Za-z][\w.-]+):[^\s:@/"']+@(?=[\w.-])/g, '$1:***@');
+    // chat webhooks carry their secret in the path
+    s = s.replace(/(hooks\.slack\.com\/services\/)[^\s"']+/gi, '$1***');
+    s = s.replace(/(discord(?:app)?\.com\/api\/webhooks\/)[^\s"']+/gi, '$1***');
+    // openssl -passin pass:secret, net use \\\\share secret
+    s = s.replace(/(\s-pass(?:in|out)\s+(?:pass|env|file):)[^\s"']+/gi, '$1***');
+    s = s.replace(/(\bnet(?:\.exe)?\s+use\s+(?:[A-Za-z]:\s+|\*\s+)?\\\\\S+\s+)(?![/*])[^\s"']+/gi, '$1***');
+    s = maskToolFlags(s);
     // mysql -pSecret, sshpass -p secret
     s = s.replace(/\b(mysql|mysqladmin|mysqldump)(\.exe)?\b([^|;&]*?\s)-p(?!\s)\S+/gi, '$1$2$3-p***');
     s = s.replace(/\b(sshpass(?:\.exe)?\s+(?:[^|;&]*?\s)?-p\s+)\S+/gi, '$1***');
