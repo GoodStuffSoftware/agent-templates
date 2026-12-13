@@ -39,6 +39,9 @@ const isFront = (t) => t.front === true;
 const isMoved = (t) => isFront(t) || num(t.sortAt) > 0;
 const isPaused = (t) => t.paused === true;
 const hasCtl = (t) => num(t.ctl) >= CTL_VERSION;
+// A full test run: its ticket says kind 'full'. It obeys neither Pause nor Cancel (the queue refuses with code 'full-run').
+const isFull = (t) => t.kind === 'full';
+export const FULL_RUN_SENTENCE = "A full test run can't be paused or cancelled here.";
 
 /** A sort key strictly between lo and hi; either may be null (nothing on that side). null when there is no room. */
 export function placeBetween(lo, hi) {
@@ -124,8 +127,8 @@ export const ACTIONS = {
     done: 'Back in its normal place in line.',
   },
   pause: {
-    label: 'Pause', needsCtl: false, shows: (e) => !isPaused(e),
-    why: () => '',
+    label: 'Pause', needsCtl: false, shows: (e) => !isPaused(e) && !isFull(e),
+    why: (e) => (isFull(e) ? FULL_RUN_SENTENCE : ''),
     plan(e, q, now, body) {
       const min = pauseMinutes(body?.minutes);
       return { call: (dir, id) => setTicketPause(dir, id, { until: now + min * 60_000 }), detail: { minutes: min }, min };
@@ -141,8 +144,8 @@ export const ACTIONS = {
   // Cancel: the job's wrapper ends it at its next poll, its command never runs, and its session is told. The queue refuses when the
   // job has started in the meantime (code 'started'); then nothing is cancelled.
   cancel: {
-    label: 'Cancel', needsCtl: true, shows: () => true,
-    why: (e) => (!hasCtl(e) ? OLD_RUNNER : e.kind && e.kind !== 'run' ? 'This kind of job cannot be cancelled here.' : ''),
+    label: 'Cancel', needsCtl: true, shows: (e) => !isFull(e),
+    why: (e) => (isFull(e) ? FULL_RUN_SENTENCE : !hasCtl(e) ? OLD_RUNNER : e.kind && e.kind !== 'run' ? 'This kind of job cannot be cancelled here.' : ''),
     plan: () => ({ call: (dir, id) => setTicketCancel(dir, id), detail: {} }),
     done: 'Cancelling. Its command will not run, and the session that started it is told it was cancelled.',
   },
@@ -201,6 +204,7 @@ function refusalWords(res, label) {
   switch (res.code) {
     case 'busy': return { code: 'busy', message: 'The queue is busy. Try again.' };
     case 'started': return { code: 'started', message: 'It has started already, so it was not cancelled.' };
+    case 'full-run': return { code: 'not-possible', message: FULL_RUN_SENTENCE };
     case 'no-ctl': return { code: 'not-possible', message: OLD_RUNNER };
     case 'old-neighbour': {
       const who = own(res.label) || own(res.neighbour) || own(res.behind) || label || 'that job';

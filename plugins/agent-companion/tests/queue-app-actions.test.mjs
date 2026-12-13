@@ -593,3 +593,27 @@ test('POST /api/action for a running job: the right key, host and origin pass; w
   assert.equal(v.f.has('cancel'), false);
   await v.close();
 });
+
+test('a waiting full test run gets no Pause and no Cancel button, and a request for either is refused in one sentence', async () => {
+  const q = [mk(0), mk(1, { kind: 'full', ctl: 0 }), mk(2)];
+  const on = decorateView({ waiting: [{ id: ids[1] }] }, { queue: q }, { enabled: true });
+  assert.equal(on.waiting[0].actions.pause, undefined);
+  assert.equal(on.waiting[0].actions.cancel, undefined);
+  const f = fixture({ 1: { kind: 'full', ctl: 0 } });
+  for (const act of ['pause', 'cancel']) {
+    const r = await f.a.run(body(1, act));
+    assert.equal(r.ok, false, act);
+    assert.equal(r.message, "A full test run can't be paused or cancelled here.");
+    assert.equal(f.rows.length, 0, 'nothing logged');
+  }
+  assert.equal(f.side(ids[1], 'paused'), null);
+});
+
+test('the queue refusal code full-run is turned into the same sentence', async () => {
+  const f = fixture();
+  const a = createActions({ dir: f.dir, readStatus: () => ({ ok: true, queue: f.tickets, resources: [] }), now: () => T0, log: () => true,
+    ops: { pause: () => ({ ok: false, code: 'full-run', error: 'raw' }) } });
+  const r = await a.run(body(0, 'pause'));
+  assert.equal(r.code, 'not-possible');
+  assert.equal(r.message, "A full test run can't be paused or cancelled here.");
+});
