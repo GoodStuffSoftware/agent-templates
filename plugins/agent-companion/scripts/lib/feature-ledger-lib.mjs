@@ -489,14 +489,37 @@ export function holdoutDifference(sessions, { seed = 11, reps = 400 } = {}) {
 // cost as % of total usage (netted from an outcome saving; the usage difference is already net of it).
 export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, minTreated = HOLDOUT_MIN, reviews = new Map(), costOf = () => 0 }) {
   const byFeature = new Map(); // feature -> Map(pair -> { base, mode, first, treated: Set, control: Set })
+  const controls = new Map(); // feature -> Map(base -> { pair, first, ids: Set }): a control session ran the feature unchanged, whatever contrast the others were in
   const seen = new Set();
   for (const r of rows || []) {
     if (r.v !== 2 || !r.feature || !r.session_id || (r.arm !== 'holdout' && r.arm !== 'control')) continue;
     const k = `${r.feature}\u0000${r.session_id}`; if (seen.has(k)) continue; seen.add(k);
+    if (r.arm === 'control') {
+      const cm = controls.get(r.feature) || new Map(); controls.set(r.feature, cm);
+      const bk = String(r.base ?? '?');
+      const c = cm.get(bk) || { pair: `${r.base ?? '?'}->${r.mode ?? '?'}`, base: r.base ?? null, mode: r.mode ?? null, first: Infinity, ids: new Set() }; cm.set(bk, c);
+      c.first = Math.min(c.first, r._t); c.ids.add(r.session_id);
+      continue;
+    }
     const pair = `${r.base ?? '?'}->${r.mode ?? '?'}`;
     const pairs = byFeature.get(r.feature) || new Map(); byFeature.set(r.feature, pairs);
     const g = pairs.get(pair) || { pair, base: r.base ?? null, mode: r.mode ?? null, first: Infinity, treated: new Set(), control: new Set() }; pairs.set(pair, g);
-    g.first = Math.min(g.first, r._t); (r.arm === 'holdout' ? g.treated : g.control).add(r.session_id);
+    g.first = Math.min(g.first, r._t); g.treated.add(r.session_id);
+  }
+  // A control session is compared with every treated pair of its feature that has the same base value (block->warn and warn->off are
+  // separate contrasts with separate bases, so a control never crosses into the other step). Sets: no session twice inside one pair.
+  // A control base with no treated pair keeps a pair of its own, so a feature with controls only still shows up.
+  for (const [feature, cm] of controls) {
+    const pairs = byFeature.get(feature) || new Map(); byFeature.set(feature, pairs);
+    for (const [bk, c] of cm) {
+      const targets = [...pairs.values()].filter((g) => String(g.base ?? '?') === bk && g.treated.size > 0);
+      if (!targets.length) {
+        const g = pairs.get(c.pair) || { pair: c.pair, base: c.base, mode: c.mode, first: Infinity, treated: new Set(), control: new Set() }; pairs.set(c.pair, g);
+        g.first = Math.min(g.first, c.first); for (const id of c.ids) g.control.add(id);
+        continue;
+      }
+      for (const g of targets) for (const id of c.ids) g.control.add(id);
+    }
   }
   const out = [];
   for (const [id, pairMap] of byFeature) {
