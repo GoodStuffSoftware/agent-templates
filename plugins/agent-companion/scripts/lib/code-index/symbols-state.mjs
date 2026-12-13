@@ -16,8 +16,8 @@ const when = (ms) => {
  *        'filling' (parser installed, old files still being given symbols), 'on'.
  * text is the one status line; hint is the one-line note for an empty def, refs or outline answer ('' when symbols are fine).
  */
-export function symbolsState(db, { dir } = {}) {
-  const g = grammarStatus({ dir });
+export function symbolsState(db, { dir, cfg } = {}) {
+  const g = grammarStatus({ cfg, dir });
   const c = refillCounts(db, g.languages);
   const withSymbols = Number(db.prepare("SELECT COUNT(*) AS n FROM content WHERE parse = 'ok'").get().n);
   const symbols = Number(db.prepare('SELECT COUNT(*) AS n FROM symbol').get().n);

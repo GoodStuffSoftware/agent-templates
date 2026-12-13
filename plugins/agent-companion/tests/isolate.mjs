@@ -149,6 +149,9 @@ delete process.env.AGENT_COMPANION_VAULT_DIR;
 process.env.AGENT_COMPANION_RELEASE_WATCH_NO_NET = '1';
 // The scout's npm library watch GETs registry.npmjs.org; no test may reach it (the watch's own tests stub fetch).
 process.env.AGENT_COMPANION_OSS_WATCH_NO_NET = '1';
+// The code index fetches its parser (npm tarballs from registry.npmjs.org) by itself in the background worker; no test may reach the registry.
+// A test of the fetch passes its own fetchImpl or tarball, which this switch does not touch.
+process.env.AGENT_COMPANION_GRAMMAR_FETCH_NO_NET = '1';
 // The scout and the main-session SessionStart hook start the daily checkup as a detached
 // background process; no test may start one by accident. The test of the launch itself
 // clears this and passes its own spawn function or state dir.

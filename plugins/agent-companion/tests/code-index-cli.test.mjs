@@ -34,7 +34,7 @@ before(async () => {
     if (process.env.AGENT_COMPANION_TEST_GRAMMARS) {
       try { symlinkSync(process.env.AGENT_COMPANION_TEST_GRAMMARS, grammars, 'junction'); } catch { cpSync(process.env.AGENT_COMPANION_TEST_GRAMMARS, grammars, { recursive: true }); }
     } else {
-      const r = await ensureAll(undefined, { dir: grammars, timeoutMs: 120_000 });
+      const r = await ensureAll(undefined, { dir: grammars, timeoutMs: 120_000, fetchImpl: globalThis.fetch });
       if (!r.runtime.ok || !Object.values(r.grammars).every((g) => g.ok)) skipWhy = 'grammars could not be installed (offline?)';
     }
   } catch { skipWhy = 'grammars could not be installed (offline?)'; }

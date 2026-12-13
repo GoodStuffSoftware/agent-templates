@@ -4,7 +4,7 @@
 // the allow-listed files are extracted (*.wasm and queries/tags.scm from grammars; the listed files from the runtime)
 // into <state>/code-index/grammars/<pkg>@<ver>/. Temp dir then rename; nothing is executed at fetch time.
 // Any failure returns { ok:false, error } so the caller indexes that language identifiers-only and retries next build.
-import { readFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync, openSync, writeSync, closeSync, statSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync, openSync, writeSync, closeSync, statSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stateDir } from '../../../hooks/lib/context.mjs';
@@ -99,7 +99,10 @@ export function installedGrammar(id, { cfg = loadPins(), dir } = {}) {
   const d = readyDir(g, dir);
   if (!d) return null;
   const langs = {};
-  for (const [lang, l] of Object.entries(g.languages)) langs[lang] = join(d, l.wasm);
+  for (const [lang, l] of Object.entries(g.languages)) {
+    langs[lang] = join(d, l.wasm);
+    if (!existsSync(langs[lang])) return null; // a marker without its file (damaged or half-copied folder) does not count as installed
+  }
   const tags = join(d, 'queries', 'tags.scm');
   return { id, dir: d, wasm: langs, tags: existsSync(tags) ? tags : null };
 }
@@ -108,7 +111,7 @@ export function installedGrammar(id, { cfg = loadPins(), dir } = {}) {
 export function installedRuntime({ cfg = loadPins(), dir } = {}) {
   const rt = cfg.runtime;
   const d = readyDir(rt, dir);
-  if (!d) return null;
+  if (!d || !existsSync(join(d, rt.entry)) || !existsSync(join(d, rt.wasm))) return null;
   return { dir: d, entry: join(d, rt.entry), entryUrl: pathToFileURL(join(d, rt.entry)).href, wasm: join(d, rt.wasm), version: rt.version };
 }
 
@@ -119,8 +122,15 @@ export function tarballUrl(pin, registry = REGISTRY) {
   return `${registry}/${pin.package}/-/${base}-${pin.version}.tgz`;
 }
 
-async function download(url, { fetchImpl = globalThis.fetch, timeoutMs = FETCH_TIMEOUT_MS } = {}) {
+// AGENT_COMPANION_GRAMMAR_FETCH_NO_NET=1 keeps the index text-only without a network call: the real fetch is refused, an injected one (tests) is not.
+export const noNet = (env = process.env) => !!env.AGENT_COMPANION_GRAMMAR_FETCH_NO_NET && env.AGENT_COMPANION_GRAMMAR_FETCH_NO_NET !== '0';
+
+async function download(url, { fetchImpl, timeoutMs = FETCH_TIMEOUT_MS } = {}) {
   if (!url.startsWith(`${REGISTRY}/`)) throw new Error('refusing a non-registry url');
+  if (!fetchImpl) {
+    if (noNet()) throw new Error('downloads switched off (AGENT_COMPANION_GRAMMAR_FETCH_NO_NET)');
+    fetchImpl = globalThis.fetch;
+  }
   const res = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs), redirect: 'error' });
   if (!res.ok) throw new Error(`http ${res.status}`);
   const len = Number(res.headers && res.headers.get && res.headers.get('content-length'));
@@ -258,6 +268,17 @@ function takeFetchLock(dir, now) {
   return false;
 }
 
+// Leftovers of a run that died between extract and rename (<pkg>@<ver>.tmp-<pid>-<ms>): never read as installed, only disk. Called under the lock.
+function sweepTmpFolders(dir, now) {
+  try {
+    for (const e of readdirSync(grammarsRoot(dir), { withFileTypes: true })) {
+      if (!e.isDirectory() || !/\.tmp-\d+-\d+$/.test(e.name)) continue;
+      const at = Number(e.name.split('-').pop());
+      if (now - at > FETCH_LOCK_STALE_MS) rmSync(join(grammarsRoot(dir), e.name), { recursive: true, force: true });
+    }
+  } catch { /* best effort */ }
+}
+
 function dropFetchLock(dir) {
   try {
     const held = JSON.parse(readFileSync(lockPath(dir), 'utf8'));
@@ -299,6 +320,7 @@ export async function ensureGrammarsBackoff(opts = {}) {
     const failed = {};
     const installed = [];
     try {
+      sweepTmpFolders(opts.dir, now);
       // Another process may have finished while this one waited for the lock.
       const again = grammarStatus({ cfg, dir: opts.dir });
       const budget = opts.budgetMs ?? FETCH_BUDGET_MS;

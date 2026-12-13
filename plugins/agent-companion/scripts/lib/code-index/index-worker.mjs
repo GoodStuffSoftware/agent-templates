@@ -248,7 +248,7 @@ export async function grammarStep(opts = {}) {
 export function refillPending(opts = {}) {
   let db;
   try {
-    const st = grammarStatus({ dir: opts.grammars?.dir });
+    const st = grammarStatus({ cfg: opts.grammars?.cfg, dir: opts.grammars?.dir });
     if (!st.languages.length) return 0;
     db = openCodeDb({ readOnly: true, ...(opts.dbPath ? { path: opts.dbPath } : {}) });
     return refillCounts(db, st.languages).pending;
@@ -278,7 +278,7 @@ async function runRefill(job, opts) {
   try {
     try { setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch { /* best effort */ }
     const parser = opts.parser !== undefined ? opts.parser : await loadParser({ dir: opts.grammars?.dir });
-    const st = grammarStatus({ dir: opts.grammars?.dir });
+    const st = grammarStatus({ cfg: opts.grammars?.cfg, dir: opts.grammars?.dir });
     if (!parser || !st.languages.length) return { ran: true, results: [], remaining: 0, progress: 0, reason: 'no-grammars' };
     db = openCodeDb(opts.dbPath ? { path: opts.dbPath } : {});
     const budget = Number(job.budgetMs ?? opts.budgetMs ?? REFILL_BUDGET_MS);
@@ -317,7 +317,7 @@ async function runRefill(job, opts) {
 export async function runJob(job, opts = {}) {
   if (!sqliteAvailable()) return { ran: false, reason: 'no-sqlite' };
   // Grammars first for the passes that parse many files (a build, whole-view passes, a refill); after the job for the small ones (an edit's
-  // catch-up must not wait for a download). Either way it runs before the store lock is taken, so a download never holds the lock.
+  // catch-up must not wait for a download). Either way no download runs while this process holds the store lock.
   const fetchFirst = job.kind === 'build' || job.kind === 'views' || job.kind === 'refill';
   let fetched = fetchFirst ? await grammarStep(opts) : null;
   const finish = async (r) => {
@@ -327,6 +327,11 @@ export async function runJob(job, opts = {}) {
   };
   if (job.kind === 'refill') return runRefill(job, opts);
   if (job.kind === 'views') return finish(await runViews(job, opts));
+  // The lock is released before the small jobs' download starts (finish runs after the body below, never inside it).
+  return finish(await runLocked(job, opts));
+}
+
+async function runLocked(job, opts) {
   if (!takeLock({ kind: job.kind }, opts.lockPath)) return { ran: false, reason: 'locked' };
   let db;
   try {
@@ -340,7 +345,7 @@ export async function runJob(job, opts = {}) {
     if (job.kind === 'paths') results = [await reindexPaths(db, job.root, job.paths || [], o)];
     else if (job.kind === 'build') { removeLegacyCodeGraph(db); results = await reindexRoots(db, job.searchRoots || [], o); }
     else results = [await reindexView(db, job.root, o)];
-    return await finish({ ran: true, results });
+    return { ran: true, results };
   } catch (e) {
     log(`job ${job.kind} failed: ${String(e?.message || e).slice(0, 200)}`);
     return { ran: false, reason: `failed:${String(e?.message || e).slice(0, 120)}` };

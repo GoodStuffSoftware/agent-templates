@@ -580,7 +580,7 @@ export function search(db, query, opts = {}) {
 
 /** One line on why an empty symbol answer may be wrong ('' when symbols are on and complete, or when the state cannot be read). Never throws. */
 function symbolsNote(db, opts = {}) {
-  try { return symbolsState(db, { dir: opts.grammarsDir }).hint || ''; } catch { return ''; }
+  try { return symbolsState(db, { dir: opts.grammarsDir, cfg: opts.grammarsCfg }).hint || ''; } catch { return ''; }
 }
 
 // ---------- output ----------
