@@ -136,7 +136,7 @@ export async function codeIndexRewrite(p, command, { random = Math.random } = {}
     if (!db) return pass('no-index');
     let candidates;
     try {
-      const view = db.prepare('SELECT view_id, head FROM view WHERE path = ? AND state = 'live'').get(r.normPath(root));
+      const view = db.prepare("SELECT view_id, head FROM view WHERE path = ? AND state = 'live'").get(r.normPath(root));
       if (!view) return pass('not-indexed');
       const head = r.readHead(root);
       if (head && view.head && head !== view.head) return pass('stale');
