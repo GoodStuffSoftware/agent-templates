@@ -206,7 +206,7 @@ test('the real log: control.jsonl in the ledger folder, one row per action', asy
 
 test('bad requests are refused before anything is read', async () => {
   const f = fixture();
-  for (const b of [null, [], {}, { action: 'cancel', id: ids[0], queuedAt: T0 }, { action: 'pause', id: '../x', queuedAt: T0 }, { action: 'pause', id: ids[0] }]) {
+  for (const b of [null, [], {}, { action: 'nope', id: ids[0], queuedAt: T0 }, { action: 'pause', id: '../x', queuedAt: T0 }, { action: 'pause', id: ids[0] }]) {
     assert.equal((await f.a.run(b)).code, 'bad-request');
   }
 });
@@ -312,4 +312,81 @@ test('view only: the route says why and runs nothing, and the view says it has n
   assert.deepEqual(q.controls, { enabled: false, why: 'View only: test.' });
   assert.deepEqual(q.waiting[0].actions, {});
   await t.close();
+});
+
+// ---- cancel, stop new jobs, let them start again ----
+
+test('cancel writes the cancel mark and one row, and says the command will not run', async () => {
+  const f = fixture();
+  const r = await f.a.run(body(1, 'cancel'));
+  assert.equal(r.ok, true);
+  assert.match(r.message, /Its command will not run/);
+  assert.ok(f.side(ids[1], 'cancel'), 'the ticket has its cancel mark');
+  assert.equal(f.rows.length, 1);
+  assert.deepEqual([f.rows[0].action, f.rows[0].id], ['cancel', ids[1]]);
+});
+
+test('cancel of a job that started meanwhile says so and cancels nothing', async () => {
+  const f = fixture();
+  const r = await f.a.run(body(0, 'cancel'));
+  assert.equal(r.ok, true);
+  // The queue's own refusal, by code, in plain words.
+  const refuse = (code, extra = {}) => createActions({ dir: f.dir, readStatus: () => ({ ok: true, dir: f.dir, queue: f.tickets, resources: [] }), now: () => T0 + 99_000, log: () => true, ops: { cancel: () => ({ ok: false, code, error: 'raw words', ...extra }) } });
+  const started = await refuse('started').run(body(1, 'cancel'));
+  assert.equal(started.ok, false);
+  assert.equal(started.message, 'It has started already, so it was not cancelled.');
+  const busy = await refuse('busy').run(body(1, 'cancel'));
+  assert.equal(busy.message, 'The queue is busy. Try again.');
+  const old = await refuse('no-ctl').run(body(1, 'cancel'));
+  assert.equal(old.code, 'not-possible');
+  const odd = await refuse('weird').run(body(1, 'cancel'));
+  assert.equal(odd.message, 'raw words', 'an unknown code shows the queue own text, never nothing');
+});
+
+test('a job of an older version has no Cancel button and a reason', () => {
+  const q = [mk(0, { ctl: 0 }), mk(1, { kind: 'wrap' }), mk(2)];
+  const view = { waiting: [{ id: ids[0] }, { id: ids[1] }, { id: ids[2] }] };
+  const on = decorateView(view, { queue: q }, { enabled: true });
+  assert.equal(on.waiting[0].actions.cancel.ok, false);
+  assert.ok(on.waiting[0].actions.cancel.why);
+  assert.equal(on.waiting[1].actions.cancel.ok, false);
+  assert.match(on.waiting[1].actions.cancel.why, /kind of job/);
+  assert.equal(on.waiting[2].actions.cancel.ok, true);
+});
+
+test('stop new jobs: a time in minutes, capped at 4 hours, default 1 hour, one row, no job needed', async () => {
+  const f = fixture({}, () => Date.now()); // the queue's own stop reads the real clock
+  const read = () => JSON.parse(readFileSync(join(f.dir, 'operator-stop.json'), 'utf8'));
+  const near = (until, min) => Math.abs(until - (Date.now() + min * 60_000)) < 5000;
+  const r = await f.a.run({ action: 'stop', minutes: 15 });
+  assert.equal(r.ok, true);
+  assert.match(r.message, /New jobs are stopped for 15 min\. Running jobs carry on\./);
+  assert.ok(near(read().until, 15));
+  assert.equal(f.rows.at(-1).action, 'stop');
+  assert.equal(f.rows.at(-1).minutes, 15);
+  await f.a.run({ action: 'stop' });
+  assert.ok(near(read().until, 60), 'default is 1 hour');
+  await f.a.run({ action: 'stop', minutes: 99999 });
+  assert.ok(near(read().until, 240), 'capped at 4 hours');
+});
+
+test('let them start again removes the stop; a refusal from the queue is said in plain words', async () => {
+  const f = fixture({}, () => Date.now());
+  await f.a.run({ action: 'stop', minutes: 60 });
+  assert.equal(existsSync(join(f.dir, 'operator-stop.json')), true);
+  const r = await f.a.run({ action: 'unstop' });
+  assert.equal(r.ok, true);
+  assert.equal(existsSync(join(f.dir, 'operator-stop.json')), false);
+  assert.equal(f.rows.at(-1).action, 'unstop');
+  const bad = createActions({ dir: f.dir, readStatus: () => ({ ok: true, dir: f.dir, queue: [], resources: [] }), now: () => T0, log: () => true, ops: { stop: () => ({ ok: false, code: 'busy', error: 'x' }) } });
+  assert.equal((await bad.run({ action: 'stop', minutes: 60 })).message, 'The queue is busy. Try again.');
+});
+
+test('stop and unstop need the log to be writable like every other action', async () => {
+  const f = fixture();
+  const a = createActions({ dir: f.dir, readStatus: () => ({ ok: true, dir: f.dir, queue: [], resources: [] }), now: () => T0, log: () => false });
+  const r = await a.run({ action: 'stop', minutes: 15 });
+  assert.equal(r.ok, false);
+  assert.equal(r.code, 'log-failed');
+  assert.equal(existsSync(join(f.dir, 'operator-stop.json')), false);
 });

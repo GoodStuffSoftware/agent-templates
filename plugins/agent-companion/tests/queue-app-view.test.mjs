@@ -335,3 +335,12 @@ test('labels with a quote left over and a piped tail from a shell command are cl
   assert.equal(lbl('run "a b" now'), 'run "a b" now');
   assert.equal(lbl('say "a" || echo "b"'), 'say "a" || echo "b"', 'a double bar is not a pipe');
 });
+
+test('the view carries the operator stop while it lasts, with the count the stop does not cover', () => {
+  assert.equal(view(status()).stop, null);
+  const on = view(status({ stop: { at: NOW - 1000, until: NOW + 600000, notCovered: 2 } })).stop;
+  assert.equal(on.until, NOW + 600000);
+  assert.equal(on.notCovered, 2);
+  assert.equal(view(status({ stop: { at: NOW - 1000, until: NOW + 600000 } })).stop.notCovered, 0);
+  assert.equal(view(status({ stop: { at: NOW - 9000, until: NOW - 1 } })).stop, null, 'a stop that has run out is not shown');
+});
