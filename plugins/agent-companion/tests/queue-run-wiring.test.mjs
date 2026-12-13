@@ -1,0 +1,298 @@
+// The run control wired into the queue's wrapper (scripts/resource-queue.mjs + scripts/lib/run-control.mjs): a running job is
+// cancelled, slowed down and set back to normal speed by files next to its lease. Real wrapper processes, each with its own
+// CI_BUDGET_DIR, and small Node processes of the test's own that only wait. A preload (written below) logs the file checks of the
+// request files and the lines the wrapper sends to its native helper. Windows only for the real runs (they need the compiled
+// helper and the job object); the rate gate is tested everywhere. No shell loops, no load, every spawn windowsHide. The test ends
+// only the processes it started (the wrapper, and the pids the job's own processes wrote down).
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import './isolate.mjs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { spawn } from 'node:child_process';
+import { makeRateGate, CANCEL_EXIT } from '../scripts/resource-queue.mjs';
+import { ensureHelper } from '../scripts/lib/win-proc.mjs';
+import { cancelFile, slowFile, ctlFile } from '../scripts/lib/run-control.mjs';
+
+const CLI = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'resource-queue.mjs');
+const NODE = process.execPath;
+const HELPER = process.platform === 'win32' ? ensureHelper({ env: process.env }) : null;
+const REAL = { skip: HELPER ? false : 'needs Windows and the compiled native helper' };
+
+// ---------------------------------------------------------------- the rate gate (no process)
+
+const fakeJob = ({ refuse = [] } = {}) => {
+  const calls = []; let n = 0;
+  return {
+    on: true, calls,
+    setRate: async (want) => {
+      n += 1; calls.push(want == null ? 'none' : want.cap != null ? `cap${want.cap}` : `weight${want.weight}`);
+      return refuse.includes(n) ? { ok: false, changed: false, reason: 'refused' } : { ok: true, changed: true, reason: null };
+    },
+  };
+};
+
+test('rate gate: slow sets weight 1 through the job rate; the rate step cannot raise it while slow; off gives back what the step wants', async () => {
+  const job = fakeJob(); const g = makeRateGate(() => job);
+  assert.equal((await g.setSlow(true)).ok, true);
+  assert.deepEqual(job.calls, ['weight1']);
+  assert.equal(g.slow, true);
+  // the rate step asks for "back to neutral" (null) and then for weight 1 again: nothing reaches the job, both are remembered
+  assert.equal((await g.jobRate(null)).ok, true);
+  assert.equal((await g.jobRate({ weight: 1 })).ok, true);
+  assert.equal((await g.jobRate(null)).ok, true);
+  assert.deepEqual(job.calls, ['weight1']);
+  assert.equal((await g.setSlow(false)).ok, true);
+  assert.deepEqual(job.calls, ['weight1', 'none'], 'off gives back what the rate step wants now: nothing');
+  assert.equal(g.slow, false);
+  // not slow: the rate step goes straight through
+  await g.jobRate({ weight: 1 });
+  assert.deepEqual(job.calls, ['weight1', 'none', 'weight1']);
+});
+
+test('rate gate: slow off restores the rate step\'s own weight 1 when the job is over its size', async () => {
+  const job = fakeJob(); const g = makeRateGate(() => job);
+  await g.jobRate({ weight: 1 }); // the step demoted the job first
+  await g.setSlow(true);
+  await g.setSlow(false);
+  assert.deepEqual(job.calls, ['weight1', 'weight1', 'weight1']); // the meter itself skips an unchanged rate; the gate asks, the meter decides
+});
+
+test('rate gate: a refused slow-down leaves the job as it was; a refused slow-off stays slow and is tried again', async () => {
+  const job = fakeJob({ refuse: [1, 3] }); const g = makeRateGate(() => job);
+  assert.equal((await g.setSlow(true)).ok, false);
+  assert.equal(g.slow, false);
+  assert.equal((await g.setSlow(true)).ok, true); // second request: accepted
+  assert.equal(g.slow, true);
+  assert.equal((await g.setSlow(false)).ok, false); // third request refused: still slow
+  assert.equal(g.slow, true);
+  assert.equal((await g.jobRate(null)).ok, true); // still gated
+  assert.equal((await g.setSlow(false)).ok, true);
+  assert.equal(g.slow, false);
+});
+
+test('rate gate: a cap from the rate step is never replaced by weight 1; no job meter is a value, not a throw', async () => {
+  const job = fakeJob(); const g = makeRateGate(() => job);
+  await g.jobRate({ cap: 500 });
+  assert.equal((await g.setSlow(true)).ok, true);
+  assert.deepEqual(job.calls, ['cap500'], 'the cap holds; weight 1 would have loosened it');
+  await g.setSlow(false);
+  assert.deepEqual(job.calls, ['cap500', 'cap500']);
+  const none = makeRateGate(() => null);
+  assert.equal((await none.setSlow(true)).ok, false);
+  assert.equal((await none.jobRate({ weight: 1 })).ok, false);
+});
+
+// ---------------------------------------------------------------- real wrapper
+
+// Loaded into the wrapper with --import. Logs (one JSON line each) every check of a lease's request files and every line the wrapper
+// writes to its native helper. RQW_CANCEL_FIRST=1 writes the cancel request just before the wrapper first looks for one, which is
+// right before its command starts (the first look comes from checkBeforeSpawn; the 2 s check has not run yet).
+const PRELOAD = `import fs from 'node:fs'; import cp from 'node:child_process'; import { syncBuiltinESMExports } from 'node:module';
+const LOG = process.env.RQW_LOG; const first = process.env.RQW_CANCEL_FIRST === '1';
+const orig = { ...fs }; const log = (o) => { try { orig.appendFileSync(LOG, JSON.stringify({ t: Date.now(), ...o }) + '\\n'); } catch {} };
+const watched = (p) => /lease-[0-9a-z]+\\.(ctl|cancel|slow)(\\.tmp)?$/.test(String(p));
+let wrote = false;
+for (const op of ['existsSync', 'readFileSync', 'statSync', 'lstatSync', 'readdirSync', 'writeFileSync', 'renameSync', 'openSync', 'accessSync', 'unlinkSync']) {
+  const f = orig[op];
+  fs[op] = function (...a) {
+    const p = String(a[0]);
+    if (watched(p)) {
+      if (first && !wrote && op === 'existsSync' && /\\.cancel$/.test(p)) { wrote = true; orig.writeFileSync(p, JSON.stringify({ at: Date.now(), by: 'operator' })); }
+      log({ op, p: p.replace(/^.*[\\\\/]/, '') });
+    }
+    return f.apply(this, a);
+  };
+}
+const sp = cp.spawn;
+cp.spawn = function (file, args, ...r) {
+  const c = sp.call(this, file, args, ...r);
+  if (Array.isArray(args) && args[0] === 'serve' && c.stdin) { const w = c.stdin.write.bind(c.stdin); c.stdin.write = (d, ...x) => { log({ op: 'helper', line: String(d).trim() }); return w(d, ...x); }; }
+  return c;
+};
+syncBuiltinESMExports();
+`;
+
+// The job's own processes: a shell that starts a child, which starts a grandchild; each writes its pid down. When the child exits
+// the shell would start its next step (the marker file), which must never happen after a cancel.
+function jobScripts(root) {
+  const f = (n) => join(root, n);
+  const pidFile = (n) => f(`pid-${n}`);
+  writeFileSync(f('grand.cjs'), `require('fs').writeFileSync(${JSON.stringify(pidFile('grand'))}, String(process.pid)); setInterval(() => {}, 1000);`);
+  writeFileSync(f('kid.cjs'), `const { spawn } = require('child_process');
+require('fs').writeFileSync(${JSON.stringify(pidFile('kid'))}, String(process.pid));
+spawn(process.execPath, [${JSON.stringify(f('grand.cjs'))}], { stdio: 'ignore', windowsHide: true });
+setInterval(() => {}, 1000);`);
+  writeFileSync(f('shell.cjs'), `const { spawn } = require('child_process'); const fs = require('fs');
+fs.writeFileSync(${JSON.stringify(pidFile('shell'))}, String(process.pid));
+const c = spawn(process.execPath, [${JSON.stringify(f('kid.cjs'))}], { stdio: 'ignore', windowsHide: true });
+c.on('exit', () => { fs.writeFileSync(${JSON.stringify(f('next-step.txt'))}, 'the next step started'); process.exit(0); });
+setInterval(() => {}, 1000);`);
+  // a job that only waits until its stop file is there
+  writeFileSync(f('wait.cjs'), `const fs = require('fs'); fs.writeFileSync(${JSON.stringify(pidFile('wait'))}, String(process.pid));
+const t = setInterval(() => { if (fs.existsSync(${JSON.stringify(f('stop.txt'))})) { clearInterval(t); process.exit(0); } }, 100);`);
+  writeFileSync(f('short.cjs'), `require('fs').writeFileSync(${JSON.stringify(pidFile('short'))}, String(process.pid)); setTimeout(() => {}, 5500);`);
+  writeFileSync(f('marker.cjs'), `require('fs').writeFileSync(${JSON.stringify(f('started.txt'))}, 'started');`);
+  return { pidFile };
+}
+
+const isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(fn, what, ms = 20_000) {
+  const t0 = Date.now();
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}`);
+    await pause(40);
+  }
+}
+const readJson = (f) => { try { return JSON.parse(readFileSync(f, 'utf8')); } catch { return null; } };
+
+function rig() {
+  const root = mkdtempSync(join(tmpdir(), 'rq wiring '));
+  const ledger = join(root, 'ledger'); mkdirSync(ledger);
+  const preload = join(root, 'preload.mjs'); writeFileSync(preload, PRELOAD);
+  const log = join(root, 'io.log');
+  const env = {
+    ...process.env, CI_BUDGET_DIR: ledger, CI_LOCAL_LOCK_DIR: join(root, 'legacy'), CLAUDE_CONFIG_DIR: join(root, 'cfg'),
+    CI_LOCAL_BUDGET_POLL_MS: '100', CI_LOCAL_BUDGET: '16', RQW_LOG: log,
+  };
+  for (const k of ['RESOURCE_QUEUE', 'CI_LOCAL_LOCK', 'AC_RESOURCE_LEASE', 'AC_RESOURCE_BOX', 'AC_RESOURCE_RULES', 'CI_BUDGET_RESOURCES']) delete env[k];
+  const r = { root, ledger, log, env, pids: new Set(), wrapper: null, stderr: '', exited: null };
+  r.scripts = jobScripts(root);
+  r.file = (n) => join(root, n);
+  /** Start `node resource-queue.mjs run --resource <slot> -- node <script>`: a named slot only, so no cpu gate. */
+  r.run = (script, extraEnv = {}) => {
+    const child = spawn(NODE, ['--import', pathToFileURL(preload).href, CLI, 'run', '--resource', 'wiring-slot', '--', NODE, r.file(script)], {
+      env: { ...env, ...extraEnv }, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    r.wrapper = child;
+    child.stderr.on('data', (d) => { r.stderr += d; });
+    r.exited = new Promise((resolve) => child.on('exit', (code) => resolve({ code, at: Date.now() })));
+    return r.exited;
+  };
+  r.leaseId = async () => waitFor(() => { const n = readdirSync(ledger).find((x) => /^lease-[0-9a-z]+\.json$/.test(x)); return n ? n.slice(6, -5) : null; }, 'the lease');
+  r.leaseFiles = () => readdirSync(ledger).filter((x) => x.startsWith('lease-'));
+  r.pidOf = (n) => { try { const p = Number(readFileSync(r.scripts.pidFile(n), 'utf8')); if (p > 0) r.pids.add(p); return p > 0 ? p : null; } catch { return null; } };
+  r.entries = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+  r.done = () => { // only what this test started: the wrapper and the pids its job wrote down
+    try { if (r.wrapper && r.wrapper.exitCode === null) r.wrapper.kill(); } catch { /* gone */ }
+    for (const p of r.pids) if (isAlive(p)) { try { process.kill(p); } catch { /* gone */ } }
+    rmSync(root, { recursive: true, force: true });
+  };
+  return r;
+}
+
+test('cancel: a shell with a child and a grandchild ends before its next step starts; exit 79; lease and side files gone; nothing alive', REAL, async (t) => {
+  const r = rig();
+  try {
+    const exited = r.run('shell.cjs');
+    const id = await r.leaseId();
+    await waitFor(() => r.pidOf('shell') && r.pidOf('kid') && r.pidOf('grand'), 'the three job processes');
+    const ctl = await waitFor(() => { const c = readJson(ctlFile(r.ledger, id)); return c?.can?.cancel ? c : null; }, 'the .ctl sign that cancel works');
+    assert.equal(ctl.state, 'running');
+    const pids = ['shell', 'kid', 'grand'].map(r.pidOf);
+    // The invariant that matters: while any process of the job lives, the lease file is there.
+    let violated = null; let lastAlive = 0;
+    const watch = setInterval(() => {
+      const alive = pids.filter(isAlive);
+      if (alive.length) lastAlive = Date.now();
+      if (alive.length && !existsSync(join(r.ledger, `lease-${id}.json`))) violated = `lease gone while ${alive} lived`;
+    }, 15);
+    writeFileSync(cancelFile(r.ledger, id), JSON.stringify({ at: Date.now(), by: 'operator' }));
+    const t0 = Date.now();
+    const { code, at } = await exited;
+    clearInterval(watch);
+    t.diagnostic(`cancel to last job process gone: ${lastAlive - t0} ms; cancel to wrapper exit: ${at - t0} ms`);
+    assert.equal(violated, null);
+    assert.equal(code, CANCEL_EXIT);
+    assert.match(r.stderr, /This job was cancelled by the operator at \d{4}-\d\d-\d\dT[\d:.]+Z while it ran\. It was stopped at once/);
+    assert.equal(existsSync(r.file('next-step.txt')), false, 'the shell never started its next step');
+    for (const p of pids) assert.equal(isAlive(p), false, `process ${p} is gone`);
+    assert.deepEqual(r.leaseFiles(), [], 'lease and every side file are gone');
+    assert.ok(at - t0 < 10_000, `from the request to the end took ${at - t0} ms`);
+  } finally { r.done(); }
+});
+
+test('cancel written right before the command starts: the command never starts, exit 79, nothing left', REAL, async () => {
+  const r = rig();
+  try {
+    const { code } = await r.run('marker.cjs', { RQW_CANCEL_FIRST: '1' });
+    assert.equal(code, CANCEL_EXIT);
+    assert.match(r.stderr, /cancelled by the operator/);
+    assert.equal(existsSync(r.file('started.txt')), false, 'the command did not start');
+    assert.deepEqual(r.leaseFiles(), []);
+    assert.deepEqual(readdirSync(r.ledger).filter((x) => /^(lease|ticket)-/.test(x)), []);
+  } finally { r.done(); }
+});
+
+test('slow down and normal speed: seen in .ctl and in the helper requests; the job runs on and ends normally', REAL, async () => {
+  const r = rig();
+  try {
+    const exited = r.run('wait.cjs');
+    const id = await r.leaseId();
+    const ctl = await waitFor(() => { const c = readJson(ctlFile(r.ledger, id)); return c?.can?.slow ? c : null; }, 'the .ctl sign that slow works');
+    assert.equal(ctl.slow, false);
+    const helperLines = () => r.entries().filter((e) => e.op === 'helper').map((e) => e.line);
+    assert.equal(helperLines().some((l) => l.startsWith('jobrate')), false, 'no rate request before anyone asks');
+    writeFileSync(slowFile(r.ledger, id), JSON.stringify({ at: Date.now(), by: 'operator' }));
+    await waitFor(() => readJson(ctlFile(r.ledger, id))?.slow === true, '.ctl slow true');
+    assert.ok(helperLines().includes('jobrate weight 1'), `helper got "jobrate weight 1": ${helperLines().filter((l) => l.startsWith('jobrate'))}`);
+    rmSync(slowFile(r.ledger, id));
+    await waitFor(() => readJson(ctlFile(r.ledger, id))?.slow === false, '.ctl slow false');
+    const rates = helperLines().filter((l) => l.startsWith('jobrate'));
+    assert.deepEqual(rates, ['jobrate weight 1', 'jobrate off 0'], 'one request to slow down, one to go back to normal');
+    assert.equal(readJson(ctlFile(r.ledger, id)).state, 'running', 'a slow-down is not a cancel');
+    writeFileSync(r.file('stop.txt'), 'x');
+    const { code } = await exited;
+    assert.equal(code, 0);
+    assert.deepEqual(r.leaseFiles(), []);
+  } finally { r.done(); }
+});
+
+test('a run nobody touches: .ctl written once, the two request files only looked for (about every 2 s), nothing read', REAL, async (t) => {
+  const r = rig();
+  try {
+    const t0 = Date.now();
+    const { code, at } = await r.run('short.cjs');
+    assert.equal(code, 0);
+    const secs = (at - t0) / 1000;
+    const e = r.entries();
+    const by = (re) => e.filter((x) => x.p && re.test(x.p));
+    const ops = (list) => [...new Set(list.map((x) => x.op))].filter((o) => o !== 'unlinkSync'); // the wrapper removes its request files at the end
+    t.diagnostic(`ran ${secs.toFixed(1)} s; cancel looks ${by(/\.cancel$/).length}, slow looks ${by(/\.slow$/).length}, .ctl ops ${by(/\.ctl/).map((x) => x.op).join(',')}`);
+    assert.deepEqual(ops(by(/\.cancel$/)), ['existsSync'], 'the cancel file is only looked for');
+    assert.deepEqual(ops(by(/\.slow$/)), ['existsSync'], 'the slow file is only looked for');
+    const cap = Math.ceil(secs / 2) + 1;
+    assert.ok(by(/\.cancel$/).length >= 2 && by(/\.cancel$/).length <= cap, `cancel looks ${by(/\.cancel$/).length} (cap ${cap})`);
+    assert.ok(by(/\.slow$/).length >= 1 && by(/\.slow$/).length <= cap, `slow looks ${by(/\.slow$/).length} (cap ${cap})`);
+    // .ctl: one write of the temp file and its rename, then (at the end) only the removal; never a read
+    assert.equal(by(/\.ctl/).some((x) => ['readFileSync', 'existsSync', 'statSync', 'readdirSync'].includes(x.op)), false);
+    assert.equal(by(/\.ctl\.tmp$/).filter((x) => x.op === 'writeFileSync').length, 1);
+    assert.deepEqual(r.leaseFiles(), []);
+  } finally { r.done(); }
+});
+
+test('a run without a job object writes .ctl with can false, refuses a cancel and runs on as before', REAL, async () => {
+  const r = rig();
+  try {
+    writeFileSync(r.file('rules.json'), JSON.stringify({ version: 1, cpu: { jobTree: false } }));
+    const exited = r.run('wait.cjs', { AC_RESOURCE_RULES: r.file('rules.json') });
+    const id = await r.leaseId();
+    const ctl = await waitFor(() => readJson(ctlFile(r.ledger, id)), 'the .ctl file');
+    assert.deepEqual(ctl.can, { cancel: false, slow: false });
+    assert.equal(ctl.why.cancel, 'no-job');
+    writeFileSync(cancelFile(r.ledger, id), JSON.stringify({ at: Date.now(), by: 'operator' }));
+    await waitFor(() => readJson(ctlFile(r.ledger, id))?.state === 'refused', '.ctl state refused');
+    assert.equal(isAlive(r.pidOf('wait')), true, 'the job was not touched');
+    writeFileSync(r.file('stop.txt'), 'x');
+    const { code } = await exited;
+    assert.equal(code, 0, 'the command\'s own exit code');
+    assert.doesNotMatch(r.stderr, /cancelled by the operator/);
+    assert.deepEqual(r.leaseFiles(), []);
+  } finally { r.done(); }
+});
