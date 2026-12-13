@@ -708,3 +708,126 @@ test('an End that took out every process of a group removes the group row at onc
   await t.click(li.querySelector('.g-end button[data-ask="yes"]'));
   assert.deepEqual(keysOf(t.doc.getElementById('groups')), ['__end-result__', 'app:b'], 'the group row is gone; its result takes its place');
 });
+
+// ---------------------------------------------------------------- running rows: Slow down, Normal speed, Cancel
+const CAN = { cancel: true, slow: true, normal: false };
+const runCtl = (extra = {}) => ({ can: CAN, why: {}, label: '', notes: [], cancelling: false, slowed: false, ...extra });
+const runReading = (at, control = runCtl(), extra = {}) => {
+  const r = reading(at);
+  r.running = [job('r1', { control }), job('r2', { startedAt: 1500, control: runCtl() })];
+  return { ...r, ...extra };
+};
+const runKeep = (row) => Array.from(row.querySelectorAll('.ctl-ask button')).find((b) => b.textContent === 'Keep it running');
+const esc = (row) => row.querySelector('.ctl-ask').listeners.keydown[0]({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+
+test('a running job offers Slow down with its line, and Cancel last', async () => {
+  const t = boot(runReading(2000));
+  await t.settle();
+  const row = t.doc.getElementById('running').children[0];
+  assert.deepEqual(Array.from(row.querySelectorAll('.ctl-btns button')).map((b) => b.textContent), ['Slow down', 'Cancel']);
+  assert.equal(row.querySelector('.ctl-hint').textContent, 'It keeps running with very little processor time and keeps its place in the queue.');
+});
+
+test('the question of a running job opens with focus on "Keep it running", survives a poll, and Escape closes it', async () => {
+  const t = boot(runReading(2000));
+  await t.settle();
+  const row = t.doc.getElementById('running').children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
+  assert.equal(row.querySelector('.ctl-ask').hidden, false);
+  assert.equal(row.querySelector('.ask-text').textContent, 'Cancel this job? Everything it started ends now and its work so far is lost.');
+  assert.equal(t.doc.activeElement.textContent, 'Keep it running');
+  assert.deepEqual(Array.from(row.querySelectorAll('.ask-btns button')).map((b) => b.textContent), ['Cancel the job', 'Keep it running']);
+  t.state.view = runReading(4000);
+  await t.poll();
+  assert.equal(row.querySelector('.ctl-ask').hidden, false, 'a poll leaves the question open');
+  assert.equal(t.doc.activeElement.textContent, 'Keep it running', 'and the focus where it was');
+  esc(row);
+  assert.equal(row.querySelector('.ctl-ask').hidden, true);
+  assert.deepEqual(t.posts, []);
+  assert.ok(runKeep(row));
+});
+
+test('the question goes when the job ends', async () => {
+  const t = boot(runReading(2000));
+  await t.settle();
+  const run = t.doc.getElementById('running');
+  await t.click(run.children[0].querySelector('.ctl-btns button[data-act="cancel-run"]'));
+  const gone = runReading(4000);
+  gone.running = gone.running.slice(1);
+  t.state.view = gone;
+  await t.poll();
+  assert.equal(run.children.length, 2, 'an open question holds the list, as for a waiting job');
+  const real = Date.now;
+  Date.now = () => real() + 11000; // past the longest hold
+  try { await t.poll(); } finally { Date.now = real; }
+  assert.equal(run.children.length, 1);
+  assert.equal(run.children[0].dataset.key, 'r2');
+  assert.equal(run.children[0].querySelector('.ctl-ask').hidden, true);
+});
+
+test('Slow down is sent with the job, and a slowed job shows its label in the closed row and offers Normal speed', async () => {
+  const t = boot(runReading(2000), { 'slow-run': { ok: true, message: 'Slowed down.' }, 'normal-run': { ok: true, message: 'Back to normal speed.' } });
+  await t.settle();
+  const run = t.doc.getElementById('running');
+  await t.click(run.children[0].querySelector('.ctl-btns button[data-act="slow-run"]'));
+  assert.equal(t.posts[0].action, 'slow-run');
+  assert.equal(t.posts[0].id, 'r1');
+  assert.equal(t.posts[0].startedAt, 1000);
+  t.state.view = runReading(4000, runCtl({ can: { cancel: true, slow: false, normal: true }, label: 'Slowed down', slowed: true }));
+  await t.poll();
+  const row = run.children[0];
+  assert.equal(row.querySelector('summary .mark').textContent, 'Slowed down', 'the label is in the closed row');
+  assert.deepEqual(Array.from(row.querySelectorAll('.ctl-btns button')).map((b) => b.textContent), ['Normal speed', 'Cancel']);
+  assert.equal(row.querySelector('.ctl-hint'), null);
+  await t.click(row.querySelector('.ctl-btns button[data-act="normal-run"]'));
+  assert.equal(t.posts[1].action, 'normal-run');
+});
+
+test('after Cancel the row says Cancelling with no buttons; the answer stays in the row and in a row of its own after the job has gone', async () => {
+  const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'The job is being cancelled.' } });
+  await t.settle();
+  const run = t.doc.getElementById('running');
+  const row = run.children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
+  await t.click(Array.from(row.querySelectorAll('.ctl-ask button')).find((b) => b.textContent === 'Cancel the job'));
+  assert.equal(t.posts[0].action, 'cancel-run');
+  assert.equal(row.querySelector('summary .mark').textContent, 'Cancelling');
+  assert.equal(row.querySelectorAll('.ctl-btns button').length, 0);
+  assert.equal(row.querySelector('.ctl-msg').textContent, 'The job is being cancelled.');
+  t.state.view = runReading(4000, runCtl({ cancelling: true, label: 'Cancelling', can: { cancel: false, slow: false, normal: false } }));
+  await t.poll();
+  assert.equal(run.children[0].querySelector('summary .mark').textContent, 'Cancelling');
+  assert.equal(run.children[0].querySelectorAll('.ctl-btns button').length, 0);
+  const gone = runReading(6000);
+  gone.running = gone.running.slice(1);
+  t.state.view = gone;
+  await t.poll();
+  assert.equal(run.children.length, 2);
+  assert.equal(run.children[0].querySelector('.end-msg').textContent, 'The job is being cancelled.', 'where the job was, readable');
+  assert.equal(run.children[0].querySelector('.end-msg').hidden, false);
+  assert.equal(run.children[1].dataset.key, 'r2');
+  t.timers.filter((f) => f.name === 'clearRunResult').at(-1)();
+  assert.equal(run.children.length, 1, 'it goes after its time');
+});
+
+test('a job that cannot be controlled shows its sentence and no buttons', async () => {
+  const t = boot(runReading(2000, runCtl({ can: { cancel: false, slow: false, normal: false }, why: { cancel: 'This job cannot be stopped from here.', slow: 'This job cannot be stopped from here.' } })));
+  await t.settle();
+  const row = t.doc.getElementById('running').children[0];
+  assert.equal(row.querySelectorAll('.ctl-btns button').length, 0);
+  assert.equal(row.querySelector('.ctl-note').textContent, 'This job cannot be stopped from here.');
+});
+
+test('what a cancel left running is said in the row', async () => {
+  const t = boot(runReading(2000, runCtl({ notes: ['Gradle keeps running; other jobs may use it.'] })));
+  await t.settle();
+  assert.equal(t.doc.getElementById('running').children[0].querySelector('.ctl-note').textContent, 'Gradle keeps running; other jobs may use it.');
+});
+
+test('view only has no running buttons', async () => {
+  const t = boot(runReading(2000, runCtl(), { controls: { enabled: false, why: 'View only.' } }));
+  await t.settle();
+  const row = t.doc.getElementById('running').children[0];
+  assert.equal(row.querySelectorAll('.ctl-btns button').length, 0);
+  assert.equal(row.querySelector('.ctl-note').textContent, 'View only.');
+});
