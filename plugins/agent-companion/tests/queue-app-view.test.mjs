@@ -359,3 +359,86 @@ test('a ticket held by the operator stop says when new jobs start again, not "th
   assert.doesNotMatch(noClock.join(' '), /stop slot/);
   assert.equal(expected.startsWith('New jobs are stopped until'), true);
 });
+
+// ---------------------------------------------------------------- what a running job can be asked to do
+
+const NO_CTL = "This job was started by a version that can't be stopped or slowed down here.";
+const ctl = (over = {}) => ({ state: 'running', can: { cancel: true, slow: true }, why: { cancel: null, slow: null }, slow: false, left: [], ...over });
+const runOne = (control, extra = {}) => view(status({ resources: [{ name: 'box', capacity: 16, held: 2, free: 14, holders: [holder('a', 'unit tests', 2, { ...(control ? { control } : {}), ...extra })] }] })).running[0].control;
+
+test('a job with no control record cannot be stopped or slowed down, and says so', () => {
+  const c = runOne(null);
+  assert.deepEqual(c.can, { cancel: false, slow: false, normal: false });
+  assert.equal(c.why.cancel, NO_CTL);
+  assert.equal(c.why.slow, NO_CTL);
+  assert.equal(c.label, '');
+});
+
+test('a job that runs normally can be cancelled and slowed down', () => {
+  const c = runOne(ctl());
+  assert.deepEqual(c.can, { cancel: true, slow: true, normal: false });
+  assert.deepEqual(c.why, { cancel: '', slow: '' });
+  assert.equal(c.label, '');
+  assert.deepEqual(c.notes, []);
+});
+
+test('a slowed job says "Slowed down" and offers normal speed, not slow down', () => {
+  const c = runOne(ctl({ slow: true }));
+  assert.equal(c.label, 'Slowed down');
+  assert.deepEqual(c.can, { cancel: true, slow: false, normal: true });
+});
+
+test('a job that is cancelling says "Cancelling", offers nothing, and names what could not be ended and what is left alone', () => {
+  const c = runOne(ctl({ state: 'cancelling', slow: true, left: [{ pid: 4, name: 'node.exe' }, { pid: 5, name: 'node.exe' }], spared: [{ pid: 9, name: 'gradle', why: 'protected' }] }));
+  assert.equal(c.label, 'Cancelling');
+  assert.equal(c.cancelling, true);
+  assert.deepEqual(c.can, { cancel: false, slow: false, normal: false });
+  assert.deepEqual(c.notes, ['gradle keeps running; other jobs may use it.', 'Still running: node.exe.']);
+});
+
+test('each why code from the wrapper gives its own plain sentence, and an unknown one a general one, never the code', () => {
+  const sentence = (code) => runOne(ctl({ can: { cancel: false, slow: false }, why: { cancel: code, slow: code } })).why.cancel;
+  assert.equal(sentence('no-job'), "The queue can't see all processes of this job, so it can't be stopped or slowed down here.");
+  assert.equal(sentence('not-windows'), 'Stopping or slowing down a running job works only on Windows.');
+  assert.equal(sentence('no-reading'), 'Its processes could not be read. Nothing was ended.');
+  assert.equal(sentence('no-slow'), "The queue can't change the speed of this job.");
+  assert.equal(sentence('brand-new-code'), "The queue can't stop or slow down this job.");
+  assert.equal(sentence(null), "The queue can't stop or slow down this job.");
+  const split = runOne(ctl({ can: { cancel: true, slow: false }, why: { cancel: null, slow: 'no-slow' } }));
+  assert.equal(split.can.cancel, true);
+  assert.equal(split.why.slow, "The queue can't change the speed of this job.");
+});
+
+test('a cancel that was refused for lack of a reading says so and the job can be asked again', () => {
+  const c = runOne(ctl({ state: 'refused' }));
+  assert.deepEqual(c.notes, ['Its processes could not be read. Nothing was ended.']);
+  assert.equal(c.can.cancel, true);
+});
+
+test('a stale job has no controls and says why', () => {
+  const c = runOne(ctl(), { stale: 'heartbeat is stale' });
+  assert.deepEqual(c.can, { cancel: false, slow: false, normal: false });
+  assert.match(c.why.cancel, /lost track/);
+});
+
+test('the control record of a job that holds two resources is found whichever holder carries it', () => {
+  const v = view(status({ resources: [
+    { name: 'box', capacity: 16, held: 2, free: 14, holders: [holder('a', 'unit tests', 2)] },
+    { name: 'e2e', capacity: 1, held: 1, free: 0, holders: [holder('a', 'unit tests', 1, { control: ctl({ slow: true }) })] },
+  ] }));
+  assert.equal(v.running.length, 1);
+  assert.equal(v.running[0].control.label, 'Slowed down');
+});
+
+test('the words never mention a pause for a running job', () => {
+  const all = JSON.stringify([runOne(null), runOne(ctl()), runOne(ctl({ slow: true })), runOne(ctl({ state: 'cancelling' }))]);
+  assert.doesNotMatch(all, /paus/i);
+});
+
+test('a job whose cancel left programs alone says so in one sentence, naming them all', () => {
+  const one = runOne(ctl({ state: 'running', spared: [{ pid: 9, name: 'Gradle' }] }));
+  assert.deepEqual(one.notes, ['Gradle keeps running; other jobs may use it.']);
+  const three = runOne(ctl({ state: 'running', spared: [{ pid: 9, name: 'Gradle' }, { pid: 10, name: 'Java' }, { pid: 11, name: 'Kotlin' }, { pid: 12, name: 'Java' }] }));
+  assert.deepEqual(three.notes, ['Gradle, Java and Kotlin keep running; other jobs may use them.']);
+  assert.deepEqual(runOne(ctl({ spared: [] })).notes, []);
+});

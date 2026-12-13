@@ -10,8 +10,12 @@
 //   running: [Job], waiting: [Job] }
 // Job = { id, label, project, session, worktree, resources, state, startedAt | queuedAt, position,
 //         paused, blockedBy: [plain sentences], idleMs, pid }
+// A running Job also has control: { slowed, cancelling, can: { cancel, slow, normal }, why: { cancel, slow }, label, notes: [sentences] }
+// (see runControlOf): what the job's own wrapper says it can do, and the plain sentence for what it cannot.
 // box.lost = slots taken away by work outside the queue (the queue's own rule, countedExternal in ci-budget.mjs: only the busy
 // cores above what the budget leaves to outside work count); box.free = the slots the queue would hand out now.
+
+import { whySentence, sparedSentence } from '../run-control.mjs';
 
 const BOX = 'box';
 
@@ -219,8 +223,60 @@ function reasonsFor(q, status, byName, at) {
   return out;
 }
 
+
+// ---- what a running job can be asked to do. Read from the lease's .ctl (the queue puts it in the holder as `control`; absent when the
+// wrapper never wrote one: a version that cannot be stopped or slowed down here). No pause: it is not built.
+export const NO_CTL_SENTENCE = "This job was started by a version that can't be stopped or slowed down here.";
+export const STALE_SENTENCE = "The queue has lost track of this job's process, so it can't be stopped or slowed down here.";
+export const NOT_READ_SENTENCE = whySentence('no-reading') ?? 'Its processes could not be read. Nothing was ended.';
+const WHY_FALLBACK = "The queue can't stop or slow down this job.";
+
+// The sentence for a why code from the wrapper. An unknown code still gives a plain sentence, never the code itself.
+export function whyWords(code) {
+  if (typeof code !== 'string' || !code) return WHY_FALLBACK;
+  return whySentence(code) ?? (/^[A-Z].*[.!]$/s.test(code.trim()) ? code.trim().slice(0, 200) : WHY_FALLBACK);
+}
+
+/**
+ * The controls of one running job from its holder (status.resources[].holders[]): what it can do now and, for each thing it cannot,
+ * one sentence. cancelling stays true until the job is gone (the reading no longer has it). Pure.
+ */
+export function runControlOf(holder) {
+  const h = obj(holder);
+  const c = h.control && typeof h.control === 'object' && !Array.isArray(h.control) ? h.control : null;
+  const stale = Boolean(str(h.stale)) || h.alive === false;
+  const cancelling = c !== null && c.state === 'cancelling';
+  const slowed = c !== null && !cancelling && Boolean(c.slow);
+  const can = obj(c?.can);
+  const why = obj(c?.why);
+  let noCancel = '';
+  let noSlow = '';
+  if (c === null) { noCancel = NO_CTL_SENTENCE; noSlow = NO_CTL_SENTENCE; }
+  else if (stale) { noCancel = STALE_SENTENCE; noSlow = STALE_SENTENCE; }
+  else {
+    if (can.cancel !== true) noCancel = whyWords(why.cancel);
+    if (can.slow !== true) noSlow = whyWords(why.slow);
+  }
+  const notes = [];
+  const spared = c === null ? [] : [...new Set(arr(c.spared).map((p) => cleanLabel(obj(p).name)).filter(Boolean))];
+  if (spared.length === 1) notes.push(sparedSentence(spared[0]));
+  else if (spared.length > 1) notes.push(`${spared.slice(0, -1).join(', ')} and ${spared[spared.length - 1]} keep running; other jobs may use them.`);
+  if (cancelling) {
+    const left = [...new Set(arr(c.left).map((p) => cleanLabel(obj(p).name)).filter(Boolean))];
+    if (left.length) notes.push(`Still running: ${left.join(', ')}.`);
+  } else if (c !== null && c.state === 'refused') notes.push(NOT_READ_SENTENCE);
+  return {
+    slowed, cancelling,
+    can: { cancel: !cancelling && noCancel === '', slow: !cancelling && !slowed && noSlow === '', normal: slowed && !cancelling },
+    why: { cancel: cancelling ? '' : noCancel, slow: cancelling || slowed ? '' : noSlow },
+    label: cancelling ? 'Cancelling' : slowed ? 'Slowed down' : '',
+    notes,
+  };
+}
+
 function runningJobs(status) {
   const jobs = new Map();
+  const holders = new Map();
   for (const r of arr(status.resources)) {
     const res = obj(r);
     const name = str(res.name);
@@ -236,16 +292,18 @@ function runningJobs(status) {
           resources: {},
           state: str(h.stale) ? 'stale' : h.alive === false ? 'stale' : stuck ? 'stuck' : 'running',
           startedAt: num(h.startedAt), position: null, paused: false, blockedBy: [],
-          idleMs: num(h.idleMs) ?? num(h.heartbeatAgeMs), pid: num(h.pid),
+          idleMs: num(h.idleMs) ?? num(h.heartbeatAgeMs), pid: num(h.pid), control: null,
         };
         jobs.set(id, job);
       }
+      holders.set(id, (!holders.get(id) || (!obj(holders.get(id)).control && h.control)) ? h : holders.get(id)); // the one that carries the control record
       const units = num(h.units);
       if (units !== null && units > 0) job.resources[name] = units;
     }
   }
   const list = [...jobs.values()];
   for (const j of list) {
+    j.control = runControlOf(holders.get(j.id));
     // box first, then the named slots by name, so every row lists them the same way
     const { [BOX]: box, ...rest } = j.resources;
     j.resources = { ...(box !== undefined ? { [BOX]: box } : {}), ...Object.fromEntries(Object.entries(rest).sort(([a], [b]) => a.localeCompare(b))) };

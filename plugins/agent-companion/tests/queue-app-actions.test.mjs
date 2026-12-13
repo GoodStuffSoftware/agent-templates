@@ -10,6 +10,7 @@ import {
   createActions, describeActions, decorateView, controlMode, placeBetween, sortKeyOf,
 } from '../scripts/lib/queue-app/actions.mjs';
 import { startQueueServer, withoutQueueGroup, MAX_BODY_BYTES } from '../scripts/lib/queue-app/server.mjs';
+import { setLeaseCancel } from '../scripts/ci-budget.mjs';
 
 const ids = [1, 2, 3, 4].map((n) => n.toString(16).padStart(12, '0'));
 const T0 = 1_700_000_000_000;
@@ -389,4 +390,206 @@ test('stop and unstop need the log to be writable like every other action', asyn
   assert.equal(r.ok, false);
   assert.equal(r.code, 'log-failed');
   assert.equal(existsSync(join(f.dir, 'operator-stop.json')), false);
+});
+
+// ---- running jobs: cancel, slow down, normal speed. Made-up lease files in a folder of their own; the real lease setters write the marks. ----
+
+const RID = (9).toString(16).padStart(12, '0');
+const RSTART = T0 + 5000;
+const CTL_OK = { v: 1, at: T0, pid: 1, state: 'running', req: null, can: { cancel: true, slow: true }, why: { cancel: null, slow: null }, slow: false, left: [] };
+
+function runFixture(ctl = CTL_OK, { start = RSTART, clock = () => T0 + 99_000 } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'qa-run-'));
+  writeFileSync(join(dir, `lease-${RID}.json`), JSON.stringify({ id: RID, kind: 'run', startedAt: start }));
+  if (ctl) writeFileSync(join(dir, `lease-${RID}.ctl`), JSON.stringify(ctl));
+  const holder = { id: RID, kind: 'run', label: 'a test run', startedAt: start, alive: true, units: 2, ...(ctl ? { control: { state: ctl.state, can: ctl.can, why: ctl.why, slow: ctl.slow, left: ctl.left, ...(ctl.spared ? { spared: ctl.spared } : {}) } } : {}) };
+  let status = { ok: true, dir, queue: [], resources: [{ name: 'box', holders: [holder] }] };
+  const rows = [];
+  const a = createActions({ dir, readStatus: () => status, now: clock, log: (r) => { rows.push(r); return true; } });
+  return { dir, a, rows, setStatus: (s) => { status = s; }, has: (ext) => existsSync(join(dir, `lease-${RID}.${ext}`)), mark: (ext) => JSON.parse(readFileSync(join(dir, `lease-${RID}.${ext}`), 'utf8')) };
+}
+const runBody = (action, extra = {}) => ({ action, id: RID, startedAt: RSTART, label: 'a test run', ...extra });
+
+test('cancel-run writes the cancel mark and one log row, and says it is cancelling', async () => {
+  const f = runFixture();
+  const r = await f.a.run(runBody('cancel-run'));
+  assert.equal(r.ok, true);
+  assert.match(r.message, /^Cancelling\./);
+  assert.equal(f.mark('cancel').by, 'operator');
+  assert.equal(f.rows.length, 1);
+  assert.deepEqual([f.rows[0].action, f.rows[0].id, f.rows[0].label, f.rows[0].startedAt], ['cancel-run', RID, 'a test run', RSTART]);
+});
+
+test('slow-run writes the slow mark, normal-run takes it away', async () => {
+  const f = runFixture();
+  const r = await f.a.run(runBody('slow-run'));
+  assert.equal(r.ok, true);
+  assert.match(r.message, /slow/i);
+  assert.equal(f.has('slow'), true);
+  assert.equal(f.has('cancel'), false);
+  // the wrapper has answered: now it is slowed down, so normal speed is possible and slow is not
+  const slowed = runFixture({ ...CTL_OK, slow: true });
+  slowed.dir && writeFileSync(join(slowed.dir, `lease-${RID}.slow`), '{}');
+  const again = await slowed.a.run(runBody('slow-run'));
+  assert.equal(again.ok, false);
+  assert.equal(again.message, 'It is slowed down already.');
+  const back = await slowed.a.run(runBody('normal-run'));
+  assert.equal(back.ok, true);
+  assert.equal(slowed.has('slow'), false);
+  assert.deepEqual(slowed.rows.map((x) => x.action), ['normal-run']);
+});
+
+test('normal speed at normal speed is refused in one sentence and nothing is written or logged', async () => {
+  const f = runFixture();
+  const r = await f.a.run(runBody('normal-run'));
+  assert.equal(r.ok, false);
+  assert.equal(r.message, 'It runs at normal speed already.');
+  assert.equal(f.rows.length, 0);
+});
+
+test('a job that has ended, or another run with the same id, is refused and nothing is written', async () => {
+  const f = runFixture();
+  f.setStatus({ ok: true, queue: [], resources: [{ name: 'box', holders: [] }] });
+  const gone = await f.a.run(runBody('cancel-run'));
+  assert.equal(gone.ok, false); assert.equal(gone.code, 'gone');
+  assert.match(gone.message, /ended already, so there is nothing to cancel/);
+  const other = runFixture(CTL_OK, { start: RSTART + 1 });
+  const r = await other.a.run(runBody('cancel-run'));
+  assert.equal(r.ok, false); assert.equal(r.code, 'gone');
+  assert.match(r.message, /earlier run of this job/);
+  assert.equal(other.has('cancel'), false);
+  assert.equal(other.rows.length + f.rows.length, 0);
+});
+
+test('a job the page showed that ended between the reading and the write: the queue says ended, in plain words, and no mark stays', async () => {
+  const f = runFixture();
+  const r = await createActions({ dir: f.dir, readStatus: () => ({ ok: true, queue: [], resources: [{ name: 'box', holders: [{ id: RID, startedAt: RSTART, control: { can: { cancel: true, slow: true }, why: {}, state: 'running' } }] }] }), log: () => true, ops: { 'cancel-run': (d, id, o) => { rmSync(join(d, `lease-${id}.json`)); return setLeaseCancel(d, id, o); } } }).run(runBody('cancel-run'));
+  assert.equal(r.ok, false); assert.equal(r.code, 'gone');
+  assert.match(r.message, /ended already/);
+  assert.equal(f.has('cancel'), false);
+});
+
+test('a job with no control record: every action says it was started by a version that cannot be stopped or slowed down', async () => {
+  const f = runFixture(null);
+  for (const a of ['cancel-run', 'slow-run']) {
+    const r = await f.a.run(runBody(a));
+    assert.equal(r.ok, false); assert.equal(r.code, 'not-possible');
+    assert.equal(r.message, "This job was started by a version that can't be stopped or slowed down here.");
+  }
+  assert.equal(f.rows.length, 0);
+});
+
+test('a wrapper that says it cannot (no job object, not Windows, no speed control) gets the plain sentence of its code', async () => {
+  const cases = [['no-job', "The queue can't see all processes of this job, so it can't be stopped or slowed down here."],
+    ['not-windows', 'Stopping or slowing down a running job works only on Windows.'], ['no-slow', "The queue can't change the speed of this job."]];
+  for (const [code, text] of cases) {
+    const f = runFixture({ ...CTL_OK, can: { cancel: false, slow: false }, why: { cancel: code, slow: code } });
+    for (const a of ['cancel-run', 'slow-run']) {
+      const r = await f.a.run(runBody(a));
+      assert.equal(r.ok, false); assert.equal(r.message, text, `${code} ${a}`);
+    }
+    assert.equal(f.has('cancel') || f.has('slow'), false);
+  }
+});
+
+test('the queue\'s own refusal codes each turn into one plain sentence (ledger says not-possible, no-ctl, ended, io, bad-id, busy)', async () => {
+  const f = runFixture();
+  const say = (code, error) => createActions({ dir: f.dir, readStatus: () => ({ ok: true, queue: [], resources: [{ name: 'box', holders: [{ id: RID, startedAt: RSTART, control: { state: 'running', can: { cancel: true, slow: true }, why: {} } }] }] }), log: () => true, ops: { 'cancel-run': () => ({ ok: false, code, error }) } }).run(runBody('cancel-run'));
+  assert.equal((await say('no-ctl')).message, "This job was started by a version that can't be stopped or slowed down here.");
+  assert.equal((await say('not-possible', 'no-job')).message, "The queue can't see all processes of this job, so it can't be stopped or slowed down here.");
+  assert.match((await say('ended')).message, /ended already/);
+  assert.match((await say('io', 'the ledger is not writable (EPERM)')).message, /could not be written to just now, so nothing was changed\. Try again/);
+  assert.match((await say('bad-id')).message, /not valid/);
+  assert.equal((await say('busy')).message, 'The queue is busy. Try again.');
+  assert.equal((await say('other', 'something odd\nsecond line')).message, 'something odd');
+  assert.match((await say('whatever')).message, /did not accept the change/);
+});
+
+test('a job already being cancelled cannot be cancelled again or slowed down, and its normal-speed request is refused too', async () => {
+  const f = runFixture({ ...CTL_OK, state: 'cancelling', req: 5 });
+  assert.equal((await f.a.run(runBody('cancel-run'))).message, 'It is being cancelled already.');
+  assert.match((await f.a.run(runBody('slow-run'))).message, /being cancelled/);
+  assert.match((await f.a.run(runBody('normal-run'))).message, /being cancelled/);
+  assert.equal(f.rows.length, 0);
+});
+
+test('a log that cannot be written stops a running-job action before anything is written', async () => {
+  const f = runFixture();
+  const a = createActions({ dir: f.dir, readStatus: () => ({ ok: true, queue: [], resources: [{ name: 'box', holders: [{ id: RID, startedAt: RSTART, control: { state: 'running', can: { cancel: true, slow: true }, why: {} } }] }] }), log: () => false });
+  const r = await a.run(runBody('cancel-run'));
+  assert.equal(r.ok, false); assert.equal(r.code, 'log-failed');
+  assert.equal(f.has('cancel'), false);
+});
+
+test('bad requests for a running job are refused before the queue is read', async () => {
+  const f = runFixture();
+  let reads = 0;
+  const a = createActions({ dir: f.dir, readStatus: () => { reads += 1; return {}; }, log: () => true });
+  assert.equal((await a.run({ action: 'cancel-run', id: 'nope', startedAt: RSTART })).code, 'bad-request');
+  assert.equal((await a.run({ action: 'cancel-run', id: RID })).code, 'bad-request');
+  assert.equal((await a.run({ action: 'cancel-run', id: RID, startedAt: 'x' })).code, 'bad-request');
+  assert.equal(reads, 0);
+});
+
+test('an unreadable queue changes nothing and says to try again', async () => {
+  const f = runFixture();
+  f.setStatus({ ok: false, error: 'x' });
+  const r = await f.a.run(runBody('slow-run'));
+  assert.equal(r.ok, false); assert.equal(r.code, 'unreadable');
+  assert.match(r.message, /Try again/);
+});
+
+test('the real log: control.jsonl gets one row for a running job too', async () => {
+  const f = runFixture();
+  const a = createActions({ dir: f.dir, readStatus: () => ({ ok: true, queue: [], resources: [{ name: 'box', holders: [{ id: RID, label: 'a test run', startedAt: RSTART, control: { state: 'running', can: { cancel: true, slow: true }, why: {} } }] }] }) });
+  assert.equal((await a.run(runBody('slow-run'))).ok, true);
+  const row = JSON.parse(readFileSync(join(f.dir, 'control.jsonl'), 'utf8').trim());
+  assert.deepEqual([row.action, row.id, row.startedAt], ['slow-run', RID, RSTART]);
+});
+
+// the route: the same checks as for waiting jobs, with the real actions behind it
+async function bootRun({ enabled = true } = {}) {
+  const f = runFixture();
+  const srv = await startQueueServer({
+    readStatus: () => ({ ok: true, queue: [], resources: [{ name: 'box', holders: [{ id: RID, label: 'a test run', startedAt: RSTART, control: { state: 'running', can: { cancel: true, slow: true }, why: {} } }] }] }),
+    buildView: () => ({ v: 1, ok: true, at: 1, waiting: [], running: [] }),
+    pageDir: f.dir, key: 'k'.repeat(32), idleMs: 60_000, startMs: 60_000,
+    actions: createActions({ dir: f.dir, readStatus: () => ({ ok: true, queue: [], resources: [{ name: 'box', holders: [{ id: RID, label: 'a test run', startedAt: RSTART, control: { state: 'running', can: { cancel: true, slow: true }, why: {} } }] }] }), log: () => true }),
+    controls: { enabled, why: 'View only: test.' },
+  });
+  const send = (opts = {}) => new Promise((resolve) => {
+    const data = JSON.stringify(opts.body ?? runBody('slow-run'));
+    const r = request({
+      host: '127.0.0.1', port: srv.port, path: '/api/action', method: 'POST',
+      headers: {
+        host: opts.host ?? `127.0.0.1:${srv.port}`, 'x-queue-key': opts.key === undefined ? srv.key : opts.key,
+        ...(opts.origin === null ? {} : { origin: opts.origin ?? `http://127.0.0.1:${srv.port}` }),
+        'content-type': 'application/json', 'content-length': Buffer.byteLength(data),
+      },
+    }, (res) => { let t = ''; res.on('data', (c) => { t += c; }); res.on('end', () => resolve({ status: res.statusCode, json: (() => { try { return JSON.parse(t); } catch { return null; } })() })); });
+    r.on('error', () => resolve({ status: 0 }));
+    r.end(data);
+  });
+  return { f, srv, send, close: () => srv.close() };
+}
+
+test('POST /api/action for a running job: the right key, host and origin pass; wrong ones and view only write no mark', async () => {
+  const t = await bootRun();
+  const bad = [{ host: 'evil.example:80' }, { key: 'wrong' }, { key: null }, { origin: 'http://evil.example' }, { origin: null }];
+  for (const o of bad) assert.equal((await t.send(o)).status, 403, JSON.stringify(o));
+  assert.equal(t.f.has('slow'), false, 'nothing was written by a refused request');
+  const ok = await t.send({});
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json.ok, true);
+  assert.equal(t.f.has('slow'), true);
+  const refused = await t.send({ body: runBody('cancel-run', { startedAt: RSTART + 7 }) });
+  assert.equal(refused.status, 409);
+  assert.equal(refused.json.code, 'gone');
+  assert.ok(refused.json.view, 'the view comes back with a refusal too');
+  await t.close();
+  const v = await bootRun({ enabled: false });
+  const r = await v.send({ body: runBody('cancel-run') });
+  assert.equal(r.status, 403); assert.equal(r.json.code, 'view-only');
+  assert.equal(v.f.has('cancel'), false);
+  await v.close();
 });

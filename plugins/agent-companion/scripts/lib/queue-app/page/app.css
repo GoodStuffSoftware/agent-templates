@@ -260,6 +260,12 @@ details[open] > .sum::after, .outside[open] > summary::after { transform: rotate
 .ctl-ask .ask-text { margin: 0 0 6px; line-height: 1.4; }
 .ctl-ask .ask-btns { display: flex; flex-wrap: wrap; gap: 6px; }
 .btn-danger { border-color: var(--bad); font-weight: 600; }
+/* A running job: Slow down with its one line under it, Normal speed, and Cancel set apart; the question is the waiting jobs' (.ctl-ask). */
+.ctl-slow { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; max-width: 100%; }
+.ctl-hint { margin: 0; max-width: 36ch; line-height: 1.35; overflow-wrap: anywhere; color: var(--muted); font-size: 0.82rem; }
+.ctl-btns { align-items: flex-start; }
+.ctl-ask .ask-text, .ctl-note, .ctl-msg { overflow-wrap: anywhere; max-width: 100%; }
+@media (max-width: 480px) { .ctl-slow { flex: 1 1 100%; } .ctl-hint { max-width: 100%; } .btn-cancel { margin-left: 0; } }
 /* Stop new jobs: in the head of the Waiting card; the strip above the lists says it and holds the way back. */
 .sec-head { min-height: 40px; }
 .stop-ctl { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; flex: none; }

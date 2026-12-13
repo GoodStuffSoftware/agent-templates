@@ -59,7 +59,7 @@ if (typeof document !== 'undefined') (() => {
 
   const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
     controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, deferredSince: null, pressed: false, hover: false, lastMove: null, pressTimer: 0, full: { shown: false, run: 0 },
-    ask: null, cancelling: new Set(), stopBusy: false, stopMsg: null,
+    ask: null, cancelling: new Set(), stopBusy: false, stopMsg: null, runResult: null, runTimer: 0,
     endAsk: null, endBusy: false, endMsg: null, endNotes: null, endTimer: 0, outDeferred: null, outSince: null, outHover: false, outMove: null, outFresh: false, outAgain: false, lastOut: null, listHover: false, outOrder: null };
 
   // ---------- small helpers ----------
@@ -307,7 +307,7 @@ if (typeof document !== 'undefined') (() => {
 
   // The question before something is done sits in the row, in place of the buttons: no browser dialog. One make for the cancel question and the
   // End question: text, the button that does it, "Keep it" (the safe answer; the opener puts focus on it), and Escape keeps it too.
-  function makeAsk(yesText, onYes, onKeep) {
+  function makeAsk(yesText, onYes, onKeep, keepText) {
     const ask = el('div', 'ctl-ask');
     ask.hidden = true;
     ask.setAttribute('role', 'group');
@@ -316,7 +316,7 @@ if (typeof document !== 'undefined') (() => {
     yes.type = 'button';
     yes.dataset.ask = 'yes';
     yes.addEventListener('click', onYes);
-    const no = el('button', 'btn', 'Keep it');
+    const no = el('button', 'btn', keepText || 'Keep it');
     no.type = 'button';
     no.dataset.ask = 'no';
     no.addEventListener('click', onKeep);
@@ -359,10 +359,11 @@ if (typeof document !== 'undefined') (() => {
       // Controls. Each action is one button made from the job's `actions` list (see updateControls), so a new action needs no change here.
       const ctl = el('div', 'ctl');
       // The question before a cancel sits in the row, in place of the buttons: no browser dialog.
-      const ask = makeAsk('Cancel the job', () => { if (li.dataset.busy !== '1') confirmCancel(li); }, () => closeAsk(li, true));
+      const ask = makeAsk('Cancel the job', () => { if (li.dataset.busy !== '1') confirmCancel(li); }, () => closeAsk(li, true), kind === 'running' ? 'Keep it running' : 'Keep it');
       ctl.append(el('div', 'ctl-btns'), ask, el('p', 'ctl-msg small'), el('p', 'ctl-note muted small'));
+      li._kind = kind;
       d.append(sum);
-      if (kind === 'waiting') d.append(ctl);
+      d.append(ctl);
       d.append(facts);
       // The handle for dragging sits beside the row, outside the summary, so it never opens or closes the job.
       const actions = el('div', 'row-actions');
@@ -439,6 +440,7 @@ if (typeof document !== 'undefined') (() => {
       setText(fact(li, 'when'), since ? fmtClock(since, true) : 'not known');
       setText(fact(li, 'idle'), job.idleMs === null || job.idleMs === undefined ? 'not known' : `${fmtDur(job.idleMs)} ago`);
       if (kind === 'waiting') updateControls(li, job, now);
+      else updateRunControls(li, job, now);
     };
   }
 
@@ -516,24 +518,104 @@ if (typeof document !== 'undefined') (() => {
     for (const b of askBox.querySelectorAll('button')) setBusy(b, busy);
   }
 
+
+  // ---------- controls of a running job: Slow down / Normal speed, and Cancel with its question ----------
+
+  const SLOW_HINT = 'It keeps running with very little processor time and keeps its place in the queue.';
+  const RUN_ASK = 'Cancel this job? Everything it started ends now and its work so far is lost.';
+
+  function runMark(job) {
+    const c = job.control && typeof job.control === 'object' ? job.control : {};
+    if (app.cancelling.has(job.id) || c.cancelling) return 'Cancelling';
+    return typeof c.label === 'string' ? c.label : '';
+  }
+
+  function updateRunControls(li, job, now) {
+    li._job = job;
+    const c = job.control && typeof job.control === 'object' ? job.control : {};
+    const can = c.can && typeof c.can === 'object' ? c.can : {};
+    const why = c.why && typeof c.why === 'object' ? c.why : {};
+    const on = Boolean(app.controls.enabled);
+    const cancelling = app.cancelling.has(job.id) || c.cancelling === true;
+    const mark = li.querySelector('.mark');
+    const m = runMark(job);
+    setText(mark, m);
+    setHidden(mark, !m);
+    const showCancel = on && can.cancel === true && !cancelling;
+    const showSlow = on && can.slow === true && !cancelling;
+    const showNormal = on && can.normal === true && !cancelling;
+    if (app.ask === job.id && !showCancel) app.ask = null; // the job ended, is being cancelled or cannot be cancelled now: no question left to ask
+    const asking = app.ask === job.id;
+    const sig = JSON.stringify([showSlow, showNormal, showCancel]);
+    const btns = li.querySelector('.ctl-btns');
+    const askBox = li.querySelector('.ctl-ask');
+    const hadAsk = document.activeElement && askBox.contains(document.activeElement);
+    if (btns.dataset.sig !== sig) {
+      btns.dataset.sig = sig;
+      const had = document.activeElement && btns.contains(document.activeElement) ? document.activeElement.dataset.act : null;
+      const make = (name, text, cls) => {
+        const b = el('button', cls, text);
+        b.type = 'button';
+        b.dataset.act = name;
+        b.addEventListener('click', () => { if (name === 'cancel-run') openAsk(li); else doAction(li, li._job, name); });
+        return b;
+      };
+      const items = [];
+      if (showSlow) { // the button with its one line under it, so the line reads as the button's own
+        const g = el('div', 'ctl-slow');
+        g.append(make('slow-run', 'Slow down', 'btn'), el('p', 'ctl-hint muted small', SLOW_HINT));
+        items.push(g);
+      }
+      if (showNormal) items.push(make('normal-run', 'Normal speed', 'btn'));
+      if (showCancel) items.push(make('cancel-run', 'Cancel', 'btn btn-cancel'));
+      btns.replaceChildren(...items);
+      if (had) { const again = btns.querySelector('[data-act="' + had + '"]'); (again || btns.querySelector('button') || li.querySelector('summary')).focus({ preventScroll: true }); }
+    }
+    swapAsk(btns, askBox, asking, RUN_ASK);
+    if (hadAsk && !asking) (btns.querySelector('button') || li.querySelector('summary')).focus({ preventScroll: true });
+    // What it cannot do says why, once; what is going on with it (left alone, still running) comes with it.
+    const says = [];
+    if (!on) says.push(app.controls.why || 'View only.');
+    else if (!cancelling) for (const t of [why.cancel, why.slow]) if (typeof t === 'string' && t && !says.includes(t)) says.push(t);
+    for (const t of Array.isArray(c.notes) ? c.notes : []) if (typeof t === 'string' && t && !says.includes(t)) says.push(t);
+    setText(li.querySelector('.ctl-note'), says.join(' '));
+    const msg = app.msgs.get(job.id);
+    const live = msg && Date.now() - msg.at < MSG_MS ? msg : null;
+    const ctlMsg = li.querySelector('.ctl-msg');
+    setText(ctlMsg, live ? live.text : '');
+    ctlMsg.dataset.ok = live && live.ok ? '1' : '0';
+    setHidden(ctlMsg, !live);
+    const fail = li.querySelector('.fail');
+    setText(fail, live && !live.ok ? live.text : '');
+    setHidden(fail, !(live && !live.ok));
+    const busy = li.dataset.busy === '1';
+    for (const b of li.querySelectorAll('.ctl-btns button')) setBusy(b, busy);
+    for (const b of askBox.querySelectorAll('button')) setBusy(b, busy);
+  }
+
+  // The row's controls, whichever kind of row it is.
+  function paintControls(li, job, now) {
+    if (li._kind === 'running') updateRunControls(li, job, now); else updateControls(li, job, now);
+  }
+
   function openAsk(li) {
     const job = li._job;
     if (!job || li.dataset.busy === '1') return;
     app.ask = job.id;
-    updateControls(li, job, app.lastGoodAt || Date.now());
+    paintControls(li, job, app.lastGoodAt || Date.now());
     const no = li.querySelector('button[data-ask="no"]');
     if (no) no.focus({ preventScroll: true }); // the safe answer is the one with focus
   }
   function closeAsk(li, refocus) {
     const job = li._job;
     app.ask = null;
-    if (job) updateControls(li, job, app.lastGoodAt || Date.now());
-    if (refocus) { const b = li.querySelector('.ctl-btns button[data-act="cancel"]') || li.querySelector('summary'); if (b) b.focus({ preventScroll: true }); }
+    if (job) paintControls(li, job, app.lastGoodAt || Date.now());
+    if (refocus) { const b = li.querySelector('.ctl-btns button[data-act="' + (li._kind === 'running' ? 'cancel-run' : 'cancel') + '"]') || li.querySelector('summary'); if (b) b.focus({ preventScroll: true }); }
     flushDeferred();
   }
   function confirmCancel(li) {
     const job = li._job;
-    if (job) doAction(li, job, 'cancel');
+    if (job) doAction(li, job, li._kind === 'running' ? 'cancel-run' : 'cancel');
   }
 
   function setBusy(b, busy) {
@@ -561,16 +643,23 @@ if (typeof document !== 'undefined') (() => {
     if (name !== 'place') optimistic(li, name, job);
     let out;
     try {
-      const res = await post('/api/action', { action: name, id: job.id, queuedAt: job.queuedAt, label: job.label, ...extra });
+      const res = await post('/api/action', { action: name, id: job.id, queuedAt: job.queuedAt, startedAt: job.startedAt, label: job.label, ...extra });
       try { out = await res.json(); } catch (e) { out = null; }
       if (!out || typeof out !== 'object') out = { ok: false, message: `The queue app gave an unreadable answer (status ${res.status}). Nothing was changed.` };
     } catch (e) {
       out = { ok: false, message: 'The queue app did not answer, so nothing was changed.' };
     }
     delete li.dataset.busy;
-    if (name === 'cancel') {
+    // Whatever the answer carried (a view or not), the row's buttons are usable again now; a reading that follows may change them.
+    for (const b of li.querySelectorAll('button')) setBusy(b, false);
+    if (name === 'cancel' || name === 'cancel-run') {
       app.ask = null;
       if (out.ok === true) app.cancelling.add(job.id); // "Cancelling" stays until a reading no longer has the job
+      if (out.ok === true && name === 'cancel-run') {
+        const at = app.lastGood && Array.isArray(app.lastGood.running) ? app.lastGood.running.findIndex((j) => j.id === job.id) : -1;
+        clearTimeout(app.runTimer);
+        app.runResult = { id: job.id, text: out.message || 'Done.', ok: true, at: Math.max(0, at), goneAt: null };
+      }
     }
     app.msgs.set(job.id, { ok: out.ok === true, text: out.message || (out.ok ? 'Done.' : 'It could not be done.'), at: Date.now(), act: name });
     const view = out.view && typeof out.view === 'object' && out.view.ok !== false ? out.view : app.lastGood;
@@ -719,7 +808,7 @@ if (typeof document !== 'undefined') (() => {
       mode = 'stop';
       stripText = `New jobs are stopped until ${fmtHM(stop.until)}. Running jobs carry on.`;
       const nc = num(stop.notCovered) || 0;
-      if (nc > 0) stripText += ` ${plural(nc, 'job', 'jobs')} from an older version may still start.`;
+      if (nc > 0) stripText += ` ${nc === 1 ? '1 waiting job' : nc + ' waiting jobs'} can't be stopped from here and may still start.`;
     }
     // The answer to a refused stop or restart shows here for a while, in the same place.
     if (app.stopMsg && Date.now() - app.stopMsg.at < MSG_MS) stripText = app.stopMsg.text;
@@ -776,7 +865,7 @@ if (typeof document !== 'undefined') (() => {
   // The mouse or the keyboard is on an opened waiting job's buttons: the list must not move. See Steady.readingWaits.
   function onWaitingButtons() {
     const a = document.activeElement;
-    return Boolean(a && a.closest && a.closest('#waiting .ctl'));
+    return Boolean(a && a.closest && (a.closest('#waiting .ctl') || a.closest('#running .ctl')));
   }
   function readingMustWait() {
     return Steady.readingWaits({ drag: Boolean(app.drag), pressed: app.pressed, hover: app.hover, lastMove: app.lastMove, focus: onWaitingButtons() || app.ask !== null, since: app.deferredSince, now: Date.now() });
@@ -799,7 +888,7 @@ if (typeof document !== 'undefined') (() => {
     app.deferred = null;
     const at = num(view.at);
     app.controls = view.controls && typeof view.controls === 'object' ? view.controls : { enabled: false, why: '' };
-    setText(ui.ctlLine, app.controls.enabled ? 'Controls are on. Open a waiting job to move, pause or cancel it, or drag it by its handle.' : (app.controls.why || 'View only.'));
+    setText(ui.ctlLine, app.controls.enabled ? 'Controls are on. Open a waiting job to move, pause or cancel it, or drag it by its handle. Open a running job to slow it down or cancel it.' : (app.controls.why || 'View only.'));
     ui.ctlLine.dataset.mode = app.controls.enabled ? 'on' : 'view';
     if (view.ok === false) {
       setState('failed');
@@ -829,9 +918,21 @@ if (typeof document !== 'undefined') (() => {
     for (const k of Array.from(colorOf.keys())) if (!ids.has(k)) colorOf.delete(k);
 
     const waitingIds = new Set(waiting.map((j) => j.id));
-    if (app.ask !== null && !waitingIds.has(app.ask)) app.ask = null;
-    for (const id of Array.from(app.cancelling)) if (!waitingIds.has(id)) app.cancelling.delete(id);
-    syncList(ui.running, running, (j) => j.id, makeRow('running'), updateRow('running', now), ui.runningHead);
+    if (app.ask !== null && !waitingIds.has(app.ask) && !ids.has(app.ask)) app.ask = null;
+    for (const id of Array.from(app.cancelling)) if (!waitingIds.has(id) && !ids.has(id)) app.cancelling.delete(id);
+    // The answer to a Cancel stays readable: in the job's row, and in a row of its own, where the job was, for 20 s after it has gone.
+    const runItems = running.slice();
+    const rr = app.runResult;
+    if (rr && !ids.has(rr.id)) {
+      if (rr.goneAt === null) {
+        rr.goneAt = Date.now();
+        clearTimeout(app.runTimer);
+        app.runTimer = setTimeout(clearRunResult, END_GONE_MS);
+      }
+      runItems.splice(Math.min(rr.at, runItems.length), 0, { id: RUN_RESULT_KEY, result: true });
+    }
+    const upRun = updateRow('running', now);
+    syncList(ui.running, runItems, (j) => j.id, (j) => (j.result ? makeResultRow() : makeRow('running')()), (li, j) => (j.result ? updateRunResultRow(li) : upRun(li, j)), ui.runningHead);
     syncList(ui.waiting, waiting, (j) => j.id, makeRow('waiting'), updateRow('waiting', now), ui.waitingHead);
     setText(ui.runningEmpty, 'Nothing is running.');
     setText(ui.waitingEmpty, 'Nothing is waiting.');
@@ -1170,6 +1271,19 @@ if (typeof document !== 'undefined') (() => {
     return app.listHover || Array.from(ui.groups.querySelectorAll('details')).some((d) => d.open);
   }
 
+  const RUN_RESULT_KEY = '__run-result__';
+  function updateRunResultRow(li) {
+    const msg = li.querySelector('.end-msg');
+    const rr = app.runResult;
+    setText(msg, rr ? rr.text : '');
+    msg.dataset.ok = rr && rr.ok ? '1' : '0';
+    setHidden(msg, !rr);
+  }
+  function clearRunResult() {
+    clearTimeout(app.runTimer);
+    app.runResult = null;
+    if (app.lastGood) renderQueue(app.lastGood, true);
+  }
   function makeResultRow() {
     const li = el('li', 'row end-row');
     li.appendChild(makeEndMsg());
