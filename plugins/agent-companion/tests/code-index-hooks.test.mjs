@@ -32,7 +32,8 @@ function setup({ head = OLD_HEAD, anchors = true } = {}) {
   writeFileSync(join(root, 'src', 'a.js'), FILE_LINES);
   mkdirSync(indexDir(), { recursive: true });
   const db = openCodeDb({ path: join(indexDir(), 'code.db') });
-  const repo = db.prepare("INSERT INTO repo(common_dir, key, main_path, stack, seen_at) VALUES(?,?,?,?,?)").run(join(root, '.git'), 'o/demo', normPath(root), '[]', 1);
+  // The indexer stores common_dir through normPath (lower case and forward slashes on Windows) and viewNeed looks it up the same way: a raw join() path would never match there.
+  const repo = db.prepare("INSERT INTO repo(common_dir, key, main_path, stack, seen_at) VALUES(?,?,?,?,?)").run(normPath(join(root, '.git')), 'o/demo', normPath(root), '[]', 1);
   const rid = Number(repo.lastInsertRowid);
   const view = db.prepare("INSERT INTO view(repo_id, path, kind, head) VALUES(?,?,?,?)").run(rid, normPath(root), 'main', head);
   const vid = Number(view.lastInsertRowid);
