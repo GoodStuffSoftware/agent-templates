@@ -35,6 +35,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isCloudSession } from './context.mjs';
+import { scanPushEvidence } from './push-evidence.mjs';
 import { holdDenyMessage } from './release-watch-state.mjs';
 import { vitestOwnLimit, commandLineLimit } from './vitest-config.mjs';
 export const HEAVY_DENY_PREFIX = 'Heavy command ('; // the deny text starts with it; designed-denies.mjs lists it
@@ -560,7 +561,7 @@ function installClass(pm, args) {
   return null;
 }
 
-/** `git push` that will run a heavy pre-push hook. Returns 'push-gate', 'ci-local' (passes) or null. */
+/** `git push` that will run a heavy pre-push hook. Returns { class: 'push-gate', push } (see declaredPushClass), 'push-gate:self-leasing', 'ci-local' (passes) or null. */
 function pushClass(words, ctx) {
   const args = words.slice(1);
   let cwd = ctx.cwd;
@@ -599,7 +600,8 @@ function pushClass(words, ctx) {
   // agent-templates: the pre-push hook is ci-local, which holds its own lease.
   if (ctx.exists(join(base, 'scripts', 'ci-local.mjs'))) return 'ci-local';
   if (lightPrePushHook(ctx, hookFile)) return null;
-  return selfLeasingPrePushHook(ctx, hookFile) ? 'push-gate:self-leasing' : 'push-gate';
+  if (selfLeasingPrePushHook(ctx, hookFile)) return 'push-gate:self-leasing';
+  return { class: 'push-gate', push: { repo: gitDir ? dirname(gitDir) : null, base, hookFile, hookOverridden: hooksPath !== null } };
 }
 
 /** True for husky v9's generated stub: a hook folder named `_`, or a body that only sources `<dir>/h`. */
@@ -664,6 +666,32 @@ export function lightPrePushHook(ctx, file) {
   return commands > 0;
 }
 
+const slashKey = (p, win) => { const k = String(p).replace(/\\/g, '/').replace(/\/+$/, ''); return win ? k.toLowerCase() : k; };
+
+/**
+ * The class a push takes when its repository has an entry in `pushGate.repos` (main checkout folder -> class id).
+ * Returns { class } or, when the veto scan found end-to-end tooling or hit a limit, { class: 'push-gate', veto }.
+ * Anything it cannot tell (no entry, a bad entry, a class without a box, `-c core.hooksPath`, an unreadable hook, an error) is
+ * { class: 'push-gate' }, as before the setting existed.
+ */
+export function declaredPushClass(rules, push, { exists, read, platform = process.platform } = {}) {
+  const keep = { class: 'push-gate' };
+  try {
+    const repos = rules?.pushGate?.repos;
+    if (!push || !push.repo || !repos || typeof repos !== 'object' || push.hookOverridden || !push.hookFile) return keep;
+    const win = platform === 'win32';
+    const want = slashKey(push.repo, win);
+    const key = Object.keys(repos).find((k) => slashKey(k, win) === want);
+    const id = key === undefined ? undefined : repos[key];
+    if (typeof id !== 'string' || !id || id === 'push-gate') return keep;
+    if (boxOf(rules, id) < 1) return keep;
+    const ex = exists ?? existsSync;
+    const rd = read ?? ((f) => readFileSync(f, 'utf8'));
+    const { veto } = scanPushEvidence({ hookFile: push.hookFile, base: push.base, exists: ex, read: rd });
+    return veto ? { class: 'push-gate', veto } : { class: id };
+  } catch { return keep; }
+}
+
 /**
  * Classify one command's words. Returns { class } for a heavy command,
  * { pass: 'wrapped' | 'ci-local' } for one that must go through untouched, or null.
@@ -700,7 +728,7 @@ export function classifyWords(rawWords, ctx, depth = 0) {
     if (inner !== null) {
       const found = classifyText(inner, ctx, depth + 1);
       const heavy = found.heavy[0];
-      if (heavy) return { class: heavy.class, inner: true, ...(heavy.selfLeasing ? { selfLeasing: true } : {}) };
+      if (heavy) return { class: heavy.class, inner: true, ...(heavy.selfLeasing ? { selfLeasing: true } : {}), ...(heavy.push ? { push: heavy.push } : {}) };
       return found.passed.length ? { pass: found.passed[0] } : null;
     }
   }
@@ -742,7 +770,7 @@ export function classifyWords(rawWords, ctx, depth = 0) {
     return /^emulators:(?:start|exec)$/.test(targs.find((a) => !isFlag(a)) ?? '') ? { class: 'fs-emulator' } : null;
   }
   if (tool === 'cap') return ['sync', 'build', 'run'].includes(targs[0]) ? { class: 'gradle' } : null;
-  if (tool === 'git') { const c = pushClass(words, ctx); return c === 'ci-local' ? { pass: 'ci-local' } : c === 'push-gate:self-leasing' ? { class: 'push-gate', selfLeasing: true } : c ? { class: c } : null; }
+  if (tool === 'git') { const c = pushClass(words, ctx); return c === 'ci-local' ? { pass: 'ci-local' } : c === 'push-gate:self-leasing' ? { class: 'push-gate', selfLeasing: true } : c ? (typeof c === 'string' ? { class: c } : c) : null; }
   if (tool === 'node') {
     if (targs.includes('--test')) {
       const files = positionals(targs, new Set(['--test-concurrency', '--test-name-pattern', '--test-reporter', '--import', '--require', '-r', '--test-reporter-destination']));
@@ -825,7 +853,7 @@ export function classifyText(command, ctx, depth = 0) {
     try { r = classifyWords(wordsOf(seg.text), ctx, depth); } catch { r = null; }
     if (!r) continue;
     if (r.pass) { out.passed.push(r.pass); continue; }
-    if (r.class) out.heavy.push({ class: r.class, start: seg.start, end: seg.end, ...(r.selfLeasing ? { selfLeasing: true } : {}) });
+    if (r.class) out.heavy.push({ class: r.class, start: seg.start, end: seg.end, ...(r.selfLeasing ? { selfLeasing: true } : {}), ...(r.push ? { push: r.push } : {}) });
   }
   return out;
 }
@@ -1208,6 +1236,15 @@ export function rewriteNote(weight, classes) {
   return t.length <= REWRITE_NOTE_MAX ? t : make(classes.join(', ')).slice(0, REWRITE_NOTE_MAX);
 }
 
+/** Rewrite note for a push whose pushGate.repos entry was ignored: names the word and file, within REWRITE_NOTE_MAX. */
+export function vetoRewriteNote(veto) {
+  const make = (v) => `Queued as push-gate: pushGate.repos entry ignored (${v}).`;
+  const t = make(veto);
+  if (t.length <= REWRITE_NOTE_MAX) return t;
+  const m = /^(.+) in (.+)$/.exec(veto);
+  return m ? make(`${m[1]} in ${basename(m[2])}`).slice(0, REWRITE_NOTE_MAX) : t.slice(0, REWRITE_NOTE_MAX);
+}
+
 const boxOf = (rules, id) => {
   const c = (rules?.classes ?? []).find((x) => x.id === id);
   return c ? Math.max(0, Math.trunc(c.box ?? 0)) : 0;
@@ -1259,6 +1296,14 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
       if (!heavy.length) return { ...none, note: SELF_LEASE_NOTE };
     }
     if (!heavy.length) return none;
+    // A repository named in pushGate.repos takes that class instead of push-gate, unless the hook shows end-to-end tooling.
+    let vetoed = null;
+    heavy = heavy.map((h) => {
+      if (h.class !== 'push-gate' || !h.push) return h;
+      const d = declaredPushClass(rules, h.push, { exists, read });
+      if (d.veto && !vetoed) vetoed = d.veto;
+      return d.class === h.class ? h : { ...h, class: d.class };
+    });
     const classes = [...new Set(heavy.map((h) => h.class))];
     const heldText = holdDenyMessage('this heavy command', payload);
     if (heldText) return { action: 'deny', classes, command: null, text: heldText, held: true };
@@ -1273,13 +1318,13 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     const losesCwd = mode === 'rewrite' && canRewrite && wrapLosesCwd(command, shell);
     const effective = mode === 'rewrite' && (!canRewrite || losesCwd) ? 'deny' : mode;
     if (effective === 'rewrite') {
-      return { action: 'rewrite', classes, command: wrapped, text: rewriteNote(weight, classes) };
+      return { action: 'rewrite', classes, command: wrapped, text: vetoed ? vetoRewriteNote(vetoed) : rewriteNote(weight, classes) };
     }
     const big = classes.some((c) => ['e2e', 'e2e-spec', 'push-gate', 'vitest-full', 'node-test-full', 'emulator', 'test-suite'].includes(c));
     const how = `Run it through the machine-wide resource queue so agents do not overload the box. Exact command to run instead:\n${wrapped}\n`;
     const bg = big ? 'For a full suite also pass run_in_background: true, since time spent waiting in the queue counts against the 10-minute foreground limit. ' : '';
     if (effective === 'hint') {
-      return { action: 'hint', classes, command: wrapped, text: `Heavy command (${weight}). ${how}${bg}`.trim() };
+      return { action: 'hint', classes, command: wrapped, text: `Heavy command (${weight}). ${vetoed ? `The pushGate.repos entry was ignored (${vetoed}). ` : ''}${how}${bg}`.trim() };
     }
     const why = !(mode === 'rewrite') ? ''
       : losesCwd ? ' (not rewritten: it changes directory after its first step, and inside the queue that change would not last past this call)'
@@ -1290,7 +1335,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     try { listed = (await import('./project-commands.mjs')).listedCommandFor(classes, cwd).trim(); } catch { /* fail open */ }
     return {
       action: 'deny', classes, command: wrapped,
-      text: `${HEAVY_DENY_PREFIX}${weight}) not run${why}. ${how}${bg}${listed ? `${listed} ` : ''}Prefix RESOURCE_QUEUE=0 only when the queue itself is broken.`,
+      text: `${HEAVY_DENY_PREFIX}${weight}) not run${why}. ${vetoed ? `The pushGate.repos entry was ignored (${vetoed}). ` : ''}${how}${bg}${listed ? `${listed} ` : ''}Prefix RESOURCE_QUEUE=0 only when the queue itself is broken.`,
     };
   } catch { return none; }
 }
