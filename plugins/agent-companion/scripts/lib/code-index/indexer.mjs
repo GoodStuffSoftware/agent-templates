@@ -111,7 +111,8 @@ function viewKind(db, info, repoId) {
 function upsertView(db, repoId, root, kind, info, base, now, building = false) {
   const path = normPath(root);
   const row = db.prepare('SELECT view_id, state FROM view WHERE path = ?').get(path);
-  const state = building && row?.state !== 'live' ? 'building' : 'live';
+  // A view some job is building stays building whoever touches it: the pass that finishes it (last transaction of reindexViewLocked) makes it live.
+  const state = (building && row?.state !== 'live') || row?.state === 'building' ? 'building' : 'live';
   if (row) {
     db.prepare('UPDATE view SET repo_id=?, kind=?, branch=?, head=?, base=?, synced_at=?, state=? WHERE view_id=?')
       .run(repoId, kind, info.branch || null, info.head || null, base || null, now, state, row.view_id);
@@ -391,7 +392,7 @@ async function reindexViewLocked(db, root, opts) {
   }
   transaction(db, () => {
     setMeta(db, 'last_index_at', String(now));
-    if (opts.building === true) db.prepare("UPDATE view SET state = 'live' WHERE view_id = ? AND state = 'building'").run(viewId);
+    db.prepare("UPDATE view SET state = 'live' WHERE view_id = ? AND state = 'building'").run(viewId);
     if (retok) markViewTokenized(db, viewId); // a file the pass could not re-tokenize was dropped from the view (applyWork), so nothing stale is left
     clearRetokFailure(db, viewId);
   });

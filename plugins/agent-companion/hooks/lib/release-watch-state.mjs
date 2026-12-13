@@ -88,6 +88,50 @@ export function readRows() {
 // ---- flag ----
 export function readFlag() { return readJson(paths().flag); }
 export function flagIsOpen(f = readFlag()) { return !!(f && Array.isArray(f.flags) && f.flags.length && !f.clearedAt); }
+
+// 0.36.20: what each flag of an open episode says about itself, read from the flag and, for a flag stored before it carried this, from the checks file.
+// A flag now stores `flaggedOn` (the releases whose own window flagged it), `raisedAt` (when this flag first appeared in the episode, not the episode's start)
+// and its own check and window. A flag stored earlier is read, never rewritten:
+//  - release: `flaggedOn`; else the release of `versions` (the values per release at that check) with the highest value (every metric flags when it is high). With
+//    neither, the stored `version` stands only when the check that raised it had one release in its chain (or there is no check row to tell otherwise: `releaseBasis`
+//    'stored'); a chain of several releases and no value per release cannot be placed: `release` is null and `releaseBasis` 'unplaced'. (Before 0.36.20 the stored version
+//    was the oldest release due at the check, so a number measured on 0.36.18 sat under 0.36.17.)
+//  - window and check: the stored pair, else those of the check row that raised it (the last row of this episode with the same name and value). A stored check without a
+//    stored window is not trusted (an older stamp could carry the label of another check), so the pair comes from the row; with no such row the stored values stay.
+//  - raisedAt: the first row of the run of checks that raised this flag on this release, walking back from that row; a check that raised it on another release starts a new run.
+export function resolveFlags(flag, rows = readRows()) {
+  if (!flag || !Array.isArray(flag.flags)) return [];
+  const peak = (v) => { const e = Object.entries(v && typeof v === 'object' ? v : {}).filter(([, n]) => typeof n === 'number'); return e.length ? e.sort((a, b) => b[1] - a[1])[0][0] : null; };
+  // The release of one flag as one check (or the flag file) shows it: [release, basis].
+  const place = (x, row, fallback) => {
+    if (Array.isArray(x.flaggedOn) && x.flaggedOn.length) return [x.flaggedOn[x.flaggedOn.length - 1], 'flaggedOn'];
+    const p = peak(x.versions); if (p) return [p, 'versions'];
+    const chain = row && row.byVersion && typeof row.byVersion === 'object' ? Object.keys(row.byVersion).length : null;
+    if (chain != null && chain > 1) return [null, 'unplaced'];
+    const v = x.version ?? (row && row.version) ?? fallback ?? null;
+    return v ? [v, 'stored'] : [null, 'unplaced'];
+  };
+  const opened = Date.parse(flag.openedAt) || 0;
+  const ep = (Array.isArray(rows) ? rows : []).filter((r) => r && r.event === 'check' && Array.isArray(r.flags) && Date.parse(r.at) >= opened - 1000);
+  return flag.flags.map((x) => {
+    let hit = -1; ep.forEach((r, i) => { if (r.flags.some((y) => y.name === x.name && y.value === x.value)) hit = i; });
+    const row = hit >= 0 ? ep[hit] : null;
+    const [release, releaseBasis] = place(x, row, flag.version);
+    const flaggedOn = Array.isArray(x.flaggedOn) && x.flaggedOn.length ? x.flaggedOn : (release ? [release] : []);
+    let raisedAt = x.raisedAt ?? null;
+    if (!raisedAt && row) {
+      let run = null; let rel;
+      for (let i = 0; i <= hit; i++) {
+        const y = ep[i].flags.find((z) => z.name === x.name); if (!y) continue;
+        const r = place(y, ep[i], null)[0];
+        if (run == null || r !== rel) { run = ep[i].at; rel = r; }
+      }
+      raisedAt = run;
+    }
+    const own = x.window ? { window: x.window, check: x.check } : row && row.window ? { window: row.window, check: row.label ?? x.check } : { ...(x.window ? { window: x.window } : {}), check: x.check };
+    return { ...x, release, releaseBasis, flaggedOn, raisedAt: raisedAt ?? flag.openedAt ?? null, ...(own.window ? { window: own.window } : {}), ...(own.check != null ? { check: own.check } : {}) };
+  });
+}
 // 0.31.87: every write of the flag file is a read-modify-write under the flag's lock (the same lock the reminder stamp takes), with the read INSIDE the lock:
 // an ack, a noteShown, a dismissal and a candidate stamp from other processes would otherwise overwrite one another from a stale read. The lock does not nest
 // (a second take of the same path waits out its 1.5 s and then runs unlocked), so no function holding it calls another that takes it. Fails open like locked().
@@ -175,7 +219,10 @@ function openFlagLocked({ version, T, chain, check, flags, window, at = now() } 
     // 0.36.19: each flag keeps the release, check and window it was measured on. A later check of another release adds its own flags beside an open one;
     // it never relabels the open ones (a number measured on one release was shown under the next).
     const stamp = (f, v, c, w) => ({ ...f, version: f.version ?? v ?? null, check: f.check ?? c ?? null, ...((f.window ?? w) ? { window: f.window ?? w } : {}) });
-    const freshS = fresh.map((f) => stamp(f, version, check, window));
+    // 0.36.20: a flag's own start. A flag that is already open on the same release keeps the start it had (resolved from the checks file when it was stored without one); any other starts now.
+    const oldR = new Map(open ? resolveFlags(old).map((o) => [o.name, o]) : []);
+    const startOf = (f) => { const o = oldR.get(f.name); return f.raisedAt ?? (o && o.release === (f.flaggedOn && f.flaggedOn.length ? f.flaggedOn[f.flaggedOn.length - 1] : f.version ?? version ?? null) && o.raisedAt ? o.raisedAt : iso(at)); };
+    const freshS = fresh.map((f) => ({ ...stamp(f, version, check, window), raisedAt: startOf(f) }));
     const merged = open ? [...old.flags.filter((o) => !freshS.some((f) => f.name === o.name)).map((o) => stamp(o, old.version, old.check, old.window)), ...freshS] : freshS;
     // The top-level release, T, check and window all come from ONE check: the open flag's own when there is one, else this check's. (A mix of the two named a window the release was not measured on.)
     const top = open ? { version: old.version ?? null, T: old.T ?? null, check: old.check ?? null, window: old.window } : { version: version ?? null, T: T ?? null, check: check ?? null, window };

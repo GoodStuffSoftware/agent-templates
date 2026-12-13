@@ -1,4 +1,5 @@
 // The shared reading of "this final message is a planned handoff" (0.36.20): hooks/lib/handoff-final.mjs, used by the SubagentStop hook and release-watch.
+import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { plannedHandoff, createEvidence, bashHandoffNames, bashMdNames, psMdNames, handoffNamesIn, statusOf, plannedFinal, isWorkCall, shellIsWork } from '../hooks/lib/handoff-final.mjs';

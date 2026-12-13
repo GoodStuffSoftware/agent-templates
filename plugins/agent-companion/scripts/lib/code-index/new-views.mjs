@@ -46,10 +46,10 @@ export function viewNeed(db, cwd) {
   } catch { return { state: 'not-indexed', root }; }
 }
 
-/** The repo's main view (the copy an answer falls back on), or null. */
+/** The repo's live main view (the copy an answer falls back on), or null: another checkout's copy is never passed off as the main checkout's. */
 export function mainViewOf(db, repoId) {
   try {
-    return db.prepare("SELECT v.view_id, v.repo_id, v.path, v.kind, v.branch, v.head, v.synced_at, r.key AS repo_key, r.main_path, r.stack FROM view v JOIN repo r ON r.repo_id = v.repo_id WHERE v.repo_id = ? AND v.state = 'live' AND r.excluded = 0 ORDER BY (v.kind = 'main') DESC, v.view_id LIMIT 1").get(repoId) || null;
+    return db.prepare("SELECT v.view_id, v.repo_id, v.path, v.kind, v.branch, v.head, v.synced_at, r.key AS repo_key, r.main_path, r.stack FROM view v JOIN repo r ON r.repo_id = v.repo_id WHERE v.repo_id = ? AND v.state = 'live' AND v.kind = 'main' AND r.excluded = 0 ORDER BY v.view_id LIMIT 1").get(repoId) || null;
   } catch { return null; }
 }
 

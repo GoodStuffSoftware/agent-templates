@@ -72,7 +72,7 @@ never held out. The registry gains three fields so each feature can state a metr
    that match a filter, not only denials. Same Poisson lower bound as before; one event already gives a bound above 0.
 2. **E2, `holdout.outcome` = `{ counter, unitsPer }`.** A holdout compares a per-session counter between the held-out and
    control arms. `unitsPer` converts the difference into units, reported as a share of usage. The status rule is
-   unchanged (30 treated sessions, 90% interval), with one addition in 0.36.20: a trial may give a verdict only when its sample can show the size that matters (see addendum 2026-12-13, below). Counters: `git_state_calls`, `noop_wakes`, `post_compact_rereads`,
+   unchanged (30 treated sessions, and since 0.36.20 30 normal ones, 90% interval), with one addition in 0.36.20: a trial may give a verdict only when its sample can show the size that matters (see addendum 2026-12-13, below). Counters: `git_state_calls`, `noop_wakes`, `post_compact_rereads`,
    `memory_file_reads`, `dialog_queue_minutes`, `review_fix`, `redo_followons`, `corrections` (used by `struggle_detector`
    and `knowledge_capture`). A counter whose `unitsPer` is a placeholder (`struggle_detector`, `knowledge_capture`,
    `question_dialog`) carries `placeholder: true`: its outcome is `report_only` and its status falls back to the usage

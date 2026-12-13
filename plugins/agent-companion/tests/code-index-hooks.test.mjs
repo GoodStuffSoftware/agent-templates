@@ -32,7 +32,8 @@ function setup({ head = OLD_HEAD, anchors = true } = {}) {
   writeFileSync(join(root, 'src', 'a.js'), FILE_LINES);
   mkdirSync(indexDir(), { recursive: true });
   const db = openCodeDb({ path: join(indexDir(), 'code.db') });
-  const repo = db.prepare("INSERT INTO repo(common_dir, key, main_path, stack, seen_at) VALUES(?,?,?,?,?)").run(join(root, '.git'), 'o/demo', normPath(root), '[]', 1);
+  // The indexer stores common_dir through normPath (lower case and forward slashes on Windows) and viewNeed looks it up the same way: a raw join() path would never match there.
+  const repo = db.prepare("INSERT INTO repo(common_dir, key, main_path, stack, seen_at) VALUES(?,?,?,?,?)").run(normPath(join(root, '.git')), 'o/demo', normPath(root), '[]', 1);
   const rid = Number(repo.lastInsertRowid);
   const view = db.prepare("INSERT INTO view(repo_id, path, kind, head) VALUES(?,?,?,?)").run(rid, normPath(root), 'main', head);
   const vid = Number(view.lastInsertRowid);
@@ -326,20 +327,35 @@ test('H3 findRoot: code_index_projects unset, empty and listed (an empty list ma
   } finally { s.cleanup(); }
 });
 
-test('H4 SessionStart: no view row, or no code.db at all, kicks one debounced first build', async () => {
+test('H4 SessionStart: no view row kicks the single-folder view job; an unindexed repository, or no code.db at all, kicks one debounced first build', async () => {
+  // 0.36.20: a checkout of an already indexed repository without a view of its own (a new worktree) gets `view`, not a whole-repository `build`.
   const s = setup();
   try {
     const db = openCodeDb({ path: join(indexDir(), 'code.db') });
     db.exec('DELETE FROM anchor; DELETE FROM view_file; DELETE FROM view');
     closeDb(db);
     await onSessionStart(start(s), { now: Date.now() });
-    assert.deepEqual(s.kicksNow().slice(0, 1), [['build', '--background', '--root', s.root]]);
-    assert.ok(!s.kicksNow().some((k) => k[0] === 'catchup'), 'catch-up cannot create a view');
+    assert.deepEqual(s.kicksNow().slice(0, 1), [['view', '--root', s.root]]);
+    assert.ok(!s.kicksNow().some((k) => k[0] === 'catchup' || k[0] === 'build'), 'catch-up cannot create a view; the repository is indexed, so no whole build');
     await onSessionStart(start(s, { session_id: 'sess-2' }), { now: Date.now() + 1000 });
-    assert.equal(s.kicksNow().filter((k) => k[0] === 'build').length, 1, 'debounced for an hour');
+    assert.equal(s.kicksNow().filter((k) => k[0] === 'view').length, 1, 'debounced');
     await onSessionStart(start(s, { session_id: 'sess-3' }), { now: Date.now() + 2 * 3600 * 1000 });
-    assert.equal(s.kicksNow().filter((k) => k[0] === 'build').length, 2, 'and again after it');
+    assert.equal(s.kicksNow().filter((k) => k[0] === 'view').length, 2, 'and again after it');
   } finally { s.cleanup(); }
+  // The repository is not indexed at all (no repo row): the first whole build, debounced for an hour.
+  const s1 = setup();
+  try {
+    const db = openCodeDb({ path: join(indexDir(), 'code.db') });
+    db.exec('DELETE FROM anchor; DELETE FROM view_file; DELETE FROM view; DELETE FROM repo');
+    closeDb(db);
+    await onSessionStart(start(s1), { now: Date.now() });
+    assert.deepEqual(s1.kicksNow().slice(0, 1), [['build', '--background', '--root', s1.root]]);
+    assert.ok(!s1.kicksNow().some((k) => k[0] === 'catchup' || k[0] === 'view'), 'catch-up cannot create a view');
+    await onSessionStart(start(s1, { session_id: 'sess-2' }), { now: Date.now() + 1000 });
+    assert.equal(s1.kicksNow().filter((k) => k[0] === 'build').length, 1, 'debounced for an hour');
+    await onSessionStart(start(s1, { session_id: 'sess-3' }), { now: Date.now() + 2 * 3600 * 1000 });
+    assert.equal(s1.kicksNow().filter((k) => k[0] === 'build').length, 2, 'and again after it');
+  } finally { s1.cleanup(); }
   const s2 = setup();
   try {
     rmSync(join(indexDir(), 'code.db'), { force: true });
