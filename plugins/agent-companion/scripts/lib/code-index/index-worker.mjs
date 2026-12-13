@@ -13,7 +13,7 @@
 // Every spawn sets windowsHide: true. Fail open: any failure is logged and the process exits 0.
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, appendFileSync, statSync, openSync, writeSync, closeSync, renameSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, unlinkSync, appendFileSync, statSync, openSync, writeSync, closeSync, renameSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
@@ -156,7 +156,9 @@ export function startWorker(job, { env = process.env } = {}) {
     const jobFile = join(jobsDir(), `${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}.json`);
     writeFileSync(jobFile, JSON.stringify(pending ? { ...job, pending } : job));
     const plan = planWorker(jobFile, job, env);
-    const child = spawn(plan.file, plan.args, { detached: true, windowsHide: true, stdio: 'ignore', env });
+    // A queued job is never started from inside another queued job (the queue ends everything a job started when it ends): what is spawned
+    // here is the driver, which lives outside any lease and runs each queued slice in turn (see drive).
+    const child = spawn(plan.file, plan.queued ? [SELF, '--drive', jobFile] : plan.args, { detached: true, windowsHide: true, stdio: 'ignore', env });
     child.on('error', () => { releasePending(pending); });
     child.unref();
     if (pending) { if (child.pid) bindPending(pending, child.pid); else releasePending(pending); }
@@ -309,6 +311,8 @@ async function runRefill(job, opts) {
     let remaining = refillCounts(db, st.languages).pending;
     let activeFrom = t0; // when the current batch started working (the last pause ended)
     while (remaining > 0 && Date.now() - t0 < budget) {
+      // A slice whose driver was stopped (by pid) stops too: a new driver starts the next one, and two fills never run side by side.
+      if (job.driverPid && !pidAlive(job.driverPid)) { log('refill: its driver is gone, stopping'); break; }
       // Parse first with no lock (the slow part), then take the store lock only for the one short write transaction.
       const prep = await refillPrepare(db, { parser, languages: st.languages, limit });
       if (!prep.picked) break;
@@ -380,16 +384,128 @@ async function runLocked(job, opts) {
   }
 }
 
+// ---- the driver: queued jobs run as slices, started from outside any lease ----------------------------------------------
+// The queue ends every process a leased job started when the job ends (docs/resource-queue.md, "Reaping a lease's children"), so a job must
+// never start the next job itself: the next wrapper would be stopped with its lease and marker left behind. startWorker therefore starts a
+// DRIVER for a queued job: a small hidden process outside every lease. The driver runs one slice (the job, through the queue wrapper), waits
+// for the wrapper to exit (lease released, nothing left behind), reads the slice's result file and starts the next slice. A build or views
+// slice is followed by refill slices while there is something to fill; a refill continues while it makes progress, up to REFILL_CHAIN_MAX
+// slices and DRIVER_MAX_MS. The driver holds the pending marker (its own pid); a stopped driver leaves a marker the next start clears.
+export const DRIVER_MAX_MS = PENDING_MAX_MS - 15 * 60 * 1000; // under the marker's age limit, so a marker never goes stale under a live driver
+// What a lease puts into the environment of its job (AC_RESOURCE_LEASE: "nested in a lease, no lease of its own"); a slice must not inherit it.
+const LEASE_ENV = ['AC_RESOURCE_LEASE', 'AC_RESOURCE_BOX', 'AC_TEST_WORKERS', 'AC_LEASE_TMP'];
+export function sliceEnv(env = process.env) {
+  const e = { ...env };
+  const tmp = env.AC_LEASE_TMP;
+  for (const k of LEASE_ENV) delete e[k];
+  if (tmp) for (const k of Object.keys(e)) if (/^(temp|tmp|tmpdir)$/i.test(k) && e[k] === tmp) delete e[k]; // the lease's temp folder goes with it
+  return e;
+}
+
+/** Run one slice: write its job file, run the (queue wrapped) worker as a child, wait for it, return its result file (or null when it left none). */
+function runSlice(sliceJob, { env = process.env } = {}) {
+  const id = `${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  const file = join(jobsDir(), `${id}.json`);
+  const resultFile = join(jobsDir(), `${id}.result.json`);
+  const cleanup = () => { for (const f of [file, resultFile]) { try { unlinkSync(f); } catch { /* gone */ } } };
+  try { writeFileSync(file, JSON.stringify({ ...sliceJob, slice: true, resultFile })); } catch { return Promise.resolve(null); }
+  const clean = sliceEnv(env);
+  const plan = planWorker(file, sliceJob, clean);
+  return new Promise((done) => {
+    let c;
+    try { c = spawn(plan.file, plan.args, { windowsHide: true, stdio: 'ignore', env: clean }); } catch { done(null); return; }
+    c.on('error', () => done(null));
+    c.on('exit', () => done(readJson(resultFile)));
+  }).finally(cleanup);
+}
+
+/**
+ * The driver body. job = the job startWorker was given (with its pending marker). opts.runSlice(job) -> Promise<result|null> and opts.work() (what
+ * refillWork returns) are seams for tests. Returns { slices, refills }.
+ */
+export async function drive(job, opts = {}) {
+  const run = opts.runSlice || ((j) => runSlice({ ...j, driverPid: process.pid }, { env: opts.env }));
+  const work = opts.work || (() => refillWork(opts));
+  const t0 = Date.now();
+  const out = { slices: 0, refills: 0 };
+  let refillMarker = null;
+  const live = () => Date.now() - t0 < (opts.maxMs ?? DRIVER_MAX_MS);
+  try {
+    let r = null;
+    if (job.kind !== 'refill') {
+      const { pending, ...plain } = job;
+      out.slices++;
+      try { r = await run(plain); } finally { releasePending(pending); } // the build's marker ends with its slice; the refill phase takes its own
+      if (!(r && r.ran && (job.kind === 'build' || job.kind === 'views' || r.grammarsInstalled))) return out;
+      const w = work();
+      if (!w.pending && !w.fetchDue) return out;
+      refillMarker = claimPending('refill');
+      if (!refillMarker) return out; // another driver is filling
+    }
+    for (let n = job.chain || 0; n < (opts.chainMax ?? REFILL_CHAIN_MAX) && live(); n++) {
+      out.slices++; out.refills++;
+      r = await run({ kind: 'refill', chain: n });
+      if (!(r && r.ran && r.remaining > 0 && r.progress > 0)) break;
+    }
+    return out;
+  } finally {
+    releasePending(refillMarker);
+    if (job.kind === 'refill') releasePending(job.pending);
+  }
+}
+
+/** Remove job and result files no worker can still use: older than ten minutes and not named by a live marker or a live driver. */
+export function sweepJobFiles(now = Date.now()) {
+  let names = [];
+  try { names = readdirSync(jobsDir()); } catch { return 0; }
+  let n = 0;
+  for (const f of names) {
+    const p = join(jobsDir(), f);
+    try {
+      if (now - statSync(p).mtimeMs < 10 * 60 * 1000) continue;
+      const j = f.endsWith('.result.json') ? null : readJson(p);
+      if (j?.pending?.path && pendingHolder(j.pending.path, now)?.token === j.pending.token) continue; // its worker is queued or running
+      if (j?.driverPid && pidAlive(j.driverPid)) continue;
+      unlinkSync(p); n++;
+    } catch { /* leave it */ }
+  }
+  return n;
+}
+
+async function mainDrive(jobFile) {
+  const job = jobFile ? readJson(jobFile) : null;
+  if (!job) { log('no job file'); return; }
+  const t0 = Date.now();
+  sweepJobFiles(); // files a stopped worker left behind
+  let r = { slices: 0, refills: 0 };
+  try { r = await drive(job); } catch (e) { log(`driver failed: ${String(e?.message || e).slice(0, 160)}`); } finally { releasePending(job.pending); }
+  log(`driver ${job.kind}: ${r.slices} slice(s), ${r.refills} refill slice(s), ${Date.now() - t0} ms`);
+  try { unlinkSync(jobFile); } catch { /* gone */ }
+  sweepJobFiles();
+}
+
+function logResult(job, r, done) {
+  if (job.kind === 'refill') log(`job refill: ${r.ran ? `${r.reason || 'done'}, ${r.results.map((x) => `${x.files} file(s) filled, ${x.failed} left without symbols, ${x.symbols} symbol(s), ${x.batches} batch(es), ${x.ms} ms, store lock held ${x.lockMs} ms in total (longest ${x.lockMaxMs} ms)`).join('')}${r.remaining ? `; ${r.remaining} still waiting` : ''}` : `skipped (${r.reason})`}`);
+  else log(`job ${job.kind}: ${r.ran ? `done, ${r.results.length} view(s), ${done} file(s)` : `skipped (${r.reason})`}`);
+}
+
 async function main(argv) {
+  const d = argv.indexOf('--drive');
+  if (d >= 0) return mainDrive(argv[d + 1] || '');
   const i = argv.indexOf('--job');
   const jobFile = i >= 0 ? argv[i + 1] : '';
   const job = jobFile ? readJson(jobFile) : null;
   if (!job) { log('no job file'); return; }
   let r;
   try { r = await runJob(job); } finally { releasePending(job.pending); }
-  const done = (r.results || []).reduce((n, x) => n + (x.files || 0), 0);
-  if (job.kind === 'refill') log(`job refill: ${r.ran ? `${r.reason || 'done'}, ${r.results.map((x) => `${x.files} file(s) filled, ${x.failed} left without symbols, ${x.symbols} symbol(s), ${x.batches} batch(es), ${x.ms} ms, store lock held ${x.lockMs} ms in total (longest ${x.lockMaxMs} ms)`).join('')}${r.remaining ? `; ${r.remaining} still waiting` : ''}` : `skipped (${r.reason})`}`);
-  else log(`job ${job.kind}: ${r.ran ? `done, ${r.results.length} view(s), ${done} file(s)` : `skipped (${r.reason})`}`);
+  if (job.slice) {
+    // A slice of a driver: report to the driver through the result file; the driver decides what comes next.
+    const mark = (r.results || []).reduce((n, x) => n + (x.files || 0), 0);
+    logResult(job, r, mark);
+    try { if (job.resultFile) writeFileSync(job.resultFile, JSON.stringify({ ran: !!r.ran, remaining: r.remaining || 0, progress: r.progress || 0, grammarsInstalled: r.grammarsInstalled || null })); } catch { /* the driver sees none: it stops */ }
+    return;
+  }
+  logResult(job, r, (r.results || []).reduce((n, x) => n + (x.files || 0), 0));
   try { unlinkSync(jobFile); } catch { /* gone */ }
   // Next work, after this worker's marker is gone: a refill continues while it makes progress (capped chain); a build or a fresh grammar
   // install asks for one. Both go through the single-flight marker, so concurrent workers start at most one.
