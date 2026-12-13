@@ -77,8 +77,8 @@ export const PROBE_RE = /^[\s\S]{0,400}?hook verification spawn, not real work/i
 // A worker that relays a declined or failed API review answers in the relay's designed format ("API review failed (...)", "API review unavailable (...)"), which has no STATUS line.
 // Like a probe it is not a worker on the reporting contract: it leaves the status count (numerator and denominator).
 export const API_RELAY_RE = /^\s*API review (failed|unavailable)/i;
-// A worker whose last action is a background job (Bash run_in_background, Monitor) is waiting for that job's notice, not finished, while its last record is younger than this.
-// Past it the worker is counted as ended: nobody woke it.
+// A worker that has a background job open (Bash run_in_background or a command moved to the background, Monitor; no completion notice yet) is waiting for that job's notice, not finished,
+// while its last record is younger than this, whatever else it did or wrote meanwhile (0.36.20). Past it the worker is counted as ended: nobody woke it.
 export const WAIT_GRACE_MS = 60 * 60e3;
 // The planned end of a worker at its hand-off (0.36.20): the shared reading in hooks/lib/handoff-final.mjs, the same one the SubagentStop hook uses for the lead's
 // notice. The worker's own writes of a handoff file (and the plugin's notice naming its record) are read from its transcript, never from the disk, so a
@@ -86,6 +86,19 @@ export const WAIT_GRACE_MS = 60 * 60e3;
 // A final report with no STATUS line but the words "DONE: partial, handoff at <anything>" still gives the worker the status partial (as before 0.36.20: the status
 // count is not touched by the new reading); whether that partial is planned is the shared reading's call.
 const DONE_WORDS_RE = /^[\s>*_`#-]*DONE:\s*partial,\s*handoff at\s+\S/im;
+// A worker may close in the tagged form the team-message rules give ("DONE: <what>", "BLOCKED: <what>", "QUESTION: <what>") instead of a STATUS line. The first line of the
+// final report decides: DONE is done, BLOCKED and QUESTION are blocked (it could not go on without an answer). "DONE: partial, handoff at ..." stays the handoff ending above.
+// Prose lower down never counts, and a report with a STATUS line is read by that line only.
+const TAG_FIRST_RE = /^[\s>*_`#-]*(DONE|BLOCKED|QUESTION):[ \t]*(\S[^\n]*)?/;
+export function tagStatus(text) {
+  const first = String(text ?? '').split('\n').find((l) => l.trim());
+  const m = first ? TAG_FIRST_RE.exec(first) : null;
+  if (!m) return null;
+  if (m[1] === 'DONE') return /^partial\b/i.test(m[2] || '') ? null : 'done';
+  return 'blocked';
+}
+// A text that ends a wait: a report that gives a status in one of the forms above. An interim line ("Waiting for the suite", an empty text) leaves the worker waiting.
+export const isReport = (text) => !!(STATUS_LINE_RE.exec(String(text ?? '')) || tagStatus(text) || DONE_WORDS_RE.test(String(text ?? '')));
 // Claude Code's own PreToolUse blocks arrive in the SAME transcript shape as a hook's ("PreToolUse:Edit hook error: <text>", the record's
 // permissionDecision says source hook, and no attachment names the command), so the record cannot tell ours from the harness's; the harness
 // messages are known by their wording and are never counted as a hook error or a new signature (the worktree-isolation block is the one seen).
@@ -325,17 +338,19 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let planned = false; let plannedLast = false; const ev = createEvidence(); let probe = false; let seenUser = false; let lastT = 0; let tailBg = false;
     // The state at the start of this check's window (W0): was a status already given, was the last action a background job, when was the last record. A worker not final then is counted by the check it ends in.
     let stBefore = false; let snapped = false; let tailBgBefore = false; let lastBefore = 0; let tailEnd = false; let endedBefore = false;
-    const bashIds = new Set(); const resIds = new Set(); let bash = 0; let refusal = 0; let bashFail = 0; const sigs = []; const hookRuns = new Set(); let hookTo = 0; const acts = []; const hdSeen = new Set();
+    const bgOpen = new Set(); const bgDone = new Set(); const bashIds = new Set(); const resIds = new Set(); let bash = 0; let refusal = 0; let bashFail = 0; const sigs = []; const hookRuns = new Set(); let hookTo = 0; const acts = []; const hdSeen = new Set();
     for (let li = 0; li < L.length; li++) {
       const l = L[li];
       if (!l) continue; let o; try { o = JSON.parse(l); } catch { continue; }
       if (o.timestamp && !first) first = Date.parse(o.timestamp);
       const tm = o.timestamp ? Date.parse(o.timestamp) : 0; if (tm > lastT) lastT = tm;
-      if (tm >= W0 && !snapped) { snapped = true; tailBgBefore = tailBg; endedBefore = tailEnd; }
+      if (tm >= W0 && !snapped) { snapped = true; tailBgBefore = tailBg || bgOpen.size > 0; endedBefore = tailEnd; }
       if (tm > 0 && tm < W0 && tm > lastBefore) lastBefore = tm;
       const c = o.message?.content;
       if (o.type === 'user' && !seenUser) { seenUser = true; const t0 = typeof c === 'string' ? c : Array.isArray(c) ? (c.find((b) => b && b.type === 'text') || {}).text : ''; probe = PROBE_RE.test(String(t0 || '')); ev.setBrief(t0); }
       if (o.attachment || Array.isArray(c)) ev.feed(o);
+      // A job the worker started in the background stays open until its completion notice arrives (0.36.20): a worker that does something else, or says it is waiting, in between is still waiting for it.
+      if (l.includes('<task-notification>')) for (const nm of l.matchAll(/<task-id>(\w+)<\/task-id>[\s\S]{0,400}?<status>(\w+)<\/status>/g)) { bgDone.add(nm[1]); bgOpen.delete(nm[1]); }
       if (o.type === 'assistant' && o.message?.usage && o.message.model !== '<synthetic>') {
         const k = o.requestId || o.message.id || o.uuid;
         if (!seen.has(k)) {
@@ -363,6 +378,10 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
         if (hdByCall.size && b && b.type === 'tool_use' && b.id && !hdSeen.has(b.id)) { hdSeen.add(b.id); const e = hdByCall.get(String(b.id)); if (e) { hookTo += e.timeout; hook += e.error; } }
         // Transcripts repeat a tool_result inside api-request-blob records: one tool_use_id counts once, for every signature below.
         if (b && b.type === 'tool_result' && b.tool_use_id) { if (resIds.has(b.tool_use_id)) continue; resIds.add(b.tool_use_id); }
+        if (b && b.type === 'tool_result' && o.type === 'user') {
+          const bt = typeof b.content === 'string' ? b.content : JSON.stringify(b.content); const bm = /(?:running in background with ID|moved to the background \(ID): ?(\w+)/.exec(bt);
+          if (bm && !bgDone.has(bm[1])) bgOpen.add(bm[1]);
+        }
         if (b.type === 'tool_use' && b.name === 'Bash' && o.type === 'assistant' && b.id && !bashIds.has(b.id)) { bashIds.add(b.id); if (!inHold(Date.parse(o.timestamp))) bash++; }
         if (b.type === 'tool_result' && b.is_error && bashIds.has(b.tool_use_id) && !inHold(Date.parse(o.timestamp))) {
           const t = typeof b.content === 'string' ? b.content : JSON.stringify(b.content);
@@ -373,14 +392,16 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
         if (o.type === 'assistant' && b.type === 'tool_use') tailBg = (b.name === 'Bash' && !!(b.input && b.input.run_in_background)) || b.name === 'Monitor';
         if (o.type === 'assistant' && (b.type === 'text' || (b.type === 'tool_use' && b.name === 'SubagentHandback'))) {
           const tx = b.type === 'text' ? b.text : b.input && b.input.message;
-          // A report (text or handback) after a background job means the worker is no longer only waiting for it.
-          tailBg = false; tailEnd = true;
+          // A report (a text with a status, or the handback call) after a background job means the worker is no longer only waiting for it. A plain
+          // line written while the job runs ("waiting for the suite", an empty text) is not a report: the worker is still waiting (0.36.20).
+          tailEnd = true; if (b.type !== 'text' || isReport(tx)) { tailBg = false; bgOpen.clear(); }
           if (typeof tx === 'string') {
-            txt = tx; const m = STATUS_LINE_RE.exec(tx); if (m) { stLine = m[1].toLowerCase(); if (!(tm >= W0)) stBefore = true; }
+            txt = tx; const m = STATUS_LINE_RE.exec(tx); const tg = m ? null : tagStatus(tx);
+            if (m || tg) { stLine = m ? m[1].toLowerCase() : tg; if (!(tm >= W0)) stBefore = true; }
             // The worker handed off when a report says so; a later report keeps that unless it gives another status (done, blocked, fail). A woken worker that
             // answers "STATUS: partial" with no handoff words (a queued job finished) has still handed off.
             const pl = plannedHandoff(tx, { own: ev.own, brief: ev.briefNames });
-            if (pl) planned = true; else if (m && m[1].toLowerCase() !== 'partial') planned = false;
+            if (pl) planned = true; else if ((m && m[1].toLowerCase() !== 'partial') || tg) planned = false;
             plannedLast = !!pl;
           }
         }
@@ -397,7 +418,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     // background job) is counted by the check it ends in, once: its status joins this window; its size, cost and Bash numbers stay with the window it started in.
     let carry = false;
     if (!w && first >= BT) {
-      if (!snapped) { tailBgBefore = tailBg; endedBefore = tailEnd; }
+      if (!snapped) { tailBgBefore = tailBg || bgOpen.size > 0; endedBefore = tailEnd; }
       // A worker whose last turn before W0 was a report (no status) had ended: the check before counted it, so a later wake-up does not carry it again.
       if (!stBefore && ((lastT >= W0 && !endedBefore) || (tailBgBefore && W0 - lastBefore < WAIT_GRACE_MS))) { w = 'since'; carry = true; }
     }
@@ -409,7 +430,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     let fin = false; let atype = ''; let tu = null; try { const mt = JSON.parse(readFileSync(fp.replace(/\.jsonl$/, '.meta.json'), 'utf8')); fin = mt.finished === true; atype = String(mt.agentType || ''); tu = mt.toolUseId || null; } catch { /* none */ }
     const ex = probe ? 'probe' : NON_CONTRACT_TYPES.has(atype) ? atype : API_RELAY_RE.test(txt) ? 'api-relay' : null;
     // Waiting for its own background job when the check runs: not an ended worker (see WAIT_GRACE_MS); a worker with a status is unaffected.
-    const waiting = !status0 && tailBg && nowMs - lastT < WAIT_GRACE_MS;
+    const waiting = !status0 && (tailBg || bgOpen.size > 0) && nowMs - lastT < WAIT_GRACE_MS;
     const sr = stopRows.get((/^agent-(.+)\.jsonl$/.exec(fp.replace(/^.*[\\/]/, '')) || [])[1]);
     const stopRow = !!(sr && sr.stop && !sr.hard);
     // 0.36.20: a partial worker that met the handoff limit AND wrote a handoff file is a planned handoff whatever its closing words (a limit row alone is not).

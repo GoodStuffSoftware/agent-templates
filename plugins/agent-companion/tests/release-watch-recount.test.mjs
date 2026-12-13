@@ -1,0 +1,101 @@
+// 0.36.20 release-watch recount: four numbers that blamed a release for what it did not cause.
+// 1 a worker waiting on a background job, and a worker that closes with "DONE:", are not "no final status";
+// 2 delegation denials are counted and divided over the same sessions; 3 the baselines of the context and cost warnings start after the last change of the limits;
+// 4 each stored warning keeps the release and start of its own window.
+import { test, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import './isolate.mjs';
+
+const HOUR = 3600e3;
+const T = Date.parse('2026-03-01T10:00:00Z');
+const NOW = T + 3 * HOUR;
+
+let tmp; let state; let claude; let tel;
+beforeEach(() => {
+  tmp = mkdtempSync(join(tmpdir(), 'rwr-'));
+  state = join(tmp, 'ac'); claude = join(tmp, 'claude'); tel = join(tmp, 'tel');
+  mkdirSync(join(state, 'state'), { recursive: true }); mkdirSync(join(claude, 'plugins'), { recursive: true }); mkdirSync(tel, { recursive: true });
+  process.env.CLAUDE_CONFIG_DIR = claude; process.env.AGENT_COMPANION_STATE_DIR = state; process.env.AGENT_COMPANION_DESKTOP_SESSIONS_DIR = join(tmp, 'desk'); delete process.env.AGENT_COMPANION_FAKE_NOW;
+});
+const W = await import('../scripts/release-watch.mjs');
+
+let T0 = T + HOUR; const ts = (min) => new Date(T0 + min * 60e3).toISOString();
+// blocks: [{ text } | { bg: true } | { tool: 'Bash' }]; `last` = minutes after the start of the last record; t0 = start of the worker.
+function put(id, { blocks = [], peak = 1000, finished = true, atype = 'agent-companion:ac-sonnet-high', last = 5, t0 = T + HOUR } = {}) {
+  T0 = t0;
+  const sd = join(claude, 'projects', 'C--rec', 'sess', 'subagents'); mkdirSync(sd, { recursive: true });
+  const L = [{ type: 'user', timestamp: ts(0), message: { role: 'user', content: 'Do the invented task.' } }];
+  blocks.forEach((b, i) => {
+    if (b.bgResult || b.notice) { // the harness's answer to the call before ("running in background with ID"), or the completion notice of a job
+      L.push(b.notice ? { type: 'attachment', timestamp: ts(i === blocks.length - 1 ? last : 1), attachment: { type: 'queued_command', prompt: `<task-notification>\n<task-id>${b.notice}</task-id>\n<status>completed</status>\n</task-notification>` } }
+        : { type: 'user', timestamp: ts(1), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `${id}-t${i - 1}`, content: `Command running in background with ID: ${b.bgResult}. Output is being written to: x` }] } });
+      return;
+    }
+    const content = b.text != null ? [{ type: 'text', text: b.text }] : [{ type: 'tool_use', id: `${id}-t${i}`, name: b.tool || 'Bash', input: b.bg ? { command: 'x', run_in_background: true } : { command: 'x' } }];
+    L.push({ type: 'assistant', timestamp: ts(i === blocks.length - 1 ? last : 1), requestId: `${id}-r${i}`, message: { role: 'assistant', model: 'claude-sonnet', usage: { input_tokens: i === 0 ? peak : 10, output_tokens: 10 }, content } });
+  });
+  writeFileSync(join(sd, `agent-${id}.jsonl`), L.map((l) => JSON.stringify(l)).join('\n'));
+  writeFileSync(join(sd, `agent-${id}.meta.json`), JSON.stringify({ agentType: atype, finished }));
+}
+const run = () => W.analyze({ T, nowMs: NOW, telDir: tel, outageGapMinutes: 0 }).workers.since;
+const metric = (name) => W.evaluate(W.analyze({ T, nowMs: NOW, telDir: tel, outageGapMinutes: 0 })).metrics.find((m) => m.name === name);
+
+test('1a a worker that wrote "waiting for the job" after starting a background job is waiting, not a worker with no final status', () => {
+  put('w1', { blocks: [{ bg: true }, { text: 'Queued the suite. I am waiting for its completion notice before reporting.' }], last: 170 });
+  put('w2', { blocks: [{ bg: true }, { text: '' }], last: 170 });
+  put('ok', { blocks: [{ text: 'STATUS: done' }] });
+  const ws = run();
+  assert.equal(ws.noStatusPct, 0, 'a waiting worker is not a finished one without a status');
+  assert.equal(ws.finished, 1, 'only the worker that reported is finished; the two waiting ones are still running');
+});
+
+test('1b a waiting worker whose wait has run out, or that went on working and then closed in plain prose, still counts as no final status', () => {
+  put('old', { blocks: [{ bg: true }, { text: 'Waiting for the suite.' }], last: 1 }); // last record two hours before the check: nobody woke it
+  put('prose', { blocks: [{ bg: true }, { tool: 'Read' }, { text: 'Looked at it, here is what I think.' }], last: 170 });
+  put('plain', { blocks: [{ text: 'Looked at it, here is what I think.' }], last: 170 });
+  const ws = run();
+  assert.equal(ws.noStatusFinished, 3); assert.equal(ws.noStatusPct, 100);
+});
+
+test('1c a report with a status after the wait ends it: a STATUS line, a tagged first line, and the handback all count', () => {
+  put('s', { blocks: [{ bg: true }, { text: 'Waiting.' }, { text: 'STATUS: partial\nthe suite failed' }], last: 170 });
+  put('t', { blocks: [{ bg: true }, { text: 'DONE: the suite passed.' }], last: 170 });
+  put('h', { blocks: [{ bg: true }, { tool: 'SubagentHandback' }], last: 170 });
+  const ws = run();
+  assert.equal(ws.noStatusFinished, 3); assert.equal(ws.noStatusPct, 33.3, 'only the handback with no text has no status');
+});
+
+test('1a2 a job started earlier (the harness moved the command to the background) keeps the worker waiting through other calls and an interim line, until its notice comes', () => {
+  put('e', { blocks: [{ tool: 'Bash' }, { bgResult: 'b1' }, { tool: 'Write' }, { text: 'Waiting for the queued run.' }], last: 170 });
+  put('n', { blocks: [{ tool: 'Bash' }, { bgResult: 'b2' }, { notice: 'b2' }, { tool: 'Read' }, { text: 'Looked at it, here is what I think.' }], last: 170 }); // notice came: no longer waiting
+  const ws = run();
+  assert.equal(ws.noStatusFinished, 1, 'the one with an open job is still running'); assert.equal(ws.noStatusPct, 100, 'the one whose job reported and then ended without a status is not waiting');
+});
+
+test('1d a closing line "DONE: ..." is done, "BLOCKED: ..." is blocked; "DONE: partial, handoff at" stays a hand-off; prose lower down is not a tag', () => {
+  put('d1', { blocks: [{ text: 'DONE: the fix is pushed to the branch. RISK: low.' }] });
+  put('d2', { blocks: [{ text: '**DONE:** the plan is written.\nFiles: x.md' }] });
+  put('b1', { blocks: [{ text: 'BLOCKED: no credentials for the staging host.' }] });
+  put('q1', { blocks: [{ text: 'QUESTION: which of the two layouts?' }] });
+  put('h1', { blocks: [{ text: 'DONE: partial, handoff at C:/x/task-handoff.md' }] });
+  put('p1', { blocks: [{ text: 'Looked at it.\nDONE: not at the start of the report' }] });
+  const ws = run();
+  assert.equal(ws.noStatusFinished, 6); assert.equal(ws.noStatusPct, 16.7, 'only the prose one has no status');
+  assert.equal(ws.blockedPct, 33.3, 'BLOCKED and QUESTION are blocked');
+  assert.equal(ws.plannedHandoffs, 1, 'the hand-off ending is still partial and planned');
+});
+
+test('1e a real problem of this kind still raises the warning: many workers that end with no status', () => {
+  for (let i = 0; i < 30; i++) put(`n${i}`, { blocks: [{ text: i < 10 ? 'Looked at it, here is what I think.' : 'STATUS: done' }] });
+  const m = metric('no-final-status');
+  assert.equal(m.status, 'flag'); assert.equal(m.value, 33.3);
+});
+
+test('1f the same workers waiting on a background job raise nothing', () => {
+  for (let i = 0; i < 30; i++) put(`n${i}`, { blocks: i < 10 ? [{ bg: true }, { text: 'Waiting for the suite.' }] : [{ text: 'STATUS: done' }], last: 170 });
+  const m = metric('no-final-status');
+  assert.notEqual(m.status, 'flag'); assert.equal(m.value, 0);
+});
