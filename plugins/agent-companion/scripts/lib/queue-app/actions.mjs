@@ -19,7 +19,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  setTicketPause, clearTicketPause, setTicketOrder, MAX_PAUSE_MS, CTL_VERSION, OPERATOR,
+  setTicketPause, clearTicketPause, setTicketOrder, setTicketCancel, setOperatorStop, clearOperatorStop, MAX_PAUSE_MS, CTL_VERSION, OPERATOR,
 } from '../../ci-budget.mjs';
 import { appendRotatingJsonl } from '../resource-rules.mjs';
 import { minutesText } from './view.mjs';
@@ -137,7 +137,52 @@ export const ACTIONS = {
     plan: () => ({ call: (dir, id) => clearTicketPause(dir, id), detail: {} }),
     done: 'Resumed. It keeps its place in line.',
   },
+  // Cancel: the job's wrapper ends it at its next poll, its command never runs, and its session is told. The queue refuses when the
+  // job has started in the meantime (code 'started'); then nothing is cancelled.
+  cancel: {
+    label: 'Cancel', needsCtl: true, shows: () => true,
+    why: (e) => (!hasCtl(e) ? OLD_RUNNER : e.kind && e.kind !== 'run' ? 'This kind of job cannot be cancelled here.' : ''),
+    plan: () => ({ call: (dir, id) => setTicketCancel(dir, id), detail: {} }),
+    done: 'Cancelling. Its command will not run, and the session that started it is told it was cancelled.',
+  },
+  // The two controls for the whole queue: no job, no button on a row. The page has its own place for each.
+  stop: {
+    label: 'Stop new jobs', global: true, shows: () => false, why: () => '',
+    plan(e, q, now, body) {
+      const min = stopMinutes(body?.minutes);
+      return { call: (dir) => setOperatorStop(dir, { until: now + min * 60_000 }), detail: { minutes: min }, min };
+    },
+    done: (plan) => `New jobs are stopped for ${minutesText(plan.min * 60_000)}. Running jobs carry on.`,
+  },
+  unstop: {
+    label: 'Let them start again', global: true, shows: () => false, why: () => '',
+    plan: () => ({ call: (dir) => clearOperatorStop(dir), detail: {} }),
+    done: 'New jobs can start again.',
+  },
 };
+
+export const DEFAULT_STOP_MIN = 60;
+function stopMinutes(m) {
+  const n = Number(m);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_STOP_MIN;
+  return Math.max(1, Math.min(MAX_PAUSE_MIN, Math.round(n))); // the queue caps a stop at the same 4 h
+}
+
+// The plain words for a refusal from the queue, by its code. An unknown code shows the queue's own text, never nothing.
+function refusalWords(res, label) {
+  const own = (s) => (typeof s === 'string' ? s.split(/\r?\n/)[0].trim().slice(0, 200) : '');
+  switch (res.code) {
+    case 'busy': return { code: 'busy', message: 'The queue is busy. Try again.' };
+    case 'started': return { code: 'started', message: 'It has started already, so it was not cancelled.' };
+    case 'no-ctl': return { code: 'not-possible', message: OLD_RUNNER };
+    case 'old-neighbour': {
+      const who = own(res.label) || own(res.neighbour) || own(res.behind) || label || 'that job';
+      return { code: 'not-possible', message: `It cannot go behind ${who}, which an older version queued.` };
+    }
+    case 'bad-id': return { code: 'bad-request', message: 'That job number is not valid.' };
+    default: return { code: 'failed', message: own(res.error) || 'The queue did not accept the change. Nothing was changed.' };
+  }
+}
 
 function pauseMinutes(m) {
   const n = Number(m);
@@ -217,6 +262,7 @@ export function createActions({ dir, readStatus, now = Date.now, log = null, ops
     const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
     const action = ACTIONS[b.action] ? b.action : null;
     if (!action) return { ok: false, code: 'bad-request', message: 'That action is not known.' };
+    if (ACTIONS[action].global) return doGlobal(action, b);
     if (typeof b.id !== 'string' || !ID_RE.test(b.id)) return { ok: false, code: 'bad-request', message: 'That job number is not valid.' };
     if (!Number.isFinite(b.queuedAt)) return { ok: false, code: 'bad-request', message: 'The request did not say which wait it was for.' };
     let status;
@@ -242,8 +288,19 @@ export function createActions({ dir, readStatus, now = Date.now, log = null, ops
       try { again = await readStatus(); } catch { /* the plain words below still hold */ }
       return { ok: false, code: 'gone', message: goneWords(wasStarted(again, b.id, label, b.queuedAt)) };
     }
-    if (res.code === 'no-ctl') return { ok: false, code: 'not-possible', message: OLD_RUNNER };
-    return { ok: false, code: 'failed', message: 'The queue did not accept the change. Nothing was changed.' };
+    return { ok: false, ...refusalWords(res, '') };
+  }
+
+  // Stop new jobs / let them start again: no job and no wait to check, only the same log row first and the same plain refusals.
+  function doGlobal(action, b) {
+    const a = ACTIONS[action];
+    const plan = a.plan(null, [], now(), b);
+    const written = writeLog({ at: now(), action, id: null, label: '', ...plan.detail });
+    if (!written) return { ok: false, code: 'log-failed', message: 'The action log could not be written, so nothing was changed.' };
+    const call = ops?.[action] ?? plan.call;
+    const res = call(dir) ?? { ok: false, code: 'io' };
+    if (res.ok) return { ok: true, action, id: null, message: typeof a.done === 'function' ? a.done(plan) : a.done };
+    return { ok: false, ...refusalWords(res, '') };
   }
 
   return {

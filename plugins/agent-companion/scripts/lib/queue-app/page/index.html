@@ -37,7 +37,7 @@
     </div>
   </section>
 
-  <p id="strip" class="strip" role="status" data-mode="room">There is room: waiting jobs start when their slots are free.</p>
+  <p id="strip" class="strip" role="status" data-mode="room"><span id="strip-text">There is room: waiting jobs start when their slots are free.</span> <button id="strip-btn" class="btn strip-btn" type="button" hidden>Let them start again</button></p>
 
   <div class="lists">
     <section aria-labelledby="running-h">
@@ -47,7 +47,11 @@
     </section>
 
     <section aria-labelledby="waiting-h">
-      <div class="sec-head"><h2 id="waiting-h">Waiting</h2><span id="waiting-count" class="count"></span><span class="hint">time in line</span></div>
+      <div class="sec-head"><h2 id="waiting-h">Waiting</h2><span id="waiting-count" class="count"></span><span class="hint">time in line</span>
+        <span id="stop-ctl" class="stop-ctl" hidden>
+          <select id="stop-for" class="stop-for" aria-label="How long to stop new jobs"><option value="15">15 min</option><option value="60" selected>1 hour</option><option value="240">4 hours</option></select>
+          <button id="stop-btn" class="btn" type="button">Stop new jobs</button>
+        </span></div>
       <ul id="waiting" class="rows"></ul>
       <p id="waiting-empty" class="empty">Reading the queue...</p>
     </section>

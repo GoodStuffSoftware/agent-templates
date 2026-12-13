@@ -284,7 +284,7 @@ export function buildQueueView({ status, busyCores, cores, now, loadLimit = null
     v: 1, at, ok: true, error: null,
     box: { capacity: null, held: null, lost: null, free: null },
     cpu: { busy: null, cores: null, outside: null },
-    full: null,
+    full: null, stop: null,
     named: [], running: [], waiting: [],
   };
   const s = status && typeof status === 'object' && !Array.isArray(status) ? status : null;
@@ -310,6 +310,9 @@ export function buildQueueView({ status, busyCores, cores, now, loadLimit = null
   })).sort((a, b) => a.name.localeCompare(b.name));
   base.running = runningJobs(s);
   base.waiting = waitingJobs(s, byName, at);
+  // New jobs stopped by the operator: { until, notCovered } while the stop lasts (notCovered: waiting jobs of an older version the stop does not hold).
+  const st = obj(s.stop);
+  if (num(st.until) !== null && (at === null || st.until > at)) base.stop = { at: num(st.at), until: st.until, notCovered: Math.max(0, Math.floor(num(st.notCovered) ?? 0)) };
   // The machine is the limit: said once above the lists, only while something waits.
   const room = freeCoresOf(s, { loadLimit, busy, now: at, ...(warmingMs !== undefined ? { warmingMs } : {}) });
   const rawFull = room === null ? null : (room < FULL_BELOW_CORES && base.waiting.length > 0);

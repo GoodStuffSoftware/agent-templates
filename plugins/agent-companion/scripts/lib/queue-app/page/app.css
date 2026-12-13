@@ -249,5 +249,21 @@ details[open] > .sum::after, .outside[open] > summary::after { transform: rotate
 .handle:hover { border-color: var(--line); background: var(--hover); }
 .handle[hidden] { display: none; }
 .row.dragging { opacity: 0.55; }
-@media (max-width: 480px) { .ctl { padding-left: 12px; } .btn { min-height: 40px; } }
+.btn-cancel { margin-left: auto; border-color: var(--bad); }
+.ctl-ask[hidden] { display: none; }
+.ctl-ask .ask-text { margin: 0 0 6px; line-height: 1.4; }
+.ctl-ask .ask-btns { display: flex; flex-wrap: wrap; gap: 6px; }
+.btn-danger { border-color: var(--bad); font-weight: 600; }
+/* Stop new jobs: in the head of the Waiting card; the strip above the lists says it and holds the way back. */
+.sec-head { min-height: 40px; }
+.stop-ctl { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; flex: none; }
+.stop-ctl[hidden] { display: none; }
+.stop-ctl .btn, .stop-for { min-height: 28px; padding: 1px 8px; }
+.stop-for { font: inherit; font-size: 0.85rem; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
+.stop-ctl .btn[aria-disabled="true"] { cursor: not-allowed; }
+.strip[data-mode="stop"] { border-left-color: var(--warn); background: var(--warn-bg); color: var(--text); }
+.strip .strip-btn { min-height: 0; padding: 0 8px; margin-left: 4px; line-height: 1.4; }
+.strip .strip-btn[hidden] { display: none; }
+@media (max-width: 700px) { .stop-ctl { margin-left: auto; } }
+@media (max-width: 480px) { .ctl { padding-left: 12px; } .btn { min-height: 40px; } .strip .strip-btn { min-height: 0; } .stop-ctl .btn, .stop-for { min-height: 32px; } }
 @media (max-width: 700px) { #cpu-note { min-height: calc(2 * 0.82rem * 1.4); } }

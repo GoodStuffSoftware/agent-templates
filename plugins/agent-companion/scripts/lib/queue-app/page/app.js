@@ -53,11 +53,13 @@ if (typeof document !== 'undefined') (() => {
     named: $('named'), namedEmpty: $('named-empty'),
     running: $('running'), runningEmpty: $('running-empty'), runningCount: $('running-count'),
     waiting: $('waiting'), waitingEmpty: $('waiting-empty'), waitingCount: $('waiting-count'),
+    stripText: $('strip-text'), stripBtn: $('strip-btn'), stopCtl: $('stop-ctl'), stopFor: $('stop-for'), stopBtn: $('stop-btn'),
     ctlLine: $('ctl-line'), outside: $('outside'), outsideLine: $('outside-line'), outsideError: $('outside-error'), groups: $('groups'), outsideCount: $('outside-count'),
   };
 
   const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
-    controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, deferredSince: null, pressed: false, hover: false, lastMove: null, pressTimer: 0, full: { shown: false, run: 0 } };
+    controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, deferredSince: null, pressed: false, hover: false, lastMove: null, pressTimer: 0, full: { shown: false, run: 0 },
+    ask: null, cancelling: new Set(), stopBusy: false, stopMsg: null };
 
   // ---------- small helpers ----------
 
@@ -311,7 +313,23 @@ if (typeof document !== 'undefined') (() => {
       }
       // Controls. Each action is one button made from the job's `actions` list (see updateControls), so a new action needs no change here.
       const ctl = el('div', 'ctl');
-      ctl.append(el('div', 'ctl-btns'), el('p', 'ctl-msg small'), el('p', 'ctl-note muted small'));
+      // The question before a cancel sits in the row, in place of the buttons: no browser dialog.
+      const ask = el('div', 'ctl-ask');
+      ask.hidden = true;
+      ask.setAttribute('role', 'group');
+      const askBtns = el('div', 'ask-btns');
+      const yes = el('button', 'btn btn-danger', 'Cancel the job');
+      yes.type = 'button';
+      yes.dataset.ask = 'yes';
+      yes.addEventListener('click', () => { if (li.dataset.busy !== '1') confirmCancel(li); });
+      const no = el('button', 'btn', 'Keep it');
+      no.type = 'button';
+      no.dataset.ask = 'no';
+      no.addEventListener('click', () => closeAsk(li, true));
+      askBtns.append(yes, no);
+      ask.append(el('p', 'ask-text'), askBtns);
+      ask.addEventListener('keydown', (e) => { if (e.key === 'Escape') { if (e.preventDefault) e.preventDefault(); if (e.stopPropagation) e.stopPropagation(); closeAsk(li, true); } });
+      ctl.append(el('div', 'ctl-btns'), ask, el('p', 'ctl-msg small'), el('p', 'ctl-note muted small'));
       d.append(sum);
       if (kind === 'waiting') d.append(ctl);
       d.append(facts);
