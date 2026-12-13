@@ -387,6 +387,24 @@ this check.
 Canary and fixture/verification sessions are excluded the same way as
 `spawns.jsonl`, see Fixtures above.
 
+#### How the release watch reads delegation denials
+
+Since 0.36.20 the post-release watch counts every `delegation` row with
+`outcome: "deny"` and divides it by the clock hours in which a lead was
+active, the same rule for the window and for the baseline. A session counts
+as active in an hour when that hour holds one of these rows of its own:
+
+| source | row that shows the lead working |
+|---|---|
+| `spawns.jsonl` | a spawn row that is not a denied one |
+| `denials.jsonl` | any row with no `agent_id` (the lead's own call, whatever the guard) |
+| `git-brief.jsonl` | an `inject-session` event (a prompt) |
+| `bash-exit.jsonl` | a row with `caller_is_subagent: false` |
+
+A worker's own rows never count as the lead working. A log that does not
+reach back to the start of the baseline is left out of both sides, and the
+metric row says so.
+
 ### `session-budget.jsonl`: one record per session budget notice
 
 Written when the plan units a whole session has used (the lead plus every
@@ -465,8 +483,10 @@ Written by `hooks/subagent-context.mjs` (and, for `end-block` and `return`, `hoo
 | `tokens` | number | its context size at that request (input + cache read + cache write) |
 | `limit` | string | `soft`, `hard`, or `warn` (0.31.65: the once-only warn line, `subagent_context_warn_tokens`) |
 | `limit_tokens` | number | that limit as set |
-| `action` | string | `notice` (first soft notice), `warn` (0.31.65: keep-the-handoff-file-current line, below the handoff line; not counted as a notice), `repeat` (a later one, every +`subagent_context_notice_repeat_tokens`), `deny` (hard limit, with `tool`), `end-block` (the one end-of-run request to write the handoff), `return` (0.31.61: the worker ended with `DONE: partial, handoff at <path>` and the lead was told, once, to spawn a fresh worker; `limit` is `soft`, `tokens` is null when the transcript had no reading) |
+| `action` | string | `notice` (first soft notice), `warn` (0.31.65: keep-the-handoff-file-current line, below the handoff line; not counted as a notice), `repeat` (a later one, every +`subagent_context_notice_repeat_tokens`), `deny` (hard limit, with `tool`), `end-block` (the one end-of-run request to write the handoff), `return` (0.31.61: the worker ended with `DONE: partial, handoff at <path>` and the lead was told, once, to spawn a fresh worker; since 0.36.20 also when it closed with `STATUS: partial` and a `Handoff:` line naming a `.md` file it wrote itself, whatever the file's name, but only for a worker that was near a limit (a `warn`, `soft`, `hard` or `end-block` row of its own, or its context at the warn line); the exact words need no such sign, and this row itself never counts as one (README, "Worker handoff", "What counts as handed off"); `limit` is `soft`, `tokens` is null when the transcript had no reading) |
 | `tool` | string | only on `deny`: the tool that was denied |
+
+**Planned handoffs in release-watch (0.36.20).** The post-release check reads each finished worker's transcript and this log. A partial worker that handed off as its ending is a planned handoff: it is left out of the partial share (neither partial nor in the count of workers) and shown as `planned` beside it. A worker that hit a soft, hard or end-block limit of its own (a row here, not the `return` row) and wrote a handoff file as its last work counts even when its closing message gives no path. A worker whose handoff write failed, that never wrote the file it declared, that did work after its closing report, or that stopped at the lead's own line with prose only stays partial. The rule is in the README ("What counts as handed off"); the measured effect is in the 0.36.20 changelog.
 
 ### `long-runs.jsonl` (in `state/`, not `telemetry/`): one record per long-run crossing, plus one summary per ended long run
 
@@ -592,19 +612,41 @@ Written only while option `code_graph` is on for a repo; nothing is written whil
 
 The hooks write rows only while their option is on (`code_store`, `code_index`, `lesson_recall`, and `code_index_read_narrow` for the Read rows). `scripts/code-index.mjs` writes a row for every run, whatever the options say. Rows come from the hooks and from the CLI. A write failure is silent and never changes behaviour. The feature ledger reads it (see [CODE-INDEX.md](CODE-INDEX.md)). `code-graph.jsonl` (0.32.0, above) is still written in 0.36.0 for repos in the code-graph trial; its removal is deferred to a later release.
 
-Every row carries `ts` (ISO 8601), `session` and `session_id` (the same value), `agent` (hook rows only: `""` for the lead, else the subagent id; CLI rows carry no `agent` field, because Claude Code gives a command no agent id), `feature` (`code_index`, or `lesson_recall` on `recall` rows) and `action`. Paths and branch names are never written in clear where a hash does the job: `hashId` is the first 16 hex characters of a SHA-256.
+Every row carries `ts` (ISO 8601), `session` and `session_id` (the same value), `agent` (hook rows: `""` for the lead, else the subagent id; the CLI rows listed under [who asked and where the answer came from](#who-asked-and-where-the-answer-came-from) carry `agent` too: the worker's id, or `null`; other CLI rows carry none), `feature` (`code_index`, or `lesson_recall` on `recall` rows) and `action`. Paths and branch names are never written in clear where a hash does the job: `hashId` is the first 16 hex characters of a SHA-256.
 
 | `action` | other fields | meaning |
 |---|---|---|
 | `line` | `where` (`session-start` or `spawn`), `chars` | the plugin added its one line to the context: the session-start line from `hooks/code-store.mjs`, or the spawn line in a subagent brief. `chars` is its size. |
 | `rewrite` | `tool` (`Bash`, `Read`, `Grep`), `kind` (`grep-compat`, `read-narrow`, `grep-context`), `outcome`, `ms`; also `candidates` (files the index offered), `fresh` (Bash rewrites), `path` (`read-narrow`, a `hashId` of the file) | a hook looked at a tool call. `outcome` is `rewritten`, or `pass:<reason>` when the call ran as written. The reasons are listed below. A rewrite that passes the hook can still fall back at run time: that is a `fallback-exec` row. |
-| `query` | `kind` (`def`, `refs`, `text`, `file`, `transcript`, `memory`, `any`, or `grep`), `scope`, `hits`, `ambiguous`, `empty`, `has_more`, `out_chars`, `budget`, `ms`, `source` (`cli` or `rewrite`) | one answer from `code-index.mjs search` or from a rewritten grep. |
-| `fallback-exec` | `reason` | a rewritten grep could not be answered and ran the original command. `reason` is listed below the table. |
+| `query` | `kind` (`def`, `refs`, `text`, `file`, `transcript`, `memory`, `any`, or `grep`), `scope`, `hits`, `ambiguous`, `empty`, `has_more`, `out_chars`, `budget`, `ms`, `source` (`cli` or `rewrite`); and, since 0.36.20, `agent`, `folder`, `from`, `kick`, `wait_ms`, `wait_why` (below; a transcript search carries `agent` only) | one answer from `code-index.mjs search` or from a rewritten grep. |
+| `outline` | `outcome`, `out_chars`, `ms`; `agent`, `folder`, `from`, `kick`, `wait_ms`, `wait_why` (below) | one answer from `code-index.mjs outline` (0.36.20). Its own action, so the query counts of the ledger do not change. |
+| `fallback-exec` | `reason`; `agent`, `folder`, `from` (always `none`), `kick` (below) | a rewritten grep could not be answered and ran the original command. `reason` is listed below the table. |
 | `shadow` | `result` (`match` or `mismatch`), `missing` | the check of one rewrite in 20: the real grep ran in the background and its lines were compared with the index answer, order-insensitively. `missing` is the number of real-grep lines the index answer lacked. |
 | `recall` | `path` (the repo-relative path, in clear), `lessons`, `statuses` (anchor states shown), `chars` | `hooks/lesson-recall.mjs` added lessons before an edit. |
-| `index` | `kind` (`build`, `catchup`, `gc`, `ingest`), `files`, `bytes`, `ms`, `outcome` | one upkeep run. `outcome` is `ok`, `partial`, `errors`, `kicked` (a background build was started) or a reason it did not run (for example a held lock). |
+| `index` | `kind` (`build`, `catchup`, `view`, `gc`, `ingest`), `files`, `bytes`, `ms`, `outcome` | one upkeep run. `outcome` is `ok`, `partial`, `errors`, `kicked` (a background build was started) or a reason it did not run (for example a held lock). |
 | `sweep` | `views_dropped`; `views`, `changes` (views the sweep handled itself; a view deferred to the worker counts in neither), `full_passes` (whole-view passes handed to the background worker), `deferred` (views deferred to that worker), `landed_replayed` (queued `--landed` requests replayed; only when above 0), `busy` (1 when the index write lock was busy and some writes were left for the next sweep; only then) (a normal sweep); `landed` (a `hashId` of the branch, for `sweep --landed`), `busy` (1 when the lock was busy and the request was queued for the next sweep) | the sweep dropped views of branches that landed or were removed. |
 | `anchor` | `memory` (a `hashId`), `old`, `new` | a memory anchor was added or its state changed (`fresh`, `changed`, `stale`, `moved`, `missing`, `path-only`). |
+
+#### Who asked and where the answer came from
+
+Since 0.36.20 a `query`, `outline` or `fallback-exec` row from the CLI says which worker asked, in which folder, and whether the answer came from that folder's own index or from the main checkout's copy. The goal is to count later how often a worker got an answer from the wrong copy.
+
+| Field | Values |
+|---|---|
+| `agent` | the worker's id, or `null` |
+| `folder` | a hash of the checkout the command ran in (see below) |
+| `from` | `own` (the folder's own view), `main-copy` (the answer said it came from the main checkout's copy), `none` (nothing answered) |
+| `kick` | what asking for the folder's own view came to: `started`, or the reason nothing started (for example `pending`: a job is already running, `paused`: asked within the last 3 minutes, `has-view`, `not-indexed`, `excluded`, `throwaway`, `off`); `null` when it was not asked |
+| `wait_ms` | how long the command waited for a new view, 0 when it did not wait |
+| `wait_why` | present only when it waited: `view` (the view came), `limit` (the wait ran out), `job-ended` (the job ended without a view: it failed, was killed, or stopped on a busy lock or its time limit), `no-view-expected:<state>`, `error` |
+
+A field that does not apply to a row is left out (a rewritten grep has no wait, for example).
+
+- **How the agent id gets there.** A command's environment carries the session id only, the same for every worker of a session, so the command cannot read its worker's id. The Bash hook (`bash-tail.mjs`) sees the id in its payload and adds `--agent-id <id>` after `search` or `outline` in an unquoted `node <path>/code-index.mjs` call that stands at the start of a command or after `&&`, `;` or a pipe; a rewritten grep gets it after `--orig`. It is string work only, with no file or process access, and the command does the same as before. The CLI checks the id again (letters, digits, `_` and `-`, up to 64 characters).
+- **When it is `null`.** The lead's own calls (the payload has no agent id); `code_index` off, or a permission mode the Bash hook does not act in (`bash_tail_permission_modes`); a call another rewrite already owns (the resource gate's queue wrap comes first and the tag is skipped); a call written so the hook cannot read it (a shell function around it, a loop variable after `search`, the command held in a variable, a quoted mention, a heredoc). Never guessed. In four days of real worker transcripts about 95 percent of the real calls had a form the hook tags.
+- **From the folder hash back to a folder.** `folder` is the first 16 hex characters of the SHA-256 of the checkout path (forward slashes, no trailing slash, lower case on Windows). It cannot be reversed; hash the candidates and compare. For each line of `git worktree list`: `node -e "import('<plugin>/scripts/lib/code-index/repos.mjs').then(m=>console.log(m.hashId(process.argv[1])))" <folder>`. A worktree that has been removed cannot be matched that way.
+
+Example `query` row, a worker's first search in a new worktree that waited 1.2 seconds and was answered from the main checkout's copy: `{"action":"query","agent":"wk-2","folder":"<16 hex>","from":"main-copy","kick":"pending","wait_ms":1204,"wait_why":"limit","kind":"text","scope":"here","hits":1,...,"ms":1290,"source":"cli"}`.
 
 `pass:` reasons on `rewrite` rows, as the code writes them. `kind: "grep-compat"` (`bash-tail.mjs`): `findstr` and `git-<subcommand>` (`git-grep`), `parse` (the command is not a simple grep or rg line the index can answer), `pattern` (the pattern is not a whole word or fixed string), `logs-config` (an operand is a log, config or lock file, or a `logs` or `.env` folder), `no-repo` (no git root, or the repo is not listed in `code_index_projects`), `no-index`, `not-indexed`, `stale` (the repo's HEAD moved since the last sync), `dirty` (files edited since the last sync), `shadow-disabled` (two shadow mismatches in 24 hours switched rewrites off for that repo). `kind: "read-narrow"` (`read-cap.mjs`): `no-index`, `not-indexed`, `symbol-not-in-file` (the symbol searched for is not defined in the file being read). `kind: "grep-context"` (`subagent-context.mjs`): `no-definition`.
 
@@ -901,7 +943,7 @@ In `telemetry/`:
 | `knowledge-drops.jsonl` | the store when a record in `knowledge.json` is invalid and left out | `at`, `event: "record-dropped"`, `id`, `errors`, `source_file` |
 | `knowledge-frustration.jsonl` | the capture hook, one row per frustration hit | `ts`, `session_id`, `patterns` (ids), `score`, `excerpt` (at most 120 chars), `records`, `dropped`, `shadow` |
 | `knowledge-capture-errors.jsonl` | the capture hook on any error (it then captures nothing) | `ts`, `session_id`, `where`, `error` (at most 200 chars) |
-| `knowledge-promotions.jsonl` | `knowledge.mjs promote`, `promote --auto`, `demote` | `action` (`promote`, `activate`, `auto-promote`, `pending-activate`, `pending-retire`, `demote`), `id`, and `from`, `via`, `reason` or `restored` where they apply |
+| `knowledge-promotions.jsonl` | `knowledge.mjs promote`, `demote` | `action` (`promote`, `demote`; files from before 2026-12-13 also hold `activate`, `auto-promote`, `pending-activate` and `pending-retire`), `id`, and `from`, `reason` or `restored` where they apply |
 | `knowledge-ignored.jsonl` | `knowledge.mjs ignored <id>` | `id`, optional `note` and `session_id` |
 
 In `state/`:
@@ -913,7 +955,10 @@ In `state/`:
 | `knowledge-baseline.json` | `knowledge.mjs cost baseline` | today's measured rule-delivery cost per session (lead and worker medians and p90, weekly total) |
 | `knowledge-public-proposals.json` | `knowledge.mjs export-public` | sanitized proposals from active global records; never written into a repo |
 | `knowledge-digest-shown.json` | the session-start digest line | what was last shown, so the line appears once per session and only when its text changed |
+| `ledger/repeats-<date>.json` | the weekly background run, before the feature ledger | the repeat list of that week: at most ten problems that two or more lead sessions reported, with counts, cost and a suggested fix ([KNOWLEDGE.md](KNOWLEDGE.md#the-repeat-list)) |
 | `knowledge-drops-seen.json` | the store | which dropped records were already logged, so `knowledge-drops.jsonl` gets one row per record |
+
+Beside `knowledge.json` in `config/`: `knowledge-lessons.jsonl`, one row per `LESSON:` line of a worker (`at`, `session`, `agent_id`, `agent_type`, `role`, `project`, `text`, and `record` for a moved old record), and `knowledge-fixes.jsonl`, one row per fix recorded with `knowledge.mjs repeats --fixed`. No hook reads them back.
 
 ### `unknown-agent-types.jsonl`: harness drift signal
 
@@ -1229,4 +1274,14 @@ A small share of sessions run with one feature stepped down one level from its e
 
 A session is ELIGIBLE for a listed feature when the step-down value differs from the base (the effective value without a holdout; a base already off has nothing lower) and the base comes from the default or the feature is listed in `holdout_override_explicit` (default empty; listing it is your consent). An explicitly empty setting counts as unset, so as default. Ineligible sessions get no row and no override. The model is never told it is held out.
 
-At SessionStart, once per session and eligible feature, one row is appended: `{v:2, at, session_id, project, feature, arm, base, mode}`. `base` is the effective value without a holdout, `mode` the value the session runs with. `arm` is `holdout` when the hash is below `holdout_rate` (the override applies, `mode` is the step-down) and `control` otherwise (`mode` equals `base`), so the ledger compares exactly the eligible sessions.
+At SessionStart, once per session and eligible feature, one row is appended: `{v:2, rev, at, session_id, project, feature, arm, base, mode}`. `base` is the effective value without a holdout, `mode` the value the session runs with. `arm` is `holdout` when the hash is below `holdout_rate` (the override applies, `mode` is the step-down) and `control` otherwise (`mode` equals `base`), so the ledger compares exactly the eligible sessions. `rev` is 2 on rows written by hooks that read the session id before they ask for their option. `git_brief` and `struggle_detector` did not until then, so their held-out sessions were never held back; the ledger leaves out every row of those two features without `rev` 2 (both arms) and says how many.
+
+What the ledger counts of a session. The row's `at` is the moment the session was put in its arm: the first row ever for that feature and session, even when a resume row falls inside the window and the first one does not. A session counts from `at` if it began then (its first call ever is not earlier than `at`, give or take two minutes; again the first call of the whole transcript, not the first inside the window). A session that was already running carries the feature's rules in its context, in the held-out arm too, so it counts only from its first compaction after `at`, the main session and its workers alike. Usage, corrections, denies, outcome counters and review rows before that moment are dropped. A session with no such moment (running, never compacted since; no transcript; no activity after the moment) is left out, and each trial lists how many were left out and why (`left_out` in the ledger, and in the status reason). The ledger reads a session's holdout rows only when it has one inside the window, plus its first row ever.
+
+Both groups need the minimum. Only sessions from projects that have sessions in both groups count (the interval uses no others), and the held-out group and the normal group each need 30 of them (`paired` in the ledger holds the two counts). Below that the status is `unproven`, as for too few held-out sessions, and the reason shows both counts (`30 held-out and 2 normal sessions, 30 of each needed`). Without this, 30 held-out sessions against 2 normal ones, with no real effect, read "loses" 9% of the time and "wins" 24% of the time.
+
+The code index and lesson recall trials do not use the rules above yet: they count a session whole, from its first call, and do not tally sessions left out. Until they do, they say `cant-tell` with that reason and are never mature, whatever the sample.
+
+The two arms must lose about the same share of their sessions: a feature can change when a session compacts, so the sessions that stay can differ by arm. The status reason shows both shares (`share left out: treated 40% (24 of 60), control 12% (7 of 60)`; `left_out.share` in the ledger). When they differ by more than chance (a two-proportion z test, 1.96) the trial says `cant-tell` with that reason and gives no verdict, however large the sample.
+
+A trial also says `cant-tell` when its sample cannot show an effect of the size that matters (`power` in the ledger). The smallest difference a sample can show is the half-width of its 90% interval. The size that matters is the larger of the feature's measured cost and its estimated saving per session; with neither, 2% of a normal session's usage (also for a trial an outcome counter drives, whose own mean is only part of a session). If the smallest visible difference is larger than that size, the trial reports it, the size, and how many held-out sessions it would take (no number when that is over ten times the planned sample). Whole-session usage varies far more than most features' cost, so at today's spread no running trial can reach a verdict, and the status stays `cant-tell` until the measure improves. `cant-tell` is in neither deprecation chain: it counts neither for nor against a feature. When the difference seen is clearly outside chance (its 99% interval does not touch 0) and more than twice the size that matters, the status carries a note that someone should look for the reason (`needs_look` in the ledger, "Needs a look" on the page); nothing is marked automatically. A trial driven by a counter also says `cant-tell` while fewer than 5 sessions, both arms together, recorded an event (`TRIAL_MIN_EVENT_SESSIONS`; "the event was seen in N sessions; at least 5 are needed"), because a counter at 0 in nearly every session gives an interval with no width that would pass for a precise one; so does any interval without width, and neither shows a smallest difference.

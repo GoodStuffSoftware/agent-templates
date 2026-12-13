@@ -27,7 +27,7 @@
 
 import { readStdin, opt, passthrough, appendLog } from './lib/context.mjs';
 import {
-  HANDOFF_LOG, handoffThreshold, handoffConfig, handoffActive, handoffReturnPath, handoffContinueText, finalIsComplete, handoffFileWritten, endGuardText, handoffRow,
+  HANDOFF_LOG, handoffThreshold, handoffConfig, handoffActive, handoffReturnPath, handoffReturn, nearLimit, handoffContinueText, finalIsComplete, readHandoffEvidence, endGuardText, handoffRow,
 } from './lib/handoff-limit.mjs';
 import { noticeVariant } from './lib/subagent-context.mjs';
 import { readBrief } from './lib/step-budget.mjs';
@@ -123,12 +123,26 @@ function contextCheck(p, path) {
 // once, to spawn a fresh worker of the same agent type and model at once with that file as its brief. Same delivery as the lines above
 // (queued here, drained into the lead's context on its next prompt, a background worker's task notification included, or right after a
 // foreground Agent call returns: hooks/runaway-notice.mjs). Never blocks the worker's own end.
+// 0.36.20: the worker's closing line may be "STATUS: partial. Handoff at <path>" (the reporting contract's first line wins over the exact words), so a message
+// that names a handoff .md is read together with the worker's own writes (readHandoffEvidence). A message that names none costs nothing extra.
+const namesHandoff = (msg) => /handoff[^\r\n]*\.md/i.test(String(msg || ''));
+function evidenceFor(p, path) {
+  const brief = readBrief(path);
+  const ev = readHandoffEvidence(path, brief);
+  try { if (opt('subagent_auto_handoff', true) !== false) ev.addOwn(existingAutoHandoff(p, brief)); } catch { /* advisory */ }
+  return ev;
+}
 function handoffReturnCheck(p, path) {
   if (!p.agent_id || !p.session_id) return;
-  const file = handoffReturnPath(p.last_assistant_message, p.cwd);
-  if (!file || !claimOnce(`handoff-return-${p.agent_id}`)) return;
+  if (!namesHandoff(p.last_assistant_message)) return;
+  const r = handoffReturn(p.last_assistant_message, p.cwd, evidenceFor(p, path));
+  if (!r) return;
   let model = null; let sig = null;
   try { sig = readContextSignal(path); model = (sig || {}).model || null; } catch { /* the type alone is enough */ }
+  // 0.36.20: only the exact DONE words stand alone; any other form must come from a worker that was near a limit.
+  if (r.form !== 'exact' && !nearLimit(p, sig && sig.ctx)) return;
+  const file = r.path;
+  if (!claimOnce(`handoff-return-${p.agent_id}`)) return;
   try { // one row per continuation the lead is told to spawn (action `return`; tokens null when the transcript has no reading)
     appendLog(HANDOFF_LOG, handoffRow(p, sig || {}, 'soft', 'return', handoffThreshold(p.agent_type)));
   } catch { /* logging never blocks the notice */ }
@@ -142,10 +156,12 @@ function handoffStopGuard(p, path) {
   const hc = handoffConfig(soft);
   if (!p.agent_id || !(soft > 0) || !handoffActive(hc, p.agent_type)) return null;
   const msg = typeof p.last_assistant_message === 'string' ? p.last_assistant_message : '';
-  if (finalIsComplete(msg) || handoffReturnPath(msg, p.cwd)) return null;
+  if (finalIsComplete(msg)) return null;
   const sig = readContextSignal(path);
   if (!sig || typeof sig.ctx !== 'number' || sig.ctx < soft) return null;
-  if (handoffFileWritten(path) || !claimOnce(`handoff-end-block-${p.agent_id}`)) return null;
+  const ev = evidenceFor(p, path); // the same reading the lead's notice uses: a handed-off final message, or a handoff file the worker wrote, ends the guard
+  if (namesHandoff(msg) && handoffReturnPath(msg, p.cwd, ev)) return null;
+  if (ev.written.size > 0 || !claimOnce(`handoff-end-block-${p.agent_id}`)) return null;
   appendLog(HANDOFF_LOG, handoffRow(p, sig, 'soft', 'end-block', soft));
   const brief = readBrief(path);
   return { decision: 'block', reason: endGuardText(noticeVariant(brief, p.agent_type), opt('subagent_auto_handoff', true) !== false ? existingAutoHandoff(p, brief) : null) };

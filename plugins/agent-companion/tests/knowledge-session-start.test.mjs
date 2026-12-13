@@ -107,8 +107,8 @@ test('lintRecords past its deadline throws, and with plenty of time does not', w
 }));
 
 const twins = () => [
-  { id: 'a', text: 'Always run the formatter on every changed file before committing the work to the shared branch.', kind: 'rule', enforce: 'inform', status: 'pending', scope: { level: 'global' }, triggers: [] },
-  { id: 'b', text: 'Always run the formatter on every changed file before committing the work to the shared repository.', kind: 'rule', enforce: 'inform', status: 'pending', scope: { level: 'global' }, triggers: [] },
+  { id: 'a', text: 'Always run the formatter on every changed file before committing the work to the shared branch.', kind: 'rule', enforce: 'inform', source: { by: 'operator' }, status: 'pending', scope: { level: 'global' }, triggers: [] },
+  { id: 'b', text: 'Always run the formatter on every changed file before committing the work to the shared repository.', kind: 'rule', enforce: 'inform', source: { by: 'operator' }, status: 'pending', scope: { level: 'global' }, triggers: [] },
 ];
 
 test('the digest piece is not recorded as shown until commit() runs', withFx(async () => {

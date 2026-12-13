@@ -557,7 +557,7 @@ test('contract states the ~300 token cap and the no-interim-notice rule, within 
     assert.match(text, /Detail: <task>-detail\.md/);
     assert.match(text, /Only blockers and the final message wake the lead/);
     assert.match(text, /A hook says when to hand off\./); // 0.31.60
-    assert.ok(text.trim().length <= 450, `contract is ${text.trim().length} chars`); // 757 before 0.36.1
+    assert.ok(text.trim().length <= 510, `contract is ${text.trim().length} chars`); // 757 before 0.36.1; 448 before the LESSON line asked for a failure others will hit (+52)
   } finally {
     cleanup();
   }

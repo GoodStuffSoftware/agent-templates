@@ -32,7 +32,8 @@ function setup({ head = OLD_HEAD, anchors = true } = {}) {
   writeFileSync(join(root, 'src', 'a.js'), FILE_LINES);
   mkdirSync(indexDir(), { recursive: true });
   const db = openCodeDb({ path: join(indexDir(), 'code.db') });
-  const repo = db.prepare("INSERT INTO repo(common_dir, key, main_path, stack, seen_at) VALUES(?,?,?,?,?)").run(join(root, '.git'), 'o/demo', normPath(root), '[]', 1);
+  // The indexer stores common_dir through normPath (lower case and forward slashes on Windows) and viewNeed looks it up the same way: a raw join() path would never match there.
+  const repo = db.prepare("INSERT INTO repo(common_dir, key, main_path, stack, seen_at) VALUES(?,?,?,?,?)").run(normPath(join(root, '.git')), 'o/demo', normPath(root), '[]', 1);
   const rid = Number(repo.lastInsertRowid);
   const view = db.prepare("INSERT INTO view(repo_id, path, kind, head) VALUES(?,?,?,?)").run(rid, normPath(root), 'main', head);
   const vid = Number(view.lastInsertRowid);
@@ -326,20 +327,35 @@ test('H3 findRoot: code_index_projects unset, empty and listed (an empty list ma
   } finally { s.cleanup(); }
 });
 
-test('H4 SessionStart: no view row, or no code.db at all, kicks one debounced first build', async () => {
+test('H4 SessionStart: no view row kicks the single-folder view job; an unindexed repository, or no code.db at all, kicks one debounced first build', async () => {
+  // 0.36.20: a checkout of an already indexed repository without a view of its own (a new worktree) gets `view`, not a whole-repository `build`.
   const s = setup();
   try {
     const db = openCodeDb({ path: join(indexDir(), 'code.db') });
     db.exec('DELETE FROM anchor; DELETE FROM view_file; DELETE FROM view');
     closeDb(db);
     await onSessionStart(start(s), { now: Date.now() });
-    assert.deepEqual(s.kicksNow().slice(0, 1), [['build', '--background', '--root', s.root]]);
-    assert.ok(!s.kicksNow().some((k) => k[0] === 'catchup'), 'catch-up cannot create a view');
+    assert.deepEqual(s.kicksNow().slice(0, 1), [['view', '--root', s.root]]);
+    assert.ok(!s.kicksNow().some((k) => k[0] === 'catchup' || k[0] === 'build'), 'catch-up cannot create a view; the repository is indexed, so no whole build');
     await onSessionStart(start(s, { session_id: 'sess-2' }), { now: Date.now() + 1000 });
-    assert.equal(s.kicksNow().filter((k) => k[0] === 'build').length, 1, 'debounced for an hour');
+    assert.equal(s.kicksNow().filter((k) => k[0] === 'view').length, 1, 'debounced');
     await onSessionStart(start(s, { session_id: 'sess-3' }), { now: Date.now() + 2 * 3600 * 1000 });
-    assert.equal(s.kicksNow().filter((k) => k[0] === 'build').length, 2, 'and again after it');
+    assert.equal(s.kicksNow().filter((k) => k[0] === 'view').length, 2, 'and again after it');
   } finally { s.cleanup(); }
+  // The repository is not indexed at all (no repo row): the first whole build, debounced for an hour.
+  const s1 = setup();
+  try {
+    const db = openCodeDb({ path: join(indexDir(), 'code.db') });
+    db.exec('DELETE FROM anchor; DELETE FROM view_file; DELETE FROM view; DELETE FROM repo');
+    closeDb(db);
+    await onSessionStart(start(s1), { now: Date.now() });
+    assert.deepEqual(s1.kicksNow().slice(0, 1), [['build', '--background', '--root', s1.root]]);
+    assert.ok(!s1.kicksNow().some((k) => k[0] === 'catchup' || k[0] === 'view'), 'catch-up cannot create a view');
+    await onSessionStart(start(s1, { session_id: 'sess-2' }), { now: Date.now() + 1000 });
+    assert.equal(s1.kicksNow().filter((k) => k[0] === 'build').length, 1, 'debounced for an hour');
+    await onSessionStart(start(s1, { session_id: 'sess-3' }), { now: Date.now() + 2 * 3600 * 1000 });
+    assert.equal(s1.kicksNow().filter((k) => k[0] === 'build').length, 2, 'and again after it');
+  } finally { s1.cleanup(); }
   const s2 = setup();
   try {
     rmSync(join(indexDir(), 'code.db'), { force: true });
@@ -508,4 +524,123 @@ test('throwaway review copy: session start and an edit start no build, sweep, re
     await onSessionStart(start(s), { now: Date.now() });
     assert.ok(s.kicksNow().length > 0, 'the main checkout still kicks');
   } finally { rmSync(parent, { recursive: true, force: true }); s.cleanup(); }
+});
+
+// ---- a new worktree gets its own view (0.36.20): the first edit asks for the single-folder job ----
+
+// A linked worktree 'wt-demo' of the 'demo' repo (.git file -> <main>/.git/worktrees/wt-demo, commondir ../..), with the repo row's common dir normalised as the indexer stores it.
+function linkedWorktree(s, name = 'wt-demo') {
+  const gd = join(s.root, '.git', 'worktrees', name);
+  mkdirSync(gd, { recursive: true });
+  writeFileSync(join(gd, 'HEAD'), NEW_HEAD + '\n');
+  writeFileSync(join(gd, 'commondir'), '../..\n');
+  const wt = join(s.fx.dir, name);
+  mkdirSync(join(wt, 'src'), { recursive: true });
+  writeFileSync(join(wt, '.git'), `gitdir: ${gd.replace(/\\/g, '/')}\n`);
+  writeFileSync(join(wt, 'src', 'a.js'), FILE_LINES);
+  const db = openCodeDb({ path: join(indexDir(), 'code.db') });
+  try { db.prepare('UPDATE repo SET common_dir = ?').run(normPath(join(s.root, '.git'))); } finally { closeDb(db); }
+  return wt;
+}
+const postAt = (wt) => ({ session_id: 's', hook_event_name: 'PostToolUse', tool_name: 'Edit', cwd: wt, tool_input: { file_path: join(wt, 'src', 'a.js') } });
+const viewKicks = (s) => s.kicksNow().filter((k) => k[0] === 'view');
+
+test('new worktree: the first edit kicks the single-folder `view` job once per 3 minutes; the main checkout and a folder with a view kick none', async () => {
+  const s = setup();
+  try {
+    const wt = linkedWorktree(s);
+    const t0 = Date.now(); // the first stamp is written with the real clock, so the later calls count from it
+    await onPostEdit(postAt(s.root), { now: t0 }); // the main checkout has its view
+    assert.deepEqual(viewKicks(s), []);
+    await onPostEdit(postAt(wt), { now: t0 });
+    assert.deepEqual(viewKicks(s), [['view', '--root', wt]]);
+    for (const dt of [1000, 31000, 120000]) await onPostEdit(postAt(wt), { now: t0 + dt });
+    assert.equal(viewKicks(s).length, 1, 'repeated edits start one job');
+    await onPostEdit(postAt(wt), { now: t0 + 181000 });
+    assert.equal(viewKicks(s).length, 2, 'asked again after the pause (a job that failed is tried again)');
+    // The folder gets its view: no more kicks.
+    const db = openCodeDb({ path: join(indexDir(), 'code.db') });
+    try { const rid = db.prepare('SELECT repo_id FROM repo').get().repo_id; db.prepare("INSERT INTO view(repo_id, path, kind, head) VALUES(?,?,?,?)").run(rid, normPath(wt), 'worktree', NEW_HEAD); } finally { closeDb(db); }
+    await onPostEdit(postAt(wt), { now: t0 + 400000 });
+    assert.equal(viewKicks(s).length, 2);
+  } finally { s.cleanup(); }
+});
+
+test('new worktree: no `view` kick for a throwaway copy, an excluded or not indexed repository, no store, or code_store off', async () => {
+  const s = setup();
+  const parent = mkdtempSync(join(tmpdir(), 'ac-review-'));
+  try {
+    const wt = linkedWorktree(s);
+    const t0 = Date.now() + 3600 * 1000;
+    // excluded repository
+    const db = openCodeDb({ path: join(indexDir(), 'code.db') });
+    try { db.prepare('UPDATE repo SET excluded = 1').run(); } finally { closeDb(db); }
+    await onPostEdit(postAt(wt), { now: t0 });
+    assert.deepEqual(viewKicks(s), []);
+    const db2 = openCodeDb({ path: join(indexDir(), 'code.db') });
+    try { db2.prepare('UPDATE repo SET excluded = 0').run(); } finally { closeDb(db2); }
+    // code_store off
+    s.setEnv({ CLAUDE_PLUGIN_OPTION_CODE_STORE: 'false' });
+    await onPostEdit(postAt(wt), { now: t0 + 400000 });
+    assert.deepEqual(viewKicks(s), []);
+    s.setEnv({ CLAUDE_PLUGIN_OPTION_CODE_STORE: 'true' });
+    // a repository that is not indexed (no repo row)
+    const db3 = openCodeDb({ path: join(indexDir(), 'code.db') });
+    try { db3.prepare('UPDATE repo SET common_dir = ?').run('/elsewhere/.git'); } finally { closeDb(db3); }
+    await onPostEdit(postAt(wt), { now: t0 + 800000 });
+    assert.deepEqual(viewKicks(s), []);
+    // a throwaway review copy
+    const twt = join(parent, 'wt'); mkdirSync(join(twt, 'src'), { recursive: true });
+    writeFileSync(join(twt, '.git'), `gitdir: ${join(s.root, '.git', 'worktrees', 'wt-demo').replace(/\\/g, '/')}\n`); writeFileSync(join(twt, 'src', 'a.js'), FILE_LINES);
+    await onPostEdit(postAt(twt), { now: t0 + 1200000 });
+    assert.deepEqual(viewKicks(s), []);
+    // no store at all
+    rmSync(join(indexDir(), 'code.db'), { force: true });
+    await onPostEdit(postAt(wt), { now: t0 + 1600000 });
+    assert.deepEqual(viewKicks(s), []);
+  } finally { rmSync(parent, { recursive: true, force: true }); s.cleanup(); }
+});
+
+test('new worktree: the hook adds only a stat and, once per pause, one read-only query to an edit (median and p90 of 30 calls, ms)', async () => {
+  const s = setup();
+  try {
+    const wt = linkedWorktree(s);
+    const day = 86400000;
+    const base = [], withKick = [];
+    for (let i = 0; i < 30; i++) { // main checkout: the work of an edit before this change (stamp already taken)
+      const t = process.hrtime.bigint(); await onPostEdit(postAt(s.root), { now: Date.now() + (i + 1) * day }); base.push(Number(process.hrtime.bigint() - t) / 1e6);
+    }
+    for (let i = 0; i < 30; i++) { // new worktree, a fresh pause each call: the query runs and the kick (logged) is asked
+      const t = process.hrtime.bigint(); await onPostEdit(postAt(wt), { now: Date.now() + (i + 1) * day }); withKick.push(Number(process.hrtime.bigint() - t) / 1e6);
+    }
+    const q = (a, p) => [...a].sort((x, y) => x - y)[Math.floor(a.length * p)];
+    console.log(`edit hook: main checkout median ${q(base, 0.5).toFixed(2)} ms p90 ${q(base, 0.9).toFixed(2)}; new worktree with the query median ${q(withKick, 0.5).toFixed(2)} ms p90 ${q(withKick, 0.9).toFixed(2)}`);
+    assert.ok(q(withKick, 0.9) < 100);
+  } finally { s.cleanup(); }
+});
+
+test('new worktree: a session that starts there kicks the single-folder `view` job, never a whole-repository build; one kick per pause, shared with the edit path', async () => {
+  const s = setup();
+  try {
+    const wt = linkedWorktree(s);
+    const t0 = Date.now(); // the first stamp takes the real clock, so the later calls count from it
+    await onSessionStart(start(s, { cwd: wt }), { now: t0 });
+    assert.deepEqual(viewKicks(s), [['view', '--root', wt]]);
+    assert.ok(!s.kicksNow().some((k) => k[0] === 'build'), 'no build for a checkout of an indexed repository');
+    await onSessionStart(start(s, { cwd: wt, session_id: 'sess-2' }), { now: t0 + 1000 });
+    await onPostEdit(postAt(wt), { now: t0 + 2000 });
+    assert.equal(viewKicks(s).length, 1, 'the start and the first edit share one pause');
+    // a view that is still being built does not count as a view: the job is asked for again after the pause
+    const db = openCodeDb({ path: join(indexDir(), 'code.db') });
+    try { const rid = db.prepare('SELECT repo_id FROM repo').get().repo_id; db.prepare("INSERT INTO view(repo_id, path, kind, head, state) VALUES(?,?,?,?,'building')").run(rid, normPath(wt), 'worktree', NEW_HEAD); } finally { closeDb(db); }
+    await onSessionStart(start(s, { cwd: wt, session_id: 'sess-3' }), { now: t0 + 181000 });
+    assert.equal(viewKicks(s).length, 2);
+    assert.ok(!s.kicksNow().some((k) => k[0] === 'build'), 'no build for a view that is not live either');
+    // an excluded repository gets nothing; a repository the store does not know gets the first build
+    const db2 = openCodeDb({ path: join(indexDir(), 'code.db') });
+    try { db2.prepare('UPDATE repo SET excluded = 1').run(); } finally { closeDb(db2); }
+    await onSessionStart(start(s, { cwd: wt, session_id: 'sess-4' }), { now: t0 + 400000 });
+    assert.equal(viewKicks(s).length, 2);
+    assert.ok(!s.kicksNow().some((k) => k[0] === 'build'));
+  } finally { s.cleanup(); }
 });

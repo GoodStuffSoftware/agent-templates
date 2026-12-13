@@ -16,7 +16,7 @@ const mkOutScan = (treated, control, counter) => {
   const all = [...treated, ...control];
   return { sessions: new Map(all.map(mk)), injections: [], totalUnits: all.reduce((s, x) => s + x[1], 0), files: 1, denyRows: [] };
 };
-const hrow = (sid, feature, arm) => ({ v: 2, session_id: sid, feature, arm, base: 'on', mode: 'off', _t: H0 });
+const hrow = (sid, feature, arm) => ({ v: 2, rev: 2, session_id: sid, feature, arm, base: 'on', mode: 'off', _t: H0 });
 const outRows = (treated, control, feature) => [...treated.map((t) => hrow(t[0], feature, 'holdout')), ...control.map((c) => hrow(c[0], feature, 'control'))];
 
 test('finding 3: a review_fix rate scales by the reviewed control sessions, and maturity counts the reviewed treated sessions', () => {
@@ -28,7 +28,7 @@ test('finding 3: a review_fix rate scales by the reviewed control sessions, and 
   assert.equal(o.kind, 'rate'); assert.equal(o.control_n, 20); assert.equal(o.treated_n, 3);
   assert.ok(Math.abs(o.saving.share_pct - (100 * o.diff * 20) / 1000) < 1e-9, `scaled by 20 reviewed control sessions, got ${o.saving.share_pct}`);
   assert.equal(e.mature, false, '40 treated sessions but only 3 reviewed: not mature');
-  assert.equal(e.status, 'unproven'); assert.match(e.reason, /3 of 30 treated/);
+  assert.equal(e.status, 'unproven'); assert.match(e.reason, /3 held-out and 20 normal sessions, 30 of each needed/);
 });
 
 test('finding 3: API review rows stay out of the review denominator', () => {

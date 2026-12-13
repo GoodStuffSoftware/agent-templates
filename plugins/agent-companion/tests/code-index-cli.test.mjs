@@ -171,7 +171,7 @@ T('freshen: grep falls back (pass reason index partial) when the store errors', 
   try { mine = cli(['grep', '-rnw', 'grepAfterErrorFn', 'src', '--orig', b64(cmd)], { raw: true }); } finally { try { lock.exec('ROLLBACK'); } catch { /* none */ } lock.close(); }
   const real = realGrep(cmd);
   assert.equal(mine.stdout.toString('latin1'), real.stdout.toString('latin1'), 'the original grep ran on the live files');
-  assert.match(readFileSync(join(state, 'telemetry', 'code-index.jsonl'), 'utf8'), /"action":"fallback-exec","reason":"index partial"/);
+  assert.match(readFileSync(join(state, 'telemetry', 'code-index.jsonl'), 'utf8'), /"action":"fallback-exec"[^\n]*"reason":"index partial"/);
   cli(['catchup', '--cwd', repo]);
 });
 
@@ -286,10 +286,10 @@ T('byte-identical files: one content row, one file row per path, and a handled g
   assert.equal(last.source, 'rewrite');
 });
 
-T('telemetry rows carry no agent field (Claude Code never sets CLAUDE_AGENT_ID)', () => {
+T('telemetry rows: the agent is only what the Bash hook tags (--agent-id); the environment never names one (Claude Code never sets CLAUDE_AGENT_ID)', () => {
   const rows = logRows();
   assert.ok(rows.length > 5);
-  assert.ok(rows.every((r) => !('agent' in r)), 'a CLI row has an agent field');
+  assert.ok(rows.every((r) => !('agent' in r) || r.agent === null), 'a CLI call with no tag has a null agent');
   const withEnv = cli(['stats'], { env: { CLAUDE_AGENT_ID: 'agent-should-not-appear' } });
   assert.ok(!readFileSync(join(state, 'telemetry', 'code-index.jsonl'), 'utf8').includes('agent-should-not-appear'), withEnv.stderr);
 });

@@ -1782,7 +1782,8 @@ function replayFixture({ spawns = 34, denials = [], planned = 0, unplanned = 0, 
   writeFileSync(join(tdir, 'handoff-limit.jsonl'), handoffRows.map(rowl).join(''));
   let n = 0;
   const mk = (text) => putWorker(`rp${n++}`, [prompt71(n), say(n, text)]);
-  for (let i = 0; i < planned; i++) mk('Handed off.\nDONE: partial, handoff at C:/fake/tasks/x-handoff.md');
+  // a planned worker wrote its handoff file itself (the count needs the own write), then closed with the exact words
+  for (let i = 0; i < planned; i++) { const H = 'C:/fake/tasks/x-handoff.md'; putWorker(`rp${n++}`, [prompt71(n), useRec(n, 'Write', { file_path: H, content: 'x' }, `pw${n}`), resRec(n, `pw${n}`), say(n, `Handed off.\nDONE: partial, handoff at ${H}`)]); }
   for (let i = 0; i < unplanned; i++) mk('STATUS: partial\nstopped early');
   for (let i = 0; i < done; i++) mk('STATUS: done');
   return W.analyze({ T, nowMs: T + 2 * HOUR });
@@ -2364,4 +2365,117 @@ test('status exit codes stay 0', () => {
   assert.equal(statusCli().status, 0);
   flaggedTick();
   for (const a of [[], ['--full'], ['--json'], ['--flags-only']]) assert.equal(statusCli(...a).status, 0);
+});
+
+// ---- 0.36.20 planned handoffs: one reading shared with the SubagentStop hook, proved by the worker's own writes and the limit row ----
+const useRec = (min, name, input, id) => ({ type: 'assistant', timestamp: wts(min), requestId: `u${id}`, message: { role: 'assistant', model: 'claude-sonnet-4', usage: { input_tokens: 10, output_tokens: 5 }, content: [{ type: 'tool_use', id, name, input }] } });
+const resRec = (min, id, isError = false) => ({ type: 'user', timestamp: wts(min), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: isError, content: isError ? 'no' : 'ok' }] } });
+const promptWith = (min, text) => ({ type: 'user', timestamp: wts(min), message: { role: 'user', content: text } });
+const wroteHandoff = (path, id, isError = false) => [useRec(2, 'Write', { file_path: path, content: 'x' }, id), resRec(3, id, isError)];
+
+function plannedFixture(limitFor = []) {
+  const tdir = join(claude, 'agent-companion', 'telemetry'); mkdirSync(tdir, { recursive: true });
+  writeFileSync(join(tdir, 'handoff-limit.jsonl'), limitFor.map((id, i) => rowl({ at: T + HOUR + 5000 + i, session_id: 's', agent_id: id, limit: 'soft', action: 'notice' })).join(''));
+  const H = 'C:/gone/tmp/x-handoff.md'; // never on disk: the verdict must not need it
+  putWorker('exactMerged', [prompt71(0), ...wroteHandoff(H, 'w0'), say(4, `STATUS: partial. DONE: partial, handoff at ${H}`)]);
+  putWorker('statusWithWrite', [prompt71(0), ...wroteHandoff(H, 'w1'), say(4, `STATUS: partial. Handoff at ${H}`)]);
+  putWorker('woken', [prompt71(0), ...wroteHandoff(H, 'w7'), say(4, `Handed off.\nDONE: partial, handoff at ${H}`), say(30, 'STATUS: partial\nthe queued job finished')]);
+  putWorker('limitWrite', [prompt71(0), ...wroteHandoff('C:/gone/y-handoff.md', 'w2'), say(4, 'STATUS: partial\nstopped at the limit')]);
+  putWorker('limitShell', [prompt71(0), useRec(2, 'Bash', { command: 'cat > /t/z-handoff.md <<EOF\nnotes\nEOF' }, 'b1'), resRec(3, 'b1'), say(4, 'STATUS: partial\nstopped')]);
+  putWorker('statusNoWrite', [prompt71(0), say(1, `STATUS: partial. Handoff at ${H}`)]);
+  putWorker('startedFrom', [promptWith(0, 'Continue from C:/gone/tmp/x-handoff.md'), say(1, `STATUS: partial. DONE: partial, handoff at ${H}`)]);
+  putWorker('placeholder', [prompt71(0), say(1, 'STATUS: partial\nRule: DONE: partial, handoff at <path>')]);
+  putWorker('limitNoWrite', [prompt71(0), say(1, 'STATUS: partial\nstopped')]);
+  putWorker('writeNoLimit', [prompt71(0), ...wroteHandoff(H, 'w3'), say(4, 'STATUS: partial\nstopped')]);
+  putWorker('limitFailedWrite', [prompt71(0), ...wroteHandoff(H, 'w4', true), say(4, 'STATUS: partial\nstopped')]);
+  putWorker('blockedLimit', [prompt71(0), ...wroteHandoff(H, 'w5'), say(4, `STATUS: blocked\nHandoff at ${H}`)]);
+  putWorker('doneMentions', [prompt71(0), ...wroteHandoff(H, 'w6'), say(4, `STATUS: done\nDONE: partial, handoff at ${H}`)]);
+  return W.analyze({ T, nowMs: T + 3 * HOUR });
+}
+
+test('0.36.20 partial-share: a planned handoff is read from the worker\'s own writes, the exact words, and the limit row; a look-alike stays partial', () => {
+  const m = plannedFixture(['limitWrite', 'limitShell', 'limitNoWrite', 'limitFailedWrite', 'blockedLimit']);
+  const ws = m.workers.since;
+  assert.equal(ws.finished, 13);
+  assert.equal(ws.plannedHandoffs, 5, 'exact words merged into STATUS, own write + path, woken worker, limit row + own write, limit row + shell write');
+  assert.equal(ws.partialPct, +(100 * 6 / 8).toFixed(1), 'not planned: path without a write, the handoff it started from, a placeholder, a limit row with no file, a write with no limit row, a failed write');
+});
+
+test('0.36.20 partial-share: the verdict does not depend on the disk (every named file is absent) and the baseline is read the same way', () => {
+  const m = plannedFixture(['limitWrite']);
+  assert.ok(m.workers.since.plannedHandoffs >= 4);
+  assert.equal(existsSync('C:/gone/tmp/x-handoff.md'), false);
+  // the same workers started 6 days before T count in the baseline window with the same rules
+  const sd = join(claude, 'projects', 'C--p71', 'sess', 'subagents');
+  for (const f of readdirSync(sd)) if (f.endsWith('.jsonl')) {
+    const L = readFileSync(join(sd, f), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    const shift = -6 * DAY; for (const r of L) r.timestamp = new Date(Date.parse(r.timestamp) + shift).toISOString();
+    writeFileSync(join(sd, f), L.map((r) => JSON.stringify(r)).join('\n'));
+  }
+  const b = W.analyze({ T, nowMs: T + 3 * HOUR }).workers.base;
+  assert.equal(b.plannedHandoffs, m.workers.since.plannedHandoffs, 'baseline plans the same workers');
+});
+
+test('0.36.20 partial-share: a declared handoff file counts whatever its name when the worker wrote it; a state file only mentioned stays partial', () => {
+  const S = 'C:/gone/tmp/pd8-build-state.md'; // never on disk
+  const put = (id, recs) => putWorker(id, [prompt71(0), ...recs]);
+  const wrote = (id, path = S) => [useRec(2, 'Write', { file_path: path, content: 'x' }, id), resRec(3, id)];
+  put('exactState', [...wrote('a1'), say(4, `STATUS: partial. DONE: partial, handoff at ${S}`)]);
+  put('exactStateOnly', [...wrote('a2'), say(4, `DONE: partial, handoff at ${S}`)]);
+  put('labelState', [...wrote('a3'), say(4, `STATUS: partial\nFILES: a.mjs\nHandoff: \`${S}\``)]);
+  put('shellState', [useRec(2, 'Bash', { command: `cat > ${S} <<EOF\nnotes\nEOF` }, 'a4'), resRec(3, 'a4'), say(4, `STATUS: partial. Handoff at ${S}`)]);
+  put('declaredNotWritten', [say(1, `STATUS: partial. DONE: partial, handoff at ${S}`)]);
+  put('labelNotWritten', [say(1, `STATUS: partial\nHandoff: ${S}`)]);
+  put('otherFileWritten', [...wrote('a5', 'C:/gone/tmp/other.md'), say(4, `STATUS: partial. DONE: partial, handoff at ${S}`)]);
+  put('prose', [...wrote('a6'), say(4, `STATUS: partial\nthe state is in ${S}`)]);
+  put('filesList', [...wrote('a7'), say(4, `STATUS: partial\nFILES: ${S}, a.mjs`)]);
+  put('failedWrite', [useRec(2, 'Write', { file_path: S, content: 'x' }, 'a8'), resRec(3, 'a8', true), say(4, `STATUS: partial. DONE: partial, handoff at ${S}`)]);
+  put('blockedLabel', [...wrote('a9'), say(4, `STATUS: blocked\nHandoff: ${S}`)]);
+  put('doneLabel', [...wrote('a10'), say(4, `STATUS: done\nDONE: partial, handoff at ${S}`)]);
+  put('placeholder', [...wrote('a11'), say(4, 'STATUS: partial\nRule: DONE: partial, handoff at <path>.md')]);
+  const ws = W.analyze({ T, nowMs: T + 3 * HOUR }).workers.since;
+  assert.equal(ws.finished, 13);
+  assert.equal(ws.plannedHandoffs, 4, 'the exact words, the exact words alone, a Handoff label, a shell write: each with the worker\'s own write');
+  assert.equal(ws.partialPct, +(100 * 7 / 9).toFixed(1), 'not planned: 7 partials (no write, another file written, prose, a FILES list, a failed write, a placeholder); the planned 4 leave both sides, blocked and done count in the 9');
+});
+
+// ---- 0.36.20 planned handoffs, the three rules of the count (one fixture per rule; each worker differs in one thing) ----
+test('0.36.20 partial-share: the handoff must be the worker\'s ending, the worker\'s own write, and declared or met by a limit row', () => {
+  const tdir = join(claude, 'agent-companion', 'telemetry'); mkdirSync(tdir, { recursive: true });
+  const row = (id, action = 'notice', limit = 'soft') => rowl({ at: T + HOUR + 5000, session_id: 's', agent_id: id, limit, action });
+  writeFileSync(join(tdir, 'handoff-limit.jsonl'), ['namedLimit', 'workAfterLimit'].map((id) => row(id)).join('') + row('returnRowOnly', 'return') + row('hardRow', 'deny', 'hard'));
+  const H = 'C:/gone/tmp/q-handoff.md'; // never on disk
+  const exact = `STATUS: partial. DONE: partial, handoff at ${H}`;
+  const w = (id) => wroteHandoff(H, id);
+  const bash = (cmd, id) => [useRec(5, 'Bash', { command: cmd }, id), resRec(6, id)];
+  const read = (id) => [useRec(5, 'Read', { file_path: 'C:/gone/tmp/a.mjs' }, id), resRec(6, id), useRec(6, 'Grep', { pattern: 'x' }, id + 'g'), resRec(7, id + 'g')];
+  const put = (id, recs) => putWorker(id, [prompt71(0), ...recs]);
+  // planned: the handoff is the ending
+  put('endsClean', [...w('p1'), say(8, exact)]);
+  put('looksAfter', [...w('p2'), ...read('p3'), say(9, exact)]);
+  put('workBefore', [...bash('npm test', 'p4'), ...w('p5'), say(8, exact)]);
+  put('namedLimit', [...w('p6'), say(8, `STATUS: partial\nstopped, the state is in ${H}`)]);
+  // a test or a code edit between the write and the declaring report does not undo it; a write through a shell variable is the worker's own write
+  put('testBetween', [...w('p7'), ...bash('npm test', 'p8'), say(9, exact)]);
+  put('editBetween', [...w('p9'), useRec(5, 'Edit', { file_path: 'C:/gone/src/a.mjs', old_string: 'a', new_string: 'b' }, 'p10'), resRec(6, 'p10'), say(9, exact)]);
+  put('varWrite', [...bash(`F=${H}; cat >> "$F" <<'E'\nnext\nE`, 'p11'), say(8, exact)]);
+  // rule 1: not the ending (work after the declaring report)
+  put('testAfter', [...w('n1'), say(8, exact), ...bash('npm test', 'n2')]);
+  put('editAfter', [...w('n3'), say(8, exact), useRec(5, 'Edit', { file_path: 'C:/gone/src/a.mjs', old_string: 'a', new_string: 'b' }, 'n4'), resRec(6, 'n4')]);
+  put('longerLater', [...w('n5'), say(8, exact), say(30, `STATUS: partial\n${'carried on and wrote a long second report. '.repeat(5)}`)]);
+  put('workAfterLimit', [...w('n6'), ...bash('npm test', 'n7'), say(9, 'STATUS: partial\nstopped')]);
+  // rule 2: not its own write
+  const rec = { type: 'attachment', timestamp: wts(1), attachment: { type: 'hook_success', stdout: `{"hookSpecificOutput":{"additionalContext":"[agent-companion] Context at 163K: the record is at ${H}; append at most 10 lines"}}` } };
+  put('recordOnly', [rec, say(8, exact)]);
+  put('declaredNoWrite', [say(8, exact)]);
+  // rule 3: not declared, and no limit row of its own
+  put('namedNoRow', [...w('n8'), say(8, `STATUS: partial\nstopped, the state is in ${H}`)]);
+  put('returnRowOnly', [...w('n9'), say(8, 'STATUS: partial\nstopped')]);
+  put('hardRow', [...w('n10'), say(8, 'STATUS: partial\nstopped')]);
+  put('d1', [say(1, 'STATUS: done')]); put('d2', [say(1, 'STATUS: done')]);
+  const ws = W.analyze({ T, nowMs: T + 3 * HOUR }).workers.since;
+  assert.equal(ws.finished, 18);
+  // hardRow: a hard limit row with a handoff written counts as the worker's own limit (planned); the other eight partials do not
+  assert.equal(ws.plannedHandoffs, 8, 'endsClean, looksAfter, workBefore, namedLimit, testBetween, editBetween, varWrite, hardRow');
+  assert.equal(ws.partialPct, +(100 * 8 / 10).toFixed(1), 'testAfter, editAfter, longerLater, workAfterLimit, recordOnly, declaredNoWrite, namedNoRow, returnRowOnly');
 });

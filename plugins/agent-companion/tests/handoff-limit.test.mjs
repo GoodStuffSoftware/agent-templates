@@ -5,12 +5,12 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { writeFileSync, appendFileSync, mkdirSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeFixture, runHook, readJsonl } from './helpers.mjs';
 import { telemetryDir, stateDir } from '../hooks/lib/context.mjs';
-import { gitOnly, gitCheck, isHandoffPath, handoffReturnPath, finalIsComplete, handoffFileWritten } from '../hooks/lib/handoff-limit.mjs';
+import { gitOnly, gitCheck, isHandoffPath, handoffReturnPath, finalIsComplete, handoffFileWritten, limitRowFor, nearLimit } from '../hooks/lib/handoff-limit.mjs';
 
 const SID = 'sess-handoff';
 const AGENT = 'worker-handoff-test-1';
@@ -23,7 +23,7 @@ const turn = (id, ctx) => `${JSON.stringify({
   message: { id: `m_${id}`, model: 'claude-sonnet-5-5', usage: { input_tokens: 5, output_tokens: 20, cache_read_input_tokens: ctx - 1005, cache_creation_input_tokens: 1000 } },
 })}\n`;
 const user = (t) => `${JSON.stringify({ type: 'user', message: { role: 'user', content: t } })}\n`;
-const toolCall = (name, file, id = 'toolu_w1') => `${JSON.stringify({ type: 'assistant', requestId: `r_${id}`, message: { id: `m_${id}`, model: 'claude-sonnet-5-5', usage: { input_tokens: 5, cache_read_input_tokens: 119000, cache_creation_input_tokens: 1000 }, content: [{ type: 'tool_use', id, name, input: { file_path: file, content: 'x' } }] } })}\n`;
+const toolCall = (name, file, id = 'toolu_w1', ctx = 120000) => `${JSON.stringify({ type: 'assistant', requestId: `r_${id}`, message: { id: `m_${id}`, model: 'claude-sonnet-5-5', usage: { input_tokens: 5, cache_read_input_tokens: ctx - 1000, cache_creation_input_tokens: 1000 }, content: [{ type: 'tool_use', id, name, input: { file_path: file, content: 'x' } }] } })}\n`;
 const toolResult = (id, isError = false) => `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: isError, content: isError ? 'File has not been read yet' : 'ok' }] } })}\n`;
 const bashCall = (command, id = 'toolu_b1') => `${JSON.stringify({ type: 'assistant', requestId: `r_${id}`, message: { id: `m_${id}`, model: 'claude-sonnet-5-5', usage: { input_tokens: 5, cache_read_input_tokens: 119000, cache_creation_input_tokens: 1000 }, content: [{ type: 'tool_use', id, name: 'Bash', input: { command } }] } })}\n`;
 const writeCall = (file) => toolCall('Write', file) + toolResult('toolu_w1');
@@ -613,4 +613,139 @@ test('0.31.66 bashWritesHandoff matches the file NAME only: a directory called h
   assert.equal(bashWritesHandoff('tee -a "/w/x/api-handoff.md"'), true);
   assert.equal(bashWritesHandoff('cat > notes.md'), false);
   assert.equal(bashWritesHandoff(undefined), false);
+});
+
+// --- 0.36.20: the closing line is not always the exact words; the worker's own writes decide ---------------------
+// A worker that hit its limit closes with "STATUS: partial. Handoff at <path>" (the reporting contract's STATUS line first). The lead must still be told,
+// and a worker that only names the handoff it was started from, a done or blocked worker, or a placeholder must not be.
+const leadNoticeFor = ({ msg, body, mkFile = true, brief = 'go', file = 'task-handoff.md', ctx = 100000, limitRows = [] }) => {
+  const fx = makeFixture();
+  try {
+    const { lead, agentFile } = layout(fx);
+    const hf = join(fx.dir, file).replace(/\\/g, '/');
+    if (mkFile) writeFileSync(hf, '# handoff\n');
+    if (limitRows.length) { mkdirSync(telemetryDir(), { recursive: true }); appendFileSync(join(telemetryDir(), 'handoff-limit.jsonl'), limitRows.map((r) => JSON.stringify({ at: Date.now(), session_id: SID, agent_id: AGENT, ...r }) + '\n').join('')); }
+    writeFileSync(agentFile, user(brief.replace('{hf}', hf)) + turn('r1', ctx) + (body ? body(hf) : ''));
+    endRun(lead, msg(hf));
+    const t = text(runHook('hooks/runaway-notice.mjs', { hook_event_name: 'UserPromptSubmit', session_id: SID, transcript_path: lead, prompt: 'go' }, { env: ON }));
+    return { told: t.includes('handed off:'), t, rows: rows().map((x) => x.action) };
+  } finally { fx.cleanup(); }
+};
+
+test('0.36.20 the lead is told when the worker wrote its own handoff and closed with STATUS: partial and a path in other words', () => {
+  const word = (hf) => `STATUS: partial. Handoff at ${hf}`;
+  let r = leadNoticeFor({ msg: word, body: (hf) => toolCall('Write', hf) + toolResult('toolu_w1') });
+  assert.equal(r.told, true, r.t); assert.deepEqual(r.rows, ['return']);
+  assert.match(r.t, /handoff at .*task-handoff\.md/);
+  r = leadNoticeFor({ msg: (hf) => `STATUS: partial. DONE: partial, handoff at ${hf}`, body: null });
+  assert.equal(r.told, true, 'the exact words after a STATUS: partial prefix need no extra proof');
+  r = leadNoticeFor({ msg: (hf) => `STATUS: partial\nFILES: x.mjs\nHandoff: \`${hf}\``, body: (hf) => toolCall('Edit', hf) + toolResult('toolu_w1') });
+  assert.equal(r.told, true, 'a path on its own line, the worker edited it');
+  r = leadNoticeFor({ msg: word, body: (hf) => bashCall(`cat > ${hf} <<EOF\nnotes\nEOF`) + toolResult('toolu_b1') });
+  assert.equal(r.told, true, 'a handoff written through a shell command counts as the worker\'s own');
+});
+
+test('0.36.20 the lead is not told: no own write, the handoff it started from, a failed write, a done or blocked worker, a placeholder, a file that is gone', () => {
+  const word = (hf) => `STATUS: partial. Handoff at ${hf}`;
+  const told = (o) => leadNoticeFor(o).told;
+  assert.equal(told({ msg: word, body: null }), false, 'names a file it never wrote');
+  assert.equal(told({ msg: (hf) => `STATUS: partial. DONE: partial, handoff at ${hf}`, body: null, brief: 'continue from {hf}' }), false, 'the handoff it was started from');
+  assert.equal(told({ msg: word, body: (hf) => toolCall('Write', hf) + toolResult('toolu_w1', true) }), false, 'the write failed');
+  assert.equal(told({ msg: (hf) => `STATUS: done\nDONE: partial, handoff at ${hf}`, body: (hf) => toolCall('Write', hf) + toolResult('toolu_w1') }), false, 'a done worker');
+  assert.equal(told({ msg: (hf) => `STATUS: blocked\nHandoff at ${hf}`, body: (hf) => toolCall('Write', hf) + toolResult('toolu_w1') }), false, 'a blocked worker');
+  assert.equal(told({ msg: () => 'STATUS: partial. Handoff at <path>', body: (hf) => toolCall('Write', hf) + toolResult('toolu_w1') }), false, 'a placeholder');
+  assert.equal(told({ msg: word, body: (hf) => toolCall('Write', hf) + toolResult('toolu_w1'), mkFile: false }), false, 'the hook still checks that the file exists');
+  assert.equal(told({ msg: (hf) => `STATUS: partial\nNotes in ${hf.replace('task-handoff', 'task-detail')}`, body: null }), false, 'a detail file is not a handoff');
+});
+
+// The end guard reads the declared file the same way the lead's notice does: a worker past the soft limit that declared a state file it wrote itself
+// (a name without "handoff") has handed off; the same message without the write is asked once. (A handoff-named file written by the worker ended the guard before 0.36.20 too.)
+test('0.36.20 SubagentStop: a worker past the soft limit that declared a file it wrote itself, whatever its name, is not asked to write another', () => {
+  const state = (wrote) => {
+    const fx = makeFixture();
+    try {
+      const { lead, agentFile } = layout(fx);
+      const sf = join(fx.dir, 'pd8-build-state.md').replace(/\\/g, '/');
+      writeFileSync(sf, '# state\n');
+      writeFileSync(agentFile, user('go') + turn('r1', 120000) + (wrote ? toolCall('Write', sf) + toolResult('toolu_w1') : ''));
+      const r = endRun(lead, `STATUS: partial. DONE: partial, handoff at ${sf}`);
+      return { out: r.stdout.trim(), blocks: rows().filter((x) => x.action === 'end-block').length };
+    } finally { fx.cleanup(); }
+  };
+  const own = state(true);
+  assert.equal(own.out, ''); assert.equal(own.blocks, 0, 'its own write of the declared file: handed off');
+  const not = state(false);
+  assert.match(not.out, /"decision":"block"/); assert.equal(not.blocks, 1, 'the same words with no write of its own: asked once');
+});
+
+// The lead's notice for a form other than the exact DONE words needs a sign that the worker was near a limit: a warn, soft, hard or end-block row of its own,
+// or its context at the warn line (110K here). The plugin's own "return" row is no sign.
+test('0.36.20 the lead is not told: a small-context worker that wrote a routine handoff, a finished worker that labels its deliverable "Handoff:"', () => {
+  const wrote = (c) => (hf) => toolCall('Write', hf, 'toolu_w1', c) + toolResult('toolu_w1'); // the worker's own write, its context c at that call
+  const small = wrote(50000);
+  const told = (o) => leadNoticeFor({ ctx: 50000, body: small, ...o }).told;
+  assert.equal(told({ msg: (hf) => `STATUS: partial. Handoff at ${hf}` }), false, 'blocked by something else: a routine handoff at 50K, no row');
+  assert.equal(told({ msg: (hf) => `STATUS: partial\nBlocked: waiting on the reviewer.\nHandoff: \`${hf}\`` }), false, 'a Handoff label at 50K');
+  assert.equal(told({ msg: (hf) => `STATUS: partial\nthe state is in ${hf}` }), false, 'a named path at 50K');
+  assert.equal(told({ msg: (hf) => `STATUS: done\nHandoff: ${hf}` }), false, 'a finished worker labelling its deliverable');
+  assert.equal(told({ msg: (hf) => `STATUS: partial. Handoff at ${hf}`, limitRows: [{ limit: 'soft', action: 'return' }] }), false, 'the plugin\'s own return row is no sign');
+  assert.equal(told({ msg: (hf) => `STATUS: partial. Handoff at ${hf}`, limitRows: [{ limit: 'soft', action: 'notice', agent_id: 'another-worker' }] }), false, 'another worker\'s row is no sign');
+});
+
+test('0.36.20 the lead is told when the worker was near a limit, in each wording; the exact DONE words need no sign', () => {
+  const wrote = (c) => (hf) => toolCall('Write', hf, 'toolu_w1', c) + toolResult('toolu_w1'); // the worker's own write, its context c at that call
+  const small = wrote(50000);
+  const wordings = {
+    'handoff at': (hf) => `STATUS: partial. Handoff at ${hf}`,
+    'a Handoff label': (hf) => `STATUS: partial\nFILES: x.mjs\nHandoff: \`${hf}\``,
+    'a named path': (hf) => `STATUS: partial\nstopped at the limit, the state is in ${hf}`,
+    'the exact words after STATUS': (hf) => `STATUS: partial. DONE: partial, handoff at ${hf}`,
+  };
+  for (const [name, msg] of Object.entries(wordings)) {
+    assert.equal(leadNoticeFor({ msg, body: wrote(111000), ctx: 111000 }).told, true, `${name}: its context at the warn line`);
+    assert.equal(leadNoticeFor({ msg, body: small, ctx: 50000, limitRows: [{ limit: 'soft', action: 'notice' }] }).told, true, `${name}: a soft row of its own at 50K`);
+  }
+  assert.equal(leadNoticeFor({ msg: wordings['the exact words after STATUS'], body: small, ctx: 50000 }).told, true, 'the exact words at 50K with no row: no sign needed');
+  assert.equal(leadNoticeFor({ msg: wordings['handoff at'], body: wrote(109000), ctx: 109000 }).told, false, 'just under the line, no row');
+});
+
+test('0.36.20 a declared file counts whatever its name when the worker wrote it (the exact words or a Handoff label); a state file only mentioned does not', () => {
+  const o = { file: 'pd8-build-state.md' };
+  const wrote = (hf) => toolCall('Write', hf) + toolResult('toolu_w1');
+  const t = (x) => leadNoticeFor({ ...o, ...x });
+  let r = t({ msg: (hf) => `STATUS: partial. DONE: partial, handoff at ${hf}`, body: wrote });
+  assert.equal(r.told, true, r.t); assert.deepEqual(r.rows, ['return']); assert.match(r.t, /handoff at .*pd8-build-state\.md/);
+  assert.equal(t({ msg: (hf) => `DONE: partial, handoff at ${hf}`, body: (hf) => bashCall(`cat > ${hf} <<EOF\nx\nEOF`) + toolResult('toolu_b1') }).told, true, 'a shell write of a non-handoff name');
+  assert.equal(t({ msg: (hf) => `STATUS: partial\nHandoff: \`${hf}\``, body: (hf) => toolCall('Edit', hf) + toolResult('toolu_w1') }).told, true, 'a Handoff label');
+  assert.equal(t({ msg: (hf) => `STATUS: partial. Handoff at ${hf}`, body: wrote }).told, true, 'a Handoff at label');
+  for (const [why, x] of Object.entries({
+    'not written by the worker (exact words)': { msg: (hf) => `STATUS: partial. DONE: partial, handoff at ${hf}`, body: null },
+    'not written by the worker (label)': { msg: (hf) => `STATUS: partial\nHandoff: ${hf}`, body: null },
+    'only mentioned in prose': { msg: (hf) => `STATUS: partial\nthe state is in ${hf}`, body: wrote },
+    'only in a FILES list': { msg: (hf) => `STATUS: partial\nFILES: ${hf}, a.mjs`, body: wrote },
+    'a State label': { msg: (hf) => `STATUS: partial\nState: ${hf}`, body: wrote },
+    'the write failed': { msg: (hf) => `STATUS: partial. DONE: partial, handoff at ${hf}`, body: (hf) => toolCall('Write', hf) + toolResult('toolu_w1', true) },
+    'a blocked worker': { msg: (hf) => `STATUS: blocked\nHandoff: ${hf}`, body: wrote },
+    'a placeholder': { msg: () => 'STATUS: partial\nHandoff: <path>.md', body: wrote },
+    'the file is gone (the disk check stays)': { msg: (hf) => `STATUS: partial. DONE: partial, handoff at ${hf}`, body: wrote, mkFile: false },
+  })) assert.equal(t(x).told, false, why);
+});
+
+test('0.36.20 limitRowFor and nearLimit: a warn, soft or hard row of the worker\'s own counts, the plugin\'s return row and another worker\'s row do not; the context line is the warn line, else the soft line', () => {
+  const fx = makeFixture();
+  try {
+    const dir = telemetryDir(); mkdirSync(dir, { recursive: true });
+    const put = (rs) => writeFileSync(join(dir, 'handoff-limit.jsonl'), rs.map((r) => JSON.stringify({ at: 1, session_id: SID, ...r }) + '\n').join(''));
+    const row = (limit, action, agent_id = AGENT) => ({ agent_id, limit, action });
+    for (const [limit, action] of [['warn', 'notice'], ['soft', 'notice'], ['soft', 'end-block'], ['hard', 'deny'], ['hard', 'end-block']]) { put([row(limit, action)]); assert.equal(limitRowFor(AGENT), true, `${limit} ${action}`); }
+    put([row('soft', 'return')]); assert.equal(limitRowFor(AGENT), false, 'the plugin\'s return row');
+    put([row('soft', 'notice', 'someone-else')]); assert.equal(limitRowFor(AGENT), false, 'another worker');
+    put([row('soft', 'notice', AGENT + '-2')]); assert.equal(limitRowFor(AGENT), false, 'an id that only contains this one');
+    put([]); assert.equal(limitRowFor(AGENT), false, 'an empty log'); assert.equal(limitRowFor(undefined), false);
+    rmSync(join(dir, 'handoff-limit.jsonl'), { force: true }); assert.equal(limitRowFor(AGENT), false, 'no log');
+    // the context line: the warn line where there is one (ac-sonnet-low has none: its soft line is 110K), else the handoff line
+    const p = { agent_id: AGENT, agent_type: 'ac-sonnet-low' };
+    assert.equal(nearLimit(p, 109000), false); assert.equal(nearLimit(p, 110000), true); assert.equal(nearLimit(p, undefined), false); assert.equal(nearLimit(p, null), false);
+    put([row('warn', 'notice')]); assert.equal(nearLimit(p, 10), true, 'a row alone is enough');
+  } finally { fx.cleanup(); }
 });
