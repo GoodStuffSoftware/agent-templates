@@ -801,3 +801,21 @@ test('maskCommand: passwords of common tools and forms are masked, ordinary shor
   ];
   for (const c of plain) assert.equal(maskCommand(c), c);
 });
+
+test('every shared runtime and shell is marked shared under its usual names, an ordinary program is not', () => {
+  const names = [
+    'python3', 'python3.12', 'python3.exe', 'python.exe', 'pythonw.exe', 'pythonw3.12', 'py.exe', 'nodejs', 'node.exe', 'npm', 'npm.cmd', 'npx', 'pnpm', 'yarn', 'tsx',
+    'sh', 'sh.exe', 'zsh', 'dash', 'fish', 'ash', 'ksh', 'bash.exe', 'deno', 'deno.exe', 'bun', 'bun.exe', 'bunx', 'ruby', 'ruby3.2', 'java', 'javaw.exe', 'dotnet', 'dotnet.exe',
+    'perl', 'php', 'pwsh', 'powershell.exe', 'cmd.exe', 'wscript', 'cscript',
+  ];
+  const prev = names.map((n, i) => row(500 + i, 1, n, T0, { cpuMs: 0 }));
+  const cur = names.map((n, i) => row(500 + i, 1, n, T0, { cpuMs: 100 }));
+  const v = view(prev, cur);
+  for (const [i, n] of names.entries()) {
+    const g = v.groups.find((x) => x.procs.some((p) => p.pid === 500 + i));
+    assert.ok(g && g.shared === true, `${n} -> ${g?.key}`);
+  }
+  const ordinary = ['pythonista', 'nodemon', 'shopsync', 'shell-companion', 'javelin', 'rubyist', 'bunny', 'dashboard', 'fisher', 'zshell', 'denote'];
+  const v2 = view(ordinary.map((n, i) => row(600 + i, 1, n, T0)), ordinary.map((n, i) => row(600 + i, 1, n, T0, { cpuMs: 100 })));
+  for (const g of v2.groups) assert.equal(g.shared, undefined, g.key);
+});

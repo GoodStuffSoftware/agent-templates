@@ -222,6 +222,8 @@ const PRODUCTS = new Map(Object.entries({
   dropbox: 'Dropbox', steam: 'Steam', steamwebhelper: 'Steam', steamservice: 'Steam', epicgameslauncher: 'Epic Games Launcher',
   obs64: 'OBS Studio', 'notepad++': 'Notepad++', node: 'Node.js', python: 'Python', pythonw: 'Python', py: 'Python',
   java: 'Java', javaw: 'Java', dotnet: '.NET host', git: 'Git', bash: 'Bash',
+  sh: 'Shell', dash: 'Shell', ash: 'Shell', ksh: 'Shell', csh: 'Shell', tcsh: 'Shell', zsh: 'Zsh', fish: 'Fish', perl: 'Perl', php: 'PHP', lua: 'Lua',
+  wscript: 'Windows Script Host', cscript: 'Windows Script Host',
   powershell: 'PowerShell', pwsh: 'PowerShell', cmd: 'Command Prompt', ruby: 'Ruby', deno: 'Deno', bun: 'Bun',
   conhost: 'Console Window Host', windowsterminal: 'Windows Terminal', wt: 'Windows Terminal', 'com.docker.backend': 'Docker Desktop',
   'docker desktop': 'Docker Desktop', dockerd: 'Docker', adb: 'Android Debug Bridge', emulator: 'Android Emulator',
@@ -229,10 +231,20 @@ const PRODUCTS = new Map(Object.entries({
   streamdeck: 'Stream Deck', vmware: 'VMware', 'vmware-vmx': 'VMware', virtualbox: 'VirtualBox', vboxheadless: 'VirtualBox',
 }));
 
+// Other file names the same runtime goes by: python3, python3.12, pythonw3.12, nodejs, npm, npx, pnpm, yarn, tsx, bunx, ruby3.2, ...
+// Anchored on the whole name, so "pythonista" or "nodemon" are ordinary programs.
+const RUNTIME_ALIASES = [
+  [/^py(?:thonw?)?\d*(?:\.\d+)*$/, 'python'],
+  [/^(?:nodejs|npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack|tsx|ts-node)$/, 'node'],
+  [/^bunx$/, 'bun'],
+  [/^ruby\d+(?:\.\d+)*$/, 'ruby'],
+  [/^(?:javaw?|java\d+)$/, 'java'],
+];
+
 // Runtimes and shells that many unrelated programs and sessions run on. A group of one of these is a pile of separate things, so
 // "End all" is never offered for it (the page says so; end.mjs refuses an end of more than one process of it).
 const SHARED_KEYS = new Set(['app:node.js', 'app:python', 'app:bash', 'app:git', 'app:powershell', 'app:command prompt', 'app:java', 'app:.net host',
-  'app:ruby', 'app:deno', 'app:bun', 'app:console window host', 'app:windows terminal', 'agents:unknown']);
+  'app:ruby', 'app:deno', 'app:bun', 'app:shell', 'app:zsh', 'app:fish', 'app:perl', 'app:php', 'app:lua', 'app:windows script host', 'app:console window host', 'app:windows terminal', 'agents:unknown']);
 export const isSharedGroup = (key) => SHARED_KEYS.has(key);
 
 // A game's build suffix ("Game-Win64-Shipping", "Tool Win32 Shipping", "App-Shipping") is no part of its name.
@@ -254,7 +266,8 @@ export function programOf(row) {
     .replace(/[ _-]helper(?: \((?:renderer|gpu|plugin|alerts)\))?$/i, '')
     .replace(/[ _-](?:renderer|gpu-process)$/i, '')
     .replace(/^crashpad[_-]handler$/i, 'crashpad handler');
-  const product = PRODUCTS.get(main.toLowerCase());
+  const lowerMain = main.toLowerCase();
+  const product = PRODUCTS.get(RUNTIME_ALIASES.find(([re]) => re.test(lowerMain))?.[1] ?? lowerMain);
   if (product) return { key: product.toLowerCase(), name: product };
   const tidy = splitRunTogether(main.replace(SHIPPING_END, '').replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim());
   const name = tidy === tidy.toLowerCase() ? tidy.replace(/(^|\s)([a-z])/g, (m, x, y) => x + y.toUpperCase()) : tidy;
