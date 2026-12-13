@@ -94,10 +94,17 @@ test('no dispatcher entry runs zero rows, and each dispatched event is one the r
 // 0.36.16: PreToolUse alone carries a longer limit (30 s). Claude Code kills a timed-out hook, the tool call then runs unchecked, and the
 // model is never told, so the limit leaves room for a machine stall of 15 to 20 s on top of the handlers' own 10 s.
 const LONGER_ENTRY_TIMEOUT = { PreToolUse: 30 };
+// Named exception (0.36.18): the SessionStart "start" entry keeps 18 s although its slowest handler timeout is now 10 s (the 15 s
+// memory-budget row is gone, which would have made it 13). Measured on hook-timing telemetry, 2026-12-12 21:55 to 2026-12-13 00:17 UTC (about
+// 2.4 hours; the log keeps no more, so this is not a 14-day figure): 49 start-group runs, the whole entry (first handler start to last handler end)
+// took p50 2.0 s, p90 10.1 s, p99 10.2 s, max 10.2 s; 4 of 49 ran past 10 s because scout-surface ran into its own 10 s cap. The task allowed 13 s only if no run
+// went over 9 s, so 18 stays. Reduce it only after a longer log shows the entry staying under 9 s.
+const ENTRY_TIMEOUT_EXCEPTIONS = { 'SessionStart:start': 18 };
 test('each registration timeout is the largest handler timeout in its entry plus 3 (PreToolUse: 30, still above that sum)', () => {
   for (const d of dispatchers) {
     const slowest = Math.max(...rowsOf(d).map((r) => r.timeout));
-    const want = LONGER_ENTRY_TIMEOUT[d.event] ?? slowest + TIMEOUT_MARGIN;
+    const entryName = `${d.event}:${argValue(d.handler.args, '--group') || ''}`;
+    const want = ENTRY_TIMEOUT_EXCEPTIONS[entryName] ?? LONGER_ENTRY_TIMEOUT[d.event] ?? slowest + TIMEOUT_MARGIN;
     assert.ok(want >= slowest + TIMEOUT_MARGIN, `${d.event}: the longer limit must still cover the slowest handler`);
     assert.equal(d.handler.timeout, want, `${d.event} ${argValue(d.handler.args, '--group') || ''}`.trim());
   }
