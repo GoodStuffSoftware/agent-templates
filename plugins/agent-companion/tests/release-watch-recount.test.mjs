@@ -29,9 +29,9 @@ function put(id, { blocks = [], peak = 1000, finished = true, atype = 'agent-com
   const sd = join(claude, 'projects', 'C--rec', 'sess', 'subagents'); mkdirSync(sd, { recursive: true });
   const L = [{ type: 'user', timestamp: ts(0), message: { role: 'user', content: 'Do the invented task.' } }];
   blocks.forEach((b, i) => {
-    if (b.bgResult || b.notice) { // the harness's answer to the call before ("running in background with ID"), or the completion notice of a job
+    if (b.bgResult || b.notice || b.monitorResult) { // the harness's answer to the call before ("running in background with ID"), or the completion notice of a job
       L.push(b.notice ? { type: 'attachment', timestamp: ts(i === blocks.length - 1 ? last : 1), attachment: { type: 'queued_command', prompt: `<task-notification>\n<task-id>${b.notice}</task-id>\n<status>completed</status>\n</task-notification>` } }
-        : { type: 'user', timestamp: ts(1), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `${id}-t${i - 1}`, content: `Command running in background with ID: ${b.bgResult}. Output is being written to: x` }] } });
+        : { type: 'user', timestamp: ts(1), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `${id}-t${i - 1}`, content: b.monitorResult ? `Monitor started (task ${b.monitorResult}, expires in 10m unless the source ends first; you get one notice at expiry)` : `Command running in background with ID: ${b.bgResult}. Output is being written to: x` }] } });
       return;
     }
     const content = b.text != null ? [{ type: 'text', text: b.text }] : [{ type: 'tool_use', id: `${id}-t${i}`, name: b.tool || 'Bash', input: b.bg ? { command: 'x', run_in_background: true } : { command: 'x' } }];
@@ -50,6 +50,13 @@ test('1a a worker that wrote "waiting for the job" after starting a background j
   const ws = run();
   assert.equal(ws.noStatusPct, 0, 'a waiting worker is not a finished one without a status');
   assert.equal(ws.finished, 1, 'only the worker that reported is finished; the two waiting ones are still running');
+});
+
+test('1a3 a job started with the Monitor tool is an open background job too, until its notice comes', () => {
+  put('m', { blocks: [{ tool: 'Monitor' }, { monitorResult: 'mon1' }, { tool: 'Read' }, { text: 'Waiting for the monitor.' }], last: 170 });
+  put('mn', { blocks: [{ tool: 'Monitor' }, { monitorResult: 'mon2' }, { notice: 'mon2' }, { tool: 'Read' }, { text: 'Looked at it, here is what I think.' }], last: 170 });
+  const ws = run();
+  assert.equal(ws.noStatusFinished, 1, 'the one with an open monitor is still waiting'); assert.equal(ws.noStatusPct, 100, 'the one whose monitor reported and then ended in prose has no status');
 });
 
 test('1b a waiting worker whose wait has run out, or that went on working and then closed in plain prose, still counts as no final status', () => {

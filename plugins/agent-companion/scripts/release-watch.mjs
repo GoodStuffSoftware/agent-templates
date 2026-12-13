@@ -467,7 +467,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
         // Transcripts repeat a tool_result inside api-request-blob records: one tool_use_id counts once, for every signature below.
         if (b && b.type === 'tool_result' && b.tool_use_id) { if (resIds.has(b.tool_use_id)) continue; resIds.add(b.tool_use_id); }
         if (b && b.type === 'tool_result' && o.type === 'user') {
-          const bt = typeof b.content === 'string' ? b.content : JSON.stringify(b.content); const bm = /(?:running in background with ID|moved to the background \(ID): ?(\w+)/.exec(bt);
+          const bt = typeof b.content === 'string' ? b.content : JSON.stringify(b.content); const bm = /(?:running in background with ID: ?|moved to the background \(ID: ?|Monitor started \(task )(\w+)/.exec(bt);
           if (bm && !bgDone.has(bm[1])) bgOpen.add(bm[1]);
         }
         if (b.type === 'tool_use' && b.name === 'Bash' && o.type === 'assistant' && b.id && !bashIds.has(b.id)) { bashIds.add(b.id); if (!inHold(Date.parse(o.timestamp))) bash++; }
