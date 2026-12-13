@@ -100,6 +100,10 @@ if (typeof document !== 'undefined') (() => {
     return v >= 1024 ? `${round1(v / 1024)} GB` : `${Math.round(v)} MB`;
   }
   function fmtCores(c) { const v = num(c); return v === null ? '' : v < 0.05 ? 'idle' : `${round1(v)} ${round1(v) === 1 ? 'core' : 'cores'}`; }
+  function fmtHM(ms) {
+    const v = num(ms);
+    return v === null ? '' : new Date(v).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  }
   function fmtClock(ms, withDate) {
     const v = num(ms);
     if (v === null) return '';
@@ -129,7 +133,7 @@ if (typeof document !== 'undefined') (() => {
       const at = ul.children[i];
       if (at !== li) ul.insertBefore(li, at || null);
     });
-    if (active && active !== document.body && active.isConnected && document.activeElement !== active) active.focus({ preventScroll: true });
+    if (active && active !== document.body && active.isConnected && document.activeElement !== active && !(active.closest && active.closest(".ctl-ask") && active.closest(".ctl-ask").hidden)) active.focus({ preventScroll: true });
   }
 
   // ---------- connection ----------
@@ -424,6 +428,7 @@ if (typeof document !== 'undefined') (() => {
       const left = num(job.pausedUntil) !== null ? fmtSpan(job.pausedUntil - now) : null;
       parts.push(left === null ? 'paused by you' : `paused by you for ${left}`);
     }
+    if (app.cancelling.has(job.id)) return 'Cancelling';
     return parts.join(', ');
   }
 
@@ -439,27 +444,40 @@ if (typeof document !== 'undefined') (() => {
     setHidden(handle, !canDrag);
     if (handle.draggable !== canDrag) handle.draggable = canDrag;
     // Buttons: only the actions that work now; the ones that cannot say why instead (one line, no dead buttons).
-    const acts = on ? Object.entries(job.actions) : [];
+    const cancelling = app.cancelling.has(job.id);
+    // Cancel goes last, set apart from the others; once asked, the job shows "Cancelling" and has no Cancel button.
+    const acts = (on ? Object.entries(job.actions) : []).filter(([name]) => !(name === 'cancel' && cancelling));
+    acts.sort((x, y) => (x[0] === 'cancel') - (y[0] === 'cancel'));
+    const canCancel = acts.some(([name, a]) => name === 'cancel' && a.ok);
+    if (app.ask === job.id && !canCancel) app.ask = null; // the job started or cannot be cancelled now: no question left to ask
+    const asking = app.ask === job.id;
     const sig = JSON.stringify([on, acts.filter(([, a]) => a.ok).map(([name, a]) => [name, a.label])]);
     const btns = li.querySelector('.ctl-btns');
+    const askBox = li.querySelector('.ctl-ask');
+    const hadAsk = document.activeElement && askBox.contains(document.activeElement);
     if (btns.dataset.sig !== sig) {
       btns.dataset.sig = sig;
       const had = document.activeElement && btns.contains(document.activeElement) ? document.activeElement.dataset.act : null;
       btns.replaceChildren(...acts.filter(([, a]) => a.ok).map(([name, a]) => {
-        const b = el('button', 'btn', a.label);
+        const b = el('button', name === 'cancel' ? 'btn btn-cancel' : 'btn', a.label);
         b.type = 'button';
         b.dataset.act = name;
-        b.addEventListener('click', () => doAction(li, li._job, name));
+        b.addEventListener('click', () => { if (name === 'cancel') openAsk(li); else doAction(li, li._job, name); });
         return b;
       }));
       // The same button if it is still there, else the row's first button (after "To the front" that one is gone), else the heading.
       if (had) { const again = btns.querySelector(`[data-act="${had}"]`); (again || btns.querySelector('button') || li.querySelector('summary')).focus({ preventScroll: true }); }
     }
+    // The question takes the place of the buttons, in the same row.
+    setHidden(btns, asking);
+    setHidden(askBox, !asking);
+    if (asking) setText(askBox.querySelector('.ask-text'), `Cancel ${job.label || job.id}? Its command will not run. The session that started it is told it was cancelled.`);
+    if (hadAsk && !asking) (cancelling ? li.querySelector('summary') : btns.querySelector('button') || li.querySelector('summary')).focus({ preventScroll: true });
     const why = on ? [...new Set(acts.filter(([, a]) => !a.ok).map(([, a]) => a.why))] : [app.controls.why || 'View only.'];
     setText(li.querySelector('.ctl-note'), why.join(' '));
     const msg = app.msgs.get(job.id);
     // A pause says itself through the mark and the reason; its "done" message would be a fourth saying.
-    const live = msg && Date.now() - msg.at < MSG_MS && !(msg.ok && msg.act === 'pause') ? msg : null;
+    const live = msg && Date.now() - msg.at < MSG_MS && !(msg.ok && (msg.act === 'pause' || msg.act === 'cancel')) ? msg : null;
     const ctlMsg = li.querySelector('.ctl-msg');
     setText(ctlMsg, live ? live.text : '');
     ctlMsg.dataset.ok = live && live.ok ? '1' : '0';
@@ -470,6 +488,27 @@ if (typeof document !== 'undefined') (() => {
     const busy = li.dataset.busy === '1';
     // aria-disabled, not disabled: a disabled button drops the keyboard focus to the page. A press while busy is ignored in doAction.
     for (const b of btns.children) setBusy(b, busy);
+    for (const b of askBox.querySelectorAll('button')) setBusy(b, busy);
+  }
+
+  function openAsk(li) {
+    const job = li._job;
+    if (!job || li.dataset.busy === '1') return;
+    app.ask = job.id;
+    updateControls(li, job, app.lastGoodAt || Date.now());
+    const no = li.querySelector('button[data-ask="no"]');
+    if (no) no.focus({ preventScroll: true }); // the safe answer is the one with focus
+  }
+  function closeAsk(li, refocus) {
+    const job = li._job;
+    app.ask = null;
+    if (job) updateControls(li, job, app.lastGoodAt || Date.now());
+    if (refocus) { const b = li.querySelector('.ctl-btns button[data-act="cancel"]') || li.querySelector('summary'); if (b) b.focus({ preventScroll: true }); }
+    flushDeferred();
+  }
+  function confirmCancel(li) {
+    const job = li._job;
+    if (job) doAction(li, job, 'cancel');
   }
 
   function setBusy(b, busy) {
@@ -504,9 +543,36 @@ if (typeof document !== 'undefined') (() => {
       out = { ok: false, message: 'The queue app did not answer, so nothing was changed.' };
     }
     delete li.dataset.busy;
+    if (name === 'cancel') {
+      app.ask = null;
+      if (out.ok === true) app.cancelling.add(job.id); // "Cancelling" stays until a reading no longer has the job
+    }
     app.msgs.set(job.id, { ok: out.ok === true, text: out.message || (out.ok ? 'Done.' : 'It could not be done.'), at: Date.now(), act: name });
     const view = out.view && typeof out.view === 'object' && out.view.ok !== false ? out.view : app.lastGood;
     if (view) { app.deferred = null; renderQueue(view, true); }
+  }
+
+  // Stop new jobs / let them start again: no job, so no row; the answer shows in the strip's place until the next reading.
+  async function globalAction(name, extra) {
+    if (app.stopBusy || app.gone || !app.controls.enabled) return;
+    if (name === 'stop' && app.stopped) return;
+    app.stopBusy = true;
+    for (const b of [ui.stopBtn, ui.stripBtn]) b.setAttribute('aria-disabled', 'true');
+    let out;
+    try {
+      const res = await post('/api/action', { action: name, ...extra });
+      try { out = await res.json(); } catch (e) { out = null; }
+      if (!out || typeof out !== 'object') out = { ok: false, message: `The queue app gave an unreadable answer (status ${res.status}). Nothing was changed.` };
+    } catch (e) {
+      out = { ok: false, message: 'The queue app did not answer, so nothing was changed.' };
+    }
+    app.stopBusy = false;
+    ui.stripBtn.removeAttribute('aria-disabled');
+    if (!(app.stopped && name === 'stop')) ui.stopBtn.removeAttribute('aria-disabled');
+    app.stopMsg = out.ok ? null : { text: out.message || 'It could not be done.', at: Date.now() };
+    const view = out.view && typeof out.view === 'object' && out.view.ok !== false ? out.view : app.lastGood;
+    if (view) { app.deferred = null; renderQueue(view, true); }
+    if (out.ok) pollQueue();
   }
 
   // A click is a press and a release on the same element. A redraw between the two (rows moved, buttons replaced) loses it, so
@@ -618,8 +684,25 @@ if (typeof document !== 'undefined') (() => {
     app.full = Steady.stepFull(app.full, Boolean(fullText));
     if (fullText) app.fullText = fullText;
     const full = app.full.shown && Boolean(app.fullText);
-    setText(ui.strip, full ? app.fullText : ROOM_TEXT);
-    if (ui.strip.dataset.mode !== (full ? 'full' : 'room')) ui.strip.dataset.mode = full ? 'full' : 'room';
+    // A stop by you comes first; it is the reason nothing starts.
+    const stop = view.stop && typeof view.stop === 'object' && num(view.stop.until) !== null ? view.stop : null;
+    app.stopped = Boolean(stop);
+    let stripText = full ? app.fullText : ROOM_TEXT;
+    let mode = full ? 'full' : 'room';
+    if (stop) {
+      mode = 'stop';
+      stripText = `New jobs are stopped until ${fmtHM(stop.until)}. Running jobs carry on.`;
+      const nc = num(stop.notCovered) || 0;
+      if (nc > 0) stripText += ` ${plural(nc, 'job', 'jobs')} from an older version may still start.`;
+    }
+    // The answer to a refused stop or restart shows here for a while, in the same place.
+    if (app.stopMsg && Date.now() - app.stopMsg.at < MSG_MS) stripText = app.stopMsg.text;
+    setText(ui.stripText, stripText);
+    if (ui.strip.dataset.mode !== mode) ui.strip.dataset.mode = mode;
+    setHidden(ui.stripBtn, !(stop && app.controls.enabled));
+    setHidden(ui.stopCtl, !app.controls.enabled);
+    if (stop) ui.stopBtn.setAttribute('aria-disabled', 'true'); else ui.stopBtn.removeAttribute('aria-disabled');
+    setTitle(ui.stopBtn, stop ? 'New jobs are already stopped. Use "Let them start again" first to change the time.' : '');
 
     const cpu = view.cpu || {};
     const busy = num(cpu.busy);
@@ -667,10 +750,10 @@ if (typeof document !== 'undefined') (() => {
   // The mouse or the keyboard is on an opened waiting job's buttons: the list must not move. See Steady.readingWaits.
   function onWaitingButtons() {
     const a = document.activeElement;
-    return Boolean(a && a.closest && a.closest('#waiting .ctl-btns'));
+    return Boolean(a && a.closest && a.closest('#waiting .ctl'));
   }
   function readingMustWait() {
-    return Steady.readingWaits({ drag: Boolean(app.drag), pressed: app.pressed, hover: app.hover, lastMove: app.lastMove, focus: onWaitingButtons(), since: app.deferredSince, now: Date.now() });
+    return Steady.readingWaits({ drag: Boolean(app.drag), pressed: app.pressed, hover: app.hover, lastMove: app.lastMove, focus: onWaitingButtons() || app.ask !== null, since: app.deferredSince, now: Date.now() });
   }
   // After a release, a mouse that left or a focus that moved: draw the reading that waited, unless something still holds it.
   function flushDeferred() {
@@ -690,7 +773,7 @@ if (typeof document !== 'undefined') (() => {
     app.deferred = null;
     const at = num(view.at);
     app.controls = view.controls && typeof view.controls === 'object' ? view.controls : { enabled: false, why: '' };
-    setText(ui.ctlLine, app.controls.enabled ? 'Controls are on. Open a waiting job to move or pause it, or drag it by its handle.' : (app.controls.why || 'View only.'));
+    setText(ui.ctlLine, app.controls.enabled ? 'Controls are on. Open a waiting job to move, pause or cancel it, or drag it by its handle.' : (app.controls.why || 'View only.'));
     ui.ctlLine.dataset.mode = app.controls.enabled ? 'on' : 'view';
     if (view.ok === false) {
       setState('failed');
@@ -719,6 +802,9 @@ if (typeof document !== 'undefined') (() => {
     const ids = new Set(running.map((j) => j.id));
     for (const k of Array.from(colorOf.keys())) if (!ids.has(k)) colorOf.delete(k);
 
+    const waitingIds = new Set(waiting.map((j) => j.id));
+    if (app.ask !== null && !waitingIds.has(app.ask)) app.ask = null;
+    for (const id of Array.from(app.cancelling)) if (!waitingIds.has(id)) app.cancelling.delete(id);
     syncList(ui.running, running, (j) => j.id, makeRow('running'), updateRow('running', now));
     syncList(ui.waiting, waiting, (j) => j.id, makeRow('waiting'), updateRow('waiting', now));
     setText(ui.runningEmpty, 'Nothing is running.');
@@ -880,16 +966,18 @@ if (typeof document !== 'undefined') (() => {
     // After the click has been handled (the same task), not before it.
     for (const t of ['pointerup', 'pointercancel']) document.addEventListener(t, () => setTimeout(pressEnd, 0), true);
     // The mouse over an opened job's buttons holds the waiting list still; leaving them (or the window) lets the reading go.
-    ui.waiting.addEventListener('mouseover', (e) => { if (e.target.closest && e.target.closest('.ctl-btns')) { app.hover = true; app.lastMove = Date.now(); } });
-    ui.waiting.addEventListener('mousemove', (e) => { if (app.hover && e.target.closest && e.target.closest('.ctl-btns')) app.lastMove = Date.now(); });
+    ui.waiting.addEventListener('mouseover', (e) => { if (e.target.closest && e.target.closest('.ctl')) { app.hover = true; app.lastMove = Date.now(); } });
+    ui.waiting.addEventListener('mousemove', (e) => { if (app.hover && e.target.closest && e.target.closest('.ctl')) app.lastMove = Date.now(); });
     ui.waiting.addEventListener('mouseout', (e) => {
       const to = e.relatedTarget;
-      if (to && to.closest && to.closest('.ctl-btns')) return;
+      if (to && to.closest && to.closest('.ctl')) return;
       if (app.hover) { app.hover = false; flushDeferred(); }
     });
     ui.waiting.addEventListener('focusout', () => setTimeout(flushDeferred, 0));
     ui.waiting.addEventListener('dragover', dragOver);
     ui.waiting.addEventListener('drop', (e) => { if (app.drag) e.preventDefault(); });
+    ui.stopBtn.addEventListener('click', () => globalAction('stop', { minutes: Number(ui.stopFor.value) || 60 }));
+    ui.stripBtn.addEventListener('click', () => globalAction('unstop', {}));
     holdHere();
     pollQueue();
     if (ui.outside.open) pollOutside();

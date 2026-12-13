@@ -175,3 +175,181 @@ test('the page draws a reading with running, waiting and paused jobs, and the sa
   assert.equal(wait.children.length, 2, 'the same reading again leaves the rows in place');
   assert.equal(wait.children[0], first, 'the same row element is kept');
 });
+
+// ---- cancel and stop new jobs, against the same stand-in document ----
+
+function boot(first, answers = {}) {
+  const doc = makeDom();
+  const timers = [];
+  const posts = [];
+  const state = { view: first };
+  const fetch = async (path, opts) => {
+    if (path === '/api/here') return new Promise(() => {});
+    if (path === '/api/action') {
+      const body = JSON.parse(opts.body);
+      posts.push(body);
+      const out = typeof answers[body.action] === 'function' ? answers[body.action](body) : (answers[body.action] || { ok: true, message: 'Done.' });
+      return { status: out.ok ? 200 : 409, ok: Boolean(out.ok), json: async () => out, text: async () => '' };
+    }
+    const body = path === '/api/queue' ? state.view : { ok: false, error: 'not tested' };
+    return { status: 200, ok: true, json: async () => body, text: async () => '' };
+  };
+  const sb = { module: { exports: {} }, document: doc, window: {}, location: { hash: '', pathname: '/', search: '' }, history: { replaceState() {} }, sessionStorage: { getItem: () => '', setItem() {} },
+    performance: { now: () => 0 }, fetch, Date, Map, Set, Math, Number, String, Array, Object, JSON, Promise, Boolean, console, clearTimeout() {}, setTimeout: (f) => timers.push(f) };
+  runInNewContext(readFileSync(file, 'utf8'), sb, { filename: 'app.js' });
+  const settle = () => new Promise((r) => setImmediate(r));
+  const poll = async () => { timers.filter((f) => f.name === 'pollQueue').at(-1)(); await settle(); await settle(); };
+  const click = async (n) => { for (const f of n.listeners.click || []) f(); await settle(); await settle(); };
+  return { doc, state, posts, settle, poll, click, wait: doc.getElementById('waiting') };
+}
+
+const cancelReading = (at, extra = {}) => {
+  const r = reading(at);
+  r.waiting[0].actions.cancel = act('Cancel');
+  return { ...r, ...extra };
+};
+const btnOf = (li, text) => li.querySelectorAll('button').find((b) => b.textContent === text);
+
+test('Cancel is the last button; it opens the question in the row with focus on "Keep it"', async () => {
+  const t = boot(cancelReading(2000));
+  await t.settle();
+  const row = t.wait.children[0];
+  const labels = row.querySelectorAll('.ctl-btns button').map((b) => b.textContent);
+  assert.deepEqual(labels, ['Move down', 'Pause', 'Cancel'], 'Cancel comes last');
+  assert.ok(row.querySelector('.ctl-btns button[data-act="cancel"]').className.split(/\s+/).includes('btn-cancel'));
+  assert.equal(row.querySelector('.ctl-ask').hidden, true);
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel"]'));
+  assert.equal(row.querySelector('.ctl-ask').hidden, false);
+  assert.equal(row.querySelector('.ctl-btns').hidden, true, 'the question takes the place of the buttons');
+  assert.equal(row.querySelector('.ask-text').textContent, 'Cancel job w1? Its command will not run. The session that started it is told it was cancelled.');
+  assert.equal(t.doc.activeElement.textContent, 'Keep it', 'focus is on the safe answer');
+  assert.deepEqual(t.posts, [], 'nothing is sent by opening the question');
+});
+
+test('the question open survives a new reading, and the list holds still meanwhile', async () => {
+  const t = boot(cancelReading(2000));
+  await t.settle();
+  const row = t.wait.children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel"]'));
+  t.state.view = cancelReading(4000, { waiting: [reading(4000).waiting[1], cancelReading(4000).waiting[0]] }); // order changed
+  await t.poll();
+  assert.equal(t.wait.children[0], row, 'the waiting list was not redrawn under the question');
+  assert.equal(row.querySelector('.ctl-ask').hidden, false);
+  assert.equal(t.doc.activeElement.textContent, 'Keep it');
+});
+
+test('"Keep it" and Escape both close the question and send nothing', async () => {
+  const t = boot(cancelReading(2000));
+  await t.settle();
+  const row = t.wait.children[0];
+  const open = () => t.click(row.querySelector('.ctl-btns button[data-act="cancel"]'));
+  await open();
+  await t.click(btnOf(row, 'Keep it'));
+  assert.equal(row.querySelector('.ctl-ask').hidden, true);
+  assert.equal(row.querySelector('.ctl-btns').hidden, false);
+  await open();
+  let stopped = false;
+  row.querySelector('.ctl-ask').listeners.keydown[0]({ key: 'Escape', preventDefault() { stopped = true; }, stopPropagation() {} });
+  assert.equal(stopped, true);
+  assert.equal(row.querySelector('.ctl-ask').hidden, true);
+  assert.deepEqual(t.posts, []);
+});
+
+test('"Cancel the job" sends the cancel and the row says "Cancelling" until a reading has no job', async () => {
+  const t = boot(cancelReading(2000), { cancel: { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  const row = t.wait.children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel"]'));
+  await t.click(btnOf(row, 'Cancel the job'));
+  assert.equal(t.posts.length, 1);
+  assert.equal(t.posts[0].action, 'cancel');
+  assert.equal(t.posts[0].id, 'w1');
+  assert.equal(row.querySelector('.ctl-ask').hidden, true);
+  assert.equal(row.querySelector('.mark').textContent, 'Cancelling');
+  assert.equal(row.querySelector('.ctl-btns button[data-act="cancel"]'), null, 'no second cancel while it cancels');
+  await t.poll();
+  assert.equal(t.wait.children[0].querySelector('.mark').textContent, 'Cancelling');
+  const gone = cancelReading(6000);
+  gone.waiting = gone.waiting.slice(1);
+  t.state.view = gone;
+  await t.poll();
+  assert.equal(t.wait.children.length, 1, 'the row goes with the reading that no longer has the job');
+});
+
+test('a job that started meanwhile: the refusal shows in plain words and nothing is marked as cancelling', async () => {
+  const t = boot(cancelReading(2000), { cancel: { ok: false, code: 'started', message: 'It has started already, so it was not cancelled.' } });
+  await t.settle();
+  const row = t.wait.children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel"]'));
+  await t.click(btnOf(row, 'Cancel the job'));
+  assert.equal(row.querySelector('.fail').textContent, 'It has started already, so it was not cancelled.');
+  assert.equal(row.querySelector('.ctl-msg').textContent, 'It has started already, so it was not cancelled.');
+  assert.notEqual(row.querySelector('.mark').textContent, 'Cancelling');
+  assert.equal(row.querySelector('.ctl-ask').hidden, true);
+});
+
+test('a job that cannot be cancelled has no Cancel button and says why in the note', async () => {
+  const r = reading(2000);
+  r.waiting[0].actions.cancel = { ok: false, why: 'This job was queued by an older version.' };
+  const t = boot(r);
+  await t.settle();
+  const row = t.wait.children[0];
+  assert.equal(row.querySelector('.ctl-btns button[data-act="cancel"]'), null);
+  assert.match(row.querySelector('.ctl-note').textContent, /older version/);
+});
+
+test('the strip says the stop, with its button; the "may still start" part shows only with notCovered', async () => {
+  const until = new Date(2030, 0, 1, 18, 30).getTime();
+  const t = boot(cancelReading(2000, { stop: { at: 1000, until, notCovered: 0 } }));
+  await t.settle();
+  const strip = t.doc.getElementById('strip');
+  const text = t.doc.getElementById('strip-text').textContent;
+  assert.match(text, /^New jobs are stopped until .*6:30.*\. Running jobs carry on\.$/);
+  assert.equal(strip.dataset.mode, 'stop');
+  assert.equal(t.doc.getElementById('strip-btn').hidden, false);
+  assert.equal(t.doc.getElementById('stop-btn').attrs['aria-disabled'], 'true', 'a stop that is on is not asked again');
+  t.state.view = cancelReading(4000, { stop: { at: 1000, until, notCovered: 2 } });
+  await t.poll();
+  assert.match(t.doc.getElementById('strip-text').textContent, /Running jobs carry on\. 2 jobs from an older version may still start\.$/);
+  t.state.view = cancelReading(6000, { stop: { at: 1000, until, notCovered: 1 } });
+  await t.poll();
+  assert.match(t.doc.getElementById('strip-text').textContent, /1 job from an older version may still start\.$/);
+  t.state.view = cancelReading(8000);
+  await t.poll();
+  assert.equal(t.doc.getElementById('strip-text').textContent, 'There is room: waiting jobs start when their slots are free.');
+  assert.equal(t.doc.getElementById('strip-btn').hidden, true);
+  assert.equal(t.doc.getElementById('stop-btn').attrs['aria-disabled'], undefined);
+});
+
+test('the stop control sends the chosen time; "Let them start again" sends the unstop', async () => {
+  const until = new Date(2030, 0, 1, 18, 30).getTime();
+  const t = boot(cancelReading(2000), { stop: { ok: true, message: 'ok' } });
+  await t.settle();
+  assert.equal(t.doc.getElementById('stop-ctl').hidden, false);
+  t.doc.getElementById('stop-for').value = '240';
+  await t.click(t.doc.getElementById('stop-btn'));
+  assert.deepEqual(t.posts[0], { action: 'stop', minutes: 240 });
+  t.state.view = cancelReading(4000, { stop: { at: 1000, until, notCovered: 0 } });
+  await t.poll();
+  await t.click(t.doc.getElementById('strip-btn'));
+  assert.deepEqual(t.posts[1], { action: 'unstop' });
+});
+
+test('a refused stop shows its words in the strip, in place', async () => {
+  const t = boot(cancelReading(2000), { stop: { ok: false, code: 'busy', message: 'The queue is busy. Try again.' } });
+  await t.settle();
+  await t.click(t.doc.getElementById('stop-btn'));
+  assert.equal(t.doc.getElementById('strip-text').textContent, 'The queue is busy. Try again.');
+});
+
+test('view only shows the stop but has no buttons for it or for cancel', async () => {
+  const until = new Date(2030, 0, 1, 18, 30).getTime();
+  const r = cancelReading(2000, { stop: { at: 1000, until, notCovered: 0 }, controls: { enabled: false, why: 'View only: the key is not set.' } });
+  r.waiting = r.waiting.map((w) => ({ ...w, actions: undefined }));
+  const t = boot(r);
+  await t.settle();
+  assert.match(t.doc.getElementById('strip-text').textContent, /^New jobs are stopped until/);
+  assert.equal(t.doc.getElementById('strip-btn').hidden, true);
+  assert.equal(t.doc.getElementById('stop-ctl').hidden, true);
+  assert.equal(t.wait.children[0].querySelectorAll('.ctl-btns button').length, 0);
+});
