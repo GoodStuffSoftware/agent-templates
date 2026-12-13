@@ -225,7 +225,7 @@ function sharedHook(push, x, read) {
     if (!inside(rel) || inside(relative(t.B, H))) return { where: 'outside' };
     const key = slash(rel);
     if (isGitKey(key)) return { where: 'outside' }; // the shared .git/hooks is fileKey's case
-    for (let d = dirname(H); inside(relative(t.R, d)); d = dirname(d)) if (x.exists(join(d, '.git'))) return { where: 'other-worktree' };
+    for (let d = dirname(H); inside(relative(t.R, d)); d = dirname(d)) if (x.exists(join(d, '.git'))) return { where: x.isFile(join(d, '.git')) ? 'other-worktree' : 'outside' }; // a .git folder: a nested ordinary repository
     return { key, ...t };
   } catch { return { where: 'outside' }; }
 }
@@ -233,9 +233,72 @@ function sharedHook(push, x, read) {
 const boxOf = (rules, id) => { const c = (rules?.classes ?? []).find((x) => x.id === id); return c ? Math.trunc(c.box ?? 0) : 0; };
 
 /**
- * The class a push takes. `push` is { repo, base, hookFile } from the gate. Returns { class: 'push-gate' } when there is no entry
- * (or on any error), { class: <id> } when the approval holds, and { class: 'push-gate', stale: { repo, reason, files, ... } } when
- * an entry exists but no longer holds (reason 'changed' with `changed`, 'hook' with `hookKey`, or 'damaged').
+ * The fingerprint the approve command records for `key` in the main checkout, or throws a plain message: the file is reached through
+ * a linked worktree's folder, or cannot be read. The approve command and `approveHelp` both use it, so they cannot disagree.
+ */
+export function vouch(repo, key, { read, exists = existsSync } = {}) {
+  const parts = key.split('/');
+  for (let n = 1; n < parts.length; n += 1) {
+    if (exists(join(repo, ...parts.slice(0, n), '.git'))) throw new Error(`${slash(join(repo, key))} lies inside a linked worktree of the repository; name the file as it is in ${slash(repo)}`);
+  }
+  try { return fingerprint(join(repo, key), read); } catch (e) { throw new Error(`cannot read ${key} (${e.message})`); }
+}
+
+/**
+ * Where a push may run submodule hooks: null, or { in: 'repo' | 'main' | 'worktree' | 'both', file } (`file` true when a .gitmodules
+ * file shows it). Besides `.gitmodules`, a `modules` folder in the common git dir or in the worktree's own git dir counts: it stays
+ * when the tracked `.gitmodules` is deleted, and `push.recurseSubmodules` still makes the push run each submodule's hook.
+ */
+export function submoduleSign(exists, read, repo, base) {
+  const linked = repoKey(repo) !== repoKey(base);
+  let own = null;
+  if (linked) { try { const m = /^gitdir:\s*(.+?)\s*$/m.exec(String(read(join(base, '.git')))); own = m ? resolve(base, m[1]) : null; } catch { /* no .git file */ } }
+  const main = exists(join(repo, '.gitmodules')) || exists(join(repo, '.git', 'modules'));
+  const tree = linked && (exists(join(base, '.gitmodules')) || Boolean(own && exists(join(own, 'modules'))));
+  if (!main && !tree) return null;
+  return { in: !linked ? 'repo' : main && tree ? 'both' : main ? 'main' : 'worktree', file: exists(join(repo, '.gitmodules')) || (linked && exists(join(base, '.gitmodules'))) };
+}
+
+const probe = (fs, rd, root, realRoot, k) => {
+  const p = join(root, k);
+  try {
+    if (realRoot && !inside(relative(realRoot, fs.real(p)))) return { s: 'unreadable' }; // a link out of the tree
+    return { s: 'ok', fp: fingerprint(p, rd) };
+  } catch (e) { return { s: e?.code === 'ENOENT' ? 'missing' : 'unreadable' }; }
+};
+
+/**
+ * Would approving again help? Answers: if the approve command ran now in the main checkout with `names`, would this same push be
+ * light? Checks what the command checks (each file readable there, no submodules) and what the push check then checks (the same
+ * content in the worktree, read the way the push check reads it). { again: true } or { again: false, why: 'main' | 'worktree' | 'differs' | 'submodules' }.
+ */
+function approveHelp(names, push, t, fs, rd) {
+  try {
+    const { repo, base } = push;
+    const linked = repoKey(repo) !== repoKey(base);
+    if (submoduleSign(fs.exists, rd, repo, base)) return { again: false, why: 'submodules' };
+    for (const k of names) {
+      let m;
+      if (t) m = probe(fs, rd, repo, t.R, k);
+      else { try { m = { s: 'ok', fp: vouch(repo, k, { read: rd, exists: fs.exists }) }; } catch { m = { s: 'bad' }; } }
+      if (m.s !== 'ok') return { again: false, why: 'main' };
+      if (linked && !isGitKey(k)) {
+        const w = probe(fs, rd, base, t ? t.B : null, k);
+        if (w.s !== 'ok') return { again: false, why: 'worktree' };
+        if (w.fp !== m.fp) return { again: false, why: 'differs' };
+      }
+    }
+    return { again: true };
+  } catch { return { again: false, why: 'main' }; }
+}
+
+/**
+ * The class a push takes. `push` is { repo, base, hookFile, starts } from the gate (`starts`: every file git starts for the push; just
+ * the hook file when absent). Returns { class: 'push-gate' } when there is no entry (or on any error), { class: <id> } when the
+ * approval holds, and { class: 'push-gate', stale: { repo, reason, files, again, why, ... } } when an entry exists but no longer holds
+ * (reason 'changed' with `changed`, 'hook' with `hookKey`, or 'damaged'). `again` false: approving again would not make the push light.
+ * Every file git starts must be approved and must match; when one lies in the main checkout (or under `.git/`) and the push comes
+ * from a linked worktree, every approved file must match in both trees (`.git/` entries in the main checkout only).
  */
 export function approvedPushClass(rules, push, { read, platform = process.platform, fs = realFs } = {}) {
   const rd = read ?? ((f) => readFileSync(f, 'utf8'));
@@ -248,50 +311,56 @@ export function approvedPushClass(rules, push, { read, platform = process.platfo
     const name = Object.keys(repos).find((k) => repoKey(k, win) === want);
     if (name === undefined) return keep;
     const entry = repos[name];
-    const stale = (reason, more = {}) => ({ class: 'push-gate', stale: { repo: slash(push.repo), reason, files: [], ...more } });
     const files = entry && typeof entry === 'object' ? entry.files : null;
     const keys = files && typeof files === 'object' && !Array.isArray(files) ? Object.keys(files) : [];
     const id = entry?.class;
-    if (typeof id !== 'string' || !id || id === 'push-gate' || boxOf(rules, id) < 1 || !keys.length
-      || keys.some((k) => !k || isAbsolute(k) || /(^|[\\/])\.\.([\\/]|$)/.test(k) || typeof files[k] !== 'string' || !HEX.test(files[k]))) return stale('damaged', { files: keys });
-    let hookKey = fileKey(push.hookFile, push);
-    let tree = null; // set when the hook lies in the main checkout and the push comes from a linked worktree
-    if (!hookKey) {
-      if (!push.repo || repoKey(push.repo, win) === repoKey(push.base, win)) return stale('hook', { files: keys, hookKey: null }); // not a linked worktree
-      const s = sharedHook(push, fs, rd);
-      if (!s.key) return stale('hook', { files: keys, hookKey: null, where: s.where });
-      hookKey = s.key;
-      tree = s;
+    const linked = want !== repoKey(push.base, win);
+    // every file git starts, as its key; `both` when one lies in the main checkout and the push is from a linked worktree
+    const startKeys = [];
+    let both = false;
+    let outside = null;
+    for (const f of push.starts?.length ? push.starts : [push.hookFile]) {
+      let key = fileKey(f, push);
+      if (!key) {
+        if (!linked) { outside = {}; break; } // not a linked worktree
+        const s = sharedHook({ ...push, hookFile: f }, fs, rd);
+        if (!s.key) { outside = { where: s.where }; break; }
+        key = s.key;
+        both = true;
+      }
+      if (linked && isGitKey(key)) both = true;
+      startKeys.push(key);
     }
-    if (!keys.includes(hookKey)) return stale('hook', { files: keys, hookKey });
-    if (tree) return sharedDecision(id, keys, files, push, tree, fs, rd, stale);
+    const tree = both && !outside ? linkedWorktree(push, fs, rd) : null;
+    if (both && !outside && !tree) outside = { where: 'outside' };
+    const validKeys = keys.filter((k) => k && !isAbsolute(k) && !/(^|[\\/])\.\.([\\/]|$)/.test(k));
+    const names = [...new Set([...validKeys, ...startKeys])];
+    const stale = (reason, more = {}) => ({ class: 'push-gate', stale: { repo: slash(push.repo), reason, files: names, ...more } });
+    const staleHelp = (reason, more = {}) => stale(reason, { ...more, ...approveHelp(names, push, tree, fs, rd) });
+    if (typeof id !== 'string' || !id || id === 'push-gate' || boxOf(rules, id) < 1 || !keys.length
+      || keys.some((k) => !k || isAbsolute(k) || /(^|[\\/])\.\.([\\/]|$)/.test(k) || typeof files[k] !== 'string' || !HEX.test(files[k]))) return outside ? stale('damaged') : staleHelp('damaged');
+    if (outside) return stale('hook', { hookKey: null, ...(outside.where ? { where: outside.where } : {}) });
+    const absent = startKeys.find((k) => !keys.includes(k));
+    if (absent !== undefined) return staleHelp('hook', { hookKey: absent });
+    if (tree) return sharedDecision(id, keys, files, push, tree, fs, rd, stale, () => approveHelp(names, push, tree, fs, rd));
     const changed = [];
     for (const k of keys) {
       try { if (fingerprint(keyPath(k, push), read) !== files[k]) changed.push(k); } catch { changed.push(k); }
     }
-    return changed.length ? stale('changed', { files: keys, changed }) : { class: id };
+    return changed.length ? staleHelp('changed', { changed }) : { class: id };
   } catch { return keep; }
 }
 
 /**
- * The decision when the hook is in the main checkout and the push is from a linked worktree: every approved file must match its
- * fingerprint in the main checkout AND in the worktree (an entry under `.git/` in the main checkout only). Each file that does
- * not goes into `issues` as { key, issue: 'changed' | 'missing' | 'unreadable', in: 'main' | 'worktree' | 'both', fixable }.
- * `fixable` is true when approving again would make the next push light: the main checkout's copy is the one that moved and the
- * worktree already has that same content. `again` is true when every issue is fixable.
+ * The decision when a file git starts is in the main checkout (or under `.git/`) and the push is from a linked worktree: every
+ * approved file must match its fingerprint in the main checkout AND in the worktree (an entry under `.git/` in the main checkout
+ * only). Each file that does not goes into `issues` as { key, issue: 'changed' | 'missing' | 'unreadable', in: 'main' | 'worktree' | 'both' }.
  */
-function sharedDecision(id, keys, files, push, { R, B }, fs, rd, stale) {
-  const probe = (root, realRoot, k) => {
-    const p = join(root, k);
-    try {
-      if (!inside(relative(realRoot, fs.real(p)))) return { s: 'unreadable' }; // a link out of the tree
-      return { s: 'ok', fp: fingerprint(p, rd) };
-    } catch (e) { return { s: e?.code === 'ENOENT' ? 'missing' : 'unreadable' }; }
-  };
+function sharedDecision(id, keys, files, push, { R, B }, fs, rd, stale, help) {
   const issues = [];
   for (const k of keys) {
-    const m = probe(push.repo, R, k);
-    const w = isGitKey(k) ? m : probe(push.base, B, k);
+    const m = probe(fs, rd, push.repo, R, k);
+    const w = isGitKey(k) ? m : probe(fs, rd, push.base, B, k);
     const bad = (r) => r.s !== 'ok' || r.fp !== files[k];
     const inMain = bad(m);
     const inWt = bad(w);
@@ -299,12 +368,9 @@ function sharedDecision(id, keys, files, push, { R, B }, fs, rd, stale) {
     const at = inMain && inWt ? 'both' : inMain ? 'main' : 'worktree';
     const worst = [inMain ? m : null, inWt ? w : null].filter(Boolean);
     const kind = worst.some((r) => r.s === 'unreadable') ? 'unreadable' : worst.some((r) => r.s === 'missing') ? 'missing' : 'changed';
-    const fixable = kind === 'changed' && inMain && m.s === 'ok' && w.s === 'ok' && m.fp === w.fp;
-    issues.push({ key: k, issue: kind, in: at, fixable });
+    issues.push({ key: k, issue: kind, in: at });
   }
   if (!issues.length) return { class: id };
   const kinds = new Set(issues.map((i) => i.issue));
-  return stale(kinds.size === 1 && kinds.has('missing') ? 'missing' : 'changed', {
-    files: keys, changed: issues.map((i) => i.key), shared: true, issues, again: issues.every((i) => i.fixable),
-  });
+  return stale(kinds.size === 1 && kinds.has('missing') ? 'missing' : 'changed', { changed: issues.map((i) => i.key), shared: true, issues, ...help() });
 }
