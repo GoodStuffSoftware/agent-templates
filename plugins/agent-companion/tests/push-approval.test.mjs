@@ -271,6 +271,7 @@ test('light needs a form the gate understands: anything else keeps the slot', as
     mkdirSync(hooks);
     writeFileSync(join(hooks, 'pre-push'), '#!/bin/sh\nnpx playwright test\n');
     const heavy = [
+      'git push --recurse-submodules=on-demand', 'git push --exec=x', 'git push --receive-pack=x',
       `cd ${bb} && git push`, `cd ${bb}; git push`, `(cd ${bb} && git push)`, `bash -c 'cd ${bb} && git push'`, `git -C ${bb} push`,
       `git --git-dir=${bb}/.git push`, `GIT_DIR=${bb}/.git git push`, 'GIT_CONFIG_COUNT=1 git push',
       `git --config-env=core.hooksPath=HP push`, `git -c core.hooksPath=${slash(hooks)} push`, 'git checkout x && git push', 'git commit -am x; git push',

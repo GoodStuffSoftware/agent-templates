@@ -143,7 +143,8 @@ export function lightPushDir(command, cwd, shell = 'bash') {
     }
     if (word() !== 'push') return null;
     i += 1;
-    const args = () => { while (i < items.length && items[i].t !== 'op') { if (items[i].t === 'redir') { const dup = items[i].v === 'dup'; i += 1; if (!dup) { if (items[i]?.t !== 'w') return false; i += 1; } } else i += 1; } return true; };
+    // --recurse-submodules (any value) pushes submodules too, and each runs its own hook: not a form the approval covers
+    const args = () => { while (i < items.length && items[i].t !== 'op') { if (items[i].t === 'w' && /^--(recurse-submodules|exec|receive-pack)\b/i.test(items[i].v)) return false; if (items[i].t === 'redir') { const dup = items[i].v === 'dup'; i += 1; if (!dup) { if (items[i]?.t !== 'w') return false; i += 1; } } else i += 1; } return true; };
     if (!args()) return null;
     while (i < items.length) {
       if (items[i].v !== '|') return null;
