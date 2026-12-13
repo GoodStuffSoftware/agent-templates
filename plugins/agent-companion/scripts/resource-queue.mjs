@@ -48,12 +48,14 @@ import { holdDenyMessage } from '../hooks/lib/release-watch-state.mjs';
 import {
   classifyCommand, withTestConcurrency, withTestConcurrencyArgv, withVitestWorkers, withVitestWorkersArgv, nodeTestFileCount, NODE_TEST_MANY,
 } from '../hooks/lib/resource-gate.mjs';
+import { pushLightCommand } from './lib/push-approval-cmd.mjs';
 import { testWorkers, testWorkersRule, testWorkersInputs, inheritedWorkers, TEST_WORKERS_ENV } from './lib/test-workers.mjs';
 
-// Commands that may start test workers: a test runner by name, a test script, or an e2e class.
-const TEST_RUN_WORDS = /\b(?:vitest|playwright|jest)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|e2e)\b/i;
+// Commands that may start test workers: a test runner by name, a test script (test, e2e, ci or ci:<name>; `npm ci` is an
+// install and does not match), or a test class (the push gate's hook runs lint, vitest and e2e).
+const TEST_RUN_WORDS = /\b(?:vitest|playwright|jest)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|e2e)\b|\b(?:npm|pnpm|bun)\s+run\s+ci(?![\w-])|\byarn\s+(?:run\s+)?ci(?![\w-])/i;
 function runsTests(cls, cmd) {
-  return ['vitest-full', 'vitest-dir', 'e2e', 'e2e-spec'].includes(String(cls ?? '')) || TEST_RUN_WORDS.test((cmd ?? []).join(' '));
+  return ['vitest-full', 'vitest-dir', 'e2e', 'e2e-spec', 'push-gate', 'push-light', 'test-suite'].includes(String(cls ?? '')) || TEST_RUN_WORDS.test((cmd ?? []).join(' '));
 }
 
 export { resourceStatus, formatResourceStatus, acquireResources, reserveResource, unreserveResource, holdMine, resumeMine, releaseLease };
@@ -72,6 +74,7 @@ const USAGE = [
   '       resource-queue.mjs release <lease-id>       release one lease by hand (a hung live holder); the process is not touched',
   '       resource-queue.mjs sweep',
   '       resource-queue.mjs reap --dry-run [--json]    show which leftover processes of finished leases would be stopped (stops nothing, writes nothing)',
+  '       resource-queue.mjs push-light <repo folder> <file> [<file>...] | --list | --remove <repo folder>    approve a repository\'s pre-push hook as light (no end-to-end slot) while those files stay as read',
   '       resource-queue.mjs install-launcher',
 ].join('\n');
 
@@ -881,6 +884,7 @@ export async function cli(argv, io = {}) {
       out(json ? JSON.stringify(plan, null, 2) : formatReapPlan(plan));
       return 0;
     }
+    if (cmd === 'push-light') return pushLightCommand(rest, { env, out, err, cwd: io.cwd ?? process.cwd() });
     if (cmd === 'install-launcher') {
       const r = installLauncher(env);
       out(`${launcherPath(env)}: ${r}`);

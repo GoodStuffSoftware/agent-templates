@@ -73,8 +73,6 @@ export const REGISTRY = [
   // counter is still reported per session.
   { id: 'memory_brief', class: T, options: ['memory_brief*', 'memory_search*'], hooks: [], guards: [], cost: 'inject',
     saving: hold('worker Read calls of memory files and worker usage per spawn, held-out vs control'), benefit: null },
-  { id: 'memory_budget', class: T, options: ['memory_budget*'], hooks: ['memory-budget.mjs'], guards: [], cost: 'none', // deprecated 0.36.1: no-op
-    saving: none('memory file growth avoided'), benefit: null, proposed: 'deprecate' },
   // unitsPer 0.077: the 10-16 measured units of one gh poll result, used as the stand-in for one git-state call result.
   { id: 'git_brief', class: T, holdout: ho('off', 'git_state_calls', 0.077), options: ['git_brief'], hooks: ['git-brief.mjs'], guards: [], cost: 'inject',
     saving: hold('git-state Bash calls per session, held-out vs control'), benefit: null },
@@ -94,14 +92,12 @@ export const REGISTRY = [
   { id: 'resume_guard', class: T, options: ['resume_guard*'], hooks: ['resume-guard.mjs'], guards: [], cost: 'inject',
     saving: none('cold resumes avoided'), benefit: null, proposed: 'deprecate' },
   // Holdout later (the lead decides); the estimator measures from transcripts meanwhile.
-  { id: 'keep_warm', class: T, options: ['keep_warm*'], hooks: ['advisory-b.mjs'], guards: [], cost: 'inject',
+  { id: 'keep_warm', class: T, options: ['keep_warm*'], hooks: ['advisory-b.mjs', 'prompt-cache-bridge.mjs'], guards: [], cost: 'inject',
     saving: est('bridged idle gaps (ping, then a cache-read turn) x (rebuild units - ping units)', 'keep_warm'), benefit: null },
   // unitsPer 0.13: one extra Read result in a post-compaction context is about one cache-read turn (the 0.13 u keep-warm
   // ping figure at 200K opus); conservative stand-in, replaced by the measured mean Read result when the scan has it.
   { id: 'checkpoint', class: T, holdout: ho('off', 'post_compact_rereads', 0.13), options: ['checkpoint*'], hooks: ['checkpoint-trigger.mjs'], guards: [], cost: 'inject',
     saving: hold('post-compaction re-reads of already-read files per compaction, held-out vs control'), benefit: null },
-  { id: 'compact_floor', class: T, options: ['main_compact_floor_tokens', 'compact_window_drift_pct'], hooks: ['compact-floor.mjs'], guards: [],
-    cost: 'inject', saving: none('early compactions avoided'), benefit: null, proposed: 'deprecate' },
   { id: 'scope_tripwire', class: T, options: ['scope_tripwire*'], hooks: ['scope-tripwire.mjs'], guards: ['scope-tripwire'], cost: 'deny', // 0.36.1: the spawn clause is cut, the deny path stays
     saving: none('scope growth avoided'), benefit: obs('scope overruns stopped') },
   // Writer split (0.36.1): warns the lead about an oversized writer brief and maps large files. Unmeasured unitsPer 1.0: a writer that
@@ -170,7 +166,8 @@ export const REGISTRY = [
   // Safety: a broken or stale ladder is a failure.
   { id: 'ladder_check', class: S, options: ['ladder_check'], hooks: ['ladder-check.mjs'], guards: [], cost: 'inject', saving: null,
     benefit: src('broken, missing or stale-copy ladders caught', 'telemetry/ladder-check.jsonl', 'ladder_caught') },
-  { id: 'scout_surface', class: T, options: ['scout_*'], hooks: ['scout-surface.mjs'], guards: [], cost: 'inject', saving: none('findings surfaced'), benefit: null,
+  // compact_window_drift_pct is read by the scout detector (scripts/detect.mjs) that signals a moved auto-compact window.
+  { id: 'scout_surface', class: T, options: ['scout_*', 'compact_window_drift_pct'], hooks: ['scout-surface.mjs'], guards: [], cost: 'inject', saving: none('findings surfaced'), benefit: null,
     proposed: 'merge:session_signals' },
 
   // --- Safety: incidents prevented, never tokens -----------------------------------------------------------------
@@ -209,14 +206,12 @@ export const REGISTRY = [
   // operator acted on (ack adopt or evaluate). No hook script of its own: the scout runs it.
   { id: 'oss_watch', class: S, options: ['oss_watch'], hooks: [], guards: [], cost: 'none', saving: null,
     benefit: src('library flags the operator adopted or chose to evaluate', 'telemetry/oss-watch.jsonl', 'oss_watch_adopted') },
-  { id: 'mcp_failure', class: T, options: ['mcp_failure*'], hooks: ['mcp-failure.mjs'], guards: [], cost: 'inject', saving: none('reconnect detours avoided'), benefit: null, proposed: 'deprecate' },
   { id: 'project_tier', class: T, options: [], hooks: ['project-tier.mjs'], guards: [], cost: 'inject',
     saving: est('low-risk writers that skipped a reviewer x median review units at that risk', 'project_tier'), benefit: null },
-  // window_check was split out of status_checks (2026-12-07): the operator's hard rule is that nothing may open a window.
+  // window_check was split out of the retired status_checks (2026-12-07): the operator's hard rule is that nothing may open a window.
+  // It keeps the status-checks log (telemetry/status-checks.jsonl) its benefit reads.
   { id: 'window_check', class: S, options: ['window_check'], hooks: ['window-check.mjs'], guards: [], cost: 'inject', saving: null,
     benefit: src('window-opening notes followed by a windowsHide fix to the same file', 'telemetry/status-checks.jsonl', 'window_check_resolved') },
-  { id: 'status_checks', class: T, options: ['chip_check', 'publish_check'], hooks: ['chip-check.mjs', 'publish-check.mjs'], guards: [], cost: 'none', // deprecated 0.36.1: no-op
-    saving: none('stale status surprises avoided'), benefit: null, proposed: 'deprecate' },
   { id: 'publication_leak', class: S, options: ['publication_leak*'], hooks: [], guards: [], cost: 'none', saving: null, benefit: obs('leaks found by the sweep') },
   // No holdout: turning the option off also stops the meter writing allowance.jsonl, so there would be no control data. The
   // allowance_overrun counter (allowance.jsonl) is reported as entry.allowance.
@@ -225,12 +220,36 @@ export const REGISTRY = [
   { id: 'api_budget', class: T, options: ['api_*'], hooks: [], guards: [], cost: 'none',
     saving: est('plan units displaced by API-routed reviews (plan-equivalent units of the same risk tier)', 'api_budget'), benefit: null },
   // Infrastructure: a backup; injects nothing.
-  { id: 'memory_vault', class: T, options: ['memory_vault', 'memory_doctor', 'memory_archive_prefixes'], hooks: [], guards: [], cost: 'none', infrastructure: true,
+  { id: 'memory_vault', class: T, options: ['memory_vault', 'memory_doctor', 'memory_archive_prefixes', 'memory_budget_tokens'], hooks: [], guards: [], cost: 'none', infrastructure: true,
     saving: none('memory kept lean'), benefit: null },
   // Infrastructure: maintainer reports; no prompt text.
   { id: 'daily_ops', class: T, options: ['daily_checkup', 'decision_register'], hooks: [], guards: [], cost: 'none', infrastructure: true,
     saving: none('decisions recorded'), benefit: null },
 ];
+
+// Features removed from the registry (0.36.18: they showed no measurable benefit). They are not current features: the ledger does not
+// list them. They stay here only so that old data still reads cleanly: a transcript scanned now that holds text one of their hooks
+// put in a context is charged to the retired id (and dropped from the report) instead of landing under '(unattributed)' or under
+// another feature, and the hook stubs that remain on disk for sessions that still call them are not "unmapped hooks".
+//   id     the retired feature id (it still appears in old ledger files, telemetry and history)
+//   since  the release that removed it
+//   hooks  hook script file names it ran (the files may remain as no-op stubs)
+export const RETIRED_FEATURES = [
+  { id: 'memory_budget', since: '0.36.18', hooks: ['memory-budget.mjs'] },
+  { id: 'compact_floor', since: '0.36.18', hooks: ['compact-floor.mjs'] },
+  { id: 'mcp_failure', since: '0.36.18', hooks: ['mcp-failure.mjs'] },
+  { id: 'status_checks', since: '0.36.18', hooks: ['chip-check.mjs', 'publish-check.mjs'] },
+];
+
+// The retired feature that ran a hook script, or null.
+export function retiredFeatureOfHook(file, retired = RETIRED_FEATURES) {
+  return retired.find((e) => e.hooks.includes(file))?.id || null;
+}
+
+// True when the id belongs to a retired feature (its old rows are history, not a current feature).
+export function isRetiredFeature(id, retired = RETIRED_FEATURES) {
+  return retired.some((e) => e.id === id);
+}
 
 const globRe = (p) => new RegExp('^' + p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
 

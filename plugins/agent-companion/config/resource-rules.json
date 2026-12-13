@@ -11,7 +11,9 @@
   "reservationIdleLapseMinutes": 20,
   "pushGate": {
     "trustSelfLeasingHooks": true,
-    "trustSelfLeasingHooksNote": "true: a git push whose pre-push hook file itself calls the resource queue takes no outer push-gate lease, since the hook leases each heavy step with its own class. false takes the push-gate lease for every heavy pre-push hook, as before 0.36.4."
+    "trustSelfLeasingHooksNote": "true: a git push whose pre-push hook file itself calls the resource queue takes no outer push-gate lease, since the hook leases each heavy step with its own class. false takes the push-gate lease for every heavy pre-push hook, as before 0.36.4.",
+    "repos": {},
+    "reposNote": "Written by `resource-queue.mjs push-light <repo folder> <file>...`, not by hand. An entry names the main checkout folder, the files someone read to vouch for the pre-push hook (the hook and the scripts it runs) and a fingerprint of each. The push takes the push-light class only while every file still has that content and the hook git runs is one of them; otherwise it stays push-gate."
   },
   "admission": {
     "shadowBackfill": true,
@@ -48,6 +50,7 @@
     { "id": "e2e", "box": 8, "resources": { "app-e2e": 1 }, "ramMb": 5000, "maxHoldMs": 1800000, "ports": [[9100, 9103], [14000, 14999], [18080, 18999], [19099, 19999], [24000, 24999], [28080, 28999], [29099, 29999], [34000, 34999], [38080, 38999], [39099, 39999]], "busyChildren": ["java", "chrome-headless-shell", "playwright", "vitest"], "notes": "M: 8 emulator JVMs + about 12 Chrome (plan: 4.8 GB per 8 slots)" },
     { "id": "e2e-spec", "box": 5, "resources": { "app-e2e": 1 }, "ramMb": 3500, "maxHoldMs": 1800000, "ports": [[9100, 9103], [14000, 14999], [18080, 18999], [19099, 19999]], "busyChildren": ["java", "chrome-headless-shell", "playwright", "vitest"], "notes": "E2E with a spec path still boots the pool (M)" },
     { "id": "push-gate", "box": 8, "resources": { "app-e2e": 1 }, "ramMb": 6000, "maxHoldMs": 1800000, "ports": [[9100, 9103], [14000, 14999], [18080, 18999], [19099, 19999]], "busyChildren": ["java", "chrome-headless-shell", "playwright", "vitest"], "notes": "lint + vitest + E2E in sequence, charged at its peak phase; M: loaded full runs 10-18 min, so the over-time flag sits at 30 min (E)" },
+    { "id": "push-light", "box": 2, "ramMb": 512, "maxHoldMs": 600000, "notes": "a git push whose pre-push hook runs lint and unit checks only, named in pushGate.repos; no app-e2e slot, no ports; M: 2 runs of one hook (83 s and 108 s, CPU p90 0.90 and 0.98 cores, RAM 260 and 262 MB); E for others" },
     { "id": "vitest-full", "box": 8, "ramMb": 3000, "maxHoldMs": 720000, "busyChildren": ["vitest"], "notes": "E: the old parent-walk sampler missed worker processes; with the job-object meter the P90 of full runs is about 19 cores (2026-12). cpu.testWorkers now caps the workers a plain vitest run starts." },
     { "id": "vitest-dir", "box": 6, "ramMb": 2000, "maxHoldMs": 720000, "busyChildren": ["vitest"] },
     { "id": "lint", "box": 3, "ramMb": 2000, "maxHoldMs": 360000, "notes": "eslint, tsc, vue-tsc" },

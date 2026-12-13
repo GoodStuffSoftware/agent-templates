@@ -1,5 +1,6 @@
-// Deprecated in 0.36.1: no-op. The chip note was cut with status_checks (no measured benefit).
-// The option `chip_check` is still accepted and ignored. The wiring stays so an old config never errors.
+// Removed in 0.36.18: no-op. The chip note was cut in 0.36.1 with the other status checks (no measured
+// benefit). The option `chip_check` is gone and an old entry for it is ignored. hooks.json no longer calls this
+// file; it stays only so a session that started on an earlier version and still calls it exits cleanly.
 import { passthrough } from './lib/context.mjs';
 
 passthrough();

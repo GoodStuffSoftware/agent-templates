@@ -4,11 +4,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { makeFixture, runHook, readJsonl, PLUGIN_ROOT, queueFreeEnv } from './helpers.mjs';
 import {
-  classifyCommand, scanCommand, wordsOf, rewriteCommand, wrapSegment, wrapLosesCwd, withTestConcurrency, gateDecision, bannedCommand, gateMode, gateDisabledByEnv, DEFAULT_GATE_MODE, rewriteNote,
+  classifyCommand, scanCommand, wordsOf, rewriteCommand, wrapSegment, wrapLosesCwd, withTestConcurrency, gateDecision, bannedCommand, gateMode, gateDisabledByEnv, DEFAULT_GATE_MODE, rewriteNote, REWRITE_NOTE_MAX,
 } from '../hooks/lib/resource-gate.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
 
@@ -1310,4 +1310,14 @@ test('push-gate: with core.hooksPath set, git runs only that folder, so no fallb
   assert.deepEqual(classes('git push', fs), []);
   assert.deepEqual(classes('git -c core.hooksPath=elsewhere push', fs), []);
   assert.deepEqual(classes('git -c core.hooksPath=.githooks push', fs), ['push-gate'], 'a -c path that holds a hook still gates');
+});
+
+// --- pushGate.repos: the approval check is tested in push-approval.test.mjs ---------
+
+test('push-light: the shipped rules approve no repository and size push-light small, with no slot', () => {
+  const j = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'config', 'resource-rules.json'), 'utf8'));
+  assert.deepEqual(j.pushGate.repos, {});
+  const c = j.classes.find((x) => x.id === 'push-light');
+  assert.equal(c.box, 2);
+  assert.equal(c.resources, undefined);
 });

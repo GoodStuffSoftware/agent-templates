@@ -21,19 +21,6 @@ function lead(dir, extra = {}) {
 const worker = (dir, extra = {}) => lead(dir, { agent_id: 'agent-s4b', agent_type: 'general-purpose', ...extra });
 const quiet = (r) => assert.equal((r.stdout || '').trim(), '', `expected no output, got: ${r.stdout}`);
 
-function bigClaudeMd(dir) {
-  writeFileSync(join(dir, 'CLAUDE.md'), `# Rules\n${'A long standing rule that costs tokens.\n'.repeat(400)}`);
-}
-
-test('memory-budget: cut in 0.36.1, silent for the lead and a compacting subagent', () => {
-  const { dir, cleanup } = makeFixture();
-  try {
-    bigClaudeMd(dir);
-    quiet(runHook('hooks/memory-budget.mjs', lead(dir), { cwd: dir }));
-    quiet(runHook('hooks/memory-budget.mjs', worker(dir), { cwd: dir }));
-  } finally { cleanup(); }
-});
-
 test('git-brief session-start: the lead gets its line, a compacting subagent does not; subagent-start still does', () => {
   const { dir, cleanup } = makeFixture();
   try {

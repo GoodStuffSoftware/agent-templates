@@ -283,14 +283,12 @@ test('plugin.json: the option text names the stream the rows go to', () => {
   assert.match((manifest.userConfig || manifest.options).question_dialog.description, /question-dialog\.jsonl/);
 });
 
-test('registered in hooks.json on exactly ^AskUserQuestion$ (the publish check keeps its own entry); question_dialog is declared with default auto', () => {
+test('registered in hooks.json on exactly ^AskUserQuestion$; question_dialog is declared with default auto', () => {
   const hooks = hooksConfig().hooks.PreToolUse;
   const mine = hooks.filter((e) => e.hooks.some((h) => h.args.some((a) => a.endsWith('/hooks/question-dialog.mjs'))));
   assert.equal(mine.length, 1);
   assert.equal(mine[0].matcher, '^AskUserQuestion$');
   assert.ok(mine[0].hooks[0].timeout <= 10);
-  const publish = hooks.find((e) => e.hooks.some((h) => h.args.some((a) => a.endsWith('/hooks/publish-check.mjs'))));
-  assert.equal(publish.matcher, '^(Artifact|AskUserQuestion)$');
   const manifest = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8'));
   const o = (manifest.userConfig || manifest.options).question_dialog;
   assert.equal(o.type, 'string');

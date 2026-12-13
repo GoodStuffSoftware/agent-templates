@@ -28,7 +28,7 @@ export function parseSince(v, fallbackDays = 7) {
 const guardable = (r) => (Array.isArray(r.triggers) ? r.triggers : []).some((t) => t.on === 'before-tool' && typeof t.args === 'string' && t.args);
 const NEXT = { inform: 'remind', remind: 'guard' };
 
-export function buildDigest({ sinceMs = 7 * DAY, now = Date.now() } = {}) {
+export function buildDigest({ sinceMs = 7 * DAY, now = Date.now(), deadline } = {}) {
   const since = now - sinceMs;
   const records = loadKnowledge().records;
   const rows = readRows(PROMOTIONS_FILE, since);
@@ -50,7 +50,7 @@ export function buildDigest({ sinceMs = 7 * DAY, now = Date.now() } = {}) {
     if (!to || (to === 'guard' && !guardable(rec))) continue;
     upgrades.push({ id, from, to, ignored: n });
   }
-  const overlaps = lintRecords({ now }).filter((f) => f.kind === 'overlap' || f.kind === 'stale-project-copy').map((f) => ({ kind: f.kind, ids: f.ids }));
+  const overlaps = lintRecords({ now, deadline }).filter((f) => f.kind === 'overlap' || f.kind === 'stale-project-copy').map((f) => ({ kind: f.kind, ids: f.ids }));
   return { sinceDays: Math.round(sinceMs / DAY), promotions, supersedes, ignored, upgrades, overlaps, heartbeat: heartbeatReport({ sinceMs, now }), cost: costReport() };
 }
 
@@ -118,17 +118,47 @@ export function digestLine(d) {
 }
 
 // Session-start delivery: once per session, and not again while the text is unchanged. Never throws.
-export function sessionDigestLine({ sessionId, now = Date.now() } = {}) {
+// A hook has a time limit and loses everything it printed when it hits it, so the work here has its own smaller budget:
+// when the store is too big for it, the digest steps aside for BACKOFF_MS (recorded in the shown file) instead of
+// being rebuilt, and failing, on every start.
+export const BUDGET_MS = 2000;
+export const BACKOFF_MS = 3_600_000;
+
+// Returns { line, commit }. `commit()` records the line as shown; the caller runs it once the output is certain,
+// so a hook that is cut off after this has not marked a line nobody saw. Never throws.
+export function sessionDigestPiece({ sessionId, now = Date.now(), budgetMs = BUDGET_MS } = {}) {
+  const none = { line: '', commit() {} };
   try {
     const file = join(stateDir(), SHOWN_FILE);
     let shown = { sessions: [], hash: '' };
     if (existsSync(file)) { try { shown = { ...shown, ...JSON.parse(readFileSync(file, 'utf8')) }; } catch { /* start fresh */ } }
-    if (sessionId && shown.sessions.includes(sessionId)) return '';
-    const line = digestLine(buildDigest({ now }));
-    if (!line || line === shown.hash) return '';
-    writeFileSync(file, JSON.stringify({ sessions: [...shown.sessions, ...(sessionId ? [sessionId] : [])].slice(-50), hash: line }));
-    return line;
-  } catch { return ''; }
+    if (!Array.isArray(shown.sessions)) shown.sessions = [];
+    if (sessionId && shown.sessions.includes(sessionId)) return none;
+    if (Number(shown.backoffUntil) > Date.now()) return none;
+    // Reads the file again at the time it is used: another session starting at the same moment may have written it since.
+    const fresh = () => { try { const d = JSON.parse(readFileSync(file, 'utf8')); return { ...d, sessions: Array.isArray(d.sessions) ? d.sessions : [] }; } catch { return shown; } };
+    const save = (extra, base = shown) => { try { writeFileSync(file, JSON.stringify({ sessions: base.sessions.slice(-50), hash: base.hash, ...extra })); } catch { /* advisory */ } };
+    let line;
+    try {
+      line = digestLine(buildDigest({ now, deadline: Date.now() + budgetMs }));
+    } catch {
+      save({ backoffUntil: Date.now() + BACKOFF_MS });
+      return none;
+    }
+    if (!line || line === shown.hash) return none;
+    return {
+      line,
+      // True when another session has shown this same line since this one was built: the caller then leaves it out.
+      stale() { const now2 = fresh(); return now2.hash === line || (!!sessionId && now2.sessions.includes(sessionId)); },
+      commit() { const cur = fresh(); save({ sessions: [...cur.sessions, ...(sessionId ? [sessionId] : [])].slice(-50), hash: line }, cur); },
+    };
+  } catch { return none; }
+}
+
+export function sessionDigestLine(opts = {}) {
+  const piece = sessionDigestPiece(opts);
+  piece.commit();
+  return piece.line;
 }
 
 export const command = {

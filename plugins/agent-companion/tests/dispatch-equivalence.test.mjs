@@ -16,14 +16,14 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { flattenRegistrations, hooksJsonOfRows, refSelect, runScenario, compareStep, makeNormaliser, withScripts, refMerge, foldRegistryRows, PLUGIN_ROOT } from '../scripts/lib/dispatch-equivalence.mjs';
+import { flattenRegistrations, hooksJsonOfRows, refSelect, runScenario, compareStep, makeNormaliser, withScripts, refMerge, foldRegistryRows, REMOVED_SCRIPTS, PLUGIN_ROOT } from '../scripts/lib/dispatch-equivalence.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIXDIR = join(HERE, 'fixtures', 'dispatch-equivalence');
 const PREFIX = '${CLAUDE_PLUGIN_ROOT}/hooks/';
 
 const frozen = JSON.parse(readFileSync(join(HERE, 'fixtures', 'hooks-0.36.2.json'), 'utf8'));
-const regs = flattenRegistrations(frozen);
+const regs = flattenRegistrations(frozen, { skipScripts: REMOVED_SCRIPTS });
 const rows = foldRegistryRows(JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks', 'handlers.json'), 'utf8')));
 const ids = rows.map((r) => r.id);
 const groups = rows.map((r) => r.group);
@@ -36,8 +36,8 @@ const fixtures = fixtureFiles.map((f) => ({ file: f, ...JSON.parse(readFileSync(
 const show = (diffs) => diffs.map((d) => `${d.scenario} step ${d.step} ${d.event} [${d.mode}] handler=${d.handler} field=${d.field}\n    old: ${JSON.stringify(d.old)}\n    new: ${JSON.stringify(d.new)}`).join('\n');
 
 // ---- the frozen registrations are the registry's rows ----------------------------------------------------------------------------
-test('the frozen 0.36.2 hooks.json and hooks/handlers.json have the same 78 handlers, in the same order', () => {
-  assert.equal(regs.length, 78);
+test('the frozen 0.36.2 hooks.json and hooks/handlers.json have the same 74 handlers (78 less the four removed in 0.36.18), in the same order', () => {
+  assert.equal(regs.length, 78 - REMOVED_SCRIPTS.length);
   assert.equal(rows.length, regs.length);
   regs.forEach((r, i) => {
     const w = rows[i];

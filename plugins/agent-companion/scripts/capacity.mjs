@@ -288,8 +288,8 @@ export function formatText(report) {
 }
 
 // Short line for the SessionStart context, matching the style of the other
-// "[agent-companion] ..." lines the plugin already injects (scout-surface,
-// memory-budget). Deliberately compact -- this shares an instruction budget
+// "[agent-companion] ..." lines the plugin already injects (scout-surface).
+// Deliberately compact -- this shares an instruction budget
 // with the other hooks firing at the same event. Says "sessions", not
 // "agents": the budget counts OS-level Claude Code session processes, not
 // in-process subagents/teammates, which share their parent session's process

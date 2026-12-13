@@ -24,7 +24,7 @@
 
 import { readStdin, opt, passthrough, recordDenial, deny } from './lib/context.mjs';
 import { holdDenyMessage } from './lib/release-watch-state.mjs';
-import { resolveTarget, lastActivityOf, ttlFor, cacheTtlFromDefinition, TTL_MS } from './lib/resume-guard.mjs';
+import { resolveTarget, lastActivityOf, ttlFor, cacheTtlFromDefinition, TTL_MS, RUNNING_MAX_MS } from './lib/resume-guard.mjs';
 
 // The hint, and NO permissionDecision: "allow" would also skip the permission
 // prompt for the SendMessage, which advice has no business deciding. Without
@@ -67,6 +67,8 @@ try {
   // Post-release hold: a message that restarts an idle worker is a new spawn; the 2-min cut-off is a heuristic: a worker silent for longer inside one long Bash call is treated as idle (refused here, and denied at its next tool call anyway), and one idle for less can be resumed but has every tool call denied, so it can only hand off. a running worker can still be told to hand off.
   if (held && idleMs > 120000) { try { recordDenial('resume-guard', p, 'release hold'); } catch { /* telemetry */ } deny(holdDenyMessage('resuming a worker', p) || held); }
   if (!(idleMs > TTL_MS[ttl])) passthrough(); // still warm (or clock skew): nothing to say
+  // Still running (its own record says so, and the last activity is not older than a dead worker's would be): never warn.
+  if (target.finished === false && idleMs <= RUNNING_MAX_MS) passthrough();
 
   // "large" is configurable; default picked from this operator's own corpus
   // (scripts/transcript-report.mjs: idle-expiry via-message resumes average

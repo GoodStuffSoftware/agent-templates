@@ -1,6 +1,6 @@
 {
   "name": "agent-companion",
-  "version": "0.36.17",
+  "version": "0.36.18",
   "license": "PolyForm-Small-Business-1.0.0",
   "description": "Guardrails and calibration for agent teams: keeps the main thread delegating, caps premium-model fan-out, holds agents to a short reporting contract, watches instruction budget, backs up the memory corpus, and detects harness drift.",
   "author": {
@@ -91,12 +91,6 @@
       "description": "Require a stated justification when spawning a premium-tier subagent.",
       "default": true
     },
-    "memory_budget": {
-      "type": "boolean",
-      "title": "Memory budget monitor",
-      "description": "Deprecated in 0.36.1, no-op: the instruction-budget notice was cut (no measured benefit). The setting is still accepted and ignored. The same size check still runs in the doctor.",
-      "default": true
-    },
     "memory_budget_tokens": {
       "type": "number",
       "title": "Memory budget (tokens)",
@@ -114,30 +108,6 @@
       "title": "Bash exit telemetry",
       "description": "Record each Bash call's exit status and a hash of the normalised command (never the command text) in telemetry/bash-exit.jsonl, so repeated failures of the same gate can be counted later. Record only: no note, no deny. Also off when spawn_telemetry is off.",
       "default": true
-    },
-    "mcp_failure_hint": {
-      "type": "boolean",
-      "title": "MCP failure hint",
-      "description": "When a call to an MCP server fails with a connection error (server down or disconnected), add short reconnect guidance next to the error: re-dial through ToolSearch, then a connected server that serves the same thing, then report the server name and status. Silent for hook denials, rate limits, sign-in errors, interrupts and app-internal servers. At most once per session, agent and server, then a cooldown, and 3 notices an hour. Set false to turn it off.",
-      "default": true
-    },
-    "mcp_failure_cooldown_min": {
-      "type": "number",
-      "title": "MCP failure hint cooldown (minutes)",
-      "description": "Minutes to stay silent about the same server for the same agent after one MCP failure hint. 0 means no cooldown (the 3-an-hour cap still applies).",
-      "default": 30
-    },
-    "mcp_failure_ignore_servers": {
-      "type": "string",
-      "title": "MCP failure hint: ignored servers",
-      "description": "Servers the MCP failure hint never speaks about, separated by commas or spaces; * matches any text. Empty uses the built-in list: ccd_*, claude-in-chrome, Claude_in_Chrome, Claude_Browser, computer-use, scheduled-tasks (app-internal or self-retrying).",
-      "default": ""
-    },
-    "mcp_failure_extra_hints": {
-      "type": "string",
-      "title": "MCP failure hint: extra hints",
-      "description": "JSON object mapping a server-name regex to a sentence appended to the notice for matching servers, for example {\"(^|[_-])bus$\":\"Load the bus skill.\"}. Empty adds nothing.",
-      "default": ""
     },
     "hook_timing_telemetry": {
       "type": "boolean",
@@ -340,7 +310,7 @@
     "api_review_route": {
       "type": "string",
       "title": "API credits: route reviews from the spawn guard",
-      "description": "off (default), writers or all. The spawn guard asks the credit governor for each review spawn (a code-review TYPE with a diff range in the brief) and runs a routed one on the API credits through an ac-haiku call of api-review.mjs; writers = reviews spawned by subagents, all = the lead's too. RISK high, an Opus review, a brief line `API: plan`, a brief line `API: no` after a recorded API failure in the last hour (without one it is ignored), no (or two competing) diff ranges, a brief that already failed on the API in the last 30 minutes and any error stay as written. The guard routes the reviews a lead spawns; a writer decides its own review once. The routed decision uses the booked ledger only (as every `decide` without an Admin API snapshot does). `api-credits.mjs status` prints the API share of all reviews.",
+      "description": "off (default), writers or all. The spawn guard asks the credit governor for each review spawn (a code-review TYPE with a diff range in the brief) and runs a routed one on the API credits through an ac-haiku call of api-review.mjs; writers = reviews spawned by subagents, all = the lead's too. RISK high, an Opus review, a brief line `API: plan`, a brief line `API: no` (honoured the first time, and as the retry marker after a recorded API failure in the last hour), no (or two competing) diff ranges, a brief that already failed on the API in the last 30 minutes and any error stay as written. The guard routes the reviews a lead spawns; a writer decides its own review once. The routed decision uses the booked ledger only (as every `decide` without an Admin API snapshot does). `api-credits.mjs status` prints the API share of all reviews.",
       "default": "off"
     },
     "api_review_high": {
@@ -558,12 +528,6 @@
       "title": "Auto-compact window drift threshold (%)",
       "description": "The daily scout raises `compact_window_drift` when the cache advisor's newest FULL-read recommended auto-compact window differs from the baseline recommendation by more than this percentage. The baseline is the first full read and moves to the newest one each time the signal fires. Partial (time-budgeted) reads never count. Reads only the advisor's saved numbers-only history, never transcripts. A value that is not a finite number of 0 or more falls back to 20.",
       "default": 20
-    },
-    "main_compact_floor_tokens": {
-      "type": "number",
-      "title": "Main-session compaction floor (tokens)",
-      "description": "0 (default) = OFF: nothing changes. A value from 100000 to 1000000 lets the MAIN session auto-compact later than the global auto-compact window: a hooks module vetoes the main session's auto-compaction until its context reaches this many tokens, while subagents keep compacting at the global window (CLAUDE_CODE_AUTO_COMPACT_WINDOW / autoCompactWindow). Manual /compact is never blocked. The enforced floor is min(value, model window - 150000), so a floor near the window cannot wedge the session at the engine's 'Prompt is too long' block (a 200K model, e.g. a --model haiku run, is never vetoed; an unknown window passes). Early precompute is vetoed below the floor too. After /resume or right after a compaction the token count is unknown until the next response, and the module fails open, so one early compaction can happen. The status line and /context still show 'until auto-compact' against the global window. A value outside the range, or any error, fails open (compaction is not vetoed). Needs a Claude Code build that loads plugin hooks modules; elsewhere the option does nothing. Applies when the plugin loads.",
-      "default": 0
     },
     "fit_guard": {
       "type": "boolean",
@@ -1357,12 +1321,6 @@
       "description": "When an ArtifactComments or Artifact result shows an artifact watch that failed to arm or is not connected, tell the session once per failure episode (state transition into failed, plus one 24 h reminder) to send a desktop push notification (PushNotification) and say so in its next reply, with the fix. On resume or compact a session that holds watches is told to list them once so a failed arm shows up. Local only; no network send. Off: both hooks stay silent. CLI: scripts/artifact-watch.mjs.",
       "default": true
     },
-    "publish_check": {
-      "type": "boolean",
-      "title": "UI sign-off check",
-      "description": "Deprecated in 0.36.1, no-op: the UI sign-off note was cut (no measured benefit). The setting is still accepted and ignored.",
-      "default": true
-    },
     "question_dialog": {
       "type": "string",
       "title": "Question dialog: end the turn instead",
@@ -1373,12 +1331,6 @@
       "type": "boolean",
       "title": "windowsHide check",
       "description": "When a Write or Edit of a JS or TS file adds a child_process spawn, exec, execFile or fork call without windowsHide in that call, add one short note. Advisory only; never blocks.",
-      "default": true
-    },
-    "chip_check": {
-      "type": "boolean",
-      "title": "Chip check",
-      "description": "Deprecated in 0.36.1, no-op: the chip note was cut (no measured benefit). The setting is still accepted and ignored.",
       "default": true
     },
     "live_sessions": {

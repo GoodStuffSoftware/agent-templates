@@ -21,15 +21,24 @@ const PREFIX = '${CLAUDE_PLUGIN_ROOT}/hooks/';
 
 // ---- registrations ---------------------------------------------------------------------------------------------------------------
 // One entry per handler of a hooks.json shaped file, in file order: { index, event, matcher, args, timeout }.
-export function flattenRegistrations(hooksJson) {
+// `skipScripts` drops the registrations of scripts that no longer have a registry row (the frozen 0.36.2 file still lists them);
+// the remaining entries keep file order and are numbered again, so an index is a position in the current registry.
+export function flattenRegistrations(hooksJson, { skipScripts = [] } = {}) {
   const out = [];
   for (const [event, groups] of Object.entries(hooksJson.hooks || {})) {
     for (const g of groups) {
-      for (const x of g.hooks) out.push({ index: out.length, event, matcher: g.matcher, args: (x.args || []).map(String), timeout: x.timeout });
+      for (const x of g.hooks) {
+        const args = (x.args || []).map(String);
+        if (skipScripts.some((s) => String(args[0] || '').endsWith('/' + s))) continue;
+        out.push({ index: out.length, event, matcher: g.matcher, args, timeout: x.timeout });
+      }
     }
   }
   return out;
 }
+
+// Scripts removed from the registry after the 0.36.2 freeze (0.36.18: memory_budget, status_checks hooks, mcp_failure).
+export const REMOVED_SCRIPTS = ['memory-budget.mjs', 'chip-check.mjs', 'publish-check.mjs', 'mcp-failure.mjs'];
 
 // A hooks.json-shaped object for registry rows (synthetic fixtures): one group per row.
 export function hooksJsonOfRows(rows) {

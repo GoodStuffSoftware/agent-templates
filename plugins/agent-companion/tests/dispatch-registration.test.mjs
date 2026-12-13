@@ -14,7 +14,7 @@ const PREFIX = '${CLAUDE_PLUGIN_ROOT}/hooks/';
 const DISPATCH = `${PREFIX}dispatch.mjs`;
 const STANDALONE_EVENTS = ['Interrupt', 'PostToolUseFailure'];
 const TIMEOUT_MARGIN = 3; // seconds above the slowest handler (the dispatcher's own deadline is the slowest handler + 1)
-const EXPECTED_REGISTRATIONS = 13;
+const EXPECTED_REGISTRATIONS = 12;
 const SESSION_START_LIMIT = 8500; // characters per group: Claude Code caps one hook output at 10,000
 
 // Measured per-handler maxima for the SessionStart handlers that print a lot (characters, from the dispatcher plan). A handler not
@@ -28,7 +28,6 @@ const MEASURED_MAX = {
   'scout-surface.mjs': 3447,
   'advisory-b.mjs': 2757,
   'code-store.mjs': 368,
-  'memory-budget.mjs': 328,
   'artifact-watch-start.mjs': 200,
 };
 const QUIET_ALLOWANCE = 100; // per handler not listed above
@@ -53,10 +52,10 @@ function rowsOf(entry) {
   return rows.filter((r) => r.event === event && (group === undefined ? r.group === undefined : r.group === group));
 }
 
-test('hooks.json holds 13 registrations: 10 dispatcher entries and 3 standalone ones (two events)', () => {
+test('hooks.json holds 12 registrations: 10 dispatcher entries and 2 standalone ones (two events)', () => {
   assert.equal(registrations.length, EXPECTED_REGISTRATIONS);
   assert.equal(dispatchers.length, 9 + 1); // nine events once, SessionStart twice
-  assert.equal(registrations.length - dispatchers.length, 3); // Interrupt (1) and PostToolUseFailure (2: mcp and Bash)
+  assert.equal(registrations.length - dispatchers.length, 2); // Interrupt (1) and PostToolUseFailure (1: Bash)
 });
 
 test('every dispatcher entry is exec form, matcher-free, and carries only --event (and --group on SessionStart)', () => {
@@ -95,10 +94,17 @@ test('no dispatcher entry runs zero rows, and each dispatched event is one the r
 // 0.36.16: PreToolUse alone carries a longer limit (30 s). Claude Code kills a timed-out hook, the tool call then runs unchecked, and the
 // model is never told, so the limit leaves room for a machine stall of 15 to 20 s on top of the handlers' own 10 s.
 const LONGER_ENTRY_TIMEOUT = { PreToolUse: 30 };
+// Named exception (0.36.18): the SessionStart "start" entry keeps 18 s although its slowest handler timeout is now 10 s (the 15 s
+// memory-budget row is gone, which would have made it 13). Measured on hook-timing telemetry, 2026-12-12 21:55 to 2026-12-13 00:17 UTC (about
+// 2.4 hours; the log keeps no more, so this is not a 14-day figure): 49 start-group runs, the whole entry (first handler start to last handler end)
+// took p50 2.0 s, p90 10.1 s, p99 10.2 s, max 10.2 s; 4 of 49 ran past 10 s because scout-surface ran into its own 10 s cap. The task allowed 13 s only if no run
+// went over 9 s, so 18 stays. Reduce it only after a longer log shows the entry staying under 9 s.
+const ENTRY_TIMEOUT_EXCEPTIONS = { 'SessionStart:start': 18 };
 test('each registration timeout is the largest handler timeout in its entry plus 3 (PreToolUse: 30, still above that sum)', () => {
   for (const d of dispatchers) {
     const slowest = Math.max(...rowsOf(d).map((r) => r.timeout));
-    const want = LONGER_ENTRY_TIMEOUT[d.event] ?? slowest + TIMEOUT_MARGIN;
+    const entryName = `${d.event}:${argValue(d.handler.args, '--group') || ''}`;
+    const want = ENTRY_TIMEOUT_EXCEPTIONS[entryName] ?? LONGER_ENTRY_TIMEOUT[d.event] ?? slowest + TIMEOUT_MARGIN;
     assert.ok(want >= slowest + TIMEOUT_MARGIN, `${d.event}: the longer limit must still cover the slowest handler`);
     assert.equal(d.handler.timeout, want, `${d.event} ${argValue(d.handler.args, '--group') || ''}`.trim());
   }
@@ -141,7 +147,7 @@ test('Interrupt and PostToolUseFailure stay standalone registrations that match 
   }
 });
 
-test('the modules list is unchanged', () => {
-  assert.deepEqual(hooksJson.modules, ['./compact-floor.mjs']);
-  assert.ok(fs.existsSync(path.join(HOOKS, 'compact-floor.mjs')));
+test('the modules list holds the prompt-cache bridge', () => {
+  assert.deepEqual(hooksJson.modules, ['./prompt-cache-bridge.mjs']);
+  assert.ok(fs.existsSync(path.join(HOOKS, 'prompt-cache-bridge.mjs')));
 });

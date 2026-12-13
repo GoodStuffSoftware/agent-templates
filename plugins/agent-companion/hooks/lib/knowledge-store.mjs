@@ -310,6 +310,58 @@ export function findOverlaps(records, cand) {
     .sort((a, b) => b.score - a.score);
 }
 
+// Same answers as findOverlaps(records, cand) for a `cand` that is itself one of `records`, without comparing every pair:
+// each record's token set is built once, and a prefix filter (rarest tokens first; exact for Jaccard at the lowest
+// threshold) plus a size filter leave only the records that could reach a threshold, which are then scored exactly.
+// `deadline` (epoch ms): the returned function throws once it passes, so a caller on a time limit can give up.
+export function buildOverlapFinder(records, { deadline = Infinity } = {}) {
+  const live = (records || []).filter((r) => isObj(r) && isLive(r));
+  const lowest = Math.min(OVERLAP_THRESHOLD, FAMILY_BOOST_THRESHOLD);
+  const sets = new Map(); // record -> Set of tokens
+  const df = new Map();
+  for (const r of live) {
+    const s = tokenSet(r.text);
+    sets.set(r, s);
+    for (const t of s) df.set(t, (df.get(t) || 0) + 1);
+  }
+  const byRarity = (a, b) => (df.get(a) - df.get(b)) || (a < b ? -1 : a > b ? 1 : 0);
+  const ordered = new Map(); // record -> its tokens, rarest first
+  const postings = new Map(); // token -> [{ r, i }] for tokens inside that record's prefix
+  const prefixLen = (n) => n - Math.ceil(lowest * n - 1e-9) + 1;
+  live.forEach((r, i) => {
+    const toks = [...sets.get(r)].sort(byRarity);
+    ordered.set(r, toks);
+    for (const t of toks.slice(0, prefixLen(toks.length))) {
+      let list = postings.get(t);
+      if (!list) postings.set(t, (list = []));
+      list.push({ r, i });
+    }
+  });
+  let calls = 0;
+  return function find(cand) {
+    if (++calls % 64 === 0 && Date.now() > deadline) throw new Error('overlap check ran out of time');
+    const A = sets.get(cand);
+    if (!A || !A.size) return [];
+    const toks = ordered.get(cand);
+    const seen = new Set();
+    const out = [];
+    for (const t of toks.slice(0, prefixLen(toks.length))) {
+      for (const { r, i } of postings.get(t) || []) {
+        if (r === cand || r.id === cand.id || seen.has(i)) continue;
+        seen.add(i);
+        const B = sets.get(r);
+        if (B.size < lowest * A.size - 1e-9 || A.size < lowest * B.size - 1e-9) continue;
+        let n = 0;
+        for (const x of A) if (B.has(x)) n += 1;
+        const score = n / (A.size + B.size - n); // the same expression similarity() uses
+        if (score >= OVERLAP_THRESHOLD || (score >= FAMILY_BOOST_THRESHOLD && sharesFamily(cand, r))) out.push({ id: r.id, record: r, i, score });
+      }
+    }
+    // Same order as findOverlaps: best first, ties in the order of `records`.
+    return out.sort((a, b) => (b.score - a.score) || (a.i - b.i)).map(({ i, ...o }) => o);
+  };
+}
+
 // ---- lifecycle (all operate on the raw array inside editKnowledge) ---------------
 
 const nowIso = () => new Date().toISOString();

@@ -403,6 +403,50 @@ test('run: only a run that can start test workers is sized', async () => {
   assert.equal(byClass.inputCalls.length, 1, 'a vitest class is sized whatever the command');
 });
 
+test('run: push-gate and test-suite classes and ci scripts are sized, with the lease noted and no flag added', async () => {
+  const inp = { input: { cores: 32, busy: 1, leaseSum: 0 } };
+  for (const cls of ['push-gate', 'push-light', 'test-suite']) {
+    const r = await run(['--resource', 'box:8', '--class', cls, '--', 'git', 'push', 'origin', 'x'], inp);
+    assert.equal(r.inputCalls.length, 1, cls);
+    assert.equal(r.spawn.env.AC_TEST_WORKERS, '27', cls);
+    assert.deepEqual(r.noted, [27], cls);
+    assert.deepEqual(r.spawn.args, ['push', 'origin', 'x'], cls);
+  }
+  for (const cmd of [['npm', 'run', 'ci'], ['pnpm', 'run', 'ci:full'], ['yarn', 'ci'], ['yarn', 'run', 'ci:unit'], ['bun', 'run', 'ci']]) {
+    const r = await run(['--resource', 'box:8', '--', ...cmd], inp);
+    assert.equal(r.inputCalls.length, 1, cmd.join(' '));
+    assert.equal(r.spawn.env.AC_TEST_WORKERS, '27', cmd.join(' '));
+    assert.equal(r.spawn.args.some((a) => /maxWorkers/i.test(a)), false, cmd.join(' '));
+  }
+});
+
+test('run: npm ci (an install), lint, build and cargo runs, and other classes get nothing', async () => {
+  for (const cmd of [['npm', 'ci'], ['pnpm', 'run', 'cipher'], ['npm', 'run', 'ci-x'], ['npm', 'run', 'lint'], ['npm', 'run', 'build'], ['npm', 'install'], ['cargo', 'build']]) {
+    const r = await run(['--resource', 'box:8', '--', ...cmd], { input: { cores: 32, busy: 1, leaseSum: 0 } });
+    assert.equal(r.inputCalls.length, 0, cmd.join(' '));
+    assert.equal('AC_TEST_WORKERS' in r.spawn.env, false, cmd.join(' '));
+  }
+  const lint = await run(['--resource', 'box:8', '--class', 'lint', '--', 'git', 'push'], { input: { cores: 32, busy: 1, leaseSum: 0 } });
+  assert.equal('AC_TEST_WORKERS' in lint.spawn.env, false);
+});
+
+test('run: a push-gate run notes the count on the lease, keeps the outer value when nested, and honours the off switch', async () => {
+  const noted = await run(['--resource', 'box:8', '--class', 'push-gate', '--', 'git', 'push'], { input: { cores: 32, busy: 1, leaseSum: 0 } });
+  assert.ok(noted.spawn.env.AC_TEST_WORKERS);
+  assert.equal(noted.noted.length, 1);
+  const nested = await run(['--resource', 'box:2', '--class', 'push-gate', '--', 'npm', 'run', 'ci'], {
+    env: { AC_TEST_WORKERS: '9', AC_RESOURCE_LEASE: 'ab'.repeat(6) },
+    held: { id: 'ab'.repeat(6), pid: 1, box: 8, resources: {}, ramMb: 0 },
+    input: () => { throw new Error('must not be read'); },
+  });
+  assert.equal(nested.spawn.env.AC_TEST_WORKERS, '9');
+  const rules = loadRules({});
+  rules.cpu = { ...(rules.cpu ?? {}), testWorkers: { enabled: false } };
+  const off = await run(['--resource', 'box:8', '--class', 'push-gate', '--', 'git', 'push'], { rules, input: { cores: 32, busy: 1, leaseSum: 0 } });
+  assert.equal('AC_TEST_WORKERS' in off.spawn.env, false);
+  assert.equal(off.inputCalls.length, 0);
+});
+
 test('gate: when the queue exports no number the env-driven flag expands to nothing; with one it is a single argument', () => {
   const text = withVitestWorkers('printf "[%s]" run', 'bash', 'env', null).replace('printf', 'printf').replace(/^/, '');
   // The same expansion in a real shell: the flag word is present only when AC_TEST_WORKERS is set and not empty.

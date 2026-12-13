@@ -42,7 +42,7 @@ const shipped = () => loadRules({ AC_RESOURCE_RULES: join(tmpdir(), 'rq-no-such-
 test('the shipped rules name every measured class with a box size, RAM and a hold limit', () => {
   const r = shipped();
   const ids = r.classes.map((c) => c.id).sort();
-  assert.deepEqual(ids, ['build', 'e2e', 'e2e-spec', 'emulator', 'fs-emulator', 'gradle', 'install', 'lint', 'node-test-full', 'push-gate', 'test-suite', 'vitest-dir', 'vitest-full']);
+  assert.deepEqual(ids, ['build', 'e2e', 'e2e-spec', 'emulator', 'fs-emulator', 'gradle', 'install', 'lint', 'node-test-full', 'push-gate', 'push-light', 'test-suite', 'vitest-dir', 'vitest-full']);
   for (const c of r.classes) {
     assert.ok(c.box >= 1, `${c.id} box`);
     assert.ok(c.ramMb > 0, `${c.id} ramMb`);
@@ -79,6 +79,23 @@ test('a user rules file merges over the shipped one: objects key by key, classes
     const idle = r.rules.find((x) => x.id === 'idle');
     assert.equal(idle.enabled, false);
     assert.equal(idle.minCpuPct, 5, 'a rule merges by id');
+  } finally { rm(d); }
+});
+
+test('shipped pushGate.repos is empty and push-light is a small class with no slot; a user repos entry merges in and leaves the switch on', () => {
+  const r = shipped();
+  assert.deepEqual(r.pushGate.repos, {});
+  const light = r.classes.find((c) => c.id === 'push-light');
+  assert.equal(light.box, 2);
+  assert.equal(light.resources, undefined);
+  assert.equal(light.ports, undefined);
+  const d = tmp();
+  try {
+    const file = join(d, 'user.json');
+    writeFileSync(file, JSON.stringify({ pushGate: { repos: { 'C:/work/app': { class: 'push-light', files: { '.husky/pre-push': 'a'.repeat(64) } } } } }));
+    const u = loadRules({ AC_RESOURCE_RULES: file });
+    assert.deepEqual(u.pushGate.repos, { 'C:/work/app': { class: 'push-light', files: { '.husky/pre-push': 'a'.repeat(64) } } });
+    assert.equal(u.pushGate.trustSelfLeasingHooks, true);
   } finally { rm(d); }
 });
 

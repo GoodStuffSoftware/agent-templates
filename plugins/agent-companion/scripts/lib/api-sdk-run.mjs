@@ -57,6 +57,7 @@ import { withFileLock } from '../../hooks/lib/file-lock.mjs';
 import { loadConfig, resolveKey, record, recordFailure, recordSpend, targetOf, PRIMARY } from './api-credits.mjs';
 import { spawnSyncHidden } from './proc.mjs';
 import { buildUserGuards } from './api-sdk-guards.mjs';
+import { keepFailedReply, refusalReason } from './api-failed-reply.mjs';
 import {
   validKeyShape, scrub, resolveModel, isUnavailable, isSpendLimit, isWorkspaceLimit, isCreditExhausted, isWorkspaceMissing, hasVerdict, WORKSPACE_ENV, WORKSPACE_HINT, workspaceHint,
   SLOW_REVIEW_MS, HUNG_MS, SOFT_USD, DEFAULT_HARD_USD, slowNote, softUsdNote, logSlowReview,
@@ -294,16 +295,24 @@ export async function runApiSdk({
   const noteFailure = (reason, hard = false, workspace = false, credit = false) => {
     try { recordFailure(reason, { cfg, now, hard, target: tn, category, workspace, credit }); } catch (e) { ledgerFailed('the failure count was not recorded', e); }
   };
-  const fail = (unavailable, reason, capped = false, extra = null) => {
-    const r = scrub(reason, key).slice(0, 200);
-    bookCost(false, r);
-    return { ok: false, unavailable, reason: r, usd, turns: turnCount, path: 'sdk', notes, ...(extra || {}), ...(capped ? { capped: true } : {}), ...(tn ? { target: tn } : {}), ...(ledgerError ? { ledgerError } : {}) };
+  // keepText: the reply of a run that ended without a usable verdict. It is saved beside the ledger and the failure text names the file (0.36.18).
+  const fail = (unavailable, reason, capped = false, extra = null, keepText = null) => {
+    let r = scrub(reason, key).slice(0, 200);
+    let recorded = r;
+    const file = keepText ? keepFailedReply({ text: keepText, key, id: reviewId, why: r }) : null;
+    if (file) {
+      recorded = `${r.slice(0, 140)}; reply file ${basename(file)}`;
+      r = `${r}; reply kept in ${file}`;
+    }
+    bookCost(false, recorded);
+    return { ok: false, unavailable, reason: r, ...(file ? { replyFile: file } : {}), usd, turns: turnCount, path: 'sdk', notes, ...(extra || {}), ...(capped ? { capped: true } : {}), ...(tn ? { target: tn } : {}), ...(ledgerError ? { ledgerError } : {}) };
   };
-  const hungReason = () => `no new message or tool result for ${Math.round((hungMs / 60000) * 10) / 10} minutes after ${turnCount} turn(s); falling back to the plan`;
+  const hungReason = () => `timed out: no new message or tool result for ${Math.round((hungMs / 60000) * 10) / 10} minutes after ${turnCount} turn(s); falling back to the plan`;
   const capReason = () => `the review reached its spend backstop of $${Number(maxUsd).toFixed(2)} after ${turnCount} turn(s) without a verdict; falling back to the plan`;
 
   const ac = new AbortController();
   let abortReason = null;
+  let lastText = ''; // the newest assistant text; kept when a stop comes before a result
   let wake = () => {};
   const aborted = new Promise((resolve) => { wake = resolve; }); // lets the loop stop even when the SDK ignores the abort
   const abort = (r) => { if (!abortReason) { abortReason = r; ac.abort(); wake(); } };
@@ -350,9 +359,9 @@ export async function runApiSdk({
     if (slowTimer.unref) slowTimer.unref();
 
     const seen = new Map(); // assistant message id -> usage already counted (one API call can arrive as several messages)
-    let lastText = '';
     let lastAssistantError = null;
     let lastStop = null;
+    let lastStopDetails = null;
     let result = null;
     let inited = false;
     let init = null;
@@ -400,6 +409,7 @@ export async function runApiSdk({
           const t = textOfMessage(am);
           if (t) lastText = t;
           if (am.stop_reason) lastStop = am.stop_reason;
+          if (am.stop_details) lastStopDetails = am.stop_details;
           if (msg.error) lastAssistantError = String(msg.error);
           if (usd >= softUsd && !notes.some((n) => n.startsWith('passed the $'))) {
             notes.push(softUsdNote(softUsd)); // also a long-runs row, so the scout lists the review
@@ -437,11 +447,13 @@ export async function runApiSdk({
     }
     if (sdkUsd > usd) usd = sdkUsd;
 
-    if (abortReason === 'hung') return fail(false, hungReason());
-    if (abortReason === 'spend-cap') return fail(false, capReason());
+    if (abortReason === 'hung') return fail(false, hungReason(), false, null, lastText);
+    if (abortReason === 'spend-cap') return fail(false, capReason(), false, null, lastText);
+    const text = scrub(((result && result.subtype === 'success' && typeof result.result === 'string' && result.result.trim()) || lastText), key).trim();
+    // A refusal is a failure that says so, whatever came with it and whether a verdict is required; no other model is tried (0.36.18).
+    if (((result && result.stop_reason) || lastStop) === 'refusal') return fail(false, refusalReason((result && result.stop_details) || lastStopDetails), false, null, text);
     if (!result) return fail(false, inited ? 'the SDK run ended without a result' : 'the SDK run produced no messages');
 
-    const text = scrub((result.subtype === 'success' && typeof result.result === 'string' && result.result.trim()) || lastText, key).trim();
     if (result.subtype !== 'success' || result.is_error) {
       const errs = Array.isArray(result.errors) ? result.errors.join('; ') : '';
       const why = scrub(errs || (result.subtype === 'success' ? text : '') || `${result.subtype}${lastAssistantError ? ` (${lastAssistantError})` : ''}`, key).replace(/\s+/g, ' ').trim();
@@ -454,16 +466,16 @@ export async function runApiSdk({
     const stop = result.stop_reason || lastStop;
     if (!text) return fail(false, `the model returned no text (stop_reason ${stop})`);
     if (requireVerdict) {
-      if (['max_tokens', 'refusal', 'pause_turn'].includes(stop)) return fail(false, `the review was cut off (stop_reason ${stop}); no usable verdict`);
-      if (!hasVerdict(text)) return fail(false, `the review has no VERDICT line (stop_reason ${stop})`);
+      if (['max_tokens', 'pause_turn'].includes(stop)) return fail(false, `the review was cut off (stop_reason ${stop}); no usable verdict`, false, null, text);
+      if (!hasVerdict(text)) return fail(false, `the review has no VERDICT line (stop_reason ${stop})`, false, null, text);
     }
     bookCost(true);
     return { ok: true, text, usd, turns: turnCount, tokens, model: modelId, stopReason: stop, path: 'sdk', sdkUsd, notes, init, userGuards: guards, ...(ledgerError ? { ledgerError } : {}) };
   } catch (e) {
     stopTimers();
     const reason = scrub(String((e && e.message) || e), key).slice(0, 200);
-    if (abortReason === 'hung') return fail(false, hungReason());
-    if (abortReason === 'spend-cap') return fail(false, capReason());
+    if (abortReason === 'hung') return fail(false, hungReason(), false, null, lastText);
+    if (abortReason === 'spend-cap') return fail(false, capReason(), false, null, lastText);
     if (e && e.configFailure) noteFailure(reason);
     return { ...fail(!!(e && e.configFailure), reason), ...(e && e.keyFailure ? { keyFailed: true } : {}) };
   }

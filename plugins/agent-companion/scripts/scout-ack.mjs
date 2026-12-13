@@ -6,6 +6,7 @@
 //   node scout-ack.mjs add <kind> --note "<text>" [--match "<detail text>"]
 //                          [--days N | --expires YYYY-MM-DD]
 //   node scout-ack.mjs remove <id>
+//   node scout-ack.mjs prompt-audited <set id>... | all     record that prompt texts were audited (see the prompt_audit_due signal)
 //
 // An ack stops a signal counting as unacknowledged until it expires (default 14 days),
 // or until the signal changes materially (see scripts/lib/scout-handoff.mjs). `--match`
@@ -22,6 +23,7 @@ import {
   readAcks, writeAcks, readState, addAck, removeAck, parseExpiry, refreshView, paths,
   ackCommandFor, ackIsExpired, materialChange, ledgerUnreadable, withAcksLock, DEFAULT_REPEAT_DAYS,
 } from './lib/scout-handoff.mjs';
+import { loadSets, recordAudit } from './lib/prompt-audit.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const dir = dirname(stateFile('scout-latest.json'));
@@ -43,7 +45,7 @@ function positionals() {
 }
 function usage(msg) {
   if (msg) process.stderr.write(`scout-ack: ${msg}\n`);
-  process.stderr.write('usage: scout-ack.mjs show | list [--json] | add <kind> --note "<text>" [--match "<text>"] [--days N | --expires YYYY-MM-DD] | remove <id>\n');
+  process.stderr.write('usage: scout-ack.mjs show | list [--json] | add <kind> --note "<text>" [--match "<text>"] [--days N | --expires YYYY-MM-DD] | remove <id> | prompt-audited <set id>... | all\n');
   process.exit(2);
 }
 
@@ -120,6 +122,18 @@ if (cmd === 'remove') {
   if (!removed) { process.stderr.write(`scout-ack: no ack with id ${id}\n`); process.exit(2); }
   refresh();
   process.stdout.write(`removed ${removed.id} (${removed.kind}${removed.match ? ` [${removed.match}]` : ''})\n`);
+  process.exit(0);
+}
+
+// prompt-audited: write the record the prompt_audit_due detector reads (the time, the plugin version and the model families now).
+if (cmd === 'prompt-audited') {
+  const known = loadSets().map((s) => s.id);
+  const wanted = rest.includes('all') ? known : rest;
+  if (!wanted.length) usage(`prompt-audited needs a set id (${known.join(', ')}) or "all"`);
+  const bad = wanted.filter((id) => !known.includes(id));
+  if (bad.length) usage(`unknown prompt text set: ${bad.join(', ')} (known: ${known.join(', ')})`);
+  recordAudit(wanted);
+  process.stdout.write(`recorded a prompt audit now for ${wanted.join(', ')}\n`);
   process.exit(0);
 }
 

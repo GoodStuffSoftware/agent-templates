@@ -230,6 +230,22 @@ function classify(e) {
 // null when the source compiles, else a short reason an operator can act on. No length limit, no timing judgement, no trial.
 export const regexProblem = (src) => compile(src).problem;
 
+// A pattern written in JSON that holds a control character no author means: JSON reads \b as a backspace (U+0008) and \f as a
+// form feed, so a word boundary typed as \b arrives as a character that never occurs in prose, the pattern compiles, and the
+// rule never fires (two operator rules were silent this way). Tab, line feed and carriage return are allowed: a pattern may
+// mean them. null when clean, else { index, code, reason } where reason names the character and the fix. Not a length or
+// timing judgement, and it never changes how a loaded rule runs: lint and add use it.
+const CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001A\u001C-\u001F\u007F]/; // ESC (U+001B) is left out: it is how a pattern finds terminal colour codes, and no lost backslash makes one
+export function controlCharProblem(src) {
+  const m = typeof src === 'string' ? CONTROL.exec(src) : null;
+  if (!m) return null;
+  const code = m[0].charCodeAt(0);
+  const hex = 'U+' + code.toString(16).toUpperCase().padStart(4, '0');
+  if (code === 0x08) return { index: m.index, code, reason: `has a backspace character (${hex}) at position ${m.index}: JSON turns \\b into one, so the pattern cannot match. Fix: write \\\\b in standing-rules.json (the regex word boundary), or \\b with --when on the command line` };
+  if (code === 0x0c) return { index: m.index, code, reason: `has a form feed character (${hex}) at position ${m.index}: JSON turns \\f into one. Fix: write \\\\f in standing-rules.json if a form feed is meant, else remove it` };
+  return { index: m.index, code, reason: `has a control character (${hex}) at position ${m.index}. Fix: remove it; a regex escape such as \\\\d is written with a doubled backslash in JSON` };
+}
+
 // true when the pattern compiles but fails the slow-input trial: it runs with a time limit, and is shown as such. This runs
 // the (cached) classification; the hooks never call it on the load path, only the CLI's marker and the lint warnings do.
 export const timeLimited = (src) => { const e = compile(src); return e.re ? classify(e).limited : false; };

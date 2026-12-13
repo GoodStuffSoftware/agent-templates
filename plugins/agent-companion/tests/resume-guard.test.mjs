@@ -36,13 +36,13 @@ function assistantLine({ ts, cacheRead = 0, cacheWrite5m = 0, cacheWrite1h = 0, 
 // Builds <dir>/session/subagents/agent-<id>.jsonl + .meta.json and returns
 // { mainTranscriptPath, transcriptPath }. `lines` are pre-built JSONL strings
 // (assistantLine() above); the last one is what lastActivityOf() should read.
-function makeAgentFixture(root, { id = 'a1', name = 'worker-x', agentType = 'general-purpose', model = 'claude-haiku-4-5-20251001', lines = [] } = {}) {
+function makeAgentFixture(root, { id = 'a1', name = 'worker-x', agentType = 'general-purpose', model = 'claude-haiku-4-5-20251001', lines = [], finished } = {}) {
   const sessionDir = join(root, 'session');
   const subDir = join(sessionDir, 'subagents');
   mkdirSync(subDir, { recursive: true });
   const base = `agent-${id}`;
   writeFileSync(join(subDir, `${base}.jsonl`), `${lines.join('\n')}\n`);
-  writeFileSync(join(subDir, `${base}.meta.json`), JSON.stringify({ agentType, name, model }));
+  writeFileSync(join(subDir, `${base}.meta.json`), JSON.stringify({ agentType, name, model, ...(finished === undefined ? {} : { finished }) }));
   return {
     mainTranscriptPath: join(sessionDir, 'main.jsonl'),
     transcriptPath: join(subDir, `${base}.jsonl`),
@@ -227,6 +227,42 @@ test('hook: past 5m TTL with a large context -> fires, names the doctrine and an
   } finally {
     cleanup();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('hook: a worker the app lists as running (finished:false) is never warned about, however long its tool call', () => {
+  const { cleanup } = makeFixture();
+  const root = mkdtempSync(join(tmpdir(), 'ac-rg-'));
+  try {
+    const { mainTranscriptPath } = makeAgentFixture(root, {
+      finished: false,
+      lines: [assistantLine({ ts: Date.now() - 20 * 60 * 1000, cacheRead: 150000, cacheWrite5m: 5000, input: 20 })],
+    });
+    assert.equal(callHook(root, { mainTranscriptPath }).json?.systemMessage, undefined);
+  } finally {
+    cleanup();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('hook: finished:false long after the last activity (a dead worker) and finished:true or missing still warn', () => {
+  const { cleanup } = makeFixture();
+  try {
+    for (const [finished, ageMin] of [[false, 3 * 60], [true, 20], [undefined, 20]]) {
+      const root = mkdtempSync(join(tmpdir(), 'ac-rg-'));
+      try {
+        const { mainTranscriptPath } = makeAgentFixture(root, {
+          finished,
+          lines: [assistantLine({ ts: Date.now() - ageMin * 60 * 1000, cacheRead: 150000, cacheWrite5m: 5000, input: 20 })],
+        });
+        const msg = callHook(root, { mainTranscriptPath }).json?.systemMessage;
+        assert.ok(msg && msg.includes('cache TTL'), `finished=${finished} age=${ageMin}m: ${msg}`);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    cleanup();
   }
 });
 

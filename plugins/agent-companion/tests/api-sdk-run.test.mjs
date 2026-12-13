@@ -238,6 +238,8 @@ test('runApiSdk: a run with no message for hungMs is stopped as hung', async () 
     assert.equal(r.ok, false);
     assert.equal(r.unavailable, false);
     assert.match(r.reason, /no new message or tool result for/);
+    assert.match(r.reason, /^timed out: /, 'it says it timed out (0.36.18)');
+    assert.match(ledgerOf(fx).entries[0].error, /^timed out: /, 'the saved record carries the same reason');
   } finally { fx.cleanup(); }
 });
 
@@ -296,6 +298,61 @@ test('runApiSdk: requireVerdict turns a review without a VERDICT line into a fai
     assert.match(cut.reason, /cut off/);
     const lax = await run(fakeSdk([init(), assistant('m1', txt('looks fine'), u), result({ result: 'looks fine' })]), { requireVerdict: false });
     assert.equal(lax.ok, true);
+  } finally { fx.cleanup(); }
+});
+
+// 0.36.18: a refusal is a failure that names the refusal (before it said "cut off" with a verdict required, and passed as a review without one).
+test('runApiSdk: a refusal stop is a failure that names the refusal, with or without text, verdict required or not', async () => {
+  const u = { input_tokens: 10, output_tokens: 10 };
+  const refused = (id, text, stop = {}) => {
+    const m = assistant(id, text ? txt(text) : [], u, { stop: 'refusal' });
+    m.message.stop_details = { type: 'refusal', category: 'cyber', explanation: null };
+    return [init(), m, result({ result: text, stop_reason: 'refusal', ...stop })];
+  };
+  for (const requireVerdict of [true, false]) {
+    for (const text of ['', 'I will not review this.', `VERDICT: PASS${NL}fine`]) {
+      const fx = makeFixture();
+      try {
+        const r = await run(fakeSdk(refused('m1', text)), { requireVerdict });
+        const tag = `requireVerdict ${requireVerdict}, text ${JSON.stringify(text)}`;
+        assert.equal(r.ok, false, tag);
+        assert.equal(r.unavailable, false, tag);
+        assert.match(r.reason, /the model refused to review \(stop_reason refusal, cyber\)/, tag);
+        assert.doesNotMatch(r.reason, /cut off|no VERDICT/, tag);
+        const cy = ledgerOf(fx);
+        assert.match(cy.entries[0].error, /the model refused to review/, tag);
+      } finally { fx.cleanup(); }
+    }
+  }
+  // the stop reason on the last assistant message alone (no result message) is still a refusal; the details are optional
+  const fx = makeFixture();
+  try {
+    const r = await run(fakeSdk([init(), assistant('m1', txt('no'), u, { stop: 'refusal' })]));
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /the model refused to review \(stop_reason refusal\)/);
+  } finally { fx.cleanup(); }
+});
+
+test('runApiSdk: a reply without the verdict is kept beside the ledger, redacted, size-limited, and the failure names the file', async () => {
+  const fx = makeFixture();
+  try {
+    const u = { input_tokens: 10, output_tokens: 10 };
+    const big = `looks fine, key ${KEY} and sk-ant-api03-OTHERSHAPE12345 ${'x'.repeat(40000)}`;
+    const r = await run(fakeSdk([init(), assistant('m1', txt(big), u), result({ result: big })]), { reviewId: 'rev-sdk-1' });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /no VERDICT line/);
+    const m = /reply kept in (\S+\.txt)/.exec(r.reason);
+    assert.ok(m, r.reason);
+    assert.ok(m[1].startsWith(join(fx.stateDir, 'state', 'api-failed-replies').replace(/\\/g, '/')), m[1]);
+    assert.ok(existsSync(m[1]));
+    const body = readFileSync(m[1], 'utf8');
+    assert.ok(!body.includes(KEY) && !body.includes('OTHERSHAPE'), 'key and key-shaped text are redacted');
+    assert.match(body, /looks fine, key \[key removed\]/);
+    assert.match(body, /\[reply cut at 32768 characters\]/);
+    assert.ok(body.length < 32768 + 600, `size-limited: ${body.length}`);
+    assert.match(ledgerOf(fx).entries[0].error, /reply file rev-sdk-1-\d+\.txt/);
+    const cut = await run(fakeSdk([init(), assistant('m1', txt('VERDICT: PASS'), u), result({ result: 'VERDICT: PASS', stop_reason: 'max_tokens' })]), { reviewId: 'rev-sdk-2' });
+    assert.match(cut.reason, /cut off.*reply kept in \S+rev-sdk-2-\d+\.txt/);
   } finally { fx.cleanup(); }
 });
 
@@ -643,4 +700,39 @@ test('api-review: a failed run writes no api-reviews row (0.35.0)', async () => 
     await t.go(['--runner', 'sdk'], { sdk, fetchImpl: async () => { throw new Error('boom'); } });
     assert.equal(existsSync(join(t.fx.stateDir, 'telemetry', 'api-reviews.jsonl')), false);
   } finally { t.fx.cleanup(); }
+});
+
+test('runApiSdk: a spend-backstop stop keeps the reply that already arrived', async () => {
+  const fx = makeFixture();
+  try {
+    const sdk = fakeSdk(async function* () {
+      yield init();
+      yield assistant('m1', [...txt('half a review before the stop'), { type: 'tool_use', id: 't', name: 'Bash', input: {} }], { input_tokens: 400000, output_tokens: 10 });
+      yield assistant('m2', [{ type: 'tool_use', id: 't', name: 'Bash', input: {} }], { input_tokens: 400000, output_tokens: 10 });
+      yield assistant('m3', txt('too late'), { input_tokens: 1, output_tokens: 1 });
+    });
+    const r = await run(sdk, { maxUsd: 1 });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /spend backstop/);
+    assert.ok(r.replyFile, 'the partial reply is saved');
+    assert.match(readFileSync(r.replyFile, 'utf8'), /half a review before the stop/);
+  } finally { fx.cleanup(); }
+});
+
+test('runApiSdk: a hung stop keeps the reply that already arrived', async () => {
+  const fx = makeFixture();
+  try {
+    const sdk = fakeSdk(async function* (args) {
+      yield init();
+      yield assistant('m1', txt('partial words before the silence'), { input_tokens: 10, output_tokens: 10 });
+      await new Promise((resolve, reject) => {
+        const s = args.options.abortController.signal;
+        s.addEventListener('abort', () => reject(new Error('aborted')));
+      });
+    });
+    const r = await run(sdk, { hungMs: 40 });
+    assert.match(r.reason, /^timed out: /);
+    assert.ok(r.replyFile, 'the partial reply is saved');
+    assert.match(readFileSync(r.replyFile, 'utf8'), /partial words before the silence/);
+  } finally { fx.cleanup(); }
 });

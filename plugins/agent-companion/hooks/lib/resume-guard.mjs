@@ -18,10 +18,16 @@
 // id substring match is far less likely to be what the caller meant.
 
 import { readdirSync, readFileSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, basename } from 'node:path';
 import { tailRecords, agentDefinition } from './context.mjs';
 
 export const TTL_MS = { '5m': 5 * 60 * 1000, '1h': 60 * 60 * 1000 };
+
+// A worker the app still lists as running (finished:false) is not warned about: one tool call can outlast the cache TTL
+// without the worker being idle. A record that stays false long after the last activity is a worker that died without the app
+// noting it, so past this age the record is not believed and the idle check applies as for any stopped worker. A missing
+// field (an older app, or a hand-made fixture) also falls back to the idle check.
+export const RUNNING_MAX_MS = 2 * 60 * 60 * 1000;
 
 // A SendMessage `to`/`recipient` value, stripped of an optional disambiguating
 // " [ref]" suffix (SendMessage's own doc: "worker [3fa9c1]"). Never thrown.
@@ -40,9 +46,17 @@ export function normalizeTo(to) {
 export function resolveTarget(to, mainTranscriptPath) {
   const t = normalizeTo(to);
   if (!t || !mainTranscriptPath) return null;
-  const dir = join(dirname(String(mainTranscriptPath)), 'subagents');
+  // The app stores a session's workers in <projectDir>/<sessionId>/subagents/
+  // (sessionId = the main transcript's file name); the older layout put
+  // subagents/ directly beside the transcript. Try the current one first.
+  const main = String(mainTranscriptPath);
+  const base0 = dirname(main);
+  let dir = null;
   let entries;
-  try { entries = readdirSync(dir); } catch { return null; }
+  for (const cand of [join(base0, basename(main).replace(/\.jsonl$/, ''), 'subagents'), join(base0, 'subagents')]) {
+    try { entries = readdirSync(cand); dir = cand; break; } catch { /* try the next layout */ }
+  }
+  if (!dir) return null;
   let byId = null;
   for (const f of entries) {
     if (!f.endsWith('.meta.json')) continue;
@@ -57,6 +71,8 @@ export function resolveTarget(to, mainTranscriptPath) {
       name: typeof meta.name === 'string' ? meta.name : null,
       agentType: typeof meta.agentType === 'string' ? meta.agentType : null,
       model: typeof meta.model === 'string' ? meta.model : null,
+      // The app's own record: false while the worker runs, true once it has stopped. Anything else (field missing) = unknown.
+      finished: typeof meta.finished === 'boolean' ? meta.finished : null,
     };
     if (entry.name && entry.name === t) return entry; // exact name match wins outright
     if (agentId === t) byId = entry;
