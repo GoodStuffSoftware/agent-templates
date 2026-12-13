@@ -9,6 +9,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stateDir } from '../../../hooks/lib/context.mjs';
 import { verifyIntegrity, extractTarGz, TarError } from './tar.mjs';
+import { breakStale } from './db.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const CONFIG_PATH = join(HERE, '..', '..', '..', 'config', 'code-index-grammars.json');
@@ -256,13 +257,17 @@ function takeFetchLock(dir, now) {
       return true;
     } catch (e) {
       if (e?.code !== 'EEXIST') return false;
+      // Read the lock BEFORE judging it and hand that read to breakStale (db.mjs, the same helper the store lock uses): it removes the file only
+      // while it still holds those bytes, so two processes that both found it stale cannot delete each other's fresh lock.
+      let raw = null;
+      try { raw = readFileSync(p, 'utf8'); } catch { continue; } // gone in between: take it on the next attempt
       let held = null;
-      try { held = JSON.parse(readFileSync(p, 'utf8')); } catch { /* being written, or junk */ }
+      try { held = JSON.parse(raw); } catch { /* being written, or junk */ }
       let fresh = false;
       if (held) fresh = pidAlive(held.pid) && now - Number(held.at || 0) < FETCH_LOCK_STALE_MS;
       else { try { fresh = now - statSync(p).mtimeMs < 5000; } catch { fresh = false; } }
       if (fresh) return false;
-      try { rmSync(p, { force: true }); } catch { return false; }
+      breakStale(p, raw);
     }
   }
   return false;
@@ -305,7 +310,7 @@ export function grammarStatus({ cfg = loadPins(), dir } = {}) {
 
 /**
  * Fetch what is missing, at most once per backoff window and once at a time across processes. opts: { cfg, dir, now, force, fetchImpl, budgetMs, timeoutMs, tarball (tests) }.
- * Resolves { ran, reason: 'complete'|'backoff'|'locked'|'fetched'|'failed', installed: [ids newly installed], failed: {id: message}, nextAt?, status }. Never throws.
+ * Resolves { ran, reason: 'complete'|'off'|'backoff'|'locked'|'fetched'|'failed', installed: [ids newly installed], failed: {id: message}, nextAt?, status }. Never throws.
  * Failure of one package does not stop the others, except the runtime: without it nothing is usable, so the run ends there.
  */
 export async function ensureGrammarsBackoff(opts = {}) {
@@ -315,6 +320,8 @@ export async function ensureGrammarsBackoff(opts = {}) {
     const o = { ...opts, cfg };
     const before = grammarStatus({ cfg, dir: opts.dir });
     if (before.complete) return { ran: false, reason: 'complete', installed: [], failed: {}, status: before };
+    // Downloads switched off: nothing to try, so no lock, no failure record and no back-off to wait out after the switch is removed.
+    if (!opts.fetchImpl && !opts.tarball && noNet()) return { ran: false, reason: 'off', installed: [], failed: {}, status: before };
     if (!opts.force && now < before.state.nextAt) return { ran: false, reason: 'backoff', installed: [], failed: {}, nextAt: before.state.nextAt, status: before };
     if (!takeFetchLock(opts.dir, now)) return { ran: false, reason: 'locked', installed: [], failed: {}, status: before };
     const failed = {};
@@ -348,4 +355,34 @@ export async function ensureGrammarsBackoff(opts = {}) {
   } catch (e) {
     return { ran: false, reason: 'failed', installed: [], failed: { _: String((e && e.message) || e).slice(0, 200) } };
   }
+}
+
+// ---- languages whose parser would not load (written by the refill slice, read by the status line) ---------------------------------------
+// A refill slice that meets a parser that does not load (runtime or grammar) stops work on that language and records why here, so `status` can
+// say it. One file next to fetch-state.json: { <language>: { reason, at } }. Cleared for a language when a file of it parses again.
+
+const parseStatePath = (dir) => join(grammarsRoot(dir), 'parse-state.json');
+
+/** { <language>: { reason, at } } for the languages the last refill could not load a parser for. Never throws. */
+export function readParseFailures(dir) {
+  try {
+    const s = JSON.parse(readFileSync(parseStatePath(dir), 'utf8'));
+    const out = {};
+    if (s && typeof s === 'object') for (const [k, v] of Object.entries(s)) if (v && typeof v.reason === 'string') out[k] = { reason: v.reason.slice(0, 160), at: Number(v.at) || 0 };
+    return out;
+  } catch { return {}; }
+}
+
+/** Record (set: {language: reason}) and clear (clear: [language]) parser load failures. Best effort; never throws. */
+export function writeParseFailures(dir, { set = {}, clear = [] } = {}, now = Date.now()) {
+  try {
+    const cur = readParseFailures(dir);
+    for (const l of clear) delete cur[l];
+    for (const [l, reason] of Object.entries(set)) cur[l] = { reason: String(reason).slice(0, 160), at: now };
+    if (!Object.keys(cur).length) { rmSync(parseStatePath(dir), { force: true }); return; }
+    mkdirSync(grammarsRoot(dir), { recursive: true });
+    const tmp = `${parseStatePath(dir)}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(cur));
+    renameSync(tmp, parseStatePath(dir));
+  } catch { /* best effort */ }
 }

@@ -1,7 +1,7 @@
 // Whether the index has symbols (definitions, outline, references), and if not, why. A silent zero hid a fault in 0.36.18: every file was stored
 // as identifiers only because the parser was never installed, and `search --kind def` answered "no match" as if the name did not exist.
 // Read-only: counts rows and reads the grammar folder; no network, no writes.
-import { grammarStatus } from './grammars.mjs';
+import { grammarStatus, noNet, readParseFailures } from './grammars.mjs';
 import { refillCounts } from './indexer.mjs';
 
 const when = (ms, now = Date.now()) => {
@@ -23,7 +23,7 @@ export function symbolsState(db, { dir, cfg, now = Date.now() } = {}) {
   const symbols = Number(db.prepare('SELECT COUNT(*) AS n FROM symbol').get().n);
   const base = { withSymbols, symbols, pending: c.pending, waiting: c.waiting, tried: c.tried, missing: g.missing, installed: g.languages, errors: g.state.errors, nextTry: g.state.nextAt || 0 };
   const err = Object.entries(g.state.errors).map(([k, v]) => `${k}: ${String(v).slice(0, 80)}`).join('; ');
-  const retry = g.state.nextAt ? `next download try ${when(g.state.nextAt, now)}` : 'the next build downloads them';
+  const retry = noNet() ? 'downloads are switched off (AGENT_COMPANION_GRAMMAR_FETCH_NO_NET)' : g.state.nextAt ? `next download try ${when(g.state.nextAt, now)}` : 'the next build downloads them';
   if (!withSymbols && !c.pending && !c.waiting) return { ...base, state: 'none', text: 'symbols: none yet (no source files in a supported language are indexed)', hint: '' };
   if (!g.runtime || !g.languages.length) {
     const why = err || 'the parser has not been downloaded yet';
@@ -32,6 +32,9 @@ export function symbolsState(db, { dir, cfg, now = Date.now() } = {}) {
   }
   const miss = g.missing.filter((m) => m !== 'runtime');
   if (c.pending > 0) {
+    const stuck = Object.entries(readParseFailures(dir)).filter(([l]) => c.byLanguage[l]).map(([l, f]) => `${l}: ${f.reason.slice(0, 80)}`);
+    if (stuck.length) return { ...base, state: 'filling', stuck, text: `symbols: filling is stopped for ${stuck.join('; ')}: the parser does not load, so ${c.pending} file(s) wait and are tried again at the next start; ${withSymbols} file(s) done. Definition and outline answers cover only the finished files for now`,
+      hint: `note: symbols are not filling for ${stuck.map((x) => x.split(':')[0]).join(', ')} (the parser does not load); a missing definition may just not be indexed yet. Try --kind text` };
     return { ...base, state: 'filling', text: `symbols: filling in the background, ${withSymbols} file(s) done, ${c.pending} to go${miss.length ? `; no grammar yet for ${miss.join(', ')} (${retry})` : ''}. Definition and outline answers cover only the finished files for now`,
       hint: `note: symbols are still filling (${c.pending} file(s) to go); a missing definition may just not be indexed yet. Try --kind text` };
   }

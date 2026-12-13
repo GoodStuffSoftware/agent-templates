@@ -150,7 +150,7 @@ function pidAlive(pid) {
 /**
  * Is a symbol fill unfinished with no driver alive? Two small file reads, no process, no store: pending-refill.json names a dead pid
  * (the driver was stopped mid-fill), or there is no live marker and fill-state.json (written by the driver when it stopped with files
- * still waiting and progress made) says so. A marker being written, or alive, means a driver is on it.
+ * still waiting, whatever the reason; removed when nothing is left) says so. A marker being written, or alive, means a driver is on it.
  */
 export function fillUnfinished() {
   try {

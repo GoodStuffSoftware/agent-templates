@@ -15,7 +15,7 @@ import { sqliteAvailable, openCodeDb, closeDb } from '../scripts/lib/code-index/
 import { grammarStatus, ensureGrammarsBackoff, tarballUrl } from '../scripts/lib/code-index/grammars.mjs';
 import {
   refillWork, kickRefill, refillPause, REFILL_REST_FACTOR, VIEWS_GAP_MS, REFILL_CHAIN_MAX, drive, sliceEnv, sweepJobFiles, runJob,
-  claimPending, pendingPath, pendingHolder, releasePending, startWorker, queueScript, planWorker, logPath,
+  claimPending, pendingPath, pendingHolder, releasePending, startWorker, queueScript, planWorker, logPath, runSlice,
 } from '../scripts/lib/code-index/index-worker.mjs';
 import { reindexView, refillCounts } from '../scripts/lib/code-index/indexer.mjs';
 import { search } from '../scripts/lib/code-index/search.mjs';
@@ -320,4 +320,71 @@ test('real grammars: a text-only store gets definitions, and a search finds them
       assert.equal(def.hits[0].path, 'main.go');
     } finally { closeDb(db); }
   } finally { w.cleanup(); }
+});
+
+// ---- 7. the fill note and the slice limit (0.36.19 review) ----
+
+const withState = async (fn) => {
+  const state = mkdtempSync(join(tmpdir(), 'ci-drv-state-'));
+  const prev = process.env.AGENT_COMPANION_STATE_DIR;
+  process.env.AGENT_COMPANION_STATE_DIR = state;
+  try { return await fn(join(state, 'state', 'code-index', 'fill-state.json')); } finally {
+    if (prev === undefined) delete process.env.AGENT_COMPANION_STATE_DIR; else process.env.AGENT_COMPANION_STATE_DIR = prev;
+    rmSync(state, { recursive: true, force: true, maxRetries: 3 });
+  }
+};
+
+test('fill note: it stays after a slice that stopped with files waiting (no progress, lock busy, no result) and goes when nothing is left', { skip }, async () => {
+  await withState(async (note) => {
+    const run = (r) => drive({ kind: 'refill' }, { runSlice: async () => r });
+    await run({ ran: true, remaining: 5, progress: 0 });
+    assert.equal(existsSync(note), true, 'no progress (lock busy, language blocked) with files waiting: the next start carries on');
+    rmSync(note);
+    await run(null);
+    assert.equal(existsSync(note), true, 'a slice that left no result (killed, crashed): the next start carries on');
+    await run({ ran: true, remaining: 0, progress: 3 });
+    assert.equal(existsSync(note), false, 'nothing left: the note is cleared');
+    // a build slice with no refill phase needed clears an old note too
+    writeFileSync(note, JSON.stringify({ unfinished: true, at: 1 }));
+    await drive({ kind: 'build', searchRoots: ['x'] }, { runSlice: async () => ({ ran: true, remaining: 0, progress: 0 }), work: () => ({ pending: 0, fetchDue: false }) });
+    assert.equal(existsSync(note), false);
+  });
+});
+
+test('fill note: a start with nothing to fill clears the note, so no session start runs a process for nothing; a store that cannot be read keeps it', { skip }, async () => {
+  const w = await world(); const c = cfg();
+  await withState(async (note) => {
+    try {
+      mkdirSync(join(note, '..'), { recursive: true });
+      writeFileSync(note, JSON.stringify({ unfinished: true, at: 1 }));
+      const k = kickRefill({ dbPath: w.db, grammars: { dir: w.dir, cfg: c }, noNet: true });
+      assert.deepEqual([k.started, k.reason], [false, 'nothing-to-fill']);
+      assert.equal(existsSync(note), false);
+      writeFileSync(note, JSON.stringify({ unfinished: true, at: 1 }));
+      const k2 = kickRefill({ dbPath: join(w.root, 'missing', 'x.db'), grammars: { dir: w.dir, cfg: c } });
+      assert.equal(k2.started, false);
+      assert.equal(existsSync(note), true, 'an unreadable store says nothing about the work: the note stays');
+    } finally { w.cleanup(); }
+  });
+});
+
+test('slice limit: the driver gives up on a refill slice that runs far past its own limit, never ends a process, and leaves the note', { skip }, async () => {
+  await withState(async (note) => {
+    const { EventEmitter } = await import('node:events');
+    const kids = [];
+    const hang = () => { const c = new EventEmitter(); c.pid = 4242; c.kill = () => { c.killed = true; }; c.unref = () => {}; kids.push(c); return c; };
+    const t0 = Date.now();
+    const r = await runSlice({ kind: 'refill', chain: 0 }, { spawn: hang, giveUpMs: 40 });
+    assert.equal(r, null);
+    assert.ok(Date.now() - t0 < 5000);
+    assert.equal(kids[0].killed, undefined, 'a process is never ended');
+    // through the driver: the note stays
+    const d = await drive({ kind: 'refill' }, { runSlice: (j) => runSlice(j, { spawn: hang, giveUpMs: 40 }) });
+    assert.equal(d.slices, 1);
+    assert.equal(existsSync(note), true);
+    assert.deepEqual(kids.filter((k) => k.killed), []);
+    // a slice that ends in time still returns its result
+    const finishing = () => { const c = new EventEmitter(); c.unref = () => {}; setTimeout(() => c.emit('exit', 0), 5); return c; };
+    assert.equal(await runSlice({ kind: 'refill' }, { spawn: finishing, giveUpMs: 5000 }), null, 'no result file: null');
+  });
 });
