@@ -217,6 +217,17 @@ try {
     return unattendedWhy !== null;
   };
 
+  // Knowledge digest (docs/KNOWLEDGE.md section D): one line of at most 300 chars, once per session, folded into the standing part.
+  // Built before the release and checkup lines are marked shown: it is the one step whose time grows with the store, and a
+  // hook cut off by its time limit loses all its output. The digest records itself as shown with the other marks, last.
+  let digestPiece = null;
+  try {
+    if (!unattended()) {
+      const { sessionDigestPiece } = await import('../scripts/lib/knowledge-cmds/digest.mjs');
+      digestPiece = sessionDigestPiece({ sessionId: p.session_id });
+    }
+  } catch { digestPiece = null; }
+
   // Last, so a hook that dies before printing has not marked anything seen.
   let releaseLine = null;
   try { releaseLine = buildReleaseLine(unattended); } catch { releaseLine = null; }
@@ -245,13 +256,7 @@ try {
   // Standing health: one attended line per day when the daily look has findings (reports only, never a hold).
   let standingPart = null;
   try { standingPart = unattended() ? null : standingLine(); } catch { standingPart = null; }
-  // Knowledge digest (docs/KNOWLEDGE.md section D): one line of at most 300 chars, once per session, folded into the standing part.
-  try {
-    if (!unattended()) {
-      const { sessionDigestLine } = await import('../scripts/lib/knowledge-cmds/digest.mjs');
-      standingPart = [standingPart, sessionDigestLine({ sessionId: p.session_id })].filter(Boolean).join('\n') || null;
-    }
-  } catch { /* advisory */ }
+  if (digestPiece?.line) standingPart = [standingPart, digestPiece.line].filter(Boolean).join('\n');
   // Hook outage: one attended notice per outage (guards did not run in that span); a notice only, never a flag or a hold.
   let outagePart = null;
   try { outagePart = unattended() ? null : outageLine(); } catch { outagePart = null; }
@@ -264,6 +269,7 @@ try {
   // Last, so a hook that dies before printing has not marked anything surfaced.
   if (registerPiece) { try { markFlagsSurfaced(registerPiece.keys); } catch { /* advisory */ } }
   if (usagePiece) { try { markUsageSurfaced(stateRootPath(), usagePiece); } catch { /* advisory */ } }
+  if (digestPiece?.line) { try { digestPiece.commit(); } catch { /* advisory */ } }
 
   // The flag line is in this session's context: the first reply typed here counts as the operator's answer.
   if (watchLine) { try { noteShown(p.session_id); noteHeld(p); } catch { /* advisory */ } }

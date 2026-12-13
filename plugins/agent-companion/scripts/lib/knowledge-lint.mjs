@@ -7,12 +7,13 @@
 //   time-limited                          a live record with a compiling regex that is slow on adversarial input: on, capped per match (warn)
 //   never-fires                           a live record the matcher can never deliver (expired, bad schedule, no trigger and not recall-only)
 
-import { readKnowledgeFile, knowledgePath, validateRecord, loadKnowledge, isLive, limitedFields, findOverlaps, similarity, OVERLAP_THRESHOLD } from '../../hooks/lib/knowledge-store.mjs';
+import { readKnowledgeFile, knowledgePath, validateRecord, loadKnowledge, isLive, limitedFields, buildOverlapFinder, similarity, OVERLAP_THRESHOLD } from '../../hooks/lib/knowledge-store.mjs';
 import { checkExamples } from '../../hooks/lib/knowledge-match.mjs';
 
 const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
 
-export function lintRecords({ now = Date.now(), scope } = {}) {
+// `deadline` (epoch ms, optional): the overlap pass throws once it passes, for a caller on a time limit.
+export function lintRecords({ now = Date.now(), scope, deadline } = {}) {
   const findings = [];
   const raw = readKnowledgeFile(knowledgePath());
   if (raw.state === 'invalid') findings.push({ kind: 'invalid', severity: 'error', ids: [], detail: `knowledge.json is not usable: ${raw.reason}` });
@@ -40,8 +41,9 @@ export function lintRecords({ now = Date.now(), scope } = {}) {
   }
   const live = all.filter((r) => isLive(r) && (!scope || r.scope?.level === scope));
   const seen = new Set();
+  const overlapsOf = buildOverlapFinder(all, { deadline });
   for (const r of live) {
-    for (const o of findOverlaps(all, r)) {
+    for (const o of overlapsOf(r)) {
       const key = [r.id, o.id].sort().join('|');
       if (seen.has(key)) continue;
       seen.add(key);
