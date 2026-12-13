@@ -106,16 +106,19 @@ function viewKind(db, info, repoId) {
   return 'main';
 }
 
-function upsertView(db, repoId, root, kind, info, base, now) {
+// building: the view is made with state 'building', which every search and sweep ignores (they read live views), and is set live by the pass's last
+// transaction: a pass that stops half way leaves a view nobody can see, not a half-filled one that answers as complete. A live view stays live.
+function upsertView(db, repoId, root, kind, info, base, now, building = false) {
   const path = normPath(root);
-  const row = db.prepare('SELECT view_id FROM view WHERE path = ?').get(path);
+  const row = db.prepare('SELECT view_id, state FROM view WHERE path = ?').get(path);
+  const state = building && row?.state !== 'live' ? 'building' : 'live';
   if (row) {
-    db.prepare(`UPDATE view SET repo_id=?, kind=?, branch=?, head=?, base=?, synced_at=?, state='live' WHERE view_id=?`)
-      .run(repoId, kind, info.branch || null, info.head || null, base || null, now, row.view_id);
+    db.prepare('UPDATE view SET repo_id=?, kind=?, branch=?, head=?, base=?, synced_at=?, state=? WHERE view_id=?')
+      .run(repoId, kind, info.branch || null, info.head || null, base || null, now, state, row.view_id);
     return Number(row.view_id);
   }
-  return Number(db.prepare(`INSERT INTO view(repo_id, path, kind, branch, head, base, synced_at, state) VALUES (?,?,?,?,?,?,?, 'live')`)
-    .run(repoId, path, kind, info.branch || null, info.head || null, base || null, now).lastInsertRowid);
+  return Number(db.prepare('INSERT INTO view(repo_id, path, kind, branch, head, base, synced_at, state) VALUES (?,?,?,?,?,?,?,?)')
+    .run(repoId, path, kind, info.branch || null, info.head || null, base || null, now, state).lastInsertRowid);
 }
 
 // ---- content writes ---------------------------------------------------------------------------------------------
@@ -208,10 +211,16 @@ function dropViewFiles(db, viewId, rows) {
   }
 }
 
+/** Thrown by an opts.yieldLock hook to stop a pass between two batches (the lock could not be taken again, or the job's time ran out). Not a failure of the view. */
+export class PassStopped extends Error {
+  constructor(reason) { super(`pass stopped: ${reason}`); this.name = 'PassStopped'; this.reason = reason; }
+}
+
 // ---- reindex: a whole view --------------------------------------------------------------------------------------
 
 /**
- * Reindex one work tree. opts: { parser, excludes (raw code_store_excludes text), userDirs, now, retry, anchors = true, onProgress }.
+ * Reindex one work tree. opts: { parser, excludes (raw code_store_excludes text), userDirs, now, retry, anchors = true, onProgress, prepared, building }.
+ * building: a view made by this pass is invisible (state 'building') until the pass's last transaction.
  * retry re-parses files stored as idents-only/error (a grammar arrived). Returns
  * { ok, reason?, repoKey, viewId, kind, files, added, changed, unchanged, deleted, skipped, errors, anchors, ms }.
  */
@@ -219,16 +228,96 @@ export async function reindexView(db, root, opts = {}) {
   return withWriteLock(db, async () => {
     try { return await reindexViewLocked(db, root, opts); } catch (e) {
       // A pass that throws is counted per view, so the sweep backs off (growing delay, capped at 6 h) instead of re-walking it every 10 minutes.
-      try { const v = db.prepare('SELECT view_id FROM view WHERE path = ?').get(normPath(root)); if (v) recordRetokFailure(db, v.view_id); } catch { /* best effort */ }
+      if (!(e instanceof PassStopped)) { try { const v = db.prepare('SELECT view_id FROM view WHERE path = ?').get(normPath(root)); if (v) recordRetokFailure(db, v.view_id); } catch { /* best effort */ } }
       throw e;
     }
   }, { kind: 'view' });
 }
 
+/**
+ * The slow, store-free part of a view pass: the repo's identity, its stack, the merge base and the file listing (git and file reads, no write).
+ * A caller that takes the write lock itself (a new worktree's single-view job) runs this first and hands the result to reindexView as
+ * opts.prepared, so the lock is held for the store writes only. Null when the repo is not in the store yet (the pass then lists under the lock,
+ * since the repo's key, which the user excludes depend on, is not known before the repo row exists) or the folder is not a work tree.
+ */
+export function prepareViewListing(db, root, opts = {}) {
+  const info = repoInfo(root);
+  if (!info) return null;
+  const row = db.prepare('SELECT key FROM repo WHERE common_dir = ?').get(normPath(info.commonDir));
+  if (!row) return null;
+  const userDirs = opts.userDirs || userExcludeDirs([row.key, basename(info.mainPath)], opts.excludes || '');
+  const listing = listViewFiles(info.root, { userDirs });
+  const stack = (() => { try { return detectStack(info.mainPath); } catch { return []; } })();
+  const base = !listing.excluded && info.mainBranch ? mergeBase(info.root, info.mainBranch) : '';
+  return { info, listing, stack, base, key: row.key };
+}
+
+/**
+ * The files of a listing whose content the store does not hold yet, one per distinct oid (read only, no lock). A new worktree that is many commits
+ * behind has hundreds of these; parsing them is what used to keep the write lock for seconds.
+ */
+export function filesMissingContent(db, files) {
+  const has = db.prepare('SELECT 1 FROM content WHERE oid = ?');
+  const seen = new Set();
+  const out = [];
+  for (const f of files) {
+    if (seen.has(f.oid)) continue;
+    seen.add(f.oid);
+    if (!has.get(f.oid)) out.push(f);
+  }
+  return out;
+}
+
+/** Read and parse files (no lock, no write): the write jobs storePreparedContent takes. A file that changed since the listing, or cannot be read, is left out. */
+export async function prepareContentJobs(root, files, parser) {
+  const jobs = [];
+  for (const f of files) {
+    const j = await prepareFile(root, f, parser);
+    if (!j.skip) jobs.push(j);
+  }
+  return jobs;
+}
+
+/**
+ * The invisible view row a new worktree's job fills (state 'building': no search or sweep reads it), made in one short transaction. The caller holds
+ * the write lock. Content stored with it (storePreparedContent, `view`) is referenced by its file rows at once, so neither gc nor an older version's gc
+ * can take it away as unused while the job is still running. Null when the listing does not allow a view (excluded, not a work tree).
+ */
+export function startBuildingView(db, prepared, { now = Date.now() } = {}) {
+  if (!prepared || prepared.listing.excluded) return null;
+  return transaction(db, () => {
+    const { repoId } = upsertRepo(db, prepared.info, prepared.stack, now);
+    return upsertView(db, repoId, prepared.info.root, viewKind(db, prepared.info, repoId), prepared.info, prepared.base, now, true);
+  });
+}
+
+/**
+ * Store prepared content rows in ONE short transaction. The caller holds the write lock. With `view` ({ viewId, files }: the listing's files) each
+ * stored row is also given its file rows in that view, so the rows are never unused; without it (the older form) a row nobody uses is removed by gc.
+ */
+export function storePreparedContent(db, jobs, { now = Date.now(), view = null } = {}) {
+  if (!jobs.length) return 0;
+  let done = _retokDone.get(db);
+  if (!done) { done = new Set(); _retokDone.set(db, done); }
+  const ids = transaction(db, () => {
+    const out = jobs.map((j) => writeContent(db, { ...j, retry: false, now }));
+    if (view) {
+      const up = db.prepare(`INSERT INTO view_file(view_id, path, content_id, mtime_ms, size) VALUES (?,?,?,?,?)
+        ON CONFLICT(view_id, path) DO UPDATE SET content_id=excluded.content_id, mtime_ms=excluded.mtime_ms, size=excluded.size`);
+      const idOf = new Map(jobs.map((j, i) => [j.oid, out[i]]));
+      for (const f of view.files) { const cid = idOf.get(f.oid); if (cid !== undefined) up.run(view.viewId, f.path, cid, f.mtimeMs, f.size); }
+    }
+    return out;
+  });
+  for (const id of ids) done.add(id); // written by the current tokenizer: no rebuild when the view pass reuses them
+  return ids.length;
+}
+
 async function reindexViewLocked(db, root, opts) {
   const t0 = Date.now();
   const now = opts.now ?? Date.now();
-  const info = repoInfo(root);
+  const pre = opts.prepared && normPath(opts.prepared.info.root) === normPath(root) ? opts.prepared : null;
+  const info = pre ? pre.info : repoInfo(root);
   if (!info) {
     // The folder's own .git entry is gone (ENOENT): its view is retired like a vanished one, so it cannot hold the tokenizer mark back.
     // Any other lstat or read error, or a .git file that cannot be parsed, is no proof the repo is gone: the view stays.
@@ -242,10 +331,9 @@ async function reindexViewLocked(db, root, opts) {
     }
     return { ok: false, reason: 'not-a-repo' };
   }
-  const stack = (() => { try { return detectStack(info.mainPath); } catch { return []; } })();
+  const stack = pre ? pre.stack : (() => { try { return detectStack(info.mainPath); } catch { return []; } })();
   const { repoId, key } = transaction(db, () => upsertRepo(db, info, stack, now));
-  const userDirs = opts.userDirs || userExcludeDirs([key, basename(info.mainPath)], opts.excludes || '');
-  const listing = listViewFiles(info.root, { userDirs });
+  const listing = pre && pre.key === key ? pre.listing : listViewFiles(info.root, { userDirs: opts.userDirs || userExcludeDirs([key, basename(info.mainPath)], opts.excludes || '') });
   touchLock(db);
   if (listing.excluded) {
     transaction(db, () => {
@@ -264,10 +352,10 @@ async function reindexViewLocked(db, root, opts) {
     return { ok: false, reason: `excluded:${listing.excluded}`, repoKey: key };
   }
   const kind = viewKind(db, info, repoId);
-  const base = info.mainBranch ? mergeBase(info.root, info.mainBranch) : '';
+  const base = pre ? pre.base : (info.mainBranch ? mergeBase(info.root, info.mainBranch) : '');
   const viewId = transaction(db, () => {
     db.prepare('UPDATE repo SET excluded=0, exclude_reason=NULL WHERE repo_id=?').run(repoId);
-    return upsertView(db, repoId, info.root, kind, info, base, now);
+    return upsertView(db, repoId, info.root, kind, info, base, now, opts.building === true);
   });
 
   const stored = new Map();
@@ -303,6 +391,7 @@ async function reindexViewLocked(db, root, opts) {
   }
   transaction(db, () => {
     setMeta(db, 'last_index_at', String(now));
+    if (opts.building === true) db.prepare("UPDATE view SET state = 'live' WHERE view_id = ? AND state = 'building'").run(viewId);
     if (retok) markViewTokenized(db, viewId); // a file the pass could not re-tokenize was dropped from the view (applyWork), so nothing stale is left
     clearRetokFailure(db, viewId);
   });
@@ -341,8 +430,9 @@ async function applyWork(db, root, viewId, work, stats, opts, now, { retokPass =
   // the view it joins may already be marked current: so any reused row not known to be rebuilt is rebuilt here, on every write path. A view that is
   // itself stale is skipped (its own whole-view pass rebuilds everything it uses).
   const rebuildReused = retokPass || (!settleTokenizerMark(db) && !viewTokenizerStale(db, viewId));
-  for (let i = 0; i < work.length; i += BATCH) {
-    const slice = work.slice(i, i + BATCH);
+  const step = opts.batch > 0 ? opts.batch : BATCH;
+  for (let i = 0; i < work.length; i += step) {
+    const slice = work.slice(i, i + step);
     const prepared = [];
     const rebuilt = []; // ids rewritten in this batch: they join `done` only once the batch commits
     const drops = []; // retok files that could not be re-tokenized: dropped from the view, so no old-tokenizer rows stay trusted
@@ -405,7 +495,9 @@ async function applyWork(db, root, viewId, work, stats, opts, now, { retokPass =
     });
     for (const id of rebuilt) done.add(id); // the transaction committed; a rolled-back batch never reaches here
     touchLock(db);
-    if (typeof opts.onProgress === 'function') { try { opts.onProgress({ done: Math.min(i + BATCH, work.length), total: work.length }); } catch { /* ignore */ } }
+    if (typeof opts.onProgress === 'function') { try { opts.onProgress({ done: Math.min(i + step, work.length), total: work.length }); } catch { /* ignore */ } }
+    // A caller that holds the lock in slices (a new worktree's job) lets go of it here, between two batches, and may stop the pass (PassStopped).
+    if (typeof opts.yieldLock === 'function') await opts.yieldLock();
   }
 }
 
@@ -425,7 +517,9 @@ async function reindexPathsLocked(db, root, paths, opts) {
   const now = opts.now ?? Date.now();
   const info = repoInfo(root);
   if (!info) return { ok: false, reason: 'not-a-repo' };
-  const viewRow = db.prepare('SELECT v.view_id, v.repo_id, v.kind, r.key FROM view v JOIN repo r ON r.repo_id = v.repo_id WHERE v.path = ?').get(normPath(info.root));
+  const viewRow = db.prepare(`SELECT v.view_id, v.repo_id, v.kind, r.key FROM view v JOIN repo r ON r.repo_id = v.repo_id WHERE v.path = ? AND v.state = 'live'`).get(normPath(info.root));
+  // A view still being built is not this pass's to write: the job that is building it finishes it (a full pass here would flip it live, half filled, under one long hold).
+  if (!viewRow && db.prepare("SELECT 1 FROM view WHERE path = ? AND state = 'building'").get(normPath(info.root))) return { ok: false, reason: 'view-building' };
   if (!viewRow) return reindexView(db, root, opts);
   const viewId = Number(viewRow.view_id);
   const rels = [...new Set([].concat(paths || []).map((p) => String(p).replace(/\\/g, '/').replace(/^\.\//, '')).filter(Boolean))];
@@ -532,6 +626,8 @@ async function reindexRootsLocked(db, searchRoots, opts) {
 /** Delete content rows no view references (symbols, xrefs and FTS rows with them). Returns the number removed. */
 export function gcOrphanContent(db) {
   return withWriteLock(db, () => transaction(db, () => {
+    // a 'building' view is one a pass began and never finished (the process died): after a day it goes, with its file rows
+    db.prepare("DELETE FROM view WHERE state = 'building' AND COALESCE(synced_at, 0) < ?").run(Date.now() - 86400000);
     const orphans = db.prepare('SELECT content_id FROM content WHERE content_id NOT IN (SELECT content_id FROM view_file)').all();
     const del = db.prepare('DELETE FROM content WHERE content_id = ?');
     for (const o of orphans) { clearContentRows(db, o.content_id); del.run(o.content_id); }

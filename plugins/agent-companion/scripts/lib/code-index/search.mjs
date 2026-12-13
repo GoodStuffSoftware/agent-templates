@@ -19,6 +19,7 @@ import { join } from 'node:path';
 import { openCodeDb } from './db.mjs';
 import { ftsMatchQuery, queryTokens, tokenBag, splitIdentifier } from './tokens.mjs';
 import { normPath } from './repos.mjs';
+import { checkoutRootOf, viewNeed, mainViewOf, MAIN_COPY_NOTE } from './new-views.mjs';
 import { stackMatches } from './stack.mjs';
 import { anchorsForPath } from './anchors.mjs';
 import { symbolsState } from './symbols-state.mjs';
@@ -83,13 +84,32 @@ function viewContaining(views, cwd) {
 }
 
 /**
+ * The view that answers for cwd: the view of the folder's own checkout, else (the checkout is a new worktree with no view yet) the main
+ * checkout's copy. { view, borrowed } where borrowed is true for the fallback: an answer from it is the main checkout's, not this folder's,
+ * and says so. A folder inside an indexed view but in another checkout (a worktree below the main checkout) is borrowed too; a folder
+ * with no view and no indexed repository is simply outside every view.
+ */
+export function currentView(db, views, cwd) {
+  let view = viewContaining(views, cwd);
+  const own = cwd ? checkoutRootOf(cwd) : null;
+  if (!own || (view && normPath(own) === normPath(view.path))) return { view, borrowed: false };
+  const need = viewNeed(db, own);
+  if (need.state === 'has-view') return { view, borrowed: false };
+  if (need.state === 'needs-view') {
+    const main = mainViewOf(db, need.repo.repo_id);
+    if (main) return { view: main, borrowed: true };
+  }
+  return { view, borrowed: !!view };
+}
+
+/**
  * scope: 'here' (default) | 'repo:<key>' | 'stack:<label>' | 'all'. opts.cwd locates the current view.
  * `all`, `repo:` and `stack:` take each repo's main view plus the current view. `here` outside every
  * indexed view widens to `all` and says so in `note`.
  */
 export function resolveScope(db, scope = 'here', opts = {}) {
   const views = allViews(db);
-  const current = viewContaining(views, opts.cwd);
+  const { view: current, borrowed } = currentView(db, views, opts.cwd);
   const mains = (list) => list.filter((v) => v.kind === 'main');
   let chosen;
   let note = null;
@@ -116,7 +136,7 @@ export function resolveScope(db, scope = 'here', opts = {}) {
     chosen = [];
     note = `unknown scope ${s}`;
   }
-  return { views: chosen, current, note };
+  return { views: chosen, current, note, borrowed: borrowed && !!current && chosen.includes(current) };
 }
 
 function snapshotOf(views) {
@@ -138,6 +158,10 @@ function freshness(view, opts) {
 function indexHeader(scope, opts) {
   const views = scope.views;
   if (!views.length) return 'index: none';
+  if (scope.borrowed) {
+    if (views.length === 1) return `index: ${views[0].repo_key}@${views[0].branch || 'detached'} ${MAIN_COPY_NOTE}`;
+    return `index: ${new Set(views.map((v) => v.repo_key)).size} repos, ${views.length} views; this folder is answered ${MAIN_COPY_NOTE}`;
+  }
   if (views.length === 1) {
     const v = views[0];
     return `index: ${v.repo_key}@${v.branch || 'detached'} ${freshness(v, opts)}`;
@@ -515,7 +539,8 @@ export function search(db, query, opts = {}) {
   };
   res.note = sc.note;
   res.header = indexHeader(sc, opts);
-  res.index = { views: sc.views.map((v) => ({ repo: v.repo_key, branch: v.branch, path: v.path, freshness: freshness(v, opts) })) };
+  res.index = { views: sc.views.map((v) => ({ repo: v.repo_key, branch: v.branch, path: v.path, freshness: sc.borrowed && v === sc.current ? 'main-checkout-copy' : freshness(v, opts) })) };
+  if (sc.borrowed) { res.fromMainCopy = true; res.mainCopyOf = sc.current.path; }
   res.multiRepo = new Set(sc.views.map((v) => v.repo_key)).size > 1;
 
   let all = [];
@@ -677,10 +702,11 @@ export function formatSearch(result, opts = {}) {
  */
 export function outline(db, file, opts = {}) {
   const views = allViews(db);
-  const view = viewContaining(views, opts.cwd);
+  const { view, borrowed } = currentView(db, views, opts.cwd);
   if (!view) return { ok: false, error: 'not inside an indexed view' };
   let rel = slash(file).replace(/^\.\//, '');
-  const root = slash(view.path).replace(/\/+$/, '');
+  // A borrowed answer is looked up by the path inside the folder's own checkout (the main copy holds the same relative paths).
+  const root = slash((borrowed && checkoutRootOf(opts.cwd)) || view.path).replace(/\/+$/, '');
   if (rel.toLowerCase().startsWith(root.toLowerCase() + '/')) rel = rel.slice(root.length + 1);
   const vf = db.prepare('SELECT content_id FROM view_file WHERE view_id = ? AND path = ?').get(view.view_id, rel);
   if (!vf) return { ok: false, error: `${rel} is not indexed in ${view.repo_key}@${view.branch || 'detached'}` };
@@ -697,7 +723,7 @@ export function outline(db, file, opts = {}) {
   const picked = want
     ? symbols.filter((s) => s.name === want || s.qual === want || s.qual.endsWith('.' + want))
     : symbols;
-  const out = { ok: true, repo: view.repo_key, branch: view.branch || null, view: view.path, path: rel, symbols: picked, header: `index: ${view.repo_key}@${view.branch || 'detached'} ${freshness(view, opts)}` };
+  const out = { ok: true, repo: view.repo_key, branch: view.branch || null, view: view.path, path: rel, symbols: picked, header: `index: ${view.repo_key}@${view.branch || 'detached'} ${borrowed ? MAIN_COPY_NOTE : freshness(view, opts)}`, ...(borrowed ? { fromMainCopy: true, mainCopyOf: view.path } : {}) };
   // No symbols for a file the parser should cover: say whether symbols are off or still filling, so an empty outline is not read as "nothing in it".
   if (!rows.length) {
     try {

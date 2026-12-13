@@ -100,7 +100,7 @@ async function sizeFiles(cwd, files, wantMap) {
       db = root ? await hook.openIndexRo() : null;
       if (db) {
         const r = await hook.loadRepos();
-        const v = db.prepare('SELECT view_id FROM view WHERE path = ?').get(r.normPath(root));
+        const v = db.prepare('SELECT view_id FROM view WHERE path = ? AND state = \'live\'').get(r.normPath(root));
         viewId = v ? v.view_id : null;
       }
     }
