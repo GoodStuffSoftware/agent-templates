@@ -979,6 +979,26 @@ function pauseOf(ctx, d) {
 }
 function readPause(ctx, file) { return pauseOf(ctx, readJson(file)); }
 
+// hold-<session>.json {by, at, until}: written by "hold --until"; a job of that session reads it once when it queues and writes its own
+// ticket-<id>.paused with the same end time (the pause path above). "resume" removes it. Older versions never look at it.
+const HOLD_SESSION_RE = /^[A-Za-z0-9_-]{1,80}$/;
+const holdFileOf = (dir, session) => join(dir, `hold-${session}.json`);
+// The live hold in `file`, or null. A file that parses and is past its time is removed here (the next command that meets it).
+function readHoldPeek(ctx, file) {
+  const d = readJson(file);
+  if (!d || typeof d !== 'object') return null;
+  const until = Math.min(num(d.until), num(d.at) + MAX_PAUSE_MS);
+  return until > ctx.now() ? { by: typeof d.by === 'string' ? d.by : '', at: num(d.at), until } : null;
+}
+function liveHold(ctx, file) {
+  const d = readJson(file);
+  if (!d || typeof d !== 'object') return null;
+  const until = Math.min(num(d.until), num(d.at) + MAX_PAUSE_MS);
+  if (until > ctx.now()) return { by: typeof d.by === 'string' ? d.by : '', at: num(d.at), until };
+  tryUnlink(file);
+  return null;
+}
+
 // ---- queue controls (ctl 1)
 // New tickets and leases carry ctl: 1 (a lease also tid, the id of the ticket it came from). A ticket without ctl belongs to a
 // runner from an older version: it obeys a pause and nothing else. The queue app writes one small file per action next to the
@@ -2388,6 +2408,9 @@ export function formatStatus(st) {
     lines.push(`  ${l.kind.padEnd(8)} pid ${String(l.pid).padEnd(7)} workers ${l.workers} (plain ${l.units}, heavy ${l.heavy}; cost ${l.charge})`
       + `  age ${dur(l.ageMs)}  heartbeat ${dur(l.heartbeatAgeMs)} ago  ${l.repo ? `${l.repo} ` : ''}${l.worktree}${l.label ? `  [${l.label}]` : ''}`);
   }
+  for (const h of st.holds ?? []) {
+    lines.push(`Hold: session ${h.session.slice(0, 8)} holds the jobs it queues until ${new Date(h.until).toISOString().slice(11, 16)} UTC (resume lifts it)`);
+  }
   lines.push('');
   lines.push(`Queue (${st.queue.length}):`);
   if (!st.queue.length) lines.push('  empty');
@@ -2655,8 +2678,12 @@ export function evaluateFit(ctx, state, req, id, external, load = null) {
   // The request waits behind head `e`: no pass counts. An aged head holding the queue is filed under 'queue' (not under the box),
   // so the display can say "behind <n>)".
   const holdBehind = (e, shared, headAged, laneBlocked) => {
-    const agedNote = !headAged ? '' : laneBlocked ? ` (aged; waits on ${laneBlocked})` : ' (waited past the aging limit, nothing goes ahead)';
+    // A head the operator moved says so: it is not there for having waited long.
+    const agedNote = e.front ? (laneBlocked ? ` (moved to the front by you; waits on ${laneBlocked})` : ' (moved to the front by you; it goes first)')
+      : !headAged ? (num(e.sortAt) > 0 ? ' (moved there by you)' : '')
+        : laneBlocked ? ` (aged; waits on ${laneBlocked})` : ' (waited past the aging limit, nothing goes ahead)';
     reasons.push({
+      order: true, // only the order keeps this request out when it is the one reason left (see shown below)
       resource: headAged ? 'queue' : shared[0], ...(headAged ? { kind: 'aged-head', behindId: e.id } : {}),
       text: `queued behind pid ${e.pid} (${shared.join(', ')})${agedNote}`,
     });
@@ -2830,8 +2857,12 @@ export function evaluateFit(ctx, state, req, id, external, load = null) {
   const rank = { blocked: 0, 'safe-extra': 0.5, 'lane-room': 0.6, room: 1, extra: 2, shadow: 3 };
   const top = passes.reduce((a, p) => (!a || rank[p.kind] > rank[a.kind] ? p : a), null);
   const shadows = passes.filter((p) => p.shadowAt > 0).map((p) => p.shadowAt);
+  // What to tell the operator: the limits this request fails by itself (cpu, box, memory, a named slot, a hold), with their numbers.
+  // "Behind <job>" only when nothing but the order keeps it out. Display only: admission above reads `reasons`, never `shown`.
+  // Cores are named only from the load the caller already holds (null: nothing is said about them).
+  const shown = reasons.some((r) => !r.order) ? reasons.filter((r) => !r.order) : reasons;
   return {
-    ok: reasons.length === 0, reasons, needsSample, policy, passed, passes, blockedBy: blockedBy.slice(0, 3), agedHead,
+    ok: reasons.length === 0, reasons, shown, needsSample, policy, passed, passes, blockedBy: blockedBy.slice(0, 3), agedHead,
     backfillKind: top ? top.kind : null, shadowAt: shadows.length ? Math.min(...shadows) : 0,
   };
 }
@@ -2944,6 +2975,13 @@ export async function acquireResources(opts = {}) {
     return failOpen('ticket-create', err, err.retriedMs ?? 0);
   }
   const unregister = register(ctx, dropTicket);
+  // A session's "hold --until" also covers the jobs it queues later: one read of one file, here, when the job queues (no read per poll).
+  if (ctx.session && HOLD_SESSION_RE.test(ctx.session)) {
+    try {
+      const h = liveHold(ctx, holdFileOf(ctx.dir, ctx.session));
+      if (h) putTicketSide(ctx, id, 'paused', { by: ctx.session, at: ctx.now(), until: h.until });
+    } catch { /* best effort: the job queues unpaused */ }
+  }
   let lastAnnounce = -Infinity; let lastPos = -1; let announced = false;
   let exclusiveLogged = false;
   // cloud_test_hint_min: one line per wait, once the queue has held this job that long (0 = off).
@@ -2976,7 +3014,7 @@ export async function acquireResources(opts = {}) {
       const cachedLoad = req.box > 0 ? recentLoad(ctx) : null; // a request that cannot pass on the last sample skips the sample and the lock
       let sampleSeen = cachedLoad;
       const fit = cachedLoad ? evaluateFit(ctx, state, req, id, cachedLoad.external, cachedLoad) : evaluateFit(ctx, state, req, id, null);
-      let reasons = fit.reasons; let policy = fit.policy; let blk = fit.blockedBy;
+      let reasons = fit.reasons; let policy = fit.policy; let blk = fit.blockedBy; let shownNow = fit.shown;
       if (!reasons.length) {
         const load = req.box > 0 ? measureLoad(ctx) : null;
         sampleSeen = load;
@@ -2988,7 +3026,7 @@ export async function acquireResources(opts = {}) {
           const mineNow = s.tickets.find((q) => q.id === id);
           if (mineNow?.cancel) return { cancelled: mineNow.cancel };
           const f = evaluateFit(ctx, s, req, id, external, load);
-          if (!f.ok) return { reasons: f.reasons, policy: f.policy, blockedBy: f.blockedBy };
+          if (!f.ok) return { reasons: f.reasons, shown: f.shown, policy: f.policy, blockedBy: f.blockedBy };
           const lease = grant(req.box, s, {
             backfilled: (f.passed ?? []).length > 0, backfillKind: f.backfillKind, shadowAt: f.shadowAt, agedHead: f.agedHead,
             ...(lastBlockedBy.length ? {} : { blockedBy: f.passed ?? [] }), // never blocked: the heads it went ahead of
@@ -3015,7 +3053,7 @@ export async function acquireResources(opts = {}) {
           return got.lease;
         }
         if (got.cancelled) throw cancelError(got.cancelled);
-        reasons = got.reasons; policy = got.policy; blk = got.blockedBy;
+        reasons = got.reasons; shownNow = got.shown; policy = got.policy; blk = got.blockedBy;
       }
       if (reasons.length) lastBlockedBy = blk ?? [];
       // Cpu-hold record: the first job in line, held by cores alone for over a minute: one row a minute from the sample this poll
@@ -3064,7 +3102,7 @@ export async function acquireResources(opts = {}) {
         if (over.cancelled) throw cancelError(over.cancelled);
         if (over.lease) {
           unregister();
-          ctx.log(`resource-queue: waited ${Math.round(waited / 1000)} s (${reasons.map((r) => r.text).join('; ')}); `
+          ctx.log(`resource-queue: waited ${Math.round(waited / 1000)} s (${shownNow.map((r) => r.text).join('; ')}); `
             + `OVER-CAPACITY grant: running over budget${over.overCap.length ? ` and over the capacity of ${over.overCap.join(', ')}` : ''} `
             + `(CI_LOCAL_QUEUE_MAX_WAIT_MS=${ctx.queueMaxWaitMs}).`);
           return over.lease;
@@ -3084,7 +3122,7 @@ export async function acquireResources(opts = {}) {
             return l && Number.isFinite(l.busy) ? { busy: l.busy, ageMs: Math.max(0, ctx.now() - (lastLoads.get(ctx)?.at ?? ctx.now())) } : null;
           },
         });
-        ctx.log(`resource-queue: waiting, position ${pos + 1} of ${state.tickets.length || 1} (needs ${wantsText(req)}): ${exclusiveWait}${reasons.map((r) => r.text).join('; ')}`);
+        ctx.log(`resource-queue: waiting, position ${pos + 1} of ${state.tickets.length || 1} (needs ${wantsText(req)}): ${exclusiveWait}${shownNow.map((r) => r.text).join('; ')}`);
       }
       if (hintMs > 0 && !hinted && waited >= hintMs) {
         hinted = true; // decided once: no registry means no git call, now or on a later poll
@@ -3253,10 +3291,10 @@ export function resourceStatus(opts = {}) {
         project: q.project || q.repo || '', repo: q.repo || '', worktree: q.worktree || '', session: q.session || '',
         wants: { ...(req.box ? { [BOX]: q.kind === 'run' ? q.boxUnits : q.desired } : {}), ...req.named },
         ramMb: req.ramMb, createdAt: num(q.createdAt) || null, heartbeatAt: hb || null,
-        waitedMs: Math.max(0, now - num(q.createdAt)), blockedBy: [...new Set(fit.reasons.map((r) => r.resource))],
-        blockedReason: fit.reasons.map((r) => r.text).join('; '),
-        ...(fit.reasons.some((r) => r.resource === 'cpu') ? { cpuFree: fit.reasons.find((r) => r.resource === 'cpu').cpuFree } : {}),
-        ...(fit.reasons.some((r) => r.behindId) ? { behind: state.tickets.findIndex((x) => x.id === fit.reasons.find((r) => r.behindId).behindId) + 1 || null } : {}),
+        waitedMs: Math.max(0, now - num(q.createdAt)), blockedBy: [...new Set(fit.shown.map((r) => r.resource))],
+        blockedReason: fit.shown.map((r) => r.text).join('; '),
+        ...(fit.shown.some((r) => r.resource === 'cpu') ? { cpuFree: fit.shown.find((r) => r.resource === 'cpu').cpuFree } : {}),
+        ...(fit.shown.some((r) => r.behindId) ? { behind: state.tickets.findIndex((x) => x.id === fit.shown.find((r) => r.behindId).behindId) + 1 || null } : {}),
         group: q.group || '', paused: Boolean(q.paused), pausedBy: q.pausedBy || '', pausedUntil: q.pausedUntil ?? null,
         ctl: q.ctl ? CTL_VERSION : 0, sortAt: q.sortAt > 0 ? q.sortAt : null, front: Boolean(q.front),
         passedOver: fit.policy,
@@ -3282,6 +3320,16 @@ export function resourceStatus(opts = {}) {
       try { present = statSync(l.dir).isDirectory(); } catch { /* absent */ }
       return { resource: l.resource, dir: l.dir, present };
     });
+    // Active holds ("hold --until"): one line each. An expired file is removed by a status that sweeps.
+    const holds = [];
+    try {
+      for (const name of readdirSync(ctx.dir)) {
+        const hm = /^hold-([A-Za-z0-9_-]{1,80})\.json$/.exec(name);
+        if (!hm) continue;
+        const h = opts.sweep === false ? (() => { const d = readHoldPeek(ctx, join(ctx.dir, name)); return d; })() : liveHold(ctx, join(ctx.dir, name));
+        if (h) holds.push({ session: hm[1], at: h.at, until: h.until, remainingMs: Math.max(0, h.until - now) });
+      }
+    } catch { /* no ledger folder */ }
     let strays = null;
     if (opts.strays === true) {
       const heldNames = new Set([...Object.keys(held), ...(t.held > 0 ? [BOX] : [])]);
@@ -3299,13 +3347,13 @@ export function resourceStatus(opts = {}) {
         outsideCores: busyCores === null ? null : Math.round(Math.max(0, busyCores - our.ours) * 10) / 10,
         liveCapacity: liveOn(ctx),
       },
-      resources, queue, alerts, reservations, recentClears: recentClears(ctx.dir, { now }), legacyLocks, strays,
+      resources, queue, alerts, reservations, holds, recentClears: recentClears(ctx.dir, { now }), legacyLocks, strays,
       foreign: foreignSummary(state), stop: state.stop ? { at: state.stop.at, until: state.stop.until } : null,
     };
   } catch (err) {
     return {
       ...base, ok: false, error: String(err && err.message || err), dir: null, machine: null,
-      resources: [], queue: [], alerts: [], reservations: [], recentClears: [], legacyLocks: [], strays: null,
+      resources: [], queue: [], alerts: [], reservations: [], holds: [], recentClears: [], legacyLocks: [], strays: null,
       foreign: { count: 0, dirs: [] }, stop: null,
     };
   }
@@ -3510,7 +3558,11 @@ export function holdMine(opts = {}) {
   const now = ctx.now();
   const until = Math.min(Number.isFinite(Number(opts.until)) && Number(opts.until) > now ? Number(opts.until) : now + MAX_PAUSE_MS, now + MAX_PAUSE_MS);
   const ids = []; const skipped = [];
+  // Only an end time the caller gave covers later jobs; without one a hold is what it always was.
+  const untilGiven = Number.isFinite(Number(opts.until)) && Number(opts.until) > now;
+  let covers = false;
   try {
+    if (untilGiven && HOLD_SESSION_RE.test(ctx.session)) { writeAtomic(ctx, holdFileOf(ctx.dir, ctx.session), { by: ctx.session, at: now, until }); covers = true; }
     for (const t of readState(ctx, { reclaim: false }).tickets) {
       if (t.session !== ctx.session) continue;
       if (t.paused && t.pausedBy === OPERATOR) { skipped.push(t.id); continue; } // paused by the operator: a session's hold leaves it as it is
@@ -3520,7 +3572,7 @@ export function holdMine(opts = {}) {
   } catch (err) {
     return { ok: false, error: `the ledger is not writable (${err.code || err.message})` };
   }
-  return { ok: true, ids, until, skipped };
+  return { ok: true, ids, until, skipped, covers };
 }
 
 /** Undo holdMine for the caller's session. */
@@ -3528,7 +3580,9 @@ export function resumeMine(opts = {}) {
   const ctx = makeCtx({ ...opts, log: () => {}, registerExit: false });
   if (!ctx.session) return { ok: false, error: 'no session id (CLAUDE_CODE_SESSION_ID is not set)' };
   const ids = []; const skipped = [];
+  let lifted = false;
   try {
+    if (HOLD_SESSION_RE.test(ctx.session)) { const hf = holdFileOf(ctx.dir, ctx.session); lifted = existsSync(hf); tryUnlink(hf); }
     for (const t of readState(ctx, { reclaim: false }).tickets) {
       if (t.session !== ctx.session || !t.paused) continue;
       if (t.pausedBy === OPERATOR) { skipped.push(t.id); continue; } // the operator paused it: only the queue app resumes it
@@ -3536,7 +3590,7 @@ export function resumeMine(opts = {}) {
       ids.push(t.id);
     }
   } catch { /* nothing to resume */ }
-  return { ok: true, ids, skipped };
+  return { ok: true, ids, skipped, lifted };
 }
 
 // ---------------------------------------------------------------- queue controls (written by the queue app)

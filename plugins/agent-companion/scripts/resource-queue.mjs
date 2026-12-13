@@ -67,8 +67,8 @@ const USAGE = [
   '       resource-queue.mjs run --resource <name> --bind-pid <pid>          (hold for a running daemon, no command)',
   '       resource-queue.mjs reserve <resource> --for <group> --until <30m|2h|14:30|ISO> [--reason <text>]    (at most 4 h)',
   '       resource-queue.mjs unreserve <resource> [--for <group>]',
-  '       resource-queue.mjs hold [--until <time>]    pause my own queued entries (keep their place)',
-  '       resource-queue.mjs resume',
+  '       resource-queue.mjs hold [--until <time>]    pause my own queued entries (keep their place); with --until also the jobs this session queues until then (not jobs without a session id)',
+  '       resource-queue.mjs resume                   lift my holds (not pauses set in the queue app), and the --until cover for later jobs',
   '       resource-queue.mjs status [--json] [--resource <name>] [--sample] [--strays]',
   '       resource-queue.mjs jobs [<lease-id>] [--json] [--no-sample] [--all]    what each live lease is running: its processes with cpu and memory (read only)',
   '       resource-queue.mjs grants [--hours N] [--json]    summary of the grants log: median and p90 wait, share of wait time per limiting resource',
@@ -833,8 +833,8 @@ export async function cli(argv, io = {}) {
       const r = cmd === 'hold' ? holdMine({ env, until: at, ...(io.ledger ?? {}) }) : resumeMine({ env, ...(io.ledger ?? {}) });
       if (!r.ok) throw new Error(r.error);
       out(cmd === 'hold'
-        ? `held ${r.ids.length} of your queued entr${r.ids.length === 1 ? 'y' : 'ies'} until ${new Date(r.until).toISOString()}; they keep their place and are passed over. Undo with: resume${operatorNote(r.skipped, 'held')}`
-        : `resumed ${r.ids.length} of your queued entr${r.ids.length === 1 ? 'y' : 'ies'}${operatorNote(r.skipped, 'resumed')}`);
+        ? `held ${r.ids.length} of your queued entr${r.ids.length === 1 ? 'y' : 'ies'}${r.covers ? ' and every job this session queues' : ''} until ${new Date(r.until).toISOString()}; they keep their place and are passed over${r.covers ? ' (jobs started without a session id are not covered)' : ''}. Undo with: resume${operatorNote(r.skipped, 'held')}`
+        : `resumed ${r.ids.length} of your queued entr${r.ids.length === 1 ? 'y' : 'ies'}${r.lifted ? '; jobs this session queues later are no longer held' : ''}${operatorNote(r.skipped, 'resumed')}`);
       return 0;
     }
     if (cmd === 'status') {
