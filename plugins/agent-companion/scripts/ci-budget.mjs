@@ -1277,7 +1277,8 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
       e.passedFile = join(ctx.dir, `ticket-${m[1]}.passed`); { const pr = readPassed(e.passedFile); e.passed = pr.count; e.lastShadowAt = pr.shadowAt; }
       e.paused = Boolean(pause); e.pausedBy = pause ? pause.by : ''; e.pausedUntil = pause ? pause.until : null;
       // Queue controls: only a ticket that carries ctl (a runner that reads them) takes an order; any ticket obeys a pause.
-      e.ctl = num(d.ctl) >= CTL_VERSION ? CTL_VERSION : 0;
+      // A full run cannot be controlled in this release (its wrapper does not read the files): no ctl, whatever the ticket says.
+      e.ctl = d.kind === 'run' && num(d.ctl) >= CTL_VERSION ? CTL_VERSION : 0;
       e.orderRaw = e.ctl && listed.has(`ticket-${m[1]}.order`) ? readJson(join(ctx.dir, `ticket-${m[1]}.order`)) : null;
       e.cancel = e.ctl && listed.has(`ticket-${m[1]}.cancel`) ? cancelOf(readJson(join(ctx.dir, `ticket-${m[1]}.cancel`))) : null;
       const ord = orderOf(e.orderRaw);
@@ -2174,7 +2175,7 @@ function acquireFull(ctx, opts) {
   const id = newId();
   const ticketFile = join(ctx.dir, `ticket-${id}.json`);
   const ticket = {
-    id, pid: ctx.pid, createdAt: begin, heartbeatAt: begin, repo: ctx.repo, worktree: ctx.worktree, kind: 'full', desired, ctl: CTL_VERSION,
+    id, pid: ctx.pid, createdAt: begin, heartbeatAt: begin, repo: ctx.repo, worktree: ctx.worktree, kind: 'full', desired,
     ...(ctx.project ? { project: ctx.project } : {}), ...(ctx.session ? { session: ctx.session } : {}),
   };
   writeFileSync(ticketFile, JSON.stringify(ticket), { flag: 'wx' });
@@ -2191,7 +2192,9 @@ function acquireFull(ctx, opts) {
       }
       // The box queue: full runs and resource-queue runs that need box units. A
       // ticket for a named resource only does not order (or block) a full run.
-      let boxQueue = state.tickets.filter(usesBox);
+      // A ticket ahead of us that is paused (by the operator or a session) is passed over, as a resource run passes it over.
+      const inLine = (t) => t.id === id || !t.paused;
+      let boxQueue = state.tickets.filter(usesBox).filter(inLine);
       let pos = boxQueue.findIndex((t) => t.id === id);
       if (pos >= 0) ctlCache = ctlCacheOf(boxQueue[pos]);
       if (pos < 0) { // our ticket was reclaimed during a freeze: put it back, keeping its place (and its pause and order)
@@ -2199,7 +2202,7 @@ function acquireFull(ctx, opts) {
         try { writeFileSync(ticketFile, JSON.stringify({ ...ticket, heartbeatAt: ctx.now() }), { flag: 'wx' }); } catch { /* raced */ }
         if (restored) {
           state = readState(ctx, { reclaim: false });
-          boxQueue = state.tickets.filter(usesBox);
+          boxQueue = state.tickets.filter(usesBox).filter(inLine);
           pos = boxQueue.findIndex((t) => t.id === id);
         }
         if (pos < 0) pos = placeAmong(boxQueue, { ...ticket, ...(orderOf(ctlCache?.order) ?? {}) });
@@ -2219,7 +2222,7 @@ function acquireFull(ctx, opts) {
           const got = withAdmit(ctx, () => {
             const s = readState(ctx, { reclaim: true });
             if (s.stop) return null; // stopped by the operator
-            const sq = s.tickets.filter(usesBox);
+            const sq = s.tickets.filter(usesBox).filter(inLine);
             if (!sq.length || sq[0].id !== id) return null;
             const tt = totals(ctx, s);
             if (tt.fullCount >= ctx.maxFull) return null;
@@ -3672,6 +3675,7 @@ export function setTicketPause(ledger, id, opts = {}) {
     const ctx = ctlCtx(ledger);
     const c = ctlTicket(ctx, id);
     if (c.error) return { ok: false, error: c.error, code: c.code };
+    if (c.ticket.kind === 'full') return { ok: false, error: `ticket ${id} is a full run, which cannot be paused in this version`, code: 'no-ctl' };
     const now = ctx.now();
     const want = Number(opts.until);
     const until = Math.min(Number.isFinite(want) && want > now ? want : now + MAX_PAUSE_MS, now + MAX_PAUSE_MS);
@@ -3703,7 +3707,7 @@ export function setTicketOrder(ledger, id, opts = {}) {
     const ctx = ctlCtx(ledger);
     const c = ctlTicket(ctx, id);
     if (c.error) return { ok: false, error: c.error, code: c.code };
-    if (num(c.ticket.ctl) < CTL_VERSION) return { ok: false, error: `ticket ${id} belongs to a runner from an older version and cannot be moved`, code: 'no-ctl' };
+    if (num(c.ticket.ctl) < CTL_VERSION || c.ticket.kind !== 'run') return { ok: false, error: `ticket ${id} belongs to a runner from an older version (or is a full run) and cannot be moved`, code: 'no-ctl' };
     const cur = orderOf(readJson(join(ctx.dir, `ticket-${id}.order`))) ?? { sortAt: 0, front: false };
     let sortAt = cur.sortAt; let front = cur.front;
     if (opts.sortAt !== undefined) {

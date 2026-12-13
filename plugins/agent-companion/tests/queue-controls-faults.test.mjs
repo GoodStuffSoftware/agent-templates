@@ -321,3 +321,31 @@ test('cancel setter: a lock held by a live process makes it answer busy within t
     a.promise.catch(() => {});
   } finally { w.done(); }
 });
+
+// ---------------------------------------------------------------- 5: full runs are not controllable
+
+test('full run: no ctl in status, and pause, order and cancel answer no-ctl and write nothing', () => {
+  const w = world();
+  try {
+    const id = oldTicket(w, 777, { kind: 'full', boxUnits: 1, resources: {}, ctl: 1, desired: 4 });
+    const q = w.status({ sweep: false }).queue.find((x) => x.id === id);
+    assert.ok(q, 'the full run is listed');
+    assert.equal(q.ctl, 0, 'status shows no controls for it');
+    for (const r of [setTicketPause(w.opts(), id), setTicketOrder(w.opts(), id, { front: true }), setTicketCancel(w.opts(), id)]) {
+      assert.equal(r.ok, false);
+      assert.equal(r.code, 'no-ctl');
+    }
+    assert.deepEqual(w.files(/^ticket-[0-9a-f]+\.(paused|order|cancel)$/), []);
+  } finally { w.done(); }
+});
+
+test('full run: a paused ticket ahead of it is passed over, as a resource run passes it over', () => {
+  const w = world();
+  try {
+    const ahead = oldTicket(w, 778, { boxUnits: 1, resources: {}, createdAt: w.t - 1000 });
+    writeFileSync(join(w.dir, `ticket-${ahead}.paused`), JSON.stringify({ by: 'operator', at: w.t, until: w.t + 3600_000 }));
+    const l = acquire(w.opts({ kind: 'full', desired: 2, timeoutMs: 1000, sleep: () => { w.t += 100; } }));
+    assert.ok(l.units >= 1, 'it got its grant instead of waiting for the paused job');
+    l.release();
+  } finally { w.done(); }
+});
