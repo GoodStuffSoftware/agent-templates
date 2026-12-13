@@ -47,7 +47,7 @@ export function renderTable(ledger) {
   const ci = ledger.features.find((f) => f.id === 'code_index')?.outcome_reader?.use;
   if (ci) {
     const pc = (x) => (x == null ? '-' : `${(x * 100).toFixed(0)}%`);
-    out.push('', `code_index use: ${ci.searches.n} searches, ${pc(ci.searches.share_answered)} answered, ${pc(ci.repeat.rate)} followed by a repeat search (${ci.repeat.events} of ${ci.repeat.opportunities}), ${ci.searches.chars_returned} characters returned; ${ci.rewrites.rewritten} grep rewrites (${ci.rewrites.answered} answered, ${ci.rewrites.fell_back} fell back); saving: ${ci.saving}`);
+    out.push('', `code_index use: ${ci.searches.searched ?? ci.searches.n} searches, ${pc(ci.searches.share_answered)} answered, ${pc(ci.repeat.rate)} followed by a repeat search (${ci.repeat.events} of ${ci.repeat.opportunities}), ${ci.searches.chars_returned} characters returned; ${ci.rewrites.rewritten} grep rewrites (${ci.rewrites.answered} answered, ${ci.rewrites.fell_back} fell back${ci.rewrites.unjoined ? `, ${ci.rewrites.unjoined} could not be joined` : ''}); saving: ${ci.saving}`);
   }
   const hs = ledger.features.filter((f) => f.holdout);
   if (hs.length) {
