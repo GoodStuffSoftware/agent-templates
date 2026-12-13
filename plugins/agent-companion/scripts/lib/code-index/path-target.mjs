@@ -43,6 +43,11 @@ function sameFolder(a, b) {
   try { return normPath(realpathSync.native(a)) === normPath(realpathSync.native(b)); } catch { return false; }
 }
 
+/** A `.` or `..` segment after any leading `./`: the part the prefix filter cannot read when it is not at the start. */
+const hasDotSegment = (t) => /(^|\/)\.\.?(\/|$)/.test(t.replace(/\\/g, '/').replace(/^(\.\/)+/, ''));
+/** `./x` and a plain `x` are read from the checkout's top, so a dot segment in them is resolved from there, not from the working folder. */
+const fromTop = (t) => { const u = t.replace(/\\/g, '/'); return !/^(~|\.\.|[A-Za-z]:|\/)/.test(u) && !/^\.$/.test(u) && hasDotSegment(u); };
+
 const isUp = (rel) => rel === '..' || rel.startsWith('../') || isAbsolute(rel);
 
 /**
@@ -51,10 +56,11 @@ const isUp = (rel) => rel === '..' || rel.startsWith('../') || isAbsolute(rel);
  * written: a plain name or prefix, `./x` (read from the checkout's top, as always) and an absolute path below the top, which already match.
  */
 function insidePath(text, abs, own) {
-  if (!writtenAsPath(text)) return null;
   const t = text.replace(/\\/g, '/');
-  if (/^\.\/./.test(t)) return null;
-  if (/^([A-Za-z]:)?\//.test(t)) {
+  const dots = hasDotSegment(t);
+  if (!dots && !writtenAsPath(text)) return null;
+  if (!dots && /^\.\/./.test(t)) return null;
+  if (!dots && /^([A-Za-z]:)?\//.test(t)) {
     const root = own.replace(/\\/g, '/').replace(/\/+$/, '');
     if (t.toLowerCase().startsWith(root.toLowerCase() + '/')) return null;
   }
@@ -77,8 +83,8 @@ function insidePath(text, abs, own) {
 export function resolvePathTarget(raw, cwd, what = '--path') {
   const text = String(raw ?? '').trim();
   if (!text) return SAME;
-  const abs = absoluteOf(text, cwd);
   const own = checkoutRootOf(cwd);
+  const abs = absoluteOf(text, own && fromTop(text) ? own : cwd);
   const there = checkoutRootOf(abs); // walks up from abs, so it also answers for a path that is not there (yet)
   if (own && there && sameFolder(own, there)) { // inside the current checkout, a missing path included: a prefix
     const p = insidePath(text, abs, own);

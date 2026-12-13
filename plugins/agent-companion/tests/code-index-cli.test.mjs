@@ -843,3 +843,44 @@ T('an empty search under a --path with no indexed file says so; with files under
   // no --path: plain no matches
   assert.match(cli(['search', 'nameThatIsNowhere', '--kind', 'def'], { cwd: main }).stdout, /^no matches\./m);
 });
+
+T('search --path with a . or .. segment in the middle or at the end reads it inside this checkout', () => {
+  const { main } = pathCo();
+  const deep = join(main, 'src', 'deep');
+  const m = slashed(main);
+  for (const p of [`${m}/src/../src/deep`, `${m}/src/./deep`, `${m}/src/deep/..`, `${m}/src/deep/.`, './src/../src/deep', './src/./deep', 'src/../src/deep', 'src/./deep', 'src/deep/..']) {
+    const out = sr('mainCoreFn', p, main);
+    assert.ok(hasDef(out), `${p}\n${out}`);
+    assert.ok(!/no indexed file|^error:/m.test(out) && !NOTE.test(out), `${p}\n${out}`);
+  }
+  assert.ok(topDef(sr('mainTopFn', `${m}/src/..`, main)), 'an absolute path ending in ..');
+  assert.ok(topDef(sr('mainTopFn', 'src/..', main)), 'a plain path ending in .. is the top');
+  assert.ok(topDef(sr('mainTopFn', './src/..', deep)), './x/.. is read from the top, also in a subfolder');
+  assert.ok(hasDef(sr('mainCoreFn', './src/../src', deep)));
+  assert.ok(hasDef(sr('mainCoreFn', 'src/../src/deep', deep)), 'a plain path is read from the top, also in a subfolder');
+  assert.ok(hasDef(sr('mainCoreFn', `${m}/src/./deep`, deep)));
+});
+
+T('search --path that leaves the checkout through .. is not a filter for the whole checkout', () => {
+  const { main, base } = pathCo();
+  for (const p of ['src/../../zzzgone', './src/../../zzzgone']) {
+    const out = sr('mainTopFn', p, main);
+    assert.ok(!topDef(out), `${p}\n${out}`);
+  }
+  const sib = sr('sibOnlyFn', 'src/../../prepo-sib', main);
+  assert.match(sib.split('\n')[0], NOTE, sib);
+  assert.match(sib, /sibonly\.js:1-1/, sib);
+  assert.ok(!topDef(sr('mainTopFn', `${slashed(main)}/../zzzgone`, main)));
+  assert.ok(base);
+});
+
+T('outline reads a . or .. segment in a file path inside this checkout', () => {
+  const { main } = pathCo();
+  const deep = join(main, 'src', 'deep');
+  const o = (f, cwd = main) => cli(['outline', f], { cwd }).stdout;
+  for (const f of [`${slashed(main)}/src/../src/deep/core.js`, `${slashed(main)}/src/./deep/core.js`, './src/../src/deep/core.js', 'src/./deep/core.js', 'src/../src/deep/core.js']) {
+    assert.match(o(f), /function mainCoreFn 1-1/, f);
+  }
+  assert.match(o('./src/../src/deep/core.js', deep), /function mainCoreFn 1-1/, 'read from the top, also in a subfolder');
+  assert.match(o('src/../top.js', deep), /function mainTopFn 1-1/);
+});
