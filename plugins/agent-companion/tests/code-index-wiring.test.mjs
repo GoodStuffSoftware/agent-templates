@@ -142,7 +142,7 @@ T('end to end: the ledger joins the hook row and the CLI row of a rewritten grep
   assert.equal(f.cmd, hooks[1].cmd); assert.match(f.reason, /operand missing/);
   const w = codeIndexUse({ rows: fresh.map((r) => ({ ...r, _t: Date.parse(r.ts) })) }).rewrites;
   assert.deepEqual([w.rewritten, w.answered, w.fell_back, w.unjoined, w.workers], [2, 1, 1, 0, 2]);
-  assert.deepEqual(w.fallback_reasons, { [f.reason]: 1 });
+  assert.deepEqual(w.fallback_reasons, { 'not handled': 1 }); // the ledger groups every 'not handled: <detail>' under one code
   assert.ok(w.chars_returned > 0);
 });
 
