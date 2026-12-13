@@ -803,7 +803,8 @@ test('after Cancel the row says Cancelling with no buttons; the answer stays in 
   t.state.view = gone;
   await t.poll();
   assert.equal(run.children.length, 2);
-  assert.equal(run.children[0].querySelector('.end-msg').textContent, 'The job is being cancelled.', 'where the job was, readable');
+  assert.equal(run.children[0].querySelector('.end-msg').textContent, 'job r1 was cancelled. Everything it started has ended.', 'where the job was, readable, with its name');
+  assert.equal(run.children[0].querySelector('.end-msg').dataset.plain, '1', 'no "Done:" in front');
   assert.equal(run.children[0].querySelector('.end-msg').hidden, false);
   assert.equal(run.children[1].dataset.key, 'r2');
   t.timers.filter((f) => f.name === 'clearRunResult').at(-1)();
@@ -830,4 +831,91 @@ test('view only has no running buttons', async () => {
   const row = t.doc.getElementById('running').children[0];
   assert.equal(row.querySelectorAll('.ctl-btns button').length, 0);
   assert.equal(row.querySelector('.ctl-note').textContent, 'View only.');
+});
+
+// ---------------------------------------------------------------- queue page polish
+test('a cancelled running job that left something alone says so in its result line, with its name', async () => {
+  const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'Cancelling. Everything it started is being ended now.' } });
+  await t.settle();
+  const run = t.doc.getElementById('running');
+  const row = run.children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
+  await t.click(Array.from(row.querySelectorAll('.ctl-ask button')).find((b) => b.textContent === 'Cancel the job'));
+  assert.equal(row.querySelector('.ctl-msg').textContent, 'Cancelling. Everything it started is being ended now.', 'while it runs out the line is the answer');
+  t.state.view = runReading(4000, runCtl({ cancelling: true, label: 'Cancelling', can: { cancel: false, slow: false, normal: false }, notes: ['Gradle keeps running; other jobs may use it.', 'Still running: node.'] }));
+  await t.poll();
+  const gone = runReading(6000);
+  gone.running = gone.running.slice(1);
+  t.state.view = gone;
+  await t.poll();
+  assert.equal(run.children[0].querySelector('.end-msg').textContent, 'job r1 was cancelled. Gradle keeps running; other jobs may use it.');
+});
+
+test('a cancelled waiting job names itself in the line', async () => {
+  const t = boot(cancelReading(2000), { cancel: { ok: true, message: 'Cancelling. Its command will not run, and the session that started it is told it was cancelled.' } });
+  await t.settle();
+  const row = t.wait.children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel"]'));
+  await t.click(btnOf(row, 'Cancel the job'));
+  assert.equal(row.querySelector('.ctl-msg').textContent, 'job w1 was cancelled. Its command will not run, and the session that started it is told it was cancelled.');
+});
+
+test('a job with only named slots shows the names and no "no slots"; "no slots" stays where there is neither', async () => {
+  const r = reading(2000);
+  r.running = [job('r1', { resources: { gpu: 1 } }), job('r2', { resources: { box: 2, gpu: 1 } }), job('r3', { resources: {} })];
+  const t = boot(r);
+  await t.settle();
+  const run = t.doc.getElementById('running');
+  const at = (i) => ({ count: run.children[i].querySelector('.slotcount').textContent, tag: run.children[i].querySelector('summary .tag').textContent });
+  assert.deepEqual(at(0), { count: '', tag: 'gpu' });
+  assert.deepEqual(at(1), { count: '2 slots', tag: 'gpu' });
+  assert.equal(at(2).count, 'no slots');
+});
+
+test('the handle stays on the top line and a tag that holds a sentence wraps (rules present)', () => {
+  const css = readFileSync(join(dirname(file), 'app.css'), 'utf8');
+  assert.match(css, /\.row-actions \{[^}]*align-items: flex-start[^}]*align-self: start/, 'the handle is not centred down the row');
+  assert.match(css, /\.proc-head \.pprot[^{]*\{[^}]*white-space: normal[^}]*overflow-wrap: anywhere/, 'the protected note wraps');
+  assert.match(css, /\.end-msg\[data-plain="1"\]::before \{ content: none/);
+  assert.match(css, /\.end-why\[hidden\]/);
+});
+
+const endCtls = (li) => Array.from(li.querySelectorAll('.end-ctl'));
+const endShown = (li) => endCtls(li).filter((c) => !c.hidden && !c.querySelector('.end-btns').hidden);
+
+test('End off: no End button anywhere, and the reason once at the top of the outside list', async () => {
+  const g = group('app:waiter', [proc(1), proc(2)]);
+  const t = boot(reading(2000, { }), {}, outsideView([g, group('app:other', [proc(3)])]));
+  t.state.view = { ...reading(2000), controls: { enabled: true, why: '', endEnabled: false, endWhy: 'Ending programs is off here.', endOnly: null } };
+  await t.settle();
+  await t.poll();
+  await t.pollOut();
+  const list = t.doc.getElementById('groups');
+  for (const li of Array.from(list.children)) assert.equal(endShown(li).length, 0);
+  assert.equal(t.doc.getElementById('end-why').textContent, 'Ending programs is off here.');
+  assert.equal(t.doc.getElementById('end-why').hidden, false);
+});
+
+test('End on: the reason line stays empty and hidden', async () => {
+  const t = boot(reading(2000), {}, outsideView([group('app:waiter', [proc(1)])]));
+  await t.settle();
+  assert.equal(t.doc.getElementById('end-why').hidden, true);
+  assert.ok(endShown(t.doc.getElementById('groups').children[0]).length > 0);
+});
+
+test('endOnly: End only on processes of that file name; the group End only where every process has it', async () => {
+  const mixed = group('app:mixed', [proc(1, { name: 'trial.exe' }), proc(2, { name: 'other.exe' })]);
+  const pure = group('app:pure', [proc(3, { name: 'Trial.exe' }), proc(4, { name: 'trial.exe' })]);
+  const t = boot(reading(2000), {}, outsideView([mixed, pure]));
+  t.state.view = { ...reading(2000), controls: { enabled: true, why: '', endEnabled: true, endWhy: '', endOnly: 'trial.exe' } };
+  await t.settle();
+  await t.poll();
+  await t.pollOut();
+  const list = t.doc.getElementById('groups');
+  const li = (key) => Array.from(list.children).find((x) => x.dataset.key === key);
+  const per = (l) => Array.from(l.querySelectorAll('.p-end')).map((c) => [c._pid, !c.hidden]);
+  assert.deepEqual(per(li('app:mixed')), [[1, true], [2, false]]);
+  assert.equal(li('app:mixed').querySelector('.g-end').hidden, true, 'one process has no End: the group has none');
+  assert.deepEqual(per(li('app:pure')), [[3, true], [4, true]]);
+  assert.equal(li('app:pure').querySelector('.g-end').hidden, false);
 });

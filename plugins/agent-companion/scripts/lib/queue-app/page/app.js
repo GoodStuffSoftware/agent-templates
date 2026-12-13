@@ -54,7 +54,7 @@ if (typeof document !== 'undefined') (() => {
     running: $('running'), runningEmpty: $('running-empty'), runningCount: $('running-count'),
     waiting: $('waiting'), waitingEmpty: $('waiting-empty'), waitingCount: $('waiting-count'),
     stripText: $('strip-text'), stripBtn: $('strip-btn'), stopCtl: $('stop-ctl'), stopFor: $('stop-for'), stopBtn: $('stop-btn'),
-    ctlLine: $('ctl-line'), runningHead: $('running-h'), waitingHead: $('waiting-h'), outside: $('outside'), outsideLine: $('outside-line'), outsideError: $('outside-error'), groups: $('groups'), outsideCount: $('outside-count'),
+    ctlLine: $('ctl-line'), runningHead: $('running-h'), waitingHead: $('waiting-h'), outside: $('outside'), outsideLine: $('outside-line'), outsideError: $('outside-error'), endWhy: $('end-why'), groups: $('groups'), outsideCount: $('outside-count'),
   };
 
   const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
@@ -297,9 +297,11 @@ if (typeof document !== 'undefined') (() => {
     return colorOf.get(id);
   }
 
+  // The box count; where there is none, "no slots" only when no named slot is held or wanted either (the name is shown instead).
   function slotsText(job) {
     const box = num(job.resources && job.resources.box);
-    return box === null ? 'no slots' : plural(box, 'slot', 'slots');
+    if (box !== null) return plural(box, 'slot', 'slots');
+    return namedOf(job).length ? '' : 'no slots';
   }
   function namedOf(job) {
     return Object.keys(job.resources || {}).filter((k) => k !== 'box');
@@ -403,10 +405,10 @@ if (typeof document !== 'undefined') (() => {
       setText(sum.querySelector('.label'), label);
       setTitle(sum.querySelector('.label'), label);
       setText(sum.querySelector('.project'), job.project && job.project !== label ? job.project : '');
-      setText(sum.querySelector('.slotcount'), slotsText(job));
       const extra = namedOf(job);
       const tag = sum.querySelector('.tag');
       const note = job.state !== 'running' && job.state !== 'waiting' ? job.state : '';
+      setText(sum.querySelector('.slotcount'), slotsText(job) || (note ? extra.join(', ') : ''));
       const tagText = note || extra.join(', ');
       setText(tag, tagText);
       setHidden(tag, !tagText);
@@ -503,8 +505,8 @@ if (typeof document !== 'undefined') (() => {
     const why = on ? [...new Set(acts.filter(([, a]) => !a.ok).map(([, a]) => a.why))] : [app.controls.why || 'View only.'];
     setText(li.querySelector('.ctl-note'), why.join(' '));
     const msg = app.msgs.get(job.id);
-    // A pause says itself through the mark and the reason; its "done" message would be a fourth saying.
-    const live = msg && Date.now() - msg.at < MSG_MS && !(msg.ok && (msg.act === 'pause' || msg.act === 'cancel')) ? msg : null;
+    // A pause says itself through the mark and the reason; its "done" message would be a fourth saying. A cancel's line names the job.
+    const live = msg && Date.now() - msg.at < MSG_MS && !(msg.ok && msg.act === 'pause') ? msg : null;
     const ctlMsg = li.querySelector('.ctl-msg');
     setText(ctlMsg, live ? live.text : '');
     ctlMsg.dataset.ok = live && live.ok ? '1' : '0';
@@ -663,10 +665,13 @@ if (typeof document !== 'undefined') (() => {
       if (out.ok === true && name === 'cancel-run') {
         const at = app.lastGood && Array.isArray(app.lastGood.running) ? app.lastGood.running.findIndex((j) => j.id === job.id) : -1;
         clearTimeout(app.runTimer);
-        app.runResult = { id: job.id, text: out.message || 'Done.', ok: true, at: Math.max(0, at), goneAt: null };
+        app.runResult = { id: job.id, label: job.label || job.id, spared: [], plain: false, text: out.message || 'Done.', ok: true, at: Math.max(0, at), goneAt: null };
       }
     }
-    app.msgs.set(job.id, { ok: out.ok === true, text: out.message || (out.ok ? 'Done.' : 'It could not be done.'), at: Date.now(), act: name });
+    let said = out.message || (out.ok ? 'Done.' : 'It could not be done.');
+    // A waiting job that was cancelled is gone as the answer comes: its name leads the line.
+    if (out.ok === true && name === 'cancel' && /^Cancelling\./.test(said)) said = `${job.label || job.id} was cancelled.${said.slice('Cancelling.'.length)}`;
+    app.msgs.set(job.id, { ok: out.ok === true, text: said, at: Date.now(), act: name });
     const view = out.view && typeof out.view === 'object' && out.view.ok !== false ? out.view : app.lastGood;
     if (view) { app.deferred = null; renderQueue(view, true); }
   }
@@ -928,8 +933,15 @@ if (typeof document !== 'undefined') (() => {
     // The answer to a Cancel stays readable: in the job's row, and in a row of its own, where the job was, for 20 s after it has gone.
     const runItems = running.slice();
     const rr = app.runResult;
+    if (rr && ids.has(rr.id)) { // what the cancel is leaving alone is read from the last reading that still has the job
+      const mine = running.find((j) => j.id === rr.id);
+      const notes = mine && mine.control && Array.isArray(mine.control.notes) ? mine.control.notes : [];
+      rr.spared = notes.filter((t) => typeof t === 'string' && t && !/^Still running:/.test(t));
+    }
     if (rr && !ids.has(rr.id)) {
       if (rr.goneAt === null) {
+        rr.text = `${rr.label} was cancelled. ${rr.spared.length ? rr.spared.join(' ') : 'Everything it started has ended.'}`;
+        rr.plain = true;
         rr.goneAt = Date.now();
         clearTimeout(app.runTimer);
         app.runTimer = setTimeout(clearRunResult, END_GONE_MS);
@@ -978,6 +990,10 @@ if (typeof document !== 'undefined') (() => {
   const END_GONE_MS = 20000;
   const RESULT_KEY = '__end-result__';
   const canEnd = (p) => Boolean(p) && !p.protected && num(p.pid) !== null && num(p.startedAt) !== null;
+  // End has its own switch (view.controls.endEnabled; absent means on). endOnly, when set, is the one program file name End is limited to.
+  const endOn = () => Boolean(app.controls.enabled) && app.controls.endEnabled !== false;
+  const endOnlyName = () => (typeof app.controls.endOnly === 'string' && app.controls.endOnly ? app.controls.endOnly.toLowerCase() : null);
+  const mayEnd = (p) => canEnd(p) && (endOnlyName() === null || String(p.name || '').toLowerCase() === endOnlyName());
   function sortedProcs(g) { return (Array.isArray(g.procs) ? g.procs : []).slice().sort((a, b) => (num(b.cores) || 0) - (num(a.cores) || 0)); }
   function useText(list) {
     const mem = list.reduce((a, p) => a + (num(p.memMb) || 0), 0);
@@ -988,7 +1004,7 @@ if (typeof document !== 'undefined') (() => {
 
   // The question for the whole group: what it ends, what it leaves alone (protected ones by name, and the part of the list that was cut).
   function groupQuestion(g, shown) {
-    const ends = shown.filter(canEnd);
+    const ends = shown.filter(mayEnd);
     const name = g.name || g.key;
     const total = Math.max(num(g.count) || 0, shown.length);
     const parts = [ends.length === total
@@ -1029,14 +1045,14 @@ if (typeof document !== 'undefined') (() => {
   }
 
   function openEnd(li, pid) {
-    if (app.endBusy || app.gone || !app.controls.enabled || !li._g) return;
+    if (app.endBusy || app.gone || !endOn() || !li._g) return;
     const g = li._g;
     const shown = li._shown || [];
     let ends; let text; let yes;
     if (pid === null) ({ ends, text, yes } = groupQuestion(g, shown));
     else {
       const p = shown.find((x) => x.pid === pid);
-      if (!canEnd(p)) return;
+      if (!mayEnd(p)) return;
       ends = [p];
       text = `End ${p.name || 'unnamed'} (process ${p.pid})? It uses ${useText(ends)} now. ${endWords(g)}`;
       yes = `End ${p.name || 'unnamed'}`;
@@ -1144,17 +1160,19 @@ if (typeof document !== 'undefined') (() => {
     if (!g) return;
     const key = g.key || g.name;
     const shown = li._shown || [];
-    const on = app.controls.enabled;
+    const on = endOn();
     // A runtime many programs share: no End for the whole group, a sentence in its place; each process keeps its own End.
     const shared = g.shared === true;
-    paintEnd(li.querySelector('.g-end'), li, key, null, on && !g.protected && !shared && shown.some(canEnd), `End ${g.name || g.key}`);
+    // With endOnly the group has End only where every one of its processes has it (and the list shows all of them).
+    const every = endOnlyName() === null || (shown.length > 0 && shown.every(mayEnd) && Math.max(num(g.count) || 0, shown.length) === shown.length);
+    paintEnd(li.querySelector('.g-end'), li, key, null, on && !g.protected && !shared && every && shown.some(mayEnd), `End ${g.name || g.key}`);
     const note = li.querySelector('.g-shared');
-    const showNote = shared && on && !g.protected && shown.some(canEnd);
+    const showNote = shared && on && !g.protected && shown.some(mayEnd);
     setText(note, showNote ? `These are separate programs that all run on ${g.name || g.key}. End them one by one.` : '');
     setHidden(note, !showNote);
     for (const c of li.querySelectorAll('.p-end')) {
       const p = shown.find((x) => x.pid === c._pid);
-      paintEnd(c, li, key, c._pid, Boolean(on && canEnd(p)), `End ${p && p.name ? p.name : 'process'} (process ${c._pid})`);
+      paintEnd(c, li, key, c._pid, Boolean(on && mayEnd(p)), `End ${p && p.name ? p.name : 'process'} (process ${c._pid})`);
     }
   }
 
@@ -1282,6 +1300,7 @@ if (typeof document !== 'undefined') (() => {
     const rr = app.runResult;
     setText(msg, rr ? rr.text : '');
     msg.dataset.ok = rr && rr.ok ? '1' : '0';
+    msg.dataset.plain = rr && rr.plain ? '1' : '0'; // no "Done:" in front: the line says what became of the job
     setHidden(msg, !rr);
   }
   function clearRunResult() {
@@ -1367,6 +1386,10 @@ if (typeof document !== 'undefined') (() => {
     const openNote = holdOrder && openGroup() !== null;
     if (openNote) parts.push(ORDER_HELD);
     setText(ui.outsideLine, parts.join(' '));
+    // End is off: no End button anywhere, and the reason once, at the top of this list.
+    const whyOff = app.controls.endEnabled === false && typeof app.controls.endWhy === 'string' ? app.controls.endWhy : '';
+    setText(ui.endWhy, whyOff);
+    setHidden(ui.endWhy, !whyOff);
     const maxCores = Math.max(0.01, ...groups.map((g) => num(g.cores) || 0));
     const items = small.length ? big.concat([{ key: REST_KEY, rest: small }]) : big.slice();
     // The result for a program that has gone gets a row of its own, where the program was, for 20 s.
@@ -1381,7 +1404,7 @@ if (typeof document !== 'undefined') (() => {
     // A question about a group or process that is gone, or controls that went off, is no question any more.
     if (app.endAsk) {
       const ag = groups.find((g) => (g.key || g.name) === app.endAsk.key);
-      if (!ag || !app.controls.enabled || (app.endAsk.pid !== null && !sortedProcs(ag).slice(0, MAX_PROCS).some((p) => p.pid === app.endAsk.pid && canEnd(p)))) app.endAsk = null;
+      if (!ag || !endOn() || (app.endAsk.pid !== null && !sortedProcs(ag).slice(0, MAX_PROCS).some((p) => p.pid === app.endAsk.pid && mayEnd(p)))) app.endAsk = null;
     }
     const upGroup = updateGroup(maxCores, false, holdOrder);
     // The open row stays where it is on screen when rows above it come or go.
