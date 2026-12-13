@@ -1098,3 +1098,8 @@ test('Slow down and Normal speed: the line goes once the row shows the new state
   await t.poll();
   assert.equal(row.querySelector('.ctl-msg').hidden, true);
 });
+
+test('one general rule hides every element with the hidden attribute, over any display set by the style sheet', () => {
+  const css = readFileSync(join(dirname(file), 'app.css'), 'utf8');
+  assert.match(css, /^\[hidden\] \{ display: none !important; \}/m, 'author display rules (flex, grid, block) would otherwise beat hidden');
+});
