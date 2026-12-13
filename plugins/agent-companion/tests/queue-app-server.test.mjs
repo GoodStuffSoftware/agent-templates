@@ -693,3 +693,81 @@ test('startWired passes the operator reap_never list to the outside reading and 
     assert.deepEqual(killed, []);
   } finally { await srv.close(); rmSync(ledger, { recursive: true, force: true }); }
 });
+
+// ---- finding: End fails closed when the never-end list cannot be read
+
+const NEVER_OFF = 'Ending programs is off, because your never-end list could not be read.';
+
+async function endStateWith(extra) {
+  const ledger = tmp('qa-neverbad-');
+  const env = { CI_BUDGET_DIR: ledger, CI_LOCAL_LOCK_DIR: join(ledger, 'legacy-none') };
+  const killed = [];
+  const srv = await startWired({ env, startHelper: () => null, settingsProblems: () => [], enderSeams: { kill: (t) => { killed.push(t.pid); return { ok: true }; } }, ...extra });
+  try {
+    const q = JSON.parse((await get(srv.port, srv.key, '/api/queue')).body);
+    const r = await postJson(srv, { action: 'end', items: [{ pid: 2147480000, start: 1 }] });
+    return { q, r: r.json, killed };
+  } finally { await srv.close(); rmSync(ledger, { recursive: true, force: true }); }
+}
+
+test('a never-end list that cannot be read switches End off with a plain sentence; the other controls stay on', async () => {
+  const bad = [
+    { reap: { policy: 'on', never: 42 } },
+    { reap: { policy: 'on', never: { a: 1 } } },
+    { reap: { policy: 'on', never: ['zz-ok', 7] } },
+    { reap: { policy: 'on', never: '/(unclosed/' } },
+    { reap: { policy: 'on', get never() { throw new Error('unreadable'); } } },
+    { settingsProblems: () => [{ key: null, kind: 'malformed', message: 'x' }] },
+    { settingsProblems: () => [{ key: null, kind: 'unreadable', message: 'x' }] },
+    { settingsProblems: () => [{ key: 'reap_never', kind: 'wrong-type', message: 'x' }] },
+    { settingsProblems: () => { throw new Error('cannot tell'); } },
+  ];
+  for (const extra of bad) {
+    const { q, r, killed } = await endStateWith(extra);
+    assert.equal(q.controls.enabled, true, JSON.stringify(Object.keys(extra)));
+    assert.equal(q.controls.endEnabled, false);
+    assert.equal(q.controls.endWhy, NEVER_OFF);
+    assert.equal(r.code, 'end-off');
+    assert.equal(r.message, NEVER_OFF);
+    assert.deepEqual(killed, []);
+  }
+});
+
+test('a missing never-end list or a problem with another option leaves End on', async () => {
+  const good = [
+    { reap: { policy: 'on' } }, { reap: { policy: 'on', never: '' } }, { reap: { policy: 'on', never: 'zz-a, /zz-b/i' } },
+    { reap: { policy: 'on', never: ['zz-a', '/zz-b/'] } },
+    { settingsProblems: () => [{ key: 'other_option', kind: 'wrong-type', message: 'x' }] },
+  ];
+  for (const extra of good) {
+    const { q, r } = await endStateWith(extra);
+    assert.equal(q.controls.endEnabled, true, JSON.stringify(extra));
+    assert.notEqual(r.code, 'end-off');
+  }
+});
+
+// ---- finding: QUEUE_APP_END_ONLY in an agent session needs the program file inside the queue folder
+
+test('startWired from an agent session with QUEUE_APP_END_ONLY: only that program file inside the queue folder is ended', async () => {
+  const ledger = tmp('qa-endonlydir-');
+  const elsewhere = tmp('qa-elsewhere-');
+  const inFile = join(ledger, 'zz-waiter.exe'); const outFile = join(elsewhere, 'zz-waiter.exe');
+  writeFileSync(inFile, ''); writeFileSync(outFile, '');
+  const T = 1_700_000_000_000;
+  const rows = () => [
+    { pid: 920001, ppid: 1, name: 'zz-waiter.exe', exe: inFile, cmd: `"${inFile}" --serve`, creationTime: T, memMb: 10, cpuMs: 0 },
+    { pid: 920002, ppid: 1, name: 'zz-waiter.exe', exe: outFile, cmd: `"${outFile}" --serve`, creationTime: T, memMb: 10, cpuMs: 0 },
+  ];
+  const killed = [];
+  const env = { CLAUDECODE: '1', CI_BUDGET_DIR: ledger, CI_LOCAL_LOCK_DIR: join(ledger, 'legacy-none'), QUEUE_APP_END_ONLY: 'zz-waiter.exe' };
+  const srv = await startWired({
+    env, startHelper: () => null, reap: { policy: 'on', never: '' },
+    outsideSeams: { snapshot: async () => rows(), primeMs: 5, exitHook: false, minSpanMs: 0 },
+    enderSeams: { kill: (t) => { killed.push(t.pid); return { ok: true }; } },
+  });
+  try {
+    const r = await postJson(srv, { action: 'end', items: [{ pid: 920001, start: T }, { pid: 920002, start: T }] });
+    assert.deepEqual(killed, [920001]);
+    assert.equal(r.json.ended, 1);
+  } finally { await srv.close(); rmSync(ledger, { recursive: true, force: true }); rmSync(elsewhere, { recursive: true, force: true }); }
+});

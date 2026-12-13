@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from 'node:http';
 import {
-  createActions, describeActions, decorateView, controlMode, placeBetween, sortKeyOf,
+  createActions, describeActions, decorateView, controlMode, canonDir, placeBetween, sortKeyOf,
 } from '../scripts/lib/queue-app/actions.mjs';
 import { startQueueServer, withoutQueueGroup, MAX_BODY_BYTES } from '../scripts/lib/queue-app/server.mjs';
 import { setLeaseCancel } from '../scripts/ci-budget.mjs';
@@ -642,11 +642,13 @@ test('controlMode: End is off from an agent session, also in a queue of its own;
   assert.equal(controlMode({ CLAUDECODE: '1' }, '/d', '/d').end.enabled, false);
   assert.equal(controlMode({ CLAUDE_CODE_SESSION_ID: 'x', CI_BUDGET_DIR: '/own' }, '/d', '/own').end.enabled, false);
   const only = controlMode({ CLAUDECODE: '1', CI_BUDGET_DIR: '/own', QUEUE_APP_END_ONLY: 'ZZ-Waiter.exe' }, '/d', '/own');
-  assert.deepEqual(only.end, { enabled: true, why: '', only: 'zz-waiter.exe' });
+  assert.deepEqual(only.end, { enabled: true, why: '', only: 'zz-waiter.exe', onlyDir: canonDir('/own') });
+  assert.equal(typeof only.end.onlyDir, 'string', 'the program file must lie inside the queue folder');
   for (const bad of ['C:\\x\\zz-waiter.exe', 'a/b.exe', '*.exe', '']) {
     assert.equal(controlMode({ CLAUDECODE: '1', CI_BUDGET_DIR: '/own', QUEUE_APP_END_ONLY: bad }, '/d', '/own').end.enabled, false, bad);
   }
   assert.equal(controlMode({ QUEUE_APP_END_ONLY: 'zz-waiter.exe' }, '/d', '/d').end.only, null, 'outside an agent session nothing changes');
+  assert.equal(controlMode({}, '/d', '/d').end.onlyDir ?? null, null);
 });
 
 test('End switched off: the action refuses with end-off before anything is read or logged', async () => {

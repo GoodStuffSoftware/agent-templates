@@ -280,9 +280,10 @@ export function controlMode(env, defaultDir, dir, { realpath = realpathSync.nati
   const a = canonDir(dir, realpath); const b = canonDir(defaultDir, realpath);
   const own = Boolean(env.CI_BUDGET_DIR) && a !== null && b !== null && !pathsRelated(a, b);
   // End reaches real programs whatever queue folder is used, so a queue of its own does not turn it on. The one exception, for
-  // trials: QUEUE_APP_END_ONLY=<program file name> turns it on for processes of exactly that file name and nothing else.
+  // trials: QUEUE_APP_END_ONLY=<program file name> turns it on for processes of exactly that file name whose program file lies inside the queue folder, and nothing else.
   const only = endOnlyName(env.QUEUE_APP_END_ONLY);
-  const end = only ? { enabled: true, why: '', only } : { enabled: false, why: END_OFF_SENTENCE, only: null };
+  // In an agent session the program file must also lie inside the queue folder (judged on real paths, see end.mjs vet).
+  const end = only && a !== null ? { enabled: true, why: '', only, onlyDir: a } : { enabled: false, why: END_OFF_SENTENCE, only: null };
   if (own) return { enabled: true, why: '', end };
   return { enabled: false, why: 'View only: this window was started from inside an agent session, so it cannot change the real queue. Start the app from a normal terminal to get the controls.', end: { enabled: false, why: END_OFF_SENTENCE, only: null } };
 }
