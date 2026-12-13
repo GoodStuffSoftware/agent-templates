@@ -1,0 +1,224 @@
+// Queue app, stage 1: turn the resource queue status object into the one shape the page draws.
+//
+// Pure: no file, clock or process access. The caller passes the status (resourceStatus(...) from
+// scripts/ci-budget.mjs), the busy-core reading it has, the core count and the time. A missing or odd
+// field never throws; the view then says what it could not read.
+//
+// QueueView = { v: 1, at, ok, error,
+//   box: { capacity, held, free }, cpu: { busy, cores, outside },
+//   named: [{ name, capacity, held, holders: [{ label, project }] }],
+//   running: [Job], waiting: [Job] }
+// Job = { id, label, project, session, worktree, resources, state, startedAt | queuedAt, position,
+//         paused, blockedBy: [plain sentences], idleMs, pid }
+
+const BOX = 'box';
+
+const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? x : null);
+const str = (x) => (typeof x === 'string' ? x : '');
+const arr = (x) => (Array.isArray(x) ? x : []);
+const obj = (x) => (x && typeof x === 'object' && !Array.isArray(x) ? x : {});
+const round1 = (x) => Math.round(x * 10) / 10;
+
+function plural(n, one, many) { return `${n} ${n === 1 ? one : many}`; }
+
+function mbText(mb) {
+  return mb >= 1024 ? `${round1(mb / 1024)} GB` : `${Math.round(mb)} MB`;
+}
+
+function minutesText(ms) {
+  const m = Math.max(1, Math.round(ms / 60000));
+  return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`;
+}
+
+// A name for a job in a sentence: its label, else its project, else a neutral phrase.
+function nameOf(x) {
+  const o = obj(x);
+  return str(o.label).trim() || str(o.project).trim() || 'another job';
+}
+
+function holdersText(holders) {
+  const names = [...new Set(arr(holders).map(nameOf))];
+  if (names.length === 0) return '';
+  if (names.length === 1) return names[0];
+  if (names.length === 2) return `${names[0]} and ${names[1]}`;
+  return `${names[0]}, ${names[1]} and ${names.length - 2} more`;
+}
+
+function resourcesOf(status) {
+  const byName = new Map();
+  for (const r of arr(status.resources)) {
+    const o = obj(r);
+    if (str(o.name)) byName.set(o.name, o);
+  }
+  return byName;
+}
+
+function holderOf(byName, name) {
+  return arr(obj(byName.get(name)).holders).filter((h) => obj(h).alive !== false);
+}
+
+// The ticket or lease that has this process number, so "behind pid 123" becomes a name.
+function labelOfPid(status, pid) {
+  if (!Number.isFinite(pid)) return '';
+  for (const q of arr(status.queue)) if (obj(q).pid === pid) return nameOf(q);
+  for (const r of arr(status.resources)) for (const h of arr(obj(r).holders)) if (obj(h).pid === pid) return nameOf(h);
+  return '';
+}
+
+// Plain sentences for why one waiting ticket waits. Reads blockedBy (resource names) and the text of
+// blockedReason, which is the only place the queue says whom a ticket waits behind.
+function reasonsFor(q, status, byName, at) {
+  const out = [];
+  const blocked = arr(q.blockedBy).filter((x) => typeof x === 'string');
+  const text = str(q.blockedReason);
+  const wants = obj(q.wants);
+  if (q.paused === true || blocked.includes('hold') || /paused by "hold"/.test(text)) {
+    const until = num(q.pausedUntil);
+    out.push(until !== null && at !== null && until > at
+      ? `Paused for another ${minutesText(until - at)}. It will not start until then or until someone resumes it.`
+      : 'Paused. It will not start until someone resumes it.');
+    return out;
+  }
+  const reserved = /(\S+) is reserved for group "([^"]*)"/.exec(text);
+  if (reserved) {
+    out.push(`Kept back: ${reserved[1]} is reserved for the "${reserved[2]}" group for now. It keeps its place in line.`);
+  }
+  const behind = /queued behind pid (\d+) \(([^)]*)\)/.exec(text);
+  let behindRes = null;
+  if (behind) {
+    const who = labelOfPid(status, Number(behind[1])) || 'an earlier job';
+    const shared = behind[2].split(',').map((s) => s.trim()).filter(Boolean);
+    behindRes = shared[0] ?? null;
+    out.push(blocked.includes('queue') || /waited past the aging limit/.test(text)
+      ? `Waiting behind ${who}, which has waited a long time and goes first.`
+      : `Waiting its turn behind ${who}, which needs the same ${shared.map((n) => (n === BOX ? 'box slots' : `${n} slot`)).join(' and ') || 'slots'}.`);
+  } else if (blocked.includes('queue')) {
+    out.push('Waiting behind an earlier job that has waited a long time and goes first.');
+  }
+  for (const r of blocked) {
+    if (r === 'hold' || r === 'queue') continue;
+    if (reserved && reserved[1] === r) continue;
+    if (behindRes !== null && r === behindRes) continue;
+    if (r === 'cpu') {
+      const free = num(q.cpuFree);
+      const need = /cpu ([\d.]+) wanted/.exec(text);
+      out.push(free !== null && need
+        ? `Waiting for free CPU: it needs about ${round1(Number(need[1]))} cores and ${free} are free.`
+        : 'Waiting for free CPU: the machine is busy.');
+    } else if (r === 'ram') {
+      const m = /RAM (\d+) MB needed.*?, (\d+) MB free/.exec(text);
+      out.push(m ? `Waiting for memory: it needs ${mbText(Number(m[1]))} and ${mbText(Number(m[2]))} is free.` : 'Waiting for free memory.');
+    } else if (r === BOX) {
+      const res = obj(byName.get(BOX));
+      const want = num(wants[BOX]);
+      const m = /(\d+) available of (\d+)/.exec(text);
+      const free = m ? Number(m[1]) : num(res.free);
+      const cap = m ? Number(m[2]) : num(res.capacity);
+      const asked = want !== null ? plural(want, 'slot', 'slots') : 'slots';
+      let s = `Waiting for ${asked} in the box`;
+      if (free !== null && cap !== null) s += `: ${free} free of ${cap}`;
+      s += '.';
+      if (free !== null && num(res.free) !== null && free < res.free) s += ' Work outside the queue is using part of the machine.';
+      out.push(s);
+    } else {
+      const res = obj(byName.get(r));
+      const held = holdersText(holderOf(byName, r));
+      const cap = num(res.capacity);
+      const lead = cap === 1 || cap === null ? `Waiting for the ${r} slot` : `Waiting for an ${r} slot (all ${cap} are in use)`;
+      out.push(held ? `${lead}, held by ${held}.` : `${lead}.`);
+    }
+  }
+  if (out.length === 0) {
+    out.push(num(q.position) === 1 ? 'Next in line; it should start in a moment.' : 'Waiting its turn in line.');
+  }
+  if (q.alive === false) out.push('Its process has gone; the queue will clear it soon.');
+  return out;
+}
+
+function runningJobs(status) {
+  const jobs = new Map();
+  for (const r of arr(status.resources)) {
+    const res = obj(r);
+    const name = str(res.name);
+    if (!name) continue;
+    for (const h0 of arr(res.holders)) {
+      const h = obj(h0);
+      const id = str(h.id) || `pid-${h.pid ?? '?'}`;
+      let job = jobs.get(id);
+      if (!job) {
+        const stuck = h.stuck != null || obj(h.progress).stuck === true;
+        job = {
+          id, label: str(h.label), project: str(h.project) || str(h.repo), session: str(h.session), worktree: str(h.worktree),
+          resources: {},
+          state: str(h.stale) ? 'stale' : h.alive === false ? 'stale' : stuck ? 'stuck' : 'running',
+          startedAt: num(h.startedAt), position: null, paused: false, blockedBy: [],
+          idleMs: num(h.idleMs) ?? num(h.heartbeatAgeMs), pid: num(h.pid),
+        };
+        jobs.set(id, job);
+      }
+      const units = num(h.units);
+      if (units !== null && units > 0) job.resources[name] = units;
+    }
+  }
+  const list = [...jobs.values()];
+  for (const j of list) {
+    // box first, then the named slots by name, so every row lists them the same way
+    const { [BOX]: box, ...rest } = j.resources;
+    j.resources = { ...(box !== undefined ? { [BOX]: box } : {}), ...Object.fromEntries(Object.entries(rest).sort(([a], [b]) => a.localeCompare(b))) };
+  }
+  return list.sort((a, b) => (a.startedAt ?? Infinity) - (b.startedAt ?? Infinity));
+}
+
+function waitingJobs(status, byName, at) {
+  return arr(status.queue).map((q0, i) => {
+    const q = obj(q0);
+    const wants = {};
+    for (const [k, v] of Object.entries(obj(q.wants))) if (num(v) !== null && v > 0) wants[k] = v;
+    const paused = q.paused === true;
+    const heartbeat = num(q.heartbeatAt);
+    return {
+      id: str(q.id) || `ticket-${i}`, label: str(q.label), project: str(q.project) || str(q.repo), session: str(q.session),
+      worktree: str(q.worktree), resources: wants, state: paused ? 'paused' : 'waiting',
+      queuedAt: num(q.createdAt), position: num(q.position) ?? i + 1, paused,
+      blockedBy: reasonsFor(q, status, byName, at),
+      idleMs: heartbeat !== null && at !== null ? Math.max(0, at - heartbeat) : null, pid: num(q.pid),
+    };
+  }).sort((a, b) => a.position - b.position);
+}
+
+export function buildQueueView({ status, busyCores, cores, now } = {}) {
+  const at = num(now);
+  const base = {
+    v: 1, at, ok: true, error: null,
+    box: { capacity: null, held: null, free: null },
+    cpu: { busy: null, cores: null, outside: null },
+    named: [], running: [], waiting: [],
+  };
+  const s = status && typeof status === 'object' && !Array.isArray(status) ? status : null;
+  const machine = obj(s?.machine);
+  const coreCount = num(cores) ?? num(machine.cores);
+  const busy = num(busyCores) ?? num(machine.busyCores);
+  const ours = num(machine.oursCores);
+  const outside = num(machine.outsideCores) ?? (busy !== null && ours !== null ? round1(Math.max(0, busy - ours)) : null);
+  base.cpu = { busy: busy === null ? null : round1(busy), cores: coreCount, outside };
+  if (!s) return { ...base, ok: false, error: 'No reading of the queue was available.' };
+  if (s.ok === false) {
+    const why = str(s.error).trim();
+    return { ...base, ok: false, error: why ? `The queue could not be read: ${why}` : 'The queue could not be read.' };
+  }
+  const byName = resourcesOf(s);
+  const box = obj(byName.get(BOX));
+  const capacity = num(box.capacity);
+  const held = num(box.held);
+  base.box = { capacity, held, free: num(box.free) ?? (capacity !== null && held !== null ? Math.max(0, capacity - held) : null) };
+  base.named = [...byName.values()].filter((r) => r.name !== BOX).map((r) => ({
+    name: r.name, capacity: num(r.capacity), held: num(r.held),
+    holders: arr(r.holders).map((h) => ({ label: nameOf(h), project: str(obj(h).project) || str(obj(h).repo) })),
+  })).sort((a, b) => a.name.localeCompare(b.name));
+  base.running = runningJobs(s);
+  base.waiting = waitingJobs(s, byName, at);
+  if (byName.size === 0 && !Array.isArray(s.resources)) {
+    return { ...base, ok: false, error: 'The queue reading had no slot information.' };
+  }
+  return base;
+}

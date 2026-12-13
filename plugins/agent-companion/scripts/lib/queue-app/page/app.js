@@ -1,0 +1,571 @@
+'use strict';
+// Resource queue page. Read only. Text goes in with textContent only; widths are set through element.style
+// (the page's Content-Security-Policy allows no inline script or style). Timers: the queue every 2 s, and the
+// outside part every 5 s while its section is open, both only while the window is visible.
+
+(() => {
+  const QUEUE_MS = 2000;
+  const OUTSIDE_MS = 5000;
+  const PALETTE = 8;
+  const MAX_PROCS = 40;
+  const START_COMMAND = 'node ~/.claude/agent-companion/bin/resource-queue.mjs app';
+  const KIND_NAMES = { app: 'App', agents: 'Agents', claude: 'Claude', antivirus: 'Antivirus', system: 'System', queue: 'Queue jobs' };
+
+  const $ = (id) => document.getElementById(id);
+  const ui = {
+    live: $('live'), updated: $('updated'), banner: $('banner'),
+    boxText: $('box-text'), boxBar: $('box-bar'), cpuText: $('cpu-text'), cpuBar: $('cpu-bar'), cpuNote: $('cpu-note'),
+    named: $('named'), namedEmpty: $('named-empty'),
+    running: $('running'), runningEmpty: $('running-empty'), runningCount: $('running-count'),
+    waiting: $('waiting'), waitingEmpty: $('waiting-empty'), waitingCount: $('waiting-count'),
+    outside: $('outside'), outsideLine: $('outside-line'), outsideError: $('outside-error'), groups: $('groups'), outsideCount: $('outside-count'),
+  };
+
+  const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false };
+
+  // ---------- small helpers ----------
+
+  function el(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+  function setText(n, t) { if (n.textContent !== t) n.textContent = t; }
+  function setClass(n, c) { if (n.className !== c) n.className = c; }
+  function setTitle(n, t) { if (n.title !== t) n.title = t; }
+  function setHidden(n, h) { if (n.hidden !== h) n.hidden = h; }
+  function num(x) { return typeof x === 'number' && Number.isFinite(x) ? x : null; }
+  function round1(x) { return Math.round(x * 10) / 10; }
+  function plural(n, one, many) { return `${n} ${n === 1 ? one : many}`; }
+
+  function fmtDur(ms) {
+    const v = num(ms);
+    if (v === null) return '';
+    const s = Math.max(0, Math.round(v / 1000));
+    if (s < 60) return `${s} s`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m} min`;
+    const h = Math.floor(m / 60);
+    if (h < 24) return `${h} h ${String(m % 60).padStart(2, '0')} min`;
+    return `${Math.floor(h / 24)} d ${h % 24} h`;
+  }
+  function fmtMem(mb) {
+    const v = num(mb);
+    if (v === null) return '';
+    return v >= 1024 ? `${round1(v / 1024)} GB` : `${Math.round(v)} MB`;
+  }
+  function fmtCores(c) { const v = num(c); return v === null ? '' : `${round1(v)} ${v === 1 ? 'core' : 'cores'}`; }
+  function fmtClock(ms, withDate) {
+    const v = num(ms);
+    if (v === null) return '';
+    const d = new Date(v);
+    const t = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    return withDate && d.toDateString() !== new Date().toDateString() ? `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${t}` : t;
+  }
+  function pct(part, whole) { return whole > 0 ? Math.max(0, Math.min(100, (part / whole) * 100)) : 0; }
+
+  // Keep the rows of a list in step with the data without rebuilding them: rows keep their place, their
+  // open state and focus. A row moves only when its position changed, and focus is put back after a move.
+  function syncList(ul, items, keyOf, make, update) {
+    const existing = new Map();
+    for (const li of Array.from(ul.children)) existing.set(li.dataset.key, li);
+    const active = document.activeElement;
+    const wanted = [];
+    for (const item of items) {
+      const k = String(keyOf(item));
+      let li = existing.get(k);
+      if (li) existing.delete(k);
+      else { li = make(item); li.dataset.key = k; }
+      update(li, item);
+      wanted.push(li);
+    }
+    for (const li of existing.values()) li.remove();
+    wanted.forEach((li, i) => {
+      const at = ul.children[i];
+      if (at !== li) ul.insertBefore(li, at || null);
+    });
+    if (active && active !== document.body && active.isConnected && document.activeElement !== active) active.focus({ preventScroll: true });
+  }
+
+  // ---------- connection ----------
+
+  function readKey() {
+    let key = '';
+    const m = /(?:^#|&)k=([^&]+)/.exec(location.hash);
+    if (m) key = decodeURIComponent(m[1]);
+    try {
+      if (key) sessionStorage.setItem('queue-key', key);
+      else key = sessionStorage.getItem('queue-key') || '';
+    } catch (e) { /* storage blocked: the key lives only in memory */ }
+    if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+    return key;
+  }
+
+  async function api(path) {
+    return fetch(path, { headers: { 'x-queue-key': app.key }, cache: 'no-store', credentials: 'omit', redirect: 'error' });
+  }
+
+  function setState(s) { if (document.body.dataset.state !== s) document.body.dataset.state = s; }
+
+  function showBanner(kind, lines, code) {
+    ui.banner.dataset.kind = kind;
+    ui.banner.replaceChildren();
+    for (const l of lines) ui.banner.appendChild(el('p', '', l));
+    if (code) { const p = el('p', ''); p.appendChild(el('code', '', code)); ui.banner.appendChild(p); }
+    setHidden(ui.banner, false);
+  }
+  function hideBanner() { setHidden(ui.banner, true); }
+
+  function markGone() {
+    if (app.gone) return;
+    app.gone = true;
+    clearTimeout(app.queueTimer);
+    clearTimeout(app.outsideTimer);
+    setState('gone');
+    setText(ui.updated, app.lastGoodAt ? `Closed. Last reading at ${fmtClock(app.lastGoodAt)}.` : 'Closed.');
+    showBanner('gone', ['The queue app has closed. Start it again with:'], START_COMMAND);
+  }
+
+  function keyRejected() {
+    app.gone = true;
+    clearTimeout(app.queueTimer);
+    clearTimeout(app.outsideTimer);
+    setState('gone');
+    setText(ui.updated, 'Not connected.');
+    showBanner('gone', ['This window was not accepted by the queue app. Close it and open the page again from the link the app prints.', 'To start the app again:'], START_COMMAND);
+  }
+
+  // The app keeps one request open while this window is there. When it ends, the app has closed.
+  async function holdHere() {
+    let quick = 0;
+    while (!app.gone) {
+      const t0 = performance.now();
+      try {
+        const res = await api('/api/here');
+        if (res.status === 401 || res.status === 403) return;
+        if (!res.ok) return;
+        await res.text();
+      } catch (e) {
+        markGone();
+        return;
+      }
+      quick = performance.now() - t0 < 1000 ? quick + 1 : 0;
+      if (quick >= 3) return;
+    }
+  }
+
+  // ---------- queue polling ----------
+
+  function visible() { return document.visibilityState === 'visible'; }
+
+  function scheduleQueue() {
+    clearTimeout(app.queueTimer);
+    if (app.gone || !visible()) return;
+    app.queueTimer = setTimeout(pollQueue, QUEUE_MS);
+  }
+  function scheduleOutside() {
+    clearTimeout(app.outsideTimer);
+    if (app.gone || !visible() || !ui.outside.open) return;
+    app.outsideTimer = setTimeout(pollOutside, OUTSIDE_MS);
+  }
+
+  async function pollQueue() {
+    if (app.gone || app.queueBusy) return;
+    app.queueBusy = true;
+    clearTimeout(app.queueTimer);
+    try {
+      let res;
+      try { res = await api('/api/queue'); } catch (e) { return netFailed(); }
+      app.netFails = 0;
+      if (res.status === 401 || res.status === 403) return keyRejected();
+      let view = null;
+      try { view = await res.json(); } catch (e) { view = null; }
+      if (!view || typeof view !== 'object') view = { ok: false, error: `The queue app answered with an unreadable reply (status ${res.status}).`, at: null };
+      else if (!res.ok && view.ok !== false) view = { ok: false, error: `The queue app answered with status ${res.status}.`, at: view.at ?? null };
+      renderQueue(view);
+    } finally {
+      app.queueBusy = false;
+      scheduleQueue();
+    }
+  }
+
+  async function pollOutside() {
+    if (app.gone || app.outsideBusy || !ui.outside.open) return;
+    app.outsideBusy = true;
+    clearTimeout(app.outsideTimer);
+    try {
+      let res;
+      try { res = await api('/api/outside'); } catch (e) { return netFailed(); }
+      app.netFails = 0;
+      if (res.status === 401 || res.status === 403) return keyRejected();
+      let view = null;
+      try { view = await res.json(); } catch (e) { view = null; }
+      if (!view || typeof view !== 'object') view = { ok: false, error: `The queue app answered with an unreadable reply (status ${res.status}).` };
+      renderOutside(view);
+    } finally {
+      app.outsideBusy = false;
+      scheduleOutside();
+    }
+  }
+
+  function netFailed() {
+    app.netFails += 1;
+    if (app.netFails >= 2) markGone();
+    else setText(ui.updated, 'Could not reach the queue app. Trying again...');
+  }
+
+  // ---------- rendering: queue ----------
+
+  const colorOf = new Map();
+  function colorFor(id) {
+    if (!colorOf.has(id)) {
+      const used = new Set(colorOf.values());
+      let i = 0;
+      while (used.has(i) && i < PALETTE) i += 1;
+      colorOf.set(id, i % PALETTE);
+    }
+    return colorOf.get(id);
+  }
+
+  function slotsText(job) {
+    const box = num(job.resources && job.resources.box);
+    return box === null ? 'no slots' : plural(box, 'slot', 'slots');
+  }
+  function namedOf(job) {
+    return Object.keys(job.resources || {}).filter((k) => k !== 'box');
+  }
+
+  function makeRow(kind) {
+    return () => {
+      const li = el('li', 'row');
+      const d = el('details');
+      const sum = el('summary', 'sum');
+      const lead = el('span', 'lead');
+      const main = el('span', 'main');
+      const name = el('span', 'name');
+      name.append(el('span', 'label'), el('span', 'project'));
+      main.append(name, el('span', 'reason'));
+      const meta = el('span', 'meta');
+      const slots = el('span', 'slots');
+      slots.append(el('span', 'slotcount'), document.createTextNode(' '), el('span', 'tag'));
+      meta.append(slots, el('span', 'time'));
+      sum.append(lead, main, meta);
+      const facts = el('dl', 'facts');
+      const rows = kind === 'running'
+        ? [['state', 'State'], ['session', 'Session'], ['worktree', 'Folder'], ['resources', 'Holds'], ['pid', 'Process'], ['when', 'Started'], ['idle', 'Last sign of life']]
+        : [['state', 'State'], ['why', 'Why it waits'], ['session', 'Session'], ['worktree', 'Folder'], ['resources', 'Wants'], ['pid', 'Process'], ['when', 'Queued'], ['idle', 'Last sign of life']];
+      for (const [id, text] of rows) {
+        const dt = el('dt', `f-${id}`, text);
+        const dd = el('dd', `f-${id}${id === 'session' || id === 'worktree' ? ' mono' : ''}`);
+        facts.append(dt, dd);
+      }
+      d.append(sum, facts);
+      // Later stages put "Move up", "Pause", "Cancel" and "End" here, beside the row and outside the summary.
+      const actions = el('div', 'row-actions');
+      actions.dataset.slot = 'actions';
+      li.append(d, actions);
+      return li;
+    };
+  }
+
+  function fact(li, id) { return li.querySelector(`dd.f-${id}`); }
+  function factRow(li, id, text, shown) {
+    const dd = fact(li, id);
+    const dt = li.querySelector(`dt.f-${id}`);
+    setText(dd, text);
+    setHidden(dd, !shown);
+    setHidden(dt, !shown);
+  }
+
+  function resourcesText(job) {
+    const parts = Object.entries(job.resources || {}).map(([k, v]) => (k === 'box' ? plural(v, 'box slot', 'box slots') : `${k} (${v})`));
+    return parts.join(', ') || 'nothing';
+  }
+
+  function updateRow(kind, now) {
+    return (li, job) => {
+      const sum = li.querySelector('summary');
+      const label = job.label || job.project || job.id;
+      setText(sum.querySelector('.label'), label);
+      setTitle(sum.querySelector('.label'), label);
+      setText(sum.querySelector('.project'), job.project && job.project !== label ? job.project : '');
+      setText(sum.querySelector('.slotcount'), slotsText(job));
+      const extra = namedOf(job);
+      const tag = sum.querySelector('.tag');
+      const note = job.state !== 'running' && job.state !== 'waiting' ? job.state : '';
+      const tagText = note || extra.join(', ');
+      setText(tag, tagText);
+      setHidden(tag, !tagText);
+      setClass(tag, note ? (job.state === 'paused' ? 'tag warn' : 'tag bad') : 'tag');
+      const lead = sum.querySelector('.lead');
+      const since = kind === 'running' ? job.startedAt : job.queuedAt;
+      setText(sum.querySelector('.time'), since !== null && since !== undefined && now !== null ? fmtDur(now - since) : '');
+      if (kind === 'running') {
+        const dot = lead.firstChild && lead.firstChild.classList ? lead.firstChild : lead.appendChild(el('span', 'dot'));
+        setClass(dot, `dot c${colorFor(job.id)}`);
+      } else {
+        setText(lead, job.position === null || job.position === undefined ? '' : String(job.position));
+        const reasons = Array.isArray(job.blockedBy) ? job.blockedBy : [];
+        const r = sum.querySelector('.reason');
+        setText(r, reasons[0] || '');
+        setHidden(r, !reasons[0]);
+        const why = fact(li, 'why');
+        const joined = reasons.join('\n');
+        if (why.dataset.joined !== joined) {
+          why.dataset.joined = joined;
+          why.replaceChildren(...reasons.map((t) => el('div', '', t)));
+        }
+        factRow(li, 'why', why.textContent, reasons.length > 1);
+      }
+      factRow(li, 'state', job.state === 'running' || job.state === 'waiting' ? '' : stateWords(job.state), Boolean(note));
+      setText(fact(li, 'session'), job.session || 'not known');
+      setText(fact(li, 'worktree'), job.worktree || 'not known');
+      setText(fact(li, 'resources'), resourcesText(job));
+      setText(fact(li, 'pid'), job.pid === null || job.pid === undefined ? 'not known' : String(job.pid));
+      setText(fact(li, 'when'), since ? fmtClock(since, true) : 'not known');
+      setText(fact(li, 'idle'), job.idleMs === null || job.idleMs === undefined ? 'not known' : `${fmtDur(job.idleMs)} ago`);
+    };
+  }
+
+  function stateWords(s) {
+    if (s === 'stale') return 'Looks stale: the queue has lost track of its process.';
+    if (s === 'stuck') return 'Looks stuck: no sign of work for a long time.';
+    if (s === 'paused') return 'Paused.';
+    return s;
+  }
+
+  function renderBar(bar, parts, whole) {
+    syncList(bar, parts, (p) => p.key, () => document.createElement('span'), (n, p) => {
+      n.dataset.key = p.key;
+      setClass(n, p.cls);
+      const w = `${pct(p.value, whole)}%`;
+      if (n.style.width !== w) n.style.width = w;
+      setTitle(n, p.title);
+    });
+  }
+
+  function renderSummary(view, now) {
+    const box = view.box || {};
+    const cap = num(box.capacity);
+    const held = num(box.held);
+    const free = num(box.free);
+    if (cap === null || held === null) {
+      setText(ui.boxText, 'Not known');
+      renderBar(ui.boxBar, [], 1);
+    } else {
+      const waiting = Array.isArray(view.waiting) ? view.waiting.length : 0;
+      setText(ui.boxText, `${held} of ${cap} slots in use`);
+      const dim = el('span', 'dim', `  ${free === null ? '' : `${free} free`}${waiting ? `, ${waiting} waiting` : ''}`);
+      if (ui.boxText.lastChild && ui.boxText.lastChild.className === 'dim') ui.boxText.lastChild.remove();
+      ui.boxText.appendChild(dim);
+      const whole = Math.max(cap, held);
+      const parts = [];
+      let sum = 0;
+      for (const j of view.running || []) {
+        const u = num(j.resources && j.resources.box);
+        if (u > 0) { sum += u; parts.push({ key: j.id, cls: `c${colorFor(j.id)}`, value: u, title: `${j.label || j.id}: ${plural(u, 'slot', 'slots')}` }); }
+      }
+      if (held > sum) parts.push({ key: 'other', cls: 'other', value: held - sum, title: `Other holders: ${plural(held - sum, 'slot', 'slots')}` });
+      renderBar(ui.boxBar, parts, whole);
+      ui.boxBar.setAttribute('aria-label', `${held} of ${cap} box slots in use`);
+    }
+
+    const cpu = view.cpu || {};
+    const busy = num(cpu.busy);
+    const cores = num(cpu.cores);
+    const outside = num(cpu.outside);
+    if (busy === null || cores === null) {
+      setText(ui.cpuText, cores === null ? 'Not known' : `${cores} cores`);
+      setText(ui.cpuNote, 'The busy-core reading is not available yet.');
+      renderBar(ui.cpuBar, [], 1);
+    } else {
+      setText(ui.cpuText, `${busy} of ${cores} cores busy`);
+      const out = outside === null ? 0 : Math.min(outside, busy);
+      renderBar(ui.cpuBar, [
+        { key: 'ours', cls: 'ours', value: Math.max(0, busy - out), title: `Queue jobs: ${round1(Math.max(0, busy - out))} cores` },
+        { key: 'outside', cls: 'outside', value: out, title: `Outside the queue: ${round1(out)} cores` },
+      ], cores);
+      setText(ui.cpuNote, outside === null ? 'How much of this is outside the queue is not known.' : `${round1(Math.max(0, busy - out))} used by queue jobs, ${round1(out)} outside the queue.`);
+      ui.cpuBar.setAttribute('aria-label', `${busy} of ${cores} cores busy`);
+    }
+
+    const named = Array.isArray(view.named) ? view.named : [];
+    setHidden(ui.namedEmpty, named.length > 0);
+    setText(ui.namedEmpty, 'No named slots are in use right now.');
+    syncList(ui.named, named, (n) => n.name, () => {
+      const li = el('li');
+      li.append(el('span', 'nm-name'), el('span', 'pips'), el('span', 'nm-who'));
+      return li;
+    }, (li, n) => {
+      setText(li.querySelector('.nm-name'), n.name);
+      const pips = li.querySelector('.pips');
+      const capN = num(n.capacity) || 0;
+      const heldN = num(n.held) || 0;
+      if (capN <= 16) {
+        while (pips.children.length < capN) pips.appendChild(el('span'));
+        while (pips.children.length > capN) pips.lastChild.remove();
+        Array.from(pips.children).forEach((p, i) => setClass(p, i < heldN ? 'on' : ''));
+      } else pips.replaceChildren();
+      const who = (n.holders || []).map((h) => h.label).filter(Boolean);
+      const text = who.length ? `${heldN} of ${capN} in use, held by ${who.join(', ')}` : `${heldN} of ${capN} in use, free`;
+      setText(li.querySelector('.nm-who'), text);
+      setTitle(li.querySelector('.nm-who'), text);
+    });
+  }
+
+  function renderQueue(view) {
+    const at = num(view.at);
+    if (view.ok === false) {
+      setState('failed');
+      const lines = [view.error || 'The queue could not be read.'];
+      lines.push(app.lastGood ? `Showing the last good reading from ${fmtClock(app.lastGoodAt)}. Trying again every 2 seconds.` : 'Trying again every 2 seconds.');
+      showBanner('warn', lines);
+      setText(ui.updated, app.lastGoodAt ? `Reading failed. Last good reading at ${fmtClock(app.lastGoodAt)}.` : 'Reading failed.');
+      if (!app.lastGood) {
+        for (const [empty, text] of [[ui.runningEmpty, 'Nothing could be read.'], [ui.waitingEmpty, 'Nothing could be read.']]) { setText(empty, text); setHidden(empty, false); }
+        setText(ui.boxText, 'Not known');
+        setText(ui.cpuText, 'Not known');
+        setText(ui.cpuNote, '');
+        setText(ui.namedEmpty, 'Not known.');
+      }
+      return;
+    }
+    app.lastGood = view;
+    app.lastGoodAt = at === null ? Date.now() : at;
+    setState('ok');
+    hideBanner();
+    setText(ui.updated, `Updated ${fmtClock(app.lastGoodAt)}`);
+    const now = at === null ? Date.now() : at;
+    const running = Array.isArray(view.running) ? view.running : [];
+    const waiting = Array.isArray(view.waiting) ? view.waiting : [];
+    const ids = new Set(running.map((j) => j.id));
+    for (const k of Array.from(colorOf.keys())) if (!ids.has(k)) colorOf.delete(k);
+
+    syncList(ui.running, running, (j) => j.id, makeRow('running'), updateRow('running', now));
+    syncList(ui.waiting, waiting, (j) => j.id, makeRow('waiting'), updateRow('waiting', now));
+    setText(ui.runningEmpty, 'Nothing is running.');
+    setText(ui.waitingEmpty, 'Nothing is waiting.');
+    setHidden(ui.runningEmpty, running.length > 0);
+    setHidden(ui.waitingEmpty, waiting.length > 0);
+    setText(ui.runningCount, String(running.length));
+    setText(ui.waitingCount, String(waiting.length));
+    renderSummary(view, now);
+    document.title = `Resource queue: ${running.length} running, ${waiting.length} waiting`;
+  }
+
+  // ---------- rendering: outside the queue ----------
+
+  function makeGroup() {
+    const li = el('li', 'row group');
+    const d = el('details');
+    const sum = el('summary', 'sum');
+    const main = el('span', 'main');
+    const name = el('span', 'name');
+    name.append(el('span', 'label'), el('span', 'tag'), el('span', 'project'));
+    const bar = el('span', 'gbar');
+    bar.appendChild(el('span'));
+    main.append(name, el('span', 'why-line'), bar);
+    const meta = el('span', 'meta');
+    meta.append(el('span', 'gcores'), el('span', 'time'));
+    sum.append(main, meta);
+    const procs = el('ul', 'procs');
+    d.append(sum, procs);
+    li.appendChild(d);
+    return li;
+  }
+
+  function updateGroup(maxCores) {
+    return (li, g) => {
+      const sum = li.querySelector('summary');
+      setText(sum.querySelector('.label'), g.name || g.key);
+      setTitle(sum.querySelector('.label'), g.name || g.key);
+      const kind = sum.querySelector('.tag');
+      setText(kind, KIND_NAMES[g.kind] || g.kind || '');
+      setHidden(kind, !kind.textContent);
+      const count = num(g.count);
+      setText(sum.querySelector('.project'), count === null ? '' : plural(count, 'process', 'processes'));
+      const why = sum.querySelector('.why-line');
+      setText(why, g.protected ? `Protected: ${g.why || 'the queue app never ends these.'}` : '');
+      setHidden(why, !g.protected);
+      setText(sum.querySelector('.gcores'), fmtCores(g.cores));
+      setText(sum.querySelector('.time'), fmtMem(g.memMb));
+      const w = `${pct(num(g.cores) || 0, maxCores)}%`;
+      const inner = sum.querySelector('.gbar > span');
+      if (inner.style.width !== w) inner.style.width = w;
+      const procs = (Array.isArray(g.procs) ? g.procs : []).slice().sort((a, b) => (num(b.cores) || 0) - (num(a.cores) || 0));
+      const shown = procs.slice(0, MAX_PROCS);
+      const ul = li.querySelector('.procs');
+      syncList(ul, shown, (p) => p.pid, () => {
+        const pli = el('li');
+        const head = el('div', 'proc-head');
+        head.append(el('span', 'pname'), el('span', 'ppid muted'), el('span', 'pcores'), el('span', 'pmem'), el('span', 'pstart muted'), el('span', 'pgone tag warn'));
+        pli.append(head, el('div', 'cmd'));
+        return pli;
+      }, (pli, p) => {
+        setText(pli.querySelector('.pname'), p.name || 'unnamed');
+        setText(pli.querySelector('.ppid'), `process ${p.pid}`);
+        setText(pli.querySelector('.pcores'), fmtCores(p.cores));
+        setText(pli.querySelector('.pmem'), fmtMem(p.memMb));
+        setText(pli.querySelector('.pstart'), p.startedAt ? `started ${fmtClock(p.startedAt, true)}` : '');
+        const gone = pli.querySelector('.pgone');
+        setText(gone, p.starterGone ? 'its starter has exited' : '');
+        setHidden(gone, !p.starterGone);
+        setText(pli.querySelector('.cmd'), p.cmd || '');
+        setHidden(pli.querySelector('.cmd'), !p.cmd);
+      });
+      let more = ul.parentNode.querySelector('.more');
+      if (procs.length > shown.length) {
+        if (!more) { more = el('p', 'more'); ul.after(more); }
+        setText(more, `and ${procs.length - shown.length} more`);
+      } else if (more) more.remove();
+    };
+  }
+
+  function renderOutside(view) {
+    app.haveOutside = app.haveOutside || view.ok !== false;
+    if (view.ok === false) {
+      setText(ui.outsideError, `${view.error || 'The outside load could not be read.'}${app.haveOutside ? ' Showing the last good reading.' : ''}`);
+      setHidden(ui.outsideError, false);
+      if (!app.haveOutside) setText(ui.outsideLine, 'Nothing could be read about what runs outside the queue.');
+      return;
+    }
+    setHidden(ui.outsideError, true);
+    const c = view.cores || {};
+    const total = num(c.total);
+    const busy = num(c.busy);
+    const short = num(c.short);
+    const parts = [];
+    if (busy !== null && total !== null) parts.push(`${round1(busy)} of ${total} cores are busy in total.`);
+    parts.push(short !== null && short >= 0.1
+      ? `${fmtCores(short)} ${short === 1 ? 'is' : 'are'} used by processes too short-lived to list below.`
+      : 'Nothing noticeable is used by processes too short-lived to list.');
+    const span = num(view.spanMs);
+    if (span) parts.push(`Measured over ${fmtDur(span)}.`);
+    setText(ui.outsideLine, parts.join(' '));
+    const groups = (Array.isArray(view.groups) ? view.groups : []).slice().sort((a, b) => (num(b.cores) || 0) - (num(a.cores) || 0) || (num(b.memMb) || 0) - (num(a.memMb) || 0));
+    const maxCores = Math.max(0.01, ...groups.map((g) => num(g.cores) || 0));
+    syncList(ui.groups, groups, (g) => g.key || g.name, makeGroup, updateGroup(maxCores));
+    setText(ui.outsideCount, String(groups.length));
+  }
+
+  // ---------- start ----------
+
+  function start() {
+    app.key = readKey();
+    if (window.matchMedia && window.matchMedia('(max-width: 700px)').matches) ui.outside.open = false;
+    else ui.outside.open = true;
+    ui.outside.addEventListener('toggle', () => {
+      if (ui.outside.open) pollOutside();
+      else clearTimeout(app.outsideTimer);
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (visible()) { pollQueue(); pollOutside(); } else { clearTimeout(app.queueTimer); clearTimeout(app.outsideTimer); }
+    });
+    holdHere();
+    pollQueue();
+    if (ui.outside.open) pollOutside();
+  }
+
+  start();
+})();
