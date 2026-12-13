@@ -11,11 +11,13 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, 
 import { dirname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { userRulesPath } from './resource-rules.mjs';
-import { resolvePrePushHook } from '../../hooks/lib/resource-gate.mjs';
+import { gitPrePushHook } from '../../hooks/lib/resource-gate.mjs';
+import { withFileLock } from '../../hooks/lib/file-lock.mjs';
 import { APPROVED_CLASS, fileKey, fingerprint, keyPath, repoKey } from '../../hooks/lib/push-approval.mjs';
 
 export const PUSH_LIGHT_USAGE = [
   'usage: resource-queue.mjs push-light <repo folder> <file> [<file>...]   approve a repository: name the pre-push hook and every script it runs that you read',
+  '       (file paths count from the current folder, then from the repository folder; each must lie inside the repository)',
   '       resource-queue.mjs push-light --list',
   '       resource-queue.mjs push-light --remove <repo folder>',
 ].join('\n');
@@ -37,10 +39,21 @@ function readRules(file) {
 function writeRules(file, data) {
   mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.tmp-${randomBytes(4).toString('hex')}`;
-  try { writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`); renameSync(tmp, file); } catch (e) { try { unlinkSync(tmp); } catch { /* none */ } throw e; }
+  try {
+    writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`);
+    // On Windows a reader holding the target open for an instant makes the replace fail: a few quick retries.
+    for (let i = 0; ; i += 1) {
+      try { renameSync(tmp, file); break; } catch (e) {
+        if (i >= 20 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+      }
+    }
+  } catch (e) { try { unlinkSync(tmp); } catch { /* none */ } throw e; }
 }
 
-const ctxFor = (cwd) => ({ cwd, exists: existsSync, read: (f) => readFileSync(f, 'utf8') });
+/** Runs fn with the rules file's lock held, so two approvals at once cannot drop one entry. */
+const locked = (file, fn) => { mkdirSync(dirname(file), { recursive: true }); return withFileLock(`${file}.lock`, fn, { waitMs: 10000, staleMs: 30000, failOpen: false }); };
+const ctxFor = (cwd, env) => ({ cwd, env, exists: existsSync, read: (f) => readFileSync(f, 'utf8') });
 const keyOf = (repos, repo) => Object.keys(repos).find((k) => repoKey(k) === repoKey(repo));
 
 /** Runs the subcommand; returns the exit code. */
@@ -60,39 +73,44 @@ export function pushLightCommand(args, { env = process.env, out, err, cwd = proc
     }
     if (args[0] === '--remove') {
       if (args.length !== 2) throw new Error('--remove needs one repository folder');
-      const data = readRules(file);
-      const name = keyOf(data.pushGate?.repos ?? {}, resolve(cwd, args[1]));
-      if (name === undefined) { err(`push-light: ${slash(resolve(cwd, args[1]))} has no entry`); return 1; }
-      delete data.pushGate.repos[name];
-      writeRules(file, data);
-      out(`removed ${name}: its pushes take the end-to-end slot again`);
-      return 0;
+      return locked(file, () => {
+        const data = readRules(file);
+        const name = keyOf(data.pushGate?.repos ?? {}, resolve(cwd, args[1]));
+        if (name === undefined) { err(`push-light: ${slash(resolve(cwd, args[1]))} has no entry`); return 1; }
+        delete data.pushGate.repos[name];
+        writeRules(file, data);
+        out(`removed ${name}: its pushes take the end-to-end slot again`);
+        return 0;
+      });
     }
     if (args.length < 2 || args[0].startsWith('--')) throw new Error('give a repository folder and at least the pre-push hook file');
     const repo = resolve(cwd, args[0]);
     const dotGit = join(repo, '.git');
     if (!existsSync(dotGit)) throw new Error(`${slash(repo)} is not the main checkout of a git repository (no .git)`);
     if (!statSync(dotGit).isDirectory()) throw new Error(`${slash(repo)} is a linked worktree; name the main checkout folder (its worktrees follow the entry)`);
-    const hook = resolvePrePushHook(ctxFor(repo), repo);
-    if (!hook) throw new Error(`git would run no pre-push hook in ${slash(repo)}; nothing to approve`);
+    const hook = gitPrePushHook(ctxFor(repo, env), repo);
+    if (!hook) throw new Error(`git reports no pre-push hook in ${slash(repo)} (or could not be asked); nothing to approve`);
     const where = { base: repo, repo };
     const hookKey = fileKey(hook.hookFile, where);
     if (!hookKey) throw new Error(`the pre-push hook git would run (${slash(hook.hookFile)}) lies outside the repository; it cannot be approved`);
     const files = {};
     for (const f of args.slice(1)) {
-      const abs = resolve(repo, f);
+      const fromHere = resolve(cwd, f);
+      const abs = existsSync(fromHere) ? fromHere : resolve(repo, f);
       const key = fileKey(abs, where);
       if (!key) throw new Error(`${slash(abs)} lies outside the repository`);
       try { files[key] = fingerprint(keyPath(key, where)); } catch (e) { throw new Error(`cannot read ${key} (${e.message})`); }
     }
     if (!(hookKey in files)) throw new Error(`git would run ${hookKey} for a push from ${slash(repo)}, and it is not among your files; add it`);
-    const data = readRules(file);
-    data.pushGate = data.pushGate ?? {};
-    data.pushGate.repos = data.pushGate.repos ?? {};
-    const old = keyOf(data.pushGate.repos, repo);
-    if (old !== undefined) delete data.pushGate.repos[old];
-    data.pushGate.repos[slash(repo)] = { class: APPROVED_CLASS, files };
-    writeRules(file, data);
+    locked(file, () => {
+      const data = readRules(file);
+      data.pushGate = data.pushGate ?? {};
+      data.pushGate.repos = data.pushGate.repos ?? {};
+      const old = keyOf(data.pushGate.repos, repo);
+      if (old !== undefined) delete data.pushGate.repos[old];
+      data.pushGate.repos[slash(repo)] = { class: APPROVED_CLASS, files };
+      writeRules(file, data);
+    });
     out(`approved ${slash(repo)} as ${APPROVED_CLASS}: hook ${hookKey}; ${Object.keys(files).length} file(s) fingerprinted (${Object.keys(files).join(', ')})`);
     out(`written to ${file}. A change to any of these files, or to the hook git runs, puts its pushes back on the end-to-end slot.`);
     return 0;

@@ -32,10 +32,11 @@
 // Everything fails open: any error here means "not heavy".
 
 import { existsSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { basename, dirname, join, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isCloudSession } from './context.mjs';
-import { approvedPushClass } from './push-approval.mjs';
+import { approvedPushClass, entryName, lightPushDir } from './push-approval.mjs';
 import { holdDenyMessage } from './release-watch-state.mjs';
 import { vitestOwnLimit, commandLineLimit } from './vitest-config.mjs';
 export const HEAVY_DENY_PREFIX = 'Heavy command ('; // the deny text starts with it; designed-denies.mjs lists it
@@ -584,6 +585,38 @@ export function resolvePrePushHook(ctx, cwd, hooksPath = null) {
     if (!ctx.exists(hookFile)) return null;
   }
   return { repo: gitDir ? dirname(gitDir) : null, base, hookFile };
+}
+
+/** The main checkout folder and the tree for a folder inside a repository, or null. */
+export function repoOf(ctx, dir) {
+  const root = findUp(ctx, '.git', dir);
+  if (!root) return null;
+  const gitDir = commonGitDir(ctx, root);
+  return { repo: dirname(gitDir), base: dirname(root) };
+}
+
+/**
+ * The pre-push hook git itself would run for a push from `dir`: { repo, base, hookFile }, or null (no hook, or git could not say).
+ * Git answers `rev-parse --git-path hooks`, so includes, worktree config, global config and the environment all count.
+ * One call, no window, three seconds at most. Only for a repository with an approval entry; the guess in resolvePrePushHook covers the rest.
+ */
+export function gitPrePushHook(ctx, dir, run = spawnSync) {
+  try {
+    const where = repoOf(ctx, dir);
+    if (!where) return null;
+    const r = run('git', ['rev-parse', '--git-path', 'hooks'], { cwd: where.base, encoding: 'utf8', windowsHide: true, timeout: 3000, env: { ...process.env, ...(ctx.env ?? {}) }, stdio: ['ignore', 'pipe', 'ignore'] });
+    if (r.error || r.status !== 0) return null;
+    const lines = String(r.stdout ?? '').split(/\r?\n/).filter((l) => l.trim());
+    if (lines.length !== 1) return null;
+    const hookDir = resolve(where.base, lines[0].trim());
+    let hookFile = join(hookDir, 'pre-push');
+    if (!ctx.exists(hookFile)) return null;
+    if (huskyShim(ctx, hookDir, hookFile)) {
+      hookFile = join(dirname(hookDir), 'pre-push');
+      if (!ctx.exists(hookFile)) return null;
+    }
+    return { repo: where.repo, base: where.base, hookFile };
+  } catch { return null; }
 }
 
 /** `git push` that will run a heavy pre-push hook. Returns { class: 'push-gate', push } (see approvedPushClass), 'push-gate:self-leasing', 'ci-local' (passes) or null. */
@@ -1222,7 +1255,13 @@ export function rewriteNote(weight, classes) {
 }
 
 /** One line for a push that takes the slot because its approval no longer holds, with the command that approves it again. */
-export function staleApprovalNote(stale, launcher) {
+export function staleApprovalNote(stale, launcher, { short = false } = {}) {
+  if (short) {
+    // The rewrite note is capped (REWRITE_NOTE_MAX): the reason, cut to fit, and where the approve command is.
+    const tail = ' Approve again with push-light (see "Light pushes" in docs/resource-queue.md).';
+    const head = `Queued as push-gate: ${stale.reason === 'changed' ? 'an approved file changed' : stale.reason === 'hook' ? 'the pre-push hook is not an approved file' : 'the approval entry is damaged'}.`;
+    return `${head}${tail}`.slice(0, REWRITE_NOTE_MAX);
+  }
   const q = (t) => (/^[\w@%+=:,./-]+$/.test(t) ? t : `'${String(t).replace(/'/g, `'\\''`)}'`);
   const files = [...new Set([...(stale.files ?? []), ...(stale.hookKey ? [stale.hookKey] : [])])];
   const what = stale.reason === 'changed' ? `an approved file changed (${stale.changed.slice(0, 3).join(', ')}${stale.changed.length > 3 ? `, +${stale.changed.length - 3} more` : ''})`
@@ -1286,7 +1325,15 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     let stale = null;
     heavy = heavy.map((h) => {
       if (h.class !== 'push-gate' || !h.push) return h;
-      const d = approvedPushClass(rules, h.push, { read });
+      // Light only for a form the gate fully understands, for the repository the command names, and for the hook git itself says it runs.
+      if (!rules?.pushGate?.repos || !Object.keys(rules.pushGate.repos).length) return h;
+      const ctx = { cwd: cwd || process.cwd(), env, exists: exists ?? existsSync, read: read ?? ((f) => readFileSync(f, 'utf8')) };
+      const dir = lightPushDir(command, ctx.cwd, shell);
+      const where = dir && repoOf(ctx, dir);
+      if (!where || entryName(rules, where.repo) === undefined) return h;
+      const real = gitPrePushHook(ctx, dir);
+      if (!real) return h;
+      const d = approvedPushClass(rules, real, { read });
       if (d.stale && !stale) stale = d.stale;
       return d.class === h.class ? h : { ...h, class: d.class };
     });
@@ -1305,7 +1352,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     const losesCwd = mode === 'rewrite' && canRewrite && wrapLosesCwd(command, shell);
     const effective = mode === 'rewrite' && (!canRewrite || losesCwd) ? 'deny' : mode;
     if (effective === 'rewrite') {
-      return { action: 'rewrite', classes, command: wrapped, text: staleText || rewriteNote(weight, classes) };
+      return { action: 'rewrite', classes, command: wrapped, text: (stale ? staleApprovalNote(stale, launcher, { short: true }) : '') || rewriteNote(weight, classes) };
     }
     const big = classes.some((c) => ['e2e', 'e2e-spec', 'push-gate', 'vitest-full', 'node-test-full', 'emulator', 'test-suite'].includes(c));
     const how = `Run it through the machine-wide resource queue so agents do not overload the box. Exact command to run instead:\n${wrapped}\n`;

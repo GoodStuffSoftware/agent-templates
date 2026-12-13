@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { cli } from '../scripts/resource-queue.mjs';
 import { gateDecision } from '../hooks/lib/resource-gate.mjs';
 import { approvedPushClass, fingerprint } from '../hooks/lib/push-approval.mjs';
@@ -28,6 +28,7 @@ function setup() {
   mkdirSync(join(repo, 'scripts'), { recursive: true });
   git(root, 'init', '-q', repo);
   writeFileSync(join(repo, '.githooks', 'pre-push'), HOOK);
+  git(repo, 'config', 'core.hooksPath', '.githooks'); // git runs only this folder
   writeFileSync(join(repo, 'package.json'), PKG());
   writeFileSync(join(repo, 'scripts', 'check.mjs'), CHECK);
   git(repo, 'add', '-A');
@@ -83,8 +84,8 @@ test('a changed, missing or unreadable file keeps the slot, and the output says 
     // rewrite mode says it in the note, still one line
     const rw = await gateDecision('git push', { cwd: s.repo, mode: 'rewrite', env: s.env, rulesInline: rulesOf(s) });
     assert.equal(rw.action, 'rewrite');
-    assert.match(rw.text, /an approved file changed \(scripts\/check\.mjs\)\. Approve again: /);
-    assert.ok(!rw.text.includes('\n'));
+    assert.match(rw.text, /^Queued as push-gate: an approved file changed\. Approve again with push-light/);
+    assert.ok(!rw.text.includes('\n') && rw.text.length <= 160);
     // missing
     rmSync(check);
     assert.deepEqual((await push(s)).classes, ['push-gate']);
@@ -109,7 +110,12 @@ test('a changed hook, or another hook path, keeps the slot', async () => {
     writeFileSync(join(s.repo, 'other', 'pre-push'), HOOK);
     const other = await push(s, s.repo, 'git -c core.hooksPath=other push');
     assert.deepEqual(other.classes, ['push-gate']);
-    assert.match(other.text, /the pre-push hook \(other\/pre-push\) is not among the approved files\. Approve again: /);
+    // set in the repository's own config, git runs that hook: named, with the command to approve it
+    git(s.repo, 'config', 'core.hooksPath', 'other');
+    const viaConfig = await push(s);
+    assert.deepEqual(viaConfig.classes, ['push-gate']);
+    assert.match(viaConfig.text, /the pre-push hook \(other\/pre-push\) is not among the approved files\. Approve again: /);
+    git(s.repo, 'config', 'core.hooksPath', '.githooks');
     writeFileSync(join(s.repo, '.githooks', 'pre-push'), `${HOOK}npx playwright test\n`);
     const edited = await push(s);
     assert.deepEqual(edited.classes, ['push-gate']);
@@ -168,6 +174,7 @@ test('an error in the check never blocks a push: it answers push-gate', () => {
   assert.deepEqual(approvedPushClass(null, null), { class: 'push-gate' });
   assert.deepEqual(approvedPushClass({ pushGate: { repos: { '/a': { class: 'push-light', files: { h: 'a'.repeat(64) } } } }, classes: [{ id: 'push-light', box: 2 }] }, { repo: '/a', base: '/a', hookFile: '/a/h' }, { read: () => { throw new Error('EIO'); } }).class, 'push-gate');
   assert.equal(fingerprint('x.txt', () => 'a\r\nb'), fingerprint('x.txt', () => 'a\nb'));
+  assert.notEqual(fingerprint('x.txt', () => '# note\rnpx playwright test\n'), fingerprint('x.txt', () => '# note\nnpx playwright test\n'), 'a lone CR is not a line end');
 });
 
 test('push-light command: refuses a hook that is not among the files, names the hook, writes nothing', async () => {
@@ -237,5 +244,159 @@ test('push-light command: keeps every other setting, lists and removes, never wr
       assert.equal((await run(s, 'push-light', '--remove', s.repo)).code, 2);
       assert.equal(readFileSync(s.rulesFile, 'utf8'), text);
     }
+  } finally { cleanup(s); }
+});
+
+// ---- what the approval is about: the command's form, and the hook git itself runs
+
+/** A second repository with a heavy hook and no entry, a global git config file, and the rules for both shells. */
+function other(s) {
+  const b = join(s.root, 'other-app');
+  mkdirSync(join(b, '.githooks'), { recursive: true });
+  git(s.root, 'init', '-q', b);
+  writeFileSync(join(b, '.githooks', 'pre-push'), '#!/bin/sh\nnpx playwright test\n');
+  git(b, 'config', 'core.hooksPath', '.githooks');
+  return b;
+}
+const light = async (s, command, { cwd = s.repo, shell = 'bash', env = s.env } = {}) => (await gateDecision(command, { cwd, mode: 'deny', env, shell, rulesInline: rulesOf(s) })).classes;
+const heavyEnv = (s, extra) => ({ ...s.env, ...extra });
+
+test('light needs a form the gate understands: anything else keeps the slot', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    const b = other(s);
+    const bb = slash(b);
+    const hooks = join(s.root, 'hp');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'pre-push'), '#!/bin/sh\nnpx playwright test\n');
+    const heavy = [
+      `cd ${bb} && git push`, `cd ${bb}; git push`, `(cd ${bb} && git push)`, `bash -c 'cd ${bb} && git push'`, `git -C ${bb} push`,
+      `git --git-dir=${bb}/.git push`, `GIT_DIR=${bb}/.git git push`, 'GIT_CONFIG_COUNT=1 git push',
+      `git --config-env=core.hooksPath=HP push`, `git -c core.hooksPath=${slash(hooks)} push`, 'git checkout x && git push', 'git commit -am x; git push',
+      'git push && git push origin other', 'git push; npm test', 'git push &', 'git push || true', 'git push $(echo x)', 'git push `echo`', 'git -C "$D" push', 'cd "$D" && git push',
+      'git push | tee log', 'git push | grep x | sh', 'git push > out.txt; rm -rf x', 'git -p push', 'git --no-pager push', 'env git push', 'echo hi\ngit push',
+    ];
+    for (const c of heavy) assert.deepEqual(await light(s, c), ['push-gate'], c);
+    // the folder named in the command decides the repository: B has no entry
+    assert.deepEqual(await light(s, `cd ${bb} && git push`, { cwd: b }), ['push-gate']);
+    const ok = [
+      'git push', 'git push -u origin feat/x', `git -C ${slash(s.repo)} push`, `cd ${slash(s.repo)} && git push`, `cd ${slash(s.repo)}; git push origin x`,
+      'git push 2>&1', 'git push > out.log 2>&1', 'git push 2>&1 | tail -5', 'git push 2>&1 | head -n 20 | grep -v x', 'git push | cat',
+    ];
+    for (const c of ok) assert.deepEqual(await light(s, c, { cwd: c.startsWith('git -C') ? s.root : s.repo }), ['push-light'], c);
+    // a worktree of the approved repository: the folder named is the worktree
+    const wt = join(s.root, 'wt');
+    git(s.repo, 'worktree', 'add', '-q', '-b', 'side', wt);
+    assert.deepEqual(await light(s, `git -C ${slash(wt)} push`, { cwd: s.root }), ['push-light']);
+  } finally { cleanup(s); }
+});
+
+test('light in PowerShell: the same forms, and Select-Object as a filter', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    const b = other(s);
+    const r = slash(s.repo);
+    const heavy = [`cd ${slash(b)}; git push`, `Set-Location ${slash(b)}; git push`, `git -C ${slash(b)} push`, '$env:GIT_DIR = "x"; git push', 'git push; git status', 'git checkout x; git push', 'git push | Out-File x', 'git push | ForEach-Object { $_ }', 'git push $(x)', '& git push'];
+    for (const c of heavy) assert.deepEqual(await light(s, c, { shell: 'powershell' }), ['push-gate'], c);
+    const ok = ['git push', 'git push 2>&1', 'git push 2>&1 | Select-Object -Last 5', 'git push | select -First 3', `cd ${r}; git push`, `Set-Location ${r}; git push -u origin x`, `git -C ${r} push`, 'git push 2>&1 | Select-Object -Last 5 | Select -First 1'];
+    for (const c of ok) assert.deepEqual(await light(s, c, { shell: 'powershell', cwd: c.startsWith('git -C') ? s.root : s.repo }), ['push-light'], c);
+  } finally { cleanup(s); }
+});
+
+test('git itself says which hook runs: config at any level, the environment, a worktree config', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    const hp = join(s.root, 'hp');
+    mkdirSync(hp);
+    writeFileSync(join(hp, 'pre-push'), '#!/bin/sh\nnpx playwright test\n');
+    // the hook git runs is the approved one: light
+    assert.deepEqual(await light(s, 'git push'), ['push-light']);
+    // environment configuration
+    const viaEnv = heavyEnv(s, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: slash(hp) });
+    const e = await gateDecision('git push', { cwd: s.repo, mode: 'deny', env: viaEnv, rulesInline: rulesOf(s) });
+    assert.deepEqual(e.classes, ['push-gate']);
+    assert.match(e.text, /Approve again/);
+    // global configuration
+    const glob = join(s.root, 'gitconfig');
+    writeFileSync(glob, `[core]\n\thooksPath = ${slash(hp)}\n`);
+    assert.deepEqual(await light(s, 'git push', { env: heavyEnv(s, { GIT_CONFIG_GLOBAL: glob }) }), ['push-gate']);
+    // an include in the local config
+    const inc = join(s.root, 'inc.cfg');
+    writeFileSync(inc, `[core]\n\thooksPath = ${slash(hp)}\n`);
+    git(s.repo, 'config', 'include.path', inc);
+    assert.deepEqual(await light(s, 'git push'), ['push-gate']);
+    git(s.repo, 'config', '--unset', 'include.path');
+    assert.deepEqual(await light(s, 'git push'), ['push-light']);
+    // worktree config
+    git(s.repo, 'config', 'extensions.worktreeConfig', 'true');
+    writeFileSync(join(s.repo, '.git', 'config.worktree'), `[core]\n\thooksPath = ${slash(hp)}\n`);
+    assert.deepEqual(await light(s, 'git push'), ['push-gate']);
+    rmSync(join(s.repo, '.git', 'config.worktree'));
+    assert.deepEqual(await light(s, 'git push'), ['push-light']);
+    // a relative core.hooksPath counts from the top of the tree, also for a push from a subfolder
+    git(s.repo, 'config', 'core.hooksPath', '.githooks');
+    assert.deepEqual(await light(s, 'git push', { cwd: join(s.repo, 'scripts') }), ['push-light']);
+  } finally { cleanup(s); }
+});
+
+test('git cannot be asked: the slot is kept, a repository without an entry costs no git call', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    // git missing from the path: error, push-gate
+    assert.deepEqual(await light(s, 'git push', { env: { ...s.env, PATH: '', Path: '' } }), ['push-gate']);
+    // no entry: gitPrePushHook is never called
+    const { gitPrePushHook } = await import('../hooks/lib/resource-gate.mjs');
+    const calls = [];
+    const ctx = { cwd: s.repo, exists: existsSync, read: (f) => readFileSync(f, 'utf8') };
+    assert.ok(gitPrePushHook(ctx, s.repo, (...a) => { calls.push(a); return { status: 0, stdout: '.githooks\n' }; }));
+    assert.equal(calls.length, 1);
+    assert.equal(gitPrePushHook(ctx, s.repo, () => ({ status: 1, stdout: '' })), null);
+    assert.equal(gitPrePushHook(ctx, s.repo, () => ({ status: 0, stdout: 'a\nb\n' })), null);
+    assert.equal(gitPrePushHook(ctx, s.repo, () => { throw new Error('x'); }), null);
+    // time one check in a repository with an entry (printed for the record)
+    const t0 = process.hrtime.bigint();
+    for (let i = 0; i < 5; i += 1) await light(s, 'git push');
+    console.log('one push check with an entry: ' + (Number(process.hrtime.bigint() - t0) / 5e6).toFixed(0) + ' ms');
+  } finally { cleanup(s); }
+});
+
+test('the rewrite note stays within its limit and says where the approve command is', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    for (const f of ['package.json', 'scripts/check.mjs', '.githooks/pre-push']) writeFileSync(join(s.repo, f), `${'x'.repeat(5)}\n`);
+    const rw = await gateDecision('git push', { cwd: s.repo, mode: 'rewrite', env: s.env, rulesInline: rulesOf(s) });
+    assert.equal(rw.action, 'rewrite');
+    assert.ok(rw.text.length <= 160, String(rw.text.length));
+    assert.match(rw.text, /push-light/);
+    assert.match(rw.text, /docs\/resource-queue\.md/);
+  } finally { cleanup(s); }
+});
+
+test('push-light command: file paths count from the caller first; two approvals at once keep both entries', async () => {
+  const s = setup();
+  try {
+    const sub = join(s.repo, 'scripts');
+    const out = []; const err = [];
+    const code = await cli(['push-light', s.repo, '../.githooks/pre-push', 'check.mjs'], { env: s.env, out: (l) => out.push(l), err: (l) => err.push(l), cwd: sub });
+    assert.equal(code, 0, err.join('\n'));
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(s.rulesFile, 'utf8')).pushGate.repos[slash(s.repo)].files).sort(), ['.githooks/pre-push', 'scripts/check.mjs']);
+    // two approvals racing in separate processes
+    const second = join(s.root, 'app2');
+    mkdirSync(join(second, '.githooks'), { recursive: true });
+    git(s.root, 'init', '-q', second);
+    writeFileSync(join(second, '.githooks', 'pre-push'), HOOK);
+    git(second, 'config', 'core.hooksPath', '.githooks');
+    const launcher = new URL('../scripts/resource-queue.mjs', import.meta.url);
+    const procs = [[s.repo, '.githooks/pre-push'], [second, '.githooks/pre-push']].map(([repo, f]) => new Promise((res) => {
+      const c = spawn(process.execPath, [launcher.pathname.replace(/^\/([A-Za-z]:)/, '$1'), 'push-light', repo, f], { env: { ...process.env, ...s.env }, windowsHide: true, stdio: 'ignore' });
+      c.on('close', (code) => res(code));
+    }));
+    assert.deepEqual(await Promise.all(procs), [0, 0]);
+    assert.equal(Object.keys(JSON.parse(readFileSync(s.rulesFile, 'utf8')).pushGate.repos).length, 2);
   } finally { cleanup(s); }
 });
