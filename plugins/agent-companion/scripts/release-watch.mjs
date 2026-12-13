@@ -260,6 +260,10 @@ export function handlerFailureRows(telDir) {
 //    between the last row of the old run and the first row of the new one (the bracket).
 //  - A run counts only with 2 or more rows from 2 or more workers: one worker with its own setting (a single odd row) is not a change. Odd runs are dropped, and runs
 //    of the same value on either side of one are joined.
+//  - A new value is a change only while it HOLDS (0.36.20, found by review): a run of the new value that the old value returns after within LIMIT_BLIP_MS (two workers with their
+//    own setting, a switch for a few hours and back) is a blip and is dropped like an odd run, and the new value must be the value of at least LIMIT_HOLD_SHARE of the workers seen
+//    from the bracket to the next change (a trial arm that gives a minority of the workers another value never is). The old value coming back for good makes the change after it.
+//    Right after a change only its first workers are known: they count while nothing contradicts them (the baselines then fall back to the fixed lines in evaluate).
 //  - Rows are sparse: a rung that is rarely used (or a hard line, which is rare) shows its first row at the new line hours or days after the others. Brackets that
 //    share one instant are the same change, so those rungs do not make a second, later one. Clusters are made greedily over the brackets sorted by their start.
 //  - The baseline starts at the first row seen at a new line (the earliest point that is certainly after the change), so a worker is never counted under the old line.
@@ -267,6 +271,10 @@ export function handlerFailureRows(telDir) {
 //  - Rows after nowMs are ignored, so a replay of an earlier check sees what that check saw.
 export const LIMIT_RUN_MIN_ROWS = 2;
 export const LIMIT_RUN_MIN_WORKERS = 2;
+// A run of a new value that the old value returns after within this long is a blip, not a change (the 24 h also covers a day of a test arm that is switched off again).
+export const LIMIT_BLIP_MS = 24 * HOUR;
+// The share of the workers seen from a change on that must hold the new value: three of four. A minority arm (a few workers with their own setting, a trial of another value) stays below it.
+export const LIMIT_HOLD_SHARE = 0.75;
 export function limitChange(rows, nowMs = Infinity) {
   const series = new Map();
   for (const r of rows || []) {
@@ -286,7 +294,22 @@ export function limitChange(rows, nowMs = Infinity) {
     for (const r of runs) {
       if (r.n < LIMIT_RUN_MIN_ROWS || r.ag.size < LIMIT_RUN_MIN_WORKERS) continue;
       const l = est[est.length - 1];
-      if (l && l.v === r.v) { l.last = r.last; l.n += r.n; } else est.push({ ...r });
+      if (l && l.v === r.v) { l.last = r.last; l.n += r.n; for (const g of r.ag) l.ag.add(g); } else est.push({ ...r, ag: new Set(r.ag) });
+    }
+    // Drop what does not hold, then read the changes off what is left. Joining two runs of one value can expose the next blip, so repeat until nothing goes.
+    const join = (i) => { est[i - 1].last = est[i].last; est[i - 1].n += est[i].n; for (const g of est[i].ag) est[i - 1].ag.add(g); est.splice(i, 1); };
+    for (let go = true; go;) {
+      go = false;
+      for (let i = 1; i < est.length - 1; i++) {
+        if (est[i - 1].v === est[i + 1].v && est[i + 1].first - est[i].first < LIMIT_BLIP_MS) { est.splice(i, 1); join(i); go = true; break; }
+      }
+      if (go) continue;
+      for (let i = 1; i < est.length; i++) {
+        const t1 = i + 1 < est.length ? est[i + 1].first : Infinity; const own = new Map();
+        for (const r of a) if (r.t >= est[i].first && r.t < t1) own.set(r.a, r.v);
+        let same = 0; for (const v of own.values()) if (v === est[i].v) same++;
+        if (own.size && same / own.size < LIMIT_HOLD_SHARE) { est.splice(i, 1); if (est[i] && est[i - 1].v === est[i].v) join(i); go = true; break; }
+      }
     }
     for (let i = 1; i < est.length; i++) trans.push({ key, from: est[i - 1].v, to: est[i].v, lo: est[i - 1].last, hi: est[i].first });
   }

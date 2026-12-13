@@ -132,3 +132,39 @@ test('B8 the baseline shown says which workers it counts', () => {
   assert.equal(a.limitChange.at, new Date(CHANGE + HOUR).toISOString());
   assert.match(get('context-over-150k').detail, /after the limit change, 30/);
 });
+
+// ---- limitChange: a change is real only when the new value holds (0.36.20, review findings) ----
+// One rung, `count` workers an hour apart from `t0`; each worker is its own agent and has the value `val(i)`.
+const H0 = Date.parse('2026-04-01T00:00:00Z');
+const hourly = (count, val) => Array.from({ length: count }, (_, i) => ({ at: new Date(H0 + i * HOUR).toISOString(), session_id: 's', agent_id: `x${i}`, agent_type: TYPE, limit: 'soft', limit_tokens: val(i), action: 'notice' }));
+const END = H0 + 200 * HOUR;
+
+test('B9 two neighbouring workers with their own setting are not a change: the baseline keeps its history', () => {
+  const rows = hourly(200, (i) => (i === 100 || i === 101 ? 130000 : 160000));
+  assert.equal(W.limitChange(rows, END), null);
+});
+
+test('B10 a trial arm with a fifth of the workers is not a change, however many of them sit next to each other', () => {
+  const rows = hourly(200, (i) => (i >= 100 && i % 10 >= 7 && i % 10 <= 8 ? 130000 : 160000));
+  assert.equal(W.limitChange(rows, END), null);
+  // The arm ends on two neighbours and the workers after them are mixed again: the pair alone does not hold.
+  const mixed = hourly(200, (i) => (i < 100 ? 160000 : i >= 150 && i < 152 ? 130000 : i >= 152 && i % 2 ? 130000 : 160000));
+  assert.equal(W.limitChange(mixed, END), null);
+});
+
+test('B11 a switch to another value for a few hours and back is not a change; one that lasted days is, and the change is the return', () => {
+  const six = hourly(200, (i) => (i >= 100 && i < 106 ? 130000 : 160000));
+  assert.equal(W.limitChange(six, END), null);
+  const days = hourly(300, (i) => (i >= 100 && i < 190 ? 130000 : 160000));
+  const c = W.limitChange(days, H0 + 300 * HOUR);
+  assert.equal(c.at, H0 + 190 * HOUR, 'the return is the last change');
+  assert.deepEqual(c.lines, [`soft|${TYPE}: 130000 -> 160000`]);
+});
+
+test('B12 a real change is found at the same instant when a few workers keep the old setting', () => {
+  const rows = hourly(200, (i) => (i < 100 ? 130000 : i % 10 === 5 ? 130000 : 160000));
+  const c = W.limitChange(rows, END);
+  assert.equal(c.at, H0 + 100 * HOUR); assert.equal(c.from, H0 + 99 * HOUR); assert.equal(c.series, 1);
+  // Just after it, with only its first workers known, it stands (nothing contradicts it yet).
+  assert.equal(W.limitChange(rows, H0 + 102 * HOUR).at, H0 + 100 * HOUR);
+});
