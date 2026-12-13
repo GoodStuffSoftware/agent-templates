@@ -12,7 +12,7 @@
 // failed compile or a helper that keeps failing is remembered for the process lifetime: no retry per tick.
 //
 // Shapes. Helper rows are {p, pp, n, e, c, w, k, s, io}: pid, parent pid, image name, exe path, command line,
-// working set bytes, kernel+user time in 100 ns units, creation time in epoch ms, I/O bytes. parseRows() turns
+// working set bytes, pv = private committed bytes (PrivatePageCount), kernel+user time in 100 ns units, creation time in epoch ms, I/O bytes. parseRows() turns
 // them into the reaper's table shape; toProcessTable() into the sampler's.
 //
 // CLI: `node win-proc.mjs --selftest` measures the helper against the old PowerShell path (read-only).
@@ -149,6 +149,7 @@ static class AcProc
                 long pid = Marshal.ReadIntPtr(buf, off + 80).ToInt64();
                 long ppid = Marshal.ReadIntPtr(buf, off + 88).ToInt64();
                 long ws = Marshal.ReadIntPtr(buf, off + 144).ToInt64();
+                long pv = Marshal.ReadIntPtr(buf, off + 200).ToInt64(); // PrivatePageCount: committed private bytes
                 long io = Marshal.ReadInt64(buf, off + 232) + Marshal.ReadInt64(buf, off + 240) + Marshal.ReadInt64(buf, off + 248);
                 string name = pid == 0 ? "System Idle Process" : (namePtr == IntPtr.Zero || nameLen == 0 ? "" : Marshal.PtrToStringUni(namePtr, nameLen / 2));
                 string cmd = "", exe = "";
@@ -175,7 +176,7 @@ static class AcProc
                 Esc(sb, name);
                 sb.Append(",\"e\":"); Esc(sb, exe);
                 sb.Append(",\"c\":"); Esc(sb, cmd);
-                sb.Append(",\"w\":").Append(ws).Append(",\"k\":").Append(user + kernel);
+                sb.Append(",\"w\":").Append(ws).Append(",\"pv\":").Append(pv).Append(",\"k\":").Append(user + kernel);
                 sb.Append(",\"s\":").Append(create > 0 ? (create / 10000 - EPOCH_DIFF_MS).ToString() : "null");
                 sb.Append(",\"io\":").Append(io).Append('}');
                 if (next == 0) break;
@@ -533,14 +534,27 @@ export function ensureHelper({
 
 // ---------------------------------------------------------------- row shapes
 
-/** Helper snap JSON (array of {p, pp, n, e, c, w, k, s, io}) -> reaper rows {pid, ppid, name, exe, cmd, creationTime, memMb, cpuMs, ioBytes}. */
+/**
+ * Memory figures of one process from its working set and private committed bytes (either may be missing):
+ * {memMb, wsMb, privMb}. memMb is what the queue counts: the larger of the two. wsMb stays as its own figure, privMb is
+ * absent when the commit figure could not be read (then memMb is the working set, as before).
+ */
+export function memFigures(wsBytes, privBytes) {
+  const mb = (b) => (b == null || !Number.isFinite(Number(b)) ? null : Math.round(Number(b) / 1048576));
+  const wsMb = mb(wsBytes);
+  const privMb = privBytes != null && Number(privBytes) > 0 ? mb(privBytes) : null; // 0 = not reported (old Windows, no right)
+  const memMb = wsMb === null ? privMb : privMb === null ? wsMb : Math.max(wsMb, privMb);
+  return { memMb, wsMb, ...(privMb !== null ? { privMb } : {}) };
+}
+
+/** Helper snap JSON (array of {p, pp, n, e, c, w, pv, k, s, io}) -> reaper rows {pid, ppid, name, exe, cmd, creationTime, memMb, wsMb, privMb, cpuMs, ioBytes}. */
 export function parseRows(input) {
   const arr = typeof input === 'string' ? JSON.parse(input) : input;
   if (!Array.isArray(arr)) throw new Error('not an array');
   return arr.map((x) => {
     const row = {
       pid: x.p, ppid: x.pp, name: String(x.n ?? ''), exe: x.e ? String(x.e) : '', cmd: String(x.c ?? ''),
-      creationTime: x.s == null ? null : Number(x.s), memMb: x.w == null ? null : Math.round(Number(x.w) / 1048576),
+      creationTime: x.s == null ? null : Number(x.s), ...memFigures(x.w, x.pv),
     };
     if (x.k != null && Number.isFinite(Number(x.k))) row.cpuMs = Math.round(Number(x.k) / 10000);
     if (x.io != null && Number.isFinite(Number(x.io))) row.ioBytes = Number(x.io);

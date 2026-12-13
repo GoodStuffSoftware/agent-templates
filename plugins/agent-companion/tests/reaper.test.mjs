@@ -306,7 +306,7 @@ test('reaps.jsonl rotates at 512 KB to reaps.jsonl.1, the same way grants.jsonl 
 
 test('parseWinJson reads the Win32_Process JSON (pid, ppid, name, exe, cmd, /Date(ms)/, working set)', () => {
   const rows = parseWinJson(JSON.stringify([{ p: 5, pp: 1, n: 'node.exe', e: 'C:\\n\\node.exe', c: 'node x', w: 104857600, s: '/Date(1795312235661)/' }, { p: 6, pp: 1, n: 'System', e: null, c: null, w: null, s: null }]));
-  assert.deepEqual(rows[0], { pid: 5, ppid: 1, name: 'node.exe', exe: 'C:\\n\\node.exe', cmd: 'node x', creationTime: 1795312235661, memMb: 100 });
+  assert.deepEqual(rows[0], { pid: 5, ppid: 1, name: 'node.exe', exe: 'C:\\n\\node.exe', cmd: 'node x', creationTime: 1795312235661, memMb: 100, wsMb: 100 });
   assert.equal(rows[1].creationTime, null);
   assert.equal(rows[1].exe, '');
 });
