@@ -51,7 +51,7 @@ import { configDir, opt, stateFile, readJson, rolloutActive, writeTextAtomic, ap
 import { cloudRunnersRegistered, cloudRunnerForCwd, briefNamesRunnerRepo, cloudTestLineWithRunner } from './cloud-runners.mjs';
 import { legacySuppressed } from './knowledge-hook-mode.mjs';
 import { releaseWorkerRepeat } from './knowledge-builtins.mjs';
-import { regexProblem, timeLimited, regexTest } from './regex-safety.mjs';
+import { regexProblem, controlCharProblem, timeLimited, regexTest } from './regex-safety.mjs';
 
 export const RULES_VERSION = 1;
 export const SCOPES = ['user-prompt', 'always', 'session-start', 'spawn', 'event-turn'];
@@ -513,6 +513,22 @@ export function ruleProblems(rules = readRules().rules) {
   for (const r of rules) {
     if (r.refused && r.configuredOn) out.push({ id: r.id, reason: r.refused });
     if (r.afterRefused) out.push({ id: r.id, reason: r.afterRefused });
+  }
+  return out;
+}
+
+// Patterns that compile but cannot mean what the author wrote: a control character in `when` or `after.when` (JSON read \b as a
+// backspace). [{ id, field, reason }] for every rule, on or off, built-in or the operator's; empty when clean. Kept apart from
+// ruleProblems on purpose: the session-start notice counts that one as "switched on but off because validation refused it",
+// and a rule with a control character still loads and runs (it just never matches). Only lint and `add` use this.
+export function rulePatternFindings(rules = readRules().rules) {
+  const out = [];
+  for (const r of rules) {
+    const fields = [['when', r.when], ['after.when', r.after && typeof r.after === 'object' ? r.after.when : null]];
+    for (const [field, src] of fields) {
+      const c = typeof src === 'string' ? controlCharProblem(src) : null;
+      if (c) out.push({ id: r.id, field, reason: `${field} ${c.reason}` });
+    }
   }
   return out;
 }

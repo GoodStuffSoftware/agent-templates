@@ -17,15 +17,15 @@
 //   node rules.mjs disable <id>
 //   node rules.mjs remove <id>            # user rules only; a built-in is disabled, not removed
 //   node rules.mjs budget [--json]        # read-only: the session-start block per audience, used / cap, length of each rule
-//   node rules.mjs lint [--json]          # every rule configured on that validation refuses (bad when); exit 1 when any
+//   node rules.mjs lint [--json]          # every rule, on or off, whose when / after.when does not compile or holds a control character (JSON \b is a backspace; names the rule id and the fix); exit 1 when any
 //   node rules.mjs test "<text>" [--scope user-prompt] [--cwd <dir>]   # --cwd defaults to the current directory (the cloud-test rules gate on its repo)
 //   node rules.mjs test "<raw prompt>" --scope event-turn   # simulate an event turn (see skills/standing-rules)
 
 import { readFileSync } from 'node:fs';
-import { regexProblem } from '../hooks/lib/regex-safety.mjs';
+import { regexProblem, controlCharProblem } from '../hooks/lib/regex-safety.mjs';
 import {
   SCOPES, RULES_VERSION, rulesPath, readRules, appendUserRule, hasRawRuleEntry, setRuleEnabled, removeRuleEntry, matchRules, renderRules, effectiveRule, isEventTurn,
-  BUDGET_AUDIENCES, sessionStartBudget, sessionStartOverflow, overflowLine, ruleProblems, ruleWarnings, refusalNote, ruleTimeLimited,
+  BUDGET_AUDIENCES, sessionStartBudget, sessionStartOverflow, overflowLine, ruleProblems, rulePatternFindings, ruleWarnings, refusalNote, ruleTimeLimited,
 } from '../hooks/lib/rules.mjs';
 
 const argv = process.argv.slice(2);
@@ -160,6 +160,8 @@ try {
       if (when !== undefined) {
         const why = regexProblem(when);
         if (why) usageError(`--when ${why}`);
+        const ctl = controlCharProblem(when);
+        if (ctl) usageError(`--when ${ctl.reason}`);
       }
       if (scope === 'always') {
         console.error('rules add: WARNING — scope "always" is injected on every single UserPromptSubmit turn. That is paid for constantly; add a gate or use a narrower scope if you can.');
@@ -226,14 +228,16 @@ try {
 
     case 'lint': {
       const problems = ruleProblems();
+      const patterns = rulePatternFindings();
       const warnings = ruleWarnings();
-      if (has('--json')) console.log(JSON.stringify({ problems, warnings }, null, 2));
-      else if (!problems.length && !warnings.length) console.log('clean');
+      if (has('--json')) console.log(JSON.stringify({ problems, patterns, warnings }, null, 2));
+      else if (!problems.length && !patterns.length && !warnings.length) console.log('clean');
       else {
         for (const p of problems) console.log(`${p.id}: off (invalid: ${p.reason})`);
+        for (const p of patterns) console.log(`${p.id}: invalid ${p.field}: ${p.reason}`);
         for (const w of warnings) console.log(`${w.id}: warning: ${w.reason}`);
       }
-      process.exitCode = problems.length ? 1 : 0;
+      process.exitCode = problems.length || patterns.length ? 1 : 0;
       break;
     }
 

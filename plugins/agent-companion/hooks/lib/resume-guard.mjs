@@ -18,7 +18,7 @@
 // id substring match is far less likely to be what the caller meant.
 
 import { readdirSync, readFileSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, basename } from 'node:path';
 import { tailRecords, agentDefinition } from './context.mjs';
 
 export const TTL_MS = { '5m': 5 * 60 * 1000, '1h': 60 * 60 * 1000 };
@@ -40,9 +40,17 @@ export function normalizeTo(to) {
 export function resolveTarget(to, mainTranscriptPath) {
   const t = normalizeTo(to);
   if (!t || !mainTranscriptPath) return null;
-  const dir = join(dirname(String(mainTranscriptPath)), 'subagents');
+  // The app stores a session's workers in <projectDir>/<sessionId>/subagents/
+  // (sessionId = the main transcript's file name); the older layout put
+  // subagents/ directly beside the transcript. Try the current one first.
+  const main = String(mainTranscriptPath);
+  const base0 = dirname(main);
+  let dir = null;
   let entries;
-  try { entries = readdirSync(dir); } catch { return null; }
+  for (const cand of [join(base0, basename(main).replace(/\.jsonl$/, ''), 'subagents'), join(base0, 'subagents')]) {
+    try { entries = readdirSync(cand); dir = cand; break; } catch { /* try the next layout */ }
+  }
+  if (!dir) return null;
   let byId = null;
   for (const f of entries) {
     if (!f.endsWith('.meta.json')) continue;

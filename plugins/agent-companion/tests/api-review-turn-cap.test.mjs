@@ -63,6 +63,9 @@ test('reasonCode: maps the failure text to a code; a hint wins', () => {
   assert.equal(reasonCode('SDK: Reached maximum number of turns (30)'), 'max_turns');
   assert.equal(reasonCode('the working directory is at abc, not the range head def'), 'range_head');
   assert.equal(reasonCode('the review has no VERDICT line (stop_reason end_turn)'), 'no_verdict');
+  assert.equal(reasonCode('the model refused to review (stop_reason refusal, cyber); this is not a review; reply kept in /x/api-failed-replies/a.txt'), 'refusal');
+  assert.equal(reasonCode('timed out: no reply within 90 s on attempt 2 of 3 (turn 1); our own timeout, not a server error'), 'timeout');
+  assert.equal(reasonCode('timed out: no response for 10 minutes after 1 turn(s); falling back to the plan'), 'hung');
   assert.equal(reasonCode('cannot read the brief file (ENOENT)'), 'brief_file');
   assert.equal(reasonCode('something odd'), 'other');
   assert.equal(reasonCode('anything', 'too_large'), 'too_large');

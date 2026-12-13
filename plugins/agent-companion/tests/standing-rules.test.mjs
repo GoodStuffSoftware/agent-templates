@@ -1588,8 +1588,8 @@ test('A6: the plugin.json defaults for knowledge_check and knowledge_check_types
 
 // ---- a pattern never stops a rule (0.31.93) --------------------------------------------------------------------
 
-import { ruleProblems, ruleWarnings, effectiveRule, ruleTimeLimited, afterTimeLimited } from '../hooks/lib/rules.mjs';
-import { regexProblem, timeLimited, regexTest, resetRegexSafety, staticSafe, TRIAL_FILE } from '../hooks/lib/regex-safety.mjs';
+import { ruleProblems, rulePatternFindings, ruleWarnings, effectiveRule, ruleTimeLimited, afterTimeLimited } from '../hooks/lib/rules.mjs';
+import { regexProblem, controlCharProblem, timeLimited, regexTest, resetRegexSafety, staticSafe, TRIAL_FILE } from '../hooks/lib/regex-safety.mjs';
 import { existsSync as rfExists, readFileSync as rfRead } from 'node:fs';
 import { mkdirSync as rfMkdir } from 'node:fs';
 import { dirname as rfDirname } from 'node:path';
@@ -1837,6 +1837,65 @@ test('CLI: add refuses a non-compiling --when naming the field; a slow or very l
     assert.match(en.stderr, /when does not compile/);
     assert.equal(readRules().rules.find((x) => x.id === 'badre').configuredOn, false, 'stays off');
   } finally { cleanup(); }
+});
+
+// 0.36.18: a pattern typed with a JSON \b is a backspace, compiles, and never matches. The raw file text below is what an
+// operator writes by hand ("\b" inside a JSON string), not a JS string, so the test reads it the way the hook does.
+const RAW_BACKSPACE_FILE = '{"version":1,"rules":[{"id":"bs-rule","enabled":true,"scope":"user-prompt","when":"\\b(foo)\\b","then":"x"},'
+  + '{"id":"bs-after","enabled":false,"scope":"user-prompt","when":"foo","then":"x","activeFrom":"2000-01-01T00:00:00Z","after":{"when":"\\bbar"}},'
+  + '{"id":"fine-rule","enabled":true,"scope":"user-prompt","when":"\\\\b(foo)\\\\b","then":"x"}]}';
+
+test('lint: a rule whose pattern holds a backspace from JSON \\b exits 1 naming the rule, the field and the fix; a doubled backslash is clean', () => {
+  const { cleanup } = makeFixture();
+  try {
+    writeFileSync(rulesPath(), RAW_BACKSPACE_FILE);
+    const lint = runScript('scripts/rules.mjs', ['lint']);
+    assert.equal(lint.status, 1);
+    assert.match(lint.stdout, /bs-rule: invalid when: when has a backspace character \(U\+0008\) at position 0/);
+    assert.match(lint.stdout, /Fix: write \\\\b in standing-rules\.json/);
+    assert.match(lint.stdout, /bs-after: invalid after\.when: after\.when has a backspace character/, 'a switched-off rule and an after overlay are checked too');
+    assert.doesNotMatch(lint.stdout, /fine-rule/);
+    const json = JSON.parse(runScript('scripts/rules.mjs', ['lint', '--json']).stdout);
+    assert.deepEqual(json.patterns.map((p) => [p.id, p.field]), [['bs-rule', 'when'], ['bs-after', 'after.when']]);
+    seedRules([{ id: 'fine-rule', enabled: true, scope: 'user-prompt', when: '\\b(foo)\\b', then: 'x' }]);
+    const clean = runScript('scripts/rules.mjs', ['lint']);
+    assert.equal(clean.status, 0);
+    assert.match(clean.stdout, /clean/);
+  } finally { cleanup(); }
+});
+
+test('lint: the shipped built-in rules lint clean (no control character, all compile)', () => {
+  const { cleanup } = makeFixture();
+  try {
+    writeFileSync(rulesPath(), JSON.stringify({ version: 1, rules: [] }));
+    const lint = runScript('scripts/rules.mjs', ['lint']);
+    assert.equal(lint.status, 0, lint.stdout);
+    assert.deepEqual(rulePatternFindings(), []);
+  } finally { cleanup(); }
+});
+
+test('add --when refuses a control character naming the fix, and accepts the escaped word boundary', () => {
+  const { cleanup } = makeFixture();
+  try {
+    seedRules([okRule]);
+    const bad = runScript('scripts/rules.mjs', ['add', '--id', 'new-bs', '--scope', 'user-prompt', '--then', 'x', '--when', '\b(foo)\b']);
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /--when has a backspace character \(U\+0008\)/);
+    assert.match(bad.stderr, /Fix:/);
+    assert.equal(readRules().rules.some((r) => r.id === 'new-bs'), false, 'nothing was written');
+    const good = runScript('scripts/rules.mjs', ['add', '--id', 'new-wb', '--scope', 'user-prompt', '--then', 'x', '--when', '\\b(foo)\\b']);
+    assert.equal(good.status, 0, good.stderr);
+    assert.equal(readRules().rules.find((r) => r.id === 'new-wb').when, '\\b(foo)\\b');
+  } finally { cleanup(); }
+});
+
+test('controlCharProblem: backspace, form feed and other control characters are flagged; tab, newline and plain text are not', () => {
+  assert.equal(controlCharProblem('\\b(foo)\\b'), null);
+  assert.equal(controlCharProblem('a\tb\nc\r'), null);
+  assert.equal(controlCharProblem(undefined), null);
+  assert.match(controlCharProblem('x\b').reason, /backspace character \(U\+0008\) at position 1/);
+  assert.match(controlCharProblem('\f').reason, /form feed/);
+  assert.match(controlCharProblem('a\u0001').reason, /control character \(U\+0001\)/);
 });
 
 test('session-start notice: one line for the main session when a rule is refused, nothing when all is valid, never for a worker', () => {
