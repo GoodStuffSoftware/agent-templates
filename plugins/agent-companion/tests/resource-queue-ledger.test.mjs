@@ -868,6 +868,7 @@ test('lease heartbeat: the sidecar file is rewritten by a beat and the lease rec
 
 // ---------------------------------------------------------------- leg 2: backfill, sweep on status, tombstone
 
+import * as fs0 from 'node:fs';
 import { readdirSync as lsDir, writeFileSync as putFile } from 'node:fs';
 import { join as joinPath } from 'node:path';
 import { BACKFILL_MAX_PASSES } from '../scripts/ci-budget.mjs';
@@ -883,7 +884,7 @@ test('backfill: a small box ticket goes first when the blocked head still fits a
     const c = await w.acq({ box: 3, label: 'C' }); // 10 - 2 - 3 = 5 >= 4: cannot delay B
     assert.equal(c.units, 3, 'C backfilled');
     c.release();
-    const pD = w.acq({ box: 5, label: 'D' }); // 10 - 2 - 5 = 3 < 4: would delay B
+    const pD = w.acq({ box: 7, label: 'D' }); // fits now (8 free), but A gives back its box 2 with the slot: 10 - 7 = 3 < 4, would delay B
     await settle();
     assert.equal(w.tickets().length, 2, 'D waits behind B');
     a.release();
@@ -892,7 +893,7 @@ test('backfill: a small box ticket goes first when the blocked head still fits a
   } finally { w.done(); }
 });
 
-test('backfill: an exclusive lane stays strict FIFO, and a head passed over the bound blocks backfill', async () => {
+test('backfill: an exclusive lane stays strict FIFO, and a box job that cannot delay a head at the pass bound still goes ahead', async () => {
   const w = makeWorld({ budget: 10 });
   try {
     const order = [];
@@ -908,13 +909,19 @@ test('backfill: an exclusive lane stays strict FIFO, and a head passed over the 
     const a2 = await w.acq({ box: 2, resources: { 'app-e2e': 1 }, label: 'A2' });
     const pH = w.acq({ box: 2, resources: { 'app-e2e': 1 }, label: 'H' });
     await settle();
-    putFile(joinPath(w.dir, `ticket-${headTicket(w)}.passed`), String(BACKFILL_MAX_PASSES));
+    const headId = headTicket(w);
+    putFile(joinPath(w.dir, `ticket-${headId}.passed`), String(BACKFILL_MAX_PASSES));
     w.t += 1;
     const pS = w.acq({ box: 1, label: 'S' });
     await settle();
-    assert.equal(w.tickets().length, 2, 'S is not backfilled past a head at the bound');
+    // S cannot delay H (a2 gives back its box 2 with the slot, so H still has its box), so the pass cap does not stop it.
+    const s = await pS;
+    assert.equal(s.units, 1, 'S is granted while H still waits');
+    assert.equal(w.tickets().length, 1, 'only H is still waiting');
+    assert.equal(Number(fs0.readFileSync(joinPath(w.dir, `ticket-${headId}.passed`), 'utf8')), BACKFILL_MAX_PASSES, 'H passed count stays at the bound');
+    s.release();
     a2.release();
-    (await pH).release(); (await pS).release();
+    (await pH).release();
   } finally { w.done(); }
 });
 
