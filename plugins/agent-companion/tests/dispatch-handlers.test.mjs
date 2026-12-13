@@ -15,7 +15,7 @@ const PREFIX = '${CLAUDE_PLUGIN_ROOT}/hooks/';
 const GROUPS = ['rules', 'start'];
 const OWNERS = { 'spawn-guard.mjs': '^Agent$', 'bash-tail.mjs': '^(Bash|PowerShell)$', 'read-cap.mjs': '^Read$' };
 
-import { foldRegistryRows } from '../scripts/lib/dispatch-equivalence.mjs';
+import { foldRegistryRows, REMOVED_SCRIPTS } from '../scripts/lib/dispatch-equivalence.mjs';
 const rows = foldRegistryRows(JSON.parse(fs.readFileSync(path.join(HOOKS, 'handlers.json'), 'utf8')));
 const hooksJson = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'hooks-0.36.2.json'), 'utf8'));
 
@@ -24,7 +24,10 @@ function flatten() {
   const out = [];
   for (const [event, groups] of Object.entries(hooksJson.hooks)) {
     for (const g of groups) {
-      for (const x of g.hooks) out.push({ event, matcher: g.matcher, x });
+      for (const x of g.hooks) {
+        if (REMOVED_SCRIPTS.some((s) => String(x.args[0]).endsWith('/' + s))) continue; // removed from the registry in 0.36.18
+        out.push({ event, matcher: g.matcher, x });
+      }
     }
   }
   return out;
@@ -33,7 +36,7 @@ function flatten() {
 test('row count equals the frozen 0.36.2 handler count, none missing, none extra', () => {
   const flat = flatten();
   assert.equal(rows.length, flat.length);
-  assert.equal(rows.length, 78);
+  assert.equal(rows.length, 78 - REMOVED_SCRIPTS.length);
 });
 
 test('rows equal the frozen 0.36.2 entries field for field, in order', () => {

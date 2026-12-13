@@ -1,14 +1,9 @@
-// Three advisory PreToolUse notes: UI sign-off check, windowsHide check, chip
-// check. Pure matchers plus a tiny once-per-key state file. Never blocks.
+// Advisory PreToolUse note for the windowsHide check (window_check). Pure matcher plus a tiny once-per-key state file. Never blocks.
 import { join } from 'node:path';
 import { readFileSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { stateDir, writeTextAtomic } from './context.mjs';
 
-export const PUBLISH_NOTE = 'Publish check: before this goes to the operator, (1) capture it at a narrow width (about 360 px) and look for overflow; (2) exercise every input and button once; (3) for a sign-off, attach the screenshot or the dev URL, not a description.';
 export const WINDOW_NOTE = 'This code starts a child process without windowsHide: true. On this machine every spawn, exec and fork must set it (it is mandatory with detached: true), or a console window opens on the operator\'s desktop.';
-export const CHIP_NOTE = 'Chip check: if you hold this context and are free, do the follow-up yourself. A chip is for work that needs a different folder, effort or model, or that runs longer than this session should stay open.';
-
-export const ARTIFACT_WINDOW_MS = 30 * 60 * 1000;
 
 // ---- once-per-key state: state/<dir>/<sid>.json = { key: epochMs } ----
 function safeSid(sid) { return String(sid || 'unknown').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80); }
@@ -46,37 +41,6 @@ export function claim(dir, sid, key, { now = Date.now(), windowMs = Infinity } =
   writeTextAtomic(file, JSON.stringify(map));
   pruneClaims(join(stateDir(), dir), { now, keep: `${safeSid(sid)}.json` });
   return true;
-}
-
-// ---- F8 ----
-const SIGNOFF_RE = /\b(approve|approval|sign.?off|look good|ok to (merge|ship|land))\b/i;
-const UI_RE = /\b(ui|ux|design|screen|modal|page|layout|popup|mockup|desk)\b/i;
-
-function questionText(input) {
-  if (!input || typeof input !== 'object') return '';
-  const parts = [];
-  if (typeof input.question === 'string') parts.push(input.question);
-  if (Array.isArray(input.questions)) {
-    for (const q of input.questions) {
-      if (q && typeof q === 'object') {
-        if (typeof q.question === 'string') parts.push(q.question);
-        if (typeof q.header === 'string') parts.push(q.header);
-      }
-    }
-  }
-  return parts.join('\n');
-}
-export function signoffQuestion(input) {
-  const t = questionText(input);
-  return SIGNOFF_RE.test(t) && UI_RE.test(t);
-}
-export function artifactKey(input) {
-  if (input && typeof input === 'object') {
-    for (const k of ['id', 'artifact_id', 'artifactId', 'name', 'title']) {
-      if (typeof input[k] === 'string' && input[k]) return `${k}:${input[k]}`.slice(0, 200);
-    }
-  }
-  return 'artifact';
 }
 
 // ---- F11 ----
@@ -135,6 +99,3 @@ export function addsUnhiddenSpawn(text, context = text) {
   }
   return false;
 }
-
-// ---- F13 ----
-export const isSpawnTask = (name) => typeof name === 'string' && /^mcp__.*spawn_task$/.test(name);

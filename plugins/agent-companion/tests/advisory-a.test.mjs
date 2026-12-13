@@ -1,4 +1,4 @@
-// Advisory hooks publish-check, window-check, chip-check. Synthetic fixtures only;
+// Advisory hook window-check (publish-check and chip-check were removed; see removed-hooks.test.mjs). Synthetic fixtures only;
 // every state file lands in a temp home.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -6,7 +6,7 @@ import { readFileSync, writeFileSync, existsSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, PLUGIN_ROOT } from './helpers.mjs';
 import {
-  PUBLISH_NOTE, WINDOW_NOTE, CHIP_NOTE, claim, stateFilePath, CLAIM_KEEP_MS, addsUnhiddenSpawn, signoffQuestion, isSpawnTask,
+  WINDOW_NOTE, claim, stateFilePath, CLAIM_KEEP_MS, addsUnhiddenSpawn,
 } from '../hooks/lib/advisory-a.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
 
@@ -14,46 +14,19 @@ const note = (r) => r.json && r.json.hookSpecificOutput && r.json.hookSpecificOu
 const quiet = (r) => { assert.equal(r.status, 0); assert.equal(r.stdout.trim(), ''); };
 const OFF = (k) => ({ env: { [`CLAUDE_PLUGIN_OPTION_${k}`]: 'false' } });
 
-test('hooks.json registers the three hooks with the right matchers', () => {
+test('hooks.json registers window-check with its matcher and option', () => {
   const j = hooksConfig();
   const find = (f) => j.hooks.PreToolUse.find((e) => e.hooks.some((h) => h.args.some((a) => a.endsWith(f))));
-  assert.equal(find('publish-check.mjs').matcher, '^(Artifact|AskUserQuestion)$');
   assert.equal(find('window-check.mjs').matcher, '^(Write|Edit)$');
-  assert.equal(find('chip-check.mjs').matcher, '^mcp__.*spawn_task$');
   const pj = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin/plugin.json'), 'utf8'));
   const opts = pj.userConfig || pj.options || {};
-  for (const k of ['publish_check', 'window_check', 'chip_check']) assert.equal(opts[k].default, true);
+  assert.equal(opts.window_check.default, true);
 });
 
-test('note lengths stay short', () => {
-  for (const n of [PUBLISH_NOTE, WINDOW_NOTE, CHIP_NOTE]) assert.ok(n.length < 300);
+test('note length stays short', () => {
+  assert.ok(WINDOW_NOTE.length < 300);
 });
 
-// ---- F8 ----
-test('publish-check: cut in 0.36.1, silent for Artifact and sign-off questions', () => {
-  const fx = makeFixture();
-  try {
-    quiet(runHook('hooks/publish-check.mjs', { session_id: 's1', tool_name: 'Artifact', tool_input: { id: 'a1' } }));
-    quiet(runHook('hooks/publish-check.mjs', { session_id: 's1', tool_name: 'AskUserQuestion', tool_input: { questions: [{ question: 'Does the new settings screen look good, ok to ship?' }] } }));
-  } finally { fx.cleanup(); }
-});
-
-test('publish-check: option off, garbage payload, other tools stay silent', () => {
-  const fx = makeFixture();
-  try {
-    quiet(runHook('hooks/publish-check.mjs', { session_id: 's1', tool_name: 'Artifact', tool_input: {} }, OFF('PUBLISH_CHECK')));
-    quiet(runHook('hooks/publish-check.mjs', undefined));
-    quiet(runHook('hooks/publish-check.mjs', { session_id: 's1', tool_name: 'Bash', tool_input: {} }));
-  } finally { fx.cleanup(); }
-});
-
-test('signoffQuestion matcher precision', () => {
-  assert.equal(signoffQuestion({ question: 'Approve the new popup?' }), true);
-  assert.equal(signoffQuestion({ question: 'Approve the migration?' }), false);
-  assert.equal(signoffQuestion(null), false);
-});
-
-// ---- F11 ----
 test('addsUnhiddenSpawn: flags and passes', () => {
   const mod = 'node:child_process'; // not a literal import line: the windowsHide scan would read one as a real import
   const cp = `import { spawn } from '${mod}';\n`;
@@ -139,25 +112,8 @@ test('window-check: status-checks.jsonl rows on the firing path only (shown, the
   } finally { fx.cleanup(); }
 });
 
-// ---- F13 ----
-test('chip-check: cut in 0.36.1, stays silent and accepts the option', () => {
-  const fx = makeFixture();
-  try {
-    const p = { session_id: 's1', tool_name: 'mcp__ccd_session__spawn_task', tool_input: { title: 't' } };
-    quiet(runHook('hooks/chip-check.mjs', p));
-    quiet(runHook('hooks/chip-check.mjs', { ...p, session_id: 's5' }, OFF('CHIP_CHECK')));
-    quiet(runHook('hooks/chip-check.mjs', undefined));
-  } finally { fx.cleanup(); }
-});
-
-test('isSpawnTask', () => {
-  assert.equal(isSpawnTask('mcp__ccd_session__spawn_task'), true);
-  assert.equal(isSpawnTask('spawn_task'), false);
-  assert.equal(isSpawnTask(undefined), false);
-});
-
 test('hooks import no child_process', () => {
-  for (const f of ['publish-check', 'window-check', 'chip-check']) {
+  for (const f of ['window-check']) {
     const src = readFileSync(join(PLUGIN_ROOT, 'hooks', `${f}.mjs`), 'utf8');
     assert.ok(!/from 'node:child_process'|require\('child_process'\)/.test(src));
   }
