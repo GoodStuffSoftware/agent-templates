@@ -9,12 +9,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import './isolate.mjs';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, cpus } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { makeRateGate, CANCEL_EXIT } from '../scripts/resource-queue.mjs';
 import { ensureHelper } from '../scripts/lib/win-proc.mjs';
+import { slowCapOf } from '../scripts/lib/resource-rules.mjs';
 import { cancelFile, slowFile, ctlFile } from '../scripts/lib/run-control.mjs';
 
 const CLI = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'resource-queue.mjs');
@@ -35,34 +36,34 @@ const fakeJob = ({ refuse = [] } = {}) => {
   };
 };
 
-test('rate gate: slow sets weight 1 through the job rate; the rate step cannot raise it while slow; off gives back what the step wants', async () => {
-  const job = fakeJob(); const g = makeRateGate(() => job);
+test('rate gate: slow sets a cap through the job rate; the rate step cannot loosen it while slow; off gives back what the step wants', async () => {
+  const job = fakeJob(); const g = makeRateGate(() => job, { slowCap: 300 });
   assert.equal((await g.setSlow(true)).ok, true);
-  assert.deepEqual(job.calls, ['weight1']);
+  assert.deepEqual(job.calls, ['cap300']);
   assert.equal(g.slow, true);
-  // the rate step asks for "back to neutral" (null) and then for weight 1 again: nothing reaches the job, both are remembered
+  // the rate step asks for "back to neutral" (null) and then for weight 1 again: the cap stays, both are remembered
   assert.equal((await g.jobRate(null)).ok, true);
   assert.equal((await g.jobRate({ weight: 1 })).ok, true);
   assert.equal((await g.jobRate(null)).ok, true);
-  assert.deepEqual(job.calls, ['weight1']);
+  assert.equal(job.calls.every((c) => c === 'cap300'), true, `only the slow cap reaches the job: ${job.calls}`);
   assert.equal((await g.setSlow(false)).ok, true);
-  assert.deepEqual(job.calls, ['weight1', 'none'], 'off gives back what the rate step wants now: nothing');
+  assert.equal(job.calls.at(-1), 'none', 'off gives back what the rate step wants now: nothing');
   assert.equal(g.slow, false);
   // not slow: the rate step goes straight through
   await g.jobRate({ weight: 1 });
-  assert.deepEqual(job.calls, ['weight1', 'none', 'weight1']);
+  assert.equal(job.calls.at(-1), 'weight1');
 });
 
 test('rate gate: slow off restores the rate step\'s own weight 1 when the job is over its size', async () => {
-  const job = fakeJob(); const g = makeRateGate(() => job);
+  const job = fakeJob(); const g = makeRateGate(() => job, { slowCap: 300 });
   await g.jobRate({ weight: 1 }); // the step demoted the job first
   await g.setSlow(true);
   await g.setSlow(false);
-  assert.deepEqual(job.calls, ['weight1', 'weight1', 'weight1']); // the meter itself skips an unchanged rate; the gate asks, the meter decides
+  assert.deepEqual(job.calls.filter((c, i) => i === 0 || c !== job.calls[i - 1]), ['weight1', 'cap300', 'weight1']); // the weight waited while slow, then came back
 });
 
 test('rate gate: a refused slow-down leaves the job as it was; a refused slow-off stays slow and is tried again', async () => {
-  const job = fakeJob({ refuse: [1, 3] }); const g = makeRateGate(() => job);
+  const job = fakeJob({ refuse: [1, 3] }); const g = makeRateGate(() => job, { slowCap: 300 });
   assert.equal((await g.setSlow(true)).ok, false);
   assert.equal(g.slow, false);
   assert.equal((await g.setSlow(true)).ok, true); // second request: accepted
@@ -74,13 +75,13 @@ test('rate gate: a refused slow-down leaves the job as it was; a refused slow-of
   assert.equal(g.slow, false);
 });
 
-test('rate gate: a cap from the rate step is never replaced by weight 1; no job meter is a value, not a throw', async () => {
-  const job = fakeJob(); const g = makeRateGate(() => job);
+test('rate gate: the tighter of slow\'s cap and the rate step\'s cap holds; no job meter is a value, not a throw', async () => {
+  const job = fakeJob(); const g = makeRateGate(() => job, { slowCap: 800 });
   await g.jobRate({ cap: 500 });
   assert.equal((await g.setSlow(true)).ok, true);
-  assert.deepEqual(job.calls, ['cap500'], 'the cap holds; weight 1 would have loosened it');
+  assert.equal(job.calls.at(-1), 'cap500', 'the tighter cap holds');
   await g.setSlow(false);
-  assert.deepEqual(job.calls, ['cap500', 'cap500']);
+  assert.equal(job.calls.at(-1), 'cap500');
   const none = makeRateGate(() => null);
   assert.equal((await none.setSlow(true)).ok, false);
   assert.equal((await none.jobRate({ weight: 1 })).ok, false);
@@ -241,11 +242,13 @@ test('slow down and normal speed: seen in .ctl and in the helper requests; the j
     assert.equal(helperLines().some((l) => l.startsWith('jobrate')), false, 'no rate request before anyone asks');
     writeFileSync(slowFile(r.ledger, id), JSON.stringify({ at: Date.now(), by: 'operator' }));
     await waitFor(() => readJson(ctlFile(r.ledger, id))?.slow === true, '.ctl slow true');
-    assert.ok(helperLines().includes('jobrate weight 1'), `helper got "jobrate weight 1": ${helperLines().filter((l) => l.startsWith('jobrate'))}`);
+    const slowReq = `jobrate cap ${slowCapOf({}, cpus().length).cap}`;
+    assert.ok(helperLines().includes(slowReq), `helper got "${slowReq}": ${helperLines().filter((l) => l.startsWith('jobrate'))}`);
+    assert.equal(readJson(ctlFile(r.ledger, id)).slowCores, 1, '.ctl says how many cores');
     rmSync(slowFile(r.ledger, id));
     await waitFor(() => readJson(ctlFile(r.ledger, id))?.slow === false, '.ctl slow false');
     const rates = helperLines().filter((l) => l.startsWith('jobrate'));
-    assert.deepEqual(rates, ['jobrate weight 1', 'jobrate off 0'], 'one request to slow down, one to go back to normal');
+    assert.deepEqual(rates, [slowReq, 'jobrate off 0'], 'one request to slow down, one to go back to normal');
     assert.equal(readJson(ctlFile(r.ledger, id)).state, 'running', 'a slow-down is not a cancel');
     writeFileSync(r.file('stop.txt'), 'x');
     const { code } = await exited;

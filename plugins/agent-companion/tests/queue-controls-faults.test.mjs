@@ -17,6 +17,7 @@ const MIN = 60_000;
 const NO_RULES = { version: 1, resources: {}, classes: [], rules: [] };
 const STALE = 90_000;
 const FULL_RUN_TEXT = "A full test run can't be paused or cancelled here.";
+const FULL_MOVE_TEXT = "A full test run can't be moved here.";
 
 function world(extra = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'rq-flt-'));
@@ -325,17 +326,18 @@ test('cancel setter: a lock held by a live process makes it answer busy within t
 
 // ---------------------------------------------------------------- 5: full runs are not controllable
 
-test('full run: no ctl in status, pause and cancel answer full-run, order no-ctl, and write nothing', () => {
+test('full run: no ctl in status, pause, cancel and order answer full-run, and write nothing', () => {
   const w = world();
   try {
     const id = oldTicket(w, 777, { kind: 'full', boxUnits: 1, resources: {}, ctl: 1, desired: 4 });
     const q = w.status({ sweep: false }).queue.find((x) => x.id === id);
     assert.ok(q, 'the full run is listed');
     assert.equal(q.ctl, 0, 'status shows no controls for it');
-    for (const [r, code] of [[setTicketPause(w.opts(), id), 'full-run'], [setTicketOrder(w.opts(), id, { front: true }), 'no-ctl'], [setTicketCancel(w.opts(), id), 'full-run']]) {
+    const orderAnswer = setTicketOrder(w.opts(), id, { front: true });
+    for (const [r, code] of [[setTicketPause(w.opts(), id), 'full-run'], [orderAnswer, 'full-run'], [setTicketCancel(w.opts(), id), 'full-run']]) {
       assert.equal(r.ok, false);
       assert.equal(r.code, code);
-      if (code === 'full-run') assert.equal(r.error, FULL_RUN_TEXT);
+      assert.equal(r.error, r === orderAnswer ? FULL_MOVE_TEXT : FULL_RUN_TEXT);
     }
     assert.deepEqual(w.files(/^ticket-[0-9a-f]+\.(paused|order|cancel)$/), []);
   } finally { w.done(); }
@@ -397,14 +399,15 @@ test('full run: a current full run obeys the stop, so the stop does not count it
   } finally { w.done(); }
 });
 
-test('full run: pause and cancel answer full-run with their own sentence, order keeps no-ctl', () => {
+test('full run: pause and cancel answer full-run with their own sentence, order with its own', () => {
   const w = world();
   try {
     withWaitingFull(w, (id) => {
       for (const r of [setTicketPause(w.opts(), id), setTicketCancel(w.opts(), id)]) {
         assert.deepEqual([r.ok, r.code, r.error], [false, 'full-run', FULL_RUN_TEXT]);
       }
-      assert.equal(setTicketOrder(w.opts(), id, { front: true }).code, 'no-ctl');
+      const o = setTicketOrder(w.opts(), id, { front: true });
+      assert.deepEqual([o.ok, o.code, o.error], [false, 'full-run', FULL_MOVE_TEXT]);
       assert.deepEqual(w.files(/^ticket-[0-9a-f]+\.(paused|order|cancel)$/), []);
     });
   } finally { w.done(); }

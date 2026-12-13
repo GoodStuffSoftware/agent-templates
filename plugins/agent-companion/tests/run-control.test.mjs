@@ -91,7 +91,7 @@ function harness(opts = {}) {
   const helper = opts.noHelper ? null : { pid: HELPER, dead: false, jobQuery: async () => { world.jobQueries += 1; if (opts.queryFails) return null; return { ok: true, pids: [...world.members].filter((p) => world.rows.some((r) => r.pid === p)) }; } };
   const slowCalls = [];
   const rc = createRunControl({
-    dir, id: 'a1', startedAt: T0, helper, job: opts.noJob ? null : { name: 'Local\\ac-test-job' }, platform: opts.platform ?? 'win32',
+    dir, id: 'a1', slowCores: 1, startedAt: T0, helper, job: opts.noJob ? null : { name: 'Local\\ac-test-job' }, platform: opts.platform ?? 'win32',
     snapshot: async () => { world.reads += 1; return opts.noTable ? null : world.rows.map((r) => ({ ...r })); },
     endProcesses: async (list) => {
       world.calls.push(list.map((e) => e.pid));
@@ -318,14 +318,27 @@ test('slow: setSlow once per change, written into .ctl; goes back to normal befo
   } finally { h.done(); }
 });
 
-test('slow: a refused change is tried again at the next check; no setSlow means can.slow false', async () => {
+test('slow: a refusal shows can.slow false with a sentence and is asked again only after the request is withdrawn; no setSlow means can.slow false', async () => {
   const h = harness({ slowFails: [true, true] });
   try {
     h.rc.start();
     writeFileSync(slowFile(h.dir, 'a1'), '{}');
-    await h.fire(); assert.equal(ctl(h.dir, 'a1').slow, false);
-    await h.fire(); assert.equal(ctl(h.dir, 'a1').slow, false);
-    await h.fire(); assert.equal(ctl(h.dir, 'a1').slow, true);
+    await h.fire();
+    assert.equal(ctl(h.dir, 'a1').slow, false);
+    assert.deepEqual(ctl(h.dir, 'a1').can, { cancel: true, slow: false }, 'a refusal: can.slow false');
+    assert.equal(ctl(h.dir, 'a1').why.slow, WHY.slowRefused);
+    await h.fire();
+    assert.deepEqual(h.slowCalls, [true], 'not asked again while the request stands');
+    rmSync(slowFile(h.dir, 'a1'));
+    await h.fire();
+    assert.deepEqual(ctl(h.dir, 'a1').can, { cancel: true, slow: true }, 'withdrawn: it can be asked again');
+    writeFileSync(slowFile(h.dir, 'a1'), '{}');
+    await h.fire(); assert.equal(ctl(h.dir, 'a1').slow, false, 'second refusal');
+    rmSync(slowFile(h.dir, 'a1'));
+    await h.fire();
+    writeFileSync(slowFile(h.dir, 'a1'), '{}');
+    await h.fire(); assert.equal(ctl(h.dir, 'a1').slow, true, 'accepted');
+    assert.equal(ctl(h.dir, 'a1').slowCores, 1);
     assert.deepEqual(h.slowCalls, [true, true, true]);
   } finally { h.done(); }
   const g = harness({ noSetSlow: true });

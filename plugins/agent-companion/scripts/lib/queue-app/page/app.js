@@ -521,7 +521,7 @@ if (typeof document !== 'undefined') (() => {
 
   // ---------- controls of a running job: Slow down / Normal speed, and Cancel with its question ----------
 
-  const SLOW_HINT = 'It keeps running with very little processor time and keeps its place in the queue.';
+  const SLOW_HINT = 'It keeps running with very little processor time and keeps its place in the queue.'; // only when the job's wrapper did not say how many cores
   const RUN_ASK = 'Cancel this job? Everything it started ends now and its work so far is lost.';
 
   function runMark(job) {
@@ -546,7 +546,8 @@ if (typeof document !== 'undefined') (() => {
     const showNormal = on && can.normal === true && !cancelling;
     if (app.ask === job.id && !showCancel) app.ask = null; // the job ended, is being cancelled or cannot be cancelled now: no question left to ask
     const asking = app.ask === job.id;
-    const sig = JSON.stringify([showSlow, showNormal, showCancel]);
+    const hint = typeof c.hint === 'string' && c.hint ? c.hint : '';
+    const sig = JSON.stringify([showSlow, showNormal, showCancel, hint]);
     const btns = li.querySelector('.ctl-btns');
     const askBox = li.querySelector('.ctl-ask');
     const hadAsk = document.activeElement && askBox.contains(document.activeElement);
@@ -563,10 +564,14 @@ if (typeof document !== 'undefined') (() => {
       const items = [];
       if (showSlow) { // the button with its one line under it, so the line reads as the button's own
         const g = el('div', 'ctl-slow');
-        g.append(make('slow-run', 'Slow down', 'btn'), el('p', 'ctl-hint muted small', SLOW_HINT));
+        g.append(make('slow-run', 'Slow down', 'btn'), el('p', 'ctl-hint muted small', hint || SLOW_HINT));
         items.push(g);
       }
-      if (showNormal) items.push(make('normal-run', 'Normal speed', 'btn'));
+      if (showNormal && hint) { // the same wording once it is on
+        const g = el('div', 'ctl-slow');
+        g.append(make('normal-run', 'Normal speed', 'btn'), el('p', 'ctl-hint muted small', hint));
+        items.push(g);
+      } else if (showNormal) items.push(make('normal-run', 'Normal speed', 'btn'));
       if (showCancel) items.push(make('cancel-run', 'Cancel', 'btn btn-cancel'));
       btns.replaceChildren(...items);
       if (had) { const again = btns.querySelector('[data-act="' + had + '"]'); (again || btns.querySelector('button') || li.querySelector('summary')).focus({ preventScroll: true }); }

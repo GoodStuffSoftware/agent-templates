@@ -230,12 +230,12 @@ test('status: a holder with a .ctl gets control; one without gets none; a broken
     const b = w.lease(902);
     assert.equal('control' in w.holder(a.id, { sweep: false }), false, 'no .ctl: nothing added to the holder');
     w.ctl(a.id, {
-      state: 'cancelling', can: { cancel: true, slow: false }, why: { cancel: null, slow: 'Not on this PC.' }, slow: true,
+      state: 'cancelling', can: { cancel: true, slow: false }, why: { cancel: null, slow: 'Not on this PC.' }, slow: true, slowCores: 2.456,
       left: [{ pid: 4242, name: 'node.exe' }, 'junk'], spared: [{ pid: 77, name: 'x'.repeat(100) }, 5, null],
     });
     w.write(`lease-${b.id}.ctl`, '[1,');
     assert.deepEqual(w.holder(a.id, { sweep: false }).control, {
-      state: 'cancelling', can: { cancel: true, slow: false }, why: { cancel: null, slow: 'Not on this PC.' }, slow: true, left: [{ pid: 4242, name: 'node.exe' }], spared: [{ pid: 77, name: 'x'.repeat(80) }],
+      state: 'cancelling', can: { cancel: true, slow: false }, why: { cancel: null, slow: 'Not on this PC.' }, slow: true, slowCores: 2.46, left: [{ pid: 4242, name: 'node.exe' }], spared: [{ pid: 77, name: 'x'.repeat(80) }],
     });
     assert.equal('control' in w.holder(b.id, { sweep: false }), false);
   } finally { w.done(); }
