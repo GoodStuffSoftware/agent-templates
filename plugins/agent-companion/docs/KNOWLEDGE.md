@@ -203,3 +203,30 @@ Savings are counted net of extra turns and rework, never as chars removed.
 - Run only the tests for files you touched; the lead runs the full suite once for the release.
 - Public repo: nothing private in files or commit messages (no operator names, personal paths, account ids, private project names).
 - Out of scope: rewriting the operator's own files; deleting anything (supersede or retire only).
+
+## The repeat list
+
+A worker's `LESSON:` line is not a rule. It goes into a log, `knowledge-lessons.jsonl`, beside `knowledge.json`. Nothing reads the log back into a brief or a session. A plain script, with no model call, turns the repeats into a list that the maintainer reads when planning a release.
+
+How the list is built (`scripts/lib/knowledge-repeats.mjs`):
+
+- It takes the log rows of the last 28 days. Rows that `archive-lessons` moved from the rule store count by their `at`.
+- Two rows are one problem when their texts are alike (`similarity` of at least 0.35) and they name the same anchor (a code span, a file or a command). Everything linked to them joins the group.
+- A group becomes an item only when at least two different lead sessions reported it. Several workers of one session count as one lead. At most ten items stay, ordered by leads and then reports.
+- Each item has a short key, the clearest report, the number of leads and reports, first and last date, projects, a likely cost per week, a suggested permanent fix, and `operator only` when the text is about a guard, hook, check or permission.
+- The cost is reports per week times 0.13 units, shown as a share of one account's weekly limit (28.6 units are 1%). Both numbers were measured by the maintainer on 2026-12-13 over 14 days of transcripts on one Windows machine. The output says "rough estimate" and is a guide only.
+- The weekly feature ledger run also writes `<state>/ledger/repeats-<date>.json`. A failure there never stops the ledger. Nothing is printed into a session.
+
+Commands:
+
+```text
+node scripts/knowledge.mjs repeats [--days n] [--json]
+node scripts/knowledge.mjs repeats --fixed <key> --how "<what was done>"
+node scripts/knowledge.mjs archive-lessons [--apply | --undo] [--store <file>]
+```
+
+`repeats --fixed` records a permanent fix in `knowledge-fixes.jsonl` beside the log. A fixed item leaves the list. It comes back, marked "came back after the fix of <date>", when two leads report it again later. The last line of the list says how many fixes are recorded.
+
+`archive-lessons` moves every record with `source.by` set to `agent` out of the rule store into the log, whatever its status. Without a flag it is a dry run that prints counts and sizes. `--apply` first writes a backup folder next to the store, then moves the records; the other records stay exactly as they are. `--undo` puts them back and keeps everything added since. Use `--store <file>` to try it on a copy.
+
+Rule for this part: if the list has led to no permanent fix within four weeks of the release of 0.36.20, the capture part is removed too, including the `LESSON:` line in worker briefs.

@@ -1,0 +1,172 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { writeFileSync, readFileSync, mkdtempSync, rmSync, existsSync, readdirSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { main } from '../scripts/lib/knowledge-cli.mjs';
+import { planArchive, applyArchive, undoArchive } from '../scripts/lib/knowledge-archive.mjs';
+import { logPathFor, readLessons, appendLessons } from '../hooks/lib/knowledge-lesson-log.mjs';
+import { editKnowledge } from '../hooks/lib/knowledge-store.mjs';
+process.env.AGENT_COMPANION_KNOWLEDGE_BUILTINS = 'off';
+
+const op = (id, o = {}) => ({ id, text: `Operator rule ${id}: check the thing before you run the thing.`, kind: 'rule', enforce: 'inform', status: 'active', scope: { level: 'global' }, triggers: [], source: { by: 'operator', at: '2026-11-01T10:00:00.000Z' }, ...o });
+const ag = (id, status = 'pending', o = {}) => ({ id, text: `Lesson ${id}: a worker saw a failure with a command.`, kind: 'lesson', enforce: 'inform', status, scope: { level: 'project', projects: ['alpha'] }, triggers: [], source: { by: 'agent', at: '2026-12-01T10:00:00.000Z', quote: 'q' }, ...o });
+const mixed = () => [op('o1'), ag('a1'), ag('a2', 'retired'), op('o2', { status: 'superseded' }), ag('a3', 'superseded'), op('o3', { extra: { keep: [1, 2] } }), ag('a4')];
+
+function fx(records) {
+  const dir = mkdtempSync(join(tmpdir(), 'ac-archive-'));
+  const store = join(dir, 'knowledge.json');
+  writeFileSync(store, `${JSON.stringify({ version: 1, records }, null, 2)}\n`);
+  return { dir, store, log: logPathFor(store), done: () => rmSync(dir, { recursive: true, force: true }) };
+}
+const recs = (store) => JSON.parse(readFileSync(store, 'utf8')).records;
+const operators = (rs) => rs.filter((r) => r.source?.by !== 'agent');
+async function cli(...argv) {
+  const out = []; const err = [];
+  const code = await main(argv, { out: (l) => out.push(l), err: (l) => err.push(l) });
+  return { code, out: out.join('\n'), err: err.join('\n') };
+}
+
+test('dry run writes nothing and reports counts and sizes; --help reads and writes nothing', async () => {
+  const f = fx(mixed());
+  try {
+    const before = readFileSync(f.store, 'utf8');
+    const r = await cli('archive-lessons', '--store', f.store);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /would move 4/);
+    assert.match(r.out, /would keep 3/);
+    assert.match(r.out, /dry run/);
+    assert.equal(readFileSync(f.store, 'utf8'), before);
+    assert.deepEqual(readdirSync(f.dir), ['knowledge.json']);
+    const h = await cli('archive-lessons', '--help', '--store', join(f.dir, 'nothing-here.json'));
+    assert.equal(h.code, 0);
+    assert.match(h.out, /--undo/);
+    assert.deepEqual(readdirSync(f.dir), ['knowledge.json']);
+  } finally { f.done(); }
+});
+
+test('apply moves every agent record, keeps the operator records one by one, and undo restores the original bytes', async () => {
+  const start = mixed();
+  const f = fx(start);
+  try {
+    const original = readFileSync(f.store, 'utf8');
+    const ops0 = operators(recs(f.store));
+    const a = await cli('archive-lessons', '--apply', '--store', f.store);
+    assert.equal(a.code, 0, a.err);
+    const after = recs(f.store);
+    assert.equal(after.length, 3);
+    assert.deepEqual(after, ops0);
+    after.forEach((r, i) => assert.deepEqual(r, ops0[i]));
+    const rows = readLessons(f.log);
+    assert.equal(rows.length, 4);
+    assert.deepEqual(rows.map((r) => r.record.id), ['a1', 'a2', 'a3', 'a4']);
+    assert.deepEqual(rows[0].record, start[1]);
+    assert.deepEqual(Object.keys(rows[0]), ['at', 'session', 'agent_type', 'project', 'text', 'record']);
+    assert.equal(rows[0].at, '2026-12-01T10:00:00.000Z');
+    assert.equal(rows[0].project, 'alpha');
+    assert.ok(readdirSync(f.dir).some((n) => n.startsWith('knowledge-archive-backup-')));
+    const u = await cli('archive-lessons', '--undo', '--store', f.store);
+    assert.equal(u.code, 0, u.err);
+    assert.equal(readFileSync(f.store, 'utf8'), original);
+    assert.deepEqual(operators(recs(f.store)), ops0);
+    assert.equal(existsSync(f.log), false);
+  } finally { f.done(); }
+});
+
+test('apply twice moves only new stragglers', async () => {
+  const f = fx(mixed());
+  try {
+    assert.equal((await cli('archive-lessons', '--apply', '--store', f.store)).code, 0);
+    const once = readFileSync(f.store, 'utf8');
+    const second = await cli('archive-lessons', '--apply', '--store', f.store);
+    assert.match(second.out, /nothing to move/);
+    assert.equal(readFileSync(f.store, 'utf8'), once);
+    assert.equal(readLessons(f.log).length, 4);
+    const added = editKnowledge((rs) => { rs.push(ag('a5')); }, { builtins: false, file: f.store });
+    assert.equal(added.ok, true);
+    assert.equal((await cli('archive-lessons', '--apply', '--store', f.store)).code, 0);
+    assert.deepEqual(readLessons(f.log).map((r) => r.record.id), ['a1', 'a2', 'a3', 'a4', 'a5']);
+    assert.equal(recs(f.store).length, 3);
+  } finally { f.done(); }
+});
+
+test('undo after a later rule and a later lesson keeps both', async () => {
+  const f = fx(mixed());
+  try {
+    assert.equal((await cli('archive-lessons', '--apply', '--store', f.store)).code, 0);
+    editKnowledge((rs) => { rs.push(op('o-new')); }, { builtins: false, file: f.store });
+    appendLessons([{ at: '2026-12-10T10:00:00.000Z', session: 's9', text: 'a later lesson line from a worker about a command' }], f.log);
+    const u = await cli('archive-lessons', '--undo', '--store', f.store);
+    assert.equal(u.code, 0, u.err);
+    const ids = recs(f.store).map((r) => r.id);
+    assert.deepEqual(ids, ['o1', 'a1', 'a2', 'o2', 'a3', 'o3', 'a4', 'o-new']);
+    const rows = readLessons(f.log);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].session, 's9');
+    // a second undo has nothing to do
+    assert.match((await cli('archive-lessons', '--undo', '--store', f.store)).out, /put back 0/);
+  } finally { f.done(); }
+});
+
+test('a log line that is torn stays in the log through apply and undo', async () => {
+  const f = fx(mixed());
+  try {
+    writeFileSync(f.log, '{"at":"x","text":"first line from a worker"}\n{"at":"torn\n');
+    const first = readFileSync(f.log, 'utf8');
+    assert.equal((await cli('archive-lessons', '--apply', '--store', f.store)).code, 0);
+    assert.equal((await cli('archive-lessons', '--undo', '--store', f.store)).code, 0);
+    assert.equal(readFileSync(f.log, 'utf8').trim(), first.trim());
+  } finally { f.done(); }
+});
+
+test('a write failure half way loses nothing: the store write fails, the log is cut back', () => {
+  const f = fx(mixed());
+  try {
+    writeFileSync(f.log, '{"at":"x","text":"an earlier lesson from a worker"}\n');
+    const store0 = readFileSync(f.store, 'utf8'); const log0 = readFileSync(f.log, 'utf8');
+    const failingEdit = (mutate) => { mutate(JSON.parse(store0).records); return { ok: false, reason: 'could not write the store' }; };
+    const r = applyArchive({ file: f.store, edit: failingEdit });
+    assert.equal(r.ok, false);
+    assert.equal(readFileSync(f.store, 'utf8'), store0);
+    assert.equal(readFileSync(f.log, 'utf8'), log0);
+    const again = applyArchive({ file: f.store });
+    assert.equal(again.ok, true);
+    assert.equal(again.moved, 4);
+  } finally { f.done(); }
+});
+
+test('a write failure half way loses nothing: the log cannot be written, the store is untouched', () => {
+  const f = fx(mixed());
+  try {
+    const store0 = readFileSync(f.store, 'utf8');
+    mkdirSync(f.log); // the log path is a folder: appending fails
+    const r = applyArchive({ file: f.store });
+    assert.equal(r.ok, false);
+    assert.equal(readFileSync(f.store, 'utf8'), store0);
+  } finally { f.done(); }
+});
+
+test('a run that crashed after writing the log is finished by the next run without duplicate rows', () => {
+  const f = fx(mixed());
+  try {
+    const start = mixed();
+    appendLessons([{ at: 'x', session: '', agent_type: '', project: 'alpha', text: start[1].text, record: start[1] }], f.log);
+    const r = applyArchive({ file: f.store });
+    assert.equal(r.ok, true);
+    assert.deepEqual(readLessons(f.log).map((x) => x.record.id), ['a1', 'a2', 'a3', 'a4']);
+    assert.equal(recs(f.store).length, 3);
+  } finally { f.done(); }
+});
+
+test('an invalid store is refused and left alone; --apply with --undo is refused', async () => {
+  const f = fx([]);
+  try {
+    writeFileSync(f.store, '{ not json');
+    const r = await cli('archive-lessons', '--apply', '--store', f.store);
+    assert.equal(r.code, 1);
+    assert.equal(readFileSync(f.store, 'utf8'), '{ not json');
+    assert.equal(planArchive(f.store).ok, false);
+    assert.equal((await cli('archive-lessons', '--apply', '--undo', '--store', f.store)).code, 1);
+    assert.equal(undoArchive({ file: f.store }).ok, true);
+  } finally { f.done(); }
+});

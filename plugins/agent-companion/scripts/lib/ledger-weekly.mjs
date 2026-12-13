@@ -2,6 +2,7 @@
 // when the newest ledger-*.json under <state>/ledger is older than 7 days (or none exists), the scout starts
 // scripts/feature-ledger.mjs --html as a detached, hidden background process through the resource queue and never waits for it.
 // At most one attempt per 6 hours. The scout then reports the deprecation candidates of the newest ledger as a signal.
+// The same moment writes <dir>/repeats-<date>.json, the knowledge repeat list (scripts/lib/knowledge-repeats.mjs): no model call, nothing printed.
 // AGENT_COMPANION_DAILY_CHECKUP_NO_LAUNCH (the suite sets it) forbids the launch; the plugin option feature_ledger (default true) switches it off.
 // The queue run waits at most 3600 s for the box, so a busy box never stacks up ledger runs.
 import { spawn } from 'node:child_process';
@@ -10,6 +11,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stateDir, opt } from '../../hooks/lib/context.mjs';
 import { REGISTRY } from './feature-registry.mjs';
+import { writeRepeats } from './knowledge-repeats.mjs';
 
 export const LEDGER_FRESH_MS = 7 * 864e5;
 export const LEDGER_RETRY_MS = 6 * 36e5;
@@ -37,11 +39,13 @@ export function ledgerDue(nowT, dir = ledgerDir()) {
   return true;
 }
 
-export function launchLedger({ nowT = Date.now(), spawnFn = spawn, dir = ledgerDir(), enabled = null } = {}) {
+export function launchLedger({ nowT = Date.now(), spawnFn = spawn, dir = ledgerDir(), enabled = null, repeatsFn = writeRepeats } = {}) {
   if (process.env.AGENT_COMPANION_DAILY_CHECKUP_NO_LAUNCH || process.env.AGENT_COMPANION_LEDGER_NO_LAUNCH) return { launched: false, reason: 'disabled-by-env' };
   if (!(enabled ?? opt('feature_ledger', true))) return { launched: false, reason: 'option-off' }; // plugin option feature_ledger, read before the due check
   if (!ledgerDue(nowT, dir)) return { launched: false, reason: 'fresh' };
   try { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'weekly-attempt.json'), JSON.stringify({ at: nowT })); } catch { return { launched: false, reason: 'state-unwritable' }; }
+  // The same weekly moment: the repeat list of the lesson log (<dir>/repeats-<date>.json). A failure here never stops the ledger.
+  try { repeatsFn({ dir, now: nowT }); } catch { /* the ledger run goes on */ }
   try {
     const child = spawnFn(process.execPath, [join(here, '..', 'resource-queue.mjs'), 'run', '--resource', 'box:4', '--max-wait', '3600', '--label', 'feature-ledger-weekly', '--',
       process.execPath, join(here, '..', 'feature-ledger.mjs'), '--html'], { detached: true, stdio: 'ignore', windowsHide: true, env: process.env });

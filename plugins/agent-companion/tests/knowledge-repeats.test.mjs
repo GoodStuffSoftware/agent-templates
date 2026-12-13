@@ -1,0 +1,212 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { writeFileSync, readFileSync, mkdtempSync, rmSync, existsSync, appendFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { makeFixture } from './helpers.mjs';
+import { main } from '../scripts/lib/knowledge-cli.mjs';
+import { buildRepeats, repeatsFromFiles, recordFix, writeRepeats, renderRepeats, fixesPathFor, UNITS_PER_REPORT, UNITS_PER_PERCENT, WINDOW_DAYS } from '../scripts/lib/knowledge-repeats.mjs';
+import { launchLedger } from '../scripts/lib/ledger-weekly.mjs';
+import { appendLessons, logPathFor } from '../hooks/lib/knowledge-lesson-log.mjs';
+
+const NOW = Date.parse('2026-12-13T12:00:00.000Z');
+const ago = (d) => new Date(NOW - d * 864e5).toISOString();
+const row = (text, session, daysAgo = 3, o = {}) => ({ at: ago(daysAgo), session, agent_type: 'writer', project: 'alpha', text, ...o });
+const T1 = 'Running `git -C` with a semicolon in the same call is refused, so give git its own call.';
+const WORDINGS = [
+  T1,
+  'A `git -C` call chained with a semicolon gets refused; give git its own call instead.',
+  'The refusal hits `git -C` when chained with a semicolon: use a separate call for git.',
+  'Refused: `git -C` chained with semicolon. Give git its own separate call.',
+  '`git -C` plus a semicolon in one call is refused; run git in its own call.',
+];
+const build = (rows, o = {}) => buildRepeats(rows, { now: NOW, ...o });
+const withTmp = (fn) => () => { const d = mkdtempSync(join(tmpdir(), 'ac-repeats-')); try { fn(d); } finally { rmSync(d, { recursive: true, force: true }); } };
+async function cli(...argv) {
+  const out = []; const err = [];
+  const code = await main(argv, { out: (l) => out.push(l), err: (l) => err.push(l) });
+  return { code, out: out.join('\n'), err: err.join('\n') };
+}
+
+test('two lead sessions make an item; two workers of one lead do not', () => {
+  const two = build([row(T1, 's1'), row(WORDINGS[1], 's2')]);
+  assert.equal(two.items.length, 1);
+  assert.equal(two.items[0].leads, 2);
+  assert.equal(two.items[0].reports, 2);
+  const one = build([row(T1, 's1', 3, { agent_id: 'w1' }), row(WORDINGS[1], 's1', 2, { agent_id: 'w2' })]);
+  assert.equal(one.items.length, 0);
+  assert.equal(one.rows_in_window, 2);
+});
+
+test('five wordings of one problem become one item with the dates, projects and a clearest report', () => {
+  const rows = WORDINGS.map((t, i) => row(t, `s${i % 3}`, 10 - i, { project: i === 4 ? 'beta' : 'alpha' }));
+  const r = build(rows);
+  assert.equal(r.items.length, 1);
+  const it = r.items[0];
+  assert.equal(it.reports, 5);
+  assert.equal(it.leads, 3);
+  assert.deepEqual(it.projects, ['alpha', 'beta']);
+  assert.equal(it.first, ago(10).slice(0, 10));
+  assert.equal(it.last, ago(6).slice(0, 10));
+  assert.ok(WORDINGS.includes(it.text));
+  assert.match(it.key, /^git-c-/);
+});
+
+test('more than ten items: ten stay, ordered by leads and then reports', () => {
+  const rows = [];
+  for (let i = 0; i < 12; i += 1) {
+    const name = `file${String.fromCharCode(97 + i)}.json`;
+    const leads = i < 2 ? 4 : 2;
+    for (let l = 0; l < leads; l += 1) rows.push(row(`Editing ${name} in place broke the worker run number ${i}, use the copy ${name}.bak instead.`, `s${l}`, 2 + l));
+    if (i === 5) rows.push(row(`Editing ${name} in place broke the worker run number ${i}, use the copy ${name}.bak instead.`, 's0', 1));
+  }
+  const r = build(rows);
+  assert.equal(r.items.length, 10);
+  assert.equal(r.more, 2);
+  assert.deepEqual(r.items.slice(0, 2).map((x) => x.leads), [4, 4]);
+  assert.equal(r.items[2].reports, 3, 'the item with an extra report comes first among the equals');
+  for (let i = 1; i < r.items.length; i += 1) assert.ok(r.items[i - 1].leads >= r.items[i].leads);
+});
+
+test('only the last 28 days count; migrated rows count by their date', () => {
+  const r = build([row(T1, 's1', 40), row(WORDINGS[1], 's2', 35), row(WORDINGS[2], 's3', 2)]);
+  assert.equal(r.items.length, 0);
+  assert.equal(r.rows_in_window, 1);
+  const wide = build([row(T1, 's1', 40), row(WORDINGS[1], 's2', 35)], { days: 60 });
+  assert.equal(wide.items.length, 1);
+  const migrated = build([{ at: ago(5), session: '', text: T1, record: { id: 'x' } }, { at: ago(4), session: '', text: WORDINGS[1], record: { id: 'y' } }]);
+  assert.equal(migrated.items.length, 0, 'rows without a lead session are one lead together');
+});
+
+test('a guard item is marked operator only and gets the operator-only fix', () => {
+  const t1 = 'The push guard refuses `git push` from the worktree, so read the guard message first.';
+  const t2 = 'Guard refusal on `git push` from a worktree: the guard message says what to do first.';
+  const r = build([row(t1, 's1'), row(t2, 's2')]);
+  assert.equal(r.items[0].operator_only, true);
+  assert.equal(r.items[0].fix, 'only the operator decides: change the guard, or the brief line that leads into it');
+  assert.match(renderRepeats(r), /\[operator only\]/);
+});
+
+test('the suggested fix follows the simple rules', () => {
+  const sh = build([row(T1, 's1'), row(WORDINGS[1], 's2')]).items[0];
+  assert.equal(sh.fix, 'a hook that corrects the command');
+  const a = 'Reading `docs/NOTES.md` in full costs a lot of context, so read the top part and search for names.';
+  const b = 'The file `docs/NOTES.md` is large: reading it whole costs context, so search it by name and read parts.';
+  const one = build([row(a, 's1'), row(b, 's2')]).items[0];
+  assert.equal(one.fix, 'a line or script in that project (alpha)');
+  const two = build([row(a, 's1', 3, { project: 'alpha', agent_type: 'writer' }), row(b, 's2', 2, { project: 'beta', agent_type: 'writer' })]).items[0];
+  assert.equal(two.fix, 'a sentence in the brief of the writer role');
+  const three = build([row(a, 's1', 3, { project: 'alpha', agent_type: 'writer' }), row(b, 's2', 2, { project: 'beta', agent_type: 'reviewer' })]).items[0];
+  assert.equal(three.fix, 'a sentence in the worker brief');
+});
+
+test('the cost is reports per week times the measured constants, and says rough estimate', () => {
+  assert.equal(UNITS_PER_REPORT, 0.13);
+  assert.equal(UNITS_PER_PERCENT, 28.6);
+  const rows = [];
+  for (let i = 0; i < 8; i += 1) rows.push(row(WORDINGS[i % 5], `s${i % 2}`, 1 + i));
+  const it = build(rows).items[0];
+  assert.equal(it.cost.reports_per_week, 2);
+  assert.equal(it.cost.units_per_week, 0.26);
+  assert.equal(it.cost.percent_of_weekly_limit, Math.round((2 * 0.13 / 28.6) * 1e4) / 1e4);
+  assert.equal(it.cost.estimate, 'rough estimate');
+  assert.match(renderRepeats(build(rows)), /rough estimate/);
+  assert.equal(WINDOW_DAYS, 28);
+});
+
+test('a fixed item leaves the list and comes back marked when two leads report it again', () => {
+  const rows = [row(T1, 's1', 10), row(WORDINGS[1], 's2', 9)];
+  const fixAt = ago(5);
+  const fixes = [{ at: fixAt, key: 'git-c-any', how: 'a hook corrects the call', anchor: 'git -C', text: T1 }];
+  const gone = build(rows, { fixes });
+  assert.equal(gone.items.length, 0);
+  assert.equal(gone.hidden_by_fix, 1);
+  assert.equal(gone.fixes_recorded, 1);
+  const oneBack = build([...rows, row(WORDINGS[2], 's3', 2)], { fixes });
+  assert.equal(oneBack.items.length, 0, 'one lead after the fix is not enough');
+  const back = build([...rows, row(WORDINGS[2], 's3', 3), row(WORDINGS[3], 's4', 2)], { fixes });
+  assert.equal(back.items.length, 1);
+  assert.equal(back.items[0].came_back_after, fixAt.slice(0, 10));
+  assert.equal(back.items[0].leads, 2);
+  assert.equal(back.items[0].reports, 2, 'only the reports after the fix count');
+  assert.match(renderRepeats(back), /came back after the fix of 2026-12-08/);
+  assert.match(renderRepeats(back), /1 permanent fix recorded$/);
+});
+
+test('files: a broken log line is skipped; --fixed records a fix beside the log; the last line counts fixes', withFx());
+function withFx() {
+  return withTmp((d) => {
+    const store = join(d, 'knowledge.json');
+    const log = logPathFor(store);
+    appendLessons([row(T1, 's1'), row(WORDINGS[1], 's2')], log);
+    appendFileSync(log, '{"at":"torn\n');
+    appendLessons([row(WORDINGS[3], 's3')], log);
+    const res = repeatsFromFiles({ logFile: log, now: NOW });
+    assert.equal(res.items.length, 1);
+    assert.equal(res.items[0].leads, 3);
+    assert.equal(recordFix({ key: 'nope', how: 'x', logFile: log, now: NOW }).ok, false);
+    assert.equal(recordFix({ key: res.items[0].key, how: ' ', logFile: log, now: NOW }).ok, false);
+    const r = recordFix({ key: res.items[0].key, how: 'a hook corrects the call', logFile: log, now: NOW });
+    assert.equal(r.ok, true);
+    const line = JSON.parse(readFileSync(fixesPathFor(log), 'utf8').trim());
+    assert.equal(line.how, 'a hook corrects the call');
+    const after = repeatsFromFiles({ logFile: log, now: NOW + 1000 });
+    assert.equal(after.items.length, 0);
+    assert.equal(after.fixes_recorded, 1);
+    assert.match(renderRepeats(after).split('\n').at(-1), /^1 permanent fix recorded$/);
+  });
+}
+
+test('knowledge.mjs repeats prints the list and --fixed records a fix', async () => {
+  const fx = makeFixture();
+  try {
+    const log = logPathFor();
+    const now = Date.now();
+    const at = (d) => new Date(now - d * 864e5).toISOString();
+    appendLessons([{ at: at(3), session: 's1', agent_type: 'writer', project: 'alpha', text: T1 }, { at: at(2), session: 's2', agent_type: 'writer', project: 'alpha', text: WORDINGS[1] }], log);
+    const r = await cli('repeats');
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /2 leads, 2 reports/);
+    assert.match(r.out, /0 permanent fixes recorded$/);
+    const j = JSON.parse((await cli('repeats', '--json')).out);
+    assert.equal(j.items.length, 1);
+    const key = j.items[0].key;
+    assert.equal((await cli('repeats', '--fixed', key)).code, 1);
+    assert.equal((await cli('repeats', '--fixed', key, '--how', 'a hook corrects the call')).code, 0);
+    assert.match((await cli('repeats')).out, /1 permanent fix recorded$/);
+    assert.equal((await cli('repeats', '--days', 'x')).code, 1);
+  } finally { fx.cleanup(); }
+});
+
+test('the weekly run writes repeats-<date>.json and a failure there never stops the ledger', withTmp((d) => {
+  const log = join(d, 'cfg', 'knowledge-lessons.jsonl');
+  appendLessons([row(T1, 's1'), row(WORDINGS[1], 's2')], log);
+  const w = writeRepeats({ dir: join(d, 'ledger'), logFile: log, now: NOW });
+  assert.equal(w.items, 1);
+  const doc = JSON.parse(readFileSync(join(d, 'ledger', 'repeats-2026-12-13.json'), 'utf8'));
+  assert.equal(doc.items.length, 1);
+  assert.match(doc.note, /rough estimate/);
+  // launchLedger: the file is written at the weekly moment ...
+  const spawned = []; const spawnFn = (...a) => { spawned.push(a); return { unref() {} }; };
+  const saved = { a: process.env.AGENT_COMPANION_DAILY_CHECKUP_NO_LAUNCH, b: process.env.AGENT_COMPANION_LEDGER_NO_LAUNCH };
+  delete process.env.AGENT_COMPANION_DAILY_CHECKUP_NO_LAUNCH; delete process.env.AGENT_COMPANION_LEDGER_NO_LAUNCH;
+  try {
+    const ldir = join(d, 'ledger2');
+    let called = 0;
+    const r1 = launchLedger({ nowT: NOW, spawnFn, dir: ldir, enabled: true, repeatsFn: (o) => { called += 1; return writeRepeats({ ...o, logFile: log }); } });
+    assert.equal(r1.launched, true);
+    assert.equal(called, 1);
+    assert.ok(readdirSync(ldir).includes('repeats-2026-12-13.json'));
+    // ... and an error in it does not stop the launch
+    const r2 = launchLedger({ nowT: NOW + 9e8, spawnFn, dir: join(d, 'ledger3'), enabled: true, repeatsFn: () => { throw new Error('boom'); } });
+    assert.equal(r2.launched, true);
+    assert.equal(spawned.length, 2);
+    // not due: nothing written
+    const r3 = launchLedger({ nowT: NOW + 1000, spawnFn, dir: ldir, enabled: true, repeatsFn: () => { throw new Error('must not run'); } });
+    assert.equal(r3.launched, false);
+  } finally {
+    if (saved.a !== undefined) process.env.AGENT_COMPANION_DAILY_CHECKUP_NO_LAUNCH = saved.a;
+    if (saved.b !== undefined) process.env.AGENT_COMPANION_LEDGER_NO_LAUNCH = saved.b;
+  }
+  assert.equal(existsSync(join(d, 'ledger3', 'repeats-2026-12-13.json')), false);
+}));

@@ -233,8 +233,8 @@ export function addDenyOverrides(ids, { now = nowIso() } = {}) {
 // Built-in records are visible to mutate as ordinary records (so an upsert finds them as overlaps, and retire, supersede and
 // restore work on their ids). Built-ins are never edited in code: a changed built-in is written back as an OVERRIDE STUB, the
 // id plus the changed fields, which loadKnowledge merges over the built-in; an unchanged one writes nothing.
-export function editKnowledge(mutate, { builtins = process.env.AGENT_COMPANION_KNOWLEDGE_BUILTINS !== 'off' } = {}) {
-  const file = knowledgePath();
+export function editKnowledge(mutate, { builtins = process.env.AGENT_COMPANION_KNOWLEDGE_BUILTINS !== 'off', file = knowledgePath() } = {}) {
+  // `file`: another store file (knowledge.mjs archive-lessons --store); the lock and the write path are the same.
   try {
     // Loaded here, not at the top: the spawn guard imports this store, and only a write needs the lock helper (premium-window-lock test).
     const { withFileLock } = createRequire(import.meta.url)('./file-lock.mjs');
