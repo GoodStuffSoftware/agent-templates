@@ -513,6 +513,21 @@ const sum = (a) => a.reduce((s, x) => s + x, 0);
 const meanOf = (a) => sum(a) / a.length;
 const varOf = (a) => { if (a.length < 2) return null; const m = meanOf(a); return sum(a.map((x) => (x - m) ** 2)) / (a.length - 1); };
 
+// Both arms should lose about the same share of their sessions. A feature changes how large the context grows, so it can change when a
+// session compacts, and a session that began before its assignment counts only after a compaction: the sessions kept can then differ
+// between the arms by an outcome of the arm. The two shares are compared with a two-proportion z test; a gap beyond chance (TRIAL_LOSS_Z)
+// makes the trial say "can't tell". assigned: sessions put in each arm, kept or left out.
+export const TRIAL_LOSS_Z = 1.96;
+export function leftOutBalance(left, assigned) {
+  const nT = assigned.treated; const nC = assigned.control;
+  if (!(nT > 0) || !(nC > 0)) return { share: { treated: null, control: null }, assigned, skewed: false };
+  const pT = left.treated / nT; const pC = left.control / nC; const p = (left.treated + left.control) / (nT + nC);
+  const se = Math.sqrt(p * (1 - p) * (1 / nT + 1 / nC));
+  const z = se > 0 ? (pT - pC) / se : 0;
+  return { share: { treated: pT, control: pC }, assigned, z, skewed: Math.abs(z) >= TRIAL_LOSS_Z };
+}
+const leftOutShares = (l) => (l.share.treated == null ? '-' : `treated ${Math.round(100 * l.share.treated)}% (${l.treated} of ${l.assigned.treated}), control ${Math.round(100 * l.share.control)}% (${l.control} of ${l.assigned.control})`);
+
 // A session's figures from the moment `from` on (see TRIAL_SLACK_MS). Sessions the scan kept no timeline for are whole-session only.
 function viewFrom(s, from) {
   const view = { ...s, from, mainUnits: 0, subUnits: 0, mainCalls: 0, subCalls: 0, start: Infinity };
@@ -698,6 +713,7 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
     for (const k of Object.keys(left)) if (!left[k].treated && !left[k].control) delete left[k];
     const leftOut = { treated: sum(Object.values(left).map((o) => o.treated)), control: sum(Object.values(left).map((o) => o.control)), reasons: left };
     leftOut.total = leftOut.treated + leftOut.control;
+    Object.assign(leftOut, leftOutBalance(leftOut, { treated: treated.length + leftOut.treated, control: control.length + leftOut.control }));
     const missing = left['no-transcript']?.treated || 0;
     const est = {};
     for (const [name, f] of OUT) {
@@ -720,15 +736,16 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
     const drv = driven ? { lo: oc.lo, hi: oc.hi, controlMean: oc.control_units } : { lo: u.lo, hi: u.hi, controlMean: u.control_mean };
     const power = dd == null ? null : trialPower({ ...drv, diff: dd, nT, minTreated, size: sizeOf(id, control.map((s) => ids.get(s))) });
     const cant = enough && power && !power.powered;
-    const mature = enough && !cant; // 'mature' = the trial may give a verdict; a trial that cannot tell is not done
+    const skew = enough && leftOut.skewed; // the arms lost different shares of their sessions: the sessions kept are not alike
+    const mature = enough && !cant && !skew; // 'mature' = the trial may give a verdict; a trial that cannot tell is not done
     let status = 'unproven'; let reason;
     if (dd == null) reason = `holdout: ${nT} of ${minTreated} treated sessions, ${nC} control, no project has both arms`;
     else if (!enough) reason = `holdout: ${nT} of ${minTreated} treated sessions, ${nC} control`;
-    else if (cant) { status = CANT_TELL; reason = cantTellReason(driven ? `holdout ${oc.counter}` : 'holdout usage', power, nT, nC); } else {
+    else if (skew) { status = CANT_TELL; reason = `${driven ? `holdout ${oc.counter}` : 'holdout usage'}: ${nT} treated, ${nC} control sessions, can't tell: the share of sessions left out differs between the arms by more than chance, so the sessions kept may not be alike`; } else if (cant) { status = CANT_TELL; reason = cantTellReason(driven ? `holdout ${oc.counter}` : 'holdout usage', power, nT, nC); } else {
       const what = driven ? `holdout ${oc.counter} saving net of the feature cost` : 'holdout net saving';
       if (dn.lo_pct > 0) { status = 'proven'; reason = `${what}: 90% lower bound above 0`; } else if (dn.hi_pct < 0) { status = 'negative'; reason = `${what}: 90% upper bound below 0`; } else reason = `${what} interval spans 0`;
     }
-    if (leftOut.total) reason = `${reason}; left out ${leftOut.total} (${Object.entries(left).map(([k, o]) => `${o.treated + o.control} ${LEFT_OUT[k]}`).join(', ')})`;
+    if (leftOut.total) reason = `${reason}; left out ${leftOut.total} (${Object.entries(left).map(([k, o]) => `${o.treated + o.control} ${LEFT_OUT[k]}`).join(', ')}); share left out: ${leftOutShares(leftOut)}`;
     return {
       feature: id, pair: g.pair, base: g.base, mode: g.mode, metric: reg?.saving?.metric || null, benefit_metric: reg?.benefit?.metric || null, first_at: Number.isFinite(g.first) ? new Date(g.first).toISOString() : null,
       treated_n: treated.length, control_n: control.length, treated_missing: missing, left_out: leftOut, needed: minTreated, enough_sessions: enough, mature, power, status, reason,
