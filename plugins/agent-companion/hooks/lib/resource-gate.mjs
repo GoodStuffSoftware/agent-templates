@@ -1451,12 +1451,18 @@ function joinedPush(command, h, rules, ctx, shell) {
     }
     const text = command.slice(h.start, h.end).trim();
     if (!text) return null;
-    const dir = lightPushDir(text, ctx.cwd, 'bash', { ...process.env, ...ctx.env });
-    if (!dir) return null;
-    if (!CD_STEP.test(command.slice(0, h.start))) {
-      // Nothing earlier moves the shell: the decision for this folder, as of now, must be light (the queue asks again at the start).
-      if (pushDecision(ctx, rules, dir, { read: ctx.read })?.class !== APPROVED_CLASS) return null;
-    }
+    const env = { ...process.env, ...ctx.env };
+    if (!lightPushDir(text, ctx.cwd, 'bash', env)) return null;
+    // Whatever is piped from the push runs at the same time as its hook: only plain output filters (lightPushDir's own list) may follow.
+    let last = at;
+    while (last + 1 < segs.length && /(?<!\|)\|(?!\|)/.test(command.slice(segs[last].end, segs[last + 1].start))) last += 1;
+    if (last > at && !lightPushDir(command.slice(h.start, segs[last].end).trim(), ctx.cwd, 'bash', env)) return null;
+    // Where the push runs: from the shell's folder, or after one leading literal `cd` (any other directory change: left as it is today).
+    const moves = segs.slice(0, at).filter((x) => CD_STEP.test(x.text));
+    if (moves.length > 1 || (moves.length === 1 && moves[0] !== segs[0])) return null;
+    const dir = lightPushDir(moves.length ? `${segs[0].text.trim()} && ${text}` : text, ctx.cwd, 'bash', env);
+    // The decision for that folder, as of now, must be light (the queue asks again, from its real folder and environment, at the start).
+    if (!dir || pushDecision(ctx, rules, dir, { read: ctx.read })?.class !== APPROVED_CLASS) return null;
     const lead = command.slice(h.start, h.end).length - command.slice(h.start, h.end).trimStart().length;
     return { start: h.start + lead, end: h.start + lead + text.length, text };
   } catch { return null; }

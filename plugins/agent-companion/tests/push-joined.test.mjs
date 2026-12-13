@@ -119,6 +119,7 @@ test('lines the gate does not understand as a flat list keep the full class and 
       'alias git=true; git push origin main',
       'eval "git() { :; }"; git push origin main',
       'git add . && git push origin main |& tail -1',
+      'git add . && git push origin main | cat > scripts/check.mjs', // the pipe runs while the hook does
     ]) { try { whole(await gate(s, line)); } catch (e) { throw e; } }
     // another heavy step in the line
     const heavy = await gate(s, 'npx vitest run && git push origin main');
@@ -188,7 +189,6 @@ const EDITS = {
   'sets core.worktree': (s) => `mkdir -p ../elsewhere && git config core.worktree ${slash(join(s.root, 'elsewhere'))}`,
   'exports GIT_WORK_TREE': (s) => `export GIT_WORK_TREE=${slash(s.repo)}`,
   'exports GIT_DIR': (s) => `export GIT_DIR=${slash(join(s.repo, '.git'))}`,
-  'changes to another repository': (s) => 'git clone -q ../remote.git ../second && cd ../second && git checkout -q -b main',
 };
 for (const [name, step] of Object.entries(EDITS)) {
   test(`an earlier step that ${name}: the push is not run on the light class`, async () => {
@@ -235,6 +235,19 @@ test('not light before queueing: it queues as push-gate from the start, never ta
     };
     assert.equal(await cli(['run', '--class', 'push-light', '--shell', 'bash', '--check-push', '--', 'git push origin main'], io), 0);
     assert.deepEqual(seen, ['push-gate']);
+  } finally { cleanup(s); }
+});
+
+test('the queue asks from the folder it really runs in: another repository (no approval entry) is not light', async () => {
+  const s = await setup();
+  try {
+    git(s.root, 'clone', '-q', s.remote, join(s.root, 'second'));
+    const base = { env: { ...process.env, ...s.env }, rules: rulesOf(s) };
+    assert.equal(pushStillLight('git push origin main', { ...base, cwd: s.repo }), true);
+    assert.equal(pushStillLight('git push origin main', { ...base, cwd: join(s.root, 'second') }), false);
+    // a leading cd stays in the line; a cd after other steps keeps today's whole-line wrap
+    const d = await gate(s, 'git add . && cd ../second && git push origin main');
+    assert.deepEqual(d.classes, ['push-gate']);
   } finally { cleanup(s); }
 });
 
