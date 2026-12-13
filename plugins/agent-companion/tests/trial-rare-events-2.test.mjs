@@ -23,7 +23,7 @@ function ciSample(feature, n = 30) {
       const chars = (arm === 'holdout' ? 1200 : 2400) + (i % 3);
       calls[sid] = feature === 'code_index'
         ? [{ t: AT + MIN, k: 'g', c: chars }]
-        : [{ t: AT + MIN, k: 'e', f: 'a.js', c: 0 }, ...(arm === 'holdout' ? [] : [{ t: AT + MIN + 1, k: 'e', f: 'a.js', c: 0 }, { t: AT + MIN + 2, k: 'e', f: 'a.js', c: 0 }])];
+        : Array.from({ length: (arm === 'holdout' ? 1 : 101) + (i % 3) }, (_, j) => ({ t: AT + MIN + j, k: 'e', f: 'a.js', c: 0 }));
       rows.push(row(sid, feature, arm));
     }
   }
