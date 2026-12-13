@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import './isolate.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { appendUsage } from '../scripts/lib/live-capacity.mjs';
+import { appendUsage, writeUse } from '../scripts/lib/live-capacity.mjs';
 import { makeWorld, baseRules, settle } from './resource-queue-world.mjs';
 
 const MB = 1024 * 1024;
@@ -140,7 +140,7 @@ test('cpu alone short: refused; with the cpu there it passes', async () => {
   assert.equal(await run(25), false, '3 free - 1 < 4 (the aged head cap): the box is fine, only cpu is short');
 });
 
-test('three jobs in turn use up the spare; the fourth is no longer a lane-room pass', async () => {
+test('three jobs in turn use up the spare; the fourth waits', async () => {
   const w = world();
   try {
     const j = await jam(w, { lb: 6, head: { box: 10 } }); // 10 free, 6 given back: a job of 2 passes while free >= 6
@@ -151,8 +151,7 @@ test('three jobs in turn use up the spare; the fourth is no longer a lane-room p
       rs.push(r); r.label = `small-${i}`;
     }
     assert.deepEqual(rs.slice(0, 3).map((r) => rowOf(w, r.label)?.backfillKind), [undefined, undefined, undefined].map(() => 'lane-room'));
-    // Version A: once the box is short for the head, the older blocked pass (F4) admits the fourth. Version B drops it for a slot-waiting head.
-    assert.notEqual(rowOf(w, 'small-3')?.backfillKind, 'lane-room');
+    assert.equal(rs[3].lease, null, 'the formula refuses it, and no other pass (blocked, room, extra, shadow) lets it by');
     await cleanUp(w, j, ...rs.filter(ok)); if (!ok(rs[3])) { await rs[3].p; rs[3].lease.release(); }
   } finally { w.done(); }
 });
@@ -259,4 +258,68 @@ test('random leases ending in any order: the head never starts later because the
   }
   assert.ok(admittedRuns > 0, 'the request was admitted at least once');
   assert.ok(Date.now() - t0 < 2000, 'stays small');
+});
+
+for (const aged of [false, true]) test(`the formula refuses a slot-waiting head: no other pass admits the request (${aged ? 'aged' : 'not aged'})`, async () => {
+  // Box short for the head (4 free, head needs 8, the holder gives back 2): the blocked pass would let any job by.
+  const w = world();
+  try {
+    const j = await jam(w, { lb: 2, others: [10], aged });
+    const r = want(w, { box: 1, label: 'small', pid: 9100 });
+    await settle(20);
+    assert.equal(r.lease, null, '4 free + 2 given back - 1 = 5 < 8');
+    assert.equal(rowOf(w, 'small'), undefined);
+    for (const p of j.plain) p.release(); // the head needs the box before it can finish
+    await cleanUp(w, j, r); await r.p; r.lease.release();
+  } finally { w.done(); }
+  // Box fine, cpu short: the room, extra and shadow passes must not admit it either.
+  const w2 = world();
+  try {
+    const j = await jam(w2, { aged }); // declared cpu 8 (4 when aged)
+    w2.busy = 25; // 3 cores free
+    const r = want(w2, { box: 1, label: 'small', pid: 9100 });
+    await settle(20);
+    assert.equal(r.lease, null, aged ? '3 - 1 < 4' : '3 - 1 < 8');
+    await cleanUp(w2, j, r); await r.p; r.lease.release();
+  } finally { w2.done(); }
+});
+
+test('the holder holds no box, so no box is held: the cpu room is the threshold less the busy cores', async () => {
+  const run = async (busy) => {
+    const w = world();
+    try {
+      const lane = await w.acq({ box: 0, resources: E2E, label: 'lane-holder', pid: 9001 });
+      w.t += 3 * MIN; await settle(5);
+      const head = want(w, { box: 4, resources: E2E, label: 'head-e2e', pid: 9003 }); // needs 4 cores; the outside load counts against the box past 16 cores
+      await settle(10);
+      assert.equal(head.lease, null, 'the head waits for the slot');
+      w.t += 11 * MIN; w.busy = busy; await settle(10);
+      const r = want(w, { box: 4, label: 'small', pid: 9100 });
+      await settle(20);
+      const passed = ok(r);
+      lane.release(); await head.p; head.lease.release();
+      if (!passed) { await r.p; r.lease.release(); } else r.lease.release();
+      return passed;
+    } finally { w.done(); }
+  };
+  assert.equal(await run(22), false, 'outside load high: 6 free, the request fits (4) but 6 - 4 < 4 for the head, refused on cpu');
+  assert.equal(await run(0), true, 'outside load low: 28 - 4 >= 4');
+});
+
+test('a holder whose measured cpu is given back is what makes the formula pass', async () => {
+  const run = async (holderCpu) => {
+    const w = world();
+    try {
+      const j = await jam(w, { head: { box: 8 } }); // aged head, cpu capped at 4
+      if (holderCpu) writeUse(w.dir, j.lane.id, { v: 1, at: w.t, n: 0, cpu: holderCpu, ramMb: 100, ramPeakMb: 100, win: [], hold: null });
+      w.busy = 25; // 3 cores free
+      const r = want(w, { box: 1, label: 'small', pid: 9100 });
+      await settle(20);
+      const passed = ok(r);
+      await cleanUp(w, j, r); if (!passed) { await r.p; r.lease.release(); }
+      return passed;
+    } finally { w.done(); }
+  };
+  assert.equal(await run(0), false, '3 + 0 - 1 < 4');
+  assert.equal(await run(6), true, '3 + 6 - 1 >= 4');
 });
