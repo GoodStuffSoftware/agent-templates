@@ -112,6 +112,35 @@ test('an answer for a new worktree says it comes from the main checkout copy, in
   });
 });
 
+test('a folder answered from the main copy lists that view once for scope all, repo and stack, in the header and in index.views', { skip }, async () => {
+  await indexMain();
+  await withDb((db) => {
+    const key = db.prepare('SELECT key FROM repo').get().key;
+    for (const scope of ['all', `repo:${key}`]) {
+      const r = search(db, 'alphaOnly', { kind: 'text', cwd: wtOut, scope });
+      assert.equal(r.fromMainCopy, true, scope);
+      assert.equal(r.index.views.length, 1, `${scope}: ${JSON.stringify(r.index.views)}`);
+      assert.doesNotMatch(r.header, /2 views/, r.header);
+      assert.ok(r.header.includes(MAIN_COPY_NOTE), r.header);
+    }
+  });
+});
+
+test('without a live main view nothing is borrowed: the header never names the main checkout for another checkout\'s copy', { skip }, async () => {
+  await indexMain();
+  const wtX = join(root, 'wt-x');
+  git(main, 'worktree', 'add', '-q', '-b', 'w-x', wtX);
+  await withDb((db) => {
+    const mp = normPath(main);
+    db.prepare("UPDATE view SET kind = 'clone' WHERE path = ?").run(mp);
+    try {
+      const r = search(db, 'alphaOnly', { kind: 'text', cwd: wtX });
+      assert.notEqual(r.fromMainCopy, true);
+      assert.ok(!r.header.includes(MAIN_COPY_NOTE), r.header);
+    } finally { db.prepare("UPDATE view SET kind = 'main' WHERE path = ?").run(mp); }
+  });
+});
+
 test('the CLI says it too: search text and --json, and outline, from a new worktree', { skip }, async () => {
   await indexMain();
   const t = cli(['search', 'alphaOnly', '--kind', 'text'], wtOut);

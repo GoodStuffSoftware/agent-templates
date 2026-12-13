@@ -382,6 +382,8 @@ function mustValid(rec) {
   return v.record;
 }
 
+// Origins whose records are delivered (the same list as originAllowed in knowledge-hook-mode.mjs).
+const ORIGINS = ['operator', 'builtin', 'import'];
 const OWN_FIELDS = ['text', 'kind', 'scope', 'triggers', 'enforce', 'unless', 'repeat', 'deny_first', 'gate', 'legacy', 'examples', 'activeFrom', 'after'];
 
 // Add, update or supersede, never leaving two live overlapping copies. `incoming`: { text, id?, kind?, scope?, triggers?,
@@ -421,7 +423,14 @@ export function upsertInto(records, incoming, { mode = 'auto', now = nowIso() } 
     for (const f of OWN_FIELDS) if (incoming[f] !== undefined) next[f] = incoming[f];
     if (incoming.status && incoming.status !== target.status && LIVE_STATUSES.includes(incoming.status)) next.status = incoming.status;
     next.updated_at = now;
-    if (incoming.source && JSON.stringify(incoming.source.by) + (incoming.source.session || '') !== JSON.stringify(target.source?.by) + (target.source?.session || '')) {
+    // An operator's write onto a record that is not the operator's (an agent's lesson, or a record with no known origin) takes it
+    // over: the record is stored as the operator's and is delivered, never left as an agent record the matcher skips.
+    const takeOver = !ORIGINS.includes(target.source?.by);
+    if (takeOver) {
+      next.source = incoming.source.at ? incoming.source : { ...incoming.source, at: now };
+      next.status = incoming.status && LIVE_STATUSES.includes(incoming.status) ? incoming.status : 'active';
+    }
+    if (!takeOver && incoming.source && JSON.stringify(incoming.source.by) + (incoming.source.session || '') !== JSON.stringify(target.source?.by) + (target.source?.session || '')) {
       next.corroboration = [...(Array.isArray(target.corroboration) ? target.corroboration : []), { at: now, ...incoming.source }].slice(-10);
     }
     const v = mustValid(next);
@@ -433,7 +442,7 @@ export function upsertInto(records, incoming, { mode = 'auto', now = nowIso() } 
   delete base.legacy;
   const rec = fresh(base);
   if (rec.id === target.id) rec.id = slugFor(`${incoming.text} v2`, taken);
-  if (!incoming.status) rec.status = target.status === 'pending' ? 'pending' : target.status;
+  if (!incoming.status) rec.status = !ORIGINS.includes(target.source?.by) ? 'active' : target.status === 'pending' ? 'pending' : target.status;
   rec.supersedes = [target.id];
   if (target.legacy && rec.legacy === undefined) rec.legacy = target.legacy;
   const valid = mustValid(rec);

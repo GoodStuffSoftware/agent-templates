@@ -2,6 +2,7 @@
   "name": "SessionStart (both groups, every source), UserPromptSubmit, Stop, Interrupt, SessionEnd reasons, PreCompact",
   "note": "SessionStart is two dispatcher registrations (rules, start); the old path runs every matching registration. Prompts are replayed in sequence so once-per-session notices fire once on every path.",
   "seed": {
+    ".claude/agent-companion/telemetry/knowledge-hook-events.json": { "v": 1, "days": { "2099-01-01": { "session-start": { "n": 1, "last": "2099-01-01T00:00:00.000Z", "vers": {} } } } },
     ".claude/projects/proj/ac-test-eq-main.jsonl": "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"please do the thing\"},\"timestamp\":\"2026-12-09T11:00:00.000Z\",\"sessionId\":\"ac-test-eq\"}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_input_tokens\":5000}},\"timestamp\":\"2026-12-09T11:00:05.000Z\",\"sessionId\":\"ac-test-eq\"}\n"
   },
   "steps": [

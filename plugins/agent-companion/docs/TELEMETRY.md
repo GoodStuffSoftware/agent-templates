@@ -387,6 +387,24 @@ this check.
 Canary and fixture/verification sessions are excluded the same way as
 `spawns.jsonl`, see Fixtures above.
 
+#### How the release watch reads delegation denials
+
+Since 0.36.20 the post-release watch counts every `delegation` row with
+`outcome: "deny"` and divides it by the clock hours in which a lead was
+active, the same rule for the window and for the baseline. A session counts
+as active in an hour when that hour holds one of these rows of its own:
+
+| source | row that shows the lead working |
+|---|---|
+| `spawns.jsonl` | a spawn row that is not a denied one |
+| `denials.jsonl` | any row with no `agent_id` (the lead's own call, whatever the guard) |
+| `git-brief.jsonl` | an `inject-session` event (a prompt) |
+| `bash-exit.jsonl` | a row with `caller_is_subagent: false` |
+
+A worker's own rows never count as the lead working. A log that does not
+reach back to the start of the baseline is left out of both sides, and the
+metric row says so.
+
 ### `session-budget.jsonl`: one record per session budget notice
 
 Written when the plan units a whole session has used (the lead plus every
@@ -465,8 +483,10 @@ Written by `hooks/subagent-context.mjs` (and, for `end-block` and `return`, `hoo
 | `tokens` | number | its context size at that request (input + cache read + cache write) |
 | `limit` | string | `soft`, `hard`, or `warn` (0.31.65: the once-only warn line, `subagent_context_warn_tokens`) |
 | `limit_tokens` | number | that limit as set |
-| `action` | string | `notice` (first soft notice), `warn` (0.31.65: keep-the-handoff-file-current line, below the handoff line; not counted as a notice), `repeat` (a later one, every +`subagent_context_notice_repeat_tokens`), `deny` (hard limit, with `tool`), `end-block` (the one end-of-run request to write the handoff), `return` (0.31.61: the worker ended with `DONE: partial, handoff at <path>` and the lead was told, once, to spawn a fresh worker; since 0.36.20 also when it closed with `STATUS: partial` and a `Handoff:` line or the exact words naming a `.md` file it wrote itself, whatever the file's name; `limit` is `soft`, `tokens` is null when the transcript had no reading) |
+| `action` | string | `notice` (first soft notice), `warn` (0.31.65: keep-the-handoff-file-current line, below the handoff line; not counted as a notice), `repeat` (a later one, every +`subagent_context_notice_repeat_tokens`), `deny` (hard limit, with `tool`), `end-block` (the one end-of-run request to write the handoff), `return` (0.31.61: the worker ended with `DONE: partial, handoff at <path>` and the lead was told, once, to spawn a fresh worker; since 0.36.20 also when it closed with `STATUS: partial` and a `Handoff:` line naming a `.md` file it wrote itself, whatever the file's name, but only for a worker that was near a limit (a `warn`, `soft`, `hard` or `end-block` row of its own, or its context at the warn line); the exact words need no such sign, and this row itself never counts as one (README, "Worker handoff", "What counts as handed off"); `limit` is `soft`, `tokens` is null when the transcript had no reading) |
 | `tool` | string | only on `deny`: the tool that was denied |
+
+**Planned handoffs in release-watch (0.36.20).** The post-release check reads each finished worker's transcript and this log. A partial worker that handed off as its ending is a planned handoff: it is left out of the partial share (neither partial nor in the count of workers) and shown as `planned` beside it. A worker that hit a soft, hard or end-block limit of its own (a row here, not the `return` row) and wrote a handoff file as its last work counts even when its closing message gives no path. A worker whose handoff write failed, that never wrote the file it declared, that did work after its closing report, or that stopped at the lead's own line with prose only stays partial. The rule is in the README ("What counts as handed off"); the measured effect is in the 0.36.20 changelog.
 
 ### `long-runs.jsonl` (in `state/`, not `telemetry/`): one record per long-run crossing, plus one summary per ended long run
 
@@ -1254,4 +1274,14 @@ A small share of sessions run with one feature stepped down one level from its e
 
 A session is ELIGIBLE for a listed feature when the step-down value differs from the base (the effective value without a holdout; a base already off has nothing lower) and the base comes from the default or the feature is listed in `holdout_override_explicit` (default empty; listing it is your consent). An explicitly empty setting counts as unset, so as default. Ineligible sessions get no row and no override. The model is never told it is held out.
 
-At SessionStart, once per session and eligible feature, one row is appended: `{v:2, at, session_id, project, feature, arm, base, mode}`. `base` is the effective value without a holdout, `mode` the value the session runs with. `arm` is `holdout` when the hash is below `holdout_rate` (the override applies, `mode` is the step-down) and `control` otherwise (`mode` equals `base`), so the ledger compares exactly the eligible sessions.
+At SessionStart, once per session and eligible feature, one row is appended: `{v:2, rev, at, session_id, project, feature, arm, base, mode}`. `base` is the effective value without a holdout, `mode` the value the session runs with. `arm` is `holdout` when the hash is below `holdout_rate` (the override applies, `mode` is the step-down) and `control` otherwise (`mode` equals `base`), so the ledger compares exactly the eligible sessions. `rev` is 2 on rows written by hooks that read the session id before they ask for their option. `git_brief` and `struggle_detector` did not until then, so their held-out sessions were never held back; the ledger leaves out every row of those two features without `rev` 2 (both arms) and says how many.
+
+What the ledger counts of a session. The row's `at` is the moment the session was put in its arm: the first row ever for that feature and session, even when a resume row falls inside the window and the first one does not. A session counts from `at` if it began then (its first call ever is not earlier than `at`, give or take two minutes; again the first call of the whole transcript, not the first inside the window). A session that was already running carries the feature's rules in its context, in the held-out arm too, so it counts only from its first compaction after `at`, the main session and its workers alike. Usage, corrections, denies, outcome counters and review rows before that moment are dropped. A session with no such moment (running, never compacted since; no transcript; no activity after the moment) is left out, and each trial lists how many were left out and why (`left_out` in the ledger, and in the status reason). The ledger reads a session's holdout rows only when it has one inside the window, plus its first row ever.
+
+Both groups need the minimum. Only sessions from projects that have sessions in both groups count (the interval uses no others), and the held-out group and the normal group each need 30 of them (`paired` in the ledger holds the two counts). Below that the status is `unproven`, as for too few held-out sessions, and the reason shows both counts (`30 held-out and 2 normal sessions, 30 of each needed`). Without this, 30 held-out sessions against 2 normal ones, with no real effect, read "loses" 9% of the time and "wins" 24% of the time.
+
+The code index and lesson recall trials do not use the rules above yet: they count a session whole, from its first call, and do not tally sessions left out. Until they do, they say `cant-tell` with that reason and are never mature, whatever the sample.
+
+The two arms must lose about the same share of their sessions: a feature can change when a session compacts, so the sessions that stay can differ by arm. The status reason shows both shares (`share left out: treated 40% (24 of 60), control 12% (7 of 60)`; `left_out.share` in the ledger). When they differ by more than chance (a two-proportion z test, 1.96) the trial says `cant-tell` with that reason and gives no verdict, however large the sample.
+
+A trial also says `cant-tell` when its sample cannot show an effect of the size that matters (`power` in the ledger). The smallest difference a sample can show is the half-width of its 90% interval. The size that matters is the larger of the feature's measured cost and its estimated saving per session; with neither, 2% of a normal session's usage (also for a trial an outcome counter drives, whose own mean is only part of a session). If the smallest visible difference is larger than that size, the trial reports it, the size, and how many held-out sessions it would take (no number when that is over ten times the planned sample). Whole-session usage varies far more than most features' cost, so at today's spread no running trial can reach a verdict, and the status stays `cant-tell` until the measure improves. `cant-tell` is in neither deprecation chain: it counts neither for nor against a feature. When the difference seen is clearly outside chance (its 99% interval does not touch 0) and more than twice the size that matters, the status carries a note that someone should look for the reason (`needs_look` in the ledger, "Needs a look" on the page); nothing is marked automatically. A trial driven by a counter also says `cant-tell` while fewer than 5 sessions, both arms together, recorded an event (`TRIAL_MIN_EVENT_SESSIONS`; "the event was seen in N sessions; at least 5 are needed"), because a counter at 0 in nearly every session gives an interval with no width that would pass for a precise one; so does any interval without width, and neither shows a smallest difference.

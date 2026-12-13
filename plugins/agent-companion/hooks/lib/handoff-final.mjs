@@ -35,11 +35,41 @@ export function statusOf(msg) {
 const BASH_MD_G = /(?:>>?|\btee\b(?:\s+-\w+)*)\s*["']?(?:[^\s"'|;&<>]*[\\/])?([^\s"'|;&<>\\/]+\.md)\b/gi;
 // A node or python one-liner that appends to or writes a .md file counts the same (appendFileSync('x.md', ...), open('x.md', 'a')).
 const SCRIPT_MD_G = /(?:appendFile(?:Sync)?|writeFile(?:Sync)?)\(\s*["']([^"']+\.md)["']|\bopen\(\s*["']([^"']+\.md)["']\s*,\s*["'][aw]/gi;
+// A path kept in a variable: F=<path>.md; cat >> "$F" <<EOF ... (shell), p='<path>.md'; fs.appendFileSync(p, ...) (node one-liner). Workers write the long handoff path
+// once into a variable and use it several times in the same command; resolve those before reading the targets.
+const VAR_ASSIGN_G = /(?:^|[\s;&|(,]|\bexport\s+|\blocal\s+)([A-Za-z_]\w*)\s*=\s*(?:"([^"\n]*)"|'([^'\n]*)'|([^\s"'`;&|()<>,]+))/g;
+const SCRIPT_VAR_G = /(?:appendFile(?:Sync)?|writeFile(?:Sync)?)\(\s*([A-Za-z_]\w*)\s*,/g;
+function varMap(cmd) {
+  const vars = new Map();
+  for (const m of cmd.matchAll(VAR_ASSIGN_G)) vars.set(m[1], m[2] ?? m[3] ?? m[4] ?? '');
+  return vars;
+}
+function expandVars(cmd, vars) {
+  let t = cmd;
+  if (vars.size) for (let k = 0; k < 3; k++) t = t.replace(/\$\{(\w+)\}|\$(\w+)/g, (all, a, b) => (vars.has(a || b) ? vars.get(a || b) : all));
+  return t;
+}
 export function bashMdNames(cmd) {
   if (typeof cmd !== 'string' || !/\.md\b/i.test(cmd)) return [];
-  const out = [...cmd.matchAll(BASH_MD_G)].map((m) => m[1].toLowerCase());
-  for (const m of cmd.matchAll(SCRIPT_MD_G)) out.push(nameOf(m[1] || m[2]));
-  return out;
+  const vars = varMap(cmd); const text = expandVars(cmd, vars);
+  const out = [...text.matchAll(BASH_MD_G)].map((m) => m[1].toLowerCase());
+  for (const m of text.matchAll(SCRIPT_MD_G)) out.push(nameOf(m[1] || m[2]));
+  for (const m of text.matchAll(SCRIPT_VAR_G)) { const v = vars.get(m[1]); if (v && /\.md$/i.test(v)) out.push(nameOf(v)); }
+  return [...new Set(out)];
+}
+// PowerShell: Add-Content / Set-Content / Out-File / Tee-Object to a .md path (literal or in a $variable), and the same redirects as the shell.
+const PS_WRITE_G = /\b(?:Add-Content|Set-Content|Out-File|Tee-Object)\b([^|;\n]*)/gi;
+export function psMdNames(cmd) {
+  if (typeof cmd !== 'string' || !/\.md\b/i.test(cmd)) return [];
+  const vars = new Map();
+  for (const m of cmd.matchAll(/\$(\w+)\s*=\s*(?:"([^"\n]*)"|'([^'\n]*)')/g)) vars.set(m[1], m[2] ?? m[3]);
+  const text = vars.size ? cmd.replace(/\$\{(\w+)\}|\$(\w+)/g, (all, a, b) => (vars.has(a || b) ? vars.get(a || b) : all)) : cmd;
+  const out = [...text.matchAll(BASH_MD_G)].map((m) => m[1].toLowerCase());
+  for (const m of text.matchAll(PS_WRITE_G)) {
+    const t = /-(?:Path|FilePath|LiteralPath)\s+["']?([^\s"'|;]+)/i.exec(m[1]) || /^\s*["']?([^\s"'|;-][^\s"'|;]*)/.exec(m[1]);
+    if (t && /\.md$/i.test(t[1])) out.push(nameOf(t[1]));
+  }
+  return [...new Set(out)];
 }
 // The same, only the handoff files (the FILE NAME matches *handoff*.md); a directory named handoff does not count.
 export const bashHandoffNames = (cmd) => bashMdNames(cmd).filter((n) => n.includes('handoff'));
@@ -74,7 +104,7 @@ const LOOK_TOOLS = new Set(['Read', 'Grep', 'Glob', 'ToolSearch', 'WebSearch', '
 const LOOK_CMDS = new Set(['cat', 'head', 'tail', 'grep', 'egrep', 'fgrep', 'rg', 'ls', 'cut', 'wc', 'echo', 'printf', 'test', '[', '[[', 'stat', 'find', 'sed', 'sort', 'uniq', 'tr', 'diff', 'cmp', 'pwd', 'date', 'true', 'false', 'which', 'type', 'file', 'du', 'df', 'jq', 'basename', 'dirname', 'realpath', 'readlink', 'cd', 'export', 'set', 'unset', 'source', 'sleep', 'wait']);
 const TIDY_CMDS = new Set(['rm', 'rmdir', 'kill', 'taskkill', 'del', 'unlink']);
 const GIT_OK = new Set(['add', 'commit', 'push', 'status', 'log', 'diff', 'show', 'rev-parse', 'ls-remote', 'fetch', 'branch', 'remote', 'rev-list', 'describe', 'ls-files', 'config', 'blame', 'shortlog', 'tag']);
-const PS_OK = /^(?:get|test|select|measure|where|sort|format|out|write-(?:output|host)|set-location|remove-item|start-sleep|split-path|join-path|resolve-path)\b/i;
+const PS_OK = /^(?:get|test|select|measure|where|sort|format|out|write-(?:output|host)|set-location|remove-item|stop-process|start-sleep|split-path|join-path|resolve-path)\b/i;
 const unheredoc = (cmd) => String(cmd || '').replace(/<<-?\s*(["']?)(\w+)\1[^\n]*\n[\s\S]*?\n[ \t]*\2[ \t]*(?=\n|$)/g, ' ');
 // Shell words split on unquoted && || ; | & and newlines. Returns [{ words, redirect }] (redirect: the first output target, else null).
 function shellSegments(cmd) {
@@ -109,9 +139,10 @@ function gitIsWork(words) {
   if (sub === 'branch' && words.slice(i + 1).some((a) => /^-(?:d|D|m|M|f|c|C)$/.test(a))) return true;
   return false;
 }
-export function shellIsWork(cmd, powershell = false) {
+export function shellIsWork(cmd, powershell = false, mdWrite = false) {
   if (typeof cmd !== 'string' || !cmd.trim()) return false;
-  for (const { words, redirect } of shellSegments(cmd)) {
+  const text = powershell ? cmd : expandVars(cmd, varMap(cmd)); // a redirect into "$F" is judged by the file F names
+  for (const { words, redirect } of shellSegments(text)) {
     if (redirect && !/\.md$/i.test(redirect) && !/^(?:\/dev\/null|nul|\$null)$/i.test(redirect)) return true;
     let i = 0; while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) i++;
     let a = words.slice(i); if (!a.length) continue;
@@ -127,7 +158,7 @@ export function shellIsWork(cmd, powershell = false) {
     if (head === 'sed') { if (a.some((x) => /^-[a-z]*i/.test(x) || x === '--in-place')) return true; continue; }
     if (head === 'find') { if (a.some((x) => x === '-delete' || x === '-exec' || x === '-execdir')) return true; continue; }
     if (LOOK_CMDS.has(head) || TIDY_CMDS.has(head)) continue;
-    if (powershell && PS_OK.test(head)) continue;
+    if (powershell && (PS_OK.test(head) || (mdWrite && /^(?:add-content|set-content|out-file|tee-object)$/i.test(head)))) continue;
     return true;
   }
   return false;
@@ -138,7 +169,7 @@ export function isWorkCall(name, input) {
   if (LOOK_TOOLS.has(name)) return false;
   if (name === 'Write' || name === 'Edit' || name === 'MultiEdit' || name === 'NotebookEdit') return !nameOf(inp.file_path || inp.notebook_path).endsWith('.md');
   if (name === 'Bash') return shellIsWork(inp.command);
-  if (name === 'PowerShell') return shellIsWork(inp.command, true);
+  if (name === 'PowerShell') return shellIsWork(inp.command, true, psMdNames(inp.command).length > 0);
   return true;
 }
 
@@ -169,6 +200,7 @@ export function createEvidence() {
           let names = []; let file = false;
           if (['Write', 'Edit', 'MultiEdit'].includes(b.name) && b.input && nameOf(b.input.file_path).endsWith('.md')) { names = [nameOf(b.input.file_path)]; file = true; }
           else if (b.name === 'Bash' && b.input) names = bashMdNames(b.input.command);
+          else if (b.name === 'PowerShell' && b.input) names = psMdNames(b.input.command);
           else if (['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(b.name)) file = true;
           events.push({ id: b.id || null, names, file, work: isWorkCall(b.name, b.input) });
         } else if (b.type === 'tool_result' && b.is_error === true && b.tool_use_id) failed.add(b.tool_use_id);
@@ -235,27 +267,29 @@ export function plannedHandoff(msg, { own = new Set(), brief = new Set(), exists
   return best ? { path: best, form: 'named' } : null;
 }
 
-// release-watch's count (0.36.20): is this partial worker a planned handoff? A stricter reading than the hook's notice. ALL of these hold:
-//   1. the handoff is its ending: no work call (isWorkCall) after its last write to the handoff file, and no report after the closing one unless it is a
-//      short reply to a stale wake-up (no longer than the closing report, no new status);
-//   2. it wrote or extended the file itself (ev.writtenMd: its own Write, Edit or shell write that did not fail; the plugin's automatic record alone, or a
-//      file it only names, is not enough);
-//   3. it declared the file as its handoff (the exact DONE words or a "Handoff:" label: a report whose plannedHandoff form is exact or declared), or it met a
-//      soft, hard or end-block handoff limit itself (hitLimit) and wrote a handoff-named file.
+// release-watch's count (0.36.20): is this partial worker a planned handoff? A stricter reading than the hook's notice. The handoff must be the worker's ending:
+//   A. The worker's last report declares the handoff (the exact DONE words or a "Handoff:" label: a report whose plannedHandoff form is exact or declared) and the
+//      worker wrote or extended that file itself: planned, also when it ran a test or tidied up between the write and the report. What undoes it is work (isWorkCall)
+//      after that report, or a later report that is longer or carries a new status; a short reply to a stale wake-up with no further work does not.
+//   B. The last report does not declare it, but the worker met a soft, hard or end-block handoff limit itself (hitLimit) and wrote a handoff-named file: planned only
+//      when no work follows its last write to that file (and no later long report, as in A).
+//   C. Either way the worker wrote or extended the file itself (ev.writtenMd: its own Write, Edit or shell or PowerShell write that did not fail; the plugin's automatic
+//      record alone, or a file it only names, is not enough).
 // status: the worker's final status. reports: [{ len, st, pl, seq }] in order: pl = plannedHandoff(text, { own: ev.writtenMd, brief, needOwn: true }) at that time,
-// seq = ev.length at that time. A stop at the brief's own line with a declared handoff is planned; a limit row with no declaration needs the own write.
+// seq = ev.length at that time (the calls made before the report; calls with an index of seq or more came after it).
 export function plannedFinal({ status, reports, hitLimit, ev }) {
   if (status !== 'partial') return false;
-  let ci = -1; let names;
+  let ci = -1;
   for (let i = reports.length - 1; i >= 0; i--) { const f = reports[i].pl && reports[i].pl.form; if (f === 'exact' || f === 'declared') { ci = i; break; } }
-  if (ci >= 0) names = [nameOf(reports[ci].pl.path)];
-  else {
+  if (ci >= 0) {
+    if (ev.lastWrite([nameOf(reports[ci].pl.path)]) < 0) return false;
+    if (ev.workAfter(reports[ci].seq - 1) > 0) return false;
+  } else {
     if (!hitLimit || ev.written.size === 0) return false;
-    names = [...ev.written];
+    const w = ev.lastWrite([...ev.written]);
+    if (w < 0 || ev.workAfter(w) > 0) return false;
+    ci = reports.findIndex((r) => r.seq > w);
+    if (ci < 0) return true; // no report after the write: the handoff is the last thing it did
   }
-  const w = ev.lastWrite(names);
-  if (w < 0 || ev.workAfter(w) > 0) return false;
-  if (ci < 0) ci = reports.findIndex((r) => r.seq > w);
-  if (ci < 0) return true; // no report after the write: the handoff is the last thing it did
   return reports.slice(ci + 1).every((r) => r.len <= reports[ci].len && (!r.st || r.st === 'partial'));
 }
