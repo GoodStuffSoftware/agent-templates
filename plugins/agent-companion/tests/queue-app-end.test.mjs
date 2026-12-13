@@ -14,6 +14,8 @@ import { createEnder, vet, parseItems, posixKill, psKillAsync, MAX_END_ITEMS } f
 import { createActions, CONTROL_LOG } from '../scripts/lib/queue-app/actions.mjs';
 import { startQueueServer } from '../scripts/lib/queue-app/server.mjs';
 import { processSnapshot, realKill } from '../scripts/lib/reaper.mjs';
+// The kill the end action itself uses on this platform (the one that re-checks the start time before it ends anything).
+const platformKill = (t) => (process.platform === 'win32' ? realKill(t) : posixKill(t));
 
 const WAIT_FOREVER = ['-e', 'setInterval(() => {}, 1000)'];
 const kids = [];
@@ -127,13 +129,13 @@ test('real process: right pid with the wrong start time is left alone and keeps 
   const start = startOf(c.pid);
   assert.ok(Number.isFinite(start), 'the start time of the test process is readable');
   let called = 0;
-  const ender = createEnder({ outsideView: async () => view([proc(c.pid, start)]), kill: (t) => { called += 1; return realKill(t); } });
+  const ender = createEnder({ outsideView: async () => view([proc(c.pid, start)]), kill: (t) => { called += 1; return platformKill(t); } });
   // the page showed another start time (the number was used again): the shown start does not match the fresh reading
   const wrong = await ender.execute(await ender.prepare({ items: [{ pid: c.pid, start: start - 60_000 }] }));
   assert.equal(wrong.ended, 0); assert.equal(wrong.leftAlone.length, 1);
   assert.equal(called, 0);
   // the reading itself disagrees with the process (a stale reading): the kill's own re-check leaves it alone
-  const stale = createEnder({ outsideView: async () => view([proc(c.pid, start - 60_000)]), kill: (t) => realKill(t) });
+  const stale = createEnder({ outsideView: async () => view([proc(c.pid, start - 60_000)]), kill: platformKill });
   const out = await stale.execute(await stale.prepare({ items: [{ pid: c.pid, start: start - 60_000 }] }));
   assert.equal(out.ended, 0);
   assert.equal(out.leftAlone.length, 1);
@@ -172,7 +174,7 @@ test('real processes: a group of three is ended parent first, and only those thr
   const order = [];
   const ender = createEnder({
     outsideView: async () => view(trio.map((t) => proc(t.pid, t.start))),
-    kill: (t) => { order.push(t.pid); return realKill(t); },
+    kill: (t) => { order.push(t.pid); return platformKill(t); },
   });
   const out = await ender.execute(await ender.prepare({ items: trio, group: 'app:waiter' }));
   assert.equal(out.ended, 3, JSON.stringify(out));
