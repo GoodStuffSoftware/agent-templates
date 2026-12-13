@@ -9,7 +9,6 @@
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { similarity } from '../../hooks/lib/knowledge-store.mjs';
 import { tokenize } from '../../hooks/lib/memory-index.mjs';
 import { readLessons, logPathFor } from '../../hooks/lib/knowledge-lesson-log.mjs';
 import { writeTextAtomic } from '../../hooks/lib/context.mjs';
@@ -18,9 +17,13 @@ export const FIXES_FILE = 'knowledge-fixes.jsonl';
 export const WINDOW_DAYS = 28;
 export const MAX_ITEMS = 10;
 export const MIN_LEADS = 2;
-export const SAME_TEXT = 0.35; // similarity at which two reports are one problem (together with the same anchor); it worked in the replay
+// Two groups of reports are one problem when their average likeness is at least this. Likeness counts a word the more, the rarer it is in the log.
+// 0.22 was chosen by reading the groups it made from 1,433 real reports (2026-12-13): 27 problems hit by three or more leads, at 0.3 it was 21.
+export const SAME_TEXT = 0.22;
+export const MAX_ROWS = 3000; // the newest rows that are compared: the work grows with the square of this
+const EXAMPLES = 3; // reports kept per item, the clearest first
 
-// Cost of one report. Measured by the maintainer on 2026-12-13 over 14 days of transcripts on one Windows machine: a rough guide only.
+// Cost of one mistake that an agent reported. Measured by the maintainer on 2026-12-13 over 14 days of transcripts on one Windows machine: a rough guide only.
 export const UNITS_PER_REPORT = 0.13;
 // 28.6 units are 1% of one account's weekly limit (same measurement, same caveat).
 export const UNITS_PER_PERCENT = 28.6;
@@ -64,20 +67,22 @@ const BYPASS = [
 ];
 export const isGuardBypass = (text) => BYPASS.some((re) => re.test(String(text ?? '')));
 
-// Text about a guard, hook, check or permission: only the operator decides what happens to those.
-const OPERATOR_WORDS = /\b(?:guards?|hooks?|checks?|permissions?)\b/i;
-export const isOperatorOnly = (text) => OPERATOR_WORDS.test(String(text ?? '')) || isGuardBypass(text);
-
-const isShellAnchor = (anchor) => {
-  const first = clean(anchor || '').split(' ')[0];
-  return !!first && (SHELL_SET.has(first) || first === '<<');
+// About a guard, hook or permission: only the operator decides what happens to those. One report that names a way past a guard is enough;
+// otherwise at least half of the reports must speak of one.
+const OPERATOR_WORDS = /\b(?:guards?|hooks?|permissions?)\b/i;
+export const isOperatorOnly = (texts) => {
+  const list = [texts].flat().map((x) => String(x ?? ''));
+  return list.some(isGuardBypass) || list.filter((x) => OPERATOR_WORDS.test(x)).length * 2 >= Math.max(1, list.length);
 };
+
+// The report quotes a shell command: a code span that starts with one, after any VAR=value.
+const quotesCommand = (text) => [...String(text).matchAll(/`([^`\n]+)`/g)].some((m) => SHELL_SET.has(clean(m[1]).replace(/^(?:[A-Za-z_]\w*=\S*\s+)+/, '').split(' ')[0]));
 
 // ---- suggested fix ----------------------------------------------------------------------------------------------
 
-export function suggestFix({ operatorOnly, anchor, projects, roles }) {
+export function suggestFix({ operatorOnly, shell, projects, roles }) {
   if (operatorOnly) return 'only the operator decides: change the guard, or the brief line that leads into it';
-  if (isShellAnchor(anchor)) return 'a hook that corrects the command';
+  if (shell) return 'a hook that corrects the command, or a sentence in the worker brief';
   if (projects.length === 1) return `a line or script in that project (${projects[0]})`;
   if (roles.length === 1) return `a sentence in the brief of the ${roles[0]} role`;
   return 'a sentence in the worker brief';
@@ -87,52 +92,73 @@ export function suggestFix({ operatorOnly, anchor, projects, roles }) {
 
 const atMs = (r) => { const t = Date.parse(r?.at); return Number.isFinite(t) ? t : NaN; };
 const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
-const slug = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24);
+const slug = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
 const STOP = new Set(['the', 'and', 'for', 'with', 'that', 'this', 'when', 'you', 'your', 'are', 'was', 'not', 'but', 'use', 'run', 'then', 'into', 'from']);
 
-// A short, stable key: the anchor plus the two words the reports use most.
-function keyOf(rows, anchor) {
+// A readable key: the words that most reports of the group share, the rare ones first.
+function keyOf(rows, like) {
   const n = new Map();
-  for (const r of rows) for (const w of new Set(String(r.text).toLowerCase().match(/[a-z][a-z0-9]{3,}/g) || [])) if (!STOP.has(w)) n.set(w, (n.get(w) || 0) + 1);
-  const top = [...n.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, 2).map((e) => e[0]);
-  return [slug(anchor), ...top].filter(Boolean).join('-') || `report-${createHash('sha1').update(rows[0]?.text || '').digest('hex').slice(0, 6)}`;
+  for (const r of rows) for (const w of r._words) if (/^[a-z][a-z0-9_-]{2,}$/.test(w)) n.set(w, (n.get(w) || 0) + 1);
+  const top = [...n.entries()].filter((e) => e[1] * 2 >= rows.length).map(([w, c]) => [w, c * like.weight(w)]).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, 3).map((e) => e[0]);
+  const spelled = (s) => { // the form the reports write most often
+    const m = new Map();
+    for (const r of rows) for (const w of tokenize(r.text)) if (stem(w) === s) m.set(w, (m.get(w) || 0) + 1);
+    return [...m.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || s;
+  };
+  return slug(top.map(spelled).join('-')) || `report-${createHash('sha1').update(rows[0]?.text || '').digest('hex').slice(0, 6)}`;
 }
 
-// The report most like the others (the clearest one); ties go to the one a person can read in one go.
-function clearest(rows) {
-  let best = rows[0]; let bestScore = -1;
-  for (const r of rows) {
-    let s = 0; for (const o of rows) if (o !== r) s += similarity(r.text, o.text);
-    if (r.text.length <= 240) s += 0.001 * Math.min(r.text.length, 240);
-    if (s > bestScore) { best = r; bestScore = s; }
+// The reports, the one most like the others first; ties go to the one a person can read in one go.
+function clearestFirst(rows, like) {
+  const score = (r) => rows.reduce((s, o) => s + (o === r ? 0 : like.of(r, o)), 0) + 0.001 * Math.min(r.text.length, 240);
+  return rows.map((r) => [score(r), r]).sort((a, b) => b[0] - a[0]).map((e) => e[1]);
+}
+
+const stem = (w) => (w.length > 4 ? w.replace(/(?:ing|ed|es|s)$/, '') : w);
+const wordsOf = (text) => new Set(tokenize(text).map(stem).filter((w) => w.length > 1));
+
+// Likeness of two reports: the cosine of their words, each weighted by how rare it is among `rows` (0 to 1).
+function likeness(rows) {
+  const df = new Map();
+  for (const r of rows) for (const w of r._words) df.set(w, (df.get(w) || 0) + 1);
+  const weight = (w) => Math.log(1 + rows.length / (df.get(w) || 1));
+  const norms = new Map();
+  const norm = (r) => { if (!norms.has(r)) { let s = 0; for (const w of r._words) s += weight(w) ** 2; norms.set(r, Math.sqrt(s)); } return norms.get(r); };
+  const of = (a, b) => {
+    const [small, big] = a._words.size <= b._words.size ? [a, b] : [b, a];
+    let s = 0; for (const w of small._words) if (big._words.has(w)) s += weight(w) ** 2;
+    return s && s / (norm(a) * norm(b));
+  };
+  return { of, weight };
+}
+
+const average = (as, bs, of) => { let s = 0; for (const a of as) for (const b of bs) s += of(a, b); return s / (as.length * bs.length); };
+
+// Grouping: the most alike pair first; two groups join when the average likeness of their reports is at least `threshold`. The average keeps
+// one odd report from chaining two problems together.
+function group(rows, threshold, like) {
+  const pairs = [];
+  for (let i = 0; i < rows.length; i += 1) for (let j = i + 1; j < rows.length; j += 1) { const s = like.of(rows[i], rows[j]); if (s >= threshold) pairs.push([s, i, j]); }
+  pairs.sort((a, b) => b[0] - a[0] || a[1] - b[1] || a[2] - b[2]);
+  const groups = rows.map((r) => [r]); const at = rows.map((_, i) => i);
+  const index = new Map(rows.map((r, i) => [r, i]));
+  for (const [, i, j] of pairs) {
+    const a = at[i]; const b = at[j];
+    if (a === b || average(groups[a], groups[b], like.of) < threshold) continue;
+    for (const r of groups[b]) at[index.get(r)] = a;
+    groups[a].push(...groups[b]); groups[b] = [];
   }
-  return best;
+  return groups.filter((g) => g.length).map((g) => g.sort((a, b) => a._t - b._t));
 }
 
-// Single-link grouping: two reports with the same anchor and a similarity of at least `threshold` are one problem, and so is everything
-// linked to them. The tokens are those of similarity() in knowledge-store; each row is tokenized once.
-function group(rows, threshold) {
-  const parent = rows.map((_, i) => i);
-  const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
-  const sets = rows.map((r) => new Set(tokenize(r.text)));
-  const byAnchor = new Map();
-  rows.forEach((r, i) => { const k = r._anchor.toLowerCase(); if (!byAnchor.has(k)) byAnchor.set(k, []); byAnchor.get(k).push(i); });
-  for (const ids of byAnchor.values()) {
-    for (let x = 0; x < ids.length; x += 1) {
-      for (let y = x + 1; y < ids.length; y += 1) {
-        const A = sets[ids[x]]; const B = sets[ids[y]];
-        if (!A.size || !B.size || find(ids[x]) === find(ids[y])) continue;
-        let n = 0; for (const t of A) if (B.has(t)) n += 1;
-        if (n / (A.size + B.size - n) >= threshold) parent[find(ids[y])] = find(ids[x]);
-      }
-    }
-  }
-  const groups = new Map();
-  rows.forEach((r, i) => { const root = find(i); if (!groups.has(root)) groups.set(root, { anchor: r._anchor, rows: [] }); groups.get(root).rows.push(r); });
-  return [...groups.values()];
+// The anchor most reports of a group name; '' when none stands out.
+function anchorOf(rows) {
+  const n = new Map(); const named = rows.map((r) => r._anchor).filter(Boolean);
+  for (const a of named) { const k = a.toLowerCase(); const e = n.get(k) || [0, a]; e[0] += 1; n.set(k, e); }
+  return [...n.values()].sort((a, b) => b[0] - a[0])[0]?.[1] || '';
 }
 
-const leadsOf =(rows) => new Set(rows.map((r) => (typeof r.session === 'string' && r.session ? r.session : '(unknown)')));
+const leadsOf = (rows) => new Set(rows.map((r) => (typeof r.session === 'string' && r.session ? r.session : '(unknown)')));
 
 // ---- the pure function --------------------------------------------------------------------------------------------
 
@@ -145,42 +171,48 @@ export function buildRepeats(rows, { now = Date.now(), days = WINDOW_DAYS, fixes
     if (!isObj(r) || typeof r.text !== 'string' || !r.text.trim()) { skipped += 1; continue; }
     const t = atMs(r);
     if (Number.isNaN(t)) { skipped += 1; continue; }
-    if (t >= from && t <= now + DAY) inWindow.push({ ...r, _t: t, _anchor: deriveAnchor(r.text) });
+    if (t >= from && t <= now + DAY) inWindow.push({ ...r, _t: t, _anchor: deriveAnchor(r.text), _words: wordsOf(r.text) });
   }
   inWindow.sort((a, b) => a._t - b._t);
-  const fixList = (Array.isArray(fixes) ? fixes : []).filter((f) => isObj(f) && typeof f.key === 'string' && Number.isFinite(Date.parse(f.at))).sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
-  const weeks = days / 7;
+  const compared = inWindow.slice(-MAX_ROWS);
+  const like = likeness(compared);
+  const groups = group(compared, threshold, like).filter((g) => leadsOf(g).size >= minLeads).map((g) => ({ rows: g, key: '' }));
   const taken = new Set();
+  for (const g of groups) { const k = keyOf(g.rows, like); g.key = k; for (let n = 2; taken.has(g.key); n += 1) g.key = `${k}-${n}`; taken.add(g.key); }
+  const fixList = (Array.isArray(fixes) ? fixes : []).filter((f) => isObj(f) && typeof f.key === 'string' && Number.isFinite(Date.parse(f.at))).sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  // A fix belongs to the one group most like its text; the newest fix of a group counts.
+  for (const f of fixList) {
+    const mark = { _words: wordsOf(f.text || '') };
+    const best = groups.map((g) => [average([mark], g.rows, like.of), g]).sort((a, b) => b[0] - a[0])[0];
+    const g = best && best[0] >= threshold ? best[1] : groups.find((x) => x.key === f.key);
+    if (g) g.fix = f;
+  }
+  // The log may be younger than the window: count per week over the time it covers, one week at least.
+  const weeks = Math.max(1, Math.min(days, compared.length ? (now - compared[0]._t) / DAY : days) / 7);
   const items = [];
   let hiddenByFix = 0;
-  for (const g of group(inWindow, threshold)) {
-    const lead = clearest(g.rows);
-    let key = keyOf(g.rows, g.anchor);
-    for (let n = 2; taken.has(key); n += 1) key = `${keyOf(g.rows, g.anchor)}-${n}`;
-    // the latest fix that names this item, by key or by an anchor and a text like its own
-    const fix = [...fixList].reverse().find((f) => f.key === key || (typeof f.text === 'string' && (f.anchor || '').toLowerCase() === g.anchor.toLowerCase() && similarity(f.text, lead.text) >= threshold));
+  for (const g of groups) {
     let rowsOf = g.rows; let cameBack = null;
-    if (fix) {
-      const fixT = Date.parse(fix.at);
+    if (g.fix) {
+      const fixT = Date.parse(g.fix.at);
       rowsOf = g.rows.filter((r) => r._t > fixT);
       if (leadsOf(rowsOf).size < minLeads) { hiddenByFix += 1; continue; }
       cameBack = dayOf(fixT);
     }
     const leads = leadsOf(rowsOf);
-    if (leads.size < minLeads) continue;
-    taken.add(key);
-    const shown = rowsOf === g.rows ? lead : clearest(rowsOf);
+    const texts = clearestFirst(rowsOf, like).map((r) => r.text);
     const projects = [...new Set(rowsOf.map((r) => r.project).filter((p) => typeof p === 'string' && p))].sort();
     const roles = [...new Set(rowsOf.map((r) => r.agent_type).filter((p) => typeof p === 'string' && p))].sort();
-    const operatorOnly = isOperatorOnly(shown.text);
+    const operatorOnly = isOperatorOnly(texts);
+    const shell = rowsOf.filter((r) => quotesCommand(r.text)).length * 2 > rowsOf.length;
     const perWeek = rowsOf.length / weeks;
     items.push({
-      key, text: shown.text, anchor: g.anchor, leads: leads.size, reports: rowsOf.length,
+      key: g.key, text: texts[0], examples: [...new Set(texts)].slice(0, EXAMPLES), anchor: anchorOf(rowsOf), leads: leads.size, reports: rowsOf.length,
       first: dayOf(Math.min(...rowsOf.map((r) => r._t))), last: dayOf(Math.max(...rowsOf.map((r) => r._t))),
       projects, roles,
-      cost: { reports_per_week: Math.round(perWeek * 100) / 100, units_per_week: Math.round(perWeek * UNITS_PER_REPORT * 1000) / 1000, percent_of_weekly_limit: Math.round((perWeek * UNITS_PER_REPORT / UNITS_PER_PERCENT) * 1e4) / 1e4, estimate: 'rough estimate' },
+      cost: { reports_per_week: Math.round(perWeek * 100) / 100, units_per_week: Math.round(perWeek * UNITS_PER_REPORT * 1000) / 1000, percent_of_weekly_limit: Math.round((perWeek * UNITS_PER_REPORT / UNITS_PER_PERCENT) * 1e4) / 1e4, estimate: 'rough estimate, only for the mistakes that were reported' },
       operator_only: operatorOnly,
-      fix: suggestFix({ operatorOnly, anchor: g.anchor, projects, roles }),
+      fix: suggestFix({ operatorOnly, shell, projects, roles }),
       ...(cameBack ? { came_back_after: cameBack } : {}),
     });
   }
@@ -241,8 +273,8 @@ export function renderRepeats(res) {
   res.items.forEach((it, i) => {
     lines.push('', `${i + 1}. ${it.key}${it.operator_only ? '  [operator only]' : ''}${it.came_back_after ? `  [came back after the fix of ${it.came_back_after}]` : ''}`);
     lines.push(`   ${it.leads} leads, ${it.reports} reports, ${it.first} to ${it.last}${it.projects.length ? `, projects: ${it.projects.join(', ')}` : ''}`);
-    lines.push(`   report: ${it.text}`);
-    lines.push(`   cost: about ${it.cost.reports_per_week} reports a week, roughly ${it.cost.percent_of_weekly_limit}% of one account's weekly limit (rough estimate)`);
+    it.examples.forEach((x, n) => lines.push(`   ${n ? 'also' : 'report'}: ${x}`));
+    lines.push(`   cost: about ${it.cost.reports_per_week} reports a week, at least ${it.cost.percent_of_weekly_limit}% of one account's weekly limit (rough estimate: most cases of a mistake are never reported)`);
     lines.push(`   suggested fix: ${it.fix}`);
   });
   if (res.more) lines.push('', `${res.more} more item${res.more === 1 ? '' : 's'} below the cut`);

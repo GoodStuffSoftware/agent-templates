@@ -20,6 +20,16 @@ const WORDINGS = [
   'Refused: `git -C` chained with semicolon. Give git its own separate call.',
   '`git -C` plus a semicolon in one call is refused; run git in its own call.',
 ];
+// Unrelated reports from one lead, so the words of a problem are rare in the log as they are in a real one.
+const OTHER = [
+  'Screenshots of the settings page need a fixed window size, or the picture test differs by a few pixels.',
+  'The export job writes dates in local time; compare them in UTC.',
+  'Seed the sample database before the report tests, because an empty table makes them pass for nothing.',
+  'A renamed column stays in the cached schema until the next full build.',
+  'Translations fall back to English silently, so look for missing entries in the log.',
+  'The mail preview drops images above one megabyte; shrink them first.',
+].map((t, i) => ({ text: t, session: 's0', days: 3 + i }));
+const others = () => OTHER.map((o) => row(o.text, o.session, o.days));
 const build = (rows, o = {}) => buildRepeats(rows, { now: NOW, ...o });
 const withTmp = (fn) => () => { const d = mkdtempSync(join(tmpdir(), 'ac-repeats-')); try { fn(d); } finally { rmSync(d, { recursive: true, force: true }); } };
 async function cli(...argv) {
@@ -40,7 +50,7 @@ test('two lead sessions make an item; two workers of one lead do not', () => {
 
 test('five wordings of one problem become one item with the dates, projects and a clearest report', () => {
   const rows = WORDINGS.map((t, i) => row(t, `s${i % 3}`, 10 - i, { project: i === 4 ? 'beta' : 'alpha' }));
-  const r = build(rows);
+  const r = build([...rows, ...others()]);
   assert.equal(r.items.length, 1);
   const it = r.items[0];
   assert.equal(it.reports, 5);
@@ -49,16 +59,25 @@ test('five wordings of one problem become one item with the dates, projects and 
   assert.equal(it.first, ago(10).slice(0, 10));
   assert.equal(it.last, ago(6).slice(0, 10));
   assert.ok(WORDINGS.includes(it.text));
-  assert.match(it.key, /^git-c-/);
+  assert.ok(it.examples.length === 3 && it.examples[0] === it.text);
+  assert.match(it.key, /semicolon/);
 });
 
+const PROBLEMS = [...OTHER.map((o) => o.text),
+  'Icons disappear when the theme file is loaded twice.',
+  'Deleting a draft leaves its attachments in storage.',
+  'Rounding prices before adding the tax gives a wrong total.',
+  'Two open tabs overwrite each other when saving a profile.',
+  'Zip archives made on the build server keep the wrong owner.',
+  'Search ignores accents unless the collation is set.',
+];
 test('more than ten items: ten stay, ordered by leads and then reports', () => {
   const rows = [];
   for (let i = 0; i < 12; i += 1) {
-    const name = `file${String.fromCharCode(97 + i)}.json`;
+    const text = PROBLEMS[i];
     const leads = i < 2 ? 4 : 2;
-    for (let l = 0; l < leads; l += 1) rows.push(row(`Editing ${name} in place broke the worker run number ${i}, use the copy ${name}.bak instead.`, `s${l}`, 2 + l));
-    if (i === 5) rows.push(row(`Editing ${name} in place broke the worker run number ${i}, use the copy ${name}.bak instead.`, 's0', 1));
+    for (let l = 0; l < leads; l += 1) rows.push(row(text, `s${l}`, 2 + l));
+    if (i === 5) rows.push(row(text, 's0', 1));
   }
   const r = build(rows);
   assert.equal(r.items.length, 10);
@@ -85,11 +104,26 @@ test('a guard item is marked operator only and gets the operator-only fix', () =
   assert.equal(r.items[0].operator_only, true);
   assert.equal(r.items[0].fix, 'only the operator decides: change the guard, or the brief line that leads into it');
   assert.match(renderRepeats(r), /\[operator only\]/);
+  // one report that names a way past a guard is enough, however the others put it
+  const b = build([row('Deleting a merged branch on the server is refused; add `# guard-ack` to the delete call.', 's1'), row('Deleting a merged branch on the server is refused at first; send the delete call again.', 's2'), row('A merged branch on the server: deleting it is refused, the delete call needs a second try.', 's3')]);
+  assert.equal(b.items.length, 1);
+  assert.equal(b.items[0].operator_only, true);
+  // the verb "check" is no guard
+  const c = build([row('Check the line endings of a file before a scripted replace, or it fails without a word.', 's1'), row('A scripted replace fails without a word on other line endings, so check the file before.', 's2')]);
+  assert.equal(c.items[0].operator_only, false);
+});
+
+test('two problems that share a few words stay two items', () => {
+  const a = ['A heredoc halves the backslashes of a regular expression, so save the script first.', 'Backslashes in a regular expression are halved by a heredoc; save the script first.'];
+  const z = ['A heredoc is refused in a separate worktree, so run the saved script instead.', 'In a separate worktree every heredoc is refused: run the saved script instead.'];
+  const r = build([row(a[0], 's1'), row(a[1], 's2'), row(z[0], 's1'), row(z[1], 's2'), ...others()]);
+  assert.equal(r.items.length, 2);
+  assert.deepEqual(r.items.map((x) => x.reports), [2, 2]);
 });
 
 test('the suggested fix follows the simple rules', () => {
   const sh = build([row(T1, 's1'), row(WORDINGS[1], 's2')]).items[0];
-  assert.equal(sh.fix, 'a hook that corrects the command');
+  assert.equal(sh.fix, 'a hook that corrects the command, or a sentence in the worker brief');
   const a = 'Reading `docs/NOTES.md` in full costs a lot of context, so read the top part and search for names.';
   const b = 'The file `docs/NOTES.md` is large: reading it whole costs context, so search it by name and read parts.';
   const one = build([row(a, 's1'), row(b, 's2')]).items[0];
@@ -104,12 +138,15 @@ test('the cost is reports per week times the measured constants, and says rough 
   assert.equal(UNITS_PER_REPORT, 0.13);
   assert.equal(UNITS_PER_PERCENT, 28.6);
   const rows = [];
-  for (let i = 0; i < 8; i += 1) rows.push(row(WORDINGS[i % 5], `s${i % 2}`, 1 + i));
+  for (let i = 0; i < 4; i += 1) rows.push(row(WORDINGS[i], `s${i % 2}`, 1 + i));
+  rows.push(...others(), row('An old report that only makes the log two weeks long.', 's0', 14));
   const it = build(rows).items[0];
   assert.equal(it.cost.reports_per_week, 2);
   assert.equal(it.cost.units_per_week, 0.26);
   assert.equal(it.cost.percent_of_weekly_limit, Math.round((2 * 0.13 / 28.6) * 1e4) / 1e4);
-  assert.equal(it.cost.estimate, 'rough estimate');
+  assert.match(it.cost.estimate, /^rough estimate/);
+  const young = build([row(T1, 's1', 2), row(WORDINGS[1], 's2', 1)]).items[0];
+  assert.equal(young.cost.reports_per_week, 2, 'a log younger than a week counts as one week');
   assert.match(renderRepeats(build(rows)), /rough estimate/);
   assert.equal(WINDOW_DAYS, 28);
 });
