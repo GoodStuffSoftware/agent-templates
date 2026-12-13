@@ -1,5 +1,5 @@
 // Queue app, stage 2: the controls for a waiting job (move up, move down, to the front, back to the normal place,
-// pause, resume). More actions (cancel, and everything for running jobs) are added by one entry in ACTIONS below.
+// pause, resume, cancel), and for a running job (cancel, slow down, normal speed: RUN_ACTIONS below).
 //
 // A control is one small file next to the job's ticket, written through the queue's own exports (setTicketPause,
 // clearTicketPause, setTicketOrder in scripts/ci-budget.mjs). The job's own wrapper reads it at its next poll and acts;
@@ -20,9 +20,10 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   setTicketPause, clearTicketPause, setTicketOrder, setTicketCancel, setOperatorStop, clearOperatorStop, MAX_PAUSE_MS, CTL_VERSION, OPERATOR,
+  setLeaseCancel, setLeaseSlow, clearLeaseSlow,
 } from '../../ci-budget.mjs';
 import { appendRotatingJsonl } from '../resource-rules.mjs';
-import { minutesText } from './view.mjs';
+import { minutesText, runControlOf, whyWords, NO_CTL_SENTENCE } from './view.mjs';
 
 export const DEFAULT_PAUSE_MIN = 60;
 export const MAX_PAUSE_MIN = MAX_PAUSE_MS / 60_000; // the queue's own limit for a hold: 4 h
@@ -161,6 +162,32 @@ export const ACTIONS = {
   },
 };
 
+
+// The actions on a RUNNING job. A running job is a lease, named by its id and its start time (startedAt), which the page sends so that
+// a request can only reach the run it showed. `rule(control)` is the plain reason it cannot be done now ('' when it can), from the
+// job's own control record (view.mjs runControlOf); `call(dir, id, { startedAt })` is the queue's export. The job's own wrapper reads
+// the file the export writes and does the work, so "done" here means "asked".
+export const RUN_ACTIONS = {
+  'cancel-run': {
+    label: 'Cancel', verb: 'cancel',
+    rule: (c) => (c.cancelling ? 'It is being cancelled already.' : c.why.cancel),
+    call: (dir, id, o) => setLeaseCancel(dir, id, o),
+    done: 'Cancelling. Everything it started is being ended now, and its session is told it was cancelled.',
+  },
+  'slow-run': {
+    label: 'Slow down', verb: 'slow down',
+    rule: (c) => (c.cancelling ? 'It is being cancelled, so it cannot be slowed down.' : c.slowed ? 'It is slowed down already.' : c.why.slow),
+    call: (dir, id, o) => setLeaseSlow(dir, id, o),
+    done: 'Asked to slow down. It keeps its place in the queue and shows "Slowed down" here in a moment.',
+  },
+  'normal-run': {
+    label: 'Normal speed', verb: 'set back to normal speed',
+    rule: (c) => (c.cancelling ? 'It is being cancelled, so its speed no longer matters.' : !c.slowed ? 'It runs at normal speed already.' : ''),
+    call: (dir, id, o) => clearLeaseSlow(dir, id, o),
+    done: 'Asked to go back to normal speed. It shows here in a moment.',
+  },
+};
+
 export const DEFAULT_STOP_MIN = 60;
 function stopMinutes(m) {
   const n = Number(m);
@@ -180,6 +207,21 @@ function refusalWords(res, label) {
       return { code: 'not-possible', message: `It cannot go behind ${who}, which an older version queued.` };
     }
     case 'bad-id': return { code: 'bad-request', message: 'That job number is not valid.' };
+    default: return { code: 'failed', message: own(res.error) || 'The queue did not accept the change. Nothing was changed.' };
+  }
+}
+
+// The plain words for a refusal from the queue about a running job: what is so, and what to do. Every code the queue's lease
+// setters return has its own sentence; an unknown one shows the queue's own first line, never nothing.
+function leaseRefusalWords(res, a) {
+  const own = (x) => (typeof x === 'string' ? x.split(/\r?\n/)[0].trim().slice(0, 200) : '');
+  switch (res.code) {
+    case 'ended': return { code: 'gone', message: `It has ended already, so there is nothing to ${a.verb}. The list drops it in a moment.` };
+    case 'no-ctl': return { code: 'not-possible', message: NO_CTL_SENTENCE };
+    case 'not-possible': return { code: 'not-possible', message: whyWords(res.error) };
+    case 'bad-id': return { code: 'bad-request', message: 'That job number is not valid. Reload the page.' };
+    case 'busy': return { code: 'busy', message: 'The queue is busy. Try again.' };
+    case 'io': return { code: 'failed', message: 'The queue folder could not be written to just now, so nothing was changed. Try again in a moment.' };
     default: return { code: 'failed', message: own(res.error) || 'The queue did not accept the change. Nothing was changed.' };
   }
 }
@@ -278,6 +320,7 @@ export function createActions({ dir, readStatus, now = Date.now, log = null, ops
   async function doRun(body) {
     const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
     if (b.action === 'end') return doEnd(b);
+    if (Object.hasOwn(RUN_ACTIONS, b.action)) return doRunning(b);
     const action = ACTIONS[b.action] ? b.action : null;
     if (!action) return { ok: false, code: 'bad-request', message: 'That action is not known.' };
     if (ACTIONS[action].global) return doGlobal(action, b);
@@ -307,6 +350,37 @@ export function createActions({ dir, readStatus, now = Date.now, log = null, ops
       return { ok: false, code: 'gone', message: goneWords(wasStarted(again, b.id, label, b.queuedAt)) };
     }
     return { ok: false, ...refusalWords(res, '') };
+  }
+
+  // The holder (a running job) with this id in a reading, or null.
+  function holderOf(status, id) {
+    for (const r of Array.isArray(status?.resources) ? status.resources : []) {
+      for (const h of Array.isArray(r?.holders) ? r.holders : []) if (h?.id === id) return h;
+    }
+    return null;
+  }
+
+  // Cancel, slow down, normal speed for a running job. Same order as the waiting jobs: a fresh reading with the same run (id and start
+  // time as the page showed), the rule of the action from the job's own control record, one row in the log, then the queue's export.
+  async function doRunning(b) {
+    const a = RUN_ACTIONS[b.action];
+    if (typeof b.id !== 'string' || !ID_RE.test(b.id)) return { ok: false, code: 'bad-request', message: 'That job number is not valid.' };
+    if (!Number.isFinite(b.startedAt)) return { ok: false, code: 'bad-request', message: 'The request did not say which run it was for.' };
+    let status;
+    try { status = await readStatus(); } catch (e) { status = null; }
+    if (!status || status.ok === false || !Array.isArray(status.resources)) return { ok: false, code: 'unreadable', message: 'The queue could not be read just now, so nothing was changed. Try again in a moment.' };
+    const h = holderOf(status, b.id);
+    if (!h) return { ok: false, code: 'gone', message: `It has ended already, so there is nothing to ${a.verb}. The list drops it in a moment.` };
+    if (num(h.startedAt) !== b.startedAt) return { ok: false, code: 'gone', message: 'The page showed an earlier run of this job, which has ended. Look at the list again for the new one before trying.' };
+    const why = a.rule(runControlOf(h));
+    if (why) return { ok: false, code: 'not-possible', message: why };
+    const label = String(h.label || b.label || '').slice(0, 160);
+    const written = writeLog({ at: now(), action: b.action, id: b.id, label, startedAt: b.startedAt });
+    if (!written) return { ok: false, code: 'log-failed', message: 'The action log could not be written, so nothing was changed.' };
+    const call = ops?.[b.action] ?? a.call;
+    const res = call(dir, b.id, { startedAt: b.startedAt }) ?? { ok: false, code: 'io' };
+    if (res.ok) return { ok: true, action: b.action, id: b.id, message: res.already ? 'It is being cancelled already.' : a.done };
+    return { ok: false, ...leaseRefusalWords(res, a) };
   }
 
   // Stop new jobs / let them start again: no job and no wait to check, only the same log row first and the same plain refusals.
