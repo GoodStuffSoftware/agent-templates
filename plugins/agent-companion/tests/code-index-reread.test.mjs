@@ -72,7 +72,7 @@ function parserOf(rev, log = []) {
     parse: async ({ path, text, lang }) => {
       log.push({ path, lang, lockHeld: !!lockHolder() });
       const refs = [];
-      const re = /(?:(Ns)::)?(\w+)\(\)/g;
+      const re = /(?<!void )(?:(Ns)::)?(\w+)\(\)/g; // the definition `void a()` is not a call
       for (const m of text.matchAll(re)) if (!m[1] || rev >= 3) refs.push({ line: 1, name: m[2], kind: 'call', in_ord: null });
       const parser = lang === 'cpp' ? `web-tree-sitter@0.27.2+tree-sitter-cpp@x+q${rev}` : OLD(lang);
       return { parse: 'ok', lang, parser, symbols: [{ ord: 0, name: 'sym', qual: 'sym', kind: 'function', start_line: 1, end_line: 1 }], refs };
