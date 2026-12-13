@@ -21,7 +21,7 @@ import { hash8 } from './anchors.mjs';
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const QUERIES_DIR = join(HERE, '..', '..', '..', 'config', 'code-index-queries');
 /** Bump when an override query or the extraction rules change: it is part of content.parser. */
-export const QUERY_REV = 1;
+export const QUERY_REV = 2;
 export const MAX_PARSE_BYTES = 512 * 1024;   // above this a file is indexed identifiers-only
 export const PARSE_TIMEOUT_MS = 2000;        // parse + query time cap per file
 export const MAX_SYMBOLS = 4000;
@@ -115,6 +115,16 @@ function cleanName(name, kind) {
   return kind === 'import' ? name.replace(/^["'<`]+|["'>`]+$/g, '').trim() : name;
 }
 
+// C and C++ grammars tag the function_declarator (the signature line), not the function: a definition's range, and so the "enclosing symbol"
+// of every call in its body, would stop at the closing parenthesis. Widen to the function_definition when the declarator is its own.
+const DECLARATOR_WRAPPERS = new Set(['pointer_declarator', 'reference_declarator', 'parenthesized_declarator', 'attributed_declarator']);
+function definitionNode(node) {
+  if (node.type !== 'function_declarator') return node;
+  let up = node.parent;
+  while (up && DECLARATOR_WRAPPERS.has(up.type)) up = up.parent;
+  return up && up.type === 'function_definition' ? up : node;
+}
+
 function extract(queries, root, deadline) {
   const cancel = () => Date.now() > deadline;
   const defs = new Map(); // dedupe key -> def
@@ -126,7 +136,7 @@ function extract(queries, root, deadline) {
       let nameNode = null, defNode = null, defKind = null, refNode = null, rkind = null;
       for (const c of m.captures) {
         if (c.name === 'name') nameNode = c.node;
-        else if (c.name.startsWith('definition.')) { defNode = c.node; defKind = c.name.slice(11); }
+        else if (c.name.startsWith('definition.')) { defNode = definitionNode(c.node); defKind = c.name.slice(11); }
         else if (c.name.startsWith('reference.')) { refNode = c.node; rkind = refKind(c.name); }
       }
       if (!nameNode) continue;

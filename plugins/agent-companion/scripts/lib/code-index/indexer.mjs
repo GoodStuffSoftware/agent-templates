@@ -685,12 +685,13 @@ export function refillCounts(db, languages = []) {
 }
 
 /**
- * One batch: pick up to `limit` rows, parse them (outside any transaction), write the results in one transaction. The caller holds the
- * store lock for the call. opts: { parser, languages, limit, now }. Returns { picked, filled, failed, symbols }.
+ * First half of a batch, no store lock needed: pick up to `limit` rows, read each file and parse it (the slow part, WASM). Returns
+ * { picked, jobs }; hand the jobs to refillWrite. A content row is keyed by its blob id, so the text read here cannot go stale.
+ * opts: { parser, languages, limit }.
  */
-export async function refillBatch(db, opts = {}) {
-  const { parser, languages = [], limit = REFILL_BATCH, now = Date.now() } = opts;
-  const out = { picked: 0, filled: 0, failed: 0, symbols: 0 };
+export async function refillPrepare(db, opts = {}) {
+  const { parser, languages = [], limit = REFILL_BATCH } = opts;
+  const out = { picked: 0, jobs: [] };
   if (!parser || !languages.length) return out;
   const rows = [];
   for (const lang of languages) {
@@ -700,7 +701,6 @@ export async function refillBatch(db, opts = {}) {
   }
   const places = db.prepare(`SELECT v.path AS root, vf.path, vf.mtime_ms, vf.size FROM view_file vf JOIN view v ON v.view_id = vf.view_id
     WHERE vf.content_id = ? AND v.state = 'live' ORDER BY (v.kind = 'main') DESC, v.view_id LIMIT 6`);
-  const jobs = [];
   for (const c of rows) {
     out.picked++;
     let text = null;
@@ -714,12 +714,23 @@ export async function refillBatch(db, opts = {}) {
         break;
       } catch { /* try the next view */ }
     }
-    if (text === null) { jobs.push({ c, none: true }); continue; }
+    // No live view holds this exact file any more (moved on, deleted, drive away): stamped tried so it does not block the queue. A build that
+    // meets the file again rewrites the row (retry), and the stamp ends when the pinned grammar version changes.
+    if (text === null) { out.jobs.push({ c, none: true }); continue; }
     let res = null;
     let threw = false;
     try { res = await parser.parse({ path, text, lang: c.lang }); } catch { threw = true; }
-    jobs.push({ c, text, threw, parsed: normalizeParse(res, { lang: c.lang, parserName: parser.name || null }) });
+    out.jobs.push({ c, text, threw, parsed: normalizeParse(res, { lang: c.lang, parserName: parser.name || null }) });
   }
+  return out;
+}
+
+/**
+ * Second half: write the prepared results in ONE transaction. The caller holds the store lock for this call only; it is short
+ * (inserts, no parsing). Returns { filled, failed, symbols }.
+ */
+export function refillWrite(db, jobs, { now = Date.now() } = {}) {
+  const out = { filled: 0, failed: 0, symbols: 0 };
   transaction(db, () => {
     const mark = db.prepare('UPDATE content SET parser = ? WHERE content_id = ?');
     for (const j of jobs) {
@@ -731,4 +742,11 @@ export async function refillBatch(db, opts = {}) {
     }
   });
   return out;
+}
+
+/** Both halves in a row (tests, simple callers). The caller holds the store lock for the whole call. Returns { picked, filled, failed, symbols }. */
+export async function refillBatch(db, opts = {}) {
+  const p = await refillPrepare(db, opts);
+  const w = p.jobs.length ? refillWrite(db, p.jobs, { now: opts.now }) : { filled: 0, failed: 0, symbols: 0 };
+  return { picked: p.picked, ...w };
 }

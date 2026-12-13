@@ -20,7 +20,7 @@ import { createHash } from 'node:crypto';
 import { constants as osConstants, setPriority } from 'node:os';
 import { stateRootPath, opt } from '../../../hooks/lib/context.mjs';
 import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable, takeLock, dropLock, lockHolder, lockPath, touchLock, adoptLock, breakStale, viewTokenizerStale, LOCK_STALE_MS } from './db.mjs';
-import { reindexView, reindexPaths, reindexRoots, refillBatch, refillCounts, REFILL_BATCH } from './indexer.mjs';
+import { reindexView, reindexPaths, reindexRoots, refillPrepare, refillWrite, refillCounts, REFILL_BATCH } from './indexer.mjs';
 import { ensureGrammarsBackoff, grammarStatus } from './grammars.mjs';
 import { removeLegacyCodeGraph } from './sweep.mjs';
 import { normPath, readHead } from './repos.mjs';
@@ -268,8 +268,8 @@ export const REFILL_CHAIN_MAX = 40;              // at most this many chained jo
 export const REFILL_LOCK_WAIT_MS = 60_000;
 
 /**
- * Give files stored without symbols their symbols, in batches. The store lock is taken per batch (REFILL_BATCH rows), never held across
- * batches, so a build or catch-up gets in between. Stops at job.budgetMs. Returns { ran, results: [{ files, ...}], remaining, progress }.
+ * Give files stored without symbols their symbols, in batches. The store lock is taken per batch (REFILL_BATCH rows) for the write only, never during parsing
+ * and never held across batches, so a build or catch-up gets in between. Stops at job.budgetMs. Returns { ran, results: [{ files, ...}], remaining, progress }.
  * Per content row, not per view: a file shared by many worktrees is parsed once.
  */
 async function runRefill(job, opts) {
@@ -288,16 +288,18 @@ async function runRefill(job, opts) {
     const tot = { files: 0, failed: 0, symbols: 0, batches: 0 };
     let remaining = refillCounts(db, st.languages).pending;
     while (remaining > 0 && Date.now() - t0 < budget) {
+      // Parse first with no lock (the slow part), then take the store lock only for the one short write transaction.
+      const prep = await refillPrepare(db, { parser, languages: st.languages, limit });
+      if (!prep.picked) break;
       const deadline = Date.now() + wait;
       let held = takeLock({ kind: 'refill' }, lp);
       while (!held && Date.now() < deadline) { await sleep(100); held = takeLock({ kind: 'refill' }, lp); }
       if (!held) { log('refill: index lock busy, stopping until the next kick'); break; }
       const undo = adoptLock(db, lp);
       let r;
-      try { r = await refillBatch(db, { parser, languages: st.languages, limit }); }
+      try { r = refillWrite(db, prep.jobs); }
       finally { undo(); dropLock(lp); }
       tot.files += r.filled; tot.failed += r.failed; tot.symbols += r.symbols; tot.batches++;
-      if (!r.picked) break;
       remaining = refillCounts(db, st.languages).pending;
       await sleep(opts.gapMs ?? VIEWS_GAP_MS);
     }
