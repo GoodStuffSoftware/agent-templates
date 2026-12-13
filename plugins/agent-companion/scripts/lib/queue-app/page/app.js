@@ -3,7 +3,39 @@
 // (the page's Content-Security-Policy allows no inline script or style). Timers: the queue every 2 s, and the
 // outside part every 5 s while its section is open, both only while the window is visible.
 
-(() => {
+// The two small decisions that keep the page still. They touch nothing in the page, so a test can load this file without a browser
+// (see the end of the file) and call them.
+const Steady = (() => {
+  const FULL_SHOW_AFTER = 3; // readings in a row that say "full" before the line shows
+  const FULL_HIDE_AFTER = 3; // readings in a row that say "not full" before it goes
+  const HOLD_MAX_MS = 10000; // the longest the waiting list is held still for a mouse or the keyboard on its buttons
+
+  /** One reading in, the new state out: { shown, run }. `run` counts the readings in a row that disagree with `shown`. */
+  function stepFull(state, isFull, opts = {}) {
+    const showAfter = opts.showAfter || FULL_SHOW_AFTER;
+    const hideAfter = opts.hideAfter || FULL_HIDE_AFTER;
+    let shown = Boolean(state && state.shown);
+    let run = state && Number.isFinite(state.run) ? state.run : 0;
+    if (Boolean(isFull) === shown) run = 0;
+    else { run += 1; if (run >= (shown ? hideAfter : showAfter)) { shown = !shown; run = 0; } }
+    return { shown, run };
+  }
+
+  /**
+   * Does a new reading wait instead of being drawn? { drag, pressed } always wait (a press has its own short timer, a drag ends
+   * with the drop). { hover, focus } (the mouse is over, or the keyboard is on, an opened waiting job's buttons) wait for at most
+   * maxMs after the first reading that had to wait (`since`, null when none has); then one is drawn and the count starts again.
+   */
+  function readingWaits(s, maxMs = HOLD_MAX_MS) {
+    if (s.drag || s.pressed) return true;
+    if (!(s.hover || s.focus)) return false;
+    return s.since === null || s.since === undefined || s.now - s.since < maxMs;
+  }
+  return { stepFull, readingWaits, FULL_SHOW_AFTER, FULL_HIDE_AFTER, HOLD_MAX_MS };
+})();
+if (typeof module !== 'undefined' && module.exports) module.exports = Steady;
+
+if (typeof document !== 'undefined') (() => {
   const QUEUE_MS = 2000;
   const OUTSIDE_MS = 5000;
   const PALETTE = 8;
@@ -22,7 +54,7 @@
   };
 
   const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
-    controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, pressed: false, pressTimer: 0 };
+    controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, deferredSince: null, pressed: false, hover: false, pressTimer: 0, full: { shown: false, run: 0 } };
 
   // ---------- small helpers ----------
 
@@ -274,11 +306,12 @@
         const dd = el('dd', `f-${id}${id === 'session' || id === 'worktree' ? ' mono' : ''}`);
         facts.append(dt, dd);
       }
-      d.append(sum, facts);
+      d.append(sum);
+      if (kind === 'waiting') d.append(ctl);
+      d.append(facts);
       // Controls. Each action is one button made from the job's `actions` list (see updateControls), so a new action needs no change here.
       const ctl = el('div', 'ctl');
-      ctl.append(el('div', 'ctl-btns'), el('p', 'ctl-note muted small'), el('p', 'ctl-msg small'));
-      if (kind === 'waiting') d.append(ctl);
+      ctl.append(el('div', 'ctl-btns'), el('p', 'ctl-msg small'), el('p', 'ctl-note muted small'));
       // The handle for dragging sits beside the row, outside the summary, so it never opens or closes the job.
       const actions = el('div', 'row-actions');
       actions.dataset.slot = 'actions';
@@ -345,7 +378,8 @@
         }
         factRow(li, 'why', why.textContent, reasons.length > 1);
       }
-      factRow(li, 'state', job.state === 'running' || job.state === 'waiting' ? '' : stateWords(job.state), Boolean(note));
+      // A pause is already said by the mark and the reason; the State line is for the other odd states.
+      factRow(li, 'state', job.state === 'running' || job.state === 'waiting' || job.state === 'paused' ? '' : stateWords(job.state), Boolean(note) && job.state !== 'paused');
       setText(fact(li, 'session'), job.session || 'not known');
       setText(fact(li, 'worktree'), job.worktree || 'not known');
       setText(fact(li, 'resources'), resourcesText(job));
@@ -397,12 +431,14 @@
         b.addEventListener('click', () => doAction(li, li._job, name));
         return b;
       }));
-      if (had) { const again = btns.querySelector(`[data-act="${had}"]`); (again || li.querySelector('summary')).focus({ preventScroll: true }); }
+      // The same button if it is still there, else the row's first button (after "To the front" that one is gone), else the heading.
+      if (had) { const again = btns.querySelector(`[data-act="${had}"]`); (again || btns.querySelector('button') || li.querySelector('summary')).focus({ preventScroll: true }); }
     }
     const why = on ? [...new Set(acts.filter(([, a]) => !a.ok).map(([, a]) => a.why))] : [app.controls.why || 'View only.'];
     setText(li.querySelector('.ctl-note'), why.join(' '));
     const msg = app.msgs.get(job.id);
-    const live = msg && Date.now() - msg.at < MSG_MS ? msg : null;
+    // A pause says itself through the mark and the reason; its "done" message would be a fourth saying.
+    const live = msg && Date.now() - msg.at < MSG_MS && !(msg.ok && msg.act === 'pause') ? msg : null;
     const ctlMsg = li.querySelector('.ctl-msg');
     setText(ctlMsg, live ? live.text : '');
     ctlMsg.dataset.ok = live && live.ok ? '1' : '0';
@@ -411,7 +447,13 @@
     setText(fail, live && !live.ok ? live.text : '');
     setHidden(fail, !(live && !live.ok));
     const busy = li.dataset.busy === '1';
-    for (const b of btns.children) b.disabled = busy;
+    // aria-disabled, not disabled: a disabled button drops the keyboard focus to the page. A press while busy is ignored in doAction.
+    for (const b of btns.children) setBusy(b, busy);
+  }
+
+  function setBusy(b, busy) {
+    if (busy) b.setAttribute('aria-disabled', 'true');
+    else b.removeAttribute('aria-disabled');
   }
 
   // The row changes at once; the server's answer then settles it (or puts it back, with the reason).
@@ -430,7 +472,7 @@
     if (!job || li.dataset.busy === '1' || app.gone) return;
     li.dataset.busy = '1';
     app.msgs.delete(job.id);
-    for (const b of li.querySelectorAll('.ctl-btns button')) b.disabled = true;
+    for (const b of li.querySelectorAll('.ctl-btns button')) setBusy(b, true);
     if (name !== 'place') optimistic(li, name, job);
     let out;
     try {
@@ -441,9 +483,9 @@
       out = { ok: false, message: 'The queue app did not answer, so nothing was changed.' };
     }
     delete li.dataset.busy;
-    app.msgs.set(job.id, { ok: out.ok === true, text: out.message || (out.ok ? 'Done.' : 'It could not be done.'), at: Date.now() });
+    app.msgs.set(job.id, { ok: out.ok === true, text: out.message || (out.ok ? 'Done.' : 'It could not be done.'), at: Date.now(), act: name });
     const view = out.view && typeof out.view === 'object' && out.view.ok !== false ? out.view : app.lastGood;
-    if (view) { app.deferred = null; renderQueue(view); }
+    if (view) { app.deferred = null; renderQueue(view, true); }
   }
 
   // A click is a press and a release on the same element. A redraw between the two (rows moved, buttons replaced) loses it, so
@@ -459,7 +501,7 @@
     clearTimeout(app.pressTimer);
     if (!app.pressed) return;
     app.pressed = false;
-    if (app.deferred && !app.drag) { const v = app.deferred; app.deferred = null; renderQueue(v); }
+    flushDeferred();
   }
 
   // Dragging by the handle. While a drag is on, new readings wait (app.deferred), so the list does not jump under the pointer.
@@ -489,7 +531,7 @@
     const next = li.nextElementSibling;
     if (!dropped || next === d.next) {
       if (next !== d.next) ui.waiting.insertBefore(li, d.next);
-      if (app.deferred) { const v = app.deferred; app.deferred = null; renderQueue(v); }
+      flushDeferred();
       return;
     }
     doAction(li, li._job, 'place', { before: next ? next.dataset.key : null });
@@ -549,9 +591,15 @@
       ui.boxBar.setAttribute('aria-label', `${held} of ${cap} box slots in use${lost > 0 ? `, ${plural(lost, 'slot', 'slots')} lost to work outside the queue` : ''}`);
     }
 
-    const full = view.full && typeof view.full.text === 'string' ? view.full.text : '';
-    setText(ui.fullLine, full);
-    setHidden(ui.fullLine, !full);
+    // The line has its own reserved place in the processor card and never changes the page's height. It shows after a few readings
+    // that say full and goes after a few that do not, so it does not flicker. The numbers are already in the card; the title has the app's own words.
+    const fullText = view.full && typeof view.full.text === 'string' ? view.full.text : '';
+    app.full = Steady.stepFull(app.full, Boolean(fullText));
+    if (fullText) setTitle(ui.fullLine, fullText);
+    if (ui.fullLine.dataset.on !== (app.full.shown ? '1' : '0')) {
+      ui.fullLine.dataset.on = app.full.shown ? '1' : '0';
+      ui.fullLine.setAttribute('aria-hidden', app.full.shown ? 'false' : 'true');
+    }
 
     const cpu = view.cpu || {};
     const busy = num(cpu.busy);
@@ -596,8 +644,30 @@
     });
   }
 
-  function renderQueue(view) {
-    if (app.drag || app.pressed) { app.deferred = view; return; }
+  // The mouse or the keyboard is on an opened waiting job's buttons: the list must not move. See Steady.readingWaits.
+  function onWaitingButtons() {
+    const a = document.activeElement;
+    return Boolean(a && a.closest && a.closest('#waiting .ctl-btns'));
+  }
+  function readingMustWait() {
+    return Steady.readingWaits({ drag: Boolean(app.drag), pressed: app.pressed, hover: app.hover, focus: onWaitingButtons(), since: app.deferredSince, now: Date.now() });
+  }
+  // After a release, a mouse that left or a focus that moved: draw the reading that waited, unless something still holds it.
+  function flushDeferred() {
+    if (!app.deferred || readingMustWait()) return;
+    const v = app.deferred;
+    app.deferred = null;
+    renderQueue(v);
+  }
+
+  function renderQueue(view, force) {
+    if (!force && readingMustWait()) {
+      if (app.deferredSince === null) app.deferredSince = Date.now();
+      app.deferred = view;
+      return;
+    }
+    app.deferredSince = null;
+    app.deferred = null;
     const at = num(view.at);
     app.controls = view.controls && typeof view.controls === 'object' ? view.controls : { enabled: false, why: '' };
     setText(ui.ctlLine, app.controls.enabled ? 'Controls are on. Open a waiting job to move or pause it, or drag it by its handle.' : (app.controls.why || 'View only.'));
@@ -789,6 +859,14 @@
     document.addEventListener('pointerdown', pressStart, true);
     // After the click has been handled (the same task), not before it.
     for (const t of ['pointerup', 'pointercancel']) document.addEventListener(t, () => setTimeout(pressEnd, 0), true);
+    // The mouse over an opened job's buttons holds the waiting list still; leaving them (or the window) lets the reading go.
+    ui.waiting.addEventListener('mouseover', (e) => { if (e.target.closest && e.target.closest('.ctl-btns')) app.hover = true; });
+    ui.waiting.addEventListener('mouseout', (e) => {
+      const to = e.relatedTarget;
+      if (to && to.closest && to.closest('.ctl-btns')) return;
+      if (app.hover) { app.hover = false; flushDeferred(); }
+    });
+    ui.waiting.addEventListener('focusout', () => setTimeout(flushDeferred, 0));
     ui.waiting.addEventListener('dragover', dragOver);
     ui.waiting.addEventListener('drop', (e) => { if (app.drag) e.preventDefault(); });
     holdHere();
