@@ -436,7 +436,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       if (tm > 0 && tm < W0 && tm > lastBefore) lastBefore = tm;
       const c = o.message?.content;
       if (o.type === 'user' && !seenUser) { seenUser = true; const t0 = typeof c === 'string' ? c : Array.isArray(c) ? (c.find((b) => b && b.type === 'text') || {}).text : ''; probe = PROBE_RE.test(String(t0 || '')); ev.setBrief(t0); }
-      if (o.attachment || Array.isArray(c)) ev.feed(o);
+      if (o.attachment || Array.isArray(c)) { try { ev.feed(o); } catch { /* one odd record must not stop the whole check */ } }
       // A job the worker started in the background stays open until its completion notice arrives (0.36.20): a worker that does something else, or says it is waiting, in between is still waiting for it.
       if (l.includes('<task-notification>')) for (const nm of l.matchAll(/<task-id>(\w+)<\/task-id>[\s\S]{0,400}?<status>(\w+)<\/status>/g)) { bgDone.add(nm[1]); bgOpen.delete(nm[1]); }
       if (o.type === 'assistant' && o.message?.usage && o.message.model !== '<synthetic>') {
