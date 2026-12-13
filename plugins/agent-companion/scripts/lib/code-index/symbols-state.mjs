@@ -23,7 +23,7 @@ export function symbolsState(db, { dir, cfg, now = Date.now() } = {}) {
   const symbols = Number(db.prepare('SELECT COUNT(*) AS n FROM symbol').get().n);
   const base = { withSymbols, symbols, pending: c.pending, waiting: c.waiting, tried: c.tried, missing: g.missing, installed: g.languages, errors: g.state.errors, nextTry: g.state.nextAt || 0 };
   const err = Object.entries(g.state.errors).map(([k, v]) => `${k}: ${String(v).slice(0, 80)}`).join('; ');
-  const retry = noNet() ? 'downloads are switched off (AGENT_COMPANION_GRAMMAR_FETCH_NO_NET)' : g.state.nextAt ? `next download try ${when(g.state.nextAt, now)}` : 'the next build downloads them';
+  const retry = noNet() && !g.state.nextAt ? 'downloads are switched off (AGENT_COMPANION_GRAMMAR_FETCH_NO_NET)' : g.state.nextAt ? `next download try ${when(g.state.nextAt, now)}` : 'the next build downloads them';
   if (!withSymbols && !c.pending && !c.waiting) return { ...base, state: 'none', text: 'symbols: none yet (no source files in a supported language are indexed)', hint: '' };
   if (!g.runtime || !g.languages.length) {
     const why = err || 'the parser has not been downloaded yet';
