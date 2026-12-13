@@ -176,11 +176,19 @@ const PRODUCTS = new Map(Object.entries({
   outlook: 'Outlook', winword: 'Word', excel: 'Excel', powerpnt: 'PowerPoint', onenote: 'OneNote', onedrive: 'OneDrive',
   dropbox: 'Dropbox', steam: 'Steam', steamwebhelper: 'Steam', steamservice: 'Steam', epicgameslauncher: 'Epic Games Launcher',
   obs64: 'OBS Studio', 'notepad++': 'Notepad++', node: 'Node.js', python: 'Python', pythonw: 'Python', py: 'Python',
-  java: 'Java', javaw: 'Java', dotnet: '.NET', git: 'Git', bash: 'Bash', 'com.docker.backend': 'Docker Desktop',
+  java: 'Java', javaw: 'Java', dotnet: '.NET host', git: 'Git', bash: 'Bash',
+  powershell: 'PowerShell', pwsh: 'PowerShell', cmd: 'Command Prompt', ruby: 'Ruby', deno: 'Deno', bun: 'Bun',
+  conhost: 'Console Window Host', windowsterminal: 'Windows Terminal', wt: 'Windows Terminal', 'com.docker.backend': 'Docker Desktop',
   'docker desktop': 'Docker Desktop', dockerd: 'Docker', adb: 'Android Debug Bridge', emulator: 'Android Emulator',
   'qemu-system-x86_64': 'Android Emulator', gradle: 'Gradle', msbuild: 'MSBuild', vbcscompiler: 'C# compiler server',
   streamdeck: 'Stream Deck', vmware: 'VMware', 'vmware-vmx': 'VMware', virtualbox: 'VirtualBox', vboxheadless: 'VirtualBox',
 }));
+
+// Runtimes and shells that many unrelated programs and sessions run on. A group of one of these is a pile of separate things, so
+// "End all" is never offered for it (the page says so; end.mjs refuses an end of more than one process of it).
+const SHARED_KEYS = new Set(['app:node.js', 'app:python', 'app:bash', 'app:git', 'app:powershell', 'app:command prompt', 'app:java', 'app:.net host',
+  'app:ruby', 'app:deno', 'app:bun', 'app:console window host', 'app:windows terminal', 'agents:unknown']);
+export const isSharedGroup = (key) => SHARED_KEYS.has(key);
 
 // A game's build suffix ("Game-Win64-Shipping", "Tool Win32 Shipping", "App-Shipping") is no part of its name.
 const SHIPPING_END = /[ _-]*(?:win(?:32|64)|x64|x86)?[ _-]*(?:shipping|development|debug)$/i;
@@ -593,6 +601,7 @@ export function computeOutside({
       count: g.count,
       protected: allProtected,
       protectedCount,
+      ...(isSharedGroup(g.key) ? { shared: true } : {}),
       why: allProtected ? (reasons.size === 1 ? [...reasons][0] : 'Every process here is protected, for different reasons. Open the group to see each one.') : null,
       hidden: Math.max(0, g.count - shown.length),
       procs: shown,

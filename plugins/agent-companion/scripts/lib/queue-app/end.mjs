@@ -158,6 +158,11 @@ export function createEnder({ outsideView, kill = null, platform = process.platf
       try { view = await outsideView(); } catch { view = null; }
       if (!view || view.ok === false || !Array.isArray(view.groups)) return { ok: false, code: 'unreadable', message: 'The list of programs could not be read just now, so nothing was ended.' };
       const group = typeof body.group === 'string' ? body.group.slice(0, 200) : null;
+      // A runtime that many unrelated programs share: one process at a time, never the whole group.
+      const named = new Set(parsed.items.map((it) => it.pid));
+      if (parsed.items.length > 1 && view.groups.some((g) => g?.shared === true && (g.key === group || (Array.isArray(g.procs) && g.procs.some((p) => named.has(p?.pid)))))) {
+        return { ok: false, code: 'shared-group', message: 'These are separate programs that all run on the same thing. Nothing was ended; end them one by one.' };
+      }
       return { ok: true, group, ...vet(parsed.items, view, group), asked: parsed.items.length };
     },
     async execute(prep) {
