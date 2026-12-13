@@ -341,3 +341,20 @@ test('psKillAsync maps the PowerShell exit codes like the synchronous route and 
   assert.equal((await psKillAsync({ pid: 2, creationTime: 1 }, { spawn: never })).ok, false);
   assert.equal((await psKillAsync({ pid: 500 }, { spawn: never })).ok, false);
 });
+
+test('a shared runtime group: ending more than one of its processes is refused with shared-group; one process still goes', async () => {
+  const v = view([proc(101, 1000), proc(102, 1001)], { key: 'app:node.js', name: 'Node.js', shared: true });
+  const ender = createEnder({ outsideView: async () => v, kill: never });
+  const two = await ender.prepare({ group: 'app:node.js', items: [{ pid: 101, start: 1000 }, { pid: 102, start: 1001 }] });
+  assert.equal(two.ok, false); assert.equal(two.code, 'shared-group');
+  assert.match(two.message, /one by one/);
+  // Naming the processes without the group does not get round it.
+  const bare = await ender.prepare({ items: [{ pid: 101, start: 1000 }, { pid: 102, start: 1001 }] });
+  assert.equal(bare.code, 'shared-group');
+  const one = await ender.prepare({ group: 'app:node.js', items: [{ pid: 101, start: 1000 }] });
+  assert.equal(one.ok, true); assert.equal(one.targets.length, 1);
+  // A group that is not shared still takes a whole-group end.
+  const plain = await createEnder({ outsideView: async () => view([proc(101, 1000), proc(102, 1001)]), kill: never })
+    .prepare({ group: 'app:waiter', items: [{ pid: 101, start: 1000 }, { pid: 102, start: 1001 }] });
+  assert.equal(plain.ok, true); assert.equal(plain.targets.length, 2);
+});

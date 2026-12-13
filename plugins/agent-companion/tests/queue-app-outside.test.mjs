@@ -680,3 +680,14 @@ test('startedBy and the project come from the Claude session process above, and 
   // without a lookup nothing is said and nothing is read
   assert.equal(procOf(view([], rows), 61).startedBy, null);
 });
+
+test('a group of a shared runtime (Node.js, Chrome is not one) is marked shared; the unknown agents group too; ordinary programs are not', () => {
+  const rows = [...MACHINE(), row(900, 10, 'node.exe', T0 + 70, { exe: 'C:\\Program Files\\nodejs\\node.exe', cmd: 'node C:/somewhere/a.js' }),
+    row(901, 10, 'node.exe', T0 + 71, { exe: 'C:\\Program Files\\nodejs\\node.exe', cmd: 'node C:/elsewhere/b.js' })];
+  const v = view(rows, rows);
+  assert.equal(group(v, 'app:node.js')?.shared, true);
+  assert.equal(group(v, 'agents:unknown').shared, true);
+  assert.equal(group(v, 'app:google chrome').shared, undefined);
+  assert.equal(group(v, 'app:shop sync agent').shared, undefined);
+  assert.equal(group(v, 'agents:shop-app').shared, undefined);
+});
