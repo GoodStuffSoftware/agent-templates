@@ -373,9 +373,7 @@ test('every ac-* description is short: at most 260 chars (the haiku retirement n
 
 function toolsLine(agent) {
   const m = readFileSync(join(PLUGIN_ROOT, 'agents', `${agent}.md`), 'utf8').match(/^disallowedTools:\s*(.*)$/m);
-  // A compact glob (0.36.18) is read back to the names it stands for.
-  const cfg = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'config', 'model-tiers.json'), 'utf8'));
-  return m ? m[1].split(',').map((x) => x.trim()).flatMap((x) => cfg.ladderTools.compact?.[x] || [x]) : null;
+  return m ? m[1].split(',').map((x) => x.trim()) : null;
 }
 
 test('every numbered rung drops Artifact, the desktop-only servers and the browser servers; the browser variants keep the browser', () => {
