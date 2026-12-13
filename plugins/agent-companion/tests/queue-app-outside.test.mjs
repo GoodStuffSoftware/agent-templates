@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import './isolate.mjs';
 import {
-  computeOutside, createOutsideSampler, maskCommand, programOf, isDatabaseServer, MAX_CMD_CHARS,
+  computeOutside, createOutsideSampler, maskCommand, programOf, isDatabaseServer, MAX_CMD_CHARS, createSessionLookup, sessionIdOfCommand,
 } from '../scripts/lib/queue-app/outside.mjs';
 
 const T0 = 1_700_000_000_000; // a full date: 2023-11-14
@@ -598,4 +598,85 @@ test('names a person knows: build endings dropped, run-together words split, Str
   const g = group(v, 'app:stream deck');
   assert.equal(g.name, 'Stream Deck');
   assert.deepEqual(g.procs.map((p) => p.pid).sort(), [900, 901, 902]);
+});
+
+// ---------------------------------------------------------------- who started a process
+
+const SID = '11111111-2222-4333-8444-555555555555';
+const SID2 = '66666666-7777-4888-9999-000000000000';
+
+test('sessionIdOfCommand reads --resume=<id> and --session-id <id>, and nothing else', () => {
+  assert.equal(sessionIdOfCommand(`claude.exe --resume=${SID} --x`), SID);
+  assert.equal(sessionIdOfCommand(`claude.exe --session-id ${SID.toUpperCase()}`), SID);
+  assert.equal(sessionIdOfCommand(`claude.exe --session-id "${SID}"`), SID);
+  assert.equal(sessionIdOfCommand('claude.exe --resume session-one'), null);
+  assert.equal(sessionIdOfCommand(`node ${SID}`), null);
+  assert.equal(sessionIdOfCommand(null), null);
+});
+
+// A fake projects folder: transcripts by path, with a counter of every directory listing and file read.
+const fakeSessionFs = (files) => {
+  const calls = { dirs: 0, exists: 0, chunk: 0 };
+  return {
+    calls,
+    files,
+    dirs: () => { calls.dirs += 1; return [...new Set(Object.keys(files).map((p) => p.split('/')[1]))]; },
+    exists: (p) => { calls.exists += 1; return Object.hasOwn(files, p.replace(/^.*?\/projects\//, '/')); },
+    chunk: (p, from) => { calls.chunk += 1; const t = files[p.replace(/^.*?\/projects\//, '/')] ?? ''; return from < 0 ? t.slice(-65536) : t.slice(0, 32768); },
+  };
+};
+const transcript = (cwd, titles) => `${JSON.stringify({ type: 'user', cwd, message: 'hello' })}\n${titles.map((t) => JSON.stringify({ type: 'custom-title', customTitle: t })).join('\n')}\n`;
+
+test('the session lookup finds the transcript once, takes the last title, and re-reads the title at most once a minute', () => {
+  let t = T0;
+  const sfs = fakeSessionFs({ [`/folder-a/${SID}.jsonl`]: transcript('C:/work/shop-app', ['First name', 'Second name']) });
+  const look = createSessionLookup({ claudeHome: 'C:/claude-data', now: () => t, sfs });
+  const a = look.get(SID, (cwd) => (cwd === 'C:/work/shop-app' ? 'shop-app' : null));
+  assert.deepEqual(a, { title: 'Second name', cwd: 'C:/work/shop-app', project: 'shop-app' });
+  const afterFirst = { ...sfs.calls };
+  for (let i = 0; i < 20; i += 1) { t += 2000; look.get(SID); } // 40 s of readings
+  assert.deepEqual(sfs.calls, afterFirst, 'no listing and no read inside a minute');
+  sfs.files[`/folder-a/${SID}.jsonl`] += `${JSON.stringify({ type: 'custom-title', customTitle: 'Third name' })}\n`;
+  t += 30_000; // past a minute since the read
+  assert.equal(look.get(SID).title, 'Third name');
+  assert.equal(sfs.calls.dirs, afterFirst.dirs, 'the folder is not listed again for a known session');
+  assert.equal(sfs.calls.chunk, afterFirst.chunk + 1, 'one tail read');
+});
+
+test('a session with no transcript yet is looked for again only after a minute', () => {
+  let t = T0;
+  const sfs = fakeSessionFs({});
+  const look = createSessionLookup({ claudeHome: 'C:/claude-data', now: () => t, sfs });
+  assert.equal(look.get(SID), null);
+  const n = sfs.calls.dirs;
+  t += 30_000; assert.equal(look.get(SID), null);
+  assert.equal(sfs.calls.dirs, n);
+  sfs.files[`/folder-b/${SID}.jsonl`] = transcript('C:/work/other-app', ['Late']);
+  t += 31_000;
+  assert.equal(look.get(SID).title, 'Late');
+});
+
+test('startedBy and the project come from the Claude session process above, and a broken chain says nothing', () => {
+  const sfs = fakeSessionFs({ [`/f/${SID}.jsonl`]: transcript('C:/work/other-app', ['Shop agent']) });
+  const sessions = createSessionLookup({ claudeHome: 'C:/claude-data', now: () => T0, sfs });
+  const sys = 'C:\\Windows\\System32\\';
+  const claudeDir = 'C:\\Program Files\\WindowsApps\\Claude_1\\app\\';
+  const rows = [
+    row(4, 0, 'System', T0, { memMb: 1 }),
+    row(10, 4, 'explorer.exe', T0 + 1, { exe: 'C:\\Windows\\explorer.exe' }),
+    row(50, 10, 'Claude.exe', T0 + 10, { exe: `${claudeDir}Claude.exe` }),
+    row(51, 50, 'claude.exe', T0 + 11, { cmd: `claude.exe --resume=${SID}` }),
+    row(60, 51, 'cmd.exe', T0 + 20, { exe: `${sys}cmd.exe`, cmd: 'cmd /c tool' }),
+    row(61, 60, 'node.exe', T0 + 21, { cmd: 'node tool.js' }), // no path in its command: the project comes from the session
+    row(70, 9999, 'node.exe', T0 + 30, { cmd: 'node lonely.js' }), // parent gone: chain broken
+  ];
+  const v = view([], rows, { sessions });
+  assert.equal(procOf(v, 61).startedBy, 'Shop agent');
+  assert.equal(procOf(v, 60).startedBy, 'Shop agent');
+  assert.equal(procOf(v, 70).startedBy, null);
+  assert.equal(procOf(v, 10).startedBy, null);
+  assert.ok(group(v, 'agents:other-app'), 'the session folder names the project when the process does not');
+  assert.ok(procOf(v, 61), 'listed');
+  // without a lookup nothing is said and nothing is read
+  assert.equal(procOf(view([], rows), 61).startedBy, null);
 });

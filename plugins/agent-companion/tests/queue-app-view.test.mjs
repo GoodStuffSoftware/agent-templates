@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join, dirname } from 'node:path';
-import { buildQueueView } from '../scripts/lib/queue-app/view.mjs';
+import { buildQueueView, createFullLatch, freeCoresOf } from '../scripts/lib/queue-app/view.mjs';
 
 const NOW = 1_800_000_000_000;
 
@@ -271,4 +271,67 @@ test('labels left over from a shell command become one clean line', () => {
   assert.equal(lbl('x'.repeat(400)).length, 160);
   const w = view(status({ queue: [ticket(1, 'w', 'a\nb "c"', { box: 1 })] })).waiting[0];
   assert.equal(w.label, 'a b "c"');
+});
+
+// ---------------------------------------------------------------- polish: the machine is the limit, labels, wording
+
+const fullStatus = (busy, outside, over = {}) => status({
+  machine: { cores: 32, busyCores: busy, oursCores: busy - outside, outsideCores: outside, externalCores: outside, liveCapacity: true },
+  resources: [{ name: 'box', capacity: 16, held: 4, free: 12, holders: [holder('a', 'shop-app suite', 4, { ageMs: 300_000 })] }],
+  queue: [ticket(1, 'w', 'shop-app lint', { box: 4 }), ticket(2, 'x', 'shop-app e2e', { box: 4 })], ...over,
+});
+const LIMIT = 28.5; // a load limit as the queue computes it for 32 cores (overloadThreshold)
+
+test('the machine-full line comes from the free cores: limit - busy - promised, and says the figures', () => {
+  const v = view(fullStatus(29.8, 24.2), { loadLimit: LIMIT });
+  assert.equal(v.full.text, 'The machine is full: 29.8 of 32 cores busy, 24.2 of them outside the queue. New jobs start when there is room again.');
+  assert.equal(freeCoresOf(fullStatus(29.8, 24.2), { loadLimit: LIMIT, busy: 29.8, now: NOW }), -1.3);
+  // room for a job: no line
+  assert.equal(view(fullStatus(20, 12), { loadLimit: LIMIT }).full, null);
+  // not known (no limit): no line, and no guess
+  assert.equal(view(fullStatus(29.8, 24.2)).full, null);
+  // nothing waits: nothing to say
+  assert.equal(view(fullStatus(29.8, 24.2, { queue: [] }), { loadLimit: LIMIT }).full, null);
+});
+
+test('cores promised to jobs that are still starting count against the room (evaluateFit: cpuRoom)', () => {
+  const starting = holder('s', 'shop-app build', 4, { ageMs: 20_000, bound: false, declared: 4, expected: { cpu: 6, ramMb: 0 }, measured: { cpu: 1, warm: false, fresh: false } });
+  const s = fullStatus(25, 10, { resources: [{ name: 'box', capacity: 16, held: 4, free: 12, holders: [starting] }] });
+  assert.equal(freeCoresOf(s, { loadLimit: LIMIT, busy: 25, now: NOW }), -1.5); // 28.5 - 25 - (6 - 1)
+  const settled = holder('s', 'shop-app build', 4, { ageMs: 20_000, bound: false, declared: 4, measured: { cpu: 5, warm: true, fresh: true } });
+  assert.equal(freeCoresOf(fullStatus(25, 10, { resources: [{ name: 'box', capacity: 16, held: 4, free: 12, holders: [settled] }] }), { loadLimit: LIMIT, busy: 25, now: NOW }), 3.5);
+});
+
+test('the full line goes away only after two readings in a row with room', () => {
+  const latch = createFullLatch();
+  const read = (busy) => view(fullStatus(busy, 5), { loadLimit: LIMIT, latch }).full !== null;
+  assert.equal(read(29), true);
+  assert.equal(read(20), true, 'one reading with room is not enough');
+  assert.equal(read(29), true, 'and the count starts again');
+  assert.equal(read(20), true);
+  assert.equal(read(20), false, 'two in a row');
+  assert.equal(read(20), false);
+  assert.equal(read(29), true, 'a reading without room brings it back at once');
+});
+
+test('a reading that cannot say keeps the line as it was', () => {
+  const latch = createFullLatch();
+  assert.equal(latch.update(true), true);
+  assert.equal(latch.update(null), true);
+  assert.equal(latch.update(false), true);
+  assert.equal(latch.update(false), false);
+});
+
+test('labels with a quote left over and a piped tail from a shell command are cleaned', () => {
+  const lbl = (label) => view(status({
+    resources: [{ name: 'box', capacity: 16, held: 1, free: 15, holders: [holder('a', label, 1)] }],
+  })).running[0].label;
+  assert.equal(lbl('shop-app tests run-$n.log" | head -8'), 'shop-app tests run-$n.log');
+  assert.equal(lbl('node --test tests/a.test.mjs | tail -20'), 'node --test tests/a.test.mjs');
+  assert.equal(lbl('npm test 2>&1 | grep'), 'npm test 2>&1');
+  assert.equal(lbl('shop-app lint"'), 'shop-app lint');
+  assert.equal(lbl('`shop-app lint'), 'shop-app lint');
+  assert.equal(lbl('a | b'), 'a | b', 'a cut that leaves nothing meaningful is not made');
+  assert.equal(lbl('run "a b" now'), 'run "a b" now');
+  assert.equal(lbl('say "a" || echo "b"'), 'say "a" || echo "b"', 'a double bar is not a pipe');
 });

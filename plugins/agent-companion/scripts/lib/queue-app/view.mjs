@@ -5,7 +5,7 @@
 // field never throws; the view then says what it could not read.
 //
 // QueueView = { v: 1, at, ok, error,
-//   box: { capacity, held, lost, free }, cpu: { busy, cores, outside, room }, full: { text } | null,
+//   box: { capacity, held, lost, free }, cpu: { busy, cores, outside }, full: { text } | null,
 //   named: [{ name, capacity, held, holders: [{ label, project }] }],
 //   running: [Job], waiting: [Job] }
 // Job = { id, label, project, session, worktree, resources, state, startedAt | queuedAt, position,
@@ -282,7 +282,7 @@ export function buildQueueView({ status, busyCores, cores, now, loadLimit = null
   const base = {
     v: 1, at, ok: true, error: null,
     box: { capacity: null, held: null, lost: null, free: null },
-    cpu: { busy: null, cores: null, outside: null, room: null },
+    cpu: { busy: null, cores: null, outside: null },
     full: null,
     named: [], running: [], waiting: [],
   };
@@ -292,7 +292,7 @@ export function buildQueueView({ status, busyCores, cores, now, loadLimit = null
   const busy = num(busyCores) ?? num(machine.busyCores);
   const ours = num(machine.oursCores);
   const outside = num(machine.outsideCores) ?? (busy !== null && ours !== null ? round1(Math.max(0, busy - ours)) : null);
-  base.cpu = { busy: busy === null ? null : round1(busy), cores: coreCount, outside, room: null };
+  base.cpu = { busy: busy === null ? null : round1(busy), cores: coreCount, outside };
   if (!s) return { ...base, ok: false, error: 'No reading of the queue was available.' };
   if (s.ok === false) {
     const why = str(s.error).trim();
@@ -311,7 +311,6 @@ export function buildQueueView({ status, busyCores, cores, now, loadLimit = null
   base.waiting = waitingJobs(s, byName, at);
   // The machine is the limit: said once above the lists, only while something waits.
   const room = freeCoresOf(s, { loadLimit, busy, now: at, ...(warmingMs !== undefined ? { warmingMs } : {}) });
-  base.cpu.room = room;
   const rawFull = room === null ? null : (room < FULL_BELOW_CORES && base.waiting.length > 0);
   const isFull = latch ? latch.update(rawFull) : rawFull === true;
   if (isFull && base.waiting.length > 0 && coreCount !== null && base.cpu.busy !== null) base.full = { text: fullLine(base.cpu) };

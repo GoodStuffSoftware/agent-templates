@@ -55,7 +55,7 @@
     if (v === null) return '';
     return v >= 1024 ? `${round1(v / 1024)} GB` : `${Math.round(v)} MB`;
   }
-  function fmtCores(c) { const v = num(c); return v === null ? '' : v < 0.05 ? 'idle' : `${round1(v)} ${v === 1 ? 'core' : 'cores'}`; }
+  function fmtCores(c) { const v = num(c); return v === null ? '' : v < 0.05 ? 'idle' : `${round1(v)} ${round1(v) === 1 ? 'core' : 'cores'}`; }
   function fmtClock(ms, withDate) {
     const v = num(ms);
     if (v === null) return '';
