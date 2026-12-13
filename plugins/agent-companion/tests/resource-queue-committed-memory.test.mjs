@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { AC_PROC_SOURCE, parseRows, memFigures } from '../scripts/lib/win-proc.mjs';
 import { parseWinJson, parsePsOutput } from '../scripts/lib/reaper.mjs';
 import {
-  sampleUse, makeUseTracker, measureOf, readUse, writeUse, expectedFor, expectedRamMb, unbackedRamMb, ramDiffers, appendUsage, LIVE_DEFAULTS,
+  sampleUse, makeUseTracker, measureOf, readUse, writeUse, expectedFor, expectedRamMb, ramDiffers, appendUsage, LIVE_DEFAULTS,
 } from '../scripts/lib/live-capacity.mjs';
 import { buildJobsReport, formatJobs } from '../scripts/lib/lease-jobs.mjs';
 
@@ -65,6 +65,13 @@ test('sampleUse: one row without a commit figure marks the sample working-set on
   const s = sampleUse(null, tree, [rowsCommit[0], { pid: 2, creationTime: 20, memMb: 400, cpuMs: 500 }], 100_000);
   assert.equal(s.commit, false);
   assert.equal(s.ramMb, 49 * GB + 400);
+});
+
+test('sampleUse: an exiting process with no memory at all does not turn the commit figure off', () => {
+  const exiting = { pid: 2, creationTime: 20, memMb: 0, wsMb: 0, cpuMs: 500 };
+  const s = sampleUse(null, tree, [rowsCommit[0], exiting], 100_000);
+  assert.equal(s.commit, true);
+  assert.equal(s.ramMb, 49 * GB);
 });
 
 function runTracker(rows, n = 4) {
@@ -126,14 +133,6 @@ test('expectedFor uses the mixed history through the ledger file', () => {
     const e = expectedFor(dir, { exact: 'K', coarse: 'C' }, LIVE_DEFAULTS);
     assert.equal(e.ramMb, 48_000);
   } finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
-test('unbackedRamMb: only committed memory past the working set is new to the free figure', () => {
-  assert.equal(unbackedRamMb({ ramMb: 49 * GB, wsMb: 3 * GB, fresh: true }), 46 * GB);
-  assert.equal(unbackedRamMb({ ramMb: 800, wsMb: 800, fresh: true }), 0, 'resident memory is already out of free RAM: not counted twice');
-  assert.equal(unbackedRamMb({ ramMb: 49 * GB, wsMb: 3 * GB, fresh: false }), 0, 'a stale measure is not trusted');
-  assert.equal(unbackedRamMb({ ramMb: 500, fresh: true }), 0, 'no working-set figure (old use file): nothing');
-  assert.equal(unbackedRamMb(null), 0);
 });
 
 test('ramDiffers: both figures show only when they differ a lot', () => {

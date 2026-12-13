@@ -141,7 +141,7 @@ export function sampleUse(prev, tree, table, now, { totalCpuMs = null } = {}) {
     if (!r || (r.creationTime != null && p.creationTime != null && r.creationTime !== p.creationTime)) continue;
     // memMb is already the larger of working set and private committed bytes (win-proc memFigures); wsMb the working set alone.
     ramMb += num(r.memMb); wsMb += num(r.wsMb ?? r.memMb); seen += 1;
-    if (!Number.isFinite(r.privMb)) commit = false; // a row with no commit figure (ps, or a read that failed): this sample is working set only
+    if (num(r.wsMb ?? r.memMb) > 0 && !Number.isFinite(r.privMb)) commit = false; // a row with a working set but no commit figure (ps, or a failed read): this sample is working set only; an empty row (exiting process) does not count against it
     if (Number.isFinite(r.cpuMs)) cpuMap[p.pid] = r.cpuMs;
   }
   let cores = null;
@@ -402,18 +402,8 @@ export function expectedRamMb(rows, cfg = LIVE_DEFAULTS) {
   return Math.max(percentile(rows.map(ram), cfg.pct), percentile(commit.map(ram), cfg.pct));
 }
 
-/**
- * Committed memory a lease holds that the OS free-memory figure does not show: private committed bytes past the working set
- * (paged out, compressed or not yet touched). The working set is already missing from the free figure, so only this part
- * is new to admission; counting the whole committed figure would count the resident part twice. 0 without a fresh measure.
- */
 /** True when the committed figure is far above the working set (1.5x and 512 MB more): worth showing both. */
 export const ramDiffers = (ramMb, wsMb) => Number.isFinite(ramMb) && Number.isFinite(wsMb) && ramMb - wsMb >= 512 && ramMb >= wsMb * 1.5;
-
-export function unbackedRamMb(measure) {
-  if (!measure || measure.fresh === false || !Number.isFinite(measure.ramMb) || !Number.isFinite(measure.wsMb)) return 0;
-  return Math.max(0, Math.round(measure.ramMb - measure.wsMb));
-}
 
 /**
  * Expected usage of a job from its history: {cpu, ramMb, runs, basis} or null (unknown: declared stays).
