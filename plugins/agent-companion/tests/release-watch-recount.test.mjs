@@ -1,6 +1,6 @@
 // 0.36.20 release-watch recount: four numbers that blamed a release for what it did not cause.
 // 1 a worker waiting on a background job, and a worker that closes with "DONE:", are not "no final status";
-// 2 delegation denials are counted and divided over the same sessions; 3 the baselines of the context and cost warnings start after the last change of the limits;
+// 2 every delegation denial is counted, over the hours in which a lead was really active; 3 the baselines of the context and cost warnings start after the last change of the limits;
 // 4 each stored warning keeps the release and start of its own window.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -107,7 +107,7 @@ test('1f the same workers waiting on a background job raise nothing', () => {
   assert.notEqual(m.status, 'flag'); assert.equal(m.value, 0);
 });
 
-// ---- 2 delegation denials: count and lead-hours over the same sessions ----
+// ---- 2 delegation denials: every denial over the hours a lead was active ----
 const DAY = 24 * HOUR;
 const putRows = (name, rows) => writeFileSync(join(tel, name), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
 const iso = (ms) => new Date(ms).toISOString();
