@@ -24,7 +24,7 @@ import { isMain } from './lib/is-main.mjs';
 import { parseSince, readLogRows, nearestRank } from './lib/stats-helpers.mjs';
 import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, transcriptsDbPath, openTranscriptsDb, getMeta, withWriteLock, lockHolder, viewTokenizerStale, settleTokenizerMark, LockBusyError } from './lib/code-index/db.mjs';
 import { openSearchDb, search, formatSearch, outline, formatOutline } from './lib/code-index/search.mjs';
-import { reindexPaths, checkAnchors, gcOrphanContent } from './lib/code-index/indexer.mjs';
+import { reindexPaths, checkAnchors, gcOrphanContent, repoEntryGone } from './lib/code-index/indexer.mjs';
 import { sweepViews, removeLegacyCodeGraph } from './lib/code-index/sweep.mjs';
 import { startWorker, runJob, planWorker, queueScript, loadParser, kickRefill, pendingHolder, pendingPath, pendingScope, WTVIEW_PENDING_MAX_MS } from './lib/code-index/index-worker.mjs';
 import { ensureGrammarsBackoff } from './lib/code-index/grammars.mjs';
@@ -518,7 +518,8 @@ async function cmdSweep({ flags }) {
       replayed++; replayedBranches.add(e.branch);
     }
     if (replayedBranches.size) updateLanded((l) => l.filter((e) => !replayedBranches.has(e.branch)));
-    for (const v of viewsOf(db)) if (!existsSync(v.path) && tryOnce(() => db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id))) dropped.push(v.path);
+    // A view is missing when its folder is gone, or the folder is there but empty of its .git entry (a removed worktree whose folder stayed).
+    for (const v of viewsOf(db)) if ((!existsSync(v.path) || repoEntryGone(v.path)) && tryOnce(() => db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id))) dropped.push(v.path);
     if (dropped.length) tryOnce(() => settleTokenizerMark(db)); // the dropped views may have been the last stale ones
     // A whole-view pass (a stale tokenizer after an upgrade, a head move with no diff) is heavy: it goes to one queued, below-normal worker
     // (job kind 'views', single-flight through a pending marker, the store lock taken per root), never a normal-priority loop in this process. The throw leaves the view's

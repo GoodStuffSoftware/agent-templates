@@ -332,6 +332,25 @@ T('sweep: a view whose directory is gone is dropped, and not while the write loc
   assert.equal(await present(), 0);
 });
 
+T('sweep: a view whose folder is still there but emptied (no .git) is dropped; a normal checkout and a worktree stay', async () => {
+  const base = join(tmp, 'extra', 'emptied');
+  const main = mkRepo(join(base, 'erepo'), { 'e.js': 'export function emptiedKeepFn() { return 1; }\n' });
+  const wtGone = join(base, 'erepo-gone');
+  const wtKept = join(base, 'erepo-kept');
+  assert.equal(gitAt(main, ['worktree', 'add', '-q', '-b', 'feat/emptied-gone', wtGone]).status, 0);
+  assert.equal(gitAt(main, ['worktree', 'add', '-q', '-b', 'feat/emptied-kept', wtKept]).status, 0);
+  assert.match(cli(['build', '--root', base], { cwd: base }).stdout, /build: 3 view\(s\)/);
+  const views = async () => (await sql("SELECT path FROM view WHERE path LIKE '%/erepo%' ORDER BY path")).map((v) => v.path.replace(/^.*\//, ''));
+  assert.deepEqual(await views(), ['erepo', 'erepo-gone', 'erepo-kept']);
+  // the folder survives, its contents (the .git file included) do not
+  rmSync(join(wtGone, '.git'), { force: true });
+  rmSync(join(wtGone, 'e.js'), { force: true });
+  assert.equal(existsSync(wtGone), true);
+  assert.match(cli(['sweep'], { cwd: repo }).stdout, /sweep: \d+ view\(s\), \d+ change\(s\), 1 missing view\(s\) dropped/);
+  assert.deepEqual(await views(), ['erepo', 'erepo-kept'], 'only the emptied folder lost its view');
+  assert.match(cli(['sweep'], { cwd: repo }).stdout, /, 0 missing view\(s\) dropped/, 'nothing else goes at the next sweep');
+});
+
 T('sweep --landed: drops the worktree views of a branch and its orphan content, keeps main; a busy lock changes nothing', async () => {
   const base = join(tmp, 'extra', 'landed');
   const main = mkRepo(join(base, 'lrepo'), { 'keep.js': 'export function keepFn() { return 1; }\n' });

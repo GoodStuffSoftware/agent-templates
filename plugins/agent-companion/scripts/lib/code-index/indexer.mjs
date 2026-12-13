@@ -316,6 +316,15 @@ export function storePreparedContent(db, jobs, { now = Date.now(), view = null }
   return ids.length;
 }
 
+/**
+ * True when the folder's own .git entry is gone (lstat says ENOENT), so the view of that folder is retired like a vanished one.
+ * Any other lstat error (locked, no permission, a drive that is away) is no proof the repo is gone: false, the view stays.
+ * `lstat` is a seam for tests.
+ */
+export function repoEntryGone(root, lstat = lstatSync) {
+  try { lstat(`${root}/.git`); return false; } catch (e) { return e?.code === 'ENOENT'; }
+}
+
 async function reindexViewLocked(db, root, opts) {
   const t0 = Date.now();
   const now = opts.now ?? Date.now();
@@ -324,9 +333,7 @@ async function reindexViewLocked(db, root, opts) {
   if (!info) {
     // The folder's own .git entry is gone (ENOENT): its view is retired like a vanished one, so it cannot hold the tokenizer mark back.
     // Any other lstat or read error, or a .git file that cannot be parsed, is no proof the repo is gone: the view stays.
-    let gone = false;
-    try { lstatSync(`${root}/.git`); } catch (e) { gone = e?.code === 'ENOENT'; }
-    if (gone) {
+    if (repoEntryGone(root)) {
       transaction(db, () => {
         db.prepare('DELETE FROM view WHERE path = ?').run(normPath(root));
         settleTokenizerMark(db);
