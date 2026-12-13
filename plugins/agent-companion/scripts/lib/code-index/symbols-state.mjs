@@ -2,7 +2,10 @@
 // as identifiers only because the parser was never installed, and `search --kind def` answered "no match" as if the name did not exist.
 // Read-only: counts rows and reads the grammar folder; no network, no writes.
 import { grammarStatus, noNet, readParseFailures } from './grammars.mjs';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { refillCounts } from './indexer.mjs';
+import { codeIndexDir } from './db.mjs';
 
 const when = (ms, now = Date.now()) => {
   const s = Math.round((ms - now) / 1000);
@@ -18,7 +21,11 @@ const when = (ms, now = Date.now()) => {
  */
 export function symbolsState(db, { dir, cfg, now = Date.now() } = {}) {
   const g = grammarStatus({ cfg, dir });
-  const c = refillCounts(db, g.languages);
+  const raw = refillCounts(db, g.languages);
+  // Rows the last complete fill pass found held by no live view cannot be filled now: they are not "to go" (the note comes from index-worker.mjs fillState).
+  let orphaned = 0;
+  if (raw.pending > 0) { try { orphaned = Math.max(0, Math.min(raw.pending, Number(JSON.parse(readFileSync(join(codeIndexDir(), 'fill-state.json'), 'utf8')).orphans) || 0)); } catch { /* no note */ } }
+  const c = { ...raw, pending: raw.pending - orphaned };
   const withSymbols = Number(db.prepare("SELECT COUNT(*) AS n FROM content WHERE parse = 'ok'").get().n);
   const symbols = Number(db.prepare('SELECT COUNT(*) AS n FROM symbol').get().n);
   const base = { withSymbols, symbols, pending: c.pending, waiting: c.waiting, tried: c.tried, missing: g.missing, installed: g.languages, errors: g.state.errors, nextTry: g.state.nextAt || 0 };
@@ -42,5 +49,5 @@ export function symbolsState(db, { dir, cfg, now = Date.now() } = {}) {
     return { ...base, state: 'partial', text: `symbols: on for ${g.languages.join(', ')}; no grammar yet for ${miss.join(', ')}${err ? ` (${err})` : ''}; ${retry}. ${c.waiting} file(s) wait`,
       hint: c.waiting ? `note: no grammar installed yet for ${miss.join(', ')}; definitions in those languages are not indexed. Try --kind text` : '' };
   }
-  return { ...base, state: 'on', text: `symbols: on, ${withSymbols} file(s), ${symbols} symbol(s)${c.tried ? `; ${c.tried} file(s) could not be parsed (too large or a parse error) and stay text-only` : ''}`, hint: '' };
+  return { ...base, state: 'on', text: `symbols: on, ${withSymbols} file(s), ${symbols} symbol(s)${c.tried ? `; ${c.tried} file(s) could not be parsed (too large or a parse error) and stay text-only` : ''}${orphaned ? `; ${orphaned} old file version(s) wait for their file to be back` : ''}`, hint: '' };
 }

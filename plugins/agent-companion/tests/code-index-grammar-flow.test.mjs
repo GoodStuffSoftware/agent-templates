@@ -439,7 +439,7 @@ test('refill: a file that changed since it was indexed is left waiting, the slic
     const r = await runJob({ kind: 'refill' }, { ...opts(w, c), parser, gapMs: 0 });
     assert.equal(r.ran, true);
     assert.equal(calls, 0);
-    assert.deepEqual([r.progress, r.remaining], [0, 1]);
+    assert.deepEqual([r.progress, r.remaining, r.orphans], [0, 0, 1], 'held by no live view: nothing a restart can improve');
     assert.deepEqual([counts(w).pending, counts(w).tried], [1, 0]);
   } finally { w.cleanup(); }
 });
