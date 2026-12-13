@@ -3687,11 +3687,11 @@ export const REVIEWER_SESSION_ENV = 'AC_REVIEWER_SESSION';
 export const isReviewerSession = (env = process.env) => String((env && env[REVIEWER_SESSION_ENV]) || '') === '1';
 export const REVIEWER_OFF_HOOKS = Object.freeze([
   // lead and orchestration behaviour
-  'delegation-guard', 'standing-rules', 'advisory-b', 'session-delta', 'struggle-detector', 'memory-budget', 'settings-journal',
+  'delegation-guard', 'standing-rules', 'advisory-b', 'session-delta', 'struggle-detector', 'settings-journal',
   'self-update', 'scout-surface', 'ladder-check', 'git-brief', 'telemetry-send',
   // spawn, worker and routine hooks (their tools are not in a reviewer's toolset)
   'spawn-guard', 'spawn-log', 'resume-guard', 'coordinator-gate', 'subagent-brevity', 'review-verdict', 'runaway-check', 'runaway-notice',
-  'chip-check', 'publish-check', 'question-dialog', 'cloud-routine-pin', 'routine-placement', 'routine-pin-check',
+  'question-dialog', 'cloud-routine-pin', 'routine-placement', 'routine-pin-check',
 ]);
 if (isHookProcess() && isReviewerSession() && REVIEWER_OFF_HOOKS.includes(basename(process.argv[1]).replace(/.mjs$/i, ''))) process.exit(0);
 

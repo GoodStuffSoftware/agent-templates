@@ -20,7 +20,7 @@ test('REVIEWER_OFF_HOOKS: every name is a real hook script; the safety and recor
   const scripts = new Set(readdirSync(join(PLUGIN_ROOT, 'hooks')).filter((f) => f.endsWith('.mjs')).map((f) => f.replace(/\.mjs$/, '')));
   for (const n of REVIEWER_OFF_HOOKS) assert.ok(scripts.has(n), `${n} is a hook script`);
   assert.equal(new Set(REVIEWER_OFF_HOOKS).size, REVIEWER_OFF_HOOKS.length, 'no duplicates');
-  for (const n of ['poll-guard', 'bash-tail', 'bash-exit', 'read-dedupe', 'window-check', 'scope-tripwire', 'subagent-context', 'compact-floor']) {
+  for (const n of ['poll-guard', 'bash-tail', 'bash-exit', 'read-dedupe', 'window-check', 'scope-tripwire', 'subagent-context', 'prompt-cache-bridge']) {
     assert.ok(!REVIEWER_OFF_HOOKS.includes(n), `${n} stays on`);
   }
 });
