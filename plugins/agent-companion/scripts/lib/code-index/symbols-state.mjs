@@ -4,8 +4,8 @@
 import { grammarStatus } from './grammars.mjs';
 import { refillCounts } from './indexer.mjs';
 
-const when = (ms) => {
-  const s = Math.round((ms - Date.now()) / 1000);
+const when = (ms, now = Date.now()) => {
+  const s = Math.round((ms - now) / 1000);
   if (s <= 0) return 'at the next build';
   return s < 5400 ? `in ${Math.max(1, Math.round(s / 60))} min` : `in ${Math.round(s / 3600)} h`;
 };
@@ -16,14 +16,14 @@ const when = (ms) => {
  *        'filling' (parser installed, old files still being given symbols), 'on'.
  * text is the one status line; hint is the one-line note for an empty def, refs or outline answer ('' when symbols are fine).
  */
-export function symbolsState(db, { dir, cfg } = {}) {
+export function symbolsState(db, { dir, cfg, now = Date.now() } = {}) {
   const g = grammarStatus({ cfg, dir });
   const c = refillCounts(db, g.languages);
   const withSymbols = Number(db.prepare("SELECT COUNT(*) AS n FROM content WHERE parse = 'ok'").get().n);
   const symbols = Number(db.prepare('SELECT COUNT(*) AS n FROM symbol').get().n);
   const base = { withSymbols, symbols, pending: c.pending, waiting: c.waiting, tried: c.tried, missing: g.missing, installed: g.languages, errors: g.state.errors, nextTry: g.state.nextAt || 0 };
   const err = Object.entries(g.state.errors).map(([k, v]) => `${k}: ${String(v).slice(0, 80)}`).join('; ');
-  const retry = g.state.nextAt ? `next download try ${when(g.state.nextAt)}` : 'the next build downloads them';
+  const retry = g.state.nextAt ? `next download try ${when(g.state.nextAt, now)}` : 'the next build downloads them';
   if (!withSymbols && !c.pending && !c.waiting) return { ...base, state: 'none', text: 'symbols: none yet (no source files in a supported language are indexed)', hint: '' };
   if (!g.runtime || !g.languages.length) {
     const why = err || 'the parser has not been downloaded yet';

@@ -135,7 +135,7 @@ test('the code-index command build step calls the grammar step (real CLI process
     const env = { ...process.env, AGENT_COMPANION_STATE_DIR: state, RESOURCE_QUEUE: '0', CLAUDE_CODE_SESSION_ID: 'flow-test', AGENT_COMPANION_GRAMMAR_FETCH_NO_NET: '1' };
     const b = spawnSync(process.execPath, [CLI, 'build', '--root', w.repo], { cwd: w.repo, env, windowsHide: true, encoding: 'utf8' });
     assert.match(b.stdout, /build: 1 view\(s\)/, b.stdout + b.stderr);
-    const f = join(state, 'code-index', 'grammars', 'fetch-state.json');
+    const f = join(state, 'state', 'code-index', 'grammars', 'fetch-state.json');
     assert.ok(existsSync(f), 'no fetch state: the command build never reached the grammar step');
     const fs = JSON.parse(readFileSync(f, 'utf8'));
     assert.equal(fs.failures, 1);
@@ -213,7 +213,7 @@ test('offline: the build finishes, text search finds the code, the retry waits 1
       const def = search(db, 'addNumbers', { kind: 'def', scope: 'all', grammarsDir: w.dir, grammarsCfg: c });
       assert.equal(def.empty, true);
       assert.match(formatSearch(def).text, /symbols are off \(parser not installed/);
-      const s = symbolsState(db, { dir: w.dir, cfg: c });
+      const s = symbolsState(db, { dir: w.dir, cfg: c, now: t0 });
       assert.equal(s.state, 'off');
       assert.match(s.text, /symbols: OFF.*ENOTFOUND.*next download try in 10 min/s);
     });
