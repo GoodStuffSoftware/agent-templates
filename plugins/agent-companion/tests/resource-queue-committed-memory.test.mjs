@@ -1,7 +1,8 @@
-// Committed memory in the resource queue: a job's memory figure is the larger of its working set and its private
-// committed bytes, the working set stays as its own figure, history rows say which figure they hold, and a lease's
-// committed-but-not-resident memory is separated out for admission. Pure functions and fake rows: nothing real is
-// sampled or stopped. Spec: docs/resource-queue.md ("Committed memory").
+// Committed memory in the resource queue: the queue SHOWS and RECORDS the larger of a job's working set and its private
+// committed bytes (use file, status, jobs, history field commitMaxMb) next to the working set. It does not use committed
+// memory to decide whether a job fits: admission compares resident memory (working set) with physical memory, so history
+// rows keep ramMaxMb as the peak working set and lane room credits a holder's measured working set. Fake rows and a fake
+// world: nothing real is sampled or stopped. Spec: docs/resource-queue.md ("Committed memory").
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,8 +13,9 @@ import { join } from 'node:path';
 import { AC_PROC_SOURCE, parseRows, memFigures } from '../scripts/lib/win-proc.mjs';
 import { parseWinJson, parsePsOutput } from '../scripts/lib/reaper.mjs';
 import {
-  sampleUse, makeUseTracker, measureOf, readUse, writeUse, expectedFor, expectedRamMb, ramDiffers, appendUsage, LIVE_DEFAULTS,
+  sampleUse, makeUseTracker, measureOf, readUse, writeUse, expectedFor, ramDiffers, appendUsage, LIVE_DEFAULTS,
 } from '../scripts/lib/live-capacity.mjs';
+import { makeWorld, baseRules, settle } from './resource-queue-world.mjs';
 import { buildJobsReport, formatJobs } from '../scripts/lib/lease-jobs.mjs';
 
 const MB = 1048576;
@@ -81,17 +83,20 @@ function runTracker(rows, n = 4) {
   return { tr, use };
 }
 
-test('tracker: the use record carries both figures and the history row says it holds the commit figure', () => {
+test('tracker: the use record carries both figures; the history row keeps the peak working set in ramMaxMb and the commit peak in commitMaxMb', () => {
   const { tr, use } = runTracker(rowsCommit);
   assert.equal(use.ramMb, 49 * GB + 400); assert.equal(use.wsMb, 3 * GB + 400);
   const row = tr.row({ key: 'k' }, 200_000);
-  assert.equal(row.ramMaxMb, 49 * GB + 400);
-  assert.equal(row.ramBasis, 'commit');
+  assert.equal(row.ramMaxMb, 3 * GB + 400);
+  assert.equal(row.commitMaxMb, 49 * GB + 400);
+  assert.equal('ramBasis' in row, false);
 });
 
-test('tracker: a run sampled without commit figures writes no ramBasis (its rows stay working-set rows)', () => {
+test('tracker: a run sampled without commit figures writes no commitMaxMb', () => {
   const { tr } = runTracker(rowsCommit.map(({ privMb, ...r }) => r));
-  assert.equal('ramBasis' in tr.row({ key: 'k' }, 200_000), false);
+  const row = tr.row({ key: 'k' }, 200_000);
+  assert.equal('commitMaxMb' in row, false);
+  assert.equal(row.ramMaxMb, 3 * GB + 400);
 });
 
 test('the use file round-trips wsMb and measureOf hands it on; an old file without it still reads', () => {
@@ -109,29 +114,14 @@ test('the use file round-trips wsMb and measureOf hands it on; an old file witho
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-const hist = (ram, basis) => ({ key: 'K', key2: 'C', cpuP90: 1, ramMaxMb: ram, durMs: 1000, ...(basis ? { ramBasis: basis } : {}) });
+const hist = (ram, commit) => ({ key: 'K', key2: 'C', cpuP90: 1, ramMaxMb: ram, durMs: 1000, ...(commit ? { commitMaxMb: commit } : {}) });
 
-test('expected RAM: old working-set rows alone give the same figure as before', () => {
-  assert.equal(expectedRamMb([hist(500), hist(600), hist(700)]), 700);
-});
-
-test('expected RAM: enough commit rows are used alone, old working-set rows do not pull it down', () => {
-  const rows = [hist(300), hist(300), hist(300), hist(300), hist(40_000, 'commit'), hist(48_000, 'commit'), hist(50_000, 'commit')];
-  assert.equal(expectedRamMb(rows), 50_000);
-});
-
-test('expected RAM: one commit row among old rows is a floor, old rows (a lower bound) cannot lower it; the mix is not inflated by it either', () => {
-  assert.equal(expectedRamMb([hist(300), hist(300), hist(30_000, 'commit')]), 30_000, 'not below the commit row');
-  // commit rows smaller than old rows (the job changed): the old rows still count, so the mix is not wrong low
-  assert.equal(expectedRamMb([hist(900), hist(900), hist(400, 'commit')]), 900);
-});
-
-test('expectedFor uses the mixed history through the ledger file', () => {
+test('expected RAM is the percentile of the peak working sets; commitMaxMb never enters it', () => {
   const dir = mkdtempSync(join(tmpdir(), 'ac-commit-hist-'));
   try {
-    for (const r of [hist(300), hist(300), hist(48_000, 'commit')]) appendUsage(dir, r);
+    for (const r of [hist(500), hist(600, 40_000), hist(700, 50_000)]) appendUsage(dir, r);
     const e = expectedFor(dir, { exact: 'K', coarse: 'C' }, LIVE_DEFAULTS);
-    assert.equal(e.ramMb, 48_000);
+    assert.equal(e.ramMb, 700);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -148,4 +138,114 @@ test('lease jobs report shows committed and working set when they differ, plain 
   assert.match(big, new RegExp(`ram ${49 * GB} MB committed, ${3 * GB} MB working set`));
   const plain = mk([{ pid: 1, ppid: 0, name: 'node', memMb: 700, wsMb: 700, cpuMs: 1, startedAt: 1 }]);
   assert.doesNotMatch(plain, /working set/);
+});
+
+// ---- admission compares with physical memory: every figure in that test is resident memory (working set)
+
+const rulesWithSlot = () => {
+  const r = { ...baseRules(), rules: [] };
+  r.resources = { ...r.resources, 'app-e2e': { capacity: 1 } };
+  return r;
+};
+const slotWorld = (over = {}) => makeWorld({ live: true, rules: rulesWithSlot(), cores: 32, budget: 16, reserve: 4, loadPct: Infinity, ...over });
+const E2E = { 'app-e2e': 1 };
+const wantLease = (w, extra) => {
+  const r = { lease: null };
+  r.p = w.acq({ maxWaitMs: 1e12, ...extra }).then((l) => { r.lease = l; return l; });
+  return r;
+};
+const okLease = (r) => Boolean(r.lease && !r.lease.off);
+
+test('a job that commits 49 GB but keeps 3 GB resident is admitted on a 64 GB machine with 40 GB free (real tracker, real ledger)', async () => {
+  const w = slotWorld();
+  try {
+    const first = await w.acq({ box: 1, label: 'big-commit', cls: 'py', pid: 8000 });
+    const rec = w.leases().find((x) => x.id === first.id);
+    first.release();
+    for (let i = 0; i < 3; i += 1) {
+      const { tr } = runTracker(rowsCommit.slice(0, 1));
+      appendUsage(w.dir, tr.row({ key: rec.ukey, key2: rec.key2, cls: rec.cls, durMs: 1000 }, 1000 + i));
+    }
+    const small = await w.acq({ box: 1, label: 'small-holder', pid: 8100 });
+    w.free = 40 * GB * MB; w.total = 64 * GB * MB;
+    const r = wantLease(w, { box: 1, label: 'big-commit', cls: 'py', pid: 8200 });
+    await settle(20);
+    const passed = okLease(r);
+    small.release(); await r.p; r.lease.release();
+    assert.ok(passed, 'expected RAM is the 3 GB peak working set, not the 49 GB commit');
+  } finally { w.done(); }
+});
+
+test('lane room: a holder past the ramp with 40 GB committed gives back its measured resident memory, not the commit', async () => {
+  const run = async (holderWs, at = null) => {
+    const w = slotWorld();
+    try {
+      w.free = (4 * GB + 1000) * MB; w.total = 64 * GB * MB; // 1000 MB reserve: 4 GB free after it
+      const lane = await w.acq({ box: 8, resources: E2E, label: 'lane-holder', pid: 9001, ramMb: 40 * GB });
+      w.t += 3 * 60_000; await settle(5);
+      const head = wantLease(w, { box: 8, resources: E2E, ramMb: 6 * GB, label: 'head-e2e', pid: 9003 });
+      await settle(10);
+      w.t += 11 * 60_000; await settle(10);
+      writeUse(w.dir, lane.id, { v: 1, at: at ?? w.t, n: 4, cpu: 1, ramMb: 40 * GB, wsMb: holderWs, ramPeakMb: 40 * GB, win: [1, 1, 1], hold: 1 });
+      const r = wantLease(w, { box: 1, ramMb: 2 * GB, label: 'small', pid: 9100 });
+      await settle(20);
+      const passed = okLease(r);
+      if (passed) r.lease.release();
+      lane.release(); await head.p; head.lease.release();
+      if (!passed) { await r.p; r.lease.release(); }
+      return passed;
+    } finally { w.done(); }
+  };
+  assert.equal(await run(3 * GB), false, '4 + 3 - 2 = 5 < 6');
+  assert.equal(await run(5 * GB), true, '4 + 5 - 2 = 7 >= 6');
+  assert.equal(await run(5 * GB, 1), false, 'a reading older than the stale window credits nothing: 4 - 2 < 6');
+});
+
+test('lane room: a stale holder reading credits no cpu', async () => {
+  const run = async (at) => {
+    const w = slotWorld();
+    try {
+      const lane = await w.acq({ box: 8, resources: E2E, label: 'lane-holder', pid: 9001 });
+      w.t += 3 * 60_000; await settle(5);
+      const head = wantLease(w, { box: 8, resources: E2E, label: 'head-e2e', pid: 9003 });
+      await settle(10);
+      w.t += 11 * 60_000; await settle(10);
+      writeUse(w.dir, lane.id, { v: 1, at: at ?? w.t, n: 4, cpu: 6, ramMb: 100, ramPeakMb: 100, win: [6, 6, 6], hold: 6 });
+      w.busy = 25; // 3 cores free
+      const r = wantLease(w, { box: 1, label: 'small', pid: 9100 });
+      await settle(20);
+      const passed = okLease(r);
+      if (passed) r.lease.release();
+      lane.release(); await head.p; head.lease.release();
+      if (!passed) { await r.p; r.lease.release(); }
+      return passed;
+    } finally { w.done(); }
+  };
+  assert.equal(await run(), true, 'fresh: 3 + 6 - 1 >= 4');
+  assert.equal(await run(1), false, 'stale: 3 - 1 < 4');
+});
+
+test('lane room: jobs waiting for the same slot count as needs ahead when the slot holds more than one', async () => {
+  const run = async (slot) => {
+    const w = makeWorld({ live: true, rules: (() => { const r = rulesWithSlot(); r.resources['app-e2e'] = { capacity: slot }; return r; })(), cores: 32, budget: 16, reserve: 4, loadPct: Infinity });
+    try {
+      const lane = await w.acq({ box: 4, resources: E2E, label: 'lane-holder', pid: 9001 });
+      w.t += 3 * 60_000; await settle(5);
+      // the request asks for the whole slot, so it waits while the holder has any of it
+      const ahead = wantLease(w, { box: 6, resources: { 'app-e2e': slot }, label: 'same-slot-ahead', pid: 9002 });
+      await settle(10);
+      const head = wantLease(w, { box: 6, resources: { 'app-e2e': slot }, label: 'head-e2e', pid: 9003 });
+      await settle(10);
+      w.t += 11 * 60_000; await settle(10);
+      const r = wantLease(w, { box: 5, label: 'small', pid: 9100 });
+      await settle(20);
+      const passed = okLease(r);
+      lane.release(); await ahead.p; ahead.lease.release(); await head.p; head.lease.release();
+      if (!passed) await r.p;
+      r.lease.release();
+      return passed;
+    } finally { w.done(); }
+  };
+  assert.equal(await run(1), true, 'capacity 1: they run one after another: 12 free + 4 - 5 = 11 >= 6');
+  assert.equal(await run(2), false, 'capacity 2: the job ahead can run beside the head: 12 + 4 - 5 - 6 = 5 < 6');
 });
