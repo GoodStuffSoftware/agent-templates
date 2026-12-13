@@ -709,7 +709,7 @@ export function wouldApprove(ctx, rules, repo, names, run = spawnSync) {
   if (routeConfigSet(ctx, repo, run)) throw new Error('git config sets push.recurseSubmodules, submodule.recurse, a hook.* command or a receive program (or git could not be asked)');
   const where = { base: repo, repo };
   const missing = hook.starts.map((s) => fileKey(s, where) ?? (() => { throw new Error(`a file git would start for a push (${toSlash(s)}) lies outside the repository`); })()).filter((k) => !names.includes(k));
-  if (missing.length) throw new Error(`git would run ${missing.join(', ')} for a push from ${toSlash(repo)}, and ${missing.length > 1 ? 'they are' : 'it is'} not among the files; add ${missing.length > 1 ? 'them' : 'it'}`);
+  if (missing.length) throw new Error(`git would run ${missing.join(', ')} for a push from ${toSlash(repo)}, and ${missing.length > 1 ? 'they are' : 'it is'} not among your files; add ${missing.length > 1 ? 'them' : 'it'}`);
   const files = {};
   for (const k of names) files[k] = vouch(repo, k, { read: ctx.read });
   return { class: APPROVED_CLASS, files };
@@ -1351,16 +1351,16 @@ export function rewriteNote(weight, classes) {
 }
 
 /** One line for a push that takes the slot because its approval no longer holds, with the command that approves it again when that would help. */
-export function staleApprovalNote(stale, launcher, { short = false } = {}) {
+/** `help`: true when approving again would make this push light, else the reason it would not (a string). */
+export function staleApprovalNote(stale, launcher, { short = false, help = true } = {}) {
   const q = (t) => (/^[\w@%+=:,./-]+$/.test(t) ? t : `'${String(t).replace(/'/g, `'\\''`)}'`);
   const files = [...new Set([...(stale.files ?? []), ...(stale.hookKey ? [stale.hookKey] : [])])];
   const again = `Approve again: node ${q(launcher)} push-light ${q(stale.repo)} ${files.length ? files.map(q).join(' ') : '<file>...'}`;
   const list = (ks) => `${ks.slice(0, 3).join(', ')}${ks.length > 3 ? `, +${ks.length - 3} more` : ''}`;
   const where = { main: 'in the main checkout', worktree: 'in this worktree', both: 'in the main checkout and this worktree' };
-  const no = stale.again === false; // undefined: the old wording, which tells how to approve
-  const WHY = { main: 'a named file is missing or unreadable in the main checkout', worktree: 'a named file is missing or unreadable in this worktree', differs: 'this branch has a different version of the file, so it keeps the slot until the worktree and the main checkout agree', submodules: 'the repository has submodules' };
-  const fix = no ? `Approving again would not fix this: ${WHY[stale.why] ?? 'it would not make the push light'}.` : again;
-  const SHORT_TAIL = no ? ' Approving with push-light would not help: docs/resource-queue.md.' : ' Approve again with push-light (see "Light pushes" in docs/resource-queue.md).';
+  const no = help !== true;
+  const fix = no ? `Approve again would not help: ${help}.` : again;
+  const SHORT_TAIL = no ? ' Approve again with push-light would not help: docs/resource-queue.md.' : ' Approve again with push-light (see "Light pushes" in docs/resource-queue.md).';
   const cap = (head, tail) => `${head}${tail}`.slice(0, REWRITE_NOTE_MAX);
   if (stale.reason === 'gitmodules') {
     const at = { worktree: 'this worktree has', main: 'the main checkout has', both: 'the main checkout and this worktree have' }[stale.in] ?? 'the repository has';
@@ -1386,13 +1386,25 @@ export function staleApprovalNote(stale, launcher, { short = false } = {}) {
     return `Queued as push-gate: ${what} (${list(detail)}). ${fix}`;
   }
   if (short) {
-    const head = `Queued as push-gate: ${stale.reason === 'changed' ? 'an approved file changed' : stale.reason === 'hook' ? 'the pre-push hook is not an approved file' : 'the approval entry is damaged'}.`;
+    const head = `Queued as push-gate: ${stale.reason === 'changed' ? 'an approved file changed' : stale.reason === 'hook' ? 'the pre-push hook is not an approved file' : stale.reason === 'config' ? 'git config adds a route a push may run' : 'the approval entry is damaged'}.`;
     return cap(head, SHORT_TAIL);
   }
   const what = stale.reason === 'changed' ? `an approved file changed (${list(stale.changed)})`
+    : stale.reason === 'config' ? 'git config sets submodule recursion, a hook command or a receive program, so a push may run more than the files read'
     : stale.reason === 'hook' ? `the pre-push hook (${stale.hookKey ?? 'unknown'}) is not among the approved files`
     : 'the pushGate.repos entry is damaged';
   return `Queued as push-gate: ${what}. ${fix}`;
+}
+
+/** True when the approve command, run now with the files named in `stale`, would make this push light; else the reason it would not. */
+function approveVerdict(ctx, rules, dir, stale, read) {
+  const NOT = 'the files differ between this worktree and the main checkout, or one cannot be read there';
+  const WHY = { config: 'git config sets submodule recursion, a hook command or a receive program', hook: 'the pre-push hook is not a file the command can approve', damaged: NOT, changed: NOT, missing: NOT, gitmodules: 'the repository has submodules', untraceable: 'git could not be asked or uses another tree' };
+  try {
+    const entry = wouldApprove(ctx, rules, stale.repo, stale.files);
+    const d = pushDecision(ctx, rules, dir, { entry, read });
+    return d?.class === APPROVED_CLASS ? true : WHY[d?.stale?.reason] ?? 'the push would still not be light';
+  } catch (e) { return String(e?.message ?? e).replace(/\.$/, ''); }
 }
 
 const boxOf = (rules, id) => {
@@ -1448,6 +1460,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     if (!heavy.length) return none;
     // A repository whose pushGate.repos entry still matches the files read for it takes the entry's class instead of push-gate.
     let stale = null;
+    let again = null; // { ctx, dir } of the push that went stale
     heavy = heavy.map((h) => {
       if (h.class !== 'push-gate' || !h.push) return h;
       // Light only for a form the gate fully understands, for the repository the command names, and for the hook git itself says it runs.
@@ -1456,7 +1469,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
       const dir = lightPushDir(command, ctx.cwd, shell, { ...process.env, ...env });
       const d = dir && pushDecision(ctx, rules, dir, { read });
       if (!d) return h;
-      if (d.stale && !stale) stale = d.stale;
+      if (d.stale && !stale) { stale = d.stale; again = { ctx, dir }; }
       return d.class === h.class ? h : { ...h, class: d.class };
     });
     const classes = [...new Set(heavy.map((h) => h.class))];
@@ -1466,7 +1479,10 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     const heaviest = (cs) => cs.slice().sort((a, b) => boxOf(rules, b) - boxOf(rules, a))[0];
     const wrapped = rewriteCommand(command, heavy, found.flags, launcher, heaviest, shell, (c) => boxOf(rules, c), () => vitestWorkersFallback(rules), { cwd: cwd || process.cwd(), env, exists, read });
     const weight = classes.map((c) => `${c} (box ${boxOf(rules, c)})`).join(', ');
-    const staleText = stale ? staleApprovalNote(stale, launcher) : '';
+    // Would approving again help? Build the entry the command would write and decide this push with it (no second note).
+    let help = true;
+    if (stale && !['gitmodules', 'untraceable'].includes(stale.reason)) help = approveVerdict(again.ctx, rules, again.dir, stale, read);
+    const staleText = stale ? staleApprovalNote(stale, launcher, { help }) : '';
     const ra = typeof rewriteAllowed === 'function' ? rewriteAllowed(wrapped) : rewriteAllowed;
     // A caller may answer with { ok, why, chars, cap } so the denial can name the real reason.
     const raObj = ra && typeof ra === 'object' ? ra : null;
@@ -1474,7 +1490,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     const losesCwd = mode === 'rewrite' && canRewrite && wrapLosesCwd(command, shell);
     const effective = mode === 'rewrite' && (!canRewrite || losesCwd) ? 'deny' : mode;
     if (effective === 'rewrite') {
-      return { action: 'rewrite', classes, command: wrapped, text: (stale ? staleApprovalNote(stale, launcher, { short: true }) : '') || rewriteNote(weight, classes) };
+      return { action: 'rewrite', classes, command: wrapped, text: (stale ? staleApprovalNote(stale, launcher, { short: true, help }) : '') || rewriteNote(weight, classes) };
     }
     const big = classes.some((c) => ['e2e', 'e2e-spec', 'push-gate', 'vitest-full', 'node-test-full', 'emulator', 'test-suite'].includes(c));
     const how = `Run it through the machine-wide resource queue so agents do not overload the box. Exact command to run instead:\n${wrapped}\n`;

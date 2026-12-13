@@ -10,10 +10,10 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { userRulesPath } from './resource-rules.mjs';
-import { gitPrePushHook, sameTree } from '../../hooks/lib/resource-gate.mjs';
+import { loadRules, userRulesPath } from './resource-rules.mjs';
+import { wouldApprove } from '../../hooks/lib/resource-gate.mjs';
 import { withFileLock } from '../../hooks/lib/file-lock.mjs';
-import { APPROVED_CLASS, fileKey, repoKey, submoduleSign, vouch } from '../../hooks/lib/push-approval.mjs';
+import { fileKey, repoKey } from '../../hooks/lib/push-approval.mjs';
 
 export const PUSH_LIGHT_USAGE = [
   'usage: resource-queue.mjs push-light <repo folder> <file> [<file>...]   approve a repository: name the pre-push hook and every script it runs that you read',
@@ -89,33 +89,25 @@ export function pushLightCommand(args, { env = process.env, out, err, cwd = proc
     if (!existsSync(dotGit)) throw new Error(`${slash(repo)} is not the main checkout of a git repository (no .git)`);
     if (!statSync(dotGit).isDirectory()) throw new Error(`${slash(repo)} is a linked worktree; name the main checkout folder (its worktrees follow the entry)`);
     const ctx = ctxFor(repo, env);
-    if (submoduleSign(ctx.exists, ctx.read, repo, repo)) throw new Error(`${slash(repo)} has submodules (a .gitmodules file or a modules folder in .git); a push may run their hooks, so it cannot be approved`);
-    const hook = gitPrePushHook(ctx, repo);
-    if (!hook) throw new Error(`git reports no pre-push hook in ${slash(repo)} (or could not be asked); nothing to approve`);
     const where = { base: repo, repo };
-    if (!sameTree(ctx, repo, repo)) throw new Error(`git does not use ${slash(repo)} as its own work tree from there (a GIT_DIR or GIT_WORK_TREE variable, or a core.worktree setting); nothing to approve`);
-    const startKeys = hook.starts.map((s) => fileKey(s, where) ?? (() => { throw new Error(`a file git would start for a push (${slash(s)}) lies outside the repository; it cannot be approved`); })());
-    const files = {};
-    for (const f of args.slice(1)) {
+    const names = args.slice(1).map((f) => {
       const inRepo = resolve(repo, f);
       const fromHere = resolve(cwd, f);
       const abs = existsSync(inRepo) || !existsSync(fromHere) ? inRepo : fromHere;
-      const key = fileKey(abs, where);
-      if (!key) throw new Error(`${slash(abs)} lies outside the repository (looked at ${slash(inRepo)} first, then from ${slash(cwd)})`);
-      files[key] = vouch(repo, key);
-    }
-    const missing = startKeys.filter((k) => !(k in files));
-    if (missing.length) throw new Error(`git would run ${missing.join(', ')} for a push from ${slash(repo)}, and ${missing.length > 1 ? 'they are' : 'it is'} not among your files; add ${missing.length > 1 ? 'them' : 'it'}`);
+      return fileKey(abs, where) ?? (() => { throw new Error(`${slash(abs)} lies outside the repository (looked at ${slash(inRepo)} first, then from ${slash(cwd)})`); })();
+    });
+    const entry = wouldApprove(ctx, loadRules(env), repo, names);
+    const files = entry.files;
     locked(file, () => {
       const data = readRules(file);
       data.pushGate = data.pushGate ?? {};
       data.pushGate.repos = data.pushGate.repos ?? {};
       const old = keyOf(data.pushGate.repos, repo);
       if (old !== undefined) delete data.pushGate.repos[old];
-      data.pushGate.repos[slash(repo)] = { class: APPROVED_CLASS, files };
+      data.pushGate.repos[slash(repo)] = entry;
       writeRules(file, data);
     });
-    out(`approved ${slash(repo)} as ${APPROVED_CLASS}: hook ${startKeys[0]}; ${Object.keys(files).length} file(s) fingerprinted (${Object.keys(files).join(', ')})`);
+    out(`approved ${slash(repo)} as ${entry.class}: ${Object.keys(files).length} file(s) fingerprinted (${Object.keys(files).join(', ')})`);
     out(`written to ${file}. A change to any of these files, or to the hook git runs, puts its pushes back on the end-to-end slot.`);
     return 0;
   } catch (e) {

@@ -270,35 +270,10 @@ const probe = (fs, rd, root, k) => {
 };
 
 /**
- * Would approving again help? Answers: if the approve command ran now in the main checkout with `names`, would this same push be
- * light? Checks what the command checks (each file readable there, no submodules) and what the push check then checks (the same
- * content in the worktree, read the way the push check reads it). { again: true } or { again: false, why: 'main' | 'worktree' | 'differs' | 'submodules' }.
- */
-function approveHelp(names, push, t, fs, rd) {
-  try {
-    const { repo, base } = push;
-    const linked = repoKey(repo) !== repoKey(base);
-    if (submoduleSign(fs.exists, rd, repo, base)) return { again: false, why: 'submodules' };
-    for (const k of names) {
-      let m;
-      if (t) m = probe(fs, rd, repo, k);
-      else { try { m = { s: 'ok', fp: vouch(repo, k, { read: rd, exists: fs.exists }) }; } catch { m = { s: 'bad' }; } }
-      if (m.s !== 'ok') return { again: false, why: 'main' };
-      if (linked && !isGitKey(k)) {
-        const w = probe(fs, rd, base, k);
-        if (w.s !== 'ok') return { again: false, why: 'worktree' };
-        if (w.fp !== m.fp) return { again: false, why: 'differs' };
-      }
-    }
-    return { again: true };
-  } catch { return { again: false, why: 'main' }; }
-}
-
-/**
  * The class a push takes. `push` is { repo, base, hookFile, starts } from the gate (`starts`: every file git starts for the push; just
  * the hook file when absent). Returns { class: 'push-gate' } when there is no entry (or on any error), { class: <id> } when the
- * approval holds, and { class: 'push-gate', stale: { repo, reason, files, again, why, ... } } when an entry exists but no longer holds
- * (reason 'changed' with `changed`, 'hook' with `hookKey`, or 'damaged'). `again` false: approving again would not make the push light.
+ * approval holds, and { class: 'push-gate', stale: { repo, reason, files, ... } } when an entry exists but no longer holds
+ * (reason 'changed' with `changed`, 'hook' with `hookKey`, or 'damaged').
  * Every file git starts must be approved and must match; when one lies in the main checkout (or under `.git/`) and the push comes
  * from a linked worktree, every approved file must match in both trees (`.git/` entries in the main checkout only).
  */
@@ -340,16 +315,15 @@ export function approvedPushClass(rules, push, { read, platform = process.platfo
     const validKeys = keys.filter((k) => k && !isAbsolute(k) && !/(^|[\\/])\.\.([\\/]|$)/.test(k));
     const names = [...new Set([...validKeys, ...startKeys])];
     const stale = (reason, more = {}) => ({ class: 'push-gate', stale: { repo: slash(push.repo), reason, files: names, ...more } });
-    const staleHelp = (reason, more = {}) => stale(reason, { ...more, ...approveHelp(names, push, tree, fs, rd) });
     if (typeof id !== 'string' || !id || id === 'push-gate' || boxOf(rules, id) < 1 || !keys.length
-      || keys.some((k) => !k || isAbsolute(k) || /(^|[\\/])\.\.([\\/]|$)/.test(k) || typeof files[k] !== 'string' || !HEX.test(files[k]))) return outside ? stale('damaged') : staleHelp('damaged');
+      || keys.some((k) => !k || isAbsolute(k) || /(^|[\\/])\.\.([\\/]|$)/.test(k) || typeof files[k] !== 'string' || !HEX.test(files[k]))) return stale('damaged');
     if (outside) return stale('hook', { hookKey: null, ...(outside.where ? { where: outside.where } : {}) });
     const absent = startKeys.find((k) => !keys.includes(k));
-    if (absent !== undefined) return staleHelp('hook', { hookKey: absent });
-    if (tree) return sharedDecision(id, keys, files, push, tree, fs, rd, stale, () => approveHelp(names, push, tree, fs, rd));
+    if (absent !== undefined) return stale('hook', { hookKey: absent });
+    if (tree) return sharedDecision(id, keys, files, push, tree, fs, rd, stale);
     const changed = [];
     for (const k of keys) if (probe(fs, rd, isGitKey(k) ? push.repo : push.base, k).fp !== files[k]) changed.push(k);
-    return changed.length ? staleHelp('changed', { changed }) : { class: id };
+    return changed.length ? stale('changed', { changed }) : { class: id };
   } catch { return keep; }
 }
 
@@ -358,7 +332,7 @@ export function approvedPushClass(rules, push, { read, platform = process.platfo
  * approved file must match its fingerprint in the main checkout AND in the worktree (an entry under `.git/` in the main checkout
  * only). Each file that does not goes into `issues` as { key, issue: 'changed' | 'missing' | 'unreadable', in: 'main' | 'worktree' | 'both' }.
  */
-function sharedDecision(id, keys, files, push, { R, B }, fs, rd, stale, help) {
+function sharedDecision(id, keys, files, push, { R, B }, fs, rd, stale) {
   const issues = [];
   for (const k of keys) {
     const m = probe(fs, rd, push.repo, k);
@@ -374,5 +348,5 @@ function sharedDecision(id, keys, files, push, { R, B }, fs, rd, stale, help) {
   }
   if (!issues.length) return { class: id };
   const kinds = new Set(issues.map((i) => i.issue));
-  return stale(kinds.size === 1 && kinds.has('missing') ? 'missing' : 'changed', { changed: issues.map((i) => i.key), shared: true, issues, ...help() });
+  return stale(kinds.size === 1 && kinds.has('missing') ? 'missing' : 'changed', { changed: issues.map((i) => i.key), shared: true, issues });
 }

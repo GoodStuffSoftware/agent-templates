@@ -78,10 +78,10 @@ test('a script changed in the worktree keeps the slot and the note says where, w
     const d = await push(s, s.wt);
     gated(d);
     assert.match(d.text, /an approved file changed \(scripts\/check\.mjs in this worktree\)/);
-    assert.match(d.text, /this branch has a different version/);
+    assert.match(d.text, /Approve again would not help: the files differ/);
     assert.doesNotMatch(d.text, /Approve again:/);
     const rw = await push(s, s.wt, 'rewrite');
-    assert.ok(rw.text.length <= 160 && /in this worktree/.test(rw.text) && !/Approve again/.test(rw.text), rw.text);
+    assert.ok(rw.text.length <= 160 && /in this worktree/.test(rw.text) && /would not help/.test(rw.text), rw.text);
     assert.deepEqual((await push(s, s.inner)).classes, ['push-light']);
   } finally { cleanup(s); }
 });
@@ -210,7 +210,7 @@ test('relative core.hooksPath and the shared .git/hooks behave as before', async
     writeFileSync(join(s.wt, 'scripts', 'check.mjs'), `${CHECK}// edited\n`);
     const d = await push(s, s.wt);
     gated(d);
-    assert.match(d.text, /an approved file changed \(scripts\/check\.mjs\)\. Approving again would not fix this: this branch has a different version/); // approving cannot help: the main checkout has the old file
+    assert.match(d.text, /an approved file changed \(scripts\/check\.mjs\)\. Approve again would not help: the files differ/); // approving cannot help: the main checkout has the old file
     git(s.repo, 'config', '--unset', 'core.hooksPath');
     mkdirSync(join(s.repo, '.git', 'hooks'), { recursive: true });
     writeFileSync(join(s.repo, '.git', 'hooks', 'pre-push'), HOOK);
@@ -318,7 +318,7 @@ test('a shared .git/hooks hook: a script changed in the worktree keeps the slot,
     writeFileSync(join(s.wt, 'scripts', 'check.mjs'), `${CHECK}// edited\n`);
     const d = await push(s, s.wt);
     gated(d);
-    assert.match(d.text, /Approving again would not fix this/);
+    assert.match(d.text, /Approve again would not help/);
   } finally { cleanup(s); }
 });
 
@@ -483,4 +483,84 @@ test('push options that recurse into submodules or name a receive program are no
     assert.equal(lightPushDir('git push origin', dir), dir);
     for (const o of ['--recurse-submodules=on-demand', '--recurse-submodules=yes', '--receive-pack=x', '--exec=x', '--no-recurse-submodules=x']) assert.equal(lightPushDir(`git push ${o} origin`, dir), null, o);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---- the note: the command it gives really makes the same push light, or the note says approving would not help ----
+const WORDS = (line) => [...line.matchAll(/'((?:[^']|'\\'')*)'|(\S+)/g)].map((m) => (m[1] !== undefined ? m[1].replace(/'\\''/g, "'") : m[2]));
+/** Gated; then either run the command the note gives (and check the same push is light) or check the note says approving would not help. Returns 'ran' or 'no'. */
+async function followNote(s, cwd, { env = s.env, rules = rulesOf(s) } = {}) {
+  const d = await gateDecision('git push', { cwd, mode: 'deny', env, rulesInline: rules });
+  gated(d);
+  const m = /Approve again: node \S+ push-light (.+?)(?= Run it through|\n|$)/.exec(d.text);
+  if (!m) { assert.match(d.text, /Approve again would not help|cannot change that|cannot be light|cannot help/, d.text); return { how: 'no', text: d.text }; }
+  const err = [];
+  assert.equal(await cli(['push-light', ...WORDS(m[1])], { env: s.env, out: () => {}, err: (l) => err.push(l), cwd: s.root }), 0, err.join('\n'));
+  assert.deepEqual((await gateDecision('git push', { cwd, mode: 'deny', env, rulesInline: rulesOf(s) })).classes, ['push-light'], 'the command the note gave did not make the push light');
+  return { how: 'ran', text: d.text };
+}
+
+test('note: a changed file in both trees is fixed by the command the note gives; GIT_NAMESPACE and core.worktree are not', async () => {
+  const s = setup({ hooksPath: 'rel' });
+  try {
+    await approve(s);
+    for (const t of [s.repo, s.wt]) writeFileSync(join(t, 'scripts', 'check.mjs'), `${CHECK}// edited\n`);
+    assert.equal((await followNote(s, s.wt)).how, 'ran');
+    for (const t of [s.repo, s.wt]) writeFileSync(join(t, 'scripts', 'check.mjs'), `${CHECK}// edited again\n`);
+    const ns = { ...s.env, GIT_NAMESPACE: 'x' };
+    const n = await followNote(s, s.wt, { env: ns });
+    assert.equal(n.how, 'no');
+    const err = [];
+    assert.equal(await cli(['push-light', s.repo, ...FILES], { env: ns, out: () => {}, err: (l) => err.push(l), cwd: s.root }), 2, 'the command refuses what the note would not offer');
+    git(s.repo, 'config', 'core.worktree', slash(join(s.repo, 'scripts')));
+    assert.equal((await followNote(s, s.wt)).how, 'no');
+    assert.equal(await cli(['push-light', s.repo, ...FILES], { env: s.env, out: () => {}, err: () => {}, cwd: s.root }), 2);
+  } finally { cleanup(s); }
+});
+
+test('note: a reference-transaction hook only in the main checkout, push from a worktree: approving helps for the shared .git/hooks, not for a folder the worktree lacks', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    writeFileSync(join(s.repo, '.githooks', 'reference-transaction'), '#!/bin/sh\nexit 0\n');
+    const n = await followNote(s, s.wt); // the worktree has no such file: it keeps the slot whatever is approved
+    assert.equal(n.how, 'no', n.text);
+    assert.match(n.text, /reference-transaction/);
+  } finally { cleanup(s); }
+  const g = setup({ hooksPath: null });
+  try {
+    put(join(g.repo, '.git', 'hooks', 'pre-push'), HEAVY);
+    await approve(g, ['.git/hooks/pre-push', 'scripts/check.mjs']);
+    await light(g, g.wt);
+    put(join(g.repo, '.git', 'hooks', 'reference-transaction'), '#!/bin/sh\nexit 0\n');
+    const n = await followNote(g, g.wt);
+    assert.equal(n.how, 'ran', n.text);
+    assert.match(n.text, /reference-transaction/);
+  } finally { cleanup(g); }
+});
+
+test('note: no push-light class in the rules, the note says approving would not help', async () => {
+  const s = setup({ hooksPath: 'rel' });
+  try {
+    await approve(s);
+    for (const t of [s.repo, s.wt]) writeFileSync(join(t, 'scripts', 'check.mjs'), `${CHECK}// edited\n`);
+    const rules = { ...rulesOf(s), classes: [{ id: 'push-gate', box: 8 }] };
+    const n = await followNote(s, s.wt, { rules });
+    assert.equal(n.how, 'no');
+  } finally { cleanup(s); }
+});
+
+test('note: a changed script in the main checkout only, in the worktree only, and the same change in both', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    const edit = (t, x) => writeFileSync(join(t, 'scripts', 'check.mjs'), `${CHECK}// ${x}\n`);
+    edit(s.repo, 'a');
+    assert.equal((await followNote(s, s.wt)).how, 'no');
+    edit(s.repo, 'b'); edit(s.wt, 'c');
+    assert.equal((await followNote(s, s.wt)).how, 'no');
+    edit(s.wt, 'b');
+    assert.equal((await followNote(s, s.wt)).how, 'ran');
+    edit(s.wt, 'd'); // worktree only, after the approval
+    assert.equal((await followNote(s, s.wt)).how, 'no');
+  } finally { cleanup(s); }
 });
