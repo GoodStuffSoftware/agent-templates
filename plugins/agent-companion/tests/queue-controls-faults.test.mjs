@@ -5,7 +5,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import './isolate.mjs';
@@ -16,6 +16,7 @@ import {
 const MIN = 60_000;
 const NO_RULES = { version: 1, resources: {}, classes: [], rules: [] };
 const STALE = 90_000;
+const FULL_RUN_TEXT = "A full test run can't be paused or cancelled here.";
 
 function world(extra = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'rq-flt-'));
@@ -324,16 +325,17 @@ test('cancel setter: a lock held by a live process makes it answer busy within t
 
 // ---------------------------------------------------------------- 5: full runs are not controllable
 
-test('full run: no ctl in status, and pause, order and cancel answer no-ctl and write nothing', () => {
+test('full run: no ctl in status, pause and cancel answer full-run, order no-ctl, and write nothing', () => {
   const w = world();
   try {
     const id = oldTicket(w, 777, { kind: 'full', boxUnits: 1, resources: {}, ctl: 1, desired: 4 });
     const q = w.status({ sweep: false }).queue.find((x) => x.id === id);
     assert.ok(q, 'the full run is listed');
     assert.equal(q.ctl, 0, 'status shows no controls for it');
-    for (const r of [setTicketPause(w.opts(), id), setTicketOrder(w.opts(), id, { front: true }), setTicketCancel(w.opts(), id)]) {
+    for (const [r, code] of [[setTicketPause(w.opts(), id), 'full-run'], [setTicketOrder(w.opts(), id, { front: true }), 'no-ctl'], [setTicketCancel(w.opts(), id), 'full-run']]) {
       assert.equal(r.ok, false);
-      assert.equal(r.code, 'no-ctl');
+      assert.equal(r.code, code);
+      if (code === 'full-run') assert.equal(r.error, FULL_RUN_TEXT);
     }
     assert.deepEqual(w.files(/^ticket-[0-9a-f]+\.(paused|order|cancel)$/), []);
   } finally { w.done(); }
@@ -347,5 +349,95 @@ test('full run: a paused ticket ahead of it is passed over, as a resource run pa
     const l = acquire(w.opts({ kind: 'full', desired: 2, timeoutMs: 1000, sleep: () => { w.t += 100; } }));
     assert.ok(l.units >= 1, 'it got its grant instead of waiting for the paused job');
     l.release();
+  } finally { w.done(); }
+});
+
+// ---------------------------------------------------------------- the second fix round
+
+// Runs a full run that waits behind an older job, and calls `during(fullTicketId)` once from inside its wait; then times it out.
+function withWaitingFull(w, during, extra = {}) {
+  oldTicket(w, 700, { boxUnits: 1, resources: {}, createdAt: w.t - 5000, ctl: 1 }); // the head of the box line
+  let calls = 0; let seen = null; // acquire runs unmanaged when something else throws inside it: keep the failure and raise it after
+  const opts = w.opts({
+    kind: 'full', desired: 1, pid: 5000, timeoutMs: 1000, queueMaxWaitMs: 1e9, ...extra,
+    sleep: () => {
+      calls += 1;
+      if (calls === 1) {
+        const f = w.files(/^ticket-[0-9a-f]+\.json$/).map((n) => ({ n, d: JSON.parse(readFileSync(join(w.dir, n), 'utf8')) })).find((x) => x.d.kind === 'full');
+        try { during(f.d.id, f.d); } catch (err) { seen = err; }
+      }
+      w.t += 600;
+    },
+  });
+  assert.throws(() => acquire(opts), (e) => e.code === 'EBUDGETTIMEOUT' || seen !== null);
+  if (seen) throw seen;
+}
+
+test('full run: the ticket says which rules its wrapper follows, so a job can be put behind it', () => {
+  const w = world();
+  try {
+    const a = newTicket(w, 31, w.t - 4000);
+    withWaitingFull(w, (fullId, d) => {
+      assert.equal(d.ctl, 1, 'the full run writes the marker');
+      w.t += 50;
+      const r = setTicketOrder(w.opts(), a, { sortAt: d.createdAt + 1 }); // right behind the full run
+      assert.equal(r.ok, true, JSON.stringify(r));
+    });
+  } finally { w.done(); }
+});
+
+test('full run: a current full run obeys the stop, so the stop does not count it; an older full run does count', () => {
+  const w = world();
+  try {
+    oldTicket(w, 41, { kind: 'full', boxUnits: 1, resources: {}, desired: 1 }); // no marker: a wrapper from an older version
+    setOperatorStop(w.opts(), { until: w.t + 3600_000 });
+    withWaitingFull(w, () => {
+      assert.equal(w.status().stop.notCovered, 1, 'only the older full run is not covered');
+    });
+  } finally { w.done(); }
+});
+
+test('full run: pause and cancel answer full-run with their own sentence, order keeps no-ctl', () => {
+  const w = world();
+  try {
+    withWaitingFull(w, (id) => {
+      for (const r of [setTicketPause(w.opts(), id), setTicketCancel(w.opts(), id)]) {
+        assert.deepEqual([r.ok, r.code, r.error], [false, 'full-run', FULL_RUN_TEXT]);
+      }
+      assert.equal(setTicketOrder(w.opts(), id, { front: true }).code, 'no-ctl');
+      assert.deepEqual(w.files(/^ticket-[0-9a-f]+\.(paused|order|cancel)$/), []);
+    });
+  } finally { w.done(); }
+});
+
+test('sweep: orphaned lease side files are removed whatever their extension (live too, and the temp names), young ones stay', () => {
+  const w = world();
+  try {
+    const id = ['abc123', 'abc123'].join('');
+    const exts = ['hb', 'act', 'live', 'use', 'prog', 'tmpdir', 'tw', 'cancel', 'slow', 'ctl', 'cancel.tmp', 'slow.tmp', 'ctl.tmp'];
+    for (const x of exts) {
+      const f = join(w.dir, `lease-${id}.${x}`);
+      writeFileSync(f, '{}');
+      const old = new Date(Date.now() - 20 * MIN);
+      utimesSync(f, old, old);
+    }
+    const young = join(w.dir, ['lease-def456', 'def456.live'].join(''));
+    writeFileSync(young, '{}');
+    resourceStatus(w.opts({ sweep: true }));
+    assert.deepEqual(w.files(new RegExp(`^lease-${id}\\.`)), [], 'every orphan is gone');
+    assert.equal(existsSync(young), true, 'a young one may still be in flight');
+  } finally { w.done(); }
+});
+
+test('order: "last of the line" (the last key plus a gap) lands at now, never in the future; a far future is still refused', () => {
+  const w = world();
+  try {
+    const a = newTicket(w, 51, w.t - 3000);
+    const b = newTicket(w, 52, w.t - 300);
+    const r = setTicketOrder(w.opts(), a, { sortAt: w.t - 300 + 1000 }); // the last key plus the app's gap: 700 ms after now
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(r.sortAt, w.t);
+    assert.equal(w.status().queue.map((q) => q.id).join(), [b, a].join(), 'a is last');
+    assert.equal(setTicketOrder(w.opts(), a, { sortAt: w.t + 5 * MIN }).code, 'bad-order');
   } finally { w.done(); }
 });
