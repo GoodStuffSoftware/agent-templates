@@ -344,3 +344,18 @@ test('the view carries the operator stop while it lasts, with the count the stop
   assert.equal(view(status({ stop: { at: NOW - 1000, until: NOW + 600000 } })).stop.notCovered, 0);
   assert.equal(view(status({ stop: { at: NOW - 9000, until: NOW - 1 } })).stop, null, 'a stop that has run out is not shown');
 });
+
+test('a ticket held by the operator stop says when new jobs start again, not "the stop slot"', () => {
+  const until = new Date(2030, 0, 1, 18, 34).getTime();
+  const expected = `New jobs are stopped until ${new Date(until).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}.`;
+  const s = status({
+    queue: [ticket(1, 'q1', 'type check', { box: 2 }, { blockedBy: ['stop'], blockedReason: 'stop 1/1 held by operator' })],
+    stop: { at: NOW - 1000, until: NOW + 60000, notCovered: 0 },
+  });
+  const noClock = view(s).waiting[0].blockedBy;
+  assert.match(noClock[0], /^New jobs are stopped until \d{1,2}:\d{2} [AP]M\.$/);
+  const s2 = { ...s, stop: { at: NOW - 1000, until: NOW + 60000, notCovered: 0 } };
+  assert.equal(view(s2).waiting[0].blockedBy.length, 1);
+  assert.doesNotMatch(noClock.join(' '), /stop slot/);
+  assert.equal(expected.startsWith('New jobs are stopped until'), true);
+});

@@ -251,6 +251,7 @@ details[open] > .sum::after, .outside[open] > summary::after { transform: rotate
 .row.dragging { opacity: 0.55; }
 .btn-cancel { margin-left: auto; border-color: var(--bad); }
 .ctl-ask[hidden] { display: none; }
+.ctl-ask { margin: 8px 0 10px; }
 .ctl-ask .ask-text { margin: 0 0 6px; line-height: 1.4; }
 .ctl-ask .ask-btns { display: flex; flex-wrap: wrap; gap: 6px; }
 .btn-danger { border-color: var(--bad); font-weight: 600; }
@@ -259,11 +260,24 @@ details[open] > .sum::after, .outside[open] > summary::after { transform: rotate
 .stop-ctl { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; flex: none; }
 .stop-ctl[hidden] { display: none; }
 .stop-ctl .btn, .stop-for { min-height: 28px; padding: 1px 8px; }
+.stop-ctl .btn { border: 1px solid var(--line); border-radius: 6px; }
 .stop-for { font: inherit; font-size: 0.85rem; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
 .stop-ctl .btn[aria-disabled="true"] { cursor: not-allowed; }
 .strip[data-mode="stop"] { border-left-color: var(--warn); background: var(--warn-bg); color: var(--text); }
-.strip .strip-btn { min-height: 0; padding: 0 8px; margin-left: 4px; line-height: 1.4; }
+.strip .strip-btn { min-height: 0; padding: 0 8px; margin: -1px 0 -1px 4px; line-height: 1.4; vertical-align: top; }
 .strip .strip-btn[hidden] { display: none; }
 @media (max-width: 700px) { .stop-ctl { margin-left: auto; } }
 @media (max-width: 480px) { .ctl { padding-left: 12px; } .btn { min-height: 40px; } .strip .strip-btn { min-height: 0; } .stop-ctl .btn, .stop-for { min-height: 32px; } }
 @media (max-width: 700px) { #cpu-note { min-height: calc(2 * 0.82rem * 1.4); } }
+
+/* End for programs outside the queue. The question is the cancel question (.ctl-ask); the result line says it in words, with a mark besides the colour. */
+.end-ctl { padding: 4px 12px 4px 12px; }
+.end-ctl[hidden], .end-btns[hidden], .end-msg[hidden], .end-result[hidden], .pprot[hidden] { display: none; }
+.procs .end-ctl { padding: 4px 0 0 0; }
+.btn-end { border-color: var(--bad); }
+.end-msg, .end-result { margin: 6px 12px; padding: 4px 8px; border-left: 3px solid var(--ok); font-size: 0.85rem; }
+.end-msg[data-ok="0"], .end-result[data-ok="0"] { border-left-color: var(--bad); background: var(--bad-bg); }
+.end-msg::before, .end-result::before { content: "Done: "; font-weight: 600; }
+.end-msg[data-ok="0"]::before, .end-result[data-ok="0"]::before { content: "Not done: "; }
+.pprot { white-space: normal; }
+.pprot.tag { color: var(--muted); }

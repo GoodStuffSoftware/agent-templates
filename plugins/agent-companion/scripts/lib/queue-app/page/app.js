@@ -54,12 +54,13 @@ if (typeof document !== 'undefined') (() => {
     running: $('running'), runningEmpty: $('running-empty'), runningCount: $('running-count'),
     waiting: $('waiting'), waitingEmpty: $('waiting-empty'), waitingCount: $('waiting-count'),
     stripText: $('strip-text'), stripBtn: $('strip-btn'), stopCtl: $('stop-ctl'), stopFor: $('stop-for'), stopBtn: $('stop-btn'),
-    ctlLine: $('ctl-line'), outside: $('outside'), outsideLine: $('outside-line'), outsideError: $('outside-error'), groups: $('groups'), outsideCount: $('outside-count'),
+    ctlLine: $('ctl-line'), endResult: $('end-result'), runningHead: $('running-h'), waitingHead: $('waiting-h'), outside: $('outside'), outsideLine: $('outside-line'), outsideError: $('outside-error'), groups: $('groups'), outsideCount: $('outside-count'),
   };
 
   const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
     controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, deferredSince: null, pressed: false, hover: false, lastMove: null, pressTimer: 0, full: { shown: false, run: 0 },
-    ask: null, cancelling: new Set(), stopBusy: false, stopMsg: null };
+    ask: null, cancelling: new Set(), stopBusy: false, stopMsg: null,
+    endAsk: null, endBusy: false, endMsg: null, endTimer: 0, outDeferred: null, outSince: null, outHover: false, outMove: null, outFresh: false, outAgain: false, lastOut: null };
 
   // ---------- small helpers ----------
 
@@ -115,10 +116,12 @@ if (typeof document !== 'undefined') (() => {
 
   // Keep the rows of a list in step with the data without rebuilding them: rows keep their place, their
   // open state and focus. A row moves only when its position changed, and focus is put back after a move.
-  function syncList(ul, items, keyOf, make, update) {
+  function syncList(ul, items, keyOf, make, update, fallback) {
     const existing = new Map();
-    for (const li of Array.from(ul.children)) existing.set(li.dataset.key, li);
+    const before = Array.from(ul.children);
+    for (const li of before) existing.set(li.dataset.key, li);
     const active = document.activeElement;
+    const heldBy = active && active !== document.body ? before.find((li) => li.contains(active)) : null;
     const wanted = [];
     for (const item of items) {
       const k = String(keyOf(item));
@@ -133,6 +136,14 @@ if (typeof document !== 'undefined') (() => {
       const at = ul.children[i];
       if (at !== li) ul.insertBefore(li, at || null);
     });
+    // The row that held the keyboard is gone: the focus goes to the next row's heading, else the one before, else the list's own heading.
+    if (heldBy && !heldBy.isConnected) {
+      const at = before.indexOf(heldBy);
+      const alive = (li) => li.parentNode === ul;
+      const near = before.slice(at + 1).find(alive) || before.slice(0, at).reverse().find(alive);
+      const target = near ? near.querySelector('summary') : fallback;
+      if (target) { target.focus({ preventScroll: true }); return; }
+    }
     if (active && active !== document.body && active.isConnected && document.activeElement !== active && !(active.closest && active.closest(".ctl-ask") && active.closest(".ctl-ask").hidden)) active.focus({ preventScroll: true });
   }
 
@@ -246,9 +257,12 @@ if (typeof document !== 'undefined') (() => {
   }
 
   async function pollOutside() {
-    if (app.gone || app.outsideBusy || !ui.outside.open) return;
+    if (app.gone || !ui.outside.open) return;
+    if (app.outsideBusy) { if (app.outFresh) app.outAgain = true; return; }
     app.outsideBusy = true;
     clearTimeout(app.outsideTimer);
+    const fresh = app.outFresh; // asked for by an End: this reading is drawn even with the mouse still on the row
+    app.outFresh = false;
     try {
       let res;
       try { res = await api('/api/outside'); } catch (e) { return netFailed(); }
@@ -257,10 +271,10 @@ if (typeof document !== 'undefined') (() => {
       let view = null;
       try { view = await res.json(); } catch (e) { view = null; }
       if (!view || typeof view !== 'object') view = { ok: false, error: `The queue app answered with an unreadable reply (status ${res.status}).` };
-      renderOutside(view);
+      renderOutside(view, fresh);
     } finally {
       app.outsideBusy = false;
-      scheduleOutside();
+      if (app.outAgain) { app.outAgain = false; pollOutside(); } else scheduleOutside();
     }
   }
 
@@ -291,6 +305,33 @@ if (typeof document !== 'undefined') (() => {
     return Object.keys(job.resources || {}).filter((k) => k !== 'box');
   }
 
+  // The question before something is done sits in the row, in place of the buttons: no browser dialog. One make for the cancel question and the
+  // End question: text, the button that does it, "Keep it" (the safe answer; the opener puts focus on it), and Escape keeps it too.
+  function makeAsk(yesText, onYes, onKeep) {
+    const ask = el('div', 'ctl-ask');
+    ask.hidden = true;
+    ask.setAttribute('role', 'group');
+    const askBtns = el('div', 'ask-btns');
+    const yes = el('button', 'btn btn-danger', yesText);
+    yes.type = 'button';
+    yes.dataset.ask = 'yes';
+    yes.addEventListener('click', onYes);
+    const no = el('button', 'btn', 'Keep it');
+    no.type = 'button';
+    no.dataset.ask = 'no';
+    no.addEventListener('click', onKeep);
+    askBtns.append(yes, no);
+    ask.append(el('p', 'ask-text'), askBtns);
+    ask.addEventListener('keydown', (e) => { if (e.key === 'Escape') { if (e.preventDefault) e.preventDefault(); if (e.stopPropagation) e.stopPropagation(); onKeep(); } });
+    return ask;
+  }
+  // The buttons or the question, never both; the question's words are set only while it is shown.
+  function swapAsk(btns, ask, asking, text) {
+    setHidden(btns, asking);
+    setHidden(ask, !asking);
+    if (asking) setText(ask.querySelector('.ask-text'), text);
+  }
+
   function makeRow(kind) {
     return () => {
       const li = el('li', 'row');
@@ -318,21 +359,7 @@ if (typeof document !== 'undefined') (() => {
       // Controls. Each action is one button made from the job's `actions` list (see updateControls), so a new action needs no change here.
       const ctl = el('div', 'ctl');
       // The question before a cancel sits in the row, in place of the buttons: no browser dialog.
-      const ask = el('div', 'ctl-ask');
-      ask.hidden = true;
-      ask.setAttribute('role', 'group');
-      const askBtns = el('div', 'ask-btns');
-      const yes = el('button', 'btn btn-danger', 'Cancel the job');
-      yes.type = 'button';
-      yes.dataset.ask = 'yes';
-      yes.addEventListener('click', () => { if (li.dataset.busy !== '1') confirmCancel(li); });
-      const no = el('button', 'btn', 'Keep it');
-      no.type = 'button';
-      no.dataset.ask = 'no';
-      no.addEventListener('click', () => closeAsk(li, true));
-      askBtns.append(yes, no);
-      ask.append(el('p', 'ask-text'), askBtns);
-      ask.addEventListener('keydown', (e) => { if (e.key === 'Escape') { if (e.preventDefault) e.preventDefault(); if (e.stopPropagation) e.stopPropagation(); closeAsk(li, true); } });
+      const ask = makeAsk('Cancel the job', () => { if (li.dataset.busy !== '1') confirmCancel(li); }, () => closeAsk(li, true));
       ctl.append(el('div', 'ctl-btns'), ask, el('p', 'ctl-msg small'), el('p', 'ctl-note muted small'));
       d.append(sum);
       if (kind === 'waiting') d.append(ctl);
@@ -469,9 +496,7 @@ if (typeof document !== 'undefined') (() => {
       if (had) { const again = btns.querySelector(`[data-act="${had}"]`); (again || btns.querySelector('button') || li.querySelector('summary')).focus({ preventScroll: true }); }
     }
     // The question takes the place of the buttons, in the same row.
-    setHidden(btns, asking);
-    setHidden(askBox, !asking);
-    if (asking) setText(askBox.querySelector('.ask-text'), `Cancel ${job.label || job.id}? Its command will not run. The session that started it is told it was cancelled.`);
+    swapAsk(btns, askBox, asking, `Cancel ${job.label || job.id}? Its command will not run. The session that started it is told it was cancelled.`);
     if (hadAsk && !asking) (cancelling ? li.querySelector('summary') : btns.querySelector('button') || li.querySelector('summary')).focus({ preventScroll: true });
     const why = on ? [...new Set(acts.filter(([, a]) => !a.ok).map(([, a]) => a.why))] : [app.controls.why || 'View only.'];
     setText(li.querySelector('.ctl-note'), why.join(' '));
@@ -589,6 +614,7 @@ if (typeof document !== 'undefined') (() => {
     if (!app.pressed) return;
     app.pressed = false;
     flushDeferred();
+    flushOutside();
   }
 
   // Dragging by the handle. While a drag is on, new readings wait (app.deferred), so the list does not jump under the pointer.
@@ -805,8 +831,8 @@ if (typeof document !== 'undefined') (() => {
     const waitingIds = new Set(waiting.map((j) => j.id));
     if (app.ask !== null && !waitingIds.has(app.ask)) app.ask = null;
     for (const id of Array.from(app.cancelling)) if (!waitingIds.has(id)) app.cancelling.delete(id);
-    syncList(ui.running, running, (j) => j.id, makeRow('running'), updateRow('running', now));
-    syncList(ui.waiting, waiting, (j) => j.id, makeRow('waiting'), updateRow('waiting', now));
+    syncList(ui.running, running, (j) => j.id, makeRow('running'), updateRow('running', now), ui.runningHead);
+    syncList(ui.waiting, waiting, (j) => j.id, makeRow('waiting'), updateRow('waiting', now), ui.waitingHead);
     setText(ui.runningEmpty, 'Nothing is running.');
     setText(ui.waitingEmpty, 'Nothing is waiting.');
     setHidden(ui.runningEmpty, running.length > 0);
@@ -833,12 +859,171 @@ if (typeof document !== 'undefined') (() => {
     meta.append(el('span', 'gcores'), el('span', 'time'));
     sum.append(main, meta);
     const procs = el('ul', 'procs');
-    d.append(sum, procs);
+    d.append(sum, makeEnd(li, null), procs);
     li.appendChild(d);
     return li;
   }
 
-  function updateGroup(maxCores) {
+  // ---------- End for programs outside the queue ----------
+
+  const END_MSG_MS = 30000;
+  const canEnd = (p) => Boolean(p) && !p.protected && num(p.pid) !== null && num(p.startedAt) !== null;
+  function sortedProcs(g) { return (Array.isArray(g.procs) ? g.procs : []).slice().sort((a, b) => (num(b.cores) || 0) - (num(a.cores) || 0)); }
+  function useText(list) {
+    const mem = list.reduce((a, p) => a + (num(p.memMb) || 0), 0);
+    const cores = list.reduce((a, p) => a + (num(p.cores) || 0), 0);
+    return `${fmtMem(mem)} of memory${cores >= 0.05 ? ` and ${fmtCores(cores)}` : ''}`;
+  }
+  const endWords = (g) => (g.kind === 'agents' ? 'The session that started it sees its command fail.' : 'It stops at once; anything not saved in it is lost.');
+
+  // The question for the whole group: what it ends, what it leaves alone (protected ones by name, and the part of the list that was cut).
+  function groupQuestion(g, shown) {
+    const ends = shown.filter(canEnd);
+    const name = g.name || g.key;
+    const total = Math.max(num(g.count) || 0, shown.length);
+    const parts = [ends.length === total
+      ? `End ${name}? ${plural(ends.length, 'process uses', 'processes use')} ${useText(ends)} now.`
+      : `End ${ends.length} of ${total} processes of ${name}? They use ${useText(ends)} now.`];
+    const prot = shown.filter((p) => p.protected);
+    if (prot.length) {
+      const names = [...new Set(prot.map((p) => p.name || 'unnamed'))];
+      const list = names.slice(0, 3).join(', ') + (names.length > 3 ? ` and ${names.length - 3} more` : '');
+      const why = prot.length === 1 && prot[0].why ? ` (${prot[0].why})` : '';
+      parts.push(`${prot.length === 1 ? 'One is protected' : `${prot.length} are protected`} and stays: ${list}${why}.`);
+    }
+    const noStart = shown.filter((p) => !p.protected && !canEnd(p)).length;
+    if (noStart) parts.push(`${plural(noStart, 'process has', 'processes have')} no readable start time and ${noStart === 1 ? 'stays' : 'stay'}.`);
+    if (total > shown.length) parts.push(`The list shows only ${shown.length} of ${total}; the other ${total - shown.length} are not touched.`);
+    parts.push(endWords(g));
+    return { ends, text: parts.join(' '), yes: `End ${name}` };
+  }
+
+  // One End control: the button, and the same question the cancel has (makeAsk). `pid` is null for the group.
+  function makeEnd(li, pid) {
+    const ctl = el('div', pid === null ? 'end-ctl g-end' : 'end-ctl p-end');
+    ctl.hidden = true;
+    const btns = el('div', 'end-btns');
+    const b = el('button', 'btn btn-end', 'End');
+    b.type = 'button';
+    b.addEventListener('click', () => openEnd(li, ctl._pid ?? pid));
+    btns.appendChild(b);
+    ctl.append(btns, makeAsk('End', () => doEnd(), () => closeEnd(li, true)));
+    if (pid === null) ctl.appendChild(el('p', 'end-msg small'));
+    return ctl;
+  }
+
+  function openEnd(li, pid) {
+    if (app.endBusy || app.gone || !app.controls.enabled || !li._g) return;
+    const g = li._g;
+    const shown = li._shown || [];
+    let ends; let text; let yes;
+    if (pid === null) ({ ends, text, yes } = groupQuestion(g, shown));
+    else {
+      const p = shown.find((x) => x.pid === pid);
+      if (!canEnd(p)) return;
+      ends = [p];
+      text = `End ${p.name || 'unnamed'} (process ${p.pid})? It uses ${useText(ends)} now. ${endWords(g)}`;
+      yes = `End ${p.name || 'unnamed'}`;
+    }
+    if (!ends.length) return;
+    app.endAsk = { key: g.key || g.name, pid, items: ends.map((p) => ({ pid: p.pid, start: p.startedAt })), text, yes };
+    paintGroupEnd(li);
+    const ctl = pid === null ? li.querySelector('.g-end') : li.querySelectorAll('.p-end').find((c) => c._pid === pid);
+    const no = ctl && ctl.querySelector('button[data-ask="no"]');
+    if (no) no.focus({ preventScroll: true }); // the safe answer is the one with focus
+  }
+  function closeEnd(li, refocus) {
+    const was = app.endAsk;
+    app.endAsk = null;
+    if (li) paintGroupEnd(li);
+    if (refocus && li && was) {
+      const ctl = was.pid === null ? li.querySelector('.g-end') : li.querySelectorAll('.p-end').find((c) => c._pid === was.pid);
+      const b = (ctl && ctl.querySelector('.end-btns button')) || li.querySelector('summary');
+      if (b) b.focus({ preventScroll: true });
+    }
+    flushOutside();
+  }
+
+  async function doEnd() {
+    const a = app.endAsk;
+    if (!a || app.endBusy || app.gone) return;
+    app.endBusy = true;
+    for (const b of ui.groups.querySelectorAll('.end-ctl button')) setBusy(b, true);
+    let out;
+    try {
+      const res = await post('/api/action', { action: 'end', group: a.key, items: a.items });
+      try { out = await res.json(); } catch (e) { out = null; }
+      if (!out || typeof out !== 'object') out = { ok: false, message: `The queue app gave an unreadable answer (status ${res.status}). Nothing was ended.` };
+    } catch (e) {
+      out = { ok: false, message: 'The queue app did not answer, so nothing was ended.' };
+    }
+    app.endBusy = false;
+    app.endAsk = null;
+    let text = out.message || (out.ok ? 'Done.' : 'It could not be done.');
+    const f = out.freed && typeof out.freed === 'object' ? out.freed : null;
+    if (out.ok && f && (num(out.ended) || 0) > 0 && !/free again/.test(text)) {
+      const bits = [num(f.memMb) >= 1 ? fmtMem(f.memMb) : '', num(f.cores) >= 0.05 ? fmtCores(f.cores) : ''].filter(Boolean);
+      if (bits.length) text += ` About ${bits.join(' and ')} ${bits.length === 1 ? 'is' : 'are'} free again.`;
+    }
+    app.endMsg = { key: a.key, text, ok: out.ok === true };
+    clearTimeout(app.endTimer);
+    app.endTimer = setTimeout(clearEndMsg, END_MSG_MS);
+    app.outHover = false;
+    if (app.lastOut) drawOutside(app.lastOut); // the line shows now; the new reading follows
+    app.outFresh = true;
+    const key = a.key;
+    const li = Array.from(ui.groups.querySelectorAll('li.group')).find((x) => x.dataset.key === key);
+    (li ? li.querySelector('summary') : ui.outside.querySelector('summary')).focus({ preventScroll: true });
+    pollOutside();
+  }
+  function clearEndMsg() {
+    app.endMsg = null;
+    if (app.lastOut) drawOutside(app.lastOut);
+  }
+
+  // Show or hide one End control and its question; the question's words stay what they were when it was opened.
+  function paintEnd(ctl, li, key, pid, show, label) {
+    const asking = app.endAsk !== null && app.endAsk.key === key && app.endAsk.pid === pid;
+    const btns = ctl.querySelector('.end-btns');
+    const ask = ctl.querySelector('.ctl-ask');
+    const b = btns.querySelector('button');
+    const had = document.activeElement && ask.contains(document.activeElement);
+    swapAsk(btns, ask, asking, asking ? app.endAsk.text : '');
+    if (asking) setText(ask.querySelector('button[data-ask="yes"]'), app.endAsk.yes);
+    else setHidden(btns, !show);
+    setHidden(ctl, !asking && !show);
+    if (b.getAttribute('aria-label') !== label) b.setAttribute('aria-label', label);
+    for (const x of [b, ...ask.querySelectorAll('button')]) setBusy(x, app.endBusy);
+    if (had && !asking) (show ? b : li.querySelector('summary')).focus({ preventScroll: true });
+  }
+  function paintGroupEnd(li) {
+    const g = li._g;
+    if (!g) return;
+    const key = g.key || g.name;
+    const shown = li._shown || [];
+    const on = app.controls.enabled;
+    paintEnd(li.querySelector('.g-end'), li, key, null, on && !g.protected && shown.some(canEnd), `End ${g.name || g.key}`);
+    for (const c of li.querySelectorAll('.p-end')) {
+      const p = shown.find((x) => x.pid === c._pid);
+      paintEnd(c, li, key, c._pid, Boolean(on && canEnd(p)), `End ${p && p.name ? p.name : 'process'} (process ${c._pid})`);
+    }
+  }
+
+  // Readings wait for the outside list while a question is open, while the keyboard is on an End control and while the mouse rests on one.
+  function onEndControls() {
+    const a = document.activeElement;
+    return Boolean(a && a.closest && a.closest('#groups .end-ctl'));
+  }
+  function outsideMustWait() {
+    return Steady.readingWaits({ drag: false, pressed: app.pressed, hover: app.outHover, lastMove: app.outMove, focus: onEndControls() || app.endAsk !== null, since: app.outSince, now: Date.now() });
+  }
+  function flushOutside() {
+    if (!app.outDeferred || outsideMustWait()) return;
+    const v = app.outDeferred;
+    renderOutside(v, true);
+  }
+
+  function updateGroup(maxCores, inRest) {
     return (li, g) => {
       const sum = li.querySelector('summary');
       setText(sum.querySelector('.label'), g.name || g.key);
@@ -856,14 +1041,17 @@ if (typeof document !== 'undefined') (() => {
       const w = `${pct(num(g.cores) || 0, maxCores)}%`;
       const inner = sum.querySelector('.gbar > span');
       if (inner.style.width !== w) inner.style.width = w;
-      const procs = (Array.isArray(g.procs) ? g.procs : []).slice().sort((a, b) => (num(b.cores) || 0) - (num(a.cores) || 0));
+      const procs = sortedProcs(g);
       const shown = procs.slice(0, MAX_PROCS);
+      li._g = g;
+      li._shown = shown;
       const ul = li.querySelector('.procs');
       syncList(ul, shown, (p) => p.pid, () => {
         const pli = el('li');
         const head = el('div', 'proc-head');
         head.append(el('span', 'pname'), el('span', 'ppid muted'), el('span', 'pcores'), el('span', 'pmem'), el('span', 'pstart muted'), el('span', 'pgone tag warn'));
-        pli.append(head, el('div', 'by muted'), el('div', 'cmd'));
+        head.appendChild(el('span', 'pprot tag'));
+        pli.append(head, el('div', 'by muted'), el('div', 'cmd'), makeEnd(li, 0));
         return pli;
       }, (pli, p) => {
         setText(pli.querySelector('.pname'), p.name || 'unnamed');
@@ -881,7 +1069,17 @@ if (typeof document !== 'undefined') (() => {
         setHidden(by, !by.textContent);
         setText(pli.querySelector('.cmd'), p.cmd || '');
         setHidden(pli.querySelector('.cmd'), !p.cmd);
+        pli.querySelector('.p-end')._pid = p.pid;
+        const prot = pli.querySelector('.pprot');
+        setText(prot, p.protected ? `Protected: ${p.why || 'never ended here.'}` : '');
+        setHidden(prot, !p.protected);
       });
+      paintGroupEnd(li);
+      const msg = li.querySelector('.end-msg');
+      const showMsg = Boolean(app.endMsg && app.endMsg.key === (g.key || g.name) && !inRest);
+      setText(msg, showMsg ? app.endMsg.text : '');
+      msg.dataset.ok = showMsg && app.endMsg.ok ? '1' : '0';
+      setHidden(msg, !showMsg);
       let more = ul.parentNode.querySelector('.more');
       if (procs.length > shown.length) {
         if (!more) { more = el('p', 'more'); ul.after(more); }
@@ -912,10 +1110,22 @@ if (typeof document !== 'undefined') (() => {
     const text = `${plural(small.length, 'more program', 'more programs')}, ${cores < 0.05 ? 'idle' : fmtCores(cores)}${cores < 0.05 ? ',' : ' and'} ${fmtMem(mem)} together`;
     setText(li.querySelector('summary .name'), text);
     const maxSmall = Math.max(0.01, ...small.map((g) => num(g.cores) || 0));
-    syncList(li.querySelector('ul.groups'), small, (g) => g.key || g.name, makeGroup, updateGroup(maxSmall));
+    syncList(li.querySelector('ul.groups'), small, (g) => g.key || g.name, makeGroup, updateGroup(maxSmall, true));
   }
 
-  function renderOutside(view) {
+  // A new reading waits while an End question is open or the mouse or keyboard is on an End control (see outsideMustWait).
+  function renderOutside(view, force) {
+    if (!force && app.haveOutside && outsideMustWait()) {
+      if (app.outSince === null) app.outSince = Date.now();
+      app.outDeferred = view;
+      return;
+    }
+    app.outSince = null;
+    app.outDeferred = null;
+    drawOutside(view);
+  }
+
+  function drawOutside(view) {
     app.haveOutside = app.haveOutside || view.ok !== false;
     if (view.ok === false) {
       setText(ui.outsideError, `${view.error || 'The outside load could not be read.'}${app.haveOutside ? ' Showing the last good reading.' : ''}`);
@@ -924,6 +1134,7 @@ if (typeof document !== 'undefined') (() => {
       return;
     }
     setHidden(ui.outsideError, true);
+    app.lastOut = view;
     const c = view.cores || {};
     const total = num(c.total);
     const busy = num(c.busy);
@@ -944,8 +1155,19 @@ if (typeof document !== 'undefined') (() => {
     const small = groups.filter((g) => !big.includes(g));
     const maxCores = Math.max(0.01, ...groups.map((g) => num(g.cores) || 0));
     const items = small.length ? big.concat([{ key: REST_KEY, rest: small }]) : big;
-    const upGroup = updateGroup(maxCores);
-    syncList(ui.groups, items, (g) => g.key || g.name, (g) => (g.rest ? makeRest() : makeGroup()), (li, g) => (g.rest ? updateRest(li, g.rest) : upGroup(li, g)));
+    // A question about a group or process that is gone, or controls that went off, is no question any more.
+    if (app.endAsk) {
+      const ag = groups.find((g) => (g.key || g.name) === app.endAsk.key);
+      if (!ag || !app.controls.enabled || (app.endAsk.pid !== null && !sortedProcs(ag).slice(0, MAX_PROCS).some((p) => p.pid === app.endAsk.pid && canEnd(p)))) app.endAsk = null;
+    }
+    const upGroup = updateGroup(maxCores, false);
+    syncList(ui.groups, items, (g) => g.key || g.name, (g) => (g.rest ? makeRest() : makeGroup()), (li, g) => (g.rest ? updateRest(li, g.rest) : upGroup(li, g)), ui.outside.querySelector('summary'));
+    // The result line: in the group's row while the row is there, else at the head of the list.
+    const inBig = Boolean(app.endMsg && big.some((g) => (g.key || g.name) === app.endMsg.key));
+    const head = Boolean(app.endMsg) && !inBig;
+    setText(ui.endResult, head ? app.endMsg.text : '');
+    ui.endResult.dataset.ok = head && app.endMsg.ok ? '1' : '0';
+    setHidden(ui.endResult, !head);
     setText(ui.outsideCount, String(groups.length));
   }
 
@@ -974,6 +1196,17 @@ if (typeof document !== 'undefined') (() => {
       if (app.hover) { app.hover = false; flushDeferred(); }
     });
     ui.waiting.addEventListener('focusout', () => setTimeout(flushDeferred, 0));
+    // The same for the outside list: the mouse on an End button holds it until the mouse has rested there.
+    ui.groups.addEventListener('mouseover', (e) => { if (e.target.closest && e.target.closest('.end-ctl')) { app.outHover = true; app.outMove = Date.now(); } });
+    ui.groups.addEventListener('mousemove', (e) => { if (app.outHover && e.target.closest && e.target.closest('.end-ctl')) app.outMove = Date.now(); });
+    ui.groups.addEventListener('mouseout', (e) => {
+      const to = e.relatedTarget;
+      if (to && to.closest && to.closest('.end-ctl')) return;
+      if (app.outHover) { app.outHover = false; flushOutside(); }
+    });
+    ui.groups.addEventListener('focusout', () => setTimeout(flushOutside, 0));
+    if (ui.waitingHead.setAttribute) ui.waitingHead.setAttribute('tabindex', '-1'); // a heading can take the focus when its list has no row left
+    if (ui.runningHead.setAttribute) ui.runningHead.setAttribute('tabindex', '-1');
     ui.waiting.addEventListener('dragover', dragOver);
     ui.waiting.addEventListener('drop', (e) => { if (app.drag) e.preventDefault(); });
     ui.stopBtn.addEventListener('click', () => globalAction('stop', { minutes: Number(ui.stopFor.value) || 60 }));

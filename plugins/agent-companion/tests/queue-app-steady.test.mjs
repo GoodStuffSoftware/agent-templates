@@ -86,7 +86,7 @@ test('the longest wait can be given', () => {
 // ---- the whole page, drawn against a small stand-in for the browser's document ----
 
 function makeDom() {
-  const rx = (sel) => sel.trim().split(/\s+/).map((part) => {
+  const rx = (sel) => sel.trim().split(/\s*>\s*|\s+/).map((part) => {
     const m = /^([a-z0-9]*)((?:\.[\w-]+)*)((?:\[[\w-]+="[^"]*"\])*)$/i.exec(part.replace(/^#/, ''));
     return { id: part.startsWith('#') ? part.slice(1) : null, tag: part.startsWith('#') ? '' : m[1], cls: (m[2] || '').split('.').filter(Boolean), attrs: [...(m[3] || '').matchAll(/\[([\w-]+)="([^"]*)"\]/g)] };
   });
@@ -178,11 +178,11 @@ test('the page draws a reading with running, waiting and paused jobs, and the sa
 
 // ---- cancel and stop new jobs, against the same stand-in document ----
 
-function boot(first, answers = {}) {
+function boot(first, answers = {}, outside = null) {
   const doc = makeDom();
   const timers = [];
   const posts = [];
-  const state = { view: first };
+  const state = { view: first, outside };
   const fetch = async (path, opts) => {
     if (path === '/api/here') return new Promise(() => {});
     if (path === '/api/action') {
@@ -191,7 +191,8 @@ function boot(first, answers = {}) {
       const out = typeof answers[body.action] === 'function' ? answers[body.action](body) : (answers[body.action] || { ok: true, message: 'Done.' });
       return { status: out.ok ? 200 : 409, ok: Boolean(out.ok), json: async () => out, text: async () => '' };
     }
-    const body = path === '/api/queue' ? state.view : { ok: false, error: 'not tested' };
+    if (path === '/api/outside') state.outsideFetches = (state.outsideFetches || 0) + 1;
+    const body = path === '/api/queue' ? state.view : path === '/api/outside' && state.outside ? state.outside : { ok: false, error: 'not tested' };
     return { status: 200, ok: true, json: async () => body, text: async () => '' };
   };
   const sb = { module: { exports: {} }, document: doc, window: {}, location: { hash: '', pathname: '/', search: '' }, history: { replaceState() {} }, sessionStorage: { getItem: () => '', setItem() {} },
@@ -199,8 +200,9 @@ function boot(first, answers = {}) {
   runInNewContext(readFileSync(file, 'utf8'), sb, { filename: 'app.js' });
   const settle = () => new Promise((r) => setImmediate(r));
   const poll = async () => { timers.filter((f) => f.name === 'pollQueue').at(-1)(); await settle(); await settle(); };
+  const pollOut = async () => { timers.filter((f) => f.name === 'pollOutside').at(-1)(); await settle(); await settle(); };
   const click = async (n) => { for (const f of n.listeners.click || []) f(); await settle(); await settle(); };
-  return { doc, state, posts, settle, poll, click, wait: doc.getElementById('waiting') };
+  return { doc, state, posts, settle, poll, pollOut, timers, click, wait: doc.getElementById('waiting') };
 }
 
 const cancelReading = (at, extra = {}) => {
@@ -352,4 +354,138 @@ test('view only shows the stop but has no buttons for it or for cancel', async (
   assert.equal(t.doc.getElementById('strip-btn').hidden, true);
   assert.equal(t.doc.getElementById('stop-ctl').hidden, true);
   assert.equal(t.wait.children[0].querySelectorAll('.ctl-btns button').length, 0);
+});
+
+
+// ---- the small faults, and End for programs outside the queue ----
+
+test('focus goes to the next row heading when a cancelled job leaves, else the one before, else the Waiting heading', async () => {
+  const r = cancelReading(2000);
+  const open = (t, row) => t.click(row.querySelector('.ctl-btns button[data-act="cancel"]'));
+  const t = boot(r, { cancel: (b) => ({ ok: true, message: 'Cancelling.', view: { ...r, waiting: r.waiting.filter((j) => j.id !== b.id) } }) });
+  await t.settle();
+  await open(t, t.wait.children[0]);
+  await t.click(t.wait.children[0].querySelector('button[data-ask="yes"]'));
+  assert.equal(t.wait.children.length, 1);
+  assert.equal(t.doc.activeElement, t.wait.children[0].querySelector('summary'), 'the next row heading');
+  // the last row: the one before is gone too, so the Waiting heading takes it
+  const t2 = boot(r, { cancel: (b) => ({ ok: true, message: 'x', view: { ...r, waiting: r.waiting.filter((j) => j.id !== b.id && j.id !== 'w2') } }) });
+  await t2.settle();
+  await open(t2, t2.wait.children[0]);
+  await t2.click(t2.wait.children[0].querySelector('button[data-ask="yes"]'));
+  assert.equal(t2.wait.children.length, 0);
+  assert.equal(t2.doc.activeElement, t2.doc.getElementById('waiting-h'));
+});
+
+test('the stylesheet holds the spacing, outline and strip height the faults asked for', () => {
+  const css = readFileSync(join(dirname(file), 'app.css'), 'utf8');
+  assert.match(css, /\.ctl-ask \{ margin: 8px 0 10px; \}/);
+  assert.match(css, /\.ctl-ask \.ask-text \{ margin: 0 0 6px;/);
+  assert.match(css, /\.stop-ctl \.btn \{ border: 1px solid var\(--line\)/);
+  assert.match(css, /\.strip \.strip-btn \{[^}]*margin: -1px 0 -1px 4px/);
+});
+
+const proc = (pid, extra = {}) => ({ pid, name: `p${pid}.exe`, cmd: 'x', cmdKnown: true, cores: 0.2, memMb: 100, startedAt: 1000 + pid, starterGone: false, startedBy: null, protected: false, why: null, ...extra });
+const group = (key, procs, extra = {}) => ({ key, name: key.replace('app:', ''), kind: 'app', cores: 1, memMb: 500, count: procs.length, protected: false, protectedCount: procs.filter((p) => p.protected).length, why: null, hidden: 0, procs, ...extra });
+const outsideView = (groups, at = 5000) => ({ ok: true, at, spanMs: 5000, cores: { total: 8, busy: 3, short: 0, queue: 0 }, groups });
+const endBtn = (li, sel) => li.querySelector(`${sel} .end-btns button`);
+
+test('End on a group with one protected process names it and sends only the others', async () => {
+  const g = group('app:waiter', [proc(1), proc(2), proc(3, { protected: true, why: 'Windows needs it.' })]);
+  const t = boot(reading(2000), { end: { ok: true, ended: 2, gone: 0, leftAlone: [], failed: [], freed: { cores: 0.4, memMb: 200 }, message: 'Ended 2 processes.' } }, outsideView([g]));
+  await t.settle();
+  const li = t.doc.getElementById('groups').children[0];
+  await t.click(endBtn(li, '.g-end'));
+  const ask = li.querySelector('.g-end .ask-text').textContent;
+  assert.match(ask, /^End 2 of 3 processes of waiter\?/);
+  assert.match(ask, /One is protected and stays: p3\.exe \(Windows needs it\.\)\./);
+  assert.equal(t.doc.activeElement.textContent, 'Keep it', 'focus on the safe answer');
+  assert.deepEqual(t.posts, []);
+  await t.click(li.querySelector('.g-end button[data-ask="yes"]'));
+  assert.deepEqual(t.posts, [{ action: 'end', group: 'app:waiter', items: [{ pid: 1, start: 1001 }, { pid: 2, start: 1002 }] }]);
+  assert.equal(li.querySelector('.end-msg').textContent, 'Ended 2 processes. About 200 MB and 0.4 cores are free again.');
+  assert.equal(t.state.outsideFetches, 2, 'a new outside reading was asked for at once');
+});
+
+test('a cut list says how many of how many; End on one process sends that one', async () => {
+  const procs = Array.from({ length: 45 }, (_, i) => proc(i + 1, { cores: 1 - i / 100 }));
+  const t = boot(reading(2000), {}, outsideView([group('app:big', procs)]));
+  await t.settle();
+  const li = t.doc.getElementById('groups').children[0];
+  await t.click(endBtn(li, '.g-end'));
+  assert.match(li.querySelector('.g-end .ask-text').textContent, /^End 40 of 45 processes of big\?.*shows only 40 of 45; the other 5 are not touched\./);
+  await t.click(btnOf(li.querySelector('.g-end'), 'Keep it'));
+  const one = li.querySelectorAll('.p-end').find((c) => c._pid === 2);
+  await t.click(one.querySelector('.end-btns button'));
+  assert.match(one.querySelector('.ask-text').textContent, /^End p2\.exe \(process 2\)\? It uses 100 MB of memory and 1 core now\. It stops at once/);
+  await t.click(one.querySelector('button[data-ask="yes"]'));
+  assert.deepEqual(t.posts, [{ action: 'end', group: 'app:big', items: [{ pid: 2, start: 1002 }] }]);
+});
+
+test('the End question survives a new reading, Escape and "Keep it" close it, and the outside list holds still meanwhile', async () => {
+  const t = boot(reading(2000), {}, outsideView([group('app:a', [proc(1)]), group('app:b', [proc(2)])]));
+  await t.settle();
+  const list = t.doc.getElementById('groups');
+  const li = list.children[0];
+  await t.click(endBtn(li, '.g-end'));
+  t.state.outside = outsideView([group('app:b', [proc(2)]), group('app:a', [proc(1)])], 9000);
+  await t.pollOut();
+  assert.equal(list.children[0], li, 'the list was not redrawn under the question');
+  assert.equal(li.querySelector('.g-end .ctl-ask').hidden, false);
+  li.querySelector('.g-end .ctl-ask').listeners.keydown[0]({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  assert.equal(li.querySelector('.g-end .ctl-ask').hidden, true);
+  assert.equal(t.doc.activeElement, endBtn(li, '.g-end'));
+  assert.equal(list.children[0], li, 'the keyboard is still on the End button, so the list still holds');
+  t.doc.getElementById('groups').querySelector('summary').focus();
+  for (const f of list.listeners.focusout) f();
+  for (const f of t.timers.filter((x) => x.name === 'flushOutside')) f();
+  await t.settle();
+  assert.equal(list.children[0].dataset.key, 'app:b', 'the held reading is drawn once the keyboard has left');
+  assert.deepEqual(t.posts, []);
+});
+
+test('the mouse resting on an End button holds the outside list still', async () => {
+  const t = boot(reading(2000), {}, outsideView([group('app:a', [proc(1)]), group('app:b', [proc(2)])]));
+  await t.settle();
+  const list = t.doc.getElementById('groups');
+  const first = list.children[0];
+  const btn = endBtn(first, '.g-end');
+  for (const f of list.listeners.mouseover) f({ target: btn });
+  t.state.outside = outsideView([group('app:b', [proc(2)]), group('app:a', [proc(1)])], 9000);
+  await t.pollOut();
+  assert.equal(list.children[0], first, 'held while the mouse rests on the button');
+  for (const f of list.listeners.mouseout) f({ target: btn, relatedTarget: null });
+  assert.equal(list.children[0].dataset.key, 'app:b', 'drawn when the mouse leaves');
+});
+
+test('the result line shows in the row, and at the list head when the group is gone', async () => {
+  const t = boot(reading(2000), { end: { ok: true, ended: 1, gone: 0, leftAlone: [], failed: [], freed: { cores: 0, memMb: 0 }, message: 'Ended 1 process.' } }, outsideView([group('app:a', [proc(1)])]));
+  await t.settle();
+  const li = t.doc.getElementById('groups').children[0];
+  await t.click(endBtn(li, '.g-end'));
+  t.state.outside = outsideView([], 9000); // the program is gone in the next reading
+  await t.click(li.querySelector('.g-end button[data-ask="yes"]'));
+  await t.settle();
+  const head = t.doc.getElementById('end-result');
+  assert.equal(head.hidden, false);
+  assert.equal(head.textContent, 'Ended 1 process.');
+  assert.equal(t.doc.getElementById('groups').children.length, 0);
+});
+
+test('view only has no End button and no question', async () => {
+  const r = { ...reading(2000), controls: { enabled: false, why: 'View only.' } };
+  const t = boot(r, {}, outsideView([group('app:a', [proc(1)])]));
+  await t.settle();
+  const li = t.doc.getElementById('groups').children[0];
+  assert.equal(li.querySelector('.g-end').hidden, true);
+  assert.ok(li.querySelectorAll('.p-end').every((c) => c.hidden));
+});
+
+test('a protected process has no End button and says why', async () => {
+  const t = boot(reading(2000), {}, outsideView([group('app:a', [proc(1), proc(2, { protected: true, why: 'Security software.' })])]));
+  await t.settle();
+  const li = t.doc.getElementById('groups').children[0];
+  const c2 = li.querySelectorAll('.p-end').find((c) => c._pid === 2);
+  assert.equal(c2.hidden, true);
+  assert.equal(li.querySelectorAll('.pprot').find((x) => x.textContent).textContent, 'Protected: Security software.');
 });

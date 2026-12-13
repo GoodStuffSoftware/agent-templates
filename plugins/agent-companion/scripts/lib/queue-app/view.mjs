@@ -169,6 +169,13 @@ function reasonsFor(q, status, byName, at) {
   }
   for (const r of blocked) {
     if (r === 'hold' || r === 'queue') continue;
+    if (r === 'stop' || r === 'operator-stop') {
+      const until = num(obj(status.stop).until);
+      const said = /until (\d{1,2}:\d{2}\s?[AP]M)/i.exec(text);
+      const when = until !== null ? new Date(until).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }) : said ? said[1] : null;
+      out.push(when ? `New jobs are stopped until ${when}.` : 'New jobs are stopped.');
+      continue;
+    }
     if (reserved && reserved[1] === r) continue;
     if (behindRes !== null && r === behindRes) continue;
     if (r === 'cpu') {
