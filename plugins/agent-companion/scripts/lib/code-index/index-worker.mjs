@@ -320,6 +320,7 @@ async function runRefill(job, opts) {
     let remaining = refillCounts(db, languages).pending;
     let activeFrom = t0; // when the current batch started working (the last pause ended)
     let lockBusy = false;
+    let orphans = 0; // rows met in this slice that no live view holds (file changed, moved, deleted, drive away): no slice can fill them until the file is back
     while (remaining > 0 && Date.now() - t0 < budget) {
       // A slice whose driver was stopped (by pid) stops too: a new driver starts the next one, and two fills never run side by side.
       if (job.driverPid && !pidAlive(job.driverPid)) { log('refill: its driver is gone, stopping'); break; }
@@ -331,6 +332,7 @@ async function runRefill(job, opts) {
         log(`refill: the parser for ${lang} does not load (${why}); its files wait, work on it stops for this slice`);
       }
       if (!prep.picked) break;
+      for (const j of prep.jobs) if (j.kind === 'none') orphans++;
       if (refillNeedsWrite(prep.jobs)) {
         const deadline = Date.now() + wait;
         let held = takeLock({ kind: 'refill' }, lp);
@@ -353,8 +355,10 @@ async function runRefill(job, opts) {
     try { writeParseFailures(opts.grammars?.dir, { set: blocked, clear: [...filled].filter((l) => !blocked[l]) }); } catch { /* best effort */ }
     // What still waits after this slice, blocked languages included: the driver keeps its note while there is any. `progress` is what the driver
     // chains on: files filled or marked tried (a file that only counts one more time-limit slice, or only waits, is no progress).
-    const waiting = refillCounts(db, st.languages).pending;
-    return { ran: true, results: [{ files: tot.files, failed: tot.failed, symbols: tot.symbols, batches: tot.batches, lockMs: tot.lockMs, lockMaxMs: tot.lockMaxMs, ms: Date.now() - t0, retry: tot.retry, blocked: Object.keys(blocked), lockBusy }], remaining: waiting, progress: tot.files + tot.failed };
+    // `remaining` is what a restart can still improve: rows no live view holds are left out (they are `orphans`), so they never keep the note.
+    const pendingNow = refillCounts(db, st.languages).pending;
+    const waiting = Math.max(0, pendingNow - orphans);
+    return { ran: true, results: [{ files: tot.files, failed: tot.failed, symbols: tot.symbols, batches: tot.batches, lockMs: tot.lockMs, lockMaxMs: tot.lockMaxMs, ms: Date.now() - t0, retry: tot.retry, blocked: Object.keys(blocked), lockBusy }], remaining: waiting, orphans: Math.min(orphans, pendingNow), progress: tot.files + tot.failed };
   } catch (e) {
     log(`job refill failed: ${String(e?.message || e).slice(0, 200)}`);
     return { ran: false, reason: `failed:${String(e?.message || e).slice(0, 120)}` };
@@ -478,7 +482,7 @@ export async function drive(job, opts = {}) {
     }
     // The note is for the NEXT start: keep it while files still wait, whatever stopped this driver (a limit, no progress, a busy lock, a language that
     // does not load, a slice that left no result or ran too long). Clear it only when nothing is left. A slice that did not run (the job failed) says nothing.
-    if (out.refills && !(r && !r.ran)) fillState(!r || r.remaining > 0);
+    if (out.refills && !(r && !r.ran)) fillState(!r || r.remaining > 0, r && r.ran ? r.orphans : 0);
     return out;
   } finally {
     releasePending(refillMarker);
@@ -487,9 +491,14 @@ export async function drive(job, opts = {}) {
 }
 
 /** The note the session-start hook reads (hooks/lib/code-index-hook.mjs fillUnfinished): a fill stopped with files still waiting. Removed when nothing is left (here, and by kickRefill). */
-function fillState(unfinished) {
+// `orphans` (rows no live view holds, from the last complete pass) are kept in the note even when nothing is unfinished: the status line (symbols-state.mjs)
+// leaves them out of "filling", so it does not report work that no slice can do.
+function fillState(unfinished, orphans = 0) {
   const f = join(codeIndexDir(), 'fill-state.json');
-  try { if (unfinished) writeFileSync(f, JSON.stringify({ unfinished: true, at: Date.now() })); else unlinkSync(f); } catch { /* none to clear, or fail open */ }
+  try {
+    if (unfinished || orphans > 0) writeFileSync(f, JSON.stringify({ unfinished: !!unfinished, orphans: Number(orphans) || 0, at: Date.now() }));
+    else unlinkSync(f);
+  } catch { /* none to clear, or fail open */ }
 }
 
 /** Remove job and result files no worker can still use: not named by a live marker or a live driver (files that name neither: older than ten minutes). */

@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { gzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, utimesSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, utimesSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +19,8 @@ import {
 } from '../scripts/lib/code-index/index-worker.mjs';
 import { reindexView, refillCounts } from '../scripts/lib/code-index/indexer.mjs';
 import { search } from '../scripts/lib/code-index/search.mjs';
+import { symbolsState } from '../scripts/lib/code-index/symbols-state.mjs';
+import { fillUnfinished } from '../hooks/lib/code-index-hook.mjs';
 
 const skip = sqliteAvailable() ? false : 'node:sqlite with FTS5 not available';
 const HERE = fileURLToPath(new URL('.', import.meta.url));
@@ -386,5 +388,58 @@ test('slice limit: the driver gives up on a refill slice that runs far past its 
     // a slice that ends in time still returns its result
     const finishing = () => { const c = new EventEmitter(); c.unref = () => {}; setTimeout(() => c.emit('exit', 0), 5); return c; };
     assert.equal(await runSlice({ kind: 'refill' }, { spawn: finishing, giveUpMs: 5000 }), null, 'no result file: null');
+  });
+});
+
+// ---- 8. rows no live view holds do not keep the fill note (0.36.19) ----
+
+const okParser = { name: 'fake', parse: async () => ({ parse: 'ok', lang: 'go', symbols: [], refs: [] }) };
+const sliceOpts = (w, c) => ({ dbPath: w.db, lockPath: w.lock, parser: okParser, gapMs: 0, grammars: { dir: w.dir, cfg: c } });
+const readNote = (note) => { try { return JSON.parse(readFileSync(note, 'utf8')); } catch { return null; } };
+
+for (const how of ['deleted', 'changed']) {
+  test(`fill note: a row whose file was ${how} since it was indexed is no work for a restart; it is filled when the exact file is back`, { skip }, async () => {
+    const w = await world(); const c = readyCfg();
+    await withState(async (note) => {
+      try {
+        assert.equal((await installFake(w, c)).reason, 'fetched');
+        const file = join(w.repo, 'main.go');
+        const before = readFileSync(file, 'utf8');
+        const mtimeS = (Math.floor(statSync(file).mtimeMs) + 0.5) / 1000;
+        if (how === 'deleted') rmSync(file); else { writeFileSync(file, before + '// edited\n'); utimesSync(file, new Date(), new Date(Date.now() + 5000)); }
+        const run = (j) => runJob(j, sliceOpts(w, c));
+        const d = await drive({ kind: 'refill' }, { runSlice: (j) => run({ ...j }) });
+        assert.equal(d.refills, 1);
+        const n = readNote(note);
+        assert.equal(n && n.unfinished, false, 'nothing a restart can do: not unfinished');
+        assert.equal(fillUnfinished(), false, 'the session-start check starts no process');
+        let db = openCodeDb({ path: w.db });
+        try {
+          assert.equal(refillCounts(db, ['go']).pending, 1, 'the row still waits; it is not stamped tried');
+          assert.equal(db.prepare("SELECT COUNT(*) AS n FROM content WHERE parser LIKE 'tried:%'").get().n, 0);
+          assert.notEqual(symbolsState(db, { dir: w.dir, cfg: c }).state, 'filling', 'the status line does not report it as work in progress');
+        } finally { closeDb(db); }
+        // the exact file is back: the next slice fills it, and the note goes
+        writeFileSync(file, before); utimesSync(file, mtimeS, mtimeS);
+        const r = await run({ kind: 'refill' });
+        assert.equal(r.results[0].files, 1);
+        await drive({ kind: 'refill' }, { runSlice: (j) => run({ ...j }) });
+        assert.equal(existsSync(note), false);
+      } finally { w.cleanup(); }
+    });
+  });
+}
+
+test('fill note: a killed driver, a busy lock or a slice that left no result still gets its restart even when other rows are held by no view', { skip }, async () => {
+  await withState(async (note) => {
+    const run = (r) => drive({ kind: 'refill' }, { runSlice: async () => r });
+    await run(null);
+    assert.equal(readNote(note).unfinished, true, 'no result (killed): restart');
+    assert.equal(fillUnfinished(), true);
+    await run({ ran: true, remaining: 2, orphans: 3, progress: 0 });
+    assert.equal(readNote(note).unfinished, true, 'rows a slice can fill remain next to the orphans');
+    await run({ ran: true, remaining: 0, orphans: 3, progress: 1 });
+    assert.equal(readNote(note).unfinished, false);
+    assert.equal(fillUnfinished(), false);
   });
 });
