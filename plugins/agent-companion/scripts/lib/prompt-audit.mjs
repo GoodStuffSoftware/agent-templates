@@ -2,7 +2,8 @@
 //
 // The prompt texts (standing rules, the orchestration skill, CLAUDE.md files, plugin skills) drift out of date in two ways: the
 // plugin changes around them, and a new model reads them differently. This file says which SET of texts is due and why. It
-// only reports; the audit itself is `/doctor prompt-audit <path>`, and this file never runs it.
+// only reports; the audit itself is Claude Code's own `/doctor prompt-audit <path>` (a command of Claude Code, not of this plugin; it needs
+// Claude Code 2.1.283 or later), and this file never runs it.
 //
 // The sets and their cadence are plain data (DEFAULT_SETS below). An operator overrides or adds sets in
 // <state root>/config/prompt-audit-sets.json: { "sets": [ { "id", "label", "paths": [...], "due": {...}, "enabled": false? } ] }.
@@ -31,6 +32,7 @@ export const RECORD_FILE = 'prompt-audits.json';
 export const SETS_FILE = 'prompt-audit-sets.json';
 export const NEVER_REPEAT_DAYS = 7;
 export const AUDIT_COMMAND = '/doctor prompt-audit <path>';
+export const AUDIT_COMMAND_NOTE = "Claude Code's own command, not part of this plugin; needs Claude Code 2.1.283 or later";
 
 export const DEFAULT_SETS = [
   {
@@ -158,5 +160,5 @@ export function promptAuditFindings({
 export function findingDetail(f) {
   const why = f.never ? 'never audited' : `${f.reasons.join('; ')} (last audit ${f.lastAt})`;
   const n = f.paths.length;
-  return `${f.label}: ${why}. Audit the ${n} file${n === 1 ? '' : 's'} of set ${f.id} with \`${AUDIT_COMMAND}\`, then record it with \`scout-ack.mjs prompt-audited ${f.id}\``;
+  return `${f.label}: ${why}. Audit the ${n} file${n === 1 ? '' : 's'} of set ${f.id} with \`${AUDIT_COMMAND}\` (${AUDIT_COMMAND_NOTE}), then record it with \`scout-ack.mjs prompt-audited ${f.id}\``;
 }

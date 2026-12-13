@@ -157,7 +157,7 @@ test('the scout: never audited once a week at most, then quiet after the audit i
     assert.equal(first[0].dispatch, 'manual-check');
     assert.match(first[0].detail, /my test texts: never audited/);
     assert.match(first[0].detail, /\/doctor prompt-audit <path>/);
-    assert.match(first[0].detail, /set mine with `\/doctor prompt-audit <path>`, then record it with `scout-ack\.mjs prompt-audited mine`/);
+    assert.match(first[0].detail, /set mine with `\/doctor prompt-audit <path>` \(Claude Code's own command, not part of this plugin; needs Claude Code 2\.1\.283 or later\), then record it with `scout-ack\.mjs prompt-audited mine`/);
     assert.match(first[0].detail, /the 1 file of set/);
     assert.doesNotMatch(first[0].detail, /nobody wrote/, 'a set with no files here is skipped');
     assert.equal(run('2026-12-03T00:00:00Z').length, 0, 'not again within a week');

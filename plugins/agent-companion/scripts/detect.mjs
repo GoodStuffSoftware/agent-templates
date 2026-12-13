@@ -760,7 +760,7 @@ try {
 // The texts that steer every session (standing rules, the orchestration skill, CLAUDE.md files, plugin skills) get audited on a
 // cadence kept as plain data in scripts/lib/prompt-audit.mjs: after each plugin release or 30 days for the rules and the
 // orchestration skill, when a new model family ships for CLAUDE.md files and plugin skills. Reports which set is due and why,
-// names `/doctor prompt-audit <path>`, and runs nothing. A set whose files are not on this machine is skipped. A set with no
+// names Claude Code's own `/doctor prompt-audit <path>`, and runs nothing. A set with no file of the user's own is skipped. A set with no
 // record of an audit is "never audited", said at most once a week (baseline.promptAuditNeverSaid keeps that clock). The
 // operator records an audit with `scout-ack.mjs prompt-audited <set>`.
 {
