@@ -12,7 +12,7 @@ const payload = (tool, input, extra = {}) => ({
   tool_input: input, permission_mode: 'bypassPermissions', cwd: process.env.AGENT_COMPANION_HOME_OVERRIDE, ...extra,
 });
 
-test('worker text: every kind says foreground and 600 s, never background plus a read, and keeps the designed-deny head', () => {
+test('worker text: every kind says to set the call timeout (2 minutes default, 600000 at most), sends longer waits to one background run with its notice, and keeps the designed-deny head', () => {
   for (const kind of LOOP_KINDS) {
     for (const tool of ['Bash', 'PowerShell', 'Monitor']) {
       const why = loopDenyReason(kind, 'C:/plug', { tool, worker: true });
@@ -20,14 +20,15 @@ test('worker text: every kind says foreground and 600 s, never background plus a
       assert.match(why, /never in a loop/, kind);
       if (kind === 'agent') continue; // a subagent's result is waited on as a notification, as before
       assert.match(why, /foreground/, `${kind}/${tool}`);
-      assert.match(why, /600/, `${kind}/${tool}`);
-      assert.match(why, /If the job can take longer than 600 s/, `${kind}/${tool}`);
-      assert.doesNotMatch(why, /run_in_background|Read the output once|notifies when it exits/, `${kind}/${tool}: no background advice`);
+      assert.match(why, /2 minutes unless the call sets its `timeout` parameter/, `${kind}/${tool}`);
+      assert.match(why, /at most 600000 \(10 minutes\)/, `${kind}/${tool}`);
+      assert.match(why, /longer than 10 minutes, run it as ONE command with run_in_background and a bound and act on its completion notice/, `${kind}/${tool}`);
       // It does not both say to read an output file and that a worker never does.
-      assert.doesNotMatch(why, /Read the output once/);
+      assert.doesNotMatch(why, /Read the output once|notifies when it exits/, `${kind}/${tool}`);
+      assert.match(why, /never read a task output file/, `${kind}/${tool}`);
     }
   }
-  assert.match(loopDenyReason('ci', 'C:\\Users\\x\\plug\\', { worker: true }), /node "C:\/Users\/x\/plug\/scripts\/pr-wait\.mjs" <pr\|branch\|sha> --timeout 9m in the foreground/);
+  assert.match(loopDenyReason('ci', 'C:\\Users\\x\\plug\\', { worker: true }), /node "C:\/Users\/x\/plug\/scripts\/pr-wait\.mjs" <pr\|branch\|sha> --timeout 9m in the foreground with the call's `timeout` parameter set to 600000/);
   assert.match(loopDenyReason('output', '', { worker: true }), /timeout <s> <cmd>/);
 });
 
@@ -57,8 +58,8 @@ test('hooks: Bash, PowerShell and Monitor give a subagent the worker text and th
       assert.equal(decisionOf(worker.json), 'deny', `${tool} worker`);
       const w = worker.json.hookSpecificOutput.permissionDecisionReason;
       assert.match(w, /in the foreground/, tool);
-      assert.match(w, /600 s/, tool);
-      assert.doesNotMatch(w, /run_in_background|Read the output once/, tool);
+      assert.match(w, /600000/, tool);
+      assert.doesNotMatch(w, /Read the output once/, tool);
       const lead = runHook(hook, payload(tool, input));
       assert.equal(decisionOf(lead.json), 'deny', `${tool} lead`);
       const l = lead.json.hookSpecificOutput.permissionDecisionReason;

@@ -634,7 +634,8 @@ export function formatSearch(result, opts = {}) {
   let hits = result.hits;
   if (result.ambiguous && result.offset === 0) {
     const a = result.ambiguous;
-    lines.push(`ambiguous: ${a.count} definitions of ${a.name}`);
+    const cut = a.count > a.candidates.length;
+    lines.push(`ambiguous: ${a.count} definitions of ${a.name}${cut ? ` (${a.candidates.length} shown)` : ''}`);
     for (const c of a.candidates) {
       lines.push(`  ${result.multiRepo ? c.repo + ':' : ''}${c.path}:${c.line} ${c.kind}${c.sig ? ' sig: ' + c.sig : ''}`);
     }
@@ -657,7 +658,11 @@ export function formatSearch(result, opts = {}) {
     shown++;
   }
   const ambiguousOnly = result.ambiguous && result.offset === 0;
-  const t = ambiguousOnly ? { more: result.has_more, cursor: result.cursor, line: result.has_more ? `has_more: yes cursor=${result.cursor}` : 'has_more: no' } : tailFor(shown);
+  // The candidate list is cut at MAX_AMBIGUOUS: the rest of the page (and the hits after it) are one cursor away, at the first candidate not listed.
+  const ambShown = ambiguousOnly ? result.ambiguous.candidates.length : 0;
+  const ambMore = ambiguousOnly && (result.has_more || result.ambiguous.count > ambShown || (result.total ?? 0) > ambShown);
+  const ambCursor = ambMore ? makeCursor(result.queryHash, result.offset + ambShown, result.snapshot) : null;
+  const t = ambiguousOnly ? { more: ambMore, cursor: ambCursor, line: ambMore ? `has_more: yes cursor=${ambCursor}` : 'has_more: no' } : tailFor(shown);
   const text = [...head, ...lines, ...body, t.line].join('\n');
   return { text, shown: ambiguousOnly ? 0 : shown, has_more: t.more, cursor: t.cursor };
 }
