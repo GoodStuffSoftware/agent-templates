@@ -1399,6 +1399,10 @@ test('push-light: stays push-gate when the gate cannot tell', async () => {
   assert.deepEqual(await gate(nested, declared), ['push-gate']);
   const post = lightFs('#!/bin/sh\nnpm run lint\n', { '/work/app/package.json': JSON.stringify({ scripts: { lint: 'eslint .', postlint: 'npx playwright test' } }) });
   assert.deepEqual(await gate(post, declared), ['push-gate']);
+  // a push next to another heavy command in bash -c keeps push-gate
+  const both = await gateDecision("bash -c 'git push && npx playwright test'", { cwd: CWD, mode: 'deny', env: {}, rulesInline: { ...lightRules(declared), classes: [...lightRules(declared).classes, { id: 'e2e-spec', box: 5 }] }, ...lightFs() });
+  assert.ok(both.classes.includes('push-gate'), both.classes.join(','));
+  assert.ok(!both.classes.includes('push-light'), both.classes.join(','));
   // -c core.hooksPath names a different hook from the declared one
   const other = lightFs(LIGHT_HOOK, { '/work/app/other/pre-push': LIGHT_HOOK });
   const hp = await gateDecision('git -c core.hooksPath=other push', { cwd: CWD, mode: 'deny', env: {}, rulesInline: lightRules(declared), ...other });
