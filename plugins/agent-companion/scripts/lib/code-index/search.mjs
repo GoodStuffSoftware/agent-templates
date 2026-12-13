@@ -109,7 +109,10 @@ export function currentView(db, views, cwd) {
  */
 export function resolveScope(db, scope = 'here', opts = {}) {
   const views = allViews(db);
-  const { view: current, borrowed } = currentView(db, views, opts.cwd);
+  const cv = currentView(db, views, opts.cwd);
+  const borrowed = cv.borrowed;
+  // The borrowed main view is a separate row object from the one in `views`: take the listed one so the same view is never chosen twice.
+  const current = cv.view ? (views.find((v) => v.view_id === cv.view.view_id) || cv.view) : cv.view;
   const mains = (list) => list.filter((v) => v.kind === 'main');
   let chosen;
   let note = null;
