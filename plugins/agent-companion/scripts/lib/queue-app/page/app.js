@@ -59,7 +59,7 @@ if (typeof document !== 'undefined') (() => {
 
   const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
     controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, deferredSince: null, pressed: false, hover: false, lastMove: null, pressTimer: 0, full: { shown: false, run: 0 },
-    ask: null, cancelling: new Set(), stopBusy: false, stopMsg: null, runResult: null, runTimer: 0,
+    ask: null, cancelling: new Map(), stopBusy: false, stopMsg: null, runResult: null, runTimer: 0,
     endAsk: null, endBusy: false, endMsg: null, endNotes: null, endTimer: 0, outDeferred: null, outSince: null, outHover: false, outMove: null, outFresh: false, outAgain: false, lastOut: null, ended: new Map(), listHover: false, outOrder: null };
 
   // ---------- small helpers ----------
@@ -459,7 +459,7 @@ if (typeof document !== 'undefined') (() => {
       const left = num(job.pausedUntil) !== null ? fmtSpan(job.pausedUntil - now) : null;
       parts.push(left === null ? 'paused by you' : `paused by you for ${left}`);
     }
-    if (app.cancelling.has(job.id)) return 'Cancelling';
+    if (app.cancelling.has(job.id)) return 'Asked to cancel';
     return parts.join(', ');
   }
 
@@ -524,11 +524,14 @@ if (typeof document !== 'undefined') (() => {
   // ---------- controls of a running job: Slow down / Normal speed, and Cancel with its question ----------
 
   const SLOW_HINT = 'It keeps running with very little processor time and keeps its place in the queue.'; // only when the job's wrapper did not say how many cores
+  const ASKED = 'Asked to cancel. This line changes when a reading confirms it.';
+  const CANCEL_READS = 3; // readings (about 6 s) with the job still there and not cancelling before the page stops saying it was asked
   const RUN_ASK = 'Cancel this job? Everything it started ends now and its work so far is lost.';
 
   function runMark(job) {
     const c = job.control && typeof job.control === 'object' ? job.control : {};
-    if (app.cancelling.has(job.id) || c.cancelling) return 'Cancelling';
+    if (c.cancelling) return 'Cancelling'; // a reading said so
+    if (app.cancelling.has(job.id)) return 'Asked to cancel'; // only asked: no reading has confirmed it yet
     return typeof c.label === 'string' ? c.label : '';
   }
 
@@ -663,19 +666,19 @@ if (typeof document !== 'undefined') (() => {
     for (const b of li.querySelectorAll('button')) setBusy(b, false);
     if (name === 'cancel' || name === 'cancel-run') {
       app.ask = null;
-      if (out.ok === true) app.cancelling.add(job.id); // "Cancelling" stays until a reading no longer has the job
+      if (out.ok === true) app.cancelling.set(job.id, { kind: name === 'cancel-run' ? 'running' : 'waiting', reads: 0, lastAt: app.lastGood ? app.lastGood.at : null, saw: false }); // "Asked to cancel" stays until a reading says more
       if (out.ok === true && name === 'cancel-run') {
         const at = app.lastGood && Array.isArray(app.lastGood.running) ? app.lastGood.running.findIndex((j) => j.id === job.id) : -1;
         clearTimeout(app.runTimer);
-        app.runResult = { id: job.id, label: job.label || job.id, spared: [], plain: false, text: out.message || 'Done.', ok: true, at: Math.max(0, at), goneAt: null };
+        app.runResult = { id: job.id, label: job.label || job.id, spared: [], plain: false, saw: false, text: ASKED, ok: true, at: Math.max(0, at), goneAt: null };
       }
     }
     let said = out.message || (out.ok ? 'Done.' : 'It could not be done.');
-    // A waiting job that was cancelled is gone as the answer comes: its name leads the line.
-    if (out.ok === true && name === 'cancel' && /^Cancelling\./.test(said)) said = `${job.label || job.id} was cancelled.${said.slice('Cancelling.'.length)}`;
+    // "Done" for a cancel means the queue was asked; only a reading can say more.
+    if (out.ok === true && (name === 'cancel' || name === 'cancel-run')) said = ASKED;
     app.msgs.set(job.id, { ok: out.ok === true, text: said, at: Date.now(), act: name });
     const view = out.view && typeof out.view === 'object' && out.view.ok !== false ? out.view : app.lastGood;
-    if (view) { app.deferred = null; renderQueue(view, true); }
+    if (view) { app.deferred = null; renderQueue(view, true, true); }
   }
 
   // Stop new jobs / let them start again: no job, so no row; the answer shows in the strip's place until the next reading.
@@ -890,7 +893,7 @@ if (typeof document !== 'undefined') (() => {
     renderQueue(v);
   }
 
-  function renderQueue(view, force) {
+  function renderQueue(view, force, own) {
     if (!force && readingMustWait()) {
       if (app.deferredSince === null) app.deferredSince = Date.now();
       app.deferred = view;
@@ -931,7 +934,7 @@ if (typeof document !== 'undefined') (() => {
 
     const waitingIds = new Set(waiting.map((j) => j.id));
     if (app.ask !== null && !waitingIds.has(app.ask) && !ids.has(app.ask)) app.ask = null;
-    for (const id of Array.from(app.cancelling)) if (!waitingIds.has(id) && !ids.has(id)) app.cancelling.delete(id);
+    settleCancels(view, running, waiting, own === true);
     // The answer to a Cancel stays readable: in the job's row, and in a row of its own, where the job was, for 20 s after it has gone.
     const runItems = running.slice();
     const rr = app.runResult;
@@ -942,7 +945,8 @@ if (typeof document !== 'undefined') (() => {
     }
     if (rr && !ids.has(rr.id)) {
       if (rr.goneAt === null) {
-        rr.text = `${rr.label} was cancelled. ${rr.spared.length ? rr.spared.join(' ') : 'Everything it started has ended.'}`;
+        // "Cancelled" only when a reading showed the job being cancelled; else it ended on its own, or too fast to be seen.
+        rr.text = rr.saw ? `${rr.label} was cancelled. ${rr.spared.length ? rr.spared.join(' ') : 'Everything it started has ended.'}` : `${rr.label} finished. It was asked to cancel, but no reading showed it being cancelled.`;
         rr.plain = true;
         rr.goneAt = Date.now();
         clearTimeout(app.runTimer);
@@ -961,6 +965,31 @@ if (typeof document !== 'undefined') (() => {
     setText(ui.waitingCount, String(waiting.length));
     renderSummary(view, now);
     document.title = `Resource queue: ${running.length} running, ${waiting.length} waiting`;
+  }
+
+  // What the readings say about the cancels that were asked: confirmed (the job shows "Cancelling"), refused or not taken up
+  // (the job is there and is not being cancelled), or over (the job is gone, or a waiting one now runs).
+  function settleCancels(view, running, waiting, own) {
+    for (const [id, e] of Array.from(app.cancelling)) {
+      if (!own && view.at !== e.lastAt) { e.reads += 1; e.lastAt = view.at; }
+      const r = running.find((j) => j.id === id);
+      const w = waiting.find((j) => j.id === id);
+      const say = (text) => app.msgs.set(id, { ok: false, text, at: Date.now(), act: 'cancel' });
+      if (e.kind === 'waiting' && r) { // it started before the cancel reached it
+        app.cancelling.delete(id);
+        say(`${r.label || id} is running now. It can be cancelled here.`);
+      } else if (e.kind === 'waiting' && w) {
+        if (e.reads >= CANCEL_READS) { app.cancelling.delete(id); say('Its ticket is still waiting. The cancel has not taken effect. You can ask again.'); }
+      } else if (e.kind === 'running' && r) {
+        const c = r.control && typeof r.control === 'object' ? r.control : {};
+        if (c.cancelling === true) { e.saw = true; if (app.runResult && app.runResult.id === id) app.runResult.saw = true; }
+        else if (e.saw || e.reads >= CANCEL_READS) { // it was being cancelled and is not any more, or nothing came of the ask: refused
+          app.cancelling.delete(id);
+          if (app.runResult && app.runResult.id === id) { clearTimeout(app.runTimer); app.runResult = null; }
+          say('It was not cancelled. You can ask again.');
+        }
+      } else app.cancelling.delete(id); // the job is not in the lists any more
+    }
   }
 
   // ---------- rendering: outside the queue ----------
