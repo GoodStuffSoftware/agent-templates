@@ -1384,8 +1384,8 @@
     "knowledge_actions": {
       "type": "string",
       "title": "Knowledge actions",
-      "description": "What knowledge records do when the action they govern happens (docs/KNOWLEDGE.md section B). \"shadow\" (default): hooks decide and write telemetry/knowledge-fires.jsonl with shadow:true, but inject and deny nothing; the rollout change id knowledge-actions-active in config/rollout.json turns shadow into active on its date. \"active\": records inject their text at session start, on prompts, before and after tool calls and at spawn, and a guard or deny_first record denies (at most 3 denies per agent per session, then its text is injected instead); a standing rule an active record names in `legacy` stops firing. \"off\": no knowledge hook does anything.",
-      "default": "shadow"
+      "description": "What knowledge records do when the action they govern happens (docs/KNOWLEDGE.md section B). \"confirmed\" (default): the operator's own records and confirmed lessons are delivered (a guard denies), built-in records only log; lessons are limited to 450 characters and 3 per brief. \"shadow\": hooks decide and write telemetry/knowledge-fires.jsonl with shadow:true, but inject and deny nothing; the rollout change id knowledge-actions-active in config/rollout.json turns shadow into active on its date. \"active\": records inject their text at session start, on prompts, before and after tool calls and at spawn, and a guard or deny_first record denies (at most 3 denies per agent per session, then its text is injected instead); a standing rule an active record names in `legacy` stops firing. \"off\": no knowledge hook does anything.",
+      "default": "confirmed"
     },
     "struggle_detector": {
       "type": "boolean",
