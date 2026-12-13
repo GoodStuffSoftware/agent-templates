@@ -581,7 +581,7 @@ export function search(db, query, opts = {}) {
   res.queryHash = qh;
   res.snapshot = snapshot;
   res.empty = all.length === 0;
-  if (res.empty) res.fallback = `no index matches; fall back to grep -rn "${q.replace(/"/g, '\\"')}" ${opts.path || '.'}`;
+  if (res.empty) res.fallback = `no index matches; fall back to grep -rn "${q.replace(/"/g, '\\"')}" ${opts.fallbackPath || opts.path || '.'}`;
   // An empty definition or reference answer means nothing while symbols are off or still filling: say so (0.36.18 hid exactly this).
   // With hits the note comes only while the symbols are still filling (the answer may miss definitions not yet indexed); never otherwise.
   // The count is of the repositories this search covered, not of every repository in the store.

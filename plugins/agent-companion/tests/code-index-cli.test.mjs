@@ -582,3 +582,142 @@ T('a search that ends in an error is logged as an error, not as answered', () =>
   assert.equal(rows.length, 2);
   assert.deepEqual(rows.map((r) => r.outcome), ['error', 'error']);
 });
+
+// ---- --path (search) and a file argument (outline) in another checkout ----
+// One fixture: a repository with a sibling worktree and a nested worktree (<repo>/.claude/worktrees/x), and another repository.
+let pc;
+function pathCo() {
+  if (pc) return pc;
+  const base = join(tmp, 'extra', 'pathco');
+  const main = mkRepo(join(base, 'prepo'), { 'src/deep/core.js': 'export function mainCoreFn() { return 1; }\n', 'top.js': 'export function mainTopFn() { return 2; }\n' });
+  appendFileSync(join(main, '.git', 'info', 'exclude'), '.claude/\n');
+  const sib = join(base, 'prepo-sib');
+  const nested = join(main, '.claude', 'worktrees', 'nest');
+  assert.equal(gitAt(main, ['worktree', 'add', '-q', '-b', 'feat/pc-sib', sib]).status, 0);
+  assert.equal(gitAt(main, ['worktree', 'add', '-q', '-b', 'feat/pc-nest', nested]).status, 0);
+  const add = (wt, files) => {
+    for (const [rel, body] of Object.entries(files)) { mkdirSync(join(wt, rel, '..'), { recursive: true }); writeFileSync(join(wt, rel), body); }
+    gitAt(wt, ['add', '.']); gitAt(wt, ['commit', '-q', '-m', 'worktree files']);
+  };
+  add(sib, { 'sibonly.js': 'export function sibOnlyFn() { return 3; }\n', 'src/deep/sibdeep.js': 'export function sibDeepFn() { return 4; }\n' });
+  add(main, { 'mainonly.js': 'export function mainOnlyFn() { return 8; }\n' }); // after the worktrees were made: they do not have it
+  add(nested, { 'nestonly.js': 'export function nestOnlyFn() { return 5; }\n' });
+  const other = mkRepo(join(base, 'orepo'), { 'oth.js': 'export function otherRepoFn() { return 6; }\n', 'lib/inner.js': 'export function otherInnerFn() { return 7; }\n' });
+  const b = cli(['build', '--root', base], { cwd: base });
+  assert.match(b.stdout, /build: 4 view\(s\)/, b.stdout + b.stderr);
+  return (pc = { base, main, sib, nested, other });
+}
+const NOTE = /\(--path is in another checkout: searched [^)]+\)/;
+const slashed = (p) => p.replace(/\\/g, '/');
+
+T('search --path with a folder of another worktree, a nested worktree or another repository searches that checkout and says so', () => {
+  const { main, sib, nested, other } = pathCo();
+  const r = (q, p) => cli(['search', q, '--kind', 'def', '--path', p], { cwd: main }).stdout;
+  const a = r('sibOnlyFn', sib);
+  assert.match(a.split('\n')[0], /^index: prepo@feat\/pc-sib fresh /, a);
+  assert.match(a.split('\n')[0], NOTE);
+  assert.match(a, /sibonly\.js:1-1/, a);
+  const n = r('nestOnlyFn', nested);
+  assert.match(n.split('\n')[0], /^index: prepo@feat\/pc-nest fresh /, n);
+  assert.match(n, /nestonly\.js:1-1/, n);
+  const o = r('otherRepoFn', other);
+  assert.match(o.split('\n')[0], /^index: orepo@main fresh /, o);
+  assert.match(o, /oth\.js:1-1/, o);
+  assert.match(r('otherRepoFn', slashed(other)), /oth\.js:1-1/, 'the same folder with forward slashes');
+  if (process.platform === 'win32') assert.match(r('otherRepoFn', slashed(other).replace(/^([A-Za-z]):/, (m, d) => '/' + d.toLowerCase())), /oth\.js:1-1/, 'the /c/x spelling');
+  // the other checkout is searched, not the current one: the current checkout's own symbol is not found there
+  assert.match(r('mainOnlyFn', sib), /no matches/);
+  // from a worktree to the main checkout: still another checkout
+  const back = cli(['search', 'mainTopFn', '--kind', 'def', '--path', main], { cwd: nested }).stdout;
+  assert.match(back.split('\n')[0], /^index: prepo@main fresh /, back);
+  assert.match(back.split('\n')[0], NOTE);
+  assert.match(back, /top\.js:1-1/, back);
+});
+
+T('search --path with a subfolder or a file of another checkout limits the answer to it', () => {
+  const { main, sib } = pathCo();
+  const r = (q, p) => cli(['search', q, '--path', p], { cwd: main }).stdout;
+  const deep = join(sib, 'src', 'deep');
+  assert.match(r('sibDeepFn', deep), /src\/deep\/sibdeep\.js:1-1/);
+  const cut = r('sibOnlyFn', deep);
+  assert.match(cut, NOTE);
+  assert.match(cut, /no matches/, 'sibonly.js is outside the subfolder');
+  assert.match(cut, /fall back to grep -rn "sibOnlyFn" .*deep/, 'the hint names the path as written');
+  assert.match(r('sibOnlyFn', join(sib, 'sibonly.js')), /sibonly\.js:1-1/);
+  assert.match(r('sibDeepFn', join(sib, 'sibonly.js')), /no matches/, 'a file path limits to that file');
+});
+
+T('search --path inside the current checkout works as before: relative, prefix, absolute, upper case, no note', () => {
+  const { main } = pathCo();
+  const forms = ['src', 'src/', './src', './src/de', 'SRC', 'sr', main + '/src', join(main, 'src')];
+  if (process.platform === 'win32') forms.push(join(main, 'src').toUpperCase(), slashed(main).toLowerCase() + '/src', slashed(main).replace(/^([A-Za-z]):/, (m, d) => '/' + d.toLowerCase()) + '/src'); // upper case, c:/x, and the /c/x spelling
+  for (const p of forms) {
+    const out = cli(['search', 'mainCoreFn', '--kind', 'def', '--path', p], { cwd: main }).stdout;
+    assert.ok(!NOTE.test(out), `${p}: no other-checkout note\n${out}`);
+    assert.ok(!/^error:/m.test(out), `${p}: no error\n${out}`);
+    assert.match(out.split('\n')[0], /^index: prepo@main fresh$/, `${p}\n${out}`);
+    // /c/x is not read as a filter inside the checkout (it never was): nothing is found, but nothing changes either
+    if (!/^\/[a-z]\//.test(p)) assert.match(out, /core\.js:1-1/, `${p}\n${out}`);
+  }
+  // a plain pattern that matches nothing is still "no matches", not an error
+  const none = cli(['search', 'mainCoreFn', '--kind', 'def', '--path', 'zzz'], { cwd: main }).stdout;
+  assert.match(none, /no matches/);
+  assert.ok(!/^error:/m.test(none));
+  // a subfolder as the working directory: a relative path is still read against the checkout
+  assert.match(cli(['search', 'mainCoreFn', '--kind', 'def', '--path', 'src'], { cwd: join(main, 'src') }).stdout, /core\.js:1-1/);
+});
+
+T('search --path that is missing or in no checkout says what is wrong; an explicit --cwd wins', () => {
+  const { base, main, sib } = pathCo();
+  const missing = cli(['search', 'sibOnlyFn', '--path', join(base, 'nope')], { cwd: main }).stdout;
+  assert.match(missing, /^error: --path .*nope: no such file or folder/m, missing);
+  assert.match(cli(['search', 'sibOnlyFn', '--path', '../nope'], { cwd: main }).stdout, /^error: --path \.\.\/nope: no such file or folder/m);
+  assert.match(cli(['search', 'sibOnlyFn', '--path', join(sib, 'no-such-folder')], { cwd: main }).stdout, /^error: .*no such file or folder/m, 'a missing folder in another checkout');
+  const loose = cli(['search', 'sibOnlyFn', '--path', base], { cwd: main }).stdout; // a real folder that is no checkout
+  assert.match(loose, /^error: --path .*not inside a git checkout/m, loose);
+  assert.equal(JSON.parse(cli(['search', 'sibOnlyFn', '--path', join(base, 'nope'), '--json'], { cwd: main }).stdout).ok, false);
+  // --cwd names the checkout: --path stays a filter inside it, as before (a folder of another checkout then matches nothing)
+  const wins = cli(['search', 'sibOnlyFn', '--kind', 'def', '--cwd', main, '--path', sib], { cwd: main }).stdout;
+  assert.ok(!NOTE.test(wins), wins);
+  assert.match(wins.split('\n')[0], /^index: prepo@main fresh$/, wins);
+  assert.match(wins, /no matches/);
+  const rows = logRows().filter((r) => r.action === 'query').slice(-8);
+  assert.ok(rows.some((r) => r.outcome === 'error'), 'a refused path is logged as an error');
+});
+
+T('outline of a file in another checkout reads that checkout; inside the current one nothing changes', () => {
+  const { base, main, sib, nested, other } = pathCo();
+  const o = (f) => cli(['outline', f], { cwd: main }).stdout;
+  const a = o(join(sib, 'sibonly.js'));
+  assert.match(a.split('\n')[0], /^index: prepo@feat\/pc-sib fresh \(file is in another checkout: searched [^)]+\)$/, a);
+  assert.match(a, /^sibonly\.js$/m);
+  assert.match(a, /function sibOnlyFn 1-1/);
+  assert.match(o(join(nested, 'nestonly.js')), /function nestOnlyFn 1-1/);
+  const t = o(join(other, 'lib', 'inner.js'));
+  assert.match(t.split('\n')[0], /^index: orepo@main fresh /, t);
+  assert.match(t, /^lib\/inner\.js$/m);
+  const own = o(join(main, 'top.js'));
+  assert.match(own.split('\n')[0], /^index: prepo@main fresh$/, own);
+  assert.match(own, /function mainTopFn 1-1/);
+  assert.match(o('top.js'), /function mainTopFn 1-1/);
+  assert.match(o(join(base, 'nope.js')), /^error: file .*nope\.js: no such file or folder/m);
+  const wins = cli(['outline', join(sib, 'sibonly.js'), '--cwd', main], { cwd: main }).stdout;
+  assert.ok(!/another checkout/.test(wins), wins);
+  assert.match(wins, /^error: /m, 'with --cwd the file is not in the checkout, as before');
+  assert.equal(JSON.parse(cli(['outline', join(sib, 'sibonly.js'), '--json'], { cwd: main }).stdout).fromMainCopy, undefined);
+});
+
+T('grep with an operand in another checkout needs no change: the real grep runs and answers', (t) => {
+  const { main, sib } = pathCo();
+  const cmd = `grep -rn sibOnlyFn ${slashed(sib)}`;
+  const real = realGrepIn(cmd, main);
+  if (real.error) return t.skip('no real grep on this machine');
+  const before = logRows().filter((r) => r.action === 'fallback-exec').length;
+  const mine = cli(['grep', '-rn', 'sibOnlyFn', slashed(sib), '--orig', b64(cmd)], { cwd: main, raw: true });
+  assert.equal(mine.stdout.toString('latin1'), real.stdout.toString('latin1'));
+  assert.ok(real.stdout.toString().includes('sibonly.js'), 'the real grep found the file');
+  assert.equal(mine.status, real.status);
+  const fb = logRows().filter((r) => r.action === 'fallback-exec');
+  assert.equal(fb.length, before + 1);
+  assert.match(fb.at(-1).reason, /^not handled: operand/);
+});
