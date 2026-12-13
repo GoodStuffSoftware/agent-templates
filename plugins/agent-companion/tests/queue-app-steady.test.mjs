@@ -212,6 +212,7 @@ function boot(first, answers = {}, outside = null) {
       return { status: out.ok ? 200 : 409, ok: Boolean(out.ok), json: async () => out, text: async () => '' };
     }
     if (path === '/api/outside') state.outsideFetches = (state.outsideFetches || 0) + 1;
+    if (path === '/api/queue') state.queueFetches = (state.queueFetches || 0) + 1;
     const body = path === '/api/queue' ? state.view : path === '/api/outside' && state.outside ? state.outside : { ok: false, error: 'not tested' };
     return { status: 200, ok: true, json: async () => body, text: async () => '' };
   };
@@ -1138,4 +1139,33 @@ test('Stop new jobs sends nothing while the reading is failed', async () => {
   await t.poll();
   await t.click(t.doc.getElementById('stop-btn'));
   assert.deepEqual(t.posts, []);
+});
+
+// ---- S3: no "nothing was changed" after an answer that never came ----
+
+for (const how of ['throw', 'unreadable']) {
+  test(`an action whose answer is ${how === 'throw' ? 'missing' : 'unreadable'} does not claim nothing was changed, and the list is read again`, async () => {
+    const t = boot(runReading(2000), { 'cancel-run': how });
+    await t.settle();
+    const row = t.doc.getElementById('running').children[0];
+    await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
+    const before = t.state.queueFetches;
+    await t.click(btnOf(row, 'Cancel the job'));
+    const said = t.doc.getElementById('running').children[0].querySelector('.fail').textContent;
+    assert.match(said, /not known whether it was done/);
+    assert.match(said, /Look at the list in a few seconds/);
+    assert.doesNotMatch(said, /Nothing was changed|nothing was changed/);
+    assert.ok(t.state.queueFetches > before, 'a new reading was asked for');
+    assert.ok(t.doc.getElementById('running').children[0].querySelector('.ctl-btns button[data-act="cancel-run"]'), 'Cancel can be tried again');
+  });
+}
+
+test('Stop new jobs with no answer says it is not known, not that nothing changed', async () => {
+  const t = boot(cancelReading(2000), { stop: 'throw' });
+  await t.settle();
+  await t.click(t.doc.getElementById('stop-btn'));
+  assert.equal(t.posts.length, 1);
+  const text = t.doc.getElementById('strip-text').textContent;
+  assert.match(text, /not known whether it was done/);
+  assert.doesNotMatch(text, /nothing was changed/i);
 });

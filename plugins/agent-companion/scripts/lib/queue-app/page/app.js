@@ -528,6 +528,7 @@ if (typeof document !== 'undefined') (() => {
 
   const SLOW_HINT = 'It keeps running with very little processor time and keeps its place in the queue.'; // only when the job's wrapper did not say how many cores
   const READ_OFF = 'The last reading failed, so the buttons are switched off until a good reading is back.';
+  const LOOK = 'Look at the list in a few seconds.';
   const ASKED = 'Asked to cancel. This line changes when a reading confirms it.';
   const CANCEL_READS = 3; // readings (about 6 s) with the job still there and not cancelling before the page stops saying it was asked
   const RUN_ASK = 'Cancel this job? Everything it started ends now and its work so far is lost.';
@@ -680,9 +681,9 @@ if (typeof document !== 'undefined') (() => {
     try {
       const res = await post('/api/action', { action: name, id: job.id, queuedAt: job.queuedAt, startedAt: job.startedAt, label: job.label, ...extra });
       try { out = await res.json(); } catch (e) { out = null; }
-      if (!out || typeof out !== 'object') out = { ok: false, message: `The queue app gave an unreadable answer (status ${res.status}). Nothing was changed.` };
+      if (!out || typeof out !== 'object') out = { ok: false, message: `The queue app gave an unreadable answer (status ${res.status}), so it is not known whether it was done. ${LOOK}`, unknown: true };
     } catch (e) {
-      out = { ok: false, message: 'The queue app did not answer, so nothing was changed.' };
+      out = { ok: false, message: `The queue app did not answer, so it is not known whether it was done. ${LOOK}`, unknown: true };
     }
     delete li.dataset.busy;
     // Whatever the answer carried (a view or not), the row's buttons are usable again now; a reading that follows may change them.
@@ -702,6 +703,7 @@ if (typeof document !== 'undefined') (() => {
     app.msgs.set(job.id, { ok: out.ok === true, text: said, at: Date.now(), act: name });
     const view = out.view && typeof out.view === 'object' && out.view.ok !== false ? out.view : app.lastGood;
     if (view) { app.deferred = null; renderQueue(view, true, true); }
+    if (out.unknown) pollQueue(); // it may have been done: read again
   }
 
   // Stop new jobs / let them start again: no job, so no row; the answer shows in the strip's place until the next reading.
@@ -715,9 +717,9 @@ if (typeof document !== 'undefined') (() => {
     try {
       const res = await post('/api/action', { action: name, ...extra });
       try { out = await res.json(); } catch (e) { out = null; }
-      if (!out || typeof out !== 'object') out = { ok: false, message: `The queue app gave an unreadable answer (status ${res.status}). Nothing was changed.` };
+      if (!out || typeof out !== 'object') out = { ok: false, message: `The queue app gave an unreadable answer (status ${res.status}), so it is not known whether it was done. ${LOOK}`, unknown: true };
     } catch (e) {
-      out = { ok: false, message: 'The queue app did not answer, so nothing was changed.' };
+      out = { ok: false, message: `The queue app did not answer, so it is not known whether it was done. ${LOOK}`, unknown: true };
     }
     app.stopBusy = false;
     ui.stripBtn.removeAttribute('aria-disabled');
@@ -725,7 +727,7 @@ if (typeof document !== 'undefined') (() => {
     app.stopMsg = out.ok ? null : { text: out.message || 'It could not be done.', at: Date.now() };
     const view = out.view && typeof out.view === 'object' && out.view.ok !== false ? out.view : app.lastGood;
     if (view) { app.deferred = null; renderQueue(view, true); }
-    if (out.ok) pollQueue();
+    if (out.ok || out.unknown) pollQueue();
   }
 
   // A click is a press and a release on the same element. A redraw between the two (rows moved, buttons replaced) loses it, so
