@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { userOwnText } from './rules.mjs';
 import { configDir, stateDir, appendLog, telemetryDir, opt } from './context.mjs';
 import { knowledgeMode } from './knowledge-hook-mode.mjs';
-import { editKnowledge, upsertInto, retireIn, isLive, readKnowledgeFile, knowledgePath } from './knowledge-store.mjs';
+import { editKnowledge, upsertInto, isLive, readKnowledgeFile, knowledgePath } from './knowledge-store.mjs';
 
 export const REMEMBER_MAX = 200;
 export const FRUSTRATION_MAX = 350;
@@ -255,7 +255,13 @@ export function guardRefusalCapture({ now = new Date(), file, throttleMs = 3600 
     const res = editKnowledge((recs) => found.flatMap(({ guard, agentType, n }) => {
       const id = `guard-refusals-${slug(guard)}-${slug(agentType)}`;
       const have = recs.find((r) => r && r.id === id);
-      if (have && !isLive(have)) return [];
+      if (have && !isLive(have)) {
+        // Retired by the pending sweep itself (its refusals stopped): the same refusal is back, so reopen it as pending.
+        // A record a person closed (no retired_by mark) or a superseded one stays closed.
+        if (!(have.status === 'retired' && have.retired_by === 'sweep')) return [];
+        for (const k of ['retired_from', 'retired_by', 'valid_to']) delete have[k];
+        have.status = 'pending';
+      }
       return [upsertInto(recs, {
         id,
         text: `The ${guard} guard keeps refusing ${agentType} workers: add a clause to the ${agentType} brief that avoids the refused call, or tune the guard.`,
@@ -289,13 +295,19 @@ function lastTouchMs(r) {
   return times.length ? Math.max(...times) : NaN;
 }
 
+function stalePendingRecords(records, { now, days }) {
+  if (!(days > 0)) return [];
+  return records.filter((r) => r && typeof r === 'object' && r.status === 'pending' && r.source?.by === 'agent'
+    && !(Array.isArray(r.corroboration) && r.corroboration.some((c) => c && typeof c === 'object' && c.by && c.by !== 'agent'))
+    && (now - lastTouchMs(r)) > days * DAY_MS);
+}
+
 // Ids of pending records past `days` with no confirmation. A record with any corroboration entry is confirmed and stays;
-// one with no readable time is left alone. Only status "pending" is ever looked at.
+// one with no readable time is left alone. Only an agent's own pending record is ever looked at (never an operator's rule).
+// Confirmed means an entry from anyone but an agent: a second agent session proposing the same lesson is not a confirmation.
 export function stalePendingIds(records, { now = Date.now(), days = PENDING_RETIRE_DAYS } = {}) {
   if (!(days > 0)) return [];
-  return records.filter((r) => r && typeof r === 'object' && r.status === 'pending'
-    && !(Array.isArray(r.corroboration) && r.corroboration.length)
-    && (now - lastTouchMs(r)) > days * DAY_MS).map((r) => r.id);
+  return stalePendingRecords(records, { now, days }).map((r) => r.id);
 }
 
 // SubagentStop (throttled to once an hour, after the other captures so a proposal repeated just now has renewed itself):
@@ -306,13 +318,17 @@ export function retireStalePending({ now = new Date(), days, throttleMs = 3600 *
     if (!(d > 0)) return [];
     const marker = join(stateDir(), 'knowledge-pending-sweep.txt');
     try { if (existsSync(marker) && Math.abs(now.getTime() - Date.parse(readFileSync(marker, 'utf8'))) < throttleMs) return []; } catch { /* run */ }
-    try { writeFileSync(marker, now.toISOString()); } catch { /* fail open */ }
+    // No marker means no throttle: with an unwritable state folder every stop would parse the whole file. Skip the sweep then.
+    try { writeFileSync(marker, now.toISOString()); } catch { return []; }
     const have = readKnowledgeFile(knowledgePath());
     if (have.state === 'invalid') return [];
     const ids = stalePendingIds(have.doc?.records || [], { now: now.getTime(), days: d });
     if (!ids.length) return [];
     const at = now.toISOString();
-    const res = editKnowledge((recs) => stalePendingIds(recs, { now: now.getTime(), days: d }).map((id) => retireIn(recs, id, { now: at }).id));
+    // Per record object, not by id: ids can repeat after a hand edit, and one record that fails must not stop the rest.
+    const res = editKnowledge((recs) => stalePendingRecords(recs, { now: now.getTime(), days: d }).flatMap((r) => {
+      try { Object.assign(r, { retired_from: 'pending', status: 'retired', valid_to: at, retired_by: 'sweep' }); return [r.id]; } catch { return []; }
+    }));
     if (!res.ok) { captureError('pending', new Error(res.reason), {}); return []; }
     return res.result;
   } catch (e) {
