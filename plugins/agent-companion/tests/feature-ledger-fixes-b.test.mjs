@@ -28,7 +28,7 @@ test('finding 3: a review_fix rate scales by the reviewed control sessions, and 
   assert.equal(o.kind, 'rate'); assert.equal(o.control_n, 20); assert.equal(o.treated_n, 3);
   assert.ok(Math.abs(o.saving.share_pct - (100 * o.diff * 20) / 1000) < 1e-9, `scaled by 20 reviewed control sessions, got ${o.saving.share_pct}`);
   assert.equal(e.mature, false, '40 treated sessions but only 3 reviewed: not mature');
-  assert.equal(e.status, 'unproven'); assert.match(e.reason, /3 of 30 treated/);
+  assert.equal(e.status, 'unproven'); assert.match(e.reason, /3 held-out and 20 normal sessions, 30 of each needed/);
 });
 
 test('finding 3: API review rows stay out of the review denominator', () => {

@@ -61,7 +61,7 @@ test('point 2: 30 held-out sessions and 2 normal sessions are too few: no verdic
   assert.equal(e.enough_sessions, false);
   assert.equal(e.mature, false);
   assert.equal(e.status, 'unproven', 'the same status as too few held-out sessions');
-  assert.match(e.reason, /30 of 30 held-out sessions, 2 of 30 normal sessions/);
+  assert.match(e.reason, /30 held-out and 2 normal sessions, 30 of each needed/);
 });
 
 test('point 2: sessions in projects without the other group do not count', () => {
@@ -70,7 +70,7 @@ test('point 2: sessions in projects without the other group do not count', () =>
   assert.equal(e.treated_n, 30);
   assert.deepEqual(e.paired, { treated: 10, control: 30 });
   assert.equal(e.enough_sessions, false);
-  assert.match(e.reason, /10 of 30 held-out sessions, 30 of 30 normal sessions/);
+  assert.match(e.reason, /10 held-out and 30 normal sessions, 30 of each needed/);
 });
 
 test('point 2: 30 and 30 in shared projects still reach a verdict', () => {

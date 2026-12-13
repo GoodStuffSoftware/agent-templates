@@ -755,7 +755,7 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
     const mature = enough && !cant && !skew; // 'mature' = the trial may give a verdict; a trial that cannot tell is not done
     let status = 'unproven'; let reason;
     if (dd == null) reason = `holdout: ${nT} of ${minTreated} treated sessions, ${nC} control, no project has both arms`;
-    else if (!enough) reason = `holdout: ${nT} of ${minTreated} held-out sessions, ${nC} of ${minTreated} normal sessions`;
+    else if (!enough) reason = `holdout: ${nT} held-out and ${nC} normal sessions, ${minTreated} of each needed`;
     else if (skew) { status = CANT_TELL; reason = `${driven ? `holdout ${oc.counter}` : 'holdout usage'}: ${nT} treated, ${nC} control sessions, can't tell: the share of sessions left out differs between the arms by more than chance, so the sessions kept may not be alike`; } else if (cant) { status = CANT_TELL; reason = cantTellReason(driven ? `holdout ${oc.counter}` : 'holdout usage', power, nT, nC); } else {
       const what = driven ? `holdout ${oc.counter} saving net of the feature cost` : 'holdout net saving';
       if (dn.lo_pct > 0) { status = 'proven'; reason = `${what}: 90% lower bound above 0`; } else if (dn.hi_pct < 0) { status = 'negative'; reason = `${what}: 90% upper bound below 0`; } else reason = `${what} interval spans 0`;
@@ -870,7 +870,7 @@ const ciCompare = (sessions, seed) => ciSummary(holdoutDifference(sessions, { se
 const CI_USES_SHARED_RULES = false; // set to true when ciArms goes through trialView and leftOutBalance
 function ciVerdict(d, nT, nC, minTreated, what) {
   if (d.diff == null) return { status: 'unproven', mature: false, reason: `${what}: ${nT} of ${minTreated} treated sessions, ${nC} control, no project has both arms` };
-  if (nT < minTreated || nC < minTreated) return { status: 'unproven', mature: false, reason: `${what}: ${nT} of ${minTreated} held-out sessions, ${nC} of ${minTreated} normal sessions` };
+  if (nT < minTreated || nC < minTreated) return { status: 'unproven', mature: false, reason: `${what}: ${nT} held-out and ${nC} normal sessions, ${minTreated} of each needed` };
   // These readers do not yet use the shared trial rules (a session counts from its assignment, sessions left out are tallied and balanced
   // between the arms), so their sample is not comparable with the others: until they do, the trial cannot tell.
   if (!CI_USES_SHARED_RULES) return { status: CANT_TELL, mature: false, reason: `${what}: ${nT} treated, ${nC} control sessions, can't tell: this trial does not yet count sessions from their assignment or check the sessions left out` };

@@ -267,7 +267,7 @@ test('holdoutEstimates: 29 treated sessions stay unproven with counts; 30 supers
     const [e] = holdoutEstimates({ scan, rows, total: scan.totalUnits });
     assert.equal(e.mature, mature);
     assert.equal(e.treated_n, n);
-    if (mature) { assert.equal(e.status, 'proven'); assert.ok(e.net.lo_pct > 0); } else { assert.equal(e.status, 'unproven'); assert.match(e.reason, /29 of 30 treated sessions, 60 control/); }
+    if (mature) { assert.equal(e.status, 'proven'); assert.ok(e.net.lo_pct > 0); } else { assert.equal(e.status, 'unproven'); assert.match(e.reason, /29 held-out and 60 normal sessions, 30 of each needed/); }
     const ledger = buildLedger({ scan, telemetry: { ...noTelemetry(), holdout: rows }, since: T0, until: T1 });
     const f = find(ledger, 'standing_rules');
     assert.equal(f.status, mature ? 'proven' : 'unproven');
