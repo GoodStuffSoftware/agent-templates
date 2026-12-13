@@ -99,3 +99,45 @@ test('1f the same workers waiting on a background job raise nothing', () => {
   const m = metric('no-final-status');
   assert.notEqual(m.status, 'flag'); assert.equal(m.value, 0);
 });
+
+// ---- 2 delegation denials: count and lead-hours over the same sessions ----
+const DAY = 24 * HOUR;
+const putRows = (name, rows) => writeFileSync(join(tel, name), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+const iso = (ms) => new Date(ms).toISOString();
+const delegationMetric = (nowMs = T + 4 * HOUR) => W.evaluate(W.analyze({ T, nowMs, telDir: tel, outageGapMinutes: 0 })).metrics.find((m) => m.name === 'guard:delegation/deny');
+// A lead that starts one worker in each of `hours` clock hours from `from`, with `perHour` delegation denials in each of them.
+const leadRows = (id, from, hours, perHour) => {
+  const sp = []; const dn = [];
+  for (let h = 0; h < hours; h++) {
+    sp.push({ at: iso(from + h * HOUR + 60e3), session_id: id });
+    for (let k = 0; k < perHour; k++) dn.push({ at: iso(from + h * HOUR + 2000 + k * 1000), guard: 'delegation', outcome: 'deny', session_id: id });
+  }
+  return { sp, dn };
+};
+// Denials of sessions that started no worker at all (a session that only executed, or an agent-less one): they cost the guard's attention but have no lead-hours.
+const outsider = (id, at, n) => Array.from({ length: n }, (_, k) => ({ at: iso(at + k * 1000), guard: 'delegation', outcome: 'deny', session_id: id }));
+
+test('2a delegation: denials of sessions with no lead-hours are not divided by the lead-hours of the others', () => {
+  const b = leadRows('L0', T - 7 * DAY, 24, 1); const s = leadRows('A', T, 4, 1);
+  putRows('spawns.jsonl', [...b.sp, ...s.sp]);
+  putRows('denials.jsonl', [...b.dn, ...outsider('X', T - 3 * DAY, 24), ...s.dn, ...outsider('Y', T + 90 * 60e3, 14)]);
+  const m = delegationMetric();
+  assert.equal(m.value, 1, 'four denials in four lead-hours'); assert.equal(m.base, 1, 'twenty-four in twenty-four');
+  assert.notEqual(m.status, 'flag', 'before: (4 + 14) / 4 = 4.5 per lead-hour against (24 + 24) / 24 = 2 flagged');
+  assert.equal(m.events, 4); assert.match(m.detail, /14 denials from sessions that started no worker in that hour left out/);
+});
+
+test('2b delegation: a denial in an hour the same session started no worker is left out too, and said', () => {
+  const b = leadRows('L0', T - 7 * DAY, 24, 1); const s = leadRows('A', T, 4, 1);
+  putRows('spawns.jsonl', [...b.sp, ...s.sp]);
+  putRows('denials.jsonl', [...b.dn, ...s.dn, ...outsider('A', T + 3 * HOUR + 30 * 60e3, 6)]);
+  const same = delegationMetric(); assert.equal(same.events, 10, 'hour 3 holds a spawn of A: its denials belong to the lead-hour');
+  putRows('denials.jsonl', [...b.dn, ...s.dn, ...outsider('A', T + 4 * HOUR + 30 * 60e3, 6)]);
+  const off = delegationMetric(T + 6 * HOUR); assert.equal(off.events, 4); assert.match(off.detail, /6 denials/);
+});
+
+test('2c a real problem still raises the warning: the leads that delegate get stopped more per lead-hour', () => {
+  const b = leadRows('L0', T - 7 * DAY, 24, 1); const s = leadRows('A', T, 4, 4);
+  putRows('spawns.jsonl', [...b.sp, ...s.sp]); putRows('denials.jsonl', [...b.dn, ...s.dn]);
+  const m = delegationMetric(); assert.equal(m.value, 4); assert.equal(m.status, 'flag');
+});

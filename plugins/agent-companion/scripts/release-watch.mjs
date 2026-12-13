@@ -550,6 +550,12 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       const lh = { since: new Set(), base: new Set() };
       for (const r of rd('spawns')) { if (r.denied) continue; const w = win(r, vf); if (w) lh[w].add(`${r.session_id || 'row'}@${Math.floor(ts(r) / HOUR)}`); }
       out.leadHours = { since: lh.since.size, base: lh.base.size };
+      // Delegation denials over the same lead-hours (0.36.20): a denial counts toward the rate only when its session started a worker in that clock hour; the rest are
+      // counted apart and named in the detail. The guard only fires on a main thread, so a denial from a session that started no worker is a lead too, but one with no
+      // measured hours of work: dividing its denials by the hours of the other leads read as a stop rate no lead had.
+      const dl = { since: { inLead: 0, outside: 0 }, base: { inLead: 0, outside: 0 } };
+      for (const r of rd('denials')) { if (r.guard !== 'delegation' || r.outcome !== 'deny') continue; const w = win(r, vf); if (!w) continue; dl[w][lh[w].has(`${r.session_id || 'row'}@${Math.floor(ts(r) / HOUR)}`) ? 'inLead' : 'outside']++; }
+      out.delegationLead = dl;
       out.activeDays = { since: days.since.size, base: days.base.size };
     }
     {
@@ -772,9 +778,13 @@ export function evaluate(m, opts = {}) {
     if (guard === 'delegation') {
       // Per active lead-hour (leads with a spawn in the window); an analysis without lead-hours falls back to clock hours.
       const lh = m.leadHours && m.leadHours.since > 0 && m.leadHours.base > 0 ? m.leadHours : null;
-      const hs = v.since / (lh ? lh.since : spanH); const hb = v.base / (lh ? lh.base : m.span.base);
-      add(`guard:${k.slice(7)}`, { value: +hs.toFixed(2), limit: +(TH.guardFactor * hb).toFixed(2), base: +hb.toFixed(2), n: active, minN: TH.minActiveHours, events: v.since, minEv: TH.guardMinN, stat: { exposure: lh ? lh.since : spanH },
-        over: hb > 0 && hs > TH.guardFactor * hb, unit: lh ? '/lead-h' : '/h', detail: lh ? `per active lead-hour ${hs.toFixed(2)} vs ${hb.toFixed(2)} (${lh.since} lead-hours, ${lh.base} before)` : `per hour ${hs.toFixed(1)} vs ${hb.toFixed(1)}` });
+      // Count and hours come from the same lead-hours (m.delegationLead); an analysis without that split (hand-made input) keeps every denial.
+      const dl = lh && m.delegationLead ? m.delegationLead : null;
+      const ds = dl ? dl.since.inLead : v.since; const db = dl ? dl.base.inLead : v.base;
+      const hs = ds / (lh ? lh.since : spanH); const hb = db / (lh ? lh.base : m.span.base);
+      const left = dl && dl.since.outside ? `; ${dl.since.outside} denials from sessions that started no worker in that hour left out` : '';
+      add(`guard:${k.slice(7)}`, { value: +hs.toFixed(2), limit: +(TH.guardFactor * hb).toFixed(2), base: +hb.toFixed(2), n: active, minN: TH.minActiveHours, events: ds, minEv: TH.guardMinN, stat: { exposure: lh ? lh.since : spanH },
+        over: hb > 0 && hs > TH.guardFactor * hb, unit: lh ? '/lead-h' : '/h', detail: lh ? `per active lead-hour ${hs.toFixed(2)} vs ${hb.toFixed(2)} (${lh.since} lead-hours, ${lh.base} before)${left}` : `per hour ${hs.toFixed(1)} vs ${hb.toFixed(1)}` });
       continue;
     }
     const ps = v.per100spawns.since; const pb = v.per100spawns.base;
