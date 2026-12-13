@@ -13,8 +13,10 @@
 // gone and the state has moved on).
 //
 // git_brief (default true) is the trial switch: `false`, or
-// CLAUDE_PLUGIN_OPTION_GIT_BRIEF=0 in the environment, makes this hook do
-// nothing at all (no git call, no output, no telemetry row).
+// CLAUDE_PLUGIN_OPTION_GIT_BRIEF=0 in the environment, or a feature holdout
+// for the session, makes this hook do nothing at all (no git call, no output,
+// no telemetry row). The hook reads its payload before it asks for the option,
+// because the holdout is decided from the payload's session id.
 //
 // Telemetry, telemetry/git-brief.jsonl: one `inject-session` or
 // `inject-subagent` row per run, with the characters injected (0 when there
@@ -37,9 +39,11 @@ const evIdx = argv.indexOf('--event');
 const EVENT = evIdx >= 0 ? argv[evIdx + 1] : undefined;
 
 try {
+  // The payload first: opt() decides the feature holdout from the session id readStdin() saw, so an
+  // opt('git_brief') before it never sees a held-out session (0.36.20).
+  const p = readStdin();
   if (!opt('git_brief', true)) passthrough();
   if (EVENT !== 'session-start' && EVENT !== 'subagent-start') passthrough();
-  const p = readStdin();
   // SessionStart also fires inside a subagent that compacts; the lead's line is
   // not re-injected there (the subagent-start event already gave it one).
   if (EVENT === 'session-start' && sessionIsSubagent(p)) passthrough();
