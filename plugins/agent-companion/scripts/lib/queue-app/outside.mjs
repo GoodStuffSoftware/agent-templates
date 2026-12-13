@@ -273,9 +273,12 @@ function pathCandidates(cmd) {
   return out;
 }
 
-function makeProjectFinder({ fsx, homeDir, systemRoot, now }) {
+const PROJECT_TTL_MS = 5 * 60_000; // an answer about a folder is kept this long
+const PROJECT_CACHE_MAX = 5000;
+
+export function makeProjectFinder({ fsx, homeDir, systemRoot, now }) {
   const home = lowerNorm(homeDir).replace(/\/+$/, '');
-  const cache = new Map(); // dir -> {name, at}
+  const cache = new Map(); // dir -> {name, at}; kept between readings by the sampler
   const skip = (p) => {
     const l = lowerNorm(p);
     const root = lowerNorm(systemRoot).replace(/\/+$/, '');
@@ -287,10 +290,12 @@ function makeProjectFinder({ fsx, homeDir, systemRoot, now }) {
   };
   const repoName = (dir) => {
     const hit = cache.get(dir);
-    if (hit && now() - hit.at < 30_000) return hit.name;
+    if (hit && now() - hit.at < PROJECT_TTL_MS) return hit.name;
     let name = null;
     let d = dir;
+    const walked = [];
     for (let i = 0; i < 40 && d; i += 1) {
+      walked.push(d);
       if (home && lowerNorm(d).replace(/\/+$/, '') === home) break; // the home folder is never a project
       const g = d.endsWith('/') ? `${d}.git` : `${d}/.git`;
       if (fsx.exists(g)) {
@@ -309,8 +314,9 @@ function makeProjectFinder({ fsx, homeDir, systemRoot, now }) {
       if (!up || up === d) break;
       d = up;
     }
-    if (cache.size > 5000) cache.clear();
-    cache.set(dir, { name, at: now() });
+    if (cache.size + walked.length > PROJECT_CACHE_MAX) cache.clear();
+    const at = now();
+    for (const w of walked) cache.set(w, { name, at }); // every folder on the way up has the same answer
     return name;
   };
   return (cmd) => {
@@ -403,7 +409,7 @@ export function createSessionLookup({ claudeHome = null, homeDir = os.homedir(),
 export function computeOutside({
   prevRows, curRows, spanMs, at, cpuPrev = null, cpuCur = null, leasePids = [], ownPids = [], never = [],
   platform = process.platform, systemRoot = process.env.SystemRoot || 'C:\\Windows', homeDir = os.homedir(),
-  fsx = realFsx, now = Date.now, totalCores = null, prevAt = null, sessions = null,
+  fsx = realFsx, now = Date.now, totalCores = null, prevAt = null, sessions = null, findProject: findProjectIn = null,
 }) {
   const total = totalCores ?? (cpuCur?.length || os.availableParallelism?.() || 1);
   const rows = curRows.filter((r) => Number.isInteger(r.pid) && r.pid > 0);
@@ -484,7 +490,7 @@ export function computeOutside({
     return (r) => up(r, 0);
   })();
 
-  const findProject = makeProjectFinder({ fsx, homeDir, systemRoot, now });
+  const findProject = findProjectIn ?? makeProjectFinder({ fsx, homeDir, systemRoot, now });
   const projectMemo = new Map();
   const projectOf = (r, depth = 0) => {
     if (projectMemo.has(r.pid)) return projectMemo.get(r.pid);
@@ -634,6 +640,7 @@ export function createOutsideSampler({
   maxSpanMs = 30_000, minSpanMs = 400, exitHook = true, sessions = null, claudeHome = null, env = process.env,
 } = {}) {
   const sessionLookup = sessions ?? createSessionLookup({ claudeHome, homeDir, env, now });
+  const findProject = makeProjectFinder({ fsx, homeDir, systemRoot, now }); // one for the sampler: its answers outlive a reading
   let live = helper;
   let baseline = null; // {rows, at, cpu}
   let last = null; // the last good view, handed back for a call that comes right after it
@@ -697,7 +704,7 @@ export function createOutsideSampler({
     const ownPids = [pid, live?.pid].filter(Number.isInteger);
     const view = computeOutside({
       prevRows: base.rows, curRows: b.rows, spanMs: b.at - base.at, at: b.at, prevAt: base.at, cpuPrev: base.cpu, cpuCur: b.cpu,
-      leasePids, ownPids, never, platform, systemRoot, homeDir, fsx, now, totalCores: b.cpu?.length || total, sessions: sessionLookup,
+      leasePids, ownPids, never, platform, systemRoot, homeDir, fsx, now, totalCores: b.cpu?.length || total, sessions: sessionLookup, findProject,
     });
     view.readMs = Math.max(0, now() - started);
     last = view;

@@ -691,3 +691,36 @@ test('a group of a shared runtime (Node.js, Chrome is not one) is marked shared;
   assert.equal(group(v, 'app:shop sync agent').shared, undefined);
   assert.equal(group(v, 'agents:shop-app').shared, undefined);
 });
+
+// ---------------------------------------------------------------- the project lookup keeps its answers
+
+const countingFs = () => {
+  const calls = { n: 0 };
+  const inner = fakeFs(['C:/work/shop-app/.git']);
+  return { calls, fsx: { exists: (p) => { calls.n += 1; return inner.exists(p); }, isFile: (p) => inner.isFile(p), read: (p) => inner.read(p) } };
+};
+
+test('project lookup: answers survive from one reading to the next, 600 agent processes ask the disk for next to nothing', async () => {
+  const { calls, fsx } = countingFs();
+  const c = { t: T0 };
+  const claude = row(900, 1, 'claude.exe', T0, { cmd: 'claude.exe --resume session-one' });
+  const agents = [claude, ...Array.from({ length: 600 }, (_, i) => row(1000 + i, 900, 'node.exe', T0 + 10, { cmd: `node C:/work/shop-app/pkg${i % 40}/deep/er/run.js` }))];
+  const sampler = createOutsideSampler({
+    snapshot: async () => { c.t += 20; return agents; }, cpus: () => cpuTimes(2, T_A), sleep: async (ms) => { c.t += ms; },
+    exitHook: false, ...common, fsx, now: () => c.t,
+  });
+  const v1 = await sampler.sample({ leasePids: [] });
+  assert.equal(v1.ok, true);
+  assert.ok(calls.n > 0);
+  const first = calls.n;
+  assert.ok(first <= 40 * 6, `first reading: ${first}`); // one walk per folder, not one per process
+  c.t += 5000;
+  calls.n = 0;
+  await sampler.sample({ leasePids: [] });
+  assert.equal(calls.n, 0);
+  // after a few minutes the answers are asked for again
+  c.t += 6 * 60_000;
+  await sampler.sample({ leasePids: [] });
+  assert.ok(calls.n > 0 && calls.n <= first);
+  sampler.close();
+});
