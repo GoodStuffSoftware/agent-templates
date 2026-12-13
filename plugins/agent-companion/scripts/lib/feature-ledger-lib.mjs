@@ -484,15 +484,24 @@ export const TRIAL_SANE_FACTOR = 10;
 // power.note) that the status line and the page show: someone must look for the reason. The 99% interval is the 90% bootstrap interval
 // widened by z99/z90 on each side of the difference (a bootstrap of a few hundred draws is too coarse at the 0.5% tail).
 const Z90 = 1.645; const Z99 = 2.576;
+// A trial driven by a counter resamples the counter. With the counter at 0 in nearly every session the interval is as narrow as the data
+// (no width at all when it is 0 everywhere), so the sample reads as precise when it measured nothing: 0 events in 14 sessions cannot
+// rule out a true rate of about 3 in 14 (rule of three). Five sessions with an event, both arms together, is the least that gives the
+// resampled interval a width worth reading.
+export const TRIAL_MIN_EVENT_SESSIONS = 5;
 export const TRIAL_FAR = 2; // "far bigger": more than this many times the size that matters
-export function trialPower({ diff = null, lo, hi, controlMean, nT, minTreated, size = null }) {
-  const mde = Number.isFinite(lo) && Number.isFinite(hi) ? (hi - lo) / 2 : null;
+export function trialPower({ diff = null, lo, hi, controlMean, nT, minTreated, size = null, eventSessions = null }) {
+  const width = Number.isFinite(lo) && Number.isFinite(hi) ? (hi - lo) / 2 : null;
+  // too few sessions with an event (counter trials), or an interval without width: no smallest difference is known, so none is shown
+  const rare = eventSessions != null && eventSessions < TRIAL_MIN_EVENT_SESSIONS ? { sessions: eventSessions, needed: TRIAL_MIN_EVENT_SESSIONS } : null;
+  const flat = width != null && !(width > 0);
+  const mde = rare || flat ? null : width;
   const known = !!(size && size.value > 0);
   const matter = known ? size.value : Number.isFinite(controlMean) ? Math.abs(controlMean) * TRIAL_DEFAULT_SIZE : null;
-  const powered = mde != null && matter != null && mde <= matter;
+  const powered = !rare && mde != null && matter != null && mde <= matter;
   const raw = mde != null && matter > 0 && nT > 0 ? Math.ceil(nT * (mde / matter) ** 2) : null;
   const reachable = powered || (raw != null && raw <= TRIAL_SANE_FACTOR * minTreated);
-  const out = { mde, size: matter, size_source: known ? size.source : 'default', powered, needed_treated: powered ? nT : reachable ? Math.max(raw, nT) : null, reachable, unexplained: null, note: null };
+  const out = { mde, size: matter, size_source: known ? size.source : 'default', powered, needed_treated: powered ? nT : reachable ? Math.max(raw, nT) : null, reachable, unexplained: null, note: null, rare, flat: flat && !rare };
   if (!powered && mde != null && matter != null && Number.isFinite(diff)) {
     const k = Z99 / Z90; const lo99 = diff - k * (diff - lo); const hi99 = diff + k * (hi - diff);
     if ((lo99 > 0 || hi99 < 0) && Math.abs(diff) > TRIAL_FAR * matter) {
@@ -505,6 +514,8 @@ export function trialPower({ diff = null, lo, hi, controlMean, nT, minTreated, s
 const unitsText = (x) => (x == null ? '-' : Math.abs(x) >= 100 ? String(Math.round(x)) : Math.abs(x) >= 1 ? x.toFixed(1) : x.toFixed(2));
 const SIZE_WORDS = { cost: "the feature's measured cost", saving: 'its estimated saving', default: 'the default, 2% of a normal session' };
 function cantTellReason(what, p, nT, nC) {
+  if (p.rare) return `${what}: ${nT} treated, ${nC} control sessions, can't tell: the event was seen in ${p.rare.sessions} session${p.rare.sessions === 1 ? '' : 's'}; at least ${p.rare.needed} are needed`;
+  if (p.flat) return `${what}: ${nT} treated, ${nC} control sessions, can't tell: the sample has no spread, so it cannot show how large a difference it could miss`;
   const need = p.needed_treated != null ? `about ${p.needed_treated} held-out sessions would show it` : 'no reachable number of sessions would show it';
   return `${what}: ${nT} treated, ${nC} control sessions, can't tell: the smallest difference this sample can show is ${unitsText(p.mde)} units per session, the size that matters is ${unitsText(p.size)} (${SIZE_WORDS[p.size_source] || p.size_source}); ${need}${p.note ? `; ${p.note}` : ''}`;
 }
@@ -694,7 +705,7 @@ function outcomeEstimate({ treated, control, ids, o, reviews, costPct, total, n 
   const sv = { share_pct: share(sc(d.diff)), lo_pct: share(sc(d.lo)), hi_pct: share(sc(d.hi)) };
   const net = (x) => (x == null ? null : x - costPct);
   return {
-    counter, report_only: !!o.placeholder, kind: rate ? 'rate' : 'count', unit_each: unit, unit_source: measured ? 'measured' : 'registry', treated_n: t.length, control_n: c.length,
+    counter, event_sessions: both.filter((s) => cnt(s) > 0).length, report_only: !!o.placeholder, kind: rate ? 'rate' : 'count', unit_each: unit, unit_source: measured ? 'measured' : 'registry', treated_n: t.length, control_n: c.length,
     treated_mean: d.treated_mean, control_mean: d.control_mean, control_units: sc(d.control_mean), diff: sc(d.diff), lo: sc(d.lo), hi: sc(d.hi),
     saving: sv, cost_pct: costPct, net: { share_pct: net(sv.share_pct), lo_pct: net(sv.lo_pct), hi_pct: net(sv.hi_pct) },
   };
@@ -735,7 +746,7 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
     // can the sample show an effect of the size that matters? (trialPower); the driver's own interval, in units per session
     // the default size is a share of a normal session's usage, also when an outcome counter drives (its own mean is only part of a session)
     const drv = driven ? { lo: oc.lo, hi: oc.hi, controlMean: u.control_mean } : { lo: u.lo, hi: u.hi, controlMean: u.control_mean };
-    const power = dd == null ? null : trialPower({ ...drv, diff: dd, nT, minTreated, size: sizeOf(id, control.map((s) => ids.get(s))) });
+    const power = dd == null ? null : trialPower({ ...drv, diff: dd, nT, minTreated, eventSessions: driven ? oc.event_sessions : null, size: sizeOf(id, control.map((s) => ids.get(s))) });
     const cant = enough && power && !power.powered;
     const skew = enough && leftOut.skewed; // the arms lost different shares of their sessions: the sessions kept are not alike
     const mature = enough && !cant && !skew; // 'mature' = the trial may give a verdict; a trial that cannot tell is not done
