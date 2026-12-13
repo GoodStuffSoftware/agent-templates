@@ -21,7 +21,7 @@ import { createHash } from 'node:crypto';
 import { constants as osConstants, setPriority } from 'node:os';
 import { stateRootPath, opt } from '../../../hooks/lib/context.mjs';
 import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable, takeLock, dropLock, lockHolder, lockPath, touchLock, adoptLock, breakStale, viewTokenizerStale, LOCK_STALE_MS } from './db.mjs';
-import { reindexView, prepareViewListing, startBuildingView, PassStopped, filesMissingContent, prepareContentJobs, storePreparedContent, reindexPaths, reindexRoots, refillPrepare, refillWrite, refillNeedsWrite, refillCounts, REFILL_BATCH } from './indexer.mjs';
+import { reindexView, prepareViewListing, startBuildingView, PassStopped, filesMissingContent, prepareContentJobs, storePreparedContent, reindexPaths, reindexRoots, refillPrepare, refillWrite, refillNeedsWrite, refillCounts, isStaleRow, REFILL_BATCH } from './indexer.mjs';
 import { ensureGrammarsBackoff, grammarStatus, noNet, writeParseFailures } from './grammars.mjs';
 import { removeLegacyCodeGraph } from './sweep.mjs';
 import { normPath, readHead } from './repos.mjs';
@@ -264,6 +264,9 @@ export async function grammarStep(opts = {}) {
   } catch { return null; }
 }
 
+// Rows a refill can take: files without symbols, plus rows read again because their language's queries changed (indexer.mjs isStaleRow).
+const workOf = (c) => c.pending + c.reread;
+
 /** Rows of symbol work a refill could take right now (0 when no grammar is installed). Read-only; never throws. */
 export function refillPending(opts = {}) {
   return refillWork(opts).pending;
@@ -281,7 +284,7 @@ export function refillWork(opts = {}) {
     db = openCodeDb({ readOnly: true, ...(opts.dbPath ? { path: opts.dbPath } : {}) });
     const c = refillCounts(db, st.languages);
     const allowed = !st.complete && (opts.now ?? Date.now()) >= st.state.nextAt && (opts.noNet !== undefined ? !opts.noNet : !noNet());
-    return { pending: c.pending, fetchDue: c.waiting > 0 && allowed };
+    return { pending: workOf(c), fetchDue: c.waiting > 0 && allowed };
   } catch { return none; } finally { closeDb(db); }
 }
 
@@ -335,10 +338,11 @@ async function runRefill(job, opts) {
     const blocked = {};
     const filled = new Set();
     const cursors = new Map(); // a row visited and left waiting is not met again in this slice, so a slice always ends
-    let remaining = refillCounts(db, languages).pending;
+    let remaining = workOf(refillCounts(db, languages));
     let activeFrom = t0; // when the current batch started working (the last pause ended)
     let lockBusy = false;
     let orphans = 0; // rows met in this slice that no live view holds (file changed, moved, deleted, drive away): no slice can fill them until the file is back
+    let rereadOrphans = 0; // the same for rows that wait to be read again (they have symbols; the status line does not count them)
     while (remaining > 0 && Date.now() - t0 < budget) {
       // A slice whose driver was stopped (by pid) stops too: a new driver starts the next one, and two fills never run side by side.
       if (job.driverPid && !pidAlive(job.driverPid)) { log('refill: its driver is gone, stopping'); break; }
@@ -350,7 +354,7 @@ async function runRefill(job, opts) {
         log(`refill: the parser for ${lang} does not load (${why}); its files wait, work on it stops for this slice`);
       }
       if (!prep.picked) break;
-      for (const j of prep.jobs) if (j.kind === 'none') orphans++;
+      for (const j of prep.jobs) if (j.kind === 'none') { if (isStaleRow(j.c)) rereadOrphans++; else orphans++; }
       if (refillNeedsWrite(prep.jobs)) {
         const deadline = Date.now() + wait;
         let held = takeLock({ kind: 'refill' }, lp);
@@ -363,19 +367,20 @@ async function runRefill(job, opts) {
         finally { undo(); dropLock(lp); const h = Date.now() - lockT0; tot.lockMs += h; tot.lockMaxMs = Math.max(tot.lockMaxMs, h); heldMs = h; }
         tot.files += r.filled; tot.failed += r.failed; tot.retry += r.retry; tot.symbols += r.symbols; tot.batches++;
         for (const j of prep.jobs) if (j.kind === 'ok') filled.add(j.c.lang);
-        remaining = refillCounts(db, languages).pending;
+        remaining = workOf(refillCounts(db, languages));
         // Rest in proportion to the hold, so the lock is taken about a quarter of the time at most (parse time already counts as rest).
         const pause = refillPause(heldMs, Date.now() - activeFrom, opts.gapMs ?? VIEWS_GAP_MS);
         await sleep(pause);
         activeFrom = Date.now();
-      } else remaining = refillCounts(db, languages).pending;
+      } else remaining = workOf(refillCounts(db, languages));
     }
     try { writeParseFailures(opts.grammars?.dir, { set: blocked, clear: [...filled].filter((l) => !blocked[l]) }); } catch { /* best effort */ }
     // What still waits after this slice, blocked languages included: the driver keeps its note while there is any. `progress` is what the driver
     // chains on: files filled or marked tried (a file that only counts one more time-limit slice, or only waits, is no progress).
     // `remaining` is what a restart can still improve: rows no live view holds are left out (they are `orphans`), so they never keep the note.
-    const pendingNow = refillCounts(db, st.languages).pending;
-    const waiting = Math.max(0, pendingNow - orphans);
+    const nowCounts = refillCounts(db, st.languages);
+    const pendingNow = nowCounts.pending;
+    const waiting = Math.max(0, workOf(nowCounts) - orphans - rereadOrphans);
     return { ran: true, results: [{ files: tot.files, failed: tot.failed, symbols: tot.symbols, batches: tot.batches, lockMs: tot.lockMs, lockMaxMs: tot.lockMaxMs, ms: Date.now() - t0, retry: tot.retry, blocked: Object.keys(blocked), lockBusy }], remaining: waiting, orphans: Math.min(orphans, pendingNow), progress: tot.files + tot.failed };
   } catch (e) {
     log(`job refill failed: ${String(e?.message || e).slice(0, 200)}`);

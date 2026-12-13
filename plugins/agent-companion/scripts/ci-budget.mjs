@@ -504,7 +504,7 @@ function reapOrphanPass(ctx, why, table = null) {
 }
 
 // Environment config, then explicit options on top, plus the injectable seams.
-function makeCtx(o = {}) {
+export function makeCtx(o = {}) {
   const cfg = resolveBudgetConfig(o.env ?? process.env, { cores: o.cores ?? availableParallelism() });
   const ctx = { ...cfg };
   for (const k of CTX_KEYS) if (o[k] !== undefined) ctx[k] = o[k];
@@ -724,8 +724,8 @@ function staleReason(ctx, e) {
 // call ctx.procStart (one process-table call). Returns { pid, startedAt } or null (unverified: the
 // stale rule releases it as before).
 const LIVE_SLACK_MS = 5000;
-function verifiedLive(ctx, e, ask) {
-  const file = join(ctx.dir, `lease-${e.id}.live`);
+function verifiedLive(ctx, e, ask, cacheFile) {
+  const file = cacheFile ?? join(ctx.dir, `lease-${e.id}.live`);
   const grant = num(e.startedAt) || num(e.createdAt);
   const fits = (s) => Number.isFinite(s) && s > 0 && grant > 0 && s <= grant + LIVE_SLACK_MS;
   const d = readJson(file);
@@ -979,6 +979,26 @@ function pauseOf(ctx, d) {
 }
 function readPause(ctx, file) { return pauseOf(ctx, readJson(file)); }
 
+// hold-<session>.json {by, at, until}: written by "hold --until"; a job of that session reads it once when it queues and writes its own
+// ticket-<id>.paused with the same end time (the pause path above). "resume" removes it. Older versions never look at it.
+const HOLD_SESSION_RE = /^[A-Za-z0-9_-]{1,80}$/;
+const holdFileOf = (dir, session) => join(dir, `hold-${session}.json`);
+// The live hold in `file`, or null. A file that parses and is past its time is removed here (the next command that meets it).
+function readHoldPeek(ctx, file) {
+  const d = readJson(file);
+  if (!d || typeof d !== 'object') return null;
+  const until = Math.min(num(d.until), num(d.at) + MAX_PAUSE_MS);
+  return until > ctx.now() ? { by: typeof d.by === 'string' ? d.by : '', at: num(d.at), until } : null;
+}
+function liveHold(ctx, file) {
+  const d = readJson(file);
+  if (!d || typeof d !== 'object') return null;
+  const until = Math.min(num(d.until), num(d.at) + MAX_PAUSE_MS);
+  if (until > ctx.now()) return { by: typeof d.by === 'string' ? d.by : '', at: num(d.at), until };
+  tryUnlink(file);
+  return null;
+}
+
 // ---- queue controls (ctl 1)
 // New tickets and leases carry ctl: 1 (a lease also tid, the id of the ticket it came from). A ticket without ctl belongs to a
 // runner from an older version: it obeys a pause and nothing else. The queue app writes one small file per action next to the
@@ -991,7 +1011,7 @@ function readPause(ctx, file) { return pauseOf(ctx, readJson(file)); }
 export const CTL_VERSION = 1;
 export const OPERATOR = 'operator';
 export const OPERATOR_STOP_GROUP = 'operator-stop'; // the reservation the queue app writes to stop new jobs (its own, never lifted by unreserve)
-const TICKET_SIDE_EXTS = ['paused', 'passed', 'shadow', 'order', 'cancel'];
+const TICKET_SIDE_EXTS = ['paused', 'passed', 'shadow', 'order', 'cancel', 'live'];
 const ticketSideFiles = (dir, id) => TICKET_SIDE_EXTS.map((x) => join(dir, `ticket-${id}.${x}`));
 // The ticket and every file next to it: the one place that knows the list (normal removal, sweep and put-back all use it).
 function dropTicketFiles(dir, id) {
@@ -1046,6 +1066,19 @@ function restoreCtl(ctx, id, cache) {
   if (orderOf(cache.order)) put('order', cache.order);
   return wrote;
 }
+// A ticket of a living wrapper that carries an operator control the sweep must not take (see readState).
+// The pid must be the very process that queued the ticket (its start is no later than the ticket, as for a lease), not only a
+// number another program has taken over since: such a ticket is swept at once. The start is cached in ticket-<id>.live; only a
+// sweep (ask) calls the process table.
+function ctlHolds(ctx, e, ask) {
+  if (!e.ctl && !e.paused) return false;
+  if (!(e.cancel || e.paused || e.sortAt > 0 || e.front)) return false;
+  const hb = Math.max(num(e.heartbeatAt), num(e.createdAt));
+  if (!(ctx.now() - hb < MAX_PAUSE_MS)) return false;
+  return Boolean(verifiedLive(ctx, e, ask, join(ctx.dir, `ticket-${e.id}.live`)));
+}
+// The job's own entry among the tickets the sweep left out of the live list (stale, kept for a control on it).
+const ownStale = (state, id) => (state.stale ?? []).find((s) => s.type === 'ticket' && s.id === id) ?? null;
 const ctlCacheOf = (e) => (e && (e.pauseRaw || e.orderRaw) ? { pause: e.pauseRaw ?? null, order: e.orderRaw ?? null } : null);
 
 // The reservation (if any) that keeps a request with `group` from taking one of `names` now.
@@ -1097,7 +1130,12 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
   const leaseIds = new Set(); const ticketIds = new Set(); const endedLeases = [];
   const listed = new Set(names); // a ticket's pause and order files are read only when this listing shows them (one that appears later is seen at the next poll)
   const legacy = readLegacy(ctx);
-  const stop = listed.has('operator-stop.json') ? stopOf(ctx, readJson(join(ctx.dir, 'operator-stop.json'))) : null;
+  let stop = null;
+  if (listed.has('operator-stop.json')) {
+    const stopRec = readJson(join(ctx.dir, 'operator-stop.json'));
+    stop = stopOf(ctx, stopRec);
+    if (!stop && reclaim && stopRec && typeof stopRec === 'object') tryUnlink(join(ctx.dir, 'operator-stop.json')); // expired: the next command that meets it removes it
+  }
   for (const name of names) {
     let m = /^lease-([0-9a-f]+)\.json$/.exec(name);
     if (m) {
@@ -1244,7 +1282,8 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
       e.passedFile = join(ctx.dir, `ticket-${m[1]}.passed`); { const pr = readPassed(e.passedFile); e.passed = pr.count; e.lastShadowAt = pr.shadowAt; }
       e.paused = Boolean(pause); e.pausedBy = pause ? pause.by : ''; e.pausedUntil = pause ? pause.until : null;
       // Queue controls: only a ticket that carries ctl (a runner that reads them) takes an order; any ticket obeys a pause.
-      e.ctl = num(d.ctl) >= CTL_VERSION ? CTL_VERSION : 0;
+      // A full run cannot be controlled in this release (its wrapper does not read the files): no ctl, whatever the ticket says.
+      e.ctl = d.kind === 'run' && num(d.ctl) >= CTL_VERSION ? CTL_VERSION : 0;
       e.orderRaw = e.ctl && listed.has(`ticket-${m[1]}.order`) ? readJson(join(ctx.dir, `ticket-${m[1]}.order`)) : null;
       e.cancel = e.ctl && listed.has(`ticket-${m[1]}.cancel`) ? cancelOf(readJson(join(ctx.dir, `ticket-${m[1]}.cancel`))) : null;
       const ord = orderOf(e.orderRaw);
@@ -1252,7 +1291,10 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
       const why = staleReason(ctx, e);
       if (why) {
         staleEntries.push({ ...e, type: 'ticket', stale: why });
-        if (reclaim) {
+        // A frozen wrapper (live pid, stale heartbeat) keeps its ticket while the operator's cancel, pause or order is on it: the
+        // sweep would take the file with the control, and the job would run on as if it had never been given. Up to the pause cap.
+        const keepControlled = why === 'heartbeat is stale' && ctlHolds(ctx, e, reclaim);
+        if (reclaim && !keepControlled) {
           if (dropFile(file, ...ticketSideFiles(ctx.dir, m[1]))) {
             reclaimed.push({ type: 'ticket', pid: e.pid, worktree: e.worktree, why });
             noteClear(ctx, e, 'ticket', ruleFor(why, 'ticket'), { why, pid: e.pid, ...(num(e.createdAt) > 0 ? { enqueuedAt: num(e.createdAt), waitedMs: Math.max(0, ctx.now() - num(e.createdAt)) } : {}) });
@@ -1447,6 +1489,7 @@ function withAdmit(ctx, fn) {
   for (let turn = 1; ; turn += 1) {
     try { return withAdmitOnce(ctx, fn); } catch (err) {
       if (err.code !== 'EADMITLOST' || turn >= ADMIT_LOST_TRIES) throw err;
+      if (ctx.lockDeadline && Date.now() > ctx.lockDeadline) { const b = new Error('ci-budget: the queue lock was busy'); b.code = 'EADMITBUSY'; throw b; }
     }
   }
 }
@@ -1454,6 +1497,7 @@ function withAdmitOnce(ctx, fn) {
   const file = join(ctx.dir, 'admit.lock');
   const token = newId();
   for (let tries = 0; ; tries += 1) {
+    if (ctx.lockDeadline && Date.now() > ctx.lockDeadline) { const b = new Error('ci-budget: the queue lock was busy'); b.code = 'EADMITBUSY'; throw b; }
     try {
       writeFileSync(file, JSON.stringify({ pid: ctx.pid, at: ctx.now(), token }), { flag: 'wx' });
       break;
@@ -2136,11 +2180,12 @@ function acquireFull(ctx, opts) {
   const id = newId();
   const ticketFile = join(ctx.dir, `ticket-${id}.json`);
   const ticket = {
-    id, pid: ctx.pid, createdAt: begin, heartbeatAt: begin, repo: ctx.repo, worktree: ctx.worktree, kind: 'full', desired, ctl: CTL_VERSION,
+    id, pid: ctx.pid, createdAt: begin, heartbeatAt: begin, repo: ctx.repo, worktree: ctx.worktree, kind: 'full', desired,
     ...(ctx.project ? { project: ctx.project } : {}), ...(ctx.session ? { session: ctx.session } : {}),
   };
   writeFileSync(ticketFile, JSON.stringify(ticket), { flag: 'wx' });
   const unregister = register(ctx, () => dropTicketFiles(ctx.dir, id));
+  let stopExcluded = 0; let stopTickAt = begin; let stopWas = false;
   let lastAnnounce = -Infinity;
   let announced = false;
   let external = 0;
@@ -2153,7 +2198,9 @@ function acquireFull(ctx, opts) {
       }
       // The box queue: full runs and resource-queue runs that need box units. A
       // ticket for a named resource only does not order (or block) a full run.
-      let boxQueue = state.tickets.filter(usesBox);
+      // A ticket ahead of us that is paused (by the operator or a session) is passed over, as a resource run passes it over.
+      const inLine = (t) => t.id === id || !t.paused;
+      let boxQueue = state.tickets.filter(usesBox).filter(inLine);
       let pos = boxQueue.findIndex((t) => t.id === id);
       if (pos >= 0) ctlCache = ctlCacheOf(boxQueue[pos]);
       if (pos < 0) { // our ticket was reclaimed during a freeze: put it back, keeping its place (and its pause and order)
@@ -2161,7 +2208,7 @@ function acquireFull(ctx, opts) {
         try { writeFileSync(ticketFile, JSON.stringify({ ...ticket, heartbeatAt: ctx.now() }), { flag: 'wx' }); } catch { /* raced */ }
         if (restored) {
           state = readState(ctx, { reclaim: false });
-          boxQueue = state.tickets.filter(usesBox);
+          boxQueue = state.tickets.filter(usesBox).filter(inLine);
           pos = boxQueue.findIndex((t) => t.id === id);
         }
         if (pos < 0) pos = placeAmong(boxQueue, { ...ticket, ...(orderOf(ctlCache?.order) ?? {}) });
@@ -2181,7 +2228,7 @@ function acquireFull(ctx, opts) {
           const got = withAdmit(ctx, () => {
             const s = readState(ctx, { reclaim: true });
             if (s.stop) return null; // stopped by the operator
-            const sq = s.tickets.filter(usesBox);
+            const sq = s.tickets.filter(usesBox).filter(inLine);
             if (!sq.length || sq[0].id !== id) return null;
             const tt = totals(ctx, s);
             if (tt.fullCount >= ctx.maxFull) return null;
@@ -2210,7 +2257,10 @@ function acquireFull(ctx, opts) {
         const head = boxQueue[0] ?? {};
         why = `queue position ${pos + 1} of ${boxQueue.length}; head is pid ${head.pid} in ${head.worktree}`;
       }
-      if (ctx.now() - begin >= ctx.queueMaxWaitMs && !state.stop) { // no unbounded wait: go on with one worker, over budget (not while stopped)
+      const waitTick = ctx.now(); // time stopped by the operator does not count toward the bounded wait (no burst when the stop ends)
+      if (stopWas) stopExcluded += waitTick - stopTickAt;
+      stopTickAt = waitTick; stopWas = Boolean(state.stop);
+      if (waitTick - begin - stopExcluded >= ctx.queueMaxWaitMs && !state.stop) { // no unbounded wait: go on with one worker, over budget (not while stopped)
         const lease = withAdmit(ctx, () => {
           if (readState(ctx, { reclaim: false }).stop) return null;
           const l = grantBoxLease(ctx, readState(ctx, { reclaim: false }), { kind: 'full', units: 1, label: opts.label ?? '', waitedMs: ctx.now() - begin, tid: id }, { overCapacity: true });
@@ -2243,6 +2293,7 @@ function acquireExpress(ctx, opts) {
   const begin = ctx.now();
   let lastAnnounce = -Infinity;
   let stopped = false;
+  let stopExcluded = 0; let stopTickAt = begin; let stopWas = false;
   for (;;) {
     const lease = withAdmit(ctx, () => {
       const s = readState(ctx, { reclaim: true });
@@ -2253,7 +2304,10 @@ function acquireExpress(ctx, opts) {
       return grantBoxLease(ctx, s, { kind: 'targeted', units: 1, label: opts.label ?? '', waitedMs: ctx.now() - begin });
     });
     if (lease) return lease;
-    if (ctx.now() - begin >= ctx.expressMaxWaitMs && !stopped) { // no unbounded wait: go on over budget
+    const waitTick = ctx.now(); // stopped time does not count toward the bounded wait
+    if (stopWas) stopExcluded += waitTick - stopTickAt;
+    stopTickAt = waitTick; stopWas = stopped;
+    if (waitTick - begin - stopExcluded >= ctx.expressMaxWaitMs && !stopped) { // no unbounded wait: go on over budget
       const forced = withAdmit(ctx, () => {
         const s = readState(ctx, { reclaim: false });
         if (s.stop) return null;
@@ -2571,7 +2625,7 @@ export function orderFreeExtra(ctx, state, now, free, need, ramOf, cpuOf) {
  * goes ahead when its charge, RAM and cpu fit in orderFreeExtra's spare, which holds for any release order and any duration. It
  * reserves nothing and does not count as a pass on the head (the pass cap guards the speculative passes only).
  */
-function evaluateFit(ctx, state, req, id, external, load = null) {
+export function evaluateFit(ctx, state, req, id, external, load = null) {
   const reasons = [];
   const now = ctx.now();
   const t = totals(ctx, state);
@@ -2655,8 +2709,12 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
   // The request waits behind head `e`: no pass counts. An aged head holding the queue is filed under 'queue' (not under the box),
   // so the display can say "behind <n>)".
   const holdBehind = (e, shared, headAged, laneBlocked) => {
-    const agedNote = !headAged ? '' : laneBlocked ? ` (aged; waits on ${laneBlocked})` : ' (waited past the aging limit, nothing goes ahead)';
+    // A head the operator moved says so: it is not there for having waited long.
+    const agedNote = e.front ? (laneBlocked ? ` (moved to the front by you; waits on ${laneBlocked})` : ' (moved to the front by you; it goes first)')
+      : !headAged ? (num(e.sortAt) > 0 ? ' (moved there by you)' : '')
+        : laneBlocked ? ` (aged; waits on ${laneBlocked})` : ' (waited past the aging limit, nothing goes ahead)';
     reasons.push({
+      order: true, // only the order keeps this request out when it is the one reason left (see shown below)
       resource: headAged ? 'queue' : shared[0], ...(headAged ? { kind: 'aged-head', behindId: e.id } : {}),
       text: `queued behind pid ${e.pid} (${shared.join(', ')})${agedNote}`,
     });
@@ -2830,8 +2888,12 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
   const rank = { blocked: 0, 'safe-extra': 0.5, 'lane-room': 0.6, room: 1, extra: 2, shadow: 3 };
   const top = passes.reduce((a, p) => (!a || rank[p.kind] > rank[a.kind] ? p : a), null);
   const shadows = passes.filter((p) => p.shadowAt > 0).map((p) => p.shadowAt);
+  // What to tell the operator: the limits this request fails by itself (cpu, box, memory, a named slot, a hold), with their numbers.
+  // "Behind <job>" only when nothing but the order keeps it out. Display only: admission above reads `reasons`, never `shown`.
+  // Cores are named only from the load the caller already holds (null: nothing is said about them).
+  const shown = reasons.some((r) => !r.order) ? reasons.filter((r) => !r.order) : reasons;
   return {
-    ok: reasons.length === 0, reasons, needsSample, policy, passed, passes, blockedBy: blockedBy.slice(0, 3), agedHead,
+    ok: reasons.length === 0, reasons, shown, needsSample, policy, passed, passes, blockedBy: blockedBy.slice(0, 3), agedHead,
     backfillKind: top ? top.kind : null, shadowAt: shadows.length ? Math.min(...shadows) : 0,
   };
 }
@@ -2944,6 +3006,13 @@ export async function acquireResources(opts = {}) {
     return failOpen('ticket-create', err, err.retriedMs ?? 0);
   }
   const unregister = register(ctx, dropTicket);
+  // A session's "hold --until" also covers the jobs it queues later: one read of one file, here, when the job queues (no read per poll).
+  if (ctx.session && HOLD_SESSION_RE.test(ctx.session)) {
+    try {
+      const h = liveHold(ctx, holdFileOf(ctx.dir, ctx.session));
+      if (h) putTicketSide(ctx, id, 'paused', { by: ctx.session, at: ctx.now(), until: h.until });
+    } catch { /* best effort: the job queues unpaused */ }
+  }
   let lastAnnounce = -Infinity; let lastPos = -1; let announced = false;
   let exclusiveLogged = false;
   // cloud_test_hint_min: one line per wait, once the queue has held this job that long (0 = off).
@@ -2965,7 +3034,12 @@ export async function acquireResources(opts = {}) {
       if (pos >= 0) ctlCache = ctlCacheOf(state.tickets[pos]);
       if (pos >= 0 && state.tickets[pos].cancel) throw cancelError(state.tickets[pos].cancel); // cancelled while it waited: nothing was granted
       if (pos < 0) { // reclaimed during a freeze: put it back, keeping its place (and its pause and order)
+        const kept = ownStale(state, id); // a ticket the sweep kept for a control on it (frozen past the limit, wrapper alive)
+        if (kept?.cancel) throw cancelError(kept.cancel);
+        if (kept) ctlCache = ctlCacheOf(kept) ?? ctlCache;
         const restored = restoreCtl(ctx, id, ctlCache); // before the ticket, so no poller sees it unpaused
+        if (kept) { try { writeAtomic(ctx, ticketFile, { ...ticket, heartbeatAt: ctx.now() }); } catch { /* raced */ } state = readState(ctx, { reclaim: false }); pos = state.tickets.findIndex((q) => q.id === id); }
+        else
         try { writeFileSync(ticketFile, JSON.stringify({ ...ticket, heartbeatAt: ctx.now() }), { flag: 'wx' }); } catch { /* raced */ }
         if (restored) { state = readState(ctx, { reclaim: false }); pos = state.tickets.findIndex((q) => q.id === id); }
         if (pos < 0) pos = placeAmong(state.tickets, { ...ticket, ...(orderOf(ctlCache?.order) ?? {}) });
@@ -2976,7 +3050,7 @@ export async function acquireResources(opts = {}) {
       const cachedLoad = req.box > 0 ? recentLoad(ctx) : null; // a request that cannot pass on the last sample skips the sample and the lock
       let sampleSeen = cachedLoad;
       const fit = cachedLoad ? evaluateFit(ctx, state, req, id, cachedLoad.external, cachedLoad) : evaluateFit(ctx, state, req, id, null);
-      let reasons = fit.reasons; let policy = fit.policy; let blk = fit.blockedBy;
+      let reasons = fit.reasons; let policy = fit.policy; let blk = fit.blockedBy; let shownNow = fit.shown;
       if (!reasons.length) {
         const load = req.box > 0 ? measureLoad(ctx) : null;
         sampleSeen = load;
@@ -2985,10 +3059,10 @@ export async function acquireResources(opts = {}) {
           const s = readState(ctx, { reclaim: true });
           // The cancel is decided here, under the same lock the setter takes: either it is on the ticket now and nothing is granted,
           // or the grant below completes (lease, then ticket gone) before the setter looks, and the setter refuses.
-          const mineNow = s.tickets.find((q) => q.id === id);
+          const mineNow = s.tickets.find((q) => q.id === id) ?? ownStale(s, id);
           if (mineNow?.cancel) return { cancelled: mineNow.cancel };
           const f = evaluateFit(ctx, s, req, id, external, load);
-          if (!f.ok) return { reasons: f.reasons, policy: f.policy, blockedBy: f.blockedBy };
+          if (!f.ok) return { reasons: f.reasons, shown: f.shown, policy: f.policy, blockedBy: f.blockedBy };
           const lease = grant(req.box, s, {
             backfilled: (f.passed ?? []).length > 0, backfillKind: f.backfillKind, shadowAt: f.shadowAt, agedHead: f.agedHead,
             ...(lastBlockedBy.length ? {} : { blockedBy: f.passed ?? [] }), // never blocked: the heads it went ahead of
@@ -3015,7 +3089,7 @@ export async function acquireResources(opts = {}) {
           return got.lease;
         }
         if (got.cancelled) throw cancelError(got.cancelled);
-        reasons = got.reasons; policy = got.policy; blk = got.blockedBy;
+        reasons = got.reasons; shownNow = got.shown; policy = got.policy; blk = got.blockedBy;
       }
       if (reasons.length) lastBlockedBy = blk ?? [];
       // Cpu-hold record: the first job in line, held by cores alone for over a minute: one row a minute from the sample this poll
@@ -3044,7 +3118,8 @@ export async function acquireResources(opts = {}) {
       if (!policy && waited >= maxWait) { // no unbounded wait: go on over budget, but never over an exclusive lane
         const over = withAdmit(ctx, () => {
           const s = readState(ctx, { reclaim: true });
-          if (s.tickets.find((q) => q.id === id)?.cancel) return { cancelled: s.tickets.find((q) => q.id === id).cancel };
+          const mc = (s.tickets.find((q) => q.id === id) ?? ownStale(s, id))?.cancel;
+          if (mc) return { cancelled: mc };
           if (s.stop) return { stopped: true }; // the bounded wait never starts a job while the operator has stopped new ones
           const held = namedHeld(s);
           const blocked = []; const overCap = [];
@@ -3064,7 +3139,7 @@ export async function acquireResources(opts = {}) {
         if (over.cancelled) throw cancelError(over.cancelled);
         if (over.lease) {
           unregister();
-          ctx.log(`resource-queue: waited ${Math.round(waited / 1000)} s (${reasons.map((r) => r.text).join('; ')}); `
+          ctx.log(`resource-queue: waited ${Math.round(waited / 1000)} s (${shownNow.map((r) => r.text).join('; ')}); `
             + `OVER-CAPACITY grant: running over budget${over.overCap.length ? ` and over the capacity of ${over.overCap.join(', ')}` : ''} `
             + `(CI_LOCAL_QUEUE_MAX_WAIT_MS=${ctx.queueMaxWaitMs}).`);
           return over.lease;
@@ -3084,7 +3159,7 @@ export async function acquireResources(opts = {}) {
             return l && Number.isFinite(l.busy) ? { busy: l.busy, ageMs: Math.max(0, ctx.now() - (lastLoads.get(ctx)?.at ?? ctx.now())) } : null;
           },
         });
-        ctx.log(`resource-queue: waiting, position ${pos + 1} of ${state.tickets.length || 1} (needs ${wantsText(req)}): ${exclusiveWait}${reasons.map((r) => r.text).join('; ')}`);
+        ctx.log(`resource-queue: waiting, position ${pos + 1} of ${state.tickets.length || 1} (needs ${wantsText(req)}): ${exclusiveWait}${shownNow.map((r) => r.text).join('; ')}`);
       }
       if (hintMs > 0 && !hinted && waited >= hintMs) {
         hinted = true; // decided once: no registry means no git call, now or on a later poll
@@ -3253,10 +3328,10 @@ export function resourceStatus(opts = {}) {
         project: q.project || q.repo || '', repo: q.repo || '', worktree: q.worktree || '', session: q.session || '',
         wants: { ...(req.box ? { [BOX]: q.kind === 'run' ? q.boxUnits : q.desired } : {}), ...req.named },
         ramMb: req.ramMb, createdAt: num(q.createdAt) || null, heartbeatAt: hb || null,
-        waitedMs: Math.max(0, now - num(q.createdAt)), blockedBy: [...new Set(fit.reasons.map((r) => r.resource))],
-        blockedReason: fit.reasons.map((r) => r.text).join('; '),
-        ...(fit.reasons.some((r) => r.resource === 'cpu') ? { cpuFree: fit.reasons.find((r) => r.resource === 'cpu').cpuFree } : {}),
-        ...(fit.reasons.some((r) => r.behindId) ? { behind: state.tickets.findIndex((x) => x.id === fit.reasons.find((r) => r.behindId).behindId) + 1 || null } : {}),
+        waitedMs: Math.max(0, now - num(q.createdAt)), blockedBy: [...new Set(fit.shown.map((r) => r.resource))],
+        blockedReason: fit.shown.map((r) => r.text).join('; '),
+        ...(fit.shown.some((r) => r.resource === 'cpu') ? { cpuFree: fit.shown.find((r) => r.resource === 'cpu').cpuFree } : {}),
+        ...(fit.shown.some((r) => r.behindId) ? { behind: state.tickets.findIndex((x) => x.id === fit.shown.find((r) => r.behindId).behindId) + 1 || null } : {}),
         group: q.group || '', paused: Boolean(q.paused), pausedBy: q.pausedBy || '', pausedUntil: q.pausedUntil ?? null,
         ctl: q.ctl ? CTL_VERSION : 0, sortAt: q.sortAt > 0 ? q.sortAt : null, front: Boolean(q.front),
         passedOver: fit.policy,
@@ -3282,6 +3357,16 @@ export function resourceStatus(opts = {}) {
       try { present = statSync(l.dir).isDirectory(); } catch { /* absent */ }
       return { resource: l.resource, dir: l.dir, present };
     });
+    // Active holds ("hold --until"): one line each. An expired file is removed by a status that sweeps.
+    const holds = [];
+    try {
+      for (const name of readdirSync(ctx.dir)) {
+        const hm = /^hold-([A-Za-z0-9_-]{1,80})\.json$/.exec(name);
+        if (!hm) continue;
+        const h = opts.sweep === false ? (() => { const d = readHoldPeek(ctx, join(ctx.dir, name)); return d; })() : liveHold(ctx, join(ctx.dir, name));
+        if (h) holds.push({ session: hm[1], at: h.at, until: h.until, remainingMs: Math.max(0, h.until - now) });
+      }
+    } catch { /* no ledger folder */ }
     let strays = null;
     if (opts.strays === true) {
       const heldNames = new Set([...Object.keys(held), ...(t.held > 0 ? [BOX] : [])]);
@@ -3299,13 +3384,17 @@ export function resourceStatus(opts = {}) {
         outsideCores: busyCores === null ? null : Math.round(Math.max(0, busyCores - our.ours) * 10) / 10,
         liveCapacity: liveOn(ctx),
       },
-      resources, queue, alerts, reservations, recentClears: recentClears(ctx.dir, { now }), legacyLocks, strays,
-      foreign: foreignSummary(state), stop: state.stop ? { at: state.stop.at, until: state.stop.until } : null,
+      resources, queue, alerts, reservations, holds, recentClears: recentClears(ctx.dir, { now }), legacyLocks, strays,
+      foreign: foreignSummary(state), stop: state.stop ? {
+        at: state.stop.at, until: state.stop.until,
+        // waiting jobs the stop may not hold: no ctl marker and either a full run or a request for named slots only (the box reservation covers the rest)
+        notCovered: state.tickets.filter((q) => !q.ctl && (q.kind !== 'run' || !usesBox(q))).length,
+      } : null,
     };
   } catch (err) {
     return {
       ...base, ok: false, error: String(err && err.message || err), dir: null, machine: null,
-      resources: [], queue: [], alerts: [], reservations: [], recentClears: [], legacyLocks: [], strays: null,
+      resources: [], queue: [], alerts: [], reservations: [], holds: [], recentClears: [], legacyLocks: [], strays: null,
       foreign: { count: 0, dirs: [] }, stop: null,
     };
   }
@@ -3393,6 +3482,9 @@ export function formatResourceStatus(st) {
       lines.push(`  ${r.resource} for group "${r.forGroup}", ${dur(r.remainingMs)} left${r.reason ? `  (${r.reason})` : ''}`
         + `  owner pid ${r.owner.pid || 'n/a'}${r.owner.session ? ` session ${r.owner.session.slice(0, 8)}` : ''}`);
     }
+  }
+  for (const h of st.holds ?? []) {
+    lines.push(`Hold: session ${h.session.slice(0, 8)} holds the jobs it queues until ${new Date(h.until).toISOString().slice(11, 16)} UTC (resume lifts it)`);
   }
   lines.push('');
   lines.push(`Queue (${st.queue.length}):`);
@@ -3510,7 +3602,11 @@ export function holdMine(opts = {}) {
   const now = ctx.now();
   const until = Math.min(Number.isFinite(Number(opts.until)) && Number(opts.until) > now ? Number(opts.until) : now + MAX_PAUSE_MS, now + MAX_PAUSE_MS);
   const ids = []; const skipped = [];
+  // Only an end time the caller gave covers later jobs; without one a hold is what it always was.
+  const untilGiven = Number.isFinite(Number(opts.until)) && Number(opts.until) > now;
+  let covers = false;
   try {
+    if (untilGiven && HOLD_SESSION_RE.test(ctx.session)) { writeAtomic(ctx, holdFileOf(ctx.dir, ctx.session), { by: ctx.session, at: now, until }); covers = true; }
     for (const t of readState(ctx, { reclaim: false }).tickets) {
       if (t.session !== ctx.session) continue;
       if (t.paused && t.pausedBy === OPERATOR) { skipped.push(t.id); continue; } // paused by the operator: a session's hold leaves it as it is
@@ -3520,7 +3616,7 @@ export function holdMine(opts = {}) {
   } catch (err) {
     return { ok: false, error: `the ledger is not writable (${err.code || err.message})` };
   }
-  return { ok: true, ids, until, skipped };
+  return { ok: true, ids, until, skipped, covers };
 }
 
 /** Undo holdMine for the caller's session. */
@@ -3528,7 +3624,9 @@ export function resumeMine(opts = {}) {
   const ctx = makeCtx({ ...opts, log: () => {}, registerExit: false });
   if (!ctx.session) return { ok: false, error: 'no session id (CLAUDE_CODE_SESSION_ID is not set)' };
   const ids = []; const skipped = [];
+  let lifted = false;
   try {
+    if (HOLD_SESSION_RE.test(ctx.session)) { const hf = holdFileOf(ctx.dir, ctx.session); lifted = existsSync(hf); tryUnlink(hf); }
     for (const t of readState(ctx, { reclaim: false }).tickets) {
       if (t.session !== ctx.session || !t.paused) continue;
       if (t.pausedBy === OPERATOR) { skipped.push(t.id); continue; } // the operator paused it: only the queue app resumes it
@@ -3536,7 +3634,7 @@ export function resumeMine(opts = {}) {
       ids.push(t.id);
     }
   } catch { /* nothing to resume */ }
-  return { ok: true, ids, skipped };
+  return { ok: true, ids, skipped, lifted };
 }
 
 // ---------------------------------------------------------------- queue controls (written by the queue app)
@@ -3545,14 +3643,36 @@ const PLAIN_ID_RE = /^[0-9a-f]{12}$/;
 // A ledger argument is the folder, or an object of makeCtx options (a ctx's own opts, with seams). Never throws.
 function ctlCtx(ledger) {
   const o = typeof ledger === 'string' ? { dir: ledger } : { ...(ledger ?? {}) };
-  return makeCtx({ ...o, log: () => {}, registerExit: false });
+  const ctx = makeCtx({ ...o, log: () => {}, registerExit: false });
+  ctx.lockWaitMs = Number(o.lockWaitMs) > 0 ? Number(o.lockWaitMs) : SETTER_LOCK_WAIT_MS;
+  ctx.afterCtlWrite = typeof o.afterCtlWrite === 'function' ? o.afterCtlWrite : null; // test seam: a freeze between the write and the check
+  return ctx;
 }
+// A setter is called by the app's server, which must not freeze: it waits for the admit lock this long (real time), then says busy.
+const SETTER_LOCK_WAIT_MS = 3000;
+function setterAdmit(ctx, fn) {
+  ctx.lockDeadline = Date.now() + ctx.lockWaitMs;
+  try { return withAdmit(ctx, fn); } finally { ctx.lockDeadline = 0; }
+}
+const BUSY = { ok: false, error: 'The queue is busy. Try again.', code: 'busy' };
 // Checks shared by the setters: a plain id, and a ticket that exists (a side file for a missing ticket would be an orphan).
 function ctlTicket(ctx, id) {
   if (typeof id !== 'string' || !PLAIN_ID_RE.test(id)) return { error: `bad ticket id "${String(id).slice(0, 40)}" (the 12-character hex id from status)`, code: 'bad-id' };
   const d = readJson(join(ctx.dir, `ticket-${id}.json`));
   if (!d) return { error: `no ticket ${id} (it started, ended or was cancelled)`, code: 'no-ticket' };
   return { ticket: d };
+}
+// Every ticket file as it is on disk (live or stale): for a check that must not miss a job that is merely frozen.
+function ticketsOnDisk(ctx) {
+  const out = [];
+  let names = [];
+  try { names = readdirSync(ctx.dir); } catch { return out; }
+  for (const n of names) {
+    const m = /^ticket-([0-9a-f]+)\.json$/.exec(n);
+    const d = m ? readJson(join(ctx.dir, n)) : null;
+    if (d) out.push({ id: m[1], createdAt: d.createdAt, ctl: d.ctl });
+  }
+  return out;
 }
 // Write the side file, then check the ticket is still there: a ticket that went in between must not leave its file behind.
 function putTicketSide(ctx, id, ext, obj) {
@@ -3572,6 +3692,7 @@ export function setTicketPause(ledger, id, opts = {}) {
     const ctx = ctlCtx(ledger);
     const c = ctlTicket(ctx, id);
     if (c.error) return { ok: false, error: c.error, code: c.code };
+    if (c.ticket.kind === 'full') return { ok: false, error: `ticket ${id} is a full run, which cannot be paused in this version`, code: 'no-ctl' };
     const now = ctx.now();
     const want = Number(opts.until);
     const until = Math.min(Number.isFinite(want) && want > now ? want : now + MAX_PAUSE_MS, now + MAX_PAUSE_MS);
@@ -3603,7 +3724,7 @@ export function setTicketOrder(ledger, id, opts = {}) {
     const ctx = ctlCtx(ledger);
     const c = ctlTicket(ctx, id);
     if (c.error) return { ok: false, error: c.error, code: c.code };
-    if (num(c.ticket.ctl) < CTL_VERSION) return { ok: false, error: `ticket ${id} belongs to a runner from an older version and cannot be moved`, code: 'no-ctl' };
+    if (num(c.ticket.ctl) < CTL_VERSION || c.ticket.kind !== 'run') return { ok: false, error: `ticket ${id} belongs to a runner from an older version (or is a full run) and cannot be moved`, code: 'no-ctl' };
     const cur = orderOf(readJson(join(ctx.dir, `ticket-${id}.order`))) ?? { sortAt: 0, front: false };
     let sortAt = cur.sortAt; let front = cur.front;
     if (opts.sortAt !== undefined) {
@@ -3612,6 +3733,20 @@ export function setTicketOrder(ledger, id, opts = {}) {
       else return { ok: false, error: 'sortAt must be a positive number or null', code: 'bad-order' };
     }
     if (opts.front !== undefined) front = opts.front === true;
+    // A place in the future would sort the job behind every job that queues after it, and the checks below could not see those.
+    if (sortAt > ctx.now()) return { ok: false, error: 'sortAt is in the future', code: 'bad-order' };
+    // Two jobs must never wait for each other. A runner from before the controls sorts by createdAt alone, a new one by the place.
+    // A job placed behind such a job that queued later than it would wait for that job (new view) while that job waits for it (old
+    // view). A job at the front waits for nobody, so only a place counts.
+    if (sortAt > 0 && !front) {
+      const mine = num(c.ticket.createdAt);
+      for (const t of ticketsOnDisk(ctx)) {
+        if (t.id === id || num(t.ctl) >= CTL_VERSION) continue;
+        if (num(t.createdAt) > mine && num(t.createdAt) < sortAt) {
+          return { ok: false, error: `it cannot go behind job ${t.id}, which an older version queued`, code: 'old-neighbour', neighbour: t.id };
+        }
+      }
+    }
     const file = join(ctx.dir, `ticket-${id}.order`);
     if (!sortAt && !front) { tryUnlink(file); return { ok: true, sortAt: null, front: false }; }
     if (!putTicketSide(ctx, id, 'order', { at: ctx.now(), sortAt: sortAt || null, front })) return { ok: false, error: `no ticket ${id} (it started or ended)`, code: 'no-ticket' };
@@ -3633,7 +3768,7 @@ export function setTicketCancel(ledger, id) {
     if (typeof id !== 'string' || !PLAIN_ID_RE.test(id)) return { ok: false, error: `bad ticket id "${String(id).slice(0, 40)}" (the 12-character hex id from status)`, code: 'bad-id' };
     let out;
     try {
-      out = withAdmit(ctx, () => {
+      out = setterAdmit(ctx, () => {
         const c = ctlTicket(ctx, id);
         if (c.error) {
           const started = readState(ctx, { reclaim: false }).leases.some((l) => l.tid === id);
@@ -3641,11 +3776,18 @@ export function setTicketCancel(ledger, id) {
         }
         if (num(c.ticket.ctl) < CTL_VERSION || c.ticket.kind !== 'run') return { ok: false, error: `ticket ${id} belongs to a runner from an older version (or is not a queued run) and cannot be cancelled`, code: 'no-ctl' };
         if (readState(ctx, { reclaim: false }).leases.some((l) => l.tid === id)) return { ok: false, error: `job ${id} started already; it cannot be cancelled now`, code: 'started' };
-        writeAtomic(ctx, join(ctx.dir, `ticket-${id}.cancel`), { at: ctx.now(), by: OPERATOR });
+        const file = join(ctx.dir, `ticket-${id}.cancel`);
+        writeAtomic(ctx, file, { at: ctx.now(), by: OPERATOR });
+        if (ctx.afterCtlWrite) { const f = ctx.afterCtlWrite; ctx.afterCtlWrite = null; f(); }
+        // This setter may have frozen after the check: the lock may be another's now and the job started. Only a cancel written
+        // under a lock still ours, on a ticket still there, is an ok; otherwise take it back.
+        if (!admitStillOurs(ctx)) { tryUnlink(file); throw admitLostError(); }
+        if (!existsSync(join(ctx.dir, `ticket-${id}.json`))) { tryUnlink(file); return { ok: false, error: `job ${id} started already; it cannot be cancelled now`, code: 'started' }; }
         return { ok: true };
       });
     } catch (err) {
-      return { ok: false, error: err.code === 'EADMITLOST' ? 'the queue was busy; try again' : `the ledger is not writable (${err.code || err.message})`, code: err.code === 'EADMITLOST' ? 'busy' : 'io' };
+      if (err.code === 'EADMITLOST' || err.code === 'EADMITBUSY') return BUSY;
+      return { ok: false, error: `the ledger is not writable (${err.code || err.message})`, code: 'io' };
     }
     return out;
   } catch (err) { return { ok: false, error: `the ledger is not writable (${err.code || err.message})`, code: 'io' }; }
@@ -3667,6 +3809,8 @@ export function setOperatorStop(ledger, opts = {}) {
     writeAtomic(ctx, join(ctx.dir, 'operator-stop.json'), { at: now, until });
     const r = reserveResource({ ...base, resource: BOX, forGroup: OPERATOR_STOP_GROUP, until, reason: 'stopped by the operator', ownerPid: 0 });
     if (!r.ok) { tryUnlink(join(ctx.dir, 'operator-stop.json')); return { ok: false, error: r.error, code: 'io' }; }
+    // Older runners lapse a reservation after 20 idle minutes; marking it matched until the stop ends keeps it for the whole stop.
+    writeLastMatch(ctx, r.reservation.id, Math.min(until, r.reservation.endsAt));
     return { ok: true, until };
   } catch (err) { return { ok: false, error: `the ledger is not writable (${err.code || err.message})`, code: 'io' }; }
 }
@@ -3677,10 +3821,11 @@ export function clearOperatorStop(ledger) {
     const ctx = ctlCtx(ledger);
     const file = join(ctx.dir, 'operator-stop.json');
     let had = existsSync(file);
-    tryUnlink(file);
+    // The reservation goes first, so older runners are never held by a stop file that is already gone, then the stop file.
     for (const r of readState(ctx, { reclaim: false }).reservations) {
       if (r.forGroup === OPERATOR_STOP_GROUP) { dropFile(r.file, activeFile(ctx.dir, r.id)); had = true; }
     }
+    tryUnlink(file);
     return { ok: true, cleared: had };
   } catch (err) { return { ok: false, error: `the ledger is not writable (${err.code || err.message})`, code: 'io' }; }
 }

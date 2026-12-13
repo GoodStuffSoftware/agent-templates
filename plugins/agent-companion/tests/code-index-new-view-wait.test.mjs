@@ -348,6 +348,28 @@ test('a view being built is invisible until its last transaction: no search, nee
   await withDb((db) => assert.equal(anyViewRow(db, wt).state, 'live', 'live after the last transaction'));
 });
 
+test('a pass that is not building leaves a view another job is building invisible until the pass has finished it', { skip }, async () => {
+  await indexMain();
+  const wt = newWorktree();
+  await withDb((db) => {
+    const rid = db.prepare('SELECT repo_id FROM repo').get().repo_id;
+    db.prepare("INSERT INTO view(repo_id, path, kind, head, state) VALUES(?,?,?,?,'building')").run(rid, normPath(wt), 'worktree', git(wt, 'rev-parse', 'HEAD'));
+  });
+  put(wt, 'src/own-file.js', 'export function ownFileFn() { return 1; }\n');
+  git(wt, 'add', '-A'); git(wt, 'commit', '-q', '-m', 'o');
+  const states = [];
+  const parser = { name: 'plain@1', parse: () => {
+    const db = open();
+    try { states.push(anyViewRow(db, wt)?.state); } finally { closeDb(db); }
+    return { parse: 'ok', symbols: [], xrefs: [] };
+  } };
+  const db0 = open();
+  try { await reindexView(db0, wt, { parser }); } finally { closeDb(db0); }
+  assert.ok(states.length > 0);
+  assert.ok(states.every((s) => s === 'building'), `never live mid-pass: ${JSON.stringify(states)}`);
+  await withDb((db) => assert.equal(anyViewRow(db, wt).state, 'live', 'live once the pass finished'));
+});
+
 test('a job killed in the middle of its pass: building, invisible, what was stored stays in use; the next run logs the loss once and carries on; gc drops a stale building view only after a day', { skip }, async () => {
   await indexMain();
   const killed = newWorktree();
