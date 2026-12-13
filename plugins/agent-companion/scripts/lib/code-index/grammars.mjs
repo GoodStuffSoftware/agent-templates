@@ -88,6 +88,16 @@ export const QUERY_REV = 2;
 export const LANGUAGE_QUERY_REV = { cpp: 3 };
 export const queryRevOf = (language) => LANGUAGE_QUERY_REV[language] ?? QUERY_REV;
 
+let pluginVersionCache;
+/** This copy's plugin version, reduced to characters that are safe in a stored name and a LIKE pattern ('unknown' when unreadable). */
+export function pluginVersion() {
+  if (pluginVersionCache === undefined) {
+    try { pluginVersionCache = String(JSON.parse(readFileSync(join(HERE, '..', '..', '..', '.claude-plugin', 'plugin.json'), 'utf8')).version || '').replace(/[^0-9A-Za-z.-]/g, '') || 'unknown'; }
+    catch { pluginVersionCache = 'unknown'; }
+  }
+  return pluginVersionCache;
+}
+
 export function languages(cfg = loadPins()) {
   const out = [];
   for (const [id, g] of Object.entries(cfg.grammars)) for (const language of Object.keys(g.languages)) out.push({ language, grammar: id });

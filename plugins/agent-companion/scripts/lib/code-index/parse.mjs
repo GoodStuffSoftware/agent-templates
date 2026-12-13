@@ -15,7 +15,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { installedGrammar, installedRuntime, languageForExtension, loadPins, QUERY_REV, queryRevOf } from './grammars.mjs';
+import { installedGrammar, installedRuntime, languageForExtension, loadPins, QUERY_REV, queryRevOf, pluginVersion } from './grammars.mjs';
 import { extractIdentifiers } from './tokens.mjs';
 import { hash8 } from './anchors.mjs';
 
@@ -50,8 +50,8 @@ function readQuery(file) {
 }
 
 // Base query text: our override (<lang>.scm; tsx uses typescript.scm) else the grammar's own tags.scm.
-function baseQuerySource(language, grammar) {
-  const own = readQuery(join(QUERIES_DIR, `${language}.scm`)) ?? (language === 'tsx' ? readQuery(join(QUERIES_DIR, 'typescript.scm')) : null);
+function baseQuerySource(language, grammar, qdir) {
+  const own = readQuery(join(qdir, `${language}.scm`)) ?? (language === 'tsx' ? readQuery(join(qdir, 'typescript.scm')) : null);
   if (own != null) return own;
   return grammar.tags ? readQuery(grammar.tags) : null;
 }
@@ -69,7 +69,7 @@ async function loadRuntime(key, dir, cfg) {
   return st;
 }
 
-async function loadLanguage(st, language, grammarId, dir, cfg) {
+async function loadLanguage(st, language, grammarId, dir, cfg, qdir = QUERIES_DIR) {
   const cached = st.langs.get(language);
   if (cached) return cached;
   const g = installedGrammar(grammarId, { cfg, dir });
@@ -78,12 +78,16 @@ async function loadLanguage(st, language, grammarId, dir, cfg) {
   let entry;
   try {
     const lang = await Language.load(g.wasm[language]);
-    const base = baseQuerySource(language, g);
+    const base = baseQuerySource(language, g, qdir);
     if (base == null) throw new Error('no tags query');
     const queries = [new Query(lang, base)];
-    const extra = readQuery(join(QUERIES_DIR, `${language}.extra.scm`));
-    if (extra) { try { queries.push(new Query(lang, extra)); } catch { /* a broken extra never loses the base */ } }
-    entry = { lang, queries, parser: `web-tree-sitter@${st.runtime.version}+${cfg.grammars[grammarId].package}@${cfg.grammars[grammarId].version}+q${queryRevOf(language)}` };
+    const extra = readQuery(join(qdir, `${language}.extra.scm`));
+    // A broken extra never loses the base. But rows it parsed must not claim the current revision: their name ends `+qN!<plugin version>`
+    // instead of `+qN`, so the refill reads them once more under the next plugin version (a fixed query or a new grammar ships with one),
+    // and not before (indexer.mjs isStaleRow), so a query that stays broken is never read in a loop.
+    let extraBroken = false;
+    if (extra) { try { queries.push(new Query(lang, extra)); } catch { extraBroken = true; } }
+    entry = { lang, queries, parser: `web-tree-sitter@${st.runtime.version}+${cfg.grammars[grammarId].package}@${cfg.grammars[grammarId].version}+q${queryRevOf(language)}${extraBroken ? `!${pluginVersion()}` : ''}` };
   } catch (e) {
     entry = { error: String((e && e.message) || e).slice(0, 160) };
   }
@@ -204,11 +208,11 @@ export async function parseFile(text, opts = {}) {
     language = spec.language;
     const maxBytes = opts.maxBytes ?? MAX_PARSE_BYTES;
     if (Buffer.byteLength(text, 'utf8') > maxBytes) return identifiersOnly(text, 'size', language);
-    const key = opts.dir || '';
+    const key = (opts.dir || '') + (opts.queriesDir ? `|${opts.queriesDir}` : ''); // queriesDir: tests only (a copy of the query files)
     let st;
     try { st = await loadRuntime(key, opts.dir, cfg); } catch (e) { return identifiersOnly(text, `runtime-load: ${String((e && e.message) || e).slice(0, 140)}`, language, 'error'); }
     if (!st) return identifiersOnly(text, 'runtime-missing', language);
-    const entry = await loadLanguage(st, language, spec.grammar, opts.dir, cfg);
+    const entry = await loadLanguage(st, language, spec.grammar, opts.dir, cfg, opts.queriesDir || QUERIES_DIR);
     if (!entry) return identifiersOnly(text, 'grammar-missing', language);
     if (entry.error) return identifiersOnly(text, `grammar-load: ${entry.error}`, language);
     const deadline = Date.now() + (opts.timeoutMs ?? PARSE_TIMEOUT_MS);

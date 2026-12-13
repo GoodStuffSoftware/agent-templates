@@ -17,4 +17,8 @@ void run() {
   auto b = reinterpret_cast<char*>(p);
   auto c = dynamic_cast<D*>(p);
   auto d = const_cast<E*>(p);
+  obj.template dep<int>(14);
+  std::function<void()> f;
+  void declared(int y);
+  Foo::Bar x(1);
 }

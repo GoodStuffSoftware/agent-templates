@@ -25,7 +25,7 @@ import {
   pathExclusion, looksBinary, userExcludeDirs, MAX_FILE_BYTES,
 } from './repos.mjs';
 import { detectStack } from './stack.mjs';
-import { languageForExtension, loadPins, LANGUAGE_QUERY_REV, queryRevOf } from './grammars.mjs';
+import { languageForExtension, loadPins, LANGUAGE_QUERY_REV, queryRevOf, pluginVersion } from './grammars.mjs';
 import { hash8 } from './anchors.mjs';
 
 const BATCH = 100;
@@ -806,22 +806,35 @@ const WITHOUT = "parse IN ('idents-only','error') AND lang IS NOT NULL";
 // versions of the plugin never take rows back from each other. The state is the row itself: its parser changes in the transaction that rewrites it,
 // so a killed job loses nothing and the next one carries on from what the rows say.
 const STORED_PARSER = /^web-tree-sitter@.*\+q(\d+)$/;
+// A row parsed while the language's extra query failed to compile ends `+qN!<plugin version>` (parse.mjs): it is read again under another plugin version only.
+const BROKEN_PARSER = /^web-tree-sitter@.*\+q(\d+)!(.+)$/;
+// A row whose re-read failed (the file itself, or the time limit three times) keeps its old symbols and calls and is named `kept:qN:<grammar>`, N = the
+// revision it was tried for: it is not tried again for N, and a later revision reads it again.
+const KEPT = 'kept:q';
+
+/** Name of a row whose re-read for the current revision of `lang` failed; the row keeps what it had. */
+export function keptMarker(lang) { return `${KEPT}${queryRevOf(lang)}:${pinTag(lang)}`; }
 
 /** True for a row an older query set of its language parsed. */
 export function isStaleRow(row) {
   if (!row || row.parse !== 'ok' || !Object.hasOwn(LANGUAGE_QUERY_REV, row.lang)) return false;
   const p = String(row.parser || '');
+  const rev = queryRevOf(row.lang);
   if (p.startsWith(TIMEOUT)) return true;
-  const m = STORED_PARSER.exec(p);
-  return !!m && Number(m[1]) < queryRevOf(row.lang);
+  if (p.startsWith(KEPT)) return Number(p.slice(KEPT.length).split(':')[0]) < rev;
+  let m = STORED_PARSER.exec(p);
+  if (m) return Number(m[1]) < rev;
+  m = BROKEN_PARSER.exec(p);
+  return !!m && (Number(m[1]) < rev || m[2] !== pluginVersion());
 }
 
 /** The same rows as an SQL condition (null for a language with no revision of its own). */
 function staleSql(lang) {
   if (!Object.hasOwn(LANGUAGE_QUERY_REV, lang)) return null;
-  const older = [];
-  for (let r = 1; r < queryRevOf(lang); r++) older.push(`parser LIKE 'web-tree-sitter@%+q${r}'`);
-  return `(parse = 'ok' AND (${[...older, "parser LIKE 'timeout:%'"].join(' OR ')}))`;
+  const rev = queryRevOf(lang);
+  const any = ["parser LIKE 'timeout:%'", `(parser LIKE 'web-tree-sitter@%+q${rev}!%' AND parser NOT LIKE '%!${pluginVersion()}')`];
+  for (let r = 1; r < rev; r++) any.push(`parser LIKE 'web-tree-sitter@%+q${r}'`, `parser LIKE 'web-tree-sitter@%+q${r}!%'`, `parser LIKE '${KEPT}${r}:%'`);
+  return `(parse = 'ok' AND (${any.join(' OR ')}))`;
 }
 
 /**
@@ -843,7 +856,10 @@ export function refillCounts(db, languages = []) {
   }
   for (const lang of ready) {
     const cond = staleSql(lang);
-    if (cond) out.reread += Number(db.prepare(`SELECT COUNT(*) AS n FROM content WHERE lang = ? AND ${cond}`).get(lang).n);
+    // Only a row some live folder holds: without one no refill can read it, and counting it would start a worker at every sweep for nothing.
+    // The row is counted again once a folder holds it (view_file_content makes the lookup one index probe per stale row).
+    if (cond) out.reread += Number(db.prepare(`SELECT COUNT(*) AS n FROM content WHERE lang = ? AND ${cond}
+      AND EXISTS (SELECT 1 FROM view_file vf JOIN view v ON v.view_id = vf.view_id WHERE vf.content_id = content.content_id AND v.state = 'live')`).get(lang).n);
   }
   return out;
 }
@@ -933,7 +949,8 @@ export function refillWrite(db, jobs, { now = Date.now() } = {}) {
         out.filled++;
         out.symbols += j.parsed.symbols.length;
       } else if (j.kind === 'tried' || (j.kind === 'timeout' && j.strikes >= REFILL_TIMEOUT_SLICES)) {
-        mark.run(triedMarker(j.c.lang), j.c.content_id); out.failed++;
+        // A row that already has symbols (a re-read target) keeps them and its calls; it is only named so this revision does not try it again.
+        mark.run(j.c.parse === 'ok' ? keptMarker(j.c.lang) : triedMarker(j.c.lang), j.c.content_id); out.failed++;
       } else if (j.kind === 'timeout') {
         mark.run(timeoutMarker(j.c.lang, j.strikes), j.c.content_id); out.retry++;
       }

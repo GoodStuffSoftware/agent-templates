@@ -10,9 +10,9 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync, appendFileSync } from 'n
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { sqliteAvailable, openCodeDb, closeDb, lockHolder } from '../scripts/lib/code-index/db.mjs';
-import { ensureGrammarsBackoff, tarballUrl, queryRevOf } from '../scripts/lib/code-index/grammars.mjs';
+import { ensureGrammarsBackoff, tarballUrl, queryRevOf, pluginVersion } from '../scripts/lib/code-index/grammars.mjs';
 import { runJob, refillPending } from '../scripts/lib/code-index/index-worker.mjs';
-import { refillCounts, reindexView, refillPrepare, refillWrite, isStaleRow } from '../scripts/lib/code-index/indexer.mjs';
+import { refillCounts, reindexView, refillPrepare, refillWrite, isStaleRow, keptMarker } from '../scripts/lib/code-index/indexer.mjs';
 
 const skip = sqliteAvailable() ? false : 'node:sqlite with FTS5 not available';
 
@@ -223,5 +223,72 @@ test('an old-style pass (retry of rows without symbols) does not touch a stored 
     try { await reindexView(db, w.repo, { parser: parserOf(3), retry: true }); } finally { closeDb(db); }
     const p = await parsers(w);
     for (const f of CPP_FILES) assert.equal(p[f], OLD('cpp'), 'only the refill rereads');
+  } finally { w.cleanup(); }
+});
+
+test('re-read: rows no live folder holds do not count as work, so no worker starts for them; a folder that holds them again brings them back', { skip }, async () => {
+  const w = world(); const c = cfg();
+  try {
+    await oldStore(w, c);
+    const o = { dbPath: w.db, grammars: { dir: w.dir, cfg: c } };
+    assert.equal(refillPending(o), 3);
+    const db = openCodeDb({ path: w.db });
+    try { db.prepare("UPDATE view SET state = 'gone'").run(); } finally { closeDb(db); }
+    assert.equal(refillPending(o), 0, 'stale rows with no live folder are not work');
+    peek(w, (d) => assert.equal(refillCounts(d, ['go', 'cpp']).reread, 0));
+    const db2 = openCodeDb({ path: w.db });
+    try { db2.prepare("UPDATE view SET state = 'live'").run(); } finally { closeDb(db2); }
+    assert.equal(refillPending(o), 3, 'a folder holds them again: they are picked up');
+    const seen = [];
+    await runJob({ kind: 'refill' }, { ...opts(w, c), parser: parserOf(3, seen) });
+    assert.equal(seen.length, 3);
+  } finally { w.cleanup(); }
+});
+
+test('re-read: a row parsed while the extra query was broken is read again under another plugin version only', { skip }, async () => {
+  const ver = pluginVersion();
+  const row = (parser) => ({ lang: 'cpp', parse: 'ok', parser });
+  assert.equal(isStaleRow(row(`web-tree-sitter@0.27.2+tree-sitter-cpp@x+q3!${ver}`)), false, 'read once in this version: not again');
+  assert.equal(isStaleRow(row('web-tree-sitter@0.27.2+tree-sitter-cpp@x+q3!0.0.1')), true, 'another version: once more');
+  assert.equal(isStaleRow(row(`web-tree-sitter@0.27.2+tree-sitter-cpp@x+q2!${ver}`)), true, 'an older revision');
+  const w = world(); const c = cfg();
+  try {
+    await oldStore(w, c);
+    const stamp = (p) => { const db = openCodeDb({ path: w.db }); try { db.prepare("UPDATE content SET parser = ? WHERE lang = 'cpp'").run(p); } finally { closeDb(db); } };
+    stamp(`web-tree-sitter@0.27.2+tree-sitter-cpp@x+q3!${ver}`);
+    peek(w, (d) => assert.equal(refillCounts(d, ['go', 'cpp']).reread, 0));
+    stamp('web-tree-sitter@0.27.2+tree-sitter-cpp@x+q3!0.0.1');
+    peek(w, (d) => assert.equal(refillCounts(d, ['go', 'cpp']).reread, 3));
+    // the sql and the js agree, and a pass with a still-broken query leaves them not stale again
+    const broken = { name: 'fake', parse: async ({ lang }) => ({ parse: 'ok', lang, parser: `web-tree-sitter@0.27.2+tree-sitter-cpp@x+q3!${ver}`, symbols: [], refs: [] }) };
+    await runJob({ kind: 'refill' }, { ...opts(w, c), parser: broken });
+    peek(w, (d) => assert.equal(refillCounts(d, ['go', 'cpp']).reread, 0));
+    const seen = [];
+    await runJob({ kind: 'refill' }, { ...opts(w, c), parser: parserOf(3, seen) });
+    assert.equal(seen.length, 0, 'no endless re-reading');
+  } finally { w.cleanup(); }
+});
+
+test('re-read: a failed re-read keeps the old calls, is not tried again for this revision, and a later revision reads it again', { skip }, async () => {
+  const w = world(); const c = cfg();
+  try {
+    await oldStore(w, c);
+    let calls = 0;
+    const bad = { name: 'fake', parse: async ({ lang }) => { calls++; return { parse: 'idents-only', reason: 'parse-error', lang, symbols: [] }; } };
+    await runJob({ kind: 'refill' }, { ...opts(w, c), parser: bad });
+    assert.equal(calls, 3);
+    await runJob({ kind: 'refill' }, { ...opts(w, c), parser: bad });
+    assert.equal(calls, 3, 'not tried again for this revision');
+    assert.deepEqual(await callNames(w), ['a.cpp:a_plain', 'b.cpp:b_plain', 'c.cpp:c_plain'], 'the old calls are still there');
+    const p = await parsers(w);
+    for (const f of CPP_FILES) assert.equal(p[f], keptMarker('cpp'));
+    assert.match(keptMarker('cpp'), /^kept:q3:/);
+    // a later revision (a row is stale when its revision is lower than the language's)
+    const row = (parser) => ({ lang: 'cpp', parse: 'ok', parser });
+    assert.equal(isStaleRow(row('kept:q3:tree-sitter-cpp@0.23.4')), false);
+    assert.equal(isStaleRow(row('kept:q2:tree-sitter-cpp@0.23.4')), true);
+    const db = openCodeDb({ path: w.db });
+    try { db.prepare("UPDATE content SET parser = 'kept:q2:tree-sitter-cpp@0.23.4' WHERE lang = 'cpp'").run(); } finally { closeDb(db); }
+    peek(w, (d) => assert.equal(refillCounts(d, ['go', 'cpp']).reread, 3));
   } finally { w.cleanup(); }
 });

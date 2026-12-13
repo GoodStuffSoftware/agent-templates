@@ -4,12 +4,12 @@
 import './helpers.mjs';
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, cpSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { parseFile, resetParsers, identifiersOnly, MAX_PARSE_BYTES } from '../scripts/lib/code-index/parse.mjs';
-import { ensureAll } from '../scripts/lib/code-index/grammars.mjs';
+import { parseFile, resetParsers, identifiersOnly, MAX_PARSE_BYTES, QUERIES_DIR } from '../scripts/lib/code-index/parse.mjs';
+import { ensureAll, pluginVersion } from '../scripts/lib/code-index/grammars.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SRC = join(HERE, 'fixtures', 'code-index-src');
@@ -190,6 +190,7 @@ const CPP_CALLS = {
   'template function': [8, 'make'], 'template method': [9, 'tmpl'], 'qualified template': [10, 'qtmpl'],
   'nested qualified template': [11, 'nested_tmpl'], 'template method through a pointer': [12, 'arrow_tmpl'],
   'static call on a template type': [13, 'from'], 'global scope': [14, 'global'],
+  'template method after the template keyword': [20, 'dep'],
 };
 for (const [form, [line, name]] of Object.entries(CPP_CALLS)) {
   test(`C++ call stored: ${form}`, async (t) => {
@@ -210,6 +211,7 @@ test('C++ calls: every call line gives exactly one row, and a type name is not a
   assert.equal(new Set(calls.map((x) => `${x.line}:${x.name}`)).size, calls.length);
   assert.ok(!calls.some((x) => x.line === 15), 'a template type is not a call');
   assert.ok(!calls.some((x) => x.line >= 16 && x.line <= 19), 'a cast is not a call');
+  assert.ok(!calls.some((x) => x.line >= 21 && x.line <= 23), 'a template type, a function declaration and a declaration with constructor arguments are not calls');
 });
 
 test('the query revision is per language: only cpp moved', async (t) => {
@@ -220,4 +222,34 @@ test('the query revision is per language: only cpp moved', async (t) => {
   assert.match(cpp.parser, /\+q3$/);
   assert.match(js.parser, /\+q2$/);
   assert.match(py.parser, /\+q2$/);
+});
+
+// The call rows of the other languages, exactly: a later change to one language's queries must not alter another's unnoticed. line:name of every call row.
+const CALL_ROWS = {
+  'sample.js': { language: 'javascript', rows: ['6:bump', '19:double', '19:increment'] },
+  'sample.ts': { language: 'typescript', rows: ['15:helper'] },
+  'sample.py': { language: 'python', rows: ['7:format_name', '11:basename', '11:title', '15:Greeter', '16:greet', '16:print'] },
+};
+for (const [file, { language, rows }] of Object.entries(CALL_ROWS)) {
+  test(`${language}: the call rows are exactly these`, async (t) => {
+    if (!dir) return t.skip(skipWhy);
+    const r = await parseFile(src(file), { path: file, dir });
+    assert.equal(r.parse, 'ok');
+    assert.deepEqual(r.refs.filter((x) => x.kind === 'call').map((x) => `${x.line}:${x.name}`), rows);
+  });
+}
+
+test('a C++ extra query that does not compile: the base calls stay, and the name does not claim the current revision', async (t) => {
+  if (!dir) return t.skip(skipWhy);
+  const qdir = mkdtempSync(join(tmpdir(), 'ci-queries-'));
+  try {
+    cpSync(QUERIES_DIR, qdir, { recursive: true });
+    writeFileSync(join(qdir, 'cpp.extra.scm'), '(call_expression function: (no_such_node_type) @name) @reference.call\n');
+    const r = await parseFile(src('calls.cpp'), { path: 'calls.cpp', dir, queriesDir: qdir });
+    assert.equal(r.parse, 'ok');
+    assert.ok(r.refs.some((x) => x.kind === 'call' && x.name === 'plain'), 'the base query still gives calls');
+    assert.ok(r.parser.endsWith(`+q3!${pluginVersion()}`), r.parser);
+    const good = await parseFile(src('calls.cpp'), { path: 'calls.cpp', dir });
+    assert.match(good.parser, /\+q3$/);
+  } finally { resetParsers(); rmSync(qdir, { recursive: true, force: true }); }
 });
