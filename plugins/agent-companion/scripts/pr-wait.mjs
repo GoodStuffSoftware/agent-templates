@@ -196,7 +196,7 @@ function parseDuration(text) {
 
 // ---------------------------------------------------------------- arguments
 
-const HELP = `usage: pr-wait <pr-number|branch|url|sha> [--repo owner/repo] [--timeout 20m]
+const HELP = `usage: pr-wait <pr-number|branch|url|sha> [--repo owner/repo | -R owner/repo] [--timeout 20m]
        pr-wait --run <run-id|branch> [--repo owner/repo] [--timeout 20m]
        pr-wait --sha <commit> [--repo owner/repo] [--timeout 20m]
   a sha, or a branch with no open PR, waits for all workflow runs of the commit
@@ -224,9 +224,9 @@ function parseArgs(argv) {
       out.sha = true;
       if (inline !== undefined) positional.push(inline);
       else if (argv[i + 1] !== undefined && !argv[i + 1].startsWith('-')) positional.push(argv[++i]);
-    } else if (flag === '--repo') {
-      const v = value();
-      if (!v || v.startsWith('-')) return { error: '--repo needs owner/repo' };
+    } else if (flag === '--repo' || a === '-R' || a.startsWith('-R=')) { // -R is gh's own short form of --repo (0.36.18)
+      const v = a.startsWith('-R=') ? a.slice(3) : value();
+      if (!v || v.startsWith('-')) return { error: `${flag === '--repo' ? '--repo' : '-R'} needs owner/repo` };
       out.repo = v;
     } else if (flag === '--timeout') {
       const v = value();

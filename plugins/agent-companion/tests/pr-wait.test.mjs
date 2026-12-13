@@ -189,6 +189,27 @@ test('usage errors exit 3 and never reach gh', () => {
   } finally { t.fx.cleanup(); }
 });
 
+test('-R owner/repo is an alias of --repo (gh own short form), also -R=owner/repo; a missing value is a usage error', () => {
+  for (const args of [['31', '-R', 'o/r'], ['-R', 'o/r', '31'], ['31', '-R=o/r']]) {
+    const t = setup(onSha('sha-1', [pr('OPEN', 'sha-1')], [checks(cr('build', 'completed', 'success'))]));
+    try {
+      const r = t.run(...args);
+      assert.equal(r.code, 0, `${args.join(' ')} -> ${r.stdout}${r.stderr}`);
+      assert.match(r.start, /^pr-wait: waiting on PR 31 \(o\/r\)/);
+      assert.ok(t.calls().filter((c) => c.startsWith('pr view')).every((c) => c.startsWith('pr view 31 --repo o/r --json ')), t.calls().join('\n'));
+    } finally { t.fx.cleanup(); }
+  }
+  const t = setup(onSha('sha-1', [pr('OPEN', 'sha-1')], [checks()]));
+  try {
+    for (const args of [['31', '-R'], ['31', '-R', '--timeout', '5s']]) {
+      const r = t.run(...args);
+      assert.equal(r.code, 3, `${args.join(' ')} -> ${r.stdout}${r.stderr}`);
+      assert.match(r.stderr, /-R needs owner\/repo/);
+    }
+    assert.equal(t.calls().length, 0);
+  } finally { t.fx.cleanup(); }
+});
+
 test('--help exits 0 and prints usage', () => {
   const t = setup({});
   try {

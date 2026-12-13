@@ -7,7 +7,7 @@ import { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, utimes
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { briefDeclarations } from '../hooks/lib/brief-directives.mjs';
-import { routeReview, apiMarker, diffRangeOf, diffRangeInfo, briefHash, notePendingRouted } from '../hooks/lib/sg-review-route.mjs';
+import { routeReview, apiMarker, briefNeedsRun, diffRangeOf, diffRangeInfo, briefHash, notePendingRouted } from '../hooks/lib/sg-review-route.mjs';
 import { DEFAULT_SHARES, decide, reviewShareLines } from '../scripts/lib/api-credits.mjs';
 
 const dir = mkdtempSync(join(tmpdir(), 'ac-route-'));
@@ -216,18 +216,18 @@ test('API: no with a recorded recent API failure for the brief is honoured (call
   const sameRange = await call(BRIEF('API: no\nextra words'), { deps: { telemetryDir: () => failRow({ brief_hash: 'other' }), decide: () => { calls++; return API(); } } });
   assert.equal(sameRange.route_reason, 'caller-no', 'a failure on the same diff range counts');
 });
-test('API: no without a recorded failure (none, old, other brief and range) is ignored: routed normally with caller-no-ignored', async () => {
+test('API: no without a recorded failure (none, old, other brief and range) is honoured the first time: caller-no-first, no governor call', async () => {
   const empty = mkdtempSync(join(tmpdir(), 'ac-route-tel-'));
   let calls = 0;
   const r = await call(BRIEF('API: no'), { deps: { telemetryDir: () => empty, decide: () => { calls++; return API(); } } });
-  assert.deepEqual([r.route, r.route_reason], ['api', 'caller-no-ignored']);
-  assert.equal(calls, 1, 'the guard decides it');
+  assert.deepEqual([r.route, r.route_reason, r.updatedInput], ['subagent', 'caller-no-first', null]);
+  assert.equal(calls, 0, 'the governor is not asked, so the counter does not move');
   const old = await call(BRIEF('API: no'), { deps: { telemetryDir: () => failRow({ at: new Date(Date.now() - 2 * 3600e3).toISOString() }), decide: API } });
-  assert.equal(old.route_reason, 'caller-no-ignored', 'a failure older than an hour does not count');
+  assert.equal(old.route_reason, 'caller-no-first', 'a failure older than an hour is no failure: still a first-time request');
   const other = await call(BRIEF('API: no'), { deps: { telemetryDir: () => failRow({ brief_hash: 'zzzz', diff_ref: 'a..b' }), decide: API } });
-  assert.equal(other.route_reason, 'caller-no-ignored');
-  const plan = await call(BRIEF('API: no'), { deps: { telemetryDir: () => empty, decide: () => ({ decision: 'plan', reason: 'alternation: plan turn' }) } });
-  assert.deepEqual([plan.route, plan.route_reason], ['subagent', 'caller-no-ignored'], 'the reason is kept when the governor then answers plan');
+  assert.equal(other.route_reason, 'caller-no-first');
+  const noRange = await call('TYPE: code-review\nWRITER: sonnet/high\nROLE: reviewer\nAPI: no\nreview the change', { deps: { telemetryDir: () => empty, decide: API } });
+  assert.equal(noRange.route_reason, 'caller-no-first', 'the caller\'s own request outranks the other reasons');
 });
 test('API: plan is the deliberate opt-out: the review stays on the plan, the governor is not asked', async () => {
   let calls = 0;
@@ -235,4 +235,50 @@ test('API: plan is the deliberate opt-out: the review stays on the plan, the gov
   assert.deepEqual([r.route, r.route_reason, r.updatedInput], ['subagent', 'caller-plan', null]);
   assert.equal(calls, 0);
   assert.equal(apiMarker('x\nAPI: plan\n'), 'plan');
+});
+
+// ---- 0.36.18: a brief that orders the reviewer to run its own experiment goes to a subagent at once (needs-run) ----
+test('needs-run: clear orders to execute something go to a subagent without asking the governor', async () => {
+  for (const order of [
+    'Write and run a small probe script in a temp folder to confirm the parser.',
+    'Check the claim by running small scripts in your own temp folder.',
+    'Run the e2e specs for the settings page.',
+    'Run the spec on chromium via the resource queue.',
+    'Reproduce the crash by running the CLI with an empty config.',
+    'Run the tests yourself if you have a shell.',
+    'Run the targeted tests through the queue (never bare).',
+    '**Run** the acceptance tests yourself.',
+  ]) {
+    let calls = 0;
+    const r = await call(BRIEF(order), { deps: { decide: () => { calls++; return API(); } } });
+    assert.deepEqual([r.route, r.route_reason, r.updatedInput], ['subagent', 'needs-run', null], order);
+    assert.equal(calls, 0, `${order}: the governor is not asked`);
+    assert.ok(briefNeedsRun(BRIEF(order)), order);
+  }
+});
+test('needs-run: orders to run tests, negations and plain mentions stay on the API', async () => {
+  for (const text of [
+    'Run only the tests covering the changed code.',
+    'Run these tests: node --test tests/a.test.mjs.',
+    'If you can run commands, confirm with node --test tests/a.test.mjs.',
+    'Do not build, run tests, launch anything or edit files.',
+    'Never run the e2e specs or a probe script yourself.',
+    'Read-only: no builds or runs, do not write and run a script.',
+    'The change makes a vitest run go through the resource queue.',
+    'The author already ran the spec and reproduced the crash.',
+    'git diff main..fix/zz-demo shows the change; run git log on it.',
+  ]) {
+    assert.equal(briefNeedsRun(BRIEF(text)), null, text);
+    const r = await call(BRIEF(text));
+    assert.equal(r.route, 'api', text);
+  }
+});
+test('needs-run: API: no, API: plan and a pinned target keep their own reasons; a negated order in a code block is ignored', async () => {
+  const order = 'Run the e2e specs yourself.';
+  assert.equal((await call(BRIEF(`API: plan\n${order}`))).route_reason, 'caller-plan');
+  assert.equal((await call(BRIEF(`API: no\n${order}`))).route_reason, 'caller-no-first');
+  assert.equal((await call(BRIEF(`API: no\n${order}`), { deps: { telemetryDir: () => failRow() } })).route_reason, 'caller-no');
+  assert.equal((await call(BRIEF(`API: target=nosuch\n${order}`))).route_reason, 'unknown-target', 'a pinned target is not overridden by the needs-run rule');
+  assert.equal(briefNeedsRun(BRIEF('```\nrun the e2e specs\n```\nRead the diff.')), null, 'code blocks are not orders');
+  assert.equal((await call(BRIEF(order), { deps: { opt: optsOf('off') } })).route_reason, 'off', 'off stays off');
 });

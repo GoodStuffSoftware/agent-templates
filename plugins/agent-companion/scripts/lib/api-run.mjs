@@ -37,6 +37,7 @@ import { priceUsage } from './pricing.mjs';
 import { modelTiers } from '../../hooks/lib/context.mjs';
 import { loadConfig, resolveKey, record, recordFailure, recordSpend, targetOf, PRIMARY } from './api-credits.mjs';
 import { makeTools } from './api-tools.mjs';
+import { keepFailedReply, refusalReason, fmtDuration } from './api-failed-reply.mjs';
 
 export const EXIT_OK = 0;
 export const EXIT_USAGE = 2;
@@ -226,7 +227,7 @@ export async function logSlowReview({ meta = '', turns = 0, startedAt = Date.now
     return row;
   } catch { return null; }
 }
-const CUT_OFF = ['max_tokens', 'refusal', 'pause_turn'];
+const CUT_OFF = ['max_tokens', 'pause_turn']; // a refusal is handled before this check
 export const hasVerdict = (t) => /^[\s*#`>_-]*VERDICT:\s*(?:PASS|FIX)\b/m.test(String(t || ''));
 
 export async function runApi({
@@ -261,10 +262,17 @@ export async function runApi({
   const noteFailure = (reason, hard = false, workspace = false, credit = false) => {
     try { recordFailure(reason, { cfg, now, hard, target: tn, category, workspace, credit }); } catch (e) { ledgerFailed('the failure count was not recorded', e); }
   };
-  const fail = (unavailable, reason, capped = false) => {
-    const r = scrub(reason, key).slice(0, 200);
-    bookCost(false, r);
-    return { ok: false, unavailable, reason: r, usd, turns: turnCount, path: 'fetch', notes, ...(capped ? { capped: true } : {}), ...(tn ? { target: tn } : {}), ...(ledgerError ? { ledgerError } : {}) };
+  // keepText: the reply of a run that ended without a usable verdict. It is saved beside the ledger and the failure text names the file (0.36.18).
+  const fail = (unavailable, reason, capped = false, keepText = null) => {
+    let r = scrub(reason, key).slice(0, 200);
+    let recorded = r;
+    const file = keepText ? keepFailedReply({ text: keepText, key, id: reviewId, why: r }) : null;
+    if (file) {
+      recorded = `${r.slice(0, 140)}; reply file ${basename(file)}`;
+      r = `${r}; reply kept in ${file}`;
+    }
+    bookCost(false, recorded);
+    return { ok: false, unavailable, reason: r, ...(file ? { replyFile: file } : {}), usd, turns: turnCount, path: 'fetch', notes, ...(capped ? { capped: true } : {}), ...(tn ? { target: tn } : {}), ...(ledgerError ? { ledgerError } : {}) };
   };
   try {
     key = resolveKey(T.keySource, env, cfg.bwsTokenSource);
@@ -281,7 +289,8 @@ export async function runApi({
     const toolbox = tools ? makeTools(cwd) : null;
     const messages = [{ role: 'user', content: [{ type: 'text', text: prompt }] }];
     const softCap = maxUsd > 0 ? maxUsd * 0.8 : Infinity; // the backstop here: at 80% of it the next turn is the last, a no-tools turn that writes the review (no tool loop runs past it)
-    const hungReason = () => `no response for ${Math.round((hungMs / 60000) * 10) / 10} minutes after ${turnCount} turn(s); falling back to the plan`;
+    let timedOut = null; // {ms, attempt}: the last request our own timeout cut, null when the last attempt ended any other way
+    const hungReason = () => `timed out: no response for ${Math.round((hungMs / 60000) * 10) / 10} minutes after ${turnCount} turn(s)${timedOut ? ` (attempt ${timedOut.attempt} of ${retries + 1})` : ''}; falling back to the plan`;
     const hung = () => clock() - lastProgress >= hungMs;
     const checkSlow = async () => {
       if (slowLogged || clock() - startedAt < slowMs) return;
@@ -308,12 +317,16 @@ export async function runApi({
       let res = null;
       let raw = '';
       for (let attempt = 0; ; attempt++) {
+        const limitMs = Math.max(1, Math.min(requestTimeoutMs, hungMs - (clock() - lastProgress)));
+        const signal = AbortSignal.timeout(limitMs);
+        timedOut = null;
         try {
           // redirect: 'error' so the key header can never follow a redirect off the official host.
-          res = await fetchImpl(endpoint, { method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(Math.max(1, Math.min(requestTimeoutMs, hungMs - (clock() - lastProgress)))) });
+          res = await fetchImpl(endpoint, { method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal });
           raw = await res.text();
         } catch (e) {
           res = null; raw = String((e && e.message) || e);
+          if (signal.aborted || (e && e.name === 'TimeoutError')) timedOut = { ms: limitMs, attempt: attempt + 1 };
         }
         const st = res ? res.status : 0;
         if (isEnforcedSpendCap({ status: st, raw })) break; // a wall, not a rate limit: no retry
@@ -321,6 +334,7 @@ export async function runApi({
         break;
       }
       if (!res && hung()) return fail(false, hungReason());
+      if (!res && timedOut) return fail(false, `timed out: no reply within ${fmtDuration(timedOut.ms)} on attempt ${timedOut.attempt} of ${retries + 1} (turn ${turns + 1}); our own timeout, not a server error`);
       const status = res ? res.status : 0;
       let j = null;
       try { j = JSON.parse(raw); } catch { /* not JSON */ }
@@ -372,10 +386,12 @@ export async function runApi({
     }
 
     const text = scrub(textOf(last.content), key);
+    // A refusal is a failure that says so, whatever came with it and whether a verdict is required; no other model is tried (0.36.18).
+    if (last.stop_reason === 'refusal') return fail(false, refusalReason(last.stop_details), false, text);
     if (!text) return fail(false, `the model returned no text (stop_reason ${last.stop_reason})`);
     if (requireVerdict) {
-      if (CUT_OFF.includes(last.stop_reason)) return fail(false, `the review was cut off (stop_reason ${last.stop_reason}); no usable verdict`);
-      if (!hasVerdict(text)) return fail(false, `the review has no VERDICT line (stop_reason ${last.stop_reason})`);
+      if (CUT_OFF.includes(last.stop_reason)) return fail(false, `the review was cut off (stop_reason ${last.stop_reason}); no usable verdict`, false, text);
+      if (!hasVerdict(text)) return fail(false, `the review has no VERDICT line (stop_reason ${last.stop_reason})`, false, text);
     }
     await checkSlow();
     bookCost(true);

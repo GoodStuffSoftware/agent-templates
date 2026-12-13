@@ -56,12 +56,15 @@ test('Skill is dropped by the generated policy for every rung and kept only wher
   assert.deepEqual(cfg.ladderTools.keepOn.Skill, cfg.ladderVariants.filter((v) => v.browser).map((v) => v.agent));
 });
 
-test('tools with no use without Skill, and plugin discovery, are dropped from every ladder agent, browser variants included', () => {
+test('SuggestPluginInstall is dropped from every ladder agent, browser variants included; the read-only skill and plugin lists are not (0.36.18: they cost more listed than offered)', () => {
   for (const a of [...cfg.ladder, ...cfg.ladderVariants]) {
-    for (const t of ['ListSkills', 'SearchSkills', 'ListPlugins', 'SearchPlugins', 'SuggestPluginInstall']) {
-      assert.ok(denied(a.agent).includes(t), `${a.agent} drops ${t}`);
-    }
+    assert.ok(denied(a.agent).includes('SuggestPluginInstall'), `${a.agent} drops SuggestPluginInstall`);
+    for (const t of ['ListSkills', 'SearchSkills', 'ListPlugins', 'SearchPlugins']) assert.ok(!denied(a.agent).includes(t), `${a.agent} no longer lists ${t}`);
   }
+});
+
+test('mcp__ccd_settings (it can change the user settings) is denied on every ladder agent', () => {
+  for (const a of [...cfg.ladder, ...cfg.ladderVariants]) assert.ok(denied(a.agent).includes('mcp__ccd_settings'), a.agent);
 });
 
 test('a brief that asks a worker to load a skill is recognised, so the guard does not swap a general-purpose spawn for a rung', async () => {
@@ -175,4 +178,19 @@ test('Agent is denied on ac-sonnet-low only (no other ac-* agent loses it)', () 
   for (const a of acAgents()) {
     assert.equal(denied(a).includes('Agent'), a === 'ac-sonnet-low', a);
   }
+});
+
+// Claude Code 2.1.336 applies only a full tool name, a whole server (mcp__<server>)
+// or mcp__<server>__* in disallowedTools. A live test showed that other globs
+// (Artifact*, mcp__ccd_t*) block nothing, as main agent and as worker, and a
+// glob that matches nothing fails open. So no entry may be a free-form pattern.
+test('every disallowedTools entry is a plain tool name, a whole server, or mcp__<server>__*', () => {
+  for (const f of readdirSync(join(PLUGIN_ROOT, 'agents')).filter((x) => x.endsWith('.md'))) {
+    const m = readFileSync(join(PLUGIN_ROOT, 'agents', f), 'utf8').match(/^disallowedTools:\s*(.*)$/m);
+    if (!m) continue;
+    for (const e of m[1].split(',').map((x) => x.trim()).filter(Boolean)) {
+      assert.match(e, /^(?:[A-Z][A-Za-z]+|mcp__[A-Za-z][A-Za-z0-9_-]*(?:__\*)?)$/, `${f}: ${e}`);
+    }
+  }
+  assert.equal(cfg.ladderTools.compact, undefined, 'no compact glob config');
 });
