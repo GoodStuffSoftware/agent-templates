@@ -53,7 +53,7 @@ function sensitiveManifest(fx) {
 test('a fresh install: every subcommand works, exits 0 and creates nothing', () => {
   const fx = makeFixture();
   try {
-    for (const args of [['list'], ['list', '--all'], ['get', 'main_compact_floor_tokens'], ['where'], ['migrate', '--dry-run'], ['migrate'], ['unset', 'scout_suppress']]) {
+    for (const args of [['list'], ['list', '--all'], ['get', 'keep_warm_max_minutes'], ['where'], ['migrate', '--dry-run'], ['migrate'], ['unset', 'scout_suppress']]) {
       const r = cli(fx, args);
       assert.equal(r.status, 0, `${args.join(' ')}: ${r.err}`);
       assert.equal(r.err, '');
@@ -63,7 +63,7 @@ test('a fresh install: every subcommand works, exits 0 and creates nothing', () 
     assert.match(list.out, /none: the home file sets nothing and every option is at its declared default/);
     assert.match(list.out, /settings\.json: .*\(not present\)/);
     const all = cli(fx, ['list', '--all']);
-    assert.match(all.out, /main_compact_floor_tokens = 0/);
+    assert.match(all.out, /keep_warm_max_minutes = 180/);
     assert.match(all.out, /All [12]\d\d options:/);
   } finally { fx.cleanup(); }
 });
@@ -96,15 +96,15 @@ test('where prints paths only', () => {
 test('set writes the home file, keeps other entries, and get/list/unset follow', () => {
   const fx = makeFixture();
   try {
-    let r = cli(fx, ['set', 'main_compact_floor_tokens', '400000']);
+    let r = cli(fx, ['set', 'keep_warm_max_minutes', '400000']);
     assert.equal(r.status, 0, r.err);
-    assert.match(r.out, /Set main_compact_floor_tokens = 400000/);
-    assert.deepEqual(JSON.parse(readHome(fx)), { main_compact_floor_tokens: 400000 });
+    assert.match(r.out, /Set keep_warm_max_minutes = 400000/);
+    assert.deepEqual(JSON.parse(readHome(fx)), { keep_warm_max_minutes: 400000 });
     r = cli(fx, ['set', 'bash_exit_telemetry', 'false']);
     assert.equal(r.status, 0, r.err);
     r = cli(fx, ['set', 'scout_suppress', 'a b']);
     assert.equal(r.status, 0, r.err);
-    assert.deepEqual(JSON.parse(readHome(fx)), { main_compact_floor_tokens: 400000, bash_exit_telemetry: false, scout_suppress: 'a b' });
+    assert.deepEqual(JSON.parse(readHome(fx)), { keep_warm_max_minutes: 400000, bash_exit_telemetry: false, scout_suppress: 'a b' });
     const get = cli(fx, ['get', 'bash_exit_telemetry']);
     assert.match(get.out, /bash_exit_telemetry = false/);
     assert.match(get.out, /from:\s+the home file/);
@@ -114,7 +114,7 @@ test('set writes the home file, keeps other entries, and get/list/unset follow',
     const un = cli(fx, ['unset', 'bash_exit_telemetry']);
     assert.equal(un.status, 0, un.err);
     assert.match(un.out, /falls back to true \(from the declared default\)/);
-    assert.deepEqual(JSON.parse(readHome(fx)), { main_compact_floor_tokens: 400000, scout_suppress: 'a b' });
+    assert.deepEqual(JSON.parse(readHome(fx)), { keep_warm_max_minutes: 400000, scout_suppress: 'a b' });
     const again = cli(fx, ['unset', 'bash_exit_telemetry']);
     assert.equal(again.status, 0);
     assert.match(again.out, /not set in the home file/);
@@ -124,19 +124,19 @@ test('set writes the home file, keeps other entries, and get/list/unset follow',
 test('get names a source that is overridden', () => {
   const fx = makeFixture();
   try {
-    writeClaudeSettings(fx, { pluginConfigs: { 'agent-companion@scratch-market': { options: { main_compact_floor_tokens: 250000 } } } });
-    let r = cli(fx, ['get', 'main_compact_floor_tokens']);
+    writeClaudeSettings(fx, { pluginConfigs: { 'agent-companion@scratch-market': { options: { keep_warm_max_minutes: 250000 } } } });
+    let r = cli(fx, ['get', 'keep_warm_max_minutes']);
     assert.match(r.out, /= 250000/);
     assert.match(r.out, /Claude Code plugin options \(settings\.json\)/);
     assert.match(r.out, /no other source sets it/);
-    cli(fx, ['set', 'main_compact_floor_tokens', '400000']);
-    r = cli(fx, ['get', 'main_compact_floor_tokens']);
+    cli(fx, ['set', 'keep_warm_max_minutes', '400000']);
+    r = cli(fx, ['get', 'keep_warm_max_minutes']);
     assert.match(r.out, /= 400000/);
     assert.match(r.out, /from:\s+the home file/);
     assert.match(r.out, /also set \(not used/);
     assert.match(r.out, /settings\.json\): .* = 250000/);
-    r = cli(fx, ['get', 'main_compact_floor_tokens'], { env: { CLAUDE_PLUGIN_OPTION_MAIN_COMPACT_FLOOR_TOKENS: '300000' } });
-    assert.match(r.out, /CLAUDE_PLUGIN_OPTION_MAIN_COMPACT_FLOOR_TOKENS = "?300000/);
+    r = cli(fx, ['get', 'keep_warm_max_minutes'], { env: { CLAUDE_PLUGIN_OPTION_KEEP_WARM_MAX_MINUTES: '300000' } });
+    assert.match(r.out, /CLAUDE_PLUGIN_OPTION_KEEP_WARM_MAX_MINUTES = "?300000/);
   } finally { fx.cleanup(); }
 });
 
@@ -147,22 +147,22 @@ test('set keeps the file formatting: indent, line endings, key order, unknown en
     const r = cli(fx, ['set', 'bash_exit_telemetry', 'false']);
     assert.equal(r.status, 0, r.err);
     assert.equal(readHome(fx), '{\r\n    "scout_suppress": "x",\r\n    "not_an_option": 7,\r\n    "bash_exit_telemetry": false\r\n}\r\n');
-    cli(fx, ['set', 'main_compact_floor_tokens', '150000']);
-    assert.equal(readHome(fx), '{\r\n    "scout_suppress": "x",\r\n    "not_an_option": 7,\r\n    "bash_exit_telemetry": false,\r\n    "main_compact_floor_tokens": 150000\r\n}\r\n');
+    cli(fx, ['set', 'keep_warm_max_minutes', '150000']);
+    assert.equal(readHome(fx), '{\r\n    "scout_suppress": "x",\r\n    "not_an_option": 7,\r\n    "bash_exit_telemetry": false,\r\n    "keep_warm_max_minutes": 150000\r\n}\r\n');
     writeHome(fx, '{"scout_suppress":"x"}');
-    cli(fx, ['set', 'main_compact_floor_tokens', '150000']);
-    assert.equal(readHome(fx), '{"scout_suppress":"x","main_compact_floor_tokens":150000}\n');
+    cli(fx, ['set', 'keep_warm_max_minutes', '150000']);
+    assert.equal(readHome(fx), '{"scout_suppress":"x","keep_warm_max_minutes":150000}\n');
   } finally { fx.cleanup(); }
 });
 
 test('set refuses an unknown key (with nearest names), a wrong type and an invalid home file', () => {
   const fx = makeFixture();
   try {
-    let r = cli(fx, ['set', 'compact_floor_tokens', '400000']);
+    let r = cli(fx, ['set', 'keep_warm_max_minute', '400000']);
     assert.equal(r.status, 1);
     assert.match(r.err, /not an option this plugin declares/);
-    assert.match(r.err, /Nearest names: main_compact_floor_tokens/);
-    r = cli(fx, ['set', 'main_compact_floor_tokens', 'lots']);
+    assert.match(r.err, /Nearest names: keep_warm_max_minutes/);
+    r = cli(fx, ['set', 'keep_warm_max_minutes', 'lots']);
     assert.equal(r.status, 1);
     assert.match(r.err, /is a number/);
     r = cli(fx, ['set', 'bash_exit_telemetry', 'maybe']);
@@ -171,11 +171,11 @@ test('set refuses an unknown key (with nearest names), a wrong type and an inval
     assert.ok(!existsSync(homeFile(fx)), 'a refused set writes nothing');
     for (const bad of ['{ not json', '[1,2]', '"text"']) {
       writeHome(fx, bad);
-      r = cli(fx, ['set', 'main_compact_floor_tokens', '400000']);
+      r = cli(fx, ['set', 'keep_warm_max_minutes', '400000']);
       assert.equal(r.status, 1, bad);
       assert.match(r.err, /Nothing was written/);
       assert.equal(readHome(fx), bad, 'the invalid file is untouched');
-      r = cli(fx, ['unset', 'main_compact_floor_tokens']);
+      r = cli(fx, ['unset', 'keep_warm_max_minutes']);
       assert.equal(r.status, 1, bad);
       assert.equal(readHome(fx), bad);
     }
@@ -202,7 +202,7 @@ test('set refuses a sensitive option (fixture manifest) and accepts the others',
 test('list reports problems in the home file and old-place config files', () => {
   const fx = makeFixture();
   try {
-    writeHome(fx, JSON.stringify({ main_compact_floor_tokens: 'not a number', mystery_key: 1 }));
+    writeHome(fx, JSON.stringify({ keep_warm_max_minutes: 'not a number', mystery_key: 1 }));
     writeFileSync(join(fx.stateDir, 'rollout.json'), '{}');
     mkdirSync(join(fx.stateDir, 'config'), { recursive: true });
     writeFileSync(join(fx.stateDir, 'plan-weights.json'), '{}');
@@ -211,8 +211,40 @@ test('list reports problems in the home file and old-place config files', () => 
     assert.equal(r.status, 0, r.err);
     assert.match(r.out, /rollout\.json: .*\[OLD PLACE/);
     assert.match(r.out, /plan-weights\.json: .*config.*\(present\)  \[an old copy at .* is shadowed/);
-    assert.match(r.out, /"main_compact_floor_tokens" must be a number/);
+    assert.match(r.out, /"keep_warm_max_minutes" must be a number/);
     assert.match(r.out, /"mystery_key" is not an option/);
+  } finally { fx.cleanup(); }
+});
+
+test('an option of a removed feature: set and get say it was removed, unset and migrate handle an old entry without an error', () => {
+  const fx = makeFixture();
+  try {
+    let r = cli(fx, ['set', 'main_compact_floor_tokens', '400000']);
+    assert.equal(r.status, 1);
+    assert.match(r.err, /was removed in 0\.36\.18/);
+    assert.doesNotMatch(r.err, /not an option this plugin declares/);
+    assert.ok(!existsSync(homeFile(fx)), 'nothing was written');
+    r = cli(fx, ['get', 'mcp_failure_hint']);
+    assert.equal(r.status, 1);
+    assert.match(r.err, /was removed in 0\.36\.18/);
+    // an old home file: list shows no problem, unset removes the entry and keeps the rest
+    writeHome(fx, JSON.stringify({ chip_check: false, main_compact_floor_tokens: 400000, keep_warm_max_minutes: 60 }));
+    r = cli(fx, ['list']);
+    assert.equal(r.status, 0, r.err);
+    assert.match(r.out, /Problems in the home file[^\n]*\n  none/);
+    r = cli(fx, ['unset', 'chip_check']);
+    assert.equal(r.status, 0, r.err);
+    assert.match(r.out, /Removed chip_check from/);
+    assert.deepEqual(JSON.parse(readHome(fx)), { main_compact_floor_tokens: 400000, keep_warm_max_minutes: 60 });
+    r = cli(fx, ['unset', 'chip_check']);
+    assert.equal(r.status, 0, r.err);
+    assert.match(r.out, /removed option and is not set in the home file .*nothing changed/);
+    // migrate lists a removed option under its own line, never as undeclared
+    writeClaudeSettings(fx, { pluginConfigs: { 'agent-companion@scratch-market': { options: { publish_check: true, mcp_failure_cooldown_min: 5, mystery_key: 1 } } } });
+    r = cli(fx, ['migrate', '--dry-run']);
+    assert.equal(r.status, 0, r.err);
+    assert.match(r.out, /skipped, option removed in 0\.36\.18 \(no effect\) \(2\): publish_check, mcp_failure_cooldown_min/);
+    assert.match(r.out, /skipped, not an option this plugin declares \(1\): mystery_key/);
   } finally { fx.cleanup(); }
 });
 
@@ -222,14 +254,14 @@ function migrateFixture(fx) {
     pluginConfigs: {
       'agent-companion@scratch-market': {
         options: {
-          main_compact_floor_tokens: 987654,
+          keep_warm_max_minutes: 987654,
           scout_suppress: 'zz-private-value',
           bash_exit_telemetry: false,
           read_dedupe: 'not a boolean',
           no_such_option: 'zz-other-value',
         },
       },
-      'someone-else@scratch-market': { options: { main_compact_floor_tokens: 1 } },
+      'someone-else@scratch-market': { options: { keep_warm_max_minutes: 1 } },
     },
   });
   writeHome(fx, JSON.stringify({ scout_suppress: 'kept-in-home' }, null, 2) + '\n');
@@ -249,7 +281,7 @@ test('migrate --dry-run changes nothing and prints key names only', () => {
     const r = cli(fx, ['migrate', '--dry-run']);
     assert.equal(r.status, 0, r.err);
     assert.match(r.out, /dry run/);
-    assert.match(r.out, /would copy \(2\): main_compact_floor_tokens, bash_exit_telemetry/);
+    assert.match(r.out, /would copy \(2\): keep_warm_max_minutes, bash_exit_telemetry/);
     assert.match(r.out, /already in the home file, kept as they are \(1\): scout_suppress/);
     assert.match(r.out, /skipped, not an option this plugin declares \(1\): no_such_option/);
     assert.match(r.out, /skipped, value does not match the declared type \(1\): read_dedupe/);
@@ -271,10 +303,10 @@ test('migrate copies options, keeps existing home keys, moves files, overwrites 
     const settingsBefore = readFileSync(claudeSettings(fx));
     const r = cli(fx, ['migrate']);
     assert.equal(r.status, 0, r.err);
-    assert.match(r.out, /copied \(2\): main_compact_floor_tokens, bash_exit_telemetry/);
+    assert.match(r.out, /copied \(2\): keep_warm_max_minutes, bash_exit_telemetry/);
     assert.match(r.out, /moved \(2\): rollout\.json, leak-tokens\.txt/);
     for (const v of ['987654', 'zz-private-value', 'zz-other-value', 'kept-in-home']) assert.ok(!r.out.includes(v), `value ${v} not printed`);
-    assert.deepEqual(JSON.parse(readHome(fx)), { scout_suppress: 'kept-in-home', main_compact_floor_tokens: 987654, bash_exit_telemetry: false });
+    assert.deepEqual(JSON.parse(readHome(fx)), { scout_suppress: 'kept-in-home', keep_warm_max_minutes: 987654, bash_exit_telemetry: false });
     assert.deepEqual(readFileSync(claudeSettings(fx)), settingsBefore, 'Claude Code settings byte-identical');
     assert.ok(!existsSync(join(fx.stateDir, 'rollout.json')));
     assert.equal(readFileSync(join(fx.stateDir, 'config', 'rollout.json'), 'utf8'), '{"change-a":"2026-01-01T00:00:00Z"}');
@@ -285,7 +317,7 @@ test('migrate copies options, keeps existing home keys, moves files, overwrites 
     assert.equal(again.status, 0);
     assert.match(again.out, /already in the home file, kept as they are \(3\)/);
     assert.match(again.out, /no plugin options|may now remove/);
-    assert.deepEqual(JSON.parse(readHome(fx)), { scout_suppress: 'kept-in-home', main_compact_floor_tokens: 987654, bash_exit_telemetry: false });
+    assert.deepEqual(JSON.parse(readHome(fx)), { scout_suppress: 'kept-in-home', keep_warm_max_minutes: 987654, bash_exit_telemetry: false });
   } finally { fx.cleanup(); }
 });
 
@@ -418,19 +450,19 @@ test('the journal option digest changes when the home file changes, and not for 
   try {
     const digest = () => { resetSettingsHomeCache(); return observeSettings({}, { env: {}, dir: join(fx.dir, '.claude') }).options; };
     assert.equal(digest(), 'none', 'no home file: the digest is what it was before');
-    writeHome(fx, '{"main_compact_floor_tokens": 400000}');
+    writeHome(fx, '{"keep_warm_max_minutes": 400000}');
     const a = digest();
     assert.match(a, /^[0-9a-f]{12}$/);
-    writeHome(fx, '{\n  "main_compact_floor_tokens": 400000\n}\n');
+    writeHome(fx, '{\n  "keep_warm_max_minutes": 400000\n}\n');
     assert.equal(digest(), a, 'same entries, different formatting: not a change');
-    writeHome(fx, '{"main_compact_floor_tokens": 500000}');
+    writeHome(fx, '{"keep_warm_max_minutes": 500000}');
     assert.notEqual(digest(), a);
     writeHome(fx, '{ not json');
     assert.equal(digest(), 'none', 'a malformed home file adds nothing');
     // A byte-order mark (PowerShell 5.1 and some editors write one) must not change the result: opt() reads it too.
-    writeHome(fx, '{"main_compact_floor_tokens": 400000}');
+    writeHome(fx, '{"keep_warm_max_minutes": 400000}');
     const plain = digest();
-    writeHome(fx, '﻿{"main_compact_floor_tokens": 400000}');
+    writeHome(fx, '﻿{"keep_warm_max_minutes": 400000}');
     assert.equal(digest(), plain, 'same entries with a leading BOM: the same digest');
   } finally { fx.cleanup(); }
 });
@@ -444,7 +476,7 @@ test('a home file edit is journaled as an options change at the next session sta
     runHook(HOOK, start('s1'));
     runHook(HOOK, start('s2'));
     assert.equal(rows().length, 1);
-    assert.equal(cli(fx, ['set', 'main_compact_floor_tokens', '400000']).status, 0);
+    assert.equal(cli(fx, ['set', 'keep_warm_max_minutes', '400000']).status, 0);
     runHook(HOOK, start('s3'));
     const got = rows();
     assert.equal(got.length, 2);

@@ -14,7 +14,7 @@ import { makeFixture, assertNotRealHome, PLUGIN_ROOT } from './helpers.mjs';
 import {
   opt, claudeDir, scoutSuppressed, settingsHomePath, settingsHomeValue, settingsHomeProblems, settingsHomeStatus,
   resetSettingsHomeCache, setManifestPathForTests, declaredOptions, explainOption,
-  configFilePath, configFileStatus, KNOWN_CONFIG_FILES, LEGACY_TOPLEVEL_CONFIG_FILES, stateRootPath,
+  configFilePath, configFileStatus, KNOWN_CONFIG_FILES, LEGACY_TOPLEVEL_CONFIG_FILES, stateRootPath, RETIRED_OPTIONS,
 } from '../hooks/lib/context.mjs';
 import { planWeights, _resetPlanWeightsForTests } from '../hooks/lib/plan-allowance.mjs';
 import { pricingTable, _resetPricingCacheForTests } from '../scripts/lib/pricing.mjs';
@@ -210,6 +210,24 @@ test('settings home: an unknown key and a wrong-type value are ignored one by on
     for (const p of probs) assert.equal(JSON.stringify(p).includes('yes'), false, 'a problem never carries the value');
     assert.equal(settingsHomeValue('no_such_option'), undefined);
     assert.equal(opt('no_such_option', 'fb'), 'fb');
+  } finally { s.done(); }
+});
+
+test('settings home: an option of a removed feature is accepted without a problem and without effect', () => {
+  const s = sandbox();
+  try {
+    const declared = new Set(declaredOptions().map((o) => o.key));
+    for (const k of RETIRED_OPTIONS) assert.equal(declared.has(k), false, `${k} is retired, so plugin.json no longer declares it`);
+    for (const k of ['memory_budget', 'mcp_failure_hint', 'mcp_failure_cooldown_min', 'mcp_failure_ignore_servers', 'mcp_failure_extra_hints', 'main_compact_floor_tokens', 'publish_check', 'chip_check']) {
+      assert.ok(RETIRED_OPTIONS.includes(k), `${k} is listed as removed`);
+    }
+    // a home file that still holds every removed option, next to a live one and a real typo
+    const old = Object.fromEntries(RETIRED_OPTIONS.map((k) => [k, k === 'main_compact_floor_tokens' ? 400000 : true]));
+    writeHome({ ...old, step_budget: false, not_a_real_option: 1 });
+    assert.equal(opt('step_budget', true), false, 'the live entry still applies');
+    assert.deepEqual(settingsHomeProblems().map((p) => `${p.key}:${p.kind}`), ['not_a_real_option:unknown-key'], 'the removed options raise no problem; a typo still does');
+    for (const k of RETIRED_OPTIONS) assert.equal(settingsHomeValue(k), undefined, `${k} is never read`);
+    assert.deepEqual(settingsHomeStatus().keys, ['step_budget']);
   } finally { s.done(); }
 });
 
