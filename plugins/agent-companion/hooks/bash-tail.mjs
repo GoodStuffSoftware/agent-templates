@@ -117,7 +117,8 @@ export async function codeIndexRewrite(p, command, { random = Math.random } = {}
     const search = /code-index\.mjs"?\s+search\s+(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(command);
     if (search) for (const w of String(search[1] ?? search[2] ?? search[3]).split(/\s+/)) if (CI_IDENT.test(w)) h.noteNamedSymbol(sid, aid, w);
     const m = /^\s*(git\s+grep|grep|egrep|fgrep|rg|findstr)\b/.exec(command);
-    if (!m) return null;
+    // A query call by a worker gets its id as a flag the CLI reads (the CLI's own environment has the session id only); nothing else changes.
+    if (!m) { const tagged = aid ? h.tagAgentId(command, aid) : null; return tagged ? { command: tagged, tagOnly: true } : null; }
     const t0 = Date.now();
     const pass = (reason, extra = {}) => { h.logRow('code_index', 'rewrite', p, { tool: 'Bash', kind: 'grep-compat', outcome: 'pass:' + reason, ms: Date.now() - t0, ...extra }); return null; };
     if (m[1] === 'findstr' || /^git/.test(m[1])) return pass(m[1].replace(/\s+/g, '-'));
@@ -158,7 +159,7 @@ export async function codeIndexRewrite(p, command, { random = Math.random } = {}
         c.on('error', () => {}); c.unref();
       } catch { /* the shadow check is optional */ }
     }
-    return { command: 'node "' + CI_CLI + '" grep --orig ' + Buffer.from(command, 'utf8').toString('base64') };
+    return { command: 'node "' + CI_CLI + '" grep --orig ' + Buffer.from(command, 'utf8').toString('base64') + (aid && h.validAgentId(aid) ? ' --agent-id ' + aid : '') };
   } catch { return null; }
 }
 
@@ -459,7 +460,10 @@ if (IS_MAIN) try {
     if (!gateCommand && !input.run_in_background && /grep|rg|findstr|code-index/.test(input.command)
       && modeAllowed(p.permission_mode, opt('bash_tail_permission_modes', 'bypassPermissions'))) {
       const ci = await codeIndexRewrite(p, input.command);
-      if (ci && !permissionHit(p, input.command) && !permissionHit(p, ci.command)) finish(ci.command);
+      if (ci && !permissionHit(p, input.command) && !permissionHit(p, ci.command)) {
+        // a tag-only change goes on to the output tail with the rest of the command; a grep rewrite is the whole answer
+        if (ci.tagOnly) gateCommand = ci.command; else finish(ci.command);
+      }
     }
   } catch { /* fails open: the command runs as written */ }
 

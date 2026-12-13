@@ -70,6 +70,35 @@ function row(action, fields) {
   } catch { /* fail open */ }
 }
 
+/**
+ * The worker that ran this command, from the `--agent-id` flag the Bash hook put on it (0.36.20), else null. The environment of a command
+ * carries the session id only, so there is nothing to read there; null means the lead, or a call the hook did not tag: never a guess.
+ */
+export function agentOf(value) {
+  const v = String(value ?? '');
+  return /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : null;
+}
+
+/**
+ * What a query row says about where the answer came from (0.36.20), so a later count can tell how often a worker got the main checkout's copy.
+ *   agent    the worker's id, or null (the lead or unknown)
+ *   folder   a short hash of the checkout the command ran in (never the path)
+ *   from     'own' the folder's own view, 'main-copy' the main checkout's copy (the answer said so), 'none' nothing answered
+ *   kick     what asking for the folder's own view came to: 'started', or the reason nothing started ('pending', 'paused', ...); null when not asked
+ *   wait_ms  how long the command waited for the new view (0 when it did not wait: wait off, nothing on the way), wait_why the end of the wait
+ * `answer` is the search or outline result (its fromMainCopy flag decides `from`), `fr` the freshen() result, `kick0` fr.kick from before the wait.
+ */
+export function provenance({ agent, cwd, fr, kick0, answer }) {
+  const root = checkoutRootOf(cwd) || cwd;
+  const kick = kick0 || fr?.kick || null;
+  const from = !answer || answer.ok === false ? 'none' : answer.fromMainCopy ? 'main-copy' : 'own';
+  return {
+    agent: agentOf(agent), folder: hashId(normPath(root)), from,
+    kick: kick ? (kick.started ? 'started' : String(kick.reason || 'none')) : null,
+    wait_ms: fr?.wait ? Math.round(fr.wait.waitedMs) : 0, ...(fr?.wait ? { wait_why: fr.wait.why } : {}),
+  };
+}
+
 // ---------- dirty list ----------
 const dirtyFile = (view) => join(codeIndexDir(), 'dirty', `${hashId(normPath(view.path))}.jsonl`);
 function parseDirty(text, set) {
@@ -279,11 +308,12 @@ async function cmdSearch({ flags, pos }) {
   if (trKind && opt('transcript_store', false) !== true) {
     const line = 'transcript store is off (setting transcript_store), so --kind transcript is not searched';
     out(flags.json ? JSON.stringify({ ok: true, kind: 'transcript', hits: [], total: 0, has_more: false, empty: true, transcriptStore: 'off', note: line }) : line);
-    row('query', { kind: 'transcript', scope: 'all', hits: 0, ambiguous: false, empty: true, outcome: 'off', has_more: false, out_chars: line.length, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
+    row('query', { agent: agentOf(flags['agent-id']), kind: 'transcript', scope: 'all', hits: 0, ambiguous: false, empty: true, outcome: 'off', has_more: false, out_chars: line.length, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
     return 0;
   }
   if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('index: none\nerror: code index not built (run: code-index.mjs build); use grep instead\nhas_more: no'); return 0; }
   let fr = await freshen(cwd);
+  const kick0 = fr.kick;
   // The first query in a new worktree waits a little for the folder's own view and answers from it (freshen has started the job).
   if (fr.borrowed && !trKind && (!flags.scope || flags.scope === 'here')) fr = await awaitOwnView(fr, cwd);
   const db = openSearchDb({});
@@ -294,7 +324,7 @@ async function cmdSearch({ flags, pos }) {
     if (fr.partial && result.header) result.header = result.header.replace(/ (fresh|stale\(.*\))$/, ' partial');
     const text = flags.json ? JSON.stringify(result) : formatSearch(result, { budgetTokens: budget }).text;
     out(text);
-    row('query', { kind: result.kind, scope: result.scope, hits: result.total ?? result.hits.length, ambiguous: !!result.ambiguous, empty: !!result.empty, outcome: result.ok === false ? 'error' : result.empty ? 'empty' : result.ambiguous ? 'ambiguous' : 'answered', has_more: !!result.has_more, out_chars: text.length, budget, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
+    row('query', { ...provenance({ agent: flags['agent-id'], cwd, fr, kick0, answer: result }), kind: result.kind, scope: result.scope, hits: result.total ?? result.hits.length, ambiguous: !!result.ambiguous, empty: !!result.empty, outcome: result.ok === false ? 'error' : result.empty ? 'empty' : result.ambiguous ? 'ambiguous' : 'answered', has_more: !!result.has_more, out_chars: text.length, budget, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
   } finally { closeDb(db); }
   return 0;
 }
@@ -302,20 +332,25 @@ async function cmdSearch({ flags, pos }) {
 async function cmdOutline({ flags, pos }) {
   const cwd = flags.cwd || process.cwd();
   if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('error: code index not built'); return 0; }
+  const t0 = Date.now();
   let fr = await freshen(cwd);
+  const kick0 = fr.kick;
   if (fr.borrowed) fr = await awaitOwnView(fr, cwd);
   const db = openSearchDb({ transcripts: false });
   try {
     const o = outline(db, pos[0] || '', { cwd, symbol: flags.symbol, currentHead: (v) => readHead(v.path) });
     if (fr.partial && o.header) o.header = o.header.replace(/ (fresh|stale\(.*\))$/, ' partial');
-    out(flags.json ? JSON.stringify(o) : formatOutline(o));
+    const text = flags.json ? JSON.stringify(o) : formatOutline(o);
+    out(text);
+    // its own action, not a 'query' row: the search counts in the ledger and the stats stay what they were
+    row('outline', { ...provenance({ agent: flags['agent-id'], cwd, fr, kick0, answer: o }), outcome: o.ok === false ? 'error' : o.symbols?.length ? 'answered' : 'empty', out_chars: text.length, ms: Date.now() - t0 });
   } finally { closeDb(db); }
   return 0;
 }
 
-function execOriginalAt(orig, cwd, reason, t0 = Date.now()) {
+function execOriginalAt(orig, cwd, reason, t0 = Date.now(), who = {}) {
   // cmd joins this row to the hook's rewrite row of the same command (a short hash, never the command text)
-  row('fallback-exec', { reason, source: 'rewrite', cmd: cmdKey(orig), ms: Date.now() - t0 });
+  row('fallback-exec', { ...who, reason, source: 'rewrite', cmd: cmdKey(orig), ms: Date.now() - t0 });
   // Git Bash (never System32's WSL bash.exe); with none, the command's own words run directly. Never a cmd.exe shell.
   const res = runOriginal(orig, { cwd });
   if (res.error) { writeSync(2, `code-index: cannot run the original command: ${String(res.error.message || res.error).slice(0, 120)}\n`); return 127; }
@@ -330,12 +365,16 @@ async function cmdGrep(argv) {
   const orig = i >= 0 && argv[i + 1] ? Buffer.from(argv[i + 1], 'base64').toString('utf8') : `grep ${args.map((a) => (/^[\w./=:@%+-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`)).join(' ')}`;
   const cwd = process.cwd();
   const t0 = Date.now();
-  const execOriginal = (o, c, reason) => execOriginalAt(o, c, reason, t0);
+  const ai = argv.indexOf('--agent-id');
+  const agent = agentOf(ai >= 0 ? argv[ai + 1] : null);
+  // who asked and where the answer came from; `from` is 'none' for a fallback (the real command answered, not the index)
+  let who = { agent, folder: hashId(normPath(checkoutRootOf(cwd) || cwd)), from: 'none' };
+  const execOriginal = (o, c, reason) => execOriginalAt(o, c, reason, t0, who);
   try {
     if (!sqliteAvailable() || !existsSync(codeDbPath())) return execOriginal(orig, cwd, 'no index');
     const fr = await freshen(cwd);
     // A folder with no view of its own never answers from another checkout's copy: the real grep runs (the folder's files may differ).
-    if (fr.borrowed) return execOriginal(orig, cwd, 'no view of its own yet');
+    if (fr.borrowed) { who = { ...who, kick: fr.kick ? (fr.kick.started ? 'started' : String(fr.kick.reason || 'none')) : null }; return execOriginal(orig, cwd, 'no view of its own yet'); }
     if (!fr.view) return execOriginal(orig, cwd, 'not in an indexed view');
     if (fr.partial) return execOriginal(orig, cwd, 'index partial');
     const db = openSearchDb({ transcripts: false });
@@ -348,7 +387,7 @@ async function cmdGrep(argv) {
     } finally { closeDb(db); }
     if (!r || !r.handled) return execOriginal(orig, cwd, r?.code ? `pass:${r.code}` : `not handled: ${r?.reason || 'unknown'}`.slice(0, 120));
     if (r.output?.length) writeSync(1, r.output);
-    row('query', { kind: 'grep', scope: 'here', hits: r.matches.length, empty: !r.matches.length, outcome: r.matches.length ? 'answered' : 'empty', out_chars: r.output ? r.output.length : 0, ms: Date.now() - t0, source: 'rewrite', cmd: cmdKey(orig) });
+    row('query', { ...who, from: 'own', kind: 'grep', scope: 'here', hits: r.matches.length, empty: !r.matches.length, outcome: r.matches.length ? 'answered' : 'empty', out_chars: r.output ? r.output.length : 0, ms: Date.now() - t0, source: 'rewrite', cmd: cmdKey(orig) });
     return r.exitCode;
   } catch (e) { return execOriginal(orig, cwd, 'error'); }
 }
