@@ -12,13 +12,17 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { cli, bashFor, pushStillLight } from '../scripts/resource-queue.mjs';
 import { gateDecision } from '../hooks/lib/resource-gate.mjs';
+import { queueFreeEnv } from './helpers.mjs';
 
 const slash = (p) => p.replace(/\\/g, '/');
 const QUEUE_URL = new URL('../scripts/resource-queue.mjs', import.meta.url).href;
 const HOOK = '#!/bin/sh\nnpm run check\n';
 const CHECK = 'console.log("lint and unit checks");\n';
 const FILES = ['.githooks/pre-push', 'scripts/check.mjs'];
-const bash = bashFor(process.env);
+// The environment a leased run hands its children (re-entry token, box and worker counts) must not reach the queue code these tests start:
+// with the token set, the queue sees the lease as already held and never asks for its own.
+const cleanEnv = () => { const e = queueFreeEnv(); delete e.AC_TEST_WORKERS; delete e.CI_LOCAL_LOCK; return e; };
+const bash = bashFor(cleanEnv());
 
 const run = (cwd, cmd, args) => spawnSync(cmd, args, { cwd, encoding: 'utf8', windowsHide: true });
 const git = (cwd, ...args) => {
@@ -81,7 +85,7 @@ async function runLine(s, command, { cwd = s.repo, env = {} } = {}) {
   const own = slash(fileURLToPath(new URL('../scripts/resource-queue.mjs', import.meta.url)));
   const stub = slash(join(s.home, 'agent-companion', 'bin', 'resource-queue.mjs'));
   assert.ok(d.command.includes(own), d.command);
-  const r = spawnSync(bash, ['-c', d.command.split(own).join(stub)], { cwd, encoding: 'utf8', windowsHide: true, env: { ...process.env, ...s.env, JP_LOG: s.log, JP_RULES: JSON.stringify(rulesOf(s)), GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com', ...env } });
+  const r = spawnSync(bash, ['-c', d.command.split(own).join(stub)], { cwd, encoding: 'utf8', windowsHide: true, env: { ...cleanEnv(), ...s.env, JP_LOG: s.log, JP_RULES: JSON.stringify(rulesOf(s)), GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com', ...env } });
   return { d, r };
 }
 
@@ -213,7 +217,7 @@ test('the approval changes while the push waits in the queue: the light lease is
     let n = 0;
     const lease = (cls) => ({ id: 'cd'.repeat(6), dir: '', trackable: false, bound: false, off: false, units: 0, release() { seen.push(`release ${cls}`); }, checkCleared: () => false });
     const io = {
-      env: { ...process.env, ...s.env, RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '' }, rules: rulesOf(s), leaseTmp: { on: false }, startHelper: () => null, cwd: s.repo, err: (l) => seen.push(`err ${l}`), out: () => {},
+      env: { ...cleanEnv(), ...s.env, RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '' }, rules: rulesOf(s), leaseTmp: { on: false }, startHelper: () => null, cwd: s.repo, err: (l) => seen.push(`err ${l}`), out: () => {},
       acquire: async (a) => {
         seen.push(`grant ${a.cls}`);
         n += 1;
@@ -235,7 +239,7 @@ test('the approval entry is removed from the rules file while the push waits: fi
     let n = 0;
     const lease = (cls) => ({ id: 'cd'.repeat(6), dir: '', trackable: false, bound: false, off: false, units: 0, release() { seen.push(`release ${cls}`); }, checkCleared: () => false });
     const io = {
-      env: { ...process.env, ...s.env, RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '' }, rules: rulesOf(s), leaseTmp: { on: false }, startHelper: () => null, cwd: s.repo, err: () => {}, out: () => {},
+      env: { ...cleanEnv(), ...s.env, RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '' }, rules: rulesOf(s), leaseTmp: { on: false }, startHelper: () => null, cwd: s.repo, err: () => {}, out: () => {},
       acquire: async (a) => {
         seen.push(`grant ${a.cls}`);
         n += 1;
@@ -255,7 +259,7 @@ test('rules that cannot be read after the grant: the push is queued again as pus
     const seen = [];
     const lease = (cls) => ({ id: 'cd'.repeat(6), dir: '', trackable: false, bound: false, off: false, units: 0, release() { seen.push(`release ${cls}`); }, checkCleared: () => false });
     const io = {
-      env: { ...process.env, ...s.env, RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '' }, rules: rulesOf(s), leaseTmp: { on: false }, startHelper: () => null, cwd: s.repo, err: () => {}, out: () => {},
+      env: { ...cleanEnv(), ...s.env, RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '' }, rules: rulesOf(s), leaseTmp: { on: false }, startHelper: () => null, cwd: s.repo, err: () => {}, out: () => {},
       loadRules: () => { throw new Error('unreadable'); },
       acquire: async (a) => { seen.push(`grant ${a.cls}`); return lease(a.cls); },
       spawn: () => { seen.push('spawn'); const c = new EventEmitter(); c.pid = 5; c.kill = () => {}; setImmediate(() => c.emit('exit', 0, null)); return c; },
@@ -286,7 +290,7 @@ test('not light before queueing: it queues as push-gate from the start, never ta
     appendFileSync(join(s.repo, '.githooks', 'pre-push'), '# changed\n');
     const seen = [];
     const io = {
-      env: { ...process.env, ...s.env, RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '' }, rules: rulesOf(s), leaseTmp: { on: false }, startHelper: () => null, cwd: s.repo, err: () => {}, out: () => {},
+      env: { ...cleanEnv(), ...s.env, RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '' }, rules: rulesOf(s), leaseTmp: { on: false }, startHelper: () => null, cwd: s.repo, err: () => {}, out: () => {},
       acquire: async (a) => { seen.push(a.cls); return { id: 'ef'.repeat(6), dir: '', trackable: false, bound: false, off: false, units: a.box, release() {}, checkCleared: () => false }; },
       spawn: () => { const c = new EventEmitter(); c.pid = 5; c.kill = () => {}; setImmediate(() => c.emit('exit', 0, null)); return c; },
     };
@@ -299,7 +303,7 @@ test('the queue asks from the folder it really runs in: another repository (no a
   const s = await setup();
   try {
     git(s.root, 'clone', '-q', s.remote, join(s.root, 'second'));
-    const base = { env: { ...process.env, ...s.env }, rules: rulesOf(s) };
+    const base = { env: { ...cleanEnv(), ...s.env }, rules: rulesOf(s) };
     assert.equal(pushStillLight('git push origin main', { ...base, cwd: s.repo }), true);
     assert.equal(pushStillLight('git push origin main', { ...base, cwd: join(s.root, 'second') }), false);
     // a leading cd stays in the line; a cd after other steps keeps today's whole-line wrap
@@ -311,7 +315,7 @@ test('the queue asks from the folder it really runs in: another repository (no a
 test('any error or doubt in the check means push-gate: a command the gate would not understand, a throwing decision', async () => {
   const s = await setup();
   try {
-    const base = { env: { ...process.env, ...s.env }, cwd: s.repo, rules: rulesOf(s) };
+    const base = { env: { ...cleanEnv(), ...s.env }, cwd: s.repo, rules: rulesOf(s) };
     assert.equal(pushStillLight('git push origin main', base), true);
     assert.equal(pushStillLight('git push origin main; rm -rf x', base), false);
     assert.equal(pushStillLight('git push origin $B', base), false);
