@@ -275,14 +275,17 @@ test('light needs a form the gate understands: anything else keeps the slot', as
       'git push --recurse-submodules=on-demand', 'git push --exec=x', 'git push --receive-pack=x',
       `cd ${bb} && git push`, `cd ${bb}; git push`, `(cd ${bb} && git push)`, `bash -c 'cd ${bb} && git push'`, `git -C ${bb} push`,
       `git --git-dir=${bb}/.git push`, `GIT_DIR=${bb}/.git git push`, 'GIT_CONFIG_COUNT=1 git push',
-      `git --config-env=core.hooksPath=HP push`, `git -c core.hooksPath=${slash(hooks)} push`, 'git checkout x && git push', 'git commit -am x; git push',
-      'git push && git push origin other', 'git push; npm test', 'git push &', 'git push || true', 'git push $(echo x)', 'git push `echo`', 'git -C "$D" push', 'cd "$D" && git push',
+      `git --config-env=core.hooksPath=HP push`, `git -c core.hooksPath=${slash(hooks)} push`,
+      'git push && git push origin other', 'git push &', 'git push $(echo x)', 'git push `echo`', 'git -C "$D" push', 'cd "$D" && git push',
       // narrower forms: an option not on the list (also abbreviated), `;` after cd in bash, a redirect to a file, typographic quotes
       'git push --recurse=on-demand', 'git push --recurse-sub=on-demand', 'git push -o ci.skip', 'git push --push-option=x', 'git push --repo=x', 'git push --signed', 'git push --no-thin',
-      `cd ${slash(s.repo)}; git push`, 'git push > .githooks/pre-push', 'git push 2> scripts/check.mjs', 'git push &> out.log', 'git push | cat > scripts/check.mjs', 'git push > out.log 2>&1', 'git push >> log',
+      'git push > .githooks/pre-push', 'git push 2> scripts/check.mjs', 'git push &> out.log', 'git push | cat > scripts/check.mjs', 'git push > out.log 2>&1', 'git push >> log',
       'git push ‘x’',
-      'git push | tee log', 'git push | grep x | sh', 'git push > out.txt; rm -rf x', 'git -p push', 'git --no-pager push', 'env git push', 'echo hi\ngit push',
+      'git push | tee log', 'git push | grep x | sh', 'git push > out.txt; rm -rf x', 'git -p push', 'git --no-pager push', 'env git push',
     ];
+    // joined with plain steps (0.36.19): only the push is wrapped, as a light guess the queue checks again before it starts
+    for (const c of ['git checkout x && git push', 'git commit -am x; git push', 'git push || true', 'git push; npm test', `cd ${slash(s.repo)}; git push`, 'echo hi\ngit push']) assert.deepEqual(await light(s, c), ['push-light'], c);
+
     for (const c of heavy) assert.deepEqual(await light(s, c), ['push-gate'], c);
     // the folder named in the command decides the repository: B has no entry
     assert.deepEqual(await light(s, `cd ${bb} && git push`, { cwd: b }), ['push-gate']);

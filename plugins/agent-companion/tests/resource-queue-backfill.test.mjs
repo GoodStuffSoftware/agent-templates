@@ -381,17 +381,18 @@ async function laneJam(w) {
   return { lane, h2, h3, head };
 }
 
-test('lane relief: an aged head blocked on app-e2e does not stop box-only jobs of box 1 to 5, and keeps its place', async () => {
+test('lane room: an aged head blocked on app-e2e does not stop box-only jobs of box 1 to 5, and keeps its place', async () => {
   const w = world();
   try {
     const { lane, h2, h3, head } = await laneJam(w);
+    w.busy = 18; // 10 free cores: the head's capped cpu (4) fits after any of these (0.36.19: the formula tests cpu as well)
     for (let b = 1; b <= 5; b += 1) {
       const s = want(w, { box: b, label: `small-job-${b}`, pid: 9100 + b });
       await settle(20);
       assert.ok(s.lease && !s.lease.off, `box:${b} goes ahead of the aged lane-blocked head`);
       const row = rowOf(w, `small-job-${b}`);
       assert.equal(row.backfilled, true);
-      assert.equal(row.backfillKind, 'room');
+      assert.equal(row.backfillKind, 'lane-room');
       s.lease.release();
     }
     assert.equal(head.lease, null, 'the head still waits for the lane');
@@ -402,21 +403,28 @@ test('lane relief: an aged head blocked on app-e2e does not stop box-only jobs o
   } finally { w.done(); }
 });
 
-test('lane relief: the head cpu term is not required (declared 8, 5.8 free) but the request still passes its own cpu test', async () => {
+test('lane room: the head cpu term is tested (capped need 4, 5.8 free) and the request still passes its own cpu test', async () => {
   const w = world();
   try {
     const { lane, h2, h3, head } = await laneJam(w);
+    const two = want(w, { box: 2, label: 'two-job', pid: 9109 }); // 5.8 free - 2 = 3.8 left, the head needs 4 once the lane frees
+    await settle(20);
+    assert.equal(two.lease, null, 'the head cpu term refuses it');
+    w.busy = 18; await settle(20);
+    assert.ok(two.lease && !two.lease.off, 'with 10 free it passes');
+    two.lease.release();
     w.busy = 24.5; // 3.5 free: a box:5 request wants 5 cores, so its own cpu test fails
     const big = want(w, { box: 5, label: 'big-job', pid: 9110 });
     await settle(20);
     assert.equal(big.lease, null, 'its own cpu test still applies');
-    w.busy = 22.2; await settle(20);
-    assert.ok(big.lease && !big.lease.off, 'with 5.8 free it passes');
-    big.lease.release(); lane.release(); await head.p; head.lease.release(); h2.release(); h3.release();
+    w.busy = 18; await settle(20);
+    assert.ok(big.lease && !big.lease.off, 'with 10 free it passes');
+    big.lease.release();
+    lane.release(); await head.p; head.lease.release(); h2.release(); h3.release();
   } finally { w.done(); }
 });
 
-test('lane relief: the pass cap does not apply to a lane-blocked head (6 passes already)', async () => {
+test('lane room: the pass cap does not apply to a lane-blocked head (6 passes already)', async () => {
   const w = world();
   try {
     const { lane, h2, h3, head } = await laneJam(w);
@@ -428,7 +436,7 @@ test('lane relief: the pass cap does not apply to a lane-blocked head (6 passes 
   } finally { w.done(); }
 });
 
-test('lane relief: a request that also wants app-e2e stays strict FIFO behind the head', async () => {
+test('lane room: a request that also wants app-e2e stays strict FIFO behind the head', async () => {
   const w = world();
   try {
     const { lane, h2, h3, head } = await laneJam(w);
@@ -440,7 +448,7 @@ test('lane relief: a request that also wants app-e2e stays strict FIFO behind th
   } finally { w.done(); }
 });
 
-test('lane relief: the head box still has to fit after the grant, and no shadow or extra pass goes past an aged head', async () => {
+test('lane room: the head still has to fit after the grant (here cpu), and no shadow or extra pass goes past an aged head', async () => {
   const w = world();
   try {
     await seed(w, { cls: 'short', label: 'short-job', box: 6, cpuP90: 6, durMs: 30_000 }); // history says it really uses 6 cores
@@ -491,6 +499,7 @@ test('F4: behind a lane-blocked head and a box:8 head that cannot start, box:1 a
   const w = world();
   try {
     const { lane, h2, h3, head, head2 } = await f4Jam(w);
+    w.busy = 18; // 10 free cores, so the lane-blocked head's capped cpu fits after each small job
     const s1 = want(w, { box: 1, label: 'small-job-1', pid: 9201 });
     await settle(20);
     assert.ok(s1.lease && !s1.lease.off, 'box:1 goes ahead');
@@ -722,14 +731,15 @@ test('safe extra: admission.shadowBackfill false turns it off', async () => {
   } finally { w.done(); }
 });
 
-test('safe extra: a head blocked on a named lane keeps lane relief (a room pass), not safe extra', async () => {
+test('safe extra: a head blocked on a named lane keeps lane room, not safe extra', async () => {
   const w = world();
   try {
     const { lane, h2, h3, head } = await laneJam(w);
+    w.busy = 18;
     const s = want(w, { box: 2, label: 'small-job', pid: 9351 });
     await settle(20);
     assert.ok(s.lease && !s.lease.off);
-    assert.equal(rowOf(w, 'small-job').backfillKind, 'room');
+    assert.equal(rowOf(w, 'small-job').backfillKind, 'lane-room');
     s.lease.release(); lane.release(); await head.p; head.lease.release(); h2.release(); h3.release();
   } finally { w.done(); }
 });

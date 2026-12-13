@@ -843,8 +843,13 @@ export function classifyWords(rawWords, ctx, depth = 0) {
     }
     if (inner !== null) {
       const found = classifyText(inner, ctx, depth + 1);
-      const heavy = found.heavy[0];
-      if (heavy) return { class: heavy.class, inner: true, ...(heavy.selfLeasing ? { selfLeasing: true } : {}), ...(heavy.push && found.heavy.length === 1 ? { push: heavy.push } : {}) };
+      // Self-leasing only when every heavy step inside is (a self-leasing push beside a browser run still leaves the run unqueued otherwise);
+      // otherwise the self-leasing steps do not count towards the heaviest class.
+      const allSelf = found.heavy.length > 0 && found.heavy.every((h) => h.selfLeasing);
+      const counted = allSelf ? found.heavy : found.heavy.filter((h) => !h.selfLeasing);
+      const heavy = counted[0];
+      // `alts`: every class found inside; the gate takes the heaviest by box once it has the rules (the plain form does the same).
+      if (heavy) return { class: heavy.class, inner: true, ...(found.heavy.length > 1 ? { alts: counted.map((h) => h.class) } : {}), ...(allSelf ? { selfLeasing: true } : {}), ...(heavy.push && found.heavy.length === 1 ? { push: heavy.push } : {}) };
       return found.passed.length ? { pass: found.passed[0] } : null;
     }
   }
@@ -966,10 +971,13 @@ export function classifyText(command, ctx, depth = 0) {
   out.flags = scanned.flags;
   for (const seg of scanned.segments) {
     let r = null;
-    try { r = classifyWords(wordsOf(seg.text), ctx, depth); } catch { r = null; }
+    // After a lone leading `cd <dir> &&` the segment runs in <dir>: judge it there (a start folder that is no repository must not hide it).
+    const dir = depth === 0 ? segmentDir(command, seg.start, ctx.cwd, 'bash', ctx.exists) : ctx.cwd;
+    const here = dir && dir !== ctx.cwd ? { ...ctx, cwd: dir } : ctx;
+    try { r = classifyWords(wordsOf(seg.text), here, depth); } catch { r = null; }
     if (!r) continue;
     if (r.pass) { out.passed.push(r.pass); continue; }
-    if (r.class) out.heavy.push({ class: r.class, start: seg.start, end: seg.end, ...(r.selfLeasing ? { selfLeasing: true } : {}), ...(r.push ? { push: r.push } : {}) });
+    if (r.class) out.heavy.push({ class: r.class, start: seg.start, end: seg.end, ...(r.alts ? { alts: r.alts } : {}), ...(r.selfLeasing ? { selfLeasing: true } : {}), ...(r.push ? { push: r.push } : {}) });
   }
   return out;
 }
@@ -1008,12 +1016,16 @@ export function wrapSegmentPs(text, cls, launcher) {
   return `$env:AC_RQ_COMMAND = ${psq(text)}; node ${psq(launcher)} run --class ${cls} --label ${cls} --shell powershell`;
 }
 
-export function wrapSegment(text, cls, launcher) {
+export function wrapSegment(text, cls, launcher, { checkPush = false } = {}) {
   // Git Bash rewrites an argument it takes for a POSIX path before node sees it: one that
   // starts with / or -, or whose first word is NAME=/... (`/usr/bin/x` arrives as
   // `C:/Program Files/Git/usr/bin/x`). A leading newline stops that and is a blank line to eval.
   const body = /^[/-]|^\S*=/.test(text) ? `\n${text}` : text;
-  return `node ${shq(launcher)} run --class ${cls} --label ${cls} --shell bash -- ${shq(body)}`;
+  // `--check-push` needs a queue script that knows it: the copy beside this hook, not the stable launcher (which starts the newest
+  // installed copy, possibly older than this hook during an install). A version mismatch must not fail a push.
+  const withCheck = checkPush && cls === APPROVED_CLASS;
+  const script = withCheck ? toSlash(join(SCRIPTS, 'resource-queue.mjs')) : launcher;
+  return `node ${shq(script)} run --class ${cls} --label ${cls} --shell bash${withCheck ? ' --check-push' : ''} -- ${shq(body)}`;
 }
 
 // Test runners that take a concurrency flag, by class id, and where it goes. Under a lease of box N a runner that
@@ -1221,7 +1233,7 @@ export const NODE_TEST_MANY = NODE_TEST_MANY_FILES;
  * lost, and the directory change still lasts past the call as it would unwrapped.
  * `heavyestOf(classes)` picks the class.
  */
-export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs) => cs[0], shell = 'bash', boxFor = null, vitestFor = null, vitestCtx = null) {
+export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs) => cs[0], shell = 'bash', boxFor = null, vitestFor = null, vitestCtx = null, { checkPush = false } = {}) {
   if (!heavy.length) return command;
   const orig = String(command);
   let s = orig;
@@ -1260,7 +1272,7 @@ export function rewriteCommand(command, heavy, flags, launcher, heavyestOf = (cs
     s = `${s.slice(0, e.start)}${e.next}${s.slice(e.end)}`;
     floor = e.start;
   }
-  const wrap = shell === 'powershell' ? wrapSegmentPs : wrapSegment;
+  const wrap = shell === 'powershell' ? wrapSegmentPs : (t, c, l) => wrapSegment(t, c, l, { checkPush });
   const lead = leadingCd(s, shell);
   if (lead && heavy.every((h) => h.start >= lead.cdEnd)) return `${s.slice(0, lead.rest)}${wrap(s.slice(lead.rest), cls, launcher)}`;
   return wrap(s, cls, launcher);
@@ -1421,6 +1433,53 @@ const isClass = (rules, id) => {
   return Boolean(c && ((c.box ?? 0) > 0 || Object.keys(c.resources ?? {}).length));
 };
 
+// Words that start something other than a plain step (a loop, a condition, a negation, a timer) and commands that can redefine `git`
+// for the rest of the line. A line holding one is not a flat list of plain steps.
+const NOT_PLAIN_FIRST = new Set(['for', 'while', 'until', 'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'case', 'esac', 'select', 'function', 'time', 'coproc', '!', '[[', 'alias', 'unalias', 'eval', 'source', '.', 'exec', 'trap', 'builtin', 'command']);
+const CD_STEP = /(?:^|[\s;&|(])(?:cd|chdir|pushd|popd)(?=$|[\s;&|)])/;
+
+/**
+ * For a bash line that is a flat list of plain steps (joined by `&&`, `||`, `;` or a newline, a pipe only after the push) with one
+ * heavy step, a plain push: { start, end, text } of that push step (surrounding blanks left out), else null. Only a guess for the
+ * queue request: the queue decides with the directory and environment git really gets (`run --check-push`).
+ */
+function joinedPush(command, h, rules, ctx, shell) {
+  try {
+    if (shell !== 'bash' || !h.push || !isClass(rules, APPROVED_CLASS)) return null;
+    const scanned = scanCommand(command);
+    if (scanned.flags.has('group') || scanned.flags.has('heredoc')) return null;
+    const segs = scanned.segments;
+    const at = segs.findIndex((x) => x.start === h.start && x.end === h.end);
+    if (at < 0 || segs.length < 2) return null;
+    if (command.slice(0, segs[0].start).trim() !== '') return null;
+    if (!/^(?:\s|#[^\n]*)*$/.test(command.slice(segs[segs.length - 1].end))) return null;
+    for (let i = 0; i < segs.length; i += 1) {
+      const w = wordsOf(segs[i].text);
+      if (!w.length || NOT_PLAIN_FIRST.has(w[0]) || /^[\w.-]+\(\)$/.test(w[0])) return null;
+      if (i === 0) continue;
+      const gap = command.slice(segs[i - 1].end, segs[i].start);
+      if (!/^(?:\s|&&|\|\||\||;)*$/.test(gap)) return null; // no `&`, `|&`, comment or anything else between steps
+      if (i === at && /(?<!\|)\|(?!\|)/.test(gap)) return null; // a pipe INTO the push
+    }
+    const text = command.slice(h.start, h.end).trim();
+    if (!text) return null;
+    const env = { ...process.env, ...ctx.env };
+    if (!lightPushDir(text, ctx.cwd, 'bash', env)) return null;
+    // Whatever is piped from the push runs at the same time as its hook: only plain output filters (lightPushDir's own list) may follow.
+    let last = at;
+    while (last + 1 < segs.length && /(?<!\|)\|(?!\|)/.test(command.slice(segs[last].end, segs[last + 1].start))) last += 1;
+    if (last > at && !lightPushDir(command.slice(h.start, segs[last].end).trim(), ctx.cwd, 'bash', env)) return null;
+    // Where the push runs: from the shell's folder, or after one leading literal `cd` (any other directory change: left as it is today).
+    const moves = segs.slice(0, at).filter((x) => CD_STEP.test(x.text));
+    if (moves.length > 1 || (moves.length === 1 && moves[0] !== segs[0])) return null;
+    const dir = lightPushDir(moves.length ? `${segs[0].text.trim()} && ${text}` : text, ctx.cwd, 'bash', env);
+    // The decision for that folder, as of now, must be light (the queue asks again, from its real folder and environment, at the start).
+    if (!dir || pushDecision(ctx, rules, dir, { read: ctx.read })?.class !== APPROVED_CLASS) return null;
+    const lead = command.slice(h.start, h.end).length - command.slice(h.start, h.end).trimStart().length;
+    return { start: h.start + lead, end: h.start + lead + text.length, text };
+  } catch { return null; }
+}
+
 /** The `--class` ids of the queue wrappers in a command (`resource-queue.mjs run --class vitest-full ...`); none for `--resource`-only runs. */
 function queuedClasses(command) {
   const ids = [];
@@ -1456,7 +1515,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     const loaded = rulesInline ? { rules: rulesInline, claudeHome: rulesInline.claudeHome ?? '' } : await loadRulesSafe(env);
     if (!loaded) return none;
     const { rules } = loaded;
-    let heavy = found.heavy.filter((h) => isClass(rules, h.class));
+    let heavy = found.heavy.map((h) => (h.alts ? { ...h, class: h.alts.slice().sort((x, y) => boxOf(rules, y) - boxOf(rules, x))[0] } : h)).filter((h) => isClass(rules, h.class));
     // A pre-push hook that leases its own steps needs no outer push-gate lease (pushGate.trustSelfLeasingHooks, default true).
     if (rules?.pushGate?.trustSelfLeasingHooks !== false && heavy.some((h) => h.selfLeasing)) {
       heavy = heavy.filter((h) => !h.selfLeasing);
@@ -1477,12 +1536,21 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
       if (d.stale && !stale) { stale = d.stale; again = { ctx, dir }; }
       return d.class === h.class ? h : { ...h, class: d.class };
     });
+    // A flat line with a plain push as its only heavy step: only the push is wrapped (class guess push-light, checked by the queue).
+    let joined = null;
+    if (heavy.length === 1 && found.heavy.length === 1 && heavy[0].class === 'push-gate' && rules?.pushGate?.repos && Object.keys(rules.pushGate.repos).length) {
+      joined = joinedPush(command, heavy[0], rules, { cwd: cwd || process.cwd(), env, exists: exists ?? existsSync, read: read ?? ((f) => readFileSync(f, 'utf8')) }, shell);
+      if (joined) heavy = [{ ...heavy[0], class: APPROVED_CLASS }];
+    }
     const classes = [...new Set(heavy.map((h) => h.class))];
     const heldText = holdDenyMessage('this heavy command', payload);
     if (heldText) return { action: 'deny', classes, command: null, text: heldText, held: true };
     const launcher = launcherFor(loaded.claudeHome, exists ?? existsSync);
     const heaviest = (cs) => cs.slice().sort((a, b) => boxOf(rules, b) - boxOf(rules, a))[0];
-    const wrapped = rewriteCommand(command, heavy, found.flags, launcher, heaviest, shell, (c) => boxOf(rules, c), () => vitestWorkersFallback(rules), { cwd: cwd || process.cwd(), env, exists, read });
+    const rewritten = rewriteCommand(command, heavy, found.flags, launcher, heaviest, shell, (c) => boxOf(rules, c), () => vitestWorkersFallback(rules), { cwd: cwd || process.cwd(), env, exists, read }, { checkPush: true });
+    const wrapped = joined
+      ? `${command.slice(0, joined.start)}${wrapSegment(joined.text, APPROVED_CLASS, launcher, { checkPush: true })}${command.slice(joined.end)}`
+      : rewritten;
     const weight = classes.map((c) => `${c} (box ${boxOf(rules, c)})`).join(', ');
     // Would approving again help? Build the entry the command would write and decide this push with it (no second note).
     let help = true;
@@ -1492,7 +1560,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     // A caller may answer with { ok, why, chars, cap } so the denial can name the real reason.
     const raObj = ra && typeof ra === 'object' ? ra : null;
     const canRewrite = raObj ? raObj.ok !== false : Boolean(ra);
-    const losesCwd = mode === 'rewrite' && canRewrite && wrapLosesCwd(command, shell);
+    const losesCwd = mode === 'rewrite' && canRewrite && !joined && wrapLosesCwd(command, shell);
     const effective = mode === 'rewrite' && (!canRewrite || losesCwd) ? 'deny' : mode;
     if (effective === 'rewrite') {
       return { action: 'rewrite', classes, command: wrapped, text: (stale ? staleApprovalNote(stale, launcher, { short: true, help }) : '') || rewriteNote(weight, classes) };

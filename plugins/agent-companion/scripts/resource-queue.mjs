@@ -46,9 +46,10 @@ import {
 
 import { holdDenyMessage } from '../hooks/lib/release-watch-state.mjs';
 import {
-  classifyCommand, withTestConcurrency, withTestConcurrencyArgv, withVitestWorkers, withVitestWorkersArgv, nodeTestFileCount, NODE_TEST_MANY,
+  pushDecision, classifyCommand, withTestConcurrency, withTestConcurrencyArgv, withVitestWorkers, withVitestWorkersArgv, nodeTestFileCount, NODE_TEST_MANY,
 } from '../hooks/lib/resource-gate.mjs';
 import { pushLightCommand } from './lib/push-approval-cmd.mjs';
+import { APPROVED_CLASS, lightPushDir } from '../hooks/lib/push-approval.mjs';
 import { testWorkers, testWorkersRule, testWorkersInputs, inheritedWorkers, TEST_WORKERS_ENV } from './lib/test-workers.mjs';
 
 // Commands that may start test workers: a test runner by name, a test script (test, e2e, ci or ci:<name>; `npm ci` is an
@@ -62,7 +63,7 @@ export { resourceStatus, formatResourceStatus, acquireResources, reserveResource
 
 const SELF = fileURLToPath(import.meta.url);
 const USAGE = [
-  'usage: resource-queue.mjs run [--resource box:N (default box:1)] [--resource <name>[:N]] [--class <id>] [--ram 4G] [--label <text>] [--max-wait <s>] [--group <name>] [--bind-pid <pid>] [--shell bash|powershell] -- <cmd...>',
+  'usage: resource-queue.mjs run [--resource box:N (default box:1)] [--resource <name>[:N]] [--class <id>] [--ram 4G] [--label <text>] [--max-wait <s>] [--group <name>] [--bind-pid <pid>] [--shell bash|powershell] [--check-push] -- <cmd...>',
   '       resource-queue.mjs run --resource <name> --bind-pid <pid>          (hold for a running daemon, no command)',
   '       resource-queue.mjs reserve <resource> --for <group> --until <30m|2h|14:30|ISO> [--reason <text>]    (at most 4 h)',
   '       resource-queue.mjs unreserve <resource> [--for <group>]',
@@ -274,9 +275,22 @@ function defaultLabel(cmd, shell = '') {
  * Run a command under the queue. Returns its exit code. `io` carries test seams:
  * { env, err(line), acquire, spawn, probe, pollMs }.
  */
+/**
+ * True only when a push, started now from the directory and environment this process has, is light: the command is a form the gate
+ * understands, and pushDecision (the same function the gate uses) answers push-light. Any doubt or error is false.
+ */
+export function pushStillLight(text, { env = process.env, cwd = process.cwd(), rules = {}, exists = existsSync, read = (f) => readFileSync(f, 'utf8'), decide = pushDecision } = {}) {
+  try {
+    const dir = lightPushDir(text, cwd, 'bash', env);
+    if (!dir) return false;
+    return decide({ cwd, env, exists, read }, rules, dir, { read })?.class === APPROVED_CLASS;
+  } catch { return false; }
+}
+
 export async function runUnderQueue({
-  request, label, cmd, maxWaitSeconds = null, group = '', bindPid = 0, shell = '',
+  request: requestIn, label, cmd, maxWaitSeconds = null, group = '', bindPid = 0, shell = '', checkPush = false, pushGateRequest = null,
 }, io = {}) {
+  let request = requestIn;
   const env = io.env ?? process.env;
   const err = io.err ?? ((l) => process.stderr.write(`${l}\n`));
   const spawnFn = io.spawn ?? spawn;
@@ -305,17 +319,12 @@ export async function runUnderQueue({
   const off = String(env.RESOURCE_QUEUE ?? '').trim() === '0' || String(env.CI_LOCAL_LOCK ?? '').trim() === '0';
   let req = request; let lease = null; let nestedIn = false;
 
-  // Re-entrancy: an ancestor `run` already holds (part of) this request.
-  const token = env[REENTRY_ENV];
-  if (!off && token) {
-    const held = (io.inspectLease ?? inspectLease)(token, { env, ...(io.ledger ?? {}) });
-    if (held) {
-      nestedIn = true;
-      req = subtractHeld(request, held);
-      if (!req) err(`resource-queue: ${wantsLine(request)} is already held by this process tree (lease ${token}); running without queueing.`);
-      else err(`resource-queue: part of the request is already held (lease ${token}); queueing only for ${wantsLine(req)}.`);
-    }
-  }
+  // `--check-push`: the command is a push the gate guessed to be light. This process is the one that knows its real directory and
+  // environment, so it decides: with pushDecision, before queueing and again once the lease is granted, right before the push starts.
+  // Not light, or any doubt, means the push-gate request instead (a light lease never carries a push nobody just checked).
+  const lightCheck = checkPush && !off && request?.class === APPROVED_CLASS && pushGateRequest && cmd.length === 1;
+  const stillLight = () => pushStillLight(cmd[0], { env, cwd: io.cwd ?? process.cwd(), rules: io.rules ?? (() => { try { return loadRules(env); } catch { return {}; } })(), exists: io.exists, read: io.read, decide: io.pushDecision });
+  if (lightCheck && !stillLight()) { request = pushGateRequest; req = request; err('resource-queue: the push is not light now (the approval no longer holds for the directory and environment it runs in); queueing it as push-gate.'); }
 
   // Native sampler (win-proc.mjs): one `ac-proc serve` child per wrapper, started once the lease is granted and
   // before the leased command runs. `sampler.shared` is filled in below; until then (and whenever the helper is
@@ -348,13 +357,40 @@ export async function runUnderQueue({
   const abort = { done: false, code: 0 };
   const onEarly = (code) => () => { releaseAll(); process.exit(code); };
   const early = [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]].map(([s, c]) => [s, onEarly(c)]);
-  if (!off && req) {
-    for (const [s, h] of early) process.on(s, h);
-    lease = await (io.acquire ?? acquireResources)({
-      env, cls: request.class ?? '', box: req.box, resources: req.resources, ramMb: req.ramMb, label, limits: req.limits, monitored: req.monitored,
-      maxWaitMs: maxWaitSeconds === null ? undefined : maxWaitSeconds * 1000, log: err, group, bindPid, ...ledger,
-    });
-    for (const [s, h] of early) process.off(s, h);
+  // Re-entrancy: an ancestor `run` already holds (part of) this request. Then the queue: one lease for what is left.
+  const token = env[REENTRY_ENV];
+  const settle = async () => {
+    req = request; nestedIn = false;
+    if (!off && token) {
+      const held = (io.inspectLease ?? inspectLease)(token, { env, ...(io.ledger ?? {}) });
+      if (held) {
+        nestedIn = true;
+        req = subtractHeld(request, held);
+        if (!req) err(`resource-queue: ${wantsLine(request)} is already held by this process tree (lease ${token}); running without queueing.`);
+        else err(`resource-queue: part of the request is already held (lease ${token}); queueing only for ${wantsLine(req)}.`);
+      }
+    }
+    if (!off && req) {
+      for (const [s, h] of early) process.on(s, h);
+      lease = await (io.acquire ?? acquireResources)({
+        env, cls: request.class ?? '', box: req.box, resources: req.resources, ramMb: req.ramMb, label, limits: req.limits, monitored: req.monitored,
+        maxWaitMs: maxWaitSeconds === null ? undefined : maxWaitSeconds * 1000, log: err, group, bindPid, ...ledger,
+      });
+      for (const [s, h] of early) process.off(s, h);
+    }
+  };
+  await settle();
+  // The grant may come long after the first check (the approval can change while the push waits): ask again right before the push starts.
+  // Fresh rules: an approval withdrawn or replaced while the push waited counts. Unreadable rules mean push-gate.
+  const stillLightFresh = () => {
+    let fresh; try { fresh = (io.loadRules ?? loadRules)(env); } catch { return false; }
+    return pushStillLight(cmd[0], { env, cwd: io.cwd ?? process.cwd(), rules: fresh, exists: io.exists, read: io.read, decide: io.pushDecision });
+  };
+  if (lightCheck && request === requestIn && !stillLightFresh()) {
+    err('resource-queue: the push is not light any more (the approval changed while it waited); releasing the light lease and queueing it as push-gate.');
+    lease?.release(); lease = null;
+    request = pushGateRequest;
+    await settle();
   }
   if (bindPid > 0 && lease?.bound) {
     // The lease now belongs to the bound pid (a daemon): no heartbeat, no release by this process.
@@ -687,10 +723,11 @@ export async function cli(argv, io = {}) {
       const sep = rest.indexOf('--');
       if (sep >= 0 && sep === rest.length - 1) throw new Error('run needs a command after "--"');
       const flags = sep < 0 ? rest : rest.slice(0, sep); let command = sep < 0 ? [] : rest.slice(sep + 1);
-      const resources = []; let ram = null; let cls = null; let label = ''; let maxWait = null; let group = ''; let bindPid = 0; let shell = '';
+      const resources = []; let ram = null; let cls = null; let label = ''; let maxWait = null; let group = ''; let bindPid = 0; let shell = ''; let checkPush = false;
       for (let i = 0; i < flags.length; i += 1) {
         const f = flags[i];
-        if (f === '--shell') {
+        if (f === '--check-push') checkPush = true;
+        else if (f === '--shell') {
           shell = flagValue(flags, i, f);
           if (shell !== 'bash' && shell !== 'powershell') throw new Error(`bad --shell "${shell}" (bash or powershell)`);
           i += 1;
@@ -724,8 +761,14 @@ export async function cli(argv, io = {}) {
         cls = classFromCommand(command, shell, rules, { classify: io.classify, err });
       }
       const request = buildRequest({ resources, ram, cls }, rules);
+      let pushGateRequest = null;
+      if (checkPush) {
+        if (shell !== 'bash' || command.length !== 1) throw new Error('--check-push takes one bash command line (--shell bash), the push');
+        try { pushGateRequest = buildRequest({ resources: [], ram: null, cls: 'push-gate' }, rules); } catch { pushGateRequest = null; }
+        if (request.class === APPROVED_CLASS && !pushGateRequest) throw new Error('--check-push needs a push-gate class in the rules to fall back to');
+      }
       return await runUnderQueue({
-        request, label: label || (command.length ? defaultLabel(command, shell) : `pid ${bindPid}`), cmd: command, maxWaitSeconds: maxWait, group, bindPid, shell,
+        request, label: label || (command.length ? defaultLabel(command, shell) : `pid ${bindPid}`), cmd: command, maxWaitSeconds: maxWait, group, bindPid, shell, checkPush, pushGateRequest,
       }, { ...io, env, err, rules });
     }
     if (cmd === 'reserve') {
