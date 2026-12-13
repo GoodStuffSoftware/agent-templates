@@ -8,7 +8,9 @@
 // <state root>/config/prompt-audit-sets.json: { "sets": [ { "id", "label", "paths": [...], "due": {...}, "enabled": false? } ] }.
 // An entry with a shipped id replaces it; any other id is added. A path may start with {claude} (the Claude config folder),
 // {plugin} (this plugin) or {rules} (the standing-rules file), and a whole path segment may be `*` (every folder at that level).
-// A set none of whose paths exist on the machine is skipped, so a machine without a CLAUDE.md never hears about one.
+// A set is due only when the user has files in it: paths that start with {plugin} ship with the plugin and exist on every machine,
+// so they never count for that test (they are still listed once the set is due). A machine without a CLAUDE.md or a rules file
+// of its own never hears about the set.
 //
 // `due` holds the triggers; a set is due when any one fires:
 //   afterRelease    the installed plugin version is newer than the one recorded at the last audit
@@ -104,7 +106,7 @@ export function currentFamilies(cfg) {
 
 export function readRecord(file = stateFile(RECORD_FILE)) {
   const j = readJson(file);
-  return j && typeof j === 'object' && j.sets && typeof j.sets === 'object' ? j : { version: 1, sets: {} };
+  return j && typeof j === 'object' && j.sets && typeof j.sets === 'object' && !Array.isArray(j.sets) ? j : { version: 1, sets: {} };
 }
 
 // Record that the given sets were audited now. Returns the ids written. The only writer of the record.
@@ -118,14 +120,15 @@ export function recordAudit(ids, { now = new Date(), file = stateFile(RECORD_FIL
 }
 
 // Which sets are due and why: [{ id, label, never, reasons: [string], paths: [existing files] }]. Pure but for the file
-// checks, which `exists` lets a test replace. A set whose files are all missing is left out.
+// checks, which `expand` lets a test replace. A set with no file of the user's own is left out (see the top of this file).
 export function promptAuditFindings({
   sets = loadSets(), record = readRecord(), now = new Date(), version = pluginVersion(), families = currentFamilies(), expand = expandPaths,
 } = {}) {
   const out = [];
   for (const set of sets) {
+    const own = set.paths.filter((p) => !String(p).startsWith('{plugin}'));
+    if (!own.some((p) => expand(p).length)) continue;
     const paths = [...new Set(set.paths.flatMap((p) => expand(p)))];
-    if (!paths.length) continue;
     const last = record.sets?.[set.id];
     if (!last || typeof last.at !== 'string' || Number.isNaN(Date.parse(last.at))) {
       out.push({ id: set.id, label: set.label || set.id, never: true, reasons: ['never audited'], paths });
