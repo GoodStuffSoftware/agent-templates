@@ -312,6 +312,33 @@ test('the queue asks from the folder it really runs in: another repository (no a
   } finally { cleanup(s); }
 });
 
+test('cd words inside a plain git step (a commit message) are not a folder change; real folder changes stay heavy', async () => {
+  const s = await setup();
+  try {
+    for (const w of ['cd', 'pushd', 'popd', 'chdir']) {
+      for (const q of ["'", '"']) {
+        const d = await gate(s, `git add . && git commit -m ${q}fix ${w} handling${q} && git push origin main`);
+        assert.deepEqual(d.classes, ['push-light'], `${w} ${q}: ${d.command}`);
+      }
+    }
+    for (const line of [
+      'git add . && cd x && git push origin main && cd y',
+      'git add . && "cd" x && git push origin main',
+      'git add . && bash -c "cd x && git push origin main"',
+      'git add . && eval "cd x" && git push origin main',
+      'git add . && (cd x; git commit -m y) && git push origin main',
+      'git add . && builtin cd x && git push origin main',
+      'git add . && command cd x && git push origin main',
+      'git add . && FOO=1 cd x && git push origin main',
+      'git add . && git commit -m "$(cd x && echo m)" && git push origin main',
+      'git add . && git commit -m "`cd x`" && git push origin main',
+    ]) {
+      const d = await gate(s, line);
+      assert.deepEqual(d.classes, ['push-gate'], line);
+    }
+  } finally { cleanup(s); }
+});
+
 test('any error or doubt in the check means push-gate: a command the gate would not understand, a throwing decision', async () => {
   const s = await setup();
   try {
