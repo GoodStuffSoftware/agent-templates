@@ -2365,7 +2365,7 @@ function acquireExpress(ctx, opts) {
     const lease = withAdmit(ctx, () => {
       const s = readState(ctx, { reclaim: true });
       stopped = Boolean(s.stop);
-      if (stopped) return null; // stopped by the operator: nothing starts, the bounded wait does not override it
+      if (stopped) return null; // stopped by the operator: nothing starts, the bounded wait does not outlast it
       const t = totals(ctx, s);
       if (t.held + 1 > ctx.budget + ctx.express) return null;
       return grantBoxLease(ctx, s, { kind: 'targeted', units: 1, label: opts.label ?? '', waitedMs: ctx.now() - begin });

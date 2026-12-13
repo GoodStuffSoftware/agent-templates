@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import './isolate.mjs';
 
 const file = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'lib', 'queue-app', 'page', 'app.js');
 const sandbox = { module: { exports: {} } };
@@ -205,6 +206,8 @@ function boot(first, answers = {}, outside = null) {
     if (path === '/api/action') {
       const body = JSON.parse(opts.body);
       posts.push(body);
+      if (answers[body.action] === 'throw') throw new Error('no answer');
+      if (answers[body.action] === 'unreadable') return { status: 502, ok: false, json: async () => { throw new Error('not json'); }, text: async () => '' };
       const out = typeof answers[body.action] === 'function' ? answers[body.action](body) : (answers[body.action] || { ok: true, message: 'Done.' });
       return { status: out.ok ? 200 : 409, ok: Boolean(out.ok), json: async () => out, text: async () => '' };
     }
@@ -803,7 +806,8 @@ test('after Cancel the row says Cancelling with no buttons; the answer stays in 
   t.state.view = gone;
   await t.poll();
   assert.equal(run.children.length, 2);
-  assert.equal(run.children[0].querySelector('.end-msg').textContent, 'The job is being cancelled.', 'where the job was, readable');
+  assert.equal(run.children[0].querySelector('.end-msg').textContent, 'job r1 was cancelled. Everything it started has ended.', 'where the job was, readable, with its name');
+  assert.equal(run.children[0].querySelector('.end-msg').dataset.plain, '1', 'no "Done:" in front');
   assert.equal(run.children[0].querySelector('.end-msg').hidden, false);
   assert.equal(run.children[1].dataset.key, 'r2');
   t.timers.filter((f) => f.name === 'clearRunResult').at(-1)();
@@ -830,4 +834,181 @@ test('view only has no running buttons', async () => {
   const row = t.doc.getElementById('running').children[0];
   assert.equal(row.querySelectorAll('.ctl-btns button').length, 0);
   assert.equal(row.querySelector('.ctl-note').textContent, 'View only.');
+});
+
+// ---------------------------------------------------------------- queue page polish
+test('a cancelled running job that left something alone says so in its result line, with its name', async () => {
+  const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'Cancelling. Everything it started is being ended now.' } });
+  await t.settle();
+  const run = t.doc.getElementById('running');
+  const row = run.children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
+  await t.click(Array.from(row.querySelectorAll('.ctl-ask button')).find((b) => b.textContent === 'Cancel the job'));
+  assert.equal(row.querySelector('.ctl-msg').textContent, 'Cancelling. Everything it started is being ended now.', 'while it runs out the line is the answer');
+  t.state.view = runReading(4000, runCtl({ cancelling: true, label: 'Cancelling', can: { cancel: false, slow: false, normal: false }, notes: ['Gradle keeps running; other jobs may use it.', 'Still running: node.'] }));
+  await t.poll();
+  const gone = runReading(6000);
+  gone.running = gone.running.slice(1);
+  t.state.view = gone;
+  await t.poll();
+  assert.equal(run.children[0].querySelector('.end-msg').textContent, 'job r1 was cancelled. Gradle keeps running; other jobs may use it.');
+});
+
+test('a cancelled waiting job names itself in the line', async () => {
+  const t = boot(cancelReading(2000), { cancel: { ok: true, message: 'Cancelling. Its command will not run, and the session that started it is told it was cancelled.' } });
+  await t.settle();
+  const row = t.wait.children[0];
+  await t.click(row.querySelector('.ctl-btns button[data-act="cancel"]'));
+  await t.click(btnOf(row, 'Cancel the job'));
+  assert.equal(row.querySelector('.ctl-msg').textContent, 'job w1 was cancelled. Its command will not run, and the session that started it is told it was cancelled.');
+});
+
+test('a job with only named slots shows the names and no "no slots"; "no slots" stays where there is neither', async () => {
+  const r = reading(2000);
+  r.running = [job('r1', { resources: { gpu: 1 } }), job('r2', { resources: { box: 2, gpu: 1 } }), job('r3', { resources: {} })];
+  const t = boot(r);
+  await t.settle();
+  const run = t.doc.getElementById('running');
+  const at = (i) => ({ count: run.children[i].querySelector('.slotcount').textContent, tag: run.children[i].querySelector('summary .tag').textContent });
+  assert.deepEqual(at(0), { count: '', tag: 'gpu' });
+  assert.deepEqual(at(1), { count: '2 slots', tag: 'gpu' });
+  assert.equal(at(2).count, 'no slots');
+});
+
+test('the handle stays on the top line and a tag that holds a sentence wraps (rules present)', () => {
+  const css = readFileSync(join(dirname(file), 'app.css'), 'utf8');
+  assert.match(css, /\.row-actions \{[^}]*align-items: flex-start[^}]*align-self: start/, 'the handle is not centred down the row');
+  assert.match(css, /\.proc-head \.pprot[^{]*\{[^}]*white-space: normal[^}]*overflow-wrap: anywhere/, 'the protected note wraps');
+  assert.match(css, /\.end-msg\[data-plain="1"\]::before \{ content: none/);
+  assert.match(css, /\.end-why\[hidden\]/);
+});
+
+const endCtls = (li) => Array.from(li.querySelectorAll('.end-ctl'));
+const endShown = (li) => endCtls(li).filter((c) => !c.hidden && !c.querySelector('.end-btns').hidden);
+
+test('End off: no End button anywhere, and the reason once at the top of the outside list', async () => {
+  const g = group('app:waiter', [proc(1), proc(2)]);
+  const t = boot(reading(2000, { }), {}, outsideView([g, group('app:other', [proc(3)])]));
+  t.state.view = { ...reading(2000), controls: { enabled: true, why: '', endEnabled: false, endWhy: 'Ending programs is off here.', endOnly: null } };
+  await t.settle();
+  await t.poll();
+  await t.pollOut();
+  const list = t.doc.getElementById('groups');
+  for (const li of Array.from(list.children)) assert.equal(endShown(li).length, 0);
+  assert.equal(t.doc.getElementById('end-why').textContent, 'Ending programs is off here.');
+  assert.equal(t.doc.getElementById('end-why').hidden, false);
+});
+
+test('End on: the reason line stays empty and hidden', async () => {
+  const t = boot(reading(2000), {}, outsideView([group('app:waiter', [proc(1)])]));
+  await t.settle();
+  assert.equal(t.doc.getElementById('end-why').hidden, true);
+  assert.ok(endShown(t.doc.getElementById('groups').children[0]).length > 0);
+});
+
+test('endOnly: End only on processes of that file name; the group End only where every process has it', async () => {
+  const mixed = group('app:mixed', [proc(1, { name: 'trial.exe' }), proc(2, { name: 'other.exe' })]);
+  const pure = group('app:pure', [proc(3, { name: 'Trial.exe' }), proc(4, { name: 'trial.exe' })]);
+  const t = boot(reading(2000), {}, outsideView([mixed, pure]));
+  t.state.view = { ...reading(2000), controls: { enabled: true, why: '', endEnabled: true, endWhy: '', endOnly: 'trial.exe' } };
+  await t.settle();
+  await t.poll();
+  await t.pollOut();
+  const list = t.doc.getElementById('groups');
+  const li = (key) => Array.from(list.children).find((x) => x.dataset.key === key);
+  const per = (l) => Array.from(l.querySelectorAll('.p-end')).map((c) => [c._pid, !c.hidden]);
+  assert.deepEqual(per(li('app:mixed')), [[1, true], [2, false]]);
+  assert.equal(li('app:mixed').querySelector('.g-end').hidden, true, 'one process has no End: the group has none');
+  assert.deepEqual(per(li('app:pure')), [[3, true], [4, true]]);
+  assert.equal(li('app:pure').querySelector('.g-end').hidden, false);
+});
+
+// ---------------------------------------------------------------- after End: a stale reading does not bring the ended ones back
+const endOk = (n) => ({ ok: true, ended: n, gone: 0, leftAlone: [], failed: [], freed: { cores: 0, memMb: 0 }, message: `Ended ${n} process${n === 1 ? '' : 'es'}.` });
+const askEnd = async (t, li, sel) => { await t.click(endBtn(li, sel)); await t.click(li.querySelector(`${sel} button[data-ask="yes"]`)); };
+
+test('a stale reading after End for a whole group does not bring it back, and the result line stays', async () => {
+  const stale = () => outsideView([group('app:a', [proc(1), proc(2)]), group('app:b', [proc(3)])], 1);
+  const t = boot(reading(2000), { end: endOk(2) }, stale());
+  await t.settle();
+  const li = t.doc.getElementById('groups').children[0];
+  await askEnd(t, li, '.g-end'); // the answer comes, then the same older reading is served again
+  assert.deepEqual(keysOf(t.doc.getElementById('groups')), ['__end-result__', 'app:b']);
+  await t.pollOut();
+  assert.deepEqual(keysOf(t.doc.getElementById('groups')), ['__end-result__', 'app:b'], 'the stale reading still has app:a; it stays out');
+  assert.equal(t.doc.getElementById('outside-count').textContent, '1');
+  // a reading without it: the page forgets it was ended
+  t.state.outside = outsideView([group('app:b', [proc(3)])], 1);
+  await t.pollOut();
+  assert.deepEqual(keysOf(t.doc.getElementById('groups')), ['__end-result__', 'app:b']);
+});
+
+test('a stale reading after End for one process takes it out, with the count and sums lowered', async () => {
+  const stale = () => outsideView([group('app:a', [proc(1, { cores: 0.3, memMb: 100 }), proc(2, { cores: 0.3, memMb: 100 })], { cores: 0.6, memMb: 200 })], 1);
+  const t = boot(reading(2000), { end: endOk(1) }, stale());
+  await t.settle();
+  const li = t.doc.getElementById('groups').children[0];
+  await t.click(li.querySelector('summary'));
+  const one = Array.from(li.querySelectorAll('.p-end')).find((c) => c._pid === 1);
+  await t.click(one.querySelector('.end-btns button'));
+  await t.click(one.querySelector('button[data-ask="yes"]'));
+  await t.pollOut();
+  assert.deepEqual(Array.from(li.querySelectorAll('.procs > li')).map((r) => r.querySelector('.ppid').textContent), ['process 2']);
+  assert.equal(li.querySelector('.project').textContent, '1 process');
+  assert.equal(li.querySelector('.gcores').textContent, '0.3 cores');
+  assert.equal(li.querySelector('.time').textContent, '100 MB');
+});
+
+test('a reading taken more than 10 s after End that still has the process shows it again', async () => {
+  const mk = (at) => outsideView([group('app:a', [proc(1)]), group('app:b', [proc(3)])], at);
+  const t = boot(reading(2000), { end: endOk(1) }, mk(1));
+  await t.settle();
+  const li = t.doc.getElementById('groups').children[0];
+  await askEnd(t, li, '.g-end');
+  const now = Date.now();
+  t.state.outside = mk(now + 5000); // 5 s after: still stale
+  await t.pollOut();
+  assert.deepEqual(keysOf(t.doc.getElementById('groups')), ['__end-result__', 'app:b']);
+  t.state.outside = mk(now + 12000); // taken later than 10 s after: it is really there
+  await t.pollOut();
+  assert.deepEqual(keysOf(t.doc.getElementById('groups')).sort(), ['app:a', 'app:b']);
+});
+
+test('a process number reused by another program (another start time) stays in the list', async () => {
+  const t = boot(reading(2000), { end: endOk(1) }, outsideView([group('app:a', [proc(1)]), group('app:b', [proc(3)])], 1));
+  await t.settle();
+  const li = t.doc.getElementById('groups').children[0];
+  await askEnd(t, li, '.g-end');
+  t.state.outside = outsideView([group('app:z', [proc(1, { startedAt: 99999 })]), group('app:b', [proc(3)])], 1);
+  await t.pollOut();
+  assert.deepEqual(keysOf(t.doc.getElementById('groups')).filter((k) => k !== '__end-result__').sort(), ['app:b', 'app:z']);
+});
+
+test('an End with no answer, or an unreadable one, does not claim nothing was ended, and the list is read again', async () => {
+  for (const [kind, want] of [['throw', 'The queue app did not answer, so it is not known what was ended. Look at the list in a few seconds.'], ['unreadable', 'The queue app gave an unreadable answer (status 502), so it is not known what was ended. Look at the list in a few seconds.']]) {
+    const t = boot(reading(2000), { end: kind }, outsideView([group('app:a', [proc(1)])]));
+    await t.settle();
+    const li = t.doc.getElementById('groups').children[0];
+    const before = t.state.outsideFetches;
+    await askEnd(t, li, '.g-end');
+    assert.equal(li.querySelector('.end-msg').textContent, want);
+    assert.ok(t.state.outsideFetches > before, 'the list is read again');
+  }
+});
+
+test('Slow down and Normal speed: the line goes once the row shows the new state', async () => {
+  const t = boot(runReading(2000), { 'slow-run': { ok: true, message: 'Asked to slow down. It shows here in a moment.' }, 'normal-run': { ok: true, message: 'Asked to go back to normal speed. It shows here in a moment.' } });
+  await t.settle();
+  const run = t.doc.getElementById('running');
+  await t.click(run.children[0].querySelector('.ctl-btns button[data-act="slow-run"]'));
+  const row = run.children[0];
+  assert.equal(row.querySelector('.ctl-msg').hidden, false);
+  t.state.view = runReading(4000, runCtl({ can: { cancel: true, slow: false, normal: true }, label: 'Slowed down', slowed: true }));
+  await t.poll();
+  assert.equal(row.querySelector('.ctl-msg').hidden, true, 'the row shows Slowed down; the line is gone');
+  await t.click(row.querySelector('.ctl-btns button[data-act="normal-run"]'));
+  assert.equal(row.querySelector('.ctl-msg').hidden, false);
+  t.state.view = runReading(6000);
+  await t.poll();
+  assert.equal(row.querySelector('.ctl-msg').hidden, true);
 });
