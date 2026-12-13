@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, readJsonl, decisionOf } from './helpers.mjs';
-import { scopeKey, scopeList, scopesOverlap } from '../hooks/lib/sg-review-rounds.mjs';
+import { scopeKey, scopeList, scopesOverlap, reviewBriefHash } from '../hooks/lib/sg-review-rounds.mjs';
 import { briefHash, stripMarkerLines } from '../hooks/lib/sg-review-route.mjs';
 
 const XHIGH = 'agent-companion:ac-opus-xhigh';
@@ -176,4 +176,109 @@ test('the API: no retry runs the declined review; a later review of the fixed co
     assert.equal(h.rows().filter((r) => r.counted).length, 1, 'the retry is not counted');
     assert.equal(h.lead(brief).decision, 'deny', 'the decline was spent by the retry that ran');
   } finally { h.cleanup(); }
+});
+
+// ---- review fixes (round 3): wildcards, common folder, line suffixes, notes, bullets under a bare head, brief hash ----
+const ov = (a, b) => {
+  const l1 = scopeList(a), l2 = scopeList(b);
+  return l1 && l2 ? scopesOverlap(l1, l2) : true; // an unreadable list is the whole change: overlaps
+};
+const F = (s) => 'FILES: ' + s;
+const UNDER = (s) => 'ONLY these paths under plugins/agent-companion: ' + s;
+
+test('wildcards at the ends of a path survive; marks are stripped only where they wrap the token', () => {
+  assert.deepEqual(scopeList(F('**/*.mjs')), ['**/*.mjs']);
+  assert.deepEqual(scopeList(F('*/lib/a.mjs')), ['*/lib/a.mjs']);
+  assert.deepEqual(scopeList(F('hooks/lib/knowledge-*')), ['hooks/lib/knowledge-*']);
+  assert.deepEqual(scopeList(F('`hooks/a.mjs`, **hooks/b.mjs**, _hooks/c.mjs_,')), ['hooks/a.mjs', 'hooks/b.mjs', 'hooks/c.mjs']);
+  assert.deepEqual(scopeList(F('(hooks/a.mjs, hooks/b.mjs)')), ['hooks/a.mjs', 'hooks/b.mjs']);
+  assert.equal(ov(F('**/*.mjs'), F('hooks/lib/knowledge-capture.mjs')), true);
+  assert.equal(ov(F('*/lib/a.mjs'), F('hooks/lib/a.mjs')), true);
+  assert.equal(ov(F('hooks/lib/knowledge-*'), F('hooks/lib/knowledge-capture.mjs')), true);
+  assert.equal(ov(F('tests/test_*'), F('tests/test_a.py')), true);
+  assert.equal(ov(F('hooks/lib/knowledge-*'), F('hooks/lib/other.mjs')), false);
+});
+
+test('a path with and without the common folder: file, folder and wildcard, every combination, both directions', () => {
+  const full = (p) => 'plugins/agent-companion/' + p;
+  const kinds = { file: 'hooks/lib/a.mjs', folder: 'hooks/lib/', glob: 'hooks/lib/*.mjs' };
+  for (const [ka, a] of Object.entries(kinds)) {
+    for (const [kb, b] of Object.entries(kinds)) {
+      if (ka === kb && ka !== 'glob' && false) continue;
+      assert.equal(ov(F(full(a)), F(b)), true, `full ${ka} vs short ${kb}`);
+      assert.equal(ov(F(a), F(full(b))), true, `short ${ka} vs full ${kb}`);
+      assert.equal(ov(UNDER(a), F(b)), true, `under ${ka} vs short ${kb}`);
+      assert.equal(ov(F(a), UNDER(b)), true, `short ${ka} vs under ${kb}`);
+    }
+  }
+  assert.equal(ov(UNDER('hooks/lib/'), F('hooks/lib/a.mjs')), true);
+  assert.equal(ov(UNDER('hooks/lib/*.mjs'), F('hooks/lib/a.mjs')), true);
+  // whole segments only
+  assert.equal(ov(UNDER('hooks/lib/'), F('hooks/library/a.mjs')), false);
+  assert.equal(ov(UNDER('hooks/lib/*.mjs'), F('hooks/lib/sub/')), false);
+  assert.equal(ov(UNDER('hooks/lib/a.mjs'), F('hooks/lib/ba.mjs')), false);
+  assert.equal(ov(F('xhooks/lib/a.mjs'), F('hooks/lib/')), false);
+  assert.equal(ov(UNDER('scripts/a.mjs'), F('hooks/a.mjs')), false);
+});
+
+test('line suffixes and notes behind a path; bullets under a bare head are read whole or not at all', () => {
+  assert.deepEqual(scopeList(F('a/b.mjs:10-40, c/d.mjs#L10, e/f.mjs:12:3, g/h.mjs#L3-L9')), ['a/b.mjs', 'c/d.mjs', 'e/f.mjs', 'g/h.mjs']);
+  assert.equal(ov(F('a/b.mjs:10-40'), F('a/b.mjs')), true);
+  assert.equal(ov(F('a/b.mjs#L10'), F('a/b.mjs')), true);
+  assert.deepEqual(scopeList('FILES:\n- a/x.mjs\n- b/y.mjs (new)\n- c/z.mjs - changed\n\nrest'), ['a/x.mjs', 'b/y.mjs', 'c/z.mjs']);
+  assert.deepEqual(scopeList('ONLY these paths under plugins/ac:\n- hooks/a.mjs (new)\n- hooks/b.mjs\nnext'), ['plugins/ac/hooks/a.mjs', 'plugins/ac/hooks/b.mjs']);
+  assert.deepEqual(scopeList('FILES:\n  a/x.mjs\n  b/y.mjs\n'), ['a/x.mjs', 'b/y.mjs']);
+  assert.equal(ov('FILES:\n- a/x.mjs\n- b/y.mjs (new)', F('b/y.mjs')), true, 'the noted bullet is on the list');
+  // a block that cannot be read fully is unreadable, never a shorter list
+  assert.equal(scopeList('FILES:\n- a/x.mjs\n- the other files\n- b/y.mjs'), null);
+  assert.equal(scopeList(F('a/b.mjs, ../c/d.mjs')), null, 'a path with .. cannot be read');
+  assert.equal(ov('FILES:\n- a/x.mjs\n- the other files', F('q/r.mjs')), true);
+});
+
+test('real review briefs with disjoint lists pass beside each other', () => {
+  const b1 = 'ONLY these paths under plugins/agent-companion: scripts/a.mjs, hooks/b.mjs, tests/c.test.mjs.';
+  const b2 = 'ONLY these paths under plugins/agent-companion: scripts/d.mjs, hooks/lib/e.mjs.';
+  assert.deepEqual(scopeList(b1), ['plugins/agent-companion/hooks/b.mjs', 'plugins/agent-companion/scripts/a.mjs', 'plugins/agent-companion/tests/c.test.mjs']);
+  assert.equal(ov(b1, b2), false);
+  const h = harness();
+  try {
+    const range = 'main..release/0.36.19';
+    const wrap = (x) => `TYPE: code-review\nWRITER: opus/xhigh\nreview the diff ${range}\n${x}\n`;
+    assert.equal(h.lead(wrap(b1)).decision, 'proceed');
+    assert.equal(h.lead(wrap(b2)).decision, 'proceed');
+    assert.equal(h.lead(wrap(b1)).decision, 'deny');
+  } finally { h.cleanup(); }
+});
+
+test('the free retry holds when the brief has an API marker line or no final newline (runner and guard hash the same text)', () => {
+  const range = 'main..release/0.36.19';
+  const variants = {
+    'marker line': `TYPE: code-review\nWRITER: opus/xhigh\nAPI: opus\nreview the diff ${range}\n`,
+    'no final newline': `TYPE: code-review\nWRITER: opus/xhigh\nreview the diff ${range}`,
+    'marker as last line, no newline': `TYPE: code-review\nWRITER: opus/xhigh\nreview the diff ${range}\nAPI: opus`,
+    'CRLF': `TYPE: code-review\r\nWRITER: opus/xhigh\r\nreview the diff ${range}\r\n`,
+  };
+  for (const [name, brief] of Object.entries(variants)) {
+    for (const form of ['runner', 'legacy']) {
+      const h = harness();
+      try {
+        assert.equal(h.sub('w1', brief).decision, 'proceed', name);
+        assert.equal(h.sub('w1', brief).decision, 'deny', `${name}: no decline yet`);
+        // the runner reads the brief file (the brief as spawned, markers included) and hashes that text
+        const hashes = form === 'runner' ? { brief_hash: briefHash(brief), brief_hash_c: reviewBriefHash(brief) } : { brief_hash: briefHash(stripMarkerLines(brief)) };
+        decline(h, brief, hashes);
+        assert.equal(h.sub('w1', brief).decision, 'proceed', `${name} (${form} row): the one retry`);
+        assert.equal(h.sub('w1', brief).decision, 'deny', `${name} (${form} row): only one`);
+      } finally { h.cleanup(); }
+    }
+  }
+});
+
+test('the API runner records the same brief hash the guard computes', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../scripts/api-review.mjs', import.meta.url), 'utf8');
+  assert.match(src, /brief_hash_c:\s*reviewBriefHash\(briefText\)/);
+  assert.equal(reviewBriefHash('a\nAPI: opus\nb\n'), reviewBriefHash('a\nb'));
+  assert.equal(reviewBriefHash('a\r\nb\r\n'), reviewBriefHash('a\nb'));
+  assert.notEqual(reviewBriefHash('a\nb'), reviewBriefHash('a\nc'));
 });
