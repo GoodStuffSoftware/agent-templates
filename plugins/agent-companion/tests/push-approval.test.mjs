@@ -319,10 +319,14 @@ test('git itself says which hook runs: config at any level, the environment, a w
     const e = await gateDecision('git push', { cwd: s.repo, mode: 'deny', env: viaEnv, rulesInline: rulesOf(s) });
     assert.deepEqual(e.classes, ['push-gate']);
     assert.match(e.text, /Approve again/);
-    // global configuration
+    // global configuration: the local setting wins over it, so the approved hook still runs
     const glob = join(s.root, 'gitconfig');
     writeFileSync(glob, `[core]\n\thooksPath = ${slash(hp)}\n`);
+    assert.deepEqual(await light(s, 'git push', { env: heavyEnv(s, { GIT_CONFIG_GLOBAL: glob }) }), ['push-light']);
+    // without a local setting the global one decides
+    git(s.repo, 'config', '--unset', 'core.hooksPath');
     assert.deepEqual(await light(s, 'git push', { env: heavyEnv(s, { GIT_CONFIG_GLOBAL: glob }) }), ['push-gate']);
+    git(s.repo, 'config', 'core.hooksPath', '.githooks');
     // an include in the local config
     const inc = join(s.root, 'inc.cfg');
     writeFileSync(inc, `[core]\n\thooksPath = ${slash(hp)}\n`);
