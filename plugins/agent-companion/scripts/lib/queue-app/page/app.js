@@ -60,7 +60,7 @@ if (typeof document !== 'undefined') (() => {
   const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
     controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, deferredSince: null, pressed: false, hover: false, lastMove: null, pressTimer: 0, full: { shown: false, run: 0 },
     ask: null, cancelling: new Set(), stopBusy: false, stopMsg: null, runResult: null, runTimer: 0,
-    endAsk: null, endBusy: false, endMsg: null, endNotes: null, endTimer: 0, outDeferred: null, outSince: null, outHover: false, outMove: null, outFresh: false, outAgain: false, lastOut: null, listHover: false, outOrder: null };
+    endAsk: null, endBusy: false, endMsg: null, endNotes: null, endTimer: 0, outDeferred: null, outSince: null, outHover: false, outMove: null, outFresh: false, outAgain: false, lastOut: null, ended: new Map(), listHover: false, outOrder: null };
 
   // ---------- small helpers ----------
 
@@ -586,7 +586,9 @@ if (typeof document !== 'undefined') (() => {
     else if (!cancelling) for (const t of [why.cancel, why.slow]) if (typeof t === 'string' && t && !says.includes(t)) says.push(t);
     for (const t of Array.isArray(c.notes) ? c.notes : []) if (typeof t === 'string' && t && !says.includes(t)) says.push(t);
     setText(li.querySelector('.ctl-note'), says.join(' '));
-    const msg = app.msgs.get(job.id);
+    let msg = app.msgs.get(job.id);
+    // "It shows here in a moment" goes once the row shows it.
+    if (msg && msg.ok && ((msg.act === 'slow-run' && c.slowed === true) || (msg.act === 'normal-run' && c.slowed === false))) { app.msgs.delete(job.id); msg = null; }
     const live = msg && Date.now() - msg.at < MSG_MS ? msg : null;
     const ctlMsg = li.querySelector('.ctl-msg');
     setText(ctlMsg, live ? live.text : '');
@@ -1085,9 +1087,9 @@ if (typeof document !== 'undefined') (() => {
     try {
       const res = await post('/api/action', { action: 'end', group: a.key, items: a.items });
       try { out = await res.json(); } catch (e) { out = null; }
-      if (!out || typeof out !== 'object') out = { ok: false, message: `The queue app gave an unreadable answer (status ${res.status}). Nothing was ended.` };
+      if (!out || typeof out !== 'object') out = { ok: false, message: `The queue app gave an unreadable answer (status ${res.status}), so it is not known what was ended. Look at the list in a few seconds.` };
     } catch (e) {
-      out = { ok: false, message: 'The queue app did not answer, so nothing was ended.' };
+      out = { ok: false, message: 'The queue app did not answer, so it is not known what was ended. Look at the list in a few seconds.' };
     }
     app.endBusy = false;
     app.endAsk = null;
@@ -1121,6 +1123,8 @@ if (typeof document !== 'undefined') (() => {
     for (const l of Array.isArray(out.leftAlone) ? out.leftAlone : []) if (l && num(l.pid) !== null) stay.set(l.pid, typeof l.why === 'string' ? l.why : 'It was left alone.');
     for (const f of Array.isArray(out.failed) ? out.failed : []) if (f && num(f.pid) !== null) stay.set(f.pid, typeof f.error === 'string' && f.error ? `Could not be ended: ${f.error}` : 'It could not be ended.');
     const asked = new Set(a.items.map((it) => it.pid));
+    const endedAt = Date.now();
+    for (const it of a.items) if (!stay.has(it.pid)) app.ended.set(`${it.pid}@${it.start}`, { pid: it.pid, start: it.start, at: endedAt });
     app.endNotes = new Map(Array.from(stay.entries()).filter(([pid]) => asked.has(pid)));
     const groups = [];
     for (const g of view.groups) {
@@ -1133,6 +1137,29 @@ if (typeof document !== 'undefined') (() => {
       groups.push({ ...g, procs: keep, count, cores: Math.max(0, Math.round(((num(g.cores) || 0) - sum('cores')) * 1000) / 1000), memMb: Math.max(0, Math.round((num(g.memMb) || 0) - sum('memMb'))) });
     }
     app.lastOut = { ...view, groups };
+  }
+  // An older reading (the server's cache) can still carry what was ended. Take the ended ones out of every reading, with counts and sums lowered,
+  // until a reading no longer has them. A reading taken more than 10 s after the End (its own "at") that still has one shows it again: it is really there.
+  const ENDED_STALE_MS = 10000;
+  function withoutEnded(view) {
+    if (!app.ended.size || !view || view.ok === false || !Array.isArray(view.groups)) return view;
+    const rt = num(view.at) !== null ? num(view.at) : Date.now();
+    const seen = new Set();
+    for (const g of view.groups) for (const p of Array.isArray(g.procs) ? g.procs : []) { const k = `${p.pid}@${p.startedAt}`; if (app.ended.has(k)) seen.add(k); }
+    for (const [k, e] of Array.from(app.ended.entries())) if (!seen.has(k) || rt > e.at + ENDED_STALE_MS) app.ended.delete(k);
+    if (!app.ended.size) return view;
+    const groups = [];
+    for (const g of view.groups) {
+      if (!Array.isArray(g.procs)) { groups.push(g); continue; }
+      const gone = g.procs.filter((p) => app.ended.has(`${p.pid}@${p.startedAt}`));
+      if (!gone.length) { groups.push(g); continue; }
+      const keep = g.procs.filter((p) => !gone.includes(p));
+      const count = Math.max(0, (num(g.count) || 0) - gone.length);
+      if (count === 0 && keep.length === 0) continue;
+      const sum = (key) => gone.reduce((x, p) => x + (num(p[key]) || 0), 0);
+      groups.push({ ...g, procs: keep, count, cores: Math.max(0, Math.round(((num(g.cores) || 0) - sum('cores')) * 1000) / 1000), memMb: Math.max(0, Math.round((num(g.memMb) || 0) - sum('memMb'))) });
+    }
+    return { ...view, groups };
   }
   function clearEndMsg() {
     app.endMsg = null;
@@ -1344,6 +1371,7 @@ if (typeof document !== 'undefined') (() => {
 
   // A new reading waits while an End question is open or the mouse or keyboard is on an End control (see outsideMustWait).
   function renderOutside(view, force) {
+    view = withoutEnded(view);
     if (!force && app.haveOutside && outsideMustWait()) {
       if (app.outSince === null) app.outSince = Date.now();
       app.outDeferred = view;
