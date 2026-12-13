@@ -1,20 +1,18 @@
 // Knowledge capture (section C of docs/KNOWLEDGE.md): the prompt detector (remember words, frustration),
-// LESSON: harvest from a worker's final message, and repeated-guard-refusal proposals.
-// Every write goes through editKnowledge + upsertInto (the store's one upsert path), so a repeat updates the one
-// record. Nothing here throws into a hook: each entry point returns a plain value and catches its own errors.
-import { readFileSync, writeFileSync, statSync, existsSync } from 'node:fs';
+// and the LESSON: harvest from a worker's final message (into the lesson log, never into knowledge.json).
+// Nothing here throws into a hook: each entry point returns a plain value and catches its own errors.
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { userOwnText } from './rules.mjs';
-import { configDir, stateDir, appendLog, telemetryDir, opt } from './context.mjs';
-import { knowledgeMode } from './knowledge-hook-mode.mjs';
-import { editKnowledge, upsertInto, isLive, readKnowledgeFile, knowledgePath } from './knowledge-store.mjs';
+import { configDir, appendLog, opt } from './context.mjs';
+import { knowledgeMode, deliversAny } from './knowledge-hook-mode.mjs';
+import { appendLessons } from './knowledge-lesson-log.mjs';
+import { projectName } from './project-name.mjs';
 
 export const REMEMBER_MAX = 200;
 export const FRUSTRATION_MAX = 350;
 export const THRESHOLD = 2;
 export const USER_PATTERN_FILE = 'knowledge-patterns.json';
-export const GUARD_MIN = 3;
-export const GUARD_WINDOW_MS = 7 * 24 * 3600 * 1000;
 
 export const REMEMBER_TEXT = 'Remember-type words: load the `remember` skill before acting, then store it with knowledge.mjs.';
 export const REFINE_TEXT = 'Frustration signal: load the `refine` skill. Name in one line what went wrong, run knowledge.mjs match on it; if a record governs it, run ignored <id> and fix the behaviour now; if none, capture it with `remember`.';
@@ -152,6 +150,7 @@ export async function promptCapture(p, { now = new Date() } = {}) {
       let text = REFINE_TEXT;
       let included = [];
       let dropped = [];
+      let operatorText = '';
       try {
         const room = FRUSTRATION_MAX - text.length - 1;
         if (room > 20) {
@@ -159,9 +158,11 @@ export async function promptCapture(p, { now = new Date() } = {}) {
           const d = await knowledgeFrustration(p, { text: userOwnText(prompt), maxChars: room });
           included = d.included; dropped = d.dropped;
           if (live && d.context) text = `${text}\n${d.context}`;
+          else if (!live && deliversAny(mode) && d.context) operatorText = d.context;
         }
       } catch { /* the refine line still goes out */ }
       if (live) parts.push(text.slice(0, FRUSTRATION_MAX));
+      else if (operatorText) parts.push(operatorText.slice(0, FRUSTRATION_MAX)); // operator mode: the operator's records only, not the refine line
       appendLog('knowledge-frustration.jsonl', {
         ts: now.toISOString(), session_id: String(p.session_id ?? ''), patterns: fr.patterns, score: fr.score,
         excerpt: excerpt(prompt), records: included, dropped, shadow: !live,
@@ -191,148 +192,28 @@ export function extractLessons(text) {
   return [...new Set(out)].slice(0, 3);
 }
 
-// SubagentStop: harvest LESSON: lines into pending records (source agent). Returns the upsert results.
+// SubagentStop: a worker's LESSON: lines go to the lesson log (knowledge-lessons.jsonl), one row each. A lesson is never a record:
+// this writes nothing to knowledge.json. Returns the rows written.
 export function harvestLessons(p, { now = new Date() } = {}) {
   try {
     const lessons = extractLessons(p?.last_assistant_message);
     if (!lessons.length) return [];
     const at = now.toISOString();
-    const res = editKnowledge((recs) => lessons.map((text) => upsertInto(recs, {
-      text, kind: 'lesson', triggers: [], enforce: 'inform',
-      source: { by: 'agent', at, session: String(p.session_id ?? ''), project: p.cwd ? String(p.cwd).split(/[\\/]/).filter(Boolean).pop() : undefined, quote: text.slice(0, 200) },
-    }, { now: at })));
-    if (!res.ok) { captureError('lesson', new Error(res.reason), p); return []; }
-    return res.result;
+    const cwd = typeof p?.cwd === 'string' ? p.cwd : '';
+    const rows = lessons.map((text) => ({
+      at, session: String(p.session_id ?? ''), agent_id: String(p.agent_id ?? ''), agent_type: String(p.agent_type ?? ''),
+      role: lessonRole(p), project: projectName(cwd), text,
+    }));
+    appendLessons(rows);
+    return rows;
   } catch (e) {
     captureError('lesson', e, p);
     return [];
   }
 }
 
-// ---- repeated guard refusals ------------------------------------------------------
-
-const slug = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'x';
-
-// Counts denials.jsonl rows per (guard, agent_type) inside the window; returns [{guard, agentType, n}] for n >= GUARD_MIN.
-export function repeatedRefusals(rows, { now = Date.now(), minCount = GUARD_MIN, windowMs = GUARD_WINDOW_MS } = {}) {
-  const counts = new Map();
-  for (const r of rows) {
-    if (!r || r.outcome !== 'deny' || !r.guard || !r.agent_type) continue;
-    const t = Date.parse(r.at);
-    if (!Number.isFinite(t) || now - t > windowMs || t > now + 60000) continue;
-    const k = `${r.guard}\u0000${r.agent_type}`;
-    counts.set(k, (counts.get(k) || 0) + 1);
-  }
-  return [...counts].filter(([, n]) => n >= minCount).map(([k, n]) => { const [guard, agentType] = k.split('\u0000'); return { guard, agentType, n }; });
-}
-
-function readTailRows(file, bytes = 512 * 1024) {
-  try {
-    const size = statSync(file).size;
-    const buf = readFileSync(file, 'utf8');
-    const s = size > bytes ? buf.slice(-bytes) : buf;
-    const rows = [];
-    for (const l of s.split('\n')) { if (l.includes('"deny"')) { try { rows.push(JSON.parse(l)); } catch { /* partial line */ } } }
-    return rows;
-  } catch { return []; }
-}
-
-// SubagentStop (throttled to once an hour): propose a pending record per repeated refusal. The id and text are fixed per
-// (guard, agent type), so a later pass updates the one record. Returns the upsert results.
-export function guardRefusalCapture({ now = new Date(), file, throttleMs = 3600 * 1000 } = {}) {
-  try {
-    const marker = join(stateDir(), 'knowledge-guard-capture.txt');
-    try { if (existsSync(marker) && Math.abs(now.getTime() - Date.parse(readFileSync(marker, 'utf8'))) < throttleMs) return []; } catch { /* run */ }
-    const found = repeatedRefusals(readTailRows(file || join(telemetryDir(), 'denials.jsonl')), { now: now.getTime() });
-    try { writeFileSync(marker, now.toISOString()); } catch { /* fail open */ }
-    if (!found.length) return [];
-    const at = now.toISOString();
-    // Each (guard, agent type) pair is its own proposal under its own fixed id. mode 'add' skips the overlap search: the text is a
-    // template around the pair, so two pairs always look like near-copies and 'auto' would supersede one with the next (a chain that
-    // closes every older proposal). The id alone finds the pair's own record, which is then updated. A record under that id that
-    // is retired or superseded was closed on purpose (or by an older run of this bug): leave it, do not re-propose, do not throw
-    // (a throw aborts the whole batch and logs one error row every hour).
-    const res = editKnowledge((recs) => found.flatMap(({ guard, agentType, n }) => {
-      const id = `guard-refusals-${slug(guard)}-${slug(agentType)}`;
-      const have = recs.find((r) => r && r.id === id);
-      if (have && !isLive(have)) {
-        // Retired by the pending sweep itself (its refusals stopped): the same refusal is back, so reopen it as pending.
-        // A record a person closed (no retired_by mark) or a superseded one stays closed.
-        if (!(have.status === 'retired' && have.retired_by === 'sweep')) return [];
-        for (const k of ['retired_from', 'retired_by', 'valid_to']) delete have[k];
-        have.status = 'pending';
-      }
-      return [upsertInto(recs, {
-        id,
-        text: `The ${guard} guard keeps refusing ${agentType} workers: add a clause to the ${agentType} brief that avoids the refused call, or tune the guard.`,
-        kind: 'lesson', triggers: [], enforce: 'inform',
-        source: { by: 'agent', at, quote: `${n} refusals in 7 days` },
-      }, { now: at, mode: 'add' })];
-    }));
-    if (!res.ok) { captureError('guard', new Error(res.reason), {}); return []; }
-    return res.result;
-  } catch (e) {
-    captureError('guard', e, {});
-    return [];
-  }
-}
-
-// ---- retire stale pending records ----------------------------------------------------
-
-// A pending record is an agent's proposal that nobody confirmed. Measured on one real store on 2026-12-13: 1234 pending
-// records, every one written by an agent, none ever corroborated or activated; ages 0 to 7.3 days (median 4.3), so the store was
-// about a week old and no proposal had been confirmed in all that time. A week is long enough for a proposal that matters to be
-// seen again (a repeat updates the record and so renews it) or confirmed, and it leaves nothing retiring on the first day.
-// The older rule in scripts/lib/knowledge-lifecycle.mjs (30 days, only when `promote --auto` is run by hand) never ran, so
-// nothing retired. Setting: `knowledge_pending_days` (0 = never retire).
-export const PENDING_RETIRE_DAYS = 7;
-const DAY_MS = 24 * 3600 * 1000;
-
-// Last time anyone touched the record: creation, an update (a repeated proposal bumps it), or a confirmation.
-function lastTouchMs(r) {
-  const times = [r.valid_from, r.source?.at, r.updated_at, ...(Array.isArray(r.corroboration) ? r.corroboration.map((c) => c?.at) : [])]
-    .map((t) => Date.parse(t || '')).filter(Number.isFinite);
-  return times.length ? Math.max(...times) : NaN;
-}
-
-function stalePendingRecords(records, { now, days }) {
-  if (!(days > 0)) return [];
-  return records.filter((r) => r && typeof r === 'object' && r.status === 'pending' && r.source?.by === 'agent'
-    && !(Array.isArray(r.corroboration) && r.corroboration.some((c) => c && typeof c === 'object' && c.by && c.by !== 'agent'))
-    && (now - lastTouchMs(r)) > days * DAY_MS);
-}
-
-// Ids of pending records past `days` with no confirmation. A record with any corroboration entry is confirmed and stays;
-// one with no readable time is left alone. Only an agent's own pending record is ever looked at (never an operator's rule).
-// Confirmed means an entry from anyone but an agent: a second agent session proposing the same lesson is not a confirmation.
-export function stalePendingIds(records, { now = Date.now(), days = PENDING_RETIRE_DAYS } = {}) {
-  if (!(days > 0)) return [];
-  return stalePendingRecords(records, { now, days }).map((r) => r.id);
-}
-
-// SubagentStop (throttled to once an hour, after the other captures so a proposal repeated just now has renewed itself):
-// retire stale pending records. Retired, never deleted: `knowledge.mjs restore <id>` brings one back. Returns the retired ids.
-export function retireStalePending({ now = new Date(), days, throttleMs = 3600 * 1000 } = {}) {
-  try {
-    const d = days ?? opt('knowledge_pending_days', PENDING_RETIRE_DAYS);
-    if (!(d > 0)) return [];
-    const marker = join(stateDir(), 'knowledge-pending-sweep.txt');
-    try { if (existsSync(marker) && Math.abs(now.getTime() - Date.parse(readFileSync(marker, 'utf8'))) < throttleMs) return []; } catch { /* run */ }
-    // No marker means no throttle: with an unwritable state folder every stop would parse the whole file. Skip the sweep then.
-    try { writeFileSync(marker, now.toISOString()); } catch { return []; }
-    const have = readKnowledgeFile(knowledgePath());
-    if (have.state === 'invalid') return [];
-    const ids = stalePendingIds(have.doc?.records || [], { now: now.getTime(), days: d });
-    if (!ids.length) return [];
-    const at = now.toISOString();
-    // Per record object, not by id: ids can repeat after a hand edit, and one record that fails must not stop the rest.
-    const res = editKnowledge((recs) => stalePendingRecords(recs, { now: now.getTime(), days: d }).flatMap((r) => {
-      try { Object.assign(r, { retired_from: 'pending', status: 'retired', valid_to: at, retired_by: 'sweep' }); return [r.id]; } catch { return []; }
-    }));
-    if (!res.ok) { captureError('pending', new Error(res.reason), {}); return []; }
-    return res.result;
-  } catch (e) {
-    captureError('pending', e, {});
-    return [];
-  }
+// The role the worker was briefed with: the ROLE: line of its brief when the payload carries one, else empty.
+function lessonRole(p) {
+  const m = /^[ \t]*ROLE:[ \t]*([A-Za-z-]+)/m.exec(String(p?.prompt ?? p?.brief ?? ''));
+  return m ? m[1].toLowerCase() : '';
 }
