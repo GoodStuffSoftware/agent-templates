@@ -154,12 +154,12 @@ Commands added by later legs: `promote`, `demote`, `lint`, `ignored`, `digest`, 
 
 ## D. Promotion, lint, digest, public path (leg 4)
 
-- `promote <id> --to global [--reason]`, `demote <id>`: supersede chain, logged, undoable.
+- `promote <id> --to global [--reason]`, `demote <id>`: supersede chain, logged, undoable. `promote` refuses a record with `source.by` set to `agent`.
 - Nothing is promoted or activated by itself. A lesson from a worker becomes a rule only when the operator says so, through the `remember` skill.
 - `ignored <id> [--note]`: telemetry row. Two or more in 14 days -> the digest proposes an enforce upgrade (inform -> remind; remind -> guard when a checkable args regex exists).
 - `lint`: overlaps (two live records, same trigger family, similarity above threshold), stale project copies of a global record, invalid regexes, over-length text, triggers that can never fire.
 - `digest [--since 7d]`: promotions, supersedes, ignored counts, overlap flags, proposed upgrades. Wired into the scout-surface session start: one line, once per session and not again while its text is unchanged, when it has items. It also carries the hook heartbeat flags (G.3) and the weekly cost line (H.5).
-- `export-public [--dry-run]`: generic global records, sanitized (paths, names, project names, emails, ids stripped) and run through the repo leak check; writes proposals to a user-data file only, never to a repo.
+- `export-public [--dry-run]`: generic global records that no agent wrote, sanitized (paths, names, project names, emails, ids stripped) and run through the repo leak check; writes proposals to a user-data file only, never to a repo.
 
 ## E. Containment (leg 5)
 
@@ -212,11 +212,11 @@ How the list is built (`scripts/lib/knowledge-repeats.mjs`):
 
 - It takes the log rows of the last 28 days. Rows that `archive-lessons` moved from the rule store count by their `at`.
 - Two rows are alike when they share words that are rare in the log, so a shared "run" or "file" counts for little. A row joins the group it is most like on average, which keeps one odd report from tying two problems together.
-- A group becomes an item only when at least two different lead sessions reported it. Several workers of one session count as one lead. At most ten items stay, ordered by leads and then reports.
+- A group becomes an item only when at least two different lead sessions reported it. Several workers of one session count as one lead. Reports without a session never count as an extra lead. At most ten items stay, ordered by leads and then reports.
 - Each item has a short key, up to three reports, the number of leads and reports, first and last date, projects, a likely cost per week and a suggested permanent fix.
 - An item is marked `operator only` when one of its reports names a way past a guard, or when at least half of them are about a guard, hook or permission.
 - The cost is reports per week times 0.13 units, shown as a share of one account's weekly limit (28.6 units are 1%). A log younger than 28 days counts over its own age, at least one week. Both numbers were measured by the maintainer on 2026-12-13 over 14 days of transcripts on one Windows machine. The figure is a lower bound: most cases of a mistake are never reported.
-- The weekly feature ledger run also writes `<state>/ledger/repeats-<date>.json`. A failure there never stops the ledger. Nothing is printed into a session.
+- The weekly background run (`scripts/weekly-ledger-run.mjs`) writes `<state>/ledger/repeats-<date>.json` and then starts the feature ledger. A failure in the list never stops the ledger. The session that starts the run does not wait for it, and nothing is printed into a session.
 
 Commands:
 

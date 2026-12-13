@@ -2,15 +2,15 @@
 // the same thing, and keeps the ten that most lead sessions hit. The maintainer reads it when planning a release and fixes the cause for good
 // (a hook, a brief sentence, a script). Nothing here changes a rule, a brief or a session: no model call, no hook reads it.
 //   buildRepeats(rows, opts)   pure: rows + fixes -> { items, ... }
-//   writeRepeats(opts)         reads the log and the fixes file, writes <dir>/repeats-<date>.json (the weekly ledger run calls it)
+//   writeRepeats(opts)         reads the log and the fixes file, writes <dir>/repeats-<date>.json (the weekly ledger run calls it, in its own background process)
 //   recordFix(opts)            appends one line to knowledge-fixes.jsonl beside the log
 //   renderRepeats(result)      the text `knowledge.mjs repeats` prints
 
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { tokenize } from '../../hooks/lib/memory-index.mjs';
-import { readLessons, logPathFor } from '../../hooks/lib/knowledge-lesson-log.mjs';
+import { appendRows, readLessons, logPathFor } from '../../hooks/lib/knowledge-lesson-log.mjs';
 import { writeTextAtomic } from '../../hooks/lib/context.mjs';
 
 export const FIXES_FILE = 'knowledge-fixes.jsonl';
@@ -110,45 +110,69 @@ function keyOf(rows, like) {
 
 // The reports, the one most like the others first; ties go to the one a person can read in one go.
 function clearestFirst(rows, like) {
-  const score = (r) => rows.reduce((s, o) => s + (o === r ? 0 : like.of(r, o)), 0) + 0.001 * Math.min(r.text.length, 240);
+  const all = like.sum(rows);
+  const score = (r) => like.dot(like.vec(r), all) + 0.001 * Math.min(r.text.length, 240);
   return rows.map((r) => [score(r), r]).sort((a, b) => b[0] - a[0]).map((e) => e[1]);
 }
 
 const stem = (w) => (w.length > 4 ? w.replace(/(?:ing|ed|es|s)$/, '') : w);
 const wordsOf = (text) => new Set(tokenize(text).map(stem).filter((w) => w.length > 1));
 
-// Likeness of two reports: the cosine of their words, each weighted by how rare it is among `rows` (0 to 1).
+// Likeness of two reports: the cosine of their words, each weighted by how rare it is among `rows` (0 to 1). A report is a vector of length 1
+// (word -> weight), so the average likeness between two groups is the product of their two sums, divided by the number of pairs.
 function likeness(rows) {
   const df = new Map();
   for (const r of rows) for (const w of r._words) df.set(w, (df.get(w) || 0) + 1);
   const weight = (w) => Math.log(1 + rows.length / (df.get(w) || 1));
-  const norms = new Map();
-  const norm = (r) => { if (!norms.has(r)) { let s = 0; for (const w of r._words) s += weight(w) ** 2; norms.set(r, Math.sqrt(s)); } return norms.get(r); };
-  const of = (a, b) => {
-    const [small, big] = a._words.size <= b._words.size ? [a, b] : [b, a];
-    let s = 0; for (const w of small._words) if (big._words.has(w)) s += weight(w) ** 2;
-    return s && s / (norm(a) * norm(b));
+  const vecs = new Map();
+  const vec = (r) => {
+    if (!vecs.has(r)) {
+      let s = 0; for (const w of r._words) s += weight(w) ** 2;
+      vecs.set(r, new Map([...r._words].map((w) => [w, weight(w) / Math.sqrt(s)])));
+    }
+    return vecs.get(r);
   };
-  return { of, weight };
+  const dot = (a, b) => {
+    const [small, big] = a.size <= b.size ? [a, b] : [b, a];
+    let s = 0; for (const [w, x] of small) { const y = big.get(w); if (y) s += x * y; }
+    return s;
+  };
+  const add = (to, v) => { for (const [w, x] of v) to.set(w, (to.get(w) || 0) + x); return to; };
+  const sum = (list) => list.reduce((to, r) => add(to, vec(r)), new Map());
+  return { weight, vec, dot, add, sum };
 }
 
-const average = (as, bs, of) => { let s = 0; for (const a of as) for (const b of bs) s += of(a, b); return s / (as.length * bs.length); };
+// Every pair of rows at or above `threshold`, the most alike first (then the older rows). Each pair is one number, likeness to eight digits
+// followed by the two row numbers: millions of pairs sort in well under a second.
+function alikePairs(vecs, threshold) {
+  const n = vecs.length; const holders = new Map();
+  vecs.forEach((v, i) => { for (const [w, x] of v) { if (!holders.has(w)) holders.set(w, { at: [], x: [] }); const h = holders.get(w); h.at.push(i); h.x.push(x); } });
+  const codes = []; const score = new Float64Array(n);
+  for (let i = 0; i < n; i += 1) {
+    for (const [w, x] of vecs[i]) { const h = holders.get(w); for (let k = h.at.length - 1; h.at[k] > i; k -= 1) score[h.at[k]] += x * h.x[k]; }
+    for (let j = i + 1; j < n; j += 1) { if (score[j] >= threshold) codes.push((Math.max(0, Math.round((1 - score[j]) * 1e8)) * n + i) * n + j); score[j] = 0; }
+  }
+  return Float64Array.from(codes).sort();
+}
 
 // Grouping: the most alike pair first; two groups join when the average likeness of their reports is at least `threshold`. The average keeps
 // one odd report from chaining two problems together.
 function group(rows, threshold, like) {
-  const pairs = [];
-  for (let i = 0; i < rows.length; i += 1) for (let j = i + 1; j < rows.length; j += 1) { const s = like.of(rows[i], rows[j]); if (s >= threshold) pairs.push([s, i, j]); }
-  pairs.sort((a, b) => b[0] - a[0] || a[1] - b[1] || a[2] - b[2]);
-  const groups = rows.map((r) => [r]); const at = rows.map((_, i) => i);
-  const index = new Map(rows.map((r, i) => [r, i]));
-  for (const [, i, j] of pairs) {
+  const n = rows.length; const vecs = rows.map(like.vec);
+  const members = rows.map((_, i) => [i]); const sums = [...vecs]; const at = rows.map((_, i) => i);
+  const refused = new Map(); // two groups -> their joint size when they were too unlike; asked again only after one of them grew
+  for (const code of alikePairs(vecs, threshold)) {
+    const j = code % n; const i = Math.floor(code / n) % n;
     const a = at[i]; const b = at[j];
-    if (a === b || average(groups[a], groups[b], like.of) < threshold) continue;
-    for (const r of groups[b]) at[index.get(r)] = a;
-    groups[a].push(...groups[b]); groups[b] = [];
+    if (a === b) continue;
+    const pair = Math.min(a, b) * n + Math.max(a, b); const size = members[a].length + members[b].length;
+    if (refused.get(pair) === size) continue;
+    if (like.dot(sums[a], sums[b]) / (members[a].length * members[b].length) < threshold) { refused.set(pair, size); continue; }
+    sums[a] = like.add(members[a].length === 1 ? new Map(sums[a]) : sums[a], sums[b]);
+    for (const m of members[b]) { at[m] = a; members[a].push(m); }
+    members[b] = [];
   }
-  return groups.filter((g) => g.length).map((g) => g.sort((a, b) => a._t - b._t));
+  return members.filter((m) => m.length).map((m) => m.map((i) => rows[i]).sort((x, y) => x._t - y._t));
 }
 
 // The anchor most reports of a group name; '' when none stands out.
@@ -158,19 +182,21 @@ function anchorOf(rows) {
   return [...n.values()].sort((a, b) => b[0] - a[0])[0]?.[1] || '';
 }
 
-const leadsOf = (rows) => new Set(rows.map((r) => (typeof r.session === 'string' && r.session ? r.session : '(unknown)')));
+// Reports without a session are one lead together, and none beside known ones: they may come from the same lead.
+const leadsOf = (rows) => { const s = new Set(rows.map((r) => r.session).filter((x) => typeof x === 'string' && x)); return s.size || !rows.length ? s : new Set(['(unknown)']); };
 
 // ---- the pure function --------------------------------------------------------------------------------------------
 
 // rows: lesson-log rows. fixes: [{ at, key, how, anchor?, text? }]. -> { items, fixed, window, rows_in_window, rows_skipped, ... }
 export function buildRepeats(rows, { now = Date.now(), days = WINDOW_DAYS, fixes = [], max = MAX_ITEMS, minLeads = MIN_LEADS, threshold = SAME_TEXT } = {}) {
   const from = now - days * DAY;
-  let skipped = 0;
+  let skipped = 0; let oldest = now;
   const inWindow = [];
   for (const r of Array.isArray(rows) ? rows : []) {
     if (!isObj(r) || typeof r.text !== 'string' || !r.text.trim()) { skipped += 1; continue; }
     const t = atMs(r);
     if (Number.isNaN(t)) { skipped += 1; continue; }
+    oldest = Math.min(oldest, t);
     if (t >= from && t <= now + DAY) inWindow.push({ ...r, _t: t, _anchor: deriveAnchor(r.text), _words: wordsOf(r.text) });
   }
   inWindow.sort((a, b) => a._t - b._t);
@@ -183,12 +209,13 @@ export function buildRepeats(rows, { now = Date.now(), days = WINDOW_DAYS, fixes
   // A fix belongs to the one group most like its text; the newest fix of a group counts.
   for (const f of fixList) {
     const mark = { _words: wordsOf(f.text || '') };
-    const best = groups.map((g) => [average([mark], g.rows, like.of), g]).sort((a, b) => b[0] - a[0])[0];
+    const best = groups.map((g) => [like.dot(like.vec(mark), like.sum(g.rows)) / g.rows.length, g]).sort((a, b) => b[0] - a[0])[0];
     const g = best && best[0] >= threshold ? best[1] : groups.find((x) => x.key === f.key);
     if (g) g.fix = f;
   }
-  // The log may be younger than the window: count per week over the time it covers, one week at least.
-  const weeks = Math.max(1, Math.min(days, compared.length ? (now - compared[0]._t) / DAY : days) / 7);
+  // Per week: over the window, or over the log's own age when it is younger, or over the compared rows when there are too many; one week at least.
+  const since = inWindow.length > compared.length ? compared[0]._t : Math.max(from, oldest);
+  const weeks = Math.max(1, (now - since) / DAY / 7);
   const items = [];
   let hiddenByFix = 0;
   for (const g of groups) {
@@ -252,8 +279,7 @@ export function recordFix({ key, how, logFile = logPathFor(), now = Date.now(), 
   if (!item) return { ok: false, reason: `no item with key "${key}" on the list (keys: ${res.items.map((i) => i.key).join(', ') || 'none'})` };
   const fix = { at: new Date(now).toISOString(), key, how: how.trim(), anchor: item.anchor, text: item.text };
   const file = fixesPathFor(logFile);
-  mkdirSync(dirname(file), { recursive: true });
-  appendFileSync(file, `${JSON.stringify(fix)}\n`);
+  appendRows([fix], file);
   return { ok: true, fix };
 }
 

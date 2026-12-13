@@ -7,6 +7,7 @@ import { makeFixture } from './helpers.mjs';
 import { main } from '../scripts/lib/knowledge-cli.mjs';
 import { buildRepeats, repeatsFromFiles, recordFix, writeRepeats, renderRepeats, fixesPathFor, UNITS_PER_REPORT, UNITS_PER_PERCENT, WINDOW_DAYS } from '../scripts/lib/knowledge-repeats.mjs';
 import { launchLedger } from '../scripts/lib/ledger-weekly.mjs';
+import { weeklyRun } from '../scripts/weekly-ledger-run.mjs';
 import { appendLessons, logPathFor } from '../hooks/lib/knowledge-lesson-log.mjs';
 
 const NOW = Date.parse('2026-12-13T12:00:00.000Z');
@@ -95,6 +96,7 @@ test('only the last 28 days count; migrated rows count by their date', () => {
   assert.equal(wide.items.length, 1);
   const migrated = build([{ at: ago(5), session: '', text: T1, record: { id: 'x' } }, { at: ago(4), session: '', text: WORDINGS[1], record: { id: 'y' } }]);
   assert.equal(migrated.items.length, 0, 'rows without a lead session are one lead together');
+  assert.equal(build([row(T1, 's1'), row(WORDINGS[1], '')]).items.length, 0, 'a row without a session may come from the known lead');
 });
 
 test('a guard item is marked operator only and gets the operator-only fix', () => {
@@ -147,6 +149,8 @@ test('the cost is reports per week times the measured constants, and says rough 
   assert.match(it.cost.estimate, /^rough estimate/);
   const young = build([row(T1, 's1', 2), row(WORDINGS[1], 's2', 1)]).items[0];
   assert.equal(young.cost.reports_per_week, 2, 'a log younger than a week counts as one week');
+  const old = build([row(T1, 's1', 3), row(WORDINGS[1], 's2', 2), row('An old report outside the window.', 's0', 50)]).items[0];
+  assert.equal(old.cost.reports_per_week, 0.5, 'a log older than the window counts as the whole window, also after quiet weeks');
   assert.match(renderRepeats(build(rows)), /rough estimate/);
   assert.equal(WINDOW_DAYS, 28);
 });
@@ -181,11 +185,12 @@ function withFx() {
     const res = repeatsFromFiles({ logFile: log, now: NOW });
     assert.equal(res.items.length, 1);
     assert.equal(res.items[0].leads, 3);
+    appendFileSync(fixesPathFor(log), '{"at":"torn');
     assert.equal(recordFix({ key: 'nope', how: 'x', logFile: log, now: NOW }).ok, false);
     assert.equal(recordFix({ key: res.items[0].key, how: ' ', logFile: log, now: NOW }).ok, false);
     const r = recordFix({ key: res.items[0].key, how: 'a hook corrects the call', logFile: log, now: NOW });
     assert.equal(r.ok, true);
-    const line = JSON.parse(readFileSync(fixesPathFor(log), 'utf8').trim());
+    const line = JSON.parse(readFileSync(fixesPathFor(log), 'utf8').trim().split('\n').at(-1)); // not glued to the torn line before it
     assert.equal(line.how, 'a hook corrects the call');
     const after = repeatsFromFiles({ logFile: log, now: NOW + 1000 });
     assert.equal(after.items.length, 0);
@@ -215,6 +220,18 @@ test('knowledge.mjs repeats prints the list and --fixed records a fix', async ()
   } finally { fx.cleanup(); }
 });
 
+test('the full 3,000 rows stay quick, also when two problems share most of their words', () => {
+  const rows = [];
+  for (let i = 0; i < 3000; i += 1) {
+    const theme = i % 2 ? 'the export job writes dates in local time so compare them in UTC' : 'the export job writes prices in local currency so compare them in EUR';
+    rows.push(row(`${theme}, seen in step${i % 40}`, `s${i % 9}`, (i % 27) + 0.5));
+  }
+  const t = Date.now();
+  const r = build(rows);
+  assert.ok(Date.now() - t < 20000, `took ${Date.now() - t} ms`); // about 1 s on a desktop machine; comparing report by report took minutes
+  assert.ok(r.items.length >= 1 && r.items[0].leads === 9);
+});
+
 test('the weekly run writes repeats-<date>.json and a failure there never stops the ledger', withTmp((d) => {
   const log = join(d, 'cfg', 'knowledge-lessons.jsonl');
   appendLessons([row(T1, 's1'), row(WORDINGS[1], 's2')], log);
@@ -223,24 +240,26 @@ test('the weekly run writes repeats-<date>.json and a failure there never stops 
   const doc = JSON.parse(readFileSync(join(d, 'ledger', 'repeats-2026-12-13.json'), 'utf8'));
   assert.equal(doc.items.length, 1);
   assert.match(doc.note, /rough estimate/);
-  // launchLedger: the file is written at the weekly moment ...
-  const spawned = []; const spawnFn = (...a) => { spawned.push(a); return { unref() {} }; };
+  // the background run: the list first, then the ledger with the same arguments and its exit code ...
+  const calls = [];
+  const ledgerFn = (args) => { calls.push(args); return 3; };
+  assert.equal(weeklyRun(['--html'], { dir: join(d, 'ledger2'), now: NOW, repeatsFn: (o) => writeRepeats({ ...o, logFile: log }), ledgerFn }), 3);
+  assert.ok(readdirSync(join(d, 'ledger2')).includes('repeats-2026-12-13.json'));
+  // ... and an error in the list does not stop the ledger
+  assert.equal(weeklyRun(['--html'], { dir: join(d, 'ledger3'), now: NOW, repeatsFn: () => { throw new Error('boom'); }, ledgerFn }), 3);
+  assert.deepEqual(calls, [['--html'], ['--html']]);
+  // the session-start scout only starts that run: it builds nothing itself
+  const spawned = []; const spawnFn = (...x) => { spawned.push(x); return { unref() {} }; };
   const saved = { a: process.env.AGENT_COMPANION_DAILY_CHECKUP_NO_LAUNCH, b: process.env.AGENT_COMPANION_LEDGER_NO_LAUNCH };
   delete process.env.AGENT_COMPANION_DAILY_CHECKUP_NO_LAUNCH; delete process.env.AGENT_COMPANION_LEDGER_NO_LAUNCH;
   try {
-    const ldir = join(d, 'ledger2');
-    let called = 0;
-    const r1 = launchLedger({ nowT: NOW, spawnFn, dir: ldir, enabled: true, repeatsFn: (o) => { called += 1; return writeRepeats({ ...o, logFile: log }); } });
-    assert.equal(r1.launched, true);
-    assert.equal(called, 1);
-    assert.ok(readdirSync(ldir).includes('repeats-2026-12-13.json'));
-    // ... and an error in it does not stop the launch
-    const r2 = launchLedger({ nowT: NOW + 9e8, spawnFn, dir: join(d, 'ledger3'), enabled: true, repeatsFn: () => { throw new Error('boom'); } });
-    assert.equal(r2.launched, true);
-    assert.equal(spawned.length, 2);
-    // not due: nothing written
-    const r3 = launchLedger({ nowT: NOW + 1000, spawnFn, dir: ldir, enabled: true, repeatsFn: () => { throw new Error('must not run'); } });
-    assert.equal(r3.launched, false);
+    const ldir = join(d, 'ledger4');
+    assert.equal(launchLedger({ nowT: NOW, spawnFn, dir: ldir, enabled: true }).launched, true);
+    assert.deepEqual(readdirSync(ldir), ['weekly-attempt.json']);
+    assert.equal(spawned.length, 1);
+    const script = spawned[0][1].find((x) => /weekly-ledger-run\.mjs$/.test(x));
+    assert.ok(script && existsSync(script), 'the started script exists');
+    assert.equal(spawned[0][2].windowsHide, true);
   } finally {
     if (saved.a !== undefined) process.env.AGENT_COMPANION_DAILY_CHECKUP_NO_LAUNCH = saved.a;
     if (saved.b !== undefined) process.env.AGENT_COMPANION_LEDGER_NO_LAUNCH = saved.b;

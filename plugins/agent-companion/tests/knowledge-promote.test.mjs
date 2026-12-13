@@ -11,7 +11,7 @@ import { readRows, PROMOTIONS_FILE, IGNORED_FILE } from '../scripts/lib/knowledg
 const T1 = 'Always run the formatter on every changed file before committing the work to the shared branch.';
 const T2 = 'Run the database migration dry run first and read its output before applying it to staging.';
 const rec = (o = {}) => ({
-  id: 'fmt-first', text: T1, kind: 'rule', enforce: 'inform', status: 'active',
+  id: 'fmt-first', text: T1, kind: 'rule', enforce: 'inform', source: { by: 'operator' }, status: 'active',
   scope: { level: 'project', projects: ['alpha'] }, triggers: [{ on: 'before-tool', tool: 'Bash', args: 'git commit' }], ...o,
 });
 function seed(records) {

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import {
   upsertInto, supersedeIn, retireIn, restoreIn, isLive, KnowledgeError,
 } from '../../hooks/lib/knowledge-store.mjs';
+import { originAllowed } from '../../hooks/lib/knowledge-hook-mode.mjs';
 import { appendLog, telemetryDir } from '../../hooks/lib/context.mjs';
 
 export const IGNORED_FILE = 'knowledge-ignored.jsonl';
@@ -40,13 +41,14 @@ export function promoteIn(records, ids, { now = new Date().toISOString(), reason
   for (const id of ids) {
     const r = find(records, id);
     if (!r) throw new KnowledgeError(`no record "${id}"`);
+    if (!originAllowed(r)) throw new KnowledgeError(`"${id}" was not written by the operator; the remember route stores a rule, nothing promotes a report to one`);
     if (!isLive(r)) throw new KnowledgeError(`"${id}" is ${r.status}; only a live record can be promoted`);
     if ((r.scope?.level || 'global') === 'global') throw new KnowledgeError(`"${id}" is already global`);
   }
   const incoming = {
     id: freshId(records, src.id), text: src.text, kind: src.kind, scope: { level: 'global' }, triggers: src.triggers, enforce: src.enforce,
     unless: src.unless, repeat: src.repeat, deny_first: src.deny_first, gate: src.gate, examples: src.examples,
-    source: { by: 'operator', at: now, promoted_from: ids, ...(reason ? { reason } : {}) },
+    source: { by: src.source.by, at: now, promoted_from: ids, ...(reason ? { reason } : {}) },
   };
   const added = upsertInto(records, incoming, { mode: 'add', now });
   for (const id of ids) supersedeIn(records, id, added.id, { now });

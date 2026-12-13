@@ -12,7 +12,7 @@ import { buildDigest, digestLine, sessionDigestLine, parseSince, LINE_MAX } from
 
 const rec = (o = {}) => ({
   id: 'fmt-first', text: 'Always run the formatter on every changed file before committing the work to the shared branch.', kind: 'rule',
-  enforce: 'inform', status: 'active', scope: { level: 'global' }, triggers: [{ on: 'before-tool', tool: 'Bash', args: 'git commit' }], ...o,
+  enforce: 'inform', source: { by: 'operator' }, status: 'active', scope: { level: 'global' }, triggers: [{ on: 'before-tool', tool: 'Bash', args: 'git commit' }], ...o,
 });
 function seed(records) {
   const file = knowledgePath();
@@ -141,12 +141,12 @@ test('heartbeat: all event types present at the current version flags nothing', 
 }));
 
 test('cost line: a week above the baseline names the dearest records with a proposed change; at or below it stays quiet', withFx(async () => {
-  seed([rec()]);
+  seed([rec(), rec({ id: 'other', text: 'Read the migration output carefully before applying anything to staging.', triggers: [{ on: 'prompt', match: 'migration' }] })]);
   assert.equal(buildDigest().cost, null);
   const base = {
     measured_at: new Date().toISOString(), sessions_compared: 4, weekly_total_units: 900,
     lead: { deny_turns_per_session: 1 }, worker: { deny_turns_per_session: 0 },
-    top_records: [{ id: 'fmt-first', deny_units: 500, carry_units: 100 }, { id: 'other', deny_units: 50, carry_units: 200 }],
+    top_records: [{ id: 'fmt-first', deny_units: 500, carry_units: 100 }, { id: 'other', deny_units: 50, carry_units: 200 }, { id: 'gone-from-the-store', deny_units: 1, carry_units: 2 }],
     inject_instead: [],
   };
   saveLatest({ ...base, vs_baseline: { at_or_below: true } });

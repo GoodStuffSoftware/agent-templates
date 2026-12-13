@@ -8,6 +8,9 @@ import assert from 'node:assert/strict';
 import { writeFileSync, mkdirSync, readFileSync, existsSync, utimesSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { makeFixture, runHook, readJsonl, decisionOf } from './helpers.mjs';
+import { appendLog } from '../hooks/lib/context.mjs';
+import { buildDigest, digestLine } from '../scripts/lib/knowledge-cmds/digest.mjs';
+import { main } from '../scripts/lib/knowledge-cli.mjs';
 import { knowledgePath, KINDS, ENFORCE_LEVELS, STATUSES } from '../hooks/lib/knowledge-store.mjs';
 
 const SPAWN = 'hooks/spawn-guard.mjs';
@@ -219,5 +222,25 @@ test('knowledge upsert with an agent as source writes the lesson log and leaves 
     assert.ok(all(r).includes('lesson'));
     assert.ok(readFileSync(knowledgePath()).equals(before), 'an agent report must not reword or corroborate a record');
     assert.equal(readFileSync(join(dirname(knowledgePath()), 'knowledge-lessons.jsonl'), 'utf8').trim().split('\n').length, 1);
+  } finally { fx.cleanup(); }
+});
+
+test('the session-start digest line, the public export and promote never use an agent record', async () => {
+  const fx = setup([...agentRecords(), rec('agent-role', `${AGENT} role`, 'agent', { scope: { level: 'project', projects: ['alpha'] } }), rec('op-same', OP, 'operator')]);
+  try {
+    for (const id of ['agent-confirmed', 'agent-role', 'op-same']) for (let i = 0; i < 2; i += 1) appendLog('knowledge-ignored.jsonl', { ts: new Date().toISOString(), id });
+    const d = buildDigest();
+    assert.deepEqual(d.upgrades.map((u) => u.id), ['op-same']);
+    assert.deepEqual(d.overlaps, [], 'nothing is flagged about agent records');
+    assert.ok(!digestLine(d).includes('agent-'), digestLine(d));
+    const out = []; const err = [];
+    const cli = (...argv) => main(argv, { out: (l) => out.push(l), err: (l) => err.push(l) });
+    assert.equal(await cli('export-public', '--dry-run', '--json'), 0);
+    const j = JSON.parse(out.join('\n'));
+    assert.deepEqual([...j.proposals.map((p) => p.from), ...j.refused.map((r) => r.id)].filter((id) => /agent/.test(id)), []);
+    assert.equal(await cli('promote', 'agent-role', '--to', 'global'), 1);
+    assert.match(err.join('\n'), /not written by the operator/);
+    const left = JSON.parse(readFileSync(knowledgePath(), 'utf8')).records;
+    assert.ok(!left.some((r) => r.id.startsWith('agent-') && r.source.by !== 'agent'), 'no agent record turned into an operator record');
   } finally { fx.cleanup(); }
 });

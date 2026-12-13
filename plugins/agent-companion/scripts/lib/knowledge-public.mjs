@@ -8,6 +8,7 @@
 // Policy: text and examples are rewritten (leaks replaced by placeholders) and re-scanned; a record whose regex fields
 // (trigger match/tool/args/result, unless) carry a leak is refused, because rewriting a regex would change what it matches.
 
+import { originAllowed } from '../../hooks/lib/knowledge-hook-mode.mjs';
 import { join, basename } from 'node:path';
 import { existsSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
@@ -92,9 +93,10 @@ function regexStrings(rec) {
   return list;
 }
 
-// -> { ok:true, proposal, changes } | { ok:false, reason }. Only live, active, global, non-built-in records qualify.
+// -> { ok:true, proposal, changes } | { ok:false, reason }. Only the operator's live, active, global records qualify.
 export function sanitizeRecord(rec, ctx) {
   if (rec.builtin) return { ok: false, reason: 'built-in (already public)' };
+  if (!originAllowed(rec)) return { ok: false, reason: 'not written by the operator' };
   if (rec.status !== 'active') return { ok: false, reason: `status ${rec.status}` };
   if ((rec.scope?.level || 'global') !== 'global') return { ok: false, reason: `scope ${rec.scope.level} (only global records are exported)` };
   for (const [where, src] of regexStrings(rec)) {

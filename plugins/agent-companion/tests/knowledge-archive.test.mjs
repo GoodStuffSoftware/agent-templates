@@ -119,6 +119,21 @@ test('a log line that is torn stays in the log through apply and undo', async ()
   } finally { f.done(); }
 });
 
+test('a last log line that was cut off, without a newline, costs no record', async () => {
+  const f = fx(mixed());
+  try {
+    const torn = '{"at":"x","text":"first line from a worker"}\n{"at":"y","text":"half a li';
+    writeFileSync(f.log, torn);
+    const before = readFileSync(f.store, 'utf8');
+    const moved = recs(f.store).filter((r) => r.source?.by === 'agent').map((r) => r.id);
+    assert.equal((await cli('archive-lessons', '--apply', '--store', f.store)).code, 0);
+    assert.deepEqual(readLessons(f.log).filter((r) => r.record).map((r) => r.record.id), moved, 'every moved record can be read back');
+    assert.equal((await cli('archive-lessons', '--undo', '--store', f.store)).code, 0);
+    assert.equal(readFileSync(f.store, 'utf8'), before);
+    assert.equal(readFileSync(f.log, 'utf8').trim(), torn);
+  } finally { f.done(); }
+});
+
 test('a write failure half way loses nothing: the store write fails, the log is cut back', () => {
   const f = fx(mixed());
   try {

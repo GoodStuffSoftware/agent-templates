@@ -148,7 +148,8 @@ export function undoArchive({ file, now = new Date(), edit = editKnowledge } = {
     return { restored, present };
   }, { builtins: false, file });
   if (!r.ok) return { ok: false, reason: r.reason };
-  // The store is done. Now the log: drop exactly the restored rows, keep every other line as it is.
+  // The store is done. Now the log: drop exactly the restored rows, keep every other line as it is. The log has no lock: a line that a
+  // worker's stop hook appends in the few milliseconds between this read and the write below is lost. Accepted for a command run by hand.
   let text = '';
   try { text = readFileSync(logFile, 'utf8'); } catch { return { ok: true, ...r.result, backup, logRewritten: false }; }
   const kept = [];
