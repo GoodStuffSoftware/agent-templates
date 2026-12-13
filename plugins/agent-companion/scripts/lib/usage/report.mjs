@@ -128,7 +128,7 @@ function unobservableText(u) {
 // ------------------------------------------------------------- efficiency --
 
 const MARKER_ORDER = [
-  ['claudeCode', 'Claude Code'], ['agentCompanion', 'agent-companion'], ['autoCompactWindow', 'autoCompactWindow'], ['mainCompactFloorTokens', 'main_compact_floor_tokens'],
+  ['claudeCode', 'Claude Code'], ['agentCompanion', 'agent-companion'], ['autoCompactWindow', 'autoCompactWindow'],
 ];
 const pctText = (x, d = 1) => (num(x) ? `${fmt(x, d)}%` : 'n/a');
 const gapLine = (g) => `Not measured: ${cell(g.gap)}.`;
@@ -208,7 +208,7 @@ export function efficiencyLines(eff) {
       const was = mk.changed && mk.changed[k];
       L.push(`| ${label} | ${cell(mk.values[k])} | ${was !== undefined ? `CHANGED (was ${cell(was)})` : mk.prevDay ? 'same' : 'no previous report'} |`);
     }
-    if (mk.late) L.push('', 'These values were read when this report was computed, which was after the day closed: autoCompactWindow and main_compact_floor_tokens may not be the day\'s own.');
+    if (mk.late) L.push('', 'These values were read when this report was computed, which was after the day closed: autoCompactWindow may not be the day\'s own.');
   }
   L.push('');
 
@@ -218,7 +218,7 @@ export function efficiencyLines(eff) {
   L.push('- Opus writer: a spawn on an Opus model whose declared ROLE (spawn guard, spawns.jsonl declared_role) is writer, fixer or lander, or which has no ROLE and a writing task type. Reviewers, plan legs and lookup, operate or docs roles that wrote notes, plans or scratch files are not writers. Shares are of the day\'s subagent units.');
   L.push('- Subagent handoffs: counts of handoff-limit.jsonl rows dated in the day. Soft notice: a worker was told its context passed the soft limit (repeats apart). Hard deny: a tool call refused at the hard limit. Send-back: a worker past the soft limit ended without a handoff and was asked once to write it. Continuation: a worker ended with "DONE: partial, handoff at <path>" and the lead was told to spawn a fresh one. Over the limit anyway: distinct workers with a logged context above the hard limit (150000 unless the row says otherwise).');
   L.push('- Accounts: each session-hour is attributed to the account active at the start of that hour; % of its week uses that account\'s units per 1%. An hour inside a stretch whose switch time is unknown (one account was last seen, another first seen, nothing dated in between) is shown as unattributed, never guessed.');
-  L.push('- Setting markers: Claude Code build (from the lead transcripts), agent-companion version (the spawn guard\'s version on the day\'s spawns), autoCompactWindow and main_compact_floor_tokens (read when the day was computed). A value that differs from the previous day\'s report is marked CHANGED.');
+  L.push('- Setting markers: Claude Code build (from the lead transcripts), agent-companion version (the spawn guard\'s version on the day\'s spawns), autoCompactWindow (read when the day was computed). A value that differs from the previous day\'s report is marked CHANGED.');
   L.push('');
   return L;
 }

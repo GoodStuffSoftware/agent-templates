@@ -62,7 +62,6 @@ export const SURFACES = {
   ],
   compaction: [
     { file: 'scripts/lib/cache-advisor.mjs', option: 'compact_window_drift_pct', note: 'recommended auto-compact window' },
-    { file: 'hooks/compact-floor.mjs', option: 'main_compact_floor_tokens', note: 'main compact floor' },
   ],
   effort: [
     { file: 'config/model-tiers.json', note: 'tier efforts and minEffort' },

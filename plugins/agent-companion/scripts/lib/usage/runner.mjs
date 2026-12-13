@@ -51,7 +51,7 @@ import { sessionRecordRoot } from '../routine-model-drift.mjs';
 import { homeRoot, claudeDir } from '../../../hooks/lib/context.mjs';
 import { weeklyLimitUnits, unitsPerPercentFor } from '../../../hooks/lib/plan-allowance.mjs';
 import { accountHistory } from '../../../hooks/lib/account.mjs';
-import { opt, pluginVersion } from '../../../hooks/lib/context.mjs';
+import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
 import { transcriptsRoot as defaultTranscriptsRoot } from '../transcripts.mjs';
 import { computeEfficiency } from './efficiency.mjs';
@@ -691,8 +691,8 @@ export function efficiencyPending(res) {
 
 /**
  * The readers the efficiency sections use, with the test seams in opts.efficiency (git, transcriptsRoot, accountHistory, rateFor,
- * spawnRows, handoffRows, settings, pluginVersion). Everything is read lazily and once per run. Of the settings only two values are read:
- * autoCompactWindow (through configuredWindow) and main_compact_floor_tokens (through opt); nothing else of them.
+ * spawnRows, handoffRows, settings, pluginVersion). Everything is read lazily and once per run. Of the settings only one value is read:
+ * autoCompactWindow (through configuredWindow); nothing else of them.
  */
 function makeEfficiencySeams({ root, hooks, nowT, opts, stop = null }) {
   const e = opts.efficiency || {};
@@ -717,7 +717,7 @@ function makeEfficiencySeams({ root, hooks, nowT, opts, stop = null }) {
       rateFor: e.rateFor || ((acct) => unitsPerPercentFor({ account: acct })),
       handoffRows: e.handoffRows !== undefined ? e.handoffRows : handoffRows(),
       spawnRows: e.spawnRows || rows() || new Map(),
-      settings: e.settings || (() => ({ window: configuredWindow().tokens, floor: opt('main_compact_floor_tokens', 0) })),
+      settings: e.settings || (() => ({ window: configuredWindow().tokens })),
       pluginVersion: e.pluginVersion !== undefined ? e.pluginVersion : pluginVersion(),
       prev: markersOf(pv) ? markersOf(pv).values : null,
       prevDay,

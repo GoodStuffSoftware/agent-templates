@@ -66,7 +66,7 @@ const fixtureLedger = () => {
     apiBudget: { reviews: 4, usd: 3.5 }, projectTierGuardrail: { high_risk_unreviewed: 0 },
     features: [
       feat('git_brief', { holdout: { ...pair, pairs: [pair] }, net: { share_pct: 0.4, lo_pct: 0.1, hi_pct: 0.7, method: 'holdout' } }),
-      feat('mcp_failure', { proposed: 'deprecate', status: 'no-metric' }),
+      feat('resume_guard', { proposed: 'deprecate', status: 'no-metric' }),
       feat('runaway', { proposed: 'merge:plan_allowance', status: 'no-metric' }),
       feat('routine_pins', { class: 'safety', benefit: { metric: 'unpinned routine creates denied', count: 7, lower: 4, source_rows: 7, source: 'telemetry/denials.jsonl', filter: 'routine_pin_denied' } }),
       feat('plan_allowance', { allowance: { counter: 'allowance_overrun', workers: 12, overruns: 3, overrun_rate: 0.25, notice_80: 6, notice_100: 3 } }),
@@ -91,7 +91,7 @@ test('renderHtml shows the 0.35.0 blocks: proposed mark, benefit source, outcome
 
 test('renderHtml escapes every new field', () => {
   const l = fixtureLedger(); const evil = '<img src=x onerror=alert(1)>"&\'';
-  l.features.find((f) => f.id === 'mcp_failure').proposed = `merge:${evil}`;
+  l.features.find((f) => f.id === 'resume_guard').proposed = `merge:${evil}`;
   const rp = l.features.find((f) => f.id === 'routine_pins').benefit; rp.source = evil; rp.filter = evil;
   const h = l.features[0].holdout.pairs[0]; h.outcome.counter = evil; h.outcome.unit_source = evil; h.pair = evil;
   l.features.find((f) => f.id === 'plan_allowance').allowance.workers = evil;
@@ -119,7 +119,7 @@ test('buildLedger: apiBudget and projectTierGuardrail are top-level, proposed an
   assert.equal(l.v, LEDGER_VERSION);
   assert.deepEqual(l.apiBudget, { reviews: 2, usd: 1.75 });
   assert.deepEqual(l.projectTierGuardrail, { high_risk_unreviewed: 1 });
-  assert.equal(l.features.find((f) => f.id === 'mcp_failure').proposed, 'deprecate');
+  assert.equal(l.features.find((f) => f.id === 'resume_guard').proposed, 'deprecate');
   assert.equal(l.features.find((f) => f.id === 'git_brief').proposed, undefined);
   const rp = l.features.find((f) => f.id === 'routine_pins').benefit;
   assert.equal(rp.count, 1); assert.equal(rp.source, 'telemetry/denials.jsonl'); assert.equal(rp.filter, 'routine_pin_denied'); assert.equal(rp.source_rows, 1);
@@ -181,7 +181,9 @@ test('weekly run: due without a ledger or when the newest is older than 7 days; 
     const now = Date.parse('2026-12-07T12:00:00Z');
     assert.equal(ledgerDue(now, dir), true, 'no ledger yet');
     const file = join(dir, 'ledger-2026-11-30.json');
-    writeFileSync(file, JSON.stringify({ window: { until: '2026-11-30T23:59:59Z' }, features: [{ id: 'sample_feature', deprecation: { candidate: true, reason: 'negative in 2 consecutive periods' } }, { id: 'ok', deprecation: { candidate: false } }] }));
+    writeFileSync(file, JSON.stringify({ window: { until: '2026-11-30T23:59:59Z' }, features: [{ id: 'resume_guard', deprecation: { candidate: true, reason: 'negative in 2 consecutive periods' } }, { id: 'ok', deprecation: { candidate: false } },
+      // a ledger written before 0.36.18 still lists the removed features; they are no candidates
+      { id: 'mcp_failure', deprecation: { candidate: true, reason: 'no metric' } }, { id: 'compact_floor', deprecation: { candidate: true, reason: 'no metric' } }] }));
     const age = (days) => { const t = new Date(now - days * 864e5); utimesSync(file, t, t); };
     age(6); assert.equal(ledgerDue(now, dir), false, 'fresh');
     age(8); assert.equal(ledgerDue(now, dir), true, 'stale');
@@ -197,7 +199,8 @@ test('weekly run: due without a ledger or when the newest is older than 7 days; 
     assert.equal(calls.length, 1);
     assert.equal(calls.length, 1);
     const sig = candidateSignal(dir);
-    assert.match(sig, /1 feature\(s\) are deprecation candidates.*sample_feature/);
+    assert.match(sig, /1 feature\(s\) are deprecation candidates.*resume_guard/);
+    assert.doesNotMatch(sig, /mcp_failure|compact_floor/, 'a removed feature is no deprecation candidate');
     assert.ok(readFileSync(file, 'utf8').length > 0);
     process.env.AGENT_COMPANION_LEDGER_NO_LAUNCH = '1';
     assert.equal(launchLedger({ nowT: now + 9e8, spawnFn, dir }).reason, 'disabled-by-env');
