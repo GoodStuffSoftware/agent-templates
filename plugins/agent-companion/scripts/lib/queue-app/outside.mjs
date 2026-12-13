@@ -73,6 +73,8 @@ export function maskCommand(cmd, max = MAX_CMD_CHARS) {
   try {
     // user:password@ in an address
     s = s.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@"']+@/gi, '$1***@');
+    // the fragment of an address (#k=key of this app, #access_token=...): never sent to a server, so it is only ever a secret
+    s = s.replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s"'#]*)#[^\s"']+/gi, '$1#***');
     // header lines: Authorization: Bearer xyz, Cookie: ..., X-Api-Key: ...
     s = s.replace(new RegExp(`(\\b(?:proxy-)?authorization\\s*[:=]\\s*|\\b(?:x-api-key|x-auth-token|x-access-token|set-cookie|cookie)\\s*[:=]\\s*)(?:(?:Bearer|Basic|Token)\\s+)?(?:${VALUE})`, 'gi'), '$1***');
     s = s.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/g, '$1 ***');

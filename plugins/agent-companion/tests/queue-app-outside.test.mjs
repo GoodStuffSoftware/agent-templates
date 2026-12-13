@@ -724,3 +724,30 @@ test('project lookup: answers survive from one reading to the next, 600 agent pr
   assert.ok(calls.n > 0 && calls.n <= first);
   sampler.close();
 });
+
+// ---------------------------------------------------------------- the app's own key
+
+test('maskCommand: the key in the address fragment never shows, however the browser was started', () => {
+  const key = ['aB3', 'xY7', 'qW9', 'eR5', 'tZ1', 'uI2', 'oP4', 'lK6', 'jH8', 'gF0'].join('');
+  const url = `http://127.0.0.1:50321/#k=${key}`;
+  const lines = [
+    `msedge.exe --app=${url}`,
+    `"C:\\Program Files\\Browser\\chrome.exe" --new-window --app="${url}"`,
+    `rundll32 url.dll,FileProtocolHandler ${url}`,
+    `xdg-open ${url}`,
+    `open ${url}`,
+    `cmd /c start "" "${url}"`,
+    `firefox -new-window ${url}`,
+    `google-chrome --app=${url.replace('#k=', '#x=1&k=')}`,
+    `tool ${url.replace('#', '?z=1#')}`,
+    `open http://127.0.0.1:50321/#${key}`,
+  ];
+  for (const l of lines) {
+    const out = maskCommand(l);
+    assert.ok(!out.includes(key), `${l} -> ${out}`);
+    assert.ok(!out.includes(key.slice(0, 12)), `${l} -> ${out}`);
+    assert.match(out, /127\.0\.0\.1:50321/, l); // the address itself stays readable
+  }
+  assert.equal(maskCommand('curl https://example.com/docs#intro'), 'curl https://example.com/docs#***');
+  assert.equal(maskCommand('echo # a comment'), 'echo # a comment');
+});
