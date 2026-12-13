@@ -31,7 +31,7 @@ import { constants as osConstants } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, REENTRY_ENV, BOX_ENV, reapSettings, makeTickSchedule, reapPlan, defaultReapTable,
-  reserveResource, unreserveResource, holdMine, resumeMine, releaseLease,
+  reserveResource, unreserveResource, holdMine, resumeMine, releaseLease, setTicketPause, clearTicketPause, setTicketOrder,
 } from './ci-budget.mjs';
 import {
   BOX, NAME_RE, loadRules, classOf, ruleOf, limitsFor, parseRam, sampleTree, claudeHome, processTable, listeningPorts, msysLinks,
@@ -59,7 +59,7 @@ function runsTests(cls, cmd) {
   return ['vitest-full', 'vitest-dir', 'e2e', 'e2e-spec', 'push-gate', 'push-light', 'test-suite'].includes(String(cls ?? '')) || TEST_RUN_WORDS.test((cmd ?? []).join(' '));
 }
 
-export { resourceStatus, formatResourceStatus, acquireResources, reserveResource, unreserveResource, holdMine, resumeMine, releaseLease };
+export { resourceStatus, formatResourceStatus, acquireResources, reserveResource, unreserveResource, holdMine, resumeMine, releaseLease, setTicketPause, clearTicketPause, setTicketOrder };
 
 const SELF = fileURLToPath(import.meta.url);
 const USAGE = [
@@ -610,6 +610,9 @@ export function formatReapPlan(plan) {
   return lines.join('\n');
 }
 
+// hold and resume leave an entry the operator paused in the queue app as it is, and say so.
+const operatorNote = (skipped, verb) => (skipped?.length ? `; ${skipped.length} paused by the operator in the queue app ${skipped.length === 1 ? 'was' : 'were'} not ${verb} (only the app changes that)` : '');
+
 function wantsLine(r) {
   return [...(r.box ? [`box:${r.box}`] : []), ...Object.entries(r.resources).map(([n, u]) => `${n}:${u}`)].join(' ');
 }
@@ -800,7 +803,8 @@ export async function cli(argv, io = {}) {
         if (fl[i] === '--for') { forGroup = flagValue(fl, i, '--for'); i += 1; } else throw new Error(`unknown option "${fl[i]}"`);
       }
       const r = unreserveResource({ env, resource, forGroup, ...(io.ledger ?? {}) });
-      out(r.removed.length ? `lifted ${r.removed.length} reservation${r.removed.length === 1 ? '' : 's'} on ${resource}` : `no reservation on ${resource}`);
+      const left = r.kept?.length ? `; left ${r.kept.length} the operator set in the queue app (only the app lifts it)` : '';
+      out((r.removed.length ? `lifted ${r.removed.length} reservation${r.removed.length === 1 ? '' : 's'} on ${resource}` : `no reservation on ${resource}${r.kept?.length ? ' that you can lift' : ''}`) + left);
       return 0;
     }
     if (cmd === 'hold' || cmd === 'resume') {
@@ -813,8 +817,8 @@ export async function cli(argv, io = {}) {
       const r = cmd === 'hold' ? holdMine({ env, until: at, ...(io.ledger ?? {}) }) : resumeMine({ env, ...(io.ledger ?? {}) });
       if (!r.ok) throw new Error(r.error);
       out(cmd === 'hold'
-        ? `held ${r.ids.length} of your queued entr${r.ids.length === 1 ? 'y' : 'ies'} until ${new Date(r.until).toISOString()}; they keep their place and are passed over. Undo with: resume`
-        : `resumed ${r.ids.length} of your queued entr${r.ids.length === 1 ? 'y' : 'ies'}`);
+        ? `held ${r.ids.length} of your queued entr${r.ids.length === 1 ? 'y' : 'ies'} until ${new Date(r.until).toISOString()}; they keep their place and are passed over. Undo with: resume${operatorNote(r.skipped, 'held')}`
+        : `resumed ${r.ids.length} of your queued entr${r.ids.length === 1 ? 'y' : 'ies'}${operatorNote(r.skipped, 'resumed')}`);
       return 0;
     }
     if (cmd === 'status') {
