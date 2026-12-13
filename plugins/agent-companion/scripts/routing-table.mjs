@@ -630,7 +630,7 @@ if (Array.isArray(cfg.ladder) && cfg.ladder.length) {
   }
   L.push(``);
   const pol = ladderToolPolicy();
-  L.push(`Every ladder agent's frontmatter carries \`disallowedTools\`, generated from \`ladderTools\` in the config (\`--sync-agent-descriptions\`): ${pol.everywhere.map((t) => `\`${t}\``).join(', ')} everywhere; ${pol.browserOnly.map((t) => `\`${t}\``).join(', ')} on every agent except the browser variants below${Object.keys(pol.keepOn).length ? `; ${Object.entries(pol.keepOn).map(([sv, ag]) => `\`${sv}\` everywhere except ${ag.map((a) => `\`${a}\``).join(', ')}`).join('; ')}` : ''}. They cost tokens at the start of every spawn and were used in few runs. The printed line is shortened with globs from \`ladderTools.compact\` (${Object.keys(pol.compact).map((g) => `\`${g}\``).join(', ')}) where an agent drops every name a glob stands for; \`general-purpose\` and the lead keep every tool.`);
+  L.push(`Every ladder agent's frontmatter carries \`disallowedTools\`, generated from \`ladderTools\` in the config (\`--sync-agent-descriptions\`): ${pol.everywhere.map((t) => `\`${t}\``).join(', ')} everywhere; ${pol.browserOnly.map((t) => `\`${t}\``).join(', ')} on every agent except the browser variants below${Object.keys(pol.keepOn).length ? `; ${Object.entries(pol.keepOn).map(([sv, ag]) => `\`${sv}\` everywhere except ${ag.map((a) => `\`${a}\``).join(', ')}`).join('; ')}` : ''}. They cost tokens at the start of every spawn and were used in few runs. \`general-purpose\` and the lead keep every tool.`);
   L.push(``);
   const variants = ladderVariants();
   if (variants.length) {
