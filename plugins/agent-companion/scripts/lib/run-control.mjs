@@ -222,7 +222,7 @@ export function createRunControl({
   function checkSlow() {
     if (cancelled || typeof setSlow !== 'function') return Promise.resolve();
     const want = existsSync(files.slow);
-    if (!want) slowRefused = false; // the request is withdrawn: the next one is tried afresh
+    if (!want && slowRefused) { slowRefused = false; writeCtl(); } // the request is withdrawn: the next one is tried afresh
     else if (slowRefused) return Promise.resolve();
     if (want === slowOn) return Promise.resolve();
     return applySlow(want); // a refused change is tried again at the next check
