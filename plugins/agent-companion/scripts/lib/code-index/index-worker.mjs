@@ -144,7 +144,7 @@ export function releasePending(p) {
  * A views or refill job does not look at the lock: it takes the lock per root or per batch, so a held lock only delays it.
  * Returns { started, reason, queued?, jobFile? }.
  */
-export function startWorker(job, { env = process.env } = {}) {
+export function startWorker(job, { env = process.env, spawn: spawnImpl = spawn } = {}) {
   let pending = null;
   try {
     if (!sqliteAvailable()) return { started: false, reason: 'no-sqlite' };
@@ -158,7 +158,7 @@ export function startWorker(job, { env = process.env } = {}) {
     const plan = planWorker(jobFile, job, env);
     // A queued job is never started from inside another queued job (the queue ends everything a job started when it ends): what is spawned
     // here is the driver, which lives outside any lease and runs each queued slice in turn (see drive).
-    const child = spawn(plan.file, plan.queued ? [SELF, '--drive', jobFile] : plan.args, { detached: true, windowsHide: true, stdio: 'ignore', env });
+    const child = spawnImpl(plan.file, plan.queued ? [SELF, '--drive', jobFile] : plan.args, { detached: true, windowsHide: true, stdio: 'ignore', env });
     child.on('error', () => { releasePending(pending); });
     child.unref();
     if (pending) { if (child.pid) bindPending(pending, child.pid); else releasePending(pending); }
