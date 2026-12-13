@@ -320,3 +320,76 @@ test('a shared .git/hooks hook: a script changed in the worktree keeps the slot,
     assert.match(d.text, /Approving again would not fix this/);
   } finally { cleanup(s); }
 });
+
+// ---- the places a push can reach another tree or another file than the one that was read ----
+test('a relative GIT_DIR keeps the slot, from the main checkout and from a worktree; the variable name counts in any case on Windows', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    assert.deepEqual((await push(s, s.wt)).classes, ['push-light']);
+    const viaEnv = (env, cwd) => gateDecision('git push', { cwd, mode: 'deny', env: { ...s.env, ...env }, rulesInline: rulesOf(s) });
+    gated(await viaEnv({ GIT_DIR: '.git' }, s.repo));
+    gated(await viaEnv({ GIT_DIR: '../app/.git' }, s.wt));
+    if (process.platform === 'win32') gated(await viaEnv({ git_work_tree: slash(s.wt) }, s.wt));
+  } finally { cleanup(s); }
+});
+
+test('a command run from inside the .git/worktrees folder with a per-worktree core.hooksPath into an approved folder keeps the slot', async () => {
+  const s = setup();
+  try {
+    git(s.repo, 'config', 'extensions.worktreeConfig', 'true');
+    git(s.wt, 'config', '--worktree', 'core.hooksPath', join(s.repo, '.githooks'));
+    await approve(s);
+    assert.deepEqual((await push(s, s.wt)).classes, ['push-light']);
+    const inside = join(s.repo, '.git', 'worktrees', 'wt');
+    assert.ok(existsSync(inside));
+    gated(await push(s, inside));
+  } finally { cleanup(s); }
+});
+
+test('husky: the _ folder replaced by a junction (a symlink off Windows) to a folder with other files keeps the slot', async () => {
+  const s = await huskySetup();
+  try {
+    await approve(s, HUSKY);
+    assert.deepEqual((await push(s, s.repo)).classes, ['push-light']);
+    const other = join(s.root, 'other');
+    put(join(other, 'pre-push'), `${STUB}touch "${slash(s.mark)}"\n`);
+    put(join(other, 'h'), `${H}touch "${slash(s.mark)}"\n`);
+    rmSync(join(s.repo, '.husky', '_'), { recursive: true, force: true });
+    symlinkSync(other, join(s.repo, '.husky', '_'), process.platform === 'win32' ? 'junction' : 'dir');
+    gated(await push(s, s.repo));
+    // same files inside the junction target: a link out of the tree is not read as the approved file
+    cpSync(join(s.repo, '.husky', 'pre-push'), join(other, 'copy'));
+    gated(await push(s, s.repo));
+  } finally { cleanup(s); }
+});
+
+test('a linked worktree of a husky repository without the _ folder runs no hook; with only the stub it keeps the slot and the note says approving cannot change it', async () => {
+  const s = await huskySetup();
+  try {
+    git(s.repo, 'add', '.husky/pre-push'); git(s.repo, 'commit', '-q', '-m', 'husky hook');
+    const wt2 = join(s.root, 'wt2');
+    git(s.repo, 'worktree', 'add', '-q', '-b', 'husky-side', wt2);
+    assert.equal(existsSync(join(wt2, '.husky', '_')), false);
+    await approve(s, HUSKY);
+    assert.deepEqual((await push(s, s.repo)).classes, ['push-light']);
+    // no _ folder: git runs no hook at all, so there is nothing to gate
+    assert.deepEqual((await push(s, wt2)).classes, []);
+    // the stub is there but its helper file h is not: git starts a stub that cannot run; the check cannot say, so the slot stays
+    put(join(wt2, '.husky', '_', 'pre-push'), STUB);
+    const d = await push(s, wt2);
+    gated(d);
+    assert.match(d.text, /Approving again cannot change that/);
+    const rw = await push(s, wt2, 'rewrite');
+    assert.ok(rw.text.length <= 160 && /could not be checked/.test(rw.text), rw.text);
+  } finally { cleanup(s); }
+});
+
+test('a push from a subfolder of a worktree with an absolute core.hooksPath into the main checkout, everything matching, stays light', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    assert.deepEqual((await push(s, join(s.wt, 'scripts'))).classes, ['push-light']);
+    assert.deepEqual((await push(s, join(s.wt, '.githooks'))).classes, ['push-light']);
+  } finally { cleanup(s); }
+});
