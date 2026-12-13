@@ -47,7 +47,7 @@ import { deriveTokens } from './lib/leak-scan-core.mjs';
 import { makeScrubber } from './lib/scrub.mjs';
 import { checkWindowDrift, settingForms } from './lib/cache-advisor.mjs';
 import { stateDir as advisorStateDir } from '../hooks/lib/context.mjs';
-import { sessionStartOverflow, overflowLine } from '../hooks/lib/rules.mjs';
+import { sessionStartOverflow, overflowLine, readRules, isOperatorRule } from '../hooks/lib/rules.mjs';
 import { promptAuditFindings, findingDetail, NEVER_REPEAT_DAYS } from './lib/prompt-audit.mjs';
 import { checkRepoCiStatus, githubOwnerRepoFromUrl, repoCacheKey } from './lib/ci-status.mjs';
 import { STREAK_FILE, attendedCoverage } from '../hooks/lib/delegation.mjs';
@@ -746,12 +746,55 @@ try {
 // current config's block for a lead, a lead started by another session and a worker (hooks/lib/rules.mjs
 // sessionStartBudget, the same layout the hook uses) and raises one signal naming the rules that would drop.
 // A fresh install with no rules file, and the cloud (no local config), render the shipped rules, which fit.
+// Rules the fire log shows as dropped over the last 7 days, in any place (session start, prompts, event turns, spawn
+// briefs): which rule, how often, where, and whether it is the operator's own or built in. The log is large (tens of
+// thousands of rows), so a line is parsed only when it carries `"dropped":true`; over 64 MB it is skipped; a missing
+// log gives nothing. Rows from before 0.36.21 have no `operator` flag: the rule is looked up in the current rules.
+function droppedRuleFires(nowT) {
+  const file = join(telemetryDir, 'standing-rules-fires.jsonl');
+  try {
+    if (!existsSync(file) || statSync(file).size > 64 * 1024 * 1024) return [];
+    const since = nowT - 7 * 86400000;
+    let own = null;
+    const by = new Map();
+    for (const line of readFileSync(file, 'utf8').split('\n')) {
+      if (!line.includes('"dropped":true')) continue;
+      let r;
+      try { r = JSON.parse(line); } catch { continue; }
+      if (!r || r.dropped !== true || typeof r.id !== 'string') continue;
+      const t = Date.parse(r.ts);
+      if (!(t > since)) continue;
+      let operator = r.operator;
+      if (typeof operator !== 'boolean') {
+        if (own === null) { own = new Map(); try { for (const x of readRules().rules) own.set(x.id, isOperatorRule(x)); } catch { /* none */ } }
+        operator = own.get(r.id) === true;
+      }
+      const place = String(r.scope || 'unknown');
+      const k = `${r.id}\u0000${place}\u0000${operator}`;
+      const e = by.get(k) || { id: r.id, place, operator, n: 0 };
+      e.n += 1;
+      by.set(k, e);
+    }
+    // Sorted by id, place: the order does not move with the counts, so the text only changes when the set of rules does.
+    return [...by.values()].sort((a, b) => a.id.localeCompare(b.id) || a.place.localeCompare(b.place) || Number(a.operator) - Number(b.operator));
+  } catch { return []; }
+}
+
 try {
   const over = sessionStartOverflow();
-  if (over.length) {
+  const fired = droppedRuleFires(nowDate().getTime());
+  const parts = [];
+  if (over.length) parts.push(`the session-start standing-rules block drops rules before they reach the model: ${over.map(overflowLine).join('; ')}`);
+  if (fired.length) {
+    const shown = fired.slice(0, 10).map((e) => `${e.id} x${e.n} in ${e.place} (${e.operator ? 'yours' : 'built in'})`).join('; ');
+    parts.push(`in the last 7 days the fire log shows dropped rules: ${shown}${fired.length > 10 ? `; and ${fired.length - 10} more` : ''}`);
+  }
+  if (parts.length) {
     sig('standing_rules_overflow',
-      `the session-start standing-rules block drops rules before they reach the model: ${over.map(overflowLine).join('; ')}. ` +
-      'Run `rules.mjs budget` (plugin scripts folder), then shorten a rule (keep its long form in a spec or doc file) or raise standing_rules_max_chars',
+      `${parts.join('. ')}. ` +
+      (over.length ? 'Session start: run `rules.mjs budget` (plugin scripts folder) for the sizes. ' : '') +
+      (fired.length ? 'Spawn briefs and prompts: narrow the rule\'s `when` trigger so it fires less, or shorten the rule. ' : '') +
+      'Either way keep a rule\'s long form in a spec or doc file, or raise standing_rules_max_chars',
       'manual-check');
   }
 } catch { /* fail open */ }

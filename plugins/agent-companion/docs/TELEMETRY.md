@@ -926,7 +926,8 @@ Written by `hooks/standing-rules.mjs` (session-start, user-prompt) and the spawn
 | `id` | string | the rule |
 | `scope` | string | `session-start`, `always`, `user-prompt`, `event-turn` or `spawn` |
 | `chars` | number | characters the rule added (its `"\n- "` line); 0 when dropped |
-| `dropped` | boolean | true when the character cap (`standing_rules_max_chars`, or the session-start cap) cut the rule |
+| `dropped` | boolean | true when the character cap (`standing_rules_max_chars`, or the session-start cap) cut the rule. The operator's own rules are placed before built-in ones, so a built-in rule is cut first |
+| `operator` | boolean | true when the rule or its wording is the operator's own (rows before 0.36.21 lack it) |
 
 ### Knowledge records: files written (0.31.92)
 
