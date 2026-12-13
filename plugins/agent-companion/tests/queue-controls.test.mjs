@@ -159,13 +159,13 @@ test('front: sorts before an older job that waited past the aging limit, and cou
     await w.tick();
     const fresh = w.start({ resources: { r: 1 } });
     const behind = w.start({ resources: { r: 1 } });
+    holder.release(); // the slot is free (nobody polled yet): only the order keeps the later jobs out, so the wait reads "behind"
     // Before the front: the fresh job is just a queued one, so a job behind it is "queued behind", not stuck behind an aged head.
     assert.ok(w.entry(behind).blockedBy.includes('queue'), 'behind an aged head (the old job) the wait is filed under the queue');
     setTicketOrder(w.opts(), w.idOf(fresh), { front: true });
     assert.deepEqual(w.order(), [fresh.pid, old.pid, behind.pid], 'front goes before the aged job');
     assert.equal(w.entry(fresh).front, true);
     assert.match(formatResourceStatus(w.status({ sweep: false })), /at the front \(moved by you\)/);
-    holder.release();
     await w.tick();
     assert.equal(fresh.done, true, 'the front job is granted first');
     assert.equal(old.done, false);
@@ -187,10 +187,10 @@ test('front counts as aged: a job behind a fresh front head waits behind it, as 
     const why = () => w.entry(b);
     assert.deepEqual(why().blockedBy, ['r'], 'an ordinary head: the wait is on the resource');
     assert.doesNotMatch(why().blockedReason, /aging limit/);
+    holder.release(); // the slot is free (nobody polled yet): only the order keeps b out
     setTicketOrder(w.opts(), w.idOf(a), { front: true });
     assert.deepEqual(why().blockedBy.includes('queue'), true, 'a front head is filed like an aged one');
-    assert.match(why().blockedReason, /\(aged; waits on r\)/);
-    holder.release();
+    assert.match(why().blockedReason, /\(moved to the front by you; it goes first\)/);
     await w.tick();
     a.lease.release();
     await w.tick();

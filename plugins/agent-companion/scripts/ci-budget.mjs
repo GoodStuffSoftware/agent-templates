@@ -2408,9 +2408,6 @@ export function formatStatus(st) {
     lines.push(`  ${l.kind.padEnd(8)} pid ${String(l.pid).padEnd(7)} workers ${l.workers} (plain ${l.units}, heavy ${l.heavy}; cost ${l.charge})`
       + `  age ${dur(l.ageMs)}  heartbeat ${dur(l.heartbeatAgeMs)} ago  ${l.repo ? `${l.repo} ` : ''}${l.worktree}${l.label ? `  [${l.label}]` : ''}`);
   }
-  for (const h of st.holds ?? []) {
-    lines.push(`Hold: session ${h.session.slice(0, 8)} holds the jobs it queues until ${new Date(h.until).toISOString().slice(11, 16)} UTC (resume lifts it)`);
-  }
   lines.push('');
   lines.push(`Queue (${st.queue.length}):`);
   if (!st.queue.length) lines.push('  empty');
@@ -3441,6 +3438,9 @@ export function formatResourceStatus(st) {
       lines.push(`  ${r.resource} for group "${r.forGroup}", ${dur(r.remainingMs)} left${r.reason ? `  (${r.reason})` : ''}`
         + `  owner pid ${r.owner.pid || 'n/a'}${r.owner.session ? ` session ${r.owner.session.slice(0, 8)}` : ''}`);
     }
+  }
+  for (const h of st.holds ?? []) {
+    lines.push(`Hold: session ${h.session.slice(0, 8)} holds the jobs it queues until ${new Date(h.until).toISOString().slice(11, 16)} UTC (resume lifts it)`);
   }
   lines.push('');
   lines.push(`Queue (${st.queue.length}):`);
