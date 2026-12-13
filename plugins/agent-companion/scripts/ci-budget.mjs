@@ -1034,6 +1034,8 @@ function dropLeaseFiles(dir, id) {
 // A broken or empty file counts as absent.
 const CANCEL_WAIT_MAX_MS = 10 * 60_000;
 const procList = (a) => (Array.isArray(a) ? a.slice(0, 20).filter((p) => p && typeof p === 'object').map((p) => ({ pid: num(p.pid), name: typeof p.name === 'string' ? p.name.slice(0, 80) : '' })) : []);
+// The processor cores a slowed job may use: a number above 0, two decimals; null when absent or not a number (an older wrapper).
+function slowCoresOf(v) { const n = Math.round(Number(v) * 100) / 100; return typeof v === 'number' && Number.isFinite(n) && n > 0 ? n : null; }
 function ctlRunOf(d) {
   if (!d || typeof d !== 'object' || num(d.v) < 1 || typeof d.state !== 'string') return null;
   const text = (s) => (typeof s === 'string' && s ? s.slice(0, 300) : null);
@@ -1041,6 +1043,7 @@ function ctlRunOf(d) {
     state: d.state.slice(0, 40), at: num(d.at), pid: num(d.pid), req: num(d.req),
     can: { cancel: d.can?.cancel === true, slow: d.can?.slow === true },
     why: { cancel: text(d.why?.cancel), slow: text(d.why?.slow) },
+    slowCores: slowCoresOf(d.slowCores),
     slow: typeof d.slow === 'boolean' ? d.slow : typeof d.slow === 'string' ? d.slow.slice(0, 40) : null,
     ended: d.ended ?? null,
     left: procList(d.left),
@@ -3321,7 +3324,7 @@ function holderOut(ctx, l, units, stale, now) {
     ceilingMs: liveCeilingMs(ctx.rules) || null,
     tmp: readTmpNote(ctx.dir, l.id),
     // What the job's wrapper says it can do (absent: no .ctl, a version that cannot be stopped or slowed down here).
-    ...(l.ctlRun ? { control: { state: l.ctlRun.state, can: l.ctlRun.can, why: l.ctlRun.why, slow: l.ctlRun.slow, left: l.ctlRun.left, spared: l.ctlRun.spared } } : {}),
+    ...(l.ctlRun ? { control: { state: l.ctlRun.state, can: l.ctlRun.can, why: l.ctlRun.why, slow: l.ctlRun.slow, slowCores: l.ctlRun.slowCores, left: l.ctlRun.left, spared: l.ctlRun.spared } } : {}),
     foreign: !!l.foreign, releaseCommand: l.foreign ? null : `node "${RELEASE_SCRIPT}" release ${l.id}`,
   };
 }
@@ -3721,6 +3724,7 @@ function setterAdmit(ctx, fn) {
 }
 // A full run's wrapper (acquireFull) obeys the stop and passes paused tickets over, but never reads .paused, .order or .cancel for itself.
 const FULL_RUN_TEXT = "A full test run can't be paused or cancelled here.";
+const FULL_MOVE_TEXT = "A full test run can't be moved here.";
 const BUSY = { ok: false, error: 'The queue is busy. Try again.', code: 'busy' };
 // Checks shared by the setters: a plain id, and a ticket that exists (a side file for a missing ticket would be an orphan).
 function ctlTicket(ctx, id) {
@@ -3794,7 +3798,8 @@ export function setTicketOrder(ledger, id, opts = {}) {
     const ctx = ctlCtx(ledger);
     const c = ctlTicket(ctx, id);
     if (c.error) return { ok: false, error: c.error, code: c.code };
-    if (num(c.ticket.ctl) < CTL_VERSION || c.ticket.kind !== 'run') return { ok: false, error: `ticket ${id} belongs to a runner from an older version (or is a full run) and cannot be moved`, code: 'no-ctl' };
+    if (c.ticket.kind === 'full') return { ok: false, error: FULL_MOVE_TEXT, code: 'full-run' };
+    if (num(c.ticket.ctl) < CTL_VERSION || c.ticket.kind !== 'run') return { ok: false, error: `ticket ${id} belongs to a runner from an older version and cannot be moved`, code: 'no-ctl' };
     const cur = orderOf(readJson(join(ctx.dir, `ticket-${id}.order`))) ?? { sortAt: 0, front: false };
     let sortAt = cur.sortAt; let front = cur.front;
     if (opts.sortAt !== undefined) {

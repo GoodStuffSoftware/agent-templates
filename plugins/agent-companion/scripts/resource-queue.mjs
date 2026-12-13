@@ -27,14 +27,14 @@ import {
 } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
-import { constants as osConstants } from 'node:os';
+import { constants as osConstants, cpus } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   acquireResources, inspectLease, resourceStatus, formatResourceStatus, grantsSummary, formatGrantsSummary, sweepLedger, lowerOwnPriority, releaseAll, REENTRY_ENV, BOX_ENV, reapSettings, makeTickSchedule, reapPlan, defaultReapTable,
   reserveResource, unreserveResource, holdMine, resumeMine, releaseLease, setTicketPause, clearTicketPause, setTicketOrder, setTicketCancel, setOperatorStop, clearOperatorStop,
 } from './ci-budget.mjs';
 import {
-  BOX, NAME_RE, loadRules, classOf, ruleOf, limitsFor, parseRam, sampleTree, claudeHome, processTable, listeningPorts, msysLinks,
+  BOX, NAME_RE, loadRules, classOf, ruleOf, limitsFor, parseRam, slowCapOf, sampleTree, claudeHome, processTable, listeningPorts, msysLinks,
 } from './lib/resource-rules.mjs';
 import { startHelper, sharedSnapshot, makeJobMeter, nativeFallbackReason, endProcessesOnce } from './lib/win-proc.mjs';
 import { createRunControl, cancelMessage, CONTROL_SIDE_EXTS } from './lib/run-control.mjs';
@@ -302,23 +302,27 @@ function cancelRunExit(at, err) {
 
 /**
  * The job's CPU rate has two askers: the ledger's rate step (a job far over its size gets weight 1, or a cap) and the operator's
- * "slow down" (weight 1). One gate keeps them apart. While slow is on, the rate step's wishes are only remembered, so it can
- * never raise the weight by accident; slow off gives the job back what the rate step wants now (nothing, if it wants nothing).
- * `getJob()` is the wrapper's job meter (makeJobMeter) or null. A cap the rate step set is never replaced by weight 1, which
- * would loosen it. Both functions resolve a value ({ok, reason}) and never throw.
+ * "slow down", a hard cap of `slowCap` (the helper's unit: percent x 100 of the whole machine). A weight only shares out time
+ * when the machine is full, so it can't be the slow-down. One gate keeps the two apart. While slow is on, the tighter of slow's
+ * cap and a cap the rate step wants holds; a weight from the rate step only waits. Slow off gives the job back what the rate step
+ * wants now, or the neutral state. `getJob()` is the wrapper's job meter (makeJobMeter) or null. All functions resolve a value
+ * ({ok, reason}) and never throw. `release()` is for the wrapper's end while the job's processes live on: both values go back to
+ * normal. A wrapper that dies can't do it: the limit then stays on the job until its last process ends (with one core the job
+ * still finishes, which is why this is a limit and not a pause).
  */
-export function makeRateGate(getJob) {
+export function makeRateGate(getJob, { slowCap = 100 } = {}) {
   const st = { slow: false, wanted: null };
   const keyOf = (w) => (w ? (w.cap != null ? `cap:${w.cap}` : `weight:${w.weight}`) : 'none');
   const noJob = { ok: false, changed: false, reason: 'no job meter' };
   const set = async (want) => { const j = getJob(); if (!j?.on) return noJob; try { return (await j.setRate(want)) ?? noJob; } catch { return { ok: false, changed: false, reason: 'the rate request failed' }; } };
+  const held = () => ({ cap: st.wanted?.cap != null ? Math.min(slowCap, st.wanted.cap) : slowCap }); // what holds while slow is on
   return {
     get slow() { return st.slow; },
     get wanted() { return st.wanted; },
     /** The ledger's `jobRate` seam. */
     async jobRate(want) {
       st.wanted = want ?? null;
-      if (st.slow) return { ok: true, changed: false, reason: null }; // remembered; applied when slow goes off
+      if (st.slow) return set(held()); // a weight waits; a cap tighter than slow's takes over
       return set(want);
     },
     /** Slow down (true) or back to normal speed (false). A refused change leaves the gate as it was; the control tries again. */
@@ -326,8 +330,7 @@ export function makeRateGate(getJob) {
       if (!getJob()?.on) return noJob;
       if (on) {
         st.slow = true;
-        if (st.wanted?.cap != null) return { ok: true, changed: false, reason: null }; // a cap already holds it back harder than weight 1
-        const r = await set({ weight: 1 });
+        const r = await set(held());
         if (!r.ok) { st.slow = false; if (st.wanted != null) await set(st.wanted); }
         return r;
       }
@@ -338,6 +341,11 @@ export function makeRateGate(getJob) {
         if (keyOf(st.wanted) === keyOf(w)) { st.slow = false; return r; }
       }
       return { ok: false, changed: false, reason: 'the wanted rate kept changing' };
+    },
+    /** The wrapper ends: slow off and the rate step's wish forgotten, so the job's neutral state comes back. */
+    async release() {
+      st.slow = false; st.wanted = null;
+      return set(null);
     },
   };
 }
@@ -385,8 +393,9 @@ export async function runUnderQueue({
   // before the leased command runs. `sampler.shared` is filled in below; until then (and whenever the helper is
   // dead or its snapshot is stale) the reaper's table seam falls back to a one-shot native snap, then PowerShell.
   const sampler = { shared: null, helper: null, job: null };
-  const rateGate = makeRateGate(() => sampler.job);
   const rulesNow = io.rules ?? (() => { try { return loadRules(env); } catch { return {}; } })();
+  const slow = slowCapOf(rulesNow, io.cores ?? cpus().length);
+  const rateGate = makeRateGate(() => sampler.job, { slowCap: slow.cap });
   const onWindows = (io.platform ?? process.platform) === 'win32';
   const nativeOn = onWindows && rulesNow?.cpu?.nativeSampler !== false;
   // Job Object tree (leg B): cpu.jobTree false, or no native helper, keeps the parent walk (plus remembered
@@ -576,7 +585,7 @@ export async function runUnderQueue({
         dir: lease.dir, id: lease.id, startedAt,
         helper: jobOn ? sampler.helper : null, job: jobOn ? { name: `Local\\ac-lease-${lease.id}` } : null,
         snapshot: io.controlSnapshot ?? controlSnapshot, endProcesses: io.endProcesses ?? endProcessesOnce,
-        setSlow: jobOn ? rateGate.setSlow : null, never: reapSettings(ledger).never, platform: io.platform ?? process.platform,
+        setSlow: jobOn ? rateGate.setSlow : null, slowCores: slow.cores, never: reapSettings(ledger).never, platform: io.platform ?? process.platform,
         ...(io.now ? { now: io.now } : {}), ...(io.controlTimers ?? {}), log: io.controlLog ?? (() => {}),
       });
       control.start();
@@ -701,6 +710,7 @@ export async function runUnderQueue({
     let jobPids = null;
     if (tmpDir && sampler.job) { try { await sampler.job.refresh(); jobPids = sampler.job.read()?.pids ?? null; } catch { jobPids = null; } }
     sampler.shared = null; // release's reap reads a fresh snapshot, not the last tick's
+    if (sampler.job?.on) { try { await rateGate.release(); } catch { /* best effort */ } } // the job's processes may live on: neither limit stays
     sampler.job = null; // the job handle lives in the helper: closing it ends it, and the job (no kill limit) just stops being watched
     sampler.helper?.close();
     clearTimeout(abort.timer);

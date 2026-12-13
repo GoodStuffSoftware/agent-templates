@@ -35,6 +35,7 @@ export const WHY = Object.freeze({
   notWindows: 'not-windows',
   noReading: 'no-reading', // the job's processes or the process table could not be read for a cancel
   noSlow: 'no-slow', // no way to set the speed (setSlow missing)
+  slowRefused: 'slow-refused', // the helper refused the processor limit; no new try until the request is withdrawn
 });
 
 export const WHY_SENTENCES = Object.freeze({
@@ -42,6 +43,7 @@ export const WHY_SENTENCES = Object.freeze({
   [WHY.notWindows]: 'Stopping or slowing down a running job works only on Windows.',
   [WHY.noReading]: 'Its processes could not be read. Nothing was ended.',
   [WHY.noSlow]: "The queue can't change the speed of this job.",
+  [WHY.slowRefused]: 'Windows refused the processor limit for this job, so it keeps running at full speed.',
 });
 export const whySentence = (code) => WHY_SENTENCES[code] ?? null;
 
@@ -145,7 +147,7 @@ const DONE = new Set(['ended', 'gone', 'other_start', 'not_in_job']); // the pro
  * `await settled()` before the job is dropped and the lease released; stop() at the very end.
  */
 export function createRunControl({
-  dir, id, startedAt = 0, helper = null, job = null, snapshot, endProcesses, setSlow = null, never = [],
+  dir, id, startedAt = 0, helper = null, job = null, snapshot, endProcesses, setSlow = null, slowCores = null, never = [],
   wrapperPid = process.pid, platform = process.platform, now = Date.now,
   setTimer = (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; }, clearTimer = (t) => clearTimeout(t),
   log = () => {},
@@ -156,6 +158,7 @@ export function createRunControl({
   let answered = null; // same, compared as text
   let slowOn = false; // what `.ctl` says and what setSlow last accepted
   let slowBusy = false;
+  let slowRefused = false; // the helper said no to the last slow request: can.slow stays false until the request is withdrawn
   let ended = 0;
   let left = [];
   let spared = [];
@@ -172,14 +175,14 @@ export function createRunControl({
   let lastCtl = '';
 
   const whyCancel = () => (platform !== 'win32' ? WHY.notWindows : (!helper || !job?.name) ? WHY.noJob : null);
-  const whySlow = () => (platform !== 'win32' ? WHY.notWindows : (!helper || !job?.name) ? WHY.noJob : typeof setSlow !== 'function' ? WHY.noSlow : null);
+  const whySlow = () => (platform !== 'win32' ? WHY.notWindows : (!helper || !job?.name) ? WHY.noJob : typeof setSlow !== 'function' ? WHY.noSlow : slowRefused ? WHY.slowRefused : null);
 
   function writeCtl() {
     const wc = whyCancel(); const ws = whySlow();
     const body = {
       v: CTL_VERSION, at: now(), pid: wrapperPid, state, req,
       can: { cancel: wc == null, slow: ws == null }, why: { cancel: wc, slow: ws },
-      slow: slowOn, ended, left, spared,
+      slow: slowOn, slowCores: Number.isFinite(slowCores) && slowCores > 0 ? slowCores : null, ended, left, spared,
     };
     const { at, ...rest } = body;
     const text = JSON.stringify(rest);
@@ -211,7 +214,7 @@ export function createRunControl({
     try { const r = await setSlow(want); ok = r === true || (r && typeof r === 'object' && r.ok !== false && r !== false); } catch (e) { log(`run-control: setSlow failed: ${e?.message ?? e}`); }
     slowBusy = false;
     if (stopped) return;
-    if (ok) { slowOn = want; }
+    if (ok) { slowOn = want; } else if (want) slowRefused = true;
     writeCtl();
   }
 
@@ -219,6 +222,8 @@ export function createRunControl({
   function checkSlow() {
     if (cancelled || typeof setSlow !== 'function') return Promise.resolve();
     const want = existsSync(files.slow);
+    if (!want) slowRefused = false; // the request is withdrawn: the next one is tried afresh
+    else if (slowRefused) return Promise.resolve();
     if (want === slowOn) return Promise.resolve();
     return applySlow(want); // a refused change is tried again at the next check
   }

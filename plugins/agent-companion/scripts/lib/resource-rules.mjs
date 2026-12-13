@@ -114,6 +114,21 @@ export function ramReserveMb(rules, totalMb) {
   return Math.max(min, Math.round(totalMb * frac));
 }
 
+/**
+ * "Slow down" on a running job: a hard limit of cpu.slowCores processor cores (default 1), allowed 0.01 up to the machine's
+ * cores; anything else (not a number, below 0.01) gives the default, a larger number the whole machine.
+ * Returns { cores, cap }: the cleaned number of cores (two decimals) and the helper's cap, percent x 100 of the whole machine
+ * (1 to 10000): max(1, round(cores / all cores x 10000)).
+ */
+export const SLOW_CORES_DEFAULT = 1;
+export function slowCapOf(rules, machineCores) {
+  const all = Number.isFinite(machineCores) && machineCores >= 1 ? machineCores : 1;
+  const raw = Number(rules?.cpu?.slowCores);
+  const want = Number.isFinite(raw) && raw >= 0.01 ? raw : SLOW_CORES_DEFAULT;
+  const cores = Math.min(Math.max(Math.round(want * 100) / 100, 0.01), all);
+  return { cores, cap: Math.min(10000, Math.max(1, Math.round((cores / all) * 10000))) };
+}
+
 // ---------------------------------------------------------------- limits and verdicts
 
 /**

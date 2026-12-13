@@ -231,6 +231,19 @@ export const STALE_SENTENCE = "The queue has lost track of this job's process, s
 export const NOT_READ_SENTENCE = whySentence('no-reading') ?? 'Its processes could not be read. Nothing was ended.';
 const WHY_FALLBACK = "The queue can't stop or slow down this job.";
 
+// "one processor core", "2 processor cores", "0.5 of a processor core": the words for the cores a slowed job may use (null: unknown).
+export function coresWords(n) {
+  const v = Math.round(Number(n) * 100) / 100;
+  if (!Number.isFinite(v) || v <= 0) return null;
+  if (v === 1) return 'one processor core';
+  return v < 1 ? `${v} of a processor core` : `${v} processor cores`;
+}
+// The line under the Slow down button (and, once it is on, under Normal speed). Empty when the wrapper did not say how many cores.
+export function slowHint(cores, on = false) {
+  const w = coresWords(cores);
+  return w ? `It ${on ? 'is running' : 'keeps running'} on at most ${w} and keeps its place in the queue.` : '';
+}
+
 // The sentence for a why code from the wrapper. An unknown code still gives a plain sentence, never the code itself.
 export function whyWords(code) {
   if (typeof code !== 'string' || !code) return WHY_FALLBACK;
@@ -270,6 +283,8 @@ export function runControlOf(holder) {
     can: { cancel: !cancelling && noCancel === '', slow: !cancelling && !slowed && noSlow === '', normal: slowed && !cancelling },
     why: { cancel: cancelling ? '' : noCancel, slow: cancelling || slowed ? '' : noSlow },
     label: cancelling ? 'Cancelling' : slowed ? 'Slowed down' : '',
+    slowCores: c === null ? null : (coresWords(c.slowCores) ? Math.round(Number(c.slowCores) * 100) / 100 : null),
+    hint: c === null || cancelling ? '' : slowHint(c.slowCores, slowed),
     notes,
   };
 }
