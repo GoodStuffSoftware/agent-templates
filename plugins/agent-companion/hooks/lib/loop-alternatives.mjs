@@ -40,14 +40,29 @@ const ALTERNATIVE = {
   generic: () => 'Run what you wait on with run_in_background and a timeout and act on its notice. For something you did not start, end the turn and let its owner wake you, or ask the owner with SendMessage to report when it is done.',
 };
 
-/** The deny text for a wait loop of this kind. tool: 'Monitor' for the Monitor tool, otherwise a shell call. */
-export function loopDenyReason(kind, pluginRoot, { tool = 'Bash' } = {}) {
+// What a worker is told instead (0.36.19). A worker has one wait form that works: the foreground call, bounded at the tool's own
+// 600 s limit. The older text sent it to run_in_background and then to read the output once, while the same text said a worker never
+// reads a task output file; the one-wait rule for workers (hooks/lib/poll-guard.mjs, hooks/lib/rules.mjs) already allows "one blocking call".
+export const WORKER_CALL_LIMIT_S = 600;
+const WORKER_LONGER = ` If the job can take longer than ${WORKER_CALL_LIMIT_S} s, split it into steps that each finish inside one call, or return to your lead naming what is still running and how to check it. Never read a task output file.`;
+const WORKER_ALTERNATIVE = {
+  output: () => `Run the command that writes it in the foreground with a bound (\`timeout <s> <cmd>\`, at most ${WORKER_CALL_LIMIT_S} s per call) and read what it prints.` + WORKER_LONGER,
+  ci: (r) => `Run node "${r}/scripts/pr-wait.mjs" <pr|branch|sha> --timeout 9m in the foreground (one call, under ${WORKER_CALL_LIMIT_S} s); exit 2 means the 9 minutes ran out, not that CI failed.` + WORKER_LONGER,
+  process: () => `Run ONE foreground \`Wait-Process -Id <pid> -Timeout <s>\` (PowerShell) or \`timeout <s> tail --pid=<pid> -f /dev/null\` (Linux), with <s> at most ${WORKER_CALL_LIMIT_S} and no loop around it.` + WORKER_LONGER,
+  file: () => `Run ONE foreground command that blocks on the file event, with no loop around it: PowerShell \`[IO.FileSystemWatcher]::new(<dir>, <name>).WaitForChanged([IO.WatcherChangeTypes]::All, <timeoutMs>)\` with <timeoutMs> at most ${WORKER_CALL_LIMIT_S * 1000}. If another session owns the file, ask it with SendMessage to report when it is done.` + WORKER_LONGER,
+  agent: ALTERNATIVE.agent,
+  generic: () => `Run what you wait on in the foreground with a timeout of at most ${WORKER_CALL_LIMIT_S} s per call. For something you did not start, ask its owner with SendMessage to report when it is done, or return to your lead naming what you wait on.` + WORKER_LONGER,
+};
+
+/** The deny text for a wait loop of this kind. tool: 'Monitor' for the Monitor tool, otherwise a shell call. worker: the caller is a subagent. */
+export function loopDenyReason(kind, pluginRoot, { tool = 'Bash', worker = false } = {}) {
   const k = LOOP_KINDS.includes(kind) ? kind : 'generic';
   const what = WAITING_ON[k];
   const head = tool === 'Monitor'
     ? `[agent-companion] Refused: Monitor with a loop that re-checks ${what} is a watcher; it starts a process every pass and loads the whole PC.`
     : `[agent-companion] Refused: a shell loop that re-checks ${what} starts a process every pass, outside the resource queue, and loads the whole PC.`;
-  return `${head} Wait once, with a timeout, never in a loop. ${ALTERNATIVE[k](root(pluginRoot))}`;
+  const table = worker ? WORKER_ALTERNATIVE : ALTERNATIVE;
+  return `${head} Wait once, with a timeout, never in a loop. ${table[k](root(pluginRoot))}`;
 }
 
 /**

@@ -71,10 +71,17 @@ export const WORKER_SCAN_CAP = 12000;
 export const NON_CONTRACT_TYPES = new Set(['Explore', 'Plan', 'web-fetch', 'claude-code-guide', 'statusline-setup']);
 // A hook-verification spawn says so in its brief (first 400 chars of its first message): synthetic, not work.
 export const PROBE_RE = /^[\s\S]{0,400}?hook verification spawn, not real work/i;
-const STATUS_RE = /STATUS:\s*(done|partial|blocked)/i;
+// A final status is done, partial, blocked, or fail/failed (a worker that reports its own failure has reported; it is not a missing status).
+const STATUS_RE = /STATUS:\s*(done|partial|blocked|fail(?:ed)?)/i;
+// A worker that relays a declined or failed API review answers in the relay's designed format ("API review failed (...)", "API review unavailable (...)"), which has no STATUS line.
+// Like a probe it is not a worker on the reporting contract: it leaves the status count (numerator and denominator).
+export const API_RELAY_RE = /^\s*API review (failed|unavailable)/i;
+// A worker whose last action is a background job (Bash run_in_background, Monitor) is waiting for that job's notice, not finished, while its last record is younger than this.
+// Past it the worker is counted as ended: nobody woke it.
+export const WAIT_GRACE_MS = 60 * 60e3;
 // The planned end of a worker at its hand-off line (handoff-limit.mjs): a line "DONE: partial, handoff at <path>".
 const PLANNED_HANDOFF_RE = /^[\s>*_`#-]*DONE:\s*partial,\s*handoff at\s+\S/im;
-const STATUS_LINE_RE = /^[\s>*_`#-]*STATUS:\s*(done|partial|blocked)/im;
+const STATUS_LINE_RE = /^[\s>*_`#-]*STATUS:\s*(done|partial|blocked|fail(?:ed)?)/im;
 // Claude Code's own PreToolUse blocks arrive in the SAME transcript shape as a hook's ("PreToolUse:Edit hook error: <text>", the record's
 // permissionDecision says source hook, and no attachment names the command), so the record cannot tell ours from the harness's; the harness
 // messages are known by their wording and are never counted as a hook error or a new signature (the worktree-isolation block is the one seen).
@@ -296,9 +303,21 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     const idx = r.call ? hdByCall : r.agent_id ? hdByAgent : null; if (!idx) continue;
     const k = String(r.call || r.agent_id); const e = idx.get(k) || { timeout: 0, error: 0 }; e[kind]++; idx.set(k, e);
   }
+  // context-over-150k counts workers past the plugin's own stop. A worker the context guard told to stop at its soft stop of 150K or more (sonnet-high: 160K nudge, then return) and never hard-denied
+  // (the 180K deny means it ran past the stop) ended where the plugin ended it; counting those makes the share follow how many long builders ran, not whether the context got bigger.
+  // Everything else over 150K still counts: a bigger first request, a worker with no stop row, a worker that ran past the stop. The base window is judged the same way.
+  // Simplest of the options considered (same type and lead history needs history that a new lead lacks): one test per worker, no history.
+  const stopRows = new Map();
+  for (const r of rd('handoff-limit')) {
+    if (!r || !r.agent_id || !(ts(r) <= nowMs)) continue;
+    const e = stopRows.get(String(r.agent_id)) || { stop: false, hard: false };
+    if (r.limit === 'soft' && r.limit_tokens >= 150000) e.stop = true;
+    if (r.limit === 'hard' && r.action === 'deny') e.hard = true;
+    stopRows.set(String(r.agent_id), e);
+  }
   for (const fp of pick) {
     let L; try { L = readFileSync(fp, 'utf8').split('\n'); } catch { continue; }
-    let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let probe = false; let seenUser = false; let lastT = 0;
+    let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let probe = false; let seenUser = false; let lastT = 0; let tailBg = false;
     const bashIds = new Set(); const resIds = new Set(); let bash = 0; let refusal = 0; let bashFail = 0; const sigs = []; const hookRuns = new Set(); let hookTo = 0; const acts = []; const hdSeen = new Set();
     for (let li = 0; li < L.length; li++) {
       const l = L[li];
@@ -340,6 +359,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
           if (HARNESS_REFUSAL_RE.test(t)) refusal++; else if (!/^PreToolUse:/.test(t)) bashFail++;
         }
         // The report is the last assistant text or the SubagentHandback call's message (the harness delivers it as the result); a STATUS given earlier still counts when the worker was woken and answered without one.
+        if (o.type === 'assistant' && b.type === 'tool_use') tailBg = (b.name === 'Bash' && !!(b.input && b.input.run_in_background)) || b.name === 'Monitor';
         if (o.type === 'assistant' && (b.type === 'text' || (b.type === 'tool_use' && b.name === 'SubagentHandback'))) {
           const tx = b.type === 'text' ? b.text : b.input && b.input.message;
           if (typeof tx === 'string') { txt = tx; const m = STATUS_LINE_RE.exec(tx); if (m) stLine = m[1].toLowerCase(); }
@@ -355,11 +375,16 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     const w = first >= W0 ? 'since' : first < BT ? 'base' : null;
     if (!w || inHold(first)) continue;
     const st = STATUS_RE.exec(txt);
-    const status0 = st ? st[1].toLowerCase() : stLine || (PLANNED_HANDOFF_RE.test(txt) ? 'partial' : null);
+    const norm = (v) => (v === 'failed' ? 'fail' : v);
+    const status0 = st ? norm(st[1].toLowerCase()) : stLine ? norm(stLine) : (PLANNED_HANDOFF_RE.test(txt) ? 'partial' : null);
     let fin = false; let atype = ''; let tu = null; try { const mt = JSON.parse(readFileSync(fp.replace(/\.jsonl$/, '.meta.json'), 'utf8')); fin = mt.finished === true; atype = String(mt.agentType || ''); tu = mt.toolUseId || null; } catch { /* none */ }
-    const ex = probe ? 'probe' : NON_CONTRACT_TYPES.has(atype) ? atype : null;
+    const ex = probe ? 'probe' : NON_CONTRACT_TYPES.has(atype) ? atype : API_RELAY_RE.test(txt) ? 'api-relay' : null;
     const planned = PLANNED_HANDOFF_RE.test(txt);
-    WRall.push({ w, acts, first, last: lastT || first, tu, planned, sigs, u, peak, hook, hookTo, terr, api, apiOther, usageAt, endUsage, bash, refusal, bashFail, ex, status: status0 || (fin ? 'none' : 'running') });
+    // Waiting for its own background job when the check runs: not an ended worker (see WAIT_GRACE_MS); a worker with a status is unaffected.
+    const waiting = !status0 && tailBg && nowMs - lastT < WAIT_GRACE_MS;
+    const sr = stopRows.get((/^agent-(.+)\.jsonl$/.exec(fp.replace(/^.*[\\/]/, '')) || [])[1]);
+    const stopRow = !!(sr && sr.stop && !sr.hard);
+    WRall.push({ w, acts, first, last: lastT || first, tu, planned, sigs, u, peak, hook, hookTo, terr, api, apiOther, usageAt, endUsage, bash, refusal, bashFail, ex, stopped: !!stopRow, status: status0 || (fin && !waiting ? 'none' : 'running') });
   }
   // Hook outages in the check window (0.31.84): workers that ran while the hooks were down are left out of the worker metrics below; usage keeps them.
   let WR = WRall; let outages = null;
@@ -507,7 +532,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
         unitsPerWorker: { mean: +(sum(a, (x) => x.u) / Math.max(1, a.length)).toFixed(2), p50: quant(a.map((x) => x.u), 0.5), p90: quant(a.map((x) => x.u), 0.9) },
         ...(outages || noSpawnRow ? { usageUnitsMean: +(sum(WU[w], (x) => x.u) / Math.max(1, WU[w].length)).toFixed(2), usageN: WU[w].length } : {}),
         peakCtxP90: quant(a.map((x) => x.peak), 0.9),
-        over110kPct: per(a.filter((x) => x.peak > 110000).length, a.length), over150kPct: per(a.filter((x) => x.peak > 150000).length, a.length),
+        over110kPct: per(a.filter((x) => x.peak > 110000).length, a.length), over150kPct: per(a.filter((x) => x.peak > 150000 && !x.stopped).length, a.length), over150kStopped: a.filter((x) => x.peak > 150000 && x.stopped).length,
         noStatusFinished: finNs.length, usageLimitEnded: usageEnded,
         noStatusPct: per(finNs.filter((x) => x.status === 'none').length, finNs.length),
         // 0.31.76: a planned hand-off ending ("DONE: partial, handoff at <path>", the auto hand-off included) is the designed outcome of a long worker, not a partial.
@@ -957,7 +982,7 @@ function chainChecks({ rs, P, at, analyzeFn, res }) {
   res.ran = true; res.checks = due.find((d) => d.r === lead).idx.map((i) => i + 1); res.flagged = flags.map((x) => x.name); res.verdict = verdict;
   // The flag names the release and the check that produced its flags: the lead of this check (the newest release due), its install time, its label.
   // `chain` (the baseline anchor) keeps the cooldown of an answered flag shared across the chain, as T did before.
-  if (flags.length) S.openFlag({ version: lead.version, T: iso(lead.T), chain: iso(rs.baseAnchor), check: row.label, flags, at });
+  if (flags.length) S.openFlag({ version: lead.version, T: iso(lead.T), chain: iso(rs.baseAnchor), check: row.label, window: row.window, flags, at });
   if (fin.event === 'finished') {
     S.appendRow({ at: iso(at), event: 'finished', T: iso(fin.N.T), chain: iso(rs.baseAnchor), version: fin.N.version, releases: rs.releases.map((r) => r.version), activity: fin.act });
   } else if (fin.event === 'insufficient-data') {
@@ -1195,7 +1220,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
     const a = flag.ack;
     const who = flag.ackedAt ? `answered ${flag.ackedAt}${a ? ` in session ${String(a.session || '').slice(0, 8)} (signal ${a.signal}, shown ${a.shownAt || '?'})` : ''}`
       : `unanswered${(() => { const d = Number(opt('release_watch_hold_minutes', 30)); const n = Date.parse(flag.notifiedAt); return d > 0 && n > 0 && S.holdableFlags(flag.flags).length ? `, hold at ${iso(n + d * 60e3)}` : ''; })()}`;
-    lines.push(`flag open since ${flag.openedAt}, ${flag.notifiedAt ? `notified ${flag.notifiedAt}` : 'not yet shown'}, ${who}: ${flag.flags.map((x) => `${x.name}=${x.value}${x.detail ? ' (' + x.detail + ')' : ''}${x.confirmed === false ? ' [unconfirmed: will not hold]' : ''}`).join('; ')}`);
+    lines.push(`flag open since ${flag.openedAt}, ${flag.notifiedAt ? `notified ${flag.notifiedAt}` : 'not yet shown'}, ${who}: ${flag.flags.map((x) => `${x.name}=${x.value}${x.detail ? ' (' + x.detail + ')' : ''}${x.window ? ` [${x.version ?? flag.version ?? '?'} ${x.check || 'check'}, window ${x.window.from.slice(0, 16)}Z to ${x.window.to.slice(0, 16)}Z]` : ''}${x.confirmed === false ? ' [unconfirmed: will not hold]' : ''}`).join('; ')}`);
   } else lines.push('no open flag');
   if (flag && flag.dismissal) {
     const d = flag.dismissal;
@@ -1217,7 +1242,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
 
 // ---------- status: per-version data, short text, detail file (0.36.1) ----------
 const stateWord = (r) => (r.status === 'finished' ? 'closed' : r.status === 'insufficient-data' ? 'insufficient-data' : r.status === 'waiting-chain' ? 'waiting-chain' : 'watching');
-const flagDetail = (x) => `${x.name}=${x.value}${x.detail ? ' (' + x.detail + ')' : ''}${x.confirmed === false ? ' [unconfirmed]' : ''}`;
+const flagDetail = (x) => `${x.name}=${x.value}${x.detail ? ' (' + x.detail + ')' : ''}${x.window ? ` [${x.check || 'check'}, window ${x.window.from.slice(0, 16)}Z to ${x.window.to.slice(0, 16)}Z]` : ''}${x.confirmed === false ? ' [unconfirmed]' : ''}`;
 
 // The contract a local service reads: { generatedAt, detailPath, versions: [{ version, installedAt, state, check: { n, of, nextAt }, hold, flags: [{ id, kind, detail, since, acknowledged }] }] }.
 export function statusData(at = S.now(), { version = null, detailPath = null } = {}) {
@@ -1227,14 +1252,15 @@ export function statusData(at = S.now(), { version = null, detailPath = null } =
   const rels = rs ? rs.releases : [];
   let versions = rels.map((r, i) => {
     const nextI = r.due.findIndex((d, k) => !r.done.includes(k));
-    const mine = open && (flag.version ? flag.version === r.version : i === rels.length - 1);
+    const own = open ? flag.flags.filter((x) => ((x.version ?? flag.version) ? (x.version ?? flag.version) === r.version : i === rels.length - 1)) : [];
+    const mine = own.length > 0;
     return {
       version: r.version ?? null,
       installedAt: iso(r.T),
       state: stateWord(r),
       check: { n: nextI < 0 ? null : nextI + 1, of: r.due.length, nextAt: nextI < 0 ? null : iso(r.due[nextI]) },
       hold: mine && holding,
-      flags: mine ? flag.flags.map((x) => ({ id: `${r.version ?? '?'}:${x.name}`, kind: x.name, detail: flagDetail(x), since: flag.openedAt, acknowledged: !!flag.ackedAt })) : [],
+      flags: mine ? own.map((x) => ({ id: `${r.version ?? '?'}:${x.name}`, kind: x.name, detail: flagDetail(x), since: flag.openedAt, acknowledged: !!flag.ackedAt })) : [],
     };
   });
   if (version) versions = versions.filter((v) => v.version === version);

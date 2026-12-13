@@ -117,14 +117,18 @@ export function failedRecently(hash, file, now) {
 // silently kept those reviews off the API.
 const FALLBACK_WINDOW_MS = 60 * 60000;
 export function stripMarkerLines(brief) { return String(brief || '').replace(/^[ \t>*_`-]*API[ \t]*:[ \t]*\**[ \t]*(?:no|opus|plan)\b[^\r\n]*(?:\r?\n|$)/gim, ''); }
-export function recentApiFailure(brief, range, file, now) {
+export function recentApiFailure(brief, range, file, now, reason = null) {
   try {
     const hash = briefHash(stripMarkerLines(brief));
     return tailRecords(file, { bytes: 1024 * 1024, filter: (l) => l.includes('api-review') })
       .some((r) => r && r.source === 'api-review' && r.ok === false && now - Date.parse(r.at) <= FALLBACK_WINDOW_MS
+        && (!reason || r.reason === reason)
         && (r.brief_hash === hash || (range && r.diff_ref === range)));
   } catch { return false; }
 }
+// 0.36.19: the API runner declined this review before any API call (diff over the size limit, reason too_large): nothing was spent
+// and no review happened, so the subagent review that follows is the same review, not a second one (hooks/lib/sg-review-rounds.mjs).
+export function recentFreeDecline(brief, range, file, now) { return recentApiFailure(brief, range, file, now, 'too_large'); }
 // Brief and review files older than 7 days (the full brief text is kept on disk for the runner and the relay).
 export function pruneBriefs(dir, now) {
   try {

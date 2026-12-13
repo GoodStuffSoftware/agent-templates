@@ -35,7 +35,7 @@ test('job source: members are the job pids, cpu comes from two snapshots, the de
   assert.equal(by[13].cpu, 0.4, 'started inside the window: all its cpu is in the window');
   assert.equal(by[11].ramMb, 160);
   assert.equal(by[11].ppid, 10);
-  assert.deepEqual(l.totals, { count: 4, cpu: 1.5, ramMb: 475 });
+  assert.deepEqual(l.totals, { count: 4, cpu: 1.5, ramMb: 475, wsMb: 475 });
   assert.equal(l.overage, 6.95, 'measured minus charged');
   assert.equal(r.sampleMs, 1000);
 });
@@ -145,7 +145,7 @@ test('jobs --json on a seeded ledger returns the report shape, with the job memb
     assert.deepEqual(names, [`Local\\ac-lease-${held.id}`]);
     assert.equal(closed, 1, 'the helper is closed');
     for (const k of ['pid', 'ppid', 'name', 'cpu', 'cpuMs', 'ramMb', 'startedAt']) assert.ok(k in l.members[0], k);
-    assert.deepEqual(Object.keys(l.totals), ['count', 'cpu', 'ramMb']);
+    assert.deepEqual(Object.keys(l.totals), ['count', 'cpu', 'ramMb', 'wsMb']);
     // one lease id, text form, job gone: tree fallback with the reason, and no error
     const gone = { ...helper, jobPids: async () => ({ ok: false, reason: 'OpenJobObject failed, Win32 error 2' }) };
     const t = await run(['jobs', held.id, '--no-sample'], { env, jobs: { platform: 'win32', startHelper: () => gone } });

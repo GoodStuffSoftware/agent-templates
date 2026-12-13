@@ -10,6 +10,10 @@
 //     says "Do one fix round", and lead briefs routinely mention findings and fixes;
 //   - the MAIN session's second and later review spawn for the same change is denied unless the brief carries
 //     `RE-REVIEW: <reason>` (at least 15 characters). Subagents get no RE-REVIEW escape: a further review is the lead's call.
+//   - 0.36.19: the second half of a split review is not a repeat: a brief that names a file scope (a `FILES:` / `SCOPE:` / `PATHS:` line or
+//     the pathspec after `--` of a git diff) that every earlier review of the change named differently passes, for the lead and for a subagent.
+//     So does the one retry of a review the API runner declined for free (diff over the size limit, nothing spent: review-verdicts.jsonl
+//     reason too_large, same brief or diff range, last hour). A whole-change review is still a repeat of any earlier review of it.
 //   - the change is named by `REVIEW-OF: <branch|PR>` when the brief has that line; else a diff range's right-hand side
 //     (A..B, A...B); else the branch named next to the review wording (not one named as a base); else the only branch the
 //     brief names; else a PR number. No confident key: the lead check does not apply (fail open).
@@ -23,6 +27,8 @@ import { existsSync, openSync, readSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { appendLog, deny, opt, recordDenial, runningCopyStamp, tailRecords, telemetryDir, isFixtureSession, callerIsSubagent } from './context.mjs';
 import { callerSidecarPath } from './self-review.mjs';
+import { recentFreeDecline, diffRangeOf } from './sg-review-route.mjs';
+import { createHash } from 'node:crypto';
 
 const MIN_REASON = 15;
 
@@ -96,6 +102,38 @@ export function changeKey(brief) {
     if (all.length === 1) return `branch:${all[0]}`;
     return null; // none, or several: no confident key
   } catch { return null; }
+}
+
+// The file scope a review brief names, as a short hash of its sorted paths, or null when it names none (a review of the whole change).
+// Only two explicit forms count: a `FILES:` / `SCOPE:` / `PATHS:` line, and the pathspec after `--` in a `git diff` command of the brief.
+// Prose never does. The row keeps the hash, not the paths. 0.36.19: the second half of a split review (the same change, other files)
+// is not a repeat of the first half.
+export function scopeKey(brief) {
+  try {
+    const text = String(brief || '');
+    const paths = new Set();
+    const add = (chunk) => {
+      for (const raw of String(chunk).split(/[\s,;]+/)) {
+        const t = raw.replace(/^[`'"(\[*_]+|[`'")\],.;:*_]+$/g, '').replace(/\\/g, '/').replace(/^\.\//, '');
+        if (!t || /^[0-9.]+$/.test(t) || t.includes('..') || /^[a-z][a-z0-9+.-]*:\/\//i.test(t)) continue;
+        if (/\//.test(t) || /^[\w@-][\w@.-]*\.[A-Za-z0-9]{2,6}$/.test(t)) paths.add(t);
+      }
+    };
+    for (const m of text.matchAll(/^[ \t>*_`-]*(?:FILES|SCOPE|PATHS)[ \t]*[:=][ \t*_`]*(.+)$/gim)) add(m[1]);
+    for (const m of text.matchAll(/\bgit\s+diff\b[^\n]*?\s--\s+([^\n]+)/gi)) add(m[1]);
+    if (!paths.size) return null;
+    return createHash('sha1').update([...paths].sort().join('\n')).digest('hex').slice(0, 12);
+  } catch { return null; }
+}
+
+// Is this review, though an earlier one of the same change exists, not a repeat? 'split-scope': it names a file scope that every
+// earlier review of the change named differently (an earlier whole-change review has no scope, so it never qualifies). 'decline-retry':
+// the API runner declined this review for free (nothing spent, no review done) and this is the one subagent retry of it.
+function notARepeat(prior, scope, declinedFree) {
+  if (!prior.length) return null;
+  if (scope && prior.every((r) => r.scope_key && r.scope_key !== scope)) return 'split-scope';
+  if (!prior.some((r) => r.action === 'decline-retry-allowed') && declinedFree()) return 'decline-retry';
+  return null;
 }
 
 // The RE-REVIEW: reason, or null when absent or too short.
@@ -187,23 +225,33 @@ export function reviewRoundGuard({ isReview, isCanary, p, input, brief, subagent
     const sub = !!subagentCaller || callerIsSubagent(p);
     const callerId = sub && p.agent_id ? String(p.agent_id) : null;
     const key = changeKey(brief);
-    const base = { at: new Date().toISOString(), session_id: session, side: sub ? 'subagent' : 'lead', caller_agent_id: callerId, change_key: key };
+    const scope = scopeKey(brief);
+    const base = { at: new Date().toISOString(), session_id: session, side: sub ? 'subagent' : 'lead', caller_agent_id: callerId, change_key: key, ...(scope ? { scope_key: scope } : {}) };
+    // Read lazily: only a would-be repeat looks at the verdicts file.
+    const declinedFree = () => { try { return recentFreeDecline(brief, diffRangeOf(brief), join(telemetryDir(), 'review-verdicts.jsonl'), Date.now()); } catch { return false; } };
+    let exempt = null; // 'split-scope' | 'decline-retry': an earlier review exists, this one is not a repeat of it
     let violation = null; // { reason, text }
     let reReview = null;
     if (sub) {
       // One per (caller, change key); a brief with no confident key falls back to one per life.
-      const mine = rows.filter((r) => r.side === 'subagent' && r.caller_agent_id === callerId && (key === null || r.change_key === key)).length;
+      const mine = rows.filter((r) => r.side === 'subagent' && r.caller_agent_id === callerId && (key === null || r.change_key === key));
       if (callerIsFixRound(p, callerRow)) violation = { reason: 'fix-round-review', text: subagentDenyText(true) };
-      else if (mine >= 1) violation = { reason: 'second-subagent-review', text: subagentDenyText(false) };
+      else if (mine.length >= 1) {
+        exempt = notARepeat(mine, scope, declinedFree);
+        if (!exempt) violation = { reason: 'second-subagent-review', text: subagentDenyText(false) };
+      }
     } else if (key) {
-      const seen = rows.filter((r) => r.side === 'lead' && r.change_key === key).length;
-      if (seen >= 1) {
-        reReview = reReviewReason(brief);
-        if (!reReview) violation = { reason: 'lead-second-review', text: leadDenyText(key) };
+      const seen = rows.filter((r) => r.side === 'lead' && r.change_key === key);
+      if (seen.length >= 1) {
+        exempt = notARepeat(seen, scope, declinedFree);
+        if (!exempt) {
+          reReview = reReviewReason(brief);
+          if (!reReview) violation = { reason: 'lead-second-review', text: leadDenyText(key) };
+        }
       }
     }
     if (!violation) {
-      pending = { rows: [{ ...base, action: reReview ? 're-review-allowed' : 'allowed', counted: true, re_review_reason: reReview }], denial: null };
+      pending = { rows: [{ ...base, action: exempt === 'split-scope' ? 'split-review-allowed' : exempt === 'decline-retry' ? 'decline-retry-allowed' : reReview ? 're-review-allowed' : 'allowed', counted: true, re_review_reason: reReview }], denial: null };
       return { note: null };
     }
     if (mode === 'warn') {
