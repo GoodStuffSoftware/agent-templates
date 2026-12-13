@@ -239,7 +239,7 @@ export function controlMode(env, defaultDir, dir) {
  * The runner of actions. seams: dir (the ledger folder), readStatus() -> a fresh status, now(), log(row) -> true when written.
  * run(body) -> { ok: true, action, id, message } or { ok: false, code, message }; never throws.
  */
-export function createActions({ dir, readStatus, now = Date.now, log = null, ops = null } = {}) {
+export function createActions({ dir, readStatus, now = Date.now, log = null, ops = null, ender = null } = {}) {
   const writeLog = log ?? ((row) => {
     const file = join(dir, CONTROL_LOG);
     appendRotatingJsonl(file, row);
@@ -258,8 +258,26 @@ export function createActions({ dir, readStatus, now = Date.now, log = null, ops
   }
   const goneWords = (started) => (started ? 'It has started already, so it can no longer be changed here.' : 'It is gone: it ended or was cancelled, so there is nothing to change.');
 
+  // End programs outside the queue (end.mjs): a fresh reading, the same one row in the log, then the processes. Nothing is
+  // ended when the row cannot be written.
+  async function doEnd(b) {
+    if (!ender) return { ok: false, code: 'not-possible', message: 'Ending programs is not available here.' };
+    const prep = await ender.prepare(b);
+    if (!prep.ok) return prep;
+    if (prep.targets.length) {
+      const written = writeLog({
+        at: now(), action: 'end', id: null, label: String(prep.targets[0].groupName || '').slice(0, 160), group: prep.group,
+        asked: prep.asked, targets: prep.targets.map((t) => ({ pid: t.pid, start: t.start, name: t.name })),
+        leftAlone: prep.leftAlone.length, gone: prep.gone.length,
+      });
+      if (!written) return { ok: false, code: 'log-failed', message: 'The action log could not be written, so nothing was changed.' };
+    }
+    return ender.execute(prep);
+  }
+
   async function doRun(body) {
     const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+    if (b.action === 'end') return doEnd(b);
     const action = ACTIONS[b.action] ? b.action : null;
     if (!action) return { ok: false, code: 'bad-request', message: 'That action is not known.' };
     if (ACTIONS[action].global) return doGlobal(action, b);

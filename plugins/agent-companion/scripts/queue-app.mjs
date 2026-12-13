@@ -169,7 +169,14 @@ export async function startWired({ env = process.env, startServer = null, startH
     const mod = await importLib('actions.mjs');
     const dir = budgetDir(env);
     controls = mod.controlMode(env, budgetDir({ ...env, CI_BUDGET_DIR: '' }), dir);
-    if (controls.enabled) actions = mod.createActions({ dir, readStatus: () => resourceStatus({ sample: false, strays: false, sweep: false, alerts: false }) });
+    if (controls.enabled) {
+      const readFresh = () => resourceStatus({ sample: false, strays: false, sweep: false, alerts: false });
+      // End (stage 3): a fresh outside reading, with the queue's own processes included so they show as protected.
+      const ender = (await importLib('end.mjs')).createEnder({
+        outsideView: async () => outside.sample({ leasePids: serverMod.leasePidsOf(await readFresh()) }),
+      });
+      actions = mod.createActions({ dir, readStatus: readFresh, ender });
+    }
   } catch (e) { controls = { enabled: false, why: `The controls are not available (${e.message}).` }; }
 
   const ms = (name) => { const n = Number(env[name]); return Number.isFinite(n) && n > 0 ? n : undefined; };

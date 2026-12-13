@@ -24,7 +24,7 @@ import { decorateView } from './actions.mjs';
 
 export const DEFAULT_IDLE_MS = 10_000;
 export const DEFAULT_START_MS = 60_000;
-export const MAX_BODY_BYTES = 4096; // a control request is a few lines of JSON
+export const MAX_BODY_BYTES = 32768; // a control request is a few lines of JSON; End names up to 400 processes (about 40 bytes each)
 
 // The only files the server will ever read for a page request: request path -> [file name, content type].
 const PAGE_FILES = new Map([
