@@ -646,3 +646,23 @@ test('startWired with QUEUE_APP_END_ONLY: End is on, limited to that file name, 
     assert.equal(q.controls.endOnly, 'zz-waiter.exe');
   } finally { await srv.close(); rmSync(ledger, { recursive: true, force: true }); }
 });
+
+test('the answer to an action carries a view read after the action, not one that was already in flight', async () => {
+  let acted = false; let calls = 0; let release;
+  const gate = new Promise((r) => { release = r; });
+  const t = await boot({
+    readStatus: async () => { calls += 1; const snap = acted; if (calls === 1) await gate; return { resources: [], snap }; },
+    buildView: (status) => ({ v: 1, ok: true, snap: status.snap }),
+    actions: { run: async () => { acted = true; return { ok: true, action: 'x', id: null, message: 'done' }; } },
+    controls: { enabled: true, why: '' },
+  });
+  try {
+    const slow = req(t.srv, { path: '/api/queue' }); // a read that started before the action
+    await new Promise((r) => setTimeout(r, 50));
+    setTimeout(release, 150);
+    const r = await postJson(t.srv, { action: 'x' });
+    assert.equal(r.json.ok, true);
+    assert.equal(r.json.view.snap, true, 'the view was read after the action ran');
+    await slow;
+  } finally { release(); await t.done(); }
+});

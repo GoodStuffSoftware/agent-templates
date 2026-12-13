@@ -229,7 +229,7 @@ export function startQueueServer({
     if (!body || typeof body !== 'object' || Array.isArray(body)) return send(res, 400, { ok: false, code: 'bad-request', message: 'The request was not understood.' });
     const result = await actions.run(body);
     // The fresh view goes back with the answer, so the page can settle at once instead of waiting for its next poll.
-    const view = await shared('queue', readQueue);
+    const view = await readQueue(); // not shared: a read already in flight began before the action
     return send(res, result.ok ? 200 : (result.code === 'bad-request' ? 400 : 409), { ...result, view });
   }
 
