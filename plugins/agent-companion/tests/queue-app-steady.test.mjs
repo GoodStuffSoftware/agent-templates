@@ -635,3 +635,34 @@ test('a shared runtime group has no End for the group, says why, and keeps End o
   assert.equal(other.querySelector('.g-end').hidden, false);
   assert.equal(other.querySelector('.g-shared').hidden, true);
 });
+
+test('after an End the ended processes leave at once; the ones the answer names stay with the reason; counts and sums go down', async () => {
+  const procs = [proc(1, { cores: 0.3, memMb: 100 }), proc(2, { cores: 0.3, memMb: 100 }), proc(3, { cores: 0.2, memMb: 50 }), proc(4, { cores: 0.1, memMb: 50 })];
+  const g = group('app:waiter', procs, { cores: 0.9, memMb: 300 });
+  const answer = { ok: true, ended: 2, gone: 0, leftAlone: [{ pid: 3, name: 'p3.exe', why: 'Its number now belongs to another program than the one shown.' }], failed: [{ pid: 4, name: 'p4.exe', error: 'Access is denied.' }],
+    freed: { cores: 0.6, memMb: 200 }, message: 'Ended 2 processes. 1 was left alone: p3.exe. Could not end: p4.exe.' };
+  const t = boot(reading(2000), { end: answer }, outsideView([g]));
+  await t.settle();
+  const li = t.doc.getElementById('groups').children[0];
+  t.state.outside = null; // the next reading is not answered: only the page's own update counts here
+  await t.click(endBtn(li, '.g-end'));
+  await t.click(li.querySelector('.g-end button[data-ask="yes"]'));
+  const rows = Array.from(li.querySelectorAll('.procs > li'));
+  assert.deepEqual(rows.map((r) => r.querySelector('.ppid').textContent), ['process 3', 'process 4']);
+  assert.equal(rows[0].querySelector('.pnote').hidden, false);
+  assert.match(rows[0].querySelector('.pnote').textContent, /belongs to another program/);
+  assert.match(rows[1].querySelector('.pnote').textContent, /Access is denied/);
+  assert.equal(li.querySelector('.project').textContent, '2 processes');
+  assert.equal(li.querySelector('.gcores').textContent, '0.3 cores');
+  assert.equal(li.querySelector('.time').textContent, '100 MB');
+});
+
+test('an End that took out every process of a group removes the group row at once', async () => {
+  const t = boot(reading(2000), { end: { ok: true, ended: 1, gone: 0, leftAlone: [], failed: [], freed: { cores: 0, memMb: 0 }, message: 'Ended 1 process.' } }, outsideView([group('app:a', [proc(1)]), group('app:b', [proc(2)])]));
+  await t.settle();
+  const li = t.doc.getElementById('groups').children[0];
+  await t.click(endBtn(li, '.g-end'));
+  t.state.outside = null; // no new reading answers: the page's own update must do it
+  await t.click(li.querySelector('.g-end button[data-ask="yes"]'));
+  assert.deepEqual(keysOf(t.doc.getElementById('groups')), ['app:b']);
+});

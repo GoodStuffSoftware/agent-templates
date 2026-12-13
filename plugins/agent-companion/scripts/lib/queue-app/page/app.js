@@ -60,7 +60,7 @@ if (typeof document !== 'undefined') (() => {
   const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
     controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, deferredSince: null, pressed: false, hover: false, lastMove: null, pressTimer: 0, full: { shown: false, run: 0 },
     ask: null, cancelling: new Set(), stopBusy: false, stopMsg: null,
-    endAsk: null, endBusy: false, endMsg: null, endTimer: 0, outDeferred: null, outSince: null, outHover: false, outMove: null, outFresh: false, outAgain: false, lastOut: null, listHover: false, outOrder: null };
+    endAsk: null, endBusy: false, endMsg: null, endNotes: null, endTimer: 0, outDeferred: null, outSince: null, outHover: false, outMove: null, outFresh: false, outAgain: false, lastOut: null, listHover: false, outOrder: null };
 
   // ---------- small helpers ----------
 
@@ -971,15 +971,41 @@ if (typeof document !== 'undefined') (() => {
     clearTimeout(app.endTimer);
     app.endTimer = setTimeout(clearEndMsg, END_MSG_MS);
     app.outHover = false;
+    app.outDeferred = null; // an older reading would bring the ended ones back
+    if (out.ok) dropEnded(a, out);
     if (app.lastOut) drawOutside(app.lastOut); // the line shows now; the new reading follows
     app.outFresh = true;
     const key = a.key;
     const li = Array.from(ui.groups.querySelectorAll('li.group')).find((x) => x.dataset.key === key);
-    (li ? li.querySelector('summary') : ui.outside.querySelector('summary')).focus({ preventScroll: true });
+    const back = (li && li.querySelector('summary')) || ui.outside.querySelector('summary');
+    if (back) back.focus({ preventScroll: true });
     pollOutside();
+  }
+  // The processes the answer does not name as left alone or failed are gone: take them out of the list now, and lower the counts and sums.
+  // Those named stay, each with its reason, until the message clears.
+  function dropEnded(a, out) {
+    const view = app.lastOut;
+    if (!view || !Array.isArray(view.groups)) return;
+    const stay = new Map();
+    for (const l of Array.isArray(out.leftAlone) ? out.leftAlone : []) if (l && num(l.pid) !== null) stay.set(l.pid, typeof l.why === 'string' ? l.why : 'It was left alone.');
+    for (const f of Array.isArray(out.failed) ? out.failed : []) if (f && num(f.pid) !== null) stay.set(f.pid, typeof f.error === 'string' && f.error ? `Could not be ended: ${f.error}` : 'It could not be ended.');
+    const asked = new Set(a.items.map((it) => it.pid));
+    app.endNotes = new Map(Array.from(stay.entries()).filter(([pid]) => asked.has(pid)));
+    const groups = [];
+    for (const g of view.groups) {
+      if ((g.key || g.name) !== a.key || !Array.isArray(g.procs)) { groups.push(g); continue; }
+      const gone = g.procs.filter((p) => asked.has(p.pid) && !stay.has(p.pid));
+      const keep = g.procs.filter((p) => !gone.includes(p));
+      const count = Math.max(0, (num(g.count) || 0) - gone.length);
+      if (count === 0 && keep.length === 0) continue;
+      const sum = (key) => gone.reduce((x, p) => x + (num(p[key]) || 0), 0);
+      groups.push({ ...g, procs: keep, count, cores: Math.max(0, Math.round(((num(g.cores) || 0) - sum('cores')) * 1000) / 1000), memMb: Math.max(0, Math.round((num(g.memMb) || 0) - sum('memMb'))) });
+    }
+    app.lastOut = { ...view, groups };
   }
   function clearEndMsg() {
     app.endMsg = null;
+    app.endNotes = null;
     if (app.lastOut) drawOutside(app.lastOut);
   }
 
@@ -1064,7 +1090,9 @@ if (typeof document !== 'undefined') (() => {
         const head = el('div', 'proc-head');
         head.append(el('span', 'pname'), el('span', 'ppid muted'), el('span', 'pcores'), el('span', 'pmem'), el('span', 'pstart muted'), el('span', 'pgone tag warn'));
         head.appendChild(el('span', 'pprot tag'));
-        pli.append(head, el('div', 'by muted'), el('div', 'cmd'), makeEnd(li, 0));
+        const pnote = el('div', 'pnote small');
+        pnote.hidden = true;
+        pli.append(head, pnote, el('div', 'by muted'), el('div', 'cmd'), makeEnd(li, 0));
         return pli;
       }, (pli, p) => {
         setText(pli.querySelector('.pname'), p.name || 'unnamed');
@@ -1077,6 +1105,10 @@ if (typeof document !== 'undefined') (() => {
         const gone = pli.querySelector('.pgone');
         setText(gone, p.starterGone ? 'its starter has exited' : '');
         setHidden(gone, !p.starterGone);
+        const note = app.endNotes && app.endNotes.get(p.pid);
+        const pnote = pli.querySelector('.pnote');
+        setText(pnote, note || '');
+        setHidden(pnote, !note);
         const by = pli.querySelector('.by');
         setText(by, typeof p.startedBy === 'string' && p.startedBy ? `started by: ${p.startedBy}` : '');
         setHidden(by, !by.textContent);
