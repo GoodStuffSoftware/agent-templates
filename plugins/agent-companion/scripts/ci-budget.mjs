@@ -1058,18 +1058,22 @@ const TABLE_SHARE_MS = 30_000;
 function sharedTable(ctx) {
   const file = join(ctx.dir, 'cancel-table.json');
   const prev = readJson(file);
-  const prevRows = prev && Array.isArray(prev.rows) ? prev.rows : null;
+  // rows that are not all {pid} objects are a damaged file: treated as no rows, so the caller keeps the lease
+const okRows = (a) => Array.isArray(a) && a.every((r) => r && typeof r === 'object' && Number.isFinite(r.pid));
+const prevRows = prev && okRows(prev.rows) ? prev.rows : null;
   const now = ctx.now();
   if (prev && now - num(prev.at) < TABLE_SHARE_MS && now >= num(prev.at)) return prevRows ?? undefined; // undefined: another wrapper is reading now
   try { writeAtomic(ctx, file, { at: now, rows: prevRows }); } catch { /* read-only ledger: read without sharing */ }
   const rows = reapCfg(ctx).table();
-  if (!Array.isArray(rows)) return prevRows;
+  if (!okRows(rows)) return prevRows;
   const slim = rows.map((r) => ({ pid: r.pid, creationTime: r.creationTime ?? null }));
   try { writeAtomic(ctx, file, { at: ctx.now(), rows: slim }); } catch { /* not shared */ }
   return slim;
 }
 // True while a process of the lease's recorded tree is alive: same number AND same start time (a reused number is not ours).
-function cancelTreeWaits(ctx, e) {
+// What cannot be proved keeps the lease (still bounded by CANCEL_WAIT_MAX_MS): an unreadable or damaged table, a read that throws, a
+// recorded process without a start time, and any cheap sweep (status, heartbeat), which never asks the process table.
+function cancelTreeWaits(ctx, e, cheap = false) {
   try {
     const last = Math.max(num(e.heartbeatAt), num(e.hbSide), num(e.startedAt), num(e.createdAt), num(e.ctlRun.at));
     if (ctx.now() - last > CANCEL_WAIT_MAX_MS) return false;
@@ -1077,14 +1081,15 @@ function cancelTreeWaits(ctx, e) {
     if (!Array.isArray(procs) || !procs.length) return false;
     // readState runs in every waiting wrapper every few seconds, so this must stay cheap: first the pids alone (no process table),
     // and only for a pid that exists the start time, from a table read that is shared by the whole machine for 30 s.
-    const maybe = procs.filter((p) => p.creationTime != null && ctx.isAlive(num(p.pid)));
+    const maybe = procs.filter((p) => ctx.isAlive(num(p.pid)));
     if (!maybe.length) return false;
+    if (cheap) return true;
     const rows = sharedTable(ctx);
     if (rows === undefined) return true; // somebody else is reading the table this moment: keep the lease until the next look
-    if (!Array.isArray(rows)) return false;
+    if (!Array.isArray(rows)) return true; // could not read: the job may still be running
     const byPid = new Map(rows.map((r) => [r.pid, r.creationTime]));
-    return maybe.some((p) => byPid.get(p.pid) === p.creationTime);
-  } catch { return false; }
+    return maybe.some((p) => p.creationTime == null || byPid.get(p.pid) === p.creationTime);
+  } catch { return true; }
 }
 
 // Position keys, used everywhere tickets are sorted or placed. A ticket's key is sortAt (set by a move) else createdAt, which stays
@@ -1264,7 +1269,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
       }
       // A cancelled job whose wrapper has died: its processes may still run. The lease (and so its capacity) stays, counted, until
       // none of its recorded processes is alive (at most CANCEL_WAIT_MAX_MS), then the usual path clears it and the orphan pass runs.
-      if (why === 'process is gone' && e.ctlRun?.state === 'cancelling' && cancelTreeWaits(ctx, e)) { leases.push(e); continue; }
+      if (why === 'process is gone' && e.ctlRun?.state === 'cancelling' && cancelTreeWaits(ctx, e, cheap)) { leases.push(e); continue; }
       if (why) {
         staleEntries.push({ ...e, type: 'lease', stale: why });
         // A cheap sweep (status, heartbeat) never asks the process table: a stale heartbeat with a live pid is left for a full sweep.

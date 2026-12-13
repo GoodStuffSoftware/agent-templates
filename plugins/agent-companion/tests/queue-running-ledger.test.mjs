@@ -253,7 +253,9 @@ function cancelled(w, procs, ctl = {}) {
   return a;
 }
 // Counted = a live holder (a cleared lease is still listed by status, marked stale).
-const counted = (w, id) => { const h = w.holder(id); return h !== null && !h.stale; };
+// A full sweep (the admit path) checks the start times; a cheap one (status, heartbeat) never reads the process table.
+const counted = (w, id) => { sweepLedger(w.opts()); const h = w.holder(id); return h !== null && !h.stale; };
+const countedCheap = (w, id) => { const h = w.holder(id); return h !== null && !h.stale; };
 
 test('cancelling, wrapper gone, a recorded process alive: the lease stays, counted, until none is alive', () => {
   const w = world();
@@ -355,14 +357,13 @@ test('cancelling: the table is read at most once per 30 s for all wrappers; the 
     w.dead.add(901);
     for (let i = 0; i < 10; i += 1) { // ten polls from ten different wrappers (each makes its own settings) within 20 s
       w.t += 2000;
-      const h = w.status();
-      void h;
+      sweepLedger(w.opts());
     }
     assert.equal(w.reads, 1, 'one read for the whole machine');
     assert.equal(counted(w, a.id), true);
     assert.equal(counted(w, b.id), false, 'the same number with another start time is not the process');
     w.t += 31_000;
-    w.status();
+    sweepLedger(w.opts());
     assert.equal(w.reads, 2, 'a new read after 30 s');
   } finally { w.done(); }
 });
@@ -379,5 +380,40 @@ test('setLeaseCancel: after the wrapper refused, a new click is a new request (t
     const r = setLeaseCancel(w.opts(), id, { startedAt });
     assert.deepEqual(r, { ok: true });
     assert.equal(w.read(`lease-${id}.cancel`).at, w.t, 'a new `at` for the wrapper to answer');
+  } finally { w.done(); }
+});
+
+// ---------------------------------------------------------------- finding 5: a cancelled job's lease is kept when nothing can be proved
+
+test('cancelling: a table that cannot be read, a read that throws and a damaged shared file keep the lease (up to 10 minutes)', () => {
+  const w = world();
+  try {
+    const a = cancelled(w, [row(5001, 111)]);
+    w.table = null; // the read answers nothing, and there are no older rows
+    assert.equal(counted(w, a.id), true, 'unreadable: kept');
+    w.t += 31_000;
+    const reads = w.reads;
+    w.opts = ((o) => (x = {}) => ({ ...o(x), reapSeams: { table: () => { w.reads += 1; throw new Error('boom'); } } }))(w.opts);
+    assert.equal(counted(w, a.id), true, 'a read that throws: kept');
+    assert.ok(w.reads > reads);
+    w.t += 31_000;
+    writeFileSync(join(w.dir, 'cancel-table.json'), JSON.stringify({ at: w.t - 100, rows: [null, 'x'] }));
+    assert.equal(counted(w, a.id), true, 'a damaged shared file: kept');
+    w.t += 11 * MIN;
+    assert.equal(counted(w, a.id), false, 'past the limit it is cleared');
+  } finally { w.done(); }
+});
+
+test('cancelling: a cheap sweep never reads the process table; a recorded pid that is alive keeps the lease', () => {
+  const w = world();
+  try {
+    const a = cancelled(w, [row(5001, 111)]);
+    w.table = [];
+    w.reads = 0;
+    assert.equal(countedCheap(w, a.id), true, 'the pid is alive: kept without a table');
+    assert.equal(w.reads, 0);
+    sweepLedger(w.opts());
+    assert.equal(w.reads, 1, 'the full sweep reads once and finds none of them');
+    assert.equal(countedCheap(w, a.id), false);
   } finally { w.done(); }
 });
