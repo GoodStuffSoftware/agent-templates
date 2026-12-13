@@ -108,3 +108,68 @@ test('struggle_detector: a held-out session gets no message, no telemetry row an
     assert.deepEqual(existsSync(dir) ? readdirSync(dir) : [], []);
   } finally { fx.cleanup(); }
 });
+
+// ---- the other trial hooks that already read their payload first: a held-out session is silent, a control session is not ----
+// Each row: a feature, the hook that applies it, one payload that makes it speak, what the speech looks like, extra env.
+const OPUS = (sid) => ({ session_id: sid, agent_id: 'agent-1', agent_type: 'general-purpose', agent_prompt: 'Do the thing.' });
+const CASES = [
+  {
+    feature: 'checkpoint', hook: 'hooks/checkpoint-trigger.mjs', args: ['--event', 'prompt'],
+    payload: (sid) => ({ session_id: sid, prompt: 'CHECKPOINT: account switch (session-sync)' }),
+    speaks: (r) => /CHECKPOINT requested/.test(r.json?.hookSpecificOutput?.additionalContext || ''),
+  },
+  {
+    feature: 'knowledge_capture', hook: 'hooks/knowledge-capture.mjs', args: ['--event', 'prompt'], env: { CLAUDE_PLUGIN_OPTION_KNOWLEDGE_ACTIONS: 'active' }, // knowledge hook: tested, not changed
+    payload: (sid) => ({ session_id: sid, prompt: 'Remember that the queue is mandatory.' }),
+    speaks: (r) => /additionalContext/.test(r.stdout || ''),
+  },
+  {
+    feature: 'question_dialog', hook: 'hooks/question-dialog.mjs', args: [],
+    env: { CLAUDE_PLUGIN_OPTION_QUESTION_DIALOG: 'end-turn', CLAUDE_PLUGIN_OPTION_HOLDOUT_OVERRIDE_EXPLICIT: 'question_dialog' },
+    payload: (sid) => ({ session_id: sid, hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', tool_input: { questions: [{ question: 'Which colour?', header: 'Colour', options: [{ label: 'Red', description: 'a' }, { label: 'Blue', description: 'b' }], multiSelect: false }] }, permission_mode: 'default' }),
+    speaks: (r) => r.json?.hookSpecificOutput?.permissionDecision === 'deny',
+  },
+  {
+    feature: 'standing_rules', hook: 'hooks/standing-rules.mjs', args: ['--event', 'session-start'],
+    payload: (sid) => ({ session_id: sid, source: 'startup' }),
+    speaks: (r) => (r.json?.hookSpecificOutput?.additionalContext || '').length > 0,
+  },
+  {
+    feature: 'brevity', hook: 'hooks/subagent-brevity.mjs', args: ['--event', 'start'],
+    payload: OPUS,
+    speaks: (r) => (r.json?.hookSpecificOutput?.additionalContext || '').length > 0,
+  },
+];
+
+for (const c of CASES) {
+  test(`${c.feature} (${c.hook}): a control session gets the feature`, () => {
+    const fx = makeFixture();
+    try {
+      const r = runHook(c.hook, c.payload(sidFor(c.feature, false)), { env: { ...ENV, ...(c.env || {}) }, args: c.args });
+      assert.equal(r.status, 0, r.stderr);
+      assert.ok(c.speaks(r), `a control session should hear it: ${r.stdout}`);
+    } finally { fx.cleanup(); }
+  });
+  test(`${c.feature} (${c.hook}): a held-out session gets nothing`, () => {
+    const fx = makeFixture();
+    try {
+      const r = runHook(c.hook, c.payload(sidFor(c.feature, true)), { env: { ...ENV, ...(c.env || {}) }, args: c.args });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout.trim(), '', 'a held-out session must hear nothing');
+    } finally { fx.cleanup(); }
+  });
+}
+
+// delegation_guard steps down one level (warn to off): the third counted call warns a control session and never a held-out one.
+test('delegation_guard (hooks/delegation-guard.mjs): control warns at the threshold, held-out never does', () => {
+  const fx = makeFixture();
+  try {
+    const env = { ...ENV, CLAUDE_PLUGIN_OPTION_DELEGATION_THRESHOLD: '2', CLAUDE_CODE_SESSION_ATTENDED: '1' };
+    const call = (sid) => runHook('hooks/delegation-guard.mjs', { session_id: sid, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' } }, { env });
+    const ctl = sidFor('delegation_guard', false);
+    call(ctl);
+    assert.ok(/additionalContext/.test(call(ctl).stdout), 'the control session is warned at the threshold');
+    const held = sidFor('delegation_guard', true);
+    for (let i = 0; i < 4; i++) assert.equal(call(held).stdout.trim(), '', `held-out call ${i}`);
+  } finally { fx.cleanup(); }
+});
