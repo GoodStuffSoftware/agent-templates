@@ -16,7 +16,7 @@ const mkOutScan = (treated, control, counter) => {
   const all = [...treated, ...control];
   return { sessions: new Map(all.map(mk)), injections: [], totalUnits: all.reduce((s, x) => s + x[1], 0), files: 1, denyRows: [] };
 };
-const hrow = (sid, feature, arm) => ({ v: 2, session_id: sid, feature, arm, base: 'on', mode: 'off', _t: H0 });
+const hrow = (sid, feature, arm) => ({ v: 2, rev: 2, session_id: sid, feature, arm, base: 'on', mode: 'off', _t: H0 });
 const outRows = (treated, control, feature) => [...treated.map((t) => hrow(t[0], feature, 'holdout')), ...control.map((c) => hrow(c[0], feature, 'control'))];
 
 test('finding 3: a review_fix rate scales by the reviewed control sessions, and maturity counts the reviewed treated sessions', () => {

@@ -200,7 +200,7 @@ export function injectionUnits(calls, from, seg, chars) {
 const firstAfter = (calls, seq) => { let lo = 0; let hi = calls.length; while (lo < hi) { const m = (lo + hi) >> 1; if (calls[m].seq > seq) hi = m; else lo = m + 1; } return lo; };
 
 // Bump when scanOne's output changes: every cached transcript result is then rescanned.
-export const SCAN_VERSION = 7; // 7: a marker-less line with no owning script takes the previous line's feature; Keep-warm, outline-of and artifact-watch text carry markers. 6: the extra state carries the per-call list of the code_index and lesson_recall readers (ci). 5: 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
+export const SCAN_VERSION = 8; // 8: the record carries the compaction times (compacts), for the moment a trial starts counting a session. 7: a marker-less line with no owning script takes the previous line's feature; Keep-warm, outline-of and artifact-watch text carry markers. 6: the extra state carries the per-call list of the code_index and lesson_recall readers (ci). 5: 5: a hook output with several notice lines is attributed line by line (attribution is stored in the record). 4: outcome counters are stored as timestamped events (outcomeEv), not per-file totals, so the window filters them. 3: more injection text markers (attribution is stored in the record). 2: the record carries `extra` (estimator state) and `outcomes` (per-file outcome counters)
 
 // Operator-correction proxy: a real user turn (main transcript only) that opens with a refusal, a reversal or a rebuke.
 const CORRECTION_RE = /^\s*(no[,.!:;\s]|no$|nope\b|stop\b|wrong\b|that'?s (not|wrong)\b|don'?t\b|do not\b|i said\b|i told you\b|why (did|are|would) you\b|undo\b|revert (that|it)\b)/i;
@@ -242,7 +242,7 @@ async function scanOne(f, root) {
   let meta = {};
   if (sub) { try { meta = JSON.parse(readFileSync(f.replace(/\.jsonl$/, '.meta.json'), 'utf8')); } catch { /* none */ } }
   const calls = []; const seen = new Map(); const injs = []; const hookAll = []; const agentInputs = new Map(); const rawAtts = [];
-  const corr = []; const partial = []; const partialSeen = new Set(); const denyRaw = [];
+  const corr = []; const partial = []; const partialSeen = new Set(); const denyRaw = []; const compacts = [];
   let seq = 0; let seg = 0;
   const xst = newExtraState({ sid, proj, sub }); const ost = {}; const oEv = []; const oPrev = {}; let oLast = 0;
   const rl = createInterface({ input: createReadStream(f), crlfDelay: Infinity });
@@ -266,7 +266,7 @@ async function scanOne(f, root) {
       }
       continue;
     }
-    if (line.includes('"subtype":"compact_boundary"') && line.includes('"type":"system"')) { seg++; continue; }
+    if (line.includes('"subtype":"compact_boundary"') && line.includes('"type":"system"')) { seg++; const cts = tsOfLine(line); if (cts) compacts.push(cts); continue; }
     if (line.includes('"attachment":{"type"')) {
       let j; try { j = JSON.parse(line); } catch { continue; }
       if (j.type !== 'attachment') continue;
@@ -327,7 +327,7 @@ async function scanOne(f, root) {
   const coef = first == null ? 0 : (W_RATE * first + R_RATE * rm) / CPT / 1e6;
   return {
     proj, sub, sid, tu: sub && meta?.toolUseId ? meta.toolUseId : null, coef, extra: xst, outcomeEv: closeOutcomeEvents(ost, oPrev, oEv, oLast || (calls.length ? calls[calls.length - 1].ts : 0)),
-    calls: calls.map((c) => [c.ts, c.u]), atts, corr, partial,
+    calls: calls.map((c) => [c.ts, c.u]), atts, corr, partial, compacts,
     denies: denyRaw.map((d) => ({ ts: d.ts, nextU: d.nextIdx < calls.length ? calls[d.nextIdx].u : null })),
   };
 }
@@ -355,15 +355,22 @@ async function scanOneCachedRaw(f, root, st, { cacheDir, scanVersion = SCAN_VERS
 function mergeFile(rec, since, until, ctx) {
   const inWin = (ts) => ts >= since && ts <= until;
   const mine = rec.calls.filter(([ts]) => inWin(ts));
-  const sess = ctx.sessions.get(rec.sid) || { proj: rec.proj, mainUnits: 0, subUnits: 0, mainCalls: 0, subCalls: 0, subFiles: 0, start: Infinity, corrections: 0, partials: 0, denies: 0, outcomes: {} };
+  const sess = ctx.sessions.get(rec.sid) || { proj: rec.proj, mainUnits: 0, subUnits: 0, mainCalls: 0, subCalls: 0, subFiles: 0, start: Infinity, corrections: 0, partials: 0, denies: 0, outcomes: {}, tl: [], compacts: [], ev: { corr: [], partial: [], deny: [], out: [] } };
   ctx.sessions.set(rec.sid, sess);
   let fileU = 0;
-  for (const [ts, u] of mine) { fileU += u; if (ts < sess.start) sess.start = ts; if (rec.sub) { sess.subUnits += u; sess.subCalls++; } else { sess.mainUnits += u; sess.mainCalls++; } }
+  const sub1 = rec.sub ? 1 : 0;
+  for (const [ts, u] of mine) { sess.tl.push([ts, u, sub1]); fileU += u; if (ts < sess.start) sess.start = ts; if (rec.sub) { sess.subUnits += u; sess.subCalls++; } else { sess.mainUnits += u; sess.mainCalls++; } }
   if (rec.sub) { sess.subFiles++; ctx.subFileUnits.push(fileU); }
   if (rec.extra) ctx.extraStates.push(rec.agent ? { ...rec.extra, agent: rec.agent } : rec.extra);
   // outcome counters: the events whose line timestamp is inside the window; a session sums its files
   for (const k of OUTCOME_COUNTERS) if (!sess.outcomes[k]) sess.outcomes[k] = { count: 0, units: 0 };
   for (const [ts, k, dc, du] of rec.outcomeEv || []) { if (!inWin(ts)) continue; const o = sess.outcomes[k] || (sess.outcomes[k] = { count: 0, units: 0 }); o.count += dc || 0; o.units += du || 0; }
+  // the timestamps behind the counters stay, so a trial can count from the moment a session was assigned (trialView)
+  if (!rec.sub) for (const ts of rec.compacts || []) if (inWin(ts)) sess.compacts.push(ts);
+  for (const e of rec.outcomeEv || []) if (inWin(e[0])) sess.ev.out.push(e);
+  for (const ts of rec.corr) if (inWin(ts)) sess.ev.corr.push(ts);
+  for (const ts of rec.partial) if (inWin(ts)) sess.ev.partial.push(ts);
+  for (const d of rec.denies) if (inWin(d.ts)) sess.ev.deny.push(d.ts);
   sess.corrections += rec.corr.filter(inWin).length;
   sess.partials += rec.partial.filter(inWin).length;
   for (const d of rec.denies) if (inWin(d.ts)) { sess.denies++; ctx.denyRows.push({ sid: rec.sid, ts: d.ts, nextU: d.nextU }); }
@@ -437,9 +444,60 @@ function savingEvents({ scan, denials, bashTail, readDedupe }) {
 
 export const HOLDOUT_MIN = 30; // treated sessions needed before the holdout estimate drives status
 
+// Where a trial starts counting a session. A session is put in its arm at its first SessionStart (the holdout row's time). Its context
+// carries the feature's rules from before then unless it began after that point, so a session counts only from a fresh start (its first
+// call is not before the assignment, give or take the slack) or from the first compaction after the assignment (the compaction empties
+// the old context; the SessionStart that follows applies the arm). Calls, corrections, denies and outcome events before that moment
+// are not the arm's. The assignment time is the holdout row's; compactions are the transcript's compact_boundary lines (scan.sessions
+// compacts). A session with no such moment is left out and the trial reports why.
+export const TRIAL_SLACK_MS = 2 * 60 * 1000;
+export const LEFT_OUT = {
+  'rows-before-fix': 'rows written before the hook applied the arm',
+  'running-at-assignment': 'already running when assigned, no compaction since',
+  'no-transcript': 'no transcript activity in the window',
+  'nothing-after': 'no activity after the starting moment',
+};
+// Holdout rows carry rev (hooks/lib/settings-journal.mjs HOLDOUT_ROW_REV). A feature listed here counts only rows of that revision or
+// later: the hook of git_brief and of struggle_detector asked for its option before it knew the session, so the held-out arm was never
+// held back. Rows of those sessions (both arms) are void; the stamp comes with the fixed hooks, so no date or version is guessed.
+export const HOLDOUT_ROW_REV_MIN = { git_brief: 2, struggle_detector: 2 };
+
 const sum = (a) => a.reduce((s, x) => s + x, 0);
 const meanOf = (a) => sum(a) / a.length;
 const varOf = (a) => { if (a.length < 2) return null; const m = meanOf(a); return sum(a.map((x) => (x - m) ** 2)) / (a.length - 1); };
+
+// A session's figures from the moment `from` on (see TRIAL_SLACK_MS). Sessions the scan kept no timeline for are whole-session only.
+function viewFrom(s, from) {
+  const view = { ...s, from, mainUnits: 0, subUnits: 0, mainCalls: 0, subCalls: 0, start: Infinity };
+  for (const [ts, u, sub] of s.tl) {
+    if (ts < from) continue;
+    if (ts < view.start) view.start = ts;
+    if (sub) { view.subUnits += u; view.subCalls++; } else { view.mainUnits += u; view.mainCalls++; }
+  }
+  const n = (a) => (a || []).filter((t) => t >= from).length;
+  view.corrections = n(s.ev?.corr); view.partials = n(s.ev?.partial); view.denies = n(s.ev?.deny);
+  view.outcomes = {};
+  for (const k of Object.keys(s.outcomes || {})) view.outcomes[k] = { count: 0, units: 0 };
+  for (const [ts, k, dc, du] of s.ev?.out || []) { if (ts < from) continue; const o = view.outcomes[k] || (view.outcomes[k] = { count: 0, units: 0 }); o.count += dc || 0; o.units += du || 0; }
+  return view;
+}
+
+// -> { view } with the session as the trial counts it, or { reason } (a LEFT_OUT key) when it never reaches a counting moment.
+export function trialView(s, at) {
+  if (!s || !Number.isFinite(s.start)) return { reason: 'no-transcript' };
+  if (!Number.isFinite(at)) return { reason: 'running-at-assignment' };
+  const fresh = s.start >= at - TRIAL_SLACK_MS;
+  let from = null;
+  if (fresh) from = at;
+  else {
+    from = (s.compacts || []).filter((c) => c >= at - TRIAL_SLACK_MS).sort((a, b) => a - b)[0] ?? null;
+    if (from == null) return { reason: 'running-at-assignment' };
+  }
+  if (!s.tl) return fresh ? { view: { ...s, from: s.start } } : { reason: 'no-transcript' }; // hand-built or pre-timeline session: all of it is after a fresh start
+  const view = viewFrom(s, from);
+  if (!Number.isFinite(view.start)) return { reason: 'nothing-after' };
+  return { view };
+}
 
 // groups: Map project -> { t: [values], c: [values] }. Difference is treated - control. fallback: { t, c } arm variances for arms of one session.
 export function ebPool(groups, fallback = { t: 0, c: 0 }) {
@@ -496,20 +554,25 @@ export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, m
   const byFeature = new Map(); // feature -> Map(pair -> { base, mode, first, treated: Set, control: Set })
   const controls = new Map(); // feature -> Map(base -> { pair, first, ids: Set }): a control session ran the feature unchanged, whatever contrast the others were in
   const seen = new Set();
+  const voidControl = new Map(); // feature -> Set of control sessions whose rows predate the hook fix
   for (const r of rows || []) {
     if (r.v !== 2 || !r.feature || !r.session_id || (r.arm !== 'holdout' && r.arm !== 'control')) continue;
     const k = `${r.feature}\u0000${r.session_id}`; if (seen.has(k)) continue; seen.add(k);
+    const stale = HOLDOUT_ROW_REV_MIN[r.feature] != null && !(Number(r.rev) >= HOLDOUT_ROW_REV_MIN[r.feature]);
+    if (stale && r.arm === 'control') { (voidControl.get(r.feature) || voidControl.set(r.feature, new Set()).get(r.feature)).add(r.session_id); continue; }
     if (r.arm === 'control') {
       const cm = controls.get(r.feature) || new Map(); controls.set(r.feature, cm);
       const bk = String(r.base ?? '?');
-      const c = cm.get(bk) || { pair: `${r.base ?? '?'}->${r.mode ?? '?'}`, base: r.base ?? null, mode: r.mode ?? null, first: Infinity, ids: new Set() }; cm.set(bk, c);
-      c.first = Math.min(c.first, r._t); c.ids.add(r.session_id);
+      const c = cm.get(bk) || { pair: `${r.base ?? '?'}->${r.mode ?? '?'}`, base: r.base ?? null, mode: r.mode ?? null, first: Infinity, ids: new Set(), at: new Map() }; cm.set(bk, c);
+      c.first = Math.min(c.first, r._t); c.ids.add(r.session_id); c.at.set(r.session_id, r._t);
       continue;
     }
     const pair = `${r.base ?? '?'}->${r.mode ?? '?'}`;
     const pairs = byFeature.get(r.feature) || new Map(); byFeature.set(r.feature, pairs);
-    const g = pairs.get(pair) || { pair, base: r.base ?? null, mode: r.mode ?? null, first: Infinity, treated: new Set(), control: new Set() }; pairs.set(pair, g);
-    g.first = Math.min(g.first, r._t); g.treated.add(r.session_id);
+    const g = pairs.get(pair) || { pair, base: r.base ?? null, mode: r.mode ?? null, first: Infinity, treated: new Set(), control: new Set(), at: new Map(), voided: { treated: new Set(), control: new Set() } }; pairs.set(pair, g);
+    g.first = Math.min(g.first, r._t);
+    if (stale) { g.voided.treated.add(r.session_id); continue; }
+    g.treated.add(r.session_id); g.at.set(r.session_id, r._t);
   }
   // A control session is compared with every treated pair of its feature that has the same base value (block->warn and warn->off are
   // separate contrasts with separate bases, so a control never crosses into the other step). Sets: no session twice inside one pair.
@@ -517,14 +580,20 @@ export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, m
   for (const [feature, cm] of controls) {
     const pairs = byFeature.get(feature) || new Map(); byFeature.set(feature, pairs);
     for (const [bk, c] of cm) {
-      const targets = [...pairs.values()].filter((g) => String(g.base ?? '?') === bk && g.treated.size > 0);
+      const targets = [...pairs.values()].filter((g) => String(g.base ?? '?') === bk && (g.treated.size > 0 || g.voided.treated.size > 0));
       if (!targets.length) {
-        const g = pairs.get(c.pair) || { pair: c.pair, base: c.base, mode: c.mode, first: Infinity, treated: new Set(), control: new Set() }; pairs.set(c.pair, g);
-        g.first = Math.min(g.first, c.first); for (const id of c.ids) g.control.add(id);
+        const g = pairs.get(c.pair) || { pair: c.pair, base: c.base, mode: c.mode, first: Infinity, treated: new Set(), control: new Set(), at: new Map(), voided: { treated: new Set(), control: new Set() } }; pairs.set(c.pair, g);
+        g.first = Math.min(g.first, c.first); for (const id of c.ids) { g.control.add(id); g.at.set(id, c.at.get(id)); }
         continue;
       }
-      for (const g of targets) for (const id of c.ids) g.control.add(id);
+      for (const g of targets) for (const id of c.ids) { g.control.add(id); g.at.set(id, c.at.get(id)); }
     }
+  }
+  // a feature whose only rows predate the hook fix still shows, with its sessions left out
+  for (const [feature, ids] of voidControl) {
+    const pairs = byFeature.get(feature) || new Map(); byFeature.set(feature, pairs);
+    if (!pairs.size) pairs.set('?->?', { pair: '?->?', base: null, mode: null, first: Infinity, treated: new Set(), control: new Set(), at: new Map(), voided: { treated: new Set(), control: new Set() } });
+    for (const g of pairs.values()) for (const id of ids) g.voided.control.add(id);
   }
   const out = [];
   for (const [id, pairMap] of byFeature) {
@@ -545,7 +614,8 @@ function outcomeEstimate({ treated, control, ids, o, reviews, costPct, total, n 
   const counter = o.counter; const rate = counter === 'review_fix';
   const cnt = (s) => (counter === 'corrections' ? s.corrections || 0 : s.outcomes?.[counter]?.count || 0);
   const uni = (s) => (counter === 'corrections' ? 0 : s.outcomes?.[counter]?.units || 0);
-  const nRev = (s) => reviews.get(ids.get(s)) || 0;
+  // reviews: a count, or the times of the session's review rows (only those from the starting moment on count)
+  const nRev = (s) => { const v = reviews.get(ids.get(s)); return Array.isArray(v) ? v.filter((t) => t >= (s.from ?? -Infinity)).length : v || 0; };
   const inc = (arm) => (rate ? arm.filter((s) => nRev(s) > 0) : arm);
   const t = inc(treated); const c = inc(control); const both = [...t, ...c];
   const events = sum(both.map(cnt)); const meas = sum(both.map(uni));
@@ -570,9 +640,17 @@ function outcomeEstimate({ treated, control, ids, o, reviews, costPct, total, n 
 function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map(), costPct = 0 }) {
   const OUT = [['usage', (s) => s.mainUnits + s.subUnits], ['corrections', (s) => s.corrections || 0], ['partials', (s) => s.partials || 0], ['denies', (s) => s.denies || 0]];
   {
-    const treated = []; const control = []; let missing = 0;
-    for (const sid of g.treated) { const s = scan.sessions.get(sid); if (s && Number.isFinite(s.start)) treated.push(s); else missing++; }
-    for (const sid of g.control) { const s = scan.sessions.get(sid); if (s && Number.isFinite(s.start)) control.push(s); }
+    // Each session counts from its own moment (trialView); the others are left out and tallied by reason and arm.
+    const treated = []; const control = []; const ids = new Map(); const left = {};
+    const out = (reason, arm, n = 1) => { const o = left[reason] || (left[reason] = { treated: 0, control: 0 }); o[arm] += n; };
+    const take = (sid, arm, list) => { const v = trialView(scan.sessions.get(sid), g.at?.get(sid)); if (v.view) { list.push(v.view); ids.set(v.view, sid); } else out(v.reason, arm); };
+    for (const sid of g.treated) take(sid, 'treated', treated);
+    for (const sid of g.control) take(sid, 'control', control);
+    if (g.voided) { out('rows-before-fix', 'treated', g.voided.treated.size); out('rows-before-fix', 'control', g.voided.control.size); }
+    for (const k of Object.keys(left)) if (!left[k].treated && !left[k].control) delete left[k];
+    const leftOut = { treated: sum(Object.values(left).map((o) => o.treated)), control: sum(Object.values(left).map((o) => o.control)), reasons: left };
+    leftOut.total = leftOut.treated + leftOut.control;
+    const missing = left['no-transcript']?.treated || 0;
     const est = {};
     for (const [name, f] of OUT) {
       est[name] = holdoutDifference([...treated.map((s) => ({ project: s.proj, arm: 't', v: f(s) })), ...control.map((s) => ({ project: s.proj, arm: 'c', v: f(s) }))], { seed: 11 + name.length });
@@ -583,7 +661,6 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
     // an outcome whose registry unitsPer is a placeholder (dialog_queue_minutes, corrections): there the usage difference keeps driving and the outcome is reported (report_only).
     let oc = null;
     if (reg?.holdout?.outcome) {
-      const ids = new Map(); for (const sid of g.treated) { const s = scan.sessions.get(sid); if (s) ids.set(s, sid); } for (const sid of g.control) { const s = scan.sessions.get(sid); if (s) ids.set(s, sid); }
       oc = outcomeEstimate({ treated, control, ids, o: reg.holdout.outcome, reviews, costPct, total, n });
     }
     const driven = oc && !oc.report_only && oc.net.lo_pct != null;
@@ -598,9 +675,10 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
       const what = driven ? `holdout ${oc.counter} saving net of the feature cost` : 'holdout net saving';
       if (dn.lo_pct > 0) { status = 'proven'; reason = `${what}: 90% lower bound above 0`; } else if (dn.hi_pct < 0) { status = 'negative'; reason = `${what}: 90% upper bound below 0`; } else reason = `${what} interval spans 0`;
     }
+    if (leftOut.total) reason = `${reason}; left out ${leftOut.total} (${Object.entries(left).map(([k, o]) => `${o.treated + o.control} ${LEFT_OUT[k]}`).join(', ')})`;
     return {
-      feature: id, pair: g.pair, base: g.base, mode: g.mode, metric: reg?.saving?.metric || null, benefit_metric: reg?.benefit?.metric || null, first_at: new Date(g.first).toISOString(),
-      treated_n: treated.length, control_n: control.length, treated_missing: missing, needed: minTreated, mature, status, reason,
+      feature: id, pair: g.pair, base: g.base, mode: g.mode, metric: reg?.saving?.metric || null, benefit_metric: reg?.benefit?.metric || null, first_at: Number.isFinite(g.first) ? new Date(g.first).toISOString() : null,
+      treated_n: treated.length, control_n: control.length, treated_missing: missing, left_out: leftOut, needed: minTreated, mature, status, reason,
       net: driven ? { per_session: oc.diff, share_pct: oc.net.share_pct, lo_pct: oc.net.lo_pct, hi_pct: oc.net.hi_pct, driver: 'outcome' }
         : { per_session: u.diff, share_pct: share(u.diff), lo_pct: share(u.lo), hi_pct: share(u.hi), driver: 'usage' },
       usage: u, ...(oc ? { outcome: oc } : {}),
@@ -892,7 +970,7 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
 
   const reviews = new Map(); // session id -> reviewer results in the session (denominator of the review_fix rate)
   // API reviews (source api-review) never reach the transcript FIX counter, so they stay out of the denominator.
-  for (const r of telemetry.reviewVerdicts || []) if (r.session_id && r.source !== 'api-review') reviews.set(r.session_id, (reviews.get(r.session_id) || 0) + 1);
+  for (const r of telemetry.reviewVerdicts || []) if (r.session_id && r.source !== 'api-review') (reviews.get(r.session_id) || reviews.set(r.session_id, []).get(r.session_id)).push(Number.isFinite(r._t) ? r._t : Infinity);
   const costOf = (id) => pct([...(cells.get(id)?.values() || [])].reduce((s, r) => s + r.cost, 0), total);
   const hold = holdoutEstimates({ scan, rows: telemetry.holdout, registry, total, reviews, costOf });
   const holdOf = new Map(hold.map((h) => [h.feature, h]));

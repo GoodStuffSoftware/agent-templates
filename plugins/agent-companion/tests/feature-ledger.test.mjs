@@ -234,7 +234,7 @@ const mkHoldScan = (sessions) => ({
   sessions: new Map(sessions.map(([sid, proj, u, h, corr = 0]) => [sid, { proj, mainUnits: u, subUnits: 0, start: H0 + h * 36e5, corrections: corr, partials: 0, denies: 0 }])),
   injections: [], totalUnits: sessions.reduce((s, x) => s + x[2], 0), files: 1, meanMainCall: 0.01, meanSubCall: 0.002, meanSubFile: 0.05, denyRows: [],
 });
-const hrow = (sid, feature = 'standing_rules', arm = 'holdout', base = 'warn', mode = 'off', h = 0) => ({ v: 2, session_id: sid, feature, arm, base, mode, _t: H0 + h * 36e5 });
+const hrow = (sid, feature = 'standing_rules', arm = 'holdout', base = 'warn', mode = 'off', h = 0) => ({ v: 2, rev: 2, session_id: sid, feature, arm, base, mode, _t: H0 + h * 36e5 });
 
 test('holdoutEstimates: treated = arm holdout, control = arm control; sessions without a row are in neither', () => {
   const s = [['t1', 'p', 12, 1], ['t2', 'p', 12, 2], ['c1', 'p', 10, 3], ['c2', 'p', 10, 4], ['norow', 'p', 99, 5], ['b1', 'p', 10, 5]];
