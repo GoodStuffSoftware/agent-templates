@@ -551,3 +551,15 @@ T('v1 code.db, session-start path: the first-build kick (what the hook sends whe
   assert.ok(Number(v.synced_at) > 0);
   assert.match(s.run(['search', 'legacySymbolFn', '--kind', 'def']).stdout, /src\/old\.js/);
 });
+
+// ---- 0.36.19 review fixes ----
+T('a search that ends in an error is logged as an error, not as answered', () => {
+  const before = logRows().length;
+  const bad = cli(['search', 'fetchUserRecord', '--kind', 'nonsense']);
+  assert.match(bad.stdout, /^error: unknown kind/m);
+  const cur = cli(['search', 'fetchUserRecord', '--kind', 'def', '--cursor', 'bogus']);
+  assert.match(cur.stdout, /^error: /m);
+  const rows = logRows().slice(before).filter((r) => r.action === 'query');
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.map((r) => r.outcome), ['error', 'error']);
+});

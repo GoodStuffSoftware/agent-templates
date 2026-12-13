@@ -597,3 +597,38 @@ test('S1: a one-view search is not starved by better-ranked candidates that live
     } finally { closeDb(db); }
   } finally { fx.cleanup(); }
 });
+
+// ---- 0.36.19 review fixes: the answer says when it may be incomplete ----
+
+test('text mode says so when the store changed between two pages of one cursor', { skip }, () => {
+  const base = { ok: true, header: 'index: x', hits: [], total: 0, offset: 10, limit: 10, has_more: false, cursor: null, empty: true, fallback: 'grep', queryHash: 'q', snapshot: 's', multiRepo: false };
+  assert.match(formatSearch({ ...base, snapshotChanged: true }).text, /^note: index changed since this cursor was issued; results may repeat or skip$/m);
+  assert.doesNotMatch(formatSearch({ ...base, snapshotChanged: false }).text, /index changed/);
+  assert.doesNotMatch(formatSearch(base).text, /index changed/);
+});
+
+test('a definition answer with hits says so while symbols are still being filled, and only then', { skip }, () => {
+  const fx = makeFixture();
+  try {
+    const dir = manyDefs(fx, 3);
+    const w = openCodeDb();
+    w.prepare('INSERT INTO content(oid,lang,size,parse,indexed_at) VALUES(?,?,?,?,?)').run('pending-1', 'python', 10, 'idents-only', 1);
+    closeDb(w);
+    const gdir = join(fx.dir, 'grammars');
+    const cfg = { schema: 1, registry: 'x', runtime: { package: 'rt', version: '1.0.0', integrity: 'i1', files: ['rt.js', 'rt.wasm'], entry: 'rt.js', wasm: 'rt.wasm' }, grammars: { py: { package: 'gpy', version: '1.0.0', integrity: 'i2', languages: { python: { wasm: 'py.wasm', extensions: ['.py'] } } } } };
+    const mkPin = (folder, files) => { const d = join(gdir, folder); mkdirSync(d, { recursive: true }); for (const f of files) writeFileSync(join(d, f), ''); return d; };
+    const db = openSearchDb();
+    try {
+      const none = search(db, 'handleEvent0', { kind: 'def', cwd: dir, grammarsDir: gdir, grammarsCfg: cfg });
+      assert.equal(none.empty, false);
+      assert.doesNotMatch(formatSearch(none).text, /still filling/, 'parser not installed: no note on an answer with hits');
+      writeFileSync(join(mkPin('rt@1.0.0', ['rt.js', 'rt.wasm']), '.verified'), 'i1');
+      writeFileSync(join(mkPin('gpy@1.0.0', ['py.wasm']), '.verified'), 'i2');
+      const r = search(db, 'handleEvent0', { kind: 'def', cwd: dir, grammarsDir: gdir, grammarsCfg: cfg });
+      assert.equal(r.empty, false);
+      assert.match(formatSearch(r).text, /note: symbols are still filling/);
+      const txt = search(db, 'handleEvent0', { kind: 'text', cwd: dir, grammarsDir: gdir, grammarsCfg: cfg });
+      assert.doesNotMatch(formatSearch(txt).text, /still filling/);
+    } finally { closeDb(db); }
+  } finally { fx.cleanup(); }
+});

@@ -10,7 +10,8 @@
 //   symbols  [{ ord, parent_ord|null, name, qual, kind, sig, sig_hash, body_hash, start_line, end_line }]  (lines 1-based)
 //   refs     [{ line, name, kind: 'call'|'ref'|'import', in_ord|null }]   (in_ord = ord of the innermost enclosing symbol)
 // A missing runtime or grammar, a size or time overrun or a parse failure gives parse 'idents-only' (or 'error') plus a
-// reason, with symbols and refs empty. Parser, runtime and compiled queries are reused across files per grammars dir.
+// reason, with symbols and refs empty. The reason says whose fault it is (indexer.mjs failureCause): 'size' and a parse error are the file's,
+// 'timeout' is the clock's, and 'runtime-missing', 'runtime-load: ...', 'grammar-missing', 'grammar-load: ...' are the machine's. Parser, runtime and compiled queries are reused across files per grammars dir.
 import { readFileSync } from 'node:fs';
 import { dirname, join, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -204,14 +205,15 @@ export async function parseFile(text, opts = {}) {
     const maxBytes = opts.maxBytes ?? MAX_PARSE_BYTES;
     if (Buffer.byteLength(text, 'utf8') > maxBytes) return identifiersOnly(text, 'size', language);
     const key = opts.dir || '';
-    const st = await loadRuntime(key, opts.dir, cfg);
+    let st;
+    try { st = await loadRuntime(key, opts.dir, cfg); } catch (e) { return identifiersOnly(text, `runtime-load: ${String((e && e.message) || e).slice(0, 140)}`, language, 'error'); }
     if (!st) return identifiersOnly(text, 'runtime-missing', language);
     const entry = await loadLanguage(st, language, spec.grammar, opts.dir, cfg);
     if (!entry) return identifiersOnly(text, 'grammar-missing', language);
     if (entry.error) return identifiersOnly(text, `grammar-load: ${entry.error}`, language);
     const deadline = Date.now() + (opts.timeoutMs ?? PARSE_TIMEOUT_MS);
     const cancel = () => Date.now() > deadline;
-    st.parser.setLanguage(entry.lang);
+    try { st.parser.setLanguage(entry.lang); } catch (e) { return identifiersOnly(text, `grammar-load: ${String((e && e.message) || e).slice(0, 140)}`, language, 'error'); }
     const tree = st.parser.parse(text, null, { progressCallback: cancel });
     if (!tree) { st.parser.reset(); return identifiersOnly(text, 'timeout', language); }
     try {

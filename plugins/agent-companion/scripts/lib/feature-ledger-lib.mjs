@@ -624,6 +624,19 @@ const CI_STOP = new Set(['code', 'index', 'mjs', 'node', 'search', 'find', 'grep
 const SEARCH_CMD = /(^|[\s;|&(])(grep|egrep|fgrep|rg|find|select-string|ag|ack)(\s|$)|\bgit\s+grep\b|\bls\s+-\w*R|\b(gci|get-childitem|dir)\b[^|]*-recurse/i;
 const CI_EDIT = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const ciTerms = (s) => { const out = []; for (const m of String(s || '').toLowerCase().matchAll(/[a-z_]\w{2,}/g)) { if (!CI_STOP.has(m[0]) && !out.includes(m[0])) out.push(m[0]); if (out.length >= 8) break; } return out; };
+// The words of a code-index call: what follows `code-index.mjs search`, flags and their values left out (never the script's own path).
+const CI_VALUE_FLAGS = /^--(kind|scope|limit|cursor|lang|path|budget|session|since|cwd|root)$/;
+function ciIndexQuery(cmd) {
+  const m = /code-index\.mjs["']?\s*([\s\S]*)$/.exec(cmd);
+  let rest = (m ? m[1] : '').replace(/^search\b/, '');
+  const toks = rest.match(/"[^"]*"|'[^']*'|\S+/g) || []; const keep = [];
+  for (let i = 0; i < toks.length; i++) {
+    if (CI_VALUE_FLAGS.test(toks[i])) { i++; continue; }
+    if (/^--/.test(toks[i])) continue;
+    keep.push(toks[i]);
+  }
+  return keep.join(' ');
+}
 const ciHash = (p) => { try { return typeof p === 'string' && p ? hashId(p) : null; } catch { return null; } };
 const ciLen = (c) => (typeof c === 'string' ? c.length : Array.isArray(c) ? c.reduce((n, x) => n + (typeof x === 'string' ? x.length : String(x?.text || '').length), 0) : 0);
 
@@ -651,7 +664,7 @@ export function ciCapture(rec, st) {
     else if (CI_EDIT.has(p.name)) { e.k = 'e'; e.f = ciHash(inp.file_path || inp.notebook_path); }
     else if (p.name === 'Bash' || p.name === 'PowerShell') {
       const cmd = String(inp.command || '');
-      if (/code-index\.mjs/.test(cmd)) { e.k = 'i'; e.w = ciTerms(cmd); } else if (SEARCH_CMD.test(cmd)) { e.k = 'g'; e.w = ciTerms(cmd); } else e.k = 'b';
+      if (/code-index\.mjs/.test(cmd)) { e.k = 'i'; e.w = ciTerms(ciIndexQuery(cmd)); } else if (SEARCH_CMD.test(cmd)) { e.k = 'g'; e.w = ciTerms(cmd); } else e.k = 'b';
     }
     st.ciIdx[p.id] = st.ci.length; st.ci.push(e);
   }
@@ -714,7 +727,7 @@ export function codeIndexGuards({ scan, rows }) {
   const act = (a) => (rows || []).filter((r) => r.action === a);
   let fb = 0; let fbOpp = 0;
   for (const r of act('query')) {
-    if (!(r.empty || r.ambiguous)) continue;
+    if (r.outcome === 'off' || r.outcome === 'error' || !(r.empty || r.ambiguous)) continue;
     fbOpp++;
     const cs = calls[sess(r)] || []; const i = ciNearest(cs, r._t, ['i', 'g']);
     if (i < 0) continue;

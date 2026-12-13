@@ -199,7 +199,7 @@ async function cmdSearch({ flags, pos }) {
     if (fr.partial && result.header) result.header = result.header.replace(/ (fresh|stale\(.*\))$/, ' partial');
     const text = flags.json ? JSON.stringify(result) : formatSearch(result, { budgetTokens: budget }).text;
     out(text);
-    row('query', { kind: result.kind, scope: result.scope, hits: result.total ?? result.hits.length, ambiguous: !!result.ambiguous, empty: !!result.empty, outcome: result.empty ? 'empty' : result.ambiguous ? 'ambiguous' : 'answered', has_more: !!result.has_more, out_chars: text.length, budget, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
+    row('query', { kind: result.kind, scope: result.scope, hits: result.total ?? result.hits.length, ambiguous: !!result.ambiguous, empty: !!result.empty, outcome: result.ok === false ? 'error' : result.empty ? 'empty' : result.ambiguous ? 'ambiguous' : 'answered', has_more: !!result.has_more, out_chars: text.length, budget, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
   } finally { closeDb(db); }
   return 0;
 }
@@ -252,7 +252,7 @@ async function cmdGrep(argv) {
     if (r.output?.length) writeSync(1, r.output);
     row('query', { kind: 'grep', scope: 'here', hits: r.matches.length, empty: !r.matches.length, outcome: r.matches.length ? 'answered' : 'empty', out_chars: r.output ? r.output.length : 0, ms: Date.now() - t0, source: 'rewrite', cmd: cmdKey(orig) });
     return r.exitCode;
-  } catch (e) { return execOriginal(orig, cwd, `error: ${String(e?.message || e).slice(0, 100)}`); }
+  } catch (e) { return execOriginal(orig, cwd, 'error'); }
 }
 
 // ---------- upkeep commands ----------

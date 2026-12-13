@@ -555,7 +555,8 @@ export function search(db, query, opts = {}) {
   res.empty = all.length === 0;
   if (res.empty) res.fallback = `no index matches; fall back to grep -rn "${q.replace(/"/g, '\\"')}" ${opts.path || '.'}`;
   // An empty definition or reference answer means nothing while symbols are off or still filling: say so (0.36.18 hid exactly this).
-  if (res.empty && (kind === 'def' || kind === 'refs' || kind === 'any')) res.symbolsNote = symbolsNote(db, opts);
+  // With hits the note comes only while the symbols are still filling (the answer may miss definitions not yet indexed); never otherwise.
+  if (kind === 'def' || kind === 'refs' || kind === 'any') { const n = symbolsNote(db, opts, !res.empty); if (res.empty || n) res.symbolsNote = n; }
 
   // enrich the page only: lessons count (defs) and snippets (text), then drop internals
   // "also in N worktrees" counts every live view of the repo carrying the blob, in scope or not
@@ -579,8 +580,8 @@ export function search(db, query, opts = {}) {
 }
 
 /** One line on why an empty symbol answer may be wrong ('' when symbols are on and complete, or when the state cannot be read). Never throws. */
-function symbolsNote(db, opts = {}) {
-  try { return symbolsState(db, { dir: opts.grammarsDir, cfg: opts.grammarsCfg }).hint || ''; } catch { return ''; }
+function symbolsNote(db, opts = {}, fillingOnly = false) {
+  try { const s = symbolsState(db, { dir: opts.grammarsDir, cfg: opts.grammarsCfg }); return fillingOnly && s.state !== 'filling' ? '' : s.hint || ''; } catch { return ''; }
 }
 
 // ---------- output ----------
@@ -629,6 +630,7 @@ export function formatSearch(result, opts = {}) {
   const head = [result.header];
   if (result.note) head.push(`note: ${result.note}`);
   if (result.symbolsNote) head.push(result.symbolsNote);
+  if (result.snapshotChanged) head.push('note: index changed since this cursor was issued; results may repeat or skip');
   if (result.transcriptsUnavailable) head.push(result.transcriptsNeedUpgrade ? 'note: transcript store needs upgrading (the next ingest does it)' : 'note: transcript store not built');
   const lines = [];
   let hits = result.hits;
