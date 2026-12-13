@@ -928,7 +928,7 @@ if (typeof document !== 'undefined') (() => {
     if (!ends.length) return;
     app.endAsk = { key: g.key || g.name, pid, items: ends.map((p) => ({ pid: p.pid, start: p.startedAt })), text, yes };
     paintGroupEnd(li);
-    const ctl = pid === null ? li.querySelector('.g-end') : li.querySelectorAll('.p-end').find((c) => c._pid === pid);
+    const ctl = pid === null ? li.querySelector('.g-end') : Array.from(li.querySelectorAll('.p-end')).find((c) => c._pid === pid);
     const no = ctl && ctl.querySelector('button[data-ask="no"]');
     if (no) no.focus({ preventScroll: true }); // the safe answer is the one with focus
   }
@@ -937,7 +937,7 @@ if (typeof document !== 'undefined') (() => {
     app.endAsk = null;
     if (li) paintGroupEnd(li);
     if (refocus && li && was) {
-      const ctl = was.pid === null ? li.querySelector('.g-end') : li.querySelectorAll('.p-end').find((c) => c._pid === was.pid);
+      const ctl = was.pid === null ? li.querySelector('.g-end') : Array.from(li.querySelectorAll('.p-end')).find((c) => c._pid === was.pid);
       const b = (ctl && ctl.querySelector('.end-btns button')) || li.querySelector('summary');
       if (b) b.focus({ preventScroll: true });
     }

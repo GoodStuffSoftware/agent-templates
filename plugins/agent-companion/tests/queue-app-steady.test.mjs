@@ -94,27 +94,43 @@ function makeDom() {
     && q.attrs.every(([, k, v]) => (k.startsWith('data-') ? n.dataset[k.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase())] : n.getAttribute(k)) === v);
   const chain = (n, qs) => hit(n, qs[qs.length - 1]) && (qs.length === 1 || up(n.parentNode, qs.slice(0, -1)));
   const up = (n, qs) => { for (let a = n; a && a.nodeType === 1; a = a.parentNode) if (chain(a, qs)) return true; return false; };
+  // Lists as a browser gives them: length, index, item and an iterator. A NodeList (querySelectorAll,
+  // childNodes) also has forEach, keys, values and entries; an HTMLCollection (children) does not.
+  // No find, map, filter or indexOf: the page must use Array.from first.
+  class HtmlCollection {
+    constructor(items) { items.forEach((x, i) => { this[i] = x; }); Object.defineProperty(this, 'length', { value: items.length }); Object.defineProperty(this, '_a', { value: items }); }
+    item(i) { return this._a[i] || null; }
+    [Symbol.iterator]() { return this._a[Symbol.iterator](); }
+  }
+  class NodeList extends HtmlCollection {
+    forEach(f, t) { this._a.forEach((x, i) => f.call(t, x, i, this)); }
+    keys() { return this._a.keys(); }
+    values() { return this._a.values(); }
+    entries() { return this._a.entries(); }
+  }
   class Node {
-    constructor(tag) { this.nodeType = tag === '#text' ? 3 : 1; this.tagName = tag.toUpperCase(); this.childNodes = []; this.parentNode = null; this.dataset = {}; this.style = {}; this.attrs = {}; this.className = ''; this.id = ''; this.hidden = false; this._t = ''; this.listeners = {}; }
-    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
-    get firstChild() { return this.childNodes[0] || null; }
-    get firstElementChild() { return this.children[0] || null; }
-    get previousElementSibling() { const c = this.parentNode ? this.parentNode.children : []; return c[c.indexOf(this) - 1] || null; }
-    get nextElementSibling() { const c = this.parentNode ? this.parentNode.children : []; return c[c.indexOf(this) + 1] || null; }
+    constructor(tag) { this.nodeType = tag === '#text' ? 3 : 1; this.tagName = tag.toUpperCase(); this._c = []; this.parentNode = null; this.dataset = {}; this.style = {}; this.attrs = {}; this.className = ''; this.id = ''; this.hidden = false; this._t = ''; this.listeners = {}; }
+    get childNodes() { return new NodeList(this._c.slice()); }
+    get children() { return new HtmlCollection(this._c.filter((c) => c.nodeType === 1)); }
+    get firstChild() { return this._c[0] || null; }
+    get lastChild() { return this._c[this._c.length - 1] || null; }
+    get firstElementChild() { return this._c.find((c) => c.nodeType === 1) || null; }
+    get previousElementSibling() { const c = this.parentNode ? this.parentNode._c.filter((x) => x.nodeType === 1) : []; return c[c.indexOf(this) - 1] || null; }
+    get nextElementSibling() { const c = this.parentNode ? this.parentNode._c.filter((x) => x.nodeType === 1) : []; return c[c.indexOf(this) + 1] || null; }
     get classList() { return { contains: (c) => this.className.split(/\s+/).includes(c), add: (c) => { this.className = `${this.className} ${c}`.trim(); }, remove: (c) => { this.className = this.className.split(/\s+/).filter((x) => x !== c).join(' '); } }; }
     get isConnected() { let n = this; while (n.parentNode) n = n.parentNode; return n === doc.documentElement; }
-    get textContent() { return this.nodeType === 3 ? this._t : this.childNodes.map((c) => c.textContent).join(''); }
+    get textContent() { return this.nodeType === 3 ? this._t : this._c.map((c) => c.textContent).join(''); }
     set textContent(v) { this.replaceChildren(...(v === '' ? [] : [doc.createTextNode(String(v))])); }
     appendChild(c) { return this.insertBefore(c, null); }
     append(...cs) { for (const c of cs) this.appendChild(typeof c === 'string' ? doc.createTextNode(c) : c); }
-    insertBefore(c, ref) { if (c.parentNode) c.remove(); c.parentNode = this; const i = ref ? this.childNodes.indexOf(ref) : -1; if (i < 0) this.childNodes.push(c); else this.childNodes.splice(i, 0, c); return c; }
-    replaceChildren(...cs) { for (const c of this.childNodes) c.parentNode = null; this.childNodes = []; this.append(...cs); }
-    remove() { if (this.parentNode) this.parentNode.childNodes.splice(this.parentNode.childNodes.indexOf(this), 1); this.parentNode = null; }
-    after(c) { this.parentNode.insertBefore(c, this.nextSibling()); }
-    nextSibling() { const c = this.parentNode.childNodes; return c[c.indexOf(this) + 1] || null; }
+    insertBefore(c, ref) { if (c.parentNode) c.remove(); c.parentNode = this; const i = ref ? this._c.indexOf(ref) : -1; if (i < 0) this._c.push(c); else this._c.splice(i, 0, c); return c; }
+    replaceChildren(...cs) { for (const c of this._c) c.parentNode = null; this._c = []; this.append(...cs); }
+    remove() { if (this.parentNode) this.parentNode._c.splice(this.parentNode._c.indexOf(this), 1); this.parentNode = null; }
+    after(c) { this.parentNode.insertBefore(c, this.nextSibling); }
+    get nextSibling() { const c = this.parentNode._c; return c[c.indexOf(this) + 1] || null; }
     contains(n) { for (let x = n; x; x = x.parentNode) if (x === this) return true; return false; }
     closest(sel) { const qs = rx(sel.split(',')[0]); for (let n = this; n && n.nodeType === 1; n = n.parentNode) if (chain(n, qs)) return n; return null; }
-    querySelectorAll(sel) { const qs = rx(sel); const out = []; const walk = (n) => { for (const c of n.childNodes) { if (c.nodeType === 1) { if (chain(c, qs)) out.push(c); walk(c); } } }; walk(this); return out; }
+    querySelectorAll(sel) { const qs = rx(sel); const out = []; const walk = (n) => { for (const c of n._c) { if (c.nodeType === 1) { if (chain(c, qs)) out.push(c); walk(c); } } }; walk(this); return new NodeList(out); }
     querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
     setAttribute(k, v) { this.attrs[k] = String(v); }
     getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
@@ -163,7 +179,7 @@ test('the page draws a reading with running, waiting and paused jobs, and the sa
   assert.equal(doc.getElementById('running').children.length, 1);
   assert.equal(doc.body.dataset.state, 'ok', 'the page left "loading"');
   const first = wait.children[0];
-  const labels = first.querySelectorAll('.ctl-btns button').map((b) => b.textContent);
+  const labels = Array.from(first.querySelectorAll('.ctl-btns button')).map((b) => b.textContent);
   assert.deepEqual(labels, ['Move down', 'Pause'], 'the first waiting job has its buttons');
   assert.equal(first.querySelector('details').children[1].className, 'ctl', 'the buttons come right after the heading');
   const paused = wait.children[1];
@@ -210,13 +226,13 @@ const cancelReading = (at, extra = {}) => {
   r.waiting[0].actions.cancel = act('Cancel');
   return { ...r, ...extra };
 };
-const btnOf = (li, text) => li.querySelectorAll('button').find((b) => b.textContent === text);
+const btnOf = (li, text) => Array.from(li.querySelectorAll('button')).find((b) => b.textContent === text);
 
 test('Cancel is the last button; it opens the question in the row with focus on "Keep it"', async () => {
   const t = boot(cancelReading(2000));
   await t.settle();
   const row = t.wait.children[0];
-  const labels = row.querySelectorAll('.ctl-btns button').map((b) => b.textContent);
+  const labels = Array.from(row.querySelectorAll('.ctl-btns button')).map((b) => b.textContent);
   assert.deepEqual(labels, ['Move down', 'Pause', 'Cancel'], 'Cancel comes last');
   assert.ok(row.querySelector('.ctl-btns button[data-act="cancel"]').className.split(/\s+/).includes('btn-cancel'));
   assert.equal(row.querySelector('.ctl-ask').hidden, true);
@@ -415,7 +431,7 @@ test('a cut list says how many of how many; End on one process sends that one', 
   await t.click(endBtn(li, '.g-end'));
   assert.match(li.querySelector('.g-end .ask-text').textContent, /^End 40 of 45 processes of big\?.*shows only 40 of 45; the other 5 are not touched\./);
   await t.click(btnOf(li.querySelector('.g-end'), 'Keep it'));
-  const one = li.querySelectorAll('.p-end').find((c) => c._pid === 2);
+  const one = Array.from(li.querySelectorAll('.p-end')).find((c) => c._pid === 2);
   await t.click(one.querySelector('.end-btns button'));
   assert.match(one.querySelector('.ask-text').textContent, /^End p2\.exe \(process 2\)\? It uses 100 MB of memory and 1 core now\. It stops at once/);
   await t.click(one.querySelector('button[data-ask="yes"]'));
@@ -478,14 +494,45 @@ test('view only has no End button and no question', async () => {
   await t.settle();
   const li = t.doc.getElementById('groups').children[0];
   assert.equal(li.querySelector('.g-end').hidden, true);
-  assert.ok(li.querySelectorAll('.p-end').every((c) => c.hidden));
+  assert.ok(Array.from(li.querySelectorAll('.p-end')).every((c) => c.hidden));
 });
 
 test('a protected process has no End button and says why', async () => {
   const t = boot(reading(2000), {}, outsideView([group('app:a', [proc(1), proc(2, { protected: true, why: 'Security software.' })])]));
   await t.settle();
   const li = t.doc.getElementById('groups').children[0];
-  const c2 = li.querySelectorAll('.p-end').find((c) => c._pid === 2);
+  const c2 = Array.from(li.querySelectorAll('.p-end')).find((c) => c._pid === 2);
   assert.equal(c2.hidden, true);
-  assert.equal(li.querySelectorAll('.pprot').find((x) => x.textContent).textContent, 'Protected: Security software.');
+  assert.equal(Array.from(li.querySelectorAll('.pprot')).find((x) => x.textContent).textContent, 'Protected: Security software.');
+});
+
+test('a process question takes focus on "Keep it", Escape closes it and lets the held reading in', async () => {
+  const t = boot(reading(2000), {}, outsideView([group('app:a', [proc(1), proc(2)]), group('app:b', [proc(3)])]));
+  await t.settle();
+  const list = t.doc.getElementById('groups');
+  const li = list.children[0];
+  const one = Array.from(li.querySelectorAll('.p-end')).find((c) => c._pid === 2);
+  await t.click(one.querySelector('.end-btns button'));
+  assert.equal(t.doc.activeElement.textContent, 'Keep it', 'a process question puts focus on the safe answer');
+  t.state.outside = outsideView([group('app:b', [proc(3)]), group('app:a', [proc(1), proc(2)])], 9000);
+  await t.pollOut();
+  assert.equal(list.children[0], li, 'held while the question is open');
+  one.querySelector('.ctl-ask').listeners.keydown[0]({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  assert.equal(one.querySelector('.ctl-ask').hidden, true, 'Escape closes the question');
+  assert.equal(t.doc.activeElement, one.querySelector('.end-btns button'), 'focus returns to the End button');
+});
+
+test('the stand-in lists are as strict as a browser: no find, map or filter on them', () => {
+  const doc = makeDom();
+  const ul = doc.getElementById('groups');
+  ul.append(doc.createElement('li'));
+  for (const l of [ul.children, ul.childNodes, ul.querySelectorAll('li')]) {
+    assert.equal(l.length, 1);
+    assert.equal(typeof l.find, 'undefined');
+    assert.equal(typeof l.map, 'undefined');
+    assert.equal(typeof l.filter, 'undefined');
+    assert.equal(typeof l.item, 'function');
+  }
+  assert.equal(typeof ul.children.forEach, 'undefined', 'an HTMLCollection has no forEach');
+  assert.equal(typeof ul.childNodes.forEach, 'function');
 });
