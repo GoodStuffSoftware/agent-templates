@@ -691,7 +691,14 @@ function outcomeEstimate({ treated, control, ids, o, reviews, costPct, total, n 
   // reviews: a count, or the times of the session's review rows (only those from the starting moment on count)
   const nRev = (s) => { const v = reviews.get(ids.get(s)); return Array.isArray(v) ? v.filter((t) => t >= (s.from ?? -Infinity)).length : v || 0; };
   const inc = (arm) => (rate ? arm.filter((s) => nRev(s) > 0) : arm);
-  const t = inc(treated); const c = inc(control); const both = [...t, ...c];
+  // One set decides the trial: the sessions of projects that have such sessions in both groups (the only ones the interval can use).
+  // For a rate that set is the reviewed sessions of those projects, and every figure below comes from it. A count keeps all its
+  // sessions for the estimate; only its event_sessions is counted on the paired set.
+  const t0 = inc(treated); const c0 = inc(control);
+  const pT = new Set(t0.map((s) => s.proj)); const pC = new Set(c0.map((s) => s.proj));
+  const inBoth = (s) => pT.has(s.proj) && pC.has(s.proj);
+  const t = rate ? t0.filter(inBoth) : t0; const c = rate ? c0.filter(inBoth) : c0; const both = [...t, ...c];
+  const eventSessions = [...t0, ...c0].filter((s) => inBoth(s) && cnt(s) > 0).length;
   const events = sum(both.map(cnt)); const meas = sum(both.map(uni));
   const measured = events > 0 && meas > 0; const unit = measured ? meas / events : o.unitsPer;
   const meanRev = rate && both.length ? meanOf(both.map(nRev)) : 1;
@@ -705,7 +712,7 @@ function outcomeEstimate({ treated, control, ids, o, reviews, costPct, total, n 
   const sv = { share_pct: share(sc(d.diff)), lo_pct: share(sc(d.lo)), hi_pct: share(sc(d.hi)) };
   const net = (x) => (x == null ? null : x - costPct);
   return {
-    counter, event_sessions: both.filter((s) => cnt(s) > 0).length, report_only: !!o.placeholder, kind: rate ? 'rate' : 'count', unit_each: unit, unit_source: measured ? 'measured' : 'registry', treated_n: t.length, control_n: c.length,
+    counter, event_sessions: eventSessions, report_only: !!o.placeholder, kind: rate ? 'rate' : 'count', unit_each: unit, unit_source: measured ? 'measured' : 'registry', treated_n: t.length, control_n: c.length,
     treated_mean: d.treated_mean, control_mean: d.control_mean, control_units: sc(d.control_mean), diff: sc(d.diff), lo: sc(d.lo), hi: sc(d.hi),
     saving: sv, cost_pct: costPct, net: { share_pct: net(sv.share_pct), lo_pct: net(sv.lo_pct), hi_pct: net(sv.hi_pct) },
   };
@@ -743,8 +750,12 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
     // A driving rate (review_fix) compares only the sessions that had a review: maturity counts those treated sessions.
     // Only projects with sessions in both groups feed the interval, so only their sessions count; each group needs the same minimum.
     const projT = new Set(treated.map((s) => s.proj)); const projC = new Set(control.map((s) => s.proj));
-    const paired = { treated: treated.filter((s) => projC.has(s.proj)).length, control: control.filter((s) => projT.has(s.proj)).length };
-    const nT = driven && oc.kind === 'rate' ? oc.treated_n : paired.treated; const nC = driven && oc.kind === 'rate' ? oc.control_n : paired.control;
+    // A driving rate counts the reviewed sessions of projects with reviewed sessions in both groups (outcomeEstimate); `paired` carries
+    // the set that decides, so the reason, the status line, the page and the entry show the numbers the minimum and the interval use.
+    const rateSet = driven && oc.kind === 'rate';
+    const paired = rateSet ? { treated: oc.treated_n, control: oc.control_n }
+      : { treated: treated.filter((s) => projC.has(s.proj)).length, control: control.filter((s) => projT.has(s.proj)).length };
+    const nT = paired.treated; const nC = paired.control;
     const enough = nT >= minTreated && nC >= minTreated;
     // can the sample show an effect of the size that matters? (trialPower); the driver's own interval, in units per session
     // the default size is a share of a normal session's usage, also when an outcome counter drives (its own mean is only part of a session)
