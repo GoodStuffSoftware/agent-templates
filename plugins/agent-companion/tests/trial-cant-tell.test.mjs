@@ -195,3 +195,78 @@ test('d: a trial driven by an outcome counter takes the default size from a norm
   assert.equal(e.power.size_source, 'default');
   assert.ok(Math.abs(e.power.size - 0.02 * 100) < 1e-9, `2% of a 100-unit session, got ${e.power.size}`);
 });
+
+// Rare events: a counter that is 0 in nearly every session cannot be measured by resampling it.
+function counterSample({ nT = 14, nC = 111, feature = 'poll_guard', counter = 'noop_wakes', treatedCounts = () => 0, controlCounts = () => 0, usage = 100 } = {}) {
+  const map = new Map(); const rows = [];
+  const add = (arm, i, count) => {
+    const s = sess(PROJ[i % 4], usage); s.outcomes = { [counter]: { count, units: 0 } }; if (count) s.ev.out.push([AT + MIN, counter, count, 0]); const sid = `${arm}-${i}`; map.set(sid, s);
+    rows.push({ v: 2, rev: 2, session_id: sid, feature, arm, base: 'true', mode: arm === 'holdout' ? 'false' : 'true', _t: AT });
+  };
+  for (let i = 0; i < nT; i++) add('holdout', i, treatedCounts(i));
+  for (let i = 0; i < nC; i++) add('control', i, controlCounts(i));
+  const total = (nT + nC) * usage;
+  return { scan: { sessions: map, injections: [], totalUnits: total, files: 1, denyRows: [] }, rows, total };
+}
+const counterEstimate = (s, minTreated = 14, cost = 0.5) => holdoutEstimates({ scan: s.scan, rows: s.rows, total: s.total, costOf: () => cost, minTreated })[0];
+
+test('rare: the polling guard, 14 held-out and 111 normal sessions, the counter 0 everywhere: can\'t tell, no invented number', () => {
+  const e = counterEstimate(counterSample());
+  assert.equal(e.treated_n, 14); assert.equal(e.control_n, 111);
+  assert.equal(e.net.driver, 'outcome');
+  assert.equal(e.status, 'cant-tell', 'the starting commit says negative: only the cost is left');
+  assert.equal(e.mature, false);
+  assert.match(e.reason, /the event was seen in 0 sessions; at least 5 are needed/);
+  assert.equal(e.power.mde, null, 'no smallest difference of 0');
+  assert.equal(e.power.powered, false);
+  assert.equal(e.power.note, null, 'no needs-a-look note');
+  assert.doesNotMatch(e.reason, /smallest difference this sample can show is 0/);
+});
+
+test('rare: status line, table and page carry the reason and no zero difference; nothing is marked', () => {
+  const s = counterSample({ nT: 30 }); // 30 held-out sessions: the ledger's own minimum
+  const telemetry = { denials: [], bashTail: [], readDedupe: [], holdout: s.rows };
+  const ledger = buildLedger({ scan: s.scan, telemetry, since: AT - 14 * 864e5, until: AT + 14 * 864e5 });
+  const f = ledger.features.find((x) => x.id === 'poll_guard');
+  assert.equal(f.status, 'cant-tell');
+  assert.match(f.status_reason, /the event was seen in 0 sessions; at least 5 are needed/);
+  assert.equal(f.needs_look, undefined);
+  assert.equal(f.deprecation.candidate, false);
+  assert.equal(f.holdout.power.mde, null);
+  assert.equal(f.holdout.mature, false);
+  assert.notEqual(f.net?.method, 'holdout', 'no holdout figure is carried as the net');
+  assert.match(renderTable(ledger), /seen in 0 sessions/);
+  const html = renderHtml(ledger);
+  assert.match(html, /seen in 0 sessions/);
+  assert.doesNotMatch(html, /Needs a look/);
+  assert.doesNotMatch(renderTable(ledger) + html, /smallest difference this sample can show is 0\b/);
+});
+
+test('rare: four sessions with an event is too few (named), five is enough to give a verdict', () => {
+  const four = counterEstimate(counterSample({ treatedCounts: (i) => (i < 2 ? 3 : 0), controlCounts: (i) => (i < 2 ? 1 : 0) }));
+  assert.equal(four.status, 'cant-tell');
+  assert.match(four.reason, /the event was seen in 4 sessions; at least 5 are needed/);
+  assert.equal(four.power.needed_treated, null);
+  const five = counterEstimate(counterSample({ treatedCounts: (i) => (i < 3 ? 3 : 0), controlCounts: (i) => (i < 2 ? 1 : 0) }));
+  assert.doesNotMatch(five.reason, /the event was seen in/);
+});
+
+test('rare: a counter with enough events and a clear difference still gives a win or a loss', () => {
+  const win = counterEstimate(counterSample({ nT: 40, nC: 40, treatedCounts: (i) => 5 + (i % 3), controlCounts: (i) => i % 3 }), 30, 0);
+  assert.equal(win.status, 'proven'); assert.equal(win.mature, true);
+  const lose = counterEstimate(counterSample({ nT: 40, nC: 40, treatedCounts: (i) => i % 3, controlCounts: (i) => 5 + (i % 3) }), 30, 0);
+  assert.equal(lose.status, 'negative'); assert.equal(lose.mature, true);
+});
+
+test('rare: a trial driven by usage is unchanged, and a trial with no event count is not held back', () => {
+  const p = lib.trialPower({ diff: 1, lo: -5, hi: 7, controlMean: 100, nT: 30, minTreated: 20 });
+  assert.equal(p.mde, 6); assert.equal(p.rare, null);
+  assert.equal(estimate(sample(-200), () => SIZE_COST).status, 'cant-tell');
+  const w = estimate(sample(-200, { spread: 5 }), () => ({ value: 50, source: 'cost' }));
+  assert.equal(w.status, 'negative'); assert.equal(w.mature, true);
+});
+
+test('rare: any interval without width says can\'t tell and shows no smallest difference', () => {
+  const p = lib.trialPower({ diff: 0, lo: 0, hi: 0, controlMean: 100, nT: 30, minTreated: 20 });
+  assert.equal(p.powered, false); assert.equal(p.mde, null); assert.equal(p.flat, true); assert.equal(p.note, null);
+});
