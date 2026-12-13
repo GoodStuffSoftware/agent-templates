@@ -158,6 +158,33 @@ test('the page is served from a fixed list; the page needs no key', async () => 
   } finally { await t.done(); }
 });
 
+test('/favicon.ico answers 204 with no key, but still only to a local Host', async () => {
+  const t = await boot();
+  try {
+    const r = await req(t.srv, { path: '/favicon.ico', key: null });
+    assert.equal(r.status, 204);
+    assert.equal(r.body, '');
+    assert.equal(r.headers['cache-control'], 'no-store');
+    assert.equal((await req(t.srv, { path: '/favicon.ico', key: null, host: 'evil.example' })).status, 403);
+    assert.equal((await req(t.srv, { path: '/favicon.ico', key: null, method: 'POST' })).status, 405);
+  } finally { await t.done(); }
+});
+
+test('/api/here has no end of its own: it stays open past idleMs while the window is there', async () => {
+  const t = await boot({ idleMs: 100, startMs: 100 });
+  try {
+    let ended = false;
+    const r = http.request({ host: '127.0.0.1', port: t.srv.port, path: '/api/here', headers: { Host: `127.0.0.1:${t.srv.port}`, 'x-queue-key': KEY }, agent: false }, (res) => {
+      res.resume(); res.on('end', () => { ended = true; }); res.on('close', () => { ended = true; });
+    });
+    r.on('error', () => { ended = true; }); r.end();
+    await new Promise((x) => setTimeout(x, 600));
+    assert.equal(ended, false, 'still open well past idleMs and startMs');
+    assert.equal(await refused(t.srv.port), false);
+    r.destroy();
+  } finally { await t.done(); }
+});
+
 test('an unknown path is 404 and no path form reaches outside the page folder', async () => {
   const t = await boot();
   try {

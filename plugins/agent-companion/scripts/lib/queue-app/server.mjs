@@ -162,6 +162,11 @@ export function startQueueServer({
       return send(res, 404, { ok: false, error: 'Not found.' });
     }
 
+    if (pathname === '/favicon.ico') { // the browser asks for it by itself: an empty answer, no key, no file
+      res.writeHead(204, SECURITY_HEADERS);
+      return res.end();
+    }
+
     const entry = PAGE_FILES.get(pathname); // exact names only: no decoding, no joining of request text
     if (!entry) return send(res, 404, { ok: false, error: 'Not found.' });
     let body;
