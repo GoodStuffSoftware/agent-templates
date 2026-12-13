@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import {
-  planCancel, chunkEntries, createRunControl, cancelFile, slowFile, ctlFile, cancelMessage, whySentence, WHY, CANCEL_EXIT,
+  planCancel, chunkEntries, createRunControl, CANCEL_WAIT_MAX_MS, cancelFile, slowFile, ctlFile, cancelMessage, whySentence, WHY, CANCEL_EXIT,
 } from '../scripts/lib/run-control.mjs';
 import { processSnapshot } from '../scripts/lib/reaper.mjs';
 
@@ -107,7 +107,7 @@ function harness(opts = {}) {
       });
     },
     setSlow: opts.noSetSlow ? null : async (on) => { slowCalls.push(on); if (opts.slowFails?.length) return opts.slowFails.shift() ? false : true; return true; },
-    wrapperPid: WRAPPER, never: [], now: () => T0 + 5000, setTimer: (fn, ms, o) => { const t = { fn, ms, ref: o?.ref === true }; timers.push(t); return t; },
+    wrapperPid: WRAPPER, never: [], now: opts.now ?? (() => T0 + 5000), ...(opts.waitMaxMs != null ? { waitMaxMs: opts.waitMaxMs } : {}), setTimer: (fn, ms, o) => { const t = { fn, ms, ref: o?.ref === true }; timers.push(t); return t; },
     clearTimer: (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); }, log: (m) => logs.push(m),
   });
   const fire = async () => { const t = timers.shift(); assert.ok(t, 'a timer is armed'); t.fn(); await flush(); };
@@ -509,4 +509,40 @@ test('a failed .ctl write is made good at the next check; a limited job shows it
     assert.equal(c.slow, true, 'the page can offer normal speed');
     assert.deepEqual(h.slowCalls, [true], 'the cap was not applied twice');
   } finally { h.done(); }
+});
+
+// ---------------------------------------------------------------- finding 4: the wait has an upper bound
+
+test('cancel: processes it cannot end are waited for at most the limit (10 minutes), then settled() resolves and .ctl reports what is left', async () => {
+  assert.equal(CANCEL_WAIT_MAX_MS, 10 * 60_000);
+  let t = T0 + 5000;
+  const h = harness({ now: () => t });
+  try {
+    h.rc.start(); h.ask();
+    h.world.deny.add(320);
+    await h.fire();
+    let s = false; h.rc.settled().then(() => { s = true; });
+    await flush(); assert.equal(s, false, 'inside the limit it keeps waiting');
+    t += CANCEL_WAIT_MAX_MS - 10_000;
+    await h.fire(); await flush(); assert.equal(s, false);
+    t += 20_000;
+    await h.fire(); await flush();
+    assert.equal(s, true, 'past the limit it resolves');
+    assert.equal(h.rc.gaveUp, true);
+    assert.deepEqual(ctl(h.dir, 'a1').left, [{ pid: 320, name: 'node.exe' }]);
+    assert.equal(h.timers.length, 0, 'no more passes');
+    let again = false; h.rc.settled().then(() => { again = true; }); await flush();
+    assert.equal(again, true, 'a later settled() resolves at once');
+  } finally { h.done(); }
+  // a table that cannot be read counts the same
+  let u = T0 + 5000;
+  const g = harness({ now: () => u, endNull: true });
+  try {
+    g.rc.start(); g.ask();
+    await g.fire();
+    u += CANCEL_WAIT_MAX_MS + 1;
+    let s = false; g.rc.settled().then(() => { s = true; });
+    await g.fire(); await flush();
+    assert.equal(s, true);
+  } finally { g.done(); }
 });

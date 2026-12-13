@@ -37,7 +37,7 @@ import {
   BOX, NAME_RE, loadRules, classOf, ruleOf, limitsFor, parseRam, slowCapOf, sampleTree, claudeHome, processTable, listeningPorts, msysLinks,
 } from './lib/resource-rules.mjs';
 import { startHelper, sharedSnapshot, makeJobMeter, nativeFallbackReason, endProcessesOnce } from './lib/win-proc.mjs';
-import { createRunControl, cancelMessage, CONTROL_SIDE_EXTS } from './lib/run-control.mjs';
+import { createRunControl, cancelMessage, CONTROL_SIDE_EXTS, CANCEL_WAIT_MAX_MS } from './lib/run-control.mjs';
 import { collectJobsReport, formatJobs, JOB_ROWS_DEFAULT } from './lib/lease-jobs.mjs';
 import { readTree } from './lib/reaper.mjs';
 import { opt } from '../hooks/lib/context.mjs';
@@ -298,6 +298,25 @@ function cancelExit(e, err) {
 function cancelRunExit(at, err) {
   err(cancelMessage(at));
   return CANCEL_EXIT;
+}
+
+/**
+ * The wait for a cancelled job's last process (the child is gone). A signal during it ends the wrapper at once, without
+ * releasing anything: the ledger's rule for a dead wrapper then keeps the lease until the job's processes are gone or its limit
+ * passes. Nothing cancelled: settled() resolves at once and no handler stays.
+ */
+export async function waitForControl(control, { proc = process, exit = (c) => process.exit(c) } = {}) {
+  if (!control) return;
+  control.childGone();
+  const hs = [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]].map(([s, c]) => [s, () => exit(c)]);
+  for (const [s, h] of hs) proc.on(s, h);
+  try { await control.settled(); } catch { /* settled never rejects */ } finally { for (const [s, h] of hs) proc.off(s, h); }
+}
+/** One line for what a cancelled job still has after the wait hit its limit, or null when nothing is left. */
+export function giveUpNote(left) {
+  if (!Array.isArray(left) || !left.length) return null;
+  const names = left.slice(0, 5).map((l) => `${l.name || 'process'} (pid ${l.pid})`).join(', ');
+  return `resource-queue: the cancelled job still had ${left.length} process${left.length === 1 ? '' : 'es'} after ${CANCEL_WAIT_MAX_MS / 60_000} minutes that could not be ended: ${names}${left.length > 5 ? ', ...' : ''}. The lease is released; check them by hand.`;
 }
 
 /**
@@ -592,9 +611,8 @@ export async function runUnderQueue({
     } catch { control = null; }
   }
   const controlDone = async () => { // the child is gone, or never ran: a cancelled job's last process must be gone before anything is released
-    if (!control) return;
-    control.childGone();
-    try { await control.settled(); } catch { /* settled never rejects */ }
+    await waitForControl(control, { exit: io.controlExit ?? ((c) => process.exit(c)) });
+    if (control?.gaveUp) { const note = giveUpNote(control.left); if (note) err(note); }
   };
   const controlEnd = () => { // the very end: the files the control and its requests left (the ledger removes them too; either is enough)
     try { control?.stop(); } catch { /* best effort */ }
@@ -700,7 +718,8 @@ export async function runUnderQueue({
     stopped = true;
     clearTimeout(reapTimer);
     // A cancel waits here until a fresh reading shows no process of the job left: the job meter and the helper stay up for it,
-    // and the lease is released only after it.
+    // and the lease is released only after it. The forwarders to the dead child go first: a signal now ends the wrapper (waitForControl).
+    if (control?.cancelled) for (const [s, h] of handlers) process.off(s, h); // an untouched job keeps them as before
     await controlDone();
     // jobReap: one last job read and one last tick record before the helper closes, so a daemon started since the last
     // tick is a reap target too. Best effort; without it the record is as of the last tick.

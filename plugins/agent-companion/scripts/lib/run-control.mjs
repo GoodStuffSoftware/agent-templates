@@ -20,6 +20,7 @@ export const PASS_BURST = 3; // passes in a row, with no wait, while the last on
 export const MAX_END_ARG_CHARS = 30_000; // the Windows command line limit is 32767; win-proc uses the same figure
 const RENAME_RETRIES = 3;
 const pauseSync = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* no wait */ } };
+export const CANCEL_WAIT_MAX_MS = 10 * 60_000; // the most a cancelled job's wrapper waits for processes it cannot end (the ledger's own limit)
 export const MEMBERS_MAX_AGE_MS = 60_000; // last known members older than this are not used without the helper
 
 export const cancelFile = (dir, id) => join(dir, `lease-${id}.cancel`);
@@ -152,7 +153,7 @@ const DONE = new Set(['ended', 'gone', 'other_start', 'not_in_job']); // the pro
  */
 export function createRunControl({
   dir, id, startedAt = 0, helper = null, job = null, snapshot, endProcesses, setSlow = null, slowCores = null, never = [],
-  wrapperPid = process.pid, platform = process.platform, now = Date.now,
+  wrapperPid = process.pid, platform = process.platform, now = Date.now, waitMaxMs = CANCEL_WAIT_MAX_MS,
   setTimer = (fn, ms, o) => { const t = setTimeout(fn, ms); if (o?.ref !== true) t.unref?.(); return t; }, clearTimer = (t) => clearTimeout(t),
   log = () => {},
 } = {}) {
@@ -180,6 +181,8 @@ export function createRunControl({
   let everTargeted = false; // a pass has found something to end in this cancel
   let settledOnce = false; // the last pass found no target: settled() resolves at once until a pass finds one again
   let refusal = null; // the code of the last refusal, shown in .ctl
+  let acceptedAt = 0; // when the cancel was accepted: the wait for processes that will not end is bounded from here
+  let gaveUp = false; // the wait hit its limit: what is left is reported in .ctl, settled() resolves, no more passes
 
   const whyCancel = () => (platform !== 'win32' ? WHY.notWindows : (!helper || !job?.name) ? WHY.noJob : null);
   const whySlow = () => (platform !== 'win32' ? WHY.notWindows : (!helper || !job?.name) ? WHY.noJob : typeof setSlow !== 'function' ? WHY.noSlow : slowRefused ? WHY.slowRefused : null);
@@ -242,7 +245,7 @@ export function createRunControl({
 
   function accept(v) {
     cancelled = true; cancelAt = v.at; req = v.at; answered = String(v.at);
-    state = CTL_STATES.cancelling; left = []; refusal = null; everTargeted = false; settledOnce = false;
+    state = CTL_STATES.cancelling; left = []; refusal = null; everTargeted = false; settledOnce = false; acceptedAt = now(); gaveUp = false;
     writeCtl();
   }
 
@@ -324,6 +327,11 @@ export function createRunControl({
       settledOnce = true; writeCtl(); resolveWaiters(); return;
     }
     settledOnce = false;
+    if (now() - acceptedAt >= waitMaxMs) { // never kept for ever: report what is left and let the wrapper release
+      gaveUp = true; settledOnce = true;
+      log(`run-control: gave up waiting after ${Math.round(waitMaxMs / 1000)} s; ${left.length} process(es) left`);
+      writeCtl(); resolveWaiters(); return;
+    }
     if (n < 0) log('run-control: processes could not be read; trying again');
     writeCtl();
     if (n > 0 && burst + 1 < PASS_BURST) { burst += 1; await runPasses(); return; }
@@ -388,6 +396,9 @@ export function createRunControl({
     get cancelled() { return cancelled; },
     /** The `at` of the accepted request (for cancelMessage), or null. */
     get cancelAt() { return cancelAt; },
+    /** True when the wait hit its limit with processes left; `left` then names them. */
+    get gaveUp() { return gaveUp; },
+    get left() { return left.map((l) => ({ ...l })); },
     /** Resolves when a fresh reading shows no target left, or at once when nothing was cancelled. */
     settled() {
       if (!cancelled || stopped) return Promise.resolve();
