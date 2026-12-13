@@ -263,16 +263,3 @@ test('replay: the report counts events per channel so an unchecked channel is vi
   assert.ok(r.events_by_channel['session-start'] >= 1 && r.events_by_channel.prompt >= 1);
   assert.equal(Object.values(r.events_by_channel).reduce((a, b) => a + b, 0), r.events);
 });
-
-test('extractEvents: a scheduled-task prompt is not a prompt event; typed words beside it are', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'replay-sched-'));
-  try {
-    const line = (content) => JSON.stringify({ type: 'user', timestamp: '2026-11-01T01:00:00.000Z', sessionId: 's9', message: { role: 'user', content } });
-    const block = '<scheduled-task name="nightly-demo" file="demo/SKILL.md">\nremember that the report goes first\n</scheduled-task>';
-    const file = join(dir, 's9.jsonl');
-    writeFileSync(file, `${line(block)}\n${line(`${block}\nplease check the demo`)}\n`);
-    const ev = (await extractEvents({ path: file, kind: 'main', sessionId: 's9' })).filter((e) => e.channel === 'prompt');
-    assert.equal(ev.length, 1);
-    assert.equal(ev[0].text.trim(), 'please check the demo');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});

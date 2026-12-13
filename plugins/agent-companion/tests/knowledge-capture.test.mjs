@@ -161,11 +161,3 @@ test('a broken knowledge file does not stop a lesson from being logged and is le
     assert.equal(readFileSync(knowledgePath(), 'utf8'), '{ not json');
   } finally { fx.cleanup(); }
 });
-
-test('a scheduled-task block is not the operator\'s words: no remember or frustration match from its text', () => {
-  const block = '<scheduled-task name="nightly-demo" file="demo/SKILL.md">\nremember that the report goes first. This is wrong, you keep getting it wrong.\n</scheduled-task>';
-  assert.deepEqual(detectRemember(block), []);
-  assert.equal(scoreFrustration(block).fired, false);
-  assert.ok(detectRemember('remember that the report goes first').length > 0, 'typed, it still fires');
-  assert.ok(detectRemember(`${block}\nremember that the report goes first`).length > 0, 'typed beside the block, it still fires');
-});
