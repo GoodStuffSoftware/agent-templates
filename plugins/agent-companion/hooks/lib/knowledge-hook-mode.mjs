@@ -28,20 +28,19 @@ export function knowledgeMode() {
   try { return rolloutActive(ROLLOUT_ID) ? 'active' : 'shadow'; } catch { return 'shadow'; }
 }
 
-// Who may have written a record that is delivered or logged as a would-be fire: the operator (a record without a source is the
-// operator's: the store writes `operator` when none is given), the built-in list, and `import` (the operator's own standing rules,
-// converted by `knowledge.mjs import-legacy`). An allow-list: any other value, `agent` included, is never delivered.
+// Who may have written a record that is delivered or logged as a would-be fire: the operator, the built-in list, and `import`
+// (the operator's own standing rules, converted by `knowledge.mjs import-legacy`). An allow-list that fails closed: a record
+// with no `source.by`, or any other value (`agent` included), is never delivered.
 const ORIGINS = new Set(['operator', 'builtin', 'import']);
 export function originAllowed(rec) {
-  const by = rec?.source?.by;
-  return ORIGINS.has(by === undefined ? 'operator' : by);
+  return ORIGINS.has(rec?.source?.by);
 }
 
 // Is this record delivered (text injected; in `active` a guard refuses) in this mode? Otherwise it only writes fire rows.
 export function deliversRecord(rec, mode = knowledgeMode()) {
   if (!originAllowed(rec)) return false;
   if (mode === 'active') return true;
-  if (mode === 'operator') return rec?.source?.by === 'operator' || (rec?.source?.by === undefined && !rec?.builtin);
+  if (mode === 'operator') return rec.source.by === 'operator';
   return false;
 }
 export const deliversAny = (mode = knowledgeMode()) => mode === 'active' || mode === 'operator';

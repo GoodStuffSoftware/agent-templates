@@ -9,7 +9,7 @@ description: Use when told to remember, "from now on", "always/never X" or "make
 2. Resolve the plugin root:
    `AC="$(ls -d "$HOME"/.claude/plugins/marketplaces/*/plugins/agent-companion 2>/dev/null | head -1)"`
 3. Run `node "$AC/scripts/knowledge.mjs" match "<the text>"` to find an existing record.
-4. Run `node "$AC/scripts/knowledge.mjs" upsert --text "<imperative text>" --kind <kind> --scope '<json>' --triggers '<json>' --enforce <level>`. It updates or supersedes an overlapping record instead of adding a second.
+4. Run `node "$AC/scripts/knowledge.mjs" upsert --text "<imperative text>" --kind <kind> --scope '<json>' --triggers '<json>' --enforce <level> --source '{"by":"operator"}'`. It updates or supersedes an overlapping record instead of adding a second.
 
 Scope, from the words used:
 

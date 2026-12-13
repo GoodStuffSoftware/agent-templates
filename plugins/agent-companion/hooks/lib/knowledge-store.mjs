@@ -389,6 +389,7 @@ const OWN_FIELDS = ['text', 'kind', 'scope', 'triggers', 'enforce', 'unless', 'r
 // { action: 'added'|'updated'|'superseded', id, supersededId?, overlap? }. Throws KnowledgeError (nothing written).
 export function upsertInto(records, incoming, { mode = 'auto', now = nowIso() } = {}) {
   if (!isObj(incoming) || typeof incoming.text !== 'string' || !incoming.text.trim()) throw new KnowledgeError('upsert needs --text');
+  if (!isObj(incoming.source) || !['operator', 'agent'].includes(incoming.source.by)) throw new KnowledgeError(`upsert needs source.by: "operator" (the operator's own rule) or "agent" (an agent's report: logged as a lesson, never a record), e.g. --source '{"by":"operator"}'`);
   const taken = new Set(records.filter(isObj).map((r) => r.id));
   const fresh = (extra) => {
     const id = incoming.id || slugFor(incoming.text, taken);
@@ -396,7 +397,7 @@ export function upsertInto(records, incoming, { mode = 'auto', now = nowIso() } 
     const rec = { id, kind: 'rule', scope: { level: 'global' }, triggers: [], enforce: 'inform', ...extra };
     for (const f of OWN_FIELDS) if (incoming[f] !== undefined) rec[f] = incoming[f];
     rec.status = status; rec.valid_from = now;
-    rec.source = incoming.source || { by: 'operator', at: now };
+    rec.source = incoming.source;
     if (!rec.source.at) rec.source = { ...rec.source, at: now };
     return rec;
   };

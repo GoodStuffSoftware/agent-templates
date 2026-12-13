@@ -22,7 +22,7 @@ const AGENT = 'AGENTTEXT';
 
 const TRIGGERS = [
   { on: 'session-start' }, { on: 'prompt', match: 'frobnicate' }, { on: 'before-tool', tool: '^Bash$', args: '\\bfrobctl\\b' },
-  { on: 'after-tool', tool: '^Bash$', args: '\\bfrobctl\\b' }, { on: 'spawn', match: 'frobnicate' },
+  { on: 'after-tool', tool: '^Bash$', result: 'ok' }, { on: 'spawn', match: 'frobnicate' },
 ];
 const rec = (id, text, by, over = {}) => ({
   id, kind: 'rule', text, scope: { level: 'global' }, status: 'active', enforce: 'remind', triggers: TRIGGERS,
@@ -66,10 +66,10 @@ function runChannels(fx, mode) {
   outs.prompt = all(runHook(ADVISORY, { session_id: s, cwd: fx.alpha, hook_event_name: 'UserPromptSubmit', prompt: 'please frobnicate it' }, { args: ['--event', 'user-prompt'], env }));
   outs.capture = all(runHook(CAPTURE, { session_id: s, cwd: fx.alpha, prompt: 'I told you twice, frobnicate it again!!' }, { args: ['--event', 'prompt'], env }));
   outs['before-tool'] = all(runHook(BEFORE, { session_id: s, cwd: fx.alpha, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'frobctl run' }, agent_id: 'w1', agent_type: 'general-purpose' }, { env }));
-  outs['before-tool-lead'] = all(runHook(BEFORE, { session_id: s, cwd: fx.alpha, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'frobctl run' } }, { env }));
-  outs['after-tool'] = all(runHook(ADVISORY, { session_id: s, cwd: fx.alpha, hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'frobctl run' }, tool_response: 'ok', agent_id: 'w1', agent_type: 'general-purpose' }, { args: ['--event', 'tick'], env }));
+  outs['before-tool-lead'] = all(runHook(BEFORE, { session_id: sid(), cwd: fx.alpha, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'frobctl run' } }, { env }));
+  outs['after-tool'] = all(runHook(ADVISORY, { session_id: sid(), cwd: fx.alpha, hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'frobctl run' }, tool_response: { stdout: 'ok', stderr: '' }, agent_id: 'w1', agent_type: 'general-purpose' }, { args: ['--event', 'tick'], env }));
   outs.spawn = all(runHook(SPAWN, {
-    session_id: s, agent_type: 'main', cwd: fx.alpha,
+    session_id: sid(), agent_type: 'main', cwd: fx.alpha,
     tool_input: { subagent_type: 'agent-companion:ac-sonnet-high', model: 'sonnet', description: 'x', prompt: BRIEF },
   }, { env }));
   return outs;
@@ -104,20 +104,50 @@ for (const mode of ['operator', 'active']) {
     const fx = setup([rec('op-same', 'OPERATORTEXT first wording', 'operator')]);
     try {
       const out = deltaOutput(fx, mode, [...agentRecords(), rec('op-same', 'OPERATORTEXT second wording', 'operator')]);
-      assert.ok(!out.includes('agent-'), out.slice(0, 300));
+      assert.ok(!out.includes('agent-g-') && !out.includes('agent-p-') && !out.includes(AGENT), out.slice(0, 300));
       assert.ok(out.includes('changed: op-same'), out.slice(0, 300));
     } finally { fx.cleanup(); }
   });
 
-  test(`${mode} mode: the shadow log never lists an agent record either, in shadow mode too`, () => {
-    const fx = setup([...agentRecords(), rec('op-same', OP, 'operator')]);
-    try {
-      runChannels(fx, 'shadow');
-      const rows = readJsonl(join(fx.stateDir, 'telemetry', 'knowledge-fires.jsonl'));
-      assert.ok(rows.length > 0 && rows.every((r) => r.id === 'op-same'));
-    } finally { fx.cleanup(); }
-  });
 }
+
+test('shadow mode: the fire log never lists an agent record', () => {
+  const fx = setup([...agentRecords(), rec('op-same', OP, 'operator')]);
+  try {
+    runChannels(fx, 'shadow');
+    const rows = readJsonl(join(fx.stateDir, 'telemetry', 'knowledge-fires.jsonl'));
+    assert.ok(rows.length > 0 && rows.every((r) => r.id === 'op-same'));
+  } finally { fx.cleanup(); }
+});
+
+test('a record without source.by is never delivered or logged; an import record is delivered only in active', () => {
+  const noBy = rec('no-by', 'NOSOURCETEXT frob', 'operator', { source: undefined });
+  const noBy2 = rec('no-by-2', 'NOBYTEXT frob', 'operator', { source: { at: '2026-12-01T00:00:00.000Z' } });
+  const imp = rec('imp', 'IMPORTTEXT frob', 'import');
+  const fx = setup([noBy, noBy2, imp]);
+  try {
+    for (const mode of ['operator', 'active', 'shadow']) {
+      const outs = Object.values(runChannels(fx, mode)).join('\n');
+      assert.ok(!outs.includes('NOSOURCETEXT') && !outs.includes('NOBYTEXT'), mode);
+      assert.equal(outs.includes('IMPORTTEXT'), mode === 'active', mode);
+    }
+    const rows = readJsonl(join(fx.stateDir, 'telemetry', 'knowledge-fires.jsonl'));
+    assert.ok(rows.every((r) => r.id === 'imp'));
+  } finally { fx.cleanup(); }
+});
+
+test('knowledge upsert without source.by is refused and names operator and agent', () => {
+  const fx = setup([]);
+  try {
+    for (const args of [['upsert', '--text', 'frob the widget'], ['upsert', '--text', 'frob the widget', '--source', '{"at":"2026-12-01T00:00:00.000Z"}']]) {
+      const r = runHook('scripts/knowledge.mjs', undefined, { args, env: envOf('operator') });
+      assert.notEqual(r.status, 0);
+      assert.ok(/operator/.test(all(r)) && /agent/.test(all(r)), all(r));
+    }
+    const ok = runHook('scripts/knowledge.mjs', undefined, { args: ['upsert', '--text', 'frob the widget', '--source', '{"by":"operator"}'], env: envOf('operator') });
+    assert.equal(ok.status, 0, all(ok));
+  } finally { fx.cleanup(); }
+});
 
 const GUARD = rec('op-guard', 'OPERATORGUARD never run gadgetctl', 'operator', { enforce: 'guard', triggers: [{ on: 'before-tool', tool: '^Bash$', args: '\\bgadgetctl\\b' }] });
 const gadget = (fx, mode) => runHook(BEFORE, { session_id: sid(), cwd: fx.alpha, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'gadgetctl go' } }, { env: envOf(mode) });
@@ -140,7 +170,9 @@ test('operator mode: the character cap per brief holds for operator records', ()
   try {
     const r = runHook(SPAWN, { session_id: sid(), agent_type: 'main', cwd: fx.alpha, tool_input: { subagent_type: 'agent-companion:ac-sonnet-high', model: 'sonnet', description: 'x', prompt: BRIEF } }, { env: envOf('operator') });
     const text = String(r.json?.hookSpecificOutput?.updatedInput?.prompt ?? '');
-    const added = text.slice(text.indexOf(BRIEF) + BRIEF.length);
+    const at = text.indexOf('[agent-companion: knowledge]');
+    assert.ok(at > 0, text.slice(0, 300));
+    const added = text.slice(at);
     assert.ok(added.includes('OPERATORTEXT'));
     assert.ok(added.length <= 1500 + 100, `${added.length}`);
     assert.ok(!added.includes('OPERATORTEXT 29'));
