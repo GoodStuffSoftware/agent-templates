@@ -480,7 +480,7 @@ async function v1Store(name) {
   const e = { AGENT_COMPANION_STATE_DIR: st };
   const run = (args) => cli(args, { cwd: dir, env: e });
   const dbPath = join(st, 'state', 'code-index', 'code.db');
-  const q = async (query) => { const { DatabaseSync } = await import('node:sqlite'); const d = new DatabaseSync(dbPath, { readOnly: true }); try { return d.prepare(query).all(); } finally { d.close(); } };
+  const q = async (query) => { const { DatabaseSync } = await import('node:sqlite'); const d = new DatabaseSync(dbPath, { readOnly: true }); d.exec('PRAGMA busy_timeout = 5000'); try { return d.prepare(query).all(); } finally { d.close(); } };
   const b = run(['build', '--root', dir]);
   assert.match(b.stdout, /build: 1 view\(s\), 2 file\(s\)/, b.stdout + b.stderr);
   assert.match(run(['catchup', '--cwd', dir]).stdout, /catchup: /); // a sweep: leaves the directory snapshot

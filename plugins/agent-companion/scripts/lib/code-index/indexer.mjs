@@ -653,7 +653,8 @@ function checkAnchorsLocked(db, { repoKey: onlyKey, paths, now = Date.now() } = 
 // A row that still cannot be parsed (too large, parse error, no readable file) is stamped content.parser = 'tried:<grammar pkg>@<version>'
 // and left alone until that grammar's pinned version changes, so a hopeless file is not retried on every pass.
 
-export const REFILL_BATCH = 200;
+// 25 rows: one write of 200 held the store lock up to 7 s on a real store (about 10 ms of FTS and symbol writes per file), longer than a grep waits for it.
+export const REFILL_BATCH = 25;
 const TRIED = 'tried:';
 
 /** Marker stamped on a row that could not be parsed with the pinned grammar of `lang`. */
