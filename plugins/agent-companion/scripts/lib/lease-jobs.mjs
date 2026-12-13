@@ -9,6 +9,7 @@
 // buildJobsReport() and formatJobs() are pure; collectJobsReport() does the sampling through injected seams.
 
 import { recordTree } from './reaper.mjs';
+import { ramDiffers } from './live-capacity.mjs';
 
 export const JOB_ROWS_DEFAULT = 40;
 export const jobNameOf = (id) => `Local\\ac-lease-${id}`;
@@ -90,7 +91,7 @@ export function buildJobsReport({
       }
       members.push({
         pid, ppid: r.ppid ?? null, name: String(r.name ?? ''), cpu: round(cpu), cpuMs: num(r.cpuMs),
-        ramMb: num(r.memMb), startedAt: startOf(r),
+        ramMb: num(r.memMb), wsMb: num(r.wsMb ?? r.memMb), startedAt: startOf(r),
       });
     }
     members.sort((a, b) => (b.cpu ?? -1) - (a.cpu ?? -1) || (b.ramMb ?? -1) - (a.ramMb ?? -1) || a.pid - b.pid);
@@ -102,7 +103,7 @@ export function buildJobsReport({
       id: l.id, pid: l.pid, label: l.label || '', project: l.project || '', declared: num(l.declared), charged,
       measuredCpu, overage: l.overage ?? (measuredCpu !== null && charged !== null ? round(Math.max(0, measuredCpu - charged)) : null),
       source, reason, members,
-      totals: { count: members.length, cpu: cpus.length ? round(cpus.reduce((a, m) => a + m.cpu, 0)) : null, ramMb: rams.length ? rams.reduce((a, m) => a + m.ramMb, 0) : null },
+      totals: { count: members.length, cpu: cpus.length ? round(cpus.reduce((a, m) => a + m.cpu, 0)) : null, ramMb: rams.length ? rams.reduce((a, m) => a + m.ramMb, 0) : null, wsMb: rams.length ? rams.reduce((a, m) => a + (m.wsMb ?? m.ramMb), 0) : null },
     };
   });
   return { ok: true, dir, at, sampleMs: sampled ? sampleMs : null, leases: out };
@@ -116,6 +117,7 @@ export function formatJobs(report, { rows = JOB_ROWS_DEFAULT } = {}) {
     const bits = [];
     if (l.declared !== null) bits.push(`box ${l.declared}`);
     if (l.measuredCpu !== null) bits.push(`measured ${l.measuredCpu} cpu`);
+    if (ramDiffers(l.totals.ramMb, l.totals.wsMb)) bits.push(`ram ${l.totals.ramMb} MB committed, ${l.totals.wsMb} MB working set`);
     const src = l.reason ? `${l.source}; ${l.reason}` : l.source;
     lines.push(`lease ${l.id} pid ${l.pid}${l.label ? ` [${l.label}]` : ''}${l.project ? ` @${l.project}` : ''}${bits.length ? `, ${bits.join(', ')}` : ''}, ${l.totals.count} member${l.totals.count === 1 ? '' : 's'} (${src})`);
     if (l.members.length) {
@@ -125,7 +127,7 @@ export function formatJobs(report, { rows = JOB_ROWS_DEFAULT } = {}) {
         lines.push(`    ${String(m.pid).padStart(7)} ${(m.cpu === null ? '-' : m.cpu.toFixed(2)).padStart(6)} ${(m.ramMb === null ? '-' : String(m.ramMb)).padStart(7)}  ${m.name}`);
       }
       if (shown.length < l.members.length) lines.push(`    ... ${l.members.length - shown.length} more (use --all)`);
-      lines.push(`    ${'total'.padStart(7)} ${(l.totals.cpu === null ? '-' : l.totals.cpu.toFixed(2)).padStart(6)} ${(l.totals.ramMb === null ? '-' : String(l.totals.ramMb)).padStart(7)}`);
+      lines.push(`    ${'total'.padStart(7)} ${(l.totals.cpu === null ? '-' : l.totals.cpu.toFixed(2)).padStart(6)} ${(l.totals.ramMb === null ? '-' : String(l.totals.ramMb)).padStart(7)}${ramDiffers(l.totals.ramMb, l.totals.wsMb) ? `  (working set ${l.totals.wsMb})` : ''}`);
     }
   }
   if (report.sampleMs === null) lines.push('(one snapshot: cpu not measured)');
