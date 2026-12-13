@@ -234,7 +234,7 @@ const mkHoldScan = (sessions) => ({
   sessions: new Map(sessions.map(([sid, proj, u, h, corr = 0]) => [sid, { proj, mainUnits: u, subUnits: 0, start: H0 + h * 36e5, corrections: corr, partials: 0, denies: 0 }])),
   injections: [], totalUnits: sessions.reduce((s, x) => s + x[2], 0), files: 1, meanMainCall: 0.01, meanSubCall: 0.002, meanSubFile: 0.05, denyRows: [],
 });
-const hrow = (sid, feature = 'standing_rules', arm = 'holdout', base = 'warn', mode = 'off', h = 0) => ({ v: 2, session_id: sid, feature, arm, base, mode, _t: H0 + h * 36e5 });
+const hrow = (sid, feature = 'standing_rules', arm = 'holdout', base = 'warn', mode = 'off', h = 0) => ({ v: 2, rev: 2, session_id: sid, feature, arm, base, mode, _t: H0 + h * 36e5 });
 
 test('holdoutEstimates: treated = arm holdout, control = arm control; sessions without a row are in neither', () => {
   const s = [['t1', 'p', 12, 1], ['t2', 'p', 12, 2], ['c1', 'p', 10, 3], ['c2', 'p', 10, 4], ['norow', 'p', 99, 5], ['b1', 'p', 10, 5]];
@@ -253,8 +253,10 @@ test('holdoutEstimates: treated = arm holdout, control = arm control; sessions w
 
 const build = (nTreated, { base = 'warn', mode = 'off', nControl = 60, prefix = 't' } = {}) => {
   const s = []; const rows = [];
-  for (let i = 0; i < nTreated; i++) { s.push([`${prefix}${i}`, 'p', 20 + (i % 3), 1]); rows.push(hrow(`${prefix}${i}`, 'standing_rules', 'holdout', base, mode)); }
-  for (let i = 0; i < nControl; i++) { s.push([`${prefix}c${i}`, 'p', 10 + (i % 3), 2]); rows.push(hrow(`${prefix}c${i}`, 'standing_rules', 'control', base, mode)); }
+  // Sessions of about 1000 units, the treated arm 10 higher: the default size that matters is 2% of a session (20 units), which a sample
+  // this tight can show. (At 10 to 22 units a session the default is 0.2 and 30 sessions cannot show it: the trial says can't tell.)
+  for (let i = 0; i < nTreated; i++) { s.push([`${prefix}${i}`, 'p', 1020 + (i % 3), 1]); rows.push(hrow(`${prefix}${i}`, 'standing_rules', 'holdout', base, mode)); }
+  for (let i = 0; i < nControl; i++) { s.push([`${prefix}c${i}`, 'p', 1010 + (i % 3), 2]); rows.push(hrow(`${prefix}c${i}`, 'standing_rules', 'control', base, mode)); }
   return { s, rows };
 };
 

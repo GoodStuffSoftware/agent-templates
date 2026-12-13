@@ -2785,6 +2785,8 @@ function holdoutOwner(key) {
 }
 
 // This session's eligible features: Map(feature -> { arm: 'holdout'|'control', base, mode }), plus the consent set.
+// The holdout_features list used when the option is not set. It must equal the manifest default (.claude-plugin/plugin.json); tests/holdout.test.mjs holds the two together.
+export const HOLDOUT_FEATURES_FALLBACK = 'checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,redo_alert,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index,lesson_recall,writer_split';
 function holdoutAssignment(sid) {
   if (_holdoutAssign && _holdoutAssign.sid === sid) return _holdoutAssign;
   const features = new Map();
@@ -2792,7 +2794,7 @@ function holdoutAssignment(sid) {
   const rate = clampRate(coerceOption(resolveOptionBase('holdout_rate').raw, 0.1));
   const featureRegistry = rate > 0 ? getFeatureRegistry() : null;
   if (rate > 0 && featureRegistry) {
-    const listed = new Set(listOption(resolveOptionBase('holdout_features').raw ?? 'checkpoint,git_brief,knowledge_capture,knowledge_check,poll_guard,question_dialog,redo_alert,self_review_parity,struggle_detector,delegation_guard,standing_rules,brevity,code_index,lesson_recall'));
+    const listed = new Set(listOption(resolveOptionBase('holdout_features').raw ?? HOLDOUT_FEATURES_FALLBACK));
     for (const e of eligibleFeatures(featureRegistry.REGISTRY)) {
       if (!listed.has(e.id)) continue;
       const baseRes = resolveOptionBase(e.id);

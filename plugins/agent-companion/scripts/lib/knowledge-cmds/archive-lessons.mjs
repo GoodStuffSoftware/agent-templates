@@ -30,7 +30,7 @@ export const command = {
       if (!r.ok) { err(`archive-lessons: ${r.reason}${r.backup ? ` (backup: ${r.backup})` : ''}`); return 1; }
       out(json ? JSON.stringify({ ...r, before }) : r.moved
         ? `moved ${r.moved} lesson record${r.moved === 1 ? '' : 's'} to ${r.logFile}; ${file} went from ${kb(before.storeBytes)} to ${kb(planArchive(file).storeBytes)}; backup: ${r.backup}`
-        : 'nothing to move: no record with source.by "agent" in the store');
+        : `nothing to move: no record with source.by "agent" in the store${r.skipped ? ` (${r.skipped} left in place: no unique string id, so --undo could not find ${r.skipped === 1 ? 'it' : 'them'})` : ''}`);
       return 0;
     }
     if (flags.undo) {
@@ -44,6 +44,7 @@ export const command = {
     if (json) { out(JSON.stringify(p)); return 0; }
     out(`dry run, nothing written. Store: ${p.file}`);
     out(`records: ${p.total}; would move ${p.moved} (source.by "agent": ${Object.entries(p.byStatus).map(([k, v]) => `${v} ${k}`).join(', ') || 'none'}); would keep ${p.kept}`);
+    if (p.skipped) out(`left in place: ${p.skipped} agent record${p.skipped === 1 ? '' : 's'} with no unique string id (--undo could not find them again)`);
     out(`store size: ${kb(p.storeBytes)} now, ${kb(p.storeBytesAfter)} after; moved records are ${kb(p.movedBytes)}`);
     out(`log: ${p.logFile}, ${p.logRows} migrated row${p.logRows === 1 ? '' : 's'} already, ${kb(p.logBytes)}`);
     out('run with --apply to move them; --undo puts them back');
