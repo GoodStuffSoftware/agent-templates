@@ -114,32 +114,66 @@ const leadRows = (id, from, hours, perHour) => {
   }
   return { sp, dn };
 };
-// Denials of sessions that started no worker at all (a session that only executed, or an agent-less one): they cost the guard's attention but have no lead-hours.
+// Denials of one session (a lead that starts no worker as well as one that does), `n` in a row from `at`.
 const outsider = (id, at, n) => Array.from({ length: n }, (_, k) => ({ at: iso(at + k * 1000), guard: 'delegation', outcome: 'deny', session_id: id }));
+// Rows that show a lead working on its own thread: a prompt (git-brief session injection) or a Bash call of the lead itself (bash-exit, caller_is_subagent false) in each of `hours` clock hours.
+const promptRows = (id, from, hours) => Array.from({ length: hours }, (_, h) => ({ at: iso(from + h * HOUR + 30e3), session_id: id, event: 'inject-session' }));
+const bashRows = (id, from, hours, sub = false) => Array.from({ length: hours }, (_, h) => ({ at: iso(from + h * HOUR + 40e3), session_id: id, caller_is_subagent: sub, ...(sub ? { agent_id: 'w1' } : {}) }));
+// The baseline of these tests: lead L0, a spawn, a denial and a prompt in each of 24 hours a week before the release (one denial per lead-hour).
+const baseSet = () => { const b = leadRows('L0', T - 7 * DAY, 24, 1); return { sp: b.sp, dn: b.dn, pr: promptRows('L0', T - 7 * DAY, 24) }; };
 
-test('2a delegation: denials of sessions with no lead-hours are not divided by the lead-hours of the others', () => {
-  const b = leadRows('L0', T - 7 * DAY, 24, 1); const s = leadRows('A', T, 4, 1);
+test('2a delegation: a lead that starts no worker and is denied often raises the warning', () => {
+  const b = baseSet(); const s = leadRows('A', T, 4, 1);
   putRows('spawns.jsonl', [...b.sp, ...s.sp]);
-  putRows('denials.jsonl', [...b.dn, ...outsider('X', T - 3 * DAY, 24), ...s.dn, ...outsider('Y', T + 90 * 60e3, 14)]);
+  putRows('denials.jsonl', [...b.dn, ...s.dn, ...[0, 1, 2, 3].flatMap((h) => outsider('X', T + h * HOUR + 5000, 4))]);
+  putRows('git-brief.jsonl', [...b.pr, ...promptRows('A', T, 4), ...promptRows('X', T, 4)]);
   const m = delegationMetric();
-  assert.equal(m.value, 1, 'four denials in four lead-hours'); assert.equal(m.base, 1, 'twenty-four in twenty-four');
-  assert.notEqual(m.status, 'flag', 'before: (4 + 14) / 4 = 4.5 per lead-hour against (24 + 24) / 24 = 2 flagged');
-  assert.equal(m.events, 4); assert.match(m.detail, /14 denials from sessions that started no worker in that hour left out/);
+  assert.equal(m.events, 20, 'every denial counts, those of X too'); assert.equal(m.base, 1);
+  assert.equal(m.value, 2.5, '20 denials over 8 lead-hours (A and X, four hours each)'); assert.equal(m.status, 'flag');
+  assert.match(m.detail, /8 lead-hours, 24 before/);
 });
 
-test('2b delegation: a denial in an hour the same session started no worker is left out too, and said', () => {
-  const b = leadRows('L0', T - 7 * DAY, 24, 1); const s = leadRows('A', T, 4, 1);
-  putRows('spawns.jsonl', [...b.sp, ...s.sp]);
-  putRows('denials.jsonl', [...b.dn, ...s.dn, ...outsider('A', T + 3 * HOUR + 30 * 60e3, 6)]);
-  const same = delegationMetric(); assert.equal(same.events, 10, 'hour 3 holds a spawn of A: its denials belong to the lead-hour');
-  putRows('denials.jsonl', [...b.dn, ...s.dn, ...outsider('A', T + 4 * HOUR + 30 * 60e3, 6)]);
-  const off = delegationMetric(T + 6 * HOUR); assert.equal(off.events, 4); assert.match(off.detail, /6 denials/);
+test('2b delegation: quiet active hours are in the denominator, so one denied hour of a lead that worked many is not a stop rate of that hour', () => {
+  const b = baseSet();
+  putRows('spawns.jsonl', b.sp);
+  putRows('denials.jsonl', [...b.dn, ...outsider('Q', T + 2 * HOUR + 5000, 12)]);
+  putRows('git-brief.jsonl', [...b.pr, ...promptRows('Q', T, 1)]);
+  putRows('bash-exit.jsonl', [...bashRows('L0', T - 7 * DAY, 24), ...bashRows('Q', T, 8)]);
+  const m = delegationMetric(T + 8 * HOUR);
+  assert.equal(m.events, 12); assert.equal(m.value, 1.5, '12 denials over the 8 hours Q was active'); assert.notEqual(m.status, 'flag', 'counting only the denied hour would read 12 per lead-hour');
+  assert.match(m.detail, /8 lead-hours/);
+  putRows('bash-exit.jsonl', [...bashRows('L0', T - 7 * DAY, 24)]); putRows('git-brief.jsonl', [...b.pr]);
+  const bare = delegationMetric(T + 8 * HOUR); assert.equal(bare.value, 12, 'with no log of the lead working, the one denied hour is the only hour');
 });
 
 test('2c a real problem still raises the warning: the leads that delegate get stopped more per lead-hour', () => {
   const b = leadRows('L0', T - 7 * DAY, 24, 1); const s = leadRows('A', T, 4, 4);
   putRows('spawns.jsonl', [...b.sp, ...s.sp]); putRows('denials.jsonl', [...b.dn, ...s.dn]);
   const m = delegationMetric(); assert.equal(m.value, 4); assert.equal(m.status, 'flag');
+});
+
+test('2d delegation: a denial in an hour its session started no worker counts, and the hour is a lead-hour', () => {
+  const b = baseSet(); const s = leadRows('A', T, 4, 1);
+  putRows('spawns.jsonl', [...b.sp, ...s.sp]); putRows('git-brief.jsonl', b.pr);
+  putRows('denials.jsonl', [...b.dn, ...s.dn, ...outsider('A', T + 4 * HOUR + 30 * 60e3, 6)]);
+  const m = delegationMetric(T + 6 * HOUR); assert.equal(m.events, 10); assert.match(m.detail, /5 lead-hours, 24 before/, 'hour 4 of A holds only its denials: it still counts');
+});
+
+test('2e delegation: a Bash call of a worker is no sign of the lead working; a Bash call of the lead is', () => {
+  const b = baseSet();
+  putRows('spawns.jsonl', b.sp); putRows('git-brief.jsonl', b.pr);
+  putRows('denials.jsonl', [...b.dn, ...outsider('A', T + 5000, 3)]);
+  putRows('bash-exit.jsonl', [...bashRows('L0', T - 7 * DAY, 24), ...bashRows('A', T, 3, true)]);
+  assert.match(delegationMetric(T + 4 * HOUR).detail, /1 lead-hours, 24 before/, 'the workers\' Bash calls add no hour');
+  putRows('bash-exit.jsonl', [...bashRows('L0', T - 7 * DAY, 24), ...bashRows('A', T, 3)]);
+  assert.match(delegationMetric(T + 4 * HOUR).detail, /3 lead-hours, 24 before/);
+});
+
+test('2f delegation: an activity log that starts after the baseline is left out of both sides, and the detail says so', () => {
+  const b = baseSet(); const s = leadRows('A', T, 4, 1);
+  putRows('spawns.jsonl', [...b.sp, ...s.sp]); putRows('denials.jsonl', [...b.dn, ...s.dn]);
+  putRows('git-brief.jsonl', promptRows('A', T, 4));
+  const m = delegationMetric(); assert.match(m.detail, /4 lead-hours, 24 before/); assert.match(m.detail, /only hours with a denial or a spawn count/);
 });
 
 const NL = '\n';

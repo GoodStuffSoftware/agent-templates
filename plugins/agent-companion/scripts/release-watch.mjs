@@ -59,6 +59,20 @@ const per = (a, b) => (b ? +(100 * a / b).toFixed(1) : null);
 const jsonl = (file) => {
   try { return readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { return []; }
 };
+// Logs that show a lead working on its own thread (0.36.20): [file, text a row of the wanted kind contains]. Both reach back months; read by line so the large one is not parsed whole.
+const ACTIVITY_LOGS = [['git-brief', '"event":"inject-session"'], ['bash-exit', '"caller_is_subagent":false']];
+const leadRows = (file, needle) => {
+  let lines; try { lines = readFileSync(file, 'utf8').split('\n'); } catch { return { first: 0, rows: [] }; }
+  let first = 0; const rows = [];
+  for (const l of lines) {
+    if (!l) continue;
+    const take = l.includes(needle); if (!take && first) continue;
+    let r; try { r = JSON.parse(l); } catch { continue; }
+    if (!first) first = typeof r.at === 'number' ? r.at : Date.parse(r.at || r.ts || 0) || 0;
+    if (take && !SYNTHETIC_SESSIONS.has(r && r.session_id)) rows.push(r);
+  }
+  return { first, rows };
+};
 const MULT = (m) => (/opus/.test(m) ? 1.29 : /haiku/.test(m) ? 0.5 : 1);
 const units = (u, m) => 2e-6 * MULT(m) * ((u.input_tokens || 0) + 5 * (u.output_tokens || 0)
   + 1.25 * (u.cache_creation?.ephemeral_5m_input_tokens ?? u.cache_creation_input_tokens ?? 0)
@@ -624,11 +638,27 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       const lh = { since: new Set(), base: new Set() };
       for (const r of rd('spawns')) { if (r.denied) continue; const w = win(r, vf); if (w) lh[w].add(`${r.session_id || 'row'}@${Math.floor(ts(r) / HOUR)}`); }
       out.leadHours = { since: lh.since.size, base: lh.base.size };
-      // Delegation denials over the same lead-hours (0.36.20): a denial counts toward the rate only when its session started a worker in that clock hour; the rest are
-      // counted apart and named in the detail. The guard only fires on a main thread, so a denial from a session that started no worker is a lead too, but one with no
-      // measured hours of work: dividing its denials by the hours of the other leads read as a stop rate no lead had.
-      const dl = { since: { inLead: 0, outside: 0 }, base: { inLead: 0, outside: 0 } };
-      for (const r of rd('denials')) { if (r.guard !== 'delegation' || r.outcome !== 'deny') continue; const w = win(r, vf); if (!w) continue; dl[w][lh[w].has(`${r.session_id || 'row'}@${Math.floor(ts(r) / HOUR)}`) ? 'inLead' : 'outside']++; }
+      // Delegation denials (0.36.20): every denial counts, divided by the clock hours in which a lead was really active, whether or not it was denied or started a worker in
+      // that hour. A lead that does the work itself and starts no worker is what the guard is for, and a quiet hour of a lead belongs in the denominator: counting only hours with a
+      // denial or a spawn made a lead that worked five quiet hours and was denied in one look five times worse. Active = a main-thread row of the session in that hour: a spawn, a
+      // denial, a prompt (the git-brief session-injection row), a Bash call of the lead itself (the bash-exit row with caller_is_subagent false). A log that does not reach back to the
+      // start of the baseline is left out of both sides (a window the log covers only in part would split the rates unfairly); then only spawn and denial hours remain.
+      const dl = { since: { denials: 0, hours: 0 }, base: { denials: 0, hours: 0 }, extra: { since: 0, base: 0 }, sources: [], skipped: [] };
+      const cellOf = (r) => `${r.session_id || 'row'}@${Math.floor(ts(r) / HOUR)}`;
+      const act = { since: new Set(lh.since), base: new Set(lh.base) };
+      for (const r of rd('denials')) {
+        if (!r.agent_id) { const w = win(r, vf); if (w) act[w].add(cellOf(r)); }
+        if (r.guard === 'delegation' && r.outcome === 'deny') { const w = win(r, vf); if (w) dl[w].denials++; }
+      }
+      const spawnDenialHours = { since: act.since.size, base: act.base.size };
+      for (const [name, needle] of ACTIVITY_LOGS) {
+        const lr = leadRows(join(telDir, name + '.jsonl'), needle);
+        if (!(lr.first > 0 && lr.first <= B0 + HOUR)) { dl.skipped.push(name); continue; }
+        dl.sources.push(name);
+        for (const r of lr.rows) { const w = win(r, vf); if (w) act[w].add(cellOf(r)); }
+      }
+      dl.since.hours = act.since.size; dl.base.hours = act.base.size;
+      dl.extra = { since: act.since.size - spawnDenialHours.since, base: act.base.size - spawnDenialHours.base };
       out.delegationLead = dl;
       out.activeDays = { since: days.since.size, base: days.base.size };
     }
@@ -865,15 +895,16 @@ export function evaluate(m, opts = {}) {
     const guard = k.slice(7).split('/')[0];
     if (REWRITE_GUARDS.has(guard)) continue;
     if (guard === 'delegation') {
-      // Per active lead-hour (leads with a spawn in the window); an analysis without lead-hours falls back to clock hours.
-      const lh = m.leadHours && m.leadHours.since > 0 && m.leadHours.base > 0 ? m.leadHours : null;
-      // Count and hours come from the same lead-hours (m.delegationLead); an analysis without that split (hand-made input) keeps every denial.
-      const dl = lh && m.delegationLead ? m.delegationLead : null;
-      const ds = dl ? dl.since.inLead : v.since; const db = dl ? dl.base.inLead : v.base;
-      const hs = ds / (lh ? lh.since : spanH); const hb = db / (lh ? lh.base : m.span.base);
-      const left = dl && dl.since.outside ? `; ${dl.since.outside} denials from sessions that started no worker in that hour left out` : '';
-      add(`guard:${k.slice(7)}`, { value: +hs.toFixed(2), limit: +(TH.guardFactor * hb).toFixed(2), base: +hb.toFixed(2), n: active, minN: TH.minActiveHours, events: ds, minEv: TH.guardMinN, stat: { exposure: lh ? lh.since : spanH },
-        over: hb > 0 && hs > TH.guardFactor * hb, unit: lh ? '/lead-h' : '/h', detail: lh ? `per active lead-hour ${hs.toFixed(2)} vs ${hb.toFixed(2)} (${lh.since} lead-hours, ${lh.base} before)${left}` : `per hour ${hs.toFixed(1)} vs ${hb.toFixed(1)}` });
+      // Every denial over the clock hours in which a lead was really active (m.delegationLead, 0.36.20); an analysis without that count (hand-made input) falls back to the
+      // lead-hours of the spawn rows, then to clock hours.
+      const dl = m.delegationLead && m.delegationLead.since.hours > 0 && m.delegationLead.base.hours > 0 ? m.delegationLead : null;
+      const lh = !dl && m.leadHours && m.leadHours.since > 0 && m.leadHours.base > 0 ? m.leadHours : null;
+      const ds = dl ? dl.since.denials : v.since; const db = dl ? dl.base.denials : v.base;
+      const hrsS = dl ? dl.since.hours : lh ? lh.since : spanH; const hrsB = dl ? dl.base.hours : lh ? lh.base : m.span.base;
+      const hs = ds / hrsS; const hb = db / hrsB;
+      const quiet = dl && !dl.sources.length ? '; only hours with a denial or a spawn count (no prompt or Bash log reaches back over the baseline), so quiet hours are missing and the rate reads high' : '';
+      add(`guard:${k.slice(7)}`, { value: +hs.toFixed(2), limit: +(TH.guardFactor * hb).toFixed(2), base: +hb.toFixed(2), n: dl ? hrsS : active, minN: TH.minActiveHours, events: ds, minEv: TH.guardMinN, stat: { exposure: hrsS },
+        over: hb > 0 && hs > TH.guardFactor * hb, unit: dl || lh ? '/lead-h' : '/h', detail: dl || lh ? `per active lead-hour ${hs.toFixed(2)} vs ${hb.toFixed(2)} (${hrsS} lead-hours, ${hrsB} before)${quiet}` : `per hour ${hs.toFixed(1)} vs ${hb.toFixed(1)}` });
       continue;
     }
     const ps = v.per100spawns.since; const pb = v.per100spawns.base;
