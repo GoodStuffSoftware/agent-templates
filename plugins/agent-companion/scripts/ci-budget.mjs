@@ -504,7 +504,7 @@ function reapOrphanPass(ctx, why, table = null) {
 }
 
 // Environment config, then explicit options on top, plus the injectable seams.
-function makeCtx(o = {}) {
+export function makeCtx(o = {}) {
   const cfg = resolveBudgetConfig(o.env ?? process.env, { cores: o.cores ?? availableParallelism() });
   const ctx = { ...cfg };
   for (const k of CTX_KEYS) if (o[k] !== undefined) ctx[k] = o[k];
@@ -2571,7 +2571,7 @@ export function orderFreeExtra(ctx, state, now, free, need, ramOf, cpuOf) {
  * goes ahead when its charge, RAM and cpu fit in orderFreeExtra's spare, which holds for any release order and any duration. It
  * reserves nothing and does not count as a pass on the head (the pass cap guards the speculative passes only).
  */
-function evaluateFit(ctx, state, req, id, external, load = null) {
+export function evaluateFit(ctx, state, req, id, external, load = null) {
   const reasons = [];
   const now = ctx.now();
   const t = totals(ctx, state);
