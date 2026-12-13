@@ -2630,7 +2630,7 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
         continue; // nothing reserved: the head's start is unchanged whatever this request does
       }
     }
-    if (backfillOn && shared.length === 1 && shared[0] === BOX) {
+    if (backfillOn && ageMs > 0 && shared.length === 1 && shared[0] === BOX) { // headAgeMinutes 0 turns it off with the rest of the aging rule
       // Lane extra: the head waits for a named slot, so it starts no earlier than the holders' release; their box and RAM come back then.
       const slots = Object.entries(e.resources ?? {}).filter(([n, u]) => n !== BOX && u > 0 && u > capacityOf(ctx.rules, ctx.env, n) - (held[n] ?? 0));
       if (slots.length) {

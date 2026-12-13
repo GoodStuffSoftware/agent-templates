@@ -925,14 +925,15 @@ test('lane extra: a box-short head behind the slot waiter keeps its protection (
     assert.equal(bhead.lease, null);
     w.t += 11 * MIN; await settle(10);
     for (const tk of w.tickets()) writeFileSync(join(w.dir, `ticket-${tk.id}.passed`), String(BACKFILL_MAX_PASSES));
-    const s3 = want(w, { box: 3, label: 'small-3', pid: 9605 });
-    await settle(20);
-    assert.equal(s3.lease, null, 'needs 8 + 6 = 14 with 4 free: spare is 12 - 10 = 2');
     const s2 = want(w, { box: 2, label: 'small-2', pid: 9606 });
     await settle(20);
-    assert.ok(s2.lease && !s2.lease.off);
+    assert.ok(s2.lease && !s2.lease.off, 'box:2 fits the spare of 2');
     assert.equal(rowOf(w, 'small-2').backfillKind, 'lane-extra');
-    s2.lease.release(); j.lane.release(); await j.head.p; j.head.lease.release(); await bhead.p; bhead.lease.release(); j.other.release(); await s3.p; s3.lease.release();
+    s2.lease.release();
+    const s3 = want(w, { box: 3, label: 'small-3', pid: 9605 });
+    await settle(20);
+    assert.equal(s3.lease, null, 'needs 8 + 6 = 14 with 4 free: spare is 12 - 10 = 2, so box:3 waits');
+        j.lane.release(); await j.head.p; j.head.lease.release(); await bhead.p; bhead.lease.release(); j.other.release(); await s3.p; s3.lease.release();
   } finally { w.done(); }
 });
 
