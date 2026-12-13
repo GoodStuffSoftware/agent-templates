@@ -58,7 +58,8 @@ test('a reading is drawn at once when nothing holds the list', () => {
 });
 
 test('a drag or a press always holds the reading', () => {
-  assert.equal(readingWaits({ ...idle, drag: true, since: 0 }), true);
+  assert.equal(readingWaits({ ...idle, drag: true, since: 95000 }), true);
+  assert.equal(readingWaits({ ...idle, drag: true, since: null }), true);
   assert.equal(readingWaits({ ...idle, pressed: true, since: 0 }), true);
 });
 
@@ -77,6 +78,11 @@ test('a mouse hold ends once the mouse has rested 10 s, however long ago the fir
   assert.equal(readingWaits({ ...idle, hover: true, since: 10000, lastMove: 95000 }), true);
   assert.equal(readingWaits({ ...idle, hover: true, since: 10000, lastMove: 90001 }), true);
   assert.equal(readingWaits({ ...idle, hover: true, since: 99000, lastMove: 90000 }), false);
+});
+
+test('a drag whose end never came lets a reading in after a minute', () => {
+  assert.equal(readingWaits({ ...idle, drag: true, since: 100000 - 59000 }), true);
+  assert.equal(readingWaits({ ...idle, drag: true, since: 100000 - 61000 }), false);
 });
 
 test('the longest wait can be given', () => {

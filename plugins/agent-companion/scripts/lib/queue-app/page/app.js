@@ -9,6 +9,7 @@ const Steady = (() => {
   const FULL_SHOW_AFTER = 3; // readings in a row that say "full" before the line shows
   const FULL_HIDE_AFTER = 3; // readings in a row that say "not full" before it goes
   const HOLD_MAX_MS = 10000; // the keyboard on a button holds the list for at most this long; a mouse over one, until it has rested this long
+  const DRAG_MAX_MS = 60000; // the longest a drag holds the reading, the first one that waited counted
 
   /** One reading in, the new state out: { shown, run }. `run` counts the readings in a row that disagree with `shown`. */
   function stepFull(state, isFull, opts = {}) {
@@ -28,12 +29,13 @@ const Steady = (() => {
    * null when none has); then one is drawn and the count starts again.
    */
   function readingWaits(s, maxMs = HOLD_MAX_MS) {
-    if (s.drag || s.pressed) return true;
+    if (s.pressed) return true;
+    if (s.drag) return s.since === null || s.since === undefined || s.now - s.since < DRAG_MAX_MS; // a dragend that never comes must not freeze the list
     const keyHolds = s.focus && (s.since === null || s.since === undefined || s.now - s.since < maxMs);
     const mouseHolds = s.hover && (s.lastMove === null || s.lastMove === undefined || s.now - s.lastMove < maxMs);
     return Boolean(keyHolds || mouseHolds);
   }
-  return { stepFull, readingWaits, FULL_SHOW_AFTER, FULL_HIDE_AFTER, HOLD_MAX_MS };
+  return { stepFull, readingWaits, FULL_SHOW_AFTER, FULL_HIDE_AFTER, HOLD_MAX_MS, DRAG_MAX_MS };
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = Steady;
 
@@ -1002,6 +1004,7 @@ if (typeof document !== 'undefined') (() => {
     const waitingIds = new Set(waiting.map((j) => j.id));
     if (app.ask !== null && !waitingIds.has(app.ask) && !ids.has(app.ask)) app.ask = null;
     settleCancels(view, running, waiting, own === true);
+    for (const [id, m] of Array.from(app.msgs)) if (Date.now() - m.at >= MSG_MS) app.msgs.delete(id); // a line past its time is never shown again
     // The answer to a Cancel stays readable: in the job's row, and in a row of its own, where the job was, for 20 s after it has gone.
     const runItems = running.slice();
     const rr = app.runResult;
