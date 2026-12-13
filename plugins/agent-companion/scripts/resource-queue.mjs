@@ -36,7 +36,8 @@ import {
 import {
   BOX, NAME_RE, loadRules, classOf, ruleOf, limitsFor, parseRam, sampleTree, claudeHome, processTable, listeningPorts, msysLinks,
 } from './lib/resource-rules.mjs';
-import { startHelper, sharedSnapshot, makeJobMeter, nativeFallbackReason } from './lib/win-proc.mjs';
+import { startHelper, sharedSnapshot, makeJobMeter, nativeFallbackReason, endProcessesOnce } from './lib/win-proc.mjs';
+import { createRunControl, cancelMessage, CONTROL_SIDE_EXTS } from './lib/run-control.mjs';
 import { collectJobsReport, formatJobs, JOB_ROWS_DEFAULT } from './lib/lease-jobs.mjs';
 import { readTree } from './lib/reaper.mjs';
 import { opt } from '../hooks/lib/context.mjs';
@@ -293,6 +294,53 @@ function cancelExit(e, err) {
   err(`resource-queue: this job was cancelled by ${e.by}${e.at > 0 ? ` at ${new Date(e.at).toISOString()}` : ''} while it waited. The command was not run and nothing is held. Do not queue it again without asking.`);
   return CANCEL_EXIT;
 }
+// The job was cancelled while it ran (or right before its command started): the text of lib/run-control.mjs.
+function cancelRunExit(at, err) {
+  err(cancelMessage(at));
+  return CANCEL_EXIT;
+}
+
+/**
+ * The job's CPU rate has two askers: the ledger's rate step (a job far over its size gets weight 1, or a cap) and the operator's
+ * "slow down" (weight 1). One gate keeps them apart. While slow is on, the rate step's wishes are only remembered, so it can
+ * never raise the weight by accident; slow off gives the job back what the rate step wants now (nothing, if it wants nothing).
+ * `getJob()` is the wrapper's job meter (makeJobMeter) or null. A cap the rate step set is never replaced by weight 1, which
+ * would loosen it. Both functions resolve a value ({ok, reason}) and never throw.
+ */
+export function makeRateGate(getJob) {
+  const st = { slow: false, wanted: null };
+  const keyOf = (w) => (w ? (w.cap != null ? `cap:${w.cap}` : `weight:${w.weight}`) : 'none');
+  const noJob = { ok: false, changed: false, reason: 'no job meter' };
+  const set = async (want) => { const j = getJob(); if (!j?.on) return noJob; try { return (await j.setRate(want)) ?? noJob; } catch { return { ok: false, changed: false, reason: 'the rate request failed' }; } };
+  return {
+    get slow() { return st.slow; },
+    get wanted() { return st.wanted; },
+    /** The ledger's `jobRate` seam. */
+    async jobRate(want) {
+      st.wanted = want ?? null;
+      if (st.slow) return { ok: true, changed: false, reason: null }; // remembered; applied when slow goes off
+      return set(want);
+    },
+    /** Slow down (true) or back to normal speed (false). A refused change leaves the gate as it was; the control tries again. */
+    async setSlow(on) {
+      if (!getJob()?.on) return noJob;
+      if (on) {
+        st.slow = true;
+        if (st.wanted?.cap != null) return { ok: true, changed: false, reason: null }; // a cap already holds it back harder than weight 1
+        const r = await set({ weight: 1 });
+        if (!r.ok) { st.slow = false; if (st.wanted != null) await set(st.wanted); }
+        return r;
+      }
+      for (let i = 0; i < 3; i += 1) {
+        const w = st.wanted;
+        const r = await set(w);
+        if (!r.ok) return r; // still slow: the control asks again at its next check
+        if (keyOf(st.wanted) === keyOf(w)) { st.slow = false; return r; }
+      }
+      return { ok: false, changed: false, reason: 'the wanted rate kept changing' };
+    },
+  };
+}
 
 export async function runUnderQueue({
   request: requestIn, label, cmd, maxWaitSeconds = null, group = '', bindPid = 0, shell = '', checkPush = false, pushGateRequest = null,
@@ -337,6 +385,7 @@ export async function runUnderQueue({
   // before the leased command runs. `sampler.shared` is filled in below; until then (and whenever the helper is
   // dead or its snapshot is stale) the reaper's table seam falls back to a one-shot native snap, then PowerShell.
   const sampler = { shared: null, helper: null, job: null };
+  const rateGate = makeRateGate(() => sampler.job);
   const rulesNow = io.rules ?? (() => { try { return loadRules(env); } catch { return {}; } })();
   const onWindows = (io.platform ?? process.platform) === 'win32';
   const nativeOn = onWindows && rulesNow?.cpu?.nativeSampler !== false;
@@ -359,7 +408,7 @@ export async function runUnderQueue({
     ? { ...(io.ledger ?? {}), reapSeams: { ...(io.ledger?.reapSeams ?? {}), table: () => sampler.shared?.reaperTable() ?? defaultReapTable() } }
     : (io.ledger ?? {});
   const ledger = onWindows
-    ? { jobCpu: () => sampler.job?.read() ?? null, helperPid: () => sampler.helper?.pid ?? 0, snapCostMs: () => sampler.shared?.lastSnapMs ?? null, sampleNote, jobReap: rulesNow?.cpu?.jobReap === true, rateControl: ['off', 'weight', 'hard'].includes(rulesNow?.cpu?.rateControl) ? rulesNow.cpu.rateControl : 'weight', jobRate: async (want) => (sampler.job?.on ? sampler.job.setRate(want) : { ok: false, reason: 'no job meter' }), ...ledger0 }
+    ? { jobCpu: () => sampler.job?.read() ?? null, helperPid: () => sampler.helper?.pid ?? 0, snapCostMs: () => sampler.shared?.lastSnapMs ?? null, sampleNote, jobReap: rulesNow?.cpu?.jobReap === true, rateControl: ['off', 'weight', 'hard'].includes(rulesNow?.cpu?.rateControl) ? rulesNow.cpu.rateControl : 'weight', jobRate: (want) => rateGate.jobRate(want), ...ledger0 }
     : ledger0;
   const abort = { done: false, code: 0 };
   const onEarly = (code) => () => { releaseAll(); process.exit(code); };
@@ -505,109 +554,168 @@ export async function runUnderQueue({
       for (const [s, h] of early) process.off(s, h);
     }
   }
+  // Run control (lib/run-control.mjs): the request files next to the lease (cancel, slow down) are watched from here on. A run without a
+  // job object (no helper, not Windows, job tree off) still writes `.ctl`, with can false, and changes nothing else about the run.
+  // Every way out below ends the control, and a cancelled job's lease is not released while a process of the job is alive: each exit
+  // path awaits settled() (through controlDone) before the lease is released. settled() resolves at once when nothing was cancelled.
+  // The process table the control reads: the persistent compiled helper's (one `snap` request, about as fast as the wrapper's own ticks),
+  // else the one-shot compiled helper; PowerShell only when the compiled helper is missing (defaultReapTable's order).
+  const controlSnapshot = async () => {
+    let rows = null;
+    if (sampler.helper && !sampler.helper.dead) { try { rows = await sampler.helper.snap(); } catch { rows = null; } }
+    return Array.isArray(rows) ? rows : defaultReapTable();
+  };
+  let control = null;
+  const sideFiles = () => (leased && lease.dir && lease.id ? CONTROL_SIDE_EXTS.flatMap((x) => [join(lease.dir, `lease-${lease.id}${x}`), join(lease.dir, `lease-${lease.id}${x}.tmp`)]) : []);
+  if (leased && !lease.bound && lease.dir && lease.id) {
+    try {
+      const jobOn = Boolean(sampler.job?.on && sampler.helper);
+      let startedAt = 0;
+      try { startedAt = Number(JSON.parse(readFileSync(lease.file, 'utf8')).startedAt) || 0; } catch { startedAt = 0; }
+      control = createRunControl({
+        dir: lease.dir, id: lease.id, startedAt,
+        helper: jobOn ? sampler.helper : null, job: jobOn ? { name: `Local\\ac-lease-${lease.id}` } : null,
+        snapshot: io.controlSnapshot ?? controlSnapshot, endProcesses: io.endProcesses ?? endProcessesOnce,
+        setSlow: jobOn ? rateGate.setSlow : null, never: reapSettings(ledger).never, platform: io.platform ?? process.platform,
+        ...(io.now ? { now: io.now } : {}), ...(io.controlTimers ?? {}), log: io.controlLog ?? (() => {}),
+      });
+      control.start();
+    } catch { control = null; }
+  }
+  const controlDone = async () => { // the child is gone, or never ran: a cancelled job's last process must be gone before anything is released
+    if (!control) return;
+    control.childGone();
+    try { await control.settled(); } catch { /* settled never rejects */ }
+  };
+  const controlEnd = () => { // the very end: the files the control and its requests left (the ledger removes them too; either is enough)
+    try { control?.stop(); } catch { /* best effort */ }
+    for (const f of sideFiles()) { try { unlinkSync(f); } catch { /* gone */ } }
+  };
+  if (control?.checkBeforeSpawn()) { // a cancel was waiting: the command never starts, nothing ran, nothing is left to wait for
+    await controlDone();
+    sampler.helper?.close();
+    const capCancel = tmpCapture(null);
+    lease?.release();
+    tmpFinish(capCancel);
+    const at = control.cancelAt;
+    controlEnd();
+    return cancelRunExit(at, err);
+  }
   let child;
   try {
     child = spawnFn(plan.file, plan.args, {
       stdio: 'inherit', windowsHide: true, env: childEnv, windowsVerbatimArguments: plan.verbatim,
     });
   } catch (e) {
+    await controlDone(); // nothing started, so nothing to wait for
     sampler.helper?.close();
     const capEarly = tmpCapture(null);
     lease?.release();
     tmpFinish(capEarly);
+    controlEnd();
     err(`resource-queue: cannot start "${cmd[0]}": ${e.message}`);
     return e.code === 'EACCES' ? 126 : 127;
   }
-
-  // The probe tick, shared by both drivers below. With the native sampler its table is the wrapper's shared
-  // snapshot (one per tick), else sampleTree's own default (PowerShell). Windows parent links from msys stay
-  // on `ps -a -l` (msysLinks) while the job tree (leg B) is not in use.
-  const shared = sampler.shared;
-  let probePrev = null; let probeActiveAt = Date.now();
-  const probeOnce = () => {
-    if (lease.checkCleared()) return; // released from outside: the lease logs it once; no more probing or recording
-    const idleRule = ruleOf(rulesNow, 'idle') ?? {};
-    const own = shared ? { table: () => shared.table() ?? processTable(), msys: msysLinks, listen: () => shared.ports() ?? listeningPorts() } : {};
-    const jr = sampler.job?.read() ?? null;
-    if (jr) own.job = jr; // exact membership: sampleTree then reads no msys links (no `ps` spawn)
-    const s = (io.probe ?? sampleTree)(child.pid, { prev: probePrev, minCpuPct: idleRule.minCpuPct ?? 5, ...own, ...request.probe });
-    if (!s) return; // unreadable: leave the sidecar alone, the lease reads "unknown", never "idle"
-    if (s.ev && typeof s.ev === 'object' && !jr && sampler.job) s.ev.job = `off (${jobWhy()})`; // the fallback reason, as the replay record shows it
-    probePrev = s;
-    if (s.active) probeActiveAt = s.at;
-    lease.recordActivity(s.at, probeActiveAt, s.ev);
-  };
-  const sampleMs = io.probeMs ?? (ruleOf(rulesNow, 'idle') ?? {}).sampleMs ?? 30_000;
-  // When both the probe and the tree tracking run on the native sampler, the probe rides on the tracking tick
-  // (see below), so one snapshot serves both. Otherwise it keeps its own timer.
-  const probeOnTrack = Boolean(shared && wantsProbe && wantsReap);
-  let probeTimer = null; let stopped = false;
-  if (wantsProbe && !probeOnTrack) {
-    probeTimer = setInterval(async () => {
-      if (stopped || lease.released || lease.checkCleared()) return; // no snapshot for a lease nobody reads
-      if (shared) await Promise.all([shared.refresh(), sampler.job?.refresh()]);
-      if (stopped || lease.released) return; // the command ended while the snapshot ran
-      probeOnce();
-    }, sampleMs);
-    probeTimer.unref?.();
-  }
-
-  // Tree tracking (reaper.mjs): a timer of this wrapper, not the heartbeat thread. Each tick takes ONE process
-  // snapshot (slow on Windows), outside any ledger lock, records the lease's tree, then runs the orphan pass.
-  let reapTimer = null;
-  if (wantsReap) {
-    const rc = reapSettings(ledger);
-    let lastProbe = -Infinity;
-    const schedule = makeTickSchedule(rc);
-    const tick = async () => {
-      if (stopped || lease.released || lease.checkCleared()) return; // released from outside: stop tracking, the child finishes unleased
-      if (shared) await Promise.all([shared.refresh(), sampler.job?.refresh()]); // ONE snapshot (and one job read) for this tick: track() and the probe below both read it
-      if (stopped || lease.released) return;
-      try { lease.track(); } catch { /* best effort */ }
-      if (probeOnTrack && Date.now() - lastProbe >= sampleMs / 2) { lastProbe = Date.now(); try { probeOnce(); } catch { /* best effort */ } }
-      reapTimer = setTimeout(tick, schedule.next(lease.changed));
-      reapTimer.unref?.();
+  try {
+    // The probe tick, shared by both drivers below. With the native sampler its table is the wrapper's shared
+    // snapshot (one per tick), else sampleTree's own default (PowerShell). Windows parent links from msys stay
+    // on `ps -a -l` (msysLinks) while the job tree (leg B) is not in use.
+    const shared = sampler.shared;
+    let probePrev = null; let probeActiveAt = Date.now();
+    const probeOnce = () => {
+      if (lease.checkCleared()) return; // released from outside: the lease logs it once; no more probing or recording
+      const idleRule = ruleOf(rulesNow, 'idle') ?? {};
+      const own = shared ? { table: () => shared.table() ?? processTable(), msys: msysLinks, listen: () => shared.ports() ?? listeningPorts() } : {};
+      const jr = sampler.job?.read() ?? null;
+      if (jr) own.job = jr; // exact membership: sampleTree then reads no msys links (no `ps` spawn)
+      const s = (io.probe ?? sampleTree)(child.pid, { prev: probePrev, minCpuPct: idleRule.minCpuPct ?? 5, ...own, ...request.probe });
+      if (!s) return; // unreadable: leave the sidecar alone, the lease reads "unknown", never "idle"
+      if (s.ev && typeof s.ev === 'object' && !jr && sampler.job) s.ev.job = `off (${jobWhy()})`; // the fallback reason, as the replay record shows it
+      probePrev = s;
+      if (s.active) probeActiveAt = s.at;
+      lease.recordActivity(s.at, probeActiveAt, s.ev);
     };
-    reapTimer = setTimeout(tick, schedule.first());
-    reapTimer.unref?.();
-  }
-
-  const fwd = (sig) => () => {
-    try { child.kill(sig); } catch { /* gone */ }
-    if (!abort.timer) {
-      abort.timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, 5000);
-      abort.timer.unref?.();
+    const sampleMs = io.probeMs ?? (ruleOf(rulesNow, 'idle') ?? {}).sampleMs ?? 30_000;
+    // When both the probe and the tree tracking run on the native sampler, the probe rides on the tracking tick
+    // (see below), so one snapshot serves both. Otherwise it keeps its own timer.
+    const probeOnTrack = Boolean(shared && wantsProbe && wantsReap);
+    let probeTimer = null; let stopped = false;
+    if (wantsProbe && !probeOnTrack) {
+      probeTimer = setInterval(async () => {
+        if (stopped || lease.released || lease.checkCleared() || control?.quiet) return; // no snapshot for a lease nobody reads
+        if (shared) await Promise.all([shared.refresh(), sampler.job?.refresh()]);
+        if (stopped || lease.released || control?.quiet) return; // the command ended (or was cancelled) while the snapshot ran
+        probeOnce();
+      }, sampleMs);
+      probeTimer.unref?.();
     }
-  };
-  const handlers = ['SIGINT', 'SIGTERM', 'SIGHUP'].map((s) => [s, fwd(s)]);
-  for (const [s, h] of handlers) process.on(s, h);
 
-  const code = await new Promise((done) => {
-    child.on('error', (e) => {
-      err(`resource-queue: cannot start "${cmd[0]}": ${e.code === 'ENOENT' ? 'command not found' : e.message}`);
-      done(e.code === 'EACCES' ? 126 : 127);
+    // Tree tracking (reaper.mjs): a timer of this wrapper, not the heartbeat thread. Each tick takes ONE process
+    // snapshot (slow on Windows), outside any ledger lock, records the lease's tree, then runs the orphan pass.
+    let reapTimer = null;
+    if (wantsReap) {
+      const rc = reapSettings(ledger);
+      let lastProbe = -Infinity;
+      const schedule = makeTickSchedule(rc);
+      const tick = async () => {
+        if (stopped || lease.released || lease.checkCleared() || control?.quiet) return; // released from outside, or cancelled: stop tracking, the child finishes unleased
+        if (shared) await Promise.all([shared.refresh(), sampler.job?.refresh()]); // ONE snapshot (and one job read) for this tick: track() and the probe below both read it
+        if (stopped || lease.released || control?.quiet) return;
+        try { lease.track(); } catch { /* best effort */ }
+        if (probeOnTrack && Date.now() - lastProbe >= sampleMs / 2) { lastProbe = Date.now(); try { probeOnce(); } catch { /* best effort */ } }
+        reapTimer = setTimeout(tick, schedule.next(lease.changed));
+        reapTimer.unref?.();
+      };
+      reapTimer = setTimeout(tick, schedule.first());
+      reapTimer.unref?.();
+    }
+
+    const fwd = (sig) => () => {
+      try { child.kill(sig); } catch { /* gone */ }
+      if (!abort.timer) {
+        abort.timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, 5000);
+        abort.timer.unref?.();
+      }
+    };
+    const handlers = ['SIGINT', 'SIGTERM', 'SIGHUP'].map((s) => [s, fwd(s)]);
+    for (const [s, h] of handlers) process.on(s, h);
+
+    const code = await new Promise((done) => {
+      child.on('error', (e) => {
+        err(`resource-queue: cannot start "${cmd[0]}": ${e.code === 'ENOENT' ? 'command not found' : e.message}`);
+        done(e.code === 'EACCES' ? 126 : 127);
+      });
+      child.on('exit', (c, sig) => done(c ?? (sig ? 128 + signalNumber(sig) : 1)));
     });
-    child.on('exit', (c, sig) => done(c ?? (sig ? 128 + signalNumber(sig) : 1)));
-  });
-  clearInterval(probeTimer);
-  stopped = true;
-  clearTimeout(reapTimer);
-  // jobReap: one last job read and one last tick record before the helper closes, so a daemon started since the last
-  // tick is a reap target too. Best effort; without it the record is as of the last tick.
-  if (sampler.job && rulesNow?.cpu?.jobReap === true && lease && !lease.off && !lease.released) {
-    try { await Promise.all([sampler.shared?.refresh(), sampler.job.refresh()]); lease.track(); } catch { /* best effort */ }
+    clearInterval(probeTimer);
+    stopped = true;
+    clearTimeout(reapTimer);
+    // A cancel waits here until a fresh reading shows no process of the job left: the job meter and the helper stay up for it,
+    // and the lease is released only after it.
+    await controlDone();
+    // jobReap: one last job read and one last tick record before the helper closes, so a daemon started since the last
+    // tick is a reap target too. Best effort; without it the record is as of the last tick.
+    if (sampler.job && rulesNow?.cpu?.jobReap === true && lease && !lease.off && !lease.released) {
+      try { await Promise.all([sampler.shared?.refresh(), sampler.job.refresh()]); lease.track(); } catch { /* best effort */ }
+    }
+    let jobPids = null;
+    if (tmpDir && sampler.job) { try { await sampler.job.refresh(); jobPids = sampler.job.read()?.pids ?? null; } catch { jobPids = null; } }
+    sampler.shared = null; // release's reap reads a fresh snapshot, not the last tick's
+    sampler.job = null; // the job handle lives in the helper: closing it ends it, and the job (no kill limit) just stops being watched
+    sampler.helper?.close();
+    clearTimeout(abort.timer);
+    for (const [s, h] of handlers) process.off(s, h);
+    const cap = tmpCapture(jobPids);
+    if (!lease?.bound) lease?.release();
+    tmpFinish(cap);
+    const wasCancelled = Boolean(control?.cancelled); const cancelAt = control?.cancelAt ?? null;
+    controlEnd();
+    return wasCancelled ? cancelRunExit(cancelAt, err) : code;
+  } catch (e) { // a throw: the same rule as every other way out; the lease stays until a cancelled job's processes are gone
+    await controlDone();
+    controlEnd();
+    throw e;
   }
-  let jobPids = null;
-  if (tmpDir && sampler.job) { try { await sampler.job.refresh(); jobPids = sampler.job.read()?.pids ?? null; } catch { jobPids = null; } }
-  sampler.shared = null; // release's reap reads a fresh snapshot, not the last tick's
-  sampler.job = null; // the job handle lives in the helper: closing it ends it, and the job (no kill limit) just stops being watched
-  sampler.helper?.close();
-  clearTimeout(abort.timer);
-  for (const [s, h] of handlers) process.off(s, h);
-  const cap = tmpCapture(jobPids);
-  if (!lease?.bound) lease?.release();
-  tmpFinish(cap);
-  return code;
 }
 
 /** Text form of reapPlan(): one line per process that would be stopped, then the spared ones. */
