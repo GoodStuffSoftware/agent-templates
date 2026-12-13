@@ -83,6 +83,9 @@ export const WAIT_GRACE_MS = 60 * 60e3;
 // The planned end of a worker at its hand-off (0.36.20): the shared reading in hooks/lib/handoff-final.mjs, the same one the SubagentStop hook uses for the lead's
 // notice. The worker's own writes of a handoff file (and the plugin's notice naming its record) are read from its transcript, never from the disk, so a
 // cleaned temp folder cannot flip a verdict later.
+// A final report with no STATUS line but the words "DONE: partial, handoff at <anything>" still gives the worker the status partial (as before 0.36.20: the status
+// count is not touched by the new reading); whether that partial is planned is the shared reading's call.
+const DONE_WORDS_RE = /^[\s>*_`#-]*DONE:\s*partial,\s*handoff at\s+\S/im;
 // Claude Code's own PreToolUse blocks arrive in the SAME transcript shape as a hook's ("PreToolUse:Edit hook error: <text>", the record's
 // permissionDecision says source hook, and no attachment names the command), so the record cannot tell ours from the harness's; the harness
 // messages are known by their wording and are never counted as a hook error or a new signature (the worktree-isolation block is the one seen).
@@ -319,7 +322,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   }
   for (const fp of pick) {
     let L; try { L = readFileSync(fp, 'utf8').split('\n'); } catch { continue; }
-    let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let planned = false; const ev = createEvidence(); let probe = false; let seenUser = false; let lastT = 0; let tailBg = false;
+    let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let planned = false; let plannedLast = false; const ev = createEvidence(); let probe = false; let seenUser = false; let lastT = 0; let tailBg = false;
     // The state at the start of this check's window (W0): was a status already given, was the last action a background job, when was the last record. A worker not final then is counted by the check it ends in.
     let stBefore = false; let snapped = false; let tailBgBefore = false; let lastBefore = 0; let tailEnd = false; let endedBefore = false;
     const bashIds = new Set(); const resIds = new Set(); let bash = 0; let refusal = 0; let bashFail = 0; const sigs = []; const hookRuns = new Set(); let hookTo = 0; const acts = []; const hdSeen = new Set();
@@ -378,6 +381,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
             // answers "STATUS: partial" with no handoff words (a queued job finished) has still handed off.
             const pl = plannedHandoff(tx, { own: ev.own, brief: ev.briefNames });
             if (pl) planned = true; else if (m && m[1].toLowerCase() !== 'partial') planned = false;
+            plannedLast = !!pl;
           }
         }
         if (b.type === 'tool_result' && b.is_error) {
@@ -399,7 +403,9 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     }
     if (!w || inHold(first)) continue;
     const norm = (v) => (v === 'failed' ? 'fail' : v);
-    const status0 = stLine ? norm(stLine) : (planned ? 'partial' : null);
+    const status0 = stLine ? norm(stLine) : (DONE_WORDS_RE.test(txt) ? 'partial' : null);
+    // With a STATUS line the sticky reading decides (a woken worker keeps its handoff); with none, only the final report counts, as before.
+    if (!stLine) planned = plannedLast;
     let fin = false; let atype = ''; let tu = null; try { const mt = JSON.parse(readFileSync(fp.replace(/\.jsonl$/, '.meta.json'), 'utf8')); fin = mt.finished === true; atype = String(mt.agentType || ''); tu = mt.toolUseId || null; } catch { /* none */ }
     const ex = probe ? 'probe' : NON_CONTRACT_TYPES.has(atype) ? atype : API_RELAY_RE.test(txt) ? 'api-relay' : null;
     // Waiting for its own background job when the check runs: not an ended worker (see WAIT_GRACE_MS); a worker with a status is unaffected.
