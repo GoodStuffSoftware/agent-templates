@@ -13,7 +13,6 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, extname } from 'node:path';
 import { PLUGIN_ROOT } from './helpers.mjs';
-import { expandDisallowed, compactDisallowed, expectedDisallowedTools } from '../hooks/lib/context.mjs';
 
 const cfg = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'config', 'model-tiers.json'), 'utf8'));
 
@@ -28,10 +27,6 @@ function denied(agent) {
   assert.ok(line, `${agent}: no disallowedTools line`);
   return line.replace(/^disallowedTools:/, '').split(',').map((x) => x.trim()).filter(Boolean);
 }
-// The names a line stands for: a compact glob (0.36.18) is read back to its members.
-function deniedNames(agent) {
-  return expandDisallowed(denied(agent), cfg.ladderTools.compact);
-}
 function description(agent) {
   const m = frontmatter(agent).match(/^description:\s*"?(.*?)"?\s*$/m);
   assert.ok(m, `${agent}: no description`);
@@ -41,7 +36,7 @@ function description(agent) {
 test('every ladder rung denies Skill, so its start carries no skill listing', () => {
   assert.ok(cfg.ladder.length >= 10);
   for (const r of cfg.ladder) {
-    assert.ok(deniedNames(r.agent).includes('Skill'), `${r.agent} must deny Skill`);
+    assert.ok(denied(r.agent).includes('Skill'), `${r.agent} must deny Skill`);
   }
 });
 
@@ -49,7 +44,7 @@ test('the browser variants keep Skill (the browser skills are read before the fi
   const variants = cfg.ladderVariants.filter((v) => v.browser);
   assert.ok(variants.length >= 2);
   for (const v of variants) {
-    const d = deniedNames(v.agent);
+    const d = denied(v.agent);
     assert.ok(!d.includes('Skill'), `${v.agent} keeps Skill`);
     for (const s of ['mcp__Claude_Browser', 'mcp__claude-in-chrome', 'mcp__computer-use']) {
       assert.ok(!d.includes(s), `${v.agent} keeps ${s}`);
@@ -61,12 +56,15 @@ test('Skill is dropped by the generated policy for every rung and kept only wher
   assert.deepEqual(cfg.ladderTools.keepOn.Skill, cfg.ladderVariants.filter((v) => v.browser).map((v) => v.agent));
 });
 
-test('tools with no use without Skill, and plugin discovery, are dropped from every ladder agent, browser variants included', () => {
+test('SuggestPluginInstall is dropped from every ladder agent, browser variants included; the read-only skill and plugin lists are not (0.36.18: they cost more listed than offered)', () => {
   for (const a of [...cfg.ladder, ...cfg.ladderVariants]) {
-    for (const t of ['ListSkills', 'SearchSkills', 'ListPlugins', 'SearchPlugins', 'SuggestPluginInstall']) {
-      assert.ok(deniedNames(a.agent).includes(t), `${a.agent} drops ${t}`);
-    }
+    assert.ok(denied(a.agent).includes('SuggestPluginInstall'), `${a.agent} drops SuggestPluginInstall`);
+    for (const t of ['ListSkills', 'SearchSkills', 'ListPlugins', 'SearchPlugins']) assert.ok(!denied(a.agent).includes(t), `${a.agent} no longer lists ${t}`);
   }
+});
+
+test('mcp__ccd_settings (it can change the user settings) is denied on every ladder agent', () => {
+  for (const a of [...cfg.ladder, ...cfg.ladderVariants]) assert.ok(denied(a.agent).includes('mcp__ccd_settings'), a.agent);
 });
 
 test('a brief that asks a worker to load a skill is recognised, so the guard does not swap a general-purpose spawn for a rung', async () => {
@@ -130,7 +128,7 @@ test('no shipped file carries a UUID (a connector id such as mcp__<uuid> is per-
 
 test('no ladder disallowedTools entry is account-specific: only built-in names and mcp__<server> with a plain name', () => {
   for (const a of [...cfg.ladder, ...cfg.ladderVariants]) {
-    for (const t of deniedNames(a.agent)) {
+    for (const t of denied(a.agent)) {
       assert.match(t, /^(?:[A-Z][A-Za-z]+|mcp__[A-Za-z][A-Za-z0-9_-]*)$/, `${a.agent}: ${t}`);
       assert.doesNotMatch(t, UUID, `${a.agent}: ${t}`);
     }
@@ -171,122 +169,28 @@ const acAgents = () => readdirSync(join(PLUGIN_ROOT, 'agents')).filter((f) => /^
 test('mcp__ccd_turn is denied on every ac-* agent (its schemas cost every rung and no worker needs them)', () => {
   const agents = acAgents();
   assert.ok(agents.length >= 12, `found ${agents.length} ac-* agents`);
-  for (const a of agents) assert.ok(deniedNames(a).includes('mcp__ccd_turn'), a);
+  for (const a of agents) assert.ok(denied(a).includes('mcp__ccd_turn'), a);
   assert.ok(cfg.ladderTools.everywhere.includes('mcp__ccd_turn'));
 });
 
 test('Agent is denied on ac-sonnet-low only (no other ac-* agent loses it)', () => {
   assert.deepEqual(cfg.ladderTools.denyOn, { Agent: ['ac-sonnet-low'] });
   for (const a of acAgents()) {
-    assert.equal(deniedNames(a).includes('Agent'), a === 'ac-sonnet-low', a);
+    assert.equal(denied(a).includes('Agent'), a === 'ac-sonnet-low', a);
   }
 });
 
-// --- 0.36.18: the printed line is short, and no worker gains a tool ---------
-//
-// Claude Code prints "All tools except <disallowedTools>" for every agent in
-// every session, so the line was about 85% of the plugin's agent listing.
-// `ladderTools.compact` swaps names for a glob. These tests pin that the glob
-// form never lets a tool through that the explicit list blocked.
-
-// The explicit lists as shipped through 0.36.17 (everywhere + browserOnly +
-// keepOn + denyOn), the baseline for "no worker gains a tool".
-const LEGACY_EVERYWHERE = [
-  'Artifact', 'ArtifactComments', 'ArtifactData', 'ArtifactCheck', 'mcp__visualize', 'mcp__terminal', 'mcp__ccd_session', 'mcp__ccd_turn',
-  'mcp__ccd_connectors', 'mcp__ccd_directory', 'mcp__ccd_pr', 'mcp__ccd_sidebar', 'mcp__ccd_view', 'mcp__ccd_window', 'mcp__mcp-registry',
-  'ListSkills', 'SearchSkills', 'ListPlugins', 'SearchPlugins', 'SuggestPluginInstall',
-];
-const LEGACY_BROWSER = ['mcp__Claude_Browser', 'mcp__claude-in-chrome', 'mcp__computer-use'];
-function legacyList(agent) {
-  const isBrowser = cfg.ladderVariants.some((v) => v.agent === agent && v.browser);
-  const out = [...LEGACY_EVERYWHERE];
-  if (!isBrowser) out.push(...LEGACY_BROWSER);
-  if (agent !== 'ac-haiku') out.push('mcp__ccd_session_mgmt');
-  if (!isBrowser) out.push('Skill');
-  if (agent === 'ac-sonnet-low') out.push('Agent');
-  return out;
-}
-// How a tool-name glob reads: `*` is any run of characters, the whole name must match.
-function globMatches(pattern, name) {
-  return new RegExp('^' + pattern.split('*').map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$').test(name);
-}
-// A tool each server exposes, so a glob can be checked against names the harness really builds.
-const SAMPLE_TOOLS = {
-  Artifact: ['Artifact', 'ArtifactComments', 'ArtifactData', 'ArtifactCheck'],
-  mcp__ccd_session: ['mcp__ccd_session__mark_chapter', 'mcp__ccd_session__spawn_task'],
-  mcp__ccd_session_mgmt: ['mcp__ccd_session_mgmt__list_sessions', 'mcp__ccd_session_mgmt__get_session'],
-  mcp__ccd_settings: ['mcp__ccd_settings__get_settings'],
-  mcp__ccd_sidebar: ['mcp__ccd_sidebar__x'],
-  mcp__ccd_turn: ['mcp__ccd_turn__update_plan', 'mcp__ccd_turn__wrap_up'],
-  mcp__ccd_connectors: ['mcp__ccd_connectors__x'], mcp__ccd_directory: ['mcp__ccd_directory__x'], mcp__ccd_pr: ['mcp__ccd_pr__x'],
-  mcp__ccd_view: ['mcp__ccd_view__show_pane'], mcp__ccd_window: ['mcp__ccd_window__x'],
-};
-const KEPT_TOOLS = [
-  'mcp__ccd_host__request_keep_awake', 'mcp__ccd_host__get_storage_usage', 'mcp__ccd_host__open_in_editor',
-  'mcp__plugin_acme_bus__agent_send', 'mcp__scheduled-tasks__list_scheduled_tasks', 'Skill', 'Read', 'Bash', 'SendMessage', 'Monitor',
-];
-function blocked(agent, tool) {
-  const server = tool.startsWith('mcp__') ? 'mcp__' + tool.slice(5).split('__')[0] : tool;
-  return denied(agent).some((e) => e === tool || e === server || globMatches(e, tool));
-}
-
-test('the printed line stands for the same tools as the 0.36.17 list: nothing is let through, only ccd_settings is added', () => {
-  for (const a of [...cfg.ladder, ...cfg.ladderVariants]) {
-    const now = new Set(deniedNames(a.agent));
-    for (const t of legacyList(a.agent)) assert.ok(now.has(t), `${a.agent}: ${t} is still denied`);
-    assert.deepEqual([...now].filter((t) => !legacyList(a.agent).includes(t)), ['mcp__ccd_settings'], `${a.agent}: only ccd_settings is new`);
-  }
-});
-
-test('every glob on a line blocks its member servers and none of the kept tools (host, bus, scheduled tasks, built-ins)', () => {
-  for (const a of [...cfg.ladder, ...cfg.ladderVariants]) {
-    for (const name of deniedNames(a.agent)) {
-      for (const tool of SAMPLE_TOOLS[name] || []) assert.ok(blocked(a.agent, tool), `${a.agent}: ${tool} must be blocked`);
-    }
-    for (const tool of KEPT_TOOLS) {
-      if (tool === 'Skill' && !cfg.ladderVariants.some((v) => v.agent === a.agent && v.browser)) continue; // dropped on purpose
-      assert.ok(!blocked(a.agent, tool), `${a.agent}: ${tool} must stay available`);
+// Claude Code 2.1.336 applies only a full tool name, a whole server (mcp__<server>)
+// or mcp__<server>__* in disallowedTools. A live test showed that other globs
+// (Artifact*, mcp__ccd_t*) block nothing, as main agent and as worker, and a
+// glob that matches nothing fails open. So no entry may be a free-form pattern.
+test('every disallowedTools entry is a plain tool name, a whole server, or mcp__<server>__*', () => {
+  for (const f of readdirSync(join(PLUGIN_ROOT, 'agents')).filter((x) => x.endsWith('.md'))) {
+    const m = readFileSync(join(PLUGIN_ROOT, 'agents', f), 'utf8').match(/^disallowedTools:\s*(.*)$/m);
+    if (!m) continue;
+    for (const e of m[1].split(',').map((x) => x.trim()).filter(Boolean)) {
+      assert.match(e, /^(?:[A-Z][A-Za-z]+|mcp__[A-Za-z][A-Za-z0-9_-]*(?:__\*)?)$/, `${f}: ${e}`);
     }
   }
-});
-
-test('ac-haiku keeps ccd_session_mgmt: no glob on its line matches that server, and the other ccd_s servers are named', () => {
-  const raw = denied('ac-haiku');
-  for (const tool of SAMPLE_TOOLS.mcp__ccd_session_mgmt) assert.ok(!raw.some((e) => globMatches(e, tool)) && !raw.includes('mcp__ccd_session_mgmt'), tool);
-  for (const n of ['mcp__ccd_session', 'mcp__ccd_settings', 'mcp__ccd_sidebar']) assert.ok(raw.includes(n), n);
-  assert.ok(!raw.includes('mcp__ccd_s*'));
-  // Every other agent drops it, through the glob.
-  for (const a of acAgents().filter((x) => x !== 'ac-haiku')) assert.ok(deniedNames(a).includes('mcp__ccd_session_mgmt'), a);
-});
-
-test('compactDisallowed: a glob stands in only when every member is listed, at the first member place; nothing else moves', () => {
-  const compact = { 'a*': ['a1', 'a2'], 'b*': ['b1'] };
-  assert.deepEqual(compactDisallowed(['x', 'a1', 'y', 'a2', 'b1'], compact), ['x', 'a*', 'y', 'b*']);
-  assert.deepEqual(compactDisallowed(['x', 'a1', 'y'], compact), ['x', 'a1', 'y'], 'a2 is kept on this agent, so a1 stays named');
-  assert.deepEqual(compactDisallowed(['x', 'a1'], {}), ['x', 'a1'], 'an empty compact map changes nothing');
-  assert.deepEqual(expandDisallowed(['x', 'a*', 'b*'], compact), ['x', 'a1', 'a2', 'b1']);
-});
-
-test('the shipped lines are short: no line over 360 characters and 12 lines under 3,900 (about 6,100 before 0.36.18)', () => {
-  let total = 0;
-  for (const a of [...cfg.ladder, ...cfg.ladderVariants]) {
-    const line = frontmatter(a.agent).split(/\r?\n/).find((l) => /^disallowedTools:/.test(l));
-    total += line.length;
-    assert.ok(line.length <= 360, `${a.agent}: ${line.length} characters`);
-    // The generator and the file agree (the drift check in agent-description-drift.test.mjs covers edits).
-    assert.deepEqual(denied(a.agent), expectedDisallowedTools(a.agent), a.agent);
-  }
-  assert.ok(total <= 3900, `lines total ${total} characters`);
-});
-
-test('every raw entry is a plain name, a server name or a configured compact glob (no hand-written pattern)', () => {
-  const globs = new Set(Object.keys(cfg.ladderTools.compact));
-  for (const a of [...cfg.ladder, ...cfg.ladderVariants]) {
-    for (const e of denied(a.agent)) {
-      if (e.includes('*')) assert.ok(globs.has(e), `${a.agent}: ${e} is not a configured compact glob`);
-      else assert.match(e, /^(?:[A-Z][A-Za-z]+|mcp__[A-Za-z][A-Za-z0-9_-]*)$/, `${a.agent}: ${e}`);
-    }
-  }
-  // A glob never reaches a server the config keeps: ccd_host.
-  for (const g of globs) assert.ok(!globMatches(g, 'mcp__ccd_host__request_keep_awake'), `${g} must not cover ccd_host`);
+  assert.equal(cfg.ladderTools.compact, undefined, 'no compact glob config');
 });

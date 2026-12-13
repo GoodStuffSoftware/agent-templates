@@ -17,7 +17,7 @@ import { runApi, validKeyShape, isUnavailable, isWorkspaceMissing, isSpendLimit,
 import { makeTools } from '../scripts/lib/api-tools.mjs';
 import { telemetryDir } from '../hooks/lib/context.mjs';
 import { briefHash, runnerPrompt } from '../hooks/lib/sg-review-route.mjs';
-import { main as reviewMain, headMismatch, buildPrompt, readProjectRules, fetchSystem, RULES_CAP } from '../scripts/api-review.mjs';
+import { main as reviewMain, reasonCode, headMismatch, buildPrompt, readProjectRules, fetchSystem, RULES_CAP } from '../scripts/api-review.mjs';
 import { main as creditsMain } from '../scripts/api-credits.mjs';
 import { priceUsage } from '../scripts/lib/pricing.mjs';
 import { spawnSyncHidden } from '../scripts/lib/proc.mjs';
@@ -740,6 +740,93 @@ test('runner: only a hung run is stopped: no response for 10 minutes books what 
     const ok = await direct(t, g, { clock: () => t2, logRow: () => {}, requireVerdict: true });
     assert.equal(ok.ok, true, ok.reason);
     assert.equal(g.calls.length, 4);
+  } finally { t.fx.cleanup(); }
+});
+
+// 0.36.18: a refusal is a failure that names the refusal, whatever came with it and whether a verdict is required; no other model is tried.
+test('runner: a refusal stop is a failure that names the refusal, with or without text, verdict required or not, and no second model is called', async () => {
+  for (const requireVerdict of [true, false]) {
+    for (const body of [[], [text('I will not review this.')], [text(`VERDICT: PASS${NL}fine`)]]) {
+      const t = rig();
+      try {
+        const f = stubFetch(() => ({ status: 200, body: { ...msg(body, USAGE, 'refusal').body, stop_details: { type: 'refusal', category: 'cyber', explanation: null } } }));
+        const r = await direct(t, f, { requireVerdict });
+        const tag = `requireVerdict ${requireVerdict}, ${body.length} blocks`;
+        assert.equal(r.ok, false, tag);
+        assert.equal(r.unavailable, false, tag);
+        assert.match(r.reason, /the model refused to review \(stop_reason refusal, cyber\)/, tag);
+        assert.doesNotMatch(r.reason, /cut off|no VERDICT|no text/, tag);
+        assert.equal(f.calls.length, 1, `${tag}: one request, no fallback model`);
+        assert.match(t.ledger().entries[0].error, /the model refused to review/, tag);
+        assert.ok(Math.abs(t.ledger().spent.review - sonnetUsd(USAGE)) < 1e-9, 'the spend is still booked');
+      } finally { t.fx.cleanup(); }
+    }
+  }
+  const t = rig();
+  try { // no stop_details at all
+    const r = await direct(t, stubFetch([msg([text('no')], USAGE, 'refusal')]));
+    assert.match(r.reason, /the model refused to review \(stop_reason refusal\)/);
+  } finally { t.fx.cleanup(); }
+});
+
+test('runner: a request cut by our own timeout says it timed out, after how long and on which attempt; the record carries the same words', async () => {
+  const t = rig();
+  try {
+    const f = (url, init) => new Promise((_, reject) => { // never answers; rejects when our own timeout fires
+      init.signal.addEventListener('abort', () => reject(init.signal.reason));
+    });
+    const r = await direct(t, f, { requestTimeoutMs: 30 });
+    assert.equal(r.ok, false);
+    assert.equal(r.unavailable, false);
+    assert.match(r.reason, /^timed out: no reply within 30 ms on attempt 3 of 3 \(turn 1\); our own timeout, not a server error/);
+    assert.doesNotMatch(r.reason, /HTTP/);
+    assert.equal(t.ledger().entries[0].error, r.reason, 'the saved record says the same');
+    assert.equal(reasonCode(r.reason), 'timeout');
+    const one = await direct(t, f, { requestTimeoutMs: 20, retries: 0 });
+    assert.match(one.reason, /no reply within 20 ms on attempt 1 of 1/);
+    // an attempt that fails any other way is not called a timeout
+    const dead = await direct(t, async () => { throw new Error('socket hang up'); }, { retries: 0 });
+    assert.doesNotMatch(dead.reason, /timed out/);
+  } finally { t.fx.cleanup(); }
+});
+
+test('runner: a reply without the verdict is kept beside the ledger, redacted, size-limited, and the failure names the file', async () => {
+  const t = rig();
+  try {
+    const big = `looks fine, key ${SENTINEL} and sk-ant-api03-OTHERSHAPE12345 ${'x'.repeat(40000)}`;
+    const r = await direct(t, stubFetch([msg([text(big)])]), { requireVerdict: true, reviewId: 'rev-fetch-1' });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /no VERDICT line/);
+    const m = /reply kept in (\S+\.txt)/.exec(r.reason);
+    assert.ok(m, r.reason);
+    assert.equal(m[1], r.replyFile);
+    assert.ok(m[1].startsWith(join(t.fx.stateDir, 'state', 'api-failed-replies').replace(/\\/g, '/')), m[1]);
+    const body = readFileSync(m[1], 'utf8');
+    assert.ok(!body.includes(SENTINEL) && !body.includes('OTHERSHAPE'), 'key and key-shaped text are redacted');
+    assert.match(body, /looks fine, key \[key removed\]/);
+    assert.match(body, /\[reply cut at 32768 characters\]/);
+    assert.ok(body.length < 32768 + 600, `size-limited: ${body.length}`);
+    assert.match(t.ledger().entries[0].error, /reply file rev-fetch-1-\d+\.txt/, 'the record names the file');
+    const cut = await direct(t, stubFetch([msg([text('VERDICT: PASS')], USAGE, 'max_tokens')]), { requireVerdict: true, reviewId: 'rev-fetch-2' });
+    assert.match(cut.reason, /cut off.*reply kept in \S+rev-fetch-2-\d+\.txt/);
+    // a verdict-less reply is not an error when none is required, and an empty reply keeps nothing
+    assert.equal((await direct(t, stubFetch([msg([text('looks fine')])]), { requireVerdict: false })).ok, true);
+    const none = await direct(t, stubFetch([msg([])]), { requireVerdict: true });
+    assert.doesNotMatch(none.reason, /reply kept/);
+  } finally { t.fx.cleanup(); }
+});
+
+test('api-review: a refusal lands in the exit row with its own reason code and the failure line names it (0.36.18)', async () => {
+  const t = rig();
+  try {
+    const refused = await t.run(stubFetch([{ status: 200, body: { ...msg([text('no')], USAGE, 'refusal').body, stop_details: { type: 'refusal', category: 'cyber', explanation: null } } }]));
+    assert.equal(refused.code, 4);
+    assert.match(refused.out, /API review failed: the model refused to review/);
+    const rows = verdictRows();
+    assert.equal(rows[0].reason, 'refusal');
+    assert.match(rows[0].detail, /the model refused to review/);
+    assert.equal(reasonCode('timed out: no reply within 90 s on attempt 2 of 3 (turn 1); our own timeout'), 'timeout');
+    assert.equal(reasonCode('timed out: no response for 10 minutes after 1 turn(s); falling back to the plan'), 'hung');
   } finally { t.fx.cleanup(); }
 });
 

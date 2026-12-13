@@ -158,8 +158,10 @@ export function reasonCode(text, hint = '') {
   if (/range head|one ref, not a range|temporary worktree/i.test(t)) return 'range_head';
   if (/brief file/i.test(t)) return 'brief_file';
   if (/cannot read the diff/i.test(t)) return 'diff_unreadable';
+  if (/the model refused to review|stop_reason refusal/i.test(t)) return 'refusal';
   if (/no VERDICT line|cut off/i.test(t)) return 'no_verdict';
   if (/no new message or tool result|no response for/i.test(t)) return 'hung';
+  if (/^timed out: no reply within/i.test(t)) return 'timeout'; // 0.36.18: our own request timeout (the engine says which attempt)
   if (/spend backstop|spend limit|spend cap/i.test(t)) return 'spend_cap';
   if (/workspace|credit|HTTP 40[123]|usage policy/i.test(t)) return 'unavailable';
   return 'other';

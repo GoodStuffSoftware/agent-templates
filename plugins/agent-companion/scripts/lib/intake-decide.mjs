@@ -215,6 +215,7 @@ export const STALE_GUIDE = {
   session_churn: { means: 'Sessions crossed the churn thresholds (effort switches, tool errors, corrections, review rounds).', action: 'fix' },
   haiku_fit_leak: { means: 'Spawns the table routes to haiku ran on another model.', action: 'fix' },
   standing_rules_overflow: { means: 'The session-start standing-rules block drops a rule for length, so it never reaches the model.', action: 'fix' },
+  prompt_audit_due: { means: 'A set of prompt texts (standing rules, the orchestration skill, CLAUDE.md files, plugin skills) is due for an audit and nobody recorded one.', action: 'fix' },
 };
 
 const ACTION_TEXT = {
