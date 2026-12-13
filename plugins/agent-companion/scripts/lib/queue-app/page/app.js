@@ -43,6 +43,10 @@ if (typeof document !== 'undefined') (() => {
   const PALETTE = 8;
   const MAX_PROCS = 40;
   const ROOM_TEXT = 'There is room: waiting jobs start when their slots are free.';
+  const GONE_AFTER_FAILS = 4; // failures in a row ...
+  const GONE_AFTER_MS = 15000; // ... that began at least this long ago
+  const GONE_RETRY_MS = 15000; // after "closed" the page still looks, this slowly
+  const HOLD_RETRY_MS = 5000;
   const START_COMMAND = 'node ~/.claude/agent-companion/bin/resource-queue.mjs app';
   const KIND_NAMES = { app: 'App', agents: 'Agents', claude: 'Claude', antivirus: 'Antivirus', system: 'System', queue: 'Queue jobs' };
 
@@ -57,7 +61,7 @@ if (typeof document !== 'undefined') (() => {
     ctlLine: $('ctl-line'), runningHead: $('running-h'), waitingHead: $('waiting-h'), outside: $('outside'), outsideLine: $('outside-line'), outsideError: $('outside-error'), endWhy: $('end-why'), groups: $('groups'), outsideCount: $('outside-count'),
   };
 
-  const app = { key: '', gone: false, readFailed: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
+  const app = { key: '', gone: false, readFailed: false, netFails: 0, failSince: null, holding: false, goneTimer: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
     controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, deferredSince: null, pressed: false, hover: false, lastMove: null, pressTimer: 0, full: { shown: false, run: 0 },
     ask: null, cancelling: new Map(), stopBusy: false, stopMsg: null, runResult: null, runTimer: 0,
     endAsk: null, endBusy: false, endMsg: null, endNotes: null, endTimer: 0, outDeferred: null, outSince: null, outHover: false, outMove: null, outFresh: false, outAgain: false, lastOut: null, ended: new Map(), listHover: false, outOrder: null };
@@ -152,7 +156,7 @@ if (typeof document !== 'undefined') (() => {
   function readKey() {
     let key = '';
     const m = /(?:^#|&)k=([^&]+)/.exec(location.hash);
-    if (m) key = decodeURIComponent(m[1]);
+    if (m) { try { key = decodeURIComponent(m[1]); } catch (e) { key = ''; } } // a malformed link: no key, and the page still starts
     try {
       if (key) sessionStorage.setItem('queue-key', key);
       else key = sessionStorage.getItem('queue-key') || '';
@@ -191,10 +195,28 @@ if (typeof document !== 'undefined') (() => {
     setState('gone');
     setText(ui.updated, app.lastGoodAt ? `Closed. Last reading at ${fmtClock(app.lastGoodAt)}.` : 'Closed.');
     showBanner('gone', ['The queue app has closed. Start it again with:'], START_COMMAND);
+    clearTimeout(app.goneTimer);
+    app.goneTimer = setTimeout(retryGone, GONE_RETRY_MS); // it is not final: if the app answers again, the page comes back
+  }
+
+  async function retryGone() {
+    if (!app.gone || app.keyBad) return;
+    let res = null;
+    try { res = await api('/api/queue'); } catch (e) { res = null; }
+    if (res && (res.status === 401 || res.status === 403)) return keyRejected();
+    if (!res) { clearTimeout(app.goneTimer); app.goneTimer = setTimeout(retryGone, GONE_RETRY_MS); return; }
+    app.gone = false; // the app answers: back to normal
+    app.netFails = 0;
+    app.failSince = null;
+    hideBanner();
+    pollQueue();
+    if (ui.outside.open) pollOutside();
+    holdHere();
   }
 
   function keyRejected() {
     app.gone = true;
+    app.keyBad = true;
     clearTimeout(app.queueTimer);
     clearTimeout(app.outsideTimer);
     setState('gone');
@@ -204,6 +226,11 @@ if (typeof document !== 'undefined') (() => {
 
   // The app keeps one request open while this window is there. When it ends, the app has closed.
   async function holdHere() {
+    if (app.holding || app.gone) return;
+    app.holding = true;
+    try { await holdLoop(); } finally { app.holding = false; }
+  }
+  async function holdLoop() {
     let quick = 0;
     while (!app.gone) {
       const t0 = performance.now();
@@ -213,9 +240,12 @@ if (typeof document !== 'undefined') (() => {
         if (!res.ok) return;
         await res.text();
       } catch (e) {
-        markGone();
+        netFailed(); // one dropped connection is not the end; it is counted with the failed readings
+        if (!app.gone) setTimeout(holdHere, HOLD_RETRY_MS);
         return;
       }
+      app.netFails = 0;
+      app.failSince = null;
       quick = performance.now() - t0 < 1000 ? quick + 1 : 0;
       if (quick >= 3) return;
     }
@@ -242,8 +272,9 @@ if (typeof document !== 'undefined') (() => {
     clearTimeout(app.queueTimer);
     try {
       let res;
-      try { res = await api('/api/queue'); } catch (e) { app.readFailed = true; return netFailed(); }
+      try { res = await api('/api/queue'); } catch (e) { app.readFailed = true; switchButtons(true); setText(ui.ctlLine, READ_OFF); return netFailed(); }
       app.netFails = 0;
+      app.failSince = null;
       if (res.status === 401 || res.status === 403) return keyRejected();
       let view = null;
       try { view = await res.json(); } catch (e) { view = null; }
@@ -270,6 +301,7 @@ if (typeof document !== 'undefined') (() => {
       let res;
       try { res = await api('/api/outside'); } catch (e) { return netFailed(); }
       app.netFails = 0;
+      app.failSince = null;
       if (res.status === 401 || res.status === 403) return keyRejected();
       let view = null;
       try { view = await res.json(); } catch (e) { view = null; }
@@ -281,9 +313,11 @@ if (typeof document !== 'undefined') (() => {
     }
   }
 
+  // The app counts as closed only after several failures in a row over a while, never after one or two.
   function netFailed() {
     app.netFails += 1;
-    if (app.netFails >= 2) markGone();
+    if (app.failSince === null) app.failSince = Date.now();
+    if (app.netFails >= GONE_AFTER_FAILS && Date.now() - app.failSince >= GONE_AFTER_MS) markGone();
     else setText(ui.updated, 'Could not reach the queue app. Trying again...');
   }
 

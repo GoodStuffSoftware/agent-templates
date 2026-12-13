@@ -195,16 +195,19 @@ test('the page draws a reading with running, waiting and paused jobs, and the sa
 
 // ---- cancel and stop new jobs, against the same stand-in document ----
 
-function boot(first, answers = {}, outside = null) {
+function boot(first, answers = {}, outside = null, opts = {}) {
+  const clock = opts.clock || null; // { now }: the page's Date.now follows it
+  const FakeDate = clock ? class extends Date { static now() { return clock.now; } } : Date;
   const doc = makeDom();
   const win = { scrolls: [], scrollBy(x, y) { win.scrolls.push(y); } };
   const timers = [];
   const posts = [];
-  const state = { view: first, outside };
-  const fetch = async (path, opts) => {
-    if (path === '/api/here') return new Promise(() => {});
+  const state = { view: first, outside, here: opts.here || null };
+  const fetch = async (path, opts2) => {
+    if (path === '/api/here') return state.here ? state.here() : new Promise(() => {});
+    if (state.down && path !== '/api/action') throw new Error('network');
     if (path === '/api/action') {
-      const body = JSON.parse(opts.body);
+      const body = JSON.parse(opts2.body);
       posts.push(body);
       if (answers[body.action] === 'throw') throw new Error('no answer');
       if (answers[body.action] === 'unreadable') return { status: 502, ok: false, json: async () => { throw new Error('not json'); }, text: async () => '' };
@@ -217,7 +220,7 @@ function boot(first, answers = {}, outside = null) {
     return { status: 200, ok: true, json: async () => body, text: async () => '' };
   };
   const sb = { module: { exports: {} }, document: doc, window: win, location: { hash: '', pathname: '/', search: '' }, history: { replaceState() {} }, sessionStorage: { getItem: () => '', setItem() {} },
-    performance: { now: () => 0 }, fetch, Date, Map, Set, Math, Number, String, Array, Object, JSON, Promise, Boolean, console, clearTimeout() {}, setTimeout: (f) => timers.push(f) };
+    performance: { now: () => 0 }, fetch, Date: FakeDate, Map, Set, Math, Number, String, Array, Object, JSON, Promise, Boolean, console, clearTimeout() {}, setTimeout: (f) => timers.push(f) };
   runInNewContext(readFileSync(file, 'utf8'), sb, { filename: 'app.js' });
   const settle = () => new Promise((r) => setImmediate(r));
   const poll = async () => { timers.filter((f) => f.name === 'pollQueue').at(-1)(); await settle(); await settle(); };
@@ -1221,4 +1224,65 @@ test('the question of a running job names the job', async () => {
   const row = t.doc.getElementById('running').children[1];
   await t.click(row.querySelector('.ctl-btns button[data-act="cancel-run"]'));
   assert.match(row.querySelector('.ask-text').textContent, /^Cancel job r2\?/);
+});
+
+// ---- S7: one lost answer never ends the page for good ----
+
+const gonePage = (t) => t.doc.body.dataset.state === 'gone';
+const bannerText = (t) => t.doc.getElementById('banner').textContent;
+
+test('one or two lost answers do not end the page; the next good reading brings it back to normal', async () => {
+  const clock = { now: 100000 };
+  const t = boot(reading(2000), {}, null, { clock });
+  await t.settle();
+  t.state.down = true;
+  for (let i = 0; i < 3; i += 1) { clock.now += 2000; await t.poll(); }
+  assert.equal(gonePage(t), false, 'three lost answers within a few seconds: not closed');
+  t.state.down = false;
+  clock.now += 2000;
+  await t.poll();
+  assert.equal(t.doc.body.dataset.state, 'ok');
+  assert.equal(t.doc.getElementById('banner').hidden, true);
+  assert.equal(t.wait.children.length, 2);
+});
+
+test('a lost answer on the hold request does not end the page while the server answers again', async () => {
+  const t = boot(reading(2000), {}, null, { here: async () => { throw new Error('dropped'); } });
+  await t.settle();
+  assert.equal(gonePage(t), false);
+  const again = t.timers.find((f) => f.name === 'holdHere');
+  assert.ok(again, 'the hold is tried again later');
+  t.state.here = () => new Promise(() => {});
+  await t.poll();
+  assert.equal(t.doc.body.dataset.state, 'ok');
+});
+
+test('"closed" only after several failures in a row over at least 15 s; the page then keeps trying slowly and comes back by itself', async () => {
+  const clock = { now: 100000 };
+  const t = boot(reading(2000), {}, null, { clock });
+  await t.settle();
+  t.state.down = true;
+  for (let i = 0; i < 6; i += 1) { clock.now += 2000; await t.poll(); } // 12 s: many failures, too short
+  assert.equal(gonePage(t), false);
+  clock.now += 6000;
+  await t.poll();
+  assert.equal(gonePage(t), true, 'over 15 s of failures in a row');
+  assert.match(bannerText(t), /has closed/);
+  const retry = t.timers.filter((f) => f.name === 'retryGone').at(-1);
+  assert.ok(retry, 'it keeps trying, slowly');
+  t.state.down = false;
+  retry();
+  await t.settle(); await t.settle();
+  assert.equal(gonePage(t), false, 'the server answers: the page is back');
+  assert.equal(t.doc.getElementById('banner').hidden, true);
+  assert.ok(t.timers.some((f) => f.name === 'pollQueue'), 'polling goes on');
+});
+
+test('a malformed key in the link does not stop the page from starting', async () => {
+  const doc = makeDom();
+  const sb = { module: { exports: {} }, document: doc, window: {}, location: { hash: '#k=%E0%A4%A', pathname: '/', search: '' }, history: { replaceState() {} }, sessionStorage: { getItem: () => '', setItem() {} },
+    performance: { now: () => 0 }, fetch: async () => ({ status: 200, ok: true, json: async () => reading(2000), text: async () => '' }), Date, Map, Set, Math, Number, String, Array, Object, JSON, Promise, Boolean, console, clearTimeout() {}, setTimeout() {}, decodeURIComponent };
+  runInNewContext(readFileSync(file, 'utf8'), sb, { filename: 'app.js' });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(doc.body.dataset.state, 'ok');
 });
