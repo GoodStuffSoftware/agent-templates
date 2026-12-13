@@ -135,7 +135,9 @@ export function sessionDigestPiece({ sessionId, now = Date.now(), budgetMs = BUD
     if (!Array.isArray(shown.sessions)) shown.sessions = [];
     if (sessionId && shown.sessions.includes(sessionId)) return none;
     if (Number(shown.backoffUntil) > Date.now()) return none;
-    const save = (extra) => { try { writeFileSync(file, JSON.stringify({ sessions: shown.sessions.slice(-50), hash: shown.hash, ...extra })); } catch { /* advisory */ } };
+    // Reads the file again at the time it is used: another session starting at the same moment may have written it since.
+    const fresh = () => { try { const d = JSON.parse(readFileSync(file, 'utf8')); return { ...d, sessions: Array.isArray(d.sessions) ? d.sessions : [] }; } catch { return shown; } };
+    const save = (extra, base = shown) => { try { writeFileSync(file, JSON.stringify({ sessions: base.sessions.slice(-50), hash: base.hash, ...extra })); } catch { /* advisory */ } };
     let line;
     try {
       line = digestLine(buildDigest({ now, deadline: Date.now() + budgetMs }));
@@ -146,7 +148,9 @@ export function sessionDigestPiece({ sessionId, now = Date.now(), budgetMs = BUD
     if (!line || line === shown.hash) return none;
     return {
       line,
-      commit() { save({ sessions: [...shown.sessions, ...(sessionId ? [sessionId] : [])].slice(-50), hash: line }); },
+      // True when another session has shown this same line since this one was built: the caller then leaves it out.
+      stale() { const now2 = fresh(); return now2.hash === line || (!!sessionId && now2.sessions.includes(sessionId)); },
+      commit() { const cur = fresh(); save({ sessions: [...cur.sessions, ...(sessionId ? [sessionId] : [])].slice(-50), hash: line }, cur); },
     };
   } catch { return none; }
 }

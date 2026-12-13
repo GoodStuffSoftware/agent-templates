@@ -235,7 +235,7 @@ export const regexProblem = (src) => compile(src).problem;
 // rule never fires (two operator rules were silent this way). Tab, line feed and carriage return are allowed: a pattern may
 // mean them. null when clean, else { index, code, reason } where reason names the character and the fix. Not a length or
 // timing judgement, and it never changes how a loaded rule runs: lint and add use it.
-const CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+const CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001A\u001C-\u001F\u007F]/; // ESC (U+001B) is left out: it is how a pattern finds terminal colour codes, and no lost backslash makes one
 export function controlCharProblem(src) {
   const m = typeof src === 'string' ? CONTROL.exec(src) : null;
   if (!m) return null;

@@ -256,6 +256,8 @@ try {
   // Standing health: one attended line per day when the daily look has findings (reports only, never a hold).
   let standingPart = null;
   try { standingPart = unattended() ? null : standingLine(); } catch { standingPart = null; }
+  // Two sessions starting together build the same line: the one that finds it already shown leaves it out.
+  try { if (digestPiece?.line && digestPiece.stale?.()) digestPiece = null; } catch { /* keep it */ }
   if (digestPiece?.line) standingPart = [standingPart, digestPiece.line].filter(Boolean).join('\n');
   // Hook outage: one attended notice per outage (guards did not run in that span); a notice only, never a flag or a hold.
   let outagePart = null;

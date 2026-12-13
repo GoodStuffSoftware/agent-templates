@@ -405,7 +405,7 @@ test('run: only a run that can start test workers is sized', async () => {
 
 test('run: push-gate and test-suite classes and ci scripts are sized, with the lease noted and no flag added', async () => {
   const inp = { input: { cores: 32, busy: 1, leaseSum: 0 } };
-  for (const cls of ['push-gate', 'test-suite']) {
+  for (const cls of ['push-gate', 'push-light', 'test-suite']) {
     const r = await run(['--resource', 'box:8', '--class', cls, '--', 'git', 'push', 'origin', 'x'], inp);
     assert.equal(r.inputCalls.length, 1, cls);
     assert.equal(r.spawn.env.AC_TEST_WORKERS, '27', cls);

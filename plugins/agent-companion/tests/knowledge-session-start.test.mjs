@@ -123,6 +123,18 @@ test('the digest piece is not recorded as shown until commit() runs', withFx(asy
   assert.equal(sessionDigestPiece({ sessionId: 's2' }).line, ''); // same text, other session
 }));
 
+test('two sessions starting together: the second finds the line already shown, and no session id is lost', withFx(async () => {
+  seed(twins());
+  const a = sessionDigestPiece({ sessionId: 'sa' });
+  const b = sessionDigestPiece({ sessionId: 'sb' });
+  assert.ok(a.line && b.line, 'both built the line before either was committed');
+  assert.equal(a.stale(), false);
+  a.commit();
+  assert.equal(b.stale(), true, 'the second one leaves the line out');
+  b.commit();
+  assert.deepEqual(JSON.parse(readFileSync(shownPath(), 'utf8')).sessions, ['sa', 'sb']);
+}));
+
 test('sessionDigestLine still marks the line shown at once', withFx(async () => {
   seed(twins());
   assert.match(sessionDigestLine({ sessionId: 's1' }), /overlap flag/);

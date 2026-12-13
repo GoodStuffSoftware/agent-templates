@@ -23,6 +23,12 @@ import { tailRecords, agentDefinition } from './context.mjs';
 
 export const TTL_MS = { '5m': 5 * 60 * 1000, '1h': 60 * 60 * 1000 };
 
+// A worker the app still lists as running (finished:false) is not warned about: one tool call can outlast the cache TTL
+// without the worker being idle. A record that stays false long after the last activity is a worker that died without the app
+// noting it, so past this age the record is not believed and the idle check applies as for any stopped worker. A missing
+// field (an older app, or a hand-made fixture) also falls back to the idle check.
+export const RUNNING_MAX_MS = 2 * 60 * 60 * 1000;
+
 // A SendMessage `to`/`recipient` value, stripped of an optional disambiguating
 // " [ref]" suffix (SendMessage's own doc: "worker [3fa9c1]"). Never thrown.
 export function normalizeTo(to) {
@@ -65,6 +71,8 @@ export function resolveTarget(to, mainTranscriptPath) {
       name: typeof meta.name === 'string' ? meta.name : null,
       agentType: typeof meta.agentType === 'string' ? meta.agentType : null,
       model: typeof meta.model === 'string' ? meta.model : null,
+      // The app's own record: false while the worker runs, true once it has stopped. Anything else (field missing) = unknown.
+      finished: typeof meta.finished === 'boolean' ? meta.finished : null,
     };
     if (entry.name && entry.name === t) return entry; // exact name match wins outright
     if (agentId === t) byId = entry;

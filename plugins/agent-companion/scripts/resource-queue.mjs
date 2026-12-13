@@ -54,7 +54,7 @@ import { testWorkers, testWorkersRule, testWorkersInputs, inheritedWorkers, TEST
 // install and does not match), or a test class (the push gate's hook runs lint, vitest and e2e).
 const TEST_RUN_WORDS = /\b(?:vitest|playwright|jest)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|e2e)\b|\b(?:npm|pnpm|bun)\s+run\s+ci(?![\w-])|\byarn\s+(?:run\s+)?ci(?![\w-])/i;
 function runsTests(cls, cmd) {
-  return ['vitest-full', 'vitest-dir', 'e2e', 'e2e-spec', 'push-gate', 'test-suite'].includes(String(cls ?? '')) || TEST_RUN_WORDS.test((cmd ?? []).join(' '));
+  return ['vitest-full', 'vitest-dir', 'e2e', 'e2e-spec', 'push-gate', 'push-light', 'test-suite'].includes(String(cls ?? '')) || TEST_RUN_WORDS.test((cmd ?? []).join(' '));
 }
 
 export { resourceStatus, formatResourceStatus, acquireResources, reserveResource, unreserveResource, holdMine, resumeMine, releaseLease };

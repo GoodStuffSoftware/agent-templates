@@ -1898,6 +1898,14 @@ test('controlCharProblem: backspace, form feed and other control characters are 
   assert.match(controlCharProblem('a\u0001').reason, /control character \(U\+0001\)/);
 });
 
+test('controlCharProblem: a deliberate ESC (terminal colour codes) is not flagged; its neighbours still are', () => {
+  assert.equal(controlCharProblem('\u001b\\[31m'), null);
+  assert.match(controlCharProblem('\u001a').reason, /U\+001A/);
+  assert.match(controlCharProblem('\u001c').reason, /U\+001C/);
+  assert.match(controlCharProblem('\u007f').reason, /U\+007F/);
+  assert.match(controlCharProblem('\u0000').reason, /U\+0000/);
+});
+
 test('session-start notice: one line for the main session when a rule is refused, nothing when all is valid, never for a worker', () => {
   const { dir, cleanup } = makeFixture();
   try {
