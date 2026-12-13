@@ -11,7 +11,7 @@
 
 import { createHash } from 'node:crypto';
 import { isAbsolute, join, relative, resolve } from 'node:path';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 export const APPROVED_CLASS = 'push-light';
 const HEX = /^[0-9a-f]{64}$/;
@@ -57,7 +57,8 @@ const CD_WORDS = { bash: ['cd'], powershell: ['cd', 'chdir', 'sl', 'set-location
 
 /** Words and operators of a command that holds nothing the gate cannot read literally; null for anything else. */
 function lightTokens(text, ps) {
-  if (/[`$(){}<\n\r\0]/.test(text)) return null;
+  if (ps) text = text.replace(/(>>?\s*)\$null(?![\w$])/gi, '$1NUL'); // `> $null` is the one variable a redirect may name
+  if (/[`$(){}<\n\r\0\u2018-\u201f]/.test(text)) return null; // \u2018-\u201f: typographic quotes, which PowerShell reads as quotes
   const out = [];
   let w = '';
   let has = false;
@@ -106,13 +107,21 @@ function lightTokens(text, ps) {
 
 const literalDir = (w) => typeof w === 'string' && w !== '' && !w.startsWith('-') && !/[*?[~%!]/.test(w);
 
+// `git push` options that change nothing about which hooks run. Anything else (also an abbreviation of a long option) keeps the slot.
+// (The option that skips the hook never reaches this check: the gate sees no heavy command then.)
+const PUSH_OPTIONS = new Set(['-u', '--set-upstream', '-f', '--force', '--force-with-lease', '--force-if-includes', '--tags', '--follow-tags', '--all', '--delete', '-d', '-q', '--quiet', '-v', '--verbose',
+  '--progress', '--no-progress', '--porcelain', '-n', '--dry-run', '--atomic', '--no-recurse-submodules']);
+const pushOptionOk = (w) => !w.startsWith('-') || PUSH_OPTIONS.has(w) || /^--force-with-lease=/.test(w) || /^-[ufqvnd]+$/.test(w);
+const NO_OUTPUT = new Set(['/dev/null', 'nul']); // the only files a redirect may name
+
 /**
  * The folder a command pushes from, when the command has a form the gate fully understands, else null. The forms:
- * `git push ...` or `git -C <folder> push ...`, optionally after `cd <folder> &&` (or `;`), optionally followed by redirects and
- * a pipe into plain output filters (tail, head, grep, cat, Select-Object). Nothing set in front, no other git option, nothing
- * else in the chain, no substitution, no variable in a folder. Relative folders count from `cwd`.
+ * `git push [known options] ...` or `git -C <folder> push ...`, optionally after `cd <folder> &&` (PowerShell: also `;` when the
+ * folder exists), optionally followed by redirects to /dev/null, NUL or another stream and a pipe into plain output filters (tail,
+ * head, grep, cat, Select-Object). Nothing set in front, no other git option, nothing else in the chain, no substitution, no
+ * variable in a folder. Relative folders count from `cwd`; with CDPATH set, a bash `cd` folder must start with ./ or ../.
  */
-export function lightPushDir(command, cwd, shell = 'bash') {
+export function lightPushDir(command, cwd, shell = 'bash', env = process.env) {
   try {
     const ps = shell === 'powershell';
     const items = lightTokens(String(command).trim(), ps);
@@ -126,10 +135,13 @@ export function lightPushDir(command, cwd, shell = 'bash') {
       if (!ps && word() === '--') i += 1;
       const to = word();
       if (!literalDir(to)) return null;
+      if (!ps && env?.CDPATH && !isAbsolute(to) && !/^\.{1,2}(\/|$)/.test(to)) return null; // bash would look in CDPATH first
       i += 1;
-      if (items[i]?.t !== 'op' || (items[i].v !== '&&' && items[i].v !== ';')) return null;
+      const target = resolve(dir, to);
+      const sep = items[i];
+      if (sep?.t !== 'op' || !(sep.v === '&&' || (ps && sep.v === ';' && existsSync(target)))) return null; // a failed cd before `;` pushes from here
       i += 1;
-      dir = resolve(dir, to);
+      dir = target;
     }
     const g = word();
     if (g === undefined || !['git', 'git.exe'].includes(ps ? g.toLowerCase() : g)) return null;
@@ -143,16 +155,25 @@ export function lightPushDir(command, cwd, shell = 'bash') {
     }
     if (word() !== 'push') return null;
     i += 1;
-    // --recurse-submodules (any value) pushes submodules too, and each runs its own hook: not a form the approval covers
-    const args = () => { while (i < items.length && items[i].t !== 'op') { if (items[i].t === 'w' && /^--(recurse-submodules|exec|receive-pack)\b/i.test(items[i].v)) return false; if (items[i].t === 'redir') { const dup = items[i].v === 'dup'; i += 1; if (!dup) { if (items[i]?.t !== 'w') return false; i += 1; } } else i += 1; } return true; };
-    if (!args()) return null;
+    const args = (strict) => {
+      while (i < items.length && items[i].t !== 'op') {
+        const it = items[i];
+        i += 1;
+        if (it.t === 'w') { if (strict && !pushOptionOk(it.v)) return false; continue; }
+        if (it.v === 'dup') continue;
+        if (items[i]?.t !== 'w' || !NO_OUTPUT.has(items[i].v.toLowerCase())) return false;
+        i += 1;
+      }
+      return true;
+    };
+    if (!args(true)) return null;
     while (i < items.length) {
       if (items[i].v !== '|') return null;
       i += 1;
       const f = word();
       if (f === undefined || !PIPE_FILTERS.has(f.toLowerCase())) return null;
       i += 1;
-      if (!args()) return null;
+      if (!args(false)) return null;
     }
     return dir;
   } catch { return null; }
