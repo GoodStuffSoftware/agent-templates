@@ -9,7 +9,7 @@
 //   node settings.mjs list [--all]    options in the home file or differing from their default (--all: every option), the config files, problems
 //   node settings.mjs get <key>       effective value, where it comes from, the declared default, the other sources that set it
 //   node settings.mjs set <key> <value>   write the home file (refuses unknown keys, wrong types, sensitive options)
-//   node settings.mjs unset <key>     remove the entry from the home file
+//   node settings.mjs unset <key>     remove the entry from the home file (also an entry of an option removed since)
 //   node settings.mjs where           the home folder, the home file, where Claude Code keeps plugin options
 //   node settings.mjs migrate [--dry-run]   copy plugin options into the home file; move old top-level config files into config/
 //
@@ -21,7 +21,7 @@ import { join, basename } from 'node:path';
 import {
   explainOption, declaredOptions, settingsHomePath, settingsHomeValue, settingsHomeProblems,
   resetSettingsHomeCache, configFileStatus, stateRootPath, claudeDir, pluginName, pluginOptionEntries,
-  optionValueFits, writeTextAtomic, LEGACY_TOPLEVEL_CONFIG_FILES,
+  optionValueFits, writeTextAtomic, LEGACY_TOPLEVEL_CONFIG_FILES, isRetiredOption,
 } from '../hooks/lib/context.mjs';
 
 const USAGE = 'Usage: settings.mjs list [--all] | get <key> | set <key> <value> | unset <key> | where | migrate [--dry-run]';
@@ -91,7 +91,12 @@ function nearest(key, names) {
     .map((s) => s.n);
 }
 
+function removedKey(key) {
+  fail(`"${key}" is an option that was removed in 0.36.18 (its feature is gone); it has no effect. "settings.mjs unset ${key}" removes an old entry from the home file.`);
+}
+
 function unknownKey(key) {
+  if (isRetiredOption(key)) removedKey(key);
   const near = nearest(key, declaredOptions().map((o) => o.key));
   const hint = near.length ? ` Nearest names: ${near.join(', ')}.` : ' Run `settings.mjs list --all` for every option.';
   fail(`"${key}" is not an option this plugin declares.${hint}`);
@@ -200,7 +205,7 @@ function cmdGet(args) {
   if (args.length !== 1) usage();
   const key = args[0];
   const e = explainOption(key);
-  if (!e.declared) unknownKey(key);
+  if (!e.declared) unknownKey(key); // a removed option says so
   console.log(`${e.key} = ${e.sensitive ? e.value : show(e.value)}`);
   console.log(`  from:    ${sourceText(e)}${e.empty ? ' (empty, read as unset)' : ''}`);
   console.log(`  default: ${show(e.default)}`);
@@ -258,6 +263,7 @@ function cmdUnset(args) {
   const h = readHomeForWrite();
   if (h.error) fail(h.error);
   if (!Object.prototype.hasOwnProperty.call(h.obj, key)) {
+    if (isRetiredOption(key)) { console.log(`${key} is a removed option and is not set in the home file (${h.path}); nothing changed.`); return; }
     const e = explainOption(key);
     if (!e.declared) unknownKey(key);
     console.log(`${key} is not set in the home file (${h.path}); nothing changed.`);
@@ -266,6 +272,7 @@ function cmdUnset(args) {
   }
   delete h.obj[key];
   writeHome(h.path, h.obj, h.style);
+  if (isRetiredOption(key)) { console.log(`Removed ${key} from ${h.path} (a removed option: it had no effect)`); return; }
   const e = explainOption(key);
   console.log(`Removed ${key} from ${h.path}`);
   console.log(`  it now falls back to ${e.sensitive ? e.value : show(e.value)} (from ${sourceText(e)})`);
@@ -291,7 +298,7 @@ function cmdMigrate(args) {
 
   // 1. plugin options -> the home file
   const h = readHomeForWrite();
-  const copied = []; const kept = []; const sensitive = []; const undeclared = []; const badType = [];
+  const copied = []; const kept = []; const sensitive = []; const undeclared = []; const retired = []; const badType = [];
   const winner = new Map(); // key -> value of the entry opt() would use (the first one)
   const holdersOf = []; // { file, configKey, key }
   for (const e of pluginOptionEntries()) {
@@ -309,7 +316,7 @@ function cmdMigrate(args) {
   } else {
     for (const [key, value] of winner) {
       const spec = specs.get(key);
-      if (!spec) { undeclared.push(key); continue; }
+      if (!spec) { (isRetiredOption(key) ? retired : undeclared).push(key); continue; }
       if (spec.sensitive) { sensitive.push(key); continue; }
       if (Object.prototype.hasOwnProperty.call(h.obj, key)) { kept.push(key); continue; }
       if (!optionValueFits(spec.type, value)) { badType.push(key); continue; }
@@ -321,6 +328,7 @@ function cmdMigrate(args) {
     line(dry ? 'would copy' : 'copied', copied);
     line('already in the home file, kept as they are', kept);
     line('skipped, sensitive', sensitive);
+    line('skipped, option removed in 0.36.18 (no effect)', retired);
     line('skipped, not an option this plugin declares', undeclared);
     line('skipped, value does not match the declared type', badType);
     if (!winner.size) console.log('  no plugin options are set in Claude Code settings; nothing to copy');
