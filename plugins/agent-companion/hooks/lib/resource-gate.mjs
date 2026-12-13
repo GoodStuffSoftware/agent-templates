@@ -1463,16 +1463,32 @@ function assignmentKind(text, env) {
   return RISKY_NAME.test(m[1]) || Object.keys(env ?? {}).some((k) => k.toLowerCase() === name) ? 'risky' : 'plain';
 }
 
+// `cat > FILE <<'EOF'` or `cat >> FILE <<'EOF'` (either order, quoted delimiter): writes a script or note, nothing runs it.
+const CAT_FILE = String.raw`(?:"[^"\`]*"|'[^']*'|[^\s<>|&;()'"\`]+)`;
+const CAT_DELIM = String.raw`(?:'[^']*'|"[^"]*"|\\\w+)`;
+const CAT_WRITE = new RegExp(`^cat\\s+(?:>>?\\s*(${CAT_FILE})\\s+<<-?\\s*${CAT_DELIM}|<<-?\\s*${CAT_DELIM}\\s+>>?\\s*(${CAT_FILE}))$`);
+/** True for a step that is exactly such a write; FILE may hold a variable (`$X`, `${X}`) but no substitution, backtick, glob or brace. */
+function catWriteStep(text) {
+  const m = CAT_WRITE.exec(text.trim());
+  const file = m && (m[1] ?? m[2]);
+  if (!file) return false;
+  if (file[0] === "'") return true;
+  const bare = file.replace(/\$(?:\$|[A-Za-z_]\w*|\{[A-Za-z_]\w*\})/g, '');
+  return !/[$`\\{}]/.test(bare) && (file[0] === '"' || !/[*?[]/.test(bare));
+}
+
 /**
  * True when every heredoc of a scanned line is one the gate reads with certainty: the body belongs to a plain `git` step that ends its
- * line (git reads the text, nothing runs it), and an unquoted delimiter has no `$(`, backtick or `$((` in the body (which would run).
- * A heredoc fed to anything else (a shell, an interpreter, cat) is not read.
+ * line (git reads the text, nothing runs it), or to a `cat` that writes a file (catWriteStep, quoted delimiter), and an unquoted
+ * delimiter has no `$(`, backtick or `$((` in the body (which would run). A heredoc fed to anything else (a shell, an interpreter,
+ * tee, a pipe) is not read.
  */
 function heredocsReadable(command, scanned) {
   for (const h of scanned.heredocs ?? []) {
     if (!h.word || h.from < 0 || h.to < 0) return false;
     const seg = scanned.segments.find((x) => x.start <= h.at && h.at < x.end);
     if (!seg || command[seg.end] !== '\n' || h.from !== seg.end + 1) return false;
+    if (h.quoted && catWriteStep(seg.text)) continue;
     const w = stripPrefix(wordsOf(seg.text)).words;
     if (!w.length || baseName(w[0]) !== 'git' || /\$\(|`|^\s*\(/.test(seg.text)) return false;
     if (!h.quoted && /\$\(|`/.test(command.slice(h.from, h.to))) return false;
@@ -1504,7 +1520,7 @@ function joinedPushes(command, hs, rules, ctx, shell) {
     const segs = scanned.segments;
     if (segs.length < 2) return null;
     if (command.slice(0, segs[0].start).trim() !== '') return null;
-    if (!/^(?:\s|;|#[^\n]*)*$/.test(command.slice(segs[segs.length - 1].end))) return null;
+    if (!/^(?:\s|;|#[^\n]*)*$/.test(gapBetween(command, segs[segs.length - 1].end, command.length, scanned.heredocs))) return null; // a last here-document's body is not text to read
     const env = { ...process.env, ...ctx.env };
     const kinds = segs.map((x) => assignmentKind(x.text, env));
     if (kinds.includes('risky')) return null;

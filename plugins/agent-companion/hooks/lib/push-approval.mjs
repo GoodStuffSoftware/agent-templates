@@ -12,7 +12,7 @@
 // Runs on every push: a few file reads, no scanning, no process. Any error means push-gate.
 
 import { createHash } from 'node:crypto';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 
 export const APPROVED_CLASS = 'push-light';
@@ -124,7 +124,67 @@ function folderWord(w, win = process.platform === 'win32') {
 const PUSH_OPTIONS = new Set(['-u', '--set-upstream', '-f', '--force', '--force-with-lease', '--force-if-includes', '--tags', '--follow-tags', '--all', '--delete', '-d', '-q', '--quiet', '-v', '--verbose',
   '--progress', '--no-progress', '--porcelain', '-n', '--dry-run', '--atomic', '--no-recurse-submodules']);
 const pushOptionOk = (w) => !w.startsWith('-') || PUSH_OPTIONS.has(w) || /^--force-with-lease=/.test(w) || /^-[ufqvnd]+$/.test(w);
-const NO_OUTPUT = new Set(['/dev/null', 'nul']); // the only files a redirect may name
+const NO_OUTPUT = new Set(['/dev/null', 'nul']); // the files any redirect may name (bash: also one log file, see logFileOk)
+
+/**
+ * The folders that make up the repository around `dir` (the work tree top, its git dir, the common git dir and the main checkout), read
+ * from the files alone (no git call), or null when no `.git` is found above `dir`.
+ */
+function repoFolders(dir) {
+  for (let d = resolve(dir); ; d = dirname(d)) {
+    const dot = join(d, '.git');
+    if (existsSync(dot)) {
+      const out = [d];
+      let own = dot;
+      if (statSync(dot).isFile()) {
+        const m = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dot, 'utf8'));
+        if (!m) return null;
+        own = resolve(d, m[1]);
+      }
+      out.push(own);
+      let common = own;
+      try { common = resolve(own, readFileSync(join(own, 'commondir'), 'utf8').trim()); } catch { /* no commondir file: the git dir is the common dir */ }
+      out.push(common);
+      if (/^\.git$/i.test(basename(common))) out.push(dirname(common)); // the main checkout, which holds the shared hook files
+      return out;
+    }
+    if (dirname(d) === d) return null;
+  }
+}
+
+/** The real path of `p` as far as it exists, with the rest appended (a log file that is not there yet). */
+function realOrLexical(p) {
+  const rest = [];
+  for (let d = resolve(p); ; d = dirname(d)) {
+    try { return join(realpathSync.native(d), ...rest); } catch { /* not there yet */ }
+    if (dirname(d) === d) return resolve(p);
+    rest.unshift(basename(d));
+  }
+}
+
+const GIT_FILE_NAMES = new Set(['config', 'ignore', 'attributes', 'exclude', 'gitconfig', 'gitignore', 'gitattributes']);
+/**
+ * True when a bash redirect target `word` is one literal path this process can place that lies outside the repository
+ * around `dir` (the pushed repository; `shellDir` is where the shell runs) and is no git config, ignore or attributes file. Any doubt is false. `folders` caches the repository folders.
+ */
+function logFileOk(word, shellDir, dir, folders) {
+  try {
+    if (!literalDir(word) || /[\\$`(){}<>|&;]/.test(word)) return false;
+    const w = folderWord(word);
+    if (w === null) return false;
+    const target = resolve(shellDir, w); // a redirect starts from the shell's folder, not from the folder of `git -C`
+    const names = slash(target).split('/').filter(Boolean);
+    const last = names[names.length - 1].toLowerCase();
+    if (/^\.git/.test(last) || GIT_FILE_NAMES.has(last) || names.some((n) => n.toLowerCase() === '.git')) return false;
+    if (names.some((n, k) => n.toLowerCase() === '.config' && names[k + 1]?.toLowerCase() === 'git')) return false;
+    folders.list ??= repoFolders(dir);
+    if (!folders.list) return false;
+    const win = process.platform === 'win32';
+    const key = (p) => repoKey(realOrLexical(p), win);
+    const t = key(target);
+    return !folders.list.some((f) => { const k = key(f); return t === k || t.startsWith(`${k}/`); });
+  } catch { return false; }
+}
 
 /**
  * The folder a command pushes from, when the command has a form the gate fully understands, else null. The forms:
@@ -157,6 +217,7 @@ export function lightPushDir(command, cwd, shell = 'bash', env = process.env) {
       i += 1;
       dir = target;
     }
+    const shellDir = dir;
     const g = word();
     if (g === undefined || !['git', 'git.exe'].includes(ps ? g.toLowerCase() : g)) return null;
     i += 1;
@@ -170,13 +231,15 @@ export function lightPushDir(command, cwd, shell = 'bash', env = process.env) {
     }
     if (word() !== 'push') return null;
     i += 1;
+    const folders = {};
     const args = (strict) => {
       while (i < items.length && items[i].t !== 'op') {
         const it = items[i];
         i += 1;
         if (it.t === 'w') { if (strict && !pushOptionOk(it.v)) return false; continue; }
         if (it.v === 'dup') continue;
-        if (items[i]?.t !== 'w' || !NO_OUTPUT.has(items[i].v.toLowerCase())) return false;
+        if (items[i]?.t !== 'w') return false;
+        if (!NO_OUTPUT.has(items[i].v.toLowerCase()) && (ps || !logFileOk(items[i].v, shellDir, dir, folders))) return false;
         i += 1;
       }
       return true;

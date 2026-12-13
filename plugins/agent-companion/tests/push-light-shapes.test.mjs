@@ -91,6 +91,7 @@ const light = (d, n = 1) => {
   assert.equal(d.action, 'rewrite', d.text);
   assert.equal((d.command.match(/--check-push/g) ?? []).length, n, d.command);
 };
+const lightIf = (d, why) => { try { light(d); } catch (e) { process.stderr.write(`LIGHT-FAIL: ${why}\n`); throw e; } };
 const heavy = (d, why = '') => {
   assert.ok(!(d.command ?? '').includes('--check-push'), `${why}: ${d.command}`);
   assert.ok(!d.classes.includes('push-light'), `${why}: ${d.text}`);
@@ -167,7 +168,7 @@ test('shape 3 stays heavy: a heredoc fed to a shell or interpreter, an unquoted 
     heavy(await gate(s, `cd ${W(s)} && bash <<'EOF'${NL}echo hi${NL}EOF${NL}git push`), 'bash');
     heavy(await gate(s, `cd ${W(s)} && sh <<EOF${NL}echo hi${NL}EOF${NL}git push`), 'sh');
     heavy(await gate(s, `cd ${W(s)} && node - <<'EOF'${NL}console.log(1)${NL}EOF${NL}git push`), 'node');
-    heavy(await gate(s, `cd ${W(s)} && cat > f <<'EOF'${NL}x${NL}EOF${NL}git push`), 'cat to a file');
+    heavy(await gate(s, `cd ${W(s)} && cat <<'EOF' | bash${NL}x${NL}EOF${NL}git push`), 'cat into a shell');
     heavy(await gate(s, `cd ${W(s)} && git commit -F - <<EOF${NL}m $(echo hi)${NL}EOF${NL}git push`), 'unquoted, $(');
     heavy(await gate(s, `cd ${W(s)} && git commit -F - <<EOF${NL}m \`echo hi\`${NL}EOF${NL}git push`), 'unquoted, backtick');
     heavy(await gate(s, `cd ${W(s)} && git commit -F - <<EOF${NL}m $((1+1))${NL}EOF${NL}git push`), 'unquoted, $((');
@@ -233,5 +234,125 @@ test('no approval entry for the repository: the same shapes behave as before', a
       assert.ok(!(d.command ?? '').includes('--check-push'), line);
       assert.ok(!d.classes.includes('push-light'), line);
     }
+  } finally { cleanup(s); }
+});
+
+// ---- two more forms: push output to a log file outside the repository, a script or note written in the same command ----
+
+const LOGS = (s) => slash(join(s.root, 'logs'));
+const logPath = (s, n = 'push.log') => `${LOGS(s)}/${n}`;
+
+test('form A: push output to a log file outside the repository is light (all redirect spellings, drive and Git Bash forms)', async () => {
+  const s = await setup();
+  try {
+    mkdirSync(join(s.root, 'logs'));
+    const L = logPath(s);
+    for (const r of [`> ${L} 2>&1`, `>> ${L} 2>&1`, `&> ${L}`, `2>&1 > ${L}`, `> ${L}`, `> ${L} 2> ${LOGS(s)}/err.log`]) lightIf(await gate(s, `cd ${W(s)} && git push origin main ${r}`), r);
+    light(await gate(s, `cd ${W(s)} && git push origin main > ${L} 2>&1 | tail -3`));
+    light(await gate(s, `cd ${W(s)}; git push origin main > ${L} 2>&1; echo done`));
+    light(await gate(s, `git -C ${W(s)} push origin main > ${L} 2>&1`, { cwd: s.root }));
+    if (process.platform === 'win32') light(await gate(s, `cd ${W(s)} && git push origin main > ${msys(L)} 2>&1`));
+    // lightPushDir (also the queue's own check) agrees
+    assert.equal(lightPushDir(`git -C ${W(s)} push > ${L} 2>&1`, s.root, 'bash', {}), join(s.repo));
+    // real run: the log gets the push output, the push is queued light
+    writeFileSync(join(s.repo, 'a'), 'a\n');
+    const { r } = await runLine(s, `cd ${W(s)} && git add a && git commit -qm x && git push origin main > ${L} 2>&1 && echo pushed`);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /pushed/);
+    assert.match(readFileSync(join(s.root, 'logs', 'push.log'), 'utf8'), /lint and unit checks/);
+    assert.deepEqual(grants(s), ['grant push-light']);
+  } finally { cleanup(s); }
+});
+
+test('form A stays heavy: a log inside the repository or its git dirs, a git config or ignore file, a variable, a substitution, a glob, a path that cannot be placed', async () => {
+  const s = await setup();
+  try {
+    mkdirSync(join(s.root, 'logs'));
+    const other = join(s.root, 'other');
+    git(s.repo, 'worktree', 'add', '-q', '-b', 'side', other);
+    const L = LOGS(s);
+    const cases = [
+      '> push.log', `> ${W(s)}/push.log`, `> ${W(s)}/tools/push.log`, `> ${W(s)}/.git/hooks/pre-push`, `> ${W(s)}/.git/push.log`, `> ${W(s)}/.githooks/pre-push`,
+      `> ${L}/.gitconfig`, `> ${L}/.gitignore`, `> ${L}/config`, `> ${L}/ignore`, `> ${L}/.gitattributes`, `> ${L}/exclude`,
+      '> $LOGS/push.log', `> ${L}/$(date).log`, `> ${L}/\`date\`.log`, `> ${L}/*.log`, `> ${L}/p?.log`, '> ~/push.log', `> ${L}/$N.log`,
+      `> ${L}/x.log > ${W(s)}/y.log`, `> ${L}/x.log 2> push.err`,
+    ];
+    if (process.platform === 'win32') cases.push('> /tmp/push.log', '> /usr/push.log');
+    for (const r of cases) heavy(await gate(s, `cd ${W(s)} && git push origin main ${r} 2>&1`), r);
+    // from a linked worktree: the main checkout and the git dirs count as the repository too
+    heavy(await gate(s, `cd ${slash(other)} && git push origin side > ${W(s)}/push.log 2>&1`), 'main checkout');
+    heavy(await gate(s, `cd ${slash(other)} && git push origin side > ${slash(other)}/push.log 2>&1`), 'the worktree');
+    heavy(await gate(s, `cd ${slash(other)} && git push origin side > ${W(s)}/.git/worktrees/other/x.log 2>&1`), 'its git dir');
+    light(await gate(s, `cd ${slash(other)} && git push origin side > ${L}/w.log 2>&1`));
+    assert.equal(lightPushDir(`git -C ${W(s)} push > push.log`, s.repo, 'bash', {}), null);
+    assert.equal(lightPushDir(`git -C ${W(s)} push > push.log`, s.root, 'bash', {}), join(s.repo)); // the shell is in the logs' parent, not in the repository
+    assert.equal(lightPushDir(`git -C ${W(s)} push > ${W(s)}/x.log`, s.root, 'bash', {}), null);
+    // no repository around the folder: nothing is known, so heavy
+    assert.equal(lightPushDir(`git -C ${slash(s.root)} push > ${L}/x.log`, s.root, 'bash', {}), null);
+  } finally { cleanup(s); }
+});
+
+test('form B: a script or note written with cat and a quoted here-document, before or after the push, stays out of the queue', async () => {
+  const s = await setup();
+  try {
+    const lines = [
+      `cd ${W(s)} && cat > note.txt <<'EOF'${NL}text with $(not run) and \`ticks\`${NL}EOF${NL}git push origin main`,
+      `cd ${W(s)} && cat >> note.txt <<'EOF'${NL}more${NL}EOF${NL}git push origin main`,
+      `cd ${W(s)} && cat <<'EOF' > note.txt${NL}text${NL}EOF${NL}git push origin main`,
+      `cd ${W(s)} && cat <<"EOF" >> note.txt${NL}text${NL}EOF${NL}git push origin main`,
+      `cd ${W(s)} && git push origin main${NL}cat > note.txt <<'EOF'${NL}text${NL}EOF`,
+      `cd ${W(s)} && git push origin main${NL}cat > "$HOME/run-$$.sh" <<'EOF'${NL}echo hi${NL}EOF`,
+      `cd ${W(s)} && cat > $TMPDIR/run.sh <<'EOF'${NL}echo hi${NL}EOF${NL}git push origin main`,
+      `cd ${W(s)} && cat > \${NOTE}.txt <<'EOF'${NL}x${NL}EOF${NL}git push origin main`,
+    ];
+    for (const l of lines) lightIf(await gate(s, l), l);
+    const both = `cd ${W(s)} && cat > note.txt <<'EOF'${NL}hello note${NL}EOF${NL}git push -q origin main${NL}git log -1 --format=%s${NL}cat note.txt`;
+    const { r } = await runLine(s, both);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /hello note/);
+    assert.deepEqual(grants(s), ['grant push-light']);
+    // the variable in FILE is read by the caller's shell: the step is not wrapped
+    const v = await gate(s, `cd ${W(s)} && cat > "$HOME/run.sh" <<'EOF'${NL}echo hi${NL}EOF${NL}git push origin main`);
+    assert.ok(v.command.includes(`cat > "$HOME/run.sh" <<'EOF'${NL}echo hi${NL}EOF${NL}node `), v.command);
+  } finally { cleanup(s); }
+});
+
+test('form B stays heavy: here-documents fed to a shell, an interpreter or tee, an unquoted delimiter with a substitution, a step that does not end its line', async () => {
+  const s = await setup();
+  try {
+    const lines = [
+      `cd ${W(s)} && cat <<'EOF' | bash${NL}echo hi${NL}EOF${NL}git push`,
+      `cd ${W(s)} && cat > >(bash) <<'EOF'${NL}echo hi${NL}EOF${NL}git push`,
+      `cd ${W(s)} && cat > note.txt <<EOF${NL}x $(echo hi)${NL}EOF${NL}git push`,
+      `cd ${W(s)} && cat > note.txt <<EOF${NL}x \`echo hi\`${NL}EOF${NL}git push`,
+      `cd ${W(s)} && cat > note.txt <<EOF${NL}x${NL}EOF${NL}git push`,
+      `cd ${W(s)} && tee note.txt <<'EOF'${NL}x${NL}EOF${NL}git push`,
+      `cd ${W(s)} && cat > note.txt <<'EOF' && git push${NL}x${NL}EOF`,
+      `cd ${W(s)} && cat > $(echo n).txt <<'EOF'${NL}x${NL}EOF${NL}git push`,
+      `cd ${W(s)} && cat > \`echo n\`.txt <<'EOF'${NL}x${NL}EOF${NL}git push`,
+      `cd ${W(s)} && cat > n*.txt <<'EOF'${NL}x${NL}EOF${NL}git push`,
+      `cd ${W(s)} && cat note.txt <<'EOF'${NL}x${NL}EOF${NL}git push`,
+      `cd ${W(s)} && cat > note.txt other <<'EOF'${NL}x${NL}EOF${NL}git push`,
+      `cd ${W(s)} && X=1 cat > note.txt <<'EOF'${NL}x${NL}EOF${NL}git push`,
+      `cd ${W(s)} && cat > note.txt <<'EOF' | bash${NL}x${NL}EOF${NL}git push`,
+      `cd ${W(s)} && cat > note.txt <<'EOF' > other.txt${NL}x${NL}EOF${NL}git push`,
+    ];
+    for (const l of lines) heavy(await gate(s, l), l);
+  } finally { cleanup(s); }
+});
+
+test('forms A and B: no approval entry, or hook files that differ from the approval, stay as before', async () => {
+  const s = await setup();
+  try {
+    mkdirSync(join(s.root, 'logs'));
+    const A = `cd ${W(s)} && git push origin main > ${logPath(s)} 2>&1`;
+    const B = `cd ${W(s)} && cat > note.txt <<'EOF'${NL}x${NL}EOF${NL}git push`;
+    const rules = rulesOf(s); delete rules.pushGate;
+    for (const line of [A, B]) {
+      const d = await gateDecision(line, { cwd: s.repo, mode: 'rewrite', env: s.env, rulesInline: rules, shell: 'bash' });
+      assert.ok(!(d.command ?? '').includes('--check-push'), line);
+    }
+    writeFileSync(join(s.repo, 'scripts', 'check.mjs'), `${CHECK}// changed\n`);
+    for (const line of [A, B]) heavy(await gate(s, line), line);
   } finally { cleanup(s); }
 });
