@@ -316,7 +316,7 @@ test('win32 fallback: helper cannot run, 3 processes go one by one without block
   assert.deepEqual(out.failed.map((f) => f.pid), [101]);
 });
 
-test('win32 fallback: 10 still go, 11 are answered as not possible now and nothing is ended', async () => {
+test('win32 fallback: 10 still go the slow way, the 11th is said not to be tried, and the helper is not blamed for nothing', async () => {
   let n = 0;
   const killAsync = async () => { n += 1; return { ok: true }; };
   const ender = createEnder({ outsideView: async () => winView(11), platform: 'win32', endBatch: async () => null, killAsync });
@@ -324,8 +324,48 @@ test('win32 fallback: 10 still go, 11 are answered as not possible now and nothi
   assert.equal(ten.ended, 10); assert.equal(n, 10);
   n = 0;
   const eleven = await ender.execute(await ender.prepare({ items: winItems(11) }));
-  assert.equal(eleven.ok, false); assert.equal(eleven.code, 'not-possible'); assert.equal(n, 0);
-  assert.match(eleven.message, /not possible/);
+  assert.equal(eleven.ok, true); assert.equal(n, 10); assert.equal(eleven.ended, 10);
+  assert.equal(eleven.notTried.length, 1);
+  assert.match(eleven.message, /1 was not tried/);
+  assert.doesNotMatch(eleven.message, /Nothing was ended/);
+});
+
+test('win32: after a helper crash the list is read again and each process is said to be gone, still running or not known', async () => {
+  let reads = 0; const seen = [];
+  const outsideView = async () => {
+    reads += 1;
+    if (reads === 1) return winView(4); // the page's check before ending
+    return view([proc(102, 1002), proc(103, 9999)]); // 100 and 101 are gone, 103 has another start now, 102 still runs
+  };
+  const killAsync = async (t) => { seen.push(t.pid); return { ok: true }; };
+  const ender = createEnder({ outsideView, platform: 'win32', endBatch: async () => { throw new Error('the helper crashed'); }, killAsync });
+  const out = await ender.execute(await ender.prepare({ items: winItems(4) }));
+  assert.equal(reads, 2);
+  assert.deepEqual(seen, [102], 'only the one still running goes the slow way');
+  assert.equal(out.ok, true); assert.equal(out.ended, 1); assert.equal(out.gone, 2);
+  assert.deepEqual(out.leftAlone.map((l) => l.pid), [103]);
+  assert.match(out.message, /read again/);
+  assert.doesNotMatch(out.message, /Nothing was ended/);
+});
+
+test('win32: a helper that timed out and a list that cannot be read again say it is not known which ended', async () => {
+  let reads = 0;
+  const outsideView = async () => { reads += 1; if (reads === 1) return winView(3); throw new Error('no list'); };
+  const ender = createEnder({ outsideView, platform: 'win32', endBatch: async () => null, killAsync: never });
+  const out = await ender.execute(await ender.prepare({ items: winItems(3) }));
+  assert.equal(out.ok, false);
+  assert.equal(out.message, 'It is not known which of them ended. Look at the list again in a few seconds.');
+  assert.doesNotMatch(out.message, /Nothing was ended/);
+});
+
+test('win32 fallback: 20 s in all, the rest is said not to be tried, and each call gets only the time that is left', async () => {
+  let t = 0; const given = [];
+  const killAsync = async (target, o) => { given.push(o.timeoutMs); t += 12_000; return { ok: true }; };
+  const ender = createEnder({ outsideView: async () => winView(5), platform: 'win32', endBatch: async () => null, killAsync, clock: () => t });
+  const out = await ender.execute(await ender.prepare({ items: winItems(5) }));
+  assert.deepEqual(given, [20_000, 8_000]);
+  assert.equal(out.ended, 2); assert.equal(out.notTried.length, 3);
+  assert.match(out.message, /3 were not tried/);
 });
 
 test('psKillAsync maps the PowerShell exit codes like the synchronous route and never blocks', async () => {
