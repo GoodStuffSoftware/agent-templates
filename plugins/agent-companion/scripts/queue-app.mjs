@@ -118,7 +118,7 @@ export function openWindow(url, { spawnFn = spawn, ...plan } = {}) {
 
 /** Start the server with the real reader, view and outside sampler. Returns the server handle. */
 export async function startWired({ env = process.env, startServer = null, startHelper = null } = {}) {
-  const [{ resourceStatus, resolveBudgetConfig, overloadThreshold }, serverMod] = await Promise.all([
+  const [{ resourceStatus, resolveBudgetConfig, overloadThreshold, budgetDir }, serverMod] = await Promise.all([
     import('./ci-budget.mjs'),
     startServer ? Promise.resolve({ startQueueServer: startServer }) : importLib('server.mjs'),
   ]);
@@ -162,9 +162,19 @@ export async function startWired({ env = process.env, startServer = null, startH
     outside = { sample: async () => { throw new Error(`the outside reading is not available (${why})`); }, close() {} };
   }
 
+  // Controls (stage 2): on from a normal terminal, off (view only, with the reason shown) when an agent session started the app,
+  // unless CI_BUDGET_DIR points at a queue of its own. The actions module is loaded here, so a missing one only costs the controls.
+  let actions = null; let controls = { enabled: false, why: 'The controls are not available in this install.' };
+  try {
+    const mod = await importLib('actions.mjs');
+    const dir = budgetDir(env);
+    controls = mod.controlMode(env, budgetDir({ ...env, CI_BUDGET_DIR: '' }), dir);
+    if (controls.enabled) actions = mod.createActions({ dir, readStatus: () => resourceStatus({ sample: false, strays: false, sweep: false, alerts: false }) });
+  } catch (e) { controls = { enabled: false, why: `The controls are not available (${e.message}).` }; }
+
   const ms = (name) => { const n = Number(env[name]); return Number.isFinite(n) && n > 0 ? n : undefined; };
   return serverMod.startQueueServer({
-    readStatus, buildView, outside, pageDir: join(LIB, 'page'), idleMs: ms('QUEUE_APP_IDLE_MS'), startMs: ms('QUEUE_APP_START_MS'),
+    readStatus, buildView, outside, pageDir: join(LIB, 'page'), actions, controls, idleMs: ms('QUEUE_APP_IDLE_MS'), startMs: ms('QUEUE_APP_START_MS'),
   });
 }
 

@@ -20,9 +20,11 @@ import { createServer } from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { decorateView } from './actions.mjs';
 
 export const DEFAULT_IDLE_MS = 10_000;
 export const DEFAULT_START_MS = 60_000;
+export const MAX_BODY_BYTES = 4096; // a control request is a few lines of JSON
 
 // The only files the server will ever read for a page request: request path -> [file name, content type].
 const PAGE_FILES = new Map([
@@ -61,6 +63,18 @@ export function leasePidsOf(status) {
   return [...pids];
 }
 
+/**
+ * The "Resource queue jobs" group belongs to the running jobs shown above, so it leaves this list. The cores it used stay in the
+ * total (cores.accounted) and are named in cores.queue, so the line above the list still adds up.
+ */
+export function withoutQueueGroup(view) {
+  if (!view || !Array.isArray(view.groups)) return view;
+  const mine = view.groups.filter((g) => g && g.kind === 'queue');
+  if (!mine.length) return view;
+  const cores = Math.round(mine.reduce((a, g) => a + (Number.isFinite(g.cores) ? g.cores : 0), 0) * 1000) / 1000;
+  return { ...view, groups: view.groups.filter((g) => !mine.includes(g)), cores: { ...(view.cores ?? {}), queue: cores } };
+}
+
 /** A short plain sentence from whatever was thrown; never longer than 200 characters, never the key. */
 function plainMessage(e, key) {
   let m = String((e && e.message) || e || 'unknown problem').split(/\r?\n/)[0].trim();
@@ -71,7 +85,7 @@ function plainMessage(e, key) {
 /** Start the server. Rejects only when the port cannot be bound. */
 export function startQueueServer({
   readStatus, buildView, outside = null, pageDir, idleMs = DEFAULT_IDLE_MS, startMs = DEFAULT_START_MS,
-  key = randomBytes(24).toString('base64url'), now = Date.now, leasePids = null,
+  key = randomBytes(24).toString('base64url'), now = Date.now, leasePids = null, actions = null, controls = { enabled: false, why: '' },
 } = {}) {
   if (typeof readStatus !== 'function') throw new TypeError('startQueueServer needs readStatus()');
   if (typeof buildView !== 'function') throw new TypeError('startQueueServer needs buildView()');
@@ -120,7 +134,11 @@ export function startQueueServer({
       const status = await readStatus();
       lastStatus = status;
       const view = await buildView(status);
-      return view && typeof view === 'object' ? view : { v: 1, at, ok: false, error: 'The queue view came back empty.' };
+      if (!view || typeof view !== 'object') return { v: 1, at, ok: false, error: 'The queue view came back empty.' };
+      const on = Boolean(actions) && controls.enabled === true;
+      try { decorateView(view, status, { enabled: on }); } catch { /* the page then shows no controls */ }
+      view.controls = { enabled: on, why: on ? '' : (controls.why || 'View only.') };
+      return view;
     } catch (e) {
       return { v: 1, at, ok: false, error: `The queue could not be read: ${plainMessage(e, key)}` };
     }
@@ -135,6 +153,7 @@ export function startQueueServer({
       if (!lastStatus) { try { lastStatus = await readStatus(); } catch { /* no lease list: sample without it */ } }
       const pids = typeof leasePids === 'function' ? leasePids() : leasePidsOf(lastStatus);
       const view = await outside.sample({ leasePids: pids });
+      if (view && typeof view === 'object' && Array.isArray(view.groups)) return withoutQueueGroup(view);
       return view && typeof view === 'object' ? view : { v: 1, at, ok: false, error: 'The outside reading came back empty.', spanMs: 0, cores: null, groups: [] };
     } catch (e) {
       return { v: 1, at, ok: false, error: `The outside reading failed: ${plainMessage(e, key)}`, spanMs: 0, cores: null, groups: [] };
@@ -148,17 +167,22 @@ export function startQueueServer({
     if (origin !== undefined && !originOk(origin)) return send(res, 403, { ok: false, error: 'Wrong origin.' });
     const site = req.headers['sec-fetch-site'];
     if (site !== undefined && site !== 'same-origin' && site !== 'none') return send(res, 403, { ok: false, error: 'Wrong origin.' });
-    if (req.method !== 'GET') return send(res, 405, { ok: false, error: 'Read only: only GET is allowed.' }, { Allow: 'GET' });
-
     // The raw path, compared as text: no decoding, no normalising, so nothing like "..", "%2e" or "\" can mean anything.
     const pathname = String(req.url ?? '').split(/[?#]/)[0];
     if (!pathname.startsWith('/') || pathname.startsWith('//')) return send(res, 404, { ok: false, error: 'Not found.' });
+
+    const isAction = pathname === '/api/action';
+    if (req.method !== 'GET' && !(isAction && req.method === 'POST')) {
+      return send(res, 405, { ok: false, error: 'Only GET is allowed here (the one write route takes POST).' }, { Allow: isAction ? 'POST' : 'GET' });
+    }
+    if (isAction && req.method === 'GET') return send(res, 405, { ok: false, error: 'This route takes POST only.' }, { Allow: 'POST' });
 
     if (pathname.startsWith('/api/')) {
       if (!keyMatches(req.headers['x-queue-key'], key)) return send(res, 403, { ok: false, error: 'Missing or wrong key.' });
       if (pathname === '/api/queue') return send(res, 200, await shared('queue', readQueue));
       if (pathname === '/api/outside') return send(res, 200, await shared('outside', readOutside));
       if (pathname === '/api/here') return holdPresence(req, res);
+      if (isAction) return handleAction(req, res);
       return send(res, 404, { ok: false, error: 'Not found.' });
     }
 
@@ -173,6 +197,33 @@ export function startQueueServer({
     try { body = await readFile(join(pageDir, entry[0])); } catch { return send(res, 404, { ok: false, error: 'The page file is missing from this install.' }); }
     res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': entry[1], 'Content-Length': body.length });
     res.end(body);
+  }
+
+  // The one write route. Everything is checked before anything is read or done: the page's own Origin (a POST from a page
+  // always sends one), the JSON type, the size, then view-only. The body is read with a hard cap.
+  async function handleAction(req, res) {
+    if (!originOk(req.headers.origin)) return send(res, 403, { ok: false, code: 'bad-origin', message: 'Wrong origin.' });
+    const type = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+    if (type !== 'application/json') return send(res, 415, { ok: false, code: 'bad-type', message: 'The request must be JSON.' });
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) { req.resume(); return send(res, 413, { ok: false, code: 'too-large', message: 'The request is too large.' }, { Connection: 'close' }); }
+    if (!actions || controls.enabled !== true) {
+      req.resume();
+      return send(res, 403, { ok: false, code: 'view-only', message: controls.why || 'This window is view only.' });
+    }
+    const chunks = []; let size = 0;
+    for await (const c of req) {
+      size += c.length;
+      if (size > MAX_BODY_BYTES) { req.destroy(); return send(res, 413, { ok: false, code: 'too-large', message: 'The request is too large.' }, { Connection: 'close' }); }
+      chunks.push(c);
+    }
+    let body;
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return send(res, 400, { ok: false, code: 'bad-request', message: 'The request was not understood.' });
+    const result = await actions.run(body);
+    // The fresh view goes back with the answer, so the page can settle at once instead of waiting for its next poll.
+    const view = await shared('queue', readQueue);
+    return send(res, result.ok ? 200 : (result.code === 'bad-request' ? 400 : 409), { ...result, view });
   }
 
   // A window's presence: this response stays open until the window goes away.
