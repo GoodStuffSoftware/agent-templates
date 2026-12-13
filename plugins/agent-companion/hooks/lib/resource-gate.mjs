@@ -35,7 +35,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isCloudSession } from './context.mjs';
-import { scanPushEvidence } from './push-evidence.mjs';
+import { approvedPushClass } from './push-approval.mjs';
 import { holdDenyMessage } from './release-watch-state.mjs';
 import { vitestOwnLimit, commandLineLimit } from './vitest-config.mjs';
 export const HEAVY_DENY_PREFIX = 'Heavy command ('; // the deny text starts with it; designed-denies.mjs lists it
@@ -561,7 +561,32 @@ function installClass(pm, args) {
   return null;
 }
 
-/** `git push` that will run a heavy pre-push hook. Returns { class: 'push-gate', push } (see declaredPushClass), 'push-gate:self-leasing', 'ci-local' (passes) or null. */
+/**
+ * The pre-push hook git would run for a push from `cwd`: { repo (the main checkout folder, or null), base (the tree the hook runs from), hookFile },
+ * or null when there is none. `hooksPath` is a `-c core.hooksPath=` value.
+ */
+export function resolvePrePushHook(ctx, cwd, hooksPath = null) {
+  const root = findUp(ctx, '.git', cwd);
+  const base = root ? dirname(root) : cwd;
+  const gitDir = root ? commonGitDir(ctx, root) : null;
+  // When core.hooksPath is set, git runs only that folder: no fallback to the usual hook folders.
+  let setPath = hooksPath;
+  if (!setPath && gitDir) setPath = configHooksPath(ctx, gitDir);
+  const candidates = setPath
+    ? [isAbsolute(setPath) ? setPath : resolve(base, setPath)]
+    : [join(base, '.husky'), join(base, '.githooks'), join(gitDir ?? join(base, '.git'), 'hooks')];
+  const hookDir = candidates.find((d) => ctx.exists(join(d, 'pre-push')));
+  if (!hookDir) return null;
+  let hookFile = join(hookDir, 'pre-push');
+  // husky v9: core.hooksPath is `.husky/_`, whose pre-push is a stub that runs `.husky/pre-push` only if it exists.
+  if (huskyShim(ctx, hookDir, hookFile)) {
+    hookFile = join(dirname(hookDir), 'pre-push');
+    if (!ctx.exists(hookFile)) return null;
+  }
+  return { repo: gitDir ? dirname(gitDir) : null, base, hookFile };
+}
+
+/** `git push` that will run a heavy pre-push hook. Returns { class: 'push-gate', push } (see approvedPushClass), 'push-gate:self-leasing', 'ci-local' (passes) or null. */
 function pushClass(words, ctx) {
   const args = words.slice(1);
   let cwd = ctx.cwd;
@@ -580,28 +605,14 @@ function pushClass(words, ctx) {
   if (hasAny(rest, ['--dry-run', '-n', '--delete', '-d', '--help', '--no-verify'])) return null;
   const refs = rest.filter((a) => !isFlag(a));
   if (rest.includes('--tags') && refs.length <= 1) return null; // tags only (the remote name is the one positional)
-  const root = findUp(ctx, '.git', cwd);
-  const base = root ? dirname(root) : cwd;
-  const gitDir = root ? commonGitDir(ctx, root) : null;
-  // When core.hooksPath is set, git runs only that folder: no fallback to the usual hook folders.
-  let setPath = hooksPath;
-  if (!setPath && gitDir) setPath = configHooksPath(ctx, gitDir);
-  const candidates = setPath
-    ? [isAbsolute(setPath) ? setPath : resolve(base, setPath)]
-    : [join(base, '.husky'), join(base, '.githooks'), join(gitDir ?? join(base, '.git'), 'hooks')];
-  const hookDir = candidates.find((d) => ctx.exists(join(d, 'pre-push')));
-  if (!hookDir) return null;
-  let hookFile = join(hookDir, 'pre-push');
-  // husky v9: core.hooksPath is `.husky/_`, whose pre-push is a stub that runs `.husky/pre-push` only if it exists.
-  if (huskyShim(ctx, hookDir, hookFile)) {
-    hookFile = join(dirname(hookDir), 'pre-push');
-    if (!ctx.exists(hookFile)) return null;
-  }
+  const found = resolvePrePushHook(ctx, cwd, hooksPath);
+  if (!found) return null;
+  const { base, hookFile } = found;
   // agent-templates: the pre-push hook is ci-local, which holds its own lease.
   if (ctx.exists(join(base, 'scripts', 'ci-local.mjs'))) return 'ci-local';
   if (lightPrePushHook(ctx, hookFile)) return null;
   if (selfLeasingPrePushHook(ctx, hookFile)) return 'push-gate:self-leasing';
-  return { class: 'push-gate', push: { repo: gitDir ? dirname(gitDir) : null, base, hookFile, hookOverridden: hooksPath !== null } };
+  return { class: 'push-gate', push: found };
 }
 
 /** True for husky v9's generated stub: a hook folder named `_`, or a body that only sources `<dir>/h`. */
@@ -664,32 +675,6 @@ export function lightPrePushHook(ctx, file) {
     return false;
   }
   return commands > 0;
-}
-
-const slashKey = (p, win) => { const k = String(p).replace(/\\/g, '/').replace(/\/+$/, ''); return win ? k.toLowerCase() : k; };
-
-/**
- * The class a push takes when its repository has an entry in `pushGate.repos` (main checkout folder -> class id).
- * Returns { class } or, when the veto scan found end-to-end tooling or hit a limit, { class: 'push-gate', veto }.
- * Anything it cannot tell (no entry, a bad entry, a class without a box, `-c core.hooksPath`, an unreadable hook, an error) is
- * { class: 'push-gate' }, as before the setting existed.
- */
-export function declaredPushClass(rules, push, { exists, read, platform = process.platform } = {}) {
-  const keep = { class: 'push-gate' };
-  try {
-    const repos = rules?.pushGate?.repos;
-    if (!push || !push.repo || !repos || typeof repos !== 'object' || push.hookOverridden || !push.hookFile) return keep;
-    const win = platform === 'win32';
-    const want = slashKey(push.repo, win);
-    const key = Object.keys(repos).find((k) => slashKey(k, win) === want);
-    const id = key === undefined ? undefined : repos[key];
-    if (typeof id !== 'string' || !id || id === 'push-gate') return keep;
-    if (boxOf(rules, id) < 1) return keep;
-    const ex = exists ?? existsSync;
-    const rd = read ?? ((f) => readFileSync(f, 'utf8'));
-    const { veto } = scanPushEvidence({ hookFile: push.hookFile, base: push.base, exists: ex, read: rd });
-    return veto ? { class: 'push-gate', veto } : { class: id };
-  } catch { return keep; }
 }
 
 /**
@@ -1236,13 +1221,14 @@ export function rewriteNote(weight, classes) {
   return t.length <= REWRITE_NOTE_MAX ? t : make(classes.join(', ')).slice(0, REWRITE_NOTE_MAX);
 }
 
-/** Rewrite note for a push whose pushGate.repos entry was ignored: names the word and file, within REWRITE_NOTE_MAX. */
-export function vetoRewriteNote(veto) {
-  const make = (v) => `Queued as push-gate: pushGate.repos entry ignored (${v}).`;
-  const t = make(veto);
-  if (t.length <= REWRITE_NOTE_MAX) return t;
-  const m = /^(.+) in (.+)$/.exec(veto);
-  return m ? make(`${m[1]} in ${basename(m[2])}`).slice(0, REWRITE_NOTE_MAX) : t.slice(0, REWRITE_NOTE_MAX);
+/** One line for a push that takes the slot because its approval no longer holds, with the command that approves it again. */
+export function staleApprovalNote(stale, launcher) {
+  const q = (t) => (/^[\w@%+=:,./-]+$/.test(t) ? t : `'${String(t).replace(/'/g, `'\\''`)}'`);
+  const files = [...new Set([...(stale.files ?? []), ...(stale.hookKey ? [stale.hookKey] : [])])];
+  const what = stale.reason === 'changed' ? `an approved file changed (${stale.changed.slice(0, 3).join(', ')}${stale.changed.length > 3 ? `, +${stale.changed.length - 3} more` : ''})`
+    : stale.reason === 'hook' ? `the pre-push hook (${stale.hookKey ?? 'unknown'}) is not among the approved files`
+    : 'the pushGate.repos entry is damaged';
+  return `Queued as push-gate: ${what}. Approve again: node ${q(launcher)} push-light ${q(stale.repo)} ${files.length ? files.map(q).join(' ') : '<file>...'}`;
 }
 
 const boxOf = (rules, id) => {
@@ -1296,12 +1282,12 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
       if (!heavy.length) return { ...none, note: SELF_LEASE_NOTE };
     }
     if (!heavy.length) return none;
-    // A repository named in pushGate.repos takes that class instead of push-gate, unless the hook shows end-to-end tooling.
-    let vetoed = null;
+    // A repository whose pushGate.repos entry still matches the files read for it takes the entry's class instead of push-gate.
+    let stale = null;
     heavy = heavy.map((h) => {
       if (h.class !== 'push-gate' || !h.push) return h;
-      const d = declaredPushClass(rules, h.push, { exists, read });
-      if (d.veto && !vetoed) vetoed = d.veto;
+      const d = approvedPushClass(rules, h.push, { read });
+      if (d.stale && !stale) stale = d.stale;
       return d.class === h.class ? h : { ...h, class: d.class };
     });
     const classes = [...new Set(heavy.map((h) => h.class))];
@@ -1311,6 +1297,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     const heaviest = (cs) => cs.slice().sort((a, b) => boxOf(rules, b) - boxOf(rules, a))[0];
     const wrapped = rewriteCommand(command, heavy, found.flags, launcher, heaviest, shell, (c) => boxOf(rules, c), () => vitestWorkersFallback(rules), { cwd: cwd || process.cwd(), env, exists, read });
     const weight = classes.map((c) => `${c} (box ${boxOf(rules, c)})`).join(', ');
+    const staleText = stale ? staleApprovalNote(stale, launcher) : '';
     const ra = typeof rewriteAllowed === 'function' ? rewriteAllowed(wrapped) : rewriteAllowed;
     // A caller may answer with { ok, why, chars, cap } so the denial can name the real reason.
     const raObj = ra && typeof ra === 'object' ? ra : null;
@@ -1318,13 +1305,13 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     const losesCwd = mode === 'rewrite' && canRewrite && wrapLosesCwd(command, shell);
     const effective = mode === 'rewrite' && (!canRewrite || losesCwd) ? 'deny' : mode;
     if (effective === 'rewrite') {
-      return { action: 'rewrite', classes, command: wrapped, text: vetoed ? vetoRewriteNote(vetoed) : rewriteNote(weight, classes) };
+      return { action: 'rewrite', classes, command: wrapped, text: staleText || rewriteNote(weight, classes) };
     }
     const big = classes.some((c) => ['e2e', 'e2e-spec', 'push-gate', 'vitest-full', 'node-test-full', 'emulator', 'test-suite'].includes(c));
     const how = `Run it through the machine-wide resource queue so agents do not overload the box. Exact command to run instead:\n${wrapped}\n`;
     const bg = big ? 'For a full suite also pass run_in_background: true, since time spent waiting in the queue counts against the 10-minute foreground limit. ' : '';
     if (effective === 'hint') {
-      return { action: 'hint', classes, command: wrapped, text: `Heavy command (${weight}). ${vetoed ? `The pushGate.repos entry was ignored (${vetoed}). ` : ''}${how}${bg}`.trim() };
+      return { action: 'hint', classes, command: wrapped, text: `Heavy command (${weight}). ${staleText ? `${staleText} ` : ''}${how}${bg}`.trim() };
     }
     const why = !(mode === 'rewrite') ? ''
       : losesCwd ? ' (not rewritten: it changes directory after its first step, and inside the queue that change would not last past this call)'
@@ -1335,7 +1322,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     try { listed = (await import('./project-commands.mjs')).listedCommandFor(classes, cwd).trim(); } catch { /* fail open */ }
     return {
       action: 'deny', classes, command: wrapped,
-      text: `${HEAVY_DENY_PREFIX}${weight}) not run${why}. ${vetoed ? `The pushGate.repos entry was ignored (${vetoed}). ` : ''}${how}${bg}${listed ? `${listed} ` : ''}Prefix RESOURCE_QUEUE=0 only when the queue itself is broken.`,
+      text: `${HEAVY_DENY_PREFIX}${weight}) not run${why}. ${staleText ? `${staleText} ` : ''}${how}${bg}${listed ? `${listed} ` : ''}Prefix RESOURCE_QUEUE=0 only when the queue itself is broken.`,
     };
   } catch { return none; }
 }

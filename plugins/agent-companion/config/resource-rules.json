@@ -13,7 +13,7 @@
     "trustSelfLeasingHooks": true,
     "trustSelfLeasingHooksNote": "true: a git push whose pre-push hook file itself calls the resource queue takes no outer push-gate lease, since the hook leases each heavy step with its own class. false takes the push-gate lease for every heavy pre-push hook, as before 0.36.4.",
     "repos": {},
-    "reposNote": "Maps a repository's main checkout folder to a class id for its git push, for example {\"C:/work/app\": \"push-light\"}. Set it only when the pre-push hook never uses an emulator, a browser or a fixed port on any path. No entry, an unknown class, a hook the gate cannot read, or end-to-end tooling found in the hook or the scripts it names: the push stays push-gate."
+    "reposNote": "Written by `resource-queue.mjs push-light <repo folder> <file>...`, not by hand. An entry names the main checkout folder, the files someone read to vouch for the pre-push hook (the hook and the scripts it runs) and a fingerprint of each. The push takes the push-light class only while every file still has that content and the hook git runs is one of them; otherwise it stays push-gate."
   },
   "admission": {
     "shadowBackfill": true,
