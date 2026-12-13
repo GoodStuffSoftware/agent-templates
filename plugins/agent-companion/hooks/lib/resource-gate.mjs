@@ -21,8 +21,9 @@
 //     passes through without looking at what is inside it;
 //   - agent-templates' own ci-local (and a push in a repo whose pre-push is
 //     ci-local) passes through: it holds its own lease.
-// Rule of the rewrite: the whole command line goes into the queue, never one segment of it. The one edit
-// inside it: a `node --test` segment gets a --test-concurrency flag sized to the lease (withTestConcurrency).
+// Rule of the rewrite: the whole command line goes into the queue, unchanged. The exception is a joined push
+// (`git add . && git commit -m x && git push`) of an approved light hook: only its `git push` step is queued, the other steps run
+// in the caller's shell. The one edit inside the queued text: a `node --test` segment gets a --test-concurrency flag sized to the lease (withTestConcurrency).
 // Known gap: `npm test` whose script is `node --test` has no node word to put it after, so it keeps node's default.
 // The PowerShell tool goes through the same classifier (shell 'powershell': backticks and backslashes
 // blanked for the scan, `$env:RESOURCE_QUEUE = 0` opts out) and is rewritten into
@@ -1225,7 +1226,7 @@ export const NODE_TEST_MANY = NODE_TEST_MANY_FILES;
 
 /**
  * Rewrite a command so it runs through the queue. The WHOLE command line is wrapped,
- * unchanged, never one segment of it: a segment moved into a child shell loses every
+ * unchanged (the one exception is a joined light push, where only the push step is wrapped, see joinedPush): a segment moved into a child shell loses every
  * shell variable, function and option set earlier in the same line (2026-10-18:
  * `M=$(git commit-tree ...); git push origin $M:refs/heads/b` had its push wrapped
  * alone, M was empty in the child, and git deleted the remote branch). The one thing
@@ -1436,7 +1437,16 @@ const isClass = (rules, id) => {
 // Words that start something other than a plain step (a loop, a condition, a negation, a timer) and commands that can redefine `git`
 // for the rest of the line. A line holding one is not a flat list of plain steps.
 const NOT_PLAIN_FIRST = new Set(['for', 'while', 'until', 'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'case', 'esac', 'select', 'function', 'time', 'coproc', '!', '[[', 'alias', 'unalias', 'eval', 'source', '.', 'exec', 'trap', 'builtin', 'command']);
-const CD_STEP = /(?:^|[\s;&|(])(?:cd|chdir|pushd|popd)(?=$|[\s;&|)])/;
+const CD_STEP = /(?:^|[\s;&|(`])(?:cd|chdir|pushd|popd)(?=$|[\s;&|)])/;
+// Whether a step may change the folder. Only a plain `git` step with no substitution, backtick or subshell is judged by its parsed
+// command words (so `cd` in a commit message is just text); a folder command is a move, and anything else (a shell, eval, `builtin cd`,
+// a quoted substitution) keeps the raw-text test and stays a move when in doubt.
+const movesDir = (text) => {
+  const w = stripPrefix(wordsOf(text)).words;
+  if (w.length && /^(?:cd|chdir|pushd|popd)$/.test(w[0])) return true;
+  if (w.length && baseName(w[0]) === 'git' && !/\$\(|`|^\s*\(/.test(text)) return false;
+  return CD_STEP.test(text);
+};
 
 /**
  * For a bash line that is a flat list of plain steps (joined by `&&`, `||`, `;` or a newline, a pipe only after the push) with one
@@ -1470,7 +1480,7 @@ function joinedPush(command, h, rules, ctx, shell) {
     while (last + 1 < segs.length && /(?<!\|)\|(?!\|)/.test(command.slice(segs[last].end, segs[last + 1].start))) last += 1;
     if (last > at && !lightPushDir(command.slice(h.start, segs[last].end).trim(), ctx.cwd, 'bash', env)) return null;
     // Where the push runs: from the shell's folder, or after one leading literal `cd` (any other directory change: left as it is today).
-    const moves = segs.slice(0, at).filter((x) => CD_STEP.test(x.text));
+    const moves = segs.slice(0, at).filter((x) => movesDir(x.text));
     if (moves.length > 1 || (moves.length === 1 && moves[0] !== segs[0])) return null;
     const dir = lightPushDir(moves.length ? `${segs[0].text.trim()} && ${text}` : text, ctx.cwd, 'bash', env);
     // The decision for that folder, as of now, must be light (the queue asks again, from its real folder and environment, at the start).
