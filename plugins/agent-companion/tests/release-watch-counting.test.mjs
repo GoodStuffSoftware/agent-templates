@@ -22,9 +22,10 @@ beforeEach(() => {
 const W = await import('../scripts/release-watch.mjs');
 const S = await import('../hooks/lib/release-watch-state.mjs');
 
-const ts = (min) => new Date(T + HOUR + min * 60e3).toISOString();
+let T0 = T + HOUR; const ts = (min) => new Date(T0 + min * 60e3).toISOString();
 // blocks: [{ text } | { bg: true } | { tool: 'Bash' }]; peak: input tokens of the first request.
-function put(id, { blocks = [], peak = 1000, finished = true, atype = 'agent-companion:ac-sonnet-high', last = 5 } = {}) {
+function put(id, { blocks = [], peak = 1000, finished = true, atype = 'agent-companion:ac-sonnet-high', last = 5, t0 = T + HOUR } = {}) {
+  T0 = t0;
   const sd = join(claude, 'projects', 'C--cnt', 'sess', 'subagents'); mkdirSync(sd, { recursive: true });
   const L = [{ type: 'user', timestamp: ts(0), message: { role: 'user', content: 'Do the invented task.' } }];
   blocks.forEach((b, i) => {
@@ -65,18 +66,76 @@ test('2 STATUS: FAIL and a hand-off ending are final statuses; waiting on a back
   assert.equal(ws.noStatusFinished, 5); assert.equal(ws.noStatusPct, 40, 'e1 and e2 ended without a status');
 });
 
-test('3 context-over-150k: builders ended by the plugin stop do not count; growth and workers past the stop still do', () => {
-  for (let i = 0; i < 6; i++) { put(`s${i}`, { blocks: [{ text: 'STATUS: done' }], peak: 165000 }); limitRows(`s${i}`, [{ limit: 'soft', action: i % 2 ? 'return' : 'notice', limit_tokens: 160000 }]); }
-  for (let i = 0; i < 4; i++) put(`n${i}`, { blocks: [{ text: 'STATUS: done' }], peak: 50000 });
+const flagNames = () => W.evaluate(W.analyze({ T, nowMs: NOW, telDir: tel, outageGapMinutes: 0 })).metrics.filter((m) => m.status === 'flag').map((m) => m.name);
+const BASE = T - 24 * HOUR;
+// n workers per window; `big` of them over 150K (with a soft stop row at `limit` when given), `bad` of them reporting STATUS: FAIL.
+function mix(tag, { n = 30, big = 0, bad = 0, limit = 0, base = false }) {
+  for (let i = 0; i < n; i++) {
+    const id = `${tag}${i}`;
+    put(id, { blocks: [{ text: i < bad ? 'STATUS: FAIL' : 'STATUS: done' }], peak: i < big ? 165000 : 50000, t0: base ? BASE : T + HOUR });
+    if (i < big && limit) limitRows(id, [{ limit: 'soft', action: 'notice', limit_tokens: limit }]);
+  }
+}
+
+test('3 context-over-150k compares like with like, whatever the per-user limit: the same mix is quiet, more large workers flag', () => {
+  // same mix before and after, the large ones stopped at a 160K line: counted in both windows, no flag
+  mix('b', { big: 6, limit: 160000, base: true }); mix('s', { big: 6, limit: 160000 });
   let ws = run();
-  assert.equal(ws.over150kPct, 0); assert.equal(ws.over150kStopped, 6);
-  // a higher first request: over 150K with no stop row
-  put('big', { blocks: [{ text: 'STATUS: done' }], peak: 155000 });
-  ws = run(); assert.equal(ws.over150kPct, +(100 / 11).toFixed(1));
-  // a worker that ran past the stop (hard deny at 180K)
-  put('past', { blocks: [{ text: 'STATUS: done' }], peak: 185000 }); limitRows('past', [{ limit: 'soft', action: 'return', limit_tokens: 160000 }, { limit: 'hard', action: 'deny', limit_tokens: 180000 }]);
-  ws = run(); assert.equal(ws.over150kPct, +(200 / 12).toFixed(1));
+  assert.equal(ws.over150kPct, 20); assert.equal(ws.over150kStopped, 6);
+  assert.ok(!flagNames().includes('context-over-150k'), 'same mix, no flag');
+  // a release that brings more workers to a large context: flagged, with or without a stop row
+  mix('x', { n: 30, big: 24, limit: 160000 });
+  assert.ok(flagNames().includes('context-over-150k'), 'more large workers flag even when the plugin stopped them');
 });
+
+test('3b the shipped soft lines (under 150K) behave the same: the share counts the large workers', () => {
+  mix('b', { big: 1, limit: 120000, base: true }); mix('s', { big: 12, limit: 120000 });
+  assert.ok(flagNames().includes('context-over-150k'));
+});
+
+test('5 failed workers: STATUS FAIL is a metric of its own and flags when more of them fail; prose is not a status', () => {
+  mix('b', { bad: 1, base: true }); mix('s', { bad: 1 });
+  let ws = run(); assert.equal(ws.failedWorkers, 1); assert.equal(ws.failPct, +(100 / 30).toFixed(1));
+  assert.ok(!flagNames().includes('worker-fail-share'), 'same mix, no flag');
+  mix('f', { n: 30, bad: 10 });
+  assert.ok(flagNames().includes('worker-fail-share'));
+  // "exit status: failed" in prose is no STATUS line: the worker ended without a status
+  put('prose', { blocks: [{ text: 'The command printed exit status: failed and I stopped.' }] });
+  ws = run(); assert.equal(ws.noStatusPct, +(100 / 61).toFixed(1));
+});
+
+test('6 a worker that started a background job and then ended with a report without a status is counted as missing it', () => {
+  put('rep', { blocks: [{ bg: true }, { text: 'Here is my report, no status line.' }], last: 170 });
+  const ws = run(); assert.equal(ws.noStatusPct, 100); assert.equal(ws.finished, 1);
+});
+
+test('7 a worker still waiting at one check is counted once, by the check it ends in', () => {
+  const A = T + 2 * HOUR; const B = A + 3 * HOUR; // two checks: window [T, A], then [A, B]
+  const chk = (nowMs, winFrom) => W.analyze({ T, nowMs, winFrom, telDir: tel, outageGapMinutes: 0 }).workers.since;
+  // waits for its job at A, never woken: last record 10 minutes before A
+  put('w', { blocks: [{ bg: true }], t0: A - 70 * 60e3, last: 60 });
+  // finished with a status before A
+  put('d', { blocks: [{ text: 'STATUS: done' }], t0: A - 50 * 60e3, last: 20 });
+  const c1 = chk(A, T);
+  // working at A (no record yet in the transcript as the first check saw it), ends with no status after A
+  put('r', { blocks: [{ tool: 'Read' }, { text: 'Finished without a status.' }], t0: A - 30 * 60e3, last: 150 });
+  const c2 = chk(B, A);
+  assert.equal(c1.n, 2); assert.equal(c1.finished, 1, 'at A only the one with a status is final');
+  assert.equal(c2.n, 0, 'nothing new started'); assert.equal(c2.finished, 2, 'the waiting one and the one that ended later are counted now, the finished one is not again');
+  assert.equal(c2.noStatusPct, 100);
+  const c3 = chk(B + 3 * HOUR, B);
+  assert.equal(c3.finished, 0, 'and never a third time');
+});
+
+test('4b the top-level release, check and window of an open flag come from one check', () => {
+  const win2 = { from: new Date(T + 2 * HOUR).toISOString(), to: new Date(T + 3 * HOUR).toISOString() };
+  S.openFlag({ version: '1.0.17', T: new Date(T).toISOString(), chain: new Date(T).toISOString(), check: '+2h', flags: [{ name: 'no-final-status', value: 22.9 }], at: T + 2 * HOUR }); // an older flag without a window
+  S.openFlag({ version: '1.0.18', T: new Date(T + HOUR).toISOString(), chain: new Date(T).toISOString(), check: '+1h', window: win2, flags: [{ name: 'context-over-150k', value: 33.3 }], at: T + 3 * HOUR });
+  const f = S.readFlag();
+  assert.equal(f.version, '1.0.17'); assert.equal(f.check, '+2h'); assert.equal(f.window, undefined, 'no window of another check');
+  assert.deepEqual(f.flags.find((x) => x.name === 'context-over-150k').window, win2);
+});
+
 
 test('4 an open flag keeps the release, check and window it was measured on', () => {
   const win1 = { from: new Date(T).toISOString(), to: new Date(T + 2 * HOUR).toISOString() };
