@@ -155,7 +155,8 @@ body[data-state="gone"] main { opacity: 0.45; }
 
 .rows > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; border-top: 1px solid var(--line); }
 .rows details { min-width: 0; }
-.row-actions { display: flex; align-items: center; gap: 4px; }
+/* The handle stays on the row's top line, level with the heading, however tall the opened job is. */
+.row-actions { display: flex; align-items: flex-start; align-self: start; gap: 4px; padding-top: 2px; }
 .row-actions:empty { display: none; }
 
 summary { list-style: none; cursor: pointer; }
@@ -296,5 +297,12 @@ details[open] > .sum::after, .outside[open] > summary::after { transform: rotate
 .end-msg[data-ok="0"] { border-left-color: var(--bad); background: var(--bad-bg); }
 .end-msg::before { content: "Done: "; font-weight: 600; }
 .end-msg[data-ok="0"]::before { content: "Not done: "; }
-.pprot { white-space: normal; }
+/* A result that says what became of the job needs no "Done:" in front. */
+.end-msg[data-plain="1"]::before { content: none; }
+/* End is off: the reason, once, at the top of the list. */
+.end-why { margin: 0 12px 8px; padding: 6px 10px; border-left: 4px solid var(--muted); background: var(--info-bg); border-radius: 4px; font-size: 0.85rem; overflow-wrap: anywhere; }
+.end-why[hidden] { display: none; }
+/* A tag that holds a sentence (the "protected" note) wraps inside the page; the process line's nowrap rule does not reach it. */
+.tag { max-width: 100%; overflow-wrap: anywhere; }
+.proc-head .pprot, .proc-head .tag, .pprot { white-space: normal; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .pprot.tag { color: var(--muted); }
