@@ -22,6 +22,7 @@ import {
   setTicketPause, clearTicketPause, setTicketOrder, MAX_PAUSE_MS, CTL_VERSION, OPERATOR,
 } from '../../ci-budget.mjs';
 import { appendRotatingJsonl } from '../resource-rules.mjs';
+import { minutesText } from './view.mjs';
 
 export const DEFAULT_PAUSE_MIN = 60;
 export const MAX_PAUSE_MIN = MAX_PAUSE_MS / 60_000; // the queue's own limit for a hold: 4 h
@@ -59,6 +60,13 @@ function neighbours(queue, entry, step) {
   return step < 0 ? { i, last: line.length - 1, lo: keyAt(i - 2), hi: keyAt(i - 1) } : { i, last: line.length - 1, lo: keyAt(i + 1), hi: keyAt(i + 2) };
 }
 
+// Why a job cannot move further: one sentence, and the same one both ways when it is alone in its line.
+function atEnd(entry, queue, which) {
+  const front = isFront(entry);
+  if (lineOf(queue, entry).length === 1) return front ? 'It is the only job at the front.' : 'It is the only job in line.';
+  return front ? `It is already ${which} of the jobs at the front.` : `It is already ${which} in line.`;
+}
+
 const OLD_RUNNER = 'This job was started by an older version of the queue tool, so it can only be paused.';
 
 // One entry per action. `shows(entry)`: the button belongs on this job at all. `why(entry, queue)`: why it can't be used now ('' when it can).
@@ -66,7 +74,7 @@ const OLD_RUNNER = 'This job was started by an older version of the queue tool, 
 export const ACTIONS = {
   'move-up': {
     label: 'Move up', needsCtl: true, shows: () => true,
-    why: (e, q) => (!hasCtl(e) ? OLD_RUNNER : neighbours(q, e, -1)?.i === 0 ? (isFront(e) ? 'It is already first of the jobs at the front.' : 'It is already first in line.') : ''),
+    why: (e, q) => (!hasCtl(e) ? OLD_RUNNER : neighbours(q, e, -1)?.i === 0 ? atEnd(e, q, 'first') : ''),
     plan(e, q) {
       const n = neighbours(q, e, -1);
       const sortAt = n ? placeBetween(n.lo, n.hi) : null;
@@ -76,7 +84,7 @@ export const ACTIONS = {
   },
   'move-down': {
     label: 'Move down', needsCtl: true, shows: () => true,
-    why: (e, q) => { const n = neighbours(q, e, 1); return !hasCtl(e) ? OLD_RUNNER : n && n.i === n.last ? 'It is already last in line.' : ''; },
+    why: (e, q) => { const n = neighbours(q, e, 1); return !hasCtl(e) ? OLD_RUNNER : n && n.i === n.last ? atEnd(e, q, 'last') : ''; },
     plan(e, q) {
       const n = neighbours(q, e, 1);
       const sortAt = n ? placeBetween(n.lo, n.hi) : null;
@@ -121,7 +129,7 @@ export const ACTIONS = {
       const min = pauseMinutes(body?.minutes);
       return { call: (dir, id) => setTicketPause(dir, id, { until: now + min * 60_000 }), detail: { minutes: min }, min };
     },
-    done: (plan) => `Paused for ${plan.min} min. It keeps its place and will not start until then or until you resume it.`,
+    done: (plan) => `Paused for ${minutesText(plan.min * 60_000)}. It keeps its place and will not start until then or until you resume it.`,
   },
   resume: {
     label: 'Resume', needsCtl: false, shows: (e) => isPaused(e),

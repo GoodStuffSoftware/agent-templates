@@ -22,7 +22,7 @@
   };
 
   const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
-    controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null };
+    controls: { enabled: false, why: '' }, msgs: new Map(), drag: null, deferred: null, pressed: false, pressTimer: 0 };
 
   // ---------- small helpers ----------
 
@@ -50,6 +50,12 @@
     const h = Math.floor(m / 60);
     if (h < 24) return `${h} h ${String(m % 60).padStart(2, '0')} min`;
     return `${Math.floor(h / 24)} d ${h % 24} h`;
+  }
+  // A span of whole minutes, said one way everywhere ("52 min", "1 h", "1 h 30 min"). Matches the app's own wording in view.mjs.
+  function fmtSpan(ms) {
+    const m = Math.max(1, Math.round(ms / 60000));
+    if (m < 60) return `${m} min`;
+    return m % 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m / 60} h`;
   }
   function fmtMem(mb) {
     const v = num(mb);
@@ -353,14 +359,15 @@
   // ---------- controls ----------
 
   const MSG_MS = 20000;
+  const PAUSE_DEFAULT_MS = 60 * 60000; // what the Pause button asks for (actions.mjs DEFAULT_PAUSE_MIN)
 
   function markText(job, now) {
     const parts = [];
     if (job.front) parts.push('moved to the front by you');
     else if (job.moved) parts.push('moved by you');
     if (job.pausedBy === 'you') {
-      const left = num(job.pausedUntil) !== null ? Math.max(1, Math.round((job.pausedUntil - now) / 60000)) : null;
-      parts.push(left === null ? 'paused by you' : `paused by you for ${left} more min`);
+      const left = num(job.pausedUntil) !== null ? fmtSpan(job.pausedUntil - now) : null;
+      parts.push(left === null ? 'paused by you' : `paused by you for ${left}`);
     }
     return parts.join(', ');
   }
@@ -378,13 +385,13 @@
     if (handle.draggable !== canDrag) handle.draggable = canDrag;
     // Buttons: only the actions that work now; the ones that cannot say why instead (one line, no dead buttons).
     const acts = on ? Object.entries(job.actions) : [];
-    const sig = JSON.stringify([on, acts]);
+    const sig = JSON.stringify([on, acts.filter(([, a]) => a.ok).map(([name, a]) => [name, a.label])]);
     const btns = li.querySelector('.ctl-btns');
     if (btns.dataset.sig !== sig) {
       btns.dataset.sig = sig;
       const had = document.activeElement && btns.contains(document.activeElement) ? document.activeElement.dataset.act : null;
       btns.replaceChildren(...acts.filter(([, a]) => a.ok).map(([name, a]) => {
-        const b = el('button', name === 'pause' || name === 'resume' ? 'btn' : 'btn', a.label);
+        const b = el('button', 'btn', a.label);
         b.type = 'button';
         b.dataset.act = name;
         b.addEventListener('click', () => doAction(li, li._job, name));
@@ -414,7 +421,7 @@
     if (name === 'move-up' && li.previousElementSibling) ul.insertBefore(li, li.previousElementSibling);
     else if (name === 'move-down' && li.nextElementSibling) li.nextElementSibling.after(li);
     else if (name === 'front') ul.insertBefore(li, ul.firstElementChild);
-    else if (name === 'pause') { setText(li.querySelector('.mark'), 'paused by you for 60 more min'); setHidden(li.querySelector('.mark'), false); }
+    else if (name === 'pause') { setText(li.querySelector('.mark'), `paused by you for ${fmtSpan(PAUSE_DEFAULT_MS)}`); setHidden(li.querySelector('.mark'), false); }
     else if (name === 'resume') { setText(li.querySelector('.mark'), ''); setHidden(li.querySelector('.mark'), true); }
     if (focus && focus.isConnected) focus.focus({ preventScroll: true });
   }
@@ -439,6 +446,22 @@
     if (view) { app.deferred = null; renderQueue(view); }
   }
 
+  // A click is a press and a release on the same element. A redraw between the two (rows moved, buttons replaced) loses it, so
+  // while a button, a handle or a row heading is held down the new reading waits, and is drawn right after the release.
+  function pressStart(e) {
+    const t = e.target && e.target.closest ? e.target.closest('button, summary') : null;
+    if (!t) return;
+    app.pressed = true;
+    clearTimeout(app.pressTimer);
+    app.pressTimer = setTimeout(pressEnd, 4000); // a release the page never sees (pointer left the window) must not freeze it
+  }
+  function pressEnd() {
+    clearTimeout(app.pressTimer);
+    if (!app.pressed) return;
+    app.pressed = false;
+    if (app.deferred && !app.drag) { const v = app.deferred; app.deferred = null; renderQueue(v); }
+  }
+
   // Dragging by the handle. While a drag is on, new readings wait (app.deferred), so the list does not jump under the pointer.
   function dragStart(e, li) {
     if (!li._job || !li._job.canDrag || li.dataset.busy === '1') { e.preventDefault(); return; }
@@ -458,6 +481,8 @@
   function dragEnd(e, li) {
     const d = app.drag;
     app.drag = null;
+    app.pressed = false;
+    clearTimeout(app.pressTimer);
     li.classList.remove('dragging');
     if (!d) return;
     const dropped = e.dataTransfer && e.dataTransfer.dropEffect !== 'none';
@@ -572,7 +597,7 @@
   }
 
   function renderQueue(view) {
-    if (app.drag) { app.deferred = view; return; }
+    if (app.drag || app.pressed) { app.deferred = view; return; }
     const at = num(view.at);
     app.controls = view.controls && typeof view.controls === 'object' ? view.controls : { enabled: false, why: '' };
     setText(ui.ctlLine, app.controls.enabled ? 'Controls are on. Open a waiting job to move or pause it, or drag it by its handle.' : (app.controls.why || 'View only.'));
@@ -761,6 +786,9 @@
     document.addEventListener('visibilitychange', () => {
       if (visible()) { pollQueue(); pollOutside(); } else { clearTimeout(app.queueTimer); clearTimeout(app.outsideTimer); }
     });
+    document.addEventListener('pointerdown', pressStart, true);
+    // After the click has been handled (the same task), not before it.
+    for (const t of ['pointerup', 'pointercancel']) document.addEventListener(t, () => setTimeout(pressEnd, 0), true);
     ui.waiting.addEventListener('dragover', dragOver);
     ui.waiting.addEventListener('drop', (e) => { if (app.drag) e.preventDefault(); });
     holdHere();

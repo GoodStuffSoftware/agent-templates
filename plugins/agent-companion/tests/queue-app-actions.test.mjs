@@ -20,12 +20,12 @@ function ledger(tickets) {
   return dir;
 }
 const mk = (n, over = {}) => ({ id: ids[n], kind: 'run', label: `job ${n + 1}`, createdAt: T0 + n * 1000, ctl: 1, position: n + 1, ...over });
-const fixture = (over = {}) => {
+const fixture = (over = {}, clock = () => T0 + 99_000) => {
   const tickets = [mk(0), mk(1), mk(2), mk(3)].map((t, i) => ({ ...t, ...(over[i] ?? {}) }));
   const dir = ledger(tickets);
   let status = { ok: true, dir, queue: tickets, resources: [] };
   const rows = [];
-  const a = createActions({ dir, readStatus: () => status, now: () => T0 + 99_000, log: (r) => { rows.push(r); return true; } });
+  const a = createActions({ dir, readStatus: () => status, now: clock, log: (r) => { rows.push(r); return true; } });
   return { dir, tickets, a, rows, setStatus: (s) => { status = s; }, side: (id, ext) => { const f = join(dir, `ticket-${id}.${ext}`); return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : null; } };
 };
 const body = (n, action, extra = {}) => ({ action, id: ids[n], queuedAt: T0 + n * 1000, label: `job ${n + 1}`, ...extra });
@@ -58,6 +58,33 @@ test('move up from second place goes before the first; the first and the last ca
   const last = await f.a.run(body(3, 'move-down'));
   assert.equal(last.ok, false); assert.match(last.message, /already last/);
   assert.equal(f.side(ids[3], 'order'), null);
+});
+
+test('a job alone at the front says once that it is the only one there, whichever way it is asked to move', async () => {
+  const f = fixture({ 2: { front: true } });
+  const d = describeActions(f.tickets[2], f.tickets);
+  assert.equal(d['move-up'].ok, false);
+  assert.equal(d['move-up'].why, 'It is the only job at the front.');
+  assert.equal(d['move-down'].why, d['move-up'].why, 'the same sentence both ways, so the page shows it once');
+  const up = await f.a.run(body(2, 'move-up'));
+  assert.equal(up.ok, false); assert.match(up.message, /only job at the front/);
+  assert.doesNotMatch(up.message, /already/);
+  const lone = fixture();
+  const solo = describeActions(lone.tickets[0], [lone.tickets[0]]);
+  assert.equal(solo['move-up'].why, 'It is the only job in line.');
+  assert.equal(solo['move-down'].why, solo['move-up'].why);
+});
+
+test('a pause is worded the same way everywhere: "52 min", "1 h", "1 h 30 min"', async () => {
+  const f = fixture();
+  const r = await f.a.run(body(1, 'pause', { minutes: 60 }));
+  assert.equal(r.ok, true);
+  assert.match(r.message, /^Paused for 1 h\. /);
+  assert.doesNotMatch(r.message, /1 h 0 min|60 min/);
+  const g = fixture();
+  assert.match((await g.a.run(body(1, 'pause', { minutes: 52 }))).message, /^Paused for 52 min\. /);
+  const h = fixture();
+  assert.match((await h.a.run(body(1, 'pause', { minutes: 90 }))).message, /^Paused for 1 h 30 min\. /);
 });
 
 test('move down puts the job between the two below it', async () => {
@@ -97,14 +124,14 @@ test('drag: place before another job, or last', async () => {
 });
 
 test('pause lasts an hour by default and never more than the 4 h limit; resume lifts it', async () => {
-  const f = fixture();
+  const f = fixture({}, Date.now); // the queue's own setters run on the real clock, so the hold's end is read against it
   assert.equal((await f.a.run(body(0, 'pause'))).ok, true);
   const p = f.side(ids[0], 'paused');
   assert.equal(p.by, 'operator');
-  assert.equal(p.until - p.at, 3600_000);
+  assert.ok(Math.abs(p.until - p.at - 3600_000) < 1000, 'an hour, give or take the clock reads');
   assert.equal((await f.a.run(body(1, 'pause', { minutes: 99999 }))).ok, true);
   const q = f.side(ids[1], 'paused');
-  assert.equal(q.until - q.at, 4 * 3600_000);
+  assert.ok(Math.abs(q.until - q.at - 4 * 3600_000) < 1000);
   assert.equal((await f.a.run(body(0, 'resume'))).ok, true);
   assert.equal(f.side(ids[0], 'paused'), null);
 });

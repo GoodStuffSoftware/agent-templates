@@ -27,9 +27,10 @@ function mbText(mb) {
   return mb >= 1024 ? `${round1(mb / 1024)} GB` : `${Math.round(mb)} MB`;
 }
 
-function minutesText(ms) {
+export function minutesText(ms) {
   const m = Math.max(1, Math.round(ms / 60000));
-  return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`;
+  if (m < 60) return `${m} min`;
+  return m % 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m / 60} h`;
 }
 
 /** One clean line from a label that came out of a shell command: no line breaks, no stray quotes or escapes, no double spaces. */
