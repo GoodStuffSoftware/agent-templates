@@ -16,6 +16,9 @@ import { cleanGitEnv } from '../scripts/lib/git-env.mjs';
 import { holdoutFraction } from '../hooks/lib/holdout.mjs';
 import { KC_MARKER, KC_LEAD_NOTICE } from '../hooks/lib/knowledge-check.mjs';
 import { REDO_NOTE } from '../hooks/lib/redo-alert.mjs';
+import { openCodeDb, internName, closeDb } from '../scripts/lib/code-index/db.mjs';
+import { normPath } from '../scripts/lib/code-index/repos.mjs';
+import { indexDir } from '../hooks/lib/code-index-hook.mjs';
 
 const RATE = 0.1;
 const ENV = { CLAUDE_PLUGIN_OPTION_HOLDOUT_RATE: String(RATE) };
@@ -326,5 +329,128 @@ test('redo_alert (hooks/spawn-guard.mjs): a control spawn of a brief run twice b
     const held = runSpawn(fx2, spawnSid('redo_alert', true), REDO_BRIEF);
     assert.ok(!held.ctx.includes(REDO_NOTE));
     assert.deepEqual(tele(fx2, 'denials.jsonl').filter((d) => d.guard === 'redo-alert'), []);
+  } finally { fx2.cleanup(); }
+});
+
+// ---- poll_guard: hooks/poll-guard.mjs, the advice (the Monitor loop deny reads its option without the holdout, on purpose) ----
+test('poll_guard (hooks/poll-guard.mjs): a control session gets the poll hint and a row, a held-out one gets neither', () => {
+  const noopWake = { delaySeconds: 60, noop: true, reason: 'poll', prompt: 'x' };
+  const line = (name, input, ts) => ({ type: 'assistant', timestamp: ts, message: { content: [{ type: 'tool_use', name, input }] } });
+  const run = (fx, sid) => {
+    const transcript = join(fx.dir, 'session.jsonl');
+    writeFileSync(transcript, [
+      line('Agent', { subagent_type: 'general-purpose', run_in_background: true }, '2026-01-01T00:00:00Z'),
+      line('ScheduleWakeup', noopWake, '2026-01-01T00:00:05Z'),
+      line('ScheduleWakeup', noopWake, '2026-01-01T00:01:05Z'),
+    ].map((l) => JSON.stringify(l)).join('\n') + '\n');
+    return runHook('hooks/poll-guard.mjs', { session_id: sid, tool_name: 'ScheduleWakeup', tool_input: noopWake, transcript_path: transcript }, { env: ENV });
+  };
+  const fx = makeFixture();
+  try {
+    const ctl = run(fx, sidFor('poll_guard', false));
+    assert.match(ctl.json?.systemMessage || '', /one completion/i);
+    assert.equal(tele(fx, 'denials.jsonl').filter((d) => d.guard === 'poll-guard').length, 1);
+  } finally { fx.cleanup(); }
+  const fx2 = makeFixture();
+  try {
+    const held = run(fx2, sidFor('poll_guard', true));
+    assert.equal(held.status, 0);
+    assert.equal(held.stdout.trim(), '');
+    assert.deepEqual(tele(fx2, 'denials.jsonl').filter((d) => d.guard === 'poll-guard'), []);
+  } finally { fx2.cleanup(); }
+});
+
+// ---- knowledge_check: the how-to rule at a prompt (hooks/standing-rules.mjs); the spawn clause is tested with the spawn features ----
+test('knowledge_check (hooks/standing-rules.mjs): a control session asking how to set something up gets the docs rule, a held-out one does not', () => {
+  const run = (sid) => runHook('hooks/standing-rules.mjs', { session_id: sid, prompt: 'how do I set up the proxy', cwd: process.cwd() }, { env: ENV, args: ['--event', 'user-prompt'] });
+  const fx = makeFixture();
+  try {
+    const ctl = run(sidFor('knowledge_check', false, ['standing_rules']));
+    assert.match(ctl.json?.hookSpecificOutput?.additionalContext || '', /current official docs/);
+    const held = run(sidFor('knowledge_check', true, ['standing_rules']));
+    assert.equal(held.status, 0);
+    assert.equal(held.stdout.trim(), '');
+  } finally { fx.cleanup(); }
+});
+
+// ---- code_index and lesson_recall: hooks/code-store.mjs, hooks/subagent-context.mjs, hooks/lesson-recall.mjs, spawn-guard ----
+// Both are off in the shipped config; an operator who turns them on explicitly lists them in holdout_override_explicit to join the trial.
+const FILE_LINES = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
+const INDEX_ENV = (fx) => ({
+  ...ENV, CLAUDE_PLUGIN_OPTION_CODE_STORE: 'true', CLAUDE_PLUGIN_OPTION_CODE_INDEX: 'true', CLAUDE_PLUGIN_OPTION_CODE_INDEX_PROJECTS: 'demo',
+  CLAUDE_PLUGIN_OPTION_LESSON_RECALL: 'true', CLAUDE_PLUGIN_OPTION_HOLDOUT_OVERRIDE_EXPLICIT: 'code_index,lesson_recall',
+  AC_CODE_INDEX_KICK_LOG: join(fx.dir, 'kicks.log'), // the seam: a kick is logged, no process starts
+});
+// A repo folder 'demo' with one source file, a symbol and a lesson anchored to it, in a throwaway code.db.
+function indexFixture(fx) {
+  const root = join(fx.dir, 'demo');
+  mkdirSync(join(root, '.git'), { recursive: true });
+  mkdirSync(join(root, 'src'), { recursive: true });
+  writeFileSync(join(root, '.git', 'HEAD'), 'b'.repeat(40) + '\n');
+  writeFileSync(join(root, 'src', 'a.js'), FILE_LINES);
+  mkdirSync(indexDir(), { recursive: true });
+  const db = openCodeDb({ path: join(indexDir(), 'code.db') });
+  const rid = Number(db.prepare('INSERT INTO repo(common_dir, key, main_path, stack, seen_at) VALUES(?,?,?,?,?)').run(join(root, '.git'), 'o/demo', normPath(root), '[]', 1).lastInsertRowid);
+  const vid = Number(db.prepare('INSERT INTO view(repo_id, path, kind, head) VALUES(?,?,?,?)').run(rid, normPath(root), 'main', 'b'.repeat(40)).lastInsertRowid);
+  const cid = Number(db.prepare("INSERT INTO content(oid, lang, size, parse, indexed_at) VALUES('o1','javascript',100,'ok',1)").run().lastInsertRowid);
+  db.prepare('INSERT INTO view_file(view_id, path, content_id, size) VALUES(?,?,?,?)').run(vid, 'src/a.js', cid, 100);
+  db.prepare('INSERT INTO symbol(content_id, ord, parent_ord, name_id, qual, kind, sig, sig_hash, body_hash, start_line, end_line) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+    .run(cid, 0, null, internName(db, 'fetchWidget'), 'fetchWidget', 'function', 'fetchWidget()', 'h1', 'h2', 1, 20);
+  db.prepare('INSERT INTO anchor(memory, idx, origin, repo_key, path, symbol, kind, rev, status) VALUES(?,?,?,?,?,?,?,?,?)')
+    .run('lesson-widget', 0, 'frontmatter', 'o/demo', 'src/a.js', null, 'file', null, 'path-only');
+  closeDb(db);
+  return root;
+}
+const indexRows = (fx, feature) => tele(fx, 'code-index.jsonl').filter((r) => r.feature === feature);
+
+test('code_index (code-store session line, Grep definitions, spawn line): a control session gets all three, a held-out one none and no row', () => {
+  const run = (sid, fx, root) => {
+    const env = INDEX_ENV(fx);
+    return {
+      line: runHook('hooks/code-store.mjs', { session_id: sid, hook_event_name: 'SessionStart', source: 'startup', cwd: root }, { env }),
+      grep: runHook('hooks/subagent-context.mjs', { session_id: sid, hook_event_name: 'PreToolUse', tool_name: 'Grep', cwd: root, tool_input: { pattern: 'fetchWidget' } }, { env }),
+      spawn: runSpawn(fx, sid, BUILD_BRIEF, { cwd: root, env }),
+    };
+  };
+  const fx = makeFixture();
+  try {
+    const root = indexFixture(fx);
+    const ctl = run(spawnSid('code_index', false), fx, root);
+    assert.match(ctl.line.json?.hookSpecificOutput?.additionalContext || '', /^\[code-index\] /);
+    assert.match(ctl.grep.json?.hookSpecificOutput?.additionalContext || '', /^\[code-index\] Definitions of fetchWidget/);
+    assert.match(ctl.spawn.prompt, /\[code-index\] Search code first/);
+    assert.deepEqual(indexRows(fx, 'code_index').map((r) => r.action).sort(), ['line', 'line', 'rewrite']);
+  } finally { fx.cleanup(); }
+  const fx2 = makeFixture();
+  try {
+    const root = indexFixture(fx2);
+    const held = run(spawnSid('code_index', true), fx2, root);
+    assert.equal(held.line.status, 0);
+    assert.equal(held.line.stdout.trim(), '', 'no session-start line');
+    assert.equal(held.grep.stdout.trim(), '', 'no definitions for the Grep');
+    assert.doesNotMatch(held.spawn.prompt, /\[code-index\]/, 'no line in the spawn brief');
+    assert.deepEqual(indexRows(fx2, 'code_index'), []);
+  } finally { fx2.cleanup(); }
+});
+
+test('lesson_recall (hooks/lesson-recall.mjs): a control session gets the anchored lesson and a row, a held-out one gets nothing and no state', () => {
+  const edit = (sid, root) => ({ session_id: sid, agent_id: 'ag1', hook_event_name: 'PreToolUse', tool_name: 'Edit', cwd: root,
+    tool_input: { file_path: join(root, 'src', 'a.js'), old_string: 'line 6', new_string: 'x' } });
+  const fx = makeFixture();
+  try {
+    const root = indexFixture(fx);
+    const ctl = runHook('hooks/lesson-recall.mjs', edit(sidFor('lesson_recall', false), root), { env: INDEX_ENV(fx) });
+    assert.match(ctl.json?.hookSpecificOutput?.additionalContext || '', /^\[lesson-recall\] Lessons anchored to src\/a\.js:[\s\S]*lesson-widget/);
+    assert.equal(indexRows(fx, 'lesson_recall').length, 1);
+    assert.equal(readdirSync(join(indexDir(), 'agents')).length, 1, 'the per-agent state it keeps');
+  } finally { fx.cleanup(); }
+  const fx2 = makeFixture();
+  try {
+    const root = indexFixture(fx2);
+    const held = runHook('hooks/lesson-recall.mjs', edit(sidFor('lesson_recall', true), root), { env: INDEX_ENV(fx2) });
+    assert.equal(held.status, 0);
+    assert.equal(held.stdout.trim(), '');
+    assert.deepEqual(indexRows(fx2, 'lesson_recall'), []);
+    assert.equal(existsSync(join(indexDir(), 'agents')), false, 'no per-agent state written');
   } finally { fx2.cleanup(); }
 });
