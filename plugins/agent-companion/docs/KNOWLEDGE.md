@@ -2,6 +2,8 @@
 
 Build spec for agent-companion 0.31.92. Approved by the operator 2026-12-05. All parts ship in ONE release on branch `release/0.31.92` (legs push only there; merge, never rebase; `git pull --no-rebase origin release/0.31.92` before every push). This file is public-safe; leg 1 commits it as `plugins/agent-companion/docs/KNOWLEDGE.md` and later legs edit that copy to match what was built.
 
+Changed on 2026-12-13 by [ADR 0016](../../../docs/adr/0016-lessons-are-a-list-not-rules.md): only the operator's own words become a record that is delivered, and a worker's `LESSON:` line goes into a log for the maintainer ([The repeat list](#the-repeat-list)). The sections below describe the result.
+
 ## Module API (leg 1, built; legs 2-7 build only against this section)
 
 Everything below exists on `release/0.31.92`. Paths are relative to `plugins/agent-companion/`. No function here throws into a hook (store writers throw `KnowledgeError` only inside `editKnowledge`, which returns `{ok:false, reason}`). Import the matcher and store from hooks as `./lib/knowledge-match.mjs` and `./lib/knowledge-store.mjs`.
@@ -15,7 +17,7 @@ const { fires, shadow } = matchKnowledge(event, kn);    // pure; fires = active 
 const { text, included, dropped } = renderInjection(fires, { maxChars: 1500 });   // whole records only; log `dropped` ids to telemetry
 ```
 
-The caller owns everything around the match: the `knowledge_actions` setting and the `knowledge-actions-active` rollout (shadow vs active vs off), once-per-(session, agent) markers, `deny_first` counters and caps, legacy-rule suppression, telemetry rows, and the hook output JSON.
+The caller owns everything around the match: the `knowledge_actions` setting and the `knowledge-actions-active` rollout (operator vs shadow vs active vs off), once-per-(session, agent) markers, `deny_first` counters and caps, legacy-rule suppression, telemetry rows, and the hook output JSON.
 
 ### hooks/lib/knowledge-match.mjs
 
@@ -75,7 +77,7 @@ export const command = {
 
 1. One canonical record per rule or lesson, with scope, triggers and enforcement.
 2. Rules fire on the action they govern (before or after a tool call), not by channel.
-3. Capture happens in hooks at fixed moments (operator "remember"-type words, frustration phrases, worker `LESSON:` lines, repeated guard refusals) through one upsert path that never creates a second live copy.
+3. Capture happens in hooks at fixed moments (operator "remember"-type words, frustration phrases, worker `LESSON:` lines). What the operator says goes through one upsert path that never creates a second live copy; what a worker reports goes into the lesson log.
 4. Promotion from data. Supersede or retire, never delete.
 5. Engine, schema and tooling ship in the plugin; records live in user data.
 
@@ -107,9 +109,9 @@ Record fields:
 - `unless?`: regex (guard escape).
 - `repeat?`: `once` (default: once per session per agent) | `every`.
 - `gate?`: existing gate names, same semantics as standing rules.
-- `status`: `active` | `shadow` | `pending` | `superseded` | `retired`.
+- `status`: `active` | `shadow` | `pending` | `superseded` | `retired`. Nothing writes `pending` any more; it is still read, because older stores hold it.
 - `supersedes?: [id]`, `superseded_by?: id`, `valid_from`, `valid_to` (ISO UTC).
-- `source`: `{by: "operator"|"agent"|"builtin"|"import", at: ISO, project?, session?, quote?: <=200 chars}`.
+- `source`: `{by: "operator"|"builtin"|"import", at: ISO, project?, session?, quote?: <=200 chars}`. `upsert` refuses a record without `by`, and sends one with `by: "agent"` to the lesson log. Older stores hold records with `by: "agent"`; they are never delivered, and `archive-lessons` moves them out.
 - `activeFrom` / `after`: same semantics as standing rules (rollout.json change ids).
 - `legacy?`: id of the `standing-rules.json` rule this record replaces.
 
@@ -138,7 +140,7 @@ Commands added by later legs: `promote`, `demote`, `lint`, `ignored`, `digest`, 
 - Scope filter on every channel: project level matches the project name or cwd glob; role level matches lead vs worker and the brief role.
 - Delta note (`lib/session-delta.mjs`): stop re-sending rule text; list changed record ids with "/ac knowledge show <id>". The 400-char slice is gone; in active mode the delta also drops legacy rules that an active record replaces.
 - Budgets: rule text is never cut mid-sentence. When a whole record is dropped for budget, write a telemetry row naming the record ids and channel.
-- Shadow mode: setting `knowledge_actions`: `shadow` | `active` | `off`, plugin default `shadow`, plus rollout change id `knowledge-actions-active` (rollout.json) that switches shadow to active at its timestamp; a missing id means not reached. In shadow every would-be deny or injection writes a row to `telemetry/knowledge-fires.jsonl` (ts, session, agent, record ids, trigger, action, would_deny) and nothing is denied or injected; legacy channel delivery continues unchanged. When active, legacy rules superseded by active records stop their old-channel delivery.
+- Modes: setting `knowledge_actions`: `operator` | `shadow` | `active` | `off`, plugin default `operator`. `operator` delivers the records with `source.by` set to `operator`, as text only: a `guard` or `deny_first` record puts its text beside the call and refuses nothing; built-in and imported records only write rows. The rollout change id `knowledge-actions-active` (rollout.json) switches `shadow` to `active` at its timestamp; a missing id means not reached. In shadow every would-be deny or injection writes a row to `telemetry/knowledge-fires.jsonl` (ts, session, agent, record ids, trigger, action, would_deny) and nothing is denied or injected; legacy channel delivery continues unchanged. When active, legacy rules superseded by active records stop their old-channel delivery.
 
 ## C. Capture and refinement (leg 3)
 
@@ -148,14 +150,12 @@ Commands added by later legs: `promote`, `demote`, `lint`, `ignored`, `digest`, 
   - remember words -> inject <= 200 chars: load the remember skill before acting.
   - frustration phrases -> inject <= 350 chars pointing at the refine check, and write a telemetry row (ts, session, matched pattern ids, prompt excerpt <= 120 chars, local only).
   - Frustration scoring: weighted patterns with a threshold. Families: repeated instruction ("I told you", "I already said", "how many times", "again" only combined with another signal), blame questions ("why are you", "why did you", "why are the rules being ignored"), negation corrections ("no, I said", "that's not what I asked", "I never agreed"), escalation words ("madness", "ridiculous", "flooding"), runs of all-caps words, repeated "!!" or "??". Tests: >= 20 positive and >= 20 negative synthetic prompts; negatives include ordinary "again", "why does X work", "no rush".
-- Worker `LESSON:` lines: the brief contract asks workers to add `LESSON: <one line>` for a generalizable learning; a PostToolUse on Agent (or SubagentStop) harvests them into `pending` records (source agent).
-- Repeated guard refusals: the same guard denying the same agent type >= 3 times in 7 days -> a `pending` record proposing a brief clause or a tuned guard. Each (guard, agent type) pair has its own fixed id and is upserted with `mode: 'add'` (never superseding another pair's record); a record under that id that is retired or superseded is left alone, not re-proposed and not an error. This is the one exception to the no-two-overlapping-live-records rule (the `upsert` bullet in section B): the texts are a template around the pair, so proposals for different pairs score above the overlap threshold, but they are `pending`, trigger-less `inform` lessons that never fire, and `knowledge.mjs lint` reports them as `overlap` warnings only. Because a closed proposal is skipped, a proposal that aged out (retired after 30 days, section D) is not proposed again while refusals continue; to re-open one, retire or supersede the overlapping live proposals, then `restore` it.
+- Worker `LESSON:` lines: the brief contract asks a worker for one `LESSON: <command or file, what went wrong, what works>` line about a failure others will hit. The SubagentStop hook writes it to the lesson log, never to the rule store.
 
 ## D. Promotion, lint, digest, public path (leg 4)
 
 - `promote <id> --to global [--reason]`, `demote <id>`: supersede chain, logged, undoable.
-- Cross-project recurrence: a project-level record whose match score against a record or memory file in another project is above the threshold is promoted to global automatically and the project copies are superseded.
-- Pending agent-sourced records activate on a second independent source or when the lead activates them; otherwise they retire after 30 days (kept).
+- Nothing is promoted or activated by itself. A lesson from a worker becomes a rule only when the operator says so, through the `remember` skill.
 - `ignored <id> [--note]`: telemetry row. Two or more in 14 days -> the digest proposes an enforce upgrade (inform -> remind; remind -> guard when a checkable args regex exists).
 - `lint`: overlaps (two live records, same trigger family, similarity above threshold), stale project copies of a global record, invalid regexes, over-length text, triggers that can never fire.
 - `digest [--since 7d]`: promotions, supersedes, ignored counts, overlap flags, proposed upgrades. Wired into the scout-surface session start: one line, once per session and not again while its text is unchanged, when it has items. It also carries the hook heartbeat flags (G.3) and the weekly cost line (H.5).
@@ -183,7 +183,7 @@ Goal: no trigger event is silently missed. Six layers:
 5. Skill triggers (model behaviour): evals in the plugin's existing `evals/` format. The remember skill fires on each remember phrase family; a frustration prompt leads to the refine check; an unrelated prompt fires neither. These need model runs, so they run in a cloud session (the cloud test runner), never on the operator's machine.
 6. Live check after install (lead): one fresh session exercises each trigger type once (remember phrase, frustration phrase, a matched before-tool call in the main thread and in a worker, an after-tool, a spawn) and confirms the telemetry rows.
 
-Gate: shadow mode does not switch to active until layers 1-5 pass and a replay over at least 24 hours of real use shows zero misses. The `knowledge-actions-active` rollout time is set only after that replay.
+Gate: the mode does not switch to `active` until layers 1-5 pass and a replay over at least 24 hours of real use shows zero misses. The `knowledge-actions-active` rollout time is set only after that replay.
 
 ## H. Token budget (the release must save tokens, net)
 
@@ -211,10 +211,11 @@ A worker's `LESSON:` line is not a rule. It goes into a log, `knowledge-lessons.
 How the list is built (`scripts/lib/knowledge-repeats.mjs`):
 
 - It takes the log rows of the last 28 days. Rows that `archive-lessons` moved from the rule store count by their `at`.
-- Two rows are one problem when their texts are alike (`similarity` of at least 0.35) and they name the same anchor (a code span, a file or a command). Everything linked to them joins the group.
+- Two rows are alike when they share words that are rare in the log, so a shared "run" or "file" counts for little. A row joins the group it is most like on average, which keeps one odd report from tying two problems together.
 - A group becomes an item only when at least two different lead sessions reported it. Several workers of one session count as one lead. At most ten items stay, ordered by leads and then reports.
-- Each item has a short key, the clearest report, the number of leads and reports, first and last date, projects, a likely cost per week, a suggested permanent fix, and `operator only` when the text is about a guard, hook, check or permission.
-- The cost is reports per week times 0.13 units, shown as a share of one account's weekly limit (28.6 units are 1%). Both numbers were measured by the maintainer on 2026-12-13 over 14 days of transcripts on one Windows machine. The output says "rough estimate" and is a guide only.
+- Each item has a short key, up to three reports, the number of leads and reports, first and last date, projects, a likely cost per week and a suggested permanent fix.
+- An item is marked `operator only` when one of its reports names a way past a guard, or when at least half of them are about a guard, hook or permission.
+- The cost is reports per week times 0.13 units, shown as a share of one account's weekly limit (28.6 units are 1%). A log younger than 28 days counts over its own age, at least one week. Both numbers were measured by the maintainer on 2026-12-13 over 14 days of transcripts on one Windows machine. The figure is a lower bound: most cases of a mistake are never reported.
 - The weekly feature ledger run also writes `<state>/ledger/repeats-<date>.json`. A failure there never stops the ledger. Nothing is printed into a session.
 
 Commands:

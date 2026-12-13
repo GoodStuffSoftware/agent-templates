@@ -114,7 +114,7 @@ export const REGISTRY = [
   // unitsPer 1.0: one review blocker or partial costs a fix round (see self_review_parity); conservative estimate.
   { id: 'knowledge_check', class: T, holdout: ho('off', 'review_fix', 1.0), options: ['knowledge_check*'], hooks: [], guards: [], cost: 'inject',
     saving: hold('review blockers and partials per builder worker, held-out vs control'), benefit: null },
-  { id: 'knowledge_capture', class: T, holdout: ho('off', 'corrections', 0.5, true), options: ['knowledge_capture', 'knowledge_actions', 'knowledge_pending_days'], hooks: ['knowledge-capture.mjs'], guards: [], cost: 'inject',
+  { id: 'knowledge_capture', class: T, holdout: ho('off', 'corrections', 0.5, true), options: ['knowledge_capture', 'knowledge_actions'], hooks: ['knowledge-capture.mjs'], guards: [], cost: 'inject',
     saving: hold('operator corrections per 100 prompts, held-out vs control. Use: worker LESSON lines go to a log (not into rules); a script turns the repeats into a list of at most ten (knowledge.mjs repeats) that the maintainer reads when planning a release. Kept only if the list led to a permanent fix within four weeks of 0.36.20'), benefit: null },
   // unitsPer 0.01 per minute of queued-message wait: a placeholder (waiting costs no tokens); the reported outcome is the
   // minutes themselves, the usage figure comes from the usage difference.
