@@ -16,7 +16,7 @@
 //
 // Pure parts (describeActions, decorateView, placeBetween) take plain objects; run() takes its seams from the caller.
 
-import { existsSync } from 'node:fs';
+import { openSync, readSync, fstatSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   setTicketPause, clearTicketPause, setTicketOrder, setTicketCancel, setOperatorStop, clearOperatorStop, MAX_PAUSE_MS, CTL_VERSION, OPERATOR,
@@ -282,15 +282,30 @@ export function controlMode(env, defaultDir, dir) {
 }
 
 /**
+ * Append one row and prove it is there: appendRotatingJsonl swallows write errors, so the end of the file is read back and must be
+ * exactly this row. A file that exists but could not be appended to (read-only, a folder, a full disk) answers false.
+ */
+export function appendLogRow(file, row) {
+  const line = `${JSON.stringify(row)}\n`;
+  appendRotatingJsonl(file, row);
+  let fd = null;
+  try {
+    fd = openSync(file, 'r');
+    const want = Buffer.from(line, 'utf8');
+    const size = fstatSync(fd).size;
+    if (size < want.length) return false;
+    const got = Buffer.alloc(want.length);
+    readSync(fd, got, 0, want.length, size - want.length);
+    return got.equals(want);
+  } catch { return false; } finally { if (fd !== null) { try { closeSync(fd); } catch { /* gone */ } } }
+}
+
+/**
  * The runner of actions. seams: dir (the ledger folder), readStatus() -> a fresh status, now(), log(row) -> true when written.
  * run(body) -> { ok: true, action, id, message } or { ok: false, code, message }; never throws.
  */
 export function createActions({ dir, readStatus, now = Date.now, log = null, ops = null, ender = null } = {}) {
-  const writeLog = log ?? ((row) => {
-    const file = join(dir, CONTROL_LOG);
-    appendRotatingJsonl(file, row);
-    return existsSync(file);
-  });
+  const writeLog = log ?? ((row) => appendLogRow(join(dir, CONTROL_LOG), row));
   let chain = Promise.resolve();
 
   function wasStarted(status, id, label, queuedAt) {

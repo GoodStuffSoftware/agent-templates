@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './isolate.mjs';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from 'node:http';
@@ -616,4 +616,19 @@ test('the queue refusal code full-run is turned into the same sentence', async (
   const r = await a.run(body(0, 'pause'));
   assert.equal(r.code, 'not-possible');
   assert.equal(r.message, "A full test run can't be paused or cancelled here.");
+});
+
+test('a log row that cannot be appended to an existing file stops every action that logs first', async () => {
+  const f = fixture();
+  mkdirSync(join(f.dir, 'control.jsonl')); // exists, but cannot be appended to
+  const a = createActions({ dir: f.dir, readStatus: () => ({ ok: true, queue: f.tickets, resources: [] }), now: () => T0 });
+  for (const b of [body(0, 'pause'), body(1, 'move-up'), { action: 'stop' }]) {
+    const r = await a.run(b);
+    assert.equal(r.code, 'log-failed', b.action);
+  }
+  assert.equal(f.side(ids[0], 'paused'), null);
+  assert.equal(existsSync(join(f.dir, 'operator-stop.json')), false);
+  // and a good folder still logs: the row read back is the row written
+  const g = fixture();
+  assert.equal((await createActions({ dir: g.dir, readStatus: () => ({ ok: true, queue: g.tickets, resources: [] }), now: () => T0 }).run(body(0, 'pause'))).ok, true);
 });

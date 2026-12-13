@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import './isolate.mjs';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from 'node:http';
@@ -357,4 +357,16 @@ test('a shared runtime group: ending more than one of its processes is refused w
   const plain = await createEnder({ outsideView: async () => view([proc(101, 1000), proc(102, 1001)]), kill: never })
     .prepare({ group: 'app:waiter', items: [{ pid: 101, start: 1000 }, { pid: 102, start: 1001 }] });
   assert.equal(plain.ok, true); assert.equal(plain.targets.length, 2);
+});
+
+test('end action: a log row that cannot be written to an existing file ends nothing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qa-end-'));
+  mkdirSync(join(dir, CONTROL_LOG)); // the log "exists", but no row can be appended to it
+  let kills = 0;
+  const ender = createEnder({ outsideView: async () => view([proc(101, 1000)]), kill: () => { kills += 1; return { ok: true }; } });
+  const a = createActions({ dir, readStatus: () => ({ ok: true, queue: [], resources: [] }), now: () => 5000, ender });
+  const out = await a.run({ action: 'end', items: [{ pid: 101, start: 1000 }] });
+  assert.equal(out.ok, false); assert.equal(out.code, 'log-failed');
+  assert.equal(kills, 0);
+  rmSync(dir, { recursive: true, force: true });
 });
