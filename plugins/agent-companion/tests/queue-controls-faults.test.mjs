@@ -26,7 +26,7 @@ function world(extra = {}) {
     dir, now: w.now, delay: w.delay, sleep: () => {}, isAlive: (p) => !w.dead.has(p), sampler: () => 0,
     budget: 8, cores: 8, staleMs: STALE, rules: NO_RULES, env: {}, legacyDir: join(dir, 'legacy'), log: () => {},
     registerExit: false, heartbeat: 'off', session: '', project: 'p', repo: 'r', worktree: dir,
-    freemem: () => 64 * 1024 ** 3, totalmem: () => 64 * 1024 ** 3, procStart: () => null, ...extra, ...o,
+    freemem: () => 64 * 1024 ** 3, totalmem: () => 64 * 1024 ** 3, procStart: () => 1_600_000_000_000, ...extra, ...o, // the wrapper's process started long before its ticket
   });
   w.start = (o = {}) => {
     w.t += 10;
@@ -129,6 +129,24 @@ test('freeze: an order set during the freeze is kept', async () => {
     assert.equal(a.st, 'started', 'the front job still goes first');
     assert.equal(b.st, 'waiting');
     a.lease.release();
+  } finally { w.done(); }
+});
+
+test('freeze: a number another program took over does not keep a dead ticket; the start time must fit the ticket', async () => {
+  const w = world();
+  try {
+    const holder = await acquireResources(w.opts({ resources: { r: 1 }, pid: 1 }));
+    const a = w.start({ resources: { r: 1 } });
+    await w.tick();
+    const id = w.idOf(a);
+    assert.equal(setTicketCancel(w.opts(), id).ok, true);
+    w.t += STALE + 1000;
+    // the process with that number started after the ticket was written: it is not the wrapper
+    resourceStatus(w.opts({ sweep: true, procStart: () => w.t - 1000 }));
+    assert.equal(existsSync(join(w.dir, `ticket-${id}.json`)), false, 'the dead ticket is swept at once, not kept for hours');
+    assert.equal(existsSync(join(w.dir, `ticket-${id}.cancel`)), false);
+    holder.release();
+    a.promise.catch(() => {});
   } finally { w.done(); }
 });
 

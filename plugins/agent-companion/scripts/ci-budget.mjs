@@ -724,8 +724,8 @@ function staleReason(ctx, e) {
 // call ctx.procStart (one process-table call). Returns { pid, startedAt } or null (unverified: the
 // stale rule releases it as before).
 const LIVE_SLACK_MS = 5000;
-function verifiedLive(ctx, e, ask) {
-  const file = join(ctx.dir, `lease-${e.id}.live`);
+function verifiedLive(ctx, e, ask, cacheFile) {
+  const file = cacheFile ?? join(ctx.dir, `lease-${e.id}.live`);
   const grant = num(e.startedAt) || num(e.createdAt);
   const fits = (s) => Number.isFinite(s) && s > 0 && grant > 0 && s <= grant + LIVE_SLACK_MS;
   const d = readJson(file);
@@ -1011,7 +1011,7 @@ function liveHold(ctx, file) {
 export const CTL_VERSION = 1;
 export const OPERATOR = 'operator';
 export const OPERATOR_STOP_GROUP = 'operator-stop'; // the reservation the queue app writes to stop new jobs (its own, never lifted by unreserve)
-const TICKET_SIDE_EXTS = ['paused', 'passed', 'shadow', 'order', 'cancel'];
+const TICKET_SIDE_EXTS = ['paused', 'passed', 'shadow', 'order', 'cancel', 'live'];
 const ticketSideFiles = (dir, id) => TICKET_SIDE_EXTS.map((x) => join(dir, `ticket-${id}.${x}`));
 // The ticket and every file next to it: the one place that knows the list (normal removal, sweep and put-back all use it).
 function dropTicketFiles(dir, id) {
@@ -1067,11 +1067,15 @@ function restoreCtl(ctx, id, cache) {
   return wrote;
 }
 // A ticket of a living wrapper that carries an operator control the sweep must not take (see readState).
-function ctlHolds(ctx, e) {
+// The pid must be the very process that queued the ticket (its start is no later than the ticket, as for a lease), not only a
+// number another program has taken over since: such a ticket is swept at once. The start is cached in ticket-<id>.live; only a
+// sweep (ask) calls the process table.
+function ctlHolds(ctx, e, ask) {
   if (!e.ctl && !e.paused) return false;
   if (!(e.cancel || e.paused || e.sortAt > 0 || e.front)) return false;
   const hb = Math.max(num(e.heartbeatAt), num(e.createdAt));
-  return ctx.now() - hb < MAX_PAUSE_MS;
+  if (!(ctx.now() - hb < MAX_PAUSE_MS)) return false;
+  return Boolean(verifiedLive(ctx, e, ask, join(ctx.dir, `ticket-${e.id}.live`)));
 }
 // The job's own entry among the tickets the sweep left out of the live list (stale, kept for a control on it).
 const ownStale = (state, id) => (state.stale ?? []).find((s) => s.type === 'ticket' && s.id === id) ?? null;
@@ -1283,7 +1287,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         staleEntries.push({ ...e, type: 'ticket', stale: why });
         // A frozen wrapper (live pid, stale heartbeat) keeps its ticket while the operator's cancel, pause or order is on it: the
         // sweep would take the file with the control, and the job would run on as if it had never been given. Up to the pause cap.
-        const keepControlled = why === 'heartbeat is stale' && ctlHolds(ctx, e);
+        const keepControlled = why === 'heartbeat is stale' && ctlHolds(ctx, e, reclaim);
         if (reclaim && !keepControlled) {
           if (dropFile(file, ...ticketSideFiles(ctx.dir, m[1]))) {
             reclaimed.push({ type: 'ticket', pid: e.pid, worktree: e.worktree, why });
