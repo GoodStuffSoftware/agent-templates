@@ -3,7 +3,7 @@
 // 3 context-over-150k does not count workers the plugin's own stop ended; 4 an open flag keeps its release and window.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import './isolate.mjs';
@@ -152,4 +152,45 @@ test('4 an open flag keeps the release, check and window it was measured on', ()
   const v17 = d.versions.find((v) => v.version === '1.0.17'); const v18 = d.versions.find((v) => v.version === '1.0.18');
   assert.deepEqual(v17.flags.map((x) => x.kind), ['no-final-status']); assert.deepEqual(v18.flags.map((x) => x.kind), ['context-over-150k']);
   assert.match(v17.flags[0].detail, /window 2026-03-01T10:00Z to 2026-03-01T12:00Z/);
+});
+
+// ---- 0.36.19 review fixes: a worker carried into a later window is counted once ----
+const chkAt = (nowMs, winFrom) => W.analyze({ T, nowMs, winFrom, telDir: tel, outageGapMinutes: 0 });
+
+test('8 a worker that ended without a status at one check and was resumed later is counted once, by the check it ended in', () => {
+  const A = T + 2 * HOUR; const B = A + 3 * HOUR;
+  // ended with a report and no status before A (its last record 20 minutes before A)
+  put('e', { blocks: [{ tool: 'Read' }, { text: 'Report, no status line.' }], t0: A - 100 * 60e3, last: 80 });
+  const c1 = chkAt(A, T).workers.since;
+  assert.equal(c1.finished, 1); assert.equal(c1.noStatusPct, 100);
+  // woken after A, answers without a status again: the transcript now runs past A
+  put('e', { blocks: [{ tool: 'Read' }, { text: 'Report, no status line.' }, { text: 'Answered again, still no status.' }], t0: A - 100 * 60e3, last: 150 });
+  const c2 = chkAt(B, A).workers.since;
+  assert.equal(c2.n, 0);
+  assert.equal(c2.finished, 0, 'already counted at the first check');
+});
+
+test('8b a worker still working at one check is still carried into the check it ends in', () => {
+  const A = T + 2 * HOUR; const B = A + 3 * HOUR;
+  put('k', { blocks: [{ tool: 'Read' }, { text: 'Done, no status line.' }], t0: A - 30 * 60e3, last: 150 });
+  const c2 = chkAt(B, A).workers.since;
+  assert.equal(c2.finished, 1);
+});
+
+test('9 hook signatures of a carried worker belong to the window it started in, once', () => {
+  const A = T + 2 * HOUR; const B = A + 3 * HOUR;
+  put('h', { blocks: [{ tool: 'Read' }, { text: 'Finished without a status.' }], t0: A - 30 * 60e3, last: 150 });
+  const sd = join(claude, 'projects', 'C--cnt', 'sess', 'subagents');
+  const at = (min) => new Date(A - 30 * 60e3 + min * 60e3).toISOString();
+  const rec = [
+    { type: 'assistant', timestamp: at(2), requestId: 'h-x', message: { role: 'assistant', model: 'claude-sonnet', usage: { input_tokens: 10, output_tokens: 5 }, content: [{ type: 'tool_use', id: 'h-bash', name: 'Bash', input: { command: 'x' } }] } },
+    { type: 'user', timestamp: at(3), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'h-bash', is_error: true, content: 'PreToolUse:Bash hook error: boom went the guard' }] } },
+  ];
+  // inserted before the final report so the worker still ends on its text
+  const fp = join(sd, 'agent-h.jsonl'); const L = readFileSync(fp, 'utf8').split('\n');
+  L.splice(L.length - 1, 0, ...rec.map((r) => JSON.stringify(r)));
+  writeFileSync(fp, L.join('\n'));
+  const c2 = chkAt(B, A);
+  assert.equal(c2.workers.since.finished, 1, 'its status joins this window');
+  assert.deepEqual(c2.hookSignatures.since, {}, 'its hook signatures stay with the window it started in');
 });

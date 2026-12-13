@@ -319,14 +319,14 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     let L; try { L = readFileSync(fp, 'utf8').split('\n'); } catch { continue; }
     let first = null; let u = 0; let peak = 0; let hook = 0; let terr = 0; let api = null; let apiOther = false; let usageAt = null; let endUsage = false; let txt = ''; let stLine = null; let probe = false; let seenUser = false; let lastT = 0; let tailBg = false;
     // The state at the start of this check's window (W0): was a status already given, was the last action a background job, when was the last record. A worker not final then is counted by the check it ends in.
-    let stBefore = false; let snapped = false; let tailBgBefore = false; let lastBefore = 0;
+    let stBefore = false; let snapped = false; let tailBgBefore = false; let lastBefore = 0; let tailEnd = false; let endedBefore = false;
     const bashIds = new Set(); const resIds = new Set(); let bash = 0; let refusal = 0; let bashFail = 0; const sigs = []; const hookRuns = new Set(); let hookTo = 0; const acts = []; const hdSeen = new Set();
     for (let li = 0; li < L.length; li++) {
       const l = L[li];
       if (!l) continue; let o; try { o = JSON.parse(l); } catch { continue; }
       if (o.timestamp && !first) first = Date.parse(o.timestamp);
       const tm = o.timestamp ? Date.parse(o.timestamp) : 0; if (tm > lastT) lastT = tm;
-      if (tm >= W0 && !snapped) { snapped = true; tailBgBefore = tailBg; }
+      if (tm >= W0 && !snapped) { snapped = true; tailBgBefore = tailBg; endedBefore = tailEnd; }
       if (tm > 0 && tm < W0 && tm > lastBefore) lastBefore = tm;
       const c = o.message?.content;
       if (o.type === 'user' && !seenUser) { seenUser = true; const t0 = typeof c === 'string' ? c : Array.isArray(c) ? (c.find((b) => b && b.type === 'text') || {}).text : ''; probe = PROBE_RE.test(String(t0 || '')); }
@@ -363,11 +363,12 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
           if (HARNESS_REFUSAL_RE.test(t)) refusal++; else if (!/^PreToolUse:/.test(t)) bashFail++;
         }
         // The report is the last assistant text or the SubagentHandback call's message (the harness delivers it as the result); a STATUS given earlier still counts when the worker was woken and answered without one.
+        if (o.type === 'assistant' && b.type === 'tool_use') tailEnd = false;
         if (o.type === 'assistant' && b.type === 'tool_use') tailBg = (b.name === 'Bash' && !!(b.input && b.input.run_in_background)) || b.name === 'Monitor';
         if (o.type === 'assistant' && (b.type === 'text' || (b.type === 'tool_use' && b.name === 'SubagentHandback'))) {
           const tx = b.type === 'text' ? b.text : b.input && b.input.message;
           // A report (text or handback) after a background job means the worker is no longer only waiting for it.
-          tailBg = false;
+          tailBg = false; tailEnd = true;
           if (typeof tx === 'string') { txt = tx; const m = STATUS_LINE_RE.exec(tx); if (m) { stLine = m[1].toLowerCase(); if (!(tm >= W0)) stBefore = true; } }
         }
         if (b.type === 'tool_result' && b.is_error) {
@@ -383,8 +384,9 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     // background job) is counted by the check it ends in, once: its status joins this window; its size, cost and Bash numbers stay with the window it started in.
     let carry = false;
     if (!w && first >= BT) {
-      if (!snapped) tailBgBefore = tailBg;
-      if (!stBefore && (lastT >= W0 || (tailBgBefore && W0 - lastBefore < WAIT_GRACE_MS))) { w = 'since'; carry = true; }
+      if (!snapped) { tailBgBefore = tailBg; endedBefore = tailEnd; }
+      // A worker whose last turn before W0 was a report (no status) had ended: the check before counted it, so a later wake-up does not carry it again.
+      if (!stBefore && ((lastT >= W0 && !endedBefore) || (tailBgBefore && W0 - lastBefore < WAIT_GRACE_MS))) { w = 'since'; carry = true; }
     }
     if (!w || inHold(first)) continue;
     const norm = (v) => (v === 'failed' ? 'fail' : v);
@@ -521,12 +523,13 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     const W = { since: [], base: [] }; const sig = { since: {}, base: {} }; const sigEv = { since: {}, base: {} };
     for (const x of WR) {
       if (x.w === 'since' && vf != null && workerVer(x).v !== vf) continue;
-      W[x.w].push(x); for (const k of x.sigs) sigEv[x.w][k] = (sigEv[x.w][k] || 0) + 1; for (const k of new Set(x.sigs)) sig[x.w][k] = (sig[x.w][k] || 0) + 1;
+      // A carried worker's hook signatures stay with the window it started in (that check counted them); its status alone joins this one.
+      W[x.w].push(x); if (x.carry) continue; for (const k of x.sigs) sigEv[x.w][k] = (sigEv[x.w][k] || 0) + 1; for (const k of new Set(x.sigs)) sig[x.w][k] = (sig[x.w][k] || 0) + 1;
     }
     out.workers = {}; out.bash = {};
     // With an outage the worker metrics leave its workers out, the usage numbers keep every worker (the spend happened).
     const WU = { since: [], base: [] };
-    if (outages || noSpawnRow) for (const x of WRall) { if (x.w === 'since' && vf != null && workerVer(x).v !== vf) continue; WU[x.w].push(x); }
+    if (outages || noSpawnRow) for (const x of WRall) { if (x.carry || (x.w === 'since' && vf != null && workerVer(x).v !== vf)) continue; WU[x.w].push(x); }
     for (const w of ['since', 'base']) {
       const cw = W[w].filter((x) => !x.ex && !x.carry);
       const bn = sum(cw, (x) => x.bash); const rf = sum(cw, (x) => x.refusal); const bf = sum(cw, (x) => x.bashFail);
