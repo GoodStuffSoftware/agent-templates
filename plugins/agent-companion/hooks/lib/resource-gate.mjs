@@ -36,7 +36,7 @@ import { spawnSync } from 'node:child_process';
 import { basename, dirname, join, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isCloudSession } from './context.mjs';
-import { approvedPushClass, entryName, lightPushDir } from './push-approval.mjs';
+import { approvedPushClass, entryName, lightPushDir, repoKey } from './push-approval.mjs';
 import { holdDenyMessage } from './release-watch-state.mjs';
 import { vitestOwnLimit, commandLineLimit } from './vitest-config.mjs';
 export const HEAVY_DENY_PREFIX = 'Heavy command ('; // the deny text starts with it; designed-denies.mjs lists it
@@ -1254,20 +1254,42 @@ export function rewriteNote(weight, classes) {
   return t.length <= REWRITE_NOTE_MAX ? t : make(classes.join(', ')).slice(0, REWRITE_NOTE_MAX);
 }
 
-/** One line for a push that takes the slot because its approval no longer holds, with the command that approves it again. */
+/** One line for a push that takes the slot because its approval no longer holds, with the command that approves it again when that would help. */
 export function staleApprovalNote(stale, launcher, { short = false } = {}) {
-  if (short) {
-    // The rewrite note is capped (REWRITE_NOTE_MAX): the reason, cut to fit, and where the approve command is.
-    const tail = ' Approve again with push-light (see "Light pushes" in docs/resource-queue.md).';
-    const head = `Queued as push-gate: ${stale.reason === 'changed' ? 'an approved file changed' : stale.reason === 'hook' ? 'the pre-push hook is not an approved file' : 'the approval entry is damaged'}.`;
-    return `${head}${tail}`.slice(0, REWRITE_NOTE_MAX);
-  }
   const q = (t) => (/^[\w@%+=:,./-]+$/.test(t) ? t : `'${String(t).replace(/'/g, `'\\''`)}'`);
   const files = [...new Set([...(stale.files ?? []), ...(stale.hookKey ? [stale.hookKey] : [])])];
-  const what = stale.reason === 'changed' ? `an approved file changed (${stale.changed.slice(0, 3).join(', ')}${stale.changed.length > 3 ? `, +${stale.changed.length - 3} more` : ''})`
+  const again = `Approve again: node ${q(launcher)} push-light ${q(stale.repo)} ${files.length ? files.map(q).join(' ') : '<file>...'}`;
+  const list = (ks) => `${ks.slice(0, 3).join(', ')}${ks.length > 3 ? `, +${ks.length - 3} more` : ''}`;
+  const where = { main: 'in the main checkout', worktree: 'in this worktree', both: 'in the main checkout and this worktree' };
+  const SHORT_TAIL = ' Approve again with push-light (see "Light pushes" in docs/resource-queue.md).';
+  const cap = (head, tail) => `${head}${tail}`.slice(0, REWRITE_NOTE_MAX);
+  if (stale.reason === 'gitmodules') {
+    const at = { worktree: 'this worktree has', main: 'the main checkout has', both: 'the main checkout and this worktree have' }[stale.in] ?? 'the repository has';
+    return short ? cap('Queued as push-gate: .gitmodules found.', ' A push may run submodule hooks; approving cannot help.') : `Queued as push-gate: ${at} a .gitmodules file, so a push may run submodule hooks and cannot be light. Approving again cannot change that.`;
+  }
+  if (stale.reason === 'hook' && !stale.hookKey && stale.where) {
+    const other = stale.where === 'other-worktree';
+    return short ? cap(`Queued as push-gate: the pre-push hook ${other ? 'belongs to another worktree' : 'is outside the approved files'}.`, ' Approving again cannot help.')
+      : `Queued as push-gate: the pre-push hook git runs ${other ? 'lies in another linked worktree' : 'lies outside this repository, or could not be placed in it'}, so it cannot be approved. Approving again cannot change that.`;
+  }
+  if (stale.shared) {
+    const is = stale.issues ?? [];
+    const kinds = [...new Set(is.map((i) => i.issue))];
+    const what = kinds.length === 1 && kinds[0] === 'missing' ? 'an approved file is missing' : kinds.length === 1 && kinds[0] === 'unreadable' ? 'an approved file cannot be read' : 'an approved file changed';
+    const first = is[0] ?? { in: 'both' };
+    const detail = is.map((i) => `${i.key} ${where[i.in]}`);
+    const fix = stale.again ? again : 'Approving again would not fix this: this branch has a different version of the file, so it keeps the slot until the worktree and the main checkout agree.';
+    if (short) return cap(`Queued as push-gate: ${what} ${where[first.in]}.`, stale.again ? SHORT_TAIL : ' Approving again would not help: this branch differs.');
+    return `Queued as push-gate: ${what} (${list(detail)}). ${fix}`;
+  }
+  if (short) {
+    const head = `Queued as push-gate: ${stale.reason === 'changed' ? 'an approved file changed' : stale.reason === 'hook' ? 'the pre-push hook is not an approved file' : 'the approval entry is damaged'}.`;
+    return cap(head, SHORT_TAIL);
+  }
+  const what = stale.reason === 'changed' ? `an approved file changed (${list(stale.changed)})`
     : stale.reason === 'hook' ? `the pre-push hook (${stale.hookKey ?? 'unknown'}) is not among the approved files`
     : 'the pushGate.repos entry is damaged';
-  return `Queued as push-gate: ${what}. Approve again: node ${q(launcher)} push-light ${q(stale.repo)} ${files.length ? files.map(q).join(' ') : '<file>...'}`;
+  return `Queued as push-gate: ${what}. ${again}`;
 }
 
 const boxOf = (rules, id) => {
@@ -1332,7 +1354,15 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
       const where = dir && repoOf(ctx, dir);
       if (!where || entryName(rules, where.repo) === undefined) return h;
       const real = gitPrePushHook(ctx, dir);
-      if (!real || ctx.exists(join(real.repo, '.gitmodules'))) return h; // submodules may run their own hooks on a push
+      if (!real) return h;
+      // submodules may run their own hooks on a push: a .gitmodules file in the main checkout or in the tree being pushed keeps the slot
+      const linked = repoKey(real.base) !== repoKey(real.repo);
+      const subMain = ctx.exists(join(real.repo, '.gitmodules'));
+      const subTree = linked && ctx.exists(join(real.base, '.gitmodules'));
+      if (subMain || subTree) {
+        if (!stale) stale = { repo: toSlash(real.repo), reason: 'gitmodules', files: [], in: !linked ? 'repo' : subMain && subTree ? 'both' : subMain ? 'main' : 'worktree' };
+        return h;
+      }
       const d = approvedPushClass(rules, real, { read });
       if (d.stale && !stale) stale = d.stale;
       return d.class === h.class ? h : { ...h, class: d.class };

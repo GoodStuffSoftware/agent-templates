@@ -7,11 +7,13 @@
 //
 // Entry: { "class": "push-light", "files": { "<path inside the tree>": "<sha256>" } }. A path under `.git/` is read from the
 // main checkout (a hook in the shared git dir); every other path from the tree the push runs in.
-// Runs on every push: a few file reads, no scanning. Any error means push-gate.
+// A push from a linked worktree can run the main checkout's hook (core.hooksPath set to an absolute path there). The approval then
+// holds only while every listed file matches in BOTH the main checkout and the worktree (see sharedHook below).
+// Runs on every push: a few file reads, no scanning, no process. Any error means push-gate.
 
 import { createHash } from 'node:crypto';
-import { isAbsolute, join, relative, resolve } from 'node:path';
-import { existsSync, readFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 
 export const APPROVED_CLASS = 'push-light';
 const HEX = /^[0-9a-f]{64}$/;
@@ -179,6 +181,55 @@ export function lightPushDir(command, cwd, shell = 'bash', env = process.env) {
   } catch { return null; }
 }
 
+const inside = (rel) => Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel);
+const isGitKey = (k) => k === '.git' || k.startsWith('.git/');
+const realFs = {
+  real: (p) => realpathSync.native(p),
+  isDir: (p) => { try { return statSync(p).isDirectory(); } catch { return false; } },
+  isFile: (p) => { try { return statSync(p).isFile(); } catch { return false; } },
+  exists: (p) => existsSync(p),
+};
+
+/**
+ * { R, B } (real paths of the main checkout and the worktree) when `base` is a linked worktree of `repo`, else null. The link is
+ * checked from both ends: the worktree's `.git` file names a folder under the main checkout's `.git/worktrees`, and that folder's
+ * `gitdir` file names the worktree's `.git` file back. A `.git` file that points elsewhere fails.
+ */
+function linkedWorktree({ base, repo }, x, read) {
+  const R = x.real(repo);
+  const B = x.real(base);
+  if (repoKey(R) === repoKey(B) || !x.isDir(join(R, '.git'))) return null;
+  const dotGit = join(B, '.git');
+  if (!x.isFile(dotGit)) return null;
+  const m = /^gitdir:\s*(.+?)\s*$/m.exec(String(read(dotGit)));
+  if (!m) return null;
+  const own = x.real(isAbsolute(m[1]) ? m[1] : resolve(B, m[1]));
+  if (repoKey(dirname(own)) !== repoKey(x.real(join(R, '.git', 'worktrees')))) return null;
+  const back = String(read(join(own, 'gitdir'))).trim();
+  if (!back || repoKey(x.real(isAbsolute(back) ? back : resolve(own, back))) !== repoKey(x.real(dotGit))) return null;
+  return { R, B };
+}
+
+/**
+ * The hook git runs for a worktree push when it lies in the main checkout of the same repository: { key, R, B } (key relative to
+ * the main checkout), or { where } ('outside': not in this repository's main checkout, or not provably so; 'other-worktree': in
+ * another linked worktree that lives inside the main checkout's folder). A hook reached through a link out of the checkout, or into
+ * the worktree itself, is 'outside'.
+ */
+function sharedHook(push, x, read) {
+  try {
+    const t = linkedWorktree(push, x, read);
+    if (!t) return { where: 'outside' };
+    const H = x.real(push.hookFile);
+    const rel = relative(t.R, H);
+    if (!inside(rel) || inside(relative(t.B, H))) return { where: 'outside' };
+    const key = slash(rel);
+    if (isGitKey(key)) return { where: 'outside' }; // the shared .git/hooks is fileKey's case
+    for (let d = dirname(H); inside(relative(t.R, d)); d = dirname(d)) if (x.exists(join(d, '.git'))) return { where: 'other-worktree' };
+    return { key, ...t };
+  } catch { return { where: 'outside' }; }
+}
+
 const boxOf = (rules, id) => { const c = (rules?.classes ?? []).find((x) => x.id === id); return c ? Math.trunc(c.box ?? 0) : 0; };
 
 /**
@@ -186,7 +237,8 @@ const boxOf = (rules, id) => { const c = (rules?.classes ?? []).find((x) => x.id
  * (or on any error), { class: <id> } when the approval holds, and { class: 'push-gate', stale: { repo, reason, files, ... } } when
  * an entry exists but no longer holds (reason 'changed' with `changed`, 'hook' with `hookKey`, or 'damaged').
  */
-export function approvedPushClass(rules, push, { read, platform = process.platform } = {}) {
+export function approvedPushClass(rules, push, { read, platform = process.platform, fs = realFs } = {}) {
+  const rd = read ?? ((f) => readFileSync(f, 'utf8'));
   const keep = { class: 'push-gate' };
   try {
     const repos = rules?.pushGate?.repos;
@@ -202,12 +254,57 @@ export function approvedPushClass(rules, push, { read, platform = process.platfo
     const id = entry?.class;
     if (typeof id !== 'string' || !id || id === 'push-gate' || boxOf(rules, id) < 1 || !keys.length
       || keys.some((k) => !k || isAbsolute(k) || /(^|[\\/])\.\.([\\/]|$)/.test(k) || typeof files[k] !== 'string' || !HEX.test(files[k]))) return stale('damaged', { files: keys });
-    const hookKey = fileKey(push.hookFile, push);
-    if (!hookKey || !keys.includes(hookKey)) return stale('hook', { files: keys, hookKey });
+    let hookKey = fileKey(push.hookFile, push);
+    let tree = null; // set when the hook lies in the main checkout and the push comes from a linked worktree
+    if (!hookKey) {
+      if (!push.repo || repoKey(push.repo, win) === repoKey(push.base, win)) return stale('hook', { files: keys, hookKey: null }); // not a linked worktree
+      const s = sharedHook(push, fs, rd);
+      if (!s.key) return stale('hook', { files: keys, hookKey: null, where: s.where });
+      hookKey = s.key;
+      tree = s;
+    }
+    if (!keys.includes(hookKey)) return stale('hook', { files: keys, hookKey });
+    if (tree) return sharedDecision(id, keys, files, push, tree, fs, rd, stale);
     const changed = [];
     for (const k of keys) {
       try { if (fingerprint(keyPath(k, push), read) !== files[k]) changed.push(k); } catch { changed.push(k); }
     }
     return changed.length ? stale('changed', { files: keys, changed }) : { class: id };
   } catch { return keep; }
+}
+
+/**
+ * The decision when the hook is in the main checkout and the push is from a linked worktree: every approved file must match its
+ * fingerprint in the main checkout AND in the worktree (an entry under `.git/` in the main checkout only). Each file that does
+ * not goes into `issues` as { key, issue: 'changed' | 'missing' | 'unreadable', in: 'main' | 'worktree' | 'both', fixable }.
+ * `fixable` is true when approving again would make the next push light: the main checkout's copy is the one that moved and the
+ * worktree already has that same content. `again` is true when every issue is fixable.
+ */
+function sharedDecision(id, keys, files, push, { R, B }, fs, rd, stale) {
+  const probe = (root, realRoot, k) => {
+    const p = join(root, k);
+    try {
+      if (!inside(relative(realRoot, fs.real(p)))) return { s: 'unreadable' }; // a link out of the tree
+      return { s: 'ok', fp: fingerprint(p, rd) };
+    } catch (e) { return { s: e?.code === 'ENOENT' ? 'missing' : 'unreadable' }; }
+  };
+  const issues = [];
+  for (const k of keys) {
+    const m = probe(push.repo, R, k);
+    const w = isGitKey(k) ? m : probe(push.base, B, k);
+    const bad = (r) => r.s !== 'ok' || r.fp !== files[k];
+    const inMain = bad(m);
+    const inWt = bad(w);
+    if (!inMain && !inWt) continue;
+    const at = inMain && inWt ? 'both' : inMain ? 'main' : 'worktree';
+    const worst = [inMain ? m : null, inWt ? w : null].filter(Boolean);
+    const kind = worst.some((r) => r.s === 'unreadable') ? 'unreadable' : worst.some((r) => r.s === 'missing') ? 'missing' : 'changed';
+    const fixable = kind === 'changed' && inMain && m.s === 'ok' && w.s === 'ok' && m.fp === w.fp;
+    issues.push({ key: k, issue: kind, in: at, fixable });
+  }
+  if (!issues.length) return { class: id };
+  const kinds = new Set(issues.map((i) => i.issue));
+  return stale(kinds.size === 1 && kinds.has('missing') ? 'missing' : 'changed', {
+    files: keys, changed: issues.map((i) => i.key), shared: true, issues, again: issues.every((i) => i.fixable),
+  });
 }

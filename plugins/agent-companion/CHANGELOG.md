@@ -2,6 +2,14 @@
 
 All notable changes to the `agent-companion` plugin. Dates are UTC.
 
+## 0.36.19 — 2026-12-13
+
+**Fixed: a push from a worktree can now be light when the repository's hook is in the main checkout.** Nothing to do on your side.
+
+- **The approval holds across both trees.** When `core.hooksPath` points at the main checkout and you push from a linked worktree, the push takes `push-light` while every approved file matches in the main checkout and in the worktree. Before, it was refused with "the pre-push hook is not an approved file", and approving again could not help.
+- **Everything else still takes the slot.** A hook in another worktree (even one inside the main checkout's folder), outside the repository or behind a link, a changed or missing file in either place, a worktree whose `.git` file points elsewhere, and a `.gitmodules` file in either tree.
+- **The note says where and whether approving helps.** It names the cause (outside the approved files, changed in the worktree, changed in the main checkout, missing, `.gitmodules`) and gives the approve command only when approving again would make the next push light.
+
 ## 0.36.18 — 2026-12-13
 
 **Removed: four features that never showed a saving.** Nothing to do on your side.

@@ -1,0 +1,222 @@
+// pushGate.repos from a linked worktree whose pre-push hook lies in the MAIN checkout (core.hooksPath set to an absolute path there).
+// Real temporary git repositories and worktrees, through the gate's public entry point (gateDecision). Nothing touches the real ~/.claude.
+import './isolate.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, symlinkSync, cpSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { cli } from '../scripts/resource-queue.mjs';
+import { gateDecision } from '../hooks/lib/resource-gate.mjs';
+import { approvedPushClass } from '../hooks/lib/push-approval.mjs';
+
+const slash = (p) => p.replace(/\\/g, '/');
+const HOOK = '#!/bin/sh\nnpm run check\n';
+const CHECK = 'console.log("lint and unit checks");\n';
+const FILES = ['.githooks/pre-push', 'scripts/check.mjs'];
+
+const git = (cwd, ...args) => {
+  const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8', windowsHide: true });
+  assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+};
+
+/** A main checkout with core.hooksPath set to an absolute path into it, a worktree beside it and one inside its folder. */
+function setup({ hooksPath = 'main' } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'push-wt-'));
+  const repo = join(root, 'app');
+  mkdirSync(join(repo, '.githooks'), { recursive: true });
+  mkdirSync(join(repo, 'scripts'), { recursive: true });
+  git(root, 'init', '-q', repo);
+  writeFileSync(join(repo, '.githooks', 'pre-push'), HOOK);
+  writeFileSync(join(repo, 'scripts', 'check.mjs'), CHECK);
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-q', '-m', 'init');
+  if (hooksPath === 'main') git(repo, 'config', 'core.hooksPath', join(repo, '.githooks'));
+  const wt = join(root, 'wt');
+  const inner = join(repo, '.claude', 'worktrees', 'inner');
+  git(repo, 'worktree', 'add', '-q', '-b', 'side', wt);
+  git(repo, 'worktree', 'add', '-q', '-b', 'inner', inner);
+  const rulesFile = join(root, 'home', 'resource-rules.json');
+  return { root, repo, wt, inner, rulesFile, env: { AC_RESOURCE_RULES: rulesFile, AGENT_COMPANION_HOME_OVERRIDE: join(root, 'home') } };
+}
+const cleanup = (s) => rmSync(s.root, { recursive: true, force: true });
+
+async function approve(s, files = FILES) {
+  const out = []; const err = [];
+  const code = await cli(['push-light', s.repo, ...files], { env: s.env, out: (l) => out.push(l), err: (l) => err.push(l), cwd: s.root });
+  assert.equal(code, 0, err.join('\n'));
+}
+const rulesOf = (s) => {
+  const user = existsSync(s.rulesFile) ? JSON.parse(readFileSync(s.rulesFile, 'utf8')) : {};
+  return { classes: [{ id: 'push-gate', box: 8 }, { id: 'push-light', box: 2 }], claudeHome: join(s.root, 'home'), ...user };
+};
+const push = (s, cwd, mode = 'deny') => gateDecision('git push', { cwd, mode, env: s.env, rulesInline: rulesOf(s) });
+const gated = (d) => assert.deepEqual(d.classes, ['push-gate'], d.text);
+
+test('hook in the main checkout, everything matching: light from a worktree beside it and one inside its folder', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    assert.deepEqual((await push(s, s.repo)).classes, ['push-light']);
+    assert.deepEqual((await push(s, s.wt)).classes, ['push-light']);
+    assert.deepEqual((await push(s, s.inner)).classes, ['push-light']);
+    // a Windows path in another letter case is the same folder
+    if (process.platform === 'win32') {
+      const up = s.wt.replace(/^(.:\\)(.*)$/, (_, a, b) => a.toUpperCase() + b.toUpperCase());
+      assert.deepEqual((await push(s, up)).classes, ['push-light']);
+    }
+  } finally { cleanup(s); }
+});
+
+test('a script changed in the worktree keeps the slot and the note says where, without an approve command', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    writeFileSync(join(s.wt, 'scripts', 'check.mjs'), `${CHECK}// edited\n`);
+    const d = await push(s, s.wt);
+    gated(d);
+    assert.match(d.text, /an approved file changed \(scripts\/check\.mjs in this worktree\)/);
+    assert.match(d.text, /this branch has a different version/);
+    assert.doesNotMatch(d.text, /Approve again:/);
+    const rw = await push(s, s.wt, 'rewrite');
+    assert.ok(rw.text.length <= 160 && /in this worktree/.test(rw.text) && !/Approve again/.test(rw.text), rw.text);
+    assert.deepEqual((await push(s, s.inner)).classes, ['push-light']);
+  } finally { cleanup(s); }
+});
+
+test('the hook or a script changed in the main checkout keeps the slot; approving again helps only when the worktree already has that content', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    writeFileSync(join(s.repo, '.githooks', 'pre-push'), `${HOOK}npx playwright test\n`);
+    const d = await push(s, s.wt);
+    gated(d);
+    assert.match(d.text, /an approved file changed \(\.githooks\/pre-push in the main checkout\)/);
+    assert.doesNotMatch(d.text, /Approve again:/); // the worktree still has the old hook
+    // the worktree takes the same change: now approving again would make the next push light
+    writeFileSync(join(s.wt, '.githooks', 'pre-push'), `${HOOK}npx playwright test\n`);
+    const e = await push(s, s.wt);
+    gated(e);
+    assert.match(e.text, /\.githooks\/pre-push in the main checkout and this worktree/);
+    assert.match(e.text, /Approve again: node .*push-light /);
+    await approve(s);
+    assert.deepEqual((await push(s, s.wt)).classes, ['push-light']);
+  } finally { cleanup(s); }
+});
+
+test('a script missing in the worktree, or in the main checkout, keeps the slot and the note says missing', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    rmSync(join(s.wt, 'scripts', 'check.mjs'));
+    const d = await push(s, s.wt);
+    gated(d);
+    assert.match(d.text, /an approved file is missing \(scripts\/check\.mjs in this worktree\)/);
+    assert.doesNotMatch(d.text, /Approve again:/);
+    rmSync(join(s.repo, 'scripts', 'check.mjs'));
+    const e = await push(s, s.inner);
+    gated(e);
+    assert.match(e.text, /an approved file is missing \(scripts\/check\.mjs in the main checkout\)/);
+  } finally { cleanup(s); }
+});
+
+test('a hook that belongs to another worktree inside the main checkout folder keeps the slot', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    git(s.repo, 'config', 'core.hooksPath', join(s.inner, '.githooks'));
+    const d = await push(s, s.wt);
+    gated(d);
+    assert.match(d.text, /lies in another linked worktree/);
+    assert.doesNotMatch(d.text, /Approve again/);
+    // from the worktree that owns the hook, the hook is its own tree's file: as before
+    assert.deepEqual((await push(s, s.inner)).classes, ['push-light']);
+  } finally { cleanup(s); }
+});
+
+test('a hook outside the repository keeps the slot', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    const hp = join(s.root, 'hp');
+    mkdirSync(hp);
+    writeFileSync(join(hp, 'pre-push'), HOOK);
+    git(s.repo, 'config', 'core.hooksPath', hp);
+    const d = await push(s, s.wt);
+    gated(d);
+    assert.match(d.text, /lies outside this repository/);
+    assert.doesNotMatch(d.text, /Approve again/);
+  } finally { cleanup(s); }
+});
+
+test('.gitmodules in the worktree only, or in the main checkout only, keeps the slot and the note names it', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    writeFileSync(join(s.wt, '.gitmodules'), '');
+    const d = await push(s, s.wt);
+    gated(d);
+    assert.match(d.text, /this worktree has a \.gitmodules file/);
+    assert.match(d.text, /cannot change that/);
+    assert.deepEqual((await push(s, s.inner)).classes, ['push-light']);
+    rmSync(join(s.wt, '.gitmodules'));
+    writeFileSync(join(s.repo, '.gitmodules'), '');
+    const e = await push(s, s.wt);
+    gated(e);
+    assert.match(e.text, /the main checkout has a \.gitmodules file/);
+  } finally { cleanup(s); }
+});
+
+test('a worktree whose .git file points elsewhere keeps the slot', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    // a copy of the worktree's folder: its .git file still names the real worktree's admin folder, which names the real folder back
+    const fake = join(s.root, 'fake');
+    cpSync(s.wt, fake, { recursive: true });
+    assert.deepEqual((await push(s, s.wt)).classes, ['push-light']);
+    gated(await push(s, fake));
+    // the unit check, with git out of the picture
+    const entry = JSON.parse(readFileSync(s.rulesFile, 'utf8'));
+    const real = approvedPushClass({ ...rulesOf(s), pushGate: entry.pushGate }, { repo: s.repo, base: fake, hookFile: join(s.repo, '.githooks', 'pre-push') });
+    assert.equal(real.class, 'push-gate');
+    assert.equal(real.stale.reason, 'hook');
+  } finally { cleanup(s); }
+});
+
+test('a link out of the worktree that stands in for an approved file keeps the slot', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    const elsewhere = join(s.root, 'elsewhere');
+    mkdirSync(elsewhere);
+    writeFileSync(join(elsewhere, 'check.mjs'), CHECK); // same content, outside the tree
+    rmSync(join(s.wt, 'scripts'), { recursive: true });
+    symlinkSync(elsewhere, join(s.wt, 'scripts'), 'junction');
+    const d = await push(s, s.wt);
+    gated(d);
+    assert.match(d.text, /cannot be read \(scripts\/check\.mjs in this worktree\)/);
+  } finally { cleanup(s); }
+});
+
+test('relative core.hooksPath and the shared .git/hooks behave as before', async () => {
+  const s = setup();
+  try {
+    git(s.repo, 'config', 'core.hooksPath', '.githooks'); // relative: git runs the hook of the tree it is run from
+    await approve(s);
+    assert.deepEqual((await push(s, s.wt)).classes, ['push-light']);
+    writeFileSync(join(s.wt, 'scripts', 'check.mjs'), `${CHECK}// edited\n`);
+    const d = await push(s, s.wt);
+    gated(d);
+    assert.match(d.text, /an approved file changed \(scripts\/check\.mjs\)\. Approve again: /); // the earlier wording
+    git(s.repo, 'config', '--unset', 'core.hooksPath');
+    mkdirSync(join(s.repo, '.git', 'hooks'), { recursive: true });
+    writeFileSync(join(s.repo, '.git', 'hooks', 'pre-push'), HOOK);
+    writeFileSync(join(s.wt, 'scripts', 'check.mjs'), CHECK);
+    await approve(s, ['.git/hooks/pre-push', 'scripts/check.mjs']);
+    assert.deepEqual((await push(s, s.wt)).classes, ['push-light']);
+    writeFileSync(join(s.repo, '.git', 'hooks', 'pre-push'), `${HOOK}npx playwright test\n`);
+    gated(await push(s, s.wt));
+  } finally { cleanup(s); }
+});
