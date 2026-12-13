@@ -236,7 +236,7 @@ try {
     const bmode = busyLoopMode(optNoHoldout('poll_guard_busy_loop', 'deny'));
     const wd = bmode === 'off' ? null : waitLoopDeny(input.command, 'bash', { monitor: true });
     if (wd) {
-      const reason = loopDenyReason(wd.kind, process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url)), { tool: 'Monitor' });
+      const reason = loopDenyReason(wd.kind, process.env.CLAUDE_PLUGIN_ROOT || fileURLToPath(new URL('..', import.meta.url)), { tool: 'Monitor', worker: callerIsSubagent(p) });
       if (bmode === 'warn') {
         try { recordDenial('poll-guard', p, `monitor-loop ${wd.kind}: Monitor`, 'warn'); } catch { /* telemetry never blocks */ }
         hint(reason);
