@@ -48,6 +48,7 @@ import { makeScrubber } from './lib/scrub.mjs';
 import { checkWindowDrift, settingForms } from './lib/cache-advisor.mjs';
 import { stateDir as advisorStateDir } from '../hooks/lib/context.mjs';
 import { sessionStartOverflow, overflowLine } from '../hooks/lib/rules.mjs';
+import { promptAuditFindings, findingDetail, NEVER_REPEAT_DAYS } from './lib/prompt-audit.mjs';
 import { checkRepoCiStatus, githubOwnerRepoFromUrl, repoCacheKey } from './lib/ci-status.mjs';
 import { STREAK_FILE, attendedCoverage } from '../hooks/lib/delegation.mjs';
 import { collect as collectCopies, staleBeyondGrace, STALE_GRACE_MS, strayCopies, STRAY_RULE } from './version.mjs';
@@ -754,6 +755,29 @@ try {
       'manual-check');
   }
 } catch { /* fail open */ }
+
+// --- 3b4. Prompt texts due for an audit ------------------------------------------
+// The texts that steer every session (standing rules, the orchestration skill, CLAUDE.md files, plugin skills) get audited on a
+// cadence kept as plain data in scripts/lib/prompt-audit.mjs: after each plugin release or 30 days for the rules and the
+// orchestration skill, when a new model family ships for CLAUDE.md files and plugin skills. Reports which set is due and why,
+// names `/doctor prompt-audit <path>`, and runs nothing. A set whose files are not on this machine is skipped. A set with no
+// record of an audit is "never audited", said at most once a week (baseline.promptAuditNeverSaid keeps that clock). The
+// operator records an audit with `scout-ack.mjs prompt-audited <set>`.
+{
+  const said = { ...(baseline.promptAuditNeverSaid && typeof baseline.promptAuditNeverSaid === 'object' ? baseline.promptAuditNeverSaid : {}) };
+  try {
+    const nowT = nowDate();
+    for (const f of promptAuditFindings({ now: nowT })) {
+      if (f.never) {
+        const last = Date.parse(said[f.id]);
+        if (Number.isFinite(last) && nowT.getTime() - last < NEVER_REPEAT_DAYS * 86400000) continue;
+        said[f.id] = nowT.toISOString();
+      }
+      sig('prompt_audit_due', findingDetail(f), 'manual-check');
+    }
+  } catch { /* advisory: never block the scout */ }
+  next.promptAuditNeverSaid = said;
+}
 
 // --- 3c. Session churn (offline aggregate) ---------------------------------
 // session-churn.jsonl is written by `transcript-harvest.mjs --churn`
