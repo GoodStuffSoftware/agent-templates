@@ -118,7 +118,7 @@ export function openWindow(url, { spawnFn = spawn, ...plan } = {}) {
 
 /** Start the server with the real reader, view and outside sampler. Returns the server handle. */
 export async function startWired({ env = process.env, startServer = null, startHelper = null } = {}) {
-  const [{ resourceStatus }, serverMod] = await Promise.all([
+  const [{ resourceStatus, resolveBudgetConfig, overloadThreshold }, serverMod] = await Promise.all([
     import('./ci-budget.mjs'),
     startServer ? Promise.resolve({ startQueueServer: startServer }) : importLib('server.mjs'),
   ]);
@@ -134,9 +134,15 @@ export async function startWired({ env = process.env, startServer = null, startH
   // view.mjs and outside.mjs are separate modules: a missing one is a clear message on the page, not a crash.
   let viewMod = null; let viewErr = null;
   try { viewMod = await importLib('view.mjs'); } catch (e) { viewErr = e; }
+  // The queue's own load limit (overloadThreshold: fewer than `reserve` cores idle, or `loadPct` percent busy), from the same configuration it reads.
+  const nCores = cpus().length;
+  let loadLimit = null;
+  try { loadLimit = overloadThreshold(resolveBudgetConfig(env, { cores: nCores })); } catch { loadLimit = null; }
+  let latch = null;
   const buildView = (status) => {
     if (!viewMod?.buildQueueView) throw new Error(`the queue view is not available (${viewErr?.message ?? 'view.mjs has no buildQueueView'})`);
-    return viewMod.buildQueueView({ status, busyCores: lastBusy, cores: cpus().length, now: Date.now() });
+    latch ??= viewMod.createFullLatch?.() ?? null; // one for the server: a second window sees the same line
+    return viewMod.buildQueueView({ status, busyCores: lastBusy, cores: nCores, now: Date.now(), loadLimit, latch });
   };
 
   let outside = null;

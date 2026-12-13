@@ -14,7 +14,7 @@
   const $ = (id) => document.getElementById(id);
   const ui = {
     live: $('live'), updated: $('updated'), banner: $('banner'),
-    boxText: $('box-text'), boxBar: $('box-bar'), cpuText: $('cpu-text'), cpuBar: $('cpu-bar'), cpuNote: $('cpu-note'),
+    boxText: $('box-text'), fullLine: $('full-line'), boxBar: $('box-bar'), cpuText: $('cpu-text'), cpuBar: $('cpu-bar'), cpuNote: $('cpu-note'),
     named: $('named'), namedEmpty: $('named-empty'),
     running: $('running'), runningEmpty: $('running-empty'), runningCount: $('running-count'),
     waiting: $('waiting'), waitingEmpty: $('waiting-empty'), waitingCount: $('waiting-count'),
@@ -352,14 +352,23 @@
     const free = num(box.free);
     const lost = num(box.lost) || 0;
     if (cap === null || held === null) {
+      app.boxSig = null;
       setText(ui.boxText, 'Not known');
       renderBar(ui.boxBar, [], 1);
     } else {
       const waiting = Array.isArray(view.waiting) ? view.waiting.length : 0;
-      setText(ui.boxText, `${held} of ${cap} slots in use`);
-      const dim = el('span', 'dim', `  ${free === null ? '' : `${free} free`}${lost > 0 ? `, ${plural(lost, 'slot', 'slots')} lost to work outside the queue` : ''}${waiting ? `, ${waiting} waiting` : ''}`);
-      if (ui.boxText.lastChild && ui.boxText.lastChild.className === 'dim') ui.boxText.lastChild.remove();
-      ui.boxText.appendChild(dim);
+      // The main figure, then one short fact per piece: a fact never breaks inside itself, so a narrow screen wraps between facts.
+      const facts = [];
+      if (free !== null) facts.push(`${free} free`);
+      if (lost > 0) facts.push(`${plural(lost, 'slot', 'slots')} lost to work outside the queue`);
+      if (waiting) facts.push(`${waiting} waiting`);
+      const sig = `${held}|${cap}|${facts.join('|')}`;
+      if (app.boxSig !== sig) {
+        app.boxSig = sig;
+        const dim = el('span', 'dim');
+        for (const t of facts) dim.appendChild(el('span', 'fact', t));
+        ui.boxText.replaceChildren(el('span', 'fig', `${held} of ${cap} slots in use`), dim);
+      }
       const whole = Math.max(cap, held);
       const parts = [];
       let sum = 0;
@@ -372,6 +381,10 @@
       renderBar(ui.boxBar, parts, whole);
       ui.boxBar.setAttribute('aria-label', `${held} of ${cap} box slots in use${lost > 0 ? `, ${plural(lost, 'slot', 'slots')} lost to work outside the queue` : ''}`);
     }
+
+    const full = view.full && typeof view.full.text === 'string' ? view.full.text : '';
+    setText(ui.fullLine, full);
+    setHidden(ui.fullLine, !full);
 
     const cpu = view.cpu || {};
     const busy = num(cpu.busy);
@@ -426,6 +439,7 @@
       setText(ui.updated, app.lastGoodAt ? `Reading failed. Last good reading at ${fmtClock(app.lastGoodAt)}.` : 'Reading failed.');
       if (!app.lastGood) {
         for (const [empty, text] of [[ui.runningEmpty, 'Nothing could be read.'], [ui.waitingEmpty, 'Nothing could be read.']]) { setText(empty, text); setHidden(empty, false); }
+        app.boxSig = null;
         setText(ui.boxText, 'Not known');
         setText(ui.cpuText, 'Not known');
         setText(ui.cpuNote, '');

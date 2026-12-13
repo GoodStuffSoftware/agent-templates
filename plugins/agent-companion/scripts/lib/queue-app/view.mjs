@@ -5,7 +5,7 @@
 // field never throws; the view then says what it could not read.
 //
 // QueueView = { v: 1, at, ok, error,
-//   box: { capacity, held, lost, free }, cpu: { busy, cores, outside },
+//   box: { capacity, held, lost, free }, cpu: { busy, cores, outside, room }, full: { text } | null,
 //   named: [{ name, capacity, held, holders: [{ label, project }] }],
 //   running: [Job], waiting: [Job] }
 // Job = { id, label, project, session, worktree, resources, state, startedAt | queuedAt, position,
@@ -43,7 +43,62 @@ export function cleanLabel(x) {
     t = m[2].trim();
   }
   t = t.replace(/^["'`]+(?=\S)/, (q) => (t.slice(q.length).includes(q[0]) ? q : '')).replace(/(?<=\S)["'`]+$/, (q) => (t.slice(0, -q.length).includes(q[0]) ? q : '')).trim();
+  // A piped tail from the shell command ("... run.log" | head -8"): cut it when what stays is still a meaningful line.
+  const pipe = t.search(/\s\|\s/);
+  if (pipe > 0) {
+    const head = t.slice(0, pipe).trim();
+    if (head.length >= 6 && /[A-Za-z]{3}/.test(head)) t = head;
+  }
+  // A quote left over without its partner, at either end ("... run.log\""): drop it. Quotes inside a line are not touched.
+  for (const q of ['"', '`']) {
+    if ((t.split(q).length - 1) % 2 === 1) {
+      if (t.endsWith(q)) t = t.slice(0, -1).trimEnd();
+      else if (t.startsWith(q)) t = t.slice(1).trimStart();
+    }
+  }
   return t.length > 160 ? `${t.slice(0, 159).trimEnd()}\u2026` : t;
+}
+
+// The queue's own figures for "is there room for another job": free cores = load limit - busy cores - cores promised to
+// jobs that are still starting (evaluateFit in ci-budget.mjs: cpuRoom). The status carries the busy cores and, per box
+// holder, its declared, expected and measured use; the limit (overloadThreshold) comes from the caller, which has the
+// configuration. A job needs at least one core (capCpu in evaluateFit never asks for less), so under one free core the
+// machine counts as full. Not known (no limit, no busy reading): null.
+export const FULL_BELOW_CORES = 1;
+export function freeCoresOf(status, { loadLimit, busy, now, warmingMs = 150_000 } = {}) {
+  const limit = num(loadLimit);
+  const b = num(busy);
+  if (limit === null || b === null) return null;
+  let promised = 0;
+  const at = num(now);
+  for (const h0 of arr(obj(arr(obj(status).resources).find((r) => obj(r).name === BOX)).holders)) {
+    const h = obj(h0);
+    if (h.kind !== 'run' || h.bound === true || h.stale || h.alive === false) continue;
+    const age = num(h.ageMs) ?? (at !== null && num(h.startedAt) !== null ? at - h.startedAt : null);
+    if (age === null || age >= warmingMs) continue;
+    const m = obj(h.measured);
+    if (m.warm === true && m.fresh === true) continue; // measured and past warm-up: its load is in the busy figure
+    const want = num(obj(h.expected).cpu) ?? num(h.declared) ?? num(h.units) ?? 0;
+    promised += Math.max(0, want - (num(m.cpu) ?? 0));
+  }
+  return round1(limit - b - promised);
+}
+
+/** Two readings in a row with room before the line goes away; one reading without room brings it back at once. */
+export function createFullLatch({ clearAfter = 2 } = {}) {
+  let full = false; let ok = 0;
+  return {
+    update(raw) {
+      if (raw === null || raw === undefined) return full; // no reading: keep what was said
+      if (raw) { full = true; ok = 0; } else if (full) { ok += 1; if (ok >= clearAfter) { full = false; ok = 0; } }
+      return full;
+    },
+  };
+}
+
+function fullLine(cpu) {
+  const o = cpu.outside;
+  return `The machine is full: ${cpu.busy} of ${cpu.cores} cores busy${o !== null ? `, ${o} of them outside the queue` : ''}. New jobs start when there is room again.`;
 }
 
 // A name for a job in a sentence: its label, else its project, else a neutral phrase.
@@ -222,12 +277,13 @@ function boxOf(capacity, held, statusFree, machine) {
   return { capacity, held, lost, free: room - lost };
 }
 
-export function buildQueueView({ status, busyCores, cores, now } = {}) {
+export function buildQueueView({ status, busyCores, cores, now, loadLimit = null, warmingMs, latch = null } = {}) {
   const at = num(now);
   const base = {
     v: 1, at, ok: true, error: null,
     box: { capacity: null, held: null, lost: null, free: null },
-    cpu: { busy: null, cores: null, outside: null },
+    cpu: { busy: null, cores: null, outside: null, room: null },
+    full: null,
     named: [], running: [], waiting: [],
   };
   const s = status && typeof status === 'object' && !Array.isArray(status) ? status : null;
@@ -236,7 +292,7 @@ export function buildQueueView({ status, busyCores, cores, now } = {}) {
   const busy = num(busyCores) ?? num(machine.busyCores);
   const ours = num(machine.oursCores);
   const outside = num(machine.outsideCores) ?? (busy !== null && ours !== null ? round1(Math.max(0, busy - ours)) : null);
-  base.cpu = { busy: busy === null ? null : round1(busy), cores: coreCount, outside };
+  base.cpu = { busy: busy === null ? null : round1(busy), cores: coreCount, outside, room: null };
   if (!s) return { ...base, ok: false, error: 'No reading of the queue was available.' };
   if (s.ok === false) {
     const why = str(s.error).trim();
@@ -253,6 +309,12 @@ export function buildQueueView({ status, busyCores, cores, now } = {}) {
   })).sort((a, b) => a.name.localeCompare(b.name));
   base.running = runningJobs(s);
   base.waiting = waitingJobs(s, byName, at);
+  // The machine is the limit: said once above the lists, only while something waits.
+  const room = freeCoresOf(s, { loadLimit, busy, now: at, ...(warmingMs !== undefined ? { warmingMs } : {}) });
+  base.cpu.room = room;
+  const rawFull = room === null ? null : (room < FULL_BELOW_CORES && base.waiting.length > 0);
+  const isFull = latch ? latch.update(rawFull) : rawFull === true;
+  if (isFull && base.waiting.length > 0 && coreCount !== null && base.cpu.busy !== null) base.full = { text: fullLine(base.cpu) };
   if (byName.size === 0 && !Array.isArray(s.resources)) {
     return { ...base, ok: false, error: 'The queue reading had no slot information.' };
   }

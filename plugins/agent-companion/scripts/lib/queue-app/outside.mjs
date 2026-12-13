@@ -315,6 +315,77 @@ function makeProjectFinder({ fsx, homeDir, systemRoot, now }) {
   };
 }
 
+// ---------------------------------------------------------------- who started a process (Claude session titles)
+
+// A Claude session process names its session on its command line: --resume=<id> or --session-id <id>.
+const SESSION_ID_RE = /--(?:resume|session-id)(?:=|\s+)["']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
+export const sessionIdOfCommand = (cmd) => SESSION_ID_RE.exec(String(cmd ?? '').slice(0, 4000))?.[1]?.toLowerCase() ?? null;
+const TITLE_REREAD_MS = 60_000;
+const TITLE_TAIL_BYTES = 65_536;
+
+const realSessionFs = {
+  dirs: (p) => { try { return fs.readdirSync(p, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { return []; } },
+  exists: (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } },
+  chunk: (p, from, len) => { // from < 0: from the end
+    let fd = null;
+    try {
+      fd = fs.openSync(p, 'r');
+      const size = fs.fstatSync(fd).size;
+      const start = Math.max(0, from < 0 ? size + from : from);
+      const n = Math.min(len, size - start);
+      if (n <= 0) return '';
+      const buf = Buffer.alloc(n);
+      fs.readSync(fd, buf, 0, n, start);
+      return buf.toString('utf8');
+    } catch { return ''; } finally { if (fd !== null) { try { fs.closeSync(fd); } catch { /* gone */ } } }
+  },
+};
+
+/**
+ * Session id -> { title, cwd } | null, kept for the life of the sampler. The transcript is found once (the projects folder is
+ * listed once a minute at most, and only when an id is new); the title is the last "custom-title" record in the tail of the
+ * transcript (the same record hooks/lib/advisory-b.mjs titleOf reads; that module is not imported: it pulls in the hook
+ * state), read again at most once a minute. An id that has no transcript yet is looked for again after a minute.
+ */
+export function createSessionLookup({ claudeHome = null, homeDir = os.homedir(), env = process.env, now = Date.now, sfs = realSessionFs } = {}) {
+  const root = `${norm(claudeHome || env.CLAUDE_CONFIG_DIR || `${norm(homeDir)}/.claude`).replace(/\/+$/, '')}/projects`;
+  const known = new Map(); // id -> { file, cwd, title, titleAt, missAt, project }
+  let folders = null; let foldersAt = -Infinity;
+  const readTitle = (e) => {
+    let title = null;
+    for (const line of sfs.chunk(e.file, -TITLE_TAIL_BYTES, TITLE_TAIL_BYTES).split('\n')) {
+      if (!line.includes('"custom-title"')) continue;
+      try { const r = JSON.parse(line); if (r.type === 'custom-title' && r.customTitle) title = String(r.customTitle).replace(/\s+/g, ' ').trim().slice(0, 80); } catch { /* torn line */ }
+    }
+    e.title = title; e.titleAt = now();
+  };
+  const find = (id) => {
+    const t = now();
+    if (folders === null || t - foldersAt >= TITLE_REREAD_MS || t < foldersAt) { folders = sfs.dirs(root); foldersAt = t; }
+    for (const d of folders) { const file = `${root}/${d}/${id}.jsonl`; if (sfs.exists(file)) return file; }
+    return null;
+  };
+  return {
+    /** projectOf(cwd) -> project name | null, called once per session. */
+    get(id, projectOf = () => null) {
+      if (!id) return null;
+      const t = now();
+      let e = known.get(id);
+      if (!e) { e = { file: null, cwd: null, title: null, titleAt: -Infinity, missAt: -Infinity, project: undefined }; known.set(id, e); if (known.size > 2000) known.delete(known.keys().next().value); }
+      if (!e.file) {
+        if (t - e.missAt < TITLE_REREAD_MS && t >= e.missAt) return null;
+        e.file = find(id);
+        if (!e.file) { e.missAt = t; return null; }
+        const m = /"cwd":"((?:[^"\\]|\\.)*)"/.exec(sfs.chunk(e.file, 0, 32_768));
+        if (m) { try { e.cwd = JSON.parse(`"${m[1]}"`); } catch { e.cwd = null; } }
+      }
+      if (t - e.titleAt >= TITLE_REREAD_MS || t < e.titleAt) readTitle(e);
+      if (e.project === undefined) { try { e.project = e.cwd ? projectOf(e.cwd) : null; } catch { e.project = null; } }
+      return { title: e.title, cwd: e.cwd, project: e.project };
+    },
+  };
+}
+
 // ---------------------------------------------------------------- pure computation
 
 /**
@@ -324,7 +395,7 @@ function makeProjectFinder({ fsx, homeDir, systemRoot, now }) {
 export function computeOutside({
   prevRows, curRows, spanMs, at, cpuPrev = null, cpuCur = null, leasePids = [], ownPids = [], never = [],
   platform = process.platform, systemRoot = process.env.SystemRoot || 'C:\\Windows', homeDir = os.homedir(),
-  fsx = realFsx, now = Date.now, totalCores = null, prevAt = null,
+  fsx = realFsx, now = Date.now, totalCores = null, prevAt = null, sessions = null,
 }) {
   const total = totalCores ?? (cpuCur?.length || os.availableParallelism?.() || 1);
   const rows = curRows.filter((r) => Number.isInteger(r.pid) && r.pid > 0);
@@ -416,6 +487,22 @@ export function computeOutside({
     return res;
   };
 
+  // the Claude session that started a process: walk up to the process whose command line names its session (the chain
+  // broken, as it often is for Git Bash programs, means not known: never guessed)
+  const sessionIdMemo = new Map();
+  const sessionIdOf = (r, depth = 0) => {
+    if (sessionIdMemo.has(r.pid)) return sessionIdMemo.get(r.pid);
+    let id = sessionIdOfCommand(r.cmd);
+    if (!id && depth < 64) { const p = parentOf(r); if (p) id = sessionIdOf(p, depth + 1); }
+    sessionIdMemo.set(r.pid, id);
+    return id;
+  };
+  const sessionOf = (r) => {
+    if (!sessions) return null;
+    const id = sessionIdOf(r);
+    return id ? sessions.get(id, (cwd) => findProject(`"${cwd}"`)) : null;
+  };
+
   // which group each process goes to
   // a helper started from the Claude app's own install folder is part of the app, not a command it ran
   const claudeHelper = (r, d = 0) => {
@@ -438,7 +525,7 @@ export function computeOutside({
     else if (claudeHelper(r)) c = { kind: 'claude', key: 'claude', name: 'Claude app and sessions' };
     else if (isAntivirus(r)) c = { kind: 'antivirus', key: 'antivirus', name: 'Antivirus' };
     else if (hasClaudeAbove(r) || (parentEnded(r) && isShellTool(r))) {
-      const project = projectOf(r);
+      const project = projectOf(r) ?? sessionOf(r)?.project ?? null;
       c = project
         ? { kind: 'agents', key: `agents:${project}`, name: `Agents: ${project}` }
         : { kind: 'agents', key: 'agents:unknown', name: 'Agents, project not known' };
@@ -492,6 +579,7 @@ export function computeOutside({
       memMb: Math.round(inUseMb(p.row)),
       startedAt: p.row.creationTime ?? null,
       starterGone: starterGone(p.row),
+      startedBy: sessionOf(p.row)?.title ?? null,
       protected: Boolean(p.reason),
       why: p.reason ? whyFor(p.reason) : null,
     }));
@@ -534,8 +622,9 @@ export function createOutsideSampler({
   helper = null, now = Date.now, platform = process.platform, startHelper = realStartHelper, snapshot = null,
   cpus = () => os.cpus(), sleep = (ms) => new Promise((r) => setTimeout(r, ms)), pid = process.pid, fsx = realFsx,
   homeDir = os.homedir(), systemRoot = process.env.SystemRoot || 'C:\\Windows', never = [], primeMs = 1000,
-  maxSpanMs = 30_000, minSpanMs = 400, exitHook = true,
+  maxSpanMs = 30_000, minSpanMs = 400, exitHook = true, sessions = null, claudeHome = null, env = process.env,
 } = {}) {
+  const sessionLookup = sessions ?? createSessionLookup({ claudeHome, homeDir, env, now });
   let live = helper;
   let baseline = null; // {rows, at, cpu}
   let last = null; // the last good view, handed back for a call that comes right after it
@@ -599,7 +688,7 @@ export function createOutsideSampler({
     const ownPids = [pid, live?.pid].filter(Number.isInteger);
     const view = computeOutside({
       prevRows: base.rows, curRows: b.rows, spanMs: b.at - base.at, at: b.at, prevAt: base.at, cpuPrev: base.cpu, cpuCur: b.cpu,
-      leasePids, ownPids, never, platform, systemRoot, homeDir, fsx, now, totalCores: b.cpu?.length || total,
+      leasePids, ownPids, never, platform, systemRoot, homeDir, fsx, now, totalCores: b.cpu?.length || total, sessions: sessionLookup,
     });
     view.readMs = Math.max(0, now() - started);
     last = view;
