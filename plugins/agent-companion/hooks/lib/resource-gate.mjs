@@ -843,9 +843,13 @@ export function classifyWords(rawWords, ctx, depth = 0) {
     }
     if (inner !== null) {
       const found = classifyText(inner, ctx, depth + 1);
-      const heavy = found.heavy[0];
+      // Self-leasing only when every heavy step inside is (a self-leasing push beside a browser run still leaves the run unqueued otherwise);
+      // otherwise the self-leasing steps do not count towards the heaviest class.
+      const allSelf = found.heavy.length > 0 && found.heavy.every((h) => h.selfLeasing);
+      const counted = allSelf ? found.heavy : found.heavy.filter((h) => !h.selfLeasing);
+      const heavy = counted[0];
       // `alts`: every class found inside; the gate takes the heaviest by box once it has the rules (the plain form does the same).
-      if (heavy) return { class: heavy.class, inner: true, ...(found.heavy.length > 1 ? { alts: found.heavy.map((h) => h.class) } : {}), ...(heavy.selfLeasing ? { selfLeasing: true } : {}), ...(heavy.push && found.heavy.length === 1 ? { push: heavy.push } : {}) };
+      if (heavy) return { class: heavy.class, inner: true, ...(found.heavy.length > 1 ? { alts: counted.map((h) => h.class) } : {}), ...(allSelf ? { selfLeasing: true } : {}), ...(heavy.push && found.heavy.length === 1 ? { push: heavy.push } : {}) };
       return found.passed.length ? { pass: found.passed[0] } : null;
     }
   }

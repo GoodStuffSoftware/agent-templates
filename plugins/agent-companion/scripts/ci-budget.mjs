@@ -1507,7 +1507,7 @@ function heldAtGrant(ctx, state) {
 /**
  * One row in grants.jsonl per grant (docs/resource-queue.md): ts, id, kind, label, project, requested
  * ({box, <lane>: units}), ramMb, waitedMs, waitedBy ({resource: ms} while it waited), limiting (the resources
- * that blocked it at any point), backfilled (+ backfillKind blocked | safe-extra | room | shadow | extra, shadowAt, see evaluateFit; expDurMs of the
+ * that blocked it at any point), backfilled (+ backfillKind blocked | safe-extra | lane-room | room | shadow | extra, shadowAt, see evaluateFit; expDurMs of the
  * request; blockedBy up to 3 ids that blocked it while it waited; agedHead when its cpu need was capped), overCapacity (+ overCap: what it went over), held ({box, ramMb}
  * before this grant). Never throws.
  */
@@ -2428,13 +2428,14 @@ export function orderFreeExtra(ctx, state, now, free, need, ramOf, cpuOf) {
  * (ctx, state). `external` is the sampled outside load (null: not sampled, the
  * box check is skipped and `needsSample` says so); only the part past the budget's
  * headroom is charged (countedExternal). Returns {ok, reasons[{resource, text}], needsSample, policy, passed (head ids gone ahead of),
- * passes [{id, kind, shadowAt}], backfillKind (the most speculative kind used: shadow > extra > room > safe-extra > blocked), shadowAt, blockedBy, agedHead}.
+ * passes [{id, kind, shadowAt}], backfillKind (the most speculative kind used: shadow > extra > room > lane-room > safe-extra > blocked), shadowAt, blockedBy, agedHead}.
  *
  * Backfill (EASY, Slurm sched/backfill with the head as the one shadow reservation): a later request may go ahead of a waiting head
  * that shares only the box when it fits now and (room) the head still fits afterwards on box, cpu and RAM; or (extra) it uses only
  * what the head will not need at its shadow time; or (shadow) its expected run time (history, x1.25) ends before the shadow time.
  * A request with no history gets room and extra only. A head waiting past the aging limit is not passed at all (its cpu need is
- * capped instead, so it can start), unless it waits on a named lane the request does not use: then room passes still apply.
+ * capped instead, so it can start). A head waiting for a full named slot the request does not use is judged by the lane-room formula
+ * alone (below): none of the other passes apply to it.
  * A request that shares a named lane with the head stays strict FIFO.
  *
  * Safe extra (0.36.4): past a box-short head that the passes above do not let it pass (aged, or at the pass cap), a request still
@@ -2504,6 +2505,25 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
   const cpuOfRelease = (l) => (l.kind === 'run' && !l.measure?.charge && now - num(l.startedAt) < cfg.warmingMs
     ? Math.max(l.use?.cpu ?? 0, l.expCpu ?? declaredOf(ctx, l)) // a warming lease frees its promise too (the commit term of cpuRoom)
     : Math.max(0, l.use?.cpu ?? 0)); // an unmeasured lease is credited nothing: the bound must not exceed what a release frees
+  const fullSlotsOf = (e) => Object.entries(e.resources ?? {}).filter(([n, u]) => n !== BOX && u > 0 && u > capacityOf(ctx.rules, ctx.env, n) - (held[n] ?? 0)).map(([n]) => n);
+  const headNeed = (e) => { // what a ticket's own admission asks for (box, RAM, cpu with the aged cap)
+    const decl = e.kind === 'run' ? e.boxUnits : 1;
+    const raw = e.kind === 'run' && e.expCpu != null ? e.expCpu : decl;
+    const aged = ageMs > 0 && now - num(e.createdAt) >= ageMs;
+    const r = live && e.expRamMb > 0 ? e.expRamMb : e.ramMb;
+    return { box: e.kind === 'run' ? (live ? effectiveBox(e.boxUnits, e.expCpu, cfg) : e.boxUnits) : 1, ram: r > 0 ? r : 0, cpu: aged ? capCpu(raw) : raw };
+  };
+  // The request waits behind head `e`: no pass counts. An aged head holding the queue is filed under 'queue' (not under the box),
+  // so the display can say "behind <n>)".
+  const holdBehind = (e, shared, headAged, laneBlocked) => {
+    const agedNote = !headAged ? '' : laneBlocked ? ` (aged; waits on ${laneBlocked})` : ' (waited past the aging limit, nothing goes ahead)';
+    reasons.push({
+      resource: headAged ? 'queue' : shared[0], ...(headAged ? { kind: 'aged-head', behindId: e.id } : {}),
+      text: `queued behind pid ${e.pid} (${shared.join(', ')})${agedNote}`,
+    });
+    blockedBy.push(e.id);
+    passed.length = 0; passes.length = 0;
+  };
   for (const e of ahead) {
     // A ticket ahead that is itself held or passed over cannot take anything now, so it blocks no one.
     if (passedOver(state, e)) continue;
@@ -2517,10 +2537,48 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     const headAged = ageMs > 0 && now - num(e.createdAt) >= ageMs;
     const headCpuRaw = e.kind === 'run' && e.expCpu != null ? e.expCpu : headDecl;
     const headCpu = headAged ? capCpu(headCpuRaw) : headCpuRaw; // an aged head asks for its capped cpu, as its own admission does
-    // A head blocked on a named lane this request does not use (it waits for the lane, not the box or cpu) gets lane relief: a
-    // room pass (box and RAM still fit after the grant), with no pass cap, no aging stop and no cpu term. Part of the aging rule.
-    const laneBlocked = backfillOn && ageMs > 0 && headAged && Object.entries(e.resources ?? {}).find(([n, u]) => n !== BOX && u > 0 && u > capacityOf(ctx.rules, ctx.env, n) - (held[n] ?? 0));
+    const laneBlocked = backfillOn && ageMs > 0 && headAged ? fullSlotsOf(e)[0] : undefined;
     const normalPass = num(e.passed) < BACKFILL_MAX_PASSES && !headAged;
+    // Lane room (0.36.19): the head waits for a full named slot (app-e2e) this request does not use. It cannot start before a holder of
+    // that slot ends, and the holder gives back its own units then. The request may go ahead when, for box, RAM and cpu:
+    //   free now + what the holder gives back - the request's charge - needs of the jobs ahead of the head >= the head's need.
+    // No pass cap, no aging stop, not counted as a pass on the head. It is the only test for such a head: no other pass applies.
+    // Off with shadowBackfill: false or headAgeMinutes: 0.
+    if (backfillOn && ageMs > 0 && shared.length === 1 && shared[0] === BOX) {
+      const slots = fullSlotsOf(e);
+      if (slots.length) {
+        const give = { box: Infinity, ram: Infinity, cpu: Infinity };
+        for (const n of slots) {
+          const hs = holdersOf(state, n);
+          if (!hs.length) { give.box = 0; give.ram = 0; give.cpu = 0; }
+          for (const l of hs) { // a holder with no known units, or a pid-bound daemon that never releases, gives back nothing
+            const known = Number.isFinite(Number(l.units)) && !(l.boundPid > 0);
+            give.box = Math.min(give.box, known ? charge(ctx, l) : 0);
+            give.ram = Math.min(give.ram, known ? Math.max(0, num(ramOf(l))) : 0);
+            give.cpu = Math.min(give.cpu, known ? Math.max(0, num(l.use?.cpu)) : 0);
+          }
+        }
+        let aBox = 0; let aRam = 0; let aCpu = 0;
+        for (const p of ahead.slice(0, ahead.indexOf(e))) {
+          if (passedOver(state, p) || !usesBox(p)) continue;
+          if (fullSlotsOf(p).some((n) => slots.includes(n))) continue; // waits for the same slot: they run one after another
+          const nd = headNeed(p); aBox += nd.box; aRam += nd.ram; aCpu += nd.cpu;
+        }
+        const boxOk = boxLimit - t.held - countedExt + give.box - chargeReq - aBox >= headBox;
+        const ramOk2 = !(headRam > 0) || ramFree + give.ram - ramReq - aRam >= headRam;
+        // With no box held cpuRoom is null; the cpu room is then the overload threshold less the busy cores.
+        const slotCpuRoom = cpuRoom !== null ? cpuRoom
+          : live && load && Number.isFinite(load.busy) && external !== null ? overloadThreshold(ctx) - load.busy : null;
+        const cpuOk2 = slotCpuRoom === null || slotCpuRoom + give.cpu - cpuReq - aCpu >= headCpu;
+        if (boxOk && ramOk2 && cpuOk2) {
+          passed.push(e.id); passes.push({ id: e.id, kind: 'lane-room', shadowAt: 0 });
+          reservedBox += headBox; reservedRam += headRam || 0;
+          continue;
+        }
+        holdBehind(e, shared, headAged, laneBlocked);
+        break;
+      }
+    }
     // F4: a box-only head that cannot start now even without this request (box short after the reservations ahead of
     // it) is not delayed by this grant. Its reservation lies in the future, so it adds nothing to the reserved totals. The pass cap
     // is the starvation guard and applies to aged heads too. Off with shadowBackfill: false.
@@ -2534,15 +2592,10 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
         continue;
       }
     }
-    if (shared.length === 1 && shared[0] === BOX && (laneBlocked || normalPass)) {
+    if (shared.length === 1 && shared[0] === BOX && normalPass) {
       const free = boxLimit - t.held - chargeReq - reservedBox >= headBox;
       const ramOk = !(headRam > 0) || ramFree - ramReq - reservedRam >= headRam;
       const cpuOk = !backfillOn || cpuRoom === null || cpuRoom - cpuReq - reservedCpu >= headCpu;
-      if (laneBlocked && free && ramOk) { // lane relief: the head's box and RAM still fit; its cpu is not what it waits on
-        passed.push(e.id); passes.push({ id: e.id, kind: 'room', shadowAt: 0 });
-        reservedBox += headBox; reservedRam += headRam || 0;
-        continue;
-      }
       if (free && ramOk && cpuOk && normalPass) { // room: the head still fits after this grant
         passed.push(e.id); passes.push({ id: e.id, kind: 'room', shadowAt: 0 });
         reservedBox += headBox; reservedRam += headRam || 0; reservedCpu += headCpu;
@@ -2570,7 +2623,7 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
         }
       }
     }
-    if (backfillOn && shared.length === 1 && shared[0] === BOX && !normalPass && !laneBlocked) {
+    if (backfillOn && shared.length === 1 && shared[0] === BOX && !normalPass) {
       // Safe extra: the head starts when its deficit is covered by some leases releasing; the spare at that moment is bounded
       // from below over every release order (orderFreeExtra), so a request inside it cannot delay the head.
       const ox = orderFreeExtra(ctx, state, now, {
@@ -2582,14 +2635,7 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
         continue; // nothing reserved: the head's start is unchanged whatever this request does
       }
     }
-    const agedNote = !headAged ? '' : laneBlocked ? ` (aged; waits on ${laneBlocked[0]})` : ' (waited past the aging limit, nothing goes ahead)';
-    // An aged head holding the queue is filed under 'queue' (not under the box), so the display can say "behind <n>)".
-    reasons.push({
-      resource: headAged ? 'queue' : shared[0], ...(headAged ? { kind: 'aged-head', behindId: e.id } : {}),
-      text: `queued behind pid ${e.pid} (${shared.join(', ')})${agedNote}`,
-    });
-    blockedBy.push(e.id);
-    passed.length = 0; passes.length = 0;
+    holdBehind(e, shared, headAged, laneBlocked);
     break;
   }
   for (const [name, u] of Object.entries(req.named)) {
@@ -2641,7 +2687,7 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
     // No ticket ahead: the box holders (largest charge first) are what it waits on.
     blockedBy.push(...state.leases.filter((l) => charge(ctx, l) > 0).sort((a, b) => charge(ctx, b) - charge(ctx, a)).slice(0, 3).map((l) => l.id));
   }
-  const rank = { blocked: 0, 'safe-extra': 0.5, room: 1, extra: 2, shadow: 3 };
+  const rank = { blocked: 0, 'safe-extra': 0.5, 'lane-room': 0.6, room: 1, extra: 2, shadow: 3 };
   const top = passes.reduce((a, p) => (!a || rank[p.kind] > rank[a.kind] ? p : a), null);
   const shadows = passes.filter((p) => p.shadowAt > 0).map((p) => p.shadowAt);
   return {
@@ -2797,7 +2843,7 @@ export async function acquireResources(opts = {}) {
           });
           dropTicket();
           for (const ps of f.passes ?? []) { // starvation bound: count this pass on every head we went ahead of
-            if (ps.kind === 'safe-extra') continue; // provably does not move the head's start: it spends no cap
+            if (ps.kind === 'safe-extra' || ps.kind === 'lane-room') continue; // provably does not move the head's start: it spends no cap
             const pf = join(ctx.dir, `ticket-${ps.id}.passed`);
             try {
               const cur = readPassed(pf);
