@@ -39,6 +39,17 @@ const EMPTY = Object.freeze({ deny: null, context: '', included: [], dropped: []
 const on = knowledgeMode() !== 'off';
 const M = on ? await import('./knowledge-match.mjs') : null;
 const S = on ? await import('./knowledge-store.mjs') : null;
+// isGuardBypass(text) lives with the settle code (knowledge-lesson.mjs); until that file exists the check is absent and nothing is skipped.
+const LES = on ? await import('./knowledge-lesson.mjs').catch(() => null) : null;
+
+// A confirmed agent lesson about getting past a guard, hook, check or permission is delivered only when the operator confirmed it
+// at the terminal. Operator records are not affected. `check` is injectable for tests.
+export function lessonDeliverable(rec, check = LES?.isGuardBypass) {
+  try {
+    if (!isLesson(rec) || rec.confirmed_by === 'operator-terminal' || typeof check !== 'function') return true;
+    return !check(String(rec.text || ''));
+  } catch { return true; }
+}
 // The real repository name (worktree -> main checkout) comes from the capture side's shared function when it exists.
 const PN = on ? await import('./project-name.mjs').catch(() => null) : null;
 
@@ -61,7 +72,8 @@ export const buildSpawnEvent = (p, brief, role = '') => buildEvent(p, { channel:
 function readState(p) {
   const raw = readJson(stateFile(stateName(p)), null);
   const ok = raw && typeof raw === 'object' && !Array.isArray(raw);
-  return { told: ok && raw.told && typeof raw.told === 'object' ? raw.told : {}, denies: ok && raw.denies && typeof raw.denies === 'object' ? raw.denies : {} };
+  const obj = (v) => (ok && v && typeof v === 'object' && !Array.isArray(v) ? v : null);
+  return { told: obj(raw?.told) || {}, denies: obj(raw?.denies) || {}, lessons: obj(raw?.lessons) || undefined };
 }
 
 function logError(channel, p, e) {
@@ -208,8 +220,9 @@ function decide({ channel, p, ev, matched, mode, maxChars, markers, prefix, poin
     row(f, false, true);
   }
 
-  const delivered = matched.fires.filter((f) => deliversRecord(f.record, mode));
+  const delivered = matched.fires.filter((f) => deliversRecord(f.record, mode) && lessonDeliverable(f.record));
   const logOnly = matched.fires.filter((f) => !deliversRecord(f.record, mode));
+  // (a bypass lesson that is not operator-confirmed is neither delivered nor logged as shown)
   const lessons = delivered.filter((f) => isLesson(f.record));
   const ops = delivered.filter((f) => !isLesson(f.record));
 
