@@ -66,7 +66,7 @@ test('2 STATUS: FAIL and a hand-off ending are final statuses; waiting on a back
 });
 
 test('3 context-over-150k: builders ended by the plugin stop do not count; growth and workers past the stop still do', () => {
-  for (let i = 0; i < 6; i++) { put(`s${i}`, { blocks: [{ text: 'STATUS: done' }], peak: 165000 }); limitRows(`s${i}`, [{ limit: 'soft', action: 'return', limit_tokens: 160000 }]); }
+  for (let i = 0; i < 6; i++) { put(`s${i}`, { blocks: [{ text: 'STATUS: done' }], peak: 165000 }); limitRows(`s${i}`, [{ limit: 'soft', action: i % 2 ? 'return' : 'notice', limit_tokens: 160000 }]); }
   for (let i = 0; i < 4; i++) put(`n${i}`, { blocks: [{ text: 'STATUS: done' }], peak: 50000 });
   let ws = run();
   assert.equal(ws.over150kPct, 0); assert.equal(ws.over150kStopped, 6);

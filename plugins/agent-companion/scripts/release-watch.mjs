@@ -303,7 +303,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     const idx = r.call ? hdByCall : r.agent_id ? hdByAgent : null; if (!idx) continue;
     const k = String(r.call || r.agent_id); const e = idx.get(k) || { timeout: 0, error: 0 }; e[kind]++; idx.set(k, e);
   }
-  // context-over-150k counts workers past the plugin's own stop. A worker the context guard told to return at its soft stop of 150K or more (sonnet-high: 160K) and never hard-denied
+  // context-over-150k counts workers past the plugin's own stop. A worker the context guard told to stop at its soft stop of 150K or more (sonnet-high: 160K nudge, then return) and never hard-denied
   // (the 180K deny means it ran past the stop) ended where the plugin ended it; counting those makes the share follow how many long builders ran, not whether the context got bigger.
   // Everything else over 150K still counts: a bigger first request, a worker with no stop row, a worker that ran past the stop. The base window is judged the same way.
   // Simplest of the options considered (same type and lead history needs history that a new lead lacks): one test per worker, no history.
@@ -311,7 +311,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   for (const r of rd('handoff-limit')) {
     if (!r || !r.agent_id || !(ts(r) <= nowMs)) continue;
     const e = stopRows.get(String(r.agent_id)) || { stop: false, hard: false };
-    if (r.limit === 'soft' && r.action === 'return' && r.limit_tokens >= 150000) e.stop = true;
+    if (r.limit === 'soft' && r.limit_tokens >= 150000) e.stop = true;
     if (r.limit === 'hard' && r.action === 'deny') e.hard = true;
     stopRows.set(String(r.agent_id), e);
   }
