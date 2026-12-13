@@ -31,12 +31,12 @@
 // bannedCommand() is separate from the heaviness classes: synthetic load and kill-by-image-name are denied outright.
 // Everything fails open: any error here means "not heavy".
 
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { basename, dirname, join, resolve, isAbsolute } from 'node:path';
+import { basename, dirname, join, relative, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isCloudSession } from './context.mjs';
-import { approvedPushClass, entryName, lightPushDir, repoKey, submoduleSign } from './push-approval.mjs';
+import { APPROVED_CLASS, approvedPushClass, entryName, fileKey, lightPushDir, repoKey, submoduleSign, vouch } from './push-approval.mjs';
 import { holdDenyMessage } from './release-watch-state.mjs';
 import { vitestOwnLimit, commandLineLimit } from './vitest-config.mjs';
 export const HEAVY_DENY_PREFIX = 'Heavy command ('; // the deny text starts with it; designed-denies.mjs lists it
@@ -595,49 +595,58 @@ export function repoOf(ctx, dir) {
   return { repo: dirname(gitDir), base: dirname(root) };
 }
 
+// Hooks a push can start in a repository: its own pre-push and reference-transaction, and, for a push to the same repository, the receiving side's.
+const START_HOOKS = new Set(['pre-push', 'reference-transaction', 'pre-receive', 'update', 'proc-receive', 'post-receive', 'post-update', 'push-to-checkout']);
+const startsHook = (name) => !/\.sample$/i.test(name) && START_HOOKS.has(name.replace(/\.[^.]*$/, '').toLowerCase());
+const gitEnv = (ctx) => ({ ...process.env, ...(ctx.env ?? {}) });
+const gitOpts = (ctx, cwd) => ({ cwd, encoding: 'utf8', windowsHide: true, timeout: 3000, env: gitEnv(ctx), stdio: ['ignore', 'pipe', 'ignore'] });
+
 /**
  * The pre-push hook git itself would run for a push from `dir`: { repo, base, hookFile, starts }, or null (no hook, or git could not say).
- * `starts` lists every file git starts for the push: the hook, for husky's stub also `h` and the parent hook, and
- * `reference-transaction` when the hooks folder has one. Git answers `rev-parse --git-path hooks` run in the command's own folder (a
- * relative answer counts from there), so includes, worktree config, global config and the environment all count.
- * One call, no window, three seconds at most. Only for a repository with an approval entry; the guess in resolvePrePushHook covers the rest.
+ * `starts` lists every file git may start for the push: the files in the hooks folder named for a hook a push can run (any extension,
+ * not `.sample`; one `readdir`, no scanning) and, for husky's stub, also `h` and the parent hook. One call, `rev-parse --path-format=absolute
+ * --git-path hooks`, run in the command's own folder, so includes, worktree config, global config and the environment all count.
+ * No window, three seconds at most. Only for a repository with an approval entry; the guess in resolvePrePushHook covers the rest.
  */
 export function gitPrePushHook(ctx, dir, run = spawnSync) {
   try {
     const where = repoOf(ctx, dir);
     if (!where) return null;
-    const r = run('git', ['rev-parse', '--git-path', 'hooks'], { cwd: dir, encoding: 'utf8', windowsHide: true, timeout: 3000, env: { ...process.env, ...(ctx.env ?? {}) }, stdio: ['ignore', 'pipe', 'ignore'] });
+    const r = run('git', ['rev-parse', '--path-format=absolute', '--git-path', 'hooks'], gitOpts(ctx, dir));
     if (r.error || r.status !== 0) return null;
     const lines = String(r.stdout ?? '').split(/\r?\n/).filter((l) => l.trim());
     if (lines.length !== 1) return null;
-    const hookDir = resolve(dir, lines[0].trim());
+    // An absolute answer is real: put it back on the lexical tree the command named (a link inside the tree must keep working).
+    let hookDir = resolve(dir, lines[0].trim());
+    for (const root of [where.base, where.repo]) {
+      const rel = relative(realpathSync.native(root), hookDir);
+      if (rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)) { hookDir = join(root, rel); break; }
+    }
     let hookFile = join(hookDir, 'pre-push');
     if (!ctx.exists(hookFile)) return null;
-    const starts = [hookFile];
+    const starts = readdirSync(hookDir).filter(startsHook).map((n) => join(hookDir, n));
     if (huskyShim(ctx, hookDir, hookFile)) {
       const h = join(hookDir, 'h');
       hookFile = join(dirname(hookDir), 'pre-push');
       if (!ctx.exists(h) || !ctx.exists(hookFile)) return null;
       starts.push(h, hookFile);
     }
-    const rt = join(hookDir, 'reference-transaction'); // a push runs it when it updates a ref
-    if (ctx.exists(rt)) starts.push(rt);
     return { repo: where.repo, base: where.base, hookFile, starts };
   } catch { return null; }
 }
 
 const GIT_TREE_ENV = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_NAMESPACE'];
+/** True when the environment sets a variable that moves git's tree (names ignore case on Windows). */
+const treeEnvSet = (ctx) => { const env = gitEnv(ctx); const win = process.platform === 'win32'; return Object.keys(env).some((n) => env[n] !== undefined && GIT_TREE_ENV.includes(win ? n.toUpperCase() : n)); };
+
 /**
  * True when git, run in `dir`, uses `base` as its work tree and the git dir `base`'s `.git` names: the tree the push check read is the
- * tree the push uses. A second short call, made only for a push that would otherwise be light. The environment must not set the
- * variables that move the tree; any doubt or error is false (push-gate).
+ * tree the push uses. A second short call, made only for a push that would otherwise be light. Any doubt or error is false (push-gate).
  */
 export function sameTree(ctx, dir, base, run = spawnSync) {
   try {
-    const env = { ...process.env, ...(ctx.env ?? {}) };
-    const win = process.platform === 'win32'; // Windows environment names ignore case
-    if (Object.keys(env).some((n) => env[n] !== undefined && GIT_TREE_ENV.includes(win ? n.toUpperCase() : n))) return false;
-    const r = run('git', ['rev-parse', '--show-toplevel', '--absolute-git-dir'], { cwd: dir, encoding: 'utf8', windowsHide: true, timeout: 3000, env, stdio: ['ignore', 'pipe', 'ignore'] });
+    if (treeEnvSet(ctx)) return false;
+    const r = run('git', ['rev-parse', '--show-toplevel', '--absolute-git-dir'], gitOpts(ctx, dir));
     if (r.error || r.status !== 0) return false;
     const lines = String(r.stdout ?? '').split(/\r?\n/).filter((l) => l.trim());
     if (lines.length !== 2) return false;
@@ -647,6 +656,63 @@ export function sameTree(ctx, dir, base, run = spawnSync) {
     const own = statSync(dotGit).isFile() ? (m ? resolve(base, m[1]) : null) : dotGit;
     return own !== null && real(lines[0].trim()) === real(base) && real(lines[1].trim()) === real(own);
   } catch { return false; }
+}
+
+// Settings that make a push run more than the files read: submodule recursion (also for a gitlink with no .gitmodules), hooks defined in git config, a custom receive program.
+const ROUTE_CONFIG = '^(push\\.recursesubmodules|submodule\\.recurse|hook\\..+|remote\\..+\\.(receivepack|vcs))$';
+/** True unless git says (exit 1, no output) that none of those settings exists; any other answer, an error or a timeout counts as set. */
+function routeConfigSet(ctx, dir, run = spawnSync) {
+  try {
+    const r = run('git', ['config', '--get-regexp', ROUTE_CONFIG], gitOpts(ctx, dir));
+    return !(!r.error && r.status === 1 && !String(r.stdout ?? '').trim());
+  } catch { return true; }
+}
+
+/**
+ * The class a push from `dir` takes under the approval entry for its repository, or null when the repository has none (then no git
+ * call is made). { class, stale? }: light only when every condition holds, in this order: no tree variables in the environment, git names
+ * the hooks folder (call 1) and every file it starts is approved and matches, no submodule sign, git uses the tree that was read (call 2),
+ * no setting that adds a route (call 3). Anything else is push-gate, with `stale` saying why. `entry` replaces the stored entry (the note
+ * asks what an approval written now would do).
+ */
+export function pushDecision(ctx, rules, dir, { entry = null, read, run = spawnSync } = {}) {
+  try {
+    const where = repoOf(ctx, dir);
+    if (!where) return null;
+    const repo = toSlash(where.repo);
+    const use = entry ? { ...rules, pushGate: { ...rules?.pushGate, repos: { [repo]: entry } } } : rules;
+    if (entryName(use, where.repo) === undefined) return null;
+    const gate = (reason, more = {}) => ({ class: 'push-gate', stale: { repo, reason, files: [], ...more } });
+    if (treeEnvSet(ctx)) return gate('untraceable');
+    const real = gitPrePushHook(ctx, dir, run);
+    if (!real) return gate('untraceable');
+    const sub = submoduleSign(ctx.exists, ctx.read, real.repo, real.base);
+    if (sub) return gate('gitmodules', sub);
+    const d = approvedPushClass(use, real, { read });
+    if (d.class === 'push-gate') return d;
+    if (!sameTree(ctx, dir, real.base, run)) return gate('untraceable');
+    return routeConfigSet(ctx, dir, run) ? gate('config') : d;
+  } catch { return null; }
+}
+
+/**
+ * The entry `resource-queue.mjs push-light <repo> <names>` would write for the main checkout `repo`, or throws a plain message. The approve
+ * command writes what this returns, and the note asks it, so the two cannot disagree. `names`: files as keys relative to `repo`.
+ */
+export function wouldApprove(ctx, rules, repo, names, run = spawnSync) {
+  if (boxOf(rules, APPROVED_CLASS) < 1) throw new Error(`the rules have no ${APPROVED_CLASS} class with a box of 1 or more`);
+  if (treeEnvSet(ctx)) throw new Error('the environment sets GIT_DIR, GIT_WORK_TREE or another variable that moves git\'s tree');
+  if (submoduleSign(ctx.exists, ctx.read, repo, repo)) throw new Error(`${toSlash(repo)} has submodules (a .gitmodules file or a modules folder in .git); a push may run their hooks`);
+  const hook = gitPrePushHook(ctx, repo, run);
+  if (!hook) throw new Error(`git reports no pre-push hook in ${toSlash(repo)} (or could not be asked)`);
+  if (!sameTree(ctx, repo, repo, run)) throw new Error(`git does not use ${toSlash(repo)} as its own work tree from there (a core.worktree setting)`);
+  if (routeConfigSet(ctx, repo, run)) throw new Error('git config sets push.recurseSubmodules, submodule.recurse, a hook.* command or a receive program (or git could not be asked)');
+  const where = { base: repo, repo };
+  const missing = hook.starts.map((s) => fileKey(s, where) ?? (() => { throw new Error(`a file git would start for a push (${toSlash(s)}) lies outside the repository`); })()).filter((k) => !names.includes(k));
+  if (missing.length) throw new Error(`git would run ${missing.join(', ')} for a push from ${toSlash(repo)}, and ${missing.length > 1 ? 'they are' : 'it is'} not among the files; add ${missing.length > 1 ? 'them' : 'it'}`);
+  const files = {};
+  for (const k of names) files[k] = vouch(repo, k, { read: ctx.read });
+  return { class: APPROVED_CLASS, files };
 }
 
 /** `git push` that will run a heavy pre-push hook. Returns { class: 'push-gate', push } (see approvedPushClass), 'push-gate:self-leasing', 'ci-local' (passes) or null. */
@@ -1388,22 +1454,10 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
       if (!rules?.pushGate?.repos || !Object.keys(rules.pushGate.repos).length) return h;
       const ctx = { cwd: cwd || process.cwd(), env, exists: exists ?? existsSync, read: read ?? ((f) => readFileSync(f, 'utf8')) };
       const dir = lightPushDir(command, ctx.cwd, shell, { ...process.env, ...env });
-      const where = dir && repoOf(ctx, dir);
-      if (!where || entryName(rules, where.repo) === undefined) return h;
-      const real = gitPrePushHook(ctx, dir);
-      if (!real) { if (!stale) stale = { repo: toSlash(where.repo), reason: 'untraceable', files: [], again: false }; return h; }
-      // submodules may run their own hooks on a push: a .gitmodules file or a modules folder in the git dir keeps the slot
-      const sub = submoduleSign(ctx.exists, ctx.read, real.repo, real.base);
-      if (sub) {
-        if (!stale) stale = { repo: toSlash(real.repo), reason: 'gitmodules', files: [], ...sub };
-        return h;
-      }
-      const d = approvedPushClass(rules, real, { read });
+      const d = dir && pushDecision(ctx, rules, dir, { read });
+      if (!d) return h;
       if (d.stale && !stale) stale = d.stale;
-      if (d.class === h.class) return h;
-      if (sameTree(ctx, dir, real.base)) return { ...h, class: d.class }; // light only when git uses the tree that was read
-      if (!stale) stale = { repo: toSlash(real.repo), reason: 'untraceable', files: [], again: false };
-      return h;
+      return d.class === h.class ? h : { ...h, class: d.class };
     });
     const classes = [...new Set(heavy.map((h) => h.class))];
     const heldText = holdDenyMessage('this heavy command', payload);

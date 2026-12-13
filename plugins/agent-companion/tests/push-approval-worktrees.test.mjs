@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { cli } from '../scripts/resource-queue.mjs';
 import { gateDecision } from '../hooks/lib/resource-gate.mjs';
-import { approvedPushClass } from '../hooks/lib/push-approval.mjs';
+import { approvedPushClass, fingerprint, lightPushDir } from '../hooks/lib/push-approval.mjs';
 
 const slash = (p) => p.replace(/\\/g, '/');
 const HOOK = '#!/bin/sh\nnpm run check\n';
@@ -33,6 +33,7 @@ function setup({ hooksPath = 'main' } = {}) {
   git(repo, 'add', '-A');
   git(repo, 'commit', '-q', '-m', 'init');
   if (hooksPath === 'main') git(repo, 'config', 'core.hooksPath', join(repo, '.githooks'));
+  if (hooksPath === 'rel') git(repo, 'config', 'core.hooksPath', '.githooks');
   const wt = join(root, 'wt');
   const inner = join(repo, '.claude', 'worktrees', 'inner');
   git(repo, 'worktree', 'add', '-q', '-b', 'side', wt);
@@ -392,4 +393,94 @@ test('a push from a subfolder of a worktree with an absolute core.hooksPath into
     assert.deepEqual((await push(s, join(s.wt, 'scripts'))).classes, ['push-light']);
     assert.deepEqual((await push(s, join(s.wt, '.githooks'))).classes, ['push-light']);
   } finally { cleanup(s); }
+});
+
+// ---- general rules (round 2): each gate case has a light control ----
+const link = (target, path) => symlinkSync(target, path, process.platform === 'win32' ? 'junction' : 'dir');
+const light = async (s, ...cwds) => { for (const c of cwds) assert.deepEqual((await push(s, c)).classes, ['push-light'], c); };
+
+test('a command folder that is a junction to another repository keeps the slot; one to a deeper folder of the same tree stays light', async () => {
+  const s = setup({ hooksPath: 'rel' });
+  try {
+    await approve(s);
+    const other = join(s.root, 'other');
+    mkdirSync(join(other, '.githooks'), { recursive: true });
+    git(s.root, 'init', '-q', other);
+    git(other, 'config', 'core.hooksPath', '.githooks');
+    writeFileSync(join(other, '.githooks', 'pre-push'), '#!/bin/sh\nnpm run heavy\n');
+    for (const tree of [s.repo, s.wt]) {
+      link(other, join(tree, 'lnk'));
+      gated(await push(s, join(tree, 'lnk')));
+      link(join(tree, 'scripts'), join(tree, 'deep'));
+      await light(s, tree, join(tree, 'deep'));
+    }
+  } finally { cleanup(s); }
+});
+
+test('a hook with an extension (.exe) or a receiving-side hook in the hooks folder must be approved too; samples and pre-commit are ignored', async () => {
+  const s = setup({ hooksPath: 'rel' });
+  try {
+    await approve(s);
+    for (const n of ['pre-commit', 'pre-push.sample', 'update.sample', 'commit-msg.sample']) writeFileSync(join(s.repo, '.githooks', n), '#!/bin/sh\nexit 0\n');
+    await light(s, s.repo);
+    for (const n of ['reference-transaction.exe', 'pre-receive', 'post-update.cmd']) {
+      writeFileSync(join(s.repo, '.githooks', n), '#!/bin/sh\nexit 0\n');
+      gated(await push(s, s.repo));
+      await approve(s, [...FILES, `.githooks/${n}`]);
+      await light(s, s.repo);
+      rmSync(join(s.repo, '.githooks', n));
+      await approve(s);
+    }
+  } finally { cleanup(s); }
+});
+
+test('a gitlink without .gitmodules is a submodule once git is told to recurse: push.recurseSubmodules, submodule.recurse, a hook.* command, a custom receive program', async () => {
+  const s = setup({ hooksPath: 'rel' });
+  try {
+    git(s.repo, 'update-index', '--add', '--cacheinfo', '160000,1111111111111111111111111111111111111111,sub');
+    git(s.repo, 'commit', '-q', '-m', 'gitlink');
+    await approve(s);
+    await light(s, s.repo);
+    for (const [k, v] of [['push.recurseSubmodules', 'on-demand'], ['submodule.recurse', 'true'], ['hook.x.command', 'echo hi'], ['remote.origin.receivepack', 'other-receive-pack']]) {
+      git(s.repo, 'config', k, v);
+      gated(await push(s, s.repo));
+      git(s.repo, 'config', '--unset', k);
+      await light(s, s.repo);
+    }
+  } finally { cleanup(s); }
+});
+
+test('a worktree .githooks that is a junction to another worktree keeps the slot, with the same content behind it', async () => {
+  const s = setup({ hooksPath: 'rel' });
+  try {
+    await approve(s);
+    await light(s, s.wt);
+    const wt2 = join(s.root, 'wt2');
+    git(s.repo, 'worktree', 'add', '-q', '-b', 'third', wt2);
+    rmSync(join(s.wt, '.githooks'), { recursive: true });
+    link(join(wt2, '.githooks'), join(s.wt, '.githooks'));
+    gated(await push(s, s.wt));
+    await light(s, s.repo, wt2);
+  } finally { cleanup(s); }
+});
+
+test('a file that is not valid UTF-8 cannot be approved or matched: two different bytes would hash the same', async () => {
+  assert.throws(() => fingerprint('x.sh', () => Buffer.from([0x23, 0xff, 0x0a]).toString('utf8')), /UTF-8/);
+  const s = setup({ hooksPath: 'rel' });
+  try {
+    await approve(s);
+    writeFileSync(join(s.repo, 'scripts', 'check.mjs'), Buffer.from([0x2f, 0x2f, 0xff, 0x0a]));
+    const err = [];
+    assert.equal(await cli(['push-light', s.repo, ...FILES], { env: s.env, out: () => {}, err: (l) => err.push(l), cwd: s.root }), 2);
+    assert.match(err.join('\n'), /UTF-8/);
+    gated(await push(s, s.repo));
+  } finally { cleanup(s); }
+});
+
+test('push options that recurse into submodules or name a receive program are not a light form', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'push-opt-'));
+  try {
+    assert.equal(lightPushDir('git push origin', dir), dir);
+    for (const o of ['--recurse-submodules=on-demand', '--recurse-submodules=yes', '--receive-pack=x', '--exec=x', '--no-recurse-submodules=x']) assert.equal(lightPushDir(`git push ${o} origin`, dir), null, o);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
