@@ -39,7 +39,7 @@ export async function narrowRange(p, file) {
     const db = await h.openIndexRo();
     if (!db) return log('pass:no-index');
     try {
-      const view = db.prepare('SELECT view_id FROM view WHERE path = ?').get(r.normPath(root));
+      const view = db.prepare('SELECT view_id FROM view WHERE path = ? AND state = \'live\'').get(r.normPath(root));
       if (!view) return log('pass:not-indexed');
       const rel = relative(resolve(root), resolve(file)).split(sep).join('/');
       const q = db.prepare('SELECT s.start_line AS a, s.end_line AS b FROM view_file vf JOIN symbol s ON s.content_id = vf.content_id JOIN name n ON n.name_id = s.name_id WHERE vf.view_id = ? AND vf.path = ? AND n.name = ? ORDER BY s.start_line LIMIT 1');

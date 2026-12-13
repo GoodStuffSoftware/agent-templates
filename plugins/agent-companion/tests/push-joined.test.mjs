@@ -117,7 +117,7 @@ test('lines the gate does not understand as a flat list keep the full class and 
   try {
     const whole = (d) => { assert.deepEqual(d.classes, ['push-gate'], d.text); assert.ok(!d.command || !d.command.includes('--check-push'), d.command); };
     for (const line of [
-      'git add . && git push origin main && git push origin HEAD:other', // two pushes
+      'git add . && git push origin main && git -c core.hooksPath=x push origin HEAD:other', // a second push the gate does not read
       'git add . && git push origin main &', // background
       '(git add . && git push origin main)', // group
       'for i in 1; do git push origin main; done', // loop

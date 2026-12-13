@@ -116,6 +116,48 @@ export function logRow(feature, action, p, fields = {}) {
   } catch { /* telemetry never changes a hook */ }
 }
 
+const AGENT_ID_OK = /^[A-Za-z0-9_-]{1,64}$/;
+/** True for an agent id that is safe to put on a command line and in a telemetry row. */
+export const validAgentId = (id) => AGENT_ID_OK.test(String(id ?? ''));
+/** A command-position call of the query CLI: `node <path>/code-index.mjs search|outline`, at the start or after ; & | ( or a newline. */
+const CI_QUERY_CALL = /(^|[;&|(\n])(\s*(?:[A-Za-z_]\w*=\S*\s+)*node(?:\.exe)?\s+(?:"[^"\n]*code-index\.mjs"|'[^'\n]*code-index\.mjs'|[^\s"'|;&()]*code-index\.mjs)\s+(?:search|outline))(?=\s|$)/g;
+
+/** True when index `idx` of `s` lies inside a quoted string (a plain left-to-right scan; a backslash escapes outside single quotes). */
+function inQuotes(s, idx) {
+  let q = '';
+  for (let i = 0; i < idx; i++) {
+    const c = s[i];
+    if (q === "'") { if (c === "'") q = ''; continue; }
+    if (c === '\\') { i++; continue; }
+    if (q === '"') { if (c === '"') q = ''; continue; }
+    if (c === '"' || c === "'") q = c;
+  }
+  return q !== '';
+}
+
+/**
+ * Put the calling worker's id on a code index query call, so the CLI's telemetry row can say who asked (the environment of a Bash call
+ * carries the session id only, and every worker of a session shares it). Inserts ` --agent-id <id>` after `search` or `outline` in each
+ * call of the CLI that stands in command position outside any quotes. Nothing else changes: the flag is read by the CLI and by no one else.
+ * Returns the new command, or null when there is nothing to tag or any doubt (no valid id, a heredoc, already tagged, a call only
+ * mentioned in text). Pure string work, no I/O.
+ */
+export function tagAgentId(command, agentId) {
+  try {
+    const c = String(command ?? ''); const id = String(agentId ?? '');
+    if (!AGENT_ID_OK.test(id) || !c.includes('code-index.mjs') || c.includes('<<') || c.includes('--agent-id')) return null;
+    const spots = [];
+    for (const m of c.matchAll(CI_QUERY_CALL)) {
+      const start = m.index + m[1].length;
+      if (!inQuotes(c, start)) spots.push(start + m[2].length);
+    }
+    if (!spots.length) return null;
+    let out = c;
+    for (const at of spots.reverse()) out = `${out.slice(0, at)} --agent-id ${id}${out.slice(at)}`;
+    return out;
+  } catch { return null; }
+}
+
 /** Start `node scripts/code-index.mjs <args>` detached and hidden; returns true when started (or logged under the test seam). */
 export function kickCli(args, { cwd } = {}) {
   try {
@@ -188,6 +230,25 @@ export function debounce(name, key, ms, now = Date.now()) {
     try { utimesSync(f, new Date(now), new Date(now)); } catch { writeFileSync(f, String(now)); }
     return true;
   } catch { return false; }
+}
+
+/**
+ * Does the checkout at `root` (a worktree) still lack its own view while its repository is indexed and not excluded? One read-only store query
+ * with the 50 ms busy timeout, no process. False on any doubt (no store, a view exists, repo unknown or excluded, any error): the hook then starts nothing.
+ */
+export async function needsOwnView(root) {
+  let db = null;
+  try {
+    db = await openIndexRo();
+    if (!db) return false;
+    const nv = await import('../../scripts/lib/code-index/new-views.mjs');
+    return nv.viewNeed(db, root).state === 'needs-view';
+  } catch { return false; } finally { closeQuiet(db); }
+}
+
+/** The viewNeed state of `root` read on an open read-only handle ('needs-view', 'not-indexed', 'excluded', 'has-view', ...); 'not-indexed' on any error. */
+export async function needsOwnViewIn(db, root) {
+  try { return (await import('../../scripts/lib/code-index/new-views.mjs')).viewNeed(db, root).state; } catch { return 'not-indexed'; }
 }
 
 /** Age in ms of a file in the index dir, or Infinity when it does not exist. */

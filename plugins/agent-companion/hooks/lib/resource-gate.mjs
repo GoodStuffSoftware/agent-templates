@@ -219,6 +219,7 @@ export function scanCommand(command) {
   let start = 0;
   let quote = '';
   const pending = []; // heredoc terminators waiting for the next newline
+  const heredocs = []; // { at, word, quoted, from, to }: where the operator is, its delimiter, whether the delimiter is quoted, and the body's span (terminator line included)
   const push = (end) => { const text = s.slice(start, end); if (text.trim()) segs.push({ start, end, text }); };
   for (let i = 0; i < s.length; i += 1) {
     const c = s[i];
@@ -247,7 +248,8 @@ export function scanCommand(command) {
     if (c === '<' && n === '<') {
       flags.add('heredoc');
       const m = /^<<(-?)\s*(?:'([^']*)'|"([^"]*)"|\\?([A-Za-z0-9_]+))/.exec(s.slice(i));
-      if (m) pending.push({ word: m[2] ?? m[3] ?? m[4], strip: m[1] === '-' });
+      if (m) { const h = { word: m[2] ?? m[3] ?? m[4], strip: m[1] === '-', at: i, quoted: m[2] !== undefined || m[3] !== undefined || m[0].includes('\\'), from: -1, to: -1 }; pending.push(h); heredocs.push(h); }
+      else heredocs.push({ at: i, word: null, quoted: false, from: -1, to: -1 });
       i += 1;
       continue;
     }
@@ -256,6 +258,7 @@ export function scanCommand(command) {
       let j = i + 1;
       while (pending.length) {
         const h = pending.shift();
+        h.from = j;
         for (;;) {
           if (j >= s.length) break;
           let e = s.indexOf('\n', j);
@@ -264,6 +267,7 @@ export function scanCommand(command) {
           j = e + 1;
           if ((h.strip ? line.trim() : line.replace(/\r$/, '')) === h.word) break;
         }
+        h.to = Math.min(j, s.length);
       }
       i = Math.min(j, s.length) - 1;
       start = i + 1;
@@ -283,7 +287,7 @@ export function scanCommand(command) {
     }
   }
   push(s.length);
-  return { segments: segs, flags };
+  return { segments: segs, flags, heredocs };
 }
 
 const REDIRECT_ONLY = /^\d*(?:>>?|<|&>>?|>&|<&)$/;
@@ -1226,7 +1230,7 @@ export const NODE_TEST_MANY = NODE_TEST_MANY_FILES;
 
 /**
  * Rewrite a command so it runs through the queue. The WHOLE command line is wrapped,
- * unchanged (the one exception is a joined light push, where only the push step is wrapped, see joinedPush): a segment moved into a child shell loses every
+ * unchanged (the one exception is a joined light push, where only the push steps are wrapped, see joinedPushes): a segment moved into a child shell loses every
  * shell variable, function and option set earlier in the same line (2026-10-18:
  * `M=$(git commit-tree ...); git push origin $M:refs/heads/b` had its push wrapped
  * alone, M was empty in the child, and git deleted the remote branch). The one thing
@@ -1448,45 +1452,117 @@ const movesDir = (text) => {
   return CD_STEP.test(text);
 };
 
+// A step that only sets a variable. Risky when the name is one git, the shell or the hook check reads
+// (GIT_*, PATH, HOME, ...) or one the environment already exports (setting it again would change what git gets).
+const RISKY_NAME = /^(?:GIT_|XDG_|LD_|LC_|MSYS|NODE_|AC_|NPM_|HUSKY|PRE_COMMIT|BASH|SHELL$|PATH|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|PROGRAM|SYSTEM|WINDIR|COMSPEC|CDPATH$|IFS$|ENV$|PWD$|OLDPWD$|TMP|TEMP|LANG$|PS[0-9]$|PROMPT_COMMAND$|RESOURCE_QUEUE$|CI_LOCAL_LOCK$|CI$)/i;
+/** 'plain' for an assignment of a harmless name (the value may be anything: it runs where it is written), 'risky' for any other assignment, else null. */
+function assignmentKind(text, env) {
+  const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\+?=/.exec(text);
+  if (!m || wordsOf(text).length !== 1) return null;
+  const name = m[1].toLowerCase();
+  return RISKY_NAME.test(m[1]) || Object.keys(env ?? {}).some((k) => k.toLowerCase() === name) ? 'risky' : 'plain';
+}
+
+// `cat > FILE <<'EOF'` or `cat >> FILE <<'EOF'` (either order, quoted delimiter): writes a script or note, nothing runs it.
+const CAT_FILE = String.raw`(?:"[^"\`]*"|'[^']*'|[^\s<>|&;()'"\`]+)`;
+const CAT_DELIM = String.raw`(?:'[^']*'|"[^"]*"|\\\w+)`;
+const CAT_WRITE = new RegExp(`^cat\\s+(?:>>?\\s*(${CAT_FILE})\\s+<<-?\\s*${CAT_DELIM}|<<-?\\s*${CAT_DELIM}\\s+>>?\\s*(${CAT_FILE}))$`);
+/** True for a step that is exactly such a write; FILE may hold a variable (`$X`, `${X}`) but no substitution, backtick, glob or brace. */
+function catWriteStep(text) {
+  const m = CAT_WRITE.exec(text.trim());
+  const file = m && (m[1] ?? m[2]);
+  if (!file) return false;
+  if (file[0] === "'") return true;
+  const bare = file.replace(/\$(?:\$|[A-Za-z_]\w*|\{[A-Za-z_]\w*\})/g, '');
+  return !/[$`\\{}]/.test(bare) && (file[0] === '"' || !/[*?[]/.test(bare));
+}
+
 /**
- * For a bash line that is a flat list of plain steps (joined by `&&`, `||`, `;` or a newline, a pipe only after the push) with one
- * heavy step, a plain push: { start, end, text } of that push step (surrounding blanks left out), else null. Only a guess for the
- * queue request: the queue decides with the directory and environment git really gets (`run --check-push`).
+ * True when every heredoc of a scanned line is one the gate reads with certainty: the body belongs to a plain `git` step that ends its
+ * line (git reads the text, nothing runs it), or to a `cat` that writes a file (catWriteStep, quoted delimiter), and an unquoted
+ * delimiter has no `$(`, backtick or `$((` in the body (which would run). A heredoc fed to anything else (a shell, an interpreter,
+ * tee, a pipe) is not read.
  */
-function joinedPush(command, h, rules, ctx, shell) {
+function heredocsReadable(command, scanned) {
+  for (const h of scanned.heredocs ?? []) {
+    if (!h.word || h.from < 0 || h.to < 0) return false;
+    const seg = scanned.segments.find((x) => x.start <= h.at && h.at < x.end);
+    if (!seg || command[seg.end] !== '\n' || h.from !== seg.end + 1) return false;
+    if (h.quoted && catWriteStep(seg.text)) continue;
+    const w = stripPrefix(wordsOf(seg.text)).words;
+    if (!w.length || baseName(w[0]) !== 'git' || /\$\(|`|^\s*\(/.test(seg.text)) return false;
+    if (!h.quoted && /\$\(|`/.test(command.slice(h.from, h.to))) return false;
+  }
+  return true;
+}
+
+/** The text between two steps with the bodies of heredocs cut out. */
+function gapBetween(command, from, to, heredocs) {
+  let out = ''; let pos = from;
+  for (const h of heredocs ?? []) {
+    if (h.from >= pos && h.to <= to && h.to > h.from) { out += command.slice(pos, h.from); pos = h.to; }
+  }
+  return out + command.slice(pos, to);
+}
+
+/**
+ * For a bash line that is a flat list of plain steps (joined by `&&`, `||`, `;` or a newline, a pipe only after a push) whose heavy
+ * steps are all plain pushes: [{ start, end, text }] of each push step (surrounding blanks left out), else null. Only a guess for the
+ * queue request: the queue decides with the directory and environment git really gets (`run --check-push`), once per push.
+ * Allowed around the pushes: plain variable assignments (also before the leading `cd`), heredocs fed to git, a trailing `;`.
+ */
+function joinedPushes(command, hs, rules, ctx, shell) {
   try {
-    if (shell !== 'bash' || !h.push || !isClass(rules, APPROVED_CLASS)) return null;
+    if (shell !== 'bash' || !hs.length || hs.some((h) => !h.push) || !isClass(rules, APPROVED_CLASS)) return null;
     const scanned = scanCommand(command);
-    if (scanned.flags.has('group') || scanned.flags.has('heredoc')) return null;
+    if (scanned.flags.has('group')) return null;
+    if (scanned.flags.has('heredoc') && !heredocsReadable(command, scanned)) return null;
     const segs = scanned.segments;
-    const at = segs.findIndex((x) => x.start === h.start && x.end === h.end);
-    if (at < 0 || segs.length < 2) return null;
+    if (segs.length < 2) return null;
     if (command.slice(0, segs[0].start).trim() !== '') return null;
-    if (!/^(?:\s|#[^\n]*)*$/.test(command.slice(segs[segs.length - 1].end))) return null;
+    if (!/^(?:\s|;|#[^\n]*)*$/.test(gapBetween(command, segs[segs.length - 1].end, command.length, scanned.heredocs))) return null; // a last here-document's body is not text to read
+    const env = { ...process.env, ...ctx.env };
+    const kinds = segs.map((x) => assignmentKind(x.text, env));
+    if (kinds.includes('risky')) return null;
+    const assigned = kinds.includes('plain');
     for (let i = 0; i < segs.length; i += 1) {
       const w = wordsOf(segs[i].text);
       if (!w.length || NOT_PLAIN_FIRST.has(w[0]) || /^[\w.-]+\(\)$/.test(w[0])) return null;
+      if (assigned && /^(?:set|shopt|declare|typeset|readonly|local)$/.test(w[0])) return null; // `set -a` would export the variables
+      // another push the gate did not class as heavy (a push with its own hooksPath, say) is not read here: the whole line keeps its class
+      if (!hs.some((h) => h.start === segs[i].start) && baseName(stripPrefix(w).words[0] ?? '') === 'git' && w.includes('push')) return null;
       if (i === 0) continue;
-      const gap = command.slice(segs[i - 1].end, segs[i].start);
+      const gap = gapBetween(command, segs[i - 1].end, segs[i].start, scanned.heredocs);
       if (!/^(?:\s|&&|\|\||\||;)*$/.test(gap)) return null; // no `&`, `|&`, comment or anything else between steps
-      if (i === at && /(?<!\|)\|(?!\|)/.test(gap)) return null; // a pipe INTO the push
     }
-    const text = command.slice(h.start, h.end).trim();
-    if (!text) return null;
-    const env = { ...process.env, ...ctx.env };
-    if (!lightPushDir(text, ctx.cwd, 'bash', env)) return null;
-    // Whatever is piped from the push runs at the same time as its hook: only plain output filters (lightPushDir's own list) may follow.
-    let last = at;
-    while (last + 1 < segs.length && /(?<!\|)\|(?!\|)/.test(command.slice(segs[last].end, segs[last + 1].start))) last += 1;
-    if (last > at && !lightPushDir(command.slice(h.start, segs[last].end).trim(), ctx.cwd, 'bash', env)) return null;
-    // Where the push runs: from the shell's folder, or after one leading literal `cd` (any other directory change: left as it is today).
-    const moves = segs.slice(0, at).filter((x) => movesDir(x.text));
-    if (moves.length > 1 || (moves.length === 1 && moves[0] !== segs[0])) return null;
-    const dir = lightPushDir(moves.length ? `${segs[0].text.trim()} && ${text}` : text, ctx.cwd, 'bash', env);
-    // The decision for that folder, as of now, must be light (the queue asks again, from its real folder and environment, at the start).
-    if (!dir || pushDecision(ctx, rules, dir, { read: ctx.read })?.class !== APPROVED_CLASS) return null;
-    const lead = command.slice(h.start, h.end).length - command.slice(h.start, h.end).trimStart().length;
-    return { start: h.start + lead, end: h.start + lead + text.length, text };
+    const out = [];
+    for (const h of hs) {
+      const at = segs.findIndex((x) => x.start === h.start && x.end === h.end);
+      if (at < 0) return null;
+      // a pipe INTO the push
+      if (at > 0 && /(?<!\|)\|(?!\|)/.test(gapBetween(command, segs[at - 1].end, segs[at].start, scanned.heredocs))) return null;
+      const text = command.slice(h.start, h.end).trim();
+      if (!text) return null;
+      if (!lightPushDir(text, ctx.cwd, 'bash', env)) return null;
+      // Whatever is piped from the push runs at the same time as its hook: only plain output filters (lightPushDir's own list) may follow.
+      let last = at;
+      while (last + 1 < segs.length && /(?<!\|)\|(?!\|)/.test(gapBetween(command, segs[last].end, segs[last + 1].start, scanned.heredocs))) last += 1;
+      if (last > at && !lightPushDir(command.slice(h.start, segs[last].end).trim(), ctx.cwd, 'bash', env)) return null;
+      // Where the push runs: from the shell's folder, or after one leading literal `cd` (only plain assignments may come before it;
+      // any other directory change: left as it is today).
+      const moveAt = segs.slice(0, at).findIndex((x) => movesDir(x.text));
+      const moves = segs.slice(0, at).filter((x) => movesDir(x.text));
+      if (moves.length > 1) return null;
+      if (moves.length === 1) {
+        if (moveAt < 0 || !segs.slice(0, moveAt).every((x) => assignmentKind(x.text, env) === 'plain')) return null;
+      }
+      const dir = lightPushDir(moves.length ? `${moves[0].text.trim()} && ${text}` : text, ctx.cwd, 'bash', env);
+      // The decision for that folder, as of now, must be light (the queue asks again, from its real folder and environment, at the start).
+      if (!dir || pushDecision(ctx, rules, dir, { read: ctx.read })?.class !== APPROVED_CLASS) return null;
+      const lead = command.slice(h.start, h.end).length - command.slice(h.start, h.end).trimStart().length;
+      out.push({ start: h.start + lead, end: h.start + lead + text.length, text });
+    }
+    return out;
   } catch { return null; }
 }
 
@@ -1546,11 +1622,11 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
       if (d.stale && !stale) { stale = d.stale; again = { ctx, dir }; }
       return d.class === h.class ? h : { ...h, class: d.class };
     });
-    // A flat line with a plain push as its only heavy step: only the push is wrapped (class guess push-light, checked by the queue).
+    // A flat line whose heavy steps are all plain pushes: only the pushes are wrapped (class guess push-light, checked by the queue).
     let joined = null;
-    if (heavy.length === 1 && found.heavy.length === 1 && heavy[0].class === 'push-gate' && rules?.pushGate?.repos && Object.keys(rules.pushGate.repos).length) {
-      joined = joinedPush(command, heavy[0], rules, { cwd: cwd || process.cwd(), env, exists: exists ?? existsSync, read: read ?? ((f) => readFileSync(f, 'utf8')) }, shell);
-      if (joined) heavy = [{ ...heavy[0], class: APPROVED_CLASS }];
+    if (heavy.length === found.heavy.length && heavy.every((h) => h.class === 'push-gate' && h.push) && rules?.pushGate?.repos && Object.keys(rules.pushGate.repos).length) {
+      joined = joinedPushes(command, heavy, rules, { cwd: cwd || process.cwd(), env, exists: exists ?? existsSync, read: read ?? ((f) => readFileSync(f, 'utf8')) }, shell);
+      if (joined) heavy = heavy.map((h) => ({ ...h, class: APPROVED_CLASS }));
     }
     const classes = [...new Set(heavy.map((h) => h.class))];
     const heldText = holdDenyMessage('this heavy command', payload);
@@ -1559,7 +1635,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     const heaviest = (cs) => cs.slice().sort((a, b) => boxOf(rules, b) - boxOf(rules, a))[0];
     const rewritten = rewriteCommand(command, heavy, found.flags, launcher, heaviest, shell, (c) => boxOf(rules, c), () => vitestWorkersFallback(rules), { cwd: cwd || process.cwd(), env, exists, read }, { checkPush: true });
     const wrapped = joined
-      ? `${command.slice(0, joined.start)}${wrapSegment(joined.text, APPROVED_CLASS, launcher, { checkPush: true })}${command.slice(joined.end)}`
+      ? joined.slice().sort((x, y) => y.start - x.start).reduce((acc, j) => `${acc.slice(0, j.start)}${wrapSegment(j.text, APPROVED_CLASS, launcher, { checkPush: true })}${acc.slice(j.end)}`, command)
       : rewritten;
     const weight = classes.map((c) => `${c} (box ${boxOf(rules, c)})`).join(', ');
     // Would approving again help? Build the entry the command would write and decide this push with it (no second note).

@@ -73,7 +73,7 @@ export async function grepContext(p) {
     const db = await h.openIndexRo();
     if (!db) return '';
     try {
-      const view = db.prepare('SELECT view_id FROM view WHERE path = ?').get(r.normPath(root));
+      const view = db.prepare('SELECT view_id FROM view WHERE path = ? AND state = \'live\'').get(r.normPath(root));
       if (!view) return '';
       const rows = db.prepare('SELECT vf.path AS path, s.qual AS qual, s.kind AS kind, s.start_line AS a, s.end_line AS b FROM name n JOIN symbol s ON s.name_id = n.name_id JOIN view_file vf ON vf.content_id = s.content_id WHERE n.name = ? AND vf.view_id = ? ORDER BY vf.path LIMIT 3').all(m[1], view.view_id);
       if (!rows.length) { h.logRow('code_index', 'rewrite', p, { tool: 'Grep', kind: 'grep-context', outcome: 'pass:no-definition', ms: Date.now() - t0 }); return ''; }

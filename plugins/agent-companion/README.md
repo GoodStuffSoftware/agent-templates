@@ -267,6 +267,8 @@ Since 0.36.0 the plugin can keep a local index of the definitions and text of yo
 
 The index needs Node with `node:sqlite`. The first build fetches the tree-sitter grammars it needs from the npm registry, pinned by version and hash. It runs in a hidden background process through the resource queue and stores its data under the plugin's state folder, never inside a repo. Set `code_store`, `code_store_roots`, `code_index` and `code_index_projects` to turn it on; `lesson_recall` and `transcript_store` are separate switches.
 
+A new worktree of an indexed repository indexes itself: the first edit, the first search or a session start in it asks for a background job for that one folder, normally done in a few seconds. The first search waits up to 6 seconds for it (`CODE_INDEX_NEWVIEW_WAIT_MS`, `0` turns the wait off), and if it is not ready the answer comes from the main checkout's copy and says so in its first line. Before 0.36.20 such a search silently used the main checkout's files. A job that is stopped or killed carries on at the next ask and says so in `build.log`. `status` shows when the index was last brought up to date and counts only the files a fill can still do. Details are in [docs/CODE-INDEX.md](docs/CODE-INDEX.md#new-worktrees).
+
 Query it with `node scripts/code-index.mjs search "<name or words>"`. Setup, the commands, what each hook does, what it will not rewrite, how it fails open and how its saving is measured are in [docs/CODE-INDEX.md](docs/CODE-INDEX.md).
 
 ## Session checkpoint (0.31.97)
