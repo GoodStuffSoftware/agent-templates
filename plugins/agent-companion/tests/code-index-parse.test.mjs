@@ -180,3 +180,43 @@ test('an uninstalled grammar in an installed runtime falls back', async (t) => {
     assert.equal(r.reason, 'grammar-missing');
   } finally { resetParsers(); rmSync(rt, { recursive: true, force: true }); }
 });
+
+// ---- C++ calls: qualified and template forms (query revision 3 of cpp) ----------------------------------------------
+
+// line of calls.cpp -> the name stored for the call on it
+const CPP_CALLS = {
+  plain: [2, 'plain'], field: [3, 'field'], arrow: [4, 'arrow'],
+  qualified: [5, 'qualified'], 'nested two scopes': [6, 'nested'], 'nested four scopes': [7, 'deepest'],
+  'template function': [8, 'make'], 'template method': [9, 'tmpl'], 'qualified template': [10, 'qtmpl'],
+  'nested qualified template': [11, 'nested_tmpl'], 'template method through a pointer': [12, 'arrow_tmpl'],
+  'static call on a template type': [13, 'from'], 'global scope': [14, 'global'],
+};
+for (const [form, [line, name]] of Object.entries(CPP_CALLS)) {
+  test(`C++ call stored: ${form}`, async (t) => {
+    if (!dir) return t.skip(skipWhy);
+    const r = await parseFile(src('calls.cpp'), { path: 'calls.cpp', dir });
+    assert.equal(r.parse, 'ok');
+    const rows = r.refs.filter((x) => x.kind === 'call' && x.line === line);
+    assert.deepEqual(rows.map((x) => x.name), [name]);
+    assert.equal(rows[0].in_ord, 0, 'the call belongs to run()');
+  });
+}
+
+test('C++ calls: every call line gives exactly one row, and a type name is not a call', async (t) => {
+  if (!dir) return t.skip(skipWhy);
+  const r = await parseFile(src('calls.cpp'), { path: 'calls.cpp', dir });
+  const calls = r.refs.filter((x) => x.kind === 'call');
+  assert.equal(calls.length, Object.keys(CPP_CALLS).length);
+  assert.equal(new Set(calls.map((x) => `${x.line}:${x.name}`)).size, calls.length);
+  assert.ok(!calls.some((x) => x.line === 15), 'a template type is not a call');
+});
+
+test('the query revision is per language: only cpp moved', async (t) => {
+  if (!dir) return t.skip(skipWhy);
+  const cpp = await parseFile(src('sample.cpp'), { path: 'sample.cpp', dir });
+  const js = await parseFile(src('sample.js'), { path: 'sample.js', dir });
+  const py = await parseFile(src('sample.py'), { path: 'sample.py', dir });
+  assert.match(cpp.parser, /\+q3$/);
+  assert.match(js.parser, /\+q2$/);
+  assert.match(py.parser, /\+q2$/);
+});
