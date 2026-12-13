@@ -18,6 +18,8 @@ export const CANCEL_EXIT = 79; // same value as resource-queue.mjs; kept here so
 export const CHECK_MS = 2000; // one timer for both request files
 export const PASS_BURST = 3; // passes in a row, with no wait, while the last one still found targets
 export const MAX_END_ARG_CHARS = 30_000; // the Windows command line limit is 32767; win-proc uses the same figure
+const RENAME_RETRIES = 3;
+const pauseSync = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* no wait */ } };
 export const MEMBERS_MAX_AGE_MS = 60_000; // last known members older than this are not used without the helper
 
 export const cancelFile = (dir, id) => join(dir, `lease-${id}.cancel`);
@@ -36,6 +38,7 @@ export const WHY = Object.freeze({
   noReading: 'no-reading', // the job's processes or the process table could not be read for a cancel
   noSlow: 'no-slow', // no way to set the speed (setSlow missing)
   slowRefused: 'slow-refused', // the helper refused the processor limit; no new try until the request is withdrawn
+  nothingToEnd: 'nothing-to-end', // the job runs only shared services, or processes whose start time is unknown: nothing may be ended
 });
 
 export const WHY_SENTENCES = Object.freeze({
@@ -43,6 +46,7 @@ export const WHY_SENTENCES = Object.freeze({
   [WHY.notWindows]: 'Stopping or slowing down a running job works only on Windows.',
   [WHY.noReading]: 'Its processes could not be read. Nothing was ended.',
   [WHY.noSlow]: "The queue can't change the speed of this job.",
+  [WHY.nothingToEnd]: 'This job runs only services other jobs may use, or processes the queue cannot identify safely. Nothing was ended.',
   [WHY.slowRefused]: 'Windows refused the processor limit for this job, so it keeps running at full speed.',
 });
 export const whySentence = (code) => WHY_SENTENCES[code] ?? null;
@@ -149,7 +153,7 @@ const DONE = new Set(['ended', 'gone', 'other_start', 'not_in_job']); // the pro
 export function createRunControl({
   dir, id, startedAt = 0, helper = null, job = null, snapshot, endProcesses, setSlow = null, slowCores = null, never = [],
   wrapperPid = process.pid, platform = process.platform, now = Date.now,
-  setTimer = (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; }, clearTimer = (t) => clearTimeout(t),
+  setTimer = (fn, ms, o) => { const t = setTimeout(fn, ms); if (o?.ref !== true) t.unref?.(); return t; }, clearTimer = (t) => clearTimeout(t),
   log = () => {},
 } = {}) {
   const files = { cancel: cancelFile(dir, id), slow: slowFile(dir, id), ctl: ctlFile(dir, id) };
@@ -173,6 +177,9 @@ export function createRunControl({
   let lastMembers = null; // {at, pids}
   let waiters = [];
   let lastCtl = '';
+  let everTargeted = false; // a pass has found something to end in this cancel
+  let settledOnce = false; // the last pass found no target: settled() resolves at once until a pass finds one again
+  let refusal = null; // the code of the last refusal, shown in .ctl
 
   const whyCancel = () => (platform !== 'win32' ? WHY.notWindows : (!helper || !job?.name) ? WHY.noJob : null);
   const whySlow = () => (platform !== 'win32' ? WHY.notWindows : (!helper || !job?.name) ? WHY.noJob : typeof setSlow !== 'function' ? WHY.noSlow : slowRefused ? WHY.slowRefused : null);
@@ -180,7 +187,7 @@ export function createRunControl({
   function writeCtl() {
     const wc = whyCancel(); const ws = whySlow();
     const body = {
-      v: CTL_VERSION, at: now(), pid: wrapperPid, state, req,
+      v: CTL_VERSION, at: now(), pid: wrapperPid, state, req, refusal,
       can: { cancel: wc == null, slow: ws == null }, why: { cancel: wc, slow: ws },
       slow: slowOn, slowCores: Number.isFinite(slowCores) && slowCores > 0 ? slowCores : null, ended, left, spared,
     };
@@ -189,8 +196,13 @@ export function createRunControl({
     if (text === lastCtl) return; // nothing changed: no write, no new time
     try {
       writeFileSync(`${files.ctl}.tmp`, JSON.stringify(body));
-      renameSync(`${files.ctl}.tmp`, files.ctl);
-      lastCtl = text;
+      for (let attempt = 0; ; attempt += 1) { // Windows: a reader may hold the target for a moment (the ledger's writer retries the same way)
+        try { renameSync(`${files.ctl}.tmp`, files.ctl); break; } catch (e) {
+          if (attempt >= RENAME_RETRIES) throw e;
+          pauseSync(10 + attempt * 10);
+        }
+      }
+      lastCtl = text; // only a write that took counts: a failed one is made good at the next check
     } catch (e) { log(`run-control: could not write ${files.ctl}: ${e?.code ?? e?.message ?? e}`); try { rmSync(`${files.ctl}.tmp`, { force: true }); } catch { /* gone */ } }
   }
 
@@ -230,14 +242,20 @@ export function createRunControl({
 
   function accept(v) {
     cancelled = true; cancelAt = v.at; req = v.at; answered = String(v.at);
-    state = CTL_STATES.cancelling; left = [];
+    state = CTL_STATES.cancelling; left = []; refusal = null; everTargeted = false; settledOnce = false;
     writeCtl();
   }
 
+  // Removes the request just answered (not a newer one written since): the next click is a new request, not "already being cancelled".
+  function dropRequest(at) {
+    try { const v = readJson(files.cancel); if (v && String(v.at) === String(at)) rmSync(files.cancel, { force: true }); } catch { /* gone */ }
+  }
+
   function refuse(v, code) {
-    req = v.at; answered = String(v.at); state = CTL_STATES.refused;
+    req = v.at; answered = String(v.at); state = CTL_STATES.refused; refusal = code;
     // the reason of this answer is the request's own; why.cancel keeps saying what is possible in general
     log(`run-control: cancel refused (${code})`);
+    dropRequest(v.at);
     writeCtl();
   }
 
@@ -274,6 +292,7 @@ export function createRunControl({
     const plan = planCancel({ rows, memberPids, wrapperPid, helperPid: helper?.pid, never });
     spared = plan.spared.map(({ pid, name, why }) => ({ pid, name, why }));
     if (plan.targets.length === 0) { left = []; return 0; }
+    everTargeted = true;
     const list = plan.targets.map((t) => ({ pid: t.pid, start: t.start, ...(m.checkJob ? { job: job.name } : {}) }));
     const stillThere = new Set(plan.targets.map((t) => t.pid));
     for (const chunk of chunkEntries(list)) {
@@ -293,7 +312,18 @@ export function createRunControl({
     try { n = await pass(); } catch (e) { log(`run-control: pass failed: ${e?.message ?? e}`); }
     passing = false;
     if (stopped) return;
-    if (n === 0) { burst = 0; writeCtl(); resolveWaiters(); return; }
+    if (n === 0) {
+      burst = 0;
+      if (!everTargeted && spared.length > 0) { // nothing it may end: the cancel is refused and the job stays controllable
+        dropRequest(cancelAt);
+        cancelled = false; cancelAt = null; state = CTL_STATES.refused; refusal = WHY.nothingToEnd; left = [];
+        log('run-control: cancel refused (' + WHY.nothingToEnd + ')');
+        writeCtl(); resolveWaiters(); arm();
+        return;
+      }
+      settledOnce = true; writeCtl(); resolveWaiters(); return;
+    }
+    settledOnce = false;
     if (n < 0) log('run-control: processes could not be read; trying again');
     writeCtl();
     if (n > 0 && burst + 1 < PASS_BURST) { burst += 1; await runPasses(); return; }
@@ -313,6 +343,7 @@ export function createRunControl({
     timer = null;
     if (stopped) return;
     try {
+      writeCtl(); // a no-op while nothing changed; after a failed write it makes good what the page missed
       if (cancelled) { await runPasses(); return; }
       const v = pendingCancel();
       if (v) {
@@ -333,7 +364,7 @@ export function createRunControl({
   function arm() {
     if (stopped || timer != null) return;
     if (childDone && !cancelled) return; // the job is over: nothing left to watch
-    timer = setTimer(() => { tick(); }, CHECK_MS);
+    timer = setTimer(() => { tick(); }, CHECK_MS, { ref: cancelled }); // a cancelling wrapper has no other work: its timer keeps it alive
   }
 
   return {
@@ -361,7 +392,10 @@ export function createRunControl({
     settled() {
       if (!cancelled || stopped) return Promise.resolve();
       if (preSpawn) return Promise.resolve(); // cancelled before the command started: nothing ran
-      return new Promise((r) => { waiters.push(r); });
+      if (settledOnce) return Promise.resolve();
+      const p = new Promise((r) => { waiters.push(r); });
+      arm(); // the passes go on even if the last one ran before anyone asked
+      return p;
     },
     /** The child (the shell) has exited. Without a cancel the check stops; with one the passes go on. */
     childGone() { childDone = true; if (!cancelled && timer != null) { clearTimer(timer); timer = null; } },

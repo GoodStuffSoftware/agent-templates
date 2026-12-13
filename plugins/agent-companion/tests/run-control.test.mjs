@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './isolate.mjs';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -107,7 +107,7 @@ function harness(opts = {}) {
       });
     },
     setSlow: opts.noSetSlow ? null : async (on) => { slowCalls.push(on); if (opts.slowFails?.length) return opts.slowFails.shift() ? false : true; return true; },
-    wrapperPid: WRAPPER, never: [], now: () => T0 + 5000, setTimer: (fn, ms) => { const t = { fn, ms }; timers.push(t); return t; },
+    wrapperPid: WRAPPER, never: [], now: () => T0 + 5000, setTimer: (fn, ms, o) => { const t = { fn, ms, ref: o?.ref === true }; timers.push(t); return t; },
     clearTimer: (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); }, log: (m) => logs.push(m),
   });
   const fire = async () => { const t = timers.shift(); assert.ok(t, 'a timer is armed'); t.fn(); await flush(); };
@@ -424,4 +424,89 @@ setInterval(() => {}, 1000);`);
     for (const p of ours) { try { process.kill(p); } catch { /* gone */ } }
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------- finding 1: nothing to end, and a wait that always resolves
+
+test('cancel with nothing it may end (only shared services, or no start time) is refused with a sentence; the job stays controllable', async () => {
+  const cases = [
+    ['a database server only', [...machine(), row(400, 300, 'postgres.exe', T0 + 20)], [400]],
+    ['a member without a start time', [...machine(), { pid: 401, ppid: 300, name: 'node.exe', exe: '', cmd: 'node', creationTime: null }], [401]],
+  ];
+  for (const [name, rows, members] of cases) {
+    const h = harness({ rows, members });
+    try {
+      h.rc.start(); h.ask();
+      await h.fire();
+      assert.equal(h.rc.cancelled, false, name);
+      assert.equal(h.rc.quiet, false, name);
+      const c = ctl(h.dir, 'a1');
+      assert.equal(c.state, 'refused', name); assert.equal(c.req, T0 + 1000, name);
+      assert.equal(c.refusal, WHY.nothingToEnd, name);
+      assert.ok(whySentence(WHY.nothingToEnd), name);
+      assert.deepEqual(c.can, { cancel: true, slow: true }, name);
+      assert.equal(h.world.calls.length, 0, name);
+      assert.equal(h.timers.length, 1, `${name}: the check goes on`);
+      let s = false; h.rc.settled().then(() => { s = true; }); await flush();
+      assert.equal(s, true, `${name}: nothing to wait for`);
+    } finally { h.done(); }
+  }
+});
+
+test('cancel: settled() resolves also when the last process went before the command exit was reported, and the wait timer keeps the process alive', async () => {
+  const h = harness();
+  try {
+    h.rc.start(); h.ask();
+    await h.fire(); // ends everything; the pass after it finds nothing
+    h.rc.childGone(); // the exit event comes only now
+    let s = false; h.rc.settled().then(() => { s = true; }); await flush();
+    assert.equal(s, true);
+  } finally { h.done(); }
+  const g = harness();
+  try {
+    g.rc.start(); g.ask(); g.world.deny.add(300);
+    await g.fire();
+    assert.equal(g.timers.length, 1);
+    assert.equal(g.timers[0].ref, true, 'a cancelling wrapper has no other work: its timer must not be unref-ed');
+  } finally { g.done(); }
+});
+
+// ---------------------------------------------------------------- finding 2: a refusal removes the request
+
+test('a refused cancel removes its request file, so the next click is a new request that is tried again', async () => {
+  const h = harness({ queryFails: true });
+  try {
+    h.rc.start(); h.ask();
+    await h.fire();
+    assert.equal(ctl(h.dir, 'a1').state, 'refused');
+    assert.equal(existsSync(cancelFile(h.dir, 'a1')), false);
+  } finally { h.done(); }
+  const g = harness({ rows: [...machine(), row(400, 300, 'postgres.exe', T0 + 20)], members: [400] });
+  try {
+    g.rc.start(); g.ask();
+    await g.fire();
+    assert.equal(ctl(g.dir, 'a1').state, 'refused');
+    assert.equal(existsSync(cancelFile(g.dir, 'a1')), false, 'also the refusal after the first reading');
+    g.ask(T0 + 2000); // the operator clicks again
+    await g.fire();
+    assert.equal(ctl(g.dir, 'a1').req, T0 + 2000, 'answered again');
+  } finally { g.done(); }
+});
+
+// ---------------------------------------------------------------- finding 3: .ctl catches up after a failed write
+
+test('a failed .ctl write is made good at the next check; a limited job shows its slow state', async () => {
+  const h = harness();
+  try {
+    mkdirSync(ctlFile(h.dir, 'a1')); // the target cannot be replaced: every write fails
+    h.rc.start();
+    writeFileSync(slowFile(h.dir, 'a1'), '{}');
+    await h.fire(); // the cap is applied, its answer cannot be written
+    assert.deepEqual(h.slowCalls, [true]);
+    rmSync(ctlFile(h.dir, 'a1'), { recursive: true, force: true }); // the reader lets go
+    await h.fire(); // nothing changed in the control itself: the next check still writes what was missed
+    const c = ctl(h.dir, 'a1');
+    assert.equal(c.slow, true, 'the page can offer normal speed');
+    assert.deepEqual(h.slowCalls, [true], 'the cap was not applied twice');
+  } finally { h.done(); }
 });
