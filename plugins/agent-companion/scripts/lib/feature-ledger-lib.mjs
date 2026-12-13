@@ -357,10 +357,12 @@ async function scanOneCachedRaw(f, root, st, { cacheDir, scanVersion = SCAN_VERS
 function mergeFile(rec, since, until, ctx) {
   const inWin = (ts) => ts >= since && ts <= until;
   const mine = rec.calls.filter(([ts]) => inWin(ts));
-  const sess = ctx.sessions.get(rec.sid) || { proj: rec.proj, mainUnits: 0, subUnits: 0, mainCalls: 0, subCalls: 0, subFiles: 0, start: Infinity, corrections: 0, partials: 0, denies: 0, outcomes: {}, tl: [], compacts: [], ev: { corr: [], partial: [], deny: [], out: [] } };
+  const sess = ctx.sessions.get(rec.sid) || { proj: rec.proj, mainUnits: 0, subUnits: 0, mainCalls: 0, subCalls: 0, subFiles: 0, start: Infinity, first: Infinity, corrections: 0, partials: 0, denies: 0, outcomes: {}, tl: [], compacts: [], ev: { corr: [], partial: [], deny: [], out: [] } };
   ctx.sessions.set(rec.sid, sess);
   let fileU = 0;
   const sub1 = rec.sub ? 1 : 0;
+  // the session's first call ever, window or not: the window cuts `start`, and a resumed session would look fresh (trialView)
+  for (const [ts] of rec.calls) if (ts < sess.first) sess.first = ts;
   for (const [ts, u] of mine) { sess.tl.push([ts, u, sub1]); fileU += u; if (ts < sess.start) sess.start = ts; if (rec.sub) { sess.subUnits += u; sess.subCalls++; } else { sess.mainUnits += u; sess.mainCalls++; } }
   if (rec.sub) { sess.subFiles++; ctx.subFileUnits.push(fileU); }
   if (rec.extra) ctx.extraStates.push(rec.agent ? { ...rec.extra, agent: rec.agent } : rec.extra);
@@ -531,7 +533,8 @@ function viewFrom(s, from) {
 export function trialView(s, at) {
   if (!s || !Number.isFinite(s.start)) return { reason: 'no-transcript' };
   if (!Number.isFinite(at)) return { reason: 'running-at-assignment' };
-  const fresh = s.start >= at - TRIAL_SLACK_MS;
+  // `first` is the session's first call ever; `start` is only the first inside the ledger window (a hand-built session has no `first`)
+  const fresh = (Number.isFinite(s.first) ? s.first : s.start) >= at - TRIAL_SLACK_MS;
   let from = null;
   if (fresh) from = at;
   else {
@@ -1139,13 +1142,26 @@ export function collectGrants(dir, since, until, info = null) {
     .map((r) => ({ ...r, at: new Date(Number(r.ts)).toISOString(), _t: Number(r.ts), event: 'queued', wait_ms: Number(r.waitedMs ?? r.wait_ms) || 0 }));
 }
 
+// Holdout rows: the rows inside the window, plus the first row ever of each (feature, session) that has one inside it. A session is put in
+// its arm at that first row, and a resumed session writes a new row at each start, so the window would otherwise move the assignment
+// to the resume (trialView tests the session against it). A session with no row inside the window is not read.
+export function collectHoldoutRows(dir, since, until) {
+  const all = readJsonl(join(dir, 'holdout.jsonl'), 'at', -Infinity, until).filter((r) => r.v === 2);
+  const key = (r) => `${r.feature}\u0000${r.session_id}`;
+  const firstOf = new Map(); const inside = new Set();
+  for (const r of all) { if (!firstOf.has(key(r))) firstOf.set(key(r), r); if (r._t >= since) inside.add(key(r)); }
+  const out = all.filter((r) => r._t >= since);
+  for (const k of inside) { const f = firstOf.get(k); if (f._t < since) out.push(f); }
+  return out.sort((a, b) => a._t - b._t);
+}
+
 // grantsDir: where the resource queue keeps grants.jsonl (ci-budget's budgetDir(); the CLI passes it); defaults to the telemetry dir.
 export async function collectTelemetry(dir, since, until, { grantsDir = dir } = {}) {
   const rd = (f, k) => readJsonl(join(dir, f), k, since, until);
   const grantsInfo = {};
   return {
     denials: rd('denials.jsonl', 'at'), bashTail: rd('bash-tail.jsonl', 'at'), readDedupe: rd('read-dedupe.jsonl', 'at'),
-    holdout: rd('holdout.jsonl', 'at').filter((r) => r.v === 2), subagentContext: rd('subagent-context.jsonl', 'at'),
+    holdout: collectHoldoutRows(dir, since, until), subagentContext: rd('subagent-context.jsonl', 'at'),
     ...Object.fromEntries(TELEMETRY_FILES.map(([key, file]) => [key, rd(file, 'at')])),
     resourceGrants: collectGrants(grantsDir, since, until, grantsInfo), resourceGrantsCoverage: grantsInfo,
   };
