@@ -1782,7 +1782,8 @@ function replayFixture({ spawns = 34, denials = [], planned = 0, unplanned = 0, 
   writeFileSync(join(tdir, 'handoff-limit.jsonl'), handoffRows.map(rowl).join(''));
   let n = 0;
   const mk = (text) => putWorker(`rp${n++}`, [prompt71(n), say(n, text)]);
-  for (let i = 0; i < planned; i++) mk('Handed off.\nDONE: partial, handoff at C:/fake/tasks/x-handoff.md');
+  // a planned worker wrote its handoff file itself (the count needs the own write), then closed with the exact words
+  for (let i = 0; i < planned; i++) { const H = 'C:/fake/tasks/x-handoff.md'; putWorker(`rp${n++}`, [prompt71(n), useRec(n, 'Write', { file_path: H, content: 'x' }, `pw${n}`), resRec(n, `pw${n}`), say(n, `Handed off.\nDONE: partial, handoff at ${H}`)]); }
   for (let i = 0; i < unplanned; i++) mk('STATUS: partial\nstopped early');
   for (let i = 0; i < done; i++) mk('STATUS: done');
   return W.analyze({ T, nowMs: T + 2 * HOUR });
@@ -2376,9 +2377,9 @@ function plannedFixture(limitFor = []) {
   const tdir = join(claude, 'agent-companion', 'telemetry'); mkdirSync(tdir, { recursive: true });
   writeFileSync(join(tdir, 'handoff-limit.jsonl'), limitFor.map((id, i) => rowl({ at: T + HOUR + 5000 + i, session_id: 's', agent_id: id, limit: 'soft', action: 'notice' })).join(''));
   const H = 'C:/gone/tmp/x-handoff.md'; // never on disk: the verdict must not need it
-  putWorker('exactMerged', [prompt71(0), say(1, `STATUS: partial. DONE: partial, handoff at ${H}`)]);
+  putWorker('exactMerged', [prompt71(0), ...wroteHandoff(H, 'w0'), say(4, `STATUS: partial. DONE: partial, handoff at ${H}`)]);
   putWorker('statusWithWrite', [prompt71(0), ...wroteHandoff(H, 'w1'), say(4, `STATUS: partial. Handoff at ${H}`)]);
-  putWorker('woken', [prompt71(0), say(1, `Handed off.\nDONE: partial, handoff at ${H}`), say(30, 'STATUS: partial\nthe queued job finished')]);
+  putWorker('woken', [prompt71(0), ...wroteHandoff(H, 'w7'), say(4, `Handed off.\nDONE: partial, handoff at ${H}`), say(30, 'STATUS: partial\nthe queued job finished')]);
   putWorker('limitWrite', [prompt71(0), ...wroteHandoff('C:/gone/y-handoff.md', 'w2'), say(4, 'STATUS: partial\nstopped at the limit')]);
   putWorker('limitShell', [prompt71(0), useRec(2, 'Bash', { command: 'cat > /t/z-handoff.md <<EOF\nnotes\nEOF' }, 'b1'), resRec(3, 'b1'), say(4, 'STATUS: partial\nstopped')]);
   putWorker('statusNoWrite', [prompt71(0), say(1, `STATUS: partial. Handoff at ${H}`)]);
@@ -2436,4 +2437,41 @@ test('0.36.20 partial-share: a declared handoff file counts whatever its name wh
   assert.equal(ws.finished, 13);
   assert.equal(ws.plannedHandoffs, 4, 'the exact words, the exact words alone, a Handoff label, a shell write: each with the worker\'s own write');
   assert.equal(ws.partialPct, +(100 * 7 / 9).toFixed(1), 'not planned: 7 partials (no write, another file written, prose, a FILES list, a failed write, a placeholder); the planned 4 leave both sides, blocked and done count in the 9');
+});
+
+// ---- 0.36.20 planned handoffs, the three rules of the count (one fixture per rule; each worker differs in one thing) ----
+test('0.36.20 partial-share: the handoff must be the worker\'s ending, the worker\'s own write, and declared or met by a limit row', () => {
+  const tdir = join(claude, 'agent-companion', 'telemetry'); mkdirSync(tdir, { recursive: true });
+  const row = (id, action = 'notice', limit = 'soft') => rowl({ at: T + HOUR + 5000, session_id: 's', agent_id: id, limit, action });
+  writeFileSync(join(tdir, 'handoff-limit.jsonl'), ['namedLimit', 'workAfterLimit'].map((id) => row(id)).join('') + row('returnRowOnly', 'return') + row('hardRow', 'deny', 'hard'));
+  const H = 'C:/gone/tmp/q-handoff.md'; // never on disk
+  const exact = `STATUS: partial. DONE: partial, handoff at ${H}`;
+  const w = (id) => wroteHandoff(H, id);
+  const bash = (cmd, id) => [useRec(5, 'Bash', { command: cmd }, id), resRec(6, id)];
+  const read = (id) => [useRec(5, 'Read', { file_path: 'C:/gone/tmp/a.mjs' }, id), resRec(6, id), useRec(6, 'Grep', { pattern: 'x' }, id + 'g'), resRec(7, id + 'g')];
+  const put = (id, recs) => putWorker(id, [prompt71(0), ...recs]);
+  // planned: the handoff is the ending
+  put('endsClean', [...w('p1'), say(8, exact)]);
+  put('looksAfter', [...w('p2'), ...read('p3'), say(9, exact)]);
+  put('workBefore', [...bash('npm test', 'p4'), ...w('p5'), say(8, exact)]);
+  put('namedLimit', [...w('p6'), say(8, `STATUS: partial\nstopped, the state is in ${H}`)]);
+  // rule 1: not the ending
+  put('testAfter', [...w('n1'), ...bash('npm test', 'n2'), say(9, exact)]);
+  put('editAfter', [...w('n3'), useRec(5, 'Edit', { file_path: 'C:/gone/src/a.mjs', old_string: 'a', new_string: 'b' }, 'n4'), resRec(6, 'n4'), say(9, exact)]);
+  put('longerLater', [...w('n5'), say(8, exact), say(30, `STATUS: partial\n${'carried on and wrote a long second report. '.repeat(5)}`)]);
+  put('workAfterLimit', [...w('n6'), ...bash('npm test', 'n7'), say(9, 'STATUS: partial\nstopped')]);
+  // rule 2: not its own write
+  const rec = { type: 'attachment', timestamp: wts(1), attachment: { type: 'hook_success', stdout: `{"hookSpecificOutput":{"additionalContext":"[agent-companion] Context at 163K: the record is at ${H}; append at most 10 lines"}}` } };
+  put('recordOnly', [rec, say(8, exact)]);
+  put('declaredNoWrite', [say(8, exact)]);
+  // rule 3: not declared, and no limit row of its own
+  put('namedNoRow', [...w('n8'), say(8, `STATUS: partial\nstopped, the state is in ${H}`)]);
+  put('returnRowOnly', [...w('n9'), say(8, 'STATUS: partial\nstopped')]);
+  put('hardRow', [...w('n10'), say(8, 'STATUS: partial\nstopped')]);
+  put('d1', [say(1, 'STATUS: done')]); put('d2', [say(1, 'STATUS: done')]);
+  const ws = W.analyze({ T, nowMs: T + 3 * HOUR }).workers.since;
+  assert.equal(ws.finished, 15);
+  // hardRow: a hard limit row with a handoff written counts as the worker's own limit (planned); the other eight partials do not
+  assert.equal(ws.plannedHandoffs, 5, 'endsClean, looksAfter, workBefore, namedLimit, hardRow');
+  assert.equal(ws.partialPct, +(100 * 8 / 10).toFixed(1), 'testAfter, editAfter, longerLater, workAfterLimit, recordOnly, declaredNoWrite, namedNoRow, returnRowOnly');
 });
