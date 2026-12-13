@@ -1,0 +1,330 @@
+// Queue: cancel and slow down a running job, the ledger side. The app writes lease-<id>.cancel and lease-<id>.slow; the job's wrapper
+// writes lease-<id>.ctl. Own temp ledger, fake clock and liveness; the one test with real processes starts small waiting Node
+// processes itself (hidden window) and the reaper policy is off, so nothing is ever ended. Never the live queue.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync, mkdirSync, utimesSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawn } from 'node:child_process';
+import './isolate.mjs';
+import {
+  acquire, resourceStatus, sweepLedger, releaseLease, setLeaseCancel, setLeaseSlow, clearLeaseSlow, defaultReapTable,
+} from '../scripts/ci-budget.mjs';
+import { writeTree } from '../scripts/lib/reaper.mjs';
+
+const MIN = 60_000;
+const NO_RULES = { version: 1, resources: {}, classes: [], rules: [] };
+const NOID = ['bbbb22', '223333'].join('');
+const NO_CTL_TEXT = "This job was started by a version that can't be stopped or slowed down here.";
+
+function world(extra = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'rq-run-'));
+  const w = { dir, t: 1_700_000_000_000, dead: new Set(), table: [] };
+  w.now = () => w.t;
+  w.opts = (o = {}) => ({
+    dir, now: w.now, sleep: () => {}, isAlive: (p) => !w.dead.has(p), sampler: () => 0,
+    budget: 8, cores: 8, staleMs: 1e12, rules: NO_RULES, env: {}, legacyDir: join(dir, 'legacy'), log: () => {},
+    registerExit: false, heartbeat: 'off', session: '', project: 'p', repo: 'r', worktree: dir,
+    freemem: () => 64 * 1024 ** 3, totalmem: () => 64 * 1024 ** 3,
+    reap: { policy: 'off', never: '' }, reapSeams: { table: () => w.table }, ...extra, ...o,
+  });
+  w.files = (re) => readdirSync(dir).filter((n) => re.test(n));
+  w.lease = (pid = 900) => {
+    const before = new Set(w.files(/^lease-[0-9a-f]+\.json$/));
+    const l = acquire(w.opts({ kind: 'targeted', pid }));
+    const name = w.files(/^lease-[0-9a-f]+\.json$/).find((n) => !before.has(n));
+    const id = name.slice(6, -5);
+    const rec = JSON.parse(readFileSync(join(dir, name), 'utf8'));
+    return { l, id, startedAt: rec.startedAt, pid };
+  };
+  w.write = (name, obj) => writeFileSync(join(dir, name), typeof obj === 'string' ? obj : JSON.stringify(obj));
+  w.read = (name) => JSON.parse(readFileSync(join(dir, name), 'utf8'));
+  w.ctl = (id, o = {}) => w.write(`lease-${id}.ctl`, {
+    v: 1, at: w.t, pid: 900, state: 'running', req: 0, can: { cancel: true, slow: true }, why: { cancel: null, slow: null }, slow: false, ended: null, left: [], ...o,
+  });
+  w.status = (o = {}) => resourceStatus(w.opts(o));
+  w.holder = (id, o = {}) => {
+    for (const r of w.status(o).resources) { const h = r.holders.find((x) => x.id === id); if (h) return h; }
+    return null;
+  };
+  w.done = () => rmSync(dir, { recursive: true, force: true });
+  return w;
+}
+// The tombstone (.cleared) a sweep or a manual release leaves is not one of the side files.
+const leaseFilesOf = (w, id) => w.files(new RegExp(`^lease-${id}\\.(?!cleared$)`));
+
+// ---------------------------------------------------------------- the file list
+
+test('release removes the lease and the cancel, slow and ctl files with it', () => {
+  const w = world();
+  try {
+    const { l, id } = w.lease();
+    w.ctl(id); w.write(`lease-${id}.cancel`, { at: w.t, by: 'operator' }); w.write(`lease-${id}.slow`, { at: w.t, by: 'operator' });
+    assert.ok(leaseFilesOf(w, id).length >= 4);
+    l.release();
+    assert.deepEqual(leaseFilesOf(w, id), []);
+  } finally { w.done(); }
+});
+
+test('a sweep that clears a dead lease and releaseLease take the same files', () => {
+  const w = world();
+  try {
+    const a = w.lease(901);
+    for (const x of ['ctl', 'cancel', 'slow']) w.write(`lease-${a.id}.${x}`, { at: w.t, by: 'operator' });
+    w.dead.add(901);
+    sweepLedger(w.opts());
+    assert.deepEqual(leaseFilesOf(w, a.id), [], 'process is gone: the lease and its side files go');
+    // releaseLease (the manual release)
+    for (const f of w.files(/^lease-/)) rmSync(join(w.dir, f));
+    const b = w.lease(902);
+    for (const x of ['ctl', 'cancel', 'slow']) w.write(`lease-${b.id}.${x}`, { at: w.t, by: 'operator' });
+    assert.equal(releaseLease(w.opts({ id: b.id })).ok, true);
+    assert.deepEqual(leaseFilesOf(w, b.id), []);
+  } finally { w.done(); }
+});
+
+test('leftovers of a lease that is gone are taken after 5 minutes, not before', () => {
+  const w = world();
+  try {
+    const keep = w.lease();
+    for (const x of ['ctl', 'cancel', 'slow']) { w.write(`lease-${NOID}.${x}`, { at: 1 }); }
+    w.status({ sweep: true });
+    assert.equal(w.files(new RegExp(`^lease-${NOID}\\.`)).length, 3, 'fresh leftovers stay');
+    const old = new Date(Date.now() - 6 * MIN);
+    for (const x of ['ctl', 'cancel', 'slow']) utimesSync(join(w.dir, `lease-${NOID}.${x}`), old, old);
+    w.status({ sweep: true });
+    assert.deepEqual(w.files(new RegExp(`^lease-${NOID}\\.`)), []);
+    assert.equal(existsSync(join(w.dir, `lease-${keep.id}.json`)), true, 'the live lease is not touched');
+  } finally { w.done(); }
+});
+
+// ---------------------------------------------------------------- the setters
+
+test('setters: a bad id and a lease that is not there', () => {
+  const w = world();
+  try {
+    for (const fn of [setLeaseCancel, setLeaseSlow, clearLeaseSlow]) {
+      assert.equal(fn(w.opts(), '../x').code, 'bad-id');
+      assert.equal(fn(w.opts(), 42).code, 'bad-id');
+      const r = fn(w.opts(), NOID, { startedAt: 1 });
+      assert.deepEqual([r.ok, r.code], [false, 'ended']);
+    }
+    assert.deepEqual(w.files(/\.(cancel|slow)$/), []);
+  } finally { w.done(); }
+});
+
+test('setters: no .ctl answers no-ctl with the sentence and writes nothing', () => {
+  const w = world();
+  try {
+    const { id, startedAt } = w.lease();
+    for (const fn of [setLeaseCancel, setLeaseSlow]) {
+      const r = fn(w.opts(), id, { startedAt });
+      assert.deepEqual([r.ok, r.code, r.error], [false, 'no-ctl', NO_CTL_TEXT]);
+    }
+    w.write(`lease-${id}.ctl`, '{"v":1,"sta'); // broken: counts as absent
+    assert.equal(setLeaseCancel(w.opts(), id, { startedAt }).code, 'no-ctl');
+    assert.deepEqual(w.files(/\.(cancel|slow)$/), []);
+  } finally { w.done(); }
+});
+
+test('setters: not-possible carries the sentence from .ctl', () => {
+  const w = world();
+  try {
+    const { id, startedAt } = w.lease();
+    w.ctl(id, { can: { cancel: false, slow: false }, why: { cancel: 'It runs a thing others use.', slow: 'The queue cannot see all processes of this job.' } });
+    const c = setLeaseCancel(w.opts(), id, { startedAt });
+    assert.deepEqual([c.ok, c.code, c.error], [false, 'not-possible', 'It runs a thing others use.']);
+    const s = setLeaseSlow(w.opts(), id, { startedAt });
+    assert.deepEqual([s.ok, s.code, s.error], [false, 'not-possible', 'The queue cannot see all processes of this job.']);
+    assert.deepEqual(w.files(/\.(cancel|slow)$/), []);
+  } finally { w.done(); }
+});
+
+test('setLeaseCancel writes {at, by}, leaves no temp file, and a second request changes nothing', () => {
+  const w = world();
+  try {
+    const { id, startedAt } = w.lease();
+    w.ctl(id);
+    const r = setLeaseCancel(w.opts(), id, { startedAt });
+    assert.deepEqual(r, { ok: true });
+    assert.deepEqual(w.read(`lease-${id}.cancel`), { at: w.t, by: 'operator' });
+    assert.deepEqual(w.files(/\.tmp-/), []);
+    w.t += 5000;
+    const again = setLeaseCancel(w.opts(), id, { startedAt });
+    assert.equal(again.ok, true);
+    assert.equal(w.read(`lease-${id}.cancel`).at, w.t - 5000, 'the file the wrapper may have answered is not rewritten');
+    // and while the wrapper says it is cancelling, a file that was removed is not written again
+    rmSync(join(w.dir, `lease-${id}.cancel`));
+    w.ctl(id, { state: 'cancelling' });
+    assert.equal(setLeaseCancel(w.opts(), id, { startedAt }).ok, true);
+    assert.deepEqual(w.files(/\.cancel$/), []);
+  } finally { w.done(); }
+});
+
+test('setLeaseSlow writes the file and clearLeaseSlow removes it; clearing needs no .ctl', () => {
+  const w = world();
+  try {
+    const { id, startedAt } = w.lease();
+    w.ctl(id);
+    assert.deepEqual(setLeaseSlow(w.opts(), id, { startedAt }), { ok: true });
+    assert.deepEqual(w.read(`lease-${id}.slow`), { at: w.t, by: 'operator' });
+    assert.deepEqual(clearLeaseSlow(w.opts(), id, { startedAt }), { ok: true });
+    assert.deepEqual(w.files(/\.slow$/), []);
+    assert.deepEqual(clearLeaseSlow(w.opts(), id, { startedAt }), { ok: true }, 'clearing twice is fine');
+    rmSync(join(w.dir, `lease-${id}.ctl`));
+    w.write(`lease-${id}.slow`, { at: 1, by: 'operator' });
+    assert.deepEqual(clearLeaseSlow(w.opts(), id, { startedAt }), { ok: true });
+    assert.deepEqual(w.files(/\.slow$/), []);
+  } finally { w.done(); }
+});
+
+test('setters: a different start time is another run, answered ended, and its files are not touched', () => {
+  const w = world();
+  try {
+    const { id, startedAt } = w.lease();
+    w.ctl(id); w.write(`lease-${id}.slow`, { at: 1, by: 'operator' });
+    assert.equal(setLeaseCancel(w.opts(), id, { startedAt: startedAt + 1 }).code, 'ended');
+    assert.equal(clearLeaseSlow(w.opts(), id, { startedAt: startedAt + 1 }).code, 'ended');
+    assert.equal(existsSync(join(w.dir, `lease-${id}.slow`)), true);
+    assert.equal(setLeaseSlow(w.opts(), id).ok, true, 'no startedAt: only the id is checked');
+  } finally { w.done(); }
+});
+
+test('setters: a job that ends between the write and the look leaves no file and answers ended', () => {
+  const w = world();
+  try {
+    const { l, id, startedAt } = w.lease();
+    w.ctl(id);
+    const r = setLeaseCancel(w.opts({ afterCtlWrite: () => l.release() }), id, { startedAt });
+    assert.deepEqual([r.ok, r.code], [false, 'ended']);
+    assert.deepEqual(leaseFilesOf(w, id), []);
+    const b = w.lease(903);
+    w.ctl(b.id);
+    const s = setLeaseSlow(w.opts({ afterCtlWrite: () => b.l.release() }), b.id, { startedAt: b.startedAt });
+    assert.equal(s.code, 'ended');
+    assert.deepEqual(leaseFilesOf(w, b.id), []);
+  } finally { w.done(); }
+});
+
+test('setters: a file that cannot be written answers io, never throws', () => {
+  const w = world();
+  try {
+    const { id, startedAt } = w.lease();
+    w.ctl(id);
+    mkdirSync(join(w.dir, `lease-${id}.slow`)); // a folder where the file belongs: the rename fails
+    const r = setLeaseSlow(w.opts(), id, { startedAt });
+    assert.deepEqual([r.ok, r.code], [false, 'io']);
+    assert.deepEqual(w.files(/\.tmp-/), []);
+    assert.doesNotThrow(() => setLeaseCancel(null, id), 'a missing ledger argument does not throw');
+  } finally { w.done(); }
+});
+
+// ---------------------------------------------------------------- status
+
+test('status: a holder with a .ctl gets control; one without gets none; a broken .ctl is none', () => {
+  const w = world();
+  try {
+    const a = w.lease(901);
+    const b = w.lease(902);
+    assert.equal('control' in w.holder(a.id, { sweep: false }), false, 'no .ctl: nothing added to the holder');
+    w.ctl(a.id, {
+      state: 'cancelling', can: { cancel: true, slow: false }, why: { cancel: null, slow: 'Not on this PC.' }, slow: true,
+      left: [{ pid: 4242, name: 'node.exe' }, 'junk'],
+    });
+    w.write(`lease-${b.id}.ctl`, '[1,');
+    assert.deepEqual(w.holder(a.id, { sweep: false }).control, {
+      state: 'cancelling', can: { cancel: true, slow: false }, why: { cancel: null, slow: 'Not on this PC.' }, slow: true, left: [{ pid: 4242, name: 'node.exe' }],
+    });
+    assert.equal('control' in w.holder(b.id, { sweep: false }), false);
+  } finally { w.done(); }
+});
+
+// ---------------------------------------------------------------- a cancelled job whose wrapper has died
+
+const row = (pid, creationTime) => ({ pid, ppid: 1, name: 'node.exe', creationTime });
+const WRAPPER_START = 1_699_999_000_000;
+function cancelled(w, procs, ctl = {}) {
+  const a = w.lease(900);
+  w.ctl(a.id, { state: 'cancelling', ...ctl });
+  writeTree(w.dir, a.id, { v: 1, root: { pid: 900, creationTime: WRAPPER_START }, at: w.t, costMs: null, procs: procs.map((p) => ({ pid: p.pid, creationTime: p.creationTime, image: 'node.exe', parentPid: 900 })) });
+  w.dead.add(900);
+  return a;
+}
+// Counted = a live holder (a cleared lease is still listed by status, marked stale).
+const counted = (w, id) => { const h = w.holder(id); return h !== null && !h.stale; };
+
+test('cancelling, wrapper gone, a recorded process alive: the lease stays, counted, until none is alive', () => {
+  const w = world();
+  try {
+    const a = cancelled(w, [row(5001, 111), row(5002, 222)]);
+    w.table = [row(5002, 222)];
+    assert.equal(counted(w, a.id), true);
+    assert.equal(existsSync(join(w.dir, `lease-${a.id}.json`)), true);
+    const held = w.status().resources.find((r) => r.holders.some((h) => h.id === a.id));
+    assert.equal(held.held > 0, true, 'its capacity is still counted');
+    w.table = [];
+    assert.equal(counted(w, a.id), false, 'none alive: the usual path clears it');
+    assert.deepEqual(leaseFilesOf(w, a.id), [`lease-${a.id}.tree`], 'its files go with it; the tree stays for the orphan pass');
+  } finally { w.done(); }
+});
+
+test('cancelling: the same number with another start time is not the recorded process', () => {
+  const w = world();
+  try {
+    const a = cancelled(w, [row(5001, 111)]);
+    w.table = [row(5001, 999)]; // the number was reused by a later process
+    assert.equal(counted(w, a.id), false);
+  } finally { w.done(); }
+});
+
+test('cancelling: kept at most 10 minutes after the wrapper was last seen', () => {
+  const w = world();
+  try {
+    const a = cancelled(w, [row(5001, 111)]);
+    w.table = [row(5001, 111)];
+    w.t += 9 * MIN;
+    assert.equal(counted(w, a.id), true);
+    w.t += 2 * MIN;
+    assert.equal(counted(w, a.id), false);
+  } finally { w.done(); }
+});
+
+test('a dead wrapper whose .ctl does not say cancelling is cleared at once, as today', () => {
+  const w = world();
+  try {
+    const a = cancelled(w, [row(5001, 111)], { state: 'running' });
+    w.table = [row(5001, 111)];
+    assert.equal(counted(w, a.id), false);
+    const b = cancelled(w, [row(5001, 111)]);
+    rmSync(join(w.dir, `lease-${b.id}.ctl`));
+    assert.equal(counted(w, b.id), false, 'no .ctl: the same');
+  } finally { w.done(); }
+});
+
+test('a live wrapper is never affected by the wait, and a cancelling lease without a tree is cleared', () => {
+  const w = world();
+  try {
+    const a = w.lease(900);
+    w.ctl(a.id, { state: 'cancelling' });
+    w.table = [row(5001, 111)];
+    assert.equal(counted(w, a.id), true);
+    w.dead.add(900);
+    assert.equal(counted(w, a.id), false, 'wrapper gone and no recorded tree: nothing to wait for');
+  } finally { w.done(); }
+});
+
+test('real processes: the lease stays while a recorded Node process lives and goes when it has ended', async () => {
+  const w = world({ reapSeams: {} });
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { windowsHide: true, stdio: 'ignore' });
+  try {
+    await new Promise((r) => { child.once('spawn', r); });
+    const mine = defaultReapTable().find((r) => r.pid === child.pid);
+    assert.ok(mine && mine.creationTime != null, 'the child is in the process table');
+    const a = cancelled(w, [row(child.pid, mine.creationTime)]);
+    assert.equal(counted(w, a.id), true, 'alive: kept');
+    await new Promise((r) => { child.once('exit', r); child.kill(); });
+    assert.equal(counted(w, a.id), false, 'ended: cleared');
+  } finally { child.kill(); w.done(); }
+});
