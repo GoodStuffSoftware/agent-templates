@@ -590,3 +590,38 @@ test('operator-stop reservations are not lifted by unreserve', async () => {
     assert.match(out.at(-1), /no reservation on box that you can lift; left 1 the operator set in the queue app/);
   } finally { w.done(); }
 });
+
+// ---------------------------------------------------------------- reads per poll
+
+test('a poll with several tickets and no side files opens no .order or .paused file; one that appears is seen at the next poll', async () => {
+  const fs = (await import('node:fs')).default;
+  const w = world();
+  const real = fs.readFileSync;
+  const opened = [];
+  try {
+    const holder = await acquireResources(w.opts({ resources: { r: 1 }, pid: 899 }));
+    const waiters = [w.start({ resources: { r: 1 } }), w.start({ resources: { r: 1 } }), w.start({ resources: { r: 1 } })];
+    await w.tick();
+    fs.readFileSync = function patched(file, ...rest) { opened.push(String(file)); return real.call(this, file, ...rest); };
+    fs.syncBuiltinESMExports();
+    try {
+      await w.tick(); // every waiter polls: readState over three tickets
+      w.status({ sweep: false });
+    } finally {
+      fs.readFileSync = real;
+      fs.syncBuiltinESMExports();
+    }
+    assert.ok(opened.some((f) => /ticket-[0-9a-f]+\.json$/.test(f)), 'the patch saw the ticket reads');
+    assert.deepEqual(opened.filter((f) => /\.(?:order|paused)$/.test(f)), [], 'no side file opened when none is listed');
+    // A pause written now is read at the next poll.
+    const id = w.idOf(waiters[1]);
+    assert.equal(setTicketPause(w.dir, id).ok, true);
+    assert.equal(w.entry(waiters[1]).pausedBy, 'operator');
+    holder.release();
+    for (const x of waiters) x.promise.catch(() => {});
+  } finally {
+    fs.readFileSync = real;
+    fs.syncBuiltinESMExports();
+    w.done();
+  }
+});

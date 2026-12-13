@@ -1077,6 +1077,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
   try { names = readdirSync(ctx.dir); } catch { /* no ledger yet */ }
   const leases = []; const tickets = []; const staleEntries = []; const reclaimed = []; const reservations = [];
   const leaseIds = new Set(); const ticketIds = new Set(); const endedLeases = [];
+  const listed = new Set(names); // a ticket's pause and order files are read only when this listing shows them (one that appears later is seen at the next poll)
   const legacy = readLegacy(ctx);
   for (const name of names) {
     let m = /^lease-([0-9a-f]+)\.json$/.exec(name);
@@ -1219,13 +1220,13 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
       delete e.boundPid;
       ticketIds.add(m[1]);
       e.pausedFile = join(ctx.dir, `ticket-${m[1]}.paused`);
-      e.pauseRaw = readJson(e.pausedFile);
+      e.pauseRaw = listed.has(`ticket-${m[1]}.paused`) ? readJson(e.pausedFile) : null;
       const pause = pauseOf(ctx, e.pauseRaw);
       e.passedFile = join(ctx.dir, `ticket-${m[1]}.passed`); { const pr = readPassed(e.passedFile); e.passed = pr.count; e.lastShadowAt = pr.shadowAt; }
       e.paused = Boolean(pause); e.pausedBy = pause ? pause.by : ''; e.pausedUntil = pause ? pause.until : null;
       // Queue controls: only a ticket that carries ctl (a runner that reads them) takes an order; any ticket obeys a pause.
       e.ctl = num(d.ctl) >= CTL_VERSION ? CTL_VERSION : 0;
-      e.orderRaw = e.ctl ? readJson(join(ctx.dir, `ticket-${m[1]}.order`)) : null;
+      e.orderRaw = e.ctl && listed.has(`ticket-${m[1]}.order`) ? readJson(join(ctx.dir, `ticket-${m[1]}.order`)) : null;
       const ord = orderOf(e.orderRaw);
       e.sortAt = ord ? ord.sortAt : 0; e.front = ord ? ord.front : false;
       const why = staleReason(ctx, e);
