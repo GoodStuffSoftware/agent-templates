@@ -21,14 +21,14 @@ const NO_CTL_TEXT = "This job was started by a version that can't be stopped or 
 
 function world(extra = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'rq-run-'));
-  const w = { dir, t: 1_700_000_000_000, dead: new Set(), table: [] };
+  const w = { dir, t: 1_700_000_000_000, dead: new Set(), table: [], reads: 0 };
   w.now = () => w.t;
   w.opts = (o = {}) => ({
     dir, now: w.now, sleep: () => {}, isAlive: (p) => !w.dead.has(p), sampler: () => 0,
     budget: 8, cores: 8, staleMs: 1e12, rules: NO_RULES, env: {}, legacyDir: join(dir, 'legacy'), log: () => {},
     registerExit: false, heartbeat: 'off', session: '', project: 'p', repo: 'r', worktree: dir,
     freemem: () => 64 * 1024 ** 3, totalmem: () => 64 * 1024 ** 3,
-    reap: { policy: 'off', never: '' }, reapSeams: { table: () => w.table }, ...extra, ...o,
+    reap: { policy: 'off', never: '' }, reapSeams: { table: () => { w.reads += 1; return w.table; } }, ...extra, ...o,
   });
   w.files = (re) => readdirSync(dir).filter((n) => re.test(n));
   w.lease = (pid = 900) => {
@@ -231,11 +231,11 @@ test('status: a holder with a .ctl gets control; one without gets none; a broken
     assert.equal('control' in w.holder(a.id, { sweep: false }), false, 'no .ctl: nothing added to the holder');
     w.ctl(a.id, {
       state: 'cancelling', can: { cancel: true, slow: false }, why: { cancel: null, slow: 'Not on this PC.' }, slow: true,
-      left: [{ pid: 4242, name: 'node.exe' }, 'junk'],
+      left: [{ pid: 4242, name: 'node.exe' }, 'junk'], spared: [{ pid: 77, name: 'x'.repeat(100) }, 5, null],
     });
     w.write(`lease-${b.id}.ctl`, '[1,');
     assert.deepEqual(w.holder(a.id, { sweep: false }).control, {
-      state: 'cancelling', can: { cancel: true, slow: false }, why: { cancel: null, slow: 'Not on this PC.' }, slow: true, left: [{ pid: 4242, name: 'node.exe' }],
+      state: 'cancelling', can: { cancel: true, slow: false }, why: { cancel: null, slow: 'Not on this PC.' }, slow: true, left: [{ pid: 4242, name: 'node.exe' }], spared: [{ pid: 77, name: 'x'.repeat(80) }],
     });
     assert.equal('control' in w.holder(b.id, { sweep: false }), false);
   } finally { w.done(); }
@@ -265,6 +265,7 @@ test('cancelling, wrapper gone, a recorded process alive: the lease stays, count
     const held = w.status().resources.find((r) => r.holders.some((h) => h.id === a.id));
     assert.equal(held.held > 0, true, 'its capacity is still counted');
     w.table = [];
+    w.t += 31_000; // the table read is shared for 30 s
     assert.equal(counted(w, a.id), false, 'none alive: the usual path clears it');
     assert.deepEqual(leaseFilesOf(w, a.id), [`lease-${a.id}.tree`], 'its files go with it; the tree stays for the orphan pass');
   } finally { w.done(); }
@@ -325,6 +326,43 @@ test('real processes: the lease stays while a recorded Node process lives and go
     const a = cancelled(w, [row(child.pid, mine.creationTime)]);
     assert.equal(counted(w, a.id), true, 'alive: kept');
     await new Promise((r) => { child.once('exit', r); child.kill(); });
+    w.t += 31_000;
     assert.equal(counted(w, a.id), false, 'ended: cleared');
   } finally { child.kill(); w.done(); }
+});
+
+// ---------------------------------------------------------------- the cost of waiting for a cancelled job's processes
+
+test('cancelling: no recorded pid exists -> the process table is not read at all', () => {
+  const w = world();
+  try {
+    const a = cancelled(w, [row(5001, 111), row(5002, 222)]);
+    w.dead.add(5001); w.dead.add(5002);
+    for (let i = 0; i < 5; i += 1) { w.t += 1000; assert.equal(counted(w, a.id), false); }
+    assert.equal(w.reads, 0);
+  } finally { w.done(); }
+});
+
+test('cancelling: the table is read at most once per 30 s for all wrappers; the start time is checked from the shared answer', () => {
+  const w = world();
+  try {
+    const a = cancelled(w, [row(5001, 111)]);
+    w.table = [row(5001, 111), row(5002, 999)]; // 5002 is another process now
+    const b = w.lease(901); // (this acquire sweeps once: that is the first read)
+    w.t += 40_000; w.reads = 0;
+    w.ctl(b.id, { state: 'cancelling' });
+    writeTree(w.dir, b.id, { v: 1, root: { pid: 901, creationTime: WRAPPER_START }, at: w.t, costMs: null, procs: [{ pid: 5002, creationTime: 222, image: 'node.exe', parentPid: 901 }] });
+    w.dead.add(901);
+    for (let i = 0; i < 10; i += 1) { // ten polls from ten different wrappers (each makes its own settings) within 20 s
+      w.t += 2000;
+      const h = w.status();
+      void h;
+    }
+    assert.equal(w.reads, 1, 'one read for the whole machine');
+    assert.equal(counted(w, a.id), true);
+    assert.equal(counted(w, b.id), false, 'the same number with another start time is not the process');
+    w.t += 31_000;
+    w.status();
+    assert.equal(w.reads, 2, 'a new read after 30 s');
+  } finally { w.done(); }
 });

@@ -1009,6 +1009,7 @@ function liveHold(ctx, file) {
 //   operator-stop.json  {at, until}                (nothing starts while it is there; a box reservation for group operator-stop covers older runners)
 // A broken, empty or half-written side file counts as absent.
 export const CTL_VERSION = 1;
+const LAST_PLACE_GAP_MS = 60_000; // the most a caller may add to the last key to say "after the last job" (the app adds 1 s)
 export const OPERATOR = 'operator';
 export const OPERATOR_STOP_GROUP = 'operator-stop'; // the reservation the queue app writes to stop new jobs (its own, never lifted by unreserve)
 const TICKET_SIDE_EXTS = ['paused', 'passed', 'shadow', 'order', 'cancel', 'live'];
@@ -1022,14 +1023,17 @@ function dropTicketFiles(dir, id) {
 // A lease and every file next to it: the one list (release, both sweeps in readState and releaseLease use it). .cancel and .slow are
 // written by the queue app, .ctl by the job's wrapper; .tree is not here on purpose (the orphan pass needs it after the lease).
 const LEASE_SIDE_EXTS = ['hb', 'act', 'live', 'use', 'prog', 'tmpdir', 'tw', 'cancel', 'slow', 'ctl'];
+// The orphan sweep's names: every side file, the tombstone, and the temp names the writers of .cancel, .slow and .ctl use for a moment.
+const LEASE_ORPHAN_RE = new RegExp(`^lease-([0-9a-f]+)\\.(?:${[...LEASE_SIDE_EXTS, 'cleared', 'cancel.tmp', 'slow.tmp', 'ctl.tmp'].join('|')})$`);
 // Moves the lease file aside first and returns true only for the caller that removed it (see dropFile).
 function dropLeaseFiles(dir, id) {
   return dropFile(join(dir, `lease-${id}.json`), ...LEASE_SIDE_EXTS.map((x) => join(dir, `lease-${id}.${x}`)));
 }
 
-// lease-<id>.ctl, written by the job's wrapper only: {v:1, at, pid, state, req, can:{cancel, slow}, why:{cancel, slow}, slow, ended, left:[{pid,name}]}.
+// lease-<id>.ctl, written by the job's wrapper only: {v:1, at, pid, state, req, can:{cancel, slow}, why:{cancel, slow}, slow, ended, left:[{pid,name}], spared:[{pid,name}]}.
 // A broken or empty file counts as absent.
 const CANCEL_WAIT_MAX_MS = 10 * 60_000;
+const procList = (a) => (Array.isArray(a) ? a.slice(0, 20).filter((p) => p && typeof p === 'object').map((p) => ({ pid: num(p.pid), name: typeof p.name === 'string' ? p.name.slice(0, 80) : '' })) : []);
 function ctlRunOf(d) {
   if (!d || typeof d !== 'object' || num(d.v) < 1 || typeof d.state !== 'string') return null;
   const text = (s) => (typeof s === 'string' && s ? s.slice(0, 300) : null);
@@ -1039,8 +1043,26 @@ function ctlRunOf(d) {
     why: { cancel: text(d.why?.cancel), slow: text(d.why?.slow) },
     slow: typeof d.slow === 'boolean' ? d.slow : typeof d.slow === 'string' ? d.slow.slice(0, 40) : null,
     ended: d.ended ?? null,
-    left: Array.isArray(d.left) ? d.left.slice(0, 20).filter((p) => p && typeof p === 'object').map((p) => ({ pid: num(p.pid), name: typeof p.name === 'string' ? p.name.slice(0, 80) : '' })) : [],
+    left: procList(d.left),
+    spared: procList(d.spared), // processes a cancel leaves alone because other jobs may use them
   };
+}
+// One process table read per TABLE_SHARE_MS on the whole machine for the cancel wait: the answer (pid and start time of every
+// process) is kept in cancel-table.json next to the leases. The reader claims the slot (stamps the file with the old rows) before it
+// reads, so a second wrapper that polls meanwhile uses the old rows. Two wrappers that start within the same millisecond may both read.
+const TABLE_SHARE_MS = 30_000;
+function sharedTable(ctx) {
+  const file = join(ctx.dir, 'cancel-table.json');
+  const prev = readJson(file);
+  const prevRows = prev && Array.isArray(prev.rows) ? prev.rows : null;
+  const now = ctx.now();
+  if (prev && now - num(prev.at) < TABLE_SHARE_MS && now >= num(prev.at)) return prevRows ?? undefined; // undefined: another wrapper is reading now
+  try { writeAtomic(ctx, file, { at: now, rows: prevRows }); } catch { /* read-only ledger: read without sharing */ }
+  const rows = reapCfg(ctx).table();
+  if (!Array.isArray(rows)) return prevRows;
+  const slim = rows.map((r) => ({ pid: r.pid, creationTime: r.creationTime ?? null }));
+  try { writeAtomic(ctx, file, { at: ctx.now(), rows: slim }); } catch { /* not shared */ }
+  return slim;
 }
 // True while a process of the lease's recorded tree is alive: same number AND same start time (a reused number is not ours).
 function cancelTreeWaits(ctx, e) {
@@ -1049,10 +1071,15 @@ function cancelTreeWaits(ctx, e) {
     if (ctx.now() - last > CANCEL_WAIT_MAX_MS) return false;
     const procs = readTree(ctx.dir, e.id)?.procs;
     if (!Array.isArray(procs) || !procs.length) return false;
-    const rows = reapCfg(ctx).table();
+    // readState runs in every waiting wrapper every few seconds, so this must stay cheap: first the pids alone (no process table),
+    // and only for a pid that exists the start time, from a table read that is shared by the whole machine for 30 s.
+    const maybe = procs.filter((p) => p.creationTime != null && ctx.isAlive(num(p.pid)));
+    if (!maybe.length) return false;
+    const rows = sharedTable(ctx);
+    if (rows === undefined) return true; // somebody else is reading the table this moment: keep the lease until the next look
     if (!Array.isArray(rows)) return false;
-    const byPid = new Map(rows.map((r) => [r.pid, r]));
-    return procs.some((p) => { const r = byPid.get(p.pid); return r && p.creationTime != null && r.creationTime === p.creationTime; });
+    const byPid = new Map(rows.map((r) => [r.pid, r.creationTime]));
+    return maybe.some((p) => byPid.get(p.pid) === p.creationTime);
   } catch { return false; }
 }
 
@@ -1326,6 +1353,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
       // Queue controls: only a ticket that carries ctl (a runner that reads them) takes an order; any ticket obeys a pause.
       // A full run cannot be controlled in this release (its wrapper does not read the files): no ctl, whatever the ticket says.
       e.ctl = d.kind === 'run' && num(d.ctl) >= CTL_VERSION ? CTL_VERSION : 0;
+      e.rules = num(d.ctl) >= CTL_VERSION ? CTL_VERSION : 0; // which rules the wrapper follows (a full run says so too, whatever e.ctl says)
       e.orderRaw = e.ctl && listed.has(`ticket-${m[1]}.order`) ? readJson(join(ctx.dir, `ticket-${m[1]}.order`)) : null;
       e.cancel = e.ctl && listed.has(`ticket-${m[1]}.cancel`) ? cancelOf(readJson(join(ctx.dir, `ticket-${m[1]}.cancel`))) : null;
       const ord = orderOf(e.orderRaw);
@@ -1404,7 +1432,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         try { if (Date.now() - statSync(join(ctx.dir, name)).mtimeMs > 60_000) tryUnlink(join(ctx.dir, name)); } catch { /* gone */ }
         continue;
       }
-      const m = /^lease-([0-9a-f]+)\.(?:hb|act|cleared|use|prog|tw|cancel|slow|ctl)$/.exec(name);
+      const m = LEASE_ORPHAN_RE.exec(name);
       if (!m || leaseIds.has(m[1])) continue;
       if (name.endsWith('.cleared') && tombstoneHeld(ctx, join(ctx.dir, name))) continue;
       try { if (Date.now() - statSync(join(ctx.dir, name)).mtimeMs > 300_000) tryUnlink(join(ctx.dir, name)); } catch { /* gone */ }
@@ -2215,7 +2243,7 @@ function acquireFull(ctx, opts) {
   const id = newId();
   const ticketFile = join(ctx.dir, `ticket-${id}.json`);
   const ticket = {
-    id, pid: ctx.pid, createdAt: begin, heartbeatAt: begin, repo: ctx.repo, worktree: ctx.worktree, kind: 'full', desired,
+    id, pid: ctx.pid, createdAt: begin, heartbeatAt: begin, repo: ctx.repo, worktree: ctx.worktree, kind: 'full', desired, ctl: CTL_VERSION, // the rules this wrapper follows: it obeys the stop (see the admit step below), passes paused tickets over and takes a place by createdAt; it cannot be moved, paused or cancelled
     ...(ctx.project ? { project: ctx.project } : {}), ...(ctx.session ? { session: ctx.session } : {}),
   };
   writeFileSync(ticketFile, JSON.stringify(ticket), { flag: 'wx' });
@@ -3293,7 +3321,7 @@ function holderOut(ctx, l, units, stale, now) {
     ceilingMs: liveCeilingMs(ctx.rules) || null,
     tmp: readTmpNote(ctx.dir, l.id),
     // What the job's wrapper says it can do (absent: no .ctl, a version that cannot be stopped or slowed down here).
-    ...(l.ctlRun ? { control: { state: l.ctlRun.state, can: l.ctlRun.can, why: l.ctlRun.why, slow: l.ctlRun.slow, left: l.ctlRun.left } } : {}),
+    ...(l.ctlRun ? { control: { state: l.ctlRun.state, can: l.ctlRun.can, why: l.ctlRun.why, slow: l.ctlRun.slow, left: l.ctlRun.left, spared: l.ctlRun.spared } } : {}),
     foreign: !!l.foreign, releaseCommand: l.foreign ? null : `node "${RELEASE_SCRIPT}" release ${l.id}`,
   };
 }
@@ -3424,8 +3452,8 @@ export function resourceStatus(opts = {}) {
       resources, queue, alerts, reservations, holds, recentClears: recentClears(ctx.dir, { now }), legacyLocks, strays,
       foreign: foreignSummary(state), stop: state.stop ? {
         at: state.stop.at, until: state.stop.until,
-        // waiting jobs the stop may not hold: no ctl marker and either a full run or a request for named slots only (the box reservation covers the rest)
-        notCovered: state.tickets.filter((q) => !q.ctl && (q.kind !== 'run' || !usesBox(q))).length,
+        // waiting jobs the stop may not hold: no marker (a wrapper from an older version; a current full run and a current run obey it) and either a full run or a request for named slots only (the box reservation covers the rest)
+        notCovered: state.tickets.filter((q) => !q.rules && (q.kind !== 'run' || !usesBox(q))).length,
       } : null,
     };
   } catch (err) {
@@ -3691,6 +3719,8 @@ function setterAdmit(ctx, fn) {
   ctx.lockDeadline = Date.now() + ctx.lockWaitMs;
   try { return withAdmit(ctx, fn); } finally { ctx.lockDeadline = 0; }
 }
+// A full run's wrapper (acquireFull) obeys the stop and passes paused tickets over, but never reads .paused, .order or .cancel for itself.
+const FULL_RUN_TEXT = "A full test run can't be paused or cancelled here.";
 const BUSY = { ok: false, error: 'The queue is busy. Try again.', code: 'busy' };
 // Checks shared by the setters: a plain id, and a ticket that exists (a side file for a missing ticket would be an orphan).
 function ctlTicket(ctx, id) {
@@ -3707,7 +3737,10 @@ function ticketsOnDisk(ctx) {
   for (const n of names) {
     const m = /^ticket-([0-9a-f]+)\.json$/.exec(n);
     const d = m ? readJson(join(ctx.dir, n)) : null;
-    if (d) out.push({ id: m[1], createdAt: d.createdAt, ctl: d.ctl });
+    if (d) {
+      const ord = d.kind === 'run' && num(d.ctl) >= CTL_VERSION ? orderOf(readJson(join(ctx.dir, `ticket-${m[1]}.order`))) : null;
+      out.push({ id: m[1], createdAt: d.createdAt, sortKey: ord && ord.sortAt > 0 && !ord.front ? ord.sortAt : num(d.createdAt), ctl: d.ctl });
+    } // ctl as written: a current full run carries it too
   }
   return out;
 }
@@ -3729,7 +3762,7 @@ export function setTicketPause(ledger, id, opts = {}) {
     const ctx = ctlCtx(ledger);
     const c = ctlTicket(ctx, id);
     if (c.error) return { ok: false, error: c.error, code: c.code };
-    if (c.ticket.kind === 'full') return { ok: false, error: `ticket ${id} is a full run, which cannot be paused in this version`, code: 'no-ctl' };
+    if (c.ticket.kind === 'full') return { ok: false, error: FULL_RUN_TEXT, code: 'full-run' };
     const now = ctx.now();
     const want = Number(opts.until);
     const until = Math.min(Number.isFinite(want) && want > now ? want : now + MAX_PAUSE_MS, now + MAX_PAUSE_MS);
@@ -3771,7 +3804,14 @@ export function setTicketOrder(ledger, id, opts = {}) {
     }
     if (opts.front !== undefined) front = opts.front === true;
     // A place in the future would sort the job behind every job that queues after it, and the checks below could not see those.
-    if (sortAt > ctx.now()) return { ok: false, error: 'sortAt is in the future', code: 'bad-order' };
+    // "Last of the line" is asked as the last key plus a gap, which can land after now: the place is then now itself, which is still
+    // behind every key there is (no key is in the future), and a job that queues later sorts after it. Anything further out is refused.
+    const nowMs = ctx.now();
+    if (sortAt > nowMs) {
+      const top = ticketsOnDisk(ctx).filter((t) => t.id !== id).reduce((m, t) => Math.max(m, num(t.sortKey)), 0);
+      if (top > 0 && top < nowMs && sortAt - top <= LAST_PLACE_GAP_MS) sortAt = nowMs;
+      else return { ok: false, error: 'sortAt is in the future', code: 'bad-order' };
+    }
     // Two jobs must never wait for each other. A runner from before the controls sorts by createdAt alone, a new one by the place.
     // A job placed behind such a job that queued later than it would wait for that job (new view) while that job waits for it (old
     // view). A job at the front waits for nobody, so only a place counts.
@@ -3811,7 +3851,8 @@ export function setTicketCancel(ledger, id) {
           const started = readState(ctx, { reclaim: false }).leases.some((l) => l.tid === id);
           return started ? { ok: false, error: `job ${id} started already; it cannot be cancelled now`, code: 'started' } : { ok: false, error: c.error, code: c.code };
         }
-        if (num(c.ticket.ctl) < CTL_VERSION || c.ticket.kind !== 'run') return { ok: false, error: `ticket ${id} belongs to a runner from an older version (or is not a queued run) and cannot be cancelled`, code: 'no-ctl' };
+        if (c.ticket.kind === 'full') return { ok: false, error: FULL_RUN_TEXT, code: 'full-run' };
+        if (num(c.ticket.ctl) < CTL_VERSION || c.ticket.kind !== 'run') return { ok: false, error: `ticket ${id} belongs to a runner from an older version and cannot be cancelled`, code: 'no-ctl' };
         if (readState(ctx, { reclaim: false }).leases.some((l) => l.tid === id)) return { ok: false, error: `job ${id} started already; it cannot be cancelled now`, code: 'started' };
         const file = join(ctx.dir, `ticket-${id}.cancel`);
         writeAtomic(ctx, file, { at: ctx.now(), by: OPERATOR });
