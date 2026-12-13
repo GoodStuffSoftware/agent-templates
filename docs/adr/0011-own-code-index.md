@@ -1,6 +1,6 @@
 # ADR 0011: our own cross-project code index and transcript index, linked to memories
 
-**Status:** Accepted (2026-12-07), release 0.36.0. Supersedes ADR 0009; the code graph is removed in a later release.
+**Status:** Accepted (2026-12-07), release 0.36.0. Supersedes ADR 0009; the code graph is removed in a later release. Amended 2026-12-13 for 0.36.20: [new worktrees](#amendment-03620-new-worktrees).
 **Date:** 2026-12-07
 **Owner:** agent-companion plugin (`plugins/agent-companion/`)
 **Code:** `scripts/code-index.mjs`, `scripts/lib/code-index/*.mjs`, `hooks/code-store.mjs`,
@@ -156,8 +156,9 @@ aider repo map <https://aider.chat/docs/repomap.html>.
 - **Guard rates** (activity, never a benefit, per ADR 0010): fallback (a grep on the same term within 5 calls after an empty or
   ambiguous answer), widen (a wider Read of a narrowed file within 3 calls), shadow mismatches, pass-through reasons.
 - **Status** follows ADR 0010: `proven` needs a 90% lower bound above 0 with at least 10 events; the deprecation rule applies.
-- **Telemetry:** `telemetry/code-index.jsonl` rows `line`, `rewrite`, `query`, `fallback-exec`, `shadow`, `recall`, `index`,
-  `anchor`, `sweep`; counts, sizes and timings only, never transcript or code text. Hook latency comes from the existing
+- **Telemetry:** `telemetry/code-index.jsonl` rows `line`, `rewrite`, `query`, `outline`, `fallback-exec`, `shadow`, `recall`, `index`,
+  `anchor`, `sweep`; counts, sizes and timings only, never transcript or code text. Since 0.36.20 the CLI rows say which worker asked, in which
+  folder (a hash) and whether the answer came from the folder's own view or the main checkout's copy (see the amendment). Hook latency comes from the existing
   hook-timing telemetry.
 
 ## Rollout
@@ -207,3 +208,20 @@ aider repo map <https://aider.chat/docs/repomap.html>.
   cleaned up; run it only after deciding those are not needed (or keep a `VACUUM INTO` snapshot first).
 - **Bring graphify back (after removal lands):** revert the graphify-removal commit; its options and registry entry return and its graphs rebuild
   on first use (about 90 s per worktree).
+
+## Amendment 0.36.20: new worktrees
+
+**Problem.** The build indexes the repositories under the configured roots once. A worktree made later had no view, and a search there fell back to the main checkout's copy and reported it as fresh. In a measured stretch 67 of 81 worker folders never got into the index, so most worker searches silently read the wrong files.
+
+**Decision.**
+
+- A new worktree of an indexed repository gets its own view by itself, from one single-folder background job, asked for at the first edit, the first `search` or `outline`, or a session start in the folder, at most once per 3 minutes per folder.
+- The first `search` or `outline` waits up to 6 seconds (`CODE_INDEX_NEWVIEW_WAIT_MS`, 0 = off, at most 60000). Grep rewrites and hooks never wait.
+- An answer given before the view exists says in its first line that it comes from the main checkout's copy.
+- The job stores new content in short holds of the index lock and makes the view in the `building` state, which searches and sweeps ignore, so a half-built view never answers.
+- CLI query rows record the worker, the folder hash, the origin of the answer and the wait, so the share of misleading main-copy answers can be counted. The agent id reaches the CLI through the Bash hook (`--agent-id`), because a command's environment carries no agent id.
+- `status` stops counting files that no fill can do as "to go", and shows when the index was last brought up to date next to the last full pass.
+
+**Alternatives.** A job at worker spawn: not built; the first edit, search or session start already cover every folder that is used, with no extra hook. Waiting longer than 6 seconds: a slow job would hold a worker back, and the label already makes a late answer honest. Reading the agent id from the environment: Claude Code does not set one.
+
+**Consequences.** A job started from inside a resource-queue wrapper is stopped with the wrapper and starts again at the next ask. A worktree far behind the main checkout takes seconds, not milliseconds, and its first search may be labelled. Details and measured times are in [CODE-INDEX.md](../../plugins/agent-companion/docs/CODE-INDEX.md#new-worktrees); the fields are in [TELEMETRY.md](../../plugins/agent-companion/docs/TELEMETRY.md).
