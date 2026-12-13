@@ -109,6 +109,15 @@ function lightTokens(text, ps) {
 }
 
 const literalDir = (w) => typeof w === 'string' && w !== '' && !w.startsWith('-') && !/[*?[~%!]/.test(w);
+/**
+ * A folder word as this process can resolve it. Git Bash writes `C:/x` as `/c/x`: on Windows that form maps to the drive; any other
+ * absolute Git Bash path (`/tmp`, `/usr/...`) lies in the shell's own tree, which cannot be placed here, so it is null.
+ */
+function folderWord(w, win = process.platform === 'win32') {
+  if (!win || !w.startsWith('/')) return w;
+  const m = /^\/([A-Za-z])(?:\/(.*))?$/.exec(w);
+  return m ? `${m[1].toUpperCase()}:/${m[2] ?? ''}` : null;
+}
 
 // `git push` options that change nothing about which hooks run. Anything else (also an abbreviation of a long option) keeps the slot.
 // (The option that skips the hook never reaches this check: the gate sees no heavy command then.)
@@ -127,6 +136,7 @@ const NO_OUTPUT = new Set(['/dev/null', 'nul']); // the only files a redirect ma
 export function lightPushDir(command, cwd, shell = 'bash', env = process.env) {
   try {
     const ps = shell === 'powershell';
+    const fw = (w) => (ps ? w : folderWord(w));
     const items = lightTokens(String(command).trim(), ps);
     if (!items || !items.length || !cwd) return null;
     let i = 0;
@@ -140,7 +150,8 @@ export function lightPushDir(command, cwd, shell = 'bash', env = process.env) {
       if (!literalDir(to)) return null;
       if (!ps && env?.CDPATH && !isAbsolute(to) && !/^\.{1,2}(\/|$)/.test(to)) return null; // bash would look in CDPATH first
       i += 1;
-      const target = resolve(dir, to);
+      const target = fw(to) === null ? null : resolve(dir, fw(to));
+      if (target === null) return null;
       const sep = items[i];
       if (sep?.t !== 'op' || !(sep.v === '&&' || (ps && sep.v === ';' && existsSync(target)))) return null; // a failed cd before `;` pushes from here
       i += 1;
@@ -154,7 +165,8 @@ export function lightPushDir(command, cwd, shell = 'bash', env = process.env) {
       const to = word();
       if (!literalDir(to)) return null;
       i += 1;
-      dir = resolve(dir, to);
+      if (fw(to) === null) return null;
+      dir = resolve(dir, fw(to));
     }
     if (word() !== 'push') return null;
     i += 1;
