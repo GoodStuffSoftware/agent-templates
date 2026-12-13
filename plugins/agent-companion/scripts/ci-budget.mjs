@@ -1019,6 +1019,43 @@ function dropTicketFiles(dir, id) {
   for (const f of ticketSideFiles(dir, id)) tryUnlink(f);
 }
 
+// A lease and every file next to it: the one list (release, both sweeps in readState and releaseLease use it). .cancel and .slow are
+// written by the queue app, .ctl by the job's wrapper; .tree is not here on purpose (the orphan pass needs it after the lease).
+const LEASE_SIDE_EXTS = ['hb', 'act', 'live', 'use', 'prog', 'tmpdir', 'tw', 'cancel', 'slow', 'ctl'];
+// Moves the lease file aside first and returns true only for the caller that removed it (see dropFile).
+function dropLeaseFiles(dir, id) {
+  return dropFile(join(dir, `lease-${id}.json`), ...LEASE_SIDE_EXTS.map((x) => join(dir, `lease-${id}.${x}`)));
+}
+
+// lease-<id>.ctl, written by the job's wrapper only: {v:1, at, pid, state, req, can:{cancel, slow}, why:{cancel, slow}, slow, ended, left:[{pid,name}]}.
+// A broken or empty file counts as absent.
+const CANCEL_WAIT_MAX_MS = 10 * 60_000;
+function ctlRunOf(d) {
+  if (!d || typeof d !== 'object' || num(d.v) < 1 || typeof d.state !== 'string') return null;
+  const text = (s) => (typeof s === 'string' && s ? s.slice(0, 300) : null);
+  return {
+    state: d.state.slice(0, 40), at: num(d.at), pid: num(d.pid), req: num(d.req),
+    can: { cancel: d.can?.cancel === true, slow: d.can?.slow === true },
+    why: { cancel: text(d.why?.cancel), slow: text(d.why?.slow) },
+    slow: typeof d.slow === 'boolean' ? d.slow : typeof d.slow === 'string' ? d.slow.slice(0, 40) : null,
+    ended: d.ended ?? null,
+    left: Array.isArray(d.left) ? d.left.slice(0, 20).filter((p) => p && typeof p === 'object').map((p) => ({ pid: num(p.pid), name: typeof p.name === 'string' ? p.name.slice(0, 80) : '' })) : [],
+  };
+}
+// True while a process of the lease's recorded tree is alive: same number AND same start time (a reused number is not ours).
+function cancelTreeWaits(ctx, e) {
+  try {
+    const last = Math.max(num(e.heartbeatAt), num(e.hbSide), num(e.startedAt), num(e.createdAt), num(e.ctlRun.at));
+    if (ctx.now() - last > CANCEL_WAIT_MAX_MS) return false;
+    const procs = readTree(ctx.dir, e.id)?.procs;
+    if (!Array.isArray(procs) || !procs.length) return false;
+    const rows = reapCfg(ctx).table();
+    if (!Array.isArray(rows)) return false;
+    const byPid = new Map(rows.map((r) => [r.pid, r]));
+    return procs.some((p) => { const r = byPid.get(p.pid); return r && p.creationTime != null && r.creationTime === p.creationTime; });
+  } catch { return false; }
+}
+
 // Position keys, used everywhere tickets are sorted or placed. A ticket's key is sortAt (set by a move) else createdAt, which stays
 // as it is so waiting time and aging keep counting from the real start. A front ticket sorts before every ticket that is not.
 const sortKeyOf = (t) => (num(t.sortAt) > 0 ? num(t.sortAt) : num(t.createdAt));
@@ -1166,6 +1203,8 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
       // Only a young lease needs it: the count stops mattering once the lease is warm (live capacity's warm-up is 33 s).
       e.testWorkers = e.kind === 'run' && ctx.now() - num(e.startedAt) < 120_000 ? readTw(twFile(ctx.dir, m[1])) : null;
       e.useFile = useFile(ctx.dir, m[1]);
+      // The wrapper's control record: read only when this listing shows it, so a queue without one reads no extra file.
+      e.ctlRun = e.boundPid === 0 && listed.has(`lease-${m[1]}.ctl`) ? ctlRunOf(readJson(join(ctx.dir, `lease-${m[1]}.ctl`))) : null;
       // Live capacity: the wrapper's measured usage of this lease (sidecar) and what the job was expected to need.
       e.expCpu = d.expCpu == null ? null : Math.max(0, num(d.expCpu));
       e.expRamMb = Math.max(0, Math.trunc(num(d.expRamMb)));
@@ -1192,11 +1231,14 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
           why = null;
         }
       }
+      // A cancelled job whose wrapper has died: its processes may still run. The lease (and so its capacity) stays, counted, until
+      // none of its recorded processes is alive (at most CANCEL_WAIT_MAX_MS), then the usual path clears it and the orphan pass runs.
+      if (why === 'process is gone' && e.ctlRun?.state === 'cancelling' && cancelTreeWaits(ctx, e)) { leases.push(e); continue; }
       if (why) {
         staleEntries.push({ ...e, type: 'lease', stale: why });
         // A cheap sweep (status, heartbeat) never asks the process table: a stale heartbeat with a live pid is left for a full sweep.
         if (reclaim && !(cheap && why === 'heartbeat is stale')) {
-          const won = dropFile(file, hbFile, e.actFile, liveFile, e.useFile, e.progFile, tmpNoteFile(ctx.dir, e.id), twFile(ctx.dir, e.id));
+          const won = dropLeaseFiles(ctx.dir, e.id);
           mirrorLease(ctx, e.id, null);
           endedLeases.push(e);
           if (won) { // only the process that removed it reports and logs it
@@ -1241,7 +1283,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         if (v && !v.keep && reclaim) {
           // The tombstone first, so the owner's heartbeat does not put the lease back.
           writeTombstone(ctx, m[1], e.pid);
-          const won = dropFile(file, hbFile, e.actFile, liveFile, e.useFile, e.progFile, tmpNoteFile(ctx.dir, e.id), twFile(ctx.dir, e.id));
+          const won = dropLeaseFiles(ctx.dir, e.id);
           mirrorLease(ctx, e.id, null);
           endedLeases.push(e);
           if (won) reclaimed.push({ type: 'lease', pid: e.pid, worktree: e.worktree, why: `rule ${v.rule}` });
@@ -1362,7 +1404,7 @@ export function readState(ctx, { reclaim = true, cheap = false } = {}) {
         try { if (Date.now() - statSync(join(ctx.dir, name)).mtimeMs > 60_000) tryUnlink(join(ctx.dir, name)); } catch { /* gone */ }
         continue;
       }
-      const m = /^lease-([0-9a-f]+)\.(?:hb|act|cleared|use|prog|tw)$/.exec(name);
+      const m = /^lease-([0-9a-f]+)\.(?:hb|act|cleared|use|prog|tw|cancel|slow|ctl)$/.exec(name);
       if (!m || leaseIds.has(m[1])) continue;
       if (name.endsWith('.cleared') && tombstoneHeld(ctx, join(ctx.dir, name))) continue;
       try { if (Date.now() - statSync(join(ctx.dir, name)).mtimeMs > 300_000) tryUnlink(join(ctx.dir, name)); } catch { /* gone */ }
@@ -1863,15 +1905,8 @@ function createLease(ctx, {
       // Nothing can put the lease back after this. The thread itself is ended
       // in the background; it has nothing left to do.
       heartbeat.stopSync();
-      tryUnlink(file);
-      tryUnlink(hbFile);
+      dropLeaseFiles(ctx.dir, id);
       mirrorLease(ctx, id, null);
-      tryUnlink(actFile);
-      tryUnlink(join(ctx.dir, `lease-${id}.live`));
-      tryUnlink(useFile(ctx.dir, id));
-      tryUnlink(progFile(ctx.dir, id));
-      tryUnlink(tmpNoteFile(ctx.dir, id));
-      tryUnlink(twFile(ctx.dir, id));
       tryUnlink(clearedFile);
       if (ukey && liveOn(ctx)) { // one history row per measured run (null when the run was too short to trust)
         try {
@@ -3257,6 +3292,8 @@ function holderOut(ctx, l, units, stale, now) {
     stuck: l.stuck ? { quietMs: l.stuck.quietMs, quietLimitMs: l.stuck.quietLimitMs, heldMs: l.stuck.heldMs, expectedHoldMs: l.stuck.expectedHoldMs, signals: l.stuck.signals, by: l.stuck.by, policy: stuckPolicy(ctx) } : null,
     ceilingMs: liveCeilingMs(ctx.rules) || null,
     tmp: readTmpNote(ctx.dir, l.id),
+    // What the job's wrapper says it can do (absent: no .ctl, a version that cannot be stopped or slowed down here).
+    ...(l.ctlRun ? { control: { state: l.ctlRun.state, can: l.ctlRun.can, why: l.ctlRun.why, slow: l.ctlRun.slow, left: l.ctlRun.left } } : {}),
     foreign: !!l.foreign, releaseCommand: l.foreign ? null : `node "${RELEASE_SCRIPT}" release ${l.id}`,
   };
 }
@@ -3567,7 +3604,7 @@ export function releaseLease(opts = {}) {
   const e = uniq[0];
   const wasAlive = ctx.isAlive(e.pid) || (e.boundPid > 0 && ctx.isAlive(e.boundPid));
   writeTombstone(ctx, e.id, e.pid);
-  const won = dropFile(e.file, e.hbFile, e.actFile, join(ctx.dir, `lease-${e.id}.live`), useFile(ctx.dir, e.id), progFile(ctx.dir, e.id), tmpNoteFile(ctx.dir, e.id), twFile(ctx.dir, e.id));
+  const won = dropLeaseFiles(ctx.dir, e.id);
   mirrorLease(ctx, e.id, null);
   if (won) noteClear(ctx, e, 'lease', 'manual', {
     by: 'manual', session: ctx.session || null, byPid: num(ctx.env.CLAUDE_PID) || null, wasAlive,
@@ -3792,6 +3829,43 @@ export function setTicketCancel(ledger, id) {
     return out;
   } catch (err) { return { ok: false, error: `the ledger is not writable (${err.code || err.message})`, code: 'io' }; }
 }
+
+// ---- running jobs: cancel and slow down. The app writes lease-<id>.cancel and lease-<id>.slow ({at, by: "operator"}); the job's
+// own wrapper (the only writer of lease-<id>.ctl) reads them, answers in .ctl and does the work. No admit lock: no grant is involved.
+const NO_CTL_TEXT = "This job was started by a version that can't be stopped or slowed down here.";
+const leaseEnded = (id) => ({ ok: false, error: `job ${id} has ended already`, code: 'ended' });
+function leaseSetter(ledger, id, startedAt, what, action) {
+  try {
+    const ctx = ctlCtx(ledger);
+    if (typeof id !== 'string' || !PLAIN_ID_RE.test(id)) return { ok: false, error: `bad lease id "${String(id).slice(0, 40)}" (the 12-character hex id from status)`, code: 'bad-id' };
+    const leaseFile = join(ctx.dir, `lease-${id}.json`);
+    const file = join(ctx.dir, `lease-${id}.${what === 'cancel' ? 'cancel' : 'slow'}`);
+    const lease = readJson(leaseFile);
+    if (!lease || typeof lease !== 'object') { tryUnlink(file); return leaseEnded(id); }
+    // The page names the run it showed by its start time: another run with the same id cannot be mistaken for it.
+    if (startedAt != null && num(lease.startedAt) !== num(startedAt)) return leaseEnded(id);
+    if (action === 'clear') {
+      tryUnlink(file);
+      return existsSync(leaseFile) ? { ok: true } : leaseEnded(id);
+    }
+    const ctl = ctlRunOf(readJson(join(ctx.dir, `lease-${id}.ctl`)));
+    if (!ctl) return { ok: false, error: NO_CTL_TEXT, code: 'no-ctl' };
+    if (!ctl.can[what]) return { ok: false, error: ctl.why[what] || `The job's wrapper says it cannot be ${what === 'cancel' ? 'stopped' : 'slowed down'}.`, code: 'not-possible' };
+    if (what === 'cancel' && (ctl.state === 'cancelling' || existsSync(file))) return { ok: true, already: true }; // a second request would only be a new `at` to answer
+    try { writeAtomic(ctx, file, { at: ctx.now(), by: OPERATOR }); } catch (err) { return { ok: false, error: `the ledger is not writable (${err.code || err.message})`, code: 'io' }; }
+    if (ctx.afterCtlWrite) { const f = ctx.afterCtlWrite; ctx.afterCtlWrite = null; f(); } // test seam: the job ends between the write and the look
+    // The job may have ended between the look and the write: a file for a lease that is gone would be an orphan.
+    if (!existsSync(leaseFile)) { tryUnlink(file); return leaseEnded(id); }
+    return { ok: true };
+  } catch (err) { return { ok: false, error: `the ledger is not writable (${err.code || err.message})`, code: 'io' }; }
+}
+
+/** Cancel a running job: lease-<id>.cancel. Codes: bad-id, ended, no-ctl, not-possible, io. {ok: true} (also {already: true}) or {ok: false, error, code}; never throws. */
+export function setLeaseCancel(ledger, id, { startedAt } = {}) { return leaseSetter(ledger, id, startedAt, 'cancel', 'set'); }
+/** Slow a running job down: lease-<id>.slow. Same codes and answers as setLeaseCancel. */
+export function setLeaseSlow(ledger, id, { startedAt } = {}) { return leaseSetter(ledger, id, startedAt, 'slow', 'set'); }
+/** Back to normal speed: removes lease-<id>.slow. Codes: bad-id, ended, io; it needs neither a .ctl nor a wrapper that can slow. */
+export function clearLeaseSlow(ledger, id, { startedAt } = {}) { return leaseSetter(ledger, id, startedAt, 'slow', 'clear'); }
 
 /**
  * Stop new jobs: operator-stop.json {at, until} (until: epoch ms, default and cap 4 h) plus, for runners from older versions that do
