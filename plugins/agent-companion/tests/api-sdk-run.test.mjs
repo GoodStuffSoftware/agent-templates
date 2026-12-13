@@ -701,3 +701,38 @@ test('api-review: a failed run writes no api-reviews row (0.35.0)', async () => 
     assert.equal(existsSync(join(t.fx.stateDir, 'telemetry', 'api-reviews.jsonl')), false);
   } finally { t.fx.cleanup(); }
 });
+
+test('runApiSdk: a spend-backstop stop keeps the reply that already arrived', async () => {
+  const fx = makeFixture();
+  try {
+    const sdk = fakeSdk(async function* () {
+      yield init();
+      yield assistant('m1', [...txt('half a review before the stop'), { type: 'tool_use', id: 't', name: 'Bash', input: {} }], { input_tokens: 400000, output_tokens: 10 });
+      yield assistant('m2', [{ type: 'tool_use', id: 't', name: 'Bash', input: {} }], { input_tokens: 400000, output_tokens: 10 });
+      yield assistant('m3', txt('too late'), { input_tokens: 1, output_tokens: 1 });
+    });
+    const r = await run(sdk, { maxUsd: 1 });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /spend backstop/);
+    assert.ok(r.replyFile, 'the partial reply is saved');
+    assert.match(readFileSync(r.replyFile, 'utf8'), /half a review before the stop/);
+  } finally { fx.cleanup(); }
+});
+
+test('runApiSdk: a hung stop keeps the reply that already arrived', async () => {
+  const fx = makeFixture();
+  try {
+    const sdk = fakeSdk(async function* (args) {
+      yield init();
+      yield assistant('m1', txt('partial words before the silence'), { input_tokens: 10, output_tokens: 10 });
+      await new Promise((resolve, reject) => {
+        const s = args.options.abortController.signal;
+        s.addEventListener('abort', () => reject(new Error('aborted')));
+      });
+    });
+    const r = await run(sdk, { hungMs: 40 });
+    assert.match(r.reason, /^timed out: /);
+    assert.ok(r.replyFile, 'the partial reply is saved');
+    assert.match(readFileSync(r.replyFile, 'utf8'), /partial words before the silence/);
+  } finally { fx.cleanup(); }
+});
