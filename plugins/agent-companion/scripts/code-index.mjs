@@ -4,6 +4,7 @@
 //   search "<q>" [--kind K] [--scope S] [--lang L] [--path P] [--budget N] [--limit N] [--cursor C] [--json]
 //   search "<q>" --kind transcript [--session ID|PREFIX] [--since 36h|ISO] [--cwd PATH]     stats --json (transcript store probe)
 //   outline <file> [--symbol NAME] [--json]
+//   (--path and an outline file that name a folder or file of another checkout search that checkout, as --cwd would; --cwd wins)
 //   grep <grep args> --orig <base64 of the original command>   (rewrite target; any doubt execs the original)
 //   status | plan [--json] | build [--background] [--root P]... | catchup [--cwd P] | view [--root P] | sweep [--landed BRANCH] | gc
 //   grammars [--fetch] [--json]      refill [--direct] [--minutes N]      (the parser and the symbols of files indexed without them)
@@ -24,7 +25,7 @@ import { isMain } from './lib/is-main.mjs';
 import { parseSince, readLogRows, nearestRank } from './lib/stats-helpers.mjs';
 import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, transcriptsDbPath, openTranscriptsDb, getMeta, withWriteLock, lockHolder, viewTokenizerStale, settleTokenizerMark, LockBusyError } from './lib/code-index/db.mjs';
 import { openSearchDb, search, formatSearch, outline, formatOutline } from './lib/code-index/search.mjs';
-import { reindexPaths, checkAnchors, gcOrphanContent } from './lib/code-index/indexer.mjs';
+import { reindexPaths, checkAnchors, gcOrphanContent, repoEntryGone } from './lib/code-index/indexer.mjs';
 import { sweepViews, removeLegacyCodeGraph } from './lib/code-index/sweep.mjs';
 import { startWorker, runJob, planWorker, queueScript, loadParser, kickRefill, pendingHolder, pendingPath, pendingScope, WTVIEW_PENDING_MAX_MS } from './lib/code-index/index-worker.mjs';
 import { ensureGrammarsBackoff } from './lib/code-index/grammars.mjs';
@@ -32,6 +33,7 @@ import { symbolsState } from './lib/code-index/symbols-state.mjs';
 import { runGrepCommand, dbIndex, runOriginal } from './lib/code-index/grep-compat.mjs';
 import { normPath, hashId, readHead, discoverRepos, listViews, git } from './lib/code-index/repos.mjs';
 import { checkoutRootOf, viewNeed } from './lib/code-index/new-views.mjs';
+import { resolvePathTarget, otherCheckoutNote } from './lib/code-index/path-target.mjs';
 import { debounce, isThrowawayCopy } from '../hooks/lib/code-index-hook.mjs';
 import { parseAnchors, readMemoryAnchors, suggestDerivedAnchors, storeFrontmatterAnchors, hash8 } from './lib/code-index/anchors.mjs';
 import { ingestMany, linkUnlinkedSessions, purgeTranscripts, pruneOlderThan, transcriptStats } from './lib/code-index/transcripts.mjs';
@@ -303,7 +305,7 @@ async function cmdSearch({ flags, pos }) {
   const t0 = Date.now();
   // For --kind transcript, --cwd is a filter on the session's working directory, not the place the search runs from.
   const trKind = flags.kind === 'transcript';
-  const cwd = (!trKind && flags.cwd) || process.cwd();
+  let cwd = (!trKind && flags.cwd) || process.cwd();
   // The transcript store is off by default: say so in one line instead of searching (and finding nothing).
   if (trKind && opt('transcript_store', false) !== true) {
     const line = 'transcript store is off (setting transcript_store), so --kind transcript is not searched';
@@ -312,16 +314,28 @@ async function cmdSearch({ flags, pos }) {
     return 0;
   }
   if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('index: none\nerror: code index not built (run: code-index.mjs build); use grep instead\nhas_more: no'); return 0; }
+  // `--path` naming a folder or file of another checkout searches that checkout (as `--cwd` would), limited to the path; an explicit --cwd wins.
+  let pathArg = flags.path; let otherNote = ''; let scopeArg = flags.scope;
+  if (!trKind && !flags.cwd && flags.path) {
+    const tgt = resolvePathTarget(flags.path, cwd);
+    if (tgt.kind === 'error') {
+      out(flags.json ? JSON.stringify({ ok: false, error: tgt.error }) : formatSearch({ ok: false, error: tgt.error }).text);
+      row('query', { agent: agentOf(flags['agent-id']), kind: flags.kind || 'any', scope: flags.scope || 'here', hits: 0, ambiguous: false, empty: false, outcome: 'error', has_more: false, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
+      return 0;
+    }
+    if (tgt.kind === 'other') { cwd = tgt.root; pathArg = tgt.path; otherNote = otherCheckoutNote(tgt.root); scopeArg = 'here'; } // that checkout only, whatever --scope says
+  }
   let fr = await freshen(cwd);
   const kick0 = fr.kick;
   // The first query in a new worktree waits a little for the folder's own view and answers from it (freshen has started the job).
-  if (fr.borrowed && !trKind && (!flags.scope || flags.scope === 'here')) fr = await awaitOwnView(fr, cwd);
+  if (fr.borrowed && !trKind && (!scopeArg || scopeArg === 'here')) fr = await awaitOwnView(fr, cwd);
   const db = openSearchDb({});
   try {
     const budget = Number(flags.budget) > 0 ? Number(flags.budget) : Number(opt('code_index_budget_tokens', 1500)) || 1500;
     const trFiltered = trKind && !!(flags.session || flags.since || flags.cwd);
-    const result = search(db, pos.join(' '), { kind: flags.kind, scope: flags.scope || (trFiltered ? 'all' : undefined), cwd, session: trKind ? flags.session : undefined, since: trKind ? flags.since : undefined, cwdPrefix: trKind ? flags.cwd : undefined, lang: flags.lang, path: flags.path, limit: flags.limit, cursor: flags.cursor, currentHead: (v) => readHead(v.path) });
+    const result = search(db, pos.join(' '), { kind: flags.kind, scope: scopeArg || (trFiltered ? 'all' : undefined), cwd, session: trKind ? flags.session : undefined, since: trKind ? flags.since : undefined, cwdPrefix: trKind ? flags.cwd : undefined, lang: flags.lang, path: pathArg, fallbackPath: otherNote ? flags.path : undefined, limit: flags.limit, cursor: flags.cursor, currentHead: (v) => readHead(v.path) });
     if (fr.partial && result.header) result.header = result.header.replace(/ (fresh|stale\(.*\))$/, ' partial');
+    if (otherNote && result.header) result.header += otherNote;
     const text = flags.json ? JSON.stringify(result) : formatSearch(result, { budgetTokens: budget }).text;
     out(text);
     row('query', { ...provenance({ agent: flags['agent-id'], cwd, fr, kick0, answer: result }), kind: result.kind, scope: result.scope, hits: result.total ?? result.hits.length, ambiguous: !!result.ambiguous, empty: !!result.empty, outcome: result.ok === false ? 'error' : result.empty ? 'empty' : result.ambiguous ? 'ambiguous' : 'answered', has_more: !!result.has_more, out_chars: text.length, budget, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
@@ -330,16 +344,28 @@ async function cmdSearch({ flags, pos }) {
 }
 
 async function cmdOutline({ flags, pos }) {
-  const cwd = flags.cwd || process.cwd();
+  let cwd = flags.cwd || process.cwd();
   if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('error: code index not built'); return 0; }
   const t0 = Date.now();
+  // A file of another checkout is looked up in that checkout (as `--cwd` would); an explicit --cwd wins.
+  let file = pos[0] || ''; let otherNote = '';
+  if (!flags.cwd && file) {
+    const tgt = resolvePathTarget(file, cwd, 'file');
+    if (tgt.kind === 'error') {
+      out(flags.json ? JSON.stringify({ ok: false, error: tgt.error }) : formatOutline({ ok: false, error: tgt.error }));
+      row('outline', { agent: agentOf(flags['agent-id']), outcome: 'error', out_chars: tgt.error.length, ms: Date.now() - t0 });
+      return 0;
+    }
+    if (tgt.kind === 'other') { cwd = tgt.root; file = tgt.path; otherNote = otherCheckoutNote(tgt.root, 'file'); }
+  }
   let fr = await freshen(cwd);
   const kick0 = fr.kick;
   if (fr.borrowed) fr = await awaitOwnView(fr, cwd);
   const db = openSearchDb({ transcripts: false });
   try {
-    const o = outline(db, pos[0] || '', { cwd, symbol: flags.symbol, currentHead: (v) => readHead(v.path) });
+    const o = outline(db, file, { cwd, symbol: flags.symbol, currentHead: (v) => readHead(v.path) });
     if (fr.partial && o.header) o.header = o.header.replace(/ (fresh|stale\(.*\))$/, ' partial');
+    if (otherNote && o.header) o.header += otherNote;
     const text = flags.json ? JSON.stringify(o) : formatOutline(o);
     out(text);
     // its own action, not a 'query' row: the search counts in the ledger and the stats stay what they were
@@ -518,7 +544,8 @@ async function cmdSweep({ flags }) {
       replayed++; replayedBranches.add(e.branch);
     }
     if (replayedBranches.size) updateLanded((l) => l.filter((e) => !replayedBranches.has(e.branch)));
-    for (const v of viewsOf(db)) if (!existsSync(v.path) && tryOnce(() => db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id))) dropped.push(v.path);
+    // A view is missing when its folder is gone, or the folder is there but empty of its .git entry (a removed worktree whose folder stayed).
+    for (const v of viewsOf(db)) if ((!existsSync(v.path) || repoEntryGone(v.path)) && tryOnce(() => db.prepare('DELETE FROM view WHERE view_id = ?').run(v.view_id))) dropped.push(v.path);
     if (dropped.length) tryOnce(() => settleTokenizerMark(db)); // the dropped views may have been the last stale ones
     // A whole-view pass (a stale tokenizer after an upgrade, a head move with no diff) is heavy: it goes to one queued, below-normal worker
     // (job kind 'views', single-flight through a pending marker, the store lock taken per root), never a normal-priority loop in this process. The throw leaves the view's

@@ -14,17 +14,20 @@ const when = (ms, now = Date.now()) => {
 };
 
 /**
+ * opts: { dir, cfg, now, repoIds } (repoIds: count only the folders of these repositories, for the note of one search).
  * { state, files, withSymbols, symbols, pending, waiting, tried, missing, text, hint }
  * state: 'none' (no parsed-language files indexed), 'off' (no parser installed), 'partial' (some grammars missing),
  *        'filling' (parser installed, old files still being given symbols), 'on'.
  * text is the one status line; hint is the one-line note for an empty def, refs or outline answer ('' when symbols are fine).
  */
-export function symbolsState(db, { dir, cfg, now = Date.now() } = {}) {
+export function symbolsState(db, { dir, cfg, now = Date.now(), repoIds = null } = {}) {
   const g = grammarStatus({ cfg, dir });
-  const raw = refillCounts(db, g.languages);
-  // Rows the last complete fill pass found held by no live view cannot be filled now: they are not "to go" (the note comes from index-worker.mjs fillState).
+  // Only rows a live folder holds count. repoIds (a search passes the repositories it searched) narrows that to their folders.
+  const raw = refillCounts(db, g.languages, { repoIds, reread: false });
+  // Rows the last complete fill pass found no readable file for (their file changed, moved or is gone) cannot be filled now: they are not "to go"
+  // (the note comes from index-worker.mjs fillState). It is a total over all repositories, so it is not applied to one repository's count.
   let orphaned = 0;
-  if (raw.pending > 0) { try { orphaned = Math.max(0, Math.min(raw.pending, Number(JSON.parse(readFileSync(join(codeIndexDir(), 'fill-state.json'), 'utf8')).orphans) || 0)); } catch { /* no note */ } }
+  if (!repoIds && raw.pending > 0) { try { orphaned = Math.max(0, Math.min(raw.pending, Number(JSON.parse(readFileSync(join(codeIndexDir(), 'fill-state.json'), 'utf8')).orphans) || 0)); } catch { /* no note */ } }
   const c = { ...raw, pending: raw.pending - orphaned };
   const withSymbols = Number(db.prepare("SELECT COUNT(*) AS n FROM content WHERE parse = 'ok'").get().n);
   const symbols = Number(db.prepare('SELECT COUNT(*) AS n FROM symbol').get().n);
