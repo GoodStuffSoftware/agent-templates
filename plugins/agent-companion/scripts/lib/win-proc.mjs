@@ -515,6 +515,8 @@ const COMPILE_TIMEOUT_MS = 60_000;
 const ONESHOT_TIMEOUT_MS = 10_000;
 const REQUEST_TIMEOUT_MS = 5_000;
 const MAX_FAILS = 3;
+const RETRY_BASE_MS = 5_000; // the pause after MAX_FAILS failures in a row; it doubles with each further failure
+const RETRY_MAX_MS = 300_000;
 const JOB_NAME_RE = /^(Local\\)?[A-Za-z0-9_.-]{1,120}$/; // optional Local\ namespace prefix, then plain characters (no spaces: the protocol is one line)
 
 export const sourceHash = (src = AC_PROC_SOURCE) => createHash('sha256').update(src).digest('hex').slice(0, 12);
@@ -540,6 +542,10 @@ export function findCsc(env = process.env, exists = existsSync) {
 // Per process: compile attempts that failed (never retried), and helpers that have failed too often.
 const failedCompile = new Set();
 const failCount = new Map();
+const failAt = new Map(); // exe -> time of its last failure
+let clock = Date.now;
+/** Test seam: the clock the retry pause is measured on. No argument restores the real one. */
+export function setHelperClock(fn = Date.now) { clock = fn; }
 // Why the native sampler is not serving right now, as a short phrase for status (null = it is serving). Set at each
 // point where a caller falls back to PowerShell, cleared by the next good snapshot. One value per process.
 let nativeWhy = null;
@@ -548,11 +554,19 @@ export const nativeFallbackReason = () => nativeWhy;
 /** Record (or, with null, clear) the reason. */
 export function noteNative(reason) { nativeWhy = reason ?? null; }
 /** Test seam: forget remembered failures and the reason. */
-export function resetHelperState() { failedCompile.clear(); failCount.clear(); nativeWhy = null; }
+export function resetHelperState() { failedCompile.clear(); failCount.clear(); failAt.clear(); clock = Date.now; nativeWhy = null; }
 
-function noteFail(exe) { failCount.set(exe, (failCount.get(exe) ?? 0) + 1); }
-function noteOk(exe) { failCount.delete(exe); }
-function broken(exe) { return (failCount.get(exe) ?? 0) >= MAX_FAILS; }
+function noteFail(exe) { failCount.set(exe, (failCount.get(exe) ?? 0) + 1); failAt.set(exe, clock()); }
+function noteOk(exe) { failCount.delete(exe); failAt.delete(exe); }
+/** Milliseconds until a helper that failed MAX_FAILS times or more may be tried again (0: it may). 5 s, doubling, at most 5 minutes. */
+function pauseLeft(exe) {
+  const n = failCount.get(exe) ?? 0;
+  if (n < MAX_FAILS) return 0;
+  const pause = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.min(20, n - MAX_FAILS));
+  return Math.max(0, (failAt.get(exe) ?? 0) + pause - clock());
+}
+function broken(exe) { return pauseLeft(exe) > 0; }
+const brokenWhy = (exe) => `ac-proc failed ${failCount.get(exe) ?? MAX_FAILS} times in a row; next try in about ${Math.ceil(pauseLeft(exe) / 1000)} s`;
 
 function tidyOld(dir, keep) {
   try {
@@ -574,7 +588,7 @@ export function ensureHelper({
 } = {}) {
   if (platform !== 'win32') return null;
   const exe = helperPath(env, src);
-  if (broken(exe)) { nativeWhy = 'ac-proc failed three times in a row'; return null; }
+  if (broken(exe)) { nativeWhy = brokenWhy(exe); return null; }
   if (failedCompile.has(exe)) { nativeWhy ??= 'ac-proc could not be compiled earlier in this process'; return null; }
   if (exists(exe)) return exe;
   const csc = findCsc(env, exists);
@@ -731,7 +745,7 @@ export async function endProcessesOnce(entries, {
   }
   if (args.join(' ').length > MAX_END_ARG_CHARS) { nativeWhy = 'too many entries for one ac-proc call'; return null; }
   const exe = helperPath(env, src);
-  if (broken(exe)) { nativeWhy = 'ac-proc failed three times in a row'; return null; }
+  if (broken(exe)) { nativeWhy = brokenWhy(exe); return null; }
   if (failedCompile.has(exe)) return null;
   if (!exists(exe)) { nativeWhy = 'ac-proc is not compiled yet'; kickCompile(env); return null; }
   return new Promise((resolve) => {

@@ -721,7 +721,7 @@ export function createOutsideSampler({
         try { live = startHelper(); } catch { live = null; }
         if (!live) {
           const why = nativeFallbackReason();
-          return { error: `The process reader could not be started${why ? ` (${why})` : ''}. It will be tried again on the next reading.` };
+          return { error: `The process reader could not be started${why ? ` (${why})` : ''}. It is tried again after a pause, and the list returns on its own.` };
         }
       }
       try { rows = await live.snap(); } catch { rows = null; }

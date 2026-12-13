@@ -7,6 +7,7 @@ import './isolate.mjs';
 import {
   computeOutside, createOutsideSampler, maskCommand, programOf, isDatabaseServer, MAX_CMD_CHARS, createSessionLookup, sessionIdOfCommand,
 } from '../scripts/lib/queue-app/outside.mjs';
+import { noteNative } from '../scripts/lib/win-proc.mjs';
 
 const T0 = 1_700_000_000_000; // a full date: 2023-11-14
 const DAY = 24 * 3600_000;
@@ -818,4 +819,21 @@ test('every shared runtime and shell is marked shared under its usual names, an 
   const ordinary = ['pythonista', 'nodemon', 'shopsync', 'shell-companion', 'javelin', 'rubyist', 'bunny', 'dashboard', 'fisher', 'zshell', 'denote'];
   const v2 = view(ordinary.map((n, i) => row(600 + i, 1, n, T0)), ordinary.map((n, i) => row(600 + i, 1, n, T0, { cpuMs: 100 })));
   for (const g of v2.groups) assert.equal(g.shared, undefined, g.key);
+});
+
+test('while the helper is down the page says why and that it is tried again after a pause, then the list recovers on its own', async () => {
+  const clock = { t: T0 };
+  noteNative('ac-proc failed 3 times in a row; next try in about 5 s');
+  let up = false;
+  const mk = () => ({ dead: false, pid: 5, snap: async () => { clock.t += 10; return [row(300, 1, 'w.exe', T0, { cpuMs: 0 })]; }, close() {} });
+  const s = createOutsideSampler({ ...common, platform: 'win32', now: () => clock.t, startHelper: () => (up ? mk() : null), cpus: () => cpuTimes(2, T_A), sleep: async (ms) => { clock.t += ms; }, exitHook: false });
+  const down = await s.sample();
+  assert.equal(down.ok, false);
+  assert.match(down.error, /next try in about 5 s/);
+  assert.match(down.error, /after a pause/);
+  up = true;
+  noteNative(null);
+  const back = await s.sample();
+  assert.equal(back.ok, true);
+  s.close();
 });
