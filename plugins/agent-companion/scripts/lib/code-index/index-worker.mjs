@@ -684,7 +684,7 @@ function logResult(job, r, done) {
   else log(`job ${job.kind}: ${r.ran ? `done, ${r.results.length} view(s), ${done} file(s)` : `skipped (${r.reason})`}`);
 }
 
-async function main(argv) {
+export async function main(argv, opts = {}) { // opts: a test seam, handed to runJob (parser, store, lock paths)
   const d = argv.indexOf('--drive');
   if (d >= 0) return mainDrive(argv[d + 1] || '');
   const i = argv.indexOf('--job');
@@ -692,12 +692,12 @@ async function main(argv) {
   const job = jobFile ? readJson(jobFile) : null;
   if (!job) { log('no job file'); return; }
   let r;
-  try { r = await runJob(job); } finally { releasePending(job.pending); }
+  try { r = await runJob(job, opts); } finally { releasePending(job.pending); }
   if (job.slice) {
     // A slice of a driver: report to the driver through the result file; the driver decides what comes next.
     const mark = (r.results || []).reduce((n, x) => n + (x.files || 0), 0);
     logResult(job, r, mark);
-    try { if (job.resultFile) writeFileSync(job.resultFile, JSON.stringify({ ran: !!r.ran, remaining: r.remaining || 0, progress: r.progress || 0, grammarsInstalled: r.grammarsInstalled || null })); } catch { /* the driver sees none: it stops */ }
+    try { if (job.resultFile) writeFileSync(job.resultFile, JSON.stringify({ ran: !!r.ran, remaining: r.remaining || 0, orphans: r.orphans || 0, progress: r.progress || 0, grammarsInstalled: r.grammarsInstalled || null })); } catch { /* the driver sees none: it stops */ }
     return;
   }
   logResult(job, r, (r.results || []).reduce((n, x) => n + (x.files || 0), 0));

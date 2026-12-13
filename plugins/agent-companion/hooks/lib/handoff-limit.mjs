@@ -23,6 +23,7 @@ import { isHoldActive, holdScope, holdWaitText } from './release-watch-state.mjs
 import { openSync, fstatSync, readSync, closeSync, existsSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { opt } from './context.mjs';
+import { isHandoffPath as isHandoffPathShared, bashHandoffNames, createEvidence, plannedHandoff, HANDOFF_PATH_MAX as HANDOFF_PATH_MAX_SHARED } from './handoff-final.mjs';
 import { readStamp, writeStamp, HANDOFF_RETURN, HANDOFF_FIELDS, kTokens } from './subagent-context.mjs';
 
 export const HANDOFF_LOG = 'handoff-limit.jsonl';
@@ -160,8 +161,7 @@ export function clearDeny(agentId) {
 
 // --- What the hard limit lets through ----------------------------------------------------------------
 // A file the handoff may touch: the basename contains "handoff" and ends in .md (a handoff file, not any source file with the word in it).
-const nameOf = (p) => String(p || '').split(/[\\/]/).pop().toLowerCase();
-export const isHandoffPath = (p) => typeof p === 'string' && nameOf(p).includes('handoff') && nameOf(p).endsWith('.md');
+export const isHandoffPath = isHandoffPathShared; // 0.36.20: one definition, shared with release-watch (handoff-final.mjs)
 
 // The usual commit message in a heredoc, accepted in ONE shape only, anchored on the whole command:
 //   <anything scanned like the rest> -m "$(cat <<'DELIM'<NL> body <NL>DELIM<NL>)"   end of command
@@ -334,22 +334,16 @@ export function refusal(p) {
 export const allowedAtHard = (p) => refusal(p) === null;
 
 // --- The lead side: a worker that handed off ---------------------------------------------------------------
-// The path in a final message that ends "DONE: partial, handoff at <path>" (the last such line wins), else null. The text is the worker's own,
-// so it goes into the lead's context cleaned: control characters removed, at most 300 characters.
-export const HANDOFF_PATH_MAX = 300;
-// 0.31.61 review: the DONE line stands on its own line (a quoted rule inside a sentence never counts), the path has no <>"'|*? and ends in .md,
-// is a handoff file (isHandoffPath), and exists on disk (a relative path resolves against cwd).
-export function handoffReturnPath(msg, cwd) {
-  const lines = String(msg || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  // 0.31.66: the line may be anywhere in the final message (workers add "Knowledge check ..." lines after it); the last valid one wins.
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const m = /^(?:\*\*)?DONE:\s*partial,\s*handoff at\s+`?([^`<>"'|*?\r\n]+?\.md)`?\.?(?:\*\*)?$/i.exec(lines[i]);
-    if (!m) continue;
-    const path = m[1].replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim().slice(0, HANDOFF_PATH_MAX);
-    if (!isHandoffPath(path)) continue;
-    try { if (existsSync(isAbsolute(path) ? path : resolve(cwd || process.cwd(), path))) return path; } catch { /* next line */ }
-  }
-  return null;
+// The path of the handoff a final message reports, else null (the shared reading, hooks/lib/handoff-final.mjs, also used by release-watch).
+// The text is the worker's own, so the path goes into the lead's context cleaned: control characters removed, at most 300 characters.
+// 0.36.20: not only the exact last line "DONE: partial, handoff at <path>": the words after a "STATUS: partial." prefix count too, and a partial that names
+// a handoff file the worker wrote itself (`evidence`, from readHandoffEvidence) counts. The path is a real one (no <>"'|*?), a handoff file (isHandoffPath),
+// not the handoff the worker was started from, and exists on disk (a relative path resolves against cwd). Without `evidence` only the exact words count.
+export const HANDOFF_PATH_MAX = HANDOFF_PATH_MAX_SHARED;
+export function handoffReturnPath(msg, cwd, evidence) {
+  const exists = (path) => { try { return existsSync(isAbsolute(path) ? path : resolve(cwd || process.cwd(), path)); } catch { return false; } };
+  const r = plannedHandoff(msg, { own: evidence ? evidence.own : undefined, brief: evidence ? evidence.briefNames : undefined, exists });
+  return r ? r.path : null;
 }
 
 // What the lead is told, once, when that worker ends: continue at once, with a fresh worker, no resume.
@@ -372,38 +366,33 @@ export function finalIsComplete(msg) {
 }
 
 // 0.31.66: a Bash command that writes a handoff .md: a redirect (>, >>) or tee to a path whose FILE NAME matches *handoff*.md (cat > x <<EOF, echo >>, tee -a); a directory named handoff does not count (isHandoffPath is by file name too).
-export const bashWritesHandoff = (cmd) => typeof cmd === 'string' && /(?:>>?|\btee\b(?:\s+-\w+)*)\s*["']?(?:[^\s"'|;&<>]*[\\/])?[^\s"'|;&<>\\/]*handoff[^\s"'|;&<>\\/]*\.md\b/i.test(cmd);
+export const bashWritesHandoff = (cmd) => bashHandoffNames(cmd).length > 0;
 
-// Did this worker write a handoff file? Reads the last 4 MB of its transcript only. Counted: a Write, Edit or MultiEdit tool_use whose file is a
-// handoff .md (isHandoffPath), or a Bash command writing one (bashWritesHandoff) and whose tool_result is not an error (a result that is not in the tail does not count against it). A Read never counts.
-export function handoffFileWritten(path) {
+// What this worker did about a handoff, read from the last 4 MB of its transcript (the brief is passed in; the hook already has it): a createEvidence()
+// collector. written: a Write, Edit or MultiEdit of a handoff .md, or a Bash command writing one (bashHandoffNames), whose tool_result is not an error
+// (a result that is not in the tail does not count against it); a Read never counts. A plugin notice naming the worker's own record is kept apart (own).
+// 4 MB tail: one read, parse only the lines that can matter (tool calls, tool results, the plugin's notice). Never throws.
+export const EVIDENCE_TAIL_BYTES = 4 * 1024 * 1024;
+export function readHandoffEvidence(path, brief) {
+  const ev = createEvidence();
+  if (brief) ev.setBrief(brief);
   let fd;
   try {
     fd = openSync(path, 'r');
     const { size } = fstatSync(fd);
-    const start = Math.max(0, size - 4 * 1024 * 1024);
+    const start = Math.max(0, size - EVIDENCE_TAIL_BYTES);
     const buf = Buffer.alloc(size - start);
     readSync(fd, buf, 0, buf.length, start);
-    const writes = new Map(); // tool_use id -> true
-    const failed = new Set();
-    let anonymous = false;
     for (const l of buf.toString('utf8').split('\n')) {
-      const use = l.includes('"tool_use"');
-      if (!use && !l.includes('"tool_result"')) continue;
+      if (!(l.includes('"tool_use"') || l.includes('"tool_result"') || l.includes('the record is at'))) continue;
       let o;
       try { o = JSON.parse(l); } catch { continue; } // a torn first line of the tail, or garbage
-      const content = o && o.message && Array.isArray(o.message.content) ? o.message.content : [];
-      for (const c of content) {
-        if (!c || typeof c !== 'object') continue;
-        if (c.type === 'tool_use' && ((['Write', 'Edit', 'MultiEdit'].includes(c.name) && c.input && isHandoffPath(c.input.file_path))
-            || (c.name === 'Bash' && c.input && bashWritesHandoff(c.input.command)))) {
-          if (c.id) writes.set(c.id, true); else anonymous = true;
-        } else if (c.type === 'tool_result' && c.is_error === true && c.tool_use_id) failed.add(c.tool_use_id);
-      }
+      ev.feed(o);
     }
-    return anonymous || [...writes.keys()].some((id) => !failed.has(id));
-  } catch { return false; } finally { if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } } }
+  } catch { /* an unreadable transcript is no evidence */ } finally { if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } } }
+  return ev;
 }
+export const handoffFileWritten = (path) => readHandoffEvidence(path).written.size > 0;
 
 export function endGuardText(variant = 'writer', auto = null) {
   const rec = typeof auto === 'string' && auto && !/[\r\n`]/.test(auto) ? auto : '';
