@@ -193,6 +193,39 @@ test('def: equal matches in two repos are ambiguous, never picked', { skip }, ()
   assert.equal(one.hits[0].qual, 'UserService.getUser');
 }));
 
+test('ambiguous: a list cut at five says so and the cursor gives the rest', { skip }, () => {
+  const fx = makeFixture();
+  try {
+    const dir = manyDefs(fx, 11, 'dupHandler');
+    const db = openSearchDb();
+    try {
+      const r = search(db, 'dupHandler', { kind: 'def', cwd: dir });
+      assert.equal(r.ambiguous.count, 11);
+      assert.equal(r.ambiguous.candidates.length, 5);
+      const f = formatSearch(r);
+      assert.match(f.text, /ambiguous: 11 definitions of dupHandler \(5 shown\)/);
+      assert.equal(f.has_more, true);
+      assert.match(f.text.split('\n').at(-1), /^has_more: yes cursor=\S+$/);
+      assert.ok(f.cursor);
+      // the cursor lists the six not shown, none of the five again
+      const rest = search(db, 'dupHandler', { kind: 'def', cwd: dir, cursor: f.cursor });
+      assert.equal(rest.ok, true);
+      assert.equal(rest.offset, 5);
+      assert.equal(rest.hits.length, 6);
+      const shown = new Set(r.ambiguous.candidates.map((c) => c.path));
+      assert.ok(rest.hits.every((h) => !shown.has(h.path)), 'no candidate repeated');
+      assert.equal(formatSearch(rest).text.split('\n').at(-1), 'has_more: no');
+      // the default answer stays short: five candidate lines, one header, one tail
+      assert.ok(f.text.length < 700, 'default answer stays short: ' + f.text.length);
+    } finally { closeDb(db); }
+  } finally { fx.cleanup(); }
+});
+
+test('ambiguous: three definitions and nothing else end with has_more: no', { skip }, () => withStore((s) => {
+  const t = formatSearch(search(s.db, 'getUser', { kind: 'def', scope: 'all', ...here(s) })).text;
+  assert.doesNotMatch(t, /shown\)/);
+}));
+
 // ---- scope ----
 
 test('scope here is the current view; outside any view it widens to all with a note', { skip }, () => withStore((s) => {
@@ -399,14 +432,14 @@ test('transcript: store missing -> opens without it and reports so', { skip }, (
 
 // ---- limits, cursor, budget ----
 
-function manyDefs(fx, n) {
+function manyDefs(fx, n, same) {
   const w = openCodeDb();
   const rid = Number(w.prepare('INSERT INTO repo(common_dir,key,main_path,main_branch,stack,seen_at) VALUES(?,?,?,?,?,?)').run(join(fx.dir, 'big', '.git'), 'org/big', join(fx.dir, 'big'), 'main', '[]', 1).lastInsertRowid);
   const vid = Number(w.prepare('INSERT INTO view(repo_id,path,kind,branch,head,synced_at) VALUES(?,?,?,?,?,?)').run(rid, join(fx.dir, 'big'), 'main', 'main', 'h', 1).lastInsertRowid);
   for (let i = 0; i < n; i++) {
     const cid = Number(w.prepare('INSERT INTO content(oid,lang,size,parse,indexed_at) VALUES(?,?,?,?,?)').run('big-' + i, 'python', 10, 'ok', 1).lastInsertRowid);
     w.prepare('INSERT INTO view_file(view_id,path,content_id) VALUES(?,?,?)').run(vid, `pkg/m${i}.py`, cid);
-    const name = `handleEvent${i}`;
+    const name = same || `handleEvent${i}`;
     const sid = Number(w.prepare('INSERT INTO symbol(content_id,ord,name_id,qual,kind,sig,sig_hash,body_hash,start_line,end_line) VALUES(?,?,?,?,?,?,?,?,?,?)')
       .run(cid, 0, internName(w, name), name, 'function', `def ${name}(event, context, options)`, 's', 'b', 1, 5).lastInsertRowid);
     w.prepare('INSERT INTO symbol_fts(rowid,name,qual,sig) VALUES(?,?,?,?)').run(sid, symbolFtsText(name), symbolFtsText(name), '');

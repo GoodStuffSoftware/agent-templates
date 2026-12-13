@@ -149,7 +149,8 @@ export async function codeIndexRewrite(p, command, { random = Math.random } = {}
       if (recent.length >= 2) return pass('shadow-disabled', { candidates });
     } catch { /* no stamp */ }
     for (const t of comp.plan.tokens) if (CI_IDENT.test(t)) h.noteNamedSymbol(sid, aid, t);
-    h.logRow('code_index', 'rewrite', p, { tool: 'Bash', kind: 'grep-compat', outcome: 'rewritten', candidates, fresh: true, ms: Date.now() - t0 });
+    // cmd: the same short key the CLI puts on its query / fallback-exec rows of this command, so the ledger can join them (no command text stored)
+    h.logRow('code_index', 'rewrite', p, { tool: 'Bash', kind: 'grep-compat', outcome: 'rewritten', candidates, fresh: true, ms: Date.now() - t0, cmd: r.hashId(command).slice(0, 10) });
     if (!process.env.AC_CODE_INDEX_NO_SHADOW && random() < 1 / CI_SHADOW_EVERY) {
       try {
         mkdirSync(h.indexDir(), { recursive: true });
