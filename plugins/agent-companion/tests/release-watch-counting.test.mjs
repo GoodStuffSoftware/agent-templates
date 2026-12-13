@@ -104,9 +104,11 @@ test('5 failed workers: STATUS FAIL is a metric of its own and flags when more o
   ws = run(); assert.equal(ws.noStatusPct, +(100 / 61).toFixed(1));
 });
 
+// 0.36.20: a plain line after the job is not a report (the worker may be waiting for the job): it counts once the wait has run out, or at once after other work. See release-watch-recount.test.mjs.
 test('6 a worker that started a background job and then ended with a report without a status is counted as missing it', () => {
-  put('rep', { blocks: [{ bg: true }, { text: 'Here is my report, no status line.' }], last: 170 });
-  const ws = run(); assert.equal(ws.noStatusPct, 100); assert.equal(ws.finished, 1);
+  put('rep', { blocks: [{ bg: true }, { tool: 'Read' }, { text: 'Here is my report, no status line.' }], last: 170 });
+  put('rep2', { blocks: [{ bg: true }, { text: 'Here is my report, no status line.' }], last: 1 });
+  const ws = run(); assert.equal(ws.noStatusPct, 100); assert.equal(ws.finished, 2);
 });
 
 test('7 a worker still waiting at one check is counted once, by the check it ends in', () => {

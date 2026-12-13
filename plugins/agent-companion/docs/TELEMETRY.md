@@ -387,6 +387,24 @@ this check.
 Canary and fixture/verification sessions are excluded the same way as
 `spawns.jsonl`, see Fixtures above.
 
+#### How the release watch reads delegation denials
+
+Since 0.36.20 the post-release watch counts every `delegation` row with
+`outcome: "deny"` and divides it by the clock hours in which a lead was
+active, the same rule for the window and for the baseline. A session counts
+as active in an hour when that hour holds one of these rows of its own:
+
+| source | row that shows the lead working |
+|---|---|
+| `spawns.jsonl` | a spawn row that is not a denied one |
+| `denials.jsonl` | any row with no `agent_id` (the lead's own call, whatever the guard) |
+| `git-brief.jsonl` | an `inject-session` event (a prompt) |
+| `bash-exit.jsonl` | a row with `caller_is_subagent: false` |
+
+A worker's own rows never count as the lead working. A log that does not
+reach back to the start of the baseline is left out of both sides, and the
+metric row says so.
+
 ### `session-budget.jsonl`: one record per session budget notice
 
 Written when the plan units a whole session has used (the lead plus every
