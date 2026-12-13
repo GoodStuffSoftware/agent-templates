@@ -709,11 +709,11 @@ T('outline of a file in another checkout reads that checkout; inside the current
 
 T('grep with an operand in another checkout needs no change: the real grep runs and answers', (t) => {
   const { main, sib } = pathCo();
-  const cmd = `grep -rn sibOnlyFn ${slashed(sib)}`;
+  const cmd = `grep -rnw sibOnlyFn ${slashed(sib)}`; // a whole-word pattern: the operand is the only reason the index cannot answer
   const real = realGrepIn(cmd, main);
   if (real.error) return t.skip('no real grep on this machine');
   const before = logRows().filter((r) => r.action === 'fallback-exec').length;
-  const mine = cli(['grep', '-rn', 'sibOnlyFn', slashed(sib), '--orig', b64(cmd)], { cwd: main, raw: true });
+  const mine = cli(['grep', '-rnw', 'sibOnlyFn', slashed(sib), '--orig', b64(cmd)], { cwd: main, raw: true });
   assert.equal(mine.stdout.toString('latin1'), real.stdout.toString('latin1'));
   assert.ok(real.stdout.toString().includes('sibonly.js'), 'the real grep found the file');
   assert.equal(mine.status, real.status);
