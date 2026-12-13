@@ -8,7 +8,7 @@
 // Only the user's rules file is touched, and only its pushGate.repos part. A file that is not valid JSON is never written.
 
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { userRulesPath } from './resource-rules.mjs';
 import { gitPrePushHook } from '../../hooks/lib/resource-gate.mjs';
@@ -17,7 +17,7 @@ import { APPROVED_CLASS, fileKey, fingerprint, keyPath, repoKey } from '../../ho
 
 export const PUSH_LIGHT_USAGE = [
   'usage: resource-queue.mjs push-light <repo folder> <file> [<file>...]   approve a repository: name the pre-push hook and every script it runs that you read',
-  '       (file paths count from the current folder, then from the repository folder; each must lie inside the repository)',
+  '       (file paths count from the repository folder, then from the current folder; each must lie inside the repository and outside its linked worktrees)',
   '       resource-queue.mjs push-light --list',
   '       resource-queue.mjs push-light --remove <repo folder>',
 ].join('\n');
@@ -88,6 +88,7 @@ export function pushLightCommand(args, { env = process.env, out, err, cwd = proc
     const dotGit = join(repo, '.git');
     if (!existsSync(dotGit)) throw new Error(`${slash(repo)} is not the main checkout of a git repository (no .git)`);
     if (!statSync(dotGit).isDirectory()) throw new Error(`${slash(repo)} is a linked worktree; name the main checkout folder (its worktrees follow the entry)`);
+    if (existsSync(join(repo, '.gitmodules'))) throw new Error(`${slash(repo)} has submodules (.gitmodules); a push may run their hooks, so it cannot be approved`);
     const hook = gitPrePushHook(ctxFor(repo, env), repo);
     if (!hook) throw new Error(`git reports no pre-push hook in ${slash(repo)} (or could not be asked); nothing to approve`);
     const where = { base: repo, repo };
@@ -95,10 +96,16 @@ export function pushLightCommand(args, { env = process.env, out, err, cwd = proc
     if (!hookKey) throw new Error(`the pre-push hook git would run (${slash(hook.hookFile)}) lies outside the repository; it cannot be approved`);
     const files = {};
     for (const f of args.slice(1)) {
+      const inRepo = resolve(repo, f);
       const fromHere = resolve(cwd, f);
-      const abs = existsSync(fromHere) ? fromHere : resolve(repo, f);
+      const abs = existsSync(inRepo) || !existsSync(fromHere) ? inRepo : fromHere;
       const key = fileKey(abs, where);
-      if (!key) throw new Error(`${slash(abs)} lies outside the repository`);
+      if (!key) throw new Error(`${slash(abs)} lies outside the repository (looked at ${slash(inRepo)} first, then from ${slash(cwd)})`);
+      // a `.git` file or folder between the repository root and the file: a linked worktree's copy (or the git dir itself, which only `.git/hooks/...` may use)
+      const parts = relative(repo, abs).split(sep);
+      for (let n = 1; n < parts.length; n += 1) {
+        if (existsSync(join(repo, ...parts.slice(0, n), '.git'))) throw new Error(`${slash(abs)} lies inside a linked worktree of the repository; name the file as it is in ${slash(repo)}`);
+      }
       try { files[key] = fingerprint(keyPath(key, where)); } catch (e) { throw new Error(`cannot read ${key} (${e.message})`); }
     }
     if (!(hookKey in files)) throw new Error(`git would run ${hookKey} for a push from ${slash(repo)}, and it is not among your files; add it`);

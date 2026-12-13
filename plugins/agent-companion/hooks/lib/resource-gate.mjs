@@ -1328,11 +1328,11 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
       // Light only for a form the gate fully understands, for the repository the command names, and for the hook git itself says it runs.
       if (!rules?.pushGate?.repos || !Object.keys(rules.pushGate.repos).length) return h;
       const ctx = { cwd: cwd || process.cwd(), env, exists: exists ?? existsSync, read: read ?? ((f) => readFileSync(f, 'utf8')) };
-      const dir = lightPushDir(command, ctx.cwd, shell);
+      const dir = lightPushDir(command, ctx.cwd, shell, { ...process.env, ...env });
       const where = dir && repoOf(ctx, dir);
       if (!where || entryName(rules, where.repo) === undefined) return h;
       const real = gitPrePushHook(ctx, dir);
-      if (!real) return h;
+      if (!real || ctx.exists(join(real.repo, '.gitmodules'))) return h; // submodules may run their own hooks on a push
       const d = approvedPushClass(rules, real, { read });
       if (d.stale && !stale) stale = d.stale;
       return d.class === h.class ? h : { ...h, class: d.class };

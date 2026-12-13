@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import { cli } from '../scripts/resource-queue.mjs';
 import { gateDecision } from '../hooks/lib/resource-gate.mjs';
-import { approvedPushClass, fingerprint } from '../hooks/lib/push-approval.mjs';
+import { approvedPushClass, fingerprint, lightPushDir } from '../hooks/lib/push-approval.mjs';
 
 const slash = (p) => p.replace(/\\/g, '/');
 const HOOK = '#!/bin/sh\nnpm run check\n';
@@ -277,14 +277,18 @@ test('light needs a form the gate understands: anything else keeps the slot', as
       `git --git-dir=${bb}/.git push`, `GIT_DIR=${bb}/.git git push`, 'GIT_CONFIG_COUNT=1 git push',
       `git --config-env=core.hooksPath=HP push`, `git -c core.hooksPath=${slash(hooks)} push`, 'git checkout x && git push', 'git commit -am x; git push',
       'git push && git push origin other', 'git push; npm test', 'git push &', 'git push || true', 'git push $(echo x)', 'git push `echo`', 'git -C "$D" push', 'cd "$D" && git push',
+      // narrower forms: an option not on the list (also abbreviated), `;` after cd in bash, a redirect to a file, typographic quotes
+      'git push --recurse=on-demand', 'git push --recurse-sub=on-demand', 'git push -o ci.skip', 'git push --push-option=x', 'git push --repo=x', 'git push --signed', 'git push --no-thin',
+      `cd ${slash(s.repo)}; git push`, 'git push > .githooks/pre-push', 'git push 2> scripts/check.mjs', 'git push &> out.log', 'git push | cat > scripts/check.mjs', 'git push > out.log 2>&1', 'git push >> log',
+      'git push ‘x’',
       'git push | tee log', 'git push | grep x | sh', 'git push > out.txt; rm -rf x', 'git -p push', 'git --no-pager push', 'env git push', 'echo hi\ngit push',
     ];
     for (const c of heavy) assert.deepEqual(await light(s, c), ['push-gate'], c);
     // the folder named in the command decides the repository: B has no entry
     assert.deepEqual(await light(s, `cd ${bb} && git push`, { cwd: b }), ['push-gate']);
     const ok = [
-      'git push', 'git push -u origin feat/x', `git -C ${slash(s.repo)} push`, `cd ${slash(s.repo)} && git push`, `cd ${slash(s.repo)}; git push origin x`,
-      'git push 2>&1', 'git push > out.log 2>&1', 'git push 2>&1 | tail -5', 'git push 2>&1 | head -n 20 | grep -v x', 'git push | cat',
+      'git push', 'git push -u origin feat/x', `git -C ${slash(s.repo)} push`, `cd ${slash(s.repo)} && git push`, `cd ${slash(s.repo)} && git push origin x`,
+      'git push 2>&1', 'git push > /dev/null 2>&1', 'git push 2>/dev/null', 'git push -fu origin x', 'git push --force-with-lease=main:abc --follow-tags origin', 'git push --follow-tags --no-progress -q', 'git push --no-recurse-submodules', 'git push 2>&1 | tail -5', 'git push 2>&1 | head -n 20 | grep -v x', 'git push | cat',
     ];
     for (const c of ok) assert.deepEqual(await light(s, c, { cwd: c.startsWith('git -C') ? s.root : s.repo }), ['push-light'], c);
     // a worktree of the approved repository: the folder named is the worktree
@@ -294,15 +298,37 @@ test('light needs a form the gate understands: anything else keeps the slot', as
   } finally { cleanup(s); }
 });
 
+test('light: CDPATH makes a bare relative cd keep the slot; ./ does not; a repository with submodules gets no light push', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    // the gate's own cd handling takes absolute folders; the check itself is asked directly for the relative forms
+    const at = s.root;
+    assert.equal(lightPushDir('cd app && git push', at, 'bash', { CDPATH: '../y' }), null);
+    assert.equal(lightPushDir('cd ./app && git push', at, 'bash', { CDPATH: '../y' }), join(at, 'app'));
+    assert.equal(lightPushDir('cd ../x/app && git push', at, 'bash', { CDPATH: '../y' }), join(at, '..', 'x', 'app'));
+    assert.equal(lightPushDir(`cd ${slash(s.repo)} && git push`, at, 'bash', { CDPATH: '../y' }), s.repo);
+    assert.equal(lightPushDir('cd app && git push', at, 'bash', {}), join(at, 'app'));
+    assert.equal(lightPushDir('cd app; git push', at, 'powershell', { CDPATH: '../y' }), join(at, 'app'));
+    // push.recurseSubmodules / submodule.recurse: a .gitmodules file is the signal, no second git call
+    writeFileSync(join(s.repo, '.gitmodules'), '[submodule "x"]\n\tpath = x\n\turl = ../x\n');
+    assert.deepEqual(await light(s, 'git push'), ['push-gate']);
+    const refused = await approve(s);
+    assert.equal(refused.code, 2);
+    assert.match(refused.err, /submodules/);
+  } finally { cleanup(s); }
+});
+
 test('light in PowerShell: the same forms, and Select-Object as a filter', async () => {
   const s = setup();
   try {
     await approve(s);
     const b = other(s);
     const r = slash(s.repo);
-    const heavy = [`cd ${slash(b)}; git push`, `Set-Location ${slash(b)}; git push`, `git -C ${slash(b)} push`, '$env:GIT_DIR = "x"; git push', 'git push; git status', 'git checkout x; git push', 'git push | Out-File x', 'git push | ForEach-Object { $_ }', 'git push $(x)', '& git push'];
+    const heavy = [`cd ${slash(b)}; git push`, `Set-Location ${slash(b)}; git push`, `git -C ${slash(b)} push`, '$env:GIT_DIR = "x"; git push', 'git push; git status', 'git checkout x; git push', 'git push | Out-File x', 'git push | ForEach-Object { $_ }', 'git push $(x)', '& git push',
+      `cd ${slash(join(s.root, 'nonexistent'))}; git push`, 'git push > out.log', 'git push > $x', 'git push --recurse=on-demand', `cd ‘${slash(b)}’; git push`];
     for (const c of heavy) assert.deepEqual(await light(s, c, { shell: 'powershell' }), ['push-gate'], c);
-    const ok = ['git push', 'git push 2>&1', 'git push 2>&1 | Select-Object -Last 5', 'git push | select -First 3', `cd ${r}; git push`, `Set-Location ${r}; git push -u origin x`, `git -C ${r} push`, 'git push 2>&1 | Select-Object -Last 5 | Select -First 1'];
+    const ok = ['git push', 'git push 2>&1', 'git push 2>&1 | Select-Object -Last 5', 'git push | select -First 3', `cd ${r}; git push`, `Set-Location ${r}; git push -u origin x`, `git -C ${r} push`, 'git push 2>&1 | Select-Object -Last 5 | Select -First 1', 'git push > $null', 'git push 2>$null'];
     for (const c of ok) assert.deepEqual(await light(s, c, { shell: 'powershell', cwd: c.startsWith('git -C') ? s.root : s.repo }), ['push-light'], c);
   } finally { cleanup(s); }
 });
@@ -383,7 +409,36 @@ test('the rewrite note stays within its limit and says where the approve command
   } finally { cleanup(s); }
 });
 
-test('push-light command: file paths count from the caller first; two approvals at once keep both entries', async () => {
+test('push-light command: file paths count from the repository first, then the caller; never a linked worktree copy', async () => {
+  const s = setup();
+  try {
+    const wt = join(s.repo, '.claude', 'worktrees', 'w');
+    git(s.repo, 'worktree', 'add', '-q', '-b', 'side', wt);
+    const call = async (cwd, ...files) => {
+      const out = []; const err = [];
+      const code = await cli(['push-light', s.repo, ...files], { env: s.env, out: (l) => out.push(l), err: (l) => err.push(l), cwd });
+      return { code, out: out.join('\n'), err: err.join('\n') };
+    };
+    // from inside the worktree, relative names mean the repository's files
+    const a = await call(wt, '.githooks/pre-push', 'package.json', 'scripts/check.mjs');
+    assert.equal(a.code, 0, a.err);
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(s.rulesFile, 'utf8')).pushGate.repos[slash(s.repo)].files).sort(), ['.githooks/pre-push', 'package.json', 'scripts/check.mjs']);
+    // the worktree's own copy: refused, and the message says why
+    const b = await call(s.root, slash(join(wt, 'scripts', 'check.mjs')), '.githooks/pre-push');
+    assert.equal(b.code, 2);
+    assert.match(b.err, /linked worktree/);
+    // a file that is nowhere: names the path it looked at
+    const c = await call(s.root, 'nothing/here.sh', '.githooks/pre-push');
+    assert.equal(c.code, 2);
+    assert.match(c.err, /cannot read nothing\/here\.sh/);
+    writeFileSync(join(s.root, 'outside.txt'), 'x');
+    const d = await call(s.root, 'outside.txt', '.githooks/pre-push');
+    assert.equal(d.code, 2);
+    assert.match(d.err, /outside the repository \(looked at .*app\/outside\.txt first, then from /);
+  } finally { cleanup(s); }
+});
+
+test('push-light command: a file only the caller folder has is found there; two approvals at once keep both entries', async () => {
   const s = setup();
   try {
     const sub = join(s.repo, 'scripts');
