@@ -2478,9 +2478,10 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
   // the box (and RAM, when the head needs it) still has room for every skipped head: budget - held - request >= their need.
   const passed = []; let reservedBox = 0; let reservedRam = 0;
   const ramGate = state.leases.length > 0 || state.legacy.length > 0;
+  const rampMs = ctx.rules?.ram?.rampMs ?? 60_000;
   const ramFree = !ramGate ? Infinity
     : Math.round(ctx.freemem() / MB) - ramReserveMb(ctx.rules, ctx.totalmem() / MB)
-      - state.leases.filter((l) => now - num(l.startedAt) < (ctx.rules?.ram?.rampMs ?? 60_000)).reduce((a, l) => a + ramOf(l), 0);
+      - state.leases.filter((l) => now - num(l.startedAt) < rampMs).reduce((a, l) => a + ramOf(l), 0);
   // Free CPU (only with a sample): the cores the machine really has idle (above the load threshold's reserve), less what leases
   // that are still starting have promised but not yet used (their load is not in `busy` yet).
   const ageMs = headAgeMs(ctx);
@@ -2554,14 +2555,16 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
           for (const l of hs) { // a holder with no known units, or a pid-bound daemon that never releases, gives back nothing
             const known = Number.isFinite(Number(l.units)) && !(l.boundPid > 0);
             give.box = Math.min(give.box, known ? charge(ctx, l) : 0);
-            give.ram = Math.min(give.ram, known ? Math.max(0, num(ramOf(l))) : 0);
-            give.cpu = Math.min(give.cpu, known ? Math.max(0, num(l.use?.cpu)) : 0);
+            // Its end returns its resident memory (a fresh reading), plus what ramFree held back for it while it ramps up. Committed memory is not resident.
+            const resident = l.measure?.fresh ? Math.max(0, num(l.measure.wsMb ?? l.measure.ramMb)) : 0;
+            give.ram = Math.min(give.ram, known ? resident + (now - num(l.startedAt) < rampMs ? Math.max(0, num(ramOf(l))) : 0) : 0);
+            give.cpu = Math.min(give.cpu, known && l.measure?.fresh ? Math.max(0, num(l.use?.cpu)) : 0);
           }
         }
         let aBox = 0; let aRam = 0; let aCpu = 0;
         for (const p of ahead.slice(0, ahead.indexOf(e))) {
           if (passedOver(state, p) || !usesBox(p)) continue;
-          if (fullSlotsOf(p).some((n) => slots.includes(n))) continue; // waits for the same slot: they run one after another
+          if (fullSlotsOf(p).some((n) => slots.includes(n) && capacityOf(ctx.rules, ctx.env, n) <= 1)) continue; // waits for the same one-at-a-time slot: they run one after another (a larger slot lets them run side by side: they count)
           const nd = headNeed(p); aBox += nd.box; aRam += nd.ram; aCpu += nd.cpu;
         }
         const boxOk = boxLimit - t.held - countedExt + give.box - chargeReq - aBox >= headBox;
@@ -2678,8 +2681,7 @@ function evaluateFit(ctx, state, req, id, external, load = null) {
   if (ramReq > 0 && (state.leases.length > 0 || state.legacy.length > 0)) {
     const total = ctx.totalmem() / MB;
     const reserve = ramReserveMb(ctx.rules, total);
-    const ramp = ctx.rules?.ram?.rampMs ?? 60_000;
-    const committed = state.leases.filter((l) => now - num(l.startedAt) < ramp).reduce((a, l) => a + ramOf(l), 0);
+    const committed = state.leases.filter((l) => now - num(l.startedAt) < rampMs).reduce((a, l) => a + ramOf(l), 0);
     const free = Math.round(ctx.freemem() / MB) - reserve - committed;
     if (free < ramReq) reasons.push({ resource: 'ram', text: `RAM ${ramReq} MB needed${ramReq !== req.ramMb ? ' (expected)' : ''}, ${Math.max(0, free)} MB free after a ${reserve} MB reserve and ${committed} MB still ramping up` });
   }

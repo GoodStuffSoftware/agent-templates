@@ -166,7 +166,7 @@ export function sampleUse(prev, tree, table, now, { totalCpuMs = null } = {}) {
 
 /** Accumulates one lease's readings; `use()` is the sidecar record, `row()` the history row. */
 export function makeUseTracker(cfg = LIVE_DEFAULTS) {
-  let prev = null; let n = 0; let ramPeak = 0; let last = null; let commitAll = true;
+  let prev = null; let n = 0; let ramPeak = 0; let wsPeak = 0; let last = null; let commitAll = true;
   let hold = null; let holdAt = 0; // ramped peak: rises at once, falls rampDownPerS per second
   const win = []; const cpus = [];
   return {
@@ -176,7 +176,7 @@ export function makeUseTracker(cfg = LIVE_DEFAULTS) {
       const s = sampleUse(prev, tree, table, now, extra);
       if (!s) return null;
       prev = s;
-      ramPeak = Math.max(ramPeak, s.ramMb);
+      ramPeak = Math.max(ramPeak, s.ramMb); wsPeak = Math.max(wsPeak, s.wsMb);
       if (!s.commit) commitAll = false;
       if (s.cores !== null) {
         n += 1; win.push(s.cores); cpus.push(s.cores);
@@ -197,9 +197,9 @@ export function makeUseTracker(cfg = LIVE_DEFAULTS) {
       if (n < cfg.warmN) return null;
       return {
         ts: now, ...meta, cpuP90: Math.round(percentile(cpus, cfg.pct) * 100) / 100, cpuMax: Math.round(Math.max(...cpus) * 100) / 100,
-        ramMaxMb: Math.round(ramPeak), n,
-        // Which figure ramMaxMb is: 'commit' = larger of working set and private committed bytes; rows without this field are working set only.
-        ...(commitAll ? { ramBasis: RAM_BASIS_COMMIT } : {}),
+        // ramMaxMb is the peak working set (resident memory), as before 0.36.19: the queue compares it with physical memory.
+        // commitMaxMb, when every sample had it, is the peak of the larger of working set and private committed bytes: shown, never used to admit.
+        ramMaxMb: Math.round(wsPeak), n, ...(commitAll ? { commitMaxMb: Math.round(ramPeak) } : {}),
       };
     },
   };
@@ -359,9 +359,6 @@ export function stuckOf({ prog, act = null, startedAt = 0, maxHoldMs = null, rul
 
 // ---------------------------------------------------------------- history
 
-/** history rows written with the committed-memory figure carry ramBasis: 'commit'; older rows hold the working set only. */
-export const RAM_BASIS_COMMIT = 'commit';
-
 export function appendUsage(dir, row) { appendRotatingJsonl(usageFile(dir), row); }
 
 const cache = new Map(); // file -> {sig, rows}
@@ -387,21 +384,6 @@ function readRows(dir) {
   return rows;
 }
 
-/**
- * Expected RAM of a job from its rows. Rows with ramBasis 'commit' hold the larger of working set and committed bytes; older rows
- * hold the working set only, which can sit far below what the job commits. With minRuns or more commit rows only those are used
- * (the old working-set rows would pull the percentile down). With fewer, the old rows still count, but never below what the
- * commit rows alone say (an old row is a lower bound, a commit row the real figure). No commit row at all (older history, or a
- * platform that cannot read the commit figure): the percentile over every row, as before.
- */
-export function expectedRamMb(rows, cfg = LIVE_DEFAULTS) {
-  const ram = (r) => num(r.ramMaxMb);
-  const commit = rows.filter((r) => r.ramBasis === RAM_BASIS_COMMIT);
-  if (!commit.length) return percentile(rows.map(ram), cfg.pct);
-  if (commit.length >= cfg.minRuns) return percentile(commit.map(ram), cfg.pct);
-  return Math.max(percentile(rows.map(ram), cfg.pct), percentile(commit.map(ram), cfg.pct));
-}
-
 /** True when the committed figure is far above the working set (1.5x and 512 MB more): worth showing both. */
 export const ramDiffers = (ramMb, wsMb) => Number.isFinite(ramMb) && Number.isFinite(wsMb) && ramMb - wsMb >= 512 && ramMb >= wsMb * 1.5;
 
@@ -419,7 +401,7 @@ export function expectedFor(dir, keys, cfg = LIVE_DEFAULTS) {
     if (mine.length >= cfg.minRuns) {
       const durs = mine.map((r) => num(r.durMs)).filter((d) => d > 0);
       return {
-        cpu: percentile(mine.map((r) => num(r.cpuP90)), cfg.pct), ramMb: expectedRamMb(mine, cfg), runs: mine.length, basis,
+        cpu: percentile(mine.map((r) => num(r.cpuP90)), cfg.pct), ramMb: percentile(mine.map((r) => num(r.ramMaxMb)), cfg.pct), runs: mine.length, basis,
         durMs: durs.length >= cfg.minRuns ? percentile(durs, cfg.pct) : null, // how long such a run takes (backfill's shadow test); null: unknown
       };
     }

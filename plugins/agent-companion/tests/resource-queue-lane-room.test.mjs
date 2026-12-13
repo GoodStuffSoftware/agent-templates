@@ -112,6 +112,7 @@ test('the holder gives back less RAM than the head needs: refused, with RAM alon
       w.free = 20_000 * MB; w.total = 64 * 1024 * MB; // 1000 MB reserve: 19000 free
       w.laneOpts = { ramMb: 3000 };
       const j = await jam(w, { head: { box: 8, ramMb: 8000 } });
+      writeUse(w.dir, j.lane.id, { v: 1, at: w.t, n: 4, cpu: 1, ramMb: 3000, wsMb: 3000, ramPeakMb: 3000, win: [1, 1, 1], hold: 1 }); // a fresh reading: 3000 MB resident
       const r = want(w, { box: 4, ramMb: reqRam, label: 'small', pid: 9100 });
       await settle(20);
       const passed = ok(r);
