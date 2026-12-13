@@ -624,7 +624,9 @@ export function gitPrePushHook(ctx, dir, run = spawnSync) {
     }
     let hookFile = join(hookDir, 'pre-push');
     if (!ctx.exists(hookFile)) return null;
-    const starts = readdirSync(hookDir).filter(startsHook).map((n) => join(hookDir, n));
+    // A folder named like a hook (pre-push.d) is not a start file; a link to a file, or an entry that cannot be read, still is.
+    const isFolder = (n) => { try { return statSync(join(hookDir, n)).isDirectory(); } catch { return false; } };
+    const starts = readdirSync(hookDir).filter((n) => startsHook(n) && !isFolder(n)).map((n) => join(hookDir, n));
     if (huskyShim(ctx, hookDir, hookFile)) {
       const h = join(hookDir, 'h');
       hookFile = join(dirname(hookDir), 'pre-push');
@@ -1360,7 +1362,7 @@ export function staleApprovalNote(stale, launcher, { short = false, help = true 
   const where = { main: 'in the main checkout', worktree: 'in this worktree', both: 'in the main checkout and this worktree' };
   const no = help !== true;
   const fix = no ? `Approve again would not help: ${help}.` : again;
-  const SHORT_TAIL = no ? ' Approve again with push-light would not help: docs/resource-queue.md.' : ' Approve again with push-light (see "Light pushes" in docs/resource-queue.md).';
+  const SHORT_TAIL = no ? ' Approving the same files with push-light would not help: docs/resource-queue.md.' : ' Approve again with push-light (see "Light pushes" in docs/resource-queue.md).';
   const cap = (head, tail) => `${head}${tail}`.slice(0, REWRITE_NOTE_MAX);
   if (stale.reason === 'gitmodules') {
     const at = { worktree: 'this worktree has', main: 'the main checkout has', both: 'the main checkout and this worktree have' }[stale.in] ?? 'the repository has';
@@ -1404,7 +1406,10 @@ function approveVerdict(ctx, rules, dir, stale, read) {
     const entry = wouldApprove(ctx, rules, stale.repo, stale.files);
     const d = pushDecision(ctx, rules, dir, { entry, read });
     return d?.class === APPROVED_CLASS ? true : WHY[d?.stale?.reason] ?? 'the push would still not be light';
-  } catch (e) { return String(e?.message ?? e).replace(/\.$/, ''); }
+  } catch (e) {
+    const m = String(e?.message ?? e).replace(/\.$/, '');
+    return m.includes('ENOENT') ? `${m}; if the hook no longer runs that file, approve with the files it runs now` : m;
+  }
 }
 
 const boxOf = (rules, id) => {
@@ -1496,7 +1501,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     const how = `Run it through the machine-wide resource queue so agents do not overload the box. Exact command to run instead:\n${wrapped}\n`;
     const bg = big ? 'For a full suite also pass run_in_background: true, since time spent waiting in the queue counts against the 10-minute foreground limit. ' : '';
     if (effective === 'hint') {
-      return { action: 'hint', classes, command: wrapped, text: `Heavy command (${weight}). ${staleText ? `${staleText} ` : ''}${how}${bg}`.trim() };
+      return { action: 'hint', classes, command: wrapped, text: `Heavy command (${weight}). ${staleText ? `${staleText}\n` : ''}${how}${bg}`.trim() };
     }
     const why = !(mode === 'rewrite') ? ''
       : losesCwd ? ' (not rewritten: it changes directory after its first step, and inside the queue that change would not last past this call)'
@@ -1507,7 +1512,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     try { listed = (await import('./project-commands.mjs')).listedCommandFor(classes, cwd).trim(); } catch { /* fail open */ }
     return {
       action: 'deny', classes, command: wrapped,
-      text: `${HEAVY_DENY_PREFIX}${weight}) not run${why}. ${staleText ? `${staleText} ` : ''}${how}${bg}${listed ? `${listed} ` : ''}Prefix RESOURCE_QUEUE=0 only when the queue itself is broken.`,
+      text: `${HEAVY_DENY_PREFIX}${weight}) not run${why}. ${staleText ? `${staleText}\n` : ''}${how}${bg}${listed ? `${listed} ` : ''}Prefix RESOURCE_QUEUE=0 only when the queue itself is broken.`,
     };
   } catch { return none; }
 }

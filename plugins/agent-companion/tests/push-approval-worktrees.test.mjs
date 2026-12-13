@@ -564,3 +564,55 @@ test('note: a changed script in the main checkout only, in the worktree only, an
     assert.equal((await followNote(s, s.wt)).how, 'no');
   } finally { cleanup(s); }
 });
+
+// ---- light-push checks: folders named like a hook, the note after a deleted script, the approve command on a line of its own ----
+test('a folder named like a hook (pre-push.d) is not a start file; a link to a file or a broken link is', async () => {
+  const s = setup();
+  try {
+    put(join(s.repo, '.githooks', 'pre-push.d', 'extra.sh'), '#!/bin/sh\nexit 0\n');
+    await approve(s); // the approve command works without naming the folder
+    await light(s, s.repo, s.wt);
+    const link = join(s.repo, '.githooks', 'reference-transaction');
+    try { symlinkSync(join(s.repo, 'scripts', 'check.mjs'), link, 'file'); } catch { return; } // no file links on this machine
+    gated(await push(s, s.repo)); // a link to a file counts: it is not approved
+    rmSync(link);
+    try { symlinkSync(join(s.root, 'nowhere'), link, 'file'); } catch { return; }
+    gated(await push(s, s.repo)); // a broken link counts too
+  } finally { cleanup(s); }
+});
+
+test('note: the approved script was deleted and the hook updated: the note says to approve the files it runs now, and doing so makes the push light', async () => {
+  const s = setup();
+  try {
+    await approve(s);
+    rmSync(join(s.repo, 'scripts', 'check.mjs'));
+    put(join(s.repo, '.githooks', 'pre-push'), HEAVY);
+    const d = await push(s, s.repo);
+    gated(d);
+    assert.match(d.text, /; if the hook no longer runs that file, approve with the files it runs now/, d.text);
+    await approve(s, ['.githooks/pre-push']);
+    await light(s, s.repo);
+  } finally { cleanup(s); }
+});
+
+test('note: the approve command stands on a line of its own in deny and hint mode and, run as printed, makes the push light', async () => {
+  for (const mode of ['deny', 'hint']) {
+    const s = setup();
+    try {
+      await approve(s);
+      writeFileSync(join(s.repo, 'scripts', 'check.mjs'), `${CHECK}// edited\n`);
+      writeFileSync(join(s.wt, 'scripts', 'check.mjs'), `${CHECK}// edited\n`);
+      const d = await push(s, s.wt, mode);
+      gated(d);
+      const line = d.text.split('\n').find((l) => l.includes('Approve again: '));
+      assert.ok(line, d.text);
+      assert.ok(line.trimEnd().endsWith('scripts/check.mjs') || /push-light/.test(line), line);
+      const words = WORDS(line.slice(line.indexOf('node ')));
+      assert.equal(words[2], 'push-light', line);
+      assert.ok(!/Run it through/.test(line), line);
+      const err = [];
+      assert.equal(await cli(words.slice(2), { env: s.env, out: () => {}, err: (l) => err.push(l), cwd: s.root }), 0, err.join('\n'));
+      await light(s, s.wt);
+    } finally { cleanup(s); }
+  }
+});
