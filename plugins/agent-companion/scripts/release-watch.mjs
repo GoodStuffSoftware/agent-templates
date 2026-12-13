@@ -1013,7 +1013,7 @@ function chainChecks({ rs, P, at, analyzeFn, res }) {
   if (at - Math.max(winFrom, newest.T) < nOpt('release_watch_min_window_minutes', 60) * 60e3) return;
   const split = rs.releases.length >= 2;
   let metrics = null; let evald = { verdict: 'inconclusive', metrics: [], flags: [] };
-  const verOf = {}; let byVersion = null;
+  const verOf = {}; const flaggedBy = {}; let byVersion = null;
   try {
     // Window = since the last conclusive check (a rate per window); baseline = the 7 days before the NEWEST release was installed (0.31.76: not the first install of the chain).
     metrics = analyzeFn({ T: newest.T, nowMs: at, baseFrom: newest.T - D7, baseTo: newest.T, winFrom, ...(split ? { releases: rs.releases.map((r) => ({ version: r.version, T: r.T })) } : {}) });
@@ -1024,6 +1024,7 @@ function chainChecks({ rs, P, at, analyzeFn, res }) {
         const e = evaluate(m);
         byVersion[v] = { verdict: e.verdict, metrics: e.metrics.filter(keepForVersion).map(mrow) };
         for (const x of e.metrics) if (x.status !== 'inconclusive') (verOf[x.name] ??= {})[v] = x.value;
+        for (const x of e.flags) (flaggedBy[x.name] ??= []).push(v); // the releases whose own window flagged it (0.36.20)
       }
     }
   } catch (e) { evald = { verdict: 'inconclusive', metrics: [], flags: [] }; metrics = { error: String(e && e.message || e) }; byVersion = null; }
@@ -1031,6 +1032,11 @@ function chainChecks({ rs, P, at, analyzeFn, res }) {
   const vb = metrics && metrics.workerVersionBasis;
   const basis = !vb ? null : vb.time === 0 ? 'guard_version of the spawn row' : vb.spawn === 0 ? 'time-attributed' : `${vb.spawn} by spawn guard_version, ${vb.time} time-attributed`;
   let flags = evald.flags.map((f) => (verOf[f.name] ? { ...f, versions: verOf[f.name], ...(basis && WORKER_CLASS.test(f.name) ? { versionsBasis: basis } : {}) } : f)); const verdict = evald.verdict;
+  // 0.36.20: each flag names the release whose window it was found in: the releases whose own numbers flagged it (the newest of them is its release); a flag only the whole chain
+  // raised (no release flagged it alone) belongs to the newest release of the chain. It used to carry the lead of the check, the newest release DUE, which is an older one when the
+  // newest release's own checks were not due: a number measured on 0.36.18 was listed under 0.36.17.
+  { const order = rs.releases.map((r) => r.version);
+    flags = flags.map((f) => { const on = (flaggedBy[f.name] || []).sort((p, q) => order.indexOf(p) - order.indexOf(q)); const own = on.length ? on : [newest.version]; return { ...f, flaggedOn: own, version: own[own.length - 1] }; }); }
   // Confirmation: the previous conclusive checks of the lead release, then (only for a flag they do not confirm) the since-install window.
   if (flags.length) {
     const prior = lead.verdicts || [];
