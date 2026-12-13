@@ -54,7 +54,7 @@ if (typeof document !== 'undefined') (() => {
     running: $('running'), runningEmpty: $('running-empty'), runningCount: $('running-count'),
     waiting: $('waiting'), waitingEmpty: $('waiting-empty'), waitingCount: $('waiting-count'),
     stripText: $('strip-text'), stripBtn: $('strip-btn'), stopCtl: $('stop-ctl'), stopFor: $('stop-for'), stopBtn: $('stop-btn'),
-    ctlLine: $('ctl-line'), endResult: $('end-result'), runningHead: $('running-h'), waitingHead: $('waiting-h'), outside: $('outside'), outsideLine: $('outside-line'), outsideError: $('outside-error'), groups: $('groups'), outsideCount: $('outside-count'),
+    ctlLine: $('ctl-line'), runningHead: $('running-h'), waitingHead: $('waiting-h'), outside: $('outside'), outsideLine: $('outside-line'), outsideError: $('outside-error'), groups: $('groups'), outsideCount: $('outside-count'),
   };
 
   const app = { key: '', gone: false, netFails: 0, lastGood: null, lastGoodAt: null, haveOutside: false, queueTimer: 0, outsideTimer: 0, queueBusy: false, outsideBusy: false,
@@ -861,7 +861,7 @@ if (typeof document !== 'undefined') (() => {
     const procs = el('ul', 'procs');
     const shared = el('p', 'g-shared small');
     shared.hidden = true;
-    d.append(sum, makeEnd(li, null), shared, procs);
+    d.append(sum, makeEnd(li, null), shared, makeEndMsg(), procs);
     li.appendChild(d);
     return li;
   }
@@ -869,6 +869,8 @@ if (typeof document !== 'undefined') (() => {
   // ---------- End for programs outside the queue ----------
 
   const END_MSG_MS = 30000;
+  const END_GONE_MS = 20000;
+  const RESULT_KEY = '__end-result__';
   const canEnd = (p) => Boolean(p) && !p.protected && num(p.pid) !== null && num(p.startedAt) !== null;
   function sortedProcs(g) { return (Array.isArray(g.procs) ? g.procs : []).slice().sort((a, b) => (num(b.cores) || 0) - (num(a.cores) || 0)); }
   function useText(list) {
@@ -901,6 +903,13 @@ if (typeof document !== 'undefined') (() => {
   }
 
   // One End control: the button, and the same question the cancel has (makeAsk). `pid` is null for the group.
+  // The result of an End: a polite status line, in the program's row (or in a row of its own where the program was).
+  function makeEndMsg() {
+    const m = el('p', 'end-msg small');
+    m.setAttribute('role', 'status');
+    m.hidden = true;
+    return m;
+  }
   function makeEnd(li, pid) {
     const ctl = el('div', pid === null ? 'end-ctl g-end' : 'end-ctl p-end');
     ctl.hidden = true;
@@ -910,7 +919,6 @@ if (typeof document !== 'undefined') (() => {
     b.addEventListener('click', () => openEnd(li, ctl._pid ?? pid));
     btns.appendChild(b);
     ctl.append(btns, makeAsk('End', () => doEnd(), () => closeEnd(li, true)));
-    if (pid === null) ctl.appendChild(el('p', 'end-msg small'));
     return ctl;
   }
 
@@ -967,7 +975,8 @@ if (typeof document !== 'undefined') (() => {
       const bits = [num(f.memMb) >= 1 ? fmtMem(f.memMb) : '', num(f.cores) >= 0.05 ? fmtCores(f.cores) : ''].filter(Boolean);
       if (bits.length) text += ` About ${bits.join(' and ')} ${bits.length === 1 ? 'is' : 'are'} free again.`;
     }
-    app.endMsg = { key: a.key, text, ok: out.ok === true };
+    const here = Array.from(ui.groups.children).findIndex((x) => x.dataset.key === a.key);
+    app.endMsg = { key: a.key, text, ok: out.ok === true, at: Math.max(0, here), goneAt: null };
     clearTimeout(app.endTimer);
     app.endTimer = setTimeout(clearEndMsg, END_MSG_MS);
     app.outHover = false;
@@ -1121,7 +1130,7 @@ if (typeof document !== 'undefined') (() => {
       });
       paintGroupEnd(li);
       const msg = li.querySelector('.end-msg');
-      const showMsg = Boolean(app.endMsg && app.endMsg.key === (g.key || g.name) && !inRest);
+      const showMsg = Boolean(app.endMsg && app.endMsg.key === (g.key || g.name));
       setText(msg, showMsg ? app.endMsg.text : '');
       msg.dataset.ok = showMsg && app.endMsg.ok ? '1' : '0';
       setHidden(msg, !showMsg);
@@ -1159,6 +1168,19 @@ if (typeof document !== 'undefined') (() => {
   }
   function orderHeld() {
     return app.listHover || Array.from(ui.groups.querySelectorAll('details')).some((d) => d.open);
+  }
+
+  function makeResultRow() {
+    const li = el('li', 'row end-row');
+    li.appendChild(makeEndMsg());
+    return li;
+  }
+  function updateResultRow(li) {
+    const msg = li.querySelector('.end-msg');
+    const on = Boolean(app.endMsg);
+    setText(msg, on ? app.endMsg.text : '');
+    msg.dataset.ok = on && app.endMsg.ok ? '1' : '0';
+    setHidden(msg, !on);
   }
 
   function makeRest() {
@@ -1227,7 +1249,16 @@ if (typeof document !== 'undefined') (() => {
     if (openNote) parts.push(ORDER_HELD);
     setText(ui.outsideLine, parts.join(' '));
     const maxCores = Math.max(0.01, ...groups.map((g) => num(g.cores) || 0));
-    const items = small.length ? big.concat([{ key: REST_KEY, rest: small }]) : big;
+    const items = small.length ? big.concat([{ key: REST_KEY, rest: small }]) : big.slice();
+    // The result for a program that has gone gets a row of its own, where the program was, for 20 s.
+    if (app.endMsg && !groups.some((g) => gKey(g) === app.endMsg.key)) {
+      if (app.endMsg.goneAt === null) {
+        app.endMsg.goneAt = Date.now();
+        clearTimeout(app.endTimer);
+        app.endTimer = setTimeout(clearEndMsg, END_GONE_MS);
+      }
+      items.splice(Math.min(app.endMsg.at, items.length), 0, { key: RESULT_KEY, result: true });
+    }
     // A question about a group or process that is gone, or controls that went off, is no question any more.
     if (app.endAsk) {
       const ag = groups.find((g) => (g.key || g.name) === app.endAsk.key);
@@ -1237,17 +1268,11 @@ if (typeof document !== 'undefined') (() => {
     // The open row stays where it is on screen when rows above it come or go.
     const anchor = holdOrder ? openGroup() : null;
     const top = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect().top : null;
-    syncList(ui.groups, items, (g) => g.key || g.name, (g) => (g.rest ? makeRest() : makeGroup()), (li, g) => (g.rest ? updateRest(li, g.rest, holdOrder) : upGroup(li, g)), ui.outside.querySelector('summary'));
+    syncList(ui.groups, items, (g) => g.key || g.name, (g) => (g.result ? makeResultRow() : g.rest ? makeRest() : makeGroup()), (li, g) => (g.result ? updateResultRow(li) : g.rest ? updateRest(li, g.rest, holdOrder) : upGroup(li, g)), ui.outside.querySelector('summary'));
     if (top !== null && anchor.isConnected && window.scrollBy) {
       const moved = anchor.getBoundingClientRect().top - top;
       if (Math.abs(moved) >= 1) window.scrollBy(0, moved);
     }
-    // The result line: in the group's row while the row is there, else at the head of the list.
-    const inBig = Boolean(app.endMsg && big.some((g) => (g.key || g.name) === app.endMsg.key));
-    const head = Boolean(app.endMsg) && !inBig;
-    setText(ui.endResult, head ? app.endMsg.text : '');
-    ui.endResult.dataset.ok = head && app.endMsg.ok ? '1' : '0';
-    setHidden(ui.endResult, !head);
     setText(ui.outsideCount, String(groups.length));
   }
 

@@ -475,18 +475,42 @@ test('the mouse resting on an End button holds the outside list still', async ()
   assert.equal(list.children[0].dataset.key, 'app:b', 'drawn when the mouse leaves');
 });
 
-test('the result line shows in the row, and at the list head when the group is gone', async () => {
-  const t = boot(reading(2000), { end: { ok: true, ended: 1, gone: 0, leftAlone: [], failed: [], freed: { cores: 0, memMb: 0 }, message: 'Ended 1 process.' } }, outsideView([group('app:a', [proc(1)])]));
+test('the result line shows in the row, and in a row of its own where the program was when it is gone, for 20 s', async () => {
+  const ans = { ok: true, ended: 1, gone: 0, leftAlone: [], failed: [], freed: { cores: 0, memMb: 0 }, message: 'Ended 1 process.' };
+  const t = boot(reading(2000), { end: ans }, outsideView([group('app:a', [proc(1)], { cores: 3 }), group('app:b', [proc(2)], { cores: 2 }), group('app:c', [proc(3)], { cores: 1 })]));
   await t.settle();
-  const li = t.doc.getElementById('groups').children[0];
+  const list = t.doc.getElementById('groups');
+  const li = list.children[1];
   await t.click(endBtn(li, '.g-end'));
-  t.state.outside = outsideView([], 9000); // the program is gone in the next reading
+  t.state.outside = outsideView([group('app:a', [proc(1)], { cores: 3 }), group('app:c', [proc(3)], { cores: 1 })], 9000); // b is gone in the next reading
   await t.click(li.querySelector('.g-end button[data-ask="yes"]'));
   await t.settle();
-  const head = t.doc.getElementById('end-result');
-  assert.equal(head.hidden, false);
-  assert.equal(head.textContent, 'Ended 1 process.');
-  assert.equal(t.doc.getElementById('groups').children.length, 0);
+  assert.deepEqual(keysOf(list), ['app:a', '__end-result__', 'app:c'], 'in the place the program had');
+  const row = list.children[1];
+  const msg = row.querySelector('.end-msg');
+  assert.equal(msg.hidden, false);
+  assert.equal(msg.textContent, 'Ended 1 process.');
+  assert.equal(msg.getAttribute('role'), 'status');
+  for (const f of t.timers.filter((x) => x.name === 'clearEndMsg')) f();
+  assert.deepEqual(keysOf(list), ['app:a', 'app:c'], 'the row is gone after its time');
+});
+
+test('the result line shows in the program\'s row in the folded rest too, and the status line is polite', async () => {
+  const ans = { ok: true, ended: 1, gone: 0, leftAlone: [], failed: [], freed: { cores: 0, memMb: 0 }, message: 'Ended 1 process.' };
+  const small = group('app:tiny', [proc(1), proc(2)], { cores: 0.01, memMb: 10 });
+  const t = boot(reading(2000), { end: ans }, outsideView([group('app:big', [proc(9)], { cores: 2 }), small]));
+  await t.settle();
+  const list = t.doc.getElementById('groups');
+  const rest = list.children[1];
+  rest.querySelector('details').open = true;
+  const li = rest.querySelector('ul.groups').children[0];
+  await t.click(btnOf(li.querySelector('.p-end'), 'End'));
+  await t.click(li.querySelector('.p-end button[data-ask="yes"]'));
+  const msg = li.querySelector('.end-msg');
+  assert.equal(msg.hidden, false);
+  assert.equal(msg.textContent, 'Ended 1 process.');
+  assert.equal(msg.getAttribute('role'), 'status');
+  assert.equal(list.children.length, 2, 'no extra row while the program is still there');
 });
 
 test('view only has no End button and no question', async () => {
@@ -664,5 +688,5 @@ test('an End that took out every process of a group removes the group row at onc
   await t.click(endBtn(li, '.g-end'));
   t.state.outside = null; // no new reading answers: the page's own update must do it
   await t.click(li.querySelector('.g-end button[data-ask="yes"]'));
-  assert.deepEqual(keysOf(t.doc.getElementById('groups')), ['app:b']);
+  assert.deepEqual(keysOf(t.doc.getElementById('groups')), ['__end-result__', 'app:b'], 'the group row is gone; its result takes its place');
 });
