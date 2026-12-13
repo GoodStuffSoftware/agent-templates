@@ -844,7 +844,8 @@ export function classifyWords(rawWords, ctx, depth = 0) {
     if (inner !== null) {
       const found = classifyText(inner, ctx, depth + 1);
       const heavy = found.heavy[0];
-      if (heavy) return { class: heavy.class, inner: true, ...(heavy.selfLeasing ? { selfLeasing: true } : {}), ...(heavy.push && found.heavy.length === 1 ? { push: heavy.push } : {}) };
+      // `alts`: every class found inside; the gate takes the heaviest by box once it has the rules (the plain form does the same).
+      if (heavy) return { class: heavy.class, inner: true, ...(found.heavy.length > 1 ? { alts: found.heavy.map((h) => h.class) } : {}), ...(heavy.selfLeasing ? { selfLeasing: true } : {}), ...(heavy.push && found.heavy.length === 1 ? { push: heavy.push } : {}) };
       return found.passed.length ? { pass: found.passed[0] } : null;
     }
   }
@@ -966,10 +967,13 @@ export function classifyText(command, ctx, depth = 0) {
   out.flags = scanned.flags;
   for (const seg of scanned.segments) {
     let r = null;
-    try { r = classifyWords(wordsOf(seg.text), ctx, depth); } catch { r = null; }
+    // After a lone leading `cd <dir> &&` the segment runs in <dir>: judge it there (a start folder that is no repository must not hide it).
+    const dir = depth === 0 ? segmentDir(command, seg.start, ctx.cwd, 'bash', ctx.exists) : ctx.cwd;
+    const here = dir && dir !== ctx.cwd ? { ...ctx, cwd: dir } : ctx;
+    try { r = classifyWords(wordsOf(seg.text), here, depth); } catch { r = null; }
     if (!r) continue;
     if (r.pass) { out.passed.push(r.pass); continue; }
-    if (r.class) out.heavy.push({ class: r.class, start: seg.start, end: seg.end, ...(r.selfLeasing ? { selfLeasing: true } : {}), ...(r.push ? { push: r.push } : {}) });
+    if (r.class) out.heavy.push({ class: r.class, start: seg.start, end: seg.end, ...(r.alts ? { alts: r.alts } : {}), ...(r.selfLeasing ? { selfLeasing: true } : {}), ...(r.push ? { push: r.push } : {}) });
   }
   return out;
 }
@@ -1507,7 +1511,7 @@ export async function gateDecision(command, { cwd, mode = DEFAULT_GATE_MODE, env
     const loaded = rulesInline ? { rules: rulesInline, claudeHome: rulesInline.claudeHome ?? '' } : await loadRulesSafe(env);
     if (!loaded) return none;
     const { rules } = loaded;
-    let heavy = found.heavy.filter((h) => isClass(rules, h.class));
+    let heavy = found.heavy.map((h) => (h.alts ? { ...h, class: h.alts.slice().sort((x, y) => boxOf(rules, y) - boxOf(rules, x))[0] } : h)).filter((h) => isClass(rules, h.class));
     // A pre-push hook that leases its own steps needs no outer push-gate lease (pushGate.trustSelfLeasingHooks, default true).
     if (rules?.pushGate?.trustSelfLeasingHooks !== false && heavy.some((h) => h.selfLeasing)) {
       heavy = heavy.filter((h) => !h.selfLeasing);

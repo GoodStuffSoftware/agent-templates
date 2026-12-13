@@ -1321,3 +1321,20 @@ test('push-light: the shipped rules approve no repository and size push-light sm
   assert.equal(c.box, 2);
   assert.equal(c.resources, undefined);
 });
+
+test('gate classing: bash -c with several heavy steps takes the heaviest class, not the first', async () => {
+  const rules = { classes: [{ id: 'lint', box: 1 }, { id: 'e2e', box: 8 }], claudeHome: '/nonexistent-home' };
+  const run = (command) => gateDecision(command, { cwd: CWD, mode: 'deny', env: { AGENT_COMPANION_HOME_OVERRIDE: '/nonexistent-home' }, rulesInline: rules, ...NOFS });
+  assert.deepEqual((await run("bash -c 'npm run lint && npx playwright test'")).classes, ['e2e']);
+  assert.deepEqual((await run("bash -c 'npx playwright test && npm run lint'")).classes, ['e2e']);
+  assert.deepEqual((await run("bash -c 'npm run lint'")).classes, ['lint']);
+});
+
+test('gate classing: a push after cd or git -C is judged in that folder when the start folder is no repository', () => {
+  const fs = fakeFs({ '/work/app/.githooks/pre-push': '#!/bin/sh\nnpm test\n', '/work/app/.git/config': '[core]\n\thooksPath = .githooks\n' }, ['/work/app', '/work/app/.git', '/work/plain']);
+  assert.deepEqual(classes('cd ../app && git push origin main', fs, '/work/plain'), ['push-gate']);
+  assert.deepEqual(classes('git -C ../app push origin main', fs, '/work/plain'), ['push-gate']);
+  assert.deepEqual(classes('git push origin main', fs, '/work/plain'), [], 'no repository in either folder stays as it is');
+  const none = fakeFs({}, ['/work/other', '/work/plain']);
+  assert.deepEqual(classes('cd ../other && git push origin main', none, '/work/plain'), []);
+});
