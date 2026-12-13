@@ -87,6 +87,7 @@ import {
 } from './lib/live-capacity.mjs';
 import { opt } from '../hooks/lib/context.mjs';
 import { tmpNoteFile } from './lib/lease-tmp.mjs';
+import { CANCEL_WAIT_MAX_MS } from './lib/run-control.mjs'; // one definition of the 10-minute limit (run-control imports no ledger code: no circle)
 import { cloudQueueHint } from '../hooks/lib/cloud-runners.mjs';
 import { join, basename, dirname, resolve } from 'node:path';
 import {
@@ -1032,7 +1033,6 @@ function dropLeaseFiles(dir, id) {
 
 // lease-<id>.ctl, written by the job's wrapper only: {v:1, at, pid, state, req, can:{cancel, slow}, why:{cancel, slow}, slow, ended, left:[{pid,name}], spared:[{pid,name}]}.
 // A broken or empty file counts as absent.
-const CANCEL_WAIT_MAX_MS = 10 * 60_000;
 const procList = (a) => (Array.isArray(a) ? a.slice(0, 20).filter((p) => p && typeof p === 'object').map((p) => ({ pid: num(p.pid), name: typeof p.name === 'string' ? p.name.slice(0, 80) : '' })) : []);
 // The processor cores a slowed job may use: a number above 0, two decimals; null when absent or not a number (an older wrapper).
 function slowCoresOf(v) { const n = Math.round(Number(v) * 100) / 100; return typeof v === 'number' && Number.isFinite(n) && n > 0 ? n : null; }
@@ -1059,8 +1059,8 @@ function sharedTable(ctx) {
   const file = join(ctx.dir, 'cancel-table.json');
   const prev = readJson(file);
   // rows that are not all {pid} objects are a damaged file: treated as no rows, so the caller keeps the lease
-const okRows = (a) => Array.isArray(a) && a.every((r) => r && typeof r === 'object' && Number.isFinite(r.pid));
-const prevRows = prev && okRows(prev.rows) ? prev.rows : null;
+  const okRows = (a) => Array.isArray(a) && a.every((r) => r && typeof r === 'object' && Number.isFinite(r.pid));
+  const prevRows = prev && okRows(prev.rows) ? prev.rows : null;
   const now = ctx.now();
   if (prev && now - num(prev.at) < TABLE_SHARE_MS && now >= num(prev.at)) return prevRows ?? undefined; // undefined: another wrapper is reading now
   try { writeAtomic(ctx, file, { at: now, rows: prevRows }); } catch { /* read-only ledger: read without sharing */ }
@@ -1609,7 +1609,13 @@ function withAdmitOnce(ctx, fn) {
 const cleanups = new Set();
 let hooksInstalled = false;
 
+// While a cancelled job's wrapper waits for the job's processes, a signal ends it without releasing: the lease stays (the ledger's rule for
+// a dead wrapper keeps it while a recorded process lives). The exit and signal hooks then must not drop it.
+let leasesHeld = false;
+export function holdLeases(on) { leasesHeld = on === true; }
+
 export function releaseAll() {
+  if (leasesHeld) return;
   for (const fn of [...cleanups]) {
     try { fn(); } catch { /* best effort */ }
   }
