@@ -79,7 +79,7 @@ test('editKnowledge: atomic write keeps unknown fields and invalid records; refu
 
 test('editKnowledge creates the file when missing', withFx(() => {
   assert.equal(existsSync(knowledgePath()), false);
-  assert.equal(editKnowledge((recs) => { upsertInto(recs, { text: 'Prefer small commits always.' }); }).ok, true);
+  assert.equal(editKnowledge((recs) => { upsertInto(recs, { source: { by: 'operator' }, text: 'Prefer small commits always.' }); }).ok, true);
   assert.equal(loadKnowledge({ force: true }).records.length, 1);
 }));
 
@@ -93,14 +93,14 @@ test('similarity and findOverlaps: same meaning scores high, unrelated low, own 
 
 test('upsertInto: add, update at >= 0.8, supersede at 0.5-0.8, never two live copies', () => {
   const recs = [];
-  const a = upsertInto(recs, { text: 'Always run the linter before you commit code to the repo.', triggers: [{ on: 'prompt', match: 'commit' }], source: { by: 'operator' } });
+  const a = upsertInto(recs, { source: { by: 'operator' }, text: 'Always run the linter before you commit code to the repo.', triggers: [{ on: 'prompt', match: 'commit' }], source: { by: 'operator' } });
   assert.equal(a.action, 'added');
   assert.equal(recs[0].status, 'active');
-  const same = upsertInto(recs, { text: 'Always run the linter before you commit code to the repo!', enforce: 'remind' });
+  const same = upsertInto(recs, { source: { by: 'operator' }, text: 'Always run the linter before you commit code to the repo!', enforce: 'remind' });
   assert.equal(same.action, 'updated');
   assert.equal(recs.length, 1);
   assert.equal(recs[0].enforce, 'remind');
-  const changed = upsertInto(recs, { text: 'Always run the linter and the unit tests before you commit.' });
+  const changed = upsertInto(recs, { source: { by: 'operator' }, text: 'Always run the linter and the unit tests before you commit.' });
   assert.equal(changed.action, 'superseded');
   assert.equal(recs.length, 2);
   assert.equal(recs.filter(isLive).length, 1);
@@ -108,30 +108,30 @@ test('upsertInto: add, update at >= 0.8, supersede at 0.5-0.8, never two live co
   assert.equal(recs[0].superseded_by, changed.id);
   assert.deepEqual(recs[1].supersedes, [recs[0].id]);
   assert.ok(recs[1].triggers.length, 'the new record inherits the old triggers');
-  const other = upsertInto(recs, { text: 'Prefer tabs over spaces in markdown tables.' });
+  const other = upsertInto(recs, { source: { by: 'operator' }, text: 'Prefer tabs over spaces in markdown tables.' });
   assert.equal(other.action, 'added');
   assert.equal(recs.filter(isLive).length, 2);
 });
 
-test('upsertInto: agent source starts pending; explicit id of a retired record is refused; modes force the outcome', () => {
+test('upsertInto: an agent source is refused; explicit id of a retired record is refused; modes force the outcome', () => {
   const recs = [];
-  upsertInto(recs, { text: 'Remember to ask first.', source: { by: 'agent', session: 's1' } });
-  assert.equal(recs[0].status, 'pending');
-  upsertInto(recs, { id: 'solo', text: 'Prefer tabs over spaces in markdown tables.' });
+  assert.throws(() => upsertInto(recs, { text: 'Remember to ask first.', source: { by: 'agent', session: 's1' } }), /lesson/);
+  assert.equal(recs.length, 0);
+  upsertInto(recs, { source: { by: 'operator' }, id: 'solo', text: 'Prefer tabs over spaces in markdown tables.' });
   retireIn(recs, 'solo');
-  assert.throws(() => upsertInto(recs, { id: 'solo', text: 'Prefer tabs over spaces in markdown tables.' }), /restore it first/);
-  assert.throws(() => upsertInto(recs, { text: '' }), KnowledgeError);
+  assert.throws(() => upsertInto(recs, { source: { by: 'operator' }, id: 'solo', text: 'Prefer tabs over spaces in markdown tables.' }), /restore it first/);
+  assert.throws(() => upsertInto(recs, { source: { by: 'operator' }, text: '' }), KnowledgeError);
   const m = [];
-  upsertInto(m, { id: 'one', text: 'Run the linter before commit please.' });
-  const forced = upsertInto(m, { text: 'Run the linter before commit please.', mode: 'x' }, { mode: 'supersede' });
+  upsertInto(m, { source: { by: 'operator' }, id: 'one', text: 'Run the linter before commit please.' });
+  const forced = upsertInto(m, { source: { by: 'operator' }, text: 'Run the linter before commit please.', mode: 'x' }, { mode: 'supersede' });
   assert.equal(forced.action, 'superseded');
-  assert.throws(() => upsertInto(m, { id: 'one', text: 'zzz yyy xxx' }, { mode: 'add' }), /already exists|restore it first/);
+  assert.throws(() => upsertInto(m, { source: { by: 'operator' }, id: 'one', text: 'zzz yyy xxx' }, { mode: 'add' }), /already exists|restore it first/);
 });
 
 test('supersedeIn, retireIn, restoreIn: links, refusals, and no second live copy on restore', () => {
   const recs = [];
-  upsertInto(recs, { id: 'old', text: 'Use the staging server for demos.' });
-  upsertInto(recs, { id: 'new', text: 'Use the sandbox tenant for all customer demos.' }, { mode: 'add' });
+  upsertInto(recs, { source: { by: 'operator' }, id: 'old', text: 'Use the staging server for demos.' });
+  upsertInto(recs, { source: { by: 'operator' }, id: 'new', text: 'Use the sandbox tenant for all customer demos.' }, { mode: 'add' });
   const s = supersedeIn(recs, 'old', 'new');
   assert.deepEqual(s, { id: 'new', supersededId: 'old' });
   assert.equal(recs[0].superseded_by, 'new');
@@ -147,7 +147,7 @@ test('supersedeIn, retireIn, restoreIn: links, refusals, and no second live copy
   assert.ok(!('valid_to' in recs[1]));
   assert.throws(() => restoreIn(recs, 'new'), /already active/);
   // restoring a copy that overlaps a live record is refused
-  upsertInto(recs, { id: 'dup', text: 'Use the sandbox tenant for all customer demos.' }, { mode: 'add' });
+  upsertInto(recs, { source: { by: 'operator' }, id: 'dup', text: 'Use the sandbox tenant for all customer demos.' }, { mode: 'add' });
   retireIn(recs, 'new');
   assert.throws(() => restoreIn(recs, 'new'), /two live copies/);
   assert.equal(recs.find((r) => r.id === 'new').status, 'retired');
@@ -167,7 +167,7 @@ const loaded = () => loadKnowledge({ force: true, ...BI }).records;
 test('built-ins: an upsert that restates one writes an override, leaving exactly one live copy', withFx(() => {
   const builtin = loaded().find((r) => r.id === 'kill-by-pid-only');
   assert.ok(builtin && builtin.builtin);
-  const res = editKnowledge((recs) => upsertInto(recs, { text: `${builtin.text} Always.` }), BI);
+  const res = editKnowledge((recs) => upsertInto(recs, { source: { by: 'operator' }, text: `${builtin.text} Always.` }), BI);
   assert.ok(res.ok, res.reason);
   assert.equal(res.result.id, 'kill-by-pid-only');
   const stubs = fileRecs();

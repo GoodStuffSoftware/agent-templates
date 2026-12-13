@@ -8,9 +8,11 @@
 // Each returns { deny, context } (spawn: a string). Rules of the road:
 //   - Hooks never break a turn: on any error, no injection, no deny, one row in knowledge-errors.jsonl.
 //   - Nothing fires, nothing is said: an empty result writes nothing but the fire log.
-//   - Mode (knowledge-hook-mode.mjs): off = nothing; shadow = decide and log (shadow:true), deliver nothing; active = deliver.
-//   - Remind never denies. A guard denies every matching call. A remind record with deny_first denies at most DENY_CAP (3) times
-//     per agent per session, after which its text is injected instead.
+//   - Mode (knowledge-hook-mode.mjs): off = nothing; shadow = decide and log (shadow:true), deliver nothing; operator = the
+//     operator's records as text only, built-ins logged; active = deliver everything, guards refuse.
+//   - A record an agent wrote never reaches the matcher (isLiveRec), in any mode.
+//   - Remind never denies. In `active` a guard denies every matching call, and a remind record with deny_first denies at most
+//     DENY_CAP (3) times per agent per session, after which its text is injected instead. In `operator` both are text only.
 //   - A `once` group (the sorted ids of the matching once-records) is told once per agent per session and mode; `every` repeats.
 //   - Every fire writes one row to telemetry/knowledge-fires.jsonl, shadow or live (the cost projection reads it).
 // Frustration is matched by the capture hook (knowledge-capture.mjs) through knowledgeFrustration below, so it obeys the same
@@ -18,7 +20,7 @@
 
 import { join } from 'node:path';
 import { stateFile, readJson, writeJsonAtomic, appendLog, callerIsSubagent, telemetryDir, isFixtureSession, pluginVersion } from './context.mjs';
-import { knowledgeMode } from './knowledge-hook-mode.mjs';
+import { knowledgeMode, deliversRecord, deliversAny, originAllowed } from './knowledge-hook-mode.mjs';
 import { noteReleaseWorker } from './knowledge-builtins.mjs';
 
 export const DENY_CAP = 3;
@@ -38,6 +40,8 @@ const EMPTY = Object.freeze({ deny: null, context: '', included: [], dropped: []
 const on = knowledgeMode() !== 'off';
 const M = on ? await import('./knowledge-match.mjs') : null;
 const S = on ? await import('./knowledge-store.mjs') : null;
+// The real repository name (a worktree resolves to its main checkout), the same one the lesson log records.
+const PN = on ? await import('./project-name.mjs').catch(() => null) : null;
 
 const sid = (p) => String(p?.session_id ?? '');
 const agentOf = (p) => (p?.agent_id ? String(p.agent_id) : '');
@@ -51,7 +55,9 @@ const iso = () => new Date().toISOString();
 // matcher sees the same event the hook did. `extra` carries the channel and its own fields (tool, args, text, role, result).
 export function buildEvent(p, extra = {}) {
   const cwd = typeof p?.cwd === 'string' ? p.cwd : '';
-  return { isSubagent: callerIsSubagent(p), agentId: agentOf(p), agentType: p?.agent_type, project: lastSegment(cwd), cwd, sessionId: sid(p), ...extra };
+  let project = lastSegment(cwd);
+  try { project = String(PN?.projectName?.(cwd) || project); } catch { /* the last segment stands */ }
+  return { isSubagent: callerIsSubagent(p), agentId: agentOf(p), agentType: p?.agent_type, project, cwd, sessionId: sid(p), ...extra };
 }
 export const buildSpawnEvent = (p, brief, role = '') => buildEvent(p, { channel: 'spawn', text: String(brief ?? ''), role: String(role || '').toLowerCase() });
 
@@ -65,7 +71,9 @@ function logError(channel, p, e) {
   try { appendLog(ERRORS_LOG, { ts: iso(), session_id: sid(p), agent_id: agentOf(p), channel, error: String(e?.message || e).slice(0, 300) }); } catch { /* fail open */ }
 }
 
-const isLiveRec = (r) => r && Array.isArray(r.triggers) && S.isLive(r);
+// The one filter every channel passes through (run and knowledgeSpawn both start here): a record an agent wrote is never matched,
+// so it is never delivered and never logged as a would-be fire, in any mode.
+const isLiveRec = (r) => r && Array.isArray(r.triggers) && S.isLive(r) && originAllowed(r);
 const hasTrigger = (r, channels) => r.triggers.some((t) => channels.includes(t?.on));
 const needsRole = (records) => records.some((r) => [...(r.scope?.roles || []), ...r.triggers.flatMap((t) => t?.roles || [])].some((x) => x !== 'lead' && x !== 'worker'));
 
@@ -121,13 +129,12 @@ function heartbeat(event, p) {
 // ---- the decision ------------------------------------------------------------------------------------------------------
 
 // matched = { fires, shadow } from matchKnowledge. Writes the fire log (and drop rows), keeps the told/denies state, and returns
-// what to deliver. In shadow mode it decides exactly the same and delivers nothing.
+// what to deliver. Delivery is decided per record (deliversRecord): a record the mode does not deliver (a built-in in `operator`,
+// everything in `shadow`) is decided the same way and only logged. In `operator` mode a guard or deny_first record is text
+// beside the call: nothing is refused.
 function decide({ channel, p, ev, matched, mode, maxChars, markers, prefix, pointer }) {
-  const live = mode === 'active';
   const st = markers ? readState(p) : { told: {}, denies: {} };
   let changed = false;
-  const told = (k) => !!st.told[`${mode}|${k}`];
-  const mark = (k) => { st.told[`${mode}|${k}`] = 1; changed = true; };
   const rows = [];
   const ts = iso(); // one stamp per decision: the rows of one deny share it, so the cost projection counts one deny turn
   const row = (f, would, shadow) => rows.push({
@@ -135,49 +142,60 @@ function decide({ channel, p, ev, matched, mode, maxChars, markers, prefix, poin
     chars: f.chars, would_deny: !!would, shadow: !!shadow,
   });
 
+  // One pass over a set of fires: `live` delivers, otherwise the same decision is only logged. `key` names the marker set.
+  const pass = (fires, live, key) => {
+    const told = (k) => !!st.told[`${key}|${k}`];
+    const mark = (k) => { st.told[`${key}|${k}`] = 1; changed = true; };
+    const textOnly = live && mode === 'operator';
+    const guards = channel === 'before-tool' && !textOnly ? fires.filter((f) => f.deny) : [];
+    const rest = fires.filter((f) => !guards.includes(f));
+    const once = rest.filter((f) => f.repeat === 'once');
+    const onceKey = `g:${M.groupKey(once)}`;
+    const freshOnce = !markers || !once.length || !told(onceKey) ? once : [];
+    const group = rest.filter((f) => f.repeat === 'every' || freshOnce.includes(f));
+    const denies = Number(st.denies[key]) || 0;
+    // A guard denies every matching call (spec A); only deny_first is capped (spec H.4), per agent per session. A deny_first record
+    // that `knowledge.mjs cost` switched to injection (spec H.3, the deny-overrides file) no longer asks for a deny.
+    const ovr = !textOnly && group.some((f) => f.denyFirst) ? S.denyOverrides() : null;
+    const asks = (f) => !textOnly && f.denyFirst && !ovr.has(f.id);
+    const dfAsk = group.some(asks) && denies < DENY_CAP;
+    const out = { deny: null, context: '', included: [], dropped: [] };
+    const shown = fires.filter((f) => guards.includes(f) || group.includes(f));
+    if (guards.length > 0 || dfAsk) {
+      for (const f of shown) row(f, f.deny || asks(f), !live);
+      if (live) out.deny = M.denyText(shown, { retry: guards.length === 0 });
+      if (dfAsk) { st.denies[key] = denies + 1; changed = true; }
+      out.included = shown.map((f) => f.id);
+      if (markers && freshOnce.length) mark(onceKey);
+    } else if (shown.length) { // text only, or deny_first past its cap: the text is injected instead
+      const r = M.renderInjection(shown, { maxChars, prefix });
+      for (const f of shown) if (r.included.includes(f.id)) row(f, false, !live);
+      out.dropped = r.dropped;
+      out.included = r.included;
+      if (r.included.length) {
+        if (live) out.context = pointer ? `${r.text}\n${pointer}` : r.text;
+        if (markers && freshOnce.length) mark(onceKey);
+      }
+    }
+    return out;
+  };
+
   for (const f of matched.shadow) { // status:'shadow' records: rows only, one per record per agent
     const k = `s:${f.id}`;
-    if (markers && f.repeat !== 'every') { if (told(k)) continue; mark(k); }
+    if (markers && f.repeat !== 'every') { if (st.told[`shadow|${k}`]) continue; st.told[`shadow|${k}`] = 1; changed = true; }
     row(f, false, true);
   }
 
-  const guards = channel === 'before-tool' ? matched.fires.filter((f) => f.deny) : [];
-  const rest = matched.fires.filter((f) => !f.deny);
-  const once = rest.filter((f) => f.repeat === 'once');
-  const onceKey = `g:${M.groupKey(once)}`;
-  const freshOnce = !markers || !once.length || !told(onceKey) ? once : [];
-  const group = rest.filter((f) => f.repeat === 'every' || freshOnce.includes(f));
-  const denies = Number(st.denies[mode]) || 0;
-  // A guard denies every matching call (spec A); only deny_first is capped (spec H.4), per agent per session. A deny_first record
-  // that `knowledge.mjs cost` switched to injection (spec H.3, the deny-overrides file) no longer asks for a deny.
-  const ovr = group.some((f) => f.denyFirst) ? S.denyOverrides() : null;
-  const asks = (f) => f.denyFirst && !ovr.has(f.id);
-  const dfAsk = group.some(asks) && denies < DENY_CAP;
-
-  let deny = null; let context = ''; const drops = []; let included = [];
-  const shown = matched.fires.filter((f) => guards.includes(f) || group.includes(f));
-  if (guards.length > 0 || dfAsk) {
-    for (const f of shown) row(f, f.deny || asks(f), !live);
-    if (live) deny = M.denyText(shown, { retry: guards.length === 0 });
-    if (dfAsk) { st.denies[mode] = denies + 1; changed = true; }
-    included = shown.map((f) => f.id);
-    if (markers && freshOnce.length) mark(onceKey);
-  } else if (shown.length) { // deny_first past its cap: the text is injected instead
-    const r = M.renderInjection(shown, { maxChars, prefix });
-    for (const f of shown) if (r.included.includes(f.id)) row(f, false, !live);
-    drops.push(...r.dropped);
-    included = r.included;
-    if (r.included.length) {
-      if (live) context = pointer ? `${r.text}
-${pointer}` : r.text;
-      if (markers && freshOnce.length) mark(onceKey);
-    }
-  }
+  const delivered = matched.fires.filter((f) => deliversRecord(f.record, mode));
+  const logOnly = matched.fires.filter((f) => !delivered.includes(f));
+  const logged = logOnly.length ? pass(logOnly, false, 'shadow') : { included: [], dropped: [] };
+  const live = delivered.length ? pass(delivered, true, mode) : { deny: null, context: '', included: [], dropped: [] };
+  const drops = [...logged.dropped, ...live.dropped];
 
   for (const r of rows) appendLog(FIRES_LOG, r);
-  if (drops.length) appendLog(DROPS_LOG, { ts: iso(), session_id: sid(p), agent_id: agentOf(p), channel, dropped: drops, shadow: !live });
+  if (drops.length) appendLog(DROPS_LOG, { ts: iso(), session_id: sid(p), agent_id: agentOf(p), channel, dropped: drops, shadow: !deliversAny(mode) });
   if (changed) writeJsonAtomic(stateFile(stateName(p)), st);
-  return { deny, context, included, dropped: drops };
+  return { deny: live.deny, context: live.context, included: [...logged.included, ...live.included], dropped: drops };
 }
 
 // ---- the channels -------------------------------------------------------------------------------------------------------

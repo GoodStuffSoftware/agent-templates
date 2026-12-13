@@ -21,8 +21,8 @@
 
 import { isHoldActive, holdScope, holdWaitText } from './release-watch-state.mjs';
 import { openSync, fstatSync, readSync, closeSync, existsSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
-import { opt } from './context.mjs';
+import { isAbsolute, resolve, join } from 'node:path';
+import { opt, telemetryDir } from './context.mjs';
 import { isHandoffPath as isHandoffPathShared, bashHandoffNames, createEvidence, plannedHandoff, HANDOFF_PATH_MAX as HANDOFF_PATH_MAX_SHARED } from './handoff-final.mjs';
 import { readStamp, writeStamp, HANDOFF_RETURN, HANDOFF_FIELDS, kTokens } from './subagent-context.mjs';
 
@@ -340,10 +340,42 @@ export const allowedAtHard = (p) => refusal(p) === null;
 // a handoff file the worker wrote itself (`evidence`, from readHandoffEvidence) counts. The path is a real one (no <>"'|*?), a handoff file (isHandoffPath),
 // not the handoff the worker was started from, and exists on disk (a relative path resolves against cwd). Without `evidence` only the exact words count.
 export const HANDOFF_PATH_MAX = HANDOFF_PATH_MAX_SHARED;
-export function handoffReturnPath(msg, cwd, evidence) {
+export function handoffReturn(msg, cwd, evidence) {
   const exists = (path) => { try { return existsSync(isAbsolute(path) ? path : resolve(cwd || process.cwd(), path)); } catch { return false; } };
-  const r = plannedHandoff(msg, { own: evidence ? evidence.own : undefined, brief: evidence ? evidence.briefNames : undefined, exists });
+  return plannedHandoff(msg, { own: evidence ? evidence.own : undefined, brief: evidence ? evidence.briefNames : undefined, exists });
+}
+export function handoffReturnPath(msg, cwd, evidence) {
+  const r = handoffReturn(msg, cwd, evidence);
   return r ? r.path : null;
+}
+
+// 0.36.20: was this worker near a limit? Any form other than the exact DONE words reaches the lead only for a worker that was: a warn, soft, hard or end-block row of
+// its own in handoff-limit.jsonl (the plugin's own "return" row does not count), or its context (`ctx`, from the transcript) at or above the warn line (the soft
+// line where there is no separate warn line). A small-context worker blocked by something else that wrote a routine handoff, or a finished worker that labels its
+// deliverable "Handoff:", is not told about. Reads the last 2 MB of the log; never throws.
+export const LIMIT_ROW_TAIL_BYTES = 2 * 1024 * 1024;
+export function limitRowFor(agentId, dir) {
+  if (!agentId) return false;
+  let fd;
+  try {
+    fd = openSync(join(dir || telemetryDir(), HANDOFF_LOG), 'r');
+    const { size } = fstatSync(fd);
+    const start = Math.max(0, size - LIMIT_ROW_TAIL_BYTES);
+    const buf = Buffer.alloc(size - start);
+    readSync(fd, buf, 0, buf.length, start);
+    const id = String(agentId);
+    for (const l of buf.toString('utf8').split('\n')) {
+      if (!l.includes(id)) continue;
+      let r; try { r = JSON.parse(l); } catch { continue; }
+      if (r && String(r.agent_id) === id && (r.limit === 'warn' || r.limit === 'soft' || r.limit === 'hard') && r.action !== 'return') return true;
+    }
+  } catch { /* no log, no row */ } finally { if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } } }
+  return false;
+}
+export function nearLimit(p, ctx) {
+  if (limitRowFor(p && p.agent_id)) return true;
+  const line = warnThreshold(p && p.agent_type) || handoffThreshold(p && p.agent_type);
+  return typeof ctx === 'number' && line > 0 && ctx >= line;
 }
 
 // What the lead is told, once, when that worker ends: continue at once, with a fresh worker, no resume.

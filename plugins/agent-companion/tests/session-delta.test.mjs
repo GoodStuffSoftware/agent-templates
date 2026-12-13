@@ -448,7 +448,7 @@ test('subagent transcripts under <session>/subagents/ are never scanned for dire
 });
 
 test('active knowledge mode: replaced legacy rules are not tracked, changed records are listed by id only; shadow lists none', () => {
-  const rec = (text) => ({ version: 1, records: [{ id: 'my-note', kind: 'rule', text, scope: { level: 'global' }, status: 'active', enforce: 'remind', triggers: [{ on: 'prompt', match: 'zzz' }] }] });
+  const rec = (text) => ({ version: 1, records: [{ id: 'my-note', kind: 'rule', source: { by: 'operator' }, text, scope: { level: 'global' }, status: 'active', enforce: 'remind', triggers: [{ on: 'prompt', match: 'zzz' }] }] });
   for (const mode of ['active', 'shadow']) {
     const fx = makeFixture();
     try {

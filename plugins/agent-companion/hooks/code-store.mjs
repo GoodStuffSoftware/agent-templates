@@ -5,7 +5,8 @@
 //                 per 6 h (10 min while a store upgrade has left the token rows stale); a gc kick when gc.json is over 7 days old;
 //                 an ingest kick for sessions that ended without a SessionEnd (transcript_store); and the one session-start line
 //                 (code_index on and the repo listed in code_index_projects).
-//   PostToolUse   Edit, Write, MultiEdit, NotebookEdit: append the path to dirty/<view>.jsonl and kick `catchup` (once per 30 s per view).
+//   PostToolUse   Edit, Write, MultiEdit, NotebookEdit: append the path to dirty/<view>.jsonl and kick `catchup` (once per 30 s per view);
+//                 in a worktree with no view of its own yet, kick `view` (the single-folder job; once per 3 min per folder).
 //   SessionEnd    kick `ingest --session <id>` (transcript_store).
 //
 // Everything is off unless code_store is on. The line also needs code_index (so the holdout removes it) and transcript work needs
@@ -16,13 +17,14 @@ import { dirname, join, relative, resolve, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readStdin, opt, passthrough, writeAndExit } from './lib/context.mjs';
 import {
-  gateOn, findRoot, viewKey, loadRepos, loadDb, openIndexRo, closeQuiet, kickCli, debounce, ageMs, appendDirty, logRow, editedPath, isMain, projectListed, isThrowawayCopy, fillUnfinished,
+  gateOn, findRoot, viewKey, loadRepos, loadDb, openIndexRo, closeQuiet, kickCli, debounce, ageMs, appendDirty, logRow, editedPath, isMain, projectListed, isThrowawayCopy, fillUnfinished, needsOwnView, needsOwnViewIn,
 } from './lib/code-index-hook.mjs';
 
 const SWEEP_EVERY_MS = 6 * 3600 * 1000;
 const UPGRADE_SWEEP_EVERY_MS = 10 * 60 * 1000;
 const GC_EVERY_MS = 7 * 86400 * 1000;
 const CATCHUP_EVERY_MS = 30 * 1000;
+const NEWVIEW_EVERY_MS = 3 * 60 * 1000; // same pause as code-index.mjs NEWVIEW_PAUSE_MS (the two share one stamp)
 const FIRST_BUILD_EVERY_MS = 3600 * 1000;
 const FILL_RESTART_EVERY_MS = 5 * 60 * 1000; // a driver that keeps dying is not restarted more often than this
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
@@ -63,9 +65,16 @@ export async function onSessionStart(p, { now = Date.now() } = {}) {
       const r = await loadRepos();
       const head = r.readHead(root);
       let row = null;
-      if (db) { try { row = db.prepare('SELECT head FROM view WHERE path = ?').get(r.normPath(root)); } catch { /* old schema */ } }
-      // No code.db, or no view for this repo: the first build (catch-up cannot create a view). Else catch up when HEAD moved.
-      if (!row) { if (debounce('build', await viewKey(root), FIRST_BUILD_EVERY_MS, now)) kickCli(['build', '--background', '--root', root], { cwd: root }); }
+      if (db) { try { row = db.prepare("SELECT head FROM view WHERE path = ? AND state = 'live'").get(r.normPath(root)); } catch { /* old schema */ } }
+      // No code.db, or no view for this folder. A checkout of a repository that is already indexed (a new worktree) gets the ONE single-folder
+      // `view` job, at the pause the edit and search paths share; the whole-repository `build` is for a repository that is not indexed yet.
+      // Else catch up when HEAD moved.
+      if (!row) {
+        const key = await viewKey(root);
+        const state = db ? await needsOwnViewIn(db, root) : 'not-indexed';
+        if (state === 'needs-view') { if (debounce('newview', key, NEWVIEW_EVERY_MS, now)) kickCli(['view', '--root', root], { cwd: root }); }
+        else if (state !== 'excluded' && debounce('build', key, FIRST_BUILD_EVERY_MS, now)) kickCli(['build', '--background', '--root', root], { cwd: root });
+      }
       else if (head && row.head !== head && debounce('catchup', await viewKey(root), CATCHUP_EVERY_MS, now)) kickCli(['catchup', '--cwd', root], { cwd: root });
     }
     if (!db) return '';
@@ -101,7 +110,12 @@ export async function onPostEdit(p, { now = Date.now() } = {}) {
   if (!rel || rel.startsWith('..')) return false;
   const key = await viewKey(root);
   appendDirty(key, rel, now);
-  if (!isThrowawayCopy(root) && debounce('catchup', key, CATCHUP_EVERY_MS, now)) kickCli(['catchup', '--cwd', root], { cwd: root });
+  if (!isThrowawayCopy(root)) {
+    if (debounce('catchup', key, CATCHUP_EVERY_MS, now)) kickCli(['catchup', '--cwd', root], { cwd: root });
+    // A worktree with no view of its own yet (a new worker's): its first edit starts the ONE single-folder job (`view`). The stamp is shared with
+    // the search path (code-index.mjs kickNewView), so an edit and a search together start one job per pause; the store is read only once per pause.
+    if (debounce('newview', key, NEWVIEW_EVERY_MS, now) && await needsOwnView(root)) kickCli(['view', '--root', root], { cwd: root });
+  }
   return true;
 }
 

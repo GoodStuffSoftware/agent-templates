@@ -5,7 +5,7 @@
 //   search "<q>" --kind transcript [--session ID|PREFIX] [--since 36h|ISO] [--cwd PATH]     stats --json (transcript store probe)
 //   outline <file> [--symbol NAME] [--json]
 //   grep <grep args> --orig <base64 of the original command>   (rewrite target; any doubt execs the original)
-//   status | plan [--json] | build [--background] [--root P]... | catchup [--cwd P] | sweep [--landed BRANCH] | gc
+//   status | plan [--json] | build [--background] [--root P]... | catchup [--cwd P] | view [--root P] | sweep [--landed BRANCH] | gc
 //   grammars [--fetch] [--json]      refill [--direct] [--minutes N]      (the parser and the symbols of files indexed without them)
 //   ingest --session ID | --backfill      purge --transcripts
 //   anchor <memory.md> --repo KEY --path P [--symbol S]      anchors check | anchors suggest <memory.md>...
@@ -26,11 +26,13 @@ import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, transcr
 import { openSearchDb, search, formatSearch, outline, formatOutline } from './lib/code-index/search.mjs';
 import { reindexPaths, checkAnchors, gcOrphanContent } from './lib/code-index/indexer.mjs';
 import { sweepViews, removeLegacyCodeGraph } from './lib/code-index/sweep.mjs';
-import { startWorker, runJob, planWorker, queueScript, loadParser, kickRefill } from './lib/code-index/index-worker.mjs';
+import { startWorker, runJob, planWorker, queueScript, loadParser, kickRefill, pendingHolder, pendingPath, pendingScope, WTVIEW_PENDING_MAX_MS } from './lib/code-index/index-worker.mjs';
 import { ensureGrammarsBackoff } from './lib/code-index/grammars.mjs';
 import { symbolsState } from './lib/code-index/symbols-state.mjs';
 import { runGrepCommand, dbIndex, runOriginal } from './lib/code-index/grep-compat.mjs';
 import { normPath, hashId, readHead, discoverRepos, listViews, git } from './lib/code-index/repos.mjs';
+import { checkoutRootOf, viewNeed } from './lib/code-index/new-views.mjs';
+import { debounce, isThrowawayCopy } from '../hooks/lib/code-index-hook.mjs';
 import { parseAnchors, readMemoryAnchors, suggestDerivedAnchors, storeFrontmatterAnchors, hash8 } from './lib/code-index/anchors.mjs';
 import { ingestMany, linkUnlinkedSessions, purgeTranscripts, pruneOlderThan, transcriptStats } from './lib/code-index/transcripts.mjs';
 
@@ -66,6 +68,35 @@ function row(action, fields) {
     const sid = process.env.CLAUDE_CODE_SESSION_ID || '';
     appendLog('code-index.jsonl', { ts: new Date().toISOString(), session: sid, session_id: sid, feature: 'code_index', action, ...fields });
   } catch { /* fail open */ }
+}
+
+/**
+ * The worker that ran this command, from the `--agent-id` flag the Bash hook put on it (0.36.20), else null. The environment of a command
+ * carries the session id only, so there is nothing to read there; null means the lead, or a call the hook did not tag: never a guess.
+ */
+export function agentOf(value) {
+  const v = String(value ?? '');
+  return /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : null;
+}
+
+/**
+ * What a query row says about where the answer came from (0.36.20), so a later count can tell how often a worker got the main checkout's copy.
+ *   agent    the worker's id, or null (the lead or unknown)
+ *   folder   a short hash of the checkout the command ran in (never the path)
+ *   from     'own' the folder's own view, 'main-copy' the main checkout's copy (the answer said so), 'none' nothing answered
+ *   kick     what asking for the folder's own view came to: 'started', or the reason nothing started ('pending', 'paused', ...); null when not asked
+ *   wait_ms  how long the command waited for the new view (0 when it did not wait: wait off, nothing on the way), wait_why the end of the wait
+ * `answer` is the search or outline result (its fromMainCopy flag decides `from`), `fr` the freshen() result, `kick0` fr.kick from before the wait.
+ */
+export function provenance({ agent, cwd, fr, kick0, answer }) {
+  const root = checkoutRootOf(cwd) || cwd;
+  const kick = kick0 || fr?.kick || null;
+  const from = !answer || answer.ok === false ? 'none' : answer.fromMainCopy ? 'main-copy' : 'own';
+  return {
+    agent: agentOf(agent), folder: hashId(normPath(root)), from,
+    kick: kick ? (kick.started ? 'started' : String(kick.reason || 'none')) : null,
+    wait_ms: fr?.wait ? Math.round(fr.wait.waitedMs) : 0, ...(fr?.wait ? { wait_why: fr.wait.why } : {}),
+  };
 }
 
 // ---------- dirty list ----------
@@ -124,16 +155,107 @@ function viewContaining(views, cwd) {
   return best;
 }
 
+/** How long a folder is left alone after its own-view job was asked for (a failed job is asked for again after this). */
+export const NEWVIEW_PAUSE_MS = 3 * 60 * 1000;
+
+/**
+ * Ask for the own view of a new worktree: ONE single-folder `wtview` job, for a checkout of an indexed repository that has no view yet.
+ * `ro` is a read-only handle. Nothing starts for a throwaway copy, an excluded or not indexed repository, a folder that has its view, or code_store off.
+ * `paused` (default) leaves the folder alone for NEWVIEW_PAUSE_MS after the last ask (a hook that already took the pause passes false).
+ * Returns { started, reason }. Never throws.
+ */
+export function kickNewView(ro, cwd, { paused = true, now = Date.now(), start = startWorker } = {}) {
+  try {
+    if (opt('code_store', false) !== true) return { started: false, reason: 'off' };
+    const root = checkoutRootOf(cwd);
+    if (!root) return { started: false, reason: 'not-a-checkout' };
+    if (isThrowawayCopy(root)) return { started: false, reason: 'throwaway' };
+    const need = viewNeed(ro, root);
+    if (need.state !== 'needs-view') return { started: false, reason: need.state };
+    if (paused && !debounce('newview', hashId(normPath(root)), NEWVIEW_PAUSE_MS, now)) return { started: false, reason: 'paused' };
+    return start({ kind: 'wtview', root, excludes: String(opt('code_store_excludes', '')) });
+  } catch (e) { return { started: false, reason: `failed:${String(e?.message || e).slice(0, 80)}` }; }
+}
+
+/** How long the first query in a new worktree waits for the folder's own view before it answers from the main copy (labelled), milliseconds. */
+export const NEWVIEW_WAIT_MS = 6000;
+const NEWVIEW_POLL_MS = 100;
+/** The wait limit: env CODE_INDEX_NEWVIEW_WAIT_MS (whole milliseconds, 0 = never wait, at most 60000) or the default. */
+export function newViewWaitMs(env = process.env) {
+  const raw = env.CODE_INDEX_NEWVIEW_WAIT_MS;
+  if (raw === undefined || String(raw).trim() === '') return NEWVIEW_WAIT_MS;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.min(Math.floor(n), 60_000) : NEWVIEW_WAIT_MS;
+}
+
+/**
+ * Wait, inside this process, for the own view of the checkout at `root`. Only a query command calls it (search, outline), never the Bash grep
+ * rewrite or a hook. It polls the store read-only every pollMs (one query and one marker read, no process) and ends at the first of:
+ * the view exists (ok); the repository will not get one (excluded, not indexed, not a checkout); the single-folder job is no longer running
+ * (finished without a view, failed, crashed or gave up on the lock); limitMs passed. Returns { ok, why, waitedMs }.
+ */
+export async function waitForOwnView(root, { limitMs = newViewWaitMs(), pollMs = NEWVIEW_POLL_MS, now = Date.now, sleep = (ms) => new Promise((r) => { setTimeout(r, ms); }) } = {}) {
+  const t0 = now();
+  const done = (ok, why) => ({ ok, why, waitedMs: now() - t0 });
+  let ro = null;
+  try {
+    ro = openSearchDb({ transcripts: false });
+    const marker = pendingPath('wtview', pendingScope({ kind: 'wtview', root }));
+    for (;;) {
+      let need = viewNeed(ro, root);
+      if (need.state === 'has-view') return done(true, 'view');
+      if (need.state !== 'needs-view') return done(false, `no-view-expected:${need.state}`);
+      if (!pendingHolder(marker, now(), WTVIEW_PENDING_MAX_MS)) {
+        // the job may have ended between the two reads above: look once more before calling it a failure
+        need = viewNeed(ro, root);
+        return need.state === 'has-view' ? done(true, 'view') : done(false, 'job-ended');
+      }
+      const left = limitMs - (now() - t0);
+      if (left <= 0) return done(false, 'limit');
+      await sleep(Math.min(pollMs, left));
+    }
+  } catch { return done(false, 'error'); } finally { closeDb(ro); }
+}
+
+/**
+ * After freshen() answered `borrowed` (a new worktree with no view of its own): wait for the job that freshen started (or found running), up to the
+ * limit, and freshen again so the answer comes from the folder's own view. Nothing to wait for (no job on the way, wait switched off): fr unchanged.
+ * The result carries `wait` ({ ok, why, waitedMs }) when it waited.
+ */
+export async function awaitOwnView(fr, cwd, { limitMs = newViewWaitMs(), pollMs, freshenFn = freshen } = {}) {
+  const k = fr.kick;
+  const onTheWay = !!k && (k.started === true || k.reason === 'pending' || k.reason === 'paused');
+  if (!onTheWay || !fr.own || !(limitMs > 0)) return fr;
+  const w = await waitForOwnView(fr.own, { limitMs, ...(pollMs ? { pollMs } : {}) });
+  if (!w.ok) { fr.wait = w; return fr; }
+  const again = await freshenFn(cwd);
+  again.wait = w;
+  return again;
+}
+
 /**
  * Bring the view containing cwd up to date: dirty list, HEAD move, quick sweep (at most once per 60 s).
- * Returns { view, partial, changed, why }. Never throws.
+ * Returns { view, partial, changed, why, borrowed, kick?, own? }. Never throws. borrowed: cwd is a checkout (a new worktree) with no view of its own yet;
+ * `view` is then the main checkout's copy, its own view is asked for in the background (kickNewView; `kick` is its answer, `own` the checkout's root),
+ * and nothing is freshened here.
  */
-export async function freshen(cwd, { force = false, cap = INLINE_CAP } = {}) {
-  const res = { view: null, partial: false, changed: 0, why: '' };
+export async function freshen(cwd, { force = false, cap = INLINE_CAP, start } = {}) {
+  const res = { view: null, partial: false, changed: 0, why: '', borrowed: false };
   let ro;
   try {
     ro = openSearchDb({ transcripts: false });
-    const view = viewContaining(viewsOf(ro), cwd);
+    const views = viewsOf(ro);
+    const view = viewContaining(views, cwd);
+    const own = checkoutRootOf(cwd);
+    if (own && !(view && normPath(own) === normPath(view.path))) {
+      const need = viewNeed(ro, own);
+      if (need.state === 'needs-view' || (view && need.state !== 'has-view')) {
+        res.kick = kickNewView(ro, own, start ? { start } : {});
+        res.own = own;
+        res.view = view; res.borrowed = true; res.why = 'no view of its own yet';
+        return res;
+      }
+    }
     if (!view) return res;
     res.view = view;
     const head = readHead(view.path);
@@ -186,11 +308,14 @@ async function cmdSearch({ flags, pos }) {
   if (trKind && opt('transcript_store', false) !== true) {
     const line = 'transcript store is off (setting transcript_store), so --kind transcript is not searched';
     out(flags.json ? JSON.stringify({ ok: true, kind: 'transcript', hits: [], total: 0, has_more: false, empty: true, transcriptStore: 'off', note: line }) : line);
-    row('query', { kind: 'transcript', scope: 'all', hits: 0, ambiguous: false, empty: true, outcome: 'off', has_more: false, out_chars: line.length, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
+    row('query', { agent: agentOf(flags['agent-id']), kind: 'transcript', scope: 'all', hits: 0, ambiguous: false, empty: true, outcome: 'off', has_more: false, out_chars: line.length, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
     return 0;
   }
   if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('index: none\nerror: code index not built (run: code-index.mjs build); use grep instead\nhas_more: no'); return 0; }
-  const fr = await freshen(cwd);
+  let fr = await freshen(cwd);
+  const kick0 = fr.kick;
+  // The first query in a new worktree waits a little for the folder's own view and answers from it (freshen has started the job).
+  if (fr.borrowed && !trKind && (!flags.scope || flags.scope === 'here')) fr = await awaitOwnView(fr, cwd);
   const db = openSearchDb({});
   try {
     const budget = Number(flags.budget) > 0 ? Number(flags.budget) : Number(opt('code_index_budget_tokens', 1500)) || 1500;
@@ -199,7 +324,7 @@ async function cmdSearch({ flags, pos }) {
     if (fr.partial && result.header) result.header = result.header.replace(/ (fresh|stale\(.*\))$/, ' partial');
     const text = flags.json ? JSON.stringify(result) : formatSearch(result, { budgetTokens: budget }).text;
     out(text);
-    row('query', { kind: result.kind, scope: result.scope, hits: result.total ?? result.hits.length, ambiguous: !!result.ambiguous, empty: !!result.empty, outcome: result.ok === false ? 'error' : result.empty ? 'empty' : result.ambiguous ? 'ambiguous' : 'answered', has_more: !!result.has_more, out_chars: text.length, budget, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
+    row('query', { ...provenance({ agent: flags['agent-id'], cwd, fr, kick0, answer: result }), kind: result.kind, scope: result.scope, hits: result.total ?? result.hits.length, ambiguous: !!result.ambiguous, empty: !!result.empty, outcome: result.ok === false ? 'error' : result.empty ? 'empty' : result.ambiguous ? 'ambiguous' : 'answered', has_more: !!result.has_more, out_chars: text.length, budget, ms: Date.now() - t0, source: process.env.CODE_INDEX_SOURCE || 'cli' });
   } finally { closeDb(db); }
   return 0;
 }
@@ -207,19 +332,25 @@ async function cmdSearch({ flags, pos }) {
 async function cmdOutline({ flags, pos }) {
   const cwd = flags.cwd || process.cwd();
   if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('error: code index not built'); return 0; }
-  const fr = await freshen(cwd);
+  const t0 = Date.now();
+  let fr = await freshen(cwd);
+  const kick0 = fr.kick;
+  if (fr.borrowed) fr = await awaitOwnView(fr, cwd);
   const db = openSearchDb({ transcripts: false });
   try {
     const o = outline(db, pos[0] || '', { cwd, symbol: flags.symbol, currentHead: (v) => readHead(v.path) });
     if (fr.partial && o.header) o.header = o.header.replace(/ (fresh|stale\(.*\))$/, ' partial');
-    out(flags.json ? JSON.stringify(o) : formatOutline(o));
+    const text = flags.json ? JSON.stringify(o) : formatOutline(o);
+    out(text);
+    // its own action, not a 'query' row: the search counts in the ledger and the stats stay what they were
+    row('outline', { ...provenance({ agent: flags['agent-id'], cwd, fr, kick0, answer: o }), outcome: o.ok === false ? 'error' : o.symbols?.length ? 'answered' : 'empty', out_chars: text.length, ms: Date.now() - t0 });
   } finally { closeDb(db); }
   return 0;
 }
 
-function execOriginalAt(orig, cwd, reason, t0 = Date.now()) {
+function execOriginalAt(orig, cwd, reason, t0 = Date.now(), who = {}) {
   // cmd joins this row to the hook's rewrite row of the same command (a short hash, never the command text)
-  row('fallback-exec', { reason, source: 'rewrite', cmd: cmdKey(orig), ms: Date.now() - t0 });
+  row('fallback-exec', { ...who, reason, source: 'rewrite', cmd: cmdKey(orig), ms: Date.now() - t0 });
   // Git Bash (never System32's WSL bash.exe); with none, the command's own words run directly. Never a cmd.exe shell.
   const res = runOriginal(orig, { cwd });
   if (res.error) { writeSync(2, `code-index: cannot run the original command: ${String(res.error.message || res.error).slice(0, 120)}\n`); return 127; }
@@ -234,10 +365,16 @@ async function cmdGrep(argv) {
   const orig = i >= 0 && argv[i + 1] ? Buffer.from(argv[i + 1], 'base64').toString('utf8') : `grep ${args.map((a) => (/^[\w./=:@%+-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`)).join(' ')}`;
   const cwd = process.cwd();
   const t0 = Date.now();
-  const execOriginal = (o, c, reason) => execOriginalAt(o, c, reason, t0);
+  const ai = argv.indexOf('--agent-id');
+  const agent = agentOf(ai >= 0 ? argv[ai + 1] : null);
+  // who asked and where the answer came from; `from` is 'none' for a fallback (the real command answered, not the index)
+  let who = { agent, folder: hashId(normPath(checkoutRootOf(cwd) || cwd)), from: 'none' };
+  const execOriginal = (o, c, reason) => execOriginalAt(o, c, reason, t0, who);
   try {
     if (!sqliteAvailable() || !existsSync(codeDbPath())) return execOriginal(orig, cwd, 'no index');
     const fr = await freshen(cwd);
+    // A folder with no view of its own never answers from another checkout's copy: the real grep runs (the folder's files may differ).
+    if (fr.borrowed) { who = { ...who, kick: fr.kick ? (fr.kick.started ? 'started' : String(fr.kick.reason || 'none')) : null }; return execOriginal(orig, cwd, 'no view of its own yet'); }
     if (!fr.view) return execOriginal(orig, cwd, 'not in an indexed view');
     if (fr.partial) return execOriginal(orig, cwd, 'index partial');
     const db = openSearchDb({ transcripts: false });
@@ -250,7 +387,7 @@ async function cmdGrep(argv) {
     } finally { closeDb(db); }
     if (!r || !r.handled) return execOriginal(orig, cwd, r?.code ? `pass:${r.code}` : `not handled: ${r?.reason || 'unknown'}`.slice(0, 120));
     if (r.output?.length) writeSync(1, r.output);
-    row('query', { kind: 'grep', scope: 'here', hits: r.matches.length, empty: !r.matches.length, outcome: r.matches.length ? 'answered' : 'empty', out_chars: r.output ? r.output.length : 0, ms: Date.now() - t0, source: 'rewrite', cmd: cmdKey(orig) });
+    row('query', { ...who, from: 'own', kind: 'grep', scope: 'here', hits: r.matches.length, empty: !r.matches.length, outcome: r.matches.length ? 'answered' : 'empty', out_chars: r.output ? r.output.length : 0, ms: Date.now() - t0, source: 'rewrite', cmd: cmdKey(orig) });
     return r.exitCode;
   } catch (e) { return execOriginal(orig, cwd, 'error'); }
 }
@@ -282,10 +419,23 @@ async function cmdBuild({ flags }) {
   return 0;
 }
 
+// view [--root P]: ask for the own view of one new worktree (ONE single-folder job). The edit hook calls it, detached; what to do is decided here, from the store.
+async function cmdView({ flags }) {
+  const t0 = Date.now();
+  if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('view: no index'); return 0; }
+  const ro = openSearchDb({ transcripts: false });
+  let k;
+  try { k = kickNewView(ro, flags.root || process.cwd(), { paused: false }); } finally { closeDb(ro); }
+  out(`view: ${k.started ? 'started in the background' : `not started (${k.reason})`}`);
+  row('index', { kind: 'view', ms: Date.now() - t0, outcome: k.started ? 'kicked' : k.reason });
+  return 0;
+}
+
 async function cmdCatchup({ flags }) {
   const t0 = Date.now();
   if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('catchup: no index'); return 0; }
   const fr = await freshen(flags.cwd || process.cwd(), { force: true });
+  if (fr.borrowed) { out('catchup: this folder has no view of its own yet; it is being built in the background'); row('index', { kind: 'catchup', files: 0, ms: Date.now() - t0, outcome: 'own-view-pending' }); return 0; }
   out(fr.view ? `catchup: ${fr.view.repo_key}@${fr.view.branch || 'detached'} ${fr.partial ? `partial (${fr.why}); background pass started` : `${fr.changed} file(s) updated`}` : 'catchup: not inside an indexed view');
   row('index', { kind: 'catchup', files: fr.changed, ms: Date.now() - t0, outcome: fr.partial ? 'partial' : 'ok' });
   return 0;
@@ -504,7 +654,11 @@ function cmdStatus({ flags }) {
       return { repo: v.repo_key, branch: v.branch || 'detached', kind: v.kind, files: Number(v.files), freshness: fresh, synced: ago(v.synced_at), swept: ago(v.swept_at), path: v.path };
     });
     if (flags.json) { out(JSON.stringify(lines)); return 0; }
-    out(`code index: ${lines.length} view(s), last index ${ago(Number(getMeta(db, 'last_index_at')))}`);
+    // "Brought up to date" is the newest of: a full pass (meta last_index_at), a smaller update or catch-up (view.synced_at) and a sweep that
+    // compared the disk with the index (view.swept_at). The full pass alone looks stale while smaller updates keep the index current.
+    const fullPass = Number(getMeta(db, 'last_index_at')) || 0;
+    const upToDate = Math.max(fullPass, ...rows.map((v) => Number(v.synced_at) || 0), ...rows.map((v) => Number(v.swept_at) || 0));
+    out(`code index: ${lines.length} view(s), ${upToDate ? `brought up to date ${ago(upToDate)}` : 'not brought up to date yet'}, last full pass ${ago(fullPass)}`);
     try { out(symbolsState(db).text); } catch { /* a status line must not fail the command */ }
     for (const l of lines) out(`${l.repo}@${l.branch} ${l.kind} ${l.files} files ${l.freshness} synced ${l.synced} swept ${l.swept}`);
   } finally { closeDb(db); }
@@ -672,6 +826,7 @@ export async function main(argv) {
       case 'plan': return cmdPlan(a);
       case 'build': return await cmdBuild(a);
       case 'catchup': return await cmdCatchup(a);
+      case 'view': return await cmdView(a);
       case 'sweep': return await cmdSweep(a);
       case 'gc': return await cmdGc();
       case 'grammars': return await cmdGrammars(a);
@@ -683,7 +838,7 @@ export async function main(argv) {
       case 'stats': return cmdStats(a);
       case 'migrate': return cmdMigrate();
       default:
-        out('usage: code-index.mjs search|outline|grep|status|plan|build|catchup|sweep|gc|grammars|refill|ingest|purge|anchor|anchors|stats|migrate');
+        out('usage: code-index.mjs search|outline|grep|status|plan|build|catchup|view|sweep|gc|grammars|refill|ingest|purge|anchor|anchors|stats|migrate');
         return cmd ? 1 : 0;
     }
   } catch (e) {

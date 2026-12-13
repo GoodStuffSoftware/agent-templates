@@ -6,6 +6,7 @@
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadKnowledge } from '../../../hooks/lib/knowledge-store.mjs';
+import { originAllowed } from '../../../hooks/lib/knowledge-hook-mode.mjs';
 import { stateDir, telemetryDir, readJson, pluginVersion, versionBelow } from '../../../hooks/lib/context.mjs';
 import { readLatest } from '../knowledge-cost.mjs';
 import { readRows, PROMOTIONS_FILE, IGNORED_FILE } from '../knowledge-lifecycle.mjs';
@@ -30,10 +31,12 @@ const NEXT = { inform: 'remind', remind: 'guard' };
 
 export function buildDigest({ sinceMs = 7 * DAY, now = Date.now(), deadline } = {}) {
   const since = now - sinceMs;
-  const records = loadKnowledge().records;
+  // Only the operator's and the built-in records: an agent's record is never a rule, so nothing is proposed or flagged for one.
+  const records = loadKnowledge().records.filter(originAllowed);
+  const known = new Map(records.map((r) => [r.id, r]));
   const rows = readRows(PROMOTIONS_FILE, since);
   const count = (a) => rows.filter((r) => a.includes(r.action)).length;
-  const promotions = { promoted: count(['promote', 'auto-promote']), demoted: count(['demote']), activated: count(['activate', 'pending-activate']), retired: count(['pending-retire']) };
+  const promotions = { promoted: count(['promote']), demoted: count(['demote']) };
   const supersedes = records.filter((r) => r.status === 'superseded').length;
   const ignoredAll = readRows(IGNORED_FILE, now - Math.max(sinceMs, UPGRADE_WINDOW_DAYS * DAY));
   const ignored = {};
@@ -43,15 +46,17 @@ export function buildDigest({ sinceMs = 7 * DAY, now = Date.now(), deadline } = 
   const upgrades = [];
   for (const [id, n] of Object.entries(recent)) {
     if (n < UPGRADE_MIN_IGNORED) continue;
-    const rec = records.find((r) => r.id === id);
+    const rec = known.get(id);
     if (!rec || rec.status !== 'active' || rec.builtin) continue;
     const from = rec.enforce || 'inform';
     const to = NEXT[from];
     if (!to || (to === 'guard' && !guardable(rec))) continue;
     upgrades.push({ id, from, to, ignored: n });
   }
-  const overlaps = lintRecords({ now, deadline }).filter((f) => f.kind === 'overlap' || f.kind === 'stale-project-copy').map((f) => ({ kind: f.kind, ids: f.ids }));
-  return { sinceDays: Math.round(sinceMs / DAY), promotions, supersedes, ignored, upgrades, overlaps, heartbeat: heartbeatReport({ sinceMs, now }), cost: costReport() };
+  const overlaps = lintRecords({ now, deadline }).filter((f) => (f.kind === 'overlap' || f.kind === 'stale-project-copy') && f.ids.every((id) => known.has(id))).map((f) => ({ kind: f.kind, ids: f.ids }));
+  const cost = costReport();
+  if (cost) cost.proposals = cost.proposals.filter((p) => known.has(p.id));
+  return { sinceDays: Math.round(sinceMs / DAY), promotions, supersedes, ignored, upgrades, overlaps, heartbeat: heartbeatReport({ sinceMs, now }), cost };
 }
 
 // Spec G.3: event types with zero invocations in a window where sessions ran, and hook copies older than this plugin.
@@ -102,7 +107,7 @@ export function digestLine(d) {
   if (!total(d)) return '';
   const bits = [];
   const p = d.promotions;
-  if (p.promoted || p.demoted || p.activated || p.retired) bits.push(`${p.promoted} promoted, ${p.demoted} demoted, ${p.activated} activated, ${p.retired} retired`);
+  if (p.promoted || p.demoted) bits.push(`${p.promoted} promoted, ${p.demoted} demoted`);
   if (d.overlaps.length) bits.push(`${d.overlaps.length} overlap flag${d.overlaps.length === 1 ? '' : 's'}`);
   const ig = Object.values(d.ignored).reduce((a, b) => a + b, 0);
   if (ig) bits.push(`${ig} ignored`);
@@ -172,7 +177,7 @@ export const command = {
     if (json) { out(JSON.stringify(d, null, 2)); return 0; }
     const p = d.promotions;
     out(`Knowledge digest, last ${d.sinceDays} days`);
-    out(`promotions: ${p.promoted} promoted, ${p.demoted} demoted, ${p.activated} activated, ${p.retired} retired; ${d.supersedes} superseded record${d.supersedes === 1 ? '' : 's'} in the file`);
+    out(`promotions: ${p.promoted} promoted, ${p.demoted} demoted; ${d.supersedes} superseded record${d.supersedes === 1 ? '' : 's'} in the file`);
     out(`ignored: ${Object.keys(d.ignored).length ? Object.entries(d.ignored).map(([k, n]) => `${k} x${n}`).join(', ') : 'none'}`);
     out(`overlap flags: ${d.overlaps.length ? d.overlaps.map((o) => `${o.kind} ${o.ids.join(' / ')}`).join('; ') : 'none'}`);
     out(`proposed upgrades: ${d.upgrades.length ? d.upgrades.map((u) => `${u.id} ${u.from} -> ${u.to} (ignored ${u.ignored}x in ${UPGRADE_WINDOW_DAYS} days)`).join('; ') : 'none'}`);

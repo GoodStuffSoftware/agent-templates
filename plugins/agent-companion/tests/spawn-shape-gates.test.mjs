@@ -420,10 +420,10 @@ test('worktree clause: isolation worktree gets one short command clause; no isol
     const wt = run('sess-wt-1', { isolation: 'worktree' });
     const m = wt.match(/\[agent-companion: worktree\] ([^\n]*)/);
     assert.ok(m, 'the clause is appended');
-    assert.ok(m[0].length <= 330, `short: ${m[0].length}`);
-    assert.match(m[1], /do not cd into it/);
-    assert.match(m[1], /git -C only on your own tree/);
-    assert.match(m[1], /Write, never with heredocs/);
+    assert.ok(m[0].length <= 400, `short: ${m[0].length}`);
+    assert.match(m[1], /never cd into it/);
+    assert.match(m[1], /Give git its own call: no cd, ;, variables or \$\( \) beside it, and git -C only on your own tree/);
+    assert.match(m[1], /No heredocs \(<<\).*Save the script with Write, then run it/);
     assert.match(m[1], /one plain command so the queue can wrap it/);
     assert.equal(wt.split('[agent-companion: worktree]').length, 2, 'once');
     assert.doesNotMatch(run('sess-wt-2', {}), /agent-companion: worktree/, 'no isolation, no clause');

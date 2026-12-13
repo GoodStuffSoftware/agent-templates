@@ -27,7 +27,7 @@
 
 import { readStdin, opt, passthrough, appendLog } from './lib/context.mjs';
 import {
-  HANDOFF_LOG, handoffThreshold, handoffConfig, handoffActive, handoffReturnPath, handoffContinueText, finalIsComplete, readHandoffEvidence, endGuardText, handoffRow,
+  HANDOFF_LOG, handoffThreshold, handoffConfig, handoffActive, handoffReturnPath, handoffReturn, nearLimit, handoffContinueText, finalIsComplete, readHandoffEvidence, endGuardText, handoffRow,
 } from './lib/handoff-limit.mjs';
 import { noticeVariant } from './lib/subagent-context.mjs';
 import { readBrief } from './lib/step-budget.mjs';
@@ -135,10 +135,14 @@ function evidenceFor(p, path) {
 function handoffReturnCheck(p, path) {
   if (!p.agent_id || !p.session_id) return;
   if (!namesHandoff(p.last_assistant_message)) return;
-  const file = handoffReturnPath(p.last_assistant_message, p.cwd, evidenceFor(p, path));
-  if (!file || !claimOnce(`handoff-return-${p.agent_id}`)) return;
+  const r = handoffReturn(p.last_assistant_message, p.cwd, evidenceFor(p, path));
+  if (!r) return;
   let model = null; let sig = null;
   try { sig = readContextSignal(path); model = (sig || {}).model || null; } catch { /* the type alone is enough */ }
+  // 0.36.20: only the exact DONE words stand alone; any other form must come from a worker that was near a limit.
+  if (r.form !== 'exact' && !nearLimit(p, sig && sig.ctx)) return;
+  const file = r.path;
+  if (!claimOnce(`handoff-return-${p.agent_id}`)) return;
   try { // one row per continuation the lead is told to spawn (action `return`; tokens null when the transcript has no reading)
     appendLog(HANDOFF_LOG, handoffRow(p, sig || {}, 'soft', 'return', handoffThreshold(p.agent_type)));
   } catch { /* logging never blocks the notice */ }

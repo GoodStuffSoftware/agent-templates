@@ -90,7 +90,7 @@ export async function recallFor(p) {
   if (!db) return '';
   try {
     const r = await loadRepos();
-    const view = db.prepare('SELECT v.view_id, r.key FROM view v JOIN repo r ON r.repo_id = v.repo_id WHERE v.path = ?').get(r.normPath(root));
+    const view = db.prepare('SELECT v.view_id, r.key FROM view v JOIN repo r ON r.repo_id = v.repo_id WHERE v.path = ? AND v.state = \'live\'').get(r.normPath(root));
     if (!view) return '';
     const { anchorsForPath } = await import('../scripts/lib/code-index/anchors.mjs');
     const anchors = anchorsForPath(db, view.key, rel);
