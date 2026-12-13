@@ -98,10 +98,6 @@ export const ALLOWED = {
   "hooks/lib/dispatch-run.mjs": [
     "return env.AGENT_COMPANION_STATE_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion');",
   ],
-  // 0.36.20: the deny-list overrides the knowledge hook merges for deny-first records; no task type's trial.
-  "hooks/lib/knowledge-hook.mjs": [
-    "const ovr = !textOnly && group.some((f) => f.denyFirst) ? S.denyOverrides() : null;",
-  ],
   "hooks/lib/memory-index.mjs": [
     "// itself honours AGENT_COMPANION_HOME_OVERRIDE/CLAUDE_CONFIG_DIR — this used",
     "// memory files even with the override set.",
@@ -329,7 +325,7 @@ export const ALLOWED = {
   ],
   "hooks/lib/knowledge-hook.mjs": [
     "// that `knowledge.mjs cost` switched to injection (spec H.3, the deny-overrides file) no longer asks for a deny.",
-    "const ovr = group.some((f) => f.denyFirst) ? S.denyOverrides() : null;",
+    "const ovr = !textOnly && group.some((f) => f.denyFirst) ? S.denyOverrides() : null;",
   ],
   "hooks/lib/knowledge-store.mjs": [
     "export const DENY_OVERRIDES_FILE = 'knowledge-deny-overrides.json';",
