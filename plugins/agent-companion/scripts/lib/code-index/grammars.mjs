@@ -78,6 +78,26 @@ export function languageForExtension(ext, cfg = loadPins()) {
   return null;
 }
 
+/** Bump when a query file or the extraction rules change: it is part of content.parser (the `+qN` at its end). */
+export const QUERY_REV = 2;
+/**
+ * A language whose queries changed later has its own revision here; every other language stays on QUERY_REV, so a change to one language
+ * never makes another language's stored rows old. A stored row of such a language with a lower revision is read again by the refill (indexer.mjs).
+ * cpp 3: calls written `Ns::fn()` and template calls (`make<T>()`, `obj.tmpl<T>()`) are stored.
+ */
+export const LANGUAGE_QUERY_REV = { cpp: 3 };
+export const queryRevOf = (language) => LANGUAGE_QUERY_REV[language] ?? QUERY_REV;
+
+let pluginVersionCache;
+/** This copy's plugin version, reduced to characters that are safe in a stored name and a LIKE pattern ('unknown' when unreadable). */
+export function pluginVersion() {
+  if (pluginVersionCache === undefined) {
+    try { pluginVersionCache = String(JSON.parse(readFileSync(join(HERE, '..', '..', '..', '.claude-plugin', 'plugin.json'), 'utf8')).version || '').replace(/[^0-9A-Za-z.-]/g, '') || 'unknown'; }
+    catch { pluginVersionCache = 'unknown'; }
+  }
+  return pluginVersionCache;
+}
+
 export function languages(cfg = loadPins()) {
   const out = [];
   for (const [id, g] of Object.entries(cfg.grammars)) for (const language of Object.keys(g.languages)) out.push({ language, grammar: id });
