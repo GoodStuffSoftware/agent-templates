@@ -1299,7 +1299,7 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
     const a = flag.ack;
     const who = flag.ackedAt ? `answered ${flag.ackedAt}${a ? ` in session ${String(a.session || '').slice(0, 8)} (signal ${a.signal}, shown ${a.shownAt || '?'})` : ''}`
       : `unanswered${(() => { const d = Number(opt('release_watch_hold_minutes', 30)); const n = Date.parse(flag.notifiedAt); return d > 0 && n > 0 && S.holdableFlags(flag.flags).length ? `, hold at ${iso(n + d * 60e3)}` : ''; })()}`;
-    lines.push(`flag open since ${flag.openedAt}, ${flag.notifiedAt ? `notified ${flag.notifiedAt}` : 'not yet shown'}, ${who}: ${flag.flags.map((x) => `${x.name}=${x.value}${x.detail ? ' (' + x.detail + ')' : ''}${x.window ? ` [${x.version ?? flag.version ?? '?'} ${x.check || 'check'}, window ${x.window.from.slice(0, 16)}Z to ${x.window.to.slice(0, 16)}Z]` : ''}${x.confirmed === false ? ' [unconfirmed: will not hold]' : ''}`).join('; ')}`);
+    lines.push(`flag open since ${flag.openedAt}, ${flag.notifiedAt ? `notified ${flag.notifiedAt}` : 'not yet shown'}, ${who}: ${S.resolveFlags(flag, S.readRows()).map((x) => `${x.name}=${x.value}${x.detail ? ' (' + x.detail + ')' : ''} [${flagPlace(x)}]${x.confirmed === false ? ' [unconfirmed: will not hold]' : ''}`).join('; ')}`);
   } else lines.push('no open flag');
   if (flag && flag.dismissal) {
     const d = flag.dismissal;
@@ -1321,17 +1321,21 @@ export function status(at = S.now(), { all = false, json = false, installed = nu
 
 // ---------- status: per-version data, short text, detail file (0.36.1) ----------
 const stateWord = (r) => (r.status === 'finished' ? 'closed' : r.status === 'insufficient-data' ? 'insufficient-data' : r.status === 'waiting-chain' ? 'waiting-chain' : 'watching');
-const flagDetail = (x) => `${x.name}=${x.value}${x.detail ? ' (' + x.detail + ')' : ''}${x.window ? ` [${x.check || 'check'}, window ${x.window.from.slice(0, 16)}Z to ${x.window.to.slice(0, 16)}Z]` : ''}${x.confirmed === false ? ' [unconfirmed]' : ''}`;
+// 0.36.20: where a flag was found, from its resolved reading (S.resolveFlags): the release whose window it was found in (or that it cannot be placed), the check and window, and its own start.
+const flagPlace = (x) => [x.release ? `${x.release}${x.releaseBasis === 'stored' ? ' (stored release, not checked against the chain)' : ''}` : 'release not known: the check covered several releases and stored no value per release', x.check || null, x.window ? `window ${x.window.from.slice(0, 16)}Z to ${x.window.to.slice(0, 16)}Z` : null, x.raisedAt ? `raised ${String(x.raisedAt).slice(0, 16)}Z` : null].filter(Boolean).join(', ');
+const flagDetail = (x) => `${x.name}=${x.value}${x.detail ? ' (' + x.detail + ')' : ''} [${flagPlace(x)}]${x.confirmed === false ? ' [unconfirmed]' : ''}`;
 
 // The contract a local service reads: { generatedAt, detailPath, versions: [{ version, installedAt, state, check: { n, of, nextAt }, hold, flags: [{ id, kind, detail, since, acknowledged }] }] }.
 export function statusData(at = S.now(), { version = null, detailPath = null } = {}) {
   const rs = migrateRun(S.readJson(S.paths().run));
   const flag = S.readFlag(); const open = S.flagIsOpen(flag);
+  // 0.36.20: each flag under the release whose window it was found in, with its own start (S.resolveFlags reads stored flags too, without rewriting the file); a flag that cannot be placed is listed apart.
+  const resolved = open ? S.resolveFlags(flag, S.readRows()) : [];
   const hold = S.readHold(); const holding = !!(hold && !hold.clearedAt && S.isOwnHold(hold));
   const rels = rs ? rs.releases : [];
   let versions = rels.map((r, i) => {
     const nextI = r.due.findIndex((d, k) => !r.done.includes(k));
-    const own = open ? flag.flags.filter((x) => ((x.version ?? flag.version) ? (x.version ?? flag.version) === r.version : i === rels.length - 1)) : [];
+    const own = resolved.filter((x) => x.release === r.version);
     const mine = own.length > 0;
     return {
       version: r.version ?? null,
@@ -1339,16 +1343,18 @@ export function statusData(at = S.now(), { version = null, detailPath = null } =
       state: stateWord(r),
       check: { n: nextI < 0 ? null : nextI + 1, of: r.due.length, nextAt: nextI < 0 ? null : iso(r.due[nextI]) },
       hold: mine && holding,
-      flags: mine ? own.map((x) => ({ id: `${r.version ?? '?'}:${x.name}`, kind: x.name, detail: flagDetail(x), since: flag.openedAt, acknowledged: !!flag.ackedAt })) : [],
+      flags: mine ? own.map((x) => ({ id: `${r.version ?? '?'}:${x.name}`, kind: x.name, detail: flagDetail(x), since: x.raisedAt ?? flag.openedAt, acknowledged: !!flag.ackedAt })) : [],
     };
   });
   if (version) versions = versions.filter((v) => v.version === version);
-  return { generatedAt: iso(at), detailPath, versions };
+  // A flag whose release cannot be read from what was stored (a check that covered several releases and kept no value per release) is not put under one by guess.
+  const unplaced = version ? [] : resolved.filter((x) => x.releaseBasis === 'unplaced').map((x) => ({ id: `?:${x.name}`, kind: x.name, detail: flagDetail(x), since: x.raisedAt ?? flag.openedAt, acknowledged: !!flag.ackedAt }));
+  return { generatedAt: iso(at), detailPath, versions, ...(unplaced.length ? { unplaced } : {}) };
 }
 
 // One line per open flag, "<version>: <kind> <detail>", or "no open flags".
 export function flagsOnlyText(data) {
-  const l = data.versions.flatMap((v) => v.flags.map((f) => `${v.version ?? '?'}: ${f.kind} ${f.detail}`));
+  const l = [...data.versions.flatMap((v) => v.flags.map((f) => `${v.version ?? '?'}: ${f.kind} ${f.detail}`)), ...(data.unplaced || []).map((f) => `?: ${f.kind} ${f.detail}`)];
   return l.length ? l.join('\n') : 'no open flags';
 }
 
@@ -1361,6 +1367,7 @@ export function summaryText(data) {
   });
   if (!lines.length) lines.push('no watch armed for this selection');
   for (const v of data.versions) for (const f of v.flags) lines.push(`  ${v.version ?? '?'}: ${f.kind} ${f.detail}${f.acknowledged ? ' [answered]' : ''}`);
+  for (const f of data.unplaced || []) lines.push(`  ?: ${f.kind} ${f.detail}${f.acknowledged ? ' [answered]' : ''}`);
   return lines.join('\n');
 }
 
