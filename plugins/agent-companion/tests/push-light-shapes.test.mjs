@@ -149,7 +149,7 @@ test('shape 3: a heredoc feeding git commit, then the push on the next line', as
     const line = `cd ${W(s)} && git add a && git commit -F - <<'EOF'${NL}message with $(not run) and \`ticks\`${NL}EOF${NL}git push`;
     const d = await gate(s, line);
     light(d);
-    assert.ok(d.command.includes("<<'EOF'${NL}message with $(not run) and `ticks`${NL}EOF${NL}node "), d.command);
+    assert.ok(d.command.includes(["<<'EOF'", 'message with $(not run) and `ticks`', 'EOF', 'node '].join(NL)), d.command);
     // unquoted delimiter, plain body
     light(await gate(s, `cd ${W(s)} && git commit -F - <<EOF${NL}plain message $HOME${NL}EOF${NL}git push`));
     // real run

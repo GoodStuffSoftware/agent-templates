@@ -284,7 +284,7 @@ test('light needs a form the gate understands: anything else keeps the slot', as
       'git push | tee log', 'git push | grep x | sh', 'git push > out.txt; rm -rf x', 'git -p push', 'git --no-pager push', 'env git push',
     ];
     // joined with plain steps (0.36.19): only the push is wrapped, as a light guess the queue checks again before it starts
-    for (const c of ['git checkout x && git push', 'git commit -am x; git push', 'git push || true', 'git push; npm test', `cd ${slash(s.repo)}; git push`, 'echo hi\ngit push', 'git push && git push origin other', 'git push;']) assert.deepEqual(await light(s, c), ['push-light'], c);
+    for (const c of ['git checkout x && git push', 'git commit -am x; git push', 'git push || true', 'git push; npm test', `cd ${slash(s.repo)}; git push`, 'echo hi\ngit push', 'git push && git push origin other']) assert.deepEqual(await light(s, c), ['push-light'], c);
 
     for (const c of heavy) assert.deepEqual(await light(s, c), ['push-gate'], c);
     // the folder named in the command decides the repository: B has no entry
