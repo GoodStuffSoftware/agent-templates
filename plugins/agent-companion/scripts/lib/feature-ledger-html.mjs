@@ -6,7 +6,7 @@ const p2 = (n) => (n == null || !Number.isFinite(n) ? '-' : `${n.toFixed(2)}%`);
 const range = (lo, hi) => (lo == null || hi == null ? '' : ` <span class="dim">(${p2(lo)} to ${p2(hi)})</span>`);
 
 export const STATUS_WORDS = {
-  proven: 'Proven', unproven: 'Not proven yet', negative: 'Costs more than it saves', 'no-metric': 'No measure yet',
+  proven: 'Proven', unproven: 'Not proven yet', negative: 'Costs more than it saves', 'no-metric': 'No measure yet', 'cant-tell': "Can't tell yet",
 };
 const METHOD_WORDS = { estimator: 'priced estimate', holdout: 'held-out comparison', none: 'none yet', observed: 'counted outcomes' };
 
@@ -18,7 +18,7 @@ h1{font-size:1.35rem;margin:.2em 0}h2{font-size:1.1rem;margin:1.6em 0 .4em}.dim{
 .card b{display:block;font-size:1.3rem}.wrap{overflow-x:auto;border:1px solid var(--line);border-radius:8px}
 table{border-collapse:collapse;width:100%;min-width:640px}th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
 th{background:var(--card);font-size:.8rem;text-transform:uppercase;letter-spacing:.03em}td.n{text-align:right;white-space:nowrap}
-.warn{color:var(--warn);font-weight:600}.proven{color:var(--ok)}.negative{color:var(--bad)}.unproven,.no-metric{color:var(--warn)}.cand{font-weight:600;color:var(--bad)}
+.warn{color:var(--warn);font-weight:600}.proven{color:var(--ok)}.negative{color:var(--bad)}.unproven,.no-metric,.cant-tell{color:var(--warn)}.cand{font-weight:600;color:var(--bad)}
 ul{padding-left:1.2em}dl{margin:0}dt{font-weight:600;margin-top:.5em}dd{margin:0 0 0 1em;color:var(--dim)}`;
 
 function benefitText(f) {
@@ -50,7 +50,7 @@ function outcomeRows(holds) {
 function savingText(f) {
   const s = f.saving;
   if (!s || s.method === 'none') return `<span class="dim">${s ? esc(s.metric) : '-'}</span>`;
-  if (s.method === 'holdout' && !f.holdout?.mature) return `<span class="dim">${esc(s.metric)}: waiting for held-out sessions</span>`;
+  if (s.method === 'holdout' && !f.holdout?.mature) return `<span class="dim">${esc(s.metric)}: ${f.holdout?.status === 'cant-tell' ? 'the held-out sessions so far cannot show it' : 'waiting for held-out sessions'}</span>`;
   if (s.share_pct == null) return `<span class="dim">${esc(s.metric)}</span>`;
   return `${p2(s.share_pct)}${range(s.lo_pct, s.hi_pct)}`;
 }
@@ -74,18 +74,25 @@ export function renderHtml(ledger) {
   out.push('<div class="cards">');
   out.push(`<div class="card"><b>${p2(t.feature_cost_pct)}</b>total feature cost</div>`);
   out.push(`<div class="card"><b>${esc(cands.length)}</b>deprecation candidate(s)</div>`);
-  for (const k of ['proven', 'unproven', 'negative', 'no-metric']) out.push(`<div class="card"><b class="${k}">${esc(counts[k] || 0)}</b>${esc(STATUS_WORDS[k])}</div>`);
+  for (const k of ['proven', 'unproven', 'cant-tell', 'negative', 'no-metric']) out.push(`<div class="card"><b class="${k}">${esc(counts[k] || 0)}</b>${esc(STATUS_WORDS[k])}</div>`);
   out.push('</div>');
   if (cands.length) {
     out.push('<h2>Deprecation candidates</h2><ul>');
     for (const f of cands) out.push(`<li class="cand">${esc(f.id)} <span class="dim" style="font-weight:400">${esc(f.deprecation.reason)}</span></li>`);
     out.push('</ul>');
   } else out.push('<p>No deprecation candidates.</p>');
+  // a trial that can't tell but sees a difference far outside chance: nothing is marked, but someone must look
+  const looks = ledger.features.filter((f) => f.needs_look);
+  if (looks.length) {
+    out.push('<h2>Needs a look</h2><ul>');
+    for (const f of looks) out.push(`<li class="cand">${esc(f.id)} <span class="dim" style="font-weight:400">${esc(f.needs_look)}</span></li>`);
+    out.push('</ul>');
+  }
 
   out.push('<h2>Per feature</h2><div class="wrap"><table><thead><tr><th>Feature</th><th>Cost</th><th>Saving (90% range)</th><th>Benefit</th><th>Net</th><th>Status</th><th>How measured</th></tr></thead><tbody>');
   for (const f of ledger.features) {
     out.push(`<tr><td>${esc(f.id)}${f.deprecation.candidate ? ' <span class="cand">candidate</span>' : ''}${f.proposed ? ` <span class="warn small">${esc(proposedWords(f.proposed))}</span>` : ''}</td><td class="n">${p2(f.cost.share_pct)}</td><td>${savingText(f)}</td><td>${benefitText(f)}</td>`
-      + `<td class="n">${f.net ? `${p2(f.net.share_pct)}${range(f.net.lo_pct, f.net.hi_pct)}` : '-'}</td><td class="${esc(f.status)}">${esc(STATUS_WORDS[f.status] || f.status)}<div class="dim small">${esc(f.status_reason)}</div></td><td>${methodText(f)}</td></tr>`);
+      + `<td class="n">${f.net ? `${p2(f.net.share_pct)}${range(f.net.lo_pct, f.net.hi_pct)}` : '-'}</td><td class="${esc(f.status)}">${esc(STATUS_WORDS[f.status] || f.status)}<div class="dim small">${esc(f.status_reason)}</div>${f.needs_look ? '<div class="cand small">Needs a look</div>' : ''}</td><td>${methodText(f)}</td></tr>`);
   }
   out.push('</tbody></table></div>');
 

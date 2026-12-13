@@ -239,6 +239,9 @@ export function readJournal(file = join(stateRootPath(), 'telemetry', JOURNAL_FI
 // the same session, so it is skipped), one row to telemetry/holdout.jsonl. Nothing is injected into the model's
 // context: telling it would bias the arm. A resume or a compact re-fires SessionStart with the same session id;
 // the file's tail is checked so no row is written twice. Never throws. Returns the rows written.
+// rev: 2 = written by hooks that read the session id before they ask for their option (git_brief and struggle_detector did not in
+// rev 1, so their held-out arm was never held back). The ledger drops those features' rows without it (HOLDOUT_ROW_REV_MIN).
+export const HOLDOUT_ROW_REV = 2;
 export function recordHoldouts(p) {
   try {
     const sid = p?.session_id;
@@ -252,7 +255,7 @@ export function recordHoldouts(p) {
     const rows = [];
     for (const { feature, arm, base, mode } of held) {
       if (done.has(feature)) continue;
-      const row = { v: 2, at, session_id: sid, project, feature, arm, base, mode };
+      const row = { v: 2, rev: HOLDOUT_ROW_REV, at, session_id: sid, project, feature, arm, base, mode };
       appendLog('holdout.jsonl', row);
       rows.push(row);
     }

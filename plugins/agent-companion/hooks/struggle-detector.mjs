@@ -4,7 +4,8 @@
 // lead one line (additionalContext). Zero tokens otherwise. Per-session state
 // under state/struggle/, one telemetry row per prompt in telemetry/struggle.jsonl
 // (scores only, no prompt text). Main session only; unattended runs log but
-// say nothing. Fail-open. Kill switch: plugin option `struggle_detector`.
+// say nothing. Fail-open. Kill switch: plugin option `struggle_detector`, which the
+// feature holdout also turns off for its sessions.
 import { isCrossSessionMessage } from './lib/cross-session.mjs';
 import { join } from 'node:path';
 import { readStdin, opt, passthrough, callerIsSubagent, telemetryDir, appendLog } from './lib/context.mjs';
@@ -14,8 +15,8 @@ import {
 } from './lib/struggle.mjs';
 
 try {
+  const p = readStdin(); // before the option: the feature holdout is decided from the payload's session id
   if (!opt('struggle_detector', true)) passthrough();
-  const p = readStdin();
   if (callerIsSubagent(p)) passthrough();
   const sid = p.session_id;
   const prompt = p.prompt ?? p.user_input ?? '';
