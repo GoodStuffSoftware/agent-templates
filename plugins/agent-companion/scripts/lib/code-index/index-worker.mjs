@@ -21,7 +21,7 @@ import { createHash } from 'node:crypto';
 import { constants as osConstants, setPriority } from 'node:os';
 import { stateRootPath, opt } from '../../../hooks/lib/context.mjs';
 import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable, takeLock, dropLock, lockHolder, lockPath, touchLock, adoptLock, breakStale, viewTokenizerStale, LOCK_STALE_MS } from './db.mjs';
-import { reindexView, prepareViewListing, reindexPaths, reindexRoots, refillPrepare, refillWrite, refillNeedsWrite, refillCounts, REFILL_BATCH } from './indexer.mjs';
+import { reindexView, prepareViewListing, filesMissingContent, prepareContentJobs, storePreparedContent, reindexPaths, reindexRoots, refillPrepare, refillWrite, refillNeedsWrite, refillCounts, REFILL_BATCH } from './indexer.mjs';
 import { ensureGrammarsBackoff, grammarStatus, noNet, writeParseFailures } from './grammars.mjs';
 import { removeLegacyCodeGraph } from './sweep.mjs';
 import { normPath, readHead } from './repos.mjs';
@@ -392,45 +392,85 @@ export async function runJob(job, opts = {}) {
   return finish(await runLocked(job, opts));
 }
 
-/** Seconds a new worktree's job waits for the store lock before it gives up (the next edit or search of that folder asks again after the pause). */
+/** Milliseconds a new worktree's job waits for the store lock before it gives up (the next edit or search of that folder asks again after the pause). */
 export const WTVIEW_LOCK_WAIT_MS = 30_000;
+/** Files parsed, then stored under one short lock hold, in the content pass before the view is made. */
+export const WTVIEW_CONTENT_CHUNK = 20;
+/** More new files than this: the pass parses the rest under the lock, as a full view pass does (a worktree that far behind is a build's work). */
+export const WTVIEW_PREFILL_MAX = 4000;
+/** Pause between two lock holds of the content pass, so a waiting writer (a hook's catch-up, a sweep) gets in. */
+const WTVIEW_GAP_MS = 15;
 
 /**
- * A new worktree's own view, as ONE single-folder pass. The slow part (git, the file listing, the binary probes) runs before the store lock
- * is taken, with no lock held, so a few worktrees created at once do not queue behind each other's listing and a search elsewhere never sees
- * the lock held for that. The lock is then waited for (up to wait ms) and held for the store writes only (the repo and view rows and the
- * view's rows; a file whose content the store already has is a row, not a parse). Returns { ran, results, reason?, lockMs? }.
+ * A new worktree's own view, as ONE single-folder pass in three steps; the store lock is held only for writes, in short holds.
+ *  1. No lock: git, the file listing, the binary probes (prepareViewListing), and the parser.
+ *  2. Content pass: the files whose content the store does not hold yet (a worktree many commits behind has hundreds) are parsed WITHOUT the lock,
+ *     a chunk at a time, and each chunk is stored under its own short lock hold. These rows belong to no view, so no search can see them, and
+ *     no view row exists yet: a search never finds a half-filled view.
+ *  3. The view: the lock is taken once more and the view and its file rows are written. Every content row is there, so this is rows, not parses
+ *     (a file that could not be stored in step 2 is parsed here, as before).
+ * Returns { ran, results, reason?, lockMs, lockTotalMs, lockHolds, prefilled }: lockMs is the longest single hold, lockTotalMs the sum.
  */
 async function runWtView(job, opts) {
   const lp = opts.lockPath || lockPath();
   let db;
-  try {
-    try { setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch { /* best effort */ }
-    db = openCodeDb(opts.dbPath ? { path: opts.dbPath } : {});
-    const o0 = { excludes: job.excludes || '' };
-    const prepared = prepareViewListing(db, job.root, o0);
-    const wait = Number(job.lockWaitMs ?? opts.lockWaitMs ?? WTVIEW_LOCK_WAIT_MS);
+  const wait = Number(job.lockWaitMs ?? opts.lockWaitMs ?? WTVIEW_LOCK_WAIT_MS);
+  const holds = [];
+  const underLock = async (fn) => {
     const deadline = Date.now() + wait;
     let held = takeLock({ kind: 'wtview' }, lp);
     while (!held && Date.now() < deadline) { await sleep(50); held = takeLock({ kind: 'wtview' }, lp); }
-    if (!held) { log(`wtview: ${job.root} left for the next try (index lock busy)`); return { ran: true, results: [{ ok: false, reason: 'locked' }] }; }
+    if (!held) return { busy: true };
     const t0 = Date.now();
     const undo = adoptLock(db, lp);
-    try {
+    try { return { value: await fn() }; } finally { undo(); dropLock(lp); holds.push(Date.now() - t0); }
+  };
+  const holdStats = () => ({ lockMs: holds.length ? Math.max(...holds) : 0, lockTotalMs: holds.reduce((a, b) => a + b, 0), lockHolds: holds.length });
+  try {
+    try { setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch { /* best effort */ }
+    db = openCodeDb(opts.dbPath ? { path: opts.dbPath } : {});
+    const rootKey = normPath(job.root);
+    const hasView = () => !!db.prepare("SELECT 1 FROM view WHERE path = ? AND state = 'live'").get(rootKey);
+    if (hasView()) { log(`wtview: ${job.root} already has a view`); return { ran: true, results: [{ ok: true, current: true }] }; }
+    const prepared = prepareViewListing(db, job.root, { excludes: job.excludes || '' });
+    const parser = opts.parser !== undefined ? opts.parser : await loadParser({ dir: opts.grammars?.dir });
+
+    // Step 2: content the store lacks, parsed outside the lock and stored in short holds.
+    let prefilled = 0;
+    if (prepared && !prepared.listing.excluded) {
+      const todo = filesMissingContent(db, prepared.listing.files);
+      if (todo.length && todo.length <= WTVIEW_PREFILL_MAX) {
+        const budgetEnd = Date.now() + Number(opts.prefillBudgetMs ?? 120_000);
+        // Worktrees made together share most of this list: each starts at its own place in it and looks again, chunk by chunk, at what the store
+        // holds by then, so the same file is not parsed by every one of them.
+        const at = parseInt(createHash('sha1').update(rootKey).digest('hex').slice(0, 6), 16) % todo.length;
+        const order = todo.slice(at).concat(todo.slice(0, at));
+        for (let i = 0; i < order.length && Date.now() < budgetEnd; i += WTVIEW_CONTENT_CHUNK) {
+          const need = filesMissingContent(db, order.slice(i, i + WTVIEW_CONTENT_CHUNK));
+          if (!need.length) continue;
+          const jobs = await prepareContentJobs(job.root, need, parser);
+          const r = await underLock(() => storePreparedContent(db, jobs));
+          if (r.busy) { log(`wtview: ${job.root} left for the next try (index lock busy)`); return { ran: true, results: [{ ok: false, reason: 'locked' }] }; }
+          prefilled += r.value;
+          await sleep(WTVIEW_GAP_MS);
+        }
+      }
+    }
+
+    // Step 3: the view.
+    const r3 = await underLock(async () => {
       // Judged under the lock: an earlier pass may have made this view while this job waited.
-      if (db.prepare("SELECT 1 FROM view WHERE path = ? AND state = 'live'").get(normPath(job.root))) { log(`wtview: ${job.root} already has a view`); return { ran: true, results: [{ ok: true, current: true }] }; }
-      const parser = opts.parser !== undefined ? opts.parser : await loadParser({ dir: opts.grammars?.dir });
+      if (hasView()) { log(`wtview: ${job.root} already has a view`); return { ok: true, current: true }; }
       const firstProjects = job.firstProjects || String(opt('code_index_projects', '')).split(/[,;\s]+/).filter(Boolean);
-      const r = await reindexView(db, job.root, { parser, excludes: job.excludes || '', retry: false, firstProjects, prepared, onProgress: () => touchLock(db) });
-      const lockMs = Date.now() - t0;
-      log(`wtview: ${job.root} ${r.ok ? `done, ${r.files} file(s), ${r.added} added` : `not indexed (${r.reason})`}; lock held ${lockMs} ms`);
-      return { ran: true, results: [r], lockMs };
-    } catch (e) {
-      log(`wtview: ${job.root} failed: ${String(e?.message || e).slice(0, 120)}`);
-      return { ran: false, reason: `failed:${String(e?.message || e).slice(0, 120)}` };
-    } finally { undo(); dropLock(lp); }
+      return reindexView(db, job.root, { parser, excludes: job.excludes || '', retry: false, firstProjects, prepared, building: true, onProgress: () => touchLock(db) });
+    });
+    if (r3.busy) { log(`wtview: ${job.root} left for the next try (index lock busy)`); return { ran: true, results: [{ ok: false, reason: 'locked' }] }; }
+    const r = r3.value;
+    const hs = holdStats();
+    if (!r.current) log(`wtview: ${job.root} ${r.ok ? `done, ${r.files} file(s), ${r.added} added` : `not indexed (${r.reason})`}; lock held ${hs.lockTotalMs} ms in ${hs.lockHolds} hold(s), longest ${hs.lockMs} ms; ${prefilled} content row(s) stored before the view`);
+    return { ran: true, results: [r], ...hs, prefilled };
   } catch (e) {
-    log(`job wtview failed: ${String(e?.message || e).slice(0, 200)}`);
+    log(`wtview: ${job.root} failed: ${String(e?.message || e).slice(0, 120)}`);
     return { ran: false, reason: `failed:${String(e?.message || e).slice(0, 120)}` };
   } finally { closeDb(db); }
 }

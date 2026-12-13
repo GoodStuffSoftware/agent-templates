@@ -26,7 +26,7 @@ import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, transcr
 import { openSearchDb, search, formatSearch, outline, formatOutline } from './lib/code-index/search.mjs';
 import { reindexPaths, checkAnchors, gcOrphanContent } from './lib/code-index/indexer.mjs';
 import { sweepViews, removeLegacyCodeGraph } from './lib/code-index/sweep.mjs';
-import { startWorker, runJob, planWorker, queueScript, loadParser, kickRefill } from './lib/code-index/index-worker.mjs';
+import { startWorker, runJob, planWorker, queueScript, loadParser, kickRefill, pendingHolder, pendingPath, pendingScope, WTVIEW_PENDING_MAX_MS } from './lib/code-index/index-worker.mjs';
 import { ensureGrammarsBackoff } from './lib/code-index/grammars.mjs';
 import { symbolsState } from './lib/code-index/symbols-state.mjs';
 import { runGrepCommand, dbIndex, runOriginal } from './lib/code-index/grep-compat.mjs';
@@ -148,10 +148,67 @@ export function kickNewView(ro, cwd, { paused = true, now = Date.now(), start = 
   } catch (e) { return { started: false, reason: `failed:${String(e?.message || e).slice(0, 80)}` }; }
 }
 
+/** How long the first query in a new worktree waits for the folder's own view before it answers from the main copy (labelled), milliseconds. */
+export const NEWVIEW_WAIT_MS = 6000;
+const NEWVIEW_POLL_MS = 100;
+/** The wait limit: env CODE_INDEX_NEWVIEW_WAIT_MS (whole milliseconds, 0 = never wait, at most 60000) or the default. */
+export function newViewWaitMs(env = process.env) {
+  const raw = env.CODE_INDEX_NEWVIEW_WAIT_MS;
+  if (raw === undefined || String(raw).trim() === '') return NEWVIEW_WAIT_MS;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.min(Math.floor(n), 60_000) : NEWVIEW_WAIT_MS;
+}
+
+/**
+ * Wait, inside this process, for the own view of the checkout at `root`. Only a query command calls it (search, outline), never the Bash grep
+ * rewrite or a hook. It polls the store read-only every pollMs (one query and one marker read, no process) and ends at the first of:
+ * the view exists (ok); the repository will not get one (excluded, not indexed, not a checkout); the single-folder job is no longer running
+ * (finished without a view, failed, crashed or gave up on the lock); limitMs passed. Returns { ok, why, waitedMs }.
+ */
+export async function waitForOwnView(root, { limitMs = newViewWaitMs(), pollMs = NEWVIEW_POLL_MS, now = Date.now, sleep = (ms) => new Promise((r) => { setTimeout(r, ms); }) } = {}) {
+  const t0 = now();
+  const done = (ok, why) => ({ ok, why, waitedMs: now() - t0 });
+  let ro = null;
+  try {
+    ro = openSearchDb({ transcripts: false });
+    const marker = pendingPath('wtview', pendingScope({ kind: 'wtview', root }));
+    for (;;) {
+      let need = viewNeed(ro, root);
+      if (need.state === 'has-view') return done(true, 'view');
+      if (need.state !== 'needs-view') return done(false, `no-view-expected:${need.state}`);
+      if (!pendingHolder(marker, now(), WTVIEW_PENDING_MAX_MS)) {
+        // the job may have ended between the two reads above: look once more before calling it a failure
+        need = viewNeed(ro, root);
+        return need.state === 'has-view' ? done(true, 'view') : done(false, 'job-ended');
+      }
+      const left = limitMs - (now() - t0);
+      if (left <= 0) return done(false, 'limit');
+      await sleep(Math.min(pollMs, left));
+    }
+  } catch { return done(false, 'error'); } finally { closeDb(ro); }
+}
+
+/**
+ * After freshen() answered `borrowed` (a new worktree with no view of its own): wait for the job that freshen started (or found running), up to the
+ * limit, and freshen again so the answer comes from the folder's own view. Nothing to wait for (no job on the way, wait switched off): fr unchanged.
+ * The result carries `wait` ({ ok, why, waitedMs }) when it waited.
+ */
+export async function awaitOwnView(fr, cwd, { limitMs = newViewWaitMs(), pollMs, freshenFn = freshen } = {}) {
+  const k = fr.kick;
+  const onTheWay = !!k && (k.started === true || k.reason === 'pending' || k.reason === 'paused');
+  if (!onTheWay || !fr.own || !(limitMs > 0)) return fr;
+  const w = await waitForOwnView(fr.own, { limitMs, ...(pollMs ? { pollMs } : {}) });
+  if (!w.ok) { fr.wait = w; return fr; }
+  const again = await freshenFn(cwd);
+  again.wait = w;
+  return again;
+}
+
 /**
  * Bring the view containing cwd up to date: dirty list, HEAD move, quick sweep (at most once per 60 s).
- * Returns { view, partial, changed, why, borrowed }. Never throws. borrowed: cwd is a checkout (a new worktree) with no view of its own yet;
- * `view` is then the main checkout's copy, its own view is asked for in the background (kickNewView), and nothing is freshened here.
+ * Returns { view, partial, changed, why, borrowed, kick?, own? }. Never throws. borrowed: cwd is a checkout (a new worktree) with no view of its own yet;
+ * `view` is then the main checkout's copy, its own view is asked for in the background (kickNewView; `kick` is its answer, `own` the checkout's root),
+ * and nothing is freshened here.
  */
 export async function freshen(cwd, { force = false, cap = INLINE_CAP, start } = {}) {
   const res = { view: null, partial: false, changed: 0, why: '', borrowed: false };
@@ -164,7 +221,8 @@ export async function freshen(cwd, { force = false, cap = INLINE_CAP, start } = 
     if (own && !(view && normPath(own) === normPath(view.path))) {
       const need = viewNeed(ro, own);
       if (need.state === 'needs-view' || (view && need.state !== 'has-view')) {
-        kickNewView(ro, own, start ? { start } : {});
+        res.kick = kickNewView(ro, own, start ? { start } : {});
+        res.own = own;
         res.view = view; res.borrowed = true; res.why = 'no view of its own yet';
         return res;
       }
@@ -225,7 +283,9 @@ async function cmdSearch({ flags, pos }) {
     return 0;
   }
   if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('index: none\nerror: code index not built (run: code-index.mjs build); use grep instead\nhas_more: no'); return 0; }
-  const fr = await freshen(cwd);
+  let fr = await freshen(cwd);
+  // The first query in a new worktree waits a little for the folder's own view and answers from it (freshen has started the job).
+  if (fr.borrowed && !trKind && (!flags.scope || flags.scope === 'here')) fr = await awaitOwnView(fr, cwd);
   const db = openSearchDb({});
   try {
     const budget = Number(flags.budget) > 0 ? Number(flags.budget) : Number(opt('code_index_budget_tokens', 1500)) || 1500;
@@ -242,7 +302,8 @@ async function cmdSearch({ flags, pos }) {
 async function cmdOutline({ flags, pos }) {
   const cwd = flags.cwd || process.cwd();
   if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('error: code index not built'); return 0; }
-  const fr = await freshen(cwd);
+  let fr = await freshen(cwd);
+  if (fr.borrowed) fr = await awaitOwnView(fr, cwd);
   const db = openSearchDb({ transcripts: false });
   try {
     const o = outline(db, pos[0] || '', { cwd, symbol: flags.symbol, currentHead: (v) => readHead(v.path) });
