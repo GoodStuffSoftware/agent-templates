@@ -456,12 +456,13 @@ export function supersedeIn(records, oldId, newId, { now = nowIso() } = {}) {
   return { id: newId, supersededId: oldId };
 }
 
-export function retireIn(records, id, { now = nowIso() } = {}) {
+export function retireIn(records, id, { now = nowIso(), by } = {}) {
   const r = find(records, id);
   if (!r) throw new KnowledgeError(`no record "${id}"`);
   if (r.status === 'retired') throw new KnowledgeError(`"${id}" is already retired`);
   if (r.status === 'superseded') throw new KnowledgeError(`"${id}" is superseded by "${r.superseded_by}"; retire that one instead`);
   Object.assign(r, { retired_from: r.status || 'active', status: 'retired', valid_to: now });
+  if (by) r.retired_by = by; // 'sweep' = the automatic pending sweep, so a later proposal may reopen it; absent = a person closed it
   return { id };
 }
 
@@ -472,7 +473,7 @@ export function restoreIn(records, id) {
   const next = { ...r, status: r.retired_from && LIVE_STATUSES.includes(r.retired_from) ? r.retired_from : 'active' };
   const clash = findOverlaps(records, next);
   if (clash.length) throw new KnowledgeError(`restoring "${id}" would leave two live copies (overlaps "${clash[0].id}", score ${clash[0].score.toFixed(2)}): retire or supersede that one first`);
-  delete next.retired_from; delete next.valid_to; delete next.superseded_by;
+  delete next.retired_from; delete next.retired_by; delete next.valid_to; delete next.superseded_by;
   records[records.indexOf(r)] = next;
   return { id, status: next.status };
 }

@@ -126,9 +126,6 @@ export function recentApiFailure(brief, range, file, now, reason = null) {
         && (r.brief_hash === hash || (range && r.diff_ref === range)));
   } catch { return false; }
 }
-// 0.36.19: the API runner declined this review before any API call (diff over the size limit, reason too_large): nothing was spent
-// and no review happened, so the subagent review that follows is the same review, not a second one (hooks/lib/sg-review-rounds.mjs).
-export function recentFreeDecline(brief, range, file, now) { return recentApiFailure(brief, range, file, now, 'too_large'); }
 // Brief and review files older than 7 days (the full brief text is kept on disk for the runner and the relay).
 export function pruneBriefs(dir, now) {
   try {
