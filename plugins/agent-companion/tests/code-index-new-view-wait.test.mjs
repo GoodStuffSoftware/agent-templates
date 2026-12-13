@@ -11,7 +11,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, readFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { sqliteAvailable, openCodeDb, closeDb, lockHolder } from '../scripts/lib/code-index/db.mjs';
+import { sqliteAvailable, openCodeDb, closeDb, lockHolder, takeLock, dropLock } from '../scripts/lib/code-index/db.mjs';
 import { reindexView, gcOrphanContent } from '../scripts/lib/code-index/indexer.mjs';
 import { runJob, claimPending, pendingPath, pendingScope, WTVIEW_CONTENT_CHUNK } from '../scripts/lib/code-index/index-worker.mjs';
 import { viewNeed, MAIN_COPY_NOTE } from '../scripts/lib/code-index/new-views.mjs';
@@ -253,7 +253,7 @@ test('the wait is never used by the Bash grep rewrite or a hook: the grep return
   assert.doesNotMatch(catchupFn, /awaitOwnView|waitForOwnView/);
 });
 
-test('the job parses outside the lock and stores content in several short holds; no view exists, visible or not, until the last one', { skip }, async () => {
+test('the job parses outside the lock and stores content in several short holds; the view row exists from the start but is never visible until the last hold', { skip }, async () => {
   await indexMain();
   const wt = newWorktree();
   const total = WTVIEW_CONTENT_CHUNK * 2 + 7;
@@ -262,7 +262,7 @@ test('the job parses outside the lock and stores content in several short holds;
   const seen = [];
   const parser = { name: 'plain@1', parse: () => {
     const db = open();
-    try { seen.push({ lockHeld: !!lockHolder(Date.now(), lock), anyView: !!anyViewRow(db, wt) }); } finally { closeDb(db); }
+    try { seen.push({ lockHeld: !!lockHolder(Date.now(), lock), state: anyViewRow(db, wt)?.state, need: viewNeed(db, wt).state, ans: search(db, 'keeper', { kind: 'text', cwd: wt }).fromMainCopy === true }); } finally { closeDb(db); }
     return { parse: 'ok', symbols: [], xrefs: [] };
   } };
   const r = await runJob({ kind: 'wtview', root: wt }, { parser, dbPath, lockPath: lock });
@@ -271,7 +271,7 @@ test('the job parses outside the lock and stores content in several short holds;
   assert.equal(r.prefilled, total, 'every new file was stored before the view was made');
   assert.equal(seen.length, total, 'each new file parsed once');
   assert.ok(seen.every((s) => s.lockHeld === false), 'no parse ran with the lock held');
-  assert.ok(seen.every((s) => s.anyView === false), 'no view row (visible or not) existed while content was being stored');
+  assert.ok(seen.every((s) => s.state === 'building' && s.need === 'needs-view' && s.ans === true), `a building row from the start, never visible: ${JSON.stringify(seen.slice(0, 3))}`);
   assert.ok(r.lockHolds >= Math.ceil(total / WTVIEW_CONTENT_CHUNK) + 1, `holds: ${r.lockHolds}`);
   assert.equal(lockHolder(Date.now(), lock), null);
   await withDb((db) => {
@@ -302,7 +302,35 @@ test('worktrees made together do not parse the same file twice, and several of t
   });
 });
 
-test('a view being built is invisible until its last transaction; a pass that never finished is not live, is redone by the next job, and gc removes it after a day', { skip }, async () => {
+const WORKER_URL = new URL('../scripts/lib/code-index/index-worker.mjs', import.meta.url).href;
+/**
+ * Run a worktree's own-view job in a child process that kills itself (SIGKILL, no clean-up) from inside the parser at the `killAt`-th parse: a real
+ * job dying in the middle of its pass. The child takes the folder's pending marker first, as the spawner of a real job does. Resolves { status, pid }.
+ */
+const killJobAt = (wt, killAt) => new Promise((resolve) => {
+  const script = join(root, 'kill-child.mjs');
+  writeFileSync(script, [
+    `import { runJob, claimPending, pendingScope } from ${JSON.stringify(WORKER_URL)};`,
+    'const [wt, dbPath, lockPath, killAt] = process.argv.slice(2);',
+    "claimPending('wtview', Date.now(), pendingScope({ kind: 'wtview', root: wt }));",
+    'let n = 0;',
+    "const parser = { name: 'plain@1', parse: () => { if (++n >= Number(killAt)) process.kill(process.pid, 'SIGKILL'); return { parse: 'ok', symbols: [], xrefs: [] }; } };",
+    "await runJob({ kind: 'wtview', root: wt }, { parser, dbPath, lockPath });",
+    '',
+  ].join('\n'));
+  const c = spawn(process.execPath, [script, wt, dbPath, lock, String(killAt)], { env: childEnv(), windowsHide: true, stdio: 'ignore' });
+  c.on('close', (status, signal) => resolve({ status: status ?? (signal ? 1 : 0), signal, pid: c.pid }));
+});
+const lostLines = () => readFileSync(join(ci, 'build.log'), 'utf8').split('\n').filter((l) => /job was lost/.test(l));
+const commitMany = (wt, dir, count, tag) => {
+  for (let i = 0; i < count; i++) put(wt, `${dir}/${tag}${i}.js`, `export function ${tag}Fn${i}() { return ${i}; }\n`);
+  git(wt, 'add', '-A'); git(wt, 'commit', '-q', '-m', tag);
+};
+const contentCount = (db) => db.prepare('SELECT COUNT(*) AS c FROM content').get().c;
+/** What a 0.36.19 gc and tokenizer purge do: remove every content row no view_file row references. */
+const oldPurge = (db) => db.prepare('DELETE FROM content WHERE content_id NOT IN (SELECT content_id FROM view_file)').run();
+
+test('a view being built is invisible until its last transaction: no search, need check or sweep reads it before then', { skip }, async () => {
   await indexMain();
   const wt = newWorktree();
   const states = [];
@@ -313,28 +341,154 @@ test('a view being built is invisible until its last transaction; a pass that ne
   } };
   put(wt, 'src/fresh-file.js', 'export function freshFileFn() { return 1; }\n');
   git(wt, 'add', '-A'); git(wt, 'commit', '-q', '-m', 'f');
-  // content stored beforehand, so the pass below parses nothing itself: build the view directly with building:true and a parse hook for the new file
   const db0 = open();
   try { await reindexView(db0, wt, { parser, building: true }); } finally { closeDb(db0); }
   assert.ok(states.length > 0);
   assert.ok(states.every((s) => s.state === 'building' && s.need === 'needs-view' && s.ans === true), JSON.stringify(states));
   await withDb((db) => assert.equal(anyViewRow(db, wt).state, 'live', 'live after the last transaction'));
-  // a pass that died after making the view: still building, still invisible
-  await withDb((db) => db.prepare("UPDATE view SET state = 'building' WHERE path = ?").run(normPath(wt)));
-  await withDb((db) => { assert.equal(viewNeed(db, wt).state, 'needs-view'); assert.equal(search(db, 'keeper', { kind: 'text', cwd: wt }).fromMainCopy, true); });
-  // gc keeps a recent one and removes an old one (with its file rows)
-  await withDb((db) => { gcOrphanContent(db); assert.ok(anyViewRow(db, wt), 'recent: kept'); });
-  await withDb((db) => db.prepare('UPDATE view SET synced_at = ? WHERE path = ?').run(Date.now() - 2 * 86400000, normPath(wt)));
-  await withDb((db) => { gcOrphanContent(db); assert.equal(anyViewRow(db, wt), undefined, 'old: removed'); });
-  // the next job makes the view
-  const r = await runJob({ kind: 'wtview', root: wt }, { parser: plainParser, dbPath, lockPath: lock });
+});
+
+test('a job killed in the middle of its pass: building, invisible, what was stored stays in use; the next run logs the loss once and carries on; gc drops a stale building view only after a day', { skip }, async () => {
+  await indexMain();
+  const killed = newWorktree();
+  const total = WTVIEW_CONTENT_CHUNK * 3;
+  commitMany(killed, 'k', total, 'killed');
+  const kill = await killJobAt(killed, WTVIEW_CONTENT_CHUNK + 5);
+  assert.notEqual(kill.status, 0, 'the child was killed, it did not finish');
+  assert.ok(kill.pid > 0);
+  await withDb((db) => {
+    const row = anyViewRow(db, killed);
+    assert.equal(row.state, 'building', 'the view row is there, still building');
+    assert.ok(db.prepare('SELECT COUNT(*) AS c FROM view_file WHERE view_id = ?').get(row.view_id).c >= WTVIEW_CONTENT_CHUNK, 'the chunks stored so far have their file rows');
+    assert.equal(viewNeed(db, killed).state, 'needs-view');
+    assert.equal(search(db, 'killedFn1', { kind: 'text', cwd: killed }).fromMainCopy, true, 'a search never answers from the half-filled view');
+  });
+  // the next ask (a marker claim, as startWorker makes) finds the dead job's marker and logs it once
+  const before = lostLines().length;
+  const marker = claimPending('wtview', Date.now(), pendingScope({ kind: 'wtview', root: killed }));
+  assert.ok(marker, 'a dead job does not hold the folder');
+  assert.equal(lostLines().length - before, 1, `one line says the last job was lost: ${lostLines().join(' | ')}`);
+  assert.match(lostLines().pop(), new RegExp(`wtview job was lost: its process ${kill.pid} is gone`));
+  rmSync(marker.path, { force: true });
+  claimPending('wtview', Date.now(), pendingScope({ kind: 'wtview', root: killed })); rmSync(markerOf(killed), { force: true });
+  assert.equal(lostLines().length - before, 1, 'a marker that was removed (a job that finished) logs nothing');
+  // ... and the job carries on from the stored part
+  let parsed = 0;
+  const counting = { name: 'plain@1', parse: () => { parsed++; return { parse: 'ok', symbols: [], xrefs: [] }; } };
+  const resumed = await runJob({ kind: 'wtview', root: killed }, { parser: counting, dbPath, lockPath: lock });
+  assert.equal(resumed.results[0].ok, true, JSON.stringify(resumed));
+  assert.ok(parsed > 0 && parsed <= total - WTVIEW_CONTENT_CHUNK, `carried on: parsed ${parsed} of ${total}, not all again`);
+  await withDb((db) => assert.ok(viewRow(db, killed), 'live after the second run'));
+  // gc keeps a recent building view and drops an old one with its file rows
+  const wt3 = newWorktree();
+  commitMany(wt3, 'g', 30, 'gcview');
+  assert.notEqual((await killJobAt(wt3, 3)).status, 0);
+  await withDb((db) => { assert.equal(anyViewRow(db, wt3).state, 'building'); gcOrphanContent(db); assert.ok(anyViewRow(db, wt3), 'recent: kept'); });
+  await withDb((db) => db.prepare('UPDATE view SET synced_at = ? WHERE path = ?').run(Date.now() - 2 * 86400000, normPath(wt3)));
+  await withDb((db) => { gcOrphanContent(db); assert.equal(anyViewRow(db, wt3), undefined, 'old: removed'); });
+  rmSync(markerOf(wt3), { force: true });
+  const r = await runJob({ kind: 'wtview', root: wt3 }, { parser: plainParser, dbPath, lockPath: lock });
   assert.equal(r.results[0].ok, true, JSON.stringify(r));
+  await withDb((db) => assert.ok(viewRow(db, wt3)));
+});
+
+test('more than 4000 new files: none is parsed under the lock, every hold is short, the view is complete at the end', { skip }, async () => {
+  await indexMain();
+  const wt = newWorktree();
+  const total = 4100;
+  commitMany(wt, 'big', total, 'big');
+  const underLock = [];
+  const parser = { name: 'plain@1', parse: () => { underLock.push(!!lockHolder(Date.now(), lock)); return { parse: 'ok', symbols: [], xrefs: [] }; } };
+  const t0 = Date.now();
+  const r = await runJob({ kind: 'wtview', root: wt }, { parser, dbPath, lockPath: lock });
+  assert.equal(r.results[0].ok, true, JSON.stringify(r));
+  assert.equal(r.prefilled, total);
+  assert.equal(underLock.length, total, 'each file parsed once');
+  assert.equal(underLock.filter(Boolean).length, 0, 'no parse ran under the lock');
+  assert.ok(r.lockMs < 2000, `longest hold ${r.lockMs} ms (all ${r.lockTotalMs} ms in ${r.lockHolds} holds, job ${Date.now() - t0} ms)`);
+  assert.ok(r.lockHolds > total / WTVIEW_CONTENT_CHUNK, `holds: ${r.lockHolds}`);
+  await withDb((db) => {
+    assert.ok(viewRow(db, wt));
+    assert.ok(db.prepare('SELECT COUNT(*) AS c FROM view_file vf JOIN view v ON v.view_id = vf.view_id WHERE v.path = ?').get(normPath(wt)).c >= total);
+  });
+});
+
+test('the view pass lets go of the lock between batches, and stops cleanly when the job time is up: the view stays building and the next job completes it', { skip }, async () => {
+  await indexMain();
+  const a = newWorktree(); const b = newWorktree();
+  const total = 100;
+  commitMany(a, 'same', total, 'same'); commitMany(b, 'same', total, 'same'); // the same texts: after a's job the store holds all of b's content
+  assert.equal((await runJob({ kind: 'wtview', root: a }, { parser: plainParser, dbPath, lockPath: lock })).results[0].ok, true);
+  // holdMs 0: the lock is dropped and taken again after every batch of 20 rows
+  const c = newWorktree();
+  commitMany(c, 'same', total, 'same');
+  const yielded = await runJob({ kind: 'wtview', root: c }, { parser: plainParser, dbPath, lockPath: lock, holdMs: 0 });
+  assert.equal(yielded.results[0].ok, true, JSON.stringify(yielded));
+  assert.equal(yielded.prefilled, 0, 'nothing to parse');
+  assert.ok(yielded.lockHolds >= 1 + Math.ceil(total / 20), `a hold per batch: ${yielded.lockHolds}`);
+  // budget 1 ms: stops after the first batch of rows
+  const stopped = await runJob({ kind: 'wtview', root: b, budgetMs: 1 }, { parser: plainParser, dbPath, lockPath: lock, holdMs: 0 });
+  assert.equal(stopped.results[0].ok, false, JSON.stringify(stopped));
+  assert.equal(stopped.results[0].reason, 'budget');
+  assert.equal(lockHolder(Date.now(), lock), null, 'the lock is let go of when the job stops');
+  await withDb((db) => {
+    const row = anyViewRow(db, b);
+    assert.equal(row.state, 'building');
+    const rows = db.prepare('SELECT COUNT(*) AS c FROM view_file WHERE view_id = ?').get(row.view_id).c;
+    assert.ok(rows > 0 && rows < total, `half filled: ${rows} of ${total} rows`);
+    assert.equal(viewNeed(db, b).state, 'needs-view', 'a half-filled folder never answers as complete');
+    assert.equal(search(db, 'sameFn3', { kind: 'text', cwd: b }).fromMainCopy, true);
+  });
+  let parsed = 0;
+  const counting = { name: 'plain@1', parse: () => { parsed++; return { parse: 'ok', symbols: [], xrefs: [] }; } };
+  rmSync(markerOf(b), { force: true });
+  const done = await runJob({ kind: 'wtview', root: b }, { parser: counting, dbPath, lockPath: lock });
+  assert.equal(done.results[0].ok, true, JSON.stringify(done));
+  assert.equal(parsed, 0);
+  await withDb((db) => {
+    assert.ok(viewRow(db, b));
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM view_file vf JOIN view v ON v.view_id = vf.view_id WHERE v.path = ?').get(normPath(b)).c >= total, true);
+  });
+});
+
+test('content stored by a running job is never deleted by gc (this version\'s or 0.36.19\'s) while the job runs or stopped; a busy lock and an out-of-time job stop it cleanly and the next one carries on', { skip }, async () => {
+  await indexMain();
+  const wt = newWorktree();
+  const total = WTVIEW_CONTENT_CHUNK * 4;
+  commitMany(wt, 'gcrun', total, 'gcrun');
+  await withDb((db) => { gcOrphanContent(db); oldPurge(db); }); // start from a store with no unused content
+  let n = 0; let parsed = 0; let heldByTest = false;
+  const counts = [];
+  const parser = { name: 'plain@1', parse: () => {
+    parsed++;
+    n++;
+    if (n === WTVIEW_CONTENT_CHUNK * 2 + 3) {
+      // between two chunks, the job holds no lock: gc and the old purge both run now
+      const db = open();
+      try { const c0 = contentCount(db); gcOrphanContent(db); oldPurge(db); counts.push([c0, contentCount(db)]); } finally { closeDb(db); }
+    }
+    if (n === WTVIEW_CONTENT_CHUNK * 3 + 1) heldByTest = takeLock({ kind: 'test' }, lock); // the lock is busy when the job asks for it again
+    return { parse: 'ok', symbols: [], xrefs: [] };
+  } };
+  const first = await runJob({ kind: 'wtview', root: wt, lockWaitMs: 150 }, { parser, dbPath, lockPath: lock });
+  dropLock(lock);
+  assert.equal(heldByTest, true);
+  assert.equal(first.results[0].ok, false, JSON.stringify(first));
+  assert.equal(first.results[0].reason, 'locked');
+  assert.equal(counts.length, 1);
+  assert.equal(counts[0][0], counts[0][1], `gc and the old purge removed nothing while the job ran: ${counts[0]}`);
+  const stored = first.prefilled;
+  assert.ok(stored >= WTVIEW_CONTENT_CHUNK * 2 && stored < total, `stopped part way: ${stored} of ${total}`);
+  await withDb((db) => {
+    assert.equal(anyViewRow(db, wt).state, 'building');
+    assert.equal(viewNeed(db, wt).state, 'needs-view');
+    const c0 = contentCount(db); gcOrphanContent(db); oldPurge(db);
+    assert.equal(contentCount(db), c0, 'a stopped job\'s content stays too');
+  });
+  rmSync(markerOf(wt), { force: true });
+  const parsedBefore = parsed;
+  const second = await runJob({ kind: 'wtview', root: wt }, { parser, dbPath, lockPath: lock });
+  assert.equal(second.results[0].ok, true, JSON.stringify(second));
+  assert.ok(parsed - parsedBefore <= total - stored + WTVIEW_CONTENT_CHUNK, `carried on: ${parsed - parsedBefore} more parses for ${total - stored} left`);
   await withDb((db) => assert.ok(viewRow(db, wt)));
-  // a leftover building row is completed by the next job, not skipped
-  const wt2 = newWorktree();
-  const db1 = open();
-  try { await reindexView(db1, wt2, { parser: plainParser, building: true }); db1.prepare("UPDATE view SET state = 'building' WHERE path = ?").run(normPath(wt2)); } finally { closeDb(db1); }
-  const r2 = await runJob({ kind: 'wtview', root: wt2 }, { parser: plainParser, dbPath, lockPath: lock });
-  assert.equal(r2.results[0].ok, true, JSON.stringify(r2));
-  await withDb((db) => assert.ok(viewRow(db, wt2), 'completed'));
 });
