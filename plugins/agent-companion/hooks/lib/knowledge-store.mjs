@@ -389,11 +389,12 @@ const OWN_FIELDS = ['text', 'kind', 'scope', 'triggers', 'enforce', 'unless', 'r
 // { action: 'added'|'updated'|'superseded', id, supersededId?, overlap? }. Throws KnowledgeError (nothing written).
 export function upsertInto(records, incoming, { mode = 'auto', now = nowIso() } = {}) {
   if (!isObj(incoming) || typeof incoming.text !== 'string' || !incoming.text.trim()) throw new KnowledgeError('upsert needs --text');
-  if (!isObj(incoming.source) || !['operator', 'agent'].includes(incoming.source.by)) throw new KnowledgeError(`upsert needs source.by: "operator" (the operator's own rule) or "agent" (an agent's report: logged as a lesson, never a record), e.g. --source '{"by":"operator"}'`);
+  if (!isObj(incoming.source) || !SOURCE_BY.includes(incoming.source.by)) throw new KnowledgeError(`upsert needs source.by: "operator" (the operator's own rule) or "agent" (an agent's report: logged as a lesson, never a record), e.g. --source '{"by":"operator"}'`);
+  if (incoming.source.by === 'agent') throw new KnowledgeError('an agent report is a lesson, not a record: it goes to the lesson log (knowledge-lessons.jsonl) and never into knowledge.json');
   const taken = new Set(records.filter(isObj).map((r) => r.id));
   const fresh = (extra) => {
     const id = incoming.id || slugFor(incoming.text, taken);
-    const status = incoming.status || (incoming.source?.by === 'agent' ? 'pending' : 'active');
+    const status = incoming.status || 'active';
     const rec = { id, kind: 'rule', scope: { level: 'global' }, triggers: [], enforce: 'inform', ...extra };
     for (const f of OWN_FIELDS) if (incoming[f] !== undefined) rec[f] = incoming[f];
     rec.status = status; rec.valid_from = now;

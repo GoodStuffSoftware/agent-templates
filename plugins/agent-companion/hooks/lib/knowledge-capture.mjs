@@ -217,3 +217,22 @@ function lessonRole(p) {
   const m = /^[ \t]*ROLE:[ \t]*([A-Za-z-]+)/m.exec(String(p?.prompt ?? p?.brief ?? ''));
   return m ? m[1].toLowerCase() : '';
 }
+
+// ---- repeated guard refusals ------------------------------------------------------
+// Not a record writer: the weekly repeat list reads it.
+
+export const GUARD_MIN = 3;
+export const GUARD_WINDOW_MS = 7 * 24 * 3600 * 1000;
+
+// Counts denials.jsonl rows per (guard, agent_type) inside the window; returns [{guard, agentType, n}] for n >= GUARD_MIN.
+export function repeatedRefusals(rows, { now = Date.now(), minCount = GUARD_MIN, windowMs = GUARD_WINDOW_MS } = {}) {
+  const counts = new Map();
+  for (const r of rows) {
+    if (!r || r.outcome !== 'deny' || !r.guard || !r.agent_type) continue;
+    const t = Date.parse(r.at);
+    if (!Number.isFinite(t) || now - t > windowMs || t > now + 60000) continue;
+    const k = `${r.guard}\u0000${r.agent_type}`;
+    counts.set(k, (counts.get(k) || 0) + 1);
+  }
+  return [...counts].filter(([, n]) => n >= minCount).map(([k, n]) => { const [guard, agentType] = k.split('\u0000'); return { guard, agentType, n }; });
+}

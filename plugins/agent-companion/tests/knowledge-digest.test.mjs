@@ -65,10 +65,8 @@ test('remind -> guard only with a checkable args regex', withFx(async () => {
 test('promotions and overlap flags show in the digest and the line', withFx(async () => {
   seed([rec(), rec({ id: 'fmt-second', text: 'Run the formatter on each changed file before committing work to the shared branch.' })]);
   logRow(PROMOTIONS_FILE, { action: 'promote', id: 'x' });
-  logRow(PROMOTIONS_FILE, { action: 'pending-retire', id: 'y' });
   const d = buildDigest();
   assert.equal(d.promotions.promoted, 1);
-  assert.equal(d.promotions.retired, 1);
   assert.equal(d.overlaps.length, 1);
   const line = digestLine(d);
   assert.match(line, /1 promoted/);
