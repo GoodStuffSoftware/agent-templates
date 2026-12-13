@@ -43,6 +43,7 @@ denied turns while saving nothing. Without a record we cannot tell.
    - `negative`: the net-saving upper bound is below 0 (and no proven benefit).
    - `unproven`: the interval spans 0, or fewer than 10 events, or no estimate in this window.
    - `no-metric`: the registry defines no saving or benefit metric for it yet.
+   - `cant-tell` (0.36.20, held-out trials only): the sample cannot show an effect of the size that matters, or the two arms lost different shares of their sessions. It is in neither deprecation chain.
 5. **Deprecation rule.** A feature is a deprecation candidate after `negative` in 2 consecutive periods, or `unproven` or
    `no-metric` in 3 consecutive periods. History is a backward chain of earlier default-window ledgers (28 days, +/- 1 day, no project filter): each one's end must be
    within 1 day of the next one's start. Overlapping weekly ledgers are not consecutive, and a gap ends the chain.
@@ -71,7 +72,7 @@ never held out. The registry gains three fields so each feature can state a metr
    that match a filter, not only denials. Same Poisson lower bound as before; one event already gives a bound above 0.
 2. **E2, `holdout.outcome` = `{ counter, unitsPer }`.** A holdout compares a per-session counter between the held-out and
    control arms. `unitsPer` converts the difference into units, reported as a share of usage. The status rule is
-   unchanged (30 treated sessions, 90% interval). Counters: `git_state_calls`, `noop_wakes`, `post_compact_rereads`,
+   unchanged (30 treated sessions, 90% interval), with one addition in 0.36.20: a trial may give a verdict only when its sample can show the size that matters (see addendum 2026-12-13, below). Counters: `git_state_calls`, `noop_wakes`, `post_compact_rereads`,
    `memory_file_reads`, `dialog_queue_minutes`, `review_fix`, `redo_followons`, `corrections` (used by `struggle_detector`
    and `knowledge_capture`). A counter whose `unitsPer` is a placeholder (`struggle_detector`, `knowledge_capture`,
    `question_dialog`) carries `placeholder: true`: its outcome is `report_only` and its status falls back to the usage
@@ -81,9 +82,17 @@ never held out. The registry gains three fields so each feature can state a metr
 4. **Reclassifications.** Safety (never held out): `artifact_watch`, `ladder_check`, `resource_gate`, `routine_pins`,
    `self_update`, and a new `window_check` split out of `status_checks`. Infrastructure (no prompt text, excluded from the
    deprecation rule): `daily_ops`, `memory_vault`. `telemetry` stays infrastructure.
-5. **Holdout defaults.** `holdout_rate` rises from 0.05 to 0.10, so a session has at least one of 12 features off about
-   72% of the time (46% at 0.05, which would double the time to a result). `holdout_features` lists every feature that
+5. **Holdout defaults.** `holdout_rate` rises from 0.05 to 0.10, so a session has at least one of the 12 features then listed off about
+   72% of the time (46% at 0.05, which would double the time to a result; the list has 15 now). `holdout_features` lists every feature that
    declares a holdout. The rate is a shipped default and is logged in the decision register.
 6. **Estimators and telemetry.** New estimators and the rows that feed them are listed per feature in
    [TOKEN-SAVINGS.md](../../plugins/agent-companion/docs/TOKEN-SAVINGS.md); row formats are in
    [TELEMETRY.md](../../plugins/agent-companion/docs/TELEMETRY.md).
+
+## Addendum 2026-12-13 (0.36.20): how a trial counts, and when it says it can't tell
+
+Three features were never really held back, so their held-out sessions measured nothing: the git summary, the struggle detector and the split warning (the first two asked for their option before they knew the session; the third was missing from the fallback list). Rows of the first two from before the fix are ignored (rows carry a `rev` from the fixed hooks; see [TELEMETRY.md](../../plugins/agent-companion/docs/TELEMETRY.md)).
+
+1. **Counting.** A session counts from the moment it was put in its arm if it began then, or from its first compaction after that; whatever came earlier ran with the feature's rules in its context, in the held-out arm too. Sessions with no such moment are left out and each trial says how many and why. The assignment is the session's first row ever and its first call ever, not the first inside the 28-day window.
+2. **Left out must be even.** A feature can change when a session compacts, so the sessions left out can differ by arm. When the two shares differ by more than chance the trial says `cant-tell`.
+3. **Size.** The smallest difference a sample can show is the half-width of its 90% interval. If that is larger than the size that matters (the feature's measured cost or estimated saving, else 2% of a normal session) the trial says `cant-tell` and never gives a verdict. Consequence: whole-session usage varies by about 130 units a session, the smallest visible difference is about 70 at 30 sessions, and feature costs run from 0.001 to 1.3 units, so every running trial reads `cant-tell`. No trial marks a feature as winning or losing until a better measure exists, and deprecation rests on the priced estimates alone. When a difference far larger than expected shows clearly outside chance, the status says someone should look.
