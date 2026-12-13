@@ -2455,9 +2455,13 @@ test('0.36.20 partial-share: the handoff must be the worker\'s ending, the worke
   put('looksAfter', [...w('p2'), ...read('p3'), say(9, exact)]);
   put('workBefore', [...bash('npm test', 'p4'), ...w('p5'), say(8, exact)]);
   put('namedLimit', [...w('p6'), say(8, `STATUS: partial\nstopped, the state is in ${H}`)]);
-  // rule 1: not the ending
-  put('testAfter', [...w('n1'), ...bash('npm test', 'n2'), say(9, exact)]);
-  put('editAfter', [...w('n3'), useRec(5, 'Edit', { file_path: 'C:/gone/src/a.mjs', old_string: 'a', new_string: 'b' }, 'n4'), resRec(6, 'n4'), say(9, exact)]);
+  // a test or a code edit between the write and the declaring report does not undo it; a write through a shell variable is the worker's own write
+  put('testBetween', [...w('p7'), ...bash('npm test', 'p8'), say(9, exact)]);
+  put('editBetween', [...w('p9'), useRec(5, 'Edit', { file_path: 'C:/gone/src/a.mjs', old_string: 'a', new_string: 'b' }, 'p10'), resRec(6, 'p10'), say(9, exact)]);
+  put('varWrite', [...bash(`F=${H}; cat >> "$F" <<'E'\nnext\nE`, 'p11'), say(8, exact)]);
+  // rule 1: not the ending (work after the declaring report)
+  put('testAfter', [...w('n1'), say(8, exact), ...bash('npm test', 'n2')]);
+  put('editAfter', [...w('n3'), say(8, exact), useRec(5, 'Edit', { file_path: 'C:/gone/src/a.mjs', old_string: 'a', new_string: 'b' }, 'n4'), resRec(6, 'n4')]);
   put('longerLater', [...w('n5'), say(8, exact), say(30, `STATUS: partial\n${'carried on and wrote a long second report. '.repeat(5)}`)]);
   put('workAfterLimit', [...w('n6'), ...bash('npm test', 'n7'), say(9, 'STATUS: partial\nstopped')]);
   // rule 2: not its own write
@@ -2470,8 +2474,8 @@ test('0.36.20 partial-share: the handoff must be the worker\'s ending, the worke
   put('hardRow', [...w('n10'), say(8, 'STATUS: partial\nstopped')]);
   put('d1', [say(1, 'STATUS: done')]); put('d2', [say(1, 'STATUS: done')]);
   const ws = W.analyze({ T, nowMs: T + 3 * HOUR }).workers.since;
-  assert.equal(ws.finished, 15);
+  assert.equal(ws.finished, 18);
   // hardRow: a hard limit row with a handoff written counts as the worker's own limit (planned); the other eight partials do not
-  assert.equal(ws.plannedHandoffs, 5, 'endsClean, looksAfter, workBefore, namedLimit, hardRow');
+  assert.equal(ws.plannedHandoffs, 8, 'endsClean, looksAfter, workBefore, namedLimit, testBetween, editBetween, varWrite, hardRow');
   assert.equal(ws.partialPct, +(100 * 8 / 10).toFixed(1), 'testAfter, editAfter, longerLater, workAfterLimit, recordOnly, declaredNoWrite, namedNoRow, returnRowOnly');
 });
