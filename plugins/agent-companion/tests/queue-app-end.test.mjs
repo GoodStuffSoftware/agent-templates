@@ -9,7 +9,8 @@ import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from 'node:http';
-import { createEnder, vet, parseItems, posixKill, MAX_END_ITEMS } from '../scripts/lib/queue-app/end.mjs';
+import { EventEmitter } from 'node:events';
+import { createEnder, vet, parseItems, posixKill, psKillAsync, MAX_END_ITEMS } from '../scripts/lib/queue-app/end.mjs';
 import { createActions, CONTROL_LOG } from '../scripts/lib/queue-app/actions.mjs';
 import { startQueueServer } from '../scripts/lib/queue-app/server.mjs';
 import { processSnapshot, realKill } from '../scripts/lib/reaper.mjs';
@@ -283,4 +284,60 @@ test('route: 400 items fit in a request, 401 are refused with a 400 and the answ
     assert.equal(over.status, 400);
     assert.equal(killed.length, 1);
   } finally { await srv.close(); }
+});
+
+// ---- Windows: one helper call for the whole list; the per-process route only as the fallback (for at most 10)
+
+const winView = (n) => view(Array.from({ length: n }, (_, i) => proc(100 + i, 1000 + i)));
+const winItems = (n) => Array.from({ length: n }, (_, i) => ({ pid: 100 + i, start: 1000 + i }));
+
+test('win32: the whole list goes in one helper call, in start order, and the rows are told apart', async () => {
+  const calls = [];
+  const endBatch = async (entries) => { calls.push(entries); return entries.map((e, i) => ({ pid: e.pid, result: ['ended', 'gone', 'other_start', 'no_rights', 'not_in_job'][i] ?? 'ended', ...(i === 3 ? { err: 5 } : {}) })); };
+  const ender = createEnder({ outsideView: async () => winView(6), platform: 'win32', endBatch, killAsync: never });
+  const out = await ender.execute(await ender.prepare({ items: winItems(6) }));
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].map((e) => e.pid), [100, 101, 102, 103, 104, 105]);
+  assert.equal(out.ok, true);
+  assert.equal(out.ended, 2);
+  assert.equal(out.gone, 1);
+  assert.equal(out.leftAlone.length, 2);
+  assert.deepEqual(out.failed.map((f) => f.pid), [103]);
+  assert.match(out.failed[0].error, /error 5/);
+});
+
+test('win32 fallback: helper cannot run, 3 processes go one by one without blocking', async () => {
+  const seen = [];
+  const killAsync = async (t) => { seen.push(t.pid); return t.pid === 101 ? { ok: false, error: 'Access is denied.' } : { ok: true }; };
+  const ender = createEnder({ outsideView: async () => winView(3), platform: 'win32', endBatch: async () => null, killAsync });
+  const out = await ender.execute(await ender.prepare({ items: winItems(3) }));
+  assert.deepEqual(seen, [100, 101, 102]);
+  assert.equal(out.ended, 2);
+  assert.deepEqual(out.failed.map((f) => f.pid), [101]);
+});
+
+test('win32 fallback: 10 still go, 11 are answered as not possible now and nothing is ended', async () => {
+  let n = 0;
+  const killAsync = async () => { n += 1; return { ok: true }; };
+  const ender = createEnder({ outsideView: async () => winView(11), platform: 'win32', endBatch: async () => null, killAsync });
+  const ten = await ender.execute(await ender.prepare({ items: winItems(10) }));
+  assert.equal(ten.ended, 10); assert.equal(n, 10);
+  n = 0;
+  const eleven = await ender.execute(await ender.prepare({ items: winItems(11) }));
+  assert.equal(eleven.ok, false); assert.equal(eleven.code, 'not-possible'); assert.equal(n, 0);
+  assert.match(eleven.message, /not possible/);
+});
+
+test('psKillAsync maps the PowerShell exit codes like the synchronous route and never blocks', async () => {
+  const mk = (code, err = '') => () => {
+    const c = new EventEmitter(); c.stderr = new EventEmitter(); c.kill = () => {};
+    setImmediate(() => { if (err) c.stderr.emit('data', err); c.emit('close', code); });
+    return c;
+  };
+  assert.deepEqual(await psKillAsync({ pid: 500, creationTime: 1 }, { spawn: mk(0) }), { ok: true });
+  assert.deepEqual(await psKillAsync({ pid: 500, creationTime: 1 }, { spawn: mk(128) }), { ok: true, gone: true });
+  assert.deepEqual(await psKillAsync({ pid: 500, creationTime: 1 }, { spawn: mk(129) }), { ok: true, gone: true, skipped: 'pid-reused' });
+  assert.deepEqual(await psKillAsync({ pid: 500, creationTime: 1 }, { spawn: mk(1, 'denied') }), { ok: false, error: 'denied' });
+  assert.equal((await psKillAsync({ pid: 2, creationTime: 1 }, { spawn: never })).ok, false);
+  assert.equal((await psKillAsync({ pid: 500 }, { spawn: never })).ok, false);
 });

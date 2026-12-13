@@ -4,12 +4,19 @@
 // ending, a FRESH reading of the outside list is taken and every item is checked against it (vet): gone, another start time
 // (the number was used again), protected by the same marks the page shows (computeOutside decides, there is no second list),
 // or in another group than the page said. Anything unclear is left alone and named. What passes is ended parents first
-// (a parent starts before its child, so oldest start first), one process at a time, by the reaper's own kill: it re-reads the
-// start time right before stopping that one process and refuses on a pid alone. One failure does not stop the others.
+// (a parent starts before its child, so oldest start first). On Windows the whole list goes to the native helper in ONE call
+// (win-proc.mjs, verb end): it opens each process once, checks the start time on that handle and ends it through the same
+// handle. Only when the helper cannot run, up to MAX_FALLBACK processes go one by one through hidden PowerShell (async);
+// more than that is answered as not possible now. One failure does not stop the others.
 //
 // Not Windows: the same pid + start time check against a fresh process list, then SIGTERM; no readable start time = refuse.
 
-import { realKill, processSnapshot } from '../reaper.mjs';
+import { spawn as nodeSpawn } from 'node:child_process';
+import { realKill, processSnapshot, winKillScript } from '../reaper.mjs';
+import { endProcessesOnce } from '../win-proc.mjs';
+
+/** The most processes the PowerShell route (one start each) is used for when the native helper cannot run. */
+export const MAX_FALLBACK = 10;
 
 export const MAX_END_ITEMS = 400;
 const MAX_NAME = 80;
@@ -85,12 +92,64 @@ export function posixKill(target, { snapshot = processSnapshot, kill = process.k
 
 const defaultKill = (platform) => (t) => (platform === 'win32' ? realKill(t, { platform }) : posixKill(t));
 
+/** The old per-process route on Windows, without blocking the server: one hidden PowerShell, same exit codes as realKill. */
+export function psKillAsync(target, { spawn = nodeSpawn, timeoutMs = 20_000 } = {}) {
+  return new Promise((resolve) => {
+    if (!Number.isInteger(target?.pid) || target.pid <= 4) { resolve({ ok: false, error: 'refused pid' }); return; }
+    if (!Number.isFinite(target.creationTime)) { resolve({ ok: false, error: 'no creation time' }); return; }
+    let err = ''; let child; let done = false;
+    const end = (v) => { if (!done) { done = true; clearTimeout(timer); resolve(v); } };
+    const timer = setTimeout(() => { try { child.kill(); } catch { /* gone */ } end({ ok: false, error: 'timed out' }); }, timeoutMs);
+    try { child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', winKillScript(target)], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }); } catch (e) { end({ ok: false, error: String(e?.message ?? e).slice(0, 200) }); return; }
+    child.stderr?.on('data', (d) => { err += d; });
+    child.on('error', (e) => end({ ok: false, error: String(e?.message ?? e).slice(0, 200) }));
+    child.on('close', (code) => {
+      if (code === 0) end({ ok: true });
+      else if (code === 128) end({ ok: true, gone: true });
+      else if (code === 129) end({ ok: true, gone: true, skipped: 'pid-reused' });
+      else end({ ok: false, error: err.trim().slice(0, 200) || `exit ${code}` });
+    });
+  });
+}
+
+const NATIVE_WHY = {
+  no_rights: (e) => `Windows did not allow it (error ${e.err ?? '?'}).`,
+  failed: (e) => `Windows could not end it (error ${e.err ?? '?'}).`,
+  refused: () => 'It is a system process and is never ended.',
+  bad_entry: () => 'The request for it was not understood.',
+};
+
+/** One helper answer row -> the same { ok, gone?, skipped?, error? } the per-process route gives. */
+export function fromNative(row) {
+  switch (row?.result) {
+    case 'ended': return { ok: true };
+    case 'gone': return { ok: true, gone: true };
+    case 'other_start': return { ok: true, gone: true, skipped: 'pid-reused' };
+    case 'not_in_job': return { ok: true, gone: true, skipped: 'not-in-job' };
+    default: return { ok: false, error: (NATIVE_WHY[row?.result] ?? NATIVE_WHY.failed)(row ?? {}) };
+  }
+}
+
 /**
  * The ender. Seams: outsideView() -> a fresh OutsideView (never the page's old one), kill(target) -> { ok, gone?, skipped?, error? },
  * platform. prepare(body) checks and returns what will happen without touching anything; execute(prep) ends it.
  */
-export function createEnder({ outsideView, kill = null, platform = process.platform } = {}) {
+export function createEnder({ outsideView, kill = null, platform = process.platform, endBatch = endProcessesOnce, killAsync = psKillAsync } = {}) {
   const doKill = kill ?? defaultKill(platform);
+  const useBatch = !kill && platform === 'win32';
+  // -> an array of results, one per target in order, or { refused: message } when nothing could be done.
+  const run = async (targets) => {
+    if (!useBatch) return targets.map((t) => { try { return doKill({ pid: t.pid, creationTime: t.start, image: t.name }); } catch (e) { return { ok: false, error: String(e?.message ?? e) }; } });
+    let rows = null;
+    try { rows = await endBatch(targets.map((t) => ({ pid: t.pid, start: t.start })), { platform }); } catch { rows = null; }
+    if (Array.isArray(rows) && rows.length === targets.length) return rows.map(fromNative);
+    if (targets.length > MAX_FALLBACK) return { refused: 'Ending this many programs is not possible just now (the fast way is not ready yet). Nothing was ended; try again in a minute or end fewer.' };
+    const out = [];
+    for (const t of targets) {
+      try { out.push(await killAsync({ pid: t.pid, creationTime: t.start, image: t.name })); } catch (e) { out.push({ ok: false, error: String(e?.message ?? e) }); }
+    }
+    return out;
+  };
   return {
     async prepare(body) {
       const parsed = parseItems(body);
@@ -103,9 +162,10 @@ export function createEnder({ outsideView, kill = null, platform = process.platf
     },
     async execute(prep) {
       const ended = []; const failed = []; const gone = [...prep.gone]; const leftAlone = [...prep.leftAlone];
-      for (const t of prep.targets) {
-        let r;
-        try { r = doKill({ pid: t.pid, creationTime: t.start, image: t.name }); } catch (e) { r = { ok: false, error: String(e?.message ?? e) }; }
+      const results = prep.targets.length ? await run(prep.targets) : [];
+      if (results.refused) return { ok: false, code: 'not-possible', message: results.refused };
+      for (const [i, t] of prep.targets.entries()) {
+        const r = results[i];
         if (r?.ok && r.skipped) leftAlone.push({ pid: t.pid, name: t.name, why: 'Its number now belongs to another program than the one shown.' });
         else if (r?.ok && r.gone) gone.push({ pid: t.pid, name: t.name });
         else if (r?.ok) ended.push(t);
