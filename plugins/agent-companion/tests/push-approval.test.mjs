@@ -1,5 +1,6 @@
 // pushGate.repos: an approval names the files someone read and a fingerprint of each; a push is push-light only while they hold.
 // Real temporary git repositories and a temporary rules file; nothing touches the real ~/.claude.
+import './isolate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
