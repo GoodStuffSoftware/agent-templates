@@ -607,3 +607,42 @@ test('the status reads busy cores from the injected sampler and only reads the l
     assert.equal(JSON.stringify(readdirSync(ledger, { recursive: true }).sort()), before, 'the ledger folder is unchanged');
   } finally { rmSync(ledger, { recursive: true, force: true }); }
 });
+
+// ---- End from an agent session (CLAUDECODE), wired as startWired does it
+
+function postJson(srv, body) {
+  return new Promise((resolve, reject) => {
+    const data = JSON.stringify(body);
+    const r = http.request({
+      host: '127.0.0.1', port: srv.port, path: '/api/action', method: 'POST', agent: false,
+      headers: { host: `127.0.0.1:${srv.port}`, origin: `http://127.0.0.1:${srv.port}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(data), 'x-queue-key': srv.key },
+    }, (res) => { let t = ''; res.on('data', (c) => { t += c; }); res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(t) })); });
+    r.on('error', reject); r.end(data);
+  });
+}
+
+test('startWired from an agent session: End is off in a queue of its own, the other controls work; the view and the action say so', async () => {
+  const ledger = tmp('qa-endoff-');
+  const env = { CLAUDECODE: '1', CI_BUDGET_DIR: ledger, CI_LOCAL_LOCK_DIR: join(ledger, 'legacy-none') };
+  const srv = await startWired({ env, startHelper: () => null });
+  try {
+    const q = JSON.parse((await get(srv.port, srv.key, '/api/queue')).body);
+    assert.equal(q.controls.enabled, true);
+    assert.equal(q.controls.endEnabled, false);
+    assert.equal(q.controls.endWhy, 'Ending programs is off, because this page was started from an agent session. Start it from your own terminal to use it.');
+    const r = await postJson(srv, { action: 'end', items: [{ pid: 2147480000, start: 1 }] });
+    assert.equal(r.json.code, 'end-off');
+    assert.equal(r.json.message, q.controls.endWhy);
+  } finally { await srv.close(); rmSync(ledger, { recursive: true, force: true }); }
+});
+
+test('startWired with QUEUE_APP_END_ONLY: End is on, limited to that file name, and the view says which', async () => {
+  const ledger = tmp('qa-endonly-');
+  const env = { CLAUDECODE: '1', CI_BUDGET_DIR: ledger, CI_LOCAL_LOCK_DIR: join(ledger, 'legacy-none'), QUEUE_APP_END_ONLY: 'zz-waiter.exe' };
+  const srv = await startWired({ env, startHelper: () => null });
+  try {
+    const q = JSON.parse((await get(srv.port, srv.key, '/api/queue')).body);
+    assert.equal(q.controls.endEnabled, true);
+    assert.equal(q.controls.endOnly, 'zz-waiter.exe');
+  } finally { await srv.close(); rmSync(ledger, { recursive: true, force: true }); }
+});

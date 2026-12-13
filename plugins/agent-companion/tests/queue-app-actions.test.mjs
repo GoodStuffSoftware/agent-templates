@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './isolate.mjs';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from 'node:http';
@@ -244,7 +244,7 @@ test('withoutQueueGroup takes the queue group out and keeps its cores in the tot
 
 // ---------------------------------------------------------------- the POST route
 
-async function boot({ enabled = true } = {}) {
+async function boot({ enabled = true, end } = {}) {
   const f = fixture();
   const calls = [];
   const srv = await startQueueServer({
@@ -252,7 +252,7 @@ async function boot({ enabled = true } = {}) {
     buildView: (s) => ({ v: 1, ok: true, at: 1, waiting: s.queue.map((q) => ({ id: q.id })), running: [] }),
     pageDir: f.dir, key: 'k'.repeat(32), idleMs: 60_000, startMs: 60_000,
     actions: { run: async (b) => { calls.push(b); return { ok: true, message: 'done' }; } },
-    controls: { enabled, why: 'View only: test.' },
+    controls: { enabled, why: 'View only: test.', ...(end ? { end } : {}) },
   });
   const send = (opts = {}) => new Promise((resolve) => {
     const data = opts.body === undefined ? '' : (typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body));
@@ -310,7 +310,7 @@ test('view only: the route says why and runs nothing, and the view says it has n
   const q = await new Promise((resolve) => {
     request({ host: '127.0.0.1', port: t.srv.port, path: '/api/queue', headers: { host: `127.0.0.1:${t.srv.port}`, 'x-queue-key': t.srv.key } }, (res) => { let s = ''; res.on('data', (c) => { s += c; }); res.on('end', () => resolve(JSON.parse(s))); }).end();
   });
-  assert.deepEqual(q.controls, { enabled: false, why: 'View only: test.' });
+  assert.deepEqual(q.controls, { enabled: false, why: 'View only: test.', endEnabled: false, endWhy: 'View only: test.', endOnly: null });
   assert.deepEqual(q.waiting[0].actions, {});
   await t.close();
 });
@@ -592,4 +592,79 @@ test('POST /api/action for a running job: the right key, host and origin pass; w
   assert.equal(r.status, 403); assert.equal(r.json.code, 'view-only');
   assert.equal(v.f.has('cancel'), false);
   await v.close();
+});
+
+test('a waiting full test run gets no Pause and no Cancel button, and a request for either is refused in one sentence', async () => {
+  const q = [mk(0), mk(1, { kind: 'full', ctl: 0 }), mk(2)];
+  const on = decorateView({ waiting: [{ id: ids[1] }] }, { queue: q }, { enabled: true });
+  assert.equal(on.waiting[0].actions.pause, undefined);
+  assert.equal(on.waiting[0].actions.cancel, undefined);
+  const f = fixture({ 1: { kind: 'full', ctl: 0 } });
+  for (const act of ['pause', 'cancel']) {
+    const r = await f.a.run(body(1, act));
+    assert.equal(r.ok, false, act);
+    assert.equal(r.message, "A full test run can't be paused or cancelled here.");
+    assert.equal(f.rows.length, 0, 'nothing logged');
+  }
+  assert.equal(f.side(ids[1], 'paused'), null);
+});
+
+test('the queue refusal code full-run is turned into the same sentence', async () => {
+  const f = fixture();
+  const a = createActions({ dir: f.dir, readStatus: () => ({ ok: true, queue: f.tickets, resources: [] }), now: () => T0, log: () => true,
+    ops: { pause: () => ({ ok: false, code: 'full-run', error: 'raw' }) } });
+  const r = await a.run(body(0, 'pause'));
+  assert.equal(r.code, 'not-possible');
+  assert.equal(r.message, "A full test run can't be paused or cancelled here.");
+});
+
+test('a log row that cannot be appended to an existing file stops every action that logs first', async () => {
+  const f = fixture();
+  mkdirSync(join(f.dir, 'control.jsonl')); // exists, but cannot be appended to
+  const a = createActions({ dir: f.dir, readStatus: () => ({ ok: true, queue: f.tickets, resources: [] }), now: () => T0 });
+  for (const b of [body(0, 'pause'), body(1, 'move-up'), { action: 'stop' }]) {
+    const r = await a.run(b);
+    assert.equal(r.code, 'log-failed', b.action);
+  }
+  assert.equal(f.side(ids[0], 'paused'), null);
+  assert.equal(existsSync(join(f.dir, 'operator-stop.json')), false);
+  // and a good folder still logs: the row read back is the row written
+  const g = fixture();
+  assert.equal((await createActions({ dir: g.dir, readStatus: () => ({ ok: true, queue: g.tickets, resources: [] }), now: () => T0 }).run(body(0, 'pause'))).ok, true);
+});
+
+test('controlMode: End is off from an agent session, also in a queue of its own; QUEUE_APP_END_ONLY limits it to one program file name', () => {
+  assert.equal(controlMode({}, '/d', '/d').end.enabled, true);
+  const own = controlMode({ CLAUDECODE: '1', CI_BUDGET_DIR: '/own' }, '/d', '/own');
+  assert.equal(own.enabled, true, 'the other controls stay on in a queue of its own');
+  assert.equal(own.end.enabled, false);
+  assert.equal(own.end.why, 'Ending programs is off, because this page was started from an agent session. Start it from your own terminal to use it.');
+  assert.equal(controlMode({ CLAUDECODE: '1' }, '/d', '/d').end.enabled, false);
+  assert.equal(controlMode({ CLAUDE_CODE_SESSION_ID: 'x', CI_BUDGET_DIR: '/own' }, '/d', '/own').end.enabled, false);
+  const only = controlMode({ CLAUDECODE: '1', CI_BUDGET_DIR: '/own', QUEUE_APP_END_ONLY: 'ZZ-Waiter.exe' }, '/d', '/own');
+  assert.deepEqual(only.end, { enabled: true, why: '', only: 'zz-waiter.exe' });
+  for (const bad of ['C:\\x\\zz-waiter.exe', 'a/b.exe', '*.exe', '']) {
+    assert.equal(controlMode({ CLAUDECODE: '1', CI_BUDGET_DIR: '/own', QUEUE_APP_END_ONLY: bad }, '/d', '/own').end.enabled, false, bad);
+  }
+  assert.equal(controlMode({ QUEUE_APP_END_ONLY: 'zz-waiter.exe' }, '/d', '/d').end.only, null, 'outside an agent session nothing changes');
+});
+
+test('End switched off: the action refuses with end-off before anything is read or logged', async () => {
+  const rows = []; let read = 0;
+  const ender = { prepare: async () => { read += 1; return { ok: false }; }, execute: async () => ({ ok: true }) };
+  const a = createActions({ dir: tmpdir(), readStatus: () => ({ ok: true, queue: [], resources: [] }), log: (r) => { rows.push(r); return true; }, ender, endOff: 'Ending programs is off.' });
+  const r = await a.run({ action: 'end', items: [{ pid: 4242, start: 1 }] });
+  assert.equal(r.ok, false); assert.equal(r.code, 'end-off'); assert.equal(r.message, 'Ending programs is off.');
+  assert.equal(read, 0); assert.equal(rows.length, 0);
+});
+
+test('the view tells the page whether End is on: endEnabled, endWhy and endOnly in view.controls', async () => {
+  const t = await boot({ enabled: true, end: { enabled: false, why: 'Ending programs is off.', only: null } });
+  const q = await new Promise((resolve) => {
+    request({ host: '127.0.0.1', port: t.srv.port, path: '/api/queue', headers: { host: `127.0.0.1:${t.srv.port}`, 'x-queue-key': t.srv.key } }, (res) => { let s = ''; res.on('data', (c) => { s += c; }); res.on('end', () => resolve(JSON.parse(s))); }).end();
+  });
+  assert.equal(q.controls.enabled, true);
+  assert.equal(q.controls.endEnabled, false);
+  assert.equal(q.controls.endWhy, 'Ending programs is off.');
+  await t.close();
 });

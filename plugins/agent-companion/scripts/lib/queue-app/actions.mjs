@@ -16,7 +16,7 @@
 //
 // Pure parts (describeActions, decorateView, placeBetween) take plain objects; run() takes its seams from the caller.
 
-import { existsSync } from 'node:fs';
+import { openSync, readSync, fstatSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   setTicketPause, clearTicketPause, setTicketOrder, setTicketCancel, setOperatorStop, clearOperatorStop, MAX_PAUSE_MS, CTL_VERSION, OPERATOR,
@@ -39,6 +39,9 @@ const isFront = (t) => t.front === true;
 const isMoved = (t) => isFront(t) || num(t.sortAt) > 0;
 const isPaused = (t) => t.paused === true;
 const hasCtl = (t) => num(t.ctl) >= CTL_VERSION;
+// A full test run: its ticket says kind 'full'. It obeys neither Pause nor Cancel (the queue refuses with code 'full-run').
+const isFull = (t) => t.kind === 'full';
+export const FULL_RUN_SENTENCE = "A full test run can't be paused or cancelled here.";
 
 /** A sort key strictly between lo and hi; either may be null (nothing on that side). null when there is no room. */
 export function placeBetween(lo, hi) {
@@ -124,8 +127,8 @@ export const ACTIONS = {
     done: 'Back in its normal place in line.',
   },
   pause: {
-    label: 'Pause', needsCtl: false, shows: (e) => !isPaused(e),
-    why: () => '',
+    label: 'Pause', needsCtl: false, shows: (e) => !isPaused(e) && !isFull(e),
+    why: (e) => (isFull(e) ? FULL_RUN_SENTENCE : ''),
     plan(e, q, now, body) {
       const min = pauseMinutes(body?.minutes);
       return { call: (dir, id) => setTicketPause(dir, id, { until: now + min * 60_000 }), detail: { minutes: min }, min };
@@ -141,8 +144,8 @@ export const ACTIONS = {
   // Cancel: the job's wrapper ends it at its next poll, its command never runs, and its session is told. The queue refuses when the
   // job has started in the meantime (code 'started'); then nothing is cancelled.
   cancel: {
-    label: 'Cancel', needsCtl: true, shows: () => true,
-    why: (e) => (!hasCtl(e) ? OLD_RUNNER : e.kind && e.kind !== 'run' ? 'This kind of job cannot be cancelled here.' : ''),
+    label: 'Cancel', needsCtl: true, shows: (e) => !isFull(e),
+    why: (e) => (isFull(e) ? FULL_RUN_SENTENCE : !hasCtl(e) ? OLD_RUNNER : e.kind && e.kind !== 'run' ? 'This kind of job cannot be cancelled here.' : ''),
     plan: () => ({ call: (dir, id) => setTicketCancel(dir, id), detail: {} }),
     done: 'Cancelling. Its command will not run, and the session that started it is told it was cancelled.',
   },
@@ -201,6 +204,7 @@ function refusalWords(res, label) {
   switch (res.code) {
     case 'busy': return { code: 'busy', message: 'The queue is busy. Try again.' };
     case 'started': return { code: 'started', message: 'It has started already, so it was not cancelled.' };
+    case 'full-run': return { code: 'not-possible', message: FULL_RUN_SENTENCE };
     case 'no-ctl': return { code: 'not-possible', message: OLD_RUNNER };
     case 'old-neighbour': {
       const who = own(res.label) || own(res.neighbour) || own(res.behind) || label || 'that job';
@@ -272,21 +276,48 @@ export function decorateView(view, status, { enabled }) {
 export function controlMode(env, defaultDir, dir) {
   const agent = Boolean(env.CLAUDECODE || env.CLAUDE_CODE_SESSION_ID);
   const own = Boolean(env.CI_BUDGET_DIR) && String(dir) !== String(defaultDir);
-  if (!agent) return { enabled: true, why: '' };
-  if (own) return { enabled: true, why: '' };
-  return { enabled: false, why: 'View only: this window was started from inside an agent session, so it cannot change the real queue. Start the app from a normal terminal to get the controls.' };
+  if (!agent) return { enabled: true, why: '', end: { enabled: true, why: '', only: null } };
+  // End reaches real programs whatever queue folder is used, so a queue of its own does not turn it on. The one exception, for
+  // trials: QUEUE_APP_END_ONLY=<program file name> turns it on for processes of exactly that file name and nothing else.
+  const only = endOnlyName(env.QUEUE_APP_END_ONLY);
+  const end = only ? { enabled: true, why: '', only } : { enabled: false, why: END_OFF_SENTENCE, only: null };
+  if (own) return { enabled: true, why: '', end };
+  return { enabled: false, why: 'View only: this window was started from inside an agent session, so it cannot change the real queue. Start the app from a normal terminal to get the controls.', end: { enabled: false, why: END_OFF_SENTENCE, only: null } };
+}
+
+export const END_OFF_SENTENCE = 'Ending programs is off, because this page was started from an agent session. Start it from your own terminal to use it.';
+
+/** A program file name (no folder part), lower case; null when not given or not a plain file name. */
+export function endOnlyName(v) {
+  const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
+  return s && s.length <= 80 && !/[\\/:*?"<>|\r\n\t]/.test(s) ? s : null;
+}
+
+/**
+ * Append one row and prove it is there: appendRotatingJsonl swallows write errors, so the end of the file is read back and must be
+ * exactly this row. A file that exists but could not be appended to (read-only, a folder, a full disk) answers false.
+ */
+export function appendLogRow(file, row) {
+  const line = `${JSON.stringify(row)}\n`;
+  appendRotatingJsonl(file, row);
+  let fd = null;
+  try {
+    fd = openSync(file, 'r');
+    const want = Buffer.from(line, 'utf8');
+    const size = fstatSync(fd).size;
+    if (size < want.length) return false;
+    const got = Buffer.alloc(want.length);
+    readSync(fd, got, 0, want.length, size - want.length);
+    return got.equals(want);
+  } catch { return false; } finally { if (fd !== null) { try { closeSync(fd); } catch { /* gone */ } } }
 }
 
 /**
  * The runner of actions. seams: dir (the ledger folder), readStatus() -> a fresh status, now(), log(row) -> true when written.
  * run(body) -> { ok: true, action, id, message } or { ok: false, code, message }; never throws.
  */
-export function createActions({ dir, readStatus, now = Date.now, log = null, ops = null, ender = null } = {}) {
-  const writeLog = log ?? ((row) => {
-    const file = join(dir, CONTROL_LOG);
-    appendRotatingJsonl(file, row);
-    return existsSync(file);
-  });
+export function createActions({ dir, readStatus, now = Date.now, log = null, ops = null, ender = null, endOff = '' } = {}) {
+  const writeLog = log ?? ((row) => appendLogRow(join(dir, CONTROL_LOG), row));
   let chain = Promise.resolve();
 
   function wasStarted(status, id, label, queuedAt) {
@@ -303,6 +334,7 @@ export function createActions({ dir, readStatus, now = Date.now, log = null, ops
   // End programs outside the queue (end.mjs): a fresh reading, the same one row in the log, then the processes. Nothing is
   // ended when the row cannot be written.
   async function doEnd(b) {
+    if (endOff) return { ok: false, code: 'end-off', message: typeof endOff === 'string' ? endOff : END_OFF_SENTENCE };
     if (!ender) return { ok: false, code: 'not-possible', message: 'Ending programs is not available here.' };
     const prep = await ender.prepare(b);
     if (!prep.ok) return prep;

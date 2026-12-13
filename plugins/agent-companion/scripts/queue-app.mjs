@@ -174,8 +174,9 @@ export async function startWired({ env = process.env, startServer = null, startH
       // End (stage 3): a fresh outside reading, with the queue's own processes included so they show as protected.
       const ender = (await importLib('end.mjs')).createEnder({
         outsideView: async () => outside.sample({ leasePids: serverMod.leasePidsOf(await readFresh()) }),
+        only: controls.end?.only ?? null,
       });
-      actions = mod.createActions({ dir, readStatus: readFresh, ender });
+      actions = mod.createActions({ dir, readStatus: readFresh, ender, endOff: controls.end?.enabled === false ? (controls.end.why || true) : '' });
     }
   } catch (e) { controls = { enabled: false, why: `The controls are not available (${e.message}).` }; }
 

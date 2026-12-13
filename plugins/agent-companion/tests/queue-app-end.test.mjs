@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import './isolate.mjs';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from 'node:http';
@@ -316,7 +316,7 @@ test('win32 fallback: helper cannot run, 3 processes go one by one without block
   assert.deepEqual(out.failed.map((f) => f.pid), [101]);
 });
 
-test('win32 fallback: 10 still go, 11 are answered as not possible now and nothing is ended', async () => {
+test('win32 fallback: 10 still go the slow way, the 11th is said not to be tried, and the helper is not blamed for nothing', async () => {
   let n = 0;
   const killAsync = async () => { n += 1; return { ok: true }; };
   const ender = createEnder({ outsideView: async () => winView(11), platform: 'win32', endBatch: async () => null, killAsync });
@@ -324,8 +324,48 @@ test('win32 fallback: 10 still go, 11 are answered as not possible now and nothi
   assert.equal(ten.ended, 10); assert.equal(n, 10);
   n = 0;
   const eleven = await ender.execute(await ender.prepare({ items: winItems(11) }));
-  assert.equal(eleven.ok, false); assert.equal(eleven.code, 'not-possible'); assert.equal(n, 0);
-  assert.match(eleven.message, /not possible/);
+  assert.equal(eleven.ok, true); assert.equal(n, 10); assert.equal(eleven.ended, 10);
+  assert.equal(eleven.notTried.length, 1);
+  assert.match(eleven.message, /1 was not tried/);
+  assert.doesNotMatch(eleven.message, /Nothing was ended/);
+});
+
+test('win32: after a helper crash the list is read again and each process is said to be gone, still running or not known', async () => {
+  let reads = 0; const seen = [];
+  const outsideView = async () => {
+    reads += 1;
+    if (reads === 1) return winView(4); // the page's check before ending
+    return view([proc(102, 1002), proc(103, 9999)]); // 100 and 101 are gone, 103 has another start now, 102 still runs
+  };
+  const killAsync = async (t) => { seen.push(t.pid); return { ok: true }; };
+  const ender = createEnder({ outsideView, platform: 'win32', endBatch: async () => { throw new Error('the helper crashed'); }, killAsync });
+  const out = await ender.execute(await ender.prepare({ items: winItems(4) }));
+  assert.equal(reads, 2);
+  assert.deepEqual(seen, [102], 'only the one still running goes the slow way');
+  assert.equal(out.ok, true); assert.equal(out.ended, 1); assert.equal(out.gone, 2);
+  assert.deepEqual(out.leftAlone.map((l) => l.pid), [103]);
+  assert.match(out.message, /read again/);
+  assert.doesNotMatch(out.message, /Nothing was ended/);
+});
+
+test('win32: a helper that timed out and a list that cannot be read again say it is not known which ended', async () => {
+  let reads = 0;
+  const outsideView = async () => { reads += 1; if (reads === 1) return winView(3); throw new Error('no list'); };
+  const ender = createEnder({ outsideView, platform: 'win32', endBatch: async () => null, killAsync: never });
+  const out = await ender.execute(await ender.prepare({ items: winItems(3) }));
+  assert.equal(out.ok, false);
+  assert.equal(out.message, 'It is not known which of them ended. Look at the list again in a few seconds.');
+  assert.doesNotMatch(out.message, /Nothing was ended/);
+});
+
+test('win32 fallback: 20 s in all, the rest is said not to be tried, and each call gets only the time that is left', async () => {
+  let t = 0; const given = [];
+  const killAsync = async (target, o) => { given.push(o.timeoutMs); t += 12_000; return { ok: true }; };
+  const ender = createEnder({ outsideView: async () => winView(5), platform: 'win32', endBatch: async () => null, killAsync, clock: () => t });
+  const out = await ender.execute(await ender.prepare({ items: winItems(5) }));
+  assert.deepEqual(given, [20_000, 8_000]);
+  assert.equal(out.ended, 2); assert.equal(out.notTried.length, 3);
+  assert.match(out.message, /3 were not tried/);
 });
 
 test('psKillAsync maps the PowerShell exit codes like the synchronous route and never blocks', async () => {
@@ -357,4 +397,29 @@ test('a shared runtime group: ending more than one of its processes is refused w
   const plain = await createEnder({ outsideView: async () => view([proc(101, 1000), proc(102, 1001)]), kill: never })
     .prepare({ group: 'app:waiter', items: [{ pid: 101, start: 1000 }, { pid: 102, start: 1001 }] });
   assert.equal(plain.ok, true); assert.equal(plain.targets.length, 2);
+});
+
+test('end action: a log row that cannot be written to an existing file ends nothing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qa-end-'));
+  mkdirSync(join(dir, CONTROL_LOG)); // the log "exists", but no row can be appended to it
+  let kills = 0;
+  const ender = createEnder({ outsideView: async () => view([proc(101, 1000)]), kill: () => { kills += 1; return { ok: true }; } });
+  const a = createActions({ dir, readStatus: () => ({ ok: true, queue: [], resources: [] }), now: () => 5000, ender });
+  const out = await a.run({ action: 'end', items: [{ pid: 101, start: 1000 }] });
+  assert.equal(out.ok, false); assert.equal(out.code, 'log-failed');
+  assert.equal(kills, 0);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('End limited to one program file name: the fresh reading decides, whatever the request says', async () => {
+  const mixed = view([proc(101, 1000, { name: 'zz-waiter.exe' }), proc(102, 2000, { name: 'waiter.exe' }), proc(103, 3000, { name: 'ZZ-WAITER.EXE' })]);
+  const killed = [];
+  const ender = createEnder({ outsideView: async () => mixed, kill: (t) => { killed.push(t.pid); return { ok: true }; }, only: 'zz-waiter.exe' });
+  const out = await ender.execute(await ender.prepare({ items: [{ pid: 101, start: 1000 }, { pid: 102, start: 2000 }, { pid: 103, start: 3000 }], group: 'app:waiter', name: 'zz-waiter.exe' }));
+  assert.deepEqual(killed, [101, 103]);
+  assert.equal(out.ended, 2);
+  assert.deepEqual(out.leftAlone.map((l) => l.pid), [102]);
+  const none = createEnder({ outsideView: async () => mixed, kill: never, only: 'zz-waiter.exe' });
+  const o2 = await none.execute(await none.prepare({ items: [{ pid: 102, start: 2000 }] }));
+  assert.equal(o2.ended, 0);
 });

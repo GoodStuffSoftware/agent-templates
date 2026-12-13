@@ -6,8 +6,9 @@
 // or in another group than the page said. Anything unclear is left alone and named. What passes is ended parents first
 // (a parent starts before its child, so oldest start first). On Windows the whole list goes to the native helper in ONE call
 // (win-proc.mjs, verb end): it opens each process once, checks the start time on that handle and ends it through the same
-// handle. Only when the helper cannot run, up to MAX_FALLBACK processes go one by one through hidden PowerShell (async);
-// more than that is answered as not possible now. One failure does not stop the others.
+// handle. When the helper times out or crashes, nothing is assumed: the list is read again and each process is said to be gone,
+// running or not known (list unreadable: "not known which ended"). Only the ones still running go one by one through hidden
+// PowerShell (async), at most MAX_FALLBACK and FALLBACK_TOTAL_MS in all; the rest is said not to be tried. One failure does not stop the others.
 //
 // Not Windows: the same pid + start time check against a fresh process list, then SIGTERM; no readable start time = refuse.
 
@@ -15,8 +16,10 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import { realKill, processSnapshot, winKillScript } from '../reaper.mjs';
 import { endProcessesOnce } from '../win-proc.mjs';
 
-/** The most processes the PowerShell route (one start each) is used for when the native helper cannot run. */
+/** The most processes the PowerShell route (one start each) is used for when the native helper cannot run, and its time in all. */
 export const MAX_FALLBACK = 10;
+export const FALLBACK_TOTAL_MS = 20_000;
+export const UNKNOWN_SENTENCE = 'It is not known which of them ended. Look at the list again in a few seconds.';
 
 export const MAX_END_ITEMS = 400;
 const MAX_NAME = 80;
@@ -47,7 +50,7 @@ export function parseItems(body) {
  * Compare the request with a fresh outside view. -> { targets, gone, leftAlone } where targets are the processes to end
  * (oldest start first), gone are items that no longer run, and leftAlone is [{ pid, name, why }].
  */
-export function vet(items, view, group = null) {
+export function vet(items, view, group = null, only = null) {
   const found = new Map(); // pid -> { proc, group }
   let anyHidden = false;
   for (const g of Array.isArray(view?.groups) ? view.groups : []) {
@@ -69,6 +72,7 @@ export function vet(items, view, group = null) {
     if (p.protected || g.kind === 'queue' || g.kind === 'claude' || g.kind === 'antivirus' || g.kind === 'system') {
       leftAlone.push({ pid: it.pid, name, why: (typeof p.why === 'string' && p.why) || 'It is protected.' }); continue;
     }
+    if (only && String(p.name ?? '').trim().toLowerCase() !== only) { leftAlone.push({ pid: it.pid, name, why: 'Ending is limited to one program here, and this is not it.' }); continue; }
     if (typeof group === 'string' && group && g.key !== group) { leftAlone.push({ pid: it.pid, name, why: 'It is no longer part of the group shown.' }); continue; }
     targets.push({ pid: it.pid, start: it.start, name, cores: num(p.cores), memMb: num(p.memMb), group: g.key, groupName: clip(g.name) });
   }
@@ -134,21 +138,48 @@ export function fromNative(row) {
  * The ender. Seams: outsideView() -> a fresh OutsideView (never the page's old one), kill(target) -> { ok, gone?, skipped?, error? },
  * platform. prepare(body) checks and returns what will happen without touching anything; execute(prep) ends it.
  */
-export function createEnder({ outsideView, kill = null, platform = process.platform, endBatch = endProcessesOnce, killAsync = psKillAsync } = {}) {
+/** What a fresh reading says of one target: 'running', 'gone', 'reused' (the number belongs to another program now) or 'unknown'. */
+export function stateIn(view, t) {
+  let anyHidden = false;
+  for (const g of Array.isArray(view?.groups) ? view.groups : []) {
+    if (num(g?.hidden) > 0) anyHidden = true;
+    for (const p of Array.isArray(g?.procs) ? g.procs : []) {
+      if (p?.pid !== t.pid) continue;
+      if (!Number.isFinite(p.startedAt)) return 'unknown';
+      return p.startedAt === t.start ? 'running' : 'reused';
+    }
+  }
+  return anyHidden ? 'unknown' : 'gone';
+}
+
+export function createEnder({ outsideView, kill = null, platform = process.platform, endBatch = endProcessesOnce, killAsync = psKillAsync, clock = Date.now, only = null } = {}) {
   const doKill = kill ?? defaultKill(platform);
   const useBatch = !kill && platform === 'win32';
-  // -> an array of results, one per target in order, or { refused: message } when nothing could be done.
+  // -> { results: one per target in order, reread } or { unknown: true } when the helper failed and the list could not be read again.
+  // After a helper timeout or crash some of the processes may be ended already, so nothing is assumed: the list is read again, each
+  // process is gone, running or not known, and only the ones still running go the slow way (at most MAX_FALLBACK, within FALLBACK_TOTAL_MS).
   const run = async (targets) => {
-    if (!useBatch) return targets.map((t) => { try { return doKill({ pid: t.pid, creationTime: t.start, image: t.name }); } catch (e) { return { ok: false, error: String(e?.message ?? e) }; } });
+    if (!useBatch) return { results: targets.map((t) => { try { return doKill({ pid: t.pid, creationTime: t.start, image: t.name }); } catch (e) { return { ok: false, error: String(e?.message ?? e) }; } }) };
     let rows = null;
     try { rows = await endBatch(targets.map((t) => ({ pid: t.pid, start: t.start })), { platform }); } catch { rows = null; }
-    if (Array.isArray(rows) && rows.length === targets.length) return rows.map(fromNative);
-    if (targets.length > MAX_FALLBACK) return { refused: 'Ending this many programs is not possible just now (the fast way is not ready yet). Nothing was ended; try again in a minute or end fewer.' };
-    const out = [];
+    if (Array.isArray(rows) && rows.length === targets.length) return { results: rows.map(fromNative) };
+    let fresh = null;
+    try { fresh = await outsideView(); } catch { fresh = null; }
+    if (!fresh || fresh.ok === false || !Array.isArray(fresh.groups)) return { unknown: true };
+    const deadline = clock() + FALLBACK_TOTAL_MS;
+    let tried = 0;
+    const results = [];
     for (const t of targets) {
-      try { out.push(await killAsync({ pid: t.pid, creationTime: t.start, image: t.name })); } catch (e) { out.push({ ok: false, error: String(e?.message ?? e) }); }
+      const st = stateIn(fresh, t);
+      if (st === 'gone') { results.push({ ok: true, gone: true }); continue; }
+      if (st === 'reused') { results.push({ ok: true, gone: true, skipped: 'pid-reused' }); continue; }
+      if (st === 'unknown') { results.push({ ok: false, error: 'It is not known whether it ended.', unknown: true }); continue; }
+      const left = deadline - clock();
+      if (tried >= MAX_FALLBACK || left <= 0) { results.push({ ok: false, notTried: true, error: 'Not tried.' }); continue; }
+      tried += 1;
+      try { results.push(await killAsync({ pid: t.pid, creationTime: t.start, image: t.name }, { timeoutMs: left })); } catch (e) { results.push({ ok: false, error: String(e?.message ?? e) }); }
     }
-    return out;
+    return { results, reread: true };
   };
   return {
     async prepare(body) {
@@ -163,28 +194,36 @@ export function createEnder({ outsideView, kill = null, platform = process.platf
       if (parsed.items.length > 1 && view.groups.some((g) => g?.shared === true && (g.key === group || (Array.isArray(g.procs) && g.procs.some((p) => named.has(p?.pid)))))) {
         return { ok: false, code: 'shared-group', message: 'These are separate programs that all run on the same thing. Nothing was ended; end them one by one.' };
       }
-      return { ok: true, group, ...vet(parsed.items, view, group), asked: parsed.items.length };
+      return { ok: true, group, ...vet(parsed.items, view, group, only), asked: parsed.items.length };
     },
     async execute(prep) {
       const ended = []; const failed = []; const gone = [...prep.gone]; const leftAlone = [...prep.leftAlone];
-      const results = prep.targets.length ? await run(prep.targets) : [];
-      if (results.refused) return { ok: false, code: 'not-possible', message: results.refused };
+      const ran = prep.targets.length ? await run(prep.targets) : { results: [] };
+      if (ran.unknown) return { ok: false, code: 'unknown', message: UNKNOWN_SENTENCE };
+      const { results, reread } = ran;
+      const notTried = []; const unknown = [];
       for (const [i, t] of prep.targets.entries()) {
         const r = results[i];
-        if (r?.ok && r.skipped) leftAlone.push({ pid: t.pid, name: t.name, why: 'Its number now belongs to another program than the one shown.' });
+        if (r?.notTried) notTried.push({ pid: t.pid, name: t.name });
+        else if (r?.unknown) unknown.push({ pid: t.pid, name: t.name });
+        else if (r?.ok && r.skipped) leftAlone.push({ pid: t.pid, name: t.name, why: 'Its number now belongs to another program than the one shown.' });
         else if (r?.ok && r.gone) gone.push({ pid: t.pid, name: t.name });
         else if (r?.ok) ended.push(t);
         else failed.push({ pid: t.pid, name: t.name, error: String(r?.error ?? 'It could not be ended.').split(/\r?\n/)[0].slice(0, 160) });
       }
       const cores = round3(ended.reduce((a, t) => a + t.cores, 0));
       const memMb = Math.round(ended.reduce((a, t) => a + t.memMb, 0));
-      const parts = [`Ended ${plural(ended.length, 'process', 'processes')}.`];
+      const names = (l) => [...new Set(l.map((x) => x.name))].slice(0, 5).join(', ');
+      const parts = reread ? ['The fast way stopped partway, so the list was read again.'] : [];
+      if (!reread || ended.length) parts.push(`Ended ${plural(ended.length, 'process', 'processes')}.`);
       if (gone.length) parts.push(`${plural(gone.length, 'was', 'were')} gone already.`);
       if (leftAlone.length) parts.push(`${plural(leftAlone.length, 'was', 'were')} left alone: ${[...new Set(leftAlone.map((l) => l.name))].slice(0, 5).join(', ')}.`);
-      if (failed.length) parts.push(`Could not end: ${[...new Set(failed.map((f) => f.name))].slice(0, 5).join(', ')}.`);
+      if (failed.length) parts.push(`Could not end: ${names(failed)}.`);
+      if (notTried.length) parts.push(`${plural(notTried.length, 'was', 'were')} not tried (the slow way ends at most ${MAX_FALLBACK}, within ${FALLBACK_TOTAL_MS / 1000} s): ${names(notTried)}. Look at the list and try again.`);
+      if (unknown.length) parts.push(`It is not known whether these ended: ${names(unknown)}. Look at the list again in a few seconds.`);
       return {
         ok: true, action: 'end', id: null,
-        ended: ended.length, gone: gone.length, leftAlone, failed,
+        ended: ended.length, gone: gone.length, leftAlone, failed, notTried, unknown,
         freed: { cores, memMb },
         message: parts.join(' '),
       };
