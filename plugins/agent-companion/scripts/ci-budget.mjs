@@ -1045,7 +1045,8 @@ function ctlRunOf(d) {
     why: { cancel: text(d.why?.cancel), slow: text(d.why?.slow) },
     slowCores: slowCoresOf(d.slowCores),
     slow: typeof d.slow === 'boolean' ? d.slow : typeof d.slow === 'string' ? d.slow.slice(0, 40) : null,
-    ended: d.ended ?? null,
+    ended: typeof d.ended === 'number' && Number.isFinite(d.ended) ? d.ended : null,
+    refusal: text(d.refusal),
     left: procList(d.left),
     spared: procList(d.spared), // processes a cancel leaves alone because other jobs may use them
   };
@@ -3897,7 +3898,7 @@ function leaseSetter(ledger, id, startedAt, what, action) {
     const ctl = ctlRunOf(readJson(join(ctx.dir, `lease-${id}.ctl`)));
     if (!ctl) return { ok: false, error: NO_CTL_TEXT, code: 'no-ctl' };
     if (!ctl.can[what]) return { ok: false, error: ctl.why[what] || `The job's wrapper says it cannot be ${what === 'cancel' ? 'stopped' : 'slowed down'}.`, code: 'not-possible' };
-    if (what === 'cancel' && (ctl.state === 'cancelling' || existsSync(file))) return { ok: true, already: true }; // a second request would only be a new `at` to answer
+    if (what === 'cancel' && (ctl.state === 'cancelling' || (existsSync(file) && ctl.state !== 'refused'))) return { ok: true, already: true }; // a second request would only be a new `at` to answer; after a refusal it is a new request
     try { writeAtomic(ctx, file, { at: ctx.now(), by: OPERATOR }); } catch (err) { return { ok: false, error: `the ledger is not writable (${err.code || err.message})`, code: 'io' }; }
     if (ctx.afterCtlWrite) { const f = ctx.afterCtlWrite; ctx.afterCtlWrite = null; f(); } // test seam: the job ends between the write and the look
     // The job may have ended between the look and the write: a file for a lease that is gone would be an orphan.

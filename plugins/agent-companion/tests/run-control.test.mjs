@@ -470,3 +470,25 @@ test('cancel: settled() resolves also when the last process went before the comm
     assert.equal(g.timers[0].ref, true, 'a cancelling wrapper has no other work: its timer must not be unref-ed');
   } finally { g.done(); }
 });
+
+// ---------------------------------------------------------------- finding 2: a refusal removes the request
+
+test('a refused cancel removes its request file, so the next click is a new request that is tried again', async () => {
+  const h = harness({ queryFails: true });
+  try {
+    h.rc.start(); h.ask();
+    await h.fire();
+    assert.equal(ctl(h.dir, 'a1').state, 'refused');
+    assert.equal(existsSync(cancelFile(h.dir, 'a1')), false);
+  } finally { h.done(); }
+  const g = harness({ rows: [...machine(), row(400, 300, 'postgres.exe', T0 + 20)], members: [400] });
+  try {
+    g.rc.start(); g.ask();
+    await g.fire();
+    assert.equal(ctl(g.dir, 'a1').state, 'refused');
+    assert.equal(existsSync(cancelFile(g.dir, 'a1')), false, 'also the refusal after the first reading');
+    g.ask(T0 + 2000); // the operator clicks again
+    await g.fire();
+    assert.equal(ctl(g.dir, 'a1').req, T0 + 2000, 'answered again');
+  } finally { g.done(); }
+});

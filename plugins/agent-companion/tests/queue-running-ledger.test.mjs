@@ -366,3 +366,18 @@ test('cancelling: the table is read at most once per 30 s for all wrappers; the 
     assert.equal(w.reads, 2, 'a new read after 30 s');
   } finally { w.done(); }
 });
+
+// ---------------------------------------------------------------- a refused cancel can be asked again
+
+test('setLeaseCancel: after the wrapper refused, a new click is a new request (the old file is replaced)', () => {
+  const w = world();
+  try {
+    const { id, startedAt } = w.lease();
+    w.ctl(id, { state: 'refused', req: w.t });
+    w.write(`lease-${id}.cancel`, { at: w.t, by: 'operator' });
+    w.t += 5000;
+    const r = setLeaseCancel(w.opts(), id, { startedAt });
+    assert.deepEqual(r, { ok: true });
+    assert.equal(w.read(`lease-${id}.cancel`).at, w.t, 'a new `at` for the wrapper to answer');
+  } finally { w.done(); }
+});

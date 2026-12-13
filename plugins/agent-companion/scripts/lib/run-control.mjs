@@ -239,10 +239,16 @@ export function createRunControl({
     writeCtl();
   }
 
+  // Removes the request just answered (not a newer one written since): the next click is a new request, not "already being cancelled".
+  function dropRequest(at) {
+    try { const v = readJson(files.cancel); if (v && String(v.at) === String(at)) rmSync(files.cancel, { force: true }); } catch { /* gone */ }
+  }
+
   function refuse(v, code) {
     req = v.at; answered = String(v.at); state = CTL_STATES.refused; refusal = code;
     // the reason of this answer is the request's own; why.cancel keeps saying what is possible in general
     log(`run-control: cancel refused (${code})`);
+    dropRequest(v.at);
     writeCtl();
   }
 
@@ -302,6 +308,7 @@ export function createRunControl({
     if (n === 0) {
       burst = 0;
       if (!everTargeted && spared.length > 0) { // nothing it may end: the cancel is refused and the job stays controllable
+        dropRequest(cancelAt);
         cancelled = false; cancelAt = null; state = CTL_STATES.refused; refusal = WHY.nothingToEnd; left = [];
         log('run-control: cancel refused (' + WHY.nothingToEnd + ')');
         writeCtl(); resolveWaiters(); arm();
