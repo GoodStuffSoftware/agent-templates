@@ -233,8 +233,8 @@ export function addDenyOverrides(ids, { now = nowIso() } = {}) {
 // Built-in records are visible to mutate as ordinary records (so an upsert finds them as overlaps, and retire, supersede and
 // restore work on their ids). Built-ins are never edited in code: a changed built-in is written back as an OVERRIDE STUB, the
 // id plus the changed fields, which loadKnowledge merges over the built-in; an unchanged one writes nothing.
-export function editKnowledge(mutate, { builtins = process.env.AGENT_COMPANION_KNOWLEDGE_BUILTINS !== 'off' } = {}) {
-  const file = knowledgePath();
+export function editKnowledge(mutate, { builtins = process.env.AGENT_COMPANION_KNOWLEDGE_BUILTINS !== 'off', file = knowledgePath() } = {}) {
+  // `file`: another store file (knowledge.mjs archive-lessons --store); the lock and the write path are the same.
   try {
     // Loaded here, not at the top: the spawn guard imports this store, and only a write needs the lock helper (premium-window-lock test).
     const { withFileLock } = createRequire(import.meta.url)('./file-lock.mjs');
@@ -389,14 +389,16 @@ const OWN_FIELDS = ['text', 'kind', 'scope', 'triggers', 'enforce', 'unless', 'r
 // { action: 'added'|'updated'|'superseded', id, supersededId?, overlap? }. Throws KnowledgeError (nothing written).
 export function upsertInto(records, incoming, { mode = 'auto', now = nowIso() } = {}) {
   if (!isObj(incoming) || typeof incoming.text !== 'string' || !incoming.text.trim()) throw new KnowledgeError('upsert needs --text');
+  if (!isObj(incoming.source) || !SOURCE_BY.includes(incoming.source.by)) throw new KnowledgeError(`upsert needs source.by: "operator" (the operator's own rule) or "agent" (an agent's report: logged as a lesson, never a record), e.g. --source '{"by":"operator"}'`);
+  if (incoming.source.by === 'agent') throw new KnowledgeError('an agent report is a lesson, not a record: it goes to the lesson log (knowledge-lessons.jsonl) and never into knowledge.json');
   const taken = new Set(records.filter(isObj).map((r) => r.id));
   const fresh = (extra) => {
     const id = incoming.id || slugFor(incoming.text, taken);
-    const status = incoming.status || (incoming.source?.by === 'agent' ? 'pending' : 'active');
+    const status = incoming.status || 'active';
     const rec = { id, kind: 'rule', scope: { level: 'global' }, triggers: [], enforce: 'inform', ...extra };
     for (const f of OWN_FIELDS) if (incoming[f] !== undefined) rec[f] = incoming[f];
     rec.status = status; rec.valid_from = now;
-    rec.source = incoming.source || { by: 'operator', at: now };
+    rec.source = incoming.source;
     if (!rec.source.at) rec.source = { ...rec.source, at: now };
     return rec;
   };
@@ -456,13 +458,12 @@ export function supersedeIn(records, oldId, newId, { now = nowIso() } = {}) {
   return { id: newId, supersededId: oldId };
 }
 
-export function retireIn(records, id, { now = nowIso(), by } = {}) {
+export function retireIn(records, id, { now = nowIso() } = {}) {
   const r = find(records, id);
   if (!r) throw new KnowledgeError(`no record "${id}"`);
   if (r.status === 'retired') throw new KnowledgeError(`"${id}" is already retired`);
   if (r.status === 'superseded') throw new KnowledgeError(`"${id}" is superseded by "${r.superseded_by}"; retire that one instead`);
   Object.assign(r, { retired_from: r.status || 'active', status: 'retired', valid_to: now });
-  if (by) r.retired_by = by; // 'sweep' = the automatic pending sweep, so a later proposal may reopen it; absent = a person closed it
   return { id };
 }
 

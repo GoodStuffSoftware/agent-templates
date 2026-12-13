@@ -12,7 +12,7 @@ import { PROPOSALS_FILE } from '../scripts/lib/knowledge-cmds/export-public.mjs'
 const PRIVATE = 'zebra-private-app';
 const rec = (o = {}) => ({
   id: 'fmt-first', text: 'Always run the formatter on every changed file before committing the work to the shared branch.', kind: 'rule',
-  enforce: 'inform', status: 'active', scope: { level: 'global' }, triggers: [{ on: 'before-tool', tool: 'Bash', args: 'git commit' }], ...o,
+  enforce: 'inform', source: { by: 'operator' }, status: 'active', scope: { level: 'global' }, triggers: [{ on: 'before-tool', tool: 'Bash', args: 'git commit' }], ...o,
 });
 function seed(records) {
   const file = knowledgePath();

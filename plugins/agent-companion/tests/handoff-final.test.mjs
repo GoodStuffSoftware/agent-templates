@@ -1,7 +1,7 @@
 // The shared reading of "this final message is a planned handoff" (0.36.20): hooks/lib/handoff-final.mjs, used by the SubagentStop hook and release-watch.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { plannedHandoff, createEvidence, bashHandoffNames, bashMdNames, handoffNamesIn, statusOf, plannedFinal, isWorkCall, shellIsWork } from '../hooks/lib/handoff-final.mjs';
+import { plannedHandoff, createEvidence, bashHandoffNames, bashMdNames, psMdNames, handoffNamesIn, statusOf, plannedFinal, isWorkCall, shellIsWork } from '../hooks/lib/handoff-final.mjs';
 
 const own = (...names) => new Set(names);
 const P = 'C:/w/tmp/task-handoff.md';
@@ -114,24 +114,74 @@ test('work after the handoff: a look, git bookkeeping, a push, tidying and a not
   assert.equal(isWorkCall('Agent', {}), true);
 });
 
-test('plannedFinal rule 1: work after the last write to the handoff undoes it; git and a short stale reply do not', () => {
-  const run = (after, later = []) => {
+test('plannedFinal A: the last report declares the handoff and the worker wrote it: a test or tidy-up between the write and the report does not undo it', () => {
+  const closing = 'STATUS: partial. DONE: partial, handoff at /w/a-handoff.md and more words here to be long enough';
+  const run = (between) => {
+    const ev = createEvidence(); feed(ev, wr('w1', '/w/a-handoff.md'), ...between);
+    return plannedFinal({ status: 'partial', reports: [rep(ev, closing)], hitLimit: false, ev });
+  };
+  assert.equal(run([]), true);
+  assert.equal(run([bash('b1', 'node --test tests/a.test.mjs')]), true, 'a test run between the write and the report');
+  assert.equal(run([bash('b1', 'node run.mjs'), wr('w2', '/w/src/a.js'), bash('b2', 'cmd //c rmdir "C:\\w\\node_modules"'), bash('b3', 'git -C /w push origin f')]), true, 'a run, a code edit, a tidy-up and a push before the report');
+  const lab = createEvidence(); feed(lab, wr('w1', '/w/a-handoff.md'), bash('b1', 'npm test'));
+  assert.equal(plannedFinal({ status: 'partial', reports: [rep(lab, 'STATUS: partial.\nHandoff: /w/a-handoff.md')], hitLimit: false, ev: lab }), true, 'a Handoff label counts the same');
+});
+
+test('plannedFinal B: no declaration, but its own limit row and a handoff it wrote: planned only when no work follows the last write', () => {
+  const closing = 'STATUS: partial. I stopped on context. The record has the next steps, longer than a stale reply would be';
+  const run = (after) => {
     const ev = createEvidence(); feed(ev, wr('w1', '/w/a-handoff.md'), ...after);
-    const closing = 'STATUS: partial. Handoff at /w/a-handoff.md and more words here to be long enough';
-    const reports = [rep(ev, closing), ...later.map((t) => rep(ev, t))];
-    return plannedFinal({ status: 'partial', reports, hitLimit: false, ev });
+    return plannedFinal({ status: 'partial', reports: [rep(ev, closing)], hitLimit: true, ev });
   };
   assert.equal(run([]), true);
   assert.equal(run([bash('b1', 'git -C /w push origin f'), bash('b2', 'cat /t/log | tail -3')]), true, 'git and a look after the write');
   assert.equal(run([bash('b1', 'node run.mjs')]), false, 'a program run after the write');
-  assert.equal(run([], ['ok, still waiting']), true, 'a short reply to a wake-up');
-  assert.equal(run([], ['STATUS: partial. Nothing else needed from me, plus a long new report with new results that is longer than the first one']), false, 'a later, longer report');
+  assert.equal(run([wr('w2', '/w/src/a.js')]), false, 'a code edit after the write');
   const ev = createEvidence(); feed(ev, wr('w1', '/w/a-handoff.md'), wr('w2', '/w/a-handoff.md'));
   feed(ev, { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'w2', is_error: true, content: 'no' }] } });
   assert.equal(ev.lastWrite(['a-handoff.md']), 0, 'a failed write is not the last write');
 });
 
-test('plannedFinal rule 2: the worker must have written or extended the file itself; the plugin record alone does not count', () => {
+test('plannedFinal C: work or a new report after the declaring report undoes it; a short reply to a stale wake-up does not', () => {
+  const closing = 'STATUS: partial. DONE: partial, handoff at /w/a-handoff.md and more words here to be long enough';
+  const run = (after, later = []) => {
+    const ev = createEvidence(); feed(ev, wr('w1', '/w/a-handoff.md'));
+    const reports = [rep(ev, closing)]; feed(ev, ...after);
+    for (const t of later) reports.push(rep(ev, t, /^STATUS: done/.test(t) ? 'done' : 'partial'));
+    return plannedFinal({ status: 'partial', reports, hitLimit: false, ev });
+  };
+  assert.equal(run([]), true);
+  assert.equal(run([bash('b1', 'node run.mjs')]), false, 'a program run after the report');
+  assert.equal(run([wr('w2', '/w/src/a.js')]), false, 'a code edit after the report');
+  assert.equal(run([bash('b1', 'git -C /w push origin f'), bash('b2', 'cat /t/log | tail -3')]), true, 'git and a look after the report');
+  assert.equal(run([], ['ok, still waiting']), true, 'a short reply to a wake-up');
+  assert.equal(run([bash('b1', 'npm test')], ['ok, still waiting']), false, 'a short reply, but work came first');
+  assert.equal(run([], ['STATUS: partial. Nothing else needed from me, plus a long new report with new results that is longer than the first one']), false, 'a later, longer report');
+  assert.equal(run([], ['STATUS: done. ok']), false, 'a later report with a new status');
+});
+
+test('the worker\'s own write is seen through a shell variable, a node variable and PowerShell', () => {
+  const sh = 'F="C:/Users/x/.claude/agent-companion/state/auto-handoff/ac-a-1-auto-handoff.md"; ls "$F" && cat >> "$F" <<\'EOF\'\n## Next steps\n- x\nEOF';
+  assert.deepEqual(bashMdNames(sh), ['ac-a-1-auto-handoff.md']);
+  assert.deepEqual(bashMdNames('H=/w/b-handoff.md\nprintf "%s\\n" "- done" >> $H'), ['b-handoff.md']);
+  assert.deepEqual(bashMdNames('cd /w && F=\'/w/c-handoff.md\'; echo hi | tee -a "${F}"'), ['c-handoff.md']);
+  assert.deepEqual(bashMdNames("node -e \"const fs=require('fs'),p='C:/w/d-handoff.md';fs.appendFileSync(p,'x')\""), ['d-handoff.md']);
+  assert.deepEqual(bashMdNames('F=/w/e-handoff.md; cat "$F" | tail -3'), [], 'a read of the file is not a write');
+  assert.deepEqual(bashMdNames('echo $F >> out.txt'), [], 'an unset variable names nothing');
+  assert.deepEqual(psMdNames('$p="C:\\w\\f-handoff.md"; Add-Content $p "`n## Next steps"'), ['f-handoff.md']);
+  assert.deepEqual(psMdNames('Add-Content -Encoding utf8 -Path C:\\w\\g-handoff.md -Value "- x"'), ['g-handoff.md']);
+  assert.deepEqual(psMdNames('Get-Content C:\\w\\h-handoff.md | Select-Object -Last 5'), [], 'a read is not a write');
+  const ev = createEvidence();
+  feed(ev, bash('b1', 'F=/w/i-handoff.md; cat >> "$F" <<\'E\'\nnext\nE'), tu('p1', 'PowerShell', { command: "Add-Content C:\\w\\j-handoff.md 'x'; Stop-Process -Id 4 -Force" }));
+  assert.deepEqual([...ev.written].sort(), ['i-handoff.md', 'j-handoff.md']);
+  assert.equal(ev.workAfter(-1), 0, 'a note into a .md and a stop are not work');
+  const closing = 'STATUS: partial. DONE: partial, handoff at /w/ac-k-auto-handoff.md';
+  const k = createEvidence(); k.addOwn('/w/ac-k-auto-handoff.md');
+  feed(k, bash('b1', 'F=/w/ac-k-auto-handoff.md; cat >> "$F" <<\'E\'\nnext\nE'));
+  assert.equal(plannedFinal({ status: 'partial', reports: [rep(k, closing)], hitLimit: true, ev: k }), true, 'it extended the plugin record through a variable');
+});
+
+test('plannedFinal D: the worker must have written or extended the file itself; the plugin record alone does not count', () => {
   const closing = 'STATUS: partial. Handoff at /w/ac-x-auto-handoff.md';
   const a = createEvidence(); a.addOwn('/w/ac-x-auto-handoff.md'); // named in the plugin's notice, nothing written
   assert.equal(plannedFinal({ status: 'partial', reports: [rep(a, closing)], hitLimit: true, ev: a }), false);
@@ -141,7 +191,7 @@ test('plannedFinal rule 2: the worker must have written or extended the file its
   assert.equal(plannedFinal({ status: 'partial', reports: [rep(c, 'STATUS: partial. DONE: partial, handoff at /w/ac-y-handoff.md')], hitLimit: false, ev: c }), false, 'it declared a file it did not write');
 });
 
-test('plannedFinal rule 3: declared (exact words or a Handoff label) or its own soft/hard/end-block limit row', () => {
+test('plannedFinal E: declared (exact words or a Handoff label) or its own soft/hard/end-block limit row', () => {
   const mk = (tx) => { const ev = createEvidence(); feed(ev, wr('w1', '/w/a-handoff.md')); return { ev, reports: [rep(ev, tx)] }; };
   let x = mk('STATUS: partial. Done what I could; the file is /w/a-handoff.md'); // named only
   assert.equal(plannedFinal({ status: 'partial', reports: x.reports, hitLimit: false, ev: x.ev }), false, 'named only, no limit row');

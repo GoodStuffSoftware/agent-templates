@@ -107,40 +107,40 @@ test('match: ranks records and flags overlap; refuses empty text', withFx(async 
 }));
 
 test('upsert: adds, then updates the same rule; refuses a record without text and an invalid mode', withFx(async () => {
-  const add = await cli('upsert', '--text', 'Always pin the runtime version in the CI workflow files.', '--id', 'pin-runtime', '--triggers', JSON.stringify([{ on: 'prompt', match: 'workflow' }]));
+  const add = await cli('upsert', '--source', '{"by":"operator"}', '--text', 'Always pin the runtime version in the CI workflow files.', '--id', 'pin-runtime', '--triggers', JSON.stringify([{ on: 'prompt', match: 'workflow' }]));
   assert.equal(add.code, 0);
   assert.match(add.out, /^added pin-runtime/);
   assert.equal(read().length, 1);
-  const again = await cli('upsert', '--text', 'Always pin the runtime version in the CI workflow files.', '--id', 'pin-runtime', '--triggers', JSON.stringify([{ on: 'prompt', match: 'workflow' }]));
+  const again = await cli('upsert', '--source', '{"by":"operator"}', '--text', 'Always pin the runtime version in the CI workflow files.', '--id', 'pin-runtime', '--triggers', JSON.stringify([{ on: 'prompt', match: 'workflow' }]));
   assert.equal(again.code, 0);
   assert.match(again.out, /^updated pin-runtime/);
   assert.equal(read().filter((r) => r.status === 'active').length, 1);
-  const noText = await cli('upsert', '--id', 'x-y');
+  const noText = await cli('upsert', '--source', '{"by":"operator"}', '--id', 'x-y');
   assert.equal(noText.code, 1);
   assert.match(noText.err, /^upsert:/);
-  assert.equal((await cli('upsert', '--text', 'x', '--mode', 'weird')).code, 1);
+  assert.equal((await cli('upsert', '--source', '{"by":"operator"}', '--text', 'x', '--mode', 'weird')).code, 1);
   assert.equal(read().length, 1);
 }));
 
 test('upsert: refuses a trigger, unless or after.unless that does not compile (naming the field); a long or slow regex is saved', withFx(async () => {
   const text = 'Always pin the runtime version in the CI workflow files.';
-  const bad = await cli('upsert', '--text', text, '--id', 'bad-trig', '--triggers', JSON.stringify([{ on: 'prompt', match: '(' }]));
+  const bad = await cli('upsert', '--source', '{"by":"operator"}', '--text', text, '--id', 'bad-trig', '--triggers', JSON.stringify([{ on: 'prompt', match: '(' }]));
   assert.equal(bad.code, 1);
   assert.match(bad.err, /triggers\[0\]\.match does not compile/);
-  const badUnless = await cli('upsert', '--text', text, '--id', 'bad-unless', '--triggers', JSON.stringify([{ on: 'prompt', match: 'workflow' }]), '--unless', '(');
+  const badUnless = await cli('upsert', '--source', '{"by":"operator"}', '--text', text, '--id', 'bad-unless', '--triggers', JSON.stringify([{ on: 'prompt', match: 'workflow' }]), '--unless', '(');
   assert.equal(badUnless.code, 1);
   assert.match(badUnless.err, /unless does not compile/);
   assert.equal(existsSync(knowledgePath()) ? read().length : 0, 0, 'nothing was saved');
-  const slow = await cli('upsert', '--text', text, '--id', 'slow-trig', '--triggers', JSON.stringify([{ on: 'prompt', match: '(a+)+$' }]));
+  const slow = await cli('upsert', '--source', '{"by":"operator"}', '--text', text, '--id', 'slow-trig', '--triggers', JSON.stringify([{ on: 'prompt', match: '(a+)+$' }]));
   assert.equal(slow.code, 0, slow.err);
-  const long = await cli('upsert', '--text', 'Pin every dependency version in the lockfile before a release is cut.', '--id', 'long-trig', '--triggers', JSON.stringify([{ on: 'prompt', match: 'a'.repeat(6000) }]));
+  const long = await cli('upsert', '--source', '{"by":"operator"}', '--text', 'Pin every dependency version in the lockfile before a release is cut.', '--id', 'long-trig', '--triggers', JSON.stringify([{ on: 'prompt', match: 'a'.repeat(6000) }]));
   assert.equal(long.code, 0, long.err);
   assert.equal(read().length, 2);
 }));
 
 test('upsert: refuses and leaves an invalid-JSON store untouched', withFx(async () => {
   const file = seed('{ broken');
-  const r = await cli('upsert', '--text', 'Something worth remembering about releases.', '--id', 'rel-note', '--triggers', JSON.stringify([{ on: 'prompt', match: 'release' }]));
+  const r = await cli('upsert', '--source', '{"by":"operator"}', '--text', 'Something worth remembering about releases.', '--id', 'rel-note', '--triggers', JSON.stringify([{ on: 'prompt', match: 'release' }]));
   assert.equal(r.code, 1);
   assert.equal(readFileSync(file, 'utf8'), '{ broken');
 }));

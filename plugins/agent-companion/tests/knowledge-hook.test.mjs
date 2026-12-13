@@ -15,7 +15,7 @@ const ADVISORY = 'hooks/advisory-b.mjs';
 const BEFORE = 'hooks/subagent-context.mjs';
 const CAPTURE = 'hooks/knowledge-capture.mjs';
 const MODE_ENV = 'CLAUDE_PLUGIN_OPTION_KNOWLEDGE_ACTIONS';
-const base = { kind: 'rule', scope: { level: 'global' }, status: 'active', enforce: 'remind' };
+const base = { kind: 'rule', scope: { level: 'global' }, status: 'active', enforce: 'remind', source: { by: 'operator', at: '2026-12-01T00:00:00.000Z' } };
 const RECORDS = [
   { ...base, id: 'on-start', text: 'START-TEXT start of session note', triggers: [{ on: 'session-start' }], enforce: 'inform' },
   { ...base, id: 'on-prompt', text: 'PROMPT-TEXT mind the frobnicate step', triggers: [{ on: 'prompt', match: 'frobnicate' }] },

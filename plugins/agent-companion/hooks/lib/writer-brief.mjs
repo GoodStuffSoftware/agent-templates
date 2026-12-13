@@ -72,9 +72,9 @@ export function buildWriterClause(type, role, brief = '') {
 // addition (a per-project standard command list) is one more entry. Keep the whole clause near 300 chars.
 export const WORKTREE_MARKER = '[agent-companion: worktree]';
 export const WORKTREE_SENTENCES = [
-  'Commands already run in your worktree: do not cd into it.',
-  'Use git -C only on your own tree.',
-  'Write files with Write, never with heredocs.',
+  'Commands already run in your worktree: never cd into it.',
+  'Give git its own call: no cd, ;, variables or $( ) beside it, and git -C only on your own tree.',
+  'No heredocs (<<), not even for a short script: one in five is refused here. Save the script with Write, then run it.',
   'Run a heavy command (install, build, test suite) as one plain command so the queue can wrap it.',
 ];
 
