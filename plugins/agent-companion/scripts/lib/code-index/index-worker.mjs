@@ -5,7 +5,8 @@
 // heartbeat is older than 15 minutes is broken; the holder refreshes the lock's timestamp as batches finish), drops to below-normal priority, runs the job through indexer.mjs and removes the lock.
 // Large passes (kinds build and views) go through the machine resource queue when it is present (box:4, label code-index); small ones run directly.
 //
-// Job: { kind: 'view' | 'views' | 'paths' | 'build', root?, roots?, paths?, searchRoots?, excludes?, retry? }
+// Job: { kind: 'view' | 'views' | 'paths' | 'build' | 'refill', root?, roots?, paths?, searchRoots?, excludes?, retry?, budgetMs?, chain? }
+//   refill -> gives files stored without symbols their symbols (grammars.mjs installs the parser first); see runRefill
 //   view  -> reindexView(root);  views -> reindexView for each of roots (the sweep's full passes; the lock is taken and released per root);  paths -> reindexPaths(root, paths);  build -> reindexRoots(searchRoots)
 // Queued kinds are single-flight through a pending marker taken before the spawn, so waiting in the queue counts as running. views has one
 // marker; a build has one per root set, so a queued build of one repo does not turn away the first build of another.
@@ -19,7 +20,8 @@ import { createHash } from 'node:crypto';
 import { constants as osConstants, setPriority } from 'node:os';
 import { stateRootPath, opt } from '../../../hooks/lib/context.mjs';
 import { codeIndexDir, openCodeDb, closeDb, sqliteAvailable, takeLock, dropLock, lockHolder, lockPath, touchLock, adoptLock, breakStale, viewTokenizerStale, LOCK_STALE_MS } from './db.mjs';
-import { reindexView, reindexPaths, reindexRoots } from './indexer.mjs';
+import { reindexView, reindexPaths, reindexRoots, refillBatch, refillCounts, REFILL_BATCH } from './indexer.mjs';
+import { ensureGrammarsBackoff, grammarStatus } from './grammars.mjs';
 import { removeLegacyCodeGraph } from './sweep.mjs';
 import { normPath, readHead } from './repos.mjs';
 
@@ -38,12 +40,12 @@ function log(line) {
 }
 
 /** Load the parser from parse.mjs when it exists and works; null (identifiers only) otherwise. */
-export async function loadParser() {
+export async function loadParser({ dir } = {}) {
   try {
     const mod = await import('./parse.mjs');
     if (typeof mod.parseFile !== 'function') return null;
     // L6 contract: parseFile(text, {language, path}) -> Promise<{ language, parse, parser, symbols, refs, idents }>, never throws.
-    return { name: 'parse.mjs', parse: ({ path, text, lang }) => mod.parseFile(text, { language: lang, path }) };
+    return { name: 'parse.mjs', parse: ({ path, text, lang }) => mod.parseFile(text, { language: lang, path, ...(dir ? { dir } : {}) }) };
   } catch { return null; }
 }
 
@@ -61,7 +63,7 @@ export function queueScript(env = process.env) {
 /** What to spawn for a job file: through the queue for a build or the sweep's whole-view passes when it is present, else node directly. */
 export function planWorker(jobFile, job, env = process.env) {
   const direct = [SELF, '--job', jobFile];
-  const q = job.kind === 'build' || job.kind === 'views' ? queueScript(env) : null;
+  const q = job.kind === 'build' || job.kind === 'views' || job.kind === 'refill' ? queueScript(env) : null;
   if (q) {
     return { queued: true, file: process.execPath, args: [q, 'run', '--resource', `box:${QUEUE_BOX_UNITS}`, '--label', 'code-index', '--', process.execPath, ...direct] };
   }
@@ -74,7 +76,7 @@ export function planWorker(jobFile, job, env = process.env) {
 // exclusive create BEFORE it spawns, so two callers cannot both pass. It names the spawner first and the spawned process (the queue
 // wrapper, which lives from queue entry to job end, or the worker itself) once the spawn returns. The worker removes it on exit (only
 // when the token is still its own); a marker whose pid is gone, or that is older than PENDING_MAX_MS (a recycled pid), is stale.
-export const PENDING_KINDS = ['views', 'build'];
+export const PENDING_KINDS = ['views', 'build', 'refill'];
 export const PENDING_MAX_MS = 4 * 3600 * 1000;
 // `scope` narrows a marker to one piece of work (a build's root set); views has none.
 export const pendingPath = (kind, scope = '') => join(codeIndexDir(), `pending-${kind}${scope ? `-${scope}` : ''}.json`);
@@ -139,14 +141,14 @@ export function releasePending(p) {
 /**
  * Start a worker detached and hidden and return at once. Single-flight: when the lock is held nothing starts (build, view, paths),
  * and a queued kind (views, build) also refuses while an earlier worker of that kind (for a build: of the same root set) is still queued or running ('pending').
- * A views job does not look at the lock: it takes the lock per root, so a held lock only delays it.
+ * A views or refill job does not look at the lock: it takes the lock per root or per batch, so a held lock only delays it.
  * Returns { started, reason, queued?, jobFile? }.
  */
 export function startWorker(job, { env = process.env } = {}) {
   let pending = null;
   try {
     if (!sqliteAvailable()) return { started: false, reason: 'no-sqlite' };
-    if (job.kind !== 'views' && lockHolder()) return { started: false, reason: 'locked' };
+    if (job.kind !== 'views' && job.kind !== 'refill' && lockHolder()) return { started: false, reason: 'locked' };
     if (PENDING_KINDS.includes(job.kind)) {
       pending = claimPending(job.kind, Date.now(), pendingScope(job));
       if (!pending) return { started: false, reason: 'pending' };
@@ -194,7 +196,7 @@ async function runViews(job, opts) {
   try {
     try { setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch { /* best effort */ }
     db = openCodeDb(opts.dbPath ? { path: opts.dbPath } : {});
-    const parser = opts.parser !== undefined ? opts.parser : await loadParser();
+    const parser = opts.parser !== undefined ? opts.parser : await loadParser({ dir: opts.grammars?.dir });
     const firstProjects = job.firstProjects || String(opt('code_index_projects', '')).split(/[,;\s]+/).filter(Boolean);
     const o = { parser, excludes: job.excludes || '', retry: !!job.retry, firstProjects, onProgress: () => touchLock(db) };
     const wait = Number(job.lockWaitMs ?? opts.lockWaitMs ?? VIEWS_LOCK_WAIT_MS);
@@ -225,26 +227,118 @@ async function runViews(job, opts) {
 }
 
 /**
+ * Fetch the tree-sitter runtime and grammars that are missing. This is the one place the build path installs them: the worker runs it, so
+ * no hook waits on a download. At most one fetch at a time across processes, and after a failure (offline, bad hash) the next try waits
+ * 10 minutes, doubling to a 6 hour cap (grammars.mjs). A caller that supplies its own parser (tests) skips it; opts.grammars passes
+ * options through to ensureGrammarsBackoff, opts.grammars === false switches it off.
+ */
+export async function grammarStep(opts = {}) {
+  if (opts.parser !== undefined || opts.grammars === false) return null;
+  try {
+    const r = await ensureGrammarsBackoff(opts.grammars || {});
+    if (r.ran) {
+      const fails = Object.entries(r.failed).map(([k, v]) => `${k}: ${String(v).slice(0, 80)}`).join('; ');
+      log(`grammars: ${r.reason}${r.installed.length ? `, installed ${r.installed.join(',')}` : ''}${fails ? `, failed (${fails}); next try ${r.nextAt ? new Date(r.nextAt).toISOString() : 'soon'}` : ''}`);
+    }
+    return r;
+  } catch { return null; }
+}
+
+/** Rows of symbol work a refill could take right now (0 when no grammar is installed). Read-only; never throws. */
+export function refillPending(opts = {}) {
+  let db;
+  try {
+    const st = grammarStatus({ dir: opts.grammars?.dir });
+    if (!st.languages.length) return 0;
+    db = openCodeDb({ readOnly: true, ...(opts.dbPath ? { path: opts.dbPath } : {}) });
+    return refillCounts(db, st.languages).pending;
+  } catch { return 0; } finally { closeDb(db); }
+}
+
+/** Start the refill worker when there is work for it. Single-flight (a pending marker), so every caller may ask. */
+export function kickRefill(opts = {}) {
+  try {
+    if (!refillPending(opts)) return { started: false, reason: 'nothing-to-fill' };
+    return startWorker({ kind: 'refill' }, opts);
+  } catch (e) { return { started: false, reason: `failed:${String(e?.message || e).slice(0, 80)}` }; }
+}
+
+export const REFILL_BUDGET_MS = 5 * 60 * 1000;   // one refill job; the next one is chained while there is progress
+export const REFILL_CHAIN_MAX = 40;              // at most this many chained jobs from one kick (about 3 hours of work)
+export const REFILL_LOCK_WAIT_MS = 60_000;
+
+/**
+ * Give files stored without symbols their symbols, in batches. The store lock is taken per batch (REFILL_BATCH rows), never held across
+ * batches, so a build or catch-up gets in between. Stops at job.budgetMs. Returns { ran, results: [{ files, ...}], remaining, progress }.
+ * Per content row, not per view: a file shared by many worktrees is parsed once.
+ */
+async function runRefill(job, opts) {
+  const lp = opts.lockPath || lockPath();
+  let db;
+  try {
+    try { setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch { /* best effort */ }
+    const parser = opts.parser !== undefined ? opts.parser : await loadParser({ dir: opts.grammars?.dir });
+    const st = grammarStatus({ dir: opts.grammars?.dir });
+    if (!parser || !st.languages.length) return { ran: true, results: [], remaining: 0, progress: 0, reason: 'no-grammars' };
+    db = openCodeDb(opts.dbPath ? { path: opts.dbPath } : {});
+    const budget = Number(job.budgetMs ?? opts.budgetMs ?? REFILL_BUDGET_MS);
+    const limit = Number(job.batch ?? opts.batch ?? REFILL_BATCH);
+    const wait = Number(opts.lockWaitMs ?? REFILL_LOCK_WAIT_MS);
+    const t0 = Date.now();
+    const tot = { files: 0, failed: 0, symbols: 0, batches: 0 };
+    let remaining = refillCounts(db, st.languages).pending;
+    while (remaining > 0 && Date.now() - t0 < budget) {
+      const deadline = Date.now() + wait;
+      let held = takeLock({ kind: 'refill' }, lp);
+      while (!held && Date.now() < deadline) { await sleep(100); held = takeLock({ kind: 'refill' }, lp); }
+      if (!held) { log('refill: index lock busy, stopping until the next kick'); break; }
+      const undo = adoptLock(db, lp);
+      let r;
+      try { r = await refillBatch(db, { parser, languages: st.languages, limit }); }
+      finally { undo(); dropLock(lp); }
+      tot.files += r.filled; tot.failed += r.failed; tot.symbols += r.symbols; tot.batches++;
+      if (!r.picked) break;
+      remaining = refillCounts(db, st.languages).pending;
+      await sleep(opts.gapMs ?? VIEWS_GAP_MS);
+    }
+    return { ran: true, results: [{ files: tot.files, failed: tot.failed, symbols: tot.symbols, batches: tot.batches, ms: Date.now() - t0 }], remaining, progress: tot.files + tot.failed };
+  } catch (e) {
+    log(`job refill failed: ${String(e?.message || e).slice(0, 200)}`);
+    return { ran: false, reason: `failed:${String(e?.message || e).slice(0, 120)}` };
+  } finally { closeDb(db); }
+}
+
+/**
  * Run a job in this process under the store lock (the worker body; also callable directly by tests and the CLI).
  * opts.parser overrides the parse.mjs lookup. Returns { ran, reason?, results? }.
  */
 export async function runJob(job, opts = {}) {
   if (!sqliteAvailable()) return { ran: false, reason: 'no-sqlite' };
-  if (job.kind === 'views') return runViews(job, opts);
+  // Grammars first for the passes that parse many files (a build, whole-view passes, a refill); after the job for the small ones (an edit's
+  // catch-up must not wait for a download). Either way it runs before the store lock is taken, so a download never holds the lock.
+  const fetchFirst = job.kind === 'build' || job.kind === 'views' || job.kind === 'refill';
+  let fetched = fetchFirst ? await grammarStep(opts) : null;
+  const finish = async (r) => {
+    if (!fetchFirst) fetched = await grammarStep(opts);
+    if (r && fetched && fetched.installed && fetched.installed.length) r.grammarsInstalled = fetched.installed;
+    return r;
+  };
+  if (job.kind === 'refill') return runRefill(job, opts);
+  if (job.kind === 'views') return finish(await runViews(job, opts));
   if (!takeLock({ kind: job.kind }, opts.lockPath)) return { ran: false, reason: 'locked' };
   let db;
   try {
     try { setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch { /* best effort */ }
     db = openCodeDb(opts.dbPath ? { path: opts.dbPath } : {});
     adoptLock(db, opts.lockPath || lockPath()); // this process holds the lock: the indexer's own write locks join it
-    const parser = opts.parser !== undefined ? opts.parser : await loadParser();
+    const parser = opts.parser !== undefined ? opts.parser : await loadParser({ dir: opts.grammars?.dir });
     const firstProjects = job.firstProjects || String(opt('code_index_projects', '')).split(/[,;\s]+/).filter(Boolean);
     const o = { parser, excludes: job.excludes || '', retry: !!job.retry, firstProjects, onProgress: () => touchLock(db) };
     let results;
     if (job.kind === 'paths') results = [await reindexPaths(db, job.root, job.paths || [], o)];
     else if (job.kind === 'build') { removeLegacyCodeGraph(db); results = await reindexRoots(db, job.searchRoots || [], o); }
     else results = [await reindexView(db, job.root, o)];
-    return { ran: true, results };
+    return await finish({ ran: true, results });
   } catch (e) {
     log(`job ${job.kind} failed: ${String(e?.message || e).slice(0, 200)}`);
     return { ran: false, reason: `failed:${String(e?.message || e).slice(0, 120)}` };
@@ -262,8 +356,16 @@ async function main(argv) {
   let r;
   try { r = await runJob(job); } finally { releasePending(job.pending); }
   const done = (r.results || []).reduce((n, x) => n + (x.files || 0), 0);
-  log(`job ${job.kind}: ${r.ran ? `done, ${r.results.length} view(s), ${done} file(s)` : `skipped (${r.reason})`}`);
+  if (job.kind === 'refill') log(`job refill: ${r.ran ? `${r.reason || 'done'}, ${r.results.map((x) => `${x.files} file(s) filled, ${x.failed} left without symbols, ${x.symbols} symbol(s), ${x.batches} batch(es), ${x.ms} ms`).join('')}${r.remaining ? `; ${r.remaining} still waiting` : ''}` : `skipped (${r.reason})`}`);
+  else log(`job ${job.kind}: ${r.ran ? `done, ${r.results.length} view(s), ${done} file(s)` : `skipped (${r.reason})`}`);
   try { unlinkSync(jobFile); } catch { /* gone */ }
+  // Next work, after this worker's marker is gone: a refill continues while it makes progress (capped chain); a build or a fresh grammar
+  // install asks for one. Both go through the single-flight marker, so concurrent workers start at most one.
+  try {
+    if (job.kind === 'refill') {
+      if (r.ran && r.remaining > 0 && r.progress > 0 && (job.chain || 0) < REFILL_CHAIN_MAX) startWorker({ kind: 'refill', chain: (job.chain || 0) + 1 });
+    } else if (r.ran && (job.kind === 'build' || job.kind === 'views' || r.grammarsInstalled)) kickRefill();
+  } catch { /* fail open */ }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

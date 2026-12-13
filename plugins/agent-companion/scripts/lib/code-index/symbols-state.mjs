@@ -1,0 +1,43 @@
+// Whether the index has symbols (definitions, outline, references), and if not, why. A silent zero hid a fault in 0.36.18: every file was stored
+// as identifiers only because the parser was never installed, and `search --kind def` answered "no match" as if the name did not exist.
+// Read-only: counts rows and reads the grammar folder; no network, no writes.
+import { grammarStatus } from './grammars.mjs';
+import { refillCounts } from './indexer.mjs';
+
+const when = (ms) => {
+  const s = Math.round((ms - Date.now()) / 1000);
+  if (s <= 0) return 'at the next build';
+  return s < 5400 ? `in ${Math.max(1, Math.round(s / 60))} min` : `in ${Math.round(s / 3600)} h`;
+};
+
+/**
+ * { state, files, withSymbols, symbols, pending, waiting, tried, missing, text, hint }
+ * state: 'none' (no parsed-language files indexed), 'off' (no parser installed), 'partial' (some grammars missing),
+ *        'filling' (parser installed, old files still being given symbols), 'on'.
+ * text is the one status line; hint is the one-line note for an empty def, refs or outline answer ('' when symbols are fine).
+ */
+export function symbolsState(db, { dir } = {}) {
+  const g = grammarStatus({ dir });
+  const c = refillCounts(db, g.languages);
+  const withSymbols = Number(db.prepare("SELECT COUNT(*) AS n FROM content WHERE parse = 'ok'").get().n);
+  const symbols = Number(db.prepare('SELECT COUNT(*) AS n FROM symbol').get().n);
+  const base = { withSymbols, symbols, pending: c.pending, waiting: c.waiting, tried: c.tried, missing: g.missing, installed: g.languages, errors: g.state.errors, nextTry: g.state.nextAt || 0 };
+  const err = Object.entries(g.state.errors).map(([k, v]) => `${k}: ${String(v).slice(0, 80)}`).join('; ');
+  const retry = g.state.nextAt ? `next download try ${when(g.state.nextAt)}` : 'the next build downloads them';
+  if (!withSymbols && !c.pending && !c.waiting) return { ...base, state: 'none', text: 'symbols: none yet (no source files in a supported language are indexed)', hint: '' };
+  if (!g.runtime || !g.languages.length) {
+    const why = err || 'the parser has not been downloaded yet';
+    return { ...base, state: 'off', text: `symbols: OFF, parser not installed (${why}); ${retry}. ${c.waiting} file(s) wait for it. Text and file search work; definitions, outline and references find nothing until then`,
+      hint: `note: symbols are off (parser not installed${err ? `: ${err}` : ''}); an empty definition answer here means nothing. Use --kind text or grep` };
+  }
+  const miss = g.missing.filter((m) => m !== 'runtime');
+  if (c.pending > 0) {
+    return { ...base, state: 'filling', text: `symbols: filling in the background, ${withSymbols} file(s) done, ${c.pending} to go${miss.length ? `; no grammar yet for ${miss.join(', ')} (${retry})` : ''}. Definition and outline answers cover only the finished files for now`,
+      hint: `note: symbols are still filling (${c.pending} file(s) to go); a missing definition may just not be indexed yet. Try --kind text` };
+  }
+  if (miss.length) {
+    return { ...base, state: 'partial', text: `symbols: on for ${g.languages.join(', ')}; no grammar yet for ${miss.join(', ')}${err ? ` (${err})` : ''}; ${retry}. ${c.waiting} file(s) wait`,
+      hint: c.waiting ? `note: no grammar installed yet for ${miss.join(', ')}; definitions in those languages are not indexed. Try --kind text` : '' };
+  }
+  return { ...base, state: 'on', text: `symbols: on, ${withSymbols} file(s), ${symbols} symbol(s)${c.tried ? `; ${c.tried} file(s) could not be parsed (too large or a parse error) and stay text-only` : ''}`, hint: '' };
+}

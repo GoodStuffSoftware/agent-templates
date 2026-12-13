@@ -645,3 +645,90 @@ function checkAnchorsLocked(db, { repoKey: onlyKey, paths, now = Date.now() } = 
   });
   return tally;
 }
+
+// ---- refill: symbols for files stored without them ----------------------------------------------------------------
+// A file stored as identifiers only (parse 'idents-only' or 'error', with a language in the grammar table) gets its symbols once the
+// runtime and that language's grammar are installed. The work is per CONTENT row (one git blob), not per view: a blob shared by 1,000
+// worktrees is parsed once. The file text is read from any live view that still holds that exact file (same mtime and size as indexed).
+// A row that still cannot be parsed (too large, parse error, no readable file) is stamped content.parser = 'tried:<grammar pkg>@<version>'
+// and left alone until that grammar's pinned version changes, so a hopeless file is not retried on every pass.
+
+export const REFILL_BATCH = 200;
+const TRIED = 'tried:';
+
+/** Marker stamped on a row that could not be parsed with the pinned grammar of `lang`. */
+export function triedMarker(lang) {
+  const cfg = pins();
+  if (cfg) for (const g of Object.values(cfg.grammars)) if (g.languages[lang]) return `${TRIED}${g.package}@${g.version}`;
+  return `${TRIED}${lang}`;
+}
+
+const WITHOUT = "parse IN ('idents-only','error') AND lang IS NOT NULL";
+
+/**
+ * How much symbol work is left. languages: the languages the parser can use now (grammar and runtime installed).
+ * Returns { pending: n, waiting: n, tried: n, byLanguage: {lang: n}, waitingLanguages: [lang] }:
+ * pending = rows a refill can take now, waiting = rows of languages whose grammar is not installed, tried = rows given up on.
+ */
+export function refillCounts(db, languages = []) {
+  const ready = new Set(languages);
+  const out = { pending: 0, waiting: 0, tried: 0, byLanguage: {}, waitingLanguages: [] };
+  const langs = db.prepare(`SELECT lang, COUNT(*) AS n FROM content WHERE ${WITHOUT} GROUP BY lang`).all();
+  const tried = db.prepare(`SELECT COUNT(*) AS n FROM content WHERE ${WITHOUT} AND lang = ? AND parser = ?`);
+  for (const { lang, n } of langs) {
+    if (!ready.has(lang)) { out.waiting += Number(n); out.waitingLanguages.push(lang); continue; }
+    const t = Number(tried.get(lang, triedMarker(lang)).n);
+    out.tried += t;
+    if (Number(n) - t > 0) { out.pending += Number(n) - t; out.byLanguage[lang] = Number(n) - t; }
+  }
+  return out;
+}
+
+/**
+ * One batch: pick up to `limit` rows, parse them (outside any transaction), write the results in one transaction. The caller holds the
+ * store lock for the call. opts: { parser, languages, limit, now }. Returns { picked, filled, failed, symbols }.
+ */
+export async function refillBatch(db, opts = {}) {
+  const { parser, languages = [], limit = REFILL_BATCH, now = Date.now() } = opts;
+  const out = { picked: 0, filled: 0, failed: 0, symbols: 0 };
+  if (!parser || !languages.length) return out;
+  const rows = [];
+  for (const lang of languages) {
+    if (rows.length >= limit) break;
+    rows.push(...db.prepare(`SELECT content_id, oid, lang, size FROM content WHERE ${WITHOUT} AND lang = ? AND COALESCE(parser, '') <> ? ORDER BY content_id LIMIT ?`)
+      .all(lang, triedMarker(lang), limit - rows.length));
+  }
+  const places = db.prepare(`SELECT v.path AS root, vf.path, vf.mtime_ms, vf.size FROM view_file vf JOIN view v ON v.view_id = vf.view_id
+    WHERE vf.content_id = ? AND v.state = 'live' ORDER BY (v.kind = 'main') DESC, v.view_id LIMIT 6`);
+  const jobs = [];
+  for (const c of rows) {
+    out.picked++;
+    let text = null;
+    let path = '';
+    for (const p of places.all(c.content_id)) {
+      try {
+        const st = lstatSync(`${p.root}/${p.path}`);
+        if (!st.isFile() || Math.floor(st.mtimeMs) !== p.mtime_ms || st.size !== p.size) continue;
+        text = readFileSync(`${p.root}/${p.path}`, 'utf8');
+        path = p.path;
+        break;
+      } catch { /* try the next view */ }
+    }
+    if (text === null) { jobs.push({ c, none: true }); continue; }
+    let res = null;
+    let threw = false;
+    try { res = await parser.parse({ path, text, lang: c.lang }); } catch { threw = true; }
+    jobs.push({ c, text, threw, parsed: normalizeParse(res, { lang: c.lang, parserName: parser.name || null }) });
+  }
+  transaction(db, () => {
+    const mark = db.prepare('UPDATE content SET parser = ? WHERE content_id = ?');
+    for (const j of jobs) {
+      if (!j.none && !j.threw && j.parsed.parse === 'ok') {
+        writeContent(db, { oid: j.c.oid, size: j.c.size, text: j.text, parsed: j.parsed, retry: true, now });
+        out.filled++;
+        out.symbols += j.parsed.symbols.length;
+      } else { mark.run(triedMarker(j.c.lang), j.c.content_id); out.failed++; }
+    }
+  });
+  return out;
+}

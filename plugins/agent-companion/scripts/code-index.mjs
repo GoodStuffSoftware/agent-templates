@@ -6,6 +6,7 @@
 //   outline <file> [--symbol NAME] [--json]
 //   grep <grep args> --orig <base64 of the original command>   (rewrite target; any doubt execs the original)
 //   status | plan [--json] | build [--background] [--root P]... | catchup [--cwd P] | sweep [--landed BRANCH] | gc
+//   grammars [--fetch] [--json]      refill [--direct] [--minutes N]      (the parser and the symbols of files indexed without them)
 //   ingest --session ID | --backfill      purge --transcripts
 //   anchor <memory.md> --repo KEY --path P [--symbol S]      anchors check | anchors suggest <memory.md>...
 //   stats [--since 7d] | migrate
@@ -25,7 +26,9 @@ import { sqliteAvailable, openCodeDb, closeDb, codeDbPath, codeIndexDir, transcr
 import { openSearchDb, search, formatSearch, outline, formatOutline } from './lib/code-index/search.mjs';
 import { reindexPaths, checkAnchors, gcOrphanContent } from './lib/code-index/indexer.mjs';
 import { sweepViews, removeLegacyCodeGraph } from './lib/code-index/sweep.mjs';
-import { startWorker, runJob, planWorker, queueScript, loadParser } from './lib/code-index/index-worker.mjs';
+import { startWorker, runJob, planWorker, queueScript, loadParser, kickRefill } from './lib/code-index/index-worker.mjs';
+import { ensureGrammarsBackoff } from './lib/code-index/grammars.mjs';
+import { symbolsState } from './lib/code-index/symbols-state.mjs';
 import { runGrepCommand, dbIndex, runOriginal } from './lib/code-index/grep-compat.mjs';
 import { normPath, hashId, readHead, discoverRepos, listViews, git } from './lib/code-index/repos.mjs';
 import { parseAnchors, readMemoryAnchors, suggestDerivedAnchors, storeFrontmatterAnchors, hash8 } from './lib/code-index/anchors.mjs';
@@ -41,7 +44,7 @@ const csv = (s) => String(s || '').split(/[,;\n]+/).map((x) => x.trim()).filter(
 export function parseArgs(argv) {
   const flags = {}; const pos = [];
   const multi = new Set(['root']);
-  const bool = new Set(['json', 'background', 'backfill', 'transcripts', 'direct']);
+  const bool = new Set(['json', 'background', 'backfill', 'transcripts', 'direct', 'fetch']);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith('--')) {
@@ -376,9 +379,42 @@ async function cmdSweep({ flags }) {
     }
     // "0 view(s)" with every view deferred must not read as "nothing swept": say how many went to the worker, and that a busy lock cut writes short.
     const notes = `${deferred ? `, ${deferred} view(s) deferred to the background pass` : ''}${replayed ? `, ${replayed} landed branch(es) replayed` : ''}${lockBusy ? ', index busy: some writes left for the next sweep' : ''}`;
+    // Files that were stored without symbols (an older build, or a grammar that arrived later): one single-flight background refill for the whole store.
+    const fill = kickRefill();
+    if (fill.started) fullNote += ', symbol refill started in the background';
     out(`sweep: ${r.views.length - deferred} view(s), ${changed} change(s), ${dropped.length} missing view(s) dropped${notes}${fullNote}`);
     row('sweep', { views_dropped: dropped.length, views: r.views.length - deferred, changes: changed, full_passes: fullRoots.length, deferred, ...(replayed ? { landed_replayed: replayed } : {}), ...(lockBusy ? { busy: 1 } : {}) });
   } finally { closeDb(db); }
+  return 0;
+}
+
+// The parser (tree-sitter runtime and grammars) and the symbol refill. Both normally run by themselves from the build and the sweep; these are for looking and for a manual push.
+async function cmdGrammars({ flags }) {
+  if (flags.fetch) {
+    const r = await ensureGrammarsBackoff({ force: true });
+    out(r.reason === 'complete' ? 'grammars: all installed' : `grammars: ${r.reason}${r.installed.length ? `, installed ${r.installed.join(', ')}` : ''}${Object.keys(r.failed).length ? `; failed: ${Object.entries(r.failed).map(([k, v]) => `${k} (${String(v).slice(0, 80)})`).join(', ')}` : ''}`);
+  }
+  if (!sqliteAvailable() || !existsSync(codeDbPath())) { if (!flags.fetch) out('grammars: no index yet; the first build installs them'); return 0; }
+  const db = openSearchDb({ transcripts: false });
+  try {
+    const st = symbolsState(db);
+    out(flags.json ? JSON.stringify(st) : st.text);
+  } finally { closeDb(db); }
+  return 0;
+}
+
+async function cmdRefill({ flags }) {
+  if (!sqliteAvailable() || !existsSync(codeDbPath())) { out('refill: no index'); return 0; }
+  if (flags.direct) {
+    const t0 = Date.now();
+    const r = await runJob({ kind: 'refill', budgetMs: Number(flags.minutes) > 0 ? Number(flags.minutes) * 60000 : undefined });
+    if (!r.ran) { out(`refill skipped (${r.reason})`); return 0; }
+    const x = r.results[0] || {};
+    out(`refill: ${r.reason || 'done'}, ${x.files || 0} file(s) filled, ${x.failed || 0} left text-only, ${x.symbols || 0} symbol(s) in ${Date.now() - t0} ms; ${r.remaining || 0} still to go`);
+    return 0;
+  }
+  const r = kickRefill();
+  out(`refill ${r.started ? 'started in the background' : `not started (${r.reason})`}${r.queued ? ' (queued)' : ''}`);
   return 0;
 }
 
@@ -458,6 +494,7 @@ function cmdStatus({ flags }) {
     });
     if (flags.json) { out(JSON.stringify(lines)); return 0; }
     out(`code index: ${lines.length} view(s), last index ${ago(Number(getMeta(db, 'last_index_at')))}`);
+    try { out(symbolsState(db).text); } catch { /* a status line must not fail the command */ }
     for (const l of lines) out(`${l.repo}@${l.branch} ${l.kind} ${l.files} files ${l.freshness} synced ${l.synced} swept ${l.swept}`);
   } finally { closeDb(db); }
   return 0;
@@ -626,6 +663,8 @@ export async function main(argv) {
       case 'catchup': return await cmdCatchup(a);
       case 'sweep': return await cmdSweep(a);
       case 'gc': return await cmdGc();
+      case 'grammars': return await cmdGrammars(a);
+      case 'refill': return await cmdRefill(a);
       case 'ingest': return await cmdIngest(a);
       case 'purge': return await cmdPurge(a);
       case 'anchor': return cmdAnchor(a);
@@ -633,7 +672,7 @@ export async function main(argv) {
       case 'stats': return cmdStats(a);
       case 'migrate': return cmdMigrate();
       default:
-        out('usage: code-index.mjs search|outline|grep|status|plan|build|catchup|sweep|gc|ingest|purge|anchor|anchors|stats|migrate');
+        out('usage: code-index.mjs search|outline|grep|status|plan|build|catchup|sweep|gc|grammars|refill|ingest|purge|anchor|anchors|stats|migrate');
         return cmd ? 1 : 0;
     }
   } catch (e) {

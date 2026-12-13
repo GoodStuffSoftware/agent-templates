@@ -4,7 +4,7 @@
 // the allow-listed files are extracted (*.wasm and queries/tags.scm from grammars; the listed files from the runtime)
 // into <state>/code-index/grammars/<pkg>@<ver>/. Temp dir then rename; nothing is executed at fetch time.
 // Any failure returns { ok:false, error } so the caller indexes that language identifiers-only and retries next build.
-import { readFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync, openSync, writeSync, closeSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stateDir } from '../../../hooks/lib/context.mjs';
@@ -199,4 +199,131 @@ export async function ensureAll(ids, opts = {}) {
   const grammars = {};
   for (const id of want) grammars[id] = await ensureGrammar(id, { ...opts, cfg });
   return { runtime, grammars };
+}
+
+// ---- what is installed, and the retry rules for fetching the rest ---------------------------------------------------
+// The worker (index-worker.mjs) calls ensureGrammarsBackoff before a build and after the small jobs. It is the only caller outside tests:
+// no hook waits on it. One shared state file and one lock file under the grammars folder keep several sessions and worktrees from fetching
+// at once or in a loop: a failed run (offline, bad hash, 404) sets the next try 10 minutes out, doubling to a 6 hour cap.
+
+export const FETCH_BACKOFF_BASE_MS = 10 * 60 * 1000;
+export const FETCH_BACKOFF_CAP_MS = 6 * 3600 * 1000;
+export const FETCH_LOCK_STALE_MS = 10 * 60 * 1000;
+export const FETCH_BUDGET_MS = 4 * 60 * 1000; // one run stops starting new downloads after this
+const statePath = (root) => join(grammarsRoot(root), 'fetch-state.json');
+const lockPath = (root) => join(grammarsRoot(root), 'fetch.lock');
+const delayFor = (n) => (n > 0 ? Math.min(FETCH_BACKOFF_CAP_MS, FETCH_BACKOFF_BASE_MS * 2 ** (n - 1)) : 0);
+
+/** The fetch state: { failures, lastAttempt, nextAt, errors: {id: message}, lastOk } (zeros when never tried). Never throws. */
+export function readFetchState(dir) {
+  try {
+    const s = JSON.parse(readFileSync(statePath(dir), 'utf8'));
+    return { failures: Number(s.failures) || 0, lastAttempt: Number(s.lastAttempt) || 0, nextAt: Number(s.nextAt) || 0, lastOk: Number(s.lastOk) || 0, errors: s.errors && typeof s.errors === 'object' ? s.errors : {} };
+  } catch { return { failures: 0, lastAttempt: 0, nextAt: 0, lastOk: 0, errors: {} }; }
+}
+
+function writeFetchState(dir, st) {
+  try {
+    mkdirSync(grammarsRoot(dir), { recursive: true });
+    const tmp = `${statePath(dir)}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(st));
+    renameSync(tmp, statePath(dir));
+  } catch { /* best effort: a lost state only costs one more attempt */ }
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+}
+
+function takeFetchLock(dir, now) {
+  const p = lockPath(dir);
+  mkdirSync(grammarsRoot(dir), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(p, 'wx');
+      try { writeSync(fd, JSON.stringify({ pid: process.pid, at: now })); } finally { closeSync(fd); }
+      return true;
+    } catch (e) {
+      if (e?.code !== 'EEXIST') return false;
+      let held = null;
+      try { held = JSON.parse(readFileSync(p, 'utf8')); } catch { /* being written, or junk */ }
+      let fresh = false;
+      if (held) fresh = pidAlive(held.pid) && now - Number(held.at || 0) < FETCH_LOCK_STALE_MS;
+      else { try { fresh = now - statSync(p).mtimeMs < 5000; } catch { fresh = false; } }
+      if (fresh) return false;
+      try { rmSync(p, { force: true }); } catch { return false; }
+    }
+  }
+  return false;
+}
+
+function dropFetchLock(dir) {
+  try {
+    const held = JSON.parse(readFileSync(lockPath(dir), 'utf8'));
+    if (held.pid === process.pid) rmSync(lockPath(dir), { force: true });
+  } catch { /* gone */ }
+}
+
+/**
+ * What is on disk, no network: { runtime: bool, grammars: {id: bool}, languages: [language ids whose grammar and the runtime are ready], missing: [ids], complete, state }.
+ * `languages` is what the parser can actually use now.
+ */
+export function grammarStatus({ cfg = loadPins(), dir } = {}) {
+  const runtime = !!installedRuntime({ cfg, dir });
+  const grammars = {};
+  const languages = [];
+  for (const [id, g] of Object.entries(cfg.grammars)) {
+    const have = !!installedGrammar(id, { cfg, dir });
+    grammars[id] = have;
+    if (have && runtime) languages.push(...Object.keys(g.languages));
+  }
+  const missing = [...(runtime ? [] : ['runtime']), ...Object.keys(grammars).filter((id) => !grammars[id])];
+  return { runtime, grammars, languages, missing, complete: !missing.length, state: readFetchState(dir) };
+}
+
+/**
+ * Fetch what is missing, at most once per backoff window and once at a time across processes. opts: { cfg, dir, now, force, fetchImpl, budgetMs, timeoutMs, tarball (tests) }.
+ * Resolves { ran, reason: 'complete'|'backoff'|'locked'|'fetched'|'failed', installed: [ids newly installed], failed: {id: message}, nextAt?, status }. Never throws.
+ * Failure of one package does not stop the others, except the runtime: without it nothing is usable, so the run ends there.
+ */
+export async function ensureGrammarsBackoff(opts = {}) {
+  const now = opts.now ?? Date.now();
+  try {
+    const cfg = opts.cfg || loadPins();
+    const o = { ...opts, cfg };
+    const before = grammarStatus({ cfg, dir: opts.dir });
+    if (before.complete) return { ran: false, reason: 'complete', installed: [], failed: {}, status: before };
+    if (!opts.force && now < before.state.nextAt) return { ran: false, reason: 'backoff', installed: [], failed: {}, nextAt: before.state.nextAt, status: before };
+    if (!takeFetchLock(opts.dir, now)) return { ran: false, reason: 'locked', installed: [], failed: {}, status: before };
+    const failed = {};
+    const installed = [];
+    try {
+      // Another process may have finished while this one waited for the lock.
+      const again = grammarStatus({ cfg, dir: opts.dir });
+      const budget = opts.budgetMs ?? FETCH_BUDGET_MS;
+      const t0 = Date.now();
+      if (!again.runtime) {
+        const r = await ensureRuntime(o);
+        if (r.ok) installed.push('runtime'); else failed.runtime = r.error;
+      }
+      if (!failed.runtime) {
+        for (const id of Object.keys(cfg.grammars)) {
+          if (again.grammars[id]) continue;
+          if (Date.now() - t0 > budget) { failed[id] = 'time budget used up; next run continues'; continue; }
+          const r = await ensureGrammar(id, o);
+          if (r.ok) installed.push(id); else failed[id] = r.error;
+        }
+      }
+      const bad = Object.keys(failed).length;
+      const st = readFetchState(opts.dir);
+      const next = bad
+        ? { failures: st.failures + 1, lastAttempt: now, nextAt: now + delayFor(st.failures + 1), lastOk: st.lastOk, errors: failed }
+        : { failures: 0, lastAttempt: now, nextAt: 0, lastOk: now, errors: {} };
+      writeFetchState(opts.dir, next);
+      return { ran: true, reason: bad ? 'failed' : 'fetched', installed, failed, nextAt: next.nextAt || undefined, status: grammarStatus({ cfg, dir: opts.dir }) };
+    } finally { dropFetchLock(opts.dir); }
+  } catch (e) {
+    return { ran: false, reason: 'failed', installed: [], failed: { _: String((e && e.message) || e).slice(0, 200) } };
+  }
 }
