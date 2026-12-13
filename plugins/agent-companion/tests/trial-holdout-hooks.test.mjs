@@ -287,10 +287,8 @@ test('writer_split (hooks/spawn-guard.mjs), with the shipped list set: a control
   } finally { fx2.cleanup(); }
 });
 
-// Known fault, reported to the lead, not fixed here: hooks/lib/context.mjs falls back to a holdout_features list that lacks
-// writer_split, so a session that gets no explicit holdout_features is never held out of it, though the manifest default lists it.
-// The smallest fix is to add writer_split to that fallback. todo: it fails today and does not fail the run.
-test('writer_split (hooks/spawn-guard.mjs), with no list set: a session the hash holds out is held out', { todo: 'context.mjs fallback list lacks writer_split' }, () => {
+// With no holdout_features set, the list in hooks/lib/context.mjs decides: writer_split must be on it, as in the manifest default.
+test('writer_split (hooks/spawn-guard.mjs), with no list set: a session the hash holds out is held out', () => {
   const fx = makeFixture();
   try {
     const repo = join(fx.dir, 'demo');

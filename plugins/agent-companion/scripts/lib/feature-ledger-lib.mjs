@@ -86,6 +86,8 @@ export function deprecationVerdict(statuses, { infrastructure = false } = {}) {
   const tail = (n) => statuses.slice(-n);
   if (statuses.length >= 2 && tail(2).every((s) => s === 'negative')) return { candidate: true, reason: 'negative in 2 consecutive periods' };
   if (statuses.length >= 3 && tail(3).every((s) => s === 'unproven' || s === 'no-metric')) return { candidate: true, reason: 'unproven or no-metric in 3 consecutive periods' };
+  // 'cant-tell' (a trial whose sample cannot show the feature's size) is not a loss and not an unproven period: it is in neither chain above
+  if (statuses.length && statuses[statuses.length - 1] === 'cant-tell') return { candidate: false, reason: "the held-out trial can't tell yet; it counts neither for nor against" };
   return { candidate: false, reason: statuses.length ? `${statuses.length} period(s) of history` : 'no history' };
 }
 
@@ -462,6 +464,33 @@ export const LEFT_OUT = {
 // held back. Rows of those sessions (both arms) are void; the stamp comes with the fixed hooks, so no date or version is guessed.
 export const HOLDOUT_ROW_REV_MIN = { git_brief: 2, struggle_detector: 2 };
 
+// When a trial may say that a feature wins or loses. Whole-session usage varies far more than a feature's own cost or saving, so a sample
+// can be too small to show an effect of the size the feature has. The smallest difference a sample can show is the half-width of its 90%
+// interval (a smaller difference stays inside the interval around zero). The size that matters is what the ledger knows of the feature:
+// the larger of its measured cost and its estimated saving per session. With neither, TRIAL_DEFAULT_SIZE of the normal arm's mean (a
+// feature that moves a session's usage by 2% is worth a verdict; the plugin's whole feature cost is of that order). A trial whose
+// smallest visible difference is larger than that size says 'can't tell', never proven or negative, and what it would take: the treated
+// sessions needed (an interval narrows with the square root of the sessions), unless that is more than TRIAL_SANE_FACTOR times the
+// planned sample, which is no plan.
+export const CANT_TELL = 'cant-tell';
+export const TRIAL_DEFAULT_SIZE = 0.02;
+export const TRIAL_SANE_FACTOR = 10;
+export function trialPower({ lo, hi, controlMean, nT, minTreated, size = null }) {
+  const mde = Number.isFinite(lo) && Number.isFinite(hi) ? (hi - lo) / 2 : null;
+  const known = !!(size && size.value > 0);
+  const matter = known ? size.value : Number.isFinite(controlMean) ? Math.abs(controlMean) * TRIAL_DEFAULT_SIZE : null;
+  const powered = mde != null && matter != null && mde <= matter;
+  const raw = mde != null && matter > 0 && nT > 0 ? Math.ceil(nT * (mde / matter) ** 2) : null;
+  const reachable = powered || (raw != null && raw <= TRIAL_SANE_FACTOR * minTreated);
+  return { mde, size: matter, size_source: known ? size.source : 'default', powered, needed_treated: powered ? nT : reachable ? Math.max(raw, nT) : null, reachable };
+}
+const unitsText = (x) => (x == null ? '-' : Math.abs(x) >= 100 ? String(Math.round(x)) : Math.abs(x) >= 1 ? x.toFixed(1) : x.toFixed(2));
+const SIZE_WORDS = { cost: "the feature's measured cost", saving: 'its estimated saving', default: 'the default, 2% of a normal session' };
+function cantTellReason(what, p, nT, nC) {
+  const need = p.needed_treated != null ? `about ${p.needed_treated} held-out sessions would show it` : 'no reachable number of sessions would show it';
+  return `${what}: ${nT} treated, ${nC} control sessions, can't tell: the smallest difference this sample can show is ${unitsText(p.mde)} units per session, the size that matters is ${unitsText(p.size)} (${SIZE_WORDS[p.size_source] || p.size_source}); ${need}`;
+}
+
 const sum = (a) => a.reduce((s, x) => s + x, 0);
 const meanOf = (a) => sum(a) / a.length;
 const varOf = (a) => { if (a.length < 2) return null; const m = meanOf(a); return sum(a.map((x) => (x - m) ** 2)) / (a.length - 1); };
@@ -550,7 +579,7 @@ export function holdoutDifference(sessions, { seed = 11, reps = 400 } = {}) {
 // every pair is listed in `pairs` with its own n and interval. Returns one estimate per feature that has rows.
 // reviews: Map session id -> number of reviewVerdicts rows in the session (the denominator of the review_fix rate). costOf(id): the feature's own
 // cost as % of total usage (netted from an outcome saving; the usage difference is already net of it).
-export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, minTreated = HOLDOUT_MIN, reviews = new Map(), costOf = () => 0 }) {
+export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, minTreated = HOLDOUT_MIN, reviews = new Map(), costOf = () => 0, sizeOf = () => null }) {
   const byFeature = new Map(); // feature -> Map(pair -> { base, mode, first, treated: Set, control: Set })
   const controls = new Map(); // feature -> Map(base -> { pair, first, ids: Set }): a control session ran the feature unchanged, whatever contrast the others were in
   const seen = new Set();
@@ -598,7 +627,7 @@ export function holdoutEstimates({ scan, rows, registry = REGISTRY, total = 0, m
   const out = [];
   for (const [id, pairMap] of byFeature) {
     const reg = registry.find((e) => e.id === id);
-    const pairs = [...pairMap.values()].map((g) => pairEstimate({ scan, g, reg, id, total, minTreated, reviews, costPct: costOf(id) }))
+    const pairs = [...pairMap.values()].map((g) => pairEstimate({ scan, g, reg, id, total, minTreated, reviews, costPct: costOf(id), sizeOf }))
       .sort((a, b) => (b.treated_n + b.control_n) - (a.treated_n + a.control_n) || a.pair.localeCompare(b.pair));
     out.push({ ...pairs[0], pairs });
   }
@@ -632,12 +661,12 @@ function outcomeEstimate({ treated, control, ids, o, reviews, costPct, total, n 
   const net = (x) => (x == null ? null : x - costPct);
   return {
     counter, report_only: !!o.placeholder, kind: rate ? 'rate' : 'count', unit_each: unit, unit_source: measured ? 'measured' : 'registry', treated_n: t.length, control_n: c.length,
-    treated_mean: d.treated_mean, control_mean: d.control_mean, diff: sc(d.diff), lo: sc(d.lo), hi: sc(d.hi),
+    treated_mean: d.treated_mean, control_mean: d.control_mean, control_units: sc(d.control_mean), diff: sc(d.diff), lo: sc(d.lo), hi: sc(d.hi),
     saving: sv, cost_pct: costPct, net: { share_pct: net(sv.share_pct), lo_pct: net(sv.lo_pct), hi_pct: net(sv.hi_pct) },
   };
 }
 
-function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map(), costPct = 0 }) {
+function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map(), costPct = 0, sizeOf = () => null }) {
   const OUT = [['usage', (s) => s.mainUnits + s.subUnits], ['corrections', (s) => s.corrections || 0], ['partials', (s) => s.partials || 0], ['denies', (s) => s.denies || 0]];
   {
     // Each session counts from its own moment (trialView); the others are left out and tallied by reason and arm.
@@ -667,18 +696,23 @@ function pairEstimate({ scan, g, reg, id, total, minTreated, reviews = new Map()
     const dn = driven ? oc.net : { lo_pct: share(u.lo), hi_pct: share(u.hi) }; const dd = driven ? oc.diff : u.diff;
     // A driving rate (review_fix) compares only the sessions that had a review: maturity counts those treated sessions.
     const nT = driven && oc.kind === 'rate' ? oc.treated_n : treated.length; const nC = driven && oc.kind === 'rate' ? oc.control_n : control.length;
-    const mature = nT >= minTreated;
+    const enough = nT >= minTreated;
+    // can the sample show an effect of the size that matters? (trialPower); the driver's own interval, in units per session
+    const drv = driven ? { lo: oc.lo, hi: oc.hi, controlMean: oc.control_units } : { lo: u.lo, hi: u.hi, controlMean: u.control_mean };
+    const power = dd == null ? null : trialPower({ ...drv, nT, minTreated, size: sizeOf(id, control.map((s) => ids.get(s))) });
+    const cant = enough && power && !power.powered;
+    const mature = enough && !cant; // 'mature' = the trial may give a verdict; a trial that cannot tell is not done
     let status = 'unproven'; let reason;
     if (dd == null) reason = `holdout: ${nT} of ${minTreated} treated sessions, ${nC} control, no project has both arms`;
-    else if (!mature) reason = `holdout: ${nT} of ${minTreated} treated sessions, ${nC} control`;
-    else {
+    else if (!enough) reason = `holdout: ${nT} of ${minTreated} treated sessions, ${nC} control`;
+    else if (cant) { status = CANT_TELL; reason = cantTellReason(driven ? `holdout ${oc.counter}` : 'holdout usage', power, nT, nC); } else {
       const what = driven ? `holdout ${oc.counter} saving net of the feature cost` : 'holdout net saving';
       if (dn.lo_pct > 0) { status = 'proven'; reason = `${what}: 90% lower bound above 0`; } else if (dn.hi_pct < 0) { status = 'negative'; reason = `${what}: 90% upper bound below 0`; } else reason = `${what} interval spans 0`;
     }
     if (leftOut.total) reason = `${reason}; left out ${leftOut.total} (${Object.entries(left).map(([k, o]) => `${o.treated + o.control} ${LEFT_OUT[k]}`).join(', ')})`;
     return {
       feature: id, pair: g.pair, base: g.base, mode: g.mode, metric: reg?.saving?.metric || null, benefit_metric: reg?.benefit?.metric || null, first_at: Number.isFinite(g.first) ? new Date(g.first).toISOString() : null,
-      treated_n: treated.length, control_n: control.length, treated_missing: missing, left_out: leftOut, needed: minTreated, mature, status, reason,
+      treated_n: treated.length, control_n: control.length, treated_missing: missing, left_out: leftOut, needed: minTreated, enough_sessions: enough, mature, power, status, reason,
       net: driven ? { per_session: oc.diff, share_pct: oc.net.share_pct, lo_pct: oc.net.lo_pct, hi_pct: oc.net.hi_pct, driver: 'outcome' }
         : { per_session: u.diff, share_pct: share(u.diff), lo_pct: share(u.lo), hi_pct: share(u.hi), driver: 'usage' },
       usage: u, ...(oc ? { outcome: oc } : {}),
@@ -784,8 +818,11 @@ const ciCompare = (sessions, seed) => ciSummary(holdoutDifference(sessions, { se
 // A positive difference (treated minus control) is a saving of the feature: the held-out arm runs without it.
 function ciVerdict(d, nT, nC, minTreated, what) {
   if (d.diff == null) return { status: 'unproven', mature: false, reason: `${what}: ${nT} of ${minTreated} treated sessions, ${nC} control, no project has both arms` };
-  const mature = nT >= minTreated;
-  if (!mature) return { status: 'unproven', mature, reason: `${what}: ${nT} of ${minTreated} treated sessions, ${nC} control` };
+  if (nT < minTreated) return { status: 'unproven', mature: false, reason: `${what}: ${nT} of ${minTreated} treated sessions, ${nC} control` };
+  // the readers compare a measure with no cost or saving of its own in the ledger: the default size (2% of the normal arm's mean) applies
+  const power = trialPower({ lo: d.lo, hi: d.hi, controlMean: d.control_mean, nT, minTreated });
+  if (!power.powered) return { status: CANT_TELL, mature: false, power, reason: cantTellReason(what, power, nT, nC) };
+  const mature = true;
   if (d.lo > 0) return { status: 'proven', mature, reason: `${what}: 90% lower bound above 0` };
   if (d.hi < 0) return { status: 'negative', mature, reason: `${what}: 90% upper bound below 0` };
   return { status: 'unproven', mature, reason: `${what} interval spans 0` };
@@ -972,7 +1009,16 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
   // API reviews (source api-review) never reach the transcript FIX counter, so they stay out of the denominator.
   for (const r of telemetry.reviewVerdicts || []) if (r.session_id && r.source !== 'api-review') (reviews.get(r.session_id) || reviews.set(r.session_id, []).get(r.session_id)).push(Number.isFinite(r._t) ? r._t : Infinity);
   const costOf = (id) => pct([...(cells.get(id)?.values() || [])].reduce((s, r) => s + r.cost, 0), total);
-  const hold = holdoutEstimates({ scan, rows: telemetry.holdout, registry, total, reviews, costOf });
+  // what the ledger knows of a feature's size per session, over the given (control) sessions: the larger of its measured cost and its estimated saving
+  const sizeOf = (id, sids) => {
+    const m = cells.get(id); const ids = (sids || []).filter(Boolean);
+    if (!m || !ids.length) return null;
+    let c = 0; let s = 0;
+    for (const sid of ids) { const r = m.get(sid); if (r) { c += r.cost; s += r.saving; } }
+    c /= ids.length; s /= ids.length;
+    return Math.max(c, s) > 0 ? { value: Math.max(c, s), source: s > c ? 'saving' : 'cost' } : null;
+  };
+  const hold = holdoutEstimates({ scan, rows: telemetry.holdout, registry, total, reviews, costOf, sizeOf });
   const holdOf = new Map(hold.map((h) => [h.feature, h]));
   // L13: the code_index and lesson_recall outcome readers (a missing scan.calls or telemetry reads as no data: unproven)
   const readers = new Map();
@@ -1000,10 +1046,12 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     let verdict = classifyStatus({ saving: e.saving, benefit, net, events: cnt.events });
     const ho = holdOf.get(e.id);
     // 30 or more held-out sessions: the holdout estimate supersedes the estimator. Fewer: status is untouched, the counts show.
+    // A trial that cannot tell (CANT_TELL) is not done and wins or loses nothing: the estimator's verdict stands, and with none of its own the feature reads 'cant-tell'.
     if (ho?.mature) verdict = { status: ho.status, reason: ho.reason };
-    else if (ho && verdict.status === 'unproven') verdict = { status: 'unproven', reason: ho.reason };
+    else if (ho && verdict.status === 'unproven') verdict = { status: ho.status === CANT_TELL ? CANT_TELL : 'unproven', reason: ho.reason };
     const rd = readers.get(e.id);
     if (rd?.mature) verdict = { status: rd.status, reason: rd.reason };
+    else if (rd?.status === CANT_TELL && verdict.status === 'unproven') verdict = { status: CANT_TELL, reason: rd.reason };
     const prior = history[e.id] || [];
     const dep = deprecationVerdict([...prior, verdict.status], { infrastructure: !!e.infrastructure });
     const entry = {

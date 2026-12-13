@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { makeFixture, runHook, readJsonl, realTmpdir, PLUGIN_ROOT } from './helpers.mjs';
 import {
-  opt, resetSettingsHomeCache, setHoldoutSessionForTests, sessionHoldouts, stateRootPath, settingsHomePath, explainOption,
+  opt, resetSettingsHomeCache, setHoldoutSessionForTests, sessionHoldouts, stateRootPath, settingsHomePath, explainOption, HOLDOUT_FEATURES_FALLBACK,
 } from '../hooks/lib/context.mjs';
 import { holdoutFraction, isHeldOut, eligibleFeatures, heldOutFeatures, holdoutChange, clampRate, HOLDOUT_SALT } from '../hooks/lib/holdout.mjs';
 import { REGISTRY, registryProblems } from '../scripts/lib/feature-registry.mjs';
@@ -95,6 +95,17 @@ test('shipped defaults: rate 0.10, the 15 listed features, self_review_parity de
   for (const f of ['checkpoint', 'git_brief', 'knowledge_capture', 'knowledge_check', 'poll_guard', 'question_dialog', 'redo_alert', 'self_review_parity', 'struggle_detector']) assert.ok(list.includes(f), f);
   assert.equal(m.self_review_parity.type, 'boolean');
   assert.equal(m.self_review_parity.default, true);
+});
+
+// The list a session falls back to with no holdout_features set (hooks/lib/context.mjs) and the manifest default are two copies of one list;
+// writer_split was once on only one of them, so no session was ever held out of it by default.
+test('the fallback holdout_features list in context.mjs is the manifest default, id for id', () => {
+  const m = JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).userConfig ?? JSON.parse(readFileSync(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).options;
+  const shipped = m.holdout_features.default.split(',');
+  const fallback = HOLDOUT_FEATURES_FALLBACK.split(',');
+  assert.deepEqual(fallback, shipped);
+  assert.equal(new Set(fallback).size, fallback.length, 'no id twice');
+  assert.ok(fallback.includes('writer_split'));
 });
 
 test('every default holdout_features id is a registry entry with a holdout whose mode differs from the option default', () => {
