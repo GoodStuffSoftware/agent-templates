@@ -313,6 +313,8 @@ export function createRunControl({
     return plan.targets.length;
   }
 
+  function disarm() { if (timer != null) { clearTimer(timer); timer = null; } }
+
   async function runPasses() {
     if (passing || stopped) return;
     passing = true;
@@ -324,16 +326,16 @@ export function createRunControl({
       burst = 0;
       if (!everTargeted && spared.length > 0) { // nothing it may end: the cancel is refused and the job stays controllable
         dropRequest(cancelAt);
-        cancelled = false; cancelAt = null; state = CTL_STATES.refused; refusal = WHY.nothingToEnd; left = [];
+        disarm(); cancelled = false; cancelAt = null; state = CTL_STATES.refused; refusal = WHY.nothingToEnd; left = [];
         log('run-control: cancel refused (' + WHY.nothingToEnd + ')');
         writeCtl(); resolveWaiters(); arm();
         return;
       }
-      settledOnce = true; writeCtl(); resolveWaiters(); return;
+      disarm(); settledOnce = true; writeCtl(); resolveWaiters(); return;
     }
     settledOnce = false;
     if (now() - acceptedAt >= waitMaxMs) { // never kept for ever: report what is left and let the wrapper release
-      gaveUp = true; settledOnce = true;
+      disarm(); gaveUp = true; settledOnce = true;
       log(`run-control: gave up waiting after ${Math.round(waitMaxMs / 1000)} s; ${left.length} process(es) left`);
       writeCtl(); resolveWaiters(); return;
     }
@@ -357,7 +359,7 @@ export function createRunControl({
     if (stopped) return;
     try {
       writeCtl(); // a no-op while nothing changed; after a failed write it makes good what the page missed
-      if (cancelled) { await runPasses(); return; }
+      if (cancelled) { if (passing) arm(); else await runPasses(); return; } // a pass still going: its end arms, but until then this timer is the only thing keeping the wrapper alive
       const v = pendingCancel();
       if (v) {
         const why = whyCancel();
@@ -366,7 +368,7 @@ export function createRunControl({
           // The first reading decides whether anything can be done at all: no reading, nothing ended, state refused.
           const probe = await members();
           if (!probe) refuse(v, WHY.noReading);
-          else { accept(v); await beginCancel(); return; }
+          else { accept(v); arm(); await beginCancel(); return; } // the timer runs through the first pass too
         }
       }
       await checkSlow();

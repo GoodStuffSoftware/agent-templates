@@ -92,7 +92,7 @@ function harness(opts = {}) {
   const slowCalls = [];
   const rc = createRunControl({
     dir, id: 'a1', slowCores: 1, startedAt: T0, helper, job: opts.noJob ? null : { name: 'Local\\ac-test-job' }, platform: opts.platform ?? 'win32',
-    snapshot: async () => { world.reads += 1; return opts.noTable ? null : world.rows.map((r) => ({ ...r })); },
+    snapshot: async () => { world.reads += 1; if (world.gate) await world.gate; return opts.noTable ? null : world.rows.map((r) => ({ ...r })); },
     endProcesses: async (list) => {
       world.calls.push(list.map((e) => e.pid));
       world.onEnd?.();
@@ -594,4 +594,25 @@ test('cancel without the helper and no remembered start times (the helper was al
     timers.shift().fn(); await flush();
     assert.equal(calls.length, 0, 'no start time was ever seen for the remembered pid');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------------------------------------------------------------- a slow pass: one ref-ed timer at all times
+
+test('cancel: while a slow pass runs there is always exactly one timer and it keeps the process alive', async () => {
+  const h = harness();
+  try {
+    h.rc.start(); h.ask();
+    let open; h.world.gate = new Promise((r) => { open = r; });
+    const first = h.fire(); // accepts the cancel; the first pass hangs in the table read
+    await flush();
+    assert.equal(h.rc.cancelled, true);
+    assert.equal(h.timers.length, 1, 'one timer during the first pass');
+    assert.equal(h.timers[0].ref, true, 'ref-ed: the helper handles are not');
+    await h.fire(); // the 2 s timer fires while the pass is still going
+    assert.equal(h.timers.length, 1, 'still exactly one');
+    assert.equal(h.timers[0].ref, true);
+    open(); h.world.gate = null;
+    await first; await flush();
+    assert.ok(h.timers.length <= 1);
+  } finally { h.done(); }
 });

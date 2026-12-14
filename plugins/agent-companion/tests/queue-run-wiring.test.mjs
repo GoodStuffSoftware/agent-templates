@@ -13,7 +13,8 @@ import { tmpdir, cpus } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
-import { makeRateGate, CANCEL_EXIT, waitForControl, giveUpNote } from '../scripts/resource-queue.mjs';
+import { EventEmitter } from 'node:events';
+import { makeRateGate, CANCEL_EXIT, waitForControl, giveUpNote, runUnderQueue } from '../scripts/resource-queue.mjs';
 import { ensureHelper } from '../scripts/lib/win-proc.mjs';
 import { slowCapOf } from '../scripts/lib/resource-rules.mjs';
 import { cancelFile, slowFile, ctlFile } from '../scripts/lib/run-control.mjs';
@@ -332,4 +333,33 @@ test('giveUpNote names what is left after the limit', () => {
   const t = giveUpNote([{ pid: 12, name: 'node.exe' }, { pid: 13, name: 'cmd.exe' }]);
   assert.match(t, /10 minutes/); assert.match(t, /node\.exe/); assert.match(t, /13/);
   assert.equal(giveUpNote([]), null);
+});
+
+// ---------------------------------------------------------------- a throw in the run gives back the Slow down limit
+
+test('a throw in the run gives back the rate limit the job had (rateGate.release in the catch), and the error goes on', async () => {
+  const rateCalls = [];
+  const helper = {
+    snap: async () => [], ports: async () => [], close() {},
+    jobCreate: async () => ({ ok: true, q: { cpuMs: 0, total: 1, active: 1, pids: [process.pid] } }),
+    jobQuery: async () => ({ ok: true, cpuMs: 0, total: 1, active: 1, pids: [process.pid] }),
+    jobRate: async (mode, value) => { rateCalls.push([mode, value]); return { ok: true }; },
+  };
+  let ctx = null;
+  const lease = { id: 'lease1', dir: '', trackable: true, bound: false, off: false, cleared: false, released: false, track() {}, release() { this.released = true; }, checkCleared: () => false, recordActivity() {} };
+  const io = {
+    env: { RESOURCE_QUEUE: '', CI_LOCAL_LOCK: '' }, err: () => {}, platform: 'win32', rules: { cpu: {}, rules: [{ id: 'idle', sampleMs: 15 }] },
+    startHelper: () => helper, snapTtlMs: 15, probeMs: 15,
+    acquire: async (c) => { ctx = c; return lease; },
+    spawn: () => {
+      ctx.jobRate({ weight: 1 }); // the rate step has put the job on a limit by the time the run throws
+      const c = new EventEmitter(); c.pid = 5; c.kill = () => {};
+      c.on = () => { throw new Error('stand-in: the run broke'); };
+      return c;
+    },
+    ledger: { reap: { policy: 'off' } },
+  };
+  await assert.rejects(runUnderQueue({ request: { box: 1, resources: {}, ramMb: 0, limits: {}, monitored: true, reapTree: true, probe: {} }, label: 't', cmd: ['x'] }, io), /the run broke/);
+  assert.deepEqual(rateCalls[0], ['weight', 1], 'the limit was in place');
+  assert.deepEqual(rateCalls.at(-1), ['off', 0], 'and is given back when the run throws');
 });

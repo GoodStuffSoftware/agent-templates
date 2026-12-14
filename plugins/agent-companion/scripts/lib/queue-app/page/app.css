@@ -1,5 +1,8 @@
 /* Resource queue page. Light and dark follow the system setting. No web fonts, no outside files. */
 
+/* An element with the hidden attribute is gone, whatever display a rule below gives its class (the buttons a question replaces, for one). */
+[hidden] { display: none !important; }
+
 :root {
   color-scheme: light dark;
   --bg: #f4f5f7;
