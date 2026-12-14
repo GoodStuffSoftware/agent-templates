@@ -183,7 +183,7 @@ async function viaDispatch(command, { env = {}, session = 'sess-py', drop = [], 
   const fx = makeFixture();
   const set = { AGENT_COMPANION_BASH_TAIL_DIR: join(fx.dir, 'tail-out'), [GATE]: 'off', ...env };
   const saved = {};
-  for (const k of Object.keys(set)) { saved[k] = process.env[k]; process.env[k] = set[k]; }
+  for (const k of Object.keys(set)) { saved[k] = process.env[k]; if (set[k] === undefined) delete process.env[k]; else process.env[k] = set[k]; }
   try {
     const base = pl(command, tool);
     const stdin = JSON.stringify({ ...base, tool_input: { ...base.tool_input, ...input }, session_id: session, cwd: fx.dir, ...extra });
@@ -260,7 +260,7 @@ test('dispatcher: a background call keeps run_in_background and the correction',
 
 test('dispatcher: the resource gate quotes the corrected text, the original is gone; the output cap leaves a heredoc command alone', winOnly, async () => {
   const cmd = `${P} - <<'E'${NL}E${NL}npx vitest run`;
-  const g = await viaDispatch(cmd, { env: { [GATE]: 'rewrite' } });
+  const g = await viaDispatch(cmd, { env: { [GATE]: 'rewrite', AC_RESOURCE_LEASE: undefined } }) // the suite runs inside a queue lease, which switches the gate off;
   assert.equal(g.decision, null);
   assert.match(g.command, /resource-queue|run --class/);
   assert.ok(g.command.includes(`python3 -c '\\'''\\'' <<`) && !g.command.includes(`${P} - <<`), g.command);
