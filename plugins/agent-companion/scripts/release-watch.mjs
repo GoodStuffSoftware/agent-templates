@@ -1550,7 +1550,7 @@ export function statusData(at = S.now(), { version = null, detailPath = null } =
   if (version) versions = versions.filter((v) => v.version === version);
   // A flag whose release cannot be read from what was stored (a check that covered several releases and kept no value per release) is not put under one by guess.
   const unplaced = version ? [] : resolved.filter((x) => x.releaseBasis === 'unplaced').map((x) => ({ id: `?:${x.name}`, kind: x.name, detail: flagDetail(x), since: x.raisedAt ?? flag.openedAt, acknowledged: !!flag.ackedAt }));
-  return { generatedAt: iso(at), detailPath, versions, ...(unplaced.length ? { unplaced } : {}), lastTick: S.readJson(S.paths().tick) };
+  return { generatedAt: iso(at), detailPath, versions, ...(unplaced.length ? { unplaced } : {}) };
 }
 
 // One line per open flag, "<version>: <kind> <detail>", or "no open flags".
@@ -1567,7 +1567,6 @@ export function summaryText(data) {
     return `release ${v.version ?? '?'} installed ${v.installedAt.slice(0, 16)}Z: ${v.state}, ${chk}, ${v.flags.length ? `${v.flags.length} open flag${v.flags.length === 1 ? '' : 's'}` : 'no open flags'}${v.hold ? ', HOLD' : ''}`;
   });
   if (!lines.length) lines.push('no watch armed for this selection');
-  const tl = tickLine(data.lastTick); if (tl) lines.push(tl);
   for (const v of data.versions) for (const f of v.flags) lines.push(`  ${v.version ?? '?'}: ${f.kind} ${f.detail}${f.acknowledged ? ' [answered]' : ''}`);
   for (const f of data.unplaced || []) lines.push(`  ?: ${f.kind} ${f.detail}${f.acknowledged ? ' [answered]' : ''}`);
   return lines.join('\n');
@@ -1596,7 +1595,7 @@ export function main(A = process.argv.slice(2)) {
       const detail = writeStatusDetail(at);
       const data = statusData(at, { version: argOf(A, '--version') || null, detailPath: detail });
       if (A.includes('--json')) console.log(JSON.stringify(data, null, 1));
-      else console.log((A.includes('--flags-only') ? flagsOnlyText(data) : summaryText(data)) + (detail ? '\ndetail: ' + detail : ''));
+      else console.log((A.includes('--flags-only') ? flagsOnlyText(data) : summaryText(data) + (tickLine(S.readJson(S.paths().tick)) ? '\n' + tickLine(S.readJson(S.paths().tick)) : '')) + (detail ? '\ndetail: ' + detail : ''));
       return 0;
     }
     if (cmd === 'held') {

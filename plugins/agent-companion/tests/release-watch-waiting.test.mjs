@@ -135,3 +135,13 @@ test('analyze reads each large log once for three releases', () => {
   assert.ok(m.delegationLead && m.delegationLead.sources.length === 2);
   assert.ok(Object.keys(m.byVersion || {}).length >= 2, 'the per-release blocks ran');
 });
+
+test('status CLI: the default text prints the tick line and the waiting fact', async () => {
+  const { spawnSync } = await import('node:child_process');
+  armed();
+  W.tick({ at: T + 130 * MIN, installed: inst(T, T2), run: quiet });
+  writeFileSync(join(tmp, 'claude', 'plugins', 'installed_plugins.json'), JSON.stringify(inst(T, T2)));
+  const env = { ...process.env, AGENT_COMPANION_FAKE_NOW: iso(T + 131 * MIN) };
+  const r = spawnSync(process.execPath, [join(import.meta.dirname, '..', 'scripts', 'release-watch.mjs'), 'status'], { env, encoding: 'utf8', windowsHide: true });
+  assert.match(r.stdout, /waiting until 12:30Z/); assert.match(r.stdout, /last tick 2026-03-01T12:10Z: \d+ ms, 0 analyses, waiting until 2026-03-01T12:30:00\.000Z/);
+});
