@@ -73,9 +73,10 @@ const markerOf = (wt) => pendingPath('wtview', pendingScope({ kind: 'wtview', ro
 const holdMarker = (wt) => { rmSync(markerOf(wt), { force: true }); const m = claimPending('wtview', Date.now(), pendingScope({ kind: 'wtview', root: wt })); assert.ok(m, 'marker taken'); return () => rmSync(markerOf(wt), { force: true }); };
 const later = (ms, fn) => new Promise((resolve, reject) => { setTimeout(() => { Promise.resolve().then(fn).then(resolve, reject); }, ms); });
 
-test('the wait limit: 6 s by default, an env override in whole milliseconds, 0 turns the wait off, nonsense falls back', () => {
-  assert.equal(NEWVIEW_WAIT_MS, 6000);
-  assert.equal(newViewWaitMs({}), 6000);
+test('the wait limit: 4 s by default, an env override in whole milliseconds, 0 turns the wait off, nonsense falls back', () => {
+  assert.equal(NEWVIEW_WAIT_MS, 4000);
+  assert.equal(newViewWaitMs({}), 4000);
+  assert.equal(newViewWaitMs({}, 6000), 6000, 'outline keeps its longer wait');
   assert.equal(newViewWaitMs({ CODE_INDEX_NEWVIEW_WAIT_MS: '2500' }), 2500);
   assert.equal(newViewWaitMs({ CODE_INDEX_NEWVIEW_WAIT_MS: '0' }), 0);
   assert.equal(newViewWaitMs({ CODE_INDEX_NEWVIEW_WAIT_MS: 'soon' }), 6000);
