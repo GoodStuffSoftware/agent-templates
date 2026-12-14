@@ -693,7 +693,7 @@ test('calibrator CLI: a transcript it cannot read is named in the text and in --
   } finally { fx.cleanup(); _resetPlanWeightsForTests(); }
 });
 
-// --- what --apply writes, what it only proposes, and --accept (fix/weights-propose) --------------------------------------
+// --- what --apply writes, what it only proposes, and --accept (0.36.21) --------------------------------------
 
 const proposalPath = (fx) => join(fx.stateDir, 'state', 'plan-weights-proposal.json');
 const userFile = (fx) => join(fx.stateDir, 'plan-weights.json');

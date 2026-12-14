@@ -18,7 +18,7 @@
 // account has its own plan. Only when TWO OR MORE accounts have tagged samples is the units per 1% fitted PER ACCOUNT over that account's
 // readings and the requests made while it was signed in (the account history), with the model weights in force held fixed. Only windows that
 // opened after the history begins are used. A window that holds a span whose switch time is unknown is left out and counted as unattributed.
-// What --apply does (fix/weights-propose):
+// What --apply does (0.36.21):
 //   Model weights: written by --apply itself, only when the range comes from whole weekly windows (at least MIN_RANGE_WINDOWS), it leaves
 //   out the weight in force, the model has at least MIN_USE_SHARE of a window's units in at least MIN_USE_WINDOWS windows, no transcript
 //   was left unread, and the weight is above zero.
