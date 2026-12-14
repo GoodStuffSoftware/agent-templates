@@ -8,7 +8,8 @@ import { join } from 'node:path';
 import { makeFixture, runHook, runScript } from './helpers.mjs';
 import { stateDir } from '../hooks/lib/context.mjs';
 import { parseUsage } from '../hooks/lib/plan-meter.mjs';
-import { applyPlan, readSamples, dedupeReadings } from '../scripts/calibrate-weights.mjs';
+import { applyPlan, applyAccountPlan, readSamples, dedupeReadings, windowFigures, lastingChange, MIN_WINDOW_READINGS, MIN_WINDOW_PCT, KEEP_PREVIOUS } from '../scripts/calibrate-weights.mjs';
+import { _resetPlanWeightsForTests } from '../hooks/lib/plan-allowance.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
 
 // The real shape of a get_usage result (desktop app, 2026-11-03), trimmed of the context block's detail.
@@ -119,7 +120,7 @@ const SHAPE = {
 };
 const PER_DAY = { sonnet: 3, opus: 2, haiku: 2, fable: 1 };
 const MIX = [{ sonnet: 1, opus: 0.3, haiku: 0.5, fable: 1 }, { sonnet: 0.8, opus: 1.4, haiku: 1.5, fable: 0.3 }, { sonnet: 0.6, opus: 0.8, haiku: 1, fable: 1.5 }, { sonnet: 0.9, opus: 1.8, haiku: 0.4, fable: 0.6 }];
-function history() {
+function history({ dense = false } = {}) {
   const rand = lcg(7);
   const resets = ['2026-10-09T16:00:00.000Z', '2026-10-16T16:00:00.000Z', '2026-10-23T16:00:00.000Z', '2026-10-30T16:00:00.000Z'];
   const reqs = [];
@@ -140,6 +141,7 @@ function history() {
         }
       }
       readings.push({ t: start + d * DAY + 20 * 3600e3, y: Math.round(cum / TRUE_UPP), reset });
+      if (dense) readings.push({ t: start + d * DAY + 12 * 3600e3, y: Math.round(cum / TRUE_UPP), reset }); // all of the day's requests are in by hour 8
     }
   });
   return { reqs, readings };
@@ -160,8 +162,8 @@ function writeTranscript(dir, h) {
 
 // Readings: every other one through the samples file (the sampler's lines), the rest as get_usage results in the transcript;
 // one reading appears in both places seconds apart (must count once).
-function setup(fx, { extraWindow = false, acct = null } = {}) {
-  const h = history();
+function setup(fx, { extraWindow = false, acct = null, dense = false } = {}) {
+  const h = history({ dense });
   const tr = writeTranscript(fx.dir, h);
   const samples = [];
   let i = 0;
@@ -330,4 +332,146 @@ test('calibrator inputs: samples file reads both line shapes; near-identical rea
     const d = dedupeReadings([{ ...r[0] }, { ...r[0], t: r[0].t + 60e3 }, { ...r[0], t: r[0].t + 600e3 }]);
     assert.equal(d.length, 2, 'within 3 minutes is one reading, 10 minutes later is another');
   } finally { fx.cleanup(); }
+});
+
+// --- The lasting-change rule ---------------------------------------------------------------------------------------------
+const WK = 7 * DAY;
+const T0 = Date.parse('2026-11-03T00:00:00Z');
+// rows of one window that open `open` days after T0 and carry the figure `upp` (y = x / upp, Sonnet only), readings n, top reading ~ n*6
+const winRows = (idx, upp, { n = 10, open = idx * 7 + 1 } = {}) => {
+  const win = T0 + open * DAY + WK;
+  return Array.from({ length: n }, (_, k) => {
+    const y = (k + 1) * 6;
+    return { t: win - WK + (k + 1) * 3600e3, y, win, U: { sonnet: y * upp, opus: 0, haiku: 0, fable: 0 }, C: {} };
+  });
+};
+const figs = (list) => windowFigures(list.flatMap((v, i) => winRows(i, v)));
+const IN_FORCE = { value: 28.6, interval: [28.4, 28.8], date: '2026-11-03', status: 'measured' };
+
+test('a window counts only with enough readings and enough of the meter', () => {
+  assert.ok(MIN_WINDOW_READINGS >= 5 && MIN_WINDOW_PCT >= 10);
+  const thin = windowFigures(winRows(0, 25, { n: MIN_WINDOW_READINGS - 1 }));
+  assert.equal(thin[0].counts, false);
+  const low = windowFigures(winRows(0, 25, { n: MIN_WINDOW_READINGS }).map((r) => ({ ...r, y: 1 + r.y / 100, U: { ...r.U, sonnet: (1 + r.y / 100) * 25 } })));
+  assert.equal(low[0].counts, false, 'the meter never got high');
+  const ok = windowFigures(winRows(0, 25));
+  assert.equal(ok[0].counts, true);
+  assert.ok(Math.abs(ok[0].value - 25) < 1e-9);
+  assert.ok(!JSON.stringify(ok).includes('"rows"'), 'rows stay out of the JSON');
+});
+
+test('lasting change: three windows on one side, outside the interval -> applied, fitted over those windows only', () => {
+  const r = lastingChange(figs([28.6, 28.7, 25, 24.8, 25.3]), IN_FORCE);
+  assert.equal(r.apply, true);
+  assert.equal(r.windows, 3, 'the run stops at the window inside the interval');
+  assert.ok(Math.abs(r.value - 25.03) < 0.3, String(r.value));
+  assert.ok(r.interval && r.interval[0] <= r.value && r.value <= r.interval[1]);
+});
+
+test('lasting change: two windows, or one far-off window among good ones, never apply', () => {
+  assert.equal(lastingChange(figs([28.6, 28.6, 28.6, 25, 25]), IN_FORCE).apply, false, 'two');
+  assert.equal(lastingChange(figs([28.6, 28.6, 10, 28.6, 28.6]), IN_FORCE).apply, false, 'one far-off');
+  assert.equal(lastingChange(figs([28.6, 10, 28.6]), IN_FORCE).apply, false, 'one far-off, newest inside');
+});
+
+test('lasting change: three where one is inside the interval, or one on the other side, do not apply', () => {
+  assert.equal(lastingChange(figs([25, 25, 28.6, 25, 25]), IN_FORCE).apply, false, 'one inside breaks the run');
+  assert.equal(lastingChange(figs([25, 25, 25, 28.6]), IN_FORCE).apply, false, 'newest inside');
+  assert.equal(lastingChange(figs([25, 25, 32, 25, 25]), IN_FORCE).apply, false, 'one on the other side breaks the run');
+  assert.equal(lastingChange(figs([25, 32, 25, 25]), IN_FORCE).apply, false, 'two newest only');
+  assert.equal(lastingChange(figs([32, 33, 34]), IN_FORCE).apply, true, 'three above also counts');
+});
+
+test('lasting change: only windows that opened after the date of the figure in force count; thin windows do not', () => {
+  const cur = { ...IN_FORCE, date: '2026-11-20' }; // windows 0..2 open 11-04, 11-11, 11-18: older
+  assert.equal(lastingChange(figs([25, 25, 25, 25, 25]), cur).apply, false, 'only 2 newer');
+  assert.equal(lastingChange(figs([25, 25, 25, 25, 25, 25]), cur).apply, true);
+  const thin = windowFigures([...winRows(0, 25), ...winRows(1, 25), ...winRows(2, 25, { n: 3 })]);
+  assert.equal(lastingChange(thin, IN_FORCE).apply, false, 'a window with too few readings does not count');
+});
+
+test('lasting change: no interval on the figure in force -> a band around it', () => {
+  const cur = { value: 28.6, date: '2026-11-03', status: 'configured' };
+  assert.equal(lastingChange(figs([26, 26, 26]), cur).apply, false, '9% below is inside the band');
+  assert.equal(lastingChange(figs([24, 24, 24]), cur).apply, true);
+});
+
+const ACCT = 'account-test-one-0000';
+const accountOf = (values) => {
+  const rows = values.flatMap((v, i) => winRows(i, v));
+  return { enough: true, n: rows.length, windows: values.length, unattributedWindows: 0, upp: { value: 25, interval: [24, 26] }, perWindow: windowFigures(rows) };
+};
+
+test('hand-set entry: a tighter interval does not replace it, three newer disagreeing windows do; the old entry is kept', () => {
+  const fx = makeFixture();
+  try {
+    _resetPlanWeightsForTests();
+    const hand = { value: 22, status: 'configured', date: '2026-11-03', source: 'by hand' };
+    const current = { cacheReadFactor: { value: 1 }, unitsPerPercent: { value: 28.6, interval: [28.4, 28.8], status: 'measured', date: '2026-11-03' }, unitsPerPercentByAccount: { [ACCT]: hand } };
+    // windows that agree with the hand figure: tighter-way would be possible (no interval in force), but it must not replace it
+    const agree = applyAccountPlan({ [ACCT]: accountOf([22, 22, 22, 22]) }, current, '2026-12-14');
+    assert.deepEqual(agree.patch, {});
+    assert.match(agree.decisions[0].reason, /by hand/);
+    const two = applyAccountPlan({ [ACCT]: accountOf([22, 22, 30, 30]) }, current, '2026-12-14');
+    assert.deepEqual(two.patch, {}, 'two are not enough');
+    const three = applyAccountPlan({ [ACCT]: accountOf([22, 30, 30, 30]) }, current, '2026-12-14');
+    const e = three.patch.unitsPerPercentByAccount[ACCT];
+    assert.ok(Math.abs(e.value - 30) < 0.2);
+    assert.equal(e.status, 'measured');
+    assert.equal(e.date, '2026-12-14');
+    assert.deepEqual(e.previous, [hand]);
+    assert.equal(three.lasting.length, 1);
+    assert.deepEqual({ ...three.lasting[0], from: undefined, to: undefined }, { what: `unitsPerPercentByAccount.${ACCT}`, account: ACCT.slice(0, 8), old: 22, new: e.value, windows: 3, from: undefined, to: undefined });
+  } finally { fx.cleanup(); _resetPlanWeightsForTests(); }
+});
+
+test('a second lasting change keeps both replaced entries, newest first, at most five', () => {
+  const first = { value: 25, interval: [24, 26], status: 'measured', date: '2026-11-03', previous: [{ value: 28.6, interval: [28.4, 28.8], status: 'measured', date: '2026-11-03' }] };
+  const current = { cacheReadFactor: { value: 1 }, unitsPerPercent: IN_FORCE, unitsPerPercentByAccount: { [ACCT]: first } };
+  const r = applyAccountPlan({ [ACCT]: accountOf([32, 32, 32]) }, current, '2026-12-14');
+  const prev = r.patch.unitsPerPercentByAccount[ACCT].previous;
+  assert.equal(prev.length, 2);
+  assert.equal(prev[0].value, 25);
+  assert.equal(prev[1].value, 28.6);
+  assert.deepEqual(Object.keys(prev[0]).sort(), ['date', 'interval', 'status', 'value']);
+  const long = { ...first, previous: Array.from({ length: KEEP_PREVIOUS }, (_, i) => ({ value: 10 + i, status: 'measured' })) };
+  const r2 = applyAccountPlan({ [ACCT]: accountOf([32, 32, 32]) }, { ...current, unitsPerPercentByAccount: { [ACCT]: long } }, '2026-12-14');
+  assert.equal(r2.patch.unitsPerPercentByAccount[ACCT].previous.length, KEEP_PREVIOUS);
+});
+
+test('the global figure follows the same rule (one account, or none), and a hand-set one is not replaced by a tighter interval', () => {
+  const result = (values, upp) => ({ n: 30, windows: values.map(() => ({ used: true })), models: { sonnet: { weight: 1, interval: null } }, upp, perWindow: figs(values) });
+  const tight = { value: 28.6, interval: [28.5, 28.7] };
+  const cur = { cacheReadFactor: { value: 1 }, unitsPerPercent: IN_FORCE };
+  const r = applyPlan(result([25, 25, 25], { value: 25, interval: [24.9, 25.1] }), cur, '2026-12-14');
+  assert.equal(r.lasting.length, 1);
+  assert.equal(r.patch.unitsPerPercent.previous[0].value, 28.6);
+  assert.equal(r.lasting[0].old, 28.6);
+  const hand = { cacheReadFactor: { value: 1 }, unitsPerPercent: { value: 28.6, status: 'assumed', date: '2026-11-03' } };
+  const h1 = applyPlan(result([28.6, 28.6, 28.6], tight), hand, '2026-12-14');
+  assert.equal(h1.patch.unitsPerPercent, undefined, 'not replaced by a tighter interval');
+  assert.match(h1.decisions.find((d) => d.what === 'unitsPerPercent').reason, /by hand/);
+  assert.ok(applyPlan(result([20, 20, 20], tight), hand, '2026-12-14').patch.unitsPerPercent, 'replaced by three newer windows');
+});
+
+test('calibrator CLI: the lasting change is named in one line, "would be applied" without --apply, written (old entry kept) with it', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx, { dense: true });
+    const file = join(fx.stateDir, 'plan-weights.json');
+    mkdirSync(fx.stateDir, { recursive: true });
+    writeFileSync(file, JSON.stringify({ unitsPerPercent: { value: 22, interval: [21.5, 22.5], status: 'measured', date: '2026-10-01' } })); // far from the history's 30
+    const dry = runCal(fx, s);
+    assert.equal(dry.lasting.length, 1, JSON.stringify(dry.lasting));
+    assert.equal(dry.lasting[0].applied, false);
+    assert.equal(dry.lasting[0].old, 22);
+    const text = runScript('scripts/calibrate-weights.mjs', ['--projects', s.projects, '--samples', s.samples, '--boot', '200'], { timeout: 60000 }).stdout;
+    assert.match(text, /Default figure: 22 -> \d+(\.\d)? from \d+ windows \(\d{4}-\d\d-\d\d to \d{4}-\d\d-\d\d\), lasting change would be applied\./);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).unitsPerPercent.value, 22, 'a dry run writes nothing');
+    const wet = runCal(fx, s, ['--apply']);
+    assert.equal(wet.lasting[0].applied, true);
+    const w = JSON.parse(readFileSync(file, 'utf8')).unitsPerPercent;
+    assert.ok(Math.abs(w.value - TRUE_UPP) / TRUE_UPP < 0.1, String(w.value));
+    assert.equal(w.previous[0].value, 22);
+  } finally { fx.cleanup(); _resetPlanWeightsForTests(); }
 });
