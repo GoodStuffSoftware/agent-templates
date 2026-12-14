@@ -72,6 +72,7 @@ export function loadPins(path = CONFIG_PATH) {
 // { language, grammar } for a file extension (".ts"), or null.
 export function languageForExtension(ext, cfg = loadPins()) {
   const e = String(ext || '').toLowerCase();
+  if (e === '.vue') return { language: 'vue', grammar: 'javascript' }; // script blocks only; parse.mjs picks the JavaScript or TypeScript grammar
   for (const [id, g] of Object.entries(cfg.grammars)) {
     for (const [language, l] of Object.entries(g.languages)) if (l.extensions.includes(e)) return { language, grammar: id };
   }
@@ -324,6 +325,7 @@ export function grammarStatus({ cfg = loadPins(), dir } = {}) {
     grammars[id] = have;
     if (have && runtime) languages.push(...Object.keys(g.languages));
   }
+  if (languages.includes('javascript')) languages.push('vue'); // .vue files are parsed with the JavaScript (or TypeScript) grammar
   const missing = [...(runtime ? [] : ['runtime']), ...Object.keys(grammars).filter((id) => !grammars[id])];
   return { runtime, grammars, languages, missing, complete: !missing.length, state: readFetchState(dir) };
 }

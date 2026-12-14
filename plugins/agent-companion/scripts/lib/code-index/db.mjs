@@ -274,6 +274,24 @@ function openRaw(path, { readOnly = false, busyTimeoutMs = 5000 } = {}) {
 }
 
 /**
+ * .vue rows get lang 'vue' so the refill reads them for symbols: rows stored before .vue was a language (lang NULL), and rows an older plugin
+ * version wrote or reset to NULL since (several versions share this store, and an older retry pass rewrites lang). So no once-only mark: at most once
+ * an hour per store, and only a read when nothing needs it. The attempt is short (a busy store skips it until the next open) and takes no other row.
+ */
+const VUE_RECHECK_MS = 3600_000;
+function stampVueRows(db, busyTimeoutMs) {
+  try {
+    if (Date.now() - (Number(getMeta(db, 'vue-lang-at')) || 0) < VUE_RECHECK_MS) return;
+    db.exec('PRAGMA busy_timeout=250');
+    const due = db.prepare("SELECT 1 AS x FROM content c WHERE c.lang IS NULL AND EXISTS (SELECT 1 FROM view_file vf WHERE vf.content_id = c.content_id AND vf.path LIKE '%.vue') LIMIT 1").get();
+    transaction(db, () => {
+      if (due) db.exec("UPDATE content SET lang = 'vue' WHERE lang IS NULL AND content_id IN (SELECT content_id FROM view_file WHERE path LIKE '%.vue')");
+      setMeta(db, 'vue-lang-at', Date.now());
+    });
+  } catch { /* best effort: tried again at the next open */ } finally { try { db.exec(`PRAGMA busy_timeout=${Math.floor(busyTimeoutMs)}`); } catch { /* ignore */ } }
+}
+
+/**
  * Open code.db. Writers (default) create and migrate it. readOnly handles (hooks)
  * never migrate and use a short busy timeout; they fail with an Error when the
  * file is missing or older than this plugin expects (callers fail open).
@@ -292,6 +310,7 @@ export function openCodeDb(opts = {}) {
       if (schemaVersionOf(db) < SCHEMA_VERSION) throw new Error('code index schema too old');
     } else {
       migrate(db, CODE_MIGRATIONS, SCHEMA_VERSION, path === ':memory:' ? '' : join(dirname(path), 'lock.json'));
+      stampVueRows(db, busyTimeoutMs);
     }
     if (opts.attachTranscripts) {
       const tpath = opts.transcriptsPath || (opts.path ? join(opts.path, '..', 'transcripts.db') : transcriptsDbPath());
