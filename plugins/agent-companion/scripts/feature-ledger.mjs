@@ -52,7 +52,7 @@ export function renderTable(ledger) {
   const nh = ledger.features.find((f) => f.id === 'notice_hold');
   if (nh?.notice_hold) {
     const h = nh.notice_hold; const why = Object.entries(h.let_through).map(([k, v]) => `${k} ${v}`).join(', ');
-    out.push('', `notice_hold: ${h.held} notices held; let through ${Object.values(h.let_through).reduce((a, b) => a + b, 0)}${why ? ` (${why})` : ''}; ${h.handed_over} texts handed over (${h.confirmed} confirmed); ${h.dropped} dropped or never confirmed; saving ${f2(nh.saving?.share_pct).trim()}% of usage (estimate: context not re-read at the cache-read price, minus the handed-over text; counts measured)`);
+    out.push('', `notice_hold: ${h.held} notices held; let through ${Object.values(h.let_through).reduce((a, b) => a + b, 0)}${why ? ` (${why})` : ''}; ${h.handed_over} texts handed over (${h.confirmed} confirmed); ${h.dropped} dropped or never confirmed; saving ${f2(nh.saving?.share_pct).trim()}% of usage (estimate: context not re-read at the cache-read price; the handed-over text is charged as a cost through its marker; counts measured)`);
   }
   const hs = ledger.features.filter((f) => f.holdout);
   if (hs.length) {

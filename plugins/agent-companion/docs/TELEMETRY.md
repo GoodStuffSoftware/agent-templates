@@ -1206,7 +1206,7 @@ Written by the dispatcher when `notice_hold` is on. Every row has `v`, `at`, `se
 | `confirmed` | handed-over texts were seen in the transcript | `count` |
 | `dropped` | a text was given up after repeated tries without confirmation | `why`, `batch`, `count`, `attempts` |
 
-The feature ledger reads this file (`scripts/feature-ledger.mjs`, row `notice_hold`): the saving per held notice is `contextTokens` at the cache-read price, less the handed-over `chars` / 2.4 tokens at the cache-write price.
+The feature ledger reads this file (`scripts/feature-ledger.mjs`, row `notice_hold`): the saving per held notice is `contextTokens` at the cache-read price. The handed-over text is charged once, as a cost, through its text marker, so it is not subtracted again.
 
 ## Spawn nesting depth: NOT logged, and why
 

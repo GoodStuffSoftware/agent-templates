@@ -11,7 +11,7 @@
 //   <key>.b-<batch>.aN.json      handed over in batch <batch>, delivery not yet confirmed     spill-<batch>.txt   text that did not fit
 //
 // Delivery (handed over once, never lost): a hand-over first renames the files it includes to the in-flight name, then prints. The text's
-// first line carries the batch id. At the next prompt that runs, takeHeld() looks for "batch <id>" in the tail of the lead's transcript
+// first line carries the batch id. At the next prompt that runs, takeHeld() looks for "batch <id>" in the lead's transcript, from the size it had at the hand-over (stored in the claimed name, about 1 MB forward; the last 1 MB when none is stored, the file is another or smaller)
 // (Claude Code records hook context there as an attachment row of type hook_additional_context). Found: the files are deleted, never
 // handed over again. Not found (another plugin's hook blocked that prompt, or the process died after printing): the files go back to
 // pending and are handed over again in the next batch. A notice that stays unconfirmed MAX_ATTEMPTS times is dropped and logged, so a
@@ -32,6 +32,8 @@ export const HANDOVER_MAX = 8000;
 export const CONTEXT_GUARD = 9500;
 export const MIN_ROOM = 700;
 export const MAX_ATTEMPTS = 4;
+/** Files claimed by one hand-over; the rest stay pending, in order, for the next prompt. */
+export const MAX_CLAIM = 40;
 export const HELD_TTL_MS = 14 * 86400000;
 const TMP_TTL_MS = 3600000;
 const CONFIRM_TAIL_BYTES = 1024 * 1024;
@@ -121,23 +123,36 @@ export async function holdNotice(payload, { root, env = process.env } = {}) {
 
 function readFile(path) { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return null; } }
 
-function tailHas(transcriptPath, needles) {
-  const found = new Set();
+const pathHash = (p) => createHash('sha1').update(String(p)).digest('hex').slice(0, 6);
+
+/** The transcript's size now and a short hash of its path: stored in the claimed file's name so the confirmation reads forward from there. */
+function transcriptMark(transcriptPath) {
   try {
-    if (typeof transcriptPath !== 'string' || !transcriptPath) return found;
-    const text = tailOf(transcriptPath);
-    if (text) for (const n of needles) if (text.includes(n)) found.add(n);
-  } catch { /* nothing confirmed */ }
-  return found;
+    if (typeof transcriptPath !== 'string' || !transcriptPath) return '';
+    return `-${statSync(transcriptPath).size}-${pathHash(transcriptPath)}`;
+  } catch { return ''; }
 }
 
-function tailOf(path) {
+/**
+ * The text to search for one claimed file: from the stored offset forward (about 1 MB: the hook-context row is written right after the
+ * prompt), or the last 1 MB when no offset is stored, the transcript is another file, smaller than the offset, or missing.
+ */
+function confirmText(transcriptPath, m, cache) {
+  if (typeof transcriptPath !== 'string' || !transcriptPath) return '';
+  let from = null;
+  if (m[3] !== undefined && m[4] === pathHash(transcriptPath)) from = Number(m[3]);
+  const key = from === null ? 'tail' : String(from);
+  if (!cache.has(key)) cache.set(key, rangeOf(transcriptPath, from));
+  return cache.get(key);
+}
+
+function rangeOf(path, from) {
   let fd;
   try {
     fd = openSync(path, 'r');
     const size = fstatSync(fd).size;
-    const start = Math.max(0, size - CONFIRM_TAIL_BYTES);
-    const buf = Buffer.alloc(size - start);
+    const start = from !== null && from <= size ? from : Math.max(0, size - CONFIRM_TAIL_BYTES);
+    const buf = Buffer.alloc(Math.min(size - start, CONFIRM_TAIL_BYTES));
     let got = 0;
     while (got < buf.length) {
       const n = readSync(fd, buf, got, buf.length - got, start + got);
@@ -172,13 +187,12 @@ export async function takeHeld(payload, { root, othersChars = 0 } = {}) {
 
     const flights = names.map((n) => ({ n, m: FLIGHT_RE.exec(n) })).filter((x) => x.m);
     if (flights.length > 0) {
-      const batches = [...new Set(flights.map((x) => x.m[2]))];
-      const seen = tailHas(payload.transcript_path, batches.map((b) => `batch ${b}`));
+      const cache = new Map();
       let confirmed = 0;
       const now = Date.now();
       for (const { n, m } of flights) {
         const path = join(dir, n);
-        if (seen.has(`batch ${m[2]}`)) { try { rmSync(path, { force: true }); confirmed++; } catch { /* TTL sweep */ } continue; }
+        if (confirmText(payload.transcript_path, m, cache).includes(`batch ${m[2]}`)) { try { rmSync(path, { force: true }); confirmed++; } catch { /* TTL sweep */ } continue; }
         // Not in the transcript yet. A file claimed a moment ago belongs to a hand-over that is still being printed (another prompt of
         // this session or another hook process at the same time): leave it, so one file is never handed over twice.
         try { if (now - statSync(path).mtimeMs < FLIGHT_GRACE_MS) continue; } catch { continue; }
@@ -214,9 +228,10 @@ export async function takeHeld(payload, { root, othersChars = 0 } = {}) {
     // and only the winner hands it over. The claimed file's time is set to now, which is what FLIGHT_GRACE_MS measures.
     const claimTime = new Date();
     const units = [];
-    for (const p of pending) {
+    const mark = transcriptMark(payload.transcript_path);
+    for (const p of pending.slice(0, MAX_CLAIM)) {
       const attempts = Number(p.m[2] || 0);
-      const flight = `${p.m[1]}.b-${batch}.a${attempts + 1}.json`;
+      const flight = `${p.m[1]}.b-${batch}${mark}.a${attempts + 1}.json`;
       try { renameSync(join(dir, p.n), join(dir, flight)); } catch { continue; } // taken by another process, or gone
       try { utimesSync(join(dir, flight), claimTime, claimTime); } catch { /* the grace check then reads the older time: harmless */ }
       const data = readFile(join(dir, flight));
@@ -244,7 +259,12 @@ export async function takeHeld(payload, { root, othersChars = 0 } = {}) {
         writeWhole(dir, `spill-${batch}.txt`, overflow.map((u) => u.text).join('\n\n'));
         const cut = '\n[cut: the rest of this notice and later ones are in the file above]';
         const left = room - used - cut.length; // used already counts the separator after every piece before this one
-        if (left >= 400) headText = overflow[0].text.slice(0, left) + cut;
+        if (left >= 400) {
+          let end = left;
+          const last = overflow[0].text.charCodeAt(end - 1);
+          if (last >= 0xd800 && last <= 0xdbff) end--; // never cut inside a surrogate pair
+          headText = overflow[0].text.slice(0, end) + cut;
+        }
       } catch {
         release(overflow); // no file: those stay pending for the next prompt
         overflow = [];

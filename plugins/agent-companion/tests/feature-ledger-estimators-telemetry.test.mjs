@@ -168,15 +168,12 @@ const nhRows = [
   { kind: 'dropped', session_id: 's1', why: 'unconfirmed', count: 1 },
 ];
 
-test('notice_hold: cache-read price of the context per held notice, minus the handed-over text at the cache-write price', () => {
+test('notice_hold: cache-read price of the context per held notice; the handed-over text is not subtracted (its marker charges it)', () => {
   const ev = of(savingEventsExtra({ scan: scan([['s1', 'p']]), telemetry: { noticeHold: nhRows } }), 'notice_hold');
-  assert.equal(ev.length, 3); // two holds, plus s3's hand-over with no hold row in the window
-  const gross = (100000 + 200000) * 0.2 / 1e6; // 0.06
-  const cost = (2400 / 2.4) * 2.5 / 1e6; // 1000 tokens written
-  assert.ok(Math.abs(ev[0].saving - (100000 * 0.2 / 1e6 - cost)) < 1e-12);
+  assert.equal(ev.length, 2); // two holds; hand-over rows (even s3's, with no hold row) add no event
+  assert.ok(Math.abs(ev[0].saving - 100000 * 0.2 / 1e6) < 1e-12);
   assert.ok(Math.abs(ev[1].saving - 200000 * 0.2 / 1e6) < 1e-12);
-  assert.ok(Math.abs(ev[0].saving + ev[1].saving - (gross - cost)) < 1e-12);
-  assert.equal(ev[2].sid, 's3'); assert.equal(ev[2].project, '(unmapped)'); assert.ok(ev[2].saving < 0);
+  assert.ok(ev.every((e) => e.saving > 0));
   assert.equal(ev[0].project, 'p');
 });
 
@@ -195,7 +192,7 @@ test('notice_hold: the ledger carries the counts and prints them with the saving
   const sc = { sessions: new Map([['s1', { proj: 'p', mainUnits: 40, subUnits: 60 }]]), injections: [], totalUnits: 100, files: 1, meanMainCall: 0.01, meanSubCall: 0.002, meanSubFile: 0.05, denyRows: [] };
   const l = buildLedger({ scan: sc, telemetry: { denials: [], bashTail: [], readDedupe: [], holdout: [], noticeHold: nhRows }, since: T0, until: T1 });
   const f = l.features.find((x) => x.id === 'notice_hold');
-  assert.equal(f.saving.method, 'estimator'); assert.equal(f.saving.events, 3);
+  assert.equal(f.saving.method, 'estimator'); assert.equal(f.saving.events, 2);
   assert.equal(f.notice_hold.held, 2);
   const line = renderTable(l).split('\n').find((x) => x.startsWith('notice_hold:'));
   assert.match(line, /2 notices held; let through 3 \(typed 2, not-paused 1\); 3 texts handed over \(2 confirmed\); 1 dropped or never confirmed; saving .*% of usage \(estimate/);

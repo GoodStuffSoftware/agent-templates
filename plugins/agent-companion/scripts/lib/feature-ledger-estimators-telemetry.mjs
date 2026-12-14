@@ -28,7 +28,7 @@
 //   projectTierGuardrail : telemetry.spawns, telemetry.reviewVerdicts
 //
 // Units: read_cap uses keptOutUnits() from feature-ledger-units.mjs (a leaf module; the lib imports this file, so it must not import the lib).
-import { keptOutUnits, median, CPT, R_RATE, W_RATE } from './feature-ledger-units.mjs';
+import { keptOutUnits, median, R_RATE } from './feature-ledger-units.mjs';
 
 const CHARS_PER_LINE = 54.2; // same constant savingEvents() uses for read_budget
 const t = (s) => { const n = Date.parse(s || ''); return Number.isFinite(n) ? n : null; };
@@ -140,24 +140,17 @@ export function projectTierGuardrail(telemetry) {
 
 // ---- notice_hold ---------------------------------------------------------------------------------------------
 // A held paused-worker notice (telemetry/notice-hold.jsonl, kind 'hold') starts no model turn, so the lead's whole context (the row's
-// contextTokens) is not re-read once: contextTokens at the cache-read price. The text handed over later (kind 'handover', chars) is new
-// tokens in a later prompt: chars / CPT at the cache-write price, taken off the first hold row of the same session (a session with no
-// hold row in the window gets its own event). The counts and token figures are measured; the pricing makes it a priced estimate,
-// because the turn the notice would have started is never seen.
+// contextTokens) is not re-read once: contextTokens at the cache-read price. The text handed over later is NOT taken off here:
+// it carries its own marker ("Notices held earlier ...", see the injection markers in feature-ledger-lib.mjs), so the ledger already
+// charges it as a cost there, and subtracting it again would count it twice. The counts and token figures are measured; the pricing
+// makes it a priced estimate, because the turn the notice would have started is never seen.
 export function noticeHoldEvents({ scan, telemetry }) {
   const rows = arr(telemetry.noticeHold);
-  const out = []; const first = new Map();
+  const out = [];
   for (const r of rows) {
     if (r.kind !== 'hold' || !Number.isFinite(r.contextTokens)) continue;
     const e = { feature: 'notice_hold', sid: r.session_id, project: projOf(scan, r.session_id), saving: (r.contextTokens * R_RATE) / 1e6 };
-    out.push(e); if (!first.has(r.session_id)) first.set(r.session_id, e);
-  }
-  for (const r of rows) {
-    if (r.kind !== 'handover' || !Number.isFinite(r.chars)) continue;
-    const cost = ((r.chars / CPT) * W_RATE) / 1e6;
-    const e = first.get(r.session_id);
-    if (e) e.saving -= cost;
-    else out.push({ feature: 'notice_hold', sid: r.session_id, project: projOf(scan, r.session_id), saving: -cost });
+    out.push(e);
   }
   return out;
 }

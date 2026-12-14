@@ -101,7 +101,7 @@ test('a hold runs no other handler and writes none of their state', (t) => {
   w.worker('aaa111');
   w.run(notice());
   assert.equal(w.probeRan(), false);
-  assert.deepEqual(readdirSync(w.state).filter((n) => n !== 'README.txt').sort(), ['state', 'telemetry']); // README.txt: context.mjs, loaded to read the option
+  assert.deepEqual(readdirSync(w.state).filter((n) => n !== 'README.txt').sort(), ['state', 'telemetry']); // README.txt: dispatch.mjs loads context.mjs after the reply, for timing; that is allowed, so only this test filters it (the gate alone writes none: see the notice-gate child test)
   // Only the gate's own log and the dispatcher's own timing row (no handler started, so none is listed in it).
   assert.deepEqual(readdirSync(join(w.state, 'telemetry')).sort(), ['hook-timing.jsonl', 'notice-hold.jsonl']);
   assert.deepEqual(readdirSync(join(w.state, 'state')), ['held-notices']);
@@ -188,7 +188,7 @@ test('an unconfirmed delivery is handed over again, a confirmed one never', (t) 
   const batch1 = /batch ([a-z0-9]{6})/.exec(first)[1];
   assert.match(first, /ONLY ONCE PLEASE/);
   const [flight] = w.files();
-  assert.match(flight, new RegExp(`\\.b-${batch1}\\.a1\\.json$`));
+  assert.match(flight, new RegExp(`\\.b-${batch1}-\\d+-[a-f0-9]{6}\\.a1\\.json$`));
   // Not in the transcript, and not young any more: the second prompt repeats it.
   old(join(w.dir(), flight));
   const second = ctx(w.run('two').stdout);
@@ -360,4 +360,151 @@ test('the sweep never removes an undelivered file younger than 14 days, and clea
   pruneHeldNotices({ root: w.state, now: Date.now() + 2 * 86400000 });
   assert.equal(existsSync(dir), false);
   rmSync(w.state, { recursive: true, force: true });
+});
+
+const storedOf = (w) => JSON.parse(readFileSync(join(w.dir(), w.files()[0]), 'utf8'));
+
+test('a result that quotes a closing usage trailer is stored whole and handed over whole', (t) => {
+  const w = world(t);
+  w.worker('aaa111');
+  const result = 'BEFORE </result><usage><X>1</X></usage></task-notification> AFTER-TEXT-9 END';
+  assert.deepEqual(JSON.parse(w.run(notice({ result })).stdout), HELD_OUT);
+  assert.equal(storedOf(w).notices[0].result, result);
+  const c = ctx(w.run('typed').stdout);
+  assert.ok(c.includes(result), 'the whole result, including what follows the quoted trailer');
+});
+
+test('a notice with a worktree block is stored as the notice, not as the raw prompt, and handed over whole', (t) => {
+  const w = world(t);
+  w.worker('aaa111');
+  const wt = notice({ result: 'WT RESULT' }).replace('</task-notification>', '<worktree><worktreePath>C:\\w\\x</worktreePath><worktreeBranch>b</worktreeBranch></worktree>\n</task-notification>');
+  assert.deepEqual(JSON.parse(w.run(wt).stdout), HELD_OUT);
+  const stored = storedOf(w);
+  assert.equal(stored.notices.length, 1);
+  assert.equal(stored.notices[0].result, 'WT RESULT');
+  const c = ctx(w.run('typed').stdout);
+  assert.match(c, /\[Job, agent aaa111, held [^\]]+\]\nWT RESULT/);
+  assert.equal(c.includes('<worktree>'), false);
+});
+
+test('leftover spill, dropped, .bad and .tmp files alone do not count as something to hand over', async (t) => {
+  const { hasLiveFiles } = await import('../hooks/lib/dispatch-held.mjs');
+  const left = ['spill-abc123.txt', '1700000000000-1-abcdef.dropped-abc123.json', '1700000000000-1-abcdef.json.bad', 'x.json.1.abc.tmp'];
+  assert.equal(hasLiveFiles(left), false);
+  assert.equal(hasLiveFiles([...left, '1700000000000-1-abcdef.json']), true);
+  assert.equal(hasLiveFiles([...left, '1700000000000-1-abcdef.b-abc123.a1.json']), true);
+  assert.equal(hasLiveFiles([...left, '1700000000000-1-abcdef.b-abc123-1234-abcdef.a1.json']), true);
+  // Through the dispatcher: the leftovers stay as they are and nothing is added to the prompt.
+  const w = world(t);
+  mkdirSync(w.dir(), { recursive: true });
+  for (const n of left) writeFileSync(join(w.dir(), n), 'x');
+  const r = w.run('typed');
+  assert.equal(ctx(r.stdout), 'P'.repeat(20));
+  assert.deepEqual(w.files(), [...left].sort());
+});
+
+test('holdNotice in a child that imports only notice-gate.mjs writes no README.txt into the state folder', (t) => {
+  const w = world(t);
+  w.worker('aaa111');
+  const script = join(w.fx.dir, 'hold-only.mjs');
+  writeFileSync(script, [
+    `import { holdNotice } from ${JSON.stringify(new URL('../hooks/lib/notice-gate.mjs', import.meta.url).href)};`,
+    `import { stateRoot } from ${JSON.stringify(new URL('../hooks/lib/dispatch-state.mjs', import.meta.url).href)};`,
+    'const out = await holdNotice(JSON.parse(process.env.HOLD_PAYLOAD), { root: stateRoot(process.env) });',
+    'process.stdout.write(JSON.stringify(out));', '',
+  ].join('\n'));
+  const r = spawnSync(process.execPath, [script], { windowsHide: true, encoding: 'utf8', env: w.env({ HOLD_PAYLOAD: JSON.stringify(w.payload(notice())) }), timeout: 60000 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(w.files().length, 1, 'the notice was held');
+  assert.equal(existsSync(join(w.state, 'README.txt')), false);
+  assert.deepEqual(readdirSync(w.state).sort(), ['state', 'telemetry']);
+});
+
+// Delivery confirmation reads forward from the transcript size stored at the hand-over.
+const hookRow = (batch) => `${row({ type: 'attachment', attachment: { type: 'hook_additional_context', content: [`Notices held earlier (batch ${batch}, 1 held prompt)`] } })}\n`;
+const FILLER = `${row({ type: 'assistant', message: { content: [{ type: 'text', text: 'x'.repeat(2000) }] } })}\n`;
+
+test('more than 1 MB written after the hand-over: the batch is still found, confirmed, and not handed over again', (t) => {
+  const w = world(t);
+  w.worker('aaa111');
+  w.run(notice({ result: 'LONG TURN RESULT' }));
+  const first = ctx(w.run('one').stdout);
+  const batch = /batch ([a-z0-9]{6})/.exec(first)[1];
+  const [flight] = w.files();
+  assert.match(flight, new RegExp(`\\.b-${batch}-\\d+-[a-f0-9]{6}\\.a1\\.json$`), 'the transcript size is in the claimed name');
+  appendFileSync(w.lead, hookRow(batch));
+  appendFileSync(w.lead, FILLER.repeat(700)); // ~1.4 MB after the batch row: the last 1 MB no longer holds it
+  old(join(w.dir(), flight));
+  const second = ctx(w.run('two').stdout);
+  assert.equal(second, 'P'.repeat(20), 'not handed over again');
+  assert.deepEqual(w.files(), []);
+  assert.deepEqual(w.log().map((x) => x.kind), ['hold', 'handover', 'confirmed']);
+});
+
+test('a transcript without the batch: the notice is handed over again, with or without a stored offset', (t) => {
+  const w = world(t);
+  w.worker('aaa111');
+  w.run(notice({ result: 'NOT DELIVERED' }));
+  ctx(w.run('one').stdout);
+  appendFileSync(w.lead, FILLER.repeat(700)); // a long turn, no batch in it
+  old(join(w.dir(), w.files()[0]));
+  const second = ctx(w.run('two').stdout);
+  assert.match(second, /NOT DELIVERED/);
+  assert.match(second, /handed over again/);
+  // A claimed file with no offset in its name falls back to the last 1 MB, as before.
+  const batch = /batch ([a-z0-9]{6})/.exec(second)[1];
+  const [flight] = w.files();
+  const plain = flight.replace(/-\d+-[a-f0-9]{6}(\.a\d+\.json)$/, '$1');
+  assert.notEqual(plain, flight);
+  writeFileSync(join(w.dir(), plain), readFileSync(join(w.dir(), flight)));
+  rmSync(join(w.dir(), flight));
+  old(join(w.dir(), plain));
+  appendFileSync(w.lead, hookRow(batch));
+  assert.equal(ctx(w.run('three').stdout), 'P'.repeat(20), 'found in the tail');
+  assert.deepEqual(w.files(), []);
+});
+
+test('a transcript smaller than the stored offset is searched in its last 1 MB', (t) => {
+  const w = world(t);
+  w.worker('aaa111');
+  appendFileSync(w.lead, FILLER.repeat(50));
+  w.run(notice({ result: 'SHRUNK' }));
+  const batch = /batch ([a-z0-9]{6})/.exec(ctx(w.run('one').stdout))[1];
+  writeFileSync(w.lead, hookRow(batch)); // rewritten, smaller than the stored offset
+  old(join(w.dir(), w.files()[0]));
+  assert.equal(ctx(w.run('two').stdout), 'P'.repeat(20));
+  assert.deepEqual(w.files(), []);
+});
+
+function heldFile(w, n, result = 'R') {
+  mkdirSync(w.dir(), { recursive: true });
+  const name = `${String(1700000000000 + n)}-${n}-abcdef.json`;
+  writeFileSync(join(w.dir(), name), JSON.stringify({ notices: [{ id: `id${n}`, name: 'Job', result: `${result}${n}`, at: '2026-01-01T00:00:00Z' }] }));
+  return name;
+}
+
+test('one hand-over claims at most 40 files; the rest stay pending, in order, for the next prompt', async (t) => {
+  const w = world(t);
+  const names = [];
+  for (let i = 1; i <= 45; i++) names.push(heldFile(w, i));
+  const first = await takeHeld(w.payload('x'), { root: w.state });
+  assert.match(first, /40 held prompts/);
+  assert.ok(first.includes('R40') && !first.includes('R41'));
+  const files = w.files();
+  assert.equal(files.filter((n) => /\.b-/.test(n)).length, 40);
+  assert.deepEqual(files.filter((n) => !/\.b-/.test(n)), names.slice(40), 'the last five, untouched and in order');
+  const second = await takeHeld(w.payload('y'), { root: w.state });
+  assert.match(second, /5 held prompts/);
+  assert.ok(second.indexOf('R41') < second.indexOf('R45'));
+});
+
+test('the cut of the first notice that does not fit never splits a surrogate pair', async (t) => {
+  const lone = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+  for (const others of [0, 1]) { // the cut point moves by one code unit, so one of the two lands between a pair's halves
+    const w = world(t);
+    heldFile(w, 1, '\u{1F600}'.repeat(6000));
+    const text = await takeHeld(w.payload('x'), { root: w.state, othersChars: others });
+    assert.match(text, /\[cut:/);
+    assert.equal(lone.test(text), false, `othersChars ${others}`);
+  }
 });
