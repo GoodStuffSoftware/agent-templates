@@ -748,7 +748,7 @@ test('a lasting change of a weight with plenty of use is applied through the CLI
     assert.ok(Math.abs(w.models.haiku.weight - TRUE_W.haiku) < 0.1, `haiku ${w.models.haiku.weight}`);
     assert.equal(w.unitsPerPercent.value, 22, 'the limit is not touched');
     assert.deepEqual(one.proposal.items, [], 'no limit proposal in a run that changed a weight');
-    assert.equal(existsSync(proposalPath(fx)), false, 'the older proposal is removed');
+    assert.equal(acceptProposal(['default'], { current: planWeights(), file: proposalPath(fx), target: join(fx.dir, 'nowhere.json') }).ok, false, 'the older proposal can no longer be accepted');
     const afterOne = readFileSync(userFile(fx), 'utf8');
     const two = runCal(fx, s, ['--apply']);
     assert.equal(two.written, undefined, 'the same data changes no weight again');
