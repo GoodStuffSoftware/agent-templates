@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { makeFixture, runHook, runScript } from './helpers.mjs';
 import { stateDir } from '../hooks/lib/context.mjs';
 import { parseUsage } from '../hooks/lib/plan-meter.mjs';
-import { applyPlan, applyAccountPlan, readSamples, dedupeReadings, windowFigures, lastingChange, MIN_WINDOW_READINGS, MIN_WINDOW_PCT, KEEP_PREVIOUS } from '../scripts/calibrate-weights.mjs';
+import { applyPlan, applyAccountPlan, readSamples, dedupeReadings, windowFigures, lastingChange, ordinaryHeld, MIN_WINDOW_READINGS, MIN_WINDOW_PCT, KEEP_PREVIOUS } from '../scripts/calibrate-weights.mjs';
 import { _resetPlanWeightsForTests } from '../hooks/lib/plan-allowance.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
 
@@ -349,7 +349,7 @@ const figs = (list) => windowFigures(list.flatMap((v, i) => winRows(i, v)));
 const IN_FORCE = { value: 28.6, interval: [28.4, 28.8], date: '2026-11-03', status: 'measured' };
 
 test('a window counts only with enough readings and enough of the meter', () => {
-  assert.ok(MIN_WINDOW_READINGS >= 5 && MIN_WINDOW_PCT >= 10);
+  assert.ok(MIN_WINDOW_READINGS >= 2 && MIN_WINDOW_PCT >= 10);
   const thin = windowFigures(winRows(0, 25, { n: MIN_WINDOW_READINGS - 1 }));
   assert.equal(thin[0].counts, false);
   const low = windowFigures(winRows(0, 25, { n: MIN_WINDOW_READINGS }).map((r) => ({ ...r, y: 1 + r.y / 100, U: { ...r.U, sonnet: (1 + r.y / 100) * 25 } })));
@@ -386,14 +386,14 @@ test('lasting change: only windows that opened after the date of the figure in f
   const cur = { ...IN_FORCE, date: '2026-11-20' }; // windows 0..2 open 11-04, 11-11, 11-18: older
   assert.equal(lastingChange(figs([25, 25, 25, 25, 25]), cur).apply, false, 'only 2 newer');
   assert.equal(lastingChange(figs([25, 25, 25, 25, 25, 25]), cur).apply, true);
-  const thin = windowFigures([...winRows(0, 25), ...winRows(1, 25), ...winRows(2, 25, { n: 3 })]);
+  const thin = windowFigures([...winRows(0, 25), ...winRows(1, 25), ...winRows(2, 25, { n: MIN_WINDOW_READINGS - 1 })]);
   assert.equal(lastingChange(thin, IN_FORCE).apply, false, 'a window with too few readings does not count');
 });
 
 test('lasting change: no interval on the figure in force -> a band around it', () => {
   const cur = { value: 28.6, date: '2026-11-03', status: 'configured' };
-  assert.equal(lastingChange(figs([26, 26, 26]), cur).apply, false, '9% below is inside the band');
-  assert.equal(lastingChange(figs([24, 24, 24]), cur).apply, true);
+  assert.equal(lastingChange(figs([27.5, 27.5, 27.5]), cur).apply, false, '4% below is inside the band');
+  assert.equal(lastingChange(figs([26, 26, 26]), cur).apply, true, '9% below is outside');
 });
 
 const ACCT = 'account-test-one-0000';
@@ -474,4 +474,60 @@ test('calibrator CLI: the lasting change is named in one line, "would be applied
     assert.ok(Math.abs(w.value - TRUE_UPP) / TRUE_UPP < 0.1, String(w.value));
     assert.equal(w.previous[0].value, 22);
   } finally { fx.cleanup(); _resetPlanWeightsForTests(); }
+});
+
+test('a window within 5% of the figure in force is no disagreement, even outside a narrow interval', () => {
+  assert.equal(lastingChange(figs([27.5, 27.5, 27.5]), IN_FORCE).apply, false, '3.8% below, outside [28.4, 28.8]');
+  assert.equal(lastingChange(figs([27, 27, 27]), IN_FORCE).apply, true, '5.6% below');
+  assert.equal(lastingChange(figs([30.2, 30.2, 30.2]), IN_FORCE).apply, true, '5.6% above');
+});
+
+test('a window that opened before a known limit change, or on another plan than the newest, does not count', () => {
+  const rows = [0, 1, 2, 3].flatMap((i) => winRows(i, 25));
+  const change = T0 + 10 * DAY; // inside window 1 (day 8 to 15); window 0 ended before it
+  const counted = (list) => list.map((w) => w.counts);
+  assert.deepEqual(counted(windowFigures(rows, { changes: [change], now: T0 + 60 * DAY })), [false, false, true, true], 'opened before a change that is already past');
+  assert.deepEqual(counted(windowFigures(rows, { changes: [change], now: T0 + 5 * DAY })), [true, true, true, true], 'a change still ahead says nothing');
+  const plan = (list) => rows.map((r) => ({ ...r, plan: list[Math.round((r.win - WK - T0 - DAY) / WK)] }));
+  assert.deepEqual(counted(windowFigures(plan(['Max', 'Max', 'Ultra', 'Ultra']))), [false, false, true, true], 'another plan than the newest window');
+  const mixed = plan(['Ultra', 'Ultra', 'Ultra', 'Ultra']);
+  mixed[15] = { ...mixed[15], plan: 'Max' }; // one sample of window 1 names another plan
+  assert.deepEqual(counted(windowFigures(mixed)), [true, false, true, true], 'two plans inside one window');
+  assert.deepEqual(counted(windowFigures(rows)), [true, true, true, true], 'no plan on any sample: nothing excluded');
+});
+
+test('a lasting change is not undone: the same data again changes nothing; three further windows let the ordinary way refine it', () => {
+  const start = { cacheReadFactor: { value: 1 }, unitsPerPercent: IN_FORCE, unitsPerPercentByAccount: {} };
+  const run = (values, upp, current) => applyAccountPlan({ [ACCT]: { ...accountOf(values), upp } }, current, '2026-12-14');
+  const data = [28.6, 31, 32, 33]; // windows opened 11-04 to 11-25: the last three are 8-15% above 28.6
+  const first = run(data, { value: 30.9, interval: [30.8, 31] }, start);
+  const e = first.patch.unitsPerPercentByAccount[ACCT];
+  assert.equal(e.value, 32);
+  assert.deepEqual(e.interval, [31, 33]);
+  assert.equal(e.windowsFrom, windowFigures(winRows(1, 31))[0].opened, 'the median windows begin here');
+  const after = { ...start, unitsPerPercentByAccount: { [ACCT]: e } };
+  const again = run(data, { value: 30.9, interval: [30.8, 31] }, after); // a much tighter interval fitted over the same windows
+  assert.deepEqual(again.patch, {}, 'nothing changes');
+  assert.match(again.decisions[0].reason, /lasting change.*3 further windows \(0 so far\)/);
+  assert.equal(ordinaryHeld(accountOf(data).perWindow, e) !== null, true);
+  // three further windows (opened after 2026-12-14: windows 6 to 8) inside the new interval
+  const more = [...data, 32, 32, 32.4, 32.4, 32.4];
+  assert.equal(ordinaryHeld(accountOf(more).perWindow, e), null);
+  const refined = run(more, { value: 32.4, interval: [32.2, 32.6] }, after);
+  assert.equal(refined.lasting.length, 0, 'not a lasting change');
+  assert.equal(refined.patch.unitsPerPercentByAccount[ACCT].value, 32.4);
+  assert.equal(refined.decisions[0].reason, 'interval tighter');
+  // the default figure is held the same way
+  const defaultHeld = applyPlan({ n: 30, windows: [{ used: true }, { used: true }, { used: true }], models: { sonnet: { weight: 1, interval: null } }, upp: { value: 32, interval: [31.9, 32.1] }, perWindow: figs(data) }, { cacheReadFactor: { value: 1 }, unitsPerPercent: { ...e, status: 'measured' } }, '2026-12-14');
+  assert.equal(defaultHeld.patch.unitsPerPercent, undefined);
+  assert.match(defaultHeld.decisions.find((d) => d.what === 'unitsPerPercent').reason, /3 further windows/);
+});
+
+test('one account, no tags: the default figure also skips a window of another limit (the window that opened before the change)', () => {
+  const rows = [0, 1, 2, 3, 4].flatMap((i) => winRows(i, i < 2 ? 28.6 : 25));
+  const f = windowFigures(rows, { changes: [T0 + 12 * DAY], now: T0 + 90 * DAY });
+  assert.deepEqual(f.map((w) => w.counts), [false, false, true, true, true]);
+  const r = lastingChange(f, IN_FORCE);
+  assert.equal(r.apply, true);
+  assert.equal(r.windows, 3);
 });
