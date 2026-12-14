@@ -168,3 +168,129 @@ test('hook: a correction survives the final size guard that drops later wraps', 
     assert.equal(r.json.hookSpecificOutput.updatedInput.command, `${P} -c '' <<'E'${NL}E${NL}npm test -- x`);
   } finally { fx.cleanup(); }
 });
+
+// Dispatcher level (hooks/lib/dispatch-run.mjs + hooks/lib/python-stdin-net.mjs): the registry's PreToolUse handlers run together and
+// the last check refuses a call whose final command still hangs. In-process dispatch() over the real hooks/handlers.json rows.
+import { dispatch, loadRegistry } from '../hooks/lib/dispatch-run.mjs';
+import { PLUGIN_ROOT } from './helpers.mjs';
+import { pythonStdinNet } from '../hooks/lib/python-stdin-net.mjs';
+
+const HOOKS = join(PLUGIN_ROOT, 'hooks');
+const REG = loadRegistry(join(HOOKS, 'handlers.json')) || [];
+const EMPTY = `${P} - <<'E'${NL}E`;
+
+async function viaDispatch(command, { env = {}, session = 'sess-py', drop = [], tool = 'Bash', extra = {}, input = {} } = {}) {
+  const fx = makeFixture();
+  const set = { AGENT_COMPANION_BASH_TAIL_DIR: join(fx.dir, 'tail-out'), [GATE]: 'off', ...env };
+  const saved = {};
+  for (const k of Object.keys(set)) { saved[k] = process.env[k]; process.env[k] = set[k]; }
+  try {
+    const base = pl(command, tool);
+    const stdin = JSON.stringify({ ...base, tool_input: { ...base.tool_input, ...input }, session_id: session, cwd: fx.dir, ...extra });
+    const rows = REG.filter((r) => !drop.includes(r.id));
+    const out = await dispatch({ event: 'PreToolUse', stdin, rows, hooksDir: HOOKS, mode: 'processes' });
+    let json = null;
+    try { json = out.stdout ? JSON.parse(out.stdout) : null; } catch { /* not JSON */ }
+    const hso = (json && json.hookSpecificOutput) || {};
+    return { out, json, decision: hso.permissionDecision || null, reason: hso.permissionDecisionReason || '', command: hso.updatedInput ? hso.updatedInput.command : null, rows: denialRows(fx) };
+  } finally {
+    for (const k of Object.keys(set)) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+    fx.cleanup();
+  }
+}
+function denialRows(fx) { try { return readJsonl(join(fx.stateDir, 'telemetry', 'denials.jsonl')).filter((r) => r.guard === 'python-stdin'); } catch { return []; } }
+
+
+const FIXED = `${P} -c '' <<'E' 2>/dev/null || echo nopy${NL}E${NL}grep -n x f`;
+const OPT = (n) => `CLAUDE_PLUGIN_OPTION_${n}`;
+
+test('dispatcher: the normal call runs corrected, with no refusal and one rewrite row', winOnly, async () => {
+  const r = await viaDispatch(E);
+  assert.equal(r.decision, null);
+  assert.equal(r.command, FIXED);
+  assert.deepEqual(r.rows.map((x) => x.outcome), ['rewrite']);
+});
+
+test('dispatcher: a served call (bash-tail passes it through) is refused with the guard message', winOnly, async () => {
+  const r = await viaDispatch(E, { session: 'served:abc' });
+  assert.equal(r.decision, 'deny');
+  assert.equal(r.reason, PY_MSG);
+  assert.equal(r.command, null);
+  assert.deepEqual(r.rows.map((x) => x.outcome), ['deny']);
+});
+
+test('dispatcher: bash-tail lost (its handler is not in the run) is refused', winOnly, async () => {
+  assert.ok(REG.some((r) => r.id === 'pretooluse.bash-tail'), 'the registry has the bash-tail row');
+  const r = await viaDispatch(E, { drop: ['pretooluse.bash-tail'] });
+  assert.equal(r.decision, 'deny');
+  assert.equal(r.reason, PY_MSG);
+});
+
+test('dispatcher: guard option warn and off make no rewrite and no refusal; an acknowledged command passes as written', winOnly, async () => {
+  for (const mode of ['warn', 'off']) {
+    const r = await viaDispatch(E, { env: { [OPT('PYTHON_STDIN_GUARD')]: mode } });
+    assert.equal(r.decision, null, mode);
+    assert.equal(/python/i.test(r.out.stdout), mode === 'warn', 'only warn adds the note: ' + mode);
+    assert.equal(r.command, null, 'no rewrite in ' + mode);
+    assert.ok(!r.rows.some((x) => x.outcome === 'rewrite' || x.outcome === 'deny'), mode);
+  }
+  const ack = await viaDispatch(E + ' # guard-ack: python-stdin');
+  assert.equal(ack.decision, null);
+  assert.equal(ack.command, null);
+});
+
+test('dispatcher: a size cap too small for the correction is refused, not run as written', winOnly, async () => {
+  const r = await viaDispatch(E, { env: { [OPT('MAX_WRAPPED_COMMAND_CHARS')]: String(E.length + 3) } });
+  assert.equal(r.decision, 'deny');
+  assert.equal(r.reason, PY_MSG);
+});
+
+test('dispatcher: `nvm use` and the empty heredoc in one command: the correction is made, the nvm rewriter leaves a command with a heredoc alone', winOnly, async () => {
+  const r = await viaDispatch(`nvm use 20.1.0${NL}${E}`, { env: { [OPT('NODE_SWITCH_COMMAND')]: 'echo switched-{version}' } });
+  assert.equal(r.decision, null);
+  assert.equal(r.command, `nvm use 20.1.0${NL}${FIXED}`, 'nodeSwitchRewrite declines any command with <<: nothing of it is lost');
+});
+
+test('dispatcher: a background call keeps run_in_background and the correction', winOnly, async () => {
+  const r = await viaDispatch(E, { input: { run_in_background: true } });
+  assert.equal(r.decision, null);
+  assert.equal(r.command, FIXED);
+  assert.equal(r.json.hookSpecificOutput.updatedInput.run_in_background, true);
+});
+
+test('dispatcher: the resource gate quotes the corrected text, the original is gone; the output cap leaves a heredoc command alone', winOnly, async () => {
+  const cmd = `${P} - <<'E'${NL}E${NL}npx vitest run`;
+  const g = await viaDispatch(cmd, { env: { [GATE]: 'rewrite' } });
+  assert.equal(g.decision, null);
+  assert.match(g.command, /resource-queue|run --class/);
+  assert.ok(g.command.includes(`python3 -c '\\'''\\'' <<`) && !g.command.includes(`${P} - <<`), g.command);
+  const t = await viaDispatch(`${P} - <<'E'${NL}E${NL}npm test -- x`);
+  assert.equal(t.decision, null);
+  assert.equal(t.command, `${P} -c '' <<'E'${NL}E${NL}npm test -- x`, 'bash-tail cannot wrap a command with a heredoc (blockers): only the correction');
+});
+
+test('dispatcher: a call that is not the plain case is untouched by the net (a PowerShell call, a body, no python)', winOnly, async () => {
+  for (const [c, tool] of [[E, 'PowerShell'], [`${P} - <<'E'${NL}print(1)${NL}E`, 'Bash'], [`cat <<'E'${NL}E`, 'Bash']]) {
+    const r = await viaDispatch(c, { tool });
+    assert.equal(r.decision, null, c);
+    assert.ok(!r.rows.some((x) => x.outcome === 'deny'), c);
+  }
+});
+
+// The net alone: the last check on the merged reply of a call poll-guard stood down for.
+test('net: refuses when the final command still holds the original text, bare or quote-escaped inside a wrapper', winOnly, () => {
+  const fx = makeFixture();
+  try {
+    const payload = { session_id: 's', cwd: fx.dir, tool_name: 'Bash', tool_input: { command: EMPTY } };
+    const reply = (command) => JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', updatedInput: { command } } });
+    const esc = (t) => t.replace(/'/g, `'\\''`);
+    assert.ok(pythonStdinNet(payload, ''), 'no reply at all: the original runs');
+    assert.ok(pythonStdinNet(payload, reply(EMPTY)), 'unchanged');
+    assert.ok(pythonStdinNet(payload, reply(`bash -c '${esc(EMPTY)}'`)), 'the original inside quotes');
+    assert.ok(pythonStdinNet(payload, reply(`echo 1${NL}${EMPTY}`)), 'the original after other text');
+    assert.equal(pythonStdinNet(payload, reply(`bash -c '${esc(`${P} -c '' <<'E'${NL}E`)}'`)), null, 'the corrected text inside quotes passes');
+    assert.equal(pythonStdinNet(payload, reply(`${P} -c '' <<'E'${NL}E`)), null);
+    assert.equal(pythonStdinNet(payload, JSON.stringify({ hookSpecificOutput: { permissionDecision: 'deny' } })), null, 'already refused');
+    assert.equal(pythonStdinNet({ ...payload, tool_input: { command: `${P} - < /dev/null` } }, ''), null, 'not a command poll-guard stood down for');
+  } finally { fx.cleanup(); }
+});
