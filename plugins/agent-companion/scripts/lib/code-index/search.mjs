@@ -36,6 +36,8 @@ const MAX_RESULTS = 200; // hits kept for paging
 const MAX_AMBIGUOUS = 5;
 const SNIPPET_CHARS = 200;
 const SIG_CHARS = 160;
+const REFS_TEXT_FALLBACK = 8; // text lines shown when a one-name --kind refs search found no reference and the text search answers instead
+const NAME_TEXT_LINES = 6; // text lines of the names found in a sentence kept in an "any" search (definitions and files are all kept)
 const TEXT_AFTER_NAMES = 3; // text lines of the whole sentence kept after the name results of a several-word search
 
 // ---------- open ----------
@@ -681,17 +683,30 @@ export function search(db, query, opts = {}) {
       const direct = hasDirectHit(q, kind, defs, all, res.ambiguous);
       if (!all.length || (kind === 'any' && !direct)) {
         const nf = searchNames(db, q, kind, ctx);
-        if (nf && !all.length) { all = nf.all; res.ambiguous = nf.ambiguous; res.nameFallback = { names: nf.names, found: nf.all.length > 0 }; }
+        // Of the names' own text lines only NAME_TEXT_LINES stay (kind any): definitions and files are never cut, and the text lines that
+        // stay are the first ones, which is where the right answer is when the names matched at all.
+        let cut = 0;
+        if (nf && kind === 'any') {
+          let n = 0;
+          nf.all = nf.all.filter((h) => h.type !== 'text' || (++n <= NAME_TEXT_LINES ? true : (cut++, false)));
+        }
+        if (nf && !all.length) { all = nf.all; res.ambiguous = nf.ambiguous; res.nameFallback = { names: nf.names, found: nf.all.length > 0, ...(cut ? { cut } : {}) }; }
         else if (nf && nf.all.length) {
           const at = (h) => `${h.repo}\u0000${h.path}`;
           const have = new Set(nf.all.map(at));
           const keep = all.filter((h) => h.type === 'text' && !have.has(at(h))).slice(0, TEXT_AFTER_NAMES);
           const shown = new Set([...have, ...keep.map(at)]);
-          res.nameFallback = { names: nf.names, found: true, hadFull: true, hidden: all.filter((h) => !shown.has(at(h))).length };
+          res.nameFallback = { names: nf.names, found: true, hadFull: true, hidden: all.filter((h) => !shown.has(at(h))).length, ...(cut ? { cut } : {}) };
           all = nf.all.concat(keep);
           res.ambiguous = nf.ambiguous;
         }
       }
+    }
+    // One name asked for with --kind refs and no reference indexed (a property key, a name only used through another object, a language
+    // without reference data): the text search of the same name answers it, in one extra query. Only an empty reply changes.
+    if (opts.nameFallback && kind === 'refs' && !all.length && words(q).length === 1) {
+      const t = findText(db, q, ctx);
+      if (t.hits.length) { toks = t.tokens; all = t.hits.slice(0, REFS_TEXT_FALLBACK); res.refsFallback = { shown: all.length, total: t.hits.length }; }
     }
   }
   all = all.slice(0, MAX_RESULTS);
@@ -794,11 +809,13 @@ export function formatSearch(result, opts = {}) {
   const nameList = nf ? nf.names.join(', ') : '';
   // The notice comes before every result: the ambiguity list too, for every kind and on every page.
   if (nf && !result.empty) {
+    const cutNote = nf.cut > 0 ? ` ${nf.cut} more text line${nf.cut === 1 ? '' : 's'} of the names not shown; one name with --kind text lists them.` : '';
     if (nf.hadFull) {
       const left = nf.hidden > 0 ? ` ${nf.hidden} more match${nf.hidden === 1 ? '' : 'es'} of the whole sentence not shown; see them with --kind text.` : '';
-      lines.push(`searched the names in it first: ${nameList}.${left} Send one name next time.`);
-    } else lines.push(`the full search found nothing; searched the names in it instead: ${nameList}. Next time send one name (function, class, file or exact string).`);
+      lines.push(`searched the names in it first: ${nameList}.${left}${cutNote} Send one name next time.`);
+    } else lines.push(`the full search found nothing; searched the names in it instead: ${nameList}.${cutNote} Next time send one name (function, class, file or exact string).`);
   }
+  if (result.refsFallback && !result.empty) lines.push(`no reference to ${result.query} is indexed; the text search of the name answered (${result.refsFallback.shown}${result.refsFallback.total > result.refsFallback.shown ? ` of ${result.refsFallback.total}` : ''} lines):`);
   if (result.ambiguous && result.offset === 0) {
     const a = result.ambiguous;
     const cut = a.count > a.candidates.length;

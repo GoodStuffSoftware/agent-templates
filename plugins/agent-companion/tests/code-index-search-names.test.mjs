@@ -97,6 +97,7 @@ function seed(fx) {
   file('src/tok.js', 'javascript', 'function tokenizer() {}\nfunction where() {}\n', [['tokenizer', 'function', 1, 1], ['where', 'function', 2, 2]]);
   for (let i = 0; i < 30; i++) file(`gen/part${i}.js`, 'javascript', `export const bulkItem${i} = 1; // genericName\n`, [[`genericName`, 'const', 1, 1]]);
   file('src/widget.js', 'javascript', 'export function planWidget() {}\n', [['planWidget', 'function', 1, 1]]);
+  for (let i = 0; i < 9; i++) file(`docs/ck${i}.md`, 'markdown', `Section ${i} uses cacheKey in prose.\n`, []);
   for (let i = 0; i < 6; i++) file(`notes/w${i}.md`, 'markdown', `Note ${i}: see the planning notes about the tokenizer.\n`, []);
   closeDb(db);
   return { dir };
@@ -397,5 +398,57 @@ test('names first: the options keep their meaning (--kind, --path, --lang) and o
     const a = search(s.db, one, { cwd: s.dir });
     assert.deepEqual(nf(s, one), a, one);
     assert.equal(formatSearch(nf(s, one)).text, formatSearch(a).text, one);
+  }
+}));
+
+// ---- the names' own text lines are cut (kind any), and an empty one-name --kind refs answer falls back to the text search ----
+
+test('names: of the names own text lines six stay, definitions are never cut, and the notice counts the rest', { skip }, () => withStore((s) => {
+  const r = nf(s, 'where is cacheKey used in the thing');
+  assert.equal(r.nameFallback.found, true);
+  assert.equal(r.hits.filter((h) => h.type === 'text').length, 6);
+  assert.equal(r.nameFallback.cut, 3);
+  const out = formatSearch(r).text;
+  assert.match(out, /3 more text lines of the names not shown; one name with --kind text lists them\./);
+  // a name with definitions keeps them: genericName has thirty
+  const d = nf(s, 'what is genericName doing in the thing');
+  assert.ok(d.hits.filter((h) => h.type === 'def').length >= 20);
+  // kind text is not cut: it is what the notice sends to
+  const t = nf(s, 'where is cacheKey used', { kind: 'text' });
+  assert.ok(t.total >= 9);
+  assert.equal(t.nameFallback?.cut, undefined);
+}));
+
+test('refs fallback: one name with no reference indexed answers from the text search and says so', { skip }, () => withStore((s) => {
+  const plain = search(s.db, 'cacheKey', { cwd: s.dir, kind: 'refs' });
+  assert.equal(plain.empty, true, 'today: empty');
+  const r = nf(s, 'cacheKey', { kind: 'refs' });
+  assert.equal(r.empty, false);
+  assert.ok(r.hits.every((h) => h.type === 'text'));
+  assert.equal(r.hits.length, 8, 'at most eight lines');
+  assert.deepEqual(r.refsFallback, { shown: 8, total: 9 });
+  const out = formatSearch(r).text.split('\n');
+  assert.match(out[1], /^no reference to cacheKey is indexed; the text search of the name answered \(8 of 9 lines\):$/);
+  assert.match(out[2], /^text docs\/ck\d\.md:1 /);
+}));
+
+test('refs fallback: only an empty one-name refs reply changes', { skip }, () => withStore((s) => {
+  // references found: byte for byte the same
+  const a = search(s.db, 'parseFooBar', { cwd: s.dir, kind: 'refs' });
+  assert.equal(a.empty, false);
+  const b = nf(s, 'parseFooBar', { kind: 'refs' });
+  assert.equal(b.refsFallback, undefined);
+  assert.equal(formatSearch(b).text, formatSearch(a).text);
+  // nothing in the text either: the same empty answer
+  const e = search(s.db, 'nowhereToBeFound', { cwd: s.dir, kind: 'refs' });
+  const f = nf(s, 'nowhereToBeFound', { kind: 'refs' });
+  assert.equal(f.refsFallback, undefined);
+  assert.equal(formatSearch(f).text, formatSearch(e).text);
+  // other kinds and the option off: untouched
+  assert.equal(search(s.db, 'cacheKey', { cwd: s.dir, kind: 'refs', nameFallback: false }).empty, true);
+  for (const kind of ['def', 'file']) {
+    const x = search(s.db, 'cacheKey', { cwd: s.dir, kind });
+    assert.equal(nf(s, 'cacheKey', { kind }).refsFallback, undefined);
+    assert.equal(formatSearch(nf(s, 'cacheKey', { kind })).text, formatSearch(x).text, kind);
   }
 }));
