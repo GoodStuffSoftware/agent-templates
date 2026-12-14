@@ -158,3 +158,15 @@ test('ambiguous name: at most three files named like it', { skip }, () => withSt
   const r = find(s, 'client');
   assert.equal(r.ambiguous.files.length, 3);
 }));
+
+test('ambiguous name: a file named like it that declares it too, beyond the candidates shown, is listed once', { skip }, () => withStore({
+  files: [...['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].map((d) => [`src/${d}/mod.ts`, 'typescript', 'export function client() {}\n', [['client', 'function', 1, 1]]]),
+    ['zz/deep/path/for/the/file/client.ts', 'typescript', 'export function client() {}\n', [['client', 'function', 1, 1]]]], git: false,
+}, (s) => {
+  const r = find(s, 'client');
+  assert.ok(r.ambiguous);
+  const where = 'zz/deep/path/for/the/file/client.ts';
+  const n = r.ambiguous.candidates.filter((c) => c.path === where).length + (r.ambiguous.files || []).filter((f) => f.path === where).length;
+  assert.equal(n, 1);
+  assert.equal(formatSearch(r).text.split('\n').filter((l) => l.includes(where)).length, 1);
+}));

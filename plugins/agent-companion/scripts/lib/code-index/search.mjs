@@ -610,7 +610,6 @@ function oneNameFirst(db, q, ctx, defs, all) {
   const moved = new Set([...declaring, ...named].map(hitKey));
   const rest = all.filter((h) => (h.type === 'def' ? h.tier !== 0 : !moved.has(hitKey(h))));
   const out = [...exact, ...declaring, ...named, ...rest];
-  out.named = named; // the files called like the query, for the ambiguity list (which shows no hits)
   return out;
 }
 
@@ -890,12 +889,13 @@ export function search(db, query, opts = {}) {
       if (first) {
         all = first;
         if (!defs.some((d) => d.tier === 0)) res.ambiguous = null;
-        else if (res.ambiguous) {
-          // The ambiguity list replaces the hits, so a file called like the name is listed with it (unless it is one of the candidates shown).
-          const listed = new Set(res.ambiguous.candidates.map((c) => `${c.repo}\u0000${c.path}`));
-          const files = first.named.filter((h) => !listed.has(hitKey(h))).map((h) => ({ repo: h.repo, path: h.path }));
-          if (files.length) res.ambiguous.files = files;
-        }
+      }
+      if (res.ambiguous && defs.some((d) => d.tier === 0)) {
+        // The ambiguity list replaces the hits, so a file called like the name is listed with it (unless it is one of the candidates shown;
+        // one that declares the name too, but is not shown, counts as a file).
+        const listed = new Set(res.ambiguous.candidates.map((c) => `${c.repo}\u0000${c.path}`));
+        const files = namedFiles(db, q, ctx).filter((h) => !listed.has(hitKey(h))).slice(0, EXACT_FILES).map((h) => ({ repo: h.repo, path: h.path }));
+        if (files.length) res.ambiguous.files = files;
       }
     }
     if (kind === 'memory' || kind === 'any') all = all.concat(findMemory(db, q, ctx));
