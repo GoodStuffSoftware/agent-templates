@@ -476,6 +476,18 @@ export function fitWeights(rows, { boot = 400, current = planWeights() } = {}) {
   return { weights: base.w, intervals, held, heldW, windows, use, rms: Math.sqrt(base.rss / Math.max(1, base.n - groups.length - free.length)), free };
 }
 
+// The latest limit change (ms) among `changes` that is already past, or NaN. Option claude_accounts, limitChanges.
+export function lastChangeOf(changes, now = Date.now()) {
+  const past = (Array.isArray(changes) ? changes : []).filter((c) => Number.isFinite(c) && c <= now);
+  return past.length ? Math.max(...past) : NaN;
+}
+// What a fit knows of a declared limit change: { from (ISO), windows (weekly windows that opened after it), firstWindow (ISO, when the first
+// of them opened), need, short }. `short`: fewer windows than MIN_LASTING_WINDOWS, so no limit is proposed.
+function sinceChangeOf(chg, rows) {
+  const wins = [...new Set(rows.map((r) => r.win))].sort((a, b) => a - b);
+  return { from: new Date(chg).toISOString(), windows: wins.length, firstWindow: wins.length ? new Date(wins[0] - WEEK).toISOString() : null, need: MIN_LASTING_WINDOWS, short: wins.length < MIN_LASTING_WINDOWS };
+}
+
 // The fit over rows: { n, windows, rms, models: {alias: {weight, interval, readings, calls, held?}}, rangeWindows, upp: {value, interval, windows, noRange}, ... }.
 // `uppFrom` (ms): the units per 1% is then fitted over the windows that opened at or after it only (the figure in force came from a lasting
 // change, so weeks from before it must not pull it back). The units per 1% is fitted at the weights in force. `prebuilt` ({rows, windows}):
@@ -519,8 +531,14 @@ export function fit(readings, reqs, { boot = 400, since = NaN, uppFrom = NaN, ch
   }
   let upp = null;
   if (!prebuilt) {
-    const fr = fitRate(Number.isFinite(uppFrom) ? rows.filter((r) => r.win - WEEK >= uppFrom) : rows, { boot });
+    // Only the windows since the latest change of limit: a lasting one (uppFrom) or one the user declared (changes).
+    const chg = lastChangeOf(changes);
+    const cut = Math.max(Number.isFinite(uppFrom) ? uppFrom : -Infinity, Number.isFinite(chg) ? chg : -Infinity);
+    const since = Number.isFinite(cut) ? rows.filter((r) => r.win - WEEK >= cut) : rows;
+    const fr = fitRate(since, { boot });
     upp = fr || { value: null, interval: null, windows: 0, noRange: true }; // too few rows since: nothing to compare with
+    const declared = Number.isFinite(chg) && !(Number.isFinite(uppFrom) && uppFrom > chg);
+    if (declared) upp.sinceChange = sinceChangeOf(chg, since);
   }
   return {
     n: rows.length,
@@ -718,14 +736,17 @@ export function fitAccounts(readings, reqs, history, { boot = 400, since = NaN, 
     const sc = scopeToAccount(acct, readings, reqs, history);
     const { rows } = buildRows(sc.readings, sc.reqs, { since });
     const own = figureInForce(current, acct);
-    const from = own.basis === 'account' ? Date.parse(own.windowsFrom) : NaN; // only the account's own entry says where its windows begin
+    const lasting = own.basis === 'account' ? Date.parse(own.windowsFrom) : NaN; // only the account's own entry says where its windows begin
+    const chg = lastChangeOf(changes[acct] || changes[String(acct).toLowerCase()] || []);
+    const from = Math.max(Number.isFinite(lasting) ? lasting : -Infinity, Number.isFinite(chg) ? chg : -Infinity); // windows since the latest change of limit, declared or lasting
     const known = rows.filter((r) => r.win - WEEK >= start && !(r.win - WEEK < from));
     const covered = known.filter((r) => !spans.some((s) => s.from < r.t && s.to > r.win - WEEK));
     const windows = new Set(covered.map((r) => r.win)).size;
     const unattributedWindows = new Set(known.filter((r) => !covered.includes(r)).map((r) => r.win)).size;
     const f = fitRate(covered, { boot });
+    const sinceChange = Number.isFinite(chg) && !(Number.isFinite(lasting) && lasting > chg) ? sinceChangeOf(chg, covered) : undefined;
     const perWindow = windowFigures(rows.filter((r) => r.win - WEEK >= start && !spans.some((s) => s.from < r.t && s.to > r.win - WEEK)), { changes: changes[acct] || changes[String(acct).toLowerCase()] || [] });
-    out[acct] = f ? { enough: true, n: f.n, windows, unattributedWindows, upp: { value: f.value, interval: f.interval, windows: f.windows, noRange: f.noRange }, perWindow } : { enough: false, n: covered.length, windows, unattributedWindows, perWindow };
+    out[acct] = f ? { enough: true, n: f.n, windows, unattributedWindows, upp: { value: f.value, interval: f.interval, windows: f.windows, noRange: f.noRange }, perWindow, ...(sinceChange ? { sinceChange } : {}) } : { enough: false, n: covered.length, windows, unattributedWindows, perWindow, ...(sinceChange ? { sinceChange } : {}) };
   }
   return out;
 }
