@@ -55,7 +55,7 @@ import { accountHistory } from '../../../hooks/lib/account.mjs';
 import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
 import { transcriptsRoot as defaultTranscriptsRoot } from '../transcripts.mjs';
-import { computeEfficiency, transcriptLocator, leadCompactionsOf, leadTranscriptsPresent } from './efficiency.mjs';
+import { computeEfficiency, transcriptLocator, leadCompactionsOf, leadTranscriptsPresent, markerValues, changedMarkers } from './efficiency.mjs';
 import { keepFewer, readFewer, stampSources, storedDate } from './keep.mjs';
 import { markOf, withInputs, incompleteOf, retryReason, nextHistory, incompleteAmong, incompleteText, correctedText } from './incomplete.mjs';
 import {
@@ -714,6 +714,7 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
   for (const name of ['compactions', 'landings', 'opus', 'handoff', 'accounts']) {
     if (res.efficiency[name] !== (prior && prior.efficiency && prior.efficiency[name])) res.efficiency[name] = stampSources(name, res.efficiency[name], ctx.nowT);
   }
+  const freshComp = res.efficiency.compactions;
   const keptList = keepFewer(res.efficiency, prior, { runner: RUNNER_VERSION });
   // A part reused as stored (same inputs, new runner version) was not read again, so the check above never saw its sources.
   // Compactions: count the lead transcripts that are still there (a stat per file) and compare with the files the stored part was read from.
@@ -732,9 +733,16 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
   const fc = res.efficiency && res.efficiency.compactions;
   const pc = prior && prior.efficiency && prior.efficiency.compactions;
   let kept = keptList.some((k) => k.part === 'efficiency.compactions');
-  if (same &&isObj(fc) && isObj(pc) && !pc.gap && !pc.deferred && !fc.gap && (fc.deferred === true || fc.unreadable > (pc.unreadable || 0))) {
+  if (same && isObj(fc) && isObj(pc) && !pc.gap && !pc.deferred && !fc.gap && (fc.deferred === true || fc.unreadable > (pc.unreadable || 0))) {
     res.efficiency.compactions = pc;
     kept = fc.deferred !== true;
+  }
+  // The Claude Code builds of the day are read from the same transcripts: when the stored compactions part stands in for the new reading, the build marker follows it.
+  const stands = res.efficiency.compactions;
+  const mk = res.efficiency.markers;
+  if (stands !== freshComp && isObj(stands) && !stands.gap && isObj(mk) && isObj(mk.values)) {
+    const values = { ...mk.values, claudeCode: markerValues({ cc: stands.versions }).claudeCode };
+    res.efficiency.markers = { ...mk, values, changed: changedMarkers(effSeams.prev, values) };
   }
   const mark = withInputs(markOf(res.efficiency && res.efficiency.compactions, { nowT: ctx.nowT, kept }), ctx.unread, { nowT: ctx.nowT });
   if (mark) res.incomplete = mark;

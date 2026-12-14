@@ -133,6 +133,23 @@ test('an earlier note stays while the transcript is gone, and a day whose transc
   } finally { fx.cleanup(); }
 });
 
+test('a kept compactions part and the build marker of the day agree', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx);
+    s.compactions(2);
+    s.run();
+    assert.equal(readResult(s.root, DAY).efficiency.markers.values.claudeCode, '2.1.326');
+    rmSync(s.tpath);
+    s.writeFacts(30);
+    s.run();
+    const now = readResult(s.root, DAY);
+    assert.ok(now.kept && now.kept.some((k) => k.part === 'efficiency.compactions'));
+    assert.deepEqual(now.efficiency.compactions.versions, { '2.1.326': 1 });
+    assert.equal(now.efficiency.markers.values.claudeCode, '2.1.326', 'the marker names the builds of the kept part, not n/a');
+  } finally { fx.cleanup(); }
+});
+
 test('--force keeps the stored compactions when the transcripts are gone; a second run does not compute the day again', () => {
   const fx = makeFixture();
   try {
