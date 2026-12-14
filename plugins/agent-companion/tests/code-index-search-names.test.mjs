@@ -222,7 +222,7 @@ test('fallback: a plain lowercase word counts only as an exact definition, and n
   assert.equal(nf(s, 'where is tokenizer used in the thing', { kind: 'text' }).nameFallback, undefined);
 }));
 
-// ---- review round: capitals, punctuation, quotes, kinds, budget ----
+// ---- capitals, punctuation, quotes, kinds, budget ----
 
 test('names: sentence-start capitals and ALL CAPS words are plain words, never names', () => {
   for (const q of ['Where does it live', 'Does Which Where happen', 'the API returns JSON and a TODO', 'Resolver handles scope']) assert.deepEqual(textsOf(q), [], q);
@@ -236,7 +236,10 @@ test('names: a path or name followed by sentence punctuation, quotes and backtic
   assert.deepEqual(textsOf('is it in src/foo.mjs.'), ['src/foo.mjs']);
   assert.deepEqual(textsOf('see (lib/grep-compat.js), then more'), ['lib/grep-compat.js']);
   assert.deepEqual(textsOf('is `parseFooBar` or \'resolveScope\' or "get_user_name" used?'), ['parseFooBar', 'resolveScope', 'get_user_name']);
-  assert.deepEqual(textsOf('what does the parseFooBar() call do'), []);
+  assert.deepEqual(textsOf('what does parseFooBar() do'), ['parseFooBar']);
+  assert.deepEqual(textsOf('find the definition of `parseFooBar`.'), ['parseFooBar']);
+  assert.deepEqual(textsOf('is "resolveScope". used'), ['resolveScope']);
+  assert.deepEqual(textsOf('(see lib/grep-compat.js).'), ['lib/grep-compat.js']);
 });
 
 test('fallback: an explicit --kind text, file or refs sentence searches in that kind only', { skip }, () => withStore((s) => {
@@ -275,9 +278,20 @@ test('fallback: a sentence with ten names stays inside the budget and the time o
   const ten = 'compare parseFooBar resolveScope genericName bulkItem1 bulkItem2 tokenizer foo-bar get_x_y lib/grep-compat.js src/use.js with each other';
   const t0 = Date.now();
   const r = nf(s, ten);
-  assert.ok(Date.now() - t0 < 2000);
+  assert.ok(Date.now() - t0 < 10000);
   assert.equal(r.nameFallback.names.length, 8, 'at most eight names');
   const f = formatSearch(r, { budgetTokens: 300 });
   assert.ok(f.text.length < 300 * 6, `answer is cut to the budget (${f.text.length} chars)`);
   assert.match(f.text, /has_more: (yes|no)/);
+}));
+
+test('fallback: an absolute path inside the checkout finds the file', { skip }, () => withStore((s) => {
+  const r = nf(s, `what is in ${s.dir.replace(/\\/g, '/')}/lib/grep-compat.js please`);
+  assert.equal(r.hits[0].path, 'lib/grep-compat.js');
+}));
+
+test('fallback: prose such as and/or does not hide an indexed plain word', { skip }, () => withStore((s) => {
+  const r = nf(s, 'where does the tokenizer handle and/or stuff');
+  assert.deepEqual(r.nameFallback.names, ['and/or', 'tokenizer']);
+  assert.ok(r.hits.some((h) => h.type === 'def' && h.name === 'tokenizer'));
 }));

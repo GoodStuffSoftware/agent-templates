@@ -29,10 +29,13 @@ const TRIM_LEAD = /^[`'"([{<]+/;
 const TRIM_TAIL = /[`'")\]}>,;:!?]+$/;
 
 function clean(raw) {
-  let t = String(raw).replace(TRIM_LEAD, '').replace(TRIM_TAIL, '');
-  t = t.replace(/\.+$/, ''); // a sentence-ending dot
-  t = t.replace(/'s$/, '');
-  return t;
+  let t = String(raw);
+  for (let i = 0; i < 6; i++) {
+    const before = t;
+    t = t.replace(TRIM_LEAD, '').replace(/\(\)[`'")\]}>,;:!?.]*$/, '').replace(TRIM_TAIL, '').replace(/\.+$/, ''); // a call written name(), a sentence-ending dot
+    if (t === before) break;
+  }
+  return t.replace(/'s$/, '');
 }
 
 /** Shape of one cleaned token: 'path' | 'dotted' | 'qualified' | 'snake' | 'kebab' | 'camel' | 'plain' | null (not a name or word). */

@@ -519,8 +519,15 @@ function searchNames(db, q, kind, ctx) {
   const { names, plain } = recogniseNames(q);
   const tried = [];
   const defs = []; const refs = []; const text = []; const files = []; const mem = [];
+  const roots = ctx.views.map((v) => String(v.path).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase());
+  const inView = (t) => { // an absolute path names a file inside a view: search for the part below the view's folder
+    const low = t.toLowerCase();
+    const r = roots.find((x) => low.startsWith(x + '/'));
+    return r ? t.slice(r.length + 1) : t;
+  };
   const fromNames = (list) => {
-    for (const n of list) {
+    for (const n0 of list) {
+      const n = n0.shape === 'path' ? { ...n0, text: inView(n0.text) } : n0;
       tried.push(n.text);
       if (wantDef) defs.push(...findDefs(db, n.text, ctx));
       if (kind === 'refs') refs.push(...findRefs(db, n.text, ctx));
@@ -533,7 +540,8 @@ function searchNames(db, q, kind, ctx) {
     }
   };
   if (names.length) fromNames(names);
-  else if (kind === 'def' || kind === 'any' || kind === 'refs') {
+  const found = () => defs.length || refs.length || text.some((l) => l.length) || files.length || mem.length;
+  if (!(names.length && found()) && (kind === 'def' || kind === 'any' || kind === 'refs')) {
     let used = 0;
     for (const w of plain) {
       if (used >= MAX_PLAIN) break;
