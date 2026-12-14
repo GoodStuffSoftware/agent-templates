@@ -1134,7 +1134,10 @@ const telemetryCoverageCheck = {
     const bad = result.days.filter((d) => d.status === 'silent' || d.status === 'partial');
     const findings = bad.map((d) => `${d.day}: ${d.status.toUpperCase()} — ${d.transcriptSpawns} transcript Agent spawn(s), `
       + `${d.telemetryRows} spawns.jsonl row(s)${d.partialDay ? ' (today, still in progress)' : ''}`);
-    if (result.truncated) findings.push('transcript walk was truncated by the file/byte cap — coverage may be undercounted');
+    if (result.scope && result.scope.sentence) {
+      const unknown = result.days.filter((d) => d.status === 'unknown').map((d) => d.day);
+      findings.push(`transcripts ${result.scope.sentence}: ${unknown.length} day(s) unknown (may be undercounted)${unknown.length ? `: ${unknown.join(', ')}` : ''}`);
+    }
     return { status: bad.length ? 'warn' : 'ok', findings, data: result };
   },
 };

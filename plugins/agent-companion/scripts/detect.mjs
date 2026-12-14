@@ -1441,13 +1441,13 @@ try {
 // --- 7. Enforcement silent (telemetry coverage vs. transcripts) --------
 // spawns.jsonl going quiet looks identical whether nothing was spawned or the
 // guard stopped recording. Transcripts are independent ground truth. Bounded
-// to 20s / 5,000 files / 2GB here specifically — this is the DAILY scout, and
-// a slow signal that blocks the quiet-day fast path defeats the point of it;
-// the full-depth version of this check has no such cap (see the
-// telemetry-coverage audit check).
+// to 60s here (no file or byte limit, newest files first) — this is the DAILY
+// scout, and a slow signal that blocks the quiet-day fast path defeats the point
+// of it. When the time limit hits, the days the unread files could still add to
+// are "unknown" (not a signal) and the signal text names what was left out.
 try {
   const coverage = await telemetryCoverage({
-    days: daysArg, maxMs: 20000, maxFiles: 5000, maxBytes: 2 * 1024 * 1024 * 1024,
+    days: daysArg, maxMs: 60000,
     partialRatio: opt('coverage_partial_ratio', 0.5),
   });
   const bad = coverage.days.filter((d) => d.status === 'silent' || d.status === 'partial');
@@ -1455,7 +1455,7 @@ try {
     const label = bad.map((d) => `${d.day}(${d.status})`).join(', ');
     sig('enforcement_silent',
       `${bad.length} day(s) in the last ${daysArg} had spawns but no guard telemetry: ${label}`
-      + (coverage.truncated ? ' (transcript walk truncated by caps)' : ''),
+      + (coverage.scope && coverage.scope.sentence ? ` (transcripts ${coverage.scope.sentence}; ${coverage.unknownDays} day(s) unknown)` : ''),
       'telemetry-coverage');
   }
 } catch { /* coverage check unreadable: not a signal, does not block the scout */ }
