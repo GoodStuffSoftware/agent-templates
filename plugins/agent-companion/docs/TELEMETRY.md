@@ -886,6 +886,8 @@ Written by `hooks/scope-tripwire.mjs` when a helper's Write of a new file the br
 
 Written by `hooks/standing-rules.mjs` at a session start whose rule block did not fit the session-start budget (`standing_rules_session_start_max_chars`, else `standing_rules_max_chars`). The same session also gets a "WARNING, standing rules lost" line first in its rule block. Nothing is written when every rule fits.
 
+A second kind of row, `session-start-gate-slow`, is written when a rule's gate ran out of its time budget at a session start. Gates that read files outside the plugin's own state (`child_session`, which looks the session up in the desktop app's records, and `cloud-test-runners`) share a budget of 3 seconds, and the records lookup also stops after 400 files or 2 seconds. A gate that runs out only silences the rules behind it; every other rule prints. The row has `session_id`, `gate`, `ms` (time spent) and `files` (records read); nothing is written when no gate runs out.
+
 | field | type | meaning |
 |---|---|---|
 | `v` | number | schema version |
