@@ -258,12 +258,8 @@ export function transcriptLocator(transcriptsRoot) {
   };
 }
 
-/**
- * Lead (main-thread) sessions of the day: those with main-thread requests. For each, its compactions inside [fromMs, toMs) and the
- * median context tokens just before compacting (compactMetadata.preTokens). Also the Claude Code builds the sessions ran on.
- * `transcriptsRoot/<proj>/<sid>.jsonl` is read; a missing file is counted as unreadable, never as zero compactions.
- */
-export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = null, chunkBytes = TRANSCRIPT_CHUNK_BYTES, locate = null }) {
+// The day's lead sessions (those with main-thread requests): Map(sid -> { sid, proj }).
+function leadSessionsOf(rows) {
   const sess = new Map();
   for (const r of rows || []) {
     const mainReq = Object.values(r.tok || {}).reduce((a, mt) => a + ((mt && mt.m && mt.m[5]) || 0), 0);
@@ -272,6 +268,35 @@ export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = 
     if (!e.proj && r.proj) e.proj = r.proj;
     sess.set(r.sid, e);
   }
+  return sess;
+}
+
+/**
+ * How many of the day's lead transcripts exist now ({ read, total }): a stat per file, no read. For a stored compactions block that is
+ * reused as stored, it says whether the files it rests on are still there.
+ */
+export function leadTranscriptsPresent({ rows, transcriptsRoot, locate = null }) {
+  const sess = leadSessionsOf(rows);
+  let read = 0;
+  for (const e of sess.values()) {
+    let found = false;
+    try { found = !!(e.proj && transcriptsRoot && statSync(join(transcriptsRoot, e.proj, `${e.sid}.jsonl`))); } catch { found = false; }
+    if (!found && typeof locate === 'function') {
+      const alt = locate(String(e.sid));
+      try { found = !!(alt && statSync(alt)); } catch { found = false; }
+    }
+    if (found) read += 1;
+  }
+  return { read, total: sess.size };
+}
+
+/**
+ * Lead (main-thread) sessions of the day: those with main-thread requests. For each, its compactions inside [fromMs, toMs) and the
+ * median context tokens just before compacting (compactMetadata.preTokens). Also the Claude Code builds the sessions ran on.
+ * `transcriptsRoot/<proj>/<sid>.jsonl` is read; a missing file is counted as unreadable, never as zero compactions.
+ */
+export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = null, chunkBytes = TRANSCRIPT_CHUNK_BYTES, locate = null }) {
+  const sess = leadSessionsOf(rows);
   const out = [];
   const versions = {};
   let unreadable = 0;
