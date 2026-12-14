@@ -691,6 +691,7 @@ export async function runUnderQueue({
     err(`resource-queue: cannot start "${cmd[0]}": ${e.message}`);
     return e.code === 'EACCES' ? 126 : 127;
   }
+  let childEnded = false; // a throw while the command still runs must not let it outlive its lease
   try {
     // The probe tick, shared by both drivers below. With the native sampler its table is the wrapper's shared
     // snapshot (one per tick), else sampleTree's own default (PowerShell). Windows parent links from msys stay
@@ -762,6 +763,7 @@ export async function runUnderQueue({
       });
       child.on('exit', (c, sig) => done(c ?? (sig ? 128 + signalNumber(sig) : 1)));
     });
+    childEnded = true;
     clearInterval(probeTimer);
     stopped = true;
     clearTimeout(reapTimer);
@@ -796,7 +798,7 @@ export async function runUnderQueue({
     await readSpared();
     writeCancelRecord(); // a throw after a cancel: the ledger's exit hook releases the lease later, so the record goes first
     if (sampler.job?.on) { try { await rateGate.release(); } catch { /* best effort */ } } // the Slow down limit does not outlive the wrapper
-    await keepSurvivors();
+    if (childEnded) await keepSurvivors(); // still running: it ends with this wrapper, as before
     controlEnd();
     throw e;
   }
