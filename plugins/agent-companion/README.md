@@ -1053,6 +1053,9 @@ node scripts/cache-ttl.mjs                  # last 30 days, human report
 node scripts/cache-ttl.mjs --days 60 --json  # a different window, machine-readable
 ```
 
+The newest transcript files are read first. If a limit leaves older files out,
+the report says how many, and the verdict names the days it rests on.
+
 **Pricing is data, not code**: same rule as `config/model-tiers.json`, and
 deliberately a SEPARATE table: `model-tiers.json` classifies generic routing
 aliases (haiku/sonnet/opus/fable) for the spawn guards, which is coarser than

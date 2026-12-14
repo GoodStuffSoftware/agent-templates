@@ -66,7 +66,7 @@ import { tmpdir } from 'node:os';
 import { KNOWN_AGENT_TYPES, agentDefinition } from '../../hooks/lib/context.mjs';
 import {
   transcriptsRoot as sharedTranscriptsRoot, discoverTranscripts, readTranscript, resolveCrossFile, bandFor,
-  percentile, SYNTHETIC_MODEL as SHARED_SYNTHETIC_MODEL, NO_META_AGENT_TYPE as SHARED_NO_META,
+  readScope, percentile, SYNTHETIC_MODEL as SHARED_SYNTHETIC_MODEL, NO_META_AGENT_TYPE as SHARED_NO_META,
   gapsOf, isResumeAfterIdle,
 } from './transcripts.mjs';
 import { isBenchProject } from './cache-advisor.mjs';
@@ -178,7 +178,8 @@ export function percentiles(values, ps = [10, 50, 90]) {
 // reader's walk order. Workflow agents (subagents/workflows/<wf>/) are left
 // out, as they always were here.
 export function discoverFiles(root, { sinceMs = -Infinity, maxFiles = 20000, maxBytes = 4 * 1024 * 1024 * 1024 } = {}) {
-  const { files, truncated } = discoverTranscripts(root, { sinceMs, maxFiles, maxBytes });
+  const disc = discoverTranscripts(root, { sinceMs, maxFiles, maxBytes, newest: true });
+  const { files, truncated } = disc;
   const main = [];
   const subagent = [];
   for (const f of files) {
@@ -187,7 +188,7 @@ export function discoverFiles(root, { sinceMs = -Infinity, maxFiles = 20000, max
       subagent.push({ path: f.path, project: f.project, agentType: f.agentType, declaredModel: f.declaredModel, mtimeMs: f.mtimeMs });
     }
   }
-  return { main, subagent, truncated };
+  return { main, subagent, truncated, disc };
 }
 
 // --- Per-file request extraction --------------------------------------------
@@ -613,8 +614,18 @@ export async function computeCacheTtl({
 
   const discovered = existsSync(rootDir)
     ? discoverFiles(rootDir, { sinceMs: windowStartMs, maxFiles, maxBytes })
-    : { main: [], subagent: [], truncated: false };
+    : { main: [], subagent: [], truncated: false, disc: null };
   const { truncated } = discovered;
+  const scope = readScope(discovered.disc);
+  // The verdict is not withheld when files were left out: it says which days
+  // and how much of the data it rests on. The files are the newest, so the data
+  // runs from the oldest file read (its modification day) to now.
+  const readMtimes = [...discovered.main, ...discovered.subagent].map((f) => f.mtimeMs);
+  const oldestReadMs = readMtimes.length ? Math.min(...readMtimes) : null;
+  const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+  const basis = scope.leftOut && oldestReadMs !== null
+    ? `Based on files modified ${dayOf(oldestReadMs)} to ${dayOf(nowMs)} of the last ${days} days (${scope.sentence}).`
+    : '';
   const excludedProjects = new Set();
   const keep = (f) => {
     if (includeExperiments || !isExperimentProject(f.project, { tmp })) return true;
@@ -781,6 +792,8 @@ export async function computeCacheTtl({
     generatedAt: new Date(nowMs).toISOString(),
     filesScanned: { main: main.length, subagent: subagent.length },
     truncated,
+    scope,
+    verdictBasis: basis,
     subagentRequestsScanned,
     mainRequestsScanned,
     crossFileDuplicatesSkipped,

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { makeFixture } from './helpers.mjs';
@@ -814,4 +814,80 @@ test('global verdict: a delta that rounds to zero is not described as cheaper', 
   });
   assert.match(v.text, /delta 0\.00% \(no change\); 1h is not cheaper overall/);
   assert.doesNotMatch(v.text, /1h is cheaper overall/);
+});
+
+// --- A limit that leaves files out is said, newest files first ----------------
+
+function writeSubagent(root, name, tsMs, mtimeMs) {
+  const subDir = join(root, 'proj-a', `sess-${name}`, 'subagents');
+  mkdirSync(subDir, { recursive: true });
+  const path = join(subDir, `agent-${name}.jsonl`);
+  writeLines(path, [
+    userLine(plusMs(tsMs)),
+    assistantLine(plusMs(tsMs), { requestId: `r-${name}`, model: 'claude-sonnet-5-20260101', input: 10, write5m: 100, output: 5 }),
+  ]);
+  writeFileSync(join(subDir, `agent-${name}.meta.json`), JSON.stringify({ agentType: 'worker', model: 'sonnet' }));
+  const t = new Date(mtimeMs);
+  utimesSync(path, t, t);
+}
+
+test('a file limit keeps the newest file, and the sentence and the verdict basis name what was left out', async () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const root = join(dir, 'projects');
+    writeSubagent(root, 'old', 0, T0 + 3600000);
+    writeSubagent(root, 'new', 1000, T0 + 7200000);
+    const result = await computeCacheTtl({ days: 30, now: new Date(T0 + 86400000), transcriptsRoot: root, maxFiles: 1 });
+    assert.equal(result.filesScanned.subagent, 1);
+    assert.equal(result.scope.newestFirst, true);
+    assert.equal(result.scope.leftOutFiles, 1);
+    assert.match(result.scope.sentence, /the newest files; 1 older file left out/);
+    assert.equal(result.subagentRequestsScanned, 1, 'the newest file is the one that was read');
+    assert.match(result.verdictBasis, /^Based on files modified 2026-09-01 to 2026-09-02 of the last 30 days \(read /);
+    assert.ok(result.verdict.length > 0, 'the verdict is not withheld');
+    const json = JSON.parse(JSON.stringify(result));
+    assert.equal(json.scope.sentence, result.scope.sentence);
+    assert.equal(json.verdictBasis, result.verdictBasis);
+  } finally {
+    cleanup();
+  }
+});
+
+test('nothing left out: no sentence, no verdict basis, both files counted', async () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const root = join(dir, 'projects');
+    writeSubagent(root, 'old', 0, T0 + 3600000);
+    writeSubagent(root, 'new', 1000, T0 + 7200000);
+    const result = await computeCacheTtl({ days: 30, now: new Date(T0 + 86400000), transcriptsRoot: root });
+    assert.equal(result.scope.sentence, '');
+    assert.equal(result.scope.leftOut, false);
+    assert.equal(result.verdictBasis, '');
+    assert.equal(result.filesScanned.subagent, 2);
+    assert.equal(result.subagentRequestsScanned, 2);
+  } finally {
+    cleanup();
+  }
+});
+
+test('cache-ttl CLI, nothing left out: text has no sentence and JSON has an empty scope sentence and basis', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const root = join(dir, 'projects');
+    writeSubagent(root, 'old', Date.now() - T0 - 3600000, Date.now() - 3600000);
+    writeSubagent(root, 'new', Date.now() - T0, Date.now());
+    const run = (extra) => spawnSync(process.execPath, [
+      join(import.meta.dirname, '..', 'scripts', 'cache-ttl.mjs'), '--days', '30', ...extra,
+    ], { env: { ...process.env, AGENT_COMPANION_TRANSCRIPTS_ROOT: root }, encoding: 'utf8', windowsHide: true });
+    const text = run([]);
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout, /files scanned:2 main, 0 subagent|files scanned:0 main, 2 subagent/);
+    assert.doesNotMatch(text.stdout, /left out/);
+    assert.match(text.stdout, /VERDICT: [^\n]*[^ ]\n?$/);
+    const json = JSON.parse(run(['--json']).stdout);
+    assert.equal(json.scope.sentence, '');
+    assert.equal(json.verdictBasis, '');
+  } finally {
+    cleanup();
+  }
 });

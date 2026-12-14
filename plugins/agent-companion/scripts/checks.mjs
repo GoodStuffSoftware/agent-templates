@@ -1134,7 +1134,10 @@ const telemetryCoverageCheck = {
     const bad = result.days.filter((d) => d.status === 'silent' || d.status === 'partial');
     const findings = bad.map((d) => `${d.day}: ${d.status.toUpperCase()} — ${d.transcriptSpawns} transcript Agent spawn(s), `
       + `${d.telemetryRows} spawns.jsonl row(s)${d.partialDay ? ' (today, still in progress)' : ''}`);
-    if (result.truncated) findings.push('transcript walk was truncated by the file/byte cap — coverage may be undercounted');
+    if (result.scope && result.scope.sentence) {
+      const unknown = result.days.filter((d) => d.status === 'unknown').map((d) => d.day);
+      findings.push(`transcripts ${result.scope.sentence}: ${unknown.length} day(s) unknown (may be undercounted)${unknown.length ? `: ${unknown.join(', ')}` : ''}`);
+    }
     return { status: bad.length ? 'warn' : 'ok', findings, data: result };
   },
 };
@@ -1493,7 +1496,9 @@ const modelResolutionMismatch = {
         `"${m.actual}" (${m.supersededBy}) — session build ${m.buildVersion || 'unknown'}` +
         `${m.belowFloor ? ' (below the alias-resolution floor: expected, but confirms the hazard is live)' : ' (at/above the floor: this should NOT still be happening)'} — ${m.file}`));
     findings.push(`${result.matched} spawn/transcript pair(s) correlated, ${result.unmatched} spawn row(s) had no matching transcript within tolerance`);
-    if (result.truncated) findings.push('scan was truncated by the file/byte/time cap — some recent activity may be uncounted');
+    if (result.apiReviewRunner) findings.push(`${result.apiReviewRunner} API review(s) ran through the haiku runner, as intended`);
+    if (result.scope?.sentence) findings.push(`scan ${result.scope.sentence}: some recent activity may be uncounted`);
+    if (result.timeCut) findings.push('scan stopped at the time limit: some recent activity may be uncounted');
     return { status: result.mismatches.length ? 'warn' : 'ok', findings, data: result };
   },
 };
@@ -1536,7 +1541,7 @@ const cacheTtlCheck = {
       // observed rewrite share vs. the share required to break even.
       `break-even per tier: ${result.breakEvenByTier.map((b) => `${b.alias} obs=${b.observedPct.toFixed(1)}% `
         + `be=${b.breakEvenPct.toFixed(1)}%`).join(', ')}`,
-      `verdict: ${result.verdict}`,
+      `verdict: ${result.verdict}${result.verdictBasis ? ` ${result.verdictBasis}` : ''}`,
       result.experimentProjects.included
         ? 'experiment projects included'
         : `${result.experimentProjects.excludedProjects} experiment project(s) excluded from every total `
@@ -1553,7 +1558,7 @@ const cacheTtlCheck = {
     if (result.subagentsAlreadyWriting1h) {
       findings.push(alreadyWriting1hNote(result.subagentWrite1hMTok));
     }
-    if (result.truncated) findings.push('transcript walk was truncated by the file/byte cap — numbers may be undercounted');
+    if (result.scope && result.scope.sentence) findings.push(`transcripts ${result.scope.sentence}: numbers rest on the newest files only`);
     return { status: result.truncated ? 'warn' : 'ok', findings, data: result };
   },
 };
