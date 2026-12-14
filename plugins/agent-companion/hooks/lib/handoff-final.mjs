@@ -185,6 +185,7 @@ export function createEvidence() {
   const events = []; // one per assistant tool call, in order: { id, names (.md files it writes), work, file (a Write/Edit tool, so a failed result means it did nothing), shell (a failed shell call may still have written) }
   const failed = new Map(); // tool_use id of a call that ended in an error -> its error text
   const notices = new Set(); // names of records the plugin named as the worker's own
+  const touched = new Set(); // names of plugin auto records (…-auto-handoff.md) that a work call of the worker mentions (a script or program of its own may have appended to one)
   let briefNames = new Set();
   // A failed Write/Edit did nothing at all. A failed shell call may still have written: a heredoc into the handoff followed by a failing command ends in an error
   // too, so it keeps its file names (and its work flag) unless the error text names one of them or says the write itself failed.
@@ -216,7 +217,9 @@ export function createEvidence() {
           else if (b.name === 'Bash' && b.input) names = bashMdNames(b.input.command);
           else if (b.name === 'PowerShell' && b.input) names = psMdNames(b.input.command);
           else if (['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(b.name)) file = true;
-          events.push({ id: b.id || null, names, file, shell: b.name === 'Bash' || b.name === 'PowerShell', work: isWorkCall(b.name, b.input) });
+          const work = isWorkCall(b.name, b.input);
+          if (work && b.input && typeof b.input.command === 'string') for (const m of b.input.command.matchAll(/[^\s"'`\\/]*-auto-handoff\.md/gi)) touched.add(m[0].toLowerCase());
+          events.push({ id: b.id || null, names, file, shell: b.name === 'Bash' || b.name === 'PowerShell', work });
         } else if (b.type === 'tool_result' && b.is_error === true && b.tool_use_id) failed.set(b.tool_use_id, resultText(b.content));
       }
     },
@@ -227,6 +230,7 @@ export function createEvidence() {
     // own: what a declared handoff may be (the hook): any .md the worker wrote, plus the records the plugin named as its own.
     get own() { const w = this.writtenMd; for (const n of notices) w.add(n); return w; },
     get briefNames() { return briefNames; },
+    get touched() { return touched; },
     // Number of calls so far (a position for reports) and, for a set of file names, the position of the last successful write to any of them (-1 none).
     get length() { return events.length; },
     lastWrite(names) { const set = nameSet(names); const ev = settled(); for (let i = ev.length - 1; i >= 0; i--) if (ev[i].names.some((n) => set.has(n))) return i; return -1; },
@@ -281,6 +285,13 @@ export function plannedHandoff(msg, { own = new Set(), brief = new Set(), exists
   return best ? { path: best, form: 'named' } : null;
 }
 
+// Stored file proof (names found changed during the run) that may be used for this worker. The plugin's own automatic record is rewritten during a run for reasons that
+// are not the worker's, so its modified time proves a write only when a work call of the worker (a program, a script) also mentions that record.
+export function usableProof(proven, ev) {
+  if (!proven || !proven.size) return new Set();
+  return new Set([...proven].filter((n) => !/-auto-handoff\.md$/.test(n) || (ev && ev.touched && ev.touched.has(n))));
+}
+
 // The path a final message DECLARES as its handoff (0.36.21): the exact "DONE: partial, handoff at <path>" words or a "Handoff:" / "Handoff at" label (forms 1 and 2),
 // never a path that only appears in the text. The last valid line wins. Same status rule as plannedHandoff (a done, blocked or failed report names none; the label
 // form needs a partial STATUS line). Returns the path as written (cleaned), else null. The SubagentStop hook stats this file (lib/handoff-file.mjs).
@@ -315,6 +326,7 @@ export function declaredHandoffPath(msg) {
 // in for the transcript's own write proof of a declared file (a write by a script the transcript patterns do not know); work after the report still undoes it.
 export function plannedFinal({ status, reports, hitLimit, ev, proven = null }) {
   if (status !== 'partial') return false;
+  proven = usableProof(proven, ev);
   let ci = -1;
   for (let i = reports.length - 1; i >= 0; i--) { const f = reports[i].pl && reports[i].pl.form; if (f === 'exact' || f === 'declared') { ci = i; break; } }
   if (ci >= 0) {

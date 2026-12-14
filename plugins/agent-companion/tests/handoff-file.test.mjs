@@ -131,3 +131,12 @@ test('the plugin\'s own automatic record proves nothing until the file is change
   const later = new Date(now + 30e3); utimesSync(f, later, later);
   assert.equal(changedDuringRun(f, now - 60e3, now + 60e3).changed, true, 'the worker appended later');
 });
+
+test('the plugin\'s own record in a report: the stored proof counts only when a program of the worker mentions that record', () => {
+  const A = '/w/tmp/job-worker-auto-handoff.md';
+  const rep = `STATUS: partial\nHandoff: ${A}`;
+  put('au1', { cmd: `python -c "p='${A}'; open(p,'a').write('next')"`, report: rep }); proofRow('au1', { path: A });
+  put('au2', { cmd: 'tail -n 5 ' + A, report: rep }); proofRow('au2', { path: A });
+  put('au3', { cmd: 'ls', report: rep }); proofRow('au3', { path: A });
+  assert.equal(run().plannedHandoffs, 1, 'only the worker that ran a program on the record');
+});

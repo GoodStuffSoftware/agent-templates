@@ -20,7 +20,7 @@ import { claudeDir, stateRootPath, opt, hookTimingFiles } from '../hooks/lib/con
 import * as S from '../hooks/lib/release-watch-state.mjs';
 import { isDesignedDeny, isStructuredRefusal, hookFailureKind, normalizeSignature } from '../hooks/lib/designed-denies.mjs';
 import { unitsPerPercent } from '../hooks/lib/plan-allowance.mjs';
-import { STATUS_LINE_RE, createEvidence, plannedHandoff, plannedFinal, nameOf } from '../hooks/lib/handoff-final.mjs';
+import { STATUS_LINE_RE, createEvidence, plannedHandoff, plannedFinal, nameOf, usableProof } from '../hooks/lib/handoff-final.mjs';
 
 // Session ids that only the install's live check writes (it feeds the guards invented commands and logs the denials). Exact ids, nothing guessed.
 export const SYNTHETIC_SESSIONS = new Set(['live-check']);
@@ -495,7 +495,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
             txt = tx; const m = STATUS_LINE_RE.exec(tx); const tg = m ? null : tagStatus(tx);
             if (m || tg) { stLine = m ? m[1].toLowerCase() : tg; if (!(tm >= W0)) stBefore = true; }
             // Every report is kept with its reading; plannedFinal (hooks/lib/handoff-final.mjs) decides at the end whether the handoff is the worker's ending.
-            reps.push({ len: tx.length, st: m ? m[1].toLowerCase() : tg, pl: plannedHandoff(tx, { own: proven.size ? new Set([...ev.writtenMd, ...proven]) : ev.writtenMd, brief: ev.briefNames, needOwn: true }), seq: ev.length });
+            reps.push({ len: tx.length, st: m ? m[1].toLowerCase() : tg, pl: plannedHandoff(tx, { own: proven.size ? new Set([...ev.writtenMd, ...usableProof(proven, ev)]) : ev.writtenMd, brief: ev.briefNames, needOwn: true }), seq: ev.length });
           }
         }
         if (b.type === 'tool_result' && b.is_error) {
