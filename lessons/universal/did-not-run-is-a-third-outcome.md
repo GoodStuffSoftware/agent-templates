@@ -6,7 +6,7 @@ requires: {}
 status: active
 since: 2026-08-17
 provenance: [contrib-2]
-corroborated: 4
+corroborated: 3
 ---
 Every check has three outcomes: pass, fail, did-not-run. "No failures" is also what a suite that executed nothing reports.
 

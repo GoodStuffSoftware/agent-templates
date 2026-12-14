@@ -16,5 +16,8 @@ A "push a backup ref before deleting" rule collides with a leak scan when the ol
 - Run `git bundle verify {{PATH}}.bundle`, and confirm with `git bundle list-heads` that each branch and tip is listed, before deleting anything.
 - Record the bundle path and the restore command: `git fetch {{PATH}}.bundle refs/heads/{{BRANCH}}:refs/heads/{{BRANCH}}`.
 - A bundle is one local copy: keep it somewhere that is itself backed up.
+- A bundle does not satisfy a guard that requires a pushed backup ref: get an explicit exception.
 
 Incident: a cleanup of old branches on a public repo had 52 backup pushes refused for private names and paths. One verified bundle backed them all up with nothing published.
+
+Related: [[a-state-tool-answers-about-its-own-clone]], [[promoter-strategy-must-match-target-history]], [[guard-hooks-deny-teach-ack]].

@@ -17,3 +17,5 @@ A gate or test picker that reads change text with regular expressions must know 
 - A state comparison sees only what it snapshots. List what that leaves out (data changes, runtime settings) and treat those as unknown, which selects more, never less.
 
 Incident: three reviews in a row found statement forms a pattern-based migration reader misread (several names in one statement, an edited role switch). Each would have skipped a test that breaks.
+
+Related: [[prove-a-changed-file-classifier-on-a-real-branch]], [[classify-by-the-import-graph-and-fail-closed-on-unknown-shapes]].

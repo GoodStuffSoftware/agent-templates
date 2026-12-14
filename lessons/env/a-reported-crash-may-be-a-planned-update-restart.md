@@ -2,7 +2,7 @@
 id: a-reported-crash-may-be-a-planned-update-restart
 title: A reported crash may be a planned update restart: read the event log before diagnosing
 scope: [env:windows]
-requires: {}
+requires: { os: windows }
 status: active
 since: 2026-12-14
 provenance: [contrib-2]
