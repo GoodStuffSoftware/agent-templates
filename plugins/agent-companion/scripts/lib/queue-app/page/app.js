@@ -178,6 +178,7 @@ if (typeof document !== 'undefined') (() => {
     });
   }
 
+  const TITLE_NO_READING = 'Resource queue: no current reading';
   function setState(s) { if (document.body.dataset.state !== s) document.body.dataset.state = s; }
 
   function showBanner(kind, lines, code) {
@@ -195,6 +196,7 @@ if (typeof document !== 'undefined') (() => {
     clearTimeout(app.queueTimer);
     clearTimeout(app.outsideTimer);
     setState('gone');
+    document.title = 'Resource queue: closed';
     setText(ui.updated, app.lastGoodAt ? `Closed. Last reading at ${fmtClock(app.lastGoodAt)}.` : 'Closed.');
     showBanner('gone', ['The queue app has closed. Start it again with:'], START_COMMAND);
     clearTimeout(app.goneTimer);
@@ -222,6 +224,7 @@ if (typeof document !== 'undefined') (() => {
     clearTimeout(app.queueTimer);
     clearTimeout(app.outsideTimer);
     setState('gone');
+    document.title = TITLE_NO_READING;
     setText(ui.updated, 'Not connected.');
     showBanner('gone', ['This window was not accepted by the queue app. Close it and open the page again from the link the app prints.', 'To start the app again:'], START_COMMAND);
   }
@@ -320,7 +323,10 @@ if (typeof document !== 'undefined') (() => {
     app.netFails += 1;
     if (app.failSince === null) app.failSince = Date.now();
     if (app.netFails >= GONE_AFTER_FAILS && Date.now() - app.failSince >= GONE_AFTER_MS) markGone();
-    else setText(ui.updated, 'Could not reach the queue app. Trying again...');
+    else {
+      setText(ui.updated, 'Could not reach the queue app. Trying again...');
+      document.title = TITLE_NO_READING;
+    }
   }
 
   // ---------- rendering: queue ----------
@@ -979,6 +985,7 @@ if (typeof document !== 'undefined') (() => {
     ui.ctlLine.dataset.mode = app.controls.enabled && !app.readFailed && view.ok !== false ? 'on' : 'view';
     if (view.ok === false) {
       setState('failed');
+      document.title = TITLE_NO_READING;
       switchButtons(true);
       const lines = [view.error || 'The queue could not be read.'];
       lines.push(app.lastGood ? `Showing the last good reading from ${fmtClock(app.lastGoodAt)}. Trying again every 2 seconds.` : 'Trying again every 2 seconds.');
@@ -1025,7 +1032,7 @@ if (typeof document !== 'undefined') (() => {
     setText(ui.runningCount, String(running.length));
     setText(ui.waitingCount, String(waiting.length));
     renderSummary(view, now);
-    document.title = `Resource queue: ${running.length} running, ${waiting.length} waiting`;
+    document.title = app.readFailed ? TITLE_NO_READING : `Resource queue: ${running.length} running, ${waiting.length} waiting`;
   }
 
   // What the readings say about the cancels that were asked: confirmed (the job shows "Cancelling"), refused or not taken up
@@ -1167,7 +1174,8 @@ if (typeof document !== 'undefined') (() => {
     const cores = list.reduce((a, p) => a + (num(p.cores) || 0), 0);
     return `${fmtMem(mem)} of memory${cores >= 0.05 ? ` and ${fmtCores(cores)}` : ''}`;
   }
-  const endWords = (g) => (g.kind === 'agents' ? 'The session that started it sees its command fail.' : 'It stops at once; anything not saved in it is lost.');
+  const endWords = (g, several) => (g.kind === 'agents' ? 'The session that started it sees its command fail.'
+    : `It stops at once; anything not saved in it is lost. ${several ? 'Programs they started may end with them.' : 'Programs it started may end with it.'}`);
 
   // The question for the whole group: what it ends, what it leaves alone (protected ones by name, and the part of the list that was cut).
   function groupQuestion(g, shown) {
@@ -1187,7 +1195,7 @@ if (typeof document !== 'undefined') (() => {
     const noStart = shown.filter((p) => !p.protected && !canEnd(p)).length;
     if (noStart) parts.push(`${plural(noStart, 'process has', 'processes have')} no readable start time and ${noStart === 1 ? 'stays' : 'stay'}.`);
     if (total > shown.length) parts.push(`The list shows only ${shown.length} of ${total}; the other ${total - shown.length} are not touched.`);
-    parts.push(endWords(g));
+    parts.push(endWords(g, ends.length > 1));
     return { ends, text: parts.join(' '), yes: `End ${name}` };
   }
 
@@ -1265,7 +1273,7 @@ if (typeof document !== 'undefined') (() => {
       if (bits.length) text += ` About ${bits.join(' and ')} ${bits.length === 1 ? 'is' : 'are'} free again.`;
     }
     const here = Array.from(ui.groups.children).findIndex((x) => x.dataset.key === a.key);
-    app.endMsg = { key: a.key, text, ok: out.ok === true, at: Math.max(0, here), goneAt: null };
+    app.endMsg = { key: a.key, text, ok: out.ok === true, none: out.ok === true && !((num(out.ended) || 0) > 0), at: Math.max(0, here), goneAt: null };
     clearTimeout(app.endTimer);
     app.endTimer = setTimeout(clearEndMsg, END_MSG_MS);
     app.outHover = false;
@@ -1428,7 +1436,7 @@ if (typeof document !== 'undefined') (() => {
         setText(pli.querySelector('.pstart'), p.startedAt ? `${age !== null && age >= 0 ? `running ${fmtDur(age)}, ` : ''}started ${fmtClock(p.startedAt, true)}` : '');
         setClass(pli.querySelector('.pstart'), age !== null && age > 86400000 ? 'pstart old' : 'pstart muted');
         const gone = pli.querySelector('.pgone');
-        setText(gone, p.starterGone ? 'its starter has exited' : '');
+        setText(gone, p.starterGone ? 'Left over: the program that started it has ended' : '');
         setHidden(gone, !p.starterGone);
         const note = app.endNotes && app.endNotes.get(p.pid);
         const pnote = pli.querySelector('.pnote');
@@ -1449,6 +1457,7 @@ if (typeof document !== 'undefined') (() => {
       const showMsg = Boolean(app.endMsg && app.endMsg.key === (g.key || g.name));
       setText(msg, showMsg ? app.endMsg.text : '');
       msg.dataset.ok = showMsg && app.endMsg.ok ? '1' : '0';
+      msg.dataset.none = showMsg && app.endMsg.none ? '1' : '0';
       setHidden(msg, !showMsg);
       let more = ul.parentNode.querySelector('.more');
       if (procs.length > shown.length) {
@@ -1503,6 +1512,7 @@ if (typeof document !== 'undefined') (() => {
     const on = Boolean(app.endMsg);
     setText(msg, on ? app.endMsg.text : '');
     msg.dataset.ok = on && app.endMsg.ok ? '1' : '0';
+    msg.dataset.none = on && app.endMsg.none ? '1' : '0';
     setHidden(msg, !on);
   }
 

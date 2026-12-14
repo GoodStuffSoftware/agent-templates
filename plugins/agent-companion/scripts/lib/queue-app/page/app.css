@@ -92,7 +92,8 @@ body[data-state="ok"] .live { background: var(--ok); }
 body[data-state="failed"] .live { background: var(--warn); }
 body[data-state="gone"] .live { background: var(--bad); }
 
-.banner { margin: 0 0 12px; padding: 8px 12px; border-left: 4px solid var(--warn); background: var(--warn-bg); border-radius: 4px; }
+/* Stays at the top of the window while it shows, over the lists; hidden, it takes no room. */
+.banner { position: sticky; top: 0; z-index: 10; overflow-wrap: anywhere; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25); margin: 0 0 12px; padding: 8px 12px; border-left: 4px solid var(--warn); background: var(--warn-bg); border-radius: 4px; }
 .banner[data-kind="gone"] { border-color: var(--bad); background: var(--bad-bg); }
 .banner[data-kind="info"] { border-color: var(--accent); background: var(--info-bg); }
 .banner[hidden] { display: none; }
@@ -302,6 +303,9 @@ details[open] > .sum::after, .outside[open] > summary::after { transform: rotate
 .end-msg[data-ok="0"]::before { content: "Not done: "; }
 /* A result that says what became of the job needs no "Done:" in front. */
 .end-msg[data-plain="1"]::before { content: none; }
+/* Nothing was ended: the sentence says so itself, in the warning look. */
+.end-msg[data-none="1"] { border-left-color: var(--warn); background: var(--warn-bg); }
+.end-msg[data-none="1"]::before { content: none; }
 /* End is off: the reason, once, at the top of the list. */
 .end-why { margin: 0 12px 8px; padding: 6px 10px; border-left: 4px solid var(--muted); background: var(--info-bg); border-radius: 4px; font-size: 0.85rem; overflow-wrap: anywhere; }
 .end-why[hidden] { display: none; }

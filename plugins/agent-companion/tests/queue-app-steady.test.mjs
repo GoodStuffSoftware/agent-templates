@@ -1487,3 +1487,73 @@ test('a result line is not moved over: move up on the first job leaves it below 
   assert.equal(t.wait.children[0].dataset.key.startsWith('__result__'), true, 'the line stays where the job was');
   assert.equal(t.wait.children[1], w2);
 });
+
+// ---- review fixes: End wording, result line, tab title, badge ----
+
+test('the End question says that programs the ended one started may end with it', async () => {
+  const t = boot(reading(2000), {}, outsideView([group('app:waiter', [proc(1), proc(2)]), group('app:solo', [proc(3)])]));
+  await t.settle();
+  const list = t.doc.getElementById('groups');
+  const many = Array.from(list.children).find((x) => x.dataset.key === 'app:waiter');
+  await t.click(endBtn(many, '.g-end'));
+  assert.match(many.querySelector('.g-end .ask-text').textContent, /It stops at once; anything not saved in it is lost\. Programs they started may end with them\.$/);
+  const one = Array.from(many.querySelectorAll('.p-end')).find((c) => c._pid === 2);
+  await t.click(btnOf(many.querySelector('.g-end'), 'Keep it'));
+  await t.click(one.querySelector('.end-btns button'));
+  assert.match(one.querySelector('.ask-text').textContent, /lost\. Programs it started may end with it\.$/);
+});
+
+test('an End that ended nothing says "Nothing was ended" in the warning look, not "Done"', async () => {
+  const none = { ok: true, ended: 0, gone: 0, leftAlone: [{ pid: 1, name: 'zz-waiter.exe' }], failed: [], freed: { cores: 0, memMb: 0 }, message: 'Nothing was ended. 1 was left alone: zz-waiter.exe.' };
+  const t = boot(reading(2000), { end: none }, outsideView([group('app:a', [proc(1)], { cores: 3 }), group('app:b', [proc(2)], { cores: 2 })]));
+  await t.settle();
+  const li = t.doc.getElementById('groups').children[0];
+  await t.click(endBtn(li, '.g-end'));
+  await t.click(li.querySelector('.g-end button[data-ask="yes"]'));
+  const msg = li.querySelector('.end-msg');
+  assert.equal(msg.textContent, 'Nothing was ended. 1 was left alone: zz-waiter.exe.');
+  assert.equal(msg.dataset.none, '1');
+});
+
+test('an End that ended something keeps the "Done" look', async () => {
+  const ans = { ok: true, ended: 1, gone: 0, leftAlone: [], failed: [], freed: { cores: 0, memMb: 0 }, message: 'Ended 1 process.' };
+  const t = boot(reading(2000), { end: ans }, outsideView([group('app:a', [proc(1)], { cores: 3 }), group('app:b', [proc(2)], { cores: 2 })]));
+  await t.settle();
+  const li = t.doc.getElementById('groups').children[0];
+  await t.click(endBtn(li, '.g-end'));
+  await t.click(li.querySelector('.g-end button[data-ask="yes"]'));
+  assert.equal(li.querySelector('.end-msg').dataset.none, '0');
+});
+
+test('the page style gives a "nothing ended" result its own look without the green "Done: "', async () => {
+  const { readFileSync } = await import('node:fs');
+  const css = readFileSync(new URL('../scripts/lib/queue-app/page/app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.end-msg\[data-none="1"\]::before \{ content: none; \}/);
+  assert.match(css, /\.end-msg\[data-none="1"\] \{ border-left-color: var\(--warn\)/);
+  assert.match(css, /\.banner \{ position: sticky; top: 0; z-index: \d+;/);
+});
+
+test('the tab title says "closed" or "no current reading", and the normal title comes back with a good reading', async () => {
+  const clock = { now: 100000 };
+  const t = boot(reading(2000), {}, null, { clock });
+  await t.settle();
+  assert.match(t.doc.title, /^Resource queue: \d+ running, \d+ waiting$/);
+  t.state.down = true;
+  clock.now += 2000; await t.poll();
+  assert.equal(t.doc.title, 'Resource queue: no current reading');
+  t.state.down = false;
+  clock.now += 2000; await t.poll();
+  assert.match(t.doc.title, /^Resource queue: \d+ running, \d+ waiting$/);
+  t.state.down = true;
+  for (let i = 0; i < 6; i += 1) { clock.now += 2000; await t.poll(); }
+  clock.now += 6000; await t.poll();
+  assert.equal(gonePage(t), true);
+  assert.equal(t.doc.title, 'Resource queue: closed');
+});
+
+test('the badge on a program whose starter has ended says it is left over', async () => {
+  const t = boot(reading(2000), {}, outsideView([group('app:a', [proc(1, { starterGone: true })])]));
+  await t.settle();
+  const li = t.doc.getElementById('groups').children[0];
+  assert.equal(li.querySelector('.pgone').textContent, 'Left over: the program that started it has ended');
+});

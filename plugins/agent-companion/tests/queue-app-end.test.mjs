@@ -612,3 +612,11 @@ test('win32 fallback: a never-end list that became unreadable leaves the running
   assert.deepEqual(out.leftAlone.map((l) => [l.pid, l.why]), [[100, SENTENCE]]);
   assert.match(out.message, /gone already/);
 });
+
+test('when nothing was ended the sentence says so and does not begin with "Ended 0"', async () => {
+  const none = await createEnder({ outsideView: async () => view([proc(101, 1000)]), kill: never }).execute(await createEnder({ outsideView: async () => view([proc(101, 1000)]), kill: never }).prepare({ items: [{ pid: 777, start: 1000 }] }));
+  assert.equal(none.message, 'Nothing was ended. 1 was gone already.');
+  const failing = createEnder({ outsideView: async () => view([proc(101, 1000, { name: 'locked.exe' })]), kill: () => ({ ok: false, error: 'Access is denied.' }) });
+  const out = await failing.execute(await failing.prepare({ items: [{ pid: 101, start: 1000 }] }));
+  assert.equal(out.message, 'Nothing was ended. Could not end: locked.exe.');
+});
