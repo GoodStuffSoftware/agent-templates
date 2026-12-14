@@ -191,6 +191,13 @@ function pathFilter(opts, current) {
   return p ? { sql: " AND vf.path LIKE ? ESCAPE '\\'", arg: likeEsc(p) + '%' } : { sql: '', arg: null };
 }
 
+/** True when some indexed file of the views searched lies under the path filter (the language filter is not applied). */
+function anyFileUnder(db, ctx) {
+  try {
+    return !!db.prepare(`SELECT 1 FROM view_file vf WHERE vf.view_id IN (${ctx.viewIds.map(() => '?').join(',')})${ctx.pf.sql} LIMIT 1`).get(...ctx.viewIds, ctx.pf.arg);
+  } catch { return true; } // cannot tell: keep the plain answer
+}
+
 /** Collapse view_file rows of one content into per-(repo, path) groups; pick the view to show. */
 function collapsePlacements(rows, viewsById, current) {
   const groups = new Map();
@@ -582,6 +589,10 @@ export function search(db, query, opts = {}) {
   res.snapshot = snapshot;
   res.empty = all.length === 0;
   if (res.empty) res.fallback = `no index matches; fall back to grep -rn "${q.replace(/"/g, '\\"')}" ${opts.fallbackPath || opts.path || '.'}`;
+  // An empty answer under --path: when no indexed file of the views searched lies under the path (languages ignored), say that instead of
+  // "no matches", which reads as "this name does not exist". Only on an empty answer, one indexed lookup, no file contents. Not for memory
+  // anchors (they ignore the path) or transcripts.
+  if (res.empty && ctx.pf.arg !== null && kind !== 'memory' && kind !== 'transcript' && ctx.viewIds.length && !anyFileUnder(db, ctx)) { res.noIndexedFileUnder = opts.fallbackPath || opts.path; res.fallback = res.fallback.replace(/^no index matches; /, ''); }
   // An empty definition or reference answer means nothing while symbols are off or still filling: say so (0.36.18 hid exactly this).
   // With hits the note comes only while the symbols are still filling (the answer may miss definitions not yet indexed); never otherwise.
   // The count is of the repositories this search covered, not of every repository in the store.
@@ -672,7 +683,7 @@ export function formatSearch(result, opts = {}) {
     }
     hits = [];
   }
-  if (result.empty) lines.push(`no matches. ${result.fallback}`);
+  if (result.empty) lines.push(`${result.noIndexedFileUnder ? `no indexed file under --path ${result.noIndexedFileUnder}` : 'no matches'}. ${result.fallback}`);
   const tailFor = (shown) => {
     const more = result.has_more || shown < result.hits.length;
     const cursor = more ? (shown < result.hits.length ? makeCursor(result.queryHash, result.offset + shown, result.snapshot) : result.cursor) : null;

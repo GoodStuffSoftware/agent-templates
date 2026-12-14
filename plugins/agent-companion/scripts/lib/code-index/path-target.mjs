@@ -4,6 +4,8 @@
 // repository) used to find nothing and say "no matches". resolvePathTarget() tells the commands apart:
 //
 //   { kind: 'same' }                         leave the argument exactly as written (the old behaviour)
+//   { kind: 'same', path }                   inside this checkout, but written in a way the prefix filter cannot read (`.`, `..`, `~/x`, `/c/x`):
+//                                            use `path` (checkout-relative, '' = the whole checkout) instead
 //   { kind: 'other', root, path }            run as if `--cwd <root>` had been given, filtered to `path` (view-relative; '' = the whole checkout)
 //   { kind: 'error', error }                 the argument names something that cannot be searched: say what is wrong
 //
@@ -12,7 +14,7 @@
 // change: an operand outside the view already sends the real grep.
 
 import { existsSync, statSync, realpathSync } from 'node:fs';
-import { resolve, relative } from 'node:path';
+import { resolve, relative, isAbsolute } from 'node:path';
 import { homedir } from 'node:os';
 import { checkoutRootOf } from './new-views.mjs';
 import { normPath } from './repos.mjs';
@@ -41,6 +43,37 @@ function sameFolder(a, b) {
   try { return normPath(realpathSync.native(a)) === normPath(realpathSync.native(b)); } catch { return false; }
 }
 
+/** A `.` or `..` segment after any leading `./`: the part the prefix filter cannot read when it is not at the start. */
+const hasDotSegment = (t) => /(^|\/)\.\.?(\/|$)/.test(t.replace(/\\/g, '/').replace(/^(\.\/)+/, ''));
+/** `./x` and a plain `x` are read from the checkout's top, so a dot segment in them is resolved from there, not from the working folder. */
+const fromTop = (t) => { const u = t.replace(/\\/g, '/').replace(/^(\.\/)+/, ''); return !/^(~|\.\.(\/|$)|[A-Za-z]:|\/)/.test(u) && !/^\.$/.test(u) && hasDotSegment(u); };
+
+const isUp = (rel) => rel === '..' || rel.startsWith('../') || isAbsolute(rel);
+
+/**
+ * The filter (relative to the checkout's top, '' = all of it) for a spelling that lies inside the current checkout but that the plain
+ * prefix filter cannot read: `.`, `./`, `..`, `../x`, `~/x`, the top folder itself, `/c/x/...` on Windows. null = leave the argument as
+ * written: a plain name or prefix, `./x` (read from the checkout's top, as always) and an absolute path below the top, which already match.
+ */
+function insidePath(text, abs, own) {
+  const t = text.replace(/\\/g, '/');
+  const dots = hasDotSegment(t);
+  if (!dots && !writtenAsPath(text)) return null;
+  if (!dots && /^\.\/./.test(t)) return null;
+  if (!dots && /^([A-Za-z]:)?\//.test(t)) {
+    const root = own.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (t.toLowerCase().startsWith(root.toLowerCase() + '/')) return null;
+  }
+  let rel = relative(own, abs);
+  if (isUp(rel)) { try { rel = relative(realpathSync.native(own), realpathSync.native(abs)); } catch { /* keep */ } }
+  if (isUp(rel)) return null;
+  rel = rel.replace(/\\/g, '/');
+  if (!rel) return '';
+  let isDir = false;
+  try { isDir = statSync(abs).isDirectory(); } catch { /* a file or not there: a prefix */ }
+  return isDir ? `${rel}/` : rel;
+}
+
 /**
  * @param {string} raw   the `--path` value or the outline file argument
  * @param {string} cwd   where the command runs from
@@ -50,10 +83,13 @@ function sameFolder(a, b) {
 export function resolvePathTarget(raw, cwd, what = '--path') {
   const text = String(raw ?? '').trim();
   if (!text) return SAME;
-  const abs = absoluteOf(text, cwd);
   const own = checkoutRootOf(cwd);
+  const abs = absoluteOf(text, own && fromTop(text) ? own : cwd);
   const there = checkoutRootOf(abs); // walks up from abs, so it also answers for a path that is not there (yet)
-  if (own && there && sameFolder(own, there)) return SAME; // inside the current checkout, a missing path included: a prefix as before
+  if (own && there && sameFolder(own, there)) { // inside the current checkout, a missing path included: a prefix
+    const p = insidePath(text, abs, own);
+    return p == null ? SAME : { kind: 'same', path: p };
+  }
   const exists = existsSync(abs);
   if (!exists) return writtenAsPath(text) ? { kind: 'error', error: `${what} ${text}: no such file or folder` } : SAME;
   if (!there) return writtenAsPath(text) ? { kind: 'error', error: `${what} ${text}: not inside a git checkout, so nothing is indexed there` } : SAME; // a plain name outside any checkout stays a filter
