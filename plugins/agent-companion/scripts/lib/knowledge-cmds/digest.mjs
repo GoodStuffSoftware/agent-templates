@@ -10,6 +10,7 @@ import { originAllowed } from '../../../hooks/lib/knowledge-hook-mode.mjs';
 import { stateDir, telemetryDir, readJson, pluginVersion, versionBelow } from '../../../hooks/lib/context.mjs';
 import { readLatest } from '../knowledge-cost.mjs';
 import { readRows, PROMOTIONS_FILE, IGNORED_FILE } from '../knowledge-lifecycle.mjs';
+import { unreadNote } from '../read-lines.mjs';
 import { lintRecords } from '../knowledge-lint.mjs';
 
 export const LINE_MAX = 300;
@@ -34,13 +35,14 @@ export function buildDigest({ sinceMs = 7 * DAY, now = Date.now(), deadline } = 
   // Only the operator's and the built-in records: an agent's record is never a rule, so nothing is proposed or flagged for one.
   const records = loadKnowledge().records.filter(originAllowed);
   const known = new Map(records.map((r) => [r.id, r]));
-  const rows = readRows(PROMOTIONS_FILE, since);
+  const unread = [];
+  const rows = readRows(PROMOTIONS_FILE, since, unread);
   const count = (a) => rows.filter((r) => a.includes(r.action)).length;
   const promotions = { promoted: count(['promote']), demoted: count(['demote']) };
   const supersedes = records.filter((r) => r.status === 'superseded').length;
-  const ignoredAll = readRows(IGNORED_FILE, now - Math.max(sinceMs, UPGRADE_WINDOW_DAYS * DAY));
+  const ignoredAll = readRows(IGNORED_FILE, now - Math.max(sinceMs, UPGRADE_WINDOW_DAYS * DAY), unread);
   const ignored = {};
-  for (const r of readRows(IGNORED_FILE, since)) ignored[r.id] = (ignored[r.id] || 0) + 1;
+  for (const r of readRows(IGNORED_FILE, since, unread)) ignored[r.id] = (ignored[r.id] || 0) + 1;
   const recent = {};
   for (const r of ignoredAll) if (Date.parse(r.ts) >= now - UPGRADE_WINDOW_DAYS * DAY) recent[r.id] = (recent[r.id] || 0) + 1;
   const upgrades = [];
@@ -56,7 +58,7 @@ export function buildDigest({ sinceMs = 7 * DAY, now = Date.now(), deadline } = 
   const overlaps = lintRecords({ now, deadline }).filter((f) => (f.kind === 'overlap' || f.kind === 'stale-project-copy') && f.ids.every((id) => known.has(id))).map((f) => ({ kind: f.kind, ids: f.ids }));
   const cost = costReport();
   if (cost) cost.proposals = cost.proposals.filter((p) => known.has(p.id));
-  return { sinceDays: Math.round(sinceMs / DAY), promotions, supersedes, ignored, upgrades, overlaps, heartbeat: heartbeatReport({ sinceMs, now }), cost };
+  return { sinceDays: Math.round(sinceMs / DAY), promotions, supersedes, ignored, upgrades, overlaps, heartbeat: heartbeatReport({ sinceMs, now }), cost, ...(unread.length ? { notRead: unreadNote(unread) } : {}) };
 }
 
 // Spec G.3: event types with zero invocations in a window where sessions ran, and hook copies older than this plugin.
@@ -183,6 +185,7 @@ export const command = {
     out(`proposed upgrades: ${d.upgrades.length ? d.upgrades.map((u) => `${u.id} ${u.from} -> ${u.to} (ignored ${u.ignored}x in ${UPGRADE_WINDOW_DAYS} days)`).join('; ') : 'none'}`);
     const h = d.heartbeat;
     out(`hook heartbeat: ${h.recorded ? Object.entries(h.counts).map(([k, n]) => `${k} ${n}`).join(', ') || 'no events' : 'none recorded yet'}${h.missing.length ? `; ZERO invocations: ${h.missing.join(', ')}` : ''}${h.stale.length ? `; stale copy versions: ${h.stale.join(', ')}` : ''}`);
+    if (d.notRead) out(`not read: ${d.notRead}`);
     const c = d.cost;
     if (!c) out('weekly cost: no projection yet (run `knowledge.mjs cost`)');
     else {

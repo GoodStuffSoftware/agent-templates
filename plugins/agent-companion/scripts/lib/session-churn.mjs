@@ -27,7 +27,8 @@
 // MAX_MS wall clock (a safety net: the whole window takes well under it).
 // There is no file or byte limit; maxFiles and maxBytes remain as options.
 
-import { existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { existsSync, writeFileSync, renameSync } from 'node:fs';
+import { readLines } from './read-lines.mjs';
 import { join } from 'node:path';
 import { telemetryDir, taskTypeDef } from '../../hooks/lib/context.mjs';
 import {
@@ -120,7 +121,7 @@ const emptyRow = (sessionId, day) => ({
 });
 
 // Feed one transcript's records; returns Map day -> row.
-export async function churnOfTranscript(path, sessionId, fallbackDay) {
+export async function churnOfTranscript(path, sessionId, fallbackDay, readStats = {}) {
   const rows = new Map();
   const rowFor = (day) => {
     const d = day || fallbackDay;
@@ -141,7 +142,7 @@ export async function churnOfTranscript(path, sessionId, fallbackDay) {
     }
     return line.includes('"type":"assistant"') || line.includes('"type":"user"');
   };
-  for await (const rec of readRecords(path, { prefilter })) {
+  for await (const rec of readRecords(path, { prefilter, stats: readStats })) {
     const day = typeof rec.timestamp === 'string' ? rec.timestamp.slice(0, 10) : null;
     if (rec.type === 'assistant') {
       const key = rec.requestId || rec.message?.id;
@@ -189,7 +190,7 @@ export function readSpawnRows() {
   const f = join(telemetryDir(), 'spawns.jsonl');
   if (!existsSync(f)) return [];
   const out = [];
-  for (const l of readFileSync(f, 'utf8').split('\n')) {
+  for (const l of readLines(f)) {
     if (!l.trim()) continue;
     try { out.push(JSON.parse(l)); } catch { /* torn line */ }
   }
@@ -214,11 +215,14 @@ export async function scanChurn({
   const byKey = new Map();
   let timedOut = false;
   let scanned = 0;
+  const unread = [];
   for (const f of files) {
     if (Date.now() - started > maxMs) { timedOut = true; break; }
     const fallbackDay = new Date(f.mtimeMs).toISOString().slice(0, 10);
     // eslint-disable-next-line no-await-in-loop
-    const rows = await churnOfTranscript(f.path, f.sessionId, fallbackDay);
+    const rs = {};
+    const rows = await churnOfTranscript(f.path, f.sessionId, fallbackDay, rs);
+    if (rs.failed) unread.push({ file: f.path, why: rs.failed });
     scanned += 1;
     readBytes += f.size;
     for (const [day, r] of rows) {
@@ -248,7 +252,7 @@ export async function scanChurn({
     rows: [...byKey.values()].filter((r) => r.day >= sinceDay),
     stats: {
       found: disc.found ? disc.found.files : files.length, files: files.length, dropped, scanned,
-      unscanned: files.length - scanned, truncated: capped || timedOut, timedOut,
+      unscanned: files.length - scanned, unread, truncated: capped || timedOut, timedOut,
       bytes: readBytes, scope: readScope(disc, { readFiles: scanned, readBytes }),
     },
   };
@@ -269,7 +273,7 @@ export function churnFile() { return join(telemetryDir(), 'session-churn.jsonl')
 export function readChurnRows(file = churnFile()) {
   if (!existsSync(file)) return [];
   const out = [];
-  for (const l of readFileSync(file, 'utf8').split('\n')) {
+  for (const l of readLines(file)) {
     if (!l.trim()) continue;
     try { out.push(JSON.parse(l)); } catch { /* torn line */ }
   }

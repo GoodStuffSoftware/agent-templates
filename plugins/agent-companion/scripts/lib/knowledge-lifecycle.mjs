@@ -2,7 +2,8 @@
 // Every function that changes records runs INSIDE an editKnowledge mutate and goes through the store API
 // (upsertInto, supersedeIn, retireIn, restoreIn); nothing here writes knowledge.json itself.
 
-import { readFileSync, existsSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { readLines, readLinesCounted } from './read-lines.mjs';
 import { join } from 'node:path';
 import {
   upsertInto, supersedeIn, retireIn, restoreIn, isLive, KnowledgeError,
@@ -16,11 +17,11 @@ const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
 const find = (records, id) => records.find((r) => isObj(r) && r.id === id);
 
 export const logRow = (file, row) => appendLog(file, { ts: new Date().toISOString(), ...row });
-export function readRows(file, sinceMs = 0) {
+export function readRows(file, sinceMs = 0, unread = null) {
   const p = join(telemetryDir(), file);
   if (!existsSync(p)) return [];
   const rows = [];
-  for (const line of readFileSync(p, 'utf8').split('\n')) {
+  for (const line of unread ? readLinesCounted(p, { unread }) : readLines(p)) {
     if (!line.trim()) continue;
     try { const r = JSON.parse(line); if (Date.parse(r.ts) >= sinceMs) rows.push(r); } catch { /* skip a torn line */ }
   }

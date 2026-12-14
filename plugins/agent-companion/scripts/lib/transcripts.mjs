@@ -105,7 +105,7 @@
 import {
   readdirSync, statSync, createReadStream, readFileSync, openSync, readSync, closeSync, fstatSync,
 } from 'node:fs';
-import { createInterface } from 'node:readline';
+import { readLines } from './read-lines.mjs';
 import { join, resolve } from 'node:path';
 import { claudeDir } from '../../hooks/lib/context.mjs';
 
@@ -403,16 +403,10 @@ export async function* readRecords(path, { prefilter = null, stats = null } = {}
   s.lines = s.lines || 0;
   s.bytes = s.bytes || 0;
   s.unparseable = s.unparseable || 0;
-  let rl;
-  try {
-    rl = createInterface({ input: createReadStream(path, { encoding: 'utf8' }), crlfDelay: Infinity });
-  } catch {
-    return;
-  }
   let lastBad = false;
   let first = true;
   try {
-    for await (let line of rl) {
+    for (let line of readLines(path)) {
       // A UTF-8 byte-order mark would make the first record unparseable.
       if (first) { first = false; if (line.charCodeAt(0) === 0xfeff) line = line.slice(1); }
       if (!line) continue;
@@ -424,8 +418,11 @@ export async function* readRecords(path, { prefilter = null, stats = null } = {}
       lastBad = false;
       if (rec && typeof rec === 'object') yield rec;
     }
-  } catch {
-    // unreadable mid-stream (file vanished, permission): what was read stands
+  } catch (e) {
+    // Unreadable (missing, permission, vanished mid-read): what was read stands and `stats.failed` says why, so a caller can
+    // count the file as not read. The reader never skips a file without a word.
+    s.failed = (e && (e.code || e.message)) || 'read error';
+    return;
   }
   if (lastBad) s.truncatedTail = !endsWithNewline(path);
 }

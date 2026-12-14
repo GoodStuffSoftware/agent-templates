@@ -35,6 +35,7 @@ import { opt, appendLog, stateDir, telemetryDir, stateRootPath, homeRoot } from 
 import { spawnSyncHidden } from './lib/proc.mjs';
 import { isMain } from './lib/is-main.mjs';
 import { parseSince, pct, readLogRows, sessionTranscripts, toolUses } from './lib/stats-helpers.mjs';
+import { unreadNote } from './lib/read-lines.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 const IS_WIN = process.platform === 'win32';
@@ -787,7 +788,7 @@ const countBy = (rows, key) => rows.reduce((m, r) => { const k = r[key] || 'unkn
 const listCounts = (m) => Object.entries(m).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(', ');
 
 /** Of the nudge rows, how many were followed by a code-graph query from the same agent within FOLLOW_UP_CALLS tool calls. */
-export function followUps(nudges) {
+export function followUps(nudges, unread = []) {
   let eligible = 0; let followed = 0; let noTranscript = 0;
   const sessions = new Map(); const calls = new Map();
   for (const r of nudges) {
@@ -795,7 +796,7 @@ export function followUps(nudges) {
     if (!sessions.has(r.session)) sessions.set(r.session, sessionTranscripts(r.session));
     const file = (sessions.get(r.session) || []).find((f) => f.agent === (r.agent || ''));
     if (!file) { noTranscript++; continue; }
-    if (!calls.has(file.file)) calls.set(file.file, toolUses(file.file));
+    if (!calls.has(file.file)) calls.set(file.file, toolUses(file.file, unread));
     const list = calls.get(file.file);
     let at = -1;
     for (let i = 0; i < list.length; i++) if (list[i].t <= r._t + 2 * 1000) at = i; else break;
@@ -806,9 +807,11 @@ export function followUps(nudges) {
 }
 
 /** Text lines for `stats`. since is the raw --since text or ''. */
-export function statsLines(rows, since) {
+export function statsLines(rows, since, unreadLogs = []) {
   const lines = [`code-graph telemetry: ${join(telemetryDir(), 'code-graph.jsonl')}${since ? ` (last ${since})` : ''}`];
-  if (!rows.length) return [...lines, '  no logged rows in this window'];
+  const unread = [...unreadLogs];
+  const noted = (out) => { const n = unreadNote(unread); return n ? [...out, `  ${n}`] : out; };
+  if (!rows.length) return noted([...lines, '  no logged rows in this window']);
   const starts = rows.filter((r) => r.action === 'session-start');
   const kicks = rows.filter((r) => r.outcome === 'started' && r.background);
   const nudges = rows.filter((r) => r.action === 'nudge');
@@ -818,11 +821,11 @@ export function statsLines(rows, since) {
   lines.push(`  nudges             : ${nudges.length}${nudges.length ? ` (${listCounts(countBy(nudges, 'tool'))}) in ${new Set(nudges.map((r) => r.session)).size} session(s), ${new Set(nudges.map((r) => r.agent || 'main')).size} agent(s)` : ''}`);
   const ms = queries.map((r) => Number(r.durationMs) || 0).sort((a, b) => a - b);
   lines.push(`  queries            : ${queries.length}${queries.length ? ` (${listCounts(countBy(queries, 'outcome'))}; median ${ms[Math.floor(ms.length / 2)]} ms)` : ''}`);
-  if (!nudges.length) { lines.push('  follow-up rate     : n/a (no nudges)'); return lines; }
-  const f = followUps(nudges);
+  if (!nudges.length) { lines.push('  follow-up rate     : n/a (no nudges)'); return noted(lines); }
+  const f = followUps(nudges, unread);
   const note = f.noTranscript ? `; ${f.noTranscript} more had no transcript on this machine` : '';
   lines.push(`  follow-up rate     : ${pct(f.followed, f.eligible)} (${f.followed} of ${f.eligible} nudges were followed by a code-graph query from the same agent within ${FOLLOW_UP_CALLS} tool calls${note})`);
-  return lines;
+  return noted(lines);
 }
 
 // ---------- CLI ----------
@@ -876,12 +879,13 @@ export async function main(argv) {
   }
   if (cmd === 'stats') {
     let sinceMs = 0;
+    const unreadLogs = [];
     if (o.since !== undefined) {
       const d = parseSince(o.since);
       if (d === null) { process.stderr.write('code-graph: --since must look like 30m, 12h, 7d or 2w\n'); return 2; }
       sinceMs = Date.now() - d;
     }
-    for (const l of statsLines(readLogRows('code-graph.jsonl', sinceMs), o.since || '')) say(l);
+    for (const l of statsLines(readLogRows('code-graph.jsonl', sinceMs, unreadLogs), o.since || '', unreadLogs)) say(l);
     return 0;
   }
   if (cmd === 'query') {

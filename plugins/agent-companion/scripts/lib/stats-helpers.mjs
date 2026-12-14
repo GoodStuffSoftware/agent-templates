@@ -2,7 +2,8 @@
 // (scripts/memory-search.mjs, scripts/code-graph.mjs): window parsing, percentages, log rows, and the transcript
 // files of one session, including the subagent transcripts beside it.
 
-import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { readdirSync, existsSync } from 'node:fs';
+import { readLinesCounted } from './read-lines.mjs';
 import { join } from 'node:path';
 import { telemetryDir, claudeDir } from '../../hooks/lib/context.mjs';
 
@@ -25,19 +26,17 @@ export function nearestRank(sorted, p) {
 export const normPath = (p) => String(p).replace(/\\/g, '/').toLowerCase();
 
 /** Rows of telemetry/<name> at or after sinceMs, each with _t (epoch ms). A torn line is skipped; no file is no rows. */
-export function readLogRows(name, sinceMs = 0) {
+export function readLogRows(name, sinceMs = 0, unread = []) {
   const rows = [];
-  try {
-    for (const line of readFileSync(join(telemetryDir(), name), 'utf8').split('\n')) {
-      if (!line.trim()) continue;
-      try {
-        const r = JSON.parse(line);
-        const t = Date.parse(r.ts);
-        if (!Number.isFinite(t) || t < sinceMs) continue;
-        rows.push({ ...r, _t: t });
-      } catch { /* torn line */ }
-    }
-  } catch { /* no log yet */ }
+  for (const line of readLinesCounted(join(telemetryDir(), name), { unread })) {
+    if (!line.trim()) continue;
+    try {
+      const r = JSON.parse(line);
+      const t = Date.parse(r.ts);
+      if (!Number.isFinite(t) || t < sinceMs) continue;
+      rows.push({ ...r, _t: t });
+    } catch { /* torn line */ }
+  }
   return rows;
 }
 
@@ -63,11 +62,9 @@ export function sessionTranscripts(sid) {
 }
 
 /** Every tool_use in one transcript file, in file order: [{ t, name, input }]. */
-export function toolUses(file) {
+export function toolUses(file, unread = []) {
   const out = [];
-  let text;
-  try { text = readFileSync(file, 'utf8'); } catch { return out; }
-  for (const line of text.split('\n')) {
+  for (const line of readLinesCounted(file, { unread })) {
     if (!line.includes('"tool_use"')) continue;
     try {
       const rec = JSON.parse(line);
