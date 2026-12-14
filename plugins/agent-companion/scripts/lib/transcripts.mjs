@@ -362,7 +362,7 @@ export function discoverTranscripts(root, {
 // readScope(disc) -> { readFiles, readBytes, foundFiles, foundBytes,
 // leftOutFiles, leftOutBytes, newestFirst, leftOut, sentence }; `sentence` is
 // '' when nothing was left out. Callers that read fewer files than discovery
-// returned (a time limit) pass { readFiles, readBytes } to override.
+// returned (a time limit) pass { readFiles, readBytes } instead.
 const GB = 1024 ** 3;
 export function readScope(disc, { readFiles, readBytes } = {}) {
   const d = disc || {};
