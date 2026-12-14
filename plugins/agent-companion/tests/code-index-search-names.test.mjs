@@ -96,9 +96,9 @@ function seed(fx) {
   file('py/mod.py', 'python', 'def parseFooBar():\n    pass\n', [['parseFooBar', 'function', 1, 2]]);
   file('src/tok.js', 'javascript', 'function tokenizer() {}\nfunction where() {}\n', [['tokenizer', 'function', 1, 1], ['where', 'function', 2, 2]]);
   for (let i = 0; i < 30; i++) file(`gen/part${i}.js`, 'javascript', `export const bulkItem${i} = 1; // genericName\n`, [[`genericName`, 'const', 1, 1]]);
-  file('src/widget.js', 'javascript', 'export function planWidget() {}\n', [['planWidget', 'function', 1, 1]]);
+  file('src/widget.js', 'javascript', 'export function planWidget() {}\nexport function noteIndex() {}\n', [['planWidget', 'function', 1, 1], ['noteIndex', 'function', 2, 2]]);
   for (let i = 0; i < 9; i++) file(`docs/ck${i}.md`, 'markdown', `Section ${i} uses cacheKey in prose.\n`, []);
-  for (let i = 0; i < 6; i++) file(`notes/w${i}.md`, 'markdown', `Note ${i}: see the planning notes about the tokenizer.\n`, []);
+  for (let i = 0; i < 6; i++) file(`notes/w${i}.md`, 'markdown', `Note ${i}: see the planning notes about the tokenizer and noteIndex.\n`, []);
   const longSig = `function wideName(${Array.from({ length: 30 }, (_, i) => `argument${i}`).join(', ')})`;
   for (let i = 0; i < 5; i++) file(`wide/w${i}.js`, 'javascript', `export function wideName() {}\n`, [['wideName', 'function', 1, 1, longSig]]);
   closeDb(db);
@@ -161,7 +161,7 @@ test('fallback: no name in the sentence, or names that find nothing, stay no mat
   const miss = nf(s, 'where is the function doesNotExistAnywhere defined');
   assert.equal(miss.empty, true);
   assert.deepEqual(miss.nameFallback, { names: ['doesNotExistAnywhere'], found: false });
-  assert.match(formatSearch(miss).text, /no matches \(the full search found nothing, and neither did the names in it: doesNotExistAnywhere; send one name next time\)\. no index matches; fall back to grep/);
+  assert.match(formatSearch(miss).text, /no matches \(the full search found nothing, and neither did the names in it: doesNotExistAnywhere; search for one name \(function, class, file or exact string\)\)\. no index matches; fall back to grep/);
 }));
 
 test('fallback: file names come first, with or without extension and as a path', { skip }, () => withStore((s) => {
@@ -353,23 +353,27 @@ test('names first: scattered text is not a direct hit, the names come first and 
   assert.equal(r.nameFallback.found, true);
   assert.equal(r.nameFallback.hadFull, true);
   const out = formatSearch(r).text;
-  assert.match(out, /^searched the names in it first: parseFooBar\./m);
+  // the one line holding every word is a direct line match now, so the notice says that
+  assert.match(out, /^lines with every word of it, then the names in it: parseFooBar\./m);
   assert.doesNotMatch(out, /found nothing/);
   const none = nf(s, 'see the planning notes about the thing');
   assert.equal(none.nameFallback, undefined, 'no name in the sentence: the text matches stand alone');
 }));
 
 test('names first: of the whole sentence only three text lines stay, the rest is counted with the way to see it', { skip }, () => withStore((s) => {
-  const q = 'see the planning notes about the tokenizer';
+  // a shaped name (noteIndex): with only the plain word tokenizer the reply would be the short "no good match" one
+  const q = 'see the planning notes about the tokenizer and noteIndex';
   const before = search(s.db, q, { cwd: s.dir });
   assert.equal(before.total, 6, 'six note files hold every word');
   const r = nf(s, q);
   assert.equal(r.hits[0].type, 'def');
-  assert.equal(r.hits[0].name, 'tokenizer');
-  assert.equal(r.hits.filter((h) => h.type === 'text').length, 3);
-  assert.equal(r.nameFallback.hidden, 3);
+  assert.equal(r.hits[0].name, 'noteIndex');
+  // every note holds all the words on one line: three of them lead (the limit), then one text line of the name itself; two files stay hidden
+  assert.equal(r.hits.filter((h) => h.type === 'text').length, 4);
+  assert.equal(r.nameFallback.oneLine, 3);
+  assert.equal(r.nameFallback.hidden, 2);
   const out = formatSearch(r).text;
-  assert.match(out, /3 more matches of the whole sentence not shown; see them with --kind text/);
+  assert.match(out, /2 more matches of the whole sentence not shown; see them with --kind text/);
   assert.ok(out.length < formatSearch(before).text.length + 400, 'not longer than the text-only answer by more than the name result');
   // the way out works: --kind text gives the six lines and no name search
   const all = nf(s, q, { kind: 'text' });

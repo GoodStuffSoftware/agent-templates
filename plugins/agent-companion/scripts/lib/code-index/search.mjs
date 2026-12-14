@@ -18,7 +18,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { openCodeDb } from './db.mjs';
 import { ftsMatchQuery, queryTokens, tokenBag, splitIdentifier } from './tokens.mjs';
-import { normPath } from './repos.mjs';
+import { normPath, EXCLUDED_EXTS } from './repos.mjs';
 import { checkoutRootOf, viewNeed, mainViewOf, MAIN_COPY_NOTE } from './new-views.mjs';
 import { stackMatches } from './stack.mjs';
 import { anchorsForPath } from './anchors.mjs';
@@ -40,7 +40,14 @@ const REFS_TEXT_FALLBACK = 8; // text lines shown when a one-name --kind refs se
 const NAME_TEXT_LINES = 4; // text lines of the names found in a sentence kept in an "any" search (definitions and files are all kept)
 const NAME_AMBIGUOUS = 3; // candidates listed for an ambiguous name found in a sentence (the cursor lists the rest)
 const NAME_SIG_CHARS = 70; // signature length in that list
-const TEXT_AFTER_NAMES = 3; // text lines of the whole sentence kept after the name results of a several-word search
+const TEXT_AFTER_NAMES = 3; // text lines of the whole sentence kept in a several-word search (one-line matches included)
+const ONE_LINE_CHECK = 20; // best-ranked files of the whole sentence read to look for one line holding every word
+const WEAK_SHOWN = 3; // candidates kept when only plain words of a several-word search matched
+const WEAK_SNIPPET_CHARS = 60; // snippet length of such a candidate
+const EXACT_FILES = 3; // files called like a one-word query that go first
+const CREATORS_CHECKED = 40; // text hits read to find the line that declares a one-word query
+const CREATORS_SHOWN = 2; // declaring files that go first
+const NEXT_STEP = 'search for one name (function, class, file or exact string)';
 
 // ---------- open ----------
 
@@ -127,7 +134,13 @@ export function resolveScope(db, scope = 'here', opts = {}) {
     if (current) chosen = [current];
     else { chosen = mains(views); note = 'not inside an indexed view; searched all repos'; }
   } else if (s.startsWith('repo:')) {
-    const key = s.slice(5);
+    let key = s.slice(5);
+    if (!views.some((v) => v.repo_key === key)) {
+      // Not a full key: take the short name (the part after the owner) when exactly one repository has it; two owners with it stay unmatched.
+      const short = key.toLowerCase();
+      const owners = [...new Set(views.map((v) => v.repo_key))].filter((k) => k.toLowerCase() === short || k.toLowerCase().endsWith('/' + short));
+      if (owners.length === 1) key = owners[0];
+    }
     const inRepo = views.filter((v) => v.repo_key === key);
     chosen = mains(inRepo);
     if (!chosen.length) chosen = inRepo;
@@ -183,6 +196,9 @@ function indexHeader(scope, opts) {
 // ---------- shared pieces ----------
 
 const likeEsc = (s) => String(s).replace(/[\\%_]/g, (c) => '\\' + c);
+
+/** A name with every separator and case dropped, to compare spellings: foo-bar, foo_bar and FooBar are the same. */
+const flat = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '');
 
 function words(query) {
   return String(query).split(/\s+/).filter(Boolean);
@@ -394,7 +410,7 @@ function findText(db, query, ctx) {
 }
 
 /** First line of the working file that carries the query tokens; null when the file changed since indexing. */
-function snippetFromFile(hit, toks) {
+function snippetFromFile(hit, toks, onlyWhole = false) {
   const vf = hit._vf;
   if (!vf || !toks.length) return null;
   const file = join(hit.view, hit.path);
@@ -405,13 +421,25 @@ function snippetFromFile(hit, toks) {
     const lines = readFileSync(file, 'utf8').split(/\r?\n/);
     let any = null;
     for (let i = 0; i < lines.length; i++) {
+      if (onlyWhole && !toks.every((t) => flat(lines[i]).includes(t))) continue; // cheap string test first: most lines stop here
       const bag = new Set(tokenBag(lines[i]));
       const n = toks.filter((t) => bag.has(t)).length;
-      if (n === toks.length) return { line: i + 1, text: lines[i].trim().slice(0, SNIPPET_CHARS) };
+      if (n === toks.length) return { line: i + 1, text: lines[i].trim().slice(0, SNIPPET_CHARS), whole: true };
       if (n && !any) any = { line: i + 1, text: lines[i].trim().slice(0, SNIPPET_CHARS) };
     }
     return any;
   } catch { return null; }
+}
+
+/** Of the best-ranked text hits, those whose file holds every word of the query on ONE line (at most TEXT_AFTER_NAMES). */
+function oneLineHits(hits, toks) {
+  const out = [];
+  if (toks.length < 2) return out;
+  for (const h of hits.filter((x) => x.type === 'text').slice(0, ONE_LINE_CHECK)) {
+    if (snippetFromFile(h, toks, true)?.whole) out.push(h);
+    if (out.length >= TEXT_AFTER_NAMES) break;
+  }
+  return out;
 }
 
 // ---------- file names ----------
@@ -446,6 +474,125 @@ function findFiles(db, query, ctx) {
   out.sort((a, b) => a.tier - b.tier || inCurrentRepo(a, ctx.current) - inCurrentRepo(b, ctx.current)
     || a.path.length - b.path.length || a.path.localeCompare(b.path));
   return out;
+}
+
+// ---------- one name: the file called like it, and the line that declares it ----------
+
+/** Files named exactly like a one-word query: as typed, then in another spelling (`-`, `_`, case), then with a leading number (0062_x.sql). */
+function namedFiles(db, q, ctx) {
+  if (/[\/\s]/.test(q) || flat(q).length < 3 || !ctx.viewIds.length) return [];
+  const parts = splitIdentifier(q.replace(/\.[A-Za-z0-9]+$/, '')).filter(Boolean);
+  if (!parts.length) return [];
+  const lq = q.toLowerCase(); const fq = flat(q);
+  const out = [];
+  for (const h of findFiles(db, parts.join(' '), ctx)) {
+    const base = h.path.slice(h.path.lastIndexOf('/') + 1).toLowerCase();
+    const stem = base.replace(/\.[a-z0-9]+$/, '');
+    const first = base.replace(/\..*$/, '');
+    const isTest = /\.(test|spec|stories|d)\./.test(base);
+    let t = -1; // 0 as typed, 1 another spelling, 2 with a leading number, 3 a test, spec or story file of that name
+    if (base === lq || stem === lq) t = 0;
+    else if (!isTest && (flat(stem) === fq || flat(first) === fq)) t = 1;
+    else if (!isTest && /^\d+[-_.]/.test(first) && flat(first.replace(/^\d+[-_.]/, '')) === fq) t = 2;
+    else if (isTest && flat(first) === fq) t = 3;
+    if (t >= 0) out.push({ ...h, tier: t });
+  }
+  const own = out.some((h) => h.tier < 3) ? out.filter((h) => h.tier < 3) : out; // a test file only when no other file has the name
+  return own.sort((a, b) => a.tier - b.tier || inCurrentRepo(a, ctx.current) - inCurrentRepo(b, ctx.current) || a.path.length - b.path.length || a.path.localeCompare(b.path));
+}
+
+/** A line that creates the (last part of the) name: CREATE [OR REPLACE] TABLE|VIEW|FUNCTION... [IF NOT EXISTS] [schema.]name. */
+function sqlCreateRe(q) {
+  const n = q.split('.').pop().replace(/[$]/g, '\\$&');
+  return new RegExp(`^\\s*create\\s+(?:or\\s+replace\\s+)?(?:\\w+\\s+){0,3}?(?:table|view|function|procedure|trigger|type|index|policy|sequence|role|schema)\\s+(?:concurrently\\s+)?(?:if\\s+not\\s+exists\\s+)?(?:["\\w]+\\.)?"?${n}"?(?![\\w$])`, 'i');
+}
+
+// Source files whose constants, macros and types the parser does not record as definitions.
+const DECL_FILES = /\.(?:[cm]?[jt]sx?|vue|py|go|rs|java|kt|cs|c|cc|cpp|h|hpp|sh|ps1)$/i;
+
+/** Of the first text hits in files matching `fileRe`, those with a line that passes `lineOk`; each gets that line as its snippet. */
+function declaringHits(hits, fileRe, lineOk, stopAt = Infinity) {
+  const out = [];
+  for (const h of hits.filter((x) => fileRe.test(x.path)).slice(0, CREATORS_CHECKED)) {
+    try {
+      const lines = readFileSync(join(h.view, h.path), 'utf8').split(/\r?\n/);
+      const i = lines.findIndex(lineOk);
+      if (i >= 0) { h._line = { line: i + 1, text: lines[i].trim().slice(0, SNIPPET_CHARS) }; out.push(h); }
+      if (out.length >= stopAt) break;
+    } catch { /* the file is gone */ }
+  }
+  return out;
+}
+
+/** SQL has no parser, so a table or function is found by its CREATE line: of the text hits in .sql files, the newest migrations that create the name. */
+function sqlCreators(hits, q) {
+  if (!/^[A-Za-z_][\w$]*(\.[A-Za-z_][\w$]*)?$/.test(q)) return [];
+  const re = sqlCreateRe(q);
+  return declaringHits(hits, /\.sql$/i, (l) => re.test(l)).sort((a, b) => b.path.localeCompare(a.path)).slice(0, CREATORS_SHOWN);
+}
+
+/** The line that declares a name the parser records no definition for (a constant, a macro, a type), in the first text hits of code files. */
+function declaredIn(hits, q) {
+  if (!/^[A-Za-z_$][\w$]*$/.test(q)) return [];
+  const n = q.replace(/[$]/g, '\\$&');
+  const modifiers = '(?:(?:export|default|declare|public|private|protected|static|inline|constexpr|extern|readonly|pub|final)\\s+)*';
+  const keywords = 'const|constexpr|let|var|val|static|type|enum|struct|class|interface|function|namespace';
+  const re = new RegExp(`^\\s*(?:#\\s*define\\s+${n}\\b|${modifiers}(?:${keywords})\\s+(?:[\\w:<>*&,]+\\s+){0,3}?[*&]?${n}\\s*(?:[=:({<\\[;]|$))`);
+  return declaringHits(hits, DECL_FILES, (l) => l.includes(q) && re.test(l), CREATORS_SHOWN);
+}
+
+const hitKey = (h) => `${h.repo}\u0000${h.path}`;
+
+/**
+ * A one-word search in kind any: put first what the name is most likely to mean, then the rest as found.
+ * Order: the definitions spelled exactly like it, the file that declares it (SQL CREATE, const, #define, type), the files called like it.
+ * Returns null when there is nothing to move.
+ */
+function oneNameFirst(db, q, ctx, defs, all) {
+  const exact = defs.filter((d) => d.tier === 0);
+  const text = all.filter((h) => h.type === 'text');
+  // With an exact definition the declaring line adds nothing; without one the first text hits are where it is.
+  const declaring = exact.length ? [] : sqlCreators(text, q);
+  if (!exact.length && !declaring.length) declaring.push(...declaredIn(text, q));
+  const textAt = new Map(text.map((h) => [hitKey(h), h]));
+  const taken = new Set([...exact, ...declaring].map(hitKey));
+  // A file already among the text hits keeps its snippet.
+  const named = namedFiles(db, q, ctx).filter((h) => !taken.has(hitKey(h))).slice(0, EXACT_FILES).map((h) => textAt.get(hitKey(h)) || h);
+  if (!declaring.length && !named.length) return null;
+  const moved = new Set([...declaring, ...named].map(hitKey));
+  const rest = all.filter((h) => (h.type === 'def' ? h.tier !== 0 : !moved.has(hitKey(h))));
+  return [...exact, ...declaring, ...named, ...rest];
+}
+
+/** Only plain English words of a several-word search matched something, which is rarely the answer: keep WEAK_SHOWN candidates from both searches. */
+function weakCandidates(nf, all, toks) {
+  const lead = oneLineHits(all, toks);
+  const whole = all.filter((h) => (h.type === 'text' || h.type === 'file') && !lead.includes(h)).slice(0, WEAK_SHOWN - 1);
+  const listed = new Set();
+  return [...lead, nf.all[0], ...whole, ...nf.all.slice(1)].filter((h) => {
+    if (h.type !== 'def' && listed.has(hitKey(h))) return false; // a file once; several definitions in one file all count
+    listed.add(hitKey(h));
+    return true;
+  }).slice(0, WEAK_SHOWN);
+}
+
+// File extensions beyond the archive and media ones the indexer skips: a name ending in one is a file name, not a member of something.
+const SOURCE_EXTS = new Set(['js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'mts', 'cts', 'json', 'jsonc', 'yml', 'yaml', 'toml', 'ini', 'cfg', 'conf', 'env',
+  'md', 'mdx', 'txt', 'csv', 'xml', 'html', 'htm', 'css', 'scss', 'sass', 'less', 'vue', 'svelte', 'py', 'rb', 'php', 'go', 'rs', 'java', 'kt', 'kts',
+  'swift', 'cs', 'c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'hh', 'm', 'mm', 'sql', 'sh', 'bash', 'zsh', 'ps1', 'psm1', 'bat', 'cmd', 'lua', 'pl', 'r',
+  'dart', 'scala', 'ex', 'exs', 'erl', 'hs', 'lock', 'log', 'gradle', 'proto', 'graphql', 'gql', 'tf', 'svg']);
+
+/**
+ * The last part of a qualified name (A::b, a.b, A#b, a->b); '' for anything else. A file name that is not indexed (settings.json) and a
+ * version number (1.2.300) have the same shape but no last part to look for: the true "no matches" is the answer. A member that is spelled
+ * like an extension is rare and gets the same answer.
+ */
+function lastPartOf(q) {
+  if (!/^[\w$]+(?:(?:::|\.|#|->)[\w$]+)+$/.test(q)) return '';
+  const part = q.split(/::|\.|#|->/).pop();
+  if (/^\d+$/.test(part)) return '';
+  if (SOURCE_EXTS.has(part.toLowerCase()) || EXCLUDED_EXTS.has('.' + part.toLowerCase())) return '';
+  return part;
 }
 
 // ---------- memory anchors ----------
@@ -564,6 +711,11 @@ function searchNames(db, q, kind, ctx) {
   const dedupe = (list, keyOf) => { const s = new Set(); return list.filter((h) => { const k = keyOf(h); if (s.has(k)) return false; s.add(k); return true; }); };
   // One hit of each name in turn: a noisy name (a product or language name in the sentence) cannot push the others off the page.
   const textHits = []; for (let i = 0; text.some((l) => i < l.length); i++) for (const l of text) if (i < l.length) textHits.push(l[i]);
+  if (text.length > 1) {
+    const held = new Map();
+    for (const l of text) for (const k of new Set(l.map(key))) held.set(k, (held.get(k) || 0) + 1);
+    textHits.sort((a, b) => held.get(key(b)) - held.get(key(a))); // a file holding more of the names first; stable otherwise
+  }
   const exactFiles = dedupe(files.filter(({ h, n, strong }) => strong && isExactFileName(h.path, n)).map(({ h }) => h), key);
   const otherFiles = files.map(({ h }) => h);
   const uniqDefs = dedupe(defs, (d) => `${d.repo}\u0000${d.path}\u0000${d.start}\u0000${d.qual}`);
@@ -592,7 +744,7 @@ function searchNames(db, q, kind, ctx) {
       ambiguous.fromNames = true;
     }
   }
-  return { all, ambiguous, names: tried };
+  return { all, ambiguous, names: tried, plainOnly: !names.length };
 }
 
 /**
@@ -682,6 +834,10 @@ export function search(db, query, opts = {}) {
       const seen = new Set(all.map((h) => `${h.repo}\u0000${h.path}`));
       all = all.concat(findFiles(db, q, ctx).filter((h) => !seen.has(`${h.repo}\u0000${h.path}`)));
     }
+    if (kind === 'any' && words(q).length === 1) {
+      const first = oneNameFirst(db, q, ctx, defs, all);
+      if (first) { all = first; if (!defs.some((d) => d.tier === 0)) res.ambiguous = null; }
+    }
     if (kind === 'memory' || kind === 'any') all = all.concat(findMemory(db, q, ctx));
     // Several words (opt-in: only the search command asks): look for the names inside them.
     //  - found nothing at all: the name search runs for every kind (0.36.21).
@@ -699,17 +855,32 @@ export function search(db, query, opts = {}) {
           let n = 0;
           nf.all = nf.all.filter((h) => h.type !== 'text' || (++n <= NAME_TEXT_LINES ? true : (cut++, false)));
         }
-        if (nf && !all.length) { all = nf.all; res.ambiguous = nf.ambiguous; res.nameFallback = { names: nf.names, found: nf.all.length > 0, ...(cut ? { cut } : {}) }; }
+        if (nf && kind === 'any' && nf.plainOnly && nf.all.length) {
+          all = weakCandidates(nf, all, toks);
+          res.weak = true;
+          res.ambiguous = null;
+          res.nameFallback = { names: nf.names, found: true };
+        } else if (nf && !all.length) { all = nf.all; res.ambiguous = nf.ambiguous; res.nameFallback = { names: nf.names, found: nf.all.length > 0, ...(cut ? { cut } : {}) }; }
         else if (nf && nf.all.length) {
-          const at = (h) => `${h.repo}\u0000${h.path}`;
-          const have = new Set(nf.all.map(at));
-          const keep = all.filter((h) => h.type === 'text' && !have.has(at(h))).slice(0, TEXT_AFTER_NAMES);
-          const shown = new Set([...have, ...keep.map(at)]);
-          res.nameFallback = { names: nf.names, found: true, hadFull: true, hidden: all.filter((h) => !shown.has(at(h))).length, ...(cut ? { cut } : {}) };
-          all = nf.all.concat(keep);
-          res.ambiguous = nf.ambiguous;
+          // A line holding every word of the query comes before the name results, but after a definition spelled exactly like a name.
+          const lead = oneLineHits(all, toks);
+          const isLead = new Set(lead.map(hitKey));
+          const named = nf.all.filter((h) => h.type === 'def' || !isLead.has(hitKey(h)));
+          const exact = lead.length && named[0]?.type === 'def' && named[0].tier === 0 ? 1 : 0;
+          const have = new Set([...nf.all.map(hitKey), ...isLead]);
+          const keep = all.filter((h) => h.type === 'text' && !have.has(hitKey(h))).slice(0, TEXT_AFTER_NAMES - lead.length);
+          const shown = new Set([...have, ...keep.map(hitKey)]);
+          res.nameFallback = { names: nf.names, found: true, hadFull: true, hidden: all.filter((h) => !shown.has(hitKey(h))).length, ...(lead.length ? { oneLine: lead.length } : {}), ...(cut ? { cut } : {}) };
+          all = [...named.slice(0, exact), ...lead, ...named.slice(exact), ...keep];
+          res.ambiguous = lead.length ? null : nf.ambiguous;
         }
       }
+    }
+    // A qualified name (A::b, a.b) nothing matches: the last part may exist alone. Search it and say so; the part has no separator, so this runs once.
+    const part = lastPartOf(q);
+    if (opts.nameFallback && !all.length && part.length > 2 && (kind === 'any' || kind === 'def' || kind === 'refs')) {
+      const again = search(db, part, { ...opts, cursor: undefined });
+      if (again.hits?.length) return { ...again, note: [again.note, `nothing for ${q}; searched its last part, ${part}`].filter(Boolean).join('; ') };
     }
     // One name asked for with --kind refs and no reference indexed (a property key, a name only used through another object, a language
     // without reference data): the text search of the same name answers it, in one extra query. Only an empty reply changes.
@@ -751,11 +922,11 @@ export function search(db, query, opts = {}) {
       try { h.lessons = new Set(anchorsForPath(db, h.repo, h.path).map((a) => a.memory)).size; } catch { h.lessons = 0; }
     }
     if (h.type === 'text' && opts.snippets !== false) {
-      const s = snippetFromFile(h, h._toks || toks);
+      const s = h._line || snippetFromFile(h, h._toks || toks);
       if (s) { h.line = s.line; h.snippet = s.text; }
     }
   }
-  for (const h of all) { delete h._vf; delete h._content; delete h._repoId; delete h._toks; }
+  for (const h of all) { delete h._vf; delete h._content; delete h._repoId; delete h._toks; delete h._line; }
   return res;
 }
 
@@ -799,6 +970,12 @@ export function hitLine(h, multiRepo = false) {
   }
 }
 
+/** A candidate of a weak answer: where it is, no signature and a short snippet. */
+function weakHit(h) {
+  const snippet = h.snippet && h.snippet.length > WEAK_SNIPPET_CHARS ? h.snippet.slice(0, WEAK_SNIPPET_CHARS - 3) + '...' : h.snippet;
+  return { ...h, sig: null, lessons: 0, alsoIn: 0, snippet };
+}
+
 /**
  * Text form of a search result within a budget (tokens x 2.4 chars, cut at a line; at least one hit when any exist).
  * Always ends with `has_more: no` or `has_more: yes cursor=<c>`; when the budget cuts the page the cursor points
@@ -817,11 +994,12 @@ export function formatSearch(result, opts = {}) {
   const nf = result.nameFallback;
   const nameList = nf ? nf.names.join(', ') : '';
   // The notice comes before every result: the ambiguity list too, for every kind and on every page.
-  if (nf && !result.empty) {
+  if (result.weak && !result.empty) lines.push(`no good match: only plain words of it match (${nameList}). Next: ${NEXT_STEP}, or grep. Closest:`);
+  else if (nf && !result.empty) {
     const cutNote = nf.cut > 0 ? ` ${nf.cut} more text line${nf.cut === 1 ? '' : 's'} of the names not shown; one name with --kind text lists them.` : '';
     if (nf.hadFull) {
       const left = nf.hidden > 0 ? ` ${nf.hidden} more match${nf.hidden === 1 ? '' : 'es'} of the whole sentence not shown; see them with --kind text.` : '';
-      lines.push(`searched the names in it first: ${nameList}.${left}${cutNote} Send one name next time.`);
+      lines.push(`${nf.oneLine ? 'lines with every word of it, then the names in it' : 'searched the names in it first'}: ${nameList}.${left}${cutNote} Send one name next time.`);
     } else lines.push(`the full search found nothing; searched the names in it instead: ${nameList}.${cutNote} Next time send one name (function, class, file or exact string).`);
   }
   if (result.refsFallback && !result.empty) lines.push(`no reference to ${result.query} is indexed; the text search of the name answered (${result.refsFallback.shown}${result.refsFallback.total > result.refsFallback.shown ? ` of ${result.refsFallback.total}` : ''} lines):`);
@@ -834,7 +1012,7 @@ export function formatSearch(result, opts = {}) {
     }
     hits = [];
   }
-  if (result.empty) lines.push(`${result.noIndexedFileUnder ? `no indexed file under --path ${result.noIndexedFileUnder}` : 'no matches'}${nf ? ` (the full search found nothing, and neither did the names in it: ${nameList}; send one name next time)` : ''}. ${result.fallback}`);
+  if (result.empty) lines.push(`${result.noIndexedFileUnder ? `no indexed file under --path ${result.noIndexedFileUnder}` : 'no matches'}${nf ? ` (the full search found nothing, and neither did the names in it: ${nameList}; ${NEXT_STEP})` : ''}. ${result.fallback}`);
   const tailFor = (shown) => {
     const more = result.has_more || shown < result.hits.length;
     const cursor = more ? (shown < result.hits.length ? makeCursor(result.queryHash, result.offset + shown, result.snapshot) : result.cursor) : null;
@@ -844,7 +1022,7 @@ export function formatSearch(result, opts = {}) {
   let shown = 0;
   const body = [];
   for (const h of hits) {
-    const l = hitLine(h, result.multiRepo);
+    const l = hitLine(result.weak ? weakHit(h) : h, result.multiRepo);
     if (shown > 0 && used + l.length + 1 > budget) break;
     body.push(l);
     used += l.length + 1;
