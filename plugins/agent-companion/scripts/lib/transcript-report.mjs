@@ -218,7 +218,7 @@ export async function buildTranscriptReport({
     options: { workflows, crossFileDedup },
     scan: {
       rootExists: scan.exists, filesFound: scan.filesFound, filesRead: scan.filesRead, filesSkipped: scan.filesSkipped,
-      truncated: scan.truncated, crossFile: scan.crossFile,
+      truncated: scan.truncated, scope: scan.scope, crossFile: scan.crossFile,
       wallMs: scan.wallMs, mainFiles: files.main, subagentFiles: files.subagent, filesWithRequestsInWindow: files.withRequests,
     },
     dedup,

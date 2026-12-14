@@ -16,7 +16,7 @@
 // Read-only. Never writes a setting or anything under ~/.claude.
 
 import {
-  discoverTranscripts, transcriptsRoot as sharedTranscriptsRoot, readRecords, usageOf, contextTokensOf, SYNTHETIC_MODEL,
+  discoverTranscripts, transcriptsRoot as sharedTranscriptsRoot, readRecords, readScope, usageOf, contextTokensOf, SYNTHETIC_MODEL,
 } from './transcripts.mjs';
 import { evaluate, POLL_TOOLS, LAUNCH_TOOLS } from '../../hooks/lib/poll-guard.mjs';
 
@@ -154,17 +154,19 @@ function episodesOf(calls, opts) {
 // Returns { root, exists, filesFound, filesRead, truncated, episodeCount,
 // totalWakes, totalContextTokens, byFile[], episodes[] }.
 export async function scanPollGuardEpisodes({
-  root, sinceMs = -Infinity, maxFiles, maxBytes, maxMs = null, main = true, subagents = true, opts = {},
+  root, sinceMs = -Infinity, maxFiles, maxBytes, maxMs = null, main = true, subagents = true, opts = {}, clock = Date.now,
 } = {}) {
   const dir = transcriptsRoot(root);
-  const disc = discoverTranscripts(dir, { sinceMs, maxFiles, maxBytes, main, subagents });
+  const disc = discoverTranscripts(dir, { sinceMs, maxFiles, maxBytes, main, subagents, newest: true });
   let truncated = disc.truncated;
-  const started = Date.now();
+  const started = clock();
   const byFile = [];
   let filesRead = 0;
+  let readBytes = 0;
   for (const f of disc.files) {
-    if (maxMs != null && Date.now() - started > maxMs) { truncated = true; break; }
+    if (maxMs != null && clock() - started > maxMs) { truncated = true; break; }
     filesRead += 1;
+    readBytes += f.size || 0;
     let calls;
     try { calls = await collectCalls(f.path); } catch { continue; }
     if (!calls.length) continue;
@@ -180,12 +182,14 @@ export async function scanPollGuardEpisodes({
   })));
   const totalWakes = episodes.reduce((s, e) => s + e.wakes, 0);
   const totalContextTokens = episodes.reduce((s, e) => s + (e.contextTokens || 0), 0);
+  const scope = readScope(disc, { readFiles: filesRead, readBytes });
   return {
     root: dir,
     exists: disc.exists,
-    filesFound: disc.files.length,
+    filesFound: scope.foundFiles,
     filesRead,
-    truncated,
+    truncated: truncated || scope.leftOut,
+    scope,
     episodeCount: episodes.length,
     totalWakes,
     totalContextTokens,

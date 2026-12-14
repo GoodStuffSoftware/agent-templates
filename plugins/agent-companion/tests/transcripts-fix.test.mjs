@@ -230,6 +230,21 @@ test('maxMs: a time-budgeted scan reads the newest files first and says how many
     assert.deepEqual(read, ['mmm']);
     assert.equal(scan.truncated, true);
     assert.equal(scan.filesSkipped, 2);
+    assert.equal(scan.scope.leftOutFiles, 2);
+    assert.equal(scan.scope.newestFirst, true);
+    assert.match(scan.scope.sentence, /the newest files; 2 older files left out/);
+  } finally { cleanup(); }
+});
+
+test('no time limit: scanCorpus scope says nothing was left out', async () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const root = join(dir, 'projects');
+    write(join(root, 'aaa', 's.jsonl'), [user(0), asst(1000, { requestId: 'r-a' })]);
+    const scan = await scanCorpus({ root, onFile: () => {} });
+    assert.equal(scan.scope.sentence, '');
+    assert.equal(scan.scope.readFiles, 1);
+    assert.equal(scan.truncated, false);
   } finally { cleanup(); }
 });
 

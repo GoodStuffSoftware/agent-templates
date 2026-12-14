@@ -3,7 +3,7 @@
 // committed (BRIEF.md rule 3).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture } from './helpers.mjs';
 import { scanPollGuardEpisodes } from '../scripts/lib/poll-guard-report.mjs';
@@ -234,5 +234,45 @@ test('scanPollGuardEpisodes: sinceMs filters out files older than the window (by
     const result = await scanPollGuardEpisodes({ root, sinceMs: Date.now() + 1000 * 60 * 60 * 24 * 365 });
     assert.equal(result.filesRead, 0, 'a future sinceMs must exclude every file by mtime');
     assert.equal(result.episodeCount, 0);
+  } finally { cleanup(); }
+});
+
+test('scanPollGuardEpisodes: under a time limit the newest file is read first and the scope says what was left out', async () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const root = join(dir, 'projects');
+    const streak = (offset) => [
+      backgroundAgentLaunchLine(plusMs(offset - 1000)),
+      ...[0, 1000, 2000].map((ms) => assistantWakeLine(plusMs(offset + ms), {
+        toolName: 'ScheduleWakeup', input: { delaySeconds: 60, noop: true }, read: 500,
+      })),
+    ];
+    const oldPath = writeSession(root, 'proj1', 'sessOld', streak(0));
+    const newPath = writeSession(root, 'proj1', 'sessNew', streak(10000));
+    utimesSync(oldPath, new Date(Date.now() - 3600000), new Date(Date.now() - 3600000));
+    utimesSync(newPath, new Date(), new Date());
+    let now = 0;
+    const clock = () => { now += 10; return now; };
+    const result = await scanPollGuardEpisodes({ root, maxMs: 15, clock });
+    assert.equal(result.filesRead, 1);
+    assert.equal(result.filesFound, 2);
+    assert.equal(result.truncated, true);
+    assert.equal(result.byFile.length, 1);
+    assert.match(result.byFile[0].path, /sessNew/);
+    assert.match(result.scope.sentence, /the newest files; 1 older file left out/);
+  } finally { cleanup(); }
+});
+
+test('scanPollGuardEpisodes: nothing left out gives an empty scope sentence and truncated false', async () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const root = join(dir, 'projects');
+    writeSession(root, 'proj1', 'sessA', [
+      assistantWakeLine(plusMs(0), { toolName: 'ScheduleWakeup', input: { delaySeconds: 60, noop: true } }),
+    ]);
+    const result = await scanPollGuardEpisodes({ root, maxMs: 60000 });
+    assert.equal(result.scope.sentence, '');
+    assert.equal(result.truncated, false);
+    assert.equal(result.filesRead, 1);
   } finally { cleanup(); }
 });

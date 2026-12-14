@@ -1018,13 +1018,14 @@ export async function scanCorpus({
   const started = clock();
   const dir = transcriptsRoot(root);
   const disc = discoverTranscripts(dir, {
-    sinceMs, maxFiles, maxBytes, main, subagents, workflows, project,
+    sinceMs, maxFiles, maxBytes, main, subagents, workflows, project, newest: maxMs != null,
   });
   const byPath = (a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   const files = [...disc.files].sort(maxMs != null ? (a, b) => (b.mtimeMs - a.mtimeMs) || byPath(a, b) : byPath);
   let truncated = disc.truncated;
   let read = 0;
   let attempted = 0;
+  let readBytes = 0;
   const buffered = [];
   for (const f of files) {
     if (maxMs != null && clock() - started > maxMs) { truncated = true; break; }
@@ -1039,6 +1040,7 @@ export async function scanCorpus({
       });
     } catch { continue; }
     read += 1;
+    readBytes += f.size || 0;
     if (crossFileDedup) buffered.push({ result, entry: f, mtimeMs: f.mtimeMs });
     else if (onFile) await onFile(result, f);
   }
@@ -1053,8 +1055,9 @@ export async function scanCorpus({
     }
   }
   return {
-    root: dir, exists: disc.exists, filesFound: disc.files.length, filesRead: read,
-    filesSkipped: files.length - attempted, truncated, wallMs: clock() - started, crossFile,
+    root: dir, exists: disc.exists, filesFound: disc.found?.files ?? disc.files.length, filesRead: read,
+    filesSkipped: files.length - attempted, truncated: truncated || readScope(disc, { readFiles: read, readBytes }).leftOut,
+    scope: readScope(disc, { readFiles: read, readBytes }), wallMs: clock() - started, crossFile,
   };
 }
 
