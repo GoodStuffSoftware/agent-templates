@@ -187,6 +187,7 @@ export async function scanModelMismatches({
   const mismatches = [];
   let matched = 0;
   let checked = 0;
+  let apiReviewRunner = 0;
 
   for (const [sid, rows] of rowsBySession) {
     if (maxMs != null && Date.now() - start > maxMs) { truncated = true; timeCut = true; break; }
@@ -238,6 +239,15 @@ export async function scanModelMismatches({
       const buildVersion = best.head.version;
       const belowFloor = !!(floorParsed && semverBelow(parseSemver(buildVersion) || [0, 0, 0], floorParsed));
 
+      // 0. An API review: the spawn guard rewrites the spawn into a small ac-haiku
+      //    runner that calls the API (hooks/lib/sg-review-route.mjs), so the row
+      //    logs the reviewer type asked for and the transcript is the haiku runner's.
+      //    By design, not a mismatch: counted apart.
+      if (row.review_route === 'api' && actualClass.alias === 'haiku' && requestedClass.alias !== 'haiku') {
+        apiReviewRunner += 1;
+        continue;
+      }
+
       // 1. Gross mismatch: resolved to a DIFFERENT alias entirely than what
       //    was requested/defined — e.g. sonnet requested, opus ran.
       if (actualClass.alias && actualClass.alias !== requestedClass.alias) {
@@ -282,6 +292,7 @@ export async function scanModelMismatches({
     matched,
     unmatched: spawnRows.length - matched,
     mismatches,
+    apiReviewRunner,
     truncated,
     timeCut,
     scope: readScope(disc),
