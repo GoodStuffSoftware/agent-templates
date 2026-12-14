@@ -33,7 +33,6 @@ const HOUR_MS = 3600000;
 export const WRITER_ROLES = ['writer', 'fixer', 'lander'];
 export const OPUS_RE = /opus/i;
 export const MAX_REPOS = 12;
-export const MAX_TRANSCRIPT_BYTES = 512 * 1024 * 1024;
 
 export const median = (xs) => {
   const a = xs.filter((x) => Number.isFinite(x)).sort((p, q) => p - q);
@@ -195,6 +194,35 @@ export function compactionRecords(buf) {
   return out;
 }
 
+export const TRANSCRIPT_CHUNK_BYTES = 8 * 1024 * 1024;
+
+// compactionRecords over a file of any size: it is read `chunkBytes` at a time and the BYTES are cut at the last newline of each chunk,
+// so a record is never split, a multi-byte character is never torn and a line longer than a chunk is joined once its end is found.
+// Memory: one chunk plus the longest line. Throws when the file cannot be read (the caller counts it, never as zero compactions).
+export function compactionRecordsOfFile(path, { chunkBytes = TRANSCRIPT_CHUNK_BYTES } = {}) {
+  const size = Math.max(1, Math.floor(Number(chunkBytes)) || TRANSCRIPT_CHUNK_BYTES);
+  const out = [];
+  const fd = openSync(path, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(size);
+    let carry = []; // pieces of the unfinished last line (copies: buf is reused)
+    for (;;) {
+      const n = readSync(fd, buf, 0, size, null);
+      if (n <= 0) break;
+      const view = buf.subarray(0, n);
+      const nl = view.lastIndexOf(10);
+      if (nl < 0) { carry.push(Buffer.from(view)); continue; }
+      const head = view.subarray(0, nl + 1);
+      out.push(...compactionRecords(carry.length ? Buffer.concat([...carry, head]) : head));
+      carry = nl + 1 < n ? [Buffer.from(view.subarray(nl + 1))] : [];
+    }
+    if (carry.length) out.push(...compactionRecords(Buffer.concat(carry)));
+  } finally {
+    try { closeSync(fd); } catch { /* nothing left to do */ }
+  }
+  return out;
+}
+
 // The Claude Code build named by the last record of the transcript that carries one (read from the tail).
 export function buildVersionOfTail(path) {
   let fd;
@@ -214,7 +242,7 @@ export function buildVersionOfTail(path) {
  * median context tokens just before compacting (compactMetadata.preTokens). Also the Claude Code builds the sessions ran on.
  * `transcriptsRoot/<proj>/<sid>.jsonl` is read; a missing file is counted as unreadable, never as zero compactions.
  */
-export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = null }) {
+export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = null, chunkBytes = TRANSCRIPT_CHUNK_BYTES }) {
   const sess = new Map();
   for (const r of rows || []) {
     const mainReq = Object.values(r.tok || {}).reduce((a, mt) => a + ((mt && mt.m && mt.m[5]) || 0), 0);
@@ -231,13 +259,13 @@ export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = 
     const path = e.proj && transcriptsRoot ? join(transcriptsRoot, e.proj, `${e.sid}.jsonl`) : null;
     let st = null;
     try { st = path ? statSync(path) : null; } catch { st = null; }
-    if (!st || st.size > MAX_TRANSCRIPT_BYTES) { unreadable += 1; continue; }
+    if (!st) { unreadable += 1; continue; }
     const v = buildVersionOfTail(path);
     if (v) versions[v] = (versions[v] || 0) + 1;
     if (st.mtimeMs < fromMs) continue; // nothing was written to it on or after the day's start
     if (stop && stop()) return deferredPart();
     let recs = [];
-    try { recs = compactionRecords(readFileSync(path)); } catch { unreadable += 1; continue; }
+    try { recs = compactionRecordsOfFile(path, { chunkBytes }); } catch { unreadable += 1; continue; }
     const mine = [];
     for (const j of recs) {
       const t = Date.parse(j.timestamp);
