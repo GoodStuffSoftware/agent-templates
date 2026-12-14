@@ -62,40 +62,71 @@ export function codeSessionsDir({ env = process.env, platform = process.platform
 
 // Every local_*.json under the dir (<account>/<org>/ levels, found by a bounded walk), newest first.
 // `maxFiles` hard-caps how many records are collected (the walk stops there), for callers on a latency budget.
-export function recordFiles(root, { maxFiles = Infinity } = {}) {
+// The cap stops the walk before the sort, so it keeps arbitrary records, not the newest: do not use it to bound a lookup.
+// `limit` (a clock reading in ms) is the time bound for a lookup: past it the walk stops and reports `complete: false`;
+// the partial list is an arbitrary subset, so the caller must treat the answer as unknown, not search it.
+function listRecords(root, { maxFiles = Infinity, limit = Infinity, clock = Date.now } = {}) {
   const out = [];
+  let complete = true;
   const walk = (d, depth) => {
     let es;
     try { es = readdirSync(d, { withFileTypes: true }); } catch { return; }
     for (const e of es) {
+      if (!complete) return;
       const p = join(d, e.name);
       if (e.isDirectory()) { if (depth < 3) walk(p, depth + 1); continue; }
       if (!/^local_.*\.json$/.test(e.name)) continue;
       if (out.length >= maxFiles) return;
+      if (clock() >= limit) { complete = false; return; }
       try { out.push({ p, m: statSync(p).mtimeMs }); } catch { /* vanished */ }
     }
   };
   walk(root, 0);
-  return out.sort((a, b) => b.m - a.m).map((x) => x.p);
+  return { files: out.sort((a, b) => b.m - a.m).map((x) => x.p), complete };
 }
 
-// The record of the session whose CLI session id is `cliId`: { sessionId, parent } (parent is the
-// coordinator's local_ id or null), or null when no record names that id. The raw text is checked for the id
-// before it is parsed, newest files first, so an active session is found without reading the whole folder.
-export function sessionRecord(cliId, root = codeSessionsDir()) {
-  if (!cliId || typeof cliId !== 'string') return null;
-  for (const p of recordFiles(root)) {
+export function recordFiles(root, { maxFiles = Infinity } = {}) {
+  return listRecords(root, { maxFiles }).files;
+}
+
+// What one lookup may spend, newest records first: this many files read, this many milliseconds. Measured on the
+// desktop app's real folder (3380 records, 680 MB): a child that had been silent for 30 minutes sat at place 179 or
+// better, one silent for 5 minutes at place 88 or better, at its start at place 1; walking and sorting the folder takes
+// about 1 s and reading the newest 400 about 0.3 s when warm. A record older than 400 places is treated as not found.
+export const LOOKUP_BUDGET = Object.freeze({ maxFiles: 400, maxMs: 2000 });
+
+// Looks for the record whose CLI session id is `cliId`, newest files first, within `budget`
+// ({ maxFiles, maxMs, until, clock, read }; `until` is a clock reading shared with other work). Returns
+// { rec, spent }: rec is { sessionId, parent } (parent is the coordinator's local_ id or null) or null;
+// spent is null, or { ms, files } when the budget ended the search before the folder did (the answer is then
+// "unknown", not "no record"). The raw text is checked for the id before it is parsed.
+export function lookupRecord(cliId, root = codeSessionsDir(), budget = {}) {
+  if (!cliId || typeof cliId !== 'string') return { rec: null, spent: null };
+  const { maxFiles = Infinity, maxMs = Infinity, until = Infinity, clock = Date.now, read = readFileSync } = budget;
+  const t0 = clock();
+  const limit = Math.min(t0 + maxMs, until);
+  const { files, complete } = listRecords(root, { limit, clock });
+  let n = 0;
+  if (!complete) return { rec: null, spent: { ms: clock() - t0, files: 0 } };
+  for (const p of files) {
+    if (n >= maxFiles || clock() >= limit) return { rec: null, spent: { ms: clock() - t0, files: n } };
+    n += 1;
     let text;
-    try { text = readFileSync(p, 'utf8'); } catch { continue; }
+    try { text = read(p, 'utf8'); } catch { continue; }
     if (!text.includes(cliId)) continue;
     let j;
     try { j = JSON.parse(text); } catch { continue; }
     const ids = [j.cliSessionId, j.lastAssistantCliSessionId, ...(Array.isArray(j.priorCliSessionIds) ? j.priorCliSessionIds : [])];
     if (!ids.includes(cliId)) continue;
     const parent = j.spawnedFrom && typeof j.spawnedFrom.sessionId === 'string' && j.spawnedFrom.sessionId ? j.spawnedFrom.sessionId : null;
-    return { sessionId: typeof j.sessionId === 'string' ? j.sessionId : null, parent };
+    return { rec: { sessionId: typeof j.sessionId === 'string' ? j.sessionId : null, parent }, spent: null };
   }
-  return null;
+  return { rec: null, spent: null };
+}
+
+// The same lookup with no budget (tests, tools): the record, or null.
+export function sessionRecord(cliId, root = codeSessionsDir()) {
+  return lookupRecord(cliId, root).rec;
 }
 
 const CACHE_FILE = 'coordinator-parent.json';
@@ -105,7 +136,9 @@ const CACHE_MAX = 400;
 
 // The coordinator's local_ id for a child session, or null (a top-level session, or no record found).
 // A found parent never changes, so it is cached for good; "no parent" is cached for ten minutes.
-export function parentOf(cliId, { now = Date.now(), root } = {}) {
+// The folder search stays inside `budget` (default LOOKUP_BUDGET, see lookupRecord): when it runs out the answer is
+// unknown, which is remembered like "no record yet", and `budget.spent` is set to { ms, files } for the caller.
+export function parentOf(cliId, { now = Date.now(), root, budget = {} } = {}) {
   if (!cliId) return null;
   let cache = readJson(stateFile(CACHE_FILE), {});
   if (!cache || typeof cache !== 'object' || Array.isArray(cache)) cache = {};
@@ -114,9 +147,10 @@ export function parentOf(cliId, { now = Date.now(), root } = {}) {
     if (hit.parent) return hit.parent;
     if (now - (hit.at || 0) < NEGATIVE_TTL_MS) return null;
   }
-  const rec = sessionRecord(cliId, root);
-  // No record yet (a session the app has not written down): remembered for two minutes only, so a sender
-  // with no record does not rescan the folder on every send, and a record written a moment later is found.
+  const { rec, spent } = lookupRecord(cliId, root, { ...LOOKUP_BUDGET, ...budget });
+  if (spent) budget.spent = spent;
+  // No record yet (a session the app has not written down) or the budget ran out: remembered for two minutes only,
+  // so a sender with no record does not rescan the folder on every send, and a record written a moment later is found.
   cache[cliId] = rec ? { parent: rec.parent, at: now } : { parent: null, at: now - NEGATIVE_TTL_MS + NO_RECORD_TTL_MS };
   const keys = Object.keys(cache);
   if (keys.length > CACHE_MAX) {
