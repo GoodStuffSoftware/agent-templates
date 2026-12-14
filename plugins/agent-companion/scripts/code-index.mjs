@@ -305,8 +305,25 @@ export async function freshen(cwd, { force = false, cap = INLINE_CAP, start } = 
 }
 
 // ---------- query commands ----------
-async function cmdSearch({ flags, pos }) {
+/**
+ * Git Bash turns a first word that starts with `/` into a path under its install folder before this program sees it (`/api/users` arrives as
+ * `C:/Program Files/Git/api/users`). Undo that for the first word, so the search is for what was typed. Only in an MSYS shell (MSYSTEM set) and
+ * only when the word begins with the install folder (EXEPATH, which Git Bash sets).
+ */
+export function unrewriteMsysQuery(pos, env = process.env) {
+  const first = String(pos[0] ?? '');
+  if (!env.MSYSTEM || !first) return pos;
+  const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const base = norm(env.EXEPATH);
+  if (!base) return pos;
+  const w = norm(first);
+  if (w.length <= base.length || w.slice(0, base.length).toLowerCase() !== base.toLowerCase() || w[base.length] !== '/') return pos;
+  return [w.slice(base.length), ...pos.slice(1)];
+}
+
+async function cmdSearch({ flags, pos: posIn }) {
   const t0 = Date.now();
+  const pos = unrewriteMsysQuery(posIn);
   // For --kind transcript, --cwd is a filter on the session's working directory, not the place the search runs from.
   const trKind = flags.kind === 'transcript';
   let cwd = (!trKind && flags.cwd) || process.cwd();

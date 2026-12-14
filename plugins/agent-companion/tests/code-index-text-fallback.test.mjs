@@ -14,6 +14,7 @@ import { sqliteAvailable, openCodeDb, closeDb } from '../scripts/lib/code-index/
 import { reindexView } from '../scripts/lib/code-index/indexer.mjs';
 import { claimPending, pendingPath, pendingScope } from '../scripts/lib/code-index/index-worker.mjs';
 import { MAIN_COPY_NOTE } from '../scripts/lib/code-index/new-views.mjs';
+import { unrewriteMsysQuery } from '../scripts/code-index.mjs';
 import { textFallback, incompleteState, canFallBack, pathInside, STATE_WHY, FALLBACK_MS } from '../scripts/lib/code-index/text-fallback.mjs';
 
 const skip = sqliteAvailable() ? false : 'node:sqlite with FTS5 not available';
@@ -306,4 +307,16 @@ test('a name that was not finished is never reported as absent when git grep run
   const r = textFallback('Widget', tfRepo, { git: [process.execPath, script], limitMs: 1500 });
   assert.equal(r.ok, true);
   assert.deepEqual(r.notFound, []); assert.equal(r.cut, true); assert.ok(r.lines.some((l) => l.startsWith('text search stopped at its limit')));
+});
+
+test('a query that Git Bash rewrote to the Git install folder is searched as typed', () => {
+  const env = { MSYSTEM: 'MINGW64', EXEPATH: 'C:\\Program Files\\Git' };
+  assert.deepEqual(unrewriteMsysQuery(['C:/Program Files/Git/api/users'], env), ['/api/users']);
+  assert.deepEqual(unrewriteMsysQuery(['c:\\program files\\git\\api'], env), ['/api'], 'case and slash style ignored');
+  assert.deepEqual(unrewriteMsysQuery(['C:/Program Files/Git/api', 'more'], env), ['/api', 'more']);
+  assert.deepEqual(unrewriteMsysQuery(['C:/Program Files/Git/api'], { EXEPATH: env.EXEPATH }), ['C:/Program Files/Git/api'], 'not in an MSYS shell');
+  assert.deepEqual(unrewriteMsysQuery(['C:/Program Files/Gitlab/x'], env), ['C:/Program Files/Gitlab/x'], 'another folder with the same start');
+  assert.deepEqual(unrewriteMsysQuery(['C:/Program Files/Git'], env), ['C:/Program Files/Git'], 'the folder itself is not a rewritten word');
+  assert.deepEqual(unrewriteMsysQuery(['fetchUser'], env), ['fetchUser']);
+  assert.deepEqual(unrewriteMsysQuery([], env), []);
 });
