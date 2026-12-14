@@ -56,6 +56,7 @@ import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
 import { transcriptsRoot as defaultTranscriptsRoot } from '../transcripts.mjs';
 import { computeEfficiency, transcriptLocator, leadCompactionsOf } from './efficiency.mjs';
+import { keepFewer, readFewer, stampSources, storedDate } from './keep.mjs';
 import { markOf, withInputs, incompleteOf, retryReason, nextHistory, incompleteAmong, incompleteText, correctedText } from './incomplete.mjs';
 import {
   renderReport, summaryLines, incompleteLine, regressionsOf, regressionIdsOf, infoRegressionsOf, r4,
@@ -537,7 +538,9 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
   const { cfg, store, loadDay, sources, boundary } = ctx;
   // With claude_accounts set the checkup records the one limit the day's units were divided by (dayLimitUnits); days without it use the single limit.
   const hist = historyRecord(ctx.root, day, ctx.unread);
-  const limit = hist && hist.dayLimitUnits > 0 ? hist.dayLimitUnits : ctx.limit;
+  // The checkup's history record for the day is gone now but the stored day holds figures from it: they stay (and the limit they were divided by).
+  const histGone = !hist && !!prior && (isObj(prior.week) || (Array.isArray(prior.weeks) && prior.weeks.length > 0));
+  const limit = hist && hist.dayLimitUnits > 0 ? hist.dayLimitUnits : histGone && prior.totals && prior.totals.limitUnits > 0 ? prior.totals.limitUnits : ctx.limit;
   const f = store.read(day).facts;
   const resolved = cfg.resolved;
 
@@ -571,12 +574,13 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
   };
 
   // the checkup's own week figures for the day
-  const week = hist && hist.week && Number.isFinite(hist.week.pctSoFar)
+  const week = histGone ? (isObj(prior.week) ? prior.week : null) : hist && hist.week && Number.isFinite(hist.week.pctSoFar)
     ? { pctSoFar: hist.week.pctSoFar, elapsedPct: hist.week.elapsedPct, paceAtResetPct: hist.week.paceAtResetPct, partial: !!hist.week.partial } : null;
   // per-account weeks (option claude_accounts): present only when the checkup record has them
-  const weeks = hist && Array.isArray(hist.weeks) && hist.weeks.length
+  const weeks = histGone ? (Array.isArray(prior.weeks) && prior.weeks.length ? prior.weeks : null) : hist && Array.isArray(hist.weeks) && hist.weeks.length
     ? hist.weeks.map((w) => ({ id: w.id, label: w.label, pctSoFar: w.pctSoFar, elapsedPct: w.elapsedPct, paceAtResetPct: w.paceAtResetPct, limitUnits: w.limitUnits, partial: !!w.partial, ...(w.limitNote ? { limitNote: w.limitNote } : {}) })) : null;
-  const unattributed = weeks && hist.unattributed && Number.isFinite(hist.unattributed.units) ? { units: hist.unattributed.units, pct: hist.unattributed.pct } : null;
+  const unattributed = histGone ? (isObj(prior.unattributed) ? prior.unattributed : null)
+    : weeks && hist.unattributed && Number.isFinite(hist.unattributed.units) ? { units: hist.unattributed.units, pct: hist.unattributed.pct } : null;
 
   // the day against the mean of the previous 7 settled days (totals only; scenarios do the rest)
   const prev = []; const prevDays = [];
@@ -700,10 +704,18 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
   });
   // A recompute that could read FEWER transcripts than the earlier computation (they are gone now), or that ran out of time, keeps the earlier compactions block:
   // a day whose source data is gone keeps its value and its mark.
+  // The same for every part that rests on sources which can shrink (git repositories, spawn telemetry, handoff log, account history): counted, and the
+  // stored part stays where the new reading could read fewer of them. The count is stored with the part.
+  for (const name of ['compactions', 'landings', 'opus', 'handoff', 'accounts']) {
+    if (res.efficiency[name] !== (prior && prior.efficiency && prior.efficiency[name])) res.efficiency[name] = stampSources(name, res.efficiency[name], ctx.nowT);
+  }
+  const keptList = keepFewer(res.efficiency, prior, { runner: RUNNER_VERSION });
+  if (histGone) keptList.push({ part: 'history', figure: 'week figures of the checkup history record', gone: 1, of: 1, storedAt: storedDate(prior, null), ...(Number.isInteger(prior.runnerVersion) && prior.runnerVersion !== RUNNER_VERSION ? { storedRunner: prior.runnerVersion } : {}) });
+  if (keptList.length) res.kept = keptList;
   const fc = res.efficiency && res.efficiency.compactions;
   const pc = prior && prior.efficiency && prior.efficiency.compactions;
-  let kept = false;
-  if (same && isObj(fc) && isObj(pc) && !pc.gap && !pc.deferred && !fc.gap && (fc.deferred === true || fc.unreadable > (pc.unreadable || 0))) {
+  let kept = keptList.some((k) => k.part === 'efficiency.compactions');
+  if (same &&isObj(fc) && isObj(pc) && !pc.gap && !pc.deferred && !fc.gap && (fc.deferred === true || fc.unreadable > (pc.unreadable || 0))) {
     res.efficiency.compactions = pc;
     kept = fc.deferred !== true;
   }
@@ -733,9 +745,18 @@ function retryDay(ctx, day, prior, retryWhy) {
   const pc = prior.efficiency && prior.efficiency.compactions;
   let kept = false;
   // fewer transcripts readable than when the day was computed (they are gone now): the earlier figures stay, with their mark
-  if (isObj(pc) && !pc.gap && !pc.deferred && comp.unreadable > (pc.unreadable || 0)) { comp = pc; kept = true; }
+  comp = stampSources('compactions', comp, ctx.nowT);
+  let keptNote = null;
+  if (isObj(pc) && !pc.gap && !pc.deferred && (comp.unreadable > (pc.unreadable || 0) || readFewer('compactions', pc, comp))) {
+    keptNote = keepFewer({ compactions: comp }, prior, { runner: RUNNER_VERSION })[0] || null;
+    comp = pc; kept = true;
+  }
   const res = { ...prior, efficiency: { ...(prior.efficiency || {}), compactions: comp } };
   delete res.incomplete;
+  // the compactions entry of an earlier "kept" note is replaced by this retry's answer; the other entries stay
+  const keptOthers = (Array.isArray(prior.kept) ? prior.kept : []).filter((k) => k.part !== 'efficiency.compactions');
+  const keptAll = [...(keptNote ? [keptNote] : []), ...keptOthers];
+  if (keptAll.length) res.kept = keptAll; else delete res.kept;
   const mark = withInputs(markOf(comp, { nowT: ctx.nowT, kept }), [...(ctx.unread || []), ...((prior.incomplete && prior.incomplete.inputs) || [])], { nowT: ctx.nowT });
   if (mark) res.incomplete = mark;
   delete res.valueHistory;
