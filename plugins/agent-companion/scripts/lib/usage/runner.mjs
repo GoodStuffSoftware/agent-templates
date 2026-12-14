@@ -69,7 +69,9 @@ export const DEFER_LOOKBACK_DAYS = 8; // older missing days are not listed one b
 export const BASELINE_DAYS = 28; // the farthest baseline a built-in comparison reads (same-weekday-4)
 export const WINDOW_DEP_DAYS = 60; // window spans are followed this far back when hashing a day's inputs
 export const MAX_REVISIONS_KEPT = 20;
-export const MAX_INCOMPLETE_RETRIES = 3; // incomplete stored days a run recomputes beyond its ordinary days (any age, newest first); measured, see docs/USAGE-ANALYSIS.md
+// Incomplete stored days a run recomputes beyond its ordinary days (any age, newest first). One recompute of a day took 12.9 s on the real data (mean of 10 single-day
+// runs, 20.5 s each against 7.6 s for a run with nothing to compute; peak 432 MB); 8 days add about 100 s, under the two minutes a run may grow by.
+export const MAX_INCOMPLETE_RETRIES = 8;
 export const DEFAULT_KEEP_DAYS = 180;
 export const STATUS_DAYS_KEPT = 60;
 
@@ -692,7 +694,7 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
   }
   const mark = markOf(res.efficiency && res.efficiency.compactions, { nowT: ctx.nowT, kept });
   if (mark) res.incomplete = mark;
-  const history = nextHistory(prior, res, { nowT: ctx.nowT, version: RUNNER_VERSION, reason: !same ? reasonOf(prior, parts) : retryWhy ? `recomputed: ${retryWhy}` : force ? 'forced recompute' : 'recomputed' });
+  const history = nextHistory(prior, res, { nowT: ctx.nowT, version: RUNNER_VERSION, reason: !same ? (retryWhy ? `${reasonOf(prior, parts)}; ${retryWhy}` : reasonOf(prior, parts)) : retryWhy ? `recomputed: ${retryWhy}` : force ? 'forced recompute' : 'recomputed' });
   if (history.length) res.valueHistory = history;
   const lines = summaryLines(res);
   res.summary = { lines, regressionIds: regressionIdsOf(regressions), infoRegressionIds: regressionIdsOf(infoRegressionsOf(scenarios)) };
@@ -882,7 +884,7 @@ function runAnalysisUnsafe(opts, t0, clock) {
   const transcriptsRoot = (opts.efficiency && opts.efficiency.transcriptsRoot) || opts.transcriptsRoot || defaultTranscriptsRoot();
   const retryMax = Number.isInteger(opts.maxIncompleteRetries) && opts.maxIncompleteRetries >= 0 ? opts.maxIncompleteRetries : MAX_INCOMPLETE_RETRIES;
   const retryWhyOf = new Map();
-  if (!explicit) {
+  if (!explicit && !restricted) {
     for (const d of [...stale].sort().reverse()) {
       if (retryWhyOf.size >= retryMax) break;
       const why = retryReason(readResult(root, d), transcriptsRoot);
