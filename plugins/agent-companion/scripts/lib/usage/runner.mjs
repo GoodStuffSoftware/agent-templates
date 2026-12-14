@@ -55,6 +55,7 @@ import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
 import { transcriptsRoot as defaultTranscriptsRoot } from '../transcripts.mjs';
 import { computeEfficiency } from './efficiency.mjs';
+import { markOf, incompleteOf, retryReason, nextHistory } from './incomplete.mjs';
 import {
   renderReport, summaryLines, regressionsOf, regressionIdsOf, infoRegressionsOf, r4,
 } from './report.mjs';
@@ -68,6 +69,7 @@ export const DEFER_LOOKBACK_DAYS = 8; // older missing days are not listed one b
 export const BASELINE_DAYS = 28; // the farthest baseline a built-in comparison reads (same-weekday-4)
 export const WINDOW_DEP_DAYS = 60; // window spans are followed this far back when hashing a day's inputs
 export const MAX_REVISIONS_KEPT = 20;
+export const MAX_INCOMPLETE_RETRIES = 3; // incomplete stored days a run recomputes beyond its ordinary days (any age, newest first); measured, see docs/USAGE-ANALYSIS.md
 export const DEFAULT_KEEP_DAYS = 180;
 export const STATUS_DAYS_KEPT = 60;
 
@@ -520,7 +522,7 @@ function whyOf(entry) {
   return c ? c.why : '';
 }
 
-function computeDay(ctx, day, parts, prior, force) {
+function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {}) {
   const { cfg, store, loadDay, sources, boundary } = ctx;
   // With claude_accounts set the checkup records the one limit the day's units were divided by (dayLimitUnits); days without it use the single limit.
   const hist = historyRecord(ctx.root, day);
@@ -649,7 +651,6 @@ function computeDay(ctx, day, parts, prior, force) {
     revision = 1;
     revisions = [{ revision: 1, reason: 'first computation' }];
   }
-  void force;
   if (revisions.length > MAX_REVISIONS_KEPT) revisions = revisions.slice(-MAX_REVISIONS_KEPT);
 
   const res = {
@@ -676,9 +677,23 @@ function computeDay(ctx, day, parts, prior, force) {
     gaps,
     regressions,
   };
+  // --force recomputes every efficiency part (nothing is reused from the stored block); a retry of an incomplete day recomputes its compactions part only
   res.efficiency = computeEfficiency({
-    f, fromMs: dayStartMs(day, boundary), toMs: dayEndMs(day, boundary), seams: ctx.effSeams(day, prior, same ? prior.efficiency : null),
+    f, fromMs: dayStartMs(day, boundary), toMs: dayEndMs(day, boundary), seams: ctx.effSeams(day, prior, same && !force ? prior.efficiency : null, !!retryWhy),
   });
+  // A recompute that could read FEWER transcripts than the earlier computation (they are gone now), or that ran out of time, keeps the earlier compactions block:
+  // a day whose source data is gone keeps its value and its mark.
+  const fc = res.efficiency && res.efficiency.compactions;
+  const pc = prior && prior.efficiency && prior.efficiency.compactions;
+  let kept = false;
+  if (same && isObj(fc) && isObj(pc) && !pc.gap && !pc.deferred && !fc.gap && (fc.deferred === true || fc.unreadable > (pc.unreadable || 0))) {
+    res.efficiency.compactions = pc;
+    kept = fc.deferred !== true;
+  }
+  const mark = markOf(res.efficiency && res.efficiency.compactions, { nowT: ctx.nowT, kept });
+  if (mark) res.incomplete = mark;
+  const history = nextHistory(prior, res, { nowT: ctx.nowT, version: RUNNER_VERSION, reason: !same ? reasonOf(prior, parts) : retryWhy ? `recomputed: ${retryWhy}` : force ? 'forced recompute' : 'recomputed' });
+  if (history.length) res.valueHistory = history;
   const lines = summaryLines(res);
   res.summary = { lines, regressionIds: regressionIdsOf(regressions), infoRegressionIds: regressionIdsOf(infoRegressionsOf(scenarios)) };
   return res;
@@ -712,12 +727,13 @@ function makeEfficiencySeams({ root, hooks, nowT, opts, stop = null }) {
   const handoffRows = lazy(() => (root ? readRows(join(telemetryDirOf(root), 'handoff-limit.jsonl')) : null));
   const history = lazy(() => accountHistory());
   const repoCache = new Map();
-  return (day, prior, reuse = null) => {
+  return (day, prior, reuse = null, recheck = false) => {
     const prevDay = addDays(day, -1);
     const pv = readResult(root, prevDay);
     const markersOf = (res) => (res && res.efficiency && res.efficiency.markers && res.efficiency.markers.values ? res.efficiency.markers : null);
     return {
-      git: e.git, repoCache, stop, reuse,
+      git: e.git, repoCache, stop, reuse, recheck,
+      prevIncomplete: !!incompleteOf(pv),
       transcriptsRoot: e.transcriptsRoot || opts.transcriptsRoot || defaultTranscriptsRoot(),
       accountHistory: e.accountHistory !== undefined ? e.accountHistory : history(),
       rateFor: e.rateFor || accountRateFor,
@@ -847,7 +863,7 @@ function runAnalysisUnsafe(opts, t0, clock) {
   const attrs = h12(routineFolders);
 
   const ctx = {
-    root, cfg, store, loadDay, sources, boundary, limit, wstates, metrics: opts.metrics || defaultMetrics,
+    root, nowT, cfg, store, loadDay, sources, boundary, limit, wstates, metrics: opts.metrics || defaultMetrics,
     only: restricted ? new Set(opts.scenarios) : null,
     effSeams: makeEfficiencySeams({ root, hooks, nowT, opts, stop: () => clock() - t0 >= maxMs }),
   };
@@ -861,7 +877,22 @@ function runAnalysisUnsafe(opts, t0, clock) {
     if (!r) fresh.push(d); else if (efficiencyPending(r)) pending.push(d); else stale.push(d);
   }
   // a day whose efficiency parts were not reached comes FIRST (it has the whole fresh budget), whatever its age
-  const order = explicit ? [...pending, ...fresh, ...stale] : [...pending, ...fresh, ...stale.filter((d) => d >= reviseFrom)];
+  // Incomplete stored days (a transcript was unread) of ANY age whose source files now look different (or which an old version stored without saying which
+  // files): recomputed once per reason, newest first, at most MAX_INCOMPLETE_RETRIES a run, outside the ordinary day limit. Not on an explicit selection.
+  const transcriptsRoot = (opts.efficiency && opts.efficiency.transcriptsRoot) || opts.transcriptsRoot || defaultTranscriptsRoot();
+  const retryMax = Number.isInteger(opts.maxIncompleteRetries) && opts.maxIncompleteRetries >= 0 ? opts.maxIncompleteRetries : MAX_INCOMPLETE_RETRIES;
+  const retryWhyOf = new Map();
+  if (!explicit) {
+    for (const d of [...stale].sort().reverse()) {
+      if (retryWhyOf.size >= retryMax) break;
+      const why = retryReason(readResult(root, d), transcriptsRoot);
+      if (why) retryWhyOf.set(d, why);
+    }
+  }
+  const windowStale = stale.filter((d) => d >= reviseFrom);
+  const order = explicit ? [...pending, ...fresh, ...stale]
+    : [...pending, ...fresh, ...windowStale, ...[...retryWhyOf.keys()].filter((d) => d < reviseFrom)];
+  let retried = 0;
   const limitDays = Number.isInteger(opts.maxDays) && opts.maxDays > 0 ? opts.maxDays : Infinity;
 
   const meterSamplesOf = (day) => {
@@ -900,25 +931,30 @@ function runAnalysisUnsafe(opts, t0, clock) {
     const { parts, digest } = inputsFor(day);
     // a day with an unfinished efficiency part is recomputed only while there is budget left (with none, it stays as it is: no endless loop)
     const unfinished = !!prior && efficiencyPending(prior) && !clockStop();
-    if (prior && prior.inputsDigest === digest && prior.runnerVersion === RUNNER_VERSION && !opts.force && !unfinished) {
+    const retryWhy = retryWhyOf.get(day) || '';
+    if (prior && prior.inputsDigest === digest && prior.runnerVersion === RUNNER_VERSION && !opts.force && !unfinished && !retryWhy) {
       skipped.push(day);
       if (restricted || opts.dryRun) results[day] = prior;
       if (persist) writeIfChanged(reportPathFor(root, day, opts.reportDir || null), renderReport(prior)); // restores a deleted report
       continue;
     }
-    if (computed.length >= limitDays) {
+    const retryOnly = !!retryWhy && day < reviseFrom; // outside the ordinary window: bounded by its own count, not the day limit
+    if (!retryOnly && computed.length >= limitDays) {
       remaining += 1;
       deferred.push({ day, kind: 'run-limit', reason: `the run computes at most ${limitDays} day(s); the next run resumes here` });
       continue;
     }
     if (computed.length > 0 && clock() - t0 >= maxMs) {
+      if (retryOnly) continue; // an older incomplete day just waits for the next run
       budgetHit = true;
       remaining += 1;
       deferred.push({ day, kind: 'time-budget', reason: `the run budget of ${opts.maxSeconds} s was used; the next run resumes here` });
       continue;
     }
-    const res = computeDay(ctx, day, parts, prior, !!opts.force);
+    // a retried day older than the window whose inputs also changed (digest) is an ordinary revision with that reason; the retry reason shows when only the files changed
+    const res = computeDay(ctx, day, parts, prior, { force: !!opts.force, retryWhy });
     computed.push(day);
+    if (retryWhy) retried += 1;
     results[day] = res;
     if (persist) {
       writeIfChanged(resultPath(root, day), `${stableStringify(res)}\n`);
@@ -945,7 +981,7 @@ function runAnalysisUnsafe(opts, t0, clock) {
   }
 
   return {
-    computed, skipped, deferred, remaining, partial: remaining > 0,
+    computed, skipped, deferred, remaining, partial: remaining > 0, retried,
     budgetHit, results, latest,
     configProblems: cfg.problems.length, persisted: persist,
     durationMs: Math.round(clock() - t0),
