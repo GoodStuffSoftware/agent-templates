@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn as spawnChild } from 'node:child_process';
 import {
-  AC_PROC_SOURCE, parseRows, toProcessTable, ensureHelper, helperPath, resetHelperState, sharedSnapshot, startHelper, snapOnce, sourceHash, jobPidsOnce, makeJobMeter,
+  AC_PROC_SOURCE, parseRows, toProcessTable, ensureHelper, helperPath, resetHelperState, sharedSnapshot, startHelper, snapOnce, sourceHash, jobPidsOnce, makeJobMeter, setHelperClock, nativeFallbackReason,
 } from '../scripts/lib/win-proc.mjs';
 import { parseWinJson } from '../scripts/lib/reaper.mjs';
 import { processTable, listeningPorts, nativeSamplerOn } from '../scripts/lib/resource-rules.mjs';
@@ -407,4 +407,53 @@ test('setRate: a refused or unanswered request is a value with its reason, keeps
   await old.start();
   assert.equal((await old.setRate({ weight: 1 })).ok, false);
   assert.equal((await makeJobMeter(null, { name: 'x' }).setRate({ weight: 1 })).ok, false);
+});
+
+// ---------------------------------------------------------------- the helper is tried again after a growing pause
+
+test('after repeated failures the helper is tried again after a pause that grows to 5 minutes, one new process per try, and a good answer ends the pause', async () => {
+  resetHelperState();
+  const clock = { t: 1_000_000 };
+  setHelperClock(() => clock.t);
+  const { env } = winEnv();
+  const exe = helperPath(env);
+  mkdirSync(join(exe, '..'), { recursive: true });
+  writeFileSync(exe, 'MZ');
+  const spawned = [];
+  const stand = (reply) => () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.kill = () => {}; child.pid = 100 + spawned.length;
+    child.stdin.on('data', () => child.stdout.write(`${reply}\n`));
+    spawned.push(child);
+    return child;
+  };
+  const start = (reply) => startHelper({ env, ensureOpts: { platform: 'win32' }, spawn: stand(reply) });
+  const failOnce = async () => { const h = start('{"error":"boom"}'); assert.ok(h, 'a new helper process was started'); await h.snap(); h.close(); };
+  // three bad answers in a row: the helper is given up for a pause
+  for (let i = 0; i < 3; i += 1) await failOnce();
+  assert.equal(spawned.length, 3);
+  assert.equal(start('{"ok":true}'), null, 'inside the pause nothing is started');
+  assert.equal(spawned.length, 3);
+  assert.match(nativeFallbackReason() ?? '', /next try/);
+  clock.t += 4_900;
+  assert.equal(start('{"ok":true}'), null);
+  clock.t += 200; // 5 s since the last failure
+  await failOnce(); // one new process, and it failed again
+  assert.equal(spawned.length, 4);
+  clock.t += 9_000;
+  assert.equal(start('{"ok":true}'), null, 'the pause has doubled');
+  assert.equal(spawned.length, 4);
+  // many failures: the pause stops growing at 5 minutes
+  for (let i = 0; i < 12; i += 1) { clock.t += 400_000; await failOnce(); }
+  clock.t += 299_000;
+  assert.equal(start('{"ok":true}'), null);
+  clock.t += 2_000;
+  const good = start('{"ok":true}');
+  assert.ok(good, 'tried again after at most 5 minutes');
+  assert.deepEqual(await good.self(), { ok: true });
+  assert.equal(good.dead, false);
+  const again = start('{"ok":true}');
+  assert.ok(again, 'a good answer cleared the failures');
+  again.close(); good.close();
+  resetHelperState();
 });

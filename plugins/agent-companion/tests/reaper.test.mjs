@@ -533,3 +533,12 @@ test('REAL: reaps its own spawned child + grandchild, spares an unrelated siblin
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('isDatabaseServer lives in the reaper (no wrapper loads the page module for it)', async () => {
+  const { isDatabaseServer } = await import('../scripts/lib/reaper.mjs');
+  assert.equal(isDatabaseServer({ name: 'postgres.exe', exe: '', cmd: '' }), true);
+  assert.equal(isDatabaseServer({ name: 'java.exe', exe: '', cmd: 'java -cp x org.elasticsearch.bootstrap.Elasticsearch' }), true);
+  assert.equal(isDatabaseServer({ name: 'node.exe', exe: '', cmd: 'node app.js' }), false);
+  const text = (await import('node:fs')).readFileSync(new URL('../scripts/lib/run-control.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(text, /queue-app\/outside/);
+});

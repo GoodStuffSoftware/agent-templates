@@ -86,6 +86,23 @@ const daemonHit = (row) => DEFAULT_NEVER.find((re) => [row.name, row.exe, row.cm
 const baseOf = (p) => basename(String(p ?? '').replace(/\\/g, '/'));
 const slashless = (s) => String(s ?? '').replace(/\//g, '\\').toLowerCase();
 
+// ---------------------------------------------------------------- database servers (shared by the queue wrapper and the queue app)
+const DB_NAMES = new Set([
+  'postgres', 'postmaster', 'mysqld', 'mysqld-nt', 'mariadbd', 'mongod', 'mongos', 'redis-server', 'valkey-server',
+  'sqlservr', 'cockroach', 'clickhouse-server', 'clickhouse', 'influxd', 'memcached', 'rethinkdb', 'arangod',
+  'couchdb', 'fbserver', 'firebird', 'dolt', 'surreal', 'qdrant', 'weaviate', 'milvus', 'etcd', 'cassandra',
+  'neo4j', 'oracle', 'tnslsnr', 'slapd', 'pg_ctl', 'sqlwriter', 'sqlceip', 'sqlagent',
+]);
+const DB_CMD = /org\.elasticsearch|org\.opensearch|CassandraDaemon|neo4j[\\/]|\bpostgres(?:ql)?\b.*\s-D\b|\bmongod\b|\bmysqld\b|\bredis-server\b|\bsqlservr\b/i;
+
+/** A database server, wherever it was started. */
+export function isDatabaseServer(row) {
+  const names = [dbStem(row.name), dbStem(baseOf(row.exe))].map((n) => n.toLowerCase());
+  if (names.some((n) => DB_NAMES.has(n))) return true;
+  return DB_CMD.test(String(row.cmd ?? ''));
+}
+const dbStem = (s) => String(s ?? '').replace(/\.(exe|com|bat|cmd)$/i, '');
+
 const isClaude = (r) => /^claude/i.test(String(r.name ?? '')) || /^claude/i.test(baseOf(r.exe))
   || /@anthropic-ai[\\/]+claude-code/i.test(String(r.cmd ?? ''));
 const isStreamDeck = (r) => /^streamdeck/i.test(String(r.name ?? '')) || /^streamdeck/i.test(baseOf(r.exe))
