@@ -798,6 +798,7 @@ function buildLatest(res, reportPath) {
     regressions: res.regressions,
     surfaceKey: regressionSetKey(ids),
     report: String(reportPath).replace(/\\/g, '/'),
+    ...(incompleteOf(res) ? { incomplete: { files: incompleteOf(res).files, fields: incompleteOf(res).fields } } : {}),
   };
 }
 
@@ -1063,7 +1064,8 @@ export function writeStatus(root, { out, run, nowT, errors = [] }) {
   for (const d of Object.keys(days).sort().slice(0, Math.max(0, Object.keys(days).length - STATUS_DAYS_KEPT))) delete days[d];
   for (const d of [...(out.computed || []), ...(out.skipped || [])]) {
     const r = readResult(root, d);
-    if (r) days[d] = { state: 'computed', revision: r.revision, inputsDigest: r.inputsDigest };
+    const inc = r && incompleteOf(r);
+    if (r) days[d] = { state: 'computed', revision: r.revision, inputsDigest: r.inputsDigest, ...(inc ? { incompleteFiles: inc.files } : {}) };
   }
   const status = {
     schema: STATUS_SCHEMA,
@@ -1083,6 +1085,7 @@ export function writeStatus(root, { out, run, nowT, errors = [] }) {
       budgetHit: !!out.budgetHit,
       configProblems: out.configProblems || 0,
       errors,
+      ...(out.retried > 0 ? { retried: out.retried } : {}),
       llm: { enabled: false, units: 0 },
     },
     deferred: (out.deferred || []).map((x) => ({ day: x.day, kind: x.kind, reason: x.reason })),
