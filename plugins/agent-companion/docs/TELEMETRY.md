@@ -1194,6 +1194,20 @@ Written by `hooks/session-delta.mjs` on UserPromptSubmit. `session_signals` has 
 - `resource-gate.jsonl` is unchanged. The gate's benefit is not read from it: the ledger reads the resource queue's `grants.jsonl` and counts only grants that were actually blocked (`limiting` non-empty and the total of `waitedBy` at least 1000 ms). `grants.jsonl` keeps 20 rotated generations of 512 KB each (about 40 days; it kept one before), so a 28-day window is covered; rotation is in `scripts/lib/resource-rules.mjs` (`appendRotatingJsonl`, `keep`). See docs/resource-queue.md.
 - `denials.jsonl`: a new `guard` value, `routine-pin` (written by `hooks/cloud-routine-pin.mjs`): a routine create or update with no model pin was denied.
 
+## Held notices (`telemetry/notice-hold.jsonl`)
+
+Written by the dispatcher when `notice_hold` is on. Every row has `v`, `at`, `session_id` and a `kind`:
+
+| `kind` | meaning | extra fields |
+|---|---|---|
+| `hold` | a paused-worker notice was held (no model turn) | `why`, `agent_id` (`agent_ids` when several), `contextTokens` (the lead's context), `chars` |
+| `let-through` | a prompt that was not held went on as usual | `why` (the reason), as above |
+| `handover` | held texts were handed over with a prompt | `batch`, `count` (texts), `repeated`, `spilled`, `chars` |
+| `confirmed` | handed-over texts were seen in the transcript | `count` |
+| `dropped` | a text was given up after repeated tries without confirmation | `why`, `batch`, `count`, `attempts` |
+
+The feature ledger reads this file (`scripts/feature-ledger.mjs`, row `notice_hold`): the saving per held notice is `contextTokens` at the cache-read price. The handed-over text is charged once, as a cost, through its text marker, so it is not subtracted again.
+
 ## Spawn nesting depth: NOT logged, and why
 
 `spawns.jsonl` does not carry a `depth` field (how many spawn-levels deep this

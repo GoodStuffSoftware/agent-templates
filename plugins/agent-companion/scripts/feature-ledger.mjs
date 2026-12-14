@@ -49,6 +49,11 @@ export function renderTable(ledger) {
     const pc = (x) => (x == null ? '-' : `${(x * 100).toFixed(0)}%`);
     out.push('', `code_index use: ${ci.searches.searched ?? ci.searches.n} searches, ${pc(ci.searches.share_answered)} answered, ${pc(ci.repeat.rate)} followed by a repeat search (${ci.repeat.events} of ${ci.repeat.opportunities}), ${ci.searches.chars_returned} characters returned; ${ci.rewrites.rewritten} grep rewrites (${ci.rewrites.answered} answered, ${ci.rewrites.fell_back} fell back${ci.rewrites.unjoined ? `, ${ci.rewrites.unjoined} could not be joined` : ''}); saving: ${ci.saving}`);
   }
+  const nh = ledger.features.find((f) => f.id === 'notice_hold');
+  if (nh?.notice_hold) {
+    const h = nh.notice_hold; const why = Object.entries(h.let_through).map(([k, v]) => `${k} ${v}`).join(', ');
+    out.push('', `notice_hold: ${h.held} notices held; let through ${Object.values(h.let_through).reduce((a, b) => a + b, 0)}${why ? ` (${why})` : ''}; ${h.handed_over} texts handed over (${h.confirmed} confirmed); ${h.dropped} dropped or never confirmed; saving ${f2(nh.saving?.share_pct).trim()}% of usage (estimate: context not re-read at the cache-read price; the handed-over text is charged as a cost through its marker; counts measured)`);
+  }
   const hs = ledger.features.filter((f) => f.holdout);
   if (hs.length) {
     out.push('', 'Holdout (treated = held out; net = what the feature saves per session, from usage with it off minus on)');

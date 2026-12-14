@@ -12,7 +12,7 @@ import { REGISTRY, BENEFIT_SOURCE_KEYS, featureOfHook, featureOfGuard, retiredFe
 import { readGrants } from './resource-rules.mjs';
 import { CPT, W_RATE, R_RATE, RESIDENCY, MULT, family, median, keptOutUnits, tokenUnits } from './feature-ledger-units.mjs';
 import { newExtraState, scanExtra, extraWantsLine, mergeExtra, savingEventsExtra as savingEventsExtraA } from './feature-ledger-estimators.mjs';
-import { savingEventsExtra as savingEventsExtraB, BENEFIT_FILTERS, apiBudgetDollars, projectTierGuardrail } from './feature-ledger-estimators-telemetry.mjs';
+import { savingEventsExtra as savingEventsExtraB, BENEFIT_FILTERS, apiBudgetDollars, projectTierGuardrail, noticeHoldStats } from './feature-ledger-estimators-telemetry.mjs';
 import { hashId } from './code-index/repos.mjs';
 import { codeIndexUse } from './feature-ledger-ci-use.mjs';
 import { outcomeCounters, finalizeOutcomes, OUTCOME_COUNTERS } from './feature-ledger-outcomes.mjs';
@@ -148,10 +148,11 @@ export const TEXT_FEATURE = [
   [/agent-companion \(writer split\)|\[code-index\] Read these line ranges/, 'writer_split'],
   [/\[code-index\] /, 'code_index'],
   [/\[oss-watch\]/, 'oss_watch'],
+  [/Notices held earlier, no action was needed at the time/, 'notice_hold'],
   [/^\s*Keep-warm/m, 'keep_warm'], [/\[agent-companion\] outline of /, 'read_budget'], [/Artifact watches may have dropped/, 'artifact_watch'],
   [/^\s*Shared resources:|Heavy command \(|machine-wide resource queue/, 'resource_gate'],
 ];
-export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'namegate', 'redo_alert', 'knowledge_check', 'worker_wait', 'code_graph', 'code_index', 'oss_watch', 'resource_gate', 'keep_warm', 'writer_split']);
+export const TEXT_FIRST = new Set(['subagent_handoff_limits', 'step_budget', 'namegate', 'redo_alert', 'knowledge_check', 'worker_wait', 'code_graph', 'code_index', 'oss_watch', 'notice_hold', 'resource_gate', 'keep_warm', 'writer_split']);
 // Spawn-prompt clauses the spawn guard appends, each costed to the feature that owns it (writer: the handoff and staging
 // sentences; worktree: the main-checkout guard's marker; commands: the queue-wrapped project commands).
 export const SUFFIX_MARKS = [
@@ -1133,6 +1134,7 @@ export function buildLedger({ scan, telemetry, since, until, registry = REGISTRY
     // a trial that cannot tell but sees a difference clearly outside chance (trialPower): shown in the status line and on the page; marks nothing
     const look = (ho?.status === CANT_TELL && ho.power?.note) || (rd?.status === CANT_TELL && rd.power?.note) || null;
     if (look) entry.needs_look = look;
+    if (e.id === 'notice_hold') entry.notice_hold = noticeHoldStats(telemetry);
     if (e.id === 'plan_allowance') entry.allowance = allowanceOverrun(telemetry.allowance);
     if (ho) {
       entry.holdout = ho;
@@ -1170,7 +1172,7 @@ export const TELEMETRY_FILES = [
   ['coordinatorMessages', 'coordinator-messages.jsonl'], ['prWait', 'pr-wait.jsonl'], ['spawns', 'spawns.jsonl'], ['apiReviews', 'api-reviews.jsonl'],
   ['readCap', 'read-cap.jsonl'], ['reviewVerdicts', 'review-verdicts.jsonl'], ['allowance', 'allowance.jsonl'], ['ladderCheck', 'ladder-check.jsonl'],
   ['selfUpdate', 'self-update.jsonl'], ['artifactWatch', 'artifact-watch.jsonl'], ['checkpoint', 'checkpoint.jsonl'], ['statusChecks', 'status-checks.jsonl'],
-  ['sessionSignals', 'session-signals.jsonl'], ['codeIndex', 'code-index.jsonl'], ['bashExit', 'bash-exit.jsonl'], ['ossWatch', 'oss-watch.jsonl'],
+  ['sessionSignals', 'session-signals.jsonl'], ['codeIndex', 'code-index.jsonl'], ['bashExit', 'bash-exit.jsonl'], ['ossWatch', 'oss-watch.jsonl'], ['noticeHold', 'notice-hold.jsonl'],
 ];
 
 // The resource queue's grants.jsonl (epoch-ms `ts`, `waitedMs`) read as telemetry rows: `at` ISO, `_t` ms, plus `event: 'queued'` and `wait_ms`
