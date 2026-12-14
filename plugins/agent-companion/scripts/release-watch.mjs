@@ -16,6 +16,7 @@
 import { readLines } from './lib/read-lines.mjs';
 import { readFileSync, readdirSync, statSync, openSync, readSync, closeSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { readLinesCounted, unreadNote } from './lib/read-lines.mjs';
 import { pathToFileURL } from 'node:url';
 import { claudeDir, stateRootPath, opt, hookTimingFiles, pluginVersion } from '../hooks/lib/context.mjs';
 import * as S from '../hooks/lib/release-watch-state.mjs';
@@ -57,26 +58,28 @@ export function dueIndexes(sch, at) {
 // dir, so a check counted zero spawns and reported zero usage while the transcripts (read from the claude dir) still showed workers.
 export const dataRoot = () => join(claudeDir(), 'agent-companion');
 const per = (a, b) => (b ? +(100 * a / b).toFixed(1) : null);
-const jsonl = (file) => {
-  try { return readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { return []; }
+// A log that cannot be read (not one that does not exist) is added to `unread`, and what was read stands.
+const jsonl = (file, unread = null) => {
+  const out = [];
+  for (const l of readLinesCounted(file, { unread })) { if (!l) continue; try { out.push(JSON.parse(l)); } catch { /* corrupt row */ } }
+  return out;
 };
 // Logs that show a lead working on its own thread (0.36.20): [file, text a row of the wanted kind contains]. Both reach back months; read by line so the large one is not parsed whole.
 const ACTIVITY_LOGS = [['git-brief', '"event":"inject-session"'], ['bash-exit', '"caller_is_subagent":false']];
 // leadReads.n counts the file reads, so a test can see that one analysis reads each log once. `cache` (a Map, one per analyze() call) shares the parsed rows of a log
 // between the chain and each release of the same analysis; the rows are only read, never changed.
 export const leadReads = { n: 0 };
-const leadRows = (file, needle, cache) => {
+const leadRows = (file, needle, cache, unread = null) => {
   const key = file + '\0' + needle;
   if (cache && cache.has(key)) return cache.get(key);
-  const out = leadRowsRead(file, needle);
+  const out = leadRowsRead(file, needle, unread);
   if (cache) cache.set(key, out);
   return out;
 };
-const leadRowsRead = (file, needle) => {
+const leadRowsRead = (file, needle, unread = null) => {
   leadReads.n++;
-  let lines; try { lines = readFileSync(file, 'utf8').split('\n'); } catch { return { first: 0, rows: [] }; }
   let first = 0; const rows = [];
-  for (const l of lines) {
+  for (const l of readLinesCounted(file, { unread })) {
     if (!l) continue;
     const take = l.includes(needle); if (!take && first) continue;
     let r; try { r = JSON.parse(l); } catch { continue; }
@@ -268,11 +271,10 @@ export function handlerFailureKind(r) {
 }
 const HANDLER_FAIL_RE = /"outcome"\s*:\s*"(?:timeout|crash|exit:\d+)"/;
 // The failing handler rows of hook-timing.jsonl (rotated files first, oldest first) as [{ r, kind }]; the files are scanned by line, only a matching line is parsed.
-export function handlerFailureRows(telDir) {
+export function handlerFailureRows(telDir, unread = null) {
   const out = [];
   for (const f of hookTimingFiles(telDir)) {
-    let text = ''; try { text = readFileSync(f, 'utf8'); } catch { continue; }
-    for (const l of text.split('\n')) {
+    for (const l of readLinesCounted(f, { unread })) {
       if (!l || !HANDLER_FAIL_RE.test(l)) continue;
       let r; try { r = JSON.parse(l); } catch { continue; }
       const kind = handlerFailureKind(r);
@@ -373,7 +375,8 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   // Rows the install's live check writes (session_id "live-check") are synthetic: they never count in any telemetry metric.
   const rows = {};
   const leadCache = new Map();
-  const rd = (f) => (rows[f] ??= jsonl(join(telDir, f + '.jsonl')).filter((r) => !SYNTHETIC_SESSIONS.has(r && r.session_id)));
+  const unreadLogs = []; // logs that could not be read, each named once at the end (a log read again by another release is the same file)
+  const rd = (f) => (rows[f] ??= jsonl(join(telDir, f + '.jsonl'), unreadLogs).filter((r) => !SYNTHETIC_SESSIONS.has(r && r.session_id)));
   const ts = (r) => (typeof r.at === 'number' ? r.at : Date.parse(r.at || r.ts || 0));
   // The release a since-side row belongs to: a spawn row says so itself (guard_version) when that is a chain version, else the newest release installed by then.
   const rel = Array.isArray(releases) && releases.length >= 2 ? releases.map((r) => ({ v: r.version || iso(r.T), T: r.T })).sort((a, b) => a.T - b.T) : null;
@@ -418,7 +421,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   const gapMin = gapOpt ?? outageGapMinutes(); const calls = []; const startFails = [];
   // 0.36.4: failing handler rows of the dispatcher (handlerFailureRows, above), indexed once by tool call id, else by agent id, for the rows in the analysed span.
   const hdByCall = new Map(); const hdByAgent = new Map(); const hdRows = { since: { timeout: 0, error: 0 }, base: { timeout: 0, error: 0 } };
-  for (const { r, kind } of handlerFailureRows(telDir)) {
+  for (const { r, kind } of handlerFailureRows(telDir, unreadLogs)) {
     const t = ts(r); if (!(t >= B0 && t <= nowMs) || inHold(t)) continue;
     const w = win(r, null); if (w) hdRows[w][kind]++;
     const idx = r.call ? hdByCall : r.agent_id ? hdByAgent : null; if (!idx) continue;
@@ -680,7 +683,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
       }
       const spawnDenialHours = { since: act.since.size, base: act.base.size };
       for (const [name, needle] of ACTIVITY_LOGS) {
-        const lr = leadRows(join(telDir, name + '.jsonl'), needle, leadCache);
+        const lr = leadRows(join(telDir, name + '.jsonl'), needle, leadCache, unreadLogs);
         if (!(lr.first > 0 && lr.first <= B0 + HOUR)) { dl.skipped.push(name); continue; }
         dl.sources.push(name);
         for (const r of lr.rows) { const w = win(r, vf); if (w) act[w].add(cellOf(r)); }
@@ -692,7 +695,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
     }
     {
       const c = { since: 0, base: 0 };
-      for (const f of clearsFiles) for (const r of jsonl(f)) { if (!isFailureClear(r)) continue; const w = win(r, vf); if (w) c[w]++; }
+      for (const f of clearsFiles) for (const r of jsonl(f, unreadLogs)) { if (!isFailureClear(r)) continue; const w = win(r, vf); if (w) c[w]++; }
       out.queueClears = { since: c.since, base: c.base, perHour: { since: +(c.since / span.since).toFixed(2), base: +(c.base / span.base).toFixed(2) } };
     }
     const W = { since: [], base: [] }; const sig = { since: {}, base: {} }; const sigEv = { since: {}, base: {} };
@@ -757,6 +760,7 @@ export function analyze({ T, nowMs = S.now(), winFrom, baseFrom, baseTo, release
   };
   const out = build(null);
   if (outages) out.outages = outages;
+  { const seenLog = new Set(); const logs = unreadLogs.filter((u) => !seenLog.has(u.file) && seenLog.add(u.file)); if (logs.length) out.unreadLogs = { n: logs.length, note: unreadNote(logs), files: logs.slice(0, UNREADABLE_NAMED).map((u) => u.file.replace(/^.*[\\/]/, '')) }; }
   if (unreadableWorkers.length) out.unreadableWorkers = { n: unreadableWorkers.length, files: unreadableWorkers.slice(0, UNREADABLE_NAMED) };
   // 0.36.4: every failing handler row of the dispatcher in the two windows, whether or not a worker could be told for it (leads' own calls are rows too); info only.
   if (hdRows.since.timeout + hdRows.since.error + hdRows.base.timeout + hdRows.base.error) out.dispatchHookRows = hdRows;

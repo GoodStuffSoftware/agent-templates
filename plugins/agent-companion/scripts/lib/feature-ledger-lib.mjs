@@ -4,10 +4,10 @@
 // compaction segment; a block costs the turns spent re-sending after it. All figures are Sonnet-priced units and are
 // reported as shares of total usage in the window (never bare units). Operator rule 2026-12-07 / ADR 0010.
 
-import { createReadStream, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, sep, basename } from 'node:path';
 import { createHash } from 'node:crypto';
-import { createInterface } from 'node:readline';
+import { readLines, unreadNote } from './read-lines.mjs';
 import { REGISTRY, BENEFIT_SOURCE_KEYS, featureOfHook, featureOfGuard, retiredFeatureOfHook } from './feature-registry.mjs';
 import { readGrants } from './resource-rules.mjs';
 import { CPT, W_RATE, R_RATE, RESIDENCY, MULT, family, median, keptOutUnits, tokenUnits } from './feature-ledger-units.mjs';
@@ -235,6 +235,11 @@ function closeOutcomeEvents(ost, prev, ev, ts) {
   return ev;
 }
 
+// The lines of one file; an error while opening or reading is put in box.failed and the lines read so far stand.
+function* linesOrFail(f, box) {
+  try { yield* readLines(f); } catch (e) { box.failed = (e && (e.code || e.message)) || 'read error'; }
+}
+
 // One transcript -> a window-independent, JSON-safe record (cacheable). Window filters and cross-file uuid dedupe happen in mergeFile.
 async function scanOne(f, root) {
   const nf = f.split(sep).join('/');
@@ -248,8 +253,8 @@ async function scanOne(f, root) {
   const corr = []; const partial = []; const partialSeen = new Set(); const denyRaw = []; const compacts = [];
   let seq = 0; let seg = 0;
   const xst = newExtraState({ sid, proj, sub }); const ost = {}; const oEv = []; const oPrev = {}; let oLast = 0;
-  const rl = createInterface({ input: createReadStream(f), crlfDelay: Infinity });
-  for await (const line of rl) {
+  const rd = {}; // rd.failed: the file could not be read to its end; the scan then says so instead of keeping a half record
+  for (const line of linesOrFail(f, rd)) {
     seq++;
     if (!line.startsWith('{"')) continue;
     outcomeCounters(line, ost); // never throws; prefilters on its own
@@ -309,6 +314,7 @@ async function scanOne(f, root) {
       if (j.type === 'user' && CORRECTION_RE.test(userTextOf(j).slice(0, 200))) corr.push(Date.parse(j.timestamp));
     }
   }
+  if (rd.failed) return { failed: rd.failed };
   // attribute and cost this file's injections
   const atts = rawAtts.map((att) => ({
     uuid: att.uuid, ts: att.ts, suffixes: att.suffixes,
@@ -351,6 +357,7 @@ async function scanOneCachedRaw(f, root, st, { cacheDir, scanVersion = SCAN_VERS
   } catch { /* miss */ }
   if (stats) stats.misses++;
   const rec = await scanOne(f, root);
+  if (rec.failed) return rec; // never cached: the next run reads the file again
   try { mkdirSync(cacheDir, { recursive: true }); writeFileSync(cf, JSON.stringify({ scanVersion, path: f, size: st.size, mtimeMs: st.mtimeMs, rec })); } catch { /* cache is best effort */ }
   return rec;
 }
@@ -393,6 +400,7 @@ function mergeFile(rec, since, until, ctx) {
 export async function scanTranscripts({ root, since, until, projectPrefix = '', cacheDir = null, scanVersion = SCAN_VERSION }) {
   const ctx = { seenUuid: new Set(), sessions: new Map(), injections: [], denyRows: [], byTu: new Map(), pendingSuffixes: [], subFileUnits: [], extraStates: [] };
   const stats = { hits: 0, misses: 0 };
+  const unread = [];
   const files = [];
   for (const f of walk(root)) {
     const proj = projectOfDir(f.split(sep).join('/').slice(root.split(sep).join('/').length + 1).split('/')[0]);
@@ -400,7 +408,11 @@ export async function scanTranscripts({ root, since, until, projectPrefix = '', 
     let st; try { st = statSync(f); } catch { continue; }
     if (st.mtimeMs >= since) files.push([f, st]);
   }
-  for (const [f, st] of files) mergeFile(await scanOneCached(f, root, st, { cacheDir, scanVersion, stats }), since, until, ctx);
+  for (const [f, st] of files) {
+    const rec = await scanOneCached(f, root, st, { cacheDir, scanVersion, stats });
+    if (rec.failed) { unread.push({ file: f, why: rec.failed }); continue; } // one unread file, never a read one
+    mergeFile(rec, since, until, ctx);
+  }
   // PreToolUse:Agent prompt suffixes land in the spawned worker's first context
   for (const s of ctx.pendingSuffixes) {
     const w = ctx.byTu.get(s.tu); if (!w) continue;
@@ -409,7 +421,7 @@ export async function scanTranscripts({ root, since, until, projectPrefix = '', 
   let mainU = 0; let mainN = 0; let subU = 0; let subN = 0; let total = 0;
   for (const s of ctx.sessions.values()) { mainU += s.mainUnits; mainN += s.mainCalls; subU += s.subUnits; subN += s.subCalls; total += s.mainUnits + s.subUnits; }
   return {
-    sessions: ctx.sessions, injections: ctx.injections, totalUnits: total, files: files.length, cache: stats,
+    sessions: ctx.sessions, injections: ctx.injections, totalUnits: total, files: files.length - unread.length, unread, unreadNote: unreadNote(unread), cache: stats,
     meanMainCall: mainN ? mainU / mainN : 0, meanSubCall: subN ? subU / subN : 0, meanSubFile: ctx.subFileUnits.length ? ctx.subFileUnits.reduce((a, b) => a + b, 0) / ctx.subFileUnits.length : 0,
     denyRows: ctx.denyRows, extra: mergeExtra(ctx.extraStates, { since, until }), calls: mergeCalls(ctx.extraStates, { since, until }),
   };

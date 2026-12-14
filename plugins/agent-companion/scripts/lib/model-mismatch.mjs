@@ -22,9 +22,10 @@
 // byte limit is needed.
 
 import {
-  existsSync, openSync, fstatSync, readSync, closeSync, readFileSync,
+  existsSync, openSync, fstatSync, readSync, closeSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { readLinesCounted, unreadNote } from './read-lines.mjs';
 import {
   telemetryDir, classifyModel, classifyReferenceModel, modelTiers,
   parseSemver, semverBelow, tailRecords,
@@ -108,11 +109,11 @@ function collectSubagentFiles(root, sinceMs, maxFiles, maxBytes) {
   return { bySession, truncated, disc };
 }
 
-function readSpawnRows(sinceMs, nowMs) {
+function readSpawnRows(sinceMs, nowMs, unread = []) {
   const f = join(telemetryDir(), 'spawns.jsonl');
   if (!existsSync(f)) return [];
   const out = [];
-  for (const line of readFileSync(f, 'utf8').split('\n')) {
+  for (const line of readLinesCounted(f, { unread })) {
     const t = line.trim();
     if (!t) continue;
     let row;
@@ -160,9 +161,10 @@ export async function scanModelMismatches({
   const sinceMs = nowMs - hours * 3600000;
   const root = sharedTranscriptsRoot(transcriptsRoot);
 
-  const spawnRows = readSpawnRows(sinceMs, nowMs);
+  const unreadLogs = [];
+  const spawnRows = readSpawnRows(sinceMs, nowMs, unreadLogs);
   if (!existsSync(root) || !spawnRows.length) {
-    return { checked: 0, matched: 0, unmatched: spawnRows.length, mismatches: [], truncated: false, timeCut: false, scope: readScope(null) };
+    return { checked: 0, matched: 0, unmatched: spawnRows.length, mismatches: [], truncated: false, timeCut: false, scope: readScope(null), notRead: unreadNote(unreadLogs) };
   }
 
   const { bySession, truncated: collectTruncated, disc } = collectSubagentFiles(root, sinceMs - MATCH_TOLERANCE_MS, maxFiles, maxBytes);
@@ -296,5 +298,6 @@ export async function scanModelMismatches({
     truncated,
     timeCut,
     scope: readScope(disc),
+    notRead: unreadNote(unreadLogs),
   };
 }

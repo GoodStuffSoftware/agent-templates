@@ -54,6 +54,7 @@ const FOLLOW_UP_WINDOW_MS = 10 * 60 * 1000;
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { parseSince, pct, nearestRank, normPath, readLogRows, sessionTranscripts, toolUses } from './lib/stats-helpers.mjs';
+import { unreadNote } from './lib/read-lines.mjs';
 import { dataDir, opt, appendLog, telemetryDir } from '../hooks/lib/context.mjs';
 import {
   memoryRoot, loadOrBuildIndex, search, corpusStats, indexCachePath,
@@ -87,12 +88,12 @@ const args = parseArgs(process.argv.slice(2));
 
 // --- stats: read the query log back -------------------------------------
 // Files the session's transcripts Read, with the time of each Read (main transcript plus the subagent ones).
-function readsInSession(sid) {
+function readsInSession(sid, unread = []) {
   const files = sessionTranscripts(sid);
   if (!files) return null;
   const out = [];
   for (const f of files) {
-    for (const u of toolUses(f.file)) if (u.name === 'Read' && u.input.file_path) out.push({ t: u.t, file: normPath(u.input.file_path) });
+    for (const u of toolUses(f.file, unread)) if (u.name === 'Read' && u.input.file_path) out.push({ t: u.t, file: normPath(u.input.file_path) });
   }
   return out;
 }
@@ -108,9 +109,11 @@ function runStats() {
     sinceMs = Date.now() - d;
   }
   const file = join(telemetryDir(), LOG_NAME);
-  const rows = readLogRows(LOG_NAME, sinceMs);
+  const unread = [];
+  const rows = readLogRows(LOG_NAME, sinceMs, unread);
   console.log(`memory-search query log: ${file}${args.values['--since'] ? ` (last ${args.values['--since']})` : ''}`);
-  if (!rows.length) { console.log('  no logged searches in this window'); return; }
+  const sayUnread = () => { if (unreadNote(unread)) console.log(`  ${unreadNote(unread)}`); };
+  if (!rows.length) { console.log('  no logged searches in this window'); sayUnread(); return; }
   const bySource = {};
   for (const r of rows) bySource[r.source || 'unknown'] = (bySource[r.source || 'unknown'] || 0) + 1;
   console.log(`  queries          : ${rows.length} (${Object.entries(bySource).map(([k, v]) => `${k} ${v}`).join(', ')})`);
@@ -126,6 +129,7 @@ function runStats() {
   const withSid = rows.filter((r) => r.session_id);
   if (!withSid.length) {
     console.log('  follow-up read rate: unavailable: no logged row carries a session id (the Bash environment passed none)');
+    sayUnread();
     return;
   }
   let eligible = 0;
@@ -134,7 +138,7 @@ function runStats() {
   const cache = new Map();
   for (const r of withSid) {
     if (!r.hits || !Array.isArray(r.files) || !r.files.length) continue;
-    if (!cache.has(r.session_id)) cache.set(r.session_id, readsInSession(r.session_id));
+    if (!cache.has(r.session_id)) cache.set(r.session_id, readsInSession(r.session_id, unread));
     const reads = cache.get(r.session_id);
     if (!reads) { noTranscript++; continue; }
     eligible++;
@@ -143,6 +147,7 @@ function runStats() {
   }
   const note = noTranscript ? `; ${noTranscript} more had no transcript on this machine` : '';
   console.log(`  follow-up read rate: ${pct(followed, eligible)} (${followed} of ${eligible} searches with hits were followed by a Read of a returned file within 10 minutes${note})`);
+  sayUnread();
 }
 
 if (args.positional.length === 1 && args.positional[0] === 'stats') {

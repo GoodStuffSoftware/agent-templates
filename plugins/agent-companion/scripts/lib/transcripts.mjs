@@ -105,7 +105,7 @@
 import {
   readdirSync, statSync, createReadStream, readFileSync, openSync, readSync, closeSync, fstatSync,
 } from 'node:fs';
-import { createInterface } from 'node:readline';
+import { readLines, unreadNote } from './read-lines.mjs';
 import { join, resolve } from 'node:path';
 import { claudeDir } from '../../hooks/lib/context.mjs';
 
@@ -403,16 +403,10 @@ export async function* readRecords(path, { prefilter = null, stats = null } = {}
   s.lines = s.lines || 0;
   s.bytes = s.bytes || 0;
   s.unparseable = s.unparseable || 0;
-  let rl;
-  try {
-    rl = createInterface({ input: createReadStream(path, { encoding: 'utf8' }), crlfDelay: Infinity });
-  } catch {
-    return;
-  }
   let lastBad = false;
   let first = true;
   try {
-    for await (let line of rl) {
+    for (let line of readLines(path)) {
       // A UTF-8 byte-order mark would make the first record unparseable.
       if (first) { first = false; if (line.charCodeAt(0) === 0xfeff) line = line.slice(1); }
       if (!line) continue;
@@ -424,8 +418,11 @@ export async function* readRecords(path, { prefilter = null, stats = null } = {}
       lastBad = false;
       if (rec && typeof rec === 'object') yield rec;
     }
-  } catch {
-    // unreadable mid-stream (file vanished, permission): what was read stands
+  } catch (e) {
+    // Unreadable (missing, permission, vanished mid-read): what was read stands and `stats.failed` says why, so a caller can
+    // count the file as not read. The reader never skips a file without a word.
+    s.failed = (e && (e.code || e.message)) || 'read error';
+    return;
   }
   if (lastBad) s.truncatedTail = !endsWithNewline(path);
 }
@@ -1026,6 +1023,7 @@ export async function scanCorpus({
   let read = 0;
   let attempted = 0;
   let readBytes = 0;
+  const unread = [];
   const buffered = [];
   for (const f of files) {
     if (maxMs != null && clock() - started > maxMs) { truncated = true; break; }
@@ -1038,7 +1036,9 @@ export async function scanCorpus({
         agentName: f.kind === 'subagent' ? f.agentName : null,
         keepSummaries,
       });
-    } catch { continue; }
+    } catch (e) { unread.push({ file: f.path, why: (e && (e.code || e.message)) || 'read error' }); continue; }
+    // A file that failed (at the start or halfway) is one unread file, never a read one: its partial result is dropped.
+    if (result.stats.failed) { unread.push({ file: f.path, why: result.stats.failed }); continue; }
     read += 1;
     readBytes += f.size || 0;
     if (crossFileDedup) buffered.push({ result, entry: f, mtimeMs: f.mtimeMs });
@@ -1056,7 +1056,7 @@ export async function scanCorpus({
   }
   return {
     root: dir, exists: disc.exists, filesFound: disc.found?.files ?? disc.files.length, filesRead: read,
-    filesSkipped: files.length - attempted, truncated: truncated || readScope(disc, { readFiles: read, readBytes }).leftOut,
+    filesSkipped: files.length - attempted, unread, unreadNote: unreadNote(unread), truncated: truncated || readScope(disc, { readFiles: read, readBytes }).leftOut,
     scope: readScope(disc, { readFiles: read, readBytes }), wallMs: clock() - started, crossFile,
   };
 }

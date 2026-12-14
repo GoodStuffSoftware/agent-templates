@@ -45,8 +45,9 @@ if (asJson) {
 console.log(`poll-guard-report — polling-wake episodes (last ${days}d)`);
 console.log(`root: ${result.root}${result.exists ? '' : ' (does not exist)'}`);
 console.log(`files: ${result.filesRead}/${result.filesFound} read${result.scope.sentence ? ` (${result.scope.sentence})` : ''}`);
+if (result.unreadNote) console.log(result.unreadNote);
 console.log('');
-console.log(`episodes            : ${result.episodeCount}`);
+console.log(`episodes          : ${result.episodeCount}`);
 console.log(`flagged wakes total : ${result.totalWakes}`);
 console.log(`context re-read total: ${result.totalContextTokens.toLocaleString()} tokens`);
 console.log('');

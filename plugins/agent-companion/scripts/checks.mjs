@@ -1500,6 +1500,7 @@ const modelResolutionMismatch = {
     if (result.apiReviewRunner) findings.push(`${result.apiReviewRunner} API review(s) ran through the haiku runner, as intended`);
     if (result.scope?.sentence) findings.push(`scan ${result.scope.sentence}: some recent activity may be uncounted`);
     if (result.timeCut) findings.push('scan stopped at the time limit: some recent activity may be uncounted');
+    if (result.notRead) findings.push(`spawn log: ${result.notRead}`);
     return { status: result.mismatches.length ? 'warn' : 'ok', findings, data: result };
   },
 };

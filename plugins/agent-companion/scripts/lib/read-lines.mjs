@@ -54,3 +54,24 @@ function decode(b) {
   const end = b.length && b[b.length - 1] === 13 ? b.length - 1 : b.length;
   return b.toString('utf8', 0, end);
 }
+
+// A reader for the measuring scripts that must say what they did not read. Same lines as readLines, but a file that cannot be
+// opened or read is NOT thrown: it is added to `unread` ({ file, why }) and the lines read before the error stand. A file that
+// does not exist is no file, not an unread one (a log nothing has written yet). Pass the same `unread` array for every file of a
+// run and print unreadNote(unread) once.
+export function* readLinesCounted(path, { chunkBytes, info, unread } = {}) {
+  try {
+    yield* readLines(path, { chunkBytes, info });
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return;
+    if (Array.isArray(unread)) unread.push({ file: path, why: (e && (e.code || e.message)) || 'read error' });
+  }
+}
+
+// '' when every file was read; otherwise "N files not read" (names after a colon when `names`, at most `max` of them).
+export function unreadNote(unread, { names = true, max = 5 } = {}) {
+  const n = Array.isArray(unread) ? unread.length : 0;
+  if (!n) return '';
+  const list = names ? `: ${unread.slice(0, max).map((u) => String(u.file).split(/[\\/]/).pop()).join(', ')}${n > max ? `, and ${n - max} more` : ''}` : '';
+  return `${n} ${n === 1 ? 'file' : 'files'} not read${list}`;
+}
