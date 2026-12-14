@@ -744,7 +744,7 @@ const r1 = (v) => Math.round(v * 10) / 10;
 // the state folder; `--accept <figure>` puts a stored one in force. Every figure gets a verdict: kept, changed or proposed, and why.
 const lastingWhy = (lc) => `lasting change: ${lc.windows} windows (${lc.from.slice(0, 10)} to ${lc.to.slice(0, 10)}) on one side of the value in force`;
 // The one sentence for a change that is visible but not yet lasting (lastingChange's `seen`): said in the run's output, no limit proposed.
-const changeSeenSentence = (seen, value) => `a change of the limit was seen from ${String(seen.from).slice(0, 10)}, with ${seen.windows} counting window(s) since and ${seen.need} needed: no new limit is proposed and the one in force (${value}) stays`;
+const changeSeenSentence = (seen, value) => `the limit seems to have changed on ${String(seen.from).slice(0, 10)}: ${seen.windows} ${seen.windows === 1 ? "week" : "weeks"} measured since then, ${seen.need} needed. No new limit is proposed, and the one in force (${value}) stays`;
 const excludes = (iv, v) => Array.isArray(iv) && iv.length === 2 && Number.isFinite(v) && (v < iv[0] || v > iv[1]);
 
 export function weightVerdict(m, curWeight, windows) {

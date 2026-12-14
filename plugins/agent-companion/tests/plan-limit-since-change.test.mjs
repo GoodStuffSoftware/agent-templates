@@ -45,20 +45,20 @@ test('a step with too few windows since: nothing is proposed, the limit in force
   assert.deepEqual(p.proposals, [], 'the mean of both sides must not be proposed');
   const d = p.decisions[0];
   assert.equal(d.kind, 'kept');
-  assert.match(d.reason, /^a change of the limit was seen from 2026-1\d-\d\d, with 2 counting window\(s\) since and 3 needed: no new limit is proposed and the one in force \(28\.6\) stays$/);
+  assert.match(d.reason, /^the limit seems to have changed on 2026-1\d-\d\d: 2 weeks measured since then, 3 needed\. No new limit is proposed, and the one in force \(28\.6\) stays$/);
   assert.equal(d.changeSeen.windows, 2);
   const one = plan([...STEADY, 24]);
   assert.deepEqual(one.proposals, []);
-  assert.match(one.decisions[0].reason, /with 1 counting window\(s\) since and 3 needed/);
+  assert.match(one.decisions[0].reason, /1 week measured since then, 3 needed/);
 });
 
 test('no step: the ordinary way is as before (a figure whose range leaves out the one in force is proposed; steady weeks keep it)', () => {
   const steady = plan([28.6, 28.7, 28.5, 28.6, 28.6]);
   assert.deepEqual(steady.proposals, []);
-  assert.doesNotMatch(steady.decisions[0].reason, /change of the limit was seen/);
+  assert.doesNotMatch(steady.decisions[0].reason, /the limit seems to have changed/);
   const scattered = plan([26.5, 30.7, 26.6, 28.6], { value: 27, interval: [26.4, 27.5], windows: 4 }); // no run on one side, newest inside the band
   assert.equal(scattered.proposals.length, 1);
-  assert.doesNotMatch(scattered.proposals[0].why, /change of the limit was seen/);
+  assert.doesNotMatch(scattered.proposals[0].why, /the limit seems to have changed/);
 });
 
 test('the default figure follows the same rule', () => {
@@ -66,7 +66,7 @@ test('the default figure follows the same rule', () => {
   const result = { n: 100, windows: [], models: {}, rangeWindows: 6, upp: { ...a.upp, windows: 6 }, perWindow: a.perWindow };
   const p = applyPlan(result, current, '2026-12-14');
   assert.deepEqual(p.proposals, []);
-  assert.match(p.decisions.find((d) => d.what === 'unitsPerPercent').reason, /a change of the limit was seen from/);
+  assert.match(p.decisions.find((d) => d.what === 'unitsPerPercent').reason, /the limit seems to have changed on/);
 });
 
 const entry = { value: 26.8, interval: [25.7, 27.9], status: 'measured', date: '2026-12-01', n: 30 };
@@ -91,7 +91,7 @@ test('an earlier stored proposal is refused, with the reason, once a later run p
     assert.ok(existsSync(file), 'the record of what was withdrawn stays');
     const r = acceptProposal([`account:${ACCT.slice(0, 8)}`], { current: cur(), now, file, target });
     assert.equal(r.ok, false);
-    assert.match(r.reason, /no longer|supersedes this proposal: it proposes no limit for it: a change of the limit was seen/);
+    assert.match(r.reason, /no longer|supersedes this proposal: it proposes no limit for it: the limit seems to have changed/);
     assert.equal(existsSync(target), false, 'nothing written');
     // a later run proposes another value for it: the old value is refused, the new one accepted
     storeProposal([item(fig, 28.6)], { file, weights: {}, now: new Date(now) });
