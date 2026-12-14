@@ -240,10 +240,12 @@ export function buildVersionOfTail(path) {
 
 /**
  * A finder for a transcript whose stored project folder no longer holds it: `locate(sid)` returns the path of `<sid>.jsonl` below
- * another project folder of the root, or null. The folders are listed once, at the first question (not per file).
+ * another project folder of the root, or null. The folders are listed once, at the first question (not per file). A session id found in two
+ * folders gives the larger file.
  */
 export function transcriptLocator(transcriptsRoot) {
   let index = null;
+  const sizeOf = (p) => { try { return statSync(p).size; } catch { return -1; } };
   return (sid) => {
     if (!transcriptsRoot || !sid) return null;
     if (!index) {
@@ -253,7 +255,14 @@ export function transcriptLocator(transcriptsRoot) {
       for (const d of dirs) {
         let names = [];
         try { names = readdirSync(join(transcriptsRoot, d)); } catch { continue; }
-        for (const n of names) if (n.endsWith('.jsonl') && !index.has(n.slice(0, -6))) index.set(n.slice(0, -6), join(transcriptsRoot, d, n));
+        for (const n of names) {
+          if (!n.endsWith('.jsonl')) continue;
+          const sid = n.slice(0, -6); const p = join(transcriptsRoot, d, n);
+          const have = index.get(sid);
+          // the same session id in two folders (a session continued from another working folder): the LARGER file wins (it holds the longer history); a tie keeps the first folder by name
+          if (!have) index.set(sid, p);
+          else if (sizeOf(p) > sizeOf(have)) index.set(sid, p);
+        }
       }
     }
     return index.get(sid) || null;

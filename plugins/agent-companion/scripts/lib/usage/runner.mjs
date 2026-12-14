@@ -54,7 +54,7 @@ import { accountHistory } from '../../../hooks/lib/account.mjs';
 import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
 import { transcriptsRoot as defaultTranscriptsRoot } from '../transcripts.mjs';
-import { computeEfficiency, transcriptLocator } from './efficiency.mjs';
+import { computeEfficiency, transcriptLocator, leadCompactionsOf } from './efficiency.mjs';
 import { markOf, incompleteOf, retryReason, nextHistory } from './incomplete.mjs';
 import {
   renderReport, summaryLines, regressionsOf, regressionIdsOf, infoRegressionsOf, r4,
@@ -701,6 +701,34 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
   return res;
 }
 
+/**
+ * The retry of an incomplete day (a transcript that was unread may be readable now): the stored result with ONLY efficiency.compactions, the
+ * incomplete mark and valueHistory replaced; every other stored value (totals, scenarios, inputs, digest, revision, opus, landings, ...) stays
+ * byte for byte, whatever has happened to the day's other inputs since. Returns null when nothing can be retried (the day's facts are gone, or
+ * the time budget is used up) and the stored day then stays as it is.
+ */
+function retryDay(ctx, day, prior, retryWhy) {
+  const { store, boundary } = ctx;
+  const f = store.read(day).facts;
+  if (!f || !Array.isArray(f.rows)) return null;
+  const seams = ctx.effSeams(day, prior, null, true);
+  if (!seams.transcriptsRoot) return null;
+  let comp = leadCompactionsOf({ rows: f.rows, fromMs: dayStartMs(day, boundary), toMs: dayEndMs(day, boundary), transcriptsRoot: seams.transcriptsRoot, stop: seams.stop, locate: seams.locate || null });
+  if (comp.deferred === true) return null;
+  const pc = prior.efficiency && prior.efficiency.compactions;
+  let kept = false;
+  // fewer transcripts readable than when the day was computed (they are gone now): the earlier figures stay, with their mark
+  if (isObj(pc) && !pc.gap && !pc.deferred && comp.unreadable > (pc.unreadable || 0)) { comp = pc; kept = true; }
+  const res = { ...prior, efficiency: { ...(prior.efficiency || {}), compactions: comp } };
+  delete res.incomplete;
+  const mark = markOf(comp, { nowT: ctx.nowT, kept });
+  if (mark) res.incomplete = mark;
+  delete res.valueHistory;
+  const history = nextHistory(prior, res, { nowT: ctx.nowT, version: RUNNER_VERSION, reason: `recomputed: ${retryWhy}` });
+  if (history.length) res.valueHistory = history;
+  return res;
+}
+
 // ------------------------------------------------------------- efficiency --
 
 /** Does the day's stored result hold an efficiency part the run's time budget did not reach (to be completed by a later run)? */
@@ -955,7 +983,11 @@ function runAnalysisUnsafe(opts, t0, clock) {
       continue;
     }
     // a retried day older than the window whose inputs also changed (digest) is an ordinary revision with that reason; the retry reason shows when only the files changed
-    const res = computeDay(ctx, day, parts, prior, { force: !!opts.force, retryWhy });
+    // A retry for unread files replaces only the compactions, the mark and the value history of the stored day; a day that is also due an ordinary recompute
+    // (its inputs or the version changed inside the window, or --force) is recomputed whole, as before.
+    const graft = !!retryWhy && !!prior && !opts.force && (retryOnly || (prior.inputsDigest === digest && prior.runnerVersion === RUNNER_VERSION));
+    let res = graft ? retryDay(ctx, day, prior, retryWhy) : computeDay(ctx, day, parts, prior, { force: !!opts.force, retryWhy });
+    if (!res) { skipped.push(day); continue; }
     computed.push(day);
     if (retryWhy) retried += 1;
     results[day] = res;
