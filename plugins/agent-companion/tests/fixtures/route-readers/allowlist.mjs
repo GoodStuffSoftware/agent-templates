@@ -95,8 +95,12 @@ export const ALLOWED = {
     "// integration's trial override carries this waiver (opus/medium,",
   ],
   // 0.36.4: the in-flight marker directory. It must not import lib/context.mjs (dispatch-run.mjs loads before the reply is printed; a test pins that), so it repeats stateRootPath()'s lookup, as the release-hold line above does. It relocates state, no task type's trial.
-  "hooks/lib/dispatch-run.mjs": [
+  // The state root now lives in dispatch-state.mjs (dispatch-run.mjs and notice-gate.mjs import it); notice-gate.mjs also finds the settings folder for the notice_hold option without context.mjs. Both only locate files, no task type's trial.
+  "hooks/lib/dispatch-state.mjs": [
     "return env.AGENT_COMPANION_STATE_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion');",
+  ],
+  "hooks/lib/notice-gate.mjs": [
+    "const dir = env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude');",
   ],
   "hooks/lib/memory-index.mjs": [
     "// itself honours AGENT_COMPANION_HOME_OVERRIDE/CLAUDE_CONFIG_DIR — this used",
