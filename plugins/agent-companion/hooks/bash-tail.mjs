@@ -61,6 +61,7 @@ import { diffCapTarget, diffCapWrap } from './lib/diff-cap.mjs';
 import { worktreeRemoveDecision } from './lib/worktree-remove.mjs';
 import { nodeSwitchRewrite } from './lib/node-switch.mjs';
 import { pythonStdinRewriteFor } from './lib/python-stdin.mjs';
+import { pythonFallbackWork, PY_FALLBACK_NOTE } from './lib/python-fallback.mjs';
 import { busyLoopMode, waitLoopDeny, timerWaitDeny } from './lib/busy-loop.mjs';
 import { loopDenyReason, followDenyReason, timerDenyReason } from './lib/loop-alternatives.mjs';
 import { followWaitDeny } from './lib/follow-wait.mjs';
@@ -194,6 +195,7 @@ let hookPayload = {};
 let finalCap = 0; // option max_wrapped_command_chars, applied to the final command in finish()
 let gateText = null; // additionalContext from step 1 (hint mode, rewrite note)
 let ghCtx = null; // { p, isPs } of this call, for the gh watch interval floor in finish()
+let pyNote = null; // the empty-python note (step 0-py): a `||` part after the rewritten call did real work and will not run
 let busyNote = null; // the busy-loop note (step 0a-busy): step 1 sets gateText afresh, and this note must survive it
 
 // 0.36.16 interval floor: a gh watch (`gh run watch`, `gh pr checks --watch`) with no --interval, or one under 30, gets `--interval 30`,
@@ -245,7 +247,8 @@ function finish(command, extra = {}) {
   if (cmd && input && cmd !== (origCommand ?? input.command)) out.updatedInput = { ...input, command: cmd };
   if (floorCmd && cmd === floorCmd && out.updatedInput) { try { ghFloorRow(ghCtx.p); } catch { /* telemetry never blocks */ } }
   if (bgRewrite) out.updatedInput = { ...input, command: cmd ?? input.command, run_in_background: true };
-  if (gateText) out.additionalContext = gateText;
+  const noteText = [pyNote, gateText].filter(Boolean).join('\n\n');
+  if (noteText) out.additionalContext = noteText;
   if (!out.updatedInput && !out.additionalContext) passthrough();
   Object.assign(out, extra);
   // updatedInput echoes the caller's whole command, so the reply can be large: send it whole (context.mjs).
@@ -321,9 +324,11 @@ if (IS_MAIN) try {
       if (r) {
         gateRow(p, { event: 'python-stdin-rewritten', tool: p.tool_name, command_chars: input.command.length, count: r.count });
         try { recordDenial('python-stdin', p, 'empty heredoc on python -: rewritten to -c \'\': ' + input.command, 'rewrite'); } catch { /* telemetry never blocks */ }
+        const pyBefore = input.command;
         origCommand = origCommand ?? input.command;
         input = { ...input, command: r.command };
         pyCommand = input.command;
+        try { if (pythonFallbackWork(pyBefore, r.command)) pyNote = PY_FALLBACK_NOTE; } catch { /* the note is optional */ }
       }
     }
   } catch { /* fails open: poll-guard's refusal applies instead */ }
