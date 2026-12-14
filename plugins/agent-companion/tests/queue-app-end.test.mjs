@@ -425,3 +425,162 @@ test('End limited to one program file name: the fresh reading decides, whatever 
   const o2 = await none.execute(await none.prepare({ items: [{ pid: 102, start: 2000 }] }));
   assert.equal(o2.ended, 0);
 });
+
+test('vet leaves alone a process that matches the reap_never list, even when the view did not mark it', async () => {
+  const { parseNever } = await import('../scripts/lib/reaper.mjs');
+  const v = view([proc(101, 1000, { name: 'zz-keepme.exe', cmd: 'zz-keepme --serve' }), proc(102, 2000)]);
+  const r = vet([{ pid: 101, start: 1000 }, { pid: 102, start: 2000 }], v, null, null, parseNever('zz-keepme'));
+  assert.deepEqual(r.targets.map((t) => t.pid), [102]);
+  assert.match(r.leftAlone[0].why, /never-end list \(zz-keepme\)/);
+});
+
+// ---- finding: QUEUE_APP_END_ONLY in an agent session also needs the program file inside the queue folder
+
+const { canonDir } = await import('../scripts/lib/queue-app/actions.mjs');
+const { mkdtempSync: mkd, writeFileSync: wf, mkdirSync: mk } = await import('node:fs');
+
+function onlyFixture() {
+  const root = mkd(join(tmpdir(), 'qa-onlydir-'));
+  const inside = join(root, 'queue'); const other = join(root, 'elsewhere'); const spaced = join(root, 'queue', 'a b');
+  mk(inside); mk(other); mk(spaced);
+  const files = { good: join(inside, 'zz-waiter.exe'), out: join(other, 'zz-waiter.exe'), wrong: join(inside, 'other.exe'), spaced: join(spaced, 'zz-waiter.exe') };
+  for (const f of Object.values(files)) wf(f, '');
+  return { root, inside, other, files, dir: canonDir(inside) };
+}
+const onlyProc = (pid, cmd) => proc(pid, 1000 + pid, { name: 'zz-waiter.exe', cmd });
+
+test('vet with a queue folder: only a program file of that name inside the folder is a target, judged on real paths', () => {
+  const f = onlyFixture();
+  try {
+    const procs = [
+      onlyProc(1, `"${f.files.good}" --serve`), onlyProc(2, `"${f.files.out}" --serve`), onlyProc(3, `"${f.files.wrong}"`),
+      onlyProc(4, `"${f.files.spaced}" --x`), onlyProc(5, 'zz-waiter.exe --serve'), onlyProc(6, `"${join(f.inside, 'missing', 'zz-waiter.exe')}"`),
+      onlyProc(7, `"${join(f.inside, '..', 'elsewhere', 'zz-waiter.exe')}"`), onlyProc(8, ''),
+    ];
+    const items = procs.map((p) => ({ pid: p.pid, start: p.startedAt }));
+    const r = vet(items, view(procs), null, 'zz-waiter.exe', [], f.dir);
+    assert.deepEqual(r.targets.map((t) => t.pid).sort(), [1, 4]);
+    const why = Object.fromEntries(r.leftAlone.map((l) => [l.pid, l.why]));
+    assert.deepEqual(Object.keys(why).map(Number).sort(), [2, 3, 5, 6, 7, 8]);
+    for (const p of [2, 3, 7]) assert.match(why[p], /outside the queue folder|not the one this page may end/);
+    for (const p of [5, 6, 8]) assert.match(why[p], /cannot be read|could not be checked/);
+    // without a folder (the operator's own use) nothing changes
+    assert.equal(vet(items, view(procs), null, 'zz-waiter.exe', []).targets.length, 8);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('vet with a queue folder: a link that leads out of the folder is refused, and a path that cannot be resolved is refused', () => {
+  const f = onlyFixture();
+  try {
+    const p1 = onlyProc(1, `"${f.files.good}"`); const p2 = onlyProc(2, `"${f.files.spaced}"`);
+    const items = [p1, p2].map((p) => ({ pid: p.pid, start: p.startedAt }));
+    const realpath = (x) => { if (x === f.files.good) return f.files.out; if (x === f.files.spaced) throw Object.assign(new Error('x'), { code: 'EACCES' }); return x; };
+    const r = vet(items, view([p1, p2]), null, 'zz-waiter.exe', [], f.dir, realpath);
+    assert.deepEqual(r.targets, []);
+    assert.equal(r.leftAlone.length, 2);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('createEnder with a queue folder judges the fresh reading: a copy outside the folder is never ended', async () => {
+  const f = onlyFixture();
+  try {
+    const procs = [onlyProc(1, `"${f.files.good}"`), onlyProc(2, `"${f.files.out}"`)];
+    const killed = [];
+    const ender = createEnder({ outsideView: async () => view(procs), kill: (t) => { killed.push(t.pid); return { ok: true }; }, only: 'zz-waiter.exe', onlyDir: f.dir });
+    const out = await ender.execute(await ender.prepare({ items: procs.map((p) => ({ pid: p.pid, start: p.startedAt })) }));
+    assert.deepEqual(killed, [1]);
+    assert.deepEqual(out.leftAlone.map((l) => l.pid), [2]);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+// ---- finding: Linux and macOS take one process list per End, have a time limit and say Ended only for what is gone
+
+const { posixEnd } = await import('../scripts/lib/queue-app/end.mjs');
+
+function posixWorld(n, { stubborn = new Set(), reused = new Set() } = {}) {
+  const alive = new Set(Array.from({ length: n }, (_, i) => 100 + i));
+  const t = { now: 0 };
+  const w = {
+    lists: 0, signals: [], t,
+    snapshot: () => { w.lists += 1; return [...alive].map((pid) => ({ pid, creationTime: reused.has(pid) ? 99_999 : 5000 + pid })); },
+    kill: (pid, sig) => { if (sig === 0) { if (!alive.has(pid)) throw Object.assign(new Error('x'), { code: 'ESRCH' }); return true; } w.signals.push(pid); if (!stubborn.has(pid)) alive.delete(pid); return true; },
+    sleep: async (ms) => { t.now += ms; }, clock: () => t.now,
+  };
+  w.targets = Array.from({ length: n }, (_, i) => ({ pid: 100 + i, start: 5000 + 100 + i, name: 'waiter.exe', cores: 0, memMb: 0 }));
+  return w;
+}
+
+test('posix End: 400 processes take one process list, and are said to be ended only because they are gone', async () => {
+  const w = posixWorld(400);
+  const res = await posixEnd(w.targets, w);
+  assert.equal(w.lists, 1);
+  assert.equal(w.signals.length, 400);
+  assert.ok(res.every((r) => r.ok === true && !r.gone));
+});
+
+test('posix End: one that is still there after the limit is said to be still running, and the wait is bounded', async () => {
+  const w = posixWorld(3, { stubborn: new Set([101]) });
+  const res = await posixEnd(w.targets, w);
+  assert.equal(res[0].ok, true); assert.equal(res[2].ok, true);
+  assert.equal(res[1].ok, false); assert.equal(res[1].stillRunning, true);
+  assert.ok(w.t.now <= 15_000, `waited ${w.t.now} ms`);
+  assert.equal(w.lists, 1);
+});
+
+test('posix End: another start time is left alone and never signalled; past the limit the rest is not tried', async () => {
+  const w = posixWorld(3, { reused: new Set([100]) });
+  const res = await posixEnd(w.targets, w);
+  assert.equal(res[0].skipped, 'pid-reused');
+  assert.deepEqual(w.signals, [101, 102]);
+  const late = posixWorld(3); late.t.now = 1e9;
+  let first = true; const clock = () => { if (first) { first = false; return 0; } return 1e9; };
+  const r2 = await posixEnd(late.targets, { ...late, clock });
+  assert.ok(r2.every((r) => r.notTried));
+  assert.deepEqual(late.signals, []);
+  const none = await posixEnd(posixWorld(1).targets, { ...posixWorld(1), snapshot: () => null });
+  assert.equal(none[0].ok, false);
+});
+
+test('createEnder on Linux: End says Ended only for processes that are gone and names the one still running', async () => {
+  const w = posixWorld(3, { stubborn: new Set([101]) });
+  const ender = createEnder({ outsideView: async () => view(w.targets.map((t) => proc(t.pid, t.start))), platform: 'linux', posix: w });
+  const out = await ender.execute(await ender.prepare({ items: w.targets.map((t) => ({ pid: t.pid, start: t.start })) }));
+  assert.equal(out.ended, 2);
+  assert.equal(out.stillRunning.length, 1);
+  assert.match(out.message, /still running/);
+  assert.equal(w.lists, 1);
+});
+
+// ---- finding: after a dead helper the fresh reading is vetted again, not only compared on pid and start time
+
+test('win32 fallback: the fresh reading is vetted again (protected, other group, never-list, only, shared) before anything is ended', async () => {
+  const { parseNever } = await import('../scripts/lib/reaper.mjs');
+  let reads = 0; const seen = [];
+  const fresh = view([proc(100, 1000), proc(101, 1001, { protected: true, why: 'A database server.' }), proc(102, 1002, { name: 'zz-keepme.exe', cmd: 'zz-keepme' }), proc(103, 1003, { name: 'other.exe' })]);
+  const outsideView = async () => { reads += 1; return reads === 1 ? winView(4) : fresh; };
+  const killAsync = async (t) => { seen.push(t.pid); return { ok: true }; };
+  const ender = createEnder({ outsideView, platform: 'win32', endBatch: async () => null, killAsync, never: parseNever('zz-keepme'), only: 'waiter.exe' });
+  const out = await ender.execute(await ender.prepare({ items: winItems(4) }));
+  assert.deepEqual(seen, [100]);
+  assert.equal(out.ended, 1);
+  assert.deepEqual(out.leftAlone.map((l) => l.pid).sort(), [101, 102, 103]);
+  assert.match(out.leftAlone.find((l) => l.pid === 101).why, /database/);
+});
+
+test('win32 fallback: a group that became shared, or moved to another group, in the fresh reading is not ended', async () => {
+  let reads = 0; const seen = [];
+  const shared = view([proc(100, 1000), proc(101, 1001)], { shared: true });
+  const outsideView = async () => { reads += 1; return reads === 1 ? winView(2) : shared; };
+  const killAsync = async (t) => { seen.push(t.pid); return { ok: true }; };
+  const ender = createEnder({ outsideView, platform: 'win32', endBatch: async () => null, killAsync });
+  const out = await ender.execute(await ender.prepare({ items: winItems(2), group: 'app:waiter' }));
+  assert.deepEqual(seen, []);
+  assert.equal(out.ended, 0);
+  assert.equal(out.leftAlone.length, 2);
+  reads = 0;
+  const moved = view([proc(100, 1000)], { key: 'app:else' });
+  const ender2 = createEnder({ outsideView: async () => { reads += 1; return reads === 1 ? winView(1) : moved; }, platform: 'win32', endBatch: async () => null, killAsync });
+  const o2 = await ender2.execute(await ender2.prepare({ items: winItems(1), group: 'app:waiter' }));
+  assert.deepEqual(seen, []);
+  assert.equal(o2.leftAlone.length, 1);
+});

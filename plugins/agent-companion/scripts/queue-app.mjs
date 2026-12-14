@@ -116,9 +116,37 @@ export function openWindow(url, { spawnFn = spawn, ...plan } = {}) {
 
 // ---------------------------------------------------------------- the server, wired
 
+export const NEVER_OFF_SENTENCE = 'Ending programs is off, because your never-end list could not be read.';
+
+/**
+ * The operator's reap_never list for End, and whether it can be trusted. A missing option or an empty one is an empty list. Anything
+ * that makes the list unsure is bad: an options file that exists but cannot be read or parsed (or whose reap_never has the wrong
+ * type), a reap_never of the wrong type, an entry that is not text or a /regex/ that does not compile. reapSettings alone would hide
+ * all of those (it falls back to defaults), and a missing entry would let a protected program be ended.
+ * -> { never, ok }.
+ */
+export function readNeverList({ reapSettings, reap = null, settingsProblems = null, rawNever = null }) {
+  const bad = { never: [], ok: false };
+  try {
+    if (!reap) {
+      const problems = (settingsProblems ?? (() => []))();
+      if (!Array.isArray(problems) || problems.some((p) => p?.key == null || p.key === 'reap_never')) return bad;
+    }
+    const spec = reap ? reap.never : (rawNever ?? (() => ''))();
+    if (spec !== undefined && spec !== null && typeof spec !== 'string' && !Array.isArray(spec)) return bad;
+    for (const raw of Array.isArray(spec) ? spec : String(spec ?? '').split(',')) {
+      if (typeof raw !== 'string') return bad;
+      const m = /^\/(.+)\/([a-z]*)$/.exec(raw.trim());
+      if (m) new RegExp(m[1], m[2].includes('i') ? m[2] : `${m[2]}i`); // throws on a pattern that cannot be used
+    }
+    const never = reapSettings(reap ? { reap } : {}).never;
+    return Array.isArray(never) ? { never, ok: true } : bad;
+  } catch { return bad; }
+}
+
 /** Start the server with the real reader, view and outside sampler. Returns the server handle. */
-export async function startWired({ env = process.env, startServer = null, startHelper = null } = {}) {
-  const [{ resourceStatus, resolveBudgetConfig, overloadThreshold, budgetDir }, serverMod] = await Promise.all([
+export async function startWired({ env = process.env, startServer = null, startHelper = null, reap = null, settingsProblems = null, outsideSeams = {}, enderSeams = {} } = {}) {
+  const [{ resourceStatus, resolveBudgetConfig, overloadThreshold, budgetDir, reapSettings }, serverMod] = await Promise.all([
     import('./ci-budget.mjs'),
     startServer ? Promise.resolve({ startQueueServer: startServer }) : importLib('server.mjs'),
   ]);
@@ -145,6 +173,20 @@ export async function startWired({ env = process.env, startServer = null, startH
     return viewMod.buildQueueView({ status, busyCores: lastBusy, cores: nCores, now: Date.now(), loadLimit, latch });
   };
 
+  // The operator's reap_never list: programs that are never ended. The sampler marks them protected, and End checks the list again.
+  // When it cannot be read End is switched off below (the list is then only used to mark rows on the page).
+  let problemsOf = settingsProblems; let rawNever = null;
+  if (!reap) {
+    try {
+      const ctx = await import('../hooks/lib/context.mjs');
+      problemsOf ??= ctx.settingsHomeProblems;
+      rawNever = () => ctx.opt('reap_never', '');
+    } catch { problemsOf = () => { throw new Error('the options reader is not available'); }; }
+  }
+  // Read again at every End request (neverNow), not only here: a list that becomes unreadable while the page is open switches End off.
+  const neverNow = () => readNeverList({ reapSettings, reap, settingsProblems: problemsOf, rawNever });
+  const { never, ok: neverOk } = neverNow();
+
   let outside = null;
   try {
     const mod = await importLib('outside.mjs');
@@ -152,7 +194,7 @@ export async function startWired({ env = process.env, startServer = null, startH
     if (osPlatform() === 'win32') {
       try { helper = (startHelper ?? (await import('./lib/win-proc.mjs')).startHelper)({ env }) ?? null; } catch { helper = null; }
     }
-    const sampler = mod.createOutsideSampler({ helper, now: Date.now });
+    const sampler = mod.createOutsideSampler({ helper, now: Date.now, never, ...outsideSeams });
     outside = {
       sample: (o) => sampler.sample(o),
       close: () => { try { sampler.close(); } finally { try { helper?.close(); } catch { /* gone */ } } },
@@ -169,16 +211,22 @@ export async function startWired({ env = process.env, startServer = null, startH
     const mod = await importLib('actions.mjs');
     const dir = budgetDir(env);
     controls = mod.controlMode(env, budgetDir({ ...env, CI_BUDGET_DIR: '' }), dir);
+    if (controls.enabled && !neverOk) controls = { ...controls, end: { enabled: false, why: NEVER_OFF_SENTENCE, only: null } };
     if (controls.enabled) {
       const readFresh = () => resourceStatus({ sample: false, strays: false, sweep: false, alerts: false });
       // End (stage 3): a fresh outside reading, with the queue's own processes included so they show as protected.
       const ender = (await importLib('end.mjs')).createEnder({
         outsideView: async () => outside.sample({ leasePids: serverMod.leasePidsOf(await readFresh()) }),
-        only: controls.end?.only ?? null,
+        only: controls.end?.only ?? null, onlyDir: controls.end?.onlyDir ?? null, never: () => neverNow().never, ...enderSeams,
       });
-      actions = mod.createActions({ dir, readStatus: readFresh, ender, endOff: controls.end?.enabled === false ? (controls.end.why || true) : '' });
+      actions = mod.createActions({ dir, readStatus: readFresh, ender, endOff: () => (controls.end?.enabled === false ? (controls.end.why || true) : (neverNow().ok ? '' : NEVER_OFF_SENTENCE)) });
     }
   } catch (e) { controls = { enabled: false, why: `The controls are not available (${e.message}).` }; }
+  // The page's End switch follows the list too: asked at every reading, so it goes off as soon as the list cannot be read.
+  if (controls.enabled && controls.end?.enabled !== false) {
+    const base = controls;
+    controls = { enabled: base.enabled, why: base.why, get end() { return neverNow().ok ? base.end : { enabled: false, why: NEVER_OFF_SENTENCE, only: null }; } };
+  }
 
   const ms = (name) => { const n = Number(env[name]); return Number.isFinite(n) && n > 0 ? n : undefined; };
   return serverMod.startQueueServer({

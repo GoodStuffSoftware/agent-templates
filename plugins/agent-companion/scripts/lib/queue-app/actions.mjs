@@ -16,8 +16,8 @@
 //
 // Pure parts (describeActions, decorateView, placeBetween) take plain objects; run() takes its seams from the caller.
 
-import { openSync, readSync, fstatSync, closeSync } from 'node:fs';
-import { join } from 'node:path';
+import { openSync, readSync, fstatSync, closeSync, realpathSync } from 'node:fs';
+import { join, resolve, dirname, basename, relative, isAbsolute, sep } from 'node:path';
 import {
   setTicketPause, clearTicketPause, setTicketOrder, setTicketCancel, setOperatorStop, clearOperatorStop, MAX_PAUSE_MS, CTL_VERSION, OPERATOR,
   setLeaseCancel, setLeaseSlow, clearLeaseSlow,
@@ -273,16 +273,46 @@ export function decorateView(view, status, { enabled }) {
  * Whether the page may carry controls. View only when an agent session started the app, so an agent cannot move jobs in the real
  * queue; the exception is a queue of its own (CI_BUDGET_DIR pointing away from the default folder). A normal terminal has them.
  */
-export function controlMode(env, defaultDir, dir) {
+export function controlMode(env, defaultDir, dir, { realpath = realpathSync.native } = {}) {
   const agent = Boolean(env.CLAUDECODE || env.CLAUDE_CODE_SESSION_ID);
-  const own = Boolean(env.CI_BUDGET_DIR) && String(dir) !== String(defaultDir);
   if (!agent) return { enabled: true, why: '', end: { enabled: true, why: '', only: null } };
+  // A queue of its own: the folder is known, and is not the real one, inside it or holding it, however it is spelled. Not known = not own.
+  const a = canonDir(dir, realpath); const b = canonDir(defaultDir, realpath);
+  const own = Boolean(env.CI_BUDGET_DIR) && a !== null && b !== null && !pathsRelated(a, b);
   // End reaches real programs whatever queue folder is used, so a queue of its own does not turn it on. The one exception, for
-  // trials: QUEUE_APP_END_ONLY=<program file name> turns it on for processes of exactly that file name and nothing else.
+  // trials: QUEUE_APP_END_ONLY=<program file name> turns it on for processes of exactly that file name whose program file lies inside the queue folder, and nothing else.
   const only = endOnlyName(env.QUEUE_APP_END_ONLY);
-  const end = only ? { enabled: true, why: '', only } : { enabled: false, why: END_OFF_SENTENCE, only: null };
+  // In an agent session the program file must also lie inside the queue folder (judged on real paths, see end.mjs vet).
+  const end = only && a !== null ? { enabled: true, why: '', only, onlyDir: a } : { enabled: false, why: END_OFF_SENTENCE, only: null };
   if (own) return { enabled: true, why: '', end };
   return { enabled: false, why: 'View only: this window was started from inside an agent session, so it cannot change the real queue. Start the app from a normal terminal to get the controls.', end: { enabled: false, why: END_OFF_SENTENCE, only: null } };
+}
+
+/**
+ * A folder as the file system sees it: real path (slashes, `..`, 8.3 short names, junctions and symbolic links resolved), lower case
+ * where the file system ignores case. A folder that does not exist yet is judged by its nearest existing parent. null = cannot tell.
+ */
+export function canonDir(p, realpath = realpathSync.native) {
+  if (typeof p !== 'string' || !p.trim()) return null;
+  let cur = resolve(p); const rest = [];
+  for (let i = 0; i < 256; i += 1) {
+    try {
+      const full = join(realpath(cur), ...[...rest].reverse());
+      return process.platform === 'win32' || process.platform === 'darwin' ? full.toLowerCase() : full;
+    } catch (e) {
+      if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') return null;
+      const up = dirname(cur);
+      if (up === cur) return null;
+      rest.push(basename(cur)); cur = up;
+    }
+  }
+  return null;
+}
+
+/** The same folder, or one inside the other. */
+export function pathsRelated(a, b) {
+  const inside = (x, y) => { const r = relative(x, y); return r === '' || (r !== '..' && !r.startsWith(`..${sep}`) && !isAbsolute(r)); };
+  return inside(a, b) || inside(b, a);
 }
 
 export const END_OFF_SENTENCE = 'Ending programs is off, because this page was started from an agent session. Start it from your own terminal to use it.';
@@ -334,7 +364,10 @@ export function createActions({ dir, readStatus, now = Date.now, log = null, ops
   // End programs outside the queue (end.mjs): a fresh reading, the same one row in the log, then the processes. Nothing is
   // ended when the row cannot be written.
   async function doEnd(b) {
-    if (endOff) return { ok: false, code: 'end-off', message: typeof endOff === 'string' ? endOff : END_OFF_SENTENCE };
+    // endOff may be a function, asked at every request, so a reason that appears while the page is open is honoured.
+    let off = '';
+    try { off = typeof endOff === 'function' ? endOff() : endOff; } catch { off = 'Ending programs is off, because it could not be checked just now.'; }
+    if (off) return { ok: false, code: 'end-off', message: typeof off === 'string' ? off : END_OFF_SENTENCE };
     if (!ender) return { ok: false, code: 'not-possible', message: 'Ending programs is not available here.' };
     const prep = await ender.prepare(b);
     if (!prep.ok) return prep;

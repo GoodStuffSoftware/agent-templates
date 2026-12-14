@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from 'node:http';
 import {
-  createActions, describeActions, decorateView, controlMode, placeBetween, sortKeyOf,
+  createActions, describeActions, decorateView, controlMode, canonDir, placeBetween, sortKeyOf,
 } from '../scripts/lib/queue-app/actions.mjs';
 import { startQueueServer, withoutQueueGroup, MAX_BODY_BYTES } from '../scripts/lib/queue-app/server.mjs';
 import { setLeaseCancel } from '../scripts/ci-budget.mjs';
@@ -642,11 +642,13 @@ test('controlMode: End is off from an agent session, also in a queue of its own;
   assert.equal(controlMode({ CLAUDECODE: '1' }, '/d', '/d').end.enabled, false);
   assert.equal(controlMode({ CLAUDE_CODE_SESSION_ID: 'x', CI_BUDGET_DIR: '/own' }, '/d', '/own').end.enabled, false);
   const only = controlMode({ CLAUDECODE: '1', CI_BUDGET_DIR: '/own', QUEUE_APP_END_ONLY: 'ZZ-Waiter.exe' }, '/d', '/own');
-  assert.deepEqual(only.end, { enabled: true, why: '', only: 'zz-waiter.exe' });
+  assert.deepEqual(only.end, { enabled: true, why: '', only: 'zz-waiter.exe', onlyDir: canonDir('/own') });
+  assert.equal(typeof only.end.onlyDir, 'string', 'the program file must lie inside the queue folder');
   for (const bad of ['C:\\x\\zz-waiter.exe', 'a/b.exe', '*.exe', '']) {
     assert.equal(controlMode({ CLAUDECODE: '1', CI_BUDGET_DIR: '/own', QUEUE_APP_END_ONLY: bad }, '/d', '/own').end.enabled, false, bad);
   }
   assert.equal(controlMode({ QUEUE_APP_END_ONLY: 'zz-waiter.exe' }, '/d', '/d').end.only, null, 'outside an agent session nothing changes');
+  assert.equal(controlMode({}, '/d', '/d').end.onlyDir ?? null, null);
 });
 
 test('End switched off: the action refuses with end-off before anything is read or logged', async () => {
@@ -667,4 +669,50 @@ test('the view tells the page whether End is on: endEnabled, endWhy and endOnly 
   assert.equal(q.controls.endEnabled, false);
   assert.equal(q.controls.endWhy, 'Ending programs is off.');
   await t.close();
+});
+
+// ---- the real queue folder is recognised however CI_BUDGET_DIR spells it
+
+test('controlMode: an agent session gets no controls on the real queue folder, however it is spelled', async () => {
+  const { mkdirSync: mkd, symlinkSync, realpathSync } = await import('node:fs');
+  const { spawnSync } = await import('node:child_process');
+  const base = mkdtempSync(join(tmpdir(), 'qa-real-'));
+  const real = join(base, 'Real-Queue'); mkd(real); mkd(join(real, 'sub'));
+  const agent = (dir) => controlMode({ CLAUDECODE: '1', CI_BUDGET_DIR: dir }, real, dir);
+  try {
+    const spellings = {
+      'trailing slash': `${real}/`,
+      'forward slashes': real.replace(/\\/g, '/'),
+      'dot dot': join(real, 'sub', '..'),
+      'doubled separators': real.replace(/([\\/])/g, '$1$1').replace(/^(.)\1/, '$1'),
+    };
+    if (process.platform === 'win32') {
+      spellings['upper case'] = real.toUpperCase();
+      spellings['lower case'] = real.toLowerCase();
+      const short = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(New-Object -ComObject Scripting.FileSystemObject).GetFolder('${real}').ShortPath`], { encoding: 'utf8', windowsHide: true }).stdout.trim();
+      if (short && short.toLowerCase() !== real.toLowerCase()) spellings['8.3 short name'] = short;
+    }
+    const link = join(base, 'link');
+    let linked = true;
+    try { symlinkSync(real, link, process.platform === 'win32' ? 'junction' : 'dir'); } catch { linked = false; }
+    if (linked) spellings['junction or symbolic link'] = link;
+    assert.ok(Object.keys(spellings).length >= 4);
+    for (const [what, dir] of Object.entries(spellings)) {
+      const m = agent(dir);
+      assert.equal(m.enabled, false, what);
+      assert.equal(m.end.enabled, false, what);
+    }
+    // a folder inside the real one, or one that holds it, is no queue of its own either
+    assert.equal(agent(join(real, 'sub')).enabled, false, 'inside');
+    assert.equal(agent(base).enabled, false, 'holds it');
+    // a real trial folder next to it still works, and its spelling does not matter
+    const trial = join(base, 'trial'); mkd(trial);
+    assert.equal(agent(trial).enabled, true);
+    assert.equal(agent(`${trial}/`).enabled, true);
+    assert.equal(agent(join(base, 'not-made-yet')).enabled, true, 'a folder that does not exist yet, beside it');
+    assert.equal(agent(join(real, 'not-made-yet')).enabled, false, 'a new folder inside it');
+    assert.equal(controlMode({ CLAUDECODE: '1', CI_BUDGET_DIR: trial }, real, trial, { realpath: () => { throw Object.assign(new Error('no'), { code: 'EACCES' }); } }).enabled, false, 'cannot tell: view only');
+    assert.equal(controlMode({}, real, real, { realpath: () => { throw new Error('no'); } }).enabled, true, 'a normal terminal does not need it');
+    assert.equal(realpathSync.native(real).length > 0, true);
+  } finally { rmSync(base, { recursive: true, force: true }); }
 });
