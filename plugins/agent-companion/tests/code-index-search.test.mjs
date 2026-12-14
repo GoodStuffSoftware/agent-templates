@@ -608,7 +608,7 @@ test('text mode says so when the store changed between two pages of one cursor',
   assert.doesNotMatch(formatSearch(base).text, /index changed/);
 });
 
-/** A python file stored without symbols (waits for the fill), held by the live view of repo `key` (or by none when key is null). */
+/** A python file stored without symbols (waits for the fill), held by the live view of repo `key` (or by none when key is null); its file exists on disk, so a refill could read it. */
 function pendingRow(fx, oid, key, { state } = {}) {
   const w = openCodeDb();
   try {
@@ -618,7 +618,10 @@ function pendingRow(fx, oid, key, { state } = {}) {
       let viewId = v.view_id;
       // a view that is no longer live (its worktree was retired): a second view row of the same repository
       if (state) viewId = Number(w.prepare('INSERT INTO view(repo_id,path,kind,branch,head,synced_at,state) VALUES(?,?,?,?,?,?,?)').run(v.repo_id, `${v.path}-${oid}`, 'worktree', 'x', 'h', 1, state).lastInsertRowid);
-      w.prepare('INSERT INTO view_file(view_id,path,content_id) VALUES(?,?,?)').run(viewId, `pending/${oid}.py`, cid);
+      // the file is on disk as stored (a refill could read it), except in the retired view, whose folder does not exist
+      let mtime = null; let size = null;
+      if (!state) { mkdirSync(join(v.path, 'pending'), { recursive: true }); writeFileSync(join(v.path, 'pending', `${oid}.py`), 'x = 1\n'); const st = statSync(join(v.path, 'pending', `${oid}.py`)); mtime = Math.floor(st.mtimeMs); size = st.size; }
+      w.prepare('INSERT INTO view_file(view_id,path,content_id,mtime_ms,size) VALUES(?,?,?,?,?)').run(viewId, `pending/${oid}.py`, cid, mtime, size);
     }
     return cid;
   } finally { closeDb(w); }
