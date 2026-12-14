@@ -30,6 +30,8 @@
 // samples name another plan than the newest window's. When the latest 3 or more counting windows, opened after the date of the figure in
 // force, all lie on one side of it, outside its interval and more than 5% away, the MEDIAN of the latest 3 is PROPOSED (interval: their lowest
 // and highest); accepting it keeps the old entry under `previous`. A hand-set figure is replaced only this way.
+// A limit is fitted only over the windows that opened since the latest change of limit: a lasting one or one declared in claude_accounts
+// (limitChanges). With fewer than MIN_LASTING_WINDOWS such windows nothing is proposed and the output says so.
 // Output: one line per model and account: kept, changed or proposed, with the reason in one sentence; the same in --json.
 // --days <n> (default 60; 0 = all) skips transcripts not modified in n days. Default: print the fit and what --apply would do.
 // --apply writes changed model weights to <state root>/config/plan-weights.json (or the old top-level <state root>/plan-weights.json when only that
@@ -476,6 +478,20 @@ export function fitWeights(rows, { boot = 400, current = planWeights() } = {}) {
   return { weights: base.w, intervals, held, heldW, windows, use, rms: Math.sqrt(base.rss / Math.max(1, base.n - groups.length - free.length)), free };
 }
 
+// The latest limit change (ms) among `changes` that is already past, or NaN. Option claude_accounts, limitChanges.
+export function lastChangeOf(changes, now = Date.now()) {
+  const past = (Array.isArray(changes) ? changes : []).filter((c) => Number.isFinite(c) && c <= now);
+  return past.length ? Math.max(...past) : NaN;
+}
+// What a fit knows of a declared limit change: { from (ISO), windows (weekly windows that opened after it), firstWindow (ISO, when the first
+// of them opened), need, short }. `short`: fewer windows than MIN_LASTING_WINDOWS, so no limit is proposed.
+// Only COUNTING windows are measured weeks (windowFigures: enough readings, enough of the meter used, one plan): a week that has only just
+// begun is not one. `readings`: the readings those windows hold, so the printed line agrees with the count.
+function sinceChangeOf(chg, rows) {
+  const figs = windowFigures(rows, { changes: [chg] }).filter((w) => w.counts);
+  return { from: new Date(chg).toISOString(), windows: figs.length, readings: figs.reduce((s, w) => s + w.readings, 0), firstWindow: figs.length ? figs[0].opened : null, need: MIN_LASTING_WINDOWS, short: figs.length < MIN_LASTING_WINDOWS };
+}
+
 // The fit over rows: { n, windows, rms, models: {alias: {weight, interval, readings, calls, held?}}, rangeWindows, upp: {value, interval, windows, noRange}, ... }.
 // `uppFrom` (ms): the units per 1% is then fitted over the windows that opened at or after it only (the figure in force came from a lasting
 // change, so weeks from before it must not pull it back). The units per 1% is fitted at the weights in force. `prebuilt` ({rows, windows}):
@@ -519,8 +535,14 @@ export function fit(readings, reqs, { boot = 400, since = NaN, uppFrom = NaN, ch
   }
   let upp = null;
   if (!prebuilt) {
-    const fr = fitRate(Number.isFinite(uppFrom) ? rows.filter((r) => r.win - WEEK >= uppFrom) : rows, { boot });
+    // Only the windows since the latest change of limit: a lasting one (uppFrom) or one the user declared (changes).
+    const chg = lastChangeOf(changes);
+    const cut = Math.max(Number.isFinite(uppFrom) ? uppFrom : -Infinity, Number.isFinite(chg) ? chg : -Infinity);
+    const since = Number.isFinite(cut) ? rows.filter((r) => r.win - WEEK >= cut) : rows;
+    const fr = fitRate(since, { boot });
     upp = fr || { value: null, interval: null, windows: 0, noRange: true }; // too few rows since: nothing to compare with
+    const declared = Number.isFinite(chg) && !(Number.isFinite(uppFrom) && uppFrom > chg);
+    if (declared) upp.sinceChange = sinceChangeOf(chg, since);
   }
   return {
     n: rows.length,
@@ -718,14 +740,17 @@ export function fitAccounts(readings, reqs, history, { boot = 400, since = NaN, 
     const sc = scopeToAccount(acct, readings, reqs, history);
     const { rows } = buildRows(sc.readings, sc.reqs, { since });
     const own = figureInForce(current, acct);
-    const from = own.basis === 'account' ? Date.parse(own.windowsFrom) : NaN; // only the account's own entry says where its windows begin
+    const lasting = own.basis === 'account' ? Date.parse(own.windowsFrom) : NaN; // only the account's own entry says where its windows begin
+    const chg = lastChangeOf(changes[acct] || changes[String(acct).toLowerCase()] || []);
+    const from = Math.max(Number.isFinite(lasting) ? lasting : -Infinity, Number.isFinite(chg) ? chg : -Infinity); // windows since the latest change of limit, declared or lasting
     const known = rows.filter((r) => r.win - WEEK >= start && !(r.win - WEEK < from));
     const covered = known.filter((r) => !spans.some((s) => s.from < r.t && s.to > r.win - WEEK));
     const windows = new Set(covered.map((r) => r.win)).size;
     const unattributedWindows = new Set(known.filter((r) => !covered.includes(r)).map((r) => r.win)).size;
     const f = fitRate(covered, { boot });
+    const sinceChange = Number.isFinite(chg) && !(Number.isFinite(lasting) && lasting > chg) ? sinceChangeOf(chg, covered) : undefined;
     const perWindow = windowFigures(rows.filter((r) => r.win - WEEK >= start && !spans.some((s) => s.from < r.t && s.to > r.win - WEEK)), { changes: changes[acct] || changes[String(acct).toLowerCase()] || [] });
-    out[acct] = f ? { enough: true, n: f.n, windows, unattributedWindows, upp: { value: f.value, interval: f.interval, windows: f.windows, noRange: f.noRange }, perWindow } : { enough: false, n: covered.length, windows, unattributedWindows, perWindow };
+    out[acct] = f ? { enough: true, n: f.n, windows, unattributedWindows, upp: { value: f.value, interval: f.interval, windows: f.windows, noRange: f.noRange }, perWindow, ...(sinceChange ? { sinceChange } : {}) } : { enough: false, n: covered.length, windows, unattributedWindows, perWindow, ...(sinceChange ? { sinceChange } : {}) };
   }
   return out;
 }
@@ -745,6 +770,9 @@ const r1 = (v) => Math.round(v * 10) / 10;
 const lastingWhy = (lc) => `lasting change: ${lc.windows} windows (${lc.from.slice(0, 10)} to ${lc.to.slice(0, 10)}) on one side of the value in force`;
 // The one sentence for a change that is visible but not yet lasting (lastingChange's `seen`): said in the run's output, no limit proposed.
 const changeSeenSentence = (seen, value) => `the limit seems to have changed on ${String(seen.from).slice(0, 10)}: ${seen.windows} ${seen.windows === 1 ? "week" : "weeks"} measured since then, ${seen.need} needed. No new limit is proposed, and the one in force (${value}) stays`;
+// The sentence for a limit change the user declared (option claude_accounts, limitChanges) with too few weeks measured since it (a fit's `sinceChange`).
+const changeDeclaredSentence = (sc, value) => `the limit changed on ${String(sc.from).slice(0, 10)}: ${sc.windows} ${sc.windows === 1 ? 'week' : 'weeks'} measured since then, ${sc.need} needed. No new limit is proposed, and the one in force (${value}) stays`;
+const sinceNote = (sc) => (sc && !sc.short && sc.firstWindow ? ` (weeks since the change of ${String(sc.from).slice(0, 10)} only)` : '');
 const excludes = (iv, v) => Array.isArray(iv) && iv.length === 2 && Number.isFinite(v) && (v < iv[0] || v > iv[1]);
 
 export function weightVerdict(m, curWeight, windows) {
@@ -792,7 +820,7 @@ export function applyPlan(result, current = planWeights(), today = new Date().to
   const curU = current.unitsPerPercent;
   const lc = Array.isArray(result.perWindow) ? lastingChange(result.perWindow, curU) : { apply: false, reason: 'no per-window figures' };
   const held = ordinaryHeld(result.perWindow, curU);
-  const vu = lc.apply ? { apply: true, reason: lastingWhy(lc) } : lc.seen ? { apply: false, reason: changeSeenSentence(lc.seen, curU?.value), changeSeen: lc.seen } : isHandSet(curU) ? { apply: false, reason: `set by hand (status ${curU.status}): only a lasting change replaces it (${lc.reason})` } : held ? { apply: false, reason: held } : rateVerdict(result.upp, curU?.value);
+  const vu = lc.apply ? { apply: true, reason: lastingWhy(lc) } : lc.seen ? { apply: false, reason: changeSeenSentence(lc.seen, curU?.value), changeSeen: lc.seen } : result.upp.sinceChange?.short ? { apply: false, reason: changeDeclaredSentence(result.upp.sinceChange, curU?.value), changeDeclared: result.upp.sinceChange } : isHandSet(curU) ? { apply: false, reason: `set by hand (status ${curU.status}): only a lasting change replaces it (${lc.reason})` } : held ? { apply: false, reason: held } : rateVerdict(result.upp, curU?.value);
   decisions.push({ what: 'unitsPerPercent', kind: vu.apply ? 'proposed' : 'kept', ...vu });
   if (lc.apply) {
     const entry = lastingEntry(lc, curU, today, 'the default figure');
@@ -800,7 +828,8 @@ export function applyPlan(result, current = planWeights(), today = new Date().to
     lasting.push({ what: 'unitsPerPercent', account: null, old: curU.value, new: entry.value, windows: lc.windows, from: lc.from, to: lc.to });
   } else if (vu.apply) {
     const entry = { value: r1(result.upp.value), interval: result.upp.interval.map(r1), status: 'measured', date: today, n: result.upp.n, source };
-    proposals.push({ figure: 'default', old: curU?.value ?? null, new: entry.value, range: entry.interval, windows: result.upp.windows, why: vu.reason, entry });
+    const sc = result.upp.sinceChange;
+    proposals.push({ figure: 'default', old: curU?.value ?? null, new: entry.value, range: entry.interval, windows: result.upp.windows, ...(sc?.firstWindow ? { windowsFrom: sc.firstWindow } : {}), why: vu.reason + sinceNote(sc), entry });
   }
   return { patch, proposals, decisions, lasting };
 }
@@ -839,6 +868,10 @@ export function applyAccountPlan(accounts, current = planWeights(), today = new 
       decisions.push({ what, kind: 'kept', apply: false, reason: changeSeenSentence(lc.seen, inF.value), changeSeen: lc.seen });
       continue;
     }
+    if (a.sinceChange?.short) { // the user declared the change, and too few weeks have been measured since it: weeks from before it would pull the figure back
+      decisions.push({ what, kind: 'kept', apply: false, reason: changeDeclaredSentence(a.sinceChange, inF.value), changeDeclared: a.sinceChange });
+      continue;
+    }
     const held = inF.basis === 'account' ? ordinaryHeld(a.perWindow, inF) : null; // an account without its own entry is compared with the default: its figure comes from this run
     if (held) { no(what, held); continue; }
     if (!a.enough) { no(what, `only ${a.n} usable readings (need ${MIN_ROWS})`); continue; }
@@ -850,7 +883,7 @@ export function applyAccountPlan(accounts, current = planWeights(), today = new 
       source: `calibrate-weights.mjs ${today}: ${a.n} official weekly readings in ${a.windows} windows of this account against the requests made while it was signed in, model weights as in force, cache reads at ${rho} x API price; 90% range from resampling whole weekly windows.`,
     };
     decisions.push({ what, kind: 'proposed', apply: true, reason: v.reason });
-    proposals.push({ figure: `account:${acct}`, old: inF.value, new: entry.value, range: entry.interval, windows: a.windows, why: v.reason, entry });
+    proposals.push({ figure: `account:${acct}`, old: inF.value, new: entry.value, range: entry.interval, windows: a.windows, ...(a.sinceChange?.firstWindow ? { windowsFrom: a.sinceChange.firstWindow } : {}), why: v.reason + sinceNote(a.sinceChange), entry });
   }
   return { patch: {}, proposals, decisions, lasting };
 }
@@ -927,7 +960,9 @@ export function acceptProposal(names, { current = planWeights(), now = Date.now(
   }
   const wrote = writeUserFile(patchOf(picked), target, { replace: true });
   const left = prop.items.filter((i) => !picked.includes(i));
-  if (left.length) { prop.items = left; writeFileSync(file, `${JSON.stringify(prop, null, 2)}\n`); } else { try { unlinkSync(file); } catch { /* gone */ } }
+  // The withdrawn figures stay on record (for --accept to say why) while they are recent; the file goes only when nothing is left in it.
+  const recent = (Array.isArray(prop.superseded) ? prop.superseded : []).filter((x) => x && (now - Date.parse(x.date)) / 86_400_000 <= PROPOSAL_MAX_DAYS);
+  if (left.length || recent.length) { prop.items = left; if (recent.length) prop.superseded = recent; else delete prop.superseded; writeFileSync(file, `${JSON.stringify(prop, null, 2)}\n`); } else { try { unlinkSync(file); } catch { /* gone */ } }
   return { ok: true, accepted: picked.map((i) => ({ figure: i.figure, old: i.old, new: i.new, ...typedFor(i.figure, i.entry?.value) })), file: wrote };
 }
 
@@ -998,7 +1033,7 @@ function printAccounts(accounts, accPlan, applying) {
   for (const [acct, a] of Object.entries(accounts)) {
     const d = accPlan.decisions.find((x) => x.what === `unitsPerPercentByAccount.${acct}`);
     const cur = unitsPerPercentFor({ account: acct });
-    const fit1 = a.enough && d?.changeSeen ? `no new figure (${a.n} readings in ${a.windows} windows, some from before the change)` : a.enough ? `${a.upp.value.toFixed(1)} ${a.upp.interval ? `[${a.upp.interval[0].toFixed(1)}, ${a.upp.interval[1].toFixed(1)}]` : '-'} from ${a.n} readings in ${a.windows} windows` : `no fit (${a.n} usable readings in ${a.windows} windows)`;
+    const fit1 = d?.changeDeclared ? `no new figure (${a.sinceChange.readings ?? a.n} readings in ${a.sinceChange.windows}${a.sinceChange.windows === 1 ? 'window' : 'windows'} since the change)` : a.enough && d?.changeSeen ? `no new figure (${a.n} readings in ${a.windows} windows, some from before the change)` : a.enough ? `${a.upp.value.toFixed(1)} ${a.upp.interval ? `[${a.upp.interval[0].toFixed(1)}, ${a.upp.interval[1].toFixed(1)}]` : '-'} from ${a.n} readings in ${a.windows} windows` : `no fit (${a.n} usable readings in ${a.windows} windows)`;
     console.log(`Account ${acct.slice(0, 8)}: units per 1% ${fit1}; in force ${cur.value} (${cur.basis}); ${d ? `${wordOf(d, applying)}: ${d.reason}` : 'kept: no fit'}${a.unattributedWindows ? `; ${a.unattributedWindows} window(s) left out as unattributed (the switch time inside them is unknown)` : ''}.`);
   }
 }
@@ -1043,7 +1078,7 @@ const HELP = `usage: node calibrate-weights.mjs [--apply] [--json] [--projects <
 --apply  writes a model weight only when a range from at least 5 whole weekly windows leaves out the value in force, the model has enough use and no transcript was left unread.
          Units per 1% (default and per account) is only stored as a proposal; a run that changes a weight stores none.
 --accept puts exactly the stored limits in force. It refuses, writing nothing, when there is no proposal, the figure is not in it, a later run no longer proposes it (it says why), the value in force or a model weight changed since, or the proposal is older than 14 days. When a typed weekly limit applies to the account it says so: the typed limit still wins.
-A limit is fitted only on windows since the account's last lasting change. A change seen in fewer than 3 counting windows proposes nothing: the output says from when, how many windows there are since and how many are needed.
+A limit is fitted only on windows since the account's last change of limit, a lasting one or one declared in claude_accounts (limitChanges). A change seen, or declared, with fewer than 3 counting windows since proposes nothing: the output says from when, how many windows there are since and how many are needed. A proposal stays stored after --accept while withdrawn figures remain on record.
 --days   skip transcripts not modified in n days (default 60; 0 = all).`;
 
 export function main(argv = process.argv.slice(2), opts = {}) {
