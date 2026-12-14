@@ -117,13 +117,13 @@ const SHAPE = {
   sonnet: { out: 1e6, cw5: 3e6, cw1: 0, cr: 150e6 },
   opus: { out: 3e6, cw5: 2e6, cw1: 1e6, cr: 30e6 },
   haiku: { out: 2e6, cw5: 12e6, cw1: 0, cr: 20e6 },
-  fable: { out: 1e5, cw5: 5e5, cw1: 5e5, cr: 3e6 },
+  fable: { out: 6e5, cw5: 3e6, cw1: 3e6, cr: 18e6 }, // about 7% of a window's units: enough use to be fitted
 };
 const PER_DAY = { sonnet: 3, opus: 2, haiku: 2, fable: 1 };
-const MIX = [{ sonnet: 1, opus: 0.3, haiku: 0.5, fable: 1 }, { sonnet: 0.8, opus: 1.4, haiku: 1.5, fable: 0.3 }, { sonnet: 0.6, opus: 0.8, haiku: 1, fable: 1.5 }, { sonnet: 0.9, opus: 1.8, haiku: 0.4, fable: 0.6 }];
+const MIX = [{ sonnet: 1, opus: 0.3, haiku: 0.5, fable: 1 }, { sonnet: 0.8, opus: 1.4, haiku: 1.5, fable: 0.3 }, { sonnet: 0.6, opus: 0.8, haiku: 1, fable: 1.5 }, { sonnet: 0.9, opus: 1.8, haiku: 0.4, fable: 0.6 }, { sonnet: 0.7, opus: 1.1, haiku: 1.2, fable: 1.2 }, { sonnet: 1.1, opus: 0.6, haiku: 0.8, fable: 0.8 }];
 function history({ dense = false } = {}) {
   const rand = lcg(7);
-  const resets = ['2026-10-09T16:00:00.000Z', '2026-10-16T16:00:00.000Z', '2026-10-23T16:00:00.000Z', '2026-10-30T16:00:00.000Z'];
+  const resets = ['2026-09-25T16:00:00.000Z', '2026-10-02T16:00:00.000Z', '2026-10-09T16:00:00.000Z', '2026-10-16T16:00:00.000Z', '2026-10-23T16:00:00.000Z', '2026-10-30T16:00:00.000Z'];
   const reqs = [];
   const readings = [];
   let n = 0;
@@ -209,7 +209,7 @@ test('calibrator: recovers the known weights and units per 1% from a synthetic h
     assert.equal(out.result.enough, true);
     // distinct readings: the history's readings once each (one was in both files, one more in the statusLine shape)
     assert.equal(out.sources.readings, s.h.readings.length);
-    assert.equal(out.result.windows.length, 4);
+    assert.equal(out.result.windows.length, 6);
     for (const [a, w] of Object.entries(TRUE_W)) {
       assert.ok(Math.abs(m[a].weight - w) / w < 0.1, `${a}: ${m[a].weight} against ${w}`);
       assert.ok(m[a].interval[0] <= m[a].weight && m[a].weight <= m[a].interval[1], `${a} interval holds the estimate`);
@@ -232,7 +232,7 @@ test('calibrator: a window whose meter went down is left out and named; the prin
     assert.ok(Math.abs(out.result.models.opus.weight - TRUE_W.opus) / TRUE_W.opus < 0.1);
     const text = runScript('scripts/calibrate-weights.mjs', ['--projects', s.projects, '--samples', s.samples, '--boot', '100'], { timeout: 60000 });
     assert.equal(text.status, 0);
-    assert.match(text.stdout, /^Plan weights fit: \d+ weekly readings in 4 windows/m);
+    assert.match(text.stdout, /^Plan weights fit: \d+ weekly readings in 6 windows/m);
     assert.match(text.stdout, /Left out: window ending 2026-11-06T16:00Z .*meter went down 80 -> 3/);
     assert.match(text.stdout, /^opus +1\.\d\d +\[/m);
     assert.match(text.stdout, /Units per 1% of the weekly limit \(Sonnet-priced\): \d\d\.\d \[/);
