@@ -43,6 +43,7 @@ console.log(`cache-ttl — subagent prompt-cache TTL analysis (last ${result.win
 console.log(`generated: ${result.generatedAt}`);
 console.log(`experiment projects: ${result.experimentProjects.included ? 'INCLUDED (--include-experiments)' : `${result.experimentProjects.excludedProjects} excluded (bench / system-temp-dir projects; --include-experiments counts them)`}`);
 console.log(`files scanned:${result.filesScanned.main} main, ${result.filesScanned.subagent} subagent${result.scope.sentence ? ` (${result.scope.sentence})` : ''}`);
+if (result.notRead && result.notRead.files > 0) console.log(result.notRead.sentence);
 console.log(`subagent requests in window: ${result.subagentRequestsScanned}  |  main-session requests in window: ${result.mainRequestsScanned}`);
 console.log('');
 

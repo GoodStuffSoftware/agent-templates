@@ -1446,17 +1446,30 @@ try {
 // scout, and a slow signal that blocks the quiet-day fast path defeats the point
 // of it. When the time limit hits, the days the unread files could still add to
 // are "unknown" (not a signal) and the signal text names what was left out.
+// Tests only: AGENT_COMPANION_TEST_UNREADABLE lists path pieces; a transcript whose path holds one fails to read, as an unreadable file does.
+const testUnreadable = (process.env.AGENT_COMPANION_TEST_UNREADABLE || '').split('|').filter(Boolean);
 try {
   const coverage = await telemetryCoverage({
     days: daysArg, maxMs: 60000,
     partialRatio: opt('coverage_partial_ratio', 0.5),
+    ...(testUnreadable.length ? { reader: (f, o) => { if (testUnreadable.some((x) => f.includes(x))) throw new Error('EACCES'); return readLines(f, o); } } : {}),
   });
   const bad = coverage.days.filter((d) => d.status === 'silent' || d.status === 'partial');
+  // What the check could not see is said whenever there is any of it, not only next to a bad day: files that could not be
+  // read ("N files not read", named), files the limits left out, and the days those make unknown.
+  const unseen = [];
+  if (coverage.scope && coverage.scope.sentence) unseen.push(`transcripts ${coverage.scope.sentence}`);
+  if (coverage.notRead && coverage.notRead.files > 0) unseen.push(coverage.notRead.sentence);
+  if (coverage.unknownDays > 0) unseen.push(`${coverage.unknownDays} day(s) unknown`);
+  const unseenText = unseen.length ? ` (${unseen.join('; ')})` : '';
   if (bad.length) {
     const label = bad.map((d) => `${d.day}(${d.status})`).join(', ');
     sig('enforcement_silent',
-      `${bad.length} day(s) in the last ${daysArg} had spawns but no guard telemetry: ${label}`
-      + (coverage.scope && coverage.scope.sentence ? ` (transcripts ${coverage.scope.sentence}; ${coverage.unknownDays} day(s) unknown)` : ''),
+      `${bad.length} day(s) in the last ${daysArg} had spawns but no guard telemetry: ${label}${unseenText}`,
+      'telemetry-coverage');
+  } else if (unseen.length) {
+    sig('enforcement_unchecked',
+      `no day in the last ${daysArg} showed a silent guard in what was read, but the check did not see everything${unseenText}`,
       'telemetry-coverage');
   }
 } catch { /* coverage check unreadable: not a signal, does not block the scout */ }

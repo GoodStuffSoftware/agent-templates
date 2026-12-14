@@ -183,9 +183,9 @@ export function discoverFiles(root, { sinceMs = -Infinity, maxFiles = 20000, max
   const main = [];
   const subagent = [];
   for (const f of files) {
-    if (f.kind === 'main') main.push({ path: f.path, project: f.project, mtimeMs: f.mtimeMs });
+    if (f.kind === 'main') main.push({ path: f.path, project: f.project, mtimeMs: f.mtimeMs, size: f.size });
     else if (f.kind === 'subagent') {
-      subagent.push({ path: f.path, project: f.project, agentType: f.agentType, declaredModel: f.declaredModel, mtimeMs: f.mtimeMs });
+      subagent.push({ path: f.path, project: f.project, agentType: f.agentType, declaredModel: f.declaredModel, mtimeMs: f.mtimeMs, size: f.size });
     }
   }
   return { main, subagent, truncated, disc };
@@ -606,6 +606,7 @@ export async function computeCacheTtl({
   crossFileDedup = true,
   includeExperiments = false,
   tmp = tmpdir(),
+  reader = readTranscript, // injected by tests only: a stand-in that fails on chosen files
 } = {}) {
   const nowMs = now.getTime();
   const windowStartMs = nowMs - days * 86400000;
@@ -616,16 +617,12 @@ export async function computeCacheTtl({
     ? discoverFiles(rootDir, { sinceMs: windowStartMs, maxFiles, maxBytes })
     : { main: [], subagent: [], truncated: false, disc: null };
   const { truncated } = discovered;
-  const scope = readScope(discovered.disc);
   // The verdict is not withheld when files were left out: it says which days
   // and how much of the data it rests on. The files are the newest, so the data
   // runs from the oldest file read (its modification day) to now.
   const readMtimes = [...discovered.main, ...discovered.subagent].map((f) => f.mtimeMs);
   const oldestReadMs = readMtimes.length ? Math.min(...readMtimes) : null;
   const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
-  const basis = scope.leftOut && oldestReadMs !== null
-    ? `Based on files modified ${dayOf(oldestReadMs)} to ${dayOf(nowMs)} of the last ${days} days (${scope.sentence}).`
-    : '';
   const excludedProjects = new Set();
   const keep = (f) => {
     if (includeExperiments || !isExperimentProject(f.project, { tmp })) return true;
@@ -656,14 +653,31 @@ export async function computeCacheTtl({
   // the max usage over its copies.
   let crossFileDuplicatesSkipped = 0;
   const loaded = [];
+  // A file that could not be read is NOT counted as read: it is listed in notRead and named in the output. The shared line
+  // reader (read via readTranscript) reports a file it cannot open either by throwing or by yielding no bytes of a file that
+  // has some; both count here.
+  const notRead = [];
   const load = async (f, kind, agentType) => {
     try {
-      loaded.push({ result: await readTranscript(f.path, { kind, agentType }), mtimeMs: f.mtimeMs, kind, agentType });
-    } catch { /* unreadable: skip */ }
+      const result = await reader(f.path, { kind, agentType });
+      if (f.size > 0 && !(result && result.stats && result.stats.bytes > 0)) { notRead.push(f); return; }
+      loaded.push({ result, mtimeMs: f.mtimeMs, kind, agentType });
+    } catch { notRead.push(f); }
   };
   for (const f of subagent) await load(f, 'subagent', f.agentType);
   for (const f of main) await load(f, 'main', null);
   const crossFile = crossFileDedup ? resolveCrossFile(loaded) : null;
+  const notReadBytes = notRead.reduce((n, f) => n + (f.size || 0), 0);
+  // The scope sentence is about what the file and byte caps left out; a file that failed was attempted but is not counted as read.
+  const scope = readScope(discovered.disc);
+  scope.readFiles -= notRead.length;
+  scope.readBytes -= notReadBytes;
+  const notReadSentence = notRead.length
+    ? `${notRead.length.toLocaleString('en-US')} file${notRead.length === 1 ? '' : 's'} not read: ${notRead.slice(0, 5).map((f) => f.path).join(', ')}${notRead.length > 5 ? `, and ${notRead.length - 5} more` : ''}`
+    : '';
+  const basis = scope.leftOut && oldestReadMs !== null
+    ? `Based on files modified ${dayOf(oldestReadMs)} to ${dayOf(nowMs)} of the last ${days} days (${scope.sentence}${notReadSentence ? `; ${notReadSentence}` : ''}).`
+    : (notReadSentence ? `${notReadSentence}.` : '');
   const rowsOf = (kind) => loaded.filter((l) => l.kind === kind).map((l) => ttlRowsOf(l.result, { kind, agentType: l.agentType }));
 
   for (const reqs of rowsOf('subagent')) {
@@ -793,6 +807,7 @@ export async function computeCacheTtl({
     filesScanned: { main: main.length, subagent: subagent.length },
     truncated,
     scope,
+    notRead: { files: notRead.length, paths: notRead.map((f) => f.path), sentence: notReadSentence },
     verdictBasis: basis,
     subagentRequestsScanned,
     mainRequestsScanned,

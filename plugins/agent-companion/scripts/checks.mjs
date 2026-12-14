@@ -1138,7 +1138,8 @@ const telemetryCoverageCheck = {
       const unknown = result.days.filter((d) => d.status === 'unknown').map((d) => d.day);
       findings.push(`transcripts ${result.scope.sentence}: ${unknown.length} day(s) unknown (may be undercounted)${unknown.length ? `: ${unknown.join(', ')}` : ''}`);
     }
-    return { status: bad.length ? 'warn' : 'ok', findings, data: result };
+    if (result.notRead && result.notRead.files > 0) findings.push(result.notRead.sentence);
+    return { status: bad.length || (result.notRead && result.notRead.files > 0) ? 'warn' : 'ok', findings, data: result };
   },
 };
 
@@ -1558,8 +1559,12 @@ const cacheTtlCheck = {
     if (result.subagentsAlreadyWriting1h) {
       findings.push(alreadyWriting1hNote(result.subagentWrite1hMTok));
     }
+    // The 30-day window is read under a file and byte cap (the newest files). A measured full read of 7 days took over the
+    // memory limit and gave the same verdict, so the cap stays and the sentence names what it left out; that alone is not a
+    // warning. A file that could not be read is: it is named, and the result warns.
     if (result.scope && result.scope.sentence) findings.push(`transcripts ${result.scope.sentence}: numbers rest on the newest files only`);
-    return { status: result.truncated ? 'warn' : 'ok', findings, data: result };
+    if (result.notRead && result.notRead.files > 0) findings.push(result.notRead.sentence);
+    return { status: result.notRead && result.notRead.files > 0 ? 'warn' : 'ok', findings, data: result };
   },
 };
 
