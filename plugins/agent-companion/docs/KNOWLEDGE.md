@@ -216,7 +216,7 @@ How the list is built (`scripts/lib/knowledge-repeats.mjs`):
 - Each item has a short key, up to three reports, the number of leads and reports, first and last date, projects, a likely cost per week and a suggested permanent fix.
 - An item is marked `operator only` when one of its reports names a way past a guard, or when at least half of them are about a guard, hook or permission.
 - The cost is reports per week times 0.13 units, shown as a share of one account's weekly limit (28.6 units are 1%). A log younger than 28 days counts over its own age, at least one week. Both numbers were measured by the maintainer on 2026-12-13 over 14 days of transcripts on one Windows machine. The figure is a lower bound: most cases of a mistake are never reported.
-- The weekly background run (`scripts/weekly-ledger-run.mjs`) writes `<state>/ledger/repeats-<date>.json` and then starts the feature ledger. A failure in the list never stops the ledger. The session that starts the run does not wait for it, and nothing is printed into a session.
+- The weekly background run (`scripts/weekly-ledger-run.mjs`) writes `<state>/ledger/repeats-<date>.json` and then starts the feature ledger. A failure in the list never stops the ledger, and a failed run writes nothing. The session that starts the run does not wait for it, and nothing is printed into a session.
 
 Commands:
 
@@ -229,5 +229,7 @@ node scripts/knowledge.mjs archive-lessons [--apply | --undo] [--store <file>]
 `repeats --fixed` records a permanent fix in `knowledge-fixes.jsonl` beside the log. A fixed item leaves the list. It comes back, marked "came back after the fix of <date>", when two leads report it again later. The last line of the list says how many fixes are recorded.
 
 `archive-lessons` moves every record with `source.by` set to `agent` out of the rule store into the log, whatever its status. Without a flag it is a dry run that prints counts and sizes. `--apply` first writes a backup folder next to the store, then moves the records; the other records stay exactly as they are. `--undo` puts them back and keeps everything added since. Use `--store <file>` to try it on a copy.
+
+A missing log or fixes file counts as no data. A file that exists but cannot be read (locked, no permission, a folder in its place) is named with its error code, the command exits 1, and nothing is written or moved: `repeats` prints no list, `repeats --fixed` records no fix, and `archive-lessons` makes no backup folder and changes no file.
 
 Rule for this part: if the list has led to no permanent fix within four weeks of the release of 0.36.20, the capture part is removed too, including the `LESSON:` line in worker briefs.

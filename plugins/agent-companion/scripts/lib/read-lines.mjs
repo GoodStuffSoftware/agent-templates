@@ -13,7 +13,7 @@
 //   - Unlike the tail readers in the hooks, an error is NOT swallowed: opening or reading can throw, and the caller decides what a
 //     file it could not read means. The file is closed in every case.
 // `info.bytes` is the number of bytes read so far.
-import { openSync, readSync, closeSync } from 'node:fs';
+import { openSync, readSync, closeSync, readFileSync } from 'node:fs';
 
 export const DEFAULT_CHUNK_BYTES = 1 << 20;
 
@@ -74,4 +74,24 @@ export function unreadNote(unread, { names = true, max = 5 } = {}) {
   if (!n) return '';
   const list = names ? `: ${unread.slice(0, max).map((u) => String(u.file).split(/[\\/]/).pop()).join(', ')}${n > max ? `, and ${n - max} more` : ''}` : '';
   return `${n} ${n === 1 ? 'file' : 'files'} not read${list}`;
+}
+
+// The unread files of a run that must not write on partial data, as one line: "1 file not read: knowledge-lessons.jsonl (EISDIR)".
+// Names and error codes, at most `max` of them.
+export function unreadWhy(unread, { max = 5 } = {}) {
+  const n = Array.isArray(unread) ? unread.length : 0;
+  if (!n) return '';
+  const list = unread.slice(0, max).map((u) => `${String(u.file).split(/[\\/]/).pop()} (${u.why})`).join(', ');
+  return `${n} ${n === 1 ? 'file' : 'files'} not read: ${list}${n > max ? `, and ${n - max} more` : ''}`;
+}
+
+// A file that exists but cannot be read is added to `unread`; a missing file is not. For a file whose bytes are not wanted here, only
+// whether it can be read (the rule store, which the store reader takes for "missing" on any error).
+export function checkReadable(path, unread) {
+  try { readFileSync(path); } catch (e) {
+    if (e && e.code === 'ENOENT') return true;
+    if (Array.isArray(unread)) unread.push({ file: path, why: (e && (e.code || e.message)) || 'read error' });
+    return false;
+  }
+  return true;
 }

@@ -1,7 +1,7 @@
 // repeats: the repeat list. Lessons that two or more lead sessions reported, from the lesson log, at most ten, with a suggested permanent fix.
 import { logPathFor } from '../../../hooks/lib/knowledge-lesson-log.mjs';
 import { knowledgePath } from '../../../hooks/lib/knowledge-store.mjs';
-import { WINDOW_DAYS, repeatsFromFiles, recordFix, renderRepeats } from '../knowledge-repeats.mjs';
+import { WINDOW_DAYS, repeatsFromFiles, recordFix, renderRepeats, UnreadError } from '../knowledge-repeats.mjs';
 
 const USAGE = 'repeats [--days n] [--json] [--store <file>] | repeats --fixed <key> --how "<what was done>"';
 
@@ -21,7 +21,8 @@ export const command = {
       out(json ? JSON.stringify(r.fix) : `recorded the fix for ${r.fix.key}: it leaves the list, and comes back marked if two leads report it again`);
       return 0;
     }
-    const res = repeatsFromFiles({ logFile, days });
+    let res;
+    try { res = repeatsFromFiles({ logFile, days }); } catch (e) { if (e instanceof UnreadError) { err(`repeats: ${e.message}`); return 1; } throw e; }
     out(json ? JSON.stringify(res, null, 2) : renderRepeats(res));
     return 0;
   },
