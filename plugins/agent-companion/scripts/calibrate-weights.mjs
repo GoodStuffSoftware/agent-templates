@@ -643,16 +643,28 @@ export const isHandSet = (cur) => inForce(cur).handSet;
 // which a fit over the whole run would carry along, do not pull it. `windows` is the length of the whole run; `windowsFrom` is where the
 // windows behind the figure begin (the ordinary fit then uses windows from there on only).
 // Returns { apply: false, reason } or { apply: true, value, interval, n, windows, from, to, windowsFrom }.
+// A change that is visible but not yet lasting (the newest counting windows lie on one side, fewer than MIN_LASTING_WINDOWS of them) comes
+// back as { apply: false, reason, seen: { from, windows, need, side } }: `from` is when the first of those windows opened; only when counting
+// windows from before them lie on another side (with none, nothing is carried along and the ordinary fit judges as it always did). A fit over all the
+// windows would then average weeks from both sides of the change, so callers propose nothing for a figure with `seen` (see changeSeenSentence).
 export function lastingChange(figures, cur) {
   const f = inForce(cur);
   if (!f.value) return { apply: false, reason: 'no figure in force to compare with' };
   const wins = figures.filter((w) => w.counts && Date.parse(w.opened) > f.after);
-  if (wins.length < MIN_LASTING_WINDOWS) return { apply: false, reason: `only ${wins.length} counting window(s) opened since the figure in force (need ${MIN_LASTING_WINDOWS})` };
   const side = (w) => (w.value < f.lo ? -1 : w.value > f.hi ? 1 : 0);
-  const s = side(wins[wins.length - 1]);
+  const s = wins.length ? side(wins[wins.length - 1]) : 0;
   const run = [];
   if (s !== 0) for (let i = wins.length - 1; i >= 0 && side(wins[i]) === s; i--) run.unshift(wins[i]);
-  if (run.length < MIN_LASTING_WINDOWS) return { apply: false, reason: `the latest ${MIN_LASTING_WINDOWS} windows do not all lie on one side of the figure in force, outside its interval and more than ${MIN_DISAGREEMENT * 100}% from it (run of ${run.length})` };
+  if (run.length < MIN_LASTING_WINDOWS) {
+    // Only a change when counting windows from the other side of the run exist too (any date: a fit over the windows would carry them along).
+    const first = run.length ? Date.parse(run[0].opened) : NaN;
+    const mixed = run.length > 0 && figures.some((w) => w.counts && Date.parse(w.opened) < first && side(w) !== s);
+    const seen = mixed ? { from: run[0].opened, windows: run.length, need: MIN_LASTING_WINDOWS, side: s } : undefined;
+    const reason = wins.length < MIN_LASTING_WINDOWS
+      ? `only ${wins.length} counting window(s) opened since the figure in force (need ${MIN_LASTING_WINDOWS})`
+      : `the latest ${MIN_LASTING_WINDOWS} windows do not all lie on one side of the figure in force, outside its interval and more than ${MIN_DISAGREEMENT * 100}% from it (run of ${run.length})`;
+    return { apply: false, reason, ...(seen ? { seen } : {}) };
+  }
   const latest = run.slice(-MIN_LASTING_WINDOWS);
   const v = latest.map((w) => w.value).sort((x, y) => x - y);
   const mid = v.length >> 1;
@@ -731,6 +743,8 @@ const r1 = (v) => Math.round(v * 10) / 10;
 // zero, and no transcript was left unread (main). Units per 1% (the default figure and each account's) only become a PROPOSAL, stored in
 // the state folder; `--accept <figure>` puts a stored one in force. Every figure gets a verdict: kept, changed or proposed, and why.
 const lastingWhy = (lc) => `lasting change: ${lc.windows} windows (${lc.from.slice(0, 10)} to ${lc.to.slice(0, 10)}) on one side of the value in force`;
+// The one sentence for a change that is visible but not yet lasting (lastingChange's `seen`): said in the run's output, no limit proposed.
+const changeSeenSentence = (seen, value) => `a change of the limit was seen from ${String(seen.from).slice(0, 10)}, with ${seen.windows} counting window(s) since and ${seen.need} needed: no new limit is proposed and the one in force (${value}) stays`;
 const excludes = (iv, v) => Array.isArray(iv) && iv.length === 2 && Number.isFinite(v) && (v < iv[0] || v > iv[1]);
 
 export function weightVerdict(m, curWeight, windows) {
@@ -778,11 +792,11 @@ export function applyPlan(result, current = planWeights(), today = new Date().to
   const curU = current.unitsPerPercent;
   const lc = Array.isArray(result.perWindow) ? lastingChange(result.perWindow, curU) : { apply: false, reason: 'no per-window figures' };
   const held = ordinaryHeld(result.perWindow, curU);
-  const vu = lc.apply ? { apply: true, reason: lastingWhy(lc) } : isHandSet(curU) ? { apply: false, reason: `set by hand (status ${curU.status}): only a lasting change replaces it (${lc.reason})` } : held ? { apply: false, reason: held } : rateVerdict(result.upp, curU?.value);
+  const vu = lc.apply ? { apply: true, reason: lastingWhy(lc) } : lc.seen ? { apply: false, reason: changeSeenSentence(lc.seen, curU?.value), changeSeen: lc.seen } : isHandSet(curU) ? { apply: false, reason: `set by hand (status ${curU.status}): only a lasting change replaces it (${lc.reason})` } : held ? { apply: false, reason: held } : rateVerdict(result.upp, curU?.value);
   decisions.push({ what: 'unitsPerPercent', kind: vu.apply ? 'proposed' : 'kept', ...vu });
   if (lc.apply) {
     const entry = lastingEntry(lc, curU, today, 'the default figure');
-    proposals.push({ figure: 'default', old: curU.value, new: entry.value, range: entry.interval, windows: lc.windows, why: lastingWhy(lc), entry });
+    proposals.push({ figure: 'default', old: curU.value, new: entry.value, range: entry.interval, windows: lc.windows, windowsFrom: lc.windowsFrom, why: lastingWhy(lc), entry });
     lasting.push({ what: 'unitsPerPercent', account: null, old: curU.value, new: entry.value, windows: lc.windows, from: lc.from, to: lc.to });
   } else if (vu.apply) {
     const entry = { value: r1(result.upp.value), interval: result.upp.interval.map(r1), status: 'measured', date: today, n: result.upp.n, source };
@@ -817,8 +831,12 @@ export function applyAccountPlan(accounts, current = planWeights(), today = new 
     if (lc.apply) { // a lasting change replaces what is in force, hand-set or measured
       const entry = lastingEntry(lc, inF, today, `account ${acct.slice(0, 8)}`);
       decisions.push({ what, kind: 'proposed', apply: true, reason: lastingWhy(lc) });
-      proposals.push({ figure: `account:${acct}`, old: inF.value, new: entry.value, range: entry.interval, windows: lc.windows, why: lastingWhy(lc), entry });
+      proposals.push({ figure: `account:${acct}`, old: inF.value, new: entry.value, range: entry.interval, windows: lc.windows, windowsFrom: lc.windowsFrom, why: lastingWhy(lc), entry });
       lasting.push({ what, account: acct.slice(0, 8), old: inF.value, new: entry.value, windows: lc.windows, from: lc.from, to: lc.to });
+      continue;
+    }
+    if (lc.seen) { // the limit changed, but not for long enough to call it lasting: a fit over all windows would average both sides of the change
+      decisions.push({ what, kind: 'kept', apply: false, reason: changeSeenSentence(lc.seen, inF.value), changeSeen: lc.seen });
       continue;
     }
     const held = inF.basis === 'account' ? ordinaryHeld(a.perWindow, inF) : null; // an account without its own entry is compared with the default: its figure comes from this run
@@ -845,22 +863,51 @@ export const proposalFile = () => join(stateRoot(), 'state', 'plan-weights-propo
 // Replaces any earlier proposal; with nothing to propose the old one is removed (it described an older fit). Returns the file, or null.
 // The model weights in force when the limits were fitted ({ alias: weight }); a limit belongs to those weights.
 export const weightsOf = (current) => Object.fromEntries(Object.entries(current.models || {}).filter(([, m]) => typeof m?.weight === 'number').map(([k, m]) => [k, m.weight]));
-export function storeProposal(items, { now = new Date(), file = proposalFile(), weights = {} } = {}) {
-  if (!items.length) { try { unlinkSync(file); } catch { /* none */ } return null; }
+// A figure the earlier stored proposal held and this run no longer proposes (or proposes with another value) is not simply dropped: it is
+// recorded under `superseded` with the reason, so that --accept refuses it and says why. `decisions`: this run's verdicts (their reasons).
+export function supersededBy(items, { file = proposalFile(), decisions = [], now = new Date() } = {}) {
+  let prev = null;
+  try { prev = JSON.parse(readFileSync(file, 'utf8')); } catch { /* none */ }
+  if (!prev || typeof prev !== 'object') return [];
+  const day = now.toISOString().slice(0, 10);
+  const keep = (Array.isArray(prev.superseded) ? prev.superseded : []).filter((x) => x && typeof x.figure === 'string' && !items.some((i) => i.figure === x.figure) && (now - Date.parse(x.date)) / 86_400_000 <= PROPOSAL_MAX_DAYS);
+  for (const old of Array.isArray(prev.items) ? prev.items : []) {
+    const now1 = items.find((i) => i.figure === old.figure);
+    if (now1 && now1.new === old.new && now1.old === old.old) continue;
+    const d = decisions.find((x) => x.what === (old.figure === 'default' ? 'unitsPerPercent' : `unitsPerPercentByAccount.${old.figure.slice('account:'.length)}`));
+    const why = now1 ? `it now proposes ${now1.new} instead of ${old.new}` : `it proposes no limit for it${d?.reason ? `: ${d.reason}` : ''}`;
+    keep.push({ figure: old.figure, was: old.new, date: day, reason: `the run of ${day} supersedes this proposal: ${why}` });
+  }
+  return keep;
+}
+export function storeProposal(items, { now = new Date(), file = proposalFile(), weights = {}, superseded = [] } = {}) {
+  if (!items.length && !superseded.length) { try { unlinkSync(file); } catch { /* none */ } return null; }
   mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify({ version: 1, date: now.toISOString(), weights, items }, null, 2)}\n`);
+  writeFileSync(tmp, `${JSON.stringify({ version: 1, date: now.toISOString(), weights, items, ...(superseded.length ? { superseded } : {}) }, null, 2)}\n`);
   renameSync(tmp, file);
-  return file;
+  return items.length ? file : null;
 }
 
 export const acceptCommand = (items) => `node scripts/calibrate-weights.mjs --accept ${items.map((i) => (i.figure === 'default' ? 'default' : `account:${i.figure.slice('account:'.length, 'account:'.length + 8)}`)).join(',')}`;
+
+// The typed weekly limit that still wins for a figure's account (weeklyLimitAt resolves it: the account's limitChanges at today's date, its
+// base limit, or the option), as { typedLimit } or {}. The default figure belongs to the account in use. Never parses settings itself.
+export function typedFor(figure, value) {
+  try {
+    const r = weeklyLimitAt({ account: figure === 'default' ? (currentAccount() ?? null) : figure.slice('account:'.length) });
+    return r && r.source === 'typed' ? { typedLimit: r.limit, typedVia: r.via, measuredLimit: Math.round(100 * (value || 0) * 1e6) / 1e6 } : {};
+  } catch { return {}; }
+}
+const typedStays = (n) => `the typed limit of ${n} still applies, so nothing changes until the typed limit is changed or removed`;
 
 // Writes exactly the stored entries of the named figures, with no refit. Refuses (writing nothing) when there is no proposal, a figure is
 // not in it, the value in force or a model weight changed since, or the proposal is older than PROPOSAL_MAX_DAYS. Returns { ok, reason?, accepted?, file? }.
 export function acceptProposal(names, { current = planWeights(), now = Date.now(), file = proposalFile(), target } = {}) {
   let prop = null;
   try { prop = JSON.parse(readFileSync(file, 'utf8')); } catch { /* none */ }
+  const sup = (n) => (Array.isArray(prop?.superseded) ? prop.superseded : []).find((x) => x.figure === n || (n.startsWith('account:') && n.length >= 'account:'.length + 4 && x.figure.toLowerCase().startsWith(n.toLowerCase())));
+  for (const n of names) { const x = sup(n); if (x && !(Array.isArray(prop.items) && prop.items.some((i) => i.figure === x.figure))) return { ok: false, reason: `${n} is not acceptable: ${x.reason}; run --apply again if you want a fresh proposal` }; }
   if (!prop || !Array.isArray(prop.items) || !prop.items.length) return { ok: false, reason: 'there is no stored proposal: run calibrate-weights.mjs --apply first' };
   if (!names.length) return { ok: false, reason: `name the figures to accept: ${prop.items.map((i) => i.figure.replace(/^account:(.{8}).*/, 'account:$1')).join(', ')}` };
   const ageDays = (now - Date.parse(prop.date)) / 86_400_000;
@@ -881,7 +928,7 @@ export function acceptProposal(names, { current = planWeights(), now = Date.now(
   const wrote = writeUserFile(patchOf(picked), target, { replace: true });
   const left = prop.items.filter((i) => !picked.includes(i));
   if (left.length) { prop.items = left; writeFileSync(file, `${JSON.stringify(prop, null, 2)}\n`); } else { try { unlinkSync(file); } catch { /* gone */ } }
-  return { ok: true, accepted: picked.map((i) => ({ figure: i.figure, old: i.old, new: i.new })), file: wrote };
+  return { ok: true, accepted: picked.map((i) => ({ figure: i.figure, old: i.old, new: i.new, ...typedFor(i.figure, i.entry?.value) })), file: wrote };
 }
 
 export function writeUserFile(patch, file = configFilePath('plan-weights.json', stateRoot()), { replace = false } = {}) { // where the file already is (config/ first, then the old top-level place); config/ when new
@@ -951,7 +998,7 @@ function printAccounts(accounts, accPlan, applying) {
   for (const [acct, a] of Object.entries(accounts)) {
     const d = accPlan.decisions.find((x) => x.what === `unitsPerPercentByAccount.${acct}`);
     const cur = unitsPerPercentFor({ account: acct });
-    const fit1 = a.enough ? `${a.upp.value.toFixed(1)} ${a.upp.interval ? `[${a.upp.interval[0].toFixed(1)}, ${a.upp.interval[1].toFixed(1)}]` : '-'} from ${a.n} readings in ${a.windows} windows` : `no fit (${a.n} usable readings in ${a.windows} windows)`;
+    const fit1 = a.enough && d?.changeSeen ? `no new figure (${a.n} readings in ${a.windows} windows, some from before the change)` : a.enough ? `${a.upp.value.toFixed(1)} ${a.upp.interval ? `[${a.upp.interval[0].toFixed(1)}, ${a.upp.interval[1].toFixed(1)}]` : '-'} from ${a.n} readings in ${a.windows} windows` : `no fit (${a.n} usable readings in ${a.windows} windows)`;
     console.log(`Account ${acct.slice(0, 8)}: units per 1% ${fit1}; in force ${cur.value} (${cur.basis}); ${d ? `${wordOf(d, applying)}: ${d.reason}` : 'kept: no fit'}${a.unattributedWindows ? `; ${a.unattributedWindows} window(s) left out as unattributed (the switch time inside them is unknown)` : ''}.`);
   }
 }
@@ -974,17 +1021,18 @@ function pooledRows(accts, readings, reqs, history, since) {
 }
 
 const proposalOut = (items, file) => ({ inForce: false, stored: file, items: items.map(({ entry, ...rest }) => rest), ...(items.length ? { acceptCommand: acceptCommand(items) } : {}) });
-function printProposal(items, file, applying) {
-  if (!items.length) { console.log(applying ? 'No units per 1% is proposed (an earlier stored proposal, if any, was removed).' : 'No units per 1% would be proposed.'); return; }
-  if (applying) console.log(`Proposed, not in force. Stored in ${file}. To put it in force: ${acceptCommand(items)}`);
-  else console.log('Run again with --apply to store this as a proposal (it stays out of force until you accept it).');
+function printProposal(items, file, applying, typed = []) {
+  const note = typed.length ? ` Note: ${typed.map((n) => `${n.account ? `account ${n.account}: ` : ''}${typedStays(n.typedLimit)}`).join('; ')}.` : '';
+  if (!items.length) { console.log(applying ? 'No units per 1% is proposed (an earlier stored proposal, if any, can no longer be accepted).' : 'No units per 1% would be proposed.'); return; }
+  if (applying) console.log(`Proposed, not in force. Stored in ${file}. To put it in force: ${acceptCommand(items)}${note}`);
+  else console.log(`Run again with --apply to store this as a proposal (it stays out of force until you accept it).${note}`);
 }
 
 function acceptMain(argv) {
   const names = (argOf(argv, '--accept') || '').split(',').map((s) => s.trim()).filter(Boolean);
   const r = acceptProposal(names);
   if (argv.includes('--json')) console.log(JSON.stringify(r, null, 2));
-  else if (r.ok) for (const a of r.accepted) console.log(`Accepted ${a.figure === 'default' ? 'the default figure' : `account ${a.figure.slice(8, 16)}`}: ${a.old} -> ${a.new}, written to ${r.file}.`);
+  else if (r.ok) for (const a of r.accepted) console.log(`Accepted ${a.figure === 'default' ? 'the default figure' : `account ${a.figure.slice(8, 16)}`}: ${a.old} -> ${a.new}, written to ${r.file}.${a.typedLimit ? ` Stored, but ${typedStays(a.typedLimit)}.` : ''}`);
   else console.log(`Nothing was written: ${r.reason}.`);
   return r.ok ? 0 : 2;
 }
@@ -994,7 +1042,8 @@ const HELP = `usage: node calibrate-weights.mjs [--apply] [--json] [--projects <
 \nWithout a flag: prints the fit and what --apply would do; writes nothing.
 --apply  writes a model weight only when a range from at least 5 whole weekly windows leaves out the value in force, the model has enough use and no transcript was left unread.
          Units per 1% (default and per account) is only stored as a proposal; a run that changes a weight stores none.
---accept puts exactly the stored limits in force. It refuses, writing nothing, when there is no proposal, the figure is not in it, the value in force or a model weight changed since, or the proposal is older than 14 days.
+--accept puts exactly the stored limits in force. It refuses, writing nothing, when there is no proposal, the figure is not in it, a later run no longer proposes it (it says why), the value in force or a model weight changed since, or the proposal is older than 14 days. When a typed weekly limit applies to the account it says so: the typed limit still wins.
+A limit is fitted only on windows since the account's last lasting change. A change seen in fewer than 3 counting windows proposes nothing: the output says from when, how many windows there are since and how many are needed.
 --days   skip transcripts not modified in n days (default 60; 0 = all).`;
 
 export function main(argv = process.argv.slice(2), opts = {}) {
@@ -1052,7 +1101,7 @@ export function main(argv = process.argv.slice(2), opts = {}) {
   }
   // The weights apply themselves (only the ones applyPlan found safe); units per 1% is stored as a proposal and stays out of force.
   if (apply && plan.patch.models) out.written = writeUserFile({ models: plan.patch.models });
-  const proposalFileWritten = apply ? storeProposal(proposals.map((p) => ({ ...p })), { weights: weightsOf(current) }) : null;
+  const proposalFileWritten = apply ? storeProposal(proposals.map((p) => ({ ...p })), { weights: weightsOf(current), superseded: supersededBy(proposals, { decisions: [...plan.decisions, ...accPlan.decisions] }) }) : null;
   if (apply) out.proposal = proposalOut(proposals, proposalFileWritten);
   out.lasting = lastingReport([...plan.lasting, ...accPlan.lasting]);
   out.typedLimits = typedLimitNotes(patchOf(proposals), own);
@@ -1062,7 +1111,7 @@ export function main(argv = process.argv.slice(2), opts = {}) {
       console.log(`Not enough usable weekly readings to fit (${result.n} rows, need ${MIN_ROWS}; ${readings.length} readings found, ${scan.reqs.length} requests). No weight was changed.`);
       printAccounts(accounts, accPlan, apply);
       for (const n of out.typedLimits) console.log(typedLine(n));
-      if (apply) printProposal(proposals, proposalFileWritten, true);
+      if (apply) printProposal(proposals, proposalFileWritten, true, out.typedLimits);
     }
     return blockedApply ? 2 : proposalFileWritten ? 0 : 1;
   }
@@ -1094,7 +1143,7 @@ export function main(argv = process.argv.slice(2), opts = {}) {
   for (const n of out.typedLimits) console.log(typedLine(n));
   if (apply) console.log(out.written ? `Changed model weights written to ${out.written}.` : 'No model weight changed: no file written.');
   else if (scan.gaps.length === 0 && plan.patch.models) console.log('Run again with --apply to write the changed model weights.');
-  if (apply || (scan.gaps.length === 0 && proposals.length)) printProposal(proposals, proposalFileWritten, apply);
+  if (apply || (scan.gaps.length === 0 && proposals.length)) printProposal(proposals, proposalFileWritten, apply, out.typedLimits);
   return blockedApply ? 2 : 0;
 }
 
