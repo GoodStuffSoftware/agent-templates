@@ -15,7 +15,7 @@ import {
   _resetPlanWeightsForTests, unitsPerPercent, unitsPerPercentFor, currentRate, rateLabel, weeklyLimitUnits, allowanceNoteText,
 } from '../hooks/lib/plan-allowance.mjs';
 import { weeklyPlanUnits, budgetNoticeText } from '../hooks/lib/session-budget.mjs';
-import { fitRate, fitAccounts, applyAccountPlan, writeUserFile, dedupeReadings, readSamples } from '../scripts/calibrate-weights.mjs';
+import { fitRate, fitAccounts, applyAccountPlan, patchOf, writeUserFile, dedupeReadings, readSamples } from '../scripts/calibrate-weights.mjs';
 
 // UUID-shaped (the app record is matched as one) and built from one letter each, so no hex run sits in the source
 const uuidOf = (c) => `${c.repeat(8)}-${c.repeat(4)}-4${c.repeat(3)}-8${c.repeat(3)}-${c.repeat(12)}`;
@@ -362,35 +362,35 @@ const DAY = 24 * 3600e3;
 const T0 = Date.parse('2026-09-04T16:00:00.000Z');
 // Two accounts that alternate by day; sonnet only, 6 requests a day of ~30 plan units (output tokens x 5 x $2/MTok = out x 1e-5 units).
 // Each account's meter is units since its window opened / its own rate (A 10 units per 1%, B 20), its windows reset 2 days apart.
-function twoAccounts() {
+function twoAccounts(days = 23) { // 5 windows per account (the least for a range) need about 6 weeks
   const rate = { [A]: 10, [B]: 20 };
   const reset0 = { [A]: T0 + 7 * DAY, [B]: T0 + 9 * DAY };
   const acctOfDay = (d) => (d % 2 === 0 ? A : B);
   const reqs = [];
   let seed = 7;
   const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
-  for (let d = 0; d < 23; d++) for (let k = 0; k < 6; k++) reqs.push({ t: T0 + d * DAY + (k + 1) * 3 * 3600e3, fam: 'sonnet', in: 0, out: Math.round((20 + 20 * rnd()) * 1e5), cw5: 0, cw1: 0, cr: 0, acct: acctOfDay(d) });
+  for (let d = 0; d < days; d++) for (let k = 0; k < 6; k++) reqs.push({ t: T0 + d * DAY + (k + 1) * 3 * 3600e3, fam: 'sonnet', in: 0, out: Math.round((20 + 20 * rnd()) * 1e5), cw5: 0, cw1: 0, cr: 0, acct: acctOfDay(d) });
   const units = (q) => q.out * 1e-5;
   const readings = [];
-  for (let d = 0; d < 23; d++) {
+  for (let d = 0; d < days; d++) {
     const acct = acctOfDay(d);
     const t = T0 + d * DAY + 20 * 3600e3;
     const win = reset0[acct] + (t >= reset0[acct] ? Math.floor((t - reset0[acct]) / (7 * DAY)) + 1 : 0) * 7 * DAY; // the reset that ends this account's window
     const used = reqs.filter((q) => q.acct === acct && q.t >= win - 7 * DAY && q.t <= t).reduce((s, q) => s + units(q), 0);
     readings.push({ t, weekly: Math.round(used / rate[acct]), fable: null, fiveHour: null, resetMs: win, source: 'samples', acct });
   }
-  const history = Array.from({ length: 23 }, (_, d) => ({ at: new Date(T0 + d * DAY - (d === 0 ? 3600e3 : 0)).toISOString(), acct: acctOfDay(d) }));
+  const history = Array.from({ length: days }, (_, d) => ({ at: new Date(T0 + d * DAY - (d === 0 ? 3600e3 : 0)).toISOString(), acct: acctOfDay(d) }));
   return { reqs, readings, history };
 }
 
 test('calibration: a rate per account from tagged readings and the requests made while that account was signed in', () => {
-  const { reqs, readings, history } = twoAccounts();
+  const { reqs, readings, history } = twoAccounts(50);
   const r = fitAccounts(readings, reqs, history, { boot: 200 });
   assert.deepEqual(Object.keys(r).sort(), [A, B].sort());
   assert.ok(r[A].enough && r[B].enough, JSON.stringify(r));
   assert.ok(Math.abs(r[A].upp.value - 10) < 1.5, `A ${r[A].upp.value}`);
   assert.ok(Math.abs(r[B].upp.value - 20) < 3, `B ${r[B].upp.value}`);
-  assert.ok(r[A].windows >= 3 && r[B].windows >= 3, `${r[A].windows} ${r[B].windows}`);
+  assert.ok(r[A].windows >= 5 && r[B].windows >= 5, `${r[A].windows} ${r[B].windows}`);
   assert.ok(r[A].upp.interval[0] <= r[A].upp.value && r[A].upp.value <= r[A].upp.interval[1]);
   // an untagged reading is given to the account the history says was signed in
   const untagged = readings.map((x) => ({ ...x, acct: null, source: 'transcript' }));
@@ -422,33 +422,35 @@ test('calibration: a window that opened before the history began is not used; to
   assert.equal(fitRate([{ y: 5, U: { sonnet: 10, opus: 0, haiku: 0, fable: 0 } }]), null);
 });
 
-test('calibration --apply: writes each account\'s rate (with provenance) to the user file only with 3+ windows; a tighter interval replaces one', () => {
+test('calibration --apply: an account rate is only PROPOSED, and only with a range from 5+ windows that leaves out the value in force', () => {
   const fx = makeFixture();
   try {
-    const { reqs, readings, history } = twoAccounts();
+    const { reqs, readings, history } = twoAccounts(50);
     const accounts = fitAccounts(readings, reqs, history, { boot: 200 });
     const plan = applyAccountPlan(accounts, undefined, '2026-11-20');
-    assert.ok(plan.patch.unitsPerPercentByAccount[A] && plan.patch.unitsPerPercentByAccount[B], JSON.stringify(plan.decisions));
-    const e = plan.patch.unitsPerPercentByAccount[A];
+    assert.deepEqual(plan.patch, {}, 'nothing is written by the plan itself');
+    const prop = patchOf(plan.proposals);
+    assert.ok(prop.unitsPerPercentByAccount[A] && prop.unitsPerPercentByAccount[B], JSON.stringify(plan.decisions));
+    const e = prop.unitsPerPercentByAccount[A];
     assert.equal(e.status, 'measured');
     assert.equal(e.date, '2026-11-20');
     assert.match(e.source, /calibrate-weights\.mjs 2026-11-20: \d+ official weekly readings in \d+ windows of this account/);
-    const thin = applyAccountPlan({ [A]: { enough: true, n: 20, windows: 2, upp: { value: 10, interval: [9, 11] } } });
-    assert.match(thin.decisions[0].reason, /only 2 window/);
-    assert.equal(thin.patch.unitsPerPercentByAccount, undefined);
+    const thin = applyAccountPlan({ [A]: { enough: true, n: 20, windows: 2, upp: { value: 10, interval: null, windows: 2 } } });
+    assert.match(thin.decisions[0].reason, /no reliable range: 2 windows/);
+    assert.deepEqual(thin.proposals, []);
     const none = applyAccountPlan({ [A]: { enough: false, n: 3, windows: 1 } });
     assert.equal(none.decisions[0].apply, false);
-    // the same bar as the global fit: 3+ windows is not enough when the interval is wide or missing (a thin fit is shown, not written)
-    const wideNew = applyAccountPlan({ [A]: { enough: true, n: 40, windows: 5, upp: { value: 10, interval: [4, 30] } } });
-    assert.equal(wideNew.patch.unitsPerPercentByAccount, undefined);
-    assert.match(wideNew.decisions[0].reason, /not tighter than the default/);
-    const noInterval = applyAccountPlan({ [A]: { enough: true, n: 40, windows: 5, upp: { value: 10, interval: null } } });
-    assert.equal(noInterval.patch.unitsPerPercentByAccount, undefined);
-    const sharp = applyAccountPlan({ [A]: { enough: true, n: 40, windows: 5, upp: { value: 10, interval: [9.95, 10.05] } } });
-    assert.ok(sharp.patch.unitsPerPercentByAccount[A], 'relative width 1% against the default 1.4%: tighter, written');
+    // a wide range that holds the value in force (the default) proposes nothing; so does a missing range
+    const wideNew = applyAccountPlan({ [A]: { enough: true, n: 40, windows: 5, upp: { value: 10, interval: [4, 30], windows: 5 } } });
+    assert.deepEqual(wideNew.proposals, []);
+    assert.match(wideNew.decisions[0].reason, /fits the data/);
+    const noInterval = applyAccountPlan({ [A]: { enough: true, n: 40, windows: 5, upp: { value: 10, interval: null, windows: 5 } } });
+    assert.deepEqual(noInterval.proposals, []);
+    const sharp = applyAccountPlan({ [A]: { enough: true, n: 40, windows: 5, upp: { value: 10, interval: [9.95, 10.05], windows: 5 } } });
+    assert.ok(patchOf(sharp.proposals).unitsPerPercentByAccount[A], 'a range that leaves out the default 28.6 is proposed');
 
     const file = join(fx.stateDir, 'config', 'plan-weights.json');
-    writeUserFile(plan.patch, file);
+    writeUserFile(prop, file);
     _resetPlanWeightsForTests();
     const j = JSON.parse(readFileSync(file, 'utf8'));
     assert.deepEqual(Object.keys(j.unitsPerPercentByAccount).sort(), [A, B].sort());
@@ -456,13 +458,16 @@ test('calibration --apply: writes each account\'s rate (with provenance) to the 
     assert.ok(Math.abs(unitsPerPercentFor({ account: B }).value - 20) < 3);
     assert.equal(unitsPerPercentFor({ account: A }).status, 'measured');
     assert.equal(unitsPerPercent(), 28.6, 'the default is untouched');
-    // an account that already has an entry is replaced only by a tighter interval
-    writeUserFile({ unitsPerPercentByAccount: { [A]: { value: 10, interval: [8, 12] } } }, file);
+    // an account that already has an entry: a range that holds it changes nothing, one that leaves it out is proposed
+    writeUserFile({ unitsPerPercentByAccount: { [A]: { value: 10, interval: [8, 12], status: 'measured', date: '2026-10-01' } } }, file);
     _resetPlanWeightsForTests();
-    const wide = applyAccountPlan({ [A]: { enough: true, n: 20, windows: 4, upp: { value: 10, interval: [1, 50] } } });
+    const wide = applyAccountPlan({ [A]: { enough: true, n: 20, windows: 5, upp: { value: 10, interval: [1, 50], windows: 5 } } });
     assert.equal(wide.decisions[0].apply, false);
-    const tight = applyAccountPlan({ [A]: { enough: true, n: 20, windows: 4, upp: { value: 10, interval: [9.99, 10.01] } } });
-    assert.equal(tight.decisions[0].apply, true);
+    const holds = applyAccountPlan({ [A]: { enough: true, n: 20, windows: 5, upp: { value: 10, interval: [9.99, 10.01], windows: 5 } } });
+    assert.equal(holds.decisions[0].apply, false, 'the range holds 10: nothing changes');
+    const moved = applyAccountPlan({ [A]: { enough: true, n: 20, windows: 5, upp: { value: 11, interval: [10.95, 11.05], windows: 5 } } });
+    assert.equal(moved.decisions[0].apply, true);
+    assert.equal(moved.decisions[0].kind, 'proposed');
   } finally { fx.cleanup(); _resetPlanWeightsForTests(); }
 });
 

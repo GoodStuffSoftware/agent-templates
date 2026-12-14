@@ -8,8 +8,8 @@ import { join } from 'node:path';
 import { makeFixture, runHook, runScript } from './helpers.mjs';
 import { stateDir } from '../hooks/lib/context.mjs';
 import { parseUsage } from '../hooks/lib/plan-meter.mjs';
-import { applyPlan, applyAccountPlan, patchOf, readSamples, dedupeReadings, windowFigures, scanTranscripts, main, lastingChange, ordinaryHeld, MIN_WINDOW_READINGS, MIN_WINDOW_PCT, KEEP_PREVIOUS } from '../scripts/calibrate-weights.mjs';
-import { _resetPlanWeightsForTests } from '../hooks/lib/plan-allowance.mjs';
+import { applyPlan, applyAccountPlan, patchOf, storeProposal, acceptProposal, readSamples, dedupeReadings, windowFigures, scanTranscripts, main, lastingChange, ordinaryHeld, MIN_WINDOW_READINGS, MIN_WINDOW_PCT, KEEP_PREVIOUS } from '../scripts/calibrate-weights.mjs';
+import { _resetPlanWeightsForTests, planWeights } from '../hooks/lib/plan-allowance.mjs';
 import { readLines } from '../scripts/lib/read-lines.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
 
@@ -121,9 +121,9 @@ const SHAPE = {
 };
 const PER_DAY = { sonnet: 3, opus: 2, haiku: 2, fable: 1 };
 const MIX = [{ sonnet: 1, opus: 0.3, haiku: 0.5, fable: 1 }, { sonnet: 0.8, opus: 1.4, haiku: 1.5, fable: 0.3 }, { sonnet: 0.6, opus: 0.8, haiku: 1, fable: 1.5 }, { sonnet: 0.9, opus: 1.8, haiku: 0.4, fable: 0.6 }, { sonnet: 0.7, opus: 1.1, haiku: 1.2, fable: 1.2 }, { sonnet: 1.1, opus: 0.6, haiku: 0.8, fable: 0.8 }];
-function history({ dense = false } = {}) {
+function history({ dense = false, scale = {}, windows = 6 } = {}) { // scale: a family's use made rarer; windows: how many of the 6 weeks
   const rand = lcg(7);
-  const resets = ['2026-09-25T16:00:00.000Z', '2026-10-02T16:00:00.000Z', '2026-10-09T16:00:00.000Z', '2026-10-16T16:00:00.000Z', '2026-10-23T16:00:00.000Z', '2026-10-30T16:00:00.000Z'];
+  const resets = ['2026-09-25T16:00:00.000Z', '2026-10-02T16:00:00.000Z', '2026-10-09T16:00:00.000Z', '2026-10-16T16:00:00.000Z', '2026-10-23T16:00:00.000Z', '2026-10-30T16:00:00.000Z'].slice(0, windows);
   const reqs = [];
   const readings = [];
   let n = 0;
@@ -134,7 +134,7 @@ function history({ dense = false } = {}) {
       let slot = 0;
       for (const fam of Object.keys(SHAPE)) {
         for (let i = 0; i < PER_DAY[fam]; i++) {
-          const sc = MIX[k][fam] * (0.3 + 1.4 * rand());
+          const sc = MIX[k][fam] * (0.3 + 1.4 * rand()) * (scale[fam] ?? 1);
           const sh = SHAPE[fam];
           const r = { fam, t: start + d * DAY + (1 + (slot += 1)) * 3600e3, in: 1000, out: Math.round(sh.out * sc), cw5: Math.round(sh.cw5 * sc), cw1: Math.round(sh.cw1 * sc), cr: Math.round(sh.cr * sc) };
           reqs.push({ ...r, id: `r${n += 1}` });
@@ -163,8 +163,8 @@ function writeTranscript(dir, h) {
 
 // Readings: every other one through the samples file (the sampler's lines), the rest as get_usage results in the transcript;
 // one reading appears in both places seconds apart (must count once).
-function setup(fx, { extraWindow = false, acct = null, dense = false } = {}) {
-  const h = history({ dense });
+function setup(fx, { extraWindow = false, acct = null, dense = false, hist = {} } = {}) {
+  const h = history({ dense, ...hist });
   const tr = writeTranscript(fx.dir, h);
   const samples = [];
   let i = 0;
@@ -194,6 +194,8 @@ function setup(fx, { extraWindow = false, acct = null, dense = false } = {}) {
   return { h, projects: join(fx.dir, 'projects'), samples: sf };
 }
 
+// The weights in force are the true ones: the fit leaves them alone, so a limit can be proposed (a run that changes a weight proposes none).
+const trueWeights = () => Object.fromEntries(Object.entries(TRUE_W).map(([a, w]) => [a, { weight: w, interval: [w * 0.5, w * 1.5], status: 'measured', date: '2026-10-01' }]));
 const runCal = (fx, s, extra = []) => {
   const r = runScript('scripts/calibrate-weights.mjs', ['--projects', s.projects, '--samples', s.samples, '--boot', '200', '--json', ...extra], { timeout: 60000 });
   assert.equal(r.status, 0, r.stderr || r.stdout);
@@ -472,7 +474,7 @@ test('calibrator CLI: a lasting change is named in one line, "would be proposed"
     const s = setup(fx, { dense: true });
     const file = join(fx.stateDir, 'plan-weights.json');
     mkdirSync(fx.stateDir, { recursive: true });
-    writeFileSync(file, JSON.stringify({ unitsPerPercent: { value: 22, interval: [21.5, 22.5], status: 'measured', date: '2026-10-01' } })); // far from the history's 30
+    writeFileSync(file, JSON.stringify({ models: trueWeights(), unitsPerPercent: { value: 22, interval: [21.5, 22.5], status: 'measured', date: '2026-10-01' } })); // far from the history's 30
     const dry = runCal(fx, s);
     assert.equal(dry.lasting.length, 1, JSON.stringify(dry.lasting));
     assert.equal(dry.lasting[0].applied, false);
@@ -517,25 +519,25 @@ test('a lasting change is not undone: the same data again changes nothing; three
   const run = (values, upp, current) => applyAccountPlan({ [ACCT]: { ...accountOf(values), upp } }, current, '2026-12-14');
   const data = [28.6, 31, 32, 33]; // windows opened 11-04 to 11-25: the last three are 8-15% above 28.6
   const first = run(data, { value: 30.9, interval: [30.8, 31] }, start);
-  const e = first.patch.unitsPerPercentByAccount[ACCT];
+  const e = patchOf(first.proposals).unitsPerPercentByAccount[ACCT];
   assert.equal(e.value, 32);
   assert.deepEqual(e.interval, [31, 33]);
   assert.equal(e.windowsFrom, windowFigures(winRows(1, 31))[0].opened, 'the median windows begin here');
   const after = { ...start, unitsPerPercentByAccount: { [ACCT]: e } };
   const again = run(data, { value: 30.9, interval: [30.8, 31] }, after); // a much tighter interval fitted over the same windows
-  assert.deepEqual(again.patch, {}, 'nothing changes');
+  assert.deepEqual(again.proposals, [], 'nothing changes');
   assert.match(again.decisions[0].reason, /lasting change.*3 further windows \(0 so far\)/);
   assert.equal(ordinaryHeld(accountOf(data).perWindow, e) !== null, true);
   // three further windows (opened after 2026-12-14: windows 6 to 8) inside the new interval
   const more = [...data, 32, 32, 32.4, 32.4, 32.4];
   assert.equal(ordinaryHeld(accountOf(more).perWindow, e), null);
-  const refined = run(more, { value: 32.4, interval: [32.2, 32.6] }, after);
+  const refined = run(more, { value: 32.4, interval: [32.2, 32.6], windows: 8 }, after);
   assert.equal(refined.lasting.length, 0, 'not a lasting change');
-  assert.equal(refined.patch.unitsPerPercentByAccount[ACCT].value, 32.4);
-  assert.equal(refined.decisions[0].reason, 'interval tighter');
+  assert.equal(patchOf(refined.proposals).unitsPerPercentByAccount[ACCT].value, 32.4);
+  assert.match(refined.decisions[0].reason, /the range \[32.2, 32.6\] over 8 windows leaves out the value in force \(32\)/);
   // the default figure is held the same way
   const defaultHeld = applyPlan({ n: 30, windows: [{ used: true }, { used: true }, { used: true }], models: { sonnet: { weight: 1, interval: null } }, upp: { value: 32, interval: [31.9, 32.1] }, perWindow: figs(data) }, { cacheReadFactor: { value: 1 }, unitsPerPercent: { ...e, status: 'measured' } }, '2026-12-14');
-  assert.equal(defaultHeld.patch.unitsPerPercent, undefined);
+  assert.equal(defaultHeld.proposals.length, 0);
   assert.match(defaultHeld.decisions.find((d) => d.what === 'unitsPerPercent').reason, /3 further windows/);
 });
 
@@ -554,7 +556,7 @@ test('calibrator CLI: a typed limit gets one line saying it still wins, against 
     const s = setup(fx, { dense: true });
     const file = join(fx.stateDir, 'plan-weights.json');
     mkdirSync(fx.stateDir, { recursive: true });
-    writeFileSync(file, JSON.stringify({ unitsPerPercent: { value: 22, interval: [21.5, 22.5], status: 'measured', date: '2026-10-01' } }));
+    writeFileSync(file, JSON.stringify({ models: trueWeights(), unitsPerPercent: { value: 22, interval: [21.5, 22.5], status: 'measured', date: '2026-10-01' } }));
     const none = runCal(fx, s);
     assert.deepEqual(none.typedLimits, []);
     assert.doesNotMatch(runScript('scripts/calibrate-weights.mjs', ['--projects', s.projects, '--samples', s.samples, '--boot', '200'], { timeout: 60000 }).stdout, /typed limit/);
@@ -563,7 +565,7 @@ test('calibrator CLI: a typed limit gets one line saying it still wins, against 
     const j = JSON.parse(runScript('scripts/calibrate-weights.mjs', [...args, '--json'], { env, timeout: 60000 }).stdout);
     assert.equal(j.typedLimits.length, 1);
     assert.equal(j.typedLimits[0].typedLimit, 2200);
-    assert.equal(j.typedLimits[0].measuredLimit, Math.round(100 * j.apply.patch.unitsPerPercent.value * 1e6) / 1e6, 'compared with the new figure, not the one in force (22)');
+    assert.equal(j.typedLimits[0].measuredLimit, Math.round(100 * j.apply.proposals.find((i) => i.figure === 'default').new * 1e6) / 1e6, 'compared with the new figure, not the one in force (22)');
     const text = runScript('scripts/calibrate-weights.mjs', args, { env, timeout: 60000 }).stdout;
     const hits = text.split('\n').filter((l) => /still wins/.test(l));
     assert.equal(hits.length, 1);
@@ -658,7 +660,7 @@ test('calibrator CLI: a transcript it cannot read is named in the text and in --
     const s = setup(fx, { dense: true });
     const file = join(fx.stateDir, 'plan-weights.json');
     mkdirSync(fx.stateDir, { recursive: true });
-    const before = JSON.stringify({ unitsPerPercent: { value: 22, interval: [21.5, 22.5], status: 'measured', date: '2026-10-01' } });
+    const before = JSON.stringify({ models: trueWeights(), unitsPerPercent: { value: 22, interval: [21.5, 22.5], status: 'measured', date: '2026-10-01' } });
     writeFileSync(file, before); // far from the history's 30: a clean --apply would write
     const bad = join(s.projects, 'proj-c', 'sess-bad.jsonl');
     writeFileSync(bad, 'x\n');
@@ -678,11 +680,152 @@ test('calibrator CLI: a transcript it cannot read is named in the text and in --
     const wetText = capture(() => main([...argv, '--apply'], seam));
     assert.equal(wetText.status, 2);
     assert.match(wetText.text, /Not read: sess-bad\.jsonl in proj-c: could not be read to its end: EPERM \(open\)\./);
-    assert.match(wetText.text, /--apply wrote nothing: 1 transcript/);
+    assert.match(wetText.text, /--apply wrote nothing and stored no proposal: 1 transcript/);
     assert.equal(readFileSync(file, 'utf8'), before, 'the figures in force are untouched');
+    assert.equal(existsSync(join(fx.stateDir, 'state', 'plan-weights-proposal.json')), false, 'no proposal is stored either');
     // no gap: the same run applies
     const ok = capture(() => main([...argv, '--json', '--apply']));
     assert.equal(ok.status, 0);
-    assert.ok(JSON.parse(ok.text).written);
+    const okj = JSON.parse(ok.text);
+    assert.ok(!okj.written, 'the weights in force fit the data: none is written');
+    assert.equal(okj.proposal.items.length, 1, 'the limit is stored as a proposal');
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).unitsPerPercent.value, 22, 'and stays out of force');
+  } finally { fx.cleanup(); _resetPlanWeightsForTests(); }
+});
+
+// --- what --apply writes, what it only proposes, and --accept (fix/weights-propose) --------------------------------------
+
+const proposalPath = (fx) => join(fx.stateDir, 'state', 'plan-weights-proposal.json');
+const userFile = (fx) => join(fx.stateDir, 'plan-weights.json');
+const writeUser = (fx, obj) => { mkdirSync(fx.stateDir, { recursive: true }); writeFileSync(userFile(fx), JSON.stringify(obj)); return readFileSync(userFile(fx), 'utf8'); };
+const LIMIT_22 = { value: 22, interval: [21.5, 22.5], status: 'measured', date: '2026-10-01' }; // far from the history's 30
+const calArgs = (s, extra = []) => ['--projects', s.projects, '--samples', s.samples, '--boot', '200', ...extra];
+const accept = (names) => runScript('scripts/calibrate-weights.mjs', ['--accept', names, '--json'], { timeout: 30000 });
+// data shaped like a real week: opus is used a lot and sits near the value in force, haiku and fable are rare
+const TODAY = { scale: { haiku: 0.03, fable: 0.02 } };
+
+test('today-shaped data: no weight changes (a rare family is held even when its value in force is far off), limits are proposed and stay out of force; a second --apply gives the same', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx, { dense: true, hist: TODAY });
+    const before = writeUser(fx, { models: { ...trueWeights(), haiku: { weight: 0.9, interval: [0.1, 0.9], status: 'assumed', date: '2026-10-01' } }, unitsPerPercent: LIMIT_22 });
+    const first = runCal(fx, s, ['--apply']);
+    assert.equal(first.written, undefined, 'no weight written');
+    assert.equal(readFileSync(userFile(fx), 'utf8'), before, 'the file in force is byte for byte what it was: weights and the limit');
+    const d = Object.fromEntries(first.apply.decisions.map((x) => [x.what, x]));
+    assert.match(d['models.haiku'].reason, /held: too little use/);
+    assert.equal(d['models.haiku'].kind, 'kept');
+    assert.equal(d['models.opus'].kind, 'kept');
+    assert.equal(d.unitsPerPercent.kind, 'proposed');
+    assert.equal(first.proposal.inForce, false);
+    assert.deepEqual(first.proposal.items.map((i) => i.figure), ['default']);
+    assert.equal(JSON.parse(readFileSync(proposalPath(fx), 'utf8')).items[0].old, 22);
+    const second = runCal(fx, s, ['--apply']);
+    assert.equal(second.written, undefined);
+    assert.equal(readFileSync(userFile(fx), 'utf8'), before);
+    assert.deepEqual(second.proposal.items, first.proposal.items, 'the same data proposes the same');
+  } finally { fx.cleanup(); _resetPlanWeightsForTests(); }
+});
+
+test('a lasting change of a weight with plenty of use is applied through the CLI; that run proposes no limit; a second --apply changes no weight and then proposes the limit, which --accept puts in force', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx, { dense: true });
+    writeUser(fx, { models: { ...trueWeights(), haiku: { weight: 0.9, interval: [0.1, 0.9], status: 'assumed', date: '2026-10-01' } }, unitsPerPercent: LIMIT_22 });
+    mkdirSync(join(fx.stateDir, 'state'), { recursive: true });
+    writeFileSync(proposalPath(fx), JSON.stringify({ version: 1, date: new Date().toISOString(), weights: {}, items: [{ figure: 'default', old: 22, new: 29 }] })); // an older proposal
+    const preview = runCal(fx, s);
+    assert.equal(preview.written, undefined, 'a preview writes nothing');
+    const pd = preview.apply.decisions.find((x) => x.what === 'unitsPerPercent');
+    assert.equal(pd.kind, 'kept');
+    assert.match(pd.reason, /a model weight changed in this run, so limits are worked out on the next run/);
+    assert.deepEqual(preview.apply.proposals, []);
+    assert.match(runScript('scripts/calibrate-weights.mjs', calArgs(s), { timeout: 60000 }).stdout, /Units per 1% .*kept: a model weight changed in this run/);
+    assert.equal(existsSync(proposalPath(fx)), true, 'a preview leaves the stored proposal alone');
+    const one = runCal(fx, s, ['--apply']);
+    const w = JSON.parse(readFileSync(userFile(fx), 'utf8'));
+    assert.ok(one.written);
+    assert.ok(Math.abs(w.models.haiku.weight - TRUE_W.haiku) < 0.1, `haiku ${w.models.haiku.weight}`);
+    assert.equal(w.unitsPerPercent.value, 22, 'the limit is not touched');
+    assert.deepEqual(one.proposal.items, [], 'no limit proposal in a run that changed a weight');
+    assert.equal(existsSync(proposalPath(fx)), false, 'the older proposal is removed');
+    const afterOne = readFileSync(userFile(fx), 'utf8');
+    const two = runCal(fx, s, ['--apply']);
+    assert.equal(two.written, undefined, 'the same data changes no weight again');
+    assert.equal(readFileSync(userFile(fx), 'utf8'), afterOne);
+    assert.equal(two.proposal.items.length, 1);
+    const stored = JSON.parse(readFileSync(proposalPath(fx), 'utf8'));
+    assert.equal(stored.weights.haiku, w.models.haiku.weight, 'the proposal records the weights it was fitted with');
+    const r = accept('default');
+    assert.equal(r.status, 0, r.stdout);
+    _resetPlanWeightsForTests();
+    assert.equal(planWeights().unitsPerPercent.value, two.proposal.items[0].new, 'the plugin readers see the accepted limit');
+    assert.equal(planWeights().models.haiku.weight, w.models.haiku.weight, 'and the weights as before');
+    assert.equal(existsSync(proposalPath(fx)), false, 'an accepted proposal is used up');
+  } finally { fx.cleanup(); _resetPlanWeightsForTests(); }
+});
+
+test('fewer than 5 windows: no reliable range, no weight written, nothing offered', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx, { dense: true, hist: { windows: 4 } });
+    const before = writeUser(fx, { models: { ...trueWeights(), haiku: { weight: 0.9, interval: [0.1, 0.9], status: 'assumed', date: '2026-10-01' } }, unitsPerPercent: { value: 29.5, interval: [29, 30], status: 'measured', date: '2026-10-01' } });
+    const out = runCal(fx, s, ['--apply']);
+    assert.equal(out.written, undefined);
+    assert.equal(readFileSync(userFile(fx), 'utf8'), before);
+    assert.match(out.apply.decisions.find((x) => x.what === 'models.haiku').reason, /^held: too little use .* in 4 of 5 windows needed/, 'a weight needs 5 windows of use');
+    const du = out.apply.decisions.find((x) => x.what === 'unitsPerPercent');
+    assert.equal(du.kind, 'kept');
+    assert.match(du.reason, /no reliable range: 4 windows \(need 5\)/);
+    assert.deepEqual(out.proposal.items, [], 'nothing is offered');
+    assert.equal(existsSync(proposalPath(fx)), false);
+    assert.equal(out.apply.patch.models, undefined);
+  } finally { fx.cleanup(); _resetPlanWeightsForTests(); }
+});
+
+test('--accept refuses, writing nothing, with no proposal, an unknown figure, a changed value in force, changed model weights, or an old proposal; it writes exactly the stored value', () => {
+  const fx = makeFixture();
+  try {
+    const dir = join(fx.dir, 'accept');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'proposal.json');
+    const target = join(dir, 'plan-weights.json');
+    const A8 = 'testacct';
+    const cur = (u = 22, w = 1.4) => ({ unitsPerPercent: { value: u }, unitsPerPercentByAccount: {}, models: { opus: { weight: w } } });
+    const entry = { value: 26.8, interval: [25.7, 27.9], status: 'measured', date: '2026-12-01', n: 30 };
+    const item = (figure, old) => ({ figure, old, new: entry.value, range: entry.interval, windows: 8, why: 'x', entry });
+    const now = Date.now();
+    const fresh = (items = [item('default', 22), item(`account:${A8}-test`, 22)], weights = { opus: 1.4 }) => storeProposal(items, { file, weights, now: new Date(now) });
+    const refused = (names, over = {}) => {
+      const r = acceptProposal(names, { current: cur(), now, file, target, ...over });
+      assert.equal(r.ok, false, JSON.stringify(r));
+      assert.equal(existsSync(target), false, 'nothing written');
+      return r.reason;
+    };
+    assert.match(refused(['default']), /no stored proposal/);
+    fresh();
+    assert.match(refused([]), /name the figures to accept/);
+    assert.match(refused(['account:ffffffff']), /not in the stored proposal/);
+    assert.match(refused(['default'], { current: cur(23) }), /value in force for default is 23 now, not 22/);
+    assert.match(refused(['default'], { current: cur(22, 1.5) }), /model weights in force changed since the proposal was made \(opus\)/);
+    assert.match(refused(['default'], { now: now + 15 * DAY }), /older than 14 days/);
+    assert.equal(existsSync(file), true, 'a refusal keeps the proposal');
+    const ok = acceptProposal(['default'], { current: cur(), now, file, target });
+    assert.equal(ok.ok, true, JSON.stringify(ok));
+    assert.deepEqual(JSON.parse(readFileSync(target, 'utf8')).unitsPerPercent, entry, 'exactly the stored entry, no refit');
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).items.length, 1, 'the other figure stays proposed');
+  } finally { fx.cleanup(); _resetPlanWeightsForTests(); }
+});
+
+test('the weekly command (--days 60 --apply) exits 0 and prints units per 1% and each weight with its range and n', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx, { dense: true, hist: TODAY });
+    writeUser(fx, { models: trueWeights(), unitsPerPercent: LIMIT_22 });
+    const r = runScript('scripts/calibrate-weights.mjs', calArgs(s, ['--days', '60', '--apply']), { timeout: 60000 });
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+    assert.match(r.stdout, /Units per 1% of the weekly limit \(Sonnet-priced\): [\d.]+ \[[\d.]+, [\d.]+\] from \d+ windows/);
+    for (const a of ['opus', 'haiku', 'fable']) assert.match(r.stdout, new RegExp(`^${a}\\s+[\\d.]+\\s+(\\[[\\d.]+, [\\d.]+\\]|-)\\s+\\d+\\s`, 'm'), `${a} row with weight, range and n`);
+    assert.match(r.stdout, /Proposed, not in force\. Stored in .*--accept default/);
   } finally { fx.cleanup(); _resetPlanWeightsForTests(); }
 });

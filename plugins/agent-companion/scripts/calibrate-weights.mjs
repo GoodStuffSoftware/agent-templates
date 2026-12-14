@@ -843,11 +843,13 @@ export const PROPOSAL_MAX_DAYS = 14;
 export const proposalFile = () => join(stateRoot(), 'state', 'plan-weights-proposal.json');
 
 // Replaces any earlier proposal; with nothing to propose the old one is removed (it described an older fit). Returns the file, or null.
-export function storeProposal(items, { now = new Date(), file = proposalFile() } = {}) {
+// The model weights in force when the limits were fitted ({ alias: weight }); a limit belongs to those weights.
+export const weightsOf = (current) => Object.fromEntries(Object.entries(current.models || {}).filter(([, m]) => typeof m?.weight === 'number').map(([k, m]) => [k, m.weight]));
+export function storeProposal(items, { now = new Date(), file = proposalFile(), weights = {} } = {}) {
   if (!items.length) { try { unlinkSync(file); } catch { /* none */ } return null; }
   mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify({ version: 1, date: now.toISOString(), items }, null, 2)}\n`);
+  writeFileSync(tmp, `${JSON.stringify({ version: 1, date: now.toISOString(), weights, items }, null, 2)}\n`);
   renameSync(tmp, file);
   return file;
 }
@@ -855,7 +857,7 @@ export function storeProposal(items, { now = new Date(), file = proposalFile() }
 export const acceptCommand = (items) => `node scripts/calibrate-weights.mjs --accept ${items.map((i) => (i.figure === 'default' ? 'default' : `account:${i.figure.slice('account:'.length, 'account:'.length + 8)}`)).join(',')}`;
 
 // Writes exactly the stored entries of the named figures, with no refit. Refuses (writing nothing) when there is no proposal, a figure is
-// not in it, the value in force changed since, or the proposal is older than PROPOSAL_MAX_DAYS. Returns { ok, reason?, accepted?, file? }.
+// not in it, the value in force or a model weight changed since, or the proposal is older than PROPOSAL_MAX_DAYS. Returns { ok, reason?, accepted?, file? }.
 export function acceptProposal(names, { current = planWeights(), now = Date.now(), file = proposalFile(), target } = {}) {
   let prop = null;
   try { prop = JSON.parse(readFileSync(file, 'utf8')); } catch { /* none */ }
@@ -863,6 +865,10 @@ export function acceptProposal(names, { current = planWeights(), now = Date.now(
   if (!names.length) return { ok: false, reason: `name the figures to accept: ${prop.items.map((i) => i.figure.replace(/^account:(.{8}).*/, 'account:$1')).join(', ')}` };
   const ageDays = (now - Date.parse(prop.date)) / 86_400_000;
   if (!(ageDays <= PROPOSAL_MAX_DAYS)) return { ok: false, reason: `the proposal is from ${String(prop.date).slice(0, 10)}, older than ${PROPOSAL_MAX_DAYS} days: run --apply again` };
+  const was = prop.weights && typeof prop.weights === 'object' ? prop.weights : null;
+  const nowW = weightsOf(current);
+  const moved = was ? [...new Set([...Object.keys(was), ...Object.keys(nowW)])].filter((k) => was[k] !== nowW[k]) : null;
+  if (!was || moved.length) return { ok: false, reason: was ? `the model weights in force changed since the proposal was made (${moved.join(', ')}), and the limits were worked out with the old ones: run --apply again` : 'the proposal does not record the model weights it was fitted with: run --apply again' };
   const picked = [];
   for (const n of names) {
     const hits = prop.items.filter((i) => i.figure === n || (n.startsWith('account:') && n.length >= 'account:'.length + 4 && i.figure.toLowerCase().startsWith(n.toLowerCase())));
@@ -1027,10 +1033,17 @@ export function main(argv = process.argv.slice(2), opts = {}) {
   if (perAccount) out.accountApply = accPlan;
   const plan = result.enough ? applyPlan(result, current) : { patch: {}, proposals: [], decisions: [], lasting: [] };
   if (result.enough) out.apply = plan;
-  const proposals = [...plan.proposals, ...accPlan.proposals];
+  // A limit is fitted at the model weights in force. A run that changes a weight proposes no limit: it is worked out on the next run.
+  const weightChanged = Boolean(plan.patch.models);
+  const proposals = weightChanged ? [] : [...plan.proposals, ...accPlan.proposals];
+  if (weightChanged) {
+    const because = 'a model weight changed in this run, so limits are worked out on the next run';
+    for (const d of [...plan.decisions, ...accPlan.decisions]) if (d.kind === 'proposed') { d.kind = 'kept'; d.apply = false; d.reason = `${because} (${d.reason})`; }
+    plan.proposals = []; accPlan.proposals = []; plan.lasting = []; accPlan.lasting = [];
+  }
   // The weights apply themselves (only the ones applyPlan found safe); units per 1% is stored as a proposal and stays out of force.
   if (apply && plan.patch.models) out.written = writeUserFile({ models: plan.patch.models });
-  const proposalFileWritten = apply ? storeProposal(proposals.map((p) => ({ ...p }))) : null;
+  const proposalFileWritten = apply ? storeProposal(proposals.map((p) => ({ ...p })), { weights: weightsOf(current) }) : null;
   if (apply) out.proposal = proposalOut(proposals, proposalFileWritten);
   out.lasting = lastingReport([...plan.lasting, ...accPlan.lasting]);
   out.typedLimits = typedLimitNotes(patchOf(proposals), own);
