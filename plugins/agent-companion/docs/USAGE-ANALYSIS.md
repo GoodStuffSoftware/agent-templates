@@ -17,6 +17,8 @@ A day is a fixed 08:00Z to 08:00Z window (`environment.day.boundaryUtcHour`, def
 
 Re-running with the same inputs leaves the stored day as it is (nothing is recomputed). `--force` recomputes it anyway; the result is the same except for the efficiency landings, which read git as it is now. With option `claude_accounts` set, `--force --day D` also rebuilds that day's checkup history line from the saved scan state, but only when the state still holds the whole week of every account at that day (it keeps 16 days of hours); an older day keeps its line and the output says why (`note: ... left as it is`). With the option unset the history file is never touched. The 04:10 run keeps to its `--max-seconds` budget (120 by default) even on its first day: the slow efficiency parts (lead compactions, landings) stop at it, say so in the report ("the run time budget was used up; the next run completes this part"), and the next run completes only those parts. A config or facts change gives the day a new revision and a stated reason (`config: scenario u.x changed`).
 
+A figure that would now rest on fewer source files than the stored one keeps its stored value, `--force` included. The report says how many files are gone and the date of the stored value. The figure refreshes once the files are back.
+
 ## Where files live
 
 All paths are under the state root (`--root DIR` moves it).

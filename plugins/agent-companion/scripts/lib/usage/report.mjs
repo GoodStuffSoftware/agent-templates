@@ -6,6 +6,7 @@
 // forced recompute differ from the first one. It lives in state/usage-analysis-status.json.
 
 import { incompleteOf, incompleteText, correctedText, combinedText } from './incomplete.mjs';
+import { keptText } from './keep.mjs';
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const num = (x) => typeof x === 'number' && Number.isFinite(x);
@@ -113,7 +114,7 @@ export function incompleteLine(res) {
   const own = incompleteText(incompleteOf(res));
   // the figures are named once: the day's own text already says lead compaction counts are too low
   const comb = combinedText(res && res.combinedIncomplete);
-  const parts = [own, correctedText(res, 2), own ? comb.replace(/; lead compaction counts there are too low$/, '') : comb].filter(Boolean);
+  const parts = [own, keptText(res && res.kept), correctedText(res, 2), own ? comb.replace(/; lead compaction counts there are too low$/, '') : comb].filter(Boolean);
   return parts.length ? `data: ${parts.join('; ')}` : '';
 }
 
