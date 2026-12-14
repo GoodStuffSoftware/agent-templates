@@ -56,7 +56,7 @@ import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
 import { transcriptsRoot as defaultTranscriptsRoot } from '../transcripts.mjs';
 import { computeEfficiency, transcriptLocator, leadCompactionsOf } from './efficiency.mjs';
-import { markOf, incompleteOf, retryReason, nextHistory, incompleteAmong, incompleteText, correctedText } from './incomplete.mjs';
+import { markOf, withInputs, incompleteOf, retryReason, nextHistory, incompleteAmong, incompleteText, correctedText } from './incomplete.mjs';
 import {
   renderReport, summaryLines, incompleteLine, regressionsOf, regressionIdsOf, infoRegressionsOf, r4,
 } from './report.mjs';
@@ -356,7 +356,7 @@ export function makeHooks({
   let tel = null; let first = null;
   const telemetryOf = () => {
     if (!root) return null;
-    if (!tel) { tel = readTelemetry(root); first = versionFirstSeen(tel); }
+    if (!tel) { tel = readTelemetry(root, { unread }); first = versionFirstSeen(tel); }
     return tel;
   };
   const telemetryHook = (day) => {
@@ -707,7 +707,7 @@ function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {
     res.efficiency.compactions = pc;
     kept = fc.deferred !== true;
   }
-  const mark = markOf(res.efficiency && res.efficiency.compactions, { nowT: ctx.nowT, kept });
+  const mark = withInputs(markOf(res.efficiency && res.efficiency.compactions, { nowT: ctx.nowT, kept }), ctx.unread, { nowT: ctx.nowT });
   if (mark) res.incomplete = mark;
   const history = nextHistory(prior, res, { nowT: ctx.nowT, version: RUNNER_VERSION, reason: !same ? (retryWhy ? `${reasonOf(prior, parts)}; ${retryWhy}` : reasonOf(prior, parts)) : retryWhy ? `recomputed: ${retryWhy}` : force ? 'forced recompute' : 'recomputed' });
   if (history.length) res.valueHistory = history;
@@ -736,7 +736,7 @@ function retryDay(ctx, day, prior, retryWhy) {
   if (isObj(pc) && !pc.gap && !pc.deferred && comp.unreadable > (pc.unreadable || 0)) { comp = pc; kept = true; }
   const res = { ...prior, efficiency: { ...(prior.efficiency || {}), compactions: comp } };
   delete res.incomplete;
-  const mark = markOf(comp, { nowT: ctx.nowT, kept });
+  const mark = withInputs(markOf(comp, { nowT: ctx.nowT, kept }), [...(ctx.unread || []), ...((prior.incomplete && prior.incomplete.inputs) || [])], { nowT: ctx.nowT });
   if (mark) res.incomplete = mark;
   delete res.valueHistory;
   const history = nextHistory(prior, res, { nowT: ctx.nowT, version: RUNNER_VERSION, reason: `recomputed: ${retryWhy}` });
@@ -765,7 +765,7 @@ export function efficiencyPending(res) {
 // The usage report's per-account rate: the one weekly-limit answer for that account at time t (hooks/lib/plan-allowance.mjs weeklyLimitAt).
 export const accountRateFor = (acct, t) => weeklyLimitAt({ account: acct, t });
 
-function makeEfficiencySeams({ root, hooks, nowT, opts, stop = null, locate = null }) {
+function makeEfficiencySeams({ root, hooks, nowT, opts, stop = null, locate = null, unread = null }) {
   const e = opts.efficiency || {};
   const lazy = (fn) => { let v; let done = false; return () => { if (!done) { try { v = fn(); } catch { v = null; } done = true; } return v; }; };
   const rows = lazy(() => {
@@ -774,7 +774,7 @@ function makeEfficiencySeams({ root, hooks, nowT, opts, stop = null, locate = nu
     for (const r of (tel && tel.spawns) || []) if (typeof r.tool_use_id === 'string') m.set(r.tool_use_id, r);
     return m;
   });
-  const handoffRows = lazy(() => (root ? readRows(join(telemetryDirOf(root), 'handoff-limit.jsonl')) : null));
+  const handoffRows = lazy(() => (root ? readRows(join(telemetryDirOf(root), 'handoff-limit.jsonl'), unread) : null));
   const history = lazy(() => accountHistory());
   const repoCache = new Map();
   return (day, prior, reuse = null, recheck = false) => {
@@ -884,7 +884,8 @@ function runAnalysisUnsafe(opts, t0, clock) {
   const keepDays = env.report && Number.isInteger(env.report.keepDays) ? env.report.keepDays : DEFAULT_KEEP_DAYS;
 
   // event sources, with the config digest journal (a change of a scenario's series is itself an event)
-  const sources = loadEventSources(root, { environment: env, git: opts.git });
+  const unread = []; // inputs (meter samples, history log, spawn and telemetry logs) that could not be read to their end; the same file is named once
+  const sources = loadEventSources(root, { environment: env, git: opts.git, unread });
   const priorRows = typeof sources.configRows === 'function' ? sources.configRows() : [];
   const newRows = diffConfigDigests(priorRows, [...cfg.resolved.scenarios.values()], cfg.resolved.exclusions, nowT);
   if (persist && newRows.length) {
@@ -896,7 +897,6 @@ function runAnalysisUnsafe(opts, t0, clock) {
   sources.configRows = () => merged;
 
   const routineFolders = readRoutineFolders(root);
-  const unread = []; // inputs (meter samples, history log) that could not be read to their end; the same file is named once
   const hooks = makeHooks({
     unread, store, environment: env, routineFolders, root, boundary, nowT, sessionsRoot: opts.sessionsRoot || null, claudeDirPath: opts.claudeDirPath || null,
   });
@@ -922,7 +922,7 @@ function runAnalysisUnsafe(opts, t0, clock) {
     incCache, incOf, unread,
     root, nowT, cfg, store, loadDay, sources, boundary, limit, wstates, metrics: opts.metrics || defaultMetrics,
     only: restricted ? new Set(opts.scenarios) : null,
-    effSeams: makeEfficiencySeams({ root, hooks, nowT, opts, stop: () => clock() - t0 >= maxMs, locate }),
+    effSeams: makeEfficiencySeams({ root, hooks, nowT, opts, stop: () => clock() - t0 >= maxMs, locate, unread }),
   };
 
   // order: days with no result yet (oldest first), then recent days that may need a revision (oldest first)
@@ -1011,7 +1011,7 @@ function runAnalysisUnsafe(opts, t0, clock) {
     // a retried day older than the window whose inputs also changed (digest) is an ordinary revision with that reason; the retry reason shows when only the files changed
     // A retry for unread files replaces only the compactions, the mark and the value history of the stored day; a day that is also due an ordinary recompute
     // (its inputs or the version changed inside the window, or --force) is recomputed whole, as before.
-    const graft = !!retryWhy && !!prior && !opts.force && (retryOnly || (prior.inputsDigest === digest && prior.runnerVersion === RUNNER_VERSION));
+    const graft = !!retryWhy && !retryWhy.startsWith('input ') && !!prior && !opts.force && (retryOnly || (prior.inputsDigest === digest && prior.runnerVersion === RUNNER_VERSION));
     let res = graft ? retryDay(ctx, day, prior, retryWhy) : computeDay(ctx, day, parts, prior, { force: !!opts.force, retryWhy });
     if (!res) { skipped.push(day); continue; }
     computed.push(day);

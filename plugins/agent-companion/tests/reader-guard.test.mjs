@@ -15,6 +15,7 @@ const ADVICE = {
   'whole-read': 'a log read whole inside a try whose catch neither counts, reports nor rethrows; read it with readLinesCounted from scripts/lib/read-lines.mjs and report unreadNote(), or count the failure and say so',
   'silent-limit': 'a size or byte limit that only skips; count what was left out and report it (unreadNote), or read through readLines from scripts/lib/read-lines.mjs, which has no size limit',
   'own-reader': 'a line reader of its own; use readLines or readLinesCounted from scripts/lib/read-lines.mjs',
+  'swallowed-read': 'readLines or readRecords inside a try whose catch neither counts, reports nor rethrows; count the file in an unread list and say so (unreadNote), or let a non-ENOENT error through',
 };
 
 export function describeFinding(f) {
@@ -109,6 +110,26 @@ export function scanTranscripts(files) {
   return recs;
 }
 `,
+  // readLines inside a try whose catch returns nothing: the error the reader throws turns back into silence
+  swallowed: `import { readLines } from './lib/read-lines.mjs';
+export function telemetryRows(file) {
+  try {
+    const out = [];
+    for (const l of readLines(file)) out.push(JSON.parse(l));
+    return out;
+  } catch { return []; }
+}
+`,
+  // the same read, the catch lets everything but a missing file through
+  rethrown: `import { readLines } from './lib/read-lines.mjs';
+export function telemetryRows(file) {
+  try {
+    const out = [];
+    for (const l of readLines(file)) out.push(JSON.parse(l));
+    return out;
+  } catch (e) { if (e && e.code === 'ENOENT') return []; throw e; }
+}
+`,
   clean: `import { readLinesCounted, unreadNote } from './lib/read-lines.mjs';
 export function loadTranscripts(files) {
   const rows = [];
@@ -137,6 +158,11 @@ test('fixture (b): a limit that only skips is caught', () => {
 
 test('fixture (c): an own line reader is caught', () => {
   assert.ok(kinds(fx.own).includes('own-reader'));
+});
+
+test('fixture (d): readLines in a try whose catch only returns is caught; one that rethrows what is not ENOENT passes', () => {
+  assert.ok(kinds(fx.swallowed).includes('swallowed-read'));
+  assert.deepEqual(kinds(fx.rethrown), []);
 });
 
 test('fixture: the calibrator old read shape is caught', () => {

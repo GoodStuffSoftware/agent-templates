@@ -20,6 +20,7 @@ import { statSync } from 'node:fs';
 export const MAX_VALUE_HISTORY = 20;
 export const MAX_UNREAD_LISTED = 20;
 const FIELD = 'efficiency.compactions';
+const INPUTS = 'inputs';
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const finite = (x) => (typeof x === 'number' && Number.isFinite(x) ? x : null);
@@ -55,6 +56,23 @@ export function markOf(block, { nowT, kept = false } = {}) {
   };
 }
 
+/**
+ * The mark with the input files (logs, not transcripts) the run could not read added: `unread` is the run's list of { file, why }. The mark then has
+ * `inputs` ([{ file, why, state }], `state` as fileStateOf) and counts them in `files`. A day built while one of its logs could not be read is
+ * never stored as a complete one. Without such a file, `mark` comes back as it is.
+ */
+export function withInputs(mark, unread, { nowT } = {}) {
+  const seen = new Map();
+  for (const u of Array.isArray(unread) ? unread : []) {
+    if (u && u.file && !seen.has(u.file)) seen.set(u.file, { file: String(u.file), why: String(u.why || 'read error'), state: u.state || fileStateOf(u.file) });
+  }
+  if (!seen.size) return mark;
+  const inputs = [...seen.values()].slice(0, MAX_UNREAD_LISTED);
+  const base = mark || { fields: [], files: 0, why: '', unread: [], checkedAt: new Date(nowT || Date.now()).toISOString() };
+  const note = `${seen.size} input file${seen.size === 1 ? '' : 's'} not read: the figures built from ${seen.size === 1 ? 'it' : 'them'} are too low`;
+  return { ...base, fields: [...base.fields, INPUTS], files: base.files + seen.size, inputs, why: [base.why, note].filter(Boolean).join('; ') };
+}
+
 /** The day's incomplete mark: the stored one, one derived from an old-code day's count, or null. */
 export function incompleteOf(res) {
   if (!isObj(res)) return null;
@@ -71,6 +89,9 @@ export function retryReason(res, transcriptsRoot, stateOf = fileStateOf, locate 
   const m = incompleteOf(res);
   if (!m) return '';
   if (m.legacy) return 'stored by a version that kept only the count of unread transcripts';
+  for (const u of m.inputs || []) {
+    if (u && u.file && stateOf(u.file) !== u.state) return `input ${String(u.file).split(/[\\/]/).pop()} now looks different`;
+  }
   if (!transcriptsRoot) return '';
   for (const u of m.unread || []) {
     if (!u || !u.sid || !u.proj) continue;
@@ -147,7 +168,7 @@ export function nextHistory(prior, cur, { nowT, reason, version }) {
 
 // ------------------------------------------------------------------- words --
 
-const FIGURES = { 'efficiency.compactions': 'lead compaction counts' };
+const FIGURES = { 'efficiency.compactions': 'lead compaction counts', [INPUTS]: 'figures built from unread input files' };
 const figuresOf = (mark) => {
   const names = (mark && Array.isArray(mark.fields) && mark.fields.length ? mark.fields : [FIELD]).map((f) => FIGURES[f] || f);
   return names.join(' and ');
@@ -157,14 +178,24 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 /** Plain words for an incomplete mark: how many files were not read and which figures are too low. '' for a complete day. */
 export function incompleteText(mark) {
   if (!isObj(mark) || !(mark.files > 0)) return '';
-  const list = Array.isArray(mark.unread) ? mark.unread : [];
-  const missing = list.filter((u) => u && u.why === 'missing').length;
-  const err = list.length - missing;
-  const parts = [];
-  if (missing) parts.push(`${missing} missing`);
-  if (err) parts.push(`${plural(err, 'read error', 'read errors')}`);
-  const detail = list.length === mark.files && parts.length ? ` (${parts.join(', ')})` : '';
-  return `${plural(mark.files, 'transcript file', 'transcript files')} not read${detail}: ${figuresOf(mark)} too low`;
+  const inputs = Array.isArray(mark.inputs) ? mark.inputs : [];
+  const tFiles = mark.files - inputs.length;
+  const out = [];
+  if (tFiles > 0) {
+    const list = Array.isArray(mark.unread) ? mark.unread : [];
+    const missing = list.filter((u) => u && u.why === 'missing').length;
+    const err = list.length - missing;
+    const parts = [];
+    if (missing) parts.push(`${missing} missing`);
+    if (err) parts.push(`${plural(err, 'read error', 'read errors')}`);
+    const detail = list.length === tFiles && parts.length ? ` (${parts.join(', ')})` : '';
+    out.push(`${plural(tFiles, 'transcript file', 'transcript files')} not read${detail}: lead compaction counts too low`);
+  }
+  if (inputs.length) {
+    const names = inputs.slice(0, 3).map((u) => String(u.file).split(/[\\/]/).pop()).join(', ');
+    out.push(`${plural(inputs.length, 'input file', 'input files')} not read (${names}${inputs.length > 3 ? ', ...' : ''}): figures built from ${inputs.length === 1 ? 'it' : 'them'} too low`);
+  }
+  return out.join('; ');
 }
 
 /** "was X, now Y" for the changed headline figures of the newest history entry (at most `max`), with its date. '' when the day was never corrected. */

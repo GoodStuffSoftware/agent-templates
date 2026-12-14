@@ -7,12 +7,15 @@
 // small JSON document (a config, a state file, a brief) are not logs and are left alone. Hooks (hooks/) are not scanned: they read a
 // file's head or tail to decide, not to measure.
 //
-// THREE FINDINGS
+// FOUR FINDINGS
 //   whole-read      a log read whole (readFileSync, readFile, createReadStream collected to a string) inside a try whose catch
 //                   neither counts, reports nor rethrows: a file too big to read vanishes without a word.
 //   silent-limit    a size or byte limit (`x.size > N`) whose branch only skips (continue, return, nothing): nothing counted, said or thrown.
 //   own-reader      a line reader of its own (a readSync loop cut at newline bytes, or readline over createReadStream) instead of
 //                   scripts/lib/read-lines.mjs.
+//   swallowed-read  readLines or readRecords inside a try whose catch neither counts, reports nor rethrows: the shared reader throws
+//                   on a read error so the caller can say so, and this caller turns it back into silence. A catch that rethrows what
+//                   is not ENOENT is fine, so is one that counts the file. Only using the caught error does not count here.
 // "Accounts for it" (counts, reports, rethrows) means the catch or branch body, comments ignored, has one of: ++ or +=, a push or
 // add, a throw, a word with unread/skipp/truncat/warn/report/note/error/why, a console or stderr or write call, or its own use of
 // the caught error.
@@ -193,6 +196,15 @@ export function scanSource(src, { relFile = '' } = {}) {
   if (bytesLoop || rl) {
     const idx = bytesLoop ? ownAt : skel.search(/\bcreateInterface\s*\(/);
     found.push({ kind: 'own-reader', line: lineOf(src, idx), text: snip(idx), file: relFile });
+  }
+
+  // swallowed-read: a shared-reader call whose innermost try swallows the error. The caught error's own use does not count
+  // (an `if` on its code that then returns still swallows); a throw, a count or a word that says so does.
+  const rdRe = /\b(readLines|readRecords)\s*\(/g;
+  while ((m = rdRe.exec(skel))) {
+    const inside = tries.filter((t) => m.index > t.tryOpen && m.index < t.tryClose).sort((a, b) => (b.tryOpen - a.tryOpen))[0];
+    if (!inside) continue;
+    if (!accounts(text(inside.catchOpen + 1, inside.catchClose), '')) found.push({ kind: 'swallowed-read', line: lineOf(src, m.index), text: snip(m.index), file: relFile });
   }
   return found;
 }

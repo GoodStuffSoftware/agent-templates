@@ -11,7 +11,7 @@
 // Emits JSON to stdout: { changed: bool, signals: [...], baseline: {...} }
 
 import { execSyncHidden } from './lib/proc.mjs';
-import { readLines } from './lib/read-lines.mjs';
+import { readLinesCounted, unreadNote } from './lib/read-lines.mjs';
 import { readFileSync, existsSync, writeFileSync, appendFileSync, readdirSync, statSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { userInfo } from 'node:os';
@@ -751,14 +751,14 @@ try {
 // briefs): which rule, how often, where, and whether it is the operator's own or built in. The log is large (tens of
 // thousands of rows), so a line is parsed only when it carries `"dropped":true`; the file is read line by line whatever its size; a missing
 // log gives nothing. Rows from before 0.36.21 have no `operator` flag: the rule is looked up in the current rules.
-function droppedRuleFires(nowT) {
+function droppedRuleFires(nowT, unread = null) {
   const file = join(telemetryDir, 'standing-rules-fires.jsonl');
   try {
     if (!existsSync(file)) return [];
     const since = nowT - 7 * 86400000;
     let own = null;
     const by = new Map();
-    for (const line of readLines(file)) {
+    for (const line of readLinesCounted(file, { unread })) {
       if (!line.includes('"dropped":true')) continue;
       let r;
       try { r = JSON.parse(line); } catch { continue; }
@@ -783,8 +783,10 @@ function droppedRuleFires(nowT) {
 
 try {
   const over = sessionStartOverflow();
-  const fired = droppedRuleFires(nowDate().getTime());
+  const firesUnread = [];
+  const fired = droppedRuleFires(nowDate().getTime(), firesUnread);
   const parts = [];
+  if (firesUnread.length) parts.push(`the fire log could not be read, so dropped rules may be missing here (${unreadNote(firesUnread)})`);
   if (over.length) parts.push(`the session-start standing-rules block drops rules before they reach the model: ${over.map(overflowLine).join('; ')}`);
   if (fired.length) {
     const shown = fired.slice(0, 10).map((e) => `${e.id} x${e.n} in ${e.place} (${e.operator ? 'yours' : 'built in'})`).join('; ');

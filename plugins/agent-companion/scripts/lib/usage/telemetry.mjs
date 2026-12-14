@@ -13,9 +13,10 @@
 //
 // A file is read whole, line by line, whatever its size (0.36.21; it was read from its tail over 48 MiB). A missing file gives no rows; the caller decides whether that
 // is a gap (a metric names the file it needs). Corrupt lines are skipped. Nothing here writes.
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { dayStartMs, DAY_MS } from './days.mjs';
-import { readLines } from '../read-lines.mjs';
+import { readLinesCounted } from '../read-lines.mjs';
 
 const isObj = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
 const nonEmpty = (x) => (typeof x === 'string' && x.trim() !== '' ? x : null);
@@ -23,14 +24,14 @@ const nonEmpty = (x) => (typeof x === 'string' && x.trim() !== '' ? x : null);
 /** The telemetry directory below a state root. */
 export const telemetryDirOf = (root) => join(root, 'telemetry');
 
-export function readRows(file) {
+// null: the file does not exist. A file that exists but cannot be read to its end adds { file, why } to `unread` (when given); the rows read before the error stand.
+export function readRows(file, unread = null) {
+  if (!existsSync(file)) return null;
   const rows = [];
-  try {
-    for (const line of readLines(file)) {
-      if (!line.trim()) continue;
-      try { const j = JSON.parse(line); if (isObj(j)) rows.push(j); } catch { /* torn or corrupt line */ }
-    }
-  } catch { return null; }
+  for (const line of readLinesCounted(file, { unread })) {
+    if (!line.trim()) continue;
+    try { const j = JSON.parse(line); if (isObj(j)) rows.push(j); } catch { /* torn or corrupt line */ }
+  }
   return rows;
 }
 
@@ -40,12 +41,12 @@ const atMs = (r, key = 'at') => (typeof r[key] === 'string' ? Date.parse(r[key])
  * All telemetry of a state root, read once: { spawns, denials, struggle, present } where each list is oldest first
  * and `present` says which files exist. Reviewer rows carry `review_verdict` folded from review-verdicts.jsonl.
  */
-export function readTelemetry(root) {
+export function readTelemetry(root, { unread = null } = {}) {
   const dir = telemetryDirOf(root);
-  const spawns = readRows(join(dir, 'spawns.jsonl'));
-  const verdicts = readRows(join(dir, 'review-verdicts.jsonl'));
-  const denials = readRows(join(dir, 'denials.jsonl'));
-  const struggle = readRows(join(dir, 'struggle.jsonl'));
+  const spawns = readRows(join(dir, 'spawns.jsonl'), unread);
+  const verdicts = readRows(join(dir, 'review-verdicts.jsonl'), unread);
+  const denials = readRows(join(dir, 'denials.jsonl'), unread);
+  const struggle = readRows(join(dir, 'struggle.jsonl'), unread);
   const by = new Map();
   for (const j of verdicts || []) {
     if (nonEmpty(j.review_of_tool_use_id) && typeof j.review_verdict === 'string') by.set(`${j.session_id}|${j.review_of_tool_use_id}`, j.review_verdict);

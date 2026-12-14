@@ -137,6 +137,7 @@ export async function telemetryCoverage({
   // pending legacy import first so a fresh install does not read as silent.
   try { syncLegacy(); } catch { /* fail open */ }
   const telemetryDayCounts = new Map();
+  let telemetryUnread = false; // spawns.jsonl could not be read: its day counts are not known, so no day is judged against them
   // spawns.jsonl is read line by line; a file that cannot be read is counted in notRead and named, not silently taken as empty.
   const notReadPaths = notReadFiles.map((f) => f.path);
   const f = join(telemetryDir(), 'spawns.jsonl');
@@ -153,7 +154,7 @@ export async function telemetryCoverage({
         telemetryDayCounts.set(day, (telemetryDayCounts.get(day) || 0) + 1);
       }
     }
-  } catch { notReadPaths.push(f); }
+  } catch { notReadPaths.push(f); telemetryUnread = true; }
   const notRead = {
     files: notReadPaths.length,
     paths: notReadPaths,
@@ -182,7 +183,10 @@ export async function telemetryCoverage({
     else if (telemetryRows < partialRatio * transcriptSpawns) status = 'partial';
     else status = 'ok';
 
-    if (unknownThroughDay !== null && day <= unknownThroughDay && (status === 'idle' || status === 'ok')) {
+    if (telemetryUnread && transcriptSpawns > 0) {
+      status = 'unknown';
+      unknownDays++;
+    } else if (unknownThroughDay !== null && day <= unknownThroughDay && (status === 'idle' || status === 'ok')) {
       status = 'unknown';
       unknownDays++;
     }
