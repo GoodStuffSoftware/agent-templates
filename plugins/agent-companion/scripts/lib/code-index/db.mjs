@@ -280,6 +280,17 @@ function openRaw(path, { readOnly = false, busyTimeoutMs = 5000 } = {}) {
  * opts: {path, readOnly=false, busyTimeoutMs (5000 write, 50 readOnly), attachTranscripts=false}
  * With attachTranscripts the transcripts store is attached as schema `tr`.
  */
+/** Once per store: files stored before .vue was a language (lang NULL) get lang 'vue', so the refill reads them for symbols. No schema change, nothing else is touched. */
+function stampVueRows(db) {
+  try {
+    if (getMeta(db, 'vue-lang')) return;
+    transaction(db, () => {
+      db.exec("UPDATE content SET lang = 'vue' WHERE lang IS NULL AND content_id IN (SELECT content_id FROM view_file WHERE path LIKE '%.vue')");
+      setMeta(db, 'vue-lang', '1');
+    });
+  } catch { /* best effort: tried again at the next open */ }
+}
+
 export function openCodeDb(opts = {}) {
   const readOnly = !!opts.readOnly;
   const path = opts.path || codeDbPath();
@@ -292,6 +303,7 @@ export function openCodeDb(opts = {}) {
       if (schemaVersionOf(db) < SCHEMA_VERSION) throw new Error('code index schema too old');
     } else {
       migrate(db, CODE_MIGRATIONS, SCHEMA_VERSION, path === ':memory:' ? '' : join(dirname(path), 'lock.json'));
+      stampVueRows(db);
     }
     if (opts.attachTranscripts) {
       const tpath = opts.transcriptsPath || (opts.path ? join(opts.path, '..', 'transcripts.db') : transcriptsDbPath());

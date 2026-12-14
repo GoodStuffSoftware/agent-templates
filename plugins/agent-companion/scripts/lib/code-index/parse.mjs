@@ -196,12 +196,28 @@ function extract(queries, root, deadline) {
   return { symbols, refs: outRefs, truncated };
 }
 
+// .vue: the script blocks are parsed as one JavaScript or TypeScript file in which everything else is blanked out (newlines kept), so every
+// line number is the real file's. A block ends at the first `</script>`, as in a browser, even inside a string or comment.
+const SCRIPT_BLOCK = /<script\b((?:"[^"]*"|'[^']*'|[^>"'])*)(?<!\/)>([\s\S]*?)(<\/script\s*>)/gi;
+const blank = (s) => s.replace(/[^\r\n]/g, ' ');
+export function vueScript(text) {
+  let masked = '', last = 0, lang = 'javascript';
+  for (const m of text.matchAll(SCRIPT_BLOCK)) {
+    const at = m.index + m[0].length - m[2].length - m[3].length;
+    masked += blank(text.slice(last, at)) + m[2];
+    last = at + m[2].length;
+    const l = /\blang\s*=\s*["']?(tsx|ts)\b/i.exec(m[1]);
+    if (l) lang = l[1].toLowerCase() === 'tsx' || lang === 'tsx' ? 'tsx' : 'typescript';
+  }
+  return { lang, text: masked + blank(text.slice(last)) };
+}
+
 export async function parseFile(text, opts = {}) {
   text = typeof text === 'string' ? text : String(text ?? '');
   let language = null;
   try {
     const cfg = opts.cfg || loadPins();
-    const spec = opts.language
+    const spec = opts.language === 'vue' ? { language: 'vue', grammar: 'javascript' } : opts.language
       ? Object.entries(cfg.grammars).flatMap(([gid, g]) => Object.keys(g.languages).map((l) => ({ language: l, grammar: gid }))).find((x) => x.language === opts.language)
       : languageForExtension(opts.ext ?? (opts.path ? extname(opts.path) : ''), cfg);
     if (!spec) return identifiersOnly(text, 'unsupported-language');
@@ -212,13 +228,18 @@ export async function parseFile(text, opts = {}) {
     let st;
     try { st = await loadRuntime(key, opts.dir, cfg); } catch (e) { return identifiersOnly(text, `runtime-load: ${String((e && e.message) || e).slice(0, 140)}`, language, 'error'); }
     if (!st) return identifiersOnly(text, 'runtime-missing', language);
-    const entry = await loadLanguage(st, language, spec.grammar, opts.dir, cfg, opts.queriesDir || QUERIES_DIR);
+    let parseLang = language, parseText = text, grammarId = spec.grammar;
+    if (language === 'vue') {
+      const v = vueScript(text);
+      parseLang = v.lang; parseText = v.text; grammarId = parseLang === 'javascript' ? 'javascript' : 'typescript';
+    }
+    const entry = await loadLanguage(st, parseLang, grammarId, opts.dir, cfg, opts.queriesDir || QUERIES_DIR);
     if (!entry) return identifiersOnly(text, 'grammar-missing', language);
     if (entry.error) return identifiersOnly(text, `grammar-load: ${entry.error}`, language);
     const deadline = Date.now() + (opts.timeoutMs ?? PARSE_TIMEOUT_MS);
     const cancel = () => Date.now() > deadline;
     try { st.parser.setLanguage(entry.lang); } catch (e) { return identifiersOnly(text, `grammar-load: ${String((e && e.message) || e).slice(0, 140)}`, language, 'error'); }
-    const tree = st.parser.parse(text, null, { progressCallback: cancel });
+    const tree = st.parser.parse(parseText, null, { progressCallback: cancel });
     if (!tree) { st.parser.reset(); return identifiersOnly(text, 'timeout', language); }
     try {
       const out = extract(entry.queries, tree.rootNode, deadline);
