@@ -102,11 +102,60 @@ test('api-review rows are labelled as slow reviews, never as past 150 steps (reg
   const rev = (o) => row({ agentId: 'api-review-1', agentType: 'api-review', steps: 43, description: 'review x', ...o });
   writeFileSync(file, jl([rev({}), rev({ agentId: 'api-review-2', steps: 37 })]));
   const only = longRuns({ file, now: NOW });
-  assert.match(only.line, /^Long runs \(24h\): 2 api-review past the slow-review soft limit/);
+  assert.match(only.line, /^Long runs \(24h\): 2 api-review past a soft limit, time or spend \(turns, not steps; not stopped\): 2 slow review, 0 soft spend\n/);
   assert.doesNotMatch(only.line.split('\n')[0], /150/);
   assert.match(only.line, /43 turns \(slow review\)/);
   assert.doesNotMatch(only.line, /43 steps/);
   writeFileSync(file, jl([rev({}), row({ agentId: 'a9', steps: 150 })]));
   const mixed = longRuns({ file, now: NOW }).line.split('\n')[0];
-  assert.match(mixed, /1 past the long-run mark \(150 steps.*; 1 api-review past the slow-review soft limit/);
+  assert.match(mixed, /1 past the long-run mark \(150 steps.*; 1 api-review past a soft limit.*: 1 slow review, 0 soft spend/);
+});
+
+// 0.36.21: an api-review row says why it was logged: past the time limit, past the spend note, or both.
+const revRow = (o) => row({ agentType: 'api-review', steps: 12, description: 'review x', ...o });
+const lineOf = (rows) => { writeFileSync(file, jl(rows)); return longRuns({ file, now: NOW }).line.split('\n'); };
+
+test('api-review row over the spend note only reads "soft spend", not "slow review"', () => {
+  const [head, item] = lineOf([revRow({ agentId: 'r1', durationMin: 3, reason: 'spend', costUsd: 1.2, softUsd: 1, slowMin: 8 })]);
+  assert.match(item, /12 turns \(soft spend\)/);
+  assert.doesNotMatch(item, /slow review/);
+  assert.match(head, /: 0 slow review, 1 soft spend$/);
+});
+
+test('api-review row that is only slow reads "slow review"', () => {
+  const [head, item] = lineOf([revRow({ agentId: 'r1', durationMin: 9, reason: 'slow', costUsd: 0.4, softUsd: 1, slowMin: 8 })]);
+  assert.match(item, /12 turns \(slow review\)/);
+  assert.match(head, /: 1 slow review, 0 soft spend$/);
+});
+
+test('api-review row that is both names both, and the head line counts it in each kind and says so', () => {
+  const [head, item] = lineOf([
+    revRow({ agentId: 'r1', durationMin: 11, reason: 'spend', costUsd: 1.5, softUsd: 1, slowMin: 8 }),
+    revRow({ agentId: 'r2', durationMin: 9, reason: 'slow', costUsd: 1.1, softUsd: 1, slowMin: 8 }),
+    revRow({ agentId: 'r3', durationMin: 2, reason: 'spend', costUsd: 1.1, softUsd: 1, slowMin: 8 }),
+  ].map((r, i) => ({ ...r, steps: 30 - i })));
+  assert.match(item, /30 turns \(slow review and soft spend\)/);
+  assert.equal(head, 'Long runs (24h): 3 api-review past a soft limit, time or spend (turns, not steps; not stopped): 2 slow review, 3 soft spend (2 both, counted in each)');
+});
+
+test('the limits in force decide: a custom slow limit and spend note are honoured', () => {
+  const [, a] = lineOf([revRow({ agentId: 'r1', durationMin: 5, reason: 'spend', costUsd: 0.6, softUsd: 0.5, slowMin: 4 })]);
+  assert.match(a, /\(slow review and soft spend\)/);
+  const [, b] = lineOf([revRow({ agentId: 'r1', durationMin: 9, reason: 'spend', costUsd: 0.6, softUsd: 0.5, slowMin: 12 })]);
+  assert.match(b, /\(soft spend\)/);
+});
+
+test('old api-review rows without the new fields: the spend note text or the duration tells, else the old label', () => {
+  const spendOld = revRow({ agentId: 'o1', durationMin: 3, description: 'review x [passed the $1.00 soft spend limit; not stopped: $1.20 after 5 turn(s)]' });
+  const slowOld = revRow({ agentId: 'o2', durationMin: 9 });
+  const bothOld = revRow({ agentId: 'o3', durationMin: 10, description: 'review y [passed the $1.00 soft spend limit; not stopped: $1.30 after 7 turn(s)]' });
+  const unknownOld = revRow({ agentId: 'o4', durationMin: 2 });
+  const noDuration = revRow({ agentId: 'o5', durationMin: null });
+  const lines = lineOf([spendOld, slowOld, bothOld, unknownOld, noDuration].map((r, i) => ({ ...r, steps: 50 - i })));
+  assert.match(lines[1], /\(soft spend\)/);
+  assert.match(lines[2], /\(slow review\)/);
+  assert.match(lines[3], /\(slow review and soft spend\)/);
+  assert.match(lines[4], /\(slow review\)/, 'cannot be told: today\'s label');
+  assert.match(lines[5], /\(slow review\)/, 'no duration, no note: today\'s label');
+  assert.match(lines[0], /: 4 slow review, 2 soft spend \(1 both, counted in each\)$/);
 });

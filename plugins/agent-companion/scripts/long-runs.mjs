@@ -95,6 +95,25 @@ const short = (s, n) => (s && s.length > n ? `${s.slice(0, n - 3)}...` : s || ''
 
 const isReviewRow = (r) => r.type === 'api-review';
 
+// Why an api-review row was logged: past the slow-review time limit, past the soft spend note, or both. From what the row records:
+// reason, durationMin and slowMin (the time limit in force), costUsd and softUsd (the spend and the note in force). An old row
+// lacks some of these: the spend note's text in the description says it passed the spend note, and a duration of 8 minutes
+// (the default limit) says slow. A row where neither can be told keeps the old label, slow.
+const SPEND_NOTE = /passed the \$[\d.]+ soft spend limit/;
+const DEFAULT_SLOW_MIN = 8;
+export function reviewKinds(r) {
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const dur = num(r.minutes ?? r.durationMin);
+  const slowMin = num(r.slowMin) ?? DEFAULT_SLOW_MIN;
+  const cost = num(r.costUsd);
+  const soft = num(r.softUsd);
+  const spend = r.reason === 'spend' || (cost != null && soft != null && cost >= soft) || SPEND_NOTE.test(String(r.description || ''));
+  const slow = r.reason === 'slow' || (dur != null && dur >= slowMin);
+  if (!slow && !spend) return { slow: true, spend: false };
+  return { slow, spend };
+}
+export const reviewLabel = ({ slow, spend }) => (slow && spend ? 'slow review and soft spend' : spend ? 'soft spend' : 'slow review');
+
 export function longRuns({ since = '24h', now = Date.now(), file } = {}) {
   const from = parseSince(since, now);
   const path = file || join(stateRootPath(), 'state', LONG_RUNS_FILE);
@@ -111,6 +130,7 @@ export function longRuns({ since = '24h', now = Date.now(), file } = {}) {
       steps: r.steps, minutes: r.durationMin ?? null, description: r.description ?? null, ts: r.ts,
       model: e?.model ?? null, tokens: e?.tokens ?? null, compactions: e?.compactions ?? null,
       finalSteps: e?.finalSteps ?? null, finished: e ? e.finished : null,
+      reason: r.reason ?? null, slowMin: r.slowMin ?? null, costUsd: r.costUsd ?? null, softUsd: r.softUsd ?? null,
     };
   });
   if (!runs.length) return { line: 'Long runs (24h): none', runs };
@@ -118,15 +138,20 @@ export function longRuns({ since = '24h', now = Date.now(), file } = {}) {
     const f = r.finalSteps != null ? ` (final ${r.finalSteps}${r.finished ? ', finished' : ', not finished'})` : '';
     const mins = r.minutes != null ? `${Math.max(0, Math.round(r.minutes))} min` : '? min';
     const sm = r.summary ? `\n    why: ${r.summary.name || 'unnamed'}, TYPE ${r.summary.type || '?'}, rung ${r.summary.rung ?? '?'}, ${r.summary.steps} steps in ${r.summary.minutes != null ? Math.max(0, Math.round(r.summary.minutes)) : '?'} min; tools: ${toolsText(r.summary.toolCounts) || 'none'}; ${r.summary.failedCommands ?? '?'} failed commands; brief ${r.summary.briefChars ?? '?'} chars` : '';
-    // An api-review row is a slow review (turns, past the soft time limit), not a step-mark crossing: label it as its own source.
-    const count = isReviewRow(r) ? `${r.steps} turns (slow review)` : `${r.steps} steps`;
+    // An api-review row is a review (turns) past a soft limit, time or spend, not a step-mark crossing: label it as its own source.
+    const count = isReviewRow(r) ? `${r.steps} turns (${reviewLabel(reviewKinds(r))})` : `${r.steps} steps`;
     return `- ${r.type || 'agent'}, ${r.model || 'model ?'}, ${count}${f}, ${mins}, ${r.compactions ?? '?'} compactions: ${short(r.description, 80) || '(no description)'}${sm}`;
   });
-  const slow = runs.filter(isReviewRow).length;
-  const marks = runs.length - slow;
+  const reviews = runs.filter(isReviewRow).map(reviewKinds);
+  const nReviews = reviews.length;
+  const marks = runs.length - nReviews;
   const markText = 'past the long-run mark (150 steps, then every further 100; a marker, not a limit)';
-  const slowText = 'api-review past the slow-review soft limit (turns, not steps; not stopped)';
-  const head = !slow ? `${runs.length} ${markText}` : !marks ? `${runs.length} ${slowText}` : `${runs.length}: ${marks} ${markText}; ${slow} ${slowText}`;
+  const nSlow = reviews.filter((k) => k.slow).length;
+  const nSpend = reviews.filter((k) => k.spend).length;
+  const nBoth = reviews.filter((k) => k.slow && k.spend).length;
+  const kinds = `${nSlow} slow review, ${nSpend} soft spend${nBoth ? ` (${nBoth} both, counted in each)` : ''}`;
+  const slowText = `api-review past a soft limit, time or spend (turns, not steps; not stopped): ${kinds}`;
+  const head = !nReviews ? `${runs.length} ${markText}` : !marks ? `${runs.length} ${slowText}` : `${runs.length}: ${marks} ${markText}; ${nReviews} ${slowText}`;
   return { line: `Long runs (24h): ${head}\n${items.join('\n')}`, runs };
 }
 

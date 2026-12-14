@@ -354,7 +354,7 @@ export async function runApiSdk({
     armHung();
     slowTimer = setTimeout(() => { // soft: one long-runs row and a note, the review goes on
       notes.push(slowNote(Math.round(slowMs / 6000) / 10));
-      logSlowReview({ meta, turns: turnCount, startedAt, now: Date.now(), logRow }).catch(() => {});
+      logSlowReview({ meta, turns: turnCount, startedAt, now: Date.now(), logRow, reason: 'slow', usd, softUsd, slowMs }).catch(() => {});
     }, Math.max(1, slowMs));
     if (slowTimer.unref) slowTimer.unref();
 
@@ -413,7 +413,7 @@ export async function runApiSdk({
           if (msg.error) lastAssistantError = String(msg.error);
           if (usd >= softUsd && !notes.some((n) => n.startsWith('passed the $'))) {
             notes.push(softUsdNote(softUsd)); // also a long-runs row, so the scout lists the review
-            logSlowReview({ meta, turns: turnCount, startedAt, now: Date.now(), logRow, notes: [`${notes[notes.length - 1]}: $${usd.toFixed(2)} after ${turnCount} turn(s)`] }).catch(() => {});
+            logSlowReview({ meta, turns: turnCount, startedAt, now: Date.now(), logRow, reason: 'spend', usd, softUsd, slowMs, notes: [`${notes[notes.length - 1]}: $${usd.toFixed(2)} after ${turnCount} turn(s)`] }).catch(() => {});
           }
           // The backstop is checked between messages (one expensive turn can overshoot it by its own cost);
           // a reply that already ends the turn is the review, so it is kept.
