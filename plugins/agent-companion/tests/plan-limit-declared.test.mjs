@@ -147,3 +147,16 @@ test('a later run that proposes nothing withdraws an older stored proposal for a
     assert.match(sup[0].reason, /it proposes no limit for it: the limit changed on /);
   } finally { fx.cleanup(); _resetPlanWeightsForTests(); }
 });
+
+test('a week that has only just begun is not a measured week: two full weeks since the change plus a third with few readings', () => {
+  const data = step(3); // weeks 3, 4, 5 after the change; week 5 keeps only its first two readings
+  const lastStart = opened(5);
+  const readings = [...data.readings.filter((r) => r.t < lastStart), ...data.readings.filter((r) => r.t >= lastStart).slice(0, 2)];
+  const { accts, plan } = accountRun({ ...data, readings }, { [A]: [STEP_AT] });
+  assert.equal(accts[A].sinceChange.windows, 2);
+  assert.equal(accts[A].sinceChange.short, true);
+  assert.equal(accts[A].sinceChange.firstWindow, new Date(opened(3)).toISOString());
+  assert.deepEqual(plan.proposals, []);
+  const d = plan.decisions.find((x) => x.what === `unitsPerPercentByAccount.${A}`);
+  assert.equal(d.reason, `the limit changed on ${day(STEP_AT)}: 2 weeks measured since then, 3 needed. No new limit is proposed, and the one in force (28.6) stays`);
+});

@@ -485,9 +485,11 @@ export function lastChangeOf(changes, now = Date.now()) {
 }
 // What a fit knows of a declared limit change: { from (ISO), windows (weekly windows that opened after it), firstWindow (ISO, when the first
 // of them opened), need, short }. `short`: fewer windows than MIN_LASTING_WINDOWS, so no limit is proposed.
+// Only COUNTING windows are measured weeks (windowFigures: enough readings, enough of the meter used, one plan): a week that has only just
+// begun is not one. `readings`: the readings those windows hold, so the printed line agrees with the count.
 function sinceChangeOf(chg, rows) {
-  const wins = [...new Set(rows.map((r) => r.win))].sort((a, b) => a - b);
-  return { from: new Date(chg).toISOString(), windows: wins.length, firstWindow: wins.length ? new Date(wins[0] - WEEK).toISOString() : null, need: MIN_LASTING_WINDOWS, short: wins.length < MIN_LASTING_WINDOWS };
+  const figs = windowFigures(rows, { changes: [chg] }).filter((w) => w.counts);
+  return { from: new Date(chg).toISOString(), windows: figs.length, readings: figs.reduce((s, w) => s + w.readings, 0), firstWindow: figs.length ? figs[0].opened : null, need: MIN_LASTING_WINDOWS, short: figs.length < MIN_LASTING_WINDOWS };
 }
 
 // The fit over rows: { n, windows, rms, models: {alias: {weight, interval, readings, calls, held?}}, rangeWindows, upp: {value, interval, windows, noRange}, ... }.
@@ -1031,7 +1033,7 @@ function printAccounts(accounts, accPlan, applying) {
   for (const [acct, a] of Object.entries(accounts)) {
     const d = accPlan.decisions.find((x) => x.what === `unitsPerPercentByAccount.${acct}`);
     const cur = unitsPerPercentFor({ account: acct });
-    const fit1 = d?.changeDeclared ? `no new figure (${a.n} readings in ${a.sinceChange.windows} ${a.sinceChange.windows === 1 ? 'window' : 'windows'} since the change)` : a.enough && d?.changeSeen ? `no new figure (${a.n} readings in ${a.windows} windows, some from before the change)` : a.enough ? `${a.upp.value.toFixed(1)} ${a.upp.interval ? `[${a.upp.interval[0].toFixed(1)}, ${a.upp.interval[1].toFixed(1)}]` : '-'} from ${a.n} readings in ${a.windows} windows` : `no fit (${a.n} usable readings in ${a.windows} windows)`;
+    const fit1 = d?.changeDeclared ? `no new figure (${a.sinceChange.readings ?? a.n} readings in ${a.sinceChange.windows}${a.sinceChange.windows === 1 ? 'window' : 'windows'} since the change)` : a.enough && d?.changeSeen ? `no new figure (${a.n} readings in ${a.windows} windows, some from before the change)` : a.enough ? `${a.upp.value.toFixed(1)} ${a.upp.interval ? `[${a.upp.interval[0].toFixed(1)}, ${a.upp.interval[1].toFixed(1)}]` : '-'} from ${a.n} readings in ${a.windows} windows` : `no fit (${a.n} usable readings in ${a.windows} windows)`;
     console.log(`Account ${acct.slice(0, 8)}: units per 1% ${fit1}; in force ${cur.value} (${cur.basis}); ${d ? `${wordOf(d, applying)}: ${d.reason}` : 'kept: no fit'}${a.unattributedWindows ? `; ${a.unattributedWindows} window(s) left out as unattributed (the switch time inside them is unknown)` : ''}.`);
   }
 }
