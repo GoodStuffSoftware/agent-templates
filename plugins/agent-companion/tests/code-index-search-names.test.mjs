@@ -155,7 +155,7 @@ test('fallback: no name in the sentence, or names that find nothing, stay no mat
   const miss = nf(s, 'where is the function doesNotExistAnywhere defined');
   assert.equal(miss.empty, true);
   assert.deepEqual(miss.nameFallback, { names: ['doesNotExistAnywhere'], found: false });
-  assert.match(formatSearch(miss).text, /no matches \(the full search found nothing, and neither did the names in it: doesNotExistAnywhere\)\. no index matches; fall back to grep/);
+  assert.match(formatSearch(miss).text, /no matches \(the full search found nothing, and neither did the names in it: doesNotExistAnywhere; send one name next time\)\. no index matches; fall back to grep/);
 }));
 
 test('fallback: file names come first, with or without extension and as a path', { skip }, () => withStore((s) => {
@@ -220,4 +220,64 @@ test('fallback: a plain lowercase word counts only as an exact definition, and n
   assert.equal(noise.nameFallback, undefined);
   // plain words are not used for text or file kinds
   assert.equal(nf(s, 'where is tokenizer used in the thing', { kind: 'text' }).nameFallback, undefined);
+}));
+
+// ---- review round: capitals, punctuation, quotes, kinds, budget ----
+
+test('names: sentence-start capitals and ALL CAPS words are plain words, never names', () => {
+  for (const q of ['Where does it live', 'Does Which Where happen', 'the API returns JSON and a TODO', 'Resolver handles scope']) assert.deepEqual(textsOf(q), [], q);
+  assert.deepEqual(recogniseNames('Where does the API return JSON').plain, ['API', 'return', 'JSON']);
+  assert.deepEqual(recogniseNames('Resolver handles scope').plain, ['handles', 'scope'], 'the capital that opens a sentence is dropped');
+  assert.deepEqual(textsOf('Where is parseFooBar'), ['parseFooBar']);
+});
+
+test('names: a path or name followed by sentence punctuation, quotes and backticks', () => {
+  assert.deepEqual(textsOf('what is in src/foo.mjs?'), ['src/foo.mjs']);
+  assert.deepEqual(textsOf('is it in src/foo.mjs.'), ['src/foo.mjs']);
+  assert.deepEqual(textsOf('see (lib/grep-compat.js), then more'), ['lib/grep-compat.js']);
+  assert.deepEqual(textsOf('is `parseFooBar` or \'resolveScope\' or "get_user_name" used?'), ['parseFooBar', 'resolveScope', 'get_user_name']);
+  assert.deepEqual(textsOf('what does the parseFooBar() call do'), []);
+});
+
+test('fallback: an explicit --kind text, file or refs sentence searches in that kind only', { skip }, () => withStore((s) => {
+  const t = nf(s, 'where is the word parseFooBar mentioned', { kind: 'text' });
+  assert.ok(t.hits.length > 0 && t.hits.every((h) => h.type === 'text'));
+  const f = nf(s, 'is there a file named grep-compat anywhere', { kind: 'file' });
+  assert.equal(f.hits[0].path, 'lib/grep-compat.js');
+  assert.ok(f.hits.every((h) => h.type === 'file'));
+  const r = nf(s, 'who calls parseFooBar in this code', { kind: 'refs' });
+  assert.ok(r.hits.length > 0 && r.hits.every((h) => h.type === 'refs'));
+  const asked = formatSearch(r).text;
+  assert.match(asked, /send one name/);
+}));
+
+test('fallback: a path with a question mark after it is found, first', { skip }, () => withStore((s) => {
+  const r = nf(s, 'what does the code in lib/grep-compat.js do?');
+  assert.deepEqual(r.nameFallback.names, ['lib/grep-compat.js']);
+  assert.equal(r.hits[0].path, 'lib/grep-compat.js');
+  assert.equal(r.hits[0].type, 'file');
+}));
+
+test('fallback: a camel-case product name does not put a look-alike file before the real definition', { skip }, () => withStore((s) => {
+  const r = nf(s, 'how does the TypeScript tokenizer relate to resolveScope');
+  assert.deepEqual(r.nameFallback.names, ['TypeScript', 'resolveScope']);
+  assert.equal(r.hits[0].type, 'def');
+  assert.equal(r.hits[0].name, 'resolveScope');
+}));
+
+test('fallback: one noisy name cannot push another name off the first page (text hits alternate)', { skip }, () => withStore((s) => {
+  const r = nf(s, 'is genericName related to the prose parseFooBar', { kind: 'text', limit: 8 });
+  assert.deepEqual(r.nameFallback.names, ['genericName', 'parseFooBar']);
+  assert.ok(r.hits.some((h) => h.path === 'docs/notes.md'), 'the one prose hit of parseFooBar is on page 1');
+}));
+
+test('fallback: a sentence with ten names stays inside the budget and the time of a normal search', { skip }, () => withStore((s) => {
+  const ten = 'compare parseFooBar resolveScope genericName bulkItem1 bulkItem2 tokenizer foo-bar get_x_y lib/grep-compat.js src/use.js with each other';
+  const t0 = Date.now();
+  const r = nf(s, ten);
+  assert.ok(Date.now() - t0 < 2000);
+  assert.equal(r.nameFallback.names.length, 8, 'at most eight names');
+  const f = formatSearch(r, { budgetTokens: 300 });
+  assert.ok(f.text.length < 300 * 6, `answer is cut to the budget (${f.text.length} chars)`);
+  assert.match(f.text, /has_more: (yes|no)/);
 }));

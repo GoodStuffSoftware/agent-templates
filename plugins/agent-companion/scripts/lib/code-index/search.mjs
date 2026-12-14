@@ -526,9 +526,9 @@ function searchNames(db, q, kind, ctx) {
       if (kind === 'refs') refs.push(...findRefs(db, n.text, ctx));
       if (kind === 'text' || kind === 'any') {
         const t = findText(db, n.text, ctx);
-        for (const h of t.hits) { h._toks = t.tokens; text.push(h); }
+        text.push(t.hits.map((h) => { h._toks = t.tokens; return h; }));
       }
-      if (kind === 'file' || kind === 'any') files.push(...findFiles(db, n.text, ctx).map((h) => ({ h, n: n.text })));
+      if (kind === 'file' || kind === 'any') files.push(...findFiles(db, n.text, ctx).map((h) => ({ h, n: n.text, strong: n.shape !== 'camel' })));
       if (kind === 'any') mem.push(...findMemory(db, n.text, ctx));
     }
   };
@@ -549,7 +549,9 @@ function searchNames(db, q, kind, ctx) {
 
   const key = (h) => `${h.repo}\u0000${h.path}`;
   const dedupe = (list, keyOf) => { const s = new Set(); return list.filter((h) => { const k = keyOf(h); if (s.has(k)) return false; s.add(k); return true; }); };
-  const exactFiles = dedupe(files.filter(({ h, n }) => isExactFileName(h.path, n)).map(({ h }) => h), key);
+  // One hit of each name in turn: a noisy name (a product or language name in the sentence) cannot push the others off the page.
+  const textHits = []; for (let i = 0; text.some((l) => i < l.length); i++) for (const l of text) if (i < l.length) textHits.push(l[i]);
+  const exactFiles = dedupe(files.filter(({ h, n, strong }) => strong && isExactFileName(h.path, n)).map(({ h }) => h), key);
   const otherFiles = files.map(({ h }) => h);
   const uniqDefs = dedupe(defs, (d) => `${d.repo}\u0000${d.path}\u0000${d.start}\u0000${d.qual}`);
   uniqDefs.sort((a, b) => a.tier - b.tier); // stable: each name's own order is kept inside a tier
@@ -557,14 +559,14 @@ function searchNames(db, q, kind, ctx) {
   let ambiguous = null;
   if (kind === 'def') all = uniqDefs;
   else if (kind === 'refs') all = dedupe(refs, (r) => `${r.repo}\u0000${r.path}\u0000${r.name}`);
-  else if (kind === 'text') all = dedupe(text, key);
+  else if (kind === 'text') all = dedupe(textHits, key);
   else if (kind === 'file') all = dedupe([...exactFiles, ...otherFiles], key);
   else {
     const seen = new Set(exactFiles.map(key));
     all = [...exactFiles];
     const covered = new Set(uniqDefs.map(key));
     for (const d of uniqDefs) all.push(d);
-    for (const h of dedupe(text, key)) if (!covered.has(key(h)) && !seen.has(key(h))) all.push(h);
+    for (const h of dedupe(textHits, key)) if (!covered.has(key(h)) && !seen.has(key(h))) all.push(h);
     const have = new Set(all.map(key));
     for (const h of dedupe(otherFiles, key)) if (!have.has(key(h))) all.push(h);
     all = all.concat(dedupe(mem, (m) => `${m.memory}\u0000${m.path}\u0000${m.symbol}`));
@@ -759,8 +761,8 @@ export function formatSearch(result, opts = {}) {
   }
   const nf = result.nameFallback;
   const nameList = nf ? nf.names.join(', ') : '';
-  if (nf && !result.empty) lines.push(`the full search found nothing; searched the names in it instead: ${nameList}`);
-  if (result.empty) lines.push(`${result.noIndexedFileUnder ? `no indexed file under --path ${result.noIndexedFileUnder}` : 'no matches'}${nf ? ` (the full search found nothing, and neither did the names in it: ${nameList})` : ''}. ${result.fallback}`);
+  if (nf && !result.empty) lines.push(`the full search found nothing; searched the names in it instead: ${nameList}. Next time send one name (function, class, file or exact string).`);
+  if (result.empty) lines.push(`${result.noIndexedFileUnder ? `no indexed file under --path ${result.noIndexedFileUnder}` : 'no matches'}${nf ? ` (the full search found nothing, and neither did the names in it: ${nameList}; send one name next time)` : ''}. ${result.fallback}`);
   const tailFor = (shown) => {
     const more = result.has_more || shown < result.hits.length;
     const cursor = more ? (shown < result.hits.length ? makeCursor(result.queryHash, result.offset + shown, result.snapshot) : result.cursor) : null;
