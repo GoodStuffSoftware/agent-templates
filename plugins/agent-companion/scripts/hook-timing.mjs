@@ -17,6 +17,7 @@
 //   node hook-timing.mjs --file <path>         # read this file only
 
 import { readTimingRows, inWindow, analyze, renderText } from './lib/hook-timing.mjs';
+import { unreadNote } from './lib/read-lines.mjs';
 
 const argv = process.argv.slice(2);
 const val = (n) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : undefined; };
@@ -52,11 +53,13 @@ if (val('--day')) {
 }
 
 const file = val('--file');
-const rows = inWindow(readTimingRows(file ? { files: [file] } : {}), { sinceMs, untilMs });
+const unread = [];
+const rows = inWindow(readTimingRows({ ...(file ? { files: [file] } : {}), unread }), { sinceMs, untilMs });
 const result = analyze(rows);
 
 if (has('--json')) {
-  process.stdout.write(`${JSON.stringify({ window: label, ...result }, null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify({ window: label, ...result, ...(unread.length ? { unread: unreadNote(unread) } : {}) }, null, 2)}\n`);
 } else {
   process.stdout.write(`${renderText(result, label)}\n`);
+  if (unread.length) process.stdout.write(`${unreadNote(unread)}\n`);
 }

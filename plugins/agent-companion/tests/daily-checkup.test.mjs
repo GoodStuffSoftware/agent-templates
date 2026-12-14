@@ -1027,3 +1027,38 @@ test('accounts unset: rebuildHistoryDays never touches the history file (--force
     assert.equal(readFileSync(checkupPaths().history, 'utf8'), before);
   } finally { if (saved !== undefined) process.env.CLAUDE_PLUGIN_OPTION_CLAUDE_ACCOUNTS = saved; fx.cleanup(); }
 });
+
+test('one unreadable transcript is counted once as not read, and the note names it', () => {
+  const { fx, root } = mk();
+  try {
+    put(join(root, 'projA', 's1.jsonl'), [asst('a1', '2026-10-09T12:00:00Z', SONNET, TEN_M)]);
+    put(join(root, 'projA', 's2.jsonl'), [asst('a2', '2026-10-09T12:00:00Z', SONNET, TEN_M)]);
+    // The reader of s2 fails (an injected failure: a file that cannot be read cannot be made portably).
+    const failing = (f, fst, ctx) => { if (f.path.endsWith('s2.jsonl')) throw Object.assign(new Error('boom'), { code: 'EIO' }) };
+    const scan = scanTranscripts({ root, nowT: NOW, holdMs: 0, scanOne: failing });
+    assert.equal(scan.filesSeen, 2);
+    assert.equal(scan.filesRead, 1, 'the failed file is not counted as read');
+    assert.equal(scan.unread.length, 1);
+    assert.match(scan.unreadNote, /^1 file not read: s2\.jsonl/);
+  } finally { fx.cleanup(); }
+});
+
+test('an unreadable history or ceiling log is named, and a history that cannot be read whole appends nothing', () => {
+  const { fx, root } = mk();
+  try {
+    const a = T('2026-10-09T08:00:00Z');
+    const unread = [];
+    mkdirSync(join(fx.stateDir, 'telemetry', 'context-ceiling.jsonl'), { recursive: true }); // a directory named like the log
+    assert.equal(countCeilingNudges(a, a + DAY_MS, unread), 0);
+    assert.equal(unread.length, 1);
+    assert.match(unread[0].file, /context-ceiling\.jsonl$/);
+    const h = join(fx.dir, 'hist-dir.jsonl');
+    mkdirSync(h, { recursive: true });
+    const u2 = [];
+    assert.deepEqual(readHistory(h, u2), []);
+    assert.equal(u2.length, 1);
+    assert.deepEqual(readHistory(join(fx.dir, 'no-such.jsonl'), u2), [], 'a missing history is no history, not an unread one');
+    assert.equal(u2.length, 1);
+    void root;
+  } finally { fx.cleanup(); }
+});

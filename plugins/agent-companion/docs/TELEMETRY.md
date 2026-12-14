@@ -919,6 +919,10 @@ Written by `hooks/lib/regex-safety.mjs` (shared `appendLog`, append-only, a fail
 | `reason` | string | `timeout` (the 50 ms per-call cap), `budget` (the 1 s per-hook evaluation budget was spent, so it did not run) or `error` (a direct test of a safe pattern threw) |
 | `ms` | number | time spent on this evaluation; 0 for `budget` |
 
+### Usage analysis day results: unread transcripts
+
+A day result in `state/usage-analysis/` is marked `incomplete` (files, fields, why, the unread files) when a lead transcript could not be read. Only the lead compaction counts are too low then; every other figure reads other files. The summary line, the report, the latest file, the status file and the scheduled run's JSON each add one short note, and nothing when no file is unread. The note is not part of the text a session gets at its start. A recompute that changes a headline figure adds an entry to `valueHistory` (`was`, `now`) and the summary says "was X, now Y" once. The trailing-7 figure, the only combined figure that reads the lead compaction counts, names the incomplete days it uses in `combinedIncomplete`. Days stored by older code carry only the count and are reported the same way.
+
 ### `standing-rules-fires.jsonl`: every standing rule injected (0.31.93)
 
 Written by `hooks/standing-rules.mjs` (session-start, user-prompt) and the spawn guard (`hooks/lib/sg-finish.mjs`), one row per rule laid out for injection, same shape as `knowledge-fires.jsonl`. Append-only, nothing read, a failed write is ignored. A rule refused as invalid is never matched and writes nothing; a turn that injects nothing writes nothing. There is no rotation (the knowledge fire log has none either). Off: option `standing_rules_fire_log` (default on).
@@ -1264,9 +1268,11 @@ against `spawns.jsonl` day by day:
 
 Surfaced two ways: the `telemetry-coverage` audit check (`node
 scripts/audit.mjs --only telemetry-coverage`), and the `enforcement_silent`
-scout signal in `scripts/detect.mjs` (capped at 20s / 5,000 files / 2GB so
-the daily scout's quiet-day fast path stays fast; `truncated: true` when a
-cap applies).
+scout signal in `scripts/detect.mjs`. Neither has a file or byte limit; the
+scout reads the newest files first under a 60 s time limit so its quiet-day
+fast path stays fast. When the time limit leaves files out, the days they could
+still add to are `status: 'unknown'` (never a signal) and the output says
+what was left out (`scope.sentence`).
 
 ## Reading these files
 

@@ -105,7 +105,7 @@
 import {
   readdirSync, statSync, createReadStream, readFileSync, openSync, readSync, closeSync, fstatSync,
 } from 'node:fs';
-import { createInterface } from 'node:readline';
+import { readLines, unreadNote } from './read-lines.mjs';
 import { join, resolve } from 'node:path';
 import { claudeDir } from '../../hooks/lib/context.mjs';
 
@@ -172,6 +172,9 @@ function readMeta(jsonlPath) {
 //   other       include every other *.jsonl found anywhere under the root,
 //               e.g. workflow journals (default false) — for callers that
 //               scan for a string in any JSONL, not for transcripts
+//   newest      sort by modification time, newest first, before the caps apply
+//               (default false: walk order, which knowledge-cost and
+//               knowledge-replay rely on)
 //   project     function(projectDirName) -> boolean filter
 //   meta        read subagent .meta.json sidecars (default true)
 //   anyDepth    walk every directory under root depth-first and classify
@@ -183,31 +186,58 @@ function readMeta(jsonlPath) {
 export function discoverTranscripts(root, {
   sinceMs = -Infinity, maxFiles = Infinity, maxBytes = Infinity,
   main = true, subagents = true, workflows = false, other = false,
-  project = null, meta = true, anyDepth = false,
+  project = null, meta = true, anyDepth = false, newest = false,
 } = {}) {
-  const files = [];
-  let truncated = false;
-  let totalBytes = 0;
+  // Candidates are collected first and the caps applied after, so `newest`
+  // can keep the most recent files and the result can say what it left out.
+  const cands = [];
 
   const consider = (path, info) => {
     let st;
     try { st = statSync(path); } catch { return; }
     if (st.mtimeMs < sinceMs) return;
-    if (files.length >= maxFiles || totalBytes + st.size > maxBytes) { truncated = true; return; }
-    totalBytes += st.size;
-    const entry = { path, size: st.size, mtimeMs: st.mtimeMs, ...info };
-    if (info.kind === 'subagent') {
-      const m = meta ? readMeta(path) : {};
-      entry.meta = m;
-      entry.agentType = m.agentType || NO_META_AGENT_TYPE;
-      entry.agentName = m.name || null;
-      entry.declaredModel = m.model || null;
+    cands.push({ path, st, info });
+  };
+
+  const finish = (exists) => {
+    if (newest) cands.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
+    const files = [];
+    let truncated = false;
+    let totalBytes = 0;
+    let foundBytes = 0;
+    let leftFiles = 0;
+    let leftBytes = 0;
+    let leftNewest = null;
+    for (const { path, st, info } of cands) {
+      foundBytes += st.size;
+      if (files.length >= maxFiles || totalBytes + st.size > maxBytes) {
+        truncated = true;
+        leftFiles++;
+        leftBytes += st.size;
+        if (leftNewest === null || st.mtimeMs > leftNewest) leftNewest = st.mtimeMs;
+        continue;
+      }
+      totalBytes += st.size;
+      const entry = { path, size: st.size, mtimeMs: st.mtimeMs, ...info };
+      if (info.kind === 'subagent') {
+        const m = meta ? readMeta(path) : {};
+        entry.meta = m;
+        entry.agentType = m.agentType || NO_META_AGENT_TYPE;
+        entry.agentName = m.name || null;
+        entry.declaredModel = m.model || null;
+      }
+      files.push(entry);
     }
-    files.push(entry);
+    return {
+      files, truncated, exists,
+      found: { files: cands.length, bytes: foundBytes },
+      leftOut: { files: leftFiles, bytes: leftBytes, newestMtimeMs: leftNewest },
+      newest: !!newest,
+    };
   };
 
   let top;
-  try { top = readdirSync(root, { withFileTypes: true }); } catch { return { files, truncated, exists: false }; }
+  try { top = readdirSync(root, { withFileTypes: true }); } catch { return { files: [], truncated: false, exists: false }; }
 
   if (anyDepth) {
     // Depth-agnostic walk (depth-first, the order the coverage and
@@ -241,7 +271,7 @@ export function discoverTranscripts(root, {
         });
       }
     }
-    return { files, truncated, exists: true };
+    return finish(true);
   }
 
   // Everything under a directory that is not already a known transcript
@@ -323,8 +353,41 @@ export function discoverTranscripts(root, {
       }
     }
   }
-  return { files, truncated, exists: true };
+  return finish(true);
 }
+
+// --- What a discovery left out ----------------------------------------------
+//
+// One sentence for every caller, and the same facts as fields for JSON.
+// readScope(disc) -> { readFiles, readBytes, foundFiles, foundBytes,
+// leftOutFiles, leftOutBytes, newestFirst, leftOut, sentence }; `sentence` is
+// '' when nothing was left out. Callers that read fewer files than discovery
+// returned (a time limit) pass { readFiles, readBytes } instead.
+const GB = 1024 ** 3;
+export function readScope(disc, { readFiles, readBytes } = {}) {
+  const d = disc || {};
+  const kept = d.files || [];
+  const rf = readFiles ?? kept.length;
+  const rb = readBytes ?? kept.reduce((n, f) => n + (f.size || 0), 0);
+  const foundFiles = d.found?.files ?? kept.length;
+  const foundBytes = d.found?.bytes ?? rb;
+  const leftOutFiles = Math.max(0, foundFiles - rf);
+  const leftOutBytes = Math.max(0, foundBytes - rb);
+  const newestFirst = !!d.newest;
+  let sentence = '';
+  if (leftOutFiles > 0) {
+    const unit = foundBytes >= GB / 10 ? GB : 1024 ** 2;
+    const num = (b) => (b / unit).toFixed(1);
+    const label = unit === GB ? 'GB' : 'MB';
+    sentence = `read ${num(rb)} of ${num(foundBytes)} ${label}${newestFirst ? ', the newest files' : ''}; `
+      + `${leftOutFiles.toLocaleString('en-US')} ${newestFirst ? 'older ' : ''}file${leftOutFiles === 1 ? '' : 's'} left out`;
+  }
+  return {
+    readFiles: rf, readBytes: rb, foundFiles, foundBytes, leftOutFiles, leftOutBytes,
+    newestFirst, leftOut: leftOutFiles > 0, sentence,
+  };
+}
+export const leftOutSentence = (disc, o) => readScope(disc, o).sentence;
 
 // --- Line reader ---------------------------------------------------------------
 //
@@ -340,16 +403,10 @@ export async function* readRecords(path, { prefilter = null, stats = null } = {}
   s.lines = s.lines || 0;
   s.bytes = s.bytes || 0;
   s.unparseable = s.unparseable || 0;
-  let rl;
-  try {
-    rl = createInterface({ input: createReadStream(path, { encoding: 'utf8' }), crlfDelay: Infinity });
-  } catch {
-    return;
-  }
   let lastBad = false;
   let first = true;
   try {
-    for await (let line of rl) {
+    for (let line of readLines(path)) {
       // A UTF-8 byte-order mark would make the first record unparseable.
       if (first) { first = false; if (line.charCodeAt(0) === 0xfeff) line = line.slice(1); }
       if (!line) continue;
@@ -361,8 +418,11 @@ export async function* readRecords(path, { prefilter = null, stats = null } = {}
       lastBad = false;
       if (rec && typeof rec === 'object') yield rec;
     }
-  } catch {
-    // unreadable mid-stream (file vanished, permission): what was read stands
+  } catch (e) {
+    // Unreadable (missing, permission, vanished mid-read): what was read stands and `stats.failed` says why, so a caller can
+    // count the file as not read. The reader never skips a file without a word.
+    s.failed = (e && (e.code || e.message)) || 'read error';
+    return;
   }
   if (lastBad) s.truncatedTail = !endsWithNewline(path);
 }
@@ -955,13 +1015,15 @@ export async function scanCorpus({
   const started = clock();
   const dir = transcriptsRoot(root);
   const disc = discoverTranscripts(dir, {
-    sinceMs, maxFiles, maxBytes, main, subagents, workflows, project,
+    sinceMs, maxFiles, maxBytes, main, subagents, workflows, project, newest: maxMs != null,
   });
   const byPath = (a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   const files = [...disc.files].sort(maxMs != null ? (a, b) => (b.mtimeMs - a.mtimeMs) || byPath(a, b) : byPath);
   let truncated = disc.truncated;
   let read = 0;
   let attempted = 0;
+  let readBytes = 0;
+  const unread = [];
   const buffered = [];
   for (const f of files) {
     if (maxMs != null && clock() - started > maxMs) { truncated = true; break; }
@@ -974,8 +1036,11 @@ export async function scanCorpus({
         agentName: f.kind === 'subagent' ? f.agentName : null,
         keepSummaries,
       });
-    } catch { continue; }
+    } catch (e) { unread.push({ file: f.path, why: (e && (e.code || e.message)) || 'read error' }); continue; }
+    // A file that failed (at the start or halfway) is one unread file, never a read one: its partial result is dropped.
+    if (result.stats.failed) { unread.push({ file: f.path, why: result.stats.failed }); continue; }
     read += 1;
+    readBytes += f.size || 0;
     if (crossFileDedup) buffered.push({ result, entry: f, mtimeMs: f.mtimeMs });
     else if (onFile) await onFile(result, f);
   }
@@ -990,8 +1055,9 @@ export async function scanCorpus({
     }
   }
   return {
-    root: dir, exists: disc.exists, filesFound: disc.files.length, filesRead: read,
-    filesSkipped: files.length - attempted, truncated, wallMs: clock() - started, crossFile,
+    root: dir, exists: disc.exists, filesFound: disc.found?.files ?? disc.files.length, filesRead: read,
+    filesSkipped: files.length - attempted, unread, unreadNote: unreadNote(unread), truncated: truncated || readScope(disc, { readFiles: read, readBytes }).leftOut,
+    scope: readScope(disc, { readFiles: read, readBytes }), wallMs: clock() - started, crossFile,
   };
 }
 

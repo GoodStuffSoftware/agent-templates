@@ -89,3 +89,21 @@ test('parseArgs: defaults and validation', () => {
   assert.throws(() => parseArgs(['--count', '0']));
   assert.throws(() => parseArgs(['--nope']));
 });
+
+// ---- 0.36.21: no size limit; a file that cannot be read is counted ----
+test('sampleCalls reads a transcript with a line longer than one read chunk and a multi-byte call; an unreadable file is counted, not skipped silently', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ac-replay-')));
+  try {
+    const cmd = `echo ${'é中'.repeat(40)} \u{1F600}`;
+    const text = [line({ type: 'user', sessionId: 'sess-1', cwd: '/work/proj', message: { content: 'x'.repeat(1.5 * (1 << 20)) } }), // longer than the 1 MiB chunk
+      use('c1', 'Bash', { command: cmd }), res('c1', 'ok')].join('\n');
+    writeFileSync(join(root, 'big.jsonl'), text);
+    mkdirSync(join(root, 'bad.jsonl')); // a "transcript" that cannot be read as a file
+    const files = listTranscripts(root, 0); // listTranscripts only takes regular files, so give the unreadable one by hand
+    const stats = { unreadable: 0 };
+    const got = await sampleCalls({ files: [...files, join(root, 'bad.jsonl')], count: 5, seed: 's', stats });
+    assert.equal(got.length, 1);
+    assert.equal(got[0].call.tool_input.command, cmd);
+    assert.equal(stats.unreadable, 1);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

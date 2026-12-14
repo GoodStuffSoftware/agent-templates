@@ -41,11 +41,12 @@ console.log(`transcript-report — last ${report.windowDays}d (${report.generate
 if (!s.rootExists) console.log('transcripts root not found — nothing to report');
 console.log(`files: ${s.filesRead} read of ${s.filesFound} found (${s.mainFiles} main, ${s.subagentFiles} subagent), `
   + `${s.filesWithRequestsInWindow} with requests in window, ${(s.wallMs / 1000).toFixed(1)}s`
-  + `${s.truncated ? ` — TRUNCATED (${s.filesSkipped} files skipped; newest were read first)` : ''}`);
+  + `${s.scope?.sentence ? ` — ${s.scope.sentence}` : ''}`);
 if (s.crossFile) {
   console.log(`cross-file: ${n(s.crossFile.ids)} request ids in more than one file; max over copies changed ${n(s.crossFile.idsMaxDiffers)}, `
     + `original file is not the first in path order for ${n(s.crossFile.ownerNotPathFirst)}`);
 }
+if (s.unreadNote) console.log(s.unreadNote);
 const d = report.dedup;
 console.log(`dedup: ${n(d.reloggedLines)} re-logged lines, ${n(d.duplicateUuidLines)} duplicate-uuid lines, `
   + `${n(d.crossFileDuplicates)} cross-file copies${report.options.crossFileDedup ? ' (not counted)' : ' (dedup off)'}, `

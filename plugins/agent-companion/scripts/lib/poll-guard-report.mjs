@@ -15,8 +15,9 @@
 //
 // Read-only. Never writes a setting or anything under ~/.claude.
 
+import { unreadNote } from './read-lines.mjs';
 import {
-  discoverTranscripts, transcriptsRoot as sharedTranscriptsRoot, readRecords, usageOf, contextTokensOf, SYNTHETIC_MODEL,
+  discoverTranscripts, transcriptsRoot as sharedTranscriptsRoot, readRecords, readScope, usageOf, contextTokensOf, SYNTHETIC_MODEL,
 } from './transcripts.mjs';
 import { evaluate, POLL_TOOLS, LAUNCH_TOOLS } from '../../hooks/lib/poll-guard.mjs';
 
@@ -41,11 +42,11 @@ const COLLECT_TOOLS = [...POLL_TOOLS, ...LAUNCH_TOOLS];
 // hasInFlightLaunch() pairs the two). The substring prefilter stays cheap
 // (skips JSON.parse on lines mentioning none of these tool names, or
 // looking like neither a notification nor an isMeta record).
-async function collectCalls(path) {
+async function collectCalls(path, stats = null) {
   const out = [];
   const prefilter = (line) => (line.includes('"type":"assistant"') && COLLECT_TOOLS.some((name) => line.includes(`"${name}"`)))
     || (line.includes('"type":"user"') && (line.includes('task-notification') || line.includes('"isMeta":true')));
-  for await (const rec of readRecords(path, { prefilter })) {
+  for await (const rec of readRecords(path, { prefilter, stats })) {
     if (rec.type === 'user') {
       out.push({ toolName: null, notification: rec, ts: rec.timestamp || null, contextTokens: 0, model: null });
       continue;
@@ -154,19 +155,25 @@ function episodesOf(calls, opts) {
 // Returns { root, exists, filesFound, filesRead, truncated, episodeCount,
 // totalWakes, totalContextTokens, byFile[], episodes[] }.
 export async function scanPollGuardEpisodes({
-  root, sinceMs = -Infinity, maxFiles, maxBytes, maxMs = null, main = true, subagents = true, opts = {},
+  root, sinceMs = -Infinity, maxFiles, maxBytes, maxMs = null, main = true, subagents = true, opts = {}, clock = Date.now,
 } = {}) {
   const dir = transcriptsRoot(root);
-  const disc = discoverTranscripts(dir, { sinceMs, maxFiles, maxBytes, main, subagents });
+  const disc = discoverTranscripts(dir, { sinceMs, maxFiles, maxBytes, main, subagents, newest: true });
   let truncated = disc.truncated;
-  const started = Date.now();
+  const started = clock();
   const byFile = [];
+  const unread = [];
   let filesRead = 0;
+  let readBytes = 0;
   for (const f of disc.files) {
-    if (maxMs != null && Date.now() - started > maxMs) { truncated = true; break; }
-    filesRead += 1;
+    if (maxMs != null && clock() - started > maxMs) { truncated = true; break; }
+    const readStats = {};
     let calls;
-    try { calls = await collectCalls(f.path); } catch { continue; }
+    try { calls = await collectCalls(f.path, readStats); } catch (e) { readStats.failed = (e && (e.code || e.message)) || 'read error'; }
+    // A file that failed, at the start or halfway, is one unread file: never counted as read, and its partial calls are dropped.
+    if (readStats.failed) { unread.push({ file: f.path, why: readStats.failed }); continue; }
+    filesRead += 1;
+    readBytes += f.size || 0;
     if (!calls.length) continue;
     const episodes = episodesOf(calls, opts);
     if (episodes.length) {
@@ -180,12 +187,16 @@ export async function scanPollGuardEpisodes({
   })));
   const totalWakes = episodes.reduce((s, e) => s + e.wakes, 0);
   const totalContextTokens = episodes.reduce((s, e) => s + (e.contextTokens || 0), 0);
+  const scope = readScope(disc, { readFiles: filesRead, readBytes });
   return {
     root: dir,
     exists: disc.exists,
-    filesFound: disc.files.length,
+    filesFound: scope.foundFiles,
     filesRead,
-    truncated,
+    unread,
+    unreadNote: unreadNote(unread),
+    truncated: truncated || scope.leftOut,
+    scope,
     episodeCount: episodes.length,
     totalWakes,
     totalContextTokens,

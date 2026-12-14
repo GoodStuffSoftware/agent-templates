@@ -17,25 +17,30 @@
 // transcript inside MATCH_TOLERANCE_MS is left unmatched and never guessed —
 // the same "detect, don't pretend" posture every check in this plugin takes.
 //
-// Bounded on purpose: an unbounded transcript walk over every project this
-// machine has touched took over two minutes in practice. Both the file walk
-// (mtime floor) and the wall clock (maxMs) are capped, same shape as
-// scripts/lib/coverage.mjs's telemetry-coverage check.
+// The file walk is bounded by an mtime floor (hours) and the wall clock (maxMs,
+// a safety net). Each file is read at its head and tail only, so no file or
+// byte limit is needed.
 
 import {
-  existsSync, openSync, fstatSync, readSync, closeSync, readFileSync,
+  existsSync, openSync, fstatSync, readSync, closeSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { readLinesCounted, unreadNote } from './read-lines.mjs';
 import {
   telemetryDir, classifyModel, classifyReferenceModel, modelTiers,
   parseSemver, semverBelow, tailRecords,
 } from '../../hooks/lib/context.mjs';
-import { discoverTranscripts, transcriptsRoot as sharedTranscriptsRoot } from './transcripts.mjs';
+import { discoverTranscripts, readScope, transcriptsRoot as sharedTranscriptsRoot } from './transcripts.mjs';
 
 const DEFAULT_HOURS = 48;
-const DEFAULT_MAX_FILES = 3000;
-const DEFAULT_MAX_BYTES = 500 * 1024 * 1024; // 500 MB
-const DEFAULT_MAX_MS = 20000;
+// No file or byte limit: the check reads only the first 16 KB and the tail of
+// each file (about 3 s for a week of transcripts), and a limit once gave a
+// wrong verdict (1 mismatch in 203 spawns instead of 21 in 1,467). maxFiles and
+// maxBytes stay as options for callers and tests that want one. The time limit
+// is a safety net only.
+const DEFAULT_MAX_FILES = Infinity;
+const DEFAULT_MAX_BYTES = Infinity;
+const DEFAULT_MAX_MS = 60000;
 const MATCH_TOLERANCE_MS = 10 * 60 * 1000; // 10 minutes: generous enough for premium-cap queueing
 const HEAD_READ_BYTES = 16 * 1024;
 
@@ -93,21 +98,22 @@ function lastAssistantModel(path) {
 // is not started by an Agent spawn, so it has no spawns.jsonl row to match.
 function collectSubagentFiles(root, sinceMs, maxFiles, maxBytes) {
   const bySession = new Map();
-  const { files, truncated } = discoverTranscripts(root, {
-    sinceMs, maxFiles, maxBytes, main: false, subagents: true, workflows: false, meta: false, anyDepth: true,
+  const disc = discoverTranscripts(root, {
+    sinceMs, maxFiles, maxBytes, main: false, subagents: true, workflows: false, meta: false, anyDepth: true, newest: true,
   });
+  const { files, truncated } = disc;
   for (const f of files) {
     if (!bySession.has(f.sessionId)) bySession.set(f.sessionId, []);
     bySession.get(f.sessionId).push({ file: f.path, mtimeMs: f.mtimeMs });
   }
-  return { bySession, truncated };
+  return { bySession, truncated, disc };
 }
 
-function readSpawnRows(sinceMs, nowMs) {
+function readSpawnRows(sinceMs, nowMs, unread = []) {
   const f = join(telemetryDir(), 'spawns.jsonl');
   if (!existsSync(f)) return [];
   const out = [];
-  for (const line of readFileSync(f, 'utf8').split('\n')) {
+  for (const line of readLinesCounted(f, { unread })) {
     const t = line.trim();
     if (!t) continue;
     let row;
@@ -140,7 +146,8 @@ function supersededGenerationFor(actualModelId, requestedAlias) {
 }
 
 // scanModelMismatches({ hours, now, transcriptsRoot, maxFiles, maxBytes, maxMs })
-//   -> { checked, matched, unmatched, mismatches: [...], truncated }
+//   -> { checked, matched, unmatched, mismatches: [...], truncated, scope }
+// scope is lib/transcripts.mjs readScope(): what was read and what was left out.
 export async function scanModelMismatches({
   hours = DEFAULT_HOURS,
   now = new Date(),
@@ -154,13 +161,15 @@ export async function scanModelMismatches({
   const sinceMs = nowMs - hours * 3600000;
   const root = sharedTranscriptsRoot(transcriptsRoot);
 
-  const spawnRows = readSpawnRows(sinceMs, nowMs);
+  const unreadLogs = [];
+  const spawnRows = readSpawnRows(sinceMs, nowMs, unreadLogs);
   if (!existsSync(root) || !spawnRows.length) {
-    return { checked: 0, matched: 0, unmatched: spawnRows.length, mismatches: [], truncated: false };
+    return { checked: 0, matched: 0, unmatched: spawnRows.length, mismatches: [], truncated: false, timeCut: false, scope: readScope(null), notRead: unreadNote(unreadLogs) };
   }
 
-  const { bySession, truncated: collectTruncated } = collectSubagentFiles(root, sinceMs - MATCH_TOLERANCE_MS, maxFiles, maxBytes);
+  const { bySession, truncated: collectTruncated, disc } = collectSubagentFiles(root, sinceMs - MATCH_TOLERANCE_MS, maxFiles, maxBytes);
   let truncated = collectTruncated;
+  let timeCut = false;
 
   // session_id -> spawn rows, sorted by `at` ascending.
   const rowsBySession = new Map();
@@ -180,9 +189,10 @@ export async function scanModelMismatches({
   const mismatches = [];
   let matched = 0;
   let checked = 0;
+  let apiReviewRunner = 0;
 
   for (const [sid, rows] of rowsBySession) {
-    if (maxMs != null && Date.now() - start > maxMs) { truncated = true; break; }
+    if (maxMs != null && Date.now() - start > maxMs) { truncated = true; timeCut = true; break; }
     const candidates = (bySession.get(sid) || []).slice();
     // Head-read each candidate ONCE, up front, so pair-building below is pure
     // comparison — no repeated file I/O.
@@ -231,6 +241,15 @@ export async function scanModelMismatches({
       const buildVersion = best.head.version;
       const belowFloor = !!(floorParsed && semverBelow(parseSemver(buildVersion) || [0, 0, 0], floorParsed));
 
+      // 0. An API review: the spawn guard rewrites the spawn into a small ac-haiku
+      //    runner that calls the API (hooks/lib/sg-review-route.mjs), so the row
+      //    logs the reviewer type asked for and the transcript is the haiku runner's.
+      //    By design, not a mismatch: counted apart.
+      if (row.review_route === 'api' && actualClass.alias === 'haiku' && requestedClass.alias !== 'haiku') {
+        apiReviewRunner += 1;
+        continue;
+      }
+
       // 1. Gross mismatch: resolved to a DIFFERENT alias entirely than what
       //    was requested/defined — e.g. sonnet requested, opus ran.
       if (actualClass.alias && actualClass.alias !== requestedClass.alias) {
@@ -267,7 +286,7 @@ export async function scanModelMismatches({
         });
       }
     }
-    if (maxMs != null && Date.now() - start > maxMs) { truncated = true; break; }
+    if (maxMs != null && Date.now() - start > maxMs) { truncated = true; timeCut = true; break; }
   }
 
   return {
@@ -275,6 +294,10 @@ export async function scanModelMismatches({
     matched,
     unmatched: spawnRows.length - matched,
     mismatches,
+    apiReviewRunner,
     truncated,
+    timeCut,
+    scope: readScope(disc),
+    notRead: unreadNote(unreadLogs),
   };
 }

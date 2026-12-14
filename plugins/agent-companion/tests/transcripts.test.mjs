@@ -3,13 +3,13 @@
 // transcript content is used.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, appendFileSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { makeFixture, PLUGIN_ROOT } from './helpers.mjs';
 import {
   readTranscript, discoverTranscripts, scanCorpus, gapsOf, spawnBaselineOf, describePath,
-  CompactionTracker, readRecords, usageOf, transcriptsRoot,
+  CompactionTracker, readRecords, usageOf, transcriptsRoot, readScope, leftOutSentence,
 } from '../scripts/lib/transcripts.mjs';
 import { priceUsage, pricingTable } from '../scripts/lib/pricing.mjs';
 import { parseFile, computeCacheTtl } from '../scripts/lib/cache-ttl.mjs';
@@ -486,5 +486,71 @@ test('readRecords: prefilter skips parsing, stats count every line', async () =>
     for await (const rec of readRecords(f, { prefilter: (l) => l.includes('"assistant"'), stats })) got.push(rec.type);
     assert.deepEqual(got, ['assistant']);
     assert.equal(stats.lines, 3);
+  } finally { cleanup(); }
+});
+
+// =============================================================================
+// What a discovery left out
+// =============================================================================
+
+function agedFiles(root, n) {
+  const names = [];
+  for (let i = 0; i < n; i++) {
+    const p = join(root, 'proj', `s${i}.jsonl`);
+    write(p, [user(0)]);
+    const t = new Date(Date.UTC(2026, 8, 1 + i));
+    utimesSync(p, t, t);
+    names.push(`s${i}`);
+  }
+  return names;
+}
+
+test('discovery: result says how many files and bytes were found and left out', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const root = join(dir, 'projects');
+    agedFiles(root, 4);
+    const all = discoverTranscripts(root);
+    assert.equal(all.truncated, false);
+    assert.equal(all.found.files, 4);
+    assert.equal(all.leftOut.files, 0);
+    assert.equal(readScope(all).sentence, '');
+    const cut = discoverTranscripts(root, { maxFiles: 1 });
+    assert.equal(cut.files.length, 1);
+    assert.equal(cut.found.files, 4);
+    assert.equal(cut.leftOut.files, 3);
+    assert.equal(cut.leftOut.bytes, cut.found.bytes - cut.files[0].size);
+    assert.match(leftOutSentence(cut), /^read [\d.]+ of [\d.]+ MB; 3 files left out$/);
+  } finally { cleanup(); }
+});
+
+test('discovery newest: keeps the newest files under a cap; default order is unchanged', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const root = join(dir, 'projects');
+    agedFiles(root, 5);
+    const base = (o) => discoverTranscripts(root, o).files.map((f) => f.sessionId);
+    const walk = base({});
+    assert.deepEqual(base({ maxFiles: 2 }), walk.slice(0, 2));
+    const newest = base({ newest: true, maxFiles: 2 });
+    assert.deepEqual(newest, ['s4', 's3']);
+    const cut = discoverTranscripts(root, { newest: true, maxFiles: 2 });
+    assert.match(leftOutSentence(cut), /, the newest files; 3 older files left out$/);
+    assert.equal(cut.leftOut.newestMtimeMs, Date.UTC(2026, 8, 3));
+    assert.deepEqual(base({ newest: true }), ['s4', 's3', 's2', 's1', 's0']);
+  } finally { cleanup(); }
+});
+
+test('readScope: a caller that read fewer files than discovery returned overrides the counts', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const root = join(dir, 'projects');
+    agedFiles(root, 3);
+    const d = discoverTranscripts(root, { newest: true });
+    const s = readScope(d, { readFiles: 1, readBytes: d.files[0].size });
+    assert.equal(s.leftOutFiles, 2);
+    assert.equal(s.leftOut, true);
+    assert.equal(readScope({ found: { files: 12800, bytes: 12.8 * 1024 ** 3 }, files: [], newest: true }, { readFiles: 10490, readBytes: 4 * 1024 ** 3 }).sentence,
+      'read 4.0 of 12.8 GB, the newest files; 2,310 older files left out');
   } finally { cleanup(); }
 });

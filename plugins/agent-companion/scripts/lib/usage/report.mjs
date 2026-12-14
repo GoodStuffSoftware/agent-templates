@@ -5,6 +5,8 @@
 // The run's own cost (duration, bytes read, RSS) is deliberately NOT in the report: it would make a
 // forced recompute differ from the first one. It lives in state/usage-analysis-status.json.
 
+import { incompleteOf, incompleteText, correctedText, combinedText } from './incomplete.mjs';
+
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const num = (x) => typeof x === 'number' && Number.isFinite(x);
 
@@ -99,7 +101,20 @@ export function summaryLines(res) {
     });
     line2 = `regressions: ${items.join(' ; ')}${regs.length > 3 ? ` ; +${regs.length - 3} more` : ''}${infoNote ? ` ; also ${infoNote}` : ''}`;
   }
-  return [line1, line2];
+  const extra = incompleteLine(res);
+  return extra ? [line1, line2, extra] : [line1, line2];
+}
+
+/**
+ * One line on unread source files: the day's own mark, a correction, and the incomplete days a combined figure uses.
+ * '' when nothing is unread, nothing was corrected and no combined figure uses such a day.
+ */
+export function incompleteLine(res) {
+  const own = incompleteText(incompleteOf(res));
+  // the figures are named once: the day's own text already says lead compaction counts are too low
+  const comb = combinedText(res && res.combinedIncomplete);
+  const parts = [own, correctedText(res, 2), own ? comb.replace(/; lead compaction counts there are too low$/, '') : comb].filter(Boolean);
+  return parts.length ? `data: ${parts.join('; ')}` : '';
 }
 
 // ------------------------------------------------------------------ report --
@@ -235,6 +250,13 @@ export function renderReport(res) {
   L.push('## Summary');
   L.push('');
   for (const l of res.summary.lines) L.push(`- ${l}`);
+  const inc = incompleteOf(res);
+  const fix = correctedText(res, 10);
+  if (inc || fix) {
+    L.push('');
+    if (inc) L.push(`Incomplete day: ${incompleteText(inc)}.${inc.kept ? ` ${inc.kept}.` : ''}`);
+    if (fix) L.push(`Corrected values: ${fix}.`);
+  }
   L.push('');
   L.push('## Totals');
   L.push('');
@@ -252,6 +274,8 @@ export function renderReport(res) {
   else L.push('Week to date: not available (no checkup history record for the day).');
   if (res.vsTrailing7 && num(res.vsTrailing7.pct)) L.push(`Day total against the mean of the previous ${res.vsTrailing7.days} settled days: ${signed(res.vsTrailing7.pct, 1)}%.`);
   else L.push(`Day total against trailing-7: n/a (${(res.vsTrailing7 && res.vsTrailing7.why) || 'no baseline'}).`);
+  const t7 = res.vsTrailing7 && Array.isArray(res.vsTrailing7.incompleteDays) ? combinedText({ days: res.vsTrailing7.incompleteDays, fields: (res.combinedIncomplete && res.combinedIncomplete.fields) || [] }) : '';
+  if (t7) L.push(`Trailing-7 ${t7}.`);
   L.push('');
   L.push('Weights');
   L.push('');

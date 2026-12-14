@@ -16,10 +16,11 @@
 // `preTokens` is the context size just before the compaction. `version` is the Claude Code build on every record.
 
 import { execFileSync } from 'node:child_process';
-import { readFileSync, statSync, openSync, readSync, closeSync, existsSync } from 'node:fs';
+import { readFileSync, statSync, openSync, readSync, closeSync, existsSync, readdirSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { unitsFromTokens } from './facts.mjs';
 import { r4 } from './report.mjs';
+import { MAX_UNREAD_LISTED } from './incomplete.mjs';
 import { inferRole } from '../../../hooks/lib/brief-directives.mjs';
 import { accountAt, uncertainSpans } from '../../../hooks/lib/account.mjs';
 import { limitDisagreement } from '../../../hooks/lib/plan-allowance.mjs';
@@ -33,7 +34,6 @@ const HOUR_MS = 3600000;
 export const WRITER_ROLES = ['writer', 'fixer', 'lander'];
 export const OPUS_RE = /opus/i;
 export const MAX_REPOS = 12;
-export const MAX_TRANSCRIPT_BYTES = 512 * 1024 * 1024;
 
 export const median = (xs) => {
   const a = xs.filter((x) => Number.isFinite(x)).sort((p, q) => p - q);
@@ -195,6 +195,35 @@ export function compactionRecords(buf) {
   return out;
 }
 
+export const TRANSCRIPT_CHUNK_BYTES = 8 * 1024 * 1024;
+
+// compactionRecords over a file of any size: it is read `chunkBytes` at a time and the BYTES are cut at the last newline of each chunk,
+// so a record is never split, a multi-byte character is never torn and a line longer than a chunk is joined once its end is found.
+// Memory: one chunk plus the longest line. Throws when the file cannot be read (the caller counts it, never as zero compactions).
+export function compactionRecordsOfFile(path, { chunkBytes = TRANSCRIPT_CHUNK_BYTES } = {}) {
+  const size = Math.max(1, Math.floor(Number(chunkBytes)) || TRANSCRIPT_CHUNK_BYTES);
+  const out = [];
+  const fd = openSync(path, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(size);
+    let carry = []; // pieces of the unfinished last line (copies: buf is reused)
+    for (;;) {
+      const n = readSync(fd, buf, 0, size, null);
+      if (n <= 0) break;
+      const view = buf.subarray(0, n);
+      const nl = view.lastIndexOf(10);
+      if (nl < 0) { carry.push(Buffer.from(view)); continue; }
+      const head = view.subarray(0, nl + 1);
+      out.push(...compactionRecords(carry.length ? Buffer.concat([...carry, head]) : head));
+      carry = nl + 1 < n ? [Buffer.from(view.subarray(nl + 1))] : [];
+    }
+    if (carry.length) out.push(...compactionRecords(Buffer.concat(carry)));
+  } finally {
+    try { closeSync(fd); } catch { /* nothing left to do */ }
+  }
+  return out;
+}
+
 // The Claude Code build named by the last record of the transcript that carries one (read from the tail).
 export function buildVersionOfTail(path) {
   let fd;
@@ -210,11 +239,42 @@ export function buildVersionOfTail(path) {
 }
 
 /**
+ * A finder for a transcript whose stored project folder no longer holds it: `locate(sid)` returns the path of `<sid>.jsonl` below
+ * another project folder of the root, or null. The folders are listed once, at the first question (not per file). A session id found in two
+ * folders gives the larger file.
+ */
+export function transcriptLocator(transcriptsRoot) {
+  let index = null;
+  const sizeOf = (p) => { try { return statSync(p).size; } catch { return -1; } };
+  return (sid) => {
+    if (!transcriptsRoot || !sid) return null;
+    if (!index) {
+      index = new Map();
+      let dirs = [];
+      try { dirs = readdirSync(transcriptsRoot, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort(); } catch { dirs = []; }
+      for (const d of dirs) {
+        let names = [];
+        try { names = readdirSync(join(transcriptsRoot, d)); } catch { continue; }
+        for (const n of names) {
+          if (!n.endsWith('.jsonl')) continue;
+          const sid = n.slice(0, -6); const p = join(transcriptsRoot, d, n);
+          const have = index.get(sid);
+          // the same session id in two folders (a session continued from another working folder): the LARGER file wins (it holds the longer history); a tie keeps the first folder by name
+          if (!have) index.set(sid, p);
+          else if (sizeOf(p) > sizeOf(have)) index.set(sid, p);
+        }
+      }
+    }
+    return index.get(sid) || null;
+  };
+}
+
+/**
  * Lead (main-thread) sessions of the day: those with main-thread requests. For each, its compactions inside [fromMs, toMs) and the
  * median context tokens just before compacting (compactMetadata.preTokens). Also the Claude Code builds the sessions ran on.
  * `transcriptsRoot/<proj>/<sid>.jsonl` is read; a missing file is counted as unreadable, never as zero compactions.
  */
-export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = null }) {
+export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = null, chunkBytes = TRANSCRIPT_CHUNK_BYTES, locate = null }) {
   const sess = new Map();
   for (const r of rows || []) {
     const mainReq = Object.values(r.tok || {}).reduce((a, mt) => a + ((mt && mt.m && mt.m[5]) || 0), 0);
@@ -226,18 +286,30 @@ export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = 
   const out = [];
   const versions = {};
   let unreadable = 0;
+  const unreadFiles = []; // which ones (the first MAX_UNREAD_LISTED), so a later run can tell whether a file has changed
   let noFigure = 0;
+  let cur = null;
+  const lost = (why, st) => {
+    unreadable += 1;
+    if (unreadFiles.length < MAX_UNREAD_LISTED) unreadFiles.push({ sid: String(cur.sid), proj: cur.proj || null, why, state: st ? `${st.size}:${Math.floor(st.mtimeMs)}` : 'missing' });
+  };
   for (const e of [...sess.values()].sort((a, b) => (a.sid < b.sid ? -1 : 1))) {
-    const path = e.proj && transcriptsRoot ? join(transcriptsRoot, e.proj, `${e.sid}.jsonl`) : null;
+    cur = e;
+    let path = e.proj && transcriptsRoot ? join(transcriptsRoot, e.proj, `${e.sid}.jsonl`) : null;
     let st = null;
     try { st = path ? statSync(path) : null; } catch { st = null; }
-    if (!st || st.size > MAX_TRANSCRIPT_BYTES) { unreadable += 1; continue; }
+    if (!st && typeof locate === 'function') {
+      // the file moved: a session keeps its id when it continues from another working folder, and the stored project folder is the old one
+      const alt = locate(String(e.sid));
+      if (alt) { path = alt; try { st = statSync(alt); } catch { st = null; } }
+    }
+    if (!st) { lost('missing', null); continue; }
     const v = buildVersionOfTail(path);
     if (v) versions[v] = (versions[v] || 0) + 1;
     if (st.mtimeMs < fromMs) continue; // nothing was written to it on or after the day's start
     if (stop && stop()) return deferredPart();
     let recs = [];
-    try { recs = compactionRecords(readFileSync(path)); } catch { unreadable += 1; continue; }
+    try { recs = compactionRecordsOfFile(path, { chunkBytes }); } catch { lost('read error', st); continue; }
     const mine = [];
     for (const j of recs) {
       const t = Date.parse(j.timestamp);
@@ -255,7 +327,7 @@ export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = 
   }
   const all = out.flatMap((s) => s.pre);
   return {
-    leadSessions: sess.size, unreadable, sessionsWithCompaction: out.length,
+    leadSessions: sess.size, unreadable, ...(unreadFiles.length ? { unreadFiles } : {}), sessionsWithCompaction: out.length,
     total: out.reduce((a, s) => a + s.n, 0), withoutTokenFigure: noFigure, medianPreTokens: median(all),
     rows: out.map(({ pre, ...rest }) => rest), versions,
   };
@@ -436,9 +508,11 @@ export function computeEfficiency({ f, fromMs, toMs, seams = {} }) {
   const used = f.weightsUsed || {};
   const rows = f.rows || [];
   const spawns = f.spawns || [];
-  const kept = (name) => (isObj(seams.reuse) && isObj(seams.reuse[name]) && !seams.reuse[name].gap ? seams.reuse[name] : null);
+  // with seams.recheck (a retry of an incomplete day) a compactions block with unread transcripts is not reused: computing it again is how a file that can be read now gets counted
+  const kept = (name) => (isObj(seams.reuse) && isObj(seams.reuse[name]) && !seams.reuse[name].gap
+    && !(name === 'compactions' && seams.recheck && seams.reuse[name].unreadable > 0) ? seams.reuse[name] : null);
   const stop = typeof seams.stop === 'function' ? seams.stop : null;
-  const comp = kept('compactions') || safe(() => (seams.transcriptsRoot ? leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot: seams.transcriptsRoot, stop })
+  const comp = kept('compactions') || safe(() => (seams.transcriptsRoot ? leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot: seams.transcriptsRoot, stop, locate: seams.locate || null })
     : { gap: 'no transcripts folder' }));
   const landings = kept('landings') || safe(() => landingsOf({ rows, used, fromMs, toMs, git: seams.git || defaultGit, repoCache: seams.repoCache || new Map(), stop }));
   const opus = safe(() => opusSharesOf({ rows, spawns, used, spawnRows: seams.spawnRows || new Map() }));
@@ -446,13 +520,13 @@ export function computeEfficiency({ f, fromMs, toMs, seams = {} }) {
   const accounts = safe(() => (Array.isArray(seams.accountHistory)
     ? accountsOf({ rows, used, history: seams.accountHistory, rateFor: seams.rateFor || (() => null) }) : { single: true }));
   const markers = safe(() => {
-    if (seams.prior && isObj(seams.prior.values)) return { ...seams.prior, changed: changedMarkers(seams.prev, seams.prior.values), prevDay: seams.prev ? seams.prevDay || null : null };
+    if (seams.prior && isObj(seams.prior.values)) return { ...seams.prior, changed: changedMarkers(seams.prev, seams.prior.values), prevDay: seams.prev ? seams.prevDay || null : null, ...(seams.prevIncomplete ? { prevIncomplete: true } : {}) };
     const guard = {};
     for (const s of spawns) { const r = s.id && seams.spawnRows ? seams.spawnRows.get(s.id) : null; const v = r && nonEmpty(r.guard_version); if (v) guard[v] = (guard[v] || 0) + 1; }
     const set = (seams.settings && seams.settings()) || {};
     const values = markerValues({ cc: comp && comp.versions, guardVersions: guard, pluginVersion: seams.pluginVersion, window: set.window });
     const late = Number.isFinite(seams.nowT) && seams.nowT - toMs > (seams.lateAfterMs ?? 36 * HOUR_MS);
-    return { values, changed: changedMarkers(seams.prev, values), prevDay: seams.prev ? seams.prevDay || null : null, late };
+    return { values, changed: changedMarkers(seams.prev, values), prevDay: seams.prev ? seams.prevDay || null : null, late, ...(seams.prevIncomplete ? { prevIncomplete: true } : {}) };
   });
   return { landings, compactions: comp, opus, handoff, accounts, markers };
 }

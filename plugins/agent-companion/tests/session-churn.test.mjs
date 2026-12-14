@@ -282,3 +282,55 @@ test('inherited_effort_spawns: does not say the spawn ran at the lead effort (2.
     assert.match(s.detail, /2\.1\.317/);
   } finally { fx.cleanup(); }
 });
+
+test('churn: the raw-line test gives the same counts as parsing every line (tool results, quoted text, other record types)', async () => {
+  const fx = makeFixture();
+  try {
+    const p = transcript(fx.dir, 'sess-pre', [
+      { type: 'attachment', attachment: { kind: 'file' } },
+      prompt('a prompt that quotes "type":"tool_result" and "is_error":true in plain words'),
+      asst('r1', 'high'),
+      result(true), result(true),
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', is_error: false, content: 'x' }] } },
+      result(true),
+      result(true), result(true), // a second run of three after a reset: counted
+      { type: 'system', subtype: 'x' },
+      asst('r2', 'low'),
+    ]);
+    const r = (await churnOfTranscript(p, 'sess-pre', TODAY)).get(TODAY);
+    assert.equal(r.tool_error_runs, 1, 'the success between the errors resets the run');
+    assert.equal(r.requests, 2);
+    assert.equal(r.effort_switches, 1);
+    assert.equal(r.prompts, 1);
+  } finally { fx.cleanup(); }
+});
+
+test('scanChurn: no default file limit; an injected limit says what was left out, newest first', async () => {
+  const fx = makeFixture();
+  try {
+    const root = join(fx.dir, 'projects');
+    const n = 410; // more than the old 400-file limit
+    for (let i = 0; i < n; i++) {
+      const d = join(root, `p${i % 5}`);
+      mkdirSync(d, { recursive: true });
+      const p = join(d, `s${i}.jsonl`);
+      writeFileSync(p, `${JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { content: 'go' } })}\n`);
+      const t = new Date(Date.now() - i * 60000);
+      utimesSync(p, t, t);
+    }
+    const all = await scanChurn({ root, spawnRows: [] });
+    assert.equal(all.stats.scanned, n);
+    assert.equal(all.stats.dropped, 0);
+    assert.equal(all.stats.truncated, false);
+    assert.equal(all.stats.scope.sentence, '');
+    assert.ok(all.stats.bytes > 0);
+    const cut = await scanChurn({ root, spawnRows: [], maxFiles: 10 });
+    assert.equal(cut.stats.scanned, 10);
+    assert.equal(cut.stats.dropped, n - 10);
+    assert.equal(cut.stats.scope.newestFirst, true);
+    assert.match(cut.stats.scope.sentence, /, the newest files; 400 older files left out$/);
+    assert.deepEqual(cut.rows.map((r) => r.session_id).sort(), Array.from({ length: 10 }, (_, i) => `s${i}`).sort());
+    const h = runScript('scripts/transcript-harvest.mjs', ['--churn'], { env: { AGENT_COMPANION_TRANSCRIPTS_ROOT: root } });
+    assert.match(h.stdout, /410\/410 transcript\(s\) scanned, newest first;/);
+  } finally { fx.cleanup(); }
+});

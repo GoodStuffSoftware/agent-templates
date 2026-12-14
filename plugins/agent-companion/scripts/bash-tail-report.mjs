@@ -17,7 +17,8 @@
 //   node bash-tail-report.mjs --days 7
 //   node bash-tail-report.mjs --json
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { readLinesCounted, unreadNote } from './lib/read-lines.mjs';
 import { join } from 'node:path';
 import { telemetryDir } from '../hooks/lib/context.mjs';
 
@@ -52,10 +53,10 @@ export function summarize(rows) {
   return s;
 }
 
-export function readRows(file, sinceMs) {
+export function readRows(file, sinceMs, unread = []) {
   if (!existsSync(file)) return [];
   const rows = [];
-  for (const line of readFileSync(file, 'utf8').split('\n')) {
+  for (const line of readLinesCounted(file, { unread })) {
     if (!line.trim()) continue;
     try {
       const r = JSON.parse(line);
@@ -69,13 +70,15 @@ export function readRows(file, sinceMs) {
 
 if (String(process.argv[1] || '').replace(/\\/g, '/').endsWith('/bash-tail-report.mjs')) {
   const file = join(telemetryDir(), 'bash-tail.jsonl');
-  const s = summarize(readRows(file, since));
+  const unread = [];
+  const s = summarize(readRows(file, since, unread));
   if (asJson) {
-    console.log(JSON.stringify({ windowDays: days, file, ...s }, null, 2));
+    console.log(JSON.stringify({ windowDays: days, file, ...s, ...(unread.length ? { filesNotRead: unread.length, notRead: unread.map((u) => u.file) } : {}) }, null, 2));
     process.exit(0);
   }
   console.log(`bash-tail-report: Bash output tail (last ${days}d)`);
   console.log(`file: ${file}${existsSync(file) ? '' : ' (does not exist)'}`);
+  if (unreadNote(unread)) console.log(unreadNote(unread));
   console.log('');
   console.log(`commands wrapped      : ${s.wrapped} (${s.subagentWraps} from subagents)`);
   console.log(`runs finished         : ${s.results} (${s.truncated} tailed, ${s.passedWhole} printed whole, ${s.failedRuns} non-zero exit)`);
