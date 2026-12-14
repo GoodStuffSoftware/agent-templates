@@ -14,6 +14,7 @@
 // Hits (result.hits) carry `type`: def | refs | text | file | memory | transcript. See each builder for fields.
 
 import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { openCodeDb } from './db.mjs';
@@ -47,6 +48,9 @@ const WEAK_SNIPPET_CHARS = 60; // snippet length of such a candidate
 const EXACT_FILES = 3; // files called like a one-word query that go first
 const CREATORS_CHECKED = 40; // text hits read to find the line that declares a one-word query
 const CREATORS_SHOWN = 2; // declaring files that go first
+const GREP_VIEWS = 3; // folders searched at most by the git grep that finds a declaring line behind many text hits
+const GREP_MS = 1500; // time limit of that git grep, all folders together
+const GREP_BYTES = 4 << 20; // output read from one such git grep
 export const NEXT_STEP = 'search for one name (function, class, file or exact string)';
 
 // ---------- open ----------
@@ -531,14 +535,56 @@ function sqlCreators(hits, q) {
   return declaringHits(hits, /\.sql$/i, (l) => re.test(l)).sort((a, b) => b.path.localeCompare(a.path)).slice(0, CREATORS_SHOWN);
 }
 
-/** The line that declares a name the parser records no definition for (a constant, a macro, a type), in the first text hits of code files. */
-function declaredIn(hits, q) {
-  if (!/^[A-Za-z_$][\w$]*$/.test(q)) return [];
+/** The line that declares `q` (a constant, a macro, a type), as a case-sensitive test; null when `q` is not a plain name. */
+function declarationRe(q) {
+  if (!/^[A-Za-z_$][\w$]*$/.test(q)) return null;
   const n = q.replace(/[$]/g, '\\$&');
   const modifiers = '(?:(?:export|default|declare|public|private|protected|static|inline|constexpr|extern|readonly|pub|final)\\s+)*';
   const keywords = 'const|constexpr|let|var|val|static|type|enum|struct|class|interface|function|namespace';
-  const re = new RegExp(`^\\s*(?:#\\s*define\\s+${n}\\b|${modifiers}(?:${keywords})\\s+(?:[\\w:<>*&,]+\\s+){0,3}?[*&]?${n}\\s*(?:[=:({<\\[;]|$))`);
+  return new RegExp(`^\\s*(?:#\\s*define\\s+${n}\\b|${modifiers}(?:${keywords})\\s+(?:[\\w:<>*&,]+\\s+){0,3}?[*&]?${n}\\s*(?:[=:({<\\[;]|$))`);
+}
+
+/** The line that declares a name the parser records no definition for (a constant, a macro, a type), in the first text hits of code files. */
+function declaredIn(hits, q) {
+  const re = declarationRe(q);
+  if (!re) return [];
   return declaringHits(hits, DECL_FILES, (l) => l.includes(q) && re.test(l), CREATORS_SHOWN);
+}
+
+/**
+ * The same, for a name behind more text hits than declaredIn reads (the text search ignores case, so `LIMIT` sits behind every `limit`): one
+ * `git grep` of the name, case-sensitive, in the code files of each folder searched. Only files the index holds for that folder, under the
+ * path and language filter, count. Never a shell, never throws: git missing, failing or late gives [] (the reply as without it).
+ */
+function declaredByGrep(db, q, ctx) {
+  const re = declarationRe(q);
+  if (!re || !ctx.views.length || ctx.views.length > GREP_VIEWS) return [];
+  const globs = ['c', 'cc', 'cpp', 'cs', 'go', 'h', 'hpp', 'java', 'js', 'jsx', 'kt', 'mjs', 'cjs', 'mts', 'cts', 'ps1', 'py', 'rs', 'sh', 'ts', 'tsx', 'vue'].map((e) => `*.${e}`);
+  const t0 = Date.now();
+  const stmt = db.prepare(`SELECT vf.content_id, vf.path, vf.mtime_ms, vf.size FROM view_file vf${ctx.lang ? ' JOIN content c ON c.content_id = vf.content_id' : ''}
+    WHERE vf.view_id = ? AND vf.path = ?${ctx.pf.sql}${ctx.lang ? ' AND c.lang = ?' : ''}`);
+  const out = [];
+  for (const v of ctx.views) {
+    const left = GREP_MS - (Date.now() - t0);
+    if (left <= 0) break;
+    let g;
+    try {
+      g = spawnSync(ctx.git[0], [...ctx.git.slice(1), '-C', v.path, '-c', 'core.quotepath=false', 'grep', '-n', '-I', '-F', ...(q.includes('$') ? [] : ['-w']), '--untracked', '-e', q, '--', ...globs],
+        { encoding: 'utf8', windowsHide: true, timeout: left, maxBuffer: GREP_BYTES, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
+    } catch { return []; }
+    if (g.error || (g.status !== 0 && g.status !== 1)) continue;
+    const seen = new Set();
+    for (const l of String(g.stdout || '').split('\n')) {
+      const m = /^(.*?):(\d+):(.*)$/.exec(l.replace(/\r$/, ''));
+      if (!m || seen.has(m[1]) || !m[3].includes(q) || !re.test(m[3])) continue;
+      let vf;
+      try { vf = stmt.get(v.view_id, m[1], ...(ctx.pf.arg !== null ? [ctx.pf.arg] : []), ...(ctx.lang ? [ctx.lang] : [])); } catch { continue; }
+      if (!vf) continue; // a file the index does not hold, or outside the path filter
+      seen.add(m[1]);
+      out.push({ type: 'text', ...hitBase(v, m[1], 0, vf), line: null, snippet: null, score: 0, _content: vf.content_id, _line: { line: Number(m[2]), text: m[3].trim().slice(0, SNIPPET_CHARS) } });
+    }
+  }
+  return out.sort((a, b) => inCurrentRepo(a, ctx.current) - inCurrentRepo(b, ctx.current) || a.path.length - b.path.length || a.path.localeCompare(b.path)).slice(0, CREATORS_SHOWN);
 }
 
 const hitKey = (h) => `${h.repo}\u0000${h.path}`;
@@ -554,6 +600,8 @@ function oneNameFirst(db, q, ctx, defs, all) {
   // With an exact definition the declaring line adds nothing; without one the first text hits are where it is.
   const declaring = exact.length ? [] : sqlCreators(text, q);
   if (!exact.length && !declaring.length) declaring.push(...declaredIn(text, q));
+  // The 40 hits read held no declaring line and more hits follow: look for it in the files themselves (the text ranking may bury it).
+  if (!exact.length && !declaring.length && text.filter((h) => DECL_FILES.test(h.path)).length > CREATORS_CHECKED) declaring.push(...declaredByGrep(db, q, ctx));
   const textAt = new Map(text.map((h) => [hitKey(h), h]));
   const taken = new Set([...exact, ...declaring].map(hitKey));
   // A file already among the text hits keeps its snippet.
@@ -561,7 +609,9 @@ function oneNameFirst(db, q, ctx, defs, all) {
   if (!declaring.length && !named.length) return null;
   const moved = new Set([...declaring, ...named].map(hitKey));
   const rest = all.filter((h) => (h.type === 'def' ? h.tier !== 0 : !moved.has(hitKey(h))));
-  return [...exact, ...declaring, ...named, ...rest];
+  const out = [...exact, ...declaring, ...named, ...rest];
+  out.named = named; // the files called like the query, for the ambiguity list (which shows no hits)
+  return out;
 }
 
 /** Only plain English words of a several-word search matched something, which is rarely the answer: keep WEAK_SHOWN candidates from both searches. */
@@ -804,6 +854,7 @@ export function search(db, query, opts = {}) {
   const ctx = {
     views: sc.views, viewIds: sc.views.map((v) => v.view_id), byId: memberOf(sc.views), current: sc.current,
     pf: pathFilter(opts, sc.current), lang: opts.lang || null, scopeName,
+    git: Array.isArray(opts.git) && opts.git.length ? opts.git : ['git'], // the command (and leading arguments) of the one git search; tests replace it
   };
   res.note = sc.note;
   res.header = indexHeader(sc, opts);
@@ -836,7 +887,16 @@ export function search(db, query, opts = {}) {
     }
     if (kind === 'any' && words(q).length === 1) {
       const first = oneNameFirst(db, q, ctx, defs, all);
-      if (first) { all = first; if (!defs.some((d) => d.tier === 0)) res.ambiguous = null; }
+      if (first) {
+        all = first;
+        if (!defs.some((d) => d.tier === 0)) res.ambiguous = null;
+        else if (res.ambiguous) {
+          // The ambiguity list replaces the hits, so a file called like the name is listed with it (unless it is one of the candidates shown).
+          const listed = new Set(res.ambiguous.candidates.map((c) => `${c.repo}\u0000${c.path}`));
+          const files = first.named.filter((h) => !listed.has(hitKey(h))).map((h) => ({ repo: h.repo, path: h.path }));
+          if (files.length) res.ambiguous.files = files;
+        }
+      }
     }
     if (kind === 'memory' || kind === 'any') all = all.concat(findMemory(db, q, ctx));
     // Several words (opt-in: only the search command asks): look for the names inside them.
@@ -1010,6 +1070,7 @@ export function formatSearch(result, opts = {}) {
     for (const c of a.candidates) {
       lines.push(`  ${result.multiRepo ? c.repo + ':' : ''}${c.path}:${c.line} ${c.kind}${c.sig ? ' sig: ' + c.sig : ''}`);
     }
+    for (const f of a.files || []) lines.push(`  file ${result.multiRepo ? f.repo + ':' : ''}${f.path}`);
     hits = [];
   }
   if (result.empty) lines.push(`${result.noIndexedFileUnder ? `no indexed file under --path ${result.noIndexedFileUnder}` : 'no matches'}${nf ? ` (the full search found nothing, and neither did the names in it: ${nameList}; ${NEXT_STEP})` : ''}. ${result.fallback}`);
