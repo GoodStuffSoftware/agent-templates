@@ -177,15 +177,15 @@ export function percentiles(values, ps = [10, 50, 90]) {
 // Main-session files and ordinary subagent transcripts, in the shared
 // reader's walk order. Workflow agents (subagents/workflows/<wf>/) are left
 // out, as they always were here.
-export function discoverFiles(root, { sinceMs = -Infinity, maxFiles = 20000, maxBytes = 4 * 1024 * 1024 * 1024 } = {}) {
+export function discoverFiles(root, { sinceMs = -Infinity, maxFiles = Infinity, maxBytes = Infinity } = {}) {
   const disc = discoverTranscripts(root, { sinceMs, maxFiles, maxBytes, newest: true });
   const { files, truncated } = disc;
   const main = [];
   const subagent = [];
   for (const f of files) {
-    if (f.kind === 'main') main.push({ path: f.path, project: f.project, mtimeMs: f.mtimeMs });
+    if (f.kind === 'main') main.push({ path: f.path, project: f.project, mtimeMs: f.mtimeMs, size: f.size });
     else if (f.kind === 'subagent') {
-      subagent.push({ path: f.path, project: f.project, agentType: f.agentType, declaredModel: f.declaredModel, mtimeMs: f.mtimeMs });
+      subagent.push({ path: f.path, project: f.project, agentType: f.agentType, declaredModel: f.declaredModel, mtimeMs: f.mtimeMs, size: f.size });
     }
   }
   return { main, subagent, truncated, disc };
@@ -597,15 +597,42 @@ export function perRungOf(files, { windowStartMs = -Infinity, nowMs = Infinity, 
   return out;
 }
 
+// A readTranscript() result cut down to what resolveCrossFile() and ttlRowsOf() read: the request id, model, start time,
+// usage, duplicate flag, the previous-request facts (tool names, last block type) and the flags of the user record
+// that led to it. perRungOf() and gapsOf() read the same fields. Repeated strings (model, tool names, block type) are shared, not copied per request.
+function slimResult(result, pool) {
+  // `pool` hands back one shared copy per distinct value: models, tool-name lists and user-record flag sets repeat across
+  // hundreds of thousands of requests and are only ever read.
+  const share = (key, make) => { let v = pool.get(key); if (v === undefined) { v = make(); pool.set(key, v); } return v; };
+  const requests = (result.requests || []).map((r) => {
+    const c = r.connectingUser;
+    const names = r.toolUseNames;
+    return {
+      id: r.id, model: r.model == null ? null : share(`m:${r.model}`, () => r.model), kind: r.kind, index: r.index,
+      startTs: r.startTs, usage: r.usage, duplicate: r.duplicate,
+      toolUseNames: share(`t:${names.join('\u0000')}`, () => Object.freeze([...names])), lastBlockType: r.lastBlockType,
+      connectingUser: c
+        ? share(`c:${c.isCompaction}|${c.hasToolResult}|${c.isMeta}|${c.isMessage}|${c.origin}`,
+          () => Object.freeze({ isCompaction: c.isCompaction, hasToolResult: c.hasToolResult, isMeta: c.isMeta, isMessage: c.isMessage, origin: c.origin }))
+        : null,
+      compactionsBefore: r.compactionsBefore, contextTokens: r.contextTokens,
+    };
+  });
+  const compactions = (result.compactions || []).map((c) => ({ key: c.key, duplicate: !!c.duplicate }));
+  const f = result.file || {};
+  return { file: { path: f.path, firstTs: f.firstTs }, requests, compactions, stats: { crossFileDuplicates: 0 } };
+}
+
 export async function computeCacheTtl({
   days = 30,
   now = new Date(),
   transcriptsRoot: root,
-  maxFiles = 20000,
-  maxBytes = 4 * 1024 * 1024 * 1024,
+  maxFiles = Infinity, // the whole period is read; a caller may cap, and the result then says what the cap left out
+  maxBytes = Infinity,
   crossFileDedup = true,
   includeExperiments = false,
   tmp = tmpdir(),
+  reader = readTranscript, // injected by tests only: a stand-in that fails on chosen files
 } = {}) {
   const nowMs = now.getTime();
   const windowStartMs = nowMs - days * 86400000;
@@ -616,16 +643,12 @@ export async function computeCacheTtl({
     ? discoverFiles(rootDir, { sinceMs: windowStartMs, maxFiles, maxBytes })
     : { main: [], subagent: [], truncated: false, disc: null };
   const { truncated } = discovered;
-  const scope = readScope(discovered.disc);
   // The verdict is not withheld when files were left out: it says which days
   // and how much of the data it rests on. The files are the newest, so the data
   // runs from the oldest file read (its modification day) to now.
   const readMtimes = [...discovered.main, ...discovered.subagent].map((f) => f.mtimeMs);
   const oldestReadMs = readMtimes.length ? Math.min(...readMtimes) : null;
   const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
-  const basis = scope.leftOut && oldestReadMs !== null
-    ? `Based on files modified ${dayOf(oldestReadMs)} to ${dayOf(nowMs)} of the last ${days} days (${scope.sentence}).`
-    : '';
   const excludedProjects = new Set();
   const keep = (f) => {
     if (includeExperiments || !isExperimentProject(f.project, { tmp })) return true;
@@ -656,15 +679,44 @@ export async function computeCacheTtl({
   // the max usage over its copies.
   let crossFileDuplicatesSkipped = 0;
   const loaded = [];
-  const load = async (f, kind, agentType) => {
+  const pool = new Map();
+  // A file that could not be read is NOT counted as read: it is listed in notRead and named in the output. The shared line
+  // reader (read via readTranscript) reports a file it cannot open by throwing or by setting stats.failed; both count here.
+  // A file of blank lines reads fine and is not reported.
+  const notRead = [];
+  // The largest files are read first, while little else is held, so the peak is not a big file on top of everything kept
+  // so far. Results go back in the walk order, so the totals are summed in the same order as ever.
+  const jobs = [
+    ...subagent.map((f) => ({ f, kind: 'subagent', agentType: f.agentType })),
+    ...main.map((f) => ({ f, kind: 'main', agentType: null })),
+  ];
+  jobs.forEach((j, i) => { j.order = i; });
+  const slots = new Array(jobs.length).fill(null);
+  const failedJobs = [];
+  for (const j of [...jobs].sort((a, b) => (b.f.size || 0) - (a.f.size || 0) || a.order - b.order)) {
     try {
-      loaded.push({ result: await readTranscript(f.path, { kind, agentType }), mtimeMs: f.mtimeMs, kind, agentType });
-    } catch { /* unreadable: skip */ }
-  };
-  for (const f of subagent) await load(f, 'subagent', f.agentType);
-  for (const f of main) await load(f, 'main', null);
+      const result = await reader(j.f.path, { kind: j.kind, agentType: j.agentType });
+      if (result && result.stats && result.stats.failed) { failedJobs.push(j); continue; }
+      // Only the fields the calculation uses stay in memory (a full read keeps one small row per request).
+      slots[j.order] = { result: slimResult(result, pool), mtimeMs: j.f.mtimeMs, kind: j.kind, agentType: j.agentType };
+    } catch { failedJobs.push(j); }
+  }
+  for (const s of slots) if (s) loaded.push(s);
+  for (const j of failedJobs.sort((a, b) => a.order - b.order)) notRead.push(j.f);
   const crossFile = crossFileDedup ? resolveCrossFile(loaded) : null;
-  const rowsOf = (kind) => loaded.filter((l) => l.kind === kind).map((l) => ttlRowsOf(l.result, { kind, agentType: l.agentType }));
+  const notReadBytes = notRead.reduce((n, f) => n + (f.size || 0), 0);
+  // The scope sentence is about what the file and byte caps left out; a file that failed was attempted but is not counted as read.
+  const scope = readScope(discovered.disc);
+  scope.readFiles -= notRead.length;
+  scope.readBytes -= notReadBytes;
+  const notReadSentence = notRead.length
+    ? `${notRead.length.toLocaleString('en-US')} file${notRead.length === 1 ? '' : 's'} not read: ${notRead.slice(0, 5).map((f) => f.path).join(', ')}${notRead.length > 5 ? `, and ${notRead.length - 5} more` : ''}`
+    : '';
+  const basis = scope.leftOut && oldestReadMs !== null
+    ? `Based on files modified ${dayOf(oldestReadMs)} to ${dayOf(nowMs)} of the last ${days} days (${scope.sentence}${notReadSentence ? `; ${notReadSentence}` : ''}).`
+    : (notReadSentence ? `${notReadSentence}.` : '');
+  // One file's rows at a time: the rows of every file are never held together.
+  function* rowsOf(kind) { for (const l of loaded) if (l.kind === kind) yield ttlRowsOf(l.result, { kind, agentType: l.agentType }); }
 
   for (const reqs of rowsOf('subagent')) {
     for (const r of reqs) {
@@ -793,6 +845,7 @@ export async function computeCacheTtl({
     filesScanned: { main: main.length, subagent: subagent.length },
     truncated,
     scope,
+    notRead: { files: notRead.length, paths: notRead.map((f) => f.path), sentence: notReadSentence },
     verdictBasis: basis,
     subagentRequestsScanned,
     mainRequestsScanned,

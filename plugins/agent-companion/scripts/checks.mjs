@@ -1138,7 +1138,8 @@ const telemetryCoverageCheck = {
       const unknown = result.days.filter((d) => d.status === 'unknown').map((d) => d.day);
       findings.push(`transcripts ${result.scope.sentence}: ${unknown.length} day(s) unknown (may be undercounted)${unknown.length ? `: ${unknown.join(', ')}` : ''}`);
     }
-    return { status: bad.length ? 'warn' : 'ok', findings, data: result };
+    if (result.notRead && result.notRead.files > 0) findings.push(result.notRead.sentence);
+    return { status: bad.length || (result.notRead && result.notRead.files > 0) ? 'warn' : 'ok', findings, data: result };
   },
 };
 
@@ -1559,8 +1560,11 @@ const cacheTtlCheck = {
     if (result.subagentsAlreadyWriting1h) {
       findings.push(alreadyWriting1hNote(result.subagentWrite1hMTok));
     }
+    // The whole window is read. The scope sentence appears only when a caller's cap left files out (computeCacheTtl takes
+    // maxFiles and maxBytes); that alone is not a warning. A file that could not be read is: it is named, and the result warns.
     if (result.scope && result.scope.sentence) findings.push(`transcripts ${result.scope.sentence}: numbers rest on the newest files only`);
-    return { status: result.truncated ? 'warn' : 'ok', findings, data: result };
+    if (result.notRead && result.notRead.files > 0) findings.push(result.notRead.sentence);
+    return { status: result.notRead && result.notRead.files > 0 ? 'warn' : 'ok', findings, data: result };
   },
 };
 

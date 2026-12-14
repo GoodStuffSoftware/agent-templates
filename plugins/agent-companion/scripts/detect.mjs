@@ -1452,11 +1452,21 @@ try {
     partialRatio: opt('coverage_partial_ratio', 0.5),
   });
   const bad = coverage.days.filter((d) => d.status === 'silent' || d.status === 'partial');
+  // What the check could not see is said whenever there is any of it, not only next to a bad day: files that could not be
+  // read ("N files not read", named), files the limits left out, and the days those make unknown.
+  const unseen = [];
+  if (coverage.scope && coverage.scope.sentence) unseen.push(`transcripts ${coverage.scope.sentence}`);
+  if (coverage.notRead && coverage.notRead.files > 0) unseen.push(coverage.notRead.sentence);
+  if (coverage.unknownDays > 0) unseen.push(`${coverage.unknownDays} day(s) unknown`);
+  const unseenText = unseen.length ? ` (${unseen.join('; ')})` : '';
   if (bad.length) {
     const label = bad.map((d) => `${d.day}(${d.status})`).join(', ');
     sig('enforcement_silent',
-      `${bad.length} day(s) in the last ${daysArg} had spawns but no guard telemetry: ${label}`
-      + (coverage.scope && coverage.scope.sentence ? ` (transcripts ${coverage.scope.sentence}; ${coverage.unknownDays} day(s) unknown)` : ''),
+      `${bad.length} day(s) in the last ${daysArg} had spawns but no guard telemetry: ${label}${unseenText}`,
+      'telemetry-coverage');
+  } else if (unseen.length) {
+    sig('enforcement_unchecked',
+      `no day in the last ${daysArg} showed a silent guard in what was read, but the check did not see everything${unseenText}`,
       'telemetry-coverage');
   }
 } catch { /* coverage check unreadable: not a signal, does not block the scout */ }
