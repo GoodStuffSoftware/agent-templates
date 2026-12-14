@@ -3,13 +3,14 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import { writeFileSync, mkdirSync, existsSync, readFileSync, rmSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeFixture, runHook, runScript } from './helpers.mjs';
 import { stateDir } from '../hooks/lib/context.mjs';
 import { parseUsage } from '../hooks/lib/plan-meter.mjs';
-import { applyPlan, applyAccountPlan, readSamples, dedupeReadings, windowFigures, lastingChange, ordinaryHeld, MIN_WINDOW_READINGS, MIN_WINDOW_PCT, KEEP_PREVIOUS } from '../scripts/calibrate-weights.mjs';
+import { applyPlan, applyAccountPlan, readSamples, dedupeReadings, windowFigures, scanTranscripts, main, lastingChange, ordinaryHeld, MIN_WINDOW_READINGS, MIN_WINDOW_PCT, KEEP_PREVIOUS } from '../scripts/calibrate-weights.mjs';
 import { _resetPlanWeightsForTests } from '../hooks/lib/plan-allowance.mjs';
+import { readLines } from '../scripts/lib/read-lines.mjs';
 import { hooksConfig } from './lib/registrations.mjs';
 
 // The real shape of a get_usage result (desktop app, 2026-11-03), trimmed of the context block's detail.
@@ -552,5 +553,121 @@ test('calibrator CLI: a typed limit gets one line saying it still wins, against 
     const hits = text.split('\n').filter((l) => /still wins/.test(l));
     assert.equal(hits.length, 1);
     assert.match(hits[0], /the typed limit \(2200 units\) still wins over the new measured figure \(\d+(\.\d+)? units, \d+(\.\d)? per 1%\)\. Remove the typed limit and the measured figure counts\./);
+  } finally { fx.cleanup(); _resetPlanWeightsForTests(); }
+});
+
+// --- reading every transcript in full, and naming what could not be read (0.36.21) ---------------------------------------
+
+const reqLine = (id, t, fam, extra = {}) => JSON.stringify({ type: 'assistant', requestId: id, timestamp: new Date(t).toISOString(), message: { id: `m_${id}`, model: MODELS[fam], usage: { input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 30, cache_creation_input_tokens: 40, cache_creation: { ephemeral_5m_input_tokens: 40, ephemeral_1h_input_tokens: 0 } }, ...extra } });
+
+function capture(fn) {
+  const out = [];
+  const log = console.log;
+  console.log = (...a) => out.push(a.join(' '));
+  let status;
+  try { status = fn(); } finally { console.log = log; }
+  return { status, text: out.join('\n') };
+}
+
+test('scan: a file is counted in full at any read size, with a line longer than the chunk, a multi-byte character across chunks and no final newline', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx);
+    const whole = scanTranscripts(s.projects);
+    assert.equal(whole.reqs.length, s.h.reqs.length);
+    assert.deepEqual(whole.gaps, []);
+    // a hand-made file: a request whose text field is far longer than the chunk and holds multi-byte characters, then a last
+    // request without a newline
+    const dir = join(s.projects, 'proj-big');
+    mkdirSync(dir, { recursive: true });
+    const t = Date.parse('2026-10-05T12:00:00Z');
+    const lines = [reqLine('b1', t, 'sonnet', { content: [{ type: 'text', text: 'é日本語😀'.repeat(400) }] }), reqLine('b2', t + 1000, 'opus')];
+    writeFileSync(join(dir, 'big.jsonl'), `${lines[0]}\n${lines[1]}`); // no newline after the last request
+    for (const chunkBytes of [1, 7, 64, 1 << 20]) {
+      const r = scanTranscripts(s.projects, { chunkBytes });
+      assert.equal(r.reqs.length, s.h.reqs.length + 2, `chunk ${chunkBytes}`);
+      assert.deepEqual(r.reqs, scanTranscripts(s.projects).reqs, `chunk ${chunkBytes}: the same requests`);
+      assert.deepEqual(r.readings, whole.readings);
+      assert.deepEqual(r.invalidLines, []);
+      assert.deepEqual(r.gaps, []);
+    }
+  } finally { fx.cleanup(); }
+});
+
+test('scan: lines that are not JSON are counted per file; the unfinished last line of a running session is not', () => {
+  const fx = makeFixture();
+  try {
+    const dir = join(fx.dir, 'projects', 'proj-x');
+    mkdirSync(dir, { recursive: true });
+    const t = Date.parse('2026-10-05T12:00:00Z');
+    writeFileSync(join(dir, 'a.jsonl'), `${reqLine('r1', t, 'sonnet')}\n{"output_tokens": broken\n${reqLine('r2', t + 1, 'sonnet')}\r\n{"output_tokens": broken again\n{"type":"assistant","output_tokens":1`); // last line unfinished
+    writeFileSync(join(dir, 'b.jsonl'), `${reqLine('r3', t + 2, 'haiku')}\n`);
+    const r = scanTranscripts(join(fx.dir, 'projects'));
+    assert.equal(r.reqs.length, 3);
+    assert.deepEqual(r.invalidLines, [{ file: 'a.jsonl', session: 'proj-x', count: 2 }]);
+    assert.deepEqual(r.gaps, []);
+  } finally { fx.cleanup(); }
+});
+
+test('scan: a file that cannot be read, listed or dated is a gap with its reason; the --days cut-off and a missing folder are not', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx);
+    const bad = join(s.projects, 'proj-c', 'sess-bad.jsonl');
+    const failing = function* (f, o) { if (f === bad) { yield reqLine('z', 1, 'sonnet'); const e = new Error(`EACCES: permission denied, read '${f}'`); e.code = 'EACCES'; e.syscall = 'read'; throw e; } yield* readLines(f, o); };
+    writeFileSync(bad, 'x\n');
+    const r = scanTranscripts(s.projects, { lineReader: failing });
+    assert.deepEqual(r.gaps, [{ file: 'sess-bad.jsonl', session: 'proj-c', reason: 'could not be read to its end: EACCES (read)' }]);
+    assert.ok(!JSON.stringify(r.gaps).includes(fx.dir), 'no machine path in the reason');
+    // a file that cannot be opened, and one whose date cannot be read
+    const ghost = join(s.projects, 'proj-c', 'ghost.jsonl');
+    assert.match(scanTranscripts(s.projects, { files: [ghost] }).gaps[0].reason, /^could not be read to its end: ENOENT \(open\)$/);
+    assert.match(scanTranscripts(s.projects, { files: [ghost], days: 30 }).gaps[0].reason, /^date could not be read: ENOENT/);
+    // a folder that cannot be listed (a file where the folder should be); a folder that does not exist is nothing to read
+    const g = scanTranscripts(join(s.projects, 'proj-c', 'sess-c.jsonl'));
+    assert.equal(g.gaps.length, 1);
+    assert.match(g.gaps[0].reason, /^folder could not be listed: ENOTDIR/);
+    assert.deepEqual(scanTranscripts(join(fx.dir, 'nothing-here')).gaps, []);
+    // old files fall outside --days: skipped, not a gap
+    const old = new Date(Date.now() - 400 * DAY);
+    utimesSync(join(s.projects, 'proj-c', 'sess-c.jsonl'), old, old);
+    const cut = scanTranscripts(s.projects, { days: 30, files: [join(s.projects, 'proj-c', 'sess-c.jsonl')] });
+    assert.equal(cut.files, 0);
+    assert.deepEqual(cut.gaps, []);
+  } finally { fx.cleanup(); }
+});
+
+test('calibrator CLI: a transcript it cannot read is named in the text and in --json, and --apply writes nothing and exits with an error', () => {
+  const fx = makeFixture();
+  try {
+    const s = setup(fx, { dense: true });
+    const file = join(fx.stateDir, 'plan-weights.json');
+    mkdirSync(fx.stateDir, { recursive: true });
+    const before = JSON.stringify({ unitsPerPercent: { value: 22, interval: [21.5, 22.5], status: 'measured', date: '2026-10-01' } });
+    writeFileSync(file, before); // far from the history's 30: a clean --apply would write
+    const bad = join(s.projects, 'proj-c', 'sess-bad.jsonl');
+    writeFileSync(bad, 'x\n');
+    const failing = function* (f, o) { if (f === bad) { const e = new Error('nope'); e.code = 'EPERM'; e.syscall = 'open'; throw e; } yield* readLines(f, o); };
+    const argv = ['--projects', s.projects, '--samples', s.samples, '--boot', '100', '--days', '0'];
+    const seam = { scan: { lineReader: failing } };
+    const dry = capture(() => main([...argv, '--json'], seam));
+    assert.equal(dry.status, 0, 'a plain run still prints, with the gap named');
+    const j = JSON.parse(dry.text);
+    assert.deepEqual(j.gaps, [{ file: 'sess-bad.jsonl', session: 'proj-c', reason: 'could not be read to its end: EPERM (open)' }]);
+    const wetJson = capture(() => main([...argv, '--json', '--apply'], seam));
+    assert.equal(wetJson.status, 2);
+    const w = JSON.parse(wetJson.text);
+    assert.equal(w.gaps.length, 1);
+    assert.match(w.applyBlocked, /wrote nothing/);
+    assert.ok(!w.written);
+    const wetText = capture(() => main([...argv, '--apply'], seam));
+    assert.equal(wetText.status, 2);
+    assert.match(wetText.text, /Not read: sess-bad\.jsonl in proj-c: could not be read to its end: EPERM \(open\)\./);
+    assert.match(wetText.text, /--apply wrote nothing: 1 transcript/);
+    assert.equal(readFileSync(file, 'utf8'), before, 'the figures in force are untouched');
+    // no gap: the same run applies
+    const ok = capture(() => main([...argv, '--json', '--apply']));
+    assert.equal(ok.status, 0);
+    assert.ok(JSON.parse(ok.text).written);
   } finally { fx.cleanup(); _resetPlanWeightsForTests(); }
 });
