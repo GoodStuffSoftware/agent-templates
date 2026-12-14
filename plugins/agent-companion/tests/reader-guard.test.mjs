@@ -27,6 +27,7 @@ const EXCEPTIONS = [
   { file: 'lib/live-capacity.mjs', kind: 'whole-read', reason: 'queue admission reads a small rotated log and falls back safely' },
   { file: 'lib/daily-checkup.mjs', kind: 'own-reader', reason: 'byte-offset reader, resumes from a stored offset' },
   { file: 'lib/daily-checkup.mjs', kind: 'whole-read', reason: 'rewrites its own small history file' },
+  { file: 'release-watch.mjs', kind: 'own-reader', reason: 'reads only the tail it needs; errors are counted' },
   { file: 'lib/knowledge-cost.mjs', kind: 'whole-read', reason: 'knowledge scripts are not converted yet' },
   { file: 'lib/knowledge-cost.mjs', kind: 'own-reader', reason: 'knowledge scripts are not converted yet' },
   { file: 'lib/knowledge-replay.mjs', kind: 'own-reader', reason: 'knowledge scripts are not converted yet' },
@@ -86,6 +87,21 @@ export function transcriptLines(path) {
     if (n <= 0) break;
     let at = 0;
     while ((at = buf.indexOf(10, at)) >= 0) { out.push(at); at++; }
+  }
+  return out;
+}
+`,
+  // (c2) the same reader behind a for loop with an init and a step
+  ownFor: `import { readSync, openSync } from 'node:fs';
+export function transcriptTimes(path) {
+  const fd = openSync(path, 'r');
+  const buf = Buffer.alloc(65536);
+  const out = [];
+  for (let pos = 0; ; pos += 1) {
+    const n = readSync(fd, buf, 0, buf.length, pos);
+    if (n <= 0) break;
+    const at = buf.indexOf(10);
+    if (at >= 0) out.push(at);
   }
   return out;
 }
@@ -158,6 +174,10 @@ test('fixture (b): a limit that only skips is caught', () => {
 
 test('fixture (c): an own line reader is caught', () => {
   assert.ok(kinds(fx.own).includes('own-reader'));
+});
+
+test('fixture (c2): an own line reader behind a for loop with an init and a step is caught', () => {
+  assert.ok(kinds(fx.ownFor).includes('own-reader'));
 });
 
 test('fixture (d): readLines in a try whose catch only returns is caught; one that rethrows what is not ENOENT passes', () => {

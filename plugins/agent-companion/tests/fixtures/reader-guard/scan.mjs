@@ -185,9 +185,13 @@ export function scanSource(src, { relFile = '' } = {}) {
 
   // own-reader
   let ownAt = -1;
-  const loopRe = /\b(?:for\s*\(\s*;\s*;\s*\)|while\s*\([^)]*\))\s*\{/g;
+  const loopRe = /\b(?:for|while)\s*\(/g; // any loop header: for (;;), for (init; ; step), for (init; cond;), while (...)
   while ((m = loopRe.exec(skel))) {
-    const open = m.index + m[0].length - 1;
+    const hdrEnd = matchClose(skel, m.index + m[0].length - 1);
+    if (hdrEnd < 0) continue;
+    let open = hdrEnd + 1;
+    while (/\s/.test(skel[open] || '')) open++;
+    if (skel[open] !== '{') continue;
     const body = skel.slice(open, matchClose(skel, open) + 1);
     if (/\breadSync\s*\(/.test(body) && /[iI]ndexOf\(\s*(?:10\b|0x0?a\b)|===?\s*(?:10|0x0?a)\b/.test(body)) { ownAt = m.index; break; }
   }

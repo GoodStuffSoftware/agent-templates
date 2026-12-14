@@ -72,3 +72,24 @@ test('the advice for spawn briefs and prompts says to narrow or shorten the rule
     assert.ok(!/rules\.mjs budget/.test(hit[0].detail));
   } finally { cleanup(); }
 });
+
+test('an unreadable fire log is said in the signal, once', () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    mkdirSync(telemetryDir(), { recursive: true });
+    writeFileSync(join(telemetryDir(), 'standing-rules-fires.jsonl'), `${JSON.stringify(row({}))}\n`);
+    const res = runScript('scripts/detect.mjs', [], {
+      cwd: dir, timeout: 90000,
+      env: {
+        AGENT_COMPANION_FAKE_NOW: NOW,
+        NODE_OPTIONS: `--import ${new URL('./fixtures/fail-open/preload.mjs', import.meta.url).href}`,
+        AC_TEST_FAIL_OPEN_SUFFIX: 'telemetry/standing-rules-fires.jsonl',
+      },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const hit = kind(res);
+    assert.equal(hit.length, 1);
+    assert.match(hit[0].detail, /the fire log could not be read/);
+    assert.equal((hit[0].detail.match(/1 file not read: standing-rules-fires\.jsonl/g) || []).length, 1);
+  } finally { cleanup(); }
+});
