@@ -66,7 +66,7 @@ export function forceExit(code) {
 // whose process is gone (or very old) into a hook-timing row `{ hook: "dispatch-aborted", via: "dispatch", outcome: "aborted" }`.
 // `node scripts/hook-timing.mjs` counts those. The state root is resolved the way context.mjs stateRootPath() does, and
 // tests/dispatch-worker-safety.test.mjs checks the two agree.
-function stateRoot(env = process.env) {
+export function stateRoot(env = process.env) {
   return env.AGENT_COMPANION_STATE_DIR || join(env.CLAUDE_CONFIG_DIR || join(env.AGENT_COMPANION_HOME_OVERRIDE || homedir(), '.claude'), 'agent-companion');
 }
 export function inflightDir(env = process.env) {
