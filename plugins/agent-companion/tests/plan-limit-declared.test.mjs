@@ -160,3 +160,13 @@ test('a week that has only just begun is not a measured week: two full weeks sin
   const d = plan.decisions.find((x) => x.what === `unitsPerPercentByAccount.${A}`);
   assert.equal(d.reason, `the limit changed on ${day(STEP_AT)}: 2 weeks measured since then, 3 needed. No new limit is proposed, and the one in force (28.6) stays`);
 });
+
+test('the printed account line keeps a space between the window count and "windows"', async () => {
+  const { printAccounts } = await import('../scripts/calibrate-weights.mjs');
+  const { accts, plan } = accountRun(step(2), { [A]: [STEP_AT] });
+  const lines = [];
+  const orig = console.log;
+  console.log = (s) => lines.push(String(s));
+  try { printAccounts(accts, plan, false); } finally { console.log = orig; _resetPlanWeightsForTests(); }
+  assert.ok(lines.some((l) => / readings in 2 windows since the change\)/.test(l)), lines.join('\n'));
+});

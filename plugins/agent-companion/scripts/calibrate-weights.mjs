@@ -1029,11 +1029,11 @@ function printScanNotes(scan, applyBlocked) {
 const wordOf = (d, applying) => (d.kind === 'kept' ? 'kept' : d.kind === 'changed' ? (applying ? 'changed' : 'would be changed') : (applying ? 'proposed' : 'would be proposed'));
 
 // Per-account lines (account ids shortened to 8 characters).
-function printAccounts(accounts, accPlan, applying) {
+export function printAccounts(accounts, accPlan, applying) {
   for (const [acct, a] of Object.entries(accounts)) {
     const d = accPlan.decisions.find((x) => x.what === `unitsPerPercentByAccount.${acct}`);
     const cur = unitsPerPercentFor({ account: acct });
-    const fit1 = d?.changeDeclared ? `no new figure (${a.sinceChange.readings ?? a.n} readings in ${a.sinceChange.windows}${a.sinceChange.windows === 1 ? 'window' : 'windows'} since the change)` : a.enough && d?.changeSeen ? `no new figure (${a.n} readings in ${a.windows} windows, some from before the change)` : a.enough ? `${a.upp.value.toFixed(1)} ${a.upp.interval ? `[${a.upp.interval[0].toFixed(1)}, ${a.upp.interval[1].toFixed(1)}]` : '-'} from ${a.n} readings in ${a.windows} windows` : `no fit (${a.n} usable readings in ${a.windows} windows)`;
+    const fit1 = d?.changeDeclared ? `no new figure (${a.sinceChange.readings ?? a.n} readings in ${a.sinceChange.windows} ${a.sinceChange.windows === 1 ? 'window' : 'windows'} since the change)` : a.enough && d?.changeSeen ? `no new figure (${a.n} readings in ${a.windows} windows, some from before the change)` : a.enough ? `${a.upp.value.toFixed(1)} ${a.upp.interval ? `[${a.upp.interval[0].toFixed(1)}, ${a.upp.interval[1].toFixed(1)}]` : '-'} from ${a.n} readings in ${a.windows} windows` : `no fit (${a.n} usable readings in ${a.windows} windows)`;
     console.log(`Account ${acct.slice(0, 8)}: units per 1% ${fit1}; in force ${cur.value} (${cur.basis}); ${d ? `${wordOf(d, applying)}: ${d.reason}` : 'kept: no fit'}${a.unattributedWindows ? `; ${a.unattributedWindows} window(s) left out as unattributed (the switch time inside them is unknown)` : ''}.`);
   }
 }
