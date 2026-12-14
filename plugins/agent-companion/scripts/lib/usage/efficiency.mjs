@@ -472,9 +472,9 @@ export function computeEfficiency({ f, fromMs, toMs, seams = {} }) {
   const used = f.weightsUsed || {};
   const rows = f.rows || [];
   const spawns = f.spawns || [];
-  // a compactions block with unread transcripts is never reused: computing it again is how a file that can be read now gets counted
+  // with seams.recheck (a retry of an incomplete day) a compactions block with unread transcripts is not reused: computing it again is how a file that can be read now gets counted
   const kept = (name) => (isObj(seams.reuse) && isObj(seams.reuse[name]) && !seams.reuse[name].gap
-    && !(name === 'compactions' && seams.reuse[name].unreadable > 0) ? seams.reuse[name] : null);
+    && !(name === 'compactions' && seams.recheck && seams.reuse[name].unreadable > 0) ? seams.reuse[name] : null);
   const stop = typeof seams.stop === 'function' ? seams.stop : null;
   const comp = kept('compactions') || safe(() => (seams.transcriptsRoot ? leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot: seams.transcriptsRoot, stop })
     : { gap: 'no transcripts folder' }));
