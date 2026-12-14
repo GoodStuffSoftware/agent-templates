@@ -152,7 +152,9 @@ test('launch kinds: PowerShell, Agent, Monitor; a foreground Bash is no launch',
   const ps = [launch('t1', 'x', 'PowerShell'), launched('t1', 'p1')].join('\n');
   assert.equal(judge(notice(), filesFor(['aaa111'], ps)).hold, true);
   const fg = row({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't', name: 'Bash', input: { command: 'ls' } }] } });
-  assert.equal(judge(notice(), filesFor(['aaa111'], fg)).why, 'no-launch');
+  const fgDone = [fg, row({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't', content: 'a.txt' }] } })].join('\n');
+  assert.equal(judge(notice(), filesFor(['aaa111'], fgDone)).why, 'no-launch');
+  assert.equal(judge(notice(), filesFor(['aaa111'], fg)).hold, false);
   const mon = [row({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'm1', name: 'Monitor', input: { command: 'x' } }] } }),
     row({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'm1', content: 'Monitor started (task ID: mon77).' }] } })].join('\n');
   assert.equal(judge(notice(), filesFor(['aaa111'], mon)).hold, true);
@@ -225,4 +227,25 @@ test('defaultReadTail reads a bounded tail cut to whole lines and returns null w
   } finally {
     rmSync(d, { recursive: true, force: true });
   }
+});
+
+test('report headers (STATUS, VERDICT, BLOCKERS, RISK) in any case after STATUS: let a final report through', () => {
+  const files = filesFor(['aaa111']);
+  for (const r of ['STATUS: done\n\nAll merged.', 'STATUS: partial. Handoff at x', 'ok\nVERDICT: FIX', 'x\nBLOCKERS\n- none'.replace('BLOCKERS\n', 'BLOCKERS:\n'), 'text\nRISK: low']) {
+    assert.equal(judge(notice({ result: r }), files).why, 'contract-tag', r);
+  }
+  assert.equal(judge(notice({ result: 'The status: waiting' }), files).hold, true);
+});
+
+test('formats seen in real notices: worktree block after usage, auto-backgrounded command, Monitor started (task id)', () => {
+  const wt = notice().replace('</task-notification>', '<worktree><worktreePath>C:\\w\\x</worktreePath><worktreeBranch>b</worktreeBranch></worktree>\n</task-notification>');
+  assert.equal(judge(wt, filesFor(['aaa111'])).hold, true);
+  const auto = [row({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'a1', name: 'PowerShell', input: { command: 'npx vitest run' } }] } }),
+    row({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'a1', content: 'Command was moved to the background (ID: bu3dc7hix) after running for 180s. Output is being written to: C:\\t\\bu3dc7hix.output' }] } })].join('\n');
+  assert.equal(judge(notice(), filesFor(['aaa111'], auto)).hold, true);
+  const autoEnded = `${auto}\n${ending('bu3dc7hix')}`;
+  assert.equal(judge(notice(), filesFor(['aaa111'], autoEnded)).why, 'launch-ended');
+  const mon = [row({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'm1', name: 'Monitor', input: { command: 'x' } }] } }),
+    row({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'm1', content: 'Monitor started (task box40lolr, expires in 30m unless the source ends first).' }] } })].join('\n');
+  assert.equal(judge(notice(), filesFor(['aaa111'], mon)).hold, true);
 });
