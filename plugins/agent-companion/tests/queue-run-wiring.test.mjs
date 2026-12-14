@@ -13,6 +13,7 @@ import { tmpdir, cpus } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { makeRateGate, CANCEL_EXIT, waitForControl, giveUpNote, runUnderQueue } from '../scripts/resource-queue.mjs';
 import { ensureHelper } from '../scripts/lib/win-proc.mjs';
@@ -435,4 +436,83 @@ test('the cancel record names only the spared programs still running when it is 
     assert.deepEqual(rec[0].spared, ['mysqld.exe'], 'the ended program and the console helper are not named');
     assert.equal(lease.released, true, 'the lease is still released');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------------------------------------------------------------- programs the reaper spares outlive the job (Windows)
+
+// The job's command starts two detached programs, a spared one (its name is on the never-end list) that starts a detached
+// one of its own, and a plain one. File names carry a random 12-character hex tag so nothing else on the machine matches.
+function survivorScripts(r) {
+  const tag = randomBytes(6).toString('hex');
+  const names = { spared: `keepme-${tag}.cjs`, kid: `underit-${tag}.cjs`, plain: `plainone-${tag}.cjs`, cmd: `survcmd-${tag}.cjs` };
+  const pidFile = r.scripts.pidFile;
+  const w = (n, src) => writeFileSync(r.file(names[n]), src);
+  const detach = (file) => `spawn(process.execPath, [${JSON.stringify(file)}], { detached: true, stdio: 'ignore', windowsHide: true }).unref();`;
+  w('kid', `require('fs').writeFileSync(${JSON.stringify(pidFile('sparedkid'))}, String(process.pid)); setInterval(() => {}, 1000);`);
+  w('spared', `const { spawn } = require('child_process');
+require('fs').writeFileSync(${JSON.stringify(pidFile('spared'))}, String(process.pid));
+${detach(r.file(names.kid))}
+setInterval(() => {}, 1000);`);
+  w('plain', `require('fs').writeFileSync(${JSON.stringify(pidFile('plain'))}, String(process.pid)); setInterval(() => {}, 1000);`);
+  w('cmd', `const { spawn } = require('child_process'); const fs = require('fs');
+fs.writeFileSync(${JSON.stringify(pidFile('cmd'))}, String(process.pid));
+${detach(r.file(names.spared))}
+${detach(r.file(names.plain))}
+if (process.env.SURV_MODE === 'short') setTimeout(() => {}, 4500); else setInterval(() => {}, 1000);`);
+  const all = ['cmd', 'spared', 'sparedkid', 'plain'];
+  const ready = () => waitFor(() => all.map(r.pidOf).every(Boolean), 'the four job programs');
+  return { names, tag, all, ready, env: (mode) => ({ SURV_MODE: mode, CLAUDE_PLUGIN_OPTION_REAP_NEVER: `keepme-${tag}` }) };
+}
+
+test('normal end: a program the reaper spares, and the one under it, live on; a plain leftover is ended and logged; the command is gone', REAL, async () => {
+  const r = rig();
+  try {
+    const s = survivorScripts(r);
+    const exited = r.run(s.names.cmd, s.env('short'));
+    await s.ready();
+    const { code } = await exited;
+    await pause(500); // the kill, if there is one, comes as the wrapper goes
+    assert.equal(code, 0);
+    const [cmd, spared, kid, plain] = s.all.map(r.pidOf);
+    assert.equal(isAlive(cmd), false, 'the command ended');
+    assert.equal(isAlive(spared), true, 'the spared program lives');
+    assert.equal(isAlive(kid), true, 'the program under it lives');
+    assert.equal(isAlive(plain), false, 'the plain leftover was ended');
+    const rows = existsSync(join(r.ledger, 'reaps.jsonl')) ? readFileSync(join(r.ledger, 'reaps.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    assert.ok(rows.some((x) => x.pid === plain), 'the reaper logged the plain leftover');
+  } finally { r.done(); }
+});
+
+test('cancel: a program the reaper spares, and the one under it, live on; a plain leftover and the command are gone; exit 79', REAL, async () => {
+  const r = rig();
+  try {
+    const s = survivorScripts(r);
+    const exited = r.run(s.names.cmd, s.env('long'));
+    const id = await r.leaseId();
+    await s.ready();
+    await waitFor(() => readJson(ctlFile(r.ledger, id))?.can?.cancel, 'the .ctl sign that cancel works');
+    writeFileSync(cancelFile(r.ledger, id), JSON.stringify({ at: Date.now(), by: 'operator' }));
+    const { code } = await exited;
+    await pause(500);
+    assert.equal(code, CANCEL_EXIT);
+    const [cmd, spared, kid, plain] = s.all.map(r.pidOf);
+    assert.equal(isAlive(cmd), false, 'the command ended');
+    assert.equal(isAlive(spared), true, 'the spared program lives');
+    assert.equal(isAlive(kid), true, 'the program under it lives');
+    assert.equal(isAlive(plain), false, 'the plain leftover ended');
+  } finally { r.done(); }
+});
+
+test('wrapper killed from outside: the direct command is gone (nothing is asserted about the other programs)', REAL, async () => {
+  const r = rig();
+  try {
+    const s = survivorScripts(r);
+    const exited = r.run(s.names.cmd, s.env('long'));
+    await s.ready();
+    r.wrapper.kill();
+    await exited;
+    const cmd = r.pidOf('cmd');
+    await waitFor(() => !isAlive(cmd), 'the command to end', 5000);
+    assert.equal(isAlive(cmd), false);
+  } finally { r.done(); }
 });

@@ -253,6 +253,35 @@ test('wrapper: cpu.jobTree false never asks for a job and says so', async () => 
   assert.equal(ctx.jobReap, false);
 });
 
+test('wrapper: at the orderly end keepMembers is asked once, before the helper closes; with cpu.jobTree false it is never asked', async () => {
+  const order = [];
+  const mk = () => baseHelper({
+    jobCreate: async () => ({ ok: true, q: { cpuMs: 0, total: 1, active: 1, pids: [process.pid] } }),
+    jobQuery: async () => ({ ok: true, cpuMs: 0, total: 1, active: 1, pids: [process.pid] }),
+    keepMembers: async () => { order.push('keep'); return { ok: true, cleared: 1 }; },
+    close() { order.push('close'); },
+  });
+  const a = await wrapperRun({ helper: mk(), probe: () => null });
+  assert.equal(a.code, 0);
+  assert.deepEqual(order, ['keep', 'close']);
+  order.length = 0;
+  const b = await wrapperRun({ helper: mk(), rulesCpu: { jobTree: false }, probe: () => null });
+  assert.equal(b.code, 0);
+  assert.deepEqual(order, ['close'], 'no job: no request');
+});
+
+test('wrapper: a keepMembers that rejects, throws, answers null or is missing leaves the exit code as it is; one that never answers is waited for about 2 s', async () => {
+  const job = { jobCreate: async () => ({ ok: true, q: { cpuMs: 0, total: 1, active: 1, pids: [process.pid] } }), jobQuery: async () => ({ ok: true, cpuMs: 0, total: 1, active: 1, pids: [process.pid] }) };
+  for (const [what, keepMembers] of [['rejects', async () => { throw new Error('boom'); }], ['throws', () => { throw new Error('boom'); }], ['returns null', async () => null], ['is missing', undefined]]) {
+    const { code } = await wrapperRun({ helper: baseHelper({ ...job, ...(keepMembers ? { keepMembers } : {}) }), probe: () => null });
+    assert.equal(code, 0, `keepMembers ${what}`);
+  }
+  const t0 = Date.now();
+  const { code } = await wrapperRun({ helper: baseHelper({ ...job, keepMembers: () => new Promise(() => {}) }), probe: () => null });
+  assert.equal(code, 0, 'a keepMembers that never answers');
+  assert.ok(Date.now() - t0 < 9000, 'the wait for it is capped');
+});
+
 test('wrapper: cpu.jobReap is passed to the ledger only when it is exactly true', async () => {
   const helper = baseHelper({ jobCreate: async () => ({ ok: false, reason: 'x' }) });
   assert.equal((await wrapperRun({ helper, rulesCpu: { jobReap: true }, probe: () => null })).ctx.jobReap, true);
