@@ -38,7 +38,7 @@
 import { readFileSync, writeFileSync, readdirSync, renameSync, mkdirSync, statSync } from 'node:fs';
 import { join, relative, basename, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { readLines } from './lib/read-lines.mjs';
+import { readLines, readLinesCounted } from './lib/read-lines.mjs';
 import { claudeDir, stateRootPath, stateRoot, configFilePath, classifyModel } from '../hooks/lib/context.mjs';
 import { planWeights, unitsPerPercentFor, weeklyLimitAt } from '../hooks/lib/plan-allowance.mjs';
 import { parseUsage, readSampleLines } from '../hooks/lib/plan-meter.mjs';
@@ -175,11 +175,12 @@ export function scanTranscripts(projectsDir, { days = 0, chunkBytes, lineReader 
 }
 
 // Readings from the samples file: the get_usage sampler's lines and the statusLine wrapper's (rate_limits.seven_day).
-export function readSamples(file) {
+// Read line by line, whatever its size. A missing file is no readings; a file that cannot be read to its end is a gap, { file, session,
+// reason }, pushed to `gaps` (when given) like a transcript, so main applies nothing.
+export function readSamples(file, gaps = null) {
   const out = [];
-  let text = '';
-  try { text = readFileSync(file, 'utf8'); } catch { return out; }
-  for (const line of text.split('\n')) {
+  const unread = [];
+  for (const line of readLinesCounted(file, { unread })) {
     if (!line.trim()) continue;
     let j;
     try { j = JSON.parse(line); } catch { continue; }
@@ -193,6 +194,7 @@ export function readSamples(file) {
       out.push({ t, weekly: j.rate_limits.seven_day.used_percentage, fable: null, fiveHour: null, resetMs: typeof ra === 'number' ? ra * 1000 : NaN, source: 'samples' });
     }
   }
+  if (unread.length && Array.isArray(gaps)) gaps.push({ file: basename(file), session: 'plan-meter samples', reason: `could not be read to its end: ${unread[0].why}` });
   return out;
 }
 
@@ -748,13 +750,14 @@ export function main(argv = process.argv.slice(2), opts = {}) {
   const boot = Number(argOf(argv, '--boot')) > 0 ? Number(argOf(argv, '--boot')) : 400;
   const days = Number(argOf(argv, '--days')) >= 0 && argOf(argv, '--days') !== null ? Number(argOf(argv, '--days')) : 60;
   const scan = scanTranscripts(projects, { days, ...(opts.scan || {}) });
-  // A gap (a transcript that could not be listed, dated or read to its end) means the figures may be wrong: nothing is applied then.
+  // The meter samples file counts like a transcript: one that cannot be read to its end is a gap too.
+  const fromSamples = readSamples(samplesFile, scan.gaps);
+  // A gap (a transcript or the samples file that could not be listed, dated or read to its end) means the figures may be wrong: nothing is applied then.
   const wantApply = argv.includes('--apply');
   const apply = wantApply && scan.gaps.length === 0;
   const blockedApply = wantApply && !apply;
   const applyBlocked = blockedApply ? `--apply wrote nothing: ${scan.gaps.length} transcript file(s) or folder(s) could not be read in full (listed above). Fix them and run again.` : null;
   if (!argv.includes('--json')) printScanNotes(scan, applyBlocked);
-  const fromSamples = readSamples(samplesFile);
   const readings = dedupeReadings([...fromSamples, ...scan.readings]);
   const current = planWeights();
   // Accounts: only with two or more tagged accounts (one account, or none: exactly what 0.31.58 did) do the tagged samples make the history

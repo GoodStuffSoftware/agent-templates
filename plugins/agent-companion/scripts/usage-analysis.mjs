@@ -198,7 +198,9 @@ export async function main(argv, { out = (s) => process.stdout.write(`${s}\n`) }
         transcriptsRoot: f.transcripts || undefined,
       });
       if (analysis.error) errors.push(`analysis: ${analysis.error}`);
+      const scanNote = result.unreadNote;
       Object.assign(result, analysis, { skipped_days: (analysis.skipped || []).length });
+      result.unreadNote = [scanNote, analysis.unreadNote].filter(Boolean).join('; '); // the scan's note and the inputs' note, both said
       result.incomplete = Object.keys(analysis.results || {}).sort().map((d) => [d, incompleteOf(analysis.results[d])]).filter(([, m]) => m).map(([day, m]) => ({ day, files: m.files }));
       delete result.skipped; delete result.results;
       result.unchanged = analysis.skipped || [];

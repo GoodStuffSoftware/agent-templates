@@ -30,10 +30,11 @@
 
 import { createHash } from 'node:crypto';
 import {
-  readFileSync, writeFileSync, mkdirSync, renameSync, readdirSync, unlinkSync, appendFileSync, statSync,
+  readFileSync, writeFileSync, mkdirSync, renameSync, readdirSync, unlinkSync, appendFileSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { readLinesCounted, unreadNote } from '../read-lines.mjs';
 import { loadConfig, normalizeRung } from './config.mjs';
 import { loadEventSources, diffConfigDigests, resolveWindow, CONFIG_JOURNAL_FILE } from './events.mjs';
 import {
@@ -183,17 +184,16 @@ const normPath = (p) => {
   return process.platform === 'win32' ? s.toLowerCase() : s;
 };
 
-/** The plan meter's seven-day samples (state/plan-meter-samples.jsonl), oldest first: { tMs, pct, resetsAtMs }. A missing file: none. */
-export function readMeterSamples(root) {
+/**
+ * The plan meter's seven-day samples (state/plan-meter-samples.jsonl), oldest first: { tMs, pct, resetsAtMs }. A missing file: none.
+ * Read in full line by line, whatever its size. A file that cannot be read to its end adds { file, why } to `unread` (when given) and
+ * the samples read before the error stand.
+ */
+export function readMeterSamples(root, unread = null) {
   if (!root) return [];
   const file = usagePaths(root).meter;
-  let text;
-  try {
-    if (statSync(file).size > 32 * 1024 * 1024) return [];
-    text = readFileSync(file, 'utf8');
-  } catch { return []; }
   const out = [];
-  for (const line of text.split('\n')) {
+  for (const line of readLinesCounted(file, { unread })) {
     if (!line.includes('seven_day')) continue;
     try {
       const j = JSON.parse(line);
@@ -256,7 +256,7 @@ function detailOf(s, spec) {
  */
 export function makeHooks({
   store, environment = {}, routineFolders = [], root = null, boundary = DEFAULT_BOUNDARY_UTC_HOUR,
-  nowT = Date.now(), sessionsRoot = null, claudeDirPath = null,
+  nowT = Date.now(), sessionsRoot = null, claudeDirPath = null, unread = null,
 }) {
   const minPerHour = environment.classes && environment.classes.storm && Number.isFinite(environment.classes.storm.minSpawnsPerHour)
     ? environment.classes.storm.minSpawnsPerHour : 20;
@@ -304,12 +304,12 @@ export function makeHooks({
   const histMemo = new Map();
   const histOf = (day) => {
     if (!root) return null;
-    if (!histMemo.has(day)) histMemo.set(day, historyRecord(root, day));
+    if (!histMemo.has(day)) histMemo.set(day, historyRecord(root, day, unread));
     return histMemo.get(day);
   };
   let meterSamples = null;
   const samples = () => {
-    if (!meterSamples) meterSamples = readMeterSamples(root);
+    if (!meterSamples) meterSamples = readMeterSamples(root, unread);
     return meterSamples;
   };
   const dayRecords = (day, range) => {
@@ -443,13 +443,12 @@ function depDays(day, boundary, wstates) {
 
 // ----------------------------------------------------------------- inputs --
 
-function historyRecord(root, day) {
-  try {
-    for (const line of readFileSync(usagePaths(root).history, 'utf8').split('\n')) {
-      if (!line.includes(`"day":"${day}"`)) continue;
-      try { const j = JSON.parse(line); if (j && j.day === day) return j; } catch { /* torn line */ }
-    }
-  } catch { /* no history */ }
+// The day's record from the history log, read line by line. A missing log: none. A log that cannot be read adds { file, why } to `unread`.
+export function historyRecord(root, day, unread = null) {
+  for (const line of readLinesCounted(usagePaths(root).history, { unread })) {
+    if (!line.includes(`"day":"${day}"`)) continue;
+    try { const j = JSON.parse(line); if (j && j.day === day) return j; } catch { /* torn line */ }
+  }
   return null;
 }
 
@@ -537,7 +536,7 @@ function combinedOf(trailInc) {
 function computeDay(ctx, day, parts, prior, { force = false, retryWhy = '' } = {}) {
   const { cfg, store, loadDay, sources, boundary } = ctx;
   // With claude_accounts set the checkup records the one limit the day's units were divided by (dayLimitUnits); days without it use the single limit.
-  const hist = historyRecord(ctx.root, day);
+  const hist = historyRecord(ctx.root, day, ctx.unread);
   const limit = hist && hist.dayLimitUnits > 0 ? hist.dayLimitUnits : ctx.limit;
   const f = store.read(day).facts;
   const resolved = cfg.resolved;
@@ -897,8 +896,9 @@ function runAnalysisUnsafe(opts, t0, clock) {
   sources.configRows = () => merged;
 
   const routineFolders = readRoutineFolders(root);
+  const unread = []; // inputs (meter samples, history log) that could not be read to their end; the same file is named once
   const hooks = makeHooks({
-    store, environment: env, routineFolders, root, boundary, nowT, sessionsRoot: opts.sessionsRoot || null, claudeDirPath: opts.claudeDirPath || null,
+    unread, store, environment: env, routineFolders, root, boundary, nowT, sessionsRoot: opts.sessionsRoot || null, claudeDirPath: opts.claudeDirPath || null,
   });
   const base = makeFactsLoader({ root, hooks });
   // a partial day is never a baseline either
@@ -919,7 +919,7 @@ function runAnalysisUnsafe(opts, t0, clock) {
   const incCache = new Map();
   const incOf = (d) => { if (!incCache.has(d)) incCache.set(d, incompleteOf(readResult(root, d))); return incCache.get(d); };
   const ctx = {
-    incCache, incOf,
+    incCache, incOf, unread,
     root, nowT, cfg, store, loadDay, sources, boundary, limit, wstates, metrics: opts.metrics || defaultMetrics,
     only: restricted ? new Set(opts.scenarios) : null,
     effSeams: makeEfficiencySeams({ root, hooks, nowT, opts, stop: () => clock() - t0 >= maxMs, locate }),
@@ -954,13 +954,13 @@ function runAnalysisUnsafe(opts, t0, clock) {
 
   const meterSamplesOf = (day) => {
     const a = dayStartMs(day, boundary);
-    const inDay = readMeterSamples(root).filter((x) => x.tMs >= a && x.tMs < a + DAY_MS);
+    const inDay = readMeterSamples(root, unread).filter((x) => x.tMs >= a && x.tMs < a + DAY_MS);
     return inDay.length ? inDay[inDay.length - 1] : null;
   };
   const inputsFor = (day) => {
     const facts = {};
     for (const d of depDays(day, boundary, wstates)) { const h = store.hash(d); if (h) facts[d] = h; }
-    const hist = historyRecord(root, day);
+    const hist = historyRecord(root, day, unread);
     const parts = {
       runner: RUNNER_VERSION, limitUnits: limit, config: cparts, windows: wparts, facts, attrs,
       history: hist ? h12({ ...(hist.dayLimitUnits > 0 ? { d: hist.dayLimitUnits } : {}), w: hist.week, p: hist.pct && hist.pct.total, l: hist.limit, ...(hist.weeks ? { a: hist.weeks } : {}), ...(hist.unattributed ? { u: hist.unattributed } : {}) }) : null,
@@ -1048,6 +1048,7 @@ function runAnalysisUnsafe(opts, t0, clock) {
     configProblems: cfg.problems.length, persisted: persist,
     durationMs: Math.round(clock() - t0),
     lastClosed,
+    ...(unread.length ? { unreadNote: unreadNote([...new Map(unread.map((u) => [u.file, u])).values()]) } : {}),
   };
 }
 
