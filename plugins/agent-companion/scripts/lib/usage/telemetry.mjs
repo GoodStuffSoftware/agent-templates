@@ -11,40 +11,26 @@
 //   { kind:'denial',   sid, row }
 //   { kind:'struggle', sid, flagged, prompts }   one per session and day
 //
-// A file over the size cap is read from its tail. A missing file gives no rows; the caller decides whether that
+// A file is read whole, line by line, whatever its size (0.36.21; it was read from its tail over 48 MiB). A missing file gives no rows; the caller decides whether that
 // is a gap (a metric names the file it needs). Corrupt lines are skipped. Nothing here writes.
-import { readFileSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { dayStartMs, DAY_MS } from './days.mjs';
+import { readLines } from '../read-lines.mjs';
 
-const MAX_BYTES = 48 * 1024 * 1024;
 const isObj = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
 const nonEmpty = (x) => (typeof x === 'string' && x.trim() !== '' ? x : null);
 
 /** The telemetry directory below a state root. */
 export const telemetryDirOf = (root) => join(root, 'telemetry');
 
-function readText(file) {
-  try {
-    const size = statSync(file).size;
-    if (size <= MAX_BYTES) return readFileSync(file, 'utf8');
-    const fd = openSync(file, 'r');
-    try {
-      const buf = Buffer.alloc(MAX_BYTES);
-      readSync(fd, buf, 0, MAX_BYTES, size - MAX_BYTES);
-      return buf.toString('utf8').split('\n').slice(1).join('\n');
-    } finally { closeSync(fd); }
-  } catch { return null; }
-}
-
 export function readRows(file) {
-  const text = readText(file);
-  if (text === null) return null;
   const rows = [];
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue;
-    try { const j = JSON.parse(line); if (isObj(j)) rows.push(j); } catch { /* torn or corrupt line */ }
-  }
+  try {
+    for (const line of readLines(file)) {
+      if (!line.trim()) continue;
+      try { const j = JSON.parse(line); if (isObj(j)) rows.push(j); } catch { /* torn or corrupt line */ }
+    }
+  } catch { return null; }
   return rows;
 }
 
