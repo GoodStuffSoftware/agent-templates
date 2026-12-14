@@ -96,6 +96,8 @@ function seed(fx) {
   file('py/mod.py', 'python', 'def parseFooBar():\n    pass\n', [['parseFooBar', 'function', 1, 2]]);
   file('src/tok.js', 'javascript', 'function tokenizer() {}\nfunction where() {}\n', [['tokenizer', 'function', 1, 1], ['where', 'function', 2, 2]]);
   for (let i = 0; i < 30; i++) file(`gen/part${i}.js`, 'javascript', `export const bulkItem${i} = 1; // genericName\n`, [[`genericName`, 'const', 1, 1]]);
+  file('src/widget.js', 'javascript', 'export function planWidget() {}\n', [['planWidget', 'function', 1, 1]]);
+  for (let i = 0; i < 6; i++) file(`notes/w${i}.md`, 'markdown', `Note ${i}: see the planning notes about the tokenizer.\n`, []);
   closeDb(db);
   return { dir };
 }
@@ -140,6 +142,7 @@ test('fallback: one name or a several-word search that hits is not touched by th
       const a = search(s.db, q, { cwd: s.dir, kind });
       const b = search(s.db, q, { cwd: s.dir, kind, nameFallback: true });
       if (a.empty) continue; // only an answer that has hits today must stay as it is
+      if (q === 'parseFooBar prose' && kind === 'any') continue; // scattered text, no direct hit: the names come first (tests below)
       hit++;
       assert.deepEqual(b, a, `${q} / ${kind}`);
     }
@@ -332,5 +335,67 @@ test('fallback: the notice comes before the ambiguity list and the hits, for eve
     const t = formatSearch(nf(s, 'what about the parseFooBar thing', { kind })).text.split('\n');
     const i = t.findIndex((l) => notice.test(l) || /^the full search found nothing/.test(l));
     if (i >= 0) assert.equal(i, 1, `${kind}: notice right after the index line`);
+  }
+}));
+
+// ---- names first (0.36.21): no direct hit means the name search runs even when plain words matched text ----
+
+test('names first: scattered text is not a direct hit, the names come first and the notice is true', { skip }, () => withStore((s) => {
+  const q3 = 'parseFooBar appears in prose';
+  const before = search(s.db, q3, { cwd: s.dir });
+  assert.ok(before.hits.length && before.hits.every((h) => h.type === 'text' || h.type === 'file'), 'today: text only');
+  const r = nf(s, q3);
+  assert.equal(r.hits[0].type, 'def');
+  assert.equal(r.hits[0].name, 'parseFooBar');
+  assert.equal(r.nameFallback.found, true);
+  assert.equal(r.nameFallback.hadFull, true);
+  const out = formatSearch(r).text;
+  assert.match(out, /^searched the names in it first: parseFooBar\./m);
+  assert.doesNotMatch(out, /found nothing/);
+  const none = nf(s, 'see the planning notes about the thing');
+  assert.equal(none.nameFallback, undefined, 'no name in the sentence: the text matches stand alone');
+}));
+
+test('names first: of the whole sentence only three text lines stay, the rest is counted with the way to see it', { skip }, () => withStore((s) => {
+  const q = 'see the planning notes about the tokenizer';
+  const before = search(s.db, q, { cwd: s.dir });
+  assert.equal(before.total, 6, 'six note files hold every word');
+  const r = nf(s, q);
+  assert.equal(r.hits[0].type, 'def');
+  assert.equal(r.hits[0].name, 'tokenizer');
+  assert.equal(r.hits.filter((h) => h.type === 'text').length, 3);
+  assert.equal(r.nameFallback.hidden, 3);
+  const out = formatSearch(r).text;
+  assert.match(out, /3 more matches of the whole sentence not shown; see them with --kind text/);
+  assert.ok(out.length < formatSearch(before).text.length + 400, 'not longer than the text-only answer by more than the name result');
+  // the way out works: --kind text gives the six lines and no name search
+  const all = nf(s, q, { kind: 'text' });
+  assert.equal(all.total, 6);
+  assert.equal(all.nameFallback, undefined);
+}));
+
+test('names first: a definition, a file name or a quoted phrase is a direct hit and nothing changes', { skip }, () => withStore((s) => {
+  const asIs = (q, o = {}) => { const a = search(s.db, q, { cwd: s.dir, ...o }); const b = nf(s, q, o); assert.ok(!a.empty, q); assert.deepEqual(b, a, q); };
+  asIs('resolve Scope');
+  asIs('"parseFooBar appears in prose"');
+  // the same words unquoted are not direct: the names come first
+  const b = nf(s, 'parseFooBar appears in prose');
+  assert.equal(b.nameFallback.hadFull, true);
+}));
+
+test('names first: the options keep their meaning (--kind, --path, --lang) and one name is untouched', { skip }, () => withStore((s) => {
+  const q = 'parseFooBar appears in prose';
+  for (const kind of ['text', 'file', 'refs', 'def']) {
+    const a = search(s.db, q, { cwd: s.dir, kind });
+    const b = nf(s, q, { kind });
+    if (!a.empty) assert.deepEqual(b, a, `kind ${kind}: only kind any changes`);
+  }
+  const p = nf(s, q, { path: 'py' });
+  assert.ok(p.hits.every((h) => h.path.startsWith('py/') || h.type === 'text' || h.type === 'def'));
+  assert.ok(p.hits.filter((h) => h.type === 'def').every((h) => h.path.startsWith('py/')));
+  for (const one of ['parseFooBar', 'planWidget', 'resolveScope']) {
+    const a = search(s.db, one, { cwd: s.dir });
+    assert.deepEqual(nf(s, one), a, one);
+    assert.equal(formatSearch(nf(s, one)).text, formatSearch(a).text, one);
   }
 }));
