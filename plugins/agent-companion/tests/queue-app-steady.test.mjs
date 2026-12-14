@@ -1341,6 +1341,33 @@ test('a record that says some programs could not be ended: the line names them a
   assert.equal(run.children[0].querySelector('.end-msg').textContent, 'job r1 was cancelled, but 3 of its programs could not be ended and still run: node, java and 1 more.');
 });
 
+test('leftCount gives the number: four programs that share a name; one program says "still runs"', async () => {
+  const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  const run = await askRun(t);
+  t.state.view = withoutR1(4000, [rec('r1', { how: 'left', left: ['node.exe'], leftCount: 4 })]);
+  await t.poll();
+  assert.equal(run.children[0].querySelector('.end-msg').textContent, 'job r1 was cancelled, but 4 of its programs could not be ended and still run: node.exe.');
+});
+
+test('leftCount 1: the sentence says "still runs"', async () => {
+  const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  const run = await askRun(t);
+  t.state.view = withoutR1(4000, [rec('r1', { how: 'left', left: ['node.exe'], leftCount: 1 })]);
+  await t.poll();
+  assert.equal(run.children[0].querySelector('.end-msg').textContent, 'job r1 was cancelled, but 1 of its programs could not be ended and still runs: node.exe.');
+});
+
+test('spared programs with the same name are named once', async () => {
+  const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'Cancelling.' } });
+  await t.settle();
+  const run = await askRun(t);
+  t.state.view = withoutR1(4000, [rec('r1', { spared: ['postgres.exe', 'postgres.exe'] })]);
+  await t.poll();
+  assert.equal(run.children[0].querySelector('.end-msg').textContent, 'job r1 was cancelled. postgres.exe keeps running; other jobs may use it.');
+});
+
 test('several spared programs use the plural sentence; names past five say how many more', async () => {
   const t = boot(runReading(2000), { 'cancel-run': { ok: true, message: 'Cancelling.' } });
   await t.settle();
@@ -1384,9 +1411,9 @@ test('two cancelled jobs keep a line each, and one clearing leaves the other', a
   t.state.view = g;
   await t.poll();
   const run = t.doc.getElementById('running');
-  assert.deepEqual(endMsgs(run), ['job r1 was cancelled. Everything it started has ended.', 'job r2 was cancelled, but 1 of its programs could not be ended and still run: node.']);
+  assert.deepEqual(endMsgs(run), ['job r1 was cancelled. Everything it started has ended.', 'job r2 was cancelled, but 1 of its programs could not be ended and still runs: node.']);
   t.timers.filter((f) => f.name === 'clearResult')[0]();
-  assert.deepEqual(endMsgs(run), ['job r2 was cancelled, but 1 of its programs could not be ended and still run: node.']);
+  assert.deepEqual(endMsgs(run), ['job r2 was cancelled, but 1 of its programs could not be ended and still runs: node.']);
 });
 
 test('a reading that fails between the ask and the end changes nothing; the line still comes', async () => {

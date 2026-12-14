@@ -322,7 +322,7 @@ export function cancelsOf(status) {
     const spared = cancelNames(c.spared, c.sparedMore);
     const left = cancelNames(c.left, c.leftMore);
     if (spared === null || left === null) continue;
-    out.push({ id, kind, startedAt, queuedAt, label: cleanLabel(c.label), at, how: c.how, spared: spared.names, sparedMore: spared.more, left: left.names, leftMore: left.more });
+    out.push({ id, kind, startedAt, queuedAt, label: cleanLabel(c.label), at, how: c.how, spared: spared.names, sparedMore: spared.more, left: left.names, leftMore: left.more, leftCount: Number.isInteger(c.leftCount) && c.leftCount > 0 ? c.leftCount : null });
   }
   return out;
 }

@@ -584,3 +584,31 @@ test('win32 fallback: a group that became shared, or moved to another group, in 
   assert.deepEqual(seen, []);
   assert.equal(o2.leftAlone.length, 1);
 });
+
+// ---- the never-end list is read again after the process reading
+
+test('prepare: a never-end list that cannot be read (answer not ok, or a throw) refuses with end-off and the caller\'s sentence', async () => {
+  const SENTENCE = 'Ending is off for the test.';
+  for (const never of [() => ({ never: [], ok: false }), () => { throw new Error('boom'); }]) {
+    const ender = createEnder({ outsideView: async () => winView(1), platform: 'win32', endBatch: async () => null, never, neverOff: SENTENCE });
+    const prep = await ender.prepare({ items: winItems(1) });
+    assert.equal(prep.ok, false);
+    assert.equal(prep.code, 'end-off');
+    assert.equal(prep.message, SENTENCE);
+  }
+});
+
+test('win32 fallback: a never-end list that became unreadable leaves the running programs alone; what ended is still reported', async () => {
+  const SENTENCE = 'Ending is off for the test.';
+  let reads = 0; let listReads = 0; const seen = [];
+  const fresh = view([proc(100, 1000)]); // 101 has ended meanwhile
+  const outsideView = async () => { reads += 1; return reads === 1 ? winView(2) : fresh; };
+  const never = () => { listReads += 1; return { never: [], ok: listReads < 2 }; }; // readable for prepare, not for the second judgement
+  const killAsync = async (t) => { seen.push(t.pid); return { ok: true }; };
+  const ender = createEnder({ outsideView, platform: 'win32', endBatch: async () => null, killAsync, never, neverOff: SENTENCE });
+  const out = await ender.execute(await ender.prepare({ items: winItems(2) }));
+  assert.deepEqual(seen, []);
+  assert.equal(out.ended, 0);
+  assert.deepEqual(out.leftAlone.map((l) => [l.pid, l.why]), [[100, SENTENCE]]);
+  assert.match(out.message, /gone already/);
+});

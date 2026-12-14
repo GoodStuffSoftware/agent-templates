@@ -231,8 +231,15 @@ export function stateIn(view, t) {
   return anyHidden ? 'unknown' : 'gone';
 }
 
-export function createEnder({ outsideView, kill = null, platform = process.platform, endBatch = endProcessesOnce, killAsync = psKillAsync, clock = Date.now, only = null, never: neverIn = [], onlyDir = null, realpath = realpathSync.native, posix = {} } = {}) {
-  const neverOf = () => (typeof neverIn === 'function' ? neverIn() : neverIn); // a function is read at every use
+export function createEnder({ outsideView, kill = null, platform = process.platform, endBatch = endProcessesOnce, killAsync = psKillAsync, clock = Date.now, only = null, never: neverIn = [], neverOff = 'Ending programs is off.', onlyDir = null, realpath = realpathSync.native, posix = {} } = {}) {
+  // The never-end list, read at every use when it is a function. A function may answer { never, ok }: ok false, or a throw, means the
+  // list cannot be read, and then nothing is ended (neverOff is the sentence the caller owns). -> { list, ok }.
+  const neverRead = () => {
+    let v = neverIn;
+    if (typeof neverIn === 'function') { try { v = neverIn(); } catch { return { list: [], ok: false }; } }
+    if (Array.isArray(v)) return { list: v, ok: true };
+    return { list: Array.isArray(v?.never) ? v.never : [], ok: v?.ok !== false };
+  };
   const doKill = kill ?? defaultKill(platform);
   const useBatch = !kill && platform === 'win32';
   // -> { results: one per target in order, reread } or { unknown: true } when the helper failed and the list could not be read again.
@@ -252,11 +259,13 @@ export function createEnder({ outsideView, kill = null, platform = process.platf
     const results = [];
     // The fresh reading is judged again, as before the first time: protected, never-list, one program, group, shared runtime.
     const shared = sharedGroupIn(fresh, prep.items, prep.group);
-    const again = vet(prep.items, fresh, prep.group, only, neverOf(), onlyDir, realpath);
+    const nv = neverRead();
+    const again = vet(prep.items, fresh, prep.group, only, nv.list, onlyDir, realpath);
     const ok = new Set(again.targets.map((x) => x.pid));
     const why = new Map(again.leftAlone.map((x) => [x.pid, x.why]));
     for (const t of targets) {
       const st = stateIn(fresh, t);
+      if (st === 'running' && !nv.ok) { results.push({ ok: true, gone: true, skipped: 'left', why: neverOff }); continue; }
       if (st === 'running' && shared) { results.push({ ok: true, gone: true, skipped: 'left', why: SHARED_SENTENCE }); continue; }
       if (st === 'running' && !ok.has(t.pid)) { results.push({ ok: true, gone: true, skipped: 'left', why: why.get(t.pid) ?? 'It is not on the current list, so it was not touched.' }); continue; }
       if (st === 'gone') { results.push({ ok: true, gone: true }); continue; }
@@ -276,10 +285,12 @@ export function createEnder({ outsideView, kill = null, platform = process.platf
       let view = null;
       try { view = await outsideView(); } catch { view = null; }
       if (!view || view.ok === false || !Array.isArray(view.groups)) return { ok: false, code: 'unreadable', message: 'The list of programs could not be read just now, so nothing was ended.' };
+      const nv = neverRead();
+      if (!nv.ok) return { ok: false, code: 'end-off', message: neverOff };
       const group = typeof body.group === 'string' ? body.group.slice(0, 200) : null;
       // A runtime that many unrelated programs share: one process at a time, never the whole group.
       if (sharedGroupIn(view, parsed.items, group)) return { ok: false, code: 'shared-group', message: SHARED_SENTENCE };
-      return { ok: true, group, items: parsed.items, ...vet(parsed.items, view, group, only, neverOf(), onlyDir, realpath), asked: parsed.items.length };
+      return { ok: true, group, items: parsed.items, ...vet(parsed.items, view, group, only, nv.list, onlyDir, realpath), asked: parsed.items.length };
     },
     async execute(prep) {
       const ended = []; const failed = []; const gone = [...prep.gone]; const leftAlone = [...prep.leftAlone];

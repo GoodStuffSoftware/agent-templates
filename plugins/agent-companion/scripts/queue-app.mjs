@@ -217,7 +217,7 @@ export async function startWired({ env = process.env, startServer = null, startH
       // End (stage 3): a fresh outside reading, with the queue's own processes included so they show as protected.
       const ender = (await importLib('end.mjs')).createEnder({
         outsideView: async () => outside.sample({ leasePids: serverMod.leasePidsOf(await readFresh()) }),
-        only: controls.end?.only ?? null, onlyDir: controls.end?.onlyDir ?? null, never: () => neverNow().never, ...enderSeams,
+        only: controls.end?.only ?? null, onlyDir: controls.end?.onlyDir ?? null, never: () => neverNow(), neverOff: NEVER_OFF_SENTENCE, ...enderSeams,
       });
       actions = mod.createActions({ dir, readStatus: readFresh, ender, endOff: () => (controls.end?.enabled === false ? (controls.end.why || true) : (neverNow().ok ? '' : NEVER_OFF_SENTENCE)) });
     }

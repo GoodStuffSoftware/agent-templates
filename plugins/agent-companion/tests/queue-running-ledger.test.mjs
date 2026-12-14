@@ -12,7 +12,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import './isolate.mjs';
 import {
   acquire, acquireResources, resourceStatus, sweepLedger, releaseLease, setLeaseCancel, setLeaseSlow, clearLeaseSlow, defaultReapTable,
-  setTicketCancel, appendCancelRecord, recentCancels,
+  setTicketCancel, appendCancelRecord, recentCancels, capNames,
 } from '../scripts/ci-budget.mjs';
 import { writeTree } from '../scripts/lib/reaper.mjs';
 
@@ -573,6 +573,19 @@ test('cancels: more than 5 names are cut to 5, long names and labels are cut', (
     assert.equal(a.leftMore, 4);
     assert.ok(a.label.length <= 200);
     assert.ok(b.spared[0].length <= 80);
+  } finally { w.done(); }
+});
+
+test('cancels: leftCount is read when a whole number above 0, null when missing or not; capNames counts different names only', () => {
+  const w = world();
+  try {
+    appendCancelRecord(w.dir, cancelRow(w, { id: 'a', how: 'left', left: ['node.exe'], leftCount: 4 }));
+    appendCancelRecord(w.dir, cancelRow(w, { id: 'b', how: 'left', left: ['node.exe'] }));
+    appendCancelRecord(w.dir, cancelRow(w, { id: 'c', how: 'left', left: ['node.exe'], leftCount: 0 }));
+    appendCancelRecord(w.dir, cancelRow(w, { id: 'd', how: 'left', left: ['node.exe'], leftCount: '2' }));
+    assert.deepEqual(recentCancels(w.dir, { now: w.t }).map((c) => c.leftCount), [4, null, null, null]);
+    assert.deepEqual(capNames(['node.exe', 'node.exe', 'node.exe', 'node.exe']), { names: ['node.exe'], more: 0 });
+    assert.deepEqual(capNames(['a', 'b', 'a', 'c', 'd', 'e', 'f', 'g', 'g']), { names: ['a', 'b', 'c', 'd', 'e'], more: 2 });
   } finally { w.done(); }
 });
 
