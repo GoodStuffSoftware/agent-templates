@@ -41,6 +41,19 @@ export const MODES = Object.freeze(['threads', 'processes']);
 // stuck thread (30 s for a 30 s child). So the entry point asks here before it exits.
 const liveWorkers = new Set();
 export const liveWorkerCount = () => liveWorkers.size;
+
+// Which handlers of this dispatch are still running, for the slow-run record (lib/dispatch-probe.mjs). Bookkeeping only: it never
+// changes a result, and the `.then` below has a rejection handler so it cannot raise one of its own.
+const progress = new Map();
+/** [{ id, started, ms, outcome }] for every handler this process started; `ms` is null while it runs. */
+export const handlerProgress = () => [...progress.entries()].map(([id, s]) => ({ id, started: s.started, ms: s.ms, outcome: s.outcome }));
+function trackProgress(row, run) {
+  try {
+    const s = { started: Date.now(), ms: null, outcome: null };
+    progress.set(row.id, s);
+    run.promise.then((r) => { s.ms = r && Number.isFinite(r.ms) ? r.ms : Date.now() - s.started; s.outcome = (r && r.outcome) || 'ok'; }, () => {});
+  } catch { /* bookkeeping only */ }
+}
 /** Resolve true once every worker thread has ended, false after `ms` with some still alive. */
 export function drainWorkers(ms) {
   if (!liveWorkers.size) return Promise.resolve(true);
@@ -446,7 +459,7 @@ export async function runHandlers({ rows, stdin, event, hooksDir, mode = 'thread
   const starter = (row) => (mode === 'processes' || isolatesProcess(row) ? runInProcess : runInWorker);
   const runs = [];
   for (const row of rows) {
-    try { runs.push(starter(row)(row, { stdin, event, hooksDir, env })); } catch (e) {
+    try { const run = starter(row)(row, { stdin, event, hooksDir, env }); runs.push(run); trackProgress(row, run); } catch (e) {
       const r = { id: row.id, exit: 1, stdout: '', stderr: String((e && e.message) || e), timedOut: false, crashed: true, ms: 0, outcome: 'crash', started: Date.now(), chars: 0, reason: 'start-failed' };
       if (row.updatesInputFor !== undefined) r.updatesInputFor = row.updatesInputFor;
       runs.push({ promise: Promise.resolve(r), abort() {} });
