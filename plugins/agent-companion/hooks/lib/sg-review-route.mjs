@@ -36,6 +36,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { opt, stateDir, telemetryDir, tailRecords } from './context.mjs';
 import { declarationValue } from './brief-directives.mjs';
 import { isParityType } from './self-review.mjs';
+import { plausibleRange, collapseSameEnds, spaceRanges, findWorkdir, sameFolder } from './review-range.mjs';
 
 const PLUGIN_ROOT = (() => {
   try { return join(dirname(fileURLToPath(import.meta.url)), '..', '..').replace(/\\/g, '/'); } catch { return '.'; }
@@ -58,13 +59,18 @@ export function apiTarget(brief) {
 
 // The range the brief means: tokens on a line that names the review's range (`Diff:`, `diff range`, `range`) win over the same shape
 // anywhere else (a tag range in prose, `tests...pass`); two different candidates at the winning level are ambiguous (no route).
+// 0.36.21: a `..` token that is a file path, a date span or line numbers is not a range, and `X..Y` with `X...Y` is one range. With no
+// dotted range, `git diff X Y` and "after X up to Y" are read as one (fromWords: true; the caller must check it in a folder).
 export function diffRangeInfo(brief) {
-  const tokens = (text) => [...new Set([...String(text).matchAll(RANGE_G)].map((m) => m[1].replace(/\.+$/, '')))]; // a sentence-ending period is not part of the ref
+  const tokens = (text) => collapseSameEnds([...new Set([...String(text).matchAll(RANGE_G)].map((m) => m[1].replace(/\.+$/, '')))].filter(plausibleRange)); // a sentence-ending period is not part of the ref
   const lines = String(brief || '').split(/\r?\n/);
   const labelled = tokens(lines.filter((l) => /\b(?:diff|range)\b/i.test(l)).join('\n'));
   const found = labelled.length ? labelled : tokens(lines.join('\n'));
   if (found.length > 1) return { range: null, ambiguous: true };
-  return { range: found[0] || null, ambiguous: false };
+  if (found.length === 1) return { range: found[0], ambiguous: false };
+  const spoken = spaceRanges(brief);
+  if (spoken.length > 1) return { range: null, ambiguous: true };
+  return spoken.length === 1 ? { range: spoken[0], ambiguous: false, fromWords: true } : { range: null, ambiguous: false };
 }
 export function diffRangeOf(brief) { return diffRangeInfo(brief).range; }
 
@@ -126,6 +132,20 @@ export function recentApiFailure(brief, range, file, now, reason = null) {
         && (r.brief_hash === hash || (range && r.diff_ref === range)));
   } catch { return false; }
 }
+// 0.36.21: the range failures of the last hour for this range (rows the runner wrote with reason range_head): how many, and where the
+// last one ran. One failure is retried once (with the lines the failure message names); a second goes to the plan.
+export function rangeFailures(range, file, now) {
+  const out = { count: 0, cwd: null };
+  try {
+    if (!range) return out;
+    for (const r of tailRecords(file, { bytes: 1024 * 1024, filter: (l) => l.includes('range_head') })) {
+      if (r && r.source === 'api-review' && r.ok === false && r.reason === 'range_head' && r.diff_ref === range && now - Date.parse(r.at) <= FALLBACK_WINDOW_MS) {
+        out.count += 1; out.cwd = r.cwd || out.cwd;
+      }
+    }
+  } catch { /* none */ }
+  return out;
+}
 // Brief and review files older than 7 days (the full brief text is kept on disk for the runner and the relay).
 export function pruneBriefs(dir, now) {
   try {
@@ -161,7 +181,7 @@ function writerOf(decls) {
 }
 
 // The ac-haiku prompt that runs the API review and hands its stdout back unchanged.
-export function runnerPrompt({ briefFile, reviewFile, range, writer, risk, cwd, sid, tu, reviewModel = 'sonnet', reviewEffort = 'high', target = null, failover = null }) {
+export function runnerPrompt({ briefFile, reviewFile, range, writer, risk, cwd, sid, tu, reviewModel = 'sonnet', reviewEffort = 'high', target = null, failover = null, retry = false }) {
   // --session-id and --tool-use-id are the ORIGINAL spawn's: the runner writes them on its verdict row so the reviewer-quality readers join it.
   const cmd = `node ${q(`${PLUGIN_ROOT}/scripts/api-review.mjs`)} run --brief-file ${q(briefFile)} --diff-ref ${q(range)} --model ${reviewModel} --effort ${reviewEffort}${target ? ` --target ${target}` : ''}${failover && /^[a-z0-9][a-z0-9_-]{0,40}$/.test(String(failover.from)) ? ` --failover-from ${failover.from} --failover-why ${/^[a-z_]{1,24}$/.test(String(failover.why)) ? failover.why : 'capped'}` : ''}${writer ? ` --writer ${writer}` : ''}${risk ? ` --risk ${risk}` : ''}${sid && tu ? ` --session-id ${q(sid)} --tool-use-id ${q(tu)}` : ''} --review-file ${q(reviewFile)} --cwd ${q(cwd)}`;
   return [
@@ -178,6 +198,9 @@ export function runnerPrompt({ briefFile, reviewFile, range, writer, risk, cwd, 
     '3. If the exit code is nonzero (stdout starts `API review unavailable` or `API review failed`): when the stdout ends with `(review id: <id>)`, first run',
     `   node ${q(`${PLUGIN_ROOT}/scripts/api-credits.mjs`)} record-fallback <id> --reason "<the reason printed>"`,
     '   then reply with exactly this sentence and nothing else, with <reason> the reason printed after `API review failed: ` or `API review unavailable: ` (without the review id): API review failed (<reason>); spawn the review again with the line `API: no` added to the brief.',
+    ...(retry ? [] : [
+      `   Exception: when the reason names the range head, says it is one ref and not a range, or mentions a temporary worktree, reply instead with exactly this (with <reason> as above and <folder> the repository folder that holds the commits): API review failed (<reason>); spawn the review again once, with these lines in the brief (replace any existing WORKTREE line): \`WORKTREE: <folder>\` and \`Diff: <base>..<head>\` (both ends as commit ids). A second failure runs the review on the plan.`,
+    ]),
   ].join('\n');
 }
 
@@ -208,12 +231,26 @@ export async function routeReview({
     if (!apiTarget(brief) && briefNeedsRun(brief)) return plan('needs-run'); // the review has to run its own experiment: the API reviewer cannot
     if (!info.range) return plan(info.ambiguous ? 'ambiguous-range' : 'no-range');
     const range = info.range;
+    const tdir = deps.telemetryDir ? deps.telemetryDir() : telemetryDir();
+    const vfile = join(tdir, 'review-verdicts.jsonl');
+    const prior = rangeFailures(range, vfile, Date.now());
+    const withRetry = (r) => (prior.count === 1 ? { ...r, retry: true } : r); // the one retry after a range failure: the round guard lets it through
+    const findDir = (verifyLine) => (deps.findWorkdir || findWorkdir)({ brief, range, spawnerCwd: (p && p.cwd) || null, verifyLine, deps: deps.rangeDeps || {} });
+    let found = null;
+    let searched = false;
+    if (prior.count >= 2) return plan('repeat'); // a second range failure: the plan
     const rm = declarationValue(decls || {}, 'RISK', '(low|mid|high)\\b');
     const risk = rm ? rm[1].toLowerCase() : null;
     const highMode = String((deps.opt || opt)('api_review_high', 'plan') || 'plan').toLowerCase();
     if ((risk === 'high' && highMode !== 'api') || (/opus/i.test(String(model || '')) && marker !== 'opus')) return plan('high-risk');
-    const tdir = deps.telemetryDir ? deps.telemetryDir() : telemetryDir();
-    if (failedRecently(briefHash(brief), join(tdir, 'review-verdicts.jsonl'), Date.now())) return plan('repeat');
+    if (failedRecently(briefHash(brief), vfile, Date.now())) return withRetry(plan('repeat'));
+    // A range read from words, or a retry after a range failure, needs a folder where both ends resolve BEFORE the governor is asked
+    // (it advances the alternation counter): no such folder, no API try.
+    if (info.fromWords || prior.count === 1) {
+      searched = true;
+      found = await findDir(info.fromWords);
+      if (!found || (prior.count === 1 && sameFolder(found.dir, prior.cwd))) return withRetry(plan(info.fromWords && !found ? 'no-range' : 'repeat'));
+    }
     const tgt = apiTarget(brief);
     const mod = await import(pathToFileURL(join(PLUGIN_ROOT, 'scripts', 'lib', 'api-credits.mjs')).href);
     const cfg = mod.loadConfig(deps.opt);
@@ -232,6 +269,7 @@ export async function routeReview({
       if (/^(both API orgs|all \d+ API targets) (are|is) exhausted/.test(why)) return { ...plan('plan-cap'), notice: `agent-companion: ${why.slice(0, 300)}. This review runs as a plan subagent reviewer.` };
       return plan('plan-cap');
     }
+    if (!searched) found = await findDir(false); // lazily, once the governor said api: a brief with a usable WORKTREE line costs no git call
     const id = String(p && p.tool_use_id || '').replace(/[^\w-]/g, '') || randomUUID();
     const dir = join(deps.stateDir ? deps.stateDir() : stateDir(), 'review-briefs');
     mkdirSync(dir, { recursive: true });
@@ -243,12 +281,12 @@ export async function routeReview({
       ...(updatedInput || input),
       subagent_type: 'agent-companion:ac-haiku',
       model: 'haiku',
-      prompt: runnerPrompt({ briefFile, reviewFile, range, writer: writerOf(decls || {}), risk, cwd: worktreeOf(brief, p && p.cwd), sid: (p && p.session_id) || sid, tu: p && p.tool_use_id, reviewModel: marker === 'opus' ? 'opus' : 'sonnet', target: d.target || tgt || null, failover: d.failover || null }),
+      prompt: runnerPrompt({ briefFile, reviewFile, range, writer: writerOf(decls || {}), risk, cwd: (found && found.dir) || worktreeOf(brief, p && p.cwd), retry: prior.count === 1, sid: (p && p.session_id) || sid, tu: p && p.tool_use_id, reviewModel: marker === 'opus' ? 'opus' : 'sonnet', target: d.target || tgt || null, failover: d.failover || null }),
     };
     delete out.effort;
     delete out.isolation; // a worktree for a command runner is wasted, and the runner must see the brief's own worktree path
     delete out.team_name;
-    return { route: 'api', route_reason: 'api', updatedInput: out };
+    return withRetry({ route: 'api', route_reason: 'api', updatedInput: out });
   } catch {
     return row('subagent', 'error'); // fail open: the spawn runs as written
   }

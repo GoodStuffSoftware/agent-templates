@@ -461,7 +461,7 @@ export async function runApiSdk({
       if (isSpendLimit({ status: 400, text: why })) { const wsl = isWorkspaceLimit({ status: 400, text: why }); const r = `${wsl ? 'workspace limit' : 'spend limit'}: ${why}`.slice(0, 200); noteFailure(r, true, wsl); return fail(true, r, true); }
       if (/enforced_spend_limit_reached/.test(why)) { const r = `org spend cap: ${why}`.slice(0, 200); noteFailure(r, true); return fail(true, r, true); }
       if ((lastAssistantError && AUTH_ERRORS.has(lastAssistantError)) || isUnavailable({ text: why })) { const r = `SDK: ${why}`.slice(0, 200); const credit = lastAssistantError === 'billing_error' || isCreditExhausted({ text: why }); noteFailure(r, false, false, credit); return fail(true, r, credit); }
-      return fail(false, `SDK: ${why}`.slice(0, 200), false, result.subtype === 'error_max_turns' ? { maxTurns: true, partialText: text } : null);
+      return fail(false, `SDK: ${why}`.slice(0, 200), false, result.subtype === 'error_max_turns' ? { maxTurns: true, partialText: text } : null, result.subtype === 'error_max_turns' && text ? text : null);
     }
     const stop = result.stop_reason || lastStop;
     if (!text) return fail(false, `the model returned no text (stop_reason ${stop})`);
