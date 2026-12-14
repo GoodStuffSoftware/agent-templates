@@ -23,7 +23,7 @@ import { readdirSync, readFileSync, writeFileSync, renameSync, mkdirSync, append
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { stateRoot } from './dispatch-run.mjs';
-import { heldRoot, heldDir } from './notice-paths.mjs';
+import { heldRoot, heldDir } from './dispatch-held.mjs';
 
 export const HOLD_REASON = 'Held: worker still running.';
 export const HANDOVER_MAX = 8000;
@@ -236,8 +236,9 @@ export async function takeHeld(payload, { root, othersChars = 0 } = {}) {
       // the first notice that did not fit, so the text is never only a path.
       try {
         writeWhole(dir, `spill-${batch}.txt`, overflow.map((u) => u.text).join('\n\n'));
-        const left = room - used - 40;
-        if (left >= 400) headText = `${overflow[0].text.slice(0, left)}\n[cut: the rest of this notice and later ones are in the file above]`;
+        const cut = '\n[cut: the rest of this notice and later ones are in the file above]';
+        const left = room - used - cut.length; // used already counts the separator after every piece before this one
+        if (left >= 400) headText = overflow[0].text.slice(0, left) + cut;
       } catch {
         release(overflow); // no file: those stay pending for the next prompt
         overflow = [];

@@ -80,6 +80,8 @@ export const REGISTRY = [
     cost: 'inject+deny', saving: none('context growth of workers capped'), benefit: { ...obs('context handoffs (workers told to hand off before overflow) and workers stopped at the hard limit'), context_handoffs: true } },
   { id: 'runaway', class: T, options: ['runaway_*', 'session_budget_units'], hooks: ['runaway-check.mjs', 'runaway-notice.mjs'], guards: [],
     cost: 'inject', saving: none('runaway sessions stopped'), benefit: null, proposed: 'merge:plan_allowance' },
+  { id: 'notice_hold', class: T, options: ['notice_hold'], hooks: [], guards: [], cost: 'inject',
+    saving: none('model turns avoided: paused-worker notices held until the next prompt'), benefit: null },
   { id: 'step_budget', class: T, options: ['step_budget*'], hooks: [], guards: ['step-budget'], cost: 'inject+deny',
     saving: none('worker steps capped'), benefit: obs('workers stopped at the step budget') },
   { id: 'spawn_guard', class: T, options: ['spawn_telemetry', 'premium_*', 'type_line_required', 'project_*', 'opus_writer_policy', 'routing_profile'],

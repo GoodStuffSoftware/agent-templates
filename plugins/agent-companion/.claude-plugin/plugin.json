@@ -97,6 +97,12 @@
       "default": 3000,
       "description": "Token ceiling for a single always-loaded instruction file before the doctor flags it. The session-start notice that used it was cut in 0.36.1."
     },
+    "notice_hold": {
+      "type": "boolean",
+      "title": "Hold paused-worker notices",
+      "description": "When a worker pauses on its own background work, the app sends its lead a notice that starts a model turn for nothing. On (default): the dispatcher holds that notice (no model turn), stores its text, and hands it over with the next prompt that runs. Off: nothing is held; notices stored earlier are still handed over. Log: telemetry/notice-hold.jsonl.",
+      "default": true
+    },
     "spawn_telemetry": {
       "type": "boolean",
       "title": "Spawn telemetry",

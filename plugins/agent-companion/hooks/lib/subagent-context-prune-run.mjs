@@ -9,6 +9,7 @@ const SWEEPS = [
   ['./long-run.mjs', 'pruneLongRunState'],
   ['./plan-allowance.mjs', 'pruneAllowanceState'],
   ['./step-budget.mjs', 'pruneStepState'],
+  ['./notice-gate.mjs', 'pruneHeldNotices'],
 ];
 
 for (const [mod, fn] of SWEEPS) {

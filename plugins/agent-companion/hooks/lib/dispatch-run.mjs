@@ -16,7 +16,7 @@ import { Worker } from 'node:worker_threads';
 import { selectHandlers } from './dispatch-match.mjs';
 import { mergeResults } from './dispatch-merge.mjs';
 import { redact } from './redact.mjs';
-import { heldDir } from './notice-paths.mjs';
+import { heldDir } from './dispatch-held.mjs';
 
 /** A handler's stdout (and, separately, its stderr) past this many bytes ends the handler: its result is a crash, not a reply. */
 export const MAX_OUT_BYTES = 3 * 1024 * 1024;
