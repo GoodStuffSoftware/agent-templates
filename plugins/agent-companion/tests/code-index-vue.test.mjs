@@ -126,11 +126,11 @@ test('an index built before .vue was a language gets the symbols from the refill
     try {
       await reindexView(db, repo, { parser: { name: 'old', languageFor: (p) => (p.endsWith('.js') ? 'javascript' : null), parse: async () => null } });
       db.prepare("UPDATE content SET lang = NULL WHERE lang = 'vue'").run();
-      db.prepare("DELETE FROM meta WHERE key = 'vue-lang'").run();
+      db.prepare("DELETE FROM meta WHERE key = 'vue-lang-at'").run();
     } finally { closeDb(db); }
-    db = openCodeDb({ path: dbPath }); // this version opens the store: the .vue rows get their language, once
+    db = openCodeDb({ path: dbPath }); // this version opens the store: the .vue rows get their language
     try {
-      assert.equal(getMeta(db, 'vue-lang'), '1');
+      assert.ok(Number(getMeta(db, 'vue-lang-at')) > 0);
       const rows = db.prepare('SELECT c.lang, v.path FROM content c JOIN view_file v ON v.content_id = c.content_id ORDER BY v.path').all().map((r) => `${r.path}:${r.lang}`);
       assert.deepEqual(rows, ['Card.vue:vue', 'util.js:javascript']);
       assert.equal(refillCounts(db, ['vue']).byLanguage.vue, 1);
@@ -139,7 +139,23 @@ test('an index built before .vue was a language gets the symbols from the refill
       const syms = db.prepare("SELECT n.name, s.start_line FROM symbol s JOIN name n ON n.name_id = s.name_id JOIN content c ON c.content_id = s.content_id WHERE c.lang = 'vue'").all();
       assert.deepEqual(syms.map((x) => [x.name, x.start_line]), [['openCard', 3]]);
       assert.equal(db.prepare("SELECT parse FROM content WHERE lang = 'javascript'").get().parse, 'idents-only', 'a row of another language is not touched');
-      setMeta(db, 'vue-lang', '1');
+    } finally { closeDb(db); }
+    // An older version sharing the store rewrites the row (a retry pass) or stores a new .vue file: lang NULL again. This version finds it at a
+    // later open, at most once an hour, and a row an older version did not touch stays as it is.
+    db = openCodeDb({ path: dbPath });
+    try {
+      db.prepare("UPDATE content SET lang = NULL WHERE lang = 'vue'").run();
+      db.prepare("UPDATE content SET parser = 'x' WHERE lang = 'javascript'").run();
+    } finally { closeDb(db); }
+    db = openCodeDb({ path: dbPath });
+    try {
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM content WHERE lang = 'vue'").get().n, 0, 'checked less than an hour ago: not again yet');
+      setMeta(db, 'vue-lang-at', Date.now() - 3700_000);
+    } finally { closeDb(db); }
+    db = openCodeDb({ path: dbPath });
+    try {
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM content WHERE lang = 'vue'").get().n, 1);
+      assert.equal(db.prepare("SELECT parser FROM content WHERE lang = 'javascript'").get().parser, 'x');
     } finally { closeDb(db); }
   } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
 });
