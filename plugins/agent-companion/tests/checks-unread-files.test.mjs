@@ -1,12 +1,16 @@
 // Checks that read transcripts say what they could not read: the telemetry coverage check, the scout's enforcement signals and
 // the cache lifetime check. Unreadable files are simulated by an injected reader that throws (a file mode cannot do it on Windows);
-// the scout runs as a process, so its unreadable file is a directory named like a log (the line reader throws on it).
+// in this process open() is mocked to fail for one path; the scout runs as its own process, so a small preload
+// (fixtures/fail-open/preload.mjs) does the same there.
 // Temp fixtures only; no big files.
 import './isolate.mjs';
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, utimesSync, appendFileSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, utimesSync, appendFileSync } from 'node:fs';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import { makeFixture, runScript } from './helpers.mjs';
 import { telemetryCoverage } from '../scripts/lib/coverage.mjs';
 import { readLines } from '../scripts/lib/read-lines.mjs';
@@ -17,6 +21,16 @@ const agentLine = (ts, id) => JSON.stringify({
   type: 'assistant', timestamp: ts,
   message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Agent', input: {} }] },
 });
+// open() fails with EIO for any path that ends with `name`; every other path opens as usual.
+function failOpenFor(name) {
+  const real = fs.openSync;
+  const m = mock.method(fs, 'openSync', (p, ...rest) => {
+    if (typeof p === 'string' && p.replace(/\\/g, '/').endsWith(name)) throw Object.assign(new Error('injected read failure'), { code: 'EIO' });
+    return real(p, ...rest);
+  });
+  syncBuiltinESMExports();
+  return () => { m.mock.restore(); syncBuiltinESMExports(); };
+}
 const failOn = (piece) => (f, o) => { if (f.includes(piece)) throw new Error('EACCES'); return readLines(f, o); };
 
 function twoFiles(dir, now) {
@@ -79,15 +93,29 @@ test('coverage: a file that fails half way adds nothing to the counts', async ()
   } finally { cleanup(); }
 });
 
+test('coverage: a spawns.jsonl that cannot be read is counted as a file not read and named', async () => {
+  const { dir, cleanup } = makeFixture();
+  try {
+    const now = new Date();
+    const { root, day } = twoFiles(dir, now);
+    mkdirSync(telemetryDir(), { recursive: true });
+    appendFileSync(join(telemetryDir(), 'spawns.jsonl'), `${JSON.stringify({ v: 2, at: day(1).toISOString(), session_id: 's', model: 'sonnet' })}\n`);
+    const ok = await telemetryCoverage({ days: 7, now, transcriptsRoot: root });
+    assert.equal(ok.notRead.files, 0);
+    const restore = failOpenFor('spawns.jsonl');
+    try {
+      const r = await telemetryCoverage({ days: 7, now, transcriptsRoot: root });
+      assert.equal(r.notRead.files, 1);
+      assert.match(r.notRead.sentence, /^1 file not read: .*spawns\.jsonl$/);
+    } finally { restore(); }
+  } finally { cleanup(); }
+});
+
 // --- the scout -------------------------------------------------------------------
 
-// Replaces the bad file with a directory of the same name: the line reader throws on it, as on any unreadable file.
-function makeUnreadable(root, when) {
-  const p = join(root, 'p', 'bad-file.jsonl');
-  rmSync(p);
-  mkdirSync(p);
-  utimesSync(p, when, when);
-}
+const PRELOAD = pathToFileURL(fileURLToPath(new URL('./fixtures/fail-open/preload.mjs', import.meta.url))).href;
+// The scout gets env that makes open() fail for the bad file; the file stays where it is and is discovered as usual.
+const UNREADABLE_ENV = { NODE_OPTIONS: `--import ${PRELOAD}`, AC_TEST_FAIL_OPEN_SUFFIX: 'p/bad-file.jsonl' };
 
 function runScout(dir, root, env = {}) {
   const res = runScript('scripts/detect.mjs', [], {
@@ -107,8 +135,7 @@ test('scout: unread files with no bad day are still said (enforcement_unchecked)
     // the good day has a matching telemetry row: no silent or partial day
     mkdirSync(telemetryDir(), { recursive: true });
     appendFileSync(join(telemetryDir(), 'spawns.jsonl'), `${JSON.stringify({ v: 2, at: day(1).toISOString(), session_id: 's', model: 'sonnet' })}\n`);
-    makeUnreadable(root, day(3));
-    const sigs = runScout(dir, root);
+    const sigs = runScout(dir, root, UNREADABLE_ENV);
     assert.equal(sigs.length, 1);
     assert.equal(sigs[0].kind, 'enforcement_unchecked');
     assert.match(sigs[0].detail, /1 file not read: /);
@@ -128,8 +155,7 @@ test('scout: nothing unread and no bad day gives no signal; a bad day carries th
     const { dir: dir2, cleanup: cleanup2 } = makeFixture();
     try {
       const f = twoFiles(dir2, now);
-      makeUnreadable(f.root, f.day(3));
-      const sigs = runScout(dir2, f.root);
+      const sigs = runScout(dir2, f.root, UNREADABLE_ENV);
       assert.equal(sigs.length, 1);
       assert.equal(sigs[0].kind, 'enforcement_silent');
       assert.match(sigs[0].detail, /1 file not read: /);
@@ -185,7 +211,7 @@ test('cache-ttl: a reader that reports stats.failed counts the file as not read;
   } finally { cleanup(); }
 });
 
-test('cache-ttl: a file of blank lines is read, not reported; a directory named like a log is not read', async () => {
+test('cache-ttl: a file of blank lines is read, not reported; a file open() fails on is not read', async () => {
   const { dir, cleanup } = makeFixture();
   try {
     const root = join(dir, 'projects');
@@ -197,12 +223,13 @@ test('cache-ttl: a file of blank lines is read, not reported; a directory named 
     const ok = await computeCacheTtl({ days: 30, now: new Date(T0 + 86400000), transcriptsRoot: root });
     assert.equal(ok.notRead.files, 0, 'blank lines are not a failed read');
     assert.equal(ok.scope.readFiles, 2);
-    const asDir = join(root, 'proj-a', 'sess-three', 'subagents', 'agent-three.jsonl');
-    mkdirSync(asDir, { recursive: true });
-    utimesSync(asDir, new Date(T0 + 3000), new Date(T0 + 3000));
-    const bad = await computeCacheTtl({ days: 30, now: new Date(T0 + 86400000), transcriptsRoot: root });
-    assert.equal(bad.notRead.files, 1);
-    assert.match(bad.notRead.sentence, /agent-three\.jsonl/);
+    writeSub(root, 'three', 3000);
+    const restore = failOpenFor('agent-three.jsonl');
+    try {
+      const bad = await computeCacheTtl({ days: 30, now: new Date(T0 + 86400000), transcriptsRoot: root });
+      assert.equal(bad.notRead.files, 1);
+      assert.match(bad.notRead.sentence, /agent-three\.jsonl/);
+    } finally { restore(); }
   } finally { cleanup(); }
 });
 

@@ -131,24 +131,18 @@ export async function telemetryCoverage({
     scope.readFiles -= notReadFiles.length;
     scope.readBytes -= notReadFiles.reduce((x, f) => x + (f.size || 0), 0);
   }
-  const notRead = {
-    files: notReadFiles.length,
-    paths: notReadFiles.map((f) => f.path),
-    sentence: notReadFiles.length
-      ? `${notReadFiles.length} file${notReadFiles.length === 1 ? '' : 's'} not read: ${notReadFiles.slice(0, 5).map((f) => f.path).join(', ')}${notReadFiles.length > 5 ? `, and ${notReadFiles.length - 5} more` : ''}`
-      : '',
-  };
   const unknownThroughDay = unreadNewestMs === null ? null : utcDay(unreadNewestMs);
 
   // Telemetry: production spawns.jsonl only, by UTC day of `at`. Recover any
   // pending legacy import first so a fresh install does not read as silent.
   try { syncLegacy(); } catch { /* fail open */ }
   const telemetryDayCounts = new Map();
+  // spawns.jsonl is read line by line; a file that cannot be read is counted in notRead and named, not silently taken as empty.
+  const notReadPaths = notReadFiles.map((f) => f.path);
+  const f = join(telemetryDir(), 'spawns.jsonl');
   try {
-    const { readFileSync } = await import('node:fs');
-    const f = join(telemetryDir(), 'spawns.jsonl');
     if (existsSync(f)) {
-      for (const line of readFileSync(f, 'utf8').split('\n')) {
+      for (const line of readLines(f)) {
         const t = line.trim();
         if (!t) continue;
         let row;
@@ -159,7 +153,14 @@ export async function telemetryCoverage({
         telemetryDayCounts.set(day, (telemetryDayCounts.get(day) || 0) + 1);
       }
     }
-  } catch { /* fail open: report zero telemetry rather than throw */ }
+  } catch { notReadPaths.push(f); }
+  const notRead = {
+    files: notReadPaths.length,
+    paths: notReadPaths,
+    sentence: notReadPaths.length
+      ? `${notReadPaths.length} file${notReadPaths.length === 1 ? '' : 's'} not read: ${notReadPaths.slice(0, 5).join(', ')}${notReadPaths.length > 5 ? `, and ${notReadPaths.length - 5} more` : ''}`
+      : '',
+  };
 
   const todayStr = utcDay(nowMs);
   const out = [];
