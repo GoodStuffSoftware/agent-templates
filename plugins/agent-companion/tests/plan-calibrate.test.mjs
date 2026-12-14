@@ -277,10 +277,10 @@ test('calibrator --apply: writes a model weight only where the range leaves out 
     assert.equal(dec['models.haiku'].kind, 'changed');
     assert.match(dec['models.haiku'].reason, /leaves out the value in force/);
     const written = JSON.parse(readFileSync(file, 'utf8'));
-    assert.equal(written.models.opus.status, 'measured', 'opus: the shipped value lies outside the fitted range, so it is changed too');
+    assert.equal(written.models.opus, undefined, 'opus: the shipped value lies inside the fitted range (true 1.4), so nothing is written');
     assert.equal(written.custom.keep, true, 'other keys survive');
     assert.equal(written.models.haiku.status, 'measured');
-    assert.ok(Math.abs(written.models.haiku.weight - TRUE_W.haiku) < Math.abs(0.9 - TRUE_W.haiku), 'the written weight is nearer the true one than the value in force was (the fit starts from the weights in force, so one run need not reach it)');
+    assert.ok(Math.abs(written.models.haiku.weight - TRUE_W.haiku) < Math.abs(0.9 - TRUE_W.haiku), 'the written weight is nearer the true one than the value in force was');
     assert.equal(typeof written.models.haiku.source, 'string');
   } finally { fx.cleanup(); }
 });
