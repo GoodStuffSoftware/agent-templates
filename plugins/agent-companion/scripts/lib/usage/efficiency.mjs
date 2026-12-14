@@ -16,7 +16,7 @@
 // `preTokens` is the context size just before the compaction. `version` is the Claude Code build on every record.
 
 import { execFileSync } from 'node:child_process';
-import { readFileSync, statSync, openSync, readSync, closeSync, existsSync } from 'node:fs';
+import { readFileSync, statSync, openSync, readSync, closeSync, existsSync, readdirSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { unitsFromTokens } from './facts.mjs';
 import { r4 } from './report.mjs';
@@ -239,11 +239,33 @@ export function buildVersionOfTail(path) {
 }
 
 /**
+ * A finder for a transcript whose stored project folder no longer holds it: `locate(sid)` returns the path of `<sid>.jsonl` below
+ * another project folder of the root, or null. The folders are listed once, at the first question (not per file).
+ */
+export function transcriptLocator(transcriptsRoot) {
+  let index = null;
+  return (sid) => {
+    if (!transcriptsRoot || !sid) return null;
+    if (!index) {
+      index = new Map();
+      let dirs = [];
+      try { dirs = readdirSync(transcriptsRoot, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort(); } catch { dirs = []; }
+      for (const d of dirs) {
+        let names = [];
+        try { names = readdirSync(join(transcriptsRoot, d)); } catch { continue; }
+        for (const n of names) if (n.endsWith('.jsonl') && !index.has(n.slice(0, -6))) index.set(n.slice(0, -6), join(transcriptsRoot, d, n));
+      }
+    }
+    return index.get(sid) || null;
+  };
+}
+
+/**
  * Lead (main-thread) sessions of the day: those with main-thread requests. For each, its compactions inside [fromMs, toMs) and the
  * median context tokens just before compacting (compactMetadata.preTokens). Also the Claude Code builds the sessions ran on.
  * `transcriptsRoot/<proj>/<sid>.jsonl` is read; a missing file is counted as unreadable, never as zero compactions.
  */
-export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = null, chunkBytes = TRANSCRIPT_CHUNK_BYTES }) {
+export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = null, chunkBytes = TRANSCRIPT_CHUNK_BYTES, locate = null }) {
   const sess = new Map();
   for (const r of rows || []) {
     const mainReq = Object.values(r.tok || {}).reduce((a, mt) => a + ((mt && mt.m && mt.m[5]) || 0), 0);
@@ -264,9 +286,14 @@ export function leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot, stop = 
   };
   for (const e of [...sess.values()].sort((a, b) => (a.sid < b.sid ? -1 : 1))) {
     cur = e;
-    const path = e.proj && transcriptsRoot ? join(transcriptsRoot, e.proj, `${e.sid}.jsonl`) : null;
+    let path = e.proj && transcriptsRoot ? join(transcriptsRoot, e.proj, `${e.sid}.jsonl`) : null;
     let st = null;
     try { st = path ? statSync(path) : null; } catch { st = null; }
+    if (!st && typeof locate === 'function') {
+      // the file moved: a session keeps its id when it continues from another working folder, and the stored project folder is the old one
+      const alt = locate(String(e.sid));
+      if (alt) { path = alt; try { st = statSync(alt); } catch { st = null; } }
+    }
     if (!st) { lost('missing', null); continue; }
     const v = buildVersionOfTail(path);
     if (v) versions[v] = (versions[v] || 0) + 1;
@@ -476,7 +503,7 @@ export function computeEfficiency({ f, fromMs, toMs, seams = {} }) {
   const kept = (name) => (isObj(seams.reuse) && isObj(seams.reuse[name]) && !seams.reuse[name].gap
     && !(name === 'compactions' && seams.recheck && seams.reuse[name].unreadable > 0) ? seams.reuse[name] : null);
   const stop = typeof seams.stop === 'function' ? seams.stop : null;
-  const comp = kept('compactions') || safe(() => (seams.transcriptsRoot ? leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot: seams.transcriptsRoot, stop })
+  const comp = kept('compactions') || safe(() => (seams.transcriptsRoot ? leadCompactionsOf({ rows, fromMs, toMs, transcriptsRoot: seams.transcriptsRoot, stop, locate: seams.locate || null })
     : { gap: 'no transcripts folder' }));
   const landings = kept('landings') || safe(() => landingsOf({ rows, used, fromMs, toMs, git: seams.git || defaultGit, repoCache: seams.repoCache || new Map(), stop }));
   const opus = safe(() => opusSharesOf({ rows, spawns, used, spawnRows: seams.spawnRows || new Map() }));

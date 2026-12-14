@@ -67,15 +67,18 @@ export function incompleteOf(res) {
 }
 
 /** Why a stored incomplete day is worth recomputing now, or '' (complete, or nothing about its files changed). `stateOf(path)` is injectable. */
-export function retryReason(res, transcriptsRoot, stateOf = fileStateOf) {
+export function retryReason(res, transcriptsRoot, stateOf = fileStateOf, locate = null) {
   const m = incompleteOf(res);
   if (!m) return '';
   if (m.legacy) return 'stored by a version that kept only the count of unread transcripts';
   if (!transcriptsRoot) return '';
   for (const u of m.unread || []) {
     if (!u || !u.sid || !u.proj) continue;
-    const now = stateOf(join(transcriptsRoot, u.proj, `${u.sid}.jsonl`));
-    if (now !== u.state) return `transcript ${String(u.sid).slice(0, 8)} is now ${now === 'missing' ? 'missing' : 'present or changed'}`;
+    let now = stateOf(join(transcriptsRoot, u.proj, `${u.sid}.jsonl`));
+    // a file that is missing under its stored project folder may lie under another one (the session continued from another working folder)
+    const alt = now === 'missing' && typeof locate === 'function' ? locate(String(u.sid)) : null;
+    if (alt) now = stateOf(alt);
+    if (now !== u.state) return `transcript ${String(u.sid).slice(0, 8)} is now ${now === 'missing' ? 'missing' : alt ? 'found under another project folder' : 'present or changed'}`;
   }
   return '';
 }

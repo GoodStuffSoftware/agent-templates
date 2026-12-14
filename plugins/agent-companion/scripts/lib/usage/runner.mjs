@@ -54,7 +54,7 @@ import { accountHistory } from '../../../hooks/lib/account.mjs';
 import { pluginVersion } from '../../../hooks/lib/context.mjs';
 import { configuredWindow } from '../cache-advisor.mjs';
 import { transcriptsRoot as defaultTranscriptsRoot } from '../transcripts.mjs';
-import { computeEfficiency } from './efficiency.mjs';
+import { computeEfficiency, transcriptLocator } from './efficiency.mjs';
 import { markOf, incompleteOf, retryReason, nextHistory } from './incomplete.mjs';
 import {
   renderReport, summaryLines, regressionsOf, regressionIdsOf, infoRegressionsOf, r4,
@@ -717,7 +717,7 @@ export function efficiencyPending(res) {
 // The usage report's per-account rate: the one weekly-limit answer for that account at time t (hooks/lib/plan-allowance.mjs weeklyLimitAt).
 export const accountRateFor = (acct, t) => weeklyLimitAt({ account: acct, t });
 
-function makeEfficiencySeams({ root, hooks, nowT, opts, stop = null }) {
+function makeEfficiencySeams({ root, hooks, nowT, opts, stop = null, locate = null }) {
   const e = opts.efficiency || {};
   const lazy = (fn) => { let v; let done = false; return () => { if (!done) { try { v = fn(); } catch { v = null; } done = true; } return v; }; };
   const rows = lazy(() => {
@@ -734,7 +734,7 @@ function makeEfficiencySeams({ root, hooks, nowT, opts, stop = null }) {
     const pv = readResult(root, prevDay);
     const markersOf = (res) => (res && res.efficiency && res.efficiency.markers && res.efficiency.markers.values ? res.efficiency.markers : null);
     return {
-      git: e.git, repoCache, stop, reuse, recheck,
+      git: e.git, repoCache, stop, reuse, recheck, locate,
       prevIncomplete: !!incompleteOf(pv),
       transcriptsRoot: e.transcriptsRoot || opts.transcriptsRoot || defaultTranscriptsRoot(),
       accountHistory: e.accountHistory !== undefined ? e.accountHistory : history(),
@@ -864,10 +864,11 @@ function runAnalysisUnsafe(opts, t0, clock) {
   for (const [n, w] of Object.entries(wstates)) wparts[n] = w.gap ? `gap` : h12(w);
   const attrs = h12(routineFolders);
 
+  const locate = transcriptLocator((opts.efficiency && opts.efficiency.transcriptsRoot) || opts.transcriptsRoot || defaultTranscriptsRoot());
   const ctx = {
     root, nowT, cfg, store, loadDay, sources, boundary, limit, wstates, metrics: opts.metrics || defaultMetrics,
     only: restricted ? new Set(opts.scenarios) : null,
-    effSeams: makeEfficiencySeams({ root, hooks, nowT, opts, stop: () => clock() - t0 >= maxMs }),
+    effSeams: makeEfficiencySeams({ root, hooks, nowT, opts, stop: () => clock() - t0 >= maxMs, locate }),
   };
 
   // order: days with no result yet (oldest first), then recent days that may need a revision (oldest first)
@@ -887,7 +888,7 @@ function runAnalysisUnsafe(opts, t0, clock) {
   if (!explicit && !restricted) {
     for (const d of [...stale].sort().reverse()) {
       if (retryWhyOf.size >= retryMax) break;
-      const why = retryReason(readResult(root, d), transcriptsRoot);
+      const why = retryReason(readResult(root, d), transcriptsRoot, undefined, locate);
       if (why) retryWhyOf.set(d, why);
     }
   }
