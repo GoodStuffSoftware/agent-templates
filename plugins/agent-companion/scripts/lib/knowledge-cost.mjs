@@ -23,12 +23,12 @@
 // text makes the carry an overstatement; a re-injection at SessionStart:compact
 // is counted as its own injection).
 
-import { createReadStream, existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
-import { createInterface } from 'node:readline';
+import { existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { telemetryDir, stateDir } from '../../hooks/lib/context.mjs';
 import { transcriptsRoot, discoverTranscripts, percentile } from './transcripts.mjs';
+import { readLinesCounted, unreadNote } from './read-lines.mjs';
 
 export const DEFAULTS = Object.freeze({
   charsPerToken: 2.4,
@@ -95,7 +95,8 @@ const num = (s, key) => { const m = new RegExp(`"${key}":(\\d+)`).exec(s); retur
 // or the first record of a subagent file.
 // suppressTexts: the text of standing rules an active knowledge record replaces. An injection that contains one
 // carries its length in `suppressed` (chars), so the projection can take it back out.
-export async function scanFile(entry, { sinceMs = -Infinity, suppressTexts = [] } = {}) {
+// unread: an array that collects { file, why } for a transcript that could not be read to its end (the turns read before the error stand).
+export async function scanFile(entry, { sinceMs = -Infinity, suppressTexts = [], unread, chunkBytes } = {}) {
   const dropped = (text) => suppressTexts.reduce((a, t) => a + (t && text.includes(t) ? t.length : 0), 0);
   const out = {
     kind: entry.kind, sessionId: entry.sessionId, agentId: entry.agentId || null, project: entry.project || null,
@@ -103,9 +104,8 @@ export async function scanFile(entry, { sinceMs = -Infinity, suppressTexts = [] 
   };
   const seen = new Set();
   let first = true;
-  const rl = createInterface({ input: createReadStream(entry.path, { encoding: 'utf8' }), crlfDelay: Infinity });
-  try {
-    for await (let line of rl) {
+  {
+    for (let line of readLinesCounted(entry.path, { unread, chunkBytes })) {
       if (first) {
         first = false;
         if (line.charCodeAt(0) === 0xfeff) line = line.slice(1);
@@ -144,7 +144,7 @@ export async function scanFile(entry, { sinceMs = -Infinity, suppressTexts = [] 
         out.injections.push({ channel, chars: text.length, suppressed: dropped(text), ts: Number.isFinite(ts) ? ts : null, turn: out.turns.length });
       }
     }
-  } catch { /* unreadable mid-stream: what was read stands */ }
+  }
   return out;
 }
 
@@ -198,17 +198,24 @@ export function summarize(rows, key = 'total_units') {
   };
 }
 
-export function readJsonl(path) {
-  try {
-    return readFileSync(path, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-  } catch { return []; }
+// A missing file is no rows; a file that cannot be read to its end is added to `unread` and the rows read before the error stand.
+export function readJsonl(path, unread) {
+  const out = [];
+  for (const l of readLinesCounted(path, { unread })) {
+    if (!l) continue;
+    try { const r = JSON.parse(l); if (r) out.push(r); } catch { /* not a record */ }
+  }
+  return out;
 }
+
+// What the figures leave out: a line for the output, '' when every file was read.
+const withUnread = (r, unread) => (unread.length ? { ...r, files_unread: unread.map((u) => ({ file: u.file, why: u.why })), unread_note: unreadNote(unread) } : r);
 
 const sessKey = (sessionId, agentId) => `${sessionId}/${agentId || ''}`;
 
-function groupDenies(sinceMs) {
+function groupDenies(sinceMs, unread) {
   const g = new Map();
-  for (const r of readJsonl(join(telemetryDir(), 'denials.jsonl'))) {
+  for (const r of readJsonl(join(telemetryDir(), 'denials.jsonl'), unread)) {
     if (r.outcome !== 'deny') continue;
     const at = Date.parse(r.at);
     if (!(at >= sinceMs)) continue;
@@ -219,13 +226,13 @@ function groupDenies(sinceMs) {
   return g;
 }
 
-async function scanAll({ since, root, maxFiles = Infinity, suppressTexts = [] }, cfg) {
+async function scanAll({ since, root, maxFiles = Infinity, suppressTexts = [], unread }, cfg) {
   const { sinceMs, days } = parseWindow(since);
   const files = discoverTranscripts(transcriptsRoot(root), { sinceMs, maxFiles, main: true, subagents: true, workflows: false });
   const entries = Array.isArray(files) ? files : files.files || [];
   const scans = [];
   for (const e of entries) {
-    const s = await scanFile(e, { sinceMs, suppressTexts });
+    const s = await scanFile(e, { sinceMs, suppressTexts, unread });
     if (s.turns.length || s.injections.length) scans.push(s);
   }
   return { scans, sinceMs, days, filesRead: entries.length };
@@ -269,12 +276,13 @@ export const ASSUMPTIONS = [
 
 export async function baseline({ since = '14d', root, cfg = DEFAULTS, write = true, maxFiles } = {}) {
   const c = { ...DEFAULTS, ...cfg };
-  const { scans, sinceMs, days, filesRead } = await scanAll({ since, root, maxFiles }, c);
-  const denies = groupDenies(sinceMs);
+  const unread = [];
+  const { scans, sinceMs, days, filesRead } = await scanAll({ since, root, maxFiles, unread }, c);
+  const denies = groupDenies(sinceMs, unread);
   const rows = scans.map((s) => sessionCost(s, denies.get(sessKey(s.sessionId, s.agentId)) || [], c));
   const known = new Set(scans.map((s) => sessKey(s.sessionId, s.agentId)));
   const orphanDenies = [...denies.entries()].filter(([k]) => !known.has(k)).reduce((a, [, v]) => a + v.length, 0);
-  const result = {
+  const result = withUnread({
     kind: 'knowledge-baseline',
     measured_at: new Date().toISOString(),
     window: { since, days: Math.round(days * 100) / 100 },
@@ -285,7 +293,7 @@ export async function baseline({ since = '14d', root, cfg = DEFAULTS, write = tr
     top_sessions: [...rows].sort((a, b) => b.total_units - a.total_units).slice(0, 10)
       .map((r) => ({ kind: r.kind, turns: r.turns, ctx_median: Math.round(r.ctx_median), chars: r.chars, denies: r.denies, total_units: Math.round(r.total_units) })),
     assumptions: ASSUMPTIONS,
-  };
+  }, unread);
   if (write) writeAtomic(join(stateDir(), BASELINE_FILE), result);
   return result;
 }
@@ -368,18 +376,18 @@ function recordCosts(perRecord) {
 // A session with no fire rows still counts, at its legacy cost less what is suppressed. Median and p90 of both
 // sides are taken over that one session set; fire rows of sessions with no transcript are reported and left out.
 // Row fields read, with the names the spec lists: ts|at, session|session_id, agent|agent_id, chars, would_deny.
-export async function project({ since = '14d', root, cfg = DEFAULTS, file, scans: given, suppressTexts, staticAdds } = {}) {
+export async function project({ since = '14d', root, cfg = DEFAULTS, file, scans: given, suppressTexts, staticAdds, unread = [] } = {}) {
   const c = { ...DEFAULTS, ...cfg };
   const { sinceMs, days } = parseWindow(since);
   const path = file || join(telemetryDir(), 'knowledge-fires.jsonl');
   if (!existsSync(path)) {
     return { kind: 'knowledge-projection', available: false, reason: 'knowledge-fires.jsonl is absent (shadow mode has not written it yet)', window: { since }, assumptions: ASSUMPTIONS };
   }
-  const fires = readJsonl(path).map((r) => ({ ...r, _at: Date.parse(r.ts ?? r.at) })).filter((r) => r._at >= sinceMs);
+  const fires = readJsonl(path, unread).map((r) => ({ ...r, _at: Date.parse(r.ts ?? r.at) })).filter((r) => r._at >= sinceMs);
   const sup = suppressTexts ?? (await suppressedLegacyTexts());
   const add = staticAdds ?? releaseStatic();
-  const scans = given || (await scanAll({ since, root, suppressTexts: sup }, c)).scans;
-  const denies = groupDenies(sinceMs);
+  const scans = given || (await scanAll({ since, root, suppressTexts: sup, unread }, c)).scans;
+  const denies = groupDenies(sinceMs, unread);
   const byKey = new Map();
   for (const f of fires) {
     const k = sessKey(f.session ?? f.session_id, f.agent ?? f.agent_id);
@@ -445,7 +453,7 @@ export async function project({ since = '14d', root, cfg = DEFAULTS, file, scans
       total_units: base.total_units - suppUnits + staticUnits + fireUnits + fireDenyUnits,
     });
   }
-  const result = {
+  const result = withUnread({
     kind: 'knowledge-projection', available: true, measured_at: new Date().toISOString(),
     window: { since, days: Math.round(days * 100) / 100 }, config: c,
     fire_rows: fires.length, rows_without_chars: noChars, denies_over_cap_injected_instead: capped,
@@ -453,7 +461,7 @@ export async function project({ since = '14d', root, cfg = DEFAULTS, file, scans
     sessions_compared: out.length,
     suppressed_legacy_rules: sup.length, static_added_chars: add,
     ...aggregate(out, days), ...recordCosts(perRecord), assumptions: ASSUMPTIONS,
-  };
+  }, unread);
   if (out.length) {
     const base = aggregate(legacyRows, days);
     result.vs_baseline = {

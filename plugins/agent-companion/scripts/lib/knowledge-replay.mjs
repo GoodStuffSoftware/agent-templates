@@ -9,8 +9,8 @@
 // agent_id is empty for the main thread. A log row and an expected fire are the same fact when (session, agent, id)
 // agree: the hooks fire a `once` record once per (session, agent), so the comparison is per key, not per event.
 
-import { createReadStream, existsSync, readFileSync } from 'node:fs';
-import { createInterface } from 'node:readline';
+import { existsSync, readFileSync } from 'node:fs';
+import { readLinesCounted, unreadNote } from './read-lines.mjs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { telemetryDir } from '../../hooks/lib/context.mjs';
@@ -40,7 +40,8 @@ const isToolResultOnly = (c) => Array.isArray(c) && c.length > 0 && c.every((b) 
 // with what the hook matched. Channels: session-start (once per main transcript, at its first line), prompt and event-turn (the
 // operator's turns, lead only), frustration (a prompt the capture detector scores as fired), before-tool for every tool_use,
 // after-tool for its tool_result, and spawn for an Agent call (the spawner's payload, like the spawn guard's).
-export async function extractEvents(entry, { sinceMs = -Infinity } = {}) {
+// unread: an array that collects { file, why } for a transcript that could not be read to its end (the events read before the error stand).
+export async function extractEvents(entry, { sinceMs = -Infinity, unread, chunkBytes } = {}) {
   const events = [];
   const pending = new Map(); // tool_use id -> {tool, args}
   const isSub = entry.kind === 'subagent';
@@ -51,9 +52,8 @@ export async function extractEvents(entry, { sinceMs = -Infinity } = {}) {
   const payload = () => ({ session_id: entry.sessionId, cwd, agent_id: entry.agentId || undefined, agent_type: entry.agentType });
   const make = (stamp, extra) => ({ ...buildEvent(payload(), extra), ts: stamp });
   let first = true;
-  const rl = createInterface({ input: createReadStream(entry.path, { encoding: 'utf8' }), crlfDelay: Infinity });
-  try {
-    for await (let line of rl) {
+  {
+    for (let line of readLinesCounted(entry.path, { unread, chunkBytes })) {
       if (first) { first = false; if (line.charCodeAt(0) === 0xfeff) line = line.slice(1); }
       if (!line) continue;
       let r;
@@ -97,7 +97,7 @@ export async function extractEvents(entry, { sinceMs = -Infinity } = {}) {
         }
       }
     }
-  } catch { /* unreadable mid-stream: what was read stands */ }
+  }
   if (!isSub && startStamp !== undefined && (startStamp == null || startStamp >= sinceMs)) {
     const saved = cwd; cwd = startCwd;
     events.unshift(make(startStamp, { channel: 'session-start' }));
@@ -185,18 +185,22 @@ export async function replay({ since = '7d', root, file, kn, registration, maxFi
   const found = discoverTranscripts(transcriptsRoot(root), { sinceMs, maxFiles: maxFiles ?? Infinity, main: true, subagents: true, workflows: false });
   const entries = Array.isArray(found) ? found : found.files || [];
   const events = [];
-  for (const e of entries) events.push(...(await extractEvents(e, { sinceMs })));
+  const unread = [];
+  for (const e of entries) events.push(...(await extractEvents(e, { sinceMs, unread })));
   const stamps = events.map((e) => e.ts).filter((t) => t != null);
   const spanHours = stamps.length ? (Math.max(...stamps) - Math.min(...stamps)) / 3_600_000 : 0;
   const byChannel = {};
   for (const e of events) byChannel[e.channel] = (byChannel[e.channel] || 0) + 1;
   const expected = expectedFires(events, knowledge);
-  const logRows = logPresent ? readJsonl(path).filter((r) => !(Date.parse(r.ts ?? r.at) < sinceMs)) : [];
+  const logRows = logPresent ? readJsonl(path, unread).filter((r) => !(Date.parse(r.ts ?? r.at) < sinceMs)) : [];
   const res = detectMisses(expected, logRows, { registration: registration === undefined ? loadRegistration() : registration });
+  const note = unreadNote(unread);
   const gate = !logPresent ? { pass: false, reason: 'knowledge-fires.jsonl is absent (shadow mode has not written it yet)' }
+    : unread.length ? { pass: false, reason: `${note}; the replay is incomplete` }
     : spanHours < minHours ? { pass: false, reason: `replay covers ${spanHours.toFixed(1)}h of transcripts, the gate needs at least ${minHours}h` }
       : res.misses.length ? { pass: false, reason: `${res.misses.length} miss(es)` } : { pass: true, reason: 'zero misses over the window' };
   return {
+    ...(unread.length ? { files_unread: unread.map((u) => ({ file: u.file, why: u.why })), unread_note: note } : {}),
     kind: 'knowledge-replay', window: { since }, files_read: entries.length, events: events.length, events_by_channel: byChannel, span_hours: Math.round(spanHours * 10) / 10,
     expected: expected.length, log_rows: logRows.length, matched: res.matched, skipped_before_log: res.skipped_before_log,
     misses: res.misses, extras: res.extras, by_reason: res.by_reason, gate,

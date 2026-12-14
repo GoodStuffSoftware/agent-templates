@@ -48,6 +48,7 @@ export function render(r) {
   if (r.vs_baseline) L.push(`vs baseline: at_or_below=${r.vs_baseline.at_or_below}`);
   if (r.top_records?.length) L.push(`dearest records: ${r.top_records.map((t) => `${t.id} (${t.total_units} units, ${t.denies} denies)`).join(', ')}`);
   if (r.inject_instead?.length) L.push(`deny costs more than carrying (switched to injection): ${r.inject_instead.map((t) => `${t.id} (deny ${t.deny_units} > carry ${t.carry_units})`).join(', ')}`);
+  if (r.unread_note) L.push(`NOTE: ${r.unread_note}; the figures above leave out what they held`);
   return L.join('\n');
 }
 
