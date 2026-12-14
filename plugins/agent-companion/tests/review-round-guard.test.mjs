@@ -249,3 +249,30 @@ test('0.36.18: a first API: no (no recorded failure) is a counted review; the ne
     assert.equal(h.sub('w1', brief()).decision, 'deny', 'so a second review of the same change is the guard\'s to deny');
   } finally { h.cleanup(); }
 });
+
+test('0.36.21: the one retry after a range failure is not a second review; a second failure, or no failure, is refused as before (lead and subagent)', () => {
+  const range = 'main..release/0.36.21';
+  const brief = `TYPE: code-review\nWRITER: sonnet/high\nreview the diff ${range}`;
+  const SON = { subagent_type: 'agent-companion:ac-sonnet-high' };
+  const failure = () => JSON.stringify({ source: 'api-review', ok: false, reason: 'range_head', diff_ref: range, cwd: '/zz/old', at: new Date().toISOString() }) + '\n';
+  for (const who of ['sub', 'lead']) {
+    const h = harness({ CLAUDE_PLUGIN_OPTION_API_REVIEW_ROUTE: 'all' });
+    try {
+      const go = () => (who === 'sub' ? h.sub('w1', brief, SON) : h.lead(brief, SON));
+      const vfile = join(h.stateDir, 'telemetry', 'review-verdicts.jsonl');
+      mkdirSync(join(h.stateDir, 'telemetry'), { recursive: true });
+      assert.equal(go().decision, 'proceed', `${who}: the first review`);
+      writeFileSync(vfile, failure());
+      assert.equal(go().decision, 'proceed', `${who}: the retry after the first range failure is let through`);
+      assert.equal(h.rows().filter((r) => r.counted).length, 1, `${who}: and not counted`);
+      assert.ok(h.rows().some((r) => r.action === 'api-retry'));
+      writeFileSync(vfile, failure() + failure());
+      assert.equal(go().decision, 'deny', `${who}: after a second failure it is a second review again`);
+    } finally { h.cleanup(); }
+  }
+  const h = harness({ CLAUDE_PLUGIN_OPTION_API_REVIEW_ROUTE: 'all' });
+  try {
+    assert.equal(h.sub('w1', brief, SON).decision, 'proceed');
+    assert.equal(h.sub('w1', brief, SON).decision, 'deny', 'with no failure recorded a second review is refused');
+  } finally { h.cleanup(); }
+});
