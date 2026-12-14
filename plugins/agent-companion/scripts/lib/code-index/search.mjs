@@ -22,6 +22,7 @@ import { normPath } from './repos.mjs';
 import { checkoutRootOf, viewNeed, mainViewOf, MAIN_COPY_NOTE } from './new-views.mjs';
 import { stackMatches } from './stack.mjs';
 import { anchorsForPath } from './anchors.mjs';
+import { recogniseNames, isExactFileName, MAX_PLAIN } from './names.mjs';
 import { symbolsState } from './symbols-state.mjs';
 import { searchEntries, parseSinceArg, sessionPrefixError } from './transcripts.mjs';
 
@@ -504,6 +505,74 @@ function queryHashOf(query, kind, scope, opts) {
   return createHash('sha1').update(JSON.stringify([query, kind, scope, opts.lang || '', opts.path || '', opts.session || '', opts.since ?? '', opts.cwdPrefix || ''])).digest('hex').slice(0, 10);
 }
 
+// ---------- names inside a sentence ----------
+
+/**
+ * The fallback of a several-word search that found nothing: search for the names in the words (see names.mjs), one name at a time,
+ * with the kind, scope, path and language filters of the search itself. Returns null when the words hold no name to search.
+ * Order, for kind any: files named exactly like a name, definitions (exact first), text hits, other file hits, memory anchors.
+ * A plain word (no name shape) is used only when the sentence holds no shaped name, only as the exact name of an indexed
+ * definition (or its references, for --kind refs), never for --kind text or file.
+ */
+function searchNames(db, q, kind, ctx) {
+  const wantDef = kind === 'def' || kind === 'any';
+  const { names, plain } = recogniseNames(q);
+  const tried = [];
+  const defs = []; const refs = []; const text = []; const files = []; const mem = [];
+  const fromNames = (list) => {
+    for (const n of list) {
+      tried.push(n.text);
+      if (wantDef) defs.push(...findDefs(db, n.text, ctx));
+      if (kind === 'refs') refs.push(...findRefs(db, n.text, ctx));
+      if (kind === 'text' || kind === 'any') {
+        const t = findText(db, n.text, ctx);
+        for (const h of t.hits) { h._toks = t.tokens; text.push(h); }
+      }
+      if (kind === 'file' || kind === 'any') files.push(...findFiles(db, n.text, ctx).map((h) => ({ h, n: n.text })));
+      if (kind === 'any') mem.push(...findMemory(db, n.text, ctx));
+    }
+  };
+  if (names.length) fromNames(names);
+  else if (kind === 'def' || kind === 'any' || kind === 'refs') {
+    let used = 0;
+    for (const w of plain) {
+      if (used >= MAX_PLAIN) break;
+      const exact = findDefs(db, w, ctx).filter((d) => d.name === w);
+      if (!exact.length) continue;
+      used++;
+      tried.push(w);
+      if (wantDef) defs.push(...exact);
+      else refs.push(...findRefs(db, w, ctx));
+    }
+  }
+  if (!tried.length) return null;
+
+  const key = (h) => `${h.repo}\u0000${h.path}`;
+  const dedupe = (list, keyOf) => { const s = new Set(); return list.filter((h) => { const k = keyOf(h); if (s.has(k)) return false; s.add(k); return true; }); };
+  const exactFiles = dedupe(files.filter(({ h, n }) => isExactFileName(h.path, n)).map(({ h }) => h), key);
+  const otherFiles = files.map(({ h }) => h);
+  const uniqDefs = dedupe(defs, (d) => `${d.repo}\u0000${d.path}\u0000${d.start}\u0000${d.qual}`);
+  uniqDefs.sort((a, b) => a.tier - b.tier); // stable: each name's own order is kept inside a tier
+  let all;
+  let ambiguous = null;
+  if (kind === 'def') all = uniqDefs;
+  else if (kind === 'refs') all = dedupe(refs, (r) => `${r.repo}\u0000${r.path}\u0000${r.name}`);
+  else if (kind === 'text') all = dedupe(text, key);
+  else if (kind === 'file') all = dedupe([...exactFiles, ...otherFiles], key);
+  else {
+    const seen = new Set(exactFiles.map(key));
+    all = [...exactFiles];
+    const covered = new Set(uniqDefs.map(key));
+    for (const d of uniqDefs) all.push(d);
+    for (const h of dedupe(text, key)) if (!covered.has(key(h)) && !seen.has(key(h))) all.push(h);
+    const have = new Set(all.map(key));
+    for (const h of dedupe(otherFiles, key)) if (!have.has(key(h))) all.push(h);
+    all = all.concat(dedupe(mem, (m) => `${m.memory}\u0000${m.path}\u0000${m.symbol}`));
+  }
+  if (wantDef && uniqDefs.length && !exactFiles.length) ambiguous = ambiguityOf(uniqDefs.filter((d) => d.name === uniqDefs[0].name));
+  return { all, ambiguous, names: tried };
+}
+
 // ---------- main entry ----------
 
 /**
@@ -577,6 +646,11 @@ export function search(db, query, opts = {}) {
       all = all.concat(findFiles(db, q, ctx).filter((h) => !seen.has(`${h.repo}\u0000${h.path}`)));
     }
     if (kind === 'memory' || kind === 'any') all = all.concat(findMemory(db, q, ctx));
+    // Several words that found nothing: look for the names inside them (opt-in: only the search command asks).
+    if (!all.length && opts.nameFallback && words(q).length > 1 && kind !== 'memory') {
+      const nf = searchNames(db, q, kind, ctx);
+      if (nf) { all = nf.all; res.ambiguous = nf.ambiguous; res.nameFallback = { names: nf.names, found: nf.all.length > 0 }; }
+    }
   }
   all = all.slice(0, MAX_RESULTS);
   res.total = all.length;
@@ -611,11 +685,11 @@ export function search(db, query, opts = {}) {
       try { h.lessons = new Set(anchorsForPath(db, h.repo, h.path).map((a) => a.memory)).size; } catch { h.lessons = 0; }
     }
     if (h.type === 'text' && opts.snippets !== false) {
-      const s = snippetFromFile(h, toks);
+      const s = snippetFromFile(h, h._toks || toks);
       if (s) { h.line = s.line; h.snippet = s.text; }
     }
   }
-  for (const h of all) { delete h._vf; delete h._content; delete h._repoId; }
+  for (const h of all) { delete h._vf; delete h._content; delete h._repoId; delete h._toks; }
   return res;
 }
 
@@ -683,7 +757,10 @@ export function formatSearch(result, opts = {}) {
     }
     hits = [];
   }
-  if (result.empty) lines.push(`${result.noIndexedFileUnder ? `no indexed file under --path ${result.noIndexedFileUnder}` : 'no matches'}. ${result.fallback}`);
+  const nf = result.nameFallback;
+  const nameList = nf ? nf.names.join(', ') : '';
+  if (nf && !result.empty) lines.push(`the full search found nothing; searched the names in it instead: ${nameList}`);
+  if (result.empty) lines.push(`${result.noIndexedFileUnder ? `no indexed file under --path ${result.noIndexedFileUnder}` : 'no matches'}${nf ? ` (the full search found nothing, and neither did the names in it: ${nameList})` : ''}. ${result.fallback}`);
   const tailFor = (shown) => {
     const more = result.has_more || shown < result.hits.length;
     const cursor = more ? (shown < result.hits.length ? makeCursor(result.queryHash, result.offset + shown, result.snapshot) : result.cursor) : null;

@@ -1,0 +1,223 @@
+// Code index search: a several-word search that finds nothing looks for the names inside the words (0.36.21).
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { makeFixture } from './helpers.mjs';
+import { join } from 'node:path';
+import { mkdirSync, writeFileSync, statSync } from 'node:fs';
+import { sqliteAvailable, openCodeDb, closeDb, internName } from '../scripts/lib/code-index/db.mjs';
+import { symbolFtsText, tokenString } from '../scripts/lib/code-index/tokens.mjs';
+import { openSearchDb, search, formatSearch } from '../scripts/lib/code-index/search.mjs';
+import { recogniseNames, isExactFileName } from '../scripts/lib/code-index/names.mjs';
+
+const skip = sqliteAvailable() ? false : 'node:sqlite with FTS5 not available';
+
+// ---- the recogniser (pure) ----
+
+const textsOf = (q) => recogniseNames(q).names.map((n) => n.text);
+
+test('names: identifiers of every shape are recognised, plain English is not', () => {
+  assert.deepEqual(textsOf('where is the function parseFooBar defined'), ['parseFooBar']);
+  assert.deepEqual(textsOf('what does get_user_name do with MAX_LIMIT?'), ['get_user_name', 'MAX_LIMIT']);
+  assert.deepEqual(textsOf('how does code-index handle Foo::bar and Foo#baz'), ['code-index', 'Foo::bar', 'Foo#baz']);
+  assert.deepEqual(textsOf('open src/lib/thing.mjs and ./docs/GUIDE.md please'), ['src/lib/thing.mjs', 'docs/GUIDE.md']);
+  assert.deepEqual(textsOf('see Widget.render in app.test.ts.'), ['Widget.render', 'app.test.ts']);
+  assert.deepEqual(textsOf('where is the thing'), []);
+});
+
+test('names: versions, abbreviations, flags and numbers are not names', () => {
+  assert.deepEqual(textsOf('use v1.2.3 e.g. 3.14 or i.e. --kind def'), []);
+});
+
+test('names: repeats are listed once and the list is capped', () => {
+  assert.deepEqual(textsOf('parseFooBar then parseFooBar again'), ['parseFooBar']);
+  const many = Array.from({ length: 12 }, (_, i) => `fooBar${String.fromCharCode(97 + i)}x`).join(' ');
+  assert.equal(recogniseNames(many).names.length, 8);
+});
+
+test('names: plain words are candidates only past the stop words', () => {
+  const p = recogniseNames('where does the resolver look for scope').plain;
+  assert.deepEqual(p, ['resolver', 'scope']);
+  // a capital that only opens the sentence is not a candidate
+  assert.deepEqual(recogniseNames('Resolver of the scope').plain, ['scope']);
+});
+
+test('names: exact file name with or without extension, or as a path suffix', () => {
+  assert.equal(isExactFileName('src/lib/foo-bar.mjs', 'foo-bar'), true);
+  assert.equal(isExactFileName('src/lib/foo-bar.mjs', 'foo-bar.mjs'), true);
+  assert.equal(isExactFileName('src/lib/foo-bar.mjs', 'lib/foo-bar'), true);
+  assert.equal(isExactFileName('src/lib/foo-bar.mjs', 'lib/foo-bar.mjs'), true);
+  assert.equal(isExactFileName('src/lib/foo-bar-baz.mjs', 'foo-bar'), false);
+  assert.equal(isExactFileName('src/xlib/foo-bar.mjs', 'lib/foo-bar'), false);
+});
+
+// ---- search over a synthetic store ----
+
+function seed(fx) {
+  const db = openCodeDb({ attachTranscripts: true });
+  const now = Date.now();
+  const id = (r) => Number(r.lastInsertRowid);
+  const ins = {
+    repo: db.prepare('INSERT INTO repo(common_dir,key,main_path,main_branch,origin,stack,seen_at) VALUES(?,?,?,?,?,?,?)'),
+    view: db.prepare('INSERT INTO view(repo_id,path,kind,branch,head,synced_at) VALUES(?,?,?,?,?,?)'),
+    content: db.prepare('INSERT INTO content(oid,lang,size,parse,parser,indexed_at) VALUES(?,?,?,?,?,?)'),
+    vf: db.prepare('INSERT INTO view_file(view_id,path,content_id,mtime_ms,size) VALUES(?,?,?,?,?)'),
+    sym: db.prepare('INSERT INTO symbol(content_id,ord,parent_ord,name_id,qual,kind,sig,sig_hash,body_hash,start_line,end_line) VALUES(?,?,?,?,?,?,?,?,?,?,?)'),
+    symFts: db.prepare('INSERT INTO symbol_fts(rowid,name,qual,sig) VALUES(?,?,?,?)'),
+    cFts: db.prepare('INSERT INTO content_fts(rowid,idents) VALUES(?,?)'),
+    xref: db.prepare('INSERT INTO xref(content_id,line,name_id,kind,in_ord) VALUES(?,?,?,?,?)'),
+  };
+  const dir = join(fx.dir, 'proj');
+  mkdirSync(dir, { recursive: true });
+  const repo = id(ins.repo.run(join(dir, '.git'), 'org/proj', dir, 'main', null, '[]', now));
+  const view = id(ins.view.run(repo, dir, 'main', 'main', 'h1', now));
+  let n = 0;
+  const file = (rel, lang, src, syms = [], calls = []) => {
+    const abs = join(dir, rel);
+    mkdirSync(join(abs, '..'), { recursive: true });
+    writeFileSync(abs, src);
+    const st = statSync(abs);
+    const cid = id(ins.content.run(`oid-${n++}`, lang, src.length, 'ok', 'fake', now));
+    ins.vf.run(view, rel, cid, Math.floor(st.mtimeMs), st.size);
+    ins.cFts.run(cid, tokenString(src));
+    syms.forEach(([name, kind, s, e], ord) => {
+      const sid = id(ins.sym.run(cid, ord, null, internName(db, name), name, kind, `${kind} ${name}`, 'sh', 'bh', s, e));
+      ins.symFts.run(sid, symbolFtsText(name), symbolFtsText(name), tokenString(`${kind} ${name}`));
+    });
+    calls.forEach(([name, line]) => ins.xref.run(cid, line, internName(db, name), 'call', null));
+    return cid;
+  };
+  file('src/foo.js', 'javascript', 'export function parseFooBar(x) {\n  return x;\n}\nfunction resolveScope() {}\n',
+    [['parseFooBar', 'function', 1, 3], ['resolveScope', 'function', 4, 4]]);
+  file('src/use.js', 'javascript', 'import { parseFooBar } from "./foo.js";\nparseFooBar(1);\n', [], [['parseFooBar', 2]]);
+  file('lib/grep-compat.js', 'javascript', '// compat layer\n', []);
+  file('lib/other/grep-compat-extra.js', 'javascript', '// extra\n', []);
+  file('docs/notes.md', 'markdown', 'The word parseFooBar appears in prose, and so does the thing.\n', []);
+  file('py/mod.py', 'python', 'def parseFooBar():\n    pass\n', [['parseFooBar', 'function', 1, 2]]);
+  file('src/tok.js', 'javascript', 'function tokenizer() {}\nfunction where() {}\n', [['tokenizer', 'function', 1, 1], ['where', 'function', 2, 2]]);
+  for (let i = 0; i < 30; i++) file(`gen/part${i}.js`, 'javascript', `export const bulkItem${i} = 1; // genericName\n`, [[`genericName`, 'const', 1, 1]]);
+  closeDb(db);
+  return { dir };
+}
+
+function withStore(fn) {
+  const fx = makeFixture();
+  try {
+    const s = seed(fx);
+    const db = openSearchDb();
+    try { return fn({ db, ...s }); } finally { closeDb(db); }
+  } finally { fx.cleanup(); }
+}
+
+const nf = (s, q, o = {}) => search(s.db, q, { cwd: s.dir, nameFallback: true, ...o });
+
+test('fallback: a sentence around an indexed name finds the definition and says what was searched', { skip }, () => withStore((s) => {
+  const q = 'where is the function resolveScope defined';
+  const plain = search(s.db, q, { cwd: s.dir });
+  assert.equal(plain.empty, true, 'the sentence alone finds nothing');
+  assert.equal(plain.nameFallback, undefined);
+  const r = nf(s, q);
+  assert.equal(r.empty, false);
+  assert.deepEqual(r.nameFallback, { names: ['resolveScope'], found: true });
+  assert.equal(r.hits[0].type, 'def');
+  assert.equal(r.hits[0].path, 'src/foo.js');
+  const text = formatSearch(r).text;
+  assert.match(text, /the full search found nothing; searched the names in it instead: resolveScope/);
+  assert.match(text, /def resolveScope function src\/foo\.js:4-4/);
+}));
+
+test('fallback: off unless the caller asks (every other caller keeps the empty answer)', { skip }, () => withStore((s) => {
+  const r = search(s.db, 'where is the function parseFooBar defined', { cwd: s.dir, nameFallback: false });
+  assert.equal(r.empty, true);
+  assert.equal(r.nameFallback, undefined);
+  assert.match(formatSearch(r).text, /no matches\. no index matches; fall back to grep/);
+}));
+
+test('fallback: one name or a several-word search that hits is not touched by the option', { skip }, () => withStore((s) => {
+  let hit = 0;
+  for (const q of ['parseFooBar', 'parseFooBar prose', 'resolveScope']) {
+    for (const kind of ['any', 'def', 'refs', 'text', 'file']) {
+      const a = search(s.db, q, { cwd: s.dir, kind });
+      const b = search(s.db, q, { cwd: s.dir, kind, nameFallback: true });
+      if (a.empty) continue; // only an answer that has hits today must stay as it is
+      hit++;
+      assert.deepEqual(b, a, `${q} / ${kind}`);
+    }
+  }
+  assert.ok(hit >= 8);
+}));
+
+test('fallback: no name in the sentence, or names that find nothing, stay no matches and say so', { skip }, () => withStore((s) => {
+  const none = nf(s, 'where is the thing defined');
+  assert.equal(none.empty, true);
+  assert.equal(none.nameFallback, undefined);
+  assert.match(formatSearch(none).text, /^no matches\. /m);
+  const miss = nf(s, 'where is the function doesNotExistAnywhere defined');
+  assert.equal(miss.empty, true);
+  assert.deepEqual(miss.nameFallback, { names: ['doesNotExistAnywhere'], found: false });
+  assert.match(formatSearch(miss).text, /no matches \(the full search found nothing, and neither did the names in it: doesNotExistAnywhere\)\. no index matches; fall back to grep/);
+}));
+
+test('fallback: file names come first, with or without extension and as a path', { skip }, () => withStore((s) => {
+  for (const q of ['open the file grep-compat for me', 'open the file grep-compat.js for me', 'open the file lib/grep-compat for me']) {
+    const r = nf(s, q);
+    assert.equal(r.hits[0].type, 'file', q);
+    assert.equal(r.hits[0].path, 'lib/grep-compat.js', q);
+  }
+  // the longer name only contains the words: it is not an exact file hit and comes later
+  const r = nf(s, 'open the file grep-compat for me');
+  assert.ok(r.hits.findIndex((h) => h.path === 'lib/other/grep-compat-extra.js') > 0);
+}));
+
+test('fallback: definitions of the exact name come before text hits', { skip }, () => withStore((s) => {
+  const r = nf(s, 'tell me about parseFooBar please');
+  const firstText = r.hits.findIndex((h) => h.type === 'text');
+  const lastDef = r.hits.map((h) => h.type).lastIndexOf('def');
+  assert.ok(lastDef >= 0 && (firstText < 0 || lastDef < firstText));
+}));
+
+test('fallback: --kind, --lang and --path are respected', { skip }, () => withStore((s) => {
+  const q = 'who uses the function parseFooBar here';
+  assert.ok(nf(s, q, { kind: 'refs' }).hits.every((h) => h.type === 'refs'));
+  assert.equal(nf(s, q, { kind: 'refs' }).hits[0].path, 'src/use.js');
+  assert.ok(nf(s, q, { kind: 'def' }).hits.every((h) => h.type === 'def'));
+  const py = nf(s, q, { kind: 'def', lang: 'python' });
+  assert.deepEqual(py.hits.map((h) => h.path), ['py/mod.py']);
+  const underDocs = nf(s, q, { path: 'docs' });
+  assert.ok(underDocs.hits.length > 0 && underDocs.hits.every((h) => h.path.startsWith('docs/')));
+  assert.equal(nf(s, q, { kind: 'file' }).empty, true, 'no file is named like it');
+  assert.equal(nf(s, q, { kind: 'memory' }).nameFallback, undefined, 'memory search keeps the plain answer');
+}));
+
+test('fallback: page 2 works through the cursor and the budget cut keeps the cursor', { skip }, () => withStore((s) => {
+  const q = 'which file defines the genericName constant';
+  const p1 = nf(s, q, { limit: 10, kind: 'def' });
+  assert.equal(p1.hits.length, 10);
+  assert.equal(p1.has_more, true);
+  const p2 = nf(s, q, { limit: 10, kind: 'def', cursor: p1.cursor });
+  assert.equal(p2.ok, true);
+  assert.equal(p2.offset, 10);
+  assert.equal(p2.hits.length, 10);
+  const seen = new Set([...p1.hits, ...p2.hits].map((h) => h.path));
+  assert.equal(seen.size, 20);
+  // a cursor of another sentence is refused
+  assert.equal(nf(s, 'something else about genericName', { limit: 10, kind: 'def', cursor: p1.cursor }).ok, false);
+  const f = formatSearch(p1, { budgetTokens: 200 });
+  assert.match(f.text, /has_more: yes cursor=/);
+}));
+
+test('fallback: a plain lowercase word counts only as an exact definition, and never a stop word', { skip }, () => withStore((s) => {
+  const r = nf(s, 'how does the resolveScope thing decide');
+  assert.deepEqual(r.nameFallback.names, ['resolveScope']);
+  const plain = nf(s, 'where does the parseFooBar resolver look');
+  assert.deepEqual(plain.nameFallback.names, ['parseFooBar'], 'a shaped name wins, plain words are not added');
+  // a sentence with no shaped name: the plain word that is an indexed definition name is used, others are not
+  const lower = nf(s, 'where is tokenizer used in the thing');
+  assert.deepEqual(lower.nameFallback.names, ['tokenizer']);
+  assert.ok(lower.hits.every((h) => h.type === 'def'));
+  // "where" is an indexed definition here, but a stop word is never searched
+  const noise = nf(s, 'where is the thing');
+  assert.equal(noise.nameFallback, undefined);
+  // plain words are not used for text or file kinds
+  assert.equal(nf(s, 'where is tokenizer used in the thing', { kind: 'text' }).nameFallback, undefined);
+}));
