@@ -38,7 +38,7 @@ import {
   BOX, NAME_RE, loadRules, classOf, ruleOf, limitsFor, parseRam, slowCapOf, sampleTree, claudeHome, processTable, listeningPorts, msysLinks,
 } from './lib/resource-rules.mjs';
 import { startHelper, sharedSnapshot, makeJobMeter, nativeFallbackReason, endProcessesOnce } from './lib/win-proc.mjs';
-import { createRunControl, cancelMessage, ctlFile, CONTROL_SIDE_EXTS, CANCEL_WAIT_MAX_MS } from './lib/run-control.mjs';
+import { createRunControl, cancelMessage, ctlFile, CONTROL_SIDE_EXTS, CANCEL_WAIT_MAX_MS, isNameableSpared } from './lib/run-control.mjs';
 import { collectJobsReport, formatJobs, JOB_ROWS_DEFAULT } from './lib/lease-jobs.mjs';
 import { readTree } from './lib/reaper.mjs';
 import { opt } from '../hooks/lib/context.mjs';
@@ -627,16 +627,23 @@ export async function runUnderQueue({
   // How a cancelled job ended, written to the queue folder BEFORE the lease goes (the page reads the lease gone, then looks for this).
   // Only for a cancel that stands (a refused one is not cancelled). Once per run; a failure here never stops the release.
   let cancelWritten = false;
+  // One fresh reading of the process table just before the record: the spared programs that still run (null = keep the last pass). Never throws.
+  let sparedFresh = null;
+  const readSpared = async () => {
+    if (!control?.cancelled || cancelWritten) return;
+    try { sparedFresh = await control.sparedStillRunning(); } catch { sparedFresh = null; }
+  };
   const writeCancelRecord = () => {
     if (cancelWritten || !control?.cancelled || !leased || !lease?.dir || !lease?.id) return;
     cancelWritten = true;
     try {
       let sparedAll = [];
-      try {
+      if (Array.isArray(sparedFresh)) sparedAll = sparedFresh.map((s) => s?.name).filter((n) => typeof n === 'string' && n);
+      else try {
         const ctl = JSON.parse(readFileSync(ctlFile(lease.dir, lease.id), 'utf8'));
         if (Array.isArray(ctl?.spared)) sparedAll = ctl.spared.map((s) => (typeof s === 'string' ? s : s?.name)).filter((n) => typeof n === 'string' && n);
       } catch { sparedAll = []; }
-      const sp = capNames(sparedAll);
+      const sp = capNames(sparedAll.filter(isNameableSpared));
       const lf = capNames(control.left.map((l) => l?.name || 'process'));
       appendCancelRecord(lease.dir, {
         id: lease.id, kind: 'run', startedAt: leaseStartedAt, queuedAt: null, label: String(leaseLabel ?? ''), at: Date.now(),
@@ -648,6 +655,7 @@ export async function runUnderQueue({
     await controlDone();
     sampler.helper?.close();
     const capCancel = tmpCapture(null);
+    await readSpared();
     writeCancelRecord();
     lease?.release();
     tmpFinish(capCancel);
@@ -755,6 +763,7 @@ export async function runUnderQueue({
     }
     let jobPids = null;
     if (tmpDir && sampler.job) { try { await sampler.job.refresh(); jobPids = sampler.job.read()?.pids ?? null; } catch { jobPids = null; } }
+    await readSpared(); // the last reading that still works: the helper closes next
     sampler.shared = null; // release's reap reads a fresh snapshot, not the last tick's
     if (sampler.job?.on) { try { await rateGate.release(); } catch { /* best effort */ } } // the job's processes may live on: neither limit stays
     sampler.job = null; // the job handle lives in the helper: closing it ends it, and the job (no kill limit) just stops being watched
@@ -770,6 +779,7 @@ export async function runUnderQueue({
     return wasCancelled ? cancelRunExit(cancelAt, err) : code;
   } catch (e) { // a throw: the same rule as every other way out; the lease stays until a cancelled job's processes are gone
     await controlDone();
+    await readSpared();
     writeCancelRecord(); // a throw after a cancel: the ledger's exit hook releases the lease later, so the record goes first
     if (sampler.job?.on) { try { await rateGate.release(); } catch { /* best effort */ } } // the Slow down limit does not outlive the wrapper
     controlEnd();

@@ -567,7 +567,7 @@ if (typeof document !== 'undefined') (() => {
   const LOOK = 'Look at the list in a few seconds.';
   const ASKED = 'Asked to cancel. This line changes when a reading confirms it.';
   const CANCEL_READS = 3; // readings (about 6 s) with the job still there and not cancelling before the page stops saying it was asked
-  const runAsk = (job) => `Cancel ${job.label || job.id}? Everything it started ends now and its work so far is lost.`;
+  const runAsk = (job) => `Cancel ${job.label || job.id}? Everything it started ends now, except programs other jobs may use. Its work so far is lost.`;
 
   function runMark(job) {
     const c = job.control && typeof job.control === 'object' ? job.control : {};
