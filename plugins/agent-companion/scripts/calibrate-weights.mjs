@@ -36,8 +36,9 @@
 // hooks/lib/plan-allowance.mjs), only for figures whose interval is TIGHTER than the one now in force (shipped plus user file).
 
 import { readFileSync, writeFileSync, readdirSync, renameSync, mkdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative, basename, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { readLines } from './lib/read-lines.mjs';
 import { claudeDir, stateRootPath, stateRoot, configFilePath, classifyModel } from '../hooks/lib/context.mjs';
 import { planWeights, unitsPerPercentFor, weeklyLimitAt } from '../hooks/lib/plan-allowance.mjs';
 import { parseUsage, readSampleLines } from '../hooks/lib/plan-meter.mjs';
@@ -51,16 +52,24 @@ const MIN_ROWS = 8;
 
 // --- Reading the data ----------------------------------------------------------------------------------------------
 
-function walk(dir, out = []) {
+// `gaps` collects the folders that could not be listed. A transcripts folder that does not exist at all (`root`) is no gap: there is
+// nothing to read.
+function walk(dir, out = [], gaps = [], root = true) {
   let es = [];
-  try { es = readdirSync(dir, { withFileTypes: true }); } catch { return out; }
+  try { es = readdirSync(dir, { withFileTypes: true }); } catch (e) {
+    if (!(root && e && e.code === 'ENOENT')) gaps.push({ file: dir, reason: `folder could not be listed: ${reasonOf(e)}` });
+    return out;
+  }
   for (const e of es) {
     const p = join(dir, e.name);
-    if (e.isDirectory()) walk(p, out);
+    if (e.isDirectory()) walk(p, out, gaps, false);
     else if (e.name.endsWith('.jsonl')) out.push(p);
   }
   return out;
 }
+
+// The reason, without the path Node puts in its messages: the error code and the call that failed (EPERM, open).
+const reasonOf = (e) => (e && e.code ? `${e.code}${e.syscall ? ` (${e.syscall})` : ''}` : String((e && e.message) || e).replace(/'[^']*'/g, "''"));
 
 const aliasCache = new Map();
 function familyOf(model) {
@@ -75,64 +84,86 @@ function familyOf(model) {
 
 const FIELDS = ['in', 'out', 'cw5', 'cw1', 'cr'];
 
-// One pass over every transcript: { reqs: [{t, fam, in, out, cw5, cw1, cr}] sorted, readings: [...], files }.
+// One line of a transcript into `recs` (requests) and `readings`. Returns false for a line that was looked at and is not valid JSON.
+function takeLine(l, uses, recs, readings) {
+  if (!l) return true;
+  const isAsst = l.includes('"output_tokens"');
+  const isUse = l.includes('get_usage');
+  const isRes = !isAsst && uses.size > 0 && l.includes('"tool_result"');
+  if (!isAsst && !isUse && !isRes) return true;
+  let o;
+  try { o = JSON.parse(l); } catch { return false; }
+  if (!o || typeof o !== 'object') return true;
+  const content = o.message && Array.isArray(o.message.content) ? o.message.content : null;
+  if (isUse && content) {
+    for (const b of content) if (b && b.type === 'tool_use' && /get_usage$/.test(String(b.name || ''))) uses.set(b.id, o.timestamp);
+  }
+  if (isRes && content) {
+    for (const b of content) {
+      if (!b || b.type !== 'tool_result' || !uses.has(b.tool_use_id)) continue;
+      const r = parseUsage(b.content);
+      if (!r) continue;
+      const t = Date.parse(uses.get(b.tool_use_id) || o.timestamp);
+      if (Number.isFinite(t)) readings.push({ t, weekly: r.weekly, fable: r.fable, fiveHour: r.fiveHour, resetMs: r.weeklyResetsAt ? Date.parse(r.weeklyResetsAt) : NaN, source: 'transcript' });
+    }
+  }
+  if (isAsst && o.type === 'assistant') {
+    const m = o.message;
+    if (!m || !m.usage || !m.model || m.model === '<synthetic>') return true;
+    const u = m.usage;
+    const cc = u.cache_creation || {};
+    const cw1 = cc.ephemeral_1h_input_tokens || 0;
+    const cw5 = cc.ephemeral_5m_input_tokens || (cw1 ? 0 : (u.cache_creation_input_tokens || 0));
+    const r = { t: Date.parse(o.timestamp), m: m.model, in: u.input_tokens || 0, out: u.output_tokens || 0, cw5, cw1, cr: u.cache_read_input_tokens || 0 };
+    if (!Number.isFinite(r.t)) return true;
+    const key = `${o.requestId || ''}|${m.id || o.uuid}`;
+    const p = recs.get(key);
+    if (!p) recs.set(key, r);
+    else {
+      for (const k of FIELDS) if (r[k] > p[k]) p[k] = r[k];
+      if (r.t < p.t) p.t = r.t;
+    }
+  }
+  return true;
+}
+
+// One pass over every transcript: { reqs: [{t, fam, in, out, cw5, cw1, cr}] sorted, readings: [...], files, gaps, invalidLines }.
 // A reading from a transcript is the get_usage result: { t, weekly, fable, fiveHour, resetMs, source: 'transcript' }.
 // `days` > 0 skips transcripts not modified in that many days (a weekly window is 7 days, so older files cannot matter to a
-// recent fit and the scan of a large history takes many minutes).
-export function scanTranscripts(projectsDir, { days = 0 } = {}) {
+// recent fit and the scan of a large history takes many minutes). That cut-off is not a gap.
+// Transcripts are read line by line (scripts/lib/read-lines.mjs), so a file of any size is counted in full. Nothing is skipped without
+// a word (0.36.21): a folder that cannot be listed, a file whose date cannot be read (with `days`), or one that cannot be opened or
+// read to its end is a gap, { file, session, reason }, in `gaps`; a fit made with gaps is not applied (main). A line that is not valid
+// JSON is skipped as before and counted per file in `invalidLines` ({ file, session, count }); the unfinished last line of a session
+// that is still running (no final newline) is normal and not counted.
+// Test seams: `chunkBytes` (read size), `lineReader` (replaces readLines), `files` (a list instead of walking `projectsDir`).
+export function scanTranscripts(projectsDir, { days = 0, chunkBytes, lineReader = readLines, files: given = null } = {}) {
   const recs = new Map();
   const readings = [];
+  const gaps = [];
+  const invalidLines = [];
+  const rel = (p) => { const r = relative(projectsDir, p).split('\\').join('/'); return r === '' ? '.' : !r.startsWith('..') ? r : basename(p); };
+  const where = (p) => ({ file: basename(p), session: rel(dirname(p)) });
   const cutoff = days > 0 ? Date.now() - days * 86_400_000 : 0;
-  const files = walk(projectsDir).filter((f) => { if (!cutoff) return true; try { return statSync(f).mtimeMs >= cutoff; } catch { return false; } });
+  const listGaps = [];
+  const all = given || walk(projectsDir, [], listGaps);
+  for (const g of listGaps) gaps.push({ file: `${basename(g.file)}/`, session: rel(dirname(g.file)), reason: g.reason });
+  const files = all.filter((f) => {
+    if (!cutoff) return true;
+    try { return statSync(f).mtimeMs >= cutoff; } catch (e) { gaps.push({ ...where(f), reason: `date could not be read: ${reasonOf(e)}` }); return false; }
+  });
   for (const f of files) {
-    let txt;
-    try { txt = readFileSync(f, 'utf8'); } catch { continue; }
     const uses = new Map(); // tool_use id -> timestamp
-    let pos = 0;
-    while (pos < txt.length) {
-      let nl = txt.indexOf('\n', pos);
-      if (nl < 0) nl = txt.length;
-      const l = txt.slice(pos, nl);
-      pos = nl + 1;
-      if (!l) continue;
-      const isAsst = l.includes('"output_tokens"');
-      const isUse = l.includes('get_usage');
-      const isRes = !isAsst && uses.size > 0 && l.includes('"tool_result"');
-      if (!isAsst && !isUse && !isRes) continue;
-      let o;
-      try { o = JSON.parse(l); } catch { continue; }
-      if (!o || typeof o !== 'object') continue;
-      const content = o.message && Array.isArray(o.message.content) ? o.message.content : null;
-      if (isUse && content) {
-        for (const b of content) if (b && b.type === 'tool_use' && /get_usage$/.test(String(b.name || ''))) uses.set(b.id, o.timestamp);
+    const info = {};
+    let bad = 0;
+    try {
+      for (const l of lineReader(f, { chunkBytes, info })) {
+        if (takeLine(l, uses, recs, readings) === false && !info.unterminated) bad += 1;
       }
-      if (isRes && content) {
-        for (const b of content) {
-          if (!b || b.type !== 'tool_result' || !uses.has(b.tool_use_id)) continue;
-          const r = parseUsage(b.content);
-          if (!r) continue;
-          const t = Date.parse(uses.get(b.tool_use_id) || o.timestamp);
-          if (Number.isFinite(t)) readings.push({ t, weekly: r.weekly, fable: r.fable, fiveHour: r.fiveHour, resetMs: r.weeklyResetsAt ? Date.parse(r.weeklyResetsAt) : NaN, source: 'transcript' });
-        }
-      }
-      if (isAsst && o.type === 'assistant') {
-        const m = o.message;
-        if (!m || !m.usage || !m.model || m.model === '<synthetic>') continue;
-        const u = m.usage;
-        const cc = u.cache_creation || {};
-        const cw1 = cc.ephemeral_1h_input_tokens || 0;
-        const cw5 = cc.ephemeral_5m_input_tokens || (cw1 ? 0 : (u.cache_creation_input_tokens || 0));
-        const r = { t: Date.parse(o.timestamp), m: m.model, in: u.input_tokens || 0, out: u.output_tokens || 0, cw5, cw1, cr: u.cache_read_input_tokens || 0 };
-        if (!Number.isFinite(r.t)) continue;
-        const key = `${o.requestId || ''}|${m.id || o.uuid}`;
-        const p = recs.get(key);
-        if (!p) recs.set(key, r);
-        else {
-          for (const k of FIELDS) if (r[k] > p[k]) p[k] = r[k];
-          if (r.t < p.t) p.t = r.t;
-        }
-      }
+    } catch (e) {
+      gaps.push({ ...where(f), reason: `could not be read to its end: ${reasonOf(e)}` });
     }
+    if (bad) invalidLines.push({ ...where(f), count: bad });
   }
   const reqs = [];
   for (const r of recs.values()) {
@@ -140,7 +171,7 @@ export function scanTranscripts(projectsDir, { days = 0 } = {}) {
     if (fam) reqs.push({ t: r.t, fam, in: r.in, out: r.out, cw5: r.cw5, cw1: r.cw1, cr: r.cr });
   }
   reqs.sort((a, b) => a.t - b.t);
-  return { reqs, readings, files: files.length };
+  return { reqs, readings, files: files.length, gaps, invalidLines };
 }
 
 // Readings from the samples file: the get_usage sampler's lines and the statusLine wrapper's (rate_limits.seven_day).
@@ -395,11 +426,11 @@ export function fitRate(rows, { boot = 400 } = {}) {
 // --- One figure per weekly window, and the lasting-change rule ---------------------------------------------------------------
 
 // A window can carry a figure only with enough readings and enough of the meter used. Measured on the 10 windows of two accounts that reached
-// 50% and did not straddle a limit change (2026-12-14): a window's figure is carried by its highest readings, because the meter is a whole
+// 50% and did not straddle a limit change (2026-12-14, files over 512 MB included): a window's figure is carried by its highest readings, because the meter is a whole
 // number of points, so a reading at 10% is off by up to 5% of itself and one at 50% by 1%. Cut at 30% of the meter, a window's figure strays
-// up to 6% from its full value; at 40% up to 4.7% (median 3.2%); at 50% median 2.1%, up to 4.5%. MIN_WINDOW_PCT is the highest reading a
-// window must reach. Once it does, the number of readings hardly matters: 2 readings, the highest one included, stay within 1.9% of the
-// full figure (random picks, 300 each); the first 12 readings of a window, all at the low end, do not (median 4.6%). MIN_WINDOW_READINGS = 3
+// up to 7.1% from its full value (median 3.6%); at 40% up to 4.8% (median 2.4%); at 50% median 1.8%, up to 4.8%. MIN_WINDOW_PCT is the highest reading a
+// window must reach. Once it does, the number of readings hardly matters: 2 readings, the highest one included, stay within 1.5% of the
+// full figure (random picks, 300 each); the first 12 readings of a window, all at the low end, do not (median 3.3%, up to 5.8%). MIN_WINDOW_READINGS = 3
 // is the smallest count that leaves a second reading to check the highest one against. (An earlier guess of 8 was wrong: the windows
 // that gave 10.5 and 10.8 with 6 and 7 readings opened before the account's limit change of 2026-11-26, which is why they were low.)
 export const MIN_WINDOW_READINGS = 3;
@@ -410,7 +441,7 @@ export const MIN_LASTING_WINDOWS = 3;
 // A window disagrees with the figure in force only when it lies outside its interval AND more than this far from it (as a share of the figure).
 // An interval is a bootstrap over readings and says how well the figure fits the weeks it came from, not how far one ordinary week strays
 // from it: the shipped figure's interval is 0.7% wide, so an ordinary week already lies outside it. Real weeks do scatter: one account's six
-// windows before its latest change gave 24.5 to 29.7 (2026-12-14 data), so the margin only removes the smallest differences and the rule's
+// windows before its latest change gave 26.8 to 30.7 (2026-12-14 data, large transcripts included), so the margin only removes the smallest differences and the rule's
 // protection is the run of 3 windows that must all lie on one side.
 export const MIN_DISAGREEMENT = 0.05;
 export const KEEP_PREVIOUS = 5;
@@ -693,6 +724,13 @@ export function typedLimitNotes(patch, own) {
 }
 const typedLine = (n) => `${n.account ? `Account ${n.account}` : 'The account in use'}: the typed limit (${n.typedLimit} units) still wins over the new measured figure (${n.measuredLimit} units, ${n.measuredUnitsPerPercent} per 1%). Remove the typed limit and the measured figure counts.`;
 
+// What the scan could not read, and the lines that were not JSON (0.36.21): named in the text output; --json has them as `gaps` and `invalidLines`.
+function printScanNotes(scan, applyBlocked) {
+  for (const g of scan.gaps) console.log(`Not read: ${g.file} in ${g.session}: ${g.reason}.`);
+  for (const x of scan.invalidLines) console.log(`${x.count} line(s) in ${x.file} (${x.session}) are not valid JSON and were skipped.`);
+  if (applyBlocked) console.log(applyBlocked);
+}
+
 // Per-account lines (account ids shortened to 8 characters).
 function printAccounts(accounts, accPlan, applying) {
   for (const [acct, a] of Object.entries(accounts)) {
@@ -703,13 +741,19 @@ function printAccounts(accounts, accPlan, applying) {
   }
 }
 
-export function main(argv = process.argv.slice(2)) {
+export function main(argv = process.argv.slice(2), opts = {}) {
   const projects = argOf(argv, '--projects') || join(claudeDir(), 'projects');
   const samplesFile = argOf(argv, '--samples') || join(stateRootPath(), 'state', 'plan-meter-samples.jsonl'); // a read: never creates the state root
   const since = argOf(argv, '--since') ? Date.parse(argOf(argv, '--since')) : NaN;
   const boot = Number(argOf(argv, '--boot')) > 0 ? Number(argOf(argv, '--boot')) : 400;
   const days = Number(argOf(argv, '--days')) >= 0 && argOf(argv, '--days') !== null ? Number(argOf(argv, '--days')) : 60;
-  const scan = scanTranscripts(projects, { days });
+  const scan = scanTranscripts(projects, { days, ...(opts.scan || {}) });
+  // A gap (a transcript that could not be listed, dated or read to its end) means the figures may be wrong: nothing is applied then.
+  const wantApply = argv.includes('--apply');
+  const apply = wantApply && scan.gaps.length === 0;
+  const blockedApply = wantApply && !apply;
+  const applyBlocked = blockedApply ? `--apply wrote nothing: ${scan.gaps.length} transcript file(s) or folder(s) could not be read in full (listed above). Fix them and run again.` : null;
+  if (!argv.includes('--json')) printScanNotes(scan, applyBlocked);
   const fromSamples = readSamples(samplesFile);
   const readings = dedupeReadings([...fromSamples, ...scan.readings]);
   const current = planWeights();
@@ -735,33 +779,35 @@ export function main(argv = process.argv.slice(2)) {
   const out = {
     sources: { transcripts: scan.files, requests: scan.reqs.length, samples: fromSamples.length, transcriptReadings: scan.readings.length, readings: readings.length },
     cacheReadFactor: current.cacheReadFactor?.value ?? 1,
+    ...(scan.gaps.length || scan.invalidLines.length ? { gaps: scan.gaps, invalidLines: scan.invalidLines } : {}),
+    ...(applyBlocked ? { applyBlocked } : {}),
     result,
     ...(perAccount ? { accounts, accountApply: null } : {}),
   };
   const accPlan = perAccount ? applyAccountPlan(accounts, current) : { patch: {}, decisions: [], lasting: [] };
   if (perAccount) out.accountApply = accPlan;
   if (!result.enough) {
-    const wrote = argv.includes('--apply') && accPlan.patch.unitsPerPercentByAccount ? writeUserFile(accPlan.patch) : null;
+    const wrote = apply && accPlan.patch.unitsPerPercentByAccount ? writeUserFile(accPlan.patch) : null;
     if (wrote) out.written = wrote;
-    out.lasting = lastingReport(accPlan.lasting, argv.includes('--apply') && !!wrote);
+    out.lasting = lastingReport(accPlan.lasting, apply && !!wrote);
     out.typedLimits = typedLimitNotes(accPlan.patch, own);
     if (argv.includes('--json')) console.log(JSON.stringify(out, null, 2));
     else {
       console.log(`Not enough usable weekly readings to fit (${result.n} rows, need ${MIN_ROWS}; ${readings.length} readings found, ${scan.reqs.length} requests). ${wrote ? 'Wrote the per-account rates only.' : 'Nothing changed.'}`);
-      printAccounts(accounts, accPlan, argv.includes('--apply'));
+      printAccounts(accounts, accPlan, apply);
       for (const l of out.lasting) console.log(lastingLine(l));
       for (const n of out.typedLimits) console.log(typedLine(n));
     }
-    return wrote ? 0 : 1;
+    return blockedApply ? 2 : wrote ? 0 : 1;
   }
   const plan = applyPlan(result, current);
   if (perAccount) { delete plan.patch.unitsPerPercent; plan.decisions = plan.decisions.filter((d) => d.what !== 'unitsPerPercent'); plan.lasting = []; }
   out.apply = plan;
   const patchAll = { ...plan.patch, ...accPlan.patch };
-  if (argv.includes('--apply') && (patchAll.models || patchAll.unitsPerPercent || patchAll.unitsPerPercentByAccount)) out.written = writeUserFile(patchAll);
+  if (apply && (patchAll.models || patchAll.unitsPerPercent || patchAll.unitsPerPercentByAccount)) out.written = writeUserFile(patchAll);
   out.lasting = lastingReport([...plan.lasting, ...accPlan.lasting], !!out.written);
   out.typedLimits = typedLimitNotes(patchAll, own);
-  if (argv.includes('--json')) { console.log(JSON.stringify(out, null, 2)); return 0; }
+  if (argv.includes('--json')) { console.log(JSON.stringify(out, null, 2)); return blockedApply ? 2 : 0; }
 
   const f = (v, d = 2) => (Number.isFinite(v) ? v.toFixed(d) : '-');
   const ivs = (iv, d = 2) => (iv ? `[${f(iv[0], d)}, ${f(iv[1], d)}]` : '-');
@@ -782,12 +828,12 @@ export function main(argv = process.argv.slice(2)) {
   console.log('');
   if (scopeNote) console.log(scopeNote);
   console.log(`Units per 1% of the weekly limit (Sonnet-priced): ${f(result.upp.value, 1)} ${ivs(result.upp.interval, 1)}; in force ${cu ? `${cu.value} ${ivs(cu.interval, 1)}` : '-'}; ${perAccount ? 'default left alone' : du && du.apply ? 'tighter' : 'not tighter'}.`);
-  printAccounts(accounts, accPlan, argv.includes('--apply'));
+  printAccounts(accounts, accPlan, apply);
   for (const l of out.lasting) console.log(lastingLine(l));
   for (const n of out.typedLimits) console.log(typedLine(n));
-  if (argv.includes('--apply')) console.log(out.written ? `Wrote the tighter figures to ${out.written}.` : 'Nothing is tighter than what is in force: no file written.');
-  else if (patchAll.models || patchAll.unitsPerPercent || patchAll.unitsPerPercentByAccount) console.log('Run again with --apply to write the tighter figures to the per-user file.');
-  return 0;
+  if (apply) console.log(out.written ? `Wrote the tighter figures to ${out.written}.` : 'Nothing is tighter than what is in force: no file written.');
+  else if (scan.gaps.length === 0 && (patchAll.models || patchAll.unitsPerPercent || patchAll.unitsPerPercentByAccount)) console.log('Run again with --apply to write the tighter figures to the per-user file.');
+  return blockedApply ? 2 : 0;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
