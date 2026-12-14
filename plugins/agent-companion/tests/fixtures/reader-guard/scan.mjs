@@ -151,7 +151,8 @@ export function scanSource(src, { relFile = '' } = {}) {
     const pathLog = /jsonl|transcript|telemetry/i.test(arg) && !/\.json['"`]/.test(arg);
     const assigned = /(\w+)\s*=\s*(?:await\s+)?$/.exec(before);
     const chained = new RegExp(`^\\s*(?:\\.(?:trim|replace|toString)\\([^)]*\\)\\s*)*${SPLIT_CALL.source}`).test(win);
-    const viaVar = !!assigned && new RegExp(`\\b${assigned[1]}\\b${SPLIT_CALL.source}`).test(win);
+    const viaVar = !!assigned && (new RegExp(`\\b${assigned[1]}\\b${SPLIT_CALL.source}`).test(win)
+      || new RegExp('\\b' + assigned[1] + '\\.indexOf\\(\\s*[\'"`]\\\\n').test(win));
     const jsonLines = (chained || viaVar) && /JSON\.parse\(/.test(win);
     const streamLog = m[1] === 'createReadStream' && /for\s+await\b/.test(text(Math.max(0, m.index - 80), m.index));
     if (m[1] === 'createReadStream' && !streamLog) continue; // handled as own-reader
